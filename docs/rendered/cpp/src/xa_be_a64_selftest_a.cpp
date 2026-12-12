@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 92 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 93 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -373,6 +373,13 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -458,6 +465,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_be_a64_r3_codegen_selftest_full_air_l_compilation(auto fr_cnt);
 [[nodiscard]] AlVal xa_be_a64_csp_own_peep_selftest();
 [[nodiscard]] AlVal xa_be_a64_td_x1617_selftest();
+[[nodiscard]] AlVal xa_be_a64_cold_stub_csel_selftest();
 [[nodiscard]] AlVal xa_be_a64_compile_fns_packed_loop_nhr(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto target, auto sst, auto sv_m, auto nhr);
 [[nodiscard]] AlVal xa_be_a64_compile_mod_packed_par_nhr(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto nhr);
 [[nodiscard]] AlVal xa_be_a64_compile_mod_opts(auto air_l_mod, auto fn_lbl_map, auto cmod, auto fast_ra_p, auto allow_priv_p);
@@ -3962,16 +3970,176 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       i_b
     )
   );
-  return (al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_x16, int64_t{10}, ref, bm)) &&
-    al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_x17, int64_t{10}, ref, bm)) &&
-    al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_movk, int64_t{10}, ref, bm)) &&
-    al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_def16, int64_t{10}, ref, bm)) &&
-    al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, int64_t{10}, ref, bm)) &&
-    al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_ok, int64_t{10}, ref, bm)) &&
-    al_equal(al_nth(int64_t{1}, own_res), o6) &&
-    al_equal(al_nth(int64_t{2}, own_res), o8) &&
-    al_equal(al_nth(int64_t{1}, ld_res), o56) &&
-    al_equal(al_nth(int64_t{2}, ld_res), o57));
+  return al_and(
+    al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_x16, int64_t{10}, ref, bm)),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_x17, int64_t{10}, ref, bm)),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_movk, int64_t{10}, ref, bm)),
+            [&]() -> AlVal {
+              return al_and(
+                al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_def16, int64_t{10}, ref, bm)),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, int64_t{10}, ref, bm)),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_ok, int64_t{10}, ref, bm)),
+                        [&]() -> AlVal {
+                          return al_and(
+                            al_equal(al_nth(int64_t{1}, own_res), o6),
+                            [&]() -> AlVal {
+                              return al_and(
+                                al_equal(al_nth(int64_t{2}, own_res), o8),
+                                [&]() -> AlVal {
+                                  return al_and(
+                                    al_equal(al_nth(int64_t{1}, ld_res), o56),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        al_equal(al_nth(int64_t{2}, ld_res), o57),
+                                        [&]() -> AlVal {
+                                          return xa_be_a64_cold_stub_csel_selftest();
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Verify A-CSP cold-range isolation across shrink-wrap early-ret + cold rt_div_zero stubs and 3/4-insn csneg/csinv folding.
+[[nodiscard]] AlVal xa_be_a64_cold_stub_csel_selftest() {
+  const auto ir_cs = sexp(
+    sexp(al_sym("lbl"), "f"),
+    sexp(al_sym("cmp-i"), int64_t{3}, int64_t{0}),
+    sexp(al_sym("bcond"), "le", int64_t{13}),
+    sexp(al_sym("sbfm"), int64_t{2}, int64_t{3}, int64_t{3}, int64_t{63}),
+    sexp(al_sym("cbz"), int64_t{2}, int64_t{14}),
+    sexp(al_sym("sdiv"), int64_t{5}, int64_t{4}, int64_t{2}),
+    sexp(al_sym("ret")),
+    sexp(al_sym("lbl"), int64_t{11}),
+    sexp(al_sym("bl"), "rt_err_not_num"),
+    sexp(al_sym("brk"), int64_t{0}),
+    sexp(al_sym("lbl"), int64_t{13}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{2}),
+    sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+    sexp(al_sym("ret")),
+    sexp(al_sym("lbl"), int64_t{14}),
+    sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+    sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+    sexp(al_sym("bl"), "rt_div_zero"),
+    sexp(al_sym("brk"), int64_t{0})
+  );
+  const auto v_cs = xa_air_list_to_vec(ir_cs);
+  const auto o02 = std::vector<AlVal>{int64_t{0}, int64_t{2}, nullptr};
+  const auto o41 = std::vector<AlVal>{int64_t{4}, int64_t{1}, nullptr};
+  const auto o42 = std::vector<AlVal>{int64_t{4}, int64_t{2}, nullptr};
+  const auto o80 = std::vector<AlVal>{int64_t{8}, int64_t{0}, nullptr};
+  const auto o42c = std::vector<AlVal>{int64_t{4}, int64_t{2}, true};
+  const auto os_cs = al_list(
+    al_sym("pro"),
+    o02,
+    o02,
+    o41,
+    nullptr,
+    o42,
+    o42,
+    o80,
+    o80,
+    o80,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    o42c,
+    o42c
+  );
+  const auto pos_cs = al_put(al_put(al_put(AlMap{}, int64_t{0}, int64_t{0}), int64_t{4}, int64_t{1}), int64_t{8}, int64_t{2});
+  const auto fin = xa_be_a64_ev_final_owners(v_cs, ir_cs, os_cs, pos_cs);
+  const auto ir_rt = sexp(
+    sexp(al_sym("lbl"), "f"),
+    sexp(al_sym("cbz"), int64_t{0}, int64_t{10}),
+    sexp(al_sym("cbz"), int64_t{1}, int64_t{13}),
+    sexp(al_sym("ret")),
+    sexp(al_sym("lbl"), int64_t{10}),
+    sexp(al_sym("bl"), "rt_div_zero"),
+    sexp(al_sym("brk"), int64_t{0}),
+    sexp(al_sym("lbl"), int64_t{13}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{2}),
+    sexp(al_sym("ret"))
+  );
+  const auto os_rt = al_list(al_sym("pro"), o02, o41, o42, o42c, o42c, o42c, nullptr, nullptr, nullptr);
+  const auto st_rt = xa_be_a64_ev_stubs(
+    ir_rt,
+    os_rt,
+    nullptr,
+    nullptr,
+    nullptr,
+    xa_be_a64_ev_br_owners(ir_rt, os_rt, AlMap{})
+  );
+  const auto f_neg = xa_be_a64_peep_fold_csel_fuse3(
+    sexp(al_sym("neg-r"), int64_t{6}, int64_t{1}),
+    sexp(
+      sexp(al_sym("cmp-i"), int64_t{5}, int64_t{0}),
+      sexp(al_sym("csel"), int64_t{5}, int64_t{1}, int64_t{6}, "eq"),
+      sexp(al_sym("ret"))
+    ),
+    sexp(int64_t{64}, int64_t{0}, int64_t{0})
+  );
+  const auto f_imm4 = xa_be_a64_peep_fold_csel_fuse3(
+    sexp(al_sym("movz"), int64_t{4}, int64_t{56}, int64_t{0}),
+    sexp(
+      sexp(al_sym("movn"), int64_t{5}, int64_t{55}, int64_t{0}),
+      sexp(al_sym("cmp-r"), int64_t{0}, int64_t{1}),
+      sexp(al_sym("csel"), int64_t{4}, int64_t{4}, int64_t{5}, "eq"),
+      sexp(al_sym("ret"))
+    ),
+    sexp(int64_t{48}, int64_t{48}, int64_t{16}, int64_t{0})
+  );
+  const auto f_inv3 = xa_be_a64_peep_fold_csel_fuse3(
+    sexp(al_sym("movz"), int64_t{4}, int64_t{42}, int64_t{0}),
+    sexp(
+      sexp(al_sym("movn"), int64_t{5}, int64_t{42}, int64_t{0}),
+      sexp(al_sym("csel"), int64_t{4}, int64_t{4}, int64_t{5}, "gt"),
+      sexp(al_sym("ret"))
+    ),
+    sexp(int64_t{48}, int64_t{16}, int64_t{0})
+  );
+  return (al_equal(al_at_c<10>(fin), o80) &&
+    al_equal(al_at_c<13>(fin), o80) &&
+    al_equal(al_at_c<14>(fin), std::vector<AlVal>{int64_t{4}, int64_t{1}, true}) &&
+    al_equal(al_at_c<18>(fin), std::vector<AlVal>{int64_t{4}, int64_t{1}, true}) &&
+    al_equal(al_nth(int64_t{7}, st_rt), std::vector<AlVal>{int64_t{-1}, int64_t{-1}, true}) &&
+    al_equal(al_nth(int64_t{9}, st_rt), std::vector<AlVal>{int64_t{-1}, int64_t{-1}, true}) &&
+    al_is_pair(f_neg) &&
+    al_equal(al_nth(int64_t{1}, f_neg), sexp(al_sym("cmp-i"), int64_t{5}, int64_t{0})) &&
+    al_equal(al_nth(int64_t{2}, f_neg), sexp(al_sym("csneg"), int64_t{5}, int64_t{1}, int64_t{1}, "eq")) &&
+    al_is_pair(f_imm4) &&
+    al_equal(al_nth(int64_t{1}, f_imm4), sexp(al_sym("movz"), int64_t{4}, int64_t{56}, int64_t{0})) &&
+    al_equal(al_nth(int64_t{2}, f_imm4), sexp(al_sym("cmp-r"), int64_t{0}, int64_t{1})) &&
+    al_equal(al_head(al_nth(int64_t{3}, f_imm4)), sexp(al_sym("csneg"), int64_t{4}, int64_t{4}, int64_t{4}, "eq")) &&
+    al_is_pair(f_inv3) &&
+    al_equal(al_nth(int64_t{1}, f_inv3), sexp(al_sym("movz"), int64_t{4}, int64_t{42}, int64_t{0})) &&
+    al_equal(al_nth(int64_t{2}, f_inv3), sexp(al_sym("csinv"), int64_t{4}, int64_t{4}, int64_t{4}, "gt")));
 }
 
 /// Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)

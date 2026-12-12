@@ -1652,6 +1652,12 @@ export function xaBeA64PeepBwdFuse3(ins: unknown, out: unknown, lout: unknown, f
       } else {
         return null;
       }
+    } else if ((al_eq(op, sym("neg-r")) ||
+      al_eq(op, sym("mvn-r")) ||
+      al_eq(op, sym("add-i")) ||
+      al_eq(op, sym("movz")) ||
+      al_eq(op, sym("movn")))) {
+      return xaBeA64PeepFoldCselFuse3(ins, out, lout);
     } else {
       return null;
     }
@@ -1792,6 +1798,11 @@ function xaBeA64PeepBwdBlkFast(revInsns: unknown, live: unknown, out: unknown, l
                   case sym("ldr-w"):
                   case sym("ldur-w"):
                   case sym("ldr-rw"):
+                  case sym("neg-r"):
+                  case sym("mvn-r"):
+                  case sym("add-i"):
+                  case sym("movz"):
+                  case sym("movn"):
                   {
                     return true;
                   }

@@ -2091,6 +2091,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       } else {
         return nullptr;
       }
+    } else if (al_eq(op, al_sym("neg-r")) ||
+      al_eq(op, al_sym("mvn-r")) ||
+      al_eq(op, al_sym("add-i")) ||
+      al_eq(op, al_sym("movz")) ||
+      al_eq(op, al_sym("movn"))) {
+      return xa_be_a64_peep_fold_csel_fuse3(ins, out, lout);
     } else {
       return nullptr;
     }
@@ -2195,7 +2201,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           const auto f3 = [&]() -> AlVal {
             if (al_truthy([&]() -> AlVal {
               const auto xar_case_k_2 = op;
-              if (al_equal(xar_case_k_2, al_sym("add-r")) || al_equal(xar_case_k_2, al_sym("add-r-lsl")) || al_equal(xar_case_k_2, al_sym("mul")) || al_equal(xar_case_k_2, al_sym("ubfm")) || al_equal(xar_case_k_2, al_sym("sbfm")) || al_equal(xar_case_k_2, al_sym("ldr-b")) || al_equal(xar_case_k_2, al_sym("ldur-b")) || al_equal(xar_case_k_2, al_sym("ldr-rb")) || al_equal(xar_case_k_2, al_sym("ldr-h")) || al_equal(xar_case_k_2, al_sym("ldur-h")) || al_equal(xar_case_k_2, al_sym("ldr-rh")) || al_equal(xar_case_k_2, al_sym("ldr-w")) || al_equal(xar_case_k_2, al_sym("ldur-w")) || al_equal(xar_case_k_2, al_sym("ldr-rw"))) {
+              if (al_equal(xar_case_k_2, al_sym("add-r")) || al_equal(xar_case_k_2, al_sym("add-r-lsl")) || al_equal(xar_case_k_2, al_sym("mul")) || al_equal(xar_case_k_2, al_sym("ubfm")) || al_equal(xar_case_k_2, al_sym("sbfm")) || al_equal(xar_case_k_2, al_sym("ldr-b")) || al_equal(xar_case_k_2, al_sym("ldur-b")) || al_equal(xar_case_k_2, al_sym("ldr-rb")) || al_equal(xar_case_k_2, al_sym("ldr-h")) || al_equal(xar_case_k_2, al_sym("ldur-h")) || al_equal(xar_case_k_2, al_sym("ldr-rh")) || al_equal(xar_case_k_2, al_sym("ldr-w")) || al_equal(xar_case_k_2, al_sym("ldur-w")) || al_equal(xar_case_k_2, al_sym("ldr-rw")) || al_equal(xar_case_k_2, al_sym("neg-r")) || al_equal(xar_case_k_2, al_sym("mvn-r")) || al_equal(xar_case_k_2, al_sym("add-i")) || al_equal(xar_case_k_2, al_sym("movz")) || al_equal(xar_case_k_2, al_sym("movn"))) {
                 return true;
               } else {
                 return nullptr;

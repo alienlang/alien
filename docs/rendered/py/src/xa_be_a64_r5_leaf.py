@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 82 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5064,4 +5064,104 @@ def xa_be_a64_lh_selftest_run(ir):
         return None
     else:
         return rw
+
+# Fold paired `movz`/`movn` constants (`a`, `b` differing by `-a`, `~a`, or `a+1`) + `csel` into `csneg`/`csinv`/`csinc`, or nil.
+# local
+def xa_be_a64_peep_fold_csel_imm_op(ins, o0, csel):
+    op0 = head(ins)
+    op1 = head(o0)
+    a = nth(1, ins)
+    v = nth(2, ins)
+    sh0 = nth(3, ins)
+    b = nth(1, o0)
+    v2 = nth(2, o0)
+    sh1 = nth(3, o0)
+    dst = nth(1, csel)
+    r1 = nth(2, csel)
+    r2 = nth(3, csel)
+    cc = nth(4, csel)
+    if (not ((a >= 0) and
+        (a <= 25) and
+        (b >= 0) and
+        (b <= 25) and
+        (not al_num_eq(a, b)) and
+        al_equal(sh0, 0) and
+        al_equal(sh1, 0) and
+        (xa_be_a64_cc_code(cc) < 14))):
+        return None
+    else:
+        cop = (sym("csneg") if (al_eq(op0, sym("movz")) and
+            al_eq(op1, sym("movn")) and
+            (v > 0) and
+            al_num_eq(v2, al_wrap((v - 1)))) else (sym("csinv") if (al_eq(op0, sym("movz")) and al_eq(op1, sym("movn")) and al_num_eq(v2, v)) else (sym("csinc") if (al_eq(op0, sym("movz")) and al_eq(op1, sym("movz")) and al_num_eq(v2, al_wrap((v + 1)))) else (sym("csneg") if (al_eq(op0, sym("movn")) and al_eq(op1, sym("movz")) and al_num_eq(v2, al_wrap((v + 1)))) else (sym("csinv") if (al_eq(op0, sym("movn")) and al_eq(op1, sym("movz")) and al_num_eq(v2, v)) else (sym("csinc") if (al_eq(op0, sym("movn")) and
+            al_eq(op1, sym("movn")) and
+            (v > 0) and
+            al_num_eq(v2, al_wrap((v - 1)))) else None))))))
+        if (cop is None):
+            return None
+        elif (al_equal(r1, a) and al_equal(r2, b)):
+            return [cop, dst, a, a, cc]
+        elif (al_equal(r1, b) and al_equal(r2, a)):
+            return [cop, dst, a, a, xa_be_a64_invert_cc(cc)]
+        else:
+            return None
+
+# Fold 3/4-insn `neg-r`/`mvn-r`/`add-i 1` + pure `cmp` + `csel` and paired `movz`/`movn` + `[pure cmp]` + `csel` into `csneg`/`csinv`/`csinc`.
+def xa_be_a64_peep_fold_csel_fuse3(ins, out, lout):
+    op = head(ins)
+    o0 = head(out)
+    o1 = head(tail(out))
+    tail_out = tail(tail(out))
+    tail_lout = tail(tail(lout))
+    laft = head(tail(lout))
+    if (al_eq(op, sym("neg-r")) or al_eq(op, sym("mvn-r")) or al_eq(op, sym("add-i"))):
+        d = nth(1, ins)
+        if ((d >= 0) and
+            (d <= 25) and
+            al_truthy(xa_be_a64_peep_pure_cmp_p(head(o0))) and
+            al_eq(head(o1), sym("csel")) and
+            al_num_eq((xa_be_a64_peep_live_ud(o0, 0, 0, None) & xa_be_a64_peep_gbit(d)), 0) and
+            (al_equal(nth(1, o1), d) or al_num_eq((laft & xa_be_a64_peep_gbit(d)), 0))):
+            fused = xa_be_a64_peep_fold_csel_op(ins, o1)
+            if (fused is None):
+                return None
+            else:
+                return [sym("cselcmp"), o0, fused, tail_out, tail_lout, laft]
+        else:
+            return None
+    elif ((al_eq(op, sym("movz")) or al_eq(op, sym("movn"))) and
+        (al_eq(head(o0), sym("movz")) or al_eq(head(o0), sym("movn")))):
+        b = nth(1, o0)
+        if ((b >= 0) and
+            (b <= 25) and
+            al_eq(head(o1), sym("csel")) and
+            (al_equal(nth(1, o1), b) or al_num_eq((laft & xa_be_a64_peep_gbit(b)), 0))):
+            fused = xa_be_a64_peep_fold_csel_imm_op(ins, o0, o1)
+            if (fused is None):
+                return None
+            else:
+                return [sym("cselimm"), ins, fused, tail_out, tail_lout, laft]
+        elif ((b >= 0) and
+            (b <= 25) and
+            al_truthy(xa_be_a64_peep_pure_cmp_p(head(o1))) and
+            pairp(tail_out) and
+            al_eq(head(head(tail_out)), sym("csel")) and
+            al_num_eq((xa_be_a64_peep_live_ud(o1, 0, 0, None) & xa_be_a64_peep_gbit(b)), 0) and
+            al_truthy((
+                lambda o2, l_aft2:
+                    (al_equal(nth(1, o2), b) or al_bool(al_num_eq((l_aft2 & xa_be_a64_peep_gbit(b)), 0)))
+            )(head(tail_out), head(tail_lout)))):
+            o2 = head(tail_out)
+            fused = xa_be_a64_peep_fold_csel_imm_op(ins, o0, o2)
+            if (fused is None):
+                return None
+            else:
+                l_aft2 = head(tail_lout)
+                ud2 = xa_be_a64_peep_live_ud(fused, 0, 0, None)
+                l_bef2 = ((l_aft2 & (536870911 ^ (ud2 >> 29))) | (ud2 & 536870911))
+                return [sym("cselimm4"), ins, o1, cons(fused, tail(tail_out)), tail_lout, l_bef2]
+        else:
+            return None
+    else:
+        return None
 

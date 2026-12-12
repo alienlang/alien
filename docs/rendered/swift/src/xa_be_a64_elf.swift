@@ -1290,6 +1290,8 @@ func xaBeA64PeepBwdFuse3(_ ins: Any?, _ out: Any?, _ lout: Any?, _ flagM: Any?, 
             } else {
                 return nil
             }
+        } else if (op == "neg-r" || op == "mvn-r" || op == "add-i" || op == "movz" || op == "movn") {
+            return xaBeA64PeepFoldCselFuse3(ins, out, lout)
         } else {
             return nil
         }
@@ -1367,7 +1369,7 @@ private func xaBeA64PeepBwdBlkFast(_ revInsns: Any?, _ live: Any?, _ out: Any?, 
                     let f3 = ({
                         if ({
                             switch op {
-                            case "add-r", "add-r-lsl", "mul", "ubfm", "sbfm", "ldr-b", "ldur-b", "ldr-rb", "ldr-h", "ldur-h", "ldr-rh", "ldr-w", "ldur-w", "ldr-rw":
+                            case "add-r", "add-r-lsl", "mul", "ubfm", "sbfm", "ldr-b", "ldur-b", "ldr-rb", "ldr-h", "ldur-h", "ldr-rh", "ldr-w", "ldur-w", "ldr-rw", "neg-r", "mvn-r", "add-i", "movz", "movn":
                                 return true
                             default:
                                 return nil

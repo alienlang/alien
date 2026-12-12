@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4365,6 +4365,127 @@ func xaBeA64LhSelftestRun(ir any) any {
 		return nil
 	} else {
 		return rw
+	}
+}
+
+// Fold paired `movz`/`movn` constants (`a`, `b` differing by `-a`, `~a`, or `a+1`) + `csel` into `csneg`/`csinv`/`csinc`, or nil.
+// local
+func xaBeA64PeepFoldCselImmOp(ins any, o0 any, csel any) any {
+	op0 := alHead(ins)
+	op1 := alHead(o0)
+	a := nth(1, ins)
+	v := nth(2, ins)
+	sh0 := nth(3, ins)
+	b := nth(1, o0)
+	v2 := nth(2, o0)
+	sh1 := nth(3, o0)
+	dst := nth(1, csel)
+	r1 := nth(2, csel)
+	r2 := nth(3, csel)
+	cc := nth(4, csel)
+	if (!((a >= 0) &&
+		(a <= 25) &&
+		(b >= 0) &&
+		(b <= 25) &&
+		(!(a == b)) &&
+		alEqual(sh0, 0) &&
+		alEqual(sh1, 0) &&
+		(xaBeA64CcCode(cc) < 14))) {
+		return nil
+	} else {
+		cop := func() any {
+			if (alEq(op0, alSym("movz")) && alEq(op1, alSym("movn")) && (v > 0) && (v2 == alWrap((v - 1)))) {
+				return alSym("csneg")
+			} else if (alEq(op0, alSym("movz")) && alEq(op1, alSym("movn")) && (v2 == v)) {
+				return alSym("csinv")
+			} else if (alEq(op0, alSym("movz")) && alEq(op1, alSym("movz")) && (v2 == alWrap((v + 1)))) {
+				return alSym("csinc")
+			} else if (alEq(op0, alSym("movn")) && alEq(op1, alSym("movz")) && (v2 == alWrap((v + 1)))) {
+				return alSym("csneg")
+			} else if (alEq(op0, alSym("movn")) && alEq(op1, alSym("movz")) && (v2 == v)) {
+				return alSym("csinv")
+			} else if (alEq(op0, alSym("movn")) && alEq(op1, alSym("movn")) && (v > 0) && (v2 == alWrap((v - 1)))) {
+				return alSym("csinc")
+			} else {
+				return nil
+			}
+		}()
+		if (cop == nil) {
+			return nil
+		} else if (alEqual(r1, a) && alEqual(r2, b)) {
+			return []any{cop, dst, a, a, cc}
+		} else if (alEqual(r1, b) && alEqual(r2, a)) {
+			return []any{cop, dst, a, a, xaBeA64InvertCc(cc)}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fold 3/4-insn `neg-r`/`mvn-r`/`add-i 1` + pure `cmp` + `csel` and paired `movz`/`movn` + `[pure cmp]` + `csel` into `csneg`/`csinv`/`csinc`.
+func xaBeA64PeepFoldCselFuse3(ins any, out any, lout any) any {
+	op := alHead(ins)
+	o0 := alHead(out)
+	o1 := alHead(alTail(out))
+	tailOut := alTail(alTail(out))
+	tailLout := alTail(alTail(lout))
+	laft := alHead(alTail(lout))
+	if (alEq(op, alSym("neg-r")) || alEq(op, alSym("mvn-r")) || alEq(op, alSym("add-i"))) {
+		d := nth(1, ins)
+		if ((d >= 0) &&
+			(d <= 25) &&
+			alTruthy(xaBeA64PeepPureCmpP(alHead(o0))) &&
+			alEq(alHead(o1), alSym("csel")) &&
+			((xaBeA64PeepLiveUd(o0, 0, 0, nil) & xaBeA64PeepGbit(d)) == 0) &&
+			(alEqual(nth(1, o1), d) || ((laft & xaBeA64PeepGbit(d)) == 0))) {
+			fused := xaBeA64PeepFoldCselOp(ins, o1)
+			if (fused == nil) {
+				return nil
+			} else {
+				return []any{alSym("cselcmp"), o0, fused, tailOut, tailLout, laft}
+			}
+		} else {
+			return nil
+		}
+	} else if ((alEq(op, alSym("movz")) || alEq(op, alSym("movn"))) &&
+		(alEq(alHead(o0), alSym("movz")) || alEq(alHead(o0), alSym("movn")))) {
+		b := nth(1, o0)
+		if ((b >= 0) &&
+			(b <= 25) &&
+			alEq(alHead(o1), alSym("csel")) &&
+			(alEqual(nth(1, o1), b) || ((laft & xaBeA64PeepGbit(b)) == 0))) {
+			fused := xaBeA64PeepFoldCselImmOp(ins, o0, o1)
+			if (fused == nil) {
+				return nil
+			} else {
+				return []any{alSym("cselimm"), ins, fused, tailOut, tailLout, laft}
+			}
+		} else if ((b >= 0) &&
+			(b <= 25) &&
+			alTruthy(xaBeA64PeepPureCmpP(alHead(o1))) &&
+			pairp(tailOut) &&
+			alEq(alHead(alHead(tailOut)), alSym("csel")) &&
+			((xaBeA64PeepLiveUd(o1, 0, 0, nil) & xaBeA64PeepGbit(b)) == 0) &&
+			alTruthy(func() any {
+				o2 := alHead(tailOut)
+				lAft2 := alHead(tailLout)
+				return (alEqual(nth(1, o2), b) || ((lAft2 & xaBeA64PeepGbit(b)) == 0))
+			}())) {
+			o2 := alHead(tailOut)
+			fused := xaBeA64PeepFoldCselImmOp(ins, o0, o2)
+			if (fused == nil) {
+				return nil
+			} else {
+				lAft2 := alHead(tailLout)
+				ud2 := xaBeA64PeepLiveUd(fused, 0, 0, nil)
+				lBef2 := ((lAft2 & (536870911 ^ alShr(ud2, 29))) | (ud2 & 536870911))
+				return []any{alSym("cselimm4"), ins, o1, alCons(fused, alTail(tailOut)), tailLout, lBef2}
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
 	}
 }
 
