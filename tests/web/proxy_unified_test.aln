@@ -968,6 +968,12 @@
          (switching (fwd-body (fwd-raw "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n"
                                 1000000 4096)))
          (flood (fwd-body (fwd-raw (cat (chunk-rep-str "HTTP/1.1 103 Early Hints\r\n\r\n" 2500) final) 1000000 4096)))
+         (interim-cl (fwd-body (fwd-raw (cat "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\n" final) 1000000 4096)))
+         (interim-te (fwd-body (fwd-raw (cat "HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n" final) 1000000 4096)))
+         (interim-9 (fwd-body (fwd-raw (cat (chunk-rep-str "HTTP/1.1 100 Continue\r\n\r\n" 9) final) 1000000 4096)))
+         (s204-cl (fwd-body (fwd-raw "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n" 1000000 4096)))
+         (s204-te (fwd-body (fwd-raw "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n" 1000000 4096)))
+         (s304-te (fwd-body (fwd-raw "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n" 1000000 4096)))
          (tcfg (proxy/trusted-proxy-private-cfg 4))
          (ccfg (proxy/make-circuitcfg 2 5000 1000 5000 4096))
          (pool (match (proxy/proxy-pool-start
@@ -985,10 +991,16 @@
     (chk "interim-100-103-split-chunked" (equal cont-split "hello"))
     (chk "interim-101-502" (equal switching "<err 502>"))
     (chk "interim-flood-head-budget-502" (equal flood "<err 502>"))
+    (chk "interim-100-cl-smuggle-502" (equal interim-cl "<err 502>"))
+    (chk "interim-103-te-smuggle-502" (equal interim-te "<err 502>"))
+    (chk "interim-cap-9-502" (equal interim-9 "<err 502>"))
+    (chk "bodyless-204-cl-smuggle-502" (equal s204-cl "<err 502>"))
+    (chk "bodyless-204-te-smuggle-502" (equal s204-te "<err 502>"))
+    (chk "bodyless-304-te-smuggle-502" (equal s304-te "<err 502>"))
     (chk "interim-103-pool-200" (and (fx= st1 200) (fx= st2 200) (fx= st3 200)))
     (chk "interim-103-circuit-closed"
       (and (proxy/upstreamtarget-healthy tgt) (fx= (proxy/upstreamtarget-failures tgt) 0)))
-    6))
+    12))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Regression Tests: Review Hardening (Circuit, Leases, Host, Shutdown)
