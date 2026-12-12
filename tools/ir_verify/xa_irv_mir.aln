@@ -1783,12 +1783,12 @@
          (if (and (not (fx= (fxand amask (xav-bitm dst)) 0)) (>= imm 1) (<= imm 6))
            (values (xav-vk-set vk dst 1) rslots (xav-nfx-set nfx dst))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
-      ;; lea-rm (14 dst base disp): tagging from any alloc-mask reg with disp%8 != 0 -> tagged ptr (1) + nfx=1,
+      ;; lea-rm (14 dst base disp): tagging from any alloc-mask reg with 1 <= disp <= 6 -> tagged ptr (1) + nfx=1,
       ;; P5 header-size subtraction -> proven fixnum (1) + nfx=0, or borrowed r12 (outside amask) as an ordinary GPR.
       ((14)
        (let ((dst (xav-i1 ins)) (base (xav-i2 ins)) (disp (xav-i3 ins)))
          (cond
-           ((and (not (fx= (fxand amask (xav-bitm base)) 0)) (not (fx= (fxand disp 7) 0)))
+           ((and (not (fx= (fxand amask (xav-bitm base)) 0)) (numberp disp) (>= disp 1) (<= disp 6))
             (values (xav-vk-set vk dst 1) rslots (xav-nfx-set nfx dst)))
            ((and (fx= disp -8) (not (null prev-ins))
                  (fx= (car prev-ins) 35) (fx= (xav-i1 prev-ins) base) (fx= (xav-i2 prev-ins) 8)
@@ -1870,6 +1870,12 @@
                               (xav-amir-adr-store-range (xav-align-down-8 roff) (fx+ roff width) r1))
                          nfx))))
            (values vk rslots nfx))))
+      ;; R2-03 address re-tag guard on mul-r / imul-r (63/64): multiplying an address-derived reg never re-tags rax; rdx is always raw.
+      ((63 64)
+       (let ((r (xav-i1 ins)))
+         (if (or (xav-amir-adr-reg-p 0 amask aux fpm cd) (xav-amir-adr-reg-p r amask aux fpm cd))
+           (values (xav-vk-set (xav-vk-set vk 0 2) 2 2) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
       (else
        (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
 
