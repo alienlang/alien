@@ -565,17 +565,27 @@
                 (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
                                  (vec-ref pr 2) max-steps acc2)))))
           (p/JoinSemi
-           (match (probe-run-loop lr run resid steps max-steps nil nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                               (vec-ref pr 2) max-steps (if (vec-ref pr 1) (cons lr acc) acc)))))
+           (if (null resid)
+             (cond
+               ((null run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps acc))
+               ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
+               (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps (cons lr acc))))
+             (match (probe-run-loop lr run resid steps max-steps nil nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr)
+                (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
+                                 (vec-ref pr 2) max-steps (if (vec-ref pr 1) (cons lr acc) acc))))))
           (p/JoinAnti
-           (match (probe-run-loop lr run resid steps max-steps nil nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                               (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc))))))
+           (if (null resid)
+             (cond
+               ((null run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
+               ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
+               (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)))
+             (match (probe-run-loop lr run resid steps max-steps nil nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr)
+                (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
+                                 (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc)))))))
           (p/JoinNullAwareAnti
            ;; Exact 3VL SQL NOT IN: empty RHS -> keep; scalar fast path for 1 key; row-wise 3VL for composite keys!
            (cond
@@ -590,6 +600,11 @@
              ((or (null ks) rhs-has-null)
               (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
                                (fx+ steps 1) max-steps acc))
+             ((null resid)
+              (cond
+                ((null run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
+                ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
+                (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc))))
              (t
               (match (probe-run-loop lr run resid steps max-steps nil nil)
                 ((res/Err e) (res/Err e))

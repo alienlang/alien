@@ -11,7 +11,7 @@
 
 (module dw.aql_exec_vec
   (export
-    DwVecHashTable dwvechashtable-bmin dwvechashtable-bmax dwvechashtable-nrows dwvechashtable-use-dir
+    DwVecHashTable dwvechashtable-bmin dwvechashtable-bmax dwvechashtable-nrows dwvechashtable-use-dir dwvechashtable-ht-next
     dw-vec-collect-stripe-work dw-vec-collect-key-range-work
     dw-vec-filter-work-slice
     dw-vec-filter-work-slice-semi
