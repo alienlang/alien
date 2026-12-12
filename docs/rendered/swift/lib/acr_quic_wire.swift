@@ -852,26 +852,32 @@ enum AcrQuicWire {
 
     /// Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
     /// trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-    /// held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-    /// buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-    /// included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+    /// held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+    /// is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+    /// keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+    /// over every buffered chunk.
     static func reasmInsert(_ chunks: ChunkTree, _ rxo: Int64, _ off: Int64, _ d: String, _ cap: Int64) -> RxIns {
-        let end = off + Int64(d.count)
-        if (Int64(d.count) == 0 || end <= rxo) {
-            return RxIns(chunks: chunks, off: rxo, data: nil, ok: true)
-        } else if off <= rxo {
-            let head = sub(d, rxo - off, Int64(d.count))
-            let ab = absorb(chunks, end, "")
-            let first = (Int64(ab.1.count) == 0 ? [head] : [ab.1, head])
-            return reasmDrain(ab.0, end + Int64(ab.1.count), first)
+        let dlen = Int64(d.count)
+        if (off < 0 || off > (vlqCeiling() - dlen)) {
+            return RxIns(chunks: chunks, off: rxo, data: nil, ok: nil)
         } else {
-            let ps = uncoveredPieces(chunks, off, d)
-            if ps == nil {
+            let end = off + dlen
+            if (dlen == 0 || end <= rxo) {
                 return RxIns(chunks: chunks, off: rxo, data: nil, ok: true)
-            } else if (ckCount(chunks) + Int64(ps.count)) > cap {
-                return RxIns(chunks: chunks, off: rxo, data: nil, ok: nil)
+            } else if off <= rxo {
+                let head = sub(d, rxo - off, dlen)
+                let ab = absorb(chunks, end, "")
+                let first = (Int64(ab.1.count) == 0 ? [head] : [ab.1, head])
+                return reasmDrain(ab.0, end + Int64(ab.1.count), first)
             } else {
-                return RxIns(chunks: putPieces(chunks, ps), off: rxo, data: nil, ok: true)
+                let ps = uncoveredPieces(chunks, off, d)
+                if ps == nil {
+                    return RxIns(chunks: chunks, off: rxo, data: nil, ok: true)
+                } else if (ckCount(chunks) + Int64(ps.count)) > cap {
+                    return RxIns(chunks: chunks, off: rxo, data: nil, ok: nil)
+                } else {
+                    return RxIns(chunks: putPieces(chunks, ps), off: rxo, data: nil, ok: true)
+                }
             }
         }
     }
@@ -1357,9 +1363,10 @@ enum AcrQuicWire {
         }
     }
 
-    /// Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+    /// Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms.
     static func lossDelay(_ cc: QCong) -> Int64 {
-        return imax(1000000, (9 * imax(cc.srtt, cc.latest)) / 8)
+        let r = imax(cc.srtt, cc.latest)
+        return imax(1000000, r + (r / 8))
     }
 
     /// Probe timeout period for space i, before exponential backoff.
@@ -1367,14 +1374,19 @@ enum AcrQuicWire {
         return cc.srtt + (imax(4 * cc.rttvar, 1000000) + ((i == 2 ? 5000000 : 0)))
     }
 
-    /// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+    /// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
     static func rttUpdate(_ cc: QCong, _ sample: Int64) -> QCong {
         let s = imax(sample, 1000)
         if cc.latest == 0 {
             return qcongWithLatest(qcongWithRttvar(qcongWithSrtt(cc, s), s / 2), s)
         } else {
-            let `var` = ((3 * cc.rttvar) / 4) + (imax(cc.srtt - s, s - cc.srtt) / 4)
-            return qcongWithLatest(qcongWithRttvar(qcongWithSrtt(cc, ((7 * cc.srtt) / 8) + (s / 8)), `var`), s)
+            let srtt = cc.srtt
+            let rv = cc.rttvar
+            let diff = (srtt >= s ? srtt - s : s - srtt)
+            let rv34 = ((rv / 4) * 3) + (((rv & 3) * 3) / 4)
+            let `var` = rv34 + (diff / 4)
+            let sr78 = ((srtt / 8) * 7) + (((srtt & 7) * 7) / 8)
+            return qcongWithLatest(qcongWithRttvar(qcongWithSrtt(cc, sr78 + (s / 8)), `var`), s)
         }
     }
 
@@ -1612,7 +1624,7 @@ enum AcrQuicWire {
         let win = 1 << imax(1, imin(32, nbits))
         let hwin = win >> 1
         let mask = win - 1
-        let cand = (expected - (expected & mask)) | truncated
+        let cand = (expected - (expected & mask)) | (truncated & mask)
         if (cand <= (expected - hwin) && cand < (vlqCeiling() - win)) {
             return cand + win
         } else if ((cand - hwin) > expected && cand >= win) {
@@ -1944,7 +1956,8 @@ enum AcrQuicWire {
         }
     }
 
-    /// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+    /// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+    /// clamping at max-stream-count without 61-bit overflow.
     static func flowCreditStreams(_ fl: QFlow, _ w: Int64, _ uni: Bool) -> (QFlow, Int64) {
         let closed = 1 + ((uni ? fl.peerUniClosed : fl.peerBidiClosed))
         let lim = (uni ? fl.ourMaxUni : fl.ourMaxBidi)
@@ -1952,19 +1965,25 @@ enum AcrQuicWire {
         if (lim - closed) >= imax(1, w / 2) {
             return (fl1, 0)
         } else {
-            let nl = closed + w
-            return ((uni ? qflowWithOurMaxUni(fl1, nl) : qflowWithOurMaxBidi(fl1, nl)), nl)
+            let cap = maxStreamCount()
+            let wpos = imax(0, w)
+            let nl = ((closed >= cap || wpos > (cap - closed)) ? cap : closed + wpos)
+            if nl <= lim {
+                return (fl1, 0)
+            } else {
+                return ((uni ? qflowWithOurMaxUni(fl1, nl) : qflowWithOurMaxBidi(fl1, nl)), nl)
+            }
         }
     }
 
-    /// Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+    /// Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil.
     static func flowOpenStream(_ fl: QFlow, _ client: Bool, _ bidi: Bool, _ rxMax: Int64) -> (QFlow, QStream)? {
         let n = (bidi ? fl.nextBidi : fl.nextUni)
         let lim = (bidi ? fl.peerMaxBidi : fl.peerMaxUni)
-        let sid = (n * 4) + (((client ? 0 : 1)) + ((bidi ? 0 : 2)))
-        if n >= lim {
+        if (n < 0 || n >= lim || n >= maxStreamCount()) {
             return nil
         } else {
+            let sid = (n * 4) + (((client ? 0 : 1)) + ((bidi ? 0 : 2)))
             return ((bidi ? qflowWithNextBidi(fl, n + 1) : qflowWithNextUni(fl, n + 1)), newStream(sid, (bidi ? fl.peerSdBr : fl.peerSdUni), (bidi ? rxMax : 0)))
         }
     }

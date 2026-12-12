@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 77 fns, 10 structs | 9 effectful]
+// [Alien pure view (ts) | 78 fns, 10 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1453,6 +1453,12 @@ export namespace acr_quic_tx {
     }
   }
 
+  /** Convert idle-ms to nanoseconds, clamped to [0, 57646075230] ms (~1.8 yr) so 61-bit ns math never wraps. */
+  // local
+  function idleTimeoutNs(idleMs: bigint): bigint {
+    return al_wrap((w.imax(0n, w.imin(idleMs, 57646075230n)) * 1000000n));
+  }
+
   /** Compute earliest connection timer deadline across calls, close, handshake, idle, PTO, and loss. */
   export function kuNextDeadline(state: bigint, client: boolean, calls: bigint, crd: bigint, linger: bigint, born: bigint, hsTmo: bigint, lastRx: bigint, idleMs: bigint, pto: bigint, l0: bigint, l1: bigint, l2: bigint): bigint {
     if ((state >= 2n)) {
@@ -1462,10 +1468,7 @@ export namespace acr_quic_tx {
         w.dlMin(calls, crd),
         w.dlMin(
           ((al_truthy(client) || (!(state === 0n))) ? -1n : al_wrap((born + hsTmo))),
-          w.dlMin(
-            al_wrap((lastRx + al_wrap((idleMs * 1000000n)))),
-            w.dlMin(pto, w.dlMin(l0, w.dlMin(l1, l2)))
-          )
+          w.dlMin(al_wrap((lastRx + idleTimeoutNs(idleMs))), w.dlMin(pto, w.dlMin(l0, w.dlMin(l1, l2))))
         )
       );
     }
@@ -1539,7 +1542,7 @@ export namespace acr_quic_tx {
   /** True when a connection has hit its idle timeout or unestablished server handshake timeout. */
   export function connIdleExpired(now: bigint, lastRx: bigint, idleMs: bigint, client: boolean, state: bigint, born: bigint, hsTmo: bigint): boolean {
     return (
-      al_bool((al_wrap((now - lastRx)) >= al_wrap((idleMs * 1000000n)))) ||
+      al_bool((al_wrap((now - lastRx)) >= idleTimeoutNs(idleMs))) ||
       (
         al_bool((!al_truthy(client))) &&
         (al_bool((state === 0n)) && al_bool((al_wrap((now - born)) >= hsTmo)))

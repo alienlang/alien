@@ -1468,21 +1468,24 @@ func h3ParseResponseWith(wire string, head bool, decode func(string) *[]struct{ 
 	)
 }
 
-// Drop pseudo-headers, content-length and connection-specific fields from application headers so
-// the library-generated message stays well formed.
+// Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+// the library-generated message stays well formed and immune to header injection.
 // local
 func userHeaders(hs []struct{ Head string; Tail string }, acc []struct{ Head string; Tail string }) []struct{ Head string; Tail string } {
 	if (hs == nil) {
 		return reverse(acc)
 	} else {
 		n := alHead(alHead(hs))
+		v := alTail(alHead(hs))
 		return userHeaders(
 			alTail(hs),
 			func() any {
 				if (alTruthy(pseudoP(n)) ||
+					(!alTruthy(nameOk(n))) ||
+					alTruthy(hasCtl(v)) ||
 					alEqual(n, "content-length") ||
 					alEqual(n, "te") ||
-					alTruthy(connSpecific(n, alTail(alHead(hs))))) {
+					alTruthy(connSpecific(n, v))) {
 					return acc
 				} else {
 					return alCons(alHead(hs), acc)

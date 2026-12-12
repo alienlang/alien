@@ -1102,18 +1102,21 @@ pub mod acr_h3 {
         }), None, 0, strbuf_new(0), None), head_2)
     }
 
-    /// Drop pseudo-headers, content-length and connection-specific fields from application headers so
-    /// the library-generated message stays well formed.
+    /// Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+    /// the library-generated message stays well formed and immune to header injection.
     // local
     fn user_headers(hs: Vec<(String, String)>, acc: Vec<(String, String)>) -> Vec<(String, String)> {
         if hs.is_none() {
             reverse(acc)
         } else {
             let n = head(head(hs));
+            let v = tail(head(hs));
             user_headers(tail(hs), if (al_truthy(&(pseudo_p(n))) ||
+                    (!al_truthy(&(name_ok(n)))) ||
+                    al_truthy(&(has_ctl(v))) ||
                     (n == "content-length") ||
                     (n == "te") ||
-                    al_truthy(&(conn_specific(n, tail(head(hs)))))) {
+                    al_truthy(&(conn_specific(n, v)))) {
                 acc
             } else {
                 cons(head(hs), acc)

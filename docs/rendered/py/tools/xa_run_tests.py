@@ -3011,6 +3011,13 @@ def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
             xrt_aln_script(repo, "tests/multi_target/x64_avx2_u64_loop_vec_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-loop-vec-fma-mv", "", [
+            repo,
+            need_cd,
+            "o2lvfmamv",
+            xrt_aln_script(repo, "tests/multi_target/o2_loop_vec_fma_mv_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "r434-frontend-soundness-hygiene", "", [
             repo,
             need_cd,

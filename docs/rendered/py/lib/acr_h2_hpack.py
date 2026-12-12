@@ -262,8 +262,14 @@ def acr_h2_hpack__validate_h2_frame(frame: AcrH2Hpack__H2Frame) -> tuple[int, st
         else:
             return None
     elif al_num_eq(ftype, 5):
+        padded = al_bool((not al_num_eq((flags & 8), 0)))
+        hdr = (5 if al_truthy(padded) else 4)
         if al_num_eq(sid, 0):
             return cons(1, "PUSH_PROMISE frame on stream 0")
+        elif (plen < hdr):
+            return cons(6, "PUSH_PROMISE frame too short")
+        elif (al_truthy(padded) and (al_wrap((hdr + al_at(payload, 0))) > plen)):
+            return cons(1, "PUSH_PROMISE padding exceeds payload")
         else:
             return None
     elif al_num_eq(ftype, 6):
@@ -415,11 +421,13 @@ def acr_h2_hpack__hpack_int_dec_loop(s: str, pos: int, end: int, acc: int, shift
             else:
                 return acr_h2_hpack__hpack_int_dec_loop(s, al_wrap((pos + 1)), end, nacc, al_wrap((shift + 7)))
 
-# Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos.
+# Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s).
 def acr_h2_hpack__hpack_int_decode(s: str, pos: int, n: int) -> AcrH2Hpack__HpIntRes:
     end = al_len(s)
-    if (pos >= end):
+    if ((pos < 0) or (pos >= end)):
         return AcrH2Hpack__HpIntErr("empty input for HPACK integer")
+    elif ((n < 1) or (n > 8)):
+        return AcrH2Hpack__HpIntErr("invalid HPACK integer prefix bits")
     else:
         max_p = al_wrap((al_wrap((1 << (n & 63))) - 1))
         val = (al_at(s, pos) & max_p)
@@ -911,13 +919,14 @@ def acr_h2_hpack__hpack_evict(entries: list[tuple[str, str]], sz: int, target_ma
         esz = acr_h2_hpack__hpack_entry_size(head(last_e), tail(last_e))
         return acr_h2_hpack__hpack_evict(rest, al_wrap((sz - esz)), target_max)
 
-# Update the HPACK context's active max dynamic table size, evicting entries as needed.
+# Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
 def acr_h2_hpack__acr_h2_hpack_set_max_size(ctx: AcrH2Hpack__HpackCtx, new_max: int) -> AcrH2Hpack__HpackCtx:
-    ev = acr_h2_hpack__hpack_evict(acr_h2_hpack__hpackctx_entries(ctx), acr_h2_hpack__hpackctx_size(ctx), new_max)
+    nm = (0 if (new_max < 0) else new_max)
+    ev = acr_h2_hpack__hpack_evict(acr_h2_hpack__hpackctx_entries(ctx), acr_h2_hpack__hpackctx_size(ctx), nm)
     return acr_h2_hpack__make_hpackctx(
         head(ev),
         tail(ev),
-        new_max,
+        nm,
         acr_h2_hpack__hpackctx_proto_max_size(ctx),
         acr_h2_hpack__hpackctx_huff(ctx),
         acr_h2_hpack__hpackctx_pending_upd(ctx),
