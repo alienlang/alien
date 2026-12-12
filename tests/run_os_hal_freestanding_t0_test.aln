@@ -4,17 +4,22 @@
 ;;; Verifies docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.1 and 10 end-to-end on x86-64-none and aarch64-none:
 ;;;   1. Runs examples/alien_os/hal/t0_freestanding_build.aln --json and checks all footprint/stack/symbol caps.
 ;;;   2. Links the exact emitted T0 unprivileged .bin bytes into a freestanding C runner on BOTH native x86-64
-;;;      and AArch64 (qemu-aarch64), exercising all T0 driver leaves and >= 50 live differential parity vectors
-;;;      across all 15 T0 policy roots against Lean-proven lib/os_dev_access.aln.
-;;;   3. Runs 4 negative self-tests: undefined symbol link reject, forbidden hal_t0_flash_erase audit reject,
-;;;      > 4 KiB static stack mutant reject (x64 + a64), and privileged D4a --strict-unpriv MIR reject.
-;;; Usage: tests/run_os_hal_freestanding_t0_test.aln [--require-a64]
+;;;      and AArch64 (qemu-aarch64), exercising all T0 driver leaves (including canonical os_time/time-page-encode
+;;;      v2 AOSTP1, SPI buf[0] opcode enforcement, 16550 zero-divisor rejection, CMOS BCD, reset/PSCI, SBSA refresh)
+;;;      and >= 50 live differential parity vectors across all 15 T0 policy roots against lib/os_dev_access.aln.
+;;;   3. Runs 9 negative self-tests (NEG-1..NEG-9): undefined link, forbidden flash/spinor symbols, >4 KiB stack,
+;;;      priv D4a --strict-unpriv reject, x64 enter, indirect jmp/br, tail-call overflow/cycle, and .word/neg-add.
+;;; Usage: tests/run_os_hal_freestanding_t0_test.aln [--require-a64] [--require-tools]
 
 (import str :as s)
 (import sh :as sh)
 (import sjson :as sj)
+(import result :as res)
 (import os_dev_access :as acc)
 (import os_hal_leaf :as hl)
+(import os_hal_types :as ht)
+(import os_hal_core :as hc)
+(import os_time :as tm)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Helpers & Tool Discovery
@@ -228,16 +233,46 @@
       (emit-c-vec 15 '(1 1 0 0 0 0 1) (eval-flash-out '(1 1 0 0 0 0 1)))
       (emit-c-vec 15 '(2 1 0 0 0 1 0) (eval-flash-out '(2 1 0 0 0 1 0))))))
 
-;; Emit the complete C header containing live os_dev_access parity vectors.
+;; Format a byte string as comma-separated C uint8_t initializers.
+(def- fmt-c-bytes-loop ((bs str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (fmt-c-bytes-loop bs (fx+ i 1) n
+      (strbuf-push-str! sb (cat (if (fx= i 0) "" ", ") (str (byte bs i)) "U")))))
+
+;; Build a canonical 120-byte AOSTP1 v2 TimePage via os_time/time-page-encode.
+(def- build-canonical-tp-v2 () -> (pair str i64)
+  (let* ((cfg (tm/make-timeconfig 1 1749999000000 604800000 86400000 50 50 t))
+         (tsc (ht/make-clocksource (tm/CLK-TSC) 1000000000 64 50 t nil 0 50
+                (lambda () (ht/drv-idle-state))
+                (lambda (st _ev) (ht/drv-finish st (hc/hal-ok (ht/DvNone) 0)))))
+         (mc0 (res/ok-val (tm/time-mono-init tsc 0 0 4294967 32 0)))
+         (mc1 (res/ok-val (tm/time-mono-extend-counter mc0 1000000000)))
+         (tb0 (res/ok-val (tm/time-broker-init cfg 1000000 1749999000000 1749999000000)))
+         (tb1 (res/ok-val (tm/time-apply-sample tb0 1000000 (tm/TQ-AUTH) 1750000000000 1750000001000 1 t)))
+         (s0 (res/ok-val (tm/time-page-slot-init (tm/TP-CLASS-WALL))))
+         (s1 (res/ok-val (tm/time-page-publish s0 tb1 mc1 1000000000)))
+         (s2 (res/ok-val (tm/time-page-publish s1 tb1 mc1 1000000000)))
+         (pg (res/ok-val (tm/time-page-decode (tm/timepageslot-bytes s2))))
+         (raw (res/ok-val (tm/time-page-encode pg))))
+    (cons raw (tm/timepage-utc-lo-ms pg))))
+
+;; Emit the complete C header containing live os_dev_access parity vectors and canonical AOSTP1 v2 bytes.
 (def- gen-parity-header () -> str
-  (cat "#include <stdint.h>\n"
-       "typedef struct { int op; int nw; int64_t w[24]; int64_t exp; } PolicyVec;\n"
-       "static const PolicyVec kPolicyVecs[] = {\n"
-       (gen-parity-part-a)
-       (gen-parity-part-b)
-       (gen-parity-part-c)
-       "};\n"
-       "static const int kNumPolicyVecs = (int)(sizeof(kPolicyVecs) / sizeof(kPolicyVecs[0]));\n"))
+  (let* ((tp (build-canonical-tp-v2))
+         (tp-raw (car tp))
+         (tp-lo (cdr tp)))
+    (cat "#include <stdint.h>\n"
+         "static const uint8_t kCanonicalTimePageV2[120] = {"
+         (fmt-c-bytes-loop tp-raw 0 (len tp-raw) (strbuf-new 600)) "};\n"
+         "static const int64_t kCanonicalTimePageLoMs = " (str tp-lo) "LL;\n"
+         "typedef struct { int op; int nw; int64_t w[24]; int64_t exp; } PolicyVec;\n"
+         "static const PolicyVec kPolicyVecs[] = {\n"
+         (gen-parity-part-a)
+         (gen-parity-part-b)
+         (gen-parity-part-c)
+         "};\n"
+         "static const int kNumPolicyVecs = (int)(sizeof(kPolicyVecs) / sizeof(kPolicyVecs[0]));\n")))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Freestanding C Runner Source (Portable x86-64 + AArch64, Zero Libc)
@@ -265,6 +300,7 @@
        "  b[5]=(char)('0'+(code/100)%10); b[6]=(char)('0'+(code/10)%10); b[7]=(char)('0'+code%10);\n"
        "  sys_write(1, b, 9); sys_exit(code); }\n"
        "static void zfill(uint8_t *p, int n) { for (int i=0;i<n;i++) p[i]=0; }\n"
+       "static void cpy(uint8_t *d, const uint8_t *s, int n) { for (int i=0;i<n;i++) d[i]=s[i]; }\n"
        "static void wr32(uint8_t *p, int off, uint32_t v) {\n"
        "  p[off]=v&255; p[off+1]=(v>>8)&255; p[off+2]=(v>>16)&255; p[off+3]=(v>>24)&255; }\n"
        "static uint32_t rd32(const uint8_t *p, int off) {\n"
@@ -282,8 +318,10 @@
        "extern int64_t hal_t0_gpio_pl061_irq_ack(uint8_t*,int64_t,int64_t);\n"
        "extern int64_t hal_t0_time_mono_us(int64_t,int64_t,int64_t,int64_t,int64_t);\n"
        "extern int64_t hal_t0_time_pl031_read_s(const uint8_t*,int64_t);\n"
+       "extern int64_t hal_t0_rtc_cmos_bcd_to_bin(int64_t);\n"
        "extern int64_t hal_t0_time_page_read(const uint8_t*,int64_t,int64_t);\n"
-       "extern int64_t hal_t0_wdt_sbsa_pet(uint8_t*,int64_t,uint8_t*,int64_t,int64_t,int64_t);\n"
+       "extern int64_t hal_t0_wdt_sbsa_refresh(uint8_t*,int64_t,uint8_t*,int64_t,int64_t);\n"
+       "extern int64_t hal_t0_power_reset_fid_ok(int64_t,int64_t);\n"
        "extern int64_t hal_t0_quarantine_enter(uint8_t*,int64_t);\n"
        "extern int64_t hal_t0_quarantine_is_set(const uint8_t*,int64_t);\n"
        "extern int64_t hal_t0_spi_ro_opcode_ok(int64_t);\n"
@@ -305,11 +343,12 @@
        "extern int64_t hal_t0_acc_flash_ro_op_ok(const uint8_t*,int64_t);\n"
        "extern int64_t hal_t0_acc_flash_outcome(const uint8_t*,int64_t);\n"))
 
-;; Return C driver test function testing UART, GPIO, Time/RTC/AOSTP1, WDT/Quarantine, and RO SPI.
+;; Return C driver test function testing UART, GPIO, Time/RTC/AOSTP1 v2, WDT/Reset/Quarantine, and RO SPI.
 (def- c-runner-drivers () -> str
   (cat "static void test_drivers(void) {\n"
        "  static uint8_t u16[16] __attribute__((aligned(8))); zfill(u16, 16);\n"
        "  if (hal_t0_uart_16550_init(u16, 4, 12, 0) != -1) fail_at(10);\n"
+       "  if (hal_t0_uart_16550_init(u16, 8, 0, 0) != -2) fail_at(17);\n"
        "  if (hal_t0_uart_16550_init(u16, 8, 12, 0) != 0) fail_at(11);\n"
        "  if (u16[3] != 3 || u16[2] != 7 || u16[4] != 3) fail_at(12);\n"
        "  if (hal_t0_uart_16550_tx(u16, 8, 'A') != -2) fail_at(13);\n"
@@ -331,20 +370,27 @@
        "  if (hal_t0_gpio_pl061_irq_ack(gp, 1056, 0x3C) != 0 || rd32(gp, 1052) != 0x3C) fail_at(34);\n"
        "  if (hal_t0_time_mono_us(2000, 1000, 1000000, 20, 500) != (500 + ((1000LL*1000000LL)>>20))) fail_at(40);\n"
        "  if (hal_t0_time_mono_us(500, 1000, 1, 0, 0) != -1) fail_at(41);\n"
+       "  if (hal_t0_time_mono_us(-1, 0, 1, 0, 0) != -1 || hal_t0_time_mono_us(100, -50, 1, 0, 0) != -1) fail_at(49);\n"
        "  static uint8_t rtc[8] __attribute__((aligned(8))); wr32(rtc, 0, 1735689600U);\n"
        "  if (hal_t0_time_pl031_read_s(rtc, 4) != 1735689600LL) fail_at(42);\n"
-       "  static uint8_t tp[128] __attribute__((aligned(8))); zfill(tp, 128);\n"
-       "  wr64(tp, 0, 5709713217ULL); wr64(tp, 8, 2); wr64(tp, 56, 1700000); wr64(tp, 64, 1700500);\n"
-       "  wr64(tp, 72, 1600000); wr64(tp, 96, 5000000);\n"
-       "  if (hal_t0_time_page_read(tp, 120, 4000000) != 1700000) fail_at(43);\n"
-       "  wr64(tp, 8, 3); if (hal_t0_time_page_read(tp, 120, 4000000) != -1) fail_at(44);\n"
-       "  wr64(tp, 8, 2); if (hal_t0_time_page_read(tp, 120, 5000001) != -1) fail_at(45);\n"
-       "  wr64(tp, 0, 5709713218ULL); if (hal_t0_time_page_read(tp, 120, 4000000) != -1) fail_at(46);\n"
-       "  wr64(tp, 0, 5709713217ULL); wr64(tp, 56, 1800000); if (hal_t0_time_page_read(tp, 120, 4000000) != -1) fail_at(47);\n"
-       "  wr64(tp, 56, 1700000); wr64(tp, 72, 0); if (hal_t0_time_page_read(tp, 120, 4000000) != -1) fail_at(48);\n"
+       "  if (hal_t0_rtc_cmos_bcd_to_bin(0x59) != 59 || hal_t0_rtc_cmos_bcd_to_bin(0x00) != 0) fail_at(55);\n"
+       "  if (hal_t0_rtc_cmos_bcd_to_bin(0x0A) != -1 || hal_t0_rtc_cmos_bcd_to_bin(0xA0) != -1) fail_at(56);\n"
+       "  static uint8_t tp[128] __attribute__((aligned(16)));\n"
+       "  cpy(tp, kCanonicalTimePageV2, 120);\n"
+       "  if (hal_t0_time_page_read(tp, 120, 500000) != kCanonicalTimePageLoMs) fail_at(43);\n"
+       "  wr64(tp, 8, 3); if (hal_t0_time_page_read(tp, 120, 500000) != -1) fail_at(44);\n"
+       "  cpy(tp, kCanonicalTimePageV2, 120);\n"
+       "  if (hal_t0_time_page_read(tp, 120, 1000000001LL) != -1) fail_at(45);\n"
+       "  wr64(tp, 0, 5709713217ULL); if (hal_t0_time_page_read(tp, 120, 500000) != -1) fail_at(46);\n"
+       "  cpy(tp, kCanonicalTimePageV2, 120);\n"
+       "  wr64(tp, 56, 9999999999999ULL); if (hal_t0_time_page_read(tp, 120, 500000) != -1) fail_at(47);\n"
+       "  cpy(tp, kCanonicalTimePageV2, 120);\n"
+       "  wr64(tp, 72, 0); if (hal_t0_time_page_read(tp, 120, 500000) != -1) fail_at(48);\n"
        "  static uint8_t wc[32] __attribute__((aligned(8))), wr[8] __attribute__((aligned(8))); zfill(wc,32); zfill(wr,8);\n"
-       "  if (hal_t0_wdt_sbsa_pet(wc, 24, wr, 4, 0x12345678, 0x00000009) != 0) fail_at(50);\n"
-       "  if (rd32(wc,16)!=0x12345678 || rd32(wc,20)!=9 || rd32(wc,0)!=1) fail_at(51);\n"
+       "  if (hal_t0_wdt_sbsa_refresh(wc, 16, wr, 4, 0x12345678) != 0) fail_at(50);\n"
+       "  if (rd32(wc, 8) != 0x12345678 || hal_t0_wdt_sbsa_refresh(wc, 8, wr, 4, 1) != -1) fail_at(51);\n"
+       "  if (hal_t0_power_reset_fid_ok(1, 6)!=1 || hal_t0_power_reset_fid_ok(1, 14)!=1 || hal_t0_power_reset_fid_ok(1, 4)!=0) fail_at(57);\n"
+       "  if (hal_t0_power_reset_fid_ok(2, 0x84000008LL)!=1 || hal_t0_power_reset_fid_ok(2, 0x84000009LL)!=1 || hal_t0_power_reset_fid_ok(2, 0)!=0) fail_at(58);\n"
        "  static uint8_t ql[16] __attribute__((aligned(8))); zfill(ql, 16);\n"
        "  if (hal_t0_quarantine_is_set(ql, 8) != 0) fail_at(52);\n"
        "  if (hal_t0_quarantine_enter(ql, 8) != 1 || hal_t0_quarantine_is_set(ql, 8) != 1) fail_at(53);\n"
@@ -354,9 +400,11 @@
        "  if (hal_t0_spi_ro_opcode_ok(2)!=0 || hal_t0_spi_ro_opcode_ok(32)!=0 || hal_t0_spi_ro_opcode_ok(82)!=0 ||\n"
        "      hal_t0_spi_ro_opcode_ok(216)!=0 || hal_t0_spi_ro_opcode_ok(199)!=0) fail_at(62);\n"
        "  static uint8_t sp[16] __attribute__((aligned(8))); uint8_t sbuf[4] = {0x9F, 0, 0, 0};\n"
-       "  zfill(sp, 16); wr32(sp, 12, 6);\n"
+       "  uint8_t evil_buf[4] = {0xD8, 0, 0, 0}; zfill(sp, 16); wr32(sp, 12, 6);\n"
        "  if (hal_t0_spi_pl022_xfer_ro(sp, 16, 2, sbuf, 4, 4) != -2) fail_at(63);\n"
        "  if (hal_t0_spi_pl022_xfer_ro(sp, 16, 32, sbuf, 4, 4) != -2) fail_at(64);\n"
+       "  if (hal_t0_spi_pl022_xfer_ro(sp, 16, 3, evil_buf, 4, 4) != -2 || rd32(sp, 8) != 0) fail_at(68);\n"
+       "  if (hal_t0_spi_pl022_xfer_ro(sp, 16, 3, sbuf, 4, 0) != -1) fail_at(69);\n"
        "  if (hal_t0_spi_pl022_xfer_ro(sp, 16, 159, sbuf, 4, 4) != 4 || sbuf[0] != 0x9F) fail_at(65);\n"
        "  if (hal_t0_boot_slot_read_check(4096, 8192, 0, 4096, 65536) != 1) fail_at(66);\n"
        "  if (hal_t0_boot_slot_read_check(4096, 8192, 4097, 4096, 65536) != 0) fail_at(67);\n"
@@ -431,7 +479,7 @@
            (emit-bin-asm-loop leaves (strbuf-new 2048))))
     (let* ((r1 (sh/exec-timeout 30 nil (list clang (cat "--target=" ctgt) "-c" asm-p "-o" asm-o) ""))
            (r2 (sh/exec-timeout 30 nil (list clang (cat "--target=" ctgt) "-ffreestanding" "-fno-builtin"
-                                             "-fno-stack-protector" "-O2" "-I" work
+                                             "-fno-stack-protector" "-mgeneral-regs-only" "-O2" "-I" work
                                              "-c" (cat work "/t0_runner.c") "-o" c-o) ""))
            (r3 (sh/exec-timeout 30 nil (list lld "-static" "--no-undefined" "-o" elf-p c-o asm-o) "")))
       (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
@@ -525,6 +573,94 @@
         (progn (print "[PASS] NEG-4: privileged D4a leaves rejected by alien-ir-verify --strict-unpriv") t)
         (progn (print-err (cat "[FAIL] NEG-4: priv MIR passed --strict-unpriv: " (at r2 1) (at r2 2))) nil)))))
 
+;; Assemble asm-src, link with ld.lld, and assert t0_freestanding_build --audit-elf rejects it with expect-sub.
+(def- audit-asm-must-fail ((clang str) (lld str) (work str) (tag str) (arch str)
+                           (asm-src str) (expect-sub str)) -> bool (!fs !exec)
+  (let* ((s-p (cat work "/" tag ".S"))
+         (o-p (cat work "/" tag ".o"))
+         (e-p (cat work "/" tag ".elf"))
+         (ctgt (if (equal arch "x64") "x86_64-none-elf" "aarch64-none-elf")))
+    (write-file s-p asm-src)
+    (let* ((r1 (sh/exec-timeout 20 nil (list clang (cat "--target=" ctgt) "-c" s-p "-o" o-p) ""))
+           (r2 (sh/exec-timeout 20 nil (list lld "--no-undefined" "-o" e-p o-p) ""))
+           (r3 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib"
+                                             "examples/alien_os/hal/t0_freestanding_build.aln"
+                                             "--audit-elf" e-p "--arch" arch) "")))
+      (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (not (fx= (at r3 0) 0))
+           (s/contains (at r3 2) expect-sub)))))
+
+;; NEG-5: expanded flash-write and spinor-program forbidden symbols must be rejected by auditor.
+(def- run-neg5-forbid-ext ((clang str) (lld str) (work str)) -> bool (!io !fs !exec)
+  (let* ((ok1 (audit-asm-must-fail clang lld work "neg5a" "x64"
+                (cat ".text\n.globl _start\n.type _start, %function\n_start:\n  call hal_t0_flash_write\n  ret\n"
+                     ".globl hal_t0_flash_write\n.type hal_t0_flash_write, %function\nhal_t0_flash_write:\n  ret\n")
+                "forbidden"))
+         (ok2 (audit-asm-must-fail clang lld work "neg5b" "x64"
+                (cat ".text\n.globl _start\n.type _start, %function\n_start:\n  call hal_spinor_page_program\n  ret\n"
+                     ".globl hal_spinor_page_program\n.type hal_spinor_page_program, %function\nhal_spinor_page_program:\n  ret\n")
+                "forbidden")))
+    (if (and ok1 ok2)
+      (progn (print "[PASS] NEG-5: hal_t0_flash_write and hal_spinor_page_program rejected by auditor") t)
+      (progn (print-err "[FAIL] NEG-5: expanded forbidden flash/spinor symbol not rejected") nil))))
+
+;; NEG-6: x86-64 enter $8192, $0 must be rejected by static stack analyzer.
+(def- run-neg6-enter ((clang str) (lld str) (work str)) -> bool (!io !fs !exec)
+  (let ((ok (audit-asm-must-fail clang lld work "neg6" "x64"
+              ".text\n.globl _start\n.type _start, %function\n_start:\n  enter $8192, $0\n  leave\n  ret\n"
+              "enter")))
+    (if ok
+      (progn (print "[PASS] NEG-6: x86-64 enter $8192, $0 rejected by static stack analyzer") t)
+      (progn (print-err "[FAIL] NEG-6: x86-64 enter instruction not rejected") nil))))
+
+;; NEG-7: indirect jump (x86-64 jmp *%rax and AArch64 br x0) must be rejected by auditor.
+(def- run-neg7-indirect ((clang str) (lld str) (work str) (has-a64 bool)) -> bool (!io !fs !exec)
+  (let* ((okx (audit-asm-must-fail clang lld work "neg7x" "x64"
+                ".text\n.globl _start\n.type _start, %function\n_start:\n  jmp *%rax\n"
+                "indirect"))
+         (oka (if (not has-a64)
+                t
+                (audit-asm-must-fail clang lld work "neg7a" "a64"
+                  ".text\n.globl _start\n.type _start, %function\n_start:\n  br x0\n"
+                  "indirect"))))
+    (if (and okx oka)
+      (progn (print (if has-a64
+                      "[PASS] NEG-7: indirect jump (x64 jmp *%rax + a64 br x0) rejected by auditor"
+                      "[PASS] NEG-7: indirect jump (x64 jmp *%rax) rejected by auditor")) t)
+      (progn (print-err "[FAIL] NEG-7: indirect jump not rejected") nil))))
+
+;; NEG-8: x86-64 direct tail-call stack overflow (> 4 KiB) and tail-call cycle must be rejected.
+(def- run-neg8-tailcall ((clang str) (lld str) (work str)) -> bool (!io !fs !exec)
+  (let* ((ok-ovf (audit-asm-must-fail clang lld work "neg8a" "x64"
+                   (cat ".text\n.globl _start\n.type _start, %function\n_start:\n"
+                        "  sub $3072, %rsp\n  call f1\n  add $3072, %rsp\n  ret\n"
+                        ".globl f1\n.type f1, %function\nf1:\n  jmp f2\n"
+                        ".globl f2\n.type f2, %function\nf2:\n  sub $1536, %rsp\n  add $1536, %rsp\n  ret\n")
+                   "stack exceeds 4 KiB"))
+         (ok-cyc (audit-asm-must-fail clang lld work "neg8b" "x64"
+                   (cat ".text\n.globl _start\n.type _start, %function\n_start:\n  call f1\n  ret\n"
+                        ".globl f1\n.type f1, %function\nf1:\n  jmp f2\n"
+                        ".globl f2\n.type f2, %function\nf2:\n  jmp f1\n")
+                   "cycle")))
+    (if (and ok-ovf ok-cyc)
+      (progn (print "[PASS] NEG-8: x86-64 tail-call overflow (> 4 KiB) and tail-call cycle rejected") t)
+      (progn (print-err "[FAIL] NEG-8: tail-call overflow or cycle not rejected") nil))))
+
+;; NEG-9: .word directive in .text (AArch64) and unmodelled negative add $-8192, %rsp (x64) must be rejected.
+(def- run-neg9-unmodelled ((clang str) (lld str) (work str) (has-a64 bool)) -> bool (!io !fs !exec)
+  (let* ((ok-add (audit-asm-must-fail clang lld work "neg9x" "x64"
+                   ".text\n.globl _start\n.type _start, %function\n_start:\n  add $-8192, %rsp\n  add $8192, %rsp\n  ret\n"
+                   "add imm"))
+         (ok-wrd (if (not has-a64)
+                   t
+                   (audit-asm-must-fail clang lld work "neg9a" "a64"
+                     ".text\n.globl _start\n.type _start, %function\n_start:\n  .word 0xf100047f\n"
+                     ".word"))))
+    (if (and ok-add ok-wrd)
+      (progn (print (if has-a64
+                      "[PASS] NEG-9: unmodelled x64 add $-8192, %rsp and a64 .word in .text rejected"
+                      "[PASS] NEG-9: unmodelled x64 add $-8192, %rsp rejected")) t)
+      (progn (print-err "[FAIL] NEG-9: unmodelled stack add or .word in .text not rejected") nil))))
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Main Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -538,29 +674,45 @@
          (lc (map-get-or m "leaf_count" 0))
          (un (map-get-or m "undef_symbols" 1))
          (fb (map-get-or m "forbidden_symbols" 1))
+         (oa (map-get-or m "outside_allowlist" 1))
          (ok (and (fx> tb 2000) (fx<= tb 24576) (fx<= db 8192) (fx<= sb 4096)
-                  (fx>= lc 60) (fx= un 0) (fx= fb 0))))
+                  (fx>= lc 60) (fx= un 0) (fx= fb 0) (fx= oa 0))))
     (if ok
       (progn
         (print (cat "[PASS] " label ": .text=" (str tb) " B, .rodata+.data+.bss=" (str db)
-                    " B, stack=" (str sb) " B, leaves=" (str lc) ", undef=0, forbidden=0"))
+                    " B, stack=" (str sb) " B, leaves=" (str lc) ", undef=0, forbidden=0, outside=0"))
         t)
       (progn (print-err (cat "[FAIL] " label " metrics out of T0 budget")) nil))))
 
 ;; Execute the complete freestanding T0 HAL verification and differential parity suite.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((req-a64 (has-flag-p (cdr (sys-argv)) "--require-a64"))
+  (let* ((args (cdr (sys-argv)))
+         (req-a64 (has-flag-p args "--require-a64"))
+         (req-tools (or req-a64 (has-flag-p args "--require-tools")))
          (clang (find-tool "clang"))
          (lld (find-tool "ld.lld"))
-         (qemu (find-tool "qemu-aarch64")))
-    (if (or (fx= (len clang) 0) (fx= (len lld) 0))
-      (progn (print-err "ERROR: clang or ld.lld not found") 1)
+         (readelf (find-tool "readelf"))
+         (nm (find-tool "nm"))
+         (objdump (find-tool "objdump"))
+         (qemu (find-tool "qemu-aarch64"))
+         (miss (cond ((fx= (len clang) 0) "clang")
+                     ((fx= (len lld) 0) "ld.lld")
+                     ((fx= (len readelf) 0) "readelf")
+                     ((fx= (len nm) 0) "nm")
+                     ((fx= (len objdump) 0) "objdump")
+                     (t ""))))
+    (if (fx> (len miss) 0)
+      (if req-tools
+        (progn (print-err (cat "[FAIL] required host tool not found: " miss)) 1)
+        (progn (print (cat "[SKIP] run_os_hal_freestanding_t0_test: " miss " not found")) 0))
       (sh/with-temp-dir "t0-hal-test-"
         (lambda ((work str)) -> i64
           (let* ((bargv0 (list "build/alien-run" "--lib-dir" "lib"
                                "examples/alien_os/hal/t0_freestanding_build.aln"
                                "--json" "--out-dir" work))
-                 (bargv (if req-a64 (append bargv0 (list "--require-a64")) bargv0))
+                 (bargv (cond (req-a64 (append bargv0 (list "--require-a64")))
+                              (req-tools (append bargv0 (list "--require-tools")))
+                              (t bargv0)))
                  (br (sh/exec-timeout 180 nil bargv "")))
             (if (not (fx= (at br 0) 0))
               (progn (print-err (cat "[FAIL] t0_freestanding_build: " (at br 1) (at br 2))) 1)
@@ -586,7 +738,12 @@
                        (n1 (run-neg1-undef clang lld work))
                        (n2 (run-neg2-forbidden clang lld work))
                        (n3 (run-neg3-stack clang lld work has-a64))
-                       (n4 (run-neg4-priv-mir work)))
-                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4)
+                       (n4 (run-neg4-priv-mir work))
+                       (n5 (run-neg5-forbid-ext clang lld work))
+                       (n6 (run-neg6-enter clang lld work))
+                       (n7 (run-neg7-indirect clang lld work has-a64))
+                       (n8 (run-neg8-tailcall clang lld work))
+                       (n9 (run-neg9-unmodelled clang lld work has-a64)))
+                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9)
                     (progn (print "=== T0 FREESTANDING HW-HAL SUITE: ALL CHECKS PASSED ===") 0)
                     (progn (print-err "=== T0 FREESTANDING HW-HAL SUITE: FAILED ===") 1)))))))))))
