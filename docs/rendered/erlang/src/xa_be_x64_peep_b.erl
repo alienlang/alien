@@ -6122,12 +6122,16 @@ xa_be_x64_st_slot_dead_p(Xs, Off, Fuel) ->
                     (al_nth(1, Ins) =:= 5) andalso
                     (al_nth(2, Ins) =:= Off)) of
                     true -> true;
-                    false -> case ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(3, Ins) =:= Off)) of
-                        true -> nil;
-                        false -> case al_truthy(case Op of
-                            AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 77; AlCase_1 =:= 142; AlCase_1 =:= 148; AlCase_1 =:= 163; AlCase_1 =:= 183 -> true;
-                            _ -> nil
-                        end) of
+                    false -> case ((Op =:= 2) andalso
+                        (al_nth(2, Ins) =:= 5) andalso
+                        ((al_nth(3, Ins) >= al_wrap((Off + 8))) orelse (al_wrap((al_nth(3, Ins) + 8)) =< Off))) of
+                        true -> xa_be_x64_st_slot_dead_p(al_cdr(Xs), Off, al_wrap((Fuel - 1)));
+                        false -> case (al_truthy(case Op of
+                                AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 77; AlCase_1 =:= 142; AlCase_1 =:= 148; AlCase_1 =:= 163; AlCase_1 =:= 183 -> true;
+                                _ -> nil
+                            end) andalso
+                            (not (((Op =:= 1) orelse (Op =:= 14)) andalso (al_nth(2, Ins) =:= 5))) andalso
+                            (not ((Op =:= 148) andalso ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5))))) of
                             true -> xa_be_x64_st_slot_dead_p(al_cdr(Xs), Off, al_wrap((Fuel - 1)));
                             false -> nil
                         end

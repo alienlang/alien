@@ -2744,6 +2744,12 @@ fun xaBeA64OwnSource(ins: Any?, iv: Any?, dv: Any?, nth: Any?): Any? {
         ((member(ins.first, listOf("mov-rr", "fmov-dd"))) != null && kw >= 0L) -> {
             return kw
         }
+        (kw >= 0L && iv[kw.toInt()] == ins) -> {
+            return kw
+        }
+        km0 >= 0L -> {
+            return km0
+        }
         (kw >= 0L && iv[kw.toInt()].first == ins.first) -> {
             return kw
         }

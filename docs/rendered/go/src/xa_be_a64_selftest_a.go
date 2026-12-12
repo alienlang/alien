@@ -2865,6 +2865,22 @@ func xaBeA64TdX1617Selftest() any {
 	ownOin := []any{o4, o5, o6, []any{6, 7, nil}, o8, o10, o10}
 	ownOut := []any{iSt, []any{alSym("ldr-x"), 19, 0, 24}, []any{alSym("add-i"), 20, 20, 8}, iB}
 	ownRes := xaBeA64OwnStep(ownIn, ownOin, ownOut)
+	o56 := []any{56, 0, nil}
+	o57 := []any{57, 0, nil}
+	o59 := []any{59, 0, nil}
+	ldIn := []any{
+		iSt,
+		[]any{alSym("ldur-x"), 0, 21, 35},
+		[]any{alSym("ldur-x"), 1, 21, 43},
+		[]any{alSym("mov-rr"), 2, 1},
+		[]any{alSym("mov-rr"), 1, 0},
+		iB,
+	}
+	ldRes := xaBeA64OwnStep(
+		ldIn,
+		[]any{o4, o56, o57, o59, o59, o10},
+		[]any{iSt, []any{alSym("ldur-x"), 1, 21, 35}, []any{alSym("ldur-x"), 2, 21, 43}, iB},
+	)
 	return ((xaBeA64PeepFoldTailDiamond(br, tdX16, 10, ref, bm) == nil) &&
 		(xaBeA64PeepFoldTailDiamond(br, tdX17, 10, ref, bm) == nil) &&
 		(xaBeA64PeepFoldTailDiamond(br, tdMovk, 10, ref, bm) == nil) &&
@@ -2872,7 +2888,9 @@ func xaBeA64TdX1617Selftest() any {
 		pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10, ref, bm)) &&
 		pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10, ref, bm)) &&
 		alEqual(nth(1, ownRes), o6) &&
-		alEqual(nth(2, ownRes), o8))
+		alEqual(nth(2, ownRes), o8) &&
+		alEqual(nth(1, ldRes), o56) &&
+		alEqual(nth(2, ldRes), o57))
 }
 
 // Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)

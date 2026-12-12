@@ -5292,7 +5292,7 @@ pub fn xa_be_x64_lv_rw_extra(ins: Val, op: Val, rem: Val, o0: Val, o0_op: Val, l
 }
 
 /// Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-/// proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+/// proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
 pub fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> Val {
     if xs.is_none() {
         cons(true, slot_ok)
@@ -5303,11 +5303,38 @@ pub fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> V
             None
         } else if (!al_truthy(&(slot_ok))) {
             xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
+        } else if (al_truthy(&({
+                match op {
+                    0 | 5 | 6 | 7 | 8 | 9 | 21 | 59 => {
+                        true
+                    }
+                    _ => {
+                        None
+                    }
+                }
+            })) ||
+            (ins == vec![18, 5]) ||
+            (ins == vec![19, 5]) ||
+            (ins == vec![1, 5, 4]) ||
+            (ins == vec![1, 4, 5]) ||
+            ((ins == vec![14, 11, 5, 16]) && pairp(tail(xs)) && (head(tail(xs)) == vec![71, 224, 11])) ||
+            ((op == 14) &&
+                (nth(2, ins) == 5) &&
+                (nth(3, ins) >= gc_lo) &&
+                pairp(tail(xs)) &&
+                ((head(head(tail(xs))) == 9) ||
+                    ((head(tail(xs)) == vec![163, 11, 11]) &&
+                        pairp(tail(tail(xs))) &&
+                        (nth(2, xs) == vec![71, 224, 11]) &&
+                        pairp(tail(tail(tail(xs)))) &&
+                        (head(nth(3, xs)) == 9))))) {
+            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)
         } else if (((op == 2) || (op == 3) || (op == 142)) &&
             ((if (op == 2) { nth(2, ins) } else { nth(1, ins) }) == 5) &&
-            (!((op == 3) && (nth(3, ins) == 5)))) {
+            (!((op == 3) && (nth(3, ins) == 5))) &&
+            (!((op == 2) && (nth(1, ins) == 5)))) {
             let off = (if (op == 2) { nth(3, ins) } else { nth(2, ins) });
-            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, ((off >= gc_lo) || ((off >= safe_min) && ((off & 7) == 0))))
+            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, (((off & 7) == 0) && ((off >= gc_lo) || (off >= safe_min))))
         } else if (al_truthy(&({
                 match op {
                     54 | 55 | 243 | 244 => {
@@ -5318,53 +5345,10 @@ pub fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> V
                     }
                 }
             })) ||
-            ((op == 1) && (!(nth(1, ins) == 4)) && (nth(2, ins) == 5)) ||
-            ((op == 3) && (nth(3, ins) == 5)) ||
-            ((op == 14) && (nth(2, ins) == 5) && (nth(3, ins) < gc_lo)) ||
-            (al_truthy(&({
-                    match op {
-                        40 | 42 | 44 | 120 | 148 | 187 | 196 | 197 | 210 | 246 | 247 => {
-                            true
-                        }
-                        _ => {
-                            None
-                        }
-                    }
-                })) &&
-                ((nth(2, ins) == 5) || (nth(3, ins) == 5))) ||
-            (al_truthy(&({
-                    match op {
-                        41 | 43 | 45 | 188 | 190 | 211 | 248 => {
-                            true
-                        }
-                        _ => {
-                            None
-                        }
-                    }
-                })) &&
-                ((nth(1, ins) == 5) || (nth(2, ins) == 5))) ||
-            (al_truthy(&({
-                    match op {
-                        38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 | 171 | 245 => {
-                            true
-                        }
-                        _ => {
-                            None
-                        }
-                    }
-                })) &&
-                (nth(2, ins) == 5)) ||
-            (al_truthy(&({
-                    match op {
-                        39 | 72 | 73 | 74 | 96 | 98 | 107 | 115 | 122 | 128 | 136 | 144 | 151 => {
-                            true
-                        }
-                        _ => {
-                            None
-                        }
-                    }
-                })) &&
-                (nth(1, ins) == 5))) {
+            (((op == 2) || (op == 3) || (op == 142)) &&
+                ((if (op == 2) { nth(2, ins) } else { nth(1, ins) }) == 4)) ||
+            (!((xa_be_x64_lv_step(ins, 0, None, None, None, 0) & 32) == 0)) ||
+            ((xa_be_x64_lv_step(ins, 131071, None, None, None, 65535) & 32) == 0)) {
             xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
         } else {
             xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)

@@ -4748,9 +4748,13 @@ def xa_be_x64_st_slot_dead_p(xs, off, fuel: int):
             al_num_eq(nth(1, ins), 5) and
             al_num_eq(nth(2, ins), off)):
             return True
-        elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and al_num_eq(nth(3, ins), off)):
-            return None
-        elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 1) or al_equal(__xar_k, 2) or al_equal(__xar_k, 3) or al_equal(__xar_k, 4) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 14) or al_equal(__xar_k, 23) or al_equal(__xar_k, 24) or al_equal(__xar_k, 25) or al_equal(__xar_k, 26) or al_equal(__xar_k, 27) or al_equal(__xar_k, 31) or al_equal(__xar_k, 32) or al_equal(__xar_k, 33) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) or al_equal(__xar_k, 37) or al_equal(__xar_k, 61) or al_equal(__xar_k, 62) or al_equal(__xar_k, 77) or al_equal(__xar_k, 142) or al_equal(__xar_k, 148) or al_equal(__xar_k, 163) or al_equal(__xar_k, 183) else None))(op)):
+        elif (al_num_eq(op, 2) and
+            al_num_eq(nth(2, ins), 5) and
+            ((nth(3, ins) >= al_wrap((off + 8))) or (al_wrap((nth(3, ins) + 8)) <= off))):
+            return xa_be_x64_st_slot_dead_p(tail(xs), off, al_wrap((fuel - 1)))
+        elif (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 1) or al_equal(__xar_k, 3) or al_equal(__xar_k, 4) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 14) or al_equal(__xar_k, 23) or al_equal(__xar_k, 24) or al_equal(__xar_k, 25) or al_equal(__xar_k, 26) or al_equal(__xar_k, 27) or al_equal(__xar_k, 31) or al_equal(__xar_k, 32) or al_equal(__xar_k, 33) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) or al_equal(__xar_k, 37) or al_equal(__xar_k, 61) or al_equal(__xar_k, 62) or al_equal(__xar_k, 77) or al_equal(__xar_k, 142) or al_equal(__xar_k, 148) or al_equal(__xar_k, 163) or al_equal(__xar_k, 183) else None))(op)) and
+            (not ((al_num_eq(op, 1) or al_num_eq(op, 14)) and al_num_eq(nth(2, ins), 5))) and
+            (not (al_num_eq(op, 148) and (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5))))):
             return xa_be_x64_st_slot_dead_p(tail(xs), off, al_wrap((fuel - 1)))
         else:
             return None
