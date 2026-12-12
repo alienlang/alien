@@ -9146,7 +9146,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto e = al_get(cands, al_head(cks));
     const auto lo = al_nth(int64_t{3}, e);
     const auto hi = al_nth(int64_t{4}, e);
-    if ((hi > lo) && ((hi - lo) <= int64_t{4096})) {
+    if ((hi > lo) &&
+      ((hi - lo) <= int64_t{4096}) &&
+      (lo >= int64_t{-2147483648}) &&
+      (hi <= int64_t{2147483647})) {
       return xa_be_wasm_vlh_commit(
         al_tail(cks),
         cands,

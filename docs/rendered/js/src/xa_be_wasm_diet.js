@@ -7816,7 +7816,10 @@ function xaBeWasmRootInsts(insts, i, n, dm, acc) {
       cons("rt_alloc", cons("rt_gc_run", cons("rt_wasm_alloc_fill", cons("rt_rem_slot", a0))))
     ) : (al_equal(op, "l.store.wb") ? cons("rt_rem_slot", a0) : (al_equal(op, "h.clo.new") ? (
       (xaListLen(args) > 1n)
-        ? cons("rt_alloc_clo", cons("rt_alloc_slow", cons("rt_gc_run", cons("rt_err_arity_clo", a0))))
+        ? cons(
+          "rt_alloc_clo",
+          cons("rt_rem_slot", cons("rt_alloc_slow", cons("rt_gc_run", cons("rt_err_arity_clo", a0))))
+        )
         : cons("rt_err_arity_clo", a0)
     ) : ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call")) ? cons("rt_err_notfn", cons("rt_err_arity_clo", a0)) : ((al_equal(op, "l.sdiv") ||
       al_equal(op, "l.udiv") ||

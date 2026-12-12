@@ -3325,8 +3325,8 @@ fn xa_be_wasm_gd_match2_check(is: Val, ni: Val, ta: Val, entry: Val, bmap: Val, 
     if ((ni < 2) ||
         (!(xa_list_len(ta) == 3)) ||
         (!(al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var")))) ||
-        (!((nth(2, nth(1, ta))).is_none())) ||
-        (!((nth(2, nth(2, ta))).is_none()))) {
+        (!(nth(2, nth(1, ta))).is_none()) ||
+        (!(nth(2, nth(2, ta))).is_none())) {
         None
     } else {
         let i0 = xa_air_v_inst_at(is, al_wrap((ni - 2)));
@@ -4511,7 +4511,7 @@ fn xa_be_wasm_dm_match_sbpush(insts: Val, ni: Val, cn: Val, t1: Val, f1: Val, bm
         al_eq(xa_air_v_op_tag(nth(0, nth(1, rtj))), sym("var")) &&
         al_eq(xa_air_v_op_tag(nth(1, nth(1, rtj))), sym("var")) &&
         al_truthy(&(xa_be_wasm_dm_sandbox_pair_p(xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), cn, uc))) &&
-        (!((xa_be_wasm_dm_sbpush_body(t1, f1, k1, xa_air_v_op_arg1(nth(0, nth(1, rtj))), xa_air_v_op_arg1(nth(1, nth(1, rtj))), nth(2, rtj), nth(3, rtj), bmap, uc, icm, vbitsm, usarm, fixm)).is_none()))) {
+        (!(xa_be_wasm_dm_sbpush_body(t1, f1, k1, xa_air_v_op_arg1(nth(0, nth(1, rtj))), xa_air_v_op_arg1(nth(1, nth(1, rtj))), nth(2, rtj), nth(3, rtj), bmap, uc, icm, vbitsm, usarm, fixm)).is_none())) {
         cons(2, rtj)
     } else if ((ni >= 1) &&
         al_truthy(&({
@@ -4761,7 +4761,7 @@ fn xa_be_wasm_dm_match_tag5_vec(v: Val, bsub_nm: Val, bc_nm: Val, bmap: Val, uc:
     let j = (if rtj.is_none() { None } else { nth(2, rtj) });
     let bsub = bmap.get(bsub_nm);
     if (rtj.is_none() ||
-        (!((nth(3, rtj)).is_none())) ||
+        (!(nth(3, rtj)).is_none()) ||
         bsub.is_none() ||
         pairp(xa_air_blk_params(bsub)) ||
         al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(bsub), "handler"))) ||
@@ -5424,7 +5424,7 @@ pub fn xa_be_wasm_lh_plan_loop(blks: Val, lh: Val, le: Val, body_bi: Val, bidx: 
     } else {
         None
     };
-    if ((!cm1.is_none()) && (!((nth(2, cm1)).is_none()))) {
+    if ((!cm1.is_none()) && (!(nth(2, cm1)).is_none())) {
         vec![nth(0, cm1), nth(1, cm1), map_put(lhoist, lh, nth(2, cm1)), ghoist]
     } else if (al_truthy(&(xa_be_wasm_lh_innermost_p(all_hs, lh, le))) && (ninsts <= 80)) {
         let c2 = xa_be_wasm_lh_collect_all_blks(blks, al_wrap((lh + 1)), le, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, HashMap::new());
@@ -6808,7 +6808,7 @@ fn xa_be_wasm_vlh_commit(cks: Val, cands: Val, iv_sym: Val, lim_op: Val, step: V
         let e = cands.get(head(cks));
         let lo = nth(3, e);
         let hi = nth(4, e);
-        if ((hi > lo) && ((hi - lo) <= 4096)) {
+        if ((hi > lo) && ((hi - lo) <= 4096) && (lo >= -2147483648) && (hi <= 2147483647)) {
             xa_be_wasm_vlh_commit(tail(cks), cands, iv_sym, lim_op, step, incl_p, xa_be_wasm_vlh_add_keys(nth(5, e), skip), cons(vec![nth(0, e), iv_sym, lim_op, nth(1, e), nth(2, e), step, lo, hi, incl_p], specs))
         } else {
             xa_be_wasm_vlh_commit(tail(cks), cands, iv_sym, lim_op, step, incl_p, skip, specs)
@@ -7172,7 +7172,7 @@ pub fn xa_be_wasm_emit_vmem(ins: Val, bi: Val, ii: Val, store_p: Val, fx: Val, m
         }
     );
     let skip = fx.get("mchk-skip");
-    let unck = ((!skip.is_none()) && (!((skip.get(al_wrap((al_wrap((bi * 4294967296)) + ii)))).is_none())));
+    let unck = ((!skip.is_none()) && (!(skip.get(al_wrap((al_wrap((bi * 4294967296)) + ii)))).is_none()));
     let r0 = (if al_truthy(&(unck)) { xa_be_wasm_vmem_addr_unck(nth(1, args), nth(2, args), 4096, fx, mc, acc) } else { (if al_truthy(&(xa_be_wasm_inline_mem_p(bi, fx, mc))) { {
         let ri = xa_be_wasm_addr_inline(nth(1, args), nth(2, args), 16, fx, mc, acc);
         vec![head(ri), tail(ri), xa_be_wasm_moff(nth(2, args))]
@@ -7200,7 +7200,7 @@ pub fn xa_be_wasm_emit_slot_op(ins: Val, op: Val, d0: Val, fx: Val, mc: Val, acc
     xa_be_wasm_str_case(
         op,
         "h.const"(
-            if (!((xa_be_wasm_kconst_of(d0, fx)).is_none())) {
+            if (!(xa_be_wasm_kconst_of(d0, fx)).is_none()) {
                 cons(acc, mc)
             } else {
                 {

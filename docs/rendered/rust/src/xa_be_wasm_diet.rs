@@ -8478,7 +8478,10 @@ fn xa_be_wasm_root_insts(insts: Val, i: Val, n: Val, dm: Val, acc: Val) -> Val {
             "rt_alloc_slow",
             cons("rt_alloc", cons("rt_gc_run", cons("rt_wasm_alloc_fill", cons("rt_rem_slot", a0))))
         ) } else { (if (op == "l.store.wb") { cons("rt_rem_slot", a0) } else { (if (op == "h.clo.new") { if (xa_list_len(args) > 1) {
-            cons("rt_alloc_clo", cons("rt_alloc_slow", cons("rt_gc_run", cons("rt_err_arity_clo", a0))))
+            cons(
+                "rt_alloc_clo",
+                cons("rt_rem_slot", cons("rt_alloc_slow", cons("rt_gc_run", cons("rt_err_arity_clo", a0))))
+            )
         } else {
             cons("rt_err_arity_clo", a0)
         } } else { (if ((op == "call.clo") || (op == "h.mv.call")) { cons("rt_err_notfn", cons("rt_err_arity_clo", a0)) } else { (if ((op == "l.sdiv") || (op == "l.udiv") || (op == "l.srem") || (op == "l.urem")) { cons("rt_div_zero", a0) } else { (if ((op == "h.arena.enter") || (op == "h.arena.exit")) { cons(

@@ -6545,7 +6545,7 @@ def xa_be_wasm_vlh_commit(cks, cands, iv_sym, lim_op, step, incl_p, skip, specs)
         e = cands.get(head(cks))
         lo = nth(3, e)
         hi = nth(4, e)
-        if ((hi > lo) and ((hi - lo) <= 4096)):
+        if ((hi > lo) and ((hi - lo) <= 4096) and (lo >= -2147483648) and (hi <= 2147483647)):
             return xa_be_wasm_vlh_commit(tail(cks), cands, iv_sym, lim_op, step, incl_p, xa_be_wasm_vlh_add_keys(nth(5, e), skip), cons([nth(0, e), iv_sym, lim_op, nth(1, e), nth(2, e), step, lo, hi, incl_p], specs))
         else:
             return xa_be_wasm_vlh_commit(tail(cks), cands, iv_sym, lim_op, step, incl_p, skip, specs)

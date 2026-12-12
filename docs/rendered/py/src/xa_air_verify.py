@@ -1751,10 +1751,20 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
                 (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr"))))
             else xa_air_v_push_err(e2, fn_name, blk_name, src, "l.loadx base must be val or ptr")
         )
-        if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64"))):
-            return e3
-        else:
-            return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
+        return xa_air_v_check_idx_tail(
+            rem,
+            None,
+            valtbl,
+            fn_name,
+            blk_name,
+            src,
+            "l.loadx",
+            (
+                e3
+                if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64")))
+                else xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
+            )
+        )
     elif (al_equal(opstr, "l.store") or
         al_equal(opstr, "l.store.vol") or
         al_equal(opstr, "l.store.rel") or
@@ -1762,7 +1772,8 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
-        bty = (xa_air_v_op_type(head(rem), valtbl) if pairp(rem) else None)
+        bop = (head(rem) if pairp(rem) else None)
+        bty = (xa_air_v_op_type(bop, valtbl) if pairp(rem) else None)
         oty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
         vop = (nth(2, rem) if (pairp(rem) and pairp(tail(tail(rem)))) else None)
         vty = xa_air_v_op_type(vop, valtbl)
@@ -1782,10 +1793,18 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
             if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64")))
             else xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " offset must be i64"))
         )
-        e4 = (
-            e3
-            if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty))))
-            else xa_air_v_push_err(e3, fn_name, blk_name, src, (opstr + " stored value mismatches imm-type"))
+        e4 = xa_air_v_check_mut_base(
+            bop,
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            opstr,
+            (
+                e3
+                if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty))))
+                else xa_air_v_push_err(e3, fn_name, blk_name, src, (opstr + " stored value mismatches imm-type"))
+            )
         )
         if (al_truthy(xa_air_v_type_is_p(mty, "val")) and
             (not al_truthy(xa_air_v_op_is_val_p(vop, valtbl, data_map)))):
@@ -1796,7 +1815,8 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
-        bty = (xa_air_v_op_type(head(rem), valtbl) if pairp(rem) else None)
+        bop = (head(rem) if pairp(rem) else None)
+        bty = (xa_air_v_op_type(bop, valtbl) if pairp(rem) else None)
         ity = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
         vop = (head(reverse(rem)) if pairp(rem) else None)
         vty = xa_air_v_op_type(vop, valtbl)
@@ -1811,15 +1831,32 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
                 (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr"))))
             else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.storex base must be val or ptr")
         )
-        e3 = (
-            e2
-            if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64")))
-            else xa_air_v_push_err(e2, fn_name, blk_name, src, "l.storex index must be i64")
+        e3 = xa_air_v_check_idx_tail(
+            rem,
+            True,
+            valtbl,
+            fn_name,
+            blk_name,
+            src,
+            "l.storex",
+            (
+                e2
+                if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64")))
+                else xa_air_v_push_err(e2, fn_name, blk_name, src, "l.storex index must be i64")
+            )
         )
-        e4 = (
-            e3
-            if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty))))
-            else xa_air_v_push_err(e3, fn_name, blk_name, src, "l.storex stored value mismatches imm-type")
+        e4 = xa_air_v_check_mut_base(
+            bop,
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            "l.storex",
+            (
+                e3
+                if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty))))
+                else xa_air_v_push_err(e3, fn_name, blk_name, src, "l.storex stored value mismatches imm-type")
+            )
         )
         if (al_truthy(xa_air_v_type_is_p(mty, "val")) and
             (not al_truthy(xa_air_v_op_is_val_p(vop, valtbl, data_map)))):
@@ -2295,20 +2332,7 @@ def xa_air_v_check_inst_typing_cmp(inst, valtbl, blocks, data_map, fn_map, priv_
         )
         return xa_air_v_check_all_args_int_or_ptr(args, valtbl, fn_name, blk_name, src, opstr, e1)
     elif al_equal(opstr, "l.fcmp"):
-        rem = (tail(args) if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else args)
-        a0ty = (xa_air_v_op_type(nth(0, rem), valtbl) if pairp(rem) else None)
-        a1ty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
-        e1 = (
-            errs
-            if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1")))
-            else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fcmp must produce 1 b1 dst")
-        )
-        if (al_truthy(xa_air_v_float_type_p(a0ty)) and
-            al_truthy(xa_air_v_float_type_p(a1ty)) and
-            al_truthy(xa_air_type_eq_p(a0ty, a1ty))):
-            return e1
-        else:
-            return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.fcmp expects matching float operands")
+        return xa_air_v_check_fcmp(args, ndsts, d0ty, valtbl, fn_name, blk_name, src, errs)
     elif al_equal(opstr, "l.select"):
         cty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
         t1 = (xa_air_v_op_type(nth(1, args), valtbl) if (pairp(args) and pairp(tail(args))) else None)
@@ -2407,14 +2431,23 @@ def xa_air_v_check_inst_typing_cmp(inst, valtbl, blocks, data_map, fn_map, priv_
             if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64")))
             else xa_air_v_push_err(e2, fn_name, blk_name, src, "l.cas offset must be i64")
         )
+        e3b = xa_air_v_check_mut_base(
+            (nth(0, rem) if pairp(rem) else None),
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            "l.cas",
+            e3
+        )
         if ((not (mty is None)) and
             (not (oldty is None)) and
             (not (newty is None)) and
             al_truthy(xa_air_type_eq_p(oldty, mty)) and
             al_truthy(xa_air_type_eq_p(newty, mty))):
-            return e3
+            return e3b
         else:
-            return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.cas old/new types must match imm-type")
+            return xa_air_v_push_err(e3b, fn_name, blk_name, src, "l.cas old/new types must match imm-type")
     elif (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
@@ -2438,10 +2471,19 @@ def xa_air_v_check_inst_typing_cmp(inst, valtbl, blocks, data_map, fn_map, priv_
             if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64")))
             else xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " offset must be i64"))
         )
+        e3b = xa_air_v_check_mut_base(
+            (nth(0, rem) if pairp(rem) else None),
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            opstr,
+            e3
+        )
         if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty)))):
-            return e3
+            return e3b
         else:
-            return xa_air_v_push_err(e3, fn_name, blk_name, src, (opstr + " value must match imm-type"))
+            return xa_air_v_push_err(e3b, fn_name, blk_name, src, (opstr + " value must match imm-type"))
     else:
         return errs
 
@@ -2864,11 +2906,20 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
             if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64")))
             else xa_air_v_push_err(e2, fn_name, blk_name, src, "v.store offset must be i64")
         )
+        e3b = xa_air_v_check_mut_base(
+            (nth(0, rem) if pairp(rem) else None),
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            "v.store",
+            e3
+        )
         if (al_truthy(xa_air_v_vec_type_p(vty)) and
             ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty)))):
-            return e3
+            return e3b
         else:
-            return xa_air_v_push_err(e3, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
+            return xa_air_v_push_err(e3b, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
     elif (al_equal(opstr, "v.add") or
         al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or

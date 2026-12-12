@@ -4147,10 +4147,20 @@ def xa_word_u64_emit_udiv(lop, oa, ob, dst, st):
         return xa_word_u64_box_to(head(rr), dst, None, None, tail(rr))
     else:
         src = xa_air_h2l_st_src(st)
-        brt = xa_air_h2l_ensure_type_trap_blk("div0", src, st)
-        st1 = xa_air_h2l_word_guard("l.ne", [ob, [sym("imm-i"), 0]], head(brt), src, tail(brt))
-        st2 = xa_air_h2l_finish_local_trap_blk("div0", head(brt), src, st1)
-        rr = xa_air_h2l_emit_fresh("i64", lop, [oa, ob], st2)
+        nz = xa_air_h2l_emit_fresh("b1", "l.ne", [ob, [sym("imm-i"), 0]], st)
+        bro = xa_air_h2l_fresh_blk(tail(nz))
+        brt = xa_air_h2l_ensure_type_trap_blk("div0", src, tail(bro))
+        st1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                xa_air_h2l_open_blk(head(bro), None, None, __th_3)
+                        )(xa_air_h2l_finish_local_trap_blk("div0", head(brt), src, __th_2))
+                )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(nz), head(bro), None, head(brt), None, src), __th_1))
+        )(tail(brt))
+        rr = xa_air_h2l_emit_fresh("i64", lop, [oa, ob], st1)
         return xa_word_u64_box_to(head(rr), dst, None, None, tail(rr))
 
 # True when `call.rt` site `cname` is a `u64` builtin lowered inline by `xa-word-u64-emit`.

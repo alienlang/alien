@@ -1236,7 +1236,7 @@ xa_air_rt_shake_fn_refs_inst(Ins, Acc) ->
 end, Acc);
             false -> case (Op =:= "h.clo.new") of
                 true -> Acc1 = case (xa_list_len(Args) > 1) of
-                    true -> al_cons("rt_alloc_clo", Acc);
+                    true -> ["rt_alloc_clo" | al_cons("rt_rem_slot", Acc)];
                     false -> Acc
                 end,
                 xa_air_rt_shake_add_clo_ref(xa_air_v_callee_name(Args), Acc1);

@@ -1450,7 +1450,7 @@ private func xaBeWasmI64SubArms(_ spec: Any?, _ caps: Any?, _ acc: Any?) -> Any?
         return xaBeWasmI64SubArms(
             spec.1,
             caps,
-            ((caps[nth(0, e)]) != nil ? (["if", ["==", "sub", nth(1, e)], ["ret", ["data", nth(2, e)]]], acc) : acc)
+            (caps[nth(0, e)] != nil ? (["if", ["==", "sub", nth(1, e)], ["ret", ["data", nth(2, e)]]], acc) : acc)
         )
     }
 }
@@ -5724,7 +5724,7 @@ private func xaBeWasmRawHasF64ProdP(_ ks: Any?, _ bodyM: Any?, _ td: Any?, _ bcl
         let nm = ks.0
         let bh = (xaBeWasmGenericF64HubP(nm) != nil ? nil : xaSbGet(nm, bodyM))
         let refs = (bh == nil ? nil : xaAirRtRawScanBody(bh.1, td, bcloTbl, nil))
-        if ((xaAirVInListP("rt_f64_box", refs)) != nil || (xaAirVInListP("rt_w1d_f64_box", refs)) != nil) {
+        if (xaAirVInListP("rt_f64_box", refs) != nil || xaAirVInListP("rt_w1d_f64_box", refs) != nil) {
             return true
         } else {
             return xaBeWasmRawHasF64ProdP(ks.1, bodyM, td, bcloTbl)
@@ -5745,7 +5745,7 @@ private func xaBeWasmRtAnyP(_ names: Any?, _ rtSet: Any?) -> Any? {
 
 /// Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
 private func xaBeWasmCapOrRt(_ m: Any?, _ k: Any?, _ prods: Any?, _ rtSet: Any?) -> Any? {
-    if (m[k] != nil || (xaBeWasmRtAnyP(prods, rtSet)) != nil) {
+    if (m[k] != nil || xaBeWasmRtAnyP(prods, rtSet) != nil) {
         return m.merging([k: true]) { _, new in new }
     } else {
         return m
@@ -5878,7 +5878,7 @@ private func xaBeWasmRefineCapsRaw(_ caps0: Any?, _ visited: Any?, _ bodyM: Any?
         c11["has-f64v"] != nil ||
         c11["has-f32v"] != nil ||
         ((visited["rt_f64_box"] != nil || visited["rt_w1d_f64_box"] != nil) &&
-            (xaBeWasmRawHasF64ProdP(mapKeys(visited), bodyM, td, bcloTbl)) != nil))
+            xaBeWasmRawHasF64ProdP(mapKeys(visited), bodyM, td, bcloTbl) != nil))
     if hasF64 != nil {
         return c11.merging(["has-f64": true]) { _, new in new }
     } else {
@@ -5963,14 +5963,14 @@ private func xaBeWasmRootInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ dm: Any?, 
         let a1 = ({
             if (op == "call" || op == "call.u" || op == "call.rt") {
                 let cn = xaAirVCalleeName(args)
-                if (stringp(cn) && (stringEqAt(cn, 0, "rt_")) != nil) {
+                if (stringp(cn) && stringEqAt(cn, 0, "rt_") != nil) {
                     return (cn, a0)
                 } else {
                     return a0
                 }
             } else if op == "l.sym.addr" {
                 let sn = String(xaAirVOpArg1(args.0))
-                if (stringEqAt(sn, 0, "rt_")) != nil {
+                if stringEqAt(sn, 0, "rt_") != nil {
                     return (sn, a0)
                 } else {
                     return a0
@@ -5983,7 +5983,7 @@ private func xaBeWasmRootInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ dm: Any?, 
                 return ("rt_rem_slot", a0)
             } else if op == "h.clo.new" {
                 if xaListLen(args) > 1 {
-                    return ("rt_alloc_clo", ("rt_alloc_slow", ("rt_gc_run", ("rt_err_arity_clo", a0))))
+                    return ("rt_alloc_clo", ("rt_rem_slot", ("rt_alloc_slow", ("rt_gc_run", ("rt_err_arity_clo", a0)))))
                 } else {
                     return ("rt_err_arity_clo", a0)
                 }
@@ -6033,7 +6033,7 @@ private func xaBeWasmRootBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ dm: Any?, 
         let a2 = ({
             if (top == "tailcall" || top == "tailcall.u" || top == "tailcall.rt") {
                 let cn = xaAirVCalleeName(targs)
-                if (stringp(cn) && (stringEqAt(cn, 0, "rt_")) != nil) {
+                if (stringp(cn) && stringEqAt(cn, 0, "rt_") != nil) {
                     return (cn, rg)
                 } else {
                     return rg
@@ -6116,7 +6116,7 @@ private func xaBeWasmAllFastOkP(_ ks: Any?, _ ownAlias: Any?) -> Any? {
         return true
     } else {
         let s = ks.0
-        if ((xaSbHasP(s, ownAlias)) != nil || xaBeWasmFastBuiltinP(s) != nil) {
+        if (xaSbHasP(s, ownAlias) != nil || xaBeWasmFastBuiltinP(s) != nil) {
             return xaBeWasmAllFastOkP(ks.1, ownAlias)
         } else {
             return nil
@@ -6174,7 +6174,7 @@ private func xaBeWasmMapKeysInP(_ ks: Any?, _ m2: Any?) -> Any? {
 
 /// True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
 private func xaBeWasmMapEqP(_ m1: Any?, _ m2: Any?) -> Any? {
-    return (Int64(m1.count) == Int64(m2.count) && (xaBeWasmMapKeysInP(mapKeys(m1), m2)) != nil)
+    return (Int64(m1.count) == Int64(m2.count) && xaBeWasmMapKeysInP(mapKeys(m1), m2) != nil)
 }
 
 /// Compute exact raw-shaking roots for one fixpoint iteration given base `roots`, current `caps`, and previous `vis`.
@@ -6218,7 +6218,7 @@ private func xaBeWasmStripEbStep(_ x: Any?, _ k: Any?) -> Any? {
         return xaBeWasmStripEbCont(577282106, k)
     } else if !pairp(x) {
         return xaBeWasmStripEbCont(x, k)
-    } else if (x.0 == "if" && pairp(x.1) && (xaBeWasmEbTestP(nth(1, x))) != nil && x.1.1.1 == nil) {
+    } else if (x.0 == "if" && pairp(x.1) && xaBeWasmEbTestP(nth(1, x)) != nil && x.1.1.1 == nil) {
         return xaBeWasmStripEbCont(["progn"], k)
     } else {
         return xaBeWasmStripEbList(x, nil, x.0 == "or", k)
@@ -6276,7 +6276,7 @@ private func xaBeWasmEbCollectForms(_ forms: Any?, _ acc: Any?) -> Any? {
                     xaAirRtKwStr(f.0) == "routine" &&
                     pairp(f.1) &&
                     stringp(nth(1, f)) &&
-                    (xaBeWasmHasStrP(xaBeWasmEbNames(), nth(1, f))) != nil) {
+                    xaBeWasmHasStrP(xaBeWasmEbNames(), nth(1, f)) != nil) {
                     return acc.merging([nth(1, f): f]) { _, new in new }
                 } else {
                     return acc
@@ -6325,7 +6325,7 @@ private func xaBeWasmRtFixpoint(_ rem: Any?, _ caps: Any?, _ vis: Any?, _ st0: A
     let w = xaBeWasmRtIterRoots(baseRoots, caps, vis)
     let visNext = xaAirRtRawWorklistIndexed(w, [:], nth(1, st), nth(0, st), td, bcloTbl, nil)
     let capsNext = xaBeWasmRefineCapsRaw(caps, visNext, nth(0, st), td, bcloTbl)
-    if (vis != nil && (xaBeWasmMapEqP(caps, capsNext)) != nil && (xaBeWasmMapEqP(vis, visNext)) != nil) {
+    if (vis != nil && xaBeWasmMapEqP(caps, capsNext) != nil && xaBeWasmMapEqP(vis, visNext) != nil) {
         return [capsNext, visNext, st]
     } else if rem <= 1 {
         fatalError("xa-be-wasm: runtime capability/shaking fixpoint did not converge")
@@ -6521,7 +6521,7 @@ private func xaBeWasmExpsFixP(_ exps: Any?, _ fns: Any?) -> Any? {
             let ep = xaAirBlkParams(xaAirVBlkAt(blks, 0))
             let fps = (ep == nil ? xaAirFnParams(fn) : ep)
             let ok = xaBeWasmFnFixWalk(blks, xaAirFnBlkidx(fn), 0, 32, [:])
-            if (xaBeWasmExpPfixP(xaFfiExpParams(d), fps, ok)) != nil {
+            if xaBeWasmExpPfixP(xaFfiExpParams(d), fps, ok) != nil {
                 return xaBeWasmExpsFixP(exps.1, fns)
             } else {
                 return nil
@@ -6545,17 +6545,17 @@ func xaBeWasmFindFn(_ nm: Any?, _ fns: Any?) -> Any? {
 func xaBeWasmBuildRtMode(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ bcloFlbls: Any?, _ bcloRefs0: Any?, _ exps: Any?, _ exts: Any?, _ caps0: Any?, _ libP: Any?, _ allowMcu: Any?) -> Any? {
     let bcloTbl = xaAirRtBcloTable()
     let ufns = xaAirModFuncs(lmod)
-    let ffiFixP = (pairp(exps) && (xaBeWasmExpsFixP(exps, ufns)) != nil)
+    let ffiFixP = (pairp(exps) && xaBeWasmExpsFixP(exps, ufns) != nil)
     let capsIn = (ffiFixP != nil ? xaBeWasmAnalyzeCaps(lmod, dm, nil, exts, bcloFlbls) : caps0)
-    let mcuP = (allowMcu != nil && (xaBeWasmMcuCandP(td, libP, capsIn, exps, exts, bcloFlbls, ufns)) != nil)
+    let mcuP = (allowMcu != nil && xaBeWasmMcuCandP(td, libP, capsIn, exps, exts, bcloFlbls, ufns) != nil)
     let seedRt = (mcuP != nil ? ["rt_init_main_tc"] : ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"])
     let r0 = xaBeWasmRootFns(ufns, dm, xaAppendFast(bcloFlbls, seedRt))
     let r1 = (pairp(bcloFlbls) ? ("rt_err_arity_clo", r0) : r0)
     let r2 = (pairp(exps) ? xaBeWasmExpRoots(exps, r1) : r1)
     let r3a = ((pairp(exts) || capsIn["uses-ffi-cleanup"] != nil) ? ("rt_ffi_cleanup_unwind", r2) : r2)
     let r3 = ({
-        if ((xaBeWasmHasStrP(r0, "rt_ffi_handle_take")) != nil ||
-            (xaBeWasmHasStrP(r0, "rt_ffi_handle_new")) != nil) {
+        if (xaBeWasmHasStrP(r0, "rt_ffi_handle_take") != nil ||
+            xaBeWasmHasStrP(r0, "rt_ffi_handle_new") != nil) {
             return ("rt_ffi_handle_poison_busy", r3a)
         } else {
             return r3a
@@ -6618,7 +6618,7 @@ func xaBeWasmBuildRtMode(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ b
         }
     }())
     let fvis = (fastTry != nil ? xaAirRtRawWorklistIndexed(r6, [:], nth(1, fst), nth(0, fst), td, bcloTbl, nil) : nil)
-    if (fastTry != nil && (xaBeWasmAllFastOkP(mapKeys(fvis), nth(1, fst))) != nil) {
+    if (fastTry != nil && xaBeWasmAllFastOkP(mapKeys(fvis), nth(1, fst)) != nil) {
         let ofrms = xaBeWasmPickOwn(mapKeys(nth(5, fst)), fvis, nth(4, fst), [:], nil)
         let ofns = xaAirRtLowerRoutines(ofrms, td, nth(2, fst))
         return [nil, ofns, [:], [:], nil, capsIn, bcloRefs0, nil]
@@ -6769,7 +6769,7 @@ private func xaBeWasmFnHasPsP(_ blks: Any?, _ bi: Any?, _ nb: Any?) -> Any? {
             tn == "rt_b_print_err" ||
             tn == "rt_b_str" ||
             isUerr != nil ||
-            (xaBeWasmInstsHasPsP(xaAirBlkInsts(b), 0, xaAirVNinsts(xaAirBlkInsts(b)))) != nil) {
+            xaBeWasmInstsHasPsP(xaAirBlkInsts(b), 0, xaAirVNinsts(xaAirBlkInsts(b))) != nil) {
             return true
         } else {
             return xaBeWasmFnHasPsP(blks, bi + 1, nb)
@@ -7096,7 +7096,7 @@ private func xaBeWasmEffPass(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ entry: Any?
                 let gv = sg[bn]
                 let nxt = (gv == nil ? inter : inter.merging([gv: true]) { _, new in new })
                 let old = eff[bn]
-                let diff = (old == nil || !((xaBeWasmMapEqP(old, nxt)) != nil))
+                let diff = (old == nil || !(xaBeWasmMapEqP(old, nxt) != nil))
                 return xaBeWasmEffPass(
                     blks,
                     bi + 1,
@@ -7156,7 +7156,7 @@ private func xaBeWasmAllIncStrP(_ iedges: Any?, _ k: Any?, _ sm: Any?, _ eff: An
         let op = nth(k, ie.1)
         return (pairp(op) &&
             xaAirVOpTag(op) == "var" &&
-            (xaBeWasmIsStrVarP(xaAirVOpArg1(op), sm, xaBeWasmBlkGm(ie.0, eff))) != nil)
+            xaBeWasmIsStrVarP(xaAirVOpArg1(op), sm, xaBeWasmBlkGm(ie.0, eff)) != nil)
     }()) != nil {
         return xaBeWasmAllIncStrP(iedges.1, k, sm, eff)
     } else {
@@ -7174,7 +7174,7 @@ private func xaBeWasmBparamLoop(_ ps: Any?, _ k: Any?, _ iedges: Any?, _ sm: Any
             ps.1,
             k + 1,
             iedges,
-            ((sm[pn] == nil && (xaBeWasmAllIncStrP(iedges, k, sm, eff)) != nil) ? sm.merging([pn: true]) { _, new in new } : sm),
+            ((sm[pn] == nil && xaBeWasmAllIncStrP(iedges, k, sm, eff) != nil) ? sm.merging([pn: true]) { _, new in new } : sm),
             eff
         )
     }
@@ -7194,7 +7194,7 @@ private func xaBeWasmBparamPass(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ reach: A
                 ps == nil ||
                 reach[bn] == nil ||
                 ic == nil ||
-                (xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")) != nil) {
+                xaAirVHasAttrP(xaAirBlkAttrs(b), "handler") != nil) {
                 return nil
             } else {
                 let es = rincs[bn]
@@ -7232,7 +7232,7 @@ private func xaBeWasmBparamStrs(_ blks: Any?, _ nb: Any?, _ reach: Any?, _ inCnt
 private func xaBeWasmAllStrOpsP(_ ops: Any?, _ sm: Any?, _ gm: Any?) -> Any? {
     if ops == nil {
         return true
-    } else if (xaAirVOpTag(ops.0) == "var" && (xaBeWasmIsStrVarP(xaAirVOpArg1(ops.0), sm, gm)) != nil) {
+    } else if (xaAirVOpTag(ops.0) == "var" && xaBeWasmIsStrVarP(xaAirVOpArg1(ops.0), sm, gm) != nil) {
         return xaBeWasmAllStrOpsP(ops.1, sm, gm)
     } else {
         return nil
@@ -7371,7 +7371,7 @@ private func xaBeWasmSpecInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sm: Any?, 
         let cargs = (nm == nil ? nil : args.1)
         let src = xaAirInstSrc(ins)
         let at = xaAirInstAttrs(ins)
-        if (nm == "rt_b_str" && xaListLen(cargs) == 1 && (xaBeWasmAllStrOpsP(cargs, sm, gm)) != nil) {
+        if (nm == "rt_b_str" && xaListLen(cargs) == 1 && xaBeWasmAllStrOpsP(cargs, sm, gm) != nil) {
             return xaBeWasmSpecInsts(
                 insts,
                 i + 1,
@@ -7403,7 +7403,7 @@ private func xaBeWasmSpecInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sm: Any?, 
                     at
                 ), acc)
             )
-        } else if ((nm == "rt_b_print" || nm == "rt_b_print_err") && (xaBeWasmAllStrOpsP(cargs, sm, gm)) != nil) {
+        } else if ((nm == "rt_b_print" || nm == "rt_b_print_err") && xaBeWasmAllStrOpsP(cargs, sm, gm) != nil) {
             let fd = (nm == "rt_b_print" ? 1 : 2)
             if cargs == nil {
                 return xaBeWasmSpecInsts(
@@ -7471,15 +7471,14 @@ private func xaBeWasmSpecBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ reach: Any
             if (top == "trap" &&
                 xaListLen(targs) == 2 &&
                 String(xaAirVOpArg1(targs.0)) == "user" &&
-                (xaBeWasmAllStrOpsP(targs.1, sm, gm)) != nil) {
+                xaBeWasmAllStrOpsP(targs.1, sm, gm) != nil) {
                 return (irev, xaAirMkTerm("trap", [["imm-sym", "user_str"], nth(1, targs)], tsrc, tat))
             } else if (tnm == "rt_b_str" &&
                 xaListLen(tcargs) == 1 &&
                 xaAirVOpTag(tcargs.0) == "var" &&
                 (fm[xaAirVOpArg1(tcargs.0)] != nil || (fgm != nil && fgm[xaAirVOpArg1(tcargs.0)] != nil))) {
                 return (irev, xaAirMkTerm("tailcall.rt", (["imm-sym", "rt_b_number_to_string"], tcargs), tsrc, tat))
-            } else if ((tnm == "rt_b_print" || tnm == "rt_b_print_err") &&
-                (xaBeWasmAllStrOpsP(tcargs, sm, gm)) != nil) {
+            } else if ((tnm == "rt_b_print" || tnm == "rt_b_print_err") && xaBeWasmAllStrOpsP(tcargs, sm, gm) != nil) {
                 let fd = (tnm == "rt_b_print" ? 1 : 2)
                 if tcargs == nil {
                     return (irev, xaAirMkTerm("tailcall.rt", [["imm-sym", "rt_wasm_print_nl_fd"], ["imm-i", fd]], tsrc, tat))
@@ -7548,7 +7547,7 @@ private func xaBeWasmSpecPrintFns(_ fns: Any?, _ dm: Any?, _ acc: Any?) -> Any? 
             fns.1,
             dm,
             (({
-                if (nb <= 0 || !((xaBeWasmFnHasPsP(blks, 0, nb)) != nil)) {
+                if (nb <= 0 || !(xaBeWasmFnHasPsP(blks, 0, nb) != nil)) {
                     return fn
                 } else {
                     let entry = xaAirBlkName(xaAirVBlkAt(blks, 0))
@@ -7599,7 +7598,7 @@ private func xaBeWasmFnHasF64P(_ blks: Any?, _ bi: Any?, _ nb: Any?) -> Any? {
         let tm = xaAirBlkTerm(b)
         let tn = ((tm != nil && String(xaAirTermOp(tm)) == "tailcall.rt") ? xaAirVCalleeName(xaAirTermArgs(tm)) : nil)
         if (tn == "rt_b_f64" ||
-            (xaBeWasmInstsHasF64P(xaAirBlkInsts(b), 0, xaAirVNinsts(xaAirBlkInsts(b)))) != nil) {
+            xaBeWasmInstsHasF64P(xaAirBlkInsts(b), 0, xaAirVNinsts(xaAirBlkInsts(b))) != nil) {
             return true
         } else {
             return xaBeWasmFnHasF64P(blks, bi + 1, nb)
@@ -7818,7 +7817,7 @@ private func xaBeWasmSpecF64Insts(_ insts: Any?, _ i: Any?, _ n: Any?, _ nm: Any
         if (cn == "rt_b_f64" &&
             xaListLen(cargs) == 1 &&
             xaAirVOpTag(cargs.0) == "var" &&
-            (xaBeWasmIsStrVarP(xaAirVOpArg1(cargs.0), nm, fgm)) != nil) {
+            xaBeWasmIsStrVarP(xaAirVOpArg1(cargs.0), nm, fgm) != nil) {
             return xaBeWasmSpecF64Insts(
                 insts,
                 i + 1,
@@ -7861,7 +7860,7 @@ private func xaBeWasmSpecF64Blks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ reach: 
             if (tnm == "rt_b_f64" &&
                 xaListLen(tcargs) == 1 &&
                 xaAirVOpTag(tcargs.0) == "var" &&
-                (xaBeWasmIsStrVarP(xaAirVOpArg1(tcargs.0), nm, fgmOut)) != nil) {
+                xaBeWasmIsStrVarP(xaAirVOpArg1(tcargs.0), nm, fgmOut) != nil) {
                 return xaAirMkTerm(
                     "tailcall.rt",
                     (["imm-sym", "rt_wasm_f64_from_num"], tcargs),
@@ -7902,7 +7901,7 @@ private func xaBeWasmSpecF64Fns(_ fns: Any?, _ acc: Any?) -> Any? {
         return xaBeWasmSpecF64Fns(
             fns.1,
             (({
-                if (nb <= 0 || !((xaBeWasmFnHasF64P(blks, 0, nb)) != nil)) {
+                if (nb <= 0 || !(xaBeWasmFnHasF64P(blks, 0, nb) != nil)) {
                     return fn
                 } else {
                     let entry = xaAirBlkName(xaAirVBlkAt(blks, 0))

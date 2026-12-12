@@ -10067,7 +10067,7 @@ func xaBeWasmRootInsts(insts any, i any, n any, dm any, acc any) any {
 				return alCons("rt_rem_slot", a0)
 			} else if alEqual(op, "h.clo.new") {
 				if (xaListLen(args) > 1) {
-					return alCons("rt_alloc_clo", alCons("rt_alloc_slow", alCons("rt_gc_run", alCons("rt_err_arity_clo", a0))))
+					return alCons("rt_alloc_clo", alCons("rt_rem_slot", alCons("rt_alloc_slow", alCons("rt_gc_run", alCons("rt_err_arity_clo", a0)))))
 				} else {
 					return alCons("rt_err_arity_clo", a0)
 				}

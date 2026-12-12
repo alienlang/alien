@@ -1367,7 +1367,7 @@ func xaAirRtShakeFnRefsInst(ins any, acc any) any {
 			}
 		}(), acc)
 	} else if alEqual(op, "h.clo.new") {
-		acc1 := func() any { if (xaListLen(args) > 1) { return alCons("rt_alloc_clo", acc) }; return acc }()
+		acc1 := func() any { if (xaListLen(args) > 1) { return alCons("rt_alloc_clo", alCons("rt_rem_slot", acc)) }; return acc }()
 		return xaAirRtShakeAddCloRef(xaAirVCalleeName(args), acc1)
 	} else if (alEqual(op, "h.const") || alEqual(op, "l.const")) {
 		if pairp(args) {

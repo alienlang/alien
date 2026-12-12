@@ -585,7 +585,7 @@ pub fn xa_be_a64_shake_fn_refs_inst(ins: Val, acc: Val) -> Val {
     } else if (op == "l.sym.addr") {
         cons((xa_air_v_op_arg1(nth(0, args))).to_string(), acc)
     } else if (op == "h.clo.new") {
-        let acc1 = (if (xa_list_len(args) > 1) { cons("rt_alloc_clo", acc) } else { acc });
+        let acc1 = (if (xa_list_len(args) > 1) { cons("rt_alloc_clo", cons("rt_rem_slot", acc)) } else { acc });
         xa_be_a64_shake_add_clo_ref(xa_air_v_callee_name(args), acc1)
     } else if (op == "h.const") {
         if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
@@ -818,7 +818,7 @@ pub fn xa_be_a64_collect_lbls_into(forms: Val, tbl: Val) -> Val {
         tbl
     } else {
         let f = head(forms);
-        if (pairp(f) && al_eq(head(f), sym("lbl")) && (!((nth(1, f)).is_none()))) {
+        if (pairp(f) && al_eq(head(f), sym("lbl")) && (!(nth(1, f)).is_none())) {
             xa_be_a64_collect_lbls_into(tail(forms), map_put(tbl, nth(1, f), true))
         } else {
             xa_be_a64_collect_lbls_into(tail(forms), tbl)
@@ -1295,7 +1295,7 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
             || if al_truthy(&(raw_p)) {
                 xa_sb_has_p("rt_gc_run", rt_names_m)
             } else {
-                (!((xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run")).is_none()))
+                (!(xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run")).is_none())
             }
         )
     };
@@ -1335,7 +1335,7 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
             if al_truthy(&(raw_p)) {
                 xa_sb_has_p("rt_b_cli_args", rt_names_m)
             } else {
-                (!((xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_b_cli_args")).is_none()))
+                (!(xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_b_cli_args")).is_none())
             },
             || xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs_f)
         )
@@ -1488,7 +1488,7 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod: Val, prof: Val) -> Val {
 /// the raw `f64` argument register budget of xa-air-l-rcc-fp-cap) see the ISA being compiled.
 pub fn xa_be_a64_cmod_with_tgt(cmod: Val) -> Val {
     let mo = xa_cmod_mt_opts(cmod);
-    if (pairp(mo) && (!((nth(0, mo)).is_none()))) {
+    if (pairp(mo) && (!(nth(0, mo)).is_none())) {
         cmod
     } else {
         xa_cmod_set_cflags(

@@ -5247,7 +5247,7 @@ xa_be_wasm_root_insts(Insts, I, N, Dm, Acc) ->
                                 true -> al_cons("rt_rem_slot", A0);
                                 false -> case (Op =:= "h.clo.new") of
                                     true -> case (xa_list_len(Args) > 1) of
-                                        true -> ["rt_alloc_clo" | ["rt_alloc_slow" | ["rt_gc_run" | al_cons("rt_err_arity_clo", A0)]]];
+                                        true -> ["rt_alloc_clo" | ["rt_rem_slot" | ["rt_alloc_slow" | ["rt_gc_run" | al_cons("rt_err_arity_clo", A0)]]]];
                                         false -> al_cons("rt_err_arity_clo", A0)
                                     end;
                                     false -> case ((Op =:= "call.clo") orelse (Op =:= "h.mv.call")) of

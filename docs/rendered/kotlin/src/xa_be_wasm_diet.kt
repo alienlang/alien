@@ -1994,7 +1994,7 @@ private fun xaBeWasmI64SubArms(spec: Any?, caps: Any?, acc: Any?): Any? {
         return xaBeWasmI64SubArms(
             spec.second,
             caps,
-            if ((caps[nth(0L, e)]) != null) Pair(listOf("if", listOf("==", "sub", nth(1L, e)), listOf("ret", listOf("data", nth(2L, e)))), acc) else acc
+            if (caps[nth(0L, e)] != null) Pair(listOf("if", listOf("==", "sub", nth(1L, e)), listOf("ret", listOf("data", nth(2L, e)))), acc) else acc
         )
     }
 }
@@ -7000,7 +7000,7 @@ private fun xaBeWasmRawHasF64ProdP(ks: Any?, bodyM: Any?, td: Any?, bcloTbl: Any
         val nm = ks.first
         val bh = if (xaBeWasmGenericF64HubP(nm) != null) null else xaSbGet(nm, bodyM)
         val refs = if (bh == null) null else xaAirRtRawScanBody(bh.second, td, bcloTbl, null)
-        if ((xaAirVInListP("rt_f64_box", refs)) != null || (xaAirVInListP("rt_w1d_f64_box", refs)) != null) {
+        if (xaAirVInListP("rt_f64_box", refs) != null || xaAirVInListP("rt_w1d_f64_box", refs) != null) {
             return true
         } else {
             return xaBeWasmRawHasF64ProdP(ks.second, bodyM, td, bcloTbl)
@@ -7025,7 +7025,7 @@ private fun xaBeWasmRtAnyP(names: Any?, rtSet: Any?): Any? {
 
 // Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
 private fun xaBeWasmCapOrRt(m: Any?, k: Any?, prods: Any?, rtSet: Any?): Any? {
-    if (m[k] != null || (xaBeWasmRtAnyP(prods, rtSet)) != null) {
+    if (m[k] != null || xaBeWasmRtAnyP(prods, rtSet) != null) {
         return (m + (k to true))
     } else {
         return m
@@ -7143,7 +7143,7 @@ private fun xaBeWasmRefineCapsRaw(caps0: Any?, visited: Any?, bodyM: Any?, td: A
         c11["has-f64v"] != null ||
         c11["has-f32v"] != null ||
         ((visited["rt_f64_box"] != null || visited["rt_w1d_f64_box"] != null) &&
-            (xaBeWasmRawHasF64ProdP(mapKeys(visited), bodyM, td, bcloTbl)) != null))
+            xaBeWasmRawHasF64ProdP(mapKeys(visited), bodyM, td, bcloTbl) != null))
     if (hasF64 != null) {
         return (c11 + ("has-f64" to true))
     } else {
@@ -7243,7 +7243,7 @@ private fun xaBeWasmRootInsts(insts: Any?, i: Any?, n: Any?, dm: Any?, acc: Any?
             when {
                 (op == "call" || op == "call.u" || op == "call.rt") -> {
                     val cn = xaAirVCalleeName(args)
-                    if (stringp(cn) && (stringEqAt(cn, 0L, "rt_")) != null) {
+                    if (stringp(cn) && stringEqAt(cn, 0L, "rt_") != null) {
                         Pair(cn, a0)
                     } else {
                         a0
@@ -7251,7 +7251,7 @@ private fun xaBeWasmRootInsts(insts: Any?, i: Any?, n: Any?, dm: Any?, acc: Any?
                 }
                 op == "l.sym.addr" -> {
                     val sn = xaAirVOpArg1(args.first).toString()
-                    if ((stringEqAt(sn, 0L, "rt_")) != null) {
+                    if (stringEqAt(sn, 0L, "rt_") != null) {
                         Pair(sn, a0)
                     } else {
                         a0
@@ -7268,7 +7268,7 @@ private fun xaBeWasmRootInsts(insts: Any?, i: Any?, n: Any?, dm: Any?, acc: Any?
                 }
                 op == "h.clo.new" -> {
                     if (xaListLen(args) > 1L) {
-                        Pair("rt_alloc_clo", Pair("rt_alloc_slow", Pair("rt_gc_run", Pair("rt_err_arity_clo", a0))))
+                        Pair("rt_alloc_clo", Pair("rt_rem_slot", Pair("rt_alloc_slow", Pair("rt_gc_run", Pair("rt_err_arity_clo", a0)))))
                     } else {
                         Pair("rt_err_arity_clo", a0)
                     }
@@ -7332,7 +7332,7 @@ private fun xaBeWasmRootBlks(blks: Any?, bi: Any?, nb: Any?, dm: Any?, acc: Any?
             when {
                 (top == "tailcall" || top == "tailcall.u" || top == "tailcall.rt") -> {
                     val cn = xaAirVCalleeName(targs)
-                    if (stringp(cn) && (stringEqAt(cn, 0L, "rt_")) != null) {
+                    if (stringp(cn) && stringEqAt(cn, 0L, "rt_") != null) {
                         Pair(cn, rg)
                     } else {
                         rg
@@ -7424,7 +7424,7 @@ private fun xaBeWasmAllFastOkP(ks: Any?, ownAlias: Any?): Any? {
         return true
     } else {
         val s = ks.first
-        if ((xaSbHasP(s, ownAlias)) != null || xaBeWasmFastBuiltinP(s) != null) {
+        if (xaSbHasP(s, ownAlias) != null || xaBeWasmFastBuiltinP(s) != null) {
             return xaBeWasmAllFastOkP(ks.second, ownAlias)
         } else {
             return null
@@ -7486,7 +7486,7 @@ private fun xaBeWasmMapKeysInP(ks: Any?, m2: Any?): Any? {
 
 // True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
 private fun xaBeWasmMapEqP(m1: Any?, m2: Any?): Any? {
-    return (m1.size == m2.size && (xaBeWasmMapKeysInP(mapKeys(m1), m2)) != null)
+    return (m1.size == m2.size && xaBeWasmMapKeysInP(mapKeys(m1), m2) != null)
 }
 
 // Compute exact raw-shaking roots for one fixpoint iteration given base `roots`, current `caps`, and previous `vis`.
@@ -7537,7 +7537,7 @@ private fun xaBeWasmStripEbStep(x: Any?, k: Any?): Any? {
         }
         (x.first == "if" &&
             pairp(x.second) &&
-            (xaBeWasmEbTestP(nth(1L, x))) != null &&
+            xaBeWasmEbTestP(nth(1L, x)) != null &&
             x.second.second.second == null) -> {
             return xaBeWasmStripEbCont(listOf("progn"), k)
         }
@@ -7602,7 +7602,7 @@ private fun xaBeWasmEbCollectForms(forms: Any?, acc: Any?): Any? {
                     xaAirRtKwStr(f.first) == "routine" &&
                     pairp(f.second) &&
                     stringp(nth(1L, f)) &&
-                    (xaBeWasmHasStrP(xaBeWasmEbNames(), nth(1L, f))) != null) {
+                    xaBeWasmHasStrP(xaBeWasmEbNames(), nth(1L, f)) != null) {
                     (acc + (nth(1L, f) to f))
                 } else {
                     acc
@@ -7657,9 +7657,7 @@ private fun xaBeWasmRtFixpoint(rem: Any?, caps: Any?, vis: Any?, st0: Any?, rtFu
     val visNext = xaAirRtRawWorklistIndexed(w, emptyMap(), nth(1L, st), nth(0L, st), td, bcloTbl, null)
     val capsNext = xaBeWasmRefineCapsRaw(caps, visNext, nth(0L, st), td, bcloTbl)
     when {
-        (vis != null &&
-            (xaBeWasmMapEqP(caps, capsNext)) != null &&
-            (xaBeWasmMapEqP(vis, visNext)) != null) -> {
+        (vis != null && xaBeWasmMapEqP(caps, capsNext) != null && xaBeWasmMapEqP(vis, visNext) != null) -> {
             return listOf(capsNext, visNext, st)
         }
         rem <= 1L -> {
@@ -7873,7 +7871,7 @@ private fun xaBeWasmExpsFixP(exps: Any?, fns: Any?): Any? {
             val ep = xaAirBlkParams(xaAirVBlkAt(blks, 0L))
             val fps = if (ep == null) xaAirFnParams(fn) else ep
             val ok = xaBeWasmFnFixWalk(blks, xaAirFnBlkidx(fn), 0L, 32L, emptyMap())
-            if ((xaBeWasmExpPfixP(xaFfiExpParams(d), fps, ok)) != null) {
+            if (xaBeWasmExpPfixP(xaFfiExpParams(d), fps, ok) != null) {
                 return xaBeWasmExpsFixP(exps.second, fns)
             } else {
                 return null
@@ -7901,17 +7899,17 @@ fun xaBeWasmFindFn(nm: Any?, fns: Any?): Any? {
 fun xaBeWasmBuildRtMode(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: Any?, bcloRefs0: Any?, exps: Any?, exts: Any?, caps0: Any?, libP: Any?, allowMcu: Any?): Any? {
     val bcloTbl = xaAirRtBcloTable()
     val ufns = xaAirModFuncs(lmod)
-    val ffiFixP = (pairp(exps) && (xaBeWasmExpsFixP(exps, ufns)) != null)
+    val ffiFixP = (pairp(exps) && xaBeWasmExpsFixP(exps, ufns) != null)
     val capsIn = if (ffiFixP != null) xaBeWasmAnalyzeCaps(lmod, dm, null, exts, bcloFlbls) else caps0
-    val mcuP = (allowMcu != null && (xaBeWasmMcuCandP(td, libP, capsIn, exps, exts, bcloFlbls, ufns)) != null)
+    val mcuP = (allowMcu != null && xaBeWasmMcuCandP(td, libP, capsIn, exps, exts, bcloFlbls, ufns) != null)
     val seedRt = if (mcuP != null) listOf("rt_init_main_tc") else listOf("rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free")
     val r0 = xaBeWasmRootFns(ufns, dm, xaAppendFast(bcloFlbls, seedRt))
     val r1 = if (pairp(bcloFlbls)) Pair("rt_err_arity_clo", r0) else r0
     val r2 = if (pairp(exps)) xaBeWasmExpRoots(exps, r1) else r1
     val r3a = if (pairp(exts) || capsIn["uses-ffi-cleanup"] != null) Pair("rt_ffi_cleanup_unwind", r2) else r2
     val r3 = run {
-        if ((xaBeWasmHasStrP(r0, "rt_ffi_handle_take")) != null ||
-            (xaBeWasmHasStrP(r0, "rt_ffi_handle_new")) != null) {
+        if (xaBeWasmHasStrP(r0, "rt_ffi_handle_take") != null ||
+            xaBeWasmHasStrP(r0, "rt_ffi_handle_new") != null) {
             Pair("rt_ffi_handle_poison_busy", r3a)
         } else {
             r3a
@@ -7989,7 +7987,7 @@ fun xaBeWasmBuildRtMode(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: A
         }
     }
     val fvis = if (fastTry != null) xaAirRtRawWorklistIndexed(r6, emptyMap(), nth(1L, fst), nth(0L, fst), td, bcloTbl, null) else null
-    if (fastTry != null && (xaBeWasmAllFastOkP(mapKeys(fvis), nth(1L, fst))) != null) {
+    if (fastTry != null && xaBeWasmAllFastOkP(mapKeys(fvis), nth(1L, fst)) != null) {
         val ofrms = xaBeWasmPickOwn(mapKeys(nth(5L, fst)), fvis, nth(4L, fst), emptyMap(), null)
         val ofns = xaAirRtLowerRoutines(ofrms, td, nth(2L, fst))
         return listOf(null, ofns, emptyMap(), emptyMap(), null, capsIn, bcloRefs0, null)
@@ -8124,7 +8122,7 @@ private fun xaBeWasmFnHasPsP(blks: Any?, bi: Any?, nb: Any?): Any? {
             tn == "rt_b_print_err" ||
             tn == "rt_b_str" ||
             isUerr != null ||
-            (xaBeWasmInstsHasPsP(xaAirBlkInsts(b), 0L, xaAirVNinsts(xaAirBlkInsts(b)))) != null) {
+            xaBeWasmInstsHasPsP(xaAirBlkInsts(b), 0L, xaAirVNinsts(xaAirBlkInsts(b))) != null) {
             return true
         } else {
             return xaBeWasmFnHasPsP(blks, bi + 1L, nb)
@@ -8465,7 +8463,7 @@ private fun xaBeWasmEffPass(blks: Any?, bi: Any?, nb: Any?, entry: Any?, reach: 
                 val gv = sg[bn]
                 val nxt = if (gv == null) inter else (inter + (gv to true))
                 val old = eff[bn]
-                val diff = (old == null || !((xaBeWasmMapEqP(old, nxt)) != null))
+                val diff = (old == null || !(xaBeWasmMapEqP(old, nxt) != null))
                 return xaBeWasmEffPass(
                     blks,
                     bi + 1L,
@@ -8522,13 +8520,13 @@ private fun xaBeWasmAllIncStrP(iedges: Any?, k: Any?, sm: Any?, eff: Any?): Any?
         iedges == null -> {
             return true
         }
-        (run {
+        run {
             val ie = iedges.first
             val op = nth(k, ie.second)
             (pairp(op) &&
                 xaAirVOpTag(op) == "var" &&
-                (xaBeWasmIsStrVarP(xaAirVOpArg1(op), sm, xaBeWasmBlkGm(ie.first, eff))) != null)
-        }) != null -> {
+                xaBeWasmIsStrVarP(xaAirVOpArg1(op), sm, xaBeWasmBlkGm(ie.first, eff)) != null)
+        } != null -> {
             return xaBeWasmAllIncStrP(iedges.second, k, sm, eff)
         }
         else -> {
@@ -8547,7 +8545,7 @@ private fun xaBeWasmBparamLoop(ps: Any?, k: Any?, iedges: Any?, sm: Any?, eff: A
             ps.second,
             k + 1L,
             iedges,
-            if (sm[pn] == null && (xaBeWasmAllIncStrP(iedges, k, sm, eff)) != null) (sm + (pn to true)) else sm,
+            if (sm[pn] == null && xaBeWasmAllIncStrP(iedges, k, sm, eff) != null) (sm + (pn to true)) else sm,
             eff
         )
     }
@@ -8567,7 +8565,7 @@ private fun xaBeWasmBparamPass(blks: Any?, bi: Any?, nb: Any?, reach: Any?, inCn
                 ps == null ||
                 reach[bn] == null ||
                 ic == null ||
-                (xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")) != null) {
+                xaAirVHasAttrP(xaAirBlkAttrs(b), "handler") != null) {
                 null
             } else {
                 val es = rincs[bn]
@@ -8607,8 +8605,7 @@ private fun xaBeWasmAllStrOpsP(ops: Any?, sm: Any?, gm: Any?): Any? {
         ops == null -> {
             return true
         }
-        (xaAirVOpTag(ops.first) == "var" &&
-            (xaBeWasmIsStrVarP(xaAirVOpArg1(ops.first), sm, gm)) != null) -> {
+        (xaAirVOpTag(ops.first) == "var" && xaBeWasmIsStrVarP(xaAirVOpArg1(ops.first), sm, gm) != null) -> {
             return xaBeWasmAllStrOpsP(ops.second, sm, gm)
         }
         else -> {
@@ -8750,7 +8747,7 @@ private fun xaBeWasmSpecInsts(insts: Any?, i: Any?, n: Any?, sm: Any?, gm: Any?,
         val src = xaAirInstSrc(ins)
         val at = xaAirInstAttrs(ins)
         when {
-            (nm == "rt_b_str" && xaListLen(cargs) == 1L && (xaBeWasmAllStrOpsP(cargs, sm, gm)) != null) -> {
+            (nm == "rt_b_str" && xaListLen(cargs) == 1L && xaBeWasmAllStrOpsP(cargs, sm, gm) != null) -> {
                 return xaBeWasmSpecInsts(
                     insts,
                     i + 1L,
@@ -8785,7 +8782,7 @@ private fun xaBeWasmSpecInsts(insts: Any?, i: Any?, n: Any?, sm: Any?, gm: Any?,
                     ), acc)
                 )
             }
-            ((nm == "rt_b_print" || nm == "rt_b_print_err") && (xaBeWasmAllStrOpsP(cargs, sm, gm)) != null) -> {
+            ((nm == "rt_b_print" || nm == "rt_b_print_err") && xaBeWasmAllStrOpsP(cargs, sm, gm) != null) -> {
                 val fd = if (nm == "rt_b_print") 1L else 2L
                 if (cargs == null) {
                     return xaBeWasmSpecInsts(
@@ -8856,7 +8853,7 @@ private fun xaBeWasmSpecBlks(blks: Any?, bi: Any?, nb: Any?, reach: Any?, eff: A
                 (top == "trap" &&
                     xaListLen(targs) == 2L &&
                     xaAirVOpArg1(targs.first).toString() == "user" &&
-                    (xaBeWasmAllStrOpsP(targs.second, sm, gm)) != null) -> {
+                    xaBeWasmAllStrOpsP(targs.second, sm, gm) != null) -> {
                     Pair(irev, xaAirMkTerm("trap", listOf(listOf("imm-sym", "user_str"), nth(1L, targs)), tsrc, tat))
                 }
                 (tnm == "rt_b_str" &&
@@ -8866,8 +8863,7 @@ private fun xaBeWasmSpecBlks(blks: Any?, bi: Any?, nb: Any?, reach: Any?, eff: A
                         (fgm != null && fgm[xaAirVOpArg1(tcargs.first)] != null))) -> {
                     Pair(irev, xaAirMkTerm("tailcall.rt", Pair(listOf("imm-sym", "rt_b_number_to_string"), tcargs), tsrc, tat))
                 }
-                ((tnm == "rt_b_print" || tnm == "rt_b_print_err") &&
-                    (xaBeWasmAllStrOpsP(tcargs, sm, gm)) != null) -> {
+                ((tnm == "rt_b_print" || tnm == "rt_b_print_err") && xaBeWasmAllStrOpsP(tcargs, sm, gm) != null) -> {
                     val fd = if (tnm == "rt_b_print") 1L else 2L
                     if (tcargs == null) {
                         Pair(irev, xaAirMkTerm(
@@ -8943,7 +8939,7 @@ private fun xaBeWasmSpecPrintFns(fns: Any?, dm: Any?, acc: Any?): Any? {
             fns.second,
             dm,
             Pair(run {
-                if (nb <= 0L || !((xaBeWasmFnHasPsP(blks, 0L, nb)) != null)) {
+                if (nb <= 0L || !(xaBeWasmFnHasPsP(blks, 0L, nb) != null)) {
                     fn
                 } else {
                     val entry = xaAirBlkName(xaAirVBlkAt(blks, 0L))
@@ -8994,7 +8990,7 @@ private fun xaBeWasmFnHasF64P(blks: Any?, bi: Any?, nb: Any?): Any? {
         val tm = xaAirBlkTerm(b)
         val tn = if (tm != null && xaAirTermOp(tm).toString() == "tailcall.rt") xaAirVCalleeName(xaAirTermArgs(tm)) else null
         if (tn == "rt_b_f64" ||
-            (xaBeWasmInstsHasF64P(xaAirBlkInsts(b), 0L, xaAirVNinsts(xaAirBlkInsts(b)))) != null) {
+            xaBeWasmInstsHasF64P(xaAirBlkInsts(b), 0L, xaAirVNinsts(xaAirBlkInsts(b))) != null) {
             return true
         } else {
             return xaBeWasmFnHasF64P(blks, bi + 1L, nb)
@@ -9234,7 +9230,7 @@ private fun xaBeWasmSpecF64Insts(insts: Any?, i: Any?, n: Any?, nm: Any?, fgm: A
         if (cn == "rt_b_f64" &&
             xaListLen(cargs) == 1L &&
             xaAirVOpTag(cargs.first) == "var" &&
-            (xaBeWasmIsStrVarP(xaAirVOpArg1(cargs.first), nm, fgm)) != null) {
+            xaBeWasmIsStrVarP(xaAirVOpArg1(cargs.first), nm, fgm) != null) {
             return xaBeWasmSpecF64Insts(
                 insts,
                 i + 1L,
@@ -9277,7 +9273,7 @@ private fun xaBeWasmSpecF64Blks(blks: Any?, bi: Any?, nb: Any?, reach: Any?, fgE
             if (tnm == "rt_b_f64" &&
                 xaListLen(tcargs) == 1L &&
                 xaAirVOpTag(tcargs.first) == "var" &&
-                (xaBeWasmIsStrVarP(xaAirVOpArg1(tcargs.first), nm, fgmOut)) != null) {
+                xaBeWasmIsStrVarP(xaAirVOpArg1(tcargs.first), nm, fgmOut) != null) {
                 xaAirMkTerm(
                     "tailcall.rt",
                     Pair(listOf("imm-sym", "rt_wasm_f64_from_num"), tcargs),
@@ -9318,7 +9314,7 @@ private fun xaBeWasmSpecF64Fns(fns: Any?, acc: Any?): Any? {
         return xaBeWasmSpecF64Fns(
             fns.second,
             Pair(run {
-                if (nb <= 0L || !((xaBeWasmFnHasF64P(blks, 0L, nb)) != null)) {
+                if (nb <= 0L || !(xaBeWasmFnHasF64P(blks, 0L, nb) != null)) {
                     fn
                 } else {
                     val entry = xaAirBlkName(xaAirVBlkAt(blks, 0L))
