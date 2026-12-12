@@ -2290,10 +2290,11 @@ func xaNtRwBinds(_ bs: Any?, _ stbl: Any?, _ acc: Any?) -> Any? {
         return xaRevPrepend(acc, bs)
     } else if xaNtTypedBindP(bs.0) != nil {
         let b = bs.0
+        let lhs = b.0
         return xaNtRwBinds(
             bs.1,
             stbl,
-            (([b.0.0, xaNtRwType(nth(1, b.0), stbl)], xaNtRwList(b.1, stbl, nil)), acc)
+            (((lhs.0, (xaNtRwType(nth(1, lhs), stbl), xaNtRwList(lhs.1.1, stbl, nil))), xaNtRwList(b.1, stbl, nil)), acc)
         )
     } else if (pairp(bs.0) && xaProperListP(bs.0) != nil && xaListLen(bs.0) == 3) {
         let b = bs.0
@@ -2305,19 +2306,19 @@ func xaNtRwBinds(_ bs: Any?, _ stbl: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+/// True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 func xaNtTypedBindP(_ b: Any?) -> Any? {
     return (pairp(b) &&
         xaProperListP(b) != nil &&
         xaListLen(b) == 2 &&
         pairp(b.0) &&
         xaProperListP(b.0) != nil &&
-        xaListLen(b.0) == 2 &&
+        xaListLen(b.0) >= 2 &&
         symbolp(b.0.0) &&
         b.0.0 != nil)
 }
 
-/// Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+/// Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 func xaNtRwExpr(_ e: Any?, _ stbl: Any?) -> Any? {
     let hn = xaNtHeadName(e)
     if pairp(e) == nil {
@@ -2328,8 +2329,10 @@ func xaNtRwExpr(_ e: Any?, _ stbl: Any?) -> Any? {
         return (e.0, (nth(1, e), (xaNtRwParams(nth(2, e), stbl, nil), xaNtRwTail(e.1.1.1, stbl))))
     } else if (hn == "lambda" && pairp(e.1) && xaProperListP(nth(1, e)) != nil) {
         return (e.0, (xaNtRwParams(nth(1, e), stbl, nil), xaNtRwTail(e.1.1, stbl)))
-    } else if (xaStrIn(hn, "let", "let*") != nil && pairp(e.1)) {
+    } else if (xaStrIn(hn, "let", "let*", "par-let") != nil && pairp(e.1)) {
         return (e.0, (xaNtRwBinds(nth(1, e), stbl, nil), xaNtRwList(e.1.1, stbl, nil)))
+    } else if (xaStrIn(hn, "bind", "mv-let") != nil && pairp(e.1)) {
+        return (e.0, (xaNtRwParams(nth(1, e), stbl, nil), xaNtRwList(e.1.1, stbl, nil)))
     } else if (xaStrIn(hn, "struct", "defstruct") != nil && pairp(e.1) && xaNtCarrierP(e) == nil) {
         return (e.0, (nth(1, e), xaNtRwParams(e.1.1, stbl, nil)))
     } else if (xaStrIn(hn, "data", "defdata") != nil && pairp(e.1) && xaProperListP(e) != nil) {

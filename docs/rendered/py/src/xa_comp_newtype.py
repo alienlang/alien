@@ -2040,8 +2040,12 @@ def xa_nt_rw_binds(bs, stbl, acc):
         return xa_rev_prepend(acc, bs)
     elif al_truthy(xa_nt_typed_bind_p(head(bs))):
         b = head(bs)
+        lhs = head(b)
         return xa_nt_rw_binds(tail(bs), stbl, cons(
-            cons([head(head(b)), xa_nt_rw_type(nth(1, head(b)), stbl)], xa_nt_rw_list(tail(b), stbl, None)),
+            cons(
+                cons(head(lhs), cons(xa_nt_rw_type(nth(1, lhs), stbl), xa_nt_rw_list(tail(tail(lhs)), stbl, None))),
+                xa_nt_rw_list(tail(b), stbl, None)
+            ),
             acc
         ))
     elif (pairp(head(bs)) and
@@ -2054,7 +2058,7 @@ def xa_nt_rw_binds(bs, stbl, acc):
     else:
         return xa_nt_rw_binds(tail(bs), stbl, cons(head(bs), acc))
 
-# True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+# True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 def xa_nt_typed_bind_p(b):
     return (
         (
@@ -2062,7 +2066,7 @@ def xa_nt_typed_bind_p(b):
                 (
                     (
                         (
-                            al_equal(xa_list_len(head(b)), 2) and
+                            al_bool((xa_list_len(head(b)) >= 2)) and
                             (symbolp(head(head(b))) and al_bool((not (head(head(b)) is None))))
                         )
                         if al_truthy(xa_proper_list_p(head(b)))
@@ -2081,7 +2085,7 @@ def xa_nt_typed_bind_p(b):
         else None
     )
 
-# Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+# Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 def xa_nt_rw_expr(e, stbl):
     hn = xa_nt_head_name(e)
     if (pairp(e) is None):
@@ -2100,8 +2104,13 @@ def xa_nt_rw_expr(e, stbl):
         )
     elif (al_equal(hn, "lambda") and pairp(tail(e)) and al_truthy(xa_proper_list_p(nth(1, e)))):
         return cons(head(e), cons(xa_nt_rw_params(nth(1, e), stbl, None), xa_nt_rw_tail(tail(tail(e)), stbl)))
-    elif (al_truthy(xa_str_in(hn, "let", "let*")) and pairp(tail(e))):
+    elif (al_truthy(xa_str_in(hn, "let", "let*", "par-let")) and pairp(tail(e))):
         return cons(head(e), cons(xa_nt_rw_binds(nth(1, e), stbl, None), xa_nt_rw_list(tail(tail(e)), stbl, None)))
+    elif (al_truthy(xa_str_in(hn, "bind", "mv-let")) and pairp(tail(e))):
+        return cons(
+            head(e),
+            cons(xa_nt_rw_params(nth(1, e), stbl, None), xa_nt_rw_list(tail(tail(e)), stbl, None))
+        )
     elif (al_truthy(xa_str_in(hn, "struct", "defstruct")) and
         pairp(tail(e)) and
         (xa_nt_carrier_p(e) is None)):
