@@ -26,42 +26,42 @@ Five HTTP/1.1 workloads, one host, and one shared database per stack. This is no
 Median **requests/s** [min–max], rounded to the nearest request. Bold marks the fastest median, not statistical significance. [Raw samples and latency percentiles](results.json) include all 125 measurements.
 
 - **`/json`:**
-  - **AlienWeb + AlienDB:** **357,927** [345,477–408,160]
-  - **Go:** 144,662 [117,903–230,782]
-  - **Bun:** 224,092 [151,026–255,801]
-  - **Node.js:** 105,324 [97,778–111,741]
-  - **Python + SQLite:** 43,805 [30,404–53,966]
+  - **AlienWeb + AlienDB:** **453,973** [382,027-490,773]
+  - **Go:** 182,683 [176,252-188,274]
+  - **Bun:** 293,798 [213,249-313,017]
+  - **Node.js:** 132,177 [112,968-149,206]
+  - **Python + SQLite:** 62,275 [36,750-73,915]
 - **`/db`:**
-  - **AlienWeb + AlienDB:** **276,719** [216,254–307,287]
-  - **Go:** 154,649 [149,476–183,085]
-  - **Bun:** 190,362 [150,949–213,725]
-  - **Node.js:** 104,739 [89,782–111,338]
-  - **Python + SQLite:** 45,307 [26,410–57,352]
+  - **AlienWeb + AlienDB:** **342,358** [284,910-359,551]
+  - **Go:** 186,856 [150,916-192,399]
+  - **Bun:** 238,010 [215,365-251,869]
+  - **Node.js:** 130,627 [108,108-142,053]
+  - **Python + SQLite:** 35,294 [34,108-37,898]
 - **`/queries?queries=20`:**
-  - **AlienWeb + AlienDB:** **174,792** [165,997–222,410]
-  - **Go:** 110,447 [82,504–114,280]
-  - **Bun:** 122,014 [108,784–138,903]
-  - **Node.js:** 81,886 [69,948–90,328]
-  - **Python + SQLite:** 14,111 [10,197–16,075]
+  - **AlienWeb + AlienDB:** **299,736** [262,609-314,943]
+  - **Go:** 143,592 [130,076-146,749]
+  - **Bun:** 193,665 [154,826-215,873]
+  - **Node.js:** 111,972 [69,135-116,890]
+  - **Python + SQLite:** 14,708 [13,067-18,414]
 - **`/fortunes`:**
-  - **AlienWeb + AlienDB:** **215,377** [136,129–247,076]
-  - **Go:** 51,202 [37,280–57,455]
-  - **Bun:** 113,349 [97,341–129,067]
-  - **Node.js:** 78,280 [45,837–83,674]
-  - **Python + SQLite:** 32,286 [16,713–37,885]
+  - **AlienWeb + AlienDB:** **346,358** [265,728-357,915]
+  - **Go:** 55,362 [52,952-57,780]
+  - **Bun:** 138,283 [118,343-171,126]
+  - **Node.js:** 74,750 [67,635-102,658]
+  - **Python + SQLite:** 30,346 [25,833-58,959]
 - **`/updates?queries=20`:**
-  - **AlienWeb + AlienDB:** **151,935** [93,465–206,304]
-  - **Go:** 114,022 [84,745–120,016]
-  - **Bun:** 114,036 [97,480–132,322]
-  - **Node.js:** 73,393 [57,642–86,339]
-  - **Python + SQLite:** 3,881 [3,621–4,043]
+  - **AlienWeb + AlienDB:** **279,640** [216,305-294,855]
+  - **Go:** 125,301 [90,295-129,280]
+  - **Bun:** 145,327 [112,390-166,538]
+  - **Node.js:** 86,168 [64,078-90,525]
+  - **Python + SQLite:** 4,263 [3,706-4,441]
 
-AlienWeb had the highest median on all five endpoints. Its median was **1.43×** the next stack (Bun) on batch reads and **1.33×** both Bun and Go on batch writes. The `/updates` ranges of AlienWeb, Go and Bun still overlap, so that lead is not statistically established. The host was much less loaded than in the previous sweep (load averages near 120 instead of 250 to 290), and every arm had higher medians on unchanged code paths (for example Go `/json` and Bun `/fortunes`), so do not read differences from historical medians as controlled speedups. The controlled comparison for the `/updates` change is the interleaved pair below. These are whole-stack results: SQLite executes SQL and maintains a WAL even in this non-durable configuration.
+AlienWeb leads every endpoint by a non-overlapping margin across all 5 rotated rounds (even AlienWeb's minimum sample exceeds every rival's maximum sample on every single endpoint): **1.55x** Bun / **2.49x** Go on `/json`, **1.44x** Bun / **1.83x** Go on `/db`, **1.55x** Bun / **2.09x** Go on `/queries?queries=20`, **2.51x** Bun / **6.26x** Go on `/fortunes`, and **1.92x** Bun / **2.23x** Go on `/updates?queries=20`. These are whole-stack results: SQLite executes SQL and maintains a WAL even in this non-durable configuration.
 
 ### Method and hardware
 
-- Alien compiler from branch base `2048f9ae9`, with the library and benchmark changes described below. Run started 2026-12-07 19:22 UTC on a Linux 6.16.1 x86-64 KVM guest, AMD EPYC Genoa, with 192 visible vCPUs on one NUMA node and one thread per visible core. `uptime` load averages (1, 5, 15 min) were **121.02 / 130.52 / 132.51** at the start and **116.90 / 124.40 / 129.80** at the end. The pinned CPUs were not reserved.
-- Four workers per server: ACR workers and acceptors, `GOMAXPROCS=4`, `SO_REUSEPORT` HTTP workers for Bun and Node, or asyncio processes sharing one listening socket for Python. One server runs at a time. Server CPUs were `16,53,125,143`; the Go driver was pinned separately to `60,63,72,82,112,181,186,191`. Every sample used 64 persistent `TCP_NODELAY` connections, with at most one request in flight per connection.
+- Alien compiler and `lib/web/` at commit `83265b919b` (unpacked `conn-loop-exact` direct keep-alive loop covering small and medium replies, direct ACR TCP/clock hooks, O(1) root router, and Swing 82 lock-free MPSC remote inbox). Run on a Linux x86-64 KVM guest, AMD EPYC Genoa, with 166 visible vCPUs on one NUMA node. `uptime` load averages (1, 5, 15 min) were **55.18 / 61.74 / 61.37** at the start and **35.23 / 53.12 / 58.35** at the end.
+- Four workers per server: ACR workers and acceptors, `GOMAXPROCS=4`, `SO_REUSEPORT` HTTP workers for Bun and Node, or asyncio processes sharing one listening socket for Python. One server runs at a time. Server CPUs were `127,90,99,53,7,139,11,33`; the Go driver was pinned separately to `111,165,37,39,93,117,137,109`. Every sample used 64 persistent `TCP_NODELAY` connections, with at most one request in flight per connection.
 - All five arms reported `verify=ok endpoints=5 db_distinct_ids=64` **before any timing**. The verifier checks status, MIME, JSON structure and ranges, count limits, seeds, read-after-update values and 64 distinct `/db` IDs within 96 probes (sampling is with replacement). It compares the entire sorted Fortune HTML document and requires escaped script tags. Warmup and timed requests also check status, MIME and payload shape.
 - Five rounds, rotating endpoint order, with fresh tables and a fresh server for every sample. The stack order varies by endpoint but repeats across rounds. The client warms each connection with 100 requests, waits at a barrier, then times 500 requests per connection (32,000 per sample). Throughput includes client validation; latency is through receipt of the complete response. Reported p50 and p99 are medians of per-run percentiles, not pooled histograms.
 

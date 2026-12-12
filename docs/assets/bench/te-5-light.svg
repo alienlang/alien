@@ -6,26 +6,26 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">TechEmpower: /updates (req/s)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">4 workers, 64 clients · Higher is better</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">AlienWeb</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">151.9k/s</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">279.6k/s</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#57606a">Bun</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">114.0k/s</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">145.3k/s</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="117.0" width="265.7" height="11.0" rx="4" fill="#b45309"/>
+  <rect x="16.0" y="117.0" width="184.0" height="11.0" rx="4" fill="#b45309"/>
   <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#57606a">Go</text>
-  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">114.0k/s</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">125.3k/s</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="155.0" width="265.7" height="11.0" rx="4" fill="#0284c7"/>
+  <rect x="16.0" y="155.0" width="158.6" height="11.0" rx="4" fill="#0284c7"/>
   <text x="16.0" y="186.0" font-size="14.5" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">73.4k/s</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">86.2k/s</text>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="193.0" width="171.0" height="11.0" rx="4" fill="#16a34a"/>
+  <rect x="16.0" y="193.0" width="109.1" height="11.0" rx="4" fill="#16a34a"/>
   <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#57606a">Python (SQLite)</text>
-  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">3.9k/s</text>
+  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">4.3k/s</text>
   <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="231.0" width="9.0" height="11.0" rx="4" fill="#4f46e5"/>
+  <rect x="16.0" y="231.0" width="5.4" height="11.0" rx="4" fill="#4f46e5"/>
   <rect x="16.0" y="256.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">AlienWeb #1: 1.33x Bun</text>
-  <text x="193.0" y="293.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">1.33x Go · 2.07x Node</text>
+  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">AlienWeb #1: 1.92x Bun</text>
+  <text x="193.0" y="293.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">2.23x Go · 3.25x Node</text>
 </svg>

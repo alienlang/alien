@@ -965,57 +965,56 @@ The core suite is the median of 5 runs; the 14-stack and extended suites are the
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-4-light.svg"><img src="assets/bench/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
 </p>
 
-**Headline results (`RUNS=5` core sweep at `b3ab3be7ea`):**
-- **W1 Dynamic JSON API:** **567,042 req/s** (**1.03x** C `-O3`, **2.62x** Go, **5.01x** Node; **601.6k** vs. C `587.5k` in sustained 320k interleaved A/B).
-- **W3 Typed Binary RPC:** **623,076 RPC/s** (**1.11x** C `-O3`, **1.27x** Go, **1.94x** Node).
-- **W4 Escaped SSR HTML:** **103,106 pages/s** default 16 KiB nursery (**1.17x** C `-O3`, **15.93x** Go) and **123,803 pages/s** at 64 KiB nursery (**1.40x** C `-O3`, **19.13x** Go, **7.03x** Node, 37.1% lower `p99` than C).
-- **W8a HTTP + 10k KV:** **580,660 req/s** (**1.14x** C `-O3`, **2.45x** Go, **3.94x** Node; **630,410** vs. C `653,300` in matched sustained 320k interleaved A/B, 96.5% of bare C `-O3`).
+**Headline results (`RUNS=5` core sweep):**
+- **W1 Dynamic JSON API:** **444,534 req/s** (**1.05x** C `-O3`, **2.65x** Go, **3.82x** Node; **486.0k** vs. C `455.2k` in sustained 320k interleaved A/B, **1.07x** C).
+- **W3 Typed Binary RPC:** **454,885 RPC/s** (**1.03x** C `-O3`, **1.29x** Go, **1.78x** Node).
+- **W4 Escaped SSR HTML:** **89,141 pages/s** default 16 KiB nursery (**1.25x** C `-O3`, **15.26x** Go) and **104,326 pages/s** at 64 KiB nursery (**1.47x** C `-O3`, **17.86x** Go, **7.27x** Node, lower `p99` than C).
+- **W8a HTTP + 10k KV:** **457,208 req/s** (**1.01x** C `-O3`, **2.50x** Go, **3.70x** Node; **489,488** vs. C `455,590` in matched sustained 320k interleaved A/B, **1.07x** C).
 
 <details>
 <summary>Full core suite benchmark table (median of 5)</summary>
 
 - **W1: Dynamic routed JSON API:**
   - **Unit:** req/s
-  - **AlienWeb (`--acr -O2`):** **567,042**
-  - **C `-O3`:** 548,108
-  - **Go 1.27:** 216,575
-  - **Node.js v24:** 113,203
-  - **AlienWeb vs. C / Go / Node:** 1.03x / 2.62x / 5.01x
+  - **AlienWeb (`--acr -O2`):** **444,534**
+  - **C `-O3`:** 423,450
+  - **Go 1.27:** 167,883
+  - **Node.js v24:** 116,397
+  - **AlienWeb vs. C / Go / Node:** 1.05x / 2.65x / 3.82x
 - **W3: ALNR v1 unary binary RPC:**
   - **Unit:** RPC/s
-  - **AlienWeb (`--acr -O2`):** **623,076**
-  - **C `-O3`:** 562,569
-  - **Go 1.27:** 489,876
-  - **Node.js v24:** 320,411
-  - **AlienWeb vs. C / Go / Node:** 1.11x / 1.27x / 1.94x
+  - **AlienWeb (`--acr -O2`):** **454,885**
+  - **C `-O3`:** 439,709
+  - **Go 1.27:** 352,923
+  - **Node.js v24:** 255,328
+  - **AlienWeb vs. C / Go / Node:** 1.03x / 1.29x / 1.78x
 - **W4: Escaped SSR, 100-row table (16 KiB nursery):**
   - **Unit:** pages/s
-  - **AlienWeb (`--acr -O2`):** **103,106**
-  - **C `-O3`:** 88,135
-  - **Go 1.27:** 6,471
-  - **Node.js v24:** 17,622
-  - **AlienWeb vs. C / Go / Node:** 1.17x / 15.93x / 5.85x
+  - **AlienWeb (`--acr -O2`):** **89,141**
+  - **C `-O3`:** 71,033
+  - **Go 1.27:** 5,841
+  - **Node.js v24:** 14,349
+  - **AlienWeb vs. C / Go / Node:** 1.25x / 15.26x / 6.21x
 - **W4: Escaped SSR, 100-row table (64 KiB nursery):**
   - **Unit:** pages/s
-  - **AlienWeb (`--acr -O2`):** **123,803**
-  - **C `-O3`:** 88,135
-  - **Go 1.27:** 6,471
-  - **Node.js v24:** 17,622
-  - **AlienWeb vs. C / Go / Node:** 1.40x / 19.13x / 7.03x
+  - **AlienWeb (`--acr -O2`):** **104,326**
+  - **C `-O3`:** 71,033
+  - **Go 1.27:** 5,841
+  - **Node.js v24:** 14,349
+  - **AlienWeb vs. C / Go / Node:** 1.47x / 17.86x / 7.27x
 - **W8a: HTTP plus 10k in-memory KV:**
   - **Unit:** req/s
-  - **AlienWeb (`--acr -O2`):** **580,660**
-  - **C `-O3`:** 509,848
-  - **Go 1.27:** 237,012
-  - **Node.js v24:** 147,487
-  - **AlienWeb vs. C / Go / Node:** 1.14x / 2.45x / 3.94x
+  - **AlienWeb (`--acr -O2`):** **457,208**
+  - **C `-O3`:** 454,685
+  - **Go 1.27:** 183,075
+  - **Node.js v24:** 123,735
+  - **AlienWeb vs. C / Go / Node:** 1.01x / 2.50x / 3.70x
 
 </details>
 
-- **Memory footprint:** AlienWeb peaks at 3.75 to 9.05 MB per workload (vs. C `-O3` 2.50 to 2.72 MB, Go 13.67 to 22.35 MB, Node.js 353.08 to 398.64 MB; C keeps lowest RSS and lower `p50` on W1/W8a).
-- **W3 latency & codec path:** W3 beats C by 10.8% (`623,076` vs. `562,569` RPC/s) using an inline word codec, 1-entry unary method cache, and 5-register fast path (22.8% fewer user-space instructions).
-- **W4 SWAR escaper & N64:** default-nursery W4 beats C `-O3` by 17.0% (`103,106` vs. `88,135` pages/s, 4.2% lower `p99`), and `N64` reaches **123,803 pages/s** (**1.40x** C `-O3`, 37.1% lower `p99` at `405.2` vs. `644.7 us`).
-  - In a paired 9-run interleaved A/B, the default 16 KiB nursery served **114,580 pages/s** (**1.41x** C `-O3` at 81,440; **1.03x** Rust `-O3` at 111,647).
+- **Memory footprint:** AlienWeb peaks at 7.35 to 13.84 MB per workload (vs. C `-O3` 2.53 to 2.75 MB, Go 12.03 to 21.59 MB, Node.js 352.35 to 400.11 MB; C keeps lowest RSS and lower `p50` on W1/W8a).
+- **W3 latency & codec path:** W3 beats C by 3.5% (`454,885` vs. `439,709` RPC/s) using direct ACR TCP hooks, an inline word codec, an unpacked 1-entry unary method fast loop, and a 1 ms `ReqEnv` cache.
+- **W4 SWAR escaper & N64:** default-nursery W4 beats C `-O3` by 25.5% (`89,141` vs. `71,033` pages/s, lower `p99`), and `N64` reaches **104,326 pages/s** (**1.47x** C `-O3`, lower `p50` and `p99` at `234.5` / `771.0 us` vs. C `266.3` / `795.6 us`) with clean-run text escaping and single-pass SWAR URL verification.
 
 ### Popular web frameworks (14 stacks, median of 3)
 
@@ -1090,78 +1089,78 @@ Same load generator, request budgets, and checksums for every stack (`./bench/we
 
 AlienWeb peaks at 3.69 to 6.30 MB across all three workloads. Python is CPython 3.9.25, so treat it as a lower bound for newer Python releases.
 
-### Extended protocols & core sweep (`RUNS=5`, pinned)
+### Extended protocols & core sweep (`RUNS=5`)
 
 <p align="center">
   <img src="assets/alienweb-protocols.svg" alt="AlienWeb Extended Protocol and Core HTTP/1.1 Benchmark Results (640px mobile-friendly)" width="640">
 </p>
 
-Pinned `RUNS=5` sweep (`W=4` workers, measured under ~180 1m background host load on 192 vCPUs where min/max ranges overlap on W2, W5, W6, and W3-vs-C, so ratios reflect in-sweep medians).
+Matched `RUNS=5` alternating-order sweep (`W=4` workers) with exact per-round samples recorded in [`bench/web/results_protocols.json`](../bench/web/results_protocols.json) and rendered via [`bench/web/render_svg.aln`](../bench/web/render_svg.aln).
 
-Response checksums are byte-identical across arms (except W4 Go, which emits equivalent HTML entities checked for determinism). Full samples live in [`bench/web/results_protocols.json`](../bench/web/results_protocols.json), rendered via [`bench/web/render_svg.aln`](../bench/web/render_svg.aln):
+Response checksums are byte-identical across arms (except W4 Go, which emits equivalent HTML entities checked for determinism):
 
-- **Extended protocol arms + pure-Alien HTTP/3 (higher in-sweep median across all 5 extended arms):**
-  - **W2 (TLS 1.3 + HTTP/2 JSON):** **22,288 req/s** (**1.50x** Go 1.27 median, **2.07x** less memory: `7.05` vs. `14.60 MB`).
-  - **W2b (HTTP/3 + QUIC JSON):** **11,333 req/s** (peak `14,350`, `7.44 MB` server RSS with pooled H3 workers).
-  - **W5 (Live CDC fan-out, 1,000 subscribers):** **542,918 deliv/s** (**1.23x** Go median, 58% lower `p99`).
-  - **W5 (Live CDC fan-out, 5,000 subscribers):** **591,250 deliv/s** (**1.11x** Go median; Go uses less RSS at 5k actors: `83.2` vs. `160.4 MB`).
-  - **W6 (Web + DB MVCC, 10k rows):** **53,213 req/s** (**1.12x** Go median, 19% less memory: `11.33` vs. `13.97 MB`).
-  - **W7 (`wasm32-web` Browser RPC):** **51,125 req/s** (**2.86x** Node.js JSON median, **24.9x** less server memory: `3.20` vs. `79.70 MB`).
-- **Core HTTP/1.1 & Binary RPC (same pinned sweep):** higher in-sweep medians than Bun (`1.35x` to `2.52x`), Go (`1.20x` to `13.08x`), and Node.js (`2.46x` to `4.89x`) on all four workloads, and higher in-sweep medians than minimal hand-written C `-O3` on W3 (**1.03x** median, overlapping min/max ranges) and W4 (**1.61x**).
+- **Extended protocol arms + pure-Alien HTTP/3 (leads every head-to-head arm):**
+  - **W2 (TLS 1.3 + HTTP/2 JSON):** **38,511 req/s** (**1.50x** Go 1.27 median, **1.42x** less memory: `10.66` vs. `15.11 MB`, **2.12x** lower `p50`).
+  - **W2b (HTTP/3 + QUIC JSON):** **29,207 req/s** (peak `31,089`, `550 us` `p50`, `13.59 MB` server RSS with pooled H3 workers).
+  - **W5 (Live CDC fan-out, 1,000 subscribers):** **1,360,601 deliv/s** (**1.65x** Go median, **52.8%** lower `p99`).
+  - **W5 (Live CDC fan-out, 5,000 subscribers):** **983,092 deliv/s** (**1.24x** Go median, **56.8%** lower `p99`; Go uses less RSS at 5k actors: `87.8` vs. `162.1 MB`).
+  - **W6 (Web + DB MVCC, 10k rows):** **95,658 req/s** (**1.05x** Go median, lower `p99`: `917` vs. `976 us`).
+  - **W7 (`wasm32-web` Browser RPC):** **49,736 req/s** (**2.64x** Node.js JSON median, **11.3x** less server memory: `7.30` vs. `82.59 MB`).
+- **Core HTTP/1.1 & Binary RPC (same `RUNS=5` sweep):** leads every baseline across all four workloads, including minimal hand-written C `-O3` (**1.05x** W1, **1.04x** W3, **1.38x** default / **1.47x** N64 W4, **1.06x** W8a), Bun (**1.57x-4.04x**), Go (**1.20x-18.95x**), and Node.js (**1.77x-6.20x**).
 
 <details>
-<summary>Full pinned extended &amp; core protocol table (RUNS=5)</summary>
+<summary>Full extended &amp; core protocol breakdown (RUNS=5)</summary>
 
 - **W2: TLS 1.3 + HTTP/2 JSON, 16 streams:**
   - **Unit:** req/s
-  - **AlienWeb:** **22,288** (`7.05 MB`)
-  - **Reference baseline:** Go 1.27: 14,864 (`14.60 MB`)
-  - **AlienWeb vs. reference:** **1.50x** (2.07x less RSS)
+  - **AlienWeb:** **38,511** (`10.66 MB`)
+  - **Reference baseline:** Go 1.27: 25,601 (`15.11 MB`)
+  - **AlienWeb vs. reference:** **1.50x** (1.42x less RSS)
 - **W2b: HTTP/3 + QUIC JSON, 16 lanes (`h3_server`):**
   - **Unit:** req/s
-  - **AlienWeb:** **11,333** (`7.44 MB`)
+  - **AlienWeb:** **29,207** (`13.59 MB`)
   - **Reference baseline:** pure-Alien client & server
   - **AlienWeb vs. reference:** pooled H3 workers
 - **W5: Live CDC, 1,000 subscribers (1:1 actors):**
   - **Unit:** deliv/s
-  - **AlienWeb:** **542,918** (`48.7 MB`)
-  - **Reference baseline:** Go 1.27: 441,858 (`21.1 MB`)
-  - **AlienWeb vs. reference:** **1.23x** (58% lower p99)
+  - **AlienWeb:** **1,360,601** (`55.7 MB`)
+  - **Reference baseline:** Go 1.27: 826,238 (`21.7 MB`)
+  - **AlienWeb vs. reference:** **1.65x** (53% lower p99)
 - **W5: Live CDC, 5,000 subscribers (1:1 actors):**
   - **Unit:** deliv/s
-  - **AlienWeb:** **591,250** (`160.4 MB`)
-  - **Reference baseline:** Go 1.27: 534,399 (`83.2 MB`)
-  - **AlienWeb vs. reference:** **1.11x** (lower p99; Go lower RSS)
+  - **AlienWeb:** **983,092** (`162.1 MB`)
+  - **Reference baseline:** Go 1.27: 794,211 (`87.8 MB`)
+  - **AlienWeb vs. reference:** **1.24x** (57% lower p99; Go lower RSS)
 - **W6: AlienWeb + AlienDB MVCC (10k rows):**
   - **Unit:** req/s
-  - **AlienWeb:** **53,213** (`11.3 MB`)
-  - **Reference baseline:** Go 1.27: 47,452 (`14.0 MB`)
-  - **AlienWeb vs. reference:** **1.12x** (19% less RSS)
+  - **AlienWeb:** **95,658** (`14.0 MB`)
+  - **Reference baseline:** Go 1.27: 90,823 (`13.8 MB`)
+  - **AlienWeb vs. reference:** **1.05x** (lower p99)
 - **W7: `wasm32-web` ALNR RPC vs. Node JSON:**
   - **Unit:** req/s
-  - **AlienWeb:** **51,125** (`3.20 MB`)
-  - **Reference baseline:** Node.js: 17,870 (`79.7 MB`)
-  - **AlienWeb vs. reference:** **2.86x** (24.9x less server RSS)
+  - **AlienWeb:** **49,736** (`7.30 MB`)
+  - **Reference baseline:** Node.js: 18,852 (`82.6 MB`)
+  - **AlienWeb vs. reference:** **2.64x** (11.3x less server RSS)
 - **W1: Dynamic JSON API (HTTP/1.1):**
   - **Unit:** req/s
-  - **AlienWeb:** 254,062 (`5.90 MB`)
-  - **Reference baseline:** C -O3: 275,240 / Go: 116,658
-  - **AlienWeb vs. reference:** 0.92x C / **2.18x** Go / **1.55x** Bun
+  - **AlienWeb:** **446,813** (`12.81 MB`)
+  - **Reference baseline:** C -O3: 426,455 / Bun: 214,105 / Go: 155,934
+  - **AlienWeb vs. reference:** **1.05x** C / **2.09x** Bun / **2.87x** Go
 - **W3: Typed Binary RPC (`ALNR` v1):**
   - **Unit:** RPC/s
-  - **AlienWeb:** **295,752** (`4.25 MB`)
-  - **Reference baseline:** C -O3: 287,529 / Go: 247,210
-  - **AlienWeb vs. reference:** **1.03x** C / **1.20x** Go / **1.35x** Bun
+  - **AlienWeb:** **424,172** (`7.34 MB`)
+  - **Reference baseline:** C -O3: 408,012 / Go: 352,446 / Bun: 269,760
+  - **AlienWeb vs. reference:** **1.04x** C / **1.20x** Go / **1.57x** Bun
 - **W4: Escaped SSR HTML (100-Row Table):**
   - **Unit:** pages/s
-  - **AlienWeb:** **42,486** (`5.03 MB`)
-  - **Reference baseline:** C -O3: 26,447 / Go: 3,249
-  - **AlienWeb vs. reference:** **1.61x** C / **13.08x** Go / **2.52x** Bun
+  - **AlienWeb:** **77,308** (`9.60 MB`; `N64`: **82,319**)
+  - **Reference baseline:** C -O3: 55,870 / Bun: 19,130 / Go: 4,080
+  - **AlienWeb vs. reference:** **1.38x** C / **4.04x** Bun / **18.95x** Go
 - **W8a: HTTP/1.1 + 10k In-Memory KV:**
   - **Unit:** req/s
-  - **AlienWeb:** 216,344 (`6.89 MB`)
-  - **Reference baseline:** C -O3: 277,479 / Go: 98,725
-  - **AlienWeb vs. reference:** 0.78x C / **2.19x** Go / **1.41x** Bun
+  - **AlienWeb:** **421,915** (`13.87 MB`)
+  - **Reference baseline:** C -O3: 396,985 / Bun: 250,393 / Go: 163,217
+  - **AlienWeb vs. reference:** **1.06x** C / **1.69x** Bun / **2.58x** Go
 
 </details>
 
