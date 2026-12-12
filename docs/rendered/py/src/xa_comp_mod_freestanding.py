@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 195 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2104,6 +2104,167 @@ def xa_fs_x64_label_fallthrough_rets(xs, next_lbl, acc):
         else:
             return xa_fs_x64_label_fallthrough_rets(r1, next_lbl, cons(ins, acc))
 
+# True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline.
+# local
+def xa_fs_x64_tramp_op_p(op):
+    return (
+        al_bool(al_num_eq(op, 1)) or
+        (
+            al_bool(al_num_eq(op, 4)) or
+            (
+                al_bool(al_num_eq(op, 11)) or
+                (
+                    al_bool(al_num_eq(op, 12)) or
+                    (
+                        al_bool(al_num_eq(op, 14)) or
+                        (
+                            al_bool(al_num_eq(op, 23)) or
+                            (
+                                al_bool(al_num_eq(op, 24)) or
+                                (
+                                    al_bool(al_num_eq(op, 25)) or
+                                    (
+                                        al_bool(al_num_eq(op, 26)) or
+                                        (
+                                            al_bool(al_num_eq(op, 27)) or
+                                            (
+                                                al_bool(al_num_eq(op, 31)) or
+                                                (al_bool(al_num_eq(op, 32)) or (al_bool(al_num_eq(op, 33)) or al_bool(al_num_eq(op, 163))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string).
+# local
+def xa_fs_x64_loc_lbl_p(l, entry):
+    return (
+        numberp(l) or
+        (
+            stringp(l) and
+            (al_bool((not al_equal(l, entry))) and al_bool((not al_equal(l, "rt_prim_oob"))))
+        )
+    )
+
+# Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`.
+# local
+def xa_fs_x64_tramp_body(xs, lbl, entry, n, acc):
+    if ((xs is None) or (n > 2)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if ((n > 0) and
+            (al_num_eq(op, 7) or al_num_eq(op, 8)) and
+            al_truthy(xa_fs_x64_loc_lbl_p(nth(1, ins), entry)) and
+            (not al_equal(nth(1, ins), lbl))):
+            return cons(reverse(acc), nth(1, ins))
+        elif al_truthy(xa_fs_x64_tramp_op_p(op)):
+            return xa_fs_x64_tramp_body(tail(xs), lbl, entry, al_wrap((n + 1)), cons(ins, acc))
+        else:
+            return None
+
+# Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines.
+# local
+def xa_fs_x64_find_tramps(xs, entry, tm):
+    if (xs is None):
+        return tm
+    else:
+        ins = head(xs)
+        r1 = tail(xs)
+        if (al_num_eq(head(ins), 0) and al_truthy(xa_fs_x64_loc_lbl_p(nth(1, ins), entry))):
+            tb = xa_fs_x64_tramp_body(r1, nth(1, ins), entry, 0, None)
+            return xa_fs_x64_find_tramps(r1, entry, (tm if (tb is None) else map_put(tm, nth(1, ins), tb)))
+        else:
+            return xa_fs_x64_find_tramps(r1, entry, tm)
+
+# Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump.
+# local
+def xa_fs_x64_thread_jmps(xs, tm, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in tm)):
+            tb = tm.get(nth(1, ins))
+            ops = head(tb)
+            tgt = tail(tb)
+            return xa_fs_x64_thread_jmps(r1, tm, cons([7, tgt], xa_rev_prepend(ops, acc)))
+        else:
+            return xa_fs_x64_thread_jmps(r1, tm, cons(ins, acc))
+
+# Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`.
+# local
+def xa_fs_x64_find_latches(xs, entry, lm):
+    if (xs is None):
+        return lm
+    else:
+        ins = head(xs)
+        r1 = tail(xs)
+        if (al_num_eq(head(ins), 0) and
+            al_truthy(xa_fs_x64_loc_lbl_p(nth(1, ins), entry)) and
+            pairp(r1) and
+            pairp(tail(r1)) and
+            pairp(tail(tail(r1)))):
+            cins = head(r1)
+            cop = head(cins)
+            jins = head(tail(r1))
+            jop = head(jins)
+            eins = head(tail(tail(r1)))
+            if ((al_num_eq(cop, 10) or al_num_eq(cop, 22) or al_num_eq(cop, 28)) and
+                (al_num_eq(jop, 5) or al_num_eq(jop, 6)) and
+                al_truthy(xa_be_x64_invertible_cc_p(nth(1, jins))) and
+                al_truthy(xa_fs_x64_loc_lbl_p(nth(2, jins), entry)) and
+                al_num_eq(head(eins), 0) and
+                al_truthy(xa_fs_x64_loc_lbl_p(nth(1, eins), entry))):
+                return xa_fs_x64_find_latches(r1, entry, map_put(lm, nth(1, ins), [cins, nth(1, jins), nth(2, jins), nth(1, eins)]))
+            else:
+                return xa_fs_x64_find_latches(r1, entry, lm)
+        else:
+            return xa_fs_x64_find_latches(r1, entry, lm)
+
+# Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`.
+# local
+def xa_fs_x64_next_lbl(xs, entry):
+    if (xs is None):
+        return None
+    else:
+        op = head(head(xs))
+        if (al_num_eq(op, 50) or al_num_eq(op, 51) or al_num_eq(op, 191)):
+            return xa_fs_x64_next_lbl(tail(xs), entry)
+        elif (al_num_eq(op, 0) and al_truthy(xa_fs_x64_loc_lbl_p(nth(1, head(xs)), entry))):
+            return nth(1, head(xs))
+        else:
+            return None
+
+# Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough.
+# local
+def xa_fs_x64_invert_prehead(xs, entry, lm, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in lm)):
+            lat = lm.get(nth(1, ins))
+            nl = xa_fs_x64_next_lbl(r1, entry)
+            if ((not (nl is None)) and al_equal(nl, nth(2, lat))):
+                return xa_fs_x64_invert_prehead(r1, entry, lm, cons([5, xa_be_x64_invert_cc(nth(1, lat)), nth(3, lat)], cons(nth(0, lat), acc)))
+            else:
+                return xa_fs_x64_invert_prehead(r1, entry, lm, cons(ins, acc))
+        else:
+            return xa_fs_x64_invert_prehead(r1, entry, lm, cons(ins, acc))
+
 # Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`.
 # local
 def xa_fs_x64_o2_clean(ir, ext_trap_p, next_lbl):
@@ -2125,6 +2286,18 @@ def xa_fs_x64_o2_clean(ir, ext_trap_p, next_lbl):
     else:
         return cons(xa_fs_x64_merge_dup_rets(b1, dm, None, None), nl1)
 
+# Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR.
+# local
+def xa_fs_x64_o2_post_norm(ir):
+    entry = (nth(1, head(ir)) if (pairp(ir) and al_num_eq(head(head(ir)), 0)) else "")
+    tm = xa_fs_x64_find_tramps(ir, entry, {})
+    a = (ir if al_num_eq(al_len(tm), 0) else xa_fs_x64_thread_jmps(ir, tm, None))
+    lm = xa_fs_x64_find_latches(a, entry, {})
+    if al_num_eq(al_len(lm), 0):
+        return a
+    else:
+        return xa_fs_x64_invert_prehead(a, entry, lm, None)
+
 # Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
 # independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
 # local
@@ -2141,7 +2314,8 @@ def xa_fs_x64_prep_leaves(irs, cmod, o2_p, ext_trap_p, leaf_align, next_lbl, acc
         ir1 = head(cr)
         nl1 = tail(cr)
         keep_a16 = (al_bool((leaf_align >= 16)) if al_truthy(o2_p) else None)
-        ir2 = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(ir1), keep_a16, None), ext_trap_p)
+        ir2a = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(ir1), keep_a16, None), ext_trap_p)
+        ir2 = (xa_fs_x64_o2_post_norm(ir2a) if al_truthy(o2_p) else ir2a)
         rel = xa_relax_code_chunk(ir2, 0, 0, None)
         return xa_fs_x64_prep_leaves(tail(irs), cmod, o2_p, ext_trap_p, leaf_align, nl1, cons(cons(nth(0, rel), nth(2, rel)), acc))
 

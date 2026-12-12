@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 186 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 195 fns, 0 structs | 8 effectful]
 -module(alien_mod).
 -export([xa_fs_argv_freestanding_p/1, xa_fs_audit_lmod/5, xa_fs_audit_mir/7, xa_fs_compile_cli/1]).
 
@@ -2574,6 +2574,172 @@ xa_fs_x64_label_fallthrough_rets(Xs, NextLbl, Acc) ->
             end
     end.
 
+%% True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline.
+% local
+xa_fs_x64_tramp_op_p(Op) ->
+    ((Op =:= 1) orelse
+        (Op =:= 4) orelse
+        (Op =:= 11) orelse
+        (Op =:= 12) orelse
+        (Op =:= 14) orelse
+        (Op =:= 23) orelse
+        (Op =:= 24) orelse
+        (Op =:= 25) orelse
+        (Op =:= 26) orelse
+        (Op =:= 27) orelse
+        (Op =:= 31) orelse
+        (Op =:= 32) orelse
+        (Op =:= 33) orelse
+        (Op =:= 163)).
+
+%% True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string).
+% local
+xa_fs_x64_loc_lbl_p(L, Entry) ->
+    (is_number(L) orelse
+        (is_list(L) andalso (not (L =:= Entry)) andalso (not (L =:= "rt_prim_oob")))).
+
+%% Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`.
+% local
+xa_fs_x64_tramp_body(Xs, Lbl, Entry, N, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (N > 2)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case ((N > 0) andalso
+                ((Op =:= 7) orelse (Op =:= 8)) andalso
+                al_truthy(xa_fs_x64_loc_lbl_p(al_nth(1, Ins), Entry)) andalso
+                (not (al_nth(1, Ins) =:= Lbl))) of
+                true -> al_cons(lists:reverse(Acc), al_nth(1, Ins));
+                false -> case al_truthy(xa_fs_x64_tramp_op_p(Op)) of
+                    true -> xa_fs_x64_tramp_body(al_cdr(Xs), Lbl, Entry, al_wrap((N + 1)), al_cons(Ins, Acc));
+                    false -> nil
+                end
+            end
+    end.
+
+%% Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines.
+% local
+xa_fs_x64_find_tramps(Xs, Entry, Tm) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Tm;
+        false ->
+            Ins = al_car(Xs),
+            R1 = al_cdr(Xs),
+            case ((al_car(Ins) =:= 0) andalso al_truthy(xa_fs_x64_loc_lbl_p(al_nth(1, Ins), Entry))) of
+                true ->
+                    Tb = xa_fs_x64_tramp_body(R1, al_nth(1, Ins), Entry, 0, nil),
+                    xa_fs_x64_find_tramps(
+                        R1,
+                        Entry,
+                        case (Tb =:= nil orelse Tb =:= []) of
+                            true -> Tm;
+                            false -> al_put(Tm, al_nth(1, Ins), Tb)
+                        end
+                    );
+                false -> xa_fs_x64_find_tramps(R1, Entry, Tm)
+            end
+    end.
+
+%% Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump.
+% local
+xa_fs_x64_thread_jmps(Xs, Tm, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case (((Op =:= 7) orelse (Op =:= 8)) andalso maps:is_key(al_nth(1, Ins), Tm)) of
+                true ->
+                    Tb = maps:get(al_nth(1, Ins), Tm, nil),
+                    Ops = al_car(Tb),
+                    Tgt = al_cdr(Tb),
+                    xa_fs_x64_thread_jmps(R1, Tm, al_cons([7, Tgt], xa_rev_prepend(Ops, Acc)));
+                false -> xa_fs_x64_thread_jmps(R1, Tm, al_cons(Ins, Acc))
+            end
+    end.
+
+%% Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`.
+% local
+xa_fs_x64_find_latches(Xs, Entry, Lm) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Lm;
+        false ->
+            Ins = al_car(Xs),
+            R1 = al_cdr(Xs),
+            case ((al_car(Ins) =:= 0) andalso
+                al_truthy(xa_fs_x64_loc_lbl_p(al_nth(1, Ins), Entry)) andalso
+                (is_list(R1) andalso R1 =/= []) andalso
+                al_pairp(al_cdr(R1)) andalso
+                al_pairp(al_cdr(al_cdr(R1)))) of
+                true ->
+                    Cins = al_car(R1),
+                    Cop = al_car(Cins),
+                    Jins = al_car(al_cdr(R1)),
+                    Jop = al_car(Jins),
+                    Eins = al_car(al_cdr(al_cdr(R1))),
+                    case (((Cop =:= 10) orelse (Cop =:= 22) orelse (Cop =:= 28)) andalso
+                        ((Jop =:= 5) orelse (Jop =:= 6)) andalso
+                        al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, Jins))) andalso
+                        al_truthy(xa_fs_x64_loc_lbl_p(al_nth(2, Jins), Entry)) andalso
+                        (al_car(Eins) =:= 0) andalso
+                        al_truthy(xa_fs_x64_loc_lbl_p(al_nth(1, Eins), Entry))) of
+                        true ->
+                            xa_fs_x64_find_latches(
+                                R1,
+                                Entry,
+                                al_put(Lm, al_nth(1, Ins), [Cins, al_nth(1, Jins), al_nth(2, Jins), al_nth(1, Eins)])
+                            );
+                        false -> xa_fs_x64_find_latches(R1, Entry, Lm)
+                    end;
+                false -> xa_fs_x64_find_latches(R1, Entry, Lm)
+            end
+    end.
+
+%% Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`.
+% local
+xa_fs_x64_next_lbl(Xs, Entry) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false ->
+            Op = al_car(al_car(Xs)),
+            case ((Op =:= 50) orelse (Op =:= 51) orelse (Op =:= 191)) of
+                true -> xa_fs_x64_next_lbl(al_cdr(Xs), Entry);
+                false -> case ((Op =:= 0) andalso al_truthy(xa_fs_x64_loc_lbl_p(al_nth(1, al_car(Xs)), Entry))) of
+                    true -> al_nth(1, al_car(Xs));
+                    false -> nil
+                end
+            end
+    end.
+
+%% Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough.
+% local
+xa_fs_x64_invert_prehead(Xs, Entry, Lm, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case (((Op =:= 7) orelse (Op =:= 8)) andalso maps:is_key(al_nth(1, Ins), Lm)) of
+                true ->
+                    Lat = maps:get(al_nth(1, Ins), Lm, nil),
+                    Nl = xa_fs_x64_next_lbl(R1, Entry),
+                    case ((not (Nl =:= nil orelse Nl =:= [])) andalso (Nl =:= al_nth(2, Lat))) of
+                        true ->
+                            xa_fs_x64_invert_prehead(
+                                R1,
+                                Entry,
+                                Lm,
+                                [[5, xa_be_x64_invert_cc(al_nth(1, Lat)), al_nth(3, Lat)] | al_cons(al_nth(0, Lat), Acc)]
+                            );
+                        false -> xa_fs_x64_invert_prehead(R1, Entry, Lm, al_cons(Ins, Acc))
+                    end;
+                false -> xa_fs_x64_invert_prehead(R1, Entry, Lm, al_cons(Ins, Acc))
+            end
+    end.
+
 %% Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`.
 % local
 xa_fs_x64_o2_clean(Ir, ExtTrapP, NextLbl) ->
@@ -2596,6 +2762,24 @@ xa_fs_x64_o2_clean(Ir, ExtTrapP, NextLbl) ->
         false -> al_cons(xa_fs_x64_merge_dup_rets(B1, Dm, nil, nil), Nl1)
     end.
 
+%% Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR.
+% local
+xa_fs_x64_o2_post_norm(Ir) ->
+    Entry = case ((is_list(Ir) andalso Ir =/= []) andalso (al_car(al_car(Ir)) =:= 0)) of
+        true -> al_nth(1, al_car(Ir));
+        false -> ""
+    end,
+    Tm = xa_fs_x64_find_tramps(Ir, Entry, #{}),
+    A = case (al_len(Tm) =:= 0) of
+        true -> Ir;
+        false -> xa_fs_x64_thread_jmps(Ir, Tm, nil)
+    end,
+    Lm = xa_fs_x64_find_latches(A, Entry, #{}),
+    case (al_len(Lm) =:= 0) of
+        true -> A;
+        false -> xa_fs_x64_invert_prehead(A, Entry, Lm, nil)
+    end.
+
 %% Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
 %% independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
 % local
@@ -2611,7 +2795,11 @@ xa_fs_x64_prep_leaves(Irs, Cmod, O2P, ExtTrapP, LeafAlign, NextLbl, Acc) ->
             Ir1 = al_car(Cr),
             Nl1 = al_cdr(Cr),
             KeepA16 = case al_truthy(O2P) of true -> (LeafAlign >= 16); false -> nil end,
-            Ir2 = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(Ir1), KeepA16, nil), ExtTrapP),
+            Ir2a = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(Ir1), KeepA16, nil), ExtTrapP),
+            Ir2 = case al_truthy(O2P) of
+                true -> xa_fs_x64_o2_post_norm(Ir2a);
+                false -> Ir2a
+            end,
             Rel = xa_relax_code_chunk(Ir2, 0, 0, nil),
             xa_fs_x64_prep_leaves(
                 al_cdr(Irs),

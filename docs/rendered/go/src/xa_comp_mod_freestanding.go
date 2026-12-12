@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 195 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2697,6 +2697,176 @@ func xaFsX64LabelFallthroughRets(xs any, nextLbl any, acc any) any {
 	}
 }
 
+// True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline.
+// local
+func xaFsX64TrampOpP(op any) any {
+	return ((op == 1) ||
+		(op == 4) ||
+		(op == 11) ||
+		(op == 12) ||
+		(op == 14) ||
+		(op == 23) ||
+		(op == 24) ||
+		(op == 25) ||
+		(op == 26) ||
+		(op == 27) ||
+		(op == 31) ||
+		(op == 32) ||
+		(op == 33) ||
+		(op == 163))
+}
+
+// True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string).
+// local
+func xaFsX64LocLblP(l any, entry any) any {
+	return (numberp(l) || (stringp(l) && (!(alEqual(l, entry))) && (!(alEqual(l, "rt_prim_oob")))))
+}
+
+// Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`.
+// local
+func xaFsX64TrampBody(xs any, lbl any, entry any, n any, acc any) any {
+	if ((xs == nil) || (n > 2)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((n > 0) &&
+			((op == 7) || (op == 8)) &&
+			alTruthy(xaFsX64LocLblP(nth(1, ins), entry)) &&
+			(!(alEqual(nth(1, ins), lbl)))) {
+			return alCons(reverse(acc), nth(1, ins))
+		} else if alTruthy(xaFsX64TrampOpP(op)) {
+			return xaFsX64TrampBody(alTail(xs), lbl, entry, alWrap((n + 1)), alCons(ins, acc))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines.
+// local
+func xaFsX64FindTramps(xs any, entry any, tm any) any {
+	if (xs == nil) {
+		return tm
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		if ((alHead(ins) == 0) && alTruthy(xaFsX64LocLblP(nth(1, ins), entry))) {
+			tb := xaFsX64TrampBody(r1, nth(1, ins), entry, 0, nil)
+			return xaFsX64FindTramps(
+				r1,
+				entry,
+				func() any { if (tb == nil) { return tm }; return alPut(tm, nth(1, ins), tb) }(),
+			)
+		} else {
+			return xaFsX64FindTramps(r1, entry, tm)
+		}
+	}
+}
+
+// Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump.
+// local
+func xaFsX64ThreadJmps(xs any, tm any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (((op == 7) || (op == 8)) && alHas(tm, nth(1, ins))) {
+			tb := alGet(tm, nth(1, ins))
+			ops := alHead(tb)
+			tgt := alTail(tb)
+			return xaFsX64ThreadJmps(r1, tm, alCons([]any{7, tgt}, xaRevPrepend(ops, acc)))
+		} else {
+			return xaFsX64ThreadJmps(r1, tm, alCons(ins, acc))
+		}
+	}
+}
+
+// Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`.
+// local
+func xaFsX64FindLatches(xs any, entry any, lm any) any {
+	if (xs == nil) {
+		return lm
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		if ((alHead(ins) == 0) &&
+			alTruthy(xaFsX64LocLblP(nth(1, ins), entry)) &&
+			pairp(r1) &&
+			pairp(alTail(r1)) &&
+			pairp(alTail(alTail(r1)))) {
+			cins := alHead(r1)
+			cop := alHead(cins)
+			jins := alHead(alTail(r1))
+			jop := alHead(jins)
+			eins := alHead(alTail(alTail(r1)))
+			if (((cop == 10) || (cop == 22) || (cop == 28)) &&
+				((jop == 5) || (jop == 6)) &&
+				alTruthy(xaBeX64InvertibleCcP(nth(1, jins))) &&
+				alTruthy(xaFsX64LocLblP(nth(2, jins), entry)) &&
+				(alHead(eins) == 0) &&
+				alTruthy(xaFsX64LocLblP(nth(1, eins), entry))) {
+				return xaFsX64FindLatches(
+					r1,
+					entry,
+					alPut(lm, nth(1, ins), []any{cins, nth(1, jins), nth(2, jins), nth(1, eins)}),
+				)
+			} else {
+				return xaFsX64FindLatches(r1, entry, lm)
+			}
+		} else {
+			return xaFsX64FindLatches(r1, entry, lm)
+		}
+	}
+}
+
+// Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`.
+// local
+func xaFsX64NextLbl(xs any, entry any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		op := alHead(alHead(xs))
+		if ((op == 50) || (op == 51) || (op == 191)) {
+			return xaFsX64NextLbl(alTail(xs), entry)
+		} else if ((op == 0) && alTruthy(xaFsX64LocLblP(nth(1, alHead(xs)), entry))) {
+			return nth(1, alHead(xs))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough.
+// local
+func xaFsX64InvertPrehead(xs any, entry any, lm any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (((op == 7) || (op == 8)) && alHas(lm, nth(1, ins))) {
+			lat := alGet(lm, nth(1, ins))
+			nl := xaFsX64NextLbl(r1, entry)
+			if ((!(nl == nil)) && alEqual(nl, nth(2, lat))) {
+				return xaFsX64InvertPrehead(
+					r1,
+					entry,
+					lm,
+					alCons([]any{5, xaBeX64InvertCc(nth(1, lat)), nth(3, lat)}, alCons(nth(0, lat), acc)),
+				)
+			} else {
+				return xaFsX64InvertPrehead(r1, entry, lm, alCons(ins, acc))
+			}
+		} else {
+			return xaFsX64InvertPrehead(r1, entry, lm, alCons(ins, acc))
+		}
+	}
+}
+
 // Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`.
 // local
 func xaFsX64O2Clean(ir any, extTrapP any, nextLbl any) any {
@@ -2724,6 +2894,20 @@ func xaFsX64O2Clean(ir any, extTrapP any, nextLbl any) any {
 	}
 }
 
+// Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR.
+// local
+func xaFsX64O2PostNorm(ir any) any {
+	entry := func() any { if (pairp(ir) && (alHead(alHead(ir)) == 0)) { return nth(1, alHead(ir)) }; return "" }()
+	tm := xaFsX64FindTramps(ir, entry, map[any]any{})
+	a := func() any { if (alLen(tm) == 0) { return ir }; return xaFsX64ThreadJmps(ir, tm, nil) }()
+	lm := xaFsX64FindLatches(a, entry, map[any]any{})
+	if (alLen(lm) == 0) {
+		return a
+	} else {
+		return xaFsX64InvertPrehead(a, entry, lm, nil)
+	}
+}
+
 // Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
 // independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
 // local
@@ -2736,7 +2920,8 @@ func xaFsX64PrepLeaves(irs any, cmod any, o2P any, extTrapP any, leafAlign any, 
 		ir1 := alHead(cr)
 		nl1 := alTail(cr)
 		keepA16 := alAnd(o2P, func() any { return (leafAlign >= 16) })
-		ir2 := xaBeX64PeepKeepCallTrap(xaFsX64StripAlign(xaNormInsts(ir1), keepA16, nil), extTrapP)
+		ir2a := xaBeX64PeepKeepCallTrap(xaFsX64StripAlign(xaNormInsts(ir1), keepA16, nil), extTrapP)
+		ir2 := func() any { if alTruthy(o2P) { return xaFsX64O2PostNorm(ir2a) }; return ir2a }()
 		rel := xaRelaxCodeChunk(ir2, 0, 0, nil)
 		return xaFsX64PrepLeaves(
 			alTail(irs),

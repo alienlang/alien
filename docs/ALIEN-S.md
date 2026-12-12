@@ -316,11 +316,11 @@ Typed Alien-S powers real production data-plane and bare-metal OS leaves across 
 ### Checked-In Benchmarks vs C11 `-O3`, Clang `-O3`, and Rust `#![no_std]` `-O3` (`AMD EPYC Genoa`, x86-64)
 
 - **Canonical bare-metal byte-slice suite ([`bench/alien_s/results.json`](../bench/alien_s/results.json), [`bench/alien_s/README.md`](../bench/alien_s/README.md), 5/5 bit-exact parity, `--verify-ir`):**
-  - `cmp_bytes` (256 B): **16.33 ns** (`15.68 GB/s`) vs Clang `17.17 ns`, GCC `17.39 ns`, Rust `21.40 ns` (**1.01x to 1.31x** faster).
-  - `eq_bytes` (256 B): **10.42 ns** (`24.57 GB/s`) vs Clang `15.04 ns`, GCC `15.14 ns`, Rust `19.95 ns` (**1.38x to 1.91x** faster).
-  - `find_byte` (256 B): **21.65 ns** (`11.82 GB/s`) vs Clang `26.60 ns`, GCC `27.06 ns`, Rust `28.33 ns` (**1.23x to 1.31x** faster).
-  - `scan_dec_exp` (10 B batch): **5.53 ns** (`180.93 Mcalls/s`) vs Clang `6.39 ns` (**1.16x** faster), Rust `6.65 ns` (**1.20x** faster), and GCC `5.37 ns` (within 0.16 ns).
-  - `crc32c_sw` (256 B, zero LUT): **1,305.14 ns** (`196.15 MB/s`) vs Rust `1,475.07 ns` (**1.13x** faster), Clang `1,561.52 ns` (**1.20x** faster), GCC `2,993.68 ns` (**2.27x** faster).
+  - `cmp_bytes` (256 B): **15.93 ns** (`16.07 GB/s`) vs Clang `16.54 ns`, GCC `17.97 ns`, Rust `21.71 ns` (**1.04x to 1.36x** faster).
+  - `eq_bytes` (256 B): **11.08 ns** (`23.11 GB/s`) vs Clang `15.31 ns`, GCC `15.84 ns`, Rust `20.13 ns` (**1.37x to 1.82x** faster).
+  - `find_byte` (256 B): **22.34 ns** (`11.46 GB/s`) vs Clang `27.68 ns`, GCC `27.77 ns`, Rust `29.30 ns` (**1.19x to 1.31x** faster).
+  - `scan_dec_exp` (10 B batch): **5.44 ns** (`183.89 Mcalls/s`) vs GCC `6.04 ns` (**1.11x** faster), Clang `6.96 ns` (**1.22x** faster), Rust `6.97 ns` (**1.28x** faster).
+  - `crc32c_sw` (256 B, zero LUT): **1,302.56 ns** (`196.54 MB/s`) vs Rust `1,480.98 ns` (**1.14x** faster), Clang `1,580.30 ns` (**1.21x** faster), GCC `2,969.79 ns` (**2.24x** faster).
   - **Compiled `.text` footprint:** **1,295 B** on `x86-64-none -O2` (`0` undefined symbols, 60 B smaller than Rust `no_std -O3` `1,355 B` which pulls `2` panic relocations) and **1,340 B** on `aarch64-none -O2`; GCC `-O3` `1,243 B`, Clang `-O3` `995 B`.
 - **Ring-0 KVM microkernel syscalls ([`bench/alien_os/kvm/results.json`](../bench/alien_os/kvm/results.json)):**
   - Beats bare-metal GCC `-O3` on all 5 functional Ring-0 workloads: `cap_check` (**49.12** vs `53.63 cyc`), `pte_map` (**48.72** vs `52.24 cyc`), `ipc_send_recv` (**97.10** vs `101.83 cyc`), `frame_alloc_free` (**109.63** vs `115.37 cyc`), and `cap_mint_check_revoke` (**140.75** vs `143.70 cyc`); the `null` round-trip control is at parity (`55.73` vs `55.78 cyc`).

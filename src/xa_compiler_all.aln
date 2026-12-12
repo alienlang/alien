@@ -408560,6 +408560,91 @@ RH U2 ^ !RH0 xA8w
         (xa-fs-x64-label-fallthrough-rets r1 (fx+ next-lbl 1) (cons (list 0 next-lbl) (cons ins acc)))
         (xa-fs-x64-label-fallthrough-rets r1 next-lbl (cons ins acc))))))
 
+;; True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline.
+(def- xa-fs-x64-tramp-op-p (op)
+  (or (fx= op 1) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14)
+      (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27)
+      (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 163)))
+
+;; True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string).
+(def- xa-fs-x64-loc-lbl-p (l entry)
+  (or (numberp l) (and (stringp l) (not (equal l entry)) (not (equal l "rt_prim_oob")))))
+
+;; Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`.
+(def- xa-fs-x64-tramp-body (xs lbl entry n acc)
+  (if (or (null xs) (fx> n 2))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx> n 0) (or (fx= op 7) (fx= op 8)) (xa-fs-x64-loc-lbl-p (nth 1 ins) entry) (not (equal (nth 1 ins) lbl)))
+         (cons (reverse acc) (nth 1 ins)))
+        ((xa-fs-x64-tramp-op-p op)
+         (xa-fs-x64-tramp-body (cdr xs) lbl entry (fx+ n 1) (cons ins acc)))
+        (t nil)))))
+
+;; Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines.
+(def- xa-fs-x64-find-tramps (xs entry tm)
+  (if (null xs)
+    tm
+    (let* ((ins (car xs)) (r1 (cdr xs)))
+      (if (and (fx= (car ins) 0) (xa-fs-x64-loc-lbl-p (nth 1 ins) entry))
+        (let ((tb (xa-fs-x64-tramp-body r1 (nth 1 ins) entry 0 nil)))
+          (xa-fs-x64-find-tramps r1 entry (if (null tb) tm (put tm (nth 1 ins) tb))))
+        (xa-fs-x64-find-tramps r1 entry tm)))))
+
+;; Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump.
+(def- xa-fs-x64-thread-jmps (xs tm acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (if (and (or (fx= op 7) (fx= op 8)) (has tm (nth 1 ins)))
+        (let* ((tb (get tm (nth 1 ins)))
+               (ops (car tb))
+               (tgt (cdr tb)))
+          (xa-fs-x64-thread-jmps r1 tm (cons (list 7 tgt) (xa-rev-prepend ops acc))))
+        (xa-fs-x64-thread-jmps r1 tm (cons ins acc))))))
+
+;; Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`.
+(def- xa-fs-x64-find-latches (xs entry lm)
+  (if (null xs)
+    lm
+    (let* ((ins (car xs)) (r1 (cdr xs)))
+      (if (and (fx= (car ins) 0) (xa-fs-x64-loc-lbl-p (nth 1 ins) entry)
+               (pairp r1) (pairp (cdr r1)) (pairp (cdr (cdr r1))))
+        (let* ((cins (car r1)) (cop (car cins))
+               (jins (car (cdr r1))) (jop (car jins))
+               (eins (car (cdr (cdr r1)))))
+          (if (and (or (fx= cop 10) (fx= cop 22) (fx= cop 28))
+                   (or (fx= jop 5) (fx= jop 6)) (xa-be-x64-invertible-cc-p (nth 1 jins)) (xa-fs-x64-loc-lbl-p (nth 2 jins) entry)
+                   (fx= (car eins) 0) (xa-fs-x64-loc-lbl-p (nth 1 eins) entry))
+            (xa-fs-x64-find-latches r1 entry (put lm (nth 1 ins) (list cins (nth 1 jins) (nth 2 jins) (nth 1 eins))))
+            (xa-fs-x64-find-latches r1 entry lm)))
+        (xa-fs-x64-find-latches r1 entry lm)))))
+
+;; Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`.
+(def- xa-fs-x64-next-lbl (xs entry)
+  (if (null xs)
+    nil
+    (let ((op (car (car xs))))
+      (cond
+        ((or (fx= op 50) (fx= op 51) (fx= op 191)) (xa-fs-x64-next-lbl (cdr xs) entry))
+        ((and (fx= op 0) (xa-fs-x64-loc-lbl-p (nth 1 (car xs)) entry)) (nth 1 (car xs)))
+        (t nil)))))
+
+;; Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough.
+(def- xa-fs-x64-invert-prehead (xs entry lm acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (if (and (or (fx= op 7) (fx= op 8)) (has lm (nth 1 ins)))
+        (let* ((lat (get lm (nth 1 ins)))
+               (nl (xa-fs-x64-next-lbl r1 entry)))
+          (if (and (not (null nl)) (equal nl (nth 2 lat)))
+            (xa-fs-x64-invert-prehead r1 entry lm
+              (cons (list 5 (xa-be-x64-invert-cc (nth 1 lat)) (nth 3 lat)) (cons (nth 0 lat) acc)))
+            (xa-fs-x64-invert-prehead r1 entry lm (cons ins acc))))
+        (xa-fs-x64-invert-prehead r1 entry lm (cons ins acc))))))
+
 ;; Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`.
 (def- xa-fs-x64-o2-clean (ir ext-trap-p next-lbl)
   (let* ((a (xa-fs-x64-peep-mul10 ir nil))
@@ -408573,6 +408658,14 @@ RH U2 ^ !RH0 xA8w
          (dm (xa-fs-x64-find-dup-rets b1 nil (map) (map))))
     (if (fx= (map-len dm) 0) (cons b next-lbl) (cons (xa-fs-x64-merge-dup-rets b1 dm nil nil) nl1))))
 
+;; Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR.
+(def- xa-fs-x64-o2-post-norm (ir)
+  (let* ((entry (if (and (pairp ir) (fx= (car (car ir)) 0)) (nth 1 (car ir)) ""))
+         (tm (xa-fs-x64-find-tramps ir entry (map)))
+         (a (if (fx= (map-len tm) 0) ir (xa-fs-x64-thread-jmps ir tm nil)))
+         (lm (xa-fs-x64-find-latches a entry (map))))
+    (if (fx= (map-len lm) 0) a (xa-fs-x64-invert-prehead a entry lm nil))))
+
 ;; Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
 ;; independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
 (def- xa-fs-x64-prep-leaves (irs cmod o2-p ext-trap-p leaf-align next-lbl acc)
@@ -408584,7 +408677,8 @@ RH U2 ^ !RH0 xA8w
            (ir1 (car cr))
            (nl1 (cdr cr))
            (keep-a16 (and o2-p (fx>= leaf-align 16)))
-           (ir2 (xa-be-x64-peep-keep-call-trap (xa-fs-x64-strip-align (xa-norm-insts ir1) keep-a16 nil) ext-trap-p))
+           (ir2a (xa-be-x64-peep-keep-call-trap (xa-fs-x64-strip-align (xa-norm-insts ir1) keep-a16 nil) ext-trap-p))
+           (ir2 (if o2-p (xa-fs-x64-o2-post-norm ir2a) ir2a))
            (rel (xa-relax-code-chunk ir2 0 0 nil)))
       (xa-fs-x64-prep-leaves (cdr irs) cmod o2-p ext-trap-p leaf-align nl1 (cons (cons (nth 0 rel) (nth 2 rel)) acc)))))
 
