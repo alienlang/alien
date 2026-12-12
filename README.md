@@ -988,9 +988,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - Hardware-isolated CR3+PCID IPC **10.1x** faster than Linux
   - Ring-0 `/dev/kvm` syscalls and SMP/`virtio-net` paths up to **8.4%** faster than bare-metal GCC `-O3`
   - **Typed Alien-S HW-HAL leaves & bare-metal `T0` ([HAL results](bench/alien_os/alienhal_results.json)):**
-    - **1.52x** faster `TimePage` seqlock read than C11 `-O3` (**1.47 ns** vs `2.24 ns`)
-    - **1.22x** faster NVMe 4K QD1 queue leaf than C11 `-O3` (**40.55 ns**)
-    - **1.09x** faster ACPI table walk (**0.33 us**) and 64 KiB FDT scan (**12.73 us**)
+    - **1.21x** faster `TimePage` seqlock read than inlined C11 `-O3` (**1.41 ns** vs `1.70 ns`)
+    - **1.22x** faster NVMe 4K QD1 queue leaf than C11 `-O3` (**38.58 ns**)
+    - **1.30x** faster ACPI table walk (**0.30 us**) and **1.08x** faster 64 KiB FDT scan (**11.81 us**)
     - Bare-metal freestanding `T0` ELF64: **7.8 KiB** (`x86-64-none`) / **9.5 KiB** (`aarch64-none`) `.text`, **512 B** data, **256 B** static stack (13/13 Section 10 targets met)
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority, desktop shell, vault & wireless stack:**

@@ -230,8 +230,7 @@ typedef struct __attribute__((aligned(64))) {
 
 _Static_assert(sizeof(TimePageWire) == 128, "aligned struct padding");
 
-NOIPA
-static int64_t time_page_seqlock_read(const TimePageWire *tp, uint64_t now_us) {
+static inline int64_t time_page_seqlock_read(const TimePageWire *tp, uint64_t now_us) {
   uint64_t s1 = atomic_load_explicit(&tp->seq, memory_order_acquire);
   if ((s1 & 1ULL) != 0ULL) return -1;
   uint32_t magic = tp->magic;

@@ -5,45 +5,45 @@
   <text x="20" y="56" fill="#8b949e" font-size="13">4/4 #1 S2 leaves vs C11 -O3 | T3-Wasm: 242 KiB gz</text>
   <text x="20" y="73" fill="#8b949e" font-size="13">T0 bare-metal: 9.5 KiB .text, 256 B stack</text>
   <text x="20" y="102" fill="#f0f6fc" font-size="14.5" font-weight="600">Root 5: DMA Map Policy Check</text>
-  <text x="20" y="122" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 0.17 ns</text>
-  <text x="366" y="122" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 12.10 ns</text>
+  <text x="20" y="122" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 0.09 ns</text>
+  <text x="366" y="122" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 11.20 ns</text>
   <rect x="20" y="128" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="128" width="6" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="141" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="141" width="346" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="168" fill="#f0f6fc" font-size="14.5" font-weight="600">Root 14: Time Cert Policy Check</text>
-  <text x="20" y="188" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 3.55 ns</text>
-  <text x="366" y="188" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 2.81 ns</text>
+  <text x="20" y="188" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 2.30 ns</text>
+  <text x="366" y="188" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 2.43 ns</text>
   <rect x="20" y="194" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="194" width="346" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="194" width="327" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="207" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="207" width="273" height="9" rx="4" fill="#6e7681"/>
+  <rect x="20" y="207" width="346" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="234" fill="#f0f6fc" font-size="14.5" font-weight="600">TimePage seqlock (S2)</text>
-  <text x="20" y="254" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 1.47 ns</text>
-  <text x="366" y="254" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 2.24 ns</text>
+  <text x="20" y="254" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 1.41 ns</text>
+  <text x="366" y="254" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 1.70 ns</text>
   <rect x="20" y="260" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="260" width="227" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="260" width="286" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="273" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="273" width="346" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="300" fill="#f0f6fc" font-size="14.5" font-weight="600">NVMe 4K QD1 (S2)</text>
-  <text x="20" y="320" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 40.55 ns</text>
-  <text x="366" y="320" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 49.43 ns</text>
+  <text x="20" y="320" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 38.58 ns</text>
+  <text x="366" y="320" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 46.96 ns</text>
   <rect x="20" y="326" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="326" width="283" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="326" width="284" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="339" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="339" width="346" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="366" fill="#f0f6fc" font-size="14.5" font-weight="600">FDT 64 KiB (S2)</text>
-  <text x="20" y="386" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 12.73 us</text>
-  <text x="366" y="386" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 13.82 us</text>
+  <text x="20" y="386" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 11.81 us</text>
+  <text x="366" y="386" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 12.79 us</text>
   <rect x="20" y="392" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="392" width="318" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="392" width="319" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="405" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="405" width="346" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="432" fill="#f0f6fc" font-size="14.5" font-weight="600">ACPI 8-table walk (S2)</text>
-  <text x="20" y="452" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 0.33 us</text>
-  <text x="366" y="452" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 0.36 us</text>
+  <text x="20" y="452" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 0.30 us</text>
+  <text x="366" y="452" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 0.39 us</text>
   <rect x="20" y="458" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="458" width="317" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="458" width="266" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="471" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="471" width="346" height="9" rx="4" fill="#6e7681"/>
 </svg>
