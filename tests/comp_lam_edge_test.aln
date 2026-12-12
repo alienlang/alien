@@ -88,6 +88,38 @@
     (let ((k (fxmod i 32)) (j (fx/ i 32)))
       (campaign (fx+ i 1) h (fx+ kept (if (fx< k 16) (laminate-edges k i j h) (plate-fracture-edges k i j h)))))))
 
+;; Polymorphic forged CompABD seal closure returning true without the private admission token.
+(def- (fake-abd-seal a b c) ((_k a) (_m b) (_d c)) -> bool t)
+
+;; Verifies H2 (subnormal-safe low-load Paris/Walker), H5 (forged ply/strength/improper stack), and M2 (forged CompABD).
+(def- review-regressions-ok? ((h Fixtures)) -> bool
+  (let* ((lim (fixtures-lim h)) (m (fixtures-mat h)) (p (fixtures-ply h)) (s (fixtures-s h)) (env (fixtures-env h))
+         (p1 (ok (l/comp-ply (ok (l/comp-lamina 12.0 3.0 1.1 0.2)) 0.25 0.2 0.0 0.0 0.0 0.0)))
+         (p2 (ok (l/comp-ply (ok (l/comp-lamina 12.0 3.0 1.1 0.2)) -0.5 0.3 0.0 0.0 0.0 0.0)))
+         (asym (ok (l/comp-abd (list p1 p2) env lim)))
+         (symv (let ((z (if (eq 0 1) (vec) (fixtures-abd h)))) z))
+         (asyv (let ((z (if (eq 0 1) (vec) asym))) z))
+         (bad-abd1 (vec '__struct_comp_laminate/compabd (at symv 1) (at asyv 2) (at symv 3)))
+         (bad-abd2 (vec '__struct_comp_laminate/compabd (at symv 1) (at asyv 2) fake-abd-seal))
+         (bad-ply (vec '__struct_comp_laminate/compply 1 2 3))
+         (bad-str (vec '__struct_comp_laminate/compstrength 1 2 3 4))
+         (u0 (f64-vec-from-list '(0.01 0.0 0.0 0.0 0.0 0.0)))
+         (n-ref-p (ok (f/comp-fatigue-life 'paris 'ct 0.25 0.5 1.0 1.0 0.1 1.0e-8 3.0 0.0 0.0 16)))
+         (n-low-p (ok (f/comp-fatigue-life 'paris 'ct 0.25 0.5 1.0 1.0e-60 0.1 1.0e-8 3.0 0.0 0.0 16)))
+         (n-ref-w (ok (f/comp-fatigue-life 'walker 'ct 0.25 0.5 1.0 1.0 0.2 1.0e-8 3.0 0.6 0.0 16)))
+         (n-low-w (ok (f/comp-fatigue-life 'walker 'ct 0.25 0.5 1.0 1.0e-45 0.2 1.0e-8 3.0 0.6 0.0 16)))
+         (ep (f64/ (f64- n-low-p (f64* n-ref-p 1.0e180)) (f64* n-ref-p 1.0e180)))
+         (ew (f64/ (f64- n-low-w (f64* n-ref-w 1.0e135)) (f64* n-ref-w 1.0e135))))
+    (and (f64< (if (f64< ep 0.0) (f64- 0.0 ep) ep) 1.0e-12)
+         (f64< (if (f64< ew 0.0) (f64- 0.0 ew) ew) 1.0e-12)
+         (r/err-p (l/comp-laminate-solve bad-abd1 (f64-vec-from-list '(1.0 0.0 0.0 0.0 0.0 0.0))))
+         (r/err-p (l/comp-laminate-solve bad-abd2 (f64-vec-from-list '(1.0 0.0 0.0 0.0 0.0 0.0))))
+         (r/err-p (l/comp-abd (list bad-ply) env lim))
+         (r/err-p (l/comp-first-ply-factors (list bad-ply) u0 env s 0.0 lim))
+         (r/err-p (l/comp-first-ply-factors (cons p p) u0 env s 0.0 lim))
+         (r/err-p (l/comp-first-ply-factors (list p) u0 env bad-str 0.0 lim))
+         (r/err-p (l/comp-ply-failure bad-str 1.0 0.0 0.0 0.0)))))
+
 ;; Completes only after every trial returned without raising or publishing a nonfinite success.
 (def main () -> str
   (let* ((lim (l/comp-default-limits)) (short (ok (l/comp-limits 1 1 1)))
@@ -95,6 +127,8 @@
          (env (f64-vec-make 4 0.0)) (a (ok (l/comp-abd (list p) env lim)))
          (s (ok (l/comp-strength 10.0 8.0 5.0 7.0 3.0 2.0)))
          (b (ok (p/comp-plate 1.0 1.0 1.0 1.0 0.25 0.375)))
-         (n (campaign 0 (make-fixtures lim short m p a s b env (f64-vec-make 1 1.0)) 0)))
-    (if (fx= n 4800) "COMP_LAM_EDGE_OK trials=51200 finite=4800 rejected=46400 raises=0 nonfinite_ok=0 ALL_TESTS_PASSED"
+         (fx (make-fixtures lim short m p a s b env (f64-vec-make 1 1.0)))
+         (n (campaign 0 fx 0)))
+    (if (and (fx= n 4800) (review-regressions-ok? fx))
+      "COMP_LAM_EDGE_OK trials=51200 finite=4800 rejected=46400 raises=0 nonfinite_ok=0 ALL_TESTS_PASSED"
       (error (cat "unexpected finite control count " (str n))))))
