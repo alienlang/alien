@@ -23,19 +23,21 @@
       (progn (print-err "usage: build_bpk_lab.aln [--out-dir DIR]") 2)
       (let* ((_mk (sh/mkdir-p out-dir))
              (wasm-out (sh/path-join out-dir "bpk_wasm.wasm"))
-             (rc (at (sh/exec-cmd (list (sh/path-join root "build/alien")
-                                        "--target" "wasm32-web" "--lib" "-O2"
-                                        "--wasm-compact" "--wasm-strip"
-                                        "--lib-dir" (sh/path-join root "lib")
-                                        "--file" (sh/path-join root "examples/alien_os/bpk_wasm.aln")
-                                        "--out-obj" wasm-out) "") 0)))
-        (if (not (fx= rc 0))
-          (progn (print-err "[FAIL] build_bpk_lab: wasm32 compile of bpk_wasm.aln failed") 1)
-          (progn
-            (write-file (sh/path-join out-dir "index.html")
-                        (read-file (sh/path-join root "examples/alien_os/bpk_lab/web/index.html")))
-            (write-file (sh/path-join out-dir "bpk_lab.mjs")
-                        (read-file (sh/path-join root "examples/alien_os/bpk_lab/web/bpk_lab.mjs")))
-            (print (cat "[OK] built zero-import Wasm32 BPK Inspector in " out-dir
-                        " (bpk_wasm.wasm=" (str (len (read-file wasm-out))) " B)\n"))
-            0))))))
+             (html-out (sh/path-join out-dir "index.html"))
+             (mjs-out (sh/path-join out-dir "bpk_lab.mjs")))
+        (if (or (sh/symlink-p wasm-out) (sh/symlink-p html-out) (sh/symlink-p mjs-out))
+          (progn (print-err "[FAIL] build_bpk_lab: refusing to overwrite symlink in out-dir") 1)
+          (let ((rc (at (sh/exec-cmd (list (sh/path-join root "build/alien")
+                                           "--target" "wasm32-web" "--lib" "-O2"
+                                           "--wasm-compact" "--wasm-strip"
+                                           "--lib-dir" (sh/path-join root "lib")
+                                           "--file" (sh/path-join root "examples/alien_os/bpk_wasm.aln")
+                                           "--out-obj" wasm-out) "") 0)))
+            (if (not (fx= rc 0))
+              (progn (print-err "[FAIL] build_bpk_lab: wasm32 compile of bpk_wasm.aln failed") 1)
+              (progn
+                (write-file html-out (read-file (sh/path-join root "examples/alien_os/bpk_lab/web/index.html")))
+                (write-file mjs-out (read-file (sh/path-join root "examples/alien_os/bpk_lab/web/bpk_lab.mjs")))
+                (print (cat "[OK] built zero-import Wasm32 BPK Inspector in " out-dir
+                            " (bpk_wasm.wasm=" (str (len (read-file wasm-out))) " B)\n"))
+                0))))))))
