@@ -217,9 +217,9 @@
       ((fx> (byte a i) (byte b i)) nil)
       (t (lt-loop a b (fx+ i 1)))))
 
-  ;; True when bytes [p, p + n) lie inside b.
+  ;; True when bytes [p, p + n) lie inside b (overflow-free subtraction).
   (def- need ((b str) (p i64) (n i64)) -> bool
-    (and (fx>= p 0) (fx>= n 0) (fx<= (fx+ p n) (len b))))
+    (and (fx>= p 0) (fx>= n 0) (fx<= p (len b)) (fx<= n (fx- (len b) p))))
 
   ;; True when every byte of s is printable ASCII (0x20..0x7E).
   (def bpk-printable-p ((s str)) -> bool
