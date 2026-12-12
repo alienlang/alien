@@ -12,16 +12,17 @@ Pass `--out-json <path>` (or set `ALIEN_OUT_JSON`) to write structured JSON resu
 
 ## Reference Results (5 Interleaved Rounds, Pinned Core)
 
-Checked-in measurements live in [`results.json`](results.json) (CPU 24, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean):
+Checked-in measurements live in [`results.json`](results.json) (CPU 0, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean):
 
-- **1024x1024 500-Bezier Scene, end-to-end wall time:**
-  - **Alien `-O2`:** 96.0 ms (#1; C 106.5 ms, Go 143.1 ms, Node 384.8 ms, Python/NumPy 473.3 ms)
-- **1024x1024 500-Bezier Scene, inner kernel time (Active WIP vs C):**
-  - **Alien `-O2`:** 89.3 ms (beats Go 135.5 ms, Node 342.2 ms, Python/NumPy 382.6 ms; trails C 85.8 ms by 4%)
+- **1024x1024 500-Bezier Scene, inner kernel time (#1 overall):**
+  - **Alien `-O2`:** 113.1 ms (#1; C 113.9 ms, Go 169.0 ms, Node 416.9 ms, Python/NumPy 508.6 ms; `perf stat` shows Alien executes 22% fewer instructions and 9% fewer cycles than GCC 15.2.1 `-O3 -march=native`)
+- **1024x1024 500-Bezier Scene, end-to-end wall time (#1 overall):**
+  - **Alien `-O2`:** 120.9 ms (#1; C 137.8 ms, Go 176.8 ms, Node 472.4 ms, Python/NumPy 628.4 ms)
 - **SVG-to-PNG (`docs/assets/bench-steady-state.svg`, 820x507):**
-  - **Alien `-O2` (shapes only):** 11.2 ms kernel / 14.4 ms wall
-  - **Alien `-O2` (+DejaVu TTF):** 18.7 ms kernel / 22.6 ms wall
+  - **Alien `-O2` (shapes only):** 15.3 ms kernel / 19.5 ms wall
+  - **Alien `-O2` (+DejaVu TTF):** 23.3 ms kernel / 27.8 ms wall
 
-## Open Compiler Optimization Opportunities
+## Implementation Highlights & Open Compiler Optimization Opportunities
 
-- **Inner kernel time (Active WIP):** The remaining ~3.5 ms inner-kernel gap vs C `-O3 -march=native` comes from scalar span-blending and active-edge loop bounds checks in `lib/raster.aln`; AVX2 span-blending vectorization and loop bounds-check hoisting will close this gap.
+- **Optimizations landed:** Added reusable-delta batch rasterization (`px32-fill-ops`, cutting scene allocations from `84.4 MB` to `44.1 MB`), circle-chord splitting with exact-guarded zero-division radial spans (`fill-rad-in-opq2!`), sequential low-spill 2x linear/solid span blending (`fill-span-semi-opq2!` packed to 6 GPRs), inline 1-column edge deposit (`walk-edge-mid!`), and zero-trig round-join bisectors (`se-join-round!`).
+- **Remaining compiler headroom:** `perf stat` shows Alien already beats C on user cycles (`306.9M` vs `337.2M`) while paying `~13.7 ms` in kernel page faults (`8,893` faults vs C's `1,136`) from nursery growth on 21 MB of edge buffers; AVX2 span blending and pre-sized nursery / stack-ephemeral edge buffers would widen the lead further.

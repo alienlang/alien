@@ -768,6 +768,7 @@
     (brent-start (make-ivproblem call a b lnfk rt target) lo hi))
 
   ;; Cold far-tail Halley step when |d1| >= 1.7678, |d2| >= 1.7678, or sd <= 0, tail-calling back to halley-raw.
+  ;; Returns -sigma when repricing verification is still required by check-iv-signed (positive = already guaranteed).
   (def- halley-raw-far ((call bool) (n i64) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
                         (sigma f64) (lo f64) (hi f64)) -> f64
     (let* ((sd (f64* sigma rt))
@@ -784,12 +785,17 @@
            (next (if (and (f64> cand lo2) (f64< cand hi2)) cand (f64* 0.5 (f64+ lo2 hi2))))
            (diff (f64- next sigma)))
       (cond
-        ((f64= f 0.0) sigma)
-        ((not (f64> (fabs-v diff) (f64* 1e-15 next))) next)
-        ((fx>= n 60) (brent-from-raw call (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) lo2 hi2))
+        ((f64= f 0.0) (f64+ sigma 0.0))
+        ((not (f64> (fabs-v diff) (f64* 1e-15 next)))
+         (if (and (fin-v next) (f64> next 0.0)
+                  (not (f64> (fabs-v f) (f64* 1e-11 target)))
+                  (not (f64> (fabs-v (f64* vega diff)) (f64* 1e-11 target))))
+           next (f64- 0.0 next)))
+        ((fx>= n 60) (f64- 0.0 (brent-from-raw call (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) lo2 hi2)))
         (t (halley-raw call (fx+ n 1) a b lnfk rt target next lo2 hi2)))))
 
-  ;; Call-free zero-spill Halley loop fusing near-range black-d12 + norm-pdf in raw xmm0..xmm7 (cold far path tail-called).
+  ;; Call-free zero-spill Halley loop fusing near-range black-d12 + norm-pdf in raw xmm0..xmm7 with 1-divsd Halley step.
+  ;; Returns +next when residual & step bound already prove repricing (skipping redundant reprices-fused?), else -next.
   (def- halley-raw ((call bool) (n i64) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
                     (sigma f64) (lo f64) (hi f64)) -> f64
     (let* ((sd (f64* sigma rt))
@@ -811,11 +817,16 @@
                (diff (f64- next sigma)))
           (cond
             ((f64= f 0.0) (f64+ sigma 0.0))
-            ((not (f64> (fabs-v diff) (f64* 1e-15 next))) next)
-            ((fx>= n 60) (brent-from-raw call (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) lo2 hi2))
+            ((not (f64> (fabs-v diff) (f64* 1e-15 next)))
+             (let ((tol (f64+ (f64* 1e-10 target) (f64* 1e-14 a))))
+               (if (and (fin-v next) (f64> next 0.0)
+                        (not (f64> (fabs-v f) tol))
+                        (not (f64> (fabs-v (f64* vega diff)) tol)))
+                 next (f64- 0.0 next))))
+            ((fx>= n 60) (f64- 0.0 (brent-from-raw call (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) lo2 hi2)))
             (t (halley-raw call (fx+ n 1) (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) next lo2 hi2)))))))
 
-  ;; Executes Halley iteration 0 from already-computed fg = residual(g) to eliminate a duplicate black-d12 call (bit-identical).
+  ;; Executes Halley iteration 0 from already-computed fg = residual(g) with 1-divsd Halley step (positive = verified).
   (def- halley-step0 ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
                       (g f64) (fg f64) (lo f64) (hi f64)) -> f64
     (let* ((sd (f64* g rt))
@@ -832,7 +843,7 @@
            (diff (f64- next g)))
       (cond
         ((f64= fg 0.0) g)
-        ((not (f64> (fabs-v diff) (f64* 1e-15 next))) next)
+        ((not (f64> (fabs-v diff) (f64* 1e-15 next))) (f64- 0.0 next))
         (t (halley-raw call 1 a b lnfk rt target next lo2 hi2)))))
 
   ;; Doubles hi until residual(hi) > 0 (or 2^14 cap), reusing fg when g stays inside the final bracket.
@@ -842,8 +853,8 @@
       (cond
         ((f64> fhi 0.0)
          (if (and (not (f64< g lo)) (not (f64> g hi)))
-           (check-iv call a b lnfk rt target (halley-step0 call a b lnfk rt target g fg lo hi))
-           (check-iv call a b lnfk rt target (halley-raw call 0 a b lnfk rt target (f64* 0.5 (f64+ lo hi)) lo hi))))
+           (check-iv-signed call a b lnfk rt target (halley-step0 call a b lnfk rt target g fg lo hi))
+           (check-iv-signed call a b lnfk rt target (halley-raw call 0 a b lnfk rt target (f64* 0.5 (f64+ lo hi)) lo hi))))
         ((f64> hi 16384.0) (res/Err "bs-implied-vol: volatility above 16384"))
         (t (expand-and-solve call a b lnfk rt target g fg hi (f64* 2.0 hi))))))
 
@@ -856,8 +867,12 @@
       (t
        (res/Err "bs-implied-vol: the solution does not reprice the target accurately"))))
 
+  ;; Dispatches signed solver return: positive finite sigma already satisfies tight residual+step bound; else verify.
+  (def- check-iv-signed ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64) (s f64)) -> (res/Result f64 str)
+    (if (and (fin-v s) (f64> s 0.0)) (res/Ok s) (check-iv call a b lnfk rt target (f64- 0.0 s))))
+
   ;; Solves an in-band price without struct or pair allocations, fusing near-range black-near-t + norm-pdf-near-t on
-  ;; the initial guess g so step 0 shares one bs-tab load and avoids separate black-d12 / bs-norm-pdf calls.
+  ;; the initial guess g with 1-divsd Halley step so step 0 shares one bs-tab load and skips redundant repricing.
   (def- solve-iv ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64) (tau f64)) -> (res/Result f64 str)
     (let* ((x (fabs-v lnfk))
            (g0 (if (f64> x 1e-12) (f64sqrt (f64/ (f64* 2.0 x) tau))
@@ -878,9 +893,9 @@
                    (cand (f64- g step))
                    (next (if (and (f64> cand 0.0) (f64< cand g)) cand (f64* 0.5 g)))
                    (diff (f64- next g))
-                   (sol (if (not (f64> (fabs-v diff) (f64* 1e-15 next))) next
+                   (sol (if (not (f64> (fabs-v diff) (f64* 1e-15 next))) (f64- 0.0 next)
                           (halley-raw call 1 a b lnfk rt target next 0.0 g))))
-              (check-iv call a b lnfk rt target sol))
+              (check-iv-signed call a b lnfk rt target sol))
             (expand-and-solve call a b lnfk rt target g fg g (f64* 2.0 g))))
         (let ((fg (f64- (if (f64> sd 0.0) (black-d12 call a b d1 d2) (intrinsic-ab call a b)) target)))
           (if (f64> fg 0.0)
@@ -891,9 +906,9 @@
                    (cand (f64- g step))
                    (next (if (and (f64> cand 0.0) (f64< cand g)) cand (f64* 0.5 g)))
                    (diff (f64- next g))
-                   (sol (if (not (f64> (fabs-v diff) (f64* 1e-15 next))) next
+                   (sol (if (not (f64> (fabs-v diff) (f64* 1e-15 next))) (f64- 0.0 next)
                           (halley-raw call 1 a b lnfk rt target next 0.0 g))))
-              (check-iv call a b lnfk rt target sol))
+              (check-iv-signed call a b lnfk rt target sol))
             (expand-and-solve call a b lnfk rt target g fg g (f64* 2.0 g)))))))
 
   ;; Volatility whose Black-Scholes price equals `price`, to about 1e-15 relative. Prices at or below the
