@@ -88,11 +88,12 @@
   (def- f32-bits ((x f64) (tab f64-vec)) -> int
     (if (not (f64= x x)) 2143289344
       (let* ((b (pq/double-bits x tab)) (u (if (< b 0) (+ b 18446744073709551616) b)) (sign (if (< b 0) 2147483648 0))
-             (e (mod (/ u 4503599627370496) 2048)) (m (+ (mod u 4503599627370496) 4503599627370496)))
+             (e0 (mod (/ u 4503599627370496) 2048)) (e (if (fixnump e0) e0 0))
+             (m (+ (mod u 4503599627370496) 4503599627370496)))
         (cond
-          ((= e 2047) (+ sign 2139095040))
-          ((= e 0) sign)
-          (t (let ((bits (if (> e 896) (+ (* (- e 897) 8388608) (round-shift m 29)) (round-shift m (- 926 e)))))
+          ((fx= e 2047) (+ sign 2139095040))
+          ((fx= e 0) sign)
+          (t (let ((bits (if (fx> e 896) (+ (* (fx- e 897) 8388608) (round-shift m 29)) (round-shift m (fx- 926 e)))))
                (+ sign (if (> bits 2139095040) 2139095040 bits))))))))
 
   ;; PLAIN bytes of row i (only called for present rows of non-boolean columns).
