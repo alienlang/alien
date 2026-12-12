@@ -1030,10 +1030,10 @@
 
 ;; Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 ;; when some unit declares a trait.
-(def xal-macro-owner-map ((paths xal-StrList) (i i64) (acc (map str i64))) !fs-ro
+(def xal-macro-owner-map ((paths xal-StrList) (i i64) (acc (map str i64))) (!fs-ro !try)
   (if (null paths)
     acc
-    (let ((src (read-file (car paths))))
+    (let ((src (xal-read-input (car paths))))
       (xal-macro-owner-map (cdr paths) (fx+ i 1)
         (if (stringp src) (xal-put-owner (xal-src-macro-names src) i acc) acc)))))
 

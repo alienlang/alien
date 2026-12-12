@@ -561,10 +561,14 @@
   (let ((r (xa-try (lambda () (sys-readlink p)))))
     (if (eq (at r 0) 'ok) (at r 1) nil)))
 
-;; Read a non-directory file under xa-try, returning nil if missing or unreadable.
+;; Test whether a stat record represents a regular file (S_IFREG), excluding directories, FIFOs, sockets, and devices.
+(def xal-reg-stat-p (st) -> bool
+  (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; Read a regular file under xa-try, returning nil if missing, non-regular (dir/FIFO/device), or unreadable.
 (def xal-read-regular ((path str)) (!fs-ro !try)
   (let ((st (xal-stat-quiet path)))
-    (if (or (null st) (nth 3 st))
+    (if (not (xal-reg-stat-p st))
       nil
       (xal-read-input path))))
 
@@ -932,6 +936,10 @@
        (bind (v ok) (xal-parse-int-digits s (fx+ start 1) end 0)
          (if ok (values (fx- 0 v) t) (values 0 nil)))))
     (t (xal-parse-int-digits s start end 0))))
+
+;; Parse an unsigned non-negative decimal integer from a string slice (rejecting '-' including '-0').
+(def xal-parse-uint-slice ((s str) (start i64) (end i64))
+  (if (fx>= start end) (values 0 nil) (xal-parse-int-digits s start end 0)))
 
 ;; Check that every byte in [i, end) is an ASCII decimal digit.
 (def xal-all-digits-slice ((s str) (i i64) (end i64)) -> bool
@@ -2448,7 +2456,7 @@
         (xal-macho-load-metas-loop (fx+ idx 1) n fvec src-map comp-key cache-dir
           (cons hit metas-acc) (xal-macho-reg-mods (car hit) idx mod-owner) (fx+ hits 1) misses)
         (let* ((cached (if src-map (get src-map idx) nil))
-               (src (or cached (xal-read-matching-source fpath fhash) (read-file fpath)))
+               (src (or cached (xal-read-matching-source fpath fhash) (xal-read-input fpath) ""))
                (meta (xal-macho-file-meta src)))
           (xal-macho-write-meta-cache mpath mkey meta)
           (xal-macho-load-metas-loop (fx+ idx 1) n fvec src-map comp-key cache-dir
