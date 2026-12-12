@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 167 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 168 fns, 0 structs | 0 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_fncap_mark_safe/3, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_vecx_base_p/1, xa_uq_vecx_res_base/2, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_ro_upd_idx/2, xa_uq_drop_nth/4, xa_uq_drop_borrow_nm/3, xa_uq_ro_upd_borrows/4, xa_uq_eval_ro_upd/8, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_vec_push/7, xa_uq_eval_call/8, xa_uq_apply_vec_p/4, xa_uq_plain_fresh_call_p/3, xa_uq_cont_vmk/7, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_fn_has_uparam_p/2, xa_uq_upset_add/3, xa_uq_upset_from_list/4, xa_uq_upset_from_keys/4, xa_uq_build_upset/1, xa_uq_sym_in_upset_p/3, xa_uq_mentions_spine/4, xa_uq_mentions_loop/3, xa_uq_check_funs_fast/8, xa_uq_check_chunk_worker/1, xa_uq_mk_check_tasks/9, xa_uq_check_funs_par/6, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1, xa_chk_trait_args/2, xa_gtyp_ev_neff/2, xa_gtyp_ev_nparams/2, xa_num_exact_join/2, xa_num_exact_err/2, xa_gtyp_num_fold/3, xa_gtyp_chk_num_ops/4, xa_typ_num_fold/4, xa_typ_bi_argk/6, xa_tr_lows/2, xa_tr_bimpl_cons/2, xa_tr_valid_impl_cons_p/1]).
+-export([xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_fncap_mark_safe/3, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_vecx_base_p/1, xa_uq_vecx_res_base/2, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_ro_upd_idx/2, xa_uq_drop_nth/4, xa_uq_drop_borrow_nm/3, xa_uq_ro_upd_borrows/4, xa_uq_eval_ro_upd/8, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_vec_push/7, xa_uq_eval_call/8, xa_uq_apply_vec_p/4, xa_uq_plain_fresh_call_p/3, xa_uq_cont_vmk/7, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_fn_has_uparam_p/2, xa_uq_upset_add/3, xa_uq_upset_from_list/4, xa_uq_upset_from_keys/4, xa_uq_build_upset/1, xa_uq_sym_in_upset_p/3, xa_uq_mentions_spine/4, xa_uq_mentions_loop/3, xa_uq_check_funs_fast/8, xa_uq_check_chunk_worker/1, xa_uq_mk_check_tasks/9, xa_uq_check_funs_par/6, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_tail_sym/1, xa_rstl_step_cars/3, xa_rstl_apply_err_n/3, xa_rstl_apply_short_loop/5, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1, xa_chk_trait_args/2, xa_gtyp_ev_neff/2, xa_gtyp_ev_nparams/2, xa_num_exact_join/2, xa_num_exact_err/2, xa_gtyp_num_fold/3, xa_gtyp_chk_num_ops/4, xa_typ_num_fold/4, xa_typ_bi_argk/6, xa_tr_lows/2, xa_tr_bimpl_cons/2, xa_tr_valid_impl_cons_p/1]).
 
 %% Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters
 %% (a function passing an unchecked `'dyn` value to an effect-typed callback parameter never qualifies).
@@ -3339,20 +3339,6 @@ xa_rstl_split(Args, K, Acc) ->
         false -> xa_rstl_split(al_cdr(Args), (K - 1), al_cons(al_car(Args), Acc))
     end.
 
-%% Builds `(nth i tmp)` accessors for the fixed arguments an `apply` rest list still has to supply.
-xa_rstl_nths(Tmp, I, N, Acc) ->
-    case (I >= N) of
-        true -> lists:reverse(Acc);
-        false -> xa_rstl_nths(Tmp, (I + 1), N, al_cons(['__xa_b_nth', I, Tmp], Acc))
-    end.
-
-%% Builds `(cdr (cdr ... tmp))` dropping the `n` leading elements an `apply` rest list spends on fixed arguments.
-xa_rstl_cdrs(E, N) ->
-    case (N =< 0) of
-        true -> E;
-        false -> xa_rstl_cdrs(['__xa_b_cdr', E], (N - 1))
-    end.
-
 %% Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
 %% `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
 xa_rstl_rebuild(Shape, Args) ->
@@ -3434,34 +3420,55 @@ xa_rstl_apply_names(Lead, I, Acc) ->
         false -> xa_rstl_apply_names(al_cdr(Lead), (I + 1), al_cons(xa_rstl_tmp_sym(I), Acc))
     end.
 
+%% Temporary symbol holding the i-th tail cursor (`__xa_rest_apply_tail` for 0, `__xa_rest_apply_t<i>` for i > 0).
+xa_rstl_tail_sym(I) ->
+    case (I == 0) of
+        true -> '__xa_rest_apply_tail';
+        false -> al_sym(("__xa_rest_apply_t" ++ al_str(I)))
+    end.
+
+%% Builds the fixed-argument extractions `(__xa_b_car t_0) ... (__xa_b_car t_{n-1})` from the narrowed tail cursors.
+xa_rstl_step_cars(I, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false -> xa_rstl_step_cars((I + 1), N, al_cons(['__xa_b_car', xa_rstl_tail_sym(I)], Acc))
+    end.
+
 %% Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
 %% exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
-%% `xa-try` sees the same message in every mode. A tail that is not a proper list never reaches here:
-%% `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
-xa_rstl_apply_err(Shape, K, Nlead) ->
+%% `xa-try` sees the same message in every mode. Using the constant count `got` avoids emitting a `len` call
+%% on an un-narrowed non-list tail inside dead branches.
+xa_rstl_apply_err_n(Shape, K, Got) ->
     [
         '__xa_b_error',
-        [
-            '__xa_b_cat',
-            [
-                '__xa_b_cat',
-                ("Arity mismatch: " ++ (case (al_car(Shape) =:= "d") of
-                    true -> al_str(al_cdr(Shape));
-                    false -> "function"
-                end ++ (" expects at least " ++ (al_str(K) ++ case (K =:= 1) of
-                    true -> " argument, got ";
-                    false -> " arguments, got "
-                end)))),
-                ['__xa_b_number-to-string', ['__xa_b_fx+', Nlead, ['__xa_b_len', '__xa_rest_apply_tail']]]
-            ],
-            "\n"
-        ]
+        ("Arity mismatch: " ++ (case (al_car(Shape) =:= "d") of
+            true -> al_str(al_cdr(Shape));
+            false -> "function"
+        end ++ (" expects at least " ++ (al_str(K) ++ (case (K =:= 1) of
+            true -> " argument, got ";
+            false -> " arguments, got "
+        end ++ (al_str(Got) ++ "\n"))))))
     ].
 
+%% Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
+%% variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
+xa_rstl_apply_short_loop(Shape, K, Nlead, I, Acc) ->
+    case (I < 0) of
+        true -> Acc;
+        false ->
+            Ti = xa_rstl_tail_sym(I),
+            Chk = ['if', ['__xa_b_pairp', Ti], Acc, xa_rstl_apply_err_n(Shape, K, (Nlead + I))],
+            Step = case (I > 0) of
+                true -> ['let', [[Ti, ['__xa_b_cdr', xa_rstl_tail_sym((I - 1))]]], Chk];
+                false -> Chk
+            end,
+            xa_rstl_apply_short_loop(Shape, K, Nlead, (I - 1), Step)
+    end.
+
 %% Rewrites `(apply f a1 ... an L)` when `L` still has to supply `need` fixed arguments: temporaries bind
-%% the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a second
-%% guard rejects a list too short to cover the fixed parameters, and the remaining elements of `L` become
-%% the missing fixed arguments plus the packed rest list.
+%% the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a nested
+%% `pairp` ladder narrows each cursor and rejects a short list, and each cursor supplies one fixed argument
+%% plus the final packed rest list.
 xa_rstl_apply_narrow(Shape, Lead, Need, Tail, Proper) ->
     Nlead = xa_list_len(Lead),
     Bnds = xa_append_fast(xa_rstl_apply_bnds(Lead, 0, nil), [['__xa_rest_apply_tail', Tail]]),
@@ -3469,18 +3476,10 @@ xa_rstl_apply_narrow(Shape, Lead, Need, Tail, Proper) ->
         Shape,
         xa_append_fast(
             xa_rstl_apply_names(Lead, 0, nil),
-            xa_append_fast(
-                xa_rstl_nths('__xa_rest_apply_tail', 0, Need, nil),
-                [xa_rstl_cdrs('__xa_rest_apply_tail', Need)]
-            )
+            xa_append_fast(xa_rstl_step_cars(0, Need, nil), [['__xa_b_cdr', xa_rstl_tail_sym((Need - 1))]])
         )
     ),
-    Short = [
-        'if',
-        ['__xa_b_pairp', xa_rstl_cdrs('__xa_rest_apply_tail', (Need - 1))],
-        Call,
-        xa_rstl_apply_err(Shape, (Nlead + Need), Nlead)
-    ],
+    Short = xa_rstl_apply_short_loop(Shape, (Nlead + Need), Nlead, (Need - 1), Call),
     ['let*', Bnds, xa_rstl_apply_guard(Short, Proper)].
 
 %% Rewrites one `apply` argument list `(a1 ... an L)` against a variadic callee with `k` fixed parameters.

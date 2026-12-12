@@ -1567,8 +1567,14 @@ def xae_t12_fv_binder_head_p(s: str) -> bool:
                                 (
                                     al_equal(s, "when-some") or
                                     (
-                                        al_equal(s, "case") or
-                                        (al_equal(s, "match") or (al_equal(s, "recv-match") or al_equal(s, "cond")))
+                                        al_equal(s, "if-match") or
+                                        (
+                                            al_equal(s, "when-match") or
+                                            (
+                                                al_equal(s, "case") or
+                                                (al_equal(s, "match") or (al_equal(s, "recv-match") or al_equal(s, "cond")))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -1839,10 +1845,13 @@ def xae_t12_fv_pat_var_p(x, smap) -> bool:
                                 (
                                     al_bool((not al_equal(s, "nil"))) and
                                     (
-                                        al_bool((string_find(s, "/", 0) < 0)) and
+                                        (al_bool(al_num_eq(al_len(s), 0)) or al_bool((not al_num_eq(al_at(s, 0), 58)))) and
                                         (
-                                            al_bool((xae_dvar_lookup(x, smap) is None)) and
-                                            al_bool((smap.get(string_to_symbol(("__t12var:" + s))) is None))
+                                            al_bool((string_find(s, "/", 0) < 0)) and
+                                            (
+                                                al_bool((xae_dvar_lookup(x, smap) is None)) and
+                                                al_bool((smap.get(string_to_symbol(("__t12var:" + s))) is None))
+                                            )
                                         )
                                     )
                                 )
@@ -1886,20 +1895,22 @@ def xae_t12_put_vars(vs, smap):
     else:
         return xae_t12_put_vars(tail(vs), smap)
 
-# Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
-# pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
-# binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+# Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+# type patterns without treating keys, default expressions, or types as binders.
 def xae_t12_fv_pat_names(stk, smap, sc):
     if (not pairp(stk)):
         return sc
     elif pairp(head(stk)):
         p = head(stk)
-        if ((not (symbolp(head(p)) and (not (head(p) is None)))) or
-            al_truthy((
-                lambda hs:
-                    (al_equal(hs, "quote") or al_equal(hs, "__xa_vec_lit"))
-            )(string_downcase(str(head(p)))))):
+        hs = (string_downcase(str(head(p))) if (symbolp(head(p)) and (not (head(p) is None))) else "")
+        if (al_equal(hs, "") or al_equal(hs, "quote") or al_equal(hs, "__xa_vec_lit")):
             return xae_t12_fv_pat_names(tail(stk), smap, sc)
+        elif al_equal(hs, "record"):
+            return xae_t12_fv_pat_names(xae_t12e_pat_rec_items(tail(p), tail(stk)), smap, sc)
+        elif (al_equal(hs, ":") and
+            al_truthy(xae_proper_list_p(p)) and
+            al_num_eq(xae_proper_list_len_loop(p, 0), 3)):
+            return xae_t12_fv_pat_names(cons(nth(1, p), tail(stk)), smap, sc)
         else:
             return xae_t12_fv_pat_names(xae_t12_push_elems(tail(p), tail(stk)), smap, sc)
     elif al_truthy(xae_t12_fv_pat_var_p(head(stk), smap)):
@@ -1950,7 +1961,12 @@ def xae_t12_fv_push_clauses(cls, sc, mode: int, smap, stk):
     elif al_truthy(xae_t12_recv_after_p(head(head(cls)))):
         return xae_t12_fv_push_clauses(tail(cls), sc, mode, smap, xae_t12_fv_push_body(tail(head(head(cls))), sc, xae_t12_fv_push_body(tail(head(cls)), sc, stk)))
     else:
-        return xae_t12_fv_push_clauses(tail(cls), sc, mode, smap, xae_t12_fv_push_body(tail(head(cls)), xae_t12_clause_binds(head(head(cls)), smap, sc), stk))
+        return xae_t12_fv_push_clauses(tail(cls), sc, mode, smap, xae_t12e_fv_push_pat_code(
+            head(head(cls)),
+            sc,
+            smap,
+            xae_t12_fv_push_body(tail(head(cls)), xae_t12_clause_binds(head(head(cls)), smap, sc), stk)
+        ))
 
 # Pushes the predicates of a refinement spec `(Base b pred ...)`, read through any nullable `(? ...)` wrapper as the
 # checks read it (`xae-t12-preds-for`), under the scope extended with its binder, and those of every field spec of an
@@ -2191,6 +2207,19 @@ def xae_t12_fv_push_binder(e, sc, smap, rem):
         then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-some") else rest)
         else_es = (tail(rest) if (al_equal(hs, "if-some") and pairp(rest)) else None)
         return xae_t12_fv_push_bnd_specs(sbs, sc, True, smap, xae_t12_fv_push_inits_seq(sbs, sc, xae_t12_fv_push_body(then_es, snsc, xae_t12_fv_push_body(else_es, sc, rem))))
+    elif (al_equal(hs, "if-match") or al_equal(hs, "when-match")):
+        pat = xae_t12_nth_or(1, e)
+        scrut = xae_t12_nth_or(2, e)
+        rest = xae_t12_tail(3, e)
+        psc = xae_t12_clause_binds(pat, smap, sc)
+        then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-match") else rest)
+        else_es = (tail(rest) if (al_equal(hs, "if-match") and pairp(rest)) else None)
+        return xae_t12e_fv_push_pat_code(
+            pat,
+            sc,
+            smap,
+            cons(cons(scrut, sc), xae_t12_fv_push_body(then_es, psc, xae_t12_fv_push_body(else_es, sc, rem)))
+        )
     elif (al_equal(hs, "bind") or al_equal(hs, "mv-let")):
         return xae_t12_fv_push_var_specs(bs, nsc, smap, cons(
             cons((head(tail(tail(e))) if pairp(tail(tail(e))) else None), sc),
@@ -3289,6 +3318,19 @@ def xae_t12_sc_push(x, hs: str, env, stk, smap):
     elif (al_equal(hs, "bind") or al_equal(hs, "mv-let")):
         benv = xae_t12_sc_env_add(xae_t12_nth_or(1, x), env)
         return xae_t12_sc_push_var_specs(xae_t12_nth_or(1, x), benv, cons(cons(xae_t12_nth_or(2, x), env), xae_t12_sc_push_list(xae_t12_tail(3, x), benv, stk)), smap)
+    elif (al_equal(hs, "if-match") or al_equal(hs, "when-match")):
+        pat = xae_t12_nth_or(1, x)
+        scrut = xae_t12_nth_or(2, x)
+        rest = xae_t12_tail(3, x)
+        penv = cons(xae_t12_clause_binds(pat, smap, head(env)), tail(env))
+        then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-match") else rest)
+        else_es = (tail(rest) if (al_equal(hs, "if-match") and pairp(rest)) else None)
+        return xae_t12e_sc_push_pat_code(
+            pat,
+            env,
+            smap,
+            cons(cons(scrut, env), xae_t12_sc_push_list(then_es, penv, xae_t12_sc_push_list(else_es, env, stk)))
+        )
     elif al_equal(hs, "match"):
         return cons(cons(xae_t12_nth_or(1, x), env), xae_t12_sc_push_cls(xae_t12_tail(2, x), env, stk, smap))
     elif al_equal(hs, "recv-match"):
@@ -3521,7 +3563,12 @@ def xae_t12_sc_push_cls(cls, env, stk, smap):
     elif al_truthy(xae_t12_recv_after_p(head(head(cls)))):
         return xae_t12_sc_push_cls(tail(cls), env, xae_t12_sc_push_list(head(cls), env, stk), smap)
     else:
-        return xae_t12_sc_push_cls(tail(cls), env, xae_t12_sc_push_list(tail(head(cls)), cons(xae_t12_clause_binds(head(head(cls)), smap, head(env)), tail(env)), stk), smap)
+        return xae_t12_sc_push_cls(tail(cls), env, xae_t12e_sc_push_pat_code(
+            head(head(cls)),
+            env,
+            smap,
+            xae_t12_sc_push_list(tail(head(cls)), cons(xae_t12_clause_binds(head(head(cls)), smap, head(env)), tail(env)), stk)
+        ), smap)
 
 # Pushes the bodies of `case` clauses under the outer scope, skipping their datum keys.
 def xae_t12_sc_push_case(cls, env, stk):

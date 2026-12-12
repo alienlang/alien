@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 95 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 107 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1594,15 +1594,202 @@ function xaeT12eWrFix(node: unknown, env: unknown, smap: unknown, tpset: unknown
   }
 }
 
-/** Shadows every variable symbol of a pattern in write-check scope `env`. */
+/**
+ * Shadows every variable symbol of a pattern in write-check scope `env`.
+ * Extracts the keyword name `:k` of a record pattern key symbol, or nil.
+ */
+// local
+function xaeT12eKwName(x: unknown): unknown {
+  if ((symbolp(x) && (!(x === null)) && (!(al_eq(x, true))))) {
+    const s = al_str(x);
+    if (((al_len(s) >= 2n) && (al_at(s, 0n) === 58n))) {
+      return s;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping keys and defaults. */
+export function xaeT12ePatRecItems(its: unknown, stk: unknown): unknown {
+  if ((!pairp(its))) {
+    return stk;
+  } else {
+    const it = head(its);
+    if ((!(pairp(it) && al_truthy(xaeProperListP(it))))) {
+      return xaeT12ePatRecItems(tail(its), stk);
+    } else {
+      const n = xaeProperListLenLoop(it, 0n);
+      if (((n === 1n) && al_truthy(xaeT12eKwName(head(it))))) {
+        const kw = xaeT12eKwName(head(it));
+        return xaeT12ePatRecItems(tail(its), cons(stringToSymbol(al_sub(kw, 1n, al_len(kw))), stk));
+      } else if ((n === 2n)) {
+        return xaeT12ePatRecItems(tail(its), cons(nth(1n, it), stk));
+      } else if (((n === 3n) || (n === 4n))) {
+        return xaeT12ePatRecItems(tail(its), cons(nth(2n, it), stk));
+      } else {
+        return xaeT12ePatRecItems(tail(its), stk);
+      }
+    }
+  }
+}
+
+/** Collects record default expressions `("D" expr)` and type pattern annotations `("T" texpr)` from a pattern stack. */
+// local
+function xaeT12ePatSlotsL(stk: unknown, acc: unknown): unknown {
+  if ((!pairp(stk))) {
+    return reverse(acc);
+  } else {
+    const p = head(stk);
+    const rem = tail(stk);
+    if ((!(pairp(p) && symbolp(head(p)) && (!(head(p) === null)) && al_truthy(xaeProperListP(p))))) {
+      return xaeT12ePatSlotsL(rem, acc);
+    } else {
+      const hs = stringDowncase(al_str(head(p)));
+      if ((al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit"))) {
+        return xaeT12ePatSlotsL(rem, acc);
+      } else if ((al_equal(hs, ":") && (xaeProperListLenLoop(p, 0n) === 3n))) {
+        return xaeT12ePatSlotsL(cons(nth(1n, p), rem), cons(["T", nth(2n, p)], acc));
+      } else if (al_equal(hs, "record")) {
+        return xaeT12ePatSlotsRec(tail(p), rem, acc);
+      } else {
+        return xaeT12ePatSlotsL(xaeT12PushElems(tail(p), rem), acc);
+      }
+    }
+  }
+}
+
+/** Steps through `(record ...)` items collecting default expressions and pushing nested sub-patterns for `xae-t12e-pat-slots-l`. */
+// local
+function xaeT12ePatSlotsRec(its: unknown, rem: unknown, acc: unknown): unknown {
+  if ((!pairp(its))) {
+    return xaeT12ePatSlotsL(rem, acc);
+  } else {
+    const it = head(its);
+    if ((!(pairp(it) && al_truthy(xaeProperListP(it))))) {
+      return xaeT12ePatSlotsRec(tail(its), rem, acc);
+    } else {
+      const n = xaeProperListLenLoop(it, 0n);
+      if ((n === 4n)) {
+        return xaeT12ePatSlotsRec(tail(its), rem, cons(["D", nth(3n, it)], acc));
+      } else if ((n === 3n)) {
+        return xaeT12ePatSlotsRec(tail(its), cons(nth(2n, it), rem), acc);
+      } else if ((n === 2n)) {
+        return xaeT12ePatSlotsRec(tail(its), cons(nth(1n, it), rem), acc);
+      } else {
+        return xaeT12ePatSlotsRec(tail(its), rem, acc);
+      }
+    }
+  }
+}
+
+/** Pushes record default expressions and inline type-pattern specs of `pat` onto the free-variable scan worklist under `sc`. */
+export function xaeT12eFvPushPatCode(pat: unknown, sc: unknown, smap: unknown, stk: unknown): unknown {
+  return xaeT12eFvPushSlots(xaeT12ePatSlotsL([pat], null), sc, smap, stk);
+}
+
+/** Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-fv-push-pat-code`. */
+// local
+function xaeT12eFvPushSlots(slots: unknown, sc: unknown, smap: unknown, stk: unknown): unknown {
+  if ((!pairp(slots))) {
+    return stk;
+  } else {
+    const s = head(slots);
+    return xaeT12eFvPushSlots(tail(slots), sc, smap, (al_equal(head(s), "D") ? cons(cons(nth(1n, s), sc), stk) : (al_equal(head(s), "T") ? xaeT12FvPushSpec(nth(1n, s), sc, smap, stk) : stk)));
+  }
+}
+
+/** Pushes record default expressions and inline type-pattern specs of `pat` onto the hygiene scan worklist under `env`. */
+export function xaeT12eScPushPatCode(pat: unknown, env: unknown, smap: unknown, stk: unknown): unknown {
+  return xaeT12eScPushSlots(xaeT12ePatSlotsL([pat], null), env, smap, stk);
+}
+
+/** Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-sc-push-pat-code`. */
+// local
+function xaeT12eScPushSlots(slots: unknown, env: unknown, smap: unknown, stk: unknown): unknown {
+  if ((!pairp(slots))) {
+    return stk;
+  } else {
+    const s = head(slots);
+    return xaeT12eScPushSlots(tail(slots), env, smap, (al_equal(head(s), "D") ? cons(cons(nth(1n, s), env), stk) : (al_equal(head(s), "T") ? xaeT12ScPushSpec(nth(1n, s), env, stk, smap) : stk)));
+  }
+}
+
+/** Shadows every variable bound by a pattern (handling `record` puns/sub-patterns and `(: pat T)` without shadowing defaults). */
 // local
 function xaeT12eWrShadowPat(pat: unknown, env: unknown): unknown {
-  if ((symbolp(pat) && (!(pat === null)))) {
-    return mapPut(env, stringDowncase(al_str(pat)), sym("shadow"));
-  } else if (pairp(pat)) {
-    return xaeT12eWrShadowPat(tail(pat), xaeT12eWrShadowPat(head(pat), env));
-  } else {
+  return xaeT12eWrShadowStk([pat], env);
+}
+
+/** Explicit-stack worker for `xae-t12e-wr-shadow-pat`. */
+// local
+function xaeT12eWrShadowStk(stk: unknown, env: unknown): unknown {
+  if ((!pairp(stk))) {
     return env;
+  } else if (pairp(head(stk))) {
+    const p = head(stk);
+    const hs = ((symbolp(head(p)) && (!(head(p) === null))) ? stringDowncase(al_str(head(p))) : "");
+    if ((al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit"))) {
+      return xaeT12eWrShadowStk(tail(stk), env);
+    } else if (al_equal(hs, "record")) {
+      return xaeT12eWrShadowStk(xaeT12ePatRecItems(tail(p), tail(stk)), env);
+    } else if ((al_equal(hs, ":") && al_truthy(xaeProperListP(p)) && (xaeProperListLenLoop(p, 0n) === 3n))) {
+      return xaeT12eWrShadowStk(cons(nth(1n, p), tail(stk)), env);
+    } else {
+      return xaeT12eWrShadowStk(cons(head(p), cons(tail(p), tail(stk))), env);
+    }
+  } else if ((symbolp(head(stk)) && (!(head(stk) === null)))) {
+    return xaeT12eWrShadowStk(tail(stk), mapPut(env, stringDowncase(al_str(head(stk))), sym("shadow")));
+  } else {
+    return xaeT12eWrShadowStk(tail(stk), env);
+  }
+}
+
+/** Rewrites record default expressions inside a pattern under outer scope `env`. */
+// local
+function xaeT12eWrPat(pat: unknown, env: unknown, smap: unknown, tpset: unknown): unknown {
+  if ((!(pairp(pat) && symbolp(head(pat)) && (!(head(pat) === null)) && al_truthy(xaeProperListP(pat))))) {
+    return pat;
+  } else {
+    const hs = stringDowncase(al_str(head(pat)));
+    if ((al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit"))) {
+      return pat;
+    } else if (al_equal(hs, "record")) {
+      return cons(head(pat), xaeT12eWrPatRec(tail(pat), env, smap, tpset, null));
+    } else if ((al_equal(hs, ":") && (xaeProperListLenLoop(pat, 0n) === 3n))) {
+      return [head(pat), xaeT12eWrPat(nth(1n, pat), env, smap, tpset), nth(2n, pat)];
+    } else {
+      return cons(head(pat), xaeT12eWrPatList(tail(pat), env, smap, tpset, null));
+    }
+  }
+}
+
+/** Rewrites sub-patterns of a compound pattern for `xae-t12e-wr-pat`. */
+// local
+function xaeT12eWrPatList(ps: unknown, env: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
+  if ((!pairp(ps))) {
+    return xaeRevOnto(acc, ps);
+  } else {
+    return xaeT12eWrPatList(tail(ps), env, smap, tpset, cons(xaeT12eWrPat(head(ps), env, smap, tpset), acc));
+  }
+}
+
+/** Rewrites record field items inside a pattern, applying write-checks to `(:k :opt b dflt)` default expressions. */
+// local
+function xaeT12eWrPatRec(its: unknown, env: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
+  if ((!pairp(its))) {
+    return xaeRevOnto(acc, its);
+  } else {
+    const it = head(its);
+    if ((!(pairp(it) && al_truthy(xaeProperListP(it))))) {
+      return xaeT12eWrPatRec(tail(its), env, smap, tpset, cons(it, acc));
+    } else {
+      const n = xaeProperListLenLoop(it, 0n);
+      const nit = ((n === 4n) ? [nth(0n, it), nth(1n, it), nth(2n, it), xaeT12eWrExpr(nth(3n, it), env, smap, tpset)] : ((n === 3n) ? [nth(0n, it), nth(1n, it), xaeT12eWrPat(nth(2n, it), env, smap, tpset)] : ((n === 2n) ? [nth(0n, it), xaeT12eWrPat(nth(1n, it), env, smap, tpset)] : it)));
+      return xaeT12eWrPatRec(tail(its), env, smap, tpset, cons(nit, acc));
+    }
   }
 }
 
@@ -1659,7 +1846,7 @@ function xaeT12eWrCond(cls: unknown, env: unknown, smap: unknown, tpset: unknown
   }
 }
 
-/** Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`. */
+/** Rewrites `case`/`match`/`recv-match` clauses, rewriting record pattern defaults and shadowing pattern vars when `pat-p`. */
 // local
 function xaeT12eWrCls(cls: unknown, env: unknown, patP: boolean, smap: unknown, tpset: unknown, acc: unknown): unknown {
   if ((!pairp(cls))) {
@@ -1667,8 +1854,9 @@ function xaeT12eWrCls(cls: unknown, env: unknown, patP: boolean, smap: unknown, 
   } else {
     const cl = head(cls);
     if (pairp(cl)) {
+      const npat = (al_truthy(patP) ? xaeT12eWrPat(head(cl), env, smap, tpset) : head(cl));
       const cenv = (al_truthy(patP) ? xaeT12eWrShadowPat(head(cl), env) : env);
-      return xaeT12eWrCls(tail(cls), env, patP, smap, tpset, cons(cons(head(cl), xaeT12eWrExprs(tail(cl), cenv, smap, tpset, null)), acc));
+      return xaeT12eWrCls(tail(cls), env, patP, smap, tpset, cons(cons(npat, xaeT12eWrExprs(tail(cl), cenv, smap, tpset, null)), acc));
     } else {
       return xaeT12eWrCls(tail(cls), env, patP, smap, tpset, cons(cl, acc));
     }
@@ -1774,22 +1962,23 @@ function xaeT12eWrExpr(e: unknown, env: unknown, smap: unknown, tpset: unknown):
       pairp(args) &&
       pairp(tail(args)) &&
       pairp(tail(tail(args))))) {
+      const npat = xaeT12eWrPat(head(args), env, smap, tpset);
       const benv = xaeT12eWrShadowPat(head(args), env);
       const ne = xaeT12eWrExpr(head(tail(args)), env, smap, tpset);
       if (al_equal(hs, "if-match")) {
         if (pairp(tail(tail(tail(args))))) {
           return [
             hd,
-            head(args),
+            npat,
             ne,
             xaeT12eWrExpr(nth(2n, args), benv, smap, tpset),
             xaeT12eWrExpr(nth(3n, args), env, smap, tpset)
           ];
         } else {
-          return [hd, head(args), ne, xaeT12eWrExpr(nth(2n, args), benv, smap, tpset)];
+          return [hd, npat, ne, xaeT12eWrExpr(nth(2n, args), benv, smap, tpset)];
         }
       } else {
-        return cons(hd, cons(head(args), cons(ne, xaeT12eWrExprs(tail(tail(args)), benv, smap, tpset, null))));
+        return cons(hd, cons(npat, cons(ne, xaeT12eWrExprs(tail(tail(args)), benv, smap, tpset, null))));
       }
     } else {
       return xaeT12eWrFix(xaeT12eWrExprs(e, env, smap, tpset, null), env, smap, tpset);

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 94 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -584,13 +584,22 @@ def xa_ref_wr_env_adds(env, bs, let_p):
     else:
         return xa_ref_wr_env_adds(xa_ref_wr_env_add(env, xa_ref_wr_bnd(head(bs), let_p)), tail(bs), let_p)
 
-# Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
-# a pattern binds names in shapes this pass does not model.
+# Shadows every variable a pattern (a `match`/`recv-match`/`if-match`/`when-match` pattern or loop spec) binds,
+# handling `record` puns/sub-patterns and `(: pat T)` type patterns without shadowing default expressions or types.
 def xa_ref_wr_env_shadow(stk, env):
     if (stk is None):
         return env
     elif pairp(head(stk)):
-        return xa_ref_wr_env_shadow(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), env)
+        p = head(stk)
+        hn = (xa_ref_low(head(p)) if symbolp(head(p)) else "")
+        if al_truthy(xa_str_in(hn, "quote", "__xa_vec_lit")):
+            return xa_ref_wr_env_shadow(tail(stk), env)
+        elif al_equal(hn, "record"):
+            return xa_ref_wr_env_shadow(xa_ref_fv_push_rec_items(tail(p), tail(stk)), env)
+        elif (al_equal(hn, ":") and al_truthy(xa_proper_list_p(p)) and al_equal(xa_list_len(p), 3)):
+            return xa_ref_wr_env_shadow(cons(nth(1, p), tail(stk)), env)
+        else:
+            return xa_ref_wr_env_shadow(cons(head(p), cons(tail(p), tail(stk))), env)
     elif (symbolp(head(stk)) and (not (head(stk) is None))):
         return xa_ref_wr_env_shadow(tail(stk), xa_avl_put(xa_ref_low(head(stk)), " ?sh", env))
     else:
@@ -632,8 +641,8 @@ def xa_ref_wr_letstar_items(bs, env, acc):
     else:
         return xa_ref_wr_letstar_items(tail(bs), xa_ref_wr_env_add(env, xa_ref_wr_bnd(head(bs), True)), cons(cons(sym("r"), head(bs)), acc))
 
-# Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
-# under a scope where every pattern symbol is shadowed when `pat-p`.
+# Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
+# expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
 def xa_ref_wr_clause_items(cls, env, pat_p, acc):
     if (cls is None):
         return reverse(acc)
@@ -641,10 +650,8 @@ def xa_ref_wr_clause_items(cls, env, pat_p, acc):
         return xa_rev_prepend(acc, [cons(sym("tail"), cls)])
     elif (pairp(head(cls)) and al_truthy(xa_proper_list_p(head(cls)))):
         cenv = (xa_ref_wr_env_shadow([head(head(cls))], env) if al_truthy(pat_p) else env)
-        return xa_ref_wr_clause_items(tail(cls), env, pat_p, cons(
-            [sym("s"), cons(cons(sym("r"), head(head(cls))), xa_ref_wr_items(tail(head(cls)), cenv, None))],
-            acc
-        ))
+        hitem = ([sym("p"), head(head(cls)), env] if al_truthy(pat_p) else cons(sym("r"), head(head(cls))))
+        return xa_ref_wr_clause_items(tail(cls), env, pat_p, cons([sym("s"), cons(hitem, xa_ref_wr_items(tail(head(cls)), cenv, None))], acc))
     else:
         return xa_ref_wr_clause_items(tail(cls), env, pat_p, cons(cons(sym("r"), head(cls)), acc))
 
@@ -714,8 +721,61 @@ def xa_ref_wr_plan_bind(x, hs, env):
             )
         )
 
-# Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
-# list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+# Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
+# then-branch while keeping the else-branch under the outer scope `env`.
+def xa_ref_wr_plan_some(x, hs, env):
+    bs0 = nth(1, x)
+    rest = tail(tail(x))
+    is_if = al_equal(hs, "if-some")
+    then_es = (([head(rest)] if pairp(rest) else None) if al_truthy(is_if) else rest)
+    else_es = (tail(rest) if (al_truthy(is_if) and pairp(rest)) else None)
+    if (pairp(bs0) and
+        symbolp(head(bs0)) and
+        al_truthy(xa_proper_list_p(bs0)) and
+        al_equal(xa_list_len(bs0), 2)):
+        benv = xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(bs0, env))
+        return cons(
+            cons(sym("r"), head(x)),
+            cons(
+                [sym("s"), [cons(sym("r"), head(bs0)), [sym("e"), nth(1, bs0), env]]],
+                xa_append_fast(xa_ref_wr_items(then_es, benv, None), xa_ref_wr_items(else_es, env, None))
+            )
+        )
+    elif pairp(bs0):
+        r = xa_ref_wr_letstar_items(bs0, env, None)
+        return cons(
+            cons(sym("r"), head(x)),
+            cons(
+                [sym("s"), head(r)],
+                xa_append_fast(xa_ref_wr_items(then_es, tail(r), None), xa_ref_wr_items(else_es, env, None))
+            )
+        )
+    else:
+        return xa_ref_wr_items(x, env, None)
+
+# Plan of `if-match` / `when-match` for the write-check walk: walks record pattern defaults and the scrutinee
+# under `env`, shadows pattern binders in the then-branch, and keeps any else-branch under `env`.
+def xa_ref_wr_plan_ifm(x, hs, env):
+    pat = nth(1, x)
+    scrut = nth(2, x)
+    rest = tail(tail(tail(x)))
+    is_if = al_equal(hs, "if-match")
+    penv = xa_ref_wr_env_shadow([pat], env)
+    then_es = (([head(rest)] if pairp(rest) else None) if al_truthy(is_if) else rest)
+    else_es = (tail(rest) if (al_truthy(is_if) and pairp(rest)) else None)
+    return cons(
+        cons(sym("r"), head(x)),
+        cons(
+            [sym("p"), pat, env],
+            cons(
+                [sym("e"), scrut, env],
+                xa_append_fast(xa_ref_wr_items(then_es, penv, None), xa_ref_wr_items(else_es, env, None))
+            )
+        )
+    )
+
+# Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
+# walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
 def xa_ref_wr_plan(x, env):
     hs = (xa_ref_low(head(x)) if symbolp(head(x)) else "")
     if (xa_proper_list_p(x) is None):
@@ -728,6 +788,10 @@ def xa_ref_wr_plan(x, env):
         return xa_ref_wr_plan_bind(x, hs, env)
     elif (al_truthy(xa_str_in(hs, "bind", "mv-let")) and (xa_list_len(x) >= 3)):
         return xa_ref_wr_plan_bind(x, hs, env)
+    elif (al_truthy(xa_str_in(hs, "if-some", "when-some")) and (xa_list_len(x) >= 3)):
+        return xa_ref_wr_plan_some(x, hs, env)
+    elif (al_truthy(xa_str_in(hs, "if-match", "when-match")) and (xa_list_len(x) >= 4)):
+        return xa_ref_wr_plan_ifm(x, hs, env)
     elif (al_truthy(xa_str_in(hs, "match", "case")) and pairp(tail(x))):
         return cons(
             cons(sym("r"), head(x)),
@@ -898,6 +962,72 @@ def xa_ref_wr_eval(x, env, cx, kstk):
     else:
         return xa_ref_wr_step(cx, cons([sym("n"), xa_ref_wr_plan(x, env), None, env, None], kstk))
 
+# Plan items walking sub-patterns of a compound pattern for nested record default expressions.
+def xa_ref_wr_pat_items(xs, env, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (pairp(xs) is None):
+        return xa_rev_prepend(acc, [cons(sym("tail"), xs)])
+    else:
+        return xa_ref_wr_pat_items(tail(xs), env, cons([sym("p"), head(xs), env], acc))
+
+# Plan items walking `(record ...)` field items: default expressions (`n = 4`) are walked as code under `env`,
+# nested sub-patterns (`n = 2` / `n = 3`) are walked as patterns, and keys/puns/`&open` stay verbatim.
+def xa_ref_wr_pat_rec_items(its, env, acc):
+    if (its is None):
+        return reverse(acc)
+    elif (pairp(its) is None):
+        return xa_rev_prepend(acc, [cons(sym("tail"), its)])
+    elif ((pairp(head(its)) is None) or (xa_proper_list_p(head(its)) is None)):
+        return xa_ref_wr_pat_rec_items(tail(its), env, cons(cons(sym("r"), head(its)), acc))
+    else:
+        it = head(its)
+        n = xa_list_len(it)
+        item = ([
+            sym("s"),
+            [
+                cons(sym("r"), nth(0, it)),
+                cons(sym("r"), nth(1, it)),
+                cons(sym("r"), nth(2, it)),
+                [sym("e"), nth(3, it), env]
+            ]
+        ] if al_equal(n, 4) else ([sym("s"), [cons(sym("r"), nth(0, it)), cons(sym("r"), nth(1, it)), [sym("p"), nth(2, it), env]]] if al_equal(n, 3) else ([sym("s"), [cons(sym("r"), nth(0, it)), [sym("p"), nth(1, it), env]]] if al_equal(n, 2) else cons(sym("r"), it))))
+        return xa_ref_wr_pat_rec_items(tail(its), env, cons(item, acc))
+
+# Walks a pattern `p` for record default expressions under `env`, skipping patterns with no record/type slots.
+def xa_ref_wr_pat(p, env, cx, kstk):
+    if ((pairp(p) is None) or (xa_mpat_pslots_p(p) is None)):
+        return xa_ref_wr_cont(p, cx, kstk)
+    else:
+        hn = xa_mpat_hn(p)
+        if al_equal(hn, "record"):
+            return xa_ref_wr_step(cx, cons(
+                [
+                    sym("s"),
+                    cons(cons(sym("r"), head(p)), xa_ref_wr_pat_rec_items(tail(p), env, None)),
+                    None,
+                    None,
+                    None
+                ],
+                kstk
+            ))
+        elif (al_equal(hn, ":") and al_truthy(xa_proper_list_p(p)) and al_equal(xa_list_len(p), 3)):
+            return xa_ref_wr_step(cx, cons(
+                [
+                    sym("s"),
+                    [cons(sym("r"), head(p)), [sym("p"), nth(1, p), env], cons(sym("r"), nth(2, p))],
+                    None,
+                    None,
+                    None
+                ],
+                kstk
+            ))
+        else:
+            return xa_ref_wr_step(cx, cons(
+                [sym("s"), cons(cons(sym("r"), head(p)), xa_ref_wr_pat_items(tail(p), env, None)), None, None, None],
+                kstk
+            ))
+
 # Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
 # `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
 def xa_ref_wr_step(cx, kstk):
@@ -917,6 +1047,8 @@ def xa_ref_wr_step(cx, kstk):
             return xa_ref_wr_step(cx, cons([head(fr), tail(items), acc, nth(3, fr), tail(it)], rem))
         elif al_eq(head(it), sym("s")):
             return xa_ref_wr_step(cx, cons([sym("s"), nth(1, it), None, None, None], cons(nfr, rem)))
+        elif al_eq(head(it), sym("p")):
+            return xa_ref_wr_pat(nth(1, it), nth(2, it), cx, cons(nfr, rem))
         else:
             return xa_ref_wr_eval(nth(1, it), nth(2, it), cx, cons(nfr, rem))
 
@@ -940,7 +1072,7 @@ def xa_ref_wr_any_ctr_p(ps, rtab, tnames):
         return xa_ref_wr_any_ctr_p(tail(ps), rtab, tnames)
 
 # True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
-# `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+# `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
 def xa_ref_wr_binders_p(stk, n):
     if ((stk is None) or (n > 200000)):
         return al_bool((n > 200000))
@@ -949,7 +1081,17 @@ def xa_ref_wr_binders_p(stk, n):
         if (symbolp(head(x)) and al_truthy(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote"))):
             return xa_ref_wr_binders_p(tail(stk), (n + 1))
         elif (symbolp(head(x)) and
-            al_truthy(xa_str_in(xa_ref_low(head(x)), "lambda", "let", "let*", "par-let", "bind", "mv-let"))):
+            al_truthy(xa_str_in(
+                xa_ref_low(head(x)),
+                "lambda",
+                "let",
+                "let*",
+                "par-let",
+                "bind",
+                "mv-let",
+                "if-some",
+                "when-some"
+            ))):
             return True
         else:
             return xa_ref_wr_binders_p(cons(head(x), cons(tail(x), tail(stk))), (n + 1))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 89 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 94 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -697,14 +697,24 @@ function xaRefWrEnvAdds(env, bs, letP) {
 }
 
 /**
- * Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
- * a pattern binds names in shapes this pass does not model.
+ * Shadows every variable a pattern (a `match`/`recv-match`/`if-match`/`when-match` pattern or loop spec) binds,
+ * handling `record` puns/sub-patterns and `(: pat T)` type patterns without shadowing default expressions or types.
  */
 function xaRefWrEnvShadow(stk, env) {
   if ((stk === null)) {
     return env;
   } else if (pairp(head(stk))) {
-    return xaRefWrEnvShadow(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), env);
+    const p = head(stk);
+    const hn = (symbolp(head(p)) ? xaRefLow(head(p)) : "");
+    if (al_truthy(xaStrIn(hn, "quote", "__xa_vec_lit"))) {
+      return xaRefWrEnvShadow(tail(stk), env);
+    } else if (al_equal(hn, "record")) {
+      return xaRefWrEnvShadow(xaRefFvPushRecItems(tail(p), tail(stk)), env);
+    } else if ((al_equal(hn, ":") && al_truthy(xaProperListP(p)) && al_equal(xaListLen(p), 3n))) {
+      return xaRefWrEnvShadow(cons(nth(1n, p), tail(stk)), env);
+    } else {
+      return xaRefWrEnvShadow(cons(head(p), cons(tail(p), tail(stk))), env);
+    }
   } else if ((symbolp(head(stk)) && (!(head(stk) === null)))) {
     return xaRefWrEnvShadow(tail(stk), xaAvlPut(xaRefLow(head(stk)), " ?sh", env));
   } else {
@@ -753,8 +763,8 @@ function xaRefWrLetstarItems(bs, env, acc) {
 }
 
 /**
- * Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
- * under a scope where every pattern symbol is shadowed when `pat-p`.
+ * Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
+ * expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
  */
 function xaRefWrClauseItems(cls, env, patP, acc) {
   if ((cls === null)) {
@@ -763,10 +773,8 @@ function xaRefWrClauseItems(cls, env, patP, acc) {
     return xaRevPrepend(acc, [cons(sym("tail"), cls)]);
   } else if ((pairp(head(cls)) && al_truthy(xaProperListP(head(cls))))) {
     const cenv = (al_truthy(patP) ? xaRefWrEnvShadow([head(head(cls))], env) : env);
-    return xaRefWrClauseItems(tail(cls), env, patP, cons(
-      [sym("s"), cons(cons(sym("r"), head(head(cls))), xaRefWrItems(tail(head(cls)), cenv, null))],
-      acc
-    ));
+    const hitem = (al_truthy(patP) ? [sym("p"), head(head(cls)), env] : cons(sym("r"), head(head(cls))));
+    return xaRefWrClauseItems(tail(cls), env, patP, cons([sym("s"), cons(hitem, xaRefWrItems(tail(head(cls)), cenv, null))], acc));
   } else {
     return xaRefWrClauseItems(tail(cls), env, patP, cons(cons(sym("r"), head(cls)), acc));
   }
@@ -845,8 +853,68 @@ function xaRefWrPlanBind(x, hs, env) {
 }
 
 /**
- * Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
- * list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+ * Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
+ * then-branch while keeping the else-branch under the outer scope `env`.
+ */
+function xaRefWrPlanSome(x, hs, env) {
+  const bs0 = nth(1n, x);
+  const rest = tail(tail(x));
+  const isIf = al_equal(hs, "if-some");
+  const thenEs = (al_truthy(isIf) ? (pairp(rest) ? [head(rest)] : null) : rest);
+  const elseEs = ((al_truthy(isIf) && pairp(rest)) ? tail(rest) : null);
+  if ((pairp(bs0) &&
+    symbolp(head(bs0)) &&
+    al_truthy(xaProperListP(bs0)) &&
+    al_equal(xaListLen(bs0), 2n))) {
+    const benv = xaRefWrEnvAdd(env, xaRefWrLetBnd(bs0, env));
+    return cons(
+      cons(sym("r"), head(x)),
+      cons(
+        [sym("s"), [cons(sym("r"), head(bs0)), [sym("e"), nth(1n, bs0), env]]],
+        xaAppendFast(xaRefWrItems(thenEs, benv, null), xaRefWrItems(elseEs, env, null))
+      )
+    );
+  } else if (pairp(bs0)) {
+    const r = xaRefWrLetstarItems(bs0, env, null);
+    return cons(
+      cons(sym("r"), head(x)),
+      cons(
+        [sym("s"), head(r)],
+        xaAppendFast(xaRefWrItems(thenEs, tail(r), null), xaRefWrItems(elseEs, env, null))
+      )
+    );
+  } else {
+    return xaRefWrItems(x, env, null);
+  }
+}
+
+/**
+ * Plan of `if-match` / `when-match` for the write-check walk: walks record pattern defaults and the scrutinee
+ * under `env`, shadows pattern binders in the then-branch, and keeps any else-branch under `env`.
+ */
+function xaRefWrPlanIfm(x, hs, env) {
+  const pat = nth(1n, x);
+  const scrut = nth(2n, x);
+  const rest = tail(tail(tail(x)));
+  const isIf = al_equal(hs, "if-match");
+  const penv = xaRefWrEnvShadow([pat], env);
+  const thenEs = (al_truthy(isIf) ? (pairp(rest) ? [head(rest)] : null) : rest);
+  const elseEs = ((al_truthy(isIf) && pairp(rest)) ? tail(rest) : null);
+  return cons(
+    cons(sym("r"), head(x)),
+    cons(
+      [sym("p"), pat, env],
+      cons(
+        [sym("e"), scrut, env],
+        xaAppendFast(xaRefWrItems(thenEs, penv, null), xaRefWrItems(elseEs, env, null))
+      )
+    )
+  );
+}
+
+/**
+ * Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
+ * walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
  */
 function xaRefWrPlan(x, env) {
   const hs = (symbolp(head(x)) ? xaRefLow(head(x)) : "");
@@ -860,6 +928,10 @@ function xaRefWrPlan(x, env) {
     return xaRefWrPlanBind(x, hs, env);
   } else if ((al_truthy(xaStrIn(hs, "bind", "mv-let")) && (xaListLen(x) >= 3n))) {
     return xaRefWrPlanBind(x, hs, env);
+  } else if ((al_truthy(xaStrIn(hs, "if-some", "when-some")) && (xaListLen(x) >= 3n))) {
+    return xaRefWrPlanSome(x, hs, env);
+  } else if ((al_truthy(xaStrIn(hs, "if-match", "when-match")) && (xaListLen(x) >= 4n))) {
+    return xaRefWrPlanIfm(x, hs, env);
   } else if ((al_truthy(xaStrIn(hs, "match", "case")) && pairp(tail(x)))) {
     return cons(
       cons(sym("r"), head(x)),
@@ -1057,6 +1129,75 @@ function xaRefWrEval(x, env, cx, kstk) {
   }
 }
 
+/** Plan items walking sub-patterns of a compound pattern for nested record default expressions. */
+function xaRefWrPatItems(xs, env, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(xs) === null)) {
+    return xaRevPrepend(acc, [cons(sym("tail"), xs)]);
+  } else {
+    return xaRefWrPatItems(tail(xs), env, cons([sym("p"), head(xs), env], acc));
+  }
+}
+
+/**
+ * Plan items walking `(record ...)` field items: default expressions (`n = 4`) are walked as code under `env`,
+ * nested sub-patterns (`n = 2` / `n = 3`) are walked as patterns, and keys/puns/`&open` stay verbatim.
+ */
+function xaRefWrPatRecItems(its, env, acc) {
+  if ((its === null)) {
+    return reverse(acc);
+  } else if ((pairp(its) === null)) {
+    return xaRevPrepend(acc, [cons(sym("tail"), its)]);
+  } else if (((pairp(head(its)) === null) || (xaProperListP(head(its)) === null))) {
+    return xaRefWrPatRecItems(tail(its), env, cons(cons(sym("r"), head(its)), acc));
+  } else {
+    const it = head(its);
+    const n = xaListLen(it);
+    const item = (al_equal(n, 4n) ? [
+      sym("s"),
+      [
+        cons(sym("r"), nth(0n, it)),
+        cons(sym("r"), nth(1n, it)),
+        cons(sym("r"), nth(2n, it)),
+        [sym("e"), nth(3n, it), env]
+      ]
+    ] : (al_equal(n, 3n) ? [sym("s"), [cons(sym("r"), nth(0n, it)), cons(sym("r"), nth(1n, it)), [sym("p"), nth(2n, it), env]]] : (al_equal(n, 2n) ? [sym("s"), [cons(sym("r"), nth(0n, it)), [sym("p"), nth(1n, it), env]]] : cons(sym("r"), it))));
+    return xaRefWrPatRecItems(tail(its), env, cons(item, acc));
+  }
+}
+
+/** Walks a pattern `p` for record default expressions under `env`, skipping patterns with no record/type slots. */
+function xaRefWrPat(p, env, cx, kstk) {
+  if (((pairp(p) === null) || (xaMpatPslotsP(p) === null))) {
+    return xaRefWrCont(p, cx, kstk);
+  } else {
+    const hn = xaMpatHn(p);
+    if (al_equal(hn, "record")) {
+      return xaRefWrStep(cx, cons(
+        [sym("s"), cons(cons(sym("r"), head(p)), xaRefWrPatRecItems(tail(p), env, null)), null, null, null],
+        kstk
+      ));
+    } else if ((al_equal(hn, ":") && al_truthy(xaProperListP(p)) && al_equal(xaListLen(p), 3n))) {
+      return xaRefWrStep(cx, cons(
+        [
+          sym("s"),
+          [cons(sym("r"), head(p)), [sym("p"), nth(1n, p), env], cons(sym("r"), nth(2n, p))],
+          null,
+          null,
+          null
+        ],
+        kstk
+      ));
+    } else {
+      return xaRefWrStep(cx, cons(
+        [sym("s"), cons(cons(sym("r"), head(p)), xaRefWrPatItems(tail(p), env, null)), null, null, null],
+        kstk
+      ));
+    }
+  }
+}
+
 /**
  * Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
  * `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
@@ -1078,6 +1219,8 @@ function xaRefWrStep(cx, kstk) {
       return xaRefWrStep(cx, cons([head(fr), tail(items), acc, nth(3n, fr), tail(it)], rem));
     } else if (al_eq(head(it), sym("s"))) {
       return xaRefWrStep(cx, cons([sym("s"), nth(1n, it), null, null, null], cons(nfr, rem)));
+    } else if (al_eq(head(it), sym("p"))) {
+      return xaRefWrPat(nth(1n, it), nth(2n, it), cx, cons(nfr, rem));
     } else {
       return xaRefWrEval(nth(1n, it), nth(2n, it), cx, cons(nfr, rem));
     }
@@ -1109,7 +1252,7 @@ function xaRefWrAnyCtrP(ps, rtab, tnames) {
 
 /**
  * True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
- * `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+ * `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
  */
 function xaRefWrBindersP(stk, n) {
   if (((stk === null) || (n > 200000n))) {
@@ -1119,7 +1262,17 @@ function xaRefWrBindersP(stk, n) {
     if ((symbolp(head(x)) && al_truthy(xaStrIn(xaRefLow(head(x)), "quote", "quasiquote")))) {
       return xaRefWrBindersP(tail(stk), (n + 1n));
     } else if ((symbolp(head(x)) &&
-      al_truthy(xaStrIn(xaRefLow(head(x)), "lambda", "let", "let*", "par-let", "bind", "mv-let")))) {
+      al_truthy(xaStrIn(
+        xaRefLow(head(x)),
+        "lambda",
+        "let",
+        "let*",
+        "par-let",
+        "bind",
+        "mv-let",
+        "if-some",
+        "when-some"
+      )))) {
       return true;
     } else {
       return xaRefWrBindersP(cons(head(x), cons(tail(x), tail(stk))), (n + 1n));

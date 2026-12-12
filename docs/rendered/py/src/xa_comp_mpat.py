@@ -2266,13 +2266,13 @@ def xa_mpat_push_items(ritems, rem):
     else:
         return xa_mpat_push_items(tail(ritems), cons(cons(head(ritems), "f"), rem))
 
-# Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-# field's sub-pattern; returns `(slot . stk)`.
+# Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+# `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 def xa_mpat_pslot_item(it, rem, full):
     if (xa_proper_list_p(it) is None):
         return cons(None, rem)
     elif al_equal(xa_list_len(it), 4):
-        return cons(["D", nth(3, it)], rem)
+        return cons(["D", nth(3, it)], (cons(cons(nth(2, it), "p"), rem) if al_truthy(full) else rem))
     elif al_equal(xa_list_len(it), 3):
         return cons(None, cons(cons(nth(2, it), "p"), rem))
     elif al_equal(xa_list_len(it), 2):
@@ -2324,13 +2324,17 @@ def xa_mpat_pslots(p):
 def xa_mpat_pslots_full(p):
     return xa_mpat_pslots_loop([cons(p, "p")], None, True)
 
-# Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-# sub-pattern; returns `(item . vals)`.
+# Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+# mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 def xa_mpat_pfill_item(it, vals, full):
     if (xa_proper_list_p(it) is None):
         return cons(it, vals)
     elif al_equal(xa_list_len(it), 4):
-        return cons([nth(0, it), nth(1, it), nth(2, it), head(vals)], tail(vals))
+        if al_truthy(full):
+            r = xa_mpat_pfill_eval(nth(2, it), tail(vals), None, full)
+            return cons([nth(0, it), nth(1, it), head(r), head(vals)], tail(r))
+        else:
+            return cons([nth(0, it), nth(1, it), nth(2, it), head(vals)], tail(vals))
     elif al_equal(xa_list_len(it), 3):
         r = xa_mpat_pfill_eval(nth(2, it), vals, None, full)
         return cons([nth(0, it), nth(1, it), head(r)], tail(r))

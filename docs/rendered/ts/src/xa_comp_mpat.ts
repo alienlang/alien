@@ -2609,14 +2609,14 @@ export function xaMpatPushItems(ritems: unknown, rem: unknown): unknown {
 }
 
 /**
- * Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
- * field's sub-pattern; returns `(slot . stk)`.
+ * Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+ * `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
  */
 export function xaMpatPslotItem(it: unknown, rem: unknown, full: unknown): unknown {
   if ((xaProperListP(it) === null)) {
     return cons(null, rem);
   } else if (al_equal(xaListLen(it), 4n)) {
-    return cons(["D", nth(3n, it)], rem);
+    return cons(["D", nth(3n, it)], (al_truthy(full) ? cons(cons(nth(2n, it), "p"), rem) : rem));
   } else if (al_equal(xaListLen(it), 3n)) {
     return cons(null, cons(cons(nth(2n, it), "p"), rem));
   } else if (al_equal(xaListLen(it), 2n)) {
@@ -2677,14 +2677,19 @@ export function xaMpatPslotsFull(p: unknown): unknown {
 }
 
 /**
- * Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
- * sub-pattern; returns `(item . vals)`.
+ * Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+ * mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
  */
 export function xaMpatPfillItem(it: unknown, vals: unknown, full: unknown): unknown {
   if ((xaProperListP(it) === null)) {
     return cons(it, vals);
   } else if (al_equal(xaListLen(it), 4n)) {
-    return cons([nth(0n, it), nth(1n, it), nth(2n, it), head(vals)], tail(vals));
+    if (al_truthy(full)) {
+      const r = xaMpatPfillEval(nth(2n, it), tail(vals), null, full);
+      return cons([nth(0n, it), nth(1n, it), head(r), head(vals)], tail(r));
+    } else {
+      return cons([nth(0n, it), nth(1n, it), nth(2n, it), head(vals)], tail(vals));
+    }
   } else if (al_equal(xaListLen(it), 3n)) {
     const r = xaMpatPfillEval(nth(2n, it), vals, null, full);
     return cons([nth(0n, it), nth(1n, it), head(r)], tail(r));
