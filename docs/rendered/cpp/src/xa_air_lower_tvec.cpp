@@ -2015,14 +2015,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
 [[nodiscard]] AlVal xa_air_wproof_rel_eq_p(auto d1, auto d2) {
-  const auto a = xa_air_lin_sub(d1, d2, int64_t{0});
-  const auto b = xa_air_lin_sub(
-    d1,
-    xa_air_lin_sub(al_cons(int64_t{0}, nullptr), d2, int64_t{0}),
-    int64_t{0}
-  );
-  return ((al_is_pair(a) && (al_head(a) == int64_t{0}) && al_is_null(al_tail(a))) ||
-    (al_is_pair(b) && (al_head(b) == int64_t{0}) && al_is_null(al_tail(b))));
+  if (al_is_null(d1) || al_is_null(d2)) {
+    return nullptr;
+  } else {
+    const auto a = xa_air_lin_sub(d1, d2, int64_t{0});
+    const auto b = xa_air_lin_sub(
+      d1,
+      xa_air_lin_sub(al_cons(int64_t{0}, nullptr), d2, int64_t{0}),
+      int64_t{0}
+    );
+    return ((al_is_pair(a) && (al_head(a) == int64_t{0}) && al_is_null(al_tail(a))) ||
+      (al_is_pair(b) && (al_head(b) == int64_t{0}) && al_is_null(al_tail(b))));
+  }
 }
 
 /// Member test of relation `d` in `ds` (as the same equation).

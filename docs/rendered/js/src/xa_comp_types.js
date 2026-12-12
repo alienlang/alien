@@ -1925,6 +1925,8 @@ function xaTypBuiltinArgType(hn, argc, idx) {
       {
         if ((al_equal(argc, 1n) && al_equal(hn, "ffi-ext-bytes-wrap"))) {
           return 1n;
+        } else if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr")))) {
+          return "int";
         } else if (((al_equal(hn, "fx-") && (al_equal(argc, 1n) || al_equal(argc, 2n))) ||
           (al_equal(argc, 2n) &&
             al_truthy(xaStrIn(

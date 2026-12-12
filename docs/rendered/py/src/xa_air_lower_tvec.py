@@ -942,12 +942,15 @@ def xa_air_wproof_solve_rels(rels, roots, pos, acc):
 
 # True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
 def xa_air_wproof_rel_eq_p(d1, d2):
-    a = xa_air_lin_sub(d1, d2, 0)
-    b = xa_air_lin_sub(d1, xa_air_lin_sub(cons(0, None), d2, 0), 0)
-    return (
-        (pairp(a) and (al_bool(al_num_eq(head(a), 0)) and al_bool((tail(a) is None)))) or
-        (pairp(b) and (al_bool(al_num_eq(head(b), 0)) and al_bool((tail(b) is None))))
-    )
+    if ((d1 is None) or (d2 is None)):
+        return None
+    else:
+        a = xa_air_lin_sub(d1, d2, 0)
+        b = xa_air_lin_sub(d1, xa_air_lin_sub(cons(0, None), d2, 0), 0)
+        return (
+            (pairp(a) and (al_bool(al_num_eq(head(a), 0)) and al_bool((tail(a) is None)))) or
+            (pairp(b) and (al_bool(al_num_eq(head(b), 0)) and al_bool((tail(b) is None))))
+        )
 
 # Member test of relation `d` in `ds` (as the same equation).
 def xa_air_wproof_rel_mem_p(d, ds):

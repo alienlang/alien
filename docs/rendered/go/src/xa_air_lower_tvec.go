@@ -1366,10 +1366,14 @@ func xaAirWproofSolveRels(rels any, roots any, pos any, acc any) any {
 
 // True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
 func xaAirWproofRelEqP(d1 any, d2 any) any {
-	a := xaAirLinSub(d1, d2, 0)
-	b := xaAirLinSub(d1, xaAirLinSub(alCons(0, nil), d2, 0), 0)
-	return ((pairp(a) && (alHead(a) == 0) && (alTail(a) == nil)) ||
-		(pairp(b) && (alHead(b) == 0) && (alTail(b) == nil)))
+	if ((d1 == nil) || (d2 == nil)) {
+		return nil
+	} else {
+		a := xaAirLinSub(d1, d2, 0)
+		b := xaAirLinSub(d1, xaAirLinSub(alCons(0, nil), d2, 0), 0)
+		return ((pairp(a) && (alHead(a) == 0) && (alTail(a) == nil)) ||
+			(pairp(b) && (alHead(b) == 0) && (alTail(b) == nil)))
+	}
 }
 
 // Member test of relation `d` in `ds` (as the same equation).
