@@ -952,7 +952,7 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 
 - **Strict W^X**: JIT code pages are never simultaneously writable and executable.
 - **Hard fuel metering (`max-steps`)**:
-  - Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt**, **SHA-256**, and **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** (**4 fuel units per key** upfront for HAMT traversal plus the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1547)).
+  - Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt**, **SHA-256**, and **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** (**4 fuel units per key** upfront for HAMT traversal plus the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1552)).
   - Every O(n) runtime walk is metered proportionally: map-key hashing (strings, slices, BigInts, maps, shared vector DAGs), structural `equal` on maps/packed vectors, and BigInt comparisons.
 - **Cumulative memory limit (`max-bytes`)**: Bounds cumulative allocations across **nursery + oldgen + `with-arena`** (CLI defaults: `4,194,304` bytes for `--sandbox`/`--safe-jit`, `1,048,576` bytes for `--eval-fast`). Permanent symbols are charged string size plus their 32-byte table node.
 - **Isolated sandbox stack**: Runs on a dedicated **16 MiB `mmap`** stack.

@@ -1273,7 +1273,8 @@
           (store i64 (i64->ptr act) 16 0)
           (call-void "rt_acr_runq_push_locked" w act)
           (if (or (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
-                  (> (load i64 (i64->ptr (+ tc 128064)) 0) (load i64 (i64->ptr (+ tc 128072)) 0)))
+                  (> (load i64 (i64->ptr (+ tc 128064)) 0) (load i64 (i64->ptr (+ tc 128072)) 0))
+                  (!= (load-acq i64 (i64->ptr (+ tc 130304)) 0) 0))
             (set! wake_p 1))
           (if (!= wake_p 0)
             (progn
