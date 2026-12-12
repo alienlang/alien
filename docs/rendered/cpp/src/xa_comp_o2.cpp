@@ -4926,7 +4926,8 @@ inline std::string al_string_downcase(std::string s) {
         const auto cls = al_if(al_is_pair(al_tail(x)), [&]() { return al_tail(al_tail(x)); }, [&]() { return nullptr; });
         return xa_o2_cse_scope_has_ffi_p(al_cons(scr, xa_o2_cse_case_exprs(cls, rem)), funs, ctxinfo);
       } else if (al_equal(hn, "lambda") || al_equal(hn, "fn")) {
-        return xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo);
+        const auto body = al_if(al_is_pair(al_tail(x)), [&]() { return al_tail(al_tail(x)); }, [&]() { return nullptr; });
+        return xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(body, rem), funs, ctxinfo);
       } else if (al_equal(hn, "set!")) {
         const auto val = al_if((al_is_pair(al_tail(x)) && al_is_pair(al_tail(al_tail(x)))), [&]() { return al_nth(int64_t{2}, x); }, [&]() { return nullptr; });
         return xa_o2_cse_scope_has_ffi_p(al_cons(val, rem), funs, ctxinfo);

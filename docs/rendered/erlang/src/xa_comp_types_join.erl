@@ -3333,8 +3333,10 @@ xa_gtyp_eval_vecref(Hn, ArgsOrig, ArgVals, Env, State, Dyn) ->
                             false ->
                                 Jr = xa_gtyp_join_list(Ts, Dyn1_1, al_at(State, 10)),
                                 case ((al_car(Jr) =:= "__het__") andalso
-                                    (al_truthy(xa_gtyp_type_has_eff_p(Ts)) orelse
-                                        al_truthy(xa_gtyp_any_neg_p(Ts, al_car(al_cdr(Jr)))))) of
+                                    (al_truthy(al_at(State, 10)) orelse
+                                        al_truthy(xa_gtyp_type_has_eff_p(Ts)) orelse
+                                        al_truthy(xa_gtyp_any_neg_p(Ts, al_car(al_cdr(Jr)))) orelse
+                                        al_truthy(xa_gtyp_any_typed_pid_p(Ts, al_car(al_cdr(Jr)))))) of
                                     true -> al_cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(Ts, al_car(al_cdr(Jr)), nil)), al_cdr(Jr));
                                     false ->
                                         al_cons(case (al_car(Jr) =:= "__het__") of
@@ -3383,11 +3385,7 @@ end, al_cdr(Jr))
                                                             true -> al_cons(xa_gtyp_resolve_eval(al_nth(Ridx_1, Lits), al_car(Dyn1_4), nil), Dyn1_4);
                                                             false -> al_cons(nil, Dyn1_4)
                                                         end;
-                                                    false ->
-                                                        al_cons(case (is_list(Lits) andalso Lits =/= []) of
-                                                    true -> xa_gtyp_mk_ja(xa_gtyp_resolve_list(Lits, al_car(Dyn1_4), nil));
-                                                    false -> nil
-                                                end, Dyn1_4)
+                                                    false -> xa_gtyp_vecref_het_dyn(Lits, State, Dyn1_4)
                                                 end
                                             );
                                         false -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to " ++ (Hn ++ (" expected vec, got " ++ xa_gtyp_fmt_eval(T0, al_car(Dyn), nil)))))))
@@ -3487,7 +3485,7 @@ end ++ xa_gtyp_fmt_eval(T0, al_car(Dyn), nil)))))));
                                                                         false -> case (is_number(Idx) andalso (Idx >= 1)) of
                                                                             true -> xa_gtyp_eval_vecref_slot(Hn, Arg0, Idx, T0, ArgVals, Env, St0, State, Dyn);
                                                                             false -> Dyn1_11 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
-                                                                            xa_gtyp_vecref_neg_chk(Hn, T0, Idx, State, xa_gtyp_eval_vecref_prim(T0, Dyn1_11))
+                                                                            xa_gtyp_vecref_nom_dyn(Hn, T0, Idx, State, Dyn1_11)
                                                                         end
                                                                     end
                                                                 end
@@ -3894,7 +3892,7 @@ xa_gtyp_eval_vecset(Hn, ArgsOrig, ArgVals, State, Dyn) ->
     al_car(al_cdr(Fr)),
     nil
 ), al_cdr(Fr));
-                                    false -> al_cons(xa_gtyp_vecset_widen(T0, Tval, ["g", "vec", [nil]], al_car(Dyn1_1)), Dyn1_1)
+                                    false -> xa_gtyp_vecset_tuple_dyn(T0, Ts, Tval, State, Dyn1_1)
                                 end
                         end;
                         false -> case ((is_list(T0) andalso T0 =/= []) andalso

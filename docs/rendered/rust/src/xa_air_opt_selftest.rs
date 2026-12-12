@@ -2301,14 +2301,14 @@ pub fn xa_air_opt_st_loop_rp8c3_checks() -> Val {
         xa_air_opt_st_check((if al_truthy(&(m0)) { head(xa_air_verify_mod_opts(m0, true)) } else { None }), "loop-rp8c3-fixture-verify"),
         xa_air_opt_st_check((if al_truthy(&(m)) { head(xa_air_verify_mod_opts(m, true)) } else { None }), "loop-rp8c3-out-verify"),
         xa_air_opt_st_check((if al_truthy(&(fp)) { al_eq(fp, xa_air_opt_st_find_fn(m0, "lp_gcb_ptr")) } else { None }), "loop-valbits-ptr-not-materialized"),
-        xa_air_opt_st_check((if al_truthy(&(ff)) { (!((xa_air_opt_st_blk_named_like(ff, "_lf")).is_none())) } else { None }), "loop-valbits-fix-versioned"),
+        xa_air_opt_st_check((if al_truthy(&(ff)) { (!(xa_air_opt_st_blk_named_like(ff, "_lf")).is_none()) } else { None }), "loop-valbits-fix-versioned"),
         xa_air_opt_st_check(if al_truthy(&(m0)) {
             xa_air_opt_st_lp_lenof_disp_p(xa_air_opt_st_find_fn(m0, "lp_lenof"))
         } else {
             None
         }, "loop-disp-lenof-renamed"),
         xa_air_opt_st_check(if al_truthy(&(fl)) {
-            if (!((xa_air_opt_st_blk_named_like(fl, "_lf")).is_none())) {
+            if (!(xa_air_opt_st_blk_named_like(fl, "_lf")).is_none()) {
                 xa_air_opt_st_param_lenof_ok_p(fl)
             } else {
                 None
@@ -3252,12 +3252,33 @@ pub fn xa_air_opt_r496_selftest() -> Val {
     } else {
         None
     };
+    let s_rg = concat("(air-module c3_sl_retguard\n", "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n", "    (block e ((x val) (n i64)) (jump (h x n)))\n", "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n", "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n", "    (block d () (ret px)))\n", "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n", "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n");
+    let p_rg = xa_air_parse_str(s_rg);
+    let fns_rg = if al_truthy(&(xa_air_err_p(p_rg))) {
+        None
+    } else {
+        xa_air_opt_l_inline_straight_mod(xa_air_mod_funcs(tail(p_rg)))
+    };
+    let fc_rg = (if fns_rg.is_none() { None } else { xa_air_opt_st_find_fn_loop(fns_rg, "caller") });
+    let vr_rg = if fns_rg.is_none() {
+        None
+    } else {
+        xa_air_verify_mod(xa_air_mk_mod("c3_sl_retguard", None, fns_rg, None))
+    };
+    let rg_ok = (
+        (!fc_rg.is_none()) &&
+        (
+            (!vr_rg.is_none()) &&
+            ((!head(vr_rg).is_none()) && (xa_air_opt_st_count_callee(fc_rg, "lp_any") == 1))
+        )
+    );
     append(
         xa_air_opt_licm_st_fails(
             vec![
                 xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
                 xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst"),
-                xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard")
+                xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard"),
+                xa_air_opt_licm_st_check(rg_ok, "c3-sl-loop-retguard-fix-kept")
             ],
             None
         ),

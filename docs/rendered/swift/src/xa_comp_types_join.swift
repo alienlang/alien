@@ -46,7 +46,7 @@ func xaGtypJoinEval(_ t1: Any?, _ t2: Any?, _ kstk: Any?, _ dyn: Any?, _ n: Any?
         return xaGtypJoinEval(
             nth(1, d1),
             nth(1, d2),
-            ([4, ((xaNthSafe(2, d1)) != nil && (xaNthSafe(2, d2)) != nil)], kstk),
+            ([4, (xaNthSafe(2, d1) != nil && xaNthSafe(2, d2) != nil)], kstk),
             dyn,
             n1,
             strictP
@@ -84,7 +84,7 @@ func xaGtypJoinEval(_ t1: Any?, _ t2: Any?, _ kstk: Any?, _ dyn: Any?, _ n: Any?
         } else {
             fatalError("Type error: branches disagree on the invariant effect argument " + xaGtypFmtEff(d1) + " vs " + xaGtypFmtEff(d2))
         }
-    } else if (strictP != nil && (xaGtypPidGradualPairP(d1, d2)) != nil) {
+    } else if (strictP != nil && xaGtypPidGradualPairP(d1, d2) != nil) {
         return xaGtypJoinCont(xaGtypPidStrictJoin(d1, d2), kstk, dyn, n1, strictP)
     } else if (xaGtypOrP(d1) != nil || xaGtypOrP(d2) != nil || (xaSymJoinGen(d1, d2)) != nil) {
         return xaGtypJoinCont(xaSymJoinOr(d1, d2), kstk, dyn, n1, strictP)
@@ -107,14 +107,14 @@ func xaGtypJoinEval(_ t1: Any?, _ t2: Any?, _ kstk: Any?, _ dyn: Any?, _ n: Any?
             strictP
         )
     } else if (xaGtypSubstStrictP(subst) == nil &&
-        ((xaGtypVecTpP(d1) != nil && (xaGtypVecAnyP(d2, subst)) != nil) ||
-            (xaGtypVecTpP(d2) != nil && (xaGtypVecAnyP(d1, subst)) != nil))) {
+        ((xaGtypVecTpP(d1) != nil && xaGtypVecAnyP(d2, subst) != nil) ||
+            (xaGtypVecTpP(d2) != nil && xaGtypVecAnyP(d1, subst) != nil))) {
         return xaGtypJoinCont(xaGtypJoinKeepNeg("vec", d1, d2, subst), kstk, dyn, n1, strictP)
     } else if (xaGtypTpScalarRefP(xaGtypTpRefKind(d1)) != nil && xaGtypTpRefKind(d1) == d2) {
         return xaGtypJoinCont(d2, kstk, dyn, n1, strictP)
     } else if (xaGtypTpScalarRefP(xaGtypTpRefKind(d2)) != nil && xaGtypTpRefKind(d2) == d1) {
         return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
-    } else if (xaGtypPidSplitP(d1, d2, subst)) != nil {
+    } else if xaGtypPidSplitP(d1, d2, subst) != nil {
         return xaGtypJoinCont(xaGtypMkOrIn([d1, d2], subst), kstk, dyn, n1, strictP)
     } else if (pairp(d1) &&
         pairp(d2) &&
@@ -188,10 +188,10 @@ func xaGtypJoinEval(_ t1: Any?, _ t2: Any?, _ kstk: Any?, _ dyn: Any?, _ n: Any?
     } else if (stringp(d2) &&
         pairp(d1) &&
         (d1.0 == "g" || d1.0 == "m") &&
-        (xaGtypGradualCompatP(d1, d2)) != nil) {
+        xaGtypGradualCompatP(d1, d2) != nil) {
         return xaGtypJoinCont(
             ({
-                if (xaGtypEffEraseBadP(d1, subst)) != nil {
+                if xaGtypEffEraseBadP(d1, subst) != nil {
                     return xaGtypMkOrIn([d1, xaGtypNormBase(d2)], subst)
                 } else if (strictP != nil &&
                     xaGtypInvMode(nth(1, d1)) == "strict" &&
@@ -209,10 +209,10 @@ func xaGtypJoinEval(_ t1: Any?, _ t2: Any?, _ kstk: Any?, _ dyn: Any?, _ n: Any?
     } else if (stringp(d1) &&
         pairp(d2) &&
         (d2.0 == "g" || d2.0 == "m") &&
-        (xaGtypGradualCompatP(d2, d1)) != nil) {
+        xaGtypGradualCompatP(d2, d1) != nil) {
         return xaGtypJoinCont(
             ({
-                if (xaGtypEffEraseBadP(d2, subst)) != nil {
+                if xaGtypEffEraseBadP(d2, subst) != nil {
                     return xaGtypMkOrIn([xaGtypNormBase(d1), d2], subst)
                 } else if (strictP != nil &&
                     xaGtypInvMode(nth(1, d2)) == "strict" &&
@@ -227,21 +227,21 @@ func xaGtypJoinEval(_ t1: Any?, _ t2: Any?, _ kstk: Any?, _ dyn: Any?, _ n: Any?
             n1,
             strictP
         )
-    } else if (stringp(d2) && pairp(d1) && d1.0 == "h" && (xaGtypHetCompatStrP(d1, d2)) != nil) {
+    } else if (stringp(d2) && pairp(d1) && d1.0 == "h" && xaGtypHetCompatStrP(d1, d2) != nil) {
         return xaGtypJoinCont(xaGtypJoinHetKeep(d1, xaGtypNormBase(d2), subst), kstk, dyn, n1, strictP)
-    } else if (stringp(d1) && pairp(d2) && d2.0 == "h" && (xaGtypHetCompatStrP(d2, d1)) != nil) {
+    } else if (stringp(d1) && pairp(d2) && d2.0 == "h" && xaGtypHetCompatStrP(d2, d1) != nil) {
         return xaGtypJoinCont(xaGtypJoinHetKeep(d2, xaGtypNormBase(d1), subst), kstk, dyn, n1, strictP)
     } else if (pairp(d1) &&
         pairp(d2) &&
         d1.0 == "h" &&
         (d2.0 == "g" || d2.0 == "m") &&
-        (xaGtypHetCompatGP(d1, d2, dyn.0)) != nil) {
+        xaGtypHetCompatGP(d1, d2, dyn.0) != nil) {
         return xaGtypJoinCont(xaGtypJoinHetKeep(d1, d2, subst), kstk, dyn, n1, strictP)
     } else if (pairp(d1) &&
         pairp(d2) &&
         d2.0 == "h" &&
         (d1.0 == "g" || d1.0 == "m") &&
-        (xaGtypHetCompatGP(d2, d1, dyn.0)) != nil) {
+        xaGtypHetCompatGP(d2, d1, dyn.0) != nil) {
         return xaGtypJoinCont(xaGtypJoinHetKeep(d2, d1, subst), kstk, dyn, n1, strictP)
     } else if (pairp(d1) &&
         pairp(d2) &&
@@ -299,7 +299,7 @@ private func xaGtypJoinTpTp(_ d1: Any?, _ d2: Any?, _ subst: Any?) -> Any? {
 /// Fallback join arm: try to unify each side into the other and keep the winner's bottom slots filled, or a closed
 /// union under `--strict-types` when a typed pid or rigid type parameter would otherwise erase to `any`.
 private func xaGtypJoinEvalFallback(_ d1: Any?, _ d2: Any?, _ subst: Any?, _ dyn: Any?, _ strictP: Any?) -> Any? {
-    if (xaGtypJaWashP(d1, d2, subst)) != nil {
+    if xaGtypJaWashP(d1, d2, subst) != nil {
         return (nil, dyn)
     } else {
         let ur = xaGtypUnifyOne(d1, d2, dyn)
@@ -312,12 +312,12 @@ private func xaGtypJoinEvalFallback(_ d1: Any?, _ d2: Any?, _ subst: Any?, _ dyn
             } else {
                 return (({
                     if ((strictP != nil &&
-                            ((xaGtypTypeHasTypedPidP(d1, subst)) != nil || (xaGtypTypeHasTypedPidP(d2, subst)) != nil)) ||
+                            (xaGtypTypeHasTypedPidP(d1, subst) != nil || xaGtypTypeHasTypedPidP(d2, subst) != nil)) ||
                         (xaGtypSubstStrictP(subst) != nil &&
                             (xaGtypTpClosedJoinP(d1) != nil ||
                                 xaGtypTpClosedJoinP(d2) != nil ||
-                                ((xaGtypTypeHasTpP(d1, subst)) != nil && (xaGtypTypeHasBarePidP(d2, subst)) != nil) ||
-                                ((xaGtypTypeHasTpP(d2, subst)) != nil && (xaGtypTypeHasBarePidP(d1, subst)) != nil)))) {
+                                (xaGtypTypeHasTpP(d1, subst) != nil && xaGtypTypeHasBarePidP(d2, subst) != nil) ||
+                                (xaGtypTypeHasTpP(d2, subst) != nil && xaGtypTypeHasBarePidP(d1, subst) != nil)))) {
                         return xaGtypMkOrIn([xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)], subst)
                     } else {
                         return nil
@@ -332,7 +332,7 @@ private func xaGtypJoinEvalFallback(_ d1: Any?, _ d2: Any?, _ subst: Any?, _ dyn
 /// effect obligation that `r` no longer does: a list joins as an element-less list owing both sides' obligations, any
 /// other container as the closed union of both sides, so the obligation survives the join.
 func xaGtypJoinHetKeep(_ h: Any?, _ r: Any?, _ subst: Any?) -> Any? {
-    if ((xaGtypEffClaimNegP(h, subst)) == nil || (xaGtypEffClaimNegP(r, subst)) != nil) {
+    if ((xaGtypEffClaimNegP(h, subst)) == nil || xaGtypEffClaimNegP(r, subst) != nil) {
         return r
     } else if nth(1, h) == "list" {
         return xaGtypMkH("list", nil, xaGtypHetOwnObl(h, subst))
@@ -424,7 +424,7 @@ func xaGtypJoin2Strict(_ t1: Any?, _ t2: Any?, _ dyn: Any?, _ strictP: Any?) -> 
 /// name skips the metadata updates, but a shadowing rebind always advances the version so stale aliases stay dead.
 func xaGtypEnvRebind(_ vn: Any?, _ tp: Any?, _ alias: Any?, _ env: Any?) -> Any? {
     let tm0 = env.0
-    let shd = (tm0 != nil && (xaSbHasP(vn, tm0)) != nil)
+    let shd = (tm0 != nil && xaSbHasP(vn, tm0) != nil)
     let tm = xaAvlPut(vn, tp, tm0)
     let vt0 = env.1
     let vempty = (vt0 == nil || Int64(vt0.count) == 0)
@@ -443,12 +443,12 @@ func xaGtypEnvRebind(_ vn: Any?, _ tp: Any?, _ alias: Any?, _ env: Any?) -> Any?
     } else {
         let vkey = " ?ver:" + vn
         let ver = xaSbGetVal(vkey, vt0)
-        let nver = ((ver != nil || (xaSbHasP(vkey, vt0)) != nil) ? ver + 1 : 1)
-        let vt1 = ((xaSbHasP(vn, vt0)) != nil ? vt0.merging([vn: Optional<Any>.none as Any]) { _, new in new } : vt0)
+        let nver = ((ver != nil || xaSbHasP(vkey, vt0) != nil) ? ver + 1 : 1)
+        let vt1 = (xaSbHasP(vn, vt0) != nil ? vt0.merging([vn: Optional<Any>.none as Any]) { _, new in new } : vt0)
         let akey = " ?al:" + vn
-        let vt2 = ((alias != nil || (xaSbHasP(akey, vt1)) != nil) ? vt1.merging([akey: alias]) { _, new in new } : vt1)
+        let vt2 = ((alias != nil || xaSbHasP(akey, vt1) != nil) ? vt1.merging([akey: alias]) { _, new in new } : vt1)
         let lkey = " ?le:" + vn
-        let vt3 = ((xaSbHasP(lkey, vt2)) != nil ? vt2.merging([lkey: Optional<Any>.none as Any]) { _, new in new } : vt2)
+        let vt3 = (xaSbHasP(lkey, vt2) != nil ? vt2.merging([lkey: Optional<Any>.none as Any]) { _, new in new } : vt2)
         return (tm, vt3.merging([vkey: nver]) { _, new in new })
     }
 }
@@ -463,7 +463,7 @@ func xaGtypEnvPutAlias(_ vn: Any?, _ tp: Any?, _ rhs: Any?, _ evalenv: Any?, _ m
     let alias = ({
         if (symbolp(rhs) && rhs != nil && (xaSbHasP(vn, mset)) == nil) {
             let rnm = String(rhs)
-            if (!(rnm == vn) && (xaSbHasP(rnm, mset)) == nil && (xaSbHasP(rnm, evalenv.0)) != nil) {
+            if (!(rnm == vn) && (xaSbHasP(rnm, mset)) == nil && xaSbHasP(rnm, evalenv.0) != nil) {
                 let vt = evalenv.1
                 if (vt == nil || Int64(vt.count) == 0) {
                     return (rnm, 0)
@@ -539,7 +539,7 @@ func xaGtypAdtOfTagP(_ m: Any?, _ dstr: Any?) -> Any? {
 /// opaque to the test's flat-vector reads (rejected on it), so they (or a member of unknown kind) block narrowing.
 func xaGtypAdtTagOtherSafeP(_ m: Any?) -> Any? {
     let k = xaGtypMemberKind(m)
-    return (k != nil && !((xaStrIn(k, "vec", "tuple", "pvec")) != nil))
+    return (k != nil && !(xaStrIn(k, "vec", "tuple", "pvec") != nil))
 }
 
 /// Scans a closed union's members for the single instance of ADT `dstr`, returning it when every other member
@@ -552,9 +552,9 @@ func xaGtypAdtTagMemberLoop(_ ms: Any?, _ dstr: Any?, _ subst: Any?, _ hit: Any?
         let m = xaGtypDeref(ms.0, subst)
         let nt = xaMtyNtMemberP(m, st0)
         let rm = (nt != nil ? xaMtyNtRtMember(m, st0) : m)
-        if (nt != nil && (xaGtypAdtOfTagP(rm, dstr)) != nil) {
+        if (nt != nil && xaGtypAdtOfTagP(rm, dstr) != nil) {
             return nil
-        } else if (xaGtypAdtOfTagP(m, dstr)) != nil {
+        } else if xaGtypAdtOfTagP(m, dstr) != nil {
             if hit == nil {
                 return xaGtypAdtTagMemberLoop(ms.1, dstr, subst, m, st0)
             } else {
@@ -579,7 +579,7 @@ func xaGtypAdtTagMember(_ vt: Any?, _ tagk: Any?, _ st0: Any?, _ subst: Any?) ->
         return nil
     } else if xaGtypOrP(inner) != nil {
         return xaGtypAdtTagMemberLoop(nth(1, inner), dstr, subst, nil, st0)
-    } else if (isopt != nil && (xaGtypAdtOfTagP(inner, dstr)) != nil) {
+    } else if (isopt != nil && xaGtypAdtOfTagP(inner, dstr) != nil) {
         return inner
     } else {
         return nil
@@ -652,13 +652,13 @@ func xaGtypTagEqPair(_ condexpr: Any?, _ env: Any?, _ state: Any?) -> Any? {
     if (pairp(condexpr) && symbolp(condexpr.0) && xaListLen(condexpr.1) == 2) {
         let rhn = String(condexpr.0)
         let hn = xaBiName(rhn)
-        if ((hn == "eq" || hn == "fx=" || hn == "=") && (xaGtypUnshadowedBiP(rhn, env, state)) != nil) {
+        if ((hn == "eq" || hn == "fx=" || hn == "=") && xaGtypUnshadowedBiP(rhn, env, state) != nil) {
             let a = nth(1, condexpr)
             let b = nth(2, condexpr)
             if (pairp(a) &&
                 symbolp(a.0) &&
                 xaBiName(String(a.0)) == "vec-ref" &&
-                (xaGtypUnshadowedBiP(String(a.0), env, state)) != nil &&
+                xaGtypUnshadowedBiP(String(a.0), env, state) != nil &&
                 xaListLen(a.1) == 2 &&
                 symbolp(nth(1, a)) &&
                 nth(2, a) == 0 &&
@@ -667,7 +667,7 @@ func xaGtypTagEqPair(_ condexpr: Any?, _ env: Any?, _ state: Any?) -> Any? {
             } else if (pairp(b) &&
                 symbolp(b.0) &&
                 xaBiName(String(b.0)) == "vec-ref" &&
-                (xaGtypUnshadowedBiP(String(b.0), env, state)) != nil &&
+                xaGtypUnshadowedBiP(String(b.0), env, state) != nil &&
                 xaListLen(b.1) == 2 &&
                 symbolp(nth(1, b)) &&
                 nth(2, b) == 0 &&
@@ -719,7 +719,7 @@ func xaGtypMemberKind(_ m: Any?) -> Any? {
         return "map"
     } else if (m.0 == "g" || m.0 == "m" || m.0 == "h") {
         let c = nth(1, m)
-        if (xaStrIn(c, "list", "vec", "pvec", "map", "pair", "future", "pid", "tuple")) != nil {
+        if xaStrIn(c, "list", "vec", "pvec", "map", "pair", "future", "pid", "tuple") != nil {
             return c
         } else {
             return "struct"
@@ -733,7 +733,7 @@ func xaGtypMemberKind(_ m: Any?) -> Any? {
 /// its erased base (resolved through `st0`, a record base a `map` and a tuple a `tuple` by `xa-mty-nt-base-str`; `nil`
 /// when the base is not known), since every test of the base passes the newtype's values as it passes the base's own.
 func xaGtypMemberKindSt(_ m: Any?, _ st0: Any?) -> Any? {
-    if (xaMtyNtMemberP(m, st0)) != nil {
+    if xaMtyNtMemberP(m, st0) != nil {
         let s = xaMtyNtBaseStr(xaMtyNtRtMember(m, st0))
         if s == nil {
             return nil
@@ -784,7 +784,7 @@ func xaGtypPredKindMustP(_ bn: Any?, _ k: Any?) -> Any? {
         return xaStrIn(k, "vec", "tuple", "struct")
     } else if bn == "__xa_plain_vec_p" {
         return xaStrIn(k, "vec", "tuple")
-    } else if (xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) != nil {
+    } else if xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp") != nil {
         return k == sub(bn, 0, Int64(bn.count) - 1)
     } else {
         return nil
@@ -823,7 +823,7 @@ func xaGtypOrFilterMay(_ bn: Any?, _ ms: Any?, _ st0: Any?, _ acc: Any?) -> Any?
             bn,
             ms.1,
             st0,
-            ((xaGtypPredKindMayP(bn, xaGtypMemberKindSt(ms.0, st0))) != nil ? (xaGtypOrRefineMem(bn, ms.0, true), acc) : acc)
+            (xaGtypPredKindMayP(bn, xaGtypMemberKindSt(ms.0, st0)) != nil ? (xaGtypOrRefineMem(bn, ms.0, true), acc) : acc)
         )
     }
 }
@@ -838,7 +838,7 @@ func xaGtypOrFilterKeep(_ bn: Any?, _ ms: Any?, _ st0: Any?, _ acc: Any?) -> Any
             bn,
             ms.1,
             st0,
-            ((xaGtypPredKindMustP(bn, xaGtypMemberKindSt(ms.0, st0))) != nil ? acc : (xaGtypOrRefineMem(bn, ms.0, nil), acc))
+            (xaGtypPredKindMustP(bn, xaGtypMemberKindSt(ms.0, st0)) != nil ? acc : (xaGtypOrRefineMem(bn, ms.0, nil), acc))
         )
     }
 }
@@ -879,7 +879,7 @@ func xaGtypSpMemberMustP(_ base: Any?, _ m: Any?) -> Any? {
 /// carry the same length and tag slot and must survive the true-branch partition.
 func xaGtypSpMemberMayP(_ base: Any?, _ m: Any?, _ boxed: Any?, _ st0: Any?) -> Any? {
     let k = xaGtypMemberKindSt(m, st0)
-    return ((xaGtypSpMemberMustP(base, xaMtyNtRtMember(m, st0))) != nil ||
+    return (xaGtypSpMemberMustP(base, xaMtyNtRtMember(m, st0)) != nil ||
         k == nil ||
         (boxed != nil && (k == "vec" || k == "tuple")))
 }
@@ -913,7 +913,7 @@ func xaGtypOrFilterSpMay(_ base: Any?, _ ms: Any?, _ boxed: Any?, _ st0: Any?, _
             ({
                 if (boxed == nil && ms.0 == "__unk__") {
                     return ("struct:" + base, acc)
-                } else if (xaGtypSpMemberMayP(base, ms.0, boxed, st0)) != nil {
+                } else if xaGtypSpMemberMayP(base, ms.0, boxed, st0) != nil {
                     return (ms.0, acc)
                 } else {
                     return acc
@@ -928,7 +928,7 @@ func xaGtypOrFilterSpKeep(_ base: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
     if ms == nil {
         return reverse(acc)
     } else {
-        return xaGtypOrFilterSpKeep(base, ms.1, ((xaGtypSpMemberMustP(base, ms.0)) != nil ? acc : (ms.0, acc)))
+        return xaGtypOrFilterSpKeep(base, ms.1, (xaGtypSpMemberMustP(base, ms.0) != nil ? acc : (ms.0, acc)))
     }
 }
 
@@ -966,8 +966,8 @@ func xaGtypNarrowStructType(_ base: Any?, _ cur: Any?, _ truth: Any?, _ strict: 
     if xaGtypOrP(inner) != nil {
         return xaGtypNarrowOrSp(base, nth(1, inner), isopt, truth, boxed, st0)
     } else if xaGtypJaP(inner) != nil {
-        if ((xaGtypNomClaimP("struct:" + base, subst)) != nil ||
-            (xaGtypNomNegclaimP("struct:" + base, subst)) != nil) {
+        if (xaGtypNomClaimP("struct:" + base, subst) != nil ||
+            xaGtypNomNegclaimP("struct:" + base, subst) != nil) {
             return nil
         } else {
             return xaGtypNarrowStructType(base, nil, truth, strict, boxed, subst, st0)
@@ -980,7 +980,7 @@ func xaGtypNarrowStructType(_ base: Any?, _ cur: Any?, _ truth: Any?, _ strict: 
             return xaGtypNarrowOrSp(base, ms, isopt, truth, boxed, st0)
         }
     } else if truth != nil {
-        if (xaGtypSpMemberMustP(base, inner)) != nil {
+        if xaGtypSpMemberMustP(base, inner) != nil {
             return (true, inner)
         } else if (pairp(inner) && inner.0 == "tp") {
             let rk = xaGtypTpRefKind(inner)
@@ -991,12 +991,12 @@ func xaGtypNarrowStructType(_ base: Any?, _ cur: Any?, _ truth: Any?, _ strict: 
                 (xaGtypNomClaimP(sstr, subst)) == nil &&
                 (strict == nil ||
                     ((boxed == nil || xaGtypSubstStrictP(subst) == nil) &&
-                        (xaGtypStructTpNarrowOkP(base, st0, subst)) != nil))) {
+                        xaGtypStructTpNarrowOkP(base, st0, subst) != nil))) {
                 return (true, ["tp", nth(1, inner), sstr])
             } else {
                 return nil
             }
-        } else if (xaGtypNomClaimP("struct:" + base, subst)) != nil {
+        } else if xaGtypNomClaimP("struct:" + base, subst) != nil {
             return nil
         } else if (strict == nil ||
             inner == nil ||
@@ -1007,7 +1007,7 @@ func xaGtypNarrowStructType(_ base: Any?, _ cur: Any?, _ truth: Any?, _ strict: 
         } else {
             return nil
         }
-    } else if (isopt != nil && (xaGtypSpMemberMustP(base, inner)) != nil) {
+    } else if (isopt != nil && xaGtypSpMemberMustP(base, inner) != nil) {
         return (true, "nil")
     } else {
         return nil
@@ -1034,10 +1034,10 @@ func xaGtypVnPredMatchP(_ bn: Any?, _ inner: Any?) -> Any? {
 /// the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
 func xaGtypNarrowPredBnP(_ bn: Any?) -> Any? {
     return (bn == "strbufp" ||
-        (xaStrIn(bn, "stringp", "f64p", "numberp", "integerp", "fixnump", "symbolp", "slicep", "pidp")) != nil ||
-        (xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) != nil ||
-        (xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep")) != nil ||
-        (xaStrIn(bn, "vecp", "__xa_plain_vec_p")) != nil)
+        xaStrIn(bn, "stringp", "f64p", "numberp", "integerp", "fixnump", "symbolp", "slicep", "pidp") != nil ||
+        xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp") != nil ||
+        xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep") != nil ||
+        xaStrIn(bn, "vecp", "__xa_plain_vec_p") != nil)
 }
 
 /// Members of the two-sided union `("u" a b)` a fold builds (`map-fold`, `pfold`), nested two-sided and closed unions
@@ -1087,8 +1087,8 @@ func xaGtypNarrowUPred(_ bn: Any?, _ u: Any?, _ isopt: Any?, _ truth: Any?, _ st
 func xaGtypNarrowNtPred(_ bn: Any?, _ inner: Any?, _ isopt: Any?, _ truth: Any?, _ st0: Any?) -> Any? {
     let k = xaGtypMemberKindSt(inner, st0)
     if truth != nil {
-        return (true, ((xaGtypPredKindMayP(bn, k)) != nil ? inner : "__err__"))
-    } else if (isopt != nil && (xaGtypPredKindMustP(bn, k)) != nil) {
+        return (true, (xaGtypPredKindMayP(bn, k) != nil ? inner : "__err__"))
+    } else if (isopt != nil && xaGtypPredKindMustP(bn, k) != nil) {
         return (true, "nil")
     } else {
         return nil
@@ -1112,7 +1112,7 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
         return xaGtypNarrowJaPred(bn, inner, isopt, truth, st0)
     } else if (pairp(inner) && inner.0 == "u") {
         return xaGtypNarrowUPred(bn, inner, isopt, truth, st0)
-    } else if (xaMtyNtMemberP(inner, st0)) != nil {
+    } else if xaMtyNtMemberP(inner, st0) != nil {
         return xaGtypNarrowNtPred(bn, inner, isopt, truth, st0)
     } else if (pairp(inner) && inner.0 == "tp") {
         let rk = (truth != nil ? xaGtypTpPredKind(bn) : nil)
@@ -1132,7 +1132,7 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
                 (bn == "strbufp" && inner == "strbuf") ||
                 (bn == "ext-bytes-p" && inner == "ext-bytes") ||
                 (bn == "pidp" && (inner == "pid" || (pairp(inner) && inner.0 == "g" && nth(1, inner) == "pid"))) ||
-                (xaGtypVnPredMatchP(bn, inner)) != nil ||
+                xaGtypVnPredMatchP(bn, inner) != nil ||
                 (bn == "i64-vecp" && inner == "i64-vec") ||
                 (bn == "f64-vecp" && inner == "f64-vec") ||
                 (bn == "f32-vecp" && inner == "f32-vec") ||
@@ -1155,31 +1155,31 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
                         (pairp(inner) && inner.0 == "h" && nth(1, inner) == "vec") ||
                         (pairp(inner) &&
                             inner.0 == "g" &&
-                            !((xaStrIn(nth(1, inner), "list", "pair", "map", "pvec", "future", "pid")) != nil)))))) {
+                            !(xaStrIn(nth(1, inner), "list", "pair", "map", "pvec", "future", "pid") != nil)))))) {
             return (true, "nil")
         } else {
             return nil
         }
     } else if xaGtypVnP(inner) != nil {
-        if (xaGtypVnPredMatchP(bn, inner)) != nil {
+        if xaGtypVnPredMatchP(bn, inner) != nil {
             return (true, inner)
         } else {
             return (true, "__err__")
         }
     } else if bn == "stringp" {
-        if (xaGtypNarrowScalarOkP(inner, "str")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "str") != nil {
             return (true, "str")
         } else {
             return (true, "__err__")
         }
     } else if bn == "f64p" {
-        if (inner == "num" || (xaGtypNarrowScalarOkP(inner, "f64")) != nil) {
+        if (inner == "num" || xaGtypNarrowScalarOkP(inner, "f64") != nil) {
             return (true, "f64")
         } else {
             return (true, "__err__")
         }
     } else if bn == "numberp" {
-        if (xaStrIn(inner, "i64", "int", "num", "f64")) != nil {
+        if xaStrIn(inner, "i64", "int", "num", "f64") != nil {
             return (true, inner)
         } else {
             return nil
@@ -1189,13 +1189,13 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
             return (true, "i64")
         } else if (inner == "int" || inner == "num") {
             return (true, "int")
-        } else if (xaGtypNarrowScalarOkP(inner, "int")) != nil {
+        } else if xaGtypNarrowScalarOkP(inner, "int") != nil {
             return (true, "int")
         } else {
             return (true, "__err__")
         }
     } else if bn == "fixnump" {
-        if ((xaStrIn(inner, "i64", "int", "num")) != nil || (xaGtypNarrowScalarOkP(inner, "i64")) != nil) {
+        if (xaStrIn(inner, "i64", "int", "num") != nil || xaGtypNarrowScalarOkP(inner, "i64") != nil) {
             return (true, "i64")
         } else {
             return (true, "__err__")
@@ -1203,25 +1203,25 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
     } else if bn == "symbolp" {
         if (inner == "bool" || inner == "nil") {
             return nil
-        } else if (xaGtypNarrowScalarOkP(inner, "sym")) != nil {
+        } else if xaGtypNarrowScalarOkP(inner, "sym") != nil {
             return (true, "sym")
         } else {
             return (true, "__err__")
         }
     } else if bn == "slicep" {
-        if (xaGtypNarrowScalarOkP(inner, "slice")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "slice") != nil {
             return (true, "slice")
         } else {
             return (true, "__err__")
         }
     } else if bn == "strbufp" {
-        if (xaGtypNarrowScalarOkP(inner, "strbuf")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "strbuf") != nil {
             return (true, "strbuf")
         } else {
             return (true, "__err__")
         }
     } else if bn == "ext-bytes-p" {
-        if (xaGtypNarrowScalarOkP(inner, "ext-bytes")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "ext-bytes") != nil {
             return (true, "ext-bytes")
         } else {
             return (true, "__err__")
@@ -1229,37 +1229,37 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
     } else if bn == "pidp" {
         if (pairp(inner) && inner.0 == "g" && nth(1, inner) == "pid") {
             return (true, inner)
-        } else if (xaGtypNarrowScalarOkP(inner, "pid")) != nil {
+        } else if xaGtypNarrowScalarOkP(inner, "pid") != nil {
             return (true, "pid")
         } else {
             return (true, "__err__")
         }
     } else if bn == "i64-vecp" {
-        if (xaGtypNarrowScalarOkP(inner, "i64-vec")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "i64-vec") != nil {
             return (true, "i64-vec")
         } else {
             return (true, "__err__")
         }
     } else if bn == "f64-vecp" {
-        if (xaGtypNarrowScalarOkP(inner, "f64-vec")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "f64-vec") != nil {
             return (true, "f64-vec")
         } else {
             return (true, "__err__")
         }
     } else if bn == "f32-vecp" {
-        if (xaGtypNarrowScalarOkP(inner, "f32-vec")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "f32-vec") != nil {
             return (true, "f32-vec")
         } else {
             return (true, "__err__")
         }
     } else if bn == "i32-vecp" {
-        if (xaGtypNarrowScalarOkP(inner, "i32-vec")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "i32-vec") != nil {
             return (true, "i32-vec")
         } else {
             return (true, "__err__")
         }
     } else if bn == "u8-vecp" {
-        if (xaGtypNarrowScalarOkP(inner, "u8-vec")) != nil {
+        if xaGtypNarrowScalarOkP(inner, "u8-vec") != nil {
             return (true, "u8-vec")
         } else {
             return (true, "__err__")
@@ -1317,7 +1317,7 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
             (pairp(inner) && inner.0 == "h" && nth(1, inner) == "vec") ||
             (pairp(inner) &&
                 inner.0 == "g" &&
-                !((xaStrIn(nth(1, inner), "list", "pair", "map", "future", "pid")) != nil))) {
+                !(xaStrIn(nth(1, inner), "list", "pair", "map", "future", "pid") != nil))) {
             return (true, inner)
         } else if inner0 == nil {
             return nil
@@ -1439,7 +1439,7 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
         let mset = state[4]
         if (symbolp(c) && c != nil) {
             let vnm = String(c)
-            let hit = ((xaSbHasP(vnm, mset)) != nil ? nil : xaAvlGet(vnm, env.0))
+            let hit = (xaSbHasP(vnm, mset) != nil ? nil : xaAvlGet(vnm, env.0))
             if hit == nil {
                 return xaGtypNarrowEnvLoop(rem, env, state, dyn)
             } else {
@@ -1476,19 +1476,19 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
                     return xaGtypNarrowEnvLoop(rem, env, state, dyn)
                 }
             case "not":
-                if ((xaGtypUnshadowedBiP("not", env, state)) != nil && pairp(args) && args.1 == nil) {
+                if (xaGtypUnshadowedBiP("not", env, state) != nil && pairp(args) && args.1 == nil) {
                     return xaGtypNarrowEnvLoop(((args.0, !(truth != nil)), rem), env, state, dyn)
                 } else {
                     return xaGtypNarrowEnvLoop(rem, env, state, dyn)
                 }
             case "null":
-                if ((xaGtypUnshadowedBiP("null", env, state)) != nil &&
+                if (xaGtypUnshadowedBiP("null", env, state) != nil &&
                     pairp(args) &&
                     args.1 == nil &&
                     symbolp(args.0) &&
                     args.0 != nil) {
                     let vnm = String(args.0)
-                    let hit = ((xaSbHasP(vnm, mset)) != nil ? nil : xaAvlGet(vnm, env.0))
+                    let hit = (xaSbHasP(vnm, mset) != nil ? nil : xaAvlGet(vnm, env.0))
                     if hit == nil {
                         return xaGtypNarrowEnvLoop(rem, env, state, dyn)
                     } else {
@@ -1514,16 +1514,16 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
             default:
                 let rhn = String(hd)
                 let bn = xaBiName(rhn)
-                if (bn == "not" && (xaGtypUnshadowedBiP(rhn, env, state)) != nil && pairp(args) && args.1 == nil) {
+                if (bn == "not" && xaGtypUnshadowedBiP(rhn, env, state) != nil && pairp(args) && args.1 == nil) {
                     return xaGtypNarrowEnvLoop(((args.0, !(truth != nil)), rem), env, state, dyn)
                 } else if (bn == "null" &&
-                    (xaGtypUnshadowedBiP(rhn, env, state)) != nil &&
+                    xaGtypUnshadowedBiP(rhn, env, state) != nil &&
                     pairp(args) &&
                     args.1 == nil &&
                     symbolp(args.0) &&
                     args.0 != nil) {
                     let vnm = String(args.0)
-                    let hit = ((xaSbHasP(vnm, mset)) != nil ? nil : xaAvlGet(vnm, env.0))
+                    let hit = (xaSbHasP(vnm, mset) != nil ? nil : xaAvlGet(vnm, env.0))
                     if hit == nil {
                         return xaGtypNarrowEnvLoop(rem, env, state, dyn)
                     } else {
@@ -1545,7 +1545,7 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
                     }
                 } else if (pairp(args) && args.1 == nil && symbolp(args.0) && args.0 != nil) {
                     let vnm = String(args.0)
-                    let hit = ((xaSbHasP(vnm, mset)) != nil ? nil : xaAvlGet(vnm, env.0))
+                    let hit = (xaSbHasP(vnm, mset) != nil ? nil : xaAvlGet(vnm, env.0))
                     if hit == nil {
                         return xaGtypNarrowEnvLoop(rem, env, state, dyn)
                     } else {
@@ -1553,7 +1553,7 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
                         let isStdPvecp = (rhn == "pvecp" &&
                             (xaAvlGet("pvecp", env.0)) == nil &&
                             (state[13] == nil || (xaSbGetVal(" ?user_std:pvecp", state[3])) == nil))
-                        let biRes = (((xaGtypUnshadowedBiP(rhn, env, state)) != nil || isStdPvecp != nil) ? xaGtypNarrowPredNum(bn, cur, truth, state[3]) : nil)
+                        let biRes = ((xaGtypUnshadowedBiP(rhn, env, state) != nil || isStdPvecp != nil) ? xaGtypNarrowPredNum(bn, cur, truth, state[3]) : nil)
                         if biRes != nil {
                             return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, biRes.1, env), state, dyn)
                         } else {
@@ -1566,8 +1566,8 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
                                 let low = stringDowncase(rhn)
                                 let st0 = state[3]
                                 let base = sub(low, 0, rlen - 2)
-                                if (((xaSbHasP("struct:" + base, st0)) != nil || (xaSbHasP("data:" + base, st0)) != nil) &&
-                                    (xaGtypGenPredP(rhn, base, state[1], st0)) != nil) {
+                                if ((xaSbHasP("struct:" + base, st0) != nil || xaSbHasP("data:" + base, st0) != nil) &&
+                                    xaGtypGenPredP(rhn, base, state[1], st0) != nil) {
                                     let sres = xaGtypNarrowStructType(base, cur, truth, true, xaGtypStructBoxedP(base, st0), dyn.0, st0)
                                     if sres == nil {
                                         return xaGtypNarrowEnvLoop(rem, env, state, dyn)
@@ -1583,14 +1583,14 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
                         }
                     }
                 } else if (truth != nil &&
-                    (xaStrIn(bn, "has", "map-has")) != nil &&
-                    (xaGtypUnshadowedBiP(rhn, env, state)) != nil &&
+                    xaStrIn(bn, "has", "map-has") != nil &&
+                    xaGtypUnshadowedBiP(rhn, env, state) != nil &&
                     pairp(args) &&
                     pairp(args.1) &&
                     args.1.1 == nil &&
                     symbolp(args.0) &&
                     args.0 != nil &&
-                    (xaRecKwLitP(nth(1, args))) != nil &&
+                    xaRecKwLitP(nth(1, args)) != nil &&
                     (xaSbHasP(String(args.0), mset)) == nil) {
                     return xaGtypNarrowEnvLoop(
                         rem,
@@ -1598,8 +1598,8 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
                         state,
                         dyn
                     )
-                } else if ((xaStrIn(bn, "eq", "equal")) != nil &&
-                    (xaGtypUnshadowedBiP(rhn, env, state)) != nil &&
+                } else if (xaStrIn(bn, "eq", "equal") != nil &&
+                    xaGtypUnshadowedBiP(rhn, env, state) != nil &&
                     pairp(args) &&
                     pairp(args.1) &&
                     args.1.1 == nil &&
@@ -1607,7 +1607,7 @@ func xaGtypNarrowEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -
                     return xaGtypNarrowEnvLoop(rem, xaSymNarrowEqEnv(args, env, state, dyn, truth), state, dyn)
                 } else if (rhn == "__xa_raw_f64_struct_p" || rhn == "__xa_raw_i64_struct_p") {
                     let spr = xaStructMatchTestPair(c)
-                    if (spr == nil || (xaSbHasP(spr.0, mset)) != nil) {
+                    if (spr == nil || xaSbHasP(spr.0, mset) != nil) {
                         return xaGtypNarrowEnvLoop(rem, env, state, dyn)
                     } else {
                         let vnm = spr.0
@@ -1660,7 +1660,7 @@ func xaGtypCaseArmEnv(_ scrut: Any?, _ cl: Any?, _ env: Any?, _ state: Any?, _ d
         let rhn = ((pairp(s0) && symbolp(s0.0)) ? String(s0.0) : "")
         let shn = xaBiName(rhn)
         if (shn == "vec-ref" &&
-            (xaGtypUnshadowedBiP(rhn, env, state)) != nil &&
+            xaGtypUnshadowedBiP(rhn, env, state) != nil &&
             xaListLen(s0.1) == 2 &&
             symbolp(nth(1, s0)) &&
             nth(2, s0) == 0) {
@@ -1707,7 +1707,7 @@ func xaGtypArgPairsFitLoop(_ args: Any?, _ exps: Any?, _ dyn: Any?, _ i: Any?) -
     } else {
         let ta = args.0
         let tk = exps.0
-        if (xaGtypArgSkipP(ta, tk, dyn)) != nil {
+        if xaGtypArgSkipP(ta, tk, dyn) != nil {
             return xaGtypArgPairsFitLoop(
                 args.1,
                 exps.1,
@@ -1753,13 +1753,13 @@ func xaGtypNthFrontLoop(_ i: Any?, _ xs: Any?, _ acc: Any?) -> Any? {
 /// 18 (`xa-nt-gchk-refined-args`) runs on the original substitution and again on the one the left-to-right fit reaches,
 /// so an `any` argument also meets the refined newtype a later argument binds its parameter's variable to.
 func xaGtypChkArgPairs(_ hn: Any?, _ args: Any?, _ exps: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
-    let r = ((xaNtGchkRefinedArgs(args, exps, state, dyn)) != nil ? xaGtypArgPairsFit(args, exps, dyn, 0) : nil)
+    let r = (xaNtGchkRefinedArgs(args, exps, state, dyn) != nil ? xaGtypArgPairsFit(args, exps, dyn, 0) : nil)
     let _nt = xaNtGchkRefinedArgs(args, exps, state, r.1)
     if r.0 < 0 {
         return xaGtypStrictPidFix(hn, args, exps, state, r.1)
     } else {
         let r2 = ({
-            if (r.0 > 0 && (xaGtypHasInvContainerP(nth(r.0, exps), r.1.0)) != nil) {
+            if (r.0 > 0 && xaGtypHasInvContainerP(nth(r.0, exps), r.1.0) != nil) {
                 let rf = xaGtypArgPairsFit(xaGtypNthFront(r.0, args), xaGtypNthFront(r.0, exps), dyn, 0)
                 if rf.0 < 0 {
                     return rf
@@ -1793,7 +1793,7 @@ func xaGtypChkArgPairsRaiseLoop(_ hn: Any?, _ args: Any?, _ exps: Any?, _ state:
     } else {
         let ta = args.0
         let tk = exps.0
-        if (xaGtypArgSkipP(ta, tk, dyn)) != nil {
+        if xaGtypArgSkipP(ta, tk, dyn) != nil {
             return xaGtypChkArgPairsRaiseLoop(
                 hn,
                 args.1,
@@ -1813,7 +1813,7 @@ func xaGtypChkArgPairsRaiseLoop(_ hn: Any?, _ args: Any?, _ exps: Any?, _ state:
                     pairp(dk) &&
                     dk.0 == "fn" &&
                     xaListLen(nth(1, da)) == xaListLen(nth(1, dk)) &&
-                    !((xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk))) != nil)) {
+                    !(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk)) != nil)) {
                     fatalError("Capability error in " + state[0] + ": function effect " + xaGtypFmtEff(xaGtypFnEff(da)) + " exceeds expected " + xaGtypFmtEff(xaGtypFnEff(dk)))
                 } else {
                     let _nt = xaNtGchkRefined(ta, tk, state, dyn)
@@ -1838,7 +1838,7 @@ func xaGtypLitCtorExprP(_ e: Any?, _ env: Any?, _ state: Any?) -> Any? {
             if (hs == "list" || hs == "vec") {
                 return xaGtypBuiltinHeadP(hs, env, state)
             } else if hs == "quote" {
-                return (pairp(e.1) && pairp(nth(1, e)) && (xaProperListP(nth(1, e))) != nil)
+                return (pairp(e.1) && pairp(nth(1, e)) && xaProperListP(nth(1, e)) != nil)
             } else if hs == "__xa_vec_lit" {
                 return true
             } else {
@@ -1866,7 +1866,7 @@ func xaGtypLitElemsFit(_ es: Any?, _ u: Any?, _ dyn: Any?) -> Any? {
 /// effect obligation fits only an element type that owes one too (never `any`, a bare container or a bare `fn`, which
 /// would erase it); any other element meets `u` as usual (`xa-gtyp-compat-one`).
 func xaGtypLitElemFit(_ te: Any?, _ u: Any?, _ dyn: Any?) -> Any? {
-    if ((xaGtypEffClaimNegP(te, dyn.0)) != nil && (xaGtypEffClaimNegP(u, dyn.0)) == nil) {
+    if (xaGtypEffClaimNegP(te, dyn.0) != nil && (xaGtypEffClaimNegP(u, dyn.0)) == nil) {
         return (nil, dyn)
     } else {
         return xaGtypCompatOne(te, u, dyn)
@@ -1889,7 +1889,7 @@ func xaGtypLitFit(_ e: Any?, _ ta: Any?, _ tk: Any?, _ env: Any?, _ state: Any?,
         (nth(1, da) == "list" ||
             (nth(1, da) == "vec" && (xaGtypHetDistinct(xaGtypHetElems(da), dyn.0, nil, 0)) != nil)) &&
         xaListLen(nth(2, dk)) == 1 &&
-        (xaGtypLitCtorExprP(e, env, state)) != nil) {
+        xaGtypLitCtorExprP(e, env, state) != nil) {
         return xaGtypLitElemsFit(xaGtypHetElems(da), (nth(2, dk)).0, dyn)
     } else {
         return xaGtypLitFitOblList(e, da, dk, env, state, dyn)
@@ -1907,7 +1907,7 @@ func xaGtypLitFitOblList(_ e: Any?, _ da: Any?, _ dk: Any?, _ env: Any?, _ state
         dk.0 == "g" &&
         nth(1, dk) == "list" &&
         xaListLen(nth(2, dk)) == 1 &&
-        (xaGtypLitCtorExprP(e, env, state)) != nil &&
+        xaGtypLitCtorExprP(e, env, state) != nil &&
         xaBiName(stringDowncase(String(e.0))) == "list") {
         return xaGtypLitFitObl(e.1, (nth(2, dk)).0, env, state, dyn)
     } else {
@@ -1945,7 +1945,7 @@ func xaGtypLitArgs(_ exprs: Any?, _ tas: Any?, _ tks: Any?, _ env: Any?, _ state
         if fr.0 != nil {
             let dyn1 = fr.1
             let dyn2 = ({
-                if (state[10] != nil && (xaGtypTypeHasTypedPidP(tas.0, dyn1.0)) != nil) {
+                if (state[10] != nil && xaGtypTypeHasTypedPidP(tas.0, dyn1.0) != nil) {
                     let rb = xaGtypStrictPidRebindLoop([(tas.0, tks.0)], dyn1, 0, nil)
                     if rb.0 != nil {
                         return rb.1
@@ -1956,7 +1956,7 @@ func xaGtypLitArgs(_ exprs: Any?, _ tas: Any?, _ tks: Any?, _ env: Any?, _ state
                     return dyn1
                 }
             }())
-            let keepOrig = (state[10] != nil && (xaGtypStrictPidBareErasureLoop([(tas.0, tks.0)], dyn2, 0)) != nil)
+            let keepOrig = (state[10] != nil && xaGtypStrictPidBareErasureLoop([(tas.0, tks.0)], dyn2, 0) != nil)
             return xaGtypLitArgs(exprs.1, tas.1, tks.1, env, state, dyn2, ((keepOrig != nil ? tas.0 : tks.0), acc))
         } else {
             let pr = xaGtypLamArgProvisional(exprs.0, tas.0, tks.0, dyn)
@@ -2063,7 +2063,7 @@ func xaGtypJoinListLoop(_ xs: Any?, _ acc: Any?, _ hasany: Any?, _ dyn: Any?, _ 
             return xaGtypJoinListLoop(xs.1, d1, (hasany == "ea" ? "ea" : true), dyn, strictP)
         } else if d1 == nil {
             return xaGtypJoinListLoop(xs.1, d2, (hasany == "ea" ? "ea" : true), dyn, strictP)
-        } else if (xaGtypJaWashP(d1, d2, subst)) != nil {
+        } else if xaGtypJaWashP(d1, d2, subst) != nil {
             let jr = xaGtypJoin2Strict(d1, d2, dyn, strictP)
             if (jr.0 == nil || xaGtypJaP(jr.0) != nil) {
                 return ("__het__", jr.1)
@@ -2080,7 +2080,7 @@ func xaGtypJoinListLoop(_ xs: Any?, _ acc: Any?, _ hasany: Any?, _ dyn: Any?, _ 
             return xaGtypJoinListLoop(xs.1, xaGtypMkOptK(d1, true), hasany, dyn, strictP)
         } else if (((pairp(d1) && d1.0 == "uv") || (pairp(d2) && d2.0 == "uv")) && !(d1 == d2)) {
             return xaGtypJoinListLoop(xs.1, d1, (hasany == "ea" ? "ea" : true), dyn, strictP)
-        } else if (strictP != nil && (xaGtypPidGradualPairP(d1, d2)) != nil) {
+        } else if (strictP != nil && xaGtypPidGradualPairP(d1, d2) != nil) {
             return xaGtypJoinListLoop(xs.1, xaGtypPidStrictJoin(d1, d2), hasany, dyn, strictP)
         } else {
             let ur = xaGtypUnifyOne(d1, d2, dyn)
@@ -2093,10 +2093,10 @@ func xaGtypJoinListLoop(_ xs: Any?, _ acc: Any?, _ hasany: Any?, _ dyn: Any?, _ 
                     let mr = xaGtypStrictPidMerge2(d1, d2, d1, ur2.1, strictP)
                     return xaGtypJoinListLoop(xs.1, mr.0, hasany, mr.1, strictP)
                 } else if (strictP != nil &&
-                    (xaGtypTypeHasTypedPidP(d1, subst)) != nil &&
-                    (xaGtypTypeHasTypedPidP(d2, subst)) != nil) {
+                    xaGtypTypeHasTypedPidP(d1, subst) != nil &&
+                    xaGtypTypeHasTypedPidP(d2, subst) != nil) {
                     let jr = xaGtypJoinEval(d1, d2, nil, dyn, 0, true)
-                    if (jr.0 != nil && !(xaGtypJaP(jr.0) != nil) && (xaGtypTypeHasTypedPidP(jr.0, jr.1.0)) != nil) {
+                    if (jr.0 != nil && !(xaGtypJaP(jr.0) != nil) && xaGtypTypeHasTypedPidP(jr.0, jr.1.0) != nil) {
                         return xaGtypJoinListLoop(xs.1, jr.0, hasany, jr.1, strictP)
                     } else if (xaGtypIsListLikeP(d1) != nil && xaGtypIsListLikeP(d2) != nil) {
                         return xaGtypJoinListLoop(xs.1, "list", hasany, dyn, strictP)
@@ -2179,7 +2179,7 @@ func xaGtypJoinListKeepNeg(_ xs: Any?, _ jr: Any?) -> Any? {
     let subst = jr.1.0
     if (r == "__het__" ||
         r == "__err__" ||
-        (xaGtypEffClaimNegP(r, subst)) != nil ||
+        xaGtypEffClaimNegP(r, subst) != nil ||
         (xaGtypAnyNegP(xs, subst)) == nil) {
         return jr
     } else {
@@ -2333,7 +2333,7 @@ func xaGtypEvalVec(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ state: Any
                     let exps = xaGtypRawList(nth(2, tm), tmap1, st0, nil)
                     let fit0 = xaGtypVecFieldsFitP(arg_vals.1, exps, dyn1)
                     let fit = ({
-                        if (fit0.0 != nil && state[10] != nil && (xaGtypAnyTypedPidP(arg_vals.1, fit0.1.0)) != nil) {
+                        if (fit0.0 != nil && state[10] != nil && xaGtypAnyTypedPidP(arg_vals.1, fit0.1.0) != nil) {
                             let rb = xaGtypStrictPidRebindLoop(reverse(xaGtypPushPairs(arg_vals.1, exps, nil)), fit0.1, 0, nil)
                             if rb.0 != nil {
                                 return xaGtypVecFieldsFitP(arg_vals.1, exps, rb.1)
@@ -2400,7 +2400,7 @@ func xaGtypEvalVec(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ state: Any
                         let exps = xaGtypRawList(fields, tmap1, st0, nil)
                         let fit0 = xaGtypVecFieldsFitP(arg_vals.1, exps, dyn1)
                         let fit = ({
-                            if (fit0.0 != nil && state[10] != nil && (xaGtypAnyTypedPidP(arg_vals.1, fit0.1.0)) != nil) {
+                            if (fit0.0 != nil && state[10] != nil && xaGtypAnyTypedPidP(arg_vals.1, fit0.1.0) != nil) {
                                 let rb = xaGtypStrictPidRebindLoop(reverse(xaGtypPushPairs(arg_vals.1, exps, nil)), fit0.1, 0, nil)
                                 if rb.0 != nil {
                                     return xaGtypVecFieldsFitP(arg_vals.1, exps, rb.1)
@@ -2456,7 +2456,7 @@ private func xaGtypPutInferredSlot(_ t0: Any?, _ m0: Any?, _ dyn: Any?, _ strict
         return ("__het__", dyn)
     } else if (xaGtypOpenUvP(dm) != nil && (xaGtypJaP(t0) != nil || xaGtypEaP(t0) != nil)) {
         return (t0, (xaAvlPut(xaGtypUvKey(nth(1, dm)), t0, subst), dyn.1))
-    } else if (xaGtypJaWashP(t0, m0, subst)) != nil {
+    } else if xaGtypJaWashP(t0, m0, subst) != nil {
         let jr = xaGtypJoin2Strict(t0, m0, dyn, true)
         if (jr.0 == nil || xaGtypJaP(jr.0) != nil) {
             return ("__het__", jr.1)
@@ -2500,14 +2500,14 @@ func xaGtypIsPvecTypeP(_ t0: Any?) -> Any? {
 
 /// Tests whether a base type string names a packed flat vector (`i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`).
 func xaGtypPackedVecStrP(_ t0: Any?) -> Any? {
-    return (stringp(t0) && (xaStrIn(t0, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")) != nil)
+    return (stringp(t0) && xaStrIn(t0, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec") != nil)
 }
 
 /// Tests whether a base type string names a non-container scalar type rejected by `vec-set`/`put`.
 func xaGtypScalarStrP(_ t0: Any?) -> Any? {
     return (stringp(t0) &&
         (xaSymLitP(t0) != nil ||
-            (xaStrIn(
+            xaStrIn(
                 t0,
                 "i64",
                 "f64",
@@ -2521,7 +2521,7 @@ func xaGtypScalarStrP(_ t0: Any?) -> Any? {
                 "fn",
                 "future",
                 "nil"
-            )) != nil))
+            ) != nil))
 }
 
 /// Length of a literal list argument (`(list e ...)`, `'(e ...)`, `nil`) written at a call site, or `nil`
@@ -2543,7 +2543,7 @@ func xaGtypLitListLen(_ x: Any?, _ env: Any?, _ state: Any?) -> Any? {
     } else if (symbolp(x.0) &&
         xaProperListP(x) != nil &&
         xaBiName(String(x.0)) == "list" &&
-        (xaGtypUnshadowedBiP(String(x.0), env, state)) != nil) {
+        xaGtypUnshadowedBiP(String(x.0), env, state) != nil) {
         return xaListLen(x.1)
     } else {
         return nil
@@ -2707,7 +2707,11 @@ func xaGtypEvalVecref(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env: An
             }
         } else {
             let jr = xaGtypJoinList(ts, dyn1, state[10])
-            if (jr.0 == "__het__" && (xaGtypTypeHasEffP(ts) != nil || (xaGtypAnyNegP(ts, jr.1.0)) != nil)) {
+            if (jr.0 == "__het__" &&
+                (state[10] != nil ||
+                    xaGtypTypeHasEffP(ts) != nil ||
+                    xaGtypAnyNegP(ts, jr.1.0) != nil ||
+                    xaGtypAnyTypedPidP(ts, jr.1.0) != nil)) {
                 return (xaGtypMkOr(xaGtypResolveList(ts, jr.1.0, nil)), jr.1)
             } else {
                 return ((jr.0 == "__het__" ? xaGtypMkJa(xaGtypResolveList(ts, jr.1.0, nil)) : jr.0), jr.1)
@@ -2742,7 +2746,7 @@ func xaGtypEvalVecref(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env: An
                             return (nil, dyn1)
                         }
                     } else {
-                        return ((pairp(lits) ? xaGtypMkJa(xaGtypResolveList(lits, dyn1.0, nil)) : nil), dyn1)
+                        return xaGtypVecrefHetDyn(lits, state, dyn1)
                     }
                 }())
             )
@@ -2793,7 +2797,7 @@ func xaGtypEvalVecref(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env: An
             ((state[10] != nil ? xaGtypTpElem(t0, "#e") : nil), dyn1)
         )
     } else if (hn == "at" &&
-        (xaStrIn(
+        xaStrIn(
             xaGtypTpRefKind(t0),
             "nil",
             "str",
@@ -2803,7 +2807,7 @@ func xaGtypEvalVecref(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env: An
             "f32-vec",
             "i32-vec",
             "u8-vec"
-        )) != nil) {
+        ) != nil) {
         let dyn1 = xaGtypChkArgPairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
         let rk = xaGtypTpRefKind(t0)
         if rk == "nil" {
@@ -2812,26 +2816,26 @@ func xaGtypEvalVecref(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env: An
             return xaGtypEvalVecrefPrim(rk, dyn1)
         }
     } else if (pairp(t0) && t0.0 == "tp") {
-        fatalError("Type error in " + state[0] + ": argument to " + hn + ((hn == "at" ? " expected indexable, got " : " expected vec, got ")) + xaGtypFmtEval(t0, dyn.0, nil))
+        fatalError("Type error in " + state[0] + ": argument to " + hn + (hn == "at" ? " expected indexable, got " : " expected vec, got ") + xaGtypFmtEval(t0, dyn.0, nil))
     } else if (hn == "at" &&
         ((pairp(t0) && t0.0 == "fn") ||
             xaGtypNoLenP(t0) != nil ||
-            (xaGtypOrP(t0) != nil && (xaGtypOrNonLenP(nth(1, t0))) != nil) ||
+            (xaGtypOrP(t0) != nil && xaGtypOrNonLenP(nth(1, t0)) != nil) ||
             (xaGtypNoidxKnownP(t0) != nil && xaGtypGenCtxP(state) != nil))) {
         fatalError("Type error in " + state[0] + ": argument to at expected str, list, vec, typed vec, or slice, got " + xaGtypFmtEval(t0, dyn.0, nil))
     } else if (hn == "vec-ref" &&
         ((pairp(t0) && t0.0 == "fn") ||
             (pairp(t0) &&
                 (t0.0 == "g" || t0.0 == "m") &&
-                (xaStrIn(nth(1, t0), "map", "pair", "future", "pid")) != nil) ||
-            (xaGtypOrP(t0) != nil && (xaGtypOrNonVecP(nth(1, t0))) != nil) ||
+                xaStrIn(nth(1, t0), "map", "pair", "future", "pid") != nil) ||
+            (xaGtypOrP(t0) != nil && xaGtypOrNonVecP(nth(1, t0)) != nil) ||
             (stringp(t0) && !(xaTypIsStructP(t0) != nil)))) {
         fatalError("Type error in " + state[0] + ": argument to vec-ref expected vec, got " + xaGtypFmtEval(t0, dyn.0, nil))
     } else if (numberp(idx) && idx >= 1) {
         return xaGtypEvalVecrefSlot(hn, arg0, idx, t0, arg_vals, env, st0, state, dyn)
     } else {
         let dyn1 = xaGtypChkArgPairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
-        return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1))
+        return xaGtypVecrefNomDyn(hn, t0, idx, state, dyn1)
     }
 }
 
@@ -2856,7 +2860,7 @@ func xaGtypEvalVecsetStruct(_ hn: Any?, _ tp: Any?, _ name: Any?, _ targs: Any?,
             return (wide, dyn1)
         } else {
             let dyn2 = xaGtypChkArgPairs(hn, [tval], [expf], state, dyn1)
-            return (((xaGtypHasBotP(expf, dyn2.0)) != nil ? wide : xaGtypResolveEval(tp, dyn2.0, nil)), dyn2)
+            return ((xaGtypHasBotP(expf, dyn2.0) != nil ? wide : xaGtypResolveEval(tp, dyn2.0, nil)), dyn2)
         }
     } else {
         return (wide, dyn1)
@@ -3013,7 +3017,7 @@ func xaGtypVecsetWiden(_ t0: Any?, _ tval: Any?, _ wide: Any?, _ subst: Any?) ->
 func xaGtypFirstNeg(_ ts: Any?, _ subst: Any?) -> Any? {
     if ts == nil {
         return nil
-    } else if (xaGtypEffClaimNegP(ts.0, subst)) != nil {
+    } else if xaGtypEffClaimNegP(ts.0, subst) != nil {
         return ts.0
     } else {
         return xaGtypFirstNeg(ts.1, subst)
@@ -3026,8 +3030,8 @@ func xaGtypFirstNeg(_ ts: Any?, _ subst: Any?) -> Any? {
 func xaGtypNegKeptChk(_ hn: Any?, _ ts: Any?, _ r: Any?, _ state: Any?, _ subst: Any?) -> Any? {
     let bad = xaGtypFirstNeg(ts, subst)
     if (bad == nil ||
-        (xaGtypEffClaimNegP(r, subst)) != nil ||
-        (xaGtypBotPosLoop([(r, nil)], subst, 0, nil)) != nil) {
+        xaGtypEffClaimNegP(r, subst) != nil ||
+        xaGtypBotPosLoop([(r, nil)], subst, 0, nil) != nil) {
         return true
     } else {
         fatalError("Type error in " + state[0] + ": " + hn + " would widen " + xaGtypFmtEval(bad, subst, nil) + ", which owes an effect obligation, to any (give the container a precise element type)")
@@ -3060,9 +3064,9 @@ func xaGtypHasErrP(_ ts: Any?) -> Any? {
 /// a record widened to a bare `map` keeps no obligation it cannot owe, and a `get`/`get-or` read (dynamic key into an
 /// open record) by `xa-gtyp-neg-kept-chk` over the record and default, so neither is read back as `any`.
 func xaGtypRecUpdKeepNeg(_ hn: Any?, _ arg_vals: Any?, _ res: Any?, _ state: Any?) -> Any? {
-    if (xaStrIn(hn, "put", "map-put", "map-merge")) != nil {
+    if xaStrIn(hn, "put", "map-put", "map-merge") != nil {
         return xaGtypUpdKeepNeg(hn, arg_vals, res, state)
-    } else if ((xaStrIn(hn, "get", "map-get", "get-or", "map-get-or")) != nil && res.0 == nil) {
+    } else if (xaStrIn(hn, "get", "map-get", "get-or", "map-get-or") != nil && res.0 == nil) {
         let _k = xaGtypNegKeptChk(hn, (arg_vals.0, arg_vals.1.1), res.0, state, res.1.0)
         return res
     } else {
@@ -3076,7 +3080,7 @@ func xaGtypPutInferredMapChk(_ hn: Any?, _ margs: Any?, _ tk: Any?, _ tv: Any?, 
     let res = xaGtypPutInferredMap(margs, tk, tv, dyn, state[10])
     let r = res.0
     let subst = res.1.0
-    let sl = ((pairp(r) && (xaStrIn(r.0, "m", "g")) != nil && xaListLen(nth(2, r)) == 2) ? nth(2, r) : [r, r])
+    let sl = ((pairp(r) && xaStrIn(r.0, "m", "g") != nil && xaListLen(nth(2, r)) == 2) ? nth(2, r) : [r, r])
     let _k = xaGtypNegKeptChk(hn, [tk, nth(0, margs)], nth(0, sl), state, subst)
     let _v = xaGtypNegKeptChk(hn, [tv, nth(1, margs)], nth(1, sl), state, subst)
     return res
@@ -3149,7 +3153,7 @@ func xaGtypEvalVecset(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ state: 
                     nil
                 ), fr.1)
             } else {
-                return (xaGtypVecsetWiden(t0, tval, ["g", "vec", [nil]], dyn1.0), dyn1)
+                return xaGtypVecsetTupleDyn(t0, ts, tval, state, dyn1)
             }
         }
     } else if (pairp(t0) && t0.0 == "g" && xaListLen(nth(2, t0)) == 1 && nth(1, t0) == "vec") {
@@ -3205,10 +3209,10 @@ func xaGtypEvalVecset(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ state: 
         (pairp(t0) && t0.0 == "tp") ||
         (pairp(t0) && t0.0 == "fn") ||
         (pairp(t0) && t0.0 == "h" && nth(1, t0) == "list") ||
-        (pairp(t0) && t0.0 == "g" && (xaStrIn(nth(1, t0), "list", "pair", "future", "pid")) != nil) ||
-        (xaGtypOrP(t0) != nil && (xaGtypOrNonVecP(nth(1, t0))) != nil) ||
+        (pairp(t0) && t0.0 == "g" && xaStrIn(nth(1, t0), "list", "pair", "future", "pid") != nil) ||
+        (xaGtypOrP(t0) != nil && xaGtypOrNonVecP(nth(1, t0)) != nil) ||
         xaGtypScalarStrP(t0) != nil) {
-        fatalError("Type error in " + state[0] + ": argument to " + hn + ((hn == "put" ? " expected vec/map/packed-vec, got " : " expected vec, got ")) + xaGtypFmtEval(t0, dyn.0, nil))
+        fatalError("Type error in " + state[0] + ": argument to " + hn + (hn == "put" ? " expected vec/map/packed-vec, got " : " expected vec, got ") + xaGtypFmtEval(t0, dyn.0, nil))
     } else if xaGtypPackedVecStrP(t0) != nil {
         if hn == "put" {
             let el = ((t0 == "f64-vec" || t0 == "f32-vec") ? "f64" : "i64")
@@ -3273,7 +3277,7 @@ func xaGtypQuoteFlatList(_ cur: Any?, _ acc: Any?, _ hasany: Any?, _ hds: Any?) 
                     return "bad"
                 } else if t1 == nil {
                     return "bad"
-                } else if (xaStrInListP(t1, hds)) != nil {
+                } else if xaStrInListP(t1, hds) != nil {
                     return hds
                 } else {
                     return (t1, hds)
@@ -3310,7 +3314,7 @@ func xaGtypQuoteAddHds(_ val: Any?, _ subst: Any?, _ hds: Any?, _ hn: Any?) -> A
         let d = (subst == nil ? val : xaGtypDeref(val, subst))
         if d == nil {
             return ("bad", hn)
-        } else if (xaGtypOrMemberP(d, hds)) != nil {
+        } else if xaGtypOrMemberP(d, hds) != nil {
             return (hds, hn)
         } else if hn >= xaGtypOrLim() {
             return ("bad", hn)
@@ -3427,7 +3431,7 @@ func xaGtypQuoteAddHdsRaw(_ val: Any?, _ subst: Any?, _ hds: Any?, _ hn: Any?) -
         let d = xaGtypDeref(val, subst)
         if d == nil {
             return ("bad", hn)
-        } else if (xaGtypOrMemberP(d, hds)) != nil {
+        } else if xaGtypOrMemberP(d, hds) != nil {
             return (hds, hn)
         } else if hn >= xaGtypOrLim() {
             return ("bad", hn)
@@ -3491,7 +3495,7 @@ func xaGtypQuoteContElem(_ fr: Any?, _ rem: Any?, _ val: Any?, _ dyn: Any?) -> A
         }
     }())
     if (sval != nil && sval == acc) {
-        let hr = ((hds == "bad" || (xaGtypOrMemberP(val, hds)) != nil) ? (hds, hn) : xaGtypQuoteAddHdsRaw(val, dyn.0, hds, hn))
+        let hr = ((hds == "bad" || xaGtypOrMemberP(val, hds) != nil) ? (hds, hn) : xaGtypQuoteAddHdsRaw(val, dyn.0, hds, hn))
         return xaGtypQuoteElemNext(acc, hasany, hr.0, hr.1, todo, rem, dyn, nrm)
     } else {
         let subst = dyn.0
@@ -3537,7 +3541,7 @@ func xaGtypQuoteJoinElem(_ acc: Any?, _ hasany: Any?, _ hds: Any?, _ hn: Any?, _
     let dyn1 = nth(2, jr)
     let hr = ({
         if nacc == "__het__" {
-            let h0 = ((wasHet != nil || hds == "bad" || (xaGtypQuoteCloseHds(hds, dyn1.0)) != nil) ? hds : "bad")
+            let h0 = ((wasHet != nil || hds == "bad" || xaGtypQuoteCloseHds(hds, dyn1.0) != nil) ? hds : "bad")
             return xaGtypQuoteAddHds(val, dyn1.0, h0, hn)
         } else if hds == "bad" {
             return ("bad", hn)
@@ -3708,7 +3712,7 @@ func xaGtypEvalAppend(_ arg_vals: Any?, _ dyn: Any?, _ strictP: Any?) -> Any? {
 /// `append` result `r` kept as an element-less list owing the operands' obligations (`xa-gtyp-append-obl`) when an
 /// operand owes one that `r` no longer does (an `any` element slot or a bare `list` absorbed it).
 func xaGtypAppendKeepNeg(_ r: Any?, _ ts: Any?, _ subst: Any?) -> Any? {
-    if (xaGtypEffClaimNegP(r, subst)) != nil {
+    if xaGtypEffClaimNegP(r, subst) != nil {
         return r
     } else {
         let obl = xaGtypAppendObl(ts, subst, nil)
@@ -3778,7 +3782,7 @@ func xaGtypNonPairLoop(_ stk: Any?) -> Any? {
         } else if (pairp(t0) && t0.0 == "u") {
             return xaGtypNonPairLoop((nth(1, t0), (nth(2, t0), rem)))
         } else if xaGtypOrP(t0) != nil {
-            if (xaGtypNonPairAnyP(nth(1, t0))) != nil {
+            if xaGtypNonPairAnyP(nth(1, t0)) != nil {
                 return true
             } else {
                 return xaGtypNonPairLoop(rem)
@@ -3845,7 +3849,7 @@ func xaGtypNonNumLoop(_ stk: Any?) -> Any? {
         } else if (pairp(t0) && t0.0 == "u") {
             return xaGtypNonNumLoop((nth(1, t0), (nth(2, t0), rem)))
         } else if xaGtypOrP(t0) != nil {
-            if (xaGtypNonNumAllP(nth(1, t0))) != nil {
+            if xaGtypNonNumAllP(nth(1, t0)) != nil {
                 return true
             } else {
                 return xaGtypNonNumLoop(rem)
@@ -3892,9 +3896,9 @@ func xaGtypChkNumArgs(_ hn: Any?, _ args: Any?, _ state: Any?, _ dyn: Any?) -> A
 func xaGtypNumResJoin(_ a: Any?, _ b: Any?) -> Any? {
     if a == b {
         return a
-    } else if (xaGtypNumWidenOkP(a, b)) != nil {
+    } else if xaGtypNumWidenOkP(a, b) != nil {
         return b
-    } else if (xaGtypNumWidenOkP(b, a)) != nil {
+    } else if xaGtypNumWidenOkP(b, a) != nil {
         return a
     } else if ((a == "i64" && b == "f64") || (a == "f64" && b == "i64")) {
         return "f64"
@@ -3978,7 +3982,7 @@ func xaGtypChkGetorDef(_ hn: Any?, _ tdef: Any?, _ ev: Any?, _ ownGid: Any?, _ s
     let dev = (ev == nil ? nil : xaGtypDeref(ev, dyn.0))
     if (ddef == "nil" && dev != nil && !(pairp(dev) && dev.0 == "uv")) {
         return (xaGtypJoinNilWith(xaGtypResolveEval(dev, dyn.0, nil), true), dyn)
-    } else if (ev != nil && (xaGtypJaWashP(tdef, ev, dyn.0)) != nil) {
+    } else if (ev != nil && xaGtypJaWashP(tdef, ev, dyn.0) != nil) {
         let jr = xaGtypJoin2Strict(ev, tdef, dyn, true)
         let rt = jr.0
         return ((ownGid == nil ? rt : xaGtypOwnUvOrNil(rt, ownGid)), jr.1)
@@ -4095,7 +4099,7 @@ func xaGtypEvalStdPoly(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ arg_vals: 
                 nil,
                 state,
                 ({
-                    if (xaGtypGetorElemAnyP(tm, uv, dyn.0, dyn1a.0)) != nil {
+                    if xaGtypGetorElemAnyP(tm, uv, dyn.0, dyn1a.0) != nil {
                         let _k = xaGtypNegKeptChk(hn, [nth(2, arg_vals)], nil, state, dyn1a.0)
                         return (nil, dyn1a)
                     } else {
@@ -4135,7 +4139,7 @@ func xaGtypEvalStdPoly(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ arg_vals: 
                 nil,
                 state,
                 ({
-                    if (xaGtypGetorElemAnyP(t0, uv, dyn.0, dyn1a.0)) != nil {
+                    if xaGtypGetorElemAnyP(t0, uv, dyn.0, dyn1a.0) != nil {
                         let _k = xaGtypNegKeptChk(hn, [nth(2, arg_vals)], nil, state, dyn1a.0)
                         return (nil, dyn1a)
                     } else {
@@ -4157,7 +4161,7 @@ func xaGtypEvalStdPoly(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ arg_vals: 
             nil,
             state,
             ({
-                if (xaGtypGetorElemAnyP(t0, uv, dyn.0, dyn1a.0)) != nil {
+                if xaGtypGetorElemAnyP(t0, uv, dyn.0, dyn1a.0) != nil {
                     let _k = xaGtypNegKeptChk(hn, [nth(2, arg_vals)], nil, state, dyn1a.0)
                     return (nil, dyn1a)
                 } else {
@@ -4181,7 +4185,7 @@ func xaGtypEvalStdPoly(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ arg_vals: 
                 nil,
                 state,
                 ({
-                    if (xaGtypGetorElemAnyP(t0, uv, dyn.0, dyn1a.0)) != nil {
+                    if xaGtypGetorElemAnyP(t0, uv, dyn.0, dyn1a.0) != nil {
                         let _k = xaGtypNegKeptChk(hn, [nth(1, arg_vals)], nil, state, dyn1a.0)
                         return (nil, dyn1a)
                     } else {

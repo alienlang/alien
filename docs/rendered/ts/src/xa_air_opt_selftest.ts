@@ -3132,12 +3132,25 @@ export function xaAirOptR496Selftest(): unknown {
       )
       : null
   );
+  const sRg = ("(air-module c3_sl_retguard\n" + "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n" + "    (block e ((x val) (n i64)) (jump (h x n)))\n" + "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n" + "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n" + "    (block d () (ret px)))\n" + "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n" + "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n");
+  const pRg = xaAirParseStr(sRg);
+  const fnsRg = (al_truthy(xaAirErrP(pRg)) ? null : xaAirOptLInlineStraightMod(xaAirModFuncs(tail(pRg))));
+  const fcRg = ((fnsRg === null) ? null : xaAirOptStFindFnLoop(fnsRg, "caller"));
+  const vrRg = ((fnsRg === null) ? null : xaAirVerifyMod(xaAirMkMod("c3_sl_retguard", null, fnsRg, null)));
+  const rgOk = (
+    al_bool((!(fcRg === null))) &&
+    (
+      al_bool((!(vrRg === null))) &&
+      (al_bool((!(head(vrRg) === null))) && al_bool((xaAirOptStCountCallee(fcRg, "lp_any") === 1n)))
+    )
+  );
   return append(
     xaAirOptLicmStFails(
       [
         xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
         xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
-        xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard")
+        xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard"),
+        xaAirOptLicmStCheck(rgOk, "c3-sl-loop-retguard-fix-kept")
       ],
       null
     ),

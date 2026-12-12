@@ -22,9 +22,8 @@ pub fn xa_gtyp_eval_ho_bi(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env
 }
 
 /// Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
-/// enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
-/// unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
-/// two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
+/// enforces callback effect bounds and `--strict-types` pid/record soundness, checks the second fold step with
+/// `fn`'s return type, and joins `init` with it via `xa-gtyp-strict-fold-acc-join`.
 // local
 fn xa_gtyp_apply_map_fold(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
     let gid = tail(dyn_);
@@ -36,19 +35,37 @@ fn xa_gtyp_apply_map_fold(hn: Val, args_orig: Val, arg_vals: Val, env: Val, stat
     let dyn0 = cons(head(dyn_), (gid + 4));
     let tm = xa_gtyp_vn_unindex(xa_gtyp_deref(nth(2, arg_vals), head(dyn0)));
     let is_gmap = (pairp(tm) && (((head(tm) == "g") || (head(tm) == "m")) && (nth(1, tm) == "map")));
-    let is_unk_m = if tm.is_none() {
-        true
-    } else {
-        if (tm == "map") {
-            true
+    let is_rec = xa_gtrec_term_p(tm);
+    let is_unk_m = (tm.is_none() || ((tm == "map") || (pairp(tm) && (head(tm) == "uv"))));
+    let dyn1 = (if al_truthy(&(is_rec)) { {
+        let fv = xa_gtrec_flat(tm, head(dyn0));
+        let rr = xa_gtyp_rec_val_type(tm, dyn0, state[10]);
+        let rv = head(rr);
+        let rdyn = tail(rr);
+        if ((al_eq(rv, sym("open")) || al_eq(rv, sym("het"))) &&
+            al_truthy(&(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(fv), head(rdyn))))) {
+            panic!("{}", concat("Type error in ", concat(state[0], ": map-fold cannot widen a record whose fields make a negative effect claim to any")));
+        } else if al_eq(rv, sym("open")) {
+            if al_truthy(&(state[10])) {
+                panic!("{}", concat("Type error in ", concat(state[0], ": map-fold on an open record leaves extra keys untyped under --strict-types")));
+            } else {
+                cons(xa_gtyp_absorb_unk_deep(uv, xa_avl_put(xa_gtyp_uv_key(gid), "sym", head(rdyn))), tail(rdyn))
+            }
+        } else if al_eq(rv, sym("empty")) {
+            cons(xa_avl_put(xa_gtyp_uv_key(gid), "sym", head(rdyn)), tail(rdyn))
+        } else if al_eq(rv, sym("het")) {
+            cons(xa_gtyp_absorb_unk_deep(uv, xa_avl_put(xa_gtyp_uv_key(gid), "sym", head(rdyn))), tail(rdyn))
         } else {
-            (if (pairp(tm) && (head(tm) == "uv")) { true } else { xa_gtrec_term_p(tm) })
+            cons(
+                xa_avl_put(xa_gtyp_uv_key((gid + 1)), rv, xa_avl_put(xa_gtyp_uv_key(gid), "sym", head(rdyn))),
+                tail(rdyn)
+            )
         }
-    };
-    let dyn1 = (if al_truthy(&(is_unk_m)) { cons(xa_gtyp_absorb_unk_deep(uv, xa_gtyp_absorb_unk_deep(uk, head(dyn0))), tail(dyn0)) } else { (if (al_truthy(&(is_gmap)) || (tm == "__err__")) { dyn0 } else { panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to map-fold expected map, got ", xa_gtyp_fmt_eval(tm, head(dyn0), None))))) }) });
+    } } else { (if al_truthy(&(is_unk_m)) { cons(xa_gtyp_absorb_unk_deep(uv, xa_gtyp_absorb_unk_deep(uk, head(dyn0))), tail(dyn0)) } else { (if (al_truthy(&(is_gmap)) || (tm == "__err__")) { dyn0 } else { panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to map-fold expected map, got ", xa_gtyp_fmt_eval(tm, head(dyn0), None))))) }) }) });
     let mexp = (if al_truthy(&(is_gmap)) { vec!["g", "map", vec![uk, uv]] } else { None });
     let exps = vec![fexp, uacc, mexp];
     let dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, exps, state, dyn1);
+    let _pe = xa_gtyp_strict_pid_chk_erasure(hn, arg_vals, exps, state, dyn2);
     let _sl = xa_gtyp_chk_strict_lam_args(args_orig, exps, state, dyn2);
     let dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, exps, env, state, dyn2);
     let ft = xa_gtyp_deref(nth(0, arg_vals), head(dyn3));
@@ -77,31 +94,7 @@ fn xa_gtyp_apply_map_fold(hn: Val, args_orig: Val, arg_vals: Val, env: Val, stat
     } else {
         dyn3
     };
-    if (tinit == "__err__") {
-        cons(tret, dyn4)
-    } else if (tret == "__err__") {
-        cons(tinit, dyn4)
-    } else if (tinit.is_none() || al_truthy(&(xa_gtyp_ea_p(tinit))) || al_truthy(&(xa_gtyp_ja_p(tinit)))) {
-        cons(xa_gtyp_fold_unk_join(tinit, tret, head(dyn4)), dyn4)
-    } else if (tret.is_none() || al_truthy(&(xa_gtyp_ea_p(tret))) || al_truthy(&(xa_gtyp_ja_p(tret)))) {
-        cons(xa_gtyp_fold_unk_join(tret, tinit, head(dyn4)), dyn4)
-    } else if al_truthy(&(xa_gtyp_ja_wash_p(tinit, tret, head(dyn4)))) {
-        xa_gtyp_join2_strict(tinit, tret, dyn4, state[10])
-    } else {
-        let ur = xa_gtyp_unify_one(tinit, tret, dyn4);
-        if al_truthy(&(head(ur))) {
-            let dyn5 = tail(ur);
-            cons(xa_gtyp_bot_keep(tinit, tret, head(dyn5)), dyn5)
-        } else {
-            let ur2 = xa_gtyp_unify_one(tret, tinit, dyn4);
-            if al_truthy(&(head(ur2))) {
-                let dyn5 = tail(ur2);
-                cons(xa_gtyp_bot_keep(tret, tinit, head(dyn5)), dyn5)
-            } else {
-                cons(vec!["u", tinit, tret], dyn4)
-            }
-        }
-    }
+    xa_gtyp_strict_fold_acc_join(tinit, tret, dyn4, state[10])
 }
 
 /// Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
@@ -129,7 +122,7 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
         )
     } else if ((hn == "apply") &&
         (argc == 2) &&
-        (!((xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn_))).is_none()))) {
+        (!(xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn_))).is_none())) {
         cons(
             vec!["g", "vec", vec![head(xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn_)))]],
             dyn_
@@ -209,31 +202,7 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
         } else {
             dyn3
         };
-        if (tinit == "__err__") {
-            cons(tret, dyn4)
-        } else if (tret == "__err__") {
-            cons(tinit, dyn4)
-        } else if (tinit.is_none() || al_truthy(&(xa_gtyp_ea_p(tinit))) || al_truthy(&(xa_gtyp_ja_p(tinit)))) {
-            cons(xa_gtyp_fold_unk_join(tinit, tret, head(dyn4)), dyn4)
-        } else if (tret.is_none() || al_truthy(&(xa_gtyp_ea_p(tret))) || al_truthy(&(xa_gtyp_ja_p(tret)))) {
-            cons(xa_gtyp_fold_unk_join(tret, tinit, head(dyn4)), dyn4)
-        } else if al_truthy(&(xa_gtyp_ja_wash_p(tinit, tret, head(dyn4)))) {
-            xa_gtyp_join2_strict(tinit, tret, dyn4, state[10])
-        } else {
-            let ur = xa_gtyp_unify_one(tinit, tret, dyn4);
-            if al_truthy(&(head(ur))) {
-                let dyn5 = tail(ur);
-                cons(xa_gtyp_bot_keep(tinit, tret, head(dyn5)), dyn5)
-            } else {
-                let ur2 = xa_gtyp_unify_one(tret, tinit, dyn4);
-                if al_truthy(&(head(ur2))) {
-                    let dyn5 = tail(ur2);
-                    cons(xa_gtyp_bot_keep(tret, tinit, head(dyn5)), dyn5)
-                } else {
-                    cons(vec!["u", tinit, tret], dyn4)
-                }
-            }
-        }
+        xa_gtyp_strict_fold_acc_join(tinit, tret, dyn4, state[10])
     } else {
         None
     }
@@ -966,7 +935,7 @@ pub fn xa_gtyp_apply_call_val(hn: Val, args_orig: Val, arg_vals0: Val, env: Val,
             let ghit = xa_gtyp_raw_signature(hn, state);
             let is_sp = xa_gtyp_std_poly_p(hn);
             let ustd = if al_truthy(&(is_sp)) {
-                ((!state[13].is_none()) && (!((xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none())))
+                ((!state[13].is_none()) && (!(xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none()))
             } else {
                 None
             };
@@ -1989,7 +1958,7 @@ pub fn xa_gtyp_mfld_spec(args: Val) -> Val {
 /// instead of `any`. A matched union holding a newtype over the ADT is refused (`xa-mty-chk-nom-member`): the variant
 /// test passes the newtype's erased values too.
 pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
-    let vs = if (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1, rhs)) && (!((nth(1, rhs)).is_none()))) {
+    let vs = if (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1, rhs)) && (!(nth(1, rhs)).is_none())) {
         nth(1, rhs)
     } else {
         None
@@ -2002,7 +1971,7 @@ pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, d
         (stringp(vt) && (vt == concat("struct:", tname))) ||
         (pairp(vt) && ((head(vt) == "g") && (nth(1, vt) == tname)))
     );
-    let shad = (!((xa_avl_get(acc, head(env))).is_none()));
+    let shad = (!(xa_avl_get(acc, head(env))).is_none());
     let strict_p = state[10];
     let _nt = if (al_truthy(&(adt_p)) || vt.is_none()) {
         true
