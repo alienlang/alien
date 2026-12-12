@@ -789,6 +789,7 @@ private fun xaAirRtBcloTableB(m1: Any?): Any? {
             listOf("bytes_aes256_gcm_open_iv", 4L),
             listOf("bytes_chacha20_poly1305_seal", 4L),
             listOf("bytes_chacha20_poly1305_open", 4L),
+            listOf("secret_slot_from_ffi", 2L),
             listOf("secret_slot_aead_seal_into", 7L),
             listOf("secret_slot_aead_open_into", 7L),
             listOf("bytes_sha512", 1L),

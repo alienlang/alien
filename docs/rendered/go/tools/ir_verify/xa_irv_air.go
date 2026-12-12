@@ -2163,6 +2163,7 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"recv",
 		"recv-timeout",
 		"reverse",
+		"secret-slot-from-ffi",
 		"self",
 		"send",
 		"sha256",

@@ -118,6 +118,8 @@ def xa_word_builtin_info(name):
         return [4, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"]
     elif al_equal(name, "secret-slot-from-bytes"):
         return [1, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"]
+    elif al_equal(name, "secret-slot-from-ffi"):
+        return [2, "rt_b_secret_slot_from_ffi", "rt_clo_secret_slot_from_ffi"]
     elif al_equal(name, "secret-slot-random"):
         return [1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"]
     elif al_equal(name, "secret-slot-len"):
@@ -409,7 +411,7 @@ def xa_word_ret_type(hn, argc):
     elif (al_equal(argc, 1) and
         al_truthy(xa_str_in(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len"))):
         return 1
-    elif (al_equal(argc, 2) and al_equal(hn, "secret-slot-concat")):
+    elif (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "secret-slot-concat", "secret-slot-from-ffi"))):
         return 1
     elif (al_equal(argc, 3) and al_equal(hn, "secret-slot-slice")):
         return 1
@@ -520,6 +522,8 @@ def xa_word_arg_type(hn, argc, idx):
         return "str"
     elif (al_equal(argc, 1) and al_equal(hn, "secret-slot-from-bytes")):
         return "str"
+    elif (al_equal(argc, 2) and al_equal(hn, "secret-slot-from-ffi")):
+        return "int"
     elif (al_equal(argc, 1) and
         al_truthy(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!"))):
         return 1
@@ -763,6 +767,7 @@ def xa_word_rt_kind(rtn):
             "rt_b_adler32_update",
             "rt_b_adler32_combine",
             "rt_b_secret_slot_from_bytes",
+            "rt_b_secret_slot_from_ffi",
             "rt_b_secret_slot_random",
             "rt_b_secret_slot_len",
             "rt_b_secret_slot_slice",
@@ -962,6 +967,7 @@ def xa_word_rt_arity2_p(rtn):
                             "rt_b_secret_slot_aes128_ecb",
                             "rt_b_secret_slot_ct_eq",
                             "rt_b_secret_slot_concat",
+                            "rt_b_secret_slot_from_ffi",
                             "rt_ext_bytes_u8_at",
                             "rt_ext_bytes_u16_at",
                             "rt_ext_bytes_u32_at",

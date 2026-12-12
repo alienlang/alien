@@ -3017,6 +3017,8 @@ inline std::string al_string_downcase(std::string s) {
             al_equal(nm, "sys-random-bytes") ||
             al_equal(nm, "secret-slot-random")) {
             return "fs-ro";
+          } else if (al_equal(nm, "secret-slot-from-ffi")) {
+            return "ffi";
           } else if (al_equal(nm, "sys-mkdir") || al_equal(nm, "sys-rename") || al_equal(nm, "sys-unlink")) {
             return "fs-rw";
           } else if (al_equal(nm, "sys-exec")) {

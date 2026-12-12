@@ -2223,6 +2223,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "sys-random-bytes") ||
                     (nm == "secret-slot-random")) {
                     "fs-ro"
+                } else if (nm == "secret-slot-from-ffi") {
+                    "ffi"
                 } else if ((nm == "sys-mkdir") || (nm == "sys-rename") || (nm == "sys-unlink")) {
                     "fs-rw"
                 } else if (nm == "sys-exec") {

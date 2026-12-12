@@ -2151,6 +2151,8 @@ func xaOpRequiredCap(_ hname0: Any?) -> Any? {
                 nm == "sys-random-bytes" ||
                 nm == "secret-slot-random") {
                 return "fs-ro"
+            } else if nm == "secret-slot-from-ffi" {
+                return "ffi"
             } else if (nm == "sys-mkdir" || nm == "sys-rename" || nm == "sys-unlink") {
                 return "fs-rw"
             } else if nm == "sys-exec" {

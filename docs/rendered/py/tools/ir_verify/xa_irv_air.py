@@ -1773,6 +1773,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "recv",
         "recv-timeout",
         "reverse",
+        "secret-slot-from-ffi",
         "self",
         "send",
         "sha256",
