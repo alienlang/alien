@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 200 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -719,12 +719,56 @@ def xa_air_r3sd_ublks(blocks: list[Any], b: int, nb: int, idom, um):
         u2 = (u1 if (tm is None) else xa_air_r3sd_mark_ops(xa_air_term_args(tm), b, idom, u1))
         return xa_air_r3sd_ublks(blocks, al_wrap((b + 1)), nb, idom, u2)
 
+# Mark every SSA var referenced in a pinned op's operands or `imm-fact` payload as un-sinkable (`-1`).
+# local
+def xa_air_r3sd_pin_fact(stk, um):
+    if (stk is None):
+        return um
+    else:
+        x = head(stk)
+        tl = tail(stk)
+        if pairp(x):
+            return xa_air_r3sd_pin_fact(cons(head(x), cons(tail(x), tl)), um)
+        elif stringp(x):
+            return xa_air_r3sd_pin_fact(tl, map_put(um, x, -1))
+        elif symbolp(x):
+            return xa_air_r3sd_pin_fact(tl, map_put(um, str(x), -1))
+        else:
+            return xa_air_r3sd_pin_fact(tl, um)
+
+# Mark all operands of a pinned instruction (`h.refine`) as un-sinkable (`-1`) so defs never sink past it.
+# local
+def xa_air_r3sd_pin_ops(ops, um):
+    if (ops is None):
+        return um
+    else:
+        o = head(ops)
+        tg = xa_air_v_op_tag(o)
+        if al_eq(tg, sym("var")):
+            return xa_air_r3sd_pin_ops(tail(ops), map_put(um, xa_air_v_op_arg1(o), -1))
+        elif al_eq(tg, sym("imm-fact")):
+            return xa_air_r3sd_pin_ops(tail(ops), xa_air_r3sd_pin_fact([xa_air_v_op_arg1(o)], um))
+        else:
+            return xa_air_r3sd_pin_ops(tail(ops), um)
+
 # local
 def xa_air_r3sd_uinsts(iv: list[Any], i: int, n: int, b: int, idom, um):
     if (i >= n):
         return um
     else:
-        return xa_air_r3sd_uinsts(iv, al_wrap((i + 1)), n, b, idom, xa_air_r3sd_mark_ops(xa_air_inst_args(al_vec_ref(iv, i)), b, idom, um))
+        ins = al_vec_ref(iv, i)
+        op = str(xa_air_inst_op(ins))
+        info = xa_air_op_info(op)
+        pinned = (
+            al_equal(op, "h.refine") or
+            (al_bool((not (info is None))) and al_bool((not al_num_eq((nth(5, info) & 4), 0))))
+        )
+        u1 = (
+            xa_air_r3sd_pin_ops(xa_air_inst_args(ins), um)
+            if al_truthy(pinned)
+            else xa_air_r3sd_mark_ops(xa_air_inst_args(ins), b, idom, um)
+        )
+        return xa_air_r3sd_uinsts(iv, al_wrap((i + 1)), n, b, idom, u1)
 
 # local
 def xa_air_r3sd_path_ok(cur: int, src: int, blocks, idom, inst_tgts, fuel: int):
@@ -815,6 +859,18 @@ def xa_air_r3sd_pass(rpo, blocks: list[Any], idom, inst_tgts, um, frefs, strip_m
             r = xa_air_r3sd_scan_blk(iv, 0, al_len(iv), b, blocks, idom, inst_tgts, um, frefs, None, moved_m)
             bchg = al_bool((not al_num_eq(al_len(head(r)), al_len(iv))))
             return xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, (map_put(strip_m, b, head(r)) if al_truthy(bchg) else strip_m), tail(r), (chg if al_truthy(chg) else bchg))
+
+# True when no block in `blocks[b..nb)` contains an arena/catch region op (prevents sinking across `h.arena.exit`).
+# local
+def xa_air_r3sd_no_reg_blks(blocks: list[Any], b: int, nb: int):
+    if (b >= nb):
+        return True
+    else:
+        iv = xa_air_blk_insts(al_vec_ref(blocks, b))
+        if al_truthy(xa_air_r2rl_no_reg_p(iv, 0, al_len(iv))):
+            return xa_air_r3sd_no_reg_blks(blocks, al_wrap((b + 1)), nb)
+        else:
+            return None
 
 # local
 def xa_air_r3sd_rebuild(blocks: list[Any], b: int, nb: int, strip_m, moved_m, acc):
@@ -1312,7 +1368,11 @@ def xa_air_opt_r2_post_mod_loop(fns, acc):
 
 def xa_air_opt_r3_sink_dom_fn(fn):
     if ((not al_truthy(xa_air_opt_loop_enabled_p(fn))) or
-        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "ffi-export"))):
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "ffi-export")) or
+        al_truthy((
+            lambda blks:
+                al_bool((not al_truthy(xa_air_r3sd_no_reg_blks(blks, 0, al_len(blks)))))
+        )(xa_air_fn_blocks(fn)))):
         return fn
     else:
         return xa_air_r3sd_rounds(fn, 3)
@@ -5158,7 +5218,8 @@ def xa_air_r3wg_b0_ult(iv: list[Any], i: int, n: int, b0: int, dpos_m, idom, nb:
                         else (xa_air_r1_dom_p(head(lp), b0, idom, nb) if (not al_num_eq(head(lp), b0)) else None)
                     )
                 )
-                return [(0 if (al_truthy(b_dom) and al_truthy(l_dom)) else i), base, lim, lk]
+                pfx = xa_air_opt_licm_sink_pfx(iv, 0, n)
+                return [(pfx if (al_truthy(b_dom) and al_truthy(l_dom)) else i), base, lim, lk]
             else:
                 return xa_air_r3wg_b0_ult(iv, al_wrap((i + 1)), n, b0, dpos_m, idom, nb, def_m, len_m)
 

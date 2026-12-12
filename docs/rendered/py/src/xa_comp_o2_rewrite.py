@@ -2366,6 +2366,7 @@ def xa_o2_attach_f64abi(mod):
             ]
             return xa_cmod_set_lintbl(mod, nlt)
 
+# --- -O2 Exact Multi-Value Producer Detector ---
 # Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis.
 def xa_o2_mv_last_expr(xs):
     if (tail(xs) is None):
@@ -2385,8 +2386,7 @@ def xa_case_is_def_head_p(hd):
         nm = str(hd)
         return (al_equal(nm, "else") or al_equal(nm, "t"))
 
-# Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks a
-# `t` default.
+# Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks `t`.
 def xa_o2_mv_push_cond(cls, curfn, depth, shad, stk):
     if (cls is None):
         return None
@@ -2420,10 +2420,6 @@ def xa_o2_mv_push_case(cls, hasdef, curfn, depth, shad, stk):
             nstk = cons([xa_o2_mv_last_expr(tail(cl)), curfn, depth, shad], stk)
             return xa_o2_mv_push_case(tail(cls), isdef, curfn, depth, shad, nstk)
 
-# Single-value return inference for undeclared callees: true when every tail
-# leaf of the (transitively inlined) body yields exactly one value. Forms that
-# may return several values (funcall, apply, nonlocal returns, ...) and
-# unknown shapes fail closed.
 # Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 def xa_o2_single_ret_opaque_p(hn):
     bn = xa_bi_name(hn)
@@ -2432,8 +2428,7 @@ def xa_o2_single_ret_opaque_p(hn):
         (al_equal(bn, "apply") or (al_equal(bn, "catch-return") or al_equal(bn, "return-val")))
     )
 
-# Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
-# declared arity or transitive body inspection with cycle guard.
+# Checks whether a direct/known-fn tail call provably returns 1 value via declared arity or cycle-guarded body check.
 def xa_o2_single_ret_call_target(hn, check_arity, argc, stk, seen, tables):
     frec = xa_sb_get_val(hn, head(tables))
     declared = xa_sb_get_val(hn, nth(2, tables))
@@ -2459,8 +2454,7 @@ def xa_o2_single_ret_call_target(hn, check_arity, argc, stk, seen, tables):
     else:
         return None
 
-# Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-# body inspection with cycle guard.
+# Checks whether a direct tail call provably returns 1 value via declared arity or transitive body inspection.
 def xa_o2_single_ret_call(hn, args, stk, seen, tables):
     return xa_o2_single_ret_call_target(hn, True, xa_list_len(args), stk, seen, tables)
 
@@ -2471,8 +2465,7 @@ def xa_o2_single_ret_push(args, curfn, shad, stk):
     else:
         return xa_o2_single_ret_push(tail(args), curfn, shad, cons([head(args), curfn, 0, shad], stk))
 
-# Explicit-stack verifier proving every tail leaf of an undeclared callee returns exactly one value
-# (failing closed on opaque ops).
+# Explicit-stack verifier proving every tail leaf of an undeclared callee returns 1 value (failing closed on opaque ops).
 def xa_o2_single_ret_loop(stk, seen, tables):
     if (stk is None):
         return True
@@ -2612,6 +2605,7 @@ def xa_o2_function_single_ret_p(callee, funs, globs, retcnts):
     else:
         return xa_o2_single_ret_loop([[xa_o2_mv_last_expr(nth(3, frec)), callee, 0, xa_sym_set_add_list(nth(2, frec), None)]], xa_avl_put(callee, True, None), [funs, globs, retcnts])
 
+# === Post-PWF R1-D: Derived block-param elimination (`xa-air-opt-r1-dedup-phi-fn`) & loop-header fixnum unboxing (`xa-air-opt-r1-unbox-lh-fn`) ===
 # Drop element at index `drop-i` from list `xs`.
 # local
 def xa_air_r1_drop_nth(xs, i: int, drop_i: int, acc):
@@ -2873,6 +2867,7 @@ def xa_air_opt_r1_dedup_phi_fn(fn):
     else:
         return xa_air_r1_dedup_loop(fn, 6)
 
+# --- General non-counted loop-header `val (fix)` -> `i64` raw parameter unboxer ---
 # Check that `pnm` is ONLY used in `l.val.bits pnm` or pass-through into `hnm` at any `fix`-typed slot in `ok-slots`.
 # local
 def xa_air_r1_lh_ops_ok_p(as_, pnm, hnm, ok_slots):
@@ -2958,9 +2953,7 @@ def xa_air_r1_lh_check_p(blocks: list[Any], b: int, nb: int, pnm, hnm, ok_slots,
         else:
             return xa_air_r1_lh_check_p(blocks, al_wrap((b + 1)), nb, pnm, hnm, ok_slots, tail(r))
 
-# Profitability check: true if any `b in bmap` is used in `(l.sar b 3)`, OR if at least one non-self incoming arg
-# cancels `shl 3` (e.g. `l.fix.word (l.shl _ 3)` or `l.fix.word (l.and (l.shl _ 3) _)` or `h.const`) AND every
-# use of `b in bmap` is a compare/sar/and (never an uncancelled hot `l.add`/`l.sub`).
+# Profitability: true if any `b in bmap` feeds `(l.sar b 3)`, or an incoming arg cancels `shl 3` with cmp/sar/and uses only.
 # local
 def xa_air_r1_lh_arg_cancellable_p(arg, def_m):
     if (not al_eq(xa_air_v_op_tag(arg), sym("var"))):
@@ -3119,8 +3112,7 @@ def xa_air_r1_lh_unbox_bargs(bargs, i: int, rmap, pmap, def_m, pfx, vt, taken, e
         else:
             return xa_air_r1_lh_unbox_bargs(tail(bargs), al_wrap((i + 1)), rmap, pmap, def_m, pfx, vt, taken, ex_acc, cons(a, b_acc))
 
-# Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
-# so exit-only unboxing never bloats or runs inside a hot loop header.
+# Rewrite `tas` for `hnm`, splitting conditional `br` arms that need unboxing `ex` into edge blocks off hot loop headers.
 # local
 def xa_air_r1_lh_rw_tas_g(tas, hnm, rmap, pmap, def_m, pfx, ei: int, is_br, vt, taken, blkidx, tb, nid: int, ex_acc, t_acc, eb_acc):
     if (tas is None):
@@ -3342,6 +3334,7 @@ def xa_air_opt_r1_unbox_lh_fn(fn):
     else:
         return xa_air_r1_lh_loop(fn, 4)
 
+# === R1-E: LCA-dominator pure non-val-arg branch sinking (`xa-air-opt-r1-sink-br-fn`, sinks `l.shl/add/sub/and/fix.word` to use LCA) ===
 # local
 def xa_air_r1_lca2(a: int, b: int, idom, nb: int) -> int:
     if al_num_eq(a, b):
@@ -3438,8 +3431,7 @@ def xa_air_r1_lh_set(blocks: list[Any], b: int, nb: int, m):
         is_lh = xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "loop-header")
         return xa_air_r1_lh_set(blocks, al_wrap((b + 1)), nb, (map_put(m, b, True) if al_truthy(is_lh) else m))
 
-# True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
-# use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+# True when an inst in `tb` (`insts[i..n)`) reads `dset` and is itself a sink candidate with use LCA outside `tb`.
 # local
 def xa_air_r1_sbr_user_moves_p(insts: list[Any], i: int, n: int, tb: int, dset, lm, vt):
     if (i >= n):
@@ -3458,8 +3450,7 @@ def xa_air_r1_sbr_user_moves_p(insts: list[Any], i: int, n: int, tb: int, dset, 
         else:
             return xa_air_r1_sbr_user_moves_p(insts, al_wrap((i + 1)), n, tb, dset, lm, vt)
 
-# Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
-# non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
+# Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 # local
 def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, um, idom, lh_m, vt, nb: int, taken, sink_m, csub_m, sunk_from, kept, chg):
     if (i < 0):
@@ -3643,8 +3634,8 @@ def xa_air_opt_r1_sink_br_once(fn):
                     xa_air_r1_sink_apply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), None)
                 )
 
-# True when `v` is proven in `[0, 2^56)`: either directly in `len-m` (object length `< 2^56`), or saturating
-# subtraction `(l.select c (l.sub ln rhs) (i 0))` where `c = (l.uge ln rhs)` on the exact same `ln in len-m` and `rhs`.
+# === R1-F: Exact `l.ult`-guarded `(l.sar (l.add (l.shl x 3) (i 8*K)) 3) -> (l.add x (i K))` for `sw(x)<=61, 1<=K<=16, lim<2^56` ===
+# True when `v` is proven in `[0, 2^56)` (directly in `len-m` or saturating `l.select (l.uge ln rhs) (l.sub ln rhs) 0`).
 # local
 def xa_air_r1_lim56_p(v, len_m, def_m):
     return (
@@ -3717,9 +3708,7 @@ def xa_air_r1_lim56_p(v, len_m, def_m):
         )(def_m.get(v))
     )
 
-# True when block `b` only uses `dn` safely: either `b` is dominated by a `true`-arm of `(br (l.ult dn lim56) T F)`
-# (passed in `safe-m`), OR every instruction in `b` using `dn` is `(l.ult dn lim56)` or `(l.add dn len)` -> `(l.ult _ len)`,
-# and `b`'s terminator only passes `dn` on the true-arm of `(br (l.ult dn lim56) (T ... dn ...) F)`.
+# True when `b` only uses `dn` safely (dominated by `safe-m` or only in `l.ult dn lim56` / wrap-len check + true-arm pass).
 # local
 def xa_air_r1_ua_blk_ok_p(blocks: list[Any], nb: int, blk: list[Any], b: int, dn, safe_m, len_m, def_m):
     if (b in safe_m):
@@ -3900,8 +3889,7 @@ def xa_air_r1_ua_all_ok_p(blocks: list[Any], b: int, nb: int, dn, safe_m, len_m,
     else:
         return xa_air_r1_ua_all_ok_p(blocks, al_wrap((b + 1)), nb, dn, safe_m, len_m, def_m)
 
-# Scan block `b` for `dn = (l.sar v 3)` where `v = (l.add (l.shl x 3) (i 8*K))`, `sw(x) <= 61`, `1 <= K <= 16`,
-# and `b` ends with `(br (l.ult dn lim56) T F)`.
+# Scan `b` for `dn = (l.sar (l.add (l.shl x 3) (i 8*K)) 3)` with `sw(x)<=61, 1<=K<=16` ending in `(br (l.ult dn lim56) T F)`.
 # local
 def xa_air_r1_ua_rw_blk(blocks: list[Any], b: int, nb: int, blkidx, pred_cnt, idom, len_m, def_m, sw_m):
     blk = al_vec_ref(blocks, b)
@@ -4075,6 +4063,7 @@ def xa_air_opt_r1_sink_br_fn(fn):
         else:
             return xa_air_opt_r1_sink_br_once(f1)
 
+# === R1-G: Multi-use untagged-mirror rewrite (`xa-air-opt-r1-untag-use-fn`, rewrites dominated `l.and/xor v 8*M` to `s=sar v 3`) ===
 # local
 def xa_air_r1_ut_ok_insts(insts: list[Any], i: int, n: int, v, s, b: int, db: int, idom, nb: int):
     if (i >= n):
@@ -4281,6 +4270,7 @@ def xa_air_opt_r1_untag_use_fn(fn):
     else:
         return xa_air_r1_ut_loop(fn, 4)
 
+# === R1-H: Speculative 2-load window fusion (`xa-air-opt-r1-load2-win-fn`, fuses B1->B2->B3 checks into `x <u max(len-K, 0)`) ===
 # Match `(ld = l.loadx ty m p S D; ex = l.sext/l.zext i64 ld)` at indices `off, off+1` of `insts`.
 # local
 def xa_air_r1_l2_match_ld2_at(insts: list[Any], off: int, pnm):
@@ -4463,9 +4453,7 @@ def xa_air_r1_l2_plain_blk_p(blk, inst_tgts):
         )
     )
 
-# Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-# neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
-# `B2`/`B3` lie strictly in blocks dominated by `B3`).
+# Find one `B1 -> B2 -> B3` 2-load window candidate (dominance, non-loop/non-reentered B2/B3, and B3-dominated ex1/ex2 uses).
 # local
 def xa_air_r1_l2_find(blocks: list[Any], b: int, nb: int, blkidx, idom, preds_m, inst_tgts, len_m, vdb):
     if (b >= nb):
