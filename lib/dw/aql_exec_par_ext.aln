@@ -15,7 +15,11 @@
     dw-par-mp2-eq-m1m
     dw-par-mp-chunk-states
     dw-par-base-blk-state
-    dw-par-glob-filt-agg)
+    dw-par-grp-small-blks
+    dw-par-glob-filt-agg
+    dw-mp-unwrap-filter
+    dw-serial-mp-or-q6-p
+    dw-try-serial-scan-glob)
 
   (import result :as res)
   (import dw.schema :as s)
@@ -439,7 +443,8 @@
                              -> (res/Result fj/DwFjState s/DwErr) !actors
     (let ((nw0 (pvec-len work)))
       (if (fx<= nw0 0)
-        (res/Ok (fj/dw-fj-state-merge nil))
+        (let* ((na (pvec-len faggs)) (ns (if (fx< gcol 0) 1 (fx+ span 1))) (tot (fx* na ns)))
+          (res/Ok (fj/make-dwfjstate (f64-vec-make tot 0.0) (i64-vec-make tot 0) (i64-vec-make tot 0) (u8-vec-make ns 0) ns na)))
         (let* ((bcap (cond ((fx<= span 256) 64) ((fx<= span 8192) 16) ((fx<= nw0 32) 1) (t 8)))
                (rgs (data-blk-ranges nw0 bcap)))
           (if (or (fx<= w 1) (fx<= bcap 1))
@@ -451,6 +456,54 @@
               (match (mp-flatten-res-grps rs nil)
                 ((res/Err e) (res/Err e))
                 ((res/Ok sts) (res/Ok (fj/dw-fj-state-merge sts))))))))))
+
+  ;; Streaming serial fold of fixed data blocks for small-span DwGrpPlan (<= 256 slots) at w <= 1.
+  (def- grp-fold-blks-seq ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pred (? p/DwPred))
+                           (gpl av/DwGrpPlan) (rgs (list (pair i64 i64))) (acc (? av/DwGrpResult)))
+                          -> (res/Result (? av/DwGrpResult) s/DwErr)
+    (if (null rgs) (res/Ok acc)
+      (let ((rg (car rgs)))
+        (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+          ((res/Err e) (res/Err e))
+          ((res/Ok items)
+           (let ((g (av/dw-vec-grp-slice gpl items 0 (pvec-len items))))
+             (grp-fold-blks-seq sc work pred gpl (cdr rgs)
+                                (if (null acc) g (av/dw-vec-grp-merge gpl (list acc g))))))))))
+
+  ;; Run one worker's assigned fixed blocks for small-span DwGrpPlan in ascending block order.
+  (def- grp-run-blk-grp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pred (? p/DwPred))
+                         (gpl av/DwGrpPlan) (rgs (list (pair i64 i64))) (acc (list av/DwGrpResult)))
+                        -> (res/Result (list av/DwGrpResult) s/DwErr)
+    (if (null rgs) (res/Ok (reverse acc))
+      (let ((rg (car rgs)))
+        (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+          ((res/Err e) (res/Err e))
+          ((res/Ok items)
+           (grp-run-blk-grp sc work pred gpl (cdr rgs) (cons (av/dw-vec-grp-slice gpl items 0 (pvec-len items)) acc)))))))
+
+  ;; Flatten worker DwGrpResult lists left-to-right.
+  (def- grp-flatten-grps ((rs (list (res/Result (list av/DwGrpResult) s/DwErr))) (acc (list av/DwGrpResult)))
+                         -> (res/Result (list av/DwGrpResult) s/DwErr)
+    (if (null rs) (res/Ok acc)
+      (match (car rs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok xs) (grp-flatten-grps (cdr rs) (append acc xs))))))
+
+  ;; Worker-count-independent, w-bounded fixed-block runner for small-span DwGrpPlan (exact T=1 == T=W!).
+  (def dw-par-grp-small-blks ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                              (pred (? p/DwPred)) (gpl av/DwGrpPlan)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+    (let ((nw0 (pvec-len work)))
+      (if (fx<= nw0 0) (res/Ok nil)
+        (let ((rgs (data-blk-ranges nw0 64)))
+          (if (fx<= w 1)
+            (match (grp-fold-blks-seq sc work pred gpl rgs nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok mg) (if (null mg) (res/Ok nil) (av/dw-vec-grp-finalize mg))))
+            (let* ((grps (group-rgs-w rgs w (length rgs) nil))
+                   (rs (pmap (lambda ((gr (list (pair i64 i64)))) (grp-run-blk-grp sc work pred gpl gr nil)) grps)))
+              (match (grp-flatten-grps rs nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok gs) (if (null gs) (res/Ok nil) (av/dw-vec-grp-finalize (av/dw-vec-grp-merge gpl gs)))))))))))
 
   ;; Run Q6 fixed-block partials for one worker batch in order -> list of `(ok . (sum . cnt))`.
   (def- run-q6-blks-seq ((work (pvec (pair c/DwChunk (? p/DwPred)))) (rgs (list (pair i64 i64))) (q6p sf/Q6Mul2Plan)
@@ -536,4 +589,44 @@
                  ((res/Ok mg)
                   (if (null mg)
                     (av/dw-vec-global-finalize sc (av/dw-vec-global-slice sc tbl (pvec-empty) 0 0 aggs))
-                    (av/dw-vec-global-finalize sc mg))))))))))))
+                    (av/dw-vec-global-finalize sc mg)))))))))))
+
+  ;; Unwrap optional PlanFilter around a multi-way join spine -> (inner-plan . pred-or-nil).
+  (def dw-mp-unwrap-filter ((inp p/DwPlan)) -> (pair p/DwPlan (? p/DwPred))
+    (match inp ((p/PlanFilter jn fp) (cons jn fp)) (_ (cons inp nil))))
+
+  ;; True iff `inp` (after optional PlanFilter) is a >= 2-join multi-probe spine (never matches a bare PlanScan!).
+  (def- mp-spine-2p ((inp p/DwPlan)) -> bool
+    (let ((sp (au/dw-mp-spine (car (dw-mp-unwrap-filter inp)) nil)))
+      (and (not (null sp)) (not (null (cdr sp))) (not (null (cdr (cdr sp)))))))
+
+  ;; True iff `inp` is a filtered PlanScan eligible for global Q6 fixed-block reduction.
+  (def- scan-filt-p ((inp p/DwPlan)) -> bool
+    (match inp ((p/PlanScan _ _ pp) (not (null pp))) (_ nil)))
+
+  ;; True iff `pl` has a >= 2-join spine or filtered global Scan agg (Q6) at its leaf; keeps PlanLimit(PlanScan)
+  ;; and grouped fused Top-K shapes on sv/dw-vec-eval-plan so serial early-termination and fused Top-K are preserved!
+  (def dw-serial-mp-or-q6-p ((pl p/DwPlan)) -> bool
+    (match pl
+      ((p/PlanProject inp _ _) (dw-serial-mp-or-q6-p inp))
+      ((p/PlanLimit inp _ _) (dw-serial-mp-or-q6-p inp))
+      ((p/PlanFilter inp _) (dw-serial-mp-or-q6-p inp))
+      ((p/PlanDistinct inp) (dw-serial-mp-or-q6-p inp))
+      ((p/PlanWindow inp _) (dw-serial-mp-or-q6-p inp))
+      ((p/PlanSort inp _) (dw-serial-mp-or-q6-p inp))
+      ((p/PlanTopN inp _ _ _) (dw-serial-mp-or-q6-p inp))
+      ((p/PlanHashAgg inp gcs _) (or (and (fx= (pvec-len gcs) 0) (scan-filt-p inp)) (mp-spine-2p inp)))
+      (_ nil)))
+
+  ;; Evaluate a filtered global PlanScan agg at nw=1 via fixed data-block reduction (or fall back to sv/dw-vec-eval-plan).
+  (def dw-try-serial-scan-glob ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (tn str) (proj (pvec i64)) (pred (? p/DwPred))
+                                (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)) (orig p/DwPlan))
+                               -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+    (if (and (fx= (pvec-len gcs) 0) (not (null pred)) (map-has tables tn))
+      (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+             (tbl (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+             (sc (c/dwtable-schema tbl)))
+        (if (sv/dw-vec-identity-proj-p proj (s/dw-schema-col-count sc))
+          (dw-par-glob-filt-agg 1 cfg tables (p/PlanScan tn proj pred) tbl sc (c/dwtable-stripes tbl) pred gcs aggs)
+          (sv/dw-vec-eval-plan cfg tables orig)))
+      (sv/dw-vec-eval-plan cfg tables orig))))
