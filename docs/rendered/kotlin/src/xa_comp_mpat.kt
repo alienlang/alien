@@ -3070,15 +3070,15 @@ fun xaMpatPushItems(ritems: Any?, rem: Any?): Any? {
     }
 }
 
-// Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-// field's sub-pattern; returns `(slot . stk)`.
+// Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+// `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 fun xaMpatPslotItem(it: Any?, rem: Any?, full: Any?): Any? {
     when {
         xaProperListP(it) == null -> {
             return Pair(null, rem)
         }
         xaListLen(it) == 4L -> {
-            return Pair(listOf("D", nth(3L, it)), rem)
+            return Pair(listOf("D", nth(3L, it)), if (full != null) Pair(Pair(nth(2L, it), "p"), rem) else rem)
         }
         xaListLen(it) == 3L -> {
             return Pair(null, Pair(Pair(nth(2L, it), "p"), rem))
@@ -3144,15 +3144,20 @@ fun xaMpatPslotsFull(p: Any?): Any? {
     return xaMpatPslotsLoop(listOf(Pair(p, "p")), null, true)
 }
 
-// Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-// sub-pattern; returns `(item . vals)`.
+// Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+// mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 fun xaMpatPfillItem(it: Any?, vals: Any?, full: Any?): Any? {
     when {
         xaProperListP(it) == null -> {
             return Pair(it, vals)
         }
         xaListLen(it) == 4L -> {
-            return Pair(listOf(nth(0L, it), nth(1L, it), nth(2L, it), vals.first), vals.second)
+            if (full != null) {
+                val r = xaMpatPfillEval(nth(2L, it), vals.second, null, full)
+                return Pair(listOf(nth(0L, it), nth(1L, it), r.first, vals.first), r.second)
+            } else {
+                return Pair(listOf(nth(0L, it), nth(1L, it), nth(2L, it), vals.first), vals.second)
+            }
         }
         xaListLen(it) == 3L -> {
             val r = xaMpatPfillEval(nth(2L, it), vals, null, full)

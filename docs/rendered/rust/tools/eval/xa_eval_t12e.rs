@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 107 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1548,14 +1548,209 @@ fn xae_t12e_wr_fix(node: Val, env: Val, smap: Val, tpset: Val) -> Val {
 }
 
 /// Shadows every variable symbol of a pattern in write-check scope `env`.
+/// Extracts the keyword name `:k` of a record pattern key symbol, or nil.
+// local
+fn xae_t12e_kw_name(x: Val) -> Val {
+    if (symbolp(x) && (!x.is_none()) && (!(al_eq(x, true)))) {
+        let s = x.to_string();
+        if ((s.len() >= 2) && (al_at(s, 0) == 58)) {
+            s
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping keys and defaults.
+pub fn xae_t12e_pat_rec_items(its: Val, stk: Val) -> Val {
+    if (!pairp(its)) {
+        stk
+    } else {
+        let it = head(its);
+        if (!(pairp(it) && al_truthy(&(xae_proper_list_p(it))))) {
+            xae_t12e_pat_rec_items(tail(its), stk)
+        } else {
+            let n = xae_proper_list_len_loop(it, 0);
+            if ((n == 1) && al_truthy(&(xae_t12e_kw_name(head(it))))) {
+                let kw = xae_t12e_kw_name(head(it));
+                xae_t12e_pat_rec_items(tail(its), cons(
+                    string_to_symbol((&kw[1..kw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    stk
+                ))
+            } else if (n == 2) {
+                xae_t12e_pat_rec_items(tail(its), cons(nth(1, it), stk))
+            } else if ((n == 3) || (n == 4)) {
+                xae_t12e_pat_rec_items(tail(its), cons(nth(2, it), stk))
+            } else {
+                xae_t12e_pat_rec_items(tail(its), stk)
+            }
+        }
+    }
+}
+
+/// Collects record default expressions `("D" expr)` and type pattern annotations `("T" texpr)` from a pattern stack.
+// local
+fn xae_t12e_pat_slots_l(stk: Val, acc: Val) -> Val {
+    if (!pairp(stk)) {
+        reverse(acc)
+    } else {
+        let p = head(stk);
+        let rem = tail(stk);
+        if (!(pairp(p) && symbolp(head(p)) && (!head(p).is_none()) && al_truthy(&(xae_proper_list_p(p))))) {
+            xae_t12e_pat_slots_l(rem, acc)
+        } else {
+            let hs = string_downcase(head(p).to_string());
+            if ((hs == "quote") || (hs == "__xa_vec_lit")) {
+                xae_t12e_pat_slots_l(rem, acc)
+            } else if ((hs == ":") && (xae_proper_list_len_loop(p, 0) == 3)) {
+                xae_t12e_pat_slots_l(cons(nth(1, p), rem), cons(vec!["T", nth(2, p)], acc))
+            } else if (hs == "record") {
+                xae_t12e_pat_slots_rec(tail(p), rem, acc)
+            } else {
+                xae_t12e_pat_slots_l(xae_t12_push_elems(tail(p), rem), acc)
+            }
+        }
+    }
+}
+
+/// Steps through `(record ...)` items collecting default expressions and pushing nested sub-patterns for `xae-t12e-pat-slots-l`.
+// local
+fn xae_t12e_pat_slots_rec(its: Val, rem: Val, acc: Val) -> Val {
+    if (!pairp(its)) {
+        xae_t12e_pat_slots_l(rem, acc)
+    } else {
+        let it = head(its);
+        if (!(pairp(it) && al_truthy(&(xae_proper_list_p(it))))) {
+            xae_t12e_pat_slots_rec(tail(its), rem, acc)
+        } else {
+            let n = xae_proper_list_len_loop(it, 0);
+            if (n == 4) {
+                xae_t12e_pat_slots_rec(tail(its), rem, cons(vec!["D", nth(3, it)], acc))
+            } else if (n == 3) {
+                xae_t12e_pat_slots_rec(tail(its), cons(nth(2, it), rem), acc)
+            } else if (n == 2) {
+                xae_t12e_pat_slots_rec(tail(its), cons(nth(1, it), rem), acc)
+            } else {
+                xae_t12e_pat_slots_rec(tail(its), rem, acc)
+            }
+        }
+    }
+}
+
+/// Pushes record default expressions and inline type-pattern specs of `pat` onto the free-variable scan worklist under `sc`.
+pub fn xae_t12e_fv_push_pat_code(pat: Val, sc: Val, smap: Val, stk: Val) -> Val {
+    xae_t12e_fv_push_slots(xae_t12e_pat_slots_l(vec![pat], None), sc, smap, stk)
+}
+
+/// Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-fv-push-pat-code`.
+// local
+fn xae_t12e_fv_push_slots(slots: Val, sc: Val, smap: Val, stk: Val) -> Val {
+    if (!pairp(slots)) {
+        stk
+    } else {
+        let s = head(slots);
+        xae_t12e_fv_push_slots(tail(slots), sc, smap, (if (head(s) == "D") { cons(cons(nth(1, s), sc), stk) } else { (if (head(s) == "T") { xae_t12_fv_push_spec(nth(1, s), sc, smap, stk) } else { stk }) }))
+    }
+}
+
+/// Pushes record default expressions and inline type-pattern specs of `pat` onto the hygiene scan worklist under `env`.
+pub fn xae_t12e_sc_push_pat_code(pat: Val, env: Val, smap: Val, stk: Val) -> Val {
+    xae_t12e_sc_push_slots(xae_t12e_pat_slots_l(vec![pat], None), env, smap, stk)
+}
+
+/// Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-sc-push-pat-code`.
+// local
+fn xae_t12e_sc_push_slots(slots: Val, env: Val, smap: Val, stk: Val) -> Val {
+    if (!pairp(slots)) {
+        stk
+    } else {
+        let s = head(slots);
+        xae_t12e_sc_push_slots(tail(slots), env, smap, (if (head(s) == "D") { cons(cons(nth(1, s), env), stk) } else { (if (head(s) == "T") { xae_t12_sc_push_spec(nth(1, s), env, stk, smap) } else { stk }) }))
+    }
+}
+
+/// Shadows every variable bound by a pattern (handling `record` puns/sub-patterns and `(: pat T)` without shadowing defaults).
 // local
 fn xae_t12e_wr_shadow_pat(pat: Val, env: Val) -> Val {
-    if (symbolp(pat) && (!pat.is_none())) {
-        map_put(env, string_downcase(pat.to_string()), sym("shadow"))
-    } else if pairp(pat) {
-        xae_t12e_wr_shadow_pat(tail(pat), xae_t12e_wr_shadow_pat(head(pat), env))
-    } else {
+    xae_t12e_wr_shadow_stk(vec![pat], env)
+}
+
+/// Explicit-stack worker for `xae-t12e-wr-shadow-pat`.
+// local
+fn xae_t12e_wr_shadow_stk(stk: Val, env: Val) -> Val {
+    if (!pairp(stk)) {
         env
+    } else if pairp(head(stk)) {
+        let p = head(stk);
+        let hs = if (symbolp(head(p)) && (!head(p).is_none())) {
+            string_downcase(head(p).to_string())
+        } else {
+            ""
+        };
+        if ((hs == "quote") || (hs == "__xa_vec_lit")) {
+            xae_t12e_wr_shadow_stk(tail(stk), env)
+        } else if (hs == "record") {
+            xae_t12e_wr_shadow_stk(xae_t12e_pat_rec_items(tail(p), tail(stk)), env)
+        } else if ((hs == ":") && al_truthy(&(xae_proper_list_p(p))) && (xae_proper_list_len_loop(p, 0) == 3)) {
+            xae_t12e_wr_shadow_stk(cons(nth(1, p), tail(stk)), env)
+        } else {
+            xae_t12e_wr_shadow_stk(cons(head(p), cons(tail(p), tail(stk))), env)
+        }
+    } else if (symbolp(head(stk)) && (!head(stk).is_none())) {
+        xae_t12e_wr_shadow_stk(tail(stk), map_put(env, string_downcase(head(stk).to_string()), sym("shadow")))
+    } else {
+        xae_t12e_wr_shadow_stk(tail(stk), env)
+    }
+}
+
+/// Rewrites record default expressions inside a pattern under outer scope `env`.
+// local
+fn xae_t12e_wr_pat(pat: Val, env: Val, smap: Val, tpset: Val) -> Val {
+    if (!(pairp(pat) &&
+        symbolp(head(pat)) &&
+        (!head(pat).is_none()) &&
+        al_truthy(&(xae_proper_list_p(pat))))) {
+        pat
+    } else {
+        let hs = string_downcase(head(pat).to_string());
+        if ((hs == "quote") || (hs == "__xa_vec_lit")) {
+            pat
+        } else if (hs == "record") {
+            cons(head(pat), xae_t12e_wr_pat_rec(tail(pat), env, smap, tpset, None))
+        } else if ((hs == ":") && (xae_proper_list_len_loop(pat, 0) == 3)) {
+            vec![head(pat), xae_t12e_wr_pat(nth(1, pat), env, smap, tpset), nth(2, pat)]
+        } else {
+            cons(head(pat), xae_t12e_wr_pat_list(tail(pat), env, smap, tpset, None))
+        }
+    }
+}
+
+/// Rewrites sub-patterns of a compound pattern for `xae-t12e-wr-pat`.
+// local
+fn xae_t12e_wr_pat_list(ps: Val, env: Val, smap: Val, tpset: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        xae_rev_onto(acc, ps)
+    } else {
+        xae_t12e_wr_pat_list(tail(ps), env, smap, tpset, cons(xae_t12e_wr_pat(head(ps), env, smap, tpset), acc))
+    }
+}
+
+/// Rewrites record field items inside a pattern, applying write-checks to `(:k :opt b dflt)` default expressions.
+// local
+fn xae_t12e_wr_pat_rec(its: Val, env: Val, smap: Val, tpset: Val, acc: Val) -> Val {
+    if (!pairp(its)) {
+        xae_rev_onto(acc, its)
+    } else {
+        let it = head(its);
+        if (!(pairp(it) && al_truthy(&(xae_proper_list_p(it))))) {
+            xae_t12e_wr_pat_rec(tail(its), env, smap, tpset, cons(it, acc))
+        } else {
+            let n = xae_proper_list_len_loop(it, 0);
+            let nit = (if (n == 4) { vec![nth(0, it), nth(1, it), nth(2, it), xae_t12e_wr_expr(nth(3, it), env, smap, tpset)] } else { (if (n == 3) { vec![nth(0, it), nth(1, it), xae_t12e_wr_pat(nth(2, it), env, smap, tpset)] } else { (if (n == 2) { vec![nth(0, it), xae_t12e_wr_pat(nth(1, it), env, smap, tpset)] } else { it }) }) });
+            xae_t12e_wr_pat_rec(tail(its), env, smap, tpset, cons(nit, acc))
+        }
     }
 }
 
@@ -1612,7 +1807,7 @@ fn xae_t12e_wr_cond(cls: Val, env: Val, smap: Val, tpset: Val, acc: Val) -> Val 
     }
 }
 
-/// Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+/// Rewrites `case`/`match`/`recv-match` clauses, rewriting record pattern defaults and shadowing pattern vars when `pat-p`.
 // local
 fn xae_t12e_wr_cls(cls: Val, env: Val, pat_p: bool, smap: Val, tpset: Val, acc: Val) -> Val {
     if (!pairp(cls)) {
@@ -1620,8 +1815,9 @@ fn xae_t12e_wr_cls(cls: Val, env: Val, pat_p: bool, smap: Val, tpset: Val, acc: 
     } else {
         let cl = head(cls);
         if pairp(cl) {
+            let npat = (if al_truthy(&(pat_p)) { xae_t12e_wr_pat(head(cl), env, smap, tpset) } else { head(cl) });
             let cenv = (if al_truthy(&(pat_p)) { xae_t12e_wr_shadow_pat(head(cl), env) } else { env });
-            xae_t12e_wr_cls(tail(cls), env, pat_p, smap, tpset, cons(cons(head(cl), xae_t12e_wr_exprs(tail(cl), cenv, smap, tpset, None)), acc))
+            xae_t12e_wr_cls(tail(cls), env, pat_p, smap, tpset, cons(cons(npat, xae_t12e_wr_exprs(tail(cl), cenv, smap, tpset, None)), acc))
         } else {
             xae_t12e_wr_cls(tail(cls), env, pat_p, smap, tpset, cons(cl, acc))
         }
@@ -1734,22 +1930,23 @@ fn xae_t12e_wr_expr(e: Val, env: Val, smap: Val, tpset: Val) -> Val {
             pairp(args) &&
             pairp(tail(args)) &&
             pairp(tail(tail(args)))) {
+            let npat = xae_t12e_wr_pat(head(args), env, smap, tpset);
             let benv = xae_t12e_wr_shadow_pat(head(args), env);
             let ne = xae_t12e_wr_expr(head(tail(args)), env, smap, tpset);
             if (hs == "if-match") {
                 if pairp(tail(tail(tail(args)))) {
                     vec![
                         hd,
-                        head(args),
+                        npat,
                         ne,
                         xae_t12e_wr_expr(nth(2, args), benv, smap, tpset),
                         xae_t12e_wr_expr(nth(3, args), env, smap, tpset)
                     ]
                 } else {
-                    vec![hd, head(args), ne, xae_t12e_wr_expr(nth(2, args), benv, smap, tpset)]
+                    vec![hd, npat, ne, xae_t12e_wr_expr(nth(2, args), benv, smap, tpset)]
                 }
             } else {
-                cons(hd, cons(head(args), cons(ne, xae_t12e_wr_exprs(tail(tail(args)), benv, smap, tpset, None))))
+                cons(hd, cons(npat, cons(ne, xae_t12e_wr_exprs(tail(tail(args)), benv, smap, tpset, None))))
             }
         } else {
             xae_t12e_wr_fix(xae_t12e_wr_exprs(e, env, smap, tpset, None), env, smap, tpset)

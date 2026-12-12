@@ -1633,6 +1633,8 @@ func xaeT12FvBinderHeadP(_ s: String) -> Bool {
         s == "mv-let" ||
         s == "if-some" ||
         s == "when-some" ||
+        s == "if-match" ||
+        s == "when-match" ||
         s == "case" ||
         s == "match" ||
         s == "recv-match" ||
@@ -1846,6 +1848,7 @@ func xaeT12FvPatVarP(_ x: Any?, _ smap: Any?) -> Bool {
             return (!(s == "_") &&
                 !(s == "t") &&
                 !(s == "nil") &&
+                (Int64(s.count) == 0 || !(s[0] == 58)) &&
                 stringFind(s, "/", 0) < 0 &&
                 (xaeDvarLookup(x, smap)) == nil &&
                 (smap[sym("__t12var:" + s)]) == nil)
@@ -1900,20 +1903,20 @@ func xaeT12PutVars(_ vs: Any?, _ smap: Any?) -> Any? {
     }
 }
 
-/// Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
-/// pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
-/// binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+/// Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+/// type patterns without treating keys, default expressions, or types as binders.
 func xaeT12FvPatNames(_ stk: Any?, _ smap: Any?, _ sc: Any?) -> Any? {
     if !pairp(stk) {
         return sc
     } else if pairp(stk.0) {
         let p = stk.0
-        if (!(symbolp(p.0) && p.0 != nil) ||
-            ({
-                let hs = stringDowncase(String(p.0))
-                return (hs == "quote" || hs == "__xa_vec_lit")
-            }())) {
+        let hs = ((symbolp(p.0) && p.0 != nil) ? stringDowncase(String(p.0)) : "")
+        if (hs == "" || hs == "quote" || hs == "__xa_vec_lit") {
             return xaeT12FvPatNames(stk.1, smap, sc)
+        } else if hs == "record" {
+            return xaeT12FvPatNames(xaeT12ePatRecItems(p.1, stk.1), smap, sc)
+        } else if (hs == ":" && xaeProperListP(p) != nil && xaeProperListLenLoop(p, 0) == 3) {
+            return xaeT12FvPatNames((nth(1, p), stk.1), smap, sc)
         } else {
             return xaeT12FvPatNames(xaeT12PushElems(p.1, stk.1), smap, sc)
         }
@@ -1983,7 +1986,12 @@ func xaeT12FvPushClauses(_ cls: Any?, _ sc: Any?, _ mode: Int64, _ smap: Any?, _
             sc,
             mode,
             smap,
-            xaeT12FvPushBody(cls.0.1, xaeT12ClauseBinds(cls.0.0, smap, sc), stk)
+            xaeT12eFvPushPatCode(
+                cls.0.0,
+                sc,
+                smap,
+                xaeT12FvPushBody(cls.0.1, xaeT12ClauseBinds(cls.0.0, smap, sc), stk)
+            )
         )
     }
 }
@@ -2261,6 +2269,19 @@ func xaeT12FvPushBinder(_ e: Any?, _ sc: Any?, _ smap: Any?, _ rem: Any?) -> Any
             true,
             smap,
             xaeT12FvPushInitsSeq(sbs, sc, xaeT12FvPushBody(thenEs, snsc, xaeT12FvPushBody(elseEs, sc, rem)))
+        )
+    } else if (hs == "if-match" || hs == "when-match") {
+        let pat = xaeT12NthOr(1, e)
+        let scrut = xaeT12NthOr(2, e)
+        let rest = xaeT12Tail(3, e)
+        let psc = xaeT12ClauseBinds(pat, smap, sc)
+        let thenEs = (hs == "if-match" ? (pairp(rest) ? [rest.0] : nil) : rest)
+        let elseEs = ((hs == "if-match" && pairp(rest)) ? rest.1 : nil)
+        return xaeT12eFvPushPatCode(
+            pat,
+            sc,
+            smap,
+            ((scrut, sc), xaeT12FvPushBody(thenEs, psc, xaeT12FvPushBody(elseEs, sc, rem)))
         )
     } else if (hs == "bind" || hs == "mv-let") {
         return xaeT12FvPushVarSpecs(
@@ -3574,6 +3595,19 @@ func xaeT12ScPush(_ x: Any?, _ hs: String, _ env: Any?, _ stk: Any?, _ smap: Any
             ((xaeT12NthOr(2, x), env), xaeT12ScPushList(xaeT12Tail(3, x), benv, stk)),
             smap
         )
+    } else if (hs == "if-match" || hs == "when-match") {
+        let pat = xaeT12NthOr(1, x)
+        let scrut = xaeT12NthOr(2, x)
+        let rest = xaeT12Tail(3, x)
+        let penv = (xaeT12ClauseBinds(pat, smap, env.0), env.1)
+        let thenEs = (hs == "if-match" ? (pairp(rest) ? [rest.0] : nil) : rest)
+        let elseEs = ((hs == "if-match" && pairp(rest)) ? rest.1 : nil)
+        return xaeT12eScPushPatCode(
+            pat,
+            env,
+            smap,
+            ((scrut, env), xaeT12ScPushList(thenEs, penv, xaeT12ScPushList(elseEs, env, stk)))
+        )
     } else if hs == "match" {
         return ((xaeT12NthOr(1, x), env), xaeT12ScPushCls(xaeT12Tail(2, x), env, stk, smap))
     } else if hs == "recv-match" {
@@ -3867,7 +3901,12 @@ func xaeT12ScPushCls(_ cls: Any?, _ env: Any?, _ stk: Any?, _ smap: Any?) -> Any
         return xaeT12ScPushCls(
             cls.1,
             env,
-            xaeT12ScPushList(cls.0.1, (xaeT12ClauseBinds(cls.0.0, smap, env.0), env.1), stk),
+            xaeT12eScPushPatCode(
+                cls.0.0,
+                env,
+                smap,
+                xaeT12ScPushList(cls.0.1, (xaeT12ClauseBinds(cls.0.0, smap, env.0), env.1), stk)
+            ),
             smap
         )
     }

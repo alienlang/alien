@@ -1923,6 +1923,8 @@ func xaeT12FvBinderHeadP(s string) bool {
 		alEqual(s, "mv-let") ||
 		alEqual(s, "if-some") ||
 		alEqual(s, "when-some") ||
+		alEqual(s, "if-match") ||
+		alEqual(s, "when-match") ||
 		alEqual(s, "case") ||
 		alEqual(s, "match") ||
 		alEqual(s, "recv-match") ||
@@ -2140,6 +2142,7 @@ func xaeT12FvPatVarP(x any, smap any) bool {
 			return ((!(alEqual(s, "_"))) &&
 				(!(alEqual(s, "t"))) &&
 				(!(alEqual(s, "nil"))) &&
+				((alLen(s) == 0) || (!(alAt(s, 0) == 58))) &&
 				(stringFind(s, "/", 0) < 0) &&
 				(xaeDvarLookup(x, smap) == nil) &&
 				(alGet(smap, alSym(alCat("__t12var:", s))) == nil))
@@ -2194,20 +2197,20 @@ func xaeT12PutVars(vs any, smap any) any {
 	}
 }
 
-// Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
-// pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
-// binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+// Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+// type patterns without treating keys, default expressions, or types as binders.
 func xaeT12FvPatNames(stk any, smap any, sc any) any {
 	if (!pairp(stk)) {
 		return sc
 	} else if pairp(alHead(stk)) {
 		p := alHead(stk)
-		if ((!(symbolp(alHead(p)) && (!(alHead(p) == nil)))) ||
-			alTruthy(func() any {
-				hs := stringDowncase(alStr(alHead(p)))
-				return (alEqual(hs, "quote") || alEqual(hs, "__xa_vec_lit"))
-			}())) {
+		hs := func() any { if (symbolp(alHead(p)) && (!(alHead(p) == nil))) { return stringDowncase(alStr(alHead(p))) }; return "" }()
+		if (alEqual(hs, "") || alEqual(hs, "quote") || alEqual(hs, "__xa_vec_lit")) {
 			return xaeT12FvPatNames(alTail(stk), smap, sc)
+		} else if alEqual(hs, "record") {
+			return xaeT12FvPatNames(xaeT12ePatRecItems(alTail(p), alTail(stk)), smap, sc)
+		} else if (alEqual(hs, ":") && alTruthy(xaeProperListP(p)) && (xaeProperListLenLoop(p, 0) == 3)) {
+			return xaeT12FvPatNames(alCons(nth(1, p), alTail(stk)), smap, sc)
 		} else {
 			return xaeT12FvPatNames(xaeT12PushElems(alTail(p), alTail(stk)), smap, sc)
 		}
@@ -2284,7 +2287,12 @@ func xaeT12FvPushClauses(cls any, sc any, mode int64, smap any, stk any) any {
 			sc,
 			mode,
 			smap,
-			xaeT12FvPushBody(alTail(alHead(cls)), xaeT12ClauseBinds(alHead(alHead(cls)), smap, sc), stk),
+			xaeT12eFvPushPatCode(
+				alHead(alHead(cls)),
+				sc,
+				smap,
+				xaeT12FvPushBody(alTail(alHead(cls)), xaeT12ClauseBinds(alHead(alHead(cls)), smap, sc), stk),
+			),
 		)
 	}
 }
@@ -2595,6 +2603,19 @@ func xaeT12FvPushBinder(e any, sc any, smap any, rem any) any {
 			true,
 			smap,
 			xaeT12FvPushInitsSeq(sbs, sc, xaeT12FvPushBody(thenEs, snsc, xaeT12FvPushBody(elseEs, sc, rem))),
+		)
+	} else if (alEqual(hs, "if-match") || alEqual(hs, "when-match")) {
+		pat := xaeT12NthOr(1, e)
+		scrut := xaeT12NthOr(2, e)
+		rest := xaeT12Tail(3, e)
+		psc := xaeT12ClauseBinds(pat, smap, sc)
+		thenEs := func() any { if alEqual(hs, "if-match") { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+		elseEs := func() any { if (alEqual(hs, "if-match") && pairp(rest)) { return alTail(rest) }; return nil }()
+		return xaeT12eFvPushPatCode(
+			pat,
+			sc,
+			smap,
+			alCons(alCons(scrut, sc), xaeT12FvPushBody(thenEs, psc, xaeT12FvPushBody(elseEs, sc, rem))),
 		)
 	} else if (alEqual(hs, "bind") || alEqual(hs, "mv-let")) {
 		return xaeT12FvPushVarSpecs(
@@ -3972,6 +3993,19 @@ func xaeT12ScPush(x any, hs string, env any, stk any, smap any) any {
 			alCons(alCons(xaeT12NthOr(2, x), env), xaeT12ScPushList(xaeT12Tail(3, x), benv, stk)),
 			smap,
 		)
+	} else if (alEqual(hs, "if-match") || alEqual(hs, "when-match")) {
+		pat := xaeT12NthOr(1, x)
+		scrut := xaeT12NthOr(2, x)
+		rest := xaeT12Tail(3, x)
+		penv := alCons(xaeT12ClauseBinds(pat, smap, alHead(env)), alTail(env))
+		thenEs := func() any { if alEqual(hs, "if-match") { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+		elseEs := func() any { if (alEqual(hs, "if-match") && pairp(rest)) { return alTail(rest) }; return nil }()
+		return xaeT12eScPushPatCode(
+			pat,
+			env,
+			smap,
+			alCons(alCons(scrut, env), xaeT12ScPushList(thenEs, penv, xaeT12ScPushList(elseEs, env, stk))),
+		)
 	} else if alEqual(hs, "match") {
 		return alCons(alCons(xaeT12NthOr(1, x), env), xaeT12ScPushCls(xaeT12Tail(2, x), env, stk, smap))
 	} else if alEqual(hs, "recv-match") {
@@ -4311,10 +4345,15 @@ func xaeT12ScPushCls(cls any, env any, stk any, smap any) any {
 		return xaeT12ScPushCls(
 			alTail(cls),
 			env,
-			xaeT12ScPushList(
-				alTail(alHead(cls)),
-				alCons(xaeT12ClauseBinds(alHead(alHead(cls)), smap, alHead(env)), alTail(env)),
-				stk,
+			xaeT12eScPushPatCode(
+				alHead(alHead(cls)),
+				env,
+				smap,
+				xaeT12ScPushList(
+					alTail(alHead(cls)),
+					alCons(xaeT12ClauseBinds(alHead(alHead(cls)), smap, alHead(env)), alTail(env)),
+					stk,
+				),
 			),
 			smap,
 		)

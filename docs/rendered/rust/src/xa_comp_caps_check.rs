@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2652,24 +2652,6 @@ pub fn xa_rstl_split(args: Val, k: Val, acc: Val) -> Val {
     }
 }
 
-/// Builds `(nth i tmp)` accessors for the fixed arguments an `apply` rest list still has to supply.
-pub fn xa_rstl_nths(tmp: Val, i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        reverse(acc)
-    } else {
-        xa_rstl_nths(tmp, (i + 1), n, cons(vec![sym("__xa_b_nth"), i, tmp], acc))
-    }
-}
-
-/// Builds `(cdr (cdr ... tmp))` dropping the `n` leading elements an `apply` rest list spends on fixed arguments.
-pub fn xa_rstl_cdrs(e: Val, n: Val) -> Val {
-    if (n <= 0) {
-        e
-    } else {
-        xa_rstl_cdrs(vec![sym("__xa_b_cdr"), e], (n - 1))
-    }
-}
-
 /// Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
 /// `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
 pub fn xa_rstl_rebuild(shape: Val, args: Val) -> Val {
@@ -2765,48 +2747,67 @@ pub fn xa_rstl_apply_names(lead: Val, i: Val, acc: Val) -> Val {
     }
 }
 
+/// Temporary symbol holding the i-th tail cursor (`__xa_rest_apply_tail` for 0, `__xa_rest_apply_t<i>` for i > 0).
+pub fn xa_rstl_tail_sym(i: Val) -> Val {
+    if (i == 0) {
+        sym("__xa_rest_apply_tail")
+    } else {
+        string_to_symbol(concat("__xa_rest_apply_t", i.to_string()))
+    }
+}
+
+/// Builds the fixed-argument extractions `(__xa_b_car t_0) ... (__xa_b_car t_{n-1})` from the narrowed tail cursors.
+pub fn xa_rstl_step_cars(i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        xa_rstl_step_cars((i + 1), n, cons(vec![sym("__xa_b_car"), xa_rstl_tail_sym(i)], acc))
+    }
+}
+
 /// Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
 /// exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
-/// `xa-try` sees the same message in every mode. A tail that is not a proper list never reaches here:
-/// `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
-pub fn xa_rstl_apply_err(shape: Val, k: Val, nlead: Val) -> Val {
+/// `xa-try` sees the same message in every mode. Using the constant count `got` avoids emitting a `len` call
+/// on an un-narrowed non-list tail inside dead branches.
+pub fn xa_rstl_apply_err_n(shape: Val, k: Val, got: Val) -> Val {
     vec![
         sym("__xa_b_error"),
-        vec![
-            sym("__xa_b_cat"),
-            vec![
-                sym("__xa_b_cat"),
-                concat("Arity mismatch: ", concat((if (head(shape) == "d") { tail(shape).to_string() } else { "function" }), concat(" expects at least ", concat(k.to_string(), (if (k == 1) { " argument, got " } else { " arguments, got " }))))),
-                vec![
-                    sym("__xa_b_number-to-string"),
-                    vec![sym("__xa_b_fx+"), nlead, vec![sym("__xa_b_len"), sym("__xa_rest_apply_tail")]]
-                ]
-            ],
-            "\n"
-        ]
+        concat("Arity mismatch: ", concat((if (head(shape) == "d") { tail(shape).to_string() } else { "function" }), concat(" expects at least ", concat(k.to_string(), concat((if (k == 1) { " argument, got " } else { " arguments, got " }), concat(got.to_string(), "\n"))))))
     ]
 }
 
+/// Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
+/// variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
+pub fn xa_rstl_apply_short_loop(shape: Val, k: Val, nlead: Val, i: Val, acc: Val) -> Val {
+    if (i < 0) {
+        acc
+    } else {
+        let ti = xa_rstl_tail_sym(i);
+        let chk = vec![sym("if"), vec![sym("__xa_b_pairp"), ti], acc, xa_rstl_apply_err_n(shape, k, (nlead + i))];
+        let step = if (i > 0) {
+            vec![sym("let"), vec![vec![ti, vec![sym("__xa_b_cdr"), xa_rstl_tail_sym((i - 1))]]], chk]
+        } else {
+            chk
+        };
+        xa_rstl_apply_short_loop(shape, k, nlead, (i - 1), step)
+    }
+}
+
 /// Rewrites `(apply f a1 ... an L)` when `L` still has to supply `need` fixed arguments: temporaries bind
-/// the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a second
-/// guard rejects a list too short to cover the fixed parameters, and the remaining elements of `L` become
-/// the missing fixed arguments plus the packed rest list.
+/// the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a nested
+/// `pairp` ladder narrows each cursor and rejects a short list, and each cursor supplies one fixed argument
+/// plus the final packed rest list.
 pub fn xa_rstl_apply_narrow(shape: Val, lead: Val, need: Val, tail_2: Val, proper: Val) -> Val {
     let nlead = xa_list_len(lead);
     let bnds = xa_append_fast(xa_rstl_apply_bnds(lead, 0, None), vec![vec![sym("__xa_rest_apply_tail"), tail_2]]);
     let call = xa_rstl_rebuild(shape, xa_append_fast(
         xa_rstl_apply_names(lead, 0, None),
         xa_append_fast(
-            xa_rstl_nths(sym("__xa_rest_apply_tail"), 0, need, None),
-            vec![xa_rstl_cdrs(sym("__xa_rest_apply_tail"), need)]
+            xa_rstl_step_cars(0, need, None),
+            vec![vec![sym("__xa_b_cdr"), xa_rstl_tail_sym((need - 1))]]
         )
     ));
-    let short = vec![
-        sym("if"),
-        vec![sym("__xa_b_pairp"), xa_rstl_cdrs(sym("__xa_rest_apply_tail"), (need - 1))],
-        call,
-        xa_rstl_apply_err(shape, (nlead + need), nlead)
-    ];
+    let short = xa_rstl_apply_short_loop(shape, (nlead + need), nlead, (need - 1), call);
     vec![sym("let*"), bnds, xa_rstl_apply_guard(short, proper)]
 }
 
