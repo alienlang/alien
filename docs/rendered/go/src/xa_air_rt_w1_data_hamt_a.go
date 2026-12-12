@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 29 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10356,65 +10356,7 @@ func xaAirRtW1dHamtPart15() any {
 						},
 						[]any{
 							alSym("if"),
-							[]any{alSym("=="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
-							[]any{
-								alSym("while"),
-								[]any{alSym("=="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
-								[]any{
-									alSym("let"),
-									[]any{
-										[]any{
-											alSym("ew"),
-											alSym("i64"),
-											[]any{
-												alSym("val->i64"),
-												[]any{
-													alSym("loadx"),
-													alSym("val"),
-													[]any{alSym("i64->ptr"), alSym("cur_w")},
-													[]any{alSym("and"), alSym("h"), 31},
-													8,
-													11,
-												},
-											},
-										},
-									},
-									[]any{
-										alSym("if"),
-										[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
-										[]any{
-											alSym("let"),
-											[]any{
-												[]any{
-													alSym("hit"),
-													alSym("b1"),
-													[]any{
-														alSym("=="),
-														[]any{
-															alSym("val->i64"),
-															[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
-														},
-														alSym("kw"),
-													},
-												},
-												[]any{
-													alSym("v"),
-													alSym("val"),
-													[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
-												},
-											},
-											[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
-										},
-									},
-									[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
-									[]any{alSym("set!"), alSym("h"), []any{alSym("shr"), alSym("h"), 5}},
-									[]any{
-										alSym("set!"),
-										alSym("bm"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_w")}, 3},
-									},
-								},
-							},
+							[]any{alSym("!="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
 							[]any{
 								alSym("let"),
 								[]any{
@@ -10494,6 +10436,60 @@ func xaAirRtW1dHamtPart15() any {
 											[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
 										},
 									},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("ew"),
+										alSym("i64"),
+										[]any{
+											alSym("val->i64"),
+											[]any{
+												alSym("loadx"),
+												alSym("val"),
+												[]any{alSym("i64->ptr"), alSym("cur_w")},
+												[]any{alSym("and"), alSym("h"), 31},
+												8,
+												11,
+											},
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("hit"),
+												alSym("b1"),
+												[]any{
+													alSym("=="),
+													[]any{
+														alSym("val->i64"),
+														[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+													},
+													alSym("kw"),
+												},
+											},
+											[]any{
+												alSym("v"),
+												alSym("val"),
+												[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
+											},
+										},
+										[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
+									},
+								},
+								[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
+								[]any{alSym("set!"), alSym("h"), []any{alSym("shr"), alSym("h"), 5}},
+								[]any{
+									alSym("set!"),
+									alSym("bm"),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_w")}, 3},
 								},
 							},
 						},
@@ -10649,58 +10645,7 @@ func xaAirRtW1dHamtPart15() any {
 						},
 						[]any{
 							alSym("if"),
-							[]any{alSym("=="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
-							[]any{
-								alSym("while"),
-								[]any{alSym("=="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
-								[]any{
-									alSym("let"),
-									[]any{
-										[]any{
-											alSym("ew"),
-											alSym("i64"),
-											[]any{
-												alSym("val->i64"),
-												[]any{
-													alSym("loadx"),
-													alSym("val"),
-													[]any{alSym("i64->ptr"), alSym("cur_w")},
-													[]any{alSym("and"), alSym("h"), 31},
-													8,
-													11,
-												},
-											},
-										},
-									},
-									[]any{
-										alSym("if"),
-										[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
-										[]any{
-											alSym("ret"),
-											[]any{
-												alSym("select"),
-												[]any{
-													alSym("=="),
-													[]any{
-														alSym("val->i64"),
-														[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
-													},
-													alSym("kw"),
-												},
-												[]any{alSym("true")},
-												[]any{nil},
-											},
-										},
-									},
-									[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
-									[]any{alSym("set!"), alSym("h"), []any{alSym("shr"), alSym("h"), 5}},
-									[]any{
-										alSym("set!"),
-										alSym("bm"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_w")}, 3},
-									},
-								},
-							},
+							[]any{alSym("!="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
 							[]any{
 								alSym("let"),
 								[]any{
@@ -10773,6 +10718,53 @@ func xaAirRtW1dHamtPart15() any {
 											},
 										},
 									},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("ew"),
+										alSym("i64"),
+										[]any{
+											alSym("val->i64"),
+											[]any{
+												alSym("loadx"),
+												alSym("val"),
+												[]any{alSym("i64->ptr"), alSym("cur_w")},
+												[]any{alSym("and"), alSym("h"), 31},
+												8,
+												11,
+											},
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
+									[]any{
+										alSym("ret"),
+										[]any{
+											alSym("select"),
+											[]any{
+												alSym("=="),
+												[]any{
+													alSym("val->i64"),
+													[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+												},
+												alSym("kw"),
+											},
+											[]any{alSym("true")},
+											[]any{nil},
+										},
+									},
+								},
+								[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
+								[]any{alSym("set!"), alSym("h"), []any{alSym("shr"), alSym("h"), 5}},
+								[]any{
+									alSym("set!"),
+									alSym("bm"),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_w")}, 3},
 								},
 							},
 						},
@@ -10871,7 +10863,7 @@ func xaAirRtW1dHamtPart15() any {
 }
 
 // Part 15b of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
-// `rt_b_map_get_id_sub` .. `rt_b_map_get_str_sub` (2 non-cold sub-node continuations for inline root probes).
+// `rt_b_map_get_id_sub` (1 non-cold sub-node continuation for inline identity-key root probes).
 // local
 func xaAirRtW1dHamtPart15b() any {
 	return []any{
@@ -10905,65 +10897,7 @@ func xaAirRtW1dHamtPart15b() any {
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("=="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
-					[]any{
-						alSym("while"),
-						[]any{alSym("=="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
-						[]any{
-							alSym("let"),
-							[]any{
-								[]any{
-									alSym("ew"),
-									alSym("i64"),
-									[]any{
-										alSym("val->i64"),
-										[]any{
-											alSym("loadx"),
-											alSym("val"),
-											[]any{alSym("i64->ptr"), alSym("cur_w")},
-											[]any{alSym("and"), alSym("h"), 31},
-											8,
-											11,
-										},
-									},
-								},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
-								[]any{
-									alSym("let"),
-									[]any{
-										[]any{
-											alSym("hit"),
-											alSym("b1"),
-											[]any{
-												alSym("=="),
-												[]any{
-													alSym("val->i64"),
-													[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
-												},
-												alSym("kw"),
-											},
-										},
-										[]any{
-											alSym("v"),
-											alSym("val"),
-											[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
-										},
-									},
-									[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
-								},
-							},
-							[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
-							[]any{alSym("set!"), alSym("h"), []any{alSym("shr"), alSym("h"), 5}},
-							[]any{
-								alSym("set!"),
-								alSym("bm"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_w")}, 3},
-							},
-						},
-					},
+					[]any{alSym("!="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
 					[]any{
 						alSym("let"),
 						[]any{
@@ -11054,6 +10988,60 @@ func xaAirRtW1dHamtPart15b() any {
 									[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
 								},
 							},
+						},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("ew"),
+								alSym("i64"),
+								[]any{
+									alSym("val->i64"),
+									[]any{
+										alSym("loadx"),
+										alSym("val"),
+										[]any{alSym("i64->ptr"), alSym("cur_w")},
+										[]any{alSym("and"), alSym("h"), 31},
+										8,
+										11,
+									},
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("hit"),
+										alSym("b1"),
+										[]any{
+											alSym("=="),
+											[]any{
+												alSym("val->i64"),
+												[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+											},
+											alSym("kw"),
+										},
+									},
+									[]any{
+										alSym("v"),
+										alSym("val"),
+										[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
+									},
+								},
+								[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
+							},
+						},
+						[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
+						[]any{alSym("set!"), alSym("h"), []any{alSym("shr"), alSym("h"), 5}},
+						[]any{
+							alSym("set!"),
+							alSym("bm"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_w")}, 3},
 						},
 					},
 				},
@@ -11153,6 +11141,14 @@ func xaAirRtW1dHamtPart15b() any {
 				[]any{alSym("ret"), []any{nil}},
 			},
 		},
+	}
+}
+
+// Part 15c of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
+// `rt_b_map_get_str_sub` (1 non-cold sub-node continuation for inline short-string root probes).
+// local
+func xaAirRtW1dHamtPart15c() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_b_map_get_str_sub",
@@ -12674,6 +12670,7 @@ func xaAirRtW1dHamtARoutines() any {
 			xaAirRtW1dHamtPart14(),
 			xaAirRtW1dHamtPart15(),
 			xaAirRtW1dHamtPart15b(),
+			xaAirRtW1dHamtPart15c(),
 			xaAirRtW1dHamtPart16(),
 		},
 	)

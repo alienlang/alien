@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 47 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 48 fns, 0 structs | 12 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2284,6 +2284,66 @@ export function xalStDbgParity(): string | null {
     )))) ||
     (!(al_truthy(xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-linux", [sym("f64"), sym("f64")], [sym("f64")])))))) {
     return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed";
+  } else {
+    return null;
+  }
+}
+
+/** Verify cgroup v1/v2 CPU + memory auto-worker parsing, 61-bit overflow safety, period-0 guard, and path sanitization. */
+/** @caps (!fs-ro !try) */
+export function xalStCgroupWorkers(): string | null {
+  const huge = "99999999999999999999999999999999999999999999999999";
+  const cg1 = "4:cpuset:/cs\n5:cpu,cpuacct:/dock/c1\n6:memory:/dock/m1/\r\n";
+  const dw = xalDefaultWorkers();
+  if (((!(xalParseCgMemBytes("805306368\n") === 805306368n)) ||
+    (!(xalParseCgMemBytes("max\n") === -1n)) ||
+    (!(xalParseCgMemBytes("2305843009213693952\n") === -2n)) ||
+    (!(xalParseCgMemBytes("2305843009213698048\n") === -2n)) ||
+    (!(xalParseCgMemBytes("9223372036854771712\n") === -2n)) ||
+    (!(xalParseCgMemBytes((huge + "\n")) === -2n)) ||
+    (!(xalParseCgMemBytes("0abc") === -1n)) ||
+    (!(xalParseCgMemBytes("123 456") === -1n)) ||
+    (!(xalParseCgMemBytes("  \n") === -1n)))) {
+    return "cgroup-workers self-test: xal-parse-cg-mem-bytes overflow or malformed-input check failed";
+  } else if (((!(xalParseCg2CpuMax("max 100000\n") === -1n)) ||
+    (!(xalParseCg2CpuMax("0 100000\n") === 1n)) ||
+    (!(xalParseCg2CpuMax("50000 100000\n") === 1n)) ||
+    (!(xalParseCg2CpuMax("200000 100000\n") === 2n)) ||
+    (!(xalParseCg2CpuMax("250000 100000\n") === 2n)) ||
+    (!(xalParseCg2CpuMax("100000 0\n") === -1n)) ||
+    (!(xalParseCg2CpuMax((huge + " 100000\n")) === -1n)) ||
+    (!(xalParseCg2CpuMax(("100000 " + huge + "\n")) === -1n)) ||
+    (!(xalParseCg2CpuMax("100000\n") === -1n)) ||
+    (!(xalParseCg2CpuMax("100000 100000 extra\n") === -1n)) ||
+    (!(xalParseCg2CpuMax("  \n") === -1n)))) {
+    return "cgroup-workers self-test: xal-parse-cg2-cpu-max edge-case check failed";
+  } else if (((!(xalParseCg1CpuQuota("-1\n", "100000\n") === -1n)) ||
+    (!(xalParseCg1CpuQuota("0\n", "100000\n") === 1n)) ||
+    (!(xalParseCg1CpuQuota("50000\n", "100000\n") === 1n)) ||
+    (!(xalParseCg1CpuQuota("300000\n", "100000\n") === 3n)) ||
+    (!(xalParseCg1CpuQuota("100000\n", "0\n") === -1n)) ||
+    (!(xalParseCg1CpuQuota((huge + "\n"), "100000\n") === -1n)) ||
+    (!(xalParseCg1CpuQuota("", "100000\n") === -1n)) ||
+    (!(xalParseCg1CpuQuota("100000\n", "") === -1n)))) {
+    return "cgroup-workers self-test: xal-parse-cg1-cpu-quota edge-case check failed";
+  } else if (((!(al_equal(xalCgSanitizePath("/"), ""))) ||
+    (!(al_equal(xalCgSanitizePath("/a/b/\r"), "/a/b"))) ||
+    (!(xalCgSanitizePath("/a/../b") === null)) ||
+    (!(xalCgSanitizePath("rel/path") === null)) ||
+    (!(al_equal(xalCgFindV2Path("0::/user.slice/x\n"), "/user.slice/x"))) ||
+    (!(al_equal(xalCgFindV1Path(cg1, "cpu"), "/dock/c1"))) ||
+    (!(al_equal(xalCgFindV1Path(cg1, "memory"), "/dock/m1"))))) {
+    return "cgroup-workers self-test: cgroup path extraction or sanitization failed";
+  } else if (((!(xalComputeDefaultWorkers(166n, 158000000n, -1n, -1n) === 12n)) ||
+    (!(xalComputeDefaultWorkers(166n, 158000000n, 786432n, -1n) === 4n)) ||
+    (!(xalComputeDefaultWorkers(166n, 158000000n, -1n, 1n) === 1n)) ||
+    (!(xalComputeDefaultWorkers(166n, 158000000n, -1n, 2n) === 2n)) ||
+    (!(xalComputeDefaultWorkers(0n, 158000000n, -1n, 1n) === 1n)) ||
+    (!(xalComputeDefaultWorkers(166n, -2n, -1n, -1n) === 12n)) ||
+    (!(xalComputeDefaultWorkers(2n, 158000000n, -1n, 8n) === 2n)) ||
+    (dw < 1n) ||
+    (dw > 12n))) {
+    return "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed";
   } else {
     return null;
   }

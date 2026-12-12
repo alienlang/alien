@@ -1778,8 +1778,8 @@ func xaeMacReservedP(hn any) any {
 		((alLen(hn) >= 8) && alEqual(alSub(hn, 0, 8), "xa-pvec-")))
 }
 
-// Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
-func xaeMacMgidLoop(s any, i any, n any, acc any) any {
+// Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow.
+func xaeMacMgidLoop(s string, i int64, n int64, acc int64) int64 {
 	if (i >= n) {
 		return -1
 	} else {
@@ -1791,7 +1791,12 @@ func xaeMacMgidLoop(s any, i any, n any, acc any) any {
 				return -1
 			}
 		} else if ((c >= 48) && (c <= 57)) {
-			return xaeMacMgidLoop(s, alWrap((i + 1)), n, ((acc * 10) + alWrap((c - 48))))
+			d := alWrap((c - 48))
+			if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+				return -1
+			} else {
+				return xaeMacMgidLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
+			}
 		} else {
 			return -1
 		}
@@ -2247,24 +2252,9 @@ func xaeMacRwGs(form any, inQq any, depth any) any {
 	}
 }
 
-// Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
-func xaeMacParseMgId(s any, i any, n any, acc any) any {
-	if (i >= n) {
-		return -1
-	} else {
-		c := alAt(s, i)
-		if (c == 95) {
-			if (i > 5) {
-				return acc
-			} else {
-				return -1
-			}
-		} else if ((c >= 48) && (c <= 57)) {
-			return xaeMacParseMgId(s, alWrap((i + 1)), n, ((acc * 10) + alWrap((c - 48))))
-		} else {
-			return -1
-		}
-	}
+// Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow.
+func xaeMacParseMgId(s string, i int64, n int64, acc int64) int64 {
+	return xaeMacMgidLoop(s, i, n, acc)
 }
 
 // Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.

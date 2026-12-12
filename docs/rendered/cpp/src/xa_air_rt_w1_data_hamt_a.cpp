@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 29 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -12761,70 +12761,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             ),
             sexp(
               al_sym("if"),
-              sexp(al_sym("=="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
-              sexp(
-                al_sym("while"),
-                sexp(al_sym("=="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
-                sexp(
-                  al_sym("let"),
-                  sexp(
-                    sexp(
-                      al_sym("ew"),
-                      al_sym("i64"),
-                      sexp(
-                        al_sym("val->i64"),
-                        sexp(
-                          al_sym("loadx"),
-                          al_sym("val"),
-                          sexp(al_sym("i64->ptr"), al_sym("cur_w")),
-                          sexp(al_sym("and"), al_sym("h"), int64_t{31}),
-                          int64_t{8},
-                          int64_t{11}
-                        )
-                      )
-                    )
-                  ),
-                  sexp(
-                    al_sym("if"),
-                    sexp(al_sym("=="), sexp(al_sym("and"), al_sym("ew"), int64_t{4}), int64_t{0}),
-                    sexp(
-                      al_sym("let"),
-                      sexp(
-                        sexp(
-                          al_sym("hit"),
-                          al_sym("b1"),
-                          sexp(
-                            al_sym("=="),
-                            sexp(
-                              al_sym("val->i64"),
-                              sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{7})
-                            ),
-                            al_sym("kw")
-                          )
-                        ),
-                        sexp(
-                          al_sym("v"),
-                          al_sym("val"),
-                          sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{15})
-                        )
-                      ),
-                      sexp(al_sym("ret"), sexp(al_sym("select"), al_sym("hit"), al_sym("v"), sexp(nullptr)))
-                    )
-                  ),
-                  sexp(al_sym("set!"), al_sym("cur_w"), al_sym("ew")),
-                  sexp(al_sym("set!"), al_sym("h"), sexp(al_sym("shr"), al_sym("h"), int64_t{5})),
-                  sexp(
-                    al_sym("set!"),
-                    al_sym("bm"),
-                    sexp(
-                      al_sym("load"),
-                      al_sym("i64"),
-                      sexp(al_sym("i64->ptr"), al_sym("cur_w")),
-                      int64_t{3}
-                    )
-                  )
-                )
-              ),
+              sexp(al_sym("!="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
               sexp(
                 al_sym("let"),
                 sexp(
@@ -12918,6 +12855,65 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                       ),
                       sexp(al_sym("ret"), sexp(al_sym("select"), al_sym("hit"), al_sym("v"), sexp(nullptr)))
                     )
+                  )
+                )
+              ),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("ew"),
+                    al_sym("i64"),
+                    sexp(
+                      al_sym("val->i64"),
+                      sexp(
+                        al_sym("loadx"),
+                        al_sym("val"),
+                        sexp(al_sym("i64->ptr"), al_sym("cur_w")),
+                        sexp(al_sym("and"), al_sym("h"), int64_t{31}),
+                        int64_t{8},
+                        int64_t{11}
+                      )
+                    )
+                  )
+                ),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("=="), sexp(al_sym("and"), al_sym("ew"), int64_t{4}), int64_t{0}),
+                  sexp(
+                    al_sym("let"),
+                    sexp(
+                      sexp(
+                        al_sym("hit"),
+                        al_sym("b1"),
+                        sexp(
+                          al_sym("=="),
+                          sexp(
+                            al_sym("val->i64"),
+                            sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{7})
+                          ),
+                          al_sym("kw")
+                        )
+                      ),
+                      sexp(
+                        al_sym("v"),
+                        al_sym("val"),
+                        sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{15})
+                      )
+                    ),
+                    sexp(al_sym("ret"), sexp(al_sym("select"), al_sym("hit"), al_sym("v"), sexp(nullptr)))
+                  )
+                ),
+                sexp(al_sym("set!"), al_sym("cur_w"), al_sym("ew")),
+                sexp(al_sym("set!"), al_sym("h"), sexp(al_sym("shr"), al_sym("h"), int64_t{5})),
+                sexp(
+                  al_sym("set!"),
+                  al_sym("bm"),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur_w")),
+                    int64_t{3}
                   )
                 )
               )
@@ -13103,63 +13099,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             ),
             sexp(
               al_sym("if"),
-              sexp(al_sym("=="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
-              sexp(
-                al_sym("while"),
-                sexp(al_sym("=="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
-                sexp(
-                  al_sym("let"),
-                  sexp(
-                    sexp(
-                      al_sym("ew"),
-                      al_sym("i64"),
-                      sexp(
-                        al_sym("val->i64"),
-                        sexp(
-                          al_sym("loadx"),
-                          al_sym("val"),
-                          sexp(al_sym("i64->ptr"), al_sym("cur_w")),
-                          sexp(al_sym("and"), al_sym("h"), int64_t{31}),
-                          int64_t{8},
-                          int64_t{11}
-                        )
-                      )
-                    )
-                  ),
-                  sexp(
-                    al_sym("if"),
-                    sexp(al_sym("=="), sexp(al_sym("and"), al_sym("ew"), int64_t{4}), int64_t{0}),
-                    sexp(
-                      al_sym("ret"),
-                      sexp(
-                        al_sym("select"),
-                        sexp(
-                          al_sym("=="),
-                          sexp(
-                            al_sym("val->i64"),
-                            sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{7})
-                          ),
-                          al_sym("kw")
-                        ),
-                        sexp(al_sym("true")),
-                        sexp(nullptr)
-                      )
-                    )
-                  ),
-                  sexp(al_sym("set!"), al_sym("cur_w"), al_sym("ew")),
-                  sexp(al_sym("set!"), al_sym("h"), sexp(al_sym("shr"), al_sym("h"), int64_t{5})),
-                  sexp(
-                    al_sym("set!"),
-                    al_sym("bm"),
-                    sexp(
-                      al_sym("load"),
-                      al_sym("i64"),
-                      sexp(al_sym("i64->ptr"), al_sym("cur_w")),
-                      int64_t{3}
-                    )
-                  )
-                )
-              ),
+              sexp(al_sym("!="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
               sexp(
                 al_sym("let"),
                 sexp(
@@ -13246,6 +13186,58 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                         sexp(nullptr)
                       )
                     )
+                  )
+                )
+              ),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("ew"),
+                    al_sym("i64"),
+                    sexp(
+                      al_sym("val->i64"),
+                      sexp(
+                        al_sym("loadx"),
+                        al_sym("val"),
+                        sexp(al_sym("i64->ptr"), al_sym("cur_w")),
+                        sexp(al_sym("and"), al_sym("h"), int64_t{31}),
+                        int64_t{8},
+                        int64_t{11}
+                      )
+                    )
+                  )
+                ),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("=="), sexp(al_sym("and"), al_sym("ew"), int64_t{4}), int64_t{0}),
+                  sexp(
+                    al_sym("ret"),
+                    sexp(
+                      al_sym("select"),
+                      sexp(
+                        al_sym("=="),
+                        sexp(
+                          al_sym("val->i64"),
+                          sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{7})
+                        ),
+                        al_sym("kw")
+                      ),
+                      sexp(al_sym("true")),
+                      sexp(nullptr)
+                    )
+                  )
+                ),
+                sexp(al_sym("set!"), al_sym("cur_w"), al_sym("ew")),
+                sexp(al_sym("set!"), al_sym("h"), sexp(al_sym("shr"), al_sym("h"), int64_t{5})),
+                sexp(
+                  al_sym("set!"),
+                  al_sym("bm"),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur_w")),
+                    int64_t{3}
                   )
                 )
               )
@@ -13360,7 +13352,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 }
 
 /// Part 15b of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
-/// `rt_b_map_get_id_sub` .. `rt_b_map_get_str_sub` (2 non-cold sub-node continuations for inline root probes).
+/// `rt_b_map_get_id_sub` (1 non-cold sub-node continuation for inline identity-key root probes).
 // local
 [[nodiscard]] AlVal xa_air_rt_w1d_hamt_part_15b() {
   return sexp(
@@ -13399,70 +13391,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         ),
         sexp(
           al_sym("if"),
-          sexp(al_sym("=="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
-          sexp(
-            al_sym("while"),
-            sexp(al_sym("=="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
-            sexp(
-              al_sym("let"),
-              sexp(
-                sexp(
-                  al_sym("ew"),
-                  al_sym("i64"),
-                  sexp(
-                    al_sym("val->i64"),
-                    sexp(
-                      al_sym("loadx"),
-                      al_sym("val"),
-                      sexp(al_sym("i64->ptr"), al_sym("cur_w")),
-                      sexp(al_sym("and"), al_sym("h"), int64_t{31}),
-                      int64_t{8},
-                      int64_t{11}
-                    )
-                  )
-                )
-              ),
-              sexp(
-                al_sym("if"),
-                sexp(al_sym("=="), sexp(al_sym("and"), al_sym("ew"), int64_t{4}), int64_t{0}),
-                sexp(
-                  al_sym("let"),
-                  sexp(
-                    sexp(
-                      al_sym("hit"),
-                      al_sym("b1"),
-                      sexp(
-                        al_sym("=="),
-                        sexp(
-                          al_sym("val->i64"),
-                          sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{7})
-                        ),
-                        al_sym("kw")
-                      )
-                    ),
-                    sexp(
-                      al_sym("v"),
-                      al_sym("val"),
-                      sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{15})
-                    )
-                  ),
-                  sexp(al_sym("ret"), sexp(al_sym("select"), al_sym("hit"), al_sym("v"), sexp(nullptr)))
-                )
-              ),
-              sexp(al_sym("set!"), al_sym("cur_w"), al_sym("ew")),
-              sexp(al_sym("set!"), al_sym("h"), sexp(al_sym("shr"), al_sym("h"), int64_t{5})),
-              sexp(
-                al_sym("set!"),
-                al_sym("bm"),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("cur_w")),
-                  int64_t{3}
-                )
-              )
-            )
-          ),
+          sexp(al_sym("!="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
           sexp(
             al_sym("let"),
             sexp(
@@ -13567,6 +13496,65 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                   ),
                   sexp(al_sym("ret"), sexp(al_sym("select"), al_sym("hit"), al_sym("v"), sexp(nullptr)))
                 )
+              )
+            )
+          ),
+          sexp(
+            al_sym("let"),
+            sexp(
+              sexp(
+                al_sym("ew"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("val->i64"),
+                  sexp(
+                    al_sym("loadx"),
+                    al_sym("val"),
+                    sexp(al_sym("i64->ptr"), al_sym("cur_w")),
+                    sexp(al_sym("and"), al_sym("h"), int64_t{31}),
+                    int64_t{8},
+                    int64_t{11}
+                  )
+                )
+              )
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), sexp(al_sym("and"), al_sym("ew"), int64_t{4}), int64_t{0}),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("hit"),
+                    al_sym("b1"),
+                    sexp(
+                      al_sym("=="),
+                      sexp(
+                        al_sym("val->i64"),
+                        sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{7})
+                      ),
+                      al_sym("kw")
+                    )
+                  ),
+                  sexp(
+                    al_sym("v"),
+                    al_sym("val"),
+                    sexp(al_sym("load"), al_sym("val"), sexp(al_sym("i64->ptr"), al_sym("ew")), int64_t{15})
+                  )
+                ),
+                sexp(al_sym("ret"), sexp(al_sym("select"), al_sym("hit"), al_sym("v"), sexp(nullptr)))
+              )
+            ),
+            sexp(al_sym("set!"), al_sym("cur_w"), al_sym("ew")),
+            sexp(al_sym("set!"), al_sym("h"), sexp(al_sym("shr"), al_sym("h"), int64_t{5})),
+            sexp(
+              al_sym("set!"),
+              al_sym("bm"),
+              sexp(
+                al_sym("load"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), al_sym("cur_w")),
+                int64_t{3}
               )
             )
           )
@@ -13681,7 +13669,15 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         ),
         sexp(al_sym("ret"), sexp(nullptr))
       )
-    ),
+    )
+  );
+}
+
+/// Part 15c of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
+/// `rt_b_map_get_str_sub` (1 non-cold sub-node continuation for inline short-string root probes).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_part_15c() {
+  return sexp(
     sexp(
       al_sym("routine"),
       "rt_b_map_get_str_sub",
@@ -15491,6 +15487,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
       xa_air_rt_w1d_hamt_part_14(),
       xa_air_rt_w1d_hamt_part_15(),
       xa_air_rt_w1d_hamt_part_15b(),
+      xa_air_rt_w1d_hamt_part_15c(),
       xa_air_rt_w1d_hamt_part_16()
     )
   );

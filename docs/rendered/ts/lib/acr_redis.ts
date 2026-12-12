@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 98 fns, 12 structs | 44 effectful]
+// [Alien pure view (ts) | 97 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1029,60 +1029,16 @@ export namespace acr_redis {
   }
 
   /**
-   * Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
-   * socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
+   * Self-tail-recursive RESP read/decode loop: reads without overshooting exact frame ends or the 16 MiB
+   * cap, and attempts decode on exact-length hits, drained reads, buffer cap, or 2x growth (O(1) stack).
    */
   // local
   /** @caps !io */
-  function respAttempt(fd: bigint, chunks: readonly string[], total: bigint, last: bigint, need: bigint, exact: boolean, deadline: bigint, drained: boolean): Result<[RespVal, [string, bigint]], string> {
-    if ((((total >= need) && (al_truthy(exact) || al_truthy(drained) || (total >= al_wrap((2n * last))))) ||
-      (total >= 16842768n))) {
-      const joined = joinChunks(chunks);
-      const __xar_m = respDecodeAt(joined, 0n);
-      if (false) {
-        return ok(cons(head(p), cons(joined, tail(p))));
-      }
-      if (false) {
-        if (al_truthy(errIncompleteP(e))) {
-          if ((total >= 16842768n)) {
-            return err("limit: RESP frame buffer exceeded 16 MiB");
-          } else {
-            const np = respNeed(joined);
-            return respFill(fd, [joined], total, total, np[0], np[1], deadline, true);
-          }
-        } else {
-          return err(e);
-        }
-      }
-      return null;
-    } else {
-      return respFill(fd, chunks, total, last, need, exact, deadline, drained);
-    }
-  }
-
-  /**
-   * Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
-   * frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
-   */
-  // local
-  /** @caps !io */
-  function respFill(fd: bigint, chunks: readonly string[], total: bigint, last: bigint, need: bigint, exact: boolean, deadline: bigint, blocking: boolean): Result<[RespVal, [string, bigint]], string> {
-    const tmo = (al_truthy(blocking) ? remainingMs(deadline) : 0n);
-    const remCap = al_wrap((16842768n - total));
-    const remExact = ((al_truthy(exact) && (need > total)) ? al_wrap((need - total)) : remCap);
-    const want0 = ((remExact < remCap) ? remExact : remCap);
-    const want = ((want0 > 65536n) ? 65536n : ((want0 < 1n) ? 1n : want0));
-    if ((al_truthy(blocking) && (tmo <= 0n))) {
-      return err("io: Redis request deadline exceeded");
-    } else {
-      const chunk = net.acrTcpReadOpt(fd, want, tmo);
-      if ((chunk === null)) {
-        if (al_truthy(blocking)) {
-          return err("io: TCP read timeout or error");
-        } else {
-          return respAttempt(fd, chunks, total, last, need, exact, deadline, true);
-        }
-      } else if ((al_len(chunk) === 0n)) {
+  function respFill(fd: bigint, chunks: readonly string[], total: bigint, last: bigint, need: bigint, exact: boolean, deadline: bigint, blocking: boolean, tryNow: boolean): Result<[RespVal, [string, bigint]], string> {
+    if (al_truthy(tryNow)) {
+      if ((((total >= need) &&
+          (al_truthy(exact) || al_truthy(blocking) || (total >= al_wrap((2n * last))))) ||
+        (total >= 16842768n))) {
         const joined = joinChunks(chunks);
         const __xar_m = respDecodeAt(joined, 0n);
         if (false) {
@@ -1090,15 +1046,54 @@ export namespace acr_redis {
         }
         if (false) {
           if (al_truthy(errIncompleteP(e))) {
-            return err("io: unexpected EOF from Redis server");
+            if ((total >= 16842768n)) {
+              return err("limit: RESP frame buffer exceeded 16 MiB");
+            } else {
+              const np = respNeed(joined);
+              return respFill(fd, [joined], total, total, np[0], np[1], deadline, true, null);
+            }
           } else {
             return err(e);
           }
         }
         return null;
       } else {
-        const nt = al_wrap((total + al_len(chunk)));
-        return respAttempt(fd, cons(chunk, chunks), nt, last, need, exact, deadline, null);
+        return respFill(fd, chunks, total, last, need, exact, deadline, blocking, null);
+      }
+    } else {
+      const tmo = (al_truthy(blocking) ? remainingMs(deadline) : 0n);
+      const remCap = al_wrap((16842768n - total));
+      const remExact = ((al_truthy(exact) && (need > total)) ? al_wrap((need - total)) : remCap);
+      const want0 = ((remExact < remCap) ? remExact : remCap);
+      const want = ((want0 > 65536n) ? 65536n : ((want0 < 1n) ? 1n : want0));
+      if ((al_truthy(blocking) && (tmo <= 0n))) {
+        return err("io: Redis request deadline exceeded");
+      } else {
+        const chunk = net.acrTcpReadOpt(fd, want, tmo);
+        if ((chunk === null)) {
+          if (al_truthy(blocking)) {
+            return err("io: TCP read timeout or error");
+          } else {
+            return respFill(fd, chunks, total, last, need, exact, deadline, true, true);
+          }
+        } else if ((al_len(chunk) === 0n)) {
+          const joined = joinChunks(chunks);
+          const __xar_m = respDecodeAt(joined, 0n);
+          if (false) {
+            return ok(cons(head(p), cons(joined, tail(p))));
+          }
+          if (false) {
+            if (al_truthy(errIncompleteP(e))) {
+              return err("io: unexpected EOF from Redis server");
+            } else {
+              return err(e);
+            }
+          }
+          return null;
+        } else {
+          const nt = al_wrap((total + al_len(chunk)));
+          return respFill(fd, cons(chunk, chunks), nt, last, need, exact, deadline, null, true);
+        }
       }
     }
   }
@@ -1120,7 +1115,7 @@ export namespace acr_redis {
       if (al_truthy(errIncompleteP(e))) {
         const rest = ((pos === 0n) ? buf : al_sub(buf, pos, al_len(buf)));
         const np = respNeed(rest);
-        return respFill(fd, [rest], al_len(rest), al_len(rest), np[0], np[1], deadline, true);
+        return respFill(fd, [rest], al_len(rest), al_len(rest), np[0], np[1], deadline, true, null);
       } else {
         return err(e);
       }

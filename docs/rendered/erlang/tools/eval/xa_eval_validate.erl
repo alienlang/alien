@@ -1613,7 +1613,8 @@ xae_mac_reserved_p(Hn) ->
         ((al_len(Hn) >= 7) andalso (al_sub(Hn, 0, 7) =:= "xa-std-")) orelse
         ((al_len(Hn) >= 8) andalso (al_sub(Hn, 0, 8) =:= "xa-pvec-"))).
 
-%% Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
+%% Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow.
+% -spec xae_mac_mgid_loop(string(), integer(), integer(), integer()) -> integer().
 xae_mac_mgid_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> -1;
@@ -1625,7 +1626,11 @@ xae_mac_mgid_loop(S, I, N, Acc) ->
                     false -> -1
                 end;
                 false -> case ((C >= 48) andalso (C =< 57)) of
-                    true -> xae_mac_mgid_loop(S, al_wrap((I + 1)), N, ((Acc * 10) + al_wrap((C - 48))));
+                    true -> D = al_wrap((C - 48)),
+                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                        true -> -1;
+                        false -> xae_mac_mgid_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end;
                     false -> -1
                 end
             end
@@ -2099,23 +2104,10 @@ xae_mac_rw_gs(Form, InQq, Depth) ->
         end
     end.
 
-%% Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
+%% Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow.
+% -spec xae_mac_parse_mg_id(string(), integer(), integer(), integer()) -> integer().
 xae_mac_parse_mg_id(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> -1;
-        false ->
-            C = al_at(S, I),
-            case (C =:= 95) of
-                true -> case (I > 5) of
-                    true -> Acc;
-                    false -> -1
-                end;
-                false -> case ((C >= 48) andalso (C =< 57)) of
-                    true -> xae_mac_parse_mg_id(S, al_wrap((I + 1)), N, ((Acc * 10) + al_wrap((C - 48))));
-                    false -> -1
-                end
-            end
-    end.
+    xae_mac_mgid_loop(S, I, N, Acc).
 
 %% Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.
 xae_mac_mg_ids(Stk, Acc) ->

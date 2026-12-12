@@ -2029,12 +2029,29 @@ def xaf_st_io_errors():
     ok_miss, msg_miss = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln")
     sp120k = xaf_st_repeat(12000, "          ", None)
     src_sp = ("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" + sp120k + "b))))\n")
+    src_crlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n"
     ok_f, _chg, fmt_sp = xaf_format_source(src_sp, [True, True, True, True, None, None])
+    ok_cr, _ccr, fmt_cr = xaf_format_source(src_crlf, [True, True, True, True, None, None])
     ok = (
         (
             (
                 (
-                    (al_bool((string_find(fmt_sp, "(let* ((a 1)", 0) >= 0)) if al_truthy(ok_f) else None)
+                    (
+                        (
+                            (
+                                (
+                                    al_bool((string_find(fmt_cr, "(list\r\n\r\n", 0) >= 0)) and
+                                    al_bool((string_find(fmt_cr, " \r\n", 0) < 0))
+                                )
+                                if al_truthy(ok_cr)
+                                else None
+                            )
+                            if (string_find(fmt_sp, "(let* ((a 1)", 0) >= 0)
+                            else None
+                        )
+                        if al_truthy(ok_f)
+                        else None
+                    )
                     if (string_find(msg_miss, "not found", 0) >= 0)
                     else None
                 )

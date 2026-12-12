@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 47 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 48 fns, 0 structs | 12 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
--export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t15_records/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2, xal_st_dbg_parity/0]).
+-export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t15_records/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2, xal_st_dbg_parity/0, xal_st_cgroup_workers/0]).
 
 %% Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record.
 % -spec xal_emit_rip(xal_strlist(), list(xal_intstrpair()), integer(), string(), string()) -> any().
@@ -2369,6 +2369,69 @@ end));
                                 end
                             end
                         end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Verify cgroup v1/v2 CPU + memory auto-worker parsing, 61-bit overflow safety, period-0 guard, and path sanitization.
+% !caps: (!fs-ro !try)
+% -spec xal_st_cgroup_workers() -> string() | nil.
+xal_st_cgroup_workers() ->
+    Huge = "99999999999999999999999999999999999999999999999999",
+    Cg1 = "4:cpuset:/cs\n5:cpu,cpuacct:/dock/c1\n6:memory:/dock/m1/\r\n",
+    Dw = xal_default_workers(),
+    case ((not (xal_parse_cg_mem_bytes("805306368\n") =:= 805306368)) orelse
+        (not (xal_parse_cg_mem_bytes("max\n") =:= -1)) orelse
+        (not (xal_parse_cg_mem_bytes("2305843009213693952\n") =:= -2)) orelse
+        (not (xal_parse_cg_mem_bytes("2305843009213698048\n") =:= -2)) orelse
+        (not (xal_parse_cg_mem_bytes("9223372036854771712\n") =:= -2)) orelse
+        (not (xal_parse_cg_mem_bytes((Huge ++ "\n")) =:= -2)) orelse
+        (not (xal_parse_cg_mem_bytes("0abc") =:= -1)) orelse
+        (not (xal_parse_cg_mem_bytes("123 456") =:= -1)) orelse
+        (not (xal_parse_cg_mem_bytes("  \n") =:= -1))) of
+        true -> "cgroup-workers self-test: xal-parse-cg-mem-bytes overflow or malformed-input check failed";
+        false -> case ((not (xal_parse_cg2_cpu_max("max 100000\n") =:= -1)) orelse
+            (not (xal_parse_cg2_cpu_max("0 100000\n") =:= 1)) orelse
+            (not (xal_parse_cg2_cpu_max("50000 100000\n") =:= 1)) orelse
+            (not (xal_parse_cg2_cpu_max("200000 100000\n") =:= 2)) orelse
+            (not (xal_parse_cg2_cpu_max("250000 100000\n") =:= 2)) orelse
+            (not (xal_parse_cg2_cpu_max("100000 0\n") =:= -1)) orelse
+            (not (xal_parse_cg2_cpu_max((Huge ++ " 100000\n")) =:= -1)) orelse
+            (not (xal_parse_cg2_cpu_max(("100000 " ++ Huge ++ "\n")) =:= -1)) orelse
+            (not (xal_parse_cg2_cpu_max("100000\n") =:= -1)) orelse
+            (not (xal_parse_cg2_cpu_max("100000 100000 extra\n") =:= -1)) orelse
+            (not (xal_parse_cg2_cpu_max("  \n") =:= -1))) of
+            true -> "cgroup-workers self-test: xal-parse-cg2-cpu-max edge-case check failed";
+            false -> case ((not (xal_parse_cg1_cpu_quota("-1\n", "100000\n") =:= -1)) orelse
+                (not (xal_parse_cg1_cpu_quota("0\n", "100000\n") =:= 1)) orelse
+                (not (xal_parse_cg1_cpu_quota("50000\n", "100000\n") =:= 1)) orelse
+                (not (xal_parse_cg1_cpu_quota("300000\n", "100000\n") =:= 3)) orelse
+                (not (xal_parse_cg1_cpu_quota("100000\n", "0\n") =:= -1)) orelse
+                (not (xal_parse_cg1_cpu_quota((Huge ++ "\n"), "100000\n") =:= -1)) orelse
+                (not (xal_parse_cg1_cpu_quota("", "100000\n") =:= -1)) orelse
+                (not (xal_parse_cg1_cpu_quota("100000\n", "") =:= -1))) of
+                true -> "cgroup-workers self-test: xal-parse-cg1-cpu-quota edge-case check failed";
+                false -> case ((not (xal_cg_sanitize_path("/") =:= "")) orelse
+                    (not (xal_cg_sanitize_path("/a/b/\r") =:= "/a/b")) orelse
+                    (not al_null(xal_cg_sanitize_path("/a/../b"))) orelse
+                    (not al_null(xal_cg_sanitize_path("rel/path"))) orelse
+                    (not (xal_cg_find_v2_path("0::/user.slice/x\n") =:= "/user.slice/x")) orelse
+                    (not (xal_cg_find_v1_path(Cg1, "cpu") =:= "/dock/c1")) orelse
+                    (not (xal_cg_find_v1_path(Cg1, "memory") =:= "/dock/m1"))) of
+                    true -> "cgroup-workers self-test: cgroup path extraction or sanitization failed";
+                    false -> case ((not (xal_compute_default_workers(166, 158000000, -1, -1) =:= 12)) orelse
+                        (not (xal_compute_default_workers(166, 158000000, 786432, -1) =:= 4)) orelse
+                        (not (xal_compute_default_workers(166, 158000000, -1, 1) =:= 1)) orelse
+                        (not (xal_compute_default_workers(166, 158000000, -1, 2) =:= 2)) orelse
+                        (not (xal_compute_default_workers(0, 158000000, -1, 1) =:= 1)) orelse
+                        (not (xal_compute_default_workers(166, -2, -1, -1) =:= 12)) orelse
+                        (not (xal_compute_default_workers(2, 158000000, -1, 8) =:= 2)) orelse
+                        (Dw < 1) orelse
+                        (Dw > 12)) of
+                        true -> "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed";
+                        false -> nil
                     end
                 end
             end

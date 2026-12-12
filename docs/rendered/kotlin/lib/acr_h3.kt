@@ -788,7 +788,7 @@ object AcrH3 {
         }
     }
 
-    // Parse a three-digit :status value, or -1.
+    // Parse a three-digit :status value in 100..599, or -1.
     private fun parseStatus(s: String): Long {
         if (!(s.length == 3L)) {
             return -1L
@@ -796,7 +796,7 @@ object AcrH3 {
             val a = byte(s, 0L) - 48L
             val b = byte(s, 1L) - 48L
             val c = byte(s, 2L) - 48L
-            if (a < 1L || a > 9L || b < 0L || b > 9L || c < 0L || c > 9L) {
+            if (a < 1L || a > 5L || b < 0L || b > 9L || c < 0L || c > 9L) {
                 return -1L
             } else {
                 return (a * 100L) + ((b * 10L) + c)

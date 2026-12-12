@@ -1118,8 +1118,16 @@ fun xclSelftestLoop(cases: Any?, n: Long): Any? {
     }
 }
 
-// Leaf auditor self-test entry used by `alien-ir-verify --self-test`.
+// Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 fun xclSelftest(): Any? {
-    return xclSelftestLoop(xclUnitCases(), 0L)
+    val jtblOk = (xcbDigits("1152921504606846975", 0L, 0L) == 1152921504606846975L &&
+        (xcbDigits("1152921504606846976", 0L, 0L)) == null &&
+        (xcbDigits("2305843009213693953", 0L, 0L)) == null &&
+        xcbJtblIdxs(((emptyMap() + ("lmap" to (emptyMap() + (1L to 10L)))) + ("jtbls" to listOf(Pair("t", listOf("2305843009213693953")))))) == "bad")
+    if (!(jtblOk != null)) {
+        return Pair(null, "xcb-digits 61-bit overflow wraparound regression")
+    } else {
+        return xclSelftestLoop(xclUnitCases(), 0L)
+    }
 }
 

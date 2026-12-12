@@ -2721,7 +2721,9 @@ xaf_st_io_errors() ->
     {values, OkMiss, MsgMiss} = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln"),
     Sp120k = xaf_st_repeat(12000, "          ", nil),
     SrcSp = ("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" ++ Sp120k ++ "b))))\n"),
+    SrcCrlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n",
     {values, OkF, _Chg, FmtSp} = xaf_format_source(SrcSp, al_vec([true, true, true, true, nil, nil])),
+    {values, OkCr, _Ccr, FmtCr} = xaf_format_source(SrcCrlf, al_vec([true, true, true, true, nil, nil])),
     Ok = case (OkDir =:= nil orelse OkDir =:= []) of
         true ->
             case (string_find(MsgDir, "directory", 0) >= 0) of
@@ -2730,7 +2732,19 @@ xaf_st_io_errors() ->
                         true ->
                             case (string_find(MsgMiss, "not found", 0) >= 0) of
                                 true ->
-                                    case al_truthy(OkF) of true -> (string_find(FmtSp, "(let* ((a 1)", 0) >= 0); false -> nil end;
+                                    case al_truthy(OkF) of
+                                        true ->
+                                            case (string_find(FmtSp, "(let* ((a 1)", 0) >= 0) of
+                                                true ->
+                                                    case al_truthy(OkCr) of
+                                                        true ->
+                                                            ((string_find(FmtCr, "(list\r\n\r\n", 0) >= 0) andalso (string_find(FmtCr, " \r\n", 0) < 0));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end;
                         false -> nil

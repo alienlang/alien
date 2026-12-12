@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=3
+// effects: sys-exec=5
 package alien
 
 // Alien semantics helpers used below
@@ -679,6 +679,29 @@ func xalAsStCliCheck(asDir string, src string) bool {
 	_wc := writeFile(colSrc, src)
 	exCali := xalAsExecSelf([]any{"--alien-s", "--source", alCat(colSrc, ":add_one"), "--out", colSrc})
 	caliOk := ((!(nth(0, exCali) == 0)) && alEqual(readFile(colSrc), src))
+	exCplain := xalAsExecSelf(
+		[]any{
+			"--alien-s",
+			"--source",
+			colSrc,
+			"--module",
+			"AlienSSelfTest",
+			"--import-prelude",
+			"--mmio-model",
+			"trace",
+			"--isa-oracle",
+			"aarch64",
+		},
+	)
+	cplainOk := (nth(0, exCplain) == 0)
+	nrPath := alCat(colDir, "/no_read.aln")
+	_wnr := writeFile(nrPath, src)
+	_ch0 := sysExec([]any{"/bin/chmod", "000", nrPath}, "")
+	exNr := xalAsExecSelf([]any{"--alien-s", "--file", nrPath})
+	_ch6 := sysExec([]any{"/bin/chmod", "644", nrPath}, "")
+	nrOk := ((!(nth(0, exNr) == 0)) && (!(alTruthy(xalStrContainsP(nth(2, exNr), "Backtrace")))))
+	exJb := xalAsExecSelf([]any{"--jobs", "999999999999999999999999999999"})
+	jbOk := (nth(0, exJb) == 2)
 	exDir := xalAsExecSelf([]any{"--file", pureP, "--out", asDir})
 	dirOk := ((!(nth(0, exDir) == 0)) && (!(alTruthy(xalStrContainsP(nth(2, exDir), "Backtrace")))))
 	exDd := xalAsExecSelf([]any{"--file", pureP, "--", "--bogus"})
@@ -710,7 +733,22 @@ func xalAsStCliCheck(asDir string, src string) bool {
 																	return alAnd(
 																		aliOk,
 																		func() any {
-																			return alAnd(caliOk, func() any { return alAnd(dirOk, func() any { return ddOk }) })
+																			return alAnd(
+																				caliOk,
+																				func() any {
+																					return alAnd(
+																						cplainOk,
+																						func() any {
+																							return alAnd(
+																								nrOk,
+																								func() any {
+																									return alAnd(jbOk, func() any { return alAnd(dirOk, func() any { return ddOk }) })
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
 																		},
 																	)
 																},

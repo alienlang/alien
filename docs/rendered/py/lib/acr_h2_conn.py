@@ -758,6 +758,8 @@ def acr_h2_conn__finish_parsed_headers(ph: AcrH2Conn__H2ParsedHeaders, mode: int
         st = acr_h2_conn__h2parsedheaders_status(ph)
         if (st < 100):
             return acr_h2_conn__ph_fail(ph, "missing or invalid :status")
+        elif al_num_eq(st, 101):
+            return acr_h2_conn__ph_fail(ph, ":status 101 is not allowed in HTTP/2")
         elif ((acr_h2_conn__h2parsedheaders_clen(ph) >= 0) and ((st < 200) or al_num_eq(st, 204))):
             return acr_h2_conn__ph_fail(ph, "content-length forbidden on 1xx/204 response")
         else:

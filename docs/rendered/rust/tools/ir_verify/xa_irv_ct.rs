@@ -2889,12 +2889,17 @@ pub fn xcb_arch_ctx(c: XaiCfgMap, arch: String) -> XaiCfgMap {
     }
 }
 
-/// Decimal value of the digit string s from i.
-pub fn xcb_digits(s: String, i: i64, acc: i64) -> i64 {
+/// Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed.
+pub fn xcb_digits(s: String, i: i64, acc: i64) -> Option<i64> {
     if (i >= s.len()) {
         acc
     } else {
-        xcb_digits(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+        let d = al_wrap((al_at(s, i) - 48));
+        if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+            None
+        } else {
+            xcb_digits(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + d)))
+        }
     }
 }
 

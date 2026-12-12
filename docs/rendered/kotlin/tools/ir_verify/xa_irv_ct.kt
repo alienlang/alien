@@ -3155,12 +3155,17 @@ fun xcbArchCtx(c: XaiCfgMap, arch: String): XaiCfgMap {
     }
 }
 
-// Decimal value of the digit string s from i.
-fun xcbDigits(s: String, i: Long, acc: Long): Long {
+// Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed.
+fun xcbDigits(s: String, i: Long, acc: Long): Long? {
     if (i >= s.length) {
         return acc
     } else {
-        return xcbDigits(s, i + 1L, (acc * 10L) + (s[i.toInt()] - 48L))
+        val d = s[i.toInt()] - 48L
+        if (acc > 115292150460684697L || (acc == 115292150460684697L && d > 5L)) {
+            return null
+        } else {
+            return xcbDigits(s, i + 1L, (acc * 10L) + d)
+        }
     }
 }
 

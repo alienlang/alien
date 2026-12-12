@@ -4163,7 +4163,12 @@ func xalRunSelfTestAll(comp string) (any, any) {
 					return alOr(
 						xalStCacheChecks(),
 						func() any {
-							return alOr(xalStA64Tests(), func() any { return xalStDbgParity() })
+							return alOr(
+								xalStA64Tests(),
+								func() any {
+									return alOr(xalStDbgParity(), func() any { return xalStCgroupWorkers() })
+								},
+							)
 						},
 					)
 				},
