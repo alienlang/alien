@@ -350,6 +350,33 @@
                 (equal (ok (sk/hll-serialize i18)) (ok (sk/hll-serialize b18)))
                 (any-nonzero-lane? r18 (fx+ 5 131072) (len r18)))
       "hll p=17/18 dense fast-path register indexing")))
+;; Sum single-key CMS estimates over a small range to verify exact parity with cms-sum-range.
+(def- cms-ref-sum ((c i64-vec) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx= i end) acc (cms-ref-sum c (fx+ i 1) end (fx+ acc (ok (sk/cms-estimate c i))))))
+
+;; Count single-key Bloom hits over a small range to verify exact parity with bloom-count-range.
+(def- bloom-ref-hits ((b i64-vec) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx= i end) acc (bloom-ref-hits b (fx+ i 1) end (if (ok (sk/bloom-contains? b i)) (fx+ acc 1) acc))))
+
+;; Verify batch/range query APIs match single-key lookups bit-for-bit and reject forged states.
+(def- batch-query-checks () -> bool
+  (let* ((c (ok (sk/cms-add-range (ok (sk/cms-new 0.01 0.05 2026)) 0 500)))
+         (b-base (ok (sk/bloom-new 10000 0.01 2026)))
+         (ks (i64-vec-from-list '(0 1 2 3 4 500 501)))
+         (b (ok (sk/bloom-add-batch b-base (i64-vec-from-list '(0 1 2 3 4)))))
+         (c-est (ok (sk/cms-estimate-batch c ks)))
+         (b-hits (ok (sk/bloom-contains-batch b ks))))
+    (check (and (fx= (ok (sk/cms-sum-range c 0 600)) (cms-ref-sum c 0 600 0))
+                (fx= (ok (sk/bloom-count-range b 0 5000)) (bloom-ref-hits b 0 5000 0))
+                (fx= (at c-est 0) (ok (sk/cms-estimate c 0)))
+                (fx= (at c-est 5) (ok (sk/cms-estimate c 500)))
+                (fx= (u8-vec-ref b-hits 0) 1)
+                (fx= (u8-vec-ref b-hits 4) 1)
+                (r/err-p (sk/cms-sum-range (put c 6 -1) 0 10))
+                (r/err-p (sk/cms-estimate-batch (put c 6 -1) ks))
+                (r/err-p (sk/bloom-count-range (put b 5 -1) 0 5000))
+                (r/err-p (sk/bloom-contains-batch (put b 5 -1) ks)))
+      "batch and range query APIs match single-key lookups and reject forged states")))
 
 ;; Exactly one marker is returned only after every zero-capability assertion succeeds.
 (def main () -> str
@@ -357,5 +384,5 @@
            (hostile-checks) (corrupt-checks) (wide-candidate-checks) (small-bloom-checks)
            (td-exact-merge-checks) (td-capacity-checks) (rv-boundary-checks) (untouched-checks)
            (td-streaming-accuracy-checks) (td-singleton-cdf-checks) (packed-boundaries)
-           (hll-high-precision-checks))
+           (hll-high-precision-checks) (batch-query-checks))
     "ALL_TESTS_PASSED" "sketch suite failed"))
