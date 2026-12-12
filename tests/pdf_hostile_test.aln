@@ -691,10 +691,34 @@
     (let ((cut (sub s 0 (fx/ (fx* (len s) k) 64))))
       (truncations s (fx+ k 1) (cons (check (cat "truncated at " (str k) "/64") "" (lambda () -> str (full-read cut (tight))) b) acc) b))))
 
+;; Formats the outcome of parse-content-value / parse-value as "OK" or the PErr message string.
+(def- obj-outcome ((s str) (content bool) (lim po/Limits)) -> str
+  (bind ((o po/Obj) (_p i64))
+    (if content (po/parse-content-value s 0 (len s) 0 lim) (po/parse-value s 0 (len s) 0 lim))
+    (match o ((po/PErr e) e) (_ "OK"))))
+
+;; Verifies ISO 32000-1 7.8.2: parse-content-value rejects indirect references R inside nested arrays and dicts,
+;; while parse-value still accepts them in object streams.
+(def- content-ref-cases ((b i64)) -> (list bool) (!io !try)
+  (let ((lim (po/default-limits)))
+    (list (check "content array indirect ref rejected" "pdf: unexpected keyword in array: R"
+                 (lambda () -> str (obj-outcome "[1 0 R]" t lim)) b)
+          (check "content nested array indirect ref rejected" "pdf: unexpected keyword in array: R"
+                 (lambda () -> str (obj-outcome "[[2 0 R]]" t lim)) b)
+          (check "content dict indirect ref rejected" "pdf: dictionary key is not a name"
+                 (lambda () -> str (obj-outcome "<< /A 1 0 R >>" t lim)) b)
+          (check "content dict-array indirect ref rejected" "pdf: unexpected keyword in array: R"
+                 (lambda () -> str (obj-outcome "<< /K [3 0 R] >>" t lim)) b)
+          (check "object array indirect ref still accepted" "OK"
+                 (lambda () -> str (obj-outcome "[1 0 R]" nil lim)) b)
+          (check "object dict indirect ref still accepted" "OK"
+                 (lambda () -> str (obj-outcome "<< /A 1 0 R >>" nil lim)) b))))
+
 ;; Entry point.
 ;; Runs every hostile case under a per-case budget in ns.
 (def- run-all ((budget i64)) -> str (!io !try)
-  (let* ((a (crafted budget)) (b (writer-cap budget)) (c (truncations (sample-doc) 0 nil budget)) (all (append a b c)) (ok (count-true all 0)))
+  (let* ((a (crafted budget)) (b (writer-cap budget)) (c (truncations (sample-doc) 0 nil budget))
+         (d (content-ref-cases budget)) (all (append a (append b (append c d)))) (ok (count-true all 0)))
     (if (fx= ok (length all)) (cat "ALL_TESTS_PASSED hostile=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " hostile cases"))))
 
 ;; Entry point: 5 ms per case.
