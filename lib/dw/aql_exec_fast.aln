@@ -1427,8 +1427,7 @@
   (def dw-fast-col-nonnull-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
     (col-nonnull-all-st sts ci si ns))
 
-  ;; Shared physical ChunkStrDict check across every chunk of every stripe (guards against ChunkStrView produced by
-  ;; join projection while retaining logical DwStrDict schema type).
+  ;; Helper: verify all chunks in `chs` store column `ci` physically as ChunkStrDict.
   (def- chunks-is-strdict-p ((chs (pvec c/DwChunk)) (ci i64) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
@@ -1436,6 +1435,8 @@
        (chunks-is-strdict-p chs ci (fx+ i 1) n))
       (t nil)))
 
+  ;; Shared physical ChunkStrDict check across every chunk of every stripe (guards against ChunkStrView produced by
+  ;; join projection while retaining logical DwStrDict schema type).
   (def dw-fast-col-is-strdict-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
     (cond
       ((fx>= si ns) t)
