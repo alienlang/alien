@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 217 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3981,10 +3981,10 @@ func xaAirOptLicmIbJoin(ks any, ge0 any, ltm any, acc any) any {
 	}
 }
 
-// Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering `pre`.
+// Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering non-entry `pre`.
 // local
 func xaAirOptLicmCstrIbPre(pre any, predsM any, blocks any, bm any) any {
-	if (!numberp(pre)) {
+	if (!(numberp(pre) && (pre > 0))) {
 		return nil
 	} else {
 		ps := alGet(predsM, pre)
@@ -3992,14 +3992,17 @@ func xaAirOptLicmCstrIbPre(pre any, predsM any, blocks any, bm any) any {
 			return nil
 		} else {
 			dp := alHead(ps)
+			preNm := xaAirBlkName(alVecRef(blocks, pre))
 			dblk := alVecRef(blocks, dp)
 			term := xaAirBlkTerm(dblk)
 			targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
-			if (!((!(term == nil)) &&
+			if (!((!(dp == pre)) &&
+				(!(term == nil)) &&
 				alEqual(xaAirOptLicmOpstr(xaAirTermOp(term)), "br") &&
 				(xaListLen(targs) == 3) &&
 				alTruthy(xaAirOptLicmVarP(nth(0, targs))) &&
-				alEqual(nth(1, nth(1, targs)), xaAirBlkName(alVecRef(blocks, pre))))) {
+				alEqual(nth(1, nth(1, targs)), preNm) &&
+				(!(alEqual(nth(1, nth(2, targs)), preNm))))) {
 				return nil
 			} else {
 				dins := alGet(bm, dp)
@@ -4089,6 +4092,12 @@ func xaAirOptLicmCstrLoadxOkP(args any, cx any) any {
 			return (numberp(slen) && numberp(k) && (k > 0) && (k <= slen))
 		}
 	}
+}
+
+// Immutable-string `l.loadx` LICM fixtures: guarded non-entry preheader (moves), both-arms `br ok pre pre` (stays),
+// and block-0 entry preheader guarded only by a backedge (stays).
+func xaAirOptLicmStCstrSrc() any {
+	return alCat("  (func licm_cstr_ok ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n", "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok pre bail))\n", "    (block pre () (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n", "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n", "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n", "    (block bail () (ret (i -1))) (block done () (ret acc)))\n", "  (func licm_cstr_both ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n", "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok (pre (i 1)) (pre (i 2))))\n", "    (block pre ((t0 i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n", "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n", "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n", "    (block done () (ret acc)))\n", "  (func licm_cstr_pre0 ((o i64) (m i64) (k i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n", "    (block entry ((o i64) (m i64) (k i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8))\n", "      (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body after))\n", "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n", "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n", "    (block after () (= (ok b1) (l.ult o (i 8))) (= (k2 i64) (l.sub k (i 1))) (br ok (entry o m k2) done))\n", "    (block done () (ret acc)))\n")
 }
 
 // Box-sinking fixtures: a loop box read only by an error trap, a do-while box read only after the loop, a box read only
