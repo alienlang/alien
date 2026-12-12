@@ -450,7 +450,7 @@
         ((39 136 144 96 115)
          (let ((d1 (if (and (fx= (nth 1 ins) 5) (has dead-m (nth 2 ins))) (del dead-m (nth 2 ins)) dead-m)))
            (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m d1 (cons ins acc) chg)))
-        ((0 5 6 7 8 9 20 21 51 59 60 63 64 65 66 67 68 72 73 74 75 186 191 238)
+        ((0 5 6 7 8 9 15 20 21 51 53 54 55 59 60 63 64 65 66 67 68 71 72 73 74 75 186 191 238 243 244)
          (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m (if (fx= (map-len dead-m) 0) dead-m (map)) (cons ins acc) chg))
         (else
          (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m dead-m (cons ins acc) chg))))))
@@ -592,14 +592,16 @@
     (t (xa-be-x64-dss-args-ref-lbl-p (cdr args) lbl-m))))
 
 ;; True when any non-label/non-branch instruction in `xs` references a local label in `lbl-m`
-;; (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`).
+;; (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`)
+;; or updates the catch stack (`op 71` `mov gs:[208], r`).
 (def- xa-be-x64-dss-has-addr-lbl-p (xs lbl-m)
   (if (null xs) nil
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
          (xa-be-x64-dss-has-addr-lbl-p (cdr xs) lbl-m))
-        ((or (and (or (fx= op 15) (fx= op 16)) (has lbl-m (nth 2 ins)))
+        ((or (and (fx= op 71) (fx= (nth 1 ins) 208))
+             (and (or (fx= op 15) (fx= op 16)) (has lbl-m (nth 2 ins)))
              (and (or (fx= op 17) (fx= op 47)) (or (has lbl-m (nth 1 ins)) (has lbl-m (nth 2 ins))))
              (xa-be-x64-dss-args-ref-lbl-p (cdr ins) lbl-m))
          t)
