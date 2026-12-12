@@ -1081,17 +1081,21 @@ function xaAirOptKbStepL(ins, opstr, valtbl, avM, foldM, slenM, specM, cand) {
         return null;
       }
     } else if ((al_equal(dty, "i64") || al_equal(dty, "val"))) {
-      const av = xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl);
-      if ((av === null)) {
+      if (al_truthy(xaAirOptR2HoistedVarP(dn))) {
         return null;
       } else {
-        return [
-          mapPut(avM, dn, av),
-          foldM,
-          slenM,
-          specM,
-          (al_truthy(cand) ? cand : xaAirOptKbCandP(ins, opstr, av, avM))
-        ];
+        const av = xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl);
+        if ((av === null)) {
+          return null;
+        } else {
+          return [
+            mapPut(avM, dn, av),
+            foldM,
+            slenM,
+            specM,
+            (al_truthy(cand) ? cand : xaAirOptKbCandP(ins, opstr, av, avM))
+          ];
+        }
       }
     } else {
       return null;
@@ -1784,7 +1788,14 @@ function xaAirOptKbChainP(insts, i, args) {
       ? xaAirOptKbNearIns(insts, head(d2), head(xaAirInstArgs(tail(d2))))
       : d
   );
-  return (pairp(d3) ? xaAirOptKbLinkShapeP(xaAirOptKbOpOf(tail(d3)), xaAirInstArgs(tail(d3))) : null);
+  return (
+    pairp(d3)
+      ? al_or(
+        xaAirOptKbLinkShapeP(xaAirOptKbOpOf(tail(d3)), xaAirInstArgs(tail(d3))),
+        () => al_equal(xaAirOptKbOpOf(tail(d3)), "l.mul")
+      )
+      : null
+  );
 }
 
 /** True for `(l.load (type i64) v (i 6))` reading the length word of an `h.const` string with a recorded length. */
@@ -1940,6 +1951,8 @@ function xaAirOptKbDefAv(v, valtbl, blocks) {
     if ((al_equal(op, "l.and") ||
       al_equal(op, "l.shr") ||
       al_equal(op, "l.sar") ||
+      al_equal(op, "l.shl") ||
+      al_equal(op, "l.mul") ||
       al_equal(op, "l.zext") ||
       al_equal(op, "l.sext") ||
       al_equal(op, "call.rt"))) {
@@ -2051,6 +2064,7 @@ function xaAirOptKbScanInsts(insts, i, n, valtbl, blocks, flags) {
         (((c2 === 97n) || (c2 === 115n)) &&
           al_truthy(xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) &&
           al_truthy(xaAirOptKbChainP(insts, i, xaAirInstArgs(ins)))) ||
+        al_truthy(xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) ||
         (al_truthy(xaAirOptKbCmpOpP(opstr, c2)) &&
           al_truthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)))))) {
       return xaAirOptKbScanInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, (flags | 1n));
@@ -2559,7 +2573,7 @@ function xaAirOptLEvalBin64(opstr, a, b) {
   } else if (al_equal(opstr, "l.sar")) {
     return cons(true, xaAirOptKbSar(a, xaAirOptKbShcount(b)));
   } else {
-    return null;
+    return xaAirOptR2EvalBin64Arith(opstr, a, b);
   }
 }
 
@@ -2617,7 +2631,7 @@ function xaAirOptLSrRecordBitDef(defM, d0, opstr, a0, a1, ca, cb, valtbl) {
     al_equal(al_str(xaAirVOpType(a1, valtbl)), "i64"))) {
     return mapPut(defM, d0, [sym("or"), a0, a1]);
   } else {
-    return defM;
+    return xaAirOptR2RecMulDef(defM, d0, opstr, a0, a1, ca, cb, valtbl);
   }
 }
 

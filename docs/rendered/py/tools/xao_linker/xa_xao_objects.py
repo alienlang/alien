@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 256 fns, 0 structs | 42 effectful]
+# [Alien pure view (python) | 258 fns, 0 structs | 42 effectful]
 # effects: sys-exec=10, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -733,11 +733,15 @@ def xal_readlink_quiet(p: str):
     else:
         return None
 
-# Read a non-directory file under xa-try, returning nil if missing or unreadable.
+# Test whether a stat record represents a regular file (S_IFREG), excluding directories, FIFOs, sockets, and devices.
+def xal_reg_stat_p(st) -> bool:
+    return (al_bool((not (st is None))) and al_bool(al_num_eq((nth(2, st) & 61440), 32768)))
+
+# Read a regular file under xa-try, returning nil if missing, non-regular (dir/FIFO/device), or unreadable.
 # !caps: (!fs-ro !try)
 def xal_read_regular(path: str):
     st = xal_stat_quiet(path)
-    if ((st is None) or al_truthy(nth(3, st))):
+    if (not al_truthy(xal_reg_stat_p(st))):
         return None
     else:
         return xal_read_input(path)
@@ -1182,6 +1186,13 @@ def xal_parse_int_slice(s: str, start: int, end: int):
                 return (al_wrap((0 - v)), True)
             else:
                 return (0, None)
+    else:
+        return xal_parse_int_digits(s, start, end, 0)
+
+# Parse an unsigned non-negative decimal integer from a string slice (rejecting '-' including '-0').
+def xal_parse_uint_slice(s: str, start: int, end: int):
+    if (start >= end):
+        return (0, None)
     else:
         return xal_parse_int_digits(s, start, end, 0)
 
@@ -3061,7 +3072,7 @@ def xal_macho_load_metas_loop(idx: int, n: int, fvec: list[Any], src_map: Any, c
             src = (
                 cached
                 if al_truthy(cached)
-                else al_or(xal_read_matching_source(fpath, fhash), lambda: read_file(fpath))
+                else al_or(xal_read_matching_source(fpath, fhash), lambda: al_or(xal_read_input(fpath), lambda: ""))
             )
             meta = xal_macho_file_meta(src)
             xal_macho_write_meta_cache(mpath, mkey, meta)

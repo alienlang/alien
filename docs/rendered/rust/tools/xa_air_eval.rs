@@ -88,7 +88,11 @@ pub fn xaire_parse_cli(args: XaaeStrList, cfg: XaaeStrMap) -> XaaeParseRes {
                 cons(None, "missing value for --fuel")
             } else {
                 let fs = head(rem);
-                let fv = (if (fs.len() > 19) { None } else { xaire_parse_int_str(fs) });
+                let fv = if ((fs.len() == 0) || (fs.len() > 19) || (al_at(fs, 0) == 45)) {
+                    None
+                } else {
+                    xaire_parse_int_str(fs)
+                };
                 if (fv.is_none() || (!al_truthy(&(fixnump(fv)))) || (fv < 0)) {
                     cons(None, concat("invalid --fuel value: ", fs))
                 } else {

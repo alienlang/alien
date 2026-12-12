@@ -462,11 +462,16 @@ fn xaire_tests_23_vred(acc: XaaeStList) -> XaaeStList {
     let f_big = xaire_parse_cli(vec!["--fuel", "99999999999999999999999"], xaire_default_cfg());
     let f_ovf = xaire_parse_cli(vec!["--fuel", "1152921504606846976"], xaire_default_cfg());
     let f_neg = xaire_parse_cli(vec!["--fuel", "-5"], xaire_default_cfg());
+    let f_negz = xaire_parse_cli(vec!["--fuel", "-0"], xaire_default_cfg());
     let f_ok = xaire_parse_cli(vec!["--fuel", "1000"], xaire_default_cfg());
     let cli_ok = if head(f_big).is_none() {
         if head(f_ovf).is_none() {
             if head(f_neg).is_none() {
-                (if al_truthy(&(head(f_ok))) { (tail(f_ok).get("fuel") == 1000) } else { None })
+                if head(f_negz).is_none() {
+                    (if al_truthy(&(head(f_ok))) { (tail(f_ok).get("fuel") == 1000) } else { None })
+                } else {
+                    None
+                }
             } else {
                 None
             }

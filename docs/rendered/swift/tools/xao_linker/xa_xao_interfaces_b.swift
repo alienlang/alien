@@ -1786,12 +1786,12 @@ func xalPreludeMacroOwners(_ preTxt: String, _ nUnits: Int64, _ acc: [String: In
 
 /// Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 /// when some unit declares a trait.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalMacroOwnerMap(_ paths: XalStrlist, _ i: Int64, _ acc: [String: Int64]) -> Any? {
     if paths == nil {
         return acc
     } else {
-        let src = readFile(paths.0)
+        let src = xalReadInput(paths.0)
         return xalMacroOwnerMap(
             paths.1,
             i + 1,

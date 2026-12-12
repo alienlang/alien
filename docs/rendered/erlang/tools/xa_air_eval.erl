@@ -73,7 +73,7 @@ xaire_parse_cli(Args, Cfg) ->
                                                 true -> al_cons(nil, "missing value for --fuel");
                                                 false ->
                                                     Fs = al_car(Rem),
-                                                    Fv = case (al_len(Fs) > 19) of
+                                                    Fv = case ((al_len(Fs) =:= 0) orelse (al_len(Fs) > 19) orelse (al_at(Fs, 0) =:= 45)) of
                                                         true -> nil;
                                                         false -> xaire_parse_int_str(Fs)
                                                     end,

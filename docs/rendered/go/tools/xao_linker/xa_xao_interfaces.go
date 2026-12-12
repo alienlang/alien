@@ -251,26 +251,30 @@ func xalDispatchInit[A any](pids []AlPid[any], jobs []A, pending int64) (any, an
 }
 
 // 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
-// Read a source file under xa-try, returning nil on I/O error.
+// Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
 // !caps: (!fs-ro !try)
 func xalReadInput(path string) any {
-	result := xaTry(
-		func() any {
-			return readFile(path)
-		},
-	)
-	if alEq(alAt(result, 0), alSym("ok")) {
-		return alAt(result, 1)
-	} else {
+	if (!alTruthy(xalRegStatP(xalStatQuiet(path)))) {
 		return nil
+	} else {
+		result := xaTry(
+			func() any {
+				return readFile(path)
+			},
+		)
+		if alEq(alAt(result, 0), alSym("ok")) {
+			return alAt(result, 1)
+		} else {
+			return nil
+		}
 	}
 }
 
-// Stat and read a non-directory file without !try for worker actor contexts.
+// Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices).
 // !caps: !fs-ro
 func xalReadInputNotry(path string) any {
 	st := sysStat(path)
-	if ((st == nil) || alTruthy(nth(3, st))) {
+	if (!alTruthy(xalRegStatP(st))) {
 		return nil
 	} else {
 		return readFile(path)
@@ -287,8 +291,8 @@ func xalHashBatchLoop(items []XalIntstrpair, acc XalVeclist) []any {
 		idx := alHead(it)
 		p := alTail(it)
 		st := xalStatQuiet(p)
-		if (st == nil) {
-			return []any{alSym("err"), alCat("Source file not found or inaccessible: ", p)}
+		if (!alTruthy(xalRegStatP(st))) {
+			return []any{alSym("err"), alCat("Source file not found or not a regular file: ", p)}
 		} else {
 			sz := alHead(st)
 			mt := alHead(alTail(st))
@@ -411,8 +415,8 @@ func xalHashSeqFstatsSrcs(paths XalStrlist, idx int64, acc XalVeclist, srcMap an
 	} else {
 		p := alHead(paths)
 		st := xalStatQuiet(p)
-		if (st == nil) {
-			return nil, nil, alCat("Source file not found or inaccessible: ", p)
+		if (!alTruthy(xalRegStatP(st))) {
+			return nil, nil, alCat("Source file not found or not a regular file: ", p)
 		} else {
 			sz := alHead(st)
 			mt := alHead(alTail(st))
@@ -449,7 +453,7 @@ func xalHashSeqFstatsPre(psts []any, idx int64, acc XalVeclist, srcMap any, totS
 			return nil, nil, alCat("Cannot read source file: ", p)
 		} else {
 			st := func() any { if (alLen(src) == alHead(st0)) { return st0 }; return xalStatQuiet(p) }()
-			if (st == nil) {
+			if (!alTruthy(xalRegStatP(st))) {
 				return nil, nil, alCat("Cannot stat source file: ", p)
 			} else {
 				sz := alHead(st)
@@ -477,7 +481,7 @@ func xalSourceWorkCollect(paths XalStrlist, remaining int64, acc any) any {
 	} else {
 		p := alHead(paths)
 		st := xalStatQuiet(p)
-		if ((st == nil) || (alHead(st) >= remaining)) {
+		if ((!alTruthy(xalRegStatP(st))) || (alHead(st) >= remaining)) {
 			return nil
 		} else {
 			return xalSourceWorkCollect(

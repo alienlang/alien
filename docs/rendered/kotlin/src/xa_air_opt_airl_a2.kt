@@ -3127,7 +3127,7 @@ fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, a
             }
         }
         else -> {
-            return null
+            return xaAirOptR2DpBwMulSub(op, args, valtbl, addM0)
         }
     }
 }

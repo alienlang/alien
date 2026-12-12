@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 256 fns, 0 structs | 42 effectful]
+// [Alien pure view (js) | 258 fns, 0 structs | 42 effectful]
 // effects: sys-exec=10, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -983,11 +983,17 @@ function xalReadlinkQuiet(p) {
   }
 }
 
-/** Read a non-directory file under xa-try, returning nil if missing or unreadable. */
+/** Test whether a stat record represents a regular file (S_IFREG), excluding directories, FIFOs, sockets, and devices. */
+/** @returns {boolean} */
+function xalRegStatP(st) {
+  return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 32768n)));
+}
+
+/** Read a regular file under xa-try, returning nil if missing, non-regular (dir/FIFO/device), or unreadable. */
 /** @param {string} path @caps (!fs-ro !try) */
 function xalReadRegular(path) {
   const st = xalStatQuiet(path);
-  if (((st === null) || al_truthy(nth(3n, st)))) {
+  if ((!al_truthy(xalRegStatP(st)))) {
     return null;
   } else {
     return xalReadInput(path);
@@ -1586,6 +1592,16 @@ function xalParseIntSlice(s, start, end) {
         return [0n, null];
       }
     }
+  } else {
+    return xalParseIntDigits(s, start, end, 0n);
+  }
+}
+
+/** Parse an unsigned non-negative decimal integer from a string slice (rejecting '-' including '-0'). */
+/** @param {string} s @param {bigint} start @param {bigint} end */
+function xalParseUintSlice(s, start, end) {
+  if ((start >= end)) {
+    return [0n, null];
   } else {
     return xalParseIntDigits(s, start, end, 0n);
   }
@@ -3860,7 +3876,11 @@ function xalMachoLoadMetasLoop(idx, n, fvec, srcMap, compKey, cacheDir, metasAcc
       return xalMachoLoadMetasLoop(al_wrap((idx + 1n)), n, fvec, srcMap, compKey, cacheDir, cons(hit, metasAcc), xalMachoRegMods(head(hit), idx, modOwner), al_wrap((hits + 1n)), misses);
     } else {
       const cached = (al_truthy(srcMap) ? (srcMap.get(idx) ?? null) : null);
-      const src = (al_truthy(cached) ? cached : al_or(xalReadMatchingSource(fpath, fhash), () => readFile(fpath)));
+      const src = (
+        al_truthy(cached)
+          ? cached
+          : al_or(xalReadMatchingSource(fpath, fhash), () => al_or(xalReadInput(fpath), () => ""))
+      );
       const meta = xalMachoFileMeta(src);
       xalMachoWriteMetaCache(mpath, mkey, meta);
       return xalMachoLoadMetasLoop(al_wrap((idx + 1n)), n, fvec, srcMap, compKey, cacheDir, cons(meta, metasAcc), xalMachoRegMods(head(meta), idx, modOwner), hits, al_wrap((misses + 1n)));

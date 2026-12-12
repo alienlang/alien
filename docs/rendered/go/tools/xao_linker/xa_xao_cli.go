@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 64 fns, 0 structs | 37 effectful]
-// effects: sys-exec=21
+// [Alien pure view (go) | 65 fns, 0 structs | 38 effectful]
+// effects: sys-exec=23
 package alien
 
 // Alien semantics helpers used below
@@ -400,7 +400,7 @@ func xalParseCli(args XalStrlist, opts []any) any {
 			if (rem == nil) {
 				return alValues(nil, "Missing value for --workers")
 			} else {
-				w, ok := xalParseIntSlice(alHead(rem), 0, alLen(alHead(rem)))
+				w, ok := xalParseUintSlice(alHead(rem), 0, alLen(alHead(rem)))
 				if (alTruthy(ok) && (w >= 0) && (w <= 64)) {
 					return xalParseCli(alTail(rem), alPut(opts, 4, w))
 				} else {
@@ -411,7 +411,7 @@ func xalParseCli(args XalStrlist, opts []any) any {
 			if (rem == nil) {
 				return alValues(nil, "Missing value for --bss-size")
 			} else {
-				b, ok := xalParseIntSlice(alHead(rem), 0, alLen(alHead(rem)))
+				b, ok := xalParseUintSlice(alHead(rem), 0, alLen(alHead(rem)))
 				if (alTruthy(ok) && (b >= 0) && (b <= 268435456)) {
 					return xalParseCli(alTail(rem), alPut(opts, 5, b))
 				} else {
@@ -3173,14 +3173,14 @@ func xalStXifBuild(comp string, label string, sources XalStrlist, want string, b
 }
 
 // First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalStWhichIn(nm string, dirs XalStrlist) string {
 	if (dirs == nil) {
 		return ""
 	} else {
 		p := alCat(alHead(dirs), "/", nm)
-		st := sysStat(p)
-		if (alTruthy(st) && (!(alTruthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))) {
+		st := xalStatQuiet(p)
+		if (alTruthy(xalRegStatP(st)) && (!((nth(2, st) & 73) == 0))) {
 			return p
 		} else {
 			return xalStWhichIn(nm, alTail(dirs))
@@ -3202,7 +3202,7 @@ func xalStWhichLocal(nm string) string {
 }
 
 // Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xalStWhich(nm string) string {
 	p := xalStWhichIn(nm, []any{"/usr/bin", "/bin", "/usr/local/bin"})
 	if alEqual(p, "") {
@@ -3213,7 +3213,7 @@ func xalStWhich(nm string) string {
 }
 
 // Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xalStFindQemu() string {
 	q := xalStWhich("qemu-aarch64")
 	if alEqual(q, "") {
@@ -3722,6 +3722,54 @@ func xalStXifAdtBases(comp string, qemu string) any {
 	)
 }
 
+// Reject -0 on unsigned CLI flags (--workers, --bss-size) and fail closed without blocking on FIFO/ELOOP/dir manifests and sources.
+// local
+// !caps: (!fs !exec !try)
+func xalStHostileCliIo() *string {
+	ew0 := xalErrOf(xalParseCli([]any{"--workers", "-0"}, xalDefaultCliOpts()))
+	eb0 := xalErrOf(xalParseCli([]any{"--bss-size", "-0"}, xalDefaultCliOpts()))
+	if ((ew0 == nil) || (eb0 == nil)) {
+		return "CLI accepted -0 for --workers or --bss-size"
+	} else {
+		td, terr := xalMktempDir("xa_hostile_io")
+		if alTruthy(terr) {
+			return terr
+		} else {
+			fifo := xalPathJoin(td, "p.fifo")
+			eloop := xalPathJoin(td, "loop")
+			subd := xalPathJoin(td, "subd")
+			manF := xalPathJoin(td, "fifo_entry.manifest")
+			manD := xalPathJoin(td, "dir_entry.manifest")
+			_mk := sysExec([]any{"mkfifo", fifo}, "")
+			_ln := sysExec([]any{"ln", "-s", eloop, eloop}, "")
+			_md := sysMkdir(subd)
+			_wf := bytesWriteFile(alCat(fifo, "\n"), manF, 384)
+			_wd := bytesWriteFile(alCat(subd, "\n"), manD, 384)
+			rFifoIn := xalReadInput(fifo)
+			rFifoReg := xalReadRegular(fifo)
+			rEloopIn := xalReadInput(eloop)
+			eMf := xalErrOf(xalReadManifest(fifo))
+			eMe := xalErrOf(xalReadManifest(eloop))
+			eMd := xalErrOf(xalReadManifest(subd))
+			eEf := xalErrOf(xalReadManifest(manF))
+			eEd := xalErrOf(xalReadManifest(manD))
+			xalRmTempDir(td)
+			if ((rFifoIn == nil) &&
+				(rFifoReg == nil) &&
+				(rEloopIn == nil) &&
+				alTruthy(eMf) &&
+				alTruthy(eMe) &&
+				alTruthy(eMd) &&
+				alTruthy(eEf) &&
+				alTruthy(eEd)) {
+				return nil
+			} else {
+				return "FIFO/ELOOP/dir hostile manifest or source read unexpectedly succeeded"
+			}
+		}
+	}
+}
+
 // Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
 // !caps: (!io !fs !exec !actors !try)
 func xalStR16Malformed() any {
@@ -3790,7 +3838,7 @@ func xalStR16Malformed() any {
 		alTruthy(ei9) &&
 		alTruthy(efp) &&
 		(stringFind(efp, "did not converge", 0) >= 0)) {
-		return nil
+		return xalStHostileCliIo()
 	} else {
 		return "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded"
 	}
