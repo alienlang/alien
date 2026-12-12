@@ -379,6 +379,34 @@
     "    (print (list p1 (len j2) p2)))\n"
     "  0)\n"))
 
+;; Regression fixture: standalone `bytes-xxh64` BigInt (`rt_w1d_u64_to_val`/`rt_w1d_alloc_big2`) with zero other BigInt producers.
+(def- wd-xxh64-only-src () -> str
+  (cat
+    "(def xa-cli-main () !io\n"
+    "  (let* ((a (bytes-xxh64 \"hello\" 0 5 0))\n"
+    "         (b (bytes-xxh64 \"hello\" 0 5 0)))\n"
+    "    (print (list (equal a b) (= a b) (str a) (number-to-string b))))\n"
+    "  0)\n"))
+
+;; Run standalone `bytes-xxh64` BigInt parity across all discovered JS engines.
+(def- wd-run-xxh64-engines ((engines (list str)) (runner str) (dir str) (want str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "run" (cat dir "/r_xxh_o1.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_xxh_o2.wasm") want)
+      (print (cat "[PASS] " eng ": regress(standalone-bytes-xxh64-bigint-equal-and-str)"))
+      (wd-run-xxh64-engines (cdr engines) runner dir want))))
+
+;; Compile and verify standalone `bytes-xxh64` BigInt equality and formatting on Wasm32 `-O1` and `-O2 --wasm-compact`.
+(def- wd-run-xxh64-only-check ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let ((s-xxh (cat dir "/r_xxh_only.aln")))
+    (write-file s-xxh (wd-xxh64-only-src))
+    (wd-exec-ok "nat-xxh" (list "./build/alien" "-O2" "--file" s-xxh "--out-elf" (cat dir "/r_xxh_nat")))
+    (wd-exec-ok "w-xxh-o1" (list "./build/alien" "--target" "wasm32-web" "-O1" "--file" s-xxh "--out-obj" (cat dir "/r_xxh_o1.wasm")))
+    (wd-exec-ok "w-xxh-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-xxh "--out-obj" (cat dir "/r_xxh_o2.wasm")))
+    (wd-run-xxh64-engines engines runner dir (wd-exec-ok "run-xxh-nat" (list (cat dir "/r_xxh_nat"))))))
+
 ;; Regression fixture: runtime-internal BigInt construction (`bytes-xxh64`, `i32-vec-dot`) with zero BigInt literals.
 (def- wd-rt-big-src () -> str
   (cat
@@ -983,6 +1011,7 @@
       (wd-exec-ok "w-fv" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-fv "--out-obj" (cat dir "/r_fv.wasm")))
       (wd-exec-ok "w-gc" (list "./build/alien" "--target" "wasm32-web" "--gc-size" "65536" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-gc "--out-obj" (cat dir "/r_gc.wasm")))
       (wd-run-regress-engines engines runner dir w-ar w-big w-fv w-gc)
+      (wd-run-xxh64-only-check dir runner engines)
       (wd-run-track3-checks dir runner engines)
       (wd-run-diet-soundness dir runner engines)
       (wd-run-compact-guards dir runner engines))))
