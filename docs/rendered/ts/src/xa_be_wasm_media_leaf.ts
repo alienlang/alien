@@ -5656,19 +5656,25 @@ export function xaBeWasmSlotOf(name: unknown, fx_2: unknown): unknown {
   }
 }
 
-/** Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`. */
+/** Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`). */
 export function xaBeWasmSlotPre(sk: unknown, fx_2: unknown, acc: unknown): unknown {
-  if ((sk === null)) {
+  if (((sk === null) || (!(xaBeWasmWslotId(sk, fx_2) === null)))) {
     return acc;
   } else {
     return xaObjWasmLocalGet((fx_2.get("tsb") ?? null), acc);
   }
 }
 
-/** Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local. */
+/** Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local. */
 export function xaBeWasmSetPre(name: unknown, sk: unknown, from: unknown, fx_2: unknown, acc: unknown): unknown {
   if ((!(sk === null))) {
-    return xaObjWasmMem(55n, 3n, al_wrap((8n * sk)), xaBeWasmConv(from, 126n, acc));
+    const wf = xaBeWasmWslotId(sk, fx_2);
+    const a1 = xaBeWasmConv(from, 126n, acc);
+    if ((!(wf === null))) {
+      return xaObjWasmCall(wf, a1);
+    } else {
+      return xaObjWasmMem(55n, 3n, al_wrap((8n * sk)), a1);
+    }
   } else {
     return xaObjWasmLocalSet(xaBeWasmLoc(name, fx_2), xaBeWasmConv(from, xaBeWasmLvt(name, fx_2), acc));
   }
@@ -5677,7 +5683,10 @@ export function xaBeWasmSetPre(name: unknown, sk: unknown, from: unknown, fx_2: 
 /** Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident). */
 export function xaBeWasmSetFromLocal(name: unknown, srcLoc: unknown, fx_2: unknown, acc: unknown): unknown {
   const sk = xaBeWasmSlotOf(name, fx_2);
-  if ((!(sk === null))) {
+  const wf = xaBeWasmWslotId(sk, fx_2);
+  if ((!(wf === null))) {
+    return xaObjWasmCall(wf, xaObjWasmLocalGet(srcLoc, acc));
+  } else if ((!(sk === null))) {
     return xaObjWasmMem(
       55n,
       3n,
@@ -5970,8 +5979,11 @@ export function xaBeWasmPeepExtZ(rest: unknown, acc: unknown): unknown {
   }
 }
 
-/** Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers. */
-export function xaBeWasmPeepIfBr(rest: unknown, acc: unknown): unknown {
+/**
+ * Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+ * else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+ */
+export function xaBeWasmPeepIfBr(rest: unknown, prevOp: unknown, acc: unknown): unknown {
   if ((!(pairp(rest) && (!pairp(head(rest))) && (head(rest) === 64n)))) {
     return null;
   } else {
@@ -5986,9 +5998,11 @@ export function xaBeWasmPeepIfBr(rest: unknown, acc: unknown): unknown {
       const r2 = head(sk2);
       if ((pairp(r2) && (!pairp(head(r2))) && (head(r2) === 11n))) {
         if ((lvl === 0n)) {
-          return cons(tail(r2), cons(26n, tail(sk2)));
+          return [tail(r2), null, cons(26n, tail(sk2))];
+        } else if ((lvl === 1n)) {
+          return [cons(13n, cons(0n, tail(r2))), prevOp, tail(sk2)];
         } else {
-          return cons(tail(r2), xaObjWasmBrIf(al_wrap((lvl - 1n)), tail(sk2)));
+          return [tail(r2), null, xaObjWasmBrIf(al_wrap((lvl - 1n)), tail(sk2))];
         }
       } else {
         return null;

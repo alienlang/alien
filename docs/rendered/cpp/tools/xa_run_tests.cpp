@@ -3765,6 +3765,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{300}
     ),
     xrt_cmd_job(
+      "a64-wasm32-codegen-opt",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/a64_wasm32_codegen_opt_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{300}
+    ),
+    xrt_cmd_job(
       "r1-u8-vec-word-copy-fill",
       "",
       xrt_aln_script(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", nullptr),

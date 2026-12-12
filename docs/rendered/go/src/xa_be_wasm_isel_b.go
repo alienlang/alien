@@ -568,7 +568,7 @@ func xaBeWasmPro(fx any, mc any, acc any) any {
 				func() any { if alTruthy(ng) { return "__wasm_pro_ng" }; return "__wasm_pro" }(),
 				mc,
 			)
-			a0 := xaBeWasmAsm(acc, i32(tot), i32(rb), i32(n), call(nth(0, pinfo)))
+			a0 := xaBeWasmAsm(acc, i32(rb), i32(n), call(nth(0, pinfo)))
 			if ((rb > 0) && (alLen(alGet(fx, "alloca")) > 0)) {
 				return xaBeWasmAsm(a0, ltee(alGet(fx, "tsb")), i32(rb), op(107), lset(alGet(fx, "tlow")))
 			} else {
@@ -2127,8 +2127,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	sspOnly := alAnd(
 		framed,
 		func() any {
-			return ((!alTruthy(rtP)) &&
-				(!alTruthy(hasHnd)) &&
+			return ((!alTruthy(hasHnd)) &&
 				(!(alTruthy(nth(3, scan)))) &&
 				(alWrap((k + s)) == 0) &&
 				(r == 0) &&
@@ -2299,7 +2298,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 					func() any { if alTruthy(ng_2) { return "__wasm_pro0_ng" }; return "__wasm_pro0" }(),
 					mc,
 				) == nil))) {
-				return xaBeWasmSlotFidxMap("__wasm_w", 0, 12, mc, map[any]any{})
+				return xaBeWasmSlotFidxMap("__wasm_w", 0, 16, mc, map[any]any{})
 			} else {
 				return nil
 			}
@@ -3834,7 +3833,7 @@ func xaBeWasmStampImmFns(fns any, immFns any, emptyNg any, acc any) any {
 	}
 }
 
-// Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i64(fp - 8)`),
+// Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i32(fp - 8)`),
 // using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
 func xaBeWasmSyncTsbFromFp(tmp any, acc any) any {
 	return xaBeWasmAsm(
@@ -3846,11 +3845,9 @@ func xaBeWasmSyncTsbFromFp(tmp any, acc any) any {
 		lget(tmp),
 		i32(8),
 		op(107),
+		ltee(tmp),
 		lget(tmp),
-		i32(8),
-		op(107),
-		mem(41, 3, 0),
-		op(167),
+		mem(40, 2, 0),
 		i32(3),
 		op(116),
 		op(107),
@@ -4218,7 +4215,6 @@ func xaBeWasmNatPatchSpec(fx any, mc any) any {
 		}()
 		return []any{alSym("ssp"), nat, 0, 0, pf, ef, nil}
 	} else if alTruthy(xaBeWasmO(mc, "compact")) {
-		n := alGet(fx, "N")
 		rb0 := alGet(fx, "rb-alloca")
 		pf := nth(
 			0,
@@ -4227,13 +4223,17 @@ func xaBeWasmNatPatchSpec(fx any, mc any) any {
 				mc,
 			),
 		)
+		pvi := xaBeWasmFnInfo(
+			func() any { if alTruthy(ng) { return "__wasm_pro_v_ng" }; return "__wasm_pro_v" }(),
+			mc,
+		)
 		return []any{
 			alSym("pro"),
 			nat,
-			alWrap((alWrap((8 * alWrap((n + 2)))) + rb0)),
+			0,
 			rb0,
 			pf,
-			nil,
+			func() any { if (pvi == nil) { return nil }; return nth(0, pvi) }(),
 			(alLen(alGet(fx, "alloca")) > 0),
 		}
 	} else {
@@ -4366,61 +4366,57 @@ func xaBeWasmPnSsp(xs any, old any, new_2 any, pf any, ef any, pcnt any, acc any
 	}
 }
 
-// Patch `'pro` prologue `i32.const old-tot; i32.const old-rb; i32.const n; call pro` (+ alloca sub if `has-al`).
+// Patch `'pro` prologue `i32.const old-rb; i32.const n; call (pf|pfv)` (+ alloca sub if `has-al`).
 // local
-func xaBeWasmPnPro(xs any, oldTot any, oldRb any, newTot any, newRb any, pf any, hasAl any, acc any) any {
+func xaBeWasmPnPro(xs any, oldRb any, newRb any, pf any, pfv any, hasAl any, acc any) any {
 	if (xs == nil) {
 		return nil
 	} else if pairp(alHead(xs)) {
-		return xaBeWasmPnPro(alTail(xs), oldTot, oldRb, newTot, newRb, pf, hasAl, alCons(alHead(xs), acc))
+		return xaBeWasmPnPro(alTail(xs), oldRb, newRb, pf, pfv, hasAl, alCons(alHead(xs), acc))
 	} else if (alHead(xs) == 65) {
-		m1 := xaBeWasmPnI32(xs, oldTot, nil)
-		if (m1 == nil) {
+		m2 := xaBeWasmPnI32(xs, oldRb, nil)
+		if (m2 == nil) {
 			cp := xaObjWasmPpCopyImm(65, alTail(xs), alCons(65, acc))
-			return xaBeWasmPnPro(alHead(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, alTail(cp))
+			return xaBeWasmPnPro(alHead(cp), oldRb, newRb, pf, pfv, hasAl, alTail(cp))
 		} else {
-			m2 := xaBeWasmPnI32(alHead(m1), oldRb, nil)
-			if (m2 == nil) {
+			sk3 := xaBeWasmPnDbg(alHead(m2), nil)
+			r3 := alHead(sk3)
+			sl3 := func() any { if (pairp(r3) && (!pairp(alHead(r3))) && (alHead(r3) == 65)) { return xaBeWasmPeepSleb(alTail(r3), 0, 1) }; return nil }()
+			m4a := func() any { if (sl3 == nil) { return nil }; return xaBeWasmPnCall(alTail(sl3), pf, nil) }()
+			m4b := func() any { if ((!(m4a == nil)) || (sl3 == nil) || (pfv == nil)) { return nil }; return xaBeWasmPnCall(alTail(sl3), pfv, nil) }()
+			m4 := func() any { if (!(m4a == nil)) { return m4a }; return m4b }()
+			cf := func() any { if (!(m4a == nil)) { return pf }; return pfv }()
+			if (m4 == nil) {
 				cp := xaObjWasmPpCopyImm(65, alTail(xs), alCons(65, acc))
-				return xaBeWasmPnPro(alHead(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, alTail(cp))
+				return xaBeWasmPnPro(alHead(cp), oldRb, newRb, pf, pfv, hasAl, alTail(cp))
 			} else {
-				sk3 := xaBeWasmPnDbg(alHead(m2), nil)
-				r3 := alHead(sk3)
-				sl3 := func() any { if (pairp(r3) && (!pairp(alHead(r3))) && (alHead(r3) == 65)) { return xaBeWasmPeepSleb(alTail(r3), 0, 1) }; return nil }()
-				m4 := func() any { if (sl3 == nil) { return nil }; return xaBeWasmPnCall(alTail(sl3), pf, nil) }()
-				if (m4 == nil) {
-					cp := xaObjWasmPpCopyImm(65, alTail(xs), alCons(65, acc))
-					return xaBeWasmPnPro(alHead(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, alTail(cp))
+				a2 := xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(alTail(m2)), acc))
+				a3 := xaObjWasmI32Const(alHead(sl3), xaBeWasmPcpEmitDbg(reverse(alTail(sk3)), a2))
+				a4 := alCons([]any{alSym("call"), 16, cf}, xaBeWasmPcpEmitDbg(reverse(alTail(m4)), a3))
+				if (!alTruthy(hasAl)) {
+					return xaRevPrepend(alHead(m4), a4)
 				} else {
-					a1 := xaObjWasmI32Const(newTot, xaBeWasmPcpEmitDbg(reverse(alTail(m1)), acc))
-					a2 := xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(alTail(m2)), a1))
-					a3 := xaObjWasmI32Const(alHead(sl3), xaBeWasmPcpEmitDbg(reverse(alTail(sk3)), a2))
-					a4 := alCons([]any{alSym("call"), 16, pf}, xaBeWasmPcpEmitDbg(reverse(alTail(m4)), a3))
-					if (!alTruthy(hasAl)) {
-						return xaRevPrepend(alHead(m4), a4)
-					} else {
-						sk5 := xaBeWasmPnDbg(alHead(m4), a4)
-						r5 := alHead(sk5)
-						if (pairp(r5) &&
-							pairp(alHead(r5)) &&
-							alEq(alHead(alHead(r5)), alSym("loc")) &&
-							(nth(1, alHead(r5)) == 34)) {
-							m6 := xaBeWasmPnI32(alTail(r5), oldRb, alCons(alHead(r5), alTail(sk5)))
-							if (m6 == nil) {
-								return nil
-							} else {
-								return xaRevPrepend(alHead(m6), xaObjWasmI32Const(newRb, alTail(m6)))
-							}
-						} else {
+					sk5 := xaBeWasmPnDbg(alHead(m4), a4)
+					r5 := alHead(sk5)
+					if (pairp(r5) &&
+						pairp(alHead(r5)) &&
+						alEq(alHead(alHead(r5)), alSym("loc")) &&
+						(nth(1, alHead(r5)) == 34)) {
+						m6 := xaBeWasmPnI32(alTail(r5), oldRb, alCons(alHead(r5), alTail(sk5)))
+						if (m6 == nil) {
 							return nil
+						} else {
+							return xaRevPrepend(alHead(m6), xaObjWasmI32Const(newRb, alTail(m6)))
 						}
+					} else {
+						return nil
 					}
 				}
 			}
 		}
 	} else {
 		cp := xaObjWasmPpCopyImm(alHead(xs), alTail(xs), alCons(alHead(xs), acc))
-		return xaBeWasmPnPro(alHead(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, alTail(cp))
+		return xaBeWasmPnPro(alHead(cp), oldRb, newRb, pf, pfv, hasAl, alTail(cp))
 	}
 }
 
@@ -4441,11 +4437,10 @@ func xaBeWasmPatchNat(crev any, np any, nloc any, spec any) any {
 				} else {
 					return xaBeWasmPnPro(
 						reverse(crev),
-						alWrap((nth(2, spec) + oldNat)),
 						alWrap((nth(3, spec) + oldNat)),
-						alWrap((nth(2, spec) + exactNat)),
 						alWrap((nth(3, spec) + exactNat)),
 						nth(4, spec),
+						nth(5, spec),
 						nth(6, spec),
 						nil,
 					)

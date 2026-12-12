@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4172,6 +4172,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     } else if (al_equal(xar_case_k, al_sym("brk"))) {
       return true;
+    } else if (al_equal(xar_case_k, al_sym("br"))) {
+      return nullptr;
     } else if (al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("b-far"))) {
       return xa_be_a64_pp_dead_at_lbl_p(r, al_head(al_tail(ins)), lbl_m, lin_m);
     } else if (al_equal(xar_case_k, al_sym("lbl"))) {
@@ -4741,6 +4743,84 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         raw_mv_p,
         al_cons(al_head(rw), acc)
       );
+    } else if (al_truthy([&]() -> AlVal {
+        const auto xar_case_k = op;
+        if (al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("orr-bm0")) || al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("sbfm")) || al_equal(xar_case_k, al_sym("ubfm"))) {
+          return true;
+        } else {
+          return nullptr;
+        }
+      }()) &&
+      (al_nth(int64_t{1}, ins) < int64_t{29}) &&
+      al_truthy(xa_be_a64_pp_dead_after_p(
+        al_nth(int64_t{1}, ins),
+        r1,
+        lbl_m,
+        lin_m,
+        call_use_m,
+        single_ret_p,
+        single_ret_p,
+        raw_mv_p,
+        int64_t{160}
+      ))) {
+      return xa_be_a64_post_peep_loop(
+        r1,
+        lbl_m,
+        lin_m,
+        flag_m,
+        call_use_m,
+        single_ret_p,
+        raw_mv_p,
+        acc
+      );
+    } else if (al_truthy([&]() -> AlVal {
+      const auto cg = xa_be_a64_pp_try_cset_gap(
+        ins,
+        r1,
+        lbl_m,
+        lin_m,
+        flag_m,
+        call_use_m,
+        single_ret_p,
+        raw_mv_p
+      );
+      return (!al_is_null(cg));
+    }())) {
+      const auto cg = xa_be_a64_pp_try_cset_gap(
+        ins,
+        r1,
+        lbl_m,
+        lin_m,
+        flag_m,
+        call_use_m,
+        single_ret_p,
+        raw_mv_p
+      );
+      return xa_be_a64_post_peep_loop(
+        al_tail(cg),
+        lbl_m,
+        lin_m,
+        flag_m,
+        call_use_m,
+        single_ret_p,
+        raw_mv_p,
+        xa_rev_prepend(al_head(cg), acc)
+      );
+    } else if (al_truthy([&]() -> AlVal {
+      const auto ex = xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
+      return (!al_is_null(ex));
+    }())) {
+      const auto ex = xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
+      return xa_be_a64_post_peep_loop(
+        al_cons(al_head(ex), al_tail(ex)),
+        lbl_m,
+        lin_m,
+        flag_m,
+        call_use_m,
+        single_ret_p,
+        raw_mv_p,
+        acc
+      );
     } else {
       return xa_be_a64_post_peep_loop(
         r1,
@@ -4939,10 +5019,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`, `and+cmp0`, and loop rotation).
+/// Run AArch64 post-peepholes (`val-cse`, `bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`,
+/// `and+cmp0`, CFG bitmask/shift/madd/tbz/retarget extensions, fp reload forwarding, adjacent re-pairing, rotation, and loop base hoist).
 // local
-[[nodiscard]] AlVal xa_be_a64_post_peep(auto ir, auto call_use_m, auto single_ret_p, auto raw_mv_p) {
-  const auto sp = xa_be_a64_peep_split_blks_ex(
+[[nodiscard]] AlVal xa_be_a64_post_peep_ex(auto ir, auto call_use_m, auto single_ret_p, auto raw_mv_p, auto safe_min, auto fp_only) {
+  const auto sp0 = xa_be_a64_peep_split_blks_ex(
     ir,
     int64_t{0},
     nullptr,
@@ -4958,46 +5039,123 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     AlMap{},
     nullptr
   );
-  const auto rev_blks0 = al_nth(int64_t{0}, sp);
-  const auto rev_blks = al_if(al_truthy(single_ret_p), [&]() { return xa_be_a64_pp_fix_ret_live(rev_blks0, nullptr); }, [&]() { return rev_blks0; });
-  const auto lbl_m = al_nth(int64_t{1}, sp);
-  const auto ladr_p = al_nth(int64_t{2}, sp);
-  const auto lin_m = [&]() -> AlVal {
-    if (al_truthy(ladr_p)) {
-      return AlMap{};
-    } else {
-      return xa_be_a64_peep_live_solve(
-        rev_blks,
-        lbl_m,
-        AlMap{},
-        int64_t{477626369},
-        call_use_m,
-        int64_t{8}
-      );
-    }
-  }();
-  const auto flag_m = al_if(al_truthy(ladr_p), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{1}, xa_be_a64_peep_label_info_ex(ir, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{})); });
-  const auto ir1 = [&]() -> AlVal {
-    if (al_truthy(ladr_p)) {
-      return ir;
-    } else {
-      return xa_be_a64_post_peep_loop(
-        ir,
-        lbl_m,
-        lin_m,
-        flag_m,
-        call_use_m,
-        single_ret_p,
-        raw_mv_p,
-        nullptr
-      );
-    }
-  }();
+  const auto ladr_p = al_nth(int64_t{2}, sp0);
   if (al_truthy(ladr_p)) {
-    return ir1;
+    return ir;
   } else {
-    return xa_be_a64_rot_run(ir1);
+    const auto ir0 = xa_be_a64_pp_val_cse(ir);
+    const auto sp = [&]() -> AlVal {
+      if (al_eq(ir0, ir)) {
+        return sp0;
+      } else {
+        return xa_be_a64_peep_split_blks_ex(
+          ir0,
+          int64_t{0},
+          nullptr,
+          nullptr,
+          nullptr,
+          int64_t{0},
+          int64_t{0},
+          int64_t{477630463},
+          int64_t{477626369},
+          call_use_m,
+          raw_mv_p,
+          nullptr,
+          AlMap{},
+          nullptr
+        );
+      }
+    }();
+    const auto rev_blks0 = al_nth(int64_t{0}, sp);
+    const auto rev_blks = al_if(al_truthy(single_ret_p), [&]() { return xa_be_a64_pp_fix_ret_live(rev_blks0, nullptr); }, [&]() { return rev_blks0; });
+    const auto lbl_m = al_nth(int64_t{1}, sp);
+    const auto lin_m = xa_be_a64_peep_live_solve(
+      rev_blks,
+      lbl_m,
+      AlMap{},
+      int64_t{477626369},
+      call_use_m,
+      int64_t{8}
+    );
+    const auto flag_m = al_nth(int64_t{1}, xa_be_a64_peep_label_info_ex(ir0, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{}));
+    const auto ir1 = xa_be_a64_post_peep_loop(
+      ir0,
+      lbl_m,
+      lin_m,
+      flag_m,
+      call_use_m,
+      single_ret_p,
+      raw_mv_p,
+      nullptr
+    );
+    const auto ir2 = xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min);
+    const auto ir3 = xa_be_a64_pp_re_pair(ir2, fp_only, safe_min);
+    const auto ir4 = xa_be_a64_rot_run(ir3);
+    const auto sp2 = xa_be_a64_peep_split_blks_ex(
+      ir4,
+      int64_t{0},
+      nullptr,
+      nullptr,
+      nullptr,
+      int64_t{0},
+      int64_t{0},
+      int64_t{477630463},
+      int64_t{477626369},
+      call_use_m,
+      raw_mv_p,
+      nullptr,
+      AlMap{},
+      nullptr
+    );
+    const auto rb2 = al_if(al_truthy(single_ret_p), [&]() { return xa_be_a64_pp_fix_ret_live(al_nth(int64_t{0}, sp2), nullptr); }, [&]() { return al_nth(int64_t{0}, sp2); });
+    const auto lm2 = al_nth(int64_t{1}, sp2);
+    const auto li2 = xa_be_a64_peep_live_solve(rb2, lm2, AlMap{}, int64_t{477626369}, call_use_m, int64_t{8});
+    const auto ir5 = xa_be_a64_pp_hoist_base_off(ir4, lm2, li2, call_use_m, single_ret_p, raw_mv_p);
+    const auto sp3 = [&]() -> AlVal {
+      if (al_eq(ir5, ir4)) {
+        return sp2;
+      } else {
+        return xa_be_a64_peep_split_blks_ex(
+          ir5,
+          int64_t{0},
+          nullptr,
+          nullptr,
+          nullptr,
+          int64_t{0},
+          int64_t{0},
+          int64_t{477630463},
+          int64_t{477626369},
+          call_use_m,
+          raw_mv_p,
+          nullptr,
+          AlMap{},
+          nullptr
+        );
+      }
+    }();
+    const auto lm3 = al_if(al_eq(ir5, ir4), [&]() { return lm2; }, [&]() { return al_nth(int64_t{1}, sp3); });
+    const auto li3 = [&]() -> AlVal {
+      if (al_eq(ir5, ir4)) {
+        return li2;
+      } else {
+        return xa_be_a64_peep_live_solve(
+          al_if(al_truthy(single_ret_p), [&]() { return xa_be_a64_pp_fix_ret_live(al_nth(int64_t{0}, sp3), nullptr); }, [&]() { return al_nth(int64_t{0}, sp3); }),
+          lm3,
+          AlMap{},
+          int64_t{477626369},
+          call_use_m,
+          int64_t{8}
+        );
+      }
+    }();
+    return xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p);
   }
+}
+
+/// Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.
+// local
+[[nodiscard]] AlVal xa_be_a64_post_peep(auto ir, auto call_use_m, auto single_ret_p, auto raw_mv_p) {
+  return xa_be_a64_post_peep_ex(ir, call_use_m, single_ret_p, raw_mv_p, int64_t{0}, nullptr);
 }
 
 /// Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
@@ -5691,7 +5849,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return ir_relo;
       } else {
         return xa_be_a64_strip_sv_nomv(
-          xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p),
+          xa_be_a64_post_peep_ex(
+            ir_relo,
+            call_use_m,
+            single_ret_p,
+            raw_mv_p,
+            safe_slot_min,
+            al_or(has_vol, [&]() -> AlVal { return isr_p; })
+          ),
           air_l_fn
         );
       }

@@ -2009,23 +2009,26 @@
   (let ((srm (get fx "slot-res")))
     (if (null srm) nil (get srm name))))
 
-;; Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`.
+;; Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`).
 (def xa-be-wasm-slot-pre (sk fx acc)
-  (if (null sk) acc (xa-obj-wasm-local-get (get fx "tsb") acc)))
+  (if (or (null sk) (not (null (xa-be-wasm-wslot-id sk fx)))) acc (xa-obj-wasm-local-get (get fx "tsb") acc)))
 
-;; Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local.
+;; Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local.
 (def xa-be-wasm-set-pre (name sk from fx acc)
   (if (not (null sk))
-    (xa-obj-wasm-mem 55 3 (fx* 8 sk) (xa-be-wasm-conv from 126 acc))
+    (let ((wf (xa-be-wasm-wslot-id sk fx)) (a1 (xa-be-wasm-conv from 126 acc)))
+      (if (not (null wf)) (xa-obj-wasm-call wf a1) (xa-obj-wasm-mem 55 3 (fx* 8 sk) a1)))
     (xa-obj-wasm-local-set (xa-be-wasm-loc name fx) (xa-be-wasm-conv from (xa-be-wasm-lvt name fx) acc))))
 
 ;; Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident).
 (def xa-be-wasm-set-from-local (name src-loc fx acc)
-  (let ((sk (xa-be-wasm-slot-of name fx)))
-    (if (not (null sk))
-      (xa-obj-wasm-mem 55 3 (fx* 8 sk) (xa-obj-wasm-local-get src-loc (xa-obj-wasm-local-get (get fx "tsb") acc)))
-      (xa-obj-wasm-local-set (xa-be-wasm-loc name fx)
-        (xa-be-wasm-conv 126 (xa-be-wasm-lvt name fx) (xa-obj-wasm-local-get src-loc acc))))))
+  (let* ((sk (xa-be-wasm-slot-of name fx)) (wf (xa-be-wasm-wslot-id sk fx)))
+    (cond
+      ((not (null wf)) (xa-obj-wasm-call wf (xa-obj-wasm-local-get src-loc acc)))
+      ((not (null sk))
+       (xa-obj-wasm-mem 55 3 (fx* 8 sk) (xa-obj-wasm-local-get src-loc (xa-obj-wasm-local-get (get fx "tsb") acc))))
+      (t (xa-obj-wasm-local-set (xa-be-wasm-loc name fx)
+           (xa-be-wasm-conv 126 (xa-be-wasm-lvt name fx) (xa-obj-wasm-local-get src-loc acc)))))))
 
 ;; Build set map `param-name -> t` of edge destination parameters.
 (def- xa-be-wasm-edge-pset (ps m)
@@ -2214,8 +2217,9 @@
            (t nil))))
       (t nil))))
 
-;; Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers.
-(def xa-be-wasm-peep-if-br (rest acc)
+;; Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+;; else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+(def xa-be-wasm-peep-if-br (rest prev-op acc)
   (if (not (and (pairp rest) (not (pairp (car rest))) (fx= (car rest) 64)))
     nil
     (let* ((sk1 (xa-obj-wasm-pp-skip-dbg (cdr rest) acc))
@@ -2227,9 +2231,10 @@
                (sk2 (xa-obj-wasm-pp-skip-dbg (cdr ul) (cdr sk1)))
                (r2 (car sk2)))
           (if (and (pairp r2) (not (pairp (car r2))) (fx= (car r2) 11))
-            (if (fx= lvl 0)
-              (cons (cdr r2) (cons 26 (cdr sk2)))
-              (cons (cdr r2) (xa-obj-wasm-br-if (fx- lvl 1) (cdr sk2))))
+            (cond
+              ((fx= lvl 0) (list (cdr r2) nil (cons 26 (cdr sk2))))
+              ((fx= lvl 1) (list (cons 13 (cons 0 (cdr r2))) prev-op (cdr sk2)))
+              (t (list (cdr r2) nil (xa-obj-wasm-br-if (fx- lvl 1) (cdr sk2)))))
             nil))))))
 
 ;; Pop one known byte from reversed `acc` across any trailing `(dbg src)` markers, re-pushing `repl` (list of bytes) + dbgs.

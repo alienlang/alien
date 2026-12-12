@@ -348,7 +348,7 @@ func xaBeWasmPro(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
             )
         } else if outP != nil {
             let pinfo = xaBeWasmFnInfo((ng != nil ? "__wasm_pro_ng" : "__wasm_pro"), mc)
-            let a0 = xaBeWasmAsm(acc, i32(tot), i32(rb), i32(n), call(nth(0, pinfo)))
+            let a0 = xaBeWasmAsm(acc, i32(rb), i32(n), call(nth(0, pinfo)))
             if (rb > 0 && Int64(fx["alloca"].count) > 0) {
                 return xaBeWasmAsm(a0, ltee(fx["tsb"]), i32(rb), op(107), lset(fx["tlow"]))
             } else {
@@ -1687,7 +1687,6 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
     let framed = (coldWrap != nil ? nil : ((k + s) > 0 || r > 0 || (nth(3, scan)) != nil || nat > 0))
     let ng = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
     let sspOnly = (framed != nil &&
-        !(rtP != nil) &&
         !(hasHnd != nil) &&
         !((nth(3, scan)) != nil) &&
         (k + s) == 0 &&
@@ -1805,7 +1804,7 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
                 (xaBeWasmFnInfo("__wasm_epi1", mc)) != nil &&
                 (xaBeWasmFnInfo((ng_2 != nil ? "__wasm_pro_ng" : "__wasm_pro"), mc)) != nil &&
                 (xaBeWasmFnInfo((ng_2 != nil ? "__wasm_pro0_ng" : "__wasm_pro0"), mc)) != nil) {
-                return xaBeWasmSlotFidxMap("__wasm_w", 0, 12, mc, [:])
+                return xaBeWasmSlotFidxMap("__wasm_w", 0, 16, mc, [:])
             } else {
                 return nil
             }
@@ -3205,7 +3204,7 @@ func xaBeWasmStampImmFns(_ fns: Any?, _ immFns: Any?, _ emptyNg: Any?, _ acc: An
     }
 }
 
-/// Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i64(fp - 8)`),
+/// Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i32(fp - 8)`),
 /// using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
 func xaBeWasmSyncTsbFromFp(_ tmp: Any?, _ acc: Any?) -> Any? {
     return xaBeWasmAsm(
@@ -3217,11 +3216,9 @@ func xaBeWasmSyncTsbFromFp(_ tmp: Any?, _ acc: Any?) -> Any? {
         lget(tmp),
         i32(8),
         op(107),
+        ltee(tmp),
         lget(tmp),
-        i32(8),
-        op(107),
-        mem(41, 3, 0),
-        op(167),
+        mem(40, 2, 0),
         i32(3),
         op(116),
         op(107),
@@ -3569,10 +3566,10 @@ func xaBeWasmNatPatchSpec(_ fx: Any?, _ mc: Any?) -> Any? {
         }())
         return ["ssp", nat, 0, 0, pf, ef, nil]
     } else if (xaBeWasmO(mc, "compact")) != nil {
-        let n = fx["N"]
         let rb0 = fx["rb-alloca"]
         let pf = nth(0, xaBeWasmFnInfo((ng != nil ? "__wasm_pro_ng" : "__wasm_pro"), mc))
-        return ["pro", nat, (8 * (n + 2)) + rb0, rb0, pf, nil, Int64(fx["alloca"].count) > 0]
+        let pvi = xaBeWasmFnInfo((ng != nil ? "__wasm_pro_v_ng" : "__wasm_pro_v"), mc)
+        return ["pro", nat, 0, rb0, pf, (pvi == nil ? nil : nth(0, pvi)), Int64(fx["alloca"].count) > 0]
     } else {
         return nil
     }
@@ -3686,57 +3683,53 @@ private func xaBeWasmPnSsp(_ xs: Any?, _ old: Any?, _ new: Any?, _ pf: Any?, _ e
     }
 }
 
-/// Patch `'pro` prologue `i32.const old-tot; i32.const old-rb; i32.const n; call pro` (+ alloca sub if `has-al`).
-private func xaBeWasmPnPro(_ xs: Any?, _ oldTot: Any?, _ oldRb: Any?, _ newTot: Any?, _ newRb: Any?, _ pf: Any?, _ hasAl: Any?, _ acc: Any?) -> Any? {
+/// Patch `'pro` prologue `i32.const old-rb; i32.const n; call (pf|pfv)` (+ alloca sub if `has-al`).
+private func xaBeWasmPnPro(_ xs: Any?, _ oldRb: Any?, _ newRb: Any?, _ pf: Any?, _ pfv: Any?, _ hasAl: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return nil
     } else if pairp(xs.0) {
-        return xaBeWasmPnPro(xs.1, oldTot, oldRb, newTot, newRb, pf, hasAl, (xs.0, acc))
+        return xaBeWasmPnPro(xs.1, oldRb, newRb, pf, pfv, hasAl, (xs.0, acc))
     } else if xs.0 == 65 {
-        let m1 = xaBeWasmPnI32(xs, oldTot, nil)
-        if m1 == nil {
+        let m2 = xaBeWasmPnI32(xs, oldRb, nil)
+        if m2 == nil {
             let cp = xaObjWasmPpCopyImm(65, xs.1, (65, acc))
-            return xaBeWasmPnPro(cp.0, oldTot, oldRb, newTot, newRb, pf, hasAl, cp.1)
+            return xaBeWasmPnPro(cp.0, oldRb, newRb, pf, pfv, hasAl, cp.1)
         } else {
-            let m2 = xaBeWasmPnI32(m1.0, oldRb, nil)
-            if m2 == nil {
+            let sk3 = xaBeWasmPnDbg(m2.0, nil)
+            let r3 = sk3.0
+            let sl3 = ((pairp(r3) && !pairp(r3.0) && r3.0 == 65) ? xaBeWasmPeepSleb(r3.1, 0, 1) : nil)
+            let m4a = (sl3 == nil ? nil : xaBeWasmPnCall(sl3.1, pf, nil))
+            let m4b = ((m4a != nil || sl3 == nil || pfv == nil) ? nil : xaBeWasmPnCall(sl3.1, pfv, nil))
+            let m4 = (m4a != nil ? m4a : m4b)
+            let cf = (m4a != nil ? pf : pfv)
+            if m4 == nil {
                 let cp = xaObjWasmPpCopyImm(65, xs.1, (65, acc))
-                return xaBeWasmPnPro(cp.0, oldTot, oldRb, newTot, newRb, pf, hasAl, cp.1)
+                return xaBeWasmPnPro(cp.0, oldRb, newRb, pf, pfv, hasAl, cp.1)
             } else {
-                let sk3 = xaBeWasmPnDbg(m2.0, nil)
-                let r3 = sk3.0
-                let sl3 = ((pairp(r3) && !pairp(r3.0) && r3.0 == 65) ? xaBeWasmPeepSleb(r3.1, 0, 1) : nil)
-                let m4 = (sl3 == nil ? nil : xaBeWasmPnCall(sl3.1, pf, nil))
-                if m4 == nil {
-                    let cp = xaObjWasmPpCopyImm(65, xs.1, (65, acc))
-                    return xaBeWasmPnPro(cp.0, oldTot, oldRb, newTot, newRb, pf, hasAl, cp.1)
+                let a2 = xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(m2.1), acc))
+                let a3 = xaObjWasmI32Const(sl3.0, xaBeWasmPcpEmitDbg(reverse(sk3.1), a2))
+                let a4 = (["call", 16, cf], xaBeWasmPcpEmitDbg(reverse(m4.1), a3))
+                if !(hasAl != nil) {
+                    return xaRevPrepend(m4.0, a4)
                 } else {
-                    let a1 = xaObjWasmI32Const(newTot, xaBeWasmPcpEmitDbg(reverse(m1.1), acc))
-                    let a2 = xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(m2.1), a1))
-                    let a3 = xaObjWasmI32Const(sl3.0, xaBeWasmPcpEmitDbg(reverse(sk3.1), a2))
-                    let a4 = (["call", 16, pf], xaBeWasmPcpEmitDbg(reverse(m4.1), a3))
-                    if !(hasAl != nil) {
-                        return xaRevPrepend(m4.0, a4)
-                    } else {
-                        let sk5 = xaBeWasmPnDbg(m4.0, a4)
-                        let r5 = sk5.0
-                        if (pairp(r5) && pairp(r5.0) && r5.0.0 == "loc" && nth(1, r5.0) == 34) {
-                            let m6 = xaBeWasmPnI32(r5.1, oldRb, (r5.0, sk5.1))
-                            if m6 == nil {
-                                return nil
-                            } else {
-                                return xaRevPrepend(m6.0, xaObjWasmI32Const(newRb, m6.1))
-                            }
-                        } else {
+                    let sk5 = xaBeWasmPnDbg(m4.0, a4)
+                    let r5 = sk5.0
+                    if (pairp(r5) && pairp(r5.0) && r5.0.0 == "loc" && nth(1, r5.0) == 34) {
+                        let m6 = xaBeWasmPnI32(r5.1, oldRb, (r5.0, sk5.1))
+                        if m6 == nil {
                             return nil
+                        } else {
+                            return xaRevPrepend(m6.0, xaObjWasmI32Const(newRb, m6.1))
                         }
+                    } else {
+                        return nil
                     }
                 }
             }
         }
     } else {
         let cp = xaObjWasmPpCopyImm(xs.0, xs.1, (xs.0, acc))
-        return xaBeWasmPnPro(cp.0, oldTot, oldRb, newTot, newRb, pf, hasAl, cp.1)
+        return xaBeWasmPnPro(cp.0, oldRb, newRb, pf, pfv, hasAl, cp.1)
     }
 }
 
@@ -3757,11 +3750,10 @@ func xaBeWasmPatchNat(_ crev: Any?, _ np: Any?, _ nloc: Any?, _ spec: Any?) -> A
                 } else {
                     return xaBeWasmPnPro(
                         reverse(crev),
-                        nth(2, spec) + oldNat,
                         nth(3, spec) + oldNat,
-                        nth(2, spec) + exactNat,
                         nth(3, spec) + exactNat,
                         nth(4, spec),
+                        nth(5, spec),
                         nth(6, spec),
                         nil
                     )
