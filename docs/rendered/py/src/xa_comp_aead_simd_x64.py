@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 250 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 259 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -12,6 +12,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 
 # local
 def xa_simd_bytes_loop(bs, acc):
@@ -349,6 +351,10 @@ def xa_simd_yalignq(acc, dst, a, b, imm):
 # local
 def xa_simd_yext128(acc, dst, src, imm):
     return xa_simd_ev(acc, 1, 1, 3, 1, 0, 57, src, dst, imm)
+
+# local
+def xa_simd_yext32x4(acc, dst, src, imm):
+    return xa_simd_ev(acc, 1, 1, 3, 0, 0, 57, src, dst, imm)
 
 # local
 def xa_simd_yins128(acc, dst, a, b, imm):
@@ -2190,6 +2196,144 @@ def xa_aead_gcm_zghash_k_pair(acc, j, first, nr, q, qk, xin):
         return xa_simd_zxor(xa_simd_zclmul_m(xa_simd_zclmul_m(a4, 14, ca, 10, qka, 0), 12, cb, 10, qkb, 0), 14, 14, 12)
     else:
         return xa_simd_ztern(xa_simd_zclmul_m(xa_simd_zclmul_m(a4, 11, ca, 10, qka, 0), 12, cb, 10, qkb, 0), 14, 11, 12, 150)
+
+# Emit AES rounds `r..nr` in parallel across `n` quads (`zmm0 .. zmm(n-1)`) using `zmm(16 + r)`.
+# local
+def xa_simd_zrnd_n(acc, n, r, nr):
+    k = (16 + r)
+    m = (1 if al_num_eq(r, 0) else 2)
+    o = (239 if al_num_eq(r, 0) else (221 if al_num_eq(r, nr) else 220))
+    a0 = xa_simd_z3(acc, m, 0, o, 0, 0, k, -1)
+    a1 = (xa_simd_z3(a0, m, 0, o, 1, 1, k, -1) if (n >= 2) else a0)
+    a2 = (xa_simd_z3(a1, m, 0, o, 2, 2, k, -1) if (n >= 3) else a1)
+    if al_num_eq(r, nr):
+        return a2
+    else:
+        return xa_simd_zrnd_n(a2, n, (r + 1), nr)
+
+# Single-quad 3-vpclmulqdq Karatsuba ZMM GHASH accumulator for `reg` against Q(qidx) (qidx=1..3 -> Q1..Q3);
+# `xin`: 0=none, 1=fold xmm10 into lane 0, 2=fold xmm10 into lane 1. `first`: init or XOR-add into zmm8/9/14.
+# local
+def xa_simd_zghash_q(acc, reg, qidx, first, nr, xin):
+    h = ((27 + qidx) if al_num_eq(nr, 10) else -1)
+    qo = (960 + (64 * qidx))
+    qko = (448 + (64 * qidx))
+    a0 = xa_simd_z3(acc, 2, 0, 0, reg, reg, 31, -1)
+    a1 = (xa_simd_zxor(a0, reg, reg, 10) if al_num_eq(xin, 1) else (xa_simd_zxor(xa_simd_ev(xa_simd_zxor(a0, 11, 11, 11), 2, 1, 3, 0, 11, 56, 11, 10, 1), reg, reg, 11) if al_num_eq(xin, 2) else a0))
+    a2 = (
+        xa_simd_zclmul_q(a1, 8, reg, h, qo, 0)
+        if al_truthy(first)
+        else xa_simd_zxor(xa_simd_zclmul_q(a1, 11, reg, h, qo, 0), 8, 8, 11)
+    )
+    a3 = (
+        xa_simd_zclmul_q(a2, 9, reg, h, qo, 17)
+        if al_truthy(first)
+        else xa_simd_zxor(xa_simd_zclmul_q(a2, 11, reg, h, qo, 17), 9, 9, 11)
+    )
+    a4 = xa_simd_zxor(xa_simd_zpshufd(a3, 11, reg, 78), reg, reg, 11)
+    if al_truthy(first):
+        return xa_simd_zclmul_m(a4, 14, reg, 10, qko, 0)
+    else:
+        return xa_simd_zxor(xa_simd_zclmul_m(a4, 11, reg, 10, qko, 0), 14, 14, 11)
+
+# Finish Karatsuba `zmm14 ^= zmm8 ^ zmm9`, reduce 4 lanes with `[rsp + 1472]`, and fold into xmm10 (zeroing upper 384 bits).
+# local
+def xa_simd_zghash_fin(acc):
+    a0 = xa_simd_ztern(acc, 14, 8, 9, 150)
+    a1 = xa_simd_zxor(xa_simd_zxor(xa_simd_zsrldq(xa_simd_zslldq(a0, 12, 14, 8), 14, 14, 8), 8, 8, 12), 9, 9, 14)
+    a2 = xa_simd_zxor(xa_simd_zpshufd(xa_simd_evm(a1, 2, 1, 3, 0, 8, 68, 12, 4, 1472, 64, 0), 8, 8, 78), 8, 8, 12)
+    a3 = xa_simd_ztern(xa_simd_zpshufd(xa_simd_evm(a2, 2, 1, 3, 0, 8, 68, 12, 4, 1472, 64, 0), 8, 8, 78), 9, 8, 12, 150)
+    a4 = xa_simd_vpxorq(xa_simd_ev(a3, 2, 1, 3, 1, 0, 59, 9, 12, 1), 1, 9, 9, 12)
+    return xa_simd_vpxorq(xa_simd_yext32x4(a4, 12, 9, 1), 0, 10, 9, 12)
+
+# Emit AES rounds `r..nr` on `zmm0..zmm2` stitched with forward GHASH instruction list `g` (`k` insns/round).
+# local
+def xa_simd_zrnd3_stitch(acc, r, nr, g, k):
+    m = (1 if al_num_eq(r, 0) else 2)
+    o = (239 if al_num_eq(r, 0) else (221 if al_num_eq(r, nr) else 220))
+    rk = (16 + r)
+    a0 = xa_simd_z3(xa_simd_z3(xa_simd_z3(acc, m, 0, o, 0, 0, rk, -1), m, 0, o, 1, 1, rk, -1), m, 0, o, 2, 2, rk, -1)
+    pr = xa_simd_push_n(a0, g, k)
+    if al_num_eq(r, nr):
+        return head(xa_simd_push_n(head(pr), tail(pr), 1000000))
+    else:
+        return xa_simd_zrnd3_stitch(head(pr), (r + 1), nr, tail(pr), k)
+
+# Drain 176 B (11 blocks = 48+64+64 B, e.g. 1,200 B QUIC/TLS MTU) in one 3-quad VAES pass + single GHASH reduction.
+# When `pre-g` is non-nil (stitched from `_zf2` seal flush), overlaps `pre-g` with the 3-quad VAES rounds!
+# local
+def xa_simd_ztail11_core(acc, nr, lp, jp, pre_g):
+    a1 = xa_simd_z3(acc, 2, 0, 0, 0, 13, 31, -1)
+    a2 = xa_simd_zaddd(xa_simd_zbcast(xa_simd_store_u32s(a1, 0, 256, [3, 0, 0, 0]), 11, 4, 256), 13, 13, 11)
+    a3 = xa_simd_zaddd(xa_simd_z3(xa_simd_zaddd(xa_simd_z3(a2, 2, 0, 0, 1, 13, 31, -1), 13, 13, 15), 2, 0, 0, 2, 13, 31, -1), 13, 13, 15)
+    a4 = (
+        xa_simd_zrnd_n(a3, 3, 0, nr)
+        if (pre_g is None)
+        else (
+            lambda gl:
+                xa_simd_zrnd3_stitch(a3, 0, nr, gl, al_div((al_len(gl) + nr), (nr + 1)))
+        )(reverse(pre_g))
+    )
+    a5 = xa_simd_yst64(xa_simd_vpxorq(xa_simd_yld64(a4, 4, 6, 0), 1, 12, 0, 4), 2, 0, 12)
+    a6 = xa_simd_xst64(xa_simd_vpxorq(xa_simd_xld64(xa_simd_ev(a5, 2, 1, 3, 0, 0, 57, 0, 11, 2), 5, 6, 32), 0, 14, 11, 5), 2, 32, 14)
+    a7 = xa_simd_zst(xa_simd_zxor(xa_simd_zld(a6, 6, 6, 48), 1, 1, 6), 2, 48, 1)
+    a8 = xa_asm(
+        xa_simd_zst(xa_simd_zxor(xa_simd_zld(a7, 7, 6, 112), 2, 2, 7), 2, 112, 2),
+        cmp_ri(9, 0),
+        jcc("ne", (lp + "_zt11h"))
+    )
+    a9 = xa_asm(
+        xa_simd_vmovq64(xa_simd_vmovq64(xa_simd_vmovq64(xa_simd_vmovq64(a8, 1, 4, 12), 0, 5, 14), 2, 6, 1), 2, 7, 2),
+        label((lp + "_zt11h"))
+    )
+    a10 = xa_simd_ev(xa_simd_ev(xa_simd_yext32x4(xa_simd_ev(xa_simd_zxor(a9, 12, 12, 12), 2, 1, 3, 0, 12, 56, 12, 4, 1), 11, 4, 1), 2, 1, 3, 0, 12, 56, 12, 11, 2), 2, 1, 3, 0, 12, 56, 5, 5, 3)
+    a11 = xa_simd_zghash_fin(xa_simd_zghash_q(xa_simd_zghash_q(xa_simd_zghash_q(a10, 5, 1, True, nr, 2), 6, 2, None, nr, 0), 7, 3, None, nr, 0))
+    return xa_asm(a11, add_ri(6, 176), add_ri(2, 176), sub_ri(1, 176), jmp((jp + "_zt4")))
+
+# Exported stitched 11-block tail for `_zf2` seal flush (overlaps pending Q0..Q3 GHASH with the 176 B VAES rounds).
+def xa_aead_gcm_ztail11_stitched(acc, nr, p, pre_g):
+    return xa_simd_ztail11_core(acc, nr, (p + "_sf"), p, pre_g)
+
+# Drain 176 B (11 blocks) when `rcx >= 176`, else branch to `_zt8`.
+# local
+def xa_simd_ztail11(acc, nr, p):
+    return xa_simd_ztail11_core(xa_asm(acc, cmp_ri(1, 176), jcc("b", (p + "_zt8"))), nr, p, p, None)
+
+# Drain 64..255 B remainders inside AVX-512 GCM (`176 B` 11-block, `128 B` 8-block, `64 B` 4-block) before `zexit`.
+def xa_aead_gcm_ztail(acc, nr, p):
+    a0 = xa_asm(xa_simd_ztail11(acc, nr, p), label((p + "_zt8")), cmp_ri(1, 128), jcc("b", (p + "_zt4")))
+    a1 = xa_simd_zaddd(xa_simd_z3(xa_simd_zaddd(xa_simd_z3(a0, 2, 0, 0, 0, 13, 31, -1), 13, 13, 15), 2, 0, 0, 1, 13, 31, -1), 13, 13, 15)
+    a2 = xa_simd_zrnd_n(a1, 2, 0, nr)
+    a3 = xa_simd_zst(xa_simd_zxor(xa_simd_zld(a2, 6, 6, 0), 0, 0, 6), 2, 0, 0)
+    a4 = xa_asm(
+        xa_simd_zst(xa_simd_zxor(xa_simd_zld(a3, 7, 6, 64), 1, 1, 7), 2, 64, 1),
+        cmp_ri(9, 0),
+        jcc("ne", (p + "_zt8h"))
+    )
+    a5 = xa_asm(xa_simd_vmovq64(xa_simd_vmovq64(a4, 2, 6, 0), 2, 7, 1), label((p + "_zt8h")))
+    a6 = xa_asm(
+        xa_simd_zghash_fin(xa_simd_zghash_q(xa_simd_zghash_q(a5, 6, 2, True, nr, 1), 7, 3, None, nr, 0)),
+        add_ri(6, 128),
+        add_ri(2, 128),
+        sub_ri(1, 128),
+        label((p + "_zt4")),
+        cmp_ri(1, 64),
+        jcc("b", (p + "_zt_done"))
+    )
+    a7 = xa_simd_zrnd_n(xa_simd_zaddd(xa_simd_z3(a6, 2, 0, 0, 0, 13, 31, -1), 13, 13, 15), 1, 0, nr)
+    a8 = xa_asm(
+        xa_simd_zst(xa_simd_zxor(xa_simd_zld(a7, 4, 6, 0), 0, 0, 4), 2, 0, 0),
+        cmp_ri(9, 0),
+        jcc("ne", (p + "_zt4h"))
+    )
+    a9 = xa_asm(xa_simd_vmovq64(a8, 2, 4, 0), label((p + "_zt4h")))
+    return xa_asm(
+        xa_simd_zghash_fin(xa_simd_zghash_q(a9, 4, 3, True, nr, 1)),
+        add_ri(6, 64),
+        add_ri(2, 64),
+        sub_ri(1, 64),
+        label((p + "_zt_done"))
+    )
 
 # Keccak rho rotation count of lane i = x + 5y.
 # local

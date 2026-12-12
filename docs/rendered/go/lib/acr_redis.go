@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 97 fns, 12 structs | 43 effectful]
+// [Alien pure view (go) | 98 fns, 12 structs | 44 effectful]
 // effects: spawn=3
 package acr_redis
 
@@ -174,6 +174,8 @@ func alSliceHeadOpt[T any](xs []T) *T {
 // export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
 
 // import acr_net as net
+
+// import acr_ref as ref
 
 // import result
 
@@ -476,12 +478,28 @@ func makeRedispool(actor AlPid[RedisPoolMsg]) RedisPool {
 	return RedisPool{Actor: actor}
 }
 
-// Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
-// before each request, so a late reply to a timed-out request can never match a later one.
+// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
 // local
-// !caps: !io
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
+	}
+}
+
+// Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
+// local
+// !caps: (!io !actors)
 func freshRef() int64 {
-	return sysTimeNs()
+	r := ref.acrMakeRef()
+	if (r == nil) {
+		return sysTimeNs()
+	} else {
+		return r
+	}
 }
 
 // Pre-allocated decimal strings for 0..63 to avoid per-token integer formatting allocations.
@@ -1691,33 +1709,33 @@ func redisConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
 	if __xar_v, ok := __xar_msg.(RConnCmd); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		args := __xar_v.Args
 		_ = args
 		verr := validateCmdArgs(args)
 		if alTruthy(closed) {
-			send(reply, RConnValReply{Ref: ref, Res: err("io: connection closed")})
+			send(reply, RConnValReply{Ref: ref_2, Res: err("io: connection closed")})
 			return redisConnLoop(fd, buf, timeoutMs, true)
 		} else if (!(verr == nil)) {
-			send(reply, RConnValReply{Ref: ref, Res: err(verr)})
+			send(reply, RConnValReply{Ref: ref_2, Res: err(verr)})
 			return redisConnLoop(fd, buf, timeoutMs, nil)
 		} else {
 			wire := respEncodeCmd(args)
 			deadline := deadlineAfter(timeoutMs)
 			if (!(alTruthy(tcpWriteAll(fd, wire, deadline)))) {
 				net.acrTcpClose(fd)
-				send(reply, RConnValReply{Ref: ref, Res: err("io: TCP write failed")})
+				send(reply, RConnValReply{Ref: ref_2, Res: err("io: TCP write failed")})
 				return redisConnLoop(fd, "", timeoutMs, true)
 			} else {
 				_ = readReply(fd, alCons(buf, 0), deadline, 0)
 				if false {
-					send(reply, RConnValReply{Ref: ref, Res: ok(alHead(p))})
+					send(reply, RConnValReply{Ref: ref_2, Res: ok(alHead(p))})
 					return redisConnLoop(fd, curRest(alTail(p)), timeoutMs, nil)
 				}
 				if false {
 					net.acrTcpClose(fd)
-					send(reply, RConnValReply{Ref: ref, Res: err(e)})
+					send(reply, RConnValReply{Ref: ref_2, Res: err(e)})
 					return redisConnLoop(fd, "", timeoutMs, true)
 				}
 				panic("non-exhaustive")
@@ -1727,36 +1745,36 @@ func redisConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
 	if __xar_v, ok := __xar_msg.(RConnPipeline); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		cmds := __xar_v.Cmds
 		_ = cmds
 		verr := func() any { if (cmds == nil) { return nil }; return validatePipelineCmds(cmds) }()
 		if alTruthy(closed) {
-			send(reply, RConnPipeReply{Ref: ref, Res: err("io: connection closed")})
+			send(reply, RConnPipeReply{Ref: ref_2, Res: err("io: connection closed")})
 			return redisConnLoop(fd, buf, timeoutMs, true)
 		} else if (cmds == nil) {
-			send(reply, RConnPipeReply{Ref: ref, Res: ok(nil)})
+			send(reply, RConnPipeReply{Ref: ref_2, Res: ok(nil)})
 			return redisConnLoop(fd, buf, timeoutMs, nil)
 		} else if (!(verr == nil)) {
-			send(reply, RConnPipeReply{Ref: ref, Res: err(verr)})
+			send(reply, RConnPipeReply{Ref: ref_2, Res: err(verr)})
 			return redisConnLoop(fd, buf, timeoutMs, nil)
 		} else {
 			wire := encodePipeline(cmds, nil)
 			deadline := deadlineAfter(timeoutMs)
 			if (!(alTruthy(tcpWriteAll(fd, wire, deadline)))) {
 				net.acrTcpClose(fd)
-				send(reply, RConnPipeReply{Ref: ref, Res: err("io: TCP pipeline write failed")})
+				send(reply, RConnPipeReply{Ref: ref_2, Res: err("io: TCP pipeline write failed")})
 				return redisConnLoop(fd, "", timeoutMs, true)
 			} else {
 				_ = readNResps(fd, alCons(buf, 0), deadline, alLen(cmds), nil)
 				if false {
-					send(reply, RConnPipeReply{Ref: ref, Res: ok(alHead(p))})
+					send(reply, RConnPipeReply{Ref: ref_2, Res: ok(alHead(p))})
 					return redisConnLoop(fd, curRest(alTail(p)), timeoutMs, nil)
 				}
 				if false {
 					net.acrTcpClose(fd)
-					send(reply, RConnPipeReply{Ref: ref, Res: err(e)})
+					send(reply, RConnPipeReply{Ref: ref_2, Res: err(e)})
 					return redisConnLoop(fd, "", timeoutMs, true)
 				}
 				panic("non-exhaustive")
@@ -1766,12 +1784,12 @@ func redisConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
 	if __xar_v, ok := __xar_msg.(RConnClose); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		if (!alTruthy(closed)) {
 			net.acrTcpClose(fd)
 		}
-		send(reply, RConnCloseReply{Ref: ref, Ok: true})
+		send(reply, RConnCloseReply{Ref: ref_2, Ok: true})
 		return alSym("closed")
 	}
 	if _, ok := __xar_msg.(RConnShutdown); ok {
@@ -1840,33 +1858,41 @@ func drainConnReplies() bool {
 	}
 }
 
-// Emit a synchronous Redis connection-actor RPC: drain stale replies, send req, match reply on ref.
+// Emit a synchronous Redis connection-actor RPC: fast-fail if dead, drain stale replies, send req, match on ref.
 // macro
-func connRpc(conn any, reqCtor any, reqArgs any, replyCtor any, timeoutVal any) any {
+func connRpc(conn any, reqCtor any, reqArgs any, replyCtor any, deadVal any, timeoutVal any) any {
 	return []any{
-		alSym("progn"),
-		[]any{alSym("drain-conn-replies")},
+		alSym("let"),
+		[]any{[]any{alSym("actor"), []any{alSym("redisconn-actor"), conn}}},
 		[]any{
-			alSym("let"),
+			alSym("if"),
+			[]any{alSym("not"), []any{alSym("__acr_rt_pid_alive"), alSym("actor")}},
+			deadVal,
 			[]any{
-				[]any{alSym("actor"), []any{alSym("redisconn-actor"), conn}},
-				[]any{alSym("ref"), []any{alSym("fresh-ref")}},
-				[]any{alSym("wait"), []any{alSym("reply-wait-ms"), conn}},
-			},
-			[]any{
-				alSym("send"),
-				alSym("actor"),
-				alCons(reqCtor, alCons([]any{alSym("self")}, alCons(alSym("ref"), reqArgs))),
-			},
-			[]any{
-				alSym("recv-match"),
+				alSym("progn"),
+				[]any{alSym("drain-conn-replies")},
 				[]any{
-					[]any{replyCtor, alSym("r"), alSym("val")},
-					alSym(":when"),
-					[]any{alSym("fx="), alSym("r"), alSym("ref")},
-					alSym("val"),
+					alSym("let"),
+					[]any{
+						[]any{alSym("ref"), []any{alSym("fresh-ref")}},
+						[]any{alSym("wait"), []any{alSym("reply-wait-ms"), conn}},
+					},
+					[]any{
+						alSym("send"),
+						alSym("actor"),
+						alCons(reqCtor, alCons([]any{alSym("self")}, alCons(alSym("ref"), reqArgs))),
+					},
+					[]any{
+						alSym("recv-match"),
+						[]any{
+							[]any{replyCtor, alSym("r"), alSym("val")},
+							alSym(":when"),
+							[]any{alSym("fx="), alSym("r"), alSym("ref")},
+							alSym("val"),
+						},
+						[]any{[]any{alSym(":after"), alSym("wait")}, timeoutVal},
+					},
 				},
-				[]any{[]any{alSym(":after"), alSym("wait")}, timeoutVal},
 			},
 		},
 	}
@@ -1892,7 +1918,14 @@ func redisCmdMatch(conn any, cmdExpr any, cmdName any, clauses ...any) any {
 // Execute a raw Redis command (list of argument strings) and return the decoded RespVal.
 // !caps: (!io !actors)
 func redisCmd(conn RedisConn, args []string) Result[RespVal, string] {
-	return connRpc(conn, rconncmd, args(), rconnvalreply, err("io: redis-cmd actor reply timeout"))
+	return connRpc(
+		conn,
+		rconncmd,
+		args(),
+		rconnvalreply,
+		err("io: connection closed"),
+		err("io: redis-cmd actor reply timeout"),
+	)
 }
 
 // Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg).
@@ -1940,14 +1973,68 @@ func redisPipeline(conn RedisConn, cmds [][]string) Result[[]RespVal, string] {
 		rconnpipeline,
 		cmds(),
 		rconnpipereply,
+		err("io: connection closed"),
 		err("io: redis-pipeline actor reply timeout"),
 	)
 }
 
-// Close the underlying Redis TCP connection and stop its connection actor.
+// Close the underlying Redis TCP connection, stop its connection actor, and consume its DOWN so
+// subsequent operations observe the closed actor immediately with zero stale mail.
 // !caps: (!io !actors)
 func redisClose(conn RedisConn) bool {
-	return connRpc(conn, rconnclose, nil, rconnclosereply, nil)
+	actor := redisconnActor(conn)
+	if (!alTruthy(__acr_rt_pid_alive(actor))) {
+		return nil
+	} else {
+		drainConnReplies()
+		ref_2 := freshRef()
+		wait := replyWaitMs(conn)
+		monitor(actor)
+		send(actor, RConnClose{Reply: self(), Ref: ref_2})
+		__xar_msg := alRecvTimeout(wait) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(RConnCloseReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				ok := __xar_v.Ok
+				_ = ok
+				if (r == ref_2) {
+					{
+						__xar_msg_2 := alRecvTimeout(2000) // recv-match
+						if __xar_msg_2 == nil {
+							_ = nil
+						} else {
+							__xar_m_2 := alAt(__xar_msg_2, 1)
+							if ((alIsPair(__xar_m_2) &&
+									(alHead(__xar_m_2) == alSym("down")) &&
+									(alIsPair(alTail(__xar_m_2)) &&
+										(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
+								func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, actor) }()) {
+								p := alHead(alTail(__xar_m_2))
+								_ = p
+								_ = true
+							}
+						}
+					}
+					return ok
+				}
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, actor) {
+					return nil
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
 }
 
 // Static pool configuration used by background connector actors.
@@ -2336,9 +2423,9 @@ func poolStep(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg]) PoolSt {
 	if __xar_v, ok := __xar_msg.(RPoolCheckout); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref := __xar_v.Ref
-		_ = ref
-		return poolOnCheckout(cfg, st, pself, reply, ref)
+		ref_2 := __xar_v.Ref
+		_ = ref_2
+		return poolOnCheckout(cfg, st, pself, reply, ref_2)
 	}
 	if __xar_v, ok := __xar_msg.(RPoolCheckin); ok {
 		conn := __xar_v.Conn
@@ -2369,9 +2456,9 @@ func poolStep(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg]) PoolSt {
 	if __xar_v, ok := __xar_msg.(RPoolCancel); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref := __xar_v.Ref
-		_ = ref
-		return poolOnCancel(st, reply, ref)
+		ref_2 := __xar_v.Ref
+		_ = ref_2
+		return poolOnCancel(st, reply, ref_2)
 	}
 	if __xar_v, ok := __xar_msg.(RPoolConnected); ok {
 		res := __xar_v.Res
@@ -2381,19 +2468,19 @@ func poolStep(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg]) PoolSt {
 	if __xar_v, ok := __xar_msg.(RPoolStats); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref := __xar_v.Ref
-		_ = ref
-		send(reply, RPoolStatsReply{Ref: ref, Stats: poolStatsOf(st)})
+		ref_2 := __xar_v.Ref
+		_ = ref_2
+		send(reply, RPoolStatsReply{Ref: ref_2, Stats: poolStatsOf(st)})
 		return st
 	}
 	if __xar_v, ok := __xar_msg.(RPoolStop); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		shutdownConnList(poolstIdle(st))
 		failWaiters(reverse(poolstWaiters(st)), "pool: stopped")
-		send(reply, RPoolStopReply{Ref: ref, Ok: true})
+		send(reply, RPoolStopReply{Ref: ref_2, Ok: true})
 		return makePoolst(
 			nil,
 			nil,
@@ -2487,29 +2574,31 @@ func drainPoolReplies() bool {
 	}
 }
 
-// Check out a pooled connection within timeout-ms. On timeout the request is cancelled with the
-// pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
+// Check out a pooled connection within timeout-ms. Fails immediately if the pool has exited; on
+// timeout the request is cancelled with the pool (which dequeues it or reclaims a just-granted lease).
 // !caps: (!io !actors)
 func redisPoolCheckout(pool RedisPool, timeoutMs int64) Result[RedisConn, string] {
+	pactor := redispoolActor(pool)
 	if (timeoutMs < 0) {
 		return err("pool: checkout timeout-ms must be >= 0")
+	} else if (!alTruthy(__acr_rt_pid_alive(pactor))) {
+		return err("pool: stopped")
 	} else {
 		drainPoolReplies()
-		pactor := redispoolActor(pool)
-		ref := freshRef()
+		ref_2 := freshRef()
 		me := self()
-		send(pactor, RPoolCheckout{Reply: me, Ref: ref})
+		send(pactor, RPoolCheckout{Reply: me, Ref: ref_2})
 		__xar_msg := alRecvTimeout(timeoutMs) // recv-match
 		if __xar_msg == nil {
-			send(pactor, RPoolCancel{Reply: me, Ref: ref})
-			{
+			if alTruthy(__acr_rt_pid_alive(pactor)) {
+				send(pactor, RPoolCancel{Reply: me, Ref: ref_2})
 				__xar_msg_2 := alRecvTimeout(5000) // recv-match
 				if __xar_msg_2 == nil {
 					_ = nil
 				} else {
 					__xar_m := alAt(__xar_msg_2, 1)
 					if (func() bool { _, ok := __xar_m.(RPoolCancelAck); return ok }() &&
-						func() bool { r := __xar_m.(RPoolCancelAck).Ref; _ = r; return (r == ref) }()) {
+						func() bool { r := __xar_m.(RPoolCancelAck).Ref; _ = r; return (r == ref_2) }()) {
 						r := __xar_m.(RPoolCancelAck).Ref
 						_ = r
 						_ = true
@@ -2517,7 +2606,11 @@ func redisPoolCheckout(pool RedisPool, timeoutMs int64) Result[RedisConn, string
 				}
 			}
 			drainPoolReplies()
-			return err("pool: checkout timeout")
+			if alTruthy(__acr_rt_pid_alive(pactor)) {
+				return err("pool: checkout timeout")
+			} else {
+				return err("pool: stopped")
+			}
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
 			if __xar_v, ok := __xar_m.(RPoolConnReply); ok {
@@ -2525,7 +2618,7 @@ func redisPoolCheckout(pool RedisPool, timeoutMs int64) Result[RedisConn, string
 				_ = r
 				res := __xar_v.Res
 				_ = res
-				if (r == ref) {
+				if (r == ref_2) {
 					return res
 				}
 			}
@@ -2578,29 +2671,34 @@ func redisPoolCmd(pool RedisPool, args []string) Result[RespVal, string] {
 	return redisPoolCmdOpts(pool, args, 30000)
 }
 
-// Emit a synchronous Redis pool-actor RPC: drain stale replies, send req, match reply on ref.
+// Emit a synchronous Redis pool-actor RPC: fast-fail if dead, drain stale replies, send req, match on ref.
 // macro
 func poolRpc(pool any, reqCtor any, replyCtor any, timeoutMs any) any {
 	return []any{
-		alSym("progn"),
-		[]any{alSym("drain-pool-replies")},
+		alSym("let"),
+		[]any{[]any{alSym("pactor"), []any{alSym("redispool-actor"), pool}}},
 		[]any{
-			alSym("let"),
-			[]any{[]any{alSym("ref"), []any{alSym("fresh-ref")}}},
+			alSym("if"),
+			[]any{alSym("not"), []any{alSym("__acr_rt_pid_alive"), alSym("pactor")}},
+			nil,
 			[]any{
-				alSym("send"),
-				[]any{alSym("redispool-actor"), pool},
-				[]any{reqCtor, []any{alSym("self")}, alSym("ref")},
-			},
-			[]any{
-				alSym("recv-match"),
+				alSym("progn"),
+				[]any{alSym("drain-pool-replies")},
 				[]any{
-					[]any{replyCtor, alSym("r"), alSym("val")},
-					alSym(":when"),
-					[]any{alSym("fx="), alSym("r"), alSym("ref")},
-					alSym("val"),
+					alSym("let"),
+					[]any{[]any{alSym("ref"), []any{alSym("fresh-ref")}}},
+					[]any{alSym("send"), alSym("pactor"), []any{reqCtor, []any{alSym("self")}, alSym("ref")}},
+					[]any{
+						alSym("recv-match"),
+						[]any{
+							[]any{replyCtor, alSym("r"), alSym("val")},
+							alSym(":when"),
+							[]any{alSym("fx="), alSym("r"), alSym("ref")},
+							alSym("val"),
+						},
+						[]any{[]any{alSym(":after"), timeoutMs}, nil},
+					},
 				},
-				[]any{[]any{alSym(":after"), timeoutMs}, nil},
 			},
 		},
 	}

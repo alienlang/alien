@@ -6420,7 +6420,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 [[nodiscard]] AlVal xa_air_opt_l_fn_pre(auto fn0) {
-  const auto f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))))));
+  const auto f0 = xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))))));
   const auto f1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0));
   const auto caps1 = xa_air_fn_caps(f1);
   const auto f2 = [&]() -> AlVal {
@@ -6634,7 +6634,9 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     al_truthy(al_nth(int64_t{2}, pc))) {
     const auto nfn = xa_air_opt_rebuild_fn_bi(fn, al_head(cr), al_nth(int64_t{1}, pc));
     if (al_truthy(o2_p) &&
-      (al_truthy(al_nth(int64_t{2}, gv)) || al_truthy(al_nth(int64_t{2}, pc)))) {
+      (al_truthy(sr_chg) ||
+        al_truthy(al_nth(int64_t{2}, gv)) ||
+        al_truthy(al_nth(int64_t{2}, pc)))) {
       const auto dfn = xa_air_opt_l_dom_prop_fn(nfn);
       if (al_eq(dfn, nfn)) {
         return nfn;

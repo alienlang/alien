@@ -511,12 +511,34 @@
           (fx= (uc/display-width (cat (u (list 9728 65039)) "x" (u (list 9728)))) 4)
           (fx= (uc/display-width (cat "0" (u (list 769)) "x" (u (list 65039)))) 2))))
 
+;; Stack-safety regressions for flat multi-thousand-character inputs on Wasm32 --wasm-no-tail-call across display-width,
+;; case mapping, titlecasing, segmentation, and normalization.
+(def- wasm-stack-cases () -> (list bool)
+  (let* ((e-acute (bytes-of (list 195 169)))
+         (E-acute (bytes-of (list 195 137)))
+         (ss (bytes-of (list 195 159)))
+         (cjk (bytes-of (list 228 184 173)))
+         (e-comb (cat "e" (bytes-of (list 204 129))))
+         (fi-lig (bytes-of (list 239 172 129))))
+    (list (fx= (uc/display-width (rep cjk 4000)) 8000)
+          (match (uc/to-title (rep "a b " 4000)) ((res/Ok x) (fx= (len x) 16000)) ((res/Err _) nil))
+          (match (uc/to-upper (rep ss 4000)) ((res/Ok x) (fx= (len x) 8000)) ((res/Err _) nil))
+          (match (uc/to-lower (rep (cat "a" E-acute) 4000)) ((res/Ok x) (fx= (len x) 12000)) ((res/Err _) nil))
+          (match (uc/case-fold (rep (cat "a" ss) 4000)) ((res/Ok x) (fx= (len x) 12000)) ((res/Err _) nil))
+          (match (uc/words (rep "a,b," 4000)) ((res/Ok xs) (fx= (len xs) 16000)) ((res/Err _) nil))
+          (match (uc/sentences (rep "a. " 4000)) ((res/Ok xs) (fx= (len xs) 1)) ((res/Err _) nil))
+          (match (uc/grapheme-count (rep (cat "a" e-comb) 4000)) ((res/Ok n) (fx= n 8000)) ((res/Err _) nil))
+          (match (uc/nfc (rep e-comb 4000)) ((res/Ok x) (fx= (len x) 8000)) ((res/Err _) nil))
+          (match (uc/nfd (rep e-acute 4000)) ((res/Ok x) (fx= (len x) 12000)) ((res/Err _) nil))
+          (match (uc/nfkc (rep fi-lig 4000)) ((res/Ok x) (fx= (len x) 8000)) ((res/Err _) nil))
+          (match (uc/nfkd (rep fi-lig 4000)) ((res/Ok x) (fx= (len x) 8000)) ((res/Err _) nil)))))
+
 ;; Every unit section.
 (def- unit-tests () -> (list (pair str i64))
   (list (cons "utf8" (first-bad (utf8-cases) 0)) (cons "norm" (first-bad (norm-cases) 0))
         (cons "case" (first-bad (case-cases) 0)) (cons "seg" (first-bad (seg-cases) 0))
         (cons "prop" (first-bad (prop-cases) 0)) (cons "robust" (first-bad (robust-cases) 0))
-        (cons "review" (first-bad (review-cases) 0))))
+        (cons "review" (first-bad (review-cases) 0)) (cons "wasm-stack" (first-bad (wasm-stack-cases) 0))))
 
 ;; True when tests/data/unicode/LICENSE holds the Unicode License v3 text (the generator pins its SHA-256).
 (def- license-ok? () -> bool !fs-ro

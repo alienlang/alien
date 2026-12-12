@@ -288,16 +288,31 @@ private fun xaAcrReactorCoreShardRoutines(): Any? {
                     ),
                     listOf(
                         "if",
-                        listOf(
-                            "and",
-                            listOf("!=", "wt", 0L),
-                            listOf("!=", "want", 0L),
-                            listOf("==", listOf("and", "cell", 16711680L), 0L)
-                        ),
+                        listOf("and", listOf("!=", "wt", 0L), listOf("!=", "want", 0L)),
                         listOf(
                             "progn",
-                            listOf("store-rel", "i64", listOf("i64->ptr", "hp"), 0L, listOf("+", "cell", 65536L)),
-                            listOf("ret", 0L)
+                            listOf(
+                                "if",
+                                listOf("==", listOf("and", "cell", 16711680L), 0L),
+                                listOf(
+                                    "progn",
+                                    listOf("store-rel", "i64", listOf("i64->ptr", "hp"), 0L, listOf("+", "cell", 65536L)),
+                                    listOf("ret", 0L)
+                                )
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", "sp"), 64L), 0L),
+                                    listOf(
+                                        ">",
+                                        listOf("load-acq", "i64", listOf("i64->ptr", "nsb"), 32L),
+                                        listOf("+", listOf("load", "i64", listOf("i64->ptr", "sp"), 32L), 1L)
+                                    )
+                                ),
+                                listOf("ret", 0L)
+                            )
                         )
                     ),
                     listOf(
@@ -400,6 +415,11 @@ private fun xaAcrReactorCoreShardRoutines(): Any? {
                                     ),
                                     listOf("ret", 1L)
                                 )
+                            ),
+                            listOf(
+                                "if",
+                                listOf("!=", listOf("load", "i64", listOf("i64->ptr", "sp"), 64L), 0L),
+                                listOf("ret", 0L)
                             ),
                             listOf(
                                 "store-rel",
@@ -1633,6 +1653,20 @@ private fun xaAcrReactorCoreFdstRoutines(): Any? {
                         listOf("tailcall", "rt_acr_sys_epoll_pwait", "epfd", "buf", 64L, "ns", 0L, 8L)
                     ),
                     listOf(
+                        "if",
+                        listOf(">=", "ns", 10000000L),
+                        listOf(
+                            "tailcall",
+                            "rt_acr_sys_epoll_pwait",
+                            "epfd",
+                            "buf",
+                            64L,
+                            listOf("sdiv", listOf("+", "ns", 999999L), 1000000L),
+                            0L,
+                            8L
+                        )
+                    ),
+                    listOf(
                         "let",
                         listOf(listOf("disabled", "i64", listOf("sym-addr", "acr_reactor_no_pwait2"))),
                         listOf(
@@ -1933,23 +1967,62 @@ private fun xaAcrReactorCorePollRoutines(): Any? {
                                     )
                                 ),
                                 listOf(
-                                    "now",
+                                    "need_clk",
                                     "i64",
                                     listOf(
                                         "if",
                                         listOf(
                                             "or",
                                             listOf("!=", "ndl", 0L),
-                                            listOf("!=", "def_rel", 0L),
-                                            listOf("and", listOf("!=", "blocking", 0L), listOf(">", "timer_dl", 0L))
+                                            listOf(
+                                                "and",
+                                                listOf("!=", "blocking", 0L),
+                                                listOf("or", listOf(">", "timer_dl", 0L), listOf("!=", "def_rel", 0L))
+                                            ),
+                                            listOf("and", listOf("!=", "def_rel", 0L), listOf("==", "is_own", 0L))
                                         ),
-                                        listOf("call", "rt_acr_now_ns"),
+                                        1L,
                                         0L
                                     )
                                 ),
+                                listOf("now", "i64", 0L),
                                 listOf("arm_now", "i64", 0L),
                                 listOf("ns", "i64", 0L),
                                 listOf("do_wait", "i64", 1L)
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("==", "need_clk", 0L),
+                                    listOf("!=", "def_rel", 0L),
+                                    listOf("!=", "is_own", 0L)
+                                ),
+                                listOf(
+                                    "let",
+                                    listOf(
+                                        listOf(
+                                            "pc_d",
+                                            "i64",
+                                            listOf("+", listOf("load", "i64", listOf("i64->ptr", listOf("+", "stc", 128104L)), 0L), 1L)
+                                        )
+                                    ),
+                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 128104L)), 0L, "pc_d"),
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "or",
+                                            listOf("==", listOf("and", "pc_d", 3L), 0L),
+                                            listOf("<=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "stc", 127512L)), 0L), 1L)
+                                        ),
+                                        listOf("set!", "need_clk", 1L)
+                                    )
+                                )
+                            ),
+                            listOf(
+                                "if",
+                                listOf("!=", "need_clk", 0L),
+                                listOf("set!", "now", listOf("call", "rt_acr_now_ns"))
                             ),
                             listOf(
                                 "if",
@@ -1971,7 +2044,7 @@ private fun xaAcrReactorCorePollRoutines(): Any? {
                                         listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 127512L)), 0L, 0L),
                                         listOf(
                                             "if",
-                                            listOf("==", "blocking", 0L),
+                                            listOf("!=", "need_clk", 0L),
                                             listOf(
                                                 "let",
                                                 listOf(listOf("t0", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "stc", 127512L)), 0L))),
@@ -6193,7 +6266,7 @@ private fun xaAcrReactorWaitParkFastRoutines(): Any? {
                                 listOf("!=", "ps_u", 0L),
                                 listOf("store-rel", "i64", listOf("i64->ptr", "ps_u"), 0L, 0L)
                             ),
-                            listOf("call-void", "rt_acr_park_wait_io", "act"),
+                            xaAcrLinksIoFastHandoffForm(127L),
                             listOf(
                                 "while",
                                 listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 56L), 0L),

@@ -22,6 +22,7 @@
 
   (import raster_scan :as r)
   (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
   (import browser.legacy_parse :as lh)
   (import browser.web_style :as ws)
   (import browser.web_media_cold :as wm)
@@ -269,7 +270,7 @@
   (def details-open? ((nd lh/LegacyNode) (ctrl-vals (map str str)) (over (map str str))) -> bool
     (let* ((attrs (lh/legacynode-attrs nd))
            (id0 (ws/trim (get-or attrs "id" "")))
-           (base (if (fx> (len id0) 0) id0 (cat "_" (str (lh/legacynode-dom-id nd)))))
+           (base (if (fx> (len id0) 0) id0 (cat "_" (lim/lim-i64->str (lh/legacynode-dom-id nd)))))
            (k12 (details-state-key base))
            (k10 (cat "det:" base)))
       (cond
@@ -369,10 +370,10 @@
            (t
             (let* ((snip (if (fx> (len txt) 120) (sub txt 0 (utf8-trunc-idx txt 120)) txt))
                    ((s1 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
-                   (pfx (if with-idx? (cat "{\"idx\":" (str cnt) ",\"x\":") "{\"x\":"))
+                   (pfx (if with-idx? (cat "{\"idx\":" (lim/lim-i64->str cnt) ",\"x\":") "{\"x\":"))
                    (fx-fld (if with-idx? (if (funcall gfixed i) ",\"fixed\":true" ",\"fixed\":false") ""))
-                   ((s2 !strbuf) (strbuf-push-str! s1 (cat pfx (str (funcall gx b)) ",\"y\":" (str (funcall gy-at i b))
-                                                           ",\"w\":" (str (funcall gw b)) ",\"h\":" (str (funcall gh b))
+                   ((s2 !strbuf) (strbuf-push-str! s1 (cat pfx (lim/lim-i64->str (funcall gx b)) ",\"y\":" (lim/lim-i64->str (funcall gy-at i b))
+                                                           ",\"w\":" (lim/lim-i64->str (funcall gw b)) ",\"h\":" (lim/lim-i64->str (funcall gh b))
                                                            fx-fld ",\"snippet\":\"" (wm/web-json-escape snip) "\"}"))))
               (find-boxes-go bs (fx+ i 1) n qlo max-m with-idx? gx gy-at gw gh gt gfixed gvis (fx+ cnt 1) s2))))))))
 
@@ -388,7 +389,7 @@
         "{\"ok\":true,\"query\":\"\",\"count\":0,\"truncated\":false,\"matches\":[]}"
         (let* ((qlo (bytes-ascii-downcase q0))
                (r (find-boxes-go bs 0 (len bs) qlo (FIND-MAX-MATCHES) t gx gy-at gw gh gt gfixed gvis 0 (strbuf-new 256))))
-          (cat "{\"ok\":true,\"query\":\"" (wm/web-json-escape q0) "\",\"count\":" (str (at r 0))
+          (cat "{\"ok\":true,\"query\":\"" (wm/web-json-escape q0) "\",\"count\":" (lim/lim-i64->str (at r 0))
                ",\"truncated\":" (if (at r 1) "true" "false")
                ",\"matches\":[" (at r 2) "]}")))))
 
@@ -412,7 +413,7 @@
         "{\"ok\":true,\"count\":0,\"matches\":[]}"
         (let ((r (find-boxes-go bs 0 (len bs) qlo 64 nil gx (lambda ((_i i64) (b a)) -> i64 (funcall gy b)) gw gh gt
                                 (lambda ((_i i64)) -> bool nil) (lambda ((_i i64) (_b a)) -> bool t) 0 (strbuf-new 256))))
-          (cat "{\"ok\":true,\"count\":" (str (at r 0)) ",\"matches\":[" (at r 2) "]}")))))
+          (cat "{\"ok\":true,\"count\":" (lim/lim-i64->str (at r 0)) ",\"matches\":[" (at r 2) "]}")))))
 
   ;; --- `overflow: hidden / scroll / auto` Scroll-Region Clipping Helpers ---
 

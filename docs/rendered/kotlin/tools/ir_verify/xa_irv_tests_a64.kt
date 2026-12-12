@@ -106,6 +106,8 @@ private fun xavA64PosCases(): List<Any?> {
                     listOf("stp-pre", 29L, 30L, 31L, -2L),
                     listOf("mov-rr", 29L, 31L),
                     listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stur-x", 16L, 29L, -8L),
                     listOf("stp-off", 20L, 19L, 29L, -3L),
                     listOf("mov-rr", 19L, 0L),
                     listOf("mov-rr", 20L, 1L),

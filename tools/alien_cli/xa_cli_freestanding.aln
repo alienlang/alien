@@ -68,6 +68,7 @@
     ((equal k "sources-rev") "--source")
     ((equal k "debug-prefix-map-rev") "--debug-prefix-map")
     ((equal k "target-set") "--target")
+    ((equal k "freestanding") "--freestanding")
     (t (xac-flag-for-key opts k))))
 
 ;; Strict positive allowlist of CLI option keys permitted on freestanding (*-none) compile targets.

@@ -1721,8 +1721,9 @@
     (cond
       ((not (xct-all-p (list a cnt))) c)
       ((null k)
-       (xct-def (if (xct-s cnt) (xct-viol c (cat (xct-where c) ": secret variable shift count in " op)) c) dst
-                (xct-data (list a cnt))))
+       (let* ((r0 (xct-data (list a cnt)))
+              (r (if (and (equal op "l.sar") (xct-fx a)) (put r0 4 t) r0)))
+         (xct-def (if (xct-s cnt) (xct-viol c (cat (xct-where c) ": secret variable shift count in " op)) c) dst r)))
       ((equal op "l.shl")
        (let* ((c1 (if (xct-fx a) (put c "cdefs" (put (get c "cdefs") (cat "sh3:" dst) (xct-vn c (nth 0 args)))) c)))
          (xct-def (if (fx= k 3) c1 c) dst (xct-shl-k a k))))

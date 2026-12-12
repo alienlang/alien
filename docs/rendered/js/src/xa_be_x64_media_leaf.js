@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 47 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -595,22 +595,84 @@ function xaR4xMaccLoadAvx(acc) {
   return xaAsm(xaR4xVxmmMem(aa, null, 2n, 4n, 64n), label(18n));
 }
 
+/** Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm). */
+// local
+function xaR4xMaccSt1Lane(acc, preg, cymm) {
+  const a0 = xaAsm(xaR4xVxmmMem(acc, null, 2n, preg, 0n), addRi(preg, 16n));
+  const a1 = xaR4xVex(xaR4xVex(xaR4xVex(a0, 2n, 0n, 1n, 0n, 49n, 3n, 2n, -1n), 2n, 0n, 1n, 3n, 64n, 3n, cymm, -1n), 1n, 0n, 1n, 0n, 254n, 0n, 3n, -1n);
+  return xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(a1, 1n, 0n, 0n, 4n, 115n, 3n, 2n, 8n), 2n, 0n, 1n, 0n, 49n, 4n, 4n, -1n), 2n, 0n, 1n, 4n, 64n, 4n, cymm, -1n), 1n, 0n, 1n, 1n, 254n, 1n, 4n, -1n);
+}
+
+/**
+ * Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
+ * Guards ptrs[2..3]/spec[32..40] loads behind nl>=3 and nl==4 so callers need only provide active lane slots.
+ */
+// local
+function xaR4xMaccAvxSt1(acc) {
+  const a0 = xaAsm(
+    acc,
+    movRm(3n, 2n, 0n),
+    cmpRi(3n, 2n),
+    jcc("b", 34n),
+    cmpRi(3n, 4n),
+    jcc("a", 34n),
+    movRm(0n, 2n, 48n),
+    cmpRi(0n, 1n),
+    jcc("ne", 34n),
+    movRm(0n, 2n, 56n),
+    cmpRi(0n, 1n),
+    jcc("ne", 34n),
+    cmpRi(3n, 3n),
+    jcc("b", 35n),
+    movRm(0n, 2n, 64n),
+    cmpRi(0n, 1n),
+    jcc("ne", 34n),
+    cmpRi(3n, 4n),
+    jcc("b", 35n),
+    movRm(0n, 2n, 72n),
+    cmpRi(0n, 1n),
+    jcc("ne", 34n),
+    label(35n),
+    movRm(8n, 6n, 0n),
+    movRm(9n, 6n, 8n)
+  );
+  const a1 = xaR4xVex(xaR4xVmovqXr(xaAsm(a0, movRm(0n, 2n, 16n)), 11n, 0n), 2n, 0n, 1n, 0n, 88n, 11n, 11n, -1n);
+  const a2 = xaR4xVex(xaR4xVmovqXr(xaAsm(a1, movRm(0n, 2n, 24n)), 12n, 0n), 2n, 0n, 1n, 0n, 88n, 12n, 12n, -1n);
+  const a3 = xaR4xVex(xaR4xVmovqXr(xaAsm(a2, cmpRi(3n, 3n), jcc("b", 31n), movRm(10n, 6n, 16n), movRm(0n, 2n, 32n)), 13n, 0n), 2n, 0n, 1n, 0n, 88n, 13n, 13n, -1n);
+  const a4 = xaR4xVex(xaR4xVmovqXr(xaAsm(a3, cmpRi(3n, 4n), jcc("b", 31n), movRm(11n, 6n, 24n), movRm(0n, 2n, 40n)), 14n, 0n), 2n, 0n, 1n, 0n, 88n, 14n, 14n, -1n);
+  const a5 = xaR4xVex(xaR4xVex(xaAsm(a4, label(31n)), 1n, 0n, 1n, 0n, 111n, 0n, 9n, -1n), 1n, 0n, 1n, 0n, 111n, 1n, 9n, -1n);
+  const a6 = xaR4xMaccSt1Lane(xaR4xMaccSt1Lane(a5, 8n, 11n), 9n, 12n);
+  const a7 = xaR4xMaccSt1Lane(xaAsm(a6, cmpRi(3n, 2n), jcc("e", 33n)), 10n, 13n);
+  const a8 = xaR4xMaccSt1Lane(xaAsm(a7, cmpRi(3n, 3n), jcc("e", 33n)), 11n, 14n);
+  const a9 = xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(xaAsm(a8, label(33n)), 1n, 0n, 1n, 0n, 226n, 0n, 10n, -1n), 1n, 0n, 1n, 1n, 226n, 1n, 10n, -1n), 1n, 0n, 1n, 0n, 107n, 0n, 1n, -1n), 3n, 1n, 1n, 0n, 0n, 0n, 0n, 216n), 1n, 0n, 1n, 0n, 103n, 0n, 0n, -1n), 3n, 1n, 1n, 0n, 0n, 0n, 0n, 216n);
+  return xaAsm(
+    xaR4xVxmmMem(a9, true, 0n, 7n, 0n),
+    addRi(7n, 16n),
+    subRi(1n, 16n),
+    jcc("ne", 31n),
+    vzeroupper(),
+    jmp(29n),
+    label(34n)
+  );
+}
+
 /**
  * Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
- * AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter.
+ * AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter (plus stride-1 fast path).
  * SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
  */
 // local
 function xaR4xMaccAvxBody(acc) {
-  const a0 = xaR4xSt32s(xaR4xSt32s(xaR4xSt32s(acc, 0n, 0n, [100925952n, 235670024n, -2139062144n, -2139062144n]), 0n, 16n, [33685504n, 101057540n, 168429576n, 235801612n]), 0n, 32n, [201851904n, -2139062144n, -2139062144n, -2139062144n]);
-  const a1 = xaR4xVxmmMem(xaR4xVxmmMem(xaR4xVxmmMem(a0, null, 6n, 4n, 0n), null, 7n, 4n, 16n), null, 8n, 4n, 32n);
   const a3 = xaR4xVmovqXr(xaAsm(
-    xaR4xVex(xaR4xVmovqXr(xaAsm(a1, movRm(0n, 2n, 80n)), 9n, 0n), 2n, 0n, 1n, 0n, 88n, 9n, 9n, -1n),
+    xaR4xVex(xaR4xVmovqXr(xaAsm(acc, movRm(0n, 2n, 80n)), 9n, 0n), 2n, 0n, 1n, 0n, 88n, 9n, 9n, -1n),
     movRm(0n, 2n, 88n)
   ), 10n, 0n);
+  const as = xaR4xMaccAvxSt1(a3);
+  const a0 = xaR4xSt32s(xaR4xSt32s(xaR4xSt32s(as, 0n, 0n, [100925952n, 235670024n, -2139062144n, -2139062144n]), 0n, 16n, [33685504n, 101057540n, 168429576n, 235801612n]), 0n, 32n, [201851904n, -2139062144n, -2139062144n, -2139062144n]);
+  const a1 = xaR4xVxmmMem(xaR4xVxmmMem(xaR4xVxmmMem(a0, null, 6n, 4n, 0n), null, 7n, 4n, 16n), null, 8n, 4n, 32n);
   const a4 = xaAsm(
     xaR4xVex(xaR4xVex(xaAsm(
-      a3,
+      a1,
       movRm(0n, 6n, 0n),
       movMr(4n, 80n, 0n),
       movRm(0n, 6n, 8n),
@@ -1043,8 +1105,8 @@ function xaR4xVptestYy(acc, a, b) {
 
 /**
  * Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
- * Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
- * final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+ * Zero-peel fast entry when `a` is 32B-aligned and `n >= 256` with exact-multiple early exit; otherwise checks head 32B,
+ * aligns `a` to 32B, streams 256B/iter memory-fused 8x `vpxor` + `vptest`, then straight-line 128B/64B/32B + final 32B tail.
  */
 // local
 function xaR4xEqBytesAvxValIr() {
@@ -1052,32 +1114,14 @@ function xaR4xEqBytesAvxValIr() {
     null,
     align16(),
     label("rt_w1x_eq_bytes_avx_val"),
-    movRr(8n, 7n),
-    addRr(8n, 2n),
-    subRi(8n, 32n),
-    movRr(9n, 6n),
-    addRr(9n, 2n),
-    subRi(9n, 32n),
-    vmovdquYm(1n, 7n, 0n)
-  );
-  const a1 = xaAsm(
-    xaR4xVptestYy(xaCrcxVpxorYm(a0, 1n, 1n, 6n, 0n), 1n, 1n),
-    jcc("ne", 5n),
-    movRr(1n, 7n),
-    andRi(1n, 31n),
-    movRi(10n, 32n),
-    subRr(10n, 1n),
-    addRr(7n, 10n),
-    addRr(6n, 10n),
-    subRr(2n, 10n),
+    testRi(7n, 31n),
+    jcc("ne", 9n),
     cmpRi(2n, 256n),
-    jcc("b", 3n),
+    jcc("b", 9n),
     addRi(7n, 128n),
-    addRi(6n, 128n),
-    align16(),
-    label(1n),
-    vmovdquYm(1n, 7n, -128n)
+    addRi(6n, 128n)
   );
+  const a1 = xaAsm(cons([191n], a0), label(1n), vmovdquYm(1n, 7n, -128n));
   const a2 = xaAsm(xaCrcxVpxorYm(a1, 1n, 1n, 6n, -128n), vmovdquYm(2n, 7n, -96n));
   const a3 = xaAsm(xaCrcxVpxorYm(a2, 2n, 2n, 6n, -96n), vporYyy(1n, 1n, 2n), vmovdquYm(2n, 7n, -64n));
   const a4 = xaAsm(xaCrcxVpxorYm(a3, 2n, 2n, 6n, -64n), vmovdquYm(3n, 7n, -32n));
@@ -1090,7 +1134,7 @@ function xaR4xEqBytesAvxValIr() {
   const a6 = xaAsm(xaCrcxVpxorYm(a5, 2n, 2n, 6n, 0n), vmovdquYm(3n, 7n, 32n));
   const a7 = xaAsm(xaCrcxVpxorYm(a6, 3n, 3n, 6n, 32n), vporYyy(2n, 2n, 3n), vmovdquYm(3n, 7n, 64n));
   const a8 = xaAsm(xaCrcxVpxorYm(a7, 3n, 3n, 6n, 64n), vmovdquYm(4n, 7n, 96n));
-  const a9 = xaAsm(
+  const a9a = xaAsm(
     xaR4xVptestYy(xaAsm(
       xaCrcxVpxorYm(a8, 4n, 4n, 6n, 96n),
       vporYyy(3n, 3n, 4n),
@@ -1103,20 +1147,70 @@ function xaR4xEqBytesAvxValIr() {
     subRi(2n, 256n),
     cmpRi(2n, 256n),
     jcc("ae", 1n),
+    testRr(2n, 2n),
+    jcc("e", 6n),
     subRi(7n, 128n),
     subRi(6n, 128n),
+    jmp(3n),
+    label(9n),
+    vmovdquYm(1n, 7n, 0n)
+  );
+  const a9 = xaAsm(
+    xaR4xVptestYy(xaCrcxVpxorYm(a9a, 1n, 1n, 6n, 0n), 1n, 1n),
+    jcc("ne", 5n),
+    movRr(1n, 7n),
+    andRi(1n, 31n),
+    movRi(10n, 32n),
+    subRr(10n, 1n),
+    addRr(7n, 10n),
+    addRr(6n, 10n),
+    subRr(2n, 10n),
+    cmpRi(2n, 256n),
+    jcc("b", 3n),
+    addRi(7n, 128n),
+    addRi(6n, 128n),
+    jmp(1n),
     label(3n),
+    movRr(8n, 7n),
+    addRr(8n, 2n),
+    subRi(8n, 32n),
+    movRr(9n, 6n),
+    addRr(9n, 2n),
+    subRi(9n, 32n),
+    cmpRi(2n, 128n),
+    jcc("b", 7n),
+    vmovdquYm(1n, 7n, 0n)
+  );
+  const a10 = xaAsm(xaCrcxVpxorYm(a9, 1n, 1n, 6n, 0n), vmovdquYm(2n, 7n, 32n));
+  const a11 = xaAsm(xaCrcxVpxorYm(a10, 2n, 2n, 6n, 32n), vporYyy(1n, 1n, 2n), vmovdquYm(2n, 7n, 64n));
+  const a12 = xaAsm(xaCrcxVpxorYm(a11, 2n, 2n, 6n, 64n), vmovdquYm(3n, 7n, 96n));
+  const a13 = xaAsm(
+    xaR4xVptestYy(xaAsm(xaCrcxVpxorYm(a12, 3n, 3n, 6n, 96n), vporYyy(2n, 2n, 3n), vporYyy(1n, 1n, 2n)), 1n, 1n),
+    jcc("ne", 5n),
+    addRi(7n, 128n),
+    addRi(6n, 128n),
+    subRi(2n, 128n),
+    label(7n),
+    cmpRi(2n, 64n),
+    jcc("b", 8n),
+    vmovdquYm(1n, 7n, 0n)
+  );
+  const a14 = xaAsm(xaCrcxVpxorYm(a13, 1n, 1n, 6n, 0n), vmovdquYm(2n, 7n, 32n));
+  const a15 = xaAsm(
+    xaR4xVptestYy(xaAsm(xaCrcxVpxorYm(a14, 2n, 2n, 6n, 32n), vporYyy(1n, 1n, 2n)), 1n, 1n),
+    jcc("ne", 5n),
+    addRi(7n, 64n),
+    addRi(6n, 64n),
+    subRi(2n, 64n),
+    label(8n),
     cmpRi(2n, 32n),
     jcc("b", 4n),
     vmovdquYm(1n, 7n, 0n)
   );
   const aa = xaAsm(
-    xaR4xVptestYy(xaCrcxVpxorYm(a9, 1n, 1n, 6n, 0n), 1n, 1n),
+    xaR4xVptestYy(xaCrcxVpxorYm(a15, 1n, 1n, 6n, 0n), 1n, 1n),
     jcc("ne", 5n),
-    addRi(7n, 32n),
-    addRi(6n, 32n),
     subRi(2n, 32n),
-    jmp(3n),
     label(4n),
     testRr(2n, 2n),
     jcc("e", 6n),

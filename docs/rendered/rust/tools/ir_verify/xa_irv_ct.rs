@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 164 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -833,7 +833,8 @@ pub fn xcb_step_shift_cl(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         c
     };
-    let r = xct_data(vec![a, cnt]);
+    let r0 = xct_data(vec![a, cnt]);
+    let r = (if ((nth(0, ins) == 67) && al_truthy(&(xct_fx(a)))) { map_put(r0, 4, true) } else { r0 });
     (c1, xcb_set_flags(xcb_set(st, d, r), al_or(al_at(xcb_flags(st), 0), || xct_s(r)), None), 0, None)
 }
 
@@ -986,8 +987,10 @@ pub fn xcb_hp_fresh_norm(c: XaiCfgMap, st0: Val, st: Val, ins: Val, idx: i64) ->
     let v = (if st.is_none() { None } else { (al_at(st, 0)).get(hp) });
     if (v.is_none() || (!al_truthy(&(xct_hp_reg_p(v))))) {
         st
-    } else if (al_eq(v, v0) ||
-        al_truthy(&((if al_truthy(&(a64_p)) { al_eq(head(ins), sym("bl")) } else { (head(ins) == 9) })))) {
+    } else if al_truthy(&((if al_truthy(&(a64_p)) { al_eq(head(ins), sym("bl")) } else { (head(ins) == 9) }))) {
+        let st2 = xcb_set_vn(st, hp, v, concat("c", idx.to_string()));
+        vec![al_at(st2, 0), al_at(st2, 1), al_at(st2, 2), map_del(al_at(st2, 3), "hpc")]
+    } else if al_eq(v, v0) {
         if (xcb_vn(st, hp)).is_none() {
             xcb_set_vn(st, hp, v, concat("c", idx.to_string()))
         } else {
@@ -2389,14 +2392,77 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     }
 }
 
+/// Extract canonical cross-label GPR equality map from loc (mapping r -> smallest equal GPR rep < r), skipping sp and hp.
+pub fn xcb_loc_eq(loc: XctAmap, n: i64, sp: i64, hp: i64) -> XctAmap {
+    xcb_loc_eq_loop(loc, 0, n, sp, hp, HashMap::new(), HashMap::new())
+}
+
+/// Tail loop for xcb-loc-eq: seen maps vn -> smallest GPR holding vn; out maps r -> rep for rep < r.
+pub fn xcb_loc_eq_loop(loc: XctAmap, r: i64, n: i64, sp: i64, hp: i64, seen: XctAmap, out: XctAmap) -> XctAmap {
+    if (r >= n) {
+        out
+    } else if ((r == sp) || (r == hp)) {
+        xcb_loc_eq_loop(loc, al_wrap((r + 1)), n, sp, hp, seen, out)
+    } else {
+        let vn = loc.get(r);
+        if vn.is_none() {
+            xcb_loc_eq_loop(loc, al_wrap((r + 1)), n, sp, hp, seen, out)
+        } else if seen.contains_key(vn) {
+            xcb_loc_eq_loop(loc, al_wrap((r + 1)), n, sp, hp, seen, map_put(out, r, seen.get(vn)))
+        } else {
+            xcb_loc_eq_loop(loc, al_wrap((r + 1)), n, sp, hp, map_put(seen, vn, r), out)
+        }
+    }
+}
+
+/// Canonical representative of GPR r in equality map eq (r itself when absent).
+pub fn xcb_eq_rep(eq: XctAmap, r: i64) -> i64 {
+    al_map_get_or(eq, r, r)
+}
+
+/// Intersection of two canonical GPR equality maps: r1 == r2 holds iff it holds in both a and b.
+pub fn xcb_eq_inter(a: XctAmap, b: XctAmap, n: i64) -> XctAmap {
+    xcb_eq_inter_loop(a, b, 0, n, HashMap::new(), HashMap::new())
+}
+
+/// Tail loop for xcb-eq-inter: groups registers by (rep-in-a, rep-in-b) pair.
+pub fn xcb_eq_inter_loop(a: XctAmap, b: XctAmap, r: i64, n: i64, seen: XctAmap, out: XctAmap) -> XctAmap {
+    if (r >= n) {
+        out
+    } else {
+        let k = concat((xcb_eq_rep(a, r)).to_string(), ":", (xcb_eq_rep(b, r)).to_string());
+        if seen.contains_key(k) {
+            xcb_eq_inter_loop(a, b, al_wrap((r + 1)), n, seen, map_put(out, r, seen.get(k)))
+        } else {
+            xcb_eq_inter_loop(a, b, al_wrap((r + 1)), n, map_put(seen, k, r), out)
+        }
+    }
+}
+
+/// Canonical string of a GPR equality map (for fixpoint change detection).
+pub fn xcb_ser_eq(eq: XctAmap) -> String {
+    xav_list_fold(
+        (|acc: String, k| -> String {
+            concat(acc, " ", k.to_string(), "=", eq.get(k).to_string())
+        }),
+        "",
+        map_keys(eq)
+    )
+}
+
 /// Join state st into the entry state of the label at instruction index j, queueing it when it changed.
 pub fn xcb_propagate(c: XaiCfgMap, j: i64, st: Val) -> XaiCfgMap {
     let old = c.get("states").get(j);
+    let a64_p = (c.get("arch") == "a64");
+    let ngpr = (if al_truthy(&(a64_p)) { 31 } else { 16 });
+    let eq_in = xcb_loc_eq(al_at(st, 3), ngpr, (if al_truthy(&(a64_p)) { 31 } else { 4 }), (if al_truthy(&(a64_p)) { 27 } else { 12 }));
+    let old_eq = al_map_get_or(c.get("leq"), j, HashMap::new());
+    let neq = (if old.is_none() { eq_in } else { xcb_eq_inter(old_eq, eq_in, ngpr) });
     let nst = xcb_join(old, vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), HashMap::new()]);
-    if ((!old.is_none()) && (xcb_ser(old) == xcb_ser(nst))) {
+    if ((!old.is_none()) && (xcb_ser(old) == xcb_ser(nst)) && (xcb_ser_eq(old_eq) == xcb_ser_eq(neq))) {
         c
     } else {
-        map_put(map_put(map_put(c, "states", map_put(c.get("states"), j, nst)), "work", cons(j, c.get("work"))), "chg", true)
+        map_put(map_put(map_put(map_put(c, "states", map_put(c.get("states"), j, nst)), "leq", map_put(c.get("leq"), j, neq)), "work", cons(j, c.get("work"))), "chg", true)
     }
 }
 
@@ -2412,7 +2478,7 @@ pub fn xcb_walk(c: XaiCfgMap, st: Val, i: i64, start: i64) -> XaiCfgMap {
             al_at(st, 0),
             al_at(st, 1),
             al_at(st, 2),
-            xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), HashMap::new())
+            xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), al_map_get_or(c.get("leq"), start, HashMap::new()), HashMap::new())
         ], i, start)
     } else {
         let (c2, st1, ctl, tgt) = if (c.get("arch") == "a64") {
@@ -2433,12 +2499,13 @@ pub fn xcb_walk(c: XaiCfgMap, st: Val, i: i64, start: i64) -> XaiCfgMap {
     }
 }
 
-/// Block-entry value numbers: every register key below n gets a value number unique to this block execution.
-pub fn xcb_entry_vns(start: i64, r: i64, n: i64, m: XctAmap) -> XctAmap {
+/// Block-entry value numbers: every register key below n gets a value number unique to this block execution,
+/// sharing the canonical representative's number for registers proven equal on all paths into start.
+pub fn xcb_entry_vns(start: i64, r: i64, n: i64, eq: XctAmap, m: XctAmap) -> XctAmap {
     if (r >= n) {
         m
     } else {
-        xcb_entry_vns(start, al_wrap((r + 1)), n, map_put(m, r, concat("e", start.to_string(), "r", r.to_string())))
+        xcb_entry_vns(start, al_wrap((r + 1)), n, eq, map_put(m, r, concat("e", start.to_string(), "r", (xcb_eq_rep(eq, r)).to_string())))
     }
 }
 
@@ -2489,7 +2556,7 @@ pub fn xcb_index_labels(iv: Val, i: i64, m: XctAmap) -> XctAmap {
 
 /// Keys of the per-function Level B frame saved around nested calls.
 pub fn xcb_frame_keys() -> XaiStrList {
-    vec!["fn", "fnname", "iv", "lmap", "jtbls", "states", "work", "exit", "chg", "check"]
+    vec!["fn", "fnname", "iv", "lmap", "jtbls", "states", "leq", "work", "exit", "chg", "check"]
 }
 
 /// Analyze MIR function lbl from entry state st to its fixpoint plus a checking pass: (values c exit-state).
@@ -2498,7 +2565,7 @@ pub fn xcb_run_fn(c: XaiCfgMap, lbl: String, st: Val) -> Val {
     let iv = apply(vec, nth(4, ent));
     let c0 = xct_copy_keys(HashMap::new(), c, xcb_frame_keys());
     let c1 = map_put(map_put(map_put(map_put(c, "fn", lbl), "fnname", al_map_get_or(c.get("mnames"), lbl, lbl)), "iv", iv), "lmap", xcb_index_labels(iv, 0, HashMap::new()));
-    let c2 = map_put(map_put(map_put(map_put(map_put(c1, "jtbls", (if (xav_list_len(ent) > 5) { nth(5, ent) } else { None })), "states", map_put(HashMap::new(), 0, st)), "work", vec![0]), "exit", None), "check", None);
+    let c2 = map_put(map_put(map_put(map_put(map_put(map_put(c1, "jtbls", (if (xav_list_len(ent) > 5) { nth(5, ent) } else { None })), "states", map_put(HashMap::new(), 0, st)), "leq", HashMap::new()), "work", vec![0]), "exit", None), "check", None);
     let c3 = xcb_work_loop(c2, 0);
     let c4 = xcb_check_pass(c3);
     let ex = c4.get("exit");

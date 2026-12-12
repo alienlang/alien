@@ -1145,52 +1145,108 @@
                              fc1 nc1 fp1 np1 es1 out1 (add-err (add-err errs e-wr) e-be)
                              tg (not (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET)))) jt1 hd1 be))))
 
-  ;; Remove register `r` from list `rs`.
-  (def- rm-reg ((rs (list i64)) (r i64)) -> (list i64)
-    (cond
-      ((null rs) nil)
-      ((fx= (car rs) r) (rm-reg (cdr rs) r))
-      (t (cons (car rs) (rm-reg (cdr rs) r)))))
+  ;; Meet two non-`_process` slab-pointer offset maps: keep `r -> off` only when both agree on `off >= 264`.
+  (def- nonproc-sp-meet ((a (map i64 i64)) (b (map i64 i64)) (r i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (fx>= r 16) acc
+      (let ((oa (or (map-get a r) -1)) (ob (or (map-get b r) -1)))
+        (nonproc-sp-meet a b (fx+ r 1) (if (and (fx>= oa 264) (fx= oa ob)) (map-put acc r oa) acc)))))
 
-  ;; Reject forbidden `[rbx]` stores, unauthorized base-reg stores, and header `lea [rbx]` in non-`_process`/non-`_init` entries.
-  ;; Tracks GPRs proven to hold a valid `lea reg, [rbx + d]` (`264 <= d < slab-sz`) slab pointer.
-  (def- audit-nonproc-slab-writes ((nm str) (sfx str) (insns (list dec/DecInsn))
-                                   (slab-sz i64) (slab-ptrs (list i64)) (errs (list str))) -> (list str)
+  ;; True when every proven slab pointer `r -> off` (`off >= 264`) in `h` also holds identically in `c`.
+  (def- nonproc-sp-sub-p ((h (map i64 i64)) (c (map i64 i64)) (r i64)) -> bool
+    (if (fx>= r 16) t
+      (let ((oh (or (map-get h r) -1)))
+        (and (or (fx< oh 264) (fx= oh (or (map-get c r) -1)))
+             (nonproc-sp-sub-p h c (fx+ r 1))))))
+
+  ;; Step non-`_process` slab-pointer offset map across one instruction (rejecting unbounded `add dst, reg`).
+  (def- nonproc-sp-step ((i dec/DecInsn) (prev-imul24 bool) (sfx str) (slab-sz i64)
+                         (sp (map i64 i64))) -> (map i64 i64)
+    (let* ((op (dec/decinsn-op i)) (dst (dec/decinsn-dst i))
+           (mb (dec/decinsn-mem-base i)) (idx-r (dec/decinsn-mem-idx i))
+           (d (dec/decinsn-mem-disp i)) (src1 (dec/decinsn-src1 i))
+           (is-lea-rbx (and (dec/decinsn-has-mem i) (fx= op (dec/OP-LEA)) (fx= mb 3)))
+           (lea-ok (and is-lea-rbx (fx= idx-r -1) (fx>= d 264) (fx< d slab-sz)))
+           (is-add (and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i))))
+           (dst-off (or (map-get sp dst) -1))
+           (add-imm-ok (and is-add (fx< src1 0) (fx>= dst-off 264)
+                            (fx>= (fx+ dst-off (dec/decinsn-imm i)) 264)
+                            (fx< (fx+ dst-off (dec/decinsn-imm i)) slab-sz)))
+           (r10-off (or (map-get sp 10) -1))
+           (ring-ev-ok (and is-add (equal sfx "_ring_push_n") (fx= dst 7) (fx= src1 10)
+                            prev-imul24 (fx>= r10-off 264))))
+      (cond
+        (lea-ok (map-put sp dst d))
+        (add-imm-ok (map-put sp dst (fx+ dst-off (dec/decinsn-imm i))))
+        (ring-ev-ok (map-put sp 7 r10-off))
+        ((writes-gpr-p i)
+         (let ((s1 (map-put sp dst -1)))
+           (if (or (fx= op (dec/OP-DIV)) (fx= op (dec/OP-IDIV))) (map-put s1 2 -1) s1)))
+        (t sp))))
+
+  ;; Reject forbidden `[rbx]` stores, indexed SIB `[rbx]` stores, OOB slab-ptr stores, and join-point leaks.
+  ;; Tracks proven `reg -> off` (`264 <= off < slab-sz`) with CFG meet at joins and back-edge checks.
+  (def- audit-nonproc-slab-writes ((nm str) (sfx str) (insns (list dec/DecInsn)) (slab-sz i64)
+                                   (sp (map i64 i64)) (prev-imul24 bool) (live bool)
+                                   (jt (map i64 (map i64 i64))) (hd (map i64 (map i64 i64)))
+                                   (errs (list str))) -> (list str)
     (if (null insns) errs
-      (let* ((i (car insns)) (op (dec/decinsn-op i))
+      (let* ((i (car insns)) (o (dec/decinsn-off i)) (op (dec/decinsn-op i))
+             (js (map-get jt o))
+             (sp0 (cond ((null js) (if live sp (map)))
+                        (live (nonproc-sp-meet sp js 0 (map)))
+                        (t js)))
+             (hd1 (map-put hd o sp0))
              (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)))
-             (mb (dec/decinsn-mem-base i)) (dst (dec/decinsn-dst i))
+             (mb (dec/decinsn-mem-base i)) (idx-r (dec/decinsn-mem-idx i))
+             (d (dec/decinsn-mem-disp i)) (w (dec/decinsn-width i))
              (is-lea-rbx (and (dec/decinsn-has-mem i) (fx= op (dec/OP-LEA)) (fx= mb 3)))
              (is-rbx (and wr (fx= mb 3)))
-             (d (dec/decinsn-mem-disp i)) (w (dec/decinsn-width i)) (idx-r (dec/decinsn-mem-idx i))
-             (lea-ok (and is-lea-rbx (fx>= d 264) (fx< d slab-sz)))
-             (add-rbx-ok (and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i))
-                              (or (fx= (dec/decinsn-src1 i) 3)
-                                  (not (null (member (dec/decinsn-src1 i) slab-ptrs)))
-                                  (not (null (member dst slab-ptrs))))))
-             (sp1 (cond
-                    ((or lea-ok add-rbx-ok)
-                     (if (null (member dst slab-ptrs)) (cons dst slab-ptrs) slab-ptrs))
-                    ((and (writes-gpr-p i) (not (null (member dst slab-ptrs)))) (rm-reg slab-ptrs dst))
-                    (t slab-ptrs)))
              (is-prod (and (equal sfx "_ring_push_n") (fx= idx-r -1) (fx= d 128) (fx= w 4)))
-             (is-pmeta (and (equal sfx "_param_set") (fx= idx-r 0) (fx= d 0)))
-             (bad-base (and wr (not (fx= mb 4)) (not (fx= mb 3)) (null (member mb slab-ptrs))))
+             (is-pmeta (and (equal sfx "_param_set") (fx= idx-r 0) (fx= (dec/decinsn-mem-scale i) 1) (fx= d 0)))
+             (mb-off (or (map-get sp0 mb) -1))
              (e
                (cond
                  (is-lea-rbx
-                  (if (or (fx< d 264) (fx>= d slab-sz))
-                    (cat "x64_audit_coff: forbidden header/oob lea [rbx] in " nm " at " (str (dec/decinsn-off i)))
+                  (if (or (fx>= idx-r 0) (fx< d 264) (fx>= d slab-sz))
+                    (cat "x64_audit_coff: forbidden header/oob lea [rbx] in " nm " at " (str o))
                     ""))
-                 (bad-base
-                  (cat "x64_audit_coff: unauthorized base-reg store in " nm " at " (str (dec/decinsn-off i))))
-                 ((not is-rbx) "")
-                 ((or (fx< d 0) (fx> (fx+ d w) slab-sz))
-                  (cat "x64_audit_coff: out-of-slab [rbx] store in " nm " at " (str (dec/decinsn-off i))))
-                 ((and (fx< d 264) (not is-prod) (not is-pmeta))
-                  (cat "x64_audit_coff: forbidden header store in " nm " at " (str (dec/decinsn-off i))))
-                 (t ""))))
-        (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz sp1 (add-err errs e)))))
+                 ((and wr (fx= mb 4)) "")
+                 (is-rbx
+                  (cond
+                    ((or is-prod is-pmeta) "")
+                    ((fx>= idx-r 0)
+                     (cat "x64_audit_coff: forbidden indexed SIB [rbx] store in " nm " at " (str o)))
+                    ((or (fx< d 0) (fx> (fx+ d w) slab-sz))
+                     (cat "x64_audit_coff: out-of-slab [rbx] store in " nm " at " (str o)))
+                    ((fx< d 264)
+                     (cat "x64_audit_coff: forbidden header store in " nm " at " (str o)))
+                    (t "")))
+                 (wr
+                  (cond
+                    ((fx< mb-off 264)
+                     (cat "x64_audit_coff: unauthorized base-reg store in " nm " at " (str o)))
+                    ((or (fx< d 0) (fx< (fx+ mb-off d) 264) (fx> (fx+ (fx+ mb-off d) w) slab-sz))
+                     (cat "x64_audit_coff: out-of-bounds slab-pointer store in " nm " at " (str o)))
+                    (t "")))
+                 (t "")))
+             (sp1 (nonproc-sp-step i prev-imul24 sfx slab-sz sp0))
+             (tgt (br-target i))
+             (jt1 (if (fx<= tgt o) jt
+                    (map-put jt tgt (let ((pj (map-get jt tgt)))
+                                      (if (null pj) sp1 (nonproc-sp-meet pj sp1 0 (map)))))))
+             (e-be (if (and (fx>= tgt 0) (fx<= tgt o)
+                            (let ((h (map-get hd1 tgt))) (or (null h) (not (nonproc-sp-sub-p h sp1 0)))))
+                     (cat "x64_audit_coff: loop back-edge clobbers slab-pointer provenance in " nm " at " (str o))
+                     ""))
+             (next-im (and (fx= op (dec/OP-IMUL)) (fx= (dec/decinsn-dst i) 7)
+                           (fx= (dec/decinsn-src1 i) 7) (fx= (dec/decinsn-imm i) 24)))
+             (next-live (not (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET))))))
+        (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz sp1 next-im next-live jt1 hd1
+                                   (add-err (add-err errs e) e-be)))))
+
+  ;; Entry wrapper for hardened non-`_process` slab-write provenance audit.
+  (def- audit-nonproc-slab ((nm str) (sfx str) (insns (list dec/DecInsn)) (slab-sz i64)) -> (list str)
+    (audit-nonproc-slab-writes nm sfx insns slab-sz (map) nil t (map) (map) nil))
 
   ;; ---- CFG Back-Edges, IR Loop Cap, EFLAGS Provenance & `#DE` Guard Audits ----
 
@@ -1283,19 +1339,30 @@
              (mult (if (and has-banks (equal (ir/step-kind (car sts)) (ir/SKFrame))) 4 1)))
         (count-prog-step-loops (cdr sts) has-banks (fx+ acc (fx* c mult))))))
 
+  ;; Count total `WireIn` channels across `SKBlock` steps (each bulk-copied via 2 back-edges: YMM + tail).
+  (def- count-blk-in-wires ((sts (list ir/Step)) (sws (list (list sc/Wire))) (acc i64)) -> i64
+    (if (null sts) acc
+      (let ((add (match (ir/step-kind (car sts))
+                   ((ir/SKBlock _) (len (car sws)))
+                   (_ 0))))
+        (count-blk-in-wires (cdr sts) (cdr sws) (fx+ acc add)))))
+
   ;; Compute certified upper bound on CFG back-edges in `_process`/`_process_interleaved` from `sc/Program` IR.
   (def- proc-max-back-edges ((p sc/Program) (interleaved bool)) -> i64
     (let* ((k (sc/program-kernel p)) (sts (ir/kernel-steps k))
            (ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
            (io-l (if interleaved (fx+ (if (fx> ci 0) 2 0) (if (fx> co 0) 2 0)) (fx+ (fx* 2 ci) (fx* 2 co))))
+           (blk-in-l (fx* 2 (count-blk-in-wires sts (sc/program-step-wires p) 0)))
            (nb (len (sc/program-banks p))) (np (len (sc/program-params p)))
            (ir-l (count-prog-step-loops sts (fx> nb 0) 0))
            (sfi-extra (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
                                (null (sc/program-delays p)) (null (sc/program-banks p)) (fx>= ir-l 1))
                         3 0))
            (cas-extra (if (fx= sfi-extra 0) (cas-extra-back-edges p) 0))
-           (base-l (fx+ (fx+ 8 (fx+ sfi-extra cas-extra)) (fx+ (if (fx> np 0) 1 0) (fx* nb 24)))))
-      (fx+ io-l (fx+ base-l ir-l))))
+           (ro-extra (if (and (fx= sfi-extra 0) (fx= cas-extra 0)) (vec/bulk-readout-extra-be p) 0))
+           (base-l (fx+ (fx+ 8 (fx+ sfi-extra (fx+ cas-extra ro-extra)))
+                        (fx+ (if (fx> np 0) 1 0) (fx* nb 24)))))
+      (fx+ blk-in-l (fx+ io-l (fx+ base-l ir-l)))))
 
   ;; Collect every `jmp`/`jcc` target offset in `insns`.
   (def- collect-br-targets ((insns (list dec/DecInsn)) (acc (list i64))) -> (list i64)
@@ -1438,14 +1505,14 @@
              (e-role (cond
                        ((equal sfx "_param_set")
                         (append (audit-win64-param-set-args nm insns)
-                                (audit-nonproc-slab-writes nm sfx insns slab-sz nil nil)))
+                                (audit-nonproc-slab nm sfx insns slab-sz)))
                        ((or (equal sfx "_table_set") (equal sfx "_bank_set"))
-                        (audit-nonproc-slab-writes nm sfx insns slab-sz nil nil))
+                        (audit-nonproc-slab nm sfx insns slab-sz))
                        ((equal sfx "_position") (audit-win64-position insns 0 nil))
                        ((equal sfx "_prefault") (audit-prefault-ro insns))
                        ((equal sfx "_ring_push_n")
                         (append (audit-win64-ring-push insns)
-                                (audit-nonproc-slab-writes nm sfx insns slab-sz nil nil)))
+                                (audit-nonproc-slab nm sfx insns slab-sz)))
                        (is-proc
                         (audit-win64-proc nm p insns rel-map ret-idxs (equal sfx "_process_interleaved")))
                        (t nil))))

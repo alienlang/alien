@@ -82,10 +82,12 @@
       ((and (fx>= cp 1488) (fx<= cp 1535)) (BIDI-CLS-R))
       ;; Arabic letter mark U+061C & Arabic block U+0600..U+06FF / U+0750..U+077F / U+FB50..U+FDFF / U+FE70..U+FEFF
       ((fx= cp 1564) (BIDI-CLS-AL))
+      ;; Format / zero-width BN controls (U+FEFF BOM, U+200B..U+200D, U+2060..U+2064) BEFORE Arabic range!
+      ((or (fx= cp 65279) (and (fx>= cp 8203) (fx<= cp 8205)) (and (fx>= cp 8288) (fx<= cp 8292))) (BIDI-CLS-BN))
       ((and (fx>= cp 1632) (fx<= cp 1641)) (BIDI-CLS-AN))
       ((and (fx>= cp 1611) (fx<= cp 1631)) (BIDI-CLS-NSM))
       ((or (and (fx>= cp 1536) (fx<= cp 1791)) (and (fx>= cp 1872) (fx<= cp 1919))
-           (and (fx>= cp 64336) (fx<= cp 65023)) (and (fx>= cp 65136) (fx<= cp 65279))) (BIDI-CLS-AL))
+           (and (fx>= cp 64336) (fx<= cp 65023)) (and (fx>= cp 65136) (fx<= cp 65278))) (BIDI-CLS-AL))
       ;; Explicit BiDi marks and formatting controls
       ((fx= cp 8206) (BIDI-CLS-L))
       ((fx= cp 8207) (BIDI-CLS-R))
@@ -226,8 +228,16 @@
     (let* ((sc-fl (bidistack-scope-floor st))
            (es1 (unwind-to-floor (bidistack-entries st) sc-fl))
            (d1 (len es1))
-           (pe (if (fx< parent-eov 0) -1 (if (fx> parent-eov 1024) 1025 parent-eov)))
-           (pi (if (fx< parent-iov 0) -1 (if (fx> parent-iov 1024) 1025 parent-iov)))
+           (pe
+             (cond
+               ((fx< parent-eov 0) -1)
+               ((fx> parent-eov 1024) 1025)
+               (t parent-eov)))
+           (pi
+             (cond
+               ((fx< parent-iov 0) -1)
+               ((fx> parent-iov 1024) 1025)
+               (t parent-iov)))
            (ok (if (and (fx>= sc-fl 0) (fx<= sc-fl 125) (fx>= d1 0) (fx<= d1 125)
                         (fx>= parent-floor 0) (fx<= parent-floor d1)
                         (fx>= pe 0) (fx<= pe 1024) (fx>= pi 0) (fx<= pi 1024))
@@ -245,11 +255,33 @@
   (def- list-i64-to-vec ((xs (list i64))) -> (vec i64)
     (list-i64-to-vec-go xs 0 (vec-make (len xs) 0)))
 
+  ;; UAX #9 P2/P3/X5c isolate-aware first-strong direction detector.
+  ;; Skips content inside nested isolate initiator..PDI pairs; stops at unmatched PDI when `stop-pdi?` is true (FSI).
+  (def- first-strong-rtl-go ((cps (vec i64)) (i i64) (n i64) (iso-depth i64) (stop-pdi? bool)) -> bool
+    (if (fx>= i n) nil
+      (let ((cls (v18-bidi-class (at cps i))))
+        (cond
+          ((or (fx= cls (BIDI-CLS-LRI)) (fx= cls (BIDI-CLS-RLI)) (fx= cls (BIDI-CLS-FSI)))
+           (first-strong-rtl-go cps (fx+ i 1) n (fx+ iso-depth 1) stop-pdi?))
+          ((fx= cls (BIDI-CLS-PDI))
+           (cond
+             ((fx> iso-depth 0) (first-strong-rtl-go cps (fx+ i 1) n (fx- iso-depth 1) stop-pdi?))
+             (stop-pdi? nil)
+             (t (first-strong-rtl-go cps (fx+ i 1) n 0 stop-pdi?))))
+          ((fx> iso-depth 0) (first-strong-rtl-go cps (fx+ i 1) n iso-depth stop-pdi?))
+          ((or (fx= cls (BIDI-CLS-R)) (fx= cls (BIDI-CLS-AL))) t)
+          ((fx= cls (BIDI-CLS-L)) nil)
+          (t (first-strong-rtl-go cps (fx+ i 1) n 0 stop-pdi?))))))
+
+  (def- decode-cps-pair ((s str) (i i64) (n i64) (cnt i64) (acc (list i64))) -> (pair (vec i64) bool)
+    (cond
+      ((fx>= i n) (cons (list-i64-to-vec (reverse acc)) nil))
+      ((fx>= cnt (BIDI-MAX-CODEPOINTS)) (cons (list-i64-to-vec (reverse acc)) t))
+      (t (let ((r (utf8-next s i n)))
+           (decode-cps-pair s (cdr r) n (fx+ cnt 1) (cons (car r) acc))))))
+
   (def- decode-cps-go ((s str) (i i64) (n i64) (cnt i64) (acc (list i64))) -> (vec i64)
-    (if (or (fx>= i n) (fx>= cnt (BIDI-MAX-CODEPOINTS)))
-      (list-i64-to-vec (reverse acc))
-      (let ((r (utf8-next s i n)))
-        (decode-cps-go s (cdr r) n (fx+ cnt 1) (cons (car r) acc)))))
+    (car (decode-cps-pair s i n cnt acc)))
 
   (def- resolve-go ((cps (vec i64)) (i i64) (n i64) (st BidiStack) (acc (list i64))) -> (vec i64)
     (if (fx>= i n)
@@ -267,7 +299,9 @@
           ((fx= cls (BIDI-CLS-PDF)) (resolve-go cps (fx+ i 1) n (v18-bidi-pop-pdf st) (cons lv acc)))
           ((fx= cls (BIDI-CLS-LRI)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st nil) (cons lv acc)))
           ((fx= cls (BIDI-CLS-RLI)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st t) (cons lv acc)))
-          ((fx= cls (BIDI-CLS-FSI)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st nil) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-FSI))
+           (let ((fsi-rtl? (first-strong-rtl-go cps (fx+ i 1) n 0 t)))
+             (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st fsi-rtl?) (cons lv acc))))
           ((fx= cls (BIDI-CLS-PDI)) (resolve-go cps (fx+ i 1) n (v18-bidi-pop-pdi st) (cons lv acc)))
           (t
            ;; I1/I2 resolved level under active override or strong/number class.
@@ -368,23 +402,19 @@
              ((sb1 !strbuf) (if odd? (emit-run-rev! cps (fx- en 1) st sb) (emit-run-fwd! cps st en sb))))
         (emit-runs! cps (cdr rs) sb1))))
 
-  ;; UAX #9 P2/P3 first-strong direction detector for paragraphs without explicit base direction.
-  (def- first-strong-rtl? ((cps (vec i64)) (i i64) (n i64)) -> bool
-    (if (fx>= i n) nil
-      (let ((cls (v18-bidi-class (at cps i))))
-        (cond
-          ((or (fx= cls (BIDI-CLS-R)) (fx= cls (BIDI-CLS-AL))) t)
-          ((fx= cls (BIDI-CLS-L)) nil)
-          (t (first-strong-rtl? cps (fx+ i 1) n))))))
-
   ;; Visual-order UTF-8 text via bounded UAX #9 BiDi (zero-alloc O(n) fast path for pure ASCII LTR;
-  ;; applies P2/P3 first-strong RTL detection when `base-rtl` is nil on non-ASCII strings).
+  ;; applies isolate-aware P2/P3 first-strong RTL detection when `base-rtl` is nil on non-ASCII strings,
+  ;; and returns input unchanged if codepoints exceed `BIDI-MAX-CODEPOINTS` so trailing text is never silently dropped).
   (def v18-bidi-visual-text ((s str) (base-rtl bool)) -> str
     (let ((n (len s)))
       (if (or (fx= n 0) (and (not base-rtl) (not (has-non-ascii? s 0 n))))
         s
-        (let* ((cps (decode-cps-go s 0 n 0 nil))
-               (rtl? (or base-rtl (first-strong-rtl? cps 0 (len cps))))
-               (lvs (resolve-go cps 0 (len cps) (v18-bidi-stack-new rtl?) nil))
-               (runs (v18-bidi-reorder-runs lvs)))
-          (emit-runs! cps runs (strbuf-new n)))))))
+        (let* ((dp (decode-cps-pair s 0 n 0 nil))
+               (cps (car dp))
+               (overflow? (cdr dp)))
+          (if overflow?
+            s
+            (let* ((rtl? (or base-rtl (first-strong-rtl-go cps 0 (len cps) 0 nil)))
+                   (lvs (resolve-go cps 0 (len cps) (v18-bidi-stack-new rtl?) nil))
+                   (runs (v18-bidi-reorder-runs lvs)))
+              (emit-runs! cps runs (strbuf-new n)))))))))

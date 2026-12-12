@@ -475,16 +475,28 @@
               (cons v o1)))
            (_ (cons (av/AVTop) o)))))))
 
-  ;; Record `.rodata` read observation and derive certified `Lparam_meta` / `Lbank_l2p` value bounds.
+  ;; Certified non-negative `[min, max]` range for a verified `.rodata` `Lconst_<rn>` `EI32` table load, or `nil`.
+  ;; Ranges are derived strictly from the audited object's `.rodata` bytes for `EI32` tables (never `EI16`).
+  (def- ro-const-aval ((ctx av/AuditCtx) (sym str) (w i64)) -> (? av/AVal)
+    (if (fx= w 4)
+      (let ((rg (map-get (av/auditctx-ro-i32-ranges ctx) sym)))
+        (if (and (not (null rg)) (fx>= (car rg) 0) (fx< (cdr rg) 1073741824))
+          (av/AVRange (car rg) (cdr rg) 1 2)
+          nil))
+      nil))
+
+  ;; Record `.rodata` read observation and derive certified `Lparam_meta` / `Lbank_l2p` / `Lconst_*` value bounds.
   (def- obs-ro-load ((ctx av/AuditCtx) (o Obs) (sym str) (off i64) (is-ld bool) (is-fp bool) (w i64))
       -> (pair av/AVal Obs)
     (let* ((is-pm (equal sym "Lparam_meta"))
            (bsz (map-get (av/auditctx-bank-sizes ctx) sym))
+           (crg (if (and is-ld (not is-fp)) (ro-const-aval ctx sym w) nil))
            (v (cond
                 ((or (not is-ld) is-fp) (av/AVTop))
                 ((and is-pm (fx= off 24) (fx= w 4)) (av/AVSym (av/S-PARAM-OFF)))
                 ((and is-pm (fx= off 28) (fx= w 4)) (param-f32p-aval (av/auditctx-prog ctx)))
                 ((and (not (null bsz)) (fx= w 4)) (av/AVRange 0 (fx- bsz 1) 1 2))
+                ((not (null crg)) crg)
                 ((fx<= w 4) (u32-top))
                 (t (av/AVTop))))
            (o1 (make-Obs (Obs-errs o) (Obs-saw-hdr-magic o) (Obs-saw-hdr-init o) (Obs-saw-hdr-hash o) (Obs-saw-hdr-size o)
@@ -1139,10 +1151,11 @@
             (run-worklist ctx ci (car (car rf2)) (cdr (car rf2)) (cdr rf2) (fx- fuel 1)))))))
 
   ;; Run complete Pass C forward CFG dataflow, access, ring-protocol, and bound audit on decoded function `ci`.
-  (def audit-fn-flow ((nm str) (role str) (ci cfg/CfgInfo) (ro-syms (map str i64)) (p sc/Program))
+  (def audit-fn-flow ((nm str) (role str) (ci cfg/CfgInfo) (ro-syms (map str i64))
+                      (ro-i32-ranges (map str (pair i64 i64))) (p sc/Program))
       -> av/A64FlowRes
     (let* ((nbb (cfg/cfginfo-nbb ci))
-           (ctx (av/build-audit-ctx nm role p (cfg/cfginfo-frame-sz ci) (cfg/cfginfo-prol-end ci) ro-syms))
+           (ctx (av/build-audit-ctx nm role p (cfg/cfginfo-frame-sz ci) (cfg/cfginfo-prol-end ci) ro-syms ro-i32-ranges))
            (in0 (if (fx> nbb 0) (vec-set (vec-make nbb nil) 0 (init-entry-state role)) (vec-make 0 nil)))
            (wl0 (if (fx> nbb 0) (list 0) nil))
            (obs (run-worklist ctx ci in0 wl0 (obs-new) (fx+ 200 (fx* nbb 24))))

@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 182 fns, 0 structs | 71 effectful]
-// effects: sys-exec=6
+// [Alien pure view (cpp) | 215 fns, 0 structs | 89 effectful]
+// effects: sys-exec=5, io=2
 
 #include <any>
 #include <cstddef>
@@ -412,6 +412,14 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I, typename D> inline auto al_vec_get_or(const C& c, const I& idx, const D& d) {
+  using DC = std::decay_t<C>;
+  if constexpr (requires { c.size(); c[std::size_t{0}]; } && !std::is_same_v<DC, std::string>) {
+    using E = typename DC::value_type;
+    const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;
+    return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);
+  } else { (void)c; (void)idx; return AlVal(d); }
+}
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -565,12 +573,19 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 inline int64_t al_sys_time_ns() { return 0; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
+[[nodiscard]] XacStrlist xac_t2_filter_macs(AlVal syms, XacStrset mset, XacStrlist acc);
 [[nodiscard]] AlVal xac_getenv(std::string name);
 [[nodiscard]] bool xac_has_dot_seg_p(XacStrlist segs);
 [[nodiscard]] AlVal xac_path_symlink_hit(AlVal path);
+[[nodiscard]] AlVal xac_mc_self_exe_path(AlVal argv0);
 [[nodiscard]] XacResult<AlVal> xac_scan_file_imports(std::string path, std::string txt);
+[[nodiscard]] std::vector<AlVal> xac_macro_push_vec(AlVal v, int64_t i, int64_t n, std::vector<AlVal> stk);
+[[nodiscard]] XacStrset xac_mac_add_sym_list(AlVal xs, XacStrset acc);
 [[nodiscard]] bool xac_mac_any_outside_p(XacStrlist syms, XacStrset local, XacStrset target);
 [[nodiscard]] bool xac_mac_match_cls_nullary_p(AlVal cls, XacStrset m_defs, XacStrset amb_nulls);
+[[nodiscard]] std::pair<std::vector<AlVal>, AlVal> xac_mpm_split_hdrs(AlVal xs, std::vector<AlVal> hdrs);
+[[nodiscard]] XacStrset xac_mpm_collect_macs(AlVal body, XacStrset acc);
+[[nodiscard]] std::unordered_map<int64_t, std::string> xac_macro_wait_batch(AlVal runner, AlVal ctx, std::vector<AlVal> items, std::unordered_map<int64_t, std::string> res_m);
 [[nodiscard]] XacTagged<AlVal> xac_prepare_bundled_file(XacOpts opts, std::string entry_path, std::string self_dir);
 [[nodiscard]] AlVal xac_cleanup_bundle(AlVal bpair);
 
@@ -969,14 +984,54 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Split stdout lines from a batched stat invocation, ignoring a single trailing newline.
+// local
+[[nodiscard]] XacStrlist xac_stat_split_lines(std::string s, int64_t i, int64_t n, XacStrlist acc) {
+  if (i >= n) {
+    return al_reverse(acc);
+  } else {
+    const auto nl = al_bytes_find_byte(s, i, int64_t{10});
+    const auto end = al_if((nl < int64_t{0}), [&]() { return n; }, [&]() { return nl; });
+    const auto ln = xac_trim(al_sub(s, i, end));
+    return xac_stat_split_lines(
+      s,
+      al_if((nl < int64_t{0}), [&]() { return n; }, [&]() { return al_fx_add(nl, int64_t{1}); }),
+      n,
+      al_cons(ln, acc)
+    );
+  }
+}
+
+/// Stat metadata for multiple paths in one `/usr/bin/stat` call, returning matching lines or nil on error.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] AlVal xac_macro_stat_fps(XacStrlist paths) {
+  if (al_is_null(paths)) {
+    return nullptr;
+  } else {
+    const auto cmd = al_if(al_truthy(xac_host_is_macos_p()), [&]() { return al_append(al_list("/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--"), paths); }, [&]() { return al_append(al_list("/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--"), paths); });
+    const auto ex = al_sys_exec(cmd, "");
+    if (!(al_head(ex) == int64_t{0})) {
+      return nullptr;
+    } else {
+      const auto raw = al_nth(int64_t{1}, ex);
+      const auto lines = xac_stat_split_lines(raw, int64_t{0}, al_len(raw), nullptr);
+      if (al_len(lines) == al_len(paths)) {
+        return lines;
+      } else {
+        return nullptr;
+      }
+    }
+  }
+}
+
 /// Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode.
 // local
 // effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xac_macro_compiler_stat_fp(std::string path) {
-  const auto ex = al_if(al_truthy(xac_host_is_macos_p()), [&]() { return al_sys_exec(al_list("/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--", path), ""); }, [&]() { return al_sys_exec(al_list("/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--", path), ""); });
-  const auto fp = xac_trim(al_nth(int64_t{1}, ex));
-  if ((al_head(ex) == int64_t{0}) && (al_len(fp) > int64_t{0})) {
-    return fp;
+  const auto lines = xac_macro_stat_fps(al_list(path));
+  if (al_is_pair(lines) && (al_len(al_head(lines)) > int64_t{0})) {
+    return al_head(lines);
   } else {
     return nullptr;
   }
@@ -1085,10 +1140,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
-/// binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`.
+/// binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`,
+/// reusing an optional precomputed stat fingerprint `pre-sfp` to avoid duplicate `/usr/bin/stat` forks.
 // local
 // effects: (!fs !exec !try)
-[[nodiscard]] AlVal xac_macro_compiler_digest(std::string dir, std::string path, int64_t size) {
+[[nodiscard]] AlVal xac_macro_compiler_digest_fp(std::string dir, std::string path, int64_t size, AlVal pre_sfp) {
   const auto r = al_try([=]() -> AlVal {
     if (size <= int64_t{262144}) {
       const auto body = al_read_file(path);
@@ -1098,7 +1154,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         return nullptr;
       }
     } else {
-      const auto sfp = xac_macro_compiler_stat_fp(path);
+      const auto sfp = al_if((al_is_str(pre_sfp) && (al_len(pre_sfp) > int64_t{0})), [&]() { return pre_sfp; }, [&]() { return xac_macro_compiler_stat_fp(path); });
       if (al_is_null(sfp)) {
         return nullptr;
       } else if (size > int64_t{67108864}) {
@@ -1131,21 +1187,75 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
-/// Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
+/// Compute or load the verified compiler binary SHA-256 digest without a precomputed stat fingerprint.
 // local
 // effects: (!fs !exec !try)
-[[nodiscard]] AlVal xac_macro_context(XacOpts opts, std::string compiler) {
+[[nodiscard]] AlVal xac_macro_compiler_digest(std::string dir, std::string path, int64_t size) {
+  return xac_macro_compiler_digest_fp(dir, path, size, nullptr);
+}
+
+/// Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`),
+/// optionally reusing a pre-verified `#(real-path stat-tuple digest)` record to avoid a second `/usr/bin/stat` fork.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xac_macro_context_with(XacOpts opts, std::string compiler, AlVal pre_comp) {
   const auto dir = xac_macro_cache_dir(opts);
-  const auto path = al_if(al_truthy(dir), [&]() { return xac_realpath(compiler); }, [&]() { return nullptr; });
-  const auto st = al_if(al_truthy(path), [&]() { return xac_try_stat(path); }, [&]() { return nullptr; });
-  const auto digest = al_if(al_truthy(xac_stat_regular_p(st)), [&]() { return xac_macro_compiler_digest(dir, path, al_head(st)); }, [&]() { return nullptr; });
+  const auto reuse = al_and(
+    dir,
+    [&]() -> AlVal {
+      return al_and(
+        pre_comp,
+        [&]() -> AlVal {
+          return (al_is_str(al_at_c<0>(pre_comp)) &&
+            al_is_str(al_at_c<2>(pre_comp)) &&
+            al_equal(al_at_c<1>(pre_comp), xac_try_stat(al_at_c<0>(pre_comp))));
+        }
+      );
+    }
+  );
+  const auto path = [&]() -> AlVal {
+    if (al_is_null(dir)) {
+      return nullptr;
+    } else if (al_truthy(reuse)) {
+      return al_at_c<0>(pre_comp);
+    } else {
+      return xac_realpath(compiler);
+    }
+  }();
+  const auto st = [&]() -> AlVal {
+    if (al_is_null(path)) {
+      return nullptr;
+    } else if (al_truthy(reuse)) {
+      return al_at_c<1>(pre_comp);
+    } else {
+      return xac_try_stat(path);
+    }
+  }();
+  const auto digest = [&]() -> AlVal {
+    if (al_is_null(st)) {
+      return nullptr;
+    } else if (al_truthy(reuse)) {
+      return al_at_c<2>(pre_comp);
+    } else if (al_truthy(xac_stat_regular_p(st))) {
+      return xac_macro_compiler_digest(dir, path, al_head(st));
+    } else {
+      return nullptr;
+    }
+  }();
   const auto mode = (al_truthy(al_get(opts, "acr")) ? "acr" : "stock");
   if (al_truthy(digest) && al_equal(st, xac_try_stat(path))) {
     return al_cons(dir, al_format_sexp(al_list(path, st, digest, mode)));
   } else {
     return nullptr;
   }
+}
+
+/// Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+/// Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xac_macro_context(XacOpts opts, std::string compiler) {
+  return xac_macro_context_with(opts, compiler, nullptr);
 }
 
 /// Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
@@ -1409,6 +1519,231 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Collect exported macro names of a module from its `(export ...)` headers and local macro set `mset`.
+// local
+[[nodiscard]] XacStrlist xac_t2_exported_macs(std::vector<AlVal> hdrs, XacStrset mset, XacStrlist acc) {
+  if (al_list_empty(hdrs) || (al_len(mset) == int64_t{0})) {
+    return acc;
+  } else {
+    const auto h = al_head(hdrs);
+    if (al_is_pair(h) &&
+      al_is_sym(al_head(h)) &&
+      al_equal(al_string_downcase(al_str(al_head(h))), "export")) {
+      const auto syms = al_tail(h);
+      if (al_is_pair(syms) && al_is_sym(al_head(syms)) && al_equal(al_str(al_head(syms)), "*")) {
+        return al_map_keys(mset);
+      } else {
+        return xac_t2_exported_macs(al_tail(hdrs), mset, xac_t2_filter_macs(syms, mset, acc));
+      }
+    } else {
+      return xac_t2_exported_macs(al_tail(hdrs), mset, acc);
+    }
+  }
+}
+
+/// Keep symbols in `syms` that belong to `mset`.
+// local
+[[nodiscard]] XacStrlist xac_t2_filter_macs(AlVal syms, XacStrset mset, XacStrlist acc) {
+  if (!al_is_pair(syms)) {
+    return acc;
+  } else {
+    const auto s = al_head(syms);
+    return xac_t2_filter_macs(
+      al_tail(syms),
+      mset,
+      al_if((al_is_sym(s) && (!al_is_null(s)) && al_has(mset, al_string_downcase(al_str(s)))), [&]() { return al_cons(al_string_downcase(al_str(s)), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Add `<pfx>/<m>` (or bare `<m>` when `pfx` is `""`) for each macro name `m` in `ms` into `acc`.
+// local
+[[nodiscard]] XacStrset xac_t2_put_mac_targets(XacStrlist ms, std::string pfx, AlVal only_set, XacStrset acc) {
+  if (al_is_null(ms)) {
+    return acc;
+  } else {
+    const auto m = al_head(ms);
+    const auto keep = (al_is_null(only_set) || al_has(only_set, m));
+    const auto k = al_if((al_len(pfx) == int64_t{0}), [&]() { return m; }, [&]() { return al_cat(pfx, "/", m); });
+    return xac_t2_put_mac_targets(
+      al_tail(ms),
+      pfx,
+      only_set,
+      al_if(al_truthy(keep), [&]() { return al_put(acc, k, true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Parse `(import D [:as A] [:only (...)])` options into `(cons alias-or-nil only-set-or-nil)` for Tier-2 analysis.
+// local
+[[nodiscard]] std::pair<AlVal, AlVal> xac_t2_imp_opts(AlVal opts, AlVal alias, AlVal only_set) {
+  if (!(al_is_pair(opts) && al_is_sym(al_head(opts)) && al_is_pair(al_tail(opts)))) {
+    return std::pair<AlVal, AlVal>{alias, only_set};
+  } else {
+    const auto k = al_string_downcase(al_str(al_head(opts)));
+    if (al_equal(k, ":as") &&
+      al_is_sym(al_head(al_tail(opts))) &&
+      (!al_is_null(al_head(al_tail(opts))))) {
+      return xac_t2_imp_opts(
+        al_tail(al_tail(opts)),
+        al_string_downcase(al_str(al_head(al_tail(opts)))),
+        only_set
+      );
+    } else if (al_equal(k, ":only")) {
+      return xac_t2_imp_opts(
+        al_tail(al_tail(opts)),
+        alias,
+        xac_mac_add_sym_list(al_head(al_tail(opts)), AlMap{})
+      );
+    } else {
+      return xac_t2_imp_opts(al_tail(al_tail(opts)), alias, only_set);
+    }
+  }
+}
+
+/// Collect all qualified and unqualified target symbols by which `hdrs` imports exported macros from `exp-macs`.
+// local
+[[nodiscard]] XacStrset xac_t2_imp_targets(std::vector<AlVal> hdrs, std::unordered_map<std::string, XacStrlist> exp_macs, XacStrset acc) {
+  if (al_list_empty(hdrs)) {
+    return acc;
+  } else {
+    const auto h = al_head(hdrs);
+    if (al_is_pair(h) &&
+      al_is_sym(al_head(h)) &&
+      al_equal(al_string_downcase(al_str(al_head(h))), "import") &&
+      al_is_pair(al_tail(h)) &&
+      al_is_sym(al_head(al_tail(h))) &&
+      (!al_is_null(al_head(al_tail(h))))) {
+      const auto dname = al_string_downcase(al_str(al_head(al_tail(h))));
+      if (!(al_has(exp_macs, dname))) {
+        return xac_t2_imp_targets(al_tail(hdrs), exp_macs, acc);
+      } else {
+        const auto ms = al_get(exp_macs, dname);
+        const auto io = xac_t2_imp_opts(al_tail(al_tail(h)), nullptr, nullptr);
+        const auto alias = al_head(io);
+        const auto oset = al_tail(io);
+        const auto a1 = xac_t2_put_mac_targets(ms, dname, nullptr, acc);
+        const auto a2 = [&]() -> AlVal {
+          if (al_is_str(alias)) {
+            return xac_t2_put_mac_targets(ms, alias, nullptr, a1);
+          } else if (!al_is_null(oset)) {
+            return xac_t2_put_mac_targets(ms, "", oset, a1);
+          } else {
+            return xac_t2_put_mac_targets(ms, "", nullptr, a1);
+          }
+        }();
+        return xac_t2_imp_targets(al_tail(hdrs), exp_macs, a2);
+      }
+    } else {
+      return xac_t2_imp_targets(al_tail(hdrs), exp_macs, acc);
+    }
+  }
+}
+
+/// Return true when any symbol token in AST worklist `stk` matches a key in `targets`.
+// local
+[[nodiscard]] bool xac_t2_any_sym_hit_p(std::vector<AlVal> stk, XacStrset targets) {
+  if (al_list_empty(stk)) {
+    return false;
+  } else {
+    const auto x = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (al_is_sym(x)) {
+      if ((!al_is_null(x)) && al_has(targets, al_string_downcase(al_str(x)))) {
+        return true;
+      } else {
+        return xac_t2_any_sym_hit_p(rem, targets);
+      }
+    } else if (al_is_pair(x)) {
+      return xac_t2_any_sym_hit_p(al_cons(al_head(x), al_cons(al_tail(x), rem)), targets);
+    } else if (al_is_vec(x)) {
+      return xac_t2_any_sym_hit_p(xac_macro_push_vec(x, int64_t{0}, al_len(x), rem), targets);
+    } else {
+      return xac_t2_any_sym_hit_p(rem, targets);
+    }
+  }
+}
+
+/// Return true when module `body` has both a private `def-`/`defun-local` and a `struct`/`data`/`trait`/`impl` decl
+/// (guaranteed to trigger `xa-mod-flat-drops-privacy-p` when flattened).
+// local
+[[nodiscard]] bool xac_t2_mod_priv_decl_p(AlVal body, bool has_priv, bool has_decl) {
+  if (has_priv && has_decl) {
+    return true;
+  } else if (!al_is_pair(body)) {
+    return false;
+  } else {
+    const auto f = al_head(body);
+    if (al_is_pair(f) && al_is_sym(al_head(f))) {
+      const auto hn = al_string_downcase(al_str(al_head(f)));
+      return xac_t2_mod_priv_decl_p(
+        al_tail(body),
+        (has_priv || al_equal(hn, "def-") || al_equal(hn, "defun-local")),
+        (has_decl ||
+          al_equal(hn, "struct") ||
+          al_equal(hn, "defstruct") ||
+          al_equal(hn, "data") ||
+          al_equal(hn, "trait") ||
+          al_equal(hn, "impl"))
+      );
+    } else {
+      return xac_t2_mod_priv_decl_p(al_tail(body), has_priv, has_decl);
+    }
+  }
+}
+
+/// Scan top-level `forms` to prove `xa-expand-program-source-cacheable` must return `;; xa-nocache: flattened module privacy`.
+// local
+[[nodiscard]] bool xac_t2_flat_priv_scan(AlVal forms, bool seen_non_mod, bool mpp_fails, bool has_priv_decl, std::unordered_map<std::string, XacStrlist> exp_macs) {
+  if (mpp_fails && has_priv_decl) {
+    return true;
+  } else if (!al_is_pair(forms)) {
+    return false;
+  } else {
+    const auto f = al_head(forms);
+    if (al_is_pair(f) &&
+      al_is_sym(al_head(f)) &&
+      al_equal(al_string_downcase(al_str(al_head(f))), "module") &&
+      al_is_pair(al_tail(f)) &&
+      al_is_sym(al_head(al_tail(f))) &&
+      (!al_is_null(al_head(al_tail(f))))) {
+      const auto mname = al_string_downcase(al_str(al_head(al_tail(f))));
+      const auto sp = xac_mpm_split_hdrs(al_tail(al_tail(f)), {});
+      const auto hdrs = al_head(sp);
+      const auto body = al_tail(sp);
+      const auto pd = al_or(has_priv_decl, [&]() -> AlVal { return xac_t2_mod_priv_decl_p(body, false, false); });
+      const auto mf0 = al_or(mpp_fails, [&]() -> AlVal { return seen_non_mod; });
+      const auto mf = [&]() -> AlVal {
+        if (al_truthy(mf0) || (al_len(exp_macs) == int64_t{0})) {
+          return mf0;
+        } else {
+          const auto tgts = xac_t2_imp_targets(hdrs, exp_macs, AlMap{});
+          return ((al_len(tgts) > int64_t{0}) && xac_t2_any_sym_hit_p(std::vector<AlVal>{body}, tgts));
+        }
+      }();
+      const auto mset = al_if(seen_non_mod, [&]() { return AlMap{}; }, [&]() { return xac_mpm_collect_macs(body, AlMap{}); });
+      const auto ems = al_if((al_len(mset) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xac_t2_exported_macs(hdrs, mset, nullptr); });
+      const auto em2 = al_if(al_is_null(ems), [&]() { return exp_macs; }, [&]() { return al_put(exp_macs, mname, ems); });
+      return xac_t2_flat_priv_scan(al_tail(forms), seen_non_mod, al_truthy(mf), al_truthy(pd), em2);
+    } else {
+      return xac_t2_flat_priv_scan(al_tail(forms), true, mpp_fails, has_priv_decl, exp_macs);
+    }
+  }
+}
+
+/// Fast in-process check matching `xa-expand-program-source-cacheable`'s flattened-module-privacy nocache rejection,
+/// avoiding a wasted 0.7-1.1s subprocess fork on every cold or edited multi-module build.
+// local
+[[nodiscard]] bool xac_macro_prog_flat_priv_nocache_p(std::string src) {
+  if ((al_string_find(src, "(module", int64_t{0}) < int64_t{0}) &&
+    (al_string_find(al_string_downcase(src), "(module", int64_t{0}) < int64_t{0})) {
+    return false;
+  } else {
+    const auto r = xac_parse_lisp(src);
+    return (al_truthy(al_head(r)) && xac_t2_flat_priv_scan(al_tail(r), false, false, false, {}));
+  }
+}
+
 /// Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 // local
 // effects: (!fs !exec !try)
@@ -1422,7 +1757,15 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       return al_list(int64_t{0}, hit, "");
     } else {
       const auto skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "prog-skip", src));
-      const auto r = al_if(al_equal(xac_macro_read(skip), "skip"), [&]() { return al_list(int64_t{1}, "", ""); }, [&]() { return xac_macro_run_snapshot(runner, "xa-expand-program-source-cacheable", src); });
+      const auto r = [&]() -> AlVal {
+        if (al_equal(xac_macro_read(skip), "skip")) {
+          return al_list(int64_t{1}, "", "");
+        } else if ((!required) && xac_macro_prog_flat_priv_nocache_p(src)) {
+          return al_list(int64_t{1}, "", "");
+        } else {
+          return xac_macro_run_snapshot(runner, "xa-expand-program-source-cacheable", src);
+        }
+      }();
       if ((al_nth(int64_t{0}, r) == int64_t{0}) &&
         (!(al_string_eq_at(al_nth(int64_t{1}, r), int64_t{0}, ";; xa-nocache:")))) {
         (void)(xac_macro_publish(ctx, entry, al_nth(int64_t{1}, r)));
@@ -2418,10 +2761,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
+/// Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
+// local
 // effects: (!fs-ro !try)
-[[nodiscard]] XacTagged<AlVal> xac_probe_mod_in_root(std::string root, XacStrlist segs) {
-  if (al_truthy(xac_has_bad_path_ctrl_p(root))) {
+[[nodiscard]] XacTagged<AlVal> xac_prep_mod_root(AlVal root) {
+  if (al_is_null(root) || (al_len(root) == int64_t{0})) {
+    return al_cons(al_sym("missing"), nullptr);
+  } else if (al_truthy(xac_has_bad_path_ctrl_p(root))) {
     return al_cons(al_sym("sec"), al_cat("Security error: invalid search root: ", root));
   } else {
     const auto r = xac_strip_trailing_slashes(root);
@@ -2436,27 +2782,39 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         if (al_is_null(rst) || al_is_null(al_nth(int64_t{3}, rst))) {
           return al_cons(al_sym("missing"), nullptr);
         } else {
-          return xac_probe_mod_segs_loop(r, segs);
+          return al_cons(al_sym("ok"), r);
         }
       }
     }
   }
 }
 
-/// Locate an imported module file by probing the entry directory first and optional --lib-dir second.
+/// Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
+// local
 // effects: (!fs-ro !try)
-[[nodiscard]] XacTagged<std::string> xac_find_mod_file(std::string mod_name, std::string entry_dir, AlVal lib_dir) {
+[[nodiscard]] XacTagged<AlVal> xac_probe_prepped_root(XacTagged<AlVal> prep, XacStrlist segs) {
+  if (al_eq(al_head(prep), al_sym("ok"))) {
+    return xac_probe_mod_segs_loop(al_tail(prep), segs);
+  } else {
+    return prep;
+  }
+}
+
+/// Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] XacTagged<std::string> xac_find_mod_file_prepped(std::string mod_name, XacTagged<AlVal> entry_r, XacTagged<AlVal> lib_r, std::string entry_dir, AlVal lib_dir) {
   if (!xac_valid_mod_name_p(mod_name)) {
     return al_cons(al_sym("err"), al_cat("Security error: invalid module name: ", mod_name));
   } else {
     const auto segs = xac_split_mod_segs(mod_name);
-    const auto r1 = xac_probe_mod_in_root(entry_dir, segs);
+    const auto r1 = xac_probe_prepped_root(entry_r, segs);
     if (al_eq(al_head(r1), al_sym("ok"))) {
       return r1;
     } else if (al_eq(al_head(r1), al_sym("sec"))) {
       return al_cons(al_sym("err"), al_tail(r1));
     } else if (!al_is_null(lib_dir)) {
-      const auto r2 = xac_probe_mod_in_root(lib_dir, segs);
+      const auto r2 = xac_probe_prepped_root(lib_r, segs);
       if (al_eq(al_head(r2), al_sym("ok"))) {
         return r2;
       } else if (al_eq(al_head(r2), al_sym("sec"))) {
@@ -2468,6 +2826,24 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       return al_cons(al_sym("err"), al_cat("Module error: module '", mod_name, "' not found in ", entry_dir));
     }
   }
+}
+
+/// Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
+// effects: (!fs-ro !try)
+[[nodiscard]] XacTagged<AlVal> xac_probe_mod_in_root(std::string root, XacStrlist segs) {
+  return xac_probe_prepped_root(xac_prep_mod_root(root), segs);
+}
+
+/// Locate an imported module file by probing the entry directory first and optional --lib-dir second.
+// effects: (!fs-ro !try)
+[[nodiscard]] XacTagged<std::string> xac_find_mod_file(std::string mod_name, std::string entry_dir, AlVal lib_dir) {
+  return xac_find_mod_file_prepped(
+    mod_name,
+    xac_prep_mod_root(entry_dir),
+    xac_prep_mod_root(lib_dir),
+    entry_dir,
+    lib_dir
+  );
 }
 
 /// Format a non-symbol (import ...) argument for security error reporting.
@@ -2731,6 +3107,44 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       }
     }
   }
+}
+
+/// Compute verified SHA-256 fingerprints for both compiler and CLI self-exe in ONE batched `/usr/bin/stat` call.
+/// Returns `(vec comp-rec self-fp)` where `comp-rec` is `#(comp-real comp-st comp-fp)` or nil.
+// effects: (!fs !exec !try)
+[[nodiscard]] std::vector<AlVal> xac_mc_dual_fps(std::string mc_dir, AlVal compiler) {
+  const auto cpath = al_if((al_is_str(compiler) && (al_len(compiler) > int64_t{0})), [&]() { return xac_realpath(compiler); }, [&]() { return nullptr; });
+  const auto spath = xac_mc_self_exe_path(nullptr);
+  const auto cst = al_if(al_is_str(cpath), [&]() { return xac_try_stat(cpath); }, [&]() { return nullptr; });
+  const auto sst = al_if(al_is_str(spath), [&]() { return xac_try_stat(spath); }, [&]() { return nullptr; });
+  const auto c_big = al_and(xac_stat_regular_p(cst), [&]() -> AlVal { return (al_head(cst) > int64_t{262144}); });
+  const auto s_big = al_and(xac_stat_regular_p(sst), [&]() -> AlVal { return (al_head(sst) > int64_t{262144}); });
+  const auto fps = [&]() -> AlVal {
+    if (al_truthy(c_big) && al_truthy(s_big)) {
+      return xac_macro_stat_fps(al_list(cpath, spath));
+    } else if (al_truthy(c_big)) {
+      return xac_macro_stat_fps(al_list(cpath));
+    } else if (al_truthy(s_big)) {
+      return xac_macro_stat_fps(al_list(spath));
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto csfp = al_if((al_truthy(c_big) && al_is_pair(fps)), [&]() { return al_head(fps); }, [&]() { return nullptr; });
+  const auto ssfp = [&]() -> AlVal {
+    if (al_truthy(c_big) && al_truthy(s_big) && al_is_pair(fps) && al_is_pair(al_tail(fps))) {
+      return al_head(al_tail(fps));
+    } else if ((!al_truthy(c_big)) && al_truthy(s_big) && al_is_pair(fps)) {
+      return al_head(fps);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto cdig = al_if(al_truthy(xac_stat_regular_p(cst)), [&]() { return xac_macro_compiler_digest_fp(mc_dir, cpath, al_head(cst), csfp); }, [&]() { return nullptr; });
+  const auto sdig = al_if(al_truthy(xac_stat_regular_p(sst)), [&]() { return xac_macro_compiler_digest_fp(mc_dir, spath, al_head(sst), ssfp); }, [&]() { return nullptr; });
+  const auto crec = al_if((al_is_str(cdig) && (al_len(cdig) == int64_t{64}) && al_equal(cst, xac_try_stat(cpath))), [&]() { return std::vector<AlVal>{cpath, cst, cdig}; }, [&]() { return nullptr; });
+  const auto sfp = al_if((al_is_str(sdig) && (al_len(sdig) == int64_t{64}) && al_equal(sst, xac_try_stat(spath))), [&]() { return sdig; }, [&]() { return nullptr; });
+  return std::vector<AlVal>{crec, sfp};
 }
 
 /// Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
@@ -3044,28 +3458,38 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Parse an Alien source file and extract its inline module names and external import list.
+/// Scan an Alien source file for inline module names, external imports, and single-module flag using the zero-AST fast scanner,
+/// falling back to full `xac-parse-lisp` on malformed syntax, nested modules, or `|...|` heads.
 [[nodiscard]] XacResult<AlVal> xac_scan_file_imports(std::string path, std::string txt) {
-  return xac_let_ok_with(
-    e(al_cons(nullptr, al_cat("parse error in ", path, ": ", e))),
-    forms(xac_parse_lisp(txt))(),
-    xac_let_ok(
-      info(xac_scan_ast_mods_imports(forms))(),
-      al_cons(true, std::vector<AlVal>{
-        al_at_c<0>(info),
-        al_at_c<1>(info),
-        (al_is_pair(forms) &&
-          al_is_null(al_tail(forms)) &&
-          al_is_pair(al_head(forms)) &&
-          al_eq(al_head(al_head(forms)), al_sym("module"))),
-      })
-    )
-  );
+  const auto fr = xac_fast_scan_imports(txt);
+  if (al_eq(al_at_c<0>(fr), al_sym("ok"))) {
+    return al_cons(true, std::vector<AlVal>{al_at_c<1>(fr), al_at_c<2>(fr), al_at_c<3>(fr), nullptr});
+  } else if (al_eq(al_at_c<0>(fr), al_sym("err"))) {
+    return al_cons(nullptr, al_at_c<1>(fr));
+  } else {
+    return xac_let_ok_with(
+      e(al_cons(nullptr, al_cat("parse error in ", path, ": ", e))),
+      forms(xac_parse_lisp(txt))(),
+      xac_let_ok(
+        info(xac_scan_ast_mods_imports(forms))(),
+        al_cons(true, std::vector<AlVal>{
+          al_at_c<0>(info),
+          al_at_c<1>(info),
+          (al_is_pair(forms) &&
+            al_is_null(al_tail(forms)) &&
+            al_is_pair(al_head(forms)) &&
+            al_eq(al_head(al_head(forms)), al_sym("module"))),
+          forms,
+        })
+      )
+    );
+  }
 }
 
-/// Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
+/// Resolve dependencies in topological order using pre-validated search roots, retaining parsed forms for Tier 1.
+// local
 // effects: (!fs !exec !try)
-[[nodiscard]] XacResult<AlVal> xac_resolve_dfs_loop(std::vector<AlVal> stack, XacStrset visiting, XacStrlist active, XacStrset visited, int64_t cnt, std::vector<AlVal> ordered_rev, std::string entry_dir, AlVal lib_dir, AlVal mc_ctx) {
+[[nodiscard]] XacResult<AlVal> xac_resolve_dfs_prepped(std::vector<AlVal> stack, XacStrset visiting, XacStrlist active, XacStrset visited, int64_t cnt, std::vector<AlVal> ordered_rev, std::string entry_dir, AlVal lib_dir, XacTagged<AlVal> entry_r, XacTagged<AlVal> lib_r, AlVal mc_ctx) {
   if (al_list_empty(stack)) {
     return al_cons(true, al_reverse(ordered_rev));
   } else {
@@ -3074,7 +3498,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     const auto tag = al_head(fr);
     const auto mname = al_nth(int64_t{1}, fr);
     if (al_eq(tag, al_sym("finish"))) {
-      return xac_resolve_dfs_loop(
+      return xac_resolve_dfs_prepped(
         rem,
         al_del(visiting, mname),
         al_tail(active),
@@ -3083,12 +3507,14 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         al_cons(al_nth(int64_t{2}, fr), ordered_rev),
         entry_dir,
         lib_dir,
+        entry_r,
+        lib_r,
         mc_ctx
       );
     } else {
       const auto depth = al_nth(int64_t{2}, fr);
       if (al_has(visited, mname)) {
-        return xac_resolve_dfs_loop(
+        return xac_resolve_dfs_prepped(
           rem,
           visiting,
           active,
@@ -3097,6 +3523,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
           ordered_rev,
           entry_dir,
           lib_dir,
+          entry_r,
+          lib_r,
           mc_ctx
         );
       } else if (al_has(visiting, mname)) {
@@ -3108,7 +3536,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       } else {
         return xac_let_err_with(
           e(al_cons(nullptr, e)),
-          (mpath(xac_find_mod_file(mname, entry_dir, lib_dir)))(),
+          (mpath(xac_find_mod_file_prepped(mname, entry_r, lib_r, entry_dir, lib_dir)))(),
           [&]() -> AlVal {
             const auto mtxt = al_read_file(mpath);
             return xac_let_ok(
@@ -3122,10 +3550,16 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                   return al_cons(nullptr, al_cat("Module error: circular import detected: ", mname, " -> ", mname));
                 } else {
                   const auto ext_imps = xac_filter_ext_imports_loop(imps, inlines, nullptr);
-                  const auto part = std::vector<AlVal>{al_cons(mpath, mtxt), mname, ext_imps, al_at_c<2>(info)};
+                  const auto part = std::vector<AlVal>{
+                    al_cons(mpath, mtxt),
+                    mname,
+                    ext_imps,
+                    al_at_c<2>(info),
+                    al_vec_get_or(info, int64_t{3}, nullptr),
+                  };
                   const auto st1 = al_cons(al_list(al_sym("finish"), mname, part), rem);
                   const auto st2 = xac_push_visit_frames(al_reverse(ext_imps), al_fx_add(depth, int64_t{1}), st1);
-                  return xac_resolve_dfs_loop(
+                  return xac_resolve_dfs_prepped(
                     st2,
                     al_put(visiting, mname, true),
                     al_cons(mname, active),
@@ -3134,6 +3568,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                     ordered_rev,
                     entry_dir,
                     lib_dir,
+                    entry_r,
+                    lib_r,
                     mc_ctx
                   );
                 }
@@ -3144,6 +3580,24 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       }
     }
   }
+}
+
+/// Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
+// effects: (!fs !exec !try)
+[[nodiscard]] XacResult<AlVal> xac_resolve_dfs_loop(std::vector<AlVal> stack, XacStrset visiting, XacStrlist active, XacStrset visited, int64_t cnt, std::vector<AlVal> ordered_rev, std::string entry_dir, AlVal lib_dir, AlVal mc_ctx) {
+  return xac_resolve_dfs_prepped(
+    stack,
+    visiting,
+    active,
+    visited,
+    cnt,
+    ordered_rev,
+    entry_dir,
+    lib_dir,
+    xac_prep_mod_root(entry_dir),
+    xac_prep_mod_root(lib_dir),
+    mc_ctx
+  );
 }
 
 /// Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
@@ -3186,15 +3640,15 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
+/// Resolve transitive imports with optional precomputed `--mod-cache` metadata context `pre-mc` (`'probe` to probe).
 // local
 // effects: (!fs !exec !try)
-[[nodiscard]] XacTagged<AlVal> xac_resolve_entry_deps_info(XacOpts opts, std::string entry_path, bool lib_ok) {
+[[nodiscard]] XacTagged<AlVal> xac_resolve_entry_deps_info_mc(XacOpts opts, std::string entry_path, bool lib_ok, AlVal pre_mc) {
   const auto lib_err = al_if(lib_ok, [&]() { return nullptr; }, [&]() { return xac_validate_lib_dir(opts); });
   if (!al_is_null(lib_err)) {
     return al_cons(al_sym("err"), lib_err);
   } else {
-    const auto mc_res = xac_mc_meta_context(opts);
+    const auto mc_res = al_if(al_eq(pre_mc, al_sym("probe")), [&]() { return xac_mc_meta_context(opts); }, [&]() { return pre_mc; });
     if (al_eq(al_head(mc_res), al_sym("err"))) {
       return mc_res;
     } else {
@@ -3215,11 +3669,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
             } else {
               const auto entry_dir = xac_dirname(entry_path);
               const auto lib_dir = al_get(opts, "lib-dir");
+              const auto entry_r = xac_prep_mod_root(entry_dir);
+              const auto lib_r = xac_prep_mod_root(lib_dir);
               const auto init_st = xac_push_visit_frames(al_reverse(ext_imps), int64_t{1}, {});
               return xac_let_ok_with(
                 e(al_cons(al_sym("err"), e)),
                 (mods(
-                  xac_resolve_dfs_loop(
+                  xac_resolve_dfs_prepped(
                     init_st,
                     AlMap{},
                     nullptr,
@@ -3228,6 +3684,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                     {},
                     entry_dir,
                     lib_dir,
+                    entry_r,
+                    lib_r,
                     mc_ctx
                   )
                 ))(),
@@ -3238,7 +3696,15 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                       xac_module_output_alias_p(al_get(opts, "lean-out"), pairs))) {
                     return al_cons(al_sym("err"), "output aliases an imported source");
                   } else {
-                    return al_cons(al_sym("mods"), al_append(mods, al_list(std::vector<AlVal>{al_cons(entry_path, src), nullptr, nullptr, nullptr})));
+                    return al_cons(al_sym("mods"), al_append(mods, al_list(
+                      std::vector<AlVal>{
+                        al_cons(entry_path, src),
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        al_vec_get_or(info, int64_t{3}, nullptr),
+                      }
+                    )));
                   }
                 }()
               );
@@ -3248,6 +3714,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       }
     }
   }
+}
+
+/// Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] XacTagged<AlVal> xac_resolve_entry_deps_info(XacOpts opts, std::string entry_path, bool lib_ok) {
+  return xac_resolve_entry_deps_info_mc(opts, entry_path, lib_ok, al_sym("probe"));
 }
 
 /// Return the original source pairs to callers that do not need Tier 1 dependency metadata.
@@ -3502,7 +3975,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     if (al_truthy(al_at_c<3>(part))) {
       return xac_macro_ambient_scope(al_tail(parts), names, typs, nulls);
     } else {
-      const auto r = xac_parse_lisp(al_tail(al_at_c<0>(part)));
+      const auto cached = al_vec_get_or(part, int64_t{4}, nullptr);
+      const auto r = al_if((!al_is_null(cached)), [&]() { return al_cons(true, cached); }, [&]() { return xac_parse_lisp(al_tail(al_at_c<0>(part))); });
       if (al_truthy(al_head(r))) {
         const auto st = xac_macro_ambient_forms(al_tail(r), names, typs, nulls);
         if (al_truthy(st)) {
@@ -4541,128 +5015,163 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Validate `(dep_1 ... dep_k target)`, check ambient type conflicts on deps, and collect `dep-exps`; returns `(cons target dep-exps)` or `nil`.
+/// Parse a single-module part once (reusing cached forms in slot 4 when present) into `#(mod-form typ-conflict-p dname exps)` or nil.
 // local
-[[nodiscard]] AlVal xac_mac_scan_input_mods(AlVal forms, XacStrset amb_typs, std::unordered_map<std::string, XacStrset> dep_exps) {
-  if (!al_is_pair(forms)) {
+[[nodiscard]] AlVal xac_mac_part_meta(std::string src, AlVal cached_forms, XacStrset amb_typs) {
+  const auto r = al_if((!al_is_null(cached_forms)), [&]() { return al_cons(true, cached_forms); }, [&]() { return xac_parse_lisp(src); });
+  const auto forms = al_if(al_truthy(al_head(r)), [&]() { return al_tail(r); }, [&]() { return nullptr; });
+  const auto m = al_if((al_is_pair(forms) && al_is_null(al_tail(forms))), [&]() { return al_head(forms); }, [&]() { return nullptr; });
+  if ((!al_is_pair(m)) ||
+    (!al_is_sym(al_head(m))) ||
+    (!(al_equal(al_string_downcase(al_str(al_head(m))), "module"))) ||
+    (!al_is_pair(al_tail(m))) ||
+    (!al_is_sym(al_head(al_tail(m))))) {
     return nullptr;
   } else {
-    const auto m = al_head(forms);
-    const auto rest = al_tail(forms);
-    if ((!al_is_pair(m)) ||
-      (!al_is_sym(al_head(m))) ||
-      (!(al_equal(al_string_downcase(al_str(al_head(m))), "module"))) ||
-      (!al_is_pair(al_tail(m))) ||
-      (!al_is_sym(al_head(al_tail(m))))) {
-      return nullptr;
-    } else {
-      const auto body = al_tail(al_tail(m));
-      const auto dt = xac_mac_mod_def_set(body, AlMap{}, AlMap{});
-      if ((al_len(amb_typs) > int64_t{0}) &&
-        xac_mac_struct_type_conflict_p(body, al_tail(dt), amb_typs)) {
-        return nullptr;
-      } else if (al_is_null(rest)) {
-        return al_cons(m, dep_exps);
-      } else {
-        const auto dname = al_string_downcase(al_str(al_head(al_tail(m))));
-        const auto exps = xac_mac_mod_exports(body, al_head(dt), AlMap{});
-        return xac_mac_scan_input_mods(rest, amb_typs, al_put(dep_exps, dname, exps));
-      }
-    }
+    const auto body = al_tail(al_tail(m));
+    const auto dt = xac_mac_mod_def_set(body, AlMap{}, AlMap{});
+    const auto tconf = ((al_len(amb_typs) > int64_t{0}) &&
+      xac_mac_struct_type_conflict_p(body, al_tail(dt), amb_typs));
+    const auto dname = al_string_downcase(al_str(al_head(al_tail(m))));
+    const auto exps = xac_mac_mod_exports(body, al_head(dt), AlMap{});
+    return std::vector<AlVal>{m, tconf, dname, exps};
   }
 }
 
-/// Return true if `input` fails to parse or its compile-time macro scope, struct field types, or match patterns
-/// can observe any ambient top-level declaration in `amb = (vec amb-all amb-types amb-nullaries)`.
+/// Check whether target `part` (and its clean dependency closure `deps`) can observe any ambient top-level declaration in `amb`,
+/// reusing per-module parsed metadata in O(M) instead of re-parsing concatenated closures.
 // local
-[[nodiscard]] bool xac_macro_input_conflicts_p(std::string input, AlVal amb) {
+[[nodiscard]] bool xac_macro_part_conflicts_p(AlVal part, std::unordered_map<std::string, XacStrset> dep_exps, AlVal amb) {
   const auto amb_all = al_at_c<0>(amb);
   const auto amb_typs = al_at_c<1>(amb);
   const auto amb_nulls = al_at_c<2>(amb);
   if (al_len(amb_all) == int64_t{0}) {
     return false;
   } else {
-    const auto r = xac_parse_lisp(input);
-    if (!al_truthy(al_head(r))) {
+    const auto pm = xac_mac_part_meta(
+      al_tail(al_at_c<0>(part)),
+      al_vec_get_or(part, int64_t{4}, nullptr),
+      amb_typs
+    );
+    if (al_is_null(pm) || al_truthy(al_at_c<1>(pm))) {
       return true;
     } else {
-      const auto scanned = xac_mac_scan_input_mods(al_tail(r), amb_typs, {});
-      if (al_is_null(scanned)) {
-        return true;
-      } else {
-        const auto target = al_head(scanned);
-        const auto dep_exps = al_tail(scanned);
-        const auto body = al_tail(al_tail(target));
-        const auto idx = xac_mac_index_target(body, dep_exps, {}, AlMap{}, AlMap{}, {}, {});
-        const auto macs = al_at_c<0>(idx);
-        const auto mset = al_at_c<1>(idx);
-        const auto m_defs = al_at_c<2>(idx);
-        const auto vmap = al_at_c<3>(idx);
-        const auto tmap = al_at_c<4>(idx);
-        return (((al_len(amb_nulls) > int64_t{0}) &&
-            xac_mac_match_nullary_conflict_p(body, m_defs, amb_nulls)) ||
-          al_truthy([&]() -> AlVal {
-            const auto mw = xac_mac_any_multi_wave_p(macs, mset);
-            const auto roots = xac_mac_macro_roots(macs, vmap, tmap, al_truthy(mw), nullptr);
-            return xac_mac_reach_conflict_loop(
-              roots,
-              macs,
-              mset,
-              m_defs,
-              vmap,
-              tmap,
-              amb_all,
-              al_truthy(mw),
-              AlMap{}
-            );
-          }()));
-      }
+      const auto body = al_tail(al_tail(al_at_c<0>(pm)));
+      const auto idx = xac_mac_index_target(body, dep_exps, {}, AlMap{}, AlMap{}, {}, {});
+      const auto macs = al_at_c<0>(idx);
+      const auto mset = al_at_c<1>(idx);
+      const auto m_defs = al_at_c<2>(idx);
+      const auto vmap = al_at_c<3>(idx);
+      const auto tmap = al_at_c<4>(idx);
+      return (((al_len(amb_nulls) > int64_t{0}) &&
+          xac_mac_match_nullary_conflict_p(body, m_defs, amb_nulls)) ||
+        al_truthy([&]() -> AlVal {
+          const auto mw = xac_mac_any_multi_wave_p(macs, mset);
+          const auto roots = xac_mac_macro_roots(macs, vmap, tmap, al_truthy(mw), nullptr);
+          return xac_mac_reach_conflict_loop(
+            roots,
+            macs,
+            mset,
+            m_defs,
+            vmap,
+            tmap,
+            amb_all,
+            al_truthy(mw),
+            AlMap{}
+          );
+        }()));
     }
   }
 }
 
-/// Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
-/// Pending names visit dependencies; pending source pairs finish visits. Ambient-bypassed deps return `'conflict`.
+/// Order a target's clean dependency closure and accumulate cached `dep-exps` (returning `'conflict` on any bypassed or type-conflicting dep).
 // local
-[[nodiscard]] XacTagged<AlVal> xac_macro_deps_loop(std::vector<AlVal> pending, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps, XacStrset seen, std::vector<XacStrpair> acc) {
+[[nodiscard]] XacTagged<AlVal> xac_macro_deps_loop(std::vector<AlVal> pending, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps, XacStrset seen, std::vector<XacStrpair> acc, std::unordered_map<std::string, XacStrset> dep_exps, XacStrset amb_typs, bool need_exps) {
   if (al_list_empty(pending)) {
-    return al_cons(al_sym("ok"), al_reverse(acc));
+    return al_cons(al_sym("ok"), al_cons(al_reverse(acc), dep_exps));
   } else {
     const auto item = al_head(pending);
     const auto rest = al_tail(pending);
     if (al_is_pair(item)) {
-      return xac_macro_deps_loop(rest, clean_deps, conflict_deps, seen, al_cons(item, acc));
+      return xac_macro_deps_loop(
+        rest,
+        clean_deps,
+        conflict_deps,
+        seen,
+        al_cons(item, acc),
+        dep_exps,
+        amb_typs,
+        need_exps
+      );
     } else if (al_has(seen, item)) {
-      return xac_macro_deps_loop(rest, clean_deps, conflict_deps, seen, acc);
+      return xac_macro_deps_loop(
+        rest,
+        clean_deps,
+        conflict_deps,
+        seen,
+        acc,
+        dep_exps,
+        amb_typs,
+        need_exps
+      );
     } else if (al_has(conflict_deps, item)) {
       return al_cons(al_sym("conflict"), nullptr);
     } else if (al_has(clean_deps, item)) {
       const auto dep = al_get(clean_deps, item);
-      return xac_macro_deps_loop(
-        al_append(al_at_c<1>(dep), al_cons(al_at_c<0>(dep), rest)),
-        clean_deps,
-        conflict_deps,
-        al_put(seen, item, true),
-        acc
-      );
+      const auto dm = [&]() -> AlVal {
+        if (need_exps) {
+          return al_or(
+            al_at_c<2>(dep),
+            [&]() -> AlVal {
+              return xac_mac_part_meta(al_tail(al_at_c<0>(dep)), al_at_c<3>(dep), amb_typs);
+            }
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+      if (need_exps && (al_is_null(dm) || al_truthy(al_at_c<1>(dm)))) {
+        return al_cons(al_sym("conflict"), nullptr);
+      } else {
+        return xac_macro_deps_loop(
+          al_append(al_at_c<1>(dep), al_cons(al_at_c<0>(dep), rest)),
+          clean_deps,
+          conflict_deps,
+          al_put(seen, item, true),
+          acc,
+          al_if(need_exps, [&]() { return al_put(dep_exps, al_at_c<2>(dm), al_at_c<3>(dm)); }, [&]() { return dep_exps; }),
+          amb_typs,
+          need_exps
+        );
+      }
     } else {
       return al_cons(al_sym("miss"), nullptr);
     }
   }
 }
 
-/// Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached.
+/// Build `(cons input dep-exps)` for a target module, `'conflict` on caller shadowing, or `nil` when closure is incomplete.
 // local
-[[nodiscard]] AlVal xac_macro_module_input(AlVal part, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps) {
+[[nodiscard]] AlVal xac_macro_module_input_ex(AlVal part, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps, AlVal amb) {
   if (al_truthy(al_at_c<3>(part))) {
     const auto imports = al_at_c<2>(part);
     const auto pair = al_at_c<0>(part);
+    const auto need_exps = (al_len(al_at_c<0>(amb)) > int64_t{0});
     if (al_is_null(imports)) {
-      return al_tail(pair);
+      return al_cons(al_tail(pair), AlMap{});
     } else {
-      const auto deps = xac_macro_deps_loop(imports, clean_deps, conflict_deps, AlMap{}, {});
+      const auto deps = xac_macro_deps_loop(
+        imports,
+        clean_deps,
+        conflict_deps,
+        AlMap{},
+        {},
+        {},
+        al_at_c<1>(amb),
+        al_truthy(need_exps)
+      );
       if (al_eq(al_head(deps), al_sym("ok"))) {
-        return xac_concat_pair_contents_loop(al_append(al_tail(deps), al_list(pair)), nullptr);
+        return al_cons(xac_concat_pair_contents_loop(al_append(al_head(al_tail(deps)), al_list(pair)), nullptr), al_tail(al_tail(deps)));
       } else if (al_eq(al_head(deps), al_sym("conflict"))) {
         return al_sym("conflict");
       } else {
@@ -4770,11 +5279,10 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
-/// `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+/// Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection using optional cached forms.
 // local
-[[nodiscard]] bool xac_macro_not_private_p(std::string src) {
-  const auto r = xac_parse_lisp(src);
+[[nodiscard]] bool xac_macro_not_private_forms_p(std::string src, AlVal cached_forms) {
+  const auto r = al_if((!al_is_null(cached_forms)), [&]() { return al_cons(true, cached_forms); }, [&]() { return xac_parse_lisp(src); });
   const auto forms = al_tail(r);
   const auto mf = al_if((al_truthy(al_head(r)) && al_is_pair(forms) && al_is_null(al_tail(forms))), [&]() { return al_head(forms); }, [&]() { return nullptr; });
   if (al_is_pair(mf) &&
@@ -4790,42 +5298,522 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
+/// Finalize one Tier-1 compiler run `(rc out err)`, publishing a valid `mod_` expansion or `skip_` marker.
+// local
+// effects: (!fs !try)
+[[nodiscard]] std::string xac_macro_finish_mod_run(AlVal ctx, std::string src, std::string name, std::string entry, std::string skip, AlVal r) {
+  const auto rc = al_nth(int64_t{0}, r);
+  const auto out = al_nth(int64_t{1}, r);
+  if ((rc == int64_t{0}) && xac_macro_module_output_p(out, name)) {
+    (void)(xac_macro_publish(ctx, entry, out));
+    return out;
+  } else {
+    const auto msg = al_cat(out, al_nth(int64_t{2}, r));
+    if ((rc == int64_t{0}) ||
+      (al_string_find(msg, "NOT_PRIVATE_MODULE:", int64_t{0}) >= int64_t{0}) ||
+      (al_string_find(msg, "Unknown exported function", int64_t{0}) >= int64_t{0})) {
+      (void)(xac_macro_publish(ctx, skip, "skip"));
+    }
+    return src;
+  }
+}
+
+/// Spawn one Tier-1 expansion job asynchronously via `proc-spawn` into private staging files, or return nil to run sequentially.
 // local
 // effects: (!fs !exec !try)
-[[nodiscard]] std::string xac_macro_module(AlVal runner, AlVal ctx, std::string src, AlVal input, std::string name) {
-  const auto entry = al_if(al_truthy(input), [&]() { return xac_macro_entry(ctx, "mod", xac_macro_key(ctx, "mod", input)); }, [&]() { return nullptr; });
-  const auto hit = al_if(al_truthy(entry), [&]() { return xac_macro_read(entry); }, [&]() { return nullptr; });
-  if (al_is_str(hit)) {
-    return hit;
+[[nodiscard]] AlVal xac_macro_spawn_par_job(std::string compiler, std::vector<AlVal> job) {
+  const auto base = xac_tmp_base();
+  const auto in_sf = xac_alloc_staging_file(base, al_at_c<2>(job));
+  const auto out_sf = al_if(al_truthy(in_sf), [&]() { return xac_alloc_staging_file(base, ""); }, [&]() { return nullptr; });
+  const auto err_sf = al_if(al_truthy(out_sf), [&]() { return xac_alloc_staging_file(base, ""); }, [&]() { return nullptr; });
+  if (al_is_null(err_sf)) {
+    (void)(xac_cleanup_source_stage(out_sf));
+    (void)(xac_cleanup_source_stage(in_sf));
+    return nullptr;
   } else {
-    const auto skip = xac_macro_entry(
-      ctx,
-      "skip",
-      xac_macro_key(ctx, "skip", (al_truthy(input) ? al_str(input) : al_str(src)))
-    );
-    if (al_equal(xac_macro_read(skip), "skip")) {
-      return src;
-    } else if (al_is_null(input) || xac_macro_not_private_p(src)) {
-      (void)(xac_macro_publish(ctx, skip, "skip"));
-      return src;
+    const auto sr = al_try([=]() -> AlVal {
+      return proc_spawn(
+        al_list(
+          "/bin/sh",
+          "-c",
+          "exec \"$1\" --call xa-expand-module-private-macros-source --aln-file-arg \"$2\" --raw >\"$3\" 2>\"$4\"",
+          "_",
+          compiler,
+          al_tail(in_sf),
+          al_tail(out_sf),
+          al_tail(err_sf)
+        )
+      );
+    });
+    if (al_eq(al_at_c<0>(sr), al_sym("ok"))) {
+      return std::vector<AlVal>{al_at_c<1>(sr), in_sf, out_sf, err_sf, job};
     } else {
-      const auto r = xac_macro_run_snapshot(runner, "xa-expand-module-private-macros-source", input);
-      const auto rc = al_nth(int64_t{0}, r);
-      const auto out = al_nth(int64_t{1}, r);
-      if ((rc == int64_t{0}) && xac_macro_module_output_p(out, name)) {
-        (void)(xac_macro_publish(ctx, entry, out));
-        return out;
-      } else {
-        const auto msg = al_cat(out, al_nth(int64_t{2}, r));
-        if ((rc == int64_t{0}) ||
-          (al_string_find(msg, "NOT_PRIVATE_MODULE:", int64_t{0}) >= int64_t{0}) ||
-          (al_string_find(msg, "Unknown exported function", int64_t{0}) >= int64_t{0})) {
-          (void)(xac_macro_publish(ctx, skip, "skip"));
+      (void)(xac_cleanup_source_stage(err_sf));
+      (void)(xac_cleanup_source_stage(out_sf));
+      (void)(xac_cleanup_source_stage(in_sf));
+      return nullptr;
+    }
+  }
+}
+
+/// Spawn up to `lim` jobs from `jobs` concurrently; returns `(cons spawned-rev remaining-jobs)`.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] std::pair<std::vector<AlVal>, std::vector<std::vector<AlVal>>> xac_macro_spawn_batch(std::string compiler, std::vector<std::vector<AlVal>> jobs, int64_t lim, std::vector<AlVal> acc) {
+  if (al_list_empty(jobs) || (lim <= int64_t{0})) {
+    return std::pair<std::vector<AlVal>, std::vector<std::vector<AlVal>>>{acc, jobs};
+  } else {
+    const auto sp = xac_macro_spawn_par_job(compiler, al_head(jobs));
+    return xac_macro_spawn_batch(
+      compiler,
+      al_tail(jobs),
+      al_fx_sub(lim, int64_t{1}),
+      al_cons(al_if(al_truthy(sp), [&]() { return al_cons(al_sym("par"), sp); }, [&]() { return al_cons(al_sym("seq"), al_head(jobs)); }), acc)
+    );
+  }
+}
+
+/// Wait for one spawned/fallback Tier-1 job, clean up staging files, and return `(cons idx expanded-src)`.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] std::pair<int64_t, std::string> xac_macro_wait_one(AlVal runner, AlVal ctx, AlVal item) {
+  if (al_eq(al_head(item), al_sym("seq"))) {
+    const auto job = al_tail(item);
+    const auto part = al_at_c<1>(job);
+    const auto src = al_tail(al_at_c<0>(part));
+    const auto r = xac_macro_run_snapshot(
+      runner,
+      "xa-expand-module-private-macros-source",
+      al_at_c<2>(job)
+    );
+    return std::pair<int64_t, std::string>{al_at_c<0>(job), xac_macro_finish_mod_run(
+      ctx,
+      src,
+      al_at_c<1>(part),
+      al_at_c<3>(job),
+      al_at_c<4>(job),
+      r
+    )};
+  } else {
+    const auto sp = al_tail(item);
+    const auto h = al_at_c<0>(sp);
+    const auto in_sf = al_at_c<1>(sp);
+    const auto out_sf = al_at_c<2>(sp);
+    const auto err_sf = al_at_c<3>(sp);
+    const auto job = al_at_c<4>(sp);
+    const auto part = al_at_c<1>(job);
+    const auto src = al_tail(al_at_c<0>(part));
+    const auto wr = al_try([=]() -> AlVal {
+      return proc_wait(h);
+    });
+    const auto rc = al_if(al_eq(al_at_c<0>(wr), al_sym("ok")), [&]() { return al_at_c<1>(wr); }, [&]() { return int64_t{1}; });
+    const auto ro = al_try([=]() -> AlVal {
+      return al_read_file(al_tail(out_sf));
+    });
+    const auto re = al_try([=]() -> AlVal {
+      return al_read_file(al_tail(err_sf));
+    });
+    const auto out = al_if((al_eq(al_at_c<0>(ro), al_sym("ok")) && al_is_str(al_at_c<1>(ro))), [&]() { return al_at_c<1>(ro); }, [&]() { return ""; });
+    const auto err = al_if((al_eq(al_at_c<0>(re), al_sym("ok")) && al_is_str(al_at_c<1>(re))), [&]() { return al_at_c<1>(re); }, [&]() { return ""; });
+    (void)(xac_cleanup_source_stage(err_sf));
+    (void)(xac_cleanup_source_stage(out_sf));
+    (void)(xac_cleanup_source_stage(in_sf));
+    return std::pair<int64_t, std::string>{al_at_c<0>(job), xac_macro_finish_mod_run(
+      ctx,
+      src,
+      al_at_c<1>(part),
+      al_at_c<3>(job),
+      al_at_c<4>(job),
+      al_list(rc, out, err)
+    )};
+  }
+}
+
+/// Run a wave of Tier-1 cache misses in parallel batches of up to 8 workers, returning `idx -> expanded-src` map.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] std::unordered_map<int64_t, std::string> xac_macro_run_wave(AlVal runner, AlVal ctx, std::vector<std::vector<AlVal>> jobs, std::unordered_map<int64_t, std::string> res_m) {
+  if (al_list_empty(jobs)) {
+    return res_m;
+  } else if (al_list_empty(al_tail(jobs)) || (!al_is_null(al_head(runner)))) {
+    const auto one = xac_macro_wait_one(runner, ctx, al_cons(al_sym("seq"), al_head(jobs)));
+    return xac_macro_run_wave(
+      runner,
+      ctx,
+      al_tail(jobs),
+      al_put(res_m, al_head(one), al_tail(one))
+    );
+  } else {
+    const auto sp = xac_macro_spawn_batch(al_tail(runner), jobs, int64_t{8}, {});
+    const auto res2 = xac_macro_wait_batch(runner, ctx, al_reverse(al_head(sp)), res_m);
+    return xac_macro_run_wave(runner, ctx, al_tail(sp), res2);
+  }
+}
+
+/// Drain a spawned batch of Tier-1 jobs into `res-m`.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] std::unordered_map<int64_t, std::string> xac_macro_wait_batch(AlVal runner, AlVal ctx, std::vector<AlVal> items, std::unordered_map<int64_t, std::string> res_m) {
+  if (al_list_empty(items)) {
+    return res_m;
+  } else {
+    const auto one = xac_macro_wait_one(runner, ctx, al_head(items));
+    return xac_macro_wait_batch(
+      runner,
+      ctx,
+      al_tail(items),
+      al_put(res_m, al_head(one), al_tail(one))
+    );
+  }
+}
+
+/// True when every import name in `imps` is present in `done-set`.
+// local
+[[nodiscard]] bool xac_mac_all_in_set_p(XacStrlist imps, XacStrset done_set) {
+  if (al_is_null(imps)) {
+    return true;
+  } else if (al_has(done_set, al_head(imps))) {
+    return xac_mac_all_in_set_p(al_tail(imps), done_set);
+  } else {
+    return false;
+  }
+}
+
+/// Record a finished module `part` with final text `txt` into `(vec out-m clean-deps conflict-deps done-set)`.
+// local
+[[nodiscard]] std::vector<AlVal> xac_mac_record_done(int64_t idx, AlVal part, std::string txt, bool conflict, XacStrset amb_typs, std::unordered_map<int64_t, XacStrpair> out_m, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps, XacStrset done_set) {
+  const auto item = al_at_c<0>(part);
+  const auto next = al_if(al_eq(txt, al_tail(item)), [&]() { return item; }, [&]() { return al_cons(al_head(item), txt); });
+  const auto mname = al_at_c<1>(part);
+  const auto cdeps = al_if((conflict && al_is_str(mname)), [&]() { return al_put(conflict_deps, mname, true); }, [&]() { return conflict_deps; });
+  const auto dset = al_if(al_is_str(mname), [&]() { return al_put(done_set, mname, true); }, [&]() { return done_set; });
+  const auto clean = [&]() -> AlVal {
+    if (al_truthy(al_at_c<3>(part)) &&
+      al_is_str(mname) &&
+      al_is_null(xac_may_have_defmacro_p(al_tail(next)))) {
+      const auto dm = [&]() -> AlVal {
+        if (al_len(amb_typs) > int64_t{0}) {
+          return xac_mac_part_meta(
+            al_tail(next),
+            al_if(al_eq(txt, al_tail(item)), [&]() { return al_vec_get_or(part, int64_t{4}, nullptr); }, [&]() { return nullptr; }),
+            amb_typs
+          );
+        } else {
+          return nullptr;
         }
-        return src;
+      }();
+      return al_put(clean_deps, mname, std::vector<AlVal>{
+        next,
+        al_at_c<2>(part),
+        dm,
+        al_if(al_eq(txt, al_tail(item)), [&]() { return al_vec_get_or(part, int64_t{4}, nullptr); }, [&]() { return nullptr; }),
+      });
+    } else {
+      return clean_deps;
+    }
+  }();
+  return std::vector<AlVal>{al_put(out_m, idx, next), clean, cdeps, dset};
+}
+
+/// Scan remaining indexed non-entry parts for one topological wave: handle hits/skips/conflicts in-process and collect misses into `jobs`.
+// local
+// effects: (!fs !try)
+[[nodiscard]] std::vector<AlVal> xac_mac_wave_step(AlVal ctx, std::vector<std::pair<int64_t, AlVal>> rem, AlVal amb, std::unordered_map<int64_t, XacStrpair> out_m, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps, XacStrset done_set, std::vector<std::vector<AlVal>> jobs, std::vector<std::pair<int64_t, AlVal>> later) {
+  if (al_list_empty(rem)) {
+    return std::vector<AlVal>{
+      out_m,
+      clean_deps,
+      conflict_deps,
+      done_set,
+      al_reverse(jobs),
+      al_reverse(later),
+    };
+  } else {
+    const auto ip = al_head(rem);
+    const auto idx = al_head(ip);
+    const auto part = al_tail(ip);
+    const auto item = al_at_c<0>(part);
+    const auto src = al_tail(item);
+    const auto imps = al_at_c<2>(part);
+    if (!(xac_mac_all_in_set_p(imps, done_set))) {
+      return xac_mac_wave_step(
+        ctx,
+        al_tail(rem),
+        amb,
+        out_m,
+        clean_deps,
+        conflict_deps,
+        done_set,
+        jobs,
+        al_cons(ip, later)
+      );
+    } else {
+      const auto has_mac = xac_may_have_defmacro_p(src);
+      if (!al_truthy(has_mac)) {
+        const auto st = xac_mac_record_done(
+          idx,
+          part,
+          src,
+          false,
+          al_at_c<1>(amb),
+          out_m,
+          clean_deps,
+          conflict_deps,
+          done_set
+        );
+        return xac_mac_wave_step(
+          ctx,
+          al_tail(rem),
+          amb,
+          al_at_c<0>(st),
+          al_at_c<1>(st),
+          al_at_c<2>(st),
+          al_at_c<3>(st),
+          jobs,
+          later
+        );
+      } else {
+        const auto ires = xac_macro_module_input_ex(part, clean_deps, conflict_deps, amb);
+        const auto input = al_if(al_is_pair(ires), [&]() { return al_head(ires); }, [&]() { return nullptr; });
+        const auto conflict = al_or(
+          al_eq(ires, al_sym("conflict")),
+          [&]() -> AlVal {
+            return (al_is_pair(ires) && xac_macro_part_conflicts_p(part, al_tail(ires), amb));
+          }
+        );
+        if (al_truthy(conflict)) {
+          const auto st = xac_mac_record_done(
+            idx,
+            part,
+            src,
+            true,
+            al_at_c<1>(amb),
+            out_m,
+            clean_deps,
+            conflict_deps,
+            done_set
+          );
+          return xac_mac_wave_step(
+            ctx,
+            al_tail(rem),
+            amb,
+            al_at_c<0>(st),
+            al_at_c<1>(st),
+            al_at_c<2>(st),
+            al_at_c<3>(st),
+            jobs,
+            later
+          );
+        } else {
+          const auto entry = al_if(al_truthy(input), [&]() { return xac_macro_entry(ctx, "mod", xac_macro_key(ctx, "mod", input)); }, [&]() { return nullptr; });
+          const auto hit = al_if(al_truthy(entry), [&]() { return xac_macro_read(entry); }, [&]() { return nullptr; });
+          if (al_is_str(hit)) {
+            const auto st = xac_mac_record_done(
+              idx,
+              part,
+              hit,
+              false,
+              al_at_c<1>(amb),
+              out_m,
+              clean_deps,
+              conflict_deps,
+              done_set
+            );
+            return xac_mac_wave_step(
+              ctx,
+              al_tail(rem),
+              amb,
+              al_at_c<0>(st),
+              al_at_c<1>(st),
+              al_at_c<2>(st),
+              al_at_c<3>(st),
+              jobs,
+              later
+            );
+          } else {
+            const auto skip = xac_macro_entry(
+              ctx,
+              "skip",
+              xac_macro_key(ctx, "skip", (al_truthy(input) ? al_str(input) : al_str(src)))
+            );
+            if (al_equal(xac_macro_read(skip), "skip")) {
+              const auto st = xac_mac_record_done(
+                idx,
+                part,
+                src,
+                false,
+                al_at_c<1>(amb),
+                out_m,
+                clean_deps,
+                conflict_deps,
+                done_set
+              );
+              return xac_mac_wave_step(
+                ctx,
+                al_tail(rem),
+                amb,
+                al_at_c<0>(st),
+                al_at_c<1>(st),
+                al_at_c<2>(st),
+                al_at_c<3>(st),
+                jobs,
+                later
+              );
+            } else if (al_is_null(input) ||
+              xac_macro_not_private_forms_p(src, al_vec_get_or(part, int64_t{4}, nullptr))) {
+              (void)(xac_macro_publish(ctx, skip, "skip"));
+              const auto st = xac_mac_record_done(
+                idx,
+                part,
+                src,
+                false,
+                al_at_c<1>(amb),
+                out_m,
+                clean_deps,
+                conflict_deps,
+                done_set
+              );
+              return xac_mac_wave_step(
+                ctx,
+                al_tail(rem),
+                amb,
+                al_at_c<0>(st),
+                al_at_c<1>(st),
+                al_at_c<2>(st),
+                al_at_c<3>(st),
+                jobs,
+                later
+              );
+            } else {
+              return xac_mac_wave_step(
+                ctx,
+                al_tail(rem),
+                amb,
+                out_m,
+                clean_deps,
+                conflict_deps,
+                done_set,
+                al_cons(std::vector<AlVal>{idx, part, input, entry, skip}, jobs),
+                later
+              );
+            }
+          }
+        }
       }
     }
+  }
+}
+
+/// Commit completed parallel wave job outputs into `(vec out-m clean-deps conflict-deps done-set)`.
+// local
+[[nodiscard]] std::vector<AlVal> xac_mac_commit_wave(std::vector<std::vector<AlVal>> jobs, std::unordered_map<int64_t, std::string> res_m, XacStrset amb_typs, std::unordered_map<int64_t, XacStrpair> out_m, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps, XacStrset done_set) {
+  if (al_list_empty(jobs)) {
+    return std::vector<AlVal>{out_m, clean_deps, conflict_deps, done_set};
+  } else {
+    const auto job = al_head(jobs);
+    const auto idx = al_at_c<0>(job);
+    const auto part = al_at_c<1>(job);
+    const auto txt = al_map_get_or(res_m, idx, al_tail(al_at_c<0>(part)));
+    const auto st = xac_mac_record_done(
+      idx,
+      part,
+      txt,
+      false,
+      amb_typs,
+      out_m,
+      clean_deps,
+      conflict_deps,
+      done_set
+    );
+    return xac_mac_commit_wave(
+      al_tail(jobs),
+      res_m,
+      amb_typs,
+      al_at_c<0>(st),
+      al_at_c<1>(st),
+      al_at_c<2>(st),
+      al_at_c<3>(st)
+    );
+  }
+}
+
+/// Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] std::unordered_map<int64_t, XacStrpair> xac_macro_modules_waves(AlVal runner, AlVal ctx, std::vector<std::pair<int64_t, AlVal>> rem, AlVal amb, std::unordered_map<int64_t, XacStrpair> out_m, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps, XacStrset done_set) {
+  if (al_list_empty(rem)) {
+    return out_m;
+  } else {
+    const auto ws = xac_mac_wave_step(ctx, rem, amb, out_m, clean_deps, conflict_deps, done_set, {}, {});
+    const auto jobs = al_at_c<4>(ws);
+    const auto later = al_at_c<5>(ws);
+    if (al_is_null(jobs)) {
+      if (al_is_null(later) || (al_len(later) == al_len(rem))) {
+        return al_at_c<0>(ws);
+      } else {
+        return xac_macro_modules_waves(
+          runner,
+          ctx,
+          later,
+          amb,
+          al_at_c<0>(ws),
+          al_at_c<1>(ws),
+          al_at_c<2>(ws),
+          al_at_c<3>(ws)
+        );
+      }
+    } else {
+      const auto res_m = xac_macro_run_wave(runner, ctx, jobs, {});
+      const auto st = xac_mac_commit_wave(
+        jobs,
+        res_m,
+        al_at_c<1>(amb),
+        al_at_c<0>(ws),
+        al_at_c<1>(ws),
+        al_at_c<2>(ws),
+        al_at_c<3>(ws)
+      );
+      return xac_macro_modules_waves(
+        runner,
+        ctx,
+        later,
+        amb,
+        al_at_c<0>(st),
+        al_at_c<1>(st),
+        al_at_c<2>(st),
+        al_at_c<3>(st)
+      );
+    }
+  }
+}
+
+/// Index non-entry parts as `(idx . part)` and return `(cons indexed-non-entry entry-pair)`.
+// local
+[[nodiscard]] std::pair<std::vector<std::pair<int64_t, AlVal>>, XacStrpair> xac_mac_index_non_entry(std::vector<AlVal> parts, int64_t idx, std::vector<std::pair<int64_t, AlVal>> acc) {
+  if (al_list_empty(al_tail(parts))) {
+    return std::pair<std::vector<std::pair<int64_t, AlVal>>, XacStrpair>{al_reverse(acc), al_at_c<0>(al_head(parts))};
+  } else {
+    return xac_mac_index_non_entry(
+      al_tail(parts),
+      al_fx_add(idx, int64_t{1}),
+      al_cons(al_cons(idx, al_head(parts)), acc)
+    );
+  }
+}
+
+/// Rebuild ordered `(list xac-StrPair)` from `out-m` (`0..n-1`) plus trailing `entry-item`.
+// local
+[[nodiscard]] std::vector<XacStrpair> xac_mac_collect_ordered(int64_t idx, int64_t n, std::unordered_map<int64_t, XacStrpair> out_m, XacStrpair entry_item, std::vector<XacStrpair> acc) {
+  if (idx >= n) {
+    return al_reverse(al_cons(entry_item, acc));
+  } else {
+    return xac_mac_collect_ordered(
+      al_fx_add(idx, int64_t{1}),
+      n,
+      out_m,
+      entry_item,
+      al_cons(al_get(out_m, idx), acc)
+    );
   }
 }
 
@@ -4833,46 +5821,69 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 /// caller top-level names overlap free compile-time references of the target's macros or its type/pattern scopes.
 // local
 // effects: (!fs !exec !try)
-[[nodiscard]] std::vector<XacStrpair> xac_macro_modules_loop(AlVal runner, AlVal ctx, std::vector<AlVal> parts, AlVal amb, std::unordered_map<std::string, AlVal> clean_deps, XacStrset conflict_deps, std::vector<XacStrpair> acc) {
-  const auto part = al_head(parts);
-  const auto item = al_at_c<0>(part);
-  if (al_list_empty(al_tail(parts))) {
-    return al_reverse(al_cons(item, acc));
-  } else {
-    const auto src = al_tail(item);
-    const auto has_mac = xac_may_have_defmacro_p(src);
-    const auto input = al_if(al_truthy(has_mac), [&]() { return xac_macro_module_input(part, clean_deps, conflict_deps); }, [&]() { return nullptr; });
-    const auto conflict = al_and(
-      has_mac,
-      [&]() -> AlVal {
-        return al_or(
-          al_eq(input, al_sym("conflict")),
-          [&]() -> AlVal {
-            return (al_is_str(input) && xac_macro_input_conflicts_p(input, amb));
-          }
-        );
-      }
-    );
-    const auto next = [&]() -> AlVal {
-      if (!al_truthy(has_mac)) {
-        return item;
-      } else if (al_truthy(conflict)) {
-        return item;
+[[nodiscard]] std::vector<XacStrpair> xac_macro_modules_loop(AlVal runner, AlVal ctx, std::vector<AlVal> parts, AlVal amb) {
+  const auto ix = xac_mac_index_non_entry(parts, int64_t{0}, {});
+  const auto non_entry = al_head(ix);
+  const auto entry_item = al_tail(ix);
+  const auto out_m = xac_macro_modules_waves(runner, ctx, non_entry, amb, {}, {}, AlMap{}, AlMap{});
+  return xac_mac_collect_ordered(int64_t{0}, al_len(non_entry), out_m, entry_item, {});
+}
+
+/// Run Tier-1 private-macro pre-expansion over `resolved` bundle records and return `#(ctx mac-runner entry-txt work-src)`.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] std::vector<AlVal> xac_finish_bundle_macros(XacOpts opts, std::string self_dir, AlVal runner, AlVal pre_comp, std::vector<AlVal> resolved, std::vector<XacStrpair> pairs) {
+  const auto mac_runner = [&]() -> AlVal {
+    if (xac_macro_cache_enabled_p(opts) && xac_macro_pairs_p(pairs)) {
+      if (al_truthy(runner)) {
+        return runner;
       } else {
-        return al_cons(al_head(item), xac_macro_module(runner, ctx, src, input, al_at_c<1>(part)));
+        const auto r = xac_resolve_compiler(opts, self_dir);
+        if (al_truthy(al_head(r))) {
+          return al_cons(nullptr, al_tail(r));
+        } else {
+          return nullptr;
+        }
       }
-    }();
-    const auto cdeps = al_if((al_truthy(conflict) && al_is_str(al_at_c<1>(part))), [&]() { return al_put(conflict_deps, al_at_c<1>(part), true); }, [&]() { return conflict_deps; });
-    const auto clean = al_if((al_truthy(al_at_c<3>(part)) && al_is_null(xac_may_have_defmacro_p(al_tail(next)))), [&]() { return al_put(clean_deps, al_at_c<1>(part), std::vector<AlVal>{next, al_at_c<2>(part)}); }, [&]() { return clean_deps; });
-    return xac_macro_modules_loop(
-      runner,
-      ctx,
-      al_tail(parts),
-      amb,
-      clean,
-      cdeps,
-      al_cons(next, acc)
-    );
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto ctx = al_if(al_truthy(mac_runner), [&]() { return xac_macro_context_with(opts, al_tail(mac_runner), pre_comp); }, [&]() { return nullptr; });
+  const auto amb = al_if(al_truthy(ctx), [&]() { return xac_macro_ambient_scope(resolved, AlMap{}, AlMap{}, AlMap{}); }, [&]() { return nullptr; });
+  const auto parts = al_if(al_truthy(amb), [&]() { return xac_macro_modules_loop(mac_runner, ctx, resolved, amb); }, [&]() { return pairs; });
+  const auto src = xac_concat_pair_contents_loop(parts, nullptr);
+  const auto entry_txt = al_tail(al_head(al_reverse(pairs)));
+  return std::vector<AlVal>{ctx, mac_runner, entry_txt, src};
+}
+
+/// Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
+/// and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] XacTagged<AlVal> xac_prepare_bundle_src_ex(XacOpts opts, std::string entry_path, bool lib_ok, std::string self_dir, AlVal runner, AlVal pre_mc, AlVal pre_comp, bool stage_p) {
+  const auto dres = xac_resolve_entry_deps_info_mc(opts, entry_path, lib_ok, pre_mc);
+  if (al_eq(al_head(dres), al_sym("err"))) {
+    return dres;
+  } else if (al_eq(al_head(dres), al_sym("direct"))) {
+    if (stage_p) {
+      return al_cons(al_sym("direct"), entry_path);
+    } else {
+      return al_cons(al_sym("direct-src"), al_tail(dres));
+    }
+  } else {
+    const auto resolved = al_tail(dres);
+    const auto pairs = xac_dep_source_pairs(resolved, {});
+    if (!stage_p) {
+      return al_cons(al_sym("raw"), std::vector<AlVal>{resolved, pairs, xac_concat_pair_contents_loop(pairs, nullptr)});
+    } else {
+      const auto mv = xac_finish_bundle_macros(opts, self_dir, runner, pre_comp, resolved, pairs);
+      return xac_let_ok_with(
+        e(al_cons(al_sym("err"), e)),
+        stage(xac_stage_source(al_at_c<3>(mv)))(),
+        al_cons(al_sym("bundled"), al_cons(std::vector<AlVal>{stage, al_at_c<0>(mv), al_at_c<1>(mv), al_at_c<2>(mv)}, al_tail(stage)))
+      );
+    }
   }
 }
 
@@ -4882,40 +5893,16 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 // local
 // effects: (!fs !exec !try)
 [[nodiscard]] XacTagged<AlVal> xac_prepare_bundled_file_ex(XacOpts opts, std::string entry_path, bool lib_ok, std::string self_dir, AlVal runner) {
-  const auto dres = xac_resolve_entry_deps_info(opts, entry_path, lib_ok);
-  if (al_eq(al_head(dres), al_sym("err"))) {
-    return dres;
-  } else if (al_eq(al_head(dres), al_sym("direct"))) {
-    return al_cons(al_sym("direct"), entry_path);
-  } else {
-    const auto resolved = al_tail(dres);
-    const auto pairs = xac_dep_source_pairs(resolved, {});
-    const auto mac_runner = [&]() -> AlVal {
-      if (xac_macro_cache_enabled_p(opts) && xac_macro_pairs_p(pairs)) {
-        if (al_truthy(runner)) {
-          return runner;
-        } else {
-          const auto r = xac_resolve_compiler(opts, self_dir);
-          if (al_truthy(al_head(r))) {
-            return al_cons(nullptr, al_tail(r));
-          } else {
-            return nullptr;
-          }
-        }
-      } else {
-        return nullptr;
-      }
-    }();
-    const auto ctx = al_if(al_truthy(mac_runner), [&]() { return xac_macro_context(opts, al_tail(mac_runner)); }, [&]() { return nullptr; });
-    const auto amb = al_if(al_truthy(ctx), [&]() { return xac_macro_ambient_scope(resolved, AlMap{}, AlMap{}, AlMap{}); }, [&]() { return nullptr; });
-    const auto parts = al_if(al_truthy(amb), [&]() { return xac_macro_modules_loop(mac_runner, ctx, resolved, amb, {}, AlMap{}, {}); }, [&]() { return pairs; });
-    const auto src = xac_concat_pair_contents_loop(parts, nullptr);
-    return xac_let_ok_with(
-      e(al_cons(al_sym("err"), e)),
-      stage(xac_stage_source(src))(),
-      al_cons(al_sym("bundled"), al_cons(std::vector<AlVal>{stage, ctx, mac_runner, al_tail(al_head(al_reverse(pairs)))}, al_tail(stage)))
-    );
-  }
+  return xac_prepare_bundle_src_ex(
+    opts,
+    entry_path,
+    lib_ok,
+    self_dir,
+    runner,
+    al_sym("probe"),
+    nullptr,
+    true
+  );
 }
 
 /// Return a self-contained entry directly or snapshot resolved imports for source tooling.

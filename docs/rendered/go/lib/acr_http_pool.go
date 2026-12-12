@@ -3157,7 +3157,7 @@ func httpPoolNew(opts HttpPoolOpts) HttpPool {
 // !caps: (!io !fs-ro !actors !try)
 func poolDispatch(pool HttpPool, scheme string, origin string, host string, auth string, port int64, method string, path string, headers map[string]string, body string, timeoutMs int64, topts map[AlSym]string, cap_2 int64) *HttpPoolResp {
 	reqPath := func() any { if (alLen(path) > 0) { return path }; return "/" }()
-	tmo := func() any { if (timeoutMs > 0) { return timeoutMs }; return httppooloptsRequestTimeoutMs(httppoolOpts(pool)) }()
+	tmo := clampPos(timeoutMs, httppooloptsRequestTimeoutMs(httppoolOpts(pool)), 1, 86400000)
 	deadlineNs := alWrap((net.acrMonotonicNs() + alWrap((tmo * 1000000))))
 	if (!(alTruthy(hp.httpTokenRangeP(method, 0, alLen(method))) &&
 		alTruthy(hp.wireAtomP(reqPath)) &&
@@ -3512,11 +3512,12 @@ type PoolErrClosed struct{}
 
 func (PoolErrClosed) isHttpPoolErr() {}
 
-// Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+// Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
+// 16 MiB body cap, reuse allowed.
 // !caps: !io
 func httpPoolReqOptsDefault(timeoutMs int64) HttpPoolReqOpts {
 	return makeHttppoolreqopts(
-		alWrap((net.acrMonotonicNs() + alWrap((func() any { if (timeoutMs > 0) { return timeoutMs }; return 10000 }() * 1000000)))),
+		alWrap((net.acrMonotonicNs() + alWrap((clampPos(timeoutMs, 10000, 1, 86400000) * 1000000)))),
 		65536,
 		16777216,
 		nil,

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 268 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1020,18 +1020,10 @@ func xaAirPwfRoBlksP(blocks any, b any, nb any) any {
 	}
 }
 
+// Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 func xaAirPwfRoFns(fns any, acc any) any {
-	if (fns == nil) {
-		return acc
-	} else {
-		fn := alHead(fns)
-		blks := xaAirFnBlocks(fn)
-		nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
-		return xaAirPwfRoFns(
-			alTail(fns),
-			func() any { if ((nb > 0) && alTruthy(xaAirPwfRoBlksP(blks, 0, nb))) { return alPut(acc, xaAirFnName(fn), true) }; return acc }(),
-		)
-	}
+	_ = acc
+	return xaAirPwfRoFnsGfp(fns)
 }
 
 // Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
@@ -1958,10 +1950,43 @@ func xaAirPwfSbTail(insts any, c any, uses any) any {
 	}
 }
 
+// Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
+// AIR-L `"cold"` queries in `loop_slp` untouched).
+func xaAirPwfMarkCold(blk any) any {
+	at := xaAirBlkAttrs(blk)
+	if alTruthy(xaAirVHasAttrP(at, "pwf-cold")) {
+		return blk
+	} else {
+		return xaAirMkBlk(
+			xaAirBlkId(blk),
+			xaAirBlkName(blk),
+			xaAirBlkParams(blk),
+			xaAirBlkInsts(blk),
+			xaAirBlkTerm(blk),
+			alCons("pwf-cold", at),
+		)
+	}
+}
+
+// Mark every block id in `bs` (a flagged site's private probe/guard chain) as `"pwf-cold"` in `hmap`.
+func xaAirPwfColdIds(bs any, bv any, hmap any) any {
+	if (bs == nil) {
+		return hmap
+	} else {
+		id := alHead(bs)
+		cur := alGet(hmap, id)
+		return xaAirPwfColdIds(
+			alTail(bs),
+			bv,
+			alPut(hmap, id, xaAirPwfMarkCold(func() any { if (cur == nil) { return alVecRef(bv, id) }; return cur }())),
+		)
+	}
+}
+
 // Apply one decision to its check block H (read from the rewritten blocks `bv`): H's checks become
 // `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
-// index `nid`) holding H's sandbox check and original terminator, or a plain `jump P` for a proof t. Returns
-// `(fl new-h h2-or-nil)`.
+// index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
+// check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
 func xaAirPwfRwSite(dec any, bv any, uses any, fl any, nid any) any {
 	s := alHead(dec)
 	h := nth(0, s)
@@ -2010,24 +2035,35 @@ func xaAirPwfRwSite(dec any, bv any, uses any, fl any, nid any) any {
 				),
 				xaAirBlkAttrs(hb),
 			),
-			xaAirMkBlk(nid, alHead(br), nil, xaAirPwfTake(insts, alWrap((n - k)), n, nil, nil), term, nil),
+			xaAirMkBlk(
+				nid,
+				alHead(br),
+				nil,
+				xaAirPwfTake(insts, alWrap((n - k)), n, nil, nil),
+				term,
+				[]any{"pwf-cold"},
+			),
 		}
 	}
 }
 
-// Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index to its new block and `extra`
-// the new H2 blocks (reverse order, indices from `nid`).
+// Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index (and flagged sites' private
+// probe/guard blocks, marked `"pwf-cold"`) to its new block and `extra` the new H2 blocks (reverse order, indices from `nid`).
 func xaAirPwfRwSites(decs any, bv any, uses any, fl any, hmap any, extra any, nid any) any {
 	if (decs == nil) {
 		return []any{fl, hmap, extra}
 	} else {
-		r := xaAirPwfRwSite(alHead(decs), bv, uses, fl, nid)
+		dec := alHead(decs)
+		s := alHead(dec)
+		r := xaAirPwfRwSite(dec, bv, uses, fl, nid)
+		hm1 := alPut(hmap, nth(0, s), nth(1, r))
+		hm2 := func() any { if (nth(2, r) == nil) { return hm1 }; return xaAirPwfColdIds(alCons(nth(1, s), nth(6, s)), bv, hm1) }()
 		return xaAirPwfRwSites(
 			alTail(decs),
 			bv,
 			uses,
 			nth(0, r),
-			alPut(hmap, nth(0, alHead(alHead(decs))), nth(1, r)),
+			hm2,
 			func() any { if (nth(2, r) == nil) { return extra }; return alCons(nth(2, r), extra) }(),
 			func() any { if (nth(2, r) == nil) { return nid }; return alWrap((nid + 1)) }(),
 		)
@@ -2149,27 +2185,38 @@ func xaAirPwfSanitizeArgs(args any, names any, acc any) any {
 	}
 }
 
-// Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
-// the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
+// Run the pass on a function that has at least one ownership probe: first fuse straight-line store chains, then
+// run site discovery, proof walks, decisions, needed flags and the rewrite (followed by CFG cleanup when needed).
 func xaAirPwfRun(fn any, blocks any, nb any, roFns any) any {
-	blkidx := xaAirFnBlkidx(fn)
-	cfg := xaAirPwfCfg(blocks, 0, nb, blkidx, map[any]any{}, map[any]any{})
+	blkidx0 := xaAirFnBlkidx(fn)
+	cfg0 := xaAirPwfCfg(blocks, 0, nb, blkidx0, map[any]any{}, map[any]any{})
+	preds0 := alHead(cfg0)
+	defs0 := xaAirPwfDefs(blocks, 0, nb, nil, 0, map[any]any{})
+	uses0 := xaAirPwfUses(blocks, 0, nb, map[any]any{})
+	sites0 := xaAirPwfSites(blocks, 0, nb, preds0, defs0, uses0, blkidx0, nil)
+	fnC := func() any { if (xaListLen(sites0) >= 3) { return xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, alTail(cfg0), uses0, sites0) }; return fn }()
+	fused := (!(alEq(fnC, fn)))
+	fn_2 := fnC
+	blocks_2 := func() any { if alTruthy(fused) { return xaAirFnBlocks(fn_2) }; return blocks }()
+	nb_2 := func() any { if alTruthy(fused) { return alLen(blocks_2) }; return nb }()
+	blkidx := func() any { if alTruthy(fused) { return xaAirFnBlkidx(fn_2) }; return blkidx0 }()
+	cfg := func() any { if alTruthy(fused) { return xaAirPwfCfg(blocks_2, 0, nb_2, blkidx, map[any]any{}, map[any]any{}) }; return cfg0 }()
 	preds := alHead(cfg)
-	defs := xaAirPwfDefs(blocks, 0, nb, nil, 0, map[any]any{})
-	uses := xaAirPwfUses(blocks, 0, nb, map[any]any{})
-	sites := xaAirPwfSites(blocks, 0, nb, preds, defs, uses, blkidx, nil)
-	rr := func() any { if (sites == nil) { return nil }; return xaAirOptBlksRpo(blocks, blkidx) }()
+	defs := func() any { if alTruthy(fused) { return xaAirPwfDefs(blocks_2, 0, nb_2, nil, 0, map[any]any{}) }; return defs0 }()
+	uses := func() any { if alTruthy(fused) { return xaAirPwfUses(blocks_2, 0, nb_2, map[any]any{}) }; return uses0 }()
+	sites := func() any { if alTruthy(fused) { return xaAirPwfSites(blocks_2, 0, nb_2, preds, defs, uses, blkidx, nil) }; return sites0 }()
+	rr := func() any { if (sites == nil) { return nil }; return xaAirOptBlksRpo(blocks_2, blkidx) }()
 	wr := func() any {
 		if (sites == nil) {
 			return nil
 		} else {
 			return xaAirPwfWalks(
 				rr,
-				blocks,
+				blocks_2,
 				preds,
 				alTail(cfg),
 				xaAirPwfWsite(sites, map[any]any{}),
-				[]any{0, nil, xaAirFnValtbl(fn), blkidx, map[any]any{}},
+				[]any{0, nil, xaAirFnValtbl(fn_2), blkidx, map[any]any{}},
 				sites,
 				roFns,
 			)
@@ -2177,7 +2224,7 @@ func xaAirPwfRun(fn any, blocks any, nb any, roFns any) any {
 	}()
 	decs := func() any { if (wr == nil) { return nil }; return xaAirPwfDecide(sites, nth(0, wr), nil) }()
 	if (decs == nil) {
-		return fn
+		return fn_2
 	} else {
 		fl := nth(1, wr)
 		fm := xaAirPwfFlagMap(nth(1, fl), map[any]any{})
@@ -2185,17 +2232,17 @@ func xaAirPwfRun(fn any, blocks any, nb any, roFns any) any {
 		need := xaAirPwfNeed(xaAirPwfDecFlags(decs, nil), xaAirPwfFlagMap(recs, map[any]any{}), map[any]any{})
 		bv := xaAirListToVec(
 			xaAirPwfRwBlocks(
-				blocks,
+				blocks_2,
 				0,
-				nb,
+				nb_2,
 				blkidx,
 				xaAirPwfBflags(recs, need, map[any]any{}),
 				nth(2, wr),
 				nil,
 			),
 		)
-		sr := xaAirPwfRwSites(decs, bv, uses, fl, map[any]any{}, nil, nb)
-		fn1 := xaAirOptRebuildFn(fn, xaAirPwfAssemble(bv, 0, nb, nth(1, sr), nth(2, sr), nil))
+		sr := xaAirPwfRwSites(decs, bv, uses, fl, map[any]any{}, nil, nb_2)
+		fn1 := xaAirOptRebuildFn(fn_2, xaAirPwfAssemble(bv, 0, nb_2, nth(1, sr), nth(2, sr), nil))
 		if alTruthy(xaAirPwfAnyElimP(decs)) {
 			return xaAirOptLCfgDce(fn1)
 		} else {

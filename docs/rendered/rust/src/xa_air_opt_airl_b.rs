@@ -4332,7 +4332,7 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
-    let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))))));
+    let f0 = xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))))));
     let f1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0));
     let caps1 = xa_air_fn_caps(f1);
     let f2 = if ((!(al_eq(f1, f0))) &&
@@ -4535,7 +4535,8 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
         al_truthy(&(tail(dr))) ||
         al_truthy(&(nth(2, pc)))) {
         let nfn = xa_air_opt_rebuild_fn_bi(fn_, head(cr), nth(1, pc));
-        if (al_truthy(&(o2_p)) && (al_truthy(&(nth(2, gv))) || al_truthy(&(nth(2, pc))))) {
+        if (al_truthy(&(o2_p)) &&
+            (al_truthy(&(sr_chg)) || al_truthy(&(nth(2, gv))) || al_truthy(&(nth(2, pc))))) {
             let dfn = xa_air_opt_l_dom_prop_fn(nfn);
             if al_eq(dfn, nfn) {
                 nfn

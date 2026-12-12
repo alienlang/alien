@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2878,6 +2878,27 @@ fn xa_air_dp_vec_kind_p(fs: Val) -> Val {
     }
 }
 
+/// True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`.
+// local
+fn xa_air_dp_packed_vec_kind_p(fs: Val) -> Val {
+    if fs.is_none() {
+        None
+    } else if (pairp(head(fs)) &&
+        (head(head(fs)).to_string() == "kind") &&
+        pairp(tail(head(fs))) &&
+        al_truthy(&({
+            let k = (nth(1, head(fs))).to_string();
+            (
+                (k == "i64-vec") ||
+                ((k == "i32-vec") || ((k == "f64-vec") || ((k == "f32-vec") || (k == "u8-vec"))))
+            )
+        }))) {
+        true
+    } else {
+        xa_air_dp_packed_vec_kind_p(tail(fs))
+    }
+}
+
 /// Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it).
 pub fn xa_air_opt_kb_low_step(m: Val, step: i64) -> Val {
     if ((step >= 65536) || (!(al_mod(m, al_wrap((step * 2))) == 0))) {
@@ -2911,8 +2932,9 @@ pub fn xa_air_opt_kb_align_hi(hi: Val, step: Val) -> Val {
 }
 
 /// Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
-/// and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
-pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val, attrs: Val, valtbl: Val, add_m0: Val) -> Val {
+/// CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
+/// regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
+pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val, attrs: Val, valtbl: Val, ptr_m: Val, add_m0: Val) -> Val {
     if (!(al_truthy(&(one)) && (dty == "i64") && facts.is_none() && attrs.is_none())) {
         None
     } else if ((op == "l.load") &&
@@ -2924,12 +2946,32 @@ pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) &&
         (xa_air_v_op_arg1(nth(2, args)) == 3)) {
-        let fs = xa_air_v_val_facts(xa_air_v_op_arg1(nth(1, args)), valtbl);
-        let k = (if al_truthy(&(xa_air_dp_vec_kind_p(fs))) { xa_air_dp_len_is_fact(fs) } else { None });
-        if k.is_none() {
-            None
-        } else {
+        let vn = xa_air_v_op_arg1(nth(1, args));
+        let rv = {
+            let r = (if (ptr_m.len() > 0) { ptr_m.get(concat("ref:", vn)) } else { None });
+            if r.is_none() {
+                vn
+            } else {
+                r
+            }
+        };
+        let fs = xa_air_v_val_facts(vn, valtbl);
+        let vk = xa_air_dp_vec_kind_p(fs);
+        let k = (if al_truthy(&(vk)) { xa_air_dp_len_is_fact(fs) } else { None });
+        if (!k.is_none()) {
             cons(sym("imm"), k)
+        } else if (al_truthy(&(xa_air_dp_packed_vec_kind_p(fs))) ||
+            ((ptr_m.len() > 0) &&
+                (ptr_m.contains_key(concat("s104:", vn)) || ptr_m.contains_key(concat("s104:", rv))))) {
+            let ck = concat("vl:", rv);
+            let hit = add_m0.get(ck);
+            if hit.is_none() {
+                cons(sym("rec"), ck)
+            } else {
+                cons(sym("hit"), hit)
+            }
+        } else {
+            None
         }
     } else if ((op == "l.val.bits") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
         let vn = xa_air_v_op_arg1(head(args));
@@ -5135,7 +5177,7 @@ pub fn xa_air_ipa2_soundness_st_p() -> Val {
     } else {
         None
     };
-    let dp_keep = (xa_air_opt_dp_fast_sub(true, "l.load", "i64", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), "v"], vec![sym("imm-i"), 3]], vec![vec!["len-of", "v"]], None, HashMap::new(), HashMap::new())).is_none();
+    let dp_keep = (xa_air_opt_dp_fast_sub(true, "l.load", "i64", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), "v"], vec![sym("imm-i"), 3]], vec![vec!["len-of", "v"]], None, HashMap::new(), HashMap::new(), HashMap::new())).is_none();
     let kb_ovf = (xa_air_opt_kb_mk(None, 0, -8, 9223372036854775804, None)).is_none();
     if (!pblk.is_none()) {
         if pfs.is_none() {

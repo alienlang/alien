@@ -51,7 +51,7 @@
 
 ;; Parse HTML with forgiving caps, retrying on shorter prefixes if rejected.
 (def- forgiving-h5-doc ((raw str) (lims lim/BrowserLimits) (tries i64)) -> (? h5/HtmlDoc)
-  (let ((hlim (h5/html-limits (fx+ (len raw) 16) (imin-i 256 (fx* (lim/browserlimits-max-depth lims) 2))
+  (let ((hlim (h5/html-limits-i64 (fx+ (len raw) 16) (imin-i 256 (fx* (lim/browserlimits-max-depth lims) 2))
                               (imin-i 65536 (fx* (lim/browserlimits-max-nodes lims) 4)) 256 (fx+ (len raw) 16))))
     (match (h5/html-parse-opts raw hlim)
       ((res/Ok d) d)
@@ -1352,6 +1352,37 @@
                                    ",\"bytes\":" (str (d18/storageisov18-bytes st1)) "}") out-buf out-cap))))))
            (t (write-out "{\"ok\":false,\"error\":\"ERR_OP\"}" out-buf out-cap))))))))
 
+;; Generation/incarnation-fenced V18 live exec, timer, and rAF ABIs (fail closed with zero mutation on stale realm).
+(def browser-js-realm-exec-v18 ((nav-seq i64) (realm-inc i64) (realm-gen i64)
+                                (src-ptr any) (src-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((sl (live-slot)))
+    (if (or (fx< out-cap 0) (not (liveslotv15-has-realm sl))
+            (not (fx= nav-seq (d15/navquotareg-seq (liveslotv15-nav-reg sl))))
+            (not (fx= realm-inc (liveslotv15-incarnation sl)))
+            (not (fx= realm-gen (liveslotv15-realm-gen sl))))
+      (write-out "{\"ok\":false,\"error\":\"ERR_STALE_REALM\",\"dom_changed\":false}" out-buf out-cap)
+      (browser-js-realm-exec-v15 src-ptr src-len out-buf out-cap))))
+
+(def browser-js-realm-timer-v18 ((nav-seq i64) (realm-inc i64) (realm-gen i64)
+                                 (now-ms i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((sl (live-slot)))
+    (if (or (fx< out-cap 0) (not (liveslotv15-has-realm sl))
+            (not (fx= nav-seq (d15/navquotareg-seq (liveslotv15-nav-reg sl))))
+            (not (fx= realm-inc (liveslotv15-incarnation sl)))
+            (not (fx= realm-gen (liveslotv15-realm-gen sl))))
+      (write-out "{\"ok\":false,\"error\":\"ERR_STALE_REALM\",\"fired\":0,\"dom_changed\":false}" out-buf out-cap)
+      (browser-js-realm-timer-v15 now-ms out-buf out-cap))))
+
+(def browser-js-raf-v18-json ((nav-seq i64) (realm-inc i64) (realm-gen i64)
+                              (ts-ms i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((sl (live-slot)))
+    (if (or (fx< out-cap 0) (not (liveslotv15-has-realm sl))
+            (not (fx= nav-seq (d15/navquotareg-seq (liveslotv15-nav-reg sl))))
+            (not (fx= realm-inc (liveslotv15-incarnation sl)))
+            (not (fx= realm-gen (liveslotv15-realm-gen sl))))
+      (write-out "{\"ok\":false,\"error\":\"ERR_STALE_REALM\",\"fired\":0,\"dom_changed\":false}" out-buf out-cap)
+      (browser-js-raf-v16-json ts-ms out-buf out-cap))))
+
 (export-c "browser_js_put_image_snap_v17" browser-js-put-image-snap-v17
   ((nav-seq i64) (inc i64) (node-uid i64) (img-req-id i64) (w i64) (h i64) (tainted i64)
    (rgba-ptr c-ptr) (rgba-len i64)) -> i64)
@@ -1362,3 +1393,12 @@
 (export-c "browser_js_v18_dom_api_json" browser-js-v18-dom-api-json
   ((op-ptr c-ptr) (op-len i64) (arg1-ptr c-ptr) (arg1-len i64) (arg2-ptr c-ptr) (arg2-len i64)
    (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_js_realm_exec_v18" browser-js-realm-exec-v18
+  ((nav-seq i64) (realm-inc i64) (realm-gen i64) (src-ptr c-ptr) (src-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_js_realm_timer_v18" browser-js-realm-timer-v18
+  ((nav-seq i64) (realm-inc i64) (realm-gen i64) (now-ms i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_js_raf_v18_json" browser-js-raf-v18-json
+  ((nav-seq i64) (realm-inc i64) (realm-gen i64) (ts-ms i64) (out-buf c-ptr) (out-cap i64)) -> i64)

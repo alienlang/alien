@@ -2289,6 +2289,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     "src/xa_air_opt_loop_slp.aln",
     "src/xa_air_opt_loop_bw.aln",
     "src/xa_air_opt_kb.aln",
+    "src/xa_air_opt_airl_c.aln",
     "src/xa_air_opt_airl_b.aln",
     "src/xa_air_opt_pwf.aln",
     "src/xa_air_opt_selftest.aln",
@@ -3692,6 +3693,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{180}
     ),
     xrt_cmd_job(
+      "wasm32-codegen-opt",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "wasm32-simd-2x128",
       "",
       xrt_aln_script(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nullptr),
@@ -3743,6 +3752,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       "a64-scalar-codegen",
       "",
       xrt_aln_script(repo, "tests/multi_target/a64_scalar_codegen_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{300}
+    ),
+    xrt_cmd_job(
+      "a64-branch-mulovf-pairing",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nullptr),
       env,
       wd,
       int64_t{300}
@@ -3839,6 +3856,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       "alien-s-freestanding-e2e",
       "",
       xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
+      "lib-cold-attach-syscall",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", nullptr),
       env,
       wd,
       int64_t{180}
@@ -4797,6 +4822,22 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "cache-conc-elf-parity",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "ccelf",
+        xrt_aln_script(
+          repo,
+          "tests/multi_target/cache_concurrency_elf_parity_test.aln",
+          nullptr
+        ),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "p9-a64-lib-simd-ffi",
       "",
       std::vector<AlVal>{
@@ -4912,6 +4953,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         need_cd,
         "o1mvleaf",
         xrt_aln_script(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "ra-coalesce-loop-spills",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "racoal",
+        xrt_aln_script(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", nullptr),
         env_s,
       }
     )

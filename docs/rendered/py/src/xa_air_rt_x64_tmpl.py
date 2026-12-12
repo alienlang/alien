@@ -320,10 +320,11 @@ def xa_air_m4b_tmpl_align_p(ir):
     else:
         return xa_air_m4b_tmpl_align_p(tail(ir))
 
-# Pad a runtime chunk's stream with NOPs up to the next 16-byte boundary.
+# Pad a runtime chunk's stream with NOPs up to the next 32-byte boundary (prevents 32B fetch/op-cache splits in
+# aligned SIMD/AVX2 runtime loops such as `rt_w1x_eq_bytes_avx_val` and preserves 16-byte alignment invariants).
 def xa_air_m4b_tmpl_align(sst):
     pos = head(sst)
-    pad = xa_align16_pad(pos)
+    pad = xa_align32_pad(pos)
     if al_num_eq(pad, 0):
         return sst
     else:

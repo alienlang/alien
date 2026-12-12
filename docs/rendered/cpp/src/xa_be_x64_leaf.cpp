@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 221 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1971,8 +1971,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
-[[nodiscard]] AlVal xa_be_x64_leaf_tramp_try(auto d, auto flbl, auto idx, auto td) {
+/// Build the verified register-only leaf body clone of export d (target label flbl) from idx for td, or nil.
+[[nodiscard]] AlVal xa_be_x64_leaf_clone_try(auto d, auto flbl, auto idx, auto td) {
   const auto params = xa_ffi_exp_params(d);
   const auto ret_ty = al_str(xa_ffi_exp_ret(d));
   const auto c_sym = xa_ffi_exp_c_sym(d);
@@ -1990,46 +1990,49 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       );
     }
   );
-  const auto clone = [&]() -> AlVal {
-    if (!al_truthy(name_ok)) {
-      return nullptr;
-    } else if (al_truthy(has_f64) || al_truthy(win64_p)) {
-      const auto lfn = [&]() -> AlVal {
-        if (al_truthy(has_f64)) {
-          return xa_be_leaf_unbox_air(al_head(hit), params, ret_ty);
-        } else if (al_truthy(xa_be_x64_leaf_air_ok_p(al_head(hit), params, ret_ty))) {
-          return al_head(hit);
-        } else {
-          return nullptr;
-        }
-      }();
-      if (al_is_null(lfn)) {
-        return nullptr;
+  if (!al_truthy(name_ok)) {
+    return nullptr;
+  } else if (al_truthy(has_f64) || al_truthy(win64_p)) {
+    const auto lfn = [&]() -> AlVal {
+      if (al_truthy(has_f64)) {
+        return xa_be_leaf_unbox_air(al_head(hit), params, ret_ty);
+      } else if (al_truthy(xa_be_x64_leaf_air_ok_p(al_head(hit), params, ret_ty))) {
+        return al_head(hit);
       } else {
-        return xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, ret_ty, win64_p, td);
+        return nullptr;
       }
-    } else if (al_truthy(xa_be_x64_leaf_air_ok_p(al_head(hit), params, ret_ty))) {
-      return xa_be_x64_leaf_clone_ir_opts(
-        al_tail(hit),
-        flbl,
-        al_cat(".Lleaf_", c_sym),
-        al_cat(".Llf_", al_cat(c_sym, "_")),
-        xa_be_x64_leaf_fix_regs(params, int64_t{0}, nullptr),
-        ret_ty,
-        nullptr
-      );
-    } else {
+    }();
+    if (al_is_null(lfn)) {
       return nullptr;
+    } else {
+      return xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, ret_ty, win64_p, td);
     }
-  }();
+  } else if (al_truthy(xa_be_x64_leaf_air_ok_p(al_head(hit), params, ret_ty))) {
+    return xa_be_x64_leaf_clone_ir_opts(
+      al_tail(hit),
+      flbl,
+      al_cat(".Lleaf_", c_sym),
+      al_cat(".Llf_", al_cat(c_sym, "_")),
+      xa_be_x64_leaf_fix_regs(params, int64_t{0}, nullptr),
+      ret_ty,
+      nullptr
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
+[[nodiscard]] AlVal xa_be_x64_leaf_tramp_try(auto d, auto flbl, auto idx, auto td) {
+  const auto clone = xa_be_x64_leaf_clone_try(d, flbl, idx, td);
   if (al_is_null(clone)) {
     return nullptr;
   } else {
     return xa_be_x64_leaf_emit_tramp_td(
-      c_sym,
+      xa_ffi_exp_c_sym(d),
       flbl,
-      params,
-      ret_ty,
+      xa_ffi_exp_params(d),
+      al_str(xa_ffi_exp_ret(d)),
       xa_ffi_exp_on_error(d),
       clone,
       td

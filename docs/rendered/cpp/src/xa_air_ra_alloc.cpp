@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 254 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -376,6 +376,11 @@ template <typename T> inline bool al_is_int(const T& x) {
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
   else if constexpr (requires { x.is_int(); }) return x.is_int();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -1620,17 +1625,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when pure copy `iv` may take its source's register (occupancy `occ`): it is live across no call, safepoint or
-/// clobber (so no save plan or scrub ever sees two co-located copies) and conflicts only with members of its copy class.
+/// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
+/// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 [[nodiscard]] AlVal xa_air_ra_lx_copy_fits_p(auto occ, auto iv, auto rs, auto s) {
   const auto r = xa_air_ra_iv_croot(iv);
   return al_and(
     (!al_is_null(r)),
     [&]() -> AlVal {
       return al_and(
-        (!al_truthy(xa_air_ra_iv_crosses_any_p(iv))),
+        al_is_null(al_at_c<4>(iv)),
         [&]() -> AlVal {
-          return xa_air_ra_lx_fits_class_p(occ, rs, s, r);
+          return al_and(
+            (!(al_eq(xa_air_ra_iv_xp(iv), al_sym("csp")))),
+            [&]() -> AlVal {
+              return xa_air_ra_lx_fits_class_p(occ, rs, s, r);
+            }
+          );
         }
       );
     }
@@ -1763,9 +1773,41 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Pack spill homes by closed intervals, never reusing a slot at a touching boundary. Keep traced and raw homes separate.
-/// Doing this after all evictions gives every spill the same reuse opportunities, regardless of discovery order.
-[[nodiscard]] AlVal xa_air_ra_pack_spill_slots(auto ivs, auto allow_gc_p, auto locs, auto ga, auto gf, auto gn, auto ra, auto rf, auto rn, auto sizes) {
+/// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
+/// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
+// local
+[[nodiscard]] AlVal xa_air_ra_spill_cc_key(auto iv, auto allow_gc_p) {
+  const auto rk = xa_air_ra_rep_kind(al_at_c<1>(iv));
+  if (al_eq(rk, al_sym("simd")) || (al_len(iv) < int64_t{6})) {
+    return nullptr;
+  } else if (al_truthy(al_at_c<4>(iv)) || al_eq(xa_air_ra_iv_xp(iv), al_sym("csp"))) {
+    return nullptr;
+  } else {
+    return al_cons(xa_air_ra_iv_class(iv), ((al_truthy(allow_gc_p) && al_eq(rk, al_sym("val"))) ? al_sym("gc") : al_sym("raw")));
+  }
+}
+
+/// Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
+// local
+[[nodiscard]] AlVal xa_air_ra_spill_cc_ends(auto ivs, auto allow_gc_p, auto acc) {
+  if (al_is_null(ivs)) {
+    return acc;
+  } else {
+    const auto iv = al_head(ivs);
+    const auto k = xa_air_ra_spill_cc_key(iv, allow_gc_p);
+    const auto e = al_at_c<3>(iv);
+    const auto cur = al_if(al_is_null(k), [&]() { return nullptr; }, [&]() { return al_get(acc, k); });
+    return xa_air_ra_spill_cc_ends(
+      al_tail(ivs),
+      allow_gc_p,
+      al_if(((!al_is_null(k)) && (al_is_null(cur) || (e > cur))), [&]() { return al_put(acc, k, e); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
+/// across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
+[[nodiscard]] AlVal xa_air_ra_pack_spill_slots(auto ivs, auto allow_gc_p, auto locs, auto ga, auto gf, auto gn, auto ra, auto rf, auto rn, auto sizes, auto cends, auto cslots) {
   if (al_is_null(ivs)) {
     return std::vector<AlVal>{locs, gn, rn, sizes};
   } else {
@@ -1773,36 +1815,62 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto vid = al_at_c<0>(iv);
     const auto rk = xa_air_ra_rep_kind(al_at_c<1>(iv));
     const auto s = al_at_c<2>(iv);
-    const auto e = al_at_c<3>(iv);
-    if (al_truthy(allow_gc_p) && al_eq(rk, al_sym("val"))) {
-      const auto a = xa_air_ra_alloc_slot(ga, gf, gn, s, e);
+    const auto ck = xa_air_ra_spill_cc_key(iv, allow_gc_p);
+    const auto hit = al_if(al_is_null(ck), [&]() { return nullptr; }, [&]() { return al_get(cslots, ck); });
+    if (!al_is_null(hit)) {
       return xa_air_ra_pack_spill_slots(
         al_tail(ivs),
         allow_gc_p,
-        al_put(locs, vid, al_list(al_sym("gc-slot"), al_head(a))),
-        al_nth(int64_t{1}, a),
-        al_nth(int64_t{2}, a),
-        al_nth(int64_t{3}, a),
-        ra,
-        rf,
-        rn,
-        sizes
-      );
-    } else {
-      const auto a = xa_air_ra_alloc_slot(ra, rf, rn, s, e);
-      const auto slot = al_head(a);
-      return xa_air_ra_pack_spill_slots(
-        al_tail(ivs),
-        allow_gc_p,
-        al_put(locs, vid, al_list(al_sym("raw-slot"), slot)),
+        al_put(locs, vid, hit),
         ga,
         gf,
         gn,
-        al_nth(int64_t{1}, a),
-        al_nth(int64_t{2}, a),
-        al_nth(int64_t{3}, a),
-        al_if(al_eq(rk, al_sym("simd")), [&]() { return al_put(sizes, slot, int64_t{16}); }, [&]() { return sizes; })
+        ra,
+        rf,
+        rn,
+        sizes,
+        cends,
+        cslots
       );
+    } else {
+      const auto e0 = al_at_c<3>(iv);
+      const auto e = al_if(((!al_is_null(ck)) && al_has(cends, ck)), [&]() { return al_get(cends, ck); }, [&]() { return e0; });
+      if (al_truthy(allow_gc_p) && al_eq(rk, al_sym("val"))) {
+        const auto a = xa_air_ra_alloc_slot(ga, gf, gn, s, e);
+        const auto loc = al_list(al_sym("gc-slot"), al_head(a));
+        return xa_air_ra_pack_spill_slots(
+          al_tail(ivs),
+          allow_gc_p,
+          al_put(locs, vid, loc),
+          al_nth(int64_t{1}, a),
+          al_nth(int64_t{2}, a),
+          al_nth(int64_t{3}, a),
+          ra,
+          rf,
+          rn,
+          sizes,
+          cends,
+          al_if(al_is_null(ck), [&]() { return cslots; }, [&]() { return al_put(cslots, ck, loc); })
+        );
+      } else {
+        const auto a = xa_air_ra_alloc_slot(ra, rf, rn, s, e);
+        const auto slot = al_head(a);
+        const auto loc = al_list(al_sym("raw-slot"), slot);
+        return xa_air_ra_pack_spill_slots(
+          al_tail(ivs),
+          allow_gc_p,
+          al_put(locs, vid, loc),
+          ga,
+          gf,
+          gn,
+          al_nth(int64_t{1}, a),
+          al_nth(int64_t{2}, a),
+          al_nth(int64_t{3}, a),
+          al_if(al_eq(rk, al_sym("simd")), [&]() { return al_put(sizes, slot, int64_t{16}); }, [&]() { return sizes; }),
+          cends,
+          al_if(al_is_null(ck), [&]() { return cslots; }, [&]() { return al_put(cslots, ck, loc); })
+        );
+      }
     }
   }
 }
@@ -1814,8 +1882,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_is_null(spills)) {
     return std::vector<AlVal>{locs, int64_t{0}, int64_t{0}, AlMap{}};
   } else {
+    const auto sorted = xa_air_ra_sort(spills, al_sym("iv-start"));
+    const auto cends = xa_air_ra_spill_cc_ends(sorted, allow_gc_p, AlMap{});
     return xa_air_ra_pack_spill_slots(
-      xa_air_ra_sort(spills, al_sym("iv-start")),
+      sorted,
       allow_gc_p,
       locs,
       nullptr,
@@ -1824,6 +1894,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       nullptr,
       nullptr,
       int64_t{0},
+      AlMap{},
+      cends,
       AlMap{}
     );
   }
@@ -2195,53 +2267,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Smoothed spill density `w * 1024 / (16 + max(0, e - s))` of a spill cost `w` (operand weights 1 in a cold block,
-/// else 10^(min(depth, 4) + 1), xa-air-ra-w-blk-bw) over the positions [s, e]: the cost per register-time unit.
-[[nodiscard]] int64_t xa_air_ra_density(int64_t w, int64_t s, int64_t e) {
-  if (w <= int64_t{0}) {
-    return int64_t{0};
-  } else {
-    return al_fx_div(al_fx_mul(w, int64_t{1024}), al_if((e > s), [&]() { return al_fx_add(int64_t{16}, al_fx_sub(e, s)); }, [&]() { return int64_t{16}; }));
-  }
-}
-
-/// Spill density of interval `iv` (spill cost `w`) over its whole span.
-[[nodiscard]] int64_t xa_air_ra_iv_density(auto iv, int64_t w) {
-  return xa_air_ra_density(w, al_at_c<2>(iv), al_at_c<3>(iv));
-}
-
-/// Density of the sole conflict `ent` (for ranking) when spilling it is worthwhile for the interval being allocated
-/// (start `s`, end `e`, density `iv-d`, spill cost `iv-w`), or -1 when `ent` is nil, 'many or too valuable. The occupant's
-/// whole spill cost counts against the register time it frees from `s` on (its past is no gain): that density must be
-/// no higher (strictly lower when it ends first). Its cost may exceed the interval's at most twice over: eviction pays
-/// off only while other values fill the freed time, and the cap stops a short temporary from spilling a value used all
-/// over a dispatch or a loop.
-[[nodiscard]] AlVal xa_air_ra_evict_one_w(auto ent, auto s, auto e, auto iv_d, auto iv_w, auto weight_m) {
-  if (!al_is_pair(ent)) {
-    return int64_t{-1};
-  } else {
-    const auto other = al_tail(al_tail(ent));
-    const auto w = xa_air_ra_iv_weight(al_at_c<0>(other), weight_m);
-    const auto ow = xa_air_ra_density(w, al_narrow<int64_t>(s), al_head(ent));
-    if ((((al_head(ent) > e) && (ow <= iv_d)) || (al_fx_mul(ow, int64_t{2}) < iv_d)) &&
-      (w <= al_fx_mul(iv_w, int64_t{2}))) {
-      return ow;
-    } else {
-      return int64_t{-1};
-    }
-  }
-}
-
-/// Spill-density eviction heuristic: among unclobbered candidate registers where the interval conflicts with exactly one
-/// occupant worth evicting (xa-air-ra-evict-one-w), the lowest occupant density (farthest end on ties); -1 when none
-/// qualifies.
-[[nodiscard]] AlVal xa_air_ra_lx_find_evict(auto cands, auto active, auto rs, auto s, auto cm, auto e, auto iv_d, auto iv_w, auto weight_m, auto best, auto best_w, auto best_end) {
+/// Spill-density eviction heuristic: among unclobbered candidate registers whose conflicting occupants are worth
+/// evicting, picks the lowest occupant density (farthest end on ties), or -1 when none qualifies. Uses a zero-alloc
+/// fast path for lone conflicts (xa-air-ra-evict-one-w) and falls back to multi-occupant eviction (xa-air-ra-evict-many)
+/// when lifetime holes stack multiple cheap occupants in one register.
+[[nodiscard]] AlVal xa_air_ra_lx_find_evict(auto cands, auto active, auto rs, auto s, auto cm, auto hot_end, auto iv_len, auto iv_d, auto iv_w, auto weight_m, auto best, auto best_w, auto best_end) {
   if (al_is_null(cands)) {
     return best;
   } else {
     const auto i = al_head(cands);
     const auto ent = al_if(((cm & al_shl(int64_t{1}, i)) == int64_t{0}), [&]() { return xa_air_ra_lx_conflict(al_vec_ref(active, i), rs, s, nullptr); }, [&]() { return nullptr; });
-    const auto ow = xa_air_ra_evict_one_w(ent, s, e, iv_d, iv_w, weight_m);
+    const auto ow = al_if(al_is_pair(ent), [&]() { return xa_air_ra_evict_one_w(ent, s, hot_end, iv_len, iv_d, iv_w, weight_m); }, [&]() { return int64_t{-1}; });
     if ((ow >= int64_t{0}) &&
       ((best < int64_t{0}) || (ow < best_w) || ((ow == best_w) && (al_head(ent) > best_end)))) {
       return xa_air_ra_lx_find_evict(
@@ -2250,7 +2286,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         rs,
         s,
         cm,
-        e,
+        hot_end,
+        iv_len,
         iv_d,
         iv_w,
         weight_m,
@@ -2259,13 +2296,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_head(ent)
       );
     } else {
-      return xa_air_ra_lx_find_evict(
-        al_tail(cands),
+      return xa_air_ra_lx_find_evict_rest(
+        ent,
+        i,
+        cands,
         active,
         rs,
         s,
         cm,
-        e,
+        hot_end,
+        iv_len,
         iv_d,
         iv_w,
         weight_m,
@@ -2404,7 +2444,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     xa_air_ra_tgt_caller_mask(target),
     al_if((al_is_null(soft_m) || (al_len(soft_m) == int64_t{0})), [&]() { return nullptr; }, [&]() { return xa_air_ra_lx_soft_vec(int64_t{0}, al_len(names), names, soft_m, nullptr); }),
     rp,
-    xa_air_ra_lx_raw_copied(ivs, AlMap{}),
+    al_if(al_truthy(allow_raw_root_p), [&]() { return AlMap{}; }, [&]() { return xa_air_ra_lx_raw_copied(ivs, AlMap{}); }),
   };
 }
 
@@ -2879,7 +2919,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Evicts conflicting occupant of `ev` (or spills `iv`), then resumes `ls-loop-u`.
+/// Evicts all conflicting occupants of `ev` (or spills `iv`), then resumes `ls-loop-u`.
 // local
 [[nodiscard]] AlVal xa_air_ra_lx_evict_u(auto iv, auto rs, int64_t ev, auto rest_ivs, auto cx, auto loc_map, auto active, auto spills, auto wst, int64_t used, auto pm) {
   if (ev < int64_t{0}) {
@@ -2887,9 +2927,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto s = al_at_c<2>(iv);
     const auto occ = al_vec_ref(active, ev);
-    const auto ent = xa_air_ra_lx_conflict(occ, rs, s, nullptr);
+    const auto confs = xa_air_ra_lx_conflicts(occ, rs, s, nullptr);
     const auto nm = al_vec_ref(al_at_c<4>(cx), ev);
-    if (al_is_null(ent)) {
+    if (al_is_null(confs)) {
       return xa_air_ra_lx_assign_u(
         iv,
         rs,
@@ -2904,10 +2944,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         used,
         pm
       );
-    } else if (al_eq(ent, al_sym("many"))) {
-      return xa_air_ra_ls_loop_u(rest_ivs, cx, loc_map, active, al_cons(iv, spills), wst, used, pm);
     } else {
-      const auto other = al_tail(al_tail(ent));
+      const auto dr = xa_air_ra_lx_evict_drop(confs, loc_map, occ, spills);
       return xa_air_ra_lx_assign_u(
         iv,
         rs,
@@ -2915,9 +2953,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nm,
         rest_ivs,
         cx,
-        al_del(loc_map, al_at_c<0>(other)),
-        al_vec_set(active, ev, xa_air_ra_occ_drop(occ, ent, nullptr)),
-        al_cons(other, spills),
+        al_at_c<0>(dr),
+        al_vec_set(active, ev, al_at_c<1>(dr)),
+        al_at_c<2>(dr),
         wst,
         used,
         pm
@@ -2926,7 +2964,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Unboxed linear-scan step: honors fixed hints, ties, edge-copy partners, free regs, relocation, and eviction.
+/// Unboxed linear-scan step: honors fixed hints (with zero-save relocation), ties, edge-copy partners, free regs, relocation, and eviction.
 // local
 [[nodiscard]] AlVal xa_air_ra_lx_step_live_u(auto iv, int64_t s, auto cands, auto cmask, auto rest_ivs, auto cx, auto loc_map, auto active, auto spills, auto wst, int64_t used, auto pm) {
   const auto rs = xa_air_ra_iv_ranges(iv);
@@ -2966,30 +3004,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       pm
     );
   } else {
-    const auto alt = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, al_at_c<11>(cx), al_at_c<0>(iv));
-    const auto rl = al_if((alt >= int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_ra_lx_reloc_find(iv, rs, s, cm, cands, cx, active, pm, used); });
-    if (alt >= int64_t{0}) {
-      return xa_air_ra_lx_assign_u(
-        iv,
-        rs,
-        alt,
-        al_vec_ref(names, alt),
-        rest_ivs,
-        cx,
-        loc_map,
-        active,
-        spills,
-        wst,
-        used,
-        pm
-      );
-    } else if (!al_is_null(rl)) {
+    const auto frl = xa_air_ra_lx_reloc_fixed(fi, rs, s, cx, active, pm, used);
+    if (!al_is_null(frl)) {
       return xa_air_ra_lx_move_u(
         iv,
         rs,
-        al_nth(int64_t{0}, rl),
-        al_nth(int64_t{1}, rl),
-        al_nth(int64_t{2}, rl),
+        al_nth(int64_t{0}, frl),
+        al_nth(int64_t{1}, frl),
+        al_nth(int64_t{2}, frl),
         rest_ivs,
         cx,
         loc_map,
@@ -3000,71 +3022,104 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         pm
       );
     } else {
-      const auto wm = [&]() -> AlVal {
-        if (al_is_vec(wst)) {
-          return xa_air_ra_compute_weights(
-            al_at_c<1>(wst),
-            al_at_c<2>(wst),
-            al_if((al_len(wst) > int64_t{3}), [&]() { return al_at_c<3>(wst); }, [&]() { return nullptr; })
-          );
-        } else {
-          return wst;
-        }
-      }();
-      const auto e = al_at_c<3>(iv);
-      const auto iv_w = xa_air_ra_iv_weight(al_at_c<0>(iv), wm);
-      const auto iv_d = xa_air_ra_iv_density(iv, iv_w);
-      const auto fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, nullptr);
-      const auto ev = [&]() -> AlVal {
-        if (xa_air_ra_evict_one_w(fconf, s, e, iv_d, iv_w, wm) >= int64_t{0}) {
-          return fi;
-        } else {
-          return xa_air_ra_lx_find_evict(
-            cands,
-            active,
-            rs,
-            s,
-            cm,
-            e,
-            iv_d,
-            iv_w,
-            wm,
-            int64_t{-1},
-            int64_t{0},
-            int64_t{-1}
-          );
-        }
-      }();
-      return xa_air_ra_lx_evict_u(iv, rs, ev, rest_ivs, cx, loc_map, active, spills, wm, used, pm);
+      const auto alt = xa_air_ra_lx_pick_free_cs_u(cands, active, rs, s, cm, cx, used, al_at_c<0>(iv));
+      const auto rl = al_if((alt >= int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_ra_lx_reloc_find(iv, rs, s, cm, cands, cx, active, pm, used); });
+      if (alt >= int64_t{0}) {
+        return xa_air_ra_lx_assign_u(
+          iv,
+          rs,
+          alt,
+          al_vec_ref(names, alt),
+          rest_ivs,
+          cx,
+          loc_map,
+          active,
+          spills,
+          wst,
+          used,
+          pm
+        );
+      } else if (!al_is_null(rl)) {
+        return xa_air_ra_lx_move_u(
+          iv,
+          rs,
+          al_nth(int64_t{0}, rl),
+          al_nth(int64_t{1}, rl),
+          al_nth(int64_t{2}, rl),
+          rest_ivs,
+          cx,
+          loc_map,
+          active,
+          spills,
+          wst,
+          used,
+          pm
+        );
+      } else {
+        const auto wm = [&]() -> AlVal {
+          if (al_is_vec(wst)) {
+            return xa_air_ra_compute_weights(
+              al_at_c<1>(wst),
+              al_at_c<2>(wst),
+              al_if((al_len(wst) > int64_t{3}), [&]() { return al_at_c<3>(wst); }, [&]() { return nullptr; })
+            );
+          } else {
+            return wst;
+          }
+        }();
+        const auto iv_w = xa_air_ra_iv_weight(al_at_c<0>(iv), wm);
+        const auto he = al_if((al_len(cx) > int64_t{18}), [&]() { return al_at_c<18>(cx); }, [&]() { return int64_t{-1}; });
+        const auto iv_len = xa_air_ra_ranges_len_hot(rs, s, he);
+        const auto iv_d = xa_air_ra_density_len(iv_w, iv_len);
+        const auto fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, nullptr);
+        const auto fok = [&]() -> AlVal {
+          if (al_is_pair(fconf)) {
+            return (xa_air_ra_evict_one_w(fconf, s, he, iv_len, iv_d, iv_w, wm) >= int64_t{0});
+          } else if (al_eq(fconf, al_sym("many"))) {
+            return (!(al_is_null(xa_air_ra_evict_many(al_vec_ref(active, fi), rs, s, he, iv_d, iv_w, wm))));
+          } else {
+            return nullptr;
+          }
+        }();
+        const auto ev = [&]() -> AlVal {
+          if (al_truthy(fok)) {
+            return fi;
+          } else {
+            return xa_air_ra_lx_find_evict(
+              cands,
+              active,
+              rs,
+              s,
+              cm,
+              he,
+              iv_len,
+              iv_d,
+              iv_w,
+              wm,
+              int64_t{-1},
+              int64_t{0},
+              int64_t{-1}
+            );
+          }
+        }();
+        return xa_air_ra_lx_evict_u(iv, rs, ev, rest_ivs, cx, loc_map, active, spills, wm, used, pm);
+      }
     }
   }
 }
 
-/// Unboxed hint tiers: primary tied register, secondary tie, then partner/entry/free/evict.
+/// Unboxed hint tiers: priority partner, primary vs commutative tie (preferring a matching partner), then fallback.
 // local
 [[nodiscard]] AlVal xa_air_ra_lx_step_hints_u(auto iv, int64_t s, auto rs, auto cm, auto cands, auto cmask, auto rest_ivs, auto cx, auto loc_map, auto active, auto spills, auto wst, int64_t used, auto pm) {
   const auto names = al_at_c<4>(cx);
   const auto idx_m = al_at_c<5>(cx);
-  const auto tied = al_at_c<7>(iv);
-  const auto tloc = al_if(al_is_null(tied), [&]() { return nullptr; }, [&]() { return al_get(loc_map, tied); });
   const auto pf = xa_air_ra_lx_partner_pre(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx);
-  const auto ti = al_if(((pf < int64_t{0}) && al_is_str(tloc)), [&]() { return xa_air_ra_lx_cand_idx(tloc, idx_m, cmask); }, [&]() { return int64_t{-1}; });
-  if ((ti >= int64_t{0}) &&
-    ((cm & al_shl(int64_t{1}, ti)) == int64_t{0}) &&
-    al_truthy([&]() -> AlVal {
-      const auto tocc = al_vec_ref(active, ti);
-      return al_or(
-        xa_air_ra_lx_fits_p(tocc, rs, s),
-        [&]() -> AlVal {
-          return xa_air_ra_lx_copy_fits_p(tocc, iv, rs, s);
-        }
-      );
-    }())) {
+  if (pf >= int64_t{0}) {
     return xa_air_ra_lx_assign_u(
       iv,
       rs,
-      ti,
-      al_vec_ref(names, ti),
+      pf,
+      al_vec_ref(names, pf),
       rest_ivs,
       cx,
       loc_map,
@@ -3075,12 +3130,92 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       pm
     );
   } else {
-    const auto t2 = al_if((pf >= int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_ra_iv_tied2(iv); });
+    const auto tied = al_at_c<7>(iv);
+    const auto tloc = al_if(al_is_null(tied), [&]() { return nullptr; }, [&]() { return al_get(loc_map, tied); });
+    const auto ti = al_if(al_is_str(tloc), [&]() { return xa_air_ra_lx_cand_idx(tloc, idx_m, cmask); }, [&]() { return int64_t{-1}; });
+    const auto ti_ok = al_and(
+      (ti >= int64_t{0}),
+      [&]() -> AlVal {
+        return al_and(
+          ((cm & al_shl(int64_t{1}, ti)) == int64_t{0}),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              const auto tocc = al_vec_ref(active, ti);
+              return al_or(
+                xa_air_ra_lx_fits_p(tocc, rs, s),
+                [&]() -> AlVal {
+                  return xa_air_ra_lx_copy_fits_p(tocc, iv, rs, s);
+                }
+              );
+            }();
+          }
+        );
+      }
+    );
+    const auto t2 = xa_air_ra_iv_tied2(iv);
     const auto t2loc = al_if(al_is_null(t2), [&]() { return nullptr; }, [&]() { return al_get(loc_map, t2); });
     const auto t2i = al_if(al_is_str(t2loc), [&]() { return xa_air_ra_lx_cand_idx(t2loc, idx_m, cmask); }, [&]() { return int64_t{-1}; });
-    if ((t2i >= int64_t{0}) &&
-      ((cm & al_shl(int64_t{1}, t2i)) == int64_t{0}) &&
-      al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, t2i), rs, s))) {
+    const auto t2_ok = al_and(
+      (t2i >= int64_t{0}),
+      [&]() -> AlVal {
+        return al_and(
+          (!(t2i == ti)),
+          [&]() -> AlVal {
+            return al_and(
+              ((cm & al_shl(int64_t{1}, t2i)) == int64_t{0}),
+              [&]() -> AlVal {
+                return [&]() -> AlVal {
+                  const auto t2occ = al_vec_ref(active, t2i);
+                  return al_or(
+                    xa_air_ra_lx_fits_p(t2occ, rs, s),
+                    [&]() -> AlVal {
+                      return xa_air_ra_lx_copy_fits_p(t2occ, iv, rs, s);
+                    }
+                  );
+                }();
+              }
+            );
+          }
+        );
+      }
+    );
+    if (al_truthy(ti_ok) && al_truthy(t2_ok)) {
+      const auto has_link = ((!al_is_null(xa_air_ra_iv_ein(iv))) ||
+        (!al_is_null(xa_air_ra_iv_eout(iv))) ||
+        ((al_len(cx) > int64_t{16}) && (!(al_is_null(al_get(al_at_c<16>(cx), al_at_c<0>(iv)))))));
+      const auto pp0 = al_if(al_truthy(has_link), [&]() { return xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx); }, [&]() { return int64_t{-1}; });
+      const auto pp = al_if(((!al_truthy(has_link)) || (pp0 >= int64_t{0})), [&]() { return pp0; }, [&]() { return xa_air_ra_lx_chain_partner(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx); });
+      const auto pick = al_if((pp == t2i), [&]() { return t2i; }, [&]() { return ti; });
+      return xa_air_ra_lx_assign_u(
+        iv,
+        rs,
+        pick,
+        al_vec_ref(names, pick),
+        rest_ivs,
+        cx,
+        loc_map,
+        active,
+        spills,
+        wst,
+        used,
+        pm
+      );
+    } else if (al_truthy(ti_ok)) {
+      return xa_air_ra_lx_assign_u(
+        iv,
+        rs,
+        ti,
+        al_vec_ref(names, ti),
+        rest_ivs,
+        cx,
+        loc_map,
+        active,
+        spills,
+        wst,
+        used,
+        pm
+      );
+    } else if (al_truthy(t2_ok)) {
       return xa_air_ra_lx_assign_u(
         iv,
         rs,
@@ -3204,14 +3339,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           }
         }();
         const auto iv_w = xa_air_ra_iv_weight(al_at_c<0>(iv), wm);
+        const auto he = al_if((al_len(cx) > int64_t{18}), [&]() { return al_at_c<18>(cx); }, [&]() { return int64_t{-1}; });
+        const auto iv_len = xa_air_ra_ranges_len_hot(rs, s, he);
         const auto ev = xa_air_ra_lx_find_evict(
           cands,
           active,
           rs,
           s,
           cm,
-          al_at_c<3>(iv),
-          xa_air_ra_iv_density(iv, iv_w),
+          he,
+          iv_len,
+          xa_air_ra_density_len(iv_w, iv_len),
           iv_w,
           wm,
           int64_t{-1},
@@ -3268,11 +3406,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         pm
       );
     } else if (al_truthy(hot)) {
+      const auto rfree = xa_air_ra_lx_free_pass(
+        al_at_c<0>(al_at_c<6>(cx)),
+        active,
+        xa_air_ra_iv_ranges(iv),
+        s,
+        xa_air_ra_lx_clob_mask(iv, cx),
+        nullptr,
+        int64_t{-1}
+      );
+      const auto hmask = al_if((rfree >= int64_t{0}), [&]() { return al_at_c<0>(pmask); }, [&]() { return al_at_c<1>(pmask); });
       return xa_air_ra_lx_step_live_u(
         iv,
         s,
         cands,
-        al_at_c<0>(pmask),
+        hmask,
         rest,
         cx,
         loc_map,
@@ -3316,13 +3464,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
-/// earlier-spilled intervals whose blocking occupant was later evicted.
+/// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, ordering equal-start
+/// partnered block params first and refilling any earlier-spilled intervals whose blocking occupant was later evicted.
 // local
 [[nodiscard]] AlVal xa_air_ra_ls_run(auto sorted_ivs, auto cx, auto target, auto wst) {
   const auto n = al_len(xa_air_ra_tgt_reg_names(target));
+  const auto ord_ivs = xa_air_ra_prio_same_start(sorted_ivs, nullptr);
   const auto st = xa_air_ra_ls_loop_u(
-    sorted_ivs,
+    ord_ivs,
     cx,
     AlMap{},
     xa_air_list_to_vec(xa_air_ra_lx_nils(n, nullptr)),
@@ -3331,7 +3480,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     int64_t{0},
     al_i64_vec_make(n, int64_t{-1})
   );
-  return xa_air_ra_lx_refill_spills(sorted_ivs, cx, st);
+  return xa_air_ra_lx_refill_spills(ord_ivs, cx, st);
 }
 
 /// Drives the linear-scan allocator across all intervals sorted by start position.
@@ -5488,6 +5637,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           target,
           order,
           al_at_c<3>(mfn),
+          xa_air_ra_ivinfo_blk_spans(ivinfo),
           al_len(al_at_c<2>(mfn)),
           sorted_ivs
         ),
@@ -5598,7 +5748,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
       ),
       [&]() -> AlVal {
-        return xa_air_ra_remat_f64_p(op, dsts, args, tname);
+        return al_or(
+          xa_air_ra_remat_f64_p(op, dsts, args, tname),
+          [&]() -> AlVal {
+            return xa_air_ra_remat_i64_p(op, dsts, args, tname);
+          }
+        );
       }
     );
     const auto dn = al_if(al_truthy(cand), [&]() { return al_nth(int64_t{0}, al_head(dsts)); }, [&]() { return nullptr; });
@@ -5948,7 +6103,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       AlMap{},
       AlMap{}
     );
-    const auto split = [&]() -> AlVal {
+    const auto split0 = [&]() -> AlVal {
       if (al_len(al_nth(int64_t{0}, sc)) == int64_t{0}) {
         return AlMap{};
       } else {
@@ -5963,8 +6118,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }();
-    if ((al_len(split) == int64_t{0}) ||
-      (al_len(vregs) > al_fx_mul(xa_air_ra_remat_vregs_per_slot(), al_len(split)))) {
+    const auto split = al_if((al_len(split0) == int64_t{0}), [&]() { return split0; }, [&]() { return xa_air_ra_remat_filter_i64(blocks, nb, al_nth(int64_t{0}, sc), split0); });
+    const auto ns = al_len(split);
+    const auto nv = al_len(vregs);
+    const auto cap_ok = al_and(
+      (ns > int64_t{0}),
+      [&]() -> AlVal {
+        return al_or(
+          (nv <= al_fx_mul(xa_air_ra_remat_vregs_per_slot(), ns)),
+          [&]() -> AlVal {
+            return al_and(
+              (nv <= int64_t{520}),
+              [&]() -> AlVal {
+                return al_and(
+                  (nv <= al_fx_mul(int64_t{256}, ns)),
+                  [&]() -> AlVal {
+                    return [&]() -> AlVal {
+                      const auto bi0 = xa_air_fn_blkidx(air_fn);
+                      const auto bmap = al_if((al_is_map(bi0) && (al_len(bi0) == nb)), [&]() { return bi0; }, [&]() { return xa_air_ra_bridge_blk_map_loop(blocks, int64_t{0}, nb, AlMap{}); });
+                      return xa_air_opt_licm_has_retreat_p(blocks, int64_t{0}, nb, bmap);
+                    }();
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    if (!al_truthy(cap_ok)) {
       return nullptr;
     } else {
       return xa_air_opt_rebuild_fn(
@@ -5991,13 +6173,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return int64_t{48};
 }
 
-/// True when some `val` or `f64` vreg was given a stack slot (the only kinds a rematerializable constant can be).
+/// True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
 [[nodiscard]] AlVal xa_air_ra_remat_any_val_slot_p(auto vregs, int64_t i, int64_t n, auto loc_map) {
   if (i >= n) {
     return nullptr;
-  } else if ((al_equal(al_at_c<2>(al_vec_ref(vregs, i)), "val") ||
-      al_equal(al_at_c<2>(al_vec_ref(vregs, i)), "f64")) &&
-    al_truthy(xa_air_ra_any_slot_p(al_get(loc_map, al_at_c<0>(al_vec_ref(vregs, i)))))) {
+  } else if (al_truthy([&]() -> AlVal {
+    const auto rep = al_at_c<2>(al_vec_ref(vregs, i));
+    return al_and(
+      (al_equal(rep, "val") || al_equal(rep, "f64") || al_equal(rep, "i64")),
+      [&]() -> AlVal {
+        return xa_air_ra_any_slot_p(al_get(loc_map, al_at_c<0>(al_vec_ref(vregs, i))));
+      }
+    );
+  }())) {
     return true;
   } else {
     return xa_air_ra_remat_any_val_slot_p(vregs, al_fx_add(i, int64_t{1}), n, loc_map);

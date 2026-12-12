@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 195 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -12,6 +12,7 @@ def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -46,6 +47,7 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
@@ -908,7 +910,7 @@ def xa_fs_audit_lmod(lmod, isa, leaf_set, allow_priv_p, allow_fp_simd):
 # local
 def xa_fs_x64_op_base_p(op):
     __xar_case_k = op
-    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 238) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247) or al_equal(__xar_case_k, 248):
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 238) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247) or al_equal(__xar_case_k, 248):
         return True
     else:
         return None
@@ -1591,31 +1593,782 @@ def xa_fs_audit_mir(irs, leaves, isa, call_m, allow_priv, allow_fp, ext_trap_p):
     else:
         return xa_fs_audit_a64_mir(irs, leaves, call_m, allow_priv, allow_fp, ext_trap_p)
 
-# Strip ONLY backend alignment directives from an x86-64 leaf IR list (`(50)` align8, `(51)` align16, `(191)` align32).
+# Strip backend alignment directives from an x86-64 leaf IR list, keeping only the FIRST internal `(51)` (`align16`,
+# downgrading `(191)` to `(51)`) after the leaf entry label when `keep-a16` is true (`-O2` with `--leaf-align >= 16`).
 # local
-def xa_fs_x64_strip_align(xs, acc):
+def xa_fs_x64_strip_align(xs, keep_a16, acc):
     if (xs is None):
         return reverse(acc)
     else:
         ins = head(xs)
         op = head(ins)
-        if (al_num_eq(op, 50) or al_num_eq(op, 51) or al_num_eq(op, 191)):
-            return xa_fs_x64_strip_align(tail(xs), acc)
+        if al_num_eq(op, 50):
+            return xa_fs_x64_strip_align(tail(xs), keep_a16, acc)
+        elif (al_num_eq(op, 51) or al_num_eq(op, 191)):
+            if (al_truthy(keep_a16) and pairp(acc)):
+                return xa_fs_x64_strip_align(tail(xs), None, cons([51], acc))
+            else:
+                return xa_fs_x64_strip_align(tail(xs), keep_a16, acc)
         else:
-            return xa_fs_x64_strip_align(tail(xs), cons(ins, acc))
+            return xa_fs_x64_strip_align(tail(xs), keep_a16, cons(ins, acc))
 
-# Peephole, preserve call-traps under `ext-trap-p`, strip internal alignments, and relax each x86-64 leaf
-# independently using ONLY its own labels (never sibling labels or `"rt_prim_oob"`).
+# Return the first x86-64 MIR instruction in `xs` that is not a flag-non-reading label/move/load/lea/pop/shift, or `nil`.
 # local
-def xa_fs_x64_prep_leaves(irs, cmod, o2_p, ext_trap_p, acc):
+def xa_fs_x64_next_real(xs):
+    if (xs is None):
+        return None
+    else:
+        op = head(head(xs))
+        if (al_num_eq(op, 0) or
+            al_num_eq(op, 1) or
+            al_num_eq(op, 2) or
+            al_num_eq(op, 4) or
+            al_num_eq(op, 14) or
+            al_num_eq(op, 19) or
+            al_num_eq(op, 34) or
+            al_num_eq(op, 35) or
+            al_num_eq(op, 36) or
+            al_num_eq(op, 57) or
+            al_num_eq(op, 58) or
+            al_num_eq(op, 67) or
+            al_num_eq(op, 141) or
+            al_num_eq(op, 148)):
+            return xa_fs_x64_next_real(tail(xs))
+        else:
+            return head(xs)
+
+# True when x86-64 MIR instruction `ins` unconditionally overwrites arithmetic flags or returns (`21`).
+# Shifts are excluded because a 0-count shift leaves EFLAGS unchanged.
+# local
+def xa_fs_x64_flags_dead_p(ins):
+    if (ins is None):
+        return None
+    else:
+        op = head(ins)
+        return (
+            al_bool(al_num_eq(op, 10)) or
+            (
+                al_bool(al_num_eq(op, 11)) or
+                (
+                    al_bool(al_num_eq(op, 12)) or
+                    (
+                        al_bool(al_num_eq(op, 13)) or
+                        (
+                            al_bool(al_num_eq(op, 21)) or
+                            (
+                                al_bool(al_num_eq(op, 22)) or
+                                (
+                                    al_bool(al_num_eq(op, 23)) or
+                                    (
+                                        al_bool(al_num_eq(op, 24)) or
+                                        (
+                                            al_bool(al_num_eq(op, 26)) or
+                                            (
+                                                al_bool(al_num_eq(op, 27)) or
+                                                (al_bool(al_num_eq(op, 28)) or (al_bool(al_num_eq(op, 31)) or al_bool(al_num_eq(op, 77))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+# Strength-reduce `(77 d s 10) (23 d r)` -> two 1-cycle `lea-sib`s, fold `(14 t r disp) (187 d1 b1 t) (187 t b2 t)` ->
+# direct displaced SIB loads (when folded disp fits signed imm32), fold `(35 r 3) (34 r 3)` -> `(31 r -8)`,
+# `(34 r 1) (12 r 1)` -> `(148 r r r 0 -1)`, shrink `(31 r 255)` -> `(141 r)`, and `(33 r -1)` -> `(62 r)` when flags dead.
+# local
+def xa_fs_x64_peep_mul10(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (pairp(tail(xs)) and
+        pairp(tail(tail(xs))) and
+        al_truthy((
+            lambda i0, i1, i2:
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    lambda dp:
+                                                                        (
+                                                                            xa_air_opt_kb_imm32_p((xa_idx_disp(i2) + dp))
+                                                                            if al_truthy(xa_air_opt_kb_imm32_p((xa_idx_disp(i1) + dp)))
+                                                                            else None
+                                                                        )
+                                                                )(nth(3, i0))
+                                                                if (not al_num_eq(nth(2, i0), 4))
+                                                                else None
+                                                            )
+                                                            if (not al_num_eq(nth(2, i0), nth(1, i0)))
+                                                            else None
+                                                        )
+                                                        if (not al_num_eq(nth(1, i1), nth(2, i0)))
+                                                        else None
+                                                    )
+                                                    if (not al_num_eq(nth(1, i1), nth(1, i0)))
+                                                    else None
+                                                )
+                                                if (not al_num_eq(nth(2, i2), nth(1, i0)))
+                                                else None
+                                            )
+                                            if (not al_num_eq(nth(2, i1), nth(1, i0)))
+                                            else None
+                                        )
+                                        if al_num_eq(nth(1, i2), nth(1, i0))
+                                        else None
+                                    )
+                                    if al_num_eq(nth(3, i2), nth(1, i0))
+                                    else None
+                                )
+                                if al_num_eq(nth(3, i1), nth(1, i0))
+                                else None
+                            )
+                            if al_num_eq(head(i2), 187)
+                            else None
+                        )
+                        if al_num_eq(head(i1), 187)
+                        else None
+                    )
+                    if al_num_eq(head(i0), 14)
+                    else None
+                )
+        )(head(xs), nth(1, xs), nth(2, xs)))):
+        i0 = head(xs)
+        i1 = nth(1, xs)
+        i2 = nth(2, xs)
+        treg = nth(1, i0)
+        r = nth(2, i0)
+        dp = nth(3, i0)
+        d1 = (xa_idx_disp(i1) + dp)
+        d2 = (xa_idx_disp(i2) + dp)
+        return xa_fs_x64_peep_mul10(tail(tail(tail(xs))), cons([187, treg, nth(2, i2), r, d2], cons([187, nth(1, i1), nth(2, i1), r, d1], acc)))
+    elif (pairp(tail(xs)) and
+        al_truthy((
+            lambda i0, i1:
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail(xs))))
+                                            if (not al_num_eq(nth(2, i1), nth(1, i0)))
+                                            else None
+                                        )
+                                        if (not al_num_eq(nth(2, i0), 4))
+                                        else None
+                                    )
+                                    if (not al_num_eq(nth(1, i0), 4))
+                                    else None
+                                )
+                                if al_num_eq(nth(1, i1), nth(1, i0))
+                                else None
+                            )
+                            if al_num_eq(head(i1), 23)
+                            else None
+                        )
+                        if al_num_eq(nth(3, i0), 10)
+                        else None
+                    )
+                    if al_num_eq(head(i0), 77)
+                    else None
+                )
+        )(head(xs), nth(1, xs)))):
+        i0 = head(xs)
+        i1 = nth(1, xs)
+        d = nth(1, i0)
+        s = nth(2, i0)
+        r = nth(2, i1)
+        return xa_fs_x64_peep_mul10(tail(tail(xs)), cons([148, d, r, d, 1, 0], cons([148, d, s, s, 2, 0], acc)))
+    elif (pairp(tail(xs)) and
+        al_truthy((
+            lambda i0, i1:
+                (
+                    (
+                        (
+                            (
+                                (
+                                    xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail(xs))))
+                                    if al_num_eq(nth(2, i1), 3)
+                                    else None
+                                )
+                                if al_num_eq(nth(2, i0), 3)
+                                else None
+                            )
+                            if al_num_eq(nth(1, i0), nth(1, i1))
+                            else None
+                        )
+                        if al_num_eq(head(i1), 34)
+                        else None
+                    )
+                    if al_num_eq(head(i0), 35)
+                    else None
+                )
+        )(head(xs), nth(1, xs)))):
+        return xa_fs_x64_peep_mul10(tail(tail(xs)), cons([31, nth(1, head(xs)), -8], acc))
+    elif (pairp(tail(xs)) and
+        al_truthy((
+            lambda i0, i1:
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail(xs))))
+                                        if (not al_num_eq(nth(1, i0), 4))
+                                        else None
+                                    )
+                                    if al_num_eq(nth(2, i1), 1)
+                                    else None
+                                )
+                                if al_num_eq(nth(2, i0), 1)
+                                else None
+                            )
+                            if al_num_eq(nth(1, i0), nth(1, i1))
+                            else None
+                        )
+                        if al_num_eq(head(i1), 12)
+                        else None
+                    )
+                    if al_num_eq(head(i0), 34)
+                    else None
+                )
+        )(head(xs), nth(1, xs)))):
+        r = nth(1, head(xs))
+        return xa_fs_x64_peep_mul10(tail(tail(xs)), cons([148, r, r, r, 0, -1], acc))
+    elif (((al_num_eq(head(head(xs)), 28) and al_num_eq(nth(1, head(xs)), nth(2, head(xs)))) or
+            (al_num_eq(head(head(xs)), 10) and al_num_eq(nth(2, head(xs)), 0))) and
+        (xa_list_len(xs) >= 8) and
+        al_truthy((
+            lambda r:
+                (
+                    lambda i1:
+                        (
+                            lambda i2:
+                                (
+                                    lambda i3:
+                                        (
+                                            lambda i4:
+                                                (
+                                                    lambda i5:
+                                                        (
+                                                            lambda i6:
+                                                                (
+                                                                    lambda tail7:
+                                                                        (
+                                                                            lambda i7:
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        (
+                                                                                                                            (
+                                                                                                                                (
+                                                                                                                                    (
+                                                                                                                                        (
+                                                                                                                                            (
+                                                                                                                                                (
+                                                                                                                                                    xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail7)))
+                                                                                                                                                    if (al_equal(nth(1, i7), "e") or
+                                                                                                                                                        al_equal(nth(1, i7), "ne") or
+                                                                                                                                                        al_equal(nth(1, i7), "z") or
+                                                                                                                                                        al_equal(nth(1, i7), "nz"))
+                                                                                                                                                    else None
+                                                                                                                                                )
+                                                                                                                                                if al_num_eq(head(i7), 76)
+                                                                                                                                                else None
+                                                                                                                                            )
+                                                                                                                                            if pairp(i7)
+                                                                                                                                            else None
+                                                                                                                                        )
+                                                                                                                                        if (not al_num_eq(nth(2, i6), r))
+                                                                                                                                        else None
+                                                                                                                                    )
+                                                                                                                                    if al_num_eq(nth(1, i6), r)
+                                                                                                                                    else None
+                                                                                                                                )
+                                                                                                                                if al_num_eq(head(i6), 1)
+                                                                                                                                else None
+                                                                                                                            )
+                                                                                                                            if ((al_num_eq(head(i5), 28) and al_num_eq(nth(1, i5), r) and al_num_eq(nth(2, i5), r)) or
+                                                                                                                                (al_num_eq(head(i5), 10) and al_num_eq(nth(1, i5), r) and al_num_eq(nth(2, i5), 0)))
+                                                                                                                            else None
+                                                                                                                        )
+                                                                                                                        if al_num_eq(nth(1, i4), nth(1, i3))
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if al_num_eq(head(i4), 61)
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if (not al_num_eq(nth(2, i3), r))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if (not al_num_eq(nth(1, i3), r))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_num_eq(head(i3), 1)
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_num_eq(nth(1, i2), r)
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_num_eq(head(i2), 141)
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_num_eq(nth(2, i1), r)
+                                                                                            else None
+                                                                                        )
+                                                                                        if (al_equal(nth(1, i1), "ne") or al_equal(nth(1, i1), "nz"))
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_num_eq(head(i1), 140)
+                                                                                    else None
+                                                                                )
+                                                                        )(head(tail7))
+                                                                )(tail(tail(tail(tail(tail(tail(tail(xs))))))))
+                                                        )(nth(6, xs))
+                                                )(nth(5, xs))
+                                        )(nth(4, xs))
+                                )(nth(3, xs))
+                        )(nth(2, xs))
+                )(nth(1, xs))
+        )(nth(1, head(xs))))):
+        return xa_fs_x64_peep_mul10(tail(tail(tail(xs))), acc)
+    elif (al_num_eq(head(head(xs)), 31) and
+        al_num_eq(nth(2, head(xs)), 255) and
+        al_truthy(xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(xs))))):
+        return xa_fs_x64_peep_mul10(tail(xs), cons([141, nth(1, head(xs))], acc))
+    elif (al_num_eq(head(head(xs)), 33) and
+        al_num_eq(nth(2, head(xs)), -1) and
+        al_truthy(xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(xs))))):
+        return xa_fs_x64_peep_mul10(tail(xs), cons([62, nth(1, head(xs))], acc))
+    else:
+        return xa_fs_x64_peep_mul10(tail(xs), cons(head(xs), acc))
+
+# True when instruction list `xs` begins with a cold inline OOB trap stub `[(18 5)(1 5 4)|(12 4 8)] (9 "rt_prim_oob") (75)`.
+# Returns the tail after `(75)`, or `'no` when `xs` is not a pure trap stub.
+# local
+def xa_fs_x64_oob_stub_tail(xs):
+    if (pairp(xs) and
+        pairp(tail(xs)) and
+        al_equal(head(xs), [9, "rt_prim_oob"]) and
+        al_equal(nth(1, xs), [75])):
+        return tail(tail(xs))
+    elif (pairp(xs) and
+        pairp(tail(xs)) and
+        pairp(tail(tail(xs))) and
+        al_equal(head(xs), [12, 4, 8]) and
+        al_equal(nth(1, xs), [9, "rt_prim_oob"]) and
+        al_equal(nth(2, xs), [75])):
+        return tail(tail(tail(xs)))
+    elif (pairp(xs) and
+        pairp(tail(xs)) and
+        pairp(tail(tail(xs))) and
+        pairp(tail(tail(tail(xs)))) and
+        al_equal(head(xs), [18, 5]) and
+        al_equal(nth(1, xs), [1, 5, 4]) and
+        al_equal(nth(2, xs), [9, "rt_prim_oob"]) and
+        al_equal(nth(3, xs), [75])):
+        return tail(tail(tail(tail(xs))))
+    else:
+        return sym("no")
+
+# Collect local label -> `'oob` for every cold OOB trap stub block (only valid when inline trap mode is active).
+# local
+def xa_fs_x64_find_oob_lbls(xs, prev_term, m):
+    if (xs is None):
+        return m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_truthy(prev_term) and
+            al_num_eq(op, 0) and
+            numberp(nth(1, ins)) and
+            (not al_eq(xa_fs_x64_oob_stub_tail(r1), sym("no")))):
+            return xa_fs_x64_find_oob_lbls(xa_fs_x64_oob_stub_tail(r1), True, map_put(m, nth(1, ins), True))
+        else:
+            return xa_fs_x64_find_oob_lbls(r1, (
+                al_bool(al_num_eq(op, 7)) or
+                (al_bool(al_num_eq(op, 8)) or (al_bool(al_num_eq(op, 21)) or al_bool(al_num_eq(op, 75))))
+            ), m)
+
+# Retarget branches to OOB stub labels in `oob-m` directly to `"rt_prim_oob"` (using rel32 opcodes 5/7) and drop stubs.
+# local
+def xa_fs_x64_fold_inline_oob(xs, oob_m, prev_term, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_truthy(prev_term) and al_num_eq(op, 0) and numberp(nth(1, ins)) and (nth(1, ins) in oob_m)):
+            return xa_fs_x64_fold_inline_oob(xa_fs_x64_oob_stub_tail(r1), oob_m, True, acc)
+        elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and (nth(2, ins) in oob_m)):
+            return xa_fs_x64_fold_inline_oob(r1, oob_m, None, cons([5, nth(1, ins), "rt_prim_oob"], acc))
+        elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in oob_m)):
+            return xa_fs_x64_fold_inline_oob(r1, oob_m, True, cons([7, "rt_prim_oob"], acc))
+        else:
+            return xa_fs_x64_fold_inline_oob(r1, oob_m, (
+                al_bool(al_num_eq(op, 7)) or
+                (al_bool(al_num_eq(op, 8)) or (al_bool(al_num_eq(op, 21)) or al_bool(al_num_eq(op, 75))))
+            ), cons(ins, acc))
+
+# Extract a 1..10-instruction return stub ending in `(21)` (`ret`) as `(stub-list . tail)`, or `nil` if not a short stub.
+# local
+def xa_fs_x64_ret_stub(xs, k, acc):
+    if ((xs is None) or (k > 10)):
+        return None
+    elif al_equal(head(xs), [21]):
+        return cons(reverse(cons([21], acc)), tail(xs))
+    elif al_truthy((
+        lambda op:
+            (
+                al_bool(al_num_eq(op, 0)) or
+                (
+                    al_bool(al_num_eq(op, 5)) or
+                    (
+                        al_bool(al_num_eq(op, 6)) or
+                        (
+                            al_bool(al_num_eq(op, 7)) or
+                            (al_bool(al_num_eq(op, 8)) or (al_bool(al_num_eq(op, 9)) or al_bool(al_num_eq(op, 75))))
+                        )
+                    )
+                )
+            )
+    )(head(head(xs)))):
+        return None
+    else:
+        return xa_fs_x64_ret_stub(tail(xs), al_wrap((k + 1)), cons(head(xs), acc))
+
+# Collect duplicate short return-stub labels into `dup-m` (`dup-lbl -> first-lbl`) for tail-merging.
+# Fallthrough stubs may serve as canonical targets (`seen-m`); only unreachable-predecessor duplicates are dropped.
+# local
+def xa_fs_x64_find_dup_rets(xs, prev_term, seen_m, dup_m):
+    if (xs is None):
+        return dup_m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_num_eq(op, 0) and numberp(nth(1, ins))):
+            st = xa_fs_x64_ret_stub(r1, 0, None)
+            if (st is None):
+                return xa_fs_x64_find_dup_rets(r1, None, seen_m, dup_m)
+            else:
+                key = format_sexp(head(st))
+                lbl = nth(1, ins)
+                if (al_truthy(prev_term) and (key in seen_m)):
+                    return xa_fs_x64_find_dup_rets(tail(st), True, seen_m, map_put(dup_m, lbl, seen_m.get(key)))
+                elif (not (key in seen_m)):
+                    return xa_fs_x64_find_dup_rets(tail(st), True, map_put(seen_m, key, lbl), dup_m)
+                else:
+                    return xa_fs_x64_find_dup_rets(tail(st), True, seen_m, dup_m)
+        else:
+            return xa_fs_x64_find_dup_rets(r1, (
+                al_bool(al_num_eq(op, 7)) or
+                (al_bool(al_num_eq(op, 8)) or (al_bool(al_num_eq(op, 21)) or al_bool(al_num_eq(op, 75))))
+            ), seen_m, dup_m)
+
+# Rewrite jumps/jccs targeting duplicate return stubs in `dup-m` to their canonical label and drop the duplicate stubs.
+# local
+def xa_fs_x64_merge_dup_rets(xs, dup_m, prev_term, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_truthy(prev_term) and al_num_eq(op, 0) and numberp(nth(1, ins)) and (nth(1, ins) in dup_m)):
+            st = xa_fs_x64_ret_stub(r1, 0, None)
+            return xa_fs_x64_merge_dup_rets((r1 if (st is None) else tail(st)), dup_m, True, acc)
+        elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and (nth(2, ins) in dup_m)):
+            return xa_fs_x64_merge_dup_rets(r1, dup_m, None, cons([5, nth(1, ins), dup_m.get(nth(2, ins))], acc))
+        elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in dup_m)):
+            tgt = dup_m.get(nth(1, ins))
+            if (pairp(r1) and al_num_eq(head(head(r1)), 0) and al_equal(nth(1, head(r1)), tgt)):
+                return xa_fs_x64_merge_dup_rets(r1, dup_m, None, acc)
+            else:
+                return xa_fs_x64_merge_dup_rets(r1, dup_m, True, cons([7, tgt], acc))
+        else:
+            return xa_fs_x64_merge_dup_rets(r1, dup_m, (
+                al_bool(al_num_eq(op, 7)) or
+                (al_bool(al_num_eq(op, 8)) or (al_bool(al_num_eq(op, 21)) or al_bool(al_num_eq(op, 75))))
+            ), cons(ins, acc))
+
+# Find the maximum integer local label in `xs` (so synthetic labels for fallthrough return-stub merging never collide).
+# local
+def xa_fs_x64_max_lbl(xs, mx):
+    if (xs is None):
+        return mx
+    else:
+        ins = head(xs)
+        return xa_fs_x64_max_lbl(tail(xs), (
+            nth(1, ins)
+            if (al_num_eq(head(ins), 0) and numberp(nth(1, ins)) and (nth(1, ins) > mx))
+            else mx
+        ))
+
+# Find the maximum integer local label across all x86-64 leaf IR lists in `irs`.
+# local
+def xa_fs_x64_max_lbl_all(irs, mx):
+    if (irs is None):
+        return mx
+    else:
+        return xa_fs_x64_max_lbl_all(tail(irs), xa_fs_x64_max_lbl(head(irs), mx))
+
+# Insert synthetic labels before unlabeled 1..3-instruction fallthrough return stubs after conditional branches
+# so duplicate labeled return stubs can tail-merge into them; returns `(cons rewritten-ir next-lbl)`.
+# local
+def xa_fs_x64_label_fallthrough_rets(xs, next_lbl, acc):
+    if (xs is None):
+        return cons(reverse(acc), next_lbl)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
+            pairp(r1) and
+            (not al_num_eq(head(head(r1)), 0)) and
+            (not (xa_fs_x64_ret_stub(r1, 0, None) is None))):
+            return xa_fs_x64_label_fallthrough_rets(r1, al_wrap((next_lbl + 1)), cons([0, next_lbl], cons(ins, acc)))
+        else:
+            return xa_fs_x64_label_fallthrough_rets(r1, next_lbl, cons(ins, acc))
+
+# True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline.
+# local
+def xa_fs_x64_tramp_op_p(op):
+    return (
+        al_bool(al_num_eq(op, 1)) or
+        (
+            al_bool(al_num_eq(op, 4)) or
+            (
+                al_bool(al_num_eq(op, 11)) or
+                (
+                    al_bool(al_num_eq(op, 12)) or
+                    (
+                        al_bool(al_num_eq(op, 14)) or
+                        (
+                            al_bool(al_num_eq(op, 23)) or
+                            (
+                                al_bool(al_num_eq(op, 24)) or
+                                (
+                                    al_bool(al_num_eq(op, 25)) or
+                                    (
+                                        al_bool(al_num_eq(op, 26)) or
+                                        (
+                                            al_bool(al_num_eq(op, 27)) or
+                                            (
+                                                al_bool(al_num_eq(op, 31)) or
+                                                (al_bool(al_num_eq(op, 32)) or (al_bool(al_num_eq(op, 33)) or al_bool(al_num_eq(op, 163))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string).
+# local
+def xa_fs_x64_loc_lbl_p(l, entry):
+    return (
+        numberp(l) or
+        (
+            stringp(l) and
+            (al_bool((not al_equal(l, entry))) and al_bool((not al_equal(l, "rt_prim_oob"))))
+        )
+    )
+
+# Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`.
+# local
+def xa_fs_x64_tramp_body(xs, lbl, entry, n, acc):
+    if ((xs is None) or (n > 2)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if ((n > 0) and
+            (al_num_eq(op, 7) or al_num_eq(op, 8)) and
+            al_truthy(xa_fs_x64_loc_lbl_p(nth(1, ins), entry)) and
+            (not al_equal(nth(1, ins), lbl))):
+            return cons(reverse(acc), nth(1, ins))
+        elif al_truthy(xa_fs_x64_tramp_op_p(op)):
+            return xa_fs_x64_tramp_body(tail(xs), lbl, entry, al_wrap((n + 1)), cons(ins, acc))
+        else:
+            return None
+
+# Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines.
+# local
+def xa_fs_x64_find_tramps(xs, entry, tm):
+    if (xs is None):
+        return tm
+    else:
+        ins = head(xs)
+        r1 = tail(xs)
+        if (al_num_eq(head(ins), 0) and al_truthy(xa_fs_x64_loc_lbl_p(nth(1, ins), entry))):
+            tb = xa_fs_x64_tramp_body(r1, nth(1, ins), entry, 0, None)
+            return xa_fs_x64_find_tramps(r1, entry, (tm if (tb is None) else map_put(tm, nth(1, ins), tb)))
+        else:
+            return xa_fs_x64_find_tramps(r1, entry, tm)
+
+# Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump.
+# local
+def xa_fs_x64_thread_jmps(xs, tm, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in tm)):
+            tb = tm.get(nth(1, ins))
+            ops = head(tb)
+            tgt = tail(tb)
+            return xa_fs_x64_thread_jmps(r1, tm, cons([7, tgt], xa_rev_prepend(ops, acc)))
+        else:
+            return xa_fs_x64_thread_jmps(r1, tm, cons(ins, acc))
+
+# Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`.
+# local
+def xa_fs_x64_find_latches(xs, entry, lm):
+    if (xs is None):
+        return lm
+    else:
+        ins = head(xs)
+        r1 = tail(xs)
+        if (al_num_eq(head(ins), 0) and
+            al_truthy(xa_fs_x64_loc_lbl_p(nth(1, ins), entry)) and
+            pairp(r1) and
+            pairp(tail(r1)) and
+            pairp(tail(tail(r1)))):
+            cins = head(r1)
+            cop = head(cins)
+            jins = head(tail(r1))
+            jop = head(jins)
+            eins = head(tail(tail(r1)))
+            if ((al_num_eq(cop, 10) or al_num_eq(cop, 22) or al_num_eq(cop, 28)) and
+                (al_num_eq(jop, 5) or al_num_eq(jop, 6)) and
+                al_truthy(xa_be_x64_invertible_cc_p(nth(1, jins))) and
+                al_truthy(xa_fs_x64_loc_lbl_p(nth(2, jins), entry)) and
+                al_num_eq(head(eins), 0) and
+                al_truthy(xa_fs_x64_loc_lbl_p(nth(1, eins), entry))):
+                return xa_fs_x64_find_latches(r1, entry, map_put(lm, nth(1, ins), [cins, nth(1, jins), nth(2, jins), nth(1, eins)]))
+            else:
+                return xa_fs_x64_find_latches(r1, entry, lm)
+        else:
+            return xa_fs_x64_find_latches(r1, entry, lm)
+
+# Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`.
+# local
+def xa_fs_x64_next_lbl(xs, entry):
+    if (xs is None):
+        return None
+    else:
+        op = head(head(xs))
+        if (al_num_eq(op, 50) or al_num_eq(op, 51) or al_num_eq(op, 191)):
+            return xa_fs_x64_next_lbl(tail(xs), entry)
+        elif (al_num_eq(op, 0) and al_truthy(xa_fs_x64_loc_lbl_p(nth(1, head(xs)), entry))):
+            return nth(1, head(xs))
+        else:
+            return None
+
+# Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough.
+# local
+def xa_fs_x64_invert_prehead(xs, entry, lm, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in lm)):
+            lat = lm.get(nth(1, ins))
+            nl = xa_fs_x64_next_lbl(r1, entry)
+            if ((not (nl is None)) and al_equal(nl, nth(2, lat))):
+                return xa_fs_x64_invert_prehead(r1, entry, lm, cons([5, xa_be_x64_invert_cc(nth(1, lat)), nth(3, lat)], cons(nth(0, lat), acc)))
+            else:
+                return xa_fs_x64_invert_prehead(r1, entry, lm, cons(ins, acc))
+        else:
+            return xa_fs_x64_invert_prehead(r1, entry, lm, cons(ins, acc))
+
+# Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`.
+# local
+def xa_fs_x64_o2_clean(ir, ext_trap_p, next_lbl):
+    a = xa_fs_x64_peep_mul10(ir, None)
+    b = (
+        a
+        if al_truthy(ext_trap_p)
+        else (
+            lambda om:
+                (a if al_num_eq(al_len(om), 0) else xa_fs_x64_fold_inline_oob(a, om, None, None))
+        )(xa_fs_x64_find_oob_lbls(a, None, {}))
+    )
+    lr = xa_fs_x64_label_fallthrough_rets(b, next_lbl, None)
+    b1 = head(lr)
+    nl1 = tail(lr)
+    dm = xa_fs_x64_find_dup_rets(b1, None, {}, {})
+    if al_num_eq(al_len(dm), 0):
+        return cons(b, next_lbl)
+    else:
+        return cons(xa_fs_x64_merge_dup_rets(b1, dm, None, None), nl1)
+
+# Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR.
+# local
+def xa_fs_x64_o2_post_norm(ir):
+    entry = (nth(1, head(ir)) if (pairp(ir) and al_num_eq(head(head(ir)), 0)) else "")
+    tm = xa_fs_x64_find_tramps(ir, entry, {})
+    a = (ir if al_num_eq(al_len(tm), 0) else xa_fs_x64_thread_jmps(ir, tm, None))
+    lm = xa_fs_x64_find_latches(a, entry, {})
+    if al_num_eq(al_len(lm), 0):
+        return a
+    else:
+        return xa_fs_x64_invert_prehead(a, entry, lm, None)
+
+# Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
+# independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
+# local
+def xa_fs_x64_prep_leaves(irs, cmod, o2_p, ext_trap_p, leaf_align, next_lbl, acc):
     if (irs is None):
         return reverse(acc)
     else:
         ir0 = head(irs)
-        ir1 = (xa_peephole_o2(ir0) if al_truthy(o2_p) else xa_peephole_for_mod(ir0, cmod))
-        ir2 = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(ir1), None), ext_trap_p)
+        cr = (
+            xa_fs_x64_o2_clean(xa_peephole_o2(ir0), ext_trap_p, next_lbl)
+            if al_truthy(o2_p)
+            else cons(xa_peephole_for_mod(ir0, cmod), next_lbl)
+        )
+        ir1 = head(cr)
+        nl1 = tail(cr)
+        keep_a16 = (al_bool((leaf_align >= 16)) if al_truthy(o2_p) else None)
+        ir2a = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(ir1), keep_a16, None), ext_trap_p)
+        ir2 = (xa_fs_x64_o2_post_norm(ir2a) if al_truthy(o2_p) else ir2a)
         rel = xa_relax_code_chunk(ir2, 0, 0, None)
-        return xa_fs_x64_prep_leaves(tail(irs), cmod, o2_p, ext_trap_p, cons(cons(nth(0, rel), nth(2, rel)), acc))
+        return xa_fs_x64_prep_leaves(tail(irs), cmod, o2_p, ext_trap_p, leaf_align, nl1, cons(cons(nth(0, rel), nth(2, rel)), acc))
 
 # Strip all backend alignment directives (`align8`/`align16`/`align32`) from an AArch64 leaf IR list.
 # local
@@ -3168,7 +3921,7 @@ def xa_fs_compile_backend(lmod, leaves, priv_m, cfg):
         else raise_err("freestanding: generated constant/data pool is forbidden on freestanding targets")
     )
     prepped = (
-        xa_fs_x64_prep_leaves(raw_irs, cmod1, o2_p, ext_trap_p, None)
+        xa_fs_x64_prep_leaves(raw_irs, cmod1, o2_p, ext_trap_p, leaf_align, al_wrap((xa_fs_x64_max_lbl_all(raw_irs, 1000) + 1)), None)
         if al_truthy(is_x64)
         else xa_fs_a64_prep_leaves(raw_irs, None)
     )
@@ -3260,16 +4013,569 @@ def xa_fs_build_outputs(cfg, structs, leaves, lfuncs, prepped, has_oob, lay, enc
     )
     return reverse(outs_7)
 
+# Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`.
+# local
+def xa_fs_hl_op_p(op, is_x64):
+    return (
+        True
+        if al_equal(op, "l.mul")
+        else (
+            True
+            if al_equal(op, "l.mulh")
+            else (
+                True
+                if al_equal(op, "l.umulh")
+                else (
+                    True
+                    if al_equal(op, "l.add")
+                    else (
+                        True
+                        if al_equal(op, "l.sub")
+                        else (
+                            True
+                            if al_equal(op, "l.eq")
+                            else (
+                                True
+                                if al_equal(op, "l.ne")
+                                else (
+                                    True
+                                    if al_equal(op, "l.lt")
+                                    else (
+                                        True
+                                        if al_equal(op, "l.le")
+                                        else (
+                                            True
+                                            if al_equal(op, "l.gt")
+                                            else (
+                                                True
+                                                if al_equal(op, "l.ge")
+                                                else (
+                                                    True
+                                                    if al_equal(op, "l.ult")
+                                                    else (
+                                                        True
+                                                        if al_equal(op, "l.ule")
+                                                        else (
+                                                            True
+                                                            if al_equal(op, "l.ugt")
+                                                            else (
+                                                                True
+                                                                if al_equal(op, "l.uge")
+                                                                else (
+                                                                    (al_equal(op, "l.and") or (al_equal(op, "l.or") or al_equal(op, "l.xor")))
+                                                                    if al_truthy(is_x64)
+                                                                    else None
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Return `c` when operand `arg` is a non-imm32 `i64` immediate (excluding `l.add` with `0`), else `nil`.
+# local
+def xa_fs_hl_big_imm(op, arg):
+    if (al_eq(xa_air_v_op_tag(arg), sym("imm-i")) and
+        (not (al_equal(op, "l.add") and al_equal(arg, [sym("imm-i"), 0])))):
+        c = xa_air_v_op_arg1(arg)
+        if (numberp(c) and (not f64p(c)) and (not al_truthy(xa_air_opt_kb_imm32_p(c)))):
+            return c
+        else:
+            return None
+    else:
+        return None
+
+# Tally non-imm32 `i64` immediate operand occurrences in `insts[i..n)` into `(cnt-m . keys)`.
+# local
+def xa_fs_hl_count_insts(insts, i, n, is_x64, cnt_m, ks):
+    if (i >= n):
+        return cons(cnt_m, ks)
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        if (al_truthy(xa_fs_hl_op_p(op, is_x64)) and pairp(args) and pairp(tail(args))):
+            c0 = xa_fs_hl_big_imm(op, nth(0, args))
+            c1 = xa_fs_hl_big_imm(op, nth(1, args))
+            r0 = (
+                cons(cnt_m, ks)
+                if (c0 is None)
+                else (
+                    lambda p:
+                        cons(map_put(cnt_m, c0, al_wrap((p + 1))), (cons(c0, ks) if al_num_eq(p, 0) else ks))
+                )((cnt_m.get(c0) if (c0 in cnt_m) else 0))
+            )
+            cm1 = head(r0)
+            ks1 = tail(r0)
+            r1 = (
+                r0
+                if (c1 is None)
+                else (
+                    lambda p:
+                        cons(map_put(cm1, c1, al_wrap((p + 1))), (cons(c1, ks1) if al_num_eq(p, 0) else ks1))
+                )((cm1.get(c1) if (c1 in cm1) else 0))
+            )
+            return xa_fs_hl_count_insts(insts, al_wrap((i + 1)), n, is_x64, head(r1), tail(r1))
+        else:
+            return xa_fs_hl_count_insts(insts, al_wrap((i + 1)), n, is_x64, cnt_m, ks)
+
+# Tally non-imm32 `i64` immediate occurrences across all loop blocks `bids`.
+# local
+def xa_fs_hl_count_blks(bids, bm, is_x64, cnt_m, ks):
+    if (bids is None):
+        return cons(cnt_m, ks)
+    else:
+        iv = bm.get(head(bids))
+        r = xa_fs_hl_count_insts(iv, 0, al_len(iv), is_x64, cnt_m, ks)
+        return xa_fs_hl_count_blks(tail(bids), bm, is_x64, head(r), tail(r))
+
+# Scan preheader instructions `iv[i..n)` for existing non-imm32 `(= (v i64) (l.add (imm-i k) (imm-i 0)))` defs into `k -> v`.
+# local
+def xa_fs_hl_pre_defs(iv, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        ins = al_vec_ref(iv, i)
+        op = str(xa_air_inst_op(ins))
+        dsts = xa_air_inst_dsts(ins)
+        args = xa_air_inst_args(ins)
+        k = (
+            xa_air_v_op_arg1(nth(0, args))
+            if (al_equal(op, "l.add") and
+                pairp(dsts) and
+                al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") and
+                pairp(args) and
+                pairp(tail(args)) and
+                al_equal(nth(1, args), [sym("imm-i"), 0]) and
+                al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i")))
+            else None
+        )
+        m1 = (
+            map_put(m, k, nth(0, head(dsts)))
+            if ((not (k is None)) and
+                numberp(k) and
+                (not f64p(k)) and
+                (not al_truthy(xa_air_opt_kb_imm32_p(k))))
+            else m
+        )
+        return xa_fs_hl_pre_defs(iv, al_wrap((i + 1)), n, m1)
+
+# Pick the highest-frequency unchosen constant from `ks` in `cnt-m`.
+# local
+def xa_fs_hl_pick_best(ks, cnt_m, taken, best_k, best_w):
+    if (ks is None):
+        return best_k
+    else:
+        k = head(ks)
+        w = cnt_m.get(k)
+        if ((not (k in taken)) and (w > best_w)):
+            return xa_fs_hl_pick_best(tail(ks), cnt_m, taken, k, w)
+        else:
+            return xa_fs_hl_pick_best(tail(ks), cnt_m, taken, best_k, best_w)
+
+# Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
+# Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
+# local
+def xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, rem, id, km, pkm, ins_acc):
+    if (rem <= 0):
+        return [km, pkm, reverse(ins_acc), id]
+    else:
+        bk = xa_fs_hl_pick_best(ks, cnt_m, km, None, 0)
+        if (bk is None):
+            return [km, pkm, reverse(ins_acc), id]
+        elif (bk in pre_m):
+            return xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), id, map_put(km, bk, pre_m.get(bk)), pkm, ins_acc)
+        else:
+            fr = xa_air_opt_fresh_var("_fshk_", id, valtbl)
+            vn = head(fr)
+            mi = xa_air_mk_inst([[vn, "i64"]], "l.add", [[sym("imm-i"), bk], [sym("imm-i"), 0]], None, None, None)
+            return xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), tail(fr), map_put(km, bk, vn), map_put(pkm, bk, vn), cons(mi, ins_acc))
+
+# Rewrite hoisted immediate operands in `insts[i..n)` to `(var vn)` according to `km`; returns new vec or `nil`.
+# local
+def xa_fs_hl_rw_insts(insts, i, n, is_x64, km, acc, chg):
+    if (i >= n):
+        if al_truthy(chg):
+            return xa_air_list_to_vec(reverse(acc))
+        else:
+            return None
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        if (al_truthy(xa_fs_hl_op_p(op, is_x64)) and pairp(args) and pairp(tail(args))):
+            a0 = nth(0, args)
+            a1 = nth(1, args)
+            c0 = xa_fs_hl_big_imm(op, a0)
+            c1 = xa_fs_hl_big_imm(op, a1)
+            h0 = (al_bool((not (c0 is None))) and al_bool((c0 in km)))
+            h1 = (al_bool((not (c1 is None))) and al_bool((c1 in km)))
+            if (al_truthy(h0) or al_truthy(h1)):
+                na0 = ([sym("var"), km.get(c0)] if al_truthy(h0) else a0)
+                na1 = ([sym("var"), km.get(c1)] if al_truthy(h1) else a1)
+                nins = xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    xa_air_inst_op(ins),
+                    cons(na0, cons(na1, tail(tail(args)))),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+                return xa_fs_hl_rw_insts(insts, al_wrap((i + 1)), n, is_x64, km, cons(nins, acc), True)
+            else:
+                return xa_fs_hl_rw_insts(insts, al_wrap((i + 1)), n, is_x64, km, cons(ins, acc), chg)
+        else:
+            return xa_fs_hl_rw_insts(insts, al_wrap((i + 1)), n, is_x64, km, cons(ins, acc), chg)
+
+# Rewrite hoisted immediate operands across every block in `bids`.
+# local
+def xa_fs_hl_rw_blks(bids, bm, is_x64, km):
+    if (bids is None):
+        return bm
+    else:
+        b = head(bids)
+        iv = bm.get(b)
+        nv = xa_fs_hl_rw_insts(iv, 0, al_len(iv), is_x64, km, None, None)
+        return xa_fs_hl_rw_blks(tail(bids), (bm if (nv is None) else map_put(bm, b, nv)), is_x64, km)
+
+# Prepend `pins` at the start of `pv` (before existing instructions so `br` compare-branch fusion stays intact).
+# local
+def xa_fs_hl_vec_prepend(pins, pv, i, n, acc):
+    if pairp(pins):
+        return xa_fs_hl_vec_prepend(tail(pins), pv, i, n, cons(head(pins), acc))
+    elif (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_fs_hl_vec_prepend(None, pv, al_wrap((i + 1)), n, cons(al_vec_ref(pv, i), acc))
+
+# Hoist non-imm32 loop-invariant constants across all natural loops `hdrs` into their preheaders.
+# local
+def xa_fs_hl_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, is_x64, chg):
+    if (hdrs is None):
+        return [bm, entry_ins, id, chg]
+    else:
+        h = head(hdrs)
+        li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl)
+        bids = nth(1, li)
+        pre = nth(2, li)
+        if ((pre is None) or
+            (numberp(pre) and (pre in hm)) or
+            (not al_truthy(xa_air_opt_lh_loop_safe_p(bids, bm)))):
+            return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, is_x64, chg)
+        else:
+            cr = xa_fs_hl_count_blks(bids, bm, is_x64, {}, None)
+            pre_m = (
+                {}
+                if al_eq(pre, sym("entry"))
+                else (
+                    lambda e0:
+                        (
+                            lambda pm0:
+                                (
+                                    (lambda pv0: xa_fs_hl_pre_defs(pv0, 0, al_len(pv0), pm0))(bm.get(pre))
+                                    if (numberp(pre) and (not al_num_eq(pre, 0)))
+                                    else pm0
+                                )
+                        )(xa_fs_hl_pre_defs(e0, 0, al_len(e0), {}))
+                )(bm.get(0))
+            )
+            pr = xa_fs_hl_pick_n(tail(cr), head(cr), pre_m, valtbl, 4, id, {}, {}, None)
+            km = nth(0, pr)
+            pkm = nth(1, pr)
+            pins = nth(2, pr)
+            nid = nth(3, pr)
+            if al_num_eq(al_len(km), 0):
+                return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nid, is_x64, chg)
+            else:
+                bm1 = xa_fs_hl_rw_blks(bids, bm, is_x64, km)
+                if (pins is None):
+                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, entry_ins, nid, is_x64, True)
+                elif al_eq(pre, sym("entry")):
+                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nid, is_x64, True)
+                else:
+                    pv = bm1.get(pre)
+                    pv_rw = xa_fs_hl_rw_insts(pv, 0, al_len(pv), is_x64, pkm, None, None)
+                    pv2 = (pv if (pv_rw is None) else pv_rw)
+                    npv = xa_fs_hl_vec_prepend(pins, pv2, 0, al_len(pv2), None)
+                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nid, is_x64, True)
+
+# Compute nearest common dominator of block ids `a` and `b` using immediate-dominator map `idom` and RPO numbering `rn`.
+# local
+def xa_fs_hl_lca(a, b, idom, rn):
+    if al_num_eq(a, b):
+        return a
+    elif (rn.get(a) > rn.get(b)):
+        pa = idom.get(a)
+        if ((pa is None) or al_num_eq(pa, a)):
+            return 0
+        else:
+            return xa_fs_hl_lca(pa, b, idom, rn)
+    else:
+        pb = idom.get(b)
+        if ((pb is None) or al_num_eq(pb, b)):
+            return 0
+        else:
+            return xa_fs_hl_lca(a, pb, idom, rn)
+
+# Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+# local
+def xa_fs_hl_scan_const_blks(bm, b, nb, is_x64, idom, rn, lca_m, cnt_m, ks):
+    if (b >= nb):
+        return [lca_m, cnt_m, ks]
+    elif (not (b in rn)):
+        return xa_fs_hl_scan_const_blks(bm, al_wrap((b + 1)), nb, is_x64, idom, rn, lca_m, cnt_m, ks)
+    else:
+        iv = bm.get(b)
+        cm = head(xa_fs_hl_count_insts(iv, 0, al_len(iv), is_x64, {}, None))
+        pm = xa_fs_hl_pre_defs(iv, 0, al_len(iv), {})
+        r = xa_fs_hl_upd_blks(xa_append_fast(map_keys(cm), map_keys(pm)), b, idom, rn, lca_m, cnt_m, ks)
+        return xa_fs_hl_scan_const_blks(bm, al_wrap((b + 1)), nb, is_x64, idom, rn, nth(0, r), nth(1, r), nth(2, r))
+
+# Update `(lca-m cnt-m ks)` with every constant in `ck` seen in block `b`.
+# local
+def xa_fs_hl_upd_blks(ck, b, idom, rn, lca_m, cnt_m, ks):
+    if (ck is None):
+        return [lca_m, cnt_m, ks]
+    else:
+        k = head(ck)
+        if (k in lca_m):
+            return xa_fs_hl_upd_blks(tail(ck), b, idom, rn, map_put(lca_m, k, xa_fs_hl_lca(lca_m.get(k), b, idom, rn)), map_put(cnt_m, k, al_wrap((cnt_m.get(k) + 1))), ks)
+        else:
+            return xa_fs_hl_upd_blks(tail(ck), b, idom, rn, map_put(lca_m, k, b), map_put(cnt_m, k, 1), cons(k, ks))
+
+# Filter constants appearing in `>= 2` blocks whose LCA is `lca` (never promoting across calls).
+# local
+def xa_fs_hl_pick_multi(ks, lca_m, cnt_m, valtbl, id, target_m, km, pins_m):
+    if (ks is None):
+        return [km, pins_m]
+    else:
+        k = head(ks)
+        if (cnt_m.get(k) < 2):
+            return xa_fs_hl_pick_multi(tail(ks), lca_m, cnt_m, valtbl, id, target_m, km, pins_m)
+        else:
+            lca = lca_m.get(k)
+            fr = xa_air_opt_fresh_var("_fslca_", id, valtbl)
+            vn = head(fr)
+            mi = xa_air_mk_inst([[vn, "i64"]], "l.add", [[sym("imm-i"), k], [sym("imm-i"), 0]], None, None, None)
+            prev = (pins_m.get(lca) if (lca in pins_m) else None)
+            return xa_fs_hl_pick_multi(tail(ks), lca_m, cnt_m, valtbl, tail(fr), map_put(target_m, k, lca), map_put(km, k, vn), map_put(pins_m, lca, cons(mi, prev)))
+
+# Replace `(= (old i64) (l.add (imm-i k) (imm-i 0)))` for `k` in `km` by recording `old -> (var new)` in `subst`, dropping old def.
+# local
+def xa_fs_hl_drop_dups(iv, i, n, km, acc, subst):
+    if (i >= n):
+        return cons(xa_air_list_to_vec(reverse(acc)), subst)
+    else:
+        ins = al_vec_ref(iv, i)
+        op = str(xa_air_inst_op(ins))
+        dsts = xa_air_inst_dsts(ins)
+        args = xa_air_inst_args(ins)
+        k = (
+            xa_air_v_op_arg1(nth(0, args))
+            if (al_equal(op, "l.add") and
+                pairp(dsts) and
+                al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") and
+                pairp(args) and
+                pairp(tail(args)) and
+                al_equal(nth(1, args), [sym("imm-i"), 0]) and
+                al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i")))
+            else None
+        )
+        if ((not (k is None)) and (k in km)):
+            return xa_fs_hl_drop_dups(iv, al_wrap((i + 1)), n, km, acc, map_put(subst, nth(0, head(dsts)), [sym("var"), km.get(k)]))
+        else:
+            return xa_fs_hl_drop_dups(iv, al_wrap((i + 1)), n, km, cons(ins, acc), subst)
+
+# Apply LCA constant deduplication across all blocks `b..nb-1` (only for call-free functions).
+# local
+def xa_fs_hl_dedup_lca_pass1(bm, b, nb, is_x64, km, pins_m, subst):
+    if (b >= nb):
+        return cons(bm, subst)
+    else:
+        iv0 = bm.get(b)
+        dr = xa_fs_hl_drop_dups(iv0, 0, al_len(iv0), km, None, subst)
+        iv1 = head(dr)
+        rw = xa_fs_hl_rw_insts(iv1, 0, al_len(iv1), is_x64, km, None, None)
+        iv2 = (iv1 if (rw is None) else rw)
+        iv3 = (xa_fs_hl_vec_prepend(pins_m.get(b), iv2, 0, al_len(iv2), None) if (b in pins_m) else iv2)
+        return xa_fs_hl_dedup_lca_pass1(map_put(bm, b, iv3), al_wrap((b + 1)), nb, is_x64, km, pins_m, tail(dr))
+
+# Substitute dropped duplicate `l.add (imm-i k) 0` variable names across every instruction and terminator of `blocks`.
+# local
+def xa_fs_hl_subst_blks(blks, subst, acc):
+    if (blks is None):
+        return reverse(acc)
+    else:
+        blk = head(blks)
+        iv = xa_air_blk_insts(blk)
+        niv = xa_air_opt_subst_insts_if_changed(iv, 0, al_len(iv), subst)
+        ntm = (None if (xa_air_blk_term(blk) is None) else xa_air_opt_subst_term(xa_air_blk_term(blk), subst))
+        nblk = xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            niv,
+            ntm,
+            xa_air_blk_attrs(blk)
+        )
+        return xa_fs_hl_subst_blks(tail(blks), subst, cons(nblk, acc))
+
+# True when every block `b..nb-1` is free of calls/barriers (`xa-air-opt-lh-loop-safe-p`).
+# local
+def xa_fs_hl_all_safe_p(bm, b, nb):
+    if (b >= nb):
+        return True
+    elif (not al_truthy(xa_air_opt_lh_loop_safe_p([b], bm))):
+        return None
+    else:
+        return xa_fs_hl_all_safe_p(bm, al_wrap((b + 1)), nb)
+
+# Hoist non-imm32 `i64` constants out of call-free natural loops and share cross-block duplicates at their dominator LCA.
+# local
+def xa_fs_hoist_imm64_fn(fn, is_x64):
+    blocks = xa_air_fn_blocks(fn)
+    nb = (al_len(blocks) if vecp(blocks) else 0)
+    blkidx = xa_air_fn_blkidx(fn)
+    if ((nb <= 1) or
+        (blkidx is None) or
+        (not al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))) or
+        al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb)) or
+        al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks))):
+        return fn
+    else:
+        valtbl = xa_air_fn_valtbl(fn)
+        pri = xa_air_opt_blks_pri(blocks, blkidx)
+        preds_m = nth(0, pri)
+        rpo = nth(1, pri)
+        idom = nth(2, pri)
+        hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, {})
+        if al_num_eq(al_len(hm), 0):
+            return fn
+        else:
+            rn = xa_air_opt_build_rpo_num(rpo, 0, {})
+            bm0 = xa_air_opt_licm_bm_init(blocks, 0, nb, {})
+            hdrs = xa_air_opt_licm_headers(rpo, hm, None)
+            res = xa_fs_hl_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm0, None, 0, is_x64, None)
+            bm1 = nth(0, res)
+            do_lca = (xa_fs_hl_all_safe_p(bm1, 0, nb) if (nth(1, res) is None) else None)
+            sc = (
+                xa_fs_hl_scan_const_blks(bm1, 0, nb, is_x64, idom, rn, {}, {}, None)
+                if al_truthy(do_lca)
+                else None
+            )
+            pm = (
+                None
+                if (sc is None)
+                else xa_fs_hl_pick_multi(nth(2, sc), nth(0, sc), nth(1, sc), valtbl, 0, {}, {}, {})
+            )
+            has_lca = (al_bool((not (pm is None))) and al_bool((al_len(nth(0, pm)) > 0)))
+            lp = (
+                xa_fs_hl_dedup_lca_pass1(bm1, 0, nb, is_x64, nth(0, pm), nth(1, pm), {})
+                if al_truthy(has_lca)
+                else None
+            )
+            bm2 = (head(lp) if al_truthy(has_lca) else bm1)
+            subst = (tail(lp) if al_truthy(has_lca) else None)
+            chg = al_or(nth(3, res), lambda: has_lca)
+            if (not al_truthy(chg)):
+                return fn
+            else:
+                blks0 = xa_air_opt_licm_blks_from_bm(blocks, 0, nb, bm2, None)
+                blks1 = (
+                    xa_fs_hl_subst_blks(blks0, subst, None)
+                    if (al_truthy(has_lca) and (al_len(subst) > 0))
+                    else blks0
+                )
+                blks2 = (
+                    blks1
+                    if (nth(1, res) is None)
+                    else xa_air_opt_licm_entry_pre(blks1, nth(1, res), blkidx, valtbl)
+                )
+                return xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(blks2))
+
+# Attach `"loop-opt"` and `"no-loop-vec"` to each freestanding `-O2` AIR-L function so full scalar AIR-L `-O2` runs.
+# local
+def xa_fs_tag_o2_fns(fns, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        as0 = xa_air_fn_attrs(fn)
+        as1 = (as0 if al_truthy(xa_air_v_has_attr_p(as0, "loop-opt")) else cons("loop-opt", as0))
+        as2 = (as1 if al_truthy(xa_air_v_has_attr_p(as1, "no-loop-vec")) else cons("no-loop-vec", as1))
+        nfn = xa_air_mk_fn(
+            xa_air_fn_name(fn),
+            xa_air_fn_params(fn),
+            xa_air_fn_rets(fn),
+            xa_air_fn_effects(fn),
+            xa_air_fn_caps(fn),
+            xa_air_fn_blocks(fn),
+            xa_air_fn_valtbl(fn),
+            xa_air_fn_valord(fn),
+            xa_air_fn_blkidx(fn),
+            as2
+        )
+        return xa_fs_tag_o2_fns(tail(fns), cons(nfn, acc))
+
+# Apply `xa-fs-hoist-imm64-fn` to every function in a freestanding `-O2` AIR-L module.
+# local
+def xa_fs_hoist_imm64_fns(fns, is_x64, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        return xa_fs_hoist_imm64_fns(tail(fns), is_x64, cons(xa_fs_hoist_imm64_fn(head(fns), is_x64), acc))
+
+# Run freestanding AIR-L optimization (`-O2` attaches `loop-opt` + `no-loop-vec` and hoists non-imm32 loop constants).
+# local
+def xa_fs_opt_lmod(m0, o2_p, is_x64):
+    m1 = (
+        xa_air_mk_mod(
+            xa_air_mod_name(m0),
+            xa_air_mod_data(m0),
+            xa_fs_tag_o2_fns(xa_air_mod_funcs(m0), None),
+            xa_air_mod_attrs(m0)
+        )
+        if al_truthy(o2_p)
+        else m0
+    )
+    opt = xa_air_opt_l_mod(m1)
+    lmod0 = (
+        raise_err(("freestanding AIR-L opt failed: " + str(tail(opt))))
+        if al_truthy(xa_air_err_p(opt))
+        else tail(opt)
+    )
+    if al_truthy(o2_p):
+        return xa_air_mk_mod(
+            xa_air_mod_name(lmod0),
+            xa_air_mod_data(lmod0),
+            xa_fs_hoist_imm64_fns(xa_air_mod_funcs(lmod0), is_x64, None),
+            xa_air_mod_attrs(lmod0)
+        )
+    else:
+        return lmod0
+
 # Main freestanding compiler CLI entrypoint (`x86-64-none`, `aarch64-none`); returns `0` on success.
 # !caps: (!io !fs !try)
 def xa_fs_compile_cli(av):
     opts = xa_fs_parse_cli(av, {})
     cfg = xa_fs_validate_opts(opts)
     isa = cfg[1]
+    is_x64 = cfg[2]
     fpath = cfg[3]
     sym_pfx = cfg[11]
     trap_mode = cfg[13]
     trap_sym = cfg[14]
+    o2_p = cfg[15]
     allow_priv = cfg[16]
     allow_fp = cfg[17]
     qdefs = cfg[18]
@@ -3282,12 +4588,7 @@ def xa_fs_compile_cli(av):
     _sval = xa_fs_validate_leaf_syms(leaves, trap_mode, trap_sym, {})
     routines = xa_air_rt_s_expand_mod(forms)
     m0 = xa_air_rt_lower_mod("freestanding", routines, isa)
-    opt = xa_air_opt_l_mod(m0)
-    lmod = (
-        raise_err(("freestanding AIR-L opt failed: " + str(tail(opt))))
-        if al_truthy(xa_air_err_p(opt))
-        else tail(opt)
-    )
+    lmod = xa_fs_opt_lmod(m0, o2_p, is_x64)
     vr = xa_air_verify_mod_opts(lmod, True)
     _vchk = (
         True

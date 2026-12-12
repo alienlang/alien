@@ -1208,7 +1208,7 @@
 ;; Externally pinned canonical SHA-256 of bench/verify/os/flash_journal_d2_manifest.json
 ;; (derived mechanically from complete transitive import closure + docs normative body + Lean + tools).
 (def- D2-MANIFEST-PINNED-SHA256 () -> str
-  "c84833d8abc34dae66fb426d06c650f3d4fc2cea5119b9f3b8458c3b3f9e4b27")
+  "afcd5cb892a9705ae5c16f7e1902984b936d0b8ad6c98459fdef1465db9e951c")
 
 ;; Exercise all Approved v4.13 runtime guards: disjoint SiliconQualAuth vs SimFlashAuth, floor-scoped
 ;; two-phase revocation_update_fence + single nv_revocation_owner + registration inheritance + doorbell
@@ -1325,11 +1325,17 @@
          (w-ok (raw/flash-cmd-write-key-block d-er2 0 (s/repeat "V" pu)))
          (d-ok (car w-ok))
          (w-reuse (raw/flash-cmd-write-key-block d-ok 0 (s/repeat "W" pu)))
-         ;; 5. Failed flash-quiesce (flush-fail) latches device-scoped QuiesceFence blocking flash-open-ro until power-cut reset
+         ;; 5. Failed flash-quiesce (flush-fail and clean flush-not-issued) latches device-scoped QuiesceFence + EjExec halt
+         ;;    blocking flash-cmd-write, flash-open-ro AND flash-dev-attach reattach until verified power-cut reset
          (q-fail (raw/flash-quiesce (flt d0 (mkf "flush-fail" 0 -1))))
          (q-reopen (raw/flash-open-ro (car q-fail)))
          (q-reset (res/ok-val (raw/flash-dev-power-cut (car q-fail))))
-         (q-after (raw/flash-open-ro q-reset)))
+         (q-after (raw/flash-open-ro q-reset))
+         (q-clean (raw/flash-quiesce (flt d0 (mkf "flush-not-issued" 0 -1))))
+         (q-cwrite (raw/flash-cmd-write (car q-clean) (fx* 4 eb) (s/repeat "Q" pu)))
+         (q-creatt (raw/flash-open-ro (raw/flash-dev-attach (raw/flashdevice-exec (car q-clean)))))
+         (q-creset (res/ok-val (raw/flash-dev-power-cut (car q-clean))))
+         (q-cafter (raw/flash-open-ro q-creset)))
     (checks (if nand "live v4.13 inline guards (NAND)" "live v4.13 inline guards (NOR)") (list
       (cons "live MountedRw write to provisioning-blank key block 2 fails ERR_KIND (not issued) with zero bus/journal steps"
         (and (res/err-p (cdr w-prov)) (equal (raw/flashfailure-token (res/err-err (cdr w-prov))) "ERR_KIND")
@@ -1351,10 +1357,14 @@
              (res/ok-p (cdr w-ok))
              (res/err-p (cdr w-reuse)) (equal (raw/flashfailure-token (res/err-err (cdr w-reuse))) "ERR_KIND")
              (equal (raw/flash-write-error (res/err-err (cdr w-reuse))) "ERR_NOT_ISSUED: ERR_KIND")))
-      (cons "live failed flash-quiesce latches device QuiesceFence blocking flash-open-ro until verified power-cut reset"
+      (cons "live failed flash-quiesce latches device QuiesceFence + EjExec halt blocking write, open-ro and reattach until power-cut reset"
         (and (res/err-p (cdr q-fail))
              (res/err-p (cdr q-reopen)) (equal (raw/flashfailure-token (res/err-err (cdr q-reopen))) "ERR_FLASH_RO")
-             (res/ok-p (cdr q-after))))) 0)))
+             (res/ok-p (cdr q-after))
+             (res/err-p (cdr q-clean))
+             (res/err-p (cdr q-cwrite)) (equal (raw/flashfailure-token (res/err-err (cdr q-cwrite))) "ERR_FLASH_RO")
+             (res/err-p (cdr q-creatt)) (equal (raw/flashfailure-token (res/err-err (cdr q-creatt))) "ERR_FLASH_RO")
+             (res/ok-p (cdr q-cafter))))) 0)))
 
 ;; Mechanically compute the transitive import closure of a list of lib/<mod>.aln entry points.
 (def- scan-imports-forms ((fs any) (acc (list str))) -> (list str)
@@ -1482,6 +1492,49 @@
     ((not (null (member (car args) allowed))) (unknown-flags (cdr args) allowed acc))
     (t (unknown-flags (cdr args) allowed (cons (car args) acc)))))
 
+;; Append count valid INTENT(3)/DONE(4) erase pairs on block 4 into sb (padded to stride).
+(def- build-deep-ej-pairs ((seq i64) (rem i64) (stride i64) (sb !strbuf)) -> str
+  (if (fx<= rem 0) (strbuf-to-str sb)
+    (let* ((r1 (ej/ej-pad-to (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 3 seq 4 0 0 ""))) stride))
+           (r2 (ej/ej-pad-to (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 4 (fx+ seq 1) 4 4 0 ""))) stride)))
+      (build-deep-ej-pairs (fx+ seq 2) (fx- rem 1) stride (strbuf-push-str! (strbuf-push-str! sb r1) r2)))))
+
+;; Verify ej-replay-pool merges a 3,500-record flash journal segment cleanly with O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- deep-segment-replay-tests () -> i64 !io
+  (let* ((stride 64)
+         (g (ej/make-ejgeometry 5 8 64 64 128 4 stride "MEDIA-0123456789" 0 32768 2129920 262144))
+         (snap (ej/ej-pad-to (res/ok-val (ej/ej-encode-fresh-snapshot g 1 0 "JID-123456789012")) stride))
+         (r10 (ej/ej-pad-to (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 10 2 0 0 0 ""))) stride))
+         (r11 (ej/ej-pad-to (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 11 3 0 0 0 ""))) stride))
+         (r12 (ej/ej-pad-to (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 12 4 0 0 0 ""))) stride))
+         (r13 (ej/ej-pad-to (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 13 5 0 0 0 ""))) stride))
+         (recs (build-deep-ej-pairs 6 1750 stride (strbuf-new 224000)))
+         (lane (cat snap r10 r11 r12 r13 recs))
+         (lane-len (len lane))
+         (lane-bytes (fx* 64 4096))
+         (reader (lambda ((o i64) (n i64)) -> (res/Result str str)
+                   (let ((rel (fx- o 32768)))
+                     (cond
+                       ((and (fx>= rel 0) (fx< rel lane-bytes))
+                        (let ((b (fx+ rel n)))
+                          (cond
+                            ((fx>= rel lane-len) (res/Ok (ej/ej-fill-byte 255 n)))
+                            ((fx<= b lane-len) (res/Ok (sub lane rel b)))
+                            (t (res/Ok (cat (sub lane rel lane-len) (ej/ej-fill-byte 255 (fx- b lane-len))))))))
+                       ((and (fx>= rel lane-bytes) (fx< rel (fx* 2 lane-bytes)))
+                        (let* ((a (fx- rel lane-bytes)) (b (fx+ a n)))
+                          (cond
+                            ((fx>= a lane-len) (res/Ok (ej/ej-fill-byte 255 n)))
+                            ((fx<= b lane-len) (res/Ok (sub lane a b)))
+                            (t (res/Ok (cat (sub lane a lane-len) (ej/ej-fill-byte 255 (fx- b lane-len))))))))
+                       (t (res/Ok (ej/ej-fill-byte 255 n)))))))
+         (rp (ej/ej-replay-pool g 1 1 reader)))
+    (checks "deep segment replay"
+      (list (cons "3,500-record segment replays cleanly in O(1) stack"
+                  (and (res/ok-p rp)
+                       (fx= (ej/ejepoch-last (ej/ejreplay-epoch (res/ok-val rp))) 3505))))
+      0)))
+
 ;; Execute local conformance, strict-type adapter check, v4.13 runtime guards, and strict two-layer gates.
 (def xa-cli-main () -> i64 (!fs-ro !fs-rw !exec !io !try)
   (let* ((args (cdr (sys-argv)))
@@ -1513,6 +1566,7 @@
            0)))
       (t
        (let ((f (fx+ (compile-adapter)
+                  (fx+ (deep-segment-replay-tests)
                   (fx+ (r3-wear-and-zero-tests)
                     (fx+ (v413-runtime-tests)
                       (fx+ (live-v413-executor-tests nil)
@@ -1534,7 +1588,7 @@
                                                   (fx+ (reclaim-tests)
                                                     (fx+ (evidence-tests nil)
                                                       (fx+ (evidence-tests t)
-                                                        (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t))))))))))))))))))))))))))
+                                                        (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t)))))))))))))))))))))))))))
          (cond
            ((fx> f 0) (progn (print-err (cat "[FAIL] hardware storage: " (str f) " assertions")) 1))
            ((or req-fl req-kvm req-fp req-sil req-qemu)

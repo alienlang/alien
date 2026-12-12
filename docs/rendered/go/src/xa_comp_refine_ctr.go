@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 89 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -977,10 +977,10 @@ func xaRefWrWrap(expr any, etype any, cx any, hs any, nm any) any {
 	}
 }
 
-// Rewrites one rebuilt write `(vec-set c i v)`, `(put c k v)`, `(map-put m k v)`, `(pvec-set c i v)`,
-// `(pvec-push c v)` or `(map-merge m other)`, also called through `(funcall vec-set ...)`, whose container is a
-// binder in scope with a refined-element container type, so the written key and element are checked; every other
-// node is returned unchanged. A write through any other receiver expression is checked at the next refined boundary.
+// Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
+// `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
+// `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
+// key and element are checked; every other node is returned unchanged.
 func xaRefWrFix(node any, env any, cx any) any {
 	hs := func() any { if (pairp(node) && symbolp(alHead(node))) { return xaRefLow(alHead(node)) }; return "" }()
 	if (alEqual(hs, "funcall") &&
@@ -994,34 +994,93 @@ func xaRefWrFix(node any, env any, cx any) any {
 	}
 }
 
-// `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
-// container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-// see `xa-ref-wr-let-bnd`). `(map-merge m other)` into a refined map checks every key and value of `other`.
-func xaRefWrFixDirect(node any, env any, cx any) any {
-	hs := func() any { if (pairp(node) && symbolp(alHead(node))) { return xaRefLow(alHead(node)) }; return "" }()
-	n := func() any { if alTruthy(xaStrIn(hs, "vec-set", "put", "map-put", "pvec-set", "pvec-push", "map-merge")) { return xaListLen(node) }; return 0 }()
-	c := func() any { if (n > 2) { return nth(1, node) }; return nil }()
+// Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+func xaRefWrRecvParts(c any, hs any, env any, cx any) any {
 	rc := xaRefWrRecv(c)
 	ty := func() any { if (symbolp(rc) && (!(rc == nil)) && (xaSbGetVal(hs, env) == nil)) { return xaSbGetVal(xaRefLow(rc), env) }; return nil }()
-	parts := func() any { if ((ty == nil) || alEqual(ty, " ?sh")) { return nil }; return xaRefWrParts(ty, nth(0, cx), nth(1, cx)) }()
-	kind := func() any { if (parts == nil) { return "" }; return nth(0, parts) }()
-	if (alEqual(n, 4) && alEqual(kind, "vec") && alTruthy(xaStrIn(hs, "vec-set", "put"))) {
-		return []any{alHead(node), c, nth(2, node), xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc)}
-	} else if (alEqual(n, 4) && alEqual(kind, "map") && alTruthy(xaStrIn(hs, "put", "map-put"))) {
+	if ((ty == nil) || alEqual(ty, " ?sh")) {
+		return nil
+	} else {
+		return alCons(rc, xaRefWrParts(ty, nth(0, cx), nth(1, cx)))
+	}
+}
+
+// Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
+// refined binder of matching container kind `want` (`"vec"` or `"map"`).
+func xaRefWrMergeFix(node any, hs any, want any, env any, cx any) any {
+	a := nth(1, node)
+	b := nth(2, node)
+	pa := xaRefWrRecvParts(a, hs, env, cx)
+	pb := xaRefWrRecvParts(b, hs, env, cx)
+	aOk := ((!(pa == nil)) && (!(alTail(pa) == nil)) && alEqual(nth(0, alTail(pa)), want))
+	bOk := ((!(pb == nil)) && (!(alTail(pb) == nil)) && alEqual(nth(0, alTail(pb)), want))
+	if (alTruthy(aOk) && alTruthy(bOk)) {
 		return []any{
 			alHead(node),
-			c,
-			xaRefWrWrap(nth(2, node), nth(1, parts), cx, hs, rc),
-			xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc),
+			xaRefWrWrapAll(a, alTail(pb), cx, hs, alHead(pb)),
+			xaRefWrWrapAll(b, alTail(pa), cx, hs, alHead(pa)),
 		}
-	} else if (alEqual(n, 4) && alEqual(kind, "pvec") && alEqual(hs, "pvec-set")) {
-		return []any{alHead(node), c, nth(2, node), xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc)}
-	} else if (alEqual(n, 3) && alEqual(kind, "pvec") && alEqual(hs, "pvec-push")) {
-		return []any{alHead(node), c, xaRefWrWrap(nth(2, node), nth(2, parts), cx, hs, rc)}
-	} else if (alEqual(n, 3) && alEqual(kind, "map") && alEqual(hs, "map-merge")) {
-		return []any{alHead(node), c, xaRefWrWrapAll(nth(2, node), parts, cx, hs, rc)}
+	} else if alTruthy(aOk) {
+		return []any{alHead(node), a, xaRefWrWrapAll(b, alTail(pa), cx, hs, alHead(pa))}
+	} else if alTruthy(bOk) {
+		return []any{alHead(node), xaRefWrWrapAll(a, alTail(pb), cx, hs, alHead(pb)), b}
 	} else {
 		return node
+	}
+}
+
+// `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
+// container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
+// see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
+func xaRefWrFixDirect(node any, env any, cx any) any {
+	hs := func() any { if (pairp(node) && symbolp(alHead(node))) { return xaRefLow(alHead(node)) }; return "" }()
+	n := func() any {
+		if alTruthy(xaStrIn(
+			hs,
+			"vec-set",
+			"vec-push",
+			"vec-append",
+			"put",
+			"map-put",
+			"pvec-set",
+			"pvec-push",
+			"map-merge",
+		)) {
+			return xaListLen(node)
+		} else {
+			return 0
+		}
+	}()
+	if (alEqual(n, 3) && alEqual(hs, "vec-append")) {
+		return xaRefWrMergeFix(node, hs, "vec", env, cx)
+	} else if (alEqual(n, 3) && alEqual(hs, "map-merge")) {
+		return xaRefWrMergeFix(node, hs, "map", env, cx)
+	} else if (n <= 2) {
+		return node
+	} else {
+		c := nth(1, node)
+		rp := xaRefWrRecvParts(c, hs, env, cx)
+		rc := func() any { if (rp == nil) { return nil }; return alHead(rp) }()
+		parts := func() any { if (rp == nil) { return nil }; return alTail(rp) }()
+		kind := func() any { if (parts == nil) { return "" }; return nth(0, parts) }()
+		if (alEqual(n, 4) && alEqual(kind, "vec") && alTruthy(xaStrIn(hs, "vec-set", "put"))) {
+			return []any{alHead(node), c, nth(2, node), xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc)}
+		} else if (alEqual(n, 3) && alEqual(kind, "vec") && alEqual(hs, "vec-push")) {
+			return []any{alHead(node), c, xaRefWrWrap(nth(2, node), nth(2, parts), cx, hs, rc)}
+		} else if (alEqual(n, 4) && alEqual(kind, "map") && alTruthy(xaStrIn(hs, "put", "map-put"))) {
+			return []any{
+				alHead(node),
+				c,
+				xaRefWrWrap(nth(2, node), nth(1, parts), cx, hs, rc),
+				xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc),
+			}
+		} else if (alEqual(n, 4) && alEqual(kind, "pvec") && alEqual(hs, "pvec-set")) {
+			return []any{alHead(node), c, nth(2, node), xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc)}
+		} else if (alEqual(n, 3) && alEqual(kind, "pvec") && alEqual(hs, "pvec-push")) {
+			return []any{alHead(node), c, xaRefWrWrap(nth(2, node), nth(2, parts), cx, hs, rc)}
+		} else {
+			return node
+		}
 	}
 }
 
@@ -1422,7 +1481,7 @@ func xaRefForeignTnames(ifm any, acc any) any {
 		m := alHead(ifm)
 		hd := func() any { if (pairp(m) && symbolp(alHead(m)) && pairp(alTail(m)) && stringp(nth(1, m))) { return xaRefLow(alHead(m)) }; return "" }()
 		ar := func() any {
-			if alEqual(hd, "__xa_type_meta") {
+			if alTruthy(xaStrIn(hd, "__xa_type_meta", "__xa_newtype_meta")) {
 				return xaNthSafe(2, m)
 			} else if alTruthy(xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta")) {
 				if numberp(xaNthSafe(4, m)) {

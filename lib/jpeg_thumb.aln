@@ -460,21 +460,22 @@
             (save-st (i64-vec-set s0 6 (fxand (fx+ ridx 1) 7)) p1 0 0 0 0)
             (save-st s0 p1 0 0 m1 3))))))
 
-  ;; Advances byte cursor past padding bytes to the next marker for DRI restart synchronization.
-  (def- scan-to-rst ((data str) (end i64) (pos i64)) -> (values i64 i64)
+  ;; Advances byte cursor past padding and stuffed 0xFF 0x00 pairs to the next marker (O(1) stack under --wasm-no-tail-call).
+  (def- scan-to-rst-loop ((data str) (end i64) (pos i64) (in-ff bool)) -> (values i64 i64)
     (cond
       ((fx>= pos end) (values pos -1))
-      ((not (fx= (byte data pos) 255)) (scan-to-rst data end (fx+ pos 1)))
-      (t (scan-to-rst-ff data end (fx+ pos 1)))))
+      (in-ff
+       (let ((b (byte data pos)))
+         (cond
+           ((fx= b 255) (scan-to-rst-loop data end (fx+ pos 1) t))
+           ((fx= b 0) (scan-to-rst-loop data end (fx+ pos 1) nil))
+           (t (values (fx+ pos 1) b)))))
+      ((not (fx= (byte data pos) 255)) (scan-to-rst-loop data end (fx+ pos 1) nil))
+      (t (scan-to-rst-loop data end (fx+ pos 1) t))))
 
-  ;; Skips repeated 0xFF bytes when synchronizing to a DRI restart marker.
-  (def- scan-to-rst-ff ((data str) (end i64) (pos i64)) -> (values i64 i64)
-    (if (fx>= pos end) (values pos -1)
-      (let ((b (byte data pos)))
-        (cond
-          ((fx= b 255) (scan-to-rst-ff data end (fx+ pos 1)))
-          ((fx= b 0) (scan-to-rst data end (fx+ pos 1)))
-          (t (values (fx+ pos 1) b))))))
+  ;; Advances byte cursor past padding bytes to the next marker for DRI restart synchronization.
+  (def- scan-to-rst ((data str) (end i64) (pos i64)) -> (values i64 i64)
+    (scan-to-rst-loop data end pos nil))
 
   ;; Decodes one block and runs scaled Pass 1 if st has no error yet, returning updated affine st.
   (def- blk-step-st! ((data str) (end i64) (dc-t i64-vec) (ac-t i64-vec) (qz i64-vec)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -443,7 +443,7 @@ function xaNtChkField(rest) {
   }
 }
 
-/** Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil. */
+/** Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil. */
 function xaNtLenSlot(t0) {
   const hn0 = xaNtHeadName(t0);
   const hn = (
@@ -453,13 +453,29 @@ function xaNtLenSlot(t0) {
   );
   if ((hn === null)) {
     return null;
-  } else if ((al_equal(hn, "vec") && al_equal(xaListLen(t0), 3n))) {
+  } else if ((al_truthy(xaStrIn(hn, "vec", "vector")) && al_equal(xaListLen(t0), 3n))) {
     return nth(2n, t0);
   } else if ((al_truthy(xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) &&
     al_equal(xaListLen(t0), 2n))) {
     return nth(1n, t0);
   } else {
     return null;
+  }
+}
+
+/** Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17). */
+function xaNtChkLenExpr(stk, tps) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const e = head(stk);
+    if ((symbolp(e) && (!(e === null)) && al_truthy(member(stringDowncase(al_str(e)), tps)))) {
+      return xaNtErr(("length parameter " + (formatSexp(e) + " is not supported in a newtype header")));
+    } else if (pairp(e)) {
+      return xaNtChkLenExpr(cons(head(e), cons(tail(e), tail(stk))), tps);
+    } else {
+      return xaNtChkLenExpr(tail(stk), tps);
+    }
   }
 }
 
@@ -470,9 +486,8 @@ function xaNtChkNoLenParam(stk, tps) {
   } else {
     const t0 = head(stk);
     const ls = xaNtLenSlot(t0);
-    if ((symbolp(ls) && (!(ls === null)) && al_truthy(member(stringDowncase(al_str(ls)), tps)))) {
-      return xaNtErr(("length parameter " + (formatSexp(ls) + " is not supported in a newtype header")));
-    } else if ((pairp(t0) && al_truthy(xaProperListP(t0)))) {
+    const _l = ((ls === null) ? true : xaNtChkLenExpr([ls], tps));
+    if ((pairp(t0) && al_truthy(xaProperListP(t0)))) {
       return xaNtChkNoLenParam(xaRevPrepend(t0, tail(stk)), tps);
     } else {
       return xaNtChkNoLenParam(tail(stk), tps);
@@ -2431,8 +2446,12 @@ function xaNtRwBinds(bs, stbl, acc) {
     return xaRevPrepend(acc, bs);
   } else if (al_truthy(xaNtTypedBindP(head(bs)))) {
     const b = head(bs);
+    const lhs = head(b);
     return xaNtRwBinds(tail(bs), stbl, cons(
-      cons([head(head(b)), xaNtRwType(nth(1n, head(b)), stbl)], xaNtRwList(tail(b), stbl, null)),
+      cons(
+        cons(head(lhs), cons(xaNtRwType(nth(1n, lhs), stbl), xaNtRwList(tail(tail(lhs)), stbl, null))),
+        xaNtRwList(tail(b), stbl, null)
+      ),
       acc
     ));
   } else if ((pairp(head(bs)) && al_truthy(xaProperListP(head(bs))) && al_equal(xaListLen(head(bs)), 3n))) {
@@ -2445,7 +2464,7 @@ function xaNtRwBinds(bs, stbl, acc) {
   }
 }
 
-/** True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`. */
+/** True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`. */
 function xaNtTypedBindP(b) {
   return (
     pairp(b)
@@ -2458,7 +2477,7 @@ function xaNtTypedBindP(b) {
                   ? (
                     al_truthy(xaProperListP(head(b)))
                       ? (
-                        al_equal(xaListLen(head(b)), 2n) &&
+                        al_bool((xaListLen(head(b)) >= 2n)) &&
                         (symbolp(head(head(b))) && al_bool((!(head(head(b)) === null))))
                       )
                       : null
@@ -2473,7 +2492,7 @@ function xaNtTypedBindP(b) {
   );
 }
 
-/** Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten. */
+/** Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten. */
 function xaNtRwExpr(e, stbl) {
   const hn = xaNtHeadName(e);
   if ((pairp(e) === null)) {
@@ -2489,8 +2508,10 @@ function xaNtRwExpr(e, stbl) {
     );
   } else if ((al_equal(hn, "lambda") && pairp(tail(e)) && al_truthy(xaProperListP(nth(1n, e))))) {
     return cons(head(e), cons(xaNtRwParams(nth(1n, e), stbl, null), xaNtRwTail(tail(tail(e)), stbl)));
-  } else if ((al_truthy(xaStrIn(hn, "let", "let*")) && pairp(tail(e)))) {
+  } else if ((al_truthy(xaStrIn(hn, "let", "let*", "par-let")) && pairp(tail(e)))) {
     return cons(head(e), cons(xaNtRwBinds(nth(1n, e), stbl, null), xaNtRwList(tail(tail(e)), stbl, null)));
+  } else if ((al_truthy(xaStrIn(hn, "bind", "mv-let")) && pairp(tail(e)))) {
+    return cons(head(e), cons(xaNtRwParams(nth(1n, e), stbl, null), xaNtRwList(tail(tail(e)), stbl, null)));
   } else if ((al_truthy(xaStrIn(hn, "struct", "defstruct")) && pairp(tail(e)) && (xaNtCarrierP(e) === null))) {
     return cons(head(e), cons(nth(1n, e), xaNtRwParams(tail(tail(e)), stbl, null)));
   } else if ((al_truthy(xaStrIn(hn, "data", "defdata")) && pairp(tail(e)) && al_truthy(xaProperListP(e)))) {
@@ -2536,12 +2557,53 @@ function xaNtRwList(xs, stbl, acc) {
   }
 }
 
+/**
+ * Rewrites top-level forms for newtype `!N`/`&N`/affine-`N` wrappers, auto-promoting bare 0-arity type
+ * fields on top-level non-carrier `struct`/`defstruct` and `data` declarations before rewriting their types.
+ */
+function xaNtRwTopList(forms, stbl, acc) {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else if ((pairp(forms) === null)) {
+    return xaRevPrepend(acc, forms);
+  } else {
+    const e = head(forms);
+    const hn = xaNtHeadName(e);
+    const ne = ((al_truthy(xaStrIn(hn, "struct", "defstruct")) &&
+      pairp(tail(e)) &&
+      al_truthy(xaProperListP(e)) &&
+      (xaNtCarrierP(e) === null)) ? (() => {
+      const tpset = xaStrListToAvl(nth(2n, xaParseTypeHdr(nth(1n, e), "Struct error")), null);
+      const fs = xaMacRewriteFieldsTypePromote(xaMacStructFieldsInWith(e, stbl, tpset), stbl, tpset, null);
+      return cons(head(e), cons(nth(1n, e), xaNtRwParams(fs, stbl, null)));
+    })() : ((al_truthy(xaStrIn(hn, "data", "defdata")) && pairp(tail(e)) && al_truthy(xaProperListP(e))) ? (() => {
+      const tpset = xaStrListToAvl(nth(2n, xaParseTypeHdr(nth(1n, e), "Data error")), null);
+      return cons(head(e), cons(nth(1n, e), xaNtRwTopVariants(tail(tail(e)), stbl, tpset, null)));
+    })() : xaNtRwExpr(e, stbl)));
+    return xaNtRwTopList(tail(forms), stbl, cons(ne, acc));
+  }
+}
+
+/** Rewrites top-level ADT variants, auto-promoting bare 0-arity type fields before newtype type rewriting. */
+function xaNtRwTopVariants(vs, stbl, tpset, acc) {
+  if ((vs === null)) {
+    return reverse(acc);
+  } else if ((pairp(vs) === null)) {
+    return xaRevPrepend(acc, vs);
+  } else if ((pairp(head(vs)) && al_truthy(xaProperListP(head(vs))))) {
+    const fs = xaMacRewriteFieldsTypePromote(tail(head(vs)), stbl, tpset, null);
+    return xaNtRwTopVariants(tail(vs), stbl, tpset, cons(cons(head(head(vs)), xaNtRwVfields(fs, stbl, null)), acc));
+  } else {
+    return xaNtRwTopVariants(tail(vs), stbl, tpset, cons(head(vs), acc));
+  }
+}
+
 /** Rewrites `!N`, `&N` and bare affine `N` in every type slot after newtype collection (fast no-op without newtypes). */
 function xaNtRwForms(forms, stbl) {
   if ((xaSbHasP(" ?nt", stbl) === null)) {
     return forms;
   } else {
-    return xaNtRwList(forms, stbl, null);
+    return xaNtRwTopList(forms, stbl, null);
   }
 }
 

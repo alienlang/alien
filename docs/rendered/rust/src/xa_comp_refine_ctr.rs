@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 89 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -855,10 +855,10 @@ pub fn xa_ref_wr_wrap(expr: Val, etype: Val, cx: Val, hs: Val, nm: Val) -> Val {
     }
 }
 
-/// Rewrites one rebuilt write `(vec-set c i v)`, `(put c k v)`, `(map-put m k v)`, `(pvec-set c i v)`,
-/// `(pvec-push c v)` or `(map-merge m other)`, also called through `(funcall vec-set ...)`, whose container is a
-/// binder in scope with a refined-element container type, so the written key and element are checked; every other
-/// node is returned unchanged. A write through any other receiver expression is checked at the next refined boundary.
+/// Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
+/// `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
+/// `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
+/// key and element are checked; every other node is returned unchanged.
 pub fn xa_ref_wr_fix(node: Val, env: Val, cx: Val) -> Val {
     let hs = (if (pairp(node) && symbolp(head(node))) { xa_ref_low(head(node)) } else { "" });
     if ((hs == "funcall") &&
@@ -872,46 +872,95 @@ pub fn xa_ref_wr_fix(node: Val, env: Val, cx: Val) -> Val {
     }
 }
 
-/// `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
-/// container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-/// see `xa-ref-wr-let-bnd`). `(map-merge m other)` into a refined map checks every key and value of `other`.
-pub fn xa_ref_wr_fix_direct(node: Val, env: Val, cx: Val) -> Val {
-    let hs = (if (pairp(node) && symbolp(head(node))) { xa_ref_low(head(node)) } else { "" });
-    let n = if al_truthy(&(xa_str_in(hs, "vec-set", "put", "map-put", "pvec-set", "pvec-push", "map-merge"))) {
-        xa_list_len(node)
-    } else {
-        0
-    };
-    let c = (if (n > 2) { nth(1, node) } else { None });
+/// Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+pub fn xa_ref_wr_recv_parts(c: Val, hs: Val, env: Val, cx: Val) -> Val {
     let rc = xa_ref_wr_recv(c);
     let ty = if (symbolp(rc) && (!rc.is_none()) && (xa_sb_get_val(hs, env)).is_none()) {
         xa_sb_get_val(xa_ref_low(rc), env)
     } else {
         None
     };
-    let parts = if (ty.is_none() || (ty == " ?sh")) {
+    if (ty.is_none() || (ty == " ?sh")) {
         None
     } else {
-        xa_ref_wr_parts(ty, nth(0, cx), nth(1, cx))
-    };
-    let kind = (if parts.is_none() { "" } else { nth(0, parts) });
-    if ((n == 4) && (kind == "vec") && al_truthy(&(xa_str_in(hs, "vec-set", "put")))) {
-        vec![head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
-    } else if ((n == 4) && (kind == "map") && al_truthy(&(xa_str_in(hs, "put", "map-put")))) {
+        cons(rc, xa_ref_wr_parts(ty, nth(0, cx), nth(1, cx)))
+    }
+}
+
+/// Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
+/// refined binder of matching container kind `want` (`"vec"` or `"map"`).
+pub fn xa_ref_wr_merge_fix(node: Val, hs: Val, want: Val, env: Val, cx: Val) -> Val {
+    let a = nth(1, node);
+    let b = nth(2, node);
+    let pa = xa_ref_wr_recv_parts(a, hs, env, cx);
+    let pb = xa_ref_wr_recv_parts(b, hs, env, cx);
+    let a_ok = ((!pa.is_none()) && ((!tail(pa).is_none()) && (nth(0, tail(pa)) == want)));
+    let b_ok = ((!pb.is_none()) && ((!tail(pb).is_none()) && (nth(0, tail(pb)) == want)));
+    if (al_truthy(&(a_ok)) && al_truthy(&(b_ok))) {
         vec![
             head(node),
-            c,
-            xa_ref_wr_wrap(nth(2, node), nth(1, parts), cx, hs, rc),
-            xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)
+            xa_ref_wr_wrap_all(a, tail(pb), cx, hs, head(pb)),
+            xa_ref_wr_wrap_all(b, tail(pa), cx, hs, head(pa))
         ]
-    } else if ((n == 4) && (kind == "pvec") && (hs == "pvec-set")) {
-        vec![head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
-    } else if ((n == 3) && (kind == "pvec") && (hs == "pvec-push")) {
-        vec![head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
-    } else if ((n == 3) && (kind == "map") && (hs == "map-merge")) {
-        vec![head(node), c, xa_ref_wr_wrap_all(nth(2, node), parts, cx, hs, rc)]
+    } else if al_truthy(&(a_ok)) {
+        vec![head(node), a, xa_ref_wr_wrap_all(b, tail(pa), cx, hs, head(pa))]
+    } else if al_truthy(&(b_ok)) {
+        vec![head(node), xa_ref_wr_wrap_all(a, tail(pb), cx, hs, head(pb)), b]
     } else {
         node
+    }
+}
+
+/// `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
+/// container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
+/// see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
+pub fn xa_ref_wr_fix_direct(node: Val, env: Val, cx: Val) -> Val {
+    let hs = (if (pairp(node) && symbolp(head(node))) { xa_ref_low(head(node)) } else { "" });
+    let n = if al_truthy(&(xa_str_in(
+            hs,
+            "vec-set",
+            "vec-push",
+            "vec-append",
+            "put",
+            "map-put",
+            "pvec-set",
+            "pvec-push",
+            "map-merge"
+        ))) {
+        xa_list_len(node)
+    } else {
+        0
+    };
+    if ((n == 3) && (hs == "vec-append")) {
+        xa_ref_wr_merge_fix(node, hs, "vec", env, cx)
+    } else if ((n == 3) && (hs == "map-merge")) {
+        xa_ref_wr_merge_fix(node, hs, "map", env, cx)
+    } else if (n <= 2) {
+        node
+    } else {
+        let c = nth(1, node);
+        let rp = xa_ref_wr_recv_parts(c, hs, env, cx);
+        let rc = (if rp.is_none() { None } else { head(rp) });
+        let parts = (if rp.is_none() { None } else { tail(rp) });
+        let kind = (if parts.is_none() { "" } else { nth(0, parts) });
+        if ((n == 4) && (kind == "vec") && al_truthy(&(xa_str_in(hs, "vec-set", "put")))) {
+            vec![head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
+        } else if ((n == 3) && (kind == "vec") && (hs == "vec-push")) {
+            vec![head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
+        } else if ((n == 4) && (kind == "map") && al_truthy(&(xa_str_in(hs, "put", "map-put")))) {
+            vec![
+                head(node),
+                c,
+                xa_ref_wr_wrap(nth(2, node), nth(1, parts), cx, hs, rc),
+                xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)
+            ]
+        } else if ((n == 4) && (kind == "pvec") && (hs == "pvec-set")) {
+            vec![head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
+        } else if ((n == 3) && (kind == "pvec") && (hs == "pvec-push")) {
+            vec![head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
+        } else {
+            node
+        }
     }
 }
 
@@ -1283,7 +1332,7 @@ pub fn xa_ref_foreign_tnames(ifm: Val, acc: Val) -> Val {
         } else {
             ""
         };
-        let ar = (if (hd == "__xa_type_meta") { xa_nth_safe(2, m) } else { (if al_truthy(&(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta"))) { (if numberp(xa_nth_safe(4, m)) { nth(4, m) } else { 0 }) } else { None }) });
+        let ar = (if al_truthy(&(xa_str_in(hd, "__xa_type_meta", "__xa_newtype_meta"))) { xa_nth_safe(2, m) } else { (if al_truthy(&(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta"))) { (if numberp(xa_nth_safe(4, m)) { nth(4, m) } else { 0 }) } else { None }) });
         xa_ref_foreign_tnames(tail(ifm), (if numberp(ar) { xa_avl_put(string_downcase(nth(1, m)), ar, acc) } else { acc }))
     }
 }

@@ -342,6 +342,7 @@ typedef struct {
 } mel_ctx;
 
 /* Pass 1 of MEL_LOG: 8-partial dot over fft_bins, clamp to 1e-10f, binary32 log10. */
+AMPK_SP_COLD
 static int mel_log_pass1(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     (void)tid;
     const mel_ctx *c = (const mel_ctx *)p;
@@ -366,6 +367,7 @@ static int mel_log_pass1(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
 }
 
 /* Pass 3 of MEL_LOG: dynamic-range floor (max_lg - 8.0f) and Whisper scaling (v + 4.0f) * 0.25f. */
+AMPK_SP_COLD
 static int mel_log_pass3(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     (void)tid;
     const mel_ctx *c = (const mel_ctx *)p;
@@ -433,7 +435,8 @@ static void conv1d_gather(const conv1d_ctx *c, uint32_t t, float *patch) {
 }
 
 /* CONV1D worker across output frames [begin, end): gathers up to 4 frames when Region-4 scratch fits
- * so every weight row is reused 4x via ampk_dot_f32_mt (0-ULP bit-exact with tier->dot_f32). */
+ * so every 4 output channels reuse 4 gathered frames via ampk_dot_f32_4x4 (0-ULP bit-exact). */
+AMPK_SP_COLD
 static int conv1d_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     const conv1d_ctx *c = (const conv1d_ctx *)p;
     float *patch = (float *)(void *)(c->m->r4_scratch + (uint64_t)tid * c->m->lay.per_thread_scratch);
@@ -459,7 +462,25 @@ static int conv1d_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
                 pptrs[tk] = pt;
                 outs[tk] = (float *)(void *)ampk_view_buf_row(c->m, c->v_out, t0 + tk);
             }
-            for (uint32_t o = 0u; o < c->c_out; o++) {
+            uint32_t o = 0u;
+            if (mt == 4u) {
+                for (; o + 4u <= c->c_out; o += 4u) {
+                    const float *wptrs[4] = {
+                        c->w + (uint64_t)(o + 0u) * kdim, c->w + (uint64_t)(o + 1u) * kdim,
+                        c->w + (uint64_t)(o + 2u) * kdim, c->w + (uint64_t)(o + 3u) * kdim
+                    };
+                    float y16[16];
+                    ampk_dot_f32_4x4(wptrs, pptrs, kdim, y16);
+                    for (uint32_t ri = 0u; ri < 4u; ri++) {
+                        for (uint32_t tk = 0u; tk < 4u; tk++) {
+                            float acc = c->bias ? (y16[ri * 4u + tk] + c->bias[o + ri]) : y16[ri * 4u + tk];
+                            if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
+                            outs[tk][o + ri] = acc;
+                        }
+                    }
+                }
+            }
+            for (; o < c->c_out; o++) {
                 float y4[4];
                 ampk_dot_f32_mt(c->w + (uint64_t)o * kdim, pptrs, mt, kdim, y4);
                 for (uint32_t tk = 0u; tk < mt; tk++) {

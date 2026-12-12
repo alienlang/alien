@@ -122,15 +122,11 @@
   (def- gi64-copy ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i n) dst (gi64-copy src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
 
-  ;; Rehash GIN hash table entry into a 2x larger table.
-  (def- gin-rehash-ins ((oh i64-vec) (ok i32-vec) (i i64) (ocap i64)
-                        (nh !i64-vec) (nk !i32-vec) (nmask i64) (h i64) (kid i64) (slot i64))
-      -> (pair i64-vec i32-vec)
-    (if (fx= (i64-vec-ref nh slot) 0)
-      (gin-rehash-loop oh ok (fx+ i 1) ocap (i64-vec-set nh slot h) (i32-vec-set nk slot kid) nmask)
-      (gin-rehash-ins oh ok i ocap nh nk nmask h kid (fxand (fx+ slot 1) nmask))))
+  ;; Linear-probe an empty slot in borrowed nh starting at slot (self-tail, O(1) Wasm32 stack).
+  (def- gin-find-empty ((nh &i64-vec) (nmask i64) (slot i64)) -> i64
+    (if (fx= (i64-vec-ref nh slot) 0) slot (gin-find-empty nh nmask (fxand (fx+ slot 1) nmask))))
 
-  ;; Rehash all entries from old GIN hash table into a fresh 2x larger table.
+  ;; Rehash all entries from old GIN hash table into a fresh 2x larger table (pure self-tail, O(1) stack).
   (def- gin-rehash-loop ((oh i64-vec) (ok i32-vec) (i i64) (ocap i64)
                          (nh !i64-vec) (nk !i32-vec) (nmask i64)) -> (pair i64-vec i32-vec)
     (if (fx>= i ocap)
@@ -138,7 +134,9 @@
       (let ((h (i64-vec-ref oh i)))
         (if (fx= h 0)
           (gin-rehash-loop oh ok (fx+ i 1) ocap nh nk nmask)
-          (gin-rehash-ins oh ok i ocap nh nk nmask h (i32-vec-ref ok i) (fxand h nmask))))))
+          (let ((sl (gin-find-empty nh nmask (fxand h nmask))))
+            (gin-rehash-loop oh ok (fx+ i 1) ocap
+                             (i64-vec-set nh sl h) (i32-vec-set nk sl (i32-vec-ref ok i)) nmask))))))
 
   ;; Probe open-addressing GIN hash table for hash h; returns kid (>=0) or -(slot+1).
   (def- gin-probe ((ht-h i64-vec) (ht-k i32-vec) (mask i64) (h i64) (slot i64)) -> i64
@@ -173,32 +171,46 @@
            (posts (gin-scatter rkid rdoc 0 rl cur (i32-vec-make rl 0))))
       (make-jsonbginidx n docs ht-h ht-k ht-mask poff posts (map) (map))))
 
-  ;; Probe affine GIN hash table for h and record (kid, d) in place, growing buffers when full.
-  (def- gin-add-one ((docs (vec jb/Jsonb)) (d i64) (n i64) (hs (list i64)) (h i64) (slot i64)
-                     (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
-                     (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64)) -> JsonbGinIdx
+  ;; Linear-probe borrowed ht-h for hash h or an empty slot (self-tail, O(1) Wasm32 stack).
+  (def- gin-find-slot ((ht-h &i64-vec) (ht-mask i64) (h i64) (slot i64)) -> i64
     (let ((sh (i64-vec-ref ht-h slot)))
-      (cond
-        ((fx= sh h)
-         (let ((kid (i32-vec-ref ht-k slot)))
-           (cond
-             ((fx= (i32-vec-ref sgen kid) d)
-              (gin-add-list docs d n hs nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))
-             ((fx>= (fx+ rl 1) rcap)
-              (let ((nrc (fx* rcap 2)))
-                (gin-add-one docs d n hs h slot nk kcap df ht-h ht-k ht-mask sgen
-                  (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
-             (t
-              (gin-add-list docs d n hs nk kcap
-                (i32-vec-set df kid (fx+ (i32-vec-ref df kid) 1))
-                ht-h ht-k ht-mask (i32-vec-set sgen kid d)
-                (i32-vec-set rkid rl kid) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap)))))
-        ((fx= sh 0)
+      (if (or (fx= sh 0) (fx= sh h)) slot (gin-find-slot ht-h ht-mask h (fxand (fx+ slot 1) ht-mask)))))
+
+  ;; Single pure self-tail-recursive GIN index builder over docs[d..n) and per-doc hash list hs (O(1) Wasm32 stack).
+  (def- gin-build-loop ((docs (vec jb/Jsonb)) (d i64) (n i64) (hs (list i64)) (has-hs bool)
+                        (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
+                        (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64)) -> JsonbGinIdx
+    (cond
+      ((not has-hs)
+       (if (fx>= d n)
+         (gin-finalize docs n nk df ht-h ht-k ht-mask rkid rdoc rl)
+         (let ((dhs (extract-hashes (jb/jsonb-raw (vec-ref docs d)) (AJNB-ROOT) 2166136261 t nil nil)))
+           (gin-build-loop docs d n dhs t nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))))
+      ((null hs)
+       (gin-build-loop docs (fx+ d 1) n nil nil nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))
+      (t
+       (let* ((h (car hs))
+              (slot (gin-find-slot ht-h ht-mask h (fxand h ht-mask)))
+              (sh (i64-vec-ref ht-h slot)))
          (cond
+           ((fx= sh h)
+            (let ((kid (i32-vec-ref ht-k slot)))
+              (cond
+                ((fx= (i32-vec-ref sgen kid) d)
+                 (gin-build-loop docs d n (cdr hs) t nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))
+                ((fx>= (fx+ rl 1) rcap)
+                 (let ((nrc (fx* rcap 2)))
+                   (gin-build-loop docs d n hs t nk kcap df ht-h ht-k ht-mask sgen
+                                   (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
+                (t
+                 (gin-build-loop docs d n (cdr hs) t nk kcap
+                                 (i32-vec-set df kid (fx+ (i32-vec-ref df kid) 1))
+                                 ht-h ht-k ht-mask (i32-vec-set sgen kid d)
+                                 (i32-vec-set rkid rl kid) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap)))))
            ((fx>= (fx+ nk 1) kcap)
             (let ((nc (fx* kcap 2)))
-              (gin-add-one docs d n hs h slot nk nc (gi32-grow df nk nc 0)
-                ht-h ht-k ht-mask (gi32-grow sgen nk nc -1) rkid rdoc rl rcap)))
+              (gin-build-loop docs d n hs t nk nc (gi32-grow df nk nc 0)
+                              ht-h ht-k ht-mask (gi32-grow sgen nk nc -1) rkid rdoc rl rcap)))
            ((fx>= (fx* (fx+ nk 1) 2) (fx+ ht-mask 1))
             (let* ((ocap (fx+ ht-mask 1))
                    (nc (fx* ocap 2))
@@ -206,37 +218,15 @@
                    (pr (gin-rehash-loop ht-h ht-k 0 ocap (i64-vec-make nc 0) (i32-vec-make nc 0) nm))
                    ((nh !i64-vec) (gi64-copy (car pr) 0 nc (i64-vec-make nc 0)))
                    ((nk-v !i32-vec) (gi32-copy (cdr pr) 0 nc (i32-vec-make nc 0))))
-              (gin-add-one docs d n hs h (fxand h nm) nk kcap df nh nk-v nm sgen rkid rdoc rl rcap)))
+              (gin-build-loop docs d n hs t nk kcap df nh nk-v nm sgen rkid rdoc rl rcap)))
            ((fx>= (fx+ rl 1) rcap)
             (let ((nrc (fx* rcap 2)))
-              (gin-add-one docs d n hs h slot nk kcap df ht-h ht-k ht-mask sgen
-                (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
+              (gin-build-loop docs d n hs t nk kcap df ht-h ht-k ht-mask sgen
+                              (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
            (t
-            (gin-add-list docs d n hs (fx+ nk 1) kcap
-              (i32-vec-set df nk 1) (i64-vec-set ht-h slot h) (i32-vec-set ht-k slot nk) ht-mask
-              (i32-vec-set sgen nk d) (i32-vec-set rkid rl nk) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap))))
-        (t
-         (gin-add-one docs d n hs h (fxand (fx+ slot 1) ht-mask)
-           nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap)))))
-
-  ;; Consume extracted hash list hs for doc d, then advance to doc d+1.
-  (def- gin-add-list ((docs (vec jb/Jsonb)) (d i64) (n i64) (hs (list i64))
-                      (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
-                      (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64)) -> JsonbGinIdx
-    (if (null hs)
-      (gin-build-next docs (fx+ d 1) n nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap)
-      (let ((h (car hs)))
-        (gin-add-one docs d n (cdr hs) h (fxand h ht-mask)
-          nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))))
-
-  ;; Advance across documents d..n-1 and finalize JsonbGinIdx at d == n.
-  (def- gin-build-next ((docs (vec jb/Jsonb)) (d i64) (n i64)
-                        (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
-                        (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64)) -> JsonbGinIdx
-    (if (fx>= d n)
-      (gin-finalize docs n nk df ht-h ht-k ht-mask rkid rdoc rl)
-      (let ((hs (extract-hashes (jb/jsonb-raw (vec-ref docs d)) (AJNB-ROOT) 2166136261 t nil nil)))
-        (gin-add-list docs d n hs nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))))
+            (gin-build-loop docs d n (cdr hs) t (fx+ nk 1) kcap
+                            (i32-vec-set df nk 1) (i64-vec-set ht-h slot h) (i32-vec-set ht-k slot nk) ht-mask
+                            (i32-vec-set sgen nk d) (i32-vec-set rkid rl nk) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap)))))))
 
   ;; Build a GIN-style path index over a vector of jb/Jsonb documents (doc_id = 0..n-1).
   (def jsonb-gin-build ((docs (vec jb/Jsonb))) -> JsonbGinIdx
@@ -247,7 +237,7 @@
         (let* ((init-kcap 4096)
                (init-ht 8192)
                (init-raw (imax 1024 (fx* n 16))))
-          (gin-build-next docs 0 n 0 init-kcap (i32-vec-make init-kcap 0)
+          (gin-build-loop docs 0 n nil nil 0 init-kcap (i32-vec-make init-kcap 0)
             (i64-vec-make init-ht 0) (i32-vec-make init-ht 0) (fx- init-ht 1)
             (i32-vec-make init-kcap -1)
             (i32-vec-make init-raw 0) (i32-vec-make init-raw 0) 0 init-raw)))))

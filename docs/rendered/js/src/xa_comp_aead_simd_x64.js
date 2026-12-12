@@ -1,9 +1,22 @@
-// [Alien pure view (js) | 250 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 259 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -434,6 +447,11 @@ function xaSimdYalignq(acc, dst, a, b, imm) {
 // local
 function xaSimdYext128(acc, dst, src, imm) {
   return xaSimdEv(acc, 1n, 1n, 3n, 1n, 0n, 57n, src, dst, imm);
+}
+
+// local
+function xaSimdYext32x4(acc, dst, src, imm) {
+  return xaSimdEv(acc, 1n, 1n, 3n, 0n, 0n, 57n, src, dst, imm);
 }
 
 // local
@@ -2488,6 +2506,159 @@ function xaAeadGcmZghashKPair(acc, j, first, nr, q, qk, xin) {
   } else {
     return xaSimdZtern(xaSimdZclmulM(xaSimdZclmulM(a4, 11n, ca, 10n, qka, 0n), 12n, cb, 10n, qkb, 0n), 14n, 11n, 12n, 150n);
   }
+}
+
+/** Emit AES rounds `r..nr` in parallel across `n` quads (`zmm0 .. zmm(n-1)`) using `zmm(16 + r)`. */
+// local
+function xaSimdZrndN(acc, n, r, nr) {
+  const k = (16n + r);
+  const m = ((r === 0n) ? 1n : 2n);
+  const o = ((r === 0n) ? 239n : ((r === nr) ? 221n : 220n));
+  const a0 = xaSimdZ3(acc, m, 0n, o, 0n, 0n, k, -1n);
+  const a1 = ((n >= 2n) ? xaSimdZ3(a0, m, 0n, o, 1n, 1n, k, -1n) : a0);
+  const a2 = ((n >= 3n) ? xaSimdZ3(a1, m, 0n, o, 2n, 2n, k, -1n) : a1);
+  if ((r === nr)) {
+    return a2;
+  } else {
+    return xaSimdZrndN(a2, n, (r + 1n), nr);
+  }
+}
+
+/**
+ * Single-quad 3-vpclmulqdq Karatsuba ZMM GHASH accumulator for `reg` against Q(qidx) (qidx=1..3 -> Q1..Q3);
+ * `xin`: 0=none, 1=fold xmm10 into lane 0, 2=fold xmm10 into lane 1. `first`: init or XOR-add into zmm8/9/14.
+ */
+// local
+function xaSimdZghashQ(acc, reg, qidx, first, nr, xin) {
+  const h = ((nr === 10n) ? (27n + qidx) : -1n);
+  const qo = (960n + (64n * qidx));
+  const qko = (448n + (64n * qidx));
+  const a0 = xaSimdZ3(acc, 2n, 0n, 0n, reg, reg, 31n, -1n);
+  const a1 = ((xin === 1n) ? xaSimdZxor(a0, reg, reg, 10n) : ((xin === 2n) ? xaSimdZxor(xaSimdEv(xaSimdZxor(a0, 11n, 11n, 11n), 2n, 1n, 3n, 0n, 11n, 56n, 11n, 10n, 1n), reg, reg, 11n) : a0));
+  const a2 = (
+    al_truthy(first)
+      ? xaSimdZclmulQ(a1, 8n, reg, h, qo, 0n)
+      : xaSimdZxor(xaSimdZclmulQ(a1, 11n, reg, h, qo, 0n), 8n, 8n, 11n)
+  );
+  const a3 = (
+    al_truthy(first)
+      ? xaSimdZclmulQ(a2, 9n, reg, h, qo, 17n)
+      : xaSimdZxor(xaSimdZclmulQ(a2, 11n, reg, h, qo, 17n), 9n, 9n, 11n)
+  );
+  const a4 = xaSimdZxor(xaSimdZpshufd(a3, 11n, reg, 78n), reg, reg, 11n);
+  if (al_truthy(first)) {
+    return xaSimdZclmulM(a4, 14n, reg, 10n, qko, 0n);
+  } else {
+    return xaSimdZxor(xaSimdZclmulM(a4, 11n, reg, 10n, qko, 0n), 14n, 14n, 11n);
+  }
+}
+
+/** Finish Karatsuba `zmm14 ^= zmm8 ^ zmm9`, reduce 4 lanes with `[rsp + 1472]`, and fold into xmm10 (zeroing upper 384 bits). */
+// local
+function xaSimdZghashFin(acc) {
+  const a0 = xaSimdZtern(acc, 14n, 8n, 9n, 150n);
+  const a1 = xaSimdZxor(xaSimdZxor(xaSimdZsrldq(xaSimdZslldq(a0, 12n, 14n, 8n), 14n, 14n, 8n), 8n, 8n, 12n), 9n, 9n, 14n);
+  const a2 = xaSimdZxor(xaSimdZpshufd(xaSimdEvm(a1, 2n, 1n, 3n, 0n, 8n, 68n, 12n, 4n, 1472n, 64n, 0n), 8n, 8n, 78n), 8n, 8n, 12n);
+  const a3 = xaSimdZtern(xaSimdZpshufd(xaSimdEvm(a2, 2n, 1n, 3n, 0n, 8n, 68n, 12n, 4n, 1472n, 64n, 0n), 8n, 8n, 78n), 9n, 8n, 12n, 150n);
+  const a4 = xaSimdVpxorq(xaSimdEv(a3, 2n, 1n, 3n, 1n, 0n, 59n, 9n, 12n, 1n), 1n, 9n, 9n, 12n);
+  return xaSimdVpxorq(xaSimdYext32x4(a4, 12n, 9n, 1n), 0n, 10n, 9n, 12n);
+}
+
+/** Emit AES rounds `r..nr` on `zmm0..zmm2` stitched with forward GHASH instruction list `g` (`k` insns/round). */
+// local
+function xaSimdZrnd3Stitch(acc, r, nr, g, k) {
+  const m = ((r === 0n) ? 1n : 2n);
+  const o = ((r === 0n) ? 239n : ((r === nr) ? 221n : 220n));
+  const rk = (16n + r);
+  const a0 = xaSimdZ3(xaSimdZ3(xaSimdZ3(acc, m, 0n, o, 0n, 0n, rk, -1n), m, 0n, o, 1n, 1n, rk, -1n), m, 0n, o, 2n, 2n, rk, -1n);
+  const pr = xaSimdPushN(a0, g, k);
+  if ((r === nr)) {
+    return head(xaSimdPushN(head(pr), tail(pr), 1000000n));
+  } else {
+    return xaSimdZrnd3Stitch(head(pr), (r + 1n), nr, tail(pr), k);
+  }
+}
+
+/**
+ * Drain 176 B (11 blocks = 48+64+64 B, e.g. 1,200 B QUIC/TLS MTU) in one 3-quad VAES pass + single GHASH reduction.
+ * When `pre-g` is non-nil (stitched from `_zf2` seal flush), overlaps `pre-g` with the 3-quad VAES rounds!
+ */
+// local
+function xaSimdZtail11Core(acc, nr, lp, jp, preG) {
+  const a1 = xaSimdZ3(acc, 2n, 0n, 0n, 0n, 13n, 31n, -1n);
+  const a2 = xaSimdZaddd(xaSimdZbcast(xaSimdStoreU32s(a1, 0n, 256n, [3n, 0n, 0n, 0n]), 11n, 4n, 256n), 13n, 13n, 11n);
+  const a3 = xaSimdZaddd(xaSimdZ3(xaSimdZaddd(xaSimdZ3(a2, 2n, 0n, 0n, 1n, 13n, 31n, -1n), 13n, 13n, 15n), 2n, 0n, 0n, 2n, 13n, 31n, -1n), 13n, 13n, 15n);
+  const a4 = (
+    (preG === null)
+      ? xaSimdZrndN(a3, 3n, 0n, nr)
+      : (() => {
+        const gl = reverse(preG);
+        return xaSimdZrnd3Stitch(a3, 0n, nr, gl, al_div((al_len(gl) + nr), (nr + 1n)));
+      })()
+  );
+  const a5 = xaSimdYst64(xaSimdVpxorq(xaSimdYld64(a4, 4n, 6n, 0n), 1n, 12n, 0n, 4n), 2n, 0n, 12n);
+  const a6 = xaSimdXst64(xaSimdVpxorq(xaSimdXld64(xaSimdEv(a5, 2n, 1n, 3n, 0n, 0n, 57n, 0n, 11n, 2n), 5n, 6n, 32n), 0n, 14n, 11n, 5n), 2n, 32n, 14n);
+  const a7 = xaSimdZst(xaSimdZxor(xaSimdZld(a6, 6n, 6n, 48n), 1n, 1n, 6n), 2n, 48n, 1n);
+  const a8 = xaAsm(
+    xaSimdZst(xaSimdZxor(xaSimdZld(a7, 7n, 6n, 112n), 2n, 2n, 7n), 2n, 112n, 2n),
+    cmpRi(9n, 0n),
+    jcc("ne", (lp + "_zt11h"))
+  );
+  const a9 = xaAsm(
+    xaSimdVmovq64(xaSimdVmovq64(xaSimdVmovq64(xaSimdVmovq64(a8, 1n, 4n, 12n), 0n, 5n, 14n), 2n, 6n, 1n), 2n, 7n, 2n),
+    label((lp + "_zt11h"))
+  );
+  const a10 = xaSimdEv(xaSimdEv(xaSimdYext32x4(xaSimdEv(xaSimdZxor(a9, 12n, 12n, 12n), 2n, 1n, 3n, 0n, 12n, 56n, 12n, 4n, 1n), 11n, 4n, 1n), 2n, 1n, 3n, 0n, 12n, 56n, 12n, 11n, 2n), 2n, 1n, 3n, 0n, 12n, 56n, 5n, 5n, 3n);
+  const a11 = xaSimdZghashFin(xaSimdZghashQ(xaSimdZghashQ(xaSimdZghashQ(a10, 5n, 1n, true, nr, 2n), 6n, 2n, null, nr, 0n), 7n, 3n, null, nr, 0n));
+  return xaAsm(a11, addRi(6n, 176n), addRi(2n, 176n), subRi(1n, 176n), jmp((jp + "_zt4")));
+}
+
+/** Exported stitched 11-block tail for `_zf2` seal flush (overlaps pending Q0..Q3 GHASH with the 176 B VAES rounds). */
+function xaAeadGcmZtail11Stitched(acc, nr, p, preG) {
+  return xaSimdZtail11Core(acc, nr, (p + "_sf"), p, preG);
+}
+
+/** Drain 176 B (11 blocks) when `rcx >= 176`, else branch to `_zt8`. */
+// local
+function xaSimdZtail11(acc, nr, p) {
+  return xaSimdZtail11Core(xaAsm(acc, cmpRi(1n, 176n), jcc("b", (p + "_zt8"))), nr, p, p, null);
+}
+
+/** Drain 64..255 B remainders inside AVX-512 GCM (`176 B` 11-block, `128 B` 8-block, `64 B` 4-block) before `zexit`. */
+function xaAeadGcmZtail(acc, nr, p) {
+  const a0 = xaAsm(xaSimdZtail11(acc, nr, p), label((p + "_zt8")), cmpRi(1n, 128n), jcc("b", (p + "_zt4")));
+  const a1 = xaSimdZaddd(xaSimdZ3(xaSimdZaddd(xaSimdZ3(a0, 2n, 0n, 0n, 0n, 13n, 31n, -1n), 13n, 13n, 15n), 2n, 0n, 0n, 1n, 13n, 31n, -1n), 13n, 13n, 15n);
+  const a2 = xaSimdZrndN(a1, 2n, 0n, nr);
+  const a3 = xaSimdZst(xaSimdZxor(xaSimdZld(a2, 6n, 6n, 0n), 0n, 0n, 6n), 2n, 0n, 0n);
+  const a4 = xaAsm(
+    xaSimdZst(xaSimdZxor(xaSimdZld(a3, 7n, 6n, 64n), 1n, 1n, 7n), 2n, 64n, 1n),
+    cmpRi(9n, 0n),
+    jcc("ne", (p + "_zt8h"))
+  );
+  const a5 = xaAsm(xaSimdVmovq64(xaSimdVmovq64(a4, 2n, 6n, 0n), 2n, 7n, 1n), label((p + "_zt8h")));
+  const a6 = xaAsm(
+    xaSimdZghashFin(xaSimdZghashQ(xaSimdZghashQ(a5, 6n, 2n, true, nr, 1n), 7n, 3n, null, nr, 0n)),
+    addRi(6n, 128n),
+    addRi(2n, 128n),
+    subRi(1n, 128n),
+    label((p + "_zt4")),
+    cmpRi(1n, 64n),
+    jcc("b", (p + "_zt_done"))
+  );
+  const a7 = xaSimdZrndN(xaSimdZaddd(xaSimdZ3(a6, 2n, 0n, 0n, 0n, 13n, 31n, -1n), 13n, 13n, 15n), 1n, 0n, nr);
+  const a8 = xaAsm(
+    xaSimdZst(xaSimdZxor(xaSimdZld(a7, 4n, 6n, 0n), 0n, 0n, 4n), 2n, 0n, 0n),
+    cmpRi(9n, 0n),
+    jcc("ne", (p + "_zt4h"))
+  );
+  const a9 = xaAsm(xaSimdVmovq64(a8, 2n, 4n, 0n), label((p + "_zt4h")));
+  return xaAsm(
+    xaSimdZghashFin(xaSimdZghashQ(a9, 4n, 3n, true, nr, 1n)),
+    addRi(6n, 64n),
+    addRi(2n, 64n),
+    subRi(1n, 64n),
+    label((p + "_zt_done"))
+  );
 }
 
 /** Keccak rho rotation count of lane i = x + 5y. */

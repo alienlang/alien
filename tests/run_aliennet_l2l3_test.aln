@@ -209,7 +209,12 @@
          (ok (chk (is-err-eq (l2/l2l3-eth-parse f-qinq facts) "eth_vlan") "eth drop 802.1ad QinQ" ok))
          (ok (chk (is-err-eq (l2/l2l3-eth-parse f-mcast facts) "eth_dst") "eth drop multicast dst" ok))
          (ok (chk (is-err-eq (l2/l2l3-eth-parse f-other facts) "eth_dst") "eth drop foreign unicast dst" ok))
-         (ok (chk (is-err-eq (l2/l2l3-eth-parse f-ipv6 facts) "eth_type") "eth drop IPv6 ethertype" ok)))
+         (ok (chk (is-err-eq (l2/l2l3-eth-parse f-ipv6 facts) "eth_type") "eth drop IPv6 ethertype" ok))
+         (bad-mac-facts (l2/make-linkfacts-virtio 1 1 t "" (l2/linkfacts-ipv4 facts) 24 1500))
+         (ok (chk (is-err-eq (l2/l2l3-eth-parse f-bcast-arp bad-mac-facts) "eth_ifc_mac")
+                  "eth v1 drop invalid interface MAC" ok))
+         (ok (chk (is-err-eq (l2/l2l3-eth-parse-v2 f-bcast-arp bad-mac-facts) "eth_ifc_mac")
+                  "eth v2 drop invalid interface MAC" ok)))
     (if ok (progn (print "[PASS] Ethernet II: length bounds, dst/broadcast ARP-only, VLAN/QinQ and ethertype drops") t) nil)))
 
 ;; Verify zero-padding from logical length with a dirty 1536 B reused TX buffer for UDP and ARP.

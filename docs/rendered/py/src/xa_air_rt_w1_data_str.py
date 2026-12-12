@@ -7505,7 +7505,7 @@ def xa_air_rt_w1d_u8_2d_b():
                                     sym("i64"),
                                     [sym("i64->ptr"), sym("obj")],
                                     0,
-                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0], -5]
+                                    [sym("or"), [sym("shl"), sym("total"), 8], 248]
                                 ]
                             ]
                         ]
@@ -7776,7 +7776,7 @@ def xa_air_rt_w1d_u8_2d_b():
                                     sym("i64"),
                                     [sym("i64->ptr"), sym("obj")],
                                     0,
-                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0], -5]
+                                    [sym("or"), [sym("shl"), sym("total"), 8], 248]
                                 ]
                             ]
                         ]

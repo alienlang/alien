@@ -4485,13 +4485,14 @@ func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, srng any
 		alEq(xaAirVOpTag(alHead(alTail(args))), alSym("var")) &&
 		alEq(xaAirVOpTag(nth(2, args)), alSym("imm-i"))) {
 		v := xaAirVOpArg1(alHead(alTail(args)))
+		rv := xaAirOptDpRefGet(v, ptrM)
 		off := xaAirVOpArg1(nth(2, args))
 		if (!(alTruthy(xaAirVTypeIsP(xaAirVValType(v, valtbl), "val")))) {
 			return nil
 		} else if alEqual(off, -5) {
-			return alCons(alPut(ptrM, alCat("hdr:", d0), v), srng)
+			return alCons(alPut(ptrM, alCat("hdr:", d0), rv), srng)
 		} else if (alEqual(off, 3) &&
-			(((alLen(ptrM) > 0) && alHas(ptrM, alCat("s104:", v))) ||
+			(((alLen(ptrM) > 0) && (alHas(ptrM, alCat("s104:", v)) || alHas(ptrM, alCat("s104:", rv)))) ||
 				alTruthy(xaAirOptLSrLenLoadFit61P(args, valtbl)))) {
 			return alCons(ptrM, alPut(srng, d0, alCons(0, 1152921504606846975)))
 		} else if (alEqual(off, 6) && alTruthy(xaAirOptLSrLenLoadFit61P(args, valtbl))) {
@@ -4532,7 +4533,7 @@ func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, srng any
 	}
 }
 
-// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 func xaAirOptDpSub104Edge(cinfo any, ptrM any) any {
 	if ((alLen(ptrM) == 0) || (!pairp(cinfo))) {
 		return ptrM
@@ -4542,9 +4543,13 @@ func xaAirOptDpSub104Edge(cinfo any, ptrM any) any {
 		ta := xaAirVOpTag(a)
 		tb := xaAirVOpTag(b)
 		sn := func() any {
-			if (alEq(ta, alSym("var")) && alEq(tb, alSym("imm-i")) && alEqual(xaAirVOpArg1(b), 104)) {
+			if (alEq(ta, alSym("var")) &&
+				alEq(tb, alSym("imm-i")) &&
+				alTruthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(b)))) {
 				return xaAirVOpArg1(a)
-			} else if (alEq(tb, alSym("var")) && alEq(ta, alSym("imm-i")) && alEqual(xaAirVOpArg1(a), 104)) {
+			} else if (alEq(tb, alSym("var")) &&
+				alEq(ta, alSym("imm-i")) &&
+				alTruthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(a)))) {
 				return xaAirVOpArg1(b)
 			} else {
 				return nil
@@ -4644,7 +4649,6 @@ func xaBeX64OvfCollectDefs(xs any, defs any) any {
 }
 
 // True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
-// local
 func xaBeX64R11ExtClobberP(tgt any, defs any) any {
 	return (stringp(tgt) &&
 		(!(alHas(defs, tgt))) &&
@@ -5216,7 +5220,7 @@ func xaBeX64TcOvfFindSlots(xs any, refLbls any, wrCnt any, badSlot any, regM any
 
 // Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 // local
-func xaBeX64TcOvfRewrite(xs any, slotM any, defs any, acc any) any {
+func xaBeX64TcOvfRewrite(xs any, slotM any, lblM any, defs any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
@@ -5231,19 +5235,21 @@ func xaBeX64TcOvfRewrite(xs any, slotM any, defs any, acc any) any {
 				n1 := alHead(r1)
 				return ((alHead(n1) == 3) && (nth(1, n1) == 5) && (nth(3, n1) == 11) && alHas(slotM, nth(2, n1)))
 			}()) &&
-			alTruthy(xaBeX64R11DeadAtP(alTail(r1), defs))) {
-			return xaBeX64TcOvfRewrite(alTail(r1), slotM, defs, acc)
+			(alTruthy(xaBeX64R11DeadAtP(alTail(r1), defs)) ||
+				alTruthy(xaBeX64R11DeadCfgP(alTail(r1), lblM, defs)))) {
+			return xaBeX64TcOvfRewrite(alTail(r1), slotM, lblM, defs, acc)
 		} else if ((op == 3) && (nth(1, ins) == 5) && alHas(slotM, nth(2, ins))) {
-			return xaBeX64TcOvfRewrite(r1, slotM, defs, acc)
+			return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, acc)
 		} else if ((op == 2) && (nth(2, ins) == 5) && alHas(slotM, nth(3, ins))) {
 			return xaBeX64TcOvfRewrite(
 				r1,
 				slotM,
+				lblM,
 				defs,
 				alCons([]any{70, nth(1, ins), alGet(slotM, nth(3, ins))}, acc),
 			)
 		} else {
-			return xaBeX64TcOvfRewrite(r1, slotM, defs, alCons(ins, acc))
+			return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, alCons(ins, acc))
 		}
 	}
 }
@@ -5266,7 +5272,7 @@ func xaBeX64TcOvfLeafFwd(ir any) any {
 				if (alLen(slotM) == 0) {
 					return ir
 				} else {
-					return xaBeX64TcOvfRewrite(ir, slotM, defs, nil)
+					return xaBeX64TcOvfRewrite(ir, slotM, xaBeX64TcOvfLblTails(ir), defs, nil)
 				}
 			}
 		}

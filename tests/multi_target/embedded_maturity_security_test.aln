@@ -11,6 +11,41 @@
   (let ((r (sh/exec-cmd (list "uname" flag) "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
+;; Verify that with-arena evacuation honors ALIEN_MAX_HEAP and --gc-max-heap instead of mapping an uncapped 1 MiB old-gen.
+(def- check-arena-evac-heap-cap ((work str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (cat work "/arena_oom_cap.aln"))
+         (_ (write-file src
+              (cat "(def- grow ((i i64) (n i64) (acc list)) -> i64\n"
+                   "  (if (fx>= i n) (len acc) (grow (fx+ i 1) n (cons (with-arena (u8-vec-make 16384 7)) acc))))\n"
+                   "(def main () -> i64 !io (print (grow 0 40 nil)) 0)\n")))
+         (xbin (cat work "/arena_oom_x64"))
+         (fx64
+           (if (not (equal arch "x86_64"))
+             0
+             (let* ((c0 (sh/exec-cmd (list "build/alien" "-O2" "--file" src "--out-elf" xbin) ""))
+                    (r0 (if (fx= (at c0 0) 0)
+                          (sh/exec-env (list (cons "ALIEN_MAX_HEAP" "262144"))
+                                       (list xbin "--call" "main" "--gc-size" "65536") "")
+                          (vec 0 "" (at c0 2)))))
+               (if (and (fx= (at c0 0) 0) (not (fx= (at r0 0) 0)) (s/contains (cat (at r0 1) (at r0 2)) "Out of memory"))
+                 (progn (print "[PASS] with-arena evacuation honors ALIEN_MAX_HEAP=262144 cap with OOM") 0)
+                 (progn (print-err (cat "[FAIL] arena evac cap did not OOM: rc=" (str (at r0 0)) " " (at r0 1) (at r0 2))) 1)))))
+         (abin (cat work "/arena_oom_a64"))
+         (ca (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--gc-max-heap" "262144"
+                                "--file" src "--out-elf" abin) ""))
+         (a64-native (or (equal arch "aarch64") (equal arch "arm64")))
+         (qemu (if a64-native nil (sh/which "qemu-aarch64")))
+         (fa64 (cond
+                 ((not (fx= (at ca 0) 0)) (print-err (cat "[FAIL] aarch64 compile arena oom test: " (at ca 2))) 1)
+                 ((and (not a64-native) (null qemu)) 0)
+                 (t (let* ((cmd (if a64-native (list abin "--call" "main" "--gc-size" "65536")
+                                  (list qemu abin "--call" "main" "--gc-size" "65536")))
+                           (ra (sh/exec-cmd cmd "")))
+                      (if (and (not (fx= (at ra 0) 0)) (s/contains (cat (at ra 1) (at ra 2)) "Out of memory"))
+                        (progn (print "[PASS] aarch64 with-arena evacuation honors --gc-max-heap 256 KiB with OOM") 0)
+                        (progn (print-err (cat "[FAIL] aarch64 arena evac cap: rc=" (str (at ra 0)) " " (at ra 2))) 1)))))))
+    (fx+ fx64 fa64)))
+
 ;; Verify `--gc-max-heap` baked caps and `ALIEN_MAX_HEAP` runtime overrides on Linux x86-64 and AArch64 ELFs.
 ;; Skips cleanly on non-Linux hosts (e.g. Darwin) where Linux ELF execution is unavailable.
 (def- check-hard-heap-cap ((work str) (os str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
@@ -68,7 +103,7 @@
                           (progn (print (cat "[PASS] aarch64 --gc-max-heap 512 KiB fails closed with OOM ("
                                              (if a64-native "native" "qemu-aarch64") ")")) 0)
                           (progn (print-err (cat "[FAIL] aarch64 cap did not OOM: rc=" (str (at ra 0)) " " (at ra 2))) 1)))))))
-      (fx+ fx64 fa64))))
+      (fx+ (fx+ fx64 fa64) (check-arena-evac-heap-cap work arch)))))
 
 ;; Compile all 4 embedded modules to host Linux ELF `--lib` objects, link a C fuzz harness, and exercise
 ;; 61-bit signed fixnum edges plus out-of-range hostile int64 inputs and `alien_last_error()` clear/set recovery.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 108 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 111 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -354,6 +354,13 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
+  else if constexpr (requires { x.is_f64(); }) return x.is_f64();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -684,10 +691,16 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     }
   } else if (al_eq(kind, al_sym("alloc"))) {
     const auto sz = al_nth(int64_t{2}, op);
-    if ((sz >= int64_t{8}) && (sz <= int64_t{128}) && ((sz & int64_t{7}) == int64_t{0})) {
+    if (!(al_is_int(sz) &&
+      (!al_is_f64(sz)) &&
+      (sz > int64_t{0}) &&
+      (sz <= int64_t{4294967288LL}) &&
+      ((sz & int64_t{7}) == int64_t{0}))) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: invalid Win64 unwind alloc size: ", al_str(sz))));
+    } else if ((sz >= int64_t{8}) && (sz <= int64_t{128})) {
       const auto info = al_fx_sub(al_shr(sz, int64_t{3}), int64_t{1});
       return al_cons((off | al_shl((int64_t{2} | al_shl(info, int64_t{4})), int64_t{8})), slots_rev);
-    } else if ((sz > int64_t{128}) && (sz <= int64_t{524280}) && ((sz & int64_t{7}) == int64_t{0})) {
+    } else if (sz <= int64_t{524280}) {
       const auto s0 = (off | al_shl(int64_t{1}, int64_t{8}));
       const auto s1 = al_shr(sz, int64_t{3});
       return al_cons(s1, al_cons(s0, slots_rev));
@@ -700,15 +713,23 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else if (al_eq(kind, al_sym("save-xmm128"))) {
     const auto xmm = (al_nth(int64_t{2}, op) & int64_t{15});
     const auto disp = al_nth(int64_t{3}, op);
-    const auto scaled = al_shr(disp, int64_t{4});
-    if (scaled <= int64_t{65535}) {
-      const auto s0 = (off | al_shl((int64_t{8} | al_shl(xmm, int64_t{4})), int64_t{8}));
-      return al_cons(scaled, al_cons(s0, slots_rev));
+    if (!(al_is_int(disp) &&
+      (!al_is_f64(disp)) &&
+      (disp >= int64_t{0}) &&
+      (disp <= int64_t{4294967280LL}) &&
+      ((disp & int64_t{15}) == int64_t{0}))) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: ", al_str(disp))));
     } else {
-      const auto s0 = (off | al_shl((int64_t{9} | al_shl(xmm, int64_t{4})), int64_t{8}));
-      const auto s1 = (disp & int64_t{65535});
-      const auto s2 = (al_shr(disp, int64_t{16}) & int64_t{65535});
-      return al_cons(s2, al_cons(s1, al_cons(s0, slots_rev)));
+      const auto scaled = al_shr(disp, int64_t{4});
+      if (scaled <= int64_t{65535}) {
+        const auto s0 = (off | al_shl((int64_t{8} | al_shl(xmm, int64_t{4})), int64_t{8}));
+        return al_cons(scaled, al_cons(s0, slots_rev));
+      } else {
+        const auto s0 = (off | al_shl((int64_t{9} | al_shl(xmm, int64_t{4})), int64_t{8}));
+        const auto s1 = (disp & int64_t{65535});
+        const auto s2 = (al_shr(disp, int64_t{16}) & int64_t{65535});
+        return al_cons(s2, al_cons(s1, al_cons(s0, slots_rev)));
+      }
     }
   } else {
     return slots_rev;
@@ -947,6 +968,19 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
+/// Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
+// local
+[[nodiscard]] AlVal xa_obj_coff_chk_rel32(auto val, auto sname) {
+  if (al_is_int(val) &&
+    (!al_is_f64(val)) &&
+    (val >= int64_t{-2147483648}) &&
+    (val <= int64_t{2147483647})) {
+    return val;
+  } else {
+    throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: 32-bit relocation addend out of range for ", al_cat(al_str(sname), al_cat(": ", al_str(val))))));
+  }
+}
+
 /// Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
 [[nodiscard]] AlVal xa_obj_coff_proc_trelocs(auto trelocs, auto text_sz, auto local_m, auto ext_m, auto patch_m, auto acc) {
   if (al_is_null(trelocs)) {
@@ -971,7 +1005,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         if (al_is_null(sidx)) {
           throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: undefined external symbol: ", sname)));
         } else {
-          const auto pm1 = al_if((!(addend == int64_t{0})), [&]() { return xa_obj_coff_patch_u32(patch_m, off, addend); }, [&]() { return patch_m; });
+          const auto a32 = xa_obj_coff_chk_rel32(addend, sname);
+          const auto pm1 = al_if((!(a32 == int64_t{0})), [&]() { return xa_obj_coff_patch_u32(patch_m, off, a32); }, [&]() { return patch_m; });
           return xa_obj_coff_proc_trelocs(
             al_tail(trelocs),
             text_sz,
@@ -987,7 +1022,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: undefined local symbol: ", sname)));
         } else {
           const auto sidx = al_head(hit);
-          const auto inl = (al_tail(hit) + addend);
+          const auto inl = xa_obj_coff_chk_rel32((al_tail(hit) + addend), sname);
           const auto pm1 = xa_obj_coff_patch_u32(patch_m, off, inl);
           return xa_obj_coff_proc_trelocs(
             al_tail(trelocs),
@@ -3571,11 +3606,65 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
+/// Count total non-f64 (GPR) parameters in `params`.
+// local
+[[nodiscard]] AlVal xa_be_x64_leaf_cnt_gpr(auto params, auto n) {
+  if (al_is_null(params)) {
+    return n;
+  } else {
+    return xa_be_x64_leaf_cnt_gpr(
+      al_tail(params),
+      al_if(al_equal(xa_be_x64_param_fty(al_head(params)), "f64"), [&]() { return n; }, [&]() { return al_fx_add(n, int64_t{1}); })
+    );
+  }
+}
+
+/// Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
+/// (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
+// local
+[[nodiscard]] AlVal xa_be_x64_leaf_chk_i64_or_loop(auto params, auto gi, auto seen_i64, auto acc) {
+  if (al_is_null(params)) {
+    if (al_truthy(seen_i64)) {
+      return al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{0}), al_cons(al_list(int64_t{35}, int64_t{0}, int64_t{61}), acc));
+    } else {
+      return acc;
+    }
+  } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
+    if (al_equal(fty, "f64")) {
+      return xa_be_x64_leaf_chk_i64_or_loop(al_tail(params), gi, seen_i64, acc);
+    } else {
+      const auto reg = al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}));
+      if (al_equal(fty, "i64") || al_equal(fty, "int")) {
+        const auto a1 = al_if(al_truthy(seen_i64), [&]() { return al_cons(al_list(int64_t{25}, int64_t{0}, int64_t{9}), al_cons(al_list(int64_t{148}, int64_t{9}, reg, int64_t{10}, int64_t{0}, int64_t{0}), acc)); }, [&]() { return al_cons(al_list(int64_t{148}, int64_t{0}, reg, int64_t{10}, int64_t{0}, int64_t{0}), acc); });
+        return xa_be_x64_leaf_chk_i64_or_loop(al_tail(params), al_fx_add(gi, int64_t{1}), true, a1);
+      } else if (al_equal(fty, "u64") || al_equal(fty, "c-ptr")) {
+        const auto a1 = al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{9}), al_cons(al_list(int64_t{35}, int64_t{9}, int64_t{60}), al_cons(al_list(int64_t{1}, int64_t{9}, reg), acc)));
+        return xa_be_x64_leaf_chk_i64_or_loop(al_tail(params), al_fx_add(gi, int64_t{1}), seen_i64, a1);
+      } else {
+        return xa_be_x64_leaf_chk_i64_or_loop(
+          al_tail(params),
+          al_fx_add(gi, int64_t{1}),
+          seen_i64,
+          acc
+        );
+      }
+    }
+  }
+}
+
 /// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 [[nodiscard]] AlVal xa_be_x64_leaf_chk_args_td(auto params, auto win64_p, auto acc) {
-  const auto use_bias = (xa_be_x64_leaf_cnt_i64(params, int64_t{0}) >= int64_t{2});
+  const auto ni64 = xa_be_x64_leaf_cnt_i64(params, int64_t{0});
+  const auto use_bias = (ni64 >= int64_t{2});
   const auto a0 = al_if(al_truthy(use_bias), [&]() { return al_cons(al_list(int64_t{4}, int64_t{10}, int64_t{1152921504606846976LL}), acc); }, [&]() { return acc; });
-  return xa_be_x64_leaf_chk_loop_td(params, int64_t{0}, int64_t{0}, win64_p, use_bias, a0);
+  if (al_truthy(use_bias) &&
+    (!al_truthy(win64_p)) &&
+    (xa_be_x64_leaf_cnt_gpr(params, int64_t{0}) <= int64_t{5})) {
+    return xa_be_x64_leaf_chk_i64_or_loop(params, int64_t{0}, nullptr, a0);
+  } else {
+    return xa_be_x64_leaf_chk_loop_td(params, int64_t{0}, int64_t{0}, win64_p, use_bias, a0);
+  }
 }
 
 /// Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so

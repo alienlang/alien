@@ -1909,16 +1909,19 @@ function xaGtypCheckModLim(names, funs, tops, ft2, st0, msets, wlim) {
   );
   const fnidx = ((ft2 === null) ? null : xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, new Map()));
   const st0a = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", hasUstd), " ?has-struct-data", hasSd);
-  const st0b = (
-    al_truthy(hasGen)
-      ? xaGtypWithFnNoms(
-        keys,
-        xaGtypWithPidNoms(
+  const st0b = xaGtypWithNtNoms(
+    keys,
+    (
+      al_truthy(hasGen)
+        ? xaGtypWithFnNoms(
           keys,
-          xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, mapPut(st0a, " ?gtyp-msets", msets)))
+          xaGtypWithPidNoms(
+            keys,
+            xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, mapPut(st0a, " ?gtyp-msets", msets)))
+          )
         )
-      )
-      : st0a
+        : st0a
+    )
   );
   const evtbl = (al_truthy(hasGen) ? xaGtypEffvarTbl(keys, st0b) : null);
   const st0_2 = ((evtbl === null) ? st0b : mapPut(st0b, " ?effcov", evtbl));
@@ -3155,7 +3158,13 @@ function xaInferTypesModChkSubset(mod, chkNames) {
                       ? strictP
                       : al_or(
                         xaSbHasP(" ?has_gen", st0),
-                        () => al_or(xaSbHasP(" ?has_ho", st0), () => xaSbHasP(" ?has_ho_strong", st0))
+                        () => al_or(
+                          xaSbHasP(" ?has_ho", st0),
+                          () => al_or(
+                            xaSbHasP(" ?has_ho_strong", st0),
+                            () => (al_truthy(xaNteNeededP(st0)) ? al_bool((xaSbHasP(" ?nt_erased", st0) === null)) : null)
+                          )
+                        )
                       )
                   ))
                     ? (al_bool((st0 === null)) || al_bool((xaSbHasP(" ?o2_transformed", st0) === null)))
@@ -3469,16 +3478,19 @@ function xaGtypCheckModLimSub(names, chkNames, funs, tops, ft2, st0, msets, wlim
   );
   const fnidx = ((ft2 === null) ? null : xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, new Map()));
   const st0a = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", hasUstd), " ?has-struct-data", hasSd);
-  const st0b = (
-    al_truthy(hasGen)
-      ? xaGtypWithFnNoms(
-        keys,
-        xaGtypWithPidNoms(
+  const st0b = xaGtypWithNtNoms(
+    keys,
+    (
+      al_truthy(hasGen)
+        ? xaGtypWithFnNoms(
           keys,
-          xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, mapPut(st0a, " ?gtyp-msets", msets)))
+          xaGtypWithPidNoms(
+            keys,
+            xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, mapPut(st0a, " ?gtyp-msets", msets)))
+          )
         )
-      )
-      : st0a
+        : st0a
+    )
   );
   const evtbl = (al_truthy(hasGen) ? xaGtypEffvarTbl(keys, st0b) : null);
   const st0_2 = ((evtbl === null) ? st0b : mapPut(st0b, " ?effcov", evtbl));

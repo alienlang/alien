@@ -805,7 +805,7 @@ def xa_dwc_step_frame(st, pk, a64):
     elif al_equal(__xar_case_k, 3):
         return xa_dwc_st((-1 if (sp < 0) else al_wrap((sp + a))), fp, sv)
     elif al_equal(__xar_case_k, 4):
-        return xa_dwc_st((-1 if (sp < a) else al_wrap((sp - a))), fp, sv)
+        return xa_dwc_st((-1 if ((sp < 0) or (sp < a)) else al_wrap((sp - a))), fp, sv)
     elif al_equal(__xar_case_k, 5):
         return xa_dwc_st(sp, sp, lost)
     elif al_equal(__xar_case_k, 6):

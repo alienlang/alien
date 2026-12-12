@@ -328,28 +328,36 @@ xa_gtyp_eff_erase_args_bad_p(Name, Mode, Args, Idx, Subst) ->
             end
     end.
 
-%% Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-%% contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
-%% (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
+%% Wrapper testing whether collapsing `t1` (`("g"/"m" name args)` or `("vn" ...)`) to a bare type string discards an
+%% invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+%% (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
 xa_gtyp_eff_erase_bad_p(T1, Subst) ->
-    case (is_list(T1) andalso T1 =/= []) of
+    case case al_truthy(xa_gtyp_vn_p(T1)) of
         true ->
-            case ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) of
+            xa_gtyp_eff_claim_neg_p(al_nth(2, T1), Subst);
+        false -> nil
+    end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (is_list(T1) andalso T1 =/= []) of
                 true ->
-                    case xa_gtyp_eff_erase_args_bad_p(
-                        al_nth(1, T1),
-                        xa_gtyp_inv_mode(al_nth(1, T1)),
-                        al_nth(2, T1),
-                        0,
-                        Subst
-                    ) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            xa_gtyp_erase_neg_p(T1, Subst)
+                    case ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) of
+                        true ->
+                            case xa_gtyp_eff_erase_args_bad_p(
+                                al_nth(1, T1),
+                                xa_gtyp_inv_mode(al_nth(1, T1)),
+                                al_nth(2, T1),
+                                0,
+                                Subst
+                            ) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    xa_gtyp_erase_neg_p(T1, Subst)
+                            end;
+                        false -> nil
                     end;
                 false -> nil
-            end;
-        false -> nil
+            end
     end.
 
 %% Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2535,6 +2535,40 @@ func xaRefRwDef(f any, rtab any, tnames any) any {
 	return alCons(alHead(f), alCons(hdr, alCons(nps, nrest)))
 }
 
+// Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
+// nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
+func xaRefPromoteFields(fs any, tnames any, tpset any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else if (!pairp(fs)) {
+		return xaRevPrepend(acc, fs)
+	} else {
+		sp := alHead(fs)
+		bare := (symbolp(sp) && (!(sp == nil)) && (!(alEq(sp, true))))
+		if (bare == nil) {
+			return xaRefPromoteFields(alTail(fs), tnames, tpset, alCons(sp, acc))
+		} else {
+			fnm := xaRefLow(sp)
+			ar := xaSbGetVal(fnm, tnames)
+			prom := func() any {
+				if numberp(ar) {
+					return alEqual(ar, 0)
+				} else if ((!(xaSbHasP(fnm, tpset) == nil)) && (alLen(fnm) > 0) && (!(alEqual(alAt(fnm, 0), 33)))) {
+					return true
+				} else {
+					return xaMacPromotableBuiltinP(fnm)
+				}
+			}()
+			return xaRefPromoteFields(
+				alTail(fs),
+				tnames,
+				tpset,
+				alCons(func() any { if alTruthy(prom) { return []any{alSym(fnm), sp} }; return sp }(), acc),
+			)
+		}
+	}
+}
+
 // Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
 // predicate the generated constructor, updater and accessor read. The old grouped field list
 // `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
@@ -2543,7 +2577,8 @@ func xaRefRwStruct(f any, rtab any, tnames any) any {
 	hdr := nth(1, f)
 	tpset := xaRefHdrTpset(hdr)
 	ctx := alCat("struct ", nth(0, xaParseTypeHdr(hdr, "Struct error")))
-	fs := func() any { if alTruthy(xaRefStructGroupedP(f, tnames, tpset)) { return nth(2, f) }; return alTail(alTail(f)) }()
+	fs0 := func() any { if alTruthy(xaRefStructGroupedP(f, tnames, tpset)) { return nth(2, f) }; return alTail(alTail(f)) }()
+	fs := xaRefPromoteFields(fs0, tnames, tpset, nil)
 	_hy := xaRefHyChkFields(fs, rtab, tnames, tpset, ctx)
 	return alCons(alHead(f), alCons(hdr, xaRefRwBinders(fs, rtab, tnames, tpset, ctx, nil)))
 }
@@ -2608,8 +2643,9 @@ func xaRefRwVariant(v any, rtab any, tnames any, tpset any, ctx any) any {
 	if (pairp(v) == nil) {
 		return v
 	} else {
-		_hy := xaRefHyChkFields(alTail(v), rtab, tnames, tpset, ctx)
-		return alCons(alHead(v), xaRefRwBinders(alTail(v), rtab, tnames, tpset, ctx, nil))
+		fs := xaRefPromoteFields(alTail(v), tnames, tpset, nil)
+		_hy := xaRefHyChkFields(fs, rtab, tnames, tpset, ctx)
+		return alCons(alHead(v), xaRefRwBinders(fs, rtab, tnames, tpset, ctx, nil))
 	}
 }
 

@@ -676,6 +676,39 @@
     ((null (cdr xs)) (car xs))
     (t (cat (car xs) "\n" (join-fails (cdr xs))))))
 
+;; Repeats unit n times into an affine !strbuf for TOML Wasm32 stack-safety checks.
+(def- rep-toml-s ((unit str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-toml-s unit (fx- n 1) (strbuf-push-str! sb unit))))
+
+;; Builds n numbered table headers [t0]\nk=1\n... for header-loop stack-safety checks.
+(def- mk-toml-hdrs ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-toml-hdrs (fx+ i 1) n
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "[t") (str i)) "]\nk = 1\n"))))
+
+;; Builds an n-entry TTable of scalar ints for formatter stack-safety checks.
+(def- mk-toml-kvs ((i i64) (n i64) (acc (list (pair str toml/TomlVal)))) -> (list (pair str toml/TomlVal))
+  (if (fx>= i n) (reverse acc)
+    (mk-toml-kvs (fx+ i 1) n (cons (cons (cat "k" (str i)) (toml/TInt (toml/make-tomlint i))) acc))))
+
+;; Verifies O(1) Wasm32 shadow-stack depth across TOML UTF-8/escape lexers, 3,000 headers, 3,000-elem arrays, and formatting.
+(def- t-wasm-stack ((tl Tally)) -> Tally
+  (let* ((u8-basic (cat "a = \"" (rep-toml-s "é" 4000 (strbuf-new 8192)) "\"\n"))
+         (ml-esc (cat "a = \"\"\"" (rep-toml-s "\\n" 4000 (strbuf-new 8192)) "\"\"\"\n"))
+         (u8-lit (cat "a = '''" (rep-toml-s "é" 4000 (strbuf-new 8192)) "'''\n"))
+         (u8-cmt (cat "# " (rep-toml-s "é" 4000 (strbuf-new 8192)) "\na = 1\n"))
+         (hdrs (mk-toml-hdrs 0 3000 (strbuf-new 32768)))
+         (arr (cat "a = [" (rep-toml-s "1," 3000 (strbuf-new 8192)) "1]\n"))
+         (big-tbl (toml/TTable (mk-toml-kvs 0 3000 nil))))
+    (->> tl
+      (ck "wasm-stack 4000-utf8 basic string" (res/ok-p (toml/toml-parse u8-basic)))
+      (ck "wasm-stack 4000-escape ml basic string" (res/ok-p (toml/toml-parse ml-esc)))
+      (ck "wasm-stack 4000-utf8 ml literal string" (res/ok-p (toml/toml-parse u8-lit)))
+      (ck "wasm-stack 4000-utf8 comment" (res/ok-p (toml/toml-parse u8-cmt)))
+      (ck "wasm-stack 3000 table headers" (res/ok-p (toml/toml-parse hdrs)))
+      (ck "wasm-stack 3001-elem array" (res/ok-p (toml/toml-parse arr)))
+      (ck "wasm-stack 3000-key format" (match (toml/toml-format big-tbl) ((res/Ok s) (fx> (len s) 25000)) ((res/Err _) nil))))))
+
 ;; Runs the complete pure TOML v1.0.0 suite and returns ALL_TESTS_PASSED or raises with failure details.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -685,7 +718,8 @@
               (t-tables-and-rules)
               (t-limits-and-api)
               (t-round74-regressions)
-              (t-string-chunk-blocks))))
+              (t-string-chunk-blocks)
+              (t-wasm-stack))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "toml_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

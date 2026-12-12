@@ -355,7 +355,7 @@ func xcaStepAlu(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     if op == "subs-r" {
         let va0 = ((n == 31 || d == n) ? nil : xcbVn(st, n))
         let needVn = (!(n == 31) && !(d == n) && va0 == nil)
-        let va = (needVn != nil ? xcbFresh(idx) : va0)
+        let va = (needVn != nil ? "n" + String(idx) : va0)
         let st2 = (needVn != nil ? xcbSetVn(st1, n, a, va) : st1)
         return (c, xcbSetFlagsXk(
             st2,
@@ -401,7 +401,7 @@ func xcaStepAddi(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
         let rn = nth(2, ins)
         let va0 = ((rn == 31 || d == rn) ? nil : xcbVn(st, rn))
         let needVn = (subP != nil && !(rn == 31) && !(d == rn) && va0 == nil)
-        let va = (needVn != nil ? xcbFresh(idx) : va0)
+        let va = (needVn != nil ? "n" + String(idx) : va0)
         let st2 = (needVn != nil ? xcbSetVn(st1, rn, a, va) : st1)
         return (c, xcbSetFlagsXk(
             st2,
@@ -443,7 +443,7 @@ func xcaStepBfm(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let immr = nth(3, ins)
     let imms = nth(4, ins)
     let a = xcaRz(st, nth(2, ins))
-    let vn = xcbVn(st, nth(2, ins))
+    let vn = (nth(2, ins) == 31 ? nil : xcbVn(st, nth(2, ins)))
     let lslK = ((!(sg != nil) && imms < 63 && (imms + 1) == immr) ? 64 - immr : -1)
     let orig = ((sg != nil && imms == 63 && immr == 3 && vn != nil) ? st[3]["h" + String(vn)] : nil)
     let nvn = (orig == nil ? xcbFresh(idx) : orig)
@@ -558,6 +558,8 @@ func xcaStepMul(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
             return xctAddsub(acc, xctMul(a, b), true)
         } else if (vsh != nil && xctKnownP(b) != nil) {
             return xcaVshiftK(op, a, xctKo(b) & ((op == "rorv32" ? 31 : 63)))
+        } else if (op == "asrv" && xctFx(a) != nil) {
+            return (xctData([a, b])).merging([4: true]) { _, new in new }
         } else if (op == "udiv32" || op == "rorv32" || xavStrStartsWithP(String(op), "crc32c") != nil) {
             return xctZext(xctData([a, b]), 32)
         } else {

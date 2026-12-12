@@ -537,6 +537,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "xa_air_opt_loop_slp.aln",
     "xa_air_opt_loop_bw.aln",
     "xa_air_opt_kb.aln",
+    "xa_air_opt_airl_c.aln",
     "xa_air_opt_airl_b.aln",
     "xa_air_opt_pwf.aln",
     "xa_air_opt_selftest.aln",

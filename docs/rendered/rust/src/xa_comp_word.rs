@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -146,6 +146,8 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![1, "rt_b_bytes_sha256_midstate", "rt_clo_bytes_sha256_midstate"]
     } else if (name == "bytes-sha256-from-midstate") {
         vec![5, "rt_b_bytes_sha256_from_midstate", "rt_clo_bytes_sha256_from_midstate"]
+    } else if (name == "bytes-sha256-slice") {
+        vec![4, "rt_b_bytes_sha256_slice", "rt_clo_bytes_sha256_slice"]
     } else if (name == "bytes-blake2b") {
         vec![3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
     } else if (name == "bytes-blake2b-param") {
@@ -345,8 +347,8 @@ pub fn xa_word_sha1_p(hn: Val, argc: Val) -> Val {
     }
 }
 
-/// The keyed HMAC-SHA256 and SHA-256 midstate builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
-/// `(bytes-sha256-midstate blk)`, and `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`.
+/// The keyed HMAC-SHA256 and SHA-256 midstate/slice builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
+/// `(bytes-sha256-midstate blk)`, `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`, and `(bytes-sha256-slice hdr data off len)`.
 pub fn xa_word_hmac_keyed_p(hn: Val, argc: Val) -> Val {
     if (hn == "bytes-hmac-sha256-init") {
         (argc == 1)
@@ -356,6 +358,8 @@ pub fn xa_word_hmac_keyed_p(hn: Val, argc: Val) -> Val {
         (argc == 1)
     } else if (hn == "bytes-sha256-from-midstate") {
         (argc == 5)
+    } else if (hn == "bytes-sha256-slice") {
+        (argc == 4)
     } else {
         None
     }
@@ -619,7 +623,8 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
     } else if al_truthy(&(xa_word_sha1_p(hn, argc))) {
         "str"
     } else if al_truthy(&(xa_word_hmac_keyed_p(hn, argc))) {
-        if ((hn == "bytes-sha256-from-midstate") && (idx >= 3)) {
+        if (((hn == "bytes-sha256-from-midstate") && (idx >= 3)) ||
+            ((hn == "bytes-sha256-slice") && (idx >= 2))) {
             1
         } else {
             "str"
@@ -765,6 +770,7 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_hmac_sha256_mac",
         "rt_b_bytes_sha256_midstate",
         "rt_b_bytes_sha256_from_midstate",
+        "rt_b_bytes_sha256_slice",
         "rt_b_bytes_blake2b",
         "rt_b_bytes_blake2b_param",
         "rt_b_bytes_modexp_ct",
@@ -1211,6 +1217,7 @@ pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
         "rt_argon2_fill_block_avx512",
         "rt_argon2_fill_block_avx2",
         "rt_b_bytes_keccak_xof4x",
+        "rt_b_bytes_sha256_slice",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",
         "rt_fbip_i64_vec_pqmul",
@@ -1256,6 +1263,7 @@ pub fn xa_word_abi_selftest() -> Val {
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", 2))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_midstate", 1))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_from_midstate", 5))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_slice", 4))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_modexp_ct", 3))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", 4))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", 4))) &&
@@ -5359,6 +5367,30 @@ pub fn xa_word_l_sr_umulh_step(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blo
     }
 }
 
+/// Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+/// `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+// local
+fn xa_word_l_sc_hcheck_loss_p(pfacts: Val, vfacts: Val, ve: Val) -> Val {
+    if (xa_list_len(ve) >= 6) {
+        if al_truthy(&({
+                let op = (nth(5, ve)).to_string();
+                ((op == "h.check") || (op == "h.refine"))
+            })) {
+            al_or(
+                xa_air_opt_tags_has_p(pfacts, "kind"),
+                || al_or(
+                    xa_air_opt_tags_has_p(pfacts, "tag"),
+                    || al_or(xa_air_opt_tags_has_p(vfacts, "kind"), || xa_air_opt_tags_has_p(vfacts, "tag"))
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 /// params without facts), or nil if non-trivial.
 pub fn xa_word_l_sc_resolve_param(pname: Val, pty: Val, pfacts: Val, vfacts: Val, edges: Val, j: Val, bp_set: Val, b_rpo: Val, rpo_num: Val, valtbl: Val, orig_blocks: Val, mut_m: Val, subst: Val) -> Val {
@@ -5384,6 +5416,7 @@ pub fn xa_word_l_sc_resolve_param(pname: Val, pty: Val, pfacts: Val, vfacts: Val
                 al_truthy(&(xa_air_opt_l_sc_facts_compat_p(vfacts, nth(2, ve)))) &&
                 (!(al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "unique"))))) &&
                 (!(al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "young"))))) &&
+                (!(al_truthy(&(xa_word_l_sc_hcheck_loss_p(pfacts, vfacts, ve))))) &&
                 al_truthy(&(xa_air_opt_l_sc_imm_ok_p(pname, root_nm, ve, valtbl, orig_blocks, mut_m)))) {
                 root_op
             } else if (pairp(root_op) &&

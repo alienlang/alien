@@ -395,48 +395,72 @@ private fun xavA64CspArgRen(`as`: Any?, ps: List<Any?>, acc: List<Any?>, ax: Lis
             `as`.second,
             ps.second,
             run {
-                if (symbolp(`as`.first)) {
-                    val al = ax[3]
-                    val fa = xavA64CspRoot(al, `as`.first.toString(), 16L)
-                    val tp = xavA64CspRoot(al, ps.first.first, 16L)
-                    val sl = ax[6].getOrDefault(ps.first.first, -1L)
-                    val kw = ax[9].getOrDefault(fa, null)
-                    val acc0 = if (fixnump(kw) != null) Pair(Pair(Pair("k", kw), Pair("w", tp)), acc) else acc
-                    when {
-                        (!(sl == -1L) && ax[8].containsKey(tp)) -> {
-                            val a1 = Pair(Pair(sl, Pair(Pair("c", ax[8]), Pair("w", tp))), Pair(Pair(sl, Pair(Pair("v", fa), Pair("v", tp))), Pair(Pair(sl, Pair(Pair("w", fa), Pair("w", tp))), acc0)))
-                            if (uniq) {
-                                Pair(Pair(Pair("v", fa), Pair("v", tp)), Pair(Pair(Pair("w", fa), Pair("w", tp)), a1))
-                            } else {
-                                a1
+                when {
+                    symbolp(`as`.first) -> {
+                        val al = ax[3]
+                        val fa = xavA64CspRoot(al, `as`.first.toString(), 16L)
+                        val tp = xavA64CspRoot(al, ps.first.first, 16L)
+                        val sl = ax[6].getOrDefault(ps.first.first, -1L)
+                        val kw = ax[9].getOrDefault(fa, null)
+                        val acc0 = if (fixnump(kw) != null) Pair(Pair(Pair("k", kw), Pair("w", tp)), acc) else acc
+                        when {
+                            (!(sl == -1L) && ax[8].containsKey(tp)) -> {
+                                val a1 = Pair(Pair(sl, Pair(Pair("c", ax[8]), Pair("w", tp))), Pair(Pair(sl, Pair(Pair("v", fa), Pair("v", tp))), Pair(Pair(sl, Pair(Pair("w", fa), Pair("w", tp))), acc0)))
+                                if (uniq) {
+                                    Pair(Pair(Pair("v", fa), Pair("v", tp)), Pair(Pair(Pair("w", fa), Pair("w", tp)), a1))
+                                } else {
+                                    a1
+                                }
                             }
-                        }
-                        !(sl == -1L) -> {
-                            val a1 = Pair(Pair(sl, Pair(Pair("v", fa), Pair("v", tp))), Pair(Pair(sl, Pair(Pair("w", fa), Pair("w", tp))), acc0))
-                            if (uniq) {
-                                Pair(Pair(Pair("v", fa), Pair("v", tp)), Pair(Pair(Pair("w", fa), Pair("w", tp)), a1))
-                            } else {
-                                a1
+                            !(sl == -1L) -> {
+                                val a1 = Pair(Pair(sl, Pair(Pair("v", fa), Pair("v", tp))), Pair(Pair(sl, Pair(Pair("w", fa), Pair("w", tp))), acc0))
+                                if (uniq) {
+                                    Pair(Pair(Pair("v", fa), Pair("v", tp)), Pair(Pair(Pair("w", fa), Pair("w", tp)), a1))
+                                } else {
+                                    a1
+                                }
                             }
-                        }
-                        else -> {
-                            Pair(Pair(Pair("v", fa), Pair("v", tp)), Pair(Pair(Pair("w", fa), Pair("w", tp)), acc0))
+                            else -> {
+                                Pair(Pair(Pair("v", fa), Pair("v", tp)), Pair(Pair(Pair("w", fa), Pair("w", tp)), acc0))
+                            }
                         }
                     }
-                } else if (pairp(`as`.first) &&
-                    `as`.first.first == "i" &&
-                    pairp(`as`.first.second) &&
-                    fixnump(cadr(`as`.first)) != null) {
-                    val al = ax[3]
-                    val tp = xavA64CspRoot(al, ps.first.first, 16L)
-                    val sl = ax[6].getOrDefault(ps.first.first, -1L)
-                    if (!(sl == -1L)) {
-                        Pair(Pair(sl, Pair(Pair("k", cadr(`as`.first)), Pair("v", tp))), acc)
-                    } else {
+                    (pairp(`as`.first) &&
+                        `as`.first.first == "i" &&
+                        pairp(`as`.first.second) &&
+                        fixnump(cadr(`as`.first)) != null) -> {
+                        val al = ax[3]
+                        val pty = ps.first.second
+                        val n = cadr(`as`.first)
+                        val kw = run {
+                            when {
+                                pty == "val" -> {
+                                    val s = n shl 3L
+                                    if ((s shr 3L) == n) {
+                                        s
+                                    } else {
+                                        null
+                                    }
+                                }
+                                member(pty, listOf("i64", "i32", "i16", "i8", "b1")) != null -> {
+                                    n
+                                }
+                                else -> {
+                                    null
+                                }
+                            }
+                        }
+                        val tp = xavA64CspRoot(al, ps.first.first, 16L)
+                        val sl = ax[6].getOrDefault(ps.first.first, -1L)
+                        if (!(sl == -1L) && fixnump(kw) != null) {
+                            Pair(Pair(sl, Pair(Pair("k", kw), Pair("v", tp))), acc)
+                        } else {
+                            acc
+                        }
+                    }
+                    else -> {
                         acc
                     }
-                } else {
-                    acc
                 }
             },
             ax,

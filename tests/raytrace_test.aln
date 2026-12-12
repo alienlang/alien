@@ -337,8 +337,11 @@
 ;; Rendering
 ;; ---------------------------------------------------------------------------
 
+;; SHA-256 (hex) of the golden 48x36, 4 spp, depth 5, seed 7 Cornell box RGBA pixels and PNG.
+(def- golden-rgba-sha () -> str "eb9e910b600ca6bed496d488117d2873f4961b37c4b24d3fa54d6783e2b74970")
+
 ;; SHA-256 (hex) of the golden 48x36, 4 spp, depth 5, seed 7 Cornell box PNG.
-(def- golden-png-sha () -> str "0d5b351c3f95c94e7ced7f246b303e4a93c855041ecdb23e4d13c502974819ff")
+(def- golden-png-sha () -> str "6e900c0a4ef55b053407097f237f402ee28262e5b82dca7cb38ef83b19b09777")
 
 ;; Counter-based RNG vectors shared with the C, Rust, Go, Node and Python benchmark arms.
 (def- test-rng? () -> bool
@@ -369,6 +372,7 @@
                                    (equal (img/image-bytes im) (u8-vec-copy-str (u8-vec-make (len a) 0) 0 a))))
                  ((res/Err _) nil)))
           "png round trip")
+         ((not (equal (hex (sha256 a)) (golden-rgba-sha))) (cat "golden rgba mismatch: " (hex (sha256 a))))
          ((not (equal digest (golden-png-sha))) (cat "golden digest mismatch: " digest))
          (t ""))))))
 

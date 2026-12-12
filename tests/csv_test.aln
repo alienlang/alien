@@ -335,7 +335,11 @@
                            (repeat-csv-fixture "," 4095)
                            (repeat-csv-fixture "," 4096)
                            "a,--,b\n" "aa,--,b\n" "aaa,--,b\n" "aaaa,--,b\n" "aaaaa,--,b\n" "aaaaaa,--,b\n" "aaaaaaa,--,b\n"
-                           "a\"b,c\n" "\"unclosed" "\"ok\"junk,b\n" "a,\"b\"x\n")))
+                           "a\"b,c\n" "\"unclosed" "\"ok\"junk,b\n" "a,\"b\"x\n"
+                           "\"1234567\"\"x\"\n" "\"bbbbbbb\"\"\"" "q,\"1234567\"\"89abcdefghij\",r\nz,y\n"
+                           "id,\"a\"\"b\",\"0123456\"\"\"\"z\"\n2,ok\n" "a\tb,c\td\n\"x\ty\",z\n"
+                           (cat "w" (bytes-byte 195) (bytes-byte 169) "st,\"" (bytes-byte 195) (bytes-byte 169) ",\"\"x\"\n"
+                                (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) ",1\n"))))
     (and (let-check-flat tail-cases o)
          (err-has (csv/csv-parse-flat overlong-q) "max-field-bytes")
          (err-has (csv/csv-parse-flat (cat "a" (bytes-byte 31) "b,c\n")) "0x1e/0x1f")
@@ -359,6 +363,25 @@
   (if (null xs) t
     (and (flat-matches-parse? (car xs) o) (let-check-flat (cdr xs) o))))
 
+;; Builds n copies of unit into a single string for large-input stack-safety tests.
+(def- rep-csv ((unit str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-csv unit (fx- n 1) (strbuf-push-str! sb unit))))
+
+;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-row quoted flat parse and std/generic formatting.
+(def- wasm-stack-tests ((o csv/CsvOpts)) -> bool
+  (let* ((qsrc (rep-csv "\"a\",\"b\"\n" 3000 (strbuf-new 32768)))
+         (rows (vec-make 3000 (vec "a" "b")))
+         (gen-o (csv/csvopts-with-delimiter o ";")))
+    (and (match (csv/csv-parse-flat-opts qsrc o)
+           ((res/Ok ft) (fx= (csv/csvflat-nrows ft) 3000))
+           ((res/Err _) nil))
+         (match (csv/csv-format-opts rows o)
+           ((res/Ok s) (fx= (len s) 15000))
+           ((res/Err _) nil))
+         (match (csv/csv-format-opts rows gen-o)
+           ((res/Ok s) (fx= (len s) 15000))
+           ((res/Err _) nil)))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -373,4 +396,5 @@
       ((not (bom-round-trip-tests o)) "FAIL: leading BOM round trip")
       ((not (forged-opts-tests o)) "FAIL: forged CsvOpts bit-pack clamping")
       ((not (flat-table-tests o)) "FAIL: csv-parse-flat differential parity")
+      ((not (wasm-stack-tests o)) "FAIL: Wasm32 --wasm-no-tail-call stack safety")
       (t "ALL_TESTS_PASSED"))))

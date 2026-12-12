@@ -545,53 +545,42 @@
                             (make-qzz (vec-ref (scanctx-qts ctx) (i64-vec-ref (scanctx-comp-qt ctx) ci)) zz))))
         (build-scan-bds ctx zz (fx+ sj 1) (cons bd acc)))))
 
-  ;; Decodes all hi*vi blocks of component ci inside MCU (mx, my) into packed plane p0..p3.
-  (def- base-comp-grid ((ctx ScanCtx) (bds (vec BlkDec)) (y-off i64) (mx i64) (my i64) (mcu i64) (tot-mcu i64)
-                        (rst-idx i64) (todo i64) (sj i64) (ci i64) (bd BlkDec)
-                        (stride4 i64) (hi i64) (vi i64) (bx i64) (by i64) (st !i64-vec)
-                        (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec) (p3 !i32-vec)) -> (res/Result BaseScanOut str)
-    (cond
-      ((fx>= by vi)
-       (base-mcu-comps ctx bds y-off mx my mcu tot-mcu rst-idx todo (fx+ sj 1) st p0 p1 p2 p3))
-      ((fx>= bx hi)
-       (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
-                       0 (fx+ by 1) st p0 p1 p2 p3))
-      (t (let (((s1 !i64-vec) (base-decode-blk bd ci st)))
-           (if (not (fx= (i64-vec-ref s1 5) 0))
-             (res/Err (scan-err-msg (i64-vec-ref s1 5)))
-             (let* ((bxx (fx+ (fx* mx hi) bx))
-                    (byy (fx+ (fx* (fx- my y-off) vi) by))
-                    (base4 (fx+ (fx* (fxshl byy 3) stride4) (fxshl bxx 1))))
-               (cond
-                 ((fx= ci 0)
-                  (let (((q0 !i32-vec) (emit-blk-i32 p0 base4 stride4 s1)))
-                    (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
-                                    (fx+ bx 1) by s1 q0 p1 p2 p3)))
-                 ((fx= ci 1)
-                  (let (((q1 !i32-vec) (emit-blk-i32 p1 base4 stride4 s1)))
-                    (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
-                                    (fx+ bx 1) by s1 p0 q1 p2 p3)))
-                 ((fx= ci 2)
-                  (let (((q2 !i32-vec) (emit-blk-i32 p2 base4 stride4 s1)))
-                    (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
-                                    (fx+ bx 1) by s1 p0 p1 q2 p3)))
-                 (t (let (((q3 !i32-vec) (emit-blk-i32 p3 base4 stride4 s1)))
-                      (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
-                                      (fx+ bx 1) by s1 p0 p1 p2 q3))))))))))
-
-  ;; Generic MCU loop for baseline scans (supports both full-frame and single-DRI-band decoding via y-off and dri=0).
+  ;; Strictly self-tail-recursive generic MCU loop for baseline scans (O(1) stack under --wasm-no-tail-call).
+  ;; Handles both full-frame and single-DRI-band decoding via y-off and dri=0; sj/bx/by track active component block.
   (def- base-mcu-comps ((ctx ScanCtx) (bds (vec BlkDec)) (y-off i64) (mx i64) (my i64) (mcu i64) (tot-mcu i64)
-                        (rst-idx i64) (todo i64) (sj i64) (st !i64-vec) (p0 !i32-vec) (p1 !i32-vec)
-                        (p2 !i32-vec) (p3 !i32-vec)) -> (res/Result BaseScanOut str)
+                        (rst-idx i64) (todo i64) (sj i64) (bx i64) (by i64) (st !i64-vec)
+                        (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec) (p3 !i32-vec)) -> (res/Result BaseScanOut str)
     (let ((ns (scanctx-ns ctx)))
       (if (fx< sj ns)
         (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) sj))
-               (bd (vec-ref bds sj))
-               (stride4 (fxshl (i64-vec-ref (scanctx-comp-bw ctx) ci) 1))
                (hi (if (fx= ns 1) 1 (i64-vec-ref (scanctx-comp-h ctx) ci)))
                (vi (if (fx= ns 1) 1 (i64-vec-ref (scanctx-comp-v ctx) ci))))
-          (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi 0 0
-                          st p0 p1 p2 p3))
+          (cond
+            ((fx>= by vi)
+             (base-mcu-comps ctx bds y-off mx my mcu tot-mcu rst-idx todo (fx+ sj 1) 0 0 st p0 p1 p2 p3))
+            ((fx>= bx hi)
+             (base-mcu-comps ctx bds y-off mx my mcu tot-mcu rst-idx todo sj 0 (fx+ by 1) st p0 p1 p2 p3))
+            (t
+             (let (((s1 !i64-vec) (base-decode-blk (vec-ref bds sj) ci st)))
+               (if (not (fx= (i64-vec-ref s1 5) 0))
+                 (res/Err (scan-err-msg (i64-vec-ref s1 5)))
+                 (let* ((stride4 (fxshl (i64-vec-ref (scanctx-comp-bw ctx) ci) 1))
+                        (bxx (fx+ (fx* mx hi) bx))
+                        (byy (fx+ (fx* (fx- my y-off) vi) by))
+                        (base4 (fx+ (fx* (fxshl byy 3) stride4) (fxshl bxx 1))))
+                   (cond
+                     ((fx= ci 0)
+                      (let (((q0 !i32-vec) (emit-blk-i32 p0 base4 stride4 s1)))
+                        (base-mcu-comps ctx bds y-off mx my mcu tot-mcu rst-idx todo sj (fx+ bx 1) by s1 q0 p1 p2 p3)))
+                     ((fx= ci 1)
+                      (let (((q1 !i32-vec) (emit-blk-i32 p1 base4 stride4 s1)))
+                        (base-mcu-comps ctx bds y-off mx my mcu tot-mcu rst-idx todo sj (fx+ bx 1) by s1 p0 q1 p2 p3)))
+                     ((fx= ci 2)
+                      (let (((q2 !i32-vec) (emit-blk-i32 p2 base4 stride4 s1)))
+                        (base-mcu-comps ctx bds y-off mx my mcu tot-mcu rst-idx todo sj (fx+ bx 1) by s1 p0 p1 q2 p3)))
+                     (t
+                      (let (((q3 !i32-vec) (emit-blk-i32 p3 base4 stride4 s1)))
+                        (base-mcu-comps ctx bds y-off mx my mcu tot-mcu rst-idx todo sj (fx+ bx 1) by s1 p0 p1 p2 q3))))))))))
         (let ((nmcu (fx+ mcu 1)))
           (if (fx>= nmcu tot-mcu)
             (res/Ok (make-basescanout (i64-vec-ref st 0) (i64-vec-ref st 3)
@@ -605,9 +594,9 @@
                 (let (((s1 !i64-vec) (consume-rst-st (scanctx-data ctx) (scanctx-end ctx) rst-idx st)))
                   (if (not (fx= (i64-vec-ref s1 5) 0))
                     (res/Err (scan-err-msg (i64-vec-ref s1 5)))
-                    (base-mcu-comps ctx bds y-off nmx nmy nmcu tot-mcu (fxand (fx+ rst-idx 1) 7) dri 0
+                    (base-mcu-comps ctx bds y-off nmx nmy nmcu tot-mcu (fxand (fx+ rst-idx 1) 7) dri 0 0 0
                                     s1 p0 p1 p2 p3)))
-                (base-mcu-comps ctx bds y-off nmx nmy nmcu tot-mcu rst-idx (if (fx> dri 0) (fx- todo 1) 0) 0
+                (base-mcu-comps ctx bds y-off nmx nmy nmcu tot-mcu rst-idx (if (fx> dri 0) (fx- todo 1) 0) 0 0 0
                                 st p0 p1 p2 p3))))))))
 
   ;; Specialized 4:4:4 baseline MCU loop (3 components, 1x1 sampling, hoisted BlkDecs, zero ScanCtx loads).
@@ -689,7 +678,7 @@
                             (fxshl (i64-vec-ref bw 0) 1) (fxshl (i64-vec-ref bw 1) 1)
                             (fxshl (i64-vec-ref bw 2) 1) (scanctx-mcu-cols ctx) (scanctx-dri ctx)
                             y-off 0 y-off 0 tot 0 (scanctx-dri ctx) (make-scan-st pos) p0 p1 p2 p3)))
-      (t (base-mcu-comps ctx (build-scan-bds ctx zz 0 nil) y-off 0 y-off 0 tot 0 (scanctx-dri ctx) 0 (make-scan-st pos) p0 p1 p2 p3))))
+      (t (base-mcu-comps ctx (build-scan-bds ctx zz 0 nil) y-off 0 y-off 0 tot 0 (scanctx-dri ctx) 0 0 0 (make-scan-st pos) p0 p1 p2 p3))))
 
   ;; ---------------------------------------------------------------------------
   ;; Parallel restart-interval baseline decoding (exact band-end bounds + single-comp & interleaved DRI)
@@ -975,50 +964,43 @@
     (let ((u (fxand v 65535)))
       (if (fx>= u 32768) (fx- u 65536) u)))
 
-  ;; Decodes all hi*vi progressive DC blocks of one scan component inside MCU (mx, my) into 1-stride DC buffers.
-  (def- prog-dc-grid ((ctx ScanCtx) (data str) (end i64) (dc-tab i64-vec) (ah i64) (al i64) (bw i64)
-                      (mx i64) (my i64) (mcu i64) (tot-mcu i64) (rst-idx i64) (todo i64)
-                      (sj i64) (ci i64) (hi i64) (vi i64) (bx i64) (by i64)
-                      (st !i64-vec) (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec)
-                      (c3 !i32-vec)) -> (res/Result ProgDcOut str)
-    (cond
-      ((fx>= by vi)
-       (prog-dc-comps ctx data end ah al mx my mcu tot-mcu rst-idx todo (fx+ sj 1) st c0 c1 c2 c3))
-      ((fx>= bx hi)
-       (prog-dc-grid ctx data end dc-tab ah al bw mx my mcu tot-mcu rst-idx todo sj ci hi vi 0 (fx+ by 1) st c0 c1 c2 c3))
-      (t (let (((s1 !i64-vec) (prog-dc-step data end dc-tab ah al ci st)))
-           (if (not (fx= (i64-vec-ref s1 5) 0))
-             (res/Err (scan-err-msg (i64-vec-ref s1 5)))
-             (let* ((idx (fx+ (fx* (fx+ (fx* my vi) by) bw) (fx+ (fx* mx hi) bx)))
-                    (v (i64-vec-ref s1 6))
-                    (nv (if (fx= ah 0) (wrap-i16 v) (fxshl v al))))
-               (cond
-                 ((fx= ci 0)
-                  (prog-dc-grid ctx data end dc-tab ah al bw mx my mcu tot-mcu rst-idx todo sj ci hi vi (fx+ bx 1) by s1
-                                (i32-vec-set c0 idx nv) c1 c2 c3))
-                 ((fx= ci 1)
-                  (prog-dc-grid ctx data end dc-tab ah al bw mx my mcu tot-mcu rst-idx todo sj ci hi vi (fx+ bx 1) by s1
-                                c0 (i32-vec-set c1 idx nv) c2 c3))
-                 ((fx= ci 2)
-                  (prog-dc-grid ctx data end dc-tab ah al bw mx my mcu tot-mcu rst-idx todo sj ci hi vi (fx+ bx 1) by s1
-                                c0 c1 (i32-vec-set c2 idx nv) c3))
-                 (t (prog-dc-grid ctx data end dc-tab ah al bw mx my mcu tot-mcu rst-idx todo sj ci hi vi (fx+ bx 1) by s1
-                                  c0 c1 c2 (i32-vec-set c3 idx nv))))))))))
-
-  ;; MCU loop for progressive DC scans (interleaved or non-interleaved, first or refine).
+  ;; Strictly self-tail-recursive MCU loop for progressive DC scans (O(1) stack under --wasm-no-tail-call).
   (def- prog-dc-comps ((ctx ScanCtx) (data str) (end i64) (ah i64) (al i64)
                        (mx i64) (my i64) (mcu i64) (tot-mcu i64) (rst-idx i64) (todo i64)
-                       (sj i64) (st !i64-vec) (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec)
+                       (sj i64) (bx i64) (by i64) (st !i64-vec) (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec)
                        (c3 !i32-vec)) -> (res/Result ProgDcOut str)
     (let ((ns (scanctx-ns ctx)))
       (if (fx< sj ns)
         (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) sj))
-               (td (i64-vec-ref (scanctx-sc-td ctx) sj))
-               (dc-tab (vec-ref (scanctx-dc-tabs ctx) td))
-               (bw (i64-vec-ref (scanctx-comp-bw ctx) ci))
                (hi (if (fx= ns 1) 1 (i64-vec-ref (scanctx-comp-h ctx) ci)))
                (vi (if (fx= ns 1) 1 (i64-vec-ref (scanctx-comp-v ctx) ci))))
-          (prog-dc-grid ctx data end dc-tab ah al bw mx my mcu tot-mcu rst-idx todo sj ci hi vi 0 0 st c0 c1 c2 c3))
+          (cond
+            ((fx>= by vi)
+             (prog-dc-comps ctx data end ah al mx my mcu tot-mcu rst-idx todo (fx+ sj 1) 0 0 st c0 c1 c2 c3))
+            ((fx>= bx hi)
+             (prog-dc-comps ctx data end ah al mx my mcu tot-mcu rst-idx todo sj 0 (fx+ by 1) st c0 c1 c2 c3))
+            (t
+             (let* ((td (i64-vec-ref (scanctx-sc-td ctx) sj))
+                    (dc-tab (vec-ref (scanctx-dc-tabs ctx) td))
+                    ((s1 !i64-vec) (prog-dc-step data end dc-tab ah al ci st)))
+               (if (not (fx= (i64-vec-ref s1 5) 0))
+                 (res/Err (scan-err-msg (i64-vec-ref s1 5)))
+                 (let* ((bw (i64-vec-ref (scanctx-comp-bw ctx) ci))
+                        (idx (fx+ (fx* (fx+ (fx* my vi) by) bw) (fx+ (fx* mx hi) bx)))
+                        (v (i64-vec-ref s1 6))
+                        (nv (if (fx= ah 0) (wrap-i16 v) (fxshl v al))))
+                   (cond
+                     ((fx= ci 0)
+                      (prog-dc-comps ctx data end ah al mx my mcu tot-mcu rst-idx todo sj (fx+ bx 1) by s1
+                                     (i32-vec-set c0 idx nv) c1 c2 c3))
+                     ((fx= ci 1)
+                      (prog-dc-comps ctx data end ah al mx my mcu tot-mcu rst-idx todo sj (fx+ bx 1) by s1
+                                     c0 (i32-vec-set c1 idx nv) c2 c3))
+                     ((fx= ci 2)
+                      (prog-dc-comps ctx data end ah al mx my mcu tot-mcu rst-idx todo sj (fx+ bx 1) by s1
+                                     c0 c1 (i32-vec-set c2 idx nv) c3))
+                     (t (prog-dc-comps ctx data end ah al mx my mcu tot-mcu rst-idx todo sj (fx+ bx 1) by s1
+                                       c0 c1 c2 (i32-vec-set c3 idx nv))))))))))
         (let ((nmcu (fx+ mcu 1)))
           (if (fx>= nmcu tot-mcu)
             (res/Ok (make-progdcout (i64-vec-ref st 0) (i64-vec-ref st 3)
@@ -1032,8 +1014,8 @@
                 (let (((s1 !i64-vec) (consume-rst-st data end rst-idx st)))
                   (if (not (fx= (i64-vec-ref s1 5) 0))
                     (res/Err (scan-err-msg (i64-vec-ref s1 5)))
-                    (prog-dc-comps ctx data end ah al nmx nmy nmcu tot-mcu (fxand (fx+ rst-idx 1) 7) dri 0 s1 c0 c1 c2 c3)))
-                (prog-dc-comps ctx data end ah al nmx nmy nmcu tot-mcu rst-idx (if (fx> dri 0) (fx- todo 1) 0) 0
+                    (prog-dc-comps ctx data end ah al nmx nmy nmcu tot-mcu (fxand (fx+ rst-idx 1) 7) dri 0 0 0 s1 c0 c1 c2 c3)))
+                (prog-dc-comps ctx data end ah al nmx nmy nmcu tot-mcu rst-idx (if (fx> dri 0) (fx- todo 1) 0) 0 0 0
                                st c0 c1 c2 c3))))))))
 
   ;; Decodes one progressive DC SOS scan into compact 1-stride DC buffers dc0..dc3 (zero coefficient cloning).
@@ -1047,7 +1029,7 @@
       (if (fx<= tot 0)
         (res/Ok (make-progdcout pos 0 (vec (freeze-i32 dc0) (freeze-i32 dc1) (freeze-i32 dc2) (freeze-i32 dc3))))
         (prog-dc-comps ctx (scanctx-data ctx) (scanctx-end ctx) (scanctx-ah ctx) (scanctx-al ctx)
-                       0 0 0 tot 0 (scanctx-dri ctx) 0 (make-scan-st pos) dc0 dc1 dc2 dc3))))
+                       0 0 0 tot 0 (scanctx-dri ctx) 0 0 0 (make-scan-st pos) dc0 dc1 dc2 dc3))))
 
   ;; ---------------------------------------------------------------------------
   ;; Direct in-place 16-bit packed progressive AC scan decoder (hoisted data/end, compact pm meta, 2-coeff zero-word skip)
@@ -1073,112 +1055,123 @@
            (let ((,s (if (fx>= ,u 32768) (fx- ,u 65536) ,u)))
              (i32-vec-set ,coef ,wi (fxor (fxshl ,s 16) (fxand ,old 65535))))))))
 
-  ;; Slow-path progressive AC first-scan symbol handler writing directly into 16-bit packed affine coef.
-  (def- pac-first-sym ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
-                       (rt i64) (bidx32 i64) (k i64) (se i64) (al i64)
-                       (rs i64) (pos i64) (bb i64) (bc i64) (mk i64) (coef !i32-vec)) -> !i32-vec
+  ;; Packs progressive AC block exit state (pos, masked bb, bc, mk, eb/aux, err) into coef's 4 trailing slots.
+  (def- pac-save! ((coef !i32-vec) (pos i64) (bb i64) (bc i64) (mk i64) (aux i64) (err i64)) -> !i32-vec
+    (let* ((tl (fx- (i32-vec-len coef) 4))
+           (bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1))))
+           (w0 (fxor (fxshl err 27) (fxand pos 134217727)))
+           (w3 (fxor (fxand aux 32767) (fxor (fxshl (fxand (fx+ mk 1) 511) 15) (fxshl (fxand bc 63) 24))))
+           ((c1 !i32-vec) (i32-vec-set coef tl w0))
+           ((c2 !i32-vec) (i32-vec-set c1 (fx+ tl 1) (fxand bm 1073741823)))
+           ((c3 !i32-vec) (i32-vec-set c2 (fx+ tl 2) (fxand (fxshr bm 30) 1073741823))))
+      (i32-vec-set c3 (fx+ tl 3) w3)))
+
+  ;; Decodes one unfused progressive AC first-scan symbol rs at k; returns (values kind nk val pos bb bc mk).
+  ;; kind: 0 = ZRL/coeff done (continue at nk; if val-flag write val at nk-1), 1 = EOBRUN (val = neb), 2 = error (val = code).
+  (def- pac-first-sym ((data str) (end i64) (k i64) (se i64) (al i64) (rs i64)
+                       (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
     (let ((r (fxshr rs 4))
           (sz (fxand rs 15)))
       (cond
         ((fx= sz 0)
          (if (fx= r 15)
            (if (not (mg/jpeg-ac-step-ok k 16 se t))
-             (i32-finish coef pos mk 2)
-             (pac-first-dir data end ac-tab pm blk bx by rt bidx32 (fx+ k 16) se al pos bb bc mk coef))
+             (values 2 0 2 pos bb bc mk)
+             (values 0 (fx+ k 16) 0 pos bb bc mk))
            (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
                  (if (and (fx< bc r) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
              (if (fx< c3 r)
-               (i32-finish coef p3 m3 1)
+               (values 2 0 1 p3 b3 c3 m3)
                (let* ((c4 (fx- c3 r))
                       (rawv (if (fx= r 0) 0 (fxand (fxshr b3 c4) (fx- (fxshl 1 r) 1))))
                       (neb (fx- (fx+ (fxshl 1 r) rawv) 1)))
-                 (pac-next-dir data end ac-tab pm blk bx by rt p3 b3 c4 m3 neb coef))))))
-        ((fx> sz 11) (i32-finish coef pos mk 2))
-        (t (if (not (mg/jpeg-ac-step-ok k r se nil))
-             (i32-finish coef pos mk 2)
-             (let ((nk (fx+ k r)))
-               (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                     (if (and (fx< bc sz) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
-                 (if (fx< c3 sz)
-                   (i32-finish coef p3 m3 1)
-                   (let* ((c4 (fx- c3 sz))
-                          (rawv (fxand (fxshr b3 c4) (fx- (fxshl 1 sz) 1)))
-                          ((cf1 !i32-vec) (coef16-set coef bidx32 nk (fxshl (jext rawv sz) al))))
-                     (pac-first-dir data end ac-tab pm blk bx by rt bidx32 (fx+ nk 1) se al p3 b3 c4 m3 cf1))))))))))
+                 (values 1 0 neb p3 b3 c4 m3))))))
+        ((fx> sz 11) (values 2 0 2 pos bb bc mk))
+        ((not (mg/jpeg-ac-step-ok k r se nil)) (values 2 0 2 pos bb bc mk))
+        (t (let ((nk (fx+ k r)))
+             (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
+                   (if (and (fx< bc sz) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+               (if (fx< c3 sz)
+                 (values 2 0 1 p3 b3 c3 m3)
+                 (let* ((c4 (fx- c3 sz))
+                        (rawv (fxand (fxshr b3 c4) (fx- (fxshl 1 sz) 1))))
+                   (values 3 nk (fxshl (jext rawv sz) al) p3 b3 c4 m3)))))))))
 
-  ;; Direct in-place fused progressive AC first-scan loop with bc>=16 fast path writing straight into affine coef.
-  (def- pac-first-dir ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
-                       (rt i64) (bidx32 i64) (k i64) (se i64) (al i64)
+  ;; Strictly self-tail-recursive single-block progressive AC first-scan loop (O(1) stack under --wasm-no-tail-call).
+  (def- pac-first-dir ((data str) (end i64) (ac-tab i64-vec) (bidx32 i64) (k i64) (se i64) (al i64)
                        (pos i64) (bb i64) (bc i64) (mk i64) (coef !i32-vec)) -> !i32-vec
     (cond
-      ((fx> k se)
-       (pac-next-dir data end ac-tab pm blk bx by rt pos bb bc mk 0 coef))
+      ((fx> k se) (pac-save! coef pos bb bc mk 0 0))
       ((fx>= bc 16)
        (let* ((pk (fxand (fxshr bb (fx- bc 10)) 1023))
               (ent (i64-vec-ref ac-tab (fx+ 1312 pk))))
-         (if (fx> ent 0)
-           (let ((l (fxand ent 31)))
-             (if (fx= (fxand ent 32) 32)
-               (let ((r (fxand (fxshr ent 6) 15)))
-                 (if (not (mg/jpeg-ac-step-ok k r se nil))
-                   (i32-finish coef pos mk 2)
-                   (let* ((nk (fx+ k r))
-                          ((cf1 !i32-vec) (coef16-set coef bidx32 nk (fxshl (fx- (fxshr ent 10) 2048) al))))
-                     (pac-first-dir data end ac-tab pm blk bx by rt bidx32 (fx+ nk 1) se al pos bb (fx- bc l) mk cf1))))
-               (pac-first-sym data end ac-tab pm blk bx by rt bidx32 k se al (fxshr ent 6) pos bb (fx- bc l) mk coef)))
-           (let ((e2 (huff-slow ac-tab bb bc 11)))
+         (if (and (fx> ent 0) (fx= (fxand ent 32) 32))
+           (let ((l (fxand ent 31)) (r (fxand (fxshr ent 6) 15)))
+             (if (not (mg/jpeg-ac-step-ok k r se nil))
+               (pac-save! coef pos bb bc mk 0 2)
+               (let* ((nk (fx+ k r))
+                      ((cf1 !i32-vec) (coef16-set coef bidx32 nk (fxshl (fx- (fxshr ent 10) 2048) al))))
+                 (pac-first-dir data end ac-tab bidx32 (fx+ nk 1) se al pos bb (fx- bc l) mk cf1))))
+           (let* ((e2 (if (fx> ent 0) (fxor (fxshl (fxshr ent 6) 5) (fxand ent 31)) (huff-slow ac-tab bb bc 11))))
              (if (fx<= e2 0)
-               (i32-finish coef pos mk 2)
-               (pac-first-sym data end ac-tab pm blk bx by rt bidx32 k se al (fxshr e2 5) pos bb (fx- bc (fxand e2 31)) mk coef))))))
+               (pac-save! coef pos bb bc mk 0 2)
+               (bind ((kind i64) (nk i64) (v i64) (p2 i64) (b2 i64) (c2 i64) (m2 i64))
+                     (pac-first-sym data end k se al (fxshr e2 5) pos bb (fx- bc (fxand e2 31)) mk)
+                 (cond
+                   ((fx= kind 0) (pac-first-dir data end ac-tab bidx32 nk se al p2 b2 c2 m2 coef))
+                   ((fx= kind 3) (pac-first-dir data end ac-tab bidx32 (fx+ nk 1) se al p2 b2 c2 m2 (coef16-set coef bidx32 nk v)))
+                   ((fx= kind 1) (pac-save! coef p2 b2 c2 m2 v 0))
+                   (t (pac-save! coef p2 b2 c2 m2 0 v)))))))))
       (t
        (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
          (if (fx= mk 0) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
          (if (fx<= c1 0)
-           (i32-finish coef p1 m1 1)
+           (pac-save! coef p1 b1 c1 m1 0 1)
            (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
                   (ent (i64-vec-ref ac-tab (fx+ 1312 pk))))
-             (if (fx> ent 0)
+             (if (and (fx> ent 0) (fx= (fxand ent 32) 32))
                (let ((l (fxand ent 31)))
-                 (cond
-                   ((fx> l c1) (i32-finish coef p1 m1 1))
-                   ((fx= (fxand ent 32) 32)
-                    (let ((r (fxand (fxshr ent 6) 15)))
-                      (if (not (mg/jpeg-ac-step-ok k r se nil))
-                        (i32-finish coef p1 m1 2)
-                        (let* ((nk (fx+ k r))
-                               ((cf1 !i32-vec) (coef16-set coef bidx32 nk (fxshl (fx- (fxshr ent 10) 2048) al))))
-                          (pac-first-dir data end ac-tab pm blk bx by rt bidx32 (fx+ nk 1) se al p1 b1 (fx- c1 l) m1 cf1)))))
-                   (t
-                    (pac-first-sym data end ac-tab pm blk bx by rt bidx32 k se al (fxshr ent 6) p1 b1 (fx- c1 l) m1 coef))))
-               (let ((e2 (huff-slow ac-tab b1 c1 11)))
+                 (if (fx> l c1)
+                   (pac-save! coef p1 b1 c1 m1 0 1)
+                   (let ((r (fxand (fxshr ent 6) 15)))
+                     (if (not (mg/jpeg-ac-step-ok k r se nil))
+                       (pac-save! coef p1 b1 c1 m1 0 2)
+                       (let* ((nk (fx+ k r))
+                              ((cf1 !i32-vec) (coef16-set coef bidx32 nk (fxshl (fx- (fxshr ent 10) 2048) al))))
+                         (pac-first-dir data end ac-tab bidx32 (fx+ nk 1) se al p1 b1 (fx- c1 l) m1 cf1))))))
+               (let ((e2 (if (fx> ent 0) (fxor (fxshl (fxshr ent 6) 5) (fxand ent 31)) (huff-slow ac-tab b1 c1 11))))
                  (if (fx<= e2 0)
-                   (i32-finish coef p1 m1 (if (fx< c1 16) 1 2))
+                   (pac-save! coef p1 b1 c1 m1 0 (if (fx< c1 16) 1 2))
                    (let ((l2 (fxand e2 31)))
                      (if (fx> l2 c1)
-                       (i32-finish coef p1 m1 1)
-                       (pac-first-sym data end ac-tab pm blk bx by rt bidx32 k se al (fxshr e2 5) p1 b1 (fx- c1 l2) m1 coef))))))))))))
+                       (pac-save! coef p1 b1 c1 m1 0 1)
+                       (bind ((kind i64) (nk i64) (v i64) (p2 i64) (b2 i64) (c2 i64) (m2 i64))
+                             (pac-first-sym data end k se al (fxshr e2 5) p1 b1 (fx- c1 l2) m1)
+                         (cond
+                           ((fx= kind 0) (pac-first-dir data end ac-tab bidx32 nk se al p2 b2 c2 m2 coef))
+                           ((fx= kind 3) (pac-first-dir data end ac-tab bidx32 (fx+ nk 1) se al p2 b2 c2 m2 (coef16-set coef bidx32 nk v)))
+                           ((fx= kind 1) (pac-save! coef p2 b2 c2 m2 v 0))
+                           (t (pac-save! coef p2 b2 c2 m2 0 v)))))))))))))))
 
-  ;; Direct in-place EOBRUN tail refinement with 2-coefficient zero-word skipping and zero redundant word re-reads.
-  (def- pac-ref-tail ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
-                      (rt i64) (bidx32 i64) (k i64) (se i64) (p1v i64)
-                      (pos i64) (bb i64) (bc i64) (mk i64) (next-eb i64) (coef !i32-vec)) -> !i32-vec
+  ;; Strictly self-tail-recursive EOBRUN tail refinement for one block; saves updated state + next-eb into trailer.
+  (def- pac-ref-tail-blk ((data str) (end i64) (bidx32 i64) (k i64) (se i64) (p1v i64)
+                          (pos i64) (bb i64) (bc i64) (mk i64) (next-eb i64) (coef !i32-vec)) -> !i32-vec
     (if (fx> k se)
-      (pac-next-dir data end ac-tab pm blk bx by rt pos bb bc mk next-eb coef)
+      (pac-save! coef pos bb bc mk next-eb 0)
       (let* ((wi (fx+ bidx32 (fxshr k 1)))
              (w (i32-vec-ref coef wi)))
         (if (fx= w 0)
-          (pac-ref-tail data end ac-tab pm blk bx by rt bidx32 (if (fx= (fxand k 1) 0) (fx+ k 2) (fx+ k 1))
-                        se p1v pos bb bc mk next-eb coef)
+          (pac-ref-tail-blk data end bidx32 (if (fx= (fxand k 1) 0) (fx+ k 2) (fx+ k 1)) se p1v pos bb bc mk next-eb coef)
           (let* ((even (fx= (fxand k 1) 0))
                  (c (if even
                       (let ((u (fxand w 65535))) (if (fx>= u 32768) (fx- u 65536) u))
                       (fxshr w 16))))
             (if (fx= c 0)
-              (pac-ref-tail data end ac-tab pm blk bx by rt bidx32 (fx+ k 1) se p1v pos bb bc mk next-eb coef)
+              (pac-ref-tail-blk data end bidx32 (fx+ k 1) se p1v pos bb bc mk next-eb coef)
               (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
                     (if (and (fx< bc 1) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
                 (if (fx< c1 1)
-                  (i32-finish coef p1 m1 1)
+                  (pac-save! coef p1 b1 c1 m1 0 1)
                   (let* ((c2 (fx- c1 1))
                          (bit (fxand (fxshr b1 c2) 1))
                          ((cf1 !i32-vec)
@@ -1190,20 +1183,17 @@
                                        (s (if (fx>= u 32768) (fx- u 65536) u)))
                                   (i32-vec-set coef wi (fxor (fxshl s 16) (fxand w 65535))))))
                             coef)))
-                    (pac-ref-tail data end ac-tab pm blk bx by rt bidx32 (fx+ k 1) se p1v p1 b1 c2 m1 next-eb cf1))))))))))
+                    (pac-ref-tail-blk data end bidx32 (fx+ k 1) se p1v p1 b1 c2 m1 next-eb cf1))))))))))
 
-  ;; Direct in-place zero-skip + non-zero refine on 16-bit packed coef with 2-coefficient zero-word skipping.
-  (def- pac-ref-skip ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
-                      (rt i64) (bidx32 i64) (k i64) (se i64) (r i64) (val i64) (p1v i64)
-                      (pos i64) (bb i64) (bc i64) (mk i64) (coef !i32-vec)) -> !i32-vec
+  ;; Strictly self-tail-recursive zero-skip + non-zero refine for one AC refinement symbol; returns next-k in trailer aux.
+  (def- pac-ref-skip-blk ((data str) (end i64) (bidx32 i64) (k i64) (se i64) (r i64) (val i64) (p1v i64)
+                          (pos i64) (bb i64) (bc i64) (mk i64) (coef !i32-vec)) -> !i32-vec
     (if (fx> k se)
-      (if (not (fx= val 0))
-        (i32-finish coef pos mk 2)
-        (pac-next-dir data end ac-tab pm blk bx by rt pos bb bc mk 0 coef))
+      (pac-save! coef pos bb bc mk k (if (not (fx= val 0)) 2 0))
       (let* ((wi (fx+ bidx32 (fxshr k 1)))
              (w (i32-vec-ref coef wi)))
         (if (and (fx= w 0) (fx= (fxand k 1) 0) (fx>= r 2) (fx< k se))
-          (pac-ref-skip data end ac-tab pm blk bx by rt bidx32 (fx+ k 2) se (fx- r 2) val p1v pos bb bc mk coef)
+          (pac-ref-skip-blk data end bidx32 (fx+ k 2) se (fx- r 2) val p1v pos bb bc mk coef)
           (let ((c (if (fx= (fxand k 1) 0)
                      (let ((u (fxand w 65535))) (if (fx>= u 32768) (fx- u 65536) u))
                      (fxshr w 16))))
@@ -1212,40 +1202,37 @@
                (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
                      (if (and (fx< bc 1) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
                  (if (fx< c1 1)
-                   (i32-finish coef p1 m1 1)
+                   (pac-save! coef p1 b1 c1 m1 0 1)
                    (let* ((c2 (fx- c1 1))
                           (bit (fxand (fxshr b1 c2) 1))
                           ((cf1 !i32-vec)
                            (if (fx= bit 1)
                              (coef16-set coef bidx32 k (if (fx> c 0) (fx+ c p1v) (fx- c p1v)))
                              coef)))
-                     (pac-ref-skip data end ac-tab pm blk bx by rt bidx32 (fx+ k 1) se r val p1v p1 b1 c2 m1 cf1)))))
+                     (pac-ref-skip-blk data end bidx32 (fx+ k 1) se r val p1v p1 b1 c2 m1 cf1)))))
               ((fx= r 0)
                (let (((cf1 !i32-vec) (if (not (fx= val 0)) (coef16-set coef bidx32 k val) coef)))
-                 (pac-ref-dir data end ac-tab pm blk bx by rt bidx32 (fx+ k 1) se p1v pos bb bc mk 0 cf1)))
-              (t (pac-ref-skip data end ac-tab pm blk bx by rt bidx32 (fx+ k 1) se (fx- r 1) val p1v pos bb bc mk coef))))))))
+                 (pac-save! cf1 pos bb bc mk (fx+ k 1) 0)))
+              (t (pac-ref-skip-blk data end bidx32 (fx+ k 1) se (fx- r 1) val p1v pos bb bc mk coef))))))))
 
-  ;; Direct in-place progressive AC refinement block loop (Annex G.1.2.3) with inlined symbol dispatch and hoisted data/end.
-  (def- pac-ref-dir ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
-                     (rt i64) (bidx32 i64) (k i64) (se i64) (p1v i64)
+  ;; Strictly self-tail-recursive single-block progressive AC refinement loop (Annex G.1.2.3, O(1) Wasm stack).
+  (def- pac-ref-blk ((data str) (end i64) (ac-tab i64-vec) (bidx32 i64) (k i64) (se i64) (p1v i64)
                      (pos i64) (bb i64) (bc i64) (mk i64) (eb i64) (coef !i32-vec)) -> !i32-vec
     (cond
-      ((fx> eb 0)
-       (pac-ref-tail data end ac-tab pm blk bx by rt bidx32 k se p1v pos bb bc mk (fx- eb 1) coef))
-      ((fx> k se)
-       (pac-next-dir data end ac-tab pm blk bx by rt pos bb bc mk 0 coef))
+      ((fx> eb 0) (pac-ref-tail-blk data end bidx32 k se p1v pos bb bc mk (fx- eb 1) coef))
+      ((fx> k se) (pac-save! coef pos bb bc mk 0 0))
       (t (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
                (if (and (fx< bc 16) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
            (if (fx<= c1 0)
-             (i32-finish coef p1 m1 1)
+             (pac-save! coef p1 b1 c1 m1 0 1)
              (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
                     (ent (i64-vec-ref ac-tab pk))
                     (e2 (if (fx> ent 0) ent (huff-slow ac-tab b1 c1 11))))
                (if (fx<= e2 0)
-                 (i32-finish coef p1 m1 (if (fx< c1 16) 1 2))
+                 (pac-save! coef p1 b1 c1 m1 0 (if (fx< c1 16) 1 2))
                  (let ((l (fxand e2 31)))
                    (if (fx> l c1)
-                     (i32-finish coef p1 m1 1)
+                     (pac-save! coef p1 b1 c1 m1 0 1)
                      (let* ((rs (fxshr e2 5))
                             (r (fxshr rs 4))
                             (sz (fxand rs 15))
@@ -1255,61 +1242,95 @@
                           (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
                                 (if (and (fx< c2 1) (fx= m1 0)) (jrefill-fast data end p1 b1 c2) (values p1 b1 c2 m1))
                             (if (fx< c3 1)
-                              (i32-finish coef p3 m3 1)
+                              (pac-save! coef p3 b3 c3 m3 0 1)
                               (let* ((c4 (fx- c3 1))
-                                     (val (if (fx= (fxand (fxshr b3 c4) 1) 1) p1v (fx- 0 p1v))))
-                                (pac-ref-skip data end ac-tab pm blk bx by rt bidx32 k se r val p1v p3 b3 c4 m3 coef)))))
+                                     (val (if (fx= (fxand (fxshr b3 c4) 1) 1) p1v (fx- 0 p1v)))
+                                     ((cf1 !i32-vec) (pac-ref-skip-blk data end bidx32 k se r val p1v p3 b3 c4 m3 coef))
+                                     (tl (fx- (i32-vec-len cf1) 4))
+                                     (w0 (i32-vec-ref cf1 tl))
+                                     (err (fxshr w0 27)))
+                                (if (not (fx= err 0))
+                                  cf1
+                                  (let* ((w3 (i32-vec-ref cf1 (fx+ tl 3)))
+                                         (nk (fxand w3 32767))
+                                         (np (fxand w0 134217727))
+                                         (nbb (fxor (i32-vec-ref cf1 (fx+ tl 1)) (fxshl (i32-vec-ref cf1 (fx+ tl 2)) 30)))
+                                         (nmk (fx- (fxand (fxshr w3 15) 511) 1))
+                                         (nbc (fxshr w3 24)))
+                                    (if (fx> nk se)
+                                      (pac-save! cf1 np nbb nbc nmk 0 0)
+                                      (pac-ref-blk data end ac-tab bidx32 nk se p1v np nbb nbc nmk 0 cf1))))))))
                          ((fx= sz 0)
                           (if (fx= r 15)
-                            (pac-ref-skip data end ac-tab pm blk bx by rt bidx32 k se 15 0 p1v p1 b1 c2 m1 coef)
+                            (let* (((cf1 !i32-vec) (pac-ref-skip-blk data end bidx32 k se 15 0 p1v p1 b1 c2 m1 coef))
+                                   (tl (fx- (i32-vec-len cf1) 4))
+                                   (w0 (i32-vec-ref cf1 tl))
+                                   (err (fxshr w0 27)))
+                              (if (not (fx= err 0))
+                                cf1
+                                (let* ((w3 (i32-vec-ref cf1 (fx+ tl 3)))
+                                       (nk (fxand w3 32767))
+                                       (np (fxand w0 134217727))
+                                       (nbb (fxor (i32-vec-ref cf1 (fx+ tl 1)) (fxshl (i32-vec-ref cf1 (fx+ tl 2)) 30)))
+                                       (nmk (fx- (fxand (fxshr w3 15) 511) 1))
+                                       (nbc (fxshr w3 24)))
+                                  (if (fx> nk se)
+                                    (pac-save! cf1 np nbb nbc nmk 0 0)
+                                    (pac-ref-blk data end ac-tab bidx32 nk se p1v np nbb nbc nmk 0 cf1)))))
                             (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
                                   (if (and (fx< c2 r) (fx= m1 0)) (jrefill-fast data end p1 b1 c2) (values p1 b1 c2 m1))
                               (if (fx< c3 r)
-                                (i32-finish coef p3 m3 1)
+                                (pac-save! coef p3 b3 c3 m3 0 1)
                                 (let* ((c4 (fx- c3 r))
                                        (rawv (if (fx= r 0) 0 (fxand (fxshr b3 c4) (fx- (fxshl 1 r) 1))))
                                        (neb (fx- (fx+ (fxshl 1 r) rawv) 1)))
-                                  (pac-ref-tail data end ac-tab pm blk bx by rt bidx32 k se p1v p3 b3 c4 m3 neb coef))))))
-                         (t (i32-finish coef p1 m1 4)))))))))))))
+                                  (pac-ref-tail-blk data end bidx32 k se p1v p3 b3 c4 m3 neb coef))))))
+                         (t (pac-save! coef p1 b1 c1 m1 0 4)))))))))))))
 
-  ;; Advances progressive AC block coordinates in registers; rt packs (rst-idx << 32) | todo.
-  (def- pac-next-dir ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
-                      (rt i64) (pos i64) (bb i64) (bc i64) (mk i64) (eb i64) (coef !i32-vec)) -> !i32-vec
-    (let ((nblk (fx+ blk 1)))
-      (if (fx>= nblk (i64-vec-ref pm 2))
-        (i32-finish coef pos mk 0)
-        (let* ((cbw (i64-vec-ref pm 1))
-               (nbx (if (fx< (fx+ bx 1) cbw) (fx+ bx 1) 0))
-               (nby (if (fx= nbx 0) (fx+ by 1) by))
-               (dri (i64-vec-ref pm 3))
-               (todo (fxand rt 4294967295))
-               (rst-idx (fxshr rt 32)))
-          (if (and (fx> dri 0) (fx= todo 1))
-            (bind ((p1 i64) (m1 i64) (err i64))
-                  (consume-rst-reg data end rst-idx pos mk)
-              (if (not (fx= err 0))
-                (i32-finish coef p1 m1 err)
-                (pac-step-dir data end ac-tab pm nblk nbx nby (fxor (fxshl (fxand (fx+ rst-idx 1) 7) 32) dri)
-                              p1 0 0 m1 0 coef)))
-            (let ((nrt (if (fx> dri 0) (fxor (fxshl rst-idx 32) (fx- todo 1)) 0)))
-              (pac-step-dir data end ac-tab pm nblk nbx nby nrt pos bb bc mk eb coef)))))))
-
-  ;; Dispatches one progressive AC block (first or refine) directly on 16-bit packed affine coef.
-  (def- pac-step-dir ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
-                      (rt i64) (pos i64) (bb i64) (bc i64) (mk i64) (eb i64) (coef !i32-vec)) -> !i32-vec
+  ;; Strictly self-tail-recursive progressive AC block loop across blk = 0..tot-1 (O(1) stack under --wasm-no-tail-call).
+  (def- pac-block-loop ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
+                        (rt i64) (pos i64) (bb i64) (bc i64) (mk i64) (eb i64) (coef !i32-vec)) -> !i32-vec
     (let* ((bw (i64-vec-ref pm 0))
            (ss (i64-vec-ref pm 4))
            (se (i64-vec-ref pm 5))
            (ah (i64-vec-ref pm 6))
            (al (i64-vec-ref pm 7))
-           (bidx32 (fxshl (fx+ (fx* by bw) bx) 5)))
-      (cond
-        ((fx> ah 0)
-         (pac-ref-dir data end ac-tab pm blk bx by rt bidx32 ss se (fxshl 1 al) pos bb bc mk eb coef))
-        ((fx> eb 0)
-         (pac-next-dir data end ac-tab pm blk bx by rt pos bb bc mk (fx- eb 1) coef))
-        (t
-         (pac-first-dir data end ac-tab pm blk bx by rt bidx32 ss se al pos bb bc mk coef)))))
+           (bidx32 (fxshl (fx+ (fx* by bw) bx) 5))
+           (skip-eb (and (fx= ah 0) (fx> eb 0)))
+           ((cf1 !i32-vec)
+            (cond
+              (skip-eb coef)
+              ((fx> ah 0) (pac-ref-blk data end ac-tab bidx32 ss se (fxshl 1 al) pos bb bc mk eb coef))
+              (t (pac-first-dir data end ac-tab bidx32 ss se al pos bb bc mk coef))))
+           (tl (fx- (i32-vec-len cf1) 4))
+           (w0 (if skip-eb 0 (i32-vec-ref cf1 tl)))
+           (err (if skip-eb 0 (fxshr w0 27)))
+           (p0 (if skip-eb pos (fxand w0 134217727)))
+           (b0 (if skip-eb bb (fxor (i32-vec-ref cf1 (fx+ tl 1)) (fxshl (i32-vec-ref cf1 (fx+ tl 2)) 30))))
+           (w3 (if skip-eb 0 (i32-vec-ref cf1 (fx+ tl 3))))
+           (c0 (if skip-eb bc (fxshr w3 24)))
+           (m0 (if skip-eb mk (fx- (fxand (fxshr w3 15) 511) 1)))
+           (eb0 (if skip-eb (fx- eb 1) (fxand w3 32767))))
+      (if (not (fx= err 0))
+        (i32-finish cf1 p0 m0 err)
+        (let ((nblk (fx+ blk 1)))
+          (if (fx>= nblk (i64-vec-ref pm 2))
+            (i32-finish cf1 p0 m0 0)
+            (let* ((cbw (i64-vec-ref pm 1))
+                   (nbx (if (fx< (fx+ bx 1) cbw) (fx+ bx 1) 0))
+                   (nby (if (fx= nbx 0) (fx+ by 1) by))
+                   (dri (i64-vec-ref pm 3))
+                   (todo (fxand rt 4294967295))
+                   (rst-idx (fxshr rt 32)))
+              (if (and (fx> dri 0) (fx= todo 1))
+                (bind ((p1 i64) (m1 i64) (rerr i64))
+                      (consume-rst-reg data end rst-idx p0 m0)
+                  (if (not (fx= rerr 0))
+                    (i32-finish cf1 p1 m1 rerr)
+                    (pac-block-loop data end ac-tab pm nblk nbx nby (fxor (fxshl (fxand (fx+ rst-idx 1) 7) 32) dri)
+                                    p1 0 0 m1 0 cf1)))
+                (let ((nrt (if (fx> dri 0) (fxor (fxshl rst-idx 32) (fx- todo 1)) 0)))
+                  (pac-block-loop data end ac-tab pm nblk nbx nby nrt p0 b0 c0 m0 eb0 cf1)))))))))
 
   ;; Decodes one progressive AC SOS scan directly in place on 16-bit packed affine coef (+4 trailing status slots).
   (def decode-prog-ac-inplace ((ctx ScanCtx) (pos i64) (coef !i32-vec)) -> !i32-vec
@@ -1331,7 +1352,7 @@
                ((p5 !i64-vec) (i64-vec-set p4 5 (scanctx-se ctx)))
                ((p6 !i64-vec) (i64-vec-set p5 6 (scanctx-ah ctx)))
                (pm (i64-vec-set p6 7 (scanctx-al ctx))))
-          (pac-step-dir (scanctx-data ctx) (scanctx-end ctx) ac-tab pm 0 0 0 dri pos 0 0 0 0 coef)))))
+          (pac-block-loop (scanctx-data ctx) (scanctx-end ctx) ac-tab pm 0 0 0 dri pos 0 0 0 0 coef)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fused strip-by-strip progressive IDCT -> color conversion (zero full-frame 8-bit planes!)
@@ -1718,58 +1739,46 @@
                                  (i64-vec-ref st 3) (i64-vec-ref st 4) dcp rst-left rst-next done)))
       (make-mcurowout rs (vec (freeze-i32 p0) (freeze-i32 p1) (freeze-i32 p2)))))
 
-  ;; Decodes all hi*vi blocks of component ci inside MCU (mx, mcu-y) into 1-MCU-row planes p0..p2.
-  (def- row-comp-grid ((ctx ScanCtx) (bds (vec BlkDec)) (mcu-y i64) (mcu-w i64) (mcu-h i64) (mcu-work i64)
-                       (skip-idct? bool) (mx i64) (rst-left i64) (rst-next i64) (sj i64) (ci i64)
-                       (bd BlkDec) (stride4 i64) (hi i64) (vi i64) (bx i64) (by i64) (st !i64-vec)
-                       (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec)) -> (res/Result McuRowOut str)
-    (cond
-      ((fx>= by vi)
-       (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? mx rst-left rst-next (fx+ sj 1) st p0 p1 p2))
-      ((fx>= bx hi)
-       (row-comp-grid ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? mx rst-left rst-next sj ci bd stride4 hi vi
-                      0 (fx+ by 1) st p0 p1 p2))
-      (t
-       (let (((s1 !i64-vec) (row-decode-blk bd ci skip-idct? st)))
-         (cond
-           ((not (fx= (i64-vec-ref s1 5) 0))
-            (res/Err (scan-err-msg (i64-vec-ref s1 5))))
-           (skip-idct?
-            (row-comp-grid ctx bds mcu-y mcu-w mcu-h mcu-work t mx rst-left rst-next sj ci bd stride4 hi vi
-                           (fx+ bx 1) by s1 p0 p1 p2))
-           (t
-            (let* ((bxx (fx+ (fx* mx hi) bx))
-                   (base4 (fx+ (fx* (fxshl by 3) stride4) (fxshl bxx 1))))
-              (cond
-                ((fx= ci 0)
-                 (let (((q0 !i32-vec) (emit-blk-i32 p0 base4 stride4 s1)))
-                   (row-comp-grid ctx bds mcu-y mcu-w mcu-h mcu-work nil mx rst-left rst-next sj ci bd stride4 hi vi
-                                  (fx+ bx 1) by s1 q0 p1 p2)))
-                ((fx= ci 1)
-                 (let (((q1 !i32-vec) (emit-blk-i32 p1 base4 stride4 s1)))
-                   (row-comp-grid ctx bds mcu-y mcu-w mcu-h mcu-work nil mx rst-left rst-next sj ci bd stride4 hi vi
-                                  (fx+ bx 1) by s1 p0 q1 p2)))
-                (t (let (((q2 !i32-vec) (emit-blk-i32 p2 base4 stride4 s1)))
-                     (row-comp-grid ctx bds mcu-y mcu-w mcu-h mcu-work nil mx rst-left rst-next sj ci bd stride4 hi vi
-                                    (fx+ bx 1) by s1 p0 p1 q2)))))))))))
-
-  ;; Iterates MCUs mx = 0..mcu-w-1 across one baseline MCU row, handling per-MCU work, boundary RSTm, and scan-done.
+  ;; Strictly self-tail-recursive MCU-row loop across mx = 0..mcu-w-1 (O(1) stack under --wasm-no-tail-call).
   (def- row-mcu-comps ((ctx ScanCtx) (bds (vec BlkDec)) (mcu-y i64) (mcu-w i64) (mcu-h i64) (mcu-work i64)
-                       (skip-idct? bool) (mx i64) (rst-left i64) (rst-next i64) (sj i64) (st !i64-vec)
-                       (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec)) -> (res/Result McuRowOut str)
+                       (skip-idct? bool) (mx i64) (rst-left i64) (rst-next i64) (sj i64) (bx i64) (by i64)
+                       (st !i64-vec) (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec)) -> (res/Result McuRowOut str)
     (let ((ns (scanctx-ns ctx)))
       (cond
-        ((and (fx= sj 0) (fx< (i64-vec-ref st 4) mcu-work))
+        ((and (fx= sj 0) (fx= bx 0) (fx= by 0) (fx< (i64-vec-ref st 4) mcu-work))
          (res/Err "jpeg: work budget exceeded"))
         ((fx< sj ns)
-         (let* (((s0 !i64-vec) (if (fx= sj 0) (i64-vec-set st 4 (fx- (i64-vec-ref st 4) mcu-work)) st))
+         (let* (((s0 !i64-vec) (if (and (fx= sj 0) (fx= bx 0) (fx= by 0))
+                                 (i64-vec-set st 4 (fx- (i64-vec-ref st 4) mcu-work))
+                                 st))
                 (ci (i64-vec-ref (scanctx-sc-idx ctx) sj))
-                (bd (vec-ref bds sj))
-                (stride4 (fxshl (i64-vec-ref (scanctx-comp-bw ctx) ci) 1))
                 (hi (if (fx= ns 1) 1 (i64-vec-ref (scanctx-comp-h ctx) ci)))
                 (vi (if (fx= ns 1) 1 (i64-vec-ref (scanctx-comp-v ctx) ci))))
-           (row-comp-grid ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? mx rst-left rst-next sj ci bd stride4 hi vi
-                          0 0 s0 p0 p1 p2)))
+           (cond
+             ((fx>= by vi)
+              (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? mx rst-left rst-next (fx+ sj 1) 0 0 s0 p0 p1 p2))
+             ((fx>= bx hi)
+              (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? mx rst-left rst-next sj 0 (fx+ by 1) s0 p0 p1 p2))
+             (t
+              (let (((s1 !i64-vec) (row-decode-blk (vec-ref bds sj) ci skip-idct? s0)))
+                (cond
+                  ((not (fx= (i64-vec-ref s1 5) 0))
+                   (res/Err (scan-err-msg (i64-vec-ref s1 5))))
+                  (skip-idct?
+                   (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work t mx rst-left rst-next sj (fx+ bx 1) by s1 p0 p1 p2))
+                  (t
+                   (let* ((stride4 (fxshl (i64-vec-ref (scanctx-comp-bw ctx) ci) 1))
+                          (bxx (fx+ (fx* mx hi) bx))
+                          (base4 (fx+ (fx* (fxshl by 3) stride4) (fxshl bxx 1))))
+                     (cond
+                       ((fx= ci 0)
+                        (let (((q0 !i32-vec) (emit-blk-i32 p0 base4 stride4 s1)))
+                          (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work nil mx rst-left rst-next sj (fx+ bx 1) by s1 q0 p1 p2)))
+                       ((fx= ci 1)
+                        (let (((q1 !i32-vec) (emit-blk-i32 p1 base4 stride4 s1)))
+                          (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work nil mx rst-left rst-next sj (fx+ bx 1) by s1 p0 q1 p2)))
+                       (t (let (((q2 !i32-vec) (emit-blk-i32 p2 base4 stride4 s1)))
+                            (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work nil mx rst-left rst-next sj (fx+ bx 1) by s1 p0 p1 q2))))))))))))
         (t
          (let* ((nmx (fx+ mx 1))
                 (is-last-scan (and (fx= mcu-y (fx- mcu-h 1)) (fx= nmx mcu-w)))
@@ -1784,12 +1793,12 @@
                   (let ((nrn (fxand (fx+ rst-next 1) 7)))
                     (if (fx>= nmx mcu-w)
                       (res/Ok (finish-mcu-row s1 dri nrn nil p0 p1 p2))
-                      (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? nmx dri nrn 0 s1 p0 p1 p2))))))
+                      (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? nmx dri nrn 0 0 0 s1 p0 p1 p2))))))
              (t
               (let ((nrl (if (fx> dri 0) (fx- rst-left 1) 0)))
                 (if (fx>= nmx mcu-w)
                   (res/Ok (finish-mcu-row st nrl rst-next nil p0 p1 p2))
-                  (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? nmx nrl rst-next 0 st p0 p1 p2))))))))))
+                  (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? nmx nrl rst-next 0 0 0 st p0 p1 p2))))))))))
 
   ;; Decodes one baseline MCU row mcu-y from resumable McuRowState into 1-MCU-row planes p0..p2 (or Huffman-only if skip-idct?).
   ;; Preserves pending-mk across row boundaries and into EOI validation; consumes boundary RSTm iff not scan-done.
@@ -1813,4 +1822,4 @@
              ((s4 !i64-vec) (i64-vec-set s3 10 (i64-vec-ref dcp 2)))
              ((s5 !i64-vec) (i64-vec-set s4 11 (i64-vec-ref dcp 3))))
         (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? 0
-                       (mcurowstate-rst-left rstate) (mcurowstate-rst-next rstate) 0 s5 p0 p1 p2)))))
+                       (mcurowstate-rst-left rstate) (mcurowstate-rst-next rstate) 0 0 0 s5 p0 p1 p2)))))

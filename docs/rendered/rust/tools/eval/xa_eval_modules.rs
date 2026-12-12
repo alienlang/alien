@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 212 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2262,9 +2262,31 @@ pub fn xae_rev_onto(acc: Val, tail_2: Val) -> Val {
     }
 }
 
-/// Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
-/// malformed variants and an improper variant tail verbatim for the expanded `data` validator.
-pub fn xae_mod_rw_data_vars(vars: Val, curmod: Val, tpset: Val, env: Val, acc: Val) -> Val {
+/// Auto-promotes bare-symbol field specs naming a 0-arity module/imported/outer type, in-scope value generic
+/// type parameter, or nullary builtin value type to `(<low> <Type>)` before module qualification, preserving
+/// improper tails verbatim so malformed field lists stay rejected.
+pub fn xae_mod_promote_fields(fields: Val, typs: Val, tpset: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        reverse(acc)
+    } else if (!pairp(fields)) {
+        xae_rev_onto(acc, fields)
+    } else {
+        let sp = head(fields);
+        let bare = (symbolp(sp) && ((!sp.is_none()) && (!(al_eq(sp, true)))));
+        if bare.is_none() {
+            xae_mod_promote_fields(tail(fields), typs, tpset, cons(sp, acc))
+        } else {
+            let fnm = string_downcase(sp.to_string());
+            let ar = typs.get(fnm);
+            let prom = (if numberp(ar) { (ar == 0) } else { (if (tpset.contains_key(fnm) && (fnm.len() > 0) && (!(al_at(fnm, 0) == 33))) { true } else { xae_promotable_builtin_p(sp) }) });
+            xae_mod_promote_fields(tail(fields), typs, tpset, cons((if al_truthy(&(prom)) { vec![string_to_symbol(fnm), sp] } else { sp }), acc))
+        }
+    }
+}
+
+/// Rewrites ADT variant constructors and field types, auto-promoting bare 0-arity type fields before qualifying
+/// variant names and field types, and keeping malformed variants and improper tails verbatim.
+pub fn xae_mod_rw_data_vars(vars: Val, curmod: Val, typs: Val, tpset: Val, env: Val, acc: Val) -> Val {
     if vars.is_none() {
         reverse(acc)
     } else if (!pairp(vars)) {
@@ -2274,14 +2296,15 @@ pub fn xae_mod_rw_data_vars(vars: Val, curmod: Val, tpset: Val, env: Val, acc: V
         if symbolp(v) {
             let vn = string_downcase(v.to_string());
             let nv = (if curmod.is_none() { v } else { string_to_symbol(concat(curmod, "/", vn)) });
-            xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(nv, acc))
+            xae_mod_rw_data_vars(tail(vars), curmod, typs, tpset, env, cons(nv, acc))
         } else if pairp(v) {
             let vn = string_downcase(head(v).to_string());
             let nv = (if curmod.is_none() { head(v) } else { string_to_symbol(concat(curmod, "/", vn)) });
-            let rfs = xae_mod_rw_struct_fields(tail(v), tpset, env, None);
-            xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc))
+            let fspecs = xae_mod_promote_fields(tail(v), typs, tpset, None);
+            let rfs = xae_mod_rw_struct_fields(fspecs, tpset, env, None);
+            xae_mod_rw_data_vars(tail(vars), curmod, typs, tpset, env, cons(cons(nv, rfs), acc))
         } else {
-            xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(v, acc))
+            xae_mod_rw_data_vars(tail(vars), curmod, typs, tpset, env, cons(v, acc))
         }
     }
 }
@@ -2753,7 +2776,8 @@ pub fn xae_mod_rw_top_list_u(outer_types: Val, forms: Val, env: Val, stk: Val, a
                 };
                 let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
                 let typs = map_merge(outer_types, xae_mod_all_types_map(env));
-                let fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, typs);
+                let fields0 = xae_mod_raw_struct_fields(tail(tail(f)), tpset, typs);
+                let fields = xae_mod_promote_fields(fields0, typs, tpset, None);
                 let qname = (if curmod.is_none() { al_at(hinfo, 0) } else { concat(curmod, "/", al_at(hinfo, 0)) });
                 let _fchk = xae_validate_fields(fields, "Struct error", qname, HashMap::new());
                 let nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod);
@@ -2762,8 +2786,9 @@ pub fn xae_mod_rw_top_list_u(outer_types: Val, forms: Val, env: Val, stk: Val, a
             } else if (hn == "data") {
                 let hinfo = xae_parse_type_hdr(head(tail(f)), "Data error");
                 let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
+                let typs = map_merge(outer_types, xae_mod_all_types_map(env));
                 let nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod);
-                let nvs = xae_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None);
+                let nvs = xae_mod_rw_data_vars(tail(tail(f)), curmod, typs, tpset, env, None);
                 xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             } else if (hn == "type") {
                 if (!(xae_proper_list_len_loop(f, 0) == 3)) {

@@ -316,22 +316,25 @@ export function xaGtypEffEraseArgsBadP(name: unknown, mode: unknown, args: unkno
 }
 
 /**
- * Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
- * contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
- * (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
+ * Wrapper testing whether collapsing `t1` (`("g"/"m" name args)` or `("vn" ...)`) to a bare type string discards an
+ * invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+ * (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
  */
 export function xaGtypEffEraseBadP(t1: unknown, subst: unknown): unknown {
-  return (
-    pairp(t1)
-      ? (
-        (al_equal(head(t1), "g") || al_equal(head(t1), "m"))
-          ? al_or(
-            xaGtypEffEraseArgsBadP(nth(1n, t1), xaGtypInvMode(nth(1n, t1)), nth(2n, t1), 0n, subst),
-            () => xaGtypEraseNegP(t1, subst)
-          )
-          : null
-      )
-      : null
+  return al_or(
+    (al_truthy(xaGtypVnP(t1)) ? xaGtypEffClaimNegP(nth(2n, t1), subst) : null),
+    () => (
+      pairp(t1)
+        ? (
+          (al_equal(head(t1), "g") || al_equal(head(t1), "m"))
+            ? al_or(
+              xaGtypEffEraseArgsBadP(nth(1n, t1), xaGtypInvMode(nth(1n, t1)), nth(2n, t1), 0n, subst),
+              () => xaGtypEraseNegP(t1, subst)
+            )
+            : null
+        )
+        : null
+    )
   );
 }
 

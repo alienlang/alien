@@ -868,7 +868,6 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
     elif al_equal(__xar_case_k, 114):
         if (al_equal(rt_name, "rt_b_reverse") or
             al_equal(rt_name, "rt_b_read_file") or
-            al_equal(rt_name, "rt_b_sys_random_bytes") or
             al_equal(rt_name, "rt_b_recv_timeout") or
             al_equal(rt_name, "rt_b_recv_deadline") or
             al_equal(rt_name, "rt_b_recv_mbox_raw") or
@@ -899,6 +898,7 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
             al_equal(rt_name, "rt_b_sys_mkdir") or
             al_equal(rt_name, "rt_b_sys_unlink") or
             al_equal(rt_name, "rt_b_sys_readdir") or
+            al_equal(rt_name, "rt_b_sys_random_bytes") or
             al_equal(rt_name, "rt_b_slice_to_string") or
             al_equal(rt_name, "rt_b_slice_to_symbol") or
             al_equal(rt_name, "rt_b_shm_ring_attach") or
@@ -3853,7 +3853,9 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         battrs = xa_air_blk_attrs(blk)
         insts = xa_air_blk_insts(blk)
         ni = xa_air_v_ninsts(insts)
-        cold_seed = (csp_off | (1024 if (pairp(battrs) and al_truthy(xa_air_v_has_attr_p(battrs, "cold"))) else (2048 if al_num_eq(i, 0) else 0)))
+        cold_seed = (csp_off | (1024 if (pairp(battrs) and
+            (al_truthy(xa_air_v_has_attr_p(battrs, "cold")) or
+                al_truthy(xa_air_v_has_attr_p(battrs, "pwf-cold")))) else (2048 if al_num_eq(i, 0) else 0)))
         handler_p = (xa_air_v_has_attr_p(battrs, "handler") if pairp(battrs) else None)
         params = al_vec_ref(bpvids, i)
         mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, nogc_fns, None, cold_seed, clo_rev)

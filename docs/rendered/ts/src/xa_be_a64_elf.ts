@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3747,11 +3747,41 @@ export function xaBeA64FnBindPending(pending: unknown, pos: unknown, vbase: unkn
 }
 
 /**
- * Compute per-function instruction offsets and bind local/string labels in streaming packed assembly,
- * treating conditional branches to external string labels outside `fn-str-lbls` as 8-byte `*-far` without copying `forms`.
+ * Return a reachable in-chunk target label (`lbl` itself or chunk-private veneer `".L_a64ven_<lbl>"`) in `gtbl`
+ * within 900 KiB behind `fn-vaddr` for a `< 32 KiB` function so `bcond`/`cbz`/`cbnz` stays 4 bytes (`±1 MiB`).
  */
 // local
-function xaBeA64FnLayoutLoopExt(forms: unknown, pos: unknown, vbase: unknown, pending: unknown, ltbl: unknown, fnGtbl: unknown, sdefs: unknown, fnStrLbls: unknown): unknown {
+function xaBeA64ExtBrShortTgt(lbl: unknown, fnVaddr: unknown, gtbl: unknown): unknown {
+  if ((gtbl === null)) {
+    return null;
+  } else {
+    const e0 = (gtbl.has(lbl) ? (gtbl.get(lbl) ?? null) : null);
+    if (((!(e0 === null)) &&
+      al_truthy(tail(e0)) &&
+      (fnVaddr >= head(e0)) &&
+      ((fnVaddr - head(e0)) <= 900000n))) {
+      return lbl;
+    } else {
+      const vk = (".L_a64ven_" + lbl);
+      const e1 = (gtbl.has(vk) ? (gtbl.get(vk) ?? null) : null);
+      if (((!(e1 === null)) &&
+        al_truthy(tail(e1)) &&
+        (fnVaddr >= head(e1)) &&
+        ((fnVaddr - head(e1)) <= 900000n))) {
+        return vk;
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/**
+ * Compute per-function instruction offsets and bind local/string labels in streaming packed assembly,
+ * sizing external `bcond`/`cbz`/`cbnz` to 4 bytes when an in-chunk target/veneer is within 900 KiB in `gtbl-in`, else 8.
+ */
+// local
+function xaBeA64FnLayoutLoopExt(forms: unknown, pos: unknown, vbase: unknown, pending: unknown, ltbl: unknown, fnGtbl: unknown, sdefs: unknown, fnStrLbls: unknown, fnVaddr: unknown, gtblIn: unknown): unknown {
   if ((forms === null)) {
     if ((pending === null)) {
       return [pos, ltbl, fnGtbl, sdefs];
@@ -3763,14 +3793,14 @@ function xaBeA64FnLayoutLoopExt(forms: unknown, pos: unknown, vbase: unknown, pe
     const form = head(forms);
     const op = head(form);
     if (al_eq(op, sym("lbl"))) {
-      return xaBeA64FnLayoutLoopExt(tail(forms), pos, vbase, cons(head(tail(form)), pending), ltbl, fnGtbl, sdefs, fnStrLbls);
+      return xaBeA64FnLayoutLoopExt(tail(forms), pos, vbase, cons(head(tail(form)), pending), ltbl, fnGtbl, sdefs, fnStrLbls, fnVaddr, gtblIn);
     } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32")))) {
       const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
-      return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fnGtbl, sdefs, fnStrLbls);
+      return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fnGtbl, sdefs, fnStrLbls, fnVaddr, gtblIn);
     } else if (al_eq(op, sym("zeros"))) {
       const cnt = head(tail(form));
       const sz = ((cnt > 0n) ? xaBeA64AlignUp(cnt, 4n) : 0n);
-      return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + sz)), vbase, pending, ltbl, fnGtbl, sdefs, fnStrLbls);
+      return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + sz)), vbase, pending, ltbl, fnGtbl, sdefs, fnStrLbls, fnVaddr, gtblIn);
     } else {
       if ((!((pos & 3n) === 0n))) {
         throw new Error(("Unaligned AArch64 instruction at " + al_str(pos)));
@@ -3794,12 +3824,29 @@ function xaBeA64FnLayoutLoopExt(forms: unknown, pos: unknown, vbase: unknown, pe
               return 12n;
             }
             case sym("bcond"):
+            {
+              const lbl = nth(2n, form);
+              if ((stringp(lbl) && (!fnStrLbls.has(lbl)))) {
+                if (((xaBeA64CcCode(nth(1n, form)) < 14n) &&
+                  (!(xaBeA64ExtBrShortTgt(lbl, fnVaddr, gtblIn) === null)))) {
+                  return 4n;
+                } else {
+                  return 8n;
+                }
+              } else {
+                return 4n;
+              }
+            }
             case sym("cbz"):
             case sym("cbnz"):
             {
               const lbl = nth(2n, form);
               if ((stringp(lbl) && (!fnStrLbls.has(lbl)))) {
-                return 8n;
+                if ((!(xaBeA64ExtBrShortTgt(lbl, fnVaddr, gtblIn) === null))) {
+                  return 4n;
+                } else {
+                  return 8n;
+                }
               } else {
                 return 4n;
               }
@@ -3821,10 +3868,10 @@ function xaBeA64FnLayoutLoopExt(forms: unknown, pos: unknown, vbase: unknown, pe
           }
         })();
         if ((pending === null)) {
-          return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + sz)), vbase, null, ltbl, fnGtbl, sdefs, fnStrLbls);
+          return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + sz)), vbase, null, ltbl, fnGtbl, sdefs, fnStrLbls, fnVaddr, gtblIn);
         } else {
           const bs = xaBeA64FnBindPending(pending, pos, vbase, ltbl, fnGtbl, sdefs);
-          return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + sz)), vbase, null, nth(0n, bs), nth(1n, bs), nth(2n, bs), fnStrLbls);
+          return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + sz)), vbase, null, nth(0n, bs), nth(1n, bs), nth(2n, bs), fnStrLbls, fnVaddr, gtblIn);
         }
       }
     }
@@ -4011,18 +4058,81 @@ function xaBeA64FnEncBcondFar(cc: unknown, lbl: unknown, pos: unknown, fenv: unk
   }
 }
 
-/** Compact 6-arg inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations. */
+/**
+ * Encode `bcond` in streaming assembly, reusing a reachable in-chunk target/veneer (4B) or widening (8B + recording veneer).
+ * Returns `(list next-pos acc rels next-widx ven-gtbl)`.
+ */
 // local
-function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc: unknown, rels: unknown, widx: unknown): unknown {
+function xaBeA64FnEncBcondExt(form: unknown, pos: unknown, fenv: unknown, acc: unknown, rels: unknown, widx: unknown, venGtbl: unknown): unknown {
+  const cc = head(tail(form));
+  const lbl = nth(2n, form);
+  const vbase = al_vec_ref(fenv, 0n);
+  const fnStr = al_vec_ref(fenv, 3n);
+  if (((!(fnStr === null)) && stringp(lbl) && (!fnStr.has(lbl)))) {
+    const gtblIn = al_vec_ref(fenv, 5n);
+    const stgt = ((xaBeA64CcCode(cc) < 14n) ? xaBeA64ExtBrShortTgt(lbl, al_vec_ref(fenv, 4n), gtblIn) : null);
+    if ((!(stgt === null))) {
+      const w = xaBeA64InstWord([sym("bcond"), cc, stgt], al_wrap((vbase + pos)), gtblIn);
+      return [al_wrap((pos + 4n)), cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)), venGtbl];
+    } else {
+      const pr = xaBeA64FnEncBcondFar(cc, lbl, pos, fenv, widx, acc, rels);
+      const vg1 = (
+        (xaBeA64CcCode(cc) < 14n)
+          ? mapPut(venGtbl, (".L_a64ven_" + lbl), cons(al_wrap((vbase + al_wrap((pos + 4n)))), true))
+          : venGtbl
+      );
+      return [al_wrap((pos + 8n)), head(pr), tail(pr), al_wrap((widx + 2n)), vg1];
+    }
+  } else {
+    const tbl = (numberp(lbl) ? al_vec_ref(fenv, 1n) : al_vec_ref(fenv, 2n));
+    const w = xaBeA64InstWord(form, al_wrap((vbase + pos)), tbl);
+    return [al_wrap((pos + 4n)), cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)), venGtbl];
+  }
+}
+
+/**
+ * Encode `cbz`/`cbnz` in streaming assembly, reusing a reachable in-chunk target/veneer (4B) or widening (8B + recording veneer).
+ * Returns `(list next-pos acc rels next-widx ven-gtbl)`.
+ */
+// local
+function xaBeA64FnEncCbzExt(form: unknown, pos: unknown, fenv: unknown, acc: unknown, rels: unknown, widx: unknown, venGtbl: unknown): unknown {
+  const op = head(form);
+  const lbl = nth(2n, form);
+  const vbase = al_vec_ref(fenv, 0n);
+  const fnStr = al_vec_ref(fenv, 3n);
+  if (((!(fnStr === null)) && stringp(lbl) && (!fnStr.has(lbl)))) {
+    const gtblIn = al_vec_ref(fenv, 5n);
+    const stgt = xaBeA64ExtBrShortTgt(lbl, al_vec_ref(fenv, 4n), gtblIn);
+    if ((!(stgt === null))) {
+      const w = xaBeA64InstWord([op, head(tail(form)), stgt], al_wrap((vbase + pos)), gtblIn);
+      return [al_wrap((pos + 4n)), cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)), venGtbl];
+    } else {
+      const invBase = (al_eq(op, sym("cbnz")) ? 3019898880n : 3036676096n);
+      const r = xaBeA64ChkReg31(head(tail(form)), "cbz rt");
+      const w0 = xaBeA64U32((invBase | (al_wrap((2n << 5n)) | r)));
+      const pr = xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_wrap((vbase + pos)) + 4n)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), al_wrap((widx + 1n)), cons(xaPkU32(w0), acc), rels);
+      const vg1 = mapPut(venGtbl, (".L_a64ven_" + lbl), cons(al_wrap((vbase + al_wrap((pos + 4n)))), true));
+      return [al_wrap((pos + 8n)), head(pr), tail(pr), al_wrap((widx + 2n)), vg1];
+    }
+  } else {
+    const tbl = (numberp(lbl) ? al_vec_ref(fenv, 1n) : al_vec_ref(fenv, 2n));
+    const w = xaBeA64InstWord(form, al_wrap((vbase + pos)), tbl);
+    return [al_wrap((pos + 4n)), cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)), venGtbl];
+  }
+}
+
+/** Compact inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations and updated veneers. */
+// local
+function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc: unknown, rels: unknown, widx: unknown, venGtbl: unknown): unknown {
   if ((forms === null)) {
-    return [acc, rels, widx];
+    return [acc, rels, widx, venGtbl];
   } else {
     const form = head(forms);
     const op = head(form);
     switch (op) {
       case sym("lbl"):
       {
-        return xaBeA64FnEncodeLoopEnv(tail(forms), pos, fenv, acc, rels, widx);
+        return xaBeA64FnEncodeLoopEnv(tail(forms), pos, fenv, acc, rels, widx, venGtbl);
       }
       case sym("align8"):
       case sym("align16"):
@@ -4030,13 +4140,13 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
       {
         const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
         const nw = (pad >> 2n);
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + pad)), fenv, xaBeA64PushNopWords(nw, acc), rels, al_wrap((widx + nw)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + pad)), fenv, xaBeA64PushNopWords(nw, acc), rels, al_wrap((widx + nw)), venGtbl);
       }
       case sym("zeros"):
       {
         const cnt = head(tail(form));
         const nw = ((cnt > 0n) ? (xaBeA64AlignUp(cnt, 4n) >> 2n) : 0n);
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + al_wrap((nw << 2n)))), fenv, xaBeA64PushNopWords(nw, acc), rels, al_wrap((widx + nw)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + al_wrap((nw << 2n)))), fenv, xaBeA64PushNopWords(nw, acc), rels, al_wrap((widx + nw)), venGtbl);
       }
       case sym("adr-lbl"):
       {
@@ -4051,7 +4161,7 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
             ]
             : [sym("adrp2"), widx, albl, head(tail(form))]
         );
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)), venGtbl);
       }
       case sym("adr-lbl-add"):
       {
@@ -4067,7 +4177,7 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
             ]
             : [sym("adrp2-add"), widx, albl, extra]
         );
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)), venGtbl);
       }
       case sym("adr-ldr-x"):
       {
@@ -4082,7 +4192,7 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
             ]
             : [sym("adrp2-ldr"), widx, albl, head(tail(form))]
         );
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)), venGtbl);
       }
       case sym("adr-str-x"):
       {
@@ -4098,18 +4208,18 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
             ]
             : [sym("adrp2-str"), widx, albl, extra]
         );
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)), venGtbl);
       }
       case sym("qs-chk"):
       {
         const wStp = xaPkU32(xaBeA64InstWord([sym("stp-pre"), 29n, 30n, 31n, -2n], 0n, null));
         const wLdp = xaPkU32(xaBeA64InstWord([sym("ldp-post"), 29n, 30n, 31n, 2n], 0n, null));
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 12n)), fenv, cons(wLdp, cons(xaPkU32(0n), cons(wStp, acc))), cons([sym("qs-chk"), widx, head(tail(form)), null], rels), al_wrap((widx + 3n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 12n)), fenv, cons(wLdp, cons(xaPkU32(0n), cons(wStp, acc))), cons([sym("qs-chk"), widx, head(tail(form)), null], rels), al_wrap((widx + 3n)), venGtbl);
       }
       case sym("bcond-far"):
       {
         const pr = xaBeA64FnEncBcondFar(head(tail(form)), nth(2n, form), pos, fenv, widx, acc, rels);
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)), venGtbl);
       }
       case sym("cbz-far"):
       case sym("cbnz-far"):
@@ -4118,7 +4228,7 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
         const r = xaBeA64ChkReg31(head(tail(form)), "cbz rt");
         const w0 = xaBeA64U32((invBase | (al_wrap((2n << 5n)) | r)));
         const pr = xaBeA64FnEncRelBr(335544320n, nth(2n, form), al_wrap((al_wrap((al_vec_ref(fenv, 0n) + pos)) + 4n)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), al_wrap((widx + 1n)), cons(xaPkU32(w0), acc), rels);
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)), venGtbl);
       }
       case sym("tbz-far"):
       case sym("tbnz-far"):
@@ -4130,42 +4240,25 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
         const r = xaBeA64ChkReg31(head(tail(form)), "tbz rt");
         const w0 = xaBeA64U32((invBase | (al_wrap((b5 << 31n)) | (al_wrap((b40 << 19n)) | (al_wrap((2n << 5n)) | r)))));
         const pr = xaBeA64FnEncRelBr(335544320n, nth(3n, form), al_wrap((al_wrap((al_vec_ref(fenv, 0n) + pos)) + 4n)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), al_wrap((widx + 1n)), cons(xaPkU32(w0), acc), rels);
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)), venGtbl);
       }
       case sym("b"):
       case sym("bl"):
       {
         const base = (al_eq(op, sym("b")) ? 335544320n : 2483027968n);
         const pr = xaBeA64FnEncRelBr(base, head(tail(form)), al_wrap((al_vec_ref(fenv, 0n) + pos)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), widx, acc, rels);
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 4n)), fenv, head(pr), tail(pr), al_wrap((widx + 1n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 4n)), fenv, head(pr), tail(pr), al_wrap((widx + 1n)), venGtbl);
       }
       case sym("bcond"):
       {
-        const lbl = nth(2n, form);
-        if (((!(al_vec_ref(fenv, 3n) === null)) && stringp(lbl) && (!(al_vec_ref(fenv, 3n)).has(lbl)))) {
-          const pr = xaBeA64FnEncBcondFar(head(tail(form)), lbl, pos, fenv, widx, acc, rels);
-          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
-        } else {
-          const tbl = (numberp(lbl) ? al_vec_ref(fenv, 1n) : al_vec_ref(fenv, 2n));
-          const w = xaBeA64InstWord(form, al_wrap((al_vec_ref(fenv, 0n) + pos)), tbl);
-          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 4n)), fenv, cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)));
-        }
+        const er = xaBeA64FnEncBcondExt(form, pos, fenv, acc, rels, widx, venGtbl);
+        return xaBeA64FnEncodeLoopEnv(tail(forms), nth(0n, er), fenv, nth(1n, er), nth(2n, er), nth(3n, er), nth(4n, er));
       }
       case sym("cbz"):
       case sym("cbnz"):
       {
-        const lbl = nth(2n, form);
-        if (((!(al_vec_ref(fenv, 3n) === null)) && stringp(lbl) && (!(al_vec_ref(fenv, 3n)).has(lbl)))) {
-          const invBase = (al_eq(op, sym("cbnz")) ? 3019898880n : 3036676096n);
-          const r = xaBeA64ChkReg31(head(tail(form)), "cbz rt");
-          const w0 = xaBeA64U32((invBase | (al_wrap((2n << 5n)) | r)));
-          const pr = xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_wrap((al_vec_ref(fenv, 0n) + pos)) + 4n)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), al_wrap((widx + 1n)), cons(xaPkU32(w0), acc), rels);
-          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
-        } else {
-          const tbl = (numberp(lbl) ? al_vec_ref(fenv, 1n) : al_vec_ref(fenv, 2n));
-          const w = xaBeA64InstWord(form, al_wrap((al_vec_ref(fenv, 0n) + pos)), tbl);
-          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 4n)), fenv, cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)));
-        }
+        const er = xaBeA64FnEncCbzExt(form, pos, fenv, acc, rels, widx, venGtbl);
+        return xaBeA64FnEncodeLoopEnv(tail(forms), nth(0n, er), fenv, nth(1n, er), nth(2n, er), nth(3n, er), nth(4n, er));
       }
       case sym("tbz"):
       case sym("tbnz"):
@@ -4179,17 +4272,17 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
           const r = xaBeA64ChkReg31(head(tail(form)), "tbz rt");
           const w0 = xaBeA64U32((invBase | (al_wrap((b5 << 31n)) | (al_wrap((b40 << 19n)) | (al_wrap((2n << 5n)) | r)))));
           const pr = xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_wrap((al_vec_ref(fenv, 0n) + pos)) + 4n)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), al_wrap((widx + 1n)), cons(xaPkU32(w0), acc), rels);
-          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
+          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)), venGtbl);
         } else {
           const tbl = (numberp(lbl) ? al_vec_ref(fenv, 1n) : al_vec_ref(fenv, 2n));
           const w = xaBeA64InstWord(form, al_wrap((al_vec_ref(fenv, 0n) + pos)), tbl);
-          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 4n)), fenv, cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)));
+          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 4n)), fenv, cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)), venGtbl);
         }
       }
       default:
       {
         const w = xaBeA64InstWord(form, al_wrap((al_vec_ref(fenv, 0n) + pos)), null);
-        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 4n)), fenv, cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 4n)), fenv, cons(xaPkU32(w), acc), rels, al_wrap((widx + 1n)), venGtbl);
       }
     }
   }
@@ -4197,16 +4290,17 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
 
 /**
  * Encode one laid-out function into packed 32-bit instruction words plus deferred `'b26`/`'adrp2` relocations,
- * widening external string conditional branches on the fly when `fn-str-lbls` is non-nil.
+ * reusing in-chunk veneers for external `bcond`/`cbz`/`cbnz` when `fn-str-lbls` is non-nil.
  */
 // local
-function xaBeA64FnEncodeLoopExt(forms: unknown, pos: unknown, vbase: unknown, ltbl: unknown, gtbl: unknown, fnStrLbls: unknown, acc: unknown, rels: unknown, widx: unknown): unknown {
-  return xaBeA64FnEncodeLoopEnv(forms, pos, [vbase, ltbl, gtbl, fnStrLbls], acc, rels, widx);
+function xaBeA64FnEncodeLoopExt(forms: unknown, pos: unknown, vbase: unknown, ltbl: unknown, gtbl: unknown, fnStrLbls: unknown, fnVaddr: unknown, gtblIn: unknown, acc: unknown, rels: unknown, widx: unknown): unknown {
+  return xaBeA64FnEncodeLoopEnv(forms, pos, [vbase, ltbl, gtbl, fnStrLbls, fnVaddr, gtblIn], acc, rels, widx, gtbl);
 }
 
 /** Encode one laid-out function into packed 32-bit instruction words plus deferred `'b26`/`'adrp2` relocations. */
 export function xaBeA64FnEncodeLoop(forms: unknown, pos: unknown, vbase: unknown, ltbl: unknown, gtbl: unknown, acc: unknown, rels: unknown, widx: unknown): unknown {
-  return xaBeA64FnEncodeLoopExt(forms, pos, vbase, ltbl, gtbl, null, acc, rels, widx);
+  const r = xaBeA64FnEncodeLoopExt(forms, pos, vbase, ltbl, gtbl, null, 0n, null, acc, rels, widx);
+  return [nth(0n, r), nth(1n, r), nth(2n, r)];
 }
 
 /**
@@ -4246,7 +4340,7 @@ export function xaBeA64QsGuardFnIr(forms: unknown, newMod: unknown, oldMod: unkn
   }
 }
 
-/** Assemble one function's IR into a streaming chunk (on-the-fly external branch widening for <32 KiB spans, fixpoint fallback above). */
+/** Assemble one function's IR into a streaming chunk (in-chunk veneer reuse for <32 KiB spans, fixpoint fallback above). */
 export function xaBeA64StreamAddFnIr(forms: unknown, vbase: unknown, sst: unknown): unknown {
   const pos = nth(0n, sst);
   const gtbl = nth(1n, sst);
@@ -4254,12 +4348,13 @@ export function xaBeA64StreamAddFnIr(forms: unknown, vbase: unknown, sst: unknow
   const rels = nth(3n, sst);
   const widx = nth(4n, sst);
   const sdefs = nth(5n, sst);
+  const fnVaddr = (vbase + pos);
   const fnStrLbls = xaBeA64FnCollectStrLbls(forms, new Map());
-  const lay0 = xaBeA64FnLayoutLoopExt(forms, pos, vbase, null, new Map(), gtbl, sdefs, fnStrLbls);
+  const lay0 = xaBeA64FnLayoutLoopExt(forms, pos, vbase, null, new Map(), gtbl, sdefs, fnStrLbls, fnVaddr, gtbl);
   const endPos0 = nth(0n, lay0);
   if (((endPos0 - pos) < 32768n)) {
-    const enc = xaBeA64FnEncodeLoopExt(forms, pos, vbase, nth(1n, lay0), nth(2n, lay0), fnStrLbls, acc, rels, widx);
-    return [endPos0, nth(2n, lay0), nth(0n, enc), nth(1n, enc), nth(2n, enc), nth(3n, lay0)];
+    const enc = xaBeA64FnEncodeLoopExt(forms, pos, vbase, nth(1n, lay0), nth(2n, lay0), fnStrLbls, fnVaddr, gtbl, acc, rels, widx);
+    return [endPos0, nth(3n, enc), nth(0n, enc), nth(1n, enc), nth(2n, enc), nth(3n, lay0)];
   } else {
     const pforms = xaBeA64FnWidenExtBr(forms, fnStrLbls, null);
     const lay = xaBeA64FnLayoutFixpoint(pforms, pos, vbase, gtbl, sdefs);
@@ -4669,6 +4764,467 @@ export function xaBeA64EmitAirRawElf(forms: unknown): unknown {
         xaBeA64X86dataToA64Loop(reverse(xaCmodXcmdata(nth(1n, tail(cr)))), null)
       )
     ));
+  }
+}
+
+/** Count `(cons all-refs uncond-b-refs)` per label across an AArch64 IR list (including inline data label refs). */
+// local
+function xaBeA64RotCountRefs(xs: unknown, allM: unknown, bM: unknown): unknown {
+  if ((xs === null)) {
+    return cons(allM, bM);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const tgt = (() => {
+      switch (op) {
+        case sym("b"):
+        case sym("b-far"):
+        case sym("bl"):
+        case sym("u64-lbl"):
+        case sym("addr"):
+        {
+          return head(tail(ins));
+        }
+        case sym("bcond"):
+        case sym("bcond-far"):
+        case sym("cbz"):
+        case sym("cbz-far"):
+        case sym("cbnz"):
+        case sym("cbnz-far"):
+        case sym("adr-lbl"):
+        case sym("adr-lbl-add"):
+        case sym("adr-ldr-x"):
+        {
+          return nth(2n, ins);
+        }
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        case sym("adr-str-x"):
+        {
+          return nth(3n, ins);
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
+    return xaBeA64RotCountRefs(tail(xs), (
+      (tgt === null)
+        ? allM
+        : mapPut(allM, tgt, al_wrap(((allM.has(tgt) ? (allM.get(tgt) ?? null) : 0n) + 1n)))
+    ), (
+      (al_eq(op, sym("b")) && (!(tgt === null)))
+        ? mapPut(bM, tgt, al_wrap(((bM.has(tgt) ? (bM.get(tgt) ?? null) : 0n) + 1n)))
+        : bM
+    ));
+  }
+}
+
+/** True when `ins` is a side-effect-free single-instruction flag setter safe to rotate to a loop back-edge. */
+// local
+function xaBeA64RotCmpP(ins: unknown): unknown {
+  switch (head(ins)) {
+    case sym("cmp-r"):
+    case sym("cmp-i"):
+    case sym("cmn-i"):
+    case sym("cmp-i12"):
+    case sym("cmn-i12"):
+    case sym("tst-r"):
+    case sym("tst-bm"):
+    case sym("tst-bm0"):
+    case sym("cmp-r-lsl"):
+    case sym("cmp-r-lsr"):
+    case sym("cmp-r-asr"):
+    case sym("tst-r-lsl"):
+    case sym("tst-r-lsr"):
+    case sym("tst-r-asr"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when `ins` is a single-instruction zero/bit conditional branch safe to rotate to a loop back-edge. */
+// local
+function xaBeA64RotBr1P(ins: unknown): unknown {
+  switch (head(ins)) {
+    case sym("cbz"):
+    case sym("cbnz"):
+    case sym("tbz"):
+    case sym("tbnz"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when `op` is an unconditional terminator so the next `(lbl ...)` is NOT entered by fallthrough. */
+// local
+function xaBeA64RotUncondTermP(op: unknown): unknown {
+  switch (op) {
+    case sym("b"):
+    case sym("b-far"):
+    case sym("br"):
+    case sym("ret"):
+    case sym("brk"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when `xs` contains `(b tgt)` later in the IR list (ensures `tgt` is a genuine loop back-edge). */
+// local
+function xaBeA64RotHasBAfterP(xs: unknown, tgt: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if ((al_eq(head(head(xs)), sym("b")) && al_equal(head(tail(head(xs))), tgt))) {
+    return true;
+  } else {
+    return xaBeA64RotHasBAfterP(tail(xs), tgt);
+  }
+}
+
+/** True when `lh` is a single-pred local loop header referenced solely by one unconditional `(b lh)` back-edge. */
+// local
+function xaBeA64RotHdrOkP(lh: unknown, allRefs: unknown, bRefs: unknown): unknown {
+  return (
+    al_truthy(xaBeA64PeepLocalLblP(lh))
+      ? (
+        al_bool(allRefs.has(lh)) &&
+        (
+          al_bool(((allRefs.get(lh) ?? null) === 1n)) &&
+          (al_bool(bRefs.has(lh)) && al_bool(((bRefs.get(lh) ?? null) === 1n)))
+        )
+      )
+      : null
+  );
+}
+
+/**
+ * Rotate single-pred top-tested loops into bottom-tested form: handles both `CMP + bcond` and 1-insn
+ * `cbz`/`cbnz`/`tbz`/`tbnz` headers in shrink-wrapped `(b Lb) (lbl Lh) ... (lbl Lb)` and fallthrough forms.
+ */
+// local
+function xaBeA64RotCollect(xs: unknown, allRefs: unknown, bRefs: unknown, rotM: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return cons(reverse(acc), rotM);
+  } else {
+    const ins = head(xs);
+    const r1 = tail(xs);
+    if ((al_eq(head(ins), sym("b")) &&
+      pairp(r1) &&
+      al_eq(head(head(r1)), sym("lbl")) &&
+      al_truthy(xaBeA64RotHdrOkP(head(tail(head(r1))), allRefs, bRefs)) &&
+      pairp(tail(r1)) &&
+      al_truthy(xaBeA64RotCmpP(head(tail(r1)))) &&
+      pairp(tail(tail(r1))) &&
+      al_eq(head(nth(2n, r1)), sym("bcond")) &&
+      pairp(tail(tail(tail(r1)))) &&
+      al_eq(head(nth(3n, r1)), sym("lbl")) &&
+      al_equal(head(tail(ins)), head(tail(nth(3n, r1)))) &&
+      (!(al_equal(head(tail(head(r1))), head(tail(ins))))) &&
+      (!(al_equal(head(tail(head(r1))), nth(2n, nth(2n, r1))))) &&
+      al_truthy((() => {
+        const cc = nth(1n, nth(2n, r1));
+        return (al_bool((!(al_equal(cc, "al")))) && al_bool((!(al_equal(cc, "nv")))));
+      })()))) {
+      const lh = head(tail(head(r1)));
+      const cmpIns = head(tail(r1));
+      const brIns = nth(2n, r1);
+      const lb = head(tail(ins));
+      const invCc = xaBeA64InvertCc(nth(1n, brIns));
+      const lx = nth(2n, brIns);
+      return xaBeA64RotCollect(tail(tail(tail(r1))), allRefs, bRefs, mapPut(rotM, lh, [cmpIns, [sym("bcond"), invCc, lb], [sym("b"), lx]]), acc);
+    } else if ((al_eq(head(ins), sym("b")) &&
+      pairp(r1) &&
+      al_eq(head(head(r1)), sym("lbl")) &&
+      al_truthy(xaBeA64RotHdrOkP(head(tail(head(r1))), allRefs, bRefs)) &&
+      pairp(tail(r1)) &&
+      al_truthy(xaBeA64RotBr1P(head(tail(r1)))) &&
+      pairp(tail(tail(r1))) &&
+      al_eq(head(nth(2n, r1)), sym("lbl")) &&
+      al_equal(head(tail(ins)), head(tail(nth(2n, r1)))) &&
+      (!(al_equal(head(tail(head(r1))), head(tail(ins))))) &&
+      (!(al_equal(head(tail(head(r1))), xaBeA64PeepBrTgt(head(tail(r1)))))) &&
+      (!(xaBeA64PeepInvertBr(head(tail(r1)), head(tail(ins))) === null)))) {
+      const lh = head(tail(head(r1)));
+      const brIns = head(tail(r1));
+      const lb = head(tail(ins));
+      const inv = xaBeA64PeepInvertBr(brIns, lb);
+      const lx = xaBeA64PeepBrTgt(brIns);
+      return xaBeA64RotCollect(tail(tail(r1)), allRefs, bRefs, mapPut(rotM, lh, [inv, [sym("b"), lx]]), acc);
+    } else if ((al_eq(head(ins), sym("lbl")) &&
+      pairp(acc) &&
+      (!al_truthy(xaBeA64RotUncondTermP(head(head(acc))))) &&
+      al_truthy(xaBeA64RotHdrOkP(head(tail(ins)), allRefs, bRefs)) &&
+      pairp(r1) &&
+      al_truthy(xaBeA64RotCmpP(head(r1))) &&
+      pairp(tail(r1)) &&
+      al_eq(head(head(tail(r1))), sym("bcond")) &&
+      al_truthy((() => {
+        const cc = nth(1n, head(tail(r1)));
+        const lh = head(tail(ins));
+        return (
+          (!(al_equal(cc, "al")))
+            ? (
+              (!(al_equal(cc, "nv")))
+                ? ((!(al_equal(lh, nth(2n, head(tail(r1)))))) ? xaBeA64RotHasBAfterP(tail(tail(r1)), lh) : null)
+                : null
+            )
+            : null
+        );
+      })()))) {
+      const lh = head(tail(ins));
+      const cmpIns = head(r1);
+      const brIns = head(tail(r1));
+      const invCc = xaBeA64InvertCc(nth(1n, brIns));
+      const lx = nth(2n, brIns);
+      return xaBeA64RotCollect(tail(tail(r1)), allRefs, bRefs, mapPut(rotM, lh, [cmpIns, [sym("bcond"), invCc, lh], [sym("b"), lx]]), cons(ins, cons(brIns, cons(cmpIns, acc))));
+    } else if ((al_eq(head(ins), sym("lbl")) &&
+      pairp(acc) &&
+      (!al_truthy(xaBeA64RotUncondTermP(head(head(acc))))) &&
+      al_truthy(xaBeA64RotHdrOkP(head(tail(ins)), allRefs, bRefs)) &&
+      pairp(r1) &&
+      al_truthy(xaBeA64RotBr1P(head(r1))) &&
+      al_truthy((() => {
+        const lh = head(tail(ins));
+        const brIns = head(r1);
+        return (
+          (!(al_equal(lh, xaBeA64PeepBrTgt(brIns))))
+            ? ((!(xaBeA64PeepInvertBr(brIns, lh) === null)) ? xaBeA64RotHasBAfterP(tail(r1), lh) : null)
+            : null
+        );
+      })()))) {
+      const lh = head(tail(ins));
+      const brIns = head(r1);
+      const inv = xaBeA64PeepInvertBr(brIns, lh);
+      const lx = xaBeA64PeepBrTgt(brIns);
+      return xaBeA64RotCollect(tail(r1), allRefs, bRefs, mapPut(rotM, lh, [inv, [sym("b"), lx]]), cons(ins, cons(brIns, acc)));
+    } else {
+      return xaBeA64RotCollect(r1, allRefs, bRefs, rotM, cons(ins, acc));
+    }
+  }
+}
+
+/** Substitute rotated `(b Lh)` back-edges using `rot-m` from `xa-be-a64-rot-collect`. */
+// local
+function xaBeA64RotApply(xs: unknown, rotM: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    if ((al_eq(head(ins), sym("b")) && rotM.has(head(tail(ins))))) {
+      return xaBeA64RotApply(tail(xs), rotM, xaRevPrepend((rotM.get(head(tail(ins))) ?? null), acc));
+    } else {
+      return xaBeA64RotApply(tail(xs), rotM, cons(ins, acc));
+    }
+  }
+}
+
+/** Rotate eligible single-pred top-tested loops in `ir` into bottom-tested form. */
+export function xaBeA64RotRun(ir: unknown): unknown {
+  const refs = xaBeA64RotCountRefs(ir, new Map(), new Map());
+  const rc = xaBeA64RotCollect(ir, head(refs), tail(refs), new Map(), null);
+  if ((al_len(tail(rc)) === 0n)) {
+    return ir;
+  } else {
+    return xaBeA64RotApply(head(rc), tail(rc), null);
+  }
+}
+
+/** True when ARMv8 condition `cc` depends only on Z and/or N flags (exact for `tst` vs `and + cmp #0`). */
+// local
+function xaBeA64PpZnCcP(cc: unknown): unknown {
+  return (
+    al_equal(cc, "eq") ||
+    (al_equal(cc, "e") || (al_equal(cc, "ne") || (al_equal(cc, "mi") || al_equal(cc, "pl"))))
+  );
+}
+
+/** Try folding `(and-bm/and-bm0/and-r d ...); (cmp-i d 0); <Z/N consumer>` using exact global liveness and `flag-m`. */
+export function xaBeA64PpFoldAndCmp0(ins: unknown, r1: unknown, lblM: unknown, linM: unknown, flagM: unknown, callUseM: unknown, singleRetP: unknown, rawMvP: unknown): unknown {
+  if (((flagM === null) ||
+    (!pairp(r1)) ||
+    (!pairp(tail(r1))) ||
+    (!(al_eq(head(head(r1)), sym("cmp-i")))) ||
+    (!(al_equal(nth(2n, head(r1)), 0n))))) {
+    return null;
+  } else {
+    const op = head(ins);
+    const d = nth(1n, ins);
+    const c0 = head(r1);
+    const ins2 = head(tail(r1));
+    const op2 = head(ins2);
+    const tail_2 = tail(tail(r1));
+    if (((!numberp(d)) ||
+      (d >= 31n) ||
+      (!(al_equal(nth(1n, c0), d))) ||
+      (!(al_truthy(xaBeA64PpDeadAfterP(d, tail(r1), lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)))))) {
+      return null;
+    } else {
+      const tstIns = ((al_eq(op, sym("and-bm")) && (nth(2n, ins) < 31n)) ? [sym("tst-bm"), nth(2n, ins), nth(3n, ins), nth(4n, ins)] : ((al_eq(op, sym("and-bm0")) && (nth(2n, ins) < 31n)) ? [sym("tst-bm0"), nth(2n, ins), nth(3n, ins), nth(4n, ins)] : ((al_eq(op, sym("and-r")) && (nth(2n, ins) < 31n) && (nth(3n, ins) < 31n)) ? [sym("tst-r"), nth(2n, ins), nth(3n, ins)] : null)));
+      if ((tstIns === null)) {
+        return null;
+      } else if ((al_eq(op2, sym("bcond")) &&
+        al_truthy(xaBeA64PpZnCcP(nth(1n, ins2))) &&
+        al_truthy(xaBeA64PeepFlagsDeadBothP(tail_2, nth(2n, ins2), flagM)))) {
+        if ((al_eq(op, sym("and-bm")) &&
+          al_equal(nth(4n, ins), 0n) &&
+          (al_equal(nth(1n, ins2), "eq") || al_equal(nth(1n, ins2), "e") || al_equal(nth(1n, ins2), "ne")))) {
+          return cons(
+            [
+              (al_equal(nth(1n, ins2), "ne") ? sym("tbnz") : sym("tbz")),
+              nth(2n, ins),
+              (al_wrap((64n - nth(3n, ins))) & 63n),
+              nth(2n, ins2)
+            ],
+            tail_2
+          );
+        } else {
+          return cons(tstIns, tail(r1));
+        }
+      } else if (((al_eq(op2, sym("cset")) ||
+          al_eq(op2, sym("csel")) ||
+          al_eq(op2, sym("csinc")) ||
+          al_eq(op2, sym("csinv")) ||
+          al_eq(op2, sym("csneg"))) &&
+        al_truthy(xaBeA64PpZnCcP((al_eq(op2, sym("cset")) ? nth(2n, ins2) : nth(4n, ins2)))) &&
+        al_truthy(xaBeA64PeepFlagsDeadNextP(tail_2, flagM, 32n)))) {
+        return cons(tstIns, tail(r1));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** True when `ins` is a non-flag-touching op that neither reads nor writes GPR `r` (safe between chained `csel*` consumers). */
+// local
+function xaBeA64PpChainSkipP(ins: unknown, r: unknown): unknown {
+  const op = head(ins);
+  switch (op) {
+    case sym("ldur-x"):
+    case sym("ldr-x"):
+    case sym("ldur-w"):
+    case sym("ldr-w"):
+    case sym("ldur-h"):
+    case sym("ldr-h"):
+    case sym("ldur-b"):
+    case sym("ldr-b"):
+    case sym("mov-rr"):
+    case sym("add-i"):
+    case sym("sub-i"):
+    {
+      return (al_bool((!(al_equal(nth(1n, ins), r)))) && al_bool((!(al_equal(nth(2n, ins), r)))));
+    }
+    case sym("ldur-d"):
+    case sym("ldr-d"):
+    {
+      return al_bool((!(al_equal(nth(2n, ins), r))));
+    }
+    case sym("movz"):
+    case sym("movk"):
+    {
+      return al_bool((!(al_equal(nth(1n, ins), r))));
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Walk a chain of 1..6 `csel`/`csinc`/`csinv`/`csneg` consumers (with optional non-flag loads/movs) of `(cset r cc); (cmp-i r 0)`.
+ * Returns `(cons rewritten-insns-list rest-tail)` when `r` and NZCV both die cleanly at the end of the chain, else nil.
+ */
+// local
+function xaBeA64PpCsetChainLoop(xs: unknown, r: unknown, cc: unknown, rKilled: unknown, matched: unknown, out: unknown, lblM: unknown, linM: unknown, flagM: unknown, callUseM: unknown, singleRetP: unknown, rawMvP: unknown, fuel: unknown): unknown {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const rest = tail(xs);
+    if (((al_eq(op, sym("csel")) ||
+        al_eq(op, sym("csinc")) ||
+        al_eq(op, sym("csinv")) ||
+        al_eq(op, sym("csneg"))) &&
+      (!(al_equal(nth(2n, ins), r))) &&
+      (!(al_equal(nth(3n, ins), r))) &&
+      (al_equal(nth(4n, ins), "ne") || al_equal(nth(4n, ins), "eq") || al_equal(nth(4n, ins), "e")))) {
+      const ncc = (al_equal(nth(4n, ins), "ne") ? cc : xaBeA64InvertCc(cc));
+      const nins = [op, nth(1n, ins), nth(2n, ins), nth(3n, ins), ncc];
+      const rk1 = (al_truthy(rKilled) ? rKilled : al_equal(nth(1n, ins), r));
+      const out1 = cons(nins, out);
+      if (((al_truthy(rk1) ||
+          al_truthy(xaBeA64PpDeadAfterP(r, rest, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n))) &&
+        al_truthy(xaBeA64PeepFlagsDeadNextP(rest, flagM, 32n)))) {
+        return cons(reverse(out1), rest);
+      } else {
+        return xaBeA64PpCsetChainLoop(rest, r, cc, rk1, true, out1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, al_wrap((fuel - 1n)));
+      }
+    } else if ((al_truthy(matched) && al_truthy(xaBeA64PpChainSkipP(ins, r)))) {
+      return xaBeA64PpCsetChainLoop(rest, r, cc, rKilled, true, cons(ins, out), lblM, linM, flagM, callUseM, singleRetP, rawMvP, al_wrap((fuel - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Try folding `(cset r cc); (cmp-i r 0); <csel* chain>` into direct `csel*` ops when `r` and NZCV die at chain end. */
+export function xaBeA64PpFoldCsetCsel(ins: unknown, r1: unknown, lblM: unknown, linM: unknown, flagM: unknown, callUseM: unknown, singleRetP: unknown, rawMvP: unknown): unknown {
+  if (((flagM === null) || (!pairp(r1)) || (!pairp(tail(r1))))) {
+    return null;
+  } else {
+    const r = nth(1n, ins);
+    const cc = nth(2n, ins);
+    const c0 = head(r1);
+    if (((r < 31n) &&
+      (xaBeA64CcCode(cc) < 14n) &&
+      al_eq(head(c0), sym("cmp-i")) &&
+      al_equal(nth(1n, c0), r) &&
+      al_equal(nth(2n, c0), 0n))) {
+      return xaBeA64PpCsetChainLoop(tail(r1), r, cc, null, null, null, lblM, linM, flagM, callUseM, singleRetP, rawMvP, 6n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Fold `(cmp-i x 0)` + `(bcond eff-cc tgt)` into `cbz`/`cbnz`/`tbnz`/`tbz` when `eff-cc` matches, else nil. */
+export function xaBeA64PpCmp0Br(cmpIns: unknown, effCc: unknown, tgt: unknown): unknown {
+  if ((al_eq(head(cmpIns), sym("cmp-i")) && al_equal(nth(2n, cmpIns), 0n) && (nth(1n, cmpIns) < 31n))) {
+    const x = nth(1n, cmpIns);
+    if ((al_equal(effCc, "eq") || al_equal(effCc, "e"))) {
+      return [sym("cbz"), x, tgt];
+    } else if (al_equal(effCc, "ne")) {
+      return [sym("cbnz"), x, tgt];
+    } else if (al_equal(effCc, "lt")) {
+      return [sym("tbnz"), x, 63n, tgt];
+    } else if (al_equal(effCc, "ge")) {
+      return [sym("tbz"), x, 63n, tgt];
+    } else {
+      return null;
+    }
+  } else {
+    return null;
   }
 }
 

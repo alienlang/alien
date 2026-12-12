@@ -33,7 +33,7 @@
   (print "  touch_cli.aln init DIR [--name AppName]")
   (print "  touch_cli.aln pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn]")
   (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
-  (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk|wasm|all --out DIR [--release] [--aot-only] [--direct-arm64] [--a11y-strict]")
+  (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|ios-sim|android-arm64|android-apk|wasm|all --out DIR [--profile legacy|wave3|ui-v1] [--release] [--aot-only] [--direct-arm64] [--a11y-strict]")
   (print "  touch_cli.aln a11y-lint [--strict] APP.aln")
   (print "  touch_cli.aln doctor")
   (print "  touch_cli.aln bench APP.aln")
@@ -219,12 +219,16 @@
       (progn (print "[PASS] release direct ARM64 native symbol audit: 0 VM/reload/tape symbols") t)
       (progn (print-err "release direct ARM64 native symbol audit failed") nil))))
 
-;; Emit native Mach-O (ios-arm64) or ELF64 (android-arm64) directly without clang.
-(def- build-direct-arm64 ((source-path str) (src str) (target str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((macho (equal target "ios-arm64"))
+;; Emit native Mach-O (ios-arm64 / ios-sim) or ELF64 (android-arm64) directly without clang.
+(def- build-direct-arm64 ((source-path str) (src str) (target str) (profile i64)
+                         (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ios-sim (or (equal target "ios-sim") (equal target "ios-sim-arm64")))
+         (macho (or (equal target "ios-arm64") ios-sim))
          (obj (cat dir "/direct-" target ".o"))
-         (tgt (if macho (arm64/TgtIosArm64) (arm64/TgtAndroidArm64)))
-         (r (arm64/aot-arm64-compile-src src "am_aot" tgt (arm64/AM-ARM64-PROFILE-WAVE3-V1))))
+         (tgt (cond (ios-sim (arm64/TgtIosSimArm64))
+                    (macho (arm64/TgtIosArm64))
+                    (t (arm64/TgtAndroidArm64))))
+         (r (arm64/aot-arm64-compile-src src "am_aot" tgt profile)))
     (if (arm64/aot-arm64-err? r)
       (progn
         (print-err (fe/fe-format-diag src source-path (arm64/aot-arm64-err-code r) (arm64/aot-arm64-err-msg r)))
@@ -240,12 +244,15 @@
             1))))))
 
 ;; Produce one portable or platform-specific module, with a real compiler check in all C11 modes.
-(def- build-aot ((source-path str) (src str) (target str) (release bool) (aot-only bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (if (and direct (or (equal target "ios-arm64") (equal target "android-arm64")))
-    (let ((rc (build-direct-arm64 source-path src target release dir out)))
+(def- build-aot ((source-path str) (src str) (target str) (profile i64)
+                 (release bool) (aot-only bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (and direct (or (equal target "ios-arm64") (equal target "ios-sim")
+                      (equal target "ios-sim-arm64") (equal target "android-arm64")))
+    (let ((rc (build-direct-arm64 source-path src target profile release dir out)))
       (if (= rc 0) (write-linemap source-path src out) rc))
     (let* ((cc (sh/which "clang"))
-           (macho (equal target "ios-arm64"))
+           (ios-sim (or (equal target "ios-sim") (equal target "ios-sim-arm64")))
+           (macho (or (equal target "ios-arm64") ios-sim))
            (android (equal target "android-arm64"))
            (c (cat dir "/app.c"))
            (obj (cat dir "/app.o"))
@@ -257,6 +264,7 @@
            (write-file c data)
            (if (and (run (append (list cc "-ffreestanding") (cflags (or release aot-only)) extra-flags
                            (cond
+                             (ios-sim (list "--target=arm64-apple-ios17.0-simulator"))
                              (macho (list "--target=arm64-apple-ios17.0"))
                              (android (list "--target=aarch64-linux-android29" "-fPIC")))
                            (list "-c" c "-o" obj)))
@@ -416,7 +424,7 @@
                pub))))))))
 
 ;; Route checked source through the requested builder in a private temporary workspace.
-(def- build-app ((source str) (target str) (out str) (release bool) (aot-only bool)
+(def- build-app ((source str) (target str) (out str) (profile i64) (release bool) (aot-only bool)
                  (direct bool) (a11y-strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
     ((not (sh/file-p source)) (fail (cat "not a regular file: " source)))
@@ -433,11 +441,11 @@
            ((equal target "android-apk") (build-apk src release dir out))
            ((equal target "wasm") (build-wasm source src dir out))
            ((equal target "all")
-            (let* ((r-ios (build-aot source src "ios-arm64" release aot-only direct dir out))
-                   (r-and (if (= r-ios 0) (build-aot source src "android-arm64" release aot-only direct dir out) r-ios))
+            (let* ((r-ios (build-aot source src "ios-arm64" profile release aot-only direct dir out))
+                   (r-and (if (= r-ios 0) (build-aot source src "android-arm64" profile release aot-only direct dir out) r-ios))
                    (r-wasm (if (= r-and 0) (build-wasm source src dir out) r-and)))
               r-wasm))
-           (t (build-aot source src target release aot-only direct dir out)))))))))
+           (t (build-aot source src target profile release aot-only direct dir out)))))))))
 
 ;; Decode only fixed-size lowercase hex from the private binary adapter pipe.
 (def- nibble ((b i64)) -> i64
@@ -657,19 +665,40 @@
         (if (equal out "") (sh/with-temp-dir "mobile-test" (lambda ((dir str)) (test-suite dir quick)))
           (test-suite out quick))))))
 
-;; Validate target and output before reading the input program.
+;; Map --profile name to ARM64 surface profile ID (returns -1 on unknown name).
+(def- parse-arm64-profile ((name str)) -> i64
+  (cond
+    ((or (equal name "") (equal name "wave3") (equal name "wave3-v1") (equal name "1"))
+     (arm64/AM-ARM64-PROFILE-WAVE3-V1))
+    ((or (equal name "legacy") (equal name "legacy-v1") (equal name "0"))
+     (arm64/AM-ARM64-PROFILE-LEGACY-V1))
+    ((or (equal name "ui-v1") (equal name "ui") (equal name "2"))
+     (arm64/AM-ARM64-PROFILE-UI-V1))
+    (t -1)))
+
+;; Validate target, profile, and output before reading the input program.
 (def- build-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (options args (list "--target" "--out")
+  (let ((opts (options args (list "--target" "--out" "--profile")
                        (list "--release" "--aot-only" "--direct-arm64" "--a11y-strict") (map))))
     (if (null opts) (usage 2)
-      (let ((target (get-or opts "--target" "")) (out (get-or opts "--out" "")))
-        (if (and (not (equal out ""))
-                 (member target (list "ambc" "aot-c11" "ios-arm64" "android-arm64" "android-apk" "wasm" "all")))
-          (if (and (has opts "--aot-only") (member target (list "ambc" "android-apk")))
-            (fail (cat "build: --aot-only is not supported for --target " target))
-            (build-app path target out (has opts "--release") (has opts "--aot-only")
-                       (has opts "--direct-arm64") (has opts "--a11y-strict")))
-          (usage 2))))))
+      (let ((target (get-or opts "--target" ""))
+            (out (get-or opts "--out" ""))
+            (has-prof (has opts "--profile"))
+            (direct (has opts "--direct-arm64"))
+            (prof (parse-arm64-profile (get-or opts "--profile" ""))))
+        (cond
+          ((< prof 0) (fail (cat "build: unknown --profile " (get-or opts "--profile" ""))))
+          ((and has-prof
+                (not (and direct (member target (list "ios-arm64" "ios-sim" "ios-sim-arm64" "android-arm64" "all")))))
+           (fail "build: --profile requires --direct-arm64 with an ARM64 object target"))
+          ((and (not (equal out ""))
+                (member target (list "ambc" "aot-c11" "ios-arm64" "ios-sim" "ios-sim-arm64"
+                                     "android-arm64" "android-apk" "wasm" "all")))
+           (if (and (has opts "--aot-only") (member target (list "ambc" "android-apk")))
+             (fail (cat "build: --aot-only is not supported for --target " target))
+             (build-app path target out prof (has opts "--release") (has opts "--aot-only")
+                        direct (has opts "--a11y-strict"))))
+          (t (usage 2)))))))
 
 ;; Listen on an explicit local port, or let the kernel reserve one without a race.
 (def- dev-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1433,7 +1462,7 @@
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchSwiftUI")
                   (safe-mkdir-under out-root "ios/Artifacts")))
       (fail (cat "pack ios: refusing symlink or unsafe directory under " ios-dir))
-      (let ((rc-obj (build-direct-arm64 source-path src "ios-arm64" t dir art-dir)))
+      (let ((rc-obj (build-direct-arm64 source-path src "ios-arm64" (arm64/AM-ARM64-PROFILE-WAVE3-V1) t dir art-dir)))
         (cond
           ((not (= rc-obj 0)) rc-obj)
           ((not (and (copy-files-to core-files core-dir) (copy-files-to ios-files host-dir)
@@ -1522,7 +1551,7 @@
                   (safe-mkdir-under out-root "android/src/main/java/com/alien/touch/compose")
                   (safe-mkdir-under out-root "android/Artifacts")))
       (fail (cat "pack android: refusing symlink or unsafe directory under " and-dir))
-      (let ((rc-obj (build-direct-arm64 source-path src "android-arm64" t dir art-dir)))
+      (let ((rc-obj (build-direct-arm64 source-path src "android-arm64" (arm64/AM-ARM64-PROFILE-WAVE3-V1) t dir art-dir)))
         (cond
           ((not (= rc-obj 0)) rc-obj)
           ((not (and (copy-files-to c-files cpp-dir) (copy-files-to h-files cpp-dir)

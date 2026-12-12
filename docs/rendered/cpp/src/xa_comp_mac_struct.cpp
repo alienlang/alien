@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 104 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2290,6 +2290,79 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
+/// Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
+/// excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
+[[nodiscard]] AlVal xa_mac_promotable_builtin_p(auto s) {
+  return al_and(
+    al_or(xa_builtin_type_name_p(s), [&]() -> AlVal { return xa_numeric_type_name_p(s); }),
+    [&]() -> AlVal {
+      return al_is_null(xa_str_in(
+        s,
+        "type",
+        "module",
+        "import",
+        "struct",
+        "data",
+        "values",
+        "_",
+        "t",
+        "nil",
+        "?",
+        "tuple",
+        "or",
+        "record",
+        "dyn"
+      ));
+    }
+  );
+}
+
+/// Opus-R479 / Neon-R479b: Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type
+/// (newtype, struct, data, or type alias), an in-scope value generic type parameter, or a nullary builtin value
+/// type to the equivalent `(name type)` spec with the lowercase type as the field name. A bare-symbol spec in
+/// `(struct Box (OrderId))`, `(data MyBox (B OrderId))` or `(data (Box a) (B a))` otherwise reads as the FIELD
+/// NAME with NO type annotation, so the generated constructor's parameter `(def mkbox (OrderId) ...)` accepts
+/// ANY value and a later read casts into `OrderId` under gradual typing - a silent newtype forgery
+/// (`(take (B 42))` of the sort R434 sealed for `apply`). Form-head keywords, compound-only type constructors,
+/// parameterized (arity > 0) declared types, and non-type names keep their untyped field meaning, and improper
+/// field-list tails are preserved verbatim so `xa-mac-validate-fields` still rejects malformed dotted lists.
+[[nodiscard]] AlVal xa_mac_rewrite_fields_type_promote(auto fields, auto stbl, auto tpset, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else if (!al_is_pair(fields)) {
+    return xa_rev_prepend(acc, fields);
+  } else {
+    const auto sp = al_head(fields);
+    const auto bare = (al_is_sym(sp) && (!al_is_null(sp)) && (!(al_eq(sp, true))));
+    if (al_is_null(bare)) {
+      return xa_mac_rewrite_fields_type_promote(al_tail(fields), stbl, tpset, al_cons(sp, acc));
+    } else {
+      const auto fnm = al_string_downcase(al_str(sp));
+      const auto td = xa_avl_get(al_cat("__typ_decl:", fnm), stbl);
+      const auto nt = al_if(al_is_null(td), [&]() { return xa_avl_get(al_cat(" ?ntmeta:", fnm), stbl); }, [&]() { return nullptr; });
+      const auto prom = [&]() -> AlVal {
+        if (!al_is_null(td)) {
+          return al_equal(al_nth(int64_t{1}, al_tail(td)), int64_t{0});
+        } else if (!al_is_null(nt)) {
+          return al_equal(al_nth(int64_t{1}, al_tail(nt)), int64_t{0});
+        } else if ((!(al_is_null(xa_sb_has_p(fnm, tpset)))) &&
+          (al_len(fnm) > int64_t{0}) &&
+          (!(al_equal(al_at_c<0>(fnm), int64_t{33})))) {
+          return true;
+        } else {
+          return xa_mac_promotable_builtin_p(fnm);
+        }
+      }();
+      return xa_mac_rewrite_fields_type_promote(
+        al_tail(fields),
+        stbl,
+        tpset,
+        al_cons(al_if(al_truthy(prom), [&]() { return al_list(al_sym(fnm), sp); }, [&]() { return sp; }), acc)
+      );
+    }
+  }
+}
+
 /// Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 [[nodiscard]] AlVal xa_mac_data_build_vmeta_in(auto tname, auto vars, auto base, auto idx, auto acc, auto racc, auto stbl, auto tpset) {
   if (al_is_null(vars)) {
@@ -2307,7 +2380,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       if (al_truthy(xa_str_in(vname, "nil", "t", "_", "record", ":"))) {
         throw std::runtime_error(al_str(al_cat("Data error: reserved variant name ", vname)));
       } else {
-        const auto fspecs = al_if(al_is_pair(v), [&]() { return al_tail(v); }, [&]() { return nullptr; });
+        const auto fspecs0 = al_if(al_is_pair(v), [&]() { return al_tail(v); }, [&]() { return nullptr; });
+        const auto fspecs = xa_mac_rewrite_fields_type_promote(fspecs0, stbl, tpset, nullptr);
         [[maybe_unused]] const auto _fchk = xa_mac_validate_fields(fspecs, "Data error", al_cat(tname, al_cat("/", vname)), nullptr);
         const auto fnames = xa_mac_struct_fnames(fspecs, nullptr);
         const auto ftypes = xa_mac_struct_ftypes_in(fspecs, stbl, tpset, nullptr);
@@ -2550,7 +2624,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         const auto ntparams = al_nth(int64_t{1}, hinfo);
         const auto tparams = al_nth(int64_t{2}, hinfo);
         const auto tpset = xa_str_list_to_avl(tparams, nullptr);
-        const auto fields = xa_mac_struct_fields_in_with(f, stbl, tpset);
+        const auto fields0 = xa_mac_struct_fields_in_with(f, stbl, tpset);
+        const auto fields = xa_mac_rewrite_fields_type_promote(fields0, stbl, tpset, nullptr);
         [[maybe_unused]] const auto _fchk = xa_mac_validate_fields(fields, "Struct error", nstr, nullptr);
         const auto ftypes = xa_mac_struct_ftypes_in(fields, stbl, tpset, nullptr);
         const auto isf64raw = al_and(
@@ -2817,7 +2892,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto tparams = al_nth(int64_t{2}, hinfo);
   const auto tpsyms = al_if(al_is_pair(hdr), [&]() { return al_tail(hdr); }, [&]() { return nullptr; });
   const auto tpset = xa_str_list_to_avl(tparams, nullptr);
-  const auto fields = xa_mac_struct_fields_in_with(form, stbl, tpset);
+  const auto fields0 = xa_mac_struct_fields_in_with(form, stbl, tpset);
+  const auto fields = xa_mac_rewrite_fields_type_promote(fields0, stbl, tpset, nullptr);
   const auto tag = al_sym(al_cat("__struct_", nstr));
   const auto nf = xa_list_len(fields);
   const auto fnames = xa_mac_struct_fnames(fields, nullptr);
@@ -3008,7 +3084,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else {
     const auto v = al_head(vars);
     const auto vname = al_if(al_is_sym(v), [&]() { return al_string_downcase(al_str(v)); }, [&]() { return al_string_downcase(al_str(al_head(v))); });
-    const auto fspecs = al_if(al_is_sym(v), [&]() { return nullptr; }, [&]() { return al_tail(v); });
+    const auto fspecs0 = al_if(al_is_sym(v), [&]() { return nullptr; }, [&]() { return al_tail(v); });
+    const auto fspecs = xa_mac_rewrite_fields_type_promote(fspecs0, stbl, tpset, nullptr);
     const auto tagk = (base + idx);
     const auto m = xa_list_len(fspecs);
     const auto fnames = xa_mac_struct_fnames(fspecs, nullptr);

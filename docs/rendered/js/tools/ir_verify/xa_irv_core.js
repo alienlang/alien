@@ -2529,7 +2529,8 @@ function xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
                 al_truthy(xavStrEndsWithP(lbl, "_body")) ||
                 al_truthy(xavStrEndsWithP(lbl, "_ret")) ||
                 al_truthy(xavIsTgSublabelP(lbl))) &&
-              (!(al_equal(lbl, (fnName + "$u")) ||
+              (!(al_equal(lbl, fnName) ||
+                al_equal(lbl, (fnName + "$u")) ||
                 al_equal(lbl, (fnName + "_body")) ||
                 al_equal(lbl, (fnName + "_ret")) ||
                 al_truthy(xavStrStartsWithP(lbl, (fnName + "_tg"))))))) {

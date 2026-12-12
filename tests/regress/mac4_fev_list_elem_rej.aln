@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must preserve `(list T)` element types through `car`/`cdr`/`at`/`nth` so dead-branch mismatches fall back and fail.
+(def- bad ((xs (list str))) -> i64 (if nil (car xs) 1))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad nil))
+
+;; Entry point.
+(def main () (m))

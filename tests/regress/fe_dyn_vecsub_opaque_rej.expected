@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in crack: dyn values are opaque; call a trait method of src

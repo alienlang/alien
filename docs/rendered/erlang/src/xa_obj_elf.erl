@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 162 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_sym_display_name/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_strtab_add_blk/2, xa_obj_elf_strtab_finish/1, xa_obj_elf_blk_finish/1, xa_obj_elf_push_sym/7, xa_obj_elf_symblk_push/7, xa_obj_elf_emit_def_syms_blk/4, xa_obj_elf_emit_ext_syms_blk/5, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_relablk_push/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_decode_a64_treloc/4, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_trelocs_str/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_emit_drelocs_str/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_filter_locals/3, xa_obj_elf_entry_func_p/1, xa_obj_elf_func_offs/2, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_elf_size_funcs_ex/4, xa_obj_elf_size_funcs/3, xa_obj_prune_bss_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2, xa_ffi_cstr_clone_one/7]).
 
@@ -88,27 +88,27 @@ xa_obj_mk_treloc(Off, Kind, SymKind, SymName, Addend, NextOff) ->
 
 %% Return the byte offset inside .text of a text relocation record.
 xa_obj_tr_off(R) ->
-    al_nth(0, R).
+    al_car(R).
 
 %% Return the relocation kind symbol (x64-plt32, x64-pc32, a64-call26, a64-adrp, etc.).
 xa_obj_tr_kind(R) ->
-    al_nth(1, R).
+    al_car(al_cdr(R)).
 
 %% Return the target section/binding symbol (ext, text, data, bss).
 xa_obj_tr_skind(R) ->
-    al_nth(2, R).
+    al_car(al_cdr(al_cdr(R))).
 
 %% Return the logical target symbol name string.
 xa_obj_tr_sname(R) ->
-    al_nth(3, R).
+    al_car(al_cdr(al_cdr(al_cdr(R)))).
 
 %% Return the signed byte addend of a text relocation record.
 xa_obj_tr_addend(R) ->
-    al_nth(4, R).
+    al_car(al_cdr(al_cdr(al_cdr(al_cdr(R))))).
 
 %% Return the byte offset of the instruction immediately following this relocation.
 xa_obj_tr_nextoff(R) ->
-    al_nth(5, R).
+    al_car(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(R)))))).
 
 %% Construct one .data 64-bit pointer relocation record: (off sym-kind sym-name addend).
 xa_obj_mk_dreloc(Off, SymKind, SymName, Addend) ->
@@ -116,19 +116,19 @@ xa_obj_mk_dreloc(Off, SymKind, SymName, Addend) ->
 
 %% Return the byte offset inside .data of a data relocation record.
 xa_obj_dr_off(R) ->
-    al_nth(0, R).
+    al_car(R).
 
 %% Return the target section/binding symbol (ext, text, data, bss).
 xa_obj_dr_skind(R) ->
-    al_nth(1, R).
+    al_car(al_cdr(R)).
 
 %% Return the logical target symbol name string.
 xa_obj_dr_sname(R) ->
-    al_nth(2, R).
+    al_car(al_cdr(al_cdr(R))).
 
 %% Return the signed byte addend of a data relocation record.
 xa_obj_dr_addend(R) ->
-    al_nth(3, R).
+    al_car(al_cdr(al_cdr(al_cdr(R)))).
 
 %% Construct one symbol definition record: (name sec off size kind).
 xa_obj_mk_sym(Name, Sec, Off, Size, Kind) ->
@@ -136,29 +136,30 @@ xa_obj_mk_sym(Name, Sec, Off, Size, Kind) ->
 
 %% Return the symbol name string of a symbol definition record.
 xa_obj_sym_name(S) ->
-    al_nth(0, S).
+    al_car(S).
 
 %% Return the section symbol (text, data, bss) of a symbol definition record.
 xa_obj_sym_sec(S) ->
-    al_nth(1, S).
+    al_car(al_cdr(S)).
 
 %% Return the section-relative byte offset of a symbol definition record.
 xa_obj_sym_off(S) ->
-    al_nth(2, S).
+    al_car(al_cdr(al_cdr(S))).
 
 %% Return the byte size of a symbol definition record.
 xa_obj_sym_size(S) ->
-    al_nth(3, S).
+    al_car(al_cdr(al_cdr(al_cdr(S)))).
 
 %% Return the symbol kind (func or obj) of a symbol definition record.
 xa_obj_sym_kind(S) ->
-    al_nth(4, S).
+    al_car(al_cdr(al_cdr(al_cdr(al_cdr(S))))).
 
 %% Return the optional human-readable display name of a symbol definition record, falling back to its internal name.
 xa_obj_sym_display_name(S) ->
-    case (xa_list_len(S) >= 6) of
-        true -> al_nth(5, S);
-        false -> al_nth(0, S)
+    T5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(S))))),
+    case (is_list(T5) andalso T5 =/= []) of
+        true -> al_car(T5);
+        false -> al_car(S)
     end.
 
 %% Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
@@ -385,11 +386,30 @@ xa_obj_elf_payload_str(P) ->
         end
     end.
 
+%% Repeat a 16-byte zero block `k` times onto reversed chunk list `acc` and join with a trailing `rem`-byte slice.
+% local
+xa_obj_elf_zeros_rep(Z16, K, Rem, Acc) ->
+    case (K =< 0) of
+        true ->
+            bytes_concat(
+                case (Rem > 0) of
+                    true -> al_cons(al_sub(Z16, 0, Rem), Acc);
+                    false -> Acc
+                end
+            );
+        false -> xa_obj_elf_zeros_rep(Z16, al_wrap((K - 1)), Rem, al_cons(Z16, Acc))
+    end.
+
 %% Return a flat string of n zero bytes (used for small ELF section alignment pads).
 xa_obj_elf_zeros_str(N) ->
     case (N =< 0) of
         true -> "";
-        false -> xa_obj_elf_blist_str_loop(xa_obj_elf_push_zeros(N, nil), nil, 0, nil)
+        false ->
+            Z16 = bytes_concat([bytes_u64(0), bytes_u64(0)]),
+            case (N =< 16) of
+                true -> al_sub(Z16, 0, N);
+                false -> xa_obj_elf_zeros_rep(Z16, (N bsr 4), (N band 15), nil)
+            end
     end.
 
 %% Push a byte list in forward order onto reversed byte accumulator (retained for COFF/small-buffer callers).
@@ -479,6 +499,49 @@ xa_obj_elf_sym_type(Kind) ->
         end
     end.
 
+%% Merge two ascending string lists using xa-str-cmp, dropping duplicates.
+% local
+xa_obj_elf_merge_strs(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_rev_prepend(Acc, B);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> xa_rev_prepend(Acc, A);
+            false -> C = xa_str_cmp(al_car(A), al_car(B)),
+            case (C < 0) of
+                true -> xa_obj_elf_merge_strs(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> case (C > 0) of
+                    true -> xa_obj_elf_merge_strs(A, al_cdr(B), al_cons(al_car(B), Acc));
+                    false -> xa_obj_elf_merge_strs(al_cdr(A), al_cdr(B), al_cons(al_car(A), Acc))
+                end
+            end
+        end
+    end.
+
+%% One pairwise merge pass over a list of ascending string runs.
+% local
+xa_obj_elf_merge_str_runs(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null(al_cdr(Runs)) of
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
+            false -> xa_obj_elf_merge_str_runs(
+                al_cdr(al_cdr(Runs)),
+                al_cons(xa_obj_elf_merge_strs(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
+            )
+        end
+    end.
+
+%% Bottom-up O(N log N) merge sort of a string run list down to one ascending duplicate-free run.
+% local
+xa_obj_elf_sort_str_runs(Runs) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_car(Runs);
+            false -> xa_obj_elf_sort_str_runs(xa_obj_elf_merge_str_runs(Runs, nil))
+        end
+    end.
+
 %% Insert string into sorted unique list using xa-str-cmp.
 xa_obj_elf_insert_sorted(S, Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -492,11 +555,12 @@ xa_obj_elf_insert_sorted(S, Xs, Acc) ->
         end
     end.
 
-%% Deduplicate and sort external symbol name strings deterministically.
+%% Deduplicate and sort external symbol name strings deterministically in O(N log N) time.
 xa_obj_elf_sort_unique_strs(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> Acc;
-        false -> xa_obj_elf_sort_unique_strs(al_cdr(Xs), xa_obj_elf_insert_sorted(al_car(Xs), Acc, nil))
+    S = xa_obj_elf_sort_str_runs(xa_obj_elf_singletons(Xs, nil)),
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> S;
+        false -> xa_obj_elf_merge_strs(S, Acc, nil)
     end.
 
 %% Build a lookup map of local-defs (name -> sym-rec) and validate section bounds.
@@ -1415,6 +1479,550 @@ xa_obj_elf_tail_meta(Bundle) ->
     end,
     [Sec, Al, Szm].
 
+%% Map ELF64 section index (1, 2, 3) back to its logical section name for mismatch diagnostics.
+% local
+xa_obj_elf_shndx_name(Shndx) ->
+    case (Shndx =:= 1) of
+        true -> "text";
+        false -> case (Shndx =:= 2) of
+            true -> "data";
+            false -> "bss"
+        end
+    end.
+
+%% Single-pass local symbol indexer: validates bounds, stores `name -> (shndx . off)` in `m`, and collects code-entry func offsets.
+% local
+xa_obj_elf_index_locals_fast(Defs, TextSz, DataSz, BssSz, M, Foffs) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> al_cons(M, Foffs);
+        false ->
+            D = al_car(Defs),
+            Nm = al_car(D),
+            R1 = al_cdr(D),
+            Sec = al_car(R1),
+            R2 = al_cdr(R1),
+            Off = al_car(R2),
+            R3 = al_cdr(R2),
+            Sz = al_car(R3),
+            Kind = al_car(al_cdr(R3)),
+            Shndx = xa_obj_elf_sec_shndx(Sec),
+            Lim = case (Shndx =:= 1) of
+                true -> TextSz;
+                false -> case (Shndx =:= 2) of
+                    true -> DataSz;
+                    false -> BssSz
+                end
+            end,
+            case ((Off < 0) orelse (Off > Lim) orelse (Sz < 0) orelse ((Off + Sz) > Lim)) of
+                true -> error(("xa-obj-elf-emit: local symbol out of section bounds: " ++ Nm));
+                false ->
+                    Foffs1 = case ((Shndx =:= 1) andalso
+                        (xa_obj_elf_sym_type(Kind) =:= 2) andalso
+                        is_list(Nm) andalso
+                        (not ((al_len(Nm) >= 1) andalso (al_at(Nm, 0) =:= 46)))) of
+                        true -> al_cons(Off, Foffs);
+                        false -> Foffs
+                    end,
+                    xa_obj_elf_index_locals_fast(
+                        al_cdr(Defs),
+                        TextSz,
+                        DataSz,
+                        BssSz,
+                        al_put(M, Nm, al_cons(Shndx, Off)),
+                        Foffs1
+                    )
+            end
+    end.
+
+%% Single-pass global symbol validator: checks duplicates/bounds and collects code-entry func offsets into `foffs`.
+% local
+xa_obj_elf_check_globals_fast(Defs, TextSz, DataSz, BssSz, Seen, Foffs) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> al_cons(Seen, Foffs);
+        false ->
+            D = al_car(Defs),
+            Nm = al_car(D),
+            R1 = al_cdr(D),
+            Sec = al_car(R1),
+            R2 = al_cdr(R1),
+            Off = al_car(R2),
+            R3 = al_cdr(R2),
+            Sz = al_car(R3),
+            Kind = al_car(al_cdr(R3)),
+            Shndx = xa_obj_elf_sec_shndx(Sec),
+            Lim = case (Shndx =:= 1) of
+                true -> TextSz;
+                false -> case (Shndx =:= 2) of
+                    true -> DataSz;
+                    false -> BssSz
+                end
+            end,
+            case maps:is_key(Nm, Seen) of
+                true -> error(("xa-obj-elf-emit: duplicate global symbol: " ++ Nm));
+                false -> case ((Off < 0) orelse (Off > Lim) orelse (Sz < 0) orelse ((Off + Sz) > Lim)) of
+                    true -> error(("xa-obj-elf-emit: global symbol out of section bounds: " ++ Nm));
+                    false -> Foffs1 = case ((Shndx =:= 1) andalso
+                        (xa_obj_elf_sym_type(Kind) =:= 2) andalso
+                        is_list(Nm) andalso
+                        (not ((al_len(Nm) >= 1) andalso (al_at(Nm, 0) =:= 46)))) of
+                        true -> al_cons(Off, Foffs);
+                        false -> Foffs
+                    end,
+                    xa_obj_elf_check_globals_fast(al_cdr(Defs), TextSz, DataSz, BssSz, al_put(Seen, Nm, true), Foffs1)
+                end
+            end
+    end.
+
+%% Fused single-pass defined-symbol emitter: optionally filters locals, sizes zero-size entry funcs (honoring explicit-sz-m),
+%% interns names into `.strtab`, and packs 24-byte `Elf64_Sym` chunks without intermediate list or state-tuple allocations.
+% local
+xa_obj_elf_emit_syms_fast(Defs, Bind, Gseen, Nxt, ExplicitSzM, FilterP, Om, StrOff, Sblk, Sn, Sdone, Yblk, Yn, Ydone, Cnt, Nul) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> [Cnt, Om, StrOff, Sblk, Sn, Sdone, Yblk, Yn, Ydone];
+        false ->
+            D = al_car(Defs),
+            Nm = al_car(D),
+            case (al_truthy(FilterP) andalso
+                (maps:is_key(Nm, Gseen) orelse al_truthy(xa_obj_elf_private_lbl_p(Nm)))) of
+                true ->
+                    xa_obj_elf_emit_syms_fast(
+                        al_cdr(Defs),
+                        Bind,
+                        Gseen,
+                        Nxt,
+                        ExplicitSzM,
+                        FilterP,
+                        Om,
+                        StrOff,
+                        Sblk,
+                        Sn,
+                        Sdone,
+                        Yblk,
+                        Yn,
+                        Ydone,
+                        Cnt,
+                        Nul
+                    );
+                false ->
+                    R1 = al_cdr(D),
+                    Shndx = xa_obj_elf_sec_shndx(al_car(R1)),
+                    R2 = al_cdr(R1),
+                    Off = al_car(R2),
+                    R3 = al_cdr(R2),
+                    Sz0 = al_car(R3),
+                    R4 = al_cdr(R3),
+                    Stt = xa_obj_elf_sym_type(al_car(R4)),
+                    Dnm = case ((Bind =:= 0) andalso al_pairp(al_cdr(R4))) of
+                        true -> al_car(al_cdr(R4));
+                        false -> Nm
+                    end,
+                    Ex = case ((not (ExplicitSzM =:= nil orelse ExplicitSzM =:= [])) andalso maps:is_key(Nm, ExplicitSzM)) of
+                        true -> maps:get(Nm, ExplicitSzM, nil);
+                        false -> nil
+                    end,
+                    Nx = case ((Ex =:= nil orelse Ex =:= []) andalso
+                        (Sz0 =:= 0) andalso
+                        (Stt =:= 2) andalso
+                        (Shndx =:= 1) andalso
+                        is_list(Nm) andalso
+                        (not ((al_len(Nm) >= 1) andalso (al_at(Nm, 0) =:= 46)))) of
+                        true -> maps:get(Off, Nxt, nil);
+                        false -> nil
+                    end,
+                    Sz = case is_number(Ex) of
+                        true -> Ex;
+                        false -> case (is_number(Nx) andalso (Nx > Off)) of
+                            true -> (Nx - Off);
+                            false -> Sz0
+                        end
+                    end,
+                    Hit = maps:get(Dnm, Om, nil),
+                    StName = case (Hit =:= nil orelse Hit =:= []) of
+                        true -> StrOff;
+                        false -> Hit
+                    end,
+                    Om1 = case (Hit =:= nil orelse Hit =:= []) of
+                        true -> al_put(Om, Dnm, StrOff);
+                        false -> Om
+                    end,
+                    StrOff1 = case (Hit =:= nil orelse Hit =:= []) of
+                        true -> al_wrap((StrOff + al_wrap((al_len(Dnm) + 1))));
+                        false -> StrOff
+                    end,
+                    Sflush = ((Hit =:= nil orelse Hit =:= []) andalso (Sn >= 1024)),
+                    Sdone1 = case al_truthy(Sflush) of
+                        true -> xa_obj_elf_close_blk(Sblk, Sdone);
+                        false -> Sdone
+                    end,
+                    Sblk0 = case al_truthy(Sflush) of
+                        true -> nil;
+                        false -> Sblk
+                    end,
+                    Sblk1 = case (Hit =:= nil orelse Hit =:= []) of
+                        true -> [Nul | al_cons(Dnm, Sblk0)];
+                        false -> Sblk
+                    end,
+                    Sn1 = case (Hit =:= nil orelse Hit =:= []) of
+                        true ->
+                            al_wrap((case al_truthy(Sflush) of
+    true -> 0;
+    false -> Sn
+end + 2));
+                        false -> Sn
+                    end,
+                    Yflush = (Yn >= 512),
+                    Ydone1 = case al_truthy(Yflush) of
+                        true -> xa_obj_elf_close_blk(Yblk, Ydone);
+                        false -> Ydone
+                    end,
+                    Yblk0 = case al_truthy(Yflush) of
+                        true -> nil;
+                        false -> Yblk
+                    end,
+                    W1 = ((al_wrap((Bind bsl 4)) bor Stt) bor al_wrap((Shndx bsl 16))),
+                    Yblk1 = [bytes_u64(Sz) | [bytes_u64(Off) | [bytes_u32(W1) | al_cons(bytes_u32(StName), Yblk0)]]],
+                    xa_obj_elf_emit_syms_fast(
+                        al_cdr(Defs),
+                        Bind,
+                        Gseen,
+                        Nxt,
+                        ExplicitSzM,
+                        FilterP,
+                        Om1,
+                        StrOff1,
+                        Sblk1,
+                        Sn1,
+                        Sdone1,
+                        Yblk1,
+                        al_wrap((case al_truthy(Yflush) of
+                            true -> 0;
+                            false -> Yn
+                        end + 1)),
+                        Ydone1,
+                        al_wrap((Cnt + 1)),
+                        Nul
+                    )
+            end
+    end.
+
+%% Fused single-pass external undefined symbol emitter: indexes `ext-idx-m`, interns names, and packs `Elf64_Sym` chunks.
+% local
+xa_obj_elf_emit_exts_fast(Exts, Idx, ExtIdxM, Om, StrOff, Sblk, Sn, Sdone, Yblk, Yn, Ydone, Nul) ->
+    case (Exts =:= nil orelse Exts =:= []) of
+        true ->
+            [
+                ExtIdxM,
+                xa_obj_elf_join_done(xa_obj_elf_close_blk(Yblk, Ydone)),
+                xa_obj_elf_join_done(xa_obj_elf_close_blk(Sblk, Sdone)),
+                StrOff
+            ];
+        false ->
+            Nm = al_car(Exts),
+            Hit = maps:get(Nm, Om, nil),
+            StName = case (Hit =:= nil orelse Hit =:= []) of
+                true -> StrOff;
+                false -> Hit
+            end,
+            Om1 = case (Hit =:= nil orelse Hit =:= []) of
+                true -> al_put(Om, Nm, StrOff);
+                false -> Om
+            end,
+            StrOff1 = case (Hit =:= nil orelse Hit =:= []) of
+                true -> al_wrap((StrOff + al_wrap((al_len(Nm) + 1))));
+                false -> StrOff
+            end,
+            Sflush = ((Hit =:= nil orelse Hit =:= []) andalso (Sn >= 1024)),
+            Sdone1 = case al_truthy(Sflush) of
+                true -> xa_obj_elf_close_blk(Sblk, Sdone);
+                false -> Sdone
+            end,
+            Sblk0 = case al_truthy(Sflush) of
+                true -> nil;
+                false -> Sblk
+            end,
+            Sblk1 = case (Hit =:= nil orelse Hit =:= []) of
+                true -> [Nul | al_cons(Nm, Sblk0)];
+                false -> Sblk
+            end,
+            Sn1 = case (Hit =:= nil orelse Hit =:= []) of
+                true ->
+                    al_wrap((case al_truthy(Sflush) of
+    true -> 0;
+    false -> Sn
+end + 2));
+                false -> Sn
+            end,
+            Yflush = (Yn >= 512),
+            Ydone1 = case al_truthy(Yflush) of
+                true -> xa_obj_elf_close_blk(Yblk, Ydone);
+                false -> Ydone
+            end,
+            Yblk0 = case al_truthy(Yflush) of
+                true -> nil;
+                false -> Yblk
+            end,
+            Z8 = bytes_u64(0),
+            Yblk1 = [Z8 | [Z8 | [bytes_u32(16) | al_cons(bytes_u32(StName), Yblk0)]]],
+            xa_obj_elf_emit_exts_fast(
+                al_cdr(Exts),
+                al_wrap((Idx + 1)),
+                al_put(ExtIdxM, Nm, Idx),
+                Om1,
+                StrOff1,
+                Sblk1,
+                Sn1,
+                Sdone1,
+                Yblk1,
+                al_wrap((case al_truthy(Yflush) of
+                    true -> 0;
+                    false -> Yn
+                end + 1)),
+                Ydone1,
+                Nul
+            )
+    end.
+
+%% Resolve an internal relocation against the compact `name -> (shndx . off)` map with exact section validation.
+% local
+xa_obj_elf_resolve_local_fast(Skind, Sname, LocalM) ->
+    Lr = maps:get(Sname, LocalM, nil),
+    case (Lr =:= nil orelse Lr =:= []) of
+        true -> error(("xa-obj-elf-emit: unresolved internal reloc symbol: " ++ Sname));
+        false ->
+            Want = xa_obj_elf_sec_shndx(Skind),
+            case (not (al_car(Lr) =:= Want)) of
+                true -> error(("xa-obj-elf-emit: section mismatch for symbol " ++ (Sname ++ (": expected " ++ (al_str(Skind) ++ (", got " ++ xa_obj_elf_shndx_name(al_car(Lr))))))));
+                false -> Lr
+            end
+    end.
+
+%% Fused zero-tuple x86-64 `.rela.text` emitter writing directly to bounded 512-entry blocks.
+% local
+xa_obj_elf_emit_x64_trelocs_fast(Trelocs, TextSz, LocalM, ExtIdxM, Blk, Nblk, Done) ->
+    case (Trelocs =:= nil orelse Trelocs =:= []) of
+        true -> xa_obj_elf_join_done(xa_obj_elf_close_blk(Blk, Done));
+        false ->
+            R = al_car(Trelocs),
+            Off = al_car(R),
+            R1 = al_cdr(R),
+            Kind = al_car(R1),
+            R2 = al_cdr(R1),
+            Skind = al_car(R2),
+            R3 = al_cdr(R2),
+            Sname = al_car(R3),
+            R4 = al_cdr(R3),
+            Addend = al_car(R4),
+            Nextoff = al_car(al_cdr(R4)),
+            Delta = case (Nextoff > Off) of
+                true -> al_wrap((Nextoff - Off));
+                false -> 4
+            end,
+            case ((Off < 0) orelse ((Off + 4) > TextSz)) of
+                true -> error(("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " ++ al_str(Off)));
+                false ->
+                    Rtype = case ((Kind =:= 'x64-plt32') orelse (Kind =:= "x64-plt32")) of
+                        true -> 4;
+                        false -> case ((Kind =:= 'x64-pc32') orelse (Kind =:= "x64-pc32")) of
+                            true -> 2;
+                            false -> error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " ++ al_str(Kind)))
+                        end
+                    end,
+                    IsExt = ((Skind =:= ext) orelse (Skind =:= "ext")),
+                    Lr = case al_truthy(IsExt) of
+                        true -> nil;
+                        false -> xa_obj_elf_resolve_local_fast(Skind, Sname, LocalM)
+                    end,
+                    Sidx = case al_truthy(IsExt) of
+                        true -> xa_obj_elf_resolve_ext(Sname, ExtIdxM);
+                        false -> al_car(Lr)
+                    end,
+                    Ra = case al_truthy(IsExt) of
+                        true -> al_wrap((Addend - Delta));
+                        false -> al_wrap(((al_cdr(Lr) + Addend) - Delta))
+                    end,
+                    _Chk = xa_obj_elf_chk_pic_addend(Ra, Sname),
+                    Flush = (Nblk >= 512),
+                    Done1 = case al_truthy(Flush) of
+                        true -> xa_obj_elf_close_blk(Blk, Done);
+                        false -> Done
+                    end,
+                    Blk0 = case al_truthy(Flush) of
+                        true -> nil;
+                        false -> Blk
+                    end,
+                    Blk1 = [bytes_u64(Ra) | [bytes_u32(Sidx) | [bytes_u32(Rtype) | al_cons(bytes_u64(Off), Blk0)]]],
+                    xa_obj_elf_emit_x64_trelocs_fast(
+                        al_cdr(Trelocs),
+                        TextSz,
+                        LocalM,
+                        ExtIdxM,
+                        Blk1,
+                        al_wrap((case al_truthy(Flush) of
+                            true -> 0;
+                            false -> Nblk
+                        end + 1)),
+                        Done1
+                    )
+            end
+    end.
+
+%% Map an AArch64 relocation kind to `(rtype . allow-ext-p)`, failing closed on unsupported kinds.
+% local
+xa_obj_elf_a64_kind_info(Kind) ->
+    case ((Kind =:= 'a64-call26') orelse (Kind =:= "a64-call26")) of
+        true -> al_cons(283, true);
+        false -> case ((Kind =:= 'a64-jump26') orelse (Kind =:= "a64-jump26")) of
+            true -> al_cons(282, true);
+            false -> case ((Kind =:= 'a64-adrp') orelse (Kind =:= "a64-adrp")) of
+                true -> [275];
+                false -> case ((Kind =:= 'a64-add-lo12') orelse (Kind =:= "a64-add-lo12")) of
+                    true -> [277];
+                    false -> case ((Kind =:= 'a64-ldst64-lo12') orelse (Kind =:= "a64-ldst64-lo12")) of
+                        true -> [286];
+                        false -> case ((Kind =:= 'a64-ldst32-lo12') orelse (Kind =:= "a64-ldst32-lo12")) of
+                            true -> [285];
+                            false -> case ((Kind =:= 'a64-ldst16-lo12') orelse (Kind =:= "a64-ldst16-lo12")) of
+                                true -> [284];
+                                false -> case ((Kind =:= 'a64-ldst8-lo12') orelse (Kind =:= "a64-ldst8-lo12")) of
+                                    true -> [278];
+                                    false -> error(("xa-obj-elf-emit: unsupported AArch64 text reloc kind: " ++ al_str(Kind)))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Fused zero-tuple AArch64 `.rela.text` emitter writing directly to bounded 512-entry blocks.
+% local
+xa_obj_elf_emit_a64_trelocs_fast(Trelocs, TextSz, LocalM, ExtIdxM, Blk, Nblk, Done) ->
+    case (Trelocs =:= nil orelse Trelocs =:= []) of
+        true -> xa_obj_elf_join_done(xa_obj_elf_close_blk(Blk, Done));
+        false ->
+            R = al_car(Trelocs),
+            Off = al_car(R),
+            R1 = al_cdr(R),
+            Kind = al_car(R1),
+            R2 = al_cdr(R1),
+            Skind = al_car(R2),
+            R3 = al_cdr(R2),
+            Sname = al_car(R3),
+            Addend = al_car(al_cdr(R3)),
+            case ((Off < 0) orelse ((Off + 4) > TextSz) orelse (not ((Off band 3) =:= 0))) of
+                true -> error(("xa-obj-elf-emit: AArch64 text reloc offset invalid/unaligned: " ++ al_str(Off)));
+                false ->
+                    Ki = xa_obj_elf_a64_kind_info(Kind),
+                    Rtype = al_car(Ki),
+                    IsExt = case al_truthy(al_cdr(Ki)) of
+                        true ->
+                            ((Skind =:= ext) orelse (Skind =:= "ext"));
+                        false -> nil
+                    end,
+                    Lr = case al_truthy(IsExt) of
+                        true -> nil;
+                        false -> xa_obj_elf_resolve_local_fast(Skind, Sname, LocalM)
+                    end,
+                    Sidx = case al_truthy(IsExt) of
+                        true -> xa_obj_elf_resolve_ext(Sname, ExtIdxM);
+                        false -> al_car(Lr)
+                    end,
+                    Ra = case al_truthy(IsExt) of
+                        true -> Addend;
+                        false -> (al_cdr(Lr) + Addend)
+                    end,
+                    _Align = case ((Rtype =:= 286) andalso (not ((Ra band 7) =:= 0))) of
+                        true -> error(("xa-obj-elf-emit: misaligned 8B target for a64-ldst64-lo12: " ++ Sname));
+                        false -> case ((Rtype =:= 285) andalso (not ((Ra band 3) =:= 0))) of
+                            true -> error(("xa-obj-elf-emit: misaligned 4B target for a64-ldst32-lo12: " ++ Sname));
+                            false -> case ((Rtype =:= 284) andalso (not ((Ra band 1) =:= 0))) of
+                                true -> error(("xa-obj-elf-emit: misaligned 2B target for a64-ldst16-lo12: " ++ Sname));
+                                false -> nil
+                            end
+                        end
+                    end,
+                    _Chk = xa_obj_elf_chk_pic_addend(Ra, Sname),
+                    Flush = (Nblk >= 512),
+                    Done1 = case al_truthy(Flush) of
+                        true -> xa_obj_elf_close_blk(Blk, Done);
+                        false -> Done
+                    end,
+                    Blk0 = case al_truthy(Flush) of
+                        true -> nil;
+                        false -> Blk
+                    end,
+                    Blk1 = [bytes_u64(Ra) | [bytes_u32(Sidx) | [bytes_u32(Rtype) | al_cons(bytes_u64(Off), Blk0)]]],
+                    xa_obj_elf_emit_a64_trelocs_fast(
+                        al_cdr(Trelocs),
+                        TextSz,
+                        LocalM,
+                        ExtIdxM,
+                        Blk1,
+                        al_wrap((case al_truthy(Flush) of
+                            true -> 0;
+                            false -> Nblk
+                        end + 1)),
+                        Done1
+                    )
+            end
+    end.
+
+%% Fused zero-tuple `.rela.data` emitter writing directly to bounded 512-entry blocks.
+% local
+xa_obj_elf_emit_drelocs_fast(Drelocs, RtypeS, DataSz, LocalM, ExtIdxM, Blk, Nblk, Done) ->
+    case (Drelocs =:= nil orelse Drelocs =:= []) of
+        true -> xa_obj_elf_join_done(xa_obj_elf_close_blk(Blk, Done));
+        false ->
+            R = al_car(Drelocs),
+            Off = al_car(R),
+            R1 = al_cdr(R),
+            Skind = al_car(R1),
+            R2 = al_cdr(R1),
+            Sname = al_car(R2),
+            Addend = al_car(al_cdr(R2)),
+            case ((Off < 0) orelse ((Off + 8) > DataSz)) of
+                true -> error(("xa-obj-elf-emit: data reloc offset out of bounds: " ++ al_str(Off)));
+                false ->
+                    IsExt = ((Skind =:= ext) orelse (Skind =:= "ext")),
+                    Lr = case al_truthy(IsExt) of
+                        true -> nil;
+                        false -> xa_obj_elf_resolve_local_fast(Skind, Sname, LocalM)
+                    end,
+                    Sidx = case al_truthy(IsExt) of
+                        true -> xa_obj_elf_resolve_ext(Sname, ExtIdxM);
+                        false -> al_car(Lr)
+                    end,
+                    Ra = case al_truthy(IsExt) of
+                        true -> Addend;
+                        false -> (al_cdr(Lr) + Addend)
+                    end,
+                    Flush = (Nblk >= 512),
+                    Done1 = case al_truthy(Flush) of
+                        true -> xa_obj_elf_close_blk(Blk, Done);
+                        false -> Done
+                    end,
+                    Blk0 = case al_truthy(Flush) of
+                        true -> nil;
+                        false -> Blk
+                    end,
+                    Blk1 = [xa_obj_elf_u64_str(Ra) | [bytes_u32(Sidx) | [RtypeS | al_cons(bytes_u64(Off), Blk0)]]],
+                    xa_obj_elf_emit_drelocs_fast(
+                        al_cdr(Drelocs),
+                        RtypeS,
+                        DataSz,
+                        LocalM,
+                        ExtIdxM,
+                        Blk1,
+                        al_wrap((case al_truthy(Flush) of
+                            true -> 0;
+                            false -> Nblk
+                        end + 1)),
+                        Done1
+                    )
+            end
+    end.
+
 %% Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 %% Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 xa_obj_elf_emit(Bundle0) ->
@@ -1453,50 +2061,108 @@ xa_obj_elf_emit(Bundle0) ->
         false -> true
     end,
     ExtSyms = xa_obj_elf_sort_unique_strs(RawExts, nil),
-    LocalM = xa_obj_elf_index_locals(LocalDefs, TextSz, DataSz, BssSz, #{}),
-    Gseen = xa_obj_elf_check_globals(GlobalDefs, TextSz, DataSz, BssSz, #{}),
+    Gpair = xa_obj_elf_check_globals_fast(GlobalDefs, TextSz, DataSz, BssSz, #{}, nil),
+    Gseen = al_car(Gpair),
+    Lpair = xa_obj_elf_index_locals_fast(LocalDefs, TextSz, DataSz, BssSz, #{}, al_cdr(Gpair)),
+    LocalM = al_car(Lpair),
     _ = xa_obj_elf_check_exts(ExtSyms, Gseen),
-    Nxt = xa_obj_elf_next_map(
-        xa_obj_elf_sort_ints(xa_obj_elf_func_offs(LocalDefs, xa_obj_elf_func_offs(GlobalDefs, nil))),
-        TextSz,
-        #{}
-    ),
-    EmitLocals = xa_obj_elf_size_funcs_ex(xa_obj_elf_filter_locals(LocalDefs, Gseen, nil), Nxt, ExplicitSzM, nil),
-    StrSt0 = [#{}, 1, [bytes_byte(0)], 1, nil],
-    Sym0 = begin
-        _Th1 = [nil, 0, nil],
-        _Th2 = xa_obj_elf_symblk_push(0, 0, 0, 0, 0, 0, _Th1),
-        _Th3 = xa_obj_elf_symblk_push(0, 3, 0, 1, 0, 0, _Th2),
-        _Th4 = xa_obj_elf_symblk_push(0, 3, 0, 2, 0, 0, _Th3),
-        xa_obj_elf_symblk_push(0, 3, 0, 3, 0, 0, _Th4)
-    end,
-    LocR = xa_obj_elf_emit_def_syms_blk(EmitLocals, 0, Sym0, StrSt0),
-    FirstGlobal = al_wrap((4 + xa_list_len(EmitLocals))),
-    GlobR = xa_obj_elf_emit_def_syms_blk(
-        xa_obj_elf_size_funcs_ex(GlobalDefs, Nxt, ExplicitSzM, nil),
+    Nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(al_cdr(Lpair)), TextSz, #{}),
+    Nul = bytes_byte(0),
+    Z8 = bytes_u64(0),
+    Z4 = bytes_u32(0),
+    Sym0Blk = [
+        Z8,
+        Z8,
+        bytes_u32(196611),
+        Z4,
+        Z8,
+        Z8,
+        bytes_u32(131075),
+        Z4,
+        Z8,
+        Z8,
+        bytes_u32(65539),
+        Z4,
+        Z8,
+        Z8,
+        Z4,
+        Z4
+    ],
+    LocR = xa_obj_elf_emit_syms_fast(
+        LocalDefs,
+        0,
+        Gseen,
+        Nxt,
+        ExplicitSzM,
+        true,
+        #{},
         1,
-        al_car(LocR),
-        al_cdr(LocR)
+        [Nul],
+        1,
+        nil,
+        Sym0Blk,
+        4,
+        nil,
+        0,
+        Nul
     ),
-    ExtStart = al_wrap((FirstGlobal + xa_list_len(GlobalDefs))),
-    ExtR = xa_obj_elf_emit_ext_syms_blk(ExtSyms, ExtStart, #{}, al_car(GlobR), al_cdr(GlobR)),
-    ExtIdxM = al_nth(0, ExtR),
-    SymStr = xa_obj_elf_blk_finish(al_nth(1, ExtR)),
-    StrStFinal = al_nth(2, ExtR),
-    StrSz = al_nth(1, StrStFinal),
-    StrStr = xa_obj_elf_strtab_finish(StrStFinal),
+    FirstGlobal = al_wrap((4 + al_car(LocR))),
+    GlobR = xa_obj_elf_emit_syms_fast(
+        GlobalDefs,
+        1,
+        Gseen,
+        Nxt,
+        ExplicitSzM,
+        nil,
+        al_nth(1, LocR),
+        al_nth(2, LocR),
+        al_nth(3, LocR),
+        al_nth(4, LocR),
+        al_nth(5, LocR),
+        al_nth(6, LocR),
+        al_nth(7, LocR),
+        al_nth(8, LocR),
+        0,
+        Nul
+    ),
+    ExtStart = al_wrap((FirstGlobal + al_car(GlobR))),
+    ExtR = xa_obj_elf_emit_exts_fast(
+        ExtSyms,
+        ExtStart,
+        #{},
+        al_nth(1, GlobR),
+        al_nth(2, GlobR),
+        al_nth(3, GlobR),
+        al_nth(4, GlobR),
+        al_nth(5, GlobR),
+        al_nth(6, GlobR),
+        al_nth(7, GlobR),
+        al_nth(8, GlobR),
+        Nul
+    ),
+    ExtIdxM = al_car(ExtR),
+    SymStr = al_car(al_cdr(ExtR)),
+    StrStr = al_car(al_cdr(al_cdr(ExtR))),
+    StrSz = al_car(al_cdr(al_cdr(al_cdr(ExtR)))),
     SymSz = al_len(SymStr),
-    RtStr = xa_obj_elf_emit_trelocs_str(Trelocs, IsX64, TextSz, LocalM, ExtIdxM, [nil, 0, nil]),
-    RdStr = xa_obj_elf_emit_drelocs_str(
+    RtStr = case al_truthy(IsX64) of
+        true -> xa_obj_elf_emit_x64_trelocs_fast(Trelocs, TextSz, LocalM, ExtIdxM, nil, 0, nil);
+        false -> xa_obj_elf_emit_a64_trelocs_fast(Trelocs, TextSz, LocalM, ExtIdxM, nil, 0, nil)
+    end,
+    RdStr = xa_obj_elf_emit_drelocs_fast(
         Drelocs,
-        case al_truthy(IsX64) of
-            true -> 1;
-            false -> 257
-        end,
+        bytes_u32(
+            case al_truthy(IsX64) of
+                true -> 1;
+                false -> 257
+            end
+        ),
         DataSz,
         LocalM,
         ExtIdxM,
-        [nil, 0, nil]
+        nil,
+        0,
+        nil
     ),
     RtSz = al_len(RtStr),
     RdSz = al_len(RdStr),
@@ -1524,11 +2190,11 @@ xa_obj_elf_emit(Bundle0) ->
         nil
     ),
     ShdrRev = begin
-        _Th1_1 = nil,
-        _Th2_1 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _Th1_1),
-        _Th3_1 = xa_obj_elf_push_shdr(al_nth(1, Shs), 1, 6, 0, TextOff, TextSz, 0, 0, TextAlign, 0, _Th2_1),
-        _Th4_1 = xa_obj_elf_push_shdr(al_nth(2, Shs), 1, 3, 0, DataOff, DataSz, 0, 0, 16, 0, _Th3_1),
-        _Th5 = xa_obj_elf_push_shdr(al_nth(3, Shs), 8, 3, 0, BssOff, BssSz, 0, 0, 16, 0, _Th4_1),
+        _Th1 = nil,
+        _Th2 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _Th1),
+        _Th3 = xa_obj_elf_push_shdr(al_nth(1, Shs), 1, 6, 0, TextOff, TextSz, 0, 0, TextAlign, 0, _Th2),
+        _Th4 = xa_obj_elf_push_shdr(al_nth(2, Shs), 1, 3, 0, DataOff, DataSz, 0, 0, 16, 0, _Th3),
+        _Th5 = xa_obj_elf_push_shdr(al_nth(3, Shs), 8, 3, 0, BssOff, BssSz, 0, 0, 16, 0, _Th4),
         _Th6 = xa_obj_elf_push_shdr(al_nth(4, Shs), 4, 64, 0, RtOff, RtSz, 6, 1, 8, 24, _Th5),
         _Th7 = xa_obj_elf_push_shdr(al_nth(5, Shs), 4, 64, 0, RdOff, RdSz, 6, 2, 8, 24, _Th6),
         _Th8 = xa_obj_elf_push_shdr(al_nth(6, Shs), 2, 0, 0, SymOff, SymSz, 7, FirstGlobal, 8, 24, _Th7),
@@ -1987,7 +2653,7 @@ xa_ffi_cstr_defs_reg_p(Ins, R) ->
                     (not (R =:= 9)));
             false -> nil
         end;
-        false -> case (Op =:= 15) of
+        false -> case ((Op =:= 15) orelse (Op =:= 70)) of
             true -> (al_nth(1, Ins) =:= R);
             false -> case ((Op =:= 2) orelse (Op =:= 38)) of
                 true -> ((al_nth(1, Ins) =:= R) andalso (not (al_nth(2, Ins) =:= R)));
@@ -2001,7 +2667,7 @@ xa_ffi_cstr_defs_reg_p(Ins, R) ->
         end
     end.
 
-%% Worklist check proving GPR `r` is dead on every path in `wl`.
+%% Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 % local
 xa_ffi_cstr_reg_dead_wl(Wl, R, Tails, Seen) ->
     case (Wl =:= nil orelse Wl =:= []) of
@@ -2009,10 +2675,11 @@ xa_ffi_cstr_reg_dead_wl(Wl, R, Tails, Seen) ->
         false ->
             Xs = al_car(Wl),
             Rest = al_cdr(Wl),
-            case (Xs =:= nil orelse Xs =:= []) of
-                true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
-                false -> case (not al_pairp(al_car(Xs))) of
-                    true -> nil;
+            case ((Xs =:= nil orelse Xs =:= []) orelse (not al_pairp(al_car(Xs)))) of
+                true -> nil;
+                false -> case (((R =:= 0) orelse (R =:= 10) orelse (R =:= 11)) andalso
+                    al_truthy(xa_ffi_cstr_mir_bail_blk_p(Xs))) of
+                    true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
                     false -> case (al_car(al_car(Xs)) =:= 21) of
                         true -> case (R =:= 0) of
                             true -> nil;
@@ -2506,9 +3173,9 @@ xa_ffi_cstr_emit_byte_ld(Dst, Base, Idx, Disp, OnlyBor, Hreg, Pfx, Cnt, Rest, Ta
     end.
 
 %% Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-%% `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+%% `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
 % local
-xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
+xa_ffi_cstr_emit_insts(Xs, Fall, Cfg, Cnt, Ub, Dead, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [Acc, Cnt, Ub];
         false ->
@@ -2531,6 +3198,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
             case al_truthy(Dead) of
                 true -> xa_ffi_cstr_emit_insts(
                     Rest,
+                    Fall,
                     Cfg,
                     Cnt,
                     Ub,
@@ -2553,7 +3221,16 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                         true -> Mp = xa_ffi_cstr_map_callee(al_nth(1, Ins), ClMap),
                         case (Mp =:= nil orelse Mp =:= []) of
                             true -> fail;
-                            false -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(al_cdr(Rest))), Cfg, Cnt, Ub, true, al_cons([7, Mp], Acc))
+                            false ->
+                                xa_ffi_cstr_emit_insts(
+                                    al_cdr(al_cdr(al_cdr(Rest))),
+                                    Fall,
+                                    Cfg,
+                                    Cnt,
+                                    Ub,
+                                    true,
+                                    al_cons([7, Mp], Acc)
+                                )
                         end;
                         false -> case (al_truthy(FramedP) andalso
                             (Ins =:= [1, 4, 5]) andalso
@@ -2570,25 +3247,26 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                 false -> [[19, 5] | al_cons([1, 4, 5], Acc)]
                             end,
                             case (Eop =:= 21) of
-                                true -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Cfg, Cnt, Ub, true, al_cons(Ex, Acc1));
+                                true -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Fall, Cfg, Cnt, Ub, true, al_cons(Ex, Acc1));
                                 false -> case (Eop =:= 7) of
                                     true -> Mp_1 = xa_ffi_cstr_map_callee(al_nth(1, Ex), ClMap),
                                     case (Mp_1 =:= nil orelse Mp_1 =:= []) of
                                         true -> fail;
-                                        false -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Cfg, Cnt, Ub, true, al_cons([7, Mp_1], Acc1))
+                                        false -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Fall, Cfg, Cnt, Ub, true, al_cons([7, Mp_1], Acc1))
                                     end;
                                     false -> fail
                                 end
                             end;
                             false -> case ((not al_truthy(FramedP)) andalso (Op =:= 21)) of
-                                true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, true, al_cons(Ins, Acc));
+                                true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, true, al_cons(Ins, Acc));
                                 false -> case ((Op =:= 7) orelse (Op =:= 8)) of
                                     true -> Tg = al_nth(1, Ins),
                                     case maps:is_key(Tg, Lm) of
-                                        true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, true, al_cons([7, maps:get(Tg, Lm, nil)], Acc));
+                                        true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, true, al_cons([7, maps:get(Tg, Lm, nil)], Acc));
                                         false -> case ((not al_truthy(FramedP)) andalso (not al_null(xa_ffi_cstr_map_callee(Tg, ClMap)))) of
                                             true -> xa_ffi_cstr_emit_insts(
                                                 Rest,
+                                                Fall,
                                                 Cfg,
                                                 Cnt,
                                                 Ub,
@@ -2603,6 +3281,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                             true ->
                                                 xa_ffi_cstr_emit_insts(
                                                     Rest,
+                                                    Fall,
                                                     Cfg,
                                                     Cnt,
                                                     Ub,
@@ -2611,13 +3290,14 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                 );
                                             false -> fail
                                         end;
-                                        false -> case (Op =:= 9) of
+                                        false -> case (al_truthy(FramedP) andalso (not al_truthy(DropFr)) andalso (Op =:= 9)) of
                                             true -> Mp_2 = xa_ffi_cstr_map_callee(al_nth(1, Ins), ClMap),
                                             case (Mp_2 =:= nil orelse Mp_2 =:= []) of
                                                 true -> fail;
                                                 false ->
                                                     xa_ffi_cstr_emit_insts(
                                                         Rest,
+                                                        Fall,
                                                         Cfg,
                                                         Cnt,
                                                         true,
@@ -2634,7 +3314,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                     ((al_truthy(FramedP) andalso (not al_truthy(DropFr)) andalso (B =:= 5) andalso (Disp < 0)) orelse
                                                         (al_truthy(xa_ffi_cstr_reg_ok_p(B, Allowed)) andalso
                                                             ((Disp =:= 6) orelse ((D =:= B) andalso (B =:= Hreg) andalso (Disp =:= 14)))))) of
-                                                    true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                    true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
                                                     false -> fail
                                                 end;
                                                 false -> case (Op =:= 3) of
@@ -2644,7 +3324,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                         is_number(al_nth(2, Ins)) andalso
                                                         (al_nth(2, Ins) < 0) andalso
                                                         al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(3, Ins), Allowed))) of
-                                                        true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                        true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
                                                         false -> fail
                                                     end;
                                                     false -> case (Op =:= 142) of
@@ -2654,7 +3334,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                             is_number(al_nth(2, Ins)) andalso
                                                             (al_nth(2, Ins) < 0) andalso
                                                             is_number(al_nth(3, Ins))) of
-                                                            true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                            true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
                                                             false -> fail
                                                         end;
                                                         false -> case (Op =:= 38) of
@@ -2667,10 +3347,22 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                                 is_number(Disp_1) andalso
                                                                 (Disp_1 >= 14)) of
                                                                 true ->
-                                                                    Br = xa_ffi_cstr_emit_byte_ld(D_1, B_1, nil, Disp_1, OnlyBor, Hreg, Pfx, Cnt, Rest, Tails, Acc),
+                                                                    Br = xa_ffi_cstr_emit_byte_ld(
+                                                                        D_1,
+                                                                        B_1,
+                                                                        nil,
+                                                                        Disp_1,
+                                                                        OnlyBor,
+                                                                        Hreg,
+                                                                        Pfx,
+                                                                        Cnt,
+                                                                        xa_append_fast(Rest, Fall),
+                                                                        Tails,
+                                                                        Acc
+                                                                    ),
                                                                     case (Br =:= fail) of
                                                                         true -> fail;
-                                                                        false -> xa_ffi_cstr_emit_insts(Rest, Cfg, al_car(Br), Ub, nil, al_cdr(Br))
+                                                                        false -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, al_car(Br), Ub, nil, al_cdr(Br))
                                                                     end;
                                                                 false -> fail
                                                             end;
@@ -2690,15 +3382,27 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                                     is_number(Disp_2) andalso
                                                                     (Disp_2 >= 14)) of
                                                                     true ->
-                                                                        Br_1 = xa_ffi_cstr_emit_byte_ld(D_2, B_2, Ix, Disp_2, OnlyBor, Hreg, Pfx, Cnt, Rest, Tails, Acc),
+                                                                        Br_1 = xa_ffi_cstr_emit_byte_ld(
+                                                                            D_2,
+                                                                            B_2,
+                                                                            Ix,
+                                                                            Disp_2,
+                                                                            OnlyBor,
+                                                                            Hreg,
+                                                                            Pfx,
+                                                                            Cnt,
+                                                                            xa_append_fast(Rest, Fall),
+                                                                            Tails,
+                                                                            Acc
+                                                                        ),
                                                                         case (Br_1 =:= fail) of
                                                                             true -> fail;
-                                                                            false -> xa_ffi_cstr_emit_insts(Rest, Cfg, al_car(Br_1), Ub, nil, al_cdr(Br_1))
+                                                                            false -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, al_car(Br_1), Ub, nil, al_cdr(Br_1))
                                                                         end;
                                                                     false -> fail
                                                                 end;
                                                                 false -> case al_truthy(xa_ffi_cstr_alu_ok_p(Ins, Allowed)) of
-                                                                    true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                                    true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
                                                                     false -> fail
                                                                 end
                                                             end
@@ -2727,6 +3431,12 @@ xa_ffi_cstr_emit_blks(Blks, Seen, BailBm, Cfg, ProIr, Entry, Cnt, Ub, Acc) ->
             Lbl = al_car(B),
             Lm = al_nth(0, Cfg),
             LBail = al_nth(7, Cfg),
+            Tails = al_nth(9, Cfg),
+            Nxt = al_nth(10, Cfg),
+            Fall = case maps:is_key(Lbl, Nxt) of
+                true -> al_cons([0, maps:get(Lbl, Nxt, nil)], maps:get(maps:get(Lbl, Nxt, nil), Tails, nil));
+                false -> nil
+            end,
             Acc0 = al_cons([0, maps:get(Lbl, Lm, nil)], Acc),
             Acc1 = case (Lbl =:= Entry) of
                 true -> xa_rev_prepend(ProIr, Acc0);
@@ -2746,7 +3456,7 @@ xa_ffi_cstr_emit_blks(Blks, Seen, BailBm, Cfg, ProIr, Entry, Cnt, Ub, Acc) ->
                         al_cons([7, LBail], Acc1)
                     );
                 false ->
-                    R = xa_ffi_cstr_emit_insts(al_cdr(B), Cfg, Cnt, Ub, nil, Acc1),
+                    R = xa_ffi_cstr_emit_insts(al_cdr(B), Fall, Cfg, Cnt, Ub, nil, Acc1),
                     case (R =:= fail) of
                         true -> fail;
                         false ->
@@ -2865,7 +3575,7 @@ xa_ffi_cstr_clone_one(Hlbl, UIr, ClMap, OnlyBor, Cregs, LCl, Pfx) ->
             end,
             LBail = (Pfx ++ "bail"),
             Tails = xa_be_x64_leaf_label_tails(Rest, #{}),
-            Cfg = [al_put(Lm, Hlbl, LCl), ClMap, Allowed, FramedP, DropFr, OnlyBor, Hreg, LBail, Pfx, Tails],
+            Cfg = [al_put(Lm, Hlbl, LCl), ClMap, Allowed, FramedP, DropFr, OnlyBor, Hreg, LBail, Pfx, Tails, Nxt0],
             Er = case (Seen =:= fail) of
                 true -> fail;
                 false -> xa_ffi_cstr_emit_blks(Blks, Seen, BailBm, Cfg, ProIr, Hlbl, 0, nil, nil)

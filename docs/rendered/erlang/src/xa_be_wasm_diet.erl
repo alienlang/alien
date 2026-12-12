@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 150 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
+-export([xa_be_wasm_build_rt_mode/11, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
 %% Compact Wasm32 no-op Linux/multicore GC hook overrides, tight MCU old-gen sizing, and 2-gen weak-symbol sweeper.
 %% Preserves the portable 2-generation GC so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match.
@@ -668,86 +668,94 @@ xa_be_wasm_diet_sym_routines(HasCstrNum) ->
         end
     ).
 
-%% Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil
-%% and skips unused nursery mmap when `uses-heap` is nil.
+%% Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
+%% skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
 % local
-xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap) ->
-    [
-        routine,
-        "rt_init_main_tc",
-        [[argc, i64], [argv, i64], [nursery_bytes, i64]],
-        '->',
-        nil,
-        [attrs, noguard],
-        case al_truthy(UsesHeap) of
-            true ->
-                [
-                    'let',
-                    [[nur, i64, [call, "rt_pal_mmap_anon_raw", nursery_bytes]]],
-                    ['if', ['or', ['<=', nur, 0], ['u>', nur, -4096]], ['call-void', "rt_pal_exit", 1]],
-                    [store, i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes],
-                    [
-                        'let',
-                        [['end', i64, ['+', nur, nursery_bytes]]],
-                        ['tc-store', 'nursery-start', nur],
-                        ['tc-store', 'nursery-end', 'end'],
-                        ['tc-store', 'nursery-size', nursery_bytes],
-                        ['tc-store', 'semi-size', nursery_bytes],
-                        ['tc-store', 'ffi-saved-hp', nur],
-                        ['tc-store', 'ffi-saved-hl', 'end'],
-                        ['hp-set', nur],
-                        ['hl-set', 'end']
-                    ]
-                ];
-            false -> [store, i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes]
-        end,
-        [store, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0, -7046029254386353131],
+xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, McuP) ->
+    xa_append_fast(
         [
-            store,
-            i64,
-            ['i64->ptr', ['sym-addr', "rt_val_empty_str"]],
-            0,
-            ['+', ['sym-addr', "rt_str_empty"], 2]
-        ],
-        case al_truthy(UsesSyms) of
-            true ->
-                [
-                    progn,
+            routine,
+            "rt_init_main_tc",
+            [[argc, i64], [argv, i64], [nursery_bytes, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            case al_truthy(UsesHeap) of
+                true ->
                     [
                         'let',
-                        [[tab, i64, [call, "rt_pal_mmap_anon_raw", 135168]]],
-                        ['if', ['or', ['<=', tab, 0], ['u>', tab, -4096]], ['call-void', "rt_pal_exit", 1]],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab]
-                    ],
+                        [[nur, i64, [call, "rt_pal_mmap_anon_raw", nursery_bytes]]],
+                        ['if', ['or', ['<=', nur, 0], ['u>', nur, -4096]], ['call-void', "rt_pal_exit", 1]],
+                        [store, i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes],
+                        [
+                            'let',
+                            [['end', i64, ['+', nur, nursery_bytes]]],
+                            ['tc-store', 'nursery-start', nur],
+                            ['tc-store', 'nursery-end', 'end'],
+                            ['tc-store', 'nursery-size', nursery_bytes],
+                            ['tc-store', 'semi-size', nursery_bytes],
+                            ['tc-store', 'ffi-saved-hp', nur],
+                            ['tc-store', 'ffi-saved-hl', 'end'],
+                            ['hp-set', nur],
+                            ['hl-set', 'end']
+                        ]
+                    ];
+                false -> [store, i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes]
+            end,
+            [store, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0, -7046029254386353131],
+            [
+                store,
+                i64,
+                ['i64->ptr', ['sym-addr', "rt_val_empty_str"]],
+                0,
+                ['+', ['sym-addr', "rt_str_empty"], 2]
+            ],
+            case al_truthy(UsesSyms) of
+                true ->
                     [
-                        'let',
-                        [[tv, val, [call, "rt_intern_buf_ptr", ['+', ['sym-addr', "rt_wasm_static_str_t"], 16], 1]]],
-                        [store, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0, tv]
+                        progn,
+                        [
+                            'let',
+                            [[tab, i64, [call, "rt_pal_mmap_anon_raw", 135168]]],
+                            ['if', ['or', ['<=', tab, 0], ['u>', tab, -4096]], ['call-void', "rt_pal_exit", 1]],
+                            [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab]
+                        ],
+                        [
+                            'let',
+                            [[tv, val, [call, "rt_intern_buf_ptr", ['+', ['sym-addr', "rt_wasm_static_str_t"], 16], 1]]],
+                            [store, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0, tv]
+                        ]
+                    ];
+                false ->
+                    [
+                        progn,
+                        [
+                            store,
+                            i64,
+                            ['i64->ptr', ['sym-addr', "rt_wasm_static_sym_t"]],
+                            8,
+                            ['+', ['sym-addr', "rt_wasm_static_str_t"], 2]
+                        ],
+                        [
+                            store,
+                            i64,
+                            ['i64->ptr', ['sym-addr', "rt_val_t"]],
+                            0,
+                            ['+', ['sym-addr', "rt_wasm_static_sym_t"], 3]
+                        ]
                     ]
-                ];
+            end
+        ],
+        case al_truthy(McuP) of
+            true -> nil;
             false ->
                 [
-                    progn,
-                    [
-                        store,
-                        i64,
-                        ['i64->ptr', ['sym-addr', "rt_wasm_static_sym_t"]],
-                        8,
-                        ['+', ['sym-addr', "rt_wasm_static_str_t"], 2]
-                    ],
-                    [
-                        store,
-                        i64,
-                        ['i64->ptr', ['sym-addr', "rt_val_t"]],
-                        0,
-                        ['+', ['sym-addr', "rt_wasm_static_sym_t"], 3]
-                    ]
+                    ['tc-store', 'ffi-saved-hp', ['hp-get']],
+                    ['tc-store', 'ffi-saved-hl', ['hl-get']],
+                    ['tc-store', 'ffi-tramp-prev', 1]
                 ]
-        end,
-        ['tc-store', 'ffi-saved-hp', ['hp-get']],
-        ['tc-store', 'ffi-saved-hl', ['hl-get']],
-        ['tc-store', 'ffi-tramp-prev', 1]
-    ].
+        end
+    ).
 
 %% Compact `rt_b_number_to_string` (dropping the 2.4 KiB `rt_d_w1n_i100_strs` table and pruning `rt_w1n_fmt_big` when
 %% `has-big` is false), plus a compact loop `rt_w1n_fmt_u64` under `--wasm-compact` (dropping ~4.4 KiB of unrolled helpers).
@@ -4770,7 +4778,7 @@ xa_be_wasm_diet_ffi_fix_routines() ->
 
 %% Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 % local
-xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP) ->
+xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP, McuP) ->
     UsesSyms = (not al_null(maps:get("uses-syms", Caps, nil))),
     UsesHeap = (not al_null(maps:get("uses-heap", Caps, nil))),
     HasBig = (not al_null(maps:get("has-big", Caps, nil))),
@@ -4778,7 +4786,7 @@ xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP) ->
         (not al_null(maps:get("has-f64v", Caps, nil))) orelse
         (not al_null(maps:get("has-f32v", Caps, nil))) orelse
         (not al_null(maps:get("has-f64s", Caps, nil)))),
-    R0 = [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons(xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap), xa_append_fast(
+    R0 = [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons(xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, McuP), xa_append_fast(
     xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP),
     xa_append_fast(
         xa_be_wasm_diet_eq_routines(Caps, HasFlt, CompactP),
@@ -5618,12 +5626,15 @@ xa_be_wasm_eb_zb_loop(Nms, BaseFmap, Ovrmap, Acc) ->
 
 %% Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 % local
-xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, BcloTbl, CompactP, EbFmap, FfiFixP) ->
+xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, BcloTbl, CompactP, EbFmap, FfiFixP, McuP) ->
     Ovrs0 = xa_append_fast(
         OwnBase,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
-            xa_be_wasm_rt_diet_overrides_for(Caps, RtFullSet, CompactP, FfiFixP)
+            xa_append_fast(
+                xa_be_wasm_bulk_rt_overrides(),
+                xa_be_wasm_rt_diet_overrides_for(Caps, RtFullSet, CompactP, FfiFixP, McuP)
+            )
         )
     ),
     StPre = xa_be_wasm_overlay_forms(Ovrs0, St0, true),
@@ -5653,7 +5664,8 @@ xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, B
                 BcloTbl,
                 CompactP,
                 EbFmap,
-                FfiFixP
+                FfiFixP,
+                McuP
             )
         end
     end.
@@ -5884,9 +5896,8 @@ xa_be_wasm_find_fn(Nm, Fns) ->
         end
     end.
 
-%% Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
-%% Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
-xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0) ->
+%% Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
+xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0, LibP, AllowMcu) ->
     BcloTbl = xa_air_rt_bclo_table(),
     Ufns = xa_air_mod_funcs(Lmod),
     FfiFixP = case (is_list(Exps) andalso Exps =/= []) of
@@ -5898,11 +5909,16 @@ xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0)
         true -> xa_be_wasm_analyze_caps(Lmod, Dm, nil, Exts, BcloFlbls);
         false -> Caps0
     end,
-    R0 = xa_be_wasm_root_fns(
-        Ufns,
-        Dm,
-        xa_append_fast(BcloFlbls, ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"])
-    ),
+    McuP = case al_truthy(AllowMcu) of
+        true ->
+            xa_be_wasm_mcu_cand_p(Td, LibP, CapsIn, Exps, Exts, BcloFlbls, Ufns);
+        false -> nil
+    end,
+    SeedRt = case al_truthy(McuP) of
+        true -> ["rt_init_main_tc"];
+        false -> ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"]
+    end,
+    R0 = xa_be_wasm_root_fns(Ufns, Dm, xa_append_fast(BcloFlbls, SeedRt)),
     R1 = case (is_list(BcloFlbls) andalso BcloFlbls =/= []) of
         true -> al_cons("rt_err_arity_clo", R0);
         false -> R0
@@ -5956,7 +5972,7 @@ xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0)
         (BcloFlbls =:= nil orelse BcloFlbls =:= [])),
     FastForms = case al_truthy(FastTry) of
         true ->
-            [xa_be_wasm_diet_init_tc_routine(nil, nil) | [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons([
+            [xa_be_wasm_diet_init_tc_routine(nil, nil, nil) | [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons([
     routine,
     "rt_sb_stack_err",
     nil,
@@ -5986,13 +6002,13 @@ xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0)
         true ->
             Ofrms = xa_be_wasm_pick_own(maps:keys(al_nth(5, Fst)), Fvis, al_nth(4, Fst), #{}, nil),
             Ofns = xa_air_rt_lower_routines(Ofrms, Td, al_nth(2, Fst)),
-            [nil, Ofns, #{}, #{}, nil, CapsIn, BcloRefs0];
-        false -> xa_be_wasm_build_rt_general(Td, Cmod, R6, OwnBase, BcloRefs0, BcloTbl, CapsIn, FfiFixP)
+            [nil, Ofns, #{}, #{}, nil, CapsIn, BcloRefs0, nil];
+        false -> xa_be_wasm_build_rt_general(Td, Cmod, R6, OwnBase, BcloRefs0, BcloTbl, CapsIn, FfiFixP, McuP)
     end.
 
 %% General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 % local
-xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0, FfiFixP) ->
+xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0, FfiFixP, McuP) ->
     Wo = al_nth(8, Td),
     CompactP = ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("compact", Wo, nil)))),
     Forms = xa_air_rt_full_merged_forms_for(Td),
@@ -6033,7 +6049,8 @@ xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0,
         BcloTbl,
         CompactP,
         EbFmap,
-        FfiFixP
+        FfiFixP,
+        McuP
     ),
     Caps = al_nth(0, Fp),
     Vis = al_nth(1, Fp),
@@ -6048,7 +6065,7 @@ xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0,
     BcloRefs1 = xa_air_m4b_merge_bclos(BcloRefs0, xa_air_rt_collect_bclo_refs(RtMod, Cmod)),
     RtDm = xa_air_build_data_map_loop(RtModData, #{}),
     RtLblMap = xa_air_rt_add_tramp_lbls(al_nth(3, St)),
-    [Rfns, OwnFns, RtDm, RtLblMap, RtModData, Caps, BcloRefs1].
+    [Rfns, OwnFns, RtDm, RtLblMap, RtModData, Caps, BcloRefs1, McuP].
 
 %% Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.
 xa_be_wasm_stub_missing_dep(Nm, Mc) ->

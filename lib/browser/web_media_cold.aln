@@ -189,7 +189,7 @@
   (def web-h5-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
     (let* ((bsu (match (u/sec-url-parse base-url (u/url-default-policy)) ((res/Ok su) su) ((res/Err _) nil)))
            (hb (and (not (null bsu)) (equal (u/origin-scheme (u/safeurl-origin bsu)) "https"))))
-      (match (h5/html-parse-opts raw-html (h5/html-limits 2097152 128 16384 256 2097152))
+      (match (h5/html-parse-opts raw-html (h5/html-limits-i64 2097152 128 16384 256 2097152))
         ((res/Err _) "{\"stylesheets\":[],\"images\":[],\"audios\":[]}")
         ((res/Ok doc)
          (let ((acc (h5-sub-walk doc (h5/html-document doc) bsu hb max-css max-imgs max-aud nil 0
@@ -242,7 +242,7 @@
 
   ;; Fast cold detector reusing the exact same subresource walker (zero duplicate HtmlDoc walker in cold Wasm32!).
   (def web-h5-has-inline-media? ((raw-html str)) -> bool
-    (match (h5/html-parse-opts raw-html (h5/html-limits 2097152 128 16384 256 2097152))
+    (match (h5/html-parse-opts raw-html (h5/html-limits-i64 2097152 128 16384 256 2097152))
       ((res/Err _) nil)
       ((res/Ok doc)
        (h5subacc-has-inl (h5-sub-walk doc (h5/html-document doc) nil nil 0 0 0 nil 0

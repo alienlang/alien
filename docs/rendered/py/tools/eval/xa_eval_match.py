@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 224 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 225 fns, 0 structs | 23 effectful]
 # effects: sys-exec=1, io=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -87,7 +87,10 @@ def xae_smv_decl_loop(forms, tbl):
             else ""
         )
         hdr = (None if al_equal(hn, "") else xae_smv_type_hdr(head(tail(f))))
-        return xae_smv_decl_loop(tail(forms), (tbl if (hdr is None) else (xae_smv_add_tps(map_put(tbl, ("n:" + head(hdr)), xae_proper_list_len_loop(tail(hdr), 0)), tail(hdr)) if (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")) else (map_put(map_put(tbl, ("t:" + head(hdr)), [tail(hdr), nth(2, f)]), " al", True) if (al_equal(hn, "type") and al_num_eq(xae_proper_list_len_loop(f, 0), 3)) else tbl))))
+        return xae_smv_decl_loop(tail(forms), (tbl if (hdr is None) else (xae_smv_add_tps(map_put(tbl, ("n:" + head(hdr)), xae_proper_list_len_loop(tail(hdr), 0)), tail(hdr)) if (al_equal(hn, "struct") or
+            al_equal(hn, "defstruct") or
+            al_equal(hn, "data") or
+            al_equal(hn, "newtype")) else (map_put(map_put(tbl, ("t:" + head(hdr)), [tail(hdr), nth(2, f)]), " al", True) if (al_equal(hn, "type") and al_num_eq(xae_proper_list_len_loop(f, 0), 3)) else tbl))))
     else:
         return tbl
 
@@ -178,15 +181,39 @@ def xae_smv_variants(vars, sub, tbl, acc):
         else:
             return sym("bad")
 
-# Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after the compiler's
-# alias pass, or `bad` for a malformed spec.
+# True when bare variant field symbol `sp` auto-promotes to a typed field (0-arity declared type, in-scope value
+# generic parameter, or nullary builtin value type), matching `xae-rewrite-fields-type-promote` and the AOT compiler.
+def xae_smv_bare_prom_p(sp, sub, tbl) -> bool:
+    if ((sp is None) or al_eq(sp, True)):
+        return None
+    else:
+        low = string_downcase(str(sp))
+        nar = tbl.get(("n:" + low))
+        tal = tbl.get(("t:" + low))
+        sar = xae_lookup_tdecl_arity(low, tbl.get(" smap"))
+        if (not (nar is None)):
+            return al_bool(al_num_eq(nar, 0))
+        elif (not (tal is None)):
+            return al_bool((al_at(tal, 0) is None))
+        elif (not (sar is None)):
+            return al_bool(al_num_eq(sar, 0))
+        elif ((low in sub) and (al_len(low) > 0) and (not al_num_eq(al_at(low, 0), 33))):
+            return True
+        else:
+            return xae_promotable_builtin_p(sp)
+
+# Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after bare-symbol
+# auto-promotion and the compiler's alias pass, or `bad` for a malformed spec.
 def xae_smv_raw_ftypes(specs, sub, tbl, acc):
     if (specs is None):
         return reverse(acc)
     else:
         sp = head(specs)
         if (symbolp(sp) and (not (sp is None))):
-            return xae_smv_raw_ftypes(tail(specs), sub, tbl, cons(0, acc))
+            return xae_smv_raw_ftypes(tail(specs), sub, tbl, cons(
+                (xae_smv_expand_type(sp, sub, tbl) if al_truthy(xae_smv_bare_prom_p(sp, sub, tbl)) else 0),
+                acc
+            ))
         elif (pairp(sp) and symbolp(head(sp)) and pairp(tail(sp)) and (tail(tail(sp)) is None)):
             return xae_smv_raw_ftypes(tail(specs), sub, tbl, cons(xae_smv_expand_type(head(tail(sp)), sub, tbl), acc))
         else:

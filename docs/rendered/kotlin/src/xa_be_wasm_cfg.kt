@@ -727,7 +727,7 @@ private fun xaBeWasmScfgEmitMidTerm(tm: Any?, mid: Any?, join: Any?, fx_2: Any?,
     }
 }
 
-// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond inside `(if 64 ... end)`.
+// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
 fun xaBeWasmScfgEmitInlif(blks: Any?, bi: Any?, il: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
     val mid = nth(0L, il)
     val join = nth(1L, il)
@@ -736,29 +736,34 @@ fun xaBeWasmScfgEmitInlif(blks: Any?, bi: Any?, il: Any?, fx_2: Any?, mc: Any?, 
     val b0 = xaAirVBlkAt(blks, bi)
     val i0 = xaAirBlkInsts(b0)
     val r0 = xaBeWasmEmitInsts(i0, 0L, xaAirVNinsts(i0), bi, fx_2, mc, acc)
-    val r1 = xaBeWasmEdgeCopy(ej, join, fx_2, r0.second, r0.first)
-    val c0 = nth(0L, xaAirTermArgs(xaAirBlkTerm(b0)))
-    val r2 = xaBeWasmPushBrCond(c0, invP, fx_2, r1.second, r1.first)
     val bm = xaAirVBlkAt(blks, mid)
-    val im = xaAirBlkInsts(bm)
-    val r3 = xaBeWasmEmitInsts(
-        im,
-        0L,
-        xaAirVNinsts(im),
-        mid,
-        (fx_2 + ("cur-bi" to mid)),
-        r2.second,
-        xaObjWasmIf(64L, r2.first)
-    )
-    val r4 = xaBeWasmScfgEmitMidTerm(
-        xaAirBlkTerm(bm),
-        mid,
-        join,
-        (fx_2 + ("cur-bi" to mid)),
-        r3.second,
-        r3.first
-    )
-    return Pair(xaObjWasmEnd(r4.first), r4.second)
+    val c0 = nth(0L, xaAirTermArgs(xaAirBlkTerm(b0)))
+    val sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, r0.second, r0.first)
+    if (sel != null) {
+        return sel
+    } else {
+        val r1 = xaBeWasmEdgeCopy(ej, join, fx_2, r0.second, r0.first)
+        val r2 = xaBeWasmPushBrCond(c0, invP, fx_2, r1.second, r1.first)
+        val im = xaAirBlkInsts(bm)
+        val r3 = xaBeWasmEmitInsts(
+            im,
+            0L,
+            xaAirVNinsts(im),
+            mid,
+            (fx_2 + ("cur-bi" to mid)),
+            r2.second,
+            xaObjWasmIf(64L, r2.first)
+        )
+        val r4 = xaBeWasmScfgEmitMidTerm(
+            xaAirBlkTerm(bm),
+            mid,
+            join,
+            (fx_2 + ("cur-bi" to mid)),
+            r3.second,
+            r3.first
+        )
+        return Pair(xaObjWasmEnd(r4.first), r4.second)
+    }
 }
 
 // Find largest loop header `h < t` with `t <= lend[h]`, or `-1` if `t` belongs to root scope.
@@ -1691,7 +1696,18 @@ private fun xaBeWasmMchkInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, cur: Any
     } else {
         val ins = xaAirVInstAt(insts, ii)
         if (xaBeWasmSafepointP(ins, ng) != null) {
-            return xaBeWasmMchkInsts(insts, ii + 1L, n, bi, emptyMap(), skip, spans, ng, valtbl, aff)
+            return xaBeWasmMchkInsts(
+                insts,
+                ii + 1L,
+                n,
+                bi,
+                xaBeWasmMchkAllocSeed(ins),
+                skip,
+                spans,
+                ng,
+                valtbl,
+                aff
+            )
         } else {
             val acc = xaBeWasmMchkAccess(ins, valtbl, aff)
             if (acc == null) {
@@ -3108,7 +3124,12 @@ fun xaBeWasmEmitStoreOpt(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, ac
     val key = (bi * 4294967296L) + ii
     val skip = fx_2["mchk-skip"]
     when {
-        (skip != null && skip[key] != null) -> {
+        (skip != null &&
+            skip[key] != null &&
+            !(xaBeWasmO(mc, "compact") != null &&
+                xaBeWasmMemVt(mty) == 126L &&
+                xaBeWasmMemWidth(mty) == 8L &&
+                xaBeWasmSt64OffStub(xaAirVOpArg1(off)) != null)) -> {
             val k = xaAirVOpArg1(off)
             val r0 = xaBeWasmUncheckedAddr(nth(0L, rest), k, fx_2, mc, acc)
             val r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, r0.second, r0.first)
@@ -3350,7 +3371,7 @@ fun xaBeWasmQVecFill(revElems: Any?, d: Any?, i: Any?, rest: Any?): Any? {
 // Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
 fun xaBeWasmQCheckCap(nslots: Any?, mc: Any?): Any? {
     val need = 8L * (nslots + 2L)
-    val avail = (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft()) - 16384L
+    val avail = (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc)) - 16384L
     if (need > avail) {
         error("unsupported on wasm32: quoted literal requires " + nslots.toString() + " startup shadow slots (exceeds shadow stack capacity)")
     } else {
@@ -4822,17 +4843,27 @@ private fun xaBeWasmPeepBytes(xs: Any?, prevOp: Any?, cstk: Any?, acc: Any?): An
                         xaBeWasmPeepAndId(113L, if (rest.first == 1L) prevOp else null, rest.second, acc)
                     }
                     (op == 66L && pairp(rest) && !pairp(rest.first) && rest.first == 0L) -> {
-                        xaBeWasmPeepI64z(rest.second, acc)
+                        val m0 = xaBeWasmPeepI64z(rest.second, acc)
+                        if (m0 != null) {
+                            m0
+                        } else {
+                            xaBeWasmPeepI64Const(rest, acc)
+                        }
                     }
                     (op == 66L && pairp(rest) && !pairp(rest.first) && rest.first == 127L) -> {
-                        xaBeWasmPeepAndId(131L, null, rest.second, acc)
+                        val m0 = xaBeWasmPeepAndId(131L, null, rest.second, acc)
+                        if (m0 != null) {
+                            m0
+                        } else {
+                            xaBeWasmPeepI64Const(rest, acc)
+                        }
                     }
                     op == 66L -> {
                         val m0 = xaBeWasmPeepI64andNe0(rest, acc)
-                        if (m0 == null) {
-                            null
-                        } else {
+                        if (m0 != null) {
                             listOf(m0.first, null, m0.second)
+                        } else {
+                            xaBeWasmPeepI64Const(rest, acc)
                         }
                     }
                     (op == 172L || op == 173L) -> {
@@ -4840,12 +4871,22 @@ private fun xaBeWasmPeepBytes(xs: Any?, prevOp: Any?, cstk: Any?, acc: Any?): An
                         if (m0 != null) {
                             listOf(m0.first, m0.second.first, m0.second.second)
                         } else {
-                            xaBeWasmPeepNarrowUnscale(rest, Pair(op, acc))
+                            val m1 = xaBeWasmPeepExtDup(op, rest, acc)
+                            if (m1 != null) {
+                                m1
+                            } else {
+                                xaBeWasmPeepNarrowUnscale(rest, Pair(op, acc))
+                            }
                         }
                     }
                     (op >= 48L && op <= 53L) -> {
-                        val cp = xaObjWasmPpCopyImm(op, rest, Pair(op, acc))
-                        xaBeWasmPeepNarrowUnscale(cp.first, cp.second)
+                        xaBeWasmPeepNarrowLoad(op, rest, acc)
+                    }
+                    (op >= 194L && op <= 196L) -> {
+                        xaBeWasmPeepExtDup(op, rest, acc)
+                    }
+                    (op == 91L || op == 92L || op == 97L || op == 98L) -> {
+                        xaBeWasmPeepFeqEqz(op, rest, acc)
                     }
                     op == 4L -> {
                         val m0 = xaBeWasmPeepIfBr(rest, acc)
@@ -5315,9 +5356,9 @@ private fun xaBeWasmClrRewrite(rev: Any?, np: Any?, cmap: Any?, acc: Any?): Any?
     }
 }
 
-// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
-private fun xaBeWasmColorLocalsMap(bodyRev: Any?, np: Any?, locals: Any?): Any? {
-    if (locals == null || locals.second == null) {
+// Color non-interfering same-type Wasm locals with copy-affinity coalescing and dead-param reuse: `(crev . cmap)`.
+private fun xaBeWasmColorLocalsMap(bodyRev: Any?, np: Any?, pvts: Any?, locals: Any?): Any? {
+    if (locals == null || (locals.second == null && pvts == null)) {
         return Pair(bodyRev, null)
     } else {
         val lvt = xaBeWasmClrLvtMap(locals, np, emptyMap())
@@ -5332,11 +5373,22 @@ private fun xaBeWasmColorLocalsMap(bodyRev: Any?, np: Any?, locals: Any?): Any? 
             emptyMap()
         )
         val linfo = sc.second
-        if (linfo.size <= 1L) {
+        if (linfo.size == 0L || (linfo.size <= 1L && pvts == null)) {
             return Pair(bodyRev, null)
         } else {
+            val pa = xaBeWasmClrScanAff(reverse(bodyRev), np, 0L, -1L, emptyMap(), emptyMap())
             val byVt = xaBeWasmClrGroupIvs(mapKeys(linfo), linfo, sc.first, lvt, emptyMap())
-            val asgn = xaBeWasmClrAssignAll(listOf(127L, 126L, 125L, 124L, 123L), byVt, emptyMap(), null)
+            val asgn = xaBeWasmClrAssignAff(
+                listOf(127L, 126L, 125L, 124L, 123L),
+                byVt,
+                pvts,
+                pa.first,
+                pa.second,
+                sc.first,
+                np,
+                emptyMap(),
+                null
+            )
             if (!(asgn.second != null)) {
                 return Pair(bodyRev, null)
             } else {
@@ -5348,18 +5400,30 @@ private fun xaBeWasmColorLocalsMap(bodyRev: Any?, np: Any?, locals: Any?): Any? 
 
 // Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
 fun xaBeWasmColorLocals(bodyRev: Any?, np: Any?, locals: Any?): Any? {
-    return (xaBeWasmColorLocalsMap(bodyRev, np, locals)).first
+    return (xaBeWasmColorLocalsMap(bodyRev, np, null, locals)).first
 }
 
 // Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
-private fun xaBeWasmClrComposeLmap(ks: Any?, cmap: Any?, lmap: Any?): Any? {
+private fun xaBeWasmClrComposeLmap(ks: Any?, cmap: Any?, lmap: Any?, np: Any?): Any? {
     if (ks == null) {
         return lmap
     } else {
         val k = ks.first
         val c = cmap[k]
-        val f = if (c == null) null else lmap[c]
-        return xaBeWasmClrComposeLmap(ks.second, cmap, if (f == null) lmap else (lmap + (k to f)))
+        val f = run {
+            when {
+                c == null -> {
+                    null
+                }
+                c < np -> {
+                    c
+                }
+                else -> {
+                    lmap[c]
+                }
+            }
+        }
+        return xaBeWasmClrComposeLmap(ks.second, cmap, if (f == null) lmap else (lmap + (k to f)), np)
     }
 }
 
@@ -5369,12 +5433,14 @@ private fun xaBeWasmFinishOne(r: Any?, tidx: Any?, amap: Any?, thunks: Any?, tra
     val res0 = xaBeWasmResolveBody(nth(4L, r), amap, thunks, null)
     val res1 = xaBeWasmPeepOpt(res0, np)
     val rw = xaObjWasmPpBodyRw(res1, np, nth(3L, r), nth(2L, r), trapFn)
-    val cp = xaBeWasmColorLocalsMap(rw.first, np, nth(3L, r))
+    val cp = xaBeWasmColorLocalsMap(rw.first, np, nth(1L, r), nth(3L, r))
     val crev = xaBeWasmPostColorPeep(cp.first)
     val cmap = cp.second
     val lr = xaObjWasmPpRelocal(crev, np, nth(3L, r))
-    val lmap = if (mapp(cmap)) xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, lr.second) else lr.second
-    return listOf(tidx, lr.first, crev, rw.second, lmap)
+    val nspec = if (pairp(r.second.second.second.second.second)) nth(5L, r) else null
+    val crev2 = if (nspec == null) crev else xaBeWasmPatchNat(crev, np, xaObjWasmLen(lr.first), nspec)
+    val lmap = if (mapp(cmap)) xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, lr.second, np) else lr.second
+    return listOf(tidx, lr.first, crev2, rw.second, lmap)
 }
 
 // Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.

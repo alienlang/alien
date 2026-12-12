@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 174 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -485,6 +485,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_fncap_cont_split(auto a, auto bnd);
 [[nodiscard]] AlVal xa_fncap_all_eff_eps(auto xs, auto idx, auto pe, auto acc);
 [[nodiscard]] AlVal xa_fncap_scan_loop(auto stk, auto funs, auto st, auto effctx);
+[[nodiscard]] AlVal xa_fncap_push_body_loop(auto bnd, auto nbnd, auto exprs, auto acc);
 [[nodiscard]] AlVal xa_fncap_rawt_evars(auto stk, auto acc);
 [[nodiscard]] AlVal xa_fncap_targ_repub_p(auto ta, auto encl, auto funs, auto info, auto globs, auto stypes);
 [[nodiscard]] AlVal xa_fncap_ret_pubs_evars_p(auto callee, auto evs, auto stypes);
@@ -3138,7 +3139,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           );
         }())) {
         const auto lh = xa_parse_lambda_hdr(al_tail(rhs));
-        const auto lbnd = xa_fncap_bind_lam_params(al_nth(int64_t{0}, lh), obnd);
+        const auto lbnd = xa_fncap_bind_lam_params(al_nth(int64_t{0}, lh), xa_fncap_noret(obnd, effctx));
         const auto st1 = al_if(al_truthy(xa_uq_ps_has_uniq_p(al_nth(int64_t{0}, lh))), [&]() { return xa_fncap_st_uniq(st); }, [&]() { return st; });
         const auto st2 = xa_fncap_st_uniq_bit(
           st1,
@@ -3216,7 +3217,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           );
         }())) {
         const auto lh = xa_parse_lambda_hdr(al_tail(rhs));
-        const auto lbnd = xa_fncap_bind_lam_params(al_nth(int64_t{0}, lh), cbnd);
+        const auto lbnd = xa_fncap_bind_lam_params(al_nth(int64_t{0}, lh), xa_fncap_noret(cbnd, effctx));
         const auto st1 = al_if(al_truthy(xa_uq_ps_has_uniq_p(al_nth(int64_t{0}, lh))), [&]() { return xa_fncap_st_uniq(st); }, [&]() { return st; });
         const auto st2 = xa_fncap_st_uniq_bit(
           st1,
@@ -3250,6 +3251,72 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           effctx
         );
       }
+    }
+  }
+}
+
+/// Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
+[[nodiscard]] AlVal xa_fncap_push_seq(auto bnd, auto stk, auto exprs, auto effctx) {
+  if (al_is_null(xa_nth_safe(int64_t{4}, effctx)) || al_truthy(xa_sb_has_p(" ?noret", bnd))) {
+    return xa_push_exprs_with(bnd, stk, exprs);
+  } else {
+    return xa_fncap_push_body_loop(bnd, xa_fncap_noret(bnd, effctx), exprs, stk);
+  }
+}
+
+/// Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
+/// non-final body expressions are marked outside return position (`?noret`).
+[[nodiscard]] AlVal xa_fncap_push_cond_ret(auto cls, auto bnd, auto stk, auto effctx) {
+  if (al_is_null(al_is_pair(cls))) {
+    return stk;
+  } else {
+    const auto cl = al_head(cls);
+    const auto s1 = [&]() -> AlVal {
+      if (al_is_pair(cl)) {
+        if (al_is_null(al_tail(cl))) {
+          return al_cons(al_cons(al_head(cl), bnd), stk);
+        } else {
+          return al_cons(al_cons(al_head(cl), xa_fncap_noret(bnd, effctx)), xa_fncap_push_seq(bnd, stk, al_tail(cl), effctx));
+        }
+      } else {
+        return stk;
+      }
+    }();
+    return xa_fncap_push_cond_ret(al_tail(cls), bnd, s1, effctx);
+  }
+}
+
+/// Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
+[[nodiscard]] AlVal xa_fncap_push_case_ret(auto cls, auto bnd, auto stk, auto effctx) {
+  if (al_is_null(al_is_pair(cls))) {
+    return stk;
+  } else {
+    const auto cl = al_head(cls);
+    const auto s1 = al_if(al_is_pair(cl), [&]() { return xa_fncap_push_seq(bnd, stk, al_tail(cl), effctx); }, [&]() { return stk; });
+    return xa_fncap_push_case_ret(al_tail(cls), bnd, s1, effctx);
+  }
+}
+
+/// Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
+[[nodiscard]] AlVal xa_fncap_push_if_ret(auto args, auto bnd, auto stk, auto effctx) {
+  if (al_is_null(al_is_pair(args))) {
+    return stk;
+  } else {
+    const auto skip_test = al_and(
+      al_is_sym(al_head(args)),
+      [&]() -> AlVal {
+        return al_and(
+          xa_sb_has_p(" ?has_eff_bnd", bnd),
+          [&]() -> AlVal {
+            return (!(al_is_null(xa_fncap_bnd_peff(al_str(al_head(args)), bnd))));
+          }
+        );
+      }
+    );
+    if (al_truthy(skip_test)) {
+      return xa_fncap_push_exprs(bnd, stk, al_tail(args));
+    } else {
+      return al_cons(al_cons(al_head(args), xa_fncap_noret(bnd, effctx)), xa_fncap_push_exprs(bnd, stk, al_tail(args)));
     }
   }
 }
@@ -3396,7 +3463,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             const auto body = al_tail(args);
             const auto lr = xa_fncap_scan_let_bnds(bnds, bnds, body, bnd, bnd, funs, st, rem, effctx);
             return xa_fncap_scan_loop(
-              xa_push_exprs_with(al_nth(int64_t{0}, lr), al_nth(int64_t{2}, lr), body),
+              xa_fncap_push_seq(al_nth(int64_t{0}, lr), al_nth(int64_t{2}, lr), body, effctx),
               funs,
               al_nth(int64_t{1}, lr),
               effctx
@@ -3409,7 +3476,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             const auto body = al_tail(args);
             const auto lr = xa_fncap_scan_letstar_bnds(al_head(args), body, bnd, funs, st, rem, effctx);
             return xa_fncap_scan_loop(
-              xa_push_exprs_with(al_nth(int64_t{0}, lr), al_nth(int64_t{2}, lr), body),
+              xa_fncap_push_seq(al_nth(int64_t{0}, lr), al_nth(int64_t{2}, lr), body, effctx),
               funs,
               al_nth(int64_t{1}, lr),
               effctx
@@ -3425,7 +3492,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             [[maybe_unused]] const auto _nvok = xa_chk_binder_not_values_loop(al_head(args));
             const auto nbnd = xa_sym_set_add_list(xa_pure_param_names(al_head(args), nullptr), bnd);
             const auto st1 = al_if(al_truthy(xa_pure_typed_binder_p(al_head(args))), [&]() { return xa_fncap_st_uniq_bit(st, int64_t{10}); }, [&]() { return st; });
-            const auto s1 = al_cons(al_cons(al_nth(int64_t{1}, args), xa_fncap_noret(bnd, effctx)), xa_push_exprs_with(nbnd, rem, al_tail(al_tail(args))));
+            const auto s1 = al_cons(al_cons(al_nth(int64_t{1}, args), xa_fncap_noret(bnd, effctx)), xa_fncap_push_seq(nbnd, rem, al_tail(al_tail(args)), effctx));
             return xa_fncap_scan_loop(s1, funs, st1, effctx);
           }
         } else if (al_equal(xar_case_k, al_sym("lambda"))) {
@@ -3463,33 +3530,37 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             );
           }
         } else if (al_equal(xar_case_k, al_sym("cond"))) {
-          return xa_fncap_scan_loop(xa_fncap_push_cond(args, bnd, rem), funs, st, effctx);
+          return xa_fncap_scan_loop(xa_fncap_push_cond_ret(args, bnd, rem, effctx), funs, st, effctx);
         } else if (al_equal(xar_case_k, al_sym("case"))) {
           if (al_is_null(al_is_pair(args))) {
             return xa_fncap_scan_loop(rem, funs, st, effctx);
           } else {
-            const auto s1 = al_cons(al_cons(al_head(args), bnd), rem);
-            return xa_fncap_scan_loop(xa_fncap_push_case(al_tail(args), bnd, s1), funs, st, effctx);
+            const auto s1 = al_cons(al_cons(al_head(args), xa_fncap_noret(bnd, effctx)), rem);
+            return xa_fncap_scan_loop(
+              xa_fncap_push_case_ret(al_tail(args), bnd, s1, effctx),
+              funs,
+              st,
+              effctx
+            );
           }
         } else if (al_equal(xar_case_k, al_sym("if"))) {
-          const auto s1 = [&]() -> AlVal {
-            if (al_is_pair(args) &&
-              al_is_sym(al_head(args)) &&
-              al_truthy(xa_sb_has_p(" ?has_eff_bnd", bnd)) &&
-              (!(al_is_null(xa_fncap_bnd_peff(al_str(al_head(args)), bnd))))) {
-              return xa_fncap_push_exprs(bnd, rem, al_tail(args));
-            } else {
-              return xa_fncap_push_exprs(bnd, rem, args);
-            }
-          }();
-          return xa_fncap_scan_loop(s1, funs, st, effctx);
-        } else if (al_equal(xar_case_k, al_sym("and")) || al_equal(xar_case_k, al_sym("or")) || al_equal(xar_case_k, al_sym("progn")) || al_equal(xar_case_k, al_sym("catch-return")) || al_equal(xar_case_k, al_sym("return-val"))) {
+          return xa_fncap_scan_loop(xa_fncap_push_if_ret(args, bnd, rem, effctx), funs, st, effctx);
+        } else if (al_equal(xar_case_k, al_sym("and")) || al_equal(xar_case_k, al_sym("progn")) || al_equal(xar_case_k, al_sym("catch-return"))) {
+          return xa_fncap_scan_loop(xa_fncap_push_seq(bnd, rem, args, effctx), funs, st, effctx);
+        } else if (al_equal(xar_case_k, al_sym("or"))) {
           return xa_fncap_scan_loop(xa_fncap_push_exprs(bnd, rem, args), funs, st, effctx);
+        } else if (al_equal(xar_case_k, al_sym("return-val"))) {
+          return xa_fncap_scan_loop(
+            xa_fncap_push_exprs(xa_fncap_noret(bnd, effctx), rem, args),
+            funs,
+            st,
+            effctx
+          );
         } else if (al_equal(xar_case_k, al_sym("values"))) {
           return xa_fncap_scan_loop(xa_fncap_push_values(args, bnd, rem, effctx), funs, st, effctx);
         } else if (al_equal(xar_case_k, al_sym("with-arena"))) {
           return xa_fncap_scan_loop(
-            xa_push_exprs_with(bnd, rem, args),
+            xa_fncap_push_seq(bnd, rem, args, effctx),
             funs,
             xa_fncap_st_uniq(st),
             effctx
@@ -3500,7 +3571,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             if (al_equal(hn, "__xa_vec_lit")) {
               return xa_fncap_scan_loop(rem, funs, st, effctx);
             } else if (al_equal(hn, "__xa_setq")) {
-              const auto s1 = al_if(al_is_pair(al_tail(args)), [&]() { return al_cons(al_cons(al_nth(int64_t{1}, args), bnd), rem); }, [&]() { return rem; });
+              const auto s1 = al_if(al_is_pair(al_tail(args)), [&]() { return al_cons(al_cons(al_nth(int64_t{1}, args), xa_fncap_noret(bnd, effctx)), rem); }, [&]() { return rem; });
               return xa_fncap_scan_loop(s1, funs, xa_fncap_st_uniq_bit(st, int64_t{4}), effctx);
             } else if (al_truthy(xa_nt_cast_head_p(hn)) && al_is_pair(al_tail(args))) {
               return xa_fncap_scan_loop(
@@ -3517,7 +3588,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               const auto st1 = xa_fncap_st_uniq_bit(st, bits);
               return xa_fncap_scan_loop(s1, funs, st1, effctx);
             } else if (al_equal(hn, "__xa_while")) {
-              return xa_fncap_scan_loop(xa_push_exprs_with(bnd, rem, args), funs, st, effctx);
+              return xa_fncap_scan_loop(
+                xa_push_exprs_with(xa_fncap_noret(bnd, effctx), rem, args),
+                funs,
+                st,
+                effctx
+              );
             } else {
               return xa_fncap_scan_call(hn, args, bnd, rem, funs, st, effctx);
             }

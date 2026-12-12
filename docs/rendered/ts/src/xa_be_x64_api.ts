@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 127 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1277,7 +1277,7 @@ export function xaBeX64SteadyPrescan(xs: unknown, prev: unknown, stubs: unknown,
       const f1 = (((!stringp(tgt)) || (!(stringFind(tgt, "arena", 0n) < 0n))) ? (flags | 4n) : flags);
       const f2 = (
         (((f1 & 2n) === 0n) &&
-          al_truthy(xaBeX64PeepRtSvP(tgt)) &&
+          al_truthy(xaBeX64TcoRtOkP(tgt)) &&
           (!(xaBeX64RtcEpi(((pairp(tail(xs)) && al_truthy(xaBeX64RtcMvClearP(nth(1n, xs)))) ? tail(tail(xs)) : tail(xs)), 0n, null) === null)))
           ? (f1 | 2n)
           : f1
@@ -1369,6 +1369,18 @@ export function xaBeX64SteadyPeep(ir: unknown, fr: unknown, hasFpGetP: unknown, 
 }
 
 /**
+ * Runtime helpers `xa-be-x64-rt-tailcall` may tail-jump to: single-value allocators whose only failure, out of
+ * memory, is a fatal exit (mirroring `xa-be-a64-tco-rt-ok-p`). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
+ * stay calls so runtime backtraces preserve the calling frame.
+ */
+export function xaBeX64TcoRtOkP(lbl: unknown): unknown {
+  return (
+    stringp(lbl) &&
+    (al_equal(lbl, "rt_alloc") || (al_equal(lbl, "rt_alloc_slow") || al_equal(lbl, "rt_b_cons")))
+  );
+}
+
+/**
  * True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
  * passing the same test), so a list without one is kept as is.
  */
@@ -1380,7 +1392,7 @@ export function xaBeX64RtTailcallAnyP(xs: unknown): unknown {
     return (
       (head(ins) === 9n)
         ? (
-          al_truthy(xaBeX64PeepRtSvP(nth(1n, ins)))
+          al_truthy(xaBeX64TcoRtOkP(nth(1n, ins)))
             ? (() => {
               const r1 = ((pairp(tail(xs)) && al_truthy(xaBeX64RtcMvClearP(nth(1n, xs)))) ? tail(tail(xs)) : tail(xs));
               return al_bool((!(xaBeX64RtcEpi(r1, 0n, null) === null)));
@@ -1402,7 +1414,7 @@ export function xaBeX64RtTailcall(xs: unknown, acc: unknown): unknown {
     return reverse(acc);
   } else {
     const ins = head(xs);
-    if (((head(ins) === 9n) && al_truthy(xaBeX64PeepRtSvP(nth(1n, ins))))) {
+    if (((head(ins) === 9n) && al_truthy(xaBeX64TcoRtOkP(nth(1n, ins))))) {
       const r1 = ((pairp(tail(xs)) && al_truthy(xaBeX64RtcMvClearP(nth(1n, xs)))) ? tail(tail(xs)) : tail(xs));
       const ep = xaBeX64RtcEpi(r1, 0n, null);
       if ((ep === null)) {

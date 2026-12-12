@@ -1,0 +1,210 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/freestanding_lib_and_air_opt_test.aln -- End-to-end verification of Cycle 3:
+;;;   1. Native `--lib --out-obj --freestanding` dead-GC shaking on x86-64-linux & aarch64-linux:
+;;;      - all 4 examples/wasm_embedded/*.aln modules emit `0` undefined symbols (`nm -u == 0`)
+;;;        and tight `.text` budgets (`<= 1.4-3.6 KiB`, 20x-61x smaller than full GC runtime)
+;;;      - bare-metal `-nostdlib -fno-builtin -static` ELF link + live execution on x86-64 AND
+;;;        on AArch64 under `qemu-aarch64` (full lifecycle, overflow fail-closed + recovery, parity)
+;;;   2. Fail-closed negative rejection tests for `--freestanding`:
+;;;      - heap-allocating export, `c-str` export, `extern-c` import, mutable `defvar`,
+;;;        unsupported targets (`wasm32-unknown-unknown`, `x86-64-none`), missing `--lib --out-obj`
+;;;   3. AIR-L pure-ALU if-conversion (`l.select`), demanded-bits mask elimination, bignum-constant
+;;;      safety, and Wasm32 1-page MCU floor negative test (heap-allocating module rejects `--wasm-max-pages 1`).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Parse the decimal `.text` size from `size <obj>` output (2nd line, 1st column), or -1 on error.
+(def- parse-text-size ((obj str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "size" obj) "")))
+    (if (not (fx= (at r 0) 0))
+      -1
+      (let ((ls (s/split-lines (s/trim (at r 1)))))
+        (if (fx< (len ls) 2)
+          -1
+          (let ((cols (s/split-ws (s/trim (at ls 1)))))
+            (if (fx< (len cols) 1) -1 (s/parse-uint (at cols 0)))))))))
+
+;; Count undefined symbols in `obj` via `nm -u <obj>`, or -1 on error.
+(def- count-undef-syms ((obj str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "nm" "-u" obj) "")))
+    (if (not (fx= (at r 0) 0))
+      -1
+      (let ((out (s/trim (at r 1))))
+        (if (fx= (len out) 0) 0 (len (s/split-lines out)))))))
+
+;; Compile one module with `--lib --freestanding` for `tgt`, verify `0` undefs and `.text <= max-txt`.
+(def- check-fs-obj ((tgt str) (name str) (src str) (obj str) (max-txt i64)) -> i64 (!io !fs-ro !exec)
+  (let ((cr (sh/exec-cmd (list "build/alien" "--target" tgt "--lib" "--freestanding" "-O2"
+                               "--lib-prefix" (cat name "_") "--file" src "--out-obj" obj) "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (print-err (cat "[FAIL] freestanding compile " tgt " " name ":\n" (at cr 1) (at cr 2))) 1)
+      (let* ((u (count-undef-syms obj))
+             (txt (parse-text-size obj)))
+        (cond
+          ((not (fx= u 0))
+           (print-err (cat "[FAIL] " tgt " " name ": expected 0 undefs, got " (str u))) 1)
+          ((or (fx<= txt 0) (fx> txt max-txt))
+           (print-err (cat "[FAIL] " tgt " " name ": .text=" (str txt) " B exceeds " (str max-txt) " B")) 1)
+          (t
+           (print (cat "[PASS] freestanding " tgt " " name ": .text=" (str txt) " B (<= " (str max-txt) "), undef=0"))
+           0))))))
+
+;; Assert that `cmd` fails closed (non-zero exit status) with expected substring `needle` in stderr/stdout.
+(def- expect-fail ((label str) (cmd any) (needle str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd cmd ""))
+         (rc (at r 0))
+         (msg (cat (at r 1) (at r 2))))
+    (if (and (not (fx= rc 0)) (s/contains msg needle))
+      (progn (print (cat "[PASS] reject " label)) 0)
+      (progn (print-err (cat "[FAIL] reject " label " (rc=" (str rc) ", want '" needle "'):\n" msg)) 1))))
+
+;; Common bare-metal test body shared by x86-64 and AArch64 `-nostdlib -static` harnesses.
+(def- bare-body-c () -> str
+  (cat "typedef long long int64_t;\n"
+       "typedef int int32_t;\n"
+       "extern int32_t dsp_signal_alien_abi_version(void);\n"
+       "extern int32_t dsp_signal_alien_lib_init(void);\n"
+       "extern int32_t dsp_signal_alien_lib_thread_detach(void);\n"
+       "extern int32_t dsp_signal_alien_lib_shutdown(void);\n"
+       "extern const char *dsp_signal_alien_last_error(void);\n"
+       "extern int64_t dsp_clamp(int64_t, int64_t, int64_t);\n"
+       "extern int64_t dsp_ring_fold(int64_t, int64_t);\n"
+       "extern int32_t interlock_fsm_alien_lib_init(void);\n"
+       "extern int64_t interlock_step(int64_t, int64_t);\n"
+       "extern int64_t interlock_sweep_two(void);\n"
+       "extern int32_t crc8_frame_alien_lib_init(void);\n"
+       "extern int64_t frame_pack_hdr(int64_t, int64_t, int64_t);\n"
+       "extern int64_t frame_verify_hdr(int64_t);\n"
+       "extern int32_t power_budget_alien_lib_init(void);\n"
+       "extern int64_t power_duty_limit(int64_t, int64_t);\n"
+       "extern int64_t power_budget_admit(int64_t, int64_t, int64_t);\n"
+       "void _start(void) {\n"
+       "  if (dsp_signal_alien_abi_version() != 1) sys_exit(1);\n"
+       "  if (dsp_clamp(5, 0, 10) != 0 || !dsp_signal_alien_last_error()) sys_exit(2);\n"
+       "  if (dsp_signal_alien_lib_init() != 0 || dsp_signal_alien_last_error() != 0) sys_exit(3);\n"
+       "  if (dsp_signal_alien_lib_thread_detach() != 0) sys_exit(4);\n"
+       "  if (dsp_clamp(15, 0, 10) != 10) sys_exit(5);\n"
+       "  if (dsp_ring_fold(0, 100) != 775576698) sys_exit(6);\n"
+       "  if (dsp_clamp((1LL << 60), 0, 10) != 0 || !dsp_signal_alien_last_error()) sys_exit(7);\n"
+       "  if (dsp_clamp(-(1LL << 60) - 1, 0, 10) != 0 || !dsp_signal_alien_last_error()) sys_exit(8);\n"
+       "  if (dsp_clamp(7, 0, 10) != 7 || dsp_signal_alien_last_error() != 0) sys_exit(9);\n"
+       "  if (dsp_signal_alien_lib_shutdown() != 0 || dsp_signal_alien_lib_init() != -1) sys_exit(10);\n"
+       "  if (dsp_clamp(7, 0, 10) != 0 || !dsp_signal_alien_last_error()) sys_exit(11);\n"
+       "  if (interlock_fsm_alien_lib_init() != 0) sys_exit(12);\n"
+       "  if (interlock_sweep_two() != 0) sys_exit(13);\n"
+       "  if (interlock_step(interlock_step(interlock_step(0, 0), 5), 2) != 3) sys_exit(14);\n"
+       "  if (crc8_frame_alien_lib_init() != 0) sys_exit(15);\n"
+       "  int64_t hdr = frame_pack_hdr(7, 42, 128);\n"
+       "  if (frame_verify_hdr(hdr) != 1 || frame_verify_hdr(hdr ^ 1) != 0) sys_exit(16);\n"
+       "  if (power_budget_alien_lib_init() != 0) sys_exit(17);\n"
+       "  if (power_duty_limit(70, 2000) != 495) sys_exit(18);\n"
+       "  if (power_budget_admit(495, 200, 1000) != 1) sys_exit(19);\n"
+       "  if (power_budget_admit(-1, 200, 1000) != 0 || power_budget_admit(900, 200, 1000) != 0) sys_exit(20);\n"
+       "  sys_exit(0);\n"
+       "}\n"))
+
+;; Link and execute all 4 x86-64 freestanding `.o` files with `-nostdlib -static` (zero libc, zero pthread).
+(def- run-bare-x64 ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((cc (or (sh/which "clang") (sh/which "gcc"))))
+    (if (null cc)
+      (progn (print "[SKIP] bare-metal x64 test: no clang/gcc") 0)
+      (let* ((src (cat work "/bare_x64.c"))
+             (bin (cat work "/bare_x64"))
+             (hdr (cat "static inline void sys_exit(int c) { register int rdi __asm__(\"rdi\")=c; register int rax __asm__(\"rax\")=60;"
+                       " __asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi):\"rcx\",\"r11\",\"memory\"); __builtin_unreachable(); }\n"))
+             (_ (write-file src (cat hdr (bare-body-c))))
+             (lr (sh/exec-cmd (list cc "-O2" "-ffreestanding" "-nostdlib" "-fno-builtin" "-static" src
+                                    (cat work "/dsp_signal_x64.o") (cat work "/interlock_fsm_x64.o")
+                                    (cat work "/crc8_frame_x64.o") (cat work "/power_budget_x64.o") "-o" bin) "")))
+        (if (not (fx= (at lr 0) 0))
+          (progn (print-err (cat "[FAIL] bare-metal x64 link:\n" (at lr 1) (at lr 2))) 1)
+          (let ((rr (sh/exec-cmd (list bin) "")))
+            (if (fx= (at rr 0) 0)
+              (progn (print "[PASS] bare-metal x86-64 -nostdlib -static 4-module execution (0 libc, 0 pthread)") 0)
+              (progn (print-err (cat "[FAIL] bare-metal x64 run rc=" (str (at rr 0)))) 1))))))))
+
+;; Link and execute all 4 AArch64 freestanding `.o` files with `-nostdlib -static` under `qemu-aarch64`.
+(def- run-bare-a64 ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((cc (sh/which "clang"))
+        (lld (sh/which "ld.lld"))
+        (qemu (sh/which "qemu-aarch64")))
+    (if (or (null cc) (null lld) (null qemu))
+      (progn (print "[SKIP] bare-metal a64 test: clang/ld.lld/qemu-aarch64 missing") 0)
+      (let* ((src (cat work "/bare_a64.c"))
+             (bin (cat work "/bare_a64"))
+             (hdr (cat "static inline void sys_exit(int c) { register int x0 __asm__(\"x0\")=c; register int x8 __asm__(\"x8\")=93;"
+                       " __asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\"); __builtin_unreachable(); }\n"))
+             (_ (write-file src (cat hdr (bare-body-c))))
+             (lr (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fuse-ld=lld"
+                                    "-O2" "-nostdlib" "-fno-builtin" "-static" src
+                                    (cat work "/dsp_signal_a64.o") (cat work "/interlock_fsm_a64.o")
+                                    (cat work "/crc8_frame_a64.o") (cat work "/power_budget_a64.o") "-o" bin) "")))
+        (if (not (fx= (at lr 0) 0))
+          (progn (print-err (cat "[FAIL] bare-metal a64 link:\n" (at lr 1) (at lr 2))) 1)
+          (let ((rr (sh/exec-cmd (list qemu bin) "")))
+            (if (fx= (at rr 0) 0)
+              (progn (print "[PASS] bare-metal aarch64 -nostdlib -static 4-module execution (qemu-aarch64)") 0)
+              (progn (print-err (cat "[FAIL] bare-metal a64 run rc=" (str (at rr 0)))) 1))))))))
+
+;; Run all fail-closed negative rejection tests for `--freestanding` and Wasm32 1-page MCU floor.
+(def- run-negative-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((f-heap (cat work "/neg_heap.aln"))
+         (f-cstr (cat work "/neg_cstr.aln"))
+         (f-ext  (cat work "/neg_ext.aln"))
+         (f-var  (cat work "/neg_var.aln"))
+         (f-big  (cat work "/pos_bignum.aln"))
+         (_ (write-file f-heap "(def- mk-l ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk-l (fx- n 1) (cons n acc))))\n(def make-p ((n i64)) -> i64 (length (mk-l n nil)))\n(export-c \"make_p\" make-p ((n i64)) -> i64)\n"))
+         (_ (write-file f-cstr "(def slen ((s str)) -> i64 (len s))\n(export-c \"slen\" slen ((s c-str)) -> i64)\n"))
+         (_ (write-file f-ext  "(extern-c c-id \"c_id\" ((x i64)) -> i64)\n(def f ((x i64)) -> i64 !ffi (c-id x))\n(export-c \"f\" f ((x i64)) -> i64)\n"))
+         (_ (write-file f-var  "(def f ((x i64)) -> i64 (fx+ x 1))\n(export-c \"f\" f ((x i64)) -> i64)\n(print \"side-effect\")\n"))
+         (_ (write-file f-big  "(def f ((x i64)) -> i64 (fxand x 255))\n(def main () -> i64 (let ((b 18446744073709551615)) (if (> b 0) (f 42) 0)))\n"))
+         (e1 (expect-fail "heap-allocating export"
+               (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" f-heap "--out-obj" (cat work "/n1.o"))
+               "freestanding"))
+         (e2 (expect-fail "c-str export"
+               (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" f-cstr "--out-obj" (cat work "/n2.o"))
+               "freestanding"))
+         (e3 (expect-fail "extern-c import"
+               (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" f-ext "--out-obj" (cat work "/n3.o"))
+               "freestanding"))
+         (e4 (expect-fail "top-level side effect"
+               (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" f-var "--out-obj" (cat work "/n4.o"))
+               "freestanding"))
+         (e5 (expect-fail "wasm32 --freestanding rejected"
+               (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--freestanding" "-O2"
+                     "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" (cat work "/n5.wasm"))
+               "freestanding"))
+         (e6 (expect-fail "x86-64-none --freestanding rejected"
+               (list "build/alien" "--target" "x86-64-none" "--freestanding" "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" (cat work "/n6.o"))
+               "--freestanding"))
+         (e7 (expect-fail "missing --lib --out-obj"
+               (list "build/alien" "--target" "x86-64-linux" "--freestanding" "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-bin" (cat work "/n7"))
+               "freestanding"))
+         (e8 (expect-fail "wasm32 heap-allocating module rejects --wasm-max-pages 1"
+               (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--wasm-max-pages" "1"
+                     "--file" f-heap "--out-obj" (cat work "/n8.wasm"))
+               "memory maximum"))
+         (br (sh/exec-cmd (list "build/alien" "-O2" "--file" f-big "--emit-air-l") ""))
+         (e9 (if (fx= (at br 0) 0)
+               (progn (print "[PASS] demanded-mask AIR-L pass handles 64-bit bignum constants safely") 0)
+               (progn (print-err (cat "[FAIL] bignum AIR-L crash:\n" (at br 1) (at br 2))) 1))))
+    (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ (fx+ e5 e6) (fx+ (fx+ e7 e8) e9)))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
+         (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
+         (x2 (check-fs-obj "x86-64-linux" "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/interlock_fsm_x64.o") 3600))
+         (x3 (check-fs-obj "x86-64-linux" "crc8_frame" "examples/wasm_embedded/crc8_frame.aln" (cat work "/crc8_frame_x64.o") 3200))
+         (x4 (check-fs-obj "x86-64-linux" "power_budget" "examples/wasm_embedded/power_budget.aln" (cat work "/power_budget_x64.o") 1400))
+         (a1 (check-fs-obj "aarch64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_a64.o") 1500))
+         (a2 (check-fs-obj "aarch64-linux" "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/interlock_fsm_a64.o") 3600))
+         (a3 (check-fs-obj "aarch64-linux" "crc8_frame" "examples/wasm_embedded/crc8_frame.aln" (cat work "/crc8_frame_a64.o") 3200))
+         (a4 (check-fs-obj "aarch64-linux" "power_budget" "examples/wasm_embedded/power_budget.aln" (cat work "/power_budget_a64.o") 1400))
+         (rx (if (fx= (fx+ (fx+ x1 x2) (fx+ x3 x4)) 0) (run-bare-x64 work) 1))
+         (ra (if (fx= (fx+ (fx+ a1 a2) (fx+ a3 a4)) 0) (run-bare-a64 work) 1))
+         (rn (run-negative-tests work))
+         (_ (sh/rm-rf work)))
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) rn))) 0)
+      (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
+      1)))

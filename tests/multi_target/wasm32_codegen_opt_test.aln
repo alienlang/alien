@@ -1,0 +1,345 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32_codegen_opt_test.aln -- Regression & bytecode-audit suite for Wasm32 codegen
+;;; speed and stripped-size optimizations: br_table switch lowering, branchless select diamonds, unsigned narrow
+;;; loads, NaN-exact f64 eq/ne inversion, edge-copy self-move/topological peeling, copy-affinity & dead-param
+;;; local coalescing, ssp-only frames + dead $mvn elision (with MV/closure preservation), intra-block dead
+;;; shadow-reload elimination under GC64K stress, and bulk-memory fill64/strbuf/GC runtime overrides.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one PASS/FAIL result line and return 0 on pass or 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Discover an executable on PATH or $HOME/bin without hardcoded user paths.
+(def- find-runtime ((name str)) -> (? str) (!io !fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (not (null w))
+      w
+      (let* ((p (sh/exec-cmd (list "sh" "-c" (cat "([ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\") || true")) ""))
+             (cand (s/trim (vec-ref p 1))))
+        (if (fx> (len cand) 0) cand nil)))))
+
+;; Part A of WASI/native parity fixture: br_table switches (raw i64 + tagged val/negative/non-fixnum), select diamonds,
+;; unsigned narrow byte/u32 loads, NaN-exact f64 eq/ne checks, and swap-cycle loop edge copies.
+(def- fixture-part-a () -> str
+  (string-join
+    (list
+      "(def- sw-dense ((prog i64-vec) (i i64) (n i64) (a i64) (b i64)) -> i64"
+      "  (if (fx>= i n) (fx+ a b)"
+      "    (let ((op (i64-vec-ref prog i)))"
+      "      (case op"
+      "        (-2 (sw-dense prog (fx+ i 1) n (fx+ a 19) b))"
+      "        (-1 (sw-dense prog (fx+ i 1) n (fx- a 7) (fx+ b 3)))"
+      "        (0 (sw-dense prog (fx+ i 1) n (fx+ a 3) b))"
+      "        (1 (sw-dense prog (fx+ i 1) n b (fx+ a 1)))"
+      "        (2 (sw-dense prog (fx+ i 1) n (fxxor a b) (fx+ b 5)))"
+      "        (3 (sw-dense prog (fx+ i 1) n (fx+ a 11) (fx- b 2)))"
+      "        (4 (sw-dense prog (fx+ i 1) n (fxor a 13) b))"
+      "        (5 (sw-dense prog (fx+ i 1) n (fxand a 4095) (fx+ b 9)))"
+      "        (6 (sw-dense prog (fx+ i 1) n (fx+ a 17) (fxxor b 7)))"
+      "        (t (sw-dense prog (fx+ i 1) n (fx+ a 1) (fx+ b 1)))))))"
+      "(def- sw-val ((x any)) -> i64"
+      "  (case x (10 100) (11 110) (12 120) (13 130) (14 140) (15 150) (t -7)))"
+      "(def- sel-diamond ((c bool) (a i64) (b i64)) -> i64"
+      "  (let ((x (if c (fx+ a 5) b))"
+      "        (y (if (not c) (fx- b 3) a)))"
+      "    (fx+ x (fx* y 2))))"
+      "(def- nan-checks ((x f64) (y f64)) -> i64"
+      "  (let ((e1 (if (f64= x y) 1 0))"
+      "        (e2 (if (not (f64= x y)) 2 0))"
+      "        (e3 (if (f64< x y) 4 0))"
+      "        (e4 (if (not (f64< x y)) 8 0))"
+      "        (e5 (if (not (f64> x y)) 16 0)))"
+      "    (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 e5))))))"
+      "(def- narrow-u ((u u8-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc (narrow-u u (fx+ i 1) n (fx+ acc (u8-vec-ref u i)))))"
+      "(def- fill-prog ((v !i64-vec) (i i64) (n i64)) -> !i64-vec"
+      "  (if (fx>= i n) v (fill-prog (i64-vec-set v i (fx- (fxand (fx+ (fx* i 5) 1) 15) 3)) (fx+ i 1) n)))")
+    "\n"))
+
+;; Part B of WASI/native parity fixture: ssp-only recursion, MV closure preservation, multi-call GC64K root survival
+;; across consecutive safepoints (dead-reload rskip stress), and bulk-memory fill64/strbuf/GC copy.
+(def- fixture-part-b () -> str
+  (string-join
+    (list
+      "(def- fib-ssp ((n i64)) -> i64 (if (fx<= n 1) n (fx+ (fib-ssp (fx- n 1)) (fib-ssp (fx- n 2)))))"
+      "(def- mv-pair ((x i64)) -> (values i64 i64) (values (fx+ x 10) (fx* x 3)))"
+      "(def- mv-tail ((x i64)) -> (values i64 i64) (mv-pair (fx+ x 1)))"
+      "(def- call-clo-mv ((f any) (x i64)) -> i64"
+      "  (bind (a b) (funcall f x) (fx+ (fx* a 100) b)))"
+      "(def- one-val ((x i64)) -> i64 (fx+ x 7))"
+      "(def- one-val-dir ((x i64)) -> i64 (fx+ x 13))"
+      "(def- mv-or-one ((flag bool) (x i64)) (if flag (mv-pair x) (one-val-dir x)))"
+      "(def- call-clo-one ((f any) (x i64)) -> i64"
+      "  (bind (a b) (funcall f x) (if (null b) a -999)))"
+      "(def- call-dir-one ((x i64)) -> i64"
+      "  (bind (a b) (one-val-dir x) (if (null b) a -888)))"
+      "(def- call-mv-or-one ((flag bool) (x i64)) -> i64"
+      "  (bind (a b) (mv-or-one flag x) (if (null b) a (fx+ (fx* a 10) b))))"
+      "(struct box4 (a i64) (b any) (c i64) (d any))"
+      "(def- churn-list ((n i64) (acc any)) -> any"
+      "  (if (fx<= n 0) acc (churn-list (fx- n 1) (cons (make-box4 n acc (fx* n 2) nil) acc))))"
+      "(def- rskip-stress ((seed i64)) -> i64"
+      "  (let* ((r1 (cons seed (cons (fx+ seed 1) nil)))"
+      "         (r2 (make-box4 seed r1 (fx+ seed 2) (cons (fx+ seed 3) nil)))"
+      "         (r3 (cat \"k_\" (str seed)))"
+      "         (_c1 (churn-list 180 nil))"
+      "         (_c2 (churn-list 180 nil))"
+      "         (_c3 (churn-list 180 nil))"
+      "         (_c4 (churn-list 180 nil)))"
+      "    (fx+ (fx+ (car r1) (cadr r1))"
+      "         (fx+ (box4-a r2) (fx+ (box4-c r2) (fx+ (car (box4-d r2)) (len r3)))))))"
+      "(def- fill-strbuf-check () -> i64"
+      "  (let* ((v0 (i64-vec-make 65 0))"
+      "         (vm (i64-vec-make 65 -1))"
+      "         (vk (i64-vec-make 67 1234567890123))"
+      "         (u (u8-vec-make 16 250))"
+      "         ((sb !strbuf) (strbuf-new 16))"
+      "         ((sb !strbuf) (sb-grow 0 80 sb))"
+      "         (st (strbuf-to-str sb)))"
+      "    (fx+ (fx+ (i64-vec-ref v0 64) (i64-vec-ref vm 64))"
+      "         (fx+ (fxand (i64-vec-ref vk 66) 65535)"
+      "              (fx+ (narrow-u u 0 16 0) (len st))))))"
+      "(def- sb-grow ((i i64) (n i64) (sb !strbuf)) -> !strbuf"
+      "  (if (fx>= i n) sb"
+      "    (let* (((sb !strbuf) (strbuf-push-str! sb \"0123456789abcdef0123456789abcdef0123456789\"))"
+      "           ((sb !strbuf) (strbuf-push-i64! sb i)))"
+      "      (sb-grow (fx+ i 1) n sb))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((p (fill-prog (i64-vec-make 64 0) 0 64))"
+      "         (nan (f64/ 0.0 0.0))"
+      "         (s1 (sw-dense p 0 64 11 29))"
+      "         (s2 (fx+ (sw-val 13) (fx+ (sw-val 15) (fx+ (sw-val nil) (sw-val \"hi\")))))"
+      "         (s3 (fx+ (sel-diamond t 10 20) (sel-diamond nil 10 20)))"
+      "         (s4 (fx+ (fx* (nan-checks nan 1.0) 100) (nan-checks 2.0 2.0)))"
+      "         (s5 (fib-ssp 16))"
+      "         (s6 (fx+ (call-clo-mv mv-tail 5) (fx+ (call-clo-one one-val 9) (fx+ (call-dir-one 4)"
+      "                  (fx+ (call-mv-or-one t 5) (call-mv-or-one nil 5))))))"
+      "         (s7 (rskip-stress 42))"
+      "         (s8 (fill-strbuf-check)))"
+      "    (print (cat \"WOPT:\" (str s1) \":\" (str s2) \":\" (str s3) \":\" (str s4)"
+      "                \":\" (str s5) \":\" (str s6) \":\" (str s7) \":\" (str s8)))"
+      "    0))")
+    "\n"))
+
+;; Library fixture for wasm32-web --lib (tests export-c, top-4KiB fill64 loop, and 1/9/16-param stack-overflow recovery).
+(def- web-lib-src () -> str
+  (string-join
+    (list
+      "(def- rec-ssp ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (rec-ssp (fx- n 1)))))"
+      "(def- rec9-go ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64"
+      "  (if (fx<= n 0) (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h)))))))"
+      "    (fx+ 1 (rec9-go (fx- n 1) b c d e f g h (fx+ a 1)))))"
+      "(def- rec9 ((n i64)) -> i64 (rec9-go n 1 2 3 4 5 6 7 8))"
+      "(def- rec16 ((n i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (p7 i64)"
+      "             (p8 i64) (p9 i64) (p10 i64) (p11 i64) (p12 i64) (p13 i64) (p14 i64) (p15 i64)) -> i64"
+      "  (if (fx<= n 0)"
+      "    (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8"
+      "      (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 p15))))))))))))))"
+      "    (fx+ 1 (rec16 (fx- n 1) p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 (fx+ p1 1)))))"
+      "(def- sw-k ((x i64)) -> i64 (case x (0 11) (1 22) (2 33) (3 44) (4 55) (5 66) (t 99)))"
+      "(def- run-fill ((n i64)) -> i64"
+      "  (let ((v0 (i64-vec-make n 0)) (vm (i64-vec-make n -1)) (vk (i64-vec-make n 777)))"
+      "    (fx+ (i64-vec-ref v0 (fx- n 1)) (fx+ (i64-vec-ref vm (fx- n 1)) (i64-vec-ref vk (fx- n 1))))))"
+      "(def- fill-top4k-go ((i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let ((v (f64-vec-make 40 1.5)))"
+      "      (fill-top4k-go (fx+ i 1) n (fx+ acc (if (f64= (f64-vec-ref v 39) 1.5) 1 0))))))"
+      "(def- fill-top4k ((n i64)) -> i64 (fill-top4k-go 0 n 0))"
+      "(export-c \"rec_ssp\" rec-ssp ((n i64)) -> i64 :on-error -77)"
+      "(export-c \"rec9\" rec9 ((n i64)) -> i64 :on-error -99)"
+      "(export-c \"rec16\" rec16 ((n i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (p7 i64)"
+      "                          (p8 i64) (p9 i64) (p10 i64) (p11 i64) (p12 i64) (p13 i64) (p14 i64) (p15 i64)) -> i64 :on-error -77)"
+      "(export-c \"sw_k\" sw-k ((x i64)) -> i64 :on-error -1)"
+      "(export-c \"run_fill\" run-fill ((n i64)) -> i64 :on-error -1)"
+      "(export-c \"fill_top4k\" fill-top4k ((n i64)) -> i64 :on-error -1)")
+    "\n"))
+
+;; JS runner for WASI execution, web-lib execution, and Wasm bytecode audit (br_table, select, load8_u, zero-SIMD).
+(def- js-harness () -> str
+  (string-join
+    (list
+      "const fs = require('fs');"
+      "const mode = process.argv[2], path = process.argv[3];"
+      "const b = fs.readFileSync(path);"
+      "if (mode === 'wasi') {"
+      "  let mem, out = '', rc = 0;"
+      "  const wasi = {"
+      "    fd_write(fd, iovs, len, nw) {"
+      "      const dv = new DataView(mem.buffer); let t = 0;"
+      "      for (let i = 0; i < len; i++) {"
+      "        const p = dv.getUint32(iovs + i*8, true), l = dv.getUint32(iovs + i*8 + 4, true);"
+      "        if (fd === 1) out += Buffer.from(mem.buffer, p, l).toString('utf8'); else process.stderr.write(Buffer.from(mem.buffer, p, l)); t += l;"
+      "      }"
+      "      dv.setUint32(nw, t, true); return 0;"
+      "    },"
+      "    fd_read() { return 0; },"
+      "    clock_time_get(a, b, o) { new DataView(mem.buffer).setBigUint64(o, 0n, true); return 0; },"
+      "    proc_exit(c) { rc = c; throw { wasiExit: true }; }"
+      "  };"
+      "  const inst = new WebAssembly.Instance(new WebAssembly.Module(b), { wasi_snapshot_preview1: wasi });"
+      "  mem = inst.exports.memory;"
+      "  try { inst.exports._start(); } catch (e) { if (!e || !e.wasiExit) throw e; }"
+      "  if (rc !== 0) process.exit(rc);"
+      "  process.stdout.write(out);"
+      "} else if (mode === 'weblib') {"
+      "  const mod = new WebAssembly.Module(b);"
+      "  const mk = () => { const e = new WebAssembly.Instance(mod).exports; if (e.alien_lib_init() !== 0) process.exit(2); return e; };"
+      "  const lastErr = e => { const p = e.alien_last_error(); if (!p) return ''; const u = new Uint8Array(e.memory.buffer); let k = p; while (u[k]) k++; return Buffer.from(u.subarray(p, k)).toString('utf8'); };"
+      "  const probeOvf = (e, fn) => { try { const r = String(fn(e)); return r + (lastErr(e).includes('Stack overflow') ? '/ovf' : '/noerr'); } catch (err) { if (err instanceof RangeError) return 'RANGE_ERROR'; return 'trap' + (lastErr(e).includes('Stack overflow') ? '/ovf' : '/noerr'); } };"
+      "  const e = mk();"
+      "  const a = e.sw_k(3n), c = e.sw_k(99n), f = e.run_fill(35n), top4k = e.fill_top4k(200000n);"
+      "  const ov = probeOvf(e, x => x.rec_ssp(200000n));"
+      "  const ov9 = probeOvf(ov.startsWith('trap') ? mk() : e, x => x.rec9(200000n));"
+      "  const ov16 = probeOvf(ov.startsWith('trap') ? mk() : e, x => x.rec16(200000n,1n,2n,3n,4n,5n,6n,7n,8n,9n,10n,11n,12n,13n,14n,15n));"
+      "  const ok = ov.startsWith('trap') ? mk().sw_k(5n) : e.sw_k(5n);"
+      "  console.log('WEB:' + a + ':' + c + ':' + f + ':' + top4k + ':' + ov + ':' + ov9 + ':' + ov16 + ':' + ok);"
+      "} else if (mode === 'audit') {"
+      "  let p = 8, brTable = 0, sel = 0, ld8u = 0, simd = 0, mfill = 0, mcopy = 0, selfMove = 0;"
+      "  const uleb = () => { let v=0,s=0; while(true){const x=b[p++]; v|=(x&127)<<s; if(!(x&128)) return v>>>0; s+=7;} };"
+      "  const sleb = () => { while(b[p++] & 128) {} };"
+      "  while (p < b.length) {"
+      "    const id = b[p++], sz = uleb(), end = p + sz;"
+      "    if (id === 10) {"
+      "      const cnt = uleb();"
+      "      for (let i = 0; i < cnt; i++) {"
+      "        const fsz = uleb(), fend = p + fsz, nr = uleb();"
+      "        for (let r = 0; r < nr; r++) { uleb(); p++; }"
+      "        let prevOp = -1, prevArg = -1;"
+      "        while (p < fend) {"
+      "          const op = b[p++]; let arg = -1;"
+      "          if (op===0x0e) { brTable++; const n=uleb(); for(let k=0;k<=n;k++) uleb(); }"
+      "          else if (op===0x1b) sel++;"
+      "          else if (op===0x31) { ld8u++; uleb(); uleb(); }"
+      "          else if (op===0x02||op===0x03||op===0x04||op===0x06) p++;"
+      "          else if (op===0x07||op===0x08||op===0x09||op===0x0c||op===0x0d||op===0x10||op===0x12||op===0x18||op===0xd2||(op>=0x20&&op<=0x24)) arg=uleb();"
+      "          else if (op===0x11||op===0x13||(op>=0x28&&op<=0x3e)) { uleb(); uleb(); }"
+      "          else if (op===0x3f||op===0x40||op===0xd0) p++;"
+      "          else if (op===0x41||op===0x42) sleb();"
+      "          else if (op===0x43) p+=4; else if (op===0x44) p+=8;"
+      "          else if (op===0xfc) { const sub=uleb(); if(sub===10){mcopy++;p+=2;} else if(sub===11){mfill++;p++;} else if(sub===8){uleb();p++;} else if(sub===9) uleb(); }"
+      "          else if (op===0xfd) { simd++; const sub=uleb(); if(sub<=11||sub===92||sub===93){uleb();uleb();} else if(sub===12||sub===13) p+=16; else if(sub>=21&&sub<=34) p++; else if(sub>=84&&sub<=91){uleb();uleb();p++;} }"
+      "          else if (op===0x1c) { p+=uleb(); }"
+      "          if (prevOp===0x20 && op===0x21 && prevArg===arg) selfMove++;"
+      "          prevOp = op; prevArg = arg;"
+      "        }"
+      "      }"
+      "    }"
+      "    p = end;"
+      "  }"
+      "  console.log(JSON.stringify({ brTable, sel, ld8u, simd, mfill, mcopy, selfMove }));"
+      "}")
+    "\n"))
+
+;; Run one WASI variant in both available runtimes (Node and Bun), comparing stdout byte-for-byte against native.
+(def- run-wasi-variant ((alien str) (src str) (js str) (tdir str) (label str) (flags (list str)) (expect str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec !try)
+  (let* ((out-w (sh/path-join tdir (cat label ".wasm")))
+         (argv (append (list alien "--target" "wasm32-wasip1" "--verify-ir") (append flags (list "--file" src "--out-obj" out-w))))
+         (rc (sh/exec-cmd argv ""))
+         (f0 (report (and (fx= (vec-ref rc 0) 0) (sh/file-p out-w)) (cat "compile " label) (vec-ref rc 2))))
+    (if (not (fx= f0 0))
+      f0
+      (let* ((f1 (if (null node)
+                   (progn (print (cat "[SKIP] node " label ": node not found")) 0)
+                   (let ((r (sh/exec-cmd (list node js "wasi" out-w) "")))
+                     (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) expect))
+                             (cat "node parity " label) (cat "rc=" (str (vec-ref r 0)) " out=" (vec-ref r 1) " err=" (vec-ref r 2))))))
+             (f2 (if (null bun)
+                   (progn (print (cat "[SKIP] bun " label ": bun not found")) 0)
+                   (let ((r (sh/exec-cmd (list bun js "wasi" out-w) "")))
+                     (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) expect))
+                             (cat "bun parity " label) (cat "rc=" (str (vec-ref r 0)) " out=" (vec-ref r 1) " err=" (vec-ref r 2)))))))
+        (fx+ f1 f2)))))
+
+;; Run web-lib checks (default, compact, embedded) across Node and Bun.
+(def- run-weblib-suite ((alien str) (wsrc str) (js str) (tdir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec !try)
+  (let* ((w1 (sh/path-join tdir "weblib_def.wasm"))
+         (w2 (sh/path-join tdir "weblib_cmp.wasm"))
+         (w3 (sh/path-join tdir "weblib_emb.wasm"))
+         (r1 (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--verify-ir" "--file" wsrc "--out-obj" w1) ""))
+         (r2 (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-strip" "--wasm-compact" "--verify-ir" "--file" wsrc "--out-obj" w2) ""))
+         (r3 (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" wsrc "--out-obj" w3) ""))
+         (f0 (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0) (fx= (vec-ref r3 0) 0))
+                     "compile wasm32-web --lib (default, compact, embedded)"
+                     (cat (vec-ref r1 2) (vec-ref r2 2) (vec-ref r3 2))))
+         (exp "WEB:44:99:776:200000:-77/ovf:-99/ovf:-77/ovf:66")
+         (exp-emb "WEB:44:99:776:200000:trap/ovf:trap/ovf:trap/ovf:66")
+         (f1 (if (null node) 0
+               (let ((o1 (sh/exec-cmd (list node js "weblib" w1) ""))
+                     (o2 (sh/exec-cmd (list node js "weblib" w2) ""))
+                     (o3 (sh/exec-cmd (list node js "weblib" w3) "")))
+                 (report (and (fx= (vec-ref o1 0) 0) (equal (s/trim (vec-ref o1 1)) exp)
+                              (fx= (vec-ref o2 0) 0) (equal (s/trim (vec-ref o2 1)) exp)
+                              (fx= (vec-ref o3 0) 0) (equal (s/trim (vec-ref o3 1)) exp-emb))
+                         "node wasm32-web --lib parity + ssp-only stack overflow recovery"
+                         (cat (vec-ref o1 1) "|" (vec-ref o2 1) "|" (vec-ref o3 1))))))
+         (f2 (if (null bun) 0
+               (let ((o1 (sh/exec-cmd (list bun js "weblib" w1) ""))
+                     (o2 (sh/exec-cmd (list bun js "weblib" w2) ""))
+                     (o3 (sh/exec-cmd (list bun js "weblib" w3) "")))
+                 (report (and (fx= (vec-ref o1 0) 0) (equal (s/trim (vec-ref o1 1)) exp)
+                              (fx= (vec-ref o2 0) 0) (equal (s/trim (vec-ref o2 1)) exp)
+                              (fx= (vec-ref o3 0) 0) (equal (s/trim (vec-ref o3 1)) exp-emb))
+                         "bun wasm32-web --lib parity + ssp-only stack overflow recovery"
+                         (cat (vec-ref o1 1) "|" (vec-ref o2 1) "|" (vec-ref o3 1)))))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Audit emitted Wasm32 bytecode for br_table, select, load8_u, bulk memory, zero self-moves, and zero SIMD in embedded.
+(def- run-bytecode-audit ((js str) (tdir str) (node (? str))) -> i64 (!io !fs-ro !exec !try)
+  (if (null node)
+    (progn (print "[SKIP] bytecode audit: node not found") 0)
+    (let* ((a-def (sh/exec-cmd (list node js "audit" (sh/path-join tdir "wasi_O2.wasm")) ""))
+           (a-emb (sh/exec-cmd (list node js "audit" (sh/path-join tdir "wasi_emb.wasm")) ""))
+           (jdef (s/trim (vec-ref a-def 1)))
+           (jemb (s/trim (vec-ref a-emb 1)))
+           (f1 (report (and (fx= (vec-ref a-def 0) 0)
+                            (not (s/contains jdef "\"brTable\":0"))
+                            (not (s/contains jdef "\"sel\":0"))
+                            (not (s/contains jdef "\"ld8u\":0"))
+                            (not (s/contains jdef "\"mfill\":0"))
+                            (not (s/contains jdef "\"mcopy\":0"))
+                            (s/contains jdef "\"selfMove\":0"))
+                       (cat "bytecode audit default: " jdef) jdef))
+           (f2 (report (and (fx= (vec-ref a-emb 0) 0)
+                            (s/contains jemb "\"simd\":0")
+                            (not (s/contains jemb "\"brTable\":0"))
+                            (not (s/contains jemb "\"mfill\":0"))
+                            (s/contains jemb "\"selfMove\":0"))
+                       (cat "bytecode audit embedded (0 SIMD): " jemb) jemb)))
+      (fx+ f1 f2))))
+
+;; Entry point: compile native x86-64 baseline and all Wasm32 flag variants, verify parity and bytecode properties.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien "build/alien")
+         (node (find-runtime "node"))
+         (bun (find-runtime "bun"))
+         (tdir (sh/mktemp-dir "alien-wasm-cg-opt"))
+         (src (sh/path-join tdir "parity.aln"))
+         (wsrc (sh/path-join tdir "weblib.aln"))
+         (js (sh/path-join tdir "host.js"))
+         (nbin (sh/path-join tdir "native_bin"))
+         (_w1 (write-file src (cat (fixture-part-a) "\n" (fixture-part-b) "\n")))
+         (_w2 (write-file wsrc (cat (web-lib-src) "\n")))
+         (_w3 (write-file js (cat (js-harness) "\n")))
+         (nc (sh/exec-cmd (list alien "-O2" "--file" src "--bin" nbin) ""))
+         (nr (if (fx= (vec-ref nc 0) 0) (sh/exec-cmd (list nbin) "") (vec 1 "" (vec-ref nc 2))))
+         (expect (s/trim (vec-ref nr 1)))
+         (f0 (report (and (fx= (vec-ref nr 0) 0) (s/starts-with expect "WOPT:"))
+                     (cat "native x86-64 baseline: " expect) (vec-ref nr 2)))
+         (f1 (run-wasi-variant alien src js tdir "wasi_O1" (list "-O1") expect node bun))
+         (f2 (run-wasi-variant alien src js tdir "wasi_O2" (list "-O2") expect node bun))
+         (f3 (run-wasi-variant alien src js tdir "wasi_cmp" (list "-O2" "--wasm-strip" "--wasm-compact") expect node bun))
+         (f4 (run-wasi-variant alien src js tdir "wasi_ntc" (list "-O2" "--wasm-no-tail-call") expect node bun))
+         (f5 (run-wasi-variant alien src js tdir "wasi_noeh" (list "-O2" "--wasm-no-eh") expect node bun))
+         (f6 (run-wasi-variant alien src js tdir "wasi_emb" (list "-O2" "--wasm-embedded") expect node bun))
+         (f7 (run-wasi-variant alien src js tdir "wasi_gc64k" (list "-O2" "--gc-size" "65536") expect node bun))
+         (f8 (run-weblib-suite alien wsrc js tdir node bun))
+         (f9 (run-bytecode-audit js tdir node))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 f9))))))))))
+         (_rm (sh/rm-rf tdir)))
+    (print (cat "=== wasm32_codegen_opt_test: " (if (fx= fails 0) "ALL PASS" (cat "FAIL=" (str fails))) " ==="))
+    (if (fx= fails 0) 0 1)))

@@ -321,7 +321,9 @@
   ;; Paint a linear or radial gradient clipped to `[rx0,rx1) x [ry0,ry1)` with effective opacity `eff-op` (LUT + Q16 DDA).
   (def v18-paint-gradient-box-clip! ((buf !u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
                                      (g GradV18) (eff-op i64) (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
-    (if (or (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx<= bh 0))
+    (if (or (fx<= rw 0) (fx> rw 1048576) (fx<= rh 0) (fx> rh 1048576)
+            (fx< x0 -1048576) (fx> x0 1048576) (fx< y0 -1048576) (fx> y0 1048576)
+            (fx<= bw 0) (fx> bw 4096) (fx<= bh 0) (fx> bh 4096))
       buf
       (let* ((ax0 (clampi rx0 0 bw)) (ay0 (clampi ry0 0 bh))
              (ax1 (clampi rx1 ax0 bw)) (ay1 (clampi ry1 ay0 bh))

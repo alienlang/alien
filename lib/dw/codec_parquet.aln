@@ -459,9 +459,10 @@
              ((pqv/Dict ix (pqv/Bytes gs))
               (if (and (fx= (len gs) 1) (fx> (pqb/seg-count (at gs 0)) 0))
                 (let* ((seg (at gs 0))
-                       (dict (extract-seg-dict seg 0 (pqb/seg-count seg) (pvec-empty)))
-                       (codes (copy-dict-codes ix off 0 n (i32-vec-make n 0))))
-                  (res/Ok (c/ChunkStrDict codes dict bm)))
+                       (dict (extract-seg-dict seg 0 (pqb/seg-count seg) (pvec-empty))))
+                  (if (c/dw-dict-unique-p dict)
+                    (res/Ok (c/ChunkStrDict (copy-dict-codes ix off 0 n (i32-vec-make n 0)) dict bm))
+                    (res/Ok (pq-built-strdict col off n bm))))
                 (res/Ok (pq-built-strdict col off n bm))))
              (_ (res/Ok (pq-built-strdict col off n bm)))))
           (s/DwStrView

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 65 fns, 0 structs | 27 effectful]
+// [Alien pure view (js) | 75 fns, 0 structs | 29 effectful]
 // effects: sys-exec=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -152,6 +152,7 @@ function xacMcHashedOptKeys() {
     "check-contracts",
     "lib",
     "lib-prefix",
+    "freestanding",
     "minos",
     "sdk-version",
     "android-api",
@@ -385,38 +386,211 @@ function xacMcArtWrite(dir, path, key, payload) {
   }
 }
 
-/** Atomically publish a Layer-3 cache hit via a private staging dir + `sys-rename` (never following output symlinks). */
+/**
+ * Atomically publish a Layer-3 cache hit via zero-fork CSPRNG sibling staging + `sys-rename` when the parent directory
+ * is safe (falling back to a private staging dir), never following output symlinks.
+ */
 // local
 /** @param {XacOpts} opts @param {string} artHit @param {unknown} bpair @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacMcPublishHit(opts, artHit, bpair, t0) {
   const isObj = al_bool((!((opts.get("out-obj") ?? null) === null)));
   const outP = (al_truthy(isObj) ? (opts.get("out-obj") ?? null) : (opts.get("bin") ?? null));
   const mode = (al_truthy(isObj) ? 420n : 493n);
-  return xacLetOkWith(
-    e(
+  const pdir = xacDirname(outP);
+  const uuid = (al_truthy(xacStagingDirSafeForFileP(pdir)) ? xacReadProcUuid() : null);
+  const fastTmp = (al_truthy(uuid) ? xacPathJoin(pdir, (".alien-out." + uuid)) : null);
+  if ((stringp(fastTmp) && (xacTryLstat(fastTmp) === null))) {
+    const wr = xaTry(
       (() => {
-        xacCleanupBundle(bpair);
-        return xacErrOpts(opts, "compile", e, 1n, t0);
-      })()
-    ),
-    tmpDir(xacBuildStagingDir(outP))(),
-    (() => {
-      const staged = xacPathJoin(tmpDir, "out.bin");
-      const wr = xaTry(
+        return (al_truthy(bytesWriteFile(artHit, fastTmp, mode)) ? sysRename(fastTmp, outP) : null);
+      })
+    );
+    const ok = (al_eq(al_at(wr, 0n), sym("ok")) ? al_at(wr, 1n) : null);
+    const _ul = (
+      al_truthy(ok)
+        ? null
+        : xaTry(
+          (() => {
+            return sysUnlink(fastTmp);
+          })
+        )
+    );
+    const _cb = xacCleanupBundle(bpair);
+    if (al_truthy(ok)) {
+      xacEmitBuildOkSized(opts, outP, "mod-cache", "", t0, al_len(artHit));
+      return 0n;
+    } else {
+      return xacErrOpts(opts, "compile", ("could not publish output: " + outP), 1n, t0);
+    }
+  } else {
+    return xacLetOkWith(
+      e(
         (() => {
-          return (al_truthy(bytesWriteFile(artHit, staged, mode)) ? sysRename(staged, outP) : null);
-        })
-      );
-      const _rm = xacRmTempDir(tmpDir);
-      const _cb = xacCleanupBundle(bpair);
-      if ((al_eq(al_at(wr, 0n), sym("ok")) && al_truthy(al_at(wr, 1n)))) {
-        xacEmitBuildOkSized(opts, outP, "mod-cache", "", t0, al_len(artHit));
-        return 0n;
-      } else {
-        return xacErrOpts(opts, "compile", ("could not publish output: " + outP), 1n, t0);
-      }
-    })()
+          xacCleanupBundle(bpair);
+          return xacErrOpts(opts, "compile", e, 1n, t0);
+        })()
+      ),
+      tmpDir(xacBuildStagingDir(outP))(),
+      (() => {
+        const staged = xacPathJoin(tmpDir, "out.bin");
+        const wr = xaTry(
+          (() => {
+            return (al_truthy(bytesWriteFile(artHit, staged, mode)) ? sysRename(staged, outP) : null);
+          })
+        );
+        const _rm = xacRmTempDir(tmpDir);
+        const _cb = xacCleanupBundle(bpair);
+        if ((al_eq(al_at(wr, 0n), sym("ok")) && al_truthy(al_at(wr, 1n)))) {
+          xacEmitBuildOkSized(opts, outP, "mod-cache", "", t0, al_len(artHit));
+          return 0n;
+        } else {
+          return xacErrOpts(opts, "compile", ("could not publish output: " + outP), 1n, t0);
+        }
+      })()
+    );
+  }
+}
+
+/** Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact. */
+// local
+/** @param {XacOpts} effOpts @param {string} compiler @param {string} selfDir @param {bigint} t0 @param {unknown} mcDir @param {unknown} compFp @param {unknown} artKey @param {unknown} artPath @param {string} effWorkPath @param {unknown} bpair @param {unknown} directStage @caps (!io !fs !net !exec !try) @returns {bigint} */
+function xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, artKey, artPath, effWorkPath, bpair, directStage) {
+  const optsMc = (
+    (stringp(mcDir) && stringp(compFp))
+      ? mapPut(mapPut(effOpts, "_mc-dir", mcDir), "_mc-comp-fp", compFp)
+      : effOpts
   );
+  const optsW = mapPut(mapPut(optsMc, "orig-file", xacOrigLabel(effOpts, "file")), "file", effWorkPath);
+  const rc = (
+    al_truthy((optsW.get("opt") ?? null))
+      ? xacLetTagged(
+        e(
+          (() => {
+            xacCleanupSourceStage(directStage);
+            xacCleanupBundle(bpair);
+            return xacErrOpts(optsW, "opt", e, 1n, t0);
+          })()
+        ),
+        sym("expanded"),
+        macPath,
+        mpair,
+        xacMacroSourceInput(optsW, cons(null, compiler), effWorkPath, bpair, true),
+        xacLetOkWith(
+          e(
+            (() => {
+              xacCleanupMac(mpair);
+              xacCleanupSourceStage(directStage);
+              xacCleanupBundle(bpair);
+              return xacErrOpts(optsW, "opt", e, 1n, t0);
+            })()
+          ),
+          (optPair(xacRunEgraphOpt(optsW, selfDir, macPath)))(),
+          (() => {
+            const r2 = xacDoCompileWith(mapPut(optsW, "file", tail(optPair)), compiler, selfDir, t0);
+            xacCleanupOptPair(optPair);
+            xacCleanupMac(mpair);
+            xacCleanupSourceStage(directStage);
+            xacCleanupBundle(bpair);
+            return r2;
+          })()
+        )
+      )
+      : (() => {
+        const mac = xacMacroCompileInput(optsW, cons(null, compiler), effWorkPath, bpair);
+        const mpair = (al_eq(head(mac), sym("expanded")) ? tail(mac) : null);
+        const runOpts = (al_truthy(mpair) ? mapPut(optsW, "file", tail(mpair)) : optsW);
+        const r2 = xacDoCompileWith(runOpts, compiler, selfDir, t0);
+        xacCleanupMac(mpair);
+        xacCleanupSourceStage(directStage);
+        xacCleanupBundle(bpair);
+        return r2;
+      })()
+  );
+  if (((rc === 0n) && stringp(artPath) && stringp(artKey) && stringp(mcDir))) {
+    const outP = al_or((effOpts.get("out-obj") ?? null), () => (effOpts.get("bin") ?? null));
+    const rd = xaTry(
+      (() => {
+        return readFile(outP);
+      })
+    );
+    if ((al_eq(al_at(rd, 0n), sym("ok")) && stringp(al_at(rd, 1n)))) {
+      xacMcArtWrite(mcDir, artPath, artKey, al_at(rd, 1n));
+    }
+  }
+  return rc;
+}
+
+/** Compile a single --file input via import bundling + optional `--mod-cache` (single batched stat, zero-disk-write Layer-3 hit). */
+// local
+/** @param {XacOpts} effOpts @param {string} fileP @param {string} compiler @param {string} selfDir @param {bigint} t0 @param {boolean} libOk @caps (!io !fs !net !exec !try) @returns {bigint} */
+function xacDoCompileBundled(effOpts, fileP, compiler, selfDir, t0, libOk) {
+  const mcRes = xacMcResolveDirChecked(effOpts);
+  if (al_eq(head(mcRes), sym("err"))) {
+    return xacErrOpts(effOpts, "compile", tail(mcRes), 1n, t0);
+  } else {
+    const mcDir = (al_eq(head(mcRes), sym("ok")) ? tail(mcRes) : null);
+    const fps = (stringp(mcDir) ? xacMcDualFps(mcDir, compiler) : null);
+    const compRec = (al_truthy(fps) ? al_at(fps, 0n) : null);
+    const compFp = (al_truthy(compRec) ? al_at(compRec, 2n) : null);
+    const selfFp = (al_truthy(fps) ? al_at(fps, 1n) : null);
+    const preMc = (
+      (stringp(mcDir) && stringp(selfFp))
+        ? cons(sym("ok"), cons(mcDir, selfFp))
+        : cons(sym("off"), null)
+    );
+    const artElig = (stringp(selfFp) ? (stringp(compFp) ? xacMcArtEligibleP(effOpts) : null) : null);
+    const bres = xacPrepareBundleSrcEx(
+      effOpts,
+      fileP,
+      libOk,
+      selfDir,
+      cons(null, compiler),
+      preMc,
+      compRec,
+      al_bool((!al_truthy(artElig)))
+    );
+    if (al_eq(head(bres), sym("err"))) {
+      return xacErrOpts(effOpts, "compile", tail(bres), 1n, t0);
+    } else if ((al_eq(head(bres), sym("raw")) || al_eq(head(bres), sym("direct-src")))) {
+      const isDir = al_eq(head(bres), sym("direct-src"));
+      const rawSrc = (al_truthy(isDir) ? tail(tail(bres)) : al_at(tail(bres), 2n));
+      const artKey = xacMcArtKey(effOpts, mcDir, selfFp, compFp, selfDir, rawSrc);
+      const artPath = (stringp(artKey) ? xacPathJoin(mcDir, ("art_" + artKey + ".mc3")) : null);
+      const artHit = (stringp(artPath) ? xacMcArtRead(artPath, artKey) : null);
+      if (stringp(artHit)) {
+        return xacMcPublishHit(effOpts, artHit, null, t0);
+      } else {
+        const mv = (
+          al_truthy(isDir)
+            ? null
+            : (() => {
+              const rv = tail(bres);
+              return xacFinishBundleMacros(effOpts, selfDir, cons(null, compiler), compRec, al_at(rv, 0n), al_at(rv, 1n));
+            })()
+        );
+        const workSrc = (al_truthy(isDir) ? rawSrc : al_at(mv, 3n));
+        const stRes = (((!al_truthy(isDir)) || stringp(artKey)) ? xacStageSource(workSrc) : cons(true, null));
+        if ((!al_truthy(head(stRes)))) {
+          return xacErrOpts(effOpts, "compile", tail(stRes), 1n, t0);
+        } else {
+          const stPair = tail(stRes);
+          const bpair = (
+            al_truthy(isDir)
+              ? null
+              : cons([stPair, al_at(mv, 0n), al_at(mv, 1n), al_at(mv, 2n)], tail(stPair))
+          );
+          const directStage = (al_truthy(isDir) ? stPair : null);
+          const effWorkPath = (al_truthy(stPair) ? tail(stPair) : head(tail(bres)));
+          return xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, artKey, artPath, effWorkPath, bpair, directStage);
+        }
+      }
+    } else {
+      const isB = al_eq(head(bres), sym("bundled"));
+      const bpair = (al_truthy(isB) ? tail(bres) : null);
+      const workPath = (al_truthy(isB) ? tail(bpair) : tail(bres));
+      return xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, null, null, workPath, bpair, null);
+    }
+  }
 }
 
 /** Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes. */
@@ -508,101 +682,7 @@ function xacDoCompileFileEx(opts, fileP, compiler, selfDir, t0, libOk) {
       }
     }
   } else {
-    const mcRes = xacMcResolveDirChecked(effOpts);
-    if (al_eq(head(mcRes), sym("err"))) {
-      return xacErrOpts(effOpts, "compile", tail(mcRes), 1n, t0);
-    } else {
-      return xacLetTagged(
-        e(xacErrOpts(effOpts, "compile", e, 1n, t0)),
-        sym("bundled"),
-        workPath,
-        bpair,
-        xacPrepareBundledFileEx(effOpts, fileP, libOk, selfDir, cons(null, compiler)),
-        (() => {
-          const mcDir = (al_eq(head(mcRes), sym("ok")) ? tail(mcRes) : null);
-          const compFp = (stringp(mcDir) ? xacMcCompFp(mcDir, compiler) : null);
-          const selfFp = (stringp(compFp) ? xacMcSelfFp(mcDir) : null);
-          const workSrc = ((stringp(selfFp) && al_truthy(xacMcArtEligibleP(effOpts))) ? readFile(workPath) : null);
-          const artKey = (stringp(workSrc) ? xacMcArtKey(effOpts, mcDir, selfFp, compFp, selfDir, workSrc) : null);
-          const artPath = (stringp(artKey) ? xacPathJoin(mcDir, ("art_" + artKey + ".mc3")) : null);
-          const artHit = (stringp(artPath) ? xacMcArtRead(artPath, artKey) : null);
-          if (stringp(artHit)) {
-            return xacMcPublishHit(effOpts, artHit, bpair, t0);
-          } else {
-            const stRes = (((bpair === null) && stringp(artKey)) ? xacStageSource(workSrc) : cons(true, null));
-            if ((!al_truthy(head(stRes)))) {
-              return xacErrOpts(effOpts, "compile", tail(stRes), 1n, t0);
-            } else {
-              const directStage = tail(stRes);
-              const effWorkPath = (al_truthy(directStage) ? tail(directStage) : workPath);
-              const optsMc = (
-                (stringp(mcDir) && stringp(compFp))
-                  ? mapPut(mapPut(effOpts, "_mc-dir", mcDir), "_mc-comp-fp", compFp)
-                  : effOpts
-              );
-              const optsW = mapPut(mapPut(optsMc, "orig-file", xacOrigLabel(effOpts, "file")), "file", effWorkPath);
-              const rc = (
-                al_truthy((optsW.get("opt") ?? null))
-                  ? xacLetTagged(
-                    e(
-                      (() => {
-                        xacCleanupSourceStage(directStage);
-                        xacCleanupBundle(bpair);
-                        return xacErrOpts(optsW, "opt", e, 1n, t0);
-                      })()
-                    ),
-                    sym("expanded"),
-                    macPath,
-                    mpair,
-                    xacMacroSourceInput(optsW, cons(null, compiler), effWorkPath, bpair, true),
-                    xacLetOkWith(
-                      e(
-                        (() => {
-                          xacCleanupMac(mpair);
-                          xacCleanupSourceStage(directStage);
-                          xacCleanupBundle(bpair);
-                          return xacErrOpts(optsW, "opt", e, 1n, t0);
-                        })()
-                      ),
-                      (optPair(xacRunEgraphOpt(optsW, selfDir, macPath)))(),
-                      (() => {
-                        const r2 = xacDoCompileWith(mapPut(optsW, "file", tail(optPair)), compiler, selfDir, t0);
-                        xacCleanupOptPair(optPair);
-                        xacCleanupMac(mpair);
-                        xacCleanupSourceStage(directStage);
-                        xacCleanupBundle(bpair);
-                        return r2;
-                      })()
-                    )
-                  )
-                  : (() => {
-                    const mac = xacMacroCompileInput(optsW, cons(null, compiler), effWorkPath, bpair);
-                    const mpair = (al_eq(head(mac), sym("expanded")) ? tail(mac) : null);
-                    const runOpts = (al_truthy(mpair) ? mapPut(optsW, "file", tail(mpair)) : optsW);
-                    const r2 = xacDoCompileWith(runOpts, compiler, selfDir, t0);
-                    xacCleanupMac(mpair);
-                    xacCleanupSourceStage(directStage);
-                    xacCleanupBundle(bpair);
-                    return r2;
-                  })()
-              );
-              if (((rc === 0n) && stringp(artPath))) {
-                const outP = al_or((effOpts.get("out-obj") ?? null), () => (effOpts.get("bin") ?? null));
-                const rd = xaTry(
-                  (() => {
-                    return readFile(outP);
-                  })
-                );
-                if ((al_eq(al_at(rd, 0n), sym("ok")) && stringp(al_at(rd, 1n)))) {
-                  xacMcArtWrite(mcDir, artPath, artKey, al_at(rd, 1n));
-                }
-              }
-              return rc;
-            }
-          }
-        })()
-      );
-    }
+    return xacDoCompileBundled(effOpts, fileP, compiler, selfDir, t0, libOk);
   }
 }
 
@@ -1570,6 +1650,363 @@ function xacIsWs(cc) {
     al_bool((cc === 32n)) ||
     (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n))))
   );
+}
+
+/** Skip whitespace and `;...\n` comments in raw Alien source bytes. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xacFsSkipWs(s, i, n) {
+  const p = bytesSkipWs(s, i);
+  if (((p < n) && (al_at(s, p) === 59n))) {
+    const nl = bytesFindByte(s, al_wrap((p + 1n)), 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return xacFsSkipWs(s, al_wrap((nl + 1n)), n);
+    }
+  } else {
+    return p;
+  }
+}
+
+/** Skip a `"..."` or `|...|` literal body starting after the opening quote `q`, returning index after closing `q` or -1. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} q @returns {bigint} */
+function xacFsSkipLit(s, i, n, q) {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 92n)) {
+      if ((al_wrap((i + 1n)) < n)) {
+        return xacFsSkipLit(s, al_wrap((i + 2n)), n, q);
+      } else {
+        return -1n;
+      }
+    } else if ((c === q)) {
+      return al_wrap((i + 1n));
+    } else {
+      return xacFsSkipLit(s, al_wrap((i + 1n)), n, q);
+    }
+  }
+}
+
+/** Skip balanced `(...)` bytes starting at `i` with open `depth`, returning index after matching `)` or -1 on syntax/dot edge cases. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} depth @returns {bigint} */
+function xacFsSkipBalanced(s, i, n, depth) {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const c = al_at(s, i);
+    if (((c === 32n) || (c === 9n) || (c === 10n) || (c === 13n))) {
+      return xacFsSkipBalanced(s, bytesSkipWs(s, i), n, depth);
+    } else if ((c === 59n)) {
+      const nl = bytesFindByte(s, al_wrap((i + 1n)), 10n);
+      if ((nl < 0n)) {
+        return -1n;
+      } else {
+        return xacFsSkipBalanced(s, al_wrap((nl + 1n)), n, depth);
+      }
+    } else if ((c === 34n)) {
+      const e = xacFsSkipLit(s, al_wrap((i + 1n)), n, 34n);
+      if ((e < 0n)) {
+        return -1n;
+      } else {
+        return xacFsSkipBalanced(s, e, n, depth);
+      }
+    } else if ((c === 124n)) {
+      const e = xacFsSkipLit(s, al_wrap((i + 1n)), n, 124n);
+      if ((e < 0n)) {
+        return -1n;
+      } else {
+        return xacFsSkipBalanced(s, e, n, depth);
+      }
+    } else if ((c === 40n)) {
+      return xacFsSkipBalanced(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)));
+    } else if ((c === 41n)) {
+      if ((depth <= 1n)) {
+        return al_wrap((i + 1n));
+      } else {
+        return xacFsSkipBalanced(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)));
+      }
+    } else if (((c === 39n) || (c === 96n) || (c === 44n))) {
+      const j = (
+        ((c === 44n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n))
+          ? al_wrap((i + 2n))
+          : al_wrap((i + 1n))
+      );
+      const q = xacFsSkipWs(s, j, n);
+      if (((q >= n) || (al_at(s, q) === 41n))) {
+        return -1n;
+      } else {
+        return xacFsSkipBalanced(s, j, n, depth);
+      }
+    } else if ((c === 35n)) {
+      if (((al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 40n))) {
+        return xacFsSkipBalanced(s, al_wrap((i + 2n)), n, al_wrap((depth + 1n)));
+      } else {
+        const e = bytesScanAtom(s, i);
+        if ((e <= i)) {
+          return -1n;
+        } else {
+          return xacFsSkipBalanced(s, e, n, depth);
+        }
+      }
+    } else {
+      const e = bytesScanAtom(s, i);
+      if (((al_wrap((e - i)) === 1n) && (c === 46n))) {
+        return -1n;
+      } else {
+        return xacFsSkipBalanced(s, e, n, depth);
+      }
+    }
+  }
+}
+
+/** Skip one S-expression datum starting at non-whitespace `i`, returning index after datum or -1 on malformed input. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xacFsSkipDatum(s, i, n) {
+  const p = xacFsSkipWs(s, i, n);
+  if ((p >= n)) {
+    return -1n;
+  } else {
+    const c = al_at(s, p);
+    if ((c === 41n)) {
+      return -1n;
+    } else if ((c === 40n)) {
+      return xacFsSkipBalanced(s, al_wrap((p + 1n)), n, 1n);
+    } else if ((c === 34n)) {
+      return xacFsSkipLit(s, al_wrap((p + 1n)), n, 34n);
+    } else if ((c === 124n)) {
+      return xacFsSkipLit(s, al_wrap((p + 1n)), n, 124n);
+    } else if (((c === 39n) || (c === 96n))) {
+      return xacFsSkipDatum(s, al_wrap((p + 1n)), n);
+    } else if ((c === 44n)) {
+      const nx = (
+        ((al_wrap((p + 1n)) < n) && (al_at(s, al_wrap((p + 1n))) === 64n))
+          ? al_wrap((p + 2n))
+          : al_wrap((p + 1n))
+      );
+      return xacFsSkipDatum(s, nx, n);
+    } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(s, al_wrap((p + 1n))) === 40n))) {
+      return xacFsSkipBalanced(s, al_wrap((p + 2n)), n, 1n);
+    } else {
+      const e = bytesScanAtom(s, p);
+      if (((e <= p) || ((al_wrap((e - p)) === 1n) && (c === 46n)))) {
+        return -1n;
+      } else {
+        return e;
+      }
+    }
+  }
+}
+
+/** Parse a single isolated `(import ...)` slice with `xac-parse-lisp` and validate it via `xac-check-import-form`. */
+// local
+/** @param {string} slice @param {unknown} curMod @param {XacStrset} seen @param {XacStrlist} impsRev @returns {readonly unknown[]} */
+function xacFsParseImport(slice, curMod, seen, impsRev) {
+  const pr = xacParseLisp(slice);
+  if ((!(al_truthy(head(pr)) && pairp(tail(pr)) && (tail(tail(pr)) === null)))) {
+    return [sym("fallback"), null, null];
+  } else {
+    const ir = xacCheckImportForm(head(tail(pr)), curMod, seen, impsRev);
+    if (al_truthy(head(ir))) {
+      return [sym("ok"), head(tail(ir)), tail(tail(ir))];
+    } else {
+      return [sym("err"), tail(ir), null];
+    }
+  }
+}
+
+/** Scan immediate children of `(module <name> ...)` for `(import ...)` forms without constructing a full AST. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {string} curMod @param {XacStrset} seen @param {XacStrlist} impsRev @returns {readonly unknown[]} */
+function xacFsModBody(s, i, n, curMod, seen, impsRev) {
+  const p = xacFsSkipWs(s, i, n);
+  if ((p >= n)) {
+    return [sym("fallback"), 0n, null, null];
+  } else {
+    const c = al_at(s, p);
+    if ((c === 41n)) {
+      return [sym("ok"), al_wrap((p + 1n)), seen, impsRev];
+    } else if ((c === 40n)) {
+      const hp = xacFsSkipWs(s, al_wrap((p + 1n)), n);
+      if ((hp >= n)) {
+        return [sym("fallback"), 0n, null, null];
+      } else {
+        const hc = al_at(s, hp);
+        if ((hc === 124n)) {
+          return [sym("fallback"), 0n, null, null];
+        } else if (((hc === 41n) ||
+          (hc === 40n) ||
+          (hc === 34n) ||
+          (hc === 39n) ||
+          (hc === 96n) ||
+          (hc === 44n) ||
+          (hc === 35n))) {
+          const end = xacFsSkipBalanced(s, al_wrap((p + 1n)), n, 1n);
+          if ((end < 0n)) {
+            return [sym("fallback"), 0n, null, null];
+          } else {
+            return xacFsModBody(s, end, n, curMod, seen, impsRev);
+          }
+        } else {
+          const he = bytesScanAtom(s, hp);
+          const hlen = al_wrap((he - hp));
+          const hd = ((hlen === 6n) ? stringDowncase(al_sub(s, hp, he)) : "");
+          if (al_equal(hd, "module")) {
+            return [sym("fallback"), 0n, null, null];
+          } else if (al_equal(hd, "import")) {
+            const end = xacFsSkipBalanced(s, he, n, 1n);
+            if ((end < 0n)) {
+              return [sym("fallback"), 0n, null, null];
+            } else {
+              const ir = xacFsParseImport(al_sub(s, p, end), curMod, seen, impsRev);
+              if (al_eq(al_at(ir, 0n), sym("ok"))) {
+                return xacFsModBody(s, end, n, curMod, al_at(ir, 1n), al_at(ir, 2n));
+              } else if (al_eq(al_at(ir, 0n), sym("err"))) {
+                return [sym("err"), 0n, al_at(ir, 1n), null];
+              } else {
+                return [sym("fallback"), 0n, null, null];
+              }
+            }
+          } else {
+            const end = xacFsSkipBalanced(s, he, n, 1n);
+            if ((end < 0n)) {
+              return [sym("fallback"), 0n, null, null];
+            } else {
+              return xacFsModBody(s, end, n, curMod, seen, impsRev);
+            }
+          }
+        }
+      }
+    } else {
+      const end = xacFsSkipDatum(s, p, n);
+      if ((end < 0n)) {
+        return [sym("fallback"), 0n, null, null];
+      } else {
+        return xacFsModBody(s, end, n, curMod, seen, impsRev);
+      }
+    }
+  }
+}
+
+/** Scan top-level forms in raw source bytes, extracting inline module names, imports, and single-module flag without full AST allocation. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XacStrset} inlines @param {XacStrset} seen @param {XacStrlist} impsRev @param {bigint} topCnt @param {boolean} firstMod @returns {readonly unknown[]} */
+function xacFsTop(s, i, n, inlines, seen, impsRev, topCnt, firstMod) {
+  const p = xacFsSkipWs(s, i, n);
+  if ((p >= n)) {
+    return [sym("ok"), inlines, reverse(impsRev), ((topCnt === 1n) ? firstMod : null)];
+  } else {
+    const c = al_at(s, p);
+    if ((c === 41n)) {
+      return [sym("fallback"), null, null, null];
+    } else if ((c === 40n)) {
+      const hp = xacFsSkipWs(s, al_wrap((p + 1n)), n);
+      if ((hp >= n)) {
+        return [sym("fallback"), null, null, null];
+      } else {
+        const hc = al_at(s, hp);
+        if ((hc === 124n)) {
+          return [sym("fallback"), null, null, null];
+        } else if (((hc === 41n) ||
+          (hc === 40n) ||
+          (hc === 34n) ||
+          (hc === 39n) ||
+          (hc === 96n) ||
+          (hc === 44n) ||
+          (hc === 35n))) {
+          const end = xacFsSkipBalanced(s, al_wrap((p + 1n)), n, 1n);
+          if ((end < 0n)) {
+            return [sym("fallback"), null, null, null];
+          } else {
+            return xacFsTop(s, end, n, inlines, seen, impsRev, al_wrap((topCnt + 1n)), firstMod);
+          }
+        } else {
+          const he = bytesScanAtom(s, hp);
+          const hlen = al_wrap((he - hp));
+          const hd = ((hlen === 6n) ? stringDowncase(al_sub(s, hp, he)) : "");
+          if (al_equal(hd, "import")) {
+            const end = xacFsSkipBalanced(s, he, n, 1n);
+            if ((end < 0n)) {
+              return [sym("fallback"), null, null, null];
+            } else {
+              const ir = xacFsParseImport(al_sub(s, p, end), null, seen, impsRev);
+              if (al_eq(al_at(ir, 0n), sym("ok"))) {
+                return xacFsTop(s, end, n, inlines, al_at(ir, 1n), al_at(ir, 2n), al_wrap((topCnt + 1n)), firstMod);
+              } else if (al_eq(al_at(ir, 0n), sym("err"))) {
+                return [sym("err"), al_at(ir, 1n), null, null];
+              } else {
+                return [sym("fallback"), null, null, null];
+              }
+            }
+          } else if (al_equal(hd, "module")) {
+            const np = xacFsSkipWs(s, he, n);
+            const nc = ((np < n) ? al_at(s, np) : 0n);
+            if (((np >= n) ||
+              al_truthy(xacIsDelim(nc)) ||
+              (nc === 34n) ||
+              (nc === 124n) ||
+              (nc === 39n) ||
+              (nc === 96n) ||
+              (nc === 44n))) {
+              return [sym("fallback"), null, null, null];
+            } else {
+              const ne = bytesScanAtom(s, np);
+              const npr = xacParseLisp(al_sub(s, np, ne));
+              const msym = (
+                (al_truthy(head(npr)) &&
+                  pairp(tail(npr)) &&
+                  (tail(tail(npr)) === null) &&
+                  symbolp(head(tail(npr))) &&
+                  (!(head(tail(npr)) === null)))
+                  ? head(tail(npr))
+                  : null
+              );
+              if ((msym === null)) {
+                return [sym("fallback"), null, null, null];
+              } else {
+                const mnm = al_str(msym);
+                const mb = xacFsModBody(s, ne, n, mnm, seen, impsRev);
+                if (al_eq(al_at(mb, 0n), sym("ok"))) {
+                  return xacFsTop(s, al_at(mb, 1n), n, mapPut(inlines, mnm, true), al_at(mb, 2n), al_at(mb, 3n), al_wrap((topCnt + 1n)), (al_truthy(firstMod) ? firstMod : al_bool((topCnt === 0n))));
+                } else if (al_eq(al_at(mb, 0n), sym("err"))) {
+                  return [sym("err"), al_at(mb, 2n), null, null];
+                } else {
+                  return [sym("fallback"), null, null, null];
+                }
+              }
+            }
+          } else {
+            const end = xacFsSkipBalanced(s, he, n, 1n);
+            if ((end < 0n)) {
+              return [sym("fallback"), null, null, null];
+            } else {
+              return xacFsTop(s, end, n, inlines, seen, impsRev, al_wrap((topCnt + 1n)), firstMod);
+            }
+          }
+        }
+      }
+    } else {
+      const end = xacFsSkipDatum(s, p, n);
+      if ((end < 0n)) {
+        return [sym("fallback"), null, null, null];
+      } else {
+        return xacFsTop(s, end, n, inlines, seen, impsRev, al_wrap((topCnt + 1n)), firstMod);
+      }
+    }
+  }
+}
+
+/** Zero-AST fast import/module header scanner returning `#('ok inlines imps single-p)`, `#('err msg ...)`, or `#('fallback ...)`. */
+/** @param {string} txt @returns {readonly unknown[]} */
+function xacFastScanImports(txt) {
+  const n = al_len(txt);
+  const start = xacSkipShebang(txt, n);
+  return xacFsTop(txt, start, n, new Map(), new Map(), null, 0n, null);
 }
 
 /** Check whether a byte terminates an Alien Lisp symbol token (whitespace, parens, comment, quote, comma, backquote). */

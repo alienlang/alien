@@ -495,6 +495,8 @@ inline int64_t al_sys_time_ns() { return 0; }
     return "--debug-prefix-map";
   } else if (al_equal(k, "target-set")) {
     return "--target";
+  } else if (al_equal(k, "freestanding")) {
+    return "--freestanding";
   } else {
     return xac_flag_for_key(opts, k);
   }

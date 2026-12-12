@@ -23,13 +23,14 @@
           webauthncreatereqv18-uv-required webauthncreatereqv18-ceremony-id
           webauthncreatereqv18-label webauthncreatereqv18-username
           webauthncreatereqv18-challenge32 webauthncreatereqv18-user-handle webauthncreatereqv18-delegable
+          WebAuthnCeremonyCtxV18 make-webauthnceremonyctxv18 webauthnceremonyctxv18-p
           v18-webauthn-rp-is-ip?
           v18-webauthn-multi-tenant-suffix?
           v18-webauthn-rp-id-ok?
           v18-webauthn-chrome-label
           v18-webauthn-create
-          v18-webauthn-create-passkey
-          v18-webauthn-get)
+          v18-webauthn-create-passkey-ctx
+          v18-webauthn-get-ctx)
 
   (import result :as res)
   (import os_vault_abi :as vabi)
@@ -52,6 +53,16 @@
     (user-present bool) (uv-required bool) (ceremony-id i64)
     (label str) (username str) (challenge32 str) (user-handle str) (delegable bool))
 
+  ;; Authoritative browser ceremony context binding Contract #82 predicates to live navigation, realm,
+  ;; deadline, cancellation, and tab-drain state (zero hardcoded overrides).
+  (struct WebAuthnCeremonyCtxV18
+    (doc-direct-https bool)
+    (nav-token i64) (live-nav-token i64)
+    (doc-gen i64) (live-doc-gen i64)
+    (realm-id i64) (live-realm-id i64)
+    (req-id i64) (live-req-id i64)
+    (deadline-ms i64) (cancelled bool) (tab-drained bool))
+
   (def- all-ipv4-chars? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
@@ -59,13 +70,47 @@
           (all-ipv4-chars? s (fx+ i 1) n)
           nil))))
 
-  ;; Reject IPv4, bracketed/colon IPv6, and numeric-only RP-IDs (Contract #82 `rp-not-ip`).
+  (def- all-digits? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57)) (all-digits? s (fx+ i 1) n) nil))))
+
+  (def- last-dot-pos ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) 46) i) (t (last-dot-pos s (fx- i 1)))))
+
+  (def- all-hex-digits? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70)))
+          (all-hex-digits? s (fx+ i 1) n) nil))))
+
+  (def- is-hex-label? ((s str) (st i64) (en i64)) -> bool
+    (and (fx>= (fx- en st) 3)
+         (fx= (byte s st) 48)
+         (or (fx= (byte s (fx+ st 1)) 120) (fx= (byte s (fx+ st 1)) 88))
+         (all-hex-digits? s (fx+ st 2) en)))
+
+  (def- all-ipv4-or-hex-labels? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((dot (bytes-find-byte s i 46))
+             (en (if (fx< dot 0) n dot)))
+        (if (or (all-digits? s i en) (is-hex-label? s i en))
+          (if (fx< dot 0) t (all-ipv4-or-hex-labels? s (fx+ dot 1) n))
+          nil))))
+
+  ;; Reject IPv4, hex-obfuscated IPv4 (`0x7f000001`, `127.0.0.0x1`), bracketed/colon IPv6, and numeric-TLD RP-IDs.
   (def v18-webauthn-rp-is-ip? ((rp-id str)) -> bool
-    (let ((n (len rp-id)))
+    (let* ((n (len rp-id))
+           (ld (last-dot-pos rp-id (fx- n 1)))
+           (t0 (fx+ ld 1)))
       (or (fx= n 0)
           (fx>= (bytes-find-byte rp-id 0 58) 0)
           (fx>= (bytes-find-byte rp-id 0 91) 0)
-          (all-ipv4-chars? rp-id 0 n))))
+          (fx>= (bytes-find-byte rp-id 0 93) 0)
+          (all-ipv4-chars? rp-id 0 n)
+          (all-ipv4-or-hex-labels? rp-id 0 n)
+          (all-digits? rp-id t0 n)
+          (is-hex-label? rp-id t0 n))))
 
   ;; Known multi-tenant hosting/public suffixes denied explicitly in addition to exact-host matching.
   (def v18-webauthn-multi-tenant-suffix? ((rp-id str)) -> bool
@@ -106,25 +151,43 @@
              (and (equal host rp)
                   (bv18/vlt-v18-rp-id-matches-origin-p rp origin))))))))
 
-  ;; Sanitize trusted WebAuthn chrome prompt labels by stripping all Unicode `Bidi_Control` code points.
+  ;; Strip ASCII C0/DEL (`0x00..0x1F`, `0x7F`), C1 controls (`U+0080..U+009F`: `C2 80..9F`),
+  ;; and Unicode line/paragraph separators (`U+2028`/`U+2029`: `E2 80 A8..A9`) after `Bidi_Control` stripping.
+  (def- strip-chrome-ctls-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) (strip-chrome-ctls-go s (fx+ i 1) n sb))
+          ((and (fx= b 194) (fx< (fx+ i 1) n)
+                (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 159))))
+           (strip-chrome-ctls-go s (fx+ i 2) n sb))
+          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128)
+                (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169)))
+           (strip-chrome-ctls-go s (fx+ i 3) n sb))
+          (t (strip-chrome-ctls-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Sanitize trusted WebAuthn chrome prompt labels by stripping all Unicode `Bidi_Control` + C0/C1/DEL/LS/PS controls.
   (def v18-webauthn-chrome-label ((raw str)) -> str
-    (bd18/v18-strip-chrome-bidi raw))
+    (let ((s1 (bd18/v18-strip-chrome-bidi raw)))
+      (strip-chrome-ctls-go s1 0 (len s1) (strbuf-new (len s1)))))
 
   ;; Legacy 2-arg fail-closed stub kept for backwards compatibility; use `v18-webauthn-create-passkey`.
   (def v18-webauthn-create ((origin str) (rp-id str)) -> (res/Result str str)
     (let ((_ (cat origin "|" rp-id)))
       (res/Err "ERR_NOSYS: use v18-webauthn-create-passkey with vault backend & ceremony state")))
 
-  ;; Unified AlienBrowser V18 WebAuthn `navigator.credentials.create()` adapter over `bv18/vlt-v18-webauthn-create`:
-  ;; Enforces exact-host non-IP RP-ID, Contract #82, fresh UP=1, Bidi-stripped chrome label/username,
-  ;; Path A (dom=5/19, flags=0x41) and Path B COSE hardware UV=1 (dom=19, flags=0x45, fail-closed ERR_NOSYS without UV).
-  (def v18-webauthn-create-passkey ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
-                                    (cst bv18/VaultV18CeremonyState) (req WebAuthnCreateReqV18)
-                                    (caller-dom i64) (caller-untrusted bool) (is-agent bool)
-                                    (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
-                                    (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
-                                    (post-live-lock-ep i64) (post-now-mono-ms i64)
-                                    (rng (fn (i64 str) (res/Result str str))))
+  ;; Full context-bound WebAuthn `navigator.credentials.create()` adapter enforcing EVERY Contract #82 predicate
+  ;; from live ceremony context (ZERO hardcoded overrides), Path A/B lock-epoch equality, bounded deadline,
+  ;; and pre-burn ASCII/length validation of `label`/`username`.
+  (def v18-webauthn-create-passkey-ctx ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                        (cst bv18/VaultV18CeremonyState) (req WebAuthnCreateReqV18)
+                                        (cctx WebAuthnCeremonyCtxV18)
+                                        (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                                        (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
+                                        (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                                        (post-live-lock-ep i64) (post-now-mono-ms i64)
+                                        (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result bv18/VaultV18CreateOut str)
     (let* ((orig (webauthncreatereqv18-origin req))
            (rp (webauthncreatereqv18-rp-id req))
@@ -142,7 +205,8 @@
            (min2? (has-min2-labels? rp))
            (rp-ok (v18-webauthn-rp-id-ok? rp orig top?))
            (uh-ok (and (fx>= (len uh) 1) (fx<= (len uh) 64)))
-           (lbl-ok (and (fx>= (len lbl) 1) (fx<= (len lbl) 128) (fx<= (len usr) 128)))
+           ;; Pre-validate exact vault ASCII & length rules BEFORE calling bv18 so Path B UV SecretSlot is never burned!
+           (lbl-ok (and (fx>= (len lbl) 1) (vabi/vlt-text-ascii-p lbl 64) (vabi/vlt-text-ascii-p usr 128)))
            (fresh-cid (and (fx> cid 0) (fx<= cid 2147483647) (fx> cid (bv18/vaultv18ceremonystate-last-ceremony-id cst))))
            (dom-ok (and (not is-agent) (if uvr? (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19)))))
            (has-hw (and (not (null uv-ev)) (not (null rcpt))))
@@ -150,23 +214,34 @@
                       (and (vhw/vaultactionrcptv2-valid rcpt)
                            (vhw/vaultactionrcptv2-unused rcpt)
                            (fx= (fxand (vhw/vaultactionrcptv2-op-mask rcpt) 2048) 2048))))
-           (in-ddl (fx<= now-mono-ms post-now-mono-ms))
+           (ddh? (webauthnceremonyctxv18-doc-direct-https cctx))
+           (nav-m? (fx= (webauthnceremonyctxv18-nav-token cctx) (webauthnceremonyctxv18-live-nav-token cctx)))
+           (gen-m? (fx= (webauthnceremonyctxv18-doc-gen cctx) (webauthnceremonyctxv18-live-doc-gen cctx)))
+           (rlm-m? (fx= (webauthnceremonyctxv18-realm-id cctx) (webauthnceremonyctxv18-live-realm-id cctx)))
+           (req-m? (fx= (webauthnceremonyctxv18-req-id cctx) (webauthnceremonyctxv18-live-req-id cctx)))
+           (not-canc? (not (webauthnceremonyctxv18-cancelled cctx)))
+           (tab-drn? (or caller-untrusted (webauthnceremonyctxv18-tab-drained cctx)))
+           (lock-eq? (fx= live-lock-ep post-live-lock-ep))
+           (in-ddl (and (fx<= now-mono-ms post-now-mono-ms)
+                        (fx<= post-now-mono-ms (webauthnceremonyctxv18-deadline-ms cctx))))
            (gate (if (and (fx>= caller-dom 0) (fx<= caller-dom 255) (fx>= (len ch) 0) (fx<= (len ch) 256)
                           (fx>= cid -100) (fx<= cid 2147483647))
                    (vs18/sec-webauthn-v18-ok
-                     (if top? 1 0) 1 (if https-ok 1 0) 1 1
-                     1 (if rp-ok 1 0) (if rp-ok 1 0) (if not-ip? 1 0) (if min2? 1 0)
-                     (if uh-ok 1 0) 1 (if in-ddl 1 0) (if caller-untrusted 1 0)
-                     (if cdj? 1 0) (if cdj? 1 0) 1 (if fresh-cid 1 0) (if up? 1 0)
+                     (if top? 1 0) (if ddh? 1 0) (if https-ok 1 0) (if nav-m? 1 0) (if gen-m? 1 0)
+                     (if rlm-m? 1 0) (if rp-ok 1 0) (if rp-ok 1 0) (if not-ip? 1 0) (if min2? 1 0)
+                     (if uh-ok 1 0) (if not-canc? 1 0) (if in-ddl 1 0) (if tab-drn? 1 0)
+                     (if cdj? 1 0) (if cdj? 1 0) (if req-m? 1 0) (if fresh-cid 1 0) (if up? 1 0)
                      (if (fx= (len ch) 32) 1 0) (if fresh-cid 1 0) (if up? 1 0)
                      (if (and uvr? has-hw rcpt-ok) 1 0) (if uvr? 1 0)
                      (if is-agent 1 0) (if rcpt-ok 1 0) (if (and has-hw (fx= caller-dom 19)) 1 0)
-                     (if (and has-hw (fx= live-lock-ep post-live-lock-ep)) 1 0)
-                     (if (and has-hw (fx= live-lock-ep post-live-lock-ep)) 1 0)
+                     (if (and has-hw lock-eq?) 1 0)
+                     (if (and has-hw lock-eq?) 1 0)
                      caller-dom caller-dom (len ch) (if (fx> cid 0) cid 0))
                    0)))
       (cond
         (caller-untrusted (res/Err "ERR_PERM: WebAuthn create() denied for untrusted caller"))
+        ((not lock-eq?) (res/Err "ERR_REVOKED: vault lock-epoch changed mid-ceremony"))
+        ((not in-ddl) (res/Err "ERR_TIMEOUT: WebAuthn create() ceremony deadline expired"))
         ((not dom-ok) (res/Err "ERR_PERM: WebAuthn create() unauthorized caller domain"))
         ((not top?) (res/Err "ERR_PERM: WebAuthn create() forbidden in cross-origin / non-top-level frame"))
         ((not up?) (res/Err "ERR_PERM: WebAuthn create() requires confirmed fresh user presence (UP=1)"))
@@ -182,15 +257,16 @@
            lbl usr rp orig ch uh (webauthncreatereqv18-delegable req) cdj? uvr?
            uv-ev rcpt live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms rng)))))
 
-  ;; Unified AlienBrowser V18 WebAuthn `navigator.credentials.get()` adapter:
-  ;; Computes every Contract #82 guard from real request/caller inputs (zero fake constant overrides).
-  (def v18-webauthn-get ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
-                         (cst bv18/VaultV18CeremonyState) (req WebAuthnGetReqV18)
-                         (caller-dom i64) (caller-untrusted bool) (is-agent bool)
-                         (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
-                         (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
-                         (post-live-lock-ep i64) (post-now-mono-ms i64)
-                         (rng (fn (i64 str) (res/Result str str))))
+  ;; Full context-bound WebAuthn `navigator.credentials.get()` adapter computing EVERY Contract #82 guard
+  ;; from real ceremony context, lock-epoch equality (both Path A & B), and bounded deadline.
+  (def v18-webauthn-get-ctx ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                             (cst bv18/VaultV18CeremonyState) (req WebAuthnGetReqV18)
+                             (cctx WebAuthnCeremonyCtxV18)
+                             (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                             (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
+                             (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                             (post-live-lock-ep i64) (post-now-mono-ms i64)
+                             (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result bv18/VaultV18PasskeyOut str)
     (let* ((orig (webauthngetreqv18-origin req))
            (rp (webauthngetreqv18-rp-id req))
@@ -207,30 +283,40 @@
            (rp-ok (v18-webauthn-rp-id-ok? rp orig top?))
            (cred-ok (and (fx> (len cr) 0) (fx<= (len cr) (V18-WEBAUTHN-MAX-CRED-ID))))
            (fresh-cid (and (fx> cid 0) (fx<= cid 2147483647) (fx> cid (bv18/vaultv18ceremonystate-last-ceremony-id cst))))
-           ;; Match os_vault_browser_v18 (d110f4005): dom=19 for UV=1, dom=5/19 for UP=1, non-agent on both paths.
            (dom-ok (and (not is-agent) (if uvr? (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19)))))
            (has-hw (and (not (null uv-ev)) (not (null rcpt))))
            (rcpt-ok (if (null rcpt) nil
                       (and (vhw/vaultactionrcptv2-valid rcpt)
                            (vhw/vaultactionrcptv2-unused rcpt)
                            (fx= (fxand (vhw/vaultactionrcptv2-op-mask rcpt) 2048) 2048))))
-           (in-ddl (fx<= now-mono-ms post-now-mono-ms))
+           (ddh? (webauthnceremonyctxv18-doc-direct-https cctx))
+           (nav-m? (fx= (webauthnceremonyctxv18-nav-token cctx) (webauthnceremonyctxv18-live-nav-token cctx)))
+           (gen-m? (fx= (webauthnceremonyctxv18-doc-gen cctx) (webauthnceremonyctxv18-live-doc-gen cctx)))
+           (rlm-m? (fx= (webauthnceremonyctxv18-realm-id cctx) (webauthnceremonyctxv18-live-realm-id cctx)))
+           (req-m? (fx= (webauthnceremonyctxv18-req-id cctx) (webauthnceremonyctxv18-live-req-id cctx)))
+           (not-canc? (not (webauthnceremonyctxv18-cancelled cctx)))
+           (tab-drn? (or caller-untrusted (webauthnceremonyctxv18-tab-drained cctx)))
+           (lock-eq? (fx= live-lock-ep post-live-lock-ep))
+           (in-ddl (and (fx<= now-mono-ms post-now-mono-ms)
+                        (fx<= post-now-mono-ms (webauthnceremonyctxv18-deadline-ms cctx))))
            (gate (if (and (fx>= caller-dom 0) (fx<= caller-dom 255) (fx>= (len ch) 0) (fx<= (len ch) 256)
                           (fx>= cid -100) (fx<= cid 2147483647))
                    (vs18/sec-webauthn-v18-ok
-                     (if top? 1 0) 1 (if https-ok 1 0) 1 1
-                     1 (if rp-ok 1 0) (if rp-ok 1 0) (if not-ip? 1 0) (if min2? 1 0)
-                     (if cred-ok 1 0) 1 (if in-ddl 1 0) (if caller-untrusted 1 0)
-                     (if cdj? 1 0) (if cdj? 1 0) 1 (if fresh-cid 1 0) (if up? 1 0)
+                     (if top? 1 0) (if ddh? 1 0) (if https-ok 1 0) (if nav-m? 1 0) (if gen-m? 1 0)
+                     (if rlm-m? 1 0) (if rp-ok 1 0) (if rp-ok 1 0) (if not-ip? 1 0) (if min2? 1 0)
+                     (if cred-ok 1 0) (if not-canc? 1 0) (if in-ddl 1 0) (if tab-drn? 1 0)
+                     (if cdj? 1 0) (if cdj? 1 0) (if req-m? 1 0) (if fresh-cid 1 0) (if up? 1 0)
                      (if (fx= (len ch) 32) 1 0) (if fresh-cid 1 0) (if up? 1 0)
                      (if (and uvr? has-hw rcpt-ok) 1 0) (if uvr? 1 0)
                      (if is-agent 1 0) (if rcpt-ok 1 0) (if (and has-hw (fx= caller-dom 19)) 1 0)
-                     (if (and has-hw (fx= live-lock-ep post-live-lock-ep)) 1 0)
-                     (if (and has-hw (fx= live-lock-ep post-live-lock-ep)) 1 0)
+                     (if (and has-hw lock-eq?) 1 0)
+                     (if (and has-hw lock-eq?) 1 0)
                      caller-dom caller-dom (len ch) (if (fx> cid 0) cid 0))
                    0)))
       (cond
         (caller-untrusted (res/Err "ERR_PERM: WebAuthn get() denied for untrusted caller"))
+        ((not lock-eq?) (res/Err "ERR_REVOKED: vault lock-epoch changed mid-ceremony"))
+        ((not in-ddl) (res/Err "ERR_TIMEOUT: WebAuthn get() ceremony deadline expired"))
         ((not dom-ok) (res/Err "ERR_PERM: WebAuthn get() unauthorized caller domain"))
         ((not top?) (res/Err "ERR_PERM: WebAuthn get() forbidden in cross-origin / non-top-level frame"))
         ((not up?) (res/Err "ERR_PERM: WebAuthn get() requires confirmed fresh user presence (UP=1)"))

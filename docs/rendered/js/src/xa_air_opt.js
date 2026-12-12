@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 217 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2424,6 +2424,1600 @@ function xaAirOptHFactDisjointP(f, kind) {
     }
   } else {
     return null;
+  }
+}
+
+/** True when masked header subtag `k` denotes a fixed-length vector whose element count lives at byte offset +3. */
+function xaAirOptDpVecSubtagP(k) {
+  return (
+    al_equal(k, 104n) ||
+    (
+      al_equal(k, 248n) ||
+      (al_equal(k, 136n) || (al_equal(k, 56n) || (al_equal(k, 88n) || al_equal(k, 184n))))
+    )
+  );
+}
+
+/** Keep only GC-/call-invariant entries (`s104:`, `ref:`, and `shl3:`) from dom-prop `ptr-m` across merges and calls. */
+function xaAirOptDpKeepPtrInv(ks, ptrM, out) {
+  if ((ks === null)) {
+    return out;
+  } else {
+    const k = head(ks);
+    return xaAirOptDpKeepPtrInv(tail(ks), ptrM, (
+      (stringp(k) &&
+        (((al_len(k) >= 5n) &&
+            (al_truthy(stringEqAt(k, 0n, "s104:")) || al_truthy(stringEqAt(k, 0n, "shl3:")))) ||
+          ((al_len(k) >= 4n) && al_truthy(stringEqAt(k, 0n, "ref:")))))
+        ? mapPut(out, k, (ptrM.get(k) ?? null))
+        : out
+    ));
+  }
+}
+
+/** Retain immutable `"vl:"` (fixed-length vector element count) keys across dominator merges without extending `"vb:"` live ranges across loops. */
+function xaAirOptDpKeepVl(ks, addM, out) {
+  if ((ks === null)) {
+    return out;
+  } else {
+    const k = head(ks);
+    return xaAirOptDpKeepVl(tail(ks), addM, (
+      (stringp(k) && (al_len(k) >= 3n) && al_truthy(stringEqAt(k, 0n, "vl:")))
+        ? mapPut(out, k, (addM.get(k) ?? null))
+        : out
+    ));
+  }
+}
+
+/**
+ * Propagate non-negative `srng` bounds from `(l.shl base 3)` (`"shl3:<v>" -> base` in `ptr-m`) back to `base`.
+ * Sound because `"shl3:"` is recorded only for fit61 `base` (`base * 8` cannot wrap signed i64).
+ */
+function xaAirOptLDpSrngUnshl3Var(opnd, ptrM, srng) {
+  if (((al_len(ptrM) === 0n) || (!(al_eq(xaAirVOpTag(opnd), sym("var")))))) {
+    return srng;
+  } else {
+    const vn = xaAirVOpArg1(opnd);
+    const base = (ptrM.get(("shl3:" + vn)) ?? null);
+    const rv = ((base === null) ? null : (srng.get(vn) ?? null));
+    if ((rv === null)) {
+      return srng;
+    } else {
+      const lo = head(rv);
+      const hi = tail(rv);
+      const blo = (
+        ((!(lo === null)) && (lo >= 0n) && (lo <= 1152921504606846968n))
+          ? (al_wrap((lo + 7n)) >> 3n)
+          : null
+      );
+      const bhi = (((!(hi === null)) && (hi >= 0n) && (hi <= 1152921504606846975n)) ? (hi >> 3n) : null);
+      if (((blo === null) && (bhi === null))) {
+        return srng;
+      } else {
+        return xaAirOptLDpSrngTighten(srng, base, blo, bhi);
+      }
+    }
+  }
+}
+
+/** Apply `xa-air-opt-l-dp-srng-edge` and project any tightened `shl3:` bounds back to their unshifted base vars. */
+function xaAirOptLDpSrngEdgeShl(cinfo, pol, valtbl, ptrM, srng) {
+  const s1 = xaAirOptLDpSrngEdge(cinfo, pol, valtbl, srng);
+  if ((al_eq(s1, srng) || (al_len(ptrM) === 0n))) {
+    return s1;
+  } else {
+    return xaAirOptLDpSrngUnshl3Var(nth(2n, cinfo), ptrM, xaAirOptLDpSrngUnshl3Var(nth(1n, cinfo), ptrM, s1));
+  }
+}
+
+/**
+ * True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
+ * Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
+ */
+function xaAirOptDpLenPresRtP(rtn) {
+  return (
+    stringp(rtn) &&
+    (
+      al_equal(rtn, "rt_fbip_u8_vec_set") ||
+      (
+        al_equal(rtn, "rt_b_u8_vec_set") ||
+        (
+          al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
+          (
+            al_equal(rtn, "rt_b_u8_vec_set_u16") ||
+            (
+              al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
+              (
+                al_equal(rtn, "rt_b_u8_vec_set_u32") ||
+                (
+                  al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
+                  (
+                    al_equal(rtn, "rt_b_u8_vec_set_u56") ||
+                    (
+                      al_equal(rtn, "rt_fbip_u8_vec_copy") ||
+                      (
+                        al_equal(rtn, "rt_b_u8_vec_copy") ||
+                        (
+                          al_equal(rtn, "rt_fbip_u8_vec_fill") ||
+                          (
+                            al_equal(rtn, "rt_b_u8_vec_fill") ||
+                            (
+                              al_equal(rtn, "rt_fbip_u8_vec_copy_str") ||
+                              (
+                                al_equal(rtn, "rt_b_u8_vec_copy_str") ||
+                                (
+                                  al_equal(rtn, "rt_fbip_i64_vec_set") ||
+                                  (
+                                    al_equal(rtn, "rt_b_i64_vec_set") ||
+                                    (
+                                      al_equal(rtn, "rt_fbip_f64_vec_set") ||
+                                      (
+                                        al_equal(rtn, "rt_b_f64_vec_set") ||
+                                        (
+                                          al_equal(rtn, "rt_fbip_i32_vec_set") ||
+                                          (
+                                            al_equal(rtn, "rt_b_i32_vec_set") ||
+                                            (al_equal(rtn, "rt_fbip_f32_vec_set") || al_equal(rtn, "rt_b_f32_vec_set"))
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Resolve `v` through `ref:` in `pm` (returns `v` when absent). */
+function xaAirOptDpRefGet(v, pm) {
+  const r = ((al_len(pm) > 0n) ? (pm.get(("ref:" + v)) ?? null) : null);
+  if ((r === null)) {
+    return v;
+  } else {
+    return r;
+  }
+}
+
+/** Sole `blk-ref` edge argument list from block `pid` to block named `tname`, else nil. */
+function xaAirOptDpPredEargs(pid, tname, blocks) {
+  const tm = xaAirBlkTerm(al_vec_ref(blocks, pid));
+  const op = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+  const as = ((tm === null) ? null : xaAirTermArgs(tm));
+  if ((al_equal(op, "jump") &&
+    pairp(as) &&
+    al_eq(xaAirVOpTag(head(as)), sym("blk-ref")) &&
+    al_equal(xaAirVOpArg1(head(as)), tname))) {
+    return xaAirVOpArg2(head(as));
+  } else if ((al_equal(op, "br") && pairp(as) && pairp(tail(as)) && pairp(tail(tail(as))))) {
+    const t1 = nth(1n, as);
+    const f1 = nth(2n, as);
+    const mt = (al_eq(xaAirVOpTag(t1), sym("blk-ref")) && al_equal(xaAirVOpArg1(t1), tname));
+    const mf = (al_eq(xaAirVOpTag(f1), sym("blk-ref")) && al_equal(xaAirVOpArg1(f1), tname));
+    if ((al_truthy(mt) && (!al_truthy(mf)))) {
+      return xaAirVOpArg2(t1);
+    } else if ((al_truthy(mf) && (!al_truthy(mt)))) {
+      return xaAirVOpArg2(f1);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Common dominating `ref:` root for parameter index `j` across all predecessors `ps` (using `exit-m`), or nil. */
+function xaAirOptDpJoinParamRoot(ps, j, tname, blocks, exitM, root) {
+  if ((ps === null)) {
+    return root;
+  } else {
+    const pid = head(ps);
+    const est = (exitM.get(pid) ?? null);
+    const ea = ((est === null) ? null : xaAirOptDpPredEargs(pid, tname, blocks));
+    const arg = ((pairp(ea) && (j < xaListLen(ea))) ? nth(j, ea) : null);
+    if ((!(pairp(arg) && al_eq(xaAirVOpTag(arg), sym("var"))))) {
+      return null;
+    } else {
+      const r = xaAirOptDpRefGet(xaAirVOpArg1(arg), al_at(est, 4n));
+      if (((root === null) || al_equal(root, r))) {
+        return xaAirOptDpJoinParamRoot(tail(ps), j, tname, blocks, exitM, r);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Bind `ref:<param> -> root` in `pm` for `val` parameters of DAG join `blk` whose preds agree on a known `st0` root. */
+function xaAirOptDpJoinRefs(params, j, ps, tname, blocks, exitM, pm, am) {
+  if ((params === null)) {
+    return pm;
+  } else {
+    const p = head(params);
+    const ty = al_str(xaAirVParamType(p));
+    const r = (al_equal(ty, "val") ? xaAirOptDpJoinParamRoot(ps, j, tname, blocks, exitM, null) : null);
+    const ok = (al_bool((!(r === null))) && (al_bool(pm.has(("s104:" + r))) || al_bool(am.has(("vl:" + r)))));
+    return xaAirOptDpJoinRefs(tail(params), al_wrap((j + 1n)), ps, tname, blocks, exitM, (al_truthy(ok) ? mapPut(pm, ("ref:" + xaAirVParamName(p)), r) : pm), am);
+  }
+}
+
+/** Bind `ref:<param> -> root(arg)` in `pm` for single-predecessor `val` block parameters. */
+function xaAirOptDpBindParamRefs(params, ea, pm) {
+  if (((params === null) || (ea === null))) {
+    return pm;
+  } else {
+    const p = head(params);
+    const a = head(ea);
+    return xaAirOptDpBindParamRefs(tail(params), tail(ea), (
+      (al_equal(al_str(xaAirVParamType(p)), "val") && al_eq(xaAirVOpTag(a), sym("var")))
+        ? mapPut(pm, ("ref:" + xaAirVParamName(p)), xaAirOptDpRefGet(xaAirVOpArg1(a), pm))
+        : pm
+    ));
+  }
+}
+
+/** True when `ins` is a pure, non-trapping, GC-free instruction safe to clone inside a straight-line PWF store chain. */
+// local
+function xaAirPwfChainInstP(ins) {
+  const op = xaAirPwfOp(ins);
+  const ds = xaAirInstDsts(ins);
+  return (
+    al_truthy(xaAirPwfSafeOpP(op))
+      ? (
+        al_bool((!(al_equal(op, "l.sdiv") ||
+          al_equal(op, "l.srem") ||
+          al_equal(op, "l.udiv") ||
+          al_equal(op, "l.urem")))) &&
+        (al_bool((ds === null)) || al_bool((tail(ds) === null)))
+      )
+      : null
+  );
+}
+
+/** True when every instruction in `insts[i..n)` satisfies `xa-air-pwf-chain-inst-p`. */
+// local
+function xaAirPwfChainInstsOkP(insts, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy(xaAirPwfChainInstP(xaAirVInstAt(insts, i)))) {
+    return xaAirPwfChainInstsOkP(insts, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** Target `(tid . args)` of unconditional `(jump (blk-ref name args))` with exact arity `nargs`, else nil. */
+// local
+function xaAirPwfJumpTgt(blk, blkidx, nargs) {
+  const tm = xaAirBlkTerm(blk);
+  const ta = ((tm === null) ? null : xaAirTermArgs(tm));
+  if (((!(tm === null)) &&
+    al_equal(al_str(xaAirTermOp(tm)), "jump") &&
+    (xaListLen(ta) === 1n) &&
+    al_eq(xaAirVOpTag(head(ta)), sym("blk-ref")) &&
+    (xaListLen(xaAirVOpArg2(head(ta))) === nargs))) {
+    return cons((blkidx.get(xaAirVOpArg1(head(ta))) ?? null), xaAirVOpArg2(head(ta)));
+  } else {
+    return null;
+  }
+}
+
+/** Fast-store tail `(j-id . p-extra-or-nil)` of site `s`: accepts 1-block `P -> J(v)` or 2-block `P -> P2 -> J(v)`. */
+// local
+function xaAirPwfPTail(p, v, blocks, blkidx, preds, irr) {
+  const jp1 = xaAirPwfJumpTgt(al_vec_ref(blocks, p), blkidx, 1n);
+  if ((pairp(jp1) && numberp(head(jp1)) && al_equal(xaAirPwfVar(head(tail(jp1))), v))) {
+    return cons(head(jp1), null);
+  } else {
+    const jp0 = xaAirPwfJumpTgt(al_vec_ref(blocks, p), blkidx, 0n);
+    const p2 = ((pairp(jp0) && numberp(head(jp0))) ? head(jp0) : null);
+    const ep = (((p2 === null) || irr.has(p2)) ? null : xaAirPwfSolePred(preds, p2));
+    const b2 = ((pairp(ep) && (nth(0n, ep) === p)) ? al_vec_ref(blocks, p2) : null);
+    const jp2 = ((b2 === null) ? null : xaAirPwfJumpTgt(b2, blkidx, 1n));
+    if ((pairp(jp2) &&
+      numberp(head(jp2)) &&
+      al_equal(xaAirPwfVar(head(tail(jp2))), v) &&
+      (xaAirBlkParams(b2) === null) &&
+      (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b2), "handler")))) &&
+      al_truthy(xaAirPwfChainInstsOkP(xaAirBlkInsts(b2), 0n, xaAirVNinsts(xaAirBlkInsts(b2)))))) {
+      return cons(head(jp2), p2);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Join info `(j-id j-param p-extra-or-nil)` of site `s` when `P` (1 or 2 blocks) and `F` join into 2-pred val-param `J`. */
+// local
+function xaAirPwfSiteJoin(s, blocks, blkidx, preds, irr) {
+  const p = nth(2n, s);
+  const f = nth(3n, s);
+  const v = nth(4n, s);
+  const pt = xaAirPwfPTail(p, v, blocks, blkidx, preds, irr);
+  const jf = xaAirPwfJumpTgt(al_vec_ref(blocks, f), blkidx, 1n);
+  if ((pairp(pt) && pairp(jf) && numberp(head(jf)) && al_equal(head(pt), head(jf)))) {
+    const j = head(pt);
+    const jb = al_vec_ref(blocks, j);
+    const ps = xaAirBlkParams(jb);
+    const es = (preds.get(j) ?? null);
+    if (((xaListLen(ps) === 1n) &&
+      al_equal(al_str(xaAirVParamType(head(ps))), "val") &&
+      (xaListLen(es) === 2n) &&
+      (!irr.has(j)) &&
+      (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(jb), "handler")))))) {
+      return [j, xaAirVParamName(head(ps)), tail(pt)];
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Next site `(s2 j-in j-out p2-extra-or-nil)` linked after `s` through `J` (and optional `J -> H2`), else nil. */
+// local
+function xaAirPwfChainNext(s, blocks, blkidx, preds, irr, uses, hsite) {
+  const jn = xaAirPwfSiteJoin(s, blocks, blkidx, preds, irr);
+  if ((jn === null)) {
+    return null;
+  } else {
+    const j = nth(0n, jn);
+    const vj = nth(1n, jn);
+    const jb = al_vec_ref(blocks, j);
+    const ji = xaAirBlkInsts(jb);
+    const jni = xaAirVNinsts(ji);
+    const s2a = (hsite.get(j) ?? null);
+    const h2 = ((!(s2a === null)) ? j : (al_truthy(xaAirPwfChainInstsOkP(ji, 0n, jni)) ? (() => {
+      const jt = xaAirPwfJumpTgt(jb, blkidx, 0n);
+      const t0 = (pairp(jt) ? head(jt) : null);
+      const ep = ((numberp(t0) && (!irr.has(t0))) ? xaAirPwfSolePred(preds, t0) : null);
+      if ((numberp(t0) &&
+        (!((hsite.get(t0) ?? null) === null)) &&
+        pairp(ep) &&
+        (nth(0n, ep) === j) &&
+        (xaAirBlkParams(al_vec_ref(blocks, t0)) === null) &&
+        (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, t0)), "handler")))))) {
+        return t0;
+      } else {
+        return null;
+      }
+    })() : null));
+    const s2 = ((h2 === null) ? null : (hsite.get(h2) ?? null));
+    if (((s2 === null) ||
+      (h2 === nth(0n, s)) ||
+      (!(al_equal(nth(4n, s2), vj))) ||
+      (!(al_eq(nth(5n, s2), nth(5n, s)))) ||
+      irr.has(nth(2n, s2)) ||
+      al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, nth(2n, s2))), "handler")))) {
+      return null;
+    } else {
+      const jn2 = xaAirPwfSiteJoin(s2, blocks, blkidx, preds, irr);
+      const hb2 = al_vec_ref(blocks, h2);
+      const hi2 = xaAirBlkInsts(hb2);
+      const hn2 = xaAirVNinsts(hi2);
+      const k2 = xaAirPwfSbTail(hi2, xaAirPwfVar(head(xaAirTermArgs(xaAirBlkTerm(hb2)))), uses);
+      const pi2 = xaAirBlkInsts(al_vec_ref(blocks, nth(2n, s2)));
+      if (((!(jn2 === null)) &&
+        (!(nth(0n, jn2) === j)) &&
+        al_truthy(xaAirPwfChainInstsOkP(hi2, 0n, al_wrap((hn2 - k2)))) &&
+        al_truthy(xaAirPwfChainInstsOkP(pi2, 0n, xaAirVNinsts(pi2))))) {
+        return [s2, j, nth(0n, jn2), nth(2n, jn2)];
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Map `h -> site` for all sites. */
+// local
+function xaAirPwfHsiteMap(sites, m) {
+  if ((sites === null)) {
+    return m;
+  } else {
+    return xaAirPwfHsiteMap(tail(sites), mapPut(m, nth(0n, head(sites)), head(sites)));
+  }
+}
+
+/** Build edge maps `(next-m . prev-m)` over `sites` keyed by site `h`. */
+// local
+function xaAirPwfChainEdges(sites, blocks, blkidx, preds, irr, uses, hsite, nm, pm) {
+  if ((sites === null)) {
+    return cons(nm, pm);
+  } else {
+    const s = head(sites);
+    const nx = xaAirPwfChainNext(s, blocks, blkidx, preds, irr, uses, hsite);
+    if ((nx === null)) {
+      return xaAirPwfChainEdges(tail(sites), blocks, blkidx, preds, irr, uses, hsite, nm, pm);
+    } else {
+      return xaAirPwfChainEdges(tail(sites), blocks, blkidx, preds, irr, uses, hsite, mapPut(nm, nth(0n, s), nx), mapPut(pm, nth(0n, head(nx)), true));
+    }
+  }
+}
+
+/** Follow chain links from `s` into `((s j-in j-out p2-extra) ...)`, returning list in order. */
+// local
+function xaAirPwfChainWalk(s, nm, seen, acc) {
+  const nx = (nm.get(nth(0n, s)) ?? null);
+  if (((nx === null) || seen.has(nth(0n, head(nx))))) {
+    return reverse(acc);
+  } else {
+    return xaAirPwfChainWalk(head(nx), nm, mapPut(seen, nth(0n, head(nx)), true), cons(nx, acc));
+  }
+}
+
+/** Block IDs belonging to tail steps `steps` (`((s_i j_prev j_out p_extra) ...)`), deduplicated for local-use counting. */
+// local
+function xaAirPwfChainBlks(steps, acc) {
+  if ((steps === null)) {
+    return acc;
+  } else {
+    const st = head(steps);
+    const s = nth(0n, st);
+    const jp = nth(1n, st);
+    const px = nth(3n, st);
+    const h = nth(0n, s);
+    const acc0 = ((px === null) ? acc : cons(px, acc));
+    const acc1 = cons(h, cons(nth(1n, s), cons(nth(2n, s), cons(nth(3n, s), acc0))));
+    const acc2 = ((jp === h) ? acc1 : cons(jp, acc1));
+    return xaAirPwfChainBlks(tail(steps), xaRevPrepend(nth(6n, s), acc2));
+  }
+}
+
+/** True when every dst defined in `insts[i..n)` has all function uses inside `lu`. */
+// local
+function xaAirPwfChainNoescInsts(insts, i, n, uses, lu) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const d = xaAirPwfDst(xaAirVInstAt(insts, i));
+    if (((!(d === null)) && (!(al_equal((uses.get(d) ?? null), (lu.get(d) ?? null)))))) {
+      return null;
+    } else {
+      return xaAirPwfChainNoescInsts(insts, al_wrap((i + 1n)), n, uses, lu);
+    }
+  }
+}
+
+/** True when no SSA value defined in cloned `J_prev`/`H_i`/`P_i`/`P_extra` of `steps` escapes outside `lu`. */
+// local
+function xaAirPwfChainNoescP(steps, blocks, uses, lu) {
+  if ((steps === null)) {
+    return true;
+  } else {
+    const st = head(steps);
+    const s = nth(0n, st);
+    const jp = nth(1n, st);
+    const px = nth(3n, st);
+    const h = nth(0n, s);
+    const ji = ((jp === h) ? null : xaAirBlkInsts(al_vec_ref(blocks, jp)));
+    const hb = al_vec_ref(blocks, h);
+    const hi = xaAirBlkInsts(hb);
+    const hn = xaAirVNinsts(hi);
+    const k = xaAirPwfSbTail(hi, xaAirPwfVar(head(xaAirTermArgs(xaAirBlkTerm(hb)))), uses);
+    const pi = xaAirBlkInsts(al_vec_ref(blocks, nth(2n, s)));
+    const pxi = ((px === null) ? null : xaAirBlkInsts(al_vec_ref(blocks, px)));
+    if ((al_equal((uses.get(nth(4n, s)) ?? null), (lu.get(nth(4n, s)) ?? null)) &&
+      ((ji === null) || al_truthy(xaAirPwfChainNoescInsts(ji, 0n, xaAirVNinsts(ji), uses, lu))) &&
+      al_truthy(xaAirPwfChainNoescInsts(hi, 0n, al_wrap((hn - k)), uses, lu)) &&
+      al_truthy(xaAirPwfChainNoescInsts(pi, 0n, xaAirVNinsts(pi), uses, lu)) &&
+      ((pxi === null) || al_truthy(xaAirPwfChainNoescInsts(pxi, 0n, xaAirVNinsts(pxi), uses, lu))))) {
+      return xaAirPwfChainNoescP(tail(steps), blocks, uses, lu);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Clone `insts[i..n)` with fresh `pfc_*` destinations, operand map `sub`, and rewritten `len-of` facts, returning `(rev-acc sub fl)`. */
+// local
+function xaAirPwfCloneInsts(insts, i, n, sub, fl, acc) {
+  if ((i >= n)) {
+    return [acc, sub, fl];
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const nargs = xaAirOptSubstOps(xaAirInstArgs(ins), sub, null);
+    const fs = xaAirInstFacts(ins);
+    const nfs = (
+      (pairp(fs) && al_truthy(xaAirOptSubstFactsNeedP(fs, sub)))
+        ? xaAirOptSubstFacts(fs, sub, null)
+        : fs
+    );
+    if ((ds === null)) {
+      return xaAirPwfCloneInsts(insts, al_wrap((i + 1n)), n, sub, fl, cons(xaAirMkInst(null, xaAirInstOp(ins), nargs, nfs, xaAirInstSrc(ins), xaAirInstAttrs(ins)), acc));
+    } else {
+      const d0 = head(ds);
+      const old = xaAirVDstName(d0);
+      const fr = xaAirPwfFresh("pfc_", fl);
+      const nw = head(fr);
+      const ni = xaAirMkInst(
+        [[nw, xaAirVDstType(d0)]],
+        xaAirInstOp(ins),
+        nargs,
+        nfs,
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      );
+      return xaAirPwfCloneInsts(insts, al_wrap((i + 1n)), n, mapPut(sub, old, [sym("var"), nw]), tail(fr), cons(ni, acc));
+    }
+  }
+}
+
+/** Append cloned `J_prev`/`H_i`/`P_i`/`P_extra` instructions of `steps` onto `acc` (reversed), mapping `v_i -> v0`. */
+// local
+function xaAirPwfFuseSteps(steps, blocks, uses, v0, sub, fl, acc, lastJ) {
+  if ((steps === null)) {
+    return [acc, fl, lastJ];
+  } else {
+    const st = head(steps);
+    const s = nth(0n, st);
+    const jp = nth(1n, st);
+    const px = nth(3n, st);
+    const h = nth(0n, s);
+    const sub0 = mapPut(sub, nth(4n, s), [sym("var"), v0]);
+    const r0 = (
+      (jp === h)
+        ? [acc, sub0, fl]
+        : (() => {
+          const ji = xaAirBlkInsts(al_vec_ref(blocks, jp));
+          return xaAirPwfCloneInsts(ji, 0n, xaAirVNinsts(ji), sub0, fl, acc);
+        })()
+    );
+    const hb = al_vec_ref(blocks, h);
+    const hi = xaAirBlkInsts(hb);
+    const hn = xaAirVNinsts(hi);
+    const k = xaAirPwfSbTail(hi, xaAirPwfVar(head(xaAirTermArgs(xaAirBlkTerm(hb)))), uses);
+    const r1 = xaAirPwfCloneInsts(hi, 0n, al_wrap((hn - k)), nth(1n, r0), nth(2n, r0), nth(0n, r0));
+    const pi = xaAirBlkInsts(al_vec_ref(blocks, nth(2n, s)));
+    const r2 = xaAirPwfCloneInsts(pi, 0n, xaAirVNinsts(pi), nth(1n, r1), nth(2n, r1), nth(0n, r1));
+    const r3 = (
+      (px === null)
+        ? r2
+        : (() => {
+          const pxi = xaAirBlkInsts(al_vec_ref(blocks, px));
+          return xaAirPwfCloneInsts(pxi, 0n, xaAirVNinsts(pxi), nth(1n, r2), nth(2n, r2), nth(0n, r2));
+        })()
+    );
+    return xaAirPwfFuseSteps(tail(steps), blocks, uses, v0, nth(1n, r3), nth(2n, r3), nth(0n, r3), nth(2n, st));
+  }
+}
+
+/** Fuse straight-line chains (`>= 3` sites) in `sites` into single check-free fast-path blocks (`(hmap . fl)`). */
+// local
+function xaAirPwfFuseLoop(sites, blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl) {
+  if ((sites === null)) {
+    return cons(hmap, fl);
+  } else {
+    const s = head(sites);
+    const h = nth(0n, s);
+    if ((pm.has(h) || (!nm.has(h)))) {
+      return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
+    } else {
+      const steps = xaAirPwfChainWalk(s, nm, mapPut(new Map(), h, true), null);
+      if ((xaListLen(steps) < 2n)) {
+        return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
+      } else {
+        const cbs = xaAirPwfChainBlks(steps, null);
+        const lu = xaAirPwfLocalUses(blocks, cbs, new Map());
+        const jn1 = xaAirPwfSiteJoin(s, blocks, blkidx, preds, irr);
+        if (((jn1 === null) || (!(al_truthy(xaAirPwfChainNoescP(steps, blocks, uses, lu)))))) {
+          return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
+        } else {
+          const p1 = ((nth(2n, jn1) === null) ? nth(2n, s) : nth(2n, jn1));
+          const pb1 = al_vec_ref(blocks, p1);
+          const pi1 = xaAirBlkInsts(pb1);
+          const v0 = nth(4n, s);
+          const initAcc = xaAirOptLicmVecToList(pi1, al_wrap((xaAirVNinsts(pi1) - 1n)), null);
+          const fr = xaAirPwfFuseSteps(steps, blocks, uses, v0, new Map(), fl, reverse(initAcc), -1n);
+          const jk = nth(2n, fr);
+          const nterm = xaAirMkTerm(
+            "jump",
+            [[sym("blk-ref"), xaAirBlkName(al_vec_ref(blocks, jk)), [[sym("var"), v0]]]],
+            xaAirTermSrc(xaAirBlkTerm(pb1)),
+            null
+          );
+          const np1 = xaAirMkBlk(
+            p1,
+            xaAirBlkName(pb1),
+            xaAirBlkParams(pb1),
+            xaAirListToVec(reverse(nth(0n, fr))),
+            nterm,
+            xaAirBlkAttrs(pb1)
+          );
+          const hm1 = mapPut(xaAirPwfColdIds(cbs, blocks, hmap), p1, np1);
+          return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hm1, nth(1n, fr));
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Fuse straight-line chains of `>= 3` inline FBIP updates on one container into a single check-free fast block
+ * (slow path falls through the untouched original chain, marked `"pwf-cold"`). Returns `fn` unchanged if none match.
+ */
+function xaAirPwfFuseChains(fn, blocks, nb, blkidx, preds, irr, uses, sites) {
+  const hsite = xaAirPwfHsiteMap(sites, new Map());
+  const ep = xaAirPwfChainEdges(sites, blocks, blkidx, preds, irr, uses, hsite, new Map(), new Map());
+  if ((al_len(head(ep)) === 0n)) {
+    return fn;
+  } else {
+    const fr = xaAirPwfFuseLoop(sites, blocks, blkidx, preds, irr, uses, head(ep), tail(ep), new Map(), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()]);
+    if ((al_len(head(fr)) === 0n)) {
+      return fn;
+    } else {
+      return xaAirOptLCfgDce(xaAirOptRebuildFn(fn, xaAirPwfAssemble(blocks, 0n, nb, head(fr), null, null)));
+    }
+  }
+}
+
+/**
+ * Loop BCE fixtures: a tagged-IV vector loop (versioned), a loop-varying vector (kept), a long exit continuation
+ * reading header values (exit repair), and a shared exit path (cloned with the header's dominator subtree).
+ */
+function xaAirOptLoopStBceSrc() {
+  return ("  (func lp_bce ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) -> (val)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) (jump (hdr i acc)))\n" + "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header) (= (x i64) (l.val.bits bi))\n" + "      (= (lim i64) (l.val.bits n)) (= (c b1) (l.lt x lim)) (br c body done)) (block body ()\n" + "      (= (x8 i64) (l.add x (i 8))) (= (nx val) (l.fix.word x8) (attr tag0 t)) (= (ix i64) (l.sar x (i 3)))\n" + "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult ix ln)) (br ok rd oob)) (block rd ()\n" + "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11))) (= (ws i64) (l.shl w (i 3)))\n" + "      (= (ab i64) (l.val.bits ba)) (= (s i64) (l.add ab ws)) (= (na val) (l.fix.word s) (attr tag0 t))\n" + "      (jump (hdr nx na))) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret ba)))\n" + "  (func lp_var ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64)) (jump (hdr (i 0) (i 0) v)))\n" + "    (block hdr ((i i64) (acc i64) (cv val ((kind i64-vec)))) (attrs loop-header) (= (c b1) (l.lt i n))\n" + "      (br c body done)) (block body () (= (ln i64) (l.load (type i64) cv (i 3))) (= (ok b1) (l.ult i ln))\n" + "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) cv i (i 8) (i 11)))\n" + "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2 w))) (block oob () (attrs cold)\n" + "      (trap (sym bounds))) (block done () (ret acc)))\n" + "  (func lp_exit ((v val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (n i64)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n" + "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult i ln)) (br ok rd oob)) (block rd ()\n" + "      (= (e i64) (l.loadx (type i64) v i (i 8) (i 11))) (= (a2 i64) (l.add acc e))\n" + "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold) (trap (sym bounds)))\n" + "    (block done () (= (r i64) (l.add acc i)) (jump (lc0 r)))\n" + xaAirOptLoopStChain(0n, 44n, "") + "    (block fin ((r2 i64)) (ret r2))) (func lp_pass ((v val ((kind i64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (n i64))\n" + "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n" + "      (br c body done)) (block body () (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult i ln))\n" + "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v i (i 8) (i 11))) (= (z b1) (l.eq e (i 0)))\n" + "      (br z pass cont)) (block pass () (jump done)) (block cont () (= (a2 i64) (l.add acc e))\n" + "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold) (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret acc)))\n");
+}
+
+/**
+ * A chain of `n` pass-through blocks `lc<k>` forwarding one `i64` to `fin`, so the exit continuation of `lp_exit` is
+ * too large to clone and the exit-parameter repair runs instead.
+ */
+/** @param {bigint} k @param {bigint} n */
+function xaAirOptLoopStChain(k, n, acc) {
+  if ((k >= n)) {
+    return acc;
+  } else {
+    const nxt = ((al_wrap((k + 1n)) === n) ? "fin" : ("lc" + numberToString(al_wrap((k + 1n)))));
+    return xaAirOptLoopStChain(al_wrap((k + 1n)), n, (acc + ("    (block lc" + (numberToString(k) + (" ((x" + (numberToString(k) + (" i64))\n      (jump (" + (nxt + (" x" + (numberToString(k) + ")))\n"))))))))));
+  }
+}
+
+/**
+ * Strength-reduction and unrolling fixtures: `i * 24` beside a store (reduced, not unrolled), the variant `i * i`
+ * beside a store (kept), a tiny pure loop (unrolled 4x), and a zero-step loop (untouched).
+ */
+function xaAirOptLoopStSrSrc() {
+  return ("  (func lp_lsr ((p ptr) (n i64)) -> (i64) (attrs (effects read write trap div noreturn) loop-opt)\n" + "    (block entry ((p ptr) (n i64)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n" + "      (= (tm i64) (l.mul i (i 24))) (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2)\n" + "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n" + "  (func lp_sqr ((p ptr) (n i64)) -> (i64) (attrs (effects read write trap div noreturn) loop-opt)\n" + "    (block entry ((p ptr) (n i64)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n" + "      (= (tm i64) (l.mul i i)) (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2)\n" + "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n" + "  (func lp_unroll ((n i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((n i64))\n" + "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n" + "      (br c body done)) (block body () (= (sq i64) (l.mul i i)) (= (a2 i64) (l.add acc sq))\n" + "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n" + "  (func lp_step0 ((n i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((n i64))\n" + "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n" + "      (br c body done)) (block body () (= (sq i64) (l.mul i i)) (= (a2 i64) (l.add acc sq))\n" + "      (= (i2 i64) (l.add i (i 0))) (jump (hdr i2 a2))) (block done ()\n" + "      (ret acc)))\n");
+}
+
+/**
+ * Writable-versioning fixtures (inverted `l.ge` guards): an f64 fill through an inline setter site on a
+ * loop-carried vector (versioned, its sandbox, ownership and bounds checks forced in the fast clone), the same fill
+ * with an allocation in the body (bounds versioned, ownership checks kept), the fill over constant bounds 0..100 with
+ * a loop-invariant `l.fadd` (the short-trip test folds, so LICM hoists the invariant into the dispatch's second block,
+ * which ACR revocation must keep), and an i64 IV read loop with `j + 2` and `m - i` indices (both checks versioned).
+ */
+function xaAirOptLoopStWfSrc() {
+  return (xaAirOptLoopStFill("lp_wf", "(v val ((kind f64-vec))) (i val (fix)) (n val (fix))", "(jump (hdr v i))", "(= (lim i64) (l.val.bits n))", "lim", "(= (fv f64) (l.cvt.f64.i64 ix))", "") + xaAirOptLoopStFill("lp_wfa", "(v val ((kind f64-vec))) (i val (fix)) (n val (fix))", "(jump (hdr v i))", "(= (lim i64) (l.val.bits n))", "lim", "(= (fv f64) (l.cvt.f64.i64 ix))", "(= (junk ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) junk (i 8) fv) (= (jv val) (l.tag junk (i 5)))") + xaAirOptLoopStFill("lp_const", "(v val ((kind f64-vec))) (scale f64)", "(= (z val) (l.fix.word (i 0)) (attr tag0 t)) (jump (hdr v z))", "", "(i 100)", "(= (fv0 f64) (l.cvt.f64.i64 ix)) (= (fv1 f64) (l.fadd scale (f 1.25))) (= (fv f64) (l.fmul fv0 fv1))", "") + xaAirOptLoopStScaledSrc() + xaAirOptLoopStR4Src() + "  (func lp_off ((v val ((kind i64-vec))) (m i64) (n i64)) -> (i64)\n" + "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (m i64) (n i64))\n" + "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n))\n" + "      (br c done body)) (block body () (= (j i64) (l.add i (i 2))) (= (ln i64) (l.load (type i64) v (i 3)))\n" + "      (= (ok b1) (l.ult j ln)) (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v j (i 8) (i 11)))\n" + "      (= (k i64) (l.sub m i)) (= (ok2 b1) (l.ult k ln)) (br ok2 rd2 oob)) (block rd2 ()\n" + "      (= (e2 i64) (l.loadx (type i64) v k (i 8) (i 11))) (= (a2 i64) (l.add acc e)) (= (a3 i64) (l.add a2 e2))\n" + "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a3))) (block oob () (attrs cold) (trap (sym bounds)))\n" + "    (block done () (ret acc))) (func lp_big ((p ptr) (n i64)) -> (i64)\n" + "    (attrs (effects read write trap div noreturn) loop-opt) (block entry ((p ptr) (n i64))\n" + "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n" + "      (br c body done)) (block body () (= (tm i64) (l.mul i (i -8116567392432202711)))\n" + "      (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2) (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2))) (block done ()\n" + "      (ret acc)))\n");
+}
+
+/**
+ * f64 fill fixture `name` (xa-air-opt-loop-st-wf-src) through an inline setter site: parameters `ps`, entry text
+ * `ent`, header limit operand `lim` defined by `ld`, value text `fv` defining `fv`, and extra in-place block text `st`.
+ */
+function xaAirOptLoopStFill(name, ps, ent, ld, lim, fv, st) {
+  return ("  (func " + name + " (" + ps + ") -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry (" + ps + ")\n      " + ent + ")\n" + "    (block hdr ((out val ((kind f64-vec))) (bi val (fix))) (attrs loop-header)\n" + "      (= (x i64) (l.val.bits bi)) " + ld + "\n" + "      (= (c b1) (l.ge x " + lim + "))\n" + "      (br c done body))\n" + "    (block body ()\n" + "      (= (ix i64) (l.sar x (i 3))) " + fv + "\n" + "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n" + "      (= (sok b1) (l.ne sb (i 2)))\n" + "      (br sok probe slow))\n" + "    (block probe ()\n" + "      (= (vw i64) (l.val.bits out))\n" + "      (= (ob i64) (l.sub vw (i 5)))\n" + "      (= (own i64) (call.rt (sym rt_w1d_vec_writable) ob))\n" + "      (= (wok b1) (l.ne own (i 0)))\n" + "      (br wok bnd slow))\n" + "    (block bnd ()\n" + "      (= (ln i64) (l.load (type i64) out (i 3)))\n" + "      (= (inb b1) (l.ult ix ln))\n" + "      (br inb st slow))\n" + "    (block st ()\n      " + st + "\n" + "      (l.storex (type f64) out ix (i 8) (i 11) fv)\n" + "      (jump (join out)))\n" + "    (block slow () (attrs cold)\n" + "      (= (bx ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) bx (i 8) fv)\n" + "      (= (bv val) (l.tag bx (i 5)))\n" + "      (= (r val) (call.rt (sym rt_fbip_f64_vec_set) out bi bv))\n" + "      (jump (join r)))\n" + "    (block join ((o2 val))\n" + "      (= (x8 i64) (l.add x (i 8)))\n" + "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" + "      (jump (hdr o2 nx)))\n" + "    (block done ()\n" + "      (ret out)))\n");
+}
+
+/** A read checked on its raw tagged index against the length shifted left by 3, as packed reads lower: still versioned. */
+function xaAirOptLoopStScaledSrc() {
+  return ("  (func lp_scaled ((v val ((kind f64-vec))) (n val (fix))) -> (f64)\n" + "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind f64-vec))) (n val (fix)))\n" + "      (= (z val) (l.fix.word (i 0)) (attr tag0 t)) (jump (hdr z (f 0.0))))\n" + "    (block hdr ((bi val (fix)) (acc f64)) (attrs loop-header) (= (x i64) (l.val.bits bi))\n" + "      (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done body)) (block body ()\n" + "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ln8 i64) (l.shl ln (i 3))) (= (ok b1) (l.ult x ln8))\n" + "      (br ok rd oob)) (block rd () (= (e f64) (l.loadx (type f64) v x (i 1) (i 11)))\n" + "      (= (a2 f64) (l.fadd acc e)) (= (x8 i64) (l.add x (i 8))) (= (nx val) (l.fix.word x8) (attr tag0 t))\n" + "      (jump (hdr nx a2))) (block oob () (attrs cold) (trap (sym bounds))) (block done ()\n" + "      (ret acc)))\n");
+}
+
+/**
+ * Guard-form fixtures: a two-latch radix-4-style loop (separated inner loop, IV guard below an invariant spine exit,
+ * nested invariant offsets `b + j + q`, invariant stride `3 * j * s`), an `l.eq` guard with an invariant index, and an
+ * inclusive offset guard `i + 2 <= n` over two coalesced reads: all versioned.
+ */
+function xaAirOptLoopStR4Src() {
+  return ("  (func lp_r4 ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64) (q i64) (s i64)) -> (i64)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64) (q i64) (s i64))\n" + "      (jump (hdr (i 0) (i 0) (i 0))))\n" + "    (block hdr ((b i64) (j i64) (acc i64)) (attrs loop-header) (= (c0 b1) (l.ge b n)) (br c0 done sp))\n" + "    (block sp () (= (c1 b1) (l.lt j q)) (br c1 body nxt))\n" + "    (block body () (= (i0 i64) (l.add b j)) (= (i1 i64) (l.add i0 q)) (= (i2 i64) (l.add i1 q))\n" + "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok0 b1) (l.ult i0 ln)) (br ok0 r0 oob))\n" + "    (block r0 () (= (e0 i64) (l.loadx (type i64) v i0 (i 8) (i 11))) (= (ok1 b1) (l.ult i1 ln)) (br ok1 r1 oob))\n" + "    (block r1 () (= (e1 i64) (l.loadx (type i64) v i1 (i 8) (i 11))) (= (ok2 b1) (l.ult i2 ln)) (br ok2 r2 oob))\n" + "    (block r2 () (= (e2 i64) (l.loadx (type i64) v i2 (i 8) (i 11))) (= (k i64) (l.mul j s))\n" + "      (= (k3 i64) (l.mul k (i 3))) (= (lw i64) (l.load (type i64) w (i 3))) (= (ok3 b1) (l.ult k3 lw)) (br ok3 r3 oob))\n" + "    (block r3 () (= (e3 i64) (l.loadx (type i64) w k3 (i 8) (i 11))) (= (a1 i64) (l.add acc e0))\n" + "      (= (a2 i64) (l.add a1 e1)) (= (a3 i64) (l.add a2 e2)) (= (a4 i64) (l.add a3 e3)) (= (j2 i64) (l.add j (i 1)))\n" + "      (jump (hdr b j2 a4)))\n" + "    (block nxt () (= (b2 i64) (l.add b q)) (jump (hdr b2 (i 0) acc)))\n" + "    (block oob () (attrs cold) (trap (sym bounds)))\n" + "    (block done () (ret acc)))\n" + xaAirOptLoopStG2("lp_eq", "(= (c b1) (l.eq i n)) (br c done body)", "m", "(= (i2 i64) (l.add i (i 1)))", "(i 0)") + xaAirOptLoopStG2("lp_inc", "(= (i2 i64) (l.add i (i 2))) (= (c b1) (l.le i2 n)) (br c body done)", "i", "", "(i 0)") + xaAirOptLoopStG2("lp_lmax", "(= (c b1) (l.le i (i 1152921504606846975))) (br c body done)", "i", "(= (i2 i64) (l.add i (i 1)))", "m") + xaAirOptLoopStG2("lp_lmin", "(= (i2 i64) (l.add i (i 1))) (= (c b1) (l.le i2 (i -1152921504606846976))) (br c body done)", "i", "", "m") + "  (func lp_tagent ((a val) (v val ((kind i64-vec))) (base i64) (n i64)) -> (i64)\n" + "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((a val) (v val ((kind i64-vec))) (base i64) (n i64)) (attrs loop-header)\n" + "      (= (ab i64) (l.val.bits a)) (= (at i64) (l.and ab (i 7))) (= (isfix b1) (l.eq at (i 0)))\n" + "      (br isfix (entry a v base n) (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done))\n" + "    (block body () (= (bits i64) (l.val.bits a)) (= (off i64) (l.sub bits base)) (= (idx i64) (l.add i off))\n" + "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult idx ln)) (br ok rd oob))\n" + "    (block rd () (= (e i64) (l.loadx (type i64) v idx (i 8) (i 11))) (= (junk ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type i64) junk (i 8) e) (= (jv val) (l.tag junk (i 5)))\n" + "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block oob () (attrs cold) (trap (sym bounds)))\n" + "    (block done () (ret acc)))\n");
+}
+
+/**
+ * i64 read loop `name` of xa-air-opt-loop-st-r4-src from IV value `i0`: header text `hd`, reads at `ia` and `ia + 1`,
+ * and the latch passing `i2` (defined by `nx` unless the header defines it).
+ */
+function xaAirOptLoopStG2(name, hd, ia, nx, i0) {
+  return ("  (func " + name + " ((v val ((kind i64-vec))) (m i64) (n i64)) -> (i64)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (m i64) (n i64)) (jump (hdr " + i0 + " (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) " + hd + ")\n" + "    (block body () (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult " + ia + " ln)) (br ok rd oob))\n" + "    (block rd () (= (e i64) (l.loadx (type i64) v " + ia + " (i 8) (i 11))) (= (j i64) (l.add " + ia + " (i 1)))\n" + "      (= (ok2 b1) (l.ult j ln)) (br ok2 rd2 oob))\n" + "    (block rd2 () (= (e2 i64) (l.loadx (type i64) v j (i 8) (i 11))) (= (a2 i64) (l.add acc e))\n" + "      (= (a3 i64) (l.add a2 e2)) " + nx + " (jump (hdr i2 a3)))\n" + "    (block oob () (attrs cold) (trap (sym bounds)))\n" + "    (block done () (ret acc)))\n");
+}
+
+/** Number of instructions with opcode `op` in insts[i..n). */
+/** @param {bigint} i @param {bigint} n @param {bigint} acc */
+function xaAirOptLoopStNopInsts(insts, i, n, op, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else if (al_equal(xaAirOptLicmOpstr(xaAirInstOp(al_vec_ref(insts, i))), op)) {
+    return xaAirOptLoopStNopInsts(insts, al_wrap((i + 1n)), n, op, al_wrap((acc + 1n)));
+  } else {
+    return xaAirOptLoopStNopInsts(insts, al_wrap((i + 1n)), n, op, acc);
+  }
+}
+
+/** Number of instructions with opcode `op` (a string) or blocks with attribute `op` (a symbol) in blocks b..nb-1. */
+/** @param {bigint} b @param {bigint} nb @param {bigint} acc */
+function xaAirOptLoopStCount(blocks, b, nb, op, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    return xaAirOptLoopStCount(blocks, al_wrap((b + 1n)), nb, op, xaAirOptLoopStBlkCount(al_vec_ref(blocks, b), op, acc));
+  }
+}
+
+/** Adds one block's share of xa-air-opt-loop-st-count to a count. */
+/** @param {bigint} acc */
+function xaAirOptLoopStBlkCount(blk, op, acc) {
+  if (stringp(op)) {
+    return xaAirOptLoopStNopInsts(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), op, acc);
+  } else if (al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), al_str(op)))) {
+    return al_wrap((acc + 1n));
+  } else {
+    return acc;
+  }
+}
+
+/** Count of `op` (see xa-air-opt-loop-st-count) in function `fname` of module `m`, or -1 when it is missing. */
+function xaAirOptLoopStN(m, fname, op) {
+  const fn = xaAirOptLicmStFindFn(m, fname);
+  if ((fn === null)) {
+    return -1n;
+  } else {
+    return xaAirOptLoopStCount(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), op, 0n);
+  }
+}
+
+/** P9 loop-v2 fixtures: nested loop `kind`+`len-of` propagation, affine reverse scan `n-1-i`, and direct `f64-vec` sub map. */
+function xaAirOptLoopStV2Src() {
+  return ("  (func lp_nested ((v val ((kind i64-vec))) (rows i64) (cols i64)) -> (i64)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (rows i64) (cols i64))\n" + "      (= (ln0 i64) (l.load (type i64) v (i 3)) (facts (len-of v))) (jump (ohdr (i 0) (i 0) v ln0)))\n" + "    (block ohdr ((r i64) (acc i64) (ov val) (oln i64)) (attrs loop-header) (= (oc b1) (l.lt r rows))\n" + "      (br oc op_in odone)) (block op_in () (= (base i64) (l.mul r cols)) (jump (ihdr (i 0) acc ov oln)))\n" + "    (block ihdr ((c i64) (iacc i64) (iv val) (iln i64)) (attrs loop-header) (= (ic b1) (l.lt c cols))\n" + "      (br ic ibody idon)) (block ibody () (= (idx i64) (l.add base c)) (= (ok b1) (l.ult idx iln))\n" + "      (br ok ird ioob)) (block ird () (= (e i64) (l.loadx (type i64) iv idx (i 8) (i 11)))\n" + "      (= (ia2 i64) (l.add iacc e)) (= (c2 i64) (l.add c (i 1))) (jump (ihdr c2 ia2 iv iln)))\n" + "    (block ioob () (attrs cold) (trap (sym bounds))) (block idon () (= (r2 i64) (l.add r (i 1)))\n" + "      (jump (ohdr r2 iacc ov oln))) (block odone () (ret acc)))\n" + "  (func lp_rev ((v val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (n i64)) (= (nm1 i64) (l.sub n (i 1))) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n" + "      (= (ri i64) (l.sub nm1 i)) (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult ri ln))\n" + "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v ri (i 8) (i 11)))\n" + "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold)\n" + "      (trap (sym bounds))) (block done () (ret acc)))\n" + "  (func lp_fsub ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write trap div noreturn) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0)))) (block hdr ((i i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done))\n" + "    (block body () (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n" + "      (= (xb f64) (l.loadx (type f64) b i (i 8) (i 11))) (= (df f64) (l.fsub xa xb))\n" + "      (l.storex (type f64) d i (i 8) (i 11) df) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2))) (block done ()\n" + "      (ret d)))\n");
+}
+
+/**
+ * Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
+ * parse error message.
+ */
+function xaAirOptLoopStMod() {
+  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + (xaAirOptLoopStV2Src() + (xaAirOptLoopStWfSrc() + (xaAirOptLvStSrc() + ")\n"))))));
+  const pr = xaAirParseStr(src);
+  if (al_truthy(xaAirErrP(pr))) {
+    return tail(pr);
+  } else {
+    const m = xaAirOptLoopMod(tail(pr));
+    const v0 = xaAirVerifyModOpts(tail(pr), true);
+    const v1 = xaAirVerifyModOpts(m, true);
+    return [tail(pr), m, al_bool((!(head(v0) === null))), al_bool((!(head(v1) === null)))];
+  }
+}
+
+/**
+ * Debugging entry (`alien-compiler --call xa-air-opt-loop-dump --file-arg f.air`): the loop pass applied to an AIR
+ * module text, printed back, or the parse error.
+ */
+function xaAirOptLoopDump(src) {
+  const pr = xaAirParseStr(src);
+  if (al_truthy(xaAirErrP(pr))) {
+    return tail(pr);
+  } else {
+    return xaAirPrintMod(xaAirOptLoopMod(tail(pr)));
+  }
+}
+
+/** The `lp_bce` fixture without its `loop-opt` attribute is returned unchanged. */
+function xaAirOptLoopStNoattr(m0) {
+  const fn = xaAirOptLicmStFindFn(m0, "lp_bce");
+  const bare = (
+    (fn === null)
+      ? null
+      : xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        xaAirFnBlocks(fn),
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        null
+      )
+  );
+  return (al_bool((!(bare === null))) && al_eq(xaAirOptLoopFn(bare), bare));
+}
+
+/** True when adding `extra-attr` to fixture `fname` prevents `xa-air-opt-loop-fn` from emitting `op`. */
+function xaAirOptLoopStAttrNovec(m0, fname, extraAttr, op) {
+  const fn = xaAirOptLicmStFindFn(m0, fname);
+  const fn1 = (
+    (fn === null)
+      ? null
+      : xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        xaAirFnBlocks(fn),
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        cons(extraAttr, xaAirFnAttrs(fn))
+      )
+  );
+  const out = ((fn1 === null) ? null : xaAirOptLoopFn(fn1));
+  return (
+    al_bool((!(out === null))) &&
+    al_bool((xaAirOptLoopStCount(xaAirFnBlocks(out), 0n, al_len(xaAirFnBlocks(out)), op, 0n) === 0n))
+  );
+}
+
+/**
+ * Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
+ * and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
+ */
+function xaAirOptLoopSelftest() {
+  const r = xaAirOptLoopStMod();
+  if ((!pairp(r))) {
+    return [("loop-parse: " + al_str(r))];
+  } else {
+    const m0 = nth(0n, r);
+    const m = nth(1n, r);
+    return xaAirOptLicmStFails(
+      [
+        xaAirOptLicmStCheck(nth(2n, r), "loop-fixture-verify"),
+        xaAirOptLicmStCheck(nth(3n, r), "loop-out-verify"),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_bce", "l.ult") === 1n)), "loop-bce-check-gone"),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_bce", sym("loop-header")) === 3n)),
+          "loop-bce-versioned-unrolled"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_bce", "v.add") === 1n)), "loop-bce-vec-add"),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_var", sym("loop-header")) === 1n)),
+          "loop-bce-variant-vec"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_exit", "l.ult") === 1n)),
+          "loop-bce-exit-repair"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_exit", sym("loop-header")) === 3n)),
+          "loop-bce-exit-versioned"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_exit", "v.add") === 1n)),
+          "loop-bce-exit-vec-add"
+        ),
+        xaAirOptLicmStCheck(xaAirOptLoopStNoattr(m0), "loop-no-attr"),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_pass", sym("loop-header")) === 2n)),
+          "loop-bce-shared-exit-cloned"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_pass", "l.ult") === 1n)),
+          "loop-bce-shared-exit-check-gone"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_lsr", "l.mul") === 0n)), "loop-lsr-mul-reduced"),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_lsr", sym("loop-header")) === 1n)),
+          "loop-lsr-no-unroll"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_sqr", "l.mul") === 1n)),
+          "loop-lsr-variant-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_unroll", sym("loop-header")) === 5n)),
+          "loop-unroll-4x"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_unroll", "l.mul") === 5n)), "loop-unroll-body"),
+        xaAirOptLicmStCheck(
+          al_eq(xaAirOptLicmStFindFn(m, "lp_step0"), xaAirOptLicmStFindFn(m0, "lp_step0")),
+          "loop-step0-untouched"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_nested", "l.ult") === 1n)),
+          "loop-nested-len-prop-bce"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_rev", "l.ult") === 1n)), "loop-affine-rev-bce"),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirOptLoopStN(m, "lp_fsub", "v.sub") === 2n)
+              ? xaAirOptLvStDualOk(m, "lp_fsub", 2n, 1n)
+              : null
+          ),
+          "loop-vec-fsub"
+        ),
+        xaAirOptLicmStCheck(xaAirOptLoopStAttrNovec(m0, "lp_bce", "no-loop-vec", "v.add"), "loop-novec-red"),
+        xaAirOptLicmStCheck(
+          xaAirOptLoopStAttrNovec(m0, "lp_fsub", "no-loop-vec", "v.sub"),
+          "loop-novec-map"
+        ),
+        xaAirOptLicmStCheck(
+          xaAirOptLoopStAttrNovec(m0, "lp_fsub", "acr-preempt", "v.sub"),
+          "loop-acr-nomap"
+        ),
+        xaAirOptLoopStWfChecks(m),
+        xaAirOptLvStChecks(m)
+      ],
+      null
+    );
+  }
+}
+
+/**
+ * Writable-versioning, offset-index and BigInt-immediate checks over the transformed fixtures, plus the ACR
+ * revocation of the versioned fill: nil when all pass, else the failure list.
+ */
+function xaAirOptLoopStWfChecks(m) {
+  const wf = xaAirOptLicmStFindFn(m, "lp_wf");
+  const uf = ((wf === null) ? null : xaAirOptLoopUnforceFn(wf));
+  const um = ((uf === null) ? null : xaAirMkMod(xaAirModName(m), xaAirModData(m), [uf], xaAirModAttrs(m)));
+  const cf = xaAirOptLicmStFindFn(m, "lp_const");
+  const ucf = ((cf === null) ? null : xaAirOptLoopUnforceFn(cf));
+  const ucm = ((ucf === null) ? null : xaAirMkMod(xaAirModName(m), xaAirModData(m), [ucf], xaAirModAttrs(m)));
+  return xaAirOptLicmStFails(
+    [
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_wf", sym("lv-wdisp")) === 1n)),
+        "loop-wf-dispatch"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_wf", sym("lv-wfh")) === 1n)),
+        "loop-wf-fast-header"
+      ),
+      xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_wf", "l.ult") === 1n)), "loop-wf-bounds-forced"),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_wf", "call.rt") === 3n)),
+        "loop-wf-probe-forced"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_wfa", sym("lv-wdisp")) === 0n)),
+        "loop-wf-alloc-kept"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_wfa", "l.ult") === 1n)),
+        "loop-wf-alloc-bounds-forced"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_wfa", "call.rt") === 4n)),
+        "loop-wf-alloc-probes-kept"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_off", "l.ult") === 2n)),
+        "loop-bce-offset-forms"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_off", sym("loop-header")) >= 2n)),
+        "loop-bce-offset-versioned"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_big", "l.mul") === 1n)),
+        "loop-lsr-bigint-imm-kept"
+      ),
+      xaAirOptLicmStCheck(
+        (
+          al_bool((xaAirOptLoopStN(m, "lp_r4", "l.ult") === 4n)) &&
+          al_bool((xaAirOptLoopStN(m, "lp_r4", sym("loop-header")) === 2n))
+        ),
+        "loop-bce-r4-split-spine"
+      ),
+      xaAirOptLicmStCheck(
+        (
+          al_bool((xaAirOptLoopStN(m, "lp_eq", "l.ult") === 2n)) &&
+          al_bool((xaAirOptLoopStN(m, "lp_eq", sym("loop-header")) === 2n))
+        ),
+        "loop-bce-eq-guard"
+      ),
+      xaAirOptLicmStCheck(
+        (
+          al_bool((xaAirOptLoopStN(m, "lp_inc", "l.ult") === 2n)) &&
+          al_bool((xaAirOptLoopStN(m, "lp_inc", sym("loop-header")) === 2n))
+        ),
+        "loop-bce-incl-offset-guard"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_lmax", sym("loop-header")) === 1n)),
+        "loop-bce-limit-max-no-wrap"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_lmin", sym("loop-header")) === 1n)),
+        "loop-bce-limit-min-no-wrap"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_tagent", sym("loop-header")) === 2n)),
+        "loop-entry-tag-test-not-proof"
+      ),
+      xaAirOptLicmStCheck(
+        (
+          al_bool((!(um === null))) &&
+          (
+            al_bool((xaAirOptLoopStN(um, "lp_wf", sym("lv-wfh")) === 0n)) &&
+            (
+              al_bool((xaAirOptLoopStN(um, "lp_wf", "call.rt") === 2n)) &&
+              al_bool((!(head(xaAirVerifyModOpts(um, true)) === null)))
+            )
+          )
+        ),
+        "loop-wf-acr-revoked"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_scaled", "l.ult") === 1n)),
+        "loop-bce-scaled-form"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_scaled", sym("loop-header")) >= 2n)),
+        "loop-bce-scaled-versioned"
+      ),
+      xaAirOptLicmStCheck(
+        al_bool((xaAirOptLoopStN(m, "lp_const", sym("lv-wdisp")) === 1n)),
+        "loop-wf-const-dispatch"
+      ),
+      xaAirOptLicmStCheck(
+        (
+          al_bool((!(ucm === null))) &&
+          (
+            al_bool((xaAirOptLoopStN(ucm, "lp_const", sym("lv-wfh")) === 0n)) &&
+            (
+              al_bool((xaAirOptLoopStN(ucm, "lp_const", "l.fadd") === 1n)) &&
+              al_bool((!(head(xaAirVerifyModOpts(ucm, true)) === null)))
+            )
+          )
+        ),
+        "loop-wf-const-acr-revoked"
+      )
+    ],
+    null
+  );
+}
+
+/** Build local `vname -> ins` map over instructions `insts[i..n)` of one block. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirOptLicmBlkDmap(insts, i, n, m) {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const dsts = xaAirInstDsts(ins);
+    return xaAirOptLicmBlkDmap(insts, al_wrap((i + 1n)), n, ((pairp(dsts) && (tail(dsts) === null)) ? mapPut(m, nth(0n, head(dsts)), ins) : m));
+  }
+}
+
+/** Worklist walk over `l.and` / `l.zext` / `l.ne 0` conjunction terms in `dmap`, returning `(ge0 . ltm)`. */
+// local
+/** @param {bigint} steps */
+function xaAirOptLicmConjFacts(wl, dmap, ge0, ltm, steps) {
+  if (((wl === null) || (steps <= 0n))) {
+    return cons(ge0, ltm);
+  } else {
+    const vn = head(wl);
+    const rest = tail(wl);
+    if ((!dmap.has(vn))) {
+      return xaAirOptLicmConjFacts(rest, dmap, ge0, ltm, al_wrap((steps - 1n)));
+    } else {
+      const ins = (dmap.get(vn) ?? null);
+      const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+      const as = xaAirInstArgs(ins);
+      if ((al_equal(op, "l.ne") &&
+        (xaListLen(as) === 2n) &&
+        al_truthy(xaAirOptLicmVarP(nth(0n, as))) &&
+        al_equal(xaAirOptLoopImm(nth(1n, as)), 0n))) {
+        return xaAirOptLicmConjFacts(cons(nth(1n, nth(0n, as)), rest), dmap, ge0, ltm, al_wrap((steps - 1n)));
+      } else if ((al_equal(op, "l.zext") && (xaListLen(as) === 2n) && al_truthy(xaAirOptLicmVarP(nth(1n, as))))) {
+        return xaAirOptLicmConjFacts(cons(nth(1n, nth(1n, as)), rest), dmap, ge0, ltm, al_wrap((steps - 1n)));
+      } else if ((al_equal(op, "l.and") &&
+        (xaListLen(as) === 2n) &&
+        al_truthy(xaAirOptLicmVarP(nth(0n, as))) &&
+        al_truthy(xaAirOptLicmVarP(nth(1n, as))))) {
+        return xaAirOptLicmConjFacts(cons(nth(1n, nth(0n, as)), cons(nth(1n, nth(1n, as)), rest)), dmap, ge0, ltm, al_wrap((steps - 1n)));
+      } else if ((al_equal(op, "l.ge") &&
+        (xaListLen(as) === 2n) &&
+        al_truthy(xaAirOptLicmVarP(nth(0n, as))) &&
+        al_truthy((() => {
+          const k = xaAirOptLoopImm(nth(1n, as));
+          return (numberp(k) && al_bool((k >= 0n)));
+        })()))) {
+        return xaAirOptLicmConjFacts(rest, dmap, mapPut(ge0, nth(1n, nth(0n, as)), true), ltm, al_wrap((steps - 1n)));
+      } else if ((al_equal(op, "l.lt") &&
+        (xaListLen(as) === 2n) &&
+        al_truthy(xaAirOptLicmVarP(nth(0n, as))) &&
+        al_truthy((() => {
+          const k = xaAirOptLoopImm(nth(1n, as));
+          return (numberp(k) && al_bool((k > 0n)));
+        })()))) {
+        const v = nth(1n, nth(0n, as));
+        const k = xaAirOptLoopImm(nth(1n, as));
+        const old = (ltm.get(v) ?? null);
+        return xaAirOptLicmConjFacts(rest, dmap, ge0, mapPut(ltm, v, ((numberp(old) && (old < k)) ? old : k)), al_wrap((steps - 1n)));
+      } else if ((al_equal(op, "l.ult") &&
+        (xaListLen(as) === 2n) &&
+        al_truthy(xaAirOptLicmVarP(nth(0n, as))) &&
+        al_truthy((() => {
+          const k = xaAirOptLoopImm(nth(1n, as));
+          return (numberp(k) && al_bool((k > 0n)));
+        })()))) {
+        const v = nth(1n, nth(0n, as));
+        const k = xaAirOptLoopImm(nth(1n, as));
+        const old = (ltm.get(v) ?? null);
+        return xaAirOptLicmConjFacts(rest, dmap, mapPut(ge0, v, true), mapPut(ltm, v, ((numberp(old) && (old < k)) ? old : k)), al_wrap((steps - 1n)));
+      } else {
+        return xaAirOptLicmConjFacts(rest, dmap, ge0, ltm, al_wrap((steps - 1n)));
+      }
+    }
+  }
+}
+
+/** Intersect `ge0` and `ltm` into `v -> K` (strictly proven `0 <= v < K`). */
+// local
+function xaAirOptLicmIbJoin(ks, ge0, ltm, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const v = head(ks);
+    return xaAirOptLicmIbJoin(tail(ks), ge0, ltm, (ge0.has(v) ? mapPut(acc, v, (ltm.get(v) ?? null)) : acc));
+  }
+}
+
+/** Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering non-entry `pre`. */
+// local
+function xaAirOptLicmCstrIbPre(pre, predsM, blocks, bm) {
+  if ((!(numberp(pre) && (pre > 0n)))) {
+    return null;
+  } else {
+    const ps = (predsM.get(pre) ?? null);
+    if ((!(pairp(ps) && (tail(ps) === null)))) {
+      return null;
+    } else {
+      const dp = head(ps);
+      const preNm = xaAirBlkName(al_vec_ref(blocks, pre));
+      const dblk = al_vec_ref(blocks, dp);
+      const term = xaAirBlkTerm(dblk);
+      const targs = ((term === null) ? null : xaAirTermArgs(term));
+      if ((!((!(dp === pre)) &&
+        (!(term === null)) &&
+        al_equal(xaAirOptLicmOpstr(xaAirTermOp(term)), "br") &&
+        (xaListLen(targs) === 3n) &&
+        al_truthy(xaAirOptLicmVarP(nth(0n, targs))) &&
+        al_equal(nth(1n, nth(1n, targs)), preNm) &&
+        (!(al_equal(nth(1n, nth(2n, targs)), preNm)))))) {
+        return null;
+      } else {
+        const dins = (bm.get(dp) ?? null);
+        const dmap = xaAirOptLicmBlkDmap(dins, 0n, al_len(dins), new Map());
+        const gl = xaAirOptLicmConjFacts([nth(1n, nth(0n, targs))], dmap, new Map(), new Map(), 64n);
+        const ib = xaAirOptLicmIbJoin(mapKeys(tail(gl)), head(gl), tail(gl), new Map());
+        if ((al_len(ib) === 0n)) {
+          return null;
+        } else {
+          return ib;
+        }
+      }
+    }
+  }
+}
+
+/** Collect immutable constant string `(attr slen K)` definitions in `insts[i..n)` into `s-vname -> K`. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirOptLicmCstrSlensInsts(insts, i, n, m) {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const sl = (al_truthy(xaAirOptLicmDconstP(ins)) ? xaAirOptKbAttrInt(xaAirInstAttrs(ins), "slen") : null);
+    return xaAirOptLicmCstrSlensInsts(insts, al_wrap((i + 1n)), n, ((numberp(sl) && (sl > 0n)) ? mapPut(m, nth(0n, head(xaAirInstDsts(ins))), sl) : m));
+  }
+}
+
+/** Collect immutable constant string lengths across loop blocks `bids`. */
+// local
+function xaAirOptLicmCstrSlensBlks(bids, bm, m) {
+  if ((bids === null)) {
+    return m;
+  } else {
+    const insts = (bm.get(head(bids)) ?? null);
+    return xaAirOptLicmCstrSlensBlks(tail(bids), bm, xaAirOptLicmCstrSlensInsts(insts, 0n, al_len(insts), m));
+  }
+}
+
+/** Build `(cons ib-m slen-m)` when `pre` has proven constant-bound index guards and loop uses immutable const strings. */
+function xaAirOptLicmCstrCtx(pre, bids, predsM, blocks, bm) {
+  const ib = xaAirOptLicmCstrIbPre(pre, predsM, blocks, bm);
+  if ((ib === null)) {
+    return null;
+  } else {
+    const sl0 = xaAirOptLicmCstrSlensBlks(bids, bm, new Map());
+    const sl1 = (numberp(pre) ? xaAirOptLicmCstrSlensBlks([pre], bm, sl0) : sl0);
+    if ((al_len(sl1) === 0n)) {
+      return null;
+    } else {
+      return cons(ib, sl1);
+    }
+  }
+}
+
+/** True when `(l.loadx (type i8) s idx (i 1) (i 14))` reads an immutable constant string at a preheader-proven in-bounds index. */
+function xaAirOptLicmCstrLoadxOkP(args, cx) {
+  const ccx = al_vec_ref(cx, 12n);
+  if (((ccx === null) || (!(xaListLen(args) === 5n)))) {
+    return null;
+  } else {
+    const ty = nth(0n, args);
+    const s = nth(1n, args);
+    const ix = nth(2n, args);
+    const sc = nth(3n, args);
+    const off = nth(4n, args);
+    if ((!(pairp(ty) &&
+      al_eq(head(ty), sym("imm-type")) &&
+      al_equal(nth(1n, ty), "i8") &&
+      al_truthy(xaAirOptLicmVarP(s)) &&
+      al_truthy(xaAirOptLicmVarP(ix)) &&
+      al_equal(xaAirOptLoopImm(sc), 1n) &&
+      al_equal(xaAirOptLoopImm(off), 14n)))) {
+      return null;
+    } else {
+      const slen = (tail(ccx).get(xaAirOptLicmResolve(nth(1n, s), al_vec_ref(cx, 8n), 0n)) ?? null);
+      const k = (head(ccx).get(xaAirOptLicmResolve(nth(1n, ix), al_vec_ref(cx, 8n), 0n)) ?? null);
+      return (numberp(slen) && (numberp(k) && (al_bool((k > 0n)) && al_bool((k <= slen)))));
+    }
+  }
+}
+
+/**
+ * Immutable-string `l.loadx` LICM fixtures: guarded non-entry preheader (moves), both-arms `br ok pre pre` (stays),
+ * and block-0 entry preheader guarded only by a backedge (stays).
+ */
+function xaAirOptLicmStCstrSrc() {
+  return ("  (func licm_cstr_ok ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok pre bail))\n" + "    (block pre () (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block bail () (ret (i -1))) (block done () (ret acc)))\n" + "  (func licm_cstr_both ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok (pre (i 1)) (pre (i 2))))\n" + "    (block pre ((t0 i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block done () (ret acc)))\n" + "  (func licm_cstr_pre0 ((o i64) (m i64) (k i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64) (k i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body after))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block after () (= (ok b1) (l.ult o (i 8))) (= (k2 i64) (l.sub k (i 1))) (br ok (entry o m k2) done))\n" + "    (block done () (ret acc)))\n");
+}
+
+/**
+ * Box-sinking fixtures: a loop box read only by an error trap, a do-while box read only after the loop, a box read only
+ * by a cold call, a box read only by an unboxing load (forwarded, then deleted), a loop memo box read only on a rare
+ * path (its common back edge then passes nil), and boxes that must stay: one read at a join every path reaches, one
+ * read inside a loop it dominates from outside, and one its own block reads.
+ */
+function xaAirOptLicmStSinkSrc() {
+  return ("(air-module licm_sink_st\n" + xaAirOptLicmStSinkSrcA() + xaAirOptLicmStSinkSrcB() + xaAirOptLicmStSinkSrcC() + xaAirOptLicmStSinkSrcD() + ")\n");
+}
+
+/**
+ * First half of the box-sinking fixture functions (xa-air-opt-licm-st-sink-src): error trap, loop exit, cold call,
+ * forwarded unboxing read.
+ */
+function xaAirOptLicmStSinkSrcA() {
+  return ("  (func sk_err ((n i64) (x f64)) -> (f64)\n" + "    (attrs (effects write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (jump (hdr (i 0) x)))\n" + "    (block hdr ((i i64) (acc f64))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc acc))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))\n" + "      (= (big b1) (l.fcmp (sym ogt) a2 x))\n" + "      (br big bad next))\n" + "    (block bad ()\n" + "      (trap (sym user) r))\n" + "    (block next ()\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func sk_exit ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects write alloc move hp div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (jump (body (i 0) x)))\n" + "    (block body ((i i64) (acc f64))\n" + "      (attrs loop-header)\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (= (c b1) (l.lt i2 n))\n" + "      (br c (body i2 a2) done))\n" + "    (block done ()\n" + "      (ret r)))\n" + "  (func sk_cold ((x f64) (f b1)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((x f64) (f b1))\n" + "      (= (y f64) (l.fmul x x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) y)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br f hot cold))\n" + "    (block hot ()\n" + "      (= (z val) (h.const nil))\n" + "      (ret z))\n" + "    (block cold ()\n" + "      (attrs cold)\n" + "      (= (s val) (call.rt (sym rt_b_str) r))\n" + "      (ret s)))\n" + "  (func sk_fwd ((x f64) (f b1)) -> (f64)\n" + "    (attrs (effects read write alloc move hp) loop-opt)\n" + "    (block entry ((x f64) (f b1))\n" + "      (= (y f64) (l.fmul x x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) y)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br f a b))\n" + "    (block a ()\n" + "      (jump (j x)))\n" + "    (block b ()\n" + "      (jump (j y)))\n" + "    (block j ((w f64))\n" + "      (= (u f64) (l.load (type f64) r (i 3)))\n" + "      (= (s f64) (l.fadd u w))\n" + "      (ret s)))\n");
+}
+
+/**
+ * Second half of the box-sinking fixture functions (xa-air-opt-licm-st-sink-src): a join every path reaches, an
+ * inner loop, a loop memo, a memo box still read after its join (it must stay), a box its own block reads.
+ */
+function xaAirOptLicmStSinkSrcB() {
+  return ("  (func sk_join ((x f64) (f b1)) -> (val)\n" + "    (attrs (effects write alloc move hp) loop-opt)\n" + "    (block entry ((x f64) (f b1))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br f a b))\n" + "    (block a ()\n" + "      (jump j))\n" + "    (block b ()\n" + "      (jump j))\n" + "    (block j ()\n" + "      (ret r)))\n" + "  (func sk_inner ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects write alloc move hp div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (z val) (h.const nil))\n" + "      (jump (hdr (i 0) z)))\n" + "    (block hdr ((i i64) (acc val))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) r)\n" + "      (l.store (type val) q (i 16) acc)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 cell)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func sk_memo ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects write alloc move hp div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (z val) (h.const nil))\n" + "      (jump (hdr (i 0) x z z)))\n" + "    (block hdr ((i i64) (acc f64) (log val) (m val))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body ex))\n" + "    (block ex ()\n" + "      (= (w i64) (l.val.bits m))\n" + "      (= (e b1) (l.eq w (i 7)))\n" + "      (br e mk (out m)))\n" + "    (block mk ()\n" + "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p0 (i 8) acc)\n" + "      (= (r0 val) (l.tag p0 (i 5)))\n" + "      (jump (out r0)))\n" + "    (block out ((v val))\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) v)\n" + "      (l.store (type val) q (i 16) log)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (= (k i64) (l.and i (i 1023)))\n" + "      (= (rare b1) (l.eq k (i 0)))\n" + "      (br rare keep skip))\n" + "    (block keep ()\n" + "      (= (q2 ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q2 (i 8) r)\n" + "      (l.store (type val) q2 (i 16) log)\n" + "      (= (cell2 val) (l.tag q2 (i 1)))\n" + "      (jump (hdr i2 a2 cell2 r)))\n" + "    (block skip ()\n" + "      (jump (hdr i2 a2 log r))))\n" + "  (func sk_live ((x f64) (c1 b1) (c2 b1)) -> (val)\n" + "    (attrs (effects write alloc move hp) loop-opt)\n" + "    (block entry ((x f64) (c1 b1) (c2 b1))\n" + "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" + "      (= (z val) (h.const nil))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br c1 (ja x r) (ja two z)))\n" + "    (block ja ((va f64) (ma val))\n" + "      (= (wa i64) (l.val.bits ma))\n" + "      (= (ea b1) (l.eq wa (i 7)))\n" + "      (br ea mka (oa ma)))\n" + "    (block mka ()\n" + "      (= (pa ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) pa (i 8) va)\n" + "      (= (ra val) (l.tag pa (i 5)))\n" + "      (jump (oa ra)))\n" + "    (block oa ((ba val))\n" + "      (br c2 (ob ba r) (ob ba z)))\n" + "    (block ob ((bb val) (mb val))\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) bb)\n" + "      (l.store (type val) q (i 16) mb)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell)))\n" + "  (func sk_same ((x f64) (f b1)) -> (val)\n" + "    (attrs (effects write alloc move hp) loop-opt)\n" + "    (block entry ((x f64) (f b1))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br f (a r) (b r)))\n" + "    (block a ((ra val))\n" + "      (ret ra))\n" + "    (block b ((rb val))\n" + "      (ret rb)))\n");
+}
+
+/**
+ * Review fixtures of box sinking (part 1): a box whose only reader block is entered with raw pointer bits live (it must
+ * stay), the same with only the tag bits live (it moves), and a box whose pointer is stored to again (its unboxing
+ * read must stay).
+ */
+function xaAirOptLicmStSinkSrcC() {
+  return ("  (func sk_gcbits ((x f64) (v val) (v2 val)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((x f64) (v val) (v2 val))\n" + "      (= (a2 f64) (l.fadd x x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (w i64) (l.val.bits v))\n" + "      (= (c b1) (l.eq w (i 7)))\n" + "      (br c nul cmp))\n" + "    (block nul ()\n" + "      (= (z val) (h.const nil))\n" + "      (ret z))\n" + "    (block cmp ()\n" + "      (= (w2 i64) (l.val.bits v2))\n" + "      (= (e b1) (l.eq w w2))\n" + "      (br e same diff))\n" + "    (block same ()\n" + "      (ret r))\n" + "    (block diff ()\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) r)\n" + "      (l.store (type val) q (i 16) r)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell)))\n" + "  (func sk_gctag ((x f64) (v val)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((x f64) (v val))\n" + "      (= (a2 f64) (l.fadd x x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (w i64) (l.val.bits v))\n" + "      (= (wt i64) (l.and w (i 7)))\n" + "      (= (c b1) (l.eq wt (i 7)))\n" + "      (br c nul cmp))\n" + "    (block nul ()\n" + "      (= (z val) (h.const nil))\n" + "      (ret z))\n" + "    (block cmp ()\n" + "      (= (e b1) (l.eq wt (i 1)))\n" + "      (br e same diff))\n" + "    (block same ()\n" + "      (ret r))\n" + "    (block diff ()\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) r)\n" + "      (l.store (type val) q (i 16) r)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell)))\n" + "  (func sk_fwdmut ((x f64) (y f64) (f b1)) -> (f64)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((x f64) (y f64) (f b1))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (l.store (type f64) p (i 8) y)\n" + "      (br f a b))\n" + "    (block a ()\n" + "      (jump j))\n" + "    (block b ()\n" + "      (jump j))\n" + "    (block j ()\n" + "      (= (u f64) (l.load (type f64) r (i 3)))\n" + "      (ret u)))\n");
+}
+
+/**
+ * Review fixtures of box sinking (part 2), memo loops whose edges must keep their box: one edge passes the memo back
+ * with a new raw value, one box has an alias (a second tag), and one memo parameter carries a fact.
+ */
+function xaAirOptLicmStSinkSrcD() {
+  return ("  (func sk_memokeep ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (z val) (h.const nil))\n" + "      (jump (hdr (i 0) x z)))\n" + "    (block hdr ((i i64) (acc f64) (m val))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body ex))\n" + "    (block ex ()\n" + "      (= (w i64) (l.val.bits m))\n" + "      (= (e b1) (l.eq w (i 7)))\n" + "      (br e mk (out m)))\n" + "    (block mk ()\n" + "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p0 (i 8) acc)\n" + "      (= (r0 val) (l.tag p0 (i 5)))\n" + "      (jump (out r0)))\n" + "    (block out ((v val))\n" + "      (ret v))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (= (first b1) (l.eq i (i 0)))\n" + "      (br first keep skip))\n" + "    (block keep ()\n" + "      (jump (hdr i2 a2 r)))\n" + "    (block skip ()\n" + "      (jump (hdr i2 a2 m))))\n" + "  (func sk_alias ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (z val) (h.const nil))\n" + "      (jump (hdr (i 0) x z z)))\n" + "    (block hdr ((i i64) (acc f64) (sv val) (m val))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body ex))\n" + "    (block ex ()\n" + "      (= (w i64) (l.val.bits m))\n" + "      (= (e b1) (l.eq w (i 7)))\n" + "      (br e mk (out m)))\n" + "    (block mk ()\n" + "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p0 (i 8) acc)\n" + "      (= (r0 val) (l.tag p0 (i 5)))\n" + "      (jump (out r0)))\n" + "    (block out ((v val))\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) v)\n" + "      (l.store (type val) q (i 16) sv)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (r2 val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2 r2 r))))\n" + "  (func sk_mfacts ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (p1 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p1 (i 8) x)\n" + "      (= (b0 val) (l.tag p1 (i 5)))\n" + "      (jump (hdr (i 0) x b0)))\n" + "    (block hdr ((i i64) (acc f64) (m val ((kind f64))))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body ex))\n" + "    (block ex ()\n" + "      (= (w i64) (l.val.bits m))\n" + "      (= (e b1) (l.eq w (i 7)))\n" + "      (br e mk (out m)))\n" + "    (block mk ()\n" + "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p0 (i 8) acc)\n" + "      (= (r0 val) (l.tag p0 (i 5)))\n" + "      (jump (out r0)))\n" + "    (block out ((v val))\n" + "      (ret v))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2 r))))\n");
+}
+
+/** Applies xa-air-opt-licm-sink-fn to every function of an AIR module. */
+function xaAirOptLicmStSinkMod(m) {
+  return xaAirMkMod(
+    xaAirModName(m),
+    xaAirModData(m),
+    xaAirOptLicmStSinkFns(xaAirModFuncs(m), null),
+    xaAirModAttrs(m)
+  );
+}
+
+/** xa-air-opt-licm-sink-fn over a function list. */
+function xaAirOptLicmStSinkFns(fns, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptLicmStSinkFns(tail(fns), cons(xaAirOptLicmSinkFn(head(fns)), acc));
+  }
+}
+
+/** True when function fname of module m exists and defines no value named dn. */
+function xaAirOptLicmStNoDefP(m, fname, dn) {
+  const f = xaAirOptLicmStFindFn(m, fname);
+  return (al_bool((!(f === null))) && al_bool((xaAirOptLicmStDefBlk(f, dn) === null)));
+}
+
+/**
+ * Box-sinking self-test: the fixture and its rewrite verify, each box lands where expected, the forwarded box is gone
+ * and the boxes that must stay keep their block. Returns the failing check names.
+ */
+function xaAirOptLicmSinkSelftest() {
+  const pr = xaAirParseStr(xaAirOptLicmStSinkSrc());
+  const m0 = (al_truthy(xaAirErrP(pr)) ? null : tail(pr));
+  const m = ((m0 === null) ? null : xaAirOptLicmStSinkMod(m0));
+  const fw = ((m === null) ? null : xaAirOptLicmStFindFn(m, "sk_fwd"));
+  if ((m === null)) {
+    return ["licm-sink-parse"];
+  } else {
+    return xaAirOptLicmStFails(
+      [
+        xaAirOptLicmStCheck(al_bool((!(head(xaAirVerifyMod(m0)) === null))), "licm-sink-fixture-verify"),
+        xaAirOptLicmStCheck(al_bool((!(head(xaAirVerifyMod(m)) === null))), "licm-sink-out-verify"),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_err", "r", "bad"), "licm-sink-error-path"),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_exit", "r", "done"), "licm-sink-loop-exit"),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_cold", "r", "cold"), "licm-sink-cold-call"),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((!(fw === null))) &&
+            (
+              al_bool((xaAirOptStCountOp(fw, "l.alloc") === 0n)) &&
+              al_bool((xaAirOptStCountOp(fw, "l.load") === 0n))
+            )
+          ),
+          "licm-sink-unbox-forwarded"
+        ),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_memo", "r", "keep"), "licm-sink-memo-edge-nil"),
+        xaAirOptLicmStCheck(xaAirOptLicmStNoDefP(m, "sk_live", "kn_0"), "licm-sink-memo-live-box-kept"),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_join", "r", "entry"), "licm-sink-join-stays"),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_inner", "r", "entry"), "licm-sink-inner-loop-stays"),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_same", "r", "entry"), "licm-sink-own-block-stays"),
+        xaAirOptLicmStCheck(
+          xaAirOptLicmStAtP(m, "sk_gcbits", "r", "entry"),
+          "licm-sink-raw-bits-live-stays"
+        ),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_gctag", "r", "cmp"), "licm-sink-tag-bits-moves"),
+        xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "sk_fwdmut", "u", "j"), "licm-sink-stored-again-no-fwd"),
+        xaAirOptLicmStCheck(
+          xaAirOptLicmStNoDefP(m, "sk_memokeep", "kn_0"),
+          "licm-sink-memo-raw-changed-kept"
+        ),
+        xaAirOptLicmStCheck(xaAirOptLicmStNoDefP(m, "sk_alias", "kn_0"), "licm-sink-memo-alias-kept"),
+        xaAirOptLicmStCheck(xaAirOptLicmStNoDefP(m, "sk_mfacts", "kn_0"), "licm-sink-memo-fact-kept")
+      ],
+      null
+    );
+  }
+}
+
+/** Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`). */
+function xaAirPwfRoRtOkP(rtn) {
+  return (
+    stringp(rtn)
+      ? al_or(
+        stringEqAt(rtn, 0n, "rt_err_"),
+        () => al_or(
+          stringEqAt(rtn, 0n, "rt_prim_oob"),
+          () => al_or(
+            stringEqAt(rtn, 0n, "rt_w1d_err_"),
+            () => (
+              al_equal(rtn, "rt_sb_stack_err") ||
+              (
+                al_equal(rtn, "rt_b_u8_vec_ref") ||
+                (
+                  al_equal(rtn, "rt_b_i32_vec_ref") ||
+                  (
+                    al_equal(rtn, "rt_b_u8_vec_u16_at") ||
+                    (
+                      al_equal(rtn, "rt_b_u8_vec_u32_at") ||
+                      (
+                        al_equal(rtn, "rt_b_u8_vec_u56_at") ||
+                        (
+                          al_equal(rtn, "rt_b_u8_vec_len") ||
+                          (
+                            al_equal(rtn, "rt_b_i32_vec_len") ||
+                            (
+                              al_equal(rtn, "rt_b_i64_vec_len") ||
+                              (al_equal(rtn, "rt_b_f64_vec_len") || al_equal(rtn, "rt_b_f32_vec_len"))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/** Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`. */
+function xaAirPwfRoScanInsts(insts, i, n, cs) {
+  if ((i >= n)) {
+    return cons(true, cs);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirPwfOp(ins);
+    const args = xaAirInstArgs(ins);
+    if ((al_truthy(xaAirPwfSafeOpP(op)) &&
+      (!(al_equal(op, "l.store"))) &&
+      (!(al_equal(op, "l.storex"))))) {
+      return xaAirPwfRoScanInsts(insts, al_wrap((i + 1n)), n, cs);
+    } else if ((al_equal(op, "call.rt") && pairp(args) && al_truthy(xaAirPwfRoRtOkP(xaAirVCalleeName(args))))) {
+      return xaAirPwfRoScanInsts(insts, al_wrap((i + 1n)), n, cs);
+    } else if ((al_equal(op, "call") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
+      return xaAirPwfRoScanInsts(insts, al_wrap((i + 1n)), n, cons(al_str(xaAirVOpArg1(head(args))), cs));
+    } else {
+      return cons(null, null);
+    }
+  }
+}
+
+/** Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`. */
+function xaAirPwfRoScanBlks(blocks, b, nb, cs) {
+  if ((b >= nb)) {
+    return cons(true, cs);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    if (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"))) {
+      return cons(null, null);
+    } else {
+      const ir = xaAirPwfRoScanInsts(xaAirBlkInsts(blk), 0n, xaAirVNinsts(xaAirBlkInsts(blk)), cs);
+      if ((!al_truthy(head(ir)))) {
+        return cons(null, null);
+      } else if ((al_equal(top, "jump") ||
+        al_equal(top, "br") ||
+        al_equal(top, "switch") ||
+        al_equal(top, "ret") ||
+        al_equal(top, "trap") ||
+        al_equal(top, "unreachable"))) {
+        return xaAirPwfRoScanBlks(blocks, al_wrap((b + 1n)), nb, tail(ir));
+      } else if ((al_equal(top, "tailcall") && pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))) {
+        return xaAirPwfRoScanBlks(blocks, al_wrap((b + 1n)), nb, cons(al_str(xaAirVOpArg1(head(targs))), tail(ir)));
+      } else {
+        return cons(null, null);
+      }
+    }
+  }
+}
+
+/** Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`). */
+function xaAirPwfRoCands(fns, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    const nb = (vecp(blks) ? al_len(blks) : 0n);
+    const ok0 = (al_bool((nb > 0n)) && al_bool((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "acr-preempt"))))));
+    const sr = (al_truthy(ok0) ? xaAirPwfRoScanBlks(blks, 0n, nb, null) : cons(null, null));
+    return xaAirPwfRoCands(tail(fns), (al_truthy(head(sr)) ? mapPut(acc, al_str(xaAirFnName(fn)), tail(sr)) : acc));
+  }
+}
+
+/** True when every callee name in `cs` is present in candidate map `m`. */
+function xaAirPwfRoCsInP(cs, m) {
+  if ((cs === null)) {
+    return true;
+  } else if ((!m.has(head(cs)))) {
+    return null;
+  } else {
+    return xaAirPwfRoCsInP(tail(cs), m);
+  }
+}
+
+/** Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`. */
+function xaAirPwfRoPrune(ks, m, chg) {
+  if ((ks === null)) {
+    return cons(m, chg);
+  } else {
+    const nm = head(ks);
+    if (al_truthy(xaAirPwfRoCsInP((m.get(nm) ?? null), m))) {
+      return xaAirPwfRoPrune(tail(ks), m, chg);
+    } else {
+      return xaAirPwfRoPrune(tail(ks), mapDel(m, nm), true);
+    }
+  }
+}
+
+/** Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions. */
+function xaAirPwfRoFnsGfp(fns) {
+  return xaAirPwfRoGfpLoop(xaAirPwfRoCands(fns, new Map()), 16n);
+}
+
+/** Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed). */
+function xaAirPwfRoGfpLoop(m, rounds) {
+  if ((rounds <= 0n)) {
+    return new Map();
+  } else {
+    const pr = xaAirPwfRoPrune(mapKeys(m), m, null);
+    if (al_truthy(tail(pr))) {
+      return xaAirPwfRoGfpLoop(head(pr), al_wrap((rounds - 1n)));
+    } else {
+      return head(pr);
+    }
+  }
+}
+
+/** Record caller `vps` param indices passed into any required `cplist` slot of a single call's `cargs`. */
+function xaAirPtwMarkCargs(cplist, cargs, vps, used) {
+  if ((cplist === null)) {
+    return used;
+  } else {
+    const ca = nth(head(head(cplist)), cargs);
+    const cv = ((ca === null) ? null : xaAirPwfVar(ca));
+    return xaAirPtwMarkCargs(tail(cplist), cargs, vps, xaAirPtwMarkVp(vps, cv, used));
+  }
+}
+
+/** Mark matching `(pidx . pnm)` entry in `vps` when `cv` equals `pnm`. */
+function xaAirPtwMarkVp(vps, cv, used) {
+  if (((vps === null) || (cv === null))) {
+    return used;
+  } else if (al_equal(tail(head(vps)), cv)) {
+    return mapPut(used, head(head(vps)), true);
+  } else {
+    return xaAirPtwMarkVp(tail(vps), cv, used);
+  }
+}
+
+/** Collect caller `vps` param indices forwarded to any candidate callee's required `plist` slots. */
+function xaAirPtwCallerUsed(cs, cands, vps, used) {
+  if ((cs === null)) {
+    return used;
+  } else {
+    const c = head(cs);
+    const cr = (cands.get(head(tail(c))) ?? null);
+    return xaAirPtwCallerUsed(tail(cs), cands, vps, ((cr === null) ? used : xaAirPtwMarkCargs(al_vec_ref(cr, 1n), tail(tail(c)), vps, used)));
+  }
+}
+
+/** Filter `vps` in original parameter order to entries whose index is present in `used`. */
+function xaAirPtwFilterVps(vps, used, acc) {
+  if ((vps === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirPtwFilterVps(tail(vps), used, (used.has(head(head(vps))) ? cons(head(vps), acc) : acc));
+  }
+}
+
+/** Infer minimal required writable `plist` for a caller when `sites` is empty, avoiding false checks on read-only params. */
+function xaAirPtwInferCallerPl(cs, cands, vps, pl0, sites, nnp) {
+  if ((pairp(sites) || (!pairp(tail(vps))))) {
+    if (((nnp > xaListLen(pl0)) && (xaListLen(vps) >= nnp))) {
+      return vps;
+    } else {
+      return pl0;
+    }
+  } else {
+    const sub = xaAirPtwFilterVps(vps, xaAirPtwCallerUsed(cs, cands, vps, new Map()), null);
+    if (pairp(sub)) {
+      return sub;
+    } else if (((nnp > xaListLen(pl0)) && (xaListLen(vps) >= nnp))) {
+      return vps;
+    } else {
+      return pl0;
+    }
   }
 }
 

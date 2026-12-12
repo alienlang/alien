@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 57 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 58 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -454,6 +454,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_x64_ir_has_pushi_p(auto ir);
 [[nodiscard]] AlVal xa_be_x64_simd_st_nonnil(auto xs, auto acc);
 [[nodiscard]] AlVal xa_be_x64_all_pairs_t(auto xs);
+[[nodiscard]] AlVal xa_be_x64_steady_ovf_r11_ok_p();
 [[nodiscard]] AlVal xa_be_x64_steady_selftest_fx(auto cmod0, auto gc_pro);
 [[nodiscard]] AlVal xa_be_x64_selftest_c2(auto s);
 [[nodiscard]] AlVal xa_be_x64_selftest_c3(auto s);
@@ -1721,15 +1722,29 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     sexp(int64_t{1}, int64_t{5}, int64_t{4}),
     sexp(int64_t{20}, int64_t{0}),
     sexp(int64_t{18}, int64_t{3}),
-    sexp(int64_t{9}, "rt_str_range_to_sym"),
+    sexp(int64_t{9}, "rt_b_cons"),
     sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
     sexp(int64_t{1}, int64_t{4}, int64_t{5}),
     sexp(int64_t{19}, int64_t{5}),
     sexp(int64_t{21})
   );
   const auto rtc_out = xa_be_x64_rt_tailcall(rtc_in, nullptr);
-  const auto rtc_ok = (al_equal(al_head(al_reverse(rtc_out)), sexp(int64_t{7}, "rt_str_range_to_sym")) &&
+  const auto rtc_ok = (al_equal(al_head(al_reverse(rtc_out)), sexp(int64_t{7}, "rt_b_cons")) &&
     (!(al_truthy(xa_be_x64_ir_has_op_p(rtc_out, int64_t{9})))) &&
+    al_equal(xa_be_x64_rt_tailcall(
+      al_list(
+        sexp(int64_t{9}, "rt_b_vec_ref"),
+        sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+        sexp(int64_t{19}, int64_t{5}),
+        sexp(int64_t{21})
+      ),
+      nullptr
+    ), al_list(
+      sexp(int64_t{9}, "rt_b_vec_ref"),
+      sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+      sexp(int64_t{19}, int64_t{5}),
+      sexp(int64_t{21})
+    )) &&
     al_equal(xa_be_x64_rt_tailcall(
       al_list(
         sexp(int64_t{9}, "rt_b_custom_unknown"),
@@ -2024,9 +2039,75 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_sym("stub-hoist-sete-narrow");
   } else if (!al_truthy(xt_ok)) {
     return al_sym("fix-ext-jcc-stripped-frame");
+  } else if (!al_truthy(xa_be_x64_steady_ovf_r11_ok_p())) {
+    return al_sym("tc-ovf-r11-dead-cfg");
   } else {
     return true;
   }
+}
+
+/// Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
+/// and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
+// local
+[[nodiscard]] AlVal xa_be_x64_steady_ovf_r11_ok_p() {
+  const auto ir_dead = al_list(
+    sexp(int64_t{0}, "xfn_d"),
+    sexp(int64_t{70}, int64_t{11}, int64_t{600}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{11}),
+    sexp(int64_t{150}, int64_t{200}, int64_t{0}),
+    sexp(int64_t{29}, int64_t{7}, int64_t{7}),
+    sexp(int64_t{5}, "ne", ".Lt"),
+    sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-96}),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, ".Lt"),
+    sexp(int64_t{1}, int64_t{6}, int64_t{7}),
+    sexp(int64_t{9}, "rt_err_i64_val")
+  );
+  const auto out_dead = xa_be_x64_tc_ovf_leaf_fwd(ir_dead);
+  const auto ir_live = al_list(
+    sexp(int64_t{0}, "xfn_l"),
+    sexp(int64_t{70}, int64_t{11}, int64_t{600}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{11}),
+    sexp(int64_t{150}, int64_t{200}, int64_t{0}),
+    sexp(int64_t{29}, int64_t{7}, int64_t{7}),
+    sexp(int64_t{5}, "ne", ".Lt"),
+    sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-96}),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, ".Lt"),
+    sexp(int64_t{1}, int64_t{0}, int64_t{11}),
+    sexp(int64_t{21})
+  );
+  const auto out_live = xa_be_x64_tc_ovf_leaf_fwd(ir_live);
+  const auto ir_bsr = al_list(
+    sexp(int64_t{0}, "xfn_b"),
+    sexp(int64_t{70}, int64_t{11}, int64_t{600}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{11}),
+    sexp(int64_t{78}, int64_t{11}, int64_t{7}),
+    sexp(int64_t{1}, int64_t{0}, int64_t{11}),
+    sexp(int64_t{21})
+  );
+  const auto out_bsr = xa_be_x64_tc_ovf_leaf_fwd(ir_bsr);
+  return al_and(
+    (!(al_truthy(xa_be_x64_ir_has_exact_op_p(out_dead, sexp(int64_t{70}, int64_t{11}, int64_t{600}))))),
+    [&]() -> AlVal {
+      return al_and(
+        xa_be_x64_ir_has_exact_op_p(out_dead, sexp(int64_t{70}, int64_t{0}, int64_t{600})),
+        [&]() -> AlVal {
+          return al_and(
+            xa_be_x64_ir_has_exact_op_p(out_live, sexp(int64_t{70}, int64_t{11}, int64_t{600})),
+            [&]() -> AlVal {
+              return al_and(
+                xa_be_x64_ir_has_exact_op_p(out_live, sexp(int64_t{70}, int64_t{0}, int64_t{600})),
+                [&]() -> AlVal {
+                  return xa_be_x64_ir_has_exact_op_p(out_bsr, sexp(int64_t{70}, int64_t{11}, int64_t{600}));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns
@@ -10042,32 +10123,66 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                                                                                                                                                                                                                                                                                         }(),
                                                                                                                                                                                                                                                                                         [&]() -> AlVal {
                                                                                                                                                                                                                                                                                           return al_and(
-                                                                                                                                                                                                                                                                                            xa_be_x64_ir_has_exact_op_p(
-                                                                                                                                                                                                                                                                                              p2_sib_st,
-                                                                                                                                                                                                                                                                                              al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-16})
-                                                                                                                                                                                                                                                                                            ),
+                                                                                                                                                                                                                                                                                            [&]() -> AlVal {
+                                                                                                                                                                                                                                                                                              const auto p2_setcc_mp = xa_be_x64_liveness_opt(
+                                                                                                                                                                                                                                                                                                al_list(
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{0}, "xfn_setcc_mp2"),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{10}, int64_t{9}, int64_t{0}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{5}, "e", int64_t{10}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{22}, int64_t{7}, int64_t{6}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{140}, "l", int64_t{8}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{141}, int64_t{8}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{10}, int64_t{8}, int64_t{0}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{6}, "e", int64_t{10}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{1}, int64_t{0}, int64_t{8}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{21}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{0}, int64_t{10}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{14}, int64_t{0}, int64_t{8}, int64_t{5}),
+                                                                                                                                                                                                                                                                                                  al_list(int64_t{21})
+                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                              );
+                                                                                                                                                                                                                                                                                              return al_and(
+                                                                                                                                                                                                                                                                                                xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, al_list(int64_t{140}, "l", int64_t{8})),
+                                                                                                                                                                                                                                                                                                [&]() -> AlVal {
+                                                                                                                                                                                                                                                                                                  return al_and(
+                                                                                                                                                                                                                                                                                                    xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, al_list(int64_t{141}, int64_t{8})),
+                                                                                                                                                                                                                                                                                                    [&]() -> AlVal {
+                                                                                                                                                                                                                                                                                                      return xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, al_list(int64_t{6}, "ge", int64_t{10}));
+                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                  );
+                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                              );
+                                                                                                                                                                                                                                                                                            }(),
                                                                                                                                                                                                                                                                                             [&]() -> AlVal {
                                                                                                                                                                                                                                                                                               return al_and(
                                                                                                                                                                                                                                                                                                 xa_be_x64_ir_has_exact_op_p(
-                                                                                                                                                                                                                                                                                                  p2_ovl_st,
+                                                                                                                                                                                                                                                                                                  p2_sib_st,
                                                                                                                                                                                                                                                                                                   al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-16})
                                                                                                                                                                                                                                                                                                 ),
                                                                                                                                                                                                                                                                                                 [&]() -> AlVal {
                                                                                                                                                                                                                                                                                                   return al_and(
                                                                                                                                                                                                                                                                                                     xa_be_x64_ir_has_exact_op_p(
-                                                                                                                                                                                                                                                                                                      p2_sib_esc,
+                                                                                                                                                                                                                                                                                                      p2_ovl_st,
                                                                                                                                                                                                                                                                                                       al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-16})
                                                                                                                                                                                                                                                                                                     ),
                                                                                                                                                                                                                                                                                                     [&]() -> AlVal {
                                                                                                                                                                                                                                                                                                       return al_and(
-                                                                                                                                                                                                                                                                                                        al_is_null(xa_be_x64_peep_fold_lea_load(
-                                                                                                                                                                                                                                                                                                          al_list(int64_t{14}, int64_t{8}, int64_t{5}, int64_t{-16}),
-                                                                                                                                                                                                                                                                                                          al_list(int64_t{148}, int64_t{8}, int64_t{7}, int64_t{8}, int64_t{0}, int64_t{0})
-                                                                                                                                                                                                                                                                                                        )),
+                                                                                                                                                                                                                                                                                                        xa_be_x64_ir_has_exact_op_p(
+                                                                                                                                                                                                                                                                                                          p2_sib_esc,
+                                                                                                                                                                                                                                                                                                          al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-16})
+                                                                                                                                                                                                                                                                                                        ),
                                                                                                                                                                                                                                                                                                         [&]() -> AlVal {
-                                                                                                                                                                                                                                                                                                          return xa_be_x64_ins_rbp_below_p(
-                                                                                                                                                                                                                                                                                                            al_list(int64_t{148}, int64_t{8}, int64_t{7}, int64_t{5}, int64_t{0}, int64_t{-16}),
-                                                                                                                                                                                                                                                                                                            int64_t{-8}
+                                                                                                                                                                                                                                                                                                          return al_and(
+                                                                                                                                                                                                                                                                                                            al_is_null(xa_be_x64_peep_fold_lea_load(
+                                                                                                                                                                                                                                                                                                              al_list(int64_t{14}, int64_t{8}, int64_t{5}, int64_t{-16}),
+                                                                                                                                                                                                                                                                                                              al_list(int64_t{148}, int64_t{8}, int64_t{7}, int64_t{8}, int64_t{0}, int64_t{0})
+                                                                                                                                                                                                                                                                                                            )),
+                                                                                                                                                                                                                                                                                                            [&]() -> AlVal {
+                                                                                                                                                                                                                                                                                                              return xa_be_x64_ins_rbp_below_p(
+                                                                                                                                                                                                                                                                                                                al_list(int64_t{148}, int64_t{8}, int64_t{7}, int64_t{5}, int64_t{0}, int64_t{-16}),
+                                                                                                                                                                                                                                                                                                                int64_t{-8}
+                                                                                                                                                                                                                                                                                                              );
+                                                                                                                                                                                                                                                                                                            }
                                                                                                                                                                                                                                                                                                           );
                                                                                                                                                                                                                                                                                                         }
                                                                                                                                                                                                                                                                                                       );
@@ -11619,6 +11734,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         al_if(al_truthy(xa_air_err_p(r4e_res)), [&]() { return al_tail(r4e_res); }, [&]() { return r4e_ok; }),
         al_sym("r5"),
         al_if(al_truthy(xa_air_err_p(r5_res)), [&]() { return al_tail(r5_res); }, [&]() { return r5_ok; }),
+        al_sym("adv"),
+        adv_ok,
+        al_sym("self-counted"),
+        self_counted_ok,
         al_sym("peep2"),
         al_if(al_truthy(xa_air_err_p(p2_res)), [&]() { return al_tail(p2_res); }, [&]() { return peep2_ok; }),
         al_sym("r2"),
