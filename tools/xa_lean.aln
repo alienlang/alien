@@ -151,7 +151,10 @@
         ((equal a "--jobs") (xal-take-jobs rest opts))
         ((equal a "--stats") (xal-parse-args-loop rest (put opts "stats" t)))
         ((equal a "--self-test") (xal-parse-args-loop rest (put opts "self-test" t)))
-        ((equal a "--") (cons t opts))
+        ((equal a "--")
+         (if (null rest)
+           (cons t opts)
+           (cons nil (cat "unexpected argument after --: " (car rest)))))
         (t (cons nil (cat "unknown argument: " a)))))))
 
 ;; Formats the single-line `LEAN defuns=... pure_ok=... lean_lines=... ms=...` metrics output for `--stats`.
@@ -293,17 +296,27 @@
        (cond
          ((null out-path) (xal-err "--check requires --out <existing.lean>"))
          ((not (xal-regular-file-p out-path)) (xal-err (cat "--check target not found: " out-path)))
-         ((not (equal (read-file out-path) res))
-          (xal-err (cat "--check drift detected: " out-path " differs from freshly extracted Lean 4")))
-         (t 0)))
+         (t
+          (let ((rd (xal-safe-read-file out-path)))
+            (cond
+              ((null (car rd)) (xal-err (cdr rd)))
+              ((not (equal (cdr rd) res))
+               (xal-err (cat "--check drift detected: " out-path " differs from freshly extracted Lean 4")))
+              (t 0))))))
       (t
        (let ((st-line (if (null stats)
                         (cat "ALIEN-S prelude=1 lines=" (str (xal-count-lines res)) " ms=" (str (xal-ms-since t0)))
                         (cat "ALIEN-S structs=" (str (at stats 0)) " leaves=" (str (at stats 1))
                              " isr_leaves=" (str (at stats 2)) " priv_leaves=" (str (at stats 3))
-                             " lines=" (str (at stats 4)) " ms=" (str (xal-ms-since t0))))))
+                             " lines=" (str (at stats 4)) " ms=" (str (xal-ms-since t0)))))
+             (inputs (let ((f (get-or opts "file" nil))
+                           (srcs (xal-source-paths (get-or opts "sources" nil) nil)))
+                       (if (null f) srcs (cons f srcs)))))
          (if (not (null out-path))
-           (progn (write-file out-path res) (if want-stats (print st-line) nil) 0)
+           (let ((werr (xal-safe-write-out out-path res inputs)))
+             (if (not (null werr))
+               (xal-err werr)
+               (progn (if want-stats (print st-line) nil) 0)))
            (progn (xal-write-stdout res) (if want-stats (xal-write-stderr (cat st-line "\n")) nil) 0)))))))
 
 ;; Validates `--alien-s` CLI options and dispatches prelude emission or Typed Alien-S module extraction.
@@ -399,58 +412,157 @@
     ((get-or opts "verify-lean" nil) "--verify-lean requires --alien-s")
     (t nil)))
 
+;; Return true when `p` contains ASCII control bytes unsafe in file paths.
+(def- xal-path-bad-ctrl-p ((p str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((c (at p i))) (or (fx< c 32) (fx= c 127))) t)
+    (t (xal-path-bad-ctrl-p p (fx+ i 1) n))))
+
+;; Strip trailing slashes from a path while preserving `"/"`.
+(def- xal-strip-slashes ((p str) (n i64)) -> str
+  (if (and (fx> n 1) (fx= (at p (fx- n 1)) 47))
+    (xal-strip-slashes p (fx- n 1))
+    (sub p 0 n)))
+
+;; Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+(def- xal-out-symlink-hit-loop ((p str) (i i64) (n i64)) (!fs-ro !try)
+  (cond
+    ((fx> i n) nil)
+    ((and (fx< i n) (not (fx= (at p i) 47)))
+     (xal-out-symlink-hit-loop p (fx+ i 1) n))
+    (t
+     (let ((pfx (sub p 0 i)))
+       (if (or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
+         (xal-out-symlink-hit-loop p (fx+ i 1) n)
+         (let* ((lr (xa-try (lambda () (sys-lstat pfx))))
+                (st (if (and (vecp lr) (eq (at lr 0) 'ok)) (at lr 1) nil)))
+           (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+             pfx
+             (xal-out-symlink-hit-loop p (fx+ i 1) n))))))))
+
+;; Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+(def- xal-same-file-p ((a str) (b str)) -> bool (!fs-ro !exec !try)
+  (let* ((ra (xa-try (lambda () (sys-stat a))))
+         (rb (xa-try (lambda () (sys-stat b))))
+         (sa (if (and (vecp ra) (eq (at ra 0) 'ok)) (at ra 1) nil))
+         (sb (if (and (vecp rb) (eq (at rb 0) 'ok)) (at rb 1) nil)))
+    (cond
+      ((or (null sa) (null sb)) nil)
+      ((or (not (equal (nth 0 sa) (nth 0 sb)))
+           (not (equal (nth 1 sa) (nth 1 sb)))
+           (not (fx= (nth 2 sa) (nth 2 sb))))
+       nil)
+      ((equal a b) t)
+      (t (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" a b) "")) 0)))))
+
+;; Check whether `out-path` aliases any input path in `inputs`.
+(def- xal-aliases-any-p ((out-path str) inputs) -> bool (!fs-ro !exec !try)
+  (cond
+    ((null inputs) nil)
+    ((and (stringp (car inputs)) (xal-same-file-p out-path (car inputs))) t)
+    (t (xal-aliases-any-p out-path (cdr inputs)))))
+
+;; Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+(def- xal-validate-out-path (out-path inputs) (!fs-ro !exec !try)
+  (cond
+    ((null out-path) nil)
+    ((or (fx= (len out-path) 0) (xal-path-bad-ctrl-p out-path 0 (len out-path)))
+     (cat "invalid --out path: " out-path))
+    (t
+     (let* ((p (xal-strip-slashes out-path (len out-path)))
+            (shit (xal-out-symlink-hit-loop p (if (and (fx> (len p) 0) (fx= (at p 0) 47)) 1 0) (len p))))
+       (cond
+         ((not (null shit))
+          (cat "Security error: refusing symlinked --out path: " shit))
+         ((xal-aliases-any-p out-path inputs)
+          (cat "refusing to overwrite input file: " out-path))
+         ((let* ((sr (xa-try (lambda () (sys-stat out-path))))
+                 (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
+            (and (not (null st)) (nth 3 st)))
+          (cat "--out path is a directory: " out-path))
+         (t nil))))))
+
+;; Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+(def- xal-source-paths (srcs acc)
+  (if (null srcs)
+    (reverse acc)
+    (let* ((s (car srcs))
+           (c (bytes-find-byte s 0 58))
+           (p (if (fx> c 0) (sub s 0 c) s)))
+      (xal-source-paths (cdr srcs) (cons p (cons s acc))))))
+
+;; Write `text` to `out-path` after validating safety, returning nil on success or an error message string.
+(def- xal-safe-write-out ((out-path str) (text str) inputs) (!fs !fs-ro !exec !try)
+  (let ((oerr (xal-validate-out-path out-path inputs)))
+    (if (not (null oerr))
+      oerr
+      (let ((wr (xa-try (lambda () (write-file out-path text)))))
+        (if (and (vecp wr) (eq (at wr 0) 'ok))
+          nil
+          (cat "cannot write output file: " out-path))))))
+
+;; Read `path` under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+(def- xal-safe-read-file ((path str)) (!fs-ro !try)
+  (let ((rd (xa-try (lambda () (read-file path)))))
+    (if (and (vecp rd) (eq (at rd 0) 'ok))
+      (cons t (at rd 1))
+      (cons nil (cat "cannot read file: " path)))))
+
 ;; Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
-(def xal-run-extract-file ((opts (map str any))) -> i64 (!io !fs)
-  (let ((in-path (get-or opts "file" nil)))
+(def xal-run-extract-file ((opts (map str any))) -> i64 (!io !fs !exec !try)
+  (let ((in-path (get-or opts "file" nil))
+        (out-path (get-or opts "out" nil)))
     (cond
       ((null in-path)
        (xal-err "missing --file <in.aln> (or pass --self-test / --help)"))
       ((not (xal-regular-file-p in-path))
        (xal-err (cat "input file not found: " in-path)))
+      ((not (null (xal-validate-out-path out-path (list in-path))))
+       (xal-err (xal-validate-out-path out-path (list in-path))))
       (t
        (let* ((t0 (sys-time-ns))
               (roots-s (get-or opts "roots" nil))
               (roots (if (null roots-s) nil (xal-split-commas roots-s 0 0 nil)))
-              (src (read-file in-path))
-              (pres (cond
-                      ((and (not (null roots-s)) (null roots)) (cons nil "--roots needs at least one name"))
-                      ((null roots) (xal-parse-lisp-guarded src))
-                      (t (xal-parse-lisp-for-roots src)))))
-         (if (null (car pres))
-           (xal-err (cat "parse error in " in-path ": " (cdr pres)))
-           (let ((mod-name (get-or opts "module" "AlienExtracted"))
-                 (out-path (get-or opts "out" nil))
-                 (want-stats (get-or opts "stats" nil)))
-             (if (not (xal-as-valid-lean-mod-p mod-name))
-               (xal-err (cat "invalid Lean --module name: " mod-name))
-               (bind (ok res dcnt lcnt)
-                 (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
-                   (if (get opts "import-prelude") 'open nil) roots)
-                 (if (null ok)
-                   (xal-err res)
-                   (let* ((ms (xal-ms-since t0))
-                          (st-line (xal-format-stats dcnt t lcnt ms)))
-                     (progn
-                       (if (not (null out-path))
-                         (progn
-                           (write-file out-path res)
-                           (if want-stats (print st-line) nil))
-                         (progn
-                           (xal-write-stdout res)
-                           (if want-stats
-                             (xal-write-stderr (cat st-line "\n"))
-                             nil)))
-                       0))))))))))))
+              (rd (xal-safe-read-file in-path)))
+         (if (null (car rd))
+           (xal-err (cdr rd))
+           (let* ((src (cdr rd))
+                  (pres (cond
+                          ((and (not (null roots-s)) (null roots)) (cons nil "--roots needs at least one name"))
+                          ((null roots) (xal-parse-lisp-guarded src))
+                          (t (xal-parse-lisp-for-roots src)))))
+             (if (null (car pres))
+               (xal-err (cat "parse error in " in-path ": " (cdr pres)))
+               (let ((mod-name (get-or opts "module" "AlienExtracted"))
+                     (want-stats (get-or opts "stats" nil)))
+                 (if (not (xal-as-valid-lean-mod-p mod-name))
+                   (xal-err (cat "invalid Lean --module name: " mod-name))
+                   (bind (ok res dcnt lcnt)
+                     (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
+                       (if (get opts "import-prelude") 'open nil) roots)
+                     (if (null ok)
+                       (xal-err res)
+                       (let* ((ms (xal-ms-since t0))
+                              (st-line (xal-format-stats dcnt t lcnt ms)))
+                         (if (not (null out-path))
+                           (let ((werr (xal-safe-write-out out-path res (list in-path))))
+                             (if (not (null werr))
+                               (xal-err werr)
+                               (progn (if want-stats (print st-line) nil) 0)))
+                           (progn
+                             (xal-write-stdout res)
+                             (if want-stats (xal-write-stderr (cat st-line "\n")) nil)
+                             0)))))))))))))))
 
 ;; Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
-(def- xal-run-emit-prelude ((opts (map str any))) -> i64 (!io !fs)
+(def- xal-run-emit-prelude ((opts (map str any))) -> i64 (!io !fs !exec !try)
   (let ((out-path (get-or opts "out" nil))
         (res (xal-emit-prelude-standalone)))
-    (progn
-      (if (not (null out-path))
-        (write-file out-path res)
-        (xal-write-stdout res))
-      0)))
+    (if (not (null out-path))
+      (let ((werr (xal-safe-write-out out-path res nil)))
+        (if (not (null werr)) (xal-err werr) 0))
+      (progn (xal-write-stdout res) 0))))
 
 ;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 (def xa-cli-main () (!io !fs !exec !actors !try)

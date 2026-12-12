@@ -1206,12 +1206,11 @@
   (let ((n (len s)))
     (if (fx= n 0)
       "nullptr"
-      (let ((c0 (at s 0))
-            (c1 (at s -1)))
+      (let ((c0 (at s 0)))
         (if (or (fx= c0 45) (fx= c0 33) (fx= c0 126)
                 (and (xar-str-contains-p s " ")
-                     (not (and (fx= c0 40) (fx= c1 41)))
-                     (not (and (fx= c0 91) (fx= c1 93)))))
+                     (not (xar-balanced-wrap-p s 40 41))
+                     (not (xar-balanced-wrap-p s 91 93))))
           (cat "(" s ")")
           s)))))
 

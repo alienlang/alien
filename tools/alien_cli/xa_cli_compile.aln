@@ -1954,6 +1954,8 @@
        (xac-err-opts opts "lean" "--lean requires --file <path>" 1 t0))
       ((not (xac-regular-file-p file-p))
        (xac-err-opts opts "lean" (cat "input file not found: " file-p) 1 t0))
+      ((not (null (xac-validate-expand-out opts (get opts "lean-out") "")))
+       (xac-err-opts opts "lean" (xac-validate-expand-out opts (get opts "lean-out") "") 1 t0))
       (t
        (xac-let-tagged (e (xac-err-opts opts "lean" e 1 t0))
          'bundled work-path0 bpair (xac-prepare-bundled-file opts file-p self-dir)
@@ -2024,6 +2026,8 @@
        (xac-err-opts opts "render" "--render requires --file <path>" 1 t0))
       ((not (xac-regular-file-p file-p))
        (xac-err-opts opts "render" (cat "input file not found: " file-p) 1 t0))
+      ((not (null (xac-validate-expand-out opts (get opts "lean-out") "")))
+       (xac-err-opts opts "render" (xac-validate-expand-out opts (get opts "lean-out") "") 1 t0))
       (t
        (xac-let-tagged (e (xac-err-opts opts "render" e 1 t0))
          'bundled work-path0 bpair (xac-prepare-bundled-file opts file-p self-dir)
