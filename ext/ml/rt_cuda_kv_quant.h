@@ -381,8 +381,9 @@ static void rt_kvq_emit_vec(RtKvqBuf *b, const char *pfx, int first, int n) {
 }
 
 static int rt_kvq_log2i(int x) {
+    if (x <= 1) return 0;
     int l = 0;
-    while ((1 << l) < x) ++l;
+    while (l < 30 && (1u << l) < (unsigned)x) ++l;
     return l;
 }
 
