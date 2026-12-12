@@ -3745,7 +3745,8 @@
                        (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 8 cfg-s1 tabs-f pl-pj-agg))
                        (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s1 tabs-f q-pj-or))
                        (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s1 tabs-f q-pj-or))))
-         ;; 3) max-steps=0 on 1-match INNER join + empty-build with fallible left-scan predicate (ms=0 & ms=100)!
+         ;; 3) max-steps=0 on 1-match INNER join + empty-build fallible left-scan (bare join & PlanHashAgg!),
+         ;;    fallible post-join filter (bad-cast AND rp.v=999), AND multi-agg empty-build (COUNT(*), SUM(f)) -> [(0, NULL)]!
          (r-empty (dw.column/dw-table-from-stripes sc-k1 (pvec-empty)))
          (tabs-f2 (map-put tabs-f "re" r-empty))
          (bad-cast-pred (dw.plan/PredCmp (dw.plan/CmpEq)
@@ -3755,13 +3756,21 @@
                        (dw.plan/PlanScan "lp" (dw.schema/dw-pvec-from-list (list 0 1)) bad-cast-pred)
                        (dw.plan/PlanScan "re" (dw.schema/dw-pvec-from-list (list 0 1)) nil)
                        (pvec-push (pvec-empty) 0) (pvec-push (pvec-empty) 0) nil nil))
+         (pl-eb-agg (dw.plan/PlanHashAgg pl-eb-cast (pvec-empty) (pvec-push (pvec-empty) (dw.plan/make-dwaggspec (dw.plan/AggCountStar) -1 nil "c"))))
+         (pl-pj-bad (dw.plan/PlanFilter pl-pj-jn
+                      (dw.plan/PredAnd bad-cast-pred
+                                       (dw.plan/PredCmp (dw.plan/CmpEq) (dw.plan/ExprCol 3) (dw.plan/ExprLit (dw.schema/DwValI32 999))))))
          (ms0-ok (and (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 1 cfg-s0 tabs-f pl-pj-jn))
                       (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 8 cfg-s0 tabs-f pl-pj-jn))
                       (funcall step-err-p (dw.aql_exec_vec/dw-vec-eval-plan cfg-s0 tabs-f pl-pj-jn))
                       (match (dw.aql_exec_par/dw-par-eval-plan 1 cfg-s0 tabs-f2 pl-eb-cast) ((result/Err _) t) (_ nil))
                       (match (dw.aql_exec_par/dw-par-eval-plan 8 cfg-s0 tabs-f2 pl-eb-cast) ((result/Err _) t) (_ nil))
                       (match (dw.aql_exec_par/dw-par-eval-plan 1 cfg tabs-f2 pl-eb-cast) ((result/Err _) t) (_ nil))
-                      (match (dw.aql_exec_par/dw-par-eval-plan 8 cfg tabs-f2 pl-eb-cast) ((result/Err _) t) (_ nil))))
+                      (match (dw.aql_exec_par/dw-par-eval-plan 8 cfg tabs-f2 pl-eb-cast) ((result/Err _) t) (_ nil))
+                      (match (dw.aql_exec_par/dw-par-eval-plan 1 cfg tabs-f2 pl-eb-agg) ((result/Err _) t) (_ nil))
+                      (match (dw.aql_exec_par/dw-par-eval-plan 8 cfg tabs-f2 pl-eb-agg) ((result/Err _) t) (_ nil))
+                      (match (dw.aql_exec_par/dw-par-eval-plan 1 cfg tabs-f pl-pj-bad) ((result/Err _) t) (_ nil))
+                      (match (dw.aql_exec_par/dw-par-eval-plan 8 cfg tabs-f pl-pj-bad) ((result/Err _) t) (_ nil))))
          ;; 4) Dw2KeyHT row-0 duplicate (next=[-1, 0]) in fused 2-key profit join (ChunkI64 group col hits dw-fj-2k-slice!):
          ;;    ms=10 -> DwErrStepLimit; ms=100 -> Ok([(5, 180.0)]) at T=1 & T=8!
          (sc-l2 (match (dw.schema/dw-make-schema "l2" (dw.schema/dw-pvec-from-list
@@ -3845,18 +3854,37 @@
          (dc-t8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-dc "(query :from dc :group (s) :select ((as (count *) c)) :order ((desc c)) :limit 1)"))
          (dc-s1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-dc "(query :from dc :group (s) :select ((count *) (as (sum f) sf)) :order ((asc s)))"))
          (dc-s8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-dc "(query :from dc :group (s) :select ((count *) (as (sum f) sf)) :order ((asc s)))"))
-         ;; R10 H3: join L=[(1)] to R=[(1,"a"),(1,"b")] (DwStrDict), project R label (ChunkStrView), GROUP BY label COUNT(*)!
+         ;; R10 H3 + R11 H1/H2/M1: join L=[(1, 2.0)] to R=[(1,"a",2.0),(1,"b",3.0)] (DwStrDict), test:
+         ;;   (a) projected CTE GROUP BY lbl COUNT(*) at T=1, T=8 & dw-aql-query,
+         ;;   (b) projected CTE WHERE lbl = "a" global COUNT(*) -> [(1)] at T=1, T=8 & dw-aql-query,
+         ;;   (c) joined GROUP BY lbl SELECT COUNT(*), SUM(f) -> [("a",1,2.0),("b",1,3.0)] at T=1, T=8 & dw-aql-query,
+         ;;   (d) empty-build global multi-agg SELECT COUNT(*), SUM(f) -> [(0, NULL)] at T=1 & T=8!
          (sc-rd (match (dw.schema/dw-make-schema "rd" (dw.schema/dw-pvec-from-list
-                  (list (dw.schema/make-dwcoldef "k" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "lbl" (dw.schema/DwStrDict) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-rd"))))
+                  (list (dw.schema/make-dwcoldef "k" (dw.schema/DwI64) nil)
+                        (dw.schema/make-dwcoldef "lbl" (dw.schema/DwStrDict) nil)
+                        (dw.schema/make-dwcoldef "f" (dw.schema/DwF64) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-rd"))))
          (tbl-rd (dw.column/dw-table-from-stripes sc-rd (pvec-push (pvec-empty)
                    (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-rd (pvec-push (pvec-empty)
                      (dw.column/make-dwchunk 2 (dw.schema/dw-pvec-from-list
                        (list (dw.column/ChunkI64 (i64-vec-make 2 1) nil)
-                             (dw.column/ChunkStrDict (i32-vec-set (i32-vec-make 2 0) 1 1) (dw.schema/dw-pvec-from-list (list "a" "b")) nil))))) 0))))
-         (tabs-rd (map-put (map-put (make-map) "lp" l-pj) "rd" tbl-rd))
+                             (dw.column/ChunkStrDict (i32-vec-set (i32-vec-make 2 0) 1 1) (dw.schema/dw-pvec-from-list (list "a" "b")) nil)
+                             (dw.column/ChunkF64 (f64-vec-set (f64-vec-make 2 2.0) 1 3.0) nil))))) 0))))
+         (tbl-rd-empty (dw.column/dw-table-from-stripes sc-rd (pvec-empty)))
+         (tabs-rd (map-put (map-put (map-put (make-map) "lp" l-pj) "rd" tbl-rd) "rde" tbl-rd-empty))
          (q-rd "(with ((j (query :from lp :join ((inner rd :on (= lp.k rd.k))) :select (lbl)))) (query :from j :group (lbl) :select ((count *)) :order ((asc lbl))))")
+         (q-rd-cnt "(with ((j (query :from lp :join ((inner rd :on (= lp.k rd.k))) :select (lbl)))) (query :from j :where (= lbl \"a\") :select ((count *))))")
+         (q-rd-sum "(query :from lp :join ((inner rd :on (= lp.k rd.k))) :group (lbl) :select ((count *) (sum f)) :order ((asc lbl)))")
+         (q-rd-eb2 "(query :from lp :join ((inner rde :on (= lp.k rde.k))) :select ((count *) (sum f)))")
          (rd-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-rd q-rd))
          (rd-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-rd q-rd))
+         (rdc-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-rd q-rd-cnt))
+         (rdc-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-rd q-rd-cnt))
+         (rdc-v (match (dw.aql/dw-aql-query cfg tabs-rd q-rd-cnt) ((result/Ok a) (result/Ok (dw.aql/dwaqlresult-rows a))) ((result/Err e) (result/Err e))))
+         (rds-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-rd q-rd-sum))
+         (rds-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-rd q-rd-sum))
+         (rds-v (match (dw.aql/dw-aql-query cfg tabs-rd q-rd-sum) ((result/Ok a) (result/Ok (dw.aql/dwaqlresult-rows a))) ((result/Err e) (result/Err e))))
+         (rdeb-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-rd q-rd-eb2))
+         (rdeb-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-rd q-rd-eb2))
          ;; R10 H2: star-str2 miss+match step metering (L=[(2,7),(1,11)], R=[(1,"a","b")], ms=1 -> DwErrStepLimit)!
          (sc-sl (match (dw.schema/dw-make-schema "sl" (dw.schema/dw-pvec-from-list
                   (list (dw.schema/make-dwcoldef "k" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "v" (dw.schema/DwI64) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-sl"))))
@@ -3895,8 +3923,10 @@
                      (equal dc-s1 dc-s8)
                      (match dc-s1
                        ((result/Ok (cons r0 (cons r1 nil)))
-                        (and (match (pvec-ref r0 1) ((dw.schema/DwValI64 v) (fx= v 12)) (_ nil))
+                        (and (match (pvec-ref r0 0) ((dw.schema/DwValStr s) (equal s "alpha")) (_ nil))
+                             (match (pvec-ref r0 1) ((dw.schema/DwValI64 v) (fx= v 12)) (_ nil))
                              (match (pvec-ref r0 2) ((dw.schema/DwValF64 v) (f64= v 24.0)) (_ nil))
+                             (match (pvec-ref r1 0) ((dw.schema/DwValStr s) (equal s "zeta")) (_ nil))
                              (match (pvec-ref r1 1) ((dw.schema/DwValI64 v) (fx= v 4)) (_ nil))
                              (match (pvec-ref r1 2) ((dw.schema/DwValF64 v) (f64= v 1.0)) (_ nil))))
                        (_ nil))
@@ -3907,6 +3937,24 @@
                              (match (pvec-ref r0 1) ((dw.schema/DwValI64 v) (fx= v 1)) (_ nil))
                              (match (pvec-ref r1 0) ((dw.schema/DwValStr s) (equal s "b")) (_ nil))
                              (match (pvec-ref r1 1) ((dw.schema/DwValI64 v) (fx= v 1)) (_ nil))))
+                       (_ nil))
+                     (equal rdc-1 rdc-8) (equal rdc-1 rdc-v)
+                     (match rdc-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValI64 v) (fx= v 1)) (_ nil))) (_ nil))
+                     (equal rds-1 rds-8) (equal rds-1 rds-v)
+                     (match rds-1
+                       ((result/Ok (cons r0 (cons r1 nil)))
+                        (and (match (pvec-ref r0 0) ((dw.schema/DwValStr s) (equal s "a")) (_ nil))
+                             (match (pvec-ref r0 1) ((dw.schema/DwValI64 v) (fx= v 1)) (_ nil))
+                             (match (pvec-ref r0 2) ((dw.schema/DwValF64 v) (f64= v 2.0)) (_ nil))
+                             (match (pvec-ref r1 0) ((dw.schema/DwValStr s) (equal s "b")) (_ nil))
+                             (match (pvec-ref r1 1) ((dw.schema/DwValI64 v) (fx= v 1)) (_ nil))
+                             (match (pvec-ref r1 2) ((dw.schema/DwValF64 v) (f64= v 3.0)) (_ nil))))
+                       (_ nil))
+                     (equal rdeb-1 rdeb-8)
+                     (match rdeb-1
+                       ((result/Ok (cons r nil))
+                        (and (match (pvec-ref r 0) ((dw.schema/DwValI64 v) (fx= v 0)) (_ nil))
+                             (match (pvec-ref r 1) ((dw.schema/DwValNull) t) (_ nil))))
                        (_ nil))
                      st-ok)))
     (and flip-ok push-ok ms0-ok k2-ok d1-ok dc-ok)))
