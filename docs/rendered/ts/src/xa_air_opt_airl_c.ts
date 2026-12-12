@@ -944,13 +944,13 @@ function xaAirOptLSlBlksFix(blks: unknown, b: unknown, nb: unknown, fm: unknown)
 function xaAirOptLSlCallerFixMap(fn: unknown, blks: unknown, nb: unknown): unknown {
   const bi = xaAirFnBlkidx(fn);
   const ic = xaAirOptLIcIncnts(blks, 0n, nb, bi, new Map());
-  const fm0 = (
+  const __th_1 = (
     ((nb > 0n) && (!(al_truthy(xaAirOptHasHandlerP(blks, 0n, nb)))))
       ? xaAirOptLSlEntryFixWalk(0n, blks, bi, ic, new Map(), 8n, new Map())
       : new Map()
   );
-  const fm1 = xaAirOptLSlBlksFix(blks, 0n, nb, fm0);
-  return xaAirOptLSlBlksFix(blks, 0n, nb, fm1);
+  const __th_2 = xaAirOptLSlBlksFix(blks, 0n, nb, __th_1);
+  return xaAirOptLSlBlksFix(blks, 0n, nb, __th_2);
 }
 
 /** Check that every guarded or `(fix)`-annotated parameter in `gp-m` receives a caller argument proven `fix` in `caller-vt` or `caller-fm`. */
@@ -2030,7 +2030,12 @@ function xaAirOptLSlLoopBlksOkP(blks: unknown, bi: unknown, nb: unknown, tot: un
     if ((al_truthy(tok) &&
       al_truthy(head(ir)) &&
       al_truthy(xaAirOptLSlParamsFixOnlyP(xaAirBlkParams(blk))) &&
-      (!(al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")))))) {
+      al_truthy((() => {
+        const ba = xaAirBlkAttrs(blk);
+        return al_bool((!(al_truthy(xaAirOptTagsHasP(ba, "handler")) ||
+          al_truthy(xaAirOptTagsHasP(ba, "lv-wfh")) ||
+          al_truthy(xaAirOptTagsHasP(ba, "lv-wdisp")))));
+      })()))) {
       return xaAirOptLSlLoopBlksOkP(blks, al_wrap((bi + 1n)), nb, al_wrap((tot + ni)), maxIns, allowMemP, tail(ir));
     } else {
       return cons(null, sym("bad"));

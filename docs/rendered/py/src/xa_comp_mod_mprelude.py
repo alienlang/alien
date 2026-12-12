@@ -3681,35 +3681,46 @@ def xa_w13_st_hook_checks(bad):
     return xa_w13_st_cflags_checks((bad if al_truthy(ok) else cons(sym("hook-plumbing"), bad)))
 
 # Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
-# strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+# strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
 def xa_w13_st_cflags_checks(bad):
     fk = "fp-contract=fast"
     cf = xa_xao_cflags_put11(None, 0, fk, None)
     mf = xa_cmod_set_cflags(xa_cmod_new(), cf)
+    ma = xa_cmod_with_acr_preempt(xa_cmod_new())
     ok = (
-        al_equal(xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", True, sym("f64"), mf)), fk) and
         (
-            al_equal(xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", [None, None], mf)), fk) and
             (
-                al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, True, None))), fk) and
                 (
-                    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, None, True))), fk) and
                     (
-                        al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, [None]))), fk) and
+                        al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, True, None))), fk) and
                         (
-                            al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))), fk) and
+                            al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, None, True))), fk) and
                             (
-                                al_equal(xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)), fk) and
+                                al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, [None]))), fk) and
                                 (
-                                    al_bool(al_num_eq(xa_list_len(xa_cflags_with_tc(None, True, None)), 7)) and
-                                    al_bool(al_num_eq(xa_list_len(xa_cflags_drop_strict([1, 2])), 8))
+                                    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))), fk) and
+                                    (
+                                        al_equal(xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)), fk) and
+                                        (
+                                            al_bool(al_num_eq(xa_list_len(xa_cflags_with_tc(None, True, None)), 7)) and
+                                            al_bool(al_num_eq(xa_list_len(xa_cflags_drop_strict([1, 2])), 8))
+                                        )
+                                    )
                                 )
                             )
                         )
                     )
+                    if al_truthy(xa_cmod_acr_preempt_p(xa_scan_record_pending_contract("f", [None, None], ma)))
+                    else None
                 )
+                if al_truthy(xa_cmod_acr_preempt_p(xa_scan_record_declared_retcnt("f", True, sym("f64"), ma)))
+                else None
             )
+            if al_equal(xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", [None, None], mf)), fk)
+            else None
         )
+        if al_equal(xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", True, sym("f64"), mf)), fk)
+        else None
     )
     if al_truthy(ok):
         return bad

@@ -895,13 +895,13 @@ fn xa_air_opt_l_sl_blks_fix(blks: Val, b: Val, nb: Val, fm: Val) -> Val {
 fn xa_air_opt_l_sl_caller_fix_map(fn_: Val, blks: Val, nb: Val) -> Val {
     let bi = xa_air_fn_blkidx(fn_);
     let ic = xa_air_opt_l_ic_incnts(blks, 0, nb, bi, HashMap::new());
-    let fm0 = if ((nb > 0) && (!(al_truthy(&(xa_air_opt_has_handler_p(blks, 0, nb)))))) {
+    let __th_1 = if ((nb > 0) && (!(al_truthy(&(xa_air_opt_has_handler_p(blks, 0, nb)))))) {
         xa_air_opt_l_sl_entry_fix_walk(0, blks, bi, ic, HashMap::new(), 8, HashMap::new())
     } else {
         HashMap::new()
     };
-    let fm1 = xa_air_opt_l_sl_blks_fix(blks, 0, nb, fm0);
-    xa_air_opt_l_sl_blks_fix(blks, 0, nb, fm1)
+    let __th_2 = xa_air_opt_l_sl_blks_fix(blks, 0, nb, __th_1);
+    xa_air_opt_l_sl_blks_fix(blks, 0, nb, __th_2)
 }
 
 /// Check that every guarded or `(fix)`-annotated parameter in `gp-m` receives a caller argument proven `fix` in `caller-vt` or `caller-fm`.
@@ -2010,7 +2010,12 @@ fn xa_air_opt_l_sl_loop_blks_ok_p(blks: Val, bi: Val, nb: Val, tot: Val, max_ins
         if (al_truthy(&(tok)) &&
             al_truthy(&(head(ir))) &&
             al_truthy(&(xa_air_opt_l_sl_params_fix_only_p(xa_air_blk_params(blk)))) &&
-            (!(al_truthy(&(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))))) {
+            al_truthy(&({
+                let ba = xa_air_blk_attrs(blk);
+                (!(al_truthy(&(xa_air_opt_tags_has_p(ba, "handler"))) ||
+                    al_truthy(&(xa_air_opt_tags_has_p(ba, "lv-wfh"))) ||
+                    al_truthy(&(xa_air_opt_tags_has_p(ba, "lv-wdisp")))))
+            }))) {
             xa_air_opt_l_sl_loop_blks_ok_p(blks, al_wrap((bi + 1)), nb, al_wrap((tot + ni)), max_ins, allow_mem_p, tail(ir))
         } else {
             cons(None, sym("bad"))

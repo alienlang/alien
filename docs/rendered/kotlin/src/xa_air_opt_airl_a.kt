@@ -4906,7 +4906,7 @@ private fun xaAirUivApply(fn: Any?, blks: Any?, hbid: Any?, preBid: Any?, backBi
     val r0 = xaAirUivEmitPre(
         Pair("pre-val", initOp),
         "uivi_" + iv,
-        reverse(xaAirOptGvnPrefix(pinsts, 0L, pinsts.size, null))
+        xaAirOptGvnPrefix(pinsts, 0L, pinsts.size, null)
     )
     val initU = r0.first
     val r1 = xaAirUivEmitPre(stepSrc, "uivs_" + iv, r0.second)

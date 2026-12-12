@@ -5710,7 +5710,7 @@ func xaAirUivApply(fn any, blks any, hbid any, preBid any, backBid any, pos any,
 	r0 := xaAirUivEmitPre(
 		alCons(alSym("pre-val"), initOp),
 		alCat("uivi_", iv),
-		reverse(xaAirOptGvnPrefix(pinsts, 0, alLen(pinsts), nil)),
+		xaAirOptGvnPrefix(pinsts, 0, alLen(pinsts), nil),
 	)
 	initU := alHead(r0)
 	r1 := xaAirUivEmitPre(stepSrc, alCat("uivs_", iv), alTail(r0))

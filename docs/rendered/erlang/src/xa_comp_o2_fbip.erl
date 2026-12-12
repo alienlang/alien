@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_o2_lin_push_seq/5, xa_o2_lin_push_all_nontail/4, xa_o2_lin_push_cond/5, xa_o2_lin_push_case/5, xa_o2_lin_find_cdr_alias/4, xa_o2_lin_other_rhss/4, xa_o2_lin_let/5, xa_o2_lin_letstar/5, xa_o2_lin_self_arg_k/3, xa_o2_lin_push_other_args/6, xa_o2_lin_loop/5, xa_o2_lin_if/9, xa_o2_lin_safe_read_p/4, xa_o2_check_linear_body/6, xa_o2_lin_reads_unshadowed_p/1, xa_o2_lin_init_flags/11, xa_o2_body_mentions_spine/3, xa_o2_body_mentions_tbl_loop/2, xa_o2_fbip_body_mask_loop/3, xa_o2_fresh_spine_p/3, xa_o2_lin_merge_ext/5, xa_o2_lin_record_call/6, xa_o2_lin_scan_loop/4, xa_o2_lin_scan_defuns/3, xa_o2_lin_ops_shadowed_p/1, xa_o2_lin_collect_names/3, xa_o2_lin_finalize/4, xa_o2_fresh_vec_p/3, xa_o2_vlin_push_seq/5, xa_o2_vlin_push_nontail/4, xa_o2_vlin_push_other_args/6, xa_o2_vlin_push_cond/5, xa_o2_vlin_push_case/5, xa_o2_vlin_let_bnds_ok_p/1, xa_o2_vlin_letstar_step/6, xa_o2_vlin_safe_read_push/6, xa_o2_vlin_self_arg_k/4, xa_o2_vlin_loop/6, xa_o2_check_vlin_body/7, xa_o2_vlin_init_flags/11, xa_o2_vlin_merge_ext/5, xa_o2_vlin_merge_self/7, xa_o2_vlin_record_call/7, xa_o2_vlin_scan_loop/4, xa_o2_vlin_scan_defuns/3, xa_lintbl_cons/1, xa_lintbl_vec/1, xa_lintbl_map/1, xa_lintbl_rev/1, xa_lintbl_noalloc/1, xa_lintbl_total/1, xa_lintbl_bce/1, xa_o2_vlin_finalize/4, xa_o2_fresh_map_p/3, xa_o2_mlin_push_seq/6, xa_o2_mlin_push_nontail/5, xa_o2_mlin_push_values/5, xa_o2_mlin_push_other_args/6, xa_o2_mlin_push_cond/6, xa_o2_mlin_push_case/6, xa_o2_mlin_letstar_step/7, xa_o2_mlin_safe_read_push/7, xa_o2_join_arg_walk/6, xa_o2_join_form_step/6, xa_o2_join_cond/5, xa_o2_join_case/4, xa_o2_join_let/3, xa_o2_join_bnds_ok_p/2, xa_o2_join_last/1, xa_o2_join_butlast/2, xa_o2_mlin_self_arg_k/4, xa_o2_mlin_loop/6, xa_o2_check_mlin_body/7, xa_o2_mlin_init_flags/11, xa_o2_mlin_merge_ext/5, xa_o2_mlin_merge_self/7, xa_o2_mlin_record_call/7, xa_o2_mlin_scan_loop/4, xa_o2_mlin_scan_defuns/3, xa_o2_mlin_finalize/4, xa_o2_rlin_ops_shadowed_p/1, xa_o2_rlin_push_seq/5, xa_o2_rlin_push_nontail/4, xa_o2_rlin_other_args/4, xa_o2_rlin_push_cond/5, xa_o2_rlin_push_case/5, xa_o2_rlin_letstar_step/6, xa_o2_rlin_rev_of_p/3, xa_o2_rlin_values_split/5, xa_o2_rlin_safe_pred_p/4, xa_o2_rlin_loop/5, xa_o2_check_rlin_body/6, xa_o2_rlin_count_sym/3, xa_o2_rlin_init_flags/10, xa_o2_rlin_push3/4, xa_o2_rlin_push_rhss3/4, xa_o2_rlin_push_cond3/4, xa_o2_rlin_push_case3/4, xa_o2_rlin_scan_letstar/4, xa_o2_rlin_self_pass_p/3, xa_o2_rlin_self_checks/4, xa_o2_rlin_merge_self/7, xa_o2_rlin_record_call/7, xa_o2_rlin_scan_loop/4, xa_o2_rlin_scan_defuns/3, xa_o2_has_raw_struct_loop/1, xa_air_r1_uses_blks/4, xa_air_r1_pure_sink_op_p/1, xa_air_r1_no_val_args_p/2, xa_air_r1_prepend_vec/5, xa_air_r1_sink_apply/7, xa_air_opt_r1_sink_cold_fn/1, xa_air_r1_dom_set/6, xa_air_opt_r1_bce_win_fn/1]).
+-export([xa_o2_lin_push_seq/5, xa_o2_lin_push_all_nontail/4, xa_o2_lin_push_cond/5, xa_o2_lin_push_case/5, xa_o2_lin_find_cdr_alias/4, xa_o2_lin_other_rhss/4, xa_o2_lin_let/5, xa_o2_lin_letstar/5, xa_o2_lin_self_arg_k/3, xa_o2_lin_push_other_args/6, xa_o2_lin_loop/5, xa_o2_lin_if/9, xa_o2_lin_safe_read_p/4, xa_o2_check_linear_body/6, xa_o2_lin_reads_unshadowed_p/1, xa_o2_lin_init_flags/11, xa_o2_body_mentions_spine/3, xa_o2_body_mentions_tbl_loop/2, xa_o2_fbip_body_mask_loop/3, xa_o2_fresh_spine_p/3, xa_o2_lin_merge_ext/5, xa_o2_lin_record_call/6, xa_o2_lin_scan_loop/4, xa_o2_lin_scan_defuns/3, xa_o2_lin_ops_shadowed_p/1, xa_o2_lin_collect_names/3, xa_o2_lin_finalize/4, xa_o2_fresh_vec_p/3, xa_o2_vlin_push_seq/5, xa_o2_vlin_push_nontail/4, xa_o2_vlin_push_other_args/6, xa_o2_vlin_push_cond/5, xa_o2_vlin_push_case/5, xa_o2_vlin_let_bnds_ok_p/1, xa_o2_vlin_letstar_step/6, xa_o2_vlin_safe_read_push/6, xa_o2_vlin_self_arg_k/4, xa_o2_vlin_loop/6, xa_o2_check_vlin_body/7, xa_o2_vlin_init_flags/11, xa_o2_vlin_merge_ext/5, xa_o2_vlin_merge_self/7, xa_o2_vlin_record_call/7, xa_o2_vlin_scan_loop/4, xa_o2_vlin_scan_defuns/3, xa_lintbl_cons/1, xa_lintbl_vec/1, xa_lintbl_map/1, xa_lintbl_rev/1, xa_lintbl_noalloc/1, xa_lintbl_total/1, xa_lintbl_bce/1, xa_o2_vlin_finalize/4, xa_o2_fresh_map_p/3, xa_o2_mlin_push_seq/6, xa_o2_mlin_push_nontail/5, xa_o2_mlin_push_values/5, xa_o2_mlin_push_other_args/6, xa_o2_mlin_push_cond/6, xa_o2_mlin_push_case/6, xa_o2_mlin_letstar_step/7, xa_o2_mlin_safe_read_push/7, xa_o2_join_arg_walk/6, xa_o2_join_form_step/6, xa_o2_join_cond/5, xa_o2_join_case/4, xa_o2_join_let/3, xa_o2_join_bnds_ok_p/2, xa_o2_join_last/1, xa_o2_join_butlast/2, xa_o2_mlin_self_arg_k/4, xa_o2_mlin_loop/6, xa_o2_check_mlin_body/7, xa_o2_mlin_init_flags/11, xa_o2_mlin_merge_ext/5, xa_o2_mlin_merge_self/7, xa_o2_mlin_record_call/7, xa_o2_mlin_scan_loop/4, xa_o2_mlin_scan_defuns/3, xa_o2_mlin_finalize/4, xa_o2_rlin_ops_shadowed_p/1, xa_o2_rlin_push_seq/5, xa_o2_rlin_push_nontail/4, xa_o2_rlin_other_args/4, xa_o2_rlin_push_cond/5, xa_o2_rlin_push_case/5, xa_o2_rlin_letstar_step/6, xa_o2_rlin_rev_of_p/3, xa_o2_rlin_values_split/5, xa_o2_rlin_safe_pred_p/4, xa_o2_rlin_loop/5, xa_o2_check_rlin_body/6, xa_o2_rlin_count_sym/3, xa_o2_rlin_init_flags/10, xa_o2_rlin_push3/4, xa_o2_rlin_push_rhss3/4, xa_o2_rlin_push_cond3/4, xa_o2_rlin_push_case3/4, xa_o2_rlin_scan_letstar/4, xa_o2_rlin_self_pass_p/3, xa_o2_rlin_self_checks/4, xa_o2_rlin_merge_self/7, xa_o2_rlin_record_call/7, xa_o2_rlin_scan_loop/4, xa_o2_rlin_scan_defuns/3, xa_o2_has_raw_struct_loop/1, xa_air_r1_uses_blks/4, xa_air_r1_pure_sink_op_p/1, xa_air_r1_no_val_args_p/2, xa_air_r1_pinned_inst_p/1, xa_air_r1_pinned_uses_var_p/4, xa_air_r1_blk_pinned_uses_p/3, xa_air_r1_prepend_vec/5, xa_air_r1_sink_apply/7, xa_air_opt_r1_sink_cold_fn/1, xa_air_r1_dom_set/6, xa_air_opt_r1_bce_win_fn/1]).
 
 %% Pushes a sequence onto the FBIP linear-spine verifier stack, passing `tail` only to the final expression.
 xa_o2_lin_push_seq(Xs, Tail, Active, Shad, Stk) ->
@@ -3387,9 +3387,79 @@ xa_air_r1_no_val_args_p(As, Vt) ->
         end
     end.
 
+%% True when instruction `ins` is a pinned op (such as `h.refine`) that must stay in the leading prefix of its block.
+xa_air_r1_pinned_inst_p(Ins) ->
+    Op = xa_air_inst_op(Ins),
+    Opstr = case is_list(Op) of
+        true -> Op;
+        false -> al_str(Op)
+    end,
+    case (Opstr =:= "h.refine") of
+        true -> true;
+        false ->
+            Info = xa_air_op_info(Opstr),
+            ((not (Info =:= nil orelse Info =:= [])) andalso (not ((al_nth(5, Info) band 4) =:= 0)))
+    end.
+
+%% Strictly tail-recursive check whether variable name `dn` appears in fact S-expression worklist `wl`.
 % local
-% -spec xa_air_r1_sink_scan_blk(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_r1_sink_scan_blk(Insts, I, B, ColdM, Um, Vt, Taken, SinkM, CsubM, Kept, Chg) ->
+xa_air_r1_sexp_has_var_wl(Wl, Dn) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> nil;
+        false -> case al_pairp(al_car(Wl)) of
+            true -> xa_air_r1_sexp_has_var_wl([al_car(al_car(Wl)) | al_cons(al_cdr(al_car(Wl)), al_cdr(Wl))], Dn);
+            false -> case ((is_list(al_car(Wl)) orelse is_atom(al_car(Wl))) andalso (al_str(al_car(Wl)) =:= Dn)) of
+                true -> true;
+                false -> xa_air_r1_sexp_has_var_wl(al_cdr(Wl), Dn)
+            end
+        end
+    end.
+
+%% True when any leading pinned instruction in `v` references `dn` in its operands or facts.
+% -spec xa_air_r1_pinned_uses_var_p(list(), integer(), integer(), any()) -> any().
+xa_air_r1_pinned_uses_var_p(V, I, N, Dn) ->
+    case ((I >= N) orelse (not al_truthy(xa_air_r1_pinned_inst_p(al_at(V, I))))) of
+        true -> nil;
+        false ->
+            Ins = al_at(V, I),
+            Hit = case xa_air_sbb_ops_uses_any_p(xa_air_inst_args(Ins), al_put(#{}, Dn, true)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_r1_sexp_has_var_wl(xa_air_inst_facts(Ins), Dn)
+            end,
+            case al_truthy(Hit) of
+                true -> true;
+                false -> xa_air_r1_pinned_uses_var_p(V, al_wrap((I + 1)), N, Dn)
+            end
+    end.
+
+%% True when block `tid`'s leading pinned-op prefix references variable `dn`.
+% -spec xa_air_r1_blk_pinned_uses_p(list(), integer(), any()) -> any().
+xa_air_r1_blk_pinned_uses_p(Blocks, Tid, Dn) ->
+    Insts = xa_air_blk_insts(al_at(Blocks, Tid)),
+    xa_air_r1_pinned_uses_var_p(Insts, 0, al_len(Insts), Dn).
+
+%% Append remaining instructions `v[i..n)` onto reverse accumulator `acc` and return a forward vector.
+% local
+% -spec xa_air_r1_copy_tail(list(), integer(), integer(), any()) -> any().
+xa_air_r1_copy_tail(V, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false -> xa_air_r1_copy_tail(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Acc))
+    end.
+
+%% Push leading pinned instructions `v[i..p)` in reverse onto `acc`, returning `(cons p acc)`.
+% local
+% -spec xa_air_r1_push_pinned(list(), integer(), integer(), any()) -> any().
+xa_air_r1_push_pinned(V, I, N, Acc) ->
+    case ((I >= N) orelse (not al_truthy(xa_air_r1_pinned_inst_p(al_at(V, I))))) of
+        true -> al_cons(I, Acc);
+        false -> xa_air_r1_push_pinned(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Acc))
+    end.
+
+% local
+% -spec xa_air_r1_sink_scan_blk(list(), list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r1_sink_scan_blk(Blocks, Insts, I, B, ColdM, Um, Vt, Taken, SinkM, CsubM, Kept, Chg) ->
     case (I < 0) of
         true -> [xa_air_list_to_vec(Kept), Taken, SinkM, CsubM, Chg];
         false ->
@@ -3420,9 +3490,11 @@ xa_air_r1_sink_scan_blk(Insts, I, B, ColdM, Um, Vt, Taken, SinkM, CsubM, Kept, C
             case (al_truthy(Can) andalso
                 al_null(al_cdr(Tgts)) andalso
                 (not (al_car(Tgts) =:= B)) andalso
-                maps:is_key(al_car(Tgts), ColdM)) of
+                maps:is_key(al_car(Tgts), ColdM) andalso
+                (not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, al_car(Tgts), Dn)))) of
                 true -> T0 = al_car(Tgts),
                 xa_air_r1_sink_scan_blk(
+                    Blocks,
                     Insts,
                     al_wrap((I - 1)),
                     B,
@@ -3441,7 +3513,9 @@ xa_air_r1_sink_scan_blk(Insts, I, B, ColdM, Um, Vt, Taken, SinkM, CsubM, Kept, C
                     (not (al_car(Tgts) =:= B)) andalso
                     (not (al_car(al_cdr(Tgts)) =:= B)) andalso
                     maps:is_key(al_car(Tgts), ColdM) andalso
-                    maps:is_key(al_car(al_cdr(Tgts)), ColdM)) of
+                    maps:is_key(al_car(al_cdr(Tgts)), ColdM) andalso
+                    (not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, al_car(Tgts), Dn))) andalso
+                    (not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, al_car(al_cdr(Tgts)), Dn)))) of
                     true -> T0_1 = al_car(Tgts),
                     T1 = al_car(al_cdr(Tgts)),
                     Dn2 = xa_air_opt_loop_fresh_blk(("_r1c_" ++ Dn ++ "_"), "", T1, Vt, Taken),
@@ -3461,6 +3535,7 @@ xa_air_r1_sink_scan_blk(Insts, I, B, ColdM, Um, Vt, Taken, SinkM, CsubM, Kept, C
     false -> #{}
 end, Dn, [var, Dn2])),
                     xa_air_r1_sink_scan_blk(
+                        Blocks,
                         Insts,
                         al_wrap((I - 1)),
                         B,
@@ -3474,6 +3549,7 @@ end, Dn, [var, Dn2])),
                         true
                     );
                     false -> xa_air_r1_sink_scan_blk(
+                        Blocks,
                         Insts,
                         al_wrap((I - 1)),
                         B,
@@ -3513,28 +3589,27 @@ xa_air_r1_cold_set(Blocks, B, Nb, M) ->
 xa_air_r1_sink_blks(Blocks, B, Nb, ColdM, Um, Vt, Taken, SinkM, CsubM, Edits, Chg) ->
     case (B >= Nb) of
         true -> [Edits, SinkM, CsubM, Chg];
-        false ->
-            case maps:is_key(B, ColdM) of
-                true -> xa_air_r1_sink_blks(Blocks, al_wrap((B + 1)), Nb, ColdM, Um, Vt, Taken, SinkM, CsubM, Edits, Chg);
-                false ->
-                    Blk = al_at(Blocks, B),
-                    Insts = xa_air_blk_insts(Blk),
-                    R = xa_air_r1_sink_scan_blk(
-                        Insts,
-                        al_wrap((al_len(Insts) - 1)),
-                        B,
-                        ColdM,
-                        Um,
-                        Vt,
-                        Taken,
-                        SinkM,
-                        CsubM,
-                        nil,
-                        nil
-                    ),
-                    Ed1 = case al_truthy(al_nth(4, R)) of
-                        true ->
-                            al_put(Edits, B, xa_air_mk_blk(
+        false -> case maps:is_key(B, ColdM) of
+            true -> xa_air_r1_sink_blks(Blocks, al_wrap((B + 1)), Nb, ColdM, Um, Vt, Taken, SinkM, CsubM, Edits, Chg);
+            false -> Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            R = xa_air_r1_sink_scan_blk(
+                Blocks,
+                Insts,
+                al_wrap((al_len(Insts) - 1)),
+                B,
+                ColdM,
+                Um,
+                Vt,
+                Taken,
+                SinkM,
+                CsubM,
+                nil,
+                nil
+            ),
+            Ed1 = case al_truthy(al_nth(4, R)) of
+                true ->
+                    al_put(Edits, B, xa_air_mk_blk(
     B,
     xa_air_blk_name(Blk),
     xa_air_blk_params(Blk),
@@ -3542,30 +3617,31 @@ xa_air_r1_sink_blks(Blocks, B, Nb, ColdM, Um, Vt, Taken, SinkM, CsubM, Edits, Ch
     xa_air_blk_term(Blk),
     xa_air_blk_attrs(Blk)
 ));
-                        false -> Edits
-                    end,
-                    xa_air_r1_sink_blks(
-                        Blocks,
-                        al_wrap((B + 1)),
-                        Nb,
-                        ColdM,
-                        Um,
-                        Vt,
-                        al_nth(1, R),
-                        al_nth(2, R),
-                        al_nth(3, R),
-                        Ed1,
-                        case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(4, R) end
-                    )
-            end
+                false -> Edits
+            end,
+            xa_air_r1_sink_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                ColdM,
+                Um,
+                Vt,
+                al_nth(1, R),
+                al_nth(2, R),
+                al_nth(3, R),
+                Ed1,
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(4, R) end
+            )
+        end
     end.
 
+%% Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`.
 % -spec xa_air_r1_prepend_vec(any(), list(), integer(), integer(), any()) -> any().
 xa_air_r1_prepend_vec(Xs, V, I, N, Acc) ->
-    case (I >= N) of
-        true -> xa_air_list_to_vec(lists:reverse(Acc));
-        false -> xa_air_r1_prepend_vec(Xs, V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Acc))
-    end.
+    Pr = xa_air_r1_push_pinned(V, I, N, nil),
+    P = al_car(Pr),
+    A1 = xa_rev_prepend(Xs, al_cdr(Pr)),
+    xa_air_r1_copy_tail(V, P, N, A1).
 
 % local
 % -spec xa_air_r1_subst_insts(list(), integer(), integer(), any(), any()) -> any().
@@ -4011,13 +4087,17 @@ xa_air_r1_bce_scan(Blocks, B, Nb, Blkidx, Idom, PredCnt, LenM, DefM, Vt, Taken, 
                                                                                     true ->
                                                                                         case (not maps:is_key(B3id, SkipM)) of
                                                                                             true ->
-                                                                                                xa_air_sbb_no_escape_p(
-                                                                                                    Blocks,
-                                                                                                    0,
-                                                                                                    Nb,
-                                                                                                    al_put(xa_air_r1_dom_set(Blocks, 0, Nb, B3id, Idom, #{}), B2id, true),
-                                                                                                    al_put(#{}, V2nm, true)
-                                                                                                );
+                                                                                                case (not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, B3id, V2nm))) of
+                                                                                                    true ->
+                                                                                                        xa_air_sbb_no_escape_p(
+                                                                                                            Blocks,
+                                                                                                            0,
+                                                                                                            Nb,
+                                                                                                            al_put(xa_air_r1_dom_set(Blocks, 0, Nb, B3id, Idom, #{}), B2id, true),
+                                                                                                            al_put(#{}, V2nm, true)
+                                                                                                        );
+                                                                                                    false -> nil
+                                                                                                end;
                                                                                             false -> nil
                                                                                         end;
                                                                                     false -> nil

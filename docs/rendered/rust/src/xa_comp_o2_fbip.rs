@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 134 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2883,8 +2883,78 @@ pub fn xa_air_r1_no_val_args_p(as_: Val, vt: Val) -> Val {
     }
 }
 
+/// True when instruction `ins` is a pinned op (such as `h.refine`) that must stay in the leading prefix of its block.
+pub fn xa_air_r1_pinned_inst_p(ins: Val) -> Val {
+    let op = xa_air_inst_op(ins);
+    let opstr = (if stringp(op) { op } else { op.to_string() });
+    if (opstr == "h.refine") {
+        true
+    } else {
+        let info = xa_air_op_info(opstr);
+        ((!info.is_none()) && (!((nth(5, info) & 4) == 0)))
+    }
+}
+
+/// Strictly tail-recursive check whether variable name `dn` appears in fact S-expression worklist `wl`.
 // local
-fn xa_air_r1_sink_scan_blk(insts: Vec<Val>, i: i64, b: i64, cold_m: Val, um: Val, vt: Val, taken: Val, sink_m: Val, csub_m: Val, kept: Val, chg: Val) -> Val {
+fn xa_air_r1_sexp_has_var_wl(wl: Val, dn: Val) -> Val {
+    if wl.is_none() {
+        None
+    } else if pairp(head(wl)) {
+        xa_air_r1_sexp_has_var_wl(cons(head(head(wl)), cons(tail(head(wl)), tail(wl))), dn)
+    } else if ((stringp(head(wl)) || symbolp(head(wl))) && (head(wl).to_string() == dn)) {
+        true
+    } else {
+        xa_air_r1_sexp_has_var_wl(tail(wl), dn)
+    }
+}
+
+/// True when any leading pinned instruction in `v` references `dn` in its operands or facts.
+pub fn xa_air_r1_pinned_uses_var_p(v: Vec<Val>, i: i64, n: i64, dn: Val) -> Val {
+    if ((i >= n) || (!(al_truthy(&(xa_air_r1_pinned_inst_p(al_vec_ref(v, i))))))) {
+        None
+    } else {
+        let ins = al_vec_ref(v, i);
+        let hit = al_or(
+            xa_air_sbb_ops_uses_any_p(xa_air_inst_args(ins), map_put(HashMap::new(), dn, true)),
+            || xa_air_r1_sexp_has_var_wl(xa_air_inst_facts(ins), dn)
+        );
+        if al_truthy(&(hit)) {
+            true
+        } else {
+            xa_air_r1_pinned_uses_var_p(v, al_wrap((i + 1)), n, dn)
+        }
+    }
+}
+
+/// True when block `tid`'s leading pinned-op prefix references variable `dn`.
+pub fn xa_air_r1_blk_pinned_uses_p(blocks: Vec<Val>, tid: i64, dn: Val) -> Val {
+    let insts = xa_air_blk_insts(al_vec_ref(blocks, tid));
+    xa_air_r1_pinned_uses_var_p(insts, 0, insts.len(), dn)
+}
+
+/// Append remaining instructions `v[i..n)` onto reverse accumulator `acc` and return a forward vector.
+// local
+fn xa_air_r1_copy_tail(v: Vec<Val>, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        xa_air_r1_copy_tail(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), acc))
+    }
+}
+
+/// Push leading pinned instructions `v[i..p)` in reverse onto `acc`, returning `(cons p acc)`.
+// local
+fn xa_air_r1_push_pinned(v: Vec<Val>, i: i64, n: i64, acc: Val) -> Val {
+    if ((i >= n) || (!(al_truthy(&(xa_air_r1_pinned_inst_p(al_vec_ref(v, i))))))) {
+        cons(i, acc)
+    } else {
+        xa_air_r1_push_pinned(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), acc))
+    }
+}
+
+// local
+fn xa_air_r1_sink_scan_blk(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, cold_m: Val, um: Val, vt: Val, taken: Val, sink_m: Val, csub_m: Val, kept: Val, chg: Val) -> Val {
     if (i < 0) {
         vec![xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg]
     } else {
@@ -2909,16 +2979,19 @@ fn xa_air_r1_sink_scan_blk(insts: Vec<Val>, i: i64, b: i64, cold_m: Val, um: Val
         if (al_truthy(&(can)) &&
             tail(tgts).is_none() &&
             (!(head(tgts) == b)) &&
-            cold_m.contains_key(head(tgts))) {
+            cold_m.contains_key(head(tgts)) &&
+            (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tgts), dn)))))) {
             let t0 = head(tgts);
-            xa_air_r1_sink_scan_blk(insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, map_put(sink_m, t0, cons(ins, sink_m.get(t0))), csub_m, kept, true)
+            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, map_put(sink_m, t0, cons(ins, sink_m.get(t0))), csub_m, kept, true)
         } else if (al_truthy(&(can)) &&
             pairp(tail(tgts)) &&
             tail(tail(tgts)).is_none() &&
             (!(head(tgts) == b)) &&
             (!(head(tail(tgts)) == b)) &&
             cold_m.contains_key(head(tgts)) &&
-            cold_m.contains_key(head(tail(tgts)))) {
+            cold_m.contains_key(head(tail(tgts))) &&
+            (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tgts), dn))))) &&
+            (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(tgts)), dn)))))) {
             let t0 = head(tgts);
             let t1 = head(tail(tgts));
             let dn2 = xa_air_opt_loop_fresh_blk(concat("_r1c_", dn, "_"), "", t1, vt, taken);
@@ -2934,9 +3007,9 @@ fn xa_air_r1_sink_scan_blk(insts: Vec<Val>, i: i64, b: i64, cold_m: Val, um: Val
             let sm1 = map_put(sink_m, t0, cons(ins, sink_m.get(t0)));
             let sm2 = map_put(sm1, t1, cons(ins2, sm1.get(t1)));
             let cs1 = map_put(csub_m, t1, map_put((if csub_m.contains_key(t1) { csub_m.get(t1) } else { HashMap::new() }), dn, vec![sym("var"), dn2]));
-            xa_air_r1_sink_scan_blk(insts, al_wrap((i - 1)), b, cold_m, um, vt, map_put(taken, dn2, true), sm2, cs1, kept, true)
+            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, map_put(taken, dn2, true), sm2, cs1, kept, true)
         } else {
-            xa_air_r1_sink_scan_blk(insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, cons(ins, kept), chg)
+            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, cons(ins, kept), chg)
         }
     }
 }
@@ -2960,7 +3033,7 @@ fn xa_air_r1_sink_blks(blocks: Vec<Val>, b: i64, nb: i64, cold_m: Val, um: Val, 
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let r = xa_air_r1_sink_scan_blk(insts, al_wrap((insts.len() - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, None, None);
+        let r = xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((insts.len() - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, None, None);
         let ed1 = if al_truthy(&(nth(4, r))) {
             map_put(edits, b, xa_air_mk_blk(
                 b,
@@ -2977,12 +3050,12 @@ fn xa_air_r1_sink_blks(blocks: Vec<Val>, b: i64, nb: i64, cold_m: Val, um: Val, 
     }
 }
 
+/// Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`.
 pub fn xa_air_r1_prepend_vec(xs: Val, v: Vec<Val>, i: i64, n: i64, acc: Val) -> Val {
-    if (i >= n) {
-        xa_air_list_to_vec(reverse(acc))
-    } else {
-        xa_air_r1_prepend_vec(xs, v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), acc))
-    }
+    let pr = xa_air_r1_push_pinned(v, i, n, None);
+    let p = head(pr);
+    let a1 = xa_rev_prepend(xs, tail(pr));
+    xa_air_r1_copy_tail(v, p, n, a1)
 }
 
 // local
@@ -3368,13 +3441,17 @@ fn xa_air_r1_bce_scan(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val,
                                         if (xa_air_blk_params(al_vec_ref(blocks, b3id))).is_none() {
                                             if (!pre_m.contains_key(b3id)) {
                                                 if (!skip_m.contains_key(b3id)) {
-                                                    xa_air_sbb_no_escape_p(
-                                                        blocks,
-                                                        0,
-                                                        nb,
-                                                        map_put(xa_air_r1_dom_set(blocks, 0, nb, b3id, idom, HashMap::new()), b2id, true),
-                                                        map_put(HashMap::new(), v2nm, true)
-                                                    )
+                                                    if (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, b3id, v2nm))))) {
+                                                        xa_air_sbb_no_escape_p(
+                                                            blocks,
+                                                            0,
+                                                            nb,
+                                                            map_put(xa_air_r1_dom_set(blocks, 0, nb, b3id, idom, HashMap::new()), b2id, true),
+                                                            map_put(HashMap::new(), v2nm, true)
+                                                        )
+                                                    } else {
+                                                        None
+                                                    }
                                                 } else {
                                                     None
                                                 }

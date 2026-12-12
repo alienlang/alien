@@ -4243,36 +4243,47 @@ function xaW13StHookChecks(bad) {
 
 /**
  * Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
- * strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+ * strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
  */
 function xaW13StCflagsChecks(bad) {
   const fk = "fp-contract=fast";
   const cf = xaXaoCflagsPut11(null, 0n, fk, null);
   const mf = xaCmodSetCflags(xaCmodNew(), cf);
+  const ma = xaCmodWithAcrPreempt(xaCmodNew());
   const ok = (
-    al_equal(xaCmodFpContractKey(xaScanRecordDeclaredRetcnt("f", true, sym("f64"), mf)), fk) &&
-    (
-      al_equal(xaCmodFpContractKey(xaScanRecordPendingContract("f", [null, null], mf)), fk) &&
-      (
-        al_equal(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, true, null))), fk) &&
-        (
-          al_equal(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, null, true))), fk) &&
-          (
-            al_equal(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithMt(cf, [null]))), fk) &&
-            (
-              al_equal(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsDropStrict(cf))), fk) &&
-              (
-                al_equal(xaCmodFpContractKey(xaCmodWithAcrPreempt(mf)), fk) &&
-                (
-                  al_bool((xaListLen(xaCflagsWithTc(null, true, null)) === 7n)) &&
-                  al_bool((xaListLen(xaCflagsDropStrict([1n, 2n])) === 8n))
-                )
+    al_equal(xaCmodFpContractKey(xaScanRecordDeclaredRetcnt("f", true, sym("f64"), mf)), fk)
+      ? (
+        al_equal(xaCmodFpContractKey(xaScanRecordPendingContract("f", [null, null], mf)), fk)
+          ? (
+            al_truthy(xaCmodAcrPreemptP(xaScanRecordDeclaredRetcnt("f", true, sym("f64"), ma)))
+              ? (
+                al_truthy(xaCmodAcrPreemptP(xaScanRecordPendingContract("f", [null, null], ma)))
+                  ? (
+                    al_equal(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, true, null))), fk) &&
+                    (
+                      al_equal(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, null, true))), fk) &&
+                      (
+                        al_equal(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithMt(cf, [null]))), fk) &&
+                        (
+                          al_equal(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsDropStrict(cf))), fk) &&
+                          (
+                            al_equal(xaCmodFpContractKey(xaCmodWithAcrPreempt(mf)), fk) &&
+                            (
+                              al_bool((xaListLen(xaCflagsWithTc(null, true, null)) === 7n)) &&
+                              al_bool((xaListLen(xaCflagsDropStrict([1n, 2n])) === 8n))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                  : null
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
   if (al_truthy(ok)) {
     return bad;

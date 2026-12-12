@@ -4524,13 +4524,16 @@ fun xaW13StHookChecks(bad: Any?): Any? {
 }
 
 // Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
-// strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+// strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
 fun xaW13StCflagsChecks(bad: Any?): Any? {
     val fk = "fp-contract=fast"
     val cf = xaXaoCflagsPut11(null, 0L, fk, null)
     val mf = xaCmodSetCflags(xaCmodNew(), cf)
+    val ma = xaCmodWithAcrPreempt(xaCmodNew())
     val ok = (xaCmodFpContractKey(xaScanRecordDeclaredRetcnt("f", true, "f64", mf)) == fk &&
         xaCmodFpContractKey(xaScanRecordPendingContract("f", listOf(null, null), mf)) == fk &&
+        (xaCmodAcrPreemptP(xaScanRecordDeclaredRetcnt("f", true, "f64", ma))) != null &&
+        (xaCmodAcrPreemptP(xaScanRecordPendingContract("f", listOf(null, null), ma))) != null &&
         xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, true, null))) == fk &&
         xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, null, true))) == fk &&
         xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithMt(cf, listOf(null)))) == fk &&

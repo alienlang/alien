@@ -4820,20 +4820,35 @@ xa_w13_st_hook_checks(Bad) ->
     ).
 
 %% Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
-%% strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+%% strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
 xa_w13_st_cflags_checks(Bad) ->
     Fk = "fp-contract=fast",
     Cf = xa_xao_cflags_put11(nil, 0, Fk, nil),
     Mf = xa_cmod_set_cflags(xa_cmod_new(), Cf),
-    Ok = ((xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", true, f64, Mf)) =:= Fk) andalso
-        (xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", [nil, nil], Mf)) =:= Fk) andalso
-        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_tc(Cf, true, nil))) =:= Fk) andalso
-        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_tc(Cf, nil, true))) =:= Fk) andalso
-        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_mt(Cf, [nil]))) =:= Fk) andalso
-        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_drop_strict(Cf))) =:= Fk) andalso
-        (xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(Mf)) =:= Fk) andalso
-        (xa_list_len(xa_cflags_with_tc(nil, true, nil)) =:= 7) andalso
-        (xa_list_len(xa_cflags_drop_strict([1, 2])) =:= 8)),
+    Ma = xa_cmod_with_acr_preempt(xa_cmod_new()),
+    Ok = case (xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", true, f64, Mf)) =:= Fk) of
+        true ->
+            case (xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", [nil, nil], Mf)) =:= Fk) of
+                true ->
+                    case al_truthy(xa_cmod_acr_preempt_p(xa_scan_record_declared_retcnt("f", true, f64, Ma))) of
+                        true ->
+                            case al_truthy(xa_cmod_acr_preempt_p(xa_scan_record_pending_contract("f", [nil, nil], Ma))) of
+                                true ->
+                                    ((xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_tc(Cf, true, nil))) =:= Fk) andalso
+                                        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_tc(Cf, nil, true))) =:= Fk) andalso
+                                        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_mt(Cf, [nil]))) =:= Fk) andalso
+                                        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_drop_strict(Cf))) =:= Fk) andalso
+                                        (xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(Mf)) =:= Fk) andalso
+                                        (xa_list_len(xa_cflags_with_tc(nil, true, nil)) =:= 7) andalso
+                                        (xa_list_len(xa_cflags_drop_strict([1, 2])) =:= 8));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     case al_truthy(Ok) of
         true -> Bad;
         false -> al_cons('cflags-slot11', Bad)

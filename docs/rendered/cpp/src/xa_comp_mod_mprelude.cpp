@@ -5899,20 +5899,39 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
-/// strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+/// strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
 [[nodiscard]] AlVal xa_w13_st_cflags_checks(auto bad) {
   const auto fk = "fp-contract=fast";
   const auto cf = xa_xao_cflags_put11(nullptr, int64_t{0}, fk, nullptr);
   const auto mf = xa_cmod_set_cflags(xa_cmod_new(), cf);
-  const auto ok = (al_equal(xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", true, al_sym("f64"), mf)), fk) &&
-    al_equal(xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", al_list(nullptr, nullptr), mf)), fk) &&
-    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, true, nullptr))), fk) &&
-    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, nullptr, true))), fk) &&
-    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, al_list(nullptr)))), fk) &&
-    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))), fk) &&
-    al_equal(xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)), fk) &&
-    (xa_list_len(xa_cflags_with_tc(nullptr, true, nullptr)) == int64_t{7}) &&
-    (xa_list_len(xa_cflags_drop_strict(al_list(int64_t{1}, int64_t{2}))) == int64_t{8}));
+  const auto ma = xa_cmod_with_acr_preempt(xa_cmod_new());
+  const auto ok = al_and(
+    al_equal(xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", true, al_sym("f64"), mf)), fk),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", al_list(nullptr, nullptr), mf)), fk),
+        [&]() -> AlVal {
+          return al_and(
+            xa_cmod_acr_preempt_p(xa_scan_record_declared_retcnt("f", true, al_sym("f64"), ma)),
+            [&]() -> AlVal {
+              return al_and(
+                xa_cmod_acr_preempt_p(xa_scan_record_pending_contract("f", al_list(nullptr, nullptr), ma)),
+                [&]() -> AlVal {
+                  return (al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, true, nullptr))), fk) &&
+                    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, nullptr, true))), fk) &&
+                    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, al_list(nullptr)))), fk) &&
+                    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))), fk) &&
+                    al_equal(xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)), fk) &&
+                    (xa_list_len(xa_cflags_with_tc(nullptr, true, nullptr)) == int64_t{7}) &&
+                    (xa_list_len(xa_cflags_drop_strict(al_list(int64_t{1}, int64_t{2}))) == int64_t{8}));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
   if (al_truthy(ok)) {
     return bad;
   } else {

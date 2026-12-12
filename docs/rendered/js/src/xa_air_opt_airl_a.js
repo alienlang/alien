@@ -3546,7 +3546,7 @@ function xaAirUivApply(fn, blks, hbid, preBid, backBid, pos, iv, ivBits, initOp,
   const pblk = al_vec_ref(blks, preBid);
   const pinsts = xaAirBlkInsts(pblk);
   const ivU = ("uiv_" + iv);
-  const r0 = xaAirUivEmitPre(cons(sym("pre-val"), initOp), ("uivi_" + iv), reverse(xaAirOptGvnPrefix(pinsts, 0n, al_len(pinsts), null)));
+  const r0 = xaAirUivEmitPre(cons(sym("pre-val"), initOp), ("uivi_" + iv), xaAirOptGvnPrefix(pinsts, 0n, al_len(pinsts), null));
   const initU = head(r0);
   const r1 = xaAirUivEmitPre(stepSrc, ("uivs_" + iv), tail(r0));
   const stepU = head(r1);
