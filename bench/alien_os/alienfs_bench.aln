@@ -19,7 +19,6 @@
 (import os_fs_store)
 (import os_fs_core)
 (import os_fs_query :as qry)
-(import alienfs_s2_leaves :as s2)
 (import alienfs_footprint_report :as fp-report)
 
 ;; Build a deterministic 16-byte store UUID.
@@ -768,7 +767,7 @@
     (let* ((mir (get-or s2m "mir_strict_unpriv" (map)))
            (par (get-or s2m "parity" (map)))
            (lv (get-or s2m "leaves" (map)))
-           (nfn (len (s2/afs-s2-leaf-names)))
+           (nfn (len (s2-leaf-names)))
            (hdr-ok (and (equal (get-or s2m "schema" "") "alienfs-s2-vs-c11-v1")
                         (equal (get-or s2m "s2_source" "") "bench/alien_os/alienfs_s2_leaves.aln")
                         (equal (get-or s2m "c_source" "") "bench/alien_os/alienfs_c_ref.c")
@@ -1376,7 +1375,7 @@
   (let ((it (s2-iters)))
     (cat
       "(def xa-afs-s2-src ()\n"
-      "  (append '" (s2/afs-s2-forms) "\n"
+      "  (append (afs-s2-src)\n"
       "  '(" (s2-acc-frame-harness-src fix cm) (s2-log-snap-harness-src cm) (s2-fmt-helpers-src) ")))\n"
       (s2-start-src "acc" (list "fs_in") (list "fs_in") (get it "acc"))
       (s2-start-src "fr" (list "fs_wk") (list "fs_in" "fs_wk") (get it "frame"))
@@ -1398,8 +1397,13 @@
       "  (xa-afs-emit-one (xa-afs-start-ap) (cat dir \"/afs_ap_s2\"))\n"
       "  (xa-afs-emit-one (xa-afs-start-rd) (cat dir \"/afs_rd_s2\"))\n"
       "  (xa-afs-emit-one (xa-afs-start-sn) (cat dir \"/afs_sn_s2\"))\n"
-      "  (xa-os-s-dump-target-mirs '" (s2/afs-s2-forms) " (cat dir \"/afs_leaves\"))\n"
+      "  (xa-os-s-dump-target-mirs (afs-s2-src) (cat dir \"/afs_leaves\"))\n"
       "  \"ok\")\n")))
+
+;; Names of the seven S2 routines emitted by afs-s2-src, in definition order.
+(def- s2-leaf-names () -> (list str)
+  (list "os_acc_fs_allowed_s2" "crc32c_tbl_init_s2" "crc32c_s2" "aoslog_frame_verify_s2"
+        "hot_log_append_s2" "hot_log_read_4k_s2" "cow_snapshot_pin_s2"))
 
 ;; Leaf result keys, S2 ELF basenames and iteration keys, in reporting order.
 (def- s2-leaf-specs () -> (list (vec str))
@@ -1411,9 +1415,9 @@
 (def- s2-mir-verify ((path str)) -> i64 !exec
   (let* ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--strict-unpriv" "--air-file" path) ""))
          (out (cat (at r 1) (at r 2)))
-         (want (cat " mir_fns=" (str (len (s2/afs-s2-leaf-names))) " ")))
+         (want (cat " mir_fns=" (str (len (s2-leaf-names))) " ")))
     (if (and (fx= (at r 0) 0) (s/contains out "IR-VERIFY PASS") (s/contains out want))
-      (len (s2/afs-s2-leaf-names))
+      (len (s2-leaf-names))
       -1)))
 
 ;; Run every S2 ELF once on `fix`; return "" or the first failing ELF with its exit status.
@@ -1468,11 +1472,13 @@
                       ((not dig-ok) "C11 read digest/batch inconsistency")
                       ((not (s2-negs-reject-p (s2-neg-keys) cm)) "a C11 negative probe was accepted")
                       (t "")))
+         (leaves-src (read-file "bench/alien_os/alienfs_s2_leaves.aln"))
          (src (sh/path-join tdir "afs_s2_emit.aln"))
          (emit (sh/path-join tdir "afs_s2_emitter"))
          (_w (if (equal c-err "")
                (write-file src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                                    (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                                   leaves-src "\n"
                                                    (s2-emitter-src fix cm) "\n")))
                nil))
          (c1 (if (equal c-err "")
@@ -1483,7 +1489,7 @@
          (s2-err (if (fx= (at c2 0) 0) "" (cat "S2 emitter failed: " (s/trim (cat (at c2 1) (at c2 2))))))
          (mx (if (equal s2-err "") (s2-mir-verify (sh/path-join tdir "afs_leaves_x64.mir")) -1))
          (ma (if (equal s2-err "") (s2-mir-verify (sh/path-join tdir "afs_leaves_a64.mir")) -1))
-         (unchecked (if (s/contains (s2/afs-s2-forms) "unchecked") 1 0))
+         (unchecked (if (s/contains leaves-src "unchecked") 1 0))
          (run-err (if (equal s2-err "") (s2-run-all-once tdir (s2-leaf-specs) fix) s2-err))
          (err (cond ((not (equal c-err "")) c-err)
                     ((not (equal s2-err "")) s2-err)
