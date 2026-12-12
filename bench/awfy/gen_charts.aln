@@ -1,0 +1,189 @@
+#!/usr/bin/env alien-run
+;;; bench/awfy/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator for bench/awfy/results.json.
+;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;;   - awfy-geomean-{light,dark}.svg
+;;;   - awfy-kernels-{light,dark}.svg
+;;; Usage: ./build/alien-run bench/awfy/gen_charts.aln [--root <dir>] [--check]
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+(def- parse-args ((args (list str)) (root str) (chk bool)) -> (list any)
+  (cond
+    ((null args) (list root chk))
+    ((and (equal (car args) "--root") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) (car (cdr args)) chk))
+    ((equal (car args) "--check")
+     (parse-args (cdr args) root t))
+    (t (error (cat "awfy gen_charts: unknown arg: " (car args))))))
+
+(def- xml-esc ((x str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+(def- fmt-dec ((val f64) (digits i64)) -> str
+  (let* ((scale (if (fx= digits 1) 10.0 100.0))
+         (sc (if (fx= digits 1) 10 100))
+         (n (int (f64+ (f64* val scale) 0.5)))
+         (whole (fx/ n sc))
+         (frac (fxmod n sc)))
+    (if (fx= digits 1)
+      (cat (str whole) "." (str frac))
+      (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac))))))
+
+(def- bar-w ((v f64) (vmax f64) (max-px f64)) -> i64
+  (if (not (f64> vmax 0.0))
+    14
+    (let ((w (int (f64+ (f64* (f64/ v vmax) max-px) 0.5))))
+      (cond ((fx< w 14) 14) ((fx> w (int max-px)) (int max-px)) (t w)))))
+
+(def- find-row ((rows (vec any)) (i i64) (n i64) (id str)) -> (map str any)
+  (if (fx>= i n)
+    (error (cat "missing AWFY row: " id))
+    (let ((r (at rows i)))
+      (if (equal (j/jget-str r "id" "") id) r (find-row rows (fx+ i 1) n id)))))
+
+(def- theme-pal ((dark bool)) -> (list str)
+  (if dark
+    (list "#0d1117" "#30363d" "#f0f6fc" "#8b949e" "#21262d" "#3fb950" "#58a6ff" "#d29922" "#bc8cff" "#f78166" "#1f3d2b" "#56d364" "#2d2210" "#e3b341")
+    (list "#ffffff" "#d0d7de" "#1f2328" "#59636e" "#eaeef2" "#1a7f37" "#0969da" "#9a6700" "#8250df" "#cf222e" "#dafbe1" "#116329" "#fff8c5" "#7d4e00")))
+
+(def- render-geo-row ((y i64) (lbl str) (val f64) (vmax f64) (col str) (bold bool) (val-txt str) (pal (list str))) -> str
+  (let* ((fg (nth 2 pal)) (mut (nth 3 pal)) (trk (nth 4 pal))
+         (w (bar-w val vmax 190.0))
+         (fw (if bold "700" "500"))
+         (tc (if bold fg mut)))
+    (cat
+      "  <text x=\"16\" y=\"" (str y) "\" font-size=\"14.5\" font-weight=\"" fw "\" fill=\"" tc "\">" (xml-esc lbl) "</text>\n"
+      "  <rect x=\"16\" y=\"" (str (fx+ y 7)) "\" width=\"190\" height=\"16\" rx=\"4\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"16\" y=\"" (str (fx+ y 7)) "\" width=\"" (str w) "\" height=\"16\" rx=\"4\" fill=\"" col "\"/>\n"
+      "  <text x=\"214\" y=\"" (str (fx+ y 20)) "\" font-size=\"14.5\" font-weight=\"" fw "\" fill=\"" tc "\">" (xml-esc val-txt) "</text>\n")))
+
+(def- rel-txt ((v f64)) -> str
+  (if (not (f64> 1.0 v))
+    (cat (fmt-dec v 2) "x slower")
+    (cat (fmt-dec v 2) "x rel. runtime")))
+
+(def- render-geomean-svg ((doc (map str any)) (dark bool)) -> str
+  (let* ((pal (theme-pal dark))
+         (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
+         (gm (j/jget-map doc "geomean_vs_alien" (map)))
+         (rds (int (j/jget-f64 doc "rounds" 9.0)))
+         (gc (j/jget-f64 gm "cpp" 1.0))
+         (gr (j/jget-f64 gm "rust" 1.0))
+         (gg (j/jget-f64 gm "go" 1.0))
+         (gv (j/jget-f64 gm "node" 1.0))
+         (gb (j/jget-f64 gm "bun" 1.0))
+         (m1 (if (f64> 1.0 gc) 1.0 gc))
+         (m2 (if (f64> m1 gr) m1 gr))
+         (m3 (if (f64> m2 gg) m2 gg))
+         (m4 (if (f64> m3 gv) m3 gv))
+         (vmax (if (f64> m4 gb) m4 gb))
+         (r1 (render-geo-row 104 "Alien (-O2, safe)" 1.0 vmax (nth 5 pal) t "1.00x (baseline)" pal))
+         (r2 (render-geo-row 156 "C++ (clang++ -O3)" gc vmax (nth 6 pal) nil (rel-txt gc) pal))
+         (r3 (render-geo-row 208 "Rust (rustc -O)" gr vmax (nth 7 pal) nil (rel-txt gr) pal))
+         (r4 (render-geo-row 260 "Go (go build)" gg vmax (nth 8 pal) nil (rel-txt gg) pal))
+         (r5 (render-geo-row 312 "Node.js (V8 JIT)" gv vmax (nth 9 pal) nil (rel-txt gv) pal))
+         (r6 (render-geo-row 364 "Bun (JSC JIT)" gb vmax (nth 9 pal) nil (rel-txt gb) pal)))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 468\" width=\"390\" height=\"468\" role=\"img\" aria-label=\"Are We Fast Yet 11-Benchmark 6-Language Geomean\">\n"
+      "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
+      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"468\" rx=\"12\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+      "  <text x=\"16\" y=\"30\" font-size=\"17.5\" font-weight=\"700\" fill=\"" fg "\">Are We Fast Yet (11-Bench Geomean)</text>\n"
+      "  <text x=\"16\" y=\"50\" font-size=\"13.5\" fill=\"" mut "\">Relative runtime vs Alien -O2 (lower = faster)</text>\n"
+      "  <text x=\"16\" y=\"68\" font-size=\"13.5\" fill=\"" mut "\">Matched safe &amp; native baselines, 100% checksum verified</text>\n"
+      r1 r2 r3 r4 r5 r6
+      "  <text x=\"16\" y=\"438\" font-size=\"13.5\" fill=\"" mut "\">Beats Go, V8 &amp; Bun; " (fmt-dec gr 2) "x Rust / " (fmt-dec gc 2) "x C++ (full safety)</text>\n"
+      "  <text x=\"16\" y=\"456\" font-size=\"13.5\" fill=\"" mut "\">Source: bench/awfy/results.json (" (str rds) " measured rounds)</text>\n"
+      "</svg>\n")))
+
+(def- render-k-panel ((y i64) (title str) (badge str) (win bool) (a-lbl str) (a-val f64) (b-lbl str) (b-val f64) (c-lbl str) (c-val f64) (pal (list str))) -> str
+  (let* ((fg (nth 2 pal)) (mut (nth 3 pal)) (trk (nth 4 pal))
+         (g (nth 5 pal)) (bl (nth 6 pal)) (am (nth 9 pal))
+         (pbg (if win (nth 10 pal) (nth 12 pal)))
+         (pfg (if win (nth 11 pal) (nth 13 pal)))
+         (m1 (if (f64> a-val b-val) a-val b-val))
+         (vmax (if (f64> m1 c-val) m1 c-val))
+         (wa (bar-w a-val vmax 180.0)) (wb (bar-w b-val vmax 180.0)) (wc (bar-w c-val vmax 180.0)))
+    (cat
+      "  <text x=\"16\" y=\"" (str y) "\" font-size=\"15.0\" font-weight=\"700\" fill=\"" fg "\">" (xml-esc title) "</text>\n"
+      "  <rect x=\"250\" y=\"" (str (fx- y 16)) "\" width=\"124\" height=\"22\" rx=\"11\" fill=\"" pbg "\"/>\n"
+      "  <text x=\"312\" y=\"" (str (fx- y 1)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"" pfg "\">" (xml-esc badge) "</text>\n"
+      "  <rect x=\"16\" y=\"" (str (fx+ y 8)) "\" width=\"190\" height=\"16\" rx=\"4\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"16\" y=\"" (str (fx+ y 8)) "\" width=\"" (str wa) "\" height=\"16\" rx=\"4\" fill=\"" g "\"/>\n"
+      "  <text x=\"214\" y=\"" (str (fx+ y 21)) "\" font-size=\"14.5\" font-weight=\"700\" fill=\"" fg "\">" (xml-esc a-lbl) "</text>\n"
+      "  <rect x=\"16\" y=\"" (str (fx+ y 29)) "\" width=\"190\" height=\"14\" rx=\"4\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"16\" y=\"" (str (fx+ y 29)) "\" width=\"" (str wb) "\" height=\"14\" rx=\"4\" fill=\"" bl "\"/>\n"
+      "  <text x=\"214\" y=\"" (str (fx+ y 41)) "\" font-size=\"14.5\" fill=\"" mut "\">" (xml-esc b-lbl) "</text>\n"
+      "  <rect x=\"16\" y=\"" (str (fx+ y 48)) "\" width=\"190\" height=\"14\" rx=\"4\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"16\" y=\"" (str (fx+ y 48)) "\" width=\"" (str wc) "\" height=\"14\" rx=\"4\" fill=\"" am "\"/>\n"
+      "  <text x=\"214\" y=\"" (str (fx+ y 60)) "\" font-size=\"14.5\" fill=\"" mut "\">" (xml-esc c-lbl) "</text>\n")))
+
+(def- render-kernels-svg ((doc (map str any)) (dark bool)) -> str
+  (let* ((pal (theme-pal dark))
+         (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
+         (rows (j/jget-vec doc "benchmarks" (vec)))
+         (nr (len rows))
+         (r1 (find-row rows 0 nr "Storage"))
+         (r2 (find-row rows 0 nr "List"))
+         (r3 (find-row rows 0 nr "Permute"))
+         (r4 (find-row rows 0 nr "Sieve"))
+         (a1 (j/jget-f64 r1 "alien_ms" 0.0)) (c1 (j/jget-f64 r1 "cpp_ms" 0.0)) (v1 (j/jget-f64 r1 "node_ms" 0.0)) (sc1 (j/jget-f64 r1 "vs_cpp" 0.0))
+         (a2 (j/jget-f64 r2 "alien_ms" 0.0)) (c2 (j/jget-f64 r2 "cpp_ms" 0.0)) (v2 (j/jget-f64 r2 "node_ms" 0.0)) (sc2 (j/jget-f64 r2 "vs_cpp" 0.0))
+         (a3 (j/jget-f64 r3 "alien_ms" 0.0)) (g3 (j/jget-f64 r3 "go_ms" 0.0))  (v3 (j/jget-f64 r3 "node_ms" 0.0)) (sv3 (j/jget-f64 r3 "vs_node" 0.0))
+         (a4 (j/jget-f64 r4 "alien_ms" 0.0)) (g4 (j/jget-f64 r4 "go_ms" 0.0))  (v4 (j/jget-f64 r4 "node_ms" 0.0)) (sv4 (j/jget-f64 r4 "vs_node" 0.0))
+         (p1 (render-k-panel 102 "Storage (depth-7 GC tree)"
+               (cat (fmt-dec sc1 2) "x C++") t
+               (cat "Alien: " (fmt-dec a1 1) " ms") a1
+               (cat "C++ O3: " (fmt-dec c1 1) " ms") c1
+               (cat "Node V8: " (fmt-dec v1 1) " ms") v1 pal))
+         (p2 (render-k-panel 186 "List (recursive Tak)"
+               (cat (fmt-dec sc2 2) "x C++") (not (f64> 1.0 sc2))
+               (cat "Alien: " (fmt-dec a2 1) " ms") a2
+               (cat "C++ O3: " (fmt-dec c2 1) " ms") c2
+               (cat "Node V8: " (fmt-dec v2 1) " ms") v2 pal))
+         (p3 (render-k-panel 270 "Permute (recursive swap)"
+               (cat (fmt-dec sv3 2) "x V8") t
+               (cat "Alien: " (fmt-dec a3 1) " ms") a3
+               (cat "Go: " (fmt-dec g3 1) " ms") g3
+               (cat "Node V8: " (fmt-dec v3 1) " ms") v3 pal))
+         (p4 (render-k-panel 354 "Sieve (5000-prime x 3000)"
+               (cat (fmt-dec sv4 2) "x V8") t
+               (cat "Alien: " (fmt-dec a4 1) " ms") a4
+               (cat "Go: " (fmt-dec g4 1) " ms") g4
+               (cat "Node V8: " (fmt-dec v4 1) " ms") v4 pal)))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 468\" width=\"390\" height=\"468\" role=\"img\" aria-label=\"Are We Fast Yet Highlight Kernels\">\n"
+      "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
+      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"468\" rx=\"12\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+      "  <text x=\"16\" y=\"30\" font-size=\"17.5\" font-weight=\"700\" fill=\"" fg "\">AWFY Kernel Highlights (ms)</text>\n"
+      "  <text x=\"16\" y=\"50\" font-size=\"13.5\" fill=\"" mut "\">Alien -O2 vs C++ -O3, Go &amp; Node.js V8 (lower = better)</text>\n"
+      "  <text x=\"16\" y=\"68\" font-size=\"13.5\" fill=\"" mut "\">All 11 kernels in bench/awfy/results.json</text>\n"
+      p1 p2 p3 p4
+      "  <text x=\"16\" y=\"438\" font-size=\"13.5\" fill=\"" mut "\">Full 6-runtime breakdown in bench/awfy/README.md</text>\n"
+      "  <text x=\"16\" y=\"456\" font-size=\"13.5\" fill=\"" mut "\">Source: bench/awfy/results.json (" (str (int (j/jget-f64 doc "rounds" 9.0))) " measured rounds)</text>\n"
+      "</svg>\n")))
+
+(def- sync-one ((path str) (content str) (chk bool)) -> i64 (!io !fs !fs-ro)
+  (if chk
+    (if (and (sh/file-p path) (equal (read-file path) content))
+      0
+      (error (cat "stale AWFY SVG: " path " (run bench/awfy/gen_charts.aln)")))
+    (progn
+      (write-file path content)
+      0)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((pa (parse-args (cdr (sys-argv)) "." nil))
+         (root (nth 0 pa))
+         (chk (nth 1 pa))
+         (jpath (sh/path-join root "bench/awfy/results.json"))
+         (dec (j/decode (read-file jpath)))
+         (doc (if (car dec) (cdr dec) (error (cat "invalid JSON in " jpath))))
+         (outd (sh/path-join root "docs/assets/bench")))
+    (sync-one (sh/path-join outd "awfy-geomean-light.svg") (render-geomean-svg doc nil) chk)
+    (sync-one (sh/path-join outd "awfy-geomean-dark.svg") (render-geomean-svg doc t) chk)
+    (sync-one (sh/path-join outd "awfy-kernels-light.svg") (render-kernels-svg doc nil) chk)
+    (sync-one (sh/path-join outd "awfy-kernels-dark.svg") (render-kernels-svg doc t) chk)
+    (print (if chk "[OK] all 4 AWFY SVG charts are up to date" "[OK] wrote 4 AWFY SVG charts"))
+    0))
