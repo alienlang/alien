@@ -73,7 +73,7 @@
     (append (if (equal before "-") nil
               (list (make-arm "alien-before" (list (need (sh/abs-path before))) "external -O2" t (all-works))))
             (list (make-arm "alien" (list native) "-O2" t (all-works)))
-            (compiled "c" "gcc" (cat src "/baseline.c") dir json-only)
+            (compiled "c" (sh/getenv-or "ALIEN_CC" "gcc") (cat src "/baseline.c") dir json-only)
             (compiled "rust" "rustc" (cat src "/baseline.rs") dir json-only)
             (compiled "go" "go" (cat src "/baseline.go") dir (all-works))
             (interpreted "node" "/usr/bin/node" (list (cat src "/baseline.js")) (all-works))

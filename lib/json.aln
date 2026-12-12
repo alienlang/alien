@@ -22,7 +22,7 @@
           json-null json-true json-false
           json-null-p json-true-p json-false-p json-bool-p
           quote-str json-quote-str
-          parse-array-item parse-unique parse-unique-array-item parse-capped parse-unique-capped parse-range stringify-lines)
+          parse-array-item parse-unique parse-unique-array-item parse-capped parse-unique-capped parse-range stringify-lines stringify-shape stringify-line-into)
   (import json_scan :as scan)
 
   ;; Parsed arrays and objects retain the existing raw heterogeneous container ABI.
@@ -1062,4 +1062,17 @@
                     (t
                      (let ((nx6 (fx+ j 6)))
                        (parse-str-sb s nx6 (scan-str-stop s nx6 n) n (push-utf8 o1 u1)))))))
-               (else (values nil "unknown escape in JSON string" j))))))))))
+               (else (values nil "unknown escape in JSON string" j)))))))))
+
+  ;; Builds a reusable object key-order shape hint for homogeneous JSONL streaming serialization.
+  (def (stringify-shape a sh) ((val a)) -> sh
+    (json-node (sibling-shape val 0 1024)))
+
+  ;; Appends one compact JSON value followed by LF into unique builder out using shape hint; falls back to
+  ;; stringify on rare overflow/error paths so errors and output stay bit-exact with stringify.
+  (def (stringify-line-into a sh) ((val a) (shape sh) (out !strbuf)) -> !strbuf
+    (let* ((start (strbuf-len out))
+           ((o1 !strbuf) (write-val val 0 shape out)))
+      (if (or (fx< (strbuf-len o1) start) (fx= (strbuf-len o1) 1) (fx> (strbuf-len o1) (max-str-bytes)))
+        (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ start 256)) (stringify val)) 10)
+        (strbuf-push-byte! o1 10)))))

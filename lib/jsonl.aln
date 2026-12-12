@@ -7,7 +7,7 @@
           parse-lines-recover
           fold-lines
           encode-line
-          encode-lines)
+          encode-lines filter-encode-lines)
 
   ;; Ordered list of decoded JSON values from a JSONL stream, parameterized so strict callers and gradual callers share
   ;; the same API without explicit any.
@@ -114,4 +114,35 @@
   (def (encode-lines a) ((vals a)) -> str
     (if (proper-list-p vals)
       (encode-lines-erased (jsonl-node vals))
-      (error "jsonl/encode-lines: expected a list"))))
+      (error "jsonl/encode-lines: expected a list")))
+
+  ;; Streams each non-blank line through pred, serializing kept values directly into one strbuf so discarded
+  ;; records never accumulate on the heap; stops at the first malformed line.
+  (def- (filter-encode-loop v sh !e) ((s str) (pos i64) (n i64) (line-no i64) (pred (fn (v i64) bool !e))
+                                      (have-shape bool) (shape sh) (out !strbuf)) -> (ParseResult str) !e
+    (if (fx>= pos n)
+      (cons t (strbuf-to-str out))
+      (let* ((nl (bytes-find-byte s pos 10))
+             (end (if (fx< nl 0) n nl))
+             (next (if (fx< nl 0) n (fx+ nl 1))))
+        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
+          (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape out)
+          (let (((pr (pair bool v)) (json/parse-range s pos end)))
+            (if (car pr)
+              (let ((val (cdr pr)))
+                (if (funcall pred val line-no)
+                  (if have-shape
+                    (filter-encode-loop s next n (fx+ line-no 1) pred t shape (json/stringify-line-into val shape out))
+                    (let ((s1 (json/stringify-shape val)))
+                      (filter-encode-loop s next n (fx+ line-no 1) pred t (jsonl-node s1)
+                        (json/stringify-line-into val s1 out))))
+                  (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape out)))
+              (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr))))))))))
+
+  ;; Streams non-blank JSONL lines through pred and encodes kept values directly into one LF-terminated string
+  ;; without retaining a record list on the heap.
+  (def (filter-encode-lines v !e) ((text str) (pred (fn (v i64) bool !e))) -> (ParseResult str) !e
+    (let* ((n (len text))
+           (cap0 (fx+ (fxshr n 2) 4096))
+           (cap (if (fx> cap0 8388608) 8388608 cap0)))
+      (filter-encode-loop text 0 n 1 pred nil (jsonl-node nil) (strbuf-new cap)))))

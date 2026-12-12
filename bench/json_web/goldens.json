@@ -1,8 +1,8 @@
 {
   "glob": {
     "fixture": "glob.txt",
-    "input_bytes": 1223430,
-    "input_sha256": "3d1f96d729f057214941d9fb65c412e105244db4710e3e8f7885c2c328c3311a",
+    "input_bytes": 1198426,
+    "input_sha256": "029cb0e9ed5c2ef0ea91470aef186276e7dcf11cfe16edeae504b30b1725b0e5",
     "output_bytes": 600012,
     "output_sha256": "5b4378d800af0741d246fef0a84a8b71938e6375bd7264694da66f3d6d108cfa",
     "sample": "600012:1153391603"

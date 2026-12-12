@@ -598,6 +598,20 @@
   ;; Holds read-only CSR and normalized strengths (d[u]/total) so inner Louvain loops avoid divisions and spills.
   (struct LouvCtx (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec) (total f64) (n i64))
 
+  ;; 6-GP-param zero-spill unweighted Louvain edge scan for simple graphs (no self-loops, direct own).
+  (def- scan-unit-simple ((lt !i32-vec) (adj i32-vec) (p i64) (end i64) (own i64) (nt-oc i64)) -> !i32-vec
+    (if (fx>= p end)
+      (let* ((base2 (fxshr (len lt) 1)) (m (fx+ base2 (fxshr base2 1))))
+        (i32-vec-set (i32-vec-set lt m (fxshr nt-oc 26)) (fx+ m 1) (fxand nt-oc 67108863)))
+      (let* ((v (i32-vec-ref adj p)) (c (i32-vec-ref lt v)))
+        (if (fx= c own)
+          (scan-unit-simple lt adj (fx+ p 1) end own (fx+ nt-oc 67108864))
+          (let* ((slot (fx+ (fxshr (len lt) 1) c)) (prev (i32-vec-ref lt slot)))
+            (if (fx= prev 0)
+              (scan-unit-simple (i32-vec-set (i32-vec-set lt (fxand nt-oc 67108863) c) slot 1)
+                adj (fx+ p 1) end own (fx+ nt-oc 1))
+              (scan-unit-simple (i32-vec-set lt slot (fx+ prev 1)) adj (fx+ p 1) end own nt-oc)))))))
+
   ;; 6-GP-param zero-spill unweighted Louvain edge scan over packed 4*n lt = [labels(n)|touched(n)|cnt(n)|meta].
   ;; Packs u-own = (u << 24) | own and nt-oc = (own-cnt << 26) | nt; base2 = 2*n = len(lt) >> 1 (BCE + PWF).
   (def- scan-unit-row ((lt !i32-vec) (adj i32-vec) (p i64) (end i64) (u-own i64) (nt-oc i64)) -> !i32-vec
@@ -613,49 +627,52 @@
                 adj (fx+ p 1) end u-own (fx+ nt-oc 1))
               (scan-unit-row (i32-vec-set lt slot (fx+ prev 1)) adj (fx+ p 1) end u-own nt-oc)))))))
 
-  ;; 5-GP-param zero-spill scan over distinct neighboring communities in lt[n..nt), clearing lt[2n+c] (BCE + PWF).
-  (def- choose-unit-scan ((lt !i32-vec) (total f64) (du f64) (score f64) (vol &f64-vec)
-                          (j i64) (nt i64) (best i64)) -> !i32-vec
+  ;; Division-free zero-spill scan over distinct neighboring communities in lt[n..nt), clearing lt[2n+c].
+  ;; Multiplies modularity gain by total once (tdu = total * du, eps = 1e-15 * total) to eliminate per-edge f64/.
+  (def- choose-unit-scan ((lt !i32-vec) (eps f64) (tdu f64) (score f64) (vol &f64-vec)
+                          (j i64) (nt i64) (best i64) (base2 i64)) -> !i32-vec
     (if (fx>= j nt)
-      (let ((base2 (fxshr (len lt) 1)))
-        (i32-vec-set lt (fx+ base2 (fxshr base2 1)) best))
-      (let* ((c (i32-vec-ref lt j)) (slot (fx+ (fxshr (len lt) 1) c)) (seen (f64 (i32-vec-ref lt slot)))
-             (s (f64- (f64/ seen total) (f64* du (f64-vec-ref vol c)))))
-        (if (f64> s (f64+ score 1e-15))
-          (choose-unit-scan (i32-vec-set lt slot 0) total du s vol (fx+ j 1) nt c)
-          (choose-unit-scan (i32-vec-set lt slot 0) total du score vol (fx+ j 1) nt best)))))
+      (i32-vec-set lt (fx+ base2 (fxshr base2 1)) best)
+      (let* ((c (i32-vec-ref lt j)) (slot (fx+ base2 c)) (seen (f64 (i32-vec-ref lt slot)))
+             (s (f64- seen (f64* tdu (f64-vec-ref vol c)))))
+        (if (f64> s (f64+ score eps))
+          (choose-unit-scan (i32-vec-set lt slot 0) eps tdu s vol (fx+ j 1) nt c base2)
+          (choose-unit-scan (i32-vec-set lt slot 0) eps tdu score vol (fx+ j 1) nt best base2)))))
 
   ;; Unweighted Louvain vertex sweep over 4*n packed integer lt=[labels|touched|cnt|meta] and length-n vol.
   (def- sweep-unit ((off i32-vec) (adj i32-vec) (nd f64-vec) (total f64) (u i64) (n i64) (base2 i64)
-                    (sweeps i64) (moved bool) (lt !i32-vec) (vol !f64-vec)) -> i32-vec
+                    (sweeps i64) (moved bool) (simple bool) (lt !i32-vec) (vol !f64-vec)) -> i32-vec
     (if (fx>= u n)
       (if (and moved (fx> sweeps 1))
-        (sweep-unit off adj nd total 0 n base2 (fx- sweeps 1) nil lt vol)
+        (sweep-unit off adj nd total 0 n base2 (fx- sweeps 1) nil simple lt vol)
         (trim-i32 lt 0 n (i32-vec-make n 0)))
       (let* ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (own (i32-vec-ref lt u))
-             ((lt1 !i32-vec) (scan-unit-row lt adj lo hi (fxor (fxshl u 24) own) n))
+             ((lt1 !i32-vec)
+              (if simple
+                (scan-unit-simple lt adj lo hi own n)
+                (scan-unit-row lt adj lo hi (fxor (fxshl u 24) own) n)))
              (m (fx+ base2 n)) (own-cnt (i32-vec-ref lt1 m)) (nt (i32-vec-ref lt1 (fx+ m 1))))
         (cond
-          ((fx= nt n) (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps moved lt1 vol))
+          ((fx= nt n) (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps moved simple lt1 vol))
           ((fx= nt (fx+ n 1))
-           (let* ((du (f64-vec-ref nd u)) (out (f64- (f64-vec-ref vol own) du))
-                  (base (f64- (f64/ (f64 own-cnt) total) (f64* du out)))
+           (let* ((du (f64-vec-ref nd u)) (out (f64- (f64-vec-ref vol own) du)) (tdu (f64* total du))
+                  (base (f64- (f64 own-cnt) (f64* tdu out))) (eps (f64* 1e-15 total))
                   (c (i32-vec-ref lt1 n)) (slot (fx+ base2 c)) (seen (f64 (i32-vec-ref lt1 slot)))
-                  (s (f64- (f64/ seen total) (f64* du (f64-vec-ref vol c))))
+                  (s (f64- seen (f64* tdu (f64-vec-ref vol c))))
                   ((lt2 !i32-vec) (i32-vec-set lt1 slot 0)))
-             (if (f64> s (f64+ base 1e-15))
+             (if (f64> s (f64+ base eps))
                (let (((v1 !f64-vec) (f64-vec-set vol own out)))
-                 (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps t
+                 (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps t simple
                    (i32-vec-set lt2 u c) (f64-vec-set v1 c (f64+ (f64-vec-ref v1 c) du))))
-               (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps moved lt2 vol))))
-          (t (let* ((du (f64-vec-ref nd u)) (out (f64- (f64-vec-ref vol own) du))
-                    (base (f64- (f64/ (f64 own-cnt) total) (f64* du out)))
-                    ((lt2 !i32-vec) (choose-unit-scan lt1 total du base vol n nt own))
+               (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps moved simple lt2 vol))))
+          (t (let* ((du (f64-vec-ref nd u)) (out (f64- (f64-vec-ref vol own) du)) (tdu (f64* total du))
+                    (base (f64- (f64 own-cnt) (f64* tdu out))) (eps (f64* 1e-15 total))
+                    ((lt2 !i32-vec) (choose-unit-scan lt1 eps tdu base vol n nt own base2))
                     (best (i32-vec-ref lt2 m)))
                (if (fx= best own)
-                 (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps moved lt2 vol)
+                 (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps moved simple lt2 vol)
                  (let (((v1 !f64-vec) (f64-vec-set vol own out)))
-                   (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps t
+                   (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps t simple
                      (i32-vec-set lt2 u best) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)))))))))))
 
   ;; Pure read-only scan selecting the highest-gain touched community in lt[j..nt) (O(1) stack).
@@ -712,13 +729,13 @@
     (if (fx>= i n) out (trim-i32 src (fx+ i 1) n (i32-vec-set out i (i32-vec-ref src i)))))
 
   ;; Visits nodes in ID order, reusing packed workspaces across sweeps.
-  (def- move-sweeps ((off i32-vec) (adj i32-vec) (w f64-vec) (nd f64-vec) (total f64) (n i64) (sweeps i64)) -> i32-vec
+  (def- move-sweeps ((off i32-vec) (adj i32-vec) (w f64-vec) (nd f64-vec) (total f64) (n i64) (sweeps i64) (simple bool)) -> i32-vec
     (cond
       ((fx<= n 1) (ids (i32-vec-make n 0) 0 n))
       ((and (fx= (len w) 0) (fx<= n 8388607))
        (let (((lt !i32-vec) (ids (i32-vec-make (fxshl n 2) 0) 0 n))
              ((vol !f64-vec) (copy-f64-prefix nd 0 n (f64-vec-make n 0.0))))
-         (sweep-unit off adj nd total 0 n (fxshl n 1) sweeps nil lt vol)))
+         (sweep-unit off adj nd total 0 n (fxshl n 1) sweeps nil simple lt vol)))
       ((and (fx> (len w) 0) (fx<= n 16777216))
        (let (((lt !i32-vec) (ids (i32-vec-make (fx* 2 n) 0) 0 n))
              ((vt !f64-vec) (copy-f64-prefix nd 0 n (f64-vec-make (fx* 2 n) 0.0))))
@@ -899,7 +916,7 @@
              (d (if (eq g root) rd (strengths-of g)))
              (total (if (eq g root) rtot (sum-strengths d 0 n 0.0)))
              (nd (seed-vol d 0 n total (f64-vec-make n 0.0)))
-             (labels (move-sweeps off adj w nd total n sweeps)))
+             (labels (move-sweeps off adj w nd total n sweeps (graph-simple? g))))
         (bind ((a i32-vec) (k i64))
           (if refine (connect off adj labels n)
             (compact labels 0 n 0 (i32-vec-make n 0) (i32-vec-make n -1)))
