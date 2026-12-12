@@ -626,12 +626,19 @@
 (def- rep-md-s ((unit str) (n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (rep-md-s unit (fx- n 1) (strbuf-push-str! sb unit))))
 
-;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-paragraph documents and 4,000-span inline text.
+;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-paragraph documents, 4,000-span inline text, and 128-deep nesting ceiling.
 (def- t-wasm-stack () -> bool
   (let* ((paras (rep-md-s "hello\n\n" 3000 (strbuf-new 32768)))
-         (inlines (rep-md-s "abcd&efgh " 4000 (strbuf-new 65536))))
+         (inlines (rep-md-s "abcd&efgh " 4000 (strbuf-new 65536)))
+         (q128 (cat (rep-md-s "> " 128 (strbuf-new 256)) "ok\n"))
+         (l128 (cat (rep-md-s "- " 128 (strbuf-new 256)) "ok\n"))
+         (o128 (md/make-mdopts 16777216 128 67108864 t nil))
+         (o129 (md/make-mdopts 16777216 129 67108864 t nil)))
     (and (match (md/md-to-html paras) ((r/Ok h) (fx> (len h) 30000)) ((r/Err _) nil))
-         (match (md/md-to-html inlines) ((r/Ok h) (fx> (len h) 40000)) ((r/Err _) nil)))))
+         (match (md/md-to-html inlines) ((r/Ok h) (fx> (len h) 40000)) ((r/Err _) nil))
+         (match (md/md-to-html-opts q128 o128) ((r/Ok h) (fx> (len h) 3000)) ((r/Err _) nil))
+         (match (md/md-to-html-opts l128 o128) ((r/Ok h) (fx> (len h) 2000)) ((r/Err _) nil))
+         (check-err (md/md-to-html-opts "ok" o129) "invalid max-depth" "max-depth 129 rejected cleanly"))))
 
 (def main () -> str
   (if (and (test-autolink-nesting)
