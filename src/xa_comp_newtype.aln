@@ -1438,22 +1438,25 @@
     ((null bs) (reverse acc))
     ((null (pairp bs)) (xa-rev-prepend acc bs))
     ((xa-nt-typed-bind-p (car bs))
-     (let ((b (car bs)))
+     (let* ((b (car bs))
+            (lhs (car b)))
        (xa-nt-rw-binds (cdr bs) stbl
-         (cons (cons (list (car (car b)) (xa-nt-rw-type (nth 1 (car b)) stbl)) (xa-nt-rw-list (cdr b) stbl nil)) acc))))
+         (cons (cons (cons (car lhs) (cons (xa-nt-rw-type (nth 1 lhs) stbl) (xa-nt-rw-list (cdr (cdr lhs)) stbl nil)))
+                 (xa-nt-rw-list (cdr b) stbl nil))
+           acc))))
     ((and (pairp (car bs)) (xa-proper-list-p (car bs)) (equal (xa-list-len (car bs)) 3))
      (let ((b (car bs)))
        (xa-nt-rw-binds (cdr bs) stbl (cons (list (car b) (xa-nt-rw-type (nth 1 b) stbl) (xa-nt-rw-expr (nth 2 b) stbl)) acc))))
     ((pairp (car bs)) (xa-nt-rw-binds (cdr bs) stbl (cons (xa-nt-rw-list (car bs) stbl nil) acc)))
     (t (xa-nt-rw-binds (cdr bs) stbl (cons (car bs) acc)))))
 
-;; True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+;; True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 (def xa-nt-typed-bind-p (b)
   (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2)
-    (pairp (car b)) (xa-proper-list-p (car b)) (equal (xa-list-len (car b)) 2)
+    (pairp (car b)) (xa-proper-list-p (car b)) (>= (xa-list-len (car b)) 2)
     (symbolp (car (car b))) (not (null (car (car b))))))
 
-;; Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+;; Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 (def xa-nt-rw-expr (e stbl)
   (let ((hn (xa-nt-head-name e)))
     (cond
@@ -1463,8 +1466,10 @@
        (cons (car e) (cons (nth 1 e) (cons (xa-nt-rw-params (nth 2 e) stbl nil) (xa-nt-rw-tail (cdr (cdr (cdr e))) stbl)))))
       ((and (equal hn "lambda") (pairp (cdr e)) (xa-proper-list-p (nth 1 e)))
        (cons (car e) (cons (xa-nt-rw-params (nth 1 e) stbl nil) (xa-nt-rw-tail (cdr (cdr e)) stbl))))
-      ((and (xa-str-in hn "let" "let*") (pairp (cdr e)))
+      ((and (xa-str-in hn "let" "let*" "par-let") (pairp (cdr e)))
        (cons (car e) (cons (xa-nt-rw-binds (nth 1 e) stbl nil) (xa-nt-rw-list (cdr (cdr e)) stbl nil))))
+      ((and (xa-str-in hn "bind" "mv-let") (pairp (cdr e)))
+       (cons (car e) (cons (xa-nt-rw-params (nth 1 e) stbl nil) (xa-nt-rw-list (cdr (cdr e)) stbl nil))))
       ((and (xa-str-in hn "struct" "defstruct") (pairp (cdr e)) (null (xa-nt-carrier-p e)))
        (cons (car e) (cons (nth 1 e) (xa-nt-rw-params (cdr (cdr e)) stbl nil))))
       ((and (xa-str-in hn "data" "defdata") (pairp (cdr e)) (xa-proper-list-p e))
