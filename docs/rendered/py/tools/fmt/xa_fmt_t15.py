@@ -339,14 +339,19 @@ def xaf_t15_emit_where_hdr(src, nd, col):
         else:
             wcol = al_wrap((col + 2))
             wtr = xaf_emit_triv(xaf_item_triv(w_it), wcol, None)
-            ccol = al_wrap((wcol + al_wrap((al_len(w_s) + 1))))
-            c0_s = xaf_t18b_emit_trait_hdr_item(src, c0, ccol)
-            rest_s = xaf_t15_emit_where_ctrs(src, tail(ctrs), ccol, None)
-            return xaf_emit_close(
-                ("(" + pre_s + "\n" + wtr + xaf_spaces(wcol) + w_s + " " + c0_s + rest_s),
-                trail,
-                ccol
-            )
+            if ((al_len(xaf_item_eol(w_it)) > 0) or (not (xaf_item_triv(c0) is None))):
+                ccol = al_wrap((wcol + 2))
+                all_s = xaf_t15_emit_where_ctrs(src, ctrs, ccol, None)
+                return xaf_emit_close(("(" + pre_s + "\n" + wtr + xaf_spaces(wcol) + w_s + all_s), trail, ccol)
+            else:
+                ccol = al_wrap((wcol + al_wrap((al_len(w_s) + 1))))
+                c0_s = xaf_t18b_emit_trait_hdr_item(src, c0, ccol)
+                rest_s = xaf_t15_emit_where_ctrs(src, tail(ctrs), ccol, None)
+                return xaf_emit_close(
+                    ("(" + pre_s + "\n" + wtr + xaf_spaces(wcol) + w_s + " " + c0_s + rest_s),
+                    trail,
+                    ccol
+                )
 
 # Self-test part 1: multi-parameter traits, N-ary concrete and parameterized impls, `(def- ...)` concrete impl,
 # and `:where` constraints (both short inline and long wrapped) stay clean and idempotent.
@@ -436,6 +441,11 @@ def xaf_st_t15_records():
         xaf_st_cmt_ok(
             "t15-records-and-where-comments-preserved",
             (";; Config record\n" + "(type Cfg (record (:host str) ; hostname\n" + "                  (:timeout :opt i64) ; ms\n" + "                  &open r))\n" + "(def (f a b :where (Convert a b)) ((x a)) -> b ; return-only\n" + "  (let ((y (convert x))) (let ((z y)) z)))\n"),
+            all
+        ),
+        xaf_st_cmt_ok(
+            "t15-where-eol-and-c0-leading-comments-preserved",
+            ("(def (load-a s :where ; where eol\n" + "  (Store s\n" + "    (!io !fs))\n" + "  (Show s)) ((x s)) -> str\n" + "  (store-get x))\n" + "(def (load-b s :where\n" + "  ; c0 leading\n" + "  (Show s)\n" + "  (Store s\n" + "    (!io !fs))) ((x s)) -> str\n" + "  (store-get x))\n"),
             all
         ),
         (

@@ -212,7 +212,7 @@ fn xao_out_symlink_hit_loop(p: String, i: i64, n: i64) -> Val {
     }
 }
 
-/// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+/// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs).
 // local
 // !caps: (!fs-ro !try)
 fn xao_validate_out_path(flag: String, out_path: Val) -> Val {
@@ -225,18 +225,22 @@ fn xao_validate_out_path(flag: String, out_path: Val) -> Val {
         let shit = xao_out_symlink_hit_loop(p, (if ((p.len() > 0) && (al_at(p, 0) == 47)) { 1 } else { 0 }), p.len());
         if (!shit.is_none()) {
             concat("Security error: refusing symlinked ", flag, " path: ", shit)
-        } else if al_truthy(&({
+        } else {
             let sr = xa_try(
                 (|| {
                     sys_stat(out_path)
                 })
             );
             let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
-            (if (!st.is_none()) { nth(3, st) } else { None })
-        })) {
-            concat(flag, " path is a directory: ", out_path)
-        } else {
-            None
+            if st.is_none() {
+                None
+            } else if al_truthy(&(nth(3, st))) {
+                concat(flag, " path is a directory: ", out_path)
+            } else if ((!((nth(2, st) & 61440) == 32768)) && (!(out_path == "/dev/null"))) {
+                concat(flag, " path is not a regular file: ", out_path)
+            } else {
+                None
+            }
         }
     }
 }
