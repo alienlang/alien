@@ -2260,7 +2260,7 @@
   (let* ((hblk (vec-ref blks hbid)) (hname (str (xa-air-blk-name hblk)))
          (pblk (vec-ref blks pre-bid)) (pinsts (xa-air-blk-insts pblk))
          (iv-u (cat "uiv_" iv))
-         (r0 (xa-air-uiv-emit-pre (cons 'pre-val init-op) (cat "uivi_" iv) (reverse (xa-air-opt-gvn-prefix pinsts 0 (vec-len pinsts) nil))))
+         (r0 (xa-air-uiv-emit-pre (cons 'pre-val init-op) (cat "uivi_" iv) (xa-air-opt-gvn-prefix pinsts 0 (vec-len pinsts) nil)))
          (init-u (car r0))
          (r1 (xa-air-uiv-emit-pre step-src (cat "uivs_" iv) (cdr r0)))
          (step-u (car r1))
