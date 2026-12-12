@@ -147,15 +147,48 @@
     (amtv f64-vec))
 
   ;; Interior non-null probe loop (10 params in GPRs; inlines 1st-probe hit/miss -> kills 90% of q4-lookup calls!).
+  ;; Self-tail leaf finding next surviving Q4 chunk (si, chs, ci, nc, all-ts-ge) across stripes (O(1) Wasm32 stack).
+  (def- q4-next-chunk ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                       (chs (pvec c/DwChunk)) (ci i64) (nc i64) (all-ts-ge bool)
+                       (e-ts i64) (e-uid i64) (t0 i64) (mn i64) (mx i64))
+                       -> (? (tuple i64 (pvec c/DwChunk) i64 i64 bool))
+    (cond
+      ((fx< ci nc) (vec si chs ci nc all-ts-ge))
+      ((fx>= si ns) nil)
+      (t
+       (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st)) (zt (pvec-ref zms e-ts))
+              (keep (and (c/dw-zone-may-match zt (c/ZmGe) (s/DwValI64 t0) (s/DwValNull))
+                         (c/dw-zone-may-match (pvec-ref zms e-uid) (c/ZmBetween) (s/DwValI64 mn) (s/DwValI64 mx)))))
+         (if keep
+           (let ((nchs (c/dwstripe-chunks st)))
+             (q4-next-chunk stripes (fx+ si 1) ns nchs 0 (pvec-len nchs) (q4-zone-all-ge zt t0) e-ts e-uid t0 mn mx))
+           (q4-next-chunk stripes (fx+ si 1) ns chs 0 0 nil e-ts e-uid t0 mn mx))))))
+
+  ;; Interior non-null Q4 hash-join probe loop (self-tail across chunks/stripes, 0 mutual recursion -> O(1) stack!).
   (def- q4-probe-chunk-in-nn ((ctx Q4Ctx) (bkeys i64-vec) (bused u8-vec) (mask i64)
                               (uidv i64-vec) (i i64) (n i64)
                               (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= i n)
-      (q4-probe-chunks (q4ctx-seed ctx) bkeys (q4ctx-bsegs ctx) bused mask (q4ctx-mn ctx) (q4ctx-mx ctx)
-                       (q4ctx-stripes ctx) (q4ctx-si ctx) (q4ctx-ns ctx)
-                       (q4ctx-chs ctx) (fx+ (q4ctx-ci ctx) 1) (q4ctx-nc ctx) t
-                       (q4ctx-e-ts ctx) (q4ctx-e-uid ctx) (q4ctx-e-amt ctx) (q4ctx-t0 ctx) (q4ctx-seg-cap ctx)
-                       cnts sums)
+      (let ((nx (q4-next-chunk (q4ctx-stripes ctx) (q4ctx-si ctx) (q4ctx-ns ctx)
+                               (q4ctx-chs ctx) (fx+ (q4ctx-ci ctx) 1) (q4ctx-nc ctx) t
+                               (q4ctx-e-ts ctx) (q4ctx-e-uid ctx) (q4ctx-t0 ctx) (q4ctx-mn ctx) (q4ctx-mx ctx))))
+        (if (null nx)
+          (cons cnts sums)
+          (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
+                 (nc1 (vec-ref nx 3)) (atg1 (vec-ref nx 4))
+                 (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+                 (tsc (pvec-ref cols (q4ctx-e-ts ctx))) (uidc (pvec-ref cols (q4ctx-e-uid ctx)))
+                 (amtc (pvec-ref cols (q4ctx-e-amt ctx)))
+                 (ts-bm (c/dw-col-valid tsc)) (uid-bm (c/dw-col-valid uidc)) (amt-bm (c/dw-col-valid amtc))
+                 (nuid (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                 (namt (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+                 (ctx1 (make-q4ctx (q4ctx-seed ctx) (q4ctx-stripes ctx) si1 (q4ctx-ns ctx) chs1 ci1 nc1 atg1
+                                   (q4ctx-e-ts ctx) (q4ctx-e-uid ctx) (q4ctx-e-amt ctx) (q4ctx-t0 ctx)
+                                   (q4ctx-mn ctx) (q4ctx-mx ctx) (q4ctx-seg-cap ctx) (q4ctx-bsegs ctx) namt)))
+            (if (and atg1 (null ts-bm) (null uid-bm) (null amt-bm))
+              (q4-probe-chunk-in-nn ctx1 bkeys bused mask nuid 0 (c/dwchunk-rows ch) cnts sums)
+              (let ((ntsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+                (q4-probe-chunk ctx1 bkeys bused mask ntsv ts-bm nuid uid-bm amt-bm 0 (c/dwchunk-rows ch) cnts sums))))))
       (let* ((uid (i64-vec-ref uidv i))
              (s0 (fxand (s/dw-fast-hash-i64 (q4ctx-seed ctx) uid) mask))
              (u0 (u8-vec-ref bused s0)))
@@ -177,18 +210,31 @@
                  (q4-probe-chunk-in-nn ctx bkeys bused mask uidv (fx+ i 1) n c1 s1))
                (q4-probe-chunk-in-nn ctx bkeys bused mask uidv (fx+ i 1) n cnts sums))))))))
 
-  ;; General probe loop (boundary stripe or nullable columns; compact Q4Ctx + inlined 1st probe!).
+  ;; General probe loop (self-tail across all remaining chunks & stripes -> O(1) Wasm32 stack!).
   (def- q4-probe-chunk ((ctx Q4Ctx) (bkeys i64-vec) (bused u8-vec) (mask i64)
                         (tsv i64-vec) (ts-bm (? i64-vec)) (uidv i64-vec) (uid-bm (? i64-vec))
                         (amt-bm (? i64-vec)) (i i64) (n i64)
                         (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (cond
       ((fx>= i n)
-       (q4-probe-chunks (q4ctx-seed ctx) bkeys (q4ctx-bsegs ctx) bused mask (q4ctx-mn ctx) (q4ctx-mx ctx)
-                        (q4ctx-stripes ctx) (q4ctx-si ctx) (q4ctx-ns ctx)
-                        (q4ctx-chs ctx) (fx+ (q4ctx-ci ctx) 1) (q4ctx-nc ctx) (q4ctx-all-ts-ge ctx)
-                        (q4ctx-e-ts ctx) (q4ctx-e-uid ctx) (q4ctx-e-amt ctx) (q4ctx-t0 ctx) (q4ctx-seg-cap ctx)
-                        cnts sums))
+       (let ((nx (q4-next-chunk (q4ctx-stripes ctx) (q4ctx-si ctx) (q4ctx-ns ctx)
+                                (q4ctx-chs ctx) (fx+ (q4ctx-ci ctx) 1) (q4ctx-nc ctx) (q4ctx-all-ts-ge ctx)
+                                (q4ctx-e-ts ctx) (q4ctx-e-uid ctx) (q4ctx-t0 ctx) (q4ctx-mn ctx) (q4ctx-mx ctx))))
+         (if (null nx)
+           (cons cnts sums)
+           (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
+                  (nc1 (vec-ref nx 3)) (atg1 (vec-ref nx 4))
+                  (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+                  (tsc (pvec-ref cols (q4ctx-e-ts ctx))) (uidc (pvec-ref cols (q4ctx-e-uid ctx)))
+                  (amtc (pvec-ref cols (q4ctx-e-amt ctx)))
+                  (ntsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                  (nuid (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                  (namt (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+                  (ctx1 (make-q4ctx (q4ctx-seed ctx) (q4ctx-stripes ctx) si1 (q4ctx-ns ctx) chs1 ci1 nc1 atg1
+                                    (q4ctx-e-ts ctx) (q4ctx-e-uid ctx) (q4ctx-e-amt ctx) (q4ctx-t0 ctx)
+                                    (q4ctx-mn ctx) (q4ctx-mx ctx) (q4ctx-seg-cap ctx) (q4ctx-bsegs ctx) namt)))
+             (q4-probe-chunk ctx1 bkeys bused mask ntsv (c/dw-col-valid tsc) nuid (c/dw-col-valid uidc)
+                             (c/dw-col-valid amtc) 0 (c/dwchunk-rows ch) cnts sums)))))
       ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get uid-bm i) (fx>= (i64-vec-ref tsv i) (q4ctx-t0 ctx)))
        (let* ((uid (i64-vec-ref uidv i))
               (s0 (fxand (s/dw-fast-hash-i64 (q4ctx-seed ctx) uid) mask))
@@ -206,54 +252,31 @@
       (t
        (q4-probe-chunk ctx bkeys bused mask tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums))))
 
-  ;; Probe chunks [ci..nc) of one surviving events stripe keeping affine accumulators across all chunks!
-  (def- q4-probe-chunks ((seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec)
-                         (mask i64) (mn i64) (mx i64)
-                         (stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                         (chs (pvec c/DwChunk)) (ci i64) (nc i64) (all-ts-ge bool)
-                         (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64) (seg-cap i64)
-                         (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
-    (if (fx>= ci nc)
-      (q4-probe-stripes seed bkeys bsegs bused mask mn mx stripes (fx+ si 1) ns e-ts e-uid e-amt t0 seg-cap tc ts)
-      (let* ((ch (pvec-ref chs ci))
-             (cols (c/dwchunk-cols ch))
-             (tsc (pvec-ref cols e-ts))
-             (uidc (pvec-ref cols e-uid))
-             (amtc (pvec-ref cols e-amt))
-             (ts-bm (c/dw-col-valid tsc))
-             (uid-bm (c/dw-col-valid uidc))
-             (amt-bm (c/dw-col-valid amtc))
-             (uidv (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-             (ctx (make-q4ctx seed stripes si ns chs ci nc all-ts-ge e-ts e-uid e-amt t0 mn mx seg-cap bsegs amtv)))
-        (if (and all-ts-ge (null ts-bm) (null uid-bm) (null amt-bm))
-          (q4-probe-chunk-in-nn ctx bkeys bused mask uidv 0 (c/dwchunk-rows ch) tc ts)
-          (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-            (q4-probe-chunk ctx bkeys bused mask tsv ts-bm uidv uid-bm amt-bm 0 (c/dwchunk-rows ch) tc ts))))))
-
   ;; True when an integer/timestamp zone map proves all rows in stripe have ts >= t0 with 0 NULLs.
   (def- q4-zone-all-ge ((zm c/DwZoneMap) (t0 i64)) -> bool
     (match zm ((c/IntZone mn _ nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn t0))) (_ nil)))
 
-  ;; Probe stripes [si..ns) of events with zone-map pruning & full-inclusion detection!
+  ;; One-shot stripe entry for Q4 hash-join probe (0 mutual recursion -> O(1) Wasm32 stack!).
   (def- q4-probe-stripes ((seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec)
                           (mask i64) (mn i64) (mx i64)
                           (stripes (pvec c/DwStripe)) (si i64) (ns i64)
                           (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64) (seg-cap i64)
                           (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
-    (if (fx>= si ns)
-      (cons tc ts)
-      (let* ((st (pvec-ref stripes si))
-             (zms (c/dwstripe-zones st))
-             (zt (pvec-ref zms e-ts))
-             (keep (and (c/dw-zone-may-match zt (c/ZmGe) (s/DwValI64 t0) (s/DwValNull))
-                        (c/dw-zone-may-match (pvec-ref zms e-uid) (c/ZmBetween) (s/DwValI64 mn) (s/DwValI64 mx)))))
-        (if keep
-          (let ((chs (c/dwstripe-chunks st)))
-            (q4-probe-chunks seed bkeys bsegs bused mask mn mx stripes si ns chs 0 (pvec-len chs)
-                             (q4-zone-all-ge zt t0) e-ts e-uid e-amt t0 seg-cap tc ts))
-          (q4-probe-stripes seed bkeys bsegs bused mask mn mx stripes (fx+ si 1) ns
-                            e-ts e-uid e-amt t0 seg-cap tc ts)))))
+    (let ((nx (q4-next-chunk stripes si ns (pvec-empty) 0 0 nil e-ts e-uid t0 mn mx)))
+      (if (null nx)
+        (cons tc ts)
+        (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
+               (nc1 (vec-ref nx 3)) (atg1 (vec-ref nx 4))
+               (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+               (tsc (pvec-ref cols e-ts)) (uidc (pvec-ref cols e-uid)) (amtc (pvec-ref cols e-amt))
+               (ts-bm (c/dw-col-valid tsc)) (uid-bm (c/dw-col-valid uidc)) (amt-bm (c/dw-col-valid amtc))
+               (uidv (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+               (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+               (ctx (make-q4ctx seed stripes si1 ns chs1 ci1 nc1 atg1 e-ts e-uid e-amt t0 mn mx seg-cap bsegs amtv)))
+          (if (and atg1 (null ts-bm) (null uid-bm) (null amt-bm))
+            (q4-probe-chunk-in-nn ctx bkeys bused mask uidv 0 (c/dwchunk-rows ch) tc ts)
+            (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+              (q4-probe-chunk ctx bkeys bused mask tsv ts-bm uidv uid-bm amt-bm 0 (c/dwchunk-rows ch) tc ts)))))))
 
   ;; Check build-side [mn, mx] span across users stripes for PerfectHashJoin (span <= 262144, non-empty, 0 NULLs!).
   (def- q4-users-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (u-uid i64) (has bool) (mn i64) (mx i64))
@@ -322,15 +345,55 @@
     (span i64)
     (amtv f64-vec))
 
-  ;; Interior non-null PerfectHashJoin probe loop (8 register-resident params; zone map proved uid in [base..base+span)!).
+  ;; True when an integer zone map proves all rows lie in [lo, hi] with 0 NULLs.
+  (def- q4-zone-all-in ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
+    (match zm ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn lo) (<= mx hi))) (_ nil)))
+
+  ;; Self-tail leaf finding next surviving Q4 PerfectHashJoin chunk across stripes (O(1) Wasm32 stack).
+  (def- q4-dense-next-chunk ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                             (chs (pvec c/DwChunk)) (ci i64) (nc i64) (all-ts-ge bool) (all-uid-in bool)
+                             (e-ts i64) (e-uid i64) (t0 i64) (base i64) (span i64))
+                             -> (? (tuple i64 (pvec c/DwChunk) i64 i64 bool bool))
+    (cond
+      ((fx< ci nc) (vec si chs ci nc all-ts-ge all-uid-in))
+      ((fx>= si ns) nil)
+      (t
+       (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st))
+              (zt (pvec-ref zms e-ts)) (zu (pvec-ref zms e-uid))
+              (hi (fx- (fx+ base span) 1))
+              (keep (and (c/dw-zone-may-match zt (c/ZmGe) (s/DwValI64 t0) (s/DwValNull))
+                         (c/dw-zone-may-match zu (c/ZmBetween) (s/DwValI64 base) (s/DwValI64 hi)))))
+         (if keep
+           (let ((nchs (c/dwstripe-chunks st)))
+             (q4-dense-next-chunk stripes (fx+ si 1) ns nchs 0 (pvec-len nchs)
+                                  (q4-zone-all-ge zt t0) (q4-zone-all-in zu base hi) e-ts e-uid t0 base span))
+           (q4-dense-next-chunk stripes (fx+ si 1) ns chs 0 0 nil nil e-ts e-uid t0 base span))))))
+
+  ;; Interior non-null PerfectHashJoin probe loop (self-tail across chunks & stripes -> O(1) Wasm32 stack!).
   (def- q4-dense-probe-in0 ((ctx Q4DenseCtx) (lut i32-vec) (uidv i64-vec) (amtv f64-vec)
                             (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= i n)
-      (q4-dense-probe-chunks lut (q4densectx-base ctx) (q4densectx-span ctx)
-                             (q4densectx-stripes ctx) (q4densectx-si ctx) (q4densectx-ns ctx)
-                             (q4densectx-chs ctx) (fx+ (q4densectx-ci ctx) 1) (q4densectx-nc ctx) t t
-                             (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-e-amt ctx) (q4densectx-t0 ctx)
-                             cnts sums)
+      (let ((nx (q4-dense-next-chunk (q4densectx-stripes ctx) (q4densectx-si ctx) (q4densectx-ns ctx)
+                                     (q4densectx-chs ctx) (fx+ (q4densectx-ci ctx) 1) (q4densectx-nc ctx) t t
+                                     (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-t0 ctx)
+                                     (q4densectx-base ctx) (q4densectx-span ctx))))
+        (if (null nx)
+          (cons cnts sums)
+          (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
+                 (nc1 (vec-ref nx 3)) (atg1 (vec-ref nx 4)) (aui1 (vec-ref nx 5))
+                 (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+                 (tsc (pvec-ref cols (q4densectx-e-ts ctx))) (uidc (pvec-ref cols (q4densectx-e-uid ctx)))
+                 (amtc (pvec-ref cols (q4densectx-e-amt ctx)))
+                 (ts-bm (c/dw-col-valid tsc)) (uid-bm (c/dw-col-valid uidc)) (amt-bm (c/dw-col-valid amtc))
+                 (nuid (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                 (namt (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+                 (ctx1 (make-q4densectx (q4densectx-stripes ctx) si1 (q4densectx-ns ctx) chs1 ci1 nc1 atg1
+                                        (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-e-amt ctx)
+                                        (q4densectx-t0 ctx) (q4densectx-base ctx) (q4densectx-span ctx) namt)))
+            (if (and atg1 aui1 (fx= (q4densectx-base ctx) 0) (null ts-bm) (null uid-bm) (null amt-bm))
+              (q4-dense-probe-in0 ctx1 lut nuid namt 0 (c/dwchunk-rows ch) cnts sums)
+              (let ((ntsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+                (q4-dense-probe-gen ctx1 lut ntsv ts-bm nuid uid-bm amt-bm 0 (c/dwchunk-rows ch) cnts sums))))))
       (let ((seg (i32-vec-ref lut (i64-vec-ref uidv i))))
         (if (fx>= seg 0)
           (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
@@ -338,18 +401,32 @@
             (q4-dense-probe-in0 ctx lut uidv amtv (fx+ i 1) n c1 s1))
           (q4-dense-probe-in0 ctx lut uidv amtv (fx+ i 1) n cnts sums)))))
 
-  ;; General PerfectHashJoin probe loop (checks ts >= t0, uid in [base, base+span), & nullable bitmaps!).
+  ;; General PerfectHashJoin probe loop (self-tail across all remaining chunks & stripes -> O(1) Wasm32 stack!).
   (def- q4-dense-probe-gen ((ctx Q4DenseCtx) (lut i32-vec) (tsv i64-vec) (ts-bm (? i64-vec))
                             (uidv i64-vec) (uid-bm (? i64-vec)) (amt-bm (? i64-vec))
                             (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (cond
       ((fx>= i n)
-       (q4-dense-probe-chunks lut (q4densectx-base ctx) (q4densectx-span ctx)
-                              (q4densectx-stripes ctx) (q4densectx-si ctx) (q4densectx-ns ctx)
-                              (q4densectx-chs ctx) (fx+ (q4densectx-ci ctx) 1) (q4densectx-nc ctx)
-                              (q4densectx-all-ts-ge ctx) nil
-                              (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-e-amt ctx) (q4densectx-t0 ctx)
-                              cnts sums))
+       (let ((nx (q4-dense-next-chunk (q4densectx-stripes ctx) (q4densectx-si ctx) (q4densectx-ns ctx)
+                                      (q4densectx-chs ctx) (fx+ (q4densectx-ci ctx) 1) (q4densectx-nc ctx)
+                                      (q4densectx-all-ts-ge ctx) nil
+                                      (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-t0 ctx)
+                                      (q4densectx-base ctx) (q4densectx-span ctx))))
+         (if (null nx)
+           (cons cnts sums)
+           (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
+                  (nc1 (vec-ref nx 3)) (atg1 (vec-ref nx 4))
+                  (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+                  (tsc (pvec-ref cols (q4densectx-e-ts ctx))) (uidc (pvec-ref cols (q4densectx-e-uid ctx)))
+                  (amtc (pvec-ref cols (q4densectx-e-amt ctx)))
+                  (ntsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                  (nuid (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                  (namt (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+                  (ctx1 (make-q4densectx (q4densectx-stripes ctx) si1 (q4densectx-ns ctx) chs1 ci1 nc1 atg1
+                                         (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-e-amt ctx)
+                                         (q4densectx-t0 ctx) (q4densectx-base ctx) (q4densectx-span ctx) namt)))
+             (q4-dense-probe-gen ctx1 lut ntsv (c/dw-col-valid tsc) nuid (c/dw-col-valid uidc)
+                                 (c/dw-col-valid amtc) 0 (c/dwchunk-rows ch) cnts sums)))))
       ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get uid-bm i)
             (or (q4densectx-all-ts-ge ctx) (fx>= (i64-vec-ref tsv i) (q4densectx-t0 ctx))))
        (let* ((uid (i64-vec-ref uidv i))
@@ -367,54 +444,26 @@
       (t
        (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums))))
 
-  ;; Chunk driver for PerfectHashJoin probe.
-  (def- q4-dense-probe-chunks ((lut i32-vec) (base i64) (span i64)
-                               (stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                               (chs (pvec c/DwChunk)) (ci i64) (nc i64) (all-ts-ge bool) (all-uid-in bool)
-                               (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64)
-                               (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
-    (if (fx>= ci nc)
-      (q4-dense-probe-stripes lut base span stripes (fx+ si 1) ns e-ts e-uid e-amt t0 tc ts)
-      (let* ((ch (pvec-ref chs ci))
-             (cols (c/dwchunk-cols ch))
-             (tsc (pvec-ref cols e-ts))
-             (uidc (pvec-ref cols e-uid))
-             (amtc (pvec-ref cols e-amt))
-             (ts-bm (c/dw-col-valid tsc))
-             (uid-bm (c/dw-col-valid uidc))
-             (amt-bm (c/dw-col-valid amtc))
-             (uidv (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-             (ctx (make-q4densectx stripes si ns chs ci nc all-ts-ge e-ts e-uid e-amt t0 base span amtv)))
-        (if (and all-ts-ge all-uid-in (fx= base 0) (null ts-bm) (null uid-bm) (null amt-bm))
-          (q4-dense-probe-in0 ctx lut uidv amtv 0 (c/dwchunk-rows ch) tc ts)
-          (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-            (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm 0 (c/dwchunk-rows ch) tc ts))))))
-
-  ;; True when an integer zone map proves all rows lie in [lo, hi] with 0 NULLs.
-  (def- q4-zone-all-in ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
-    (match zm ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn lo) (<= mx hi))) (_ nil)))
-
-  ;; Stripe driver for PerfectHashJoin probe with zone-map pruning & full-inclusion detection!
+  ;; One-shot stripe entry for PerfectHashJoin probe (0 mutual recursion -> O(1) Wasm32 stack!).
   (def- q4-dense-probe-stripes ((lut i32-vec) (base i64) (span i64)
                                 (stripes (pvec c/DwStripe)) (si i64) (ns i64)
                                 (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64)
                                 (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
-    (if (fx>= si ns)
-      (cons tc ts)
-      (let* ((st (pvec-ref stripes si))
-             (zms (c/dwstripe-zones st))
-             (zt (pvec-ref zms e-ts))
-             (zu (pvec-ref zms e-uid))
-             (hi (fx- (fx+ base span) 1))
-             (keep (and (c/dw-zone-may-match zt (c/ZmGe) (s/DwValI64 t0) (s/DwValNull))
-                        (c/dw-zone-may-match zu (c/ZmBetween) (s/DwValI64 base) (s/DwValI64 hi)))))
-        (if keep
-          (let ((chs (c/dwstripe-chunks st)))
-            (q4-dense-probe-chunks lut base span stripes si ns chs 0 (pvec-len chs)
-                                   (q4-zone-all-ge zt t0) (q4-zone-all-in zu base hi)
-                                   e-ts e-uid e-amt t0 tc ts))
-          (q4-dense-probe-stripes lut base span stripes (fx+ si 1) ns e-ts e-uid e-amt t0 tc ts)))))
+    (let ((nx (q4-dense-next-chunk stripes si ns (pvec-empty) 0 0 nil nil e-ts e-uid t0 base span)))
+      (if (null nx)
+        (cons tc ts)
+        (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
+               (nc1 (vec-ref nx 3)) (atg1 (vec-ref nx 4)) (aui1 (vec-ref nx 5))
+               (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+               (tsc (pvec-ref cols e-ts)) (uidc (pvec-ref cols e-uid)) (amtc (pvec-ref cols e-amt))
+               (ts-bm (c/dw-col-valid tsc)) (uid-bm (c/dw-col-valid uidc)) (amt-bm (c/dw-col-valid amtc))
+               (uidv (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+               (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+               (ctx (make-q4densectx stripes si1 ns chs1 ci1 nc1 atg1 e-ts e-uid e-amt t0 base span amtv)))
+          (if (and atg1 aui1 (fx= base 0) (null ts-bm) (null uid-bm) (null amt-bm))
+            (q4-dense-probe-in0 ctx lut uidv amtv 0 (c/dwchunk-rows ch) tc ts)
+            (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+              (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm 0 (c/dwchunk-rows ch) tc ts)))))))
 
   ;; Execute Q4 star-schema hash join (events JOIN users ON uid WHERE tier >= min_tier AND ts >= t0 GROUP BY segment).
   ;; Uses L2-resident PerfectHashJoinExecutor when build-side key span <= 262144, else flat open-addressed HashJoin!
