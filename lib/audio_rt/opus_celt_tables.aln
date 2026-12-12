@@ -532,27 +532,26 @@
   (def celt-ncwrs-urow ((n i64) (k i64)) -> i64-vec
     (ncwrs-urow-uniq n k))
 
-  ;; Inner search step for `cwrsi-loop`: decrements `nk` while `u[nk] > idx1`, then emits `y[j]` and steps `uprev`.
-  (def- cwrsi-step ((n i64) (j i64) (k i64) (nk i64) (neg bool) (idx1 i64)
-                    (y !i64-vec) (u !i64-vec) (yy i64)) -> (values i64-vec i64)
-    (let ((uk (i64-vec-ref u nk)))
-      (if (fx> uk idx1)
-        (cwrsi-step n j k (fx- nk 1) neg idx1 y u yy)
-        (let* ((idx2 (fx- idx1 uk))
-               (mag (fx- k nk))
-               (val (if neg (fx- 0 mag) mag))
-               ((y1 !i64-vec) (i64-vec-set y j val))
-               ((u1 !i64-vec) (if (fx< (fx+ j 1) n) (cwrs-uprev u (fx+ nk 2) 1 0) u)))
-          (cwrsi-loop n (fx+ j 1) nk idx2 y1 u1 (fx+ yy (fx* val val)))))))
+  ;; Finds largest nk <= k with u[nk] <= idx1 (self-tail-recursive borrow helper for O(1) Wasm32 stack).
+  (def- cwrsi-find-nk ((u &i64-vec) (nk i64) (idx1 i64)) -> i64
+    (if (fx> (i64-vec-ref u nk) idx1)
+      (cwrsi-find-nk u (fx- nk 1) idx1)
+      nk))
 
-  ;; Decode CWRS pulse vector `y[0..n)` from index `idx` (`cwrsi`), returning `(values y-vec yy)`.
+  ;; Decode CWRS pulse vector `y[0..n)` from index `idx` (`cwrsi`), strictly self-tail-recursive (O(1) Wasm32 stack).
   (def- cwrsi-loop ((n i64) (j i64) (k i64) (idx i64) (y !i64-vec) (u !i64-vec) (yy i64)) -> (values i64-vec i64)
     (if (fx>= j n)
       (values y yy)
       (let* ((p1 (i64-vec-ref u (fx+ k 1)))
              (neg (fx>= idx p1))
-             (idx1 (if neg (fx- idx p1) idx)))
-        (cwrsi-step n j k k neg idx1 y u yy))))
+             (idx1 (if neg (fx- idx p1) idx))
+             (nk (cwrsi-find-nk u k idx1))
+             (idx2 (fx- idx1 (i64-vec-ref u nk)))
+             (mag (fx- k nk))
+             (val (if neg (fx- 0 mag) mag))
+             ((y1 !i64-vec) (i64-vec-set y j val))
+             ((u1 !i64-vec) (if (fx< (fx+ j 1) n) (cwrs-uprev u (fx+ nk 2) 1 0) u)))
+        (cwrsi-loop n (fx+ j 1) nk idx2 y1 u1 (fx+ yy (fx* val val))))))
 
   ;; Decode `k` PVQ pulses in dimension `n >= 2` from `dec`, using O(1)/O(N) closed-form for `k in {1,2}` and `n in {2..5}`.
   (def celt-decode-pulses ((n i64) (k i64) (dec rc/EcDec)) -> (values i64-vec i64 rc/EcDec)
