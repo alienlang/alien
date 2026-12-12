@@ -62,14 +62,16 @@
   ;; flate-decode plus the bytes its inflate passes produced (bounded by fail-work when one failed). A DEFLATE error
   ;; inside the data fails at once: dropping trailing bytes cannot repair it.
   (def flate-decode-cost ((raw str) (max-out i64)) -> (values (r/Result str str) i64)
-    (match (z/zlib-decompress-limit raw max-out)
-      ((r/Ok o) (values (r/Ok o) (len o)))
-      ((r/Err m)
-       (cond
-         ((equal m "deflate: output exceeds limit") (values (r/Err (too-big)) max-out))
-         ((string-eq-at m 0 "deflate:") (values (r/Err (cat "pdf: " m)) (fail-work m (len raw) 1032 max-out)))
-         (t (flate-retry raw (rstrip-eol raw) m (if (or (header-err? m) (string-eq-at m 0 "zlib: truncated header")
-                                                        (string-eq-at m 0 "zlib: preset")) 0 1) max-out))))))
+    (if (fx< max-out 0)
+      (values (r/Err (too-big)) 0)
+      (match (z/zlib-decompress-limit raw max-out)
+        ((r/Ok o) (values (r/Ok o) (len o)))
+        ((r/Err m)
+         (cond
+           ((equal m "deflate: output exceeds limit") (values (r/Err (too-big)) max-out))
+           ((string-eq-at m 0 "deflate:") (values (r/Err (cat "pdf: " m)) (fail-work m (len raw) 1032 max-out)))
+           (t (flate-retry raw (rstrip-eol raw) m (if (or (header-err? m) (string-eq-at m 0 "zlib: truncated header")
+                                                          (string-eq-at m 0 "zlib: preset")) 0 1) max-out)))))))
 
   ;; The tolerant fallbacks of flate-decode-cost after the strict decode failed with m (passes counts the inflate
   ;; passes run so far): strict zlib on the data without trailing end-of-line bytes, then one raw DEFLATE pass after
@@ -142,14 +144,16 @@
   ;; Reverses PNG prediction (filter byte per row: None, Sub, Up, Average, Paeth). A short final row is padded with
   ;; zeros, as pypdf does. bpp is max(1, ceil(colors * bpc / 8)).
   (def png-unpredict ((data str) (cols i64) (colors i64) (bpc i64) (max-out i64)) -> (r/Result str str)
-    (if (not (predictor-parms-ok? cols colors bpc)) (r/Err "pdf: invalid predictor parameters")
-      (let* ((rb (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3)) (bpp (let ((b (fxshr (fx+ (fx* colors bpc) 7) 3))) (if (fx< b 1) 1 b)))
-             (n (len data)) (rows (fx/ (fx+ n rb) (fx+ rb 1))))
-        (cond
-          ((fx= n 0) (r/Ok ""))
-          ((fx> (fx+ rb 1) n) (r/Err "pdf: predictor row longer than the data"))
-          ((fx> (fx* rows rb) max-out) (r/Err (too-big)))
-          (t (png-loop data n 0 rows rb bpp (u8-vec-make (fx* 2 rb) 0) (strbuf-new (fx* rows rb)) 0 0 0 0 -1))))))
+    (cond
+      ((fx< max-out 0) (r/Err (too-big)))
+      ((not (predictor-parms-ok? cols colors bpc)) (r/Err "pdf: invalid predictor parameters"))
+      (t (let* ((rb (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3)) (bpp (let ((b (fxshr (fx+ (fx* colors bpc) 7) 3))) (if (fx< b 1) 1 b)))
+                (n (len data)) (rows (fx/ (fx+ n rb) (fx+ rb 1))))
+           (cond
+             ((fx= n 0) (r/Ok ""))
+             ((fx> (fx+ rb 1) n) (r/Err "pdf: predictor row longer than the data"))
+             ((fx> (fx* rows rb) max-out) (r/Err (too-big)))
+             (t (png-loop data n 0 rows rb bpp (u8-vec-make (fx* 2 rb) 0) (strbuf-new (fx* rows rb)) 0 0 0 0 -1)))))))
 
   ;; Predictor parameters in range: 1..16777216 columns, 1..16 colors, 1..16 bits per component.
   (def- predictor-parms-ok? ((cols i64) (colors i64) (bpc i64)) -> bool
@@ -236,8 +240,9 @@
   ;; Decodes ASCII85Decode data (an optional "<~" prefix and the "~>" end marker are accepted; a missing end
   ;; marker ends at the input's end, as pypdf tolerates).
   (def ascii85-decode ((s str) (max-out i64)) -> (r/Result str str)
-    (let* ((p (po/skip-ws s 0 (len s))) (start (if (string-eq-at s p "<~") (fx+ p 2) p)))
-      (a85-loop s start (len s) 0 0 (strbuf-new (fx+ (cap-len (len s) max-out) 4)) max-out)))
+    (if (fx< max-out 0) (r/Err (too-big))
+      (let* ((p (po/skip-ws s 0 (len s))) (start (if (string-eq-at s p "<~") (fx+ p 2) p)))
+        (a85-loop s start (len s) 0 0 (strbuf-new (fx+ (cap-len (len s) max-out) 4)) max-out))))
 
   ;; One encoded ASCII85 group of k+1 digits for a 32-bit value (k = 4 for a full group).
   (def- a85-digits ((sb !strbuf) (v i64) (k i64)) -> !strbuf
@@ -282,7 +287,8 @@
 
   ;; Decodes RunLengthDecode data within max-out bytes.
   (def runlength-decode ((s str) (max-out i64)) -> (r/Result str str)
-    (rl-loop s 0 (len s) (strbuf-new (fx+ (cap-len (len s) max-out) 16)) max-out))
+    (if (fx< max-out 0) (r/Err (too-big))
+      (rl-loop s 0 (len s) (strbuf-new (fx+ (cap-len (len s) max-out) 16)) max-out)))
 
   ;; ---------------------------------------------------------------------------
   ;; LZW (ISO 32000-1 7.4.4)
@@ -326,8 +332,10 @@
 
   ;; Decodes LZWDecode data within max-out bytes; early is the /EarlyChange flag (strictly 0 or 1 per ISO 32000-1).
   (def lzw-decode ((s str) (early i64) (max-out i64)) -> (r/Result str str)
-    (if (not (or (fx= early 0) (fx= early 1))) (r/Err "pdf: invalid LZW EarlyChange")
-      (lzw-loop s 0 (map) 258 "" early (strbuf-new (fx+ (cap-len (fx* (len s) 2) max-out) 16)) max-out)))
+    (cond
+      ((fx< max-out 0) (r/Err (too-big)))
+      ((not (or (fx= early 0) (fx= early 1))) (r/Err "pdf: invalid LZW EarlyChange"))
+      (t (lzw-loop s 0 (map) 258 "" early (strbuf-new (fx+ (cap-len (fx* (len s) 2) max-out) 16)) max-out))))
 
   ;; ---------------------------------------------------------------------------
   ;; Filter chains
