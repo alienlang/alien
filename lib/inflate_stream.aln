@@ -304,10 +304,27 @@
                                "" err)))
       (map ':st st1 ':out (res/Err err))))
 
-  ;; Finalize one step call (paused or done), returning unread buffered bytes back to consumed/tail.
-  (def- pause-step ((st InflateSt) (bb i64) (bc i64) (pos i64) (off i64) (out !strbuf) (done bool)) -> InflateStream
-    (let* ((chunk (strbuf-to-str out))
-           (nwin (if done nil (update-win (inflatest-win st) chunk)))
+  ;; Internal phase transition result returned to step-loop so all 11 phase handlers stay strictly O(1)-stack on Wasm32.
+  (data PhaseRes
+    (PhaseNext (st InflateSt) (pos i64) (bb i64) (bc i64) (emitted i64) (chunk str))
+    (PhasePause (st InflateSt) (bb i64) (bc i64) (pos i64) (chunk str) (done bool))
+    (PhaseFail (st InflateSt) (err df/DeflateErr)))
+
+  ;; Joins newest-first prior step chunks with final chunk (zero-copy when prev is empty).
+  (def- push-rev-chunks ((sb !strbuf) (xs (list str))) -> !strbuf
+    (if (null xs) sb (push-rev-chunks (strbuf-push-str! sb (car xs)) (cdr xs))))
+
+  ;; Joins newest-first prior chunks and final chunk in chronological order without copying on single-block steps.
+  (def- join-step-chunks ((prev (list str)) (chunk str)) -> str
+    (if (null prev) chunk
+      (let ((all (reverse (if (fx= (len chunk) 0) prev (cons chunk prev)))))
+        (strbuf-to-str (push-rev-chunks (strbuf-new 256) all)))))
+
+  ;; Finalize one step call (paused or done) from already-frozen output chunk and prior step chunks.
+  (def- pause-step-str ((st InflateSt) (bb i64) (bc i64) (pos i64) (off i64) (prev (list str)) (chunk str) (done bool))
+    -> InflateStream
+    (let* ((nwin (if done nil (update-win (inflatest-win st) chunk)))
+           (full (join-step-chunks prev chunk))
            (from-cur (fx- pos off)))
       (if done
         (let* ((rem-bits (fxand bc 7))
@@ -321,7 +338,7 @@
                                     0 0 0 (inflatest-lt st) (inflatest-dt st) (inflatest-flt st) (inflatest-fdt st)
                                     0 0 0 0 (inflatest-cl-lens st) (inflatest-cl-tb st) 0 (inflatest-sym-lens st)
                                     tail nil)))
-          (map ':st st1 ':out (res/Ok (InflateStep chunk consumed t))))
+          (map ':st st1 ':out (res/Ok (InflateStep full consumed t))))
         (let ((st1 (make-inflatest (inflatest-phase st) bb bc nwin (inflatest-total-out st) (inflatest-max-out st)
                                    (inflatest-work-left st) (inflatest-empty-left st) (inflatest-blk-start st)
                                    (inflatest-blk-fin st) (inflatest-stored-rem st) (inflatest-match-rem st)
@@ -329,7 +346,17 @@
                                    (inflatest-flt st) (inflatest-fdt st) (inflatest-hlit st) (inflatest-hdist st)
                                    (inflatest-hclen st) (inflatest-cl-idx st) (inflatest-cl-lens st)
                                    (inflatest-cl-tb st) (inflatest-sym-idx st) (inflatest-sym-lens st) "" nil)))
-          (map ':st st1 ':out (res/Ok (InflateStep chunk from-cur nil)))))))
+          (map ':st st1 ':out (res/Ok (InflateStep full from-cur nil)))))))
+
+  ;; Update the sliding window on InflateSt between blocks within a single inflate-stream-step! call.
+  (def- with-win ((st InflateSt) (nwin (list str))) -> InflateSt
+    (make-inflatest (inflatest-phase st) (inflatest-bb st) (inflatest-bc st) nwin (inflatest-total-out st)
+                    (inflatest-max-out st) (inflatest-work-left st) (inflatest-empty-left st)
+                    (inflatest-blk-start st) (inflatest-blk-fin st) (inflatest-stored-rem st)
+                    (inflatest-match-rem st) (inflatest-match-dist st) (inflatest-lt st) (inflatest-dt st)
+                    (inflatest-flt st) (inflatest-fdt st) (inflatest-hlit st) (inflatest-hdist st)
+                    (inflatest-hclen st) (inflatest-cl-idx st) (inflatest-cl-lens st) (inflatest-cl-tb st)
+                    (inflatest-sym-idx st) (inflatest-sym-lens st) "" nil))
 
   ;; Update phase and block metadata on InflateSt.
   (def- with-phase ((st InflateSt) (ph i64) (tot i64) (work i64) (emp i64) (bstart i64) (bfin bool)) -> InflateSt
@@ -363,27 +390,24 @@
                     (inflatest-hlit st) (inflatest-hdist st) (inflatest-hclen st) 0 (inflatest-cl-lens st)
                     (inflatest-cl-tb st) 0 (inflatest-sym-lens st) "" nil))
 
-  ;; Finish the current DEFLATE block: charge zero-output blocks against empty-left, then enter done or next block.
-  (def- finish-block ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                      (max-chunk i64) (emitted i64) (out !strbuf)) -> InflateStream
+  ;; Finish the current DEFLATE block: charge zero-output blocks against empty-left, then return PhaseRes to step-loop.
+  (def- finish-block ((st InflateSt) (pos i64) (bb i64) (bc i64) (emitted i64) (chunk str)) -> PhaseRes
     (let* ((zero-out (fx= (inflatest-total-out st) (inflatest-blk-start st)))
            (emp1 (if zero-out (fx- (inflatest-empty-left st) 1) (inflatest-empty-left st))))
       (cond
-        ((fx< emp1 0) (fail-step st (df/DeflateWorkBudget)))
+        ((fx< emp1 0) (PhaseFail st (df/DeflateWorkBudget)))
         ((inflatest-blk-fin st)
-         (pause-step (with-phase st 7 (inflatest-total-out st) (inflatest-work-left st) emp1
-                                 (inflatest-total-out st) t) bb bc pos off out t))
+         (PhasePause (with-phase st 7 (inflatest-total-out st) (inflatest-work-left st) emp1
+                                 (inflatest-total-out st) t) bb bc pos chunk t))
         (t
-         (step-loop (with-phase st 0 (inflatest-total-out st) (inflatest-work-left st) emp1
-                                (inflatest-total-out st) nil)
-                    inp off pos end bb bc max-chunk emitted out)))))
+         (PhaseNext (with-phase st 0 (inflatest-total-out st) (inflatest-work-left st) emp1
+                                (inflatest-total-out st) nil) pos bb bc emitted chunk)))))
 
-  ;; Phase 0: read 3-bit block header (BFINAL, BTYPE).
-  (def- do-block-hdr ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                      (max-chunk i64) (emitted i64) (out !strbuf)) -> InflateStream
+  ;; Phase 0: read 3-bit block header (BFINAL, BTYPE) and return PhaseRes to step-loop.
+  (def- do-block-hdr ((st InflateSt) (pos i64) (bb i64) (bc i64)) -> PhaseRes
     (cond
-      ((fx< bc 3) (pause-step st bb bc pos off out nil))
-      ((fx< (inflatest-work-left st) 1) (fail-step st (df/DeflateWorkBudget)))
+      ((fx< bc 3) (PhasePause st bb bc pos "" nil))
+      ((fx< (inflatest-work-left st) 1) (PhaseFail st (df/DeflateWorkBudget)))
       (t
        (let* ((fin (fx= (fxand bb 1) 1))
               (btype (fxand (fxshr bb 1) 3))
@@ -395,57 +419,54 @@
          (cond
            ((fx= btype 0)
             (let* ((pad (fxand bc1 7)) (bb2 (fxshr bb1 pad)) (bc2 (fx- bc1 pad)))
-              (step-loop (with-phase st 1 tot w1 emp tot fin) inp off pos end bb2 bc2 max-chunk emitted out)))
+              (PhaseNext (with-phase st 1 tot w1 emp tot fin) pos bb2 bc2 0 "")))
            ((fx= btype 1)
             (let ((st1 (with-tables (with-phase st 5 tot w1 emp tot fin) (inflatest-flt st) (inflatest-fdt st) w1)))
-              (step-loop st1 inp off pos end bb1 bc1 max-chunk emitted out)))
+              (PhaseNext st1 pos bb1 bc1 0 "")))
            ((fx= btype 2)
             (let ((st1 (make-inflatest 3 0 0 (inflatest-win st) tot (inflatest-max-out st) w1 emp tot fin 0 0 0
                                        (inflatest-lt st) (inflatest-dt st) (inflatest-flt st) (inflatest-fdt st)
                                        0 0 0 -1 (i32-vec-make 19 0) (i32-vec-make 0 0) 0 (i32-vec-make 320 0) "" nil)))
-              (step-loop st1 inp off pos end bb1 bc1 max-chunk emitted out)))
-           (t (fail-step st (df/DeflateCorrupt "deflate: invalid block type"))))))))
+              (PhaseNext st1 pos bb1 bc1 0 "")))
+           (t (PhaseFail st (df/DeflateCorrupt "deflate: invalid block type"))))))))
 
-  ;; Phase 1: read 32-bit stored block LEN/NLEN header.
-  (def- do-stored-hdr ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                       (max-chunk i64) (emitted i64) (out !strbuf)) -> InflateStream
+  ;; Phase 1: read 32-bit stored block LEN/NLEN header and return PhaseRes to step-loop.
+  (def- do-stored-hdr ((st InflateSt) (pos i64) (bb i64) (bc i64)) -> PhaseRes
     (cond
-      ((fx< bc 32) (pause-step st bb bc pos off out nil))
-      ((fx< (inflatest-work-left st) 1) (fail-step st (df/DeflateWorkBudget)))
+      ((fx< bc 32) (PhasePause st bb bc pos "" nil))
+      ((fx< (inflatest-work-left st) 1) (PhaseFail st (df/DeflateWorkBudget)))
       (t
        (let ((ln (fxand bb 65535)) (nl (fxand (fxshr bb 16) 65535)))
          (if (not (fx= ln (fxxor nl 65535)))
-           (fail-step st (df/DeflateCorrupt "deflate: invalid stored block lengths"))
+           (PhaseFail st (df/DeflateCorrupt "deflate: invalid stored block lengths"))
            (let ((bb1 (fxshr bb 32)) (bc1 (fx- bc 32)) (w1 (fx- (inflatest-work-left st) 1)))
              (if (fx= ln 0)
-               (finish-block (with-stored st 2 0 (inflatest-total-out st) w1) inp off pos end bb1 bc1 max-chunk emitted out)
-               (do-stored-loop st inp off pos end bb1 bc1 max-chunk emitted ln (inflatest-total-out st)
-                               (inflatest-max-out st) w1 out))))))))
+               (finish-block (with-stored st 2 0 (inflatest-total-out st) w1) pos bb1 bc1 0 "")
+               (PhaseNext (with-stored st 2 ln (inflatest-total-out st) w1) pos bb1 bc1 0 ""))))))))
 
-  ;; Register-only inner loop for Phase 2 stored-block copying.
-  (def- do-stored-loop ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                        (max-chunk i64) (emitted i64) (srem i64) (tot i64) (max-o i64) (work i64) (out !strbuf))
-    -> InflateStream
+  ;; Register-only strictly self-tail-recursive inner loop for Phase 2 stored-block copying.
+  (def- do-stored-loop ((st InflateSt) (inp str) (pos i64) (end i64) (bb i64) (bc i64)
+                        (room i64) (emitted i64) (srem i64) (tot i64) (max-o i64) (work i64) (out !strbuf)) -> PhaseRes
     (cond
-      ((fx<= srem 0) (finish-block (with-stored st 2 0 tot work) inp off pos end bb bc max-chunk emitted out))
-      ((fx>= emitted max-chunk) (pause-step (with-stored st 2 srem tot work) bb bc pos off out nil))
+      ((fx<= srem 0) (finish-block (with-stored st 2 0 tot work) pos bb bc emitted (strbuf-to-str out)))
+      ((fx>= emitted room) (PhasePause (with-stored st 2 srem tot work) bb bc pos (strbuf-to-str out) nil))
       ((fx>= bc 8)
        (cond
-         ((fx>= tot max-o) (fail-step (with-stored st 2 srem tot work) (df/DeflateOutputLimit)))
-         ((fx< work 1) (fail-step (with-stored st 2 srem tot work) (df/DeflateWorkBudget)))
-         (t (do-stored-loop st inp off pos end (fxshr bb 8) (fx- bc 8) max-chunk (fx+ emitted 1)
+         ((fx>= tot max-o) (PhaseFail (with-stored st 2 srem tot work) (df/DeflateOutputLimit)))
+         ((fx< work 1) (PhaseFail (with-stored st 2 srem tot work) (df/DeflateWorkBudget)))
+         (t (do-stored-loop st inp pos end (fxshr bb 8) (fx- bc 8) room (fx+ emitted 1)
                             (fx- srem 1) (fx+ tot 1) max-o (fx- work 1) (strbuf-push-byte! out (fxand bb 255))))))
-      ((fx>= pos end) (pause-step (with-stored st 2 srem tot work) bb bc pos off out nil))
+      ((fx>= pos end) (PhasePause (with-stored st 2 srem tot work) bb bc pos (strbuf-to-str out) nil))
       (t
        (let* ((avail (fx- end pos))
-              (room-c (fx- max-chunk emitted))
+              (room-c (fx- room emitted))
               (want (imin srem (imin avail room-c)))
               (room-o (fx- max-o tot)))
          (cond
-           ((fx> want room-o) (fail-step (with-stored st 2 srem tot work) (df/DeflateOutputLimit)))
-           ((fx> want work) (fail-step (with-stored st 2 srem tot work) (df/DeflateWorkBudget)))
+           ((fx> want room-o) (PhaseFail (with-stored st 2 srem tot work) (df/DeflateOutputLimit)))
+           ((fx> want work) (PhaseFail (with-stored st 2 srem tot work) (df/DeflateWorkBudget)))
            (t (let (((o1 !strbuf) (strbuf-push-slice! out inp pos (fx+ pos want))))
-                (do-stored-loop st inp off (fx+ pos want) end bb bc max-chunk (fx+ emitted want)
+                (do-stored-loop st inp (fx+ pos want) end bb bc room (fx+ emitted want)
                                 (fx- srem want) (fx+ tot want) max-o (fx- work want) o1))))))))
 
   ;; Pack Phase 3 dynamic-header state back into InflateSt on pause or transition.
@@ -456,49 +477,43 @@
                     0 0 0 (inflatest-lt st) (inflatest-dt st) (inflatest-flt st) (inflatest-fdt st)
                     hlit hdist hclen ci cl cltb 0 sl "" nil))
 
-  ;; Tight in-place loop for reading the HCLEN 3-bit code-length code lengths without per-symbol InflateSt copies.
-  (def- dyn-cl-loop ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                     (max-chunk i64) (emitted i64) (hlit i64) (hdist i64) (hclen i64)
-                     (ci i64) (work i64) (cl !i32-vec) (out !strbuf)) -> InflateStream
+  ;; Tight in-place loop for reading the HCLEN 3-bit code-length code lengths; returns PhaseRes to step-loop.
+  (def- dyn-cl-loop ((st InflateSt) (inp str) (pos i64) (end i64) (bb i64) (bc i64)
+                     (hlit i64) (hdist i64) (hclen i64) (ci i64) (work i64) (cl !i32-vec)) -> PhaseRes
     (bind ((p1 i64) (b1 i64) (c1 i64)) (if (and (fx<= bc 48) (fx< pos end)) (refill-bits inp pos end bb bc) (values pos bb bc))
       (cond
         ((fx< ci hclen)
          (cond
-           ((fx< c1 3) (pause-step (save-dyn-hdr st 3 work hlit hdist hclen ci cl (inflatest-cl-tb st) (inflatest-sym-lens st)) b1 c1 p1 off out nil))
-           ((fx< work 1) (fail-step (save-dyn-hdr st 3 work hlit hdist hclen ci cl (inflatest-cl-tb st) (inflatest-sym-lens st)) (df/DeflateWorkBudget)))
-           (t (dyn-cl-loop st inp off p1 end (fxshr b1 3) (fx- c1 3) max-chunk emitted hlit hdist hclen
-                           (fx+ ci 1) (fx- work 1) (i32-vec-set cl (at (cl-order) ci) (fxand b1 7)) out))))
-        ((fx< work 128) (fail-step (save-dyn-hdr st 3 work hlit hdist hclen ci cl (inflatest-cl-tb st) (inflatest-sym-lens st)) (df/DeflateWorkBudget)))
+           ((fx< c1 3) (PhasePause (save-dyn-hdr st 3 work hlit hdist hclen ci cl (inflatest-cl-tb st) (inflatest-sym-lens st)) b1 c1 p1 "" nil))
+           ((fx< work 1) (PhaseFail (save-dyn-hdr st 3 work hlit hdist hclen ci cl (inflatest-cl-tb st) (inflatest-sym-lens st)) (df/DeflateWorkBudget)))
+           (t (dyn-cl-loop st inp p1 end (fxshr b1 3) (fx- c1 3) hlit hdist hclen
+                           (fx+ ci 1) (fx- work 1) (i32-vec-set cl (at (cl-order) ci) (fxand b1 7))))))
+        ((fx< work 128) (PhaseFail (save-dyn-hdr st 3 work hlit hdist hclen ci cl (inflatest-cl-tb st) (inflatest-sym-lens st)) (df/DeflateWorkBudget)))
         (t
          (let ((cl0 cl))
            (match (build-huff cl0 19 7)
-             ((res/Err msg) (fail-step (save-dyn-hdr st 3 work hlit hdist hclen ci cl0 (inflatest-cl-tb st) (inflatest-sym-lens st)) (df/DeflateCorrupt msg)))
+             ((res/Err msg) (PhaseFail (save-dyn-hdr st 3 work hlit hdist hclen ci cl0 (inflatest-cl-tb st) (inflatest-sym-lens st)) (df/DeflateCorrupt msg)))
              ((res/Ok cltb)
-              (let* ((tot-syms (fx+ hlit hdist))
-                     ((sl !i32-vec) (i32-vec-make tot-syms 0))
-                     (st1 (save-dyn-hdr st 4 (fx- work 128) hlit hdist hclen ci cl0 cltb (i32-vec-make 0 0))))
-                (dyn-lens-loop st1 inp off p1 end b1 c1 max-chunk emitted cltb hlit hdist tot-syms 0 (fx- work 128) sl out)))))))))
+              (let ((st1 (save-dyn-hdr st 4 (fx- work 128) hlit hdist hclen ci cl0 cltb (i32-vec-make (fx+ hlit hdist) 0))))
+                (PhaseNext st1 p1 b1 c1 0 "")))))))))
 
   ;; Phase 3: read dynamic block HLIT/HDIST/HCLEN (cl-idx == -1) then HCLEN+4 3-bit code-length code lengths.
-  (def- do-dyn-hdr ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                    (max-chunk i64) (emitted i64) (out !strbuf)) -> InflateStream
+  (def- do-dyn-hdr ((st InflateSt) (inp str) (pos i64) (end i64) (bb i64) (bc i64)) -> PhaseRes
     (let ((ci (inflatest-cl-idx st))
           (work (inflatest-work-left st)))
       (if (fx< ci 0)
         (cond
-          ((fx< bc 14) (pause-step st bb bc pos off out nil))
-          ((fx< work 1) (fail-step st (df/DeflateWorkBudget)))
+          ((fx< bc 14) (PhasePause st bb bc pos "" nil))
+          ((fx< work 1) (PhaseFail st (df/DeflateWorkBudget)))
           (t
            (let ((hlit (fx+ (fxand bb 31) 257))
                  (hdist (fx+ (fxand (fxshr bb 5) 31) 1))
                  (hclen (fx+ (fxand (fxshr bb 10) 15) 4)))
              (if (or (fx> hlit 286) (fx> hdist 30))
-               (fail-step st (df/DeflateCorrupt "deflate: invalid dynamic header counts"))
-               (dyn-cl-loop st inp off pos end (fxshr bb 14) (fx- bc 14) max-chunk emitted
-                            hlit hdist hclen 0 (fx- work 1) (i32-vec-make 19 0) out)))))
-        (dyn-cl-loop st inp off pos end bb bc max-chunk emitted
-                     (inflatest-hlit st) (inflatest-hdist st) (inflatest-hclen st)
-                     ci work (clone-i32 (inflatest-cl-lens st)) out))))
+               (PhaseFail st (df/DeflateCorrupt "deflate: invalid dynamic header counts"))
+               (dyn-cl-loop st inp pos end (fxshr bb 14) (fx- bc 14) hlit hdist hclen 0 (fx- work 1) (i32-vec-make 19 0))))))
+        (dyn-cl-loop st inp pos end bb bc (inflatest-hlit st) (inflatest-hdist st) (inflatest-hclen st)
+                     ci work (clone-i32 (inflatest-cl-lens st))))))
 
   ;; Fill sym-lens[idx .. idx+cnt) with val in place.
   (def- fill-sym-lens! ((sl !i32-vec) (idx i64) (cnt i64) (val i64)) -> !i32-vec
@@ -512,114 +527,93 @@
                     (inflatest-hlit st) (inflatest-hdist st) (inflatest-hclen st) (inflatest-cl-idx st)
                     (inflatest-cl-lens st) (inflatest-cl-tb st) si sl "" nil))
 
-  ;; Tight in-place loop for Phase 4 decoding of HLIT+HDIST code lengths, avoiding ~300 InflateSt and i32-vec copies.
-  (def- dyn-lens-loop ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                       (max-chunk i64) (emitted i64) (cltb i32-vec) (hlit i64) (hdist i64)
-                       (total i64) (si i64) (work i64) (sl !i32-vec) (out !strbuf)) -> InflateStream
+  ;; Tight in-place loop for Phase 4 decoding of HLIT+HDIST code lengths; returns PhaseRes to step-loop.
+  (def- dyn-lens-loop ((st InflateSt) (inp str) (pos i64) (end i64) (bb i64) (bc i64)
+                       (cltb i32-vec) (hlit i64) (hdist i64) (total i64) (si i64) (work i64) (sl !i32-vec)) -> PhaseRes
     (if (fx>= si total)
       (let ((sl0 sl))
         (if (fx= (i32-vec-ref sl0 256) 0)
-          (fail-step (save-dyn-lens st work si sl0) (df/DeflateCorrupt "deflate: missing end-of-block symbol"))
+          (PhaseFail (save-dyn-lens st work si sl0) (df/DeflateCorrupt "deflate: missing end-of-block symbol"))
           (match (plan-huff sl0 0 hlit 9 15 'literal)
-            ((res/Err msg) (fail-step (save-dyn-lens st work si sl0) (df/DeflateCorrupt msg)))
+            ((res/Err msg) (PhaseFail (save-dyn-lens st work si sl0) (df/DeflateCorrupt msg)))
             ((res/Ok lp)
              (match (plan-huff sl0 hlit hdist 9 15 'distance)
-               ((res/Err msg) (fail-step (save-dyn-lens st work si sl0) (df/DeflateCorrupt msg)))
+               ((res/Err msg) (PhaseFail (save-dyn-lens st work si sl0) (df/DeflateCorrupt msg)))
                ((res/Ok dp)
                 (let ((left (fx- work (fx+ (cdr lp) (cdr dp)))))
                   (if (fx< left 0)
-                    (fail-step (save-dyn-lens st work si sl0) (df/DeflateWorkBudget))
+                    (PhaseFail (save-dyn-lens st work si sl0) (df/DeflateWorkBudget))
                     (let* ((lt (fill-huff sl0 0 hlit 9 15 lp))
-                           (dt (fill-huff sl0 hlit hdist 9 15 dp))
-                           (st1 (with-tables st lt dt left)))
-                      (sym-loop st1 inp off pos end bb bc max-chunk emitted
-                                (inflatest-total-out st1) left (inflatest-max-out st1)
-                                lt dt (if (fx<= (i32-vec-len dt) 32) 5 9) out))))))))))
+                           (dt (fill-huff sl0 hlit hdist 9 15 dp)))
+                      (PhaseNext (with-tables st lt dt left) pos bb bc 0 ""))))))))))
       (bind ((p1 i64) (b1 i64) (c1 i64)) (if (and (fx<= bc 48) (fx< pos end)) (refill-bits inp pos end bb bc) (values pos bb bc))
         (let ((pk (peek-huff cltb 7 b1 c1)))
           (cond
-            ((fx= pk -1) (pause-step (save-dyn-lens st work si sl) b1 c1 p1 off out nil))
-            ((fx= pk -2) (fail-step (save-dyn-lens st work si sl) (df/DeflateCorrupt "deflate: invalid code-length code")))
+            ((fx= pk -1) (PhasePause (save-dyn-lens st work si sl) b1 c1 p1 "" nil))
+            ((fx= pk -2) (PhaseFail (save-dyn-lens st work si sl) (df/DeflateCorrupt "deflate: invalid code-length code")))
             (t (let* ((sym (fxshr pk 5))
                       (bits (fxand pk 31))
                       (eb (cond ((fx= sym 16) 2) ((fx= sym 17) 3) ((fx= sym 18) 7) (t 0))))
                  (if (fx< c1 (fx+ bits eb))
-                   (pause-step (save-dyn-lens st work si sl) b1 c1 p1 off out nil)
+                   (PhasePause (save-dyn-lens st work si sl) b1 c1 p1 "" nil)
                    (let* ((bb1 (fxshr b1 bits))
                           (ex (if (fx> eb 0) (fxand bb1 (fx- (fxshl 1 eb) 1)) 0))
                           (bb2 (fxshr bb1 eb))
                           (bc2 (fx- c1 (fx+ bits eb))))
                      (cond
                        ((fx< sym 16)
-                        (if (fx< work 1) (fail-step (save-dyn-lens st work si sl) (df/DeflateWorkBudget))
-                          (dyn-lens-loop st inp off p1 end bb2 bc2 max-chunk emitted cltb hlit hdist total
-                                         (fx+ si 1) (fx- work 1) (i32-vec-set sl si sym) out)))
+                        (if (fx< work 1) (PhaseFail (save-dyn-lens st work si sl) (df/DeflateWorkBudget))
+                          (dyn-lens-loop st inp p1 end bb2 bc2 cltb hlit hdist total
+                                         (fx+ si 1) (fx- work 1) (i32-vec-set sl si sym))))
                        ((and (fx= sym 16) (fx= si 0))
-                        (fail-step (save-dyn-lens st work si sl) (df/DeflateCorrupt "deflate: repeat code 16 at start")))
+                        (PhaseFail (save-dyn-lens st work si sl) (df/DeflateCorrupt "deflate: repeat code 16 at start")))
                        (t (let ((cnt (cond ((fx= sym 16) (fx+ ex 3)) ((fx= sym 17) (fx+ ex 3)) (t (fx+ ex 11))))
                                 (val (if (fx= sym 16) (i32-vec-ref sl (fx- si 1)) 0)))
                             (cond
-                              ((fx> (fx+ si cnt) total) (fail-step (save-dyn-lens st work si sl) (df/DeflateCorrupt "deflate: repeat past end")))
-                              ((fx< work cnt) (fail-step (save-dyn-lens st work si sl) (df/DeflateWorkBudget)))
-                              (t (dyn-lens-loop st inp off p1 end bb2 bc2 max-chunk emitted cltb hlit hdist total
-                                                (fx+ si cnt) (fx- work cnt) (fill-sym-lens! sl si cnt val) out)))))))))))))))
+                              ((fx> (fx+ si cnt) total) (PhaseFail (save-dyn-lens st work si sl) (df/DeflateCorrupt "deflate: repeat past end")))
+                              ((fx< work cnt) (PhaseFail (save-dyn-lens st work si sl) (df/DeflateWorkBudget)))
+                              (t (dyn-lens-loop st inp p1 end bb2 bc2 cltb hlit hdist total
+                                                (fx+ si cnt) (fx- work cnt) (fill-sym-lens! sl si cnt val))))))))))))))))
 
-  ;; Phase 6: emit up to max-chunk - emitted bytes of an active LZ77 match copy.
-  (def- do-match-copy ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                       (max-chunk i64) (emitted i64) (out !strbuf)) -> InflateStream
+  ;; Phase 6: emit up to room bytes of an active LZ77 match copy and return PhaseRes to step-loop.
+  (def- do-match-copy ((st InflateSt) (pos i64) (bb i64) (bc i64) (room i64) (out !strbuf)) -> PhaseRes
     (let ((mrem (inflatest-match-rem st)) (mdist (inflatest-match-dist st))
           (tot (inflatest-total-out st)) (max-o (inflatest-max-out st)) (work (inflatest-work-left st)))
       (cond
-        ((fx<= mrem 0)
-         (let ((lt (inflatest-lt st)) (dt (inflatest-dt st)))
-           (sym-loop (with-match st 5 0 0 tot work) inp off pos end bb bc max-chunk emitted
-                     tot work max-o lt dt (if (fx<= (i32-vec-len dt) 32) 5 9) out)))
-        ((fx>= emitted max-chunk) (pause-step st bb bc pos off out nil))
-        (t (let* ((k (imin mrem (fx- max-chunk emitted))))
+        ((fx<= mrem 0) (PhaseNext (with-match st 5 0 0 tot work) pos bb bc 0 (strbuf-to-str out)))
+        ((fx<= room 0) (PhasePause st bb bc pos (strbuf-to-str out) nil))
+        (t (let* ((k (imin mrem room)))
              (cond
-               ((fx> (fx+ tot k) max-o) (fail-step st (df/DeflateOutputLimit)))
-               ((fx< work k) (fail-step st (df/DeflateWorkBudget)))
-               (t (let (((o1 !strbuf) (push-match! out (inflatest-win st) emitted mdist k))
-                        (rem1 (fx- mrem k)))
+               ((fx> (fx+ tot k) max-o) (PhaseFail st (df/DeflateOutputLimit)))
+               ((fx< work k) (PhaseFail st (df/DeflateWorkBudget)))
+               (t (let* (((o1 !strbuf) (push-match! out (inflatest-win st) 0 mdist k))
+                         (rem1 (fx- mrem k)))
                     (if (fx= rem1 0)
-                      (let ((lt (inflatest-lt st)) (dt (inflatest-dt st)))
-                        (sym-loop (with-match st 5 0 0 (fx+ tot k) (fx- work k))
-                                  inp off pos end bb bc max-chunk (fx+ emitted k)
-                                  (fx+ tot k) (fx- work k) max-o lt dt (if (fx<= (i32-vec-len dt) 32) 5 9) o1))
-                      (pause-step (with-match st 6 rem1 mdist (fx+ tot k) (fx- work k))
-                                  bb bc pos off o1 nil))))))))))
+                      (PhaseNext (with-match st 5 0 0 (fx+ tot k) (fx- work k)) pos bb bc k (strbuf-to-str o1))
+                      (PhasePause (with-match st 6 rem1 mdist (fx+ tot k) (fx- work k)) bb bc pos (strbuf-to-str o1) nil))))))))))
 
-  ;; Build terminal error result for Phase 5 with updated total-out and work-left (keeps sym-loop/sym-match compact).
-  (def- fail-sym ((st InflateSt) (tot i64) (work i64) (err df/DeflateErr)) -> InflateStream
-    (fail-step (with-match st 5 0 0 tot work) err))
-
-  ;; Pause Phase 5 with updated total-out and work-left (keeps sym-loop/sym-match compact).
-  (def- pause-sym ((st InflateSt) (tot i64) (work i64) (bb i64) (bc i64) (pos i64) (off i64) (out !strbuf)) -> InflateStream
-    (pause-step (with-match st 5 0 0 tot work) bb bc pos off out nil))
-
-  ;; Decode a match length/distance header from sym >= 257 and apply full or partial LZ77 copy without extra InflateSt copies.
-  (def- sym-match ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                   (max-chunk i64) (emitted i64) (tot i64) (work i64) (max-o i64)
-                   (lt i32-vec) (dt i32-vec) (drb i64) (sym i64) (bits i64) (out !strbuf)) -> InflateStream
-    (let* ((li (fx- sym 257))
-           (leb (at (len-extra) li)))
+  ;; Purely decodes a match length/distance header from sym >= 257 without touching out.
+  ;; Returns (values status mlen mdist bb4 bc4 w2): 0=ok, 1=pause, -1=bad dist code, -2=bad dist sym, -3=work, -4=window.
+  (def- decode-match-hdr ((bb i64) (bc i64) (tot i64) (work i64) (dt i32-vec) (drb i64) (sym i64) (bits i64))
+    -> (values i64 i64 i64 i64 i64 i64)
+    (let* ((li (fx- sym 257)) (leb (at (len-extra) li)))
       (if (fx< bc (fx+ bits leb))
-        (pause-sym st tot work bb bc pos off out)
+        (values 1 0 0 0 0 0)
         (let* ((bb1 (fxshr bb bits))
                (mlen (fx+ (at (len-base) li) (if (fx> leb 0) (fxand bb1 (fx- (fxshl 1 leb) 1)) 0)))
                (bb2 (fxshr bb1 leb))
                (bc2 (fx- bc (fx+ bits leb)))
                (dpk (peek-huff dt drb bb2 bc2)))
           (cond
-            ((fx= dpk -1) (pause-sym st tot work bb bc pos off out))
-            ((fx= dpk -2) (fail-sym st tot work (df/DeflateCorrupt "deflate: invalid distance code")))
+            ((fx= dpk -1) (values 1 0 0 0 0 0))
+            ((fx= dpk -2) (values -1 0 0 0 0 0))
             (t (let ((dsym (fxshr dpk 5)) (dbits (fxand dpk 31)))
                  (if (fx>= dsym 30)
-                   (fail-sym st tot work (df/DeflateCorrupt "deflate: invalid distance symbol"))
+                   (values -2 0 0 0 0 0)
                    (let ((deb (at (dist-extra) dsym)))
                      (cond
-                       ((fx< bc2 (fx+ dbits deb)) (pause-sym st tot work bb bc pos off out))
-                       ((fx< work 2) (fail-sym st tot work (df/DeflateWorkBudget)))
+                       ((fx< bc2 (fx+ dbits deb)) (values 1 0 0 0 0 0))
+                       ((fx< work 2) (values -3 0 0 0 0 0))
                        (t (let* ((bb3 (fxshr bb2 dbits))
                                  (mdist (fx+ (at (dist-base) dsym)
                                              (if (fx> deb 0) (fxand bb3 (fx- (fxshl 1 deb) 1)) 0)))
@@ -627,46 +621,98 @@
                                  (bc4 (fx- bc2 (fx+ dbits deb)))
                                  (w2 (fx- work 2)))
                             (if (or (fx<= mdist 0) (fx> mdist tot) (fx> mdist 32768))
-                              (fail-sym st tot w2 (df/DeflateCorrupt "deflate: distance beyond window"))
-                              (let ((k (imin mlen (fx- max-chunk emitted))))
-                                (cond
-                                  ((fx> (fx+ tot k) max-o) (fail-step (with-match st 6 mlen mdist tot w2) (df/DeflateOutputLimit)))
-                                  ((fx< w2 k) (fail-step (with-match st 6 mlen mdist tot w2) (df/DeflateWorkBudget)))
-                                  (t (let (((o1 !strbuf) (push-match! out (inflatest-win st) emitted mdist k))
-                                           (rem1 (fx- mlen k))
-                                           (tot1 (fx+ tot k))
-                                           (w3 (fx- w2 k)))
-                                       (if (fx= rem1 0)
-                                         (sym-loop st inp off pos end bb4 bc4 max-chunk (fx+ emitted k)
-                                                   tot1 w3 max-o lt dt drb o1)
-                                         (pause-step (with-match st 6 rem1 mdist tot1 w3) bb4 bc4 pos off o1 nil)))))))))))))))))))
+                              (values -4 0 0 0 0 w2)
+                              (values 0 mlen mdist bb4 bc4 w2))))))))))))))
 
-  ;; Main resumable step dispatcher; refills bit buffer (except inside stored data) and tail-calls active phase.
-  (def- step-loop ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                   (max-chunk i64) (emitted i64) (out !strbuf)) -> InflateStream
+  ;; Maps a negative decode-match-hdr status to its exact PhaseFail result.
+  (def- match-hdr-fail ((st InflateSt) (tot i64) (work i64) (w2 i64) (status i64)) -> PhaseRes
+    (case status
+      ((-1) (PhaseFail (with-match st 5 0 0 tot work) (df/DeflateCorrupt "deflate: invalid distance code")))
+      ((-2) (PhaseFail (with-match st 5 0 0 tot work) (df/DeflateCorrupt "deflate: invalid distance symbol")))
+      ((-3) (PhaseFail (with-match st 5 0 0 tot work) (df/DeflateWorkBudget)))
+      (else (PhaseFail (with-match st 5 0 0 tot w2) (df/DeflateCorrupt "deflate: distance beyond window")))))
+
+  ;; Phase 5 hot loop: strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def- sym-loop ((st InflateSt) (inp str) (pos i64) (end i64) (bb i64) (bc i64)
+                  (room i64) (emitted i64) (tot i64) (work i64) (max-o i64)
+                  (lt i32-vec) (dt i32-vec) (drb i64) (out !strbuf)) -> PhaseRes
+    (if (fx>= emitted room)
+      (PhasePause (with-match st 5 0 0 tot work) bb bc pos (strbuf-to-str out) nil)
+      (bind ((p1 i64) (b1 i64) (c1 i64)) (if (and (fx<= bc 48) (fx< pos end)) (refill-bits inp pos end bb bc) (values pos bb bc))
+        (let ((pk (peek-huff lt 9 b1 c1)))
+          (cond
+            ((fx= pk -1) (PhasePause (with-match st 5 0 0 tot work) b1 c1 p1 (strbuf-to-str out) nil))
+            ((fx= pk -2) (PhaseFail (with-match st 5 0 0 tot work) (df/DeflateCorrupt "deflate: invalid literal/length code")))
+            (t
+             (let ((sym (fxshr pk 5)) (bits (fxand pk 31)))
+               (cond
+                 ((fx< sym 256)
+                  (cond
+                    ((fx>= tot max-o) (PhaseFail (with-match st 5 0 0 tot work) (df/DeflateOutputLimit)))
+                    ((fx< work 2) (PhaseFail (with-match st 5 0 0 tot work) (df/DeflateWorkBudget)))
+                    (t (sym-loop st inp p1 end (fxshr b1 bits) (fx- c1 bits) room
+                                 (fx+ emitted 1) (fx+ tot 1) (fx- work 2) max-o lt dt drb
+                                 (strbuf-push-byte! out sym)))))
+                 ((fx= sym 256)
+                  (if (fx< work 1) (PhaseFail (with-match st 5 0 0 tot work) (df/DeflateWorkBudget))
+                    (finish-block (with-match st 5 0 0 tot (fx- work 1)) p1 (fxshr b1 bits) (fx- c1 bits)
+                                  emitted (strbuf-to-str out))))
+                 ((fx> sym 285) (PhaseFail (with-match st 5 0 0 tot work) (df/DeflateCorrupt "deflate: invalid length symbol")))
+                 (t
+                  (bind ((ms i64) (mlen i64) (mdist i64) (bb4 i64) (bc4 i64) (w2 i64))
+                    (decode-match-hdr b1 c1 tot work dt drb sym bits)
+                    (cond
+                      ((fx= ms 1) (PhasePause (with-match st 5 0 0 tot work) b1 c1 p1 (strbuf-to-str out) nil))
+                      ((fx< ms 0) (match-hdr-fail st tot work w2 ms))
+                      (t (let ((k (imin mlen (fx- room emitted))))
+                           (cond
+                             ((fx> (fx+ tot k) max-o) (PhaseFail (with-match st 6 mlen mdist tot w2) (df/DeflateOutputLimit)))
+                             ((fx< w2 k) (PhaseFail (with-match st 6 mlen mdist tot w2) (df/DeflateWorkBudget)))
+                             (t (let* (((o1 !strbuf) (push-match! out (inflatest-win st) emitted mdist k))
+                                       (rem1 (fx- mlen k)) (tot1 (fx+ tot k)) (w3 (fx- w2 k)))
+                                  (if (fx= rem1 0)
+                                    (sym-loop st inp p1 end bb4 bc4 room (fx+ emitted k) tot1 w3 max-o lt dt drb o1)
+                                    (PhasePause (with-match st 6 rem1 mdist tot1 w3) bb4 bc4 p1 (strbuf-to-str o1) nil))))))))))))))))))
+
+  ;; Dispatches one active phase and returns its PhaseRes without mutual recursion.
+  (def- run-phase ((st InflateSt) (inp str) (pos i64) (end i64) (bb i64) (bc i64) (room i64)) -> PhaseRes
     (let ((ph (inflatest-phase st)))
       (cond
         ((fx= ph 5)
          (let ((lt (inflatest-lt st)) (dt (inflatest-dt st)))
-           (sym-loop st inp off pos end bb bc max-chunk emitted (inflatest-total-out st)
-                     (inflatest-work-left st) (inflatest-max-out st) lt dt
-                     (if (fx<= (i32-vec-len dt) 32) 5 9) out)))
+           (sym-loop st inp pos end bb bc room 0 (inflatest-total-out st) (inflatest-work-left st)
+                     (inflatest-max-out st) lt dt (if (fx<= (i32-vec-len dt) 32) 5 9) (strbuf-new (imin room 4096)))))
         ((fx= ph 2)
-         (do-stored-loop st inp off pos end bb bc max-chunk emitted (inflatest-stored-rem st)
-                         (inflatest-total-out st) (inflatest-max-out st) (inflatest-work-left st) out))
-        ((fx= ph 6) (do-match-copy st inp off pos end bb bc max-chunk emitted out))
+         (do-stored-loop st inp pos end bb bc room 0 (inflatest-stored-rem st)
+                         (inflatest-total-out st) (inflatest-max-out st) (inflatest-work-left st)
+                         (strbuf-new (imin room 4096))))
+        ((fx= ph 6) (do-match-copy st pos bb bc room (strbuf-new (imin room 4096))))
         ((fx= ph 4)
-         (dyn-lens-loop st inp off pos end bb bc max-chunk emitted (inflatest-cl-tb st)
+         (dyn-lens-loop st inp pos end bb bc (inflatest-cl-tb st)
                         (inflatest-hlit st) (inflatest-hdist st) (fx+ (inflatest-hlit st) (inflatest-hdist st))
-                        (inflatest-sym-idx st) (inflatest-work-left st) (clone-i32 (inflatest-sym-lens st)) out))
+                        (inflatest-sym-idx st) (inflatest-work-left st) (clone-i32 (inflatest-sym-lens st))))
         (t (bind ((p1 i64) (b1 i64) (c1 i64)) (if (and (fx<= bc 48) (fx< pos end)) (refill-bits inp pos end bb bc) (values pos bb bc))
              (cond
-               ((fx= ph 0) (do-block-hdr st inp off p1 end b1 c1 max-chunk emitted out))
-               ((fx= ph 1) (do-stored-hdr st inp off p1 end b1 c1 max-chunk emitted out))
-               ((fx= ph 3) (do-dyn-hdr st inp off p1 end b1 c1 max-chunk emitted out))
-               ((fx= ph 7) (pause-step st b1 c1 p1 off out t))
-               (t (fail-step st (let ((e (inflatest-err st)))
+               ((fx= ph 0) (do-block-hdr st p1 b1 c1))
+               ((fx= ph 1) (do-stored-hdr st p1 b1 c1))
+               ((fx= ph 3) (do-dyn-hdr st inp p1 end b1 c1))
+               ((fx= ph 7) (PhasePause st b1 c1 p1 "" t))
+               (t (PhaseFail st (let ((e (inflatest-err st)))
                                   (if (null e) (df/DeflateCorrupt "inflate: failed stream") e))))))))))
+
+  ;; Main resumable step driver: strictly self-tail-recursive across arbitrary block counts (O(1) Wasm32 stack).
+  (def- step-loop ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
+                   (max-chunk i64) (emitted i64) (prev (list str))) -> InflateStream
+    (match (run-phase st inp pos end bb bc (fx- max-chunk emitted))
+      ((PhaseNext st1 p1 b1 c1 em1 chunk)
+       (let* ((has-c (fx> (len chunk) 0))
+              (st2 (if has-c (with-win st1 (update-win (inflatest-win st1) chunk)) st1))
+              (prev2 (if has-c (cons chunk prev) prev)))
+         (step-loop st2 inp off p1 end b1 c1 max-chunk (fx+ emitted em1) prev2)))
+      ((PhasePause st1 b1 c1 p1 chunk done)
+       (pause-step-str st1 b1 c1 p1 off prev chunk done))
+      ((PhaseFail st1 err)
+       (fail-step st1 err))))
 
   ;; Advance the resumable inflater over input[off..), producing at most max-chunk (1..65536) bytes.
   (def inflate-stream-step! ((s InflateStream) (input str) (off i64) (max-chunk i64)) -> InflateStream
@@ -677,35 +723,7 @@
                                                   (if (null e) (df/DeflateCorrupt "inflate: failed stream") e)))))
         ((or (fx< off 0) (fx> off n) (fx< max-chunk 1) (fx> max-chunk 65536))
          (fail-step st (df/DeflateCorrupt "inflate: invalid step arguments")))
-        (t (step-loop st input off off n (inflatest-bb st) (inflatest-bc st) max-chunk 0 (strbuf-new (imin max-chunk 4096)))))))
-
-  ;; Phase 5 hot loop: decodes literals and matches in registers with zero per-symbol InflateSt or cons allocations.
-  (def- sym-loop ((st InflateSt) (inp str) (off i64) (pos i64) (end i64) (bb i64) (bc i64)
-                  (max-chunk i64) (emitted i64) (tot i64) (work i64) (max-o i64)
-                  (lt i32-vec) (dt i32-vec) (drb i64) (out !strbuf)) -> InflateStream
-    (if (fx>= emitted max-chunk)
-      (pause-sym st tot work bb bc pos off out)
-      (bind ((p1 i64) (b1 i64) (c1 i64)) (if (and (fx<= bc 48) (fx< pos end)) (refill-bits inp pos end bb bc) (values pos bb bc))
-        (let ((pk (peek-huff lt 9 b1 c1)))
-          (cond
-            ((fx= pk -1) (pause-sym st tot work b1 c1 p1 off out))
-            ((fx= pk -2) (fail-sym st tot work (df/DeflateCorrupt "deflate: invalid literal/length code")))
-            (t
-             (let ((sym (fxshr pk 5)) (bits (fxand pk 31)))
-               (cond
-                 ((fx< sym 256)
-                  (cond
-                    ((fx>= tot max-o) (fail-sym st tot work (df/DeflateOutputLimit)))
-                    ((fx< work 2) (fail-sym st tot work (df/DeflateWorkBudget)))
-                    (t (sym-loop st inp off p1 end (fxshr b1 bits) (fx- c1 bits) max-chunk
-                                 (fx+ emitted 1) (fx+ tot 1) (fx- work 2) max-o lt dt drb
-                                 (strbuf-push-byte! out sym)))))
-                 ((fx= sym 256)
-                  (if (fx< work 1) (fail-sym st tot work (df/DeflateWorkBudget))
-                    (finish-block (with-match st 5 0 0 tot (fx- work 1))
-                                  inp off p1 end (fxshr b1 bits) (fx- c1 bits) max-chunk emitted out)))
-                 ((fx> sym 285) (fail-sym st tot work (df/DeflateCorrupt "deflate: invalid length symbol")))
-                 (t (sym-match st inp off p1 end b1 c1 max-chunk emitted tot work max-o lt dt drb sym bits out))))))))))
+        (t (step-loop st input off off n (inflatest-bb st) (inflatest-bc st) max-chunk 0 nil)))))
 
   ;; Buddy-merge tiny newest chunks up to 4 KiB (2:1 geometric ratio keeps bounded O(log W) chunks on any sequence).
   (def- merge-win ((ws (list str))) -> (list str)
