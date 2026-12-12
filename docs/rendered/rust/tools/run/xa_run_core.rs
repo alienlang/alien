@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 49 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7, io=6
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -1538,7 +1538,31 @@ pub fn xar_join_abs_all(dir: String, names: XarStrList, acc: XarStrList) -> XarS
     }
 }
 
-/// Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
+/// Return true when `p` is an absolute path without `/.`, `/..`, or `//` components (already canonical if symlink-free).
+// local
+fn xar_abs_clean_p(p: String) -> bool {
+    if al_truthy(&(xar_abs_path_p(p))) {
+        (
+            (string_find(p, "//", 0) < 0) &&
+            (
+                (string_find(p, "/./", 0) < 0) &&
+                (
+                    (string_find(p, "/../", 0) < 0) &&
+                    (
+                        (!((p.len() >= 2) &&
+                            ((&p[al_wrap((p.len() - 2))..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "/."))) &&
+                        (!((p.len() >= 3) &&
+                            ((&p[al_wrap((p.len() - 3))..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "/..")))
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
+/// Return the first regular, executable path from a candidate list, skipping `xar-realpath` when already canonical under `self-dir`.
 // !caps: (!fs-ro !exec !try)
 pub fn xar_probe_exec(paths: XarStrList, mnts: Val) -> Val {
     if paths.is_none() {
@@ -1546,11 +1570,15 @@ pub fn xar_probe_exec(paths: XarStrList, mnts: Val) -> Val {
     } else {
         let p = head(paths);
         if ((!p.is_none()) && (p.len() > 0) && al_truthy(&(xar_exec_ok_p(p, mnts)))) {
-            let rp = xar_realpath(p);
-            if (!rp.is_none()) {
-                rp
-            } else {
+            if (al_truthy(&(xar_abs_clean_p(p))) && al_truthy(&(xar_reg_stat_p(xar_try_lstat(p))))) {
                 p
+            } else {
+                let rp = xar_realpath(p);
+                if (!rp.is_none()) {
+                    rp
+                } else {
+                    p
+                }
             }
         } else {
             xar_probe_exec(tail(paths), mnts)
@@ -2054,11 +2082,14 @@ pub fn xar_probe_mod_segs_loop(cur: String, segs: XarStrList) -> XarTagResult {
     }
 }
 
-/// Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
+/// Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
+// local
 // !caps: (!fs-ro !try)
-pub fn xar_probe_one_mod_root(root: Val, segs: XarStrList) -> XarTagResult {
+fn xar_prep_mod_root(root: Val) -> XarTagResult {
     if (root.is_none() || (root.len() == 0)) {
         cons(sym("missing"), None)
+    } else if al_truthy(&(xar_has_bad_ctrl_p(root))) {
+        cons(sym("sec"), concat("Security error: invalid search root: ", root))
     } else {
         let clean = xar_strip_trailing_slashes(root, root.len());
         let shit = xar_mod_path_symlink_hit(clean);
@@ -2069,52 +2100,77 @@ pub fn xar_probe_one_mod_root(root: Val, segs: XarStrList) -> XarTagResult {
             if (!al_truthy(&(xar_dir_stat_p(st)))) {
                 cons(sym("missing"), None)
             } else {
-                xar_probe_mod_segs_loop(clean, segs)
+                cons(sym("ok"), clean)
             }
         }
     }
 }
 
+/// Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
+// local
+// !caps: (!fs-ro !try)
+fn xar_probe_prepped_root(prep: XarTagResult, segs: XarStrList) -> XarTagResult {
+    if al_eq(head(prep), sym("ok")) {
+        xar_probe_mod_segs_loop(tail(prep), segs)
+    } else {
+        prep
+    }
+}
+
+/// Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
+// local
+// !caps: (!fs-ro !try)
+fn xar_find_mod_file_prepped(mod_name: String, entry_r: XarTagResult, lib_r: XarTagResult, entry_dir: String, lib_dir: Val) -> XarTagResult {
+    if (!al_truthy(&(xar_valid_mod_name_p(mod_name)))) {
+        cons(sym("err"), concat("Security error: invalid module name: ", mod_name))
+    } else {
+        let segs = xar_split_mod_segs(mod_name);
+        let r1 = xar_probe_prepped_root(entry_r, segs);
+        if al_eq(head(r1), sym("ok")) {
+            r1
+        } else if al_eq(head(r1), sym("sec")) {
+            cons(sym("err"), tail(r1))
+        } else if (!lib_dir.is_none()) {
+            let r2 = xar_probe_prepped_root(lib_r, segs);
+            if al_eq(head(r2), sym("ok")) {
+                r2
+            } else if al_eq(head(r2), sym("sec")) {
+                cons(sym("err"), tail(r2))
+            } else {
+                cons(
+                    sym("err"),
+                    concat("Module error: module '", mod_name, "' not found in ", entry_dir, " or ", lib_dir)
+                )
+            }
+        } else {
+            cons(sym("err"), concat("Module error: module '", mod_name, "' not found in ", entry_dir))
+        }
+    }
+}
+
+/// Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
+// !caps: (!fs-ro !try)
+pub fn xar_probe_one_mod_root(root: Val, segs: XarStrList) -> XarTagResult {
+    xar_probe_prepped_root(xar_prep_mod_root(root), segs)
+}
+
 /// Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
 // !caps: (!fs-ro !try)
 pub fn xar_probe_mod_roots(entry_dir: String, lib_dir: Val, segs: XarStrList) -> XarTagResult {
-    if al_truthy(&(xar_has_bad_ctrl_p(entry_dir))) {
-        cons(sym("sec"), concat("Security error: invalid search root: ", entry_dir))
-    } else if ((!lib_dir.is_none()) && al_truthy(&(xar_has_bad_ctrl_p(lib_dir)))) {
-        cons(sym("sec"), concat("Security error: invalid search root: ", lib_dir))
+    let r1 = xar_probe_one_mod_root(entry_dir, segs);
+    if (!(al_eq(head(r1), sym("missing")))) {
+        r1
+    } else if (!lib_dir.is_none()) {
+        xar_probe_one_mod_root(lib_dir, segs)
     } else {
-        let r1 = xar_probe_one_mod_root(entry_dir, segs);
-        if (!(al_eq(head(r1), sym("missing")))) {
-            r1
-        } else if (!lib_dir.is_none()) {
-            xar_probe_one_mod_root(lib_dir, segs)
-        } else {
-            cons(sym("missing"), None)
-        }
+        cons(sym("missing"), None)
     }
 }
 
 /// Locate an imported module file by probing the script's directory first and --lib-dir second.
 // !caps: (!fs-ro !try)
 pub fn xar_find_mod_file(mod_name: String, entry_dir: String, lib_dir: Val) -> XarTagResult {
-    if (!al_truthy(&(xar_valid_mod_name_p(mod_name)))) {
-        cons(sym("err"), concat("Security error: invalid module name: ", mod_name))
-    } else {
-        let segs = xar_split_mod_segs(mod_name);
-        let r = xar_probe_mod_roots(entry_dir, lib_dir, segs);
-        if al_eq(head(r), sym("ok")) {
-            r
-        } else if al_eq(head(r), sym("sec")) {
-            cons(sym("err"), tail(r))
-        } else if (!lib_dir.is_none()) {
-            cons(
-                sym("err"),
-                concat("Module error: module '", mod_name, "' not found in ", entry_dir, " or ", lib_dir)
-            )
-        } else {
-            cons(sym("err"), concat("Module error: module '", mod_name, "' not found in ", entry_dir))
-        }
-    }
+    xar_find_mod_file_prepped(mod_name, xar_prep_mod_root(entry_dir), xar_prep_mod_root(lib_dir), entry_dir, lib_dir)
 }
 
 /// Format a non-symbol (import ...) argument for error diagnostics.
@@ -2660,9 +2716,10 @@ pub fn xar_scan_file_imports(path: String, txt: String) -> XarResult {
     }
 }
 
-/// Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
+/// Iteratively resolve transitive external (import ...) dependencies using pre-validated search roots.
+// local
 // !caps: (!fs-ro !try)
-pub fn xar_resolve_dfs_loop(stack: Vec<Val>, visiting: XarStrSet, active: XarStrList, visited: XarStrSet, cnt: i64, ordered_rev: Vec<XarVecRes>, entry_dir: String, lib_dir: Val) -> XarResult {
+fn xar_resolve_dfs_prepped(stack: Vec<Val>, visiting: XarStrSet, active: XarStrList, visited: XarStrSet, cnt: i64, ordered_rev: Vec<XarVecRes>, entry_dir: String, lib_dir: Val, entry_r: XarTagResult, lib_r: XarTagResult) -> XarResult {
     if stack.is_none() {
         cons(true, reverse(ordered_rev))
     } else {
@@ -2673,11 +2730,11 @@ pub fn xar_resolve_dfs_loop(stack: Vec<Val>, visiting: XarStrSet, active: XarStr
         if al_eq(tag, sym("finish")) {
             let mpath = nth(2, fr);
             let mtxt = nth(3, fr);
-            xar_resolve_dfs_loop(rem, map_del(visiting, mname), tail(active), map_put(visited, mname, true), cnt, cons(vec![mname, mpath, mtxt], ordered_rev), entry_dir, lib_dir)
+            xar_resolve_dfs_prepped(rem, map_del(visiting, mname), tail(active), map_put(visited, mname, true), cnt, cons(vec![mname, mpath, mtxt], ordered_rev), entry_dir, lib_dir, entry_r, lib_r)
         } else {
             let depth = nth(2, fr);
             if visited.contains_key(mname) {
-                xar_resolve_dfs_loop(rem, visiting, active, visited, cnt, ordered_rev, entry_dir, lib_dir)
+                xar_resolve_dfs_prepped(rem, visiting, active, visited, cnt, ordered_rev, entry_dir, lib_dir, entry_r, lib_r)
             } else if visiting.contains_key(mname) {
                 cons(
                     None,
@@ -2688,7 +2745,7 @@ pub fn xar_resolve_dfs_loop(stack: Vec<Val>, visiting: XarStrSet, active: XarStr
             } else if (cnt >= 256) {
                 cons(None, "Module error: resolved module count exceeds limit (256)")
             } else {
-                xar_let_err_with(e(cons(None, e)), (mpath(xar_find_mod_file(mname, entry_dir, lib_dir)))(), xar_let_ok(mtxt(xar_try_read_file(mpath))(info(xar_scan_file_imports(mpath, mtxt))), {
+                xar_let_err_with(e(cons(None, e)), (mpath(xar_find_mod_file_prepped(mname, entry_r, lib_r, entry_dir, lib_dir)))(), xar_let_ok(mtxt(xar_try_read_file(mpath))(info(xar_scan_file_imports(mpath, mtxt))), {
                     let inlines = al_vec_get_or(info, 0, HashMap::new());
                     let imps = al_vec_get_or(info, 1, None);
                     if (!inlines.contains_key(mname)) {
@@ -2699,12 +2756,18 @@ pub fn xar_resolve_dfs_loop(stack: Vec<Val>, visiting: XarStrSet, active: XarStr
                         let ext_imps = xar_filter_ext_imports_loop(imps, inlines, None);
                         let st1 = cons(vec![sym("finish"), mname, mpath, mtxt], rem);
                         let st2 = xar_push_visit_frames(reverse(ext_imps), al_wrap((depth + 1)), st1);
-                        xar_resolve_dfs_loop(st2, map_put(visiting, mname, true), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir)
+                        xar_resolve_dfs_prepped(st2, map_put(visiting, mname, true), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir, entry_r, lib_r)
                     }
                 }))
             }
         }
     }
+}
+
+/// Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
+// !caps: (!fs-ro !try)
+pub fn xar_resolve_dfs_loop(stack: Vec<Val>, visiting: XarStrSet, active: XarStrList, visited: XarStrSet, cnt: i64, ordered_rev: Vec<XarVecRes>, entry_dir: String, lib_dir: Val) -> XarResult {
+    xar_resolve_dfs_prepped(stack, visiting, active, visited, cnt, ordered_rev, entry_dir, lib_dir, xar_prep_mod_root(entry_dir), xar_prep_mod_root(lib_dir))
 }
 
 /// Read the script source and resolve all transitive imported modules into (t . #(src mods)).
@@ -2989,9 +3052,15 @@ fn xar_build_key_body_blob(src: String, mods: Vec<XarVecRes>) -> String {
     bytes_concat(reverse(xar_key_push_mods_rev(mods, acc0)))
 }
 
-/// Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob.
+/// Pre-hash the shared `"script:<len>:<src>\n" + mods` payload once into a 64-hex SHA-256 digest so hint and real keys never hash sources twice.
 // local
-fn xar_compute_hint_key_blob(opts: XarOpts, rp1: String, st1: Val, rp2: String, st2: Val, body_blob: String) -> String {
+fn xar_build_key_body_sha(src: String, mods: Vec<XarVecRes>) -> String {
+    xar_sha256_hex(xar_build_key_body_blob(src, mods))
+}
+
+/// Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`.
+// local
+fn xar_compute_hint_key_sha(opts: XarOpts, rp1: String, st1: Val, rp2: String, st2: Val, body_sha: String) -> String {
     let fast_fp = concat(rp1, ":", (nth(0, st1)).to_string(), ":", (nth(1, st1)).to_string(), ":", (nth(2, st1)).to_string(), "\n", rp2, ":", (nth(0, st2)).to_string(), ":", (nth(1, st2)).to_string(), ":", (nth(2, st2)).to_string());
     let tier = (if al_truthy(&(al_map_get_or(opts, "o2", None))) { "O2" } else { "O1" });
     let tc = (if al_truthy(&(al_map_get_or(opts, "no-typecheck", None))) { "no-tc" } else { (if al_truthy(&(al_map_get_or(opts, "strict-types", None))) { "strict" } else { "tc" }) });
@@ -3001,7 +3070,7 @@ fn xar_compute_hint_key_blob(opts: XarOpts, rp1: String, st1: Val, rp2: String, 
     let fast_k = (if al_truthy(&(al_map_get_or(opts, "fast", None))) { "1" } else { "0" });
     let shake_k = (if al_truthy(&(al_map_get_or(opts, "shake", None))) { "1" } else { "0" });
     let parts = vec![
-        "alien-run-hint-v1\n",
+        "alien-run-hint-v2\n",
         "tier:",
         tier.len().to_string(),
         ":",
@@ -3037,20 +3106,21 @@ fn xar_compute_hint_key_blob(opts: XarOpts, rp1: String, st1: Val, rp2: String, 
         ":",
         fast_fp,
         "\n",
-        body_blob
+        "body:",
+        body_sha,
+        "\n"
     ];
     xar_sha256_hex(bytes_concat(parts))
 }
 
 /// Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
 pub fn xar_compute_hint_key(opts: XarOpts, rp1: String, st1: Val, rp2: String, st2: Val, src: String, mods: Vec<XarVecRes>) -> String {
-    xar_compute_hint_key_blob(opts, rp1, st1, rp2, st2, xar_build_key_body_blob(src, mods))
+    xar_compute_hint_key_sha(opts, rp1, st1, rp2, st2, xar_build_key_body_sha(src, mods))
 }
 
-/// Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
-/// entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
+/// Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits).
 // local
-fn xar_compute_cache_key_blob(opts: XarOpts, tool_fp: String, body_blob: String) -> String {
+fn xar_compute_cache_key_sha(opts: XarOpts, tool_fp: String, body_sha: String) -> String {
     let tier = (if al_truthy(&(al_map_get_or(opts, "o2", None))) { "O2" } else { "O1" });
     let tc = (if al_truthy(&(al_map_get_or(opts, "no-typecheck", None))) { "no-tc" } else { (if al_truthy(&(al_map_get_or(opts, "strict-types", None))) { "strict" } else { "tc" }) });
     let caps = al_map_get_or(opts, "caps", None);
@@ -3059,7 +3129,7 @@ fn xar_compute_cache_key_blob(opts: XarOpts, tool_fp: String, body_blob: String)
     let fast_k = (if al_truthy(&(al_map_get_or(opts, "fast", None))) { "1" } else { "0" });
     let shake_k = (if al_truthy(&(al_map_get_or(opts, "shake", None))) { "1" } else { "0" });
     let parts = vec![
-        "alien-run-v3\n",
+        "alien-run-v4\n",
         "tier:",
         tier.len().to_string(),
         ":",
@@ -3095,13 +3165,15 @@ fn xar_compute_cache_key_blob(opts: XarOpts, tool_fp: String, body_blob: String)
         ":",
         tool_fp,
         "\n",
-        body_blob
+        "body:",
+        body_sha,
+        "\n"
     ];
     xar_sha256_hex(bytes_concat(parts))
 }
 
-/// Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+/// Compute the alien-run-v4 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 pub fn xar_compute_cache_key(opts: XarOpts, tool_fp: String, src: String, mods: Vec<XarVecRes>) -> String {
-    xar_compute_cache_key_blob(opts, tool_fp, xar_build_key_body_blob(src, mods))
+    xar_compute_cache_key_sha(opts, tool_fp, xar_build_key_body_sha(src, mods))
 }
 

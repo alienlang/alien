@@ -2237,8 +2237,9 @@ private func xaAcrRtAbiParkTimers() -> Any? {
                                             ["==", ["call", "rt_acr_timer_insert_locked", "w", "act", "dl"], 0],
                                             [
                                                 "progn",
-                                                ["store", "i64", ["i64->ptr", "act"], 16, 0],
-                                                ["store", "i64", ["i64->ptr", "act"], 128, 0],
+                                                ["store-rel", "i64", ["i64->ptr", "act"], 16, 0],
+                                                ["fence"],
+                                                ["store-rel", "i64", ["i64->ptr", "act"], 128, 0],
                                                 ["call-void", "rt_acr_runq_push_locked", "w", "act"],
                                                 ["set!", "requeued", 1]
                                             ]
@@ -2484,46 +2485,14 @@ private func xaAcrRtAbiMailboxEmpty() -> Any? {
 /// Build the lock-free private mailbox batch pop (4 KiB immediate page or odd-tagged glane chain).
 private func xaAcrRtAbiMailboxPopBatch() -> Any? {
     return [
-        "let",
-        [["sp", "i64", ["load", "i64", ["i64->ptr", "act"], 232]]],
+        "progn",
+        xaAcrLinksRecvPbatchForm(true),
         [
-            "if",
-            ["!=", "sp", 0],
+            "let",
+            [["sp", "i64", ["load", "i64", ["i64->ptr", "act"], 232]]],
             [
                 "if",
-                ["!=", ["and", "sp", 1], 0],
-                [
-                    "let*",
-                    [
-                        ["c", "i64", ["-", "sp", 1]],
-                        ["word", "i64", ["load", "i64", ["i64->ptr", "c"], 8]],
-                        ["nx", "i64", ["load", "i64", ["i64->ptr", "c"], 0]]
-                    ],
-                    [
-                        "if",
-                        ["!=", "nx", 0],
-                        [
-                            "progn",
-                            ["store", "i64", ["i64->ptr", "act"], 232, ["or", "nx", 1]],
-                            [
-                                "store-rel",
-                                "i64",
-                                ["i64->ptr", "act"],
-                                224,
-                                ["-", ["load", "i64", ["i64->ptr", "act"], 224], 1]
-                            ]
-                        ],
-                        [
-                            "progn",
-                            ["store-rel", "i64", ["i64->ptr", "act"], 224, 0],
-                            ["store", "i64", ["i64->ptr", "act"], 232, 0]
-                        ]
-                    ],
-                    ["call-void", "rt_acr_mlane_ret_one", "c"],
-                    ["if", ["==", ["and", "word", 7], 0], ["ret", ["i64->val", "word"], 1]],
-                    ["if", ["==", ["and", "word", 7], 2], ["ret", ["call", "rt_acr_decode_local_down", "word"], 1]],
-                    ["ret", ["if", ["==", "word", 6], ["true"], ["i64->val", "word"]], 1]
-                ],
+                ["and", ["!=", "sp", 0], ["==", ["and", "sp", 1], 0]],
                 [
                     "let*",
                     [
@@ -3044,60 +3013,7 @@ private func xaAcrRtAbiSpawnPublish() -> Any? {
                 ]
             ],
             ["call-void", "rt_acr_tbl_insert", "act"],
-            ["if", ["!=", ["xchg", "i64", ["i64->ptr", "w"], 0, 1], 0], ["call-void", "rt_spin_lock", "w"]],
-            ["store", "i64", ["i64->ptr", "w"], 56, ["+", ["load", "i64", ["i64->ptr", "w"], 56], 1]],
-            ["call-void", "rt_acr_runq_push_locked", "w", "act"],
-            [
-                "let",
-                [
-                    [
-                        "sim_main",
-                        "b1",
-                        [
-                            "and",
-                            ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_sim_seed"]], 0], 0],
-                            ["==", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0], 0],
-                            ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_sim_started"]], 0], 0]
-                        ]
-                    ],
-                    ["ql", "i64", ["load", "i64", ["i64->ptr", "w"], 152]]
-                ],
-                [
-                    "let",
-                    [
-                        [
-                            "wake",
-                            "i64",
-                            [
-                                "if",
-                                ["or", "sim_main", ["==", "w", "cur_w"], ["==", ["load-acq", "i64", ["i64->ptr", "w"], 176], 0]],
-                                0,
-                                ["call", "rt_acr_claim_worker_wake_ex", "w"]
-                            ]
-                        ]
-                    ],
-                    ["store-rel", "i64", ["i64->ptr", "w"], 0, 0],
-                    ["if", ["!=", "wake", 0], ["call-void", "rt_acr_signal_worker", "w", "wake"]],
-                    [
-                        "if",
-                        [
-                            "and",
-                            ["or", [">", "ql", 1], ["==", "wake", 0]],
-                            [
-                                "or",
-                                ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
-                                [
-                                    "if",
-                                    [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0], 256],
-                                    ["or", ["<=", "ql", 2], ["==", ["and", "ql", 255], 0]],
-                                    ["or", ["<=", "ql", 4], ["==", ["and", "ql", 15], 0]]
-                                ]
-                            ]
-                        ],
-                        ["call-void", "rt_acr_wake_sleeping_peer", "w"]
-                    ]
-                ]
-            ],
+            ["call-void", "rt_acr_spawn_enqueue", "w", "cur_w", "act"],
             ["ret", "pid_val"]
         ]
     ]
@@ -3672,13 +3588,23 @@ private func xaAcrRtAbiSpawn() -> Any? {
                                         ["widx", "i64", ["if", ["!=", "cur_w", 0], ["load", "i64", ["i64->ptr", "cur_w"], 72], 0]]
                                     ],
                                     [
-                                        "if",
+                                        "let",
+                                        [["cdep_s", "i64", 0]],
                                         [
-                                            "and",
-                                            [">", "nw", 1],
-                                            ["or", ["==", "cur_w", 0], [">=", ["load-acq", "i64", ["i64->ptr", "cur_w"], 152], 64]]
+                                            "if",
+                                            ["!=", "cur_w", 0],
+                                            [
+                                                "let",
+                                                [["cl_ds0", "i64", 0]],
+                                                xaAcrClOwnerDepthForm("cur_w", "cl_ds0"),
+                                                ["set!", "cdep_s", ["+", ["load-acq", "i64", ["i64->ptr", "cur_w"], 152], "cl_ds0"]]
+                                            ]
                                         ],
-                                        ["set!", "widx", ["call", "rt_acr_spawn_pick_w", "cur_w", "nw", "warr", "widx"]]
+                                        [
+                                            "if",
+                                            ["and", [">", "nw", 1], ["or", ["==", "cur_w", 0], [">=", "cdep_s", 64]]],
+                                            ["set!", "widx", ["call", "rt_acr_spawn_pick_w", "cur_w", "nw", "warr", "widx"]]
+                                        ]
                                     ],
                                     [
                                         "let*",
@@ -4825,6 +4751,19 @@ private func xaAcrRtAbiRecv() -> Any? {
         ],
         [
             "routine",
+            "rt_acr_recv_pbatch",
+            nil,
+            "->",
+            ["val"],
+            [
+                "let",
+                [["act", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0]]],
+                xaAcrLinksRecvPbatchForm(nil),
+                ["tailcall", "rt_acr_recv_slow"]
+            ]
+        ],
+        [
+            "routine",
             "rt_acr_recv",
             nil,
             "->",
@@ -4899,16 +4838,13 @@ private func xaAcrRtAbiRecv() -> Any? {
                                     ]
                                 ]
                             ],
+                            ["if", ["!=", ["load", "i64", ["i64->ptr", "act"], 232], 0], ["tailcall", "rt_acr_recv_pbatch"]],
                             [
                                 "if",
                                 [
-                                    "and",
-                                    ["==", ["load", "i64", ["i64->ptr", "act"], 232], 0],
-                                    [
-                                        "<=",
-                                        ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_attached"]], 0],
-                                        ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0]
-                                    ]
+                                    "<=",
+                                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_attached"]], 0],
+                                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0]
                                 ],
                                 [
                                     "let",
@@ -5797,6 +5733,7 @@ func xaAcrRtExpectedSigs() -> Any? {
                 ["rt_acr_recv_i64_vec", ["val"], ["val"]],
                 ["rt_acr_recv_f64_vec", ["val"], ["val"]],
                 ["rt_acr_recv_slow", nil, ["val"]],
+                ["rt_acr_recv_pbatch", nil, ["val"]],
                 ["rt_acr_recv", nil, ["val"]],
                 ["rt_acr_recv_timeout", ["val"], ["val"]],
                 ["rt_acr_ok_cons", ["val"], ["val"]],

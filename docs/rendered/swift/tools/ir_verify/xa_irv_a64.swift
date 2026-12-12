@@ -725,8 +725,7 @@ private func xavA64AdrPolicyErr(_ lbl: Any?, _ fnEntries: XaiStrSet, _ localLbls
     } else if (xavAmirRtReservedLblP(lbl) != nil || xavAmirRtTrampCodeLblP(lbl) != nil) {
         return fnName + "@" + String(idx) + ": forbidden adr-lbl of runtime or trampoline label: " + lbl
     } else if (xavStrStartsWithP(lbl, "rt_") != nil &&
-        !(xavStrStartsWithP(lbl, "rt_clo_") != nil) &&
-        !(xavStrStartsWithP(lbl, "rt_acr_clo_") != nil) &&
+        !xavA64CloLblP(lbl) &&
         (!(xavAmirRtCallableP(lbl) != nil) || xavAmirVecScratchSize(lbl) > 0)) {
         return fnName + "@" + String(idx) + ": forbidden adr-lbl of runtime data or internal label: " + lbl
     } else if (strictP && !(xavAmirCloStrictUnprivP(lbl) != nil)) {
@@ -2310,11 +2309,14 @@ private func xavA64StepHpPre(_ ins: [Any], _ hpPre: XaiIntIntMap, _ consts: XaiI
     }
 }
 
-/// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
-/// object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
+/// True when `lbl` names a static closure object (`rt_clo_*` excluding code routines `rt_clo_name` and
+/// `rt_clo_name_in_table`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an object prefix, xav-sclo-lbl-p),
+/// whose tagged address `+ 4` is a real closure value.
 private func xavA64CloLblP(_ lbl: Any?) -> Bool {
     return (stringp(lbl) &&
-        (xavStrStartsWithP(lbl, "rt_clo_") != nil ||
+        ((xavStrStartsWithP(lbl, "rt_clo_") != nil &&
+                !(lbl == "rt_clo_name") &&
+                !(lbl == "rt_clo_name_in_table")) ||
             xavStrStartsWithP(lbl, "rt_acr_clo_") != nil ||
             xavScloLblP(lbl) != nil))
 }

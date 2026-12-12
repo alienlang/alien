@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 168 fns, 0 structs | 49 effectful]
+// [Alien pure view (js) | 174 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1627,7 +1627,30 @@ function xarJoinAbsAll(dir, names, acc) {
   }
 }
 
-/** Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath. */
+/** Return true when `p` is an absolute path without `/.`, `/..`, or `//` components (already canonical if symlink-free). */
+// local
+/** @param {string} p @returns {boolean} */
+function xarAbsCleanP(p) {
+  return (
+    al_truthy(xarAbsPathP(p))
+      ? (
+        al_bool((stringFind(p, "//", 0n) < 0n)) &&
+        (
+          al_bool((stringFind(p, "/./", 0n) < 0n)) &&
+          (
+            al_bool((stringFind(p, "/../", 0n) < 0n)) &&
+            (
+              al_bool((!((al_len(p) >= 2n) && al_equal(al_sub(p, al_wrap((al_len(p) - 2n)), al_len(p)), "/.")))) &&
+              al_bool((!((al_len(p) >= 3n) && al_equal(al_sub(p, al_wrap((al_len(p) - 3n)), al_len(p)), "/.."))))
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/** Return the first regular, executable path from a candidate list, skipping `xar-realpath` when already canonical under `self-dir`. */
 /** @param {XarStrList} paths @param {unknown} mnts @caps (!fs-ro !exec !try) @returns {unknown} */
 function xarProbeExec(paths, mnts) {
   if ((paths === null)) {
@@ -1635,11 +1658,15 @@ function xarProbeExec(paths, mnts) {
   } else {
     const p = head(paths);
     if (((!(p === null)) && (al_len(p) > 0n) && al_truthy(xarExecOkP(p, mnts)))) {
-      const rp = xarRealpath(p);
-      if ((!(rp === null))) {
-        return rp;
-      } else {
+      if ((al_truthy(xarAbsCleanP(p)) && al_truthy(xarRegStatP(xarTryLstat(p))))) {
         return p;
+      } else {
+        const rp = xarRealpath(p);
+        if ((!(rp === null))) {
+          return rp;
+        } else {
+          return p;
+        }
       }
     } else {
       return xarProbeExec(tail(paths), mnts);
@@ -2171,11 +2198,14 @@ function xarProbeModSegsLoop(cur, segs) {
   }
 }
 
-/** Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks. */
-/** @param {unknown} root @param {XarStrList} segs @caps (!fs-ro !try) @returns {XarTagResult} */
-function xarProbeOneModRoot(root, segs) {
+/** Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups. */
+// local
+/** @param {unknown} root @caps (!fs-ro !try) @returns {XarTagResult} */
+function xarPrepModRoot(root) {
   if (((root === null) || (al_len(root) === 0n))) {
     return cons(sym("missing"), null);
+  } else if (al_truthy(xarHasBadCtrlP(root))) {
+    return cons(sym("sec"), ("Security error: invalid search root: " + root));
   } else {
     const clean = xarStripTrailingSlashes(root, al_len(root));
     const shit = xarModPathSymlinkHit(clean);
@@ -2186,52 +2216,77 @@ function xarProbeOneModRoot(root, segs) {
       if ((!al_truthy(xarDirStatP(st)))) {
         return cons(sym("missing"), null);
       } else {
-        return xarProbeModSegsLoop(clean, segs);
+        return cons(sym("ok"), clean);
       }
     }
   }
 }
 
+/** Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks. */
+// local
+/** @param {XarTagResult} prep @param {XarStrList} segs @caps (!fs-ro !try) @returns {XarTagResult} */
+function xarProbePreppedRoot(prep, segs) {
+  if (al_eq(head(prep), sym("ok"))) {
+    return xarProbeModSegsLoop(tail(prep), segs);
+  } else {
+    return prep;
+  }
+}
+
+/** Locate an imported module file using pre-validated entry-dir and lib-dir descriptors. */
+// local
+/** @param {string} modName @param {XarTagResult} entryR @param {XarTagResult} libR @param {string} entryDir @param {unknown} libDir @caps (!fs-ro !try) @returns {XarTagResult} */
+function xarFindModFilePrepped(modName, entryR, libR, entryDir, libDir) {
+  if ((!al_truthy(xarValidModNameP(modName)))) {
+    return cons(sym("err"), ("Security error: invalid module name: " + modName));
+  } else {
+    const segs = xarSplitModSegs(modName);
+    const r1 = xarProbePreppedRoot(entryR, segs);
+    if (al_eq(head(r1), sym("ok"))) {
+      return r1;
+    } else if (al_eq(head(r1), sym("sec"))) {
+      return cons(sym("err"), tail(r1));
+    } else if ((!(libDir === null))) {
+      const r2 = xarProbePreppedRoot(libR, segs);
+      if (al_eq(head(r2), sym("ok"))) {
+        return r2;
+      } else if (al_eq(head(r2), sym("sec"))) {
+        return cons(sym("err"), tail(r2));
+      } else {
+        return cons(
+          sym("err"),
+          ("Module error: module '" + modName + "' not found in " + entryDir + " or " + libDir)
+        );
+      }
+    } else {
+      return cons(sym("err"), ("Module error: module '" + modName + "' not found in " + entryDir));
+    }
+  }
+}
+
+/** Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks. */
+/** @param {unknown} root @param {XarStrList} segs @caps (!fs-ro !try) @returns {XarTagResult} */
+function xarProbeOneModRoot(root, segs) {
+  return xarProbePreppedRoot(xarPrepModRoot(root), segs);
+}
+
 /** Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks. */
 /** @param {string} entryDir @param {unknown} libDir @param {XarStrList} segs @caps (!fs-ro !try) @returns {XarTagResult} */
 function xarProbeModRoots(entryDir, libDir, segs) {
-  if (al_truthy(xarHasBadCtrlP(entryDir))) {
-    return cons(sym("sec"), ("Security error: invalid search root: " + entryDir));
-  } else if (((!(libDir === null)) && al_truthy(xarHasBadCtrlP(libDir)))) {
-    return cons(sym("sec"), ("Security error: invalid search root: " + libDir));
+  const r1 = xarProbeOneModRoot(entryDir, segs);
+  if ((!(al_eq(head(r1), sym("missing"))))) {
+    return r1;
+  } else if ((!(libDir === null))) {
+    return xarProbeOneModRoot(libDir, segs);
   } else {
-    const r1 = xarProbeOneModRoot(entryDir, segs);
-    if ((!(al_eq(head(r1), sym("missing"))))) {
-      return r1;
-    } else if ((!(libDir === null))) {
-      return xarProbeOneModRoot(libDir, segs);
-    } else {
-      return cons(sym("missing"), null);
-    }
+    return cons(sym("missing"), null);
   }
 }
 
 /** Locate an imported module file by probing the script's directory first and --lib-dir second. */
 /** @param {string} modName @param {string} entryDir @param {unknown} libDir @caps (!fs-ro !try) @returns {XarTagResult} */
 function xarFindModFile(modName, entryDir, libDir) {
-  if ((!al_truthy(xarValidModNameP(modName)))) {
-    return cons(sym("err"), ("Security error: invalid module name: " + modName));
-  } else {
-    const segs = xarSplitModSegs(modName);
-    const r = xarProbeModRoots(entryDir, libDir, segs);
-    if (al_eq(head(r), sym("ok"))) {
-      return r;
-    } else if (al_eq(head(r), sym("sec"))) {
-      return cons(sym("err"), tail(r));
-    } else if ((!(libDir === null))) {
-      return cons(
-        sym("err"),
-        ("Module error: module '" + modName + "' not found in " + entryDir + " or " + libDir)
-      );
-    } else {
-      return cons(sym("err"), ("Module error: module '" + modName + "' not found in " + entryDir));
-    }
-  }
+  return xarFindModFilePrepped(modName, xarPrepModRoot(entryDir), xarPrepModRoot(libDir), entryDir, libDir);
 }
 
 /** Format a non-symbol (import ...) argument for error diagnostics. */
@@ -2803,9 +2858,10 @@ function xarScanFileImports(path, txt) {
   }
 }
 
-/** Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards. */
-/** @param {readonly unknown[]} stack @param {XarStrSet} visiting @param {XarStrList} active @param {XarStrSet} visited @param {bigint} cnt @param {readonly XarVecRes[]} orderedRev @param {string} entryDir @param {unknown} libDir @caps (!fs-ro !try) @returns {XarResult} */
-function xarResolveDfsLoop(stack, visiting, active, visited, cnt, orderedRev, entryDir, libDir) {
+/** Iteratively resolve transitive external (import ...) dependencies using pre-validated search roots. */
+// local
+/** @param {readonly unknown[]} stack @param {XarStrSet} visiting @param {XarStrList} active @param {XarStrSet} visited @param {bigint} cnt @param {readonly XarVecRes[]} orderedRev @param {string} entryDir @param {unknown} libDir @param {XarTagResult} entryR @param {XarTagResult} libR @caps (!fs-ro !try) @returns {XarResult} */
+function xarResolveDfsPrepped(stack, visiting, active, visited, cnt, orderedRev, entryDir, libDir, entryR, libR) {
   if ((stack === null)) {
     return cons(true, reverse(orderedRev));
   } else {
@@ -2816,11 +2872,11 @@ function xarResolveDfsLoop(stack, visiting, active, visited, cnt, orderedRev, en
     if (al_eq(tag, sym("finish"))) {
       const mpath = nth(2n, fr);
       const mtxt = nth(3n, fr);
-      return xarResolveDfsLoop(rem, mapDel(visiting, mname), tail(active), mapPut(visited, mname, true), cnt, cons([mname, mpath, mtxt], orderedRev), entryDir, libDir);
+      return xarResolveDfsPrepped(rem, mapDel(visiting, mname), tail(active), mapPut(visited, mname, true), cnt, cons([mname, mpath, mtxt], orderedRev), entryDir, libDir, entryR, libR);
     } else {
       const depth = nth(2n, fr);
       if (visited.has(mname)) {
-        return xarResolveDfsLoop(rem, visiting, active, visited, cnt, orderedRev, entryDir, libDir);
+        return xarResolveDfsPrepped(rem, visiting, active, visited, cnt, orderedRev, entryDir, libDir, entryR, libR);
       } else if (visiting.has(mname)) {
         return cons(
           null,
@@ -2831,7 +2887,7 @@ function xarResolveDfsLoop(stack, visiting, active, visited, cnt, orderedRev, en
       } else if ((cnt >= 256n)) {
         return cons(null, "Module error: resolved module count exceeds limit (256)");
       } else {
-        return xarLetErrWith(e(cons(null, e)), (mpath(xarFindModFile(mname, entryDir, libDir)))(), xarLetOk(mtxt(xarTryReadFile(mpath))(info(xarScanFileImports(mpath, mtxt))), (() => {
+        return xarLetErrWith(e(cons(null, e)), (mpath(xarFindModFilePrepped(mname, entryR, libR, entryDir, libDir)))(), xarLetOk(mtxt(xarTryReadFile(mpath))(info(xarScanFileImports(mpath, mtxt))), (() => {
           const inlines = al_vec_get_or(info, 0n, new Map());
           const imps = al_vec_get_or(info, 1n, null);
           if ((!inlines.has(mname))) {
@@ -2842,12 +2898,18 @@ function xarResolveDfsLoop(stack, visiting, active, visited, cnt, orderedRev, en
             const extImps = xarFilterExtImportsLoop(imps, inlines, null);
             const st1 = cons([sym("finish"), mname, mpath, mtxt], rem);
             const st2 = xarPushVisitFrames(reverse(extImps), al_wrap((depth + 1n)), st1);
-            return xarResolveDfsLoop(st2, mapPut(visiting, mname, true), cons(mname, active), visited, al_wrap((cnt + 1n)), orderedRev, entryDir, libDir);
+            return xarResolveDfsPrepped(st2, mapPut(visiting, mname, true), cons(mname, active), visited, al_wrap((cnt + 1n)), orderedRev, entryDir, libDir, entryR, libR);
           }
         })()));
       }
     }
   }
+}
+
+/** Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards. */
+/** @param {readonly unknown[]} stack @param {XarStrSet} visiting @param {XarStrList} active @param {XarStrSet} visited @param {bigint} cnt @param {readonly XarVecRes[]} orderedRev @param {string} entryDir @param {unknown} libDir @caps (!fs-ro !try) @returns {XarResult} */
+function xarResolveDfsLoop(stack, visiting, active, visited, cnt, orderedRev, entryDir, libDir) {
+  return xarResolveDfsPrepped(stack, visiting, active, visited, cnt, orderedRev, entryDir, libDir, xarPrepModRoot(entryDir), xarPrepModRoot(libDir));
 }
 
 /** Read the script source and resolve all transitive imported modules into (t . #(src mods)). */
@@ -3141,10 +3203,17 @@ function xarBuildKeyBodyBlob(src, mods) {
   return bytesConcat(reverse(xarKeyPushModsRev(mods, acc0)));
 }
 
-/** Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob. */
+/** Pre-hash the shared `"script:<len>:<src>\n" + mods` payload once into a 64-hex SHA-256 digest so hint and real keys never hash sources twice. */
 // local
-/** @param {XarOpts} opts @param {string} rp1 @param {unknown} st1 @param {string} rp2 @param {unknown} st2 @param {string} bodyBlob @returns {string} */
-function xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, bodyBlob) {
+/** @param {string} src @param {readonly XarVecRes[]} mods @returns {string} */
+function xarBuildKeyBodySha(src, mods) {
+  return xarSha256Hex(xarBuildKeyBodyBlob(src, mods));
+}
+
+/** Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`. */
+// local
+/** @param {XarOpts} opts @param {string} rp1 @param {unknown} st1 @param {string} rp2 @param {unknown} st2 @param {string} bodySha @returns {string} */
+function xarComputeHintKeySha(opts, rp1, st1, rp2, st2, bodySha) {
   const fastFp = (rp1 + ":" + al_str(nth(0n, st1)) + ":" + al_str(nth(1n, st1)) + ":" + al_str(nth(2n, st1)) + "\n" + rp2 + ":" + al_str(nth(0n, st2)) + ":" + al_str(nth(1n, st2)) + ":" + al_str(nth(2n, st2)));
   const tier = (al_truthy(al_map_get_or(opts, "o2", null)) ? "O2" : "O1");
   const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : (al_truthy(al_map_get_or(opts, "strict-types", null)) ? "strict" : "tc"));
@@ -3154,7 +3223,7 @@ function xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, bodyBlob) {
   const fastK = (al_truthy(al_map_get_or(opts, "fast", null)) ? "1" : "0");
   const shakeK = (al_truthy(al_map_get_or(opts, "shake", null)) ? "1" : "0");
   const parts = [
-    "alien-run-hint-v1\n",
+    "alien-run-hint-v2\n",
     "tier:",
     al_str(al_len(tier)),
     ":",
@@ -3190,7 +3259,9 @@ function xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, bodyBlob) {
     ":",
     fastFp,
     "\n",
-    bodyBlob
+    "body:",
+    bodySha,
+    "\n"
   ];
   return xarSha256Hex(bytesConcat(parts));
 }
@@ -3198,16 +3269,13 @@ function xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, bodyBlob) {
 /** Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits. */
 /** @param {XarOpts} opts @param {string} rp1 @param {unknown} st1 @param {string} rp2 @param {unknown} st2 @param {string} src @param {readonly XarVecRes[]} mods @returns {string} */
 function xarComputeHintKey(opts, rp1, st1, rp2, st2, src, mods) {
-  return xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, xarBuildKeyBodyBlob(src, mods));
+  return xarComputeHintKeySha(opts, rp1, st1, rp2, st2, xarBuildKeyBodySha(src, mods));
 }
 
-/**
- * Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
- * entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
- */
+/** Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits). */
 // local
-/** @param {XarOpts} opts @param {string} toolFp @param {string} bodyBlob @returns {string} */
-function xarComputeCacheKeyBlob(opts, toolFp, bodyBlob) {
+/** @param {XarOpts} opts @param {string} toolFp @param {string} bodySha @returns {string} */
+function xarComputeCacheKeySha(opts, toolFp, bodySha) {
   const tier = (al_truthy(al_map_get_or(opts, "o2", null)) ? "O2" : "O1");
   const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : (al_truthy(al_map_get_or(opts, "strict-types", null)) ? "strict" : "tc"));
   const caps = al_map_get_or(opts, "caps", null);
@@ -3216,7 +3284,7 @@ function xarComputeCacheKeyBlob(opts, toolFp, bodyBlob) {
   const fastK = (al_truthy(al_map_get_or(opts, "fast", null)) ? "1" : "0");
   const shakeK = (al_truthy(al_map_get_or(opts, "shake", null)) ? "1" : "0");
   const parts = [
-    "alien-run-v3\n",
+    "alien-run-v4\n",
     "tier:",
     al_str(al_len(tier)),
     ":",
@@ -3252,14 +3320,16 @@ function xarComputeCacheKeyBlob(opts, toolFp, bodyBlob) {
     ":",
     toolFp,
     "\n",
-    bodyBlob
+    "body:",
+    bodySha,
+    "\n"
   ];
   return xarSha256Hex(bytesConcat(parts));
 }
 
-/** Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules. */
+/** Compute the alien-run-v4 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules. */
 /** @param {XarOpts} opts @param {string} toolFp @param {string} src @param {readonly XarVecRes[]} mods @returns {string} */
 function xarComputeCacheKey(opts, toolFp, src, mods) {
-  return xarComputeCacheKeyBlob(opts, toolFp, xarBuildKeyBodyBlob(src, mods));
+  return xarComputeCacheKeySha(opts, toolFp, xarBuildKeyBodySha(src, mods));
 }
 

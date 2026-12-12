@@ -187,9 +187,10 @@ xa_air_opt_l_dm_lz_blks(Blocks, B, Nb, Blkidx, Valtbl, Lzm) ->
         false ->
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
-            L1 = xa_air_opt_l_dm_lz_insts(Insts, 0, al_len(Insts), Valtbl, Lzm),
-            L2 = xa_air_opt_l_dm_lz_guard(Blk, Blocks, Blkidx, L1),
-            xa_air_opt_l_dm_lz_blks(Blocks, al_wrap((B + 1)), Nb, Blkidx, Valtbl, L2)
+            _Th1 = Lzm,
+            _Th2 = xa_air_opt_l_dm_lz_insts(Insts, 0, al_len(Insts), Valtbl, _Th1),
+            _Th3 = xa_air_opt_l_dm_lz_guard(Blk, Blocks, Blkidx, _Th2),
+            xa_air_opt_l_dm_lz_blks(Blocks, al_wrap((B + 1)), Nb, Blkidx, Valtbl, _Th3)
     end.
 
 %% Merge demand `d` into demand map `dm` for SSA var `nm` (`'all` dominates); returns `(dm . changed)`.
@@ -714,6 +715,7 @@ xa_air_opt_l_sl_cand_desc(Fn) ->
     Nb = al_len(Blks),
     Attrs = xa_air_fn_attrs(Fn),
     case ((Nb =< 0) orelse
+        (not is_map(xa_air_fn_blkidx(Fn))) orelse
         al_truthy(xa_air_v_has_attr_p(Attrs, "entry")) orelse
         (not (xa_list_len(xa_air_fn_rets(Fn)) =:= 1))) of
         true -> nil;
@@ -1153,7 +1155,9 @@ xa_air_opt_l_sl_flatten_sm(Ks, Sm, Lim, Out) ->
 %% Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup.
 % local
 xa_air_opt_l_sl_inline_fn(Fn, Cands) ->
-    case (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "loop-opt"))) of
+    case ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "loop-opt"))) orelse
+        (not is_map(xa_air_fn_valtbl(Fn))) orelse
+        (not is_map(xa_air_fn_blkidx(Fn)))) of
         true -> Fn;
         false ->
             Blks = xa_air_fn_blocks(Fn),
@@ -1580,6 +1584,8 @@ xa_air_opt_l_sl_find_nt_loop(Insts, I, N, Lcands, SelfNm) ->
 % local
 xa_air_opt_l_sl_tail_loop_fn(Fn, Lcands) ->
     case ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "loop-opt"))) orelse
+        (not is_map(xa_air_fn_valtbl(Fn))) orelse
+        (not is_map(xa_air_fn_blkidx(Fn))) orelse
         (al_len(xa_air_fn_blocks(Fn)) > 56)) of
         true -> Fn;
         false ->
@@ -1978,11 +1984,10 @@ xa_air_opt_l_ic_var_ty(Opnd, Valtbl, Tm) ->
                     Ty = xa_air_v_op_type(Opnd, Valtbl),
                     case (Ty =:= nil orelse Ty =:= []) of
                         true -> nil;
-                        false ->
-                            case is_list(Ty) of
-                                true -> Ty;
-                                false -> al_str(Ty)
-                            end
+                        false -> case is_list(Ty) of
+                            true -> Ty;
+                            false -> al_str(Ty)
+                        end
                     end
             end
     end.
@@ -2087,18 +2092,49 @@ xa_air_opt_l_ic_arm_fix(Insts, I, N, Valtbl, Fm) ->
 xa_air_opt_l_ic_build_sels(COp, Jps, Tas, Fas, Src, Valtbl, Blkidx, Tm, Fm, N, Used, Sels, Args) ->
     case (Jps =:= nil orelse Jps =:= []) of
         true -> [lists:reverse(Sels), lists:reverse(Args), N, Used];
-        false ->
-            case ((Tas =:= nil orelse Tas =:= []) orelse (Fas =:= nil orelse Fas =:= [])) of
-                true -> nil;
+        false -> case ((Tas =:= nil orelse Tas =:= []) orelse (Fas =:= nil orelse Fas =:= [])) of
+            true -> nil;
+            false -> Ta = al_car(Tas),
+            Fa = al_car(Fas),
+            Pty = case is_list(al_car(Jps)) of
+                true -> al_car(Jps);
+                false -> al_str(xa_air_v_param_type(al_car(Jps)))
+            end,
+            case (Ta =:= Fa) of
+                true ->
+                    xa_air_opt_l_ic_build_sels(
+                        COp,
+                        al_cdr(Jps),
+                        al_cdr(Tas),
+                        al_cdr(Fas),
+                        Src,
+                        Valtbl,
+                        Blkidx,
+                        Tm,
+                        Fm,
+                        N,
+                        Used,
+                        Sels,
+                        al_cons(Ta, Args)
+                    );
                 false ->
-                    Ta = al_car(Tas),
-                    Fa = al_car(Fas),
-                    Pty = case is_list(al_car(Jps)) of
-                        true -> al_car(Jps);
-                        false -> al_str(xa_air_v_param_type(al_car(Jps)))
-                    end,
-                    case (Ta =:= Fa) of
+                    Tt = xa_air_opt_l_ic_var_ty(Ta, Valtbl, Tm),
+                    Ft = xa_air_opt_l_ic_var_ty(Fa, Valtbl, Tm),
+                    case (is_list(Tt) andalso
+                        is_list(Ft) andalso
+                        (Tt =:= Pty) andalso
+                        (Ft =:= Pty) andalso
+                        al_truthy(xa_air_opt_l_ic_sel_ty_p(Pty))) of
                         true ->
+                            Fr = xa_air_opt_l_ic_fresh(N, Valtbl, Blkidx, Used),
+                            Snm = al_car(Fr),
+                            Fcts = case ((Pty =:= "val") andalso
+                                al_truthy(xa_air_opt_l_ic_fix_p(Ta, Valtbl, Fm)) andalso
+                                al_truthy(xa_air_opt_l_ic_fix_p(Fa, Valtbl, Fm))) of
+                                true -> ["fix"];
+                                false -> nil
+                            end,
+                            Si = xa_air_mk_inst([[Snm, Pty]], "l.select", [COp, Ta, Fa], Fcts, Src, nil),
                             xa_air_opt_l_ic_build_sels(
                                 COp,
                                 al_cdr(Jps),
@@ -2108,52 +2144,19 @@ xa_air_opt_l_ic_build_sels(COp, Jps, Tas, Fas, Src, Valtbl, Blkidx, Tm, Fm, N, U
                                 Valtbl,
                                 Blkidx,
                                 Tm,
-                                Fm,
-                                N,
-                                Used,
-                                Sels,
-                                al_cons(Ta, Args)
+                                case (is_list(Fcts) andalso Fcts =/= []) of
+                                    true -> al_put(Fm, Snm, true);
+                                    false -> Fm
+                                end,
+                                al_cdr(Fr),
+                                al_put(Used, Snm, true),
+                                al_cons(Si, Sels),
+                                al_cons([var, Snm], Args)
                             );
-                        false ->
-                            Tt = xa_air_opt_l_ic_var_ty(Ta, Valtbl, Tm),
-                            Ft = xa_air_opt_l_ic_var_ty(Fa, Valtbl, Tm),
-                            case (is_list(Tt) andalso
-                                is_list(Ft) andalso
-                                (Tt =:= Pty) andalso
-                                (Ft =:= Pty) andalso
-                                al_truthy(xa_air_opt_l_ic_sel_ty_p(Pty))) of
-                                true ->
-                                    Fr = xa_air_opt_l_ic_fresh(N, Valtbl, Blkidx, Used),
-                                    Snm = al_car(Fr),
-                                    Fcts = case ((Pty =:= "val") andalso
-                                        al_truthy(xa_air_opt_l_ic_fix_p(Ta, Valtbl, Fm)) andalso
-                                        al_truthy(xa_air_opt_l_ic_fix_p(Fa, Valtbl, Fm))) of
-                                        true -> ["fix"];
-                                        false -> nil
-                                    end,
-                                    Si = xa_air_mk_inst([[Snm, Pty]], "l.select", [COp, Ta, Fa], Fcts, Src, nil),
-                                    xa_air_opt_l_ic_build_sels(
-                                        COp,
-                                        al_cdr(Jps),
-                                        al_cdr(Tas),
-                                        al_cdr(Fas),
-                                        Src,
-                                        Valtbl,
-                                        Blkidx,
-                                        Tm,
-                                        case (is_list(Fcts) andalso Fcts =/= []) of
-                                            true -> al_put(Fm, Snm, true);
-                                            false -> Fm
-                                        end,
-                                        al_cdr(Fr),
-                                        al_put(Used, Snm, true),
-                                        al_cons(Si, Sels),
-                                        al_cons([var, Snm], Args)
-                                    );
-                                false -> nil
-                            end
+                        false -> nil
                     end
             end
+        end
     end.
 
 %% Append stripped instructions from `vec[i..n-1]` onto reversed accumulator `acc`.
@@ -2245,25 +2248,27 @@ xa_air_opt_l_ic_splice_insts(PInsts, CName, TInsts, EInsts, SelInsts) ->
                 true -> A0;
                 false -> xa_air_opt_l_ic_push_arm(TInsts, 0, Nt, A0)
             end,
-            A2 = case (Ne =:= 0) of
+            _Th1 = case (Ne =:= 0) of
                 true -> A1;
                 false -> xa_air_opt_l_ic_push_arm(EInsts, 0, Ne, A1)
             end,
-            A3 = al_cons(LastI, A2),
-            A4 = xa_air_opt_l_ic_push_list(SelInsts, A3),
-            xa_air_list_to_vec(lists:reverse(A4));
+            _Th2 = al_cons(LastI, _Th1),
+            _Th3 = xa_air_opt_l_ic_push_list(SelInsts, _Th2),
+            _Th4 = lists:reverse(_Th3),
+            xa_air_list_to_vec(_Th4);
         false ->
             A0_1 = xa_air_opt_l_ic_push_vec(PInsts, 0, Np, nil),
             A1_1 = case (Nt =:= 0) of
                 true -> A0_1;
                 false -> xa_air_opt_l_ic_push_arm(TInsts, 0, Nt, A0_1)
             end,
-            A2_1 = case (Ne =:= 0) of
+            _Th1_1 = case (Ne =:= 0) of
                 true -> A1_1;
                 false -> xa_air_opt_l_ic_push_arm(EInsts, 0, Ne, A1_1)
             end,
-            A3_1 = xa_air_opt_l_ic_push_list(SelInsts, A2_1),
-            xa_air_list_to_vec(lists:reverse(A3_1))
+            _Th2_1 = xa_air_opt_l_ic_push_list(SelInsts, _Th1_1),
+            _Th3_1 = lists:reverse(_Th2_1),
+            xa_air_list_to_vec(_Th3_1)
     end.
 
 %% True when block `blk` (id `bid`) is a valid single-predecessor pure-ALU arm (`<= 5` insts, no params/attrs).

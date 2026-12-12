@@ -162,9 +162,10 @@ fn xa_air_opt_l_dm_lz_blks(blocks: Val, b: Val, nb: Val, blkidx: Val, valtbl: Va
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let l1 = xa_air_opt_l_dm_lz_insts(insts, 0, insts.len(), valtbl, lzm);
-        let l2 = xa_air_opt_l_dm_lz_guard(blk, blocks, blkidx, l1);
-        xa_air_opt_l_dm_lz_blks(blocks, al_wrap((b + 1)), nb, blkidx, valtbl, l2)
+        let __th_1 = lzm;
+        let __th_2 = xa_air_opt_l_dm_lz_insts(insts, 0, insts.len(), valtbl, __th_1);
+        let __th_3 = xa_air_opt_l_dm_lz_guard(blk, blocks, blkidx, __th_2);
+        xa_air_opt_l_dm_lz_blks(blocks, al_wrap((b + 1)), nb, blkidx, valtbl, __th_3)
     }
 }
 
@@ -641,6 +642,7 @@ fn xa_air_opt_l_sl_cand_desc(fn_: Val) -> Val {
     let nb = blks.len();
     let attrs = xa_air_fn_attrs(fn_);
     if ((nb <= 0) ||
+        (!mapp(xa_air_fn_blkidx(fn_))) ||
         al_truthy(&(xa_air_v_has_attr_p(attrs, "entry"))) ||
         (!(xa_list_len(xa_air_fn_rets(fn_)) == 1))) {
         None
@@ -1020,7 +1022,9 @@ fn xa_air_opt_l_sl_flatten_sm(ks: Val, sm: Val, lim: Val, out: Val) -> Val {
 /// Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup.
 // local
 fn xa_air_opt_l_sl_inline_fn(fn_: Val, cands: Val) -> Val {
-    if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt"))))) {
+    if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt"))))) ||
+        (!mapp(xa_air_fn_valtbl(fn_))) ||
+        (!mapp(xa_air_fn_blkidx(fn_)))) {
         fn_
     } else {
         let blks = xa_air_fn_blocks(fn_);
@@ -1390,6 +1394,8 @@ fn xa_air_opt_l_sl_find_nt_loop(insts: Val, i: Val, n: Val, lcands: Val, self_nm
 // local
 fn xa_air_opt_l_sl_tail_loop_fn(fn_: Val, lcands: Val) -> Val {
     if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt"))))) ||
+        (!mapp(xa_air_fn_valtbl(fn_))) ||
+        (!mapp(xa_air_fn_blkidx(fn_))) ||
         (xa_air_fn_blocks(fn_).len() > 56)) {
         fn_
     } else {
@@ -1991,16 +1997,18 @@ fn xa_air_opt_l_ic_splice_insts(p_insts: Val, c_name: Val, t_insts: Val, e_insts
     if al_truthy(&(hoist_before_cmp)) {
         let a0 = xa_air_opt_l_ic_push_vec(p_insts, 0, al_wrap((np - 1)), None);
         let a1 = (if (nt == 0) { a0 } else { xa_air_opt_l_ic_push_arm(t_insts, 0, nt, a0) });
-        let a2 = (if (ne == 0) { a1 } else { xa_air_opt_l_ic_push_arm(e_insts, 0, ne, a1) });
-        let a3 = cons(last_i, a2);
-        let a4 = xa_air_opt_l_ic_push_list(sel_insts, a3);
-        xa_air_list_to_vec(reverse(a4))
+        let __th_1 = (if (ne == 0) { a1 } else { xa_air_opt_l_ic_push_arm(e_insts, 0, ne, a1) });
+        let __th_2 = cons(last_i, __th_1);
+        let __th_3 = xa_air_opt_l_ic_push_list(sel_insts, __th_2);
+        let __th_4 = reverse(__th_3);
+        xa_air_list_to_vec(__th_4)
     } else {
         let a0 = xa_air_opt_l_ic_push_vec(p_insts, 0, np, None);
         let a1 = (if (nt == 0) { a0 } else { xa_air_opt_l_ic_push_arm(t_insts, 0, nt, a0) });
-        let a2 = (if (ne == 0) { a1 } else { xa_air_opt_l_ic_push_arm(e_insts, 0, ne, a1) });
-        let a3 = xa_air_opt_l_ic_push_list(sel_insts, a2);
-        xa_air_list_to_vec(reverse(a3))
+        let __th_1 = (if (ne == 0) { a1 } else { xa_air_opt_l_ic_push_arm(e_insts, 0, ne, a1) });
+        let __th_2 = xa_air_opt_l_ic_push_list(sel_insts, __th_1);
+        let __th_3 = reverse(__th_2);
+        xa_air_list_to_vec(__th_3)
     }
 }
 
