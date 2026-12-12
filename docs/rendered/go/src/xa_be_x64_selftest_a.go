@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 57 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 58 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1505,9 +1505,75 @@ func xaBeX64SteadySelftest(cmod0 any) any {
 		return alSym("stub-hoist-sete-narrow")
 	} else if (!alTruthy(xtOk)) {
 		return alSym("fix-ext-jcc-stripped-frame")
+	} else if (!alTruthy(xaBeX64SteadyOvfR11OkP())) {
+		return alSym("tc-ovf-r11-dead-cfg")
 	} else {
 		return true
 	}
+}
+
+// Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
+// and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
+// local
+func xaBeX64SteadyOvfR11OkP() any {
+	irDead := []any{
+		[]any{0, "xfn_d"},
+		[]any{70, 11, 600},
+		[]any{3, 5, -96, 11},
+		[]any{150, 200, 0},
+		[]any{29, 7, 7},
+		[]any{5, "ne", ".Lt"},
+		[]any{2, 0, 5, -96},
+		[]any{21},
+		[]any{0, ".Lt"},
+		[]any{1, 6, 7},
+		[]any{9, "rt_err_i64_val"},
+	}
+	outDead := xaBeX64TcOvfLeafFwd(irDead)
+	irLive := []any{
+		[]any{0, "xfn_l"},
+		[]any{70, 11, 600},
+		[]any{3, 5, -96, 11},
+		[]any{150, 200, 0},
+		[]any{29, 7, 7},
+		[]any{5, "ne", ".Lt"},
+		[]any{2, 0, 5, -96},
+		[]any{21},
+		[]any{0, ".Lt"},
+		[]any{1, 0, 11},
+		[]any{21},
+	}
+	outLive := xaBeX64TcOvfLeafFwd(irLive)
+	irBsr := []any{
+		[]any{0, "xfn_b"},
+		[]any{70, 11, 600},
+		[]any{3, 5, -96, 11},
+		[]any{78, 11, 7},
+		[]any{1, 0, 11},
+		[]any{21},
+	}
+	outBsr := xaBeX64TcOvfLeafFwd(irBsr)
+	return alAnd(
+		(!(alTruthy(xaBeX64IrHasExactOpP(outDead, []any{70, 11, 600})))),
+		func() any {
+			return alAnd(
+				xaBeX64IrHasExactOpP(outDead, []any{70, 0, 600}),
+				func() any {
+					return alAnd(
+						xaBeX64IrHasExactOpP(outLive, []any{70, 11, 600}),
+						func() any {
+							return alAnd(
+								xaBeX64IrHasExactOpP(outLive, []any{70, 0, 600}),
+								func() any {
+									return xaBeX64IrHasExactOpP(outBsr, []any{70, 11, 600})
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns

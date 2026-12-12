@@ -180,7 +180,7 @@ func xaeT18LenvTpset(_ lenv: Any?) -> Any? {
 private func xaeT18LeafTest(_ s: String, _ val: Any?) -> Any? {
     if (s == "i64" || s == "fixnum") {
         return ("ok", (numberp(val) && !f64p(val) && xaeFix61p(val) != nil))
-    } else if s == "int" {
+    } else if (s == "int" || s == "integer") {
         return ("ok", (numberp(val) && !f64p(val)))
     } else if (s == "num" || s == "number") {
         return ("ok", (numberp(val) || f64p(val)))
@@ -200,7 +200,7 @@ private func xaeT18LeafTest(_ s: String, _ val: Any?) -> Any? {
         return ("ok", (val == nil || pairp(val)))
     } else if s == "pair" {
         return ("ok", pairp(val))
-    } else if (s == "vec" || s == "vector") {
+    } else if (s == "vec" || s == "vector" || s == "tuple") {
         return ("ok", xaeVecp(val))
     } else if s == "pvec" {
         return ("ok", (xaePlainVecP(val) != nil && pvecp(val) != nil))
@@ -301,8 +301,13 @@ private func xaeT18CompoundTypeTest(_ ty: Any?, _ rawTy: Any?, _ val: Any?, _ sm
     let n = xaeProperListLenLoop(args, 0)
     if n < 0 {
         return xaeRaise("Match error: type pattern cannot test " + xaeFormatSexp(rawTy))
-    } else if (hs == "quote" && n == 1 && symbolp(args.0) && args.0 != nil) {
-        return val == args.0
+    } else if (hs == "quote" && n == 1) {
+        let qv = args.0
+        if (symbolp(qv) && qv != nil && !(qv == true) && Int64(String(qv).count) > 0) {
+            return val == qv
+        } else {
+            return xaeRaise("Type error: invalid quoted type '" + xaeFormatSexp(qv) + ", expected a symbol literal")
+        }
     } else if (hs == "?" && n == 1) {
         return (val == nil || xaeT18TypeTestP(args.0, val, smap, tpset))
     } else if (hs == "or" && n >= 1) {
@@ -417,8 +422,13 @@ private func xaeT18ChkCompoundTy(_ ty: Any?, _ rawTy: Any?, _ nomP: Any?, _ refi
     let n = xaeProperListLenLoop(args, 0)
     if n < 0 {
         return xaeRaise("Match error: type pattern cannot test " + xaeFormatSexp(rawTy))
-    } else if (hs == "quote" && n == 1 && symbolp(args.0) && args.0 != nil) {
-        return true
+    } else if (hs == "quote" && n == 1) {
+        let qv = args.0
+        if (symbolp(qv) && qv != nil && !(qv == true) && Int64(String(qv).count) > 0) {
+            return true
+        } else {
+            return xaeRaise("Type error: invalid quoted type '" + xaeFormatSexp(qv) + ", expected a symbol literal")
+        }
     } else if (hs == "?" && n == 1) {
         return recChk(args.0)
     } else if (hs == "or" && n >= 1) {
@@ -1980,6 +1990,17 @@ func xaeT18bChkBiOpaque(_ h: String, _ args: Any?, _ env: Any?, _ tpset: Any?, _
         h == "hash" ||
         h == "vec->list" ||
         h == "vec-slice" ||
+        h == "vec-sub" ||
+        h == "vec-append" ||
+        h == "vec-take" ||
+        h == "vec-drop" ||
+        h == "vec-tail" ||
+        h == "vec-copy" ||
+        h == "vec-concat" ||
+        h == "pvec-ref" ||
+        h == "pvec-get" ||
+        h == "pvec-get-or" ||
+        h == "pvec-len" ||
         h == "slice" ||
         h == "sub" ||
         h == "car" ||
@@ -2003,6 +2024,20 @@ func xaeT18bChkBiOpaque(_ h: String, _ args: Any?, _ env: Any?, _ tpset: Any?, _
         h == "vec-set" ||
         h == "vec-get-or") {
         return xaeT18bChkOpaqueArgs(args, 0, 2, env, tpset, ctx)
+    } else if (h == "vec-push" || h == "pvec-push" || h == "pvec-set") {
+        return xaeT18bChkOpaqueArgs(args, 0, 1, env, tpset, ctx)
+    } else if h == "pmap-vec" {
+        if (pairp(args) && pairp(args.1)) {
+            return xaeT18bChkOpaqueArgs(args.1, 0, 1, env, tpset, ctx)
+        } else {
+            return true
+        }
+    } else if h == "pfold" {
+        if (pairp(args) && pairp(args.1) && pairp(cddr(args)) && pairp(cddr(args).1)) {
+            return xaeT18bChkOpaqueArgs(cddr(args).1, 0, 1, env, tpset, ctx)
+        } else {
+            return true
+        }
     } else if h == "map" {
         return xaeT18bChkOpaqueKeys(args, env, tpset, ctx)
     } else {

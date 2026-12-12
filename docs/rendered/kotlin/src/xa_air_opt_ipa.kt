@@ -4449,7 +4449,7 @@ private fun xaBeX64OvfCollectDefs(xs: Any?, defs: Any?): Any? {
 }
 
 // True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
-private fun xaBeX64R11ExtClobberP(tgt: Any?, defs: Any?): Any? {
+fun xaBeX64R11ExtClobberP(tgt: Any?, defs: Any?): Any? {
     return (stringp(tgt) &&
         !defs.containsKey(tgt) &&
         !(tgt == "rt_tail_guard") &&
@@ -5074,7 +5074,7 @@ private fun xaBeX64TcOvfFindSlots(xs: Any?, refLbls: Any?, wrCnt: Any?, badSlot:
 }
 
 // Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
-private fun xaBeX64TcOvfRewrite(xs: Any?, slotM: Any?, defs: Any?, acc: Any?): Any? {
+private fun xaBeX64TcOvfRewrite(xs: Any?, slotM: Any?, lblM: Any?, defs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -5090,17 +5090,24 @@ private fun xaBeX64TcOvfRewrite(xs: Any?, slotM: Any?, defs: Any?, acc: Any?): A
                     val n1 = r1.first
                     (n1.first == 3L && nth(1L, n1) == 5L && nth(3L, n1) == 11L && slotM.containsKey(nth(2L, n1)))
                 } &&
-                xaBeX64R11DeadAtP(r1.second, defs) != null) -> {
-                return xaBeX64TcOvfRewrite(r1.second, slotM, defs, acc)
+                (xaBeX64R11DeadAtP(r1.second, defs) != null ||
+                    xaBeX64R11DeadCfgP(r1.second, lblM, defs) != null)) -> {
+                return xaBeX64TcOvfRewrite(r1.second, slotM, lblM, defs, acc)
             }
             (op == 3L && nth(1L, ins) == 5L && slotM.containsKey(nth(2L, ins))) -> {
-                return xaBeX64TcOvfRewrite(r1, slotM, defs, acc)
+                return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, acc)
             }
             (op == 2L && nth(2L, ins) == 5L && slotM.containsKey(nth(3L, ins))) -> {
-                return xaBeX64TcOvfRewrite(r1, slotM, defs, Pair(listOf(70L, nth(1L, ins), slotM[nth(3L, ins)]), acc))
+                return xaBeX64TcOvfRewrite(
+                    r1,
+                    slotM,
+                    lblM,
+                    defs,
+                    Pair(listOf(70L, nth(1L, ins), slotM[nth(3L, ins)]), acc)
+                )
             }
             else -> {
-                return xaBeX64TcOvfRewrite(r1, slotM, defs, Pair(ins, acc))
+                return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, Pair(ins, acc))
             }
         }
     }
@@ -5124,7 +5131,7 @@ fun xaBeX64TcOvfLeafFwd(ir: Any?): Any? {
                 if (slotM.size == 0L) {
                     return ir
                 } else {
-                    return xaBeX64TcOvfRewrite(ir, slotM, defs, null)
+                    return xaBeX64TcOvfRewrite(ir, slotM, xaBeX64TcOvfLblTails(ir), defs, null)
                 }
             }
         }

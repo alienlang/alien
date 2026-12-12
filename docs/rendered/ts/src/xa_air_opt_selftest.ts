@@ -1758,7 +1758,7 @@ function xaAirOptStW9aUnknownNoFoldP(): unknown {
 
 /**
  * W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
- * passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+ * passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
  */
 // local
 function xaAirOptStW10bJoinDiamondP(): unknown {
@@ -1768,7 +1768,11 @@ function xaAirOptStW10bJoinDiamondP(): unknown {
   const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
   return (
     al_truthy(fn)
-      ? ((xaAirOptStCountOp(fn, "l.eq") === 1n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      ? (
+        (xaAirOptStCountOp(fn, "l.eq") === 0n)
+          ? ((al_len(xaAirFnBlocks(fn)) === 1n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+          : null
+      )
       : null
   );
 }
@@ -2317,7 +2321,8 @@ function xaAirOptStW6cChecks(): unknown {
         : null
     ), "w6c-jt-trap-no-bypass"),
     xaAirOptStCheck((al_truthy(fnPu) ? al_equal(xaAirOptStBrArmTarget(fnPu, "pa", 2n), "j") : null), "w6c-jt-param-use-no-bypass"),
-    xaAirOptStCheck((al_truthy(fnOk) ? al_equal(xaAirOptStBrArmTarget(fnOk, "pa", 2n), "pos") : null), "w6c-jt-param-ok-threaded")
+    xaAirOptStCheck((al_truthy(fnOk) ? al_equal(xaAirOptStBrArmTarget(fnOk, "pa", 2n), "pos") : null), "w6c-jt-param-ok-threaded"),
+    xaAirOptStR1BrsCheck()
   ];
 }
 

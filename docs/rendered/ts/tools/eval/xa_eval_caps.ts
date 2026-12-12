@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 51 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 53 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -518,9 +518,12 @@ export function xaeCapsScanForm(h: unknown, s: string, e: unknown, locals: unkno
     return xaeCapsScan(xaeCapsPushClauses(tail(e), locals, rem), clenv, genv, al_wrap((n + 1n)), acc);
   } else if ((al_equal(s, "lambda") && pairp(tail(e)))) {
     return xaeCapsScan(xaeCapsPushForms(xaeT12sBody(tail(tail(e))), xaeCapsParamNames(head(tail(e)), locals), rem), clenv, genv, al_wrap((n + 1n)), acc);
-  } else if (((al_equal(s, "let") || al_equal(s, "let*")) && pairp(tail(e)))) {
+  } else if ((al_equal(s, "let") && pairp(tail(e)))) {
     const l2 = xaeCapsParamNames(head(tail(e)), locals);
-    return xaeCapsScan(xaeCapsPushInits(head(tail(e)), l2, xaeCapsPushForms(tail(tail(e)), l2, rem)), clenv, genv, al_wrap((n + 1n)), acc);
+    return xaeCapsScan(xaeCapsPushInits(head(tail(e)), locals, xaeCapsPushForms(tail(tail(e)), l2, rem)), clenv, genv, al_wrap((n + 1n)), acc);
+  } else if ((al_equal(s, "let*") && pairp(tail(e)))) {
+    const pr = xaeCapsPushLetstarInits(head(tail(e)), locals, rem);
+    return xaeCapsScan(xaeCapsPushForms(tail(tail(e)), head(pr), tail(pr)), clenv, genv, al_wrap((n + 1n)), acc);
   } else {
     const g = (xaeGenvBindings(genv).get(h) ?? null);
     const u = ((g === null) ? -1n : (((al_equal(s, "funcall") || al_equal(s, "apply")) && pairp(tail(e))) ? xaeCapsCalleeUb(head(tail(e)), locals, clenv, genv) : xaeCapsValUbFlat(g)));
@@ -576,6 +579,18 @@ export function xaeCapsPushInits(bnds: unknown, locals: unknown, rem: unknown): 
         ? cons(cons(head(tail(head(bnds))), locals), rem)
         : rem
     ));
+  }
+}
+
+/** Pushes `let*` binding initializers sequentially, each seeing only earlier bindings, returning `(final-locals . stk)`. */
+export function xaeCapsPushLetstarInits(bnds: unknown, locals: unknown, rem: unknown): unknown {
+  if ((!pairp(bnds))) {
+    return cons(locals, rem);
+  } else {
+    const b = head(bnds);
+    const nrem = ((pairp(b) && pairp(tail(b))) ? cons(cons(head(tail(b)), locals), rem) : rem);
+    const nl = xaeCapsParamNames([b], locals);
+    return xaeCapsPushLetstarInits(tail(bnds), nl, nrem);
   }
 }
 
@@ -842,9 +857,12 @@ export function xaeT12cStep(hn: string, e: unknown, sh: unknown, rem: unknown, c
     return rem;
   } else if ((al_equal(hn, "lambda") && pairp(tail(e)))) {
     return xaeT12cPush(xaeT12sBody(tail(tail(e))), xaeT12cShadowBinders(head(tail(e)), sh), rem);
-  } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(tail(e)))) {
+  } else if (((al_equal(hn, "let") || al_equal(hn, "par-let")) && pairp(tail(e)))) {
     const s2 = xaeT12cShadowBinders(head(tail(e)), sh);
-    return xaeT12cPush(tail(tail(e)), s2, xaeT12cPush(xaeT12cInits(head(tail(e)), null), s2, rem));
+    return xaeT12cPush(tail(tail(e)), s2, xaeT12cPush(xaeT12cInits(head(tail(e)), null), sh, rem));
+  } else if ((al_equal(hn, "let*") && pairp(tail(e)))) {
+    const pr = xaeT12cPushLetstarInits(head(tail(e)), sh, rem);
+    return xaeT12cPush(tail(tail(e)), head(pr), tail(pr));
   } else if (((al_equal(hn, "bind") || al_equal(hn, "mv-let")) && pairp(tail(e)) && pairp(tail(tail(e))))) {
     return cons(
       cons(nth(2n, e), sh),
@@ -873,6 +891,18 @@ export function xaeT12cInits(bnds: unknown, acc: unknown): unknown {
     return acc;
   } else {
     return xaeT12cInits(tail(bnds), ((pairp(head(bnds)) && pairp(tail(head(bnds)))) ? cons(head(tail(head(bnds))), acc) : acc));
+  }
+}
+
+/** Pushes `let*` initializers sequentially so each initializer sees only earlier binders, returning `(final-sh . stk)`. */
+export function xaeT12cPushLetstarInits(bnds: unknown, sh: unknown, rem: unknown): unknown {
+  if ((!pairp(bnds))) {
+    return cons(sh, rem);
+  } else {
+    const b = head(bnds);
+    const nrem = ((pairp(b) && pairp(tail(b))) ? cons(cons(head(tail(b)), sh), rem) : rem);
+    const nsh = xaeT12cShadowBinders([b], sh);
+    return xaeT12cPushLetstarInits(tail(bnds), nsh, nrem);
   }
 }
 
