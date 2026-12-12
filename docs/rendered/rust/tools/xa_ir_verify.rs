@@ -473,7 +473,7 @@ pub fn xav_file_imports_p(lp: String) -> bool {
 
 /// Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 /// binary, like every other default helper of this tool).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xav_sibling_cli(comp: String) -> Option<String> {
     let i = xav_last_slash(comp, al_wrap((comp.len() - 1)));
     let p1 = (if (i > 0) { concat((&comp[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), "/alien") } else { (if (i == 0) { "/alien" } else { "" }) });
@@ -489,7 +489,7 @@ pub fn xav_sibling_cli(comp: String) -> Option<String> {
 
 /// Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 /// repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xav_lib_dir(cfg: XaiCfgMap) -> Option<String> {
     if (!cfg.get("lib-dir").is_none()) {
         cfg.get("lib-dir")
@@ -501,7 +501,16 @@ pub fn xav_lib_dir(cfg: XaiCfgMap) -> Option<String> {
         } else {
             ""
         };
-        let st = (if (p.len() > 0) { sys_stat(p) } else { None });
+        let sr = if (p.len() > 0) {
+            xa_try(
+                (|| {
+                    sys_stat(p)
+                })
+            )
+        } else {
+            None
+        };
+        let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
         if ((!st.is_none()) && al_truthy(&(nth(3, st)))) {
             p
         } else {
@@ -711,24 +720,36 @@ fn xav_ct_add_annots(cfg: XaiCfgMap) -> (bool, Val) {
     } else if (f.is_none() || (!al_truthy(&(xav_file_exists_p(f))))) {
         cons(None, "--ct-check-all requires an existing --file <aln>")
     } else {
-        let (specs, decl, orph) = xav_ct_annots(xav_split_lines(read_file(f)), 0, 0, "", None, None, None, 0);
-        if (orph < 0) {
+        let rf = xa_try(
+            (|| -> String {
+                read_file(f)
+            })
+        );
+        if (!(vecp(rf) && al_eq(al_at(rf, 0), sym("ok")))) {
             cons(
                 None,
-                concat("--ct-check-all: ", f, ":", (al_wrap((0 - orph))).to_string(), ": empty ';; ct-check:' annotation or a second ", "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
+                concat("--ct-check-all: cannot read ", f, ": ", (if vecp(rf) { al_at(rf, 1) } else { rf }).to_string())
             )
-        } else if (orph > 0) {
-            cons(
-                None,
-                concat("--ct-check-all: ", f, ":", orph.to_string(), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
-            )
-        } else if specs.is_none() {
-            cons(None, concat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f))
         } else {
-            cons(
-                true,
-                map_put(map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), specs)), "ct-declass", xav_append_fast(decl, cfg.get("ct-declass")))
-            )
+            let (specs, decl, orph) = xav_ct_annots(xav_split_lines(al_at(rf, 1)), 0, 0, "", None, None, None, 0);
+            if (orph < 0) {
+                cons(
+                    None,
+                    concat("--ct-check-all: ", f, ":", (al_wrap((0 - orph))).to_string(), ": empty ';; ct-check:' annotation or a second ", "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
+                )
+            } else if (orph > 0) {
+                cons(
+                    None,
+                    concat("--ct-check-all: ", f, ":", orph.to_string(), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
+                )
+            } else if specs.is_none() {
+                cons(None, concat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f))
+            } else {
+                cons(
+                    true,
+                    map_put(map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), specs)), "ct-declass", xav_append_fast(decl, cfg.get("ct-declass")))
+                )
+            }
         }
     }
 }
@@ -815,6 +836,10 @@ fn xav_run_elf_mir_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
         al_truthy(&(cfg.get("ct-specs"))) ||
         al_truthy(&(cfg.get("ct-all")))) {
         xav_err("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
+    } else if (!al_truthy(&(xav_file_exists_p(elf)))) {
+        xav_err(concat("ELF file not found: ", elf))
+    } else if (!al_truthy(&(xav_file_exists_p(mir)))) {
+        xav_err(concat("MIR dump not found: ", mir))
     } else if (!al_truthy(&(xav_executable_p(comp)))) {
         xav_err(concat("encoder compiler not executable: ", comp))
     } else {
@@ -832,16 +857,25 @@ fn xav_run_elf_mir_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
 /// (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
 /// `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
 // local
-// !caps: (!io !fs-ro !exec)
+// !caps: (!io !fs-ro !exec !try)
 fn xav_run_x64_edge_table_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
     let rows = xav_x64_lower_edges();
     let err0 = xav_x64_lower_edges_err(rows);
     let img = cfg.get("image");
     let uerr = (if ((err0 == "") && img.is_none()) { xav_fpre_decoder_unit_tests() } else { "" });
-    let lay = if (img.is_none() || (!al_truthy(&(xav_file_exists_p(img))))) {
+    let img_rf = if (img.is_none() || (!al_truthy(&(xav_file_exists_p(img))))) {
         None
     } else {
-        xav_elf_image_layout(read_file(img))
+        xa_try(
+            (|| -> String {
+                read_file(img)
+            })
+        )
+    };
+    let lay = if (vecp(img_rf) && al_eq(al_at(img_rf, 0), sym("ok"))) {
+        xav_elf_image_layout(al_at(img_rf, 1))
+    } else {
+        None
     };
     let err = (if (!(err0 == "")) { err0 } else { (if (!(uerr == "")) { uerr } else { (if ((!img.is_none()) && (lay.is_none() || (al_at(lay, 0) == 0))) { concat("unsupported linked image layout: ", img) } else { "" }) }) });
     print(

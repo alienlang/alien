@@ -52,21 +52,27 @@ func xafWriteAtomic(_ path: String, _ out: String) -> Bool {
     }
 }
 
-/// Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+/// Safely read a regular file under `xa-try`, rejecting stat errors, directories, FIFOs, and non-regular files.
 // !caps: (!fs-ro !try)
 func xafReadSourceSafe(_ path: String) -> Any? {
     let stR = xaTry({ sysStat(path) })
-    let st = ((vecp(stR) && stR[0] == "ok") ? stR[1] : nil)
-    if st == nil {
-        return (nil, "cannot read " + path + ": file not found")
-    } else if (nth(3, st)) != nil {
-        return (nil, "cannot read " + path + ": is a directory")
+    if !(vecp(stR) && stR[0] == "ok") {
+        return (nil, "cannot stat " + path + ": " + String((vecp(stR) ? stR[1] : stR)))
     } else {
-        let rd = xaTry({ readFile(path) })
-        if (vecp(rd) && rd[0] == "ok") {
-            return (true, rd[1])
+        let st = stR[1]
+        if st == nil {
+            return (nil, "cannot read " + path + ": file not found")
+        } else if (nth(3, st)) != nil {
+            return (nil, "cannot read " + path + ": is a directory")
+        } else if !((nth(2, st) & 61440) == 32768) {
+            return (nil, "cannot read " + path + ": not a regular file")
         } else {
-            return (nil, "cannot read " + path + ": " + String((vecp(rd) ? rd[1] : rd)))
+            let rd = xaTry({ readFile(path) })
+            if (vecp(rd) && rd[0] == "ok") {
+                return (true, rd[1])
+            } else {
+                return (nil, "cannot read " + path + ": " + String((vecp(rd) ? rd[1] : rd)))
+            }
         }
     }
 }

@@ -284,18 +284,28 @@ pub fn xal_format_ms(dt_ns: Val) -> Val {
     concat(whole.to_string(), ".", frac.to_string())
 }
 
-/// Checks via sys-stat that a path exists and is not a directory.
-// !caps: !fs-ro
+/// Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO.
+// !caps: (!fs-ro !try)
 pub fn xal_regular_file_p(path: String) -> bool {
-    let st = sys_stat(path);
-    ((!st.is_none()) && (!(al_truthy(&(nth(3, st))))))
+    let sr = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
+    ((!st.is_none()) && ((nth(2, st) & 61440) == 32768))
 }
 
-/// Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-// !caps: !fs-ro
+/// Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set.
+// !caps: (!fs-ro !try)
 pub fn xal_executable_p(path: String) -> bool {
-    let st = sys_stat(path);
-    ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && (!((nth(2, st) & 73) == 0))))
+    let sr = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
+    ((!st.is_none()) && (((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.

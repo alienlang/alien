@@ -6278,7 +6278,7 @@ pub fn xav_collect_air_reg_2mode(rmap: Val, tag: String, af: i64, mf: i64, mi: i
 
 /// Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`.
 // local
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 fn xav_find_alien_cli(comp: String) -> String {
     let i = xav_last_slash(comp, al_wrap((comp.len() - 1)));
     let cdir = (if (i > 0) { (&comp[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { (if (i == 0) { "/" } else { None }) });
@@ -6295,7 +6295,7 @@ fn xav_find_alien_cli(comp: String) -> String {
 
 /// Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
 // local
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 fn xav_write_gql_reg(comp: String, td: String) -> String {
     let out_p = concat(td, "/reg_gql.aln");
     let cli = xav_find_alien_cli(comp);

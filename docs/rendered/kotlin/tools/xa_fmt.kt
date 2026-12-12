@@ -52,24 +52,31 @@ fun xafWriteAtomic(path: String, out: String): Boolean {
     }
 }
 
-// Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+// Safely read a regular file under `xa-try`, rejecting stat errors, directories, FIFOs, and non-regular files.
 // !caps: (!fs-ro !try)
 fun xafReadSourceSafe(path: String): Any? {
     val stR = xaTry({ sysStat(path) })
-    val st = if (vecp(stR) && stR[0] == "ok") stR[1] else null
-    when {
-        st == null -> {
-            return Pair(null, "cannot read " + path + ": file not found")
-        }
-        (nth(3L, st)) != null -> {
-            return Pair(null, "cannot read " + path + ": is a directory")
-        }
-        else -> {
-            val rd = xaTry({ readFile(path) })
-            if (vecp(rd) && rd[0] == "ok") {
-                return Pair(true, rd[1])
-            } else {
-                return Pair(null, "cannot read " + path + ": " + (if (vecp(rd)) rd[1] else rd).toString())
+    if (!(vecp(stR) && stR[0] == "ok")) {
+        return Pair(null, "cannot stat " + path + ": " + (if (vecp(stR)) stR[1] else stR).toString())
+    } else {
+        val st = stR[1]
+        when {
+            st == null -> {
+                return Pair(null, "cannot read " + path + ": file not found")
+            }
+            (nth(3L, st)) != null -> {
+                return Pair(null, "cannot read " + path + ": is a directory")
+            }
+            !((nth(2L, st) and 61440L) == 32768L) -> {
+                return Pair(null, "cannot read " + path + ": not a regular file")
+            }
+            else -> {
+                val rd = xaTry({ readFile(path) })
+                if (vecp(rd) && rd[0] == "ok") {
+                    return Pair(true, rd[1])
+                } else {
+                    return Pair(null, "cannot read " + path + ": " + (if (vecp(rd)) rd[1] else rd).toString())
+                }
             }
         }
     }

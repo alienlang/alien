@@ -539,6 +539,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
+template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline AlVal al_parse_lisp(const std::string&) { return {}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline AlVal al_print_err(const AlVal&) { return nullptr; }
@@ -899,19 +900,25 @@ template <typename A = AlVal, typename B = AlVal>
   return al_cat(al_str(whole), ".", al_str(frac));
 }
 
-/// Checks via sys-stat that a path exists and is not a directory.
-// effects: !fs-ro
+/// Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO.
+// effects: (!fs-ro !try)
 [[nodiscard]] bool xal_regular_file_p(std::string path) {
-  const auto st = al_sys_stat(path);
-  return ((!al_is_null(st)) && (!(al_truthy(al_nth(int64_t{3}, st)))));
+  const auto sr = al_try([=]() -> AlVal {
+    return al_sys_stat(path);
+  });
+  const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
+  return ((!al_is_null(st)) && ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}));
 }
 
-/// Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-// effects: !fs-ro
+/// Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set.
+// effects: (!fs-ro !try)
 [[nodiscard]] bool xal_executable_p(std::string path) {
-  const auto st = al_sys_stat(path);
+  const auto sr = al_try([=]() -> AlVal {
+    return al_sys_stat(path);
+  });
+  const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
   return ((!al_is_null(st)) &&
-    (!(al_truthy(al_nth(int64_t{3}, st)))) &&
+    ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}) &&
     (!((al_nth(int64_t{2}, st) & int64_t{73}) == int64_t{0})));
 }
 

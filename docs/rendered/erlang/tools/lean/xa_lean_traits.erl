@@ -2257,7 +2257,7 @@ xal_t9c_desugar(Forms) ->
 
 %% Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
 %% Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 xal_resolve_lean(Explicit) ->
     case (not (Explicit =:= nil orelse Explicit =:= [])) of
         true ->
@@ -4149,7 +4149,7 @@ xal_st_prelude_job(TmpDir, Suffix, Imports, Body) ->
 
 %% Demand a fresh .olean and reject all warnings and sorryAx before dependent files may import it.
 % local
-% !caps: (!io !fs-ro)
+% !caps: (!io !fs-ro !try)
 % -spec xal_st_check_prelude_result(any(), any()) -> boolean().
 xal_st_check_prelude_result(Job, Ex) ->
     Rc = al_nth(0, Ex),
@@ -4174,7 +4174,7 @@ xal_st_check_prelude_result(Job, Ex) ->
 
 %% Compile a prelude stage that is alone on the critical path.
 % local
-% !caps: (!io !fs-ro !exec)
+% !caps: (!io !fs-ro !exec !try)
 % -spec xal_st_run_prelude_job(any(), any(), any(), any(), any()) -> boolean().
 xal_st_run_prelude_job(LeanBin, TmpDir, Job, Threads, ImportP) ->
     xal_st_check_prelude_result(
@@ -4219,7 +4219,7 @@ xal_st_prelude_sibling_jobs(TmpDir, Parts, Names, Acc) ->
 
 %% Validate every sibling artifact before the aggregate module imports any of them.
 % local
-% !caps: (!io !fs-ro)
+% !caps: (!io !fs-ro !try)
 % -spec xal_st_prelude_siblings_ok_p(any(), any()) -> boolean().
 xal_st_prelude_siblings_ok_p(Jobs, Results) ->
     case (Jobs =:= nil orelse Jobs =:= []) of

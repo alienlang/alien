@@ -744,11 +744,20 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Push a branch condition (optionally inverted), folding negated treed comparisons directly into inverted opcodes.
+/// Push a branch condition (optionally inverted), folding negated treed comparisons and `l.not` directly.
 [[nodiscard]] AlVal xa_be_wasm_push_br_cond(auto cond_op, auto invert_p, auto fx, auto mc, auto acc) {
   const auto tr = al_if(al_eq(xa_air_v_op_tag(cond_op), al_sym("var")), [&]() { return xa_be_wasm_tree_of(xa_air_v_op_arg1(cond_op), fx); }, [&]() { return nullptr; });
   const auto top = al_if(al_is_null(tr), [&]() { return ""; }, [&]() { return al_str(xa_air_inst_op(tr)); });
-  if (al_equal(top, "l.eq") ||
+  if (al_equal(top, "l.not") &&
+    al_equal(xa_be_wasm_tyname(xa_air_v_dst_type(al_head(xa_air_inst_dsts(tr)))), "b1")) {
+    return xa_be_wasm_push_br_cond(
+      al_head(xa_air_inst_args(tr)),
+      (!al_truthy(invert_p)),
+      fx,
+      mc,
+      acc
+    );
+  } else if (al_equal(top, "l.eq") ||
     al_equal(top, "l.ne") ||
     al_equal(top, "l.lt") ||
     al_equal(top, "l.le") ||
@@ -1293,7 +1302,49 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     al_list("__wasm_w12", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
     al_list("__wasm_w13", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
     al_list("__wasm_w14", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w15", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr)
+    al_list("__wasm_w15", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
+    al_list(
+      "__wasm_r01",
+      nullptr,
+      al_list("i64", "i64"),
+      nullptr,
+      al_list(int64_t{126}, int64_t{126})
+    ),
+    al_list(
+      "__wasm_r012",
+      nullptr,
+      al_list("i64", "i64", "i64"),
+      nullptr,
+      al_list(int64_t{126}, int64_t{126}, int64_t{126})
+    ),
+    al_list(
+      "__wasm_r23",
+      nullptr,
+      al_list("i64", "i64"),
+      nullptr,
+      al_list(int64_t{126}, int64_t{126})
+    ),
+    al_list(
+      "__wasm_w01",
+      al_list("i64", "i64"),
+      nullptr,
+      al_list(int64_t{126}, int64_t{126}),
+      nullptr
+    ),
+    al_list(
+      "__wasm_w012",
+      al_list("i64", "i64", "i64"),
+      nullptr,
+      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
+      nullptr
+    ),
+    al_list(
+      "__wasm_w23",
+      al_list("i64", "i64"),
+      nullptr,
+      al_list(int64_t{126}, int64_t{126}),
+      nullptr
+    )
   );
 }
 
@@ -1422,6 +1473,12 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     "__wasm_w13"(xa_be_wasm_wslot_body(int64_t{13})),
     "__wasm_w14"(xa_be_wasm_wslot_body(int64_t{14})),
     "__wasm_w15"(xa_be_wasm_wslot_body(int64_t{15})),
+    "__wasm_r01"(xa_be_wasm_rslot2_body(int64_t{0}, int64_t{1})),
+    "__wasm_r012"(xa_be_wasm_rslot3_body(int64_t{0}, int64_t{1}, int64_t{2})),
+    "__wasm_r23"(xa_be_wasm_rslot2_body(int64_t{2}, int64_t{3})),
+    "__wasm_w01"(xa_be_wasm_wslot2_body(int64_t{0}, int64_t{1})),
+    "__wasm_w012"(xa_be_wasm_wslot3_body(int64_t{0}, int64_t{1}, int64_t{2})),
+    "__wasm_w23"(xa_be_wasm_wslot2_body(int64_t{2}, int64_t{3})),
     "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(nullptr, mc)),
     "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(true, mc)),
     "__wasm_epi_ssp"(al_list(
@@ -1564,7 +1621,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       )
     )),
     "__wasm_memcpy"(al_list(
-      al_list(int64_t{127}, int64_t{127}),
+      al_list(int64_t{126}),
       xa_be_wasm_asm(
         nullptr,
         lget(int64_t{2}),
@@ -1575,30 +1632,25 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         gget(xa_be_wasm_g_memlim()),
         op(int64_t{86}),
         trap_if("rt_wasm_oob_trap", mc),
-        lget(int64_t{0}),
-        call_fn("__wasm_chk1", mc),
-        lset(int64_t{3}),
+        gget(xa_be_wasm_g_memlim()),
+        lget(int64_t{2}),
+        op(int64_t{125}),
+        ltee(int64_t{3}),
         lget(int64_t{0}),
         i64(int64_t{4096}),
         op(int64_t{125}),
-        lget(int64_t{2}),
-        op(int64_t{124}),
-        gget(xa_be_wasm_g_memlim()),
-        op(int64_t{86}),
+        op(int64_t{84}),
         trap_if("rt_wasm_oob_trap", mc),
-        lget(int64_t{1}),
-        call_fn("__wasm_chk1", mc),
-        lset(int64_t{4}),
         lget(int64_t{1}),
         i64(int64_t{4096}),
         op(int64_t{125}),
-        lget(int64_t{2}),
-        op(int64_t{124}),
-        gget(xa_be_wasm_g_memlim()),
-        op(int64_t{86}),
-        trap_if("rt_wasm_oob_trap", mc),
         lget(int64_t{3}),
-        lget(int64_t{4}),
+        op(int64_t{86}),
+        trap_if("rt_wasm_oob_trap", mc),
+        lget(int64_t{0}),
+        op(int64_t{167}),
+        lget(int64_t{1}),
+        op(int64_t{167}),
         lget(int64_t{2}),
         op(int64_t{167}),
         mcopy(),
@@ -1606,7 +1658,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       )
     )),
     "__wasm_memset"(al_list(
-      al_list(int64_t{127}),
+      nullptr,
       xa_be_wasm_asm(
         nullptr,
         lget(int64_t{2}),
@@ -1618,17 +1670,15 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         op(int64_t{86}),
         trap_if("rt_wasm_oob_trap", mc),
         lget(int64_t{0}),
-        call_fn("__wasm_chk1", mc),
-        lset(int64_t{3}),
-        lget(int64_t{0}),
         i64(int64_t{4096}),
         op(int64_t{125}),
-        lget(int64_t{2}),
-        op(int64_t{124}),
         gget(xa_be_wasm_g_memlim()),
+        lget(int64_t{2}),
+        op(int64_t{125}),
         op(int64_t{86}),
         trap_if("rt_wasm_oob_trap", mc),
-        lget(int64_t{3}),
+        lget(int64_t{0}),
+        op(int64_t{167}),
         lget(int64_t{1}),
         lget(int64_t{2}),
         op(int64_t{167}),

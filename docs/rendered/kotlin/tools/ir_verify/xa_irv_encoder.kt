@@ -1416,7 +1416,7 @@ private fun xavCheckCompactEncoding(comp: String, td: String): Pair<Boolean, Str
 }
 
 // Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 private fun xavRunCheckEncVsGasQuiet(comp: String, td: String): Any? {
     val objdump = xavResolveTool("objdump")
     val gas = xavResolveTool("as")
@@ -1546,7 +1546,7 @@ private fun xavCheckAvx2IntEncoding(comp: String, td: String): Pair<Boolean, Str
 }
 
 // Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 fun xavRunCheckEncoderQuiet(comp: String, td: String): Any? {
     val (ok, msg) = xavCheckCompactEncoding(comp, td)
     if (ok == null) {
@@ -1572,7 +1572,7 @@ fun xavRunCheckEncoderQuiet(comp: String, td: String): Any? {
 }
 
 // Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 fun xavRunCheckEncoder(comp: String, td: String): Any? {
     val (ok, msg, skipMsg) = xavRunCheckEncoderQuiet(comp, td)
     if (skipMsg != null) {

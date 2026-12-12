@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 6 structs | 0 effectful]
+// [Alien pure view (js) | 78 fns, 6 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1395,7 +1395,21 @@ function acr_h3_qpack__intTruncatedP(s, off, n) {
   return acr_h3_qpack__intTruncatedBoundedP(s, off, n, acr_h3_qpack__qintMax());
 }
 
-/** True when a string literal starting at off is truncated and its declared length fits in max-len. */
+/**
+ * Maximum wire bytes for a string literal of at most max-len decoded bytes.
+ * When the Huffman H bit (bit n) is set, RFC 7541 Appendix B codes use up to 30 bits/byte + 7 pad bits.
+ */
+// local
+/** @param {string} s @param {bigint} off @param {bigint} n @param {bigint} maxLen @returns {bigint} */
+function acr_h3_qpack__strWireMax(s, off, n, maxLen) {
+  if (((off >= 0n) && (off < al_len(s)) && (!((al_at(s, off) & al_wrap((1n << (n & 63n)))) === 0n)))) {
+    return al_wrap(al_div(al_wrap((al_wrap((maxLen * 30n)) + 7n)), 8n));
+  } else {
+    return maxLen;
+  }
+}
+
+/** True when a string literal starting at off is truncated and its declared wire length fits in str-wire-max. */
 // local
 /** @param {string} s @param {bigint} off @param {bigint} n @param {bigint} maxLen @returns {boolean} */
 function acr_h3_qpack__strTruncatedP(s, off, n, maxLen) {
@@ -1404,13 +1418,14 @@ function acr_h3_qpack__strTruncatedP(s, off, n, maxLen) {
   } else if ((off >= al_len(s))) {
     return true;
   } else {
+    const wmax = acr_h3_qpack__strWireMax(s, off, n, maxLen);
     const r = acr_h3_qpack__qpackDecodeInt(s, off, n);
     if ((r === null)) {
-      return acr_h3_qpack__intTruncatedBoundedP(s, off, n, maxLen);
+      return acr_h3_qpack__intTruncatedBoundedP(s, off, n, wmax);
     } else {
       return (
         al_bool((head(r) >= 0n)) &&
-        (al_bool((head(r) <= maxLen)) && al_bool((head(r) > al_wrap((al_len(s) - tail(r))))))
+        (al_bool((head(r) <= wmax)) && al_bool((head(r) > al_wrap((al_len(s) - tail(r))))))
       );
     }
   }
@@ -1438,7 +1453,7 @@ function acr_h3_qpack__encRefName(tbl, isSt, idx) {
 
 /**
  * Minimum total buffer length needed for a string literal at off (plus tail following bytes),
- * 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+ * 0 when all bytes are already present, or -1 if invalid/oversized for str-wire-max.
  */
 // local
 /** @param {string} s @param {bigint} off @param {bigint} n @param {bigint} maxLen @param {bigint} tail_2 @returns {bigint} */
@@ -1449,9 +1464,10 @@ function acr_h3_qpack__strNeedBytes(s, off, n, maxLen, tail_2) {
   } else if ((off >= slen)) {
     return al_wrap((off + al_wrap((1n + tail_2))));
   } else {
+    const wmax = acr_h3_qpack__strWireMax(s, off, n, maxLen);
     const r = acr_h3_qpack__qpackDecodeInt(s, off, n);
     if ((r === null)) {
-      if (al_truthy(acr_h3_qpack__intTruncatedBoundedP(s, off, n, maxLen))) {
+      if (al_truthy(acr_h3_qpack__intTruncatedBoundedP(s, off, n, wmax))) {
         return al_wrap((slen + 1n));
       } else {
         return -1n;
@@ -1459,7 +1475,7 @@ function acr_h3_qpack__strNeedBytes(s, off, n, maxLen, tail_2) {
     } else {
       const dlen = head(r);
       const start = tail(r);
-      if (((dlen < 0n) || (dlen > maxLen))) {
+      if (((dlen < 0n) || (dlen > wmax))) {
         return -1n;
       } else {
         const need = al_wrap((al_wrap((start + dlen)) + tail_2));
@@ -1788,7 +1804,7 @@ function acr_h3_qpack__decStreamLoop(tbl, buf, off) {
           return acr_h3_qpack__makeQpackstreamres(tbl, "", 514n);
         }
       } else if (((head(r) <= 0n) ||
-        (al_wrap((acr_h3_qpack__qpacktableKnownReceived(tbl) + head(r))) > acr_h3_qpack__qpacktableInsertCount(tbl)))) {
+        (head(r) > al_wrap((acr_h3_qpack__qpacktableInsertCount(tbl) - acr_h3_qpack__qpacktableKnownReceived(tbl)))))) {
         return acr_h3_qpack__makeQpackstreamres(tbl, "", 514n);
       } else {
         return acr_h3_qpack__decStreamLoop(acr_h3_qpack__qpacktableWithKnownReceived(

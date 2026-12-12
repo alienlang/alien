@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 6 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 6 structs | 0 effectful]
 package acr_h3_qpack
 
 // Alien semantics helpers used below
@@ -1160,7 +1160,18 @@ func intTruncatedP(s string, off int64, n int64) bool {
 	return intTruncatedBoundedP(s, off, n, qintMax())
 }
 
-// True when a string literal starting at off is truncated and its declared length fits in max-len.
+// Maximum wire bytes for a string literal of at most max-len decoded bytes.
+// When the Huffman H bit (bit n) is set, RFC 7541 Appendix B codes use up to 30 bits/byte + 7 pad bits.
+// local
+func strWireMax(s string, off int64, n int64, maxLen int64) int64 {
+	if ((off >= 0) && (off < alLen(s)) && (!((alAt(s, off) & alWrap(alShl(1, n))) == 0))) {
+		return alWrap(alDiv(alWrap((alWrap((maxLen * 30)) + 7)), 8))
+	} else {
+		return maxLen
+	}
+}
+
+// True when a string literal starting at off is truncated and its declared wire length fits in str-wire-max.
 // local
 func strTruncatedP(s string, off int64, n int64, maxLen int64) bool {
 	if (maxLen < 0) {
@@ -1168,11 +1179,12 @@ func strTruncatedP(s string, off int64, n int64, maxLen int64) bool {
 	} else if (off >= alLen(s)) {
 		return true
 	} else {
+		wmax := strWireMax(s, off, n, maxLen)
 		r := qpackDecodeInt(s, off, n)
 		if (r == nil) {
-			return intTruncatedBoundedP(s, off, n, maxLen)
+			return intTruncatedBoundedP(s, off, n, wmax)
 		} else {
-			return ((alHead(r) >= 0) && (alHead(r) <= maxLen) && (alHead(r) > alWrap((alLen(s) - alTail(r)))))
+			return ((alHead(r) >= 0) && (alHead(r) <= wmax) && (alHead(r) > alWrap((alLen(s) - alTail(r)))))
 		}
 	}
 }
@@ -1197,7 +1209,7 @@ func encRefName(tbl QpackTable, isSt bool, idx int64) *string {
 }
 
 // Minimum total buffer length needed for a string literal at off (plus tail following bytes),
-// 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+// 0 when all bytes are already present, or -1 if invalid/oversized for str-wire-max.
 // local
 func strNeedBytes(s string, off int64, n int64, maxLen int64, tail int64) int64 {
 	slen := alLen(s)
@@ -1206,9 +1218,10 @@ func strNeedBytes(s string, off int64, n int64, maxLen int64, tail int64) int64 
 	} else if (off >= slen) {
 		return alWrap((off + alWrap((1 + tail))))
 	} else {
+		wmax := strWireMax(s, off, n, maxLen)
 		r := qpackDecodeInt(s, off, n)
 		if (r == nil) {
-			if alTruthy(intTruncatedBoundedP(s, off, n, maxLen)) {
+			if alTruthy(intTruncatedBoundedP(s, off, n, wmax)) {
 				return alWrap((slen + 1))
 			} else {
 				return -1
@@ -1216,7 +1229,7 @@ func strNeedBytes(s string, off int64, n int64, maxLen int64, tail int64) int64 
 		} else {
 			dlen := alHead(r)
 			start := alTail(r)
-			if ((dlen < 0) || (dlen > maxLen)) {
+			if ((dlen < 0) || (dlen > wmax)) {
 				return -1
 			} else {
 				need := alWrap((alWrap((start + dlen)) + tail))
@@ -1529,7 +1542,7 @@ func decStreamLoop(tbl QpackTable, buf string, off int64) QpackStreamRes {
 					return makeQpackstreamres(tbl, "", 514)
 				}
 			} else if ((alHead(r) <= 0) ||
-				(alWrap((qpacktableKnownReceived(tbl) + alHead(r))) > qpacktableInsertCount(tbl))) {
+				(alHead(r) > alWrap((qpacktableInsertCount(tbl) - qpacktableKnownReceived(tbl))))) {
 				return makeQpackstreamres(tbl, "", 514)
 			} else {
 				return decStreamLoop(

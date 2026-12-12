@@ -3754,6 +3754,14 @@ func xaAirOptLlArgFacts(opnd any, valtbl any, blocks any) any {
 					alEq(xaAirVOpTag(alHead(as)), alSym("imm-i")) &&
 					alTruthy(xaAirLFixnumFits(xaAirVOpArg1(alHead(as))))) {
 					return []any{"range", xaAirVOpArg1(alHead(as)), xaAirVOpArg1(alHead(as))}
+				} else if (alEqual(op, "l.fix.word") &&
+					pairp(as) &&
+					alEq(xaAirVOpTag(alHead(as)), alSym("imm-i")) &&
+					alTruthy(xaAirS3FixnumP(xaAirVOpArg1(alHead(as)))) &&
+					((xaAirVOpArg1(alHead(as)) & 7) == 0) &&
+					alTruthy(xaAirLFixnumFits(alDiv(xaAirVOpArg1(alHead(as)), 8)))) {
+					kv := alDiv(xaAirVOpArg1(alHead(as)), 8)
+					return []any{"range", kv, kv}
 				} else {
 					return xaAirOptHDefProvenFact(op, as)
 				}
@@ -3772,7 +3780,6 @@ func xaAirOptLlArgFacts(opnd any, valtbl any, blocks any) any {
 	}
 }
 
-// local
 func xaAirOptLlFactsCoverP(need any, have any) any {
 	if (need == nil) {
 		return true
@@ -4210,7 +4217,6 @@ func xaAirOptLlApply(fn any, hit any) any {
 }
 
 // Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget.
-// local
 func xaAirOptLlFnLoop(fn any, cands any, rem int64, budget int64) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)

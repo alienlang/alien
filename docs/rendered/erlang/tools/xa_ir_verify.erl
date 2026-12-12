@@ -491,7 +491,7 @@ xav_file_imports_p(Lp) ->
 
 %% Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 %% binary, like every other default helper of this tool).
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xav_sibling_cli(string()) -> string() | nil.
 xav_sibling_cli(Comp) ->
     I = xav_last_slash(Comp, al_wrap((al_len(Comp) - 1))),
@@ -513,7 +513,7 @@ xav_sibling_cli(Comp) ->
 
 %% Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 %% repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xav_lib_dir(xai_cfg_map()) -> string() | nil.
 xav_lib_dir(Cfg) ->
     case (not al_null(maps:get("lib-dir", Cfg, nil))) of
@@ -528,8 +528,12 @@ xav_lib_dir(Cfg) ->
                 true -> (al_sub(Sd, 0, I) ++ "/lib");
                 false -> ""
             end,
-            St = case (al_len(P) > 0) of
-                true -> sys_stat(P);
+            Sr = case (al_len(P) > 0) of
+                true -> al_try(fun() -> sys_stat(P) end);
+                false -> nil
+            end,
+            St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+                true -> al_at(Sr, 1);
                 false -> nil
             end,
             case ((not (St =:= nil orelse St =:= [])) andalso al_truthy(al_nth(3, St))) of
@@ -771,16 +775,25 @@ xav_ct_add_annots(Cfg) ->
         true -> al_cons(true, Cfg);
         false -> case ((F =:= nil orelse F =:= []) orelse (not al_truthy(xav_file_exists_p(F)))) of
             true -> al_cons(nil, "--ct-check-all requires an existing --file <aln>");
-            false -> {values, Specs, Decl, Orph} = xav_ct_annots(xav_split_lines(read_file(F)), 0, 0, "", nil, nil, nil, 0),
-            case (Orph < 0) of
-                true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(al_wrap((0 - Orph))) ++ ": empty ';; ct-check:' annotation or a second " ++ "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')"));
-                false -> case (Orph > 0) of
-                    true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(Orph) ++ ": ct-check / ct-declassify annotation is not attached to a " ++ "(def name ...) or (def- name ...) header (the docblock must end directly above it)"));
-                    false -> case (Specs =:= nil orelse Specs =:= []) of
-                        true -> al_cons(nil, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " ++ F));
-                        false -> al_cons(true, al_put(al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), Specs)), "ct-declass", xav_append_fast(Decl, maps:get("ct-declass", Cfg, nil))))
+            false -> Rf = al_try(fun() -> read_file(F) end),
+            case (not ((is_tuple(Rf) andalso element(1, Rf) =:= al_vec) andalso (al_at(Rf, 0) =:= ok))) of
+                true ->
+                    al_cons(nil, ("--ct-check-all: cannot read " ++ F ++ ": " ++ al_str(case (is_tuple(Rf) andalso element(1, Rf) =:= al_vec) of
+    true -> al_at(Rf, 1);
+    false -> Rf
+end)));
+                false ->
+                    {values, Specs, Decl, Orph} = xav_ct_annots(xav_split_lines(al_at(Rf, 1)), 0, 0, "", nil, nil, nil, 0),
+                    case (Orph < 0) of
+                        true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(al_wrap((0 - Orph))) ++ ": empty ';; ct-check:' annotation or a second " ++ "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')"));
+                        false -> case (Orph > 0) of
+                            true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(Orph) ++ ": ct-check / ct-declassify annotation is not attached to a " ++ "(def name ...) or (def- name ...) header (the docblock must end directly above it)"));
+                            false -> case (Specs =:= nil orelse Specs =:= []) of
+                                true -> al_cons(nil, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " ++ F));
+                                false -> al_cons(true, al_put(al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), Specs)), "ct-declass", xav_append_fast(Decl, maps:get("ct-declass", Cfg, nil))))
+                            end
+                        end
                     end
-                end
             end
         end
     end.
@@ -887,22 +900,28 @@ xav_run_elf_mir_mode(Cfg, T0) ->
         al_truthy(maps:get("ct-specs", Cfg, nil)) orelse
         al_truthy(maps:get("ct-all", Cfg, nil))) of
         true -> xav_err("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode");
-        false -> case (not al_truthy(xav_executable_p(Comp))) of
-            true -> xav_err(("encoder compiler not executable: " ++ Comp));
-            false -> Td = xav_mktemp_dir(),
-            case (not al_truthy(al_car(Td))) of
-                true -> xav_err(al_cdr(Td));
-                false ->
-                    Err = xav_elf_bind_files(Elf, Mir, Comp, al_cdr(Td)),
-                    xav_finish(
-                        al_cdr(Td),
-                        T0,
-                        (Err =:= ""),
-                        case (Err =:= "") of
-                            true -> "packed ELF text and jump-table bytes match verified MIR";
-                            false -> Err
-                        end
-                    )
+        false -> case (not al_truthy(xav_file_exists_p(Elf))) of
+            true -> xav_err(("ELF file not found: " ++ Elf));
+            false -> case (not al_truthy(xav_file_exists_p(Mir))) of
+                true -> xav_err(("MIR dump not found: " ++ Mir));
+                false -> case (not al_truthy(xav_executable_p(Comp))) of
+                    true -> xav_err(("encoder compiler not executable: " ++ Comp));
+                    false -> Td = xav_mktemp_dir(),
+                    case (not al_truthy(al_car(Td))) of
+                        true -> xav_err(al_cdr(Td));
+                        false ->
+                            Err = xav_elf_bind_files(Elf, Mir, Comp, al_cdr(Td)),
+                            xav_finish(
+                                al_cdr(Td),
+                                T0,
+                                (Err =:= ""),
+                                case (Err =:= "") of
+                                    true -> "packed ELF text and jump-table bytes match verified MIR";
+                                    false -> Err
+                                end
+                            )
+                    end
+                end
             end
         end
     end.
@@ -911,7 +930,7 @@ xav_run_elf_mir_mode(Cfg, T0) ->
 %% (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
 %% `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
 % local
-% !caps: (!io !fs-ro !exec)
+% !caps: (!io !fs-ro !exec !try)
 % -spec xav_run_x64_edge_table_mode(xai_cfg_map(), any()) -> integer().
 xav_run_x64_edge_table_mode(Cfg, T0) ->
     Rows = xav_x64_lower_edges(),
@@ -921,9 +940,13 @@ xav_run_x64_edge_table_mode(Cfg, T0) ->
         true -> xav_fpre_decoder_unit_tests();
         false -> ""
     end,
-    Lay = case ((Img =:= nil orelse Img =:= []) orelse (not al_truthy(xav_file_exists_p(Img)))) of
+    ImgRf = case ((Img =:= nil orelse Img =:= []) orelse (not al_truthy(xav_file_exists_p(Img)))) of
         true -> nil;
-        false -> xav_elf_image_layout(read_file(Img))
+        false -> al_try(fun() -> read_file(Img) end)
+    end,
+    Lay = case ((is_tuple(ImgRf) andalso element(1, ImgRf) =:= al_vec) andalso (al_at(ImgRf, 0) =:= ok)) of
+        true -> xav_elf_image_layout(al_at(ImgRf, 1));
+        false -> nil
     end,
     Err = case (not (Err0 =:= "")) of
         true -> Err0;

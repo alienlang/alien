@@ -527,7 +527,7 @@ function xavFileImportsP(lp) {
  * Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
  * binary, like every other default helper of this tool).
  */
-/** @param {string} comp @caps (!fs-ro !exec) @returns {(string | null)} */
+/** @param {string} comp @caps (!fs-ro !exec !try) @returns {(string | null)} */
 function xavSiblingCli(comp) {
   const i = xavLastSlash(comp, al_wrap((al_len(comp) - 1n)));
   const p1 = ((i > 0n) ? (al_sub(comp, 0n, i) + "/alien") : ((i === 0n) ? "/alien" : ""));
@@ -545,7 +545,7 @@ function xavSiblingCli(comp) {
  * Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
  * repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
  */
-/** @param {XaiCfgMap} cfg @caps (!fs-ro !exec) @returns {(string | null)} */
+/** @param {XaiCfgMap} cfg @caps (!fs-ro !exec !try) @returns {(string | null)} */
 function xavLibDir(cfg) {
   if ((!((cfg.get("lib-dir") ?? null) === null))) {
     return (cfg.get("lib-dir") ?? null);
@@ -553,7 +553,16 @@ function xavLibDir(cfg) {
     const sd = xavSelfDir();
     const i = ((sd === null) ? -1n : xavLastSlash(sd, al_wrap((al_len(sd) - 1n))));
     const p = ((i > 0n) ? (al_sub(sd, 0n, i) + "/lib") : "");
-    const st = ((al_len(p) > 0n) ? sysStat(p) : null);
+    const sr = (
+      (al_len(p) > 0n)
+        ? xaTry(
+          (() => {
+            return sysStat(p);
+          })
+        )
+        : null
+    );
+    const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
     if (((!(st === null)) && al_truthy(nth(3n, st)))) {
       return p;
     } else {
@@ -771,24 +780,33 @@ function xavCtAddAnnots(cfg) {
   } else if (((f === null) || (!al_truthy(xavFileExistsP(f))))) {
     return cons(null, "--ct-check-all requires an existing --file <aln>");
   } else {
-    const [specs, decl, orph] = xavCtAnnots(xavSplitLines(readFile(f)), 0n, 0n, "", null, null, null, 0n);
-    if ((orph < 0n)) {
-      return cons(
-        null,
-        ("--ct-check-all: " + f + ":" + al_str(al_wrap((0n - orph))) + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
-      );
-    } else if ((orph > 0n)) {
-      return cons(
-        null,
-        ("--ct-check-all: " + f + ":" + al_str(orph) + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
-      );
-    } else if ((specs === null)) {
-      return cons(null, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " + f));
+    const rf = xaTry(
+      (() => {
+        return readFile(f);
+      })
+    );
+    if ((!(vecp(rf) && al_eq(al_at(rf, 0n), sym("ok"))))) {
+      return cons(null, ("--ct-check-all: cannot read " + f + ": " + al_str((vecp(rf) ? al_at(rf, 1n) : rf))));
     } else {
-      return cons(
-        true,
-        mapPut(mapPut(cfg, "ct-specs", xavAppendFast((cfg.get("ct-specs") ?? null), specs)), "ct-declass", xavAppendFast(decl, (cfg.get("ct-declass") ?? null)))
-      );
+      const [specs, decl, orph] = xavCtAnnots(xavSplitLines(al_at(rf, 1n)), 0n, 0n, "", null, null, null, 0n);
+      if ((orph < 0n)) {
+        return cons(
+          null,
+          ("--ct-check-all: " + f + ":" + al_str(al_wrap((0n - orph))) + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
+        );
+      } else if ((orph > 0n)) {
+        return cons(
+          null,
+          ("--ct-check-all: " + f + ":" + al_str(orph) + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
+        );
+      } else if ((specs === null)) {
+        return cons(null, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " + f));
+      } else {
+        return cons(
+          true,
+          mapPut(mapPut(cfg, "ct-specs", xavAppendFast((cfg.get("ct-specs") ?? null), specs)), "ct-declass", xavAppendFast(decl, (cfg.get("ct-declass") ?? null)))
+        );
+      }
     }
   }
 }
@@ -877,6 +895,10 @@ function xavRunElfMirMode(cfg, t0) {
     al_truthy((cfg.get("ct-specs") ?? null)) ||
     al_truthy((cfg.get("ct-all") ?? null)))) {
     return xavErr("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode");
+  } else if ((!al_truthy(xavFileExistsP(elf)))) {
+    return xavErr(("ELF file not found: " + elf));
+  } else if ((!al_truthy(xavFileExistsP(mir)))) {
+    return xavErr(("MIR dump not found: " + mir));
   } else if ((!al_truthy(xavExecutableP(comp)))) {
     return xavErr(("encoder compiler not executable: " + comp));
   } else {
@@ -896,16 +918,25 @@ function xavRunElfMirMode(cfg, t0) {
  * `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
  */
 // local
-/** @param {XaiCfgMap} cfg @caps (!io !fs-ro !exec) @returns {bigint} */
+/** @param {XaiCfgMap} cfg @caps (!io !fs-ro !exec !try) @returns {bigint} */
 function xavRunX64EdgeTableMode(cfg, t0) {
   const rows = xavX64LowerEdges();
   const err0 = xavX64LowerEdgesErr(rows);
   const img = (cfg.get("image") ?? null);
   const uerr = ((al_equal(err0, "") && (img === null)) ? xavFpreDecoderUnitTests() : "");
-  const lay = (
+  const imgRf = (
     ((img === null) || (!al_truthy(xavFileExistsP(img))))
       ? null
-      : xavElfImageLayout(readFile(img))
+      : xaTry(
+        (() => {
+          return readFile(img);
+        })
+      )
+  );
+  const lay = (
+    (vecp(imgRf) && al_eq(al_at(imgRf, 0n), sym("ok")))
+      ? xavElfImageLayout(al_at(imgRf, 1n))
+      : null
   );
   const err = ((!(al_equal(err0, ""))) ? err0 : ((!(al_equal(uerr, ""))) ? uerr : (((!(img === null)) && ((lay === null) || (al_at(lay, 0n) === 0n))) ? ("unsupported linked image layout: " + img) : "")));
   print(

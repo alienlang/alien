@@ -4556,7 +4556,12 @@ xa_air_ptw_replace_b0(Blocks, I, Nb, Nb0, Acc) ->
 % local
 xa_air_ptw_twin_attrs(Attrs, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
-        true -> lists:reverse(Acc);
+        true ->
+            Res = lists:reverse(Acc),
+            case al_truthy(xa_air_v_has_attr_p(Res, "mod-local")) of
+                true -> Res;
+                false -> al_cons("mod-local", Res)
+            end;
         false ->
             A = al_car(Attrs),
             case ((A =:= "entry") orelse (A =:= "ffi-export")) of

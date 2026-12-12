@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -376,6 +376,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -413,6 +420,19 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -509,6 +529,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] bool xav_amir_user_ns_p(std::string lbl, std::string ns);
 template <typename V = AlVal>
 [[nodiscard]] AlVal xav_amir_check_inst_labels(std::vector<AlVal> ins, std::string fn_name, int64_t idx, std::unordered_map<std::string, V> local_lbls, XaiStrSet fn_entries, XaiStrSet code_lbls, bool strict_p, auto op, int64_t alen);
+[[nodiscard]] std::vector<AlVal> xav_amir_fpx_jtbl_lbls(auto lbls, AlMap l2i, std::vector<AlVal> acc);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_amir_rw_masks(auto ins);
 [[nodiscard]] int64_t xav_amir_nhr_pro_hdr_loop(std::vector<AlVal> insts, int64_t acc);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_update_vkind_b(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, int64_t rsp, bool framed, bool has_pushi, int64_t nslots, int64_t amask, int64_t aux, int64_t vk, XaiRslotsMap rslots, int64_t nfx, XaiStrSet code_lbls, XaiFpMap fpm, int64_t cd);
 [[nodiscard]] std::string xav_amir_cslot_write_err(std::vector<AlVal> ins, int64_t e, int64_t w, XaiFpMap fpm, bool hlbl_p);
@@ -1412,12 +1434,7 @@ template <typename V = AlVal>
           case int64_t{225}:
           case int64_t{226}:
           {
-            return al_or(
-              xav_check_fpx_inst(ins, fn_name, idx, op, alen),
-              [&]() -> AlVal {
-                return al_if(xav_bopts_fpx_p(bopts), [&]() { return nullptr; }, [&]() { return al_cat(fn_name, "@", al_str(idx), ": numeric SIMD opcode requires byte-grounded CPU feature evidence"); });
-              }
-            );
+            return xav_check_fpx_inst(ins, fn_name, idx, op, alen);
           }
           case int64_t{217}:
           case int64_t{218}:
@@ -2005,6 +2022,536 @@ template <typename V = AlVal>
         bopts
       );
     }
+  }
+}
+
+/// True when `insts` contains any FMA3/F16C opcode (`215`, `216`, `225`, `226`) requiring CPU feature guard proof.
+// local
+[[nodiscard]] bool xav_amir_has_fpx_op_p(std::vector<AlVal> insts) {
+  if (al_list_empty(insts)) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto op = al_head(al_head(insts));
+    return ((op == int64_t{215}) ||
+      (op == int64_t{216}) ||
+      (op == int64_t{225}) ||
+      (op == int64_t{226}));
+  }())) {
+    return true;
+  } else {
+    return xav_amir_has_fpx_op_p(al_tail(insts));
+  }
+}
+
+/// Read GPR `r`'s 2-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`) from packed mask `rm`.
+// local
+[[nodiscard]] int64_t xav_fpx_rm_get(int64_t rm, int64_t r) {
+  return (al_shr(rm, al_shl(r, int64_t{1})) & int64_t{3});
+}
+
+/// Set GPR `r`'s 2-bit feature-flag tag in packed mask `rm` to `v` (`0..2`).
+// local
+[[nodiscard]] int64_t xav_fpx_rm_set(int64_t rm, int64_t r, int64_t v) {
+  const auto sh = al_shl(r, int64_t{1});
+  return ((rm & (al_shl(int64_t{3}, sh) ^ int64_t{4294967295LL})) | al_shl(v, sh));
+}
+
+/// Clear every GPR in `wmask` from packed 32-bit feature-flag register map `rm`.
+// local
+[[nodiscard]] int64_t xav_fpx_rm_clr_mask(int64_t rm, int64_t wmask, int64_t r) {
+  if ((rm == int64_t{0}) || (wmask == int64_t{0}) || (r >= int64_t{16})) {
+    return rm;
+  } else if ((wmask & int64_t{1}) == int64_t{0}) {
+    return xav_fpx_rm_clr_mask(rm, al_shr(wmask, int64_t{1}), al_fx_add(r, int64_t{1}));
+  } else {
+    return xav_fpx_rm_clr_mask(
+      xav_fpx_rm_set(rm, r, int64_t{0}),
+      al_shr(wmask, int64_t{1}),
+      al_fx_add(r, int64_t{1})
+    );
+  }
+}
+
+/// Pointwise intersection of two packed feature-flag register maps `ra` and `rb`.
+// local
+[[nodiscard]] int64_t xav_fpx_rm_meet(int64_t ra, int64_t rb, int64_t r, int64_t acc) {
+  if ((ra == int64_t{0}) || (rb == int64_t{0}) || (r >= int64_t{16})) {
+    return acc;
+  } else {
+    const auto va = xav_fpx_rm_get(ra, r);
+    const auto vb = xav_fpx_rm_get(rb, r);
+    return xav_fpx_rm_meet(
+      ra,
+      rb,
+      al_fx_add(r, int64_t{1}),
+      al_if(((va > int64_t{0}) && (va == vb)), [&]() { return xav_fpx_rm_set(acc, r, va); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
+// local
+[[nodiscard]] AlMap xav_fpx_sm_meet(AlMap a, AlMap b, std::vector<AlVal> ks, AlMap acc) {
+  if (al_list_empty(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    const auto va = al_get(a, k);
+    const auto vb = al_get(b, k);
+    return xav_fpx_sm_meet(
+      a,
+      b,
+      al_tail(ks),
+      al_if(((!al_is_null(va)) && al_equal(va, vb)), [&]() { return al_put(acc, k, va); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
+// local
+[[nodiscard]] AlMap xav_fpx_sm_kill(AlMap sm, std::vector<AlVal> ks, int64_t wdisp, AlMap acc) {
+  if (al_list_empty(ks)) {
+    return acc;
+  } else {
+    const auto d = al_head(ks);
+    return xav_fpx_sm_kill(
+      sm,
+      al_tail(ks),
+      wdisp,
+      al_if(((d < al_fx_add(wdisp, int64_t{8})) && (al_fx_add(d, int64_t{8}) > wdisp)), [&]() { return acc; }, [&]() { return al_put(acc, d, al_get(sm, d)); })
+    );
+  }
+}
+
+/// True when MIR opcode `op` never modifies EFLAGS on x86-64.
+// local
+[[nodiscard]] bool xav_fpx_keep_flags_p(int64_t op) {
+  const auto xar_case_k = op;
+  switch (al_int(xar_case_k)) {
+    case int64_t{0}:
+    case int64_t{1}:
+    case int64_t{2}:
+    case int64_t{3}:
+    case int64_t{4}:
+    case int64_t{5}:
+    case int64_t{6}:
+    case int64_t{7}:
+    case int64_t{14}:
+    case int64_t{15}:
+    case int64_t{16}:
+    case int64_t{17}:
+    case int64_t{18}:
+    case int64_t{19}:
+    case int64_t{79}:
+    case int64_t{80}:
+    case int64_t{142}:
+    {
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+/// True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
+// local
+[[nodiscard]] bool xav_fpx_keep_sm_p(int64_t op) {
+  const auto xar_case_k = op;
+  switch (al_int(xar_case_k)) {
+    case int64_t{0}:
+    case int64_t{1}:
+    case int64_t{2}:
+    case int64_t{4}:
+    case int64_t{5}:
+    case int64_t{6}:
+    case int64_t{7}:
+    case int64_t{10}:
+    case int64_t{11}:
+    case int64_t{12}:
+    case int64_t{13}:
+    case int64_t{14}:
+    case int64_t{15}:
+    case int64_t{16}:
+    case int64_t{22}:
+    case int64_t{23}:
+    case int64_t{24}:
+    case int64_t{25}:
+    case int64_t{26}:
+    case int64_t{27}:
+    case int64_t{28}:
+    case int64_t{29}:
+    case int64_t{30}:
+    case int64_t{31}:
+    case int64_t{32}:
+    case int64_t{33}:
+    case int64_t{34}:
+    case int64_t{35}:
+    case int64_t{36}:
+    case int64_t{76}:
+    case int64_t{79}:
+    case int64_t{80}:
+    case int64_t{82}:
+    case int64_t{83}:
+    case int64_t{85}:
+    case int64_t{86}:
+    case int64_t{87}:
+    case int64_t{88}:
+    case int64_t{89}:
+    case int64_t{90}:
+    case int64_t{91}:
+    case int64_t{92}:
+    case int64_t{93}:
+    case int64_t{94}:
+    case int64_t{95}:
+    case int64_t{97}:
+    case int64_t{140}:
+    case int64_t{141}:
+    case int64_t{163}:
+    case int64_t{215}:
+    case int64_t{216}:
+    case int64_t{217}:
+    case int64_t{218}:
+    case int64_t{219}:
+    case int64_t{220}:
+    case int64_t{221}:
+    case int64_t{222}:
+    case int64_t{223}:
+    case int64_t{224}:
+    case int64_t{225}:
+    case int64_t{226}:
+    {
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+/// Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_amir_fpx_step(std::vector<AlVal> st, std::vector<AlVal> ins) {
+  const auto op = al_head(ins);
+  const auto gm = al_at_c<0>(st);
+  const auto rm = al_at_c<1>(st);
+  const auto sm = al_at_c<2>(st);
+  const auto cc = al_at_c<3>(st);
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{0}:
+      {
+        return st;
+      }
+      case int64_t{16}:
+      {
+        const auto d = xav_i1(ins);
+        const auto lbl = xav_i2(ins);
+        const auto fid = [&]() -> AlVal {
+          if (al_equal(lbl, "rt_has_avx2_fma")) {
+            return int64_t{1};
+          } else if (al_equal(lbl, "rt_has_f16c")) {
+            return int64_t{2};
+          } else {
+            return int64_t{0};
+          }
+        }();
+        const auto sm1 = al_if(((d == int64_t{4}) || (d == int64_t{5})), [&]() { return AlMap{}; }, [&]() { return sm; });
+        return std::vector<AlVal>{gm, xav_fpx_rm_set(rm, d, fid), sm1, cc};
+      }
+      case int64_t{1}:
+      {
+        const auto d = xav_i1(ins);
+        const auto s = xav_i2(ins);
+        const auto sm1 = al_if(((d == int64_t{4}) || (d == int64_t{5})), [&]() { return AlMap{}; }, [&]() { return sm; });
+        return std::vector<AlVal>{gm, xav_fpx_rm_set(rm, d, xav_fpx_rm_get(rm, s)), sm1, cc};
+      }
+      case int64_t{3}:
+      {
+        const auto b = xav_i1(ins);
+        const auto disp = xav_i2(ins);
+        const auto s = xav_i3(ins);
+        if ((b == int64_t{5}) && al_truthy(fixnump(disp))) {
+          const auto v = xav_fpx_rm_get(rm, s);
+          const auto sm0 = al_if((al_len(sm) == int64_t{0}), [&]() { return sm; }, [&]() { return xav_fpx_sm_kill(sm, al_map_keys(sm), disp, {}); });
+          return std::vector<AlVal>{
+            gm,
+            rm,
+            al_if((v > int64_t{0}), [&]() { return al_put(sm0, disp, v); }, [&]() { return sm0; }),
+            cc,
+          };
+        } else {
+          return std::vector<AlVal>{gm, rm, AlMap{}, cc};
+        }
+      }
+      case int64_t{2}:
+      {
+        const auto d = xav_i1(ins);
+        const auto b = xav_i2(ins);
+        const auto disp = xav_i3(ins);
+        const auto v = al_if(((b == int64_t{5}) && al_truthy(fixnump(disp))), [&]() { return al_map_get_or(sm, disp, int64_t{0}); }, [&]() { return int64_t{0}; });
+        const auto sm1 = al_if(((d == int64_t{4}) || (d == int64_t{5})), [&]() { return AlMap{}; }, [&]() { return sm; });
+        return std::vector<AlVal>{gm, xav_fpx_rm_set(rm, d, v), sm1, cc};
+      }
+      case int64_t{28}:
+      {
+        const auto r1 = xav_i1(ins);
+        const auto r2 = xav_i2(ins);
+        return std::vector<AlVal>{
+          gm,
+          rm,
+          sm,
+          al_if(al_equal(r1, r2), [&]() { return xav_fpx_rm_get(rm, r1); }, [&]() { return int64_t{0}; }),
+        };
+      }
+      case int64_t{10}:
+      {
+        return std::vector<AlVal>{
+          gm,
+          rm,
+          sm,
+          al_if(al_equal(xav_i2(ins), int64_t{0}), [&]() { return xav_fpx_rm_get(rm, xav_i1(ins)); }, [&]() { return int64_t{0}; }),
+        };
+      }
+      case int64_t{9}:
+      case int64_t{59}:
+      {
+        return std::vector<AlVal>{gm, int64_t{0}, AlMap{}, int64_t{0}};
+      }
+      default: break;
+    }
+  }
+  const auto [_rm, wmask, _xr, _xw] = xav_amir_rw_masks(ins);
+  const auto rm1 = xav_fpx_rm_clr_mask(rm, wmask, int64_t{0});
+  const auto sm1 = al_if((((wmask & int64_t{48}) == int64_t{0}) && xav_fpx_keep_sm_p(op)), [&]() { return sm; }, [&]() { return AlMap{}; });
+  const auto cc1 = al_if(xav_fpx_keep_flags_p(op), [&]() { return cc; }, [&]() { return int64_t{0}; });
+  return std::vector<AlVal>{gm, rm1, sm1, cc1};
+}
+
+/// Meet two MIR feature-guard states `#(gm rm sm cc)` and propagate to instruction index `dst`.
+// local
+[[nodiscard]] std::pair<std::vector<AlVal>, std::vector<AlVal>> xav_amir_fpx_prop(int64_t dst, std::vector<AlVal> st, std::vector<AlVal> states, std::vector<AlVal> wl) {
+  if ((dst < int64_t{0}) || (dst >= al_len(states))) {
+    return std::pair<std::vector<AlVal>, std::vector<AlVal>>{states, wl};
+  } else {
+    const auto cur = al_at(states, dst);
+    if (al_is_null(cur)) {
+      return std::pair<std::vector<AlVal>, std::vector<AlVal>>{al_vec_set(states, dst, st), al_cons(dst, wl)};
+    } else {
+      const auto gm = (al_at_c<0>(cur) & al_at_c<0>(st));
+      const auto rm = xav_fpx_rm_meet(al_at_c<1>(cur), al_at_c<1>(st), int64_t{0}, int64_t{0});
+      const auto sm = al_if(((al_len(al_at_c<2>(cur)) == int64_t{0}) || (al_len(al_at_c<2>(st)) == int64_t{0})), [&]() { return AlMap{}; }, [&]() { return xav_fpx_sm_meet(al_at_c<2>(cur), al_at_c<2>(st), al_map_keys(al_at_c<2>(cur)), {}); });
+      const auto cc = al_if((al_at_c<3>(cur) == al_at_c<3>(st)), [&]() { return al_at_c<3>(cur); }, [&]() { return int64_t{0}; });
+      const auto jn = std::vector<AlVal>{gm, rm, sm, cc};
+      if (al_equal(jn, cur)) {
+        return std::pair<std::vector<AlVal>, std::vector<AlVal>>{states, wl};
+      } else {
+        return std::pair<std::vector<AlVal>, std::vector<AlVal>>{al_vec_set(states, dst, jn), al_cons(dst, wl)};
+      }
+    }
+  }
+}
+
+/// Propagate `st` to every target index in `tgts`, returning `(states1 . wl1)`.
+// local
+[[nodiscard]] std::pair<std::vector<AlVal>, std::vector<AlVal>> xav_amir_fpx_prop_list(std::vector<AlVal> tgts, std::vector<AlVal> st, std::vector<AlVal> states, std::vector<AlVal> wl) {
+  if (al_list_empty(tgts)) {
+    return std::pair<std::vector<AlVal>, std::vector<AlVal>>{states, wl};
+  } else {
+    const auto r = xav_amir_fpx_prop(al_head(tgts), st, states, wl);
+    return xav_amir_fpx_prop_list(al_tail(tgts), st, al_head(r), al_tail(r));
+  }
+}
+
+/// Collect instruction indices of all jump-table targets listed in `jtbls`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_amir_fpx_jtbl_idxs(auto jtbls, AlMap l2i, std::vector<AlVal> acc) {
+  if (!al_is_pair(jtbls)) {
+    return acc;
+  } else {
+    const auto jt = al_head(jtbls);
+    return xav_amir_fpx_jtbl_idxs(
+      al_tail(jtbls),
+      l2i,
+      al_if(al_is_pair(jt), [&]() { return xav_amir_fpx_jtbl_lbls(al_tail(jt), l2i, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Append resolved local indices for one jump table's target label list `lbls`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_amir_fpx_jtbl_lbls(auto lbls, AlMap l2i, std::vector<AlVal> acc) {
+  if (!al_is_pair(lbls)) {
+    return acc;
+  } else {
+    const auto k = xav_lbl_key(al_head(lbls));
+    return xav_amir_fpx_jtbl_lbls(
+      al_tail(lbls),
+      l2i,
+      al_if(al_has(l2i, k), [&]() { return al_cons(al_get(l2i, k), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Build label->index map `l2i` over instruction vector `iv[i..n)`.
+// local
+[[nodiscard]] AlMap xav_amir_fpx_index_lbls(std::vector<AlVal> iv, int64_t i, int64_t n, AlMap l2i) {
+  if (i >= n) {
+    return l2i;
+  } else {
+    const auto ins = al_at(iv, i);
+    return xav_amir_fpx_index_lbls(
+      iv,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if((al_head(ins) == int64_t{0}), [&]() { return al_put(l2i, xav_lbl_key(xav_i1(ins)), i); }, [&]() { return l2i; })
+    );
+  }
+}
+
+/// Collect local label indices whose address is taken via `(15 r lbl)` (conservative extra entries, e.g. catch handlers).
+// local
+[[nodiscard]] std::vector<AlVal> xav_amir_fpx_extra_entries(std::vector<AlVal> iv, int64_t i, int64_t n, AlMap l2i, std::vector<AlVal> acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto ins = al_at(iv, i);
+    if (al_head(ins) == int64_t{15}) {
+      const auto k = xav_lbl_key(xav_i2(ins));
+      return xav_amir_fpx_extra_entries(
+        iv,
+        al_fx_add(i, int64_t{1}),
+        n,
+        l2i,
+        al_if(al_has(l2i, k), [&]() { return al_cons(al_get(l2i, k), acc); }, [&]() { return acc; })
+      );
+    } else {
+      return xav_amir_fpx_extra_entries(iv, al_fx_add(i, int64_t{1}), n, l2i, acc);
+    }
+  }
+}
+
+/// Fixed-point forward MUST-analysis computing proven CPU-feature guard masks `(rt_has_avx2_fma=1, rt_has_f16c=2)`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_amir_fpx_wl(std::vector<AlVal> wl, std::vector<AlVal> iv, int64_t n, AlMap l2i, std::vector<AlVal> jt_idxs, std::vector<AlVal> states) {
+  if (al_list_empty(wl)) {
+    return states;
+  } else {
+    const auto i = al_head(wl);
+    const auto rem = al_tail(wl);
+    const auto st = al_at(states, i);
+    const auto ins = al_at(iv, i);
+    const auto op = al_head(ins);
+    const auto st1 = xav_amir_fpx_step(st, ins);
+    const auto cc0 = al_at_c<3>(st);
+    if (op == int64_t{21}) {
+      return xav_amir_fpx_wl(rem, iv, n, l2i, jt_idxs, states);
+    } else if (op == int64_t{7}) {
+      const auto k = xav_lbl_key(xav_i1(ins));
+      const auto r = al_if(al_has(l2i, k), [&]() { return xav_amir_fpx_prop(al_narrow<int64_t>(al_get(l2i, k)), st1, states, rem); }, [&]() { return al_cons(states, rem); });
+      return xav_amir_fpx_wl(al_tail(r), iv, n, l2i, jt_idxs, al_head(r));
+    } else if ((op == int64_t{8}) || (op == int64_t{60})) {
+      const auto r = xav_amir_fpx_prop_list(jt_idxs, st1, states, rem);
+      return xav_amir_fpx_wl(al_tail(r), iv, n, l2i, jt_idxs, al_head(r));
+    } else if ((op == int64_t{5}) || (op == int64_t{6})) {
+      const auto ccs = xav_i1(ins);
+      const auto k = xav_lbl_key(xav_i2(ins));
+      const auto st_t = [&]() -> AlVal {
+        if (al_equal(ccs, "ne") && (cc0 > int64_t{0})) {
+          return std::vector<AlVal>{
+            (al_at_c<0>(st1) | cc0),
+            al_at_c<1>(st1),
+            al_at_c<2>(st1),
+            int64_t{0},
+          };
+        } else {
+          return st1;
+        }
+      }();
+      const auto st_f = [&]() -> AlVal {
+        if (al_equal(ccs, "e") && (cc0 > int64_t{0})) {
+          return std::vector<AlVal>{
+            (al_at_c<0>(st1) | cc0),
+            al_at_c<1>(st1),
+            al_at_c<2>(st1),
+            int64_t{0},
+          };
+        } else {
+          return st1;
+        }
+      }();
+      const auto r1 = xav_amir_fpx_prop(al_fx_add(i, int64_t{1}), st_f, states, rem);
+      const auto r2 = al_if(al_has(l2i, k), [&]() { return xav_amir_fpx_prop(al_narrow<int64_t>(al_get(l2i, k)), st_t, al_head(r1), al_tail(r1)); }, [&]() { return r1; });
+      return xav_amir_fpx_wl(al_tail(r2), iv, n, l2i, jt_idxs, al_head(r2));
+    } else if ((op == int64_t{9}) && al_truthy(xav_trap_label_p(xav_i1(ins)))) {
+      return xav_amir_fpx_wl(rem, iv, n, l2i, jt_idxs, states);
+    } else {
+      const auto r = xav_amir_fpx_prop(al_fx_add(i, int64_t{1}), st1, states, rem);
+      return xav_amir_fpx_wl(al_tail(r), iv, n, l2i, jt_idxs, al_head(r));
+    }
+  }
+}
+
+/// Scan `iv[i..n)` verifying that every `215/216` (FMA3) and `225/226` (F16C) instruction is dominated by its flag guard.
+// local
+[[nodiscard]] std::optional<std::string> xav_amir_fpx_check_sites(std::vector<AlVal> iv, std::vector<AlVal> states, int64_t i, int64_t n, std::string fn_name) {
+  if (i >= n) {
+    return std::nullopt;
+  } else {
+    const auto op = al_head(al_at(iv, i));
+    const auto need = [&]() -> AlVal {
+      if ((op == int64_t{215}) || (op == int64_t{216})) {
+        return int64_t{1};
+      } else if ((op == int64_t{225}) || (op == int64_t{226})) {
+        return int64_t{2};
+      } else {
+        return int64_t{0};
+      }
+    }();
+    if (need == int64_t{0}) {
+      return xav_amir_fpx_check_sites(iv, states, al_fx_add(i, int64_t{1}), n, fn_name);
+    } else {
+      const auto st = al_at(states, i);
+      const auto gm = al_if(al_is_null(st), [&]() { return int64_t{0}; }, [&]() { return al_at_c<0>(st); });
+      if (!((gm & need) == int64_t{0})) {
+        return xav_amir_fpx_check_sites(iv, states, al_fx_add(i, int64_t{1}), n, fn_name);
+      } else {
+        return al_cat(fn_name, "@", al_str(i), ": numeric SIMD opcode ", al_str(op), " requires proven ", ((need == int64_t{1}) ? "rt_has_avx2_fma" : "rt_has_f16c"), " guard or byte-grounded CPU feature evidence");
+      }
+    }
+  }
+}
+
+/// Fill vector `v` from list `xs` starting at index `i`.
+// local
+// !unique: v: (!vec any)
+[[nodiscard]] std::vector<AlVal> xav_amir_fpx_l2v(std::vector<AlVal> xs, std::vector<AlVal> v, int64_t i) {
+  if (al_list_empty(xs)) {
+    return v;
+  } else {
+    return xav_amir_fpx_l2v(al_tail(xs), al_put(v, i, al_head(xs)), al_fx_add(i, int64_t{1}));
+  }
+}
+
+/// Verify MIR-level CPU feature guards for FMA3 (`215`/`216`) and F16C (`225`/`226`) ops when `--image` is not active.
+[[nodiscard]] std::optional<std::string> xav_amir_fpx_guard_err(std::vector<AlVal> insts, std::string fn_name, auto jtbls) {
+  if (!xav_amir_has_fpx_op_p(insts)) {
+    return std::nullopt;
+  } else {
+    const auto n = xav_list_len(insts);
+    const auto iv = xav_amir_fpx_l2v(insts, al_vec_make(n, nullptr), int64_t{0});
+    const auto l2i = xav_amir_fpx_index_lbls(iv, int64_t{0}, n, {});
+    const auto jt_idxs = xav_amir_fpx_jtbl_idxs(jtbls, l2i, {});
+    const auto seeds = al_cons(int64_t{0}, xav_amir_fpx_extra_entries(iv, int64_t{0}, n, l2i, {}));
+    const auto r0 = xav_amir_fpx_prop_list(
+      seeds,
+      std::vector<AlVal>{int64_t{0}, int64_t{0}, AlMap{}, int64_t{0}},
+      al_vec_make(n, nullptr),
+      {}
+    );
+    const auto states = xav_amir_fpx_wl(al_tail(r0), iv, n, l2i, jt_idxs, al_head(r0));
+    return xav_amir_fpx_check_sites(iv, states, int64_t{0}, n, fn_name);
   }
 }
 
@@ -5608,6 +6155,15 @@ template <typename V = AlVal>
       } else {
         return (m0 | b);
       }
+    } else if (xav_amir_bsx_cmove_p(ins, prev_ins)) {
+      const auto b = xav_bit(al_nth(int64_t{2}, ins));
+      const auto s = al_nth(int64_t{2}, prev_ins);
+      const auto treg = al_nth(int64_t{3}, ins);
+      if ((m0 & (xav_bit(s) | xav_bit(treg))) == int64_t{0}) {
+        return (m0 & ((b ^ int64_t{65535}) & int64_t{65535}));
+      } else {
+        return (m0 | b);
+      }
     } else if (op == int64_t{76}) {
       const auto d = al_nth(int64_t{2}, ins);
       const auto s = al_nth(int64_t{3}, ins);
@@ -5744,6 +6300,14 @@ template <typename V = AlVal>
     const auto b = xav_bit(al_nth(int64_t{1}, ins));
     const auto e1 = (e0 & notw);
     return std::make_tuple(al_if(((e0 & xav_bit(al_nth(int64_t{2}, ins))) == int64_t{0}), [&]() { return e1; }, [&]() { return (e1 | b); }), int64_t{0});
+  } else if (xav_amir_bsx_cmove_p(ins, prev_ins)) {
+    const auto b = xav_bit(al_nth(int64_t{2}, ins));
+    const auto s = al_nth(int64_t{2}, prev_ins);
+    const auto treg = al_nth(int64_t{3}, ins);
+    const auto e1 = (e0 & notw);
+    const auto s_e = (!((e0 & xav_bit(s)) == int64_t{0}));
+    const auto t_e = (!((e0 & xav_bit(treg)) == int64_t{0}));
+    return std::make_tuple(al_if(al_truthy(t_e), [&]() { return (e1 | b); }, [&]() { return e1; }), al_if(al_truthy(s_e), [&]() { return b; }, [&]() { return int64_t{0}; }));
   } else if (op == int64_t{76}) {
     const auto b = xav_bit(al_nth(int64_t{2}, ins));
     return std::make_tuple(al_if(((e0 & (b | xav_bit(al_nth(int64_t{3}, ins)))) == int64_t{0}), [&]() { return e0; }, [&]() { return (e0 | b); }), int64_t{0});

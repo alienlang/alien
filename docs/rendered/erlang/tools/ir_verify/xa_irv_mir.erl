@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 162 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_unpriv_d4a_fns/1, xav_amir_check_inst_bounds/8, xav_amir_check_bounds_loop/8, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
+-export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_unpriv_d4a_fns/1, xav_amir_check_inst_bounds/8, xav_amir_check_bounds_loop/8, xav_amir_fpx_guard_err/3, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
 
 %% `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
 %% `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
@@ -913,14 +913,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid vpmovsxdq-ym operand in op 171")
                         end;
-                        AlCase_4 when AlCase_4 =:= 215; AlCase_4 =:= 216; AlCase_4 =:= 225; AlCase_4 =:= 226 -> case xav_check_fpx_inst(Ins, FnName, Idx, Op, Alen) of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                case al_truthy(xav_bopts_fpx_p(Bopts)) of
-                                    true -> nil;
-                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
-                                end
-                        end;
+                        AlCase_4 when AlCase_4 =:= 215; AlCase_4 =:= 216; AlCase_4 =:= 225; AlCase_4 =:= 226 -> xav_check_fpx_inst(Ins, FnName, Idx, Op, Alen);
                         AlCase_5 when AlCase_5 =:= 217; AlCase_5 =:= 218; AlCase_5 =:= 219; AlCase_5 =:= 220; AlCase_5 =:= 221; AlCase_5 =:= 222; AlCase_5 =:= 223; AlCase_5 =:= 224 -> xav_check_fpx_inst(Ins, FnName, Idx, Op, Alen);
                         AlCase_6 when AlCase_6 =:= 172; AlCase_6 =:= 174; AlCase_6 =:= 175; AlCase_6 =:= 176; AlCase_6 =:= 212; AlCase_6 =:= 213; AlCase_6 =:= 249; AlCase_6 =:= 250; AlCase_6 =:= 251; AlCase_6 =:= 252 -> case ((Alen =:= 4) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
@@ -1304,6 +1297,456 @@ xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries, CodeLbls, S
                         Bopts
                     )
             end
+    end.
+
+%% True when `insts` contains any FMA3/F16C opcode (`215`, `216`, `225`, `226`) requiring CPU feature guard proof.
+% local
+% -spec xav_amir_has_fpx_op_p(list()) -> boolean().
+xav_amir_has_fpx_op_p(Insts) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Op = al_car(al_car(Insts)),
+            ((Op =:= 215) orelse (Op =:= 216) orelse (Op =:= 225) orelse (Op =:= 226))
+        end) of
+            true -> true;
+            false -> xav_amir_has_fpx_op_p(al_cdr(Insts))
+        end
+    end.
+
+%% Read GPR `r`'s 2-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`) from packed mask `rm`.
+% local
+% -spec xav_fpx_rm_get(integer(), integer()) -> integer().
+xav_fpx_rm_get(Rm, R) ->
+    ((Rm bsr (al_wrap((R bsl 1)) band 63)) band 3).
+
+%% Set GPR `r`'s 2-bit feature-flag tag in packed mask `rm` to `v` (`0..2`).
+% local
+% -spec xav_fpx_rm_set(integer(), integer(), integer()) -> integer().
+xav_fpx_rm_set(Rm, R, V) ->
+    Sh = al_wrap((R bsl 1)),
+    ((Rm band (al_wrap((3 bsl (Sh band 63))) bxor 4294967295)) bor al_wrap((V bsl (Sh band 63)))).
+
+%% Clear every GPR in `wmask` from packed 32-bit feature-flag register map `rm`.
+% local
+% -spec xav_fpx_rm_clr_mask(integer(), integer(), integer()) -> integer().
+xav_fpx_rm_clr_mask(Rm, Wmask, R) ->
+    case ((Rm =:= 0) orelse (Wmask =:= 0) orelse (R >= 16)) of
+        true -> Rm;
+        false -> case ((Wmask band 1) =:= 0) of
+            true -> xav_fpx_rm_clr_mask(Rm, (Wmask bsr 1), al_wrap((R + 1)));
+            false -> xav_fpx_rm_clr_mask(xav_fpx_rm_set(Rm, R, 0), (Wmask bsr 1), al_wrap((R + 1)))
+        end
+    end.
+
+%% Pointwise intersection of two packed feature-flag register maps `ra` and `rb`.
+% local
+% -spec xav_fpx_rm_meet(integer(), integer(), integer(), integer()) -> integer().
+xav_fpx_rm_meet(Ra, Rb, R, Acc) ->
+    case ((Ra =:= 0) orelse (Rb =:= 0) orelse (R >= 16)) of
+        true -> Acc;
+        false -> Va = xav_fpx_rm_get(Ra, R),
+        Vb = xav_fpx_rm_get(Rb, R),
+        xav_fpx_rm_meet(
+            Ra,
+            Rb,
+            al_wrap((R + 1)),
+            case ((Va > 0) andalso (Va =:= Vb)) of
+                true -> xav_fpx_rm_set(Acc, R, Va);
+                false -> Acc
+            end
+        )
+    end.
+
+%% Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
+% local
+% -spec xav_fpx_sm_meet(map(), map(), list(), map()) -> map().
+xav_fpx_sm_meet(A, B, Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            Va = maps:get(K, A, nil),
+            Vb = maps:get(K, B, nil),
+            xav_fpx_sm_meet(
+                A,
+                B,
+                al_cdr(Ks),
+                case ((not (Va =:= nil orelse Va =:= [])) andalso (Va =:= Vb)) of
+                    true -> al_put(Acc, K, Va);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
+% local
+% -spec xav_fpx_sm_kill(map(), list(), integer(), map()) -> map().
+xav_fpx_sm_kill(Sm, Ks, Wdisp, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            D = al_car(Ks),
+            xav_fpx_sm_kill(
+                Sm,
+                al_cdr(Ks),
+                Wdisp,
+                case ((D < al_wrap((Wdisp + 8))) andalso (al_wrap((D + 8)) > Wdisp)) of
+                    true -> Acc;
+                    false -> al_put(Acc, D, maps:get(D, Sm, nil))
+                end
+            )
+    end.
+
+%% True when MIR opcode `op` never modifies EFLAGS on x86-64.
+% local
+% -spec xav_fpx_keep_flags_p(integer()) -> boolean().
+xav_fpx_keep_flags_p(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 19; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 142 -> true;
+        _ -> nil
+    end.
+
+%% True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
+% local
+% -spec xav_fpx_keep_sm_p(integer()) -> boolean().
+xav_fpx_keep_sm_p(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 76; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 140; AlCase_1 =:= 141; AlCase_1 =:= 163; AlCase_1 =:= 215; AlCase_1 =:= 216; AlCase_1 =:= 217; AlCase_1 =:= 218; AlCase_1 =:= 219; AlCase_1 =:= 220; AlCase_1 =:= 221; AlCase_1 =:= 222; AlCase_1 =:= 223; AlCase_1 =:= 224; AlCase_1 =:= 225; AlCase_1 =:= 226 -> true;
+        _ -> nil
+    end.
+
+%% Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
+% local
+% -spec xav_amir_fpx_step(list(), list()) -> list().
+xav_amir_fpx_step(St, Ins) ->
+    Op = al_car(Ins),
+    Gm = al_at(St, 0),
+    Rm = al_at(St, 1),
+    Sm = al_at(St, 2),
+    Cc = al_at(St, 3),
+    case Op of
+        0 -> St;
+        16 -> D = xav_i1(Ins),
+        Lbl = xav_i2(Ins),
+        Fid = case (Lbl =:= "rt_has_avx2_fma") of
+            true -> 1;
+            false -> case (Lbl =:= "rt_has_f16c") of
+                true -> 2;
+                false -> 0
+            end
+        end,
+        Sm1 = case ((D =:= 4) orelse (D =:= 5)) of
+            true -> #{};
+            false -> Sm
+        end,
+        al_vec([Gm, xav_fpx_rm_set(Rm, D, Fid), Sm1, Cc]);
+        1 -> D_1 = xav_i1(Ins),
+        S = xav_i2(Ins),
+        Sm1_1 = case ((D_1 =:= 4) orelse (D_1 =:= 5)) of
+            true -> #{};
+            false -> Sm
+        end,
+        al_vec([Gm, xav_fpx_rm_set(Rm, D_1, xav_fpx_rm_get(Rm, S)), Sm1_1, Cc]);
+        3 -> B = xav_i1(Ins),
+        Disp = xav_i2(Ins),
+        S_1 = xav_i3(Ins),
+        case ((B =:= 5) andalso al_truthy(fixnump(Disp))) of
+            true ->
+                V = xav_fpx_rm_get(Rm, S_1),
+                Sm0 = case (al_len(Sm) =:= 0) of
+                    true -> Sm;
+                    false -> xav_fpx_sm_kill(Sm, maps:keys(Sm), Disp, #{})
+                end,
+                al_vec([
+                    Gm,
+                    Rm,
+                    case (V > 0) of
+                        true -> al_put(Sm0, Disp, V);
+                        false -> Sm0
+                    end,
+                    Cc
+                ]);
+            false -> al_vec([Gm, Rm, #{}, Cc])
+        end;
+        2 -> D_2 = xav_i1(Ins),
+        B_1 = xav_i2(Ins),
+        Disp_1 = xav_i3(Ins),
+        V_1 = case ((B_1 =:= 5) andalso al_truthy(fixnump(Disp_1))) of
+            true -> al_map_get_or(Sm, Disp_1, 0);
+            false -> 0
+        end,
+        Sm1_2 = case ((D_2 =:= 4) orelse (D_2 =:= 5)) of
+            true -> #{};
+            false -> Sm
+        end,
+        al_vec([Gm, xav_fpx_rm_set(Rm, D_2, V_1), Sm1_2, Cc]);
+        28 -> R1 = xav_i1(Ins),
+        R2 = xav_i2(Ins),
+        al_vec([
+            Gm,
+            Rm,
+            Sm,
+            case (R1 =:= R2) of
+                true -> xav_fpx_rm_get(Rm, R1);
+                false -> 0
+            end
+        ]);
+        10 -> al_vec([
+            Gm,
+            Rm,
+            Sm,
+            case (xav_i2(Ins) =:= 0) of
+                true -> xav_fpx_rm_get(Rm, xav_i1(Ins));
+                false -> 0
+            end
+        ]);
+        AlCase_1 when AlCase_1 =:= 9; AlCase_1 =:= 59 -> al_vec([Gm, 0, #{}, 0]);
+        _ -> {values, _Rm, Wmask, _Xr, _Xw} = xav_amir_rw_masks(Ins),
+        Rm1 = xav_fpx_rm_clr_mask(Rm, Wmask, 0),
+        Sm1_3 = case (((Wmask band 48) =:= 0) andalso al_truthy(xav_fpx_keep_sm_p(Op))) of
+            true -> Sm;
+            false -> #{}
+        end,
+        Cc1 = case al_truthy(xav_fpx_keep_flags_p(Op)) of
+            true -> Cc;
+            false -> 0
+        end,
+        al_vec([Gm, Rm1, Sm1_3, Cc1])
+    end.
+
+%% Meet two MIR feature-guard states `#(gm rm sm cc)` and propagate to instruction index `dst`.
+% local
+% -spec xav_amir_fpx_prop(integer(), list(), list(), list()) -> {list(), list()}.
+xav_amir_fpx_prop(Dst, St, States, Wl) ->
+    case ((Dst < 0) orelse (Dst >= al_len(States))) of
+        true -> al_cons(States, Wl);
+        false ->
+            Cur = al_at(States, Dst),
+            case (Cur =:= nil orelse Cur =:= []) of
+                true -> [vec_set(States, Dst, St) | al_cons(Dst, Wl)];
+                false ->
+                    Gm = (al_at(Cur, 0) band al_at(St, 0)),
+                    Rm = xav_fpx_rm_meet(al_at(Cur, 1), al_at(St, 1), 0, 0),
+                    Sm = case ((al_len(al_at(Cur, 2)) =:= 0) orelse (al_len(al_at(St, 2)) =:= 0)) of
+                        true -> #{};
+                        false -> xav_fpx_sm_meet(al_at(Cur, 2), al_at(St, 2), maps:keys(al_at(Cur, 2)), #{})
+                    end,
+                    Cc = case (al_at(Cur, 3) =:= al_at(St, 3)) of
+                        true -> al_at(Cur, 3);
+                        false -> 0
+                    end,
+                    Jn = al_vec([Gm, Rm, Sm, Cc]),
+                    case (Jn =:= Cur) of
+                        true -> al_cons(States, Wl);
+                        false -> [vec_set(States, Dst, Jn) | al_cons(Dst, Wl)]
+                    end
+            end
+    end.
+
+%% Propagate `st` to every target index in `tgts`, returning `(states1 . wl1)`.
+% local
+% -spec xav_amir_fpx_prop_list(list(), list(), list(), list()) -> {list(), list()}.
+xav_amir_fpx_prop_list(Tgts, St, States, Wl) ->
+    case (Tgts =:= nil orelse Tgts =:= []) of
+        true -> al_cons(States, Wl);
+        false ->
+            R = xav_amir_fpx_prop(al_car(Tgts), St, States, Wl),
+            xav_amir_fpx_prop_list(al_cdr(Tgts), St, al_car(R), al_cdr(R))
+    end.
+
+%% Collect instruction indices of all jump-table targets listed in `jtbls`.
+% local
+% -spec xav_amir_fpx_jtbl_idxs(any(), map(), list()) -> list().
+xav_amir_fpx_jtbl_idxs(Jtbls, L2i, Acc) ->
+    case (not (is_list(Jtbls) andalso Jtbls =/= [])) of
+        true -> Acc;
+        false ->
+            Jt = al_car(Jtbls),
+            xav_amir_fpx_jtbl_idxs(
+                al_cdr(Jtbls),
+                L2i,
+                case (is_list(Jt) andalso Jt =/= []) of
+                    true -> xav_amir_fpx_jtbl_lbls(al_cdr(Jt), L2i, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Append resolved local indices for one jump table's target label list `lbls`.
+% local
+% -spec xav_amir_fpx_jtbl_lbls(any(), map(), list()) -> list().
+xav_amir_fpx_jtbl_lbls(Lbls, L2i, Acc) ->
+    case (not (is_list(Lbls) andalso Lbls =/= [])) of
+        true -> Acc;
+        false ->
+            K = xav_lbl_key(al_car(Lbls)),
+            xav_amir_fpx_jtbl_lbls(
+                al_cdr(Lbls),
+                L2i,
+                case maps:is_key(K, L2i) of
+                    true -> al_cons(maps:get(K, L2i, nil), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Build label->index map `l2i` over instruction vector `iv[i..n)`.
+% local
+% -spec xav_amir_fpx_index_lbls(list(), integer(), integer(), map()) -> map().
+xav_amir_fpx_index_lbls(Iv, I, N, L2i) ->
+    case (I >= N) of
+        true -> L2i;
+        false ->
+            Ins = al_at(Iv, I),
+            xav_amir_fpx_index_lbls(
+                Iv,
+                al_wrap((I + 1)),
+                N,
+                case (al_car(Ins) =:= 0) of
+                    true -> al_put(L2i, xav_lbl_key(xav_i1(Ins)), I);
+                    false -> L2i
+                end
+            )
+    end.
+
+%% Collect local label indices whose address is taken via `(15 r lbl)` (conservative extra entries, e.g. catch handlers).
+% local
+% -spec xav_amir_fpx_extra_entries(list(), integer(), integer(), map(), list()) -> list().
+xav_amir_fpx_extra_entries(Iv, I, N, L2i, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Iv, I),
+            case (al_car(Ins) =:= 15) of
+                true ->
+                    K = xav_lbl_key(xav_i2(Ins)),
+                    xav_amir_fpx_extra_entries(
+                        Iv,
+                        al_wrap((I + 1)),
+                        N,
+                        L2i,
+                        case maps:is_key(K, L2i) of
+                            true -> al_cons(maps:get(K, L2i, nil), Acc);
+                            false -> Acc
+                        end
+                    );
+                false -> xav_amir_fpx_extra_entries(Iv, al_wrap((I + 1)), N, L2i, Acc)
+            end
+    end.
+
+%% Fixed-point forward MUST-analysis computing proven CPU-feature guard masks `(rt_has_avx2_fma=1, rt_has_f16c=2)`.
+% local
+% -spec xav_amir_fpx_wl(list(), list(), integer(), map(), list(), list()) -> list().
+xav_amir_fpx_wl(Wl, Iv, N, L2i, JtIdxs, States) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> States;
+        false ->
+            I = al_car(Wl),
+            Rem = al_cdr(Wl),
+            St = al_at(States, I),
+            Ins = al_at(Iv, I),
+            Op = al_car(Ins),
+            St1 = xav_amir_fpx_step(St, Ins),
+            Cc0 = al_at(St, 3),
+            case (Op =:= 21) of
+                true -> xav_amir_fpx_wl(Rem, Iv, N, L2i, JtIdxs, States);
+                false -> case (Op =:= 7) of
+                    true -> K = xav_lbl_key(xav_i1(Ins)),
+                    R = case maps:is_key(K, L2i) of
+                        true -> xav_amir_fpx_prop(maps:get(K, L2i, nil), St1, States, Rem);
+                        false -> al_cons(States, Rem)
+                    end,
+                    xav_amir_fpx_wl(al_cdr(R), Iv, N, L2i, JtIdxs, al_car(R));
+                    false -> case ((Op =:= 8) orelse (Op =:= 60)) of
+                        true -> R_1 = xav_amir_fpx_prop_list(JtIdxs, St1, States, Rem),
+                        xav_amir_fpx_wl(al_cdr(R_1), Iv, N, L2i, JtIdxs, al_car(R_1));
+                        false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                            true -> Ccs = xav_i1(Ins),
+                            K_1 = xav_lbl_key(xav_i2(Ins)),
+                            StT = case ((Ccs =:= "ne") andalso (Cc0 > 0)) of
+                                true -> al_vec([(al_at(St1, 0) bor Cc0), al_at(St1, 1), al_at(St1, 2), 0]);
+                                false -> St1
+                            end,
+                            StF = case ((Ccs =:= "e") andalso (Cc0 > 0)) of
+                                true -> al_vec([(al_at(St1, 0) bor Cc0), al_at(St1, 1), al_at(St1, 2), 0]);
+                                false -> St1
+                            end,
+                            R1 = xav_amir_fpx_prop(al_wrap((I + 1)), StF, States, Rem),
+                            R2 = case maps:is_key(K_1, L2i) of
+                                true -> xav_amir_fpx_prop(maps:get(K_1, L2i, nil), StT, al_car(R1), al_cdr(R1));
+                                false -> R1
+                            end,
+                            xav_amir_fpx_wl(al_cdr(R2), Iv, N, L2i, JtIdxs, al_car(R2));
+                            false -> case ((Op =:= 9) andalso al_truthy(xav_trap_label_p(xav_i1(Ins)))) of
+                                true -> xav_amir_fpx_wl(Rem, Iv, N, L2i, JtIdxs, States);
+                                false -> R_2 = xav_amir_fpx_prop(al_wrap((I + 1)), St1, States, Rem),
+                                xav_amir_fpx_wl(al_cdr(R_2), Iv, N, L2i, JtIdxs, al_car(R_2))
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Scan `iv[i..n)` verifying that every `215/216` (FMA3) and `225/226` (F16C) instruction is dominated by its flag guard.
+% local
+% -spec xav_amir_fpx_check_sites(list(), list(), integer(), integer(), string()) -> string() | nil.
+xav_amir_fpx_check_sites(Iv, States, I, N, FnName) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Op = al_car(al_at(Iv, I)),
+            Need = case ((Op =:= 215) orelse (Op =:= 216)) of
+                true -> 1;
+                false -> case ((Op =:= 225) orelse (Op =:= 226)) of
+                    true -> 2;
+                    false -> 0
+                end
+            end,
+            case (Need =:= 0) of
+                true -> xav_amir_fpx_check_sites(Iv, States, al_wrap((I + 1)), N, FnName);
+                false ->
+                    St = al_at(States, I),
+                    Gm = case (St =:= nil orelse St =:= []) of
+                        true -> 0;
+                        false -> al_at(St, 0)
+                    end,
+                    case (not ((Gm band Need) =:= 0)) of
+                        true -> xav_amir_fpx_check_sites(Iv, States, al_wrap((I + 1)), N, FnName);
+                        false ->
+                            (FnName ++ "@" ++ al_str(I) ++ ": numeric SIMD opcode " ++ al_str(Op) ++ " requires proven " ++ case (Need =:= 1) of
+    true -> "rt_has_avx2_fma";
+    false -> "rt_has_f16c"
+end ++ " guard or byte-grounded CPU feature evidence")
+                    end
+            end
+    end.
+
+%% Fill vector `v` from list `xs` starting at index `i`.
+% local
+% !unique: V: (!vec any)
+% -spec xav_amir_fpx_l2v(list(), list(any()), integer()) -> list().
+xav_amir_fpx_l2v(Xs, V, I) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> V;
+        false -> xav_amir_fpx_l2v(al_cdr(Xs), al_put(V, I, al_car(Xs)), al_wrap((I + 1)))
+    end.
+
+%% Verify MIR-level CPU feature guards for FMA3 (`215`/`216`) and F16C (`225`/`226`) ops when `--image` is not active.
+% -spec xav_amir_fpx_guard_err(list(), string(), any()) -> string() | nil.
+xav_amir_fpx_guard_err(Insts, FnName, Jtbls) ->
+    case (not al_truthy(xav_amir_has_fpx_op_p(Insts))) of
+        true -> nil;
+        false ->
+            N = xav_list_len(Insts),
+            Iv = xav_amir_fpx_l2v(Insts, al_vec(lists:duplicate(N, nil)), 0),
+            L2i = xav_amir_fpx_index_lbls(Iv, 0, N, #{}),
+            JtIdxs = xav_amir_fpx_jtbl_idxs(Jtbls, L2i, nil),
+            Seeds = al_cons(0, xav_amir_fpx_extra_entries(Iv, 0, N, L2i, nil)),
+            R0 = xav_amir_fpx_prop_list(Seeds, al_vec([0, 0, #{}, 0]), al_vec(lists:duplicate(N, nil)), nil),
+            States = xav_amir_fpx_wl(al_cdr(R0), Iv, N, L2i, JtIdxs, al_car(R0)),
+            xav_amir_fpx_check_sites(Iv, States, 0, N, FnName)
     end.
 
 %% RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
@@ -4700,16 +5143,25 @@ xav_amir_llbl_step(Ins, PrevIns, Fpm, Fpm1, L2b, Rmask, Wmask, CodeLbls) ->
                                                 true -> (M0 band ((B_4 bxor 65535) band 65535));
                                                 false -> (M0 bor B_4)
                                             end;
-                                            false -> case (Op =:= 76) of
-                                                true -> D = al_nth(2, Ins),
-                                                S = al_nth(3, Ins),
-                                                case ((not ((M0 band xav_bit(D)) =:= 0)) orelse (not ((M0 band xav_bit(S)) =:= 0))) of
-                                                    true -> (M0 bor xav_bit(D));
-                                                    false -> M0
+                                            false -> case al_truthy(xav_amir_bsx_cmove_p(Ins, PrevIns)) of
+                                                true -> B_5 = xav_bit(al_nth(2, Ins)),
+                                                S = al_nth(2, PrevIns),
+                                                Treg = al_nth(3, Ins),
+                                                case ((M0 band (xav_bit(S) bor xav_bit(Treg))) =:= 0) of
+                                                    true -> (M0 band ((B_5 bxor 65535) band 65535));
+                                                    false -> (M0 bor B_5)
                                                 end;
-                                                false -> case (not ((Rmask band M0) =:= 0)) of
-                                                    true -> (M0 bor Wmask);
-                                                    false -> (M0 band ((Wmask bxor 65535) band 65535))
+                                                false -> case (Op =:= 76) of
+                                                    true -> D = al_nth(2, Ins),
+                                                    S_1 = al_nth(3, Ins),
+                                                    case ((not ((M0 band xav_bit(D)) =:= 0)) orelse (not ((M0 band xav_bit(S_1)) =:= 0))) of
+                                                        true -> (M0 bor xav_bit(D));
+                                                        false -> M0
+                                                    end;
+                                                    false -> case (not ((Rmask band M0) =:= 0)) of
+                                                        true -> (M0 bor Wmask);
+                                                        false -> (M0 band ((Wmask bxor 65535) band 65535))
+                                                    end
                                                 end
                                             end
                                         end
@@ -4860,27 +5312,42 @@ xav_amir_elbl_step(Ins, PrevIns, E0, Rmask, Wmask, L2b, CodeLbls) ->
     true -> E1;
     false -> (E1 bor B_1)
 end, 0};
-                        false -> case (Op =:= 76) of
+                        false -> case al_truthy(xav_amir_bsx_cmove_p(Ins, PrevIns)) of
                             true -> B_2 = xav_bit(al_nth(2, Ins)),
-                            {values, case ((E0 band (B_2 bor xav_bit(al_nth(3, Ins)))) =:= 0) of
+                            S = al_nth(2, PrevIns),
+                            Treg = al_nth(3, Ins),
+                            E1_1 = (E0 band Notw),
+                            SE = (not ((E0 band xav_bit(S)) =:= 0)),
+                            TE = (not ((E0 band xav_bit(Treg)) =:= 0)),
+                            {values, case al_truthy(TE) of
+    true -> (E1_1 bor B_2);
+    false -> E1_1
+end, case al_truthy(SE) of
+    true -> B_2;
+    false -> 0
+end};
+                            false -> case (Op =:= 76) of
+                                true -> B_3 = xav_bit(al_nth(2, Ins)),
+                                {values, case ((E0 band (B_3 bor xav_bit(al_nth(3, Ins)))) =:= 0) of
     true -> E0;
-    false -> (E0 bor B_2)
+    false -> (E0 bor B_3)
 end, 0};
-                            false -> case ((Op =:= 14) andalso (not ((E0 band xav_bit(al_nth(2, Ins))) =:= 0))) of
-                                true -> B_3 = xav_bit(al_nth(1, Ins)),
-                                E1_1 = (E0 band Notw),
-                                case (al_nth(3, Ins) =:= 0) of
-                                    true -> {values, (E1_1 bor B_3), 0};
-                                    false -> {values, E1_1, B_3}
-                                end;
-                                false -> case (((Op =:= 11) orelse (Op =:= 12)) andalso (not ((E0 band xav_bit(al_nth(1, Ins))) =:= 0))) of
-                                    true -> case (al_nth(2, Ins) =:= 0) of
-                                        true -> {values, E0, 0};
-                                        false -> {values, (E0 band Notw), xav_bit(al_nth(1, Ins))}
+                                false -> case ((Op =:= 14) andalso (not ((E0 band xav_bit(al_nth(2, Ins))) =:= 0))) of
+                                    true -> B_4 = xav_bit(al_nth(1, Ins)),
+                                    E1_2 = (E0 band Notw),
+                                    case (al_nth(3, Ins) =:= 0) of
+                                        true -> {values, (E1_2 bor B_4), 0};
+                                        false -> {values, E1_2, B_4}
                                     end;
-                                    false -> case ((Wmask =:= 0) orelse ((Rmask band E0) =:= 0) orelse al_truthy(xav_amir_addr_read_op_p(Op))) of
-                                        true -> {values, (E0 band Notw), 0};
-                                        false -> {values, (E0 band Notw), Wmask}
+                                    false -> case (((Op =:= 11) orelse (Op =:= 12)) andalso (not ((E0 band xav_bit(al_nth(1, Ins))) =:= 0))) of
+                                        true -> case (al_nth(2, Ins) =:= 0) of
+                                            true -> {values, E0, 0};
+                                            false -> {values, (E0 band Notw), xav_bit(al_nth(1, Ins))}
+                                        end;
+                                        false -> case ((Wmask =:= 0) orelse ((Rmask band E0) =:= 0) orelse al_truthy(xav_amir_addr_read_op_p(Op))) of
+                                            true -> {values, (E0 band Notw), 0};
+                                            false -> {values, (E0 band Notw), Wmask}
+                                        end
                                     end
                                 end
                             end

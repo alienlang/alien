@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 77 fns, 6 structs | 0 effectful]
+// [Alien pure view (cpp) | 78 fns, 6 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1820,7 +1820,20 @@ struct QpackDecRes {
   return int_truncated_bounded_p(s, off, n, qint_max());
 }
 
-/// True when a string literal starting at off is truncated and its declared length fits in max-len.
+/// Maximum wire bytes for a string literal of at most max-len decoded bytes.
+/// When the Huffman H bit (bit n) is set, RFC 7541 Appendix B codes use up to 30 bits/byte + 7 pad bits.
+// local
+[[nodiscard]] int64_t str_wire_max(std::string s, int64_t off, int64_t n, int64_t max_len) {
+  if ((off >= int64_t{0}) &&
+    (off < al_len(s)) &&
+    (!((al_at(s, off) & al_shl(int64_t{1}, n)) == int64_t{0}))) {
+    return al_fx_div(al_fx_add(al_fx_mul(max_len, int64_t{30}), int64_t{7}), int64_t{8});
+  } else {
+    return max_len;
+  }
+}
+
+/// True when a string literal starting at off is truncated and its declared wire length fits in str-wire-max.
 // local
 [[nodiscard]] bool str_truncated_p(std::string s, int64_t off, int64_t n, int64_t max_len) {
   if (max_len < int64_t{0}) {
@@ -1828,12 +1841,13 @@ struct QpackDecRes {
   } else if (off >= al_len(s)) {
     return true;
   } else {
+    const auto wmax = str_wire_max(s, off, n, max_len);
     const auto r = qpack_decode_int(s, off, n);
     if (al_is_null(r)) {
-      return int_truncated_bounded_p(s, off, n, max_len);
+      return int_truncated_bounded_p(s, off, n, wmax);
     } else {
       return ((al_head(r) >= int64_t{0}) &&
-        (al_head(r) <= max_len) &&
+        (al_head(r) <= wmax) &&
         (al_head(r) > al_fx_sub(al_len(s), al_tail(r))));
     }
   }
@@ -1859,7 +1873,7 @@ struct QpackDecRes {
 }
 
 /// Minimum total buffer length needed for a string literal at off (plus tail following bytes),
-/// 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+/// 0 when all bytes are already present, or -1 if invalid/oversized for str-wire-max.
 // local
 [[nodiscard]] int64_t str_need_bytes(std::string s, int64_t off, int64_t n, int64_t max_len, int64_t tail) {
   const auto slen = al_len(s);
@@ -1868,9 +1882,10 @@ struct QpackDecRes {
   } else if (off >= slen) {
     return al_fx_add(off, al_fx_add(int64_t{1}, tail));
   } else {
+    const auto wmax = str_wire_max(s, off, n, max_len);
     const auto r = qpack_decode_int(s, off, n);
     if (al_is_null(r)) {
-      if (int_truncated_bounded_p(s, off, n, max_len)) {
+      if (int_truncated_bounded_p(s, off, n, wmax)) {
         return al_fx_add(slen, int64_t{1});
       } else {
         return int64_t{-1};
@@ -1878,7 +1893,7 @@ struct QpackDecRes {
     } else {
       const auto dlen = al_head(r);
       const auto start = al_tail(r);
-      if ((dlen < int64_t{0}) || (dlen > max_len)) {
+      if ((dlen < int64_t{0}) || (dlen > wmax)) {
         return int64_t{-1};
       } else {
         const auto need = al_fx_add(al_fx_add(start, dlen), tail);
@@ -2211,7 +2226,7 @@ struct QpackDecRes {
           return make_qpackstreamres(tbl, "", int64_t{514});
         }
       } else if ((al_head(r) <= int64_t{0}) ||
-        (al_fx_add(tbl.known_received, al_head(r)) > tbl.insert_count)) {
+        (al_head(r) > al_fx_sub(tbl.insert_count, tbl.known_received))) {
         return make_qpackstreamres(tbl, "", int64_t{514});
       } else {
         return dec_stream_loop(

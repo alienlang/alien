@@ -3931,7 +3931,7 @@ private func xavAmirFnBoundsErr(_ fent: Any?, _ ll: Any?, _ fnEntries: XaiStrSet
         } else if ((nth(3, fent)) == nil && !(xavAmirHasGuardP(insts, reqFrame))) {
             return fnName + ": missing entry stack guard (gs:[504])"
         } else {
-            return xavAmirCheckBoundsLoop(
+            let berr = xavAmirCheckBoundsLoop(
                 insts,
                 0,
                 fnName,
@@ -3941,6 +3941,13 @@ private func xavAmirFnBoundsErr(_ fent: Any?, _ ll: Any?, _ fnEntries: XaiStrSet
                 strictP,
                 bopts
             )
+            if berr != nil {
+                return berr
+            } else if xavBoptsFpxP(bopts) != nil {
+                return nil
+            } else {
+                return xavAmirFpxGuardErr(insts, fnName, (flen == 6 ? nth(5, fent) : nil))
+            }
         }
     }
 }

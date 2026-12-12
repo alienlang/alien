@@ -1,10 +1,12 @@
-// [Alien pure view (ts) | 32 fns, 0 structs | 32 effectful]
+// [Alien pure view (ts) | 33 fns, 0 structs | 33 effectful]
+// effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
   if (b === null || typeof b !== "object") return null;
@@ -23,10 +25,26 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
   }
   return Uint8Array.from(out);
 }
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Dispatches a single built-in self-test suite by short name across all 18 verification suites. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
@@ -3064,6 +3082,37 @@ function xaeParityT7TypesVectorLengthsAndAliases(): unknown {
   );
 }
 
+/** Verifies xae-cli-eval-file rejects FIFO/ELOOP without hanging or trapping and handles f64 xa-cli-main returns cleanly. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeParityCliEvalFileHardening(): boolean {
+  const mk = sysExec(["/bin/sh", "-c", "umask 077 && exec /usr/bin/mktemp -d /tmp/xae_cli_st.XXXXXXXX"], "");
+  const rawTd = ((nth(0n, mk) === 0n) ? nth(1n, mk) : "");
+  const td = (
+    ((al_len(rawTd) > 0n) && (al_at(rawTd, al_wrap((al_len(rawTd) - 1n))) === 10n))
+      ? al_sub(rawTd, 0n, al_wrap((al_len(rawTd) - 1n)))
+      : rawTd
+  );
+  if ((al_len(td) === 0n)) {
+    return null;
+  } else {
+    const fifo = (td + "/in.fifo");
+    const la = (td + "/loop_a");
+    const lb = (td + "/loop_b");
+    const f64p = (td + "/f64_main.aln");
+    const _ = writeFile(f64p, "(def xa-cli-main () 1.5)\n");
+    const _s = sysExec(
+      ["/bin/sh", "-c", "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"", "_", fifo, la, lb],
+      ""
+    );
+    const rcFifo = xaeCliEvalFile(fifo, "main", null, null, null);
+    const rcLoop = xaeCliEvalFile(la, "main", null, null, null);
+    const rcF64 = xaeCliEvalFile(f64p, "main", null, null, null);
+    const _cl = sysExec(["/bin/rm", "-rf", "--", td], "");
+    return (al_bool((rcFifo === 1n)) && (al_bool((rcLoop === 1n)) && al_bool((rcF64 === 0n))));
+  }
+}
+
 /**
  * Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
  * typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
@@ -3071,26 +3120,30 @@ function xaeParityT7TypesVectorLengthsAndAliases(): unknown {
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeParityT7Types(): unknown {
   return (
-    al_truthy(xaeParityT7TypesNullableTupleFuture())
+    al_truthy(xaeParityCliEvalFileHardening())
       ? (
-        al_truthy(xaeParityT7TypesEffects())
+        al_truthy(xaeParityT7TypesNullableTupleFuture())
           ? (
-            al_truthy(xaeParityT7TypesTypedBinders())
+            al_truthy(xaeParityT7TypesEffects())
               ? (
-                al_truthy(xaeParityT7TypesTypedReturnRegressions())
+                al_truthy(xaeParityT7TypesTypedBinders())
                   ? (
-                    al_truthy(xaeParityT7TypesTypedRepresentationGuards())
+                    al_truthy(xaeParityT7TypesTypedReturnRegressions())
                       ? (
-                        al_truthy(xaeParityT7TypesRawStructs())
+                        al_truthy(xaeParityT7TypesTypedRepresentationGuards())
                           ? (
-                            al_truthy(xaeParityT7TypesWave8Eval())
+                            al_truthy(xaeParityT7TypesRawStructs())
                               ? (
-                                al_truthy(xaeParityT7TypesWave8Review())
+                                al_truthy(xaeParityT7TypesWave8Eval())
                                   ? (
-                                    al_truthy(xaeParityT7TypesUnionsAndPids())
+                                    al_truthy(xaeParityT7TypesWave8Review())
                                       ? (
-                                        al_truthy(xaeParityT7TypesTypedRest())
-                                          ? (al_truthy(xaeParityT7TypesEffectHeaders()) ? xaeParityT7TypesVectorLengthsAndAliases() : null)
+                                        al_truthy(xaeParityT7TypesUnionsAndPids())
+                                          ? (
+                                            al_truthy(xaeParityT7TypesTypedRest())
+                                              ? (al_truthy(xaeParityT7TypesEffectHeaders()) ? xaeParityT7TypesVectorLengthsAndAliases() : null)
+                                              : null
+                                          )
                                           : null
                                       )
                                       : null
