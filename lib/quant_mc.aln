@@ -528,7 +528,8 @@
   (struct AsianCtx (call bool) (anti bool) (geo bool) (n i64) (s f64) (k f64) (mdt f64) (vdt f64) (half i64)
     (dirs i64-vec) (dirst i32-vec) (boff i64-vec) (breals f64-vec))
 
-  ;; Runs one Asian path: Phase A (sobol-normals-fill), Phase B (bridge), Phase C (path payoff), then advances Sobol.
+  ;; Runs one Asian path: Phase A (sobol-normals-fill), Phase B (bridge), Phase C (path payoff), then advances Sobol
+  ;; via self-tail-recursion (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- asian-normals-leaf ((st !i32-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (sum f64) (sq f64))
       -> (pair f64 f64)
     (let* ((n (asianctx-n cx))
@@ -536,19 +537,20 @@
            (boff (asianctx-boff cx)) (breals (asianctx-breals cx))
            (w0 (f64* (f64-vec-ref breals 2) (f64-vec-ref ws0 0)))
            ((ws1 !f64-vec) (f64-vec-set ws0 (i64-vec-ref boff 0) w0))
-           ((ws2 !f64-vec) (asian-bridge-leaf ws1 boff breals 1 n)))
-      (cond
-        ((asianctx-geo cx) (asian-geo st ws2 cx idx end 0 sum sq 0.0 0.0 0.0 0.0 0.0))
-        ((asianctx-anti cx) (asian-path-anti st ws2 cx idx end 0 sum sq (asianctx-s cx) (asianctx-s cx) 0.0 0.0 0.0))
-        (t (let* (((ws3 !f64-vec) (asian-plain-leaf ws2 (mc-tab) (fx+ n 1) (fx+ (fx+ n n) 1)
-                                    (asianctx-mdt cx) (asianctx-vdt cx) (asianctx-s cx) 0.0 0.0))
-                  (ax (f64-vec-ref ws3 0))
-                  (val (pay-m (asianctx-call cx) (f64/ ax (f64 n)) (asianctx-k cx)))
-                  (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
-             (if (fx>= nidx end) (cons nsum nsq)
-               (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
-                 (asian-normals-leaf (mc-sobol-advance-i32 st (asianctx-dirst cx) (fx* gb n) 0 n)
-                                     ws3 cx nidx end nsum nsq))))))))
+           ((ws2 !f64-vec) (asian-bridge-leaf ws1 boff breals 1 n))
+           ((ws3 !f64-vec)
+            (if (or (asianctx-geo cx) (asianctx-anti cx)) ws2
+              (asian-plain-leaf ws2 (mc-tab) (fx+ n 1) (fx+ (fx+ n n) 1)
+                (asianctx-mdt cx) (asianctx-vdt cx) (asianctx-s cx) 0.0 0.0)))
+           (val (cond
+                  ((asianctx-geo cx) (asian-geo ws3 cx 0 0.0 0.0 0.0 0.0 0.0))
+                  ((asianctx-anti cx) (asian-path-anti ws3 cx 0 (asianctx-s cx) (asianctx-s cx) 0.0 0.0 0.0))
+                  (t (pay-m (asianctx-call cx) (f64/ (f64-vec-ref ws3 0) (f64 n)) (asianctx-k cx)))))
+           (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
+      (if (fx>= nidx end) (cons nsum nsq)
+        (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
+          (asian-normals-leaf (mc-sobol-advance-i32 st (asianctx-dirst cx) (fx* gb n) 0 n)
+                              ws3 cx nidx end nsum nsq)))))
 
   ;; Branchless 5-GPR Phase B leaf: pre-offset i64 indices with ws[n] = 0.0 enable #505 multi-affine BCE with zero j = 0 branches.
   (def- asian-bridge-leaf ((ws !f64-vec) (boff i64-vec) (reals f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -579,45 +581,35 @@
                  (nx (f64* x ex)))
             (asian-plain-leaf ws tab (fx+ p 1) end mdt vdt nx (f64+ ax nx) w))))))
 
-  ;; Phase C (antithetic arithmetic): walks the n dates with inline fast-path exp for both x and mirrored y.
-  (def- asian-path-anti ((st !i32-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (j i64)
-                         (sum f64) (sq f64) (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> (pair f64 f64)
+  ;; Phase C (antithetic arithmetic): walks the n dates with inline fast-path exp and returns the path payoff.
+  (def- asian-path-anti ((ws &f64-vec) (cx AsianCtx) (j i64)
+                         (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> f64
     (let ((n (asianctx-n cx)))
       (if (fx>= j n)
         (let* ((nf (f64 n)) (k (asianctx-k cx)) (call (asianctx-call cx))
-               (p1 (pay-m call (f64/ ax nf) k))
-               (val (f64* 0.5 (f64+ p1 (pay-m call (f64/ ay nf) k))))
-               (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
-          (if (fx>= nidx end) (cons nsum nsq)
-            (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
-              (asian-normals-leaf (mc-sobol-advance-i32 st (asianctx-dirst cx) (fx* gb n) 0 n)
-                                  ws cx nidx end nsum nsq))))
+               (p1 (pay-m call (f64/ ax nf) k)))
+          (f64* 0.5 (f64+ p1 (pay-m call (f64/ ay nf) k))))
         (let* ((w (f64-vec-ref ws (fx+ (fx+ n 1) j)))
                (dw (f64* (f64- w wprev) (asianctx-vdt cx)))
                (mdt (asianctx-mdt cx))
                (nx (f64* x (mc-exp-inline (f64+ mdt dw))))
                (ny (f64* y (mc-exp-inline (f64- mdt dw)))))
-          (asian-path-anti st ws cx idx end (fx+ j 1) sum sq nx ny (f64+ ax nx) (f64+ ay ny) w)))))
+          (asian-path-anti ws cx (fx+ j 1) nx ny (f64+ ax nx) (f64+ ay ny) w)))))
 
-  ;; Phase C for geometric averaging: x and y are cumulative log returns and ax, ay their sums (zero alloc).
-  (def- asian-geo ((st !i32-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (j i64)
-                   (sum f64) (sq f64) (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> (pair f64 f64)
+  ;; Phase C for geometric averaging: x and y are cumulative log returns and ax, ay their sums; returns path payoff.
+  (def- asian-geo ((ws &f64-vec) (cx AsianCtx) (j i64)
+                   (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> f64
     (let ((n (asianctx-n cx)))
       (if (fx>= j n)
         (let* ((nf (f64 n)) (k (asianctx-k cx)) (s0 (asianctx-s cx)) (call (asianctx-call cx))
-               (p1 (pay-m call (f64* s0 (mc-exp (f64/ ax nf))) k))
-               (val (if (asianctx-anti cx) (f64* 0.5 (f64+ p1 (pay-m call (f64* s0 (mc-exp (f64/ ay nf))) k))) p1))
-               (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
-          (if (fx>= nidx end) (cons nsum nsq)
-            (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
-              (asian-normals-leaf (mc-sobol-advance-i32 st (asianctx-dirst cx) (fx* gb n) 0 n)
-                                  ws cx nidx end nsum nsq))))
+               (p1 (pay-m call (f64* s0 (mc-exp (f64/ ax nf))) k)))
+          (if (asianctx-anti cx) (f64* 0.5 (f64+ p1 (pay-m call (f64* s0 (mc-exp (f64/ ay nf))) k))) p1))
         (let* ((w (f64-vec-ref ws (fx+ (fx+ n 1) j)))
                (dw (f64* (f64- w wprev) (asianctx-vdt cx)))
                (mdt (asianctx-mdt cx))
                (nx (f64+ x (f64+ mdt dw)))
                (ny (f64+ y (f64- mdt dw))))
-          (asian-geo st ws cx idx end (fx+ j 1) sum sq nx ny (f64+ ax nx) (f64+ ay ny) w)))))
+          (asian-geo ws cx (fx+ j 1) nx ny (f64+ ax nx) (f64+ ay ny) w)))))
 
   ;; Prices paths [a, b) of the Asian: jumps to Sobol index a, converts to biased i32 state, and runs fused leaf phases.
   (def- asian-slice ((cx AsianCtx) (a i64) (b i64)) -> (pair f64 f64)
@@ -659,11 +651,17 @@
   (struct BasketCtx (call bool) (anti bool) (d i64) (k f64) (chol f64-vec) (ms f64-vec) (vs f64-vec) (spots f64-vec)
                     (weights f64-vec) (half i64) (dirs i64-vec) (dirst i32-vec))
 
-  ;; Phase A of one basket path: fills ws[0..d-1] via shared sobol-normals-fill, then runs Cholesky correlation.
+  ;; Runs one basket path via self-tail-recursion (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- basket-path ((st !i32-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (sum f64) (sq f64)) -> (pair f64 f64)
     (let* ((d (basketctx-d cx))
-           ((ws0 !f64-vec) (sobol-normals-fill st ws (basketctx-half cx) 0 d)))
-      (basket-assets st (basket-corr-leaf (basketctx-chol cx) ws0 0 0 d 0 0.0) cx idx end 0 sum sq 0.0 0.0)))
+           ((ws0 !f64-vec) (sobol-normals-fill st ws (basketctx-half cx) 0 d))
+           ((ws1 !f64-vec) (basket-corr-leaf (basketctx-chol cx) ws0 0 0 d 0 0.0))
+           (val (basket-assets ws1 cx 0 0.0 0.0))
+           (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
+      (if (fx>= nidx end) (cons nsum nsq)
+        (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
+          (basket-path (mc-sobol-advance-i32 st (basketctx-dirst cx) (fx* gb d) 0 d)
+                       ws1 cx nidx end nsum nsq)))))
 
   ;; Single-loop Phase B leaf: ws[d + i] = sum_{j <= i} L_ij z_j without per-row call or preheader overhead.
   (def- basket-corr-leaf ((chol f64-vec) (ws !f64-vec) (i i64) (j i64) (d i64) (row i64) (acc f64)) -> !f64-vec
@@ -673,26 +671,20 @@
       (t (let ((acc2 (f64+ acc (f64* (f64-vec-ref chol (fx+ row j)) (f64-vec-ref ws j)))))
            (basket-corr-leaf chol ws i (fx+ j 1) d row acc2)))))
 
-  ;; Phase C: adds asset i's weighted terminal price to bx (and mirrored by) using unboxed mc-exp, then advances i32 Sobol state.
-  (def- basket-assets ((st !i32-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (i i64)
-                       (sum f64) (sq f64) (bx f64) (by f64)) -> (pair f64 f64)
+  ;; Phase C: sums weighted terminal asset prices into bx (and mirrored by) and returns the path payoff.
+  (def- basket-assets ((ws &f64-vec) (cx BasketCtx) (i i64) (bx f64) (by f64)) -> f64
     (let ((d (basketctx-d cx)))
       (if (fx>= i d)
         (let* ((k (basketctx-k cx)) (call (basketctx-call cx))
-               (p1 (pay-m call bx k))
-               (val (if (basketctx-anti cx) (f64* 0.5 (f64+ p1 (pay-m call by k))) p1))
-               (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
-          (if (fx>= nidx end) (cons nsum nsq)
-            (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
-              (basket-path (mc-sobol-advance-i32 st (basketctx-dirst cx) (fx* gb d) 0 d)
-                           ws cx nidx end nsum nsq))))
+               (p1 (pay-m call bx k)))
+          (if (basketctx-anti cx) (f64* 0.5 (f64+ p1 (pay-m call by k))) p1))
         (let* ((ms (f64-vec-ref (basketctx-ms cx) i))
                (w (f64-vec-ref (basketctx-weights cx) i))
                (s0 (f64-vec-ref (basketctx-spots cx) i))
                (y (f64* (f64-vec-ref (basketctx-vs cx) i) (f64-vec-ref ws (fx+ d i))))
                (nbx (f64+ bx (f64* w (f64* s0 (mc-exp (f64+ ms y))))))
                (nby (if (basketctx-anti cx) (f64+ by (f64* w (f64* s0 (mc-exp (f64- ms y))))) by)))
-          (basket-assets st ws cx idx end (fx+ i 1) sum sq nbx nby)))))
+          (basket-assets ws cx (fx+ i 1) nbx nby)))))
 
   ;; Prices basket paths [a, b).
   (def- basket-slice ((cx BasketCtx) (a i64) (b i64)) -> (pair f64 f64)
