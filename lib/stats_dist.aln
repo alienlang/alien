@@ -110,10 +110,13 @@
       (let ((u (f64* -0.5 (n/square x)))) (log1pmx-series x 2 u u))
       (f64- (m/log (f64+ 1.0 x)) x)))
 
-  ;; Evaluates log(1+x) without first rounding away a small x.
+  ;; Evaluates log(1+x) without first rounding away a small x or returning NaN on +Inf.
   (def- log1p ((x f64)) -> f64
     (let ((y (f64+ 1.0 x)))
-      (if (f64= y 1.0) x (f64* (m/log y) (f64/ x (f64- y 1.0))))))
+      (cond
+        ((f64= y 1.0) x)
+        ((not (f64< x 1.0e16)) (m/log y))
+        (t (f64* (m/log y) (f64/ x (f64- y 1.0)))))))
 
   ;; Stirling correction for log Gamma, valid here only for x >= 8.
   (def- stirling-rem ((x f64)) -> f64
@@ -505,12 +508,14 @@
                (upper (f64- 1.0 (invert (lambda ((u f64)) -> f64 (beta-value b a u)) q 0.0 0.5 t 0)))
                (t (f64- 1.0 (invert (lambda ((u f64)) -> f64 (beta-upper b a u)) p 0.0 0.5 nil 0)))))))))
 
-  ;; Returns the Poisson mass at k via log-space factorials.
+  ;; Returns the Poisson mass at k via cancellation-free deviance + Stirling for k >= 8.
   (def poisson-pmf ((k i64) (rate f64)) -> (res/Result f64 str)
     (cond
       ((not (and (n/finite? rate) (ieee/f64-ge rate 0.0))) (res/Err "poisson: invalid rate"))
       ((fx< k 0) (res/Ok 0.0))
       ((f64= rate 0.0) (res/Ok (if (fx= k 0) 1.0 0.0)))
+      ((fx= k 0) (n/finite-result (m/exp (f64- 0.0 rate))))
+      ((fx>= k 8) (n/finite-result (m/exp (gamma-front (f64 k) rate t))))
       (t (n/finite-result (m/exp (f64- (f64- (f64* (f64 k) (m/log rate)) rate) (lg-pos (f64+ (f64 k) 1.0))))))))
 
   ;; Returns Pr(X <= k) as a regularized upper gamma probability.
@@ -520,16 +525,53 @@
       ((fx< k 0) (res/Ok 0.0))
       (t (n/finite-result (gamma-tail (f64+ (f64 k) 1.0) rate t)))))
 
-  ;; Returns the binomial mass at k, taking exact answers at degenerate probabilities.
+  ;; Evaluates non-positive deviance term m * log(mu / m) - delta where delta = mu - m, avoiding cancellation.
+  (def- binom-dev-term ((m f64) (mu f64) (delta f64)) -> f64
+    (let ((d (f64/ delta m)))
+      (if (f64< (n/abs d) 0.5)
+        (f64* m (log1pmx d))
+        (let ((r (f64/ mu m)))
+          (f64- (f64* m (if (and (n/finite? r) (f64> r 0.0)) (m/log r) (f64- (m/log mu) (m/log m)))) delta)))))
+
+  ;; Evaluates exact z*p - x via Veltkamp splitting so near-mode binomial deviance keeps full precision.
+  (def- exact-prod-diff ((z f64) (p f64) (x f64)) -> f64
+    (let* ((hi (f64* z p))
+           (cz (f64* 134217729.0 z)) (zh (f64- cz (f64- cz z))) (zl (f64- z zh))
+           (cp (f64* 134217729.0 p)) (ph (f64- cp (f64- cp p))) (pl (f64- p ph))
+           (lo (f64+ (f64+ (f64+ (f64- (f64* zh ph) hi) (f64* zh pl)) (f64* zl ph)) (f64* zl pl))))
+      (f64+ (f64- hi x) lo)))
+
+  ;; Sums log((n - j) * p) for j = 0..k-1 for small k < 8, avoiding lgamma(n+1) - lgamma(n-k+1) cancellation.
+  (def- small-k-log ((n i64) (k i64) (p f64) (j i64) (acc f64)) -> f64
+    (if (fx>= j k) acc
+      (small-k-log n k p (fx+ j 1) (f64+ acc (m/log (f64* (f64 (fx- n j)) p))))))
+
+  ;; Returns the binomial mass at k without catastrophic cancellation for large trials or extreme probabilities.
   (def binomial-pmf ((k i64) (trials i64) (p f64)) -> (res/Result f64 str)
     (cond
       ((not (and (fx>= trials 0) (ieee/f64-ge p 0.0) (ieee/f64-le p 1.0))) (res/Err "binomial: invalid trials or p"))
       ((or (fx< k 0) (fx> k trials)) (res/Ok 0.0))
       ((f64= p 0.0) (res/Ok (if (fx= k 0) 1.0 0.0)))
       ((f64= p 1.0) (res/Ok (if (fx= k trials) 1.0 0.0)))
-      (t (let* ((x (f64 k)) (y (f64 (fx- trials k))) (z (f64 trials))
-                (choose (f64- (f64- (lg-pos (f64+ z 1.0)) (lg-pos (f64+ x 1.0))) (lg-pos (f64+ y 1.0)))))
-           (n/finite-result (m/exp (f64+ choose (f64+ (f64* x (m/log p)) (f64* y (log1m p))))))))))
+      ((fx= k 0) (n/finite-result (m/exp (f64* (f64 trials) (log1m p)))))
+      ((fx= k trials) (n/finite-result (m/exp (f64* (f64 trials) (m/log p)))))
+      ((fx< k 8)
+       (n/finite-result
+         (m/exp (f64+ (f64- (small-k-log trials k p 0 0.0) (lg-pos (f64+ (f64 k) 1.0)))
+                      (f64* (f64 (fx- trials k)) (log1m p))))))
+      ((fx< (fx- trials k) 8)
+       (let ((y (fx- trials k)) (q (f64- 1.0 p)))
+         (n/finite-result
+           (m/exp (f64+ (f64- (small-k-log trials y q 0 0.0) (lg-pos (f64+ (f64 y) 1.0)))
+                        (f64* (f64 k) (m/log p)))))))
+      (t (let* ((flip (f64> p 0.5))
+                (pp (if flip (f64- 1.0 p) p)) (qq (f64- 1.0 pp))
+                (x (f64 (if flip (fx- trials k) k))) (y (f64 (if flip k (fx- trials k)))) (z (f64 trials))
+                (e (exact-prod-diff z pp x))
+                (dev (f64+ (binom-dev-term x (f64* z pp) e) (binom-dev-term y (f64* z qq) (f64- 0.0 e))))
+                (st (f64- (f64- (stirling-rem z) (stirling-rem x)) (stirling-rem y)))
+                (lead (f64+ 0.91893853320467274178 (f64* 0.5 (m/log (f64* x (f64/ y z)))))))
+           (n/finite-result (m/exp (f64+ dev (f64- st lead))))))))
 
   ;; Returns Pr(X <= k) from incomplete beta without summing over k. A lower tail (p above (k+2)/(n+3)) is read
   ;; directly as I_{1-p}(n-k, k+1) with accurate logs, so a tiny probability is not lost to 1 - (1 - tail).

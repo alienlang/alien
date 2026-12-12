@@ -193,50 +193,54 @@
       ((f64< b c) c)
       (t b)))
 
-  ;; Self-tail-recursive two-way Hoare partition for fast introselect (6x fewer writes than 3-way).
-  (def- hoare-select ((xs !f64-vec) (lo i64) (hi i64) (k i64) (pivot f64)
-                      (i i64) (j i64) (held f64) (has-held bool) (budget i64)) -> !f64-vec
+  ;; Self-tail introselect engine: mode 0=dispatch, 1=Hoare 2-way partition, 2=3-way median-of-medians partition (O(1) stack).
+  (def- select-go ((xs !f64-vec) (mode i64) (lo i64) (hi i64) (k i64) (budget i64)
+                   (pivot f64) (a i64) (i i64) (j i64) (held f64) (has-held bool)) -> !f64-vec
     (cond
-      ((fx>= i j)
-       (let ((s (cond ((fx> i j) i)
-                  ((fx= i lo) (fx+ lo 1))
-                  ((and (not has-held) (not (f64> (f64-vec-ref xs i) pivot)) (fx< (fx+ i 1) hi)) (fx+ i 1))
-                  (t i))))
-         (if (fx< k s) (select xs lo s k budget) (select xs s hi k budget))))
-      ((not has-held)
-       (let ((x (f64-vec-ref xs i)))
-         (if (f64< x pivot) (hoare-select xs lo hi k pivot (fx+ i 1) j 0.0 nil budget)
-           (hoare-select xs lo hi k pivot i j x t budget))))
+      ((fx= mode 0)
+       (let ((sz (fx- hi lo)))
+         (cond
+           ((fx<= sz 16) (small-sort xs lo hi (fx+ lo 1)))
+           ((fx> budget sz)
+            (let ((p (med3 (f64-vec-ref xs lo) (f64-vec-ref xs (fx+ lo (fx/ sz 2))) (f64-vec-ref xs (fx- hi 1)))))
+              (select-go xs 1 lo hi k (fx- budget sz) p 0 lo (fx- hi 1) 0.0 nil)))
+           (t (let* ((groups (fx/ (fx+ sz 4) 5)) (mid (fx+ lo (fx/ groups 2)))
+                     ((packed !f64-vec) (compact-medians xs lo hi lo))
+                     ((v !f64-vec) (select-go packed 0 lo (fx+ lo groups) mid 0 0.0 0 0 0 0.0 nil))
+                     (p (f64-vec-ref v mid)))
+                (select-go v 2 lo hi k 0 p lo lo hi 0.0 nil))))))
+      ((fx= mode 1)
+       (cond
+         ((fx>= i j)
+          (let ((s (cond ((fx> i j) i)
+                     ((fx= i lo) (fx+ lo 1))
+                     ((and (not has-held) (not (f64> (f64-vec-ref xs i) pivot)) (fx< (fx+ i 1) hi)) (fx+ i 1))
+                     (t i))))
+            (if (fx< k s) (select-go xs 0 lo s k budget 0.0 0 0 0 0.0 nil)
+              (select-go xs 0 s hi k budget 0.0 0 0 0 0.0 nil))))
+         ((not has-held)
+          (let ((x (f64-vec-ref xs i)))
+            (if (f64< x pivot) (select-go xs 1 lo hi k budget pivot 0 (fx+ i 1) j 0.0 nil)
+              (select-go xs 1 lo hi k budget pivot 0 i j x t))))
+         (t
+          (let ((y (f64-vec-ref xs j)))
+            (if (f64> y pivot) (select-go xs 1 lo hi k budget pivot 0 i (fx- j 1) held t)
+              (let (((w !f64-vec) (f64-vec-set (f64-vec-set xs i y) j held)))
+                (select-go w 1 lo hi k budget pivot 0 (fx+ i 1) (fx- j 1) 0.0 nil)))))))
       (t
-       (let ((y (f64-vec-ref xs j)))
-         (if (f64> y pivot) (hoare-select xs lo hi k pivot i (fx- j 1) held t budget)
-           (let (((w !f64-vec) (f64-vec-set (f64-vec-set xs i y) j held)))
-             (hoare-select w lo hi k pivot (fx+ i 1) (fx- j 1) 0.0 nil budget)))))))
-
-  ;; 3-way partition used only when the imbalance budget triggers worst-case linear median-of-medians.
-  (def- partition-3way ((xs !f64-vec) (lo i64) (hi i64) (k i64) (pivot f64)
-                        (a i64) (i i64) (b i64)) -> !f64-vec
-    (if (fx>= i b)
-      (cond ((fx< k a) (select xs lo a k 0)) ((fx>= k b) (select xs b hi k 0)) (t xs))
-      (let ((x (f64-vec-ref xs i)))
-        (cond
-          ((f64< x pivot) (partition-3way (swap-lane xs a i) lo hi k pivot (fx+ a 1) (fx+ i 1) b))
-          ((f64> x pivot) (partition-3way (swap-lane xs i (fx- b 1)) lo hi k pivot a i (fx- b 1)))
-          (t (partition-3way xs lo hi k pivot a (fx+ i 1) b))))))
+       (if (fx>= i j)
+         (cond ((fx< k a) (select-go xs 0 lo a k 0 0.0 0 0 0 0.0 nil))
+           ((fx>= k j) (select-go xs 0 j hi k 0 0.0 0 0 0 0.0 nil))
+           (t xs))
+         (let ((x (f64-vec-ref xs i)))
+           (cond
+             ((f64< x pivot) (select-go (swap-lane xs a i) 2 lo hi k 0 pivot (fx+ a 1) (fx+ i 1) j 0.0 nil))
+             ((f64> x pivot) (select-go (swap-lane xs i (fx- j 1)) 2 lo hi k 0 pivot a i (fx- j 1) 0.0 nil))
+             (t (select-go xs 2 lo hi k 0 pivot a (fx+ i 1) j 0.0 nil))))))))
 
   ;; Places the kth value via Hoare introselect with median-of-medians linear worst-case guarantee.
   (def- select ((xs !f64-vec) (lo i64) (hi i64) (k i64) (budget i64)) -> !f64-vec
-    (let ((sz (fx- hi lo)))
-      (cond
-        ((fx<= sz 16) (small-sort xs lo hi (fx+ lo 1)))
-        ((fx> budget sz)
-         (let ((p (med3 (f64-vec-ref xs lo) (f64-vec-ref xs (fx+ lo (fx/ sz 2))) (f64-vec-ref xs (fx- hi 1)))))
-           (hoare-select xs lo hi k p lo (fx- hi 1) 0.0 nil (fx- budget sz))))
-        (t (let* ((groups (fx/ (fx+ sz 4) 5)) (mid (fx+ lo (fx/ groups 2)))
-                  ((packed !f64-vec) (compact-medians xs lo hi lo))
-                  ((v !f64-vec) (select packed lo (fx+ lo groups) mid 0))
-                  (p (f64-vec-ref v mid)))
-             (partition-3way v lo hi k p lo lo hi))))))
+    (select-go xs 0 lo hi k budget 0.0 0 0 0 0.0 nil))
 
   ;; Scans the minimum of v[i..size) 4-wide (finds the k+1 order statistic with zero swaps after select k).
   (def- min-slice ((v f64-vec) (i i64) (size i64) (best f64)) -> f64
