@@ -5,7 +5,7 @@
 
 (module lsp_docs
   (import lsp_util)
-  (export core-table strip-links strip-ticks)
+  (export core-table strip-links strip-ticks api-doc-rows)
 
   ;; Embedded docs (name|signature|capability|description per line; an empty capability marks a keyword), used
   ;; until the shell supplies docs/api-reference.md.
@@ -153,4 +153,68 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
 
   ;; s without backticks.
   (def strip-ticks ((s str)) -> str
-    (string-join (split-on s "`" 0 nil) "")))
+    (string-join (split-on s "`" 0 nil) ""))
+
+  ;; Parses one legacy markdown table row "| [`name`](link) | `(sig)` | `cap` | description |" into #(name sig cap desc).
+  (def- api-table-row ((line str)) -> (list (vec str))
+    (let* ((cells (split-on line " | " 0 nil))
+           (c0 (car cells))
+           (a (string-find c0 "[`" 0))
+           (b (if (fx< a 0) -1 (string-find c0 "`]" (fx+ a 2)))))
+      (if (or (fx< b 0) (fx< (length cells) 4))
+        nil
+        (let* ((desc (trim (string-join (cdr (cdr (cdr cells))) " | ")))
+               (d1 (if (ends-with desc " |") (sub desc 0 (fx- (len desc) 2)) desc))
+               (d2 (if (ends-with d1 "|") (sub d1 0 (fx- (len d1) 1)) d1)))
+          (list (vec (sub c0 (fx+ a 2) b) (strip-ticks (trim (car (cdr cells))))
+                     (strip-ticks (trim (car (cdr (cdr cells))))) (strip-links (trim d2))))))))
+
+  ;; Extracts the builtin name from a bullet heading "- **[`name`](...):**" or "- **`name`...:**", or "".
+  (def- api-bullet-name ((ln str)) -> str
+    (cond
+      ((starts-with ln "- **[`")
+       (let ((b (string-find ln "`]" 6))) (if (fx< b 0) "" (sub ln 6 b))))
+      ((starts-with ln "- **`")
+       (let ((b (string-find ln "`" 5))) (if (fx< b 0) "" (sub ln 5 b))))
+      (t "")))
+
+  ;; Value after a "  - **<prefix>**" sub-bullet, or nil when ln does not carry that prefix.
+  (def- api-sub-val ((ln str) (pfx str)) -> (? str)
+    (if (starts-with ln pfx) (trim (sub ln (len pfx) (len ln))) nil))
+
+  ;; Flushes a completed bullet entry into acc when it has a non-empty name and Signature.
+  (def- api-flush ((nm str) (sig str) (cap str) (desc str) (acc (list (vec str)))) -> (list (vec str))
+    (if (and (fx> (len nm) 0) (fx> (len sig) 0))
+      (cons (vec nm sig (if (fx> (len cap) 0) cap "pure") desc) acc)
+      acc))
+
+  ;; Collects #(name sig cap desc) entries from docs/api-reference.md (nested bullets and legacy pipe tables) up to the first lib/ section.
+  (def- api-doc-loop ((lines (list str)) (nm str) (sig str) (cap str) (desc str) (acc (list (vec str)))) -> (list (vec str))
+    (if (null lines)
+      (reverse (api-flush nm sig cap desc acc))
+      (let ((ln (strip-cr (car lines)))
+            (rest (cdr lines)))
+        (cond
+          ((and (starts-with ln "## ") (has-sub ln "lib/")) (reverse (api-flush nm sig cap desc acc)))
+          ((starts-with ln "| [`")
+           (api-doc-loop rest "" "" "" "" (append (api-table-row ln) (api-flush nm sig cap desc acc))))
+          ((or (starts-with ln "- **[`") (starts-with ln "- **`"))
+           (api-doc-loop rest (api-bullet-name ln) "" "" "" (api-flush nm sig cap desc acc)))
+          ((and (fx> (len nm) 0) (starts-with ln "  - **"))
+           (let ((sv (api-sub-val ln "  - **Signature:**"))
+                 (cv (api-sub-val ln "  - **Cap:**"))
+                 (dv (or (api-sub-val ln "  - **Description:**")
+                         (api-sub-val ln "  - **Supported Types & Behavior:**")
+                         (api-sub-val ln "  - **Polymorphic Type & Semantics:**"))))
+             (cond
+               ((stringp sv) (api-doc-loop rest nm (strip-ticks sv) cap desc acc))
+               ((stringp cv) (api-doc-loop rest nm sig (strip-links (strip-ticks cv)) desc acc))
+               ((stringp dv) (api-doc-loop rest nm sig cap (strip-links dv) acc))
+               (t (api-doc-loop rest nm sig cap desc acc)))))
+          ((or (starts-with ln "## ") (starts-with ln "### ") (starts-with ln "---"))
+           (api-doc-loop rest "" "" "" "" (api-flush nm sig cap desc acc)))
+          (t (api-doc-loop rest nm sig cap desc acc))))))
+
+  ;; Parses builtin entries from docs/api-reference.md into #(name sig cap desc) vectors.
+  (def api-doc-rows ((text str)) -> (list (vec str))
+    (api-doc-loop (split-lf text) "" "" "" "" nil)))

@@ -3652,13 +3652,12 @@ func xaBeA64LowerInstOpLow(ins any, ipos any, ctx any, st any, opstr any, args a
 			opF := nth(2, args)
 			dg := xaBeA64OpGprId(d0Xloc)
 			dx := xaBeA64OpFprId(d0Xloc)
-			kt := func() any { if (dg >= 0) { return xaBeA64SelArmKind(opT, locMap, vmap, fr) }; return nil }()
-			kf := func() any { if (dg >= 0) { return xaBeA64SelArmKind(opF, locMap, vmap, fr) }; return nil }()
+			gprOk := (!alTruthy(xaBeA64RepFpSimdP(xaAirRaNormRep(d0Ty))))
+			kt := func() any { if alTruthy(gprOk) { return xaBeA64SelArmKind(opT, locMap, vmap, fr) }; return nil }()
+			kf := func() any { if alTruthy(gprOk) { return xaBeA64SelArmKind(opF, locMap, vmap, fr) }; return nil }()
 			if alEqual(opT, opF) {
 				return xaBeA64MoveOpToXloc(d0Xloc, opT, locMap, vmap, fr, nil, dataMap, st)
-			} else if ((dg >= 0) &&
-				(!alTruthy(xaAirVFloatTypeP(d0Ty))) &&
-				(!(alEq(alHead(kt), alSym("mem")) && alEq(alHead(kf), alSym("mem"))))) {
+			} else if (alTruthy(gprOk) && (!(alEq(alHead(kt), alSym("mem")) && alEq(alHead(kf), alSym("mem"))))) {
 				cg := func() any { if alEq(xaAirVOpTag(opC), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) }; return -1 }()
 				st1 := func() any {
 					if (cg >= 0) {
@@ -3669,7 +3668,13 @@ func xaBeA64LowerInstOpLow(ins any, ipos any, ctx any, st any, opstr any, args a
 						return xaBeA64Emit([]any{alSym("cmp-i"), 16, 0}, __th_2)
 					}
 				}()
-				return xaBeA64EmitSelectCsel(dg, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+				rD := func() any { if (dg >= 0) { return dg }; return 16 }()
+				st2 := xaBeA64EmitSelectCsel(rD, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+				if (dg >= 0) {
+					return st2
+				} else {
+					return xaBeA64StoreGpr(d0Xloc, 16, st2)
+				}
 			} else if ((dx >= 0) && alEqual(alStr(d0Ty), "f64")) {
 				cg := func() any { if alEq(xaAirVOpTag(opC), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) }; return -1 }()
 				st1 := func() any {

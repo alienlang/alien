@@ -3151,7 +3151,9 @@ func xaAirOptLoopBceApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ cks:
     let hn = lp[5]
     let fh = bmap[hn]
     let cb3a = (wf == nil ? cb2 : xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh))
-    let cb3 = xaAirOptLoopTagBceFh(xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, cl[3]), fh, nil)
+    let cb3b = xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, cl[3])
+    let cb3c = xaAirOptLoopFoldCksSar(cb3b, fh, bmap[nth(1, iv[6])], cks, cl[2], fx)
+    let cb3 = xaAirOptLoopTagBceFh(cb3c, fh, nil)
     let dps = xaAirOptLoopParamVars(dk[1], nil)
     let sp = xaAirOptLoopSplit(reverse(ms[0]), cr[2], nil)
     let tn = xaAirOptLoopFreshBlk(dk[0], "_t", 0, fx[1], cl[3])

@@ -4516,22 +4516,19 @@ fun xaBeX64ChkLocalRefs(refs: Any?, definedLbls: Any?, errs: Any?): Any? {
 
 // Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
 fun xaBeX64CheckIrFull(x86IrList: Any?, countedP: Any?, nGcSlots: Any?, noguardP: Any?, minFrame: Any?): Any? {
-    if (x86IrList == null || !pairp(x86IrList.first) || !(x86IrList.first.first == 0L)) {
+    val body = run {
+        if (pairp(x86IrList) &&
+            pairp(x86IrList.first) &&
+            (x86IrList.first.first == 51L || x86IrList.first.first == 191L)) {
+            x86IrList.second
+        } else {
+            x86IrList
+        }
+    }
+    if (body == null || !pairp(body.first) || !(body.first.first == 0L)) {
         return Pair(null, listOf("x86-ir-list must start with (0 fn-lbl)"))
     } else {
-        val sr = xaBeX64ChkScanLoop(
-            x86IrList,
-            0L,
-            null,
-            null,
-            null,
-            null,
-            null,
-            emptyMap(),
-            null,
-            null,
-            minFrame
-        )
+        val sr = xaBeX64ChkScanLoop(body, 0L, null, null, null, null, null, emptyMap(), null, null, minFrame)
         val hasGuard = nth(0L, sr)
         val hasPush = nth(1L, sr)
         val hasMov = nth(2L, sr)

@@ -3183,7 +3183,16 @@ export function xaAirOptLoopBceApply(fn: unknown, fx: unknown, lp: unknown, iv: 
       ? cb2
       : xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0n, wf), cb2, blocks, bmap, nth(3n, wf)), fh)
   );
-  const cb3 = xaAirOptLoopTagBceFh(xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, al_vec_ref(cl, 3n)), fh, null);
+  const cb3b = xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, al_vec_ref(cl, 3n));
+  const cb3c = xaAirOptLoopFoldCksSar(
+    cb3b,
+    fh,
+    (bmap.get(nth(1n, al_vec_ref(iv, 6n))) ?? null),
+    cks,
+    al_vec_ref(cl, 2n),
+    fx
+  );
+  const cb3 = xaAirOptLoopTagBceFh(cb3c, fh, null);
   const dps = xaAirOptLoopParamVars(al_vec_ref(dk, 1n), null);
   const sp = xaAirOptLoopSplit(reverse(al_vec_ref(ms, 0n)), al_vec_ref(cr, 2n), null);
   const tn = xaAirOptLoopFreshBlk(al_vec_ref(dk, 0n), "_t", 0n, al_vec_ref(fx, 1n), al_vec_ref(cl, 3n));

@@ -372,7 +372,7 @@
     (ops/t-mean (ops/t-mul diff diff) nil nil)))
 
 ;; Tests Arrow IPC 0-byte child offsets + anonymous list item field, open/close stress, and trainer boundary resume.
-(def- test-parquet-arrow-trainer! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !try)
+(def- test-parquet-arrow-trainer! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((p-anon (sh/path-join tmpdir "anon_zero_off.arrow"))
          (p-multi (sh/path-join tmpdir "multi_empty_batch.arrow"))
          (raw-anon (s/hex-to-bytes (arrow-zero-off-anon-hex)))
@@ -426,6 +426,17 @@
       (same "resumed final row-cursor matches" (tr/trainrunresult-row-cursor r-full) (tr/trainrunresult-row-cursor r-p2))
       (ok "close f1" (pqrt/columnar-close! f1))
       (ok "close f2" (pqrt/columnar-close! f2)))
+    ;; Path-guard + O_NOFOLLOW confinement for PARQUET_OPEN and ARROW_OPEN.
+    (let* ((tgt (sh/path-join tmpdir "pq_target.bin"))
+           (slink (sh/path-join tmpdir "pq_link.arrow"))
+           (_wt (write-file tgt "ARROW1\0\0"))
+           (_ln (sh/exec-cmd (list "ln" "-s" tgt slink) ""))
+           (r-etc (pqrt/columnar-open! sess 'parquet "/etc/passwd"))
+           (r-trv (pqrt/columnar-open! sess 'arrow (cat tmpdir "/../etc/passwd")))
+           (r-sym (pqrt/columnar-open! sess 'arrow slink)))
+      (assert-true "parquet outside root rejected" (and (eq (car r-etc) 'err) (s/contains (cdr r-etc) "ERR_INVALID_ARG")))
+      (assert-true "arrow traversal rejected" (and (eq (car r-trv) 'err) (s/contains (cdr r-trv) "ERR_INVALID_ARG")))
+      (assert-true "arrow leaf symlink rejected (O_NOFOLLOW)" (and (eq (car r-sym) 'err) (s/contains (cdr r-sym) "ERR_IO"))))
     (assert-zero-handles! sess "parquet-arrow-trainer")))
 
 ;; ---------------------------------------------------------------------------

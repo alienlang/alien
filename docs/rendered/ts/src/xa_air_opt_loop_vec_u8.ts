@@ -734,7 +734,7 @@ function xaAirOptLIdxFoldStorex(ins: unknown, args: unknown, addM: unknown): unk
 
 /** Rewrites one block's indexed loads and stores without crossing any safepoint barrier. */
 // local
-function xaAirOptLIdxInsts(insts: readonly unknown[], i: bigint, n: bigint, valtbl: unknown, addM: unknown, sar3M: unknown, bsarM: unknown, acc: unknown, chg: unknown): unknown {
+function xaAirOptLIdxInsts(insts: readonly unknown[], i: bigint, n: bigint, valtbl: unknown, addM: unknown, sar3M: unknown, bsarM: unknown, safeM: unknown, acc: unknown, chg: unknown): unknown {
   if ((i >= n)) {
     return cons((al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), chg);
   } else {
@@ -748,7 +748,7 @@ function xaAirOptLIdxInsts(insts: readonly unknown[], i: bigint, n: bigint, valt
       ((rw0 === null) &&
         (al_len(sar3M) > 0n) &&
         (al_equal(op, "l.loadx") || al_equal(op, "l.storex")))
-        ? xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM)
+        ? xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM, safeM, valtbl)
         : cons(null, bsarM)
     );
     const rw = ((rw0 === null) ? head(sr) : rw0);
@@ -800,8 +800,9 @@ function xaAirOptLIdxInsts(insts: readonly unknown[], i: bigint, n: bigint, valt
         return mapPut(sar3M, xaAirVDstName(head(dsts)), se);
       }
     })() : sar3M));
+    const nsafe = xaAirOptLIdxSafeTrack(op, args, dsts, safeM, valtbl);
     const nbsar = (al_truthy(isBar) ? new Map() : bsar1);
-    return xaAirOptLIdxInsts(insts, al_wrap((i + 1n)), n, valtbl, nadd, nsar3, nbsar, nacc, chg1);
+    return xaAirOptLIdxInsts(insts, al_wrap((i + 1n)), n, valtbl, nadd, nsar3, nbsar, nsafe, nacc, chg1);
   }
 }
 
@@ -813,7 +814,7 @@ function xaAirOptLIdxBlks(blocks: readonly unknown[], b: bigint, nb: bigint, val
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const r0 = xaAirOptLIdxInsts(insts, 0n, al_len(insts), valtbl, new Map(), new Map(), new Map(), null, null);
+    const r0 = xaAirOptLIdxInsts(insts, 0n, al_len(insts), valtbl, new Map(), new Map(), new Map(), new Map(), null, null);
     const r1 = xaAirOptLSinkCmpSel(head(r0), 0n, al_len(head(r0)), null, null);
     const bchg = al_or(tail(r0), () => tail(r1));
     const nblk = (

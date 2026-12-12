@@ -41,7 +41,7 @@ extern int64_t rs_scan_dec_exp(const uint8_t *s, int64_t n, int64_t pos);
 extern int64_t rs_crc32c_sw(const uint8_t *buf, int64_t n);
 #endif
 
-static volatile int64_t g_sink = 0;
+static volatile uint64_t g_sink = 0;
 
 static inline uint64_t now_ns(void) {
   struct timespec ts;
@@ -266,10 +266,10 @@ typedef int64_t (*exp_fn)(const uint8_t *, int64_t, int64_t);
 typedef int64_t (*crc_fn)(const uint8_t *, int64_t);
 
 static double time_cmp(cmp_fn fn, int64_t iters) {
-  int64_t acc = 0;
+  uint64_t acc = 0;
   uint64_t t0 = now_ns();
   for (int64_t i = 0; i < iters; i++) {
-    acc += fn(g_buf_a, 256, g_buf_b, 256);
+    acc += (uint64_t)fn(g_buf_a, 256, g_buf_b, 256);
   }
   uint64_t t1 = now_ns();
   g_sink ^= acc;
@@ -277,10 +277,10 @@ static double time_cmp(cmp_fn fn, int64_t iters) {
 }
 
 static double time_eq(cmp_fn fn, int64_t iters) {
-  int64_t acc = 0;
+  uint64_t acc = 0;
   uint64_t t0 = now_ns();
   for (int64_t i = 0; i < iters; i++) {
-    acc += fn(g_buf_a, 256, g_buf_eq, 256);
+    acc += (uint64_t)fn(g_buf_a, 256, g_buf_eq, 256);
   }
   uint64_t t1 = now_ns();
   g_sink ^= acc;
@@ -288,10 +288,10 @@ static double time_eq(cmp_fn fn, int64_t iters) {
 }
 
 static double time_find(find_fn fn, int64_t iters) {
-  int64_t acc = 0;
+  uint64_t acc = 0;
   uint64_t t0 = now_ns();
   for (int64_t i = 0; i < iters; i++) {
-    acc += fn(g_buf_find, 256, 0, 0xfe);
+    acc += (uint64_t)fn(g_buf_find, 256, 0, 0xfe);
   }
   uint64_t t1 = now_ns();
   g_sink ^= acc;
@@ -299,11 +299,11 @@ static double time_find(find_fn fn, int64_t iters) {
 }
 
 static double time_exp(exp_fn fn, int64_t iters) {
-  int64_t acc = 0;
+  uint64_t acc = 0;
   uint64_t t0 = now_ns();
   for (int64_t i = 0; i < iters; i++) {
     const ExpCase *ec = &g_exp_cases[i & 7];
-    acc += fn(ec->ptr, ec->len, ec->pos);
+    acc += (uint64_t)fn(ec->ptr, ec->len, ec->pos);
   }
   uint64_t t1 = now_ns();
   g_sink ^= acc;
@@ -311,10 +311,10 @@ static double time_exp(exp_fn fn, int64_t iters) {
 }
 
 static double time_crc(crc_fn fn, int64_t iters) {
-  int64_t acc = 0;
+  uint64_t acc = 0;
   uint64_t t0 = now_ns();
   for (int64_t i = 0; i < iters; i++) {
-    acc ^= fn(g_buf_crc, 256);
+    acc ^= (uint64_t)fn(g_buf_crc, 256);
   }
   uint64_t t1 = now_ns();
   g_sink ^= acc;

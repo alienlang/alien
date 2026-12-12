@@ -518,7 +518,15 @@
         "    (return i)))\n"
         "(def cmov_sf_neg ((s (slice u8)) (y i64)) -> i64\n"
         "  (let* ((w i64 (load-u64 s 0)) (f i64 (if (!= w 0) 1 0)) (m i64 (- 0 y)))\n"
-        "    (return (if (> f 0) m y))))\n"))
+        "    (return (if (> f 0) m y))))\n"
+        "(def multi_step_wrap ((s (slice u8))) -> i64\n"
+        "  (if (< (len s) 16) (return 0))\n"
+        "  (let* ((bound i64 (- (len s) 8)) (i i64 0) (acc i64 0))\n"
+        "    (while (<= (+ i 8) bound)\n"
+        "      (set! acc (bit-xor acc (load-u64 s i)))\n"
+        "      (set! i (+ i 8))\n"
+        "      (if (> i 8) (set! i (+ i 8))))\n"
+        "    (return acc)))\n"))
     (write-file isa-f
       (cat
         "(def isa_scan ((s (slice u8)) (port i64)) -> i64\n"
@@ -578,7 +586,15 @@
                "  uint8_t posw[8] = {1,0,0,0,0,0,0,0};\n"
                "  uint8_t zrw[8]  = {0,0,0,0,0,0,0,0};\n"
                "  if (cmov_sf_neg(negw, 8, 5) != -5 || cmov_sf_neg(posw, 8, 5) != -5 || cmov_sf_neg(zrw, 8, 5) != 5) return 24;\n"
+               "  uint8_t mb[40]; for (int i = 0; i < 40; i++) mb[i] = (uint8_t)(i + 1);\n"
+               "  uint64_t w0 = 0, w1 = 0, w3 = 0;\n"
+               "  memcpy(&w0, mb + 0, 8); memcpy(&w1, mb + 8, 8); memcpy(&w3, mb + 24, 8);\n"
+               "  if (multi_step_wrap(mb, 40) != (int64_t)(w0 ^ w1 ^ w3)) return 25;\n"
                "  return 0;\n}\n"))
+        (let* ((mtxt (read-file o2-m))
+               (mpos (string-find mtxt "xfn:multi_step_wrap" 0)))
+          (fs-check "R1 Sol-M1: multi_step_wrap retains i+8 wrap rt_prim_oob trap in -O2 MIR"
+            (and (fx>= mpos 0) (fx>= (string-find mtxt "rt_prim_oob" mpos) 0))))
         (fs-check "R1 H1/M1 C99 -O1 link" (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o1-o "-o" e1) "") 0) 0))
         (fs-check "R1 H1/M1 C99 -O2 link" (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o2-o "-o" e2) "") 0) 0))
         (fs-check "R1 H1: inv_m(INT64_MIN..INT64_MIN+7) == -1 at -O1" (fx= (at (sys-exec (list e1) "") 0) 0))

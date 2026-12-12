@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 49 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 49 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -949,8 +949,19 @@ def xal_pre_push_list(xs, stk: list[Any]) -> list[Any]:
     else:
         return cons(xs, stk)
 
-# Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
-# ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+# True when lowercased call head `hn` can dynamically synthesize symbols from strings at macro-expand time.
+# local
+def xal_pre_dyn_sym_fn_p(hn: str) -> bool:
+    return (
+        al_equal(hn, "sym") or
+        (
+            al_equal(hn, "string-to-symbol") or
+            (al_equal(hn, "parse-lisp") or al_equal(hn, "try-parse-lisp"))
+        )
+    )
+
+# Return true if AST worklist `stk` calls `sym`/`string-to-symbol`/`parse-lisp`/`try-parse-lisp`
+# (or passes any of them to `apply`/`funcall`), ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
 # local
 def xal_pre_ast_calls_sym_p(stk: list[Any]) -> bool:
     if (stk is None):
@@ -962,16 +973,13 @@ def xal_pre_ast_calls_sym_p(stk: list[Any]) -> bool:
             hd = head(x)
             if (symbolp(hd) and (not (hd is None))):
                 hn = string_downcase(str(hd))
-                if (al_equal(hn, "sym") or al_equal(hn, "string-to-symbol")):
+                if al_truthy(xal_pre_dyn_sym_fn_p(hn)):
                     return True
                 elif (al_equal(hn, "funcall") or al_equal(hn, "apply")):
                     if (pairp(tail(x)) and
                         symbolp(head(tail(x))) and
                         (not (head(tail(x)) is None)) and
-                        al_truthy((
-                            lambda fn:
-                                (al_equal(fn, "sym") or al_equal(fn, "string-to-symbol"))
-                        )(string_downcase(str(head(tail(x))))))):
+                        al_truthy(xal_pre_dyn_sym_fn_p(string_downcase(str(head(tail(x))))))):
                         return True
                     else:
                         return xal_pre_ast_calls_sym_p(xal_pre_push_list(tail(x), rem))
@@ -984,7 +992,7 @@ def xal_pre_ast_calls_sym_p(stk: list[Any]) -> bool:
         else:
             return xal_pre_ast_calls_sym_p(rem)
 
-# Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+# Verify a macro-bearing unit has no macro-generating `defmacro` and track `(has-priv . has-sym)` across top-level & `(module ...)` forms.
 # local
 def xal_pre_forms_safe_p(forms, exp_set, in_mod: bool, has_priv: bool, has_sym: bool) -> tuple[bool, tuple[bool, bool]]:
     if (not pairp(forms)):
@@ -998,10 +1006,12 @@ def xal_pre_forms_safe_p(forms, exp_set, in_mod: bool, has_priv: bool, has_sym: 
             if (al_equal(hn, "module") and pairp(tail(f))):
                 es = xal_pre_mod_exp_set(tail(tail(f)), {})
                 sub = xal_pre_forms_safe_p(tail(tail(f)), es, True, None, None)
-                if (not al_truthy(head(sub))):
+                hp2 = (has_priv if al_truthy(has_priv) else head(tail(sub)))
+                hs2 = (has_sym if al_truthy(has_sym) else tail(tail(sub)))
+                if ((not al_truthy(head(sub))) or (al_truthy(hp2) and al_truthy(hs2))):
                     return cons(None, cons(True, True))
                 else:
-                    return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, has_sym)
+                    return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, hp2, hs2)
             elif al_equal(hn, "defmacro"):
                 body = (tail(tail(tail(f))) if (pairp(tail(f)) and pairp(tail(tail(f)))) else None)
                 mn = (
@@ -1014,25 +1024,38 @@ def xal_pre_forms_safe_p(forms, exp_set, in_mod: bool, has_priv: bool, has_sym: 
                     if al_truthy(in_mod)
                     else None
                 )
-                if al_truthy(xal_pre_ast_has_sym_p([body], "defmacro")):
+                hp2 = (has_priv if al_truthy(has_priv) else is_priv)
+                hs2 = (has_sym if al_truthy(has_sym) else xal_pre_ast_calls_sym_p([body]))
+                if (al_truthy(xal_pre_ast_has_sym_p([body], "defmacro")) or (al_truthy(hp2) and al_truthy(hs2))):
                     return cons(None, cons(True, True))
                 else:
-                    return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, (has_priv if al_truthy(has_priv) else is_priv), (has_sym if al_truthy(has_sym) else xal_pre_ast_calls_sym_p([body])))
+                    return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, hp2, hs2)
             else:
-                return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, (has_sym if al_truthy(has_sym) else xal_pre_ast_calls_sym_p([f])))
+                hs2 = (has_sym if al_truthy(has_sym) else xal_pre_ast_calls_sym_p([f]))
+                if (al_truthy(has_priv) and al_truthy(hs2)):
+                    return cons(None, cons(True, True))
+                else:
+                    return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, hs2)
 
-# True when unit source `src` is safe for filtered macro-prelude extraction.
+# Classify unit source `src` for filtered prelude extraction: returns `(cons safe-p (cons has-priv has-sym))`.
 # local
-def xal_unit_safe_for_filtered_pre_p(src: str) -> bool:
-    if (not al_truthy(xal_may_have_defmacro_p(src))):
-        return True
-    else:
+def xal_unit_pre_safety(src: str) -> tuple[bool, tuple[bool, bool]]:
+    if al_truthy(xal_may_have_defmacro_p(src)):
         pr = try_parse_lisp(src)
-        return (
-            head(xal_pre_forms_safe_p(al_at(pr, 1), sym("star"), None, None, None))
-            if al_eq(al_at(pr, 0), sym("ok"))
-            else None
-        )
+        if al_eq(al_at(pr, 0), sym("ok")):
+            return xal_pre_forms_safe_p(al_at(pr, 1), sym("star"), None, None, None)
+        else:
+            return cons(None, cons(True, True))
+    else:
+        low = string_downcase(src)
+        if ((string_find(low, "sym", 0) < 0) and (string_find(low, "parse-lisp", 0) < 0)):
+            return cons(True, cons(None, None))
+        else:
+            pr = try_parse_lisp(src)
+            if al_eq(al_at(pr, 0), sym("ok")):
+                return cons(True, cons(None, xal_pre_ast_calls_sym_p(al_at(pr, 1))))
+            else:
+                return cons(None, cons(True, True))
 
 # True when any `(name arity)` pair in `types` matches `tok-set`.
 # local
@@ -1170,26 +1193,29 @@ def xal_pre_add_src_imps(s: str, tok_set: XalStrset) -> XalStrset:
     else:
         return tok_set
 
-# Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+# Scan tokens of every unit index in `wl` into `tok-set` and check cross-unit filtered-prelude safety `(has-priv, has-sym)`.
 # Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
 # plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
 # local
-def xal_pre_scan_wl(wl: XalIntlist, umap: dict[int, Any], tok_set: XalStrset, seed_p: bool) -> tuple[bool, XalStrset]:
+def xal_pre_scan_wl(wl: XalIntlist, umap: dict[int, Any], tok_set: XalStrset, seed_p: bool, has_priv: bool, has_sym: bool) -> list[Any]:
     if (wl is None):
-        return cons(True, tok_set)
+        return [True, tok_set, has_priv, has_sym]
     else:
         ent = umap.get(head(wl))
         s = head(ent)
         u = tail(ent)
-        if (not al_truthy(xal_unit_safe_for_filtered_pre_p(s))):
-            return cons(None, tok_set)
+        sf = xal_unit_pre_safety(s)
+        hp2 = (has_priv if al_truthy(has_priv) else head(tail(sf)))
+        hs2 = (has_sym if al_truthy(has_sym) else tail(tail(sf)))
+        if ((not al_truthy(head(sf))) or (al_truthy(hp2) and al_truthy(hs2))):
+            return [None, tok_set, True, True]
         else:
             ts1 = (
                 xal_pre_add_src_imps(s, xal_pre_add_ext_refs(nth(7, u), tok_set))
                 if (al_truthy(seed_p) and (nth(5, u) is None))
                 else xal_pre_scan_toks(s, xal_skip_shebang(s, al_len(s)), al_len(s), tok_set)
             )
-            return xal_pre_scan_wl(tail(wl), umap, ts1, seed_p)
+            return xal_pre_scan_wl(tail(wl), umap, ts1, seed_p, hp2, hs2)
 
 # Pull any non-`rset` unit `i..n-1` whose `.xpu` intersects `tok-set` into `rset` and `new-wl`.
 # local
@@ -1205,21 +1231,21 @@ def xal_pre_pull_deps(i: int, n: int, umap: dict[int, Any], tok_set: XalStrset, 
         else:
             return xal_pre_pull_deps(al_wrap((i + 1)), n, umap, tok_set, rset, new_wl)
 
-# Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
+# Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator/dynamic-sym is present.
 # local
-def xal_pre_closure_loop(wl: XalIntlist, n: int, umap: dict[int, Any], tok_set: XalStrset, rset: dict[int, bool], seed_p: bool) -> Any:
+def xal_pre_closure_loop(wl: XalIntlist, n: int, umap: dict[int, Any], tok_set: XalStrset, rset: dict[int, bool], seed_p: bool, has_priv: bool, has_sym: bool) -> Any:
     if (wl is None):
         if (al_len(rset) < n):
             return rset
         else:
             return None
     else:
-        sc = xal_pre_scan_wl(wl, umap, tok_set, seed_p)
-        if (not al_truthy(head(sc))):
+        sc = xal_pre_scan_wl(wl, umap, tok_set, seed_p, has_priv, has_sym)
+        if (not al_truthy(al_at(sc, 0))):
             return None
         else:
-            pr = xal_pre_pull_deps(0, n, umap, tail(sc), rset, None)
-            return xal_pre_closure_loop(tail(pr), n, umap, tail(sc), head(pr), None)
+            pr = xal_pre_pull_deps(0, n, umap, al_at(sc, 1), rset, None)
+            return xal_pre_closure_loop(tail(pr), n, umap, al_at(sc, 1), head(pr), None, al_at(sc, 2), al_at(sc, 3))
 
 # Skip one balanced S-expression starting at `(` at index `i`, returning index after matching `)` or -1.
 # local
@@ -1247,8 +1273,13 @@ def xal_pre_skip_balanced(s: str, i: int, n: int, depth: int) -> int:
                 return al_wrap((i + 1))
             else:
                 return xal_pre_skip_balanced(s, al_wrap((i + 1)), n, al_wrap((depth - 1)))
-        else:
+        elif (al_num_eq(c, 44) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 64)):
+            return xal_pre_skip_balanced(s, al_wrap((i + 2)), n, depth)
+        elif al_truthy(xal_is_lisp_delim(c)):
             return xal_pre_skip_balanced(s, al_wrap((i + 1)), n, depth)
+        else:
+            e, _up = xal_scan_lisp_atom(s, i, n, None)
+            return xal_pre_skip_balanced(s, (e if (e > i) else al_wrap((i + 1))), n, depth)
 
 # Strip leading `(xao-pre-types ...)` and `(xao-pre-mods ...)` forms from `raw-pre`, returning remaining `items0` text or nil on parse issue.
 # local
@@ -1357,7 +1388,7 @@ def xal_prepare_macro_fstats_with(user_paths, fstats, src_map, comp_key, cache_d
                 else:
                     seed = (xal_pre_seed_active(srcs, al_at(uinfo, 0), 0, {}, {}, None) if al_truthy(uinfo) else None)
                     rset = (
-                        xal_pre_closure_loop(al_at(seed, 2), al_at(seed, 3), al_at(seed, 0), {}, al_at(seed, 1), True)
+                        xal_pre_closure_loop(al_at(seed, 2), al_at(seed, 3), al_at(seed, 0), {}, al_at(seed, 1), True, None, None)
                         if al_truthy(seed)
                         else None
                     )

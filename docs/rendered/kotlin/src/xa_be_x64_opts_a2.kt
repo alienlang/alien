@@ -3287,10 +3287,12 @@ fun xaBeX64PpFlagsDeadP(xs: Any?, fuel: Long): Any? {
                 op == 191L ||
                 op == 135L ||
                 op == 136L ||
+                op == 137L ||
                 op == 142L ||
                 op == 143L ||
                 op == 144L ||
                 op == 148L ||
+                op == 183L ||
                 op == 187L ||
                 op == 188L ||
                 op == 245L ||

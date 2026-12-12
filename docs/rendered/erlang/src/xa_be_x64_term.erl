@@ -4979,12 +4979,18 @@ xa_be_x64_chk_local_refs(Refs, DefinedLbls, Errs) ->
 
 %% Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
 xa_be_x64_check_ir_full(X86IrList, CountedP, NGcSlots, NoguardP, MinFrame) ->
-    case ((X86IrList =:= nil orelse X86IrList =:= []) orelse
-        (not al_pairp(al_car(X86IrList))) orelse
-        (not (al_car(al_car(X86IrList)) =:= 0))) of
+    Body = case ((is_list(X86IrList) andalso X86IrList =/= []) andalso
+        al_pairp(al_car(X86IrList)) andalso
+        ((al_car(al_car(X86IrList)) =:= 51) orelse (al_car(al_car(X86IrList)) =:= 191))) of
+        true -> al_cdr(X86IrList);
+        false -> X86IrList
+    end,
+    case ((Body =:= nil orelse Body =:= []) orelse
+        (not al_pairp(al_car(Body))) orelse
+        (not (al_car(al_car(Body)) =:= 0))) of
         true -> [nil | ["x86-ir-list must start with (0 fn-lbl)"]];
         false ->
-            Sr = xa_be_x64_chk_scan_loop(X86IrList, 0, nil, nil, nil, nil, nil, #{}, nil, nil, MinFrame),
+            Sr = xa_be_x64_chk_scan_loop(Body, 0, nil, nil, nil, nil, nil, #{}, nil, nil, MinFrame),
             HasGuard = al_nth(0, Sr),
             HasPush = al_nth(1, Sr),
             HasMov = al_nth(2, Sr),

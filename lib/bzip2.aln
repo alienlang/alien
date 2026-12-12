@@ -12,53 +12,55 @@
   (def- finish-ok ((dst !strbuf)) -> (res/Result str str)
     (res/Ok (strbuf-to-str dst)))
 
-  ;; Each member starts on a byte boundary and selects its own BWT budget.
-  (def- member ((s str) (p i64) (lim lim/CodecLimits) (tab i32-vec) (olen i64) (first str) (k i64) (dst !strbuf)) -> (res/Result str str)
-    (cond
-      ((fx= p (len s)) (if (fx= k 1) (res/Ok first) (finish-ok dst)))
-      ((or (fx> (fx+ p 4) (len s)) (not (string-eq-at s p "BZh")))
-       (res/Err "bzip2: invalid stream header"))
-      (t
-       (let* ((level (fx- (byte s (fx+ p 3)) 48)) (budget (fx* level 100000)) (cap (lim/codeclimits-max-block-bytes lim)))
-         (if (or (fx< level 1) (fx> level 9)) (res/Err "bzip2: invalid block-size digit")
-           (blocks s (fxshl (fx+ p 4) 3) lim (if (fx< budget cap) budget cap) 0 tab olen first k dst))))))
-
-  ;; Verifies the block or combined CRC before committing data. A lone nonempty block is returned uncopied.
-  (def- blocks ((s str) (p i64) (lim lim/CodecLimits) (budget i64) (crc i64) (tab i32-vec)
-                (olen i64) (first str) (k i64) (dst !strbuf)) -> (res/Result str str)
-    (let ((magic (bits/read-bits s p 48)) (want (bits/read-bits s (fx+ p 48) 32)) (q (fx+ p 80)))
-      (cond ((fx< want 0) (res/Err "bzip2: truncated block marker or CRC"))
-            ((fx= magic (bits/eos-magic))
-             (let ((pad (fxand (fx- 0 q) 7)))
-               (cond ((not (fx= want crc)) (res/Err "bzip2: stream CRC mismatch"))
-                     ((not (fx= (bits/read-bits s q pad) 0)) (res/Err "bzip2: invalid stream padding"))
-                     (t (member s (fxshr (fx+ q pad) 3) lim tab olen first k dst)))))
-            ((not (fx= magic (bits/block-magic))) (res/Err "bzip2: invalid block magic"))
-            (t (let* ((cap (lim/codeclimits-max-block-bytes lim))
-                      (left (fx- (lim/codeclimits-max-output-bytes lim) olen))
-                      (room (if (fx< cap left) cap left))
-                      (bwt-limit (fx+ room (fxshr room 2))))
-                 (match (dec/block s q (if (fx< bwt-limit budget) bwt-limit budget) room)
-                   ((out/Invalid err) (res/Err err))
-                   ((out/Decoded data end)
-                    (let ((got (bits/crc32 data 0 (len data) tab)) (dn (len data)))
-                      (if (not (fx= got want)) (res/Err "bzip2: block CRC mismatch")
-                        (let ((ncrc (bits/combine crc got)) (nlen (fx+ olen dn)))
-                          (cond ((fx= dn 0) (blocks s end lim budget ncrc tab nlen first k dst))
-                                ((fx= k 0) (blocks s end lim budget ncrc tab nlen data 1 dst))
-                                ((fx= k 1)
-                                 (let* ((maxo (lim/codeclimits-max-output-bytes lim))
-                                        (want (fx+ (fx+ (len first) dn) (len first)))
-                                        (init (if (fx> want maxo) maxo want)))
-                                   (blocks s end lim budget ncrc tab nlen "" 2
-                                           (strbuf-push-str! (strbuf-push-str! (strbuf-new init) first) data))))
-                                (t (blocks s end lim budget ncrc tab nlen "" k (strbuf-push-str! dst data))))))))))))))
+  ;; Unified self-tail-recursive member and block decoder (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; When budget < 0, p is a byte offset at a member header boundary; otherwise p is a bit offset inside a member.
+  ;; Verifies block and combined CRCs before committing data. A lone nonempty block is returned uncopied.
+  (def- decode-loop ((s str) (p i64) (lim lim/CodecLimits) (budget i64) (crc i64) (tab i32-vec)
+                     (olen i64) (first str) (k i64) (dst !strbuf)) -> (res/Result str str)
+    (if (fx< budget 0)
+      (cond
+        ((fx= p (len s)) (if (fx= k 1) (res/Ok first) (finish-ok dst)))
+        ((or (fx> (fx+ p 4) (len s)) (not (string-eq-at s p "BZh")))
+         (res/Err "bzip2: invalid stream header"))
+        (t
+         (let* ((level (fx- (byte s (fx+ p 3)) 48)) (b (fx* level 100000)) (cap (lim/codeclimits-max-block-bytes lim)))
+           (if (or (fx< level 1) (fx> level 9))
+             (res/Err "bzip2: invalid block-size digit")
+             (decode-loop s (fxshl (fx+ p 4) 3) lim (if (fx< b cap) b cap) 0 tab olen first k dst)))))
+      (let ((magic (bits/read-bits s p 48)) (want (bits/read-bits s (fx+ p 48) 32)) (q (fx+ p 80)))
+        (cond
+          ((fx< want 0) (res/Err "bzip2: truncated block marker or CRC"))
+          ((fx= magic (bits/eos-magic))
+           (let ((pad (fxand (fx- 0 q) 7)))
+             (cond ((not (fx= want crc)) (res/Err "bzip2: stream CRC mismatch"))
+                   ((not (fx= (bits/read-bits s q pad) 0)) (res/Err "bzip2: invalid stream padding"))
+                   (t (decode-loop s (fxshr (fx+ q pad) 3) lim -1 0 tab olen first k dst)))))
+          ((not (fx= magic (bits/block-magic))) (res/Err "bzip2: invalid block magic"))
+          (t (let* ((cap (lim/codeclimits-max-block-bytes lim))
+                    (left (fx- (lim/codeclimits-max-output-bytes lim) olen))
+                    (room (if (fx< cap left) cap left))
+                    (bwt-limit (fx+ room (fxshr room 2))))
+               (match (dec/block s q (if (fx< bwt-limit budget) bwt-limit budget) room)
+                 ((out/Invalid err) (res/Err err))
+                 ((out/Decoded data end)
+                  (let ((got (bits/crc32 data 0 (len data) tab)) (dn (len data)))
+                    (if (not (fx= got want)) (res/Err "bzip2: block CRC mismatch")
+                      (let ((ncrc (bits/combine crc got)) (nlen (fx+ olen dn)))
+                        (cond ((fx= dn 0) (decode-loop s end lim budget ncrc tab nlen first k dst))
+                              ((fx= k 0) (decode-loop s end lim budget ncrc tab nlen data 1 dst))
+                              ((fx= k 1)
+                               (let* ((maxo (lim/codeclimits-max-output-bytes lim))
+                                      (want-cap (fx+ (fx+ (len first) dn) (len first)))
+                                      (init (if (fx> want-cap maxo) maxo want-cap)))
+                                 (decode-loop s end lim budget ncrc tab nlen "" 2
+                                              (strbuf-push-str! (strbuf-push-str! (strbuf-new init) first) data))))
+                              (t (decode-loop s end lim budget ncrc tab nlen "" k (strbuf-push-str! dst data)))))))))))))))
 
   ;; Checks options and parses all members under one cumulative allocation budget.
   (def bzip2-decode-opts ((s str) (lim lim/CodecLimits)) -> (res/Result str str)
     (cond ((not (lim/valid-limits? lim)) (res/Err "bzip2: invalid codec limits"))
           ((fx< (len s) 4) (res/Err "bzip2: truncated stream header"))
-          (t (member s 0 lim (bits/crc-table (len s)) 0 "" 0 (strbuf-new 0)))))
+          (t (decode-loop s 0 lim -1 0 (bits/crc-table (len s)) 0 "" 0 (strbuf-new 0)))))
 
   ;; The default decoder checks both checksums and caps aggregate output at 64 MiB.
   (def bzip2-decode ((s str)) -> (res/Result str str) (bzip2-decode-opts s (lim/default-limits)))

@@ -800,12 +800,12 @@ def xa_std_parse_end(items, pfx, parents) -> tuple[str, Any]:
     else:
         return [sym("ok"), xa_std_fix_dots(items, None)]
 
-# Wraps pending prefixes and adds a non-dot value to the current frame.
+# Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 def xa_std_attach(val, s: str, idx: int, n: int, items, pfx, kind: int, parents) -> tuple[str, Any]:
     v = (val if (pfx is None) else xa_std_wrap_quotes(val, pfx))
     return xa_std_parse_loop(s, idx, n, cons(v, items), None, kind, parents)
 
-# Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+# Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 def xa_std_parse_rparen(s: str, idx: int, n: int, items, pfx, kind: int, parents) -> tuple[str, Any]:
     if (parents is None):
         return xa_std_tok_loop(s, idx, n, "Unexpected ')'")
@@ -819,7 +819,7 @@ def xa_std_parse_rparen(s: str, idx: int, n: int, items, pfx, kind: int, parents
         head_2 = head(parent)
         return xa_std_attach(val, s, idx, n, tail(head_2), tail(parent), head(head_2), tail(parents))
 
-# Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+# Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 def xa_std_parse_delimited(s: str, idx: int, n: int, items, pfx, kind: int, parents, cc: int) -> tuple[str, Any]:
     nidx, sv = xa_std_read_delimited(s, idx, n, cc)
     if (nidx is None):
@@ -828,6 +828,7 @@ def xa_std_parse_delimited(s: str, idx: int, n: int, items, pfx, kind: int, pare
         return xa_std_attach((string_to_symbol(sv) if al_num_eq(cc, 124) else sv), s, nidx, n, items, pfx, kind, parents)
 
 # Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+# Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 def xa_std_parse_loop(s: str, idx: int, n: int, items, pfx, kind: int, parents) -> tuple[str, Any]:
     idx_2 = xa_std_skip_ws(s, idx, n)
     if (idx_2 >= n):
@@ -841,7 +842,19 @@ def xa_std_parse_loop(s: str, idx: int, n: int, items, pfx, kind: int, parents) 
         if al_num_eq(cc, 40):
             return xa_std_parse_loop(s, next, n, None, None, 1, cons(cons(cons(kind, items), pfx), parents))
         elif al_num_eq(cc, 41):
-            return xa_std_parse_rparen(s, next, n, items, pfx, kind, parents)
+            if (parents is None):
+                return xa_std_tok_loop(s, next, n, "Unexpected ')'")
+            elif (not (pfx is None)):
+                return xa_std_tok_loop(s, next, n, "Dangling quote before ')'")
+            elif (al_num_eq(kind, 6) and al_truthy(xa_std_dot_penult_p(items))):
+                return xa_std_tok_loop(s, next, n, "Dotted pair syntax not allowed inside vector literal")
+            else:
+                val = xa_std_close_frame(kind, items)
+                parent = head(parents)
+                head_2 = head(parent)
+                ppfx = tail(parent)
+                v = (val if (ppfx is None) else xa_std_wrap_quotes(val, ppfx))
+                return xa_std_parse_loop(s, next, n, cons(v, tail(head_2)), None, head(head_2), tail(parents))
         elif al_num_eq(cc, 59):
             return xa_std_parse_loop(s, xa_std_skip_comment(s, next, n), n, items, pfx, kind, parents)
         elif (al_num_eq(cc, 35) and (next < n) and al_num_eq(al_at(s, next), 40)):
@@ -856,7 +869,13 @@ def xa_std_parse_loop(s: str, idx: int, n: int, items, pfx, kind: int, parents) 
             else:
                 return xa_std_parse_loop(s, next, n, items, cons(sym("unquote"), pfx), kind, parents)
         elif (al_num_eq(cc, 34) or al_num_eq(cc, 124)):
-            return xa_std_parse_delimited(s, next, n, items, pfx, kind, parents, cc)
+            nidx, sv = xa_std_read_delimited(s, next, n, cc)
+            if (nidx is None):
+                return [sym("err"), sv]
+            else:
+                val = (string_to_symbol(sv) if al_num_eq(cc, 124) else sv)
+                v = (val if (pfx is None) else xa_std_wrap_quotes(val, pfx))
+                return xa_std_parse_loop(s, nidx, n, cons(v, items), None, kind, parents)
         else:
             end = xa_std_scan_atom(s, next, n)
             if (al_num_eq(end, next) and al_num_eq(cc, 46)):

@@ -4214,7 +4214,7 @@ private fun xaAirRtSTryUnroll2x(iSym: Any?, k: Any?, bForm: Any?, bExp: Any?, bA
             val bot2 = ub.second
             val k2 = k * 2L
             val inv1 = stringToSymbol("xa-s-inv-" + depth.toString() + "-0")
-            val wrapE = if ((k and (k - 1L)) == 0L) listOf("+", bExp, k) else listOf("+", iSym, k)
+            val wrapE = listOf("+", iSym, k)
             val r1Body = r1.first.second.second
             val tail1 = if (sb.first != null) listOf("if", listOf("<=", iSym, inv1), Pair("progn", r1Body)) else Pair("while", Pair(listOf("<=", iSym, inv1), r1Body))
             val u2If = listOf(
@@ -4282,8 +4282,7 @@ private fun xaAirRtSTryZeroSlowAdd(x: Any?, env: Any?, env2: Any?, fs: Any?, ass
                         return listOf(u2, xaAirRtSJoin(fs, nth(1L, r2)), null, brk)
                     } else {
                         val invSym = stringToSymbol("xa-s-inv-" + depth.toString() + "-0")
-                        val pow2P = (k and (k - 1L)) == 0L
-                        val wrapE = if (pow2P != null) listOf("+", bExp, k) else listOf("+", iSym, k)
+                        val wrapE = listOf("+", iSym, k)
                         val exitChk = listOf(
                             "if",
                             listOf(">", iSym, invSym),

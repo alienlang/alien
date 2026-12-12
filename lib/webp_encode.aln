@@ -637,24 +637,24 @@
                                  (fx* (fxand ,p2 4294967295) 47900159))) 18) ,hmask))
 
 
-  ;; Walks untagged hash chain (fallback for images > 33.5M pixels) in-place over affine prev.
-  (def- lz-search! ((cfg p0/LzCfg) (i i64) (ntok i64) (hv i64) (px0 i64) (px1 i64) (mlim i64) (cand0 i64)
-                    (cand1 i64) (steps i64) (rej i64) (bl i64) (bd i64)
-                    (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                    (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
+  ;; Walks untagged hash chain (fallback for images > 33.5M pixels) over borrowed combined head+prev hp.
+  ;; Returns (values best-len best-dist rem), or (values -1 0 0) on budget exhaustion.
+  (def- lz-search ((cfg p0/LzCfg) (i i64) (px0 i64) (px1 i64) (mlim i64)
+                   (cand1 i64) (steps i64) (rej i64) (bl i64) (bd i64) (hlen i64)
+                   (hp &i32-vec) (rem i64)) -> (values i64 i64 i64)
     (let ((rem-rej (fx- (p0/lzcfg-max-rej cfg) rej)))
       (cond
-        ((fx<= rem 0) (p0/make-lzres tok-a tok-b -1 0))
+        ((fx<= rem 0) (values -1 0 0))
         ((or (fx= cand1 0) (fx<= steps 0) (fx<= rem-rej 0) (fx>= bl mlim) (fx>= bl 32)
              (and (fx>= bl 2) (fx>= bl rem-rej)))
-         (lz-after-search! cfg i ntok hv px0 cand0 bl bd head prev cache tok-a tok-b rem))
+         (values bl bd rem))
         (t
          (let* ((cand (fx- cand1 1))
                 (d (fx- i cand)))
            (if (or (fx<= d 0) (fx> d (p0/lzcfg-max-d cfg)))
-             (lz-after-search! cfg i ntok hv px0 cand0 bl bd head prev cache tok-a tok-b rem)
+             (values bl bd rem)
              (let ((src (p0/lzcfg-src cfg))
-                   (nxt (i32-vec-ref prev (fxand cand (p0/lzcfg-rmask cfg)))))
+                   (nxt (i32-vec-ref hp (fx+ hlen (fxand cand (p0/lzcfg-rmask cfg))))))
                (if (and (fx= (i32-vec-ref src cand) px0)
                         (fx= (i32-vec-ref src (fx+ cand 1)) px1)
                         (or (fx<= bl 2)
@@ -662,60 +662,33 @@
                  (let* ((lim1 (if (fx< bl 2) mlim (fx+ bl 1)))
                         (m1 (p0/extend-match-bounded src i cand 2 lim1 rem)))
                    (cond
-                     ((fx< m1 0) (p0/make-lzres tok-a tok-b -1 0))
+                     ((fx< m1 0) (values -1 0 0))
                      ((fx<= m1 bl)
-                      (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) (fx+ rej m1) bl bd
-                                  head prev cache tok-a tok-b (fx- rem (fx+ 1 m1))))
+                      (lz-search cfg i px0 px1 mlim nxt (fx- steps 1) (fx+ rej m1) bl bd hlen hp (fx- rem (fx+ 1 m1))))
                      ((or (fx>= m1 mlim) (fx>= m1 32))
-                      (lz-after-search! cfg i ntok hv px0 cand0 m1 d head prev cache tok-a tok-b (fx- rem m1)))
+                      (values m1 d (fx- rem m1)))
                      ((fx< bl 2)
-                      (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) rej m1 d
-                                  head prev cache tok-a tok-b (fx- rem m1)))
+                      (lz-search cfg i px0 px1 mlim nxt (fx- steps 1) rej m1 d hlen hp (fx- rem m1)))
                      (t
                       (let ((m2 (p0/extend-match-bounded src i cand m1 mlim (fx- rem m1))))
                         (cond
-                          ((fx< m2 0) (p0/make-lzres tok-a tok-b -1 0))
-                          ((or (fx>= m2 mlim) (fx>= m2 32))
-                           (lz-after-search! cfg i ntok hv px0 cand0 m2 d head prev cache tok-a tok-b (fx- rem m2)))
-                          (t
-                           (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) rej m2 d
-                                       head prev cache tok-a tok-b (fx- rem m2))))))))
-                 (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) (fx+ rej 1) bl bd
-                             head prev cache tok-a tok-b (fx- rem 2))))))))))
+                          ((fx< m2 0) (values -1 0 0))
+                          ((or (fx>= m2 mlim) (fx>= m2 32)) (values m2 d (fx- rem m2)))
+                          (t (lz-search cfg i px0 px1 mlim nxt (fx- steps 1) rej m2 d hlen hp (fx- rem m2))))))))
+                 (lz-search cfg i px0 px1 mlim nxt (fx- steps 1) (fx+ rej 1) bl bd hlen hp (fx- rem 2))))))))))
 
-  ;; Emits best match (if profitable) or literal/cache-hit at position i, updates hash/prev/cache, and continues lz-loop!.
-  (def- lz-after-search! ((cfg p0/LzCfg) (i i64) (ntok i64) (hv i64) (px0 i64) (cand0 i64) (bl i64) (bd i64)
-                          (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                          (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
-    (if (fx<= rem 0)
-      (p0/make-lzres tok-a tok-b -1 rem)
-      (let* (((h1 !i32-vec) (i32-vec-set head hv (fx+ i 1)))
-             ((p1 !i32-vec) (i32-vec-set prev (fxand i (p0/lzcfg-rmask cfg)) cand0))
-             (cb (p0/lzcfg-cb cfg))
-             (dcode (if (fx>= bl 2) (p0/encode-dist bd (p0/lzcfg-w cfg) (p0/lzcfg-dlut cfg) (p0/lzcfg-dmap cfg)) 0))
-             (take? (and (fx>= bl 2) (p0/match-worth? bl bd dcode (p0/lzcfg-is-pal cfg)))))
-        (cond
-          (take?
-           (let* (((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
-                  ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
-                  (src (p0/lzcfg-src cfg))
-                  ((c1 !i32-vec) (if (fx> cb 0) (p0/cc-update-span! src i (fx+ i bl) cb cache) cache))
-                  (ins-end (fx+ i bl))
-                  (ins-lim (fx- (p0/lzcfg-n cfg) 1)))
-             (lz-insert-and-cont! cfg (fx+ i 1) (if (fx< ins-end ins-lim) ins-end ins-lim)
-                                  (fx+ i bl) (fx+ ntok 1) h1 p1 c1 ta1 tb1 (fx- rem bl))))
-          ((and (fx> cb 0) (fx= (i32-vec-ref cache (cc-hash px0 cb)) px0))
-           (let ((idx (cc-hash px0 cb)))
-             (lz-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 cache
-                       (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 idx)) (fx- rem 1))))
-          (t
-           (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache (cc-hash px0 cb) px0) cache)))
-             (lz-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 c1
-                       (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 1))))))))
+  ;; Inserts match interior positions [j..jend) into combined head+prev hp (strictly direct self-recursive).
+  (def- lz-ins! ((cfg p0/LzCfg) (j i64) (jend i64) (hlen i64) (hp !i32-vec)) -> !i32-vec
+    (if (fx>= j jend)
+      hp
+      (let* ((src (p0/lzcfg-src cfg))
+             (hv (lz-hash (i32-vec-ref src j) (i32-vec-ref src (fx+ j 1)) (p0/lzcfg-hmask cfg)))
+             (old (i32-vec-ref hp hv))
+             ((hp1 !i32-vec) (i32-vec-set hp hv (fx+ j 1))))
+        (lz-ins! cfg (fx+ j 1) jend hlen (i32-vec-set hp1 (fx+ hlen (fxand j (p0/lzcfg-rmask cfg))) old)))))
 
-
-  ;; Single-pass untagged LZ77 matcher (fallback for > 33.5M pixel images).
-  (def- lz-loop! ((cfg p0/LzCfg) (i i64) (ntok i64) (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
+  ;; Single-pass untagged LZ77 matcher (fallback for > 33.5M pixel images; O(1) stack under --wasm-no-tail-call).
+  (def- lz-loop! ((cfg p0/LzCfg) (i i64) (ntok i64) (hlen i64) (hp !i32-vec) (cache !i32-vec)
                   (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
     (let ((n (p0/lzcfg-n cfg))
           (src (p0/lzcfg-src cfg))
@@ -732,56 +705,67 @@
          (let* ((px0 (i32-vec-ref src i))
                 (px1 (i32-vec-ref src (fx+ i 1)))
                 (hv (lz-hash px0 px1 (p0/lzcfg-hmask cfg)))
-                (cand0 (i32-vec-ref head hv)))
+                (cand0 (i32-vec-ref hp hv))
+                (rmask (p0/lzcfg-rmask cfg)))
            (if (fx= cand0 0)
-             (let* (((h1 !i32-vec) (i32-vec-set head hv (fx+ i 1)))
-                    ((p1 !i32-vec) (i32-vec-set prev (fxand i (p0/lzcfg-rmask cfg)) 0)))
+             (let* (((hp1 !i32-vec) (i32-vec-set hp hv (fx+ i 1)))
+                    ((hp2 !i32-vec) (i32-vec-set hp1 (fx+ hlen (fxand i rmask)) 0)))
                (if (and (fx> cb 0) (fx= (i32-vec-ref cache (cc-hash px0 cb)) px0))
                  (let ((idx (cc-hash px0 cb)))
-                   (lz-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 cache
+                   (lz-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 cache
                              (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 idx)) (fx- rem 1)))
                  (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache (cc-hash px0 cb) px0) cache)))
-                   (lz-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 c1
+                   (lz-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 c1
                              (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 1)))))
              (let* ((left (fx- n i))
                     (mlim (if (fx> left 4096) 4096 left)))
-               (lz-search! cfg i ntok hv px0 px1 mlim cand0 cand0 (p0/lzcfg-chain cfg) 0 0 0
-                           head prev cache tok-a tok-b rem))))))))
+               (bind ((bl i64) (bd i64) (rem1 i64))
+                     (lz-search cfg i px0 px1 mlim cand0 (p0/lzcfg-chain cfg) 0 0 0 hlen hp rem)
+                 (cond
+                   ((fx< bl 0) (p0/make-lzres tok-a tok-b -1 0))
+                   ((fx<= rem1 0) (p0/make-lzres tok-a tok-b -1 rem1))
+                   (t
+                    (let* (((hp1 !i32-vec) (i32-vec-set hp hv (fx+ i 1)))
+                           ((hp2 !i32-vec) (i32-vec-set hp1 (fx+ hlen (fxand i rmask)) cand0))
+                           (dcode (if (fx>= bl 2) (p0/encode-dist bd (p0/lzcfg-w cfg) (p0/lzcfg-dlut cfg) (p0/lzcfg-dmap cfg)) 0))
+                           (take? (and (fx>= bl 2) (p0/match-worth? bl bd dcode (p0/lzcfg-is-pal cfg)))))
+                      (cond
+                        (take?
+                         (let* (((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
+                                ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
+                                ((c1 !i32-vec) (if (fx> cb 0) (p0/cc-update-span! src i (fx+ i bl) cb cache) cache))
+                                (ins-end (fx+ i bl))
+                                (ins-lim (fx- n 1))
+                                ((hp3 !i32-vec) (lz-ins! cfg (fx+ i 1) (if (fx< ins-end ins-lim) ins-end ins-lim) hlen hp2)))
+                           (lz-loop! cfg (fx+ i bl) (fx+ ntok 1) hlen hp3 c1 ta1 tb1 (fx- rem1 bl))))
+                        ((and (fx> cb 0) (fx= (i32-vec-ref cache (cc-hash px0 cb)) px0))
+                         (let ((idx (cc-hash px0 cb)))
+                           (lz-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 cache
+                                     (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 idx)) (fx- rem1 1))))
+                        (t
+                         (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache (cc-hash px0 cb) px0) cache)))
+                           (lz-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 c1
+                                     (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem1 1))))))))))))))))
 
-  ;; Inserts match interior positions [j..jend) into head/prev without freezing them, then resumes lz-loop!.
-  (def- lz-insert-and-cont! ((cfg p0/LzCfg) (j i64) (jend i64) (next-i i64) (ntok i64)
-                              (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                              (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
-    (if (fx>= j jend)
-      (lz-loop! cfg next-i ntok head prev cache tok-a tok-b rem)
-      (let* ((src (p0/lzcfg-src cfg))
-             (hv (lz-hash (i32-vec-ref src j) (i32-vec-ref src (fx+ j 1)) (p0/lzcfg-hmask cfg)))
-             (old (i32-vec-ref head hv)))
-        (lz-insert-and-cont! cfg (fx+ j 1) jend next-i ntok
-                             (i32-vec-set head hv (fx+ j 1))
-                             (i32-vec-set prev (fxand j (p0/lzcfg-rmask cfg)) old)
-                             cache tok-a tok-b rem))))
-
-  ;; Fast 3-pixel-hash tagged chain search for Branch B presets 1..6 (skips 99%+ of non-matching photo pixels).
-  (def- lz-b-search! ((cfg p0/LzCfg) (i i64) (ntok i64) (hv i64) (px0 i64) (px1 i64) (px2 i64) (tag i64) (mlim i64)
-                      (e0 i64) (ent i64) (steps i64) (rej i64) (bl i64) (bd i64)
-                      (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                      (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
+  ;; Fast 3-pixel-hash tagged chain search for Branch B presets 1..6 over borrowed combined head+prev hp.
+  ;; Returns (values best-len best-dist rem), or (values -1 0 0) on budget exhaustion.
+  (def- lz-b-search ((cfg p0/LzCfg) (i i64) (px0 i64) (px1 i64) (px2 i64) (tag i64) (mlim i64)
+                     (ent i64) (steps i64) (rej i64) (bl i64) (bd i64) (hlen i64)
+                     (hp &i32-vec) (rem i64)) -> (values i64 i64 i64)
     (let ((rem-rej (fx- (p0/lzcfg-max-rej cfg) rej)))
       (cond
-        ((fx<= rem 0) (p0/make-lzres tok-a tok-b -1 0))
+        ((fx<= rem 0) (values -1 0 0))
         ((or (fx= ent 0) (fx<= steps 0) (fx<= rem-rej 0) (fx>= bl mlim) (fx>= bl 32)
              (and (fx>= bl 3) (fx>= bl rem-rej)))
-         (lz-b-after! cfg i ntok hv px0 tag e0 bl bd head prev cache tok-a tok-b rem))
+         (values bl bd rem))
         (t
          (let* ((cand (fx- (fxand ent 33554431) 1))
                 (d (fx- i cand)))
            (if (or (fx<= d 0) (fx> d (p0/lzcfg-max-d cfg)))
-             (lz-b-after! cfg i ntok hv px0 tag e0 bl bd head prev cache tok-a tok-b rem)
-             (let ((nxt (i32-vec-ref prev (fxand cand (p0/lzcfg-rmask cfg)))))
+             (values bl bd rem)
+             (let ((nxt (i32-vec-ref hp (fx+ hlen (fxand cand (p0/lzcfg-rmask cfg))))))
                (if (not (fx= (fxshr ent 25) tag))
-                 (lz-b-search! cfg i ntok hv px0 px1 px2 tag mlim e0 nxt (fx- steps 1) (fx+ rej 1) bl bd
-                               head prev cache tok-a tok-b (fx- rem 1))
+                 (lz-b-search cfg i px0 px1 px2 tag mlim nxt (fx- steps 1) (fx+ rej 1) bl bd hlen hp (fx- rem 1))
                  (let ((src (p0/lzcfg-src cfg)))
                    (if (and (fx= (i32-vec-ref src cand) px0)
                             (fx= (i32-vec-ref src (fx+ cand 1)) px1)
@@ -791,57 +775,37 @@
                      (let* ((lim1 (if (fx< bl 3) mlim (fx+ bl 1)))
                             (m1 (p0/extend-match-bounded src i cand 3 lim1 rem)))
                        (cond
-                         ((fx< m1 0) (p0/make-lzres tok-a tok-b -1 0))
+                         ((fx< m1 0) (values -1 0 0))
                          ((fx<= m1 bl)
-                          (lz-b-search! cfg i ntok hv px0 px1 px2 tag mlim e0 nxt (fx- steps 1) (fx+ rej m1) bl bd
-                                        head prev cache tok-a tok-b (fx- rem (fx+ 1 m1))))
+                          (lz-b-search cfg i px0 px1 px2 tag mlim nxt (fx- steps 1) (fx+ rej m1) bl bd hlen hp (fx- rem (fx+ 1 m1))))
                          ((or (fx>= m1 mlim) (fx>= m1 32))
-                          (lz-b-after! cfg i ntok hv px0 tag e0 m1 d head prev cache tok-a tok-b (fx- rem m1)))
+                          (values m1 d (fx- rem m1)))
                          ((fx< bl 3)
-                          (lz-b-search! cfg i ntok hv px0 px1 px2 tag mlim e0 nxt (fx- steps 1) rej m1 d
-                                        head prev cache tok-a tok-b (fx- rem m1)))
+                          (lz-b-search cfg i px0 px1 px2 tag mlim nxt (fx- steps 1) rej m1 d hlen hp (fx- rem m1)))
                          (t
                           (let ((m2 (p0/extend-match-bounded src i cand m1 mlim (fx- rem m1))))
                             (cond
-                              ((fx< m2 0) (p0/make-lzres tok-a tok-b -1 0))
-                              ((or (fx>= m2 mlim) (fx>= m2 32))
-                               (lz-b-after! cfg i ntok hv px0 tag e0 m2 d head prev cache tok-a tok-b (fx- rem m2)))
-                              (t
-                               (lz-b-search! cfg i ntok hv px0 px1 px2 tag mlim e0 nxt (fx- steps 1) rej m2 d
-                                             head prev cache tok-a tok-b (fx- rem m2))))))))
-                     (lz-b-search! cfg i ntok hv px0 px1 px2 tag mlim e0 nxt (fx- steps 1) (fx+ rej 1) bl bd
-                                   head prev cache tok-a tok-b (fx- rem 2))))))))))))
+                              ((fx< m2 0) (values -1 0 0))
+                              ((or (fx>= m2 mlim) (fx>= m2 32)) (values m2 d (fx- rem m2)))
+                              (t (lz-b-search cfg i px0 px1 px2 tag mlim nxt (fx- steps 1) rej m2 d hlen hp (fx- rem m2))))))))
+                     (lz-b-search cfg i px0 px1 px2 tag mlim nxt (fx- steps 1) (fx+ rej 1) bl bd hlen hp (fx- rem 2))))))))))))
 
-  ;; Emits best Branch B match or literal, updates 3-pixel tagged head/prev, and resumes lz-b-loop!.
-  (def- lz-b-after! ((cfg p0/LzCfg) (i i64) (ntok i64) (hv i64) (px0 i64) (tag i64) (e0 i64) (bl i64) (bd i64)
-                     (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                     (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
-    (if (fx<= rem 0)
-      (p0/make-lzres tok-a tok-b -1 rem)
-      (let* (((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
-             ((p1 !i32-vec) (i32-vec-set prev (fxand i (p0/lzcfg-rmask cfg)) e0))
-             (cb (p0/lzcfg-cb cfg))
-             (dcode (if (fx>= bl 2) (p0/encode-dist bd (p0/lzcfg-w cfg) (p0/lzcfg-dlut cfg) (p0/lzcfg-dmap cfg)) 0))
-             (worth? (and (fx>= bl 2) (p0/match-worth? bl bd dcode nil))))
-        (if worth?
-          (let* (((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
-                 ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
-                 (src (p0/lzcfg-src cfg))
-                 ((c1 !i32-vec) (if (fx> cb 0) (p0/cc-update-span! src i (fx+ i bl) cb cache) cache))
-                 (ins-end (fx+ i bl))
-                 (ins-lim (fx- (p0/lzcfg-n cfg) 2)))
-            (lz-b-ins! cfg (fx+ i 1) (if (fx< ins-end ins-lim) ins-end ins-lim)
-                       (fx+ i bl) (fx+ ntok 1) h1 p1 c1 ta1 tb1 (fx- rem bl)))
-          (let ((cidx (if (fx> cb 0) (cc-hash px0 cb) 0)))
-            (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px0))
-              (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 cache
-                          (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 1))
-              (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px0) cache)))
-                (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 c1
-                            (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 1)))))))))
+  ;; Inserts match interior positions [j..jend) into 3-pixel tagged combined head+prev hp (strictly direct self-recursive).
+  (def- lz-b-ins! ((cfg p0/LzCfg) (j i64) (jend i64) (hlen i64) (hp !i32-vec)) -> !i32-vec
+    (if (fx>= j jend)
+      hp
+      (let* ((src (p0/lzcfg-src cfg))
+             (px0 (i32-vec-ref src j))
+             (px1 (i32-vec-ref src (fx+ j 1)))
+             (px2 (i32-vec-ref src (fx+ j 2)))
+             (hv (lz-hash3 px0 px1 px2 (p0/lzcfg-hmask cfg)))
+             (tag (fxand (fxxor px0 (fxxor (fxshr px1 7) (fxshr px2 13))) 63))
+             (old (i32-vec-ref hp hv))
+             ((hp1 !i32-vec) (i32-vec-set hp hv (fxor (fxshl tag 25) (fx+ j 1)))))
+        (lz-b-ins! cfg (fx+ j 1) jend hlen (i32-vec-set hp1 (fx+ hlen (fxand j (p0/lzcfg-rmask cfg))) old)))))
 
-  ;; Main 3-pixel-hash + direct d=1 RLE LZ77 loop for Branch B presets 1..6 (n <= 33,554,431).
-  (def- lz-b-loop! ((cfg p0/LzCfg) (i i64) (ntok i64) (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
+  ;; Main 3-pixel-hash + direct d=1 RLE LZ77 loop for Branch B presets 1..6 (n <= 33,554,431; O(1) stack under --wasm-no-tail-call).
+  (def- lz-b-loop! ((cfg p0/LzCfg) (i i64) (ntok i64) (hlen i64) (hp !i32-vec) (cache !i32-vec)
                     (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
     (let ((n (p0/lzcfg-n cfg))
           (src (p0/lzcfg-src cfg))
@@ -853,10 +817,10 @@
          (let* ((px (i32-vec-ref src i))
                 (cidx (if (fx> cb 0) (cc-hash px cb) 0)))
            (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px))
-             (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) head prev cache
+             (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp cache
                          (i32-vec-set tok-a ntok px) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 1))
              (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px) cache)))
-               (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) head prev c1
+               (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp c1
                            (i32-vec-set tok-a ntok px) (i32-vec-set tok-b ntok 0) (fx- rem 1))))))
         (t
          (let* ((px0 (i32-vec-ref src i))
@@ -864,69 +828,73 @@
                 (px2 (i32-vec-ref src (fx+ i 2)))
                 (hv (lz-hash3 px0 px1 px2 (p0/lzcfg-hmask cfg)))
                 (tag (fxand (fxxor px0 (fxxor (fxshr px1 7) (fxshr px2 13))) 63))
-                (e0 (i32-vec-ref head hv))
+                (e0 (i32-vec-ref hp hv))
+                (rmask (p0/lzcfg-rmask cfg))
                 (rle? (and (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0) (fx= px0 px1))))
            (if (and (fx= e0 0) (not rle?))
-             (let* (((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
-                    ((p1 !i32-vec) (i32-vec-set prev (fxand i (p0/lzcfg-rmask cfg)) 0))
+             (let* (((hp1 !i32-vec) (i32-vec-set hp hv (fxor (fxshl tag 25) (fx+ i 1))))
+                    ((hp2 !i32-vec) (i32-vec-set hp1 (fx+ hlen (fxand i rmask)) 0))
                     (cidx (if (fx> cb 0) (cc-hash px0 cb) 0)))
                (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px0))
-                 (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 cache
+                 (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 cache
                              (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 1))
                  (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px0) cache)))
-                   (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 c1
+                   (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 c1
                                (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 1)))))
              (let* ((left (fx- n i))
                     (mlim (if (fx> left 4096) 4096 left))
                     (rlen (if rle? (p0/extend-match-bounded src i (fx- i 1) 2 mlim rem) 0)))
-               (cond
-                 ((fx< rlen 0) (p0/make-lzres tok-a tok-b -1 0))
-                 ((or (fx>= rlen 32) (fx>= rlen mlim))
-                  (lz-b-after! cfg i ntok hv px0 tag e0 rlen 1 head prev cache tok-a tok-b (fx- rem rlen)))
-                 (t
-                  (lz-b-search! cfg i ntok hv px0 px1 px2 tag mlim e0 e0 (p0/lzcfg-chain cfg) 0
-                                rlen (if (fx> rlen 0) 1 0) head prev cache tok-a tok-b (fx- rem rlen)))))))))))
+               (if (fx< rlen 0)
+                 (p0/make-lzres tok-a tok-b -1 0)
+                 (bind ((bl i64) (bd i64) (rem1 i64))
+                       (if (or (fx>= rlen 32) (fx>= rlen mlim))
+                         (values rlen 1 (fx- rem rlen))
+                         (lz-b-search cfg i px0 px1 px2 tag mlim e0 (p0/lzcfg-chain cfg) 0
+                                      rlen (if (fx> rlen 0) 1 0) hlen hp (fx- rem rlen)))
+                   (cond
+                     ((fx< bl 0) (p0/make-lzres tok-a tok-b -1 0))
+                     ((fx<= rem1 0) (p0/make-lzres tok-a tok-b -1 rem1))
+                     (t
+                      (let* (((hp1 !i32-vec) (i32-vec-set hp hv (fxor (fxshl tag 25) (fx+ i 1))))
+                             ((hp2 !i32-vec) (i32-vec-set hp1 (fx+ hlen (fxand i rmask)) e0))
+                             (dcode (if (fx>= bl 2) (p0/encode-dist bd (p0/lzcfg-w cfg) (p0/lzcfg-dlut cfg) (p0/lzcfg-dmap cfg)) 0))
+                             (worth? (and (fx>= bl 2) (p0/match-worth? bl bd dcode nil))))
+                        (if worth?
+                          (let* (((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
+                                 ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
+                                 ((c1 !i32-vec) (if (fx> cb 0) (p0/cc-update-span! src i (fx+ i bl) cb cache) cache))
+                                 (ins-end (fx+ i bl))
+                                 (ins-lim (fx- n 2))
+                                 ((hp3 !i32-vec) (lz-b-ins! cfg (fx+ i 1) (if (fx< ins-end ins-lim) ins-end ins-lim) hlen hp2)))
+                            (lz-b-loop! cfg (fx+ i bl) (fx+ ntok 1) hlen hp3 c1 ta1 tb1 (fx- rem1 bl)))
+                          (let ((cidx (if (fx> cb 0) (cc-hash px0 cb) 0)))
+                            (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px0))
+                              (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 cache
+                                          (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem1 1))
+                              (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px0) cache)))
+                                (lz-b-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 c1
+                                            (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem1 1))))))))))))))))))
 
-  ;; Inserts match interior positions [j..jend) into 3-pixel tagged head/prev and resumes lz-b-loop!.
-  (def- lz-b-ins! ((cfg p0/LzCfg) (j i64) (jend i64) (next-i i64) (ntok i64)
-                   (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                   (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
-    (if (fx>= j jend)
-      (lz-b-loop! cfg next-i ntok head prev cache tok-a tok-b rem)
-      (let* ((src (p0/lzcfg-src cfg))
-             (px0 (i32-vec-ref src j))
-             (px1 (i32-vec-ref src (fx+ j 1)))
-             (px2 (i32-vec-ref src (fx+ j 2)))
-             (hv (lz-hash3 px0 px1 px2 (p0/lzcfg-hmask cfg)))
-             (tag (fxand (fxxor px0 (fxxor (fxshr px1 7) (fxshr px2 13))) 63))
-             (old (i32-vec-ref head hv)))
-        (lz-b-ins! cfg (fx+ j 1) jend next-i ntok
-                   (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ j 1)))
-                   (i32-vec-set prev (fxand j (p0/lzcfg-rmask cfg)) old)
-                   cache tok-a tok-b rem))))
-
-  ;; Walks 6-bit tagged hash chain for presets 1..6 (n <= 33,554,431), skipping 98.4% of collision cache misses.
-  ;; Returns best (bl, bd, rem) via continuation to lz-tag-after!.
-  (def- lz-tag-search! ((cfg p0/LzCfg) (i i64) (ntok i64) (hv i64) (px0 i64) (px1 i64) (tag i64) (mlim i64)
-                        (e0 i64) (ent i64) (steps i64) (rej i64) (bl i64) (bd i64)
-                        (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                        (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
+  ;; Walks 6-bit tagged hash chain for presets 1..6 (n <= 33,554,431) over borrowed combined head+prev hp.
+  ;; Returns (values best-len best-dist rem), or (values -1 0 0) on budget exhaustion.
+  (def- lz-tag-search ((cfg p0/LzCfg) (i i64) (px0 i64) (px1 i64) (tag i64) (mlim i64)
+                       (ent i64) (steps i64) (rej i64) (bl i64) (bd i64) (hlen i64)
+                       (hp &i32-vec) (rem i64)) -> (values i64 i64 i64)
     (let ((rem-rej (fx- (p0/lzcfg-max-rej cfg) rej))
           (good-len (if (p0/lzcfg-is-pal cfg) 256 32)))
       (cond
-        ((fx<= rem 0) (p0/make-lzres tok-a tok-b -1 0))
+        ((fx<= rem 0) (values -1 0 0))
         ((or (fx= ent 0) (fx<= steps 0) (fx<= rem-rej 0) (fx>= bl mlim) (fx>= bl good-len)
              (and (fx>= bl 2) (fx>= bl rem-rej)))
-         (lz-tag-after! cfg i ntok hv px0 tag e0 bl bd head prev cache tok-a tok-b rem))
+         (values bl bd rem))
         (t
          (let* ((cand (fx- (fxand ent 33554431) 1))
                 (d (fx- i cand)))
            (if (or (fx<= d 0) (fx> d (p0/lzcfg-max-d cfg)))
-             (lz-tag-after! cfg i ntok hv px0 tag e0 bl bd head prev cache tok-a tok-b rem)
-             (let ((nxt (i32-vec-ref prev (fxand cand (p0/lzcfg-rmask cfg)))))
+             (values bl bd rem)
+             (let ((nxt (i32-vec-ref hp (fx+ hlen (fxand cand (p0/lzcfg-rmask cfg))))))
                (if (not (fx= (fxshr ent 25) tag))
-                 (lz-tag-search! cfg i ntok hv px0 px1 tag mlim e0 nxt (fx- steps 1) (fx+ rej 1) bl bd
-                                 head prev cache tok-a tok-b (fx- rem 1))
+                 (lz-tag-search cfg i px0 px1 tag mlim nxt (fx- steps 1) (fx+ rej 1) bl bd hlen hp (fx- rem 1))
                  (let ((src (p0/lzcfg-src cfg)))
                    (if (and (fx= (i32-vec-ref src cand) px0)
                             (fx= (i32-vec-ref src (fx+ cand 1)) px1)
@@ -935,26 +903,20 @@
                      (let* ((lim1 (if (fx< bl 2) mlim (fx+ bl 1)))
                             (m1 (p0/extend-match-bounded src i cand 2 lim1 rem)))
                        (cond
-                         ((fx< m1 0) (p0/make-lzres tok-a tok-b -1 0))
+                         ((fx< m1 0) (values -1 0 0))
                          ((fx<= m1 bl)
-                          (lz-tag-search! cfg i ntok hv px0 px1 tag mlim e0 nxt (fx- steps 1) (fx+ rej m1) bl bd
-                                          head prev cache tok-a tok-b (fx- rem (fx+ 1 m1))))
+                          (lz-tag-search cfg i px0 px1 tag mlim nxt (fx- steps 1) (fx+ rej m1) bl bd hlen hp (fx- rem (fx+ 1 m1))))
                          ((or (fx>= m1 mlim) (fx>= m1 good-len))
-                          (lz-tag-after! cfg i ntok hv px0 tag e0 m1 d head prev cache tok-a tok-b (fx- rem m1)))
+                          (values m1 d (fx- rem m1)))
                          ((fx< bl 2)
-                          (lz-tag-search! cfg i ntok hv px0 px1 tag mlim e0 nxt (fx- steps 1) rej m1 d
-                                          head prev cache tok-a tok-b (fx- rem m1)))
+                          (lz-tag-search cfg i px0 px1 tag mlim nxt (fx- steps 1) rej m1 d hlen hp (fx- rem m1)))
                          (t
                           (let ((m2 (p0/extend-match-bounded src i cand m1 mlim (fx- rem m1))))
                             (cond
-                              ((fx< m2 0) (p0/make-lzres tok-a tok-b -1 0))
-                              ((or (fx>= m2 mlim) (fx>= m2 good-len))
-                               (lz-tag-after! cfg i ntok hv px0 tag e0 m2 d head prev cache tok-a tok-b (fx- rem m2)))
-                              (t
-                               (lz-tag-search! cfg i ntok hv px0 px1 tag mlim e0 nxt (fx- steps 1) rej m2 d
-                                               head prev cache tok-a tok-b (fx- rem m2))))))))
-                     (lz-tag-search! cfg i ntok hv px0 px1 tag mlim e0 nxt (fx- steps 1) (fx+ rej 1) bl bd
-                                     head prev cache tok-a tok-b (fx- rem 2))))))))))))
+                              ((fx< m2 0) (values -1 0 0))
+                              ((or (fx>= m2 mlim) (fx>= m2 good-len)) (values m2 d (fx- rem m2)))
+                              (t (lz-tag-search cfg i px0 px1 tag mlim nxt (fx- steps 1) rej m2 d hlen hp (fx- rem m2))))))))
+                     (lz-tag-search cfg i px0 px1 tag mlim nxt (fx- steps 1) (fx+ rej 1) bl bd hlen hp (fx- rem 2))))))))))))
 
   ;; Checks whether single tagged candidate ent at position j = i + 1 has match length >= need.
   (def- lz-lazy-hit? ((src i32-vec) (j i64) (px0 i64) (px1 i64) (tag i64) (mlim i64)
@@ -969,54 +931,40 @@
              (fx= (i32-vec-ref src (fx+ cand (fx- need 1))) (i32-vec-ref src (fx+ j (fx- need 1))))
              (fx>= (p0/extend-match-bounded src j cand 2 need rem) need)))))
 
-  ;; Emits match (with optional 2-probe lazy lookahead at presets 5..6) or literal, updates tagged head/prev, continues lz-tag-loop!.
-  (def- lz-tag-after! ((cfg p0/LzCfg) (i i64) (ntok i64) (hv i64) (px0 i64) (tag i64) (e0 i64) (bl i64) (bd i64)
-                       (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                       (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
-    (if (fx<= rem 0)
-      (p0/make-lzres tok-a tok-b -1 rem)
-      (let* (((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
-             ((p1 !i32-vec) (i32-vec-set prev (fxand i (p0/lzcfg-rmask cfg)) e0))
-             (cb (p0/lzcfg-cb cfg))
-             (dcode (if (fx>= bl 2) (p0/encode-dist bd (p0/lzcfg-w cfg) (p0/lzcfg-dlut cfg) (p0/lzcfg-dmap cfg)) 0))
-             (worth? (and (fx>= bl 2) (p0/match-worth? bl bd dcode (p0/lzcfg-is-pal cfg))))
-             (defer? (and worth? (p0/lzcfg-lazy cfg) (fx< bl 24) (fx< (fx+ i 2) (p0/lzcfg-n cfg))
-                          (let* ((src (p0/lzcfg-src cfg))
-                                 (j (fx+ i 1))
-                                 (q0 (i32-vec-ref src j))
-                                 (q1 (i32-vec-ref src (fx+ j 1)))
-                                 (qhv (lz-hash q0 q1 (p0/lzcfg-hmask cfg)))
-                                 (qtag (fxand (fxxor q0 (fxshr q1 7)) 63))
-                                 (qe1 (i32-vec-ref h1 qhv))
-                                 (left (fx- (p0/lzcfg-n cfg) j))
-                                 (qml (if (fx> left 4096) 4096 left))
-                                 (need (if (p0/lzcfg-is-pal cfg) (fx+ bl 1) (fx+ bl 2)))
-                                 (md (p0/lzcfg-max-d cfg)))
-                            (or (lz-lazy-hit? src j q0 q1 qtag qml md need qe1 rem)
-                                (and (not (fx= qe1 0))
-                                     (let ((qe2 (i32-vec-ref p1 (fxand (fx- (fxand qe1 33554431) 1) (p0/lzcfg-rmask cfg)))))
-                                       (lz-lazy-hit? src j q0 q1 qtag qml md need qe2 rem))))))))
-        (cond
-          ((and worth? (not defer?))
-           (let* (((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
-                  ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
-                  (src (p0/lzcfg-src cfg))
-                  ((c1 !i32-vec) (if (fx> cb 0) (p0/cc-update-span! src i (fx+ i bl) cb cache) cache))
-                  (ins-end (fx+ i bl))
-                  (ins-lim (fx- (p0/lzcfg-n cfg) 1)))
-             (lz-tag-ins! cfg (fx+ i 1) (if (fx< ins-end ins-lim) ins-end ins-lim)
-                          (fx+ i bl) (fx+ ntok 1) h1 p1 c1 ta1 tb1 (fx- rem bl))))
-          ((and (fx> cb 0) (fx= (i32-vec-ref cache (cc-hash px0 cb)) px0))
-           (let ((idx (cc-hash px0 cb)))
-             (lz-tag-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 cache
-                           (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 idx)) (fx- rem 1))))
-          (t
-           (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache (cc-hash px0 cb) px0) cache)))
-             (lz-tag-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 c1
-                           (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 1))))))))
+  ;; Evaluates 2-probe lazy lookahead at j = i + 1 over borrowed updated head+prev hp (presets 5..6).
+  (def- lz-tag-defer? ((cfg p0/LzCfg) (i i64) (bl i64) (hlen i64) (hp &i32-vec) (rem i64)) -> bool
+    (and (p0/lzcfg-lazy cfg) (fx< bl 24) (fx< (fx+ i 2) (p0/lzcfg-n cfg))
+         (let* ((src (p0/lzcfg-src cfg))
+                (j (fx+ i 1))
+                (q0 (i32-vec-ref src j))
+                (q1 (i32-vec-ref src (fx+ j 1)))
+                (qhv (lz-hash q0 q1 (p0/lzcfg-hmask cfg)))
+                (qtag (fxand (fxxor q0 (fxshr q1 7)) 63))
+                (qe1 (i32-vec-ref hp qhv))
+                (left (fx- (p0/lzcfg-n cfg) j))
+                (qml (if (fx> left 4096) 4096 left))
+                (need (if (p0/lzcfg-is-pal cfg) (fx+ bl 1) (fx+ bl 2)))
+                (md (p0/lzcfg-max-d cfg)))
+           (or (lz-lazy-hit? src j q0 q1 qtag qml md need qe1 rem)
+               (and (not (fx= qe1 0))
+                    (let ((qe2 (i32-vec-ref hp (fx+ hlen (fxand (fx- (fxand qe1 33554431) 1) (p0/lzcfg-rmask cfg))))))
+                      (lz-lazy-hit? src j q0 q1 qtag qml md need qe2 rem)))))))
 
-  ;; Main 6-bit tagged LZ77 loop for presets 1..6 (n <= 33,554,431).
-  (def- lz-tag-loop! ((cfg p0/LzCfg) (i i64) (ntok i64) (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
+  ;; Inserts match interior positions [j..jend) into tagged combined head+prev hp (strictly direct self-recursive).
+  (def- lz-tag-ins! ((cfg p0/LzCfg) (j i64) (jend i64) (hlen i64) (hp !i32-vec)) -> !i32-vec
+    (if (fx>= j jend)
+      hp
+      (let* ((src (p0/lzcfg-src cfg))
+             (px0 (i32-vec-ref src j))
+             (px1 (i32-vec-ref src (fx+ j 1)))
+             (hv (lz-hash px0 px1 (p0/lzcfg-hmask cfg)))
+             (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
+             (old (i32-vec-ref hp hv))
+             ((hp1 !i32-vec) (i32-vec-set hp hv (fxor (fxshl tag 25) (fx+ j 1)))))
+        (lz-tag-ins! cfg (fx+ j 1) jend hlen (i32-vec-set hp1 (fx+ hlen (fxand j (p0/lzcfg-rmask cfg))) old)))))
+
+  ;; Main 6-bit tagged LZ77 loop for presets 1..6 (n <= 33,554,431; O(1) stack under --wasm-no-tail-call).
+  (def- lz-tag-loop! ((cfg p0/LzCfg) (i i64) (ntok i64) (hlen i64) (hp !i32-vec) (cache !i32-vec)
                       (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
     (let ((n (p0/lzcfg-n cfg))
           (src (p0/lzcfg-src cfg))
@@ -1034,38 +982,47 @@
                 (px1 (i32-vec-ref src (fx+ i 1)))
                 (hv (lz-hash px0 px1 (p0/lzcfg-hmask cfg)))
                 (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
-                (e0 (i32-vec-ref head hv)))
+                (e0 (i32-vec-ref hp hv))
+                (rmask (p0/lzcfg-rmask cfg)))
            (if (fx= e0 0)
-             (let* (((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
-                    ((p1 !i32-vec) (i32-vec-set prev (fxand i (p0/lzcfg-rmask cfg)) 0)))
+             (let* (((hp1 !i32-vec) (i32-vec-set hp hv (fxor (fxshl tag 25) (fx+ i 1))))
+                    ((hp2 !i32-vec) (i32-vec-set hp1 (fx+ hlen (fxand i rmask)) 0)))
                (if (and (fx> cb 0) (fx= (i32-vec-ref cache (cc-hash px0 cb)) px0))
                  (let ((idx (cc-hash px0 cb)))
-                   (lz-tag-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 cache
+                   (lz-tag-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 cache
                                  (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 idx)) (fx- rem 1)))
                  (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache (cc-hash px0 cb) px0) cache)))
-                   (lz-tag-loop! cfg (fx+ i 1) (fx+ ntok 1) h1 p1 c1
+                   (lz-tag-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 c1
                                  (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 1)))))
              (let* ((left (fx- n i))
                     (mlim (if (fx> left 4096) 4096 left)))
-               (lz-tag-search! cfg i ntok hv px0 px1 tag mlim e0 e0 (p0/lzcfg-chain cfg) 0 0 0
-                               head prev cache tok-a tok-b rem))))))))
-
-  ;; Inserts match interior positions [j..jend) into tagged head/prev and resumes lz-tag-loop!.
-  (def- lz-tag-ins! ((cfg p0/LzCfg) (j i64) (jend i64) (next-i i64) (ntok i64)
-                     (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
-                     (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> p0/LzRes
-    (if (fx>= j jend)
-      (lz-tag-loop! cfg next-i ntok head prev cache tok-a tok-b rem)
-      (let* ((src (p0/lzcfg-src cfg))
-             (px0 (i32-vec-ref src j))
-             (px1 (i32-vec-ref src (fx+ j 1)))
-             (hv (lz-hash px0 px1 (p0/lzcfg-hmask cfg)))
-             (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
-             (old (i32-vec-ref head hv)))
-        (lz-tag-ins! cfg (fx+ j 1) jend next-i ntok
-                     (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ j 1)))
-                     (i32-vec-set prev (fxand j (p0/lzcfg-rmask cfg)) old)
-                     cache tok-a tok-b rem))))
+               (bind ((bl i64) (bd i64) (rem1 i64))
+                     (lz-tag-search cfg i px0 px1 tag mlim e0 (p0/lzcfg-chain cfg) 0 0 0 hlen hp rem)
+                 (cond
+                   ((fx< bl 0) (p0/make-lzres tok-a tok-b -1 0))
+                   ((fx<= rem1 0) (p0/make-lzres tok-a tok-b -1 rem1))
+                   (t
+                    (let* (((hp1 !i32-vec) (i32-vec-set hp hv (fxor (fxshl tag 25) (fx+ i 1))))
+                           ((hp2 !i32-vec) (i32-vec-set hp1 (fx+ hlen (fxand i rmask)) e0))
+                           (dcode (if (fx>= bl 2) (p0/encode-dist bd (p0/lzcfg-w cfg) (p0/lzcfg-dlut cfg) (p0/lzcfg-dmap cfg)) 0))
+                           (worth? (and (fx>= bl 2) (p0/match-worth? bl bd dcode (p0/lzcfg-is-pal cfg)))))
+                      (cond
+                        ((and worth? (not (lz-tag-defer? cfg i bl hlen hp2 rem1)))
+                         (let* (((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
+                                ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
+                                ((c1 !i32-vec) (if (fx> cb 0) (p0/cc-update-span! src i (fx+ i bl) cb cache) cache))
+                                (ins-end (fx+ i bl))
+                                (ins-lim (fx- n 1))
+                                ((hp3 !i32-vec) (lz-tag-ins! cfg (fx+ i 1) (if (fx< ins-end ins-lim) ins-end ins-lim) hlen hp2)))
+                           (lz-tag-loop! cfg (fx+ i bl) (fx+ ntok 1) hlen hp3 c1 ta1 tb1 (fx- rem1 bl))))
+                        ((and (fx> cb 0) (fx= (i32-vec-ref cache (cc-hash px0 cb)) px0))
+                         (let ((idx (cc-hash px0 cb)))
+                           (lz-tag-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 cache
+                                         (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 idx)) (fx- rem1 1))))
+                        (t
+                         (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache (cc-hash px0 cb) px0) cache)))
+                           (lz-tag-loop! cfg (fx+ i 1) (fx+ ntok 1) hlen hp2 c1
+                                         (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem1 1))))))))))))))))
 
   ;; Runs bounded LZ77 matching with input-proportional head_len & ring_len.
   (def- run-lz77 ((src i32-vec) (w i64) (n i64) (chain i64) (max-rej i64) (win-ring i64) (max-d i64)
@@ -1086,15 +1043,15 @@
             ((and (fx= chain 1) (fx<= n 33554431))
              (p0/run-lz77-p0 src w n cb is-pal dlut dmap rem))
             ((and (not is-pal) (fx<= n 33554431))
-             (lz-b-loop! cfg 0 0 (i32-vec-make hlen 0) (i32-vec-make rlen 0)
+             (lz-b-loop! cfg 0 0 hlen (i32-vec-make (fx+ hlen rlen) 0)
                          (i32-vec-make (if (fx> cb 0) (fxshl 1 cb) 1) 0)
                          (i32-vec-make n 0) (i32-vec-make n 0) rem1))
             ((fx<= n 33554431)
-             (lz-tag-loop! cfg 0 0 (i32-vec-make hlen 0) (i32-vec-make rlen 0)
+             (lz-tag-loop! cfg 0 0 hlen (i32-vec-make (fx+ hlen rlen) 0)
                            (i32-vec-make (if (fx> cb 0) (fxshl 1 cb) 1) 0)
                            (i32-vec-make n 0) (i32-vec-make n 0) rem1))
             (t
-             (lz-loop! cfg 0 0 (i32-vec-make hlen 0) (i32-vec-make rlen 0)
+             (lz-loop! cfg 0 0 hlen (i32-vec-make (fx+ hlen rlen) 0)
                        (i32-vec-make (if (fx> cb 0) (fxshl 1 cb) 1) 0)
                        (i32-vec-make n 0) (i32-vec-make n 0) rem1)))))))
 

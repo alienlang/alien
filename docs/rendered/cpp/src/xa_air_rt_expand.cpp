@@ -5423,7 +5423,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       const auto bot2 = al_tail(ub);
       const auto k2 = al_fx_mul(k, int64_t{2});
       const auto inv1 = al_sym(al_cat("xa-s-inv-", al_str(depth), "-0"));
-      const auto wrap_e = al_if(((k & al_fx_sub(k, int64_t{1})) == int64_t{0}), [&]() { return al_list(al_sym("+"), b_exp, k); }, [&]() { return al_list(al_sym("+"), i_sym, k); });
+      const auto wrap_e = al_list(al_sym("+"), i_sym, k);
       const auto r1_body = al_tail(al_tail(al_head(r1)));
       const auto tail1 = [&]() -> AlVal {
         if (al_truthy(al_head(sb))) {
@@ -5523,8 +5523,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
             return al_list(u2, xa_air_rt_s_join(fs, al_nth(int64_t{1}, r2)), nullptr, brk);
           } else {
             const auto inv_sym = al_sym(al_cat("xa-s-inv-", al_str(depth), "-0"));
-            const auto pow2_p = ((k & al_fx_sub(k, int64_t{1})) == int64_t{0});
-            const auto wrap_e = al_if(al_truthy(pow2_p), [&]() { return al_list(al_sym("+"), b_exp, k); }, [&]() { return al_list(al_sym("+"), i_sym, k); });
+            const auto wrap_e = al_list(al_sym("+"), i_sym, k);
             const auto exit_chk = al_list(
               al_sym("if"),
               al_list(al_sym(">"), i_sym, inv_sym),

@@ -1341,12 +1341,13 @@
            (xav-a64-csp-step-mem st ins j cx))))
       (movz (xav-a64-csp-gset st d (cons 'k (fxshl (xav-i2 ins) (fx* 16 (xav-i3 ins))))))
       (movn (xav-a64-csp-gset st d (cons 'k (fx- -1 (fxshl (xav-i2 ins) (fx* 16 (xav-i3 ins)))))))
-      ;; logical shift left by >= 3 bits (`ubfm rd rn imr ims` with imr = ims + 1 and ims <= 60) clears low 3 bits
+      ;; `ubfiz`/`lsl` left-inserting by >= 3 bits (`ubfm rd rn imr ims` with `1 <= imr <= 61`, `0 <= ims < imr`) clears low 3 bits
       (ubfm
        (let ((c (xav-a64-csp-gtok st (xav-i2 ins) nil)))
          (if (and (not (xav-a64-csp-frame-tok-p c)) (not (xav-a64-csp-tc-tok-p c)) (not (xav-a64-csp-ptr-src-p c (at cx 2) (at cx 6)))
                   (fixnump (xav-i3 ins)) (fixnump (xav-i4 ins))
-                  (fx= (xav-i3 ins) (fx+ (xav-i4 ins) 1)) (fx<= (xav-i4 ins) 60))
+                  (fx>= (xav-i3 ins) 1) (fx<= (xav-i3 ins) 61)
+                  (fx>= (xav-i4 ins) 0) (fx< (xav-i4 ins) (xav-i3 ins)))
            (xav-a64-csp-gset st d 'tag0)
            (xav-a64-csp-step-mem st ins j cx))))
       ;; conditional select records both operand tokens (depth 1) for branchless if-conversion and GC-safety

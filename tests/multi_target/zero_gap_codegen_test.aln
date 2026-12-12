@@ -217,6 +217,33 @@
                                                      (not (s/contains (at dcl-w8 1) "(8 30)")))
                                                 "IR-unit(DCL4): dup-cold-load widens spanning jmp-s (8->7) to prevent rel8 overflow" (at dcl-w8 1))))))))))))
 
+;; Regression IR unit tests for `xa-air-opt-l-idx-fold-sar3` signed-overflow soundness (Sol M1):
+;; rejects unbounded `i64` roots for scales 1/2/4 (`root = 0x7ffffffffffffff8` wrap hazard), allows scale 8 (mod 2^64
+;; exact), and allows provably narrow `i32->i64` roots for scale 1.
+(def- check-ir-units-sar3 ((comp str)) -> i64 (!io !exec)
+  (let* ((s1-bad (sh/exec-cmd (list comp "--call" "xa-air-opt-l-idx-sar3-probe" "--args"
+                   "(\"(air-module m (func f ((b ptr) (r i64)) -> (i8) (attrs (effects read) loop-opt) (block b0 ((b ptr) (r i64)) (= (i0 i64) (l.sar r (i 3))) (= (s1 i64) (l.add r (i 8))) (= (i1 i64) (l.sar s1 (i 3))) (= (v0 i8) (l.loadx (type i8) b i0 (i 1) (i 0))) (= (v1 i8) (l.loadx (type i8) b i1 (i 1) (i 0))) (ret v1))))\")") ""))
+         (s4-bad (sh/exec-cmd (list comp "--call" "xa-air-opt-l-idx-sar3-probe" "--args"
+                   "(\"(air-module m (func f ((b ptr) (r i64)) -> (i32) (attrs (effects read) loop-opt) (block b0 ((b ptr) (r i64)) (= (i0 i64) (l.sar r (i 3))) (= (s1 i64) (l.add r (i 8))) (= (i1 i64) (l.sar s1 (i 3))) (= (v0 i32) (l.loadx (type i32) b i0 (i 4) (i 0))) (= (v1 i32) (l.loadx (type i32) b i1 (i 4) (i 0))) (ret v1))))\")") ""))
+         (s8-ok  (sh/exec-cmd (list comp "--call" "xa-air-opt-l-idx-sar3-probe" "--args"
+                   "(\"(air-module m (func f ((b ptr) (r i64)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((b ptr) (r i64)) (= (i0 i64) (l.sar r (i 3))) (= (s1 i64) (l.add r (i 8))) (= (i1 i64) (l.sar s1 (i 3))) (= (v0 i64) (l.loadx (type i64) b i0 (i 8) (i 0))) (= (v1 i64) (l.loadx (type i64) b i1 (i 8) (i 0))) (ret v1))))\")") ""))
+         (s1-nrw (sh/exec-cmd (list comp "--call" "xa-air-opt-l-idx-sar3-probe" "--args"
+                   "(\"(air-module m (func f ((b ptr) (r32 i32)) -> (i8) (attrs (effects read) loop-opt) (block b0 ((b ptr) (r32 i32)) (= (r i64) (l.zext (type i64) r32)) (= (i0 i64) (l.sar r (i 3))) (= (s1 i64) (l.add r (i 8))) (= (i1 i64) (l.sar s1 (i 3))) (= (v0 i8) (l.loadx (type i8) b i0 (i 1) (i 0))) (= (v1 i8) (l.loadx (type i8) b i1 (i 1) (i 0))) (ret v1))))\")") ""))
+         (ed-hit (sh/exec-cmd (list comp "--call" "xa-air-pwf-ptw-esc-data-probe" "--args" "(4 \"mod/fn\")") ""))
+         (ed-ovf (sh/exec-cmd (list comp "--call" "xa-air-pwf-ptw-esc-data-probe" "--args" "(4096 \"mod/fn\")") "")))
+    (fx+ (ck (and (fx= (at s1-bad 0) 0) (s/contains (at s1-bad 1) "b i1 (i 1) (i 0)"))
+             "IR-unit(SAR3-M1a): sar3-fold rejects unbounded root at scale 1" (at s1-bad 1))
+         (fx+ (ck (and (fx= (at s4-bad 0) 0) (s/contains (at s4-bad 1) "b i1 (i 4) (i 0)"))
+                  "IR-unit(SAR3-M1b): sar3-fold rejects unbounded root at scale 4" (at s4-bad 1))
+              (fx+ (ck (and (fx= (at s8-ok 0) 0) (s/contains (at s8-ok 1) "b i0 (i 8) (i 8)"))
+                       "IR-unit(SAR3-M1c): sar3-fold folds scale 8 (mod 2^64 exact)" (at s8-ok 1))
+                   (fx+ (ck (and (fx= (at s1-nrw 0) 0) (s/contains (at s1-nrw 1) "b i0 (i 1) (i 1)"))
+                            "IR-unit(SAR3-M1d): sar3-fold folds provably narrow i32->i64 root at scale 1" (at s1-nrw 1))
+                        (fx+ (ck (and (fx= (at ed-hit 0) 0) (equal (s/trim (at ed-hit 1)) "escaped"))
+                                 "IR-unit(PTW-DATA-1): esc-data marks symbol in static mod-data table escaped" (at ed-hit 1))
+                             (ck (and (fx= (at ed-ovf 0) 0) (equal (s/trim (at ed-ovf 1)) "overflow"))
+                                 "IR-unit(PTW-DATA-2): esc-data fails closed with overflow on 4096-element payload" (at ed-ovf 1)))))))))
+
 ;; Verify AArch64 -O1/-O2 --verify-ir builds and qemu-aarch64 output parity (reporting [SKIP] if qemu absent).
 (def- check-a64 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)
   (let* ((a1 (join-path dir "t_a64_o1"))
@@ -282,7 +309,7 @@
                          (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0))))
            (f3 (fx+ f2 (check-a64 alien comp src-p dir want)))
            (f4 (fx+ f3 (check-wasm32 alien comp src-p dir)))
-           (f5 (fx+ f4 (fx+ (check-ir-units comp) (check-ir-units-adv comp)))))
+           (f5 (fx+ f4 (fx+ (check-ir-units comp) (fx+ (check-ir-units-adv comp) (check-ir-units-sar3 comp))))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f5 0)
         (progn (print "[OK] zero_gap_codegen_test: ALL PASSED") 0)

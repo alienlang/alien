@@ -527,6 +527,17 @@
     (check "post-burst hit_rate == 1.0" (f64= (ec/embcachestats-hit-rate (ec/embbatchresult-stats res-hit)) 1.0))
     (check (cat "O(1) max-probe <= 10 after 40 full bursts, got " (str mp)) (fx<= mp 10))
     (print (cat "[OK] cr19_emb_cache_dedup_o1_probe (64x dup grad dedup exact, O(1) max-probe=" (str mp) " after 40 bursts)")))
+  ;; 4. Wasm32 --wasm-no-tail-call O(1)-stack regression: 4,096-slot resolve + eviction + unique-slot + dedup-grads.
+  (let* ((st4k (ec/emb-cache-state-init 4 4096))
+         (bt1 (fill-seq-rids! (i64-vec-make 4096 0) (i64-vec-make 4096 0) 0 4096 0))
+         (r1 (ec/emb-cache-resolve-batch st4k (car bt1) (cdr bt1) t))
+         (sl1 (ec/embbatchresult-slot-indices r1))
+         (dg1 (ec/emb-cache-dedup-grads sl1 (f32-vec-make 8192 1.0) 4096 2))
+         (bt2 (fill-seq-rids! (i64-vec-make 4096 0) (i64-vec-make 4096 0) 0 4096 4096))
+         (r2 (ec/emb-cache-resolve-batch (ec/embbatchresult-state r1) (car bt2) (cdr bt2) nil)))
+    (check "4096-slot unique validation O(1) stack" (ec/emb-cache-validate-unique-slots! sl1 4096))
+    (check "4096-slot dedup-grads O(1) stack" (fx= (len (car dg1)) 4096))
+    (check "4096-slot full eviction O(1) stack" (fx= (len (ec/embbatchresult-evict-slots r2)) 4096)))
   t)
 
 ;; Gate 1b: Pure contracts, 100M+ Zipfian hit rate >= 90%, forced-eviction bit-exactness & .safetensors.

@@ -569,12 +569,12 @@
     (vec 'err "Unclosed '(' or '#(' or dangling quote")
     (vec 'ok (xa-std-fix-dots items nil))))
 
-;; Wraps pending prefixes and adds a non-dot value to the current frame.
+;; Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 (def xa-std-attach (val (s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
   (let ((v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
     (xa-std-parse-loop s idx n (cons v items) nil kind parents)))
 
-;; Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+;; Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 (def xa-std-parse-rparen ((s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
   (cond
     ((null parents) (xa-std-tok-loop s idx n "Unexpected ')'"))
@@ -587,7 +587,7 @@
             (head (car parent)))
        (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
 
-;; Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+;; Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 (def xa-std-parse-delimited ((s str) (idx i64) (n i64) items pfx (kind i64) parents (cc i64)) -> (tuple sym any)
   (bind ((nidx (? i64)) (sv str)) (xa-std-read-delimited s idx n cc)
     (if (null nidx)
@@ -595,6 +595,7 @@
       (xa-std-attach (if (fx= cc 124) (sym sv) sv) s nidx n items pfx kind parents))))
 
 ;; Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+;; Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 (def xa-std-parse-loop ((s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
   (let ((idx (xa-std-skip-ws s idx n)))
     (if (fx>= idx n)
@@ -606,7 +607,19 @@
         (cond
           ((fx= cc 40)
            (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
-          ((fx= cc 41) (xa-std-parse-rparen s next n items pfx kind parents))
+          ((fx= cc 41)
+           (cond
+             ((null parents) (xa-std-tok-loop s next n "Unexpected ')'"))
+             ((not (null pfx)) (xa-std-tok-loop s next n "Dangling quote before ')'"))
+             ((and (fx= kind 6) (xa-std-dot-penult-p items))
+              (xa-std-tok-loop s next n "Dotted pair syntax not allowed inside vector literal"))
+             (t
+              (let* ((val (xa-std-close-frame kind items))
+                     (parent (car parents))
+                     (head (car parent))
+                     (ppfx (cdr parent))
+                     (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+                (xa-std-parse-loop s next n (cons v (cdr head)) nil (car head) (cdr parents))))))
           ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
           ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
            (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
@@ -616,7 +629,13 @@
            (if (and (fx< next n) (fx= (char-code-at s next) 64))
              (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
              (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
-          ((or (fx= cc 34) (fx= cc 124)) (xa-std-parse-delimited s next n items pfx kind parents cc))
+          ((or (fx= cc 34) (fx= cc 124))
+           (bind ((nidx (? i64)) (sv str)) (xa-std-read-delimited s next n cc)
+             (if (null nidx)
+               (vec 'err sv)
+               (let* ((val (if (fx= cc 124) (sym sv) sv))
+                      (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+                 (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
           (t
            (let ((end (xa-std-scan-atom s next n)))
              (if (and (fx= end next) (fx= cc 46))

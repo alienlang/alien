@@ -613,6 +613,38 @@
       (assert-true (f64< (rm/f64-abs (f64- (f64/ sr2 1.4142135623730951e-200) 1.0)) 1.0e-12) "svd rot s2")
       t)))
 
+;; Verifies SVD accuracy on extreme 1e310 column-norm ratios (both column orders) and qr-solve on extreme scales.
+(def- test-svd-extreme-ratio-and-qr-solve-scale () -> bool
+  (let* ((a1 (ok-m (la/mat-from-lists (list (list 1.0 1.0e-310) (list 0.0 1.0e-310))) "svd ext1"))
+         (sv1 (match (la/svd a1) ((r/Ok x) x) ((r/Err e) (error (cat "svd ext1: " e)))))
+         (s10 (f64-vec-ref (la/svdresult-s sv1) 0))
+         (s11 (f64-vec-ref (la/svdresult-s sv1) 1))
+         (a2 (ok-m (la/mat-from-lists (list (list 1.0e-310 1.0) (list 1.0e-310 0.0))) "svd ext2"))
+         (sv2 (match (la/svd a2) ((r/Ok x) x) ((r/Err e) (error (cat "svd ext2: " e)))))
+         (s20 (f64-vec-ref (la/svdresult-s sv2) 0))
+         (s21 (f64-vec-ref (la/svdresult-s sv2) 1))
+         (ah (ok-m (la/mat-from-lists (list (list 1.0e308 1.0e308) (list 1.0e308 0.0))) "qr huge"))
+         (bh (f64-vec-from-list (list 1.5e308 0.5e308)))
+         (xh (match (la/qr-solve ah bh) ((r/Ok x) x) ((r/Err e) (error (cat "qr-solve huge: " e)))))
+         (as (ok-m (la/mat-from-lists (list (list 1.0e-320 1.0e-320) (list 1.0e-320 0.0))) "qr sub"))
+         (bs (f64-vec-from-list (list 2.0e-320 1.0e-320)))
+         (xs (match (la/qr-solve as bs) ((r/Ok x) x) ((r/Err e) (error (cat "qr-solve sub: " e)))))
+         (am (ok-m (la/mat-from-lists (list (list 1.0e200 1.0e-100) (list 0.0 1.0e-100))) "qr mixed"))
+         (bm (f64-vec-from-list (list 1.0e100 1.0e-100)))
+         (xm (match (la/qr-solve am bm) ((r/Ok x) x) ((r/Err e) (error (cat "qr-solve mixed: " e))))))
+    (progn
+      (assert-true (f64< (rm/f64-abs (f64- s10 1.0)) 1.0e-14) "svd ext1 s0")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ s11 1.0e-310) 1.0)) 1.0e-12) "svd ext1 s1 == 1e-310")
+      (assert-true (f64< (rm/f64-abs (f64- s20 1.0)) 1.0e-14) "svd ext2 s0")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ s21 1.0e-310) 1.0)) 1.0e-12) "svd ext2 s1 == 1e-310")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref xh 0) 0.5)) 1.0e-12) "qr-solve huge x0")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref xh 1) 1.0)) 1.0e-12) "qr-solve huge x1")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref xs 0) 1.0)) 1.0e-12) "qr-solve sub x0")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref xs 1) 1.0)) 1.0e-12) "qr-solve sub x1")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref xm 0) 1.0e-100) 1.0)) 1.0e-12) "qr-solve mixed x0")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref xm 1) 1.0)) 1.0e-12) "qr-solve mixed x1")
+      t)))
+
 ;; Runs all linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -631,4 +663,5 @@
     (test-qr-tiny-column)
     (test-svd-geometric-spectrum)
     (test-subnormal-lu-and-dynrange-svd)
+    (test-svd-extreme-ratio-and-qr-solve-scale)
     "ALL_TESTS_PASSED"))

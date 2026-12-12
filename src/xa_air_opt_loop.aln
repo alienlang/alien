@@ -1935,7 +1935,9 @@
          (cb3a (if (null wf)
                  cb2
                  (xa-air-opt-loop-mark-fh (xa-air-opt-loop-wf-force (nth 0 wf) cb2 blocks bmap (nth 3 wf)) fh)))
-         (cb3 (xa-air-opt-loop-tag-bce-fh (xa-air-opt-loop-fold-iv-sar cb3a fh iv fn fx rids bmap (vec-ref cl 3)) fh nil))
+         (cb3b (xa-air-opt-loop-fold-iv-sar cb3a fh iv fn fx rids bmap (vec-ref cl 3)))
+         (cb3c (xa-air-opt-loop-fold-cks-sar cb3b fh (get bmap (nth 1 (vec-ref iv 6))) cks (vec-ref cl 2) fx))
+         (cb3 (xa-air-opt-loop-tag-bce-fh cb3c fh nil))
          (dps (xa-air-opt-loop-param-vars (vec-ref dk 1) nil))
          (sp (xa-air-opt-loop-split (reverse (vec-ref ms 0)) (vec-ref cr 2) nil))
          (tn (xa-air-opt-loop-fresh-blk (vec-ref dk 0) "_t" 0 (vec-ref fx 1) (vec-ref cl 3)))
