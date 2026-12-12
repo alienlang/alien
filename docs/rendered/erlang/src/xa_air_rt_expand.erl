@@ -4251,10 +4251,7 @@ xa_air_rt_s_try_unroll_2x(ISym, K, BForm, BExp, BAtom, Body, Env, Env2, Fs, Assi
                     Bot2 = al_cdr(Ub),
                     K2 = al_wrap((K * 2)),
                     Inv1 = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
-                    WrapE = case ((K band al_wrap((K - 1))) =:= 0) of
-                        true -> ['+', BExp, K];
-                        false -> ['+', ISym, K]
-                    end,
+                    WrapE = ['+', ISym, K],
                     R1Body = al_cdr(al_cdr(al_car(R1))),
                     Tail1 = case al_truthy(al_car(Sb)) of
                         true -> ['if', ['<=', ISym, Inv1], al_cons(progn, R1Body)];
@@ -4317,11 +4314,7 @@ xa_air_rt_s_try_zero_slow_add(X, Env, Env2, Fs, Assigned, Depth, Brk) ->
                                         true -> [U2, xa_air_rt_s_join(Fs, al_nth(1, R2)), nil, Brk];
                                         false ->
                                             InvSym = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
-                                            Pow2P = ((K band al_wrap((K - 1))) =:= 0),
-                                            WrapE = case al_truthy(Pow2P) of
-                                                true -> ['+', BExp, K];
-                                                false -> ['+', ISym, K]
-                                            end,
+                                            WrapE = ['+', ISym, K],
                                             ExitChk = ['if', ['>', ISym, InvSym], [progn, ['if', ['<', WrapE, 0], [trap, bounds]], [break]]],
                                             BotLoop = [while | al_cons(['==', 1, 1], (al_cdr(al_cdr(al_car(R2))) ++ [ExitChk]))],
                                             Stmt = ['if', ['>=', BExp, K], ['let', [[InvSym, i64, ['-', BExp, K]]], BotLoop]],
