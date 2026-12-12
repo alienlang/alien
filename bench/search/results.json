@@ -1,0 +1,146 @@
+{
+  "schema": 1,
+  "suite": "search",
+  "timing_method": "interleaved pinned rounds (5 rounds BM25, 3 rounds HNSW)",
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin_1c": "80",
+  "cpu_pin_8c": "80-87",
+  "baselines": {
+    "alien_bm25": "-O2 --strict-types",
+    "alien_hnsw": "-O1 --strict-types (note: -O2 hits pre-existing compiler wproof bug on hnsw_build/assign-levels)",
+    "c": "gcc 15.2.1 -O3 -march=native (+ libsqlite3 FTS5)",
+    "rust": "rustc 1.100.1 -C opt-level=3 -C target-cpu=native",
+    "go": "go 1.27.3",
+    "python": "python 3.14 + numpy 2.5.5"
+  },
+  "workloads": [
+    {
+      "workload": "bm25",
+      "docs": 50000,
+      "queries": 1000,
+      "top_k": 10,
+      "arms": [
+        {
+          "arm": "alien_bm25",
+          "runs": 5,
+          "build_ms_median": 177.35,
+          "query_ms_median": 49.76,
+          "qps_median": 20098.1,
+          "checksum": "836208103045966322",
+          "hits": 10000
+        },
+        {
+          "arm": "rust_bm25",
+          "runs": 5,
+          "build_ms_median": 109.19,
+          "query_ms_median": 65.18,
+          "qps_median": 15341.0,
+          "checksum": "836208103045966322",
+          "hits": 10000
+        },
+        {
+          "arm": "go_bm25",
+          "runs": 5,
+          "build_ms_median": 118.0,
+          "query_ms_median": 90.49,
+          "qps_median": 11051.2,
+          "checksum": "836208103045966322",
+          "hits": 10000
+        },
+        {
+          "arm": "c_sqlite_fts5",
+          "runs": 5,
+          "build_ms_median": 305.63,
+          "query_ms_median": 4502.89,
+          "qps_median": 222.1,
+          "checksum": "1042237114799798608",
+          "hits": 10000
+        },
+        {
+          "arm": "python_bm25",
+          "runs": 5,
+          "build_ms_median": 547.43,
+          "query_ms_median": 2816.47,
+          "qps_median": 355.1,
+          "checksum": "836208103045966322",
+          "hits": 10000
+        }
+      ]
+    },
+    {
+      "workload": "hnsw",
+      "vectors": 20000,
+      "dim": 128,
+      "M": 16,
+      "ef_c": 128,
+      "ef_s": 64,
+      "queries": 1000,
+      "top_k": 10,
+      "arms": [
+        {
+          "arm": "alien_hnsw_1c",
+          "runs": 3,
+          "build_ms_median": 4274.65,
+          "query_ms_median": 124.84,
+          "qps_median": 8010.1,
+          "checksum": "369584682147887443",
+          "recall10": 0.9792
+        },
+        {
+          "arm": "alien_hnsw_8c",
+          "runs": 3,
+          "build_ms_median": 4229.49,
+          "query_ms_median": 22.73,
+          "qps_median": 43993.4,
+          "checksum": "369584682147887443",
+          "recall10": 0.9792
+        },
+        {
+          "arm": "c_hnsw_o3",
+          "runs": 3,
+          "build_ms_median": 7346.68,
+          "query_ms_median": 167.59,
+          "qps_median": 5967.1,
+          "checksum": "369584682147887443",
+          "recall10": 0.9792
+        },
+        {
+          "arm": "rust_hnsw",
+          "runs": 3,
+          "build_ms_median": 3136.65,
+          "query_ms_median": 77.53,
+          "qps_median": 12898.6,
+          "checksum": "369584682147887443",
+          "recall10": 0.9792
+        },
+        {
+          "arm": "go_hnsw",
+          "runs": 3,
+          "build_ms_median": 7757.69,
+          "query_ms_median": 153.15,
+          "qps_median": 6529.4,
+          "checksum": "369584682147887443",
+          "recall10": 0.9792
+        },
+        {
+          "arm": "numpy_1c",
+          "runs": 3,
+          "build_ms_median": 5.05,
+          "query_ms_median": 409.76,
+          "qps_median": 2440.5,
+          "checksum": "534251902090852521",
+          "recall10": 1.0
+        },
+        {
+          "arm": "numpy_8c",
+          "runs": 3,
+          "build_ms_median": 5.96,
+          "query_ms_median": 388.87,
+          "qps_median": 2571.6,
+          "checksum": "534251902090852521",
+          "recall10": 1.0
+        }
+      ]
+    }
+  ]
+}

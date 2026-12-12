@@ -1,0 +1,535 @@
+{
+  "schema": 1,
+  "suite": "parquet",
+  "timing_method": "in-process monotonic ns after 1 warmup (rotated interleaved rounds)",
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin_1c": "80",
+  "cpu_pin_8c": "80-87",
+  "reps": 5,
+  "rows_per_file": 2800000,
+  "row_groups": 16,
+  "baselines": {
+    "alien": "-O2 --strict-types --caps io,fs-ro",
+    "pyarrow": "21.0.0",
+    "parquet-go": "v0.25.1 (go 1.27.3)"
+  },
+  "workloads": [
+    {
+      "fixture": "plain",
+      "column": "i",
+      "sha256": "a67b9bbe4fcd3ce1381580e699ecda66b3063c4e43991ef94122c121819f0ac3",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 50495671,
+          "min_ns": 49291447,
+          "max_ns": 51166892,
+          "median_ms": 50.5
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 3006851,
+          "min_ns": 2974432,
+          "max_ns": 3562609,
+          "median_ms": 3.01
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 18061227,
+          "min_ns": 16781408,
+          "max_ns": 18414447,
+          "median_ms": 18.06
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 12408147,
+          "min_ns": 8157241,
+          "max_ns": 20177565,
+          "median_ms": 12.41
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 951227075,
+          "min_ns": 893354949,
+          "max_ns": 1002712869,
+          "median_ms": 951.23
+        }
+      ]
+    },
+    {
+      "fixture": "plain",
+      "column": "d",
+      "sha256": "c6b0c6785f0f1e76f59b19d497e2875ca9434f0e38b36e0a12753cfb64291aa6",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 48627296,
+          "min_ns": 47655982,
+          "max_ns": 51115595,
+          "median_ms": 48.63
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 3097357,
+          "min_ns": 2598906,
+          "max_ns": 3834297,
+          "median_ms": 3.1
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 17122982,
+          "min_ns": 16904372,
+          "max_ns": 18728592,
+          "median_ms": 17.12
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 12486627,
+          "min_ns": 9373214,
+          "max_ns": 20220370,
+          "median_ms": 12.49
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 944129290,
+          "min_ns": 912204343,
+          "max_ns": 977006641,
+          "median_ms": 944.13
+        }
+      ]
+    },
+    {
+      "fixture": "plain",
+      "column": "j",
+      "sha256": "0abe1616f9dfe3c05d700f59760dc38ae5fd3e54cae27e7fea54de19dd755ac5",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 49246628,
+          "min_ns": 48269156,
+          "max_ns": 49653132,
+          "median_ms": 49.25
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 2643043,
+          "min_ns": 2483332,
+          "max_ns": 3698694,
+          "median_ms": 2.64
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 9826177,
+          "min_ns": 9221525,
+          "max_ns": 9869021,
+          "median_ms": 9.83
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 4085948,
+          "min_ns": 2941792,
+          "max_ns": 11936907,
+          "median_ms": 4.09
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 910585063,
+          "min_ns": 900923194,
+          "max_ns": 975261233,
+          "median_ms": 910.59
+        }
+      ]
+    },
+    {
+      "fixture": "plain",
+      "column": "s",
+      "sha256": "4b30cea6ffc752e7835545e9147f18ffeb70389e7f16ba8bea2dbaf789a68475",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 53921012,
+          "min_ns": 52910010,
+          "max_ns": 55559411,
+          "median_ms": 53.92
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 3357751,
+          "min_ns": 3289156,
+          "max_ns": 4671279,
+          "median_ms": 3.36
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 74004005,
+          "min_ns": 73477532,
+          "max_ns": 77485611,
+          "median_ms": 74.0
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 27622213,
+          "min_ns": 17637137,
+          "max_ns": 33227830,
+          "median_ms": 27.62
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 1428356563,
+          "min_ns": 1397207405,
+          "max_ns": 1460814353,
+          "median_ms": 1428.36
+        }
+      ]
+    },
+    {
+      "fixture": "plain",
+      "column": "all",
+      "sha256": "83867b6c8fc3e0bf0daf55d1f4f7dd6b18adee468a68c277c99340084896d1e1",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 44832368,
+          "min_ns": 44538223,
+          "max_ns": 47717464,
+          "median_ms": 44.83
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 24741482,
+          "min_ns": 23643288,
+          "max_ns": 32106731,
+          "median_ms": 24.74
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 103082874,
+          "min_ns": 100968798,
+          "max_ns": 107665640,
+          "median_ms": 103.08
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 40613801,
+          "min_ns": 32389617,
+          "max_ns": 45275084,
+          "median_ms": 40.61
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 1242942036,
+          "min_ns": 1235964414,
+          "max_ns": 1288375268,
+          "median_ms": 1242.94
+        }
+      ]
+    },
+    {
+      "fixture": "snappy",
+      "column": "i",
+      "sha256": "a67b9bbe4fcd3ce1381580e699ecda66b3063c4e43991ef94122c121819f0ac3",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 40858037,
+          "min_ns": 40441430,
+          "max_ns": 41907519,
+          "median_ms": 40.86
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 4063473,
+          "min_ns": 3935841,
+          "max_ns": 6302506,
+          "median_ms": 4.06
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 20582295,
+          "min_ns": 20061570,
+          "max_ns": 21743425,
+          "median_ms": 20.58
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 13471000,
+          "min_ns": 9265672,
+          "max_ns": 16417238,
+          "median_ms": 13.47
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 947338348,
+          "min_ns": 916294920,
+          "max_ns": 1041761815,
+          "median_ms": 947.34
+        }
+      ]
+    },
+    {
+      "fixture": "zstd",
+      "column": "i",
+      "sha256": "a67b9bbe4fcd3ce1381580e699ecda66b3063c4e43991ef94122c121819f0ac3",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 99308525,
+          "min_ns": 98752769,
+          "max_ns": 100617299,
+          "median_ms": 99.31
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 19786275,
+          "min_ns": 19475417,
+          "max_ns": 20284475,
+          "median_ms": 19.79
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 37750787,
+          "min_ns": 36708966,
+          "max_ns": 39071586,
+          "median_ms": 37.75
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 19689319,
+          "min_ns": 9661729,
+          "max_ns": 24964609,
+          "median_ms": 19.69
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 1012061861,
+          "min_ns": 1001522678,
+          "max_ns": 1075630921,
+          "median_ms": 1012.06
+        }
+      ]
+    },
+    {
+      "fixture": "dict",
+      "column": "i",
+      "sha256": "a67b9bbe4fcd3ce1381580e699ecda66b3063c4e43991ef94122c121819f0ac3",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 12265123,
+          "min_ns": 12027955,
+          "max_ns": 12631894,
+          "median_ms": 12.27
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 3593915,
+          "min_ns": 3372481,
+          "max_ns": 5498526,
+          "median_ms": 3.59
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 12507068,
+          "min_ns": 12383651,
+          "max_ns": 12948162,
+          "median_ms": 12.51
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 7824380,
+          "min_ns": 3565453,
+          "max_ns": 8671317,
+          "median_ms": 7.82
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 970339389,
+          "min_ns": 893994024,
+          "max_ns": 1001561757,
+          "median_ms": 970.34
+        }
+      ]
+    },
+    {
+      "fixture": "snappy",
+      "column": "all",
+      "sha256": "83867b6c8fc3e0bf0daf55d1f4f7dd6b18adee468a68c277c99340084896d1e1",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 194629574,
+          "min_ns": 193132940,
+          "max_ns": 196086169,
+          "median_ms": 194.63
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 55492059,
+          "min_ns": 51490209,
+          "max_ns": 64861027,
+          "median_ms": 55.49
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 230697294,
+          "min_ns": 230141487,
+          "max_ns": 232757759,
+          "median_ms": 230.7
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 59912421,
+          "min_ns": 54785024,
+          "max_ns": 66209781,
+          "median_ms": 59.91
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 1252713062,
+          "min_ns": 1234425686,
+          "max_ns": 1340743255,
+          "median_ms": 1252.71
+        }
+      ]
+    },
+    {
+      "fixture": "zstd",
+      "column": "all",
+      "sha256": "83867b6c8fc3e0bf0daf55d1f4f7dd6b18adee468a68c277c99340084896d1e1",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 425720952,
+          "min_ns": 422619950,
+          "max_ns": 437261292,
+          "median_ms": 425.72
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 103892694,
+          "min_ns": 103552562,
+          "max_ns": 116343285,
+          "median_ms": 103.89
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 209231548,
+          "min_ns": 207855454,
+          "max_ns": 213166878,
+          "median_ms": 209.23
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 61931343,
+          "min_ns": 54285432,
+          "max_ns": 62316553,
+          "median_ms": 61.93
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 1401975965,
+          "min_ns": 1370970824,
+          "max_ns": 1447941380,
+          "median_ms": 1401.98
+        }
+      ]
+    },
+    {
+      "fixture": "dict",
+      "column": "all",
+      "sha256": "83867b6c8fc3e0bf0daf55d1f4f7dd6b18adee468a68c277c99340084896d1e1",
+      "arms": [
+        {
+          "arm": "alien-1c",
+          "runs": 5,
+          "median_ns": 64805555,
+          "min_ns": 63113564,
+          "max_ns": 67679416,
+          "median_ms": 64.81
+        },
+        {
+          "arm": "alien-8c",
+          "runs": 5,
+          "median_ns": 21237603,
+          "min_ns": 15007765,
+          "max_ns": 27853341,
+          "median_ms": 21.24
+        },
+        {
+          "arm": "pyarrow-1c",
+          "runs": 5,
+          "median_ns": 104096680,
+          "min_ns": 103010154,
+          "max_ns": 105754181,
+          "median_ms": 104.1
+        },
+        {
+          "arm": "pyarrow-8c",
+          "runs": 5,
+          "median_ns": 37013364,
+          "min_ns": 33842256,
+          "max_ns": 37802775,
+          "median_ms": 37.01
+        },
+        {
+          "arm": "parquet-go-1c",
+          "runs": 5,
+          "median_ns": 1191226911,
+          "min_ns": 1123934850,
+          "max_ns": 1201353661,
+          "median_ms": 1191.23
+        }
+      ]
+    }
+  ]
+}

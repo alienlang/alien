@@ -1,0 +1,274 @@
+{
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_affinity": "80",
+  "reps": 7,
+  "schema": 1,
+  "timing_method": "wait4",
+  "uptime_end": "23:41:58 up 2 days, 12:35,  0 users,  load average: 25.40, 24.64, 23.47",
+  "uptime_start": "23:41:40 up 2 days, 12:34,  0 users,  load average: 24.93, 24.55, 23.42",
+  "workloads": [
+    {
+      "arms": [
+        {
+          "alloc_bytes": 132935504,
+          "arm": "alien",
+          "cpu_us": 73237,
+          "gc_count": 4,
+          "max_rss_kib": 47836,
+          "output_sha256": "fdd5b64eb7735ee374c5502977876a408db56732263fe57dd8f154ec529ec5d3",
+          "peak_live_bytes": 12942416,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 73874747
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "c-sqlite3",
+          "cpu_us": 86690,
+          "gc_count": -1,
+          "max_rss_kib": 5388,
+          "output_sha256": "fdd5b64eb7735ee374c5502977876a408db56732263fe57dd8f154ec529ec5d3",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 87405516
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "python-sqlite3",
+          "cpu_us": 101320,
+          "gc_count": -1,
+          "max_rss_kib": 14680,
+          "output_sha256": "fdd5b64eb7735ee374c5502977876a408db56732263fe57dd8f154ec529ec5d3",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 102119390
+        }
+      ],
+      "ref_sha256": "fdd5b64eb7735ee374c5502977876a408db56732263fe57dd8f154ec529ec5d3",
+      "skips": [],
+      "workload": "sql"
+    },
+    {
+      "arms": [
+        {
+          "alloc_bytes": 36655368,
+          "arm": "alien",
+          "cpu_us": 48405,
+          "gc_count": 2,
+          "max_rss_kib": 46508,
+          "output_sha256": "0063f1896b40251ddde1d75fe2bba932f38a1dddbde18b3e2ddbf23aec65fd62",
+          "peak_live_bytes": 11223936,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 48904277
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "node-jp",
+          "cpu_us": 94585,
+          "gc_count": -1,
+          "max_rss_kib": 73636,
+          "output_sha256": "0063f1896b40251ddde1d75fe2bba932f38a1dddbde18b3e2ddbf23aec65fd62",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 95922120
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "go-jp",
+          "cpu_us": 70504,
+          "gc_count": -1,
+          "max_rss_kib": 19960,
+          "output_sha256": "0063f1896b40251ddde1d75fe2bba932f38a1dddbde18b3e2ddbf23aec65fd62",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+          "wall_ns": 71827491
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "python-jp",
+          "cpu_us": 154012,
+          "gc_count": -1,
+          "max_rss_kib": 18664,
+          "output_sha256": "0063f1896b40251ddde1d75fe2bba932f38a1dddbde18b3e2ddbf23aec65fd62",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 155163565
+        }
+      ],
+      "ref_sha256": "0063f1896b40251ddde1d75fe2bba932f38a1dddbde18b3e2ddbf23aec65fd62",
+      "skips": [],
+      "workload": "jsonpath"
+    },
+    {
+      "arms": [
+        {
+          "alloc_bytes": 9201792,
+          "arm": "alien",
+          "cpu_us": 9071,
+          "gc_count": 1,
+          "max_rss_kib": 10652,
+          "output_sha256": "f99552a5023b034be0fe96fc4efee8060d123b4d397ee0a67fb71bbf65879bec",
+          "peak_live_bytes": 1467328,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 9245293
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "node-gql",
+          "cpu_us": 120565,
+          "gc_count": -1,
+          "max_rss_kib": 76340,
+          "output_sha256": "f99552a5023b034be0fe96fc4efee8060d123b4d397ee0a67fb71bbf65879bec",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "v24.19.0",
+          "wall_ns": 122164328
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "go-gql",
+          "cpu_us": 16385,
+          "gc_count": -1,
+          "max_rss_kib": 9312,
+          "output_sha256": "f99552a5023b034be0fe96fc4efee8060d123b4d397ee0a67fb71bbf65879bec",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+          "wall_ns": 17205498
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "python-gql",
+          "cpu_us": 232224,
+          "gc_count": -1,
+          "max_rss_kib": 13352,
+          "output_sha256": "f99552a5023b034be0fe96fc4efee8060d123b4d397ee0a67fb71bbf65879bec",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 233871734
+        }
+      ],
+      "ref_sha256": "f99552a5023b034be0fe96fc4efee8060d123b4d397ee0a67fb71bbf65879bec",
+      "skips": [],
+      "workload": "graphql"
+    },
+    {
+      "arms": [
+        {
+          "alloc_bytes": 3927864,
+          "arm": "alien",
+          "cpu_us": 4862,
+          "gc_count": 1,
+          "max_rss_kib": 5324,
+          "output_sha256": "415fd7358f5c45aea7c387855dd922912b30409cfe6d91fabadd775ddea0e9a8",
+          "peak_live_bytes": 1662024,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 5030601
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "c-myers",
+          "cpu_us": 3805,
+          "gc_count": -1,
+          "max_rss_kib": 4044,
+          "output_sha256": "415fd7358f5c45aea7c387855dd922912b30409cfe6d91fabadd775ddea0e9a8",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 3972887
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "gnu-diff",
+          "cpu_us": 2888,
+          "gc_count": -1,
+          "max_rss_kib": 2676,
+          "output_sha256": "415fd7358f5c45aea7c387855dd922912b30409cfe6d91fabadd775ddea0e9a8",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "diff (GNU diffutils) 3.7",
+          "wall_ns": 3141374
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "python-difflib",
+          "cpu_us": 489109,
+          "gc_count": -1,
+          "max_rss_kib": 14672,
+          "output_sha256": "c67a70fc15665e463985c98c8776bb56ee388b0082948448459c15adb1af498b",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 492724284
+        }
+      ],
+      "ref_sha256": "415fd7358f5c45aea7c387855dd922912b30409cfe6d91fabadd775ddea0e9a8",
+      "skips": [],
+      "workload": "diff-5pct"
+    },
+    {
+      "arms": [
+        {
+          "alloc_bytes": 4319656,
+          "arm": "alien",
+          "cpu_us": 24831,
+          "gc_count": 1,
+          "max_rss_kib": 6668,
+          "output_sha256": "cda11af253a81ec1079790dbaef720d6b7eb82598399932ea9abc48d9cedb104",
+          "peak_live_bytes": 1657504,
+          "runs": 7,
+          "version": "-O2",
+          "wall_ns": 25176479
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "c-myers",
+          "cpu_us": 11337,
+          "gc_count": -1,
+          "max_rss_kib": 4044,
+          "output_sha256": "cda11af253a81ec1079790dbaef720d6b7eb82598399932ea9abc48d9cedb104",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+          "wall_ns": 11512579
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "gnu-diff",
+          "cpu_us": 11126,
+          "gc_count": -1,
+          "max_rss_kib": 2672,
+          "output_sha256": "ca3056da9317285dca92d1bef69d45afca88a35c3f9d48c4dfa36aae8f703d8a",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "diff (GNU diffutils) 3.7",
+          "wall_ns": 11663506
+        },
+        {
+          "alloc_bytes": -1,
+          "arm": "python-difflib",
+          "cpu_us": 586571,
+          "gc_count": -1,
+          "max_rss_kib": 14680,
+          "output_sha256": "7257dde9018d0b305f5ce110758b0af9ad247d8c2617747c59c53bf4c43bbad5",
+          "peak_live_bytes": -1,
+          "runs": 7,
+          "version": "Python 3.9.25",
+          "wall_ns": 592233080
+        }
+      ],
+      "ref_sha256": "cda11af253a81ec1079790dbaef720d6b7eb82598399932ea9abc48d9cedb104",
+      "skips": [],
+      "workload": "diff-20pct"
+    }
+  ]
+}
