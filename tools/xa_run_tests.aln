@@ -2038,6 +2038,15 @@
     (xrt-cmd-job "alien-render --self-test" "" (list "build/alien-render" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien --reader-self-test" "" (list "build/alien" "--reader-self-test") env-s wd nil)
     (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test" "--jobs" "4") env-s wd nil)
+    (xrt-cmd-job "loop-bce-eq-ct-o2 (x64)" ""
+      (list "build/alien-ir-verify" "--compiler" "build/alien-compiler" "--file" "tests/regress/loop_bce_eq_ct_o2.aln"
+            "--ct-check" "ct-load-fold:0s" "--ct-check" "ct-load-fold-ne:0s" "--ct-check" "ct-load-fold-swap:0s")
+      env-s wd nil)
+    (xrt-cmd-job "loop-bce-eq-ct-o2 (a64)" ""
+      (list "build/alien-ir-verify" "--arch" "aarch64" "--compiler" "build/alien-compiler"
+            "--file" "tests/regress/loop_bce_eq_ct_o2.aln" "--ct-check" "ct-load-fold:0s"
+            "--ct-check" "ct-load-fold-ne:0s" "--ct-check" "ct-load-fold-swap:0s")
+      env-s wd nil)
     (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
     (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd))
