@@ -202,13 +202,21 @@
       ((fx< (car a) (car b)) (intersect-sorted (cdr a) b acc))
       (t (intersect-sorted a (cdr b) acc))))
 
+  ;; Tail-recursively prepend reversed integer prefix `pre` onto `tail`.
+  (def- rev-app-i64 ((pre (list i64)) (tail (list i64))) -> (list i64)
+    (if (null pre) tail (rev-app-i64 (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive insertion of `x` into sorted ascending list without duplicates.
+  (def- insert-sorted-loop ((x i64) (xs (list i64)) (pre (list i64))) -> (list i64)
+    (cond
+      ((null xs) (rev-app-i64 pre (list x)))
+      ((fx= x (car xs)) (rev-app-i64 pre xs))
+      ((fx< x (car xs)) (rev-app-i64 pre (cons x xs)))
+      (t (insert-sorted-loop x (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert `x` into sorted ascending list without duplicates.
   (def- insert-sorted ((x i64) (xs (list i64))) -> (list i64)
-    (cond
-      ((null xs) (list x))
-      ((fx= x (car xs)) xs)
-      ((fx< x (car xs)) (cons x xs))
-      (t (cons (car xs) (insert-sorted x (cdr xs))))))
+    (insert-sorted-loop x xs nil))
 
   ;; Intersect dominator sets across all reachable predecessors in `ps`.
   (def- dom-meet ((ps (list i64)) (doms (vec (? (list i64)))) (cur (? (list i64)))) -> (? (list i64))
