@@ -370,7 +370,7 @@ static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *head, uin
             err_msg = "ERR_STALE_HANDLE stale handle";
         } else if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
             err_msg = "ERR_SESSION_POISONED cuStreamSynchronize before download failed";
-        } else if (s->nbytes > (size_t)resp_cap - RT_SHM_BIN_HDR) {
+        } else if (resp_cap < RT_SHM_BIN_HDR || s->nbytes > (size_t)resp_cap - RT_SHM_BIN_HDR) {
             err_msg = "ERR_TOO_LARGE tensor exceeds SHM response buffer capacity";
         } else {
             resp[0] = RT_SHM_BIN_OK;
