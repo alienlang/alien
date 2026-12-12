@@ -15,10 +15,11 @@
 (module interp
   (export Spline1D spline1d-p spline1d-x spline1d-c spline1d-extrapolate interp-max-knots
           cubic-spline cubic-spline-bc hermite-spline pchip akima makima
-          spline-eval spline-eval-vec spline-deriv spline-deriv-vec spline-integrate
+          spline-eval spline-eval-vec spline-eval-vec-into spline-deriv spline-deriv-vec spline-integrate
           Grid2D grid2d-p interp2d-bilinear interp2d-bicubic interp2d-eval interp2d-eval-vec
-          QuadFn QuadResult quadresult-p quadresult-value quadresult-abserr quadresult-neval quadresult-nsub
-          quadresult-status quad quad-gk15 quad-status-name)
+          QuadFn QuadVecFn QuadResult quadresult-p quadresult-value quadresult-abserr quadresult-neval quadresult-nsub
+          quadresult-status quad quad-vec quad-gk15 quad-gk15-vec quad-status-name
+          gk15-nodes16 define-quad-avx)
 
   (import result :as res)
   (import interp_spline :as is)
@@ -28,6 +29,7 @@
   (type Spline1D is/Spline1D)
   (type Grid2D ig/Grid2D)
   (type QuadFn iq/QuadFn)
+  (type QuadVecFn iq/QuadVecFn)
   (type QuadResult iq/QuadResult)
 
   ;; Predicate returning t for a Spline1D record.
@@ -69,6 +71,9 @@
 
   ;; Evaluates a spline at every lane of xs.
   (def spline-eval-vec ((s is/Spline1D) (xs f64-vec)) -> f64-vec (is/spline-eval-vec s xs))
+
+  ;; Evaluates a spline at every lane of xs into reusable unique buffer out (length must match xs).
+  (def spline-eval-vec-into ((s is/Spline1D) (xs f64-vec) (out !f64-vec)) -> !f64-vec (is/spline-eval-vec-into s xs out))
 
   ;; Derivative of the given order at one point.
   (def spline-deriv ((s is/Spline1D) (v f64) (order int)) -> f64 (is/spline-deriv s v order))
@@ -118,8 +123,22 @@
   (def quad ((f iq/QuadFn) (a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> (res/Result iq/QuadResult str)
     (iq/quad f a b epsabs epsrel limit))
 
+  ;; Adaptive GK15 quadrature for a vectorized batch integrand f(xs, ys) -> ys (zero per-node boxing).
+  (def quad-vec ((f iq/QuadVecFn) (a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> (res/Result iq/QuadResult str)
+    (iq/quad-vec f a b epsabs epsrel limit))
+
   ;; One 15-point Gauss-Kronrod panel: (value . error estimate).
   (def quad-gk15 ((f iq/QuadFn) (a f64) (b f64)) -> (pair f64 f64) (iq/gk15 f a b))
 
+  ;; One vectorized 15-point Gauss-Kronrod panel: (value . error estimate).
+  (def quad-gk15-vec ((f iq/QuadVecFn) (a f64) (b f64)) -> (pair f64 f64) (iq/gk15-vec f a b))
+
   ;; Human-readable quadrature status.
-  (def quad-status-name ((status i64)) -> str (iq/quad-status-name status)))
+  (def quad-status-name ((status i64)) -> str (iq/quad-status-name status))
+
+  ;; 16-lane GK15 signed abscissa table for reusable-workspace specialized quadrature.
+  (def gk15-nodes16 () -> (f64-vec 16) (iq/gk15-nodes16))
+
+  ;; Compile-time specialized AVX2 adaptive GK15 generator over scalar context `ctx-var` and abscissa `x-var`.
+  (defmacro define-quad-avx (name into-name eval-lo eval-hi adapt-fn ctx-var x-var expr)
+    `(iq/define-quad-avx ,name ,into-name ,eval-lo ,eval-hi ,adapt-fn ,ctx-var ,x-var ,expr)))

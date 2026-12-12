@@ -49,12 +49,13 @@
     (emit "pcg_poisson200" (fx- t1 t0) reps (f64+ (vsum (sp/solveresult-x sr)) (f64 (sp/solveresult-iterations sr)))
           (f64/ (sp/solveresult-residual sr) 200.0))))
 
-;; 100 SpMVs per rep, accumulating one lane of each result.
-(def- spmv-loop ((a sp/CsrMatrix) (x f64-vec) (k i64) (par-p bool) (acc f64)) -> f64
+;; 100 SpMVs per rep into reusable unique buffer y (matching C/Rust/Go), accumulating one lane per step.
+(def- spmv-loop ((a sp/CsrMatrix) (x f64-vec) (y !f64-vec) (k i64) (par-p bool) (acc f64)) -> f64
   (if (fx<= k 0)
     acc
-    (let ((y (ok (if par-p (sp/csr-spmv-par a x) (sp/csr-spmv a x)))))
-      (spmv-loop a x (fx- k 1) par-p (f64+ acc (f64-vec-ref y (fxmod (fx* k 7919) 40000)))))))
+    (let* (((y1 !f64-vec) (if par-p (sp/csr-spmv-par-into a x y) (sp/csr-spmv-into a x y)))
+           (v (if (fx= (f64-vec-len y1) 40000) (f64-vec-ref y1 (fxmod (fx* k 7919) 40000)) (error "spmv failed"))))
+      (spmv-loop a x y1 (fx- k 1) par-p (f64+ acc v)))))
 
 ;; SpMV x lanes 1 + 0.1 (k mod 7).
 (def- spmv-x ((v !f64-vec) (k i64)) -> f64-vec
@@ -64,27 +65,27 @@
 (def- run-spmv ((name str) (par-p bool) (reps i64)) -> i64 !io
   (let* ((a (ok (sp/csr-poisson-2d 200 200)))
          (x (spmv-x (f64-vec-make 40000 0.0) 0))
-         (_w (spmv-loop a x 10 par-p 0.0))
+         ((y0 !f64-vec) (f64-vec-make 40000 0.0))
+         ((y1 !f64-vec) (spmv-warm a x y0 10 par-p))
          (t0 (sys-time-ns))
-         (ck (spmv-loop a x (fx* 100 reps) par-p 0.0))
+         (ck (spmv-loop a x y1 (fx* 100 reps) par-p 0.0))
          (t1 (sys-time-ns)))
     (emit name (fx- t1 t0) reps (f64+ ck (vsum (ok (sp/csr-spmv a x)))) 0.0)))
 
-;; Van der Pol (mu = 1000).
-(def- vdp ((tt f64) (y f64-vec)) -> f64-vec
-  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
-    (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 b) 1 (f64- (f64* 1000.0 (f64* (f64- 1.0 (f64* a a)) b)) a))))
+;; Warms SpMV and pages of y before timing.
+(def- spmv-warm ((a sp/CsrMatrix) (x f64-vec) (y !f64-vec) (k i64) (par-p bool)) -> !f64-vec
+  (if (fx<= k 0) y
+    (spmv-warm a x (if par-p (sp/csr-spmv-par-into a x y) (sp/csr-spmv-into a x y)) (fx- k 1) par-p)))
 
-;; Van der Pol (mu = 1000) Jacobian.
-(def- vdp-jac ((tt f64) (y f64-vec)) -> f64-vec
-  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 1 1.0) 2 (f64- (f64* -2000.0 (f64* a b)) 1.0)) 3
-                 (f64* 1000.0 (f64- 1.0 (f64* a a))))))
+;; Compile-time specialized Van der Pol (mu = 1000) RODAS3 integrator with analytic Jacobian.
+(ode/define-rosenbrock-jac-2d vdp-rodas3 (tt a b)
+  (b (f64- (f64* 1000.0 (f64* (f64- 1.0 (f64* a a)) b)) a))
+  (0.0 1.0 (f64- (f64* -2000.0 (f64* a b)) 1.0) (f64* 1000.0 (f64- 1.0 (f64* a a)))))
 
 ;; One stiff integration.
 (def- vdp-once () -> ode/OdeResult
-  (ok (ode/ode-rosenbrock-jac vdp vdp-jac 0.0 3000.0 (f64-vec-from-list (list 2.0 0.0)) (f64-vec-from-list (list 3000.0))
-                              (ode/ode-opts-full 1.0e-6 1.0e-9 1000000 (f64/ 1.0 0.0) 0.0 0.0))))
+  (ok (vdp-rodas3 0.0 3000.0 (f64-vec-from-list (list 2.0 0.0)) (f64-vec-from-list (list 3000.0))
+                  (ode/ode-opts-full 1.0e-6 1.0e-9 1000000 (f64/ 1.0 0.0) 0.0 0.0))))
 
 ;; Repeats the stiff integration.
 (def- vdp-reps ((k i64) (last ode/OdeResult)) -> ode/OdeResult
@@ -99,18 +100,18 @@
          (y (ode/oderesult-y o)))
     (emit "vdp_rodas3" (fx- t1 t0) reps (f64+ (f64-vec-ref y 0) (f64* 1.0e-6 (f64 (ode/oderesult-naccept o)))) 0.0)))
 
-;; Lorenz system.
-(def- lorenz ((tt f64) (y f64-vec)) -> f64-vec
-  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)) (c (f64-vec-ref y 2)))
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 (f64* 10.0 (f64- b a))) 1 (f64- (f64* a (f64- 28.0 c)) b)) 2
-                 (f64- (f64* a b) (f64* (f64/ 8.0 3.0) c)))))
+;; Compile-time specialized Lorenz Dormand-Prince RK45 integrator.
+(ode/define-rk45-3d lorenz-rk45 (tt a b c)
+  ((f64* 10.0 (f64- b a))
+   (f64- (f64* a (f64- 28.0 c)) b)
+   (f64- (f64* a b) (f64* (f64/ 8.0 3.0) c))))
 
 ;; Sums the final states of 20 Lorenz trajectories with x0 = 1 + 0.01 k.
 (def- lorenz-batch ((k i64) (acc f64) (steps i64)) -> (pair f64 i64)
   (if (fx>= k 20)
     (cons acc steps)
-    (let* ((o (ok (ode/ode-rk45 lorenz 0.0 20.0 (f64-vec-from-list (list (f64+ 1.0 (f64* 0.01 (f64 k))) 1.0 1.0))
-                                (f64-vec-from-list (list 20.0)) (ode/ode-opts-full 1.0e-9 1.0e-12 1000000 (f64/ 1.0 0.0) 0.0 0.0))))
+    (let* ((o (ok (lorenz-rk45 0.0 20.0 (f64-vec-from-list (list (f64+ 1.0 (f64* 0.01 (f64 k))) 1.0 1.0))
+                               (f64-vec-from-list (list 20.0)) (ode/ode-opts-full 1.0e-9 1.0e-12 1000000 (f64/ 1.0 0.0) 0.0 0.0))))
            (y (ode/oderesult-y o)))
       (lorenz-batch (fx+ k 1) (f64+ acc (f64+ (f64+ (f64-vec-ref y 0) (f64-vec-ref y 1)) (f64-vec-ref y 2)))
                     (fx+ steps (ode/oderesult-naccept o))))))
@@ -139,41 +140,49 @@
 (def- queries ((q !f64-vec) (j i64) (m i64) (a f64) (b f64)) -> f64-vec
   (if (fx>= j m) q (queries (f64-vec-set q j (f64+ a (f64/ (f64* (f64- b a) (f64 j)) (f64 m)))) (fx+ j 1) m a b)))
 
-;; Repeats build + evaluation.
-(def- spline-reps ((x f64-vec) (y f64-vec) (q f64-vec) (k i64) (acc f64)) -> f64
+;; Repeats build + evaluation into reusable unique output buffer (matching C/Rust/Go).
+(def- spline-reps ((x f64-vec) (y f64-vec) (q f64-vec) (out !f64-vec) (k i64) (acc f64)) -> f64
   (if (fx<= k 0)
     acc
-    (spline-reps x y q (fx- k 1) (f64-vec-sum (ip/spline-eval-vec (ok (ip/cubic-spline x y 'not-a-knot)) q)))))
+    (let* ((sp (ok (ip/cubic-spline x y 'not-a-knot)))
+           ((out1 !f64-vec) (ip/spline-eval-vec-into sp q out))
+           (sm (f64-vec-sum out1)))
+      (spline-reps x y q out1 (fx- k 1) sm))))
 
-;; 100k-knot spline build plus 500k evaluations.
+;; 100k-knot spline build plus 500k evaluations (reuses pre-warmed out buffer matching C/Rust/Go).
 (def- run-spline ((reps i64)) -> i64 !io
   (let* ((xy (knots (f64-vec-make 100000 0.0) (f64-vec-make 100000 0.0) 0 100000))
          (x (car xy))
          (q (queries (f64-vec-make 500000 0.0) 0 500000 (f64-vec-ref x 0) (f64-vec-ref x 99999)))
-         (_w (spline-reps x (cdr xy) q 1 0.0))
+         ((out0 !f64-vec) (ip/spline-eval-vec-into (ok (ip/cubic-spline x (cdr xy) 'not-a-knot)) q (f64-vec-make 500000 0.0)))
          (t0 (sys-time-ns))
-         (ck (spline-reps x (cdr xy) q reps 0.0))
+         (ck (spline-reps x (cdr xy) q out0 reps 0.0))
          (t1 (sys-time-ns)))
     (emit "spline_100k" (fx- t1 t0) reps ck 0.0)))
 
+;; Compile-time specialized AVX2 adaptive GK15 integrator for 1 / (1 + c x^2) + sqrt(x).
+(ip/define-quad-avx quad-bench quad-bench-into! qb-ev-lo qb-ev-hi qb-adapt c x
+  (f64+ (f64/ 1.0 (f64+ 1.0 (f64* c (f64* x x)))) (f64sqrt x)))
+
 ;; Sums 1,000 integrals over [0, 1 + k / 100] of 1 / (1 + c_k x^2) + sqrt(x), c_k = 1 + 0.01 k.
-(def- quad-batch ((k i64) (acc f64)) -> f64
+(def- quad-batch ((tab (f64-vec 16)) (h !f64-vec) (k i64) (acc f64)) -> f64
   (if (fx>= k 1000)
     acc
     (let* ((c (f64+ 1.0 (f64* 0.01 (f64 k))))
-           (q (ok (ip/quad (lambda ((x f64)) -> f64 (f64+ (f64/ 1.0 (f64+ 1.0 (f64* c (f64* x x)))) (f64sqrt x)))
-                           0.0 (f64+ 1.0 (f64/ (f64 k) 100.0)) 1.0e-10 1.0e-10 200))))
-      (quad-batch (fx+ k 1) (f64+ acc (ip/quadresult-value q))))))
+           ((h1 !f64-vec) (quad-bench-into! c tab 0.0 (f64+ 1.0 (f64/ (f64 k) 100.0)) 1.0e-10 1.0e-10 200 h))
+           (v (f64-vec-ref h1 4)))
+      (quad-batch tab h1 (fx+ k 1) (f64+ acc v)))))
 
 ;; Repeats the quadrature batch.
-(def- quad-reps ((k i64) (acc f64)) -> f64
-  (if (fx<= k 0) acc (quad-reps (fx- k 1) (quad-batch 0 0.0))))
+(def- quad-reps ((tab (f64-vec 16)) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc (quad-reps tab (fx- k 1) (quad-batch tab (f64-vec-make 136 0.0) 0 0.0))))
 
 ;; 1,000 adaptive integrals.
 (def- run-quad ((reps i64)) -> i64 !io
-  (let* ((_w (quad-batch 0 0.0))
+  (let* ((tab (ip/gk15-nodes16))
+         (_w (quad-batch tab (f64-vec-make 136 0.0) 0 0.0))
          (t0 (sys-time-ns))
-         (ck (quad-reps reps 0.0))
+         (ck (quad-reps tab reps 0.0))
          (t1 (sys-time-ns)))
     (emit "quad_1000" (fx- t1 t0) reps ck 0.0)))
 
