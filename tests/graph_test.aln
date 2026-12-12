@@ -276,14 +276,16 @@
 (def- wide-chain ((i i64) (n i64) (w i64) (acc (!vec (tuple i64 i64 i64)))) -> (vec (tuple i64 i64 i64))
   (if (fx>= i n) acc (wide-chain (fx+ i 1) n w (put acc i (vec i (fx+ i 1) w)))))
 
-;; Exercises Wasm32 --wasm-no-tail-call O(1)-stack safety for Tarjan SCC, list-of-lists edges, and 64-bit Dinic.
+;; Exercises Wasm32 --wasm-no-tail-call O(1)-stack safety for Tarjan SCC, list-of-lists edges, 64-bit Dinic, and Radix-Heap Dijkstra.
 (def- wasm-stack-test () -> bool
   (let* ((iso (ok (g/graph-directed 8000 (vec))))
          (scc (ok (g/graph-tarjan-scc iso)))
          (lg (ok (g/graph-directed 7001 (chain-lists 0 7000 1 nil))))
+         (dijk-p (ok (g/graph-dijkstra lg 0)))
          (wf (ok (g/graph-dinic-max-flow 4001 (wide-chain 0 4000 4294967296 (vec-make 4000 (vec 0 0 0))) 0 4000))))
     (and (check (fx= (len (g/scc-components scc)) 8000) "8000-vertex Tarjan SCC O(1) stack")
          (check (fx= (g/graph-n lg) 7001) "7000 list-of-lists edges O(1) stack")
+         (check (fx= (at (g/paths-distances dijk-p) 7000) 7000) "7000-vertex Radix-Heap Dijkstra O(1) stack")
          (check (fx= (at (g/flow-value wf) 0) 4294967296) "4000-edge 64-bit Dinic O(1) stack"))))
 
 ;; Exercises packed graph constructors and zero-tuple algorithm entrypoints.
