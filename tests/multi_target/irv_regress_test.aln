@@ -840,7 +840,16 @@
                "    (let ((new-end (fx* (fx+ (fx/ (fx+ end 4096) chunk) 1) chunk)))\n"
                "      (if (fx< (fd-fallocate-keep-size fd end (fx- new-end end)) 0) -1 new-end))))\n"
                "(def main () -> i64 (!fs)\n"
-               "  (fx+ (prealloc-divz 0 0 -1 65536) (prealloc-divz 0 0 -1 16384)))\n"))))
+               "  (fx+ (prealloc-divz 0 0 -1 65536) (prealloc-divz 0 0 -1 16384)))\n"))
+    (cons "x64 fpx block split re-coalesces alloc-batch across l.fma / l.f16 (r12 headroom)"
+          (cat "(def- fma-box-batch ((a f64) (b f64) (c f64) (h i64)) -> (list any)\n"
+               "  (let* ((x0 (f64-fma a b c)) (b0 (cons x0 nil))\n"
+               "         (x1 (f64-fma x0 b a)) (b1 (cons x1 b0))\n"
+               "         (x2 (f32-fma x1 a c)) (b2 (cons x2 b1))\n"
+               "         (x3 (f16-bits->f32 h)) (b3 (cons x3 b2))\n"
+               "         (x4 (f64-fma x2 x3 c)))\n"
+               "    (cons x4 b3)))\n"
+               "(def main () (fma-box-batch 1.5 2.25 0.5 15360))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
