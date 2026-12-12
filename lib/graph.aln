@@ -1096,16 +1096,18 @@
         (t (mst-packed-scan (i32-vec-make (fx+ (fxshl m 1) 2050) 0) u v w (int n) 0 m 0
              (weight-limit) (fx- 0 (weight-limit)))))))
 
-  ;; Rejects directed input rather than silently projecting it to an undirected graph.
+  ;; Rejects directed or unweighted input rather than silently projecting or trapping on empty weights.
   (def graph-kruskal-mst ((g Graph)) -> (res/Result Mst str)
     (if (not (graph-undirected-p g)) (res/Err "graph: Kruskal requires an undirected graph")
       (let* ((to (graph-to g)) (ws (graph-weights g)) (arcs (len to)) (n (graph-n g)))
-        (if (fx= n 0) (res/Ok (make-mst 0 nil 0))
-          (let* ((off (graph-offsets g))
-                 (m (mst-index (i32-vec-make (fx+ (fxshl arcs 1) (if (fx>= arcs 8192) 2050 2)) 0)
-                      n off to ws arcs 0 0 (i64-vec-ref off 1) 0 (weight-limit) (fx- 0 (weight-limit))))
-                 (base (i32-vec-ref m (fxshl arcs 1))) (count (i32-vec-ref m (fx+ (fxshl arcs 1) 1))))
-            (res/Ok (mst-select to ws arcs n m (i32-vec-make (fx+ n 3) -1) base (fx+ base count) n 0 nil)))))))
+        (cond
+          ((fx< (len ws) arcs) (res/Err "graph: Kruskal requires an edge-weighted graph"))
+          ((fx= n 0) (res/Ok (make-mst 0 nil 0)))
+          (t (let* ((off (graph-offsets g))
+                    (m (mst-index (i32-vec-make (fx+ (fxshl arcs 1) (if (fx>= arcs 8192) 2050 2)) 0)
+                         n off to ws arcs 0 0 (i64-vec-ref off 1) 0 (weight-limit) (fx- 0 (weight-limit))))
+                    (base (i32-vec-ref m (fxshl arcs 1))) (count (i32-vec-ref m (fx+ (fxshl arcs 1) 1))))
+               (res/Ok (mst-select to ws arcs n m (i32-vec-make (fx+ n 3) -1) base (fx+ base count) n 0 nil))))))))
 
   ;; Offsets for Hopcroft-Karp's left/right mates, layers, cursors, queue and DFS arcs.
   (struct Hk (graph Graph) (right i64) (layer i64) (cursor i64) (queue i64) (path i64) (meta i64))
