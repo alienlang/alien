@@ -2712,7 +2712,7 @@
     (let* ((e (get cands (car cks)))
            (lo (nth 3 e))
            (hi (nth 4 e)))
-      (if (and (> hi lo) (<= (- hi lo) 4096))
+      (if (and (> hi lo) (<= (- hi lo) 4096) (>= lo -2147483648) (<= hi 2147483647))
         (xa-be-wasm-vlh-commit (cdr cks) cands iv-sym lim-op step incl-p
           (xa-be-wasm-vlh-add-keys (nth 5 e) skip)
           (cons (list (nth 0 e) iv-sym lim-op (nth 1 e) (nth 2 e) step lo hi incl-p) specs))
