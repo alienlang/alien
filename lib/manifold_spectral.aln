@@ -489,9 +489,9 @@
             (match (km/kmeans-fit (unit-rows y k 0 (f64-vec-make (fx* n k) 0.0)) n k k steps seed nil)
               ((r/Err e) (r/Err e)) ((r/Ok fit) (r/Ok (km/kmeans-labels fit))))))))))
 
-  ;; Enqueues previously unseen adjacent vertices, marking at enqueue time.
+  ;; Strictly self-tail-recursive BFS over undirected support (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- enqueue ((a f64-vec) (n i64) (v i64) (j i64) (todo (list i64)) (seen !i32-vec) (count i64)) -> i64
-    (cond ((fx= j n) (visit a n todo seen count))
+    (cond ((fx= j n) (if (null todo) count (enqueue a n (car todo) 0 (cdr todo) seen count)))
           ((and (fx= (i32-vec-ref seen j) 0) (f64> (f64-vec-ref a (fx+ (fx* v n) j)) 0.0))
            (enqueue a n v (fx+ j 1) (cons j todo) (i32-vec-set seen j 1) (fx+ count 1)))
           (t (enqueue a n v (fx+ j 1) todo seen count))))
