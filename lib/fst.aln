@@ -44,30 +44,39 @@
         (let ((parent (i32-vec-ref shape base)))
           (finish (i32-vec-set shape base end) parent end max)))))
 
-  ;; Extends the open path with new prefixes. Preflight caps node count below 2^23, so depth/byte fits i32.
-  (def- (extend-key a) ((xs (vec (pair str a))) (i i64) (key str) (depth i64) (u i64) (next i64) (max i64)
-                         (shape !i32-vec)) -> Preorder
-    (if (fx= depth (len key))
-      (build-next xs (fx+ i 1) key u next (if (fx> depth max) depth max)
-        (i32-vec-set shape (fx+ (fx* u 3) 2) (fx- -1 i)))
+  ;; Walks parent pointers on borrowed shape to return the LCA node at depth shared.
+  (def- close-u ((shape &i32-vec) (depth i64) (shared i64) (u i64)) -> i64
+    (if (fx= depth shared) u
+      (close-u shape (fx- depth 1) shared (i32-vec-ref shape (fx* u 3)))))
+
+  ;; Closes only prefixes the new key does not share; all closed subtrees end at node ID next.
+  (def- close-shape ((shape !i32-vec) (depth i64) (shared i64) (u i64) (next i64)) -> !i32-vec
+    (if (fx= depth shared) shape
+      (let* ((base (fx* u 3)) (parent (i32-vec-ref shape base)))
+        (close-shape (i32-vec-set shape base next) (fx- depth 1) shared parent next))))
+
+  ;; Extends the open path with new prefixes and marks the terminal key index (preflight caps nodes below 2^23).
+  (def- extend-shape ((shape !i32-vec) (i i64) (key str) (depth i64) (m i64) (u i64) (next i64)) -> !i32-vec
+    (if (fx= depth m)
+      (i32-vec-set shape (fx+ (fx* u 3) 2) (fx- -1 i))
       (let* ((d (fx+ depth 1)) (base (fx* next 3))
              ((a !i32-vec) (i32-vec-set shape base u))
              ((b !i32-vec) (i32-vec-set a (fx+ base 1) (fxor (fxshl d 8) (byte key depth)))))
-        (extend-key xs i key d next (fx+ next 1) max (i32-vec-set b (fx+ base 2) i)))))
+        (extend-shape (i32-vec-set b (fx+ base 2) i) i key d m next (fx+ next 1)))))
 
-  ;; Closes only prefixes the new key does not share. All closed subtrees end at node ID next.
-  (def- (close-key a) ((xs (vec (pair str a))) (i i64) (key str) (depth i64) (shared i64) (u i64) (next i64)
-                        (max i64) (shape !i32-vec)) -> Preorder
-    (if (fx= depth shared) (extend-key xs i key depth u next max shape)
-      (let* ((base (fx* u 3)) (parent (i32-vec-ref shape base)))
-        (close-key xs i key (fx- depth 1) shared parent next max (i32-vec-set shape base next)))))
-
-  ;; Sorted input visits each prefix once and needs no queue or temporary topology.
+  ;; Sorted input visits each prefix once via strict self-tail-recursion (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- (build-next a) ((xs (vec (pair str a))) (i i64) (prev str) (u i64) (next i64) (max i64) (shape !i32-vec)) -> Preorder
     (if (fx= i (len xs)) (finish shape u next max)
       (let* ((key (car (at xs i))) (n (len prev)) (m (len key))
-             (shared (lim/common-prefix prev 0 key 0 (if (fx< n m) n m) 0)))
-        (close-key xs i key n shared u next max shape))))
+             (shared (lim/common-prefix prev 0 key 0 (if (fx< n m) n m) 0))
+             (u1 (close-u shape n shared u))
+             ((s1 !i32-vec) (close-shape shape n shared u next))
+             (add (fx- m shared))
+             (next2 (fx+ next add))
+             (u2 (if (fx= add 0) u1 (fx- next2 1)))
+             (max2 (if (fx> m max) m max))
+             ((s2 !i32-vec) (extend-shape s1 i key shared m u1 next)))
+        (build-next xs (fx+ i 1) key u2 next2 max2 s2))))
 
   ;; Validates all keys under the five-lane admission budget before allocating shape (3n) and directory (<2n).
   (def (fst-build-with-limits a) ((xs (vec (pair str a))) (limits lim/AutomataLimits)) -> (res/Result (Fst a) str)

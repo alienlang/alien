@@ -64,45 +64,27 @@
                       (get-or v (sub s i j) -1))))
             (if (fx>= id 0) (values id j) (longest v ascii lmask s i (utf/prev-start s j))))))))
 
-  ;; Copies the first n slots of src into dst (param 0 enables __pwf).
-  (def- copy-i32 ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx= i n) dst (copy-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
+  ;; Copies n slots from src[src-off .. src-off + n) into dst[0 .. n) (param 0 enables __pwf).
+  (def- copy-i32-off ((dst !i32-vec) (src i32-vec) (src-off i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx= i n) dst (copy-i32-off (i32-vec-set dst i (i32-vec-ref src (fx+ src-off i))) src src-off (fx+ i 1) n)))
 
   ;; Writes id at index n of a growable linear token buffer, doubling capacity when full.
   (def- push-id ((out !i32-vec) (n i64) (id i64)) -> !i32-vec
     (let ((cap (len out)))
       (if (fx< n cap)
         (i32-vec-set out n id)
-        (i32-vec-set (copy-i32 (i32-vec-make (if (fx< cap 16) 16 (fxshl cap 1)) 0) out 0 n) n id))))
+        (i32-vec-set (copy-i32-off (i32-vec-make (if (fx< cap 16) 16 (fxshl cap 1)) 0) out 0 0 n) n id))))
 
-  ;; Trims a growable linear token buffer to its exact logical length.
-  (def- finish-ids ((out !i32-vec) (n i64)) -> i32-vec
-    (if (fx= n (len out)) out (copy-i32 (i32-vec-make n 0) out 0 n)))
+  ;; Extracts logical tokens out[1 .. on) into an exact-sized i32-vec (slot 0 holds the cursor).
+  (def- finish-ids ((out !i32-vec) (on i64)) -> i32-vec
+    (let ((cnt (fx- on 1)))
+      (copy-i32-off (i32-vec-make cnt 0) out 1 0 cnt)))
 
-  ;; Appends token IDs for one normalized word s[start..end) directly onto the linear token buffer via CPS.
-  (def- encode-word-into ((out !i32-vec) (on i64) (w WordPiece) (s str) (start i64) (end i64) (i i64) (n i64)
-                          (next-start i64) (punct-end i64)) -> i32-vec
-    (let ((wlen (fx- end start)) (mx (wordpiece-maximum w)))
-      (cond
-        ((fx= wlen 0) (after-word out on w s i n next-start punct-end))
-        ((or (fx> wlen (fx* 4 mx)) (and (fx> wlen mx) (fx> (utf/count-cps s start end 0) mx)))
-         (after-word (push-id out on (wordpiece-unknown w)) (fx+ on 1) w s i n next-start punct-end))
-        ((and (fx= wlen 1) (fx< (byte s start) 128))
-         (let ((id (i32-vec-ref (wordpiece-first-ascii w) (byte s start))))
-           (after-word (push-id out on (if (fx>= id 0) id (wordpiece-unknown w))) (fx+ on 1) w s i n next-start punct-end)))
-        ((and (fx<= wlen (wordpiece-first-bytes w))
-              (not (fx= (fxand (wordpiece-first-mask w) (len-bit wlen)) 0)))
-         (let ((id (get-or (wordpiece-vocab w) (sub s start end) -1)))
-           (if (fx>= id 0)
-             (after-word (push-id out on id) (fx+ on 1) w s i n next-start punct-end)
-             (greedy-cont out on on w s start start end t i n next-start punct-end))))
-        (t (greedy-cont out on on w s start start end nil i n next-start punct-end)))))
-
-  ;; Linear CPS greedy subword match that keeps out uniquely owned across words without list boxing.
-  (def- greedy-cont ((out !i32-vec) (on i64) (mark i64) (w WordPiece) (s str) (start i64) (pos i64) (end i64)
-                     (skip-whole bool) (i i64) (n i64) (next-start i64) (punct-end i64)) -> i32-vec
+  ;; Direct self-tail-recursive greedy subword matcher storing the updated cursor in out[0].
+  (def- greedy-buf ((out !i32-vec) (on i64) (mark i64) (w WordPiece) (s str) (start i64) (pos i64) (end i64)
+                    (skip-whole bool)) -> !i32-vec
     (if (fx= pos end)
-      (after-word out on w s i n next-start punct-end)
+      (i32-vec-set out 0 on)
       (let* ((first (fx= pos start))
              (cap (if first (wordpiece-first-bytes w) (wordpiece-tail-bytes w)))
              (v (if first (wordpiece-vocab w) (wordpiece-tail-vocab w)))
@@ -112,16 +94,30 @@
              (j0 (if (and first skip-whole (fx= ce end)) (utf/prev-start s ce) ce)))
         (bind ((id i64) (j i64)) (longest v asc lmask s pos j0)
           (if (fx< id 0)
-            (after-word (push-id out mark (wordpiece-unknown w)) (fx+ mark 1) w s i n next-start punct-end)
-            (greedy-cont (push-id out on id) (fx+ on 1) mark w s start j end nil i n next-start punct-end))))))
+            (let (((o1 !i32-vec) (push-id out mark (wordpiece-unknown w))))
+              (i32-vec-set o1 0 (fx+ mark 1)))
+            (greedy-buf (push-id out on id) (fx+ on 1) mark w s start j end nil))))))
 
-  ;; Dispatches after finishing a word: encodes trailing punctuation unit, finishes, or resumes word scan.
-  (def- after-word ((out !i32-vec) (on i64) (w WordPiece) (s str) (i i64) (n i64)
-                    (next-start i64) (punct-end i64)) -> i32-vec
-    (cond
-      ((fx> punct-end i) (encode-word-into out on w s i punct-end punct-end n punct-end -1))
-      ((fx>= i n) (finish-ids out on))
-      (t (words out on w s i n next-start))))
+  ;; Appends token IDs for one normalized word s[start..end) onto out[on..] and stores the new cursor in out[0].
+  (def- encode-word-buf ((out !i32-vec) (on i64) (w WordPiece) (s str) (start i64) (end i64)) -> !i32-vec
+    (let ((wlen (fx- end start)) (mx (wordpiece-maximum w)))
+      (cond
+        ((fx= wlen 0) (i32-vec-set out 0 on))
+        ((or (fx> wlen (fx* 4 mx)) (and (fx> wlen mx) (fx> (utf/count-cps s start end 0) mx)))
+         (let (((o1 !i32-vec) (push-id out on (wordpiece-unknown w))))
+           (i32-vec-set o1 0 (fx+ on 1))))
+        ((and (fx= wlen 1) (fx< (byte s start) 128))
+         (let* ((id (i32-vec-ref (wordpiece-first-ascii w) (byte s start)))
+                ((o1 !i32-vec) (push-id out on (if (fx>= id 0) id (wordpiece-unknown w)))))
+           (i32-vec-set o1 0 (fx+ on 1))))
+        ((and (fx<= wlen (wordpiece-first-bytes w))
+              (not (fx= (fxand (wordpiece-first-mask w) (len-bit wlen)) 0)))
+         (let ((id (get-or (wordpiece-vocab w) (sub s start end) -1)))
+           (if (fx>= id 0)
+             (let (((o1 !i32-vec) (push-id out on id)))
+               (i32-vec-set o1 0 (fx+ on 1)))
+             (greedy-buf out on on w s start start end t))))
+        (t (greedy-buf out on on w s start start end nil)))))
 
   ;; Direct WordPiece API for callers with normalized and segmented words.
   (def wordpiece-encode-word ((w WordPiece) (s str)) -> (res/Result i32-vec str)
@@ -129,7 +125,9 @@
       (cond
         ((fx< (utf/valid-to s 0 n) n) (res/Err "wordpiece: invalid UTF-8"))
         ((fx= n 0) (res/Ok (i32-vec-make 0 0)))
-        (t (res/Ok (encode-word-into (i32-vec-make 16 0) 0 w s 0 n n n n -1))))))
+        (t (let* (((o1 !i32-vec) (encode-word-buf (i32-vec-make 17 0) 1 w s 0 n))
+                  (on1 (i32-vec-ref o1 0)))
+             (res/Ok (finish-ids o1 on1)))))))
 
   ;; BERT excludes supplementary compatibility ranges not listed in its original CJK predicate.
   (def- cjk? ((cp i64)) -> bool
@@ -190,21 +188,30 @@
         (and (fx>= cp 91) (fx<= cp 96)) (and (fx>= cp 123) (fx<= cp 126))
         (and (fx>= gc 16) (fx<= gc 22))))
 
-  ;; Joins each basic word or punctuation unit directly into the linear token buffer without crossing whitespace.
+  ;; Joins each basic word or punctuation unit directly into the linear token buffer via strict self-tail-recursion
+  ;; (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- words ((out !i32-vec) (on i64) (w WordPiece) (s str) (i i64) (n i64) (start i64)) -> i32-vec
     (if (fx= i n)
-      (if (fx< start i) (encode-word-into out on w s start i n n n -1) (finish-ids out on))
+      (if (fx< start i)
+        (let* (((o1 !i32-vec) (encode-word-buf out on w s start i))
+               (on1 (i32-vec-ref o1 0)))
+          (finish-ids o1 on1))
+        (finish-ids out on))
       (let ((b (byte s i)))
         (cond
           ((ascii-alnum? b) (words out on w s (fx+ i 1) n start))
           ((fx= b 32)
            (if (fx< start i)
-             (encode-word-into out on w s start i (fx+ i 1) n (fx+ i 1) -1)
+             (let* (((o1 !i32-vec) (encode-word-buf out on w s start i))
+                    (on1 (i32-vec-ref o1 0)))
+               (words o1 on1 w s (fx+ i 1) n (fx+ i 1)))
              (words out on w s (fx+ i 1) n (fx+ i 1))))
           ((fx< b 128)
-           (if (fx< start i)
-             (encode-word-into out on w s start i i n (fx+ i 1) (fx+ i 1))
-             (encode-word-into out on w s i (fx+ i 1) (fx+ i 1) n (fx+ i 1) -1)))
+           (let* (((o1 !i32-vec) (if (fx< start i) (encode-word-buf out on w s start i) (i32-vec-set out 0 on)))
+                  (on1 (i32-vec-ref o1 0))
+                  ((o2 !i32-vec) (encode-word-buf o1 on1 w s i (fx+ i 1)))
+                  (on2 (i32-vec-ref o2 0)))
+             (words o2 on2 w s (fx+ i 1) n (fx+ i 1))))
           (t
            (let* ((d (utf/dec s i n))
                   (cp (fxshr d 3))
@@ -214,11 +221,11 @@
                   (punct (punctuation? cp gc)))
              (cond
                ((or space punct)
-                (cond
-                  ((fx< start i)
-                   (encode-word-into out on w s start i (if punct i j) n j (if punct j -1)))
-                  (punct (encode-word-into out on w s i j j n j -1))
-                  (t (words out on w s j n j))))
+                (let* (((o1 !i32-vec) (if (fx< start i) (encode-word-buf out on w s start i) (i32-vec-set out 0 on)))
+                       (on1 (i32-vec-ref o1 0))
+                       ((o2 !i32-vec) (if punct (encode-word-buf o1 on1 w s i j) (i32-vec-set o1 0 on1)))
+                       (on2 (i32-vec-ref o2 0)))
+                  (words o2 on2 w s j n j)))
                (t (words out on w s j n start)))))))))
 
   ;; Lowercases and removes combining accents only for an uncased vocabulary, short-circuiting pure ASCII.
@@ -242,4 +249,4 @@
                  ((res/Err e) (res/Err e))
                  ((res/Ok text)
                   (let* ((tn (len text)) (cap (if (fx< (fxshr tn 2) 16) 16 (fxshr tn 2))))
-                    (res/Ok (words (i32-vec-make cap 0) 0 w text 0 tn 0))))))))))
+                    (res/Ok (words (i32-vec-make (fx+ cap 1) 0) 1 w text 0 tn 0))))))))))

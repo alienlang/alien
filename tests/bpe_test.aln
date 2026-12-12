@@ -219,6 +219,27 @@
          (check (fx= (m/rule-at m 1048576 0) -1) "rule-at a>=2^20 rejected")
          (check (fx= (m/rule-at m 0 1048576) -1) "rule-at b>=2^20 rejected"))))
 
+;; Repeats unit n times into one string via !strbuf in O(n) time.
+(def- rep-buf-bpe ((unit str) (n i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (rep-buf-bpe unit (fx- n 1) (strbuf-push-str! out unit))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety for 3,500-word WordPiece and 3,500-special-token BPE encoding.
+(def- wasm-o1-stack () -> bool
+  (let* ((v (put (put (put (put (map) "[UNK]" 0) "play" 1) "##ing" 2) "!" 3))
+         (wp (ok (wp/wordpiece-new v "[UNK]" 64 t)))
+         (doc (rep-buf-bpe "playing! " 3500 (strbuf-new 32768)))
+         (wids (ok (wp/wordpiece-encode wp doc)))
+         (base (ok (b/bpe-train "" 256 (pre/Raw) (b/bpe-default-limits))))
+         (ms (ok (b/bpe-with-specials base (list (cons "<|end|>" 300)))))
+         (sdoc (rep-buf-bpe "a<|end|>" 3500 (strbuf-new 30000)))
+         (sids (ok (b/bpe-encode-with-special ms sdoc (b/AllowAll)))))
+    (and (check (fx= (i32-vec-len wids) 10500) "wordpiece 3500-word O(1)-stack count")
+         (check (and (fx= (i32-vec-ref wids 0) 1) (fx= (i32-vec-ref wids 1) 2) (fx= (i32-vec-ref wids 2) 3)
+                     (fx= (i32-vec-ref wids 10499) 3)) "wordpiece 3500-word O(1)-stack values")
+         (check (fx= (i32-vec-len sids) 7000) "bpe 3500-special O(1)-stack count")
+         (check (and (fx= (i32-vec-ref sids 0) 97) (fx= (i32-vec-ref sids 1) 300)
+                     (fx= (i32-vec-ref sids 6999) 300)) "bpe 3500-special O(1)-stack values"))))
+
 ;; Runs all cases under the same no-capabilities compile and execution path.
 (def main () -> str
   (let* ((data (ranks 0 (strbuf-new 2048))) (l (b/bpe-default-limits))
@@ -226,4 +247,4 @@
          (o (ok (b/bpe-load-tiktoken data (pre/O200k) l))) (raw (ok (b/bpe-load-tiktoken data (pre/Raw) l))))
     (if (and (split-tests) (roundtrips (vec gpt cl o) 0) (codec-tests raw cl) (long-test raw)
              (files data l) (training l) (wordpiece) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
-             (special-automaton) (review-rule-bounds)) "ALL_TESTS_PASSED" (error "failed BPE tests"))))
+             (special-automaton) (review-rule-bounds) (wasm-o1-stack)) "ALL_TESTS_PASSED" (error "failed BPE tests"))))
