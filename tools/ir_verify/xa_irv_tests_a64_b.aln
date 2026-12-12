@@ -1883,7 +1883,10 @@
         (c13 (xav-parse-args-loop '("--arch" "x86-64" "--arch" "aarch64") (xav-default-cfg)))
         (c14 (xav-parse-args-loop '("--target" "x86-64-linux" "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg)))
         (c15 (xav-parse-args-loop '("--target" "aarch64-linux" "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg)))
-        (c16 (xav-parse-args-loop '("--strict-unpriv" "--allow-priv-isa") (xav-default-cfg))))
+        (c16 (xav-parse-args-loop '("--strict-unpriv" "--allow-priv-isa") (xav-default-cfg)))
+        (c17 (xav-parse-args-loop '("--jobs" "2305843009213693953") (xav-default-cfg)))
+        (c18 (xav-parse-args-loop '("--jobs" "99999999999999999999999") (xav-default-cfg)))
+        (c19 (xav-parse-args-loop '("--jobs" "8") (xav-default-cfg))))
     (cond
       ((car c1) "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed")
       ((car c2) "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed")
@@ -1902,6 +1905,9 @@
       ((car c14) "fs-irv L4 failed: hosted --target x86-64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed")
       ((car c15) "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed")
       ((car c16) "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed")
+      ((car c17) "cli-jobs failed: 61-bit wraparound --jobs 2305843009213693953 unexpectedly parsed")
+      ((car c18) "cli-jobs failed: huge --jobs unexpectedly parsed")
+      ((or (null (car c19)) (not (fx= (get (cdr c19) "jobs") 8))) "cli-jobs failed: valid --jobs 8 rejected")
       (t nil))))
 
 ;; Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.

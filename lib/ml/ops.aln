@@ -412,7 +412,9 @@
          (error "t-bmm: inner dimension mismatch"))
         (t
          (let* ((out-shape (list (car sa) (nth-i64 sa 1) (nth-i64 sb 2))))
-           (ten/make-op-tensor-raw 'bmm dta out-shape (list a b) '()))))))
+           (if (shf/fast-shape-valid-p out-shape)
+             (ten/make-op-tensor-raw 'bmm dta out-shape (list a b) '())
+             (error "t-bmm: output shape overflow")))))))
 
   ;; Returns t iff x has 1D shape (n).
   (def- shape-1d-eq-p ((sh (list i64)) (n i64)) -> bool
@@ -588,7 +590,9 @@
        (error "t-embedding: ids must have integer dtype ('i32 or 'i64)"))
       (t
        (let* ((out-shape (append-i64 (ten/tensor-shape ids) (cdr (ten/tensor-shape table)))))
-         (ten/make-op-tensor-raw 'gather (ten/tensor-dtype table) out-shape (list table ids) '())))))
+         (if (shf/fast-shape-valid-p out-shape)
+           (ten/make-op-tensor-raw 'gather (ten/tensor-dtype table) out-shape (list table ids) '())
+           (error "t-embedding: output shape overflow"))))))
 
   ;; Scatters and adds src rows into a zero-initialized (rows, cols) Tensor at idx positions.
   (def t-scatter-add ((rows i64) (idx ten/Tensor) (src ten/Tensor)) -> ten/Tensor
@@ -666,6 +670,8 @@
        (error "t-tril-mask: size must be non-negative"))
       ((not (float-dtype-p dtype))
        (error "t-tril-mask: requires floating-point dtype"))
+      ((not (shf/fast-shape-valid-p (list s s)))
+       (error "t-tril-mask: output shape overflow"))
       (t
        (ten/make-op-tensor-raw 'tril-mask dtype (list s s) '() (list s)))))
 
