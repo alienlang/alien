@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 166 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -539,6 +539,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_opt_l_sr_select(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto blocks, auto tag0_m, auto ci64_m, auto cb1_m, auto not_b1_m, auto def_m, auto subst, auto ext1, auto tmp_id, auto acc, auto chg, auto acc_keep, auto nchg_keep, auto d0, auto dsts, auto args, auto ins, auto fit61_m, auto alloc_m, auto fstore1);
 [[nodiscard]] AlVal xa_air_opt_l_sr_zext(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto blocks, auto tag0_m, auto ci64_m, auto cb1_m, auto not_b1_m, auto def_m, auto subst, auto ext1, auto tmp_id, auto acc, auto chg, auto acc_keep, auto nchg_keep, auto d0, auto dsts, auto args, auto facts, auto isrc, auto attrs, auto fit61_m, auto alloc_m, auto fstore1);
 [[nodiscard]] AlVal xa_air_opt_l_sr_sext(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto blocks, auto tag0_m, auto ci64_m, auto cb1_m, auto not_b1_m, auto def_m, auto subst, auto ext1, auto tmp_id, auto acc_keep, auto nchg_keep, auto d0, auto args, auto fit61_m, auto alloc_m, auto fstore1);
+[[nodiscard]] AlVal xa_air_pwf_ptw_fwd_push(auto cs, auto wl, auto fmap, auto sel, auto budget);
 [[nodiscard]] AlVal xa_air_dbp_inst_tgts_is(auto insts, int64_t i, int64_t n, auto m);
 [[nodiscard]] AlVal xa_air_dbp_keep_list(auto ps, auto used_m, auto acc, auto any_drop);
 [[nodiscard]] AlVal xa_air_dbp_rw_blks(auto blks, int64_t b, int64_t nb, auto drop_m, auto acc);
@@ -564,6 +565,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_ipa_lr_lpres_merge_bps(auto ti, auto bps, auto eargs, auto st, int64_t j, auto bmap);
 [[nodiscard]] AlVal xa_air_sroa_st_reads_blks(auto blocks, auto b, auto nb, auto op, auto vn);
 [[nodiscard]] AlVal xa_air_sroa_st_reads_insts(auto insts, auto i, auto op, auto vn);
+[[nodiscard]] AlVal xa_air_opt_st_hcheck_bp_check();
 [[nodiscard]] AlVal xa_air_wproof_st_fails(auto cs, auto acc);
 
 /// Tag-0 & constant-i64 helpers
@@ -4863,6 +4865,180 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Collect direct `call`/`tailcall` targets of AIR-H block instructions into list `acc`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_h_cs_insts(auto insts, auto i, auto n, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = xa_air_pwf_op(ins);
+    const auto args = xa_air_inst_args(ins);
+    const auto cn = [&]() -> AlVal {
+      if (al_equal(op, "call") &&
+        al_is_pair(args) &&
+        al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym"))) {
+        return al_str(xa_air_v_op_arg1(al_head(args)));
+      } else {
+        return nullptr;
+      }
+    }();
+    return xa_air_pwf_ptw_h_cs_insts(
+      insts,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if(al_is_null(cn), [&]() { return acc; }, [&]() { return al_cons(cn, acc); })
+    );
+  }
+}
+
+/// Collect direct `call`/`tailcall` targets across all blocks of AIR-H function `fn`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_h_cs_blks(auto blks, auto b, auto nb, auto acc) {
+  if (b >= nb) {
+    return acc;
+  } else {
+    const auto blk = al_vec_ref(blks, b);
+    const auto ins = xa_air_blk_insts(blk);
+    const auto a1 = xa_air_pwf_ptw_h_cs_insts(ins, int64_t{0}, xa_air_v_ninsts(ins), acc);
+    const auto term = xa_air_blk_term(blk);
+    const auto top = al_if(al_is_null(term), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(term)); });
+    const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
+    const auto cn = [&]() -> AlVal {
+      if (al_equal(top, "tailcall") &&
+        al_is_pair(targs) &&
+        al_eq(xa_air_v_op_tag(al_head(targs)), al_sym("imm-sym"))) {
+        return al_str(xa_air_v_op_arg1(al_head(targs)));
+      } else {
+        return nullptr;
+      }
+    }();
+    return xa_air_pwf_ptw_h_cs_blks(
+      blks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      al_if(al_is_null(cn), [&]() { return a1; }, [&]() { return al_cons(cn, a1); })
+    );
+  }
+}
+
+/// True when AIR-H block instructions have no obvious allocation/mutation ops.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_h_ro_insts_p(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto op = xa_air_pwf_op(xa_air_v_inst_at(insts, i));
+    if (al_equal(op, "h.alloc") ||
+      al_equal(op, "l.alloc") ||
+      al_equal(op, "l.store") ||
+      al_equal(op, "l.storex") ||
+      al_equal(op, "l.store.wb") ||
+      al_equal(op, "call.ind") ||
+      al_equal(op, "call.clo") ||
+      al_equal(op, "h.box") ||
+      al_equal(op, "h.cons") ||
+      al_equal(op, "h.make-vec")) {
+      return nullptr;
+    } else {
+      return xa_air_pwf_ptw_h_ro_insts_p(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// True when AIR-H function blocks have no handlers or obvious allocation/mutation ops.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_h_ro_blks_p(auto blks, auto b, auto nb) {
+  if (b >= nb) {
+    return true;
+  } else {
+    const auto blk = al_vec_ref(blks, b);
+    const auto ins = xa_air_blk_insts(blk);
+    if (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")) ||
+      (!(al_truthy(xa_air_pwf_ptw_h_ro_insts_p(ins, int64_t{0}, xa_air_v_ninsts(ins)))))) {
+      return nullptr;
+    } else {
+      return xa_air_pwf_ptw_h_ro_blks_p(blks, al_fx_add(b, int64_t{1}), nb);
+    }
+  }
+}
+
+/// Index AIR-H functions by name in map `acc`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_h_map(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    return xa_air_pwf_ptw_h_map(
+      al_tail(fns),
+      al_put(acc, xa_air_fn_name(al_head(fns)), al_head(fns))
+    );
+  }
+}
+
+/// Forward BFS adding pure read-only AIR-H callees to `sel` so PTW `ro-fns` sees them.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_fwd_bfs(auto wl, auto fmap, auto sel, auto budget) {
+  if (al_is_null(wl) || (budget <= int64_t{0})) {
+    return sel;
+  } else {
+    const auto fn = al_get(fmap, al_head(wl));
+    if (al_is_null(fn)) {
+      return xa_air_pwf_ptw_fwd_bfs(al_tail(wl), fmap, sel, budget);
+    } else {
+      const auto blks = xa_air_fn_blocks(fn);
+      const auto cs = xa_air_pwf_ptw_h_cs_blks(blks, int64_t{0}, al_len(blks), nullptr);
+      return xa_air_pwf_ptw_fwd_push(cs, al_tail(wl), fmap, sel, budget);
+    }
+  }
+}
+
+/// Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_fwd_push(auto cs, auto wl, auto fmap, auto sel, auto budget) {
+  if (al_is_null(cs) || (budget <= int64_t{0})) {
+    return xa_air_pwf_ptw_fwd_bfs(wl, fmap, sel, budget);
+  } else {
+    const auto c = al_head(cs);
+    const auto cfn = al_if(al_has(sel, c), [&]() { return nullptr; }, [&]() { return al_get(fmap, c); });
+    const auto ok = al_and(
+      (!al_is_null(cfn)),
+      [&]() -> AlVal {
+        return al_and(
+          (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(cfn), "acr-preempt")))),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              const auto bs = xa_air_fn_blocks(cfn);
+              return al_and(
+                al_is_vec(bs),
+                [&]() -> AlVal {
+                  return al_and(
+                    (al_len(bs) > int64_t{0}),
+                    [&]() -> AlVal {
+                      return xa_air_pwf_ptw_h_ro_blks_p(bs, int64_t{0}, al_len(bs));
+                    }
+                  );
+                }
+              );
+            }();
+          }
+        );
+      }
+    );
+    if (al_truthy(ok)) {
+      return xa_air_pwf_ptw_fwd_push(
+        al_tail(cs),
+        al_cons(c, wl),
+        fmap,
+        al_put(sel, c, true),
+        al_fx_sub(budget, int64_t{1})
+      );
+    } else {
+      return xa_air_pwf_ptw_fwd_push(al_tail(cs), wl, fmap, sel, budget);
+    }
+  }
+}
+
 /// Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
 /// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 /// retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
@@ -4873,7 +5049,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return al_list(hfuncs, nullptr, nullptr);
   } else {
     const auto all_m = al_nth(int64_t{0}, sc);
-    const auto sel = xa_air_pwf_ptw_bfs(seeds, al_nth(int64_t{1}, sc), all_m, flm0, AlMap{});
+    const auto sel0 = xa_air_pwf_ptw_bfs(seeds, al_nth(int64_t{1}, sc), all_m, flm0, AlMap{});
+    const auto sel = [&]() -> AlVal {
+      if (al_len(sel0) == int64_t{0}) {
+        return sel0;
+      } else {
+        return xa_air_pwf_ptw_fwd_bfs(
+          al_map_keys(sel0),
+          xa_air_pwf_ptw_h_map(hfuncs, AlMap{}),
+          sel0,
+          int64_t{64}
+        );
+      }
+    }();
     if (al_len(sel) == int64_t{0}) {
       return al_list(hfuncs, nullptr, nullptr);
     } else {
@@ -7592,11 +7780,46 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             );
           }(),
           "o2-interpass-fold-3hop-verified"
-        )
+        ),
+        xa_air_opt_st_hcheck_bp_check()
       ), xa_air_opt_st_srng_binop_checks()),
       al_append(xa_air_opt_su_selftest(), xa_air_opt_kd_selftest())
     );
   }
+}
+
+/// Verify `-O2` AIR-H inter-pass folding preserves `(kind u8-vec)` loop-header block params fed by `h.check` or `h.refine`.
+// local
+[[nodiscard]] AlVal xa_air_opt_st_hcheck_bp_check() {
+  return xa_air_opt_licm_st_check(
+    [&]() -> AlVal {
+      const auto p = xa_air_parse_str(al_cat("(air-module o2hchk ", "(func h ((x val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((x val)) (= (k1 val) (h.const (i 1))) (= (r val) (h.fx.add x k1)) (ret r))) ", "(func lp ((w val) (a val) (i val)) -> (val) (attrs (effects read alloc move hp trap div noreturn) loop-opt) ", "(block e ((w val) (a val) (i val)) (= (w1 val) (h.check (kind u8-vec) w)) ", "(= (i1 val) (h.check (kind fix) i)) (= (ok b1) (h.is (kind u8-vec) a)) (br ok e2 bad)) ", "(block bad () (trap (sym type))) ", "(block e2 () (= (a1 val) (h.refine a (fact (kind u8-vec)))) (jump body_0 w1 a1 i1)) ", "(block body_0 ((bp_w val ((kind u8-vec))) (bp_a val ((kind u8-vec))) (bp_i val (fix))) (attrs loop-header) ", "(= (k8 val) (h.const (i 8))) (= (c b1) (h.fx.ge bp_i k8)) (br c done step)) ", "(block done () (= (pr val) (h.cons bp_w bp_a)) (ret pr)) ", "(block step () (= (ni val) (call (sym h) bp_i)) (jump body_0 bp_w bp_a ni))))"));
+      const auto hm = al_if(al_is_null(al_head(p)), [&]() { return nullptr; }, [&]() { return al_tail(p); });
+      const auto fs = al_if(al_is_null(hm), [&]() { return nullptr; }, [&]() { return xa_air_opt_h_inline_local_fns(xa_air_mod_funcs(hm), AlMap{}); });
+      const auto fl = al_if(al_is_null(fs), [&]() { return nullptr; }, [&]() { return xa_air_opt_st_find_fn_loop(fs, "lp"); });
+      const auto bid = al_if(al_is_null(fl), [&]() { return nullptr; }, [&]() { return al_get(xa_air_fn_blkidx(fl), "body_0"); });
+      const auto b0 = al_if(al_is_int(bid), [&]() { return al_vec_ref(xa_air_fn_blocks(fl), bid); }, [&]() { return nullptr; });
+      const auto vr = al_if(al_is_null(fs), [&]() { return nullptr; }, [&]() { return xa_air_verify_mod(xa_air_mk_mod("o2hchk", nullptr, fs, nullptr)); });
+      return al_and(
+        (!al_is_null(b0)),
+        [&]() -> AlVal {
+          return al_and(
+            (!al_is_null(vr)),
+            [&]() -> AlVal {
+              return al_and(
+                al_head(vr),
+                [&]() -> AlVal {
+                  return ((xa_air_opt_st_count_callee(fl, "h") == int64_t{0}) &&
+                    (xa_list_len(xa_air_blk_params(b0)) == int64_t{3}));
+                }
+              );
+            }
+          );
+        }
+      );
+    }(),
+    "o2-hcheck-hrefine-kind-bp-kept"
+  );
 }
 
 /// W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on

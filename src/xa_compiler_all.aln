@@ -159117,9 +159117,36 @@ RH U2 ^ !RH0 xA8w
                        (fc (if (null fs) nil (xa-air-opt-st-find-fn-loop fs "c")))
                        (vr (if (null fs) nil (xa-air-verify-mod (xa-air-mk-mod "o2fold" nil fs nil)))))
                   (and (not (null fc)) (not (null vr)) (car vr) (fx= (xa-air-opt-st-count-callee fc "m") 0) (fx= (xa-air-opt-st-count-callee fc "l") 0)))
-                "o2-interpass-fold-3hop-verified"))
+                "o2-interpass-fold-3hop-verified")
+              (xa-air-opt-st-hcheck-bp-check))
             (xa-air-opt-st-srng-binop-checks))
           (append (xa-air-opt-su-selftest) (xa-air-opt-kd-selftest)))))))
+
+;; Verify `-O2` AIR-H inter-pass folding preserves `(kind u8-vec)` loop-header block params fed by `h.check` or `h.refine`.
+(def- xa-air-opt-st-hcheck-bp-check ()
+  (xa-air-opt-licm-st-check
+    (let* ((p (xa-air-parse-str
+                (cat "(air-module o2hchk "
+                     "(func h ((x val)) -> (val) (attrs (effects trap) loop-opt) "
+                     "(block e ((x val)) (= (k1 val) (h.const (i 1))) (= (r val) (h.fx.add x k1)) (ret r))) "
+                     "(func lp ((w val) (a val) (i val)) -> (val) (attrs (effects read alloc move hp trap div noreturn) loop-opt) "
+                     "(block e ((w val) (a val) (i val)) (= (w1 val) (h.check (kind u8-vec) w)) "
+                     "(= (i1 val) (h.check (kind fix) i)) (= (ok b1) (h.is (kind u8-vec) a)) (br ok e2 bad)) "
+                     "(block bad () (trap (sym type))) "
+                     "(block e2 () (= (a1 val) (h.refine a (fact (kind u8-vec)))) (jump body_0 w1 a1 i1)) "
+                     "(block body_0 ((bp_w val ((kind u8-vec))) (bp_a val ((kind u8-vec))) (bp_i val (fix))) (attrs loop-header) "
+                     "(= (k8 val) (h.const (i 8))) (= (c b1) (h.fx.ge bp_i k8)) (br c done step)) "
+                     "(block done () (= (pr val) (h.cons bp_w bp_a)) (ret pr)) "
+                     "(block step () (= (ni val) (call (sym h) bp_i)) (jump body_0 bp_w bp_a ni))))")))
+           (hm (if (null (car p)) nil (cdr p)))
+           (fs (if (null hm) nil (xa-air-opt-h-inline-local-fns (xa-air-mod-funcs hm) (map))))
+           (fl (if (null fs) nil (xa-air-opt-st-find-fn-loop fs "lp")))
+           (bid (if (null fl) nil (get (xa-air-fn-blkidx fl) "body_0")))
+           (b0 (if (numberp bid) (vec-ref (xa-air-fn-blocks fl) bid) nil))
+           (vr (if (null fs) nil (xa-air-verify-mod (xa-air-mk-mod "o2hchk" nil fs nil)))))
+      (and (not (null b0)) (not (null vr)) (car vr) (fx= (xa-air-opt-st-count-callee fl "h") 0)
+           (fx= (xa-list-len (xa-air-blk-params b0)) 3)))
+    "o2-hcheck-hrefine-kind-bp-kept"))
 
 ;; W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
 ;; its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
@@ -413577,6 +413604,15 @@ RH U2 ^ !RH0 xA8w
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
            (xa-air-opt-l-sr-acc insts i nins acc chg t) t))))))
 
+;; Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+;; `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+(def- xa-word-l-sc-hcheck-loss-p (pfacts vfacts ve)
+  (and (fx>= (xa-list-len ve) 6)
+       (let ((op (str (nth 5 ve))))
+         (or (equal op "h.check") (equal op "h.refine")))
+       (or (xa-air-opt-tags-has-p pfacts "kind") (xa-air-opt-tags-has-p pfacts "tag")
+           (xa-air-opt-tags-has-p vfacts "kind") (xa-air-opt-tags-has-p vfacts "tag"))))
+
 ;; Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 ;; params without facts), or nil if non-trivial.
 (def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks mut-m subst)
@@ -413596,6 +413632,7 @@ RH U2 ^ !RH0 xA8w
                    (xa-air-opt-l-sc-facts-compat-p vfacts (nth 2 ve))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
+                   (not (xa-word-l-sc-hcheck-loss-p pfacts vfacts ve))
                    (xa-air-opt-l-sc-imm-ok-p pname root-nm ve valtbl orig-blocks mut-m))
               root-op)
              ((and (pairp root-op) (eq (car root-op) 'imm-i) (equal (str pty) "i64") (null pfacts) (null vfacts))

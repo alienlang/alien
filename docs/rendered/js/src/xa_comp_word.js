@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4924,6 +4924,32 @@ function xaWordLSrUmulhStep(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, not
 }
 
 /**
+ * Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+ * `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+ */
+// local
+function xaWordLScHcheckLossP(pfacts, vfacts, ve) {
+  return (
+    (xaListLen(ve) >= 6n)
+      ? (
+        al_truthy((() => {
+          const op = al_str(nth(5n, ve));
+          return (al_equal(op, "h.check") || al_equal(op, "h.refine"));
+        })())
+          ? al_or(
+            xaAirOptTagsHasP(pfacts, "kind"),
+            () => al_or(
+              xaAirOptTagsHasP(pfacts, "tag"),
+              () => al_or(xaAirOptTagsHasP(vfacts, "kind"), () => xaAirOptTagsHasP(vfacts, "tag"))
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
  * params without facts), or nil if non-trivial.
  */
@@ -4945,6 +4971,7 @@ function xaWordLScResolveParam(pname, pty, pfacts, vfacts, edges, j, bpSet, bRpo
         al_truthy(xaAirOptLScFactsCompatP(vfacts, nth(2n, ve))) &&
         (!(al_truthy(xaAirOptTagsHasP(nth(2n, ve), "unique")))) &&
         (!(al_truthy(xaAirOptTagsHasP(nth(2n, ve), "young")))) &&
+        (!(al_truthy(xaWordLScHcheckLossP(pfacts, vfacts, ve)))) &&
         al_truthy(xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM)))) {
         return rootOp;
       } else if ((pairp(rootOp) &&

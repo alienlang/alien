@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 166 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2331,6 +2331,141 @@ export function xaAirPwfPtwTag(lfns: unknown, acc: unknown): unknown {
   }
 }
 
+/** Collect direct `call`/`tailcall` targets of AIR-H block instructions into list `acc`. */
+// local
+function xaAirPwfPtwHCsInsts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirPwfOp(ins);
+    const args = xaAirInstArgs(ins);
+    const cn = (
+      (al_equal(op, "call") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(args)))
+        : null
+    );
+    return xaAirPwfPtwHCsInsts(insts, al_wrap((i + 1n)), n, ((cn === null) ? acc : cons(cn, acc)));
+  }
+}
+
+/** Collect direct `call`/`tailcall` targets across all blocks of AIR-H function `fn`. */
+// local
+function xaAirPwfPtwHCsBlks(blks: unknown, b: unknown, nb: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const ins = xaAirBlkInsts(blk);
+    const a1 = xaAirPwfPtwHCsInsts(ins, 0n, xaAirVNinsts(ins), acc);
+    const term = xaAirBlkTerm(blk);
+    const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    const cn = (
+      (al_equal(top, "tailcall") && pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(targs)))
+        : null
+    );
+    return xaAirPwfPtwHCsBlks(blks, al_wrap((b + 1n)), nb, ((cn === null) ? a1 : cons(cn, a1)));
+  }
+}
+
+/** True when AIR-H block instructions have no obvious allocation/mutation ops. */
+// local
+function xaAirPwfPtwHRoInstsP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const op = xaAirPwfOp(xaAirVInstAt(insts, i));
+    if ((al_equal(op, "h.alloc") ||
+      al_equal(op, "l.alloc") ||
+      al_equal(op, "l.store") ||
+      al_equal(op, "l.storex") ||
+      al_equal(op, "l.store.wb") ||
+      al_equal(op, "call.ind") ||
+      al_equal(op, "call.clo") ||
+      al_equal(op, "h.box") ||
+      al_equal(op, "h.cons") ||
+      al_equal(op, "h.make-vec"))) {
+      return null;
+    } else {
+      return xaAirPwfPtwHRoInstsP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** True when AIR-H function blocks have no handlers or obvious allocation/mutation ops. */
+// local
+function xaAirPwfPtwHRoBlksP(blks: unknown, b: unknown, nb: unknown): unknown {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const ins = xaAirBlkInsts(blk);
+    if ((al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) ||
+      (!(al_truthy(xaAirPwfPtwHRoInstsP(ins, 0n, xaAirVNinsts(ins))))))) {
+      return null;
+    } else {
+      return xaAirPwfPtwHRoBlksP(blks, al_wrap((b + 1n)), nb);
+    }
+  }
+}
+
+/** Index AIR-H functions by name in map `acc`. */
+// local
+function xaAirPwfPtwHMap(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAirPwfPtwHMap(tail(fns), mapPut(acc, xaAirFnName(head(fns)), head(fns)));
+  }
+}
+
+/** Forward BFS adding pure read-only AIR-H callees to `sel` so PTW `ro-fns` sees them. */
+// local
+function xaAirPwfPtwFwdBfs(wl: unknown, fmap: unknown, sel: unknown, budget: unknown): unknown {
+  if (((wl === null) || (budget <= 0n))) {
+    return sel;
+  } else {
+    const fn = (fmap.get(head(wl)) ?? null);
+    if ((fn === null)) {
+      return xaAirPwfPtwFwdBfs(tail(wl), fmap, sel, budget);
+    } else {
+      const blks = xaAirFnBlocks(fn);
+      const cs = xaAirPwfPtwHCsBlks(blks, 0n, al_len(blks), null);
+      return xaAirPwfPtwFwdPush(cs, tail(wl), fmap, sel, budget);
+    }
+  }
+}
+
+/** Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`. */
+// local
+function xaAirPwfPtwFwdPush(cs: unknown, wl: unknown, fmap: unknown, sel: unknown, budget: unknown): unknown {
+  if (((cs === null) || (budget <= 0n))) {
+    return xaAirPwfPtwFwdBfs(wl, fmap, sel, budget);
+  } else {
+    const c = head(cs);
+    const cfn = (sel.has(c) ? null : (fmap.get(c) ?? null));
+    const ok = (
+      (!(cfn === null))
+        ? (
+          (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(cfn), "acr-preempt"))))
+            ? (() => {
+              const bs = xaAirFnBlocks(cfn);
+              return (vecp(bs) ? ((al_len(bs) > 0n) ? xaAirPwfPtwHRoBlksP(bs, 0n, al_len(bs)) : null) : null);
+            })()
+            : null
+        )
+        : null
+    );
+    if (al_truthy(ok)) {
+      return xaAirPwfPtwFwdPush(tail(cs), cons(c, wl), fmap, mapPut(sel, c, true), al_wrap((budget - 1n)));
+    } else {
+      return xaAirPwfPtwFwdPush(tail(cs), wl, fmap, sel, budget);
+    }
+  }
+}
+
 /**
  * Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
  * only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
@@ -2343,7 +2478,12 @@ export function xaAirPwfPtwParPrep(hfuncs: unknown, dataKinds: unknown, modData:
     return [hfuncs, null, null];
   } else {
     const allM = nth(0n, sc);
-    const sel = xaAirPwfPtwBfs(seeds, nth(1n, sc), allM, flm0, new Map());
+    const sel0 = xaAirPwfPtwBfs(seeds, nth(1n, sc), allM, flm0, new Map());
+    const sel = (
+      (al_len(sel0) === 0n)
+        ? sel0
+        : xaAirPwfPtwFwdBfs(mapKeys(sel0), xaAirPwfPtwHMap(hfuncs, new Map()), sel0, 64n)
+    );
     if ((al_len(sel) === 0n)) {
       return [hfuncs, null, null];
     } else {
@@ -4236,13 +4376,47 @@ export function xaAirOptStScanIvSelftest(): unknown {
               );
             })(),
             "o2-interpass-fold-3hop-verified"
-          )
+          ),
+          xaAirOptStHcheckBpCheck()
         ],
         xaAirOptStSrngBinopChecks()
       ),
       append(xaAirOptSuSelftest(), xaAirOptKdSelftest())
     );
   }
+}
+
+/** Verify `-O2` AIR-H inter-pass folding preserves `(kind u8-vec)` loop-header block params fed by `h.check` or `h.refine`. */
+// local
+function xaAirOptStHcheckBpCheck(): unknown {
+  return xaAirOptLicmStCheck(
+    (() => {
+      const p = xaAirParseStr(("(air-module o2hchk " + "(func h ((x val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((x val)) (= (k1 val) (h.const (i 1))) (= (r val) (h.fx.add x k1)) (ret r))) " + "(func lp ((w val) (a val) (i val)) -> (val) (attrs (effects read alloc move hp trap div noreturn) loop-opt) " + "(block e ((w val) (a val) (i val)) (= (w1 val) (h.check (kind u8-vec) w)) " + "(= (i1 val) (h.check (kind fix) i)) (= (ok b1) (h.is (kind u8-vec) a)) (br ok e2 bad)) " + "(block bad () (trap (sym type))) " + "(block e2 () (= (a1 val) (h.refine a (fact (kind u8-vec)))) (jump body_0 w1 a1 i1)) " + "(block body_0 ((bp_w val ((kind u8-vec))) (bp_a val ((kind u8-vec))) (bp_i val (fix))) (attrs loop-header) " + "(= (k8 val) (h.const (i 8))) (= (c b1) (h.fx.ge bp_i k8)) (br c done step)) " + "(block done () (= (pr val) (h.cons bp_w bp_a)) (ret pr)) " + "(block step () (= (ni val) (call (sym h) bp_i)) (jump body_0 bp_w bp_a ni))))"));
+      const hm = ((head(p) === null) ? null : tail(p));
+      const fs = ((hm === null) ? null : xaAirOptHInlineLocalFns(xaAirModFuncs(hm), new Map()));
+      const fl = ((fs === null) ? null : xaAirOptStFindFnLoop(fs, "lp"));
+      const bid = ((fl === null) ? null : (xaAirFnBlkidx(fl).get("body_0") ?? null));
+      const b0 = (numberp(bid) ? al_vec_ref(xaAirFnBlocks(fl), bid) : null);
+      const vr = ((fs === null) ? null : xaAirVerifyMod(xaAirMkMod("o2hchk", null, fs, null)));
+      return (
+        (!(b0 === null))
+          ? (
+            (!(vr === null))
+              ? (
+                al_truthy(head(vr))
+                  ? (
+                    al_bool((xaAirOptStCountCallee(fl, "h") === 0n)) &&
+                    al_bool((xaListLen(xaAirBlkParams(b0)) === 3n))
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    })(),
+    "o2-hcheck-hrefine-kind-bp-kept"
+  );
 }
 
 /**

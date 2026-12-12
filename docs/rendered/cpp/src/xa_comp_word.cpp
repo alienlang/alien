@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7545,6 +7545,41 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+/// `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+// local
+[[nodiscard]] AlVal xa_word_l_sc_hcheck_loss_p(auto pfacts, auto vfacts, auto ve) {
+  return al_and(
+    (xa_list_len(ve) >= int64_t{6}),
+    [&]() -> AlVal {
+      return al_and(
+        [&]() -> AlVal {
+          const auto op = al_str(al_nth(int64_t{5}, ve));
+          return (al_equal(op, "h.check") || al_equal(op, "h.refine"));
+        }(),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_opt_tags_has_p(pfacts, "kind"),
+            [&]() -> AlVal {
+              return al_or(
+                xa_air_opt_tags_has_p(pfacts, "tag"),
+                [&]() -> AlVal {
+                  return al_or(
+                    xa_air_opt_tags_has_p(vfacts, "kind"),
+                    [&]() -> AlVal {
+                      return xa_air_opt_tags_has_p(vfacts, "tag");
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
 /// Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 /// params without facts), or nil if non-trivial.
 [[nodiscard]] AlVal xa_word_l_sc_resolve_param(auto pname, auto pty, auto pfacts, auto vfacts, auto edges, auto j, auto bp_set, auto b_rpo, auto rpo_num, auto valtbl, auto orig_blocks, auto mut_m, auto subst) {
@@ -7566,6 +7601,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_truthy(xa_air_opt_l_sc_facts_compat_p(vfacts, al_nth(int64_t{2}, ve))) &&
         (!(al_truthy(xa_air_opt_tags_has_p(al_nth(int64_t{2}, ve), "unique")))) &&
         (!(al_truthy(xa_air_opt_tags_has_p(al_nth(int64_t{2}, ve), "young")))) &&
+        (!(al_truthy(xa_word_l_sc_hcheck_loss_p(pfacts, vfacts, ve)))) &&
         al_truthy(xa_air_opt_l_sc_imm_ok_p(pname, root_nm, ve, valtbl, orig_blocks, mut_m))) {
         return root_op;
       } else if (al_is_pair(root_op) &&
