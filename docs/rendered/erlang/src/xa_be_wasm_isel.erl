@@ -1189,7 +1189,7 @@ xa_be_wasm_emit_call(Ins, Bi, Ii, Fx, Mc, Acc) ->
                         Fx,
                         xa_be_wasm_native_recv(al_car(P), Fx, al_nth(0, Cr))
                     );
-                    false -> xa_be_wasm_recv(Ds, al_nth(2, Cr), xa_be_wasm_info_nres(Info), Fx, al_nth(0, Cr))
+                    false -> xa_be_wasm_recv(Ds, al_nth(2, Cr), nil, Fx, al_nth(0, Cr))
                 end
             end,
             al_cons(xa_be_wasm_reload_at(Bi, Ii, Xs, Fx, A1), al_nth(1, Cr))
