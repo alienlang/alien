@@ -1314,7 +1314,15 @@ def xa_air_rt_w2p_lock_part_05():
                                                 [sym("nv"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]],
                                                 [sym("fnv"), sym("i64"), [sym("call"), "rt_w1s_freeze_val", sym("nv")]]
                                             ],
-                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8, sym("fnv")],
+                                            [
+                                                sym("if"),
+                                                [sym("!="), sym("fnv"), sym("nv")],
+                                                [
+                                                    sym("progn"),
+                                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8, sym("fnv")],
+                                                    [sym("set!"), sym("need_gc"), 1]
+                                                ]
+                                            ],
                                             [sym("set!"), sym("pa"), [sym("+"), sym("cur"), 24]]
                                         ]
                                     ],
@@ -1399,6 +1407,7 @@ def xa_air_rt_w2p_lock_part_05():
                                                 [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("bkts")], sym("wbkt"), 8, 0]
                                             ]
                                         ],
+                                        [sym("if"), [sym("!="), sym("fnv"), sym("nv")], [sym("set!"), sym("need_gc"), 1]],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("wcur")], 8, sym("fnv")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("wcur")], 24, sym("head")],
                                         [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("bkts")], sym("wbkt"), 8, 0, sym("wcur")]
