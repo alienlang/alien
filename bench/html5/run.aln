@@ -40,14 +40,18 @@
 
 ;; Computes the 64-hex-char SHA-256 digest of a file using sha256sum.
 (def- file-sha ((t0 Tools) (path str)) -> str !exec
-  (sub (step nil nil (list (tools-sha t0) path)) 0 64))
+  (let ((out (step nil nil (list (tools-sha t0) path))))
+    (if (fx>= (len out) 64) (sub out 0 64) (error (cat "unexpected sha256sum output: " out)))))
 
 ;; Parses a positive decimal millisecond reading from an arm's stdout (stripping optional Lisp quotes).
 (def- parse-ms ((line str)) -> f64
-  (let* ((v (car (parse-lisp line)))
+  (let* ((xs (parse-lisp line))
+         (v (if (pairp xs) (car xs) nil))
          (txt (if (stringp v) (str v) line))
-         (num (car (parse-lisp txt))))
-    (if (and (f64p num) (f64> num 0.0)) num (error (cat "invalid ms: " line)))))
+         (xs2 (if (stringp v) (parse-lisp txt) xs))
+         (num (if (pairp xs2) (car xs2) nil))
+         (f (cond ((f64p num) num) ((numberp num) (f64 num)) (t -1.0))))
+    (if (f64> f 0.0) f (error (cat "invalid ms: " line)))))
 
 ;; Rotates arm order by one position between rounds to cancel warmup/cache bias.
 (def- rotate ((xs (list str))) -> (list str)
@@ -100,12 +104,15 @@
               (cell out wl "go") " | " (cell out wl "node") " | " (cell out wl "python") " |"))
   t)
 
-;; Strips SemVer/PEP-440 local "+..." build metadata without truncating "++" compiler names.
+;; Strips SemVer/PEP-440 local "+..." build metadata token suffix without truncating "++" names or trailing platform tokens.
 (def- strip-plus-at ((l str) (pos i64)) -> str
   (let ((p (string-find l "+" pos)))
-    (cond ((fx< p 0) l)
-          ((and (fx< (fx+ p 1) (len l)) (fx= (byte l (fx+ p 1)) 43)) (strip-plus-at l (fx+ p 2)))
-          (t (s/trim (sub l 0 p))))))
+    (cond
+      ((fx< p 0) (s/trim l))
+      ((and (fx< (fx+ p 1) (len l)) (fx= (byte l (fx+ p 1)) 43)) (strip-plus-at l (fx+ p 2)))
+      (t
+       (let ((sp (string-find l " " (fx+ p 1))))
+         (if (fx< sp 0) (s/trim (sub l 0 p)) (strip-plus-at (cat (sub l 0 p) (sub l sp (len l))) p)))))))
 
 ;; Strips SemVer/PEP-440 local "+..." build metadata and newlines from a live tool version string.
 (def- clean-ver ((raw str)) -> str
@@ -200,6 +207,7 @@
          (args (car parsed)) (out-json (cdr parsed))
          (dir (if (pairp args) (car args) nil))
          (cpu (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "0"))
+         (cpu-n (s/parse-uint cpu))
          (rstr (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (car (cdr (cdr args))) "5"))
          (nrounds0 (s/parse-uint rstr))
          (nrounds (if (and (not (null nrounds0)) (fx> nrounds0 0)) nrounds0 5))
@@ -213,8 +221,10 @@
          (sha (sh/which "sha256sum"))
          (uptime (sh/which "uptime")))
     (cond
-      ((null dir)
+      ((or (null dir) (equal dir ""))
        (progn (print-err "usage: ./bench/html5/run.aln <scratch-dir> [cpu] [rounds] [--out-json PATH]") 2))
+      ((null cpu-n)
+       (progn (print-err (cat "invalid cpu index: " cpu)) 2))
       ((or (not (sh/exec-p alien)) (null gcc) (null go) (null node) (null python)
            (null taskset) (null sha) (null uptime))
        (progn (print "[SKIP] html5 bench: missing required tool (alien/gcc/go/node/python3/taskset/sha256sum/uptime)") 0))
