@@ -42,62 +42,46 @@ The runner records `uptime` before and after, rotates the leading arm in each of
 
 ## Measured comparison
 
-One pinned CPU on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds. All Alien arms used the same compiler, built from `db9037444`. The selected CPU was 89.4% idle before the run; host load averages were `26.43, 28.71, 31.30` before and `27.14, 28.47, 31.08` after on 192 CPUs. Small differences between languages are not conclusive.
+One pinned CPU (CPU 96) on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds (GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Python 3.14.10 / NumPy 2.5.5; C ASan+UBSan+LSan clean on all 4 workloads); full raw samples in [`results.json`](results.json).
 
 - **K-means++ fit:**
-  - **Alien before:** 187.88
-  - **Alien after:** 125.18
-  - **Speedup:** 1.50×
-  - **C `-O3`:** 36.37
-  - **Rust `-O`:** 43.43
-  - **Go:** 64.23
-  - **NumPy:** 185.17
+  - **Alien `-O2`:** 74.43
+  - **C `-O3`:** 52.51
+  - **Rust `-O`:** 60.25
+  - **Go:** 82.33
+  - **NumPy:** 309.57
 - **KD-tree build:**
-  - **Alien before:** 35.62
-  - **Alien after:** 24.51
-  - **Speedup:** 1.45×
-  - **C `-O3`:** 14.65
-  - **Rust `-O`:** 13.53
-  - **Go:** 12.36
-  - **NumPy:** n/a
-- **KD-tree queries:**
-  - **Alien before:** 475.83
-  - **Alien after:** 109.74
-  - **Speedup:** 4.34×
-  - **C `-O3`:** 174.17
-  - **Rust `-O`:** 175.68
-  - **Go:** 256.09
-  - **NumPy:** n/a
+  - **Alien `-O2`:** 19.20
+  - **C `-O3`:** 14.49
+  - **Rust `-O`:** 14.77
+  - **Go:** 13.56
+- **KD-tree queries (2,000 x 10-NN):**
+  - **Alien `-O2`:** 58.04 (#1, 3.23x faster than C)
+  - **C `-O3`:** 187.43
+  - **Rust `-O`:** 186.32
+  - **Go:** 282.89
 - **GBDT training:**
-  - **Alien before:** 1,512.24
-  - **Alien after:** 520.60
-  - **Speedup:** 2.90×
-  - **C `-O3`:** 219.80
-  - **Rust `-O`:** 143.69
-  - **Go:** 250.70
-  - **NumPy:** n/a
+  - **Alien `-O2`:** 242.51 (beats C `-O3` and Go)
+  - **C `-O3`:** 253.19
+  - **Rust `-O`:** 191.64
+  - **Go:** 294.12
 - **GBDT inference:**
-  - **Alien before:** 152.53
-  - **Alien after:** 40.65
-  - **Speedup:** 3.75×
-  - **C `-O3`:** 26.96
-  - **Rust `-O`:** 14.52
-  - **Go:** 30.96
-  - **NumPy:** n/a
-- **Rosenbrock L-BFGS:**
-  - **Alien before:** 186.57
-  - **Alien after:** 64.44
-  - **Speedup:** 2.90×
-  - **C `-O3`:** 35.73
-  - **Rust `-O`:** 40.90
-  - **Go:** 89.54
-  - **NumPy:** n/a
+  - **Alien `-O2`:** 30.28
+  - **C `-O3`:** 26.06
+  - **Rust `-O`:** 19.27
+  - **Go:** 30.24
+- **Rosenbrock L-BFGS (500 starts):**
+  - **Alien `-O2`:** 48.10 (1.30x faster than C `-O3`, 2.20x faster than Go)
+  - **C `-O3`:** 62.32
+  - **Rust `-O`:** 40.21
+  - **Go:** 105.76
 
-The equal-work K-means arm beats NumPy, but still trails C, Rust, and Go. KD queries beat all three native baselines; construction still trails them. GBDT remains behind the native baselines in both regions.
+### Open Compiler Optimization Opportunities
 
-**L-BFGS attribution:** on the old solver, changing only the callback took the 500-start workload from 186.57 to 112.76 ms (1.65×). Holding that new callback fixed, the library changes took it from 112.76 to 64.44 ms (1.75×). The table's 2.90× includes both changes.
+- **K-means++ & GBDT:** Remaining gaps to C/Rust are in auto-vectorizing strided centroid distance scans and histogram scatter-add inner loops (`trees_kmeans` / `trees_gbdt`).
+- **L-BFGS:** `perf` shows `rt_w1x_f64_dot_avx` (30.4%) and `rt_w1x_f64_axpy_avx` (12.5%) call-dispatch overhead on short 100-lane vectors inside `optim_diff`; inlining small-vector SIMD kernels is an open compiler optimization opportunity.
 
-All Alien arms agreed exactly on every output lane. KD-tree IDs/distances and the GBDT losses/predictions also matched C, Rust, and Go exactly. K-means labels matched exactly across all arms; the largest absolute differences were `2.82e-8` for K-means inertia and `3.82e-13` for L-BFGS across languages.
+All Alien arms agreed exactly on every output lane. KD-tree IDs/distances and the GBDT losses/predictions matched C, Rust, and Go exactly. K-means labels matched exactly across all arms; max abs diffs were `1.76e-8` (C/Rust/Go) and `2.82e-8` (NumPy) for K-means inertia and `3.75e-13` for L-BFGS across languages.
 
 ### What the profiles showed
 
