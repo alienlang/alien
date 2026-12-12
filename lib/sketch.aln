@@ -1035,13 +1035,16 @@
                  (est (cms-i32-min v 0 (len v) w lo st 2147483647)))
             (cms-sum-i32-gen v (fx+ i 1) end wsl sh (fx+ acc est)))))))
 
-  ;; General fallback CMS range sum for tables whose total exceeds 2^31-1.
+  ;; General fallback CMS range sum for tables whose total exceeds 2^31-1; returns -1 on invalid counters and -2 on i64 overflow.
   (def- cms-sum-gen ((v i64-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64) (total i64) (acc i64)) -> i64
     (if (fx= i end) acc
       (with-mm-u64 i sl sh h
         (let* ((lo (u64->fx (u64-and h 4294967295))) (st (fxor (u64->fx (u64-shr h 32)) 1))
                (est (cms-minimum v 6 (len v) w lo st total total)))
-          (if (fx< est 0) -1 (cms-sum-gen v (fx+ i 1) end w sl sh total (fx+ acc est)))))))
+          (cond
+            ((fx< est 0) -1)
+            ((fx> est (fx- 1152921504606846975 acc)) -2)
+            (t (cms-sum-gen v (fx+ i 1) end w sl sh total (fx+ acc est))))))))
 
   ;; Sum Count-Min point estimates over a half-open fixnum range, validating the table once.
   (def (cms-sum-range a b c) ((raw a) (start b) (count c)) -> (res/Result i64 str)
@@ -1055,7 +1058,10 @@
                         (cms-sum3-i32-4x c32 i (fx+ i n) wsl sh 0)
                         (cms-sum-i32-gen c32 i (fx+ i n) wsl sh 0))))
             (let ((s (cms-sum-gen v i (fx+ i n) w sl sh tot 0)))
-              (if (fx< s 0) (res/Err "cms: invalid counters") (res/Ok s)))))
+              (cond
+                ((fx= s -2) (res/Err "cms: range sum overflow"))
+                ((fx< s 0) (res/Err "cms: invalid counters"))
+                (t (res/Ok s))))))
         (res/Err "cms: invalid state or range"))))
 
   ;; Evaluate Count-Min estimates for a vector of keys into a freshly allocated i64-vec.
