@@ -114,6 +114,28 @@
       (if pass (trials d (fx+ i 1) next (if (fx>= k 40) (fx+ valid 1) valid) (if (fx< k 40) (fx+ bad 1) bad))
         (error (cat "manifold edge case=" (str k) " iteration=" (str i) " payload=" (str s)))))))
 
+;; Generates n deterministic 2D points for deep O(1)-stack UMAP and Barnes-Hut t-SNE regressions.
+(def- o1-pts2 ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (o1-pts2 (f64-vec-set (f64-vec-set v (fx* i 2) (f64 i)) (fx+ (fx* i 2) 1) (f64 (fxmod (fx* i 5) 11))) (fx+ i 1) n)))
+
+;; Verifies UMAP, Barnes-Hut t-SNE, and planar SMACOF stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- o1-stack-ok? ((d TrialData)) -> bool
+  (let ((pts (o1-pts2 (f64-vec-make 80 0.0) 0 40)) (lim (trialdata-limit d)))
+    (and
+      (match (tne/manifold-umap pts 40 2 10 100 7 1.5 0.9 lim)
+        ((r/Ok e) (and (fx= (f64-vec-len e) 80) (num/finite-vector? e)))
+        ((r/Err _) nil))
+      (match (tne/manifold-tsne pts 40 2 2 10.0 80 7 'barnes-hut 0.5 20 4.0 100.0 lim)
+        ((r/Ok fit) (and (fx= (f64-vec-len (car fit)) 80) (num/finite-vector? (car fit))))
+        ((r/Err _) nil))
+      (match (m/manifold-limits 2048 4194304 5000)
+        ((r/Err _) nil)
+        ((r/Ok lim5k)
+         (match (m/manifold-smacof-mds (trialdata-dist d) (trialdata-seed d) 4 2 4000 lim5k)
+           ((r/Ok out) (fx= (len out) 3))
+           ((r/Err _) nil)))))))
+
 ;; Supplies both exactly coincident data and a provably disconnected kNN graph.
 (def main () -> str
   (let ((d (make-trialdata (f64-vec-from-list (list 0.0 1.0 3.0 5.0)) (f64-vec-make 4 0.0)
@@ -121,4 +143,5 @@
               (f64-vec-make 16 0.0) (f64-vec-from-list (list 0.0 0.0 0.1 0.5 1.0 1.0 0.0 2.0))
               (m/manifold-default-limits) (f64-vec-from-list (list 0.0 1.0 100.0 101.0))
               "__struct_manifold_mds/manifoldlimits")))
-    (trials d 0 9 0 0)))
+    (if (not (o1-stack-ok? d)) (error "manifold O(1)-stack regression failed")
+      (trials d 0 9 0 0))))
