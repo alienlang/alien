@@ -493,6 +493,128 @@
       (progn (print-err (cat "[FAIL] R1/UIV mismatch: r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " rw=" (str (at rw 0))
                              " o1=" (at x1 1) " o2=" (at x2 1) " e2=" (at r2 2) " ew=" (at rw 2))) 1))))
 
+;; Adversarial soundness regression tests for Post-MATURE R2 general-purpose passes:
+;; (1) constant-trip full unroll + store-seeded f64x2 SLP + post-SLP store-only memfwd/DSE (incl. -0.0 & NaN parity),
+;; (2) 4x strided store unroll across remainder 0..3, step > lim/4, and step <= 0 guard,
+;; (3) rec-leaf + split-dom-eq + no-op self-store elim (incl. INT32_MAX overflow trap via xa-try),
+;; (4) raw-mv zero-CS cold-call-wrap under forced GC nursery churn (all 4 return values survive rt_alloc GC!),
+;; (5) post-PTW multi-pred wrap-join BCE + negative-index OOB trap via xa-try + x64 dead-movslq on negative -1 vs 0.
+(def run-awfy-r2-soundness-tests ((work str)) -> i64 (!io !fs !exec)
+  (let* ((f-aln (cat work "/awfy_r2_snd.aln"))
+         (f-o1  (cat work "/awfy_r2_snd_o1"))
+         (f-o2  (cat work "/awfy_r2_snd_o2"))
+         (src (cat
+                "(def- f64-pair-step ((b !f64-vec) (i i64)) -> !f64-vec\n"
+                "  (if (fx>= i 16) b\n"
+                "    (let* ((x (f64-vec-ref b i)) (y (f64-vec-ref b (fx+ i 1)))\n"
+                "           (vx (f64-vec-ref b (fx+ i 2))) (vy (f64-vec-ref b (fx+ i 3)))\n"
+                "           (nx (f64+ x (f64* 0.5 vx))) (ny (f64+ y (f64* 0.5 vy)))\n"
+                "           ((b1 !f64-vec) (f64-vec-set b i nx))\n"
+                "           ((b2 !f64-vec) (f64-vec-set b1 (fx+ i 1) ny)))\n"
+                "      (f64-pair-step b2 (fx+ i 4)))))\n"
+                "(def- strided-mark ((u !u8-vec) (k i64) (step i64) (lim i64)) -> !u8-vec\n"
+                "  (if (fx> k lim) u\n"
+                "    (let (((u1 !u8-vec) (u8-vec-set u (fx- k 1) 0)))\n"
+                "      (strided-mark u1 (fx+ k step) step lim))))\n"
+                "(def- count-ones ((u u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+                "  (if (fx>= i n) acc (count-ones u (fx+ i 1) n (fx+ acc (u8-vec-ref u i)))))\n"
+                "(def- rmv-alloc4 ((p0 list) (p1 list) (p2 list) (sel i64) (m i64)) -> (values list list list i64)\n"
+                "  (let ((q0 (if (fx= sel 0) (cons m p0) p0))\n"
+                "        (q1 (if (fx= sel 1) (cons m p1) p1))\n"
+                "        (q2 (if (fx= sel 2) (cons m p2) p2)))\n"
+                "    (values q0 q1 q2 (fx+ m 1))))\n"
+                "(def- rmv-churn ((n i64) (p0 list) (p1 list) (p2 list) (m i64)) -> i64\n"
+                "  (if (fx<= n 0) (fx+ m (fx+ (length p0) (fx+ (length p1) (length p2))))\n"
+                "    (bind (a0 a1 a2 m1) (rmv-alloc4 p0 p1 p2 (fxmod n 3) m)\n"
+                "      (rmv-churn (fx- n 1) a0 a1 a2 m1))))\n"
+                "(def- neg-wrap-oob () -> i64 !try\n"
+                "  (let ((r (xa-try (lambda ()\n"
+                "             (let (((v !i32-vec) (i32-vec-make 8 0)))\n"
+                "               (i32-vec-ref v -9))))))\n"
+                "    (if (vec-ref r 0) 999 (int (vec-ref r 1)))))\n"
+                "(def- neg1-eq-zero ((v i32-vec)) -> i64\n"
+                "  (let ((a (i32-vec-ref v 0)) (b (i32-vec-ref v 1)))\n"
+                "    (fx+ (if (fx= a 0) 100 a) (if (fx= b 0) 10 b))))\n"
+                "(let* (((fb !f64-vec) (f64-vec-make 16 1.0))\n"
+                "       ((fb1 !f64-vec) (f64-pair-step fb 0))\n"
+                "       ((fb2 !f64-vec) (f64-pair-step fb1 0))\n"
+                "       (fsum (int (f64* 100.0 (f64+ (f64-vec-ref fb2 0) (f64-vec-ref fb2 13)))))\n"
+                "       ((u0 !u8-vec) (u8-vec-make 19 1))\n"
+                "       ((u1 !u8-vec) (strided-mark u0 2 3 19))\n"
+                "       ((u2 !u8-vec) (strided-mark u1 5 7 19))\n"
+                "       (uc (count-ones u2 0 19 0))\n"
+                "       (rc (rmv-churn 2500 nil nil nil 0))\n"
+                "       (oo (neg-wrap-oob))\n"
+                "       ((iv !i32-vec) (i32-vec-set (i32-vec-make 2 0) 0 -1))\n"
+                "       (nz (neg1-eq-zero iv)))\n"
+                "  (print (cat (str fsum) \",\" (str uc) \",\" (str rc) \",\" (str oo) \",\" (str nz))))\n"))
+         (_ (write-file f-aln src))
+         (r1 (sh/exec-cmd (list "build/alien" "-O1" "--file" f-aln "--out-elf" f-o1) ""))
+         (r2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-aln "--out-elf" f-o2) ""))
+         (x1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list f-o1) "") r1))
+         (x2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list f-o2) "") r2))
+         (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at x1 0) 0) (fx= (at x2 0) 0)
+                  (equal (at x1 1) (at x2 1))
+                  (equal (s/trim (at x2 1)) "400,11,5000,999,9"))))
+    (if ok
+      (progn (print "[PASS] AWFY R2 soundness: unroll+f64x2-SLP+memfwd, 4x-strided, raw-mv ccw+GC, wrap-oob trap, neg1-movslq (-O1==-O2)") 0)
+      (progn (print-err (cat "[FAIL] AWFY R2 soundness mismatch: r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " o1=" (at x1 1) " o2=" (at x2 1) " err2=" (at x2 2))) 1))))
+
+(def- run-awfy-r2-edge-tests ((work string)) -> i64 (!io !fs !exec)
+  (let* ((f-aln (cat work "/r2_edge.aln"))
+         (f-o1 (cat work "/r2_edge_o1"))
+         (f-o2 (cat work "/r2_edge_o2"))
+         (src (cat
+                ";; Adversarial edge regressions: -0.0/NaN f64x2 SLP, rec-tc entry-derived arg,\n"
+                ";; post-dom >1e15 half-open interval, deep >10-op pure sink DAG, 2-site leaf-loop inline.\n"
+                "(def- f64-neg0-nan ((b !f64-vec)) -> !f64-vec\n"
+                "  (let* ((x (f64-vec-ref b 0)) (y (f64-vec-ref b 1))\n"
+                "         (vx (f64-vec-ref b 2)) (vy (f64-vec-ref b 3))\n"
+                "         (nx (f64+ x vx)) (ny (f64+ y vy))\n"
+                "         ((b1 !f64-vec) (f64-vec-set b 0 nx))\n"
+                "         ((b2 !f64-vec) (f64-vec-set b1 1 ny)))\n"
+                "    b2))\n"
+                "(def- base-id ((y i64)) -> i64 (fx+ y 100))\n"
+                "(def- rec-tc-entry-temp ((n i64) (x i64)) -> i64\n"
+                "  (let ((y (fx+ x 7)))\n"
+                "    (if (fx= n 0) (base-id y)\n"
+                "      (fx+ 1 (rec-tc-entry-temp (fx- n 1) (fx+ x 10))))))\n"
+                "(def- big-halfopen ((x i64)) -> i64\n"
+                "  (if (fx>= x 0) (if (fx<= x 1000000000000000) 1 2) 3))\n"
+                "(def- deep-sink-sel ((a i64) (b i64) (c i64)) -> i64\n"
+                "  (let* ((s1 (if (fx< a b) a b)) (s2 (if (fx> b c) b c)) (s3 (if (fx< a c) c a))\n"
+                "         (d1 (fx+ s1 1)) (d2 (fx+ d1 2)) (d3 (fx+ d2 3)) (d4 (fx+ d3 4))\n"
+                "         (d5 (fx+ d4 5)) (d6 (fx+ d5 6)) (d7 (fx+ d6 7)) (d8 (fx+ d7 8))\n"
+                "         (d9 (fx+ d8 9)) (d10 (fx+ d9 10)) (d11 (fx+ d10 s2)))\n"
+                "    (fx+ d11 s3)))\n"
+                "(def- two-site-leaf ((n i64) (acc i64)) -> i64\n"
+                "  (if (fx<= n 0) acc (two-site-leaf (fx- n 1) (fx+ acc n))))\n"
+                "(def- call-two-sites ((a i64) (b i64)) -> i64\n"
+                "  (fx+ (two-site-leaf a 0) (two-site-leaf b 0)))\n"
+                "(let* (((b0 !f64-vec) (f64-vec-make 4 -0.0))\n"
+                "       ((b1 !f64-vec) (f64-vec-set b0 1 (f64/ 0.0 0.0)))\n"
+                "       ((b2 !f64-vec) (f64-neg0-nan b1))\n"
+                "       (r0 (f64-vec-ref b2 0)) (r1 (f64-vec-ref b2 1))\n"
+                "       ;; -0.0 has 1.0/r0 == -inf < 0.0 (distinguishes -0.0 from +0.0); NaN has (not (f64= r1 r1)).\n"
+                "       (neg0-ok (if (f64< (f64/ 1.0 r0) 0.0) 1 0))\n"
+                "       (nan-ok (if (f64= r1 r1) 0 1))\n"
+                "       (tc (rec-tc-entry-temp 2 3))\n"
+                "       (bh (big-halfopen 2000000000000000))\n"
+                "       (ds (deep-sink-sel 5 2 8))\n"
+                "       (ts (call-two-sites 4 5)))\n"
+                "  (print (cat (str neg0-ok) \",\" (str nan-ok) \",\" (str tc) \",\" (str bh) \",\" (str ds) \",\" (str ts))))\n"))
+         (_ (write-file f-aln src))
+         (r1 (sh/exec-cmd (list "build/alien" "-O1" "--file" f-aln "--out-elf" f-o1) ""))
+         (r2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-aln "--out-elf" f-o2) ""))
+         (x1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list f-o1) "") r1))
+         (x2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list f-o2) "") r2))
+         (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at x1 0) 0) (fx= (at x2 0) 0)
+                  (equal (at x1 1) (at x2 1))
+                  (equal (s/trim (at x2 1)) "1,1,132,2,73,25"))))
+    (if ok
+      (progn (print "[PASS] R2 adversarial edges: -0.0/NaN SLP, rec-tc entry-temp, >1e15 half-open, >10-op sink DAG, 2-site inline") 0)
+      (progn (print-err (cat "[FAIL] R2 adversarial edges: r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " o1=" (at x1 1) " o2=" (at x2 1) " err2=" (at x2 2))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -509,7 +631,9 @@
          (rc4 (run-c4-soundness-tests work))
          (raw (run-awfy-opt-soundness-tests work))
          (rru (run-r1-uiv-refine-tests work))
+         (raw2 (run-awfy-r2-soundness-tests work))
+         (raw3 (run-awfy-r2-edge-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ raw rru))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ raw2 raw3)))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
