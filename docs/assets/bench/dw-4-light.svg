@@ -6,26 +6,26 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">AlienDW: String Filter &amp; Group (Q5)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">T=1 single thread · Lower is better</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">AlienDW</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">3.92 ms</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">3.45 ms</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="79.0" width="9.8" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="79.0" width="8.7" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#57606a">DuckDB</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">18.73 ms</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">17.87 ms</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="117.0" width="46.7" height="11.0" rx="4" fill="#0284c7"/>
+  <rect x="16.0" y="117.0" width="44.9" height="11.0" rx="4" fill="#0284c7"/>
   <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#57606a">Polars</text>
-  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">26.34 ms</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">25.81 ms</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="155.0" width="65.7" height="11.0" rx="4" fill="#b45309"/>
+  <rect x="16.0" y="155.0" width="64.8" height="11.0" rx="4" fill="#b45309"/>
   <text x="16.0" y="186.0" font-size="14.5" font-weight="600" fill="#57606a">DataFusion</text>
-  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">13.10 ms</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">12.86 ms</text>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="193.0" width="32.7" height="11.0" rx="4" fill="#4f46e5"/>
+  <rect x="16.0" y="193.0" width="32.3" height="11.0" rx="4" fill="#4f46e5"/>
   <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#57606a">SQLite</text>
-  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">141.96 ms</text>
+  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">141.01 ms</text>
   <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#475569"/>
   <rect x="16.0" y="256.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">3.34x faster vs DataFusion</text>
-  <text x="193.0" y="293.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">4.78x vs DuckDB · 36x vs SQLite</text>
+  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">3.73x faster vs DataFusion</text>
+  <text x="193.0" y="293.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">5.18x vs DuckDB · 41x vs SQLite</text>
 </svg>
