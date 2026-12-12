@@ -325,8 +325,9 @@ static void dlp_prearm_static_inputs(RtCompiledPlan *pl, int32_t n_in, const RtD
     }
 }
 
-/* Detaches captured register buffers into plan-owned cg_out_bufs and cg_scratch_bufs. */
-static void dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg_h,
+/* Detaches captured register buffers into plan-owned cg_out_bufs and cg_scratch_bufs.
+ * Returns false if scratch capacity RT_PLAN_MAX_CG_BUFS overflowed (overflowed buffers are freed via st). */
+static bool dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg_h,
                                   RtSlot *const *in_ptrs, int32_t n_in) {
     static int detached_for_reg[RT_PLAN_MAX_OPS];
     static bool is_out[RT_PLAN_MAX_OPS];
@@ -361,6 +362,7 @@ static void dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg
         }
     }
     pl->cg_n_out = pl->n_outputs;
+    bool overflow = false;
     for (int i = 0; i < pl->n_ops; ++i) {
         if (is_out[i] || !reg_h[i]) continue;
         RtSlot *rs = rt_lookup_handle(st, reg_h[i]);
@@ -369,8 +371,10 @@ static void dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg
                 pl->cg_scratch_bufs[pl->cg_n_scratch].dev_ptr = rs->dev_ptr;
                 pl->cg_scratch_bufs[pl->cg_n_scratch].alloc_bytes = rs->alloc_bytes;
                 pl->cg_n_scratch++;
+                rs->dev_ptr = 0; rs->alloc_bytes = 0; rs->nbytes = 0;
+            } else {
+                overflow = true;
             }
-            rs->dev_ptr = 0; rs->alloc_bytes = 0; rs->nbytes = 0;
             rt_free_slot_idx(st, rt_handle_slot(reg_h[i]));
         }
         reg_h[i] = 0;
@@ -383,6 +387,7 @@ static void dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg
     if (any_bound) pl->cg_binds++;
     pl->cg_bind_pending = false;
     rt_plan_cg_track_ptrs(pl, in_ptrs, n_in);
+    return !overflow;
 }
 
 /* Restores st->cu_pool from saved_pool; frees isolated capture-pool blocks when safe (not poisoned). */
@@ -558,10 +563,9 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     }
 
     pl->cg_exec = exec;
-    dlp_cg_detach_buffers(st, pl, reg_h, in_ptrs, n_in);
+    bool scratch_overflow = !dlp_cg_detach_buffers(st, pl, reg_h, in_ptrs, n_in);
     rt_plan_cg_patch_attach(st, pl, graph); /* CR11-W5: takes the template graph, closes the log */
     /* Transfer all recycled scratch blocks from our isolated capture pool into pl->cg_scratch_bufs. */
-    bool scratch_overflow = false;
     for (int p = 0; p < st->cu_pool_len; ++p) {
         if (!st->cu_pool[p].dev_ptr) continue;
         if (pl->cg_n_scratch < RT_PLAN_MAX_CG_BUFS) {
@@ -898,7 +902,8 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
                     break;
                 }
             } else {
-                memcpy((void *)(uintptr_t)outputs[j].dev_ptr, os->host_ptr, out_nbytes[j]);
+                void *dst = (void *)(uintptr_t)outputs[j].dev_ptr;
+                if (dst != os->host_ptr) memmove(dst, os->host_ptr, out_nbytes[j]);
             }
         }
     }

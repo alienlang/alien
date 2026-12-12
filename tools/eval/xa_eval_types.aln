@@ -1387,13 +1387,17 @@
        (>= v -9223372036854775808)
        (<= v 9223372036854775807)))
 
-;; Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits.
+;; Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow.
 (def xae-parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     acc
     (let ((c (at s i)))
       (if (and (fx>= c 48) (fx<= c 57))
-        (xae-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        (let ((d (fx- c 48)))
+          (if (or (fx> acc 115292150460684697)
+                  (and (fx= acc 115292150460684697) (fx> d 5)))
+            -1
+            (xae-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
         -1))))
 
 ;; Returns the raw-struct kind ('raw-i64 or 'raw-f64) for a struct tag symbol in smap, or nil for boxed structs and other values.

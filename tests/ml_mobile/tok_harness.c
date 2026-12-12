@@ -136,6 +136,20 @@ static int run_stress_64k(ampk_model *m) {
         hx_puts(2, "[FAIL] tok_harness 65537-byte rejection or output-unchanged invariant failed\n");
         return 0;
     }
+    /* Buffer overlap rejection (direct alias and interior slice) must fail closed without mutating outputs. */
+    if (ampk_tokenize(m, (const uint8_t *)(const void *)g_out, 4u, 0u, g_out, 4, &n, &err) != AMPK_ERR_ARG ||
+        n != -777 || g_out[0] != 0x12345678) {
+        hx_puts(2, "[FAIL] tok_harness overlap rejection failed\n");
+        return 0;
+    }
+    /* On 32-bit targets (wasm32 / ILP32), cap > SIZE_MAX / 4 must reject before cap * sizeof(int32_t) wraps. */
+    if ((size_t)0x40000001u > SIZE_MAX / sizeof(int32_t)) {
+        if (ampk_tokenize(m, (const uint8_t *)(const void *)(g_out + 2), 4u, 0u, g_out, 0x40000001, &n, &err) !=
+                AMPK_ERR_ARG || n != -777 || g_out[0] != 0x12345678) {
+            hx_puts(2, "[FAIL] tok_harness 32-bit cap overflow bypass failed\n");
+            return 0;
+        }
+    }
     /* "a" * 65536 with binary-tree merges a->a2->a4->a8->a16 (id 259) MUST yield exact 4096 x 259. */
     if (ampk_tokenize(m, g_big, AMPK_TOKENIZER_INPUT_CAP, 0u, g_out, AMPK_TOKENIZER_INPUT_CAP, &n, &err) != AMPK_OK ||
         n != 4096) {

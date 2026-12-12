@@ -791,6 +791,14 @@ static void pg_symlinks(void) {
 
 static void pg_writes(void) {
     pg_case(\"write reserved rt.sock\", \"rt.sock\", 7, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write reserved rpc.shm\", \"rpc.shm\", 7, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write reserved bulk-in.bin\", \"bulk-in.bin\", 11, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write reserved bulk-out.bin\", \"bulk-out.bin\", 12, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write reserved bulk-arena-in.bin\", \"bulk-arena-in.bin\", 17, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write reserved bulk-arena-out.bin\", \"bulk-arena-out.bin\", 18, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write reserved bulk-ulbuf-1.bin\", \"bulk-ulbuf-1.bin\", 16, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_abs(\"write abs reserved rpc.shm\", \"sess/rpc.shm\", true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write non-session rpc.shm allowed\", \"sub/rpc.shm\", 11, true, true, NULL, \"sess/sub\");
     pg_case(\"write reserved upload blob\", \"b_1.bin\", 7, true, false, \"ERR_INVALID_ARG\", NULL);
     pg_case(\"write dot-file\", \".lock\", 5, true, false, \"ERR_INVALID_ARG\", NULL);
     pg_abs(\"write into kernel cache\", \"mycache/k.so\", true, false, \"ERR_INVALID_ARG\", NULL);
