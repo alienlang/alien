@@ -695,20 +695,31 @@
                   (res-i (exact-cert-extract s1 boff ctx queries qnorms idx eff kw 0 nil)))
              (finish-qtile! s1 ctx queries qnorms qeff lo b0 bstr (fx+ q 1) m (cons res-i acc))))))))
 
-  ;; Runs L2-tiled certified AVX2 exact top-k over queries[i..hi) in tiles of up to 64 queries against 512-row (256 KiB) slabs.
+  ;; Runs L2-tiled certified AVX2 exact top-k over queries[i..hi) in tiles bounded by min(max-l, 262144) lanes.
   (def- exact-tiled-chunk ((ctx ExactCtx) (queries f32-vec) (qnorms f64-vec)
-                           (i i64) (hi i64) (ei i32-vec) (eu u8-vec)
+                           (i i64) (hi i64) (max-l i64) (ei i32-vec) (eu u8-vec)
                            (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
     (if (fx>= i hi)
       (reverse acc)
-      (let* ((rem (fx- hi i)) (m (if (fx> rem 64) 64 rem))
-             (n (exactctx-n ctx)) (kcand (exactctx-kcand ctx))
-             (blk (if (fx> n 512) 512 n)) (b0 (fx+ blk 8)) (bstr (fx+ 4 (fx* 2 kcand)))
+      (let* ((rem (fx- hi i))
+             (n (exactctx-n ctx))
+             (kcand (exactctx-kcand ctx))
+             (blk (if (fx> n 512) 512 n))
+             (b0 (fx+ blk 8))
+             (bstr (fx+ 4 (fx* 2 kcand)))
+             (cap-lanes (if (fx< max-l 262144) max-l 262144))
+             (m-cap (if (fx> cap-lanes b0) (fx/ (fx- cap-lanes b0) bstr) 1))
+             (m0
+               (cond
+                 ((fx< m-cap 1) 1)
+                 ((fx> m-cap 64) 64)
+                 (t m-cap)))
+             (m (if (fx> rem m0) m0 rem))
              (pq (prep-qtile ctx queries qnorms i 0 m (vec-make m (f32-vec-make 0 0.0)) (f64-vec-make m 0.0)))
              ((s0 !f64-vec) (reset-beams! (f64-vec-make (fx+ b0 (fx* m bstr)) 0.0) b0 bstr kcand 0 m))
              ((s1 !f64-vec) (scan-qtile-rows! s0 ctx (car pq) (cdr pq) 0 n blk b0 bstr m ei eu))
              (acc1 (finish-qtile! s1 ctx queries qnorms (cdr pq) i b0 bstr 0 m acc)))
-        (exact-tiled-chunk ctx queries qnorms (fx+ i m) hi ei eu acc1))))
+        (exact-tiled-chunk ctx queries qnorms (fx+ i m) hi max-l ei eu acc1))))
 
   ;; Runs full-precision f64 exact top-k across queries[i..hi).
   (def- exact-f64-chunk ((mc i64) (data f32-vec) (dnorms f64-vec) (n i64) (dim i64)
@@ -732,13 +743,13 @@
 
   ;; Executes ExactCtx over queries either serially (nt <= 1) or in pmap-vec parallel chunks (bit-exact, L2-tiled).
   (def- run-exact-ctx ((ctx ExactCtx) (queries f32-vec) (qnorms f64-vec) (nq i64) (nt i64)
-                       (_zlanes i64) (_max-l i64)) -> (res/Result (vec (vec AnnHit)) str)
+                       (_zlanes i64) (max-l i64)) -> (res/Result (vec (vec AnnHit)) str)
     (if (or (fx<= nt 1) (fx<= nq 1))
-      (res/Ok (apply vec (exact-tiled-chunk ctx queries qnorms 0 nq (i32-vec-make 0 0) (u8-vec-make 0 0) nil)))
+      (res/Ok (apply vec (exact-tiled-chunk ctx queries qnorms 0 nq max-l (i32-vec-make 0 0) (u8-vec-make 0 0) nil)))
       (let* ((ranges (h/ann-chunk-ranges nq nt))
              (parts (pmap-vec
                       (lambda ((rg (pair i64 i64))) -> (list (vec AnnHit))
-                        (exact-tiled-chunk ctx queries qnorms (car rg) (cdr rg) (i32-vec-make 0 0) (u8-vec-make 0 0) nil))
+                        (exact-tiled-chunk ctx queries qnorms (car rg) (cdr rg) max-l (i32-vec-make 0 0) (u8-vec-make 0 0) nil))
                       ranges)))
         (res/Ok (flatten-exact-chunks parts 0 (len parts) nil)))))
 
