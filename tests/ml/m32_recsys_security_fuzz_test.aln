@@ -7,6 +7,7 @@
 (import sh :as sh)
 (import cli :as cli)
 (import ml.recsys_serve :as rs)
+(import ml.recsys_serve_fs :as rfs)
 (import ml.recsys_serve_codec :as codec)
 (import ml.recsys_serve_bundle :as bundle)
 (import ml.recsys_dataloader :as dl)
@@ -354,8 +355,14 @@
                (c2 (expect-err "recommend-manifest-abs" (rsc/resolve-recommend! tmp "" -1 schema 8)))
                (_w3 (write-file (sh/path-join tmp "manifest.json")
                                 "{\"recommend\":{\"ann_index\":\"sub\\\\evil.idx\",\"candidate_feature\":0}}"))
-               (c3 (expect-err "recommend-manifest-bslash" (rsc/resolve-recommend! tmp "" -1 schema 8))))
-          (fx+ c (fx+ c0 (fx+ c0b (fx+ c0s (fx+ c1 (fx+ c2 c3)))))))))))
+               (c3 (expect-err "recommend-manifest-bslash" (rsc/resolve-recommend! tmp "" -1 schema 8)))
+               (fifo-p (sh/path-join tmp "evil.fifo"))
+               (_mkf (sh/exec-cmd (list "mkfifo" fifo-p) ""))
+               (c4 (expect-err "read-regular-file-fd-fifo-nonblock" (rfs/read-regular-file-fd! fifo-p 1024)))
+               (c4b (expect-err "read-confined-file-fifo-nonblock" (rfs/read-confined-file! tmp "evil.fifo" 1024)))
+               (c5 (expect-err "write-port-file-nul" (rsc/write-port-file! (cat (sh/path-join tmp "p") (bytes-byte 0) "x") 8080)))
+               (c6 (expect-err "write-port-file-trail-slash" (rsc/write-port-file! (cat (sh/path-join tmp "p") "/") 8080))))
+          (fx+ c (fx+ c0 (fx+ c0b (fx+ c0s (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c4b (fx+ c5 c6)))))))))))))))
 
 ;; Tests serve_pool two-phase hot-reload FSM edge cases and recsys_serve_pool LRU handle conservation.
 (def- test-pool-and-reload-fsm () -> i64
