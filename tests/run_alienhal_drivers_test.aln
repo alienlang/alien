@@ -3546,6 +3546,11 @@
 
 ;; Verify xHCI rejects hostile USB Endpoint/Config/Alt-Setting Descriptors, inputd intersect runs in O(1) stack,
 ;; and NVMe pending-write lists stay O(1) stack on 3000 writes.
+;; Build n SensorLaneEnv records for O(1)-stack sensor-lane-retransmit stress testing.
+(def- mk-many-sensor-envs ((i i64) (n i64) (acc (list sens/SensorLaneEnv))) -> (list sens/SensorLaneEnv)
+  (if (fx>= i n) acc
+    (mk-many-sensor-envs (fx+ i 1) n (cons (sens/make-sensorlaneenv (fx+ i 1) 1 1 1 (fx+ i 1) 1 1 1 0) acc))))
+
 (def- test-xhci-ep-and-nvme-stack-regressions () -> (list (pair str bool))
   (let* ((ep0 (mk-xhci-hid-cfg-ep 128 8 0 10))
          (ep-rsv (mk-xhci-hid-cfg-ep 145 8 0 10))
@@ -3580,7 +3585,8 @@
          (rp (nvme-write-stress-loop (nvme/nvme-q-alloc-state qa) (nvme/nvme-q-alloc-queue qa) plan 3000))
          (st-end (nvme/nvme-fs-end-generation (car rp)))
          (st-ret (nvme/nvme-fs-retire-queue-writes st-end 1))
-         (st-rea (nvme/nvme-fs-reattach st-ret 2 3 4)))
+         (st-rea (nvme/nvme-fs-reattach st-ret 2 3 4))
+         (sens-retx (sens/sensor-lane-retransmit (mk-many-sensor-envs 0 5000 nil) 0 50000)))
     (list
       (ck "xhci-ep-rejects-ep0-reserved-zero-mps-and-zero-interval"
           (and (match (xhci/xhci-parse-config-desc ep0 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
@@ -3600,7 +3606,10 @@
       (ck "nvme-3000-writes-pending-list-o1-stack"
           (and (fx= (length (nvme/nvmefsstate-pending st-end)) 3000)
                (fx= (length (nvme/nvmefsstate-pending st-ret)) 3000)
-               (null (nvme/nvmefsstate-pending st-rea)))))))
+               (null (nvme/nvmefsstate-pending st-rea))))
+      (ck "sensor-lane-retransmit-5000-o1-stack"
+          (and (fx= (length (car sens-retx)) 5000)
+               (fx= (length (cdr sens-retx)) 5000))))))
 
 ;; Self-contained USB/HID/inputd/Sensor test entrypoint (unions cleanly with ahal-6-nvme).
 (def run-usb-sensor-tests () -> (vec i64) !io

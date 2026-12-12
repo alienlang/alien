@@ -443,12 +443,20 @@
   (def os-input-queue-new () -> UiQueue
     (make-uiqueue 1 1 nil 0 0))
 
+  ;; Reverse-prepend queued events rev onto tail in O(1) stack.
+  (def- rev-app-queued ((rev (list UiQueued)) (tail (list UiQueued))) -> (list UiQueued)
+    (if (null rev) tail (rev-app-queued (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive loop behind drop-oldest-move (O(1) stack).
+  (def- drop-oldest-move-loop ((qs (list UiQueued)) (pre (list UiQueued))) -> (list UiQueued)
+    (cond
+      ((null qs) (reverse pre))
+      ((fx= (uievent-kind (uiqueued-event (car qs))) (EV-PTR-MOVE)) (rev-app-queued pre (cdr qs)))
+      (t (drop-oldest-move-loop (cdr qs) (cons (car qs) pre)))))
+
   ;; The queued events without their oldest PTR-MOVE.
   (def- drop-oldest-move ((qs (list UiQueued))) -> (list UiQueued)
-    (cond
-      ((null qs) nil)
-      ((fx= (uievent-kind (uiqueued-event (car qs))) (EV-PTR-MOVE)) (cdr qs))
-      (t (cons (car qs) (drop-oldest-move (cdr qs))))))
+    (drop-oldest-move-loop qs nil))
 
   ;; True when some queued event is a PTR-MOVE.
   (def- any-move-p ((qs (list UiQueued))) -> bool
@@ -678,9 +686,13 @@
   (def os-input-key-mints-p ((keys-before UiKeys) (ev UiEvent) (r UiRoute)) -> bool
     (os-input-key-mints-p-ex keys-before ev r nil))
 
+  ;; Tail-recursive loop taking first n tokens of ts (O(1) stack).
+  (def- take-tokens-loop ((ts (list UiGesture)) (n i64) (acc (list UiGesture))) -> (list UiGesture)
+    (if (or (null ts) (fx<= n 0)) (reverse acc) (take-tokens-loop (cdr ts) (fx- n 1) (cons (car ts) acc))))
+
   ;; The first n tokens of ts.
   (def- take-tokens ((ts (list UiGesture)) (n i64)) -> (list UiGesture)
-    (if (or (null ts) (fx<= n 0)) nil (cons (car ts) (take-tokens (cdr ts) (fx- n 1)))))
+    (take-tokens-loop ts n nil))
 
   ;; Mint a token into instance (dom, gen)'s 64-token ring, evicting oldest.
   (def os-input-gesture-mint ((g UiGestures) (boot i64) (dom i64) (gen i64) (sid i64) (fep i64) (dep i64) (t-ms i64)
@@ -697,17 +709,21 @@
   (def- find-token ((ts (list UiGesture)) (h i64)) -> (? UiGesture)
     (cond ((null ts) nil) ((fx= (uigesture-handle (car ts)) h) (car ts)) (t (find-token (cdr ts) h))))
 
+  ;; Tail-recursive loop marking token h consumed in ts (O(1) stack).
+  (def- consume-loop ((ts (list UiGesture)) (h i64) (acc (list UiGesture))) -> (list UiGesture)
+    (if (null ts)
+      (reverse acc)
+      (let* ((tk (car ts))
+             (ntk (if (fx= (uigesture-handle tk) h)
+                    (make-uigesture h (uigesture-boot-id tk) (uigesture-dom tk) (uigesture-gen tk) (uigesture-surface-id tk)
+                                    (uigesture-focus-epoch tk) (uigesture-display-epoch tk) (uigesture-t-ms tk)
+                                    (uigesture-input-seq tk) t)
+                    tk)))
+        (consume-loop (cdr ts) h (cons ntk acc)))))
+
   ;; ts with token h marked consumed.
   (def- consume ((ts (list UiGesture)) (h i64)) -> (list UiGesture)
-    (if (null ts)
-      nil
-      (let ((tk (car ts)))
-        (cons (if (fx= (uigesture-handle tk) h)
-                (make-uigesture h (uigesture-boot-id tk) (uigesture-dom tk) (uigesture-gen tk) (uigesture-surface-id tk)
-                                (uigesture-focus-epoch tk) (uigesture-display-epoch tk) (uigesture-t-ms tk)
-                                (uigesture-input-seq tk) t)
-                tk)
-              (consume (cdr ts) h)))))
+    (consume-loop ts h nil))
 
   ;; Consume instance (dom, gen)'s token h under Root 10: ERR_PERM for unknown, foreign, cross-generation or
   ;; evicted handle; ERR_RIGHTS when Root 10 denies; consumes on success.

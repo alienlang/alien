@@ -237,16 +237,22 @@
             (t (res/Ok (make-wsenvelope kind (fx= (fxand flags 1) 1) (sub raw 6 n)))))))))
 
   ;; Compute exact encoded delivery-unit byte cost for a text/binary message of payload-len bytes:
-  ;; payload_len + 6 * ceil(max(1, payload_len) / 65530) (Section 5.2).
+  ;; payload_len + 6 * ceil(max(1, payload_len) / 65530) (Section 5.2), saturating safely at 61-bit max.
   (def os-net-ws-encoded-msg-cost ((payload-len i64)) -> i64
     (if (fx<= payload-len 0)
       (WS-ENV-HDR-LEN)
-      (let ((chunks (fx/ (fx+ payload-len (fx- (WS-MAX-CHUNK-PAYLOAD) 1)) (WS-MAX-CHUNK-PAYLOAD))))
-        (fx+ payload-len (fx* (WS-ENV-HDR-LEN) chunks)))))
+      (let* ((mx 1152921504606846975)
+             (chunks (fx+ (fx/ (fx- payload-len 1) (WS-MAX-CHUNK-PAYLOAD)) 1))
+             (hdr (fx* (WS-ENV-HDR-LEN) chunks)))
+        (if (fx> hdr (fx- mx payload-len)) mx (fx+ payload-len hdr)))))
 
   ;; Compute exact encoded delivery-unit byte cost for a Close frame: 6 + close_payload_len (Section 5.2).
   (def os-net-ws-encoded-close-cost ((close-payload-len i64)) -> i64
-    (fx+ (WS-ENV-HDR-LEN) close-payload-len))
+    (let ((mx 1152921504606846975))
+      (cond
+        ((fx<= close-payload-len 0) (WS-ENV-HDR-LEN))
+        ((fx> close-payload-len (fx- mx (WS-ENV-HDR-LEN))) mx)
+        (t (fx+ (WS-ENV-HDR-LEN) close-payload-len)))))
 
   ;; Split a validated message into <= 64 KiB symmetric 6-byte encoded delivery chunks.
   (def- chunk-msg-loop ((kind i64) (msg str) (off i64) (total i64) (acc (list str))) -> (list str)
