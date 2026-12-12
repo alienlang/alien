@@ -380,7 +380,7 @@ func xaoCertOpInfo(_ op: Any?) -> Any? {
 func xaoCertExprListOkP(_ args: Any?, _ vmap: Any?, _ shadow: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xaoCertExprOkP(args.0, vmap, shadow) != nil {
+    } else if (xaoCertExprOkP(args.0, vmap, shadow)) != nil {
         return xaoCertExprListOkP(args.1, vmap, shadow)
     } else {
         return nil
@@ -393,11 +393,11 @@ func xaoCertLetBindsOkP(_ binds: Any?, _ vmap: Any?, _ shadow: Any?, _ seqP: Any
         return (true, vmapOut, shadowOut)
     } else {
         let b = binds.0
-        if !(pairp(b) && xaoListLenEq(b, 2) != nil) {
+        if !(pairp(b) && (xaoListLenEq(b, 2)) != nil) {
             return (nil, vmapOut, shadowOut)
         } else {
             let vs = xaoBindVarSym(b)
-            if (vs == nil || vs == "__xa_nil_sym" || !(xaoCertExprOkP(cadr(b), vmap, shadow) != nil)) {
+            if (vs == nil || vs == "__xa_nil_sym" || !((xaoCertExprOkP(cadr(b), vmap, shadow)) != nil)) {
                 return (nil, vmapOut, shadowOut)
             } else {
                 let vm1 = vmapOut.merging([vs: true]) { _, new in new }
@@ -428,10 +428,10 @@ func xaoCertExprOkP(_ expr: Any?, _ vmap: Any?, _ shadow: Any?) -> Any? {
         let hd = expr.0
         let args = expr.1
         if ((hd == "let" || hd == "let*") &&
-            xaoListLenEq(expr, 3) != nil &&
+            (xaoListLenEq(expr, 3)) != nil &&
             xaoProperListP(cadr(expr)) != nil) {
             let (ok, vm2, sh2) = xaoCertLetBindsOkP(cadr(expr), vmap, shadow, hd == "let*", vmap, shadow)
-            return (ok != nil && xaoCertExprOkP(nth(2, expr), vm2, sh2) != nil)
+            return (ok != nil && (xaoCertExprOkP(nth(2, expr), vm2, sh2)) != nil)
         } else if (shadow.index(forKey: hd) != nil) {
             return nil
         } else if hd == "list" {
@@ -439,8 +439,8 @@ func xaoCertExprOkP(_ expr: Any?, _ vmap: Any?, _ shadow: Any?) -> Any? {
         } else {
             let info = xaoCertOpInfo(hd)
             return (info != nil &&
-                xaoListLenEq(args, info.0) != nil &&
-                xaoCertExprListOkP(args, vmap, shadow) != nil)
+                (xaoListLenEq(args, info.0)) != nil &&
+                (xaoCertExprListOkP(args, vmap, shadow)) != nil)
         }
     }
 }
@@ -451,7 +451,7 @@ private func xaoCertOneStepReplaysP(_ sfrom: Any?, _ sto: Any?, _ srule: Any?, _
     if sfrom == sto {
         return true
     } else if (lawMap != nil &&
-        xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, nil, vshadow, intVars, "untyped", tctx) != nil) {
+        (xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, nil, vshadow, intVars, "untyped", tctx)) != nil) {
         return true
     } else if !(pairp(sfrom) &&
         pairp(sto) &&
@@ -499,8 +499,8 @@ private func xaoCertStepsOkPCtx(_ steps: Any?, _ vmap: Any?, _ shadow: Any?, _ i
         let srule = nth(2, st)
         let sdir = nth(3, st)
         if ((srule == "const-fold" || (bmap.index(forKey: srule) != nil)) &&
-            xaoCertExprOkP(sfrom, vmap, shadow) != nil &&
-            xaoCertExprOkP(sto, vmap, shadow) != nil &&
+            (xaoCertExprOkP(sfrom, vmap, shadow)) != nil &&
+            (xaoCertExprOkP(sto, vmap, shadow)) != nil &&
             (lawMap == nil ||
                 xaoCertOneStepReplaysP(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawMap, tctx))) {
             return xaoCertStepsOkPCtx(steps.1, vmap, shadow, intVars, lawMap, bmap, tctx)
@@ -522,7 +522,7 @@ private func xaoCertArgPcertsOkPCtx(_ origs: Any?, _ opts: Any?, _ pcs: Any?, _ 
     } else if (origs == nil || opts == nil || pcs == nil) {
         return nil
     } else {
-        if xaoCertPcertOkPCtx(origs.0, opts.0, pcs.0, vmap, shadow, intVars, lawMap, bmap, tctx) != nil {
+        if (xaoCertPcertOkPCtx(origs.0, opts.0, pcs.0, vmap, shadow, intVars, lawMap, bmap, tctx)) != nil {
             return xaoCertArgPcertsOkPCtx(origs.1, opts.1, pcs.1, vmap, shadow, intVars, lawMap, bmap, tctx)
         } else {
             return nil
@@ -550,7 +550,7 @@ private func xaoCertBcertsOkPCtx(_ bcerts: Any?, _ vmap: Any?, _ shadow: Any?, _
             let rp = bc[3]
             if (vs == nil ||
                 vs == "__xa_nil_sym" ||
-                !(xaoCertPcertOkPCtx(ro, rn, rp, vmap, shadow, evalIv, lawMap, bmap, tctx) != nil)) {
+                !((xaoCertPcertOkPCtx(ro, rn, rp, vmap, shadow, evalIv, lawMap, bmap, tctx)) != nil)) {
                 return (nil, vmapOut, shadowOut, ivOut)
             } else {
                 let vm1 = vmapOut.merging([vs: true]) { _, new in new }
@@ -584,18 +584,18 @@ func xaoCertBcertsOkP(_ bcerts: Any?, _ vmap: Any?, _ shadow: Any?, _ seqP: Any?
 /// Decide whether a structured proof certificate can be emitted as a complete sorry-free Lean 4 proof under `tctx`.
 private func xaoCertPcertOkPCtx(_ orig: Any?, _ opt: Any?, _ pcert: Any?, _ vmap: Any?, _ shadow: Any?, _ intVars: Any?, _ lawMap: Any?, _ bmap: Any?, _ tctx: Any?) -> Any? {
     if pcert == nil {
-        return (orig == opt && xaoCertExprOkP(orig, vmap, shadow) != nil)
+        return (orig == opt && (xaoCertExprOkP(orig, vmap, shadow)) != nil)
     } else {
         let tag = pcert[0]
         if tag == "steps" {
-            return (xaoCertExprOkP(orig, vmap, shadow) != nil &&
-                xaoCertExprOkP(opt, vmap, shadow) != nil &&
-                xaoCertStepsOkPCtx(pcert[1], vmap, shadow, intVars, lawMap, bmap, tctx) != nil)
+            return ((xaoCertExprOkP(orig, vmap, shadow)) != nil &&
+                (xaoCertExprOkP(opt, vmap, shadow)) != nil &&
+                (xaoCertStepsOkPCtx(pcert[1], vmap, shadow, intVars, lawMap, bmap, tctx)) != nil)
         } else if (tag == "let*" || tag == "let") {
             return (pairp(orig) &&
                 pairp(opt) &&
-                xaoListLenEq(orig, 3) != nil &&
-                xaoListLenEq(opt, 3) != nil &&
+                (xaoListLenEq(orig, 3)) != nil &&
+                (xaoListLenEq(opt, 3)) != nil &&
                 ({
                     let (ok, vm2, sh2, iv2) = xaoCertBcertsOkPCtx(
                         pcert[1],
@@ -611,13 +611,13 @@ private func xaoCertPcertOkPCtx(_ orig: Any?, _ opt: Any?, _ pcert: Any?, _ vmap
                         tctx
                     )
                     return (ok != nil &&
-                        xaoCertPcertOkPCtx(nth(2, orig), nth(2, opt), pcert[2], vm2, sh2, iv2, lawMap, bmap, tctx) != nil)
+                        (xaoCertPcertOkPCtx(nth(2, orig), nth(2, opt), pcert[2], vm2, sh2, iv2, lawMap, bmap, tctx)) != nil)
                 }()) != nil)
         } else if tag == "app" {
-            return (xaoCertExprOkP(orig, vmap, shadow) != nil &&
-                xaoCertExprOkP(opt, vmap, shadow) != nil &&
-                xaoCertArgPcertsOkPCtx(pcert[2], pcert[3], pcert[4], vmap, shadow, intVars, lawMap, bmap, tctx) != nil &&
-                xaoCertStepsOkPCtx(pcert[5], vmap, shadow, intVars, lawMap, bmap, tctx) != nil)
+            return ((xaoCertExprOkP(orig, vmap, shadow)) != nil &&
+                (xaoCertExprOkP(opt, vmap, shadow)) != nil &&
+                (xaoCertArgPcertsOkPCtx(pcert[2], pcert[3], pcert[4], vmap, shadow, intVars, lawMap, bmap, tctx)) != nil &&
+                (xaoCertStepsOkPCtx(pcert[5], vmap, shadow, intVars, lawMap, bmap, tctx)) != nil)
         } else {
             return nil
         }
@@ -679,7 +679,7 @@ func xaoPredJoin(_ p1: Any?, _ p2: Any?, _ cTotal: Any?) -> Any? {
 func xaoCertAllTotalP(_ args: Any?, _ pmap: Any?, _ shadow: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xaoPredIsTotalP(xaoCertInferPred(args.0, pmap, shadow)) != nil {
+    } else if (xaoPredIsTotalP(xaoCertInferPred(args.0, pmap, shadow))) != nil {
         return xaoCertAllTotalP(args.1, pmap, shadow)
     } else {
         return nil
@@ -716,7 +716,7 @@ func xaoCertInferPred(_ expr: Any?, _ pmap: XaoSymAnyMap, _ shadow: XaoShadowSet
         if (shadow.index(forKey: op) != nil) {
             return nil
         } else if xaoFixOpP(op) != nil {
-            if xaoListLenEq(args, 2) != nil {
+            if (xaoListLenEq(args, 2)) != nil {
                 if (xaoCertInferPred(nth(0, args), pmap, shadow) == "tfix" &&
                     xaoCertInferPred(nth(1, args), pmap, shadow) == "tfix") {
                     return "tfix"
@@ -727,7 +727,7 @@ func xaoCertInferPred(_ expr: Any?, _ pmap: XaoSymAnyMap, _ shadow: XaoShadowSet
                 return nil
             }
         } else if (op == "+" || op == "-" || op == "*") {
-            if xaoListLenEq(args, 2) != nil {
+            if (xaoListLenEq(args, 2)) != nil {
                 let p0 = xaoCertInferPred(nth(0, args), pmap, shadow)
                 let p1 = xaoCertInferPred(nth(1, args), pmap, shadow)
                 if (xaoPredIsTintP(p0) != nil && xaoPredIsTintP(p1) != nil) {
@@ -741,12 +741,12 @@ func xaoCertInferPred(_ expr: Any?, _ pmap: XaoSymAnyMap, _ shadow: XaoShadowSet
                 return nil
             }
         } else if op == "list" {
-            if xaoCertAllTotalP(args, pmap, shadow) != nil {
+            if (xaoCertAllTotalP(args, pmap, shadow)) != nil {
                 return "tlist"
             } else {
                 return "list"
             }
-        } else if (op == "cons" && xaoListLenEq(args, 2) != nil) {
+        } else if (op == "cons" && (xaoListLenEq(args, 2)) != nil) {
             let pa = xaoCertInferPred(nth(0, args), pmap, shadow)
             let pd = xaoCertInferPred(nth(1, args), pmap, shadow)
             if (xaoPredIsTotalP(pa) != nil && pd == "tlist") {
@@ -758,13 +758,13 @@ func xaoCertInferPred(_ expr: Any?, _ pmap: XaoSymAnyMap, _ shadow: XaoShadowSet
             } else {
                 return nil
             }
-        } else if (op == "reverse" && xaoListLenEq(args, 1) != nil) {
-            if xaoPredIsTotalP(xaoCertInferPred(nth(0, args), pmap, shadow)) != nil {
+        } else if (op == "reverse" && (xaoListLenEq(args, 1)) != nil) {
+            if (xaoPredIsTotalP(xaoCertInferPred(nth(0, args), pmap, shadow))) != nil {
                 return "tlist"
             } else {
                 return "list"
             }
-        } else if (op == "append" && xaoListLenEq(args, 2) != nil) {
+        } else if (op == "append" && (xaoListLenEq(args, 2)) != nil) {
             let pa = xaoCertInferPred(nth(0, args), pmap, shadow)
             let pb = xaoCertInferPred(nth(1, args), pmap, shadow)
             if (xaoPredIsTotalP(pa) != nil && pb == "tlist") {
@@ -776,36 +776,36 @@ func xaoCertInferPred(_ expr: Any?, _ pmap: XaoSymAnyMap, _ shadow: XaoShadowSet
             } else {
                 return nil
             }
-        } else if (op == "if" && xaoListLenEq(args, 3) != nil) {
+        } else if (op == "if" && (xaoListLenEq(args, 3)) != nil) {
             return xaoPredJoin(
                 xaoCertInferPred(nth(1, args), pmap, shadow),
                 xaoCertInferPred(nth(2, args), pmap, shadow),
                 xaoPredIsTotalP(xaoCertInferPred(nth(0, args), pmap, shadow))
             )
         } else if ((op == "not" || op == "null" || op == "pairp" || op == "numberp") &&
-            xaoListLenEq(args, 1) != nil) {
-            if xaoPredIsTotalP(xaoCertInferPred(nth(0, args), pmap, shadow)) != nil {
+            (xaoListLenEq(args, 1)) != nil) {
+            if (xaoPredIsTotalP(xaoCertInferPred(nth(0, args), pmap, shadow))) != nil {
                 return "total"
             } else {
                 return nil
             }
-        } else if ((op == "and" || op == "or" || op == "equal") && xaoListLenEq(args, 2) != nil) {
-            if (xaoPredIsTotalP(xaoCertInferPred(nth(0, args), pmap, shadow)) != nil &&
-                xaoPredIsTotalP(xaoCertInferPred(nth(1, args), pmap, shadow)) != nil) {
+        } else if ((op == "and" || op == "or" || op == "equal") && (xaoListLenEq(args, 2)) != nil) {
+            if ((xaoPredIsTotalP(xaoCertInferPred(nth(0, args), pmap, shadow))) != nil &&
+                (xaoPredIsTotalP(xaoCertInferPred(nth(1, args), pmap, shadow))) != nil) {
                 return "total"
             } else {
                 return nil
             }
-        } else if (xaoTotalCmpFixOpP(op) != nil && xaoListLenEq(args, 2) != nil) {
+        } else if (xaoTotalCmpFixOpP(op) != nil && (xaoListLenEq(args, 2)) != nil) {
             if (xaoCertInferPred(nth(0, args), pmap, shadow) == "tfix" &&
                 xaoCertInferPred(nth(1, args), pmap, shadow) == "tfix") {
                 return "total"
             } else {
                 return nil
             }
-        } else if (xaoTotalCmpIntOpP(op) != nil && xaoListLenEq(args, 2) != nil) {
-            if (xaoPredIsTintP(xaoCertInferPred(nth(0, args), pmap, shadow)) != nil &&
-                xaoPredIsTintP(xaoCertInferPred(nth(1, args), pmap, shadow)) != nil) {
+        } else if (xaoTotalCmpIntOpP(op) != nil && (xaoListLenEq(args, 2)) != nil) {
+            if ((xaoPredIsTintP(xaoCertInferPred(nth(0, args), pmap, shadow))) != nil &&
+                (xaoPredIsTintP(xaoCertInferPred(nth(1, args), pmap, shadow))) != nil) {
                 return "total"
             } else {
                 return nil
@@ -996,7 +996,7 @@ private func xaoEmitCertOneStepCtx(_ sfrom: Any?, _ sto: Any?, _ srule: Any?, _ 
     let vshadow = xaoShadowAddSyms(mapKeys(vmap), shadow)
     if sfrom == sto {
         return ("rfl", ctr)
-    } else if xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, nil, vshadow, intVars, "untyped", tctx) != nil {
+    } else if (xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, nil, vshadow, intVars, "untyped", tctx)) != nil {
         return (xaoEmitCertRootStep(srule, sdir, lawMap), ctr)
     } else if !(pairp(sfrom) && pairp(sto) && symbolp(sfrom.0) && sfrom.0 == sto.0) {
         return ("rfl", ctr)
@@ -1203,7 +1203,7 @@ func xaoCertLetGuardTactic(_ pk: Any?, _ rn: Any?, _ shadow: Any?) -> String {
     let lem = ({
         if (pairp(rn) &&
             symbolp(rn.0) &&
-            xaoListLenEq(rn, 3) != nil &&
+            (xaoListLenEq(rn, 3)) != nil &&
             !(shadow.index(forKey: rn.0) != nil)) {
             return xaoCertClosureLemma(pk, rn.0)
         } else {
@@ -1545,9 +1545,9 @@ func xaoEmitDefunCert(_ rec: [Any], _ lawMap: XaoLawMap, _ bmap: XaoSymSet, _ se
     let tctx = (Int64(rec.count) > 10 ? rec[10] : nil)
     if (chg == nil ||
         ok == nil ||
-        !(xaoListLenEqFast(origBody, 1) != nil) ||
-        !(xaoListLenEqFast(optBody, 1) != nil) ||
-        !(xaoListLenEqFast(bodyCerts, 1) != nil)) {
+        !((xaoListLenEqFast(origBody, 1)) != nil) ||
+        !((xaoListLenEqFast(optBody, 1)) != nil) ||
+        !((xaoListLenEqFast(bodyCerts, 1)) != nil)) {
         return ("", seenThms)
     } else {
         let (pok, binders, vmap, pmap) = xaoBuildParamCertEnvs(params, allowBig, [:], nil, [:], [:])
@@ -1558,7 +1558,7 @@ func xaoEmitDefunCert(_ rec: [Any], _ lawMap: XaoLawMap, _ bmap: XaoSymSet, _ se
             let eOpt = optBody.0
             let pc = bodyCerts.0
             if (eOrig == eOpt ||
-                !(xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx) != nil)) {
+                !((xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx)) != nil)) {
                 return ("", seenThms)
             } else {
                 let baseThm = "opt_" + xaoLeanIdent(fname) + "_sound"

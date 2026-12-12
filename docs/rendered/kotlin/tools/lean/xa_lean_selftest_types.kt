@@ -52,7 +52,7 @@ fun xalStTaNegsRefutedP(leanBin: Any?, tmpDir: Any?, resMap: Any?, keys: Any?, u
             val kp = keys.first
             val rx = xalStGetLeanRes(leanBin, tmpDir, resMap, kp[0], kp[1], usePre)
             return (xalStNegBatchOkP(rx, kp[2]) &&
-                xalStTaNegsRefutedP(leanBin, tmpDir, resMap, keys.second, usePre) != null)
+                (xalStTaNegsRefutedP(leanBin, tmpDir, resMap, keys.second, usePre)) != null)
         }
     }
 }
@@ -74,36 +74,36 @@ fun xalStPrepTypesAudit(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                 return listOf("done", null, "positive suite failed to extract: " + leanCode)
             } else {
                 val ppath = tmpDir + "/types_audit.lean"
-                val hasSpecs = (xalStrContainsP(leanCode, "theorem opt_clamp_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem nr_dec_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem down_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem res_or_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem pt2_x0_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem or_guard_twin_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem u8_ref_set_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem i32_ref_set_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem or_guard_multi_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem law_or_guard_g_59") != null &&
-                    xalStrContainsP(leanCode, "theorem opt_diff_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_pick_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_ung_first_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_scrut_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_or_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_irref_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_struct_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_nested_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_fall") != null &&
-                    xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_hit") != null &&
-                    xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_fall") != null &&
-                    xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_hit") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_let_rhs_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_outer_scrut_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_take_pos_spec") != null &&
-                    xalStrContainsP(leanCode, "def guard_take_pos_rec_typed") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_count_a_spec") != null &&
-                    xalStrContainsP(leanCode, "def guard_count_a_rec_typed") != null &&
-                    xalStrContainsP(leanCode, "theorem guard_cd_spec") != null)
-                val noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != null)
+                val hasSpecs = ((xalStrContainsP(leanCode, "theorem opt_clamp_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem nr_dec_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem down_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem res_or_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem pt2_x0_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem or_guard_twin_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem u8_ref_set_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem i32_ref_set_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem or_guard_multi_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_or_guard_g_59")) != null &&
+                    (xalStrContainsP(leanCode, "theorem opt_diff_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_pick_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_ung_first_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_scrut_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_or_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_irref_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_struct_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_nested_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_fall")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_hit")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_fall")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_hit")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_let_rhs_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_outer_scrut_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_take_pos_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def guard_take_pos_rec_typed")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_count_a_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def guard_count_a_rec_typed")) != null &&
+                    (xalStrContainsP(leanCode, "theorem guard_cd_spec")) != null)
+                val noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != null)
                 val nr = run {
                     writeFile(ppath, leanCode)
                     xalStPrepNegBatches(xalStTaKernelNegs(), tmpDir, "TaNeg", 0L, null, null)
@@ -327,9 +327,9 @@ fun xalStPrepT7Types(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
             } else {
                 val p = tmpDir + "/t7_parity.lean"
                 val full = leanCode + xalStLeanModelScope("T7ParityTest") + "\ntheorem st_t7_eval :\n" + "    T7ParityTest.opt_or .nil (.int 9) = .int 9 ∧\n" + "    T7ParityTest.opt_or (.int 5) (.int 9) = .int 5 ∧\n" + "    T7ParityTest.opt_collapse (.int 3) .nil = .pair (.int 3) .nil ∧\n" + "    T7ParityTest.opt_collapse .nil (.int 4) = .pair (.int 4) .nil ∧\n" + "    T7ParityTest.tup_first (T7ParityTest.mk_tup (.int 7) (.str \"hi\")) = .int 7 ∧\n" + "    T7ParityTest.tup_singleton (.int 11) = .vec [.int 11] ∧\n" + "    T7ParityTest.bump_e (.int 41) = .int 42 ∧\n" + "    T7ParityTest.lam_apply (.int 3) (.int 4) = .int 7 ∧\n" + "    T7ParityTest.lam_untyped_ret (.int 5) (.int 6) = .int 11 ∧\n" + "    T7ParityTest.use_bind (.int 10) (.int 20) = .int 30 ∧\n" + "    T7ParityTest.use_mvlet_mixed (.int 12) (.int 30) = .int 42 ∧\n" + "    T7ParityTest.use_mod_call (.int 8) = .vec [.int 8, .str \"ok\"] ∧\n" + "    T7ParityTest.c2_tup_len (.vec [.str \"not-an-int\", .int 99]) = .int 0 ∧\n" + "    T7ParityTest.c3_bind_noguard (.str \"bad\") = .int 42 ∧\n" + "    T7ParityTest.c4_opt_ret .nil = .nil ∧\n" + "    T7ParityTest.c4_opt_ret (.int 7) = .int 7 ∧\n" + "    T7ParityTest.make_rawpt (.int 1) (.int 2) = .rawStruct 0 \"__struct_rawpt\" [.int 1, .int 2] ∧\n" + "    T7ParityTest.raw_pt_get (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 1 ∧\n" + "    T7ParityTest.raw_pt_get (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.int 9)) = .int 9 ∧\n" + "    T7ParityTest.raw_pt_vec (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n" + "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n" + "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .nil ∧\n" + "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 0) = .sym \"__struct_rawpt\" ∧\n" + "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int (-1)) = .int 2 ∧\n" + "    T7ParityTest.aAt (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) = .int 1 ∧\n" + "    T7ParityTest.aVecGetOr (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 5) (.int 99) = .int 99 ∧\n" + "    T7ParityTest.make_optwrap .nil (.vec [.int 1, .str \"a\"]) = .vec [.sym \"__struct_optwrap\", .nil, .vec [.int 1, .str \"a\"]] := by model_decide\n" + "theorem st_t7_raw_eq :\n" + "    T7ParityTest.aEqual (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.aEqual (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.aStr (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .str \"#(__struct_rawpt 1 2)\" := by simp <;> model_decide\n" + "#print axioms st_t7_eval\n" + "#print axioms st_t7_raw_eq\n"
-                val noSorrySrc = !(xalStrContainsP(full, "sorry") != null)
-                val noEffIo = !(xalStrContainsP(leanCode, "def eff_io_e") != null)
-                val noSpawn = !(xalStrContainsP(leanCode, "def spawn_job") != null)
+                val noSorrySrc = !((xalStrContainsP(full, "sorry")) != null)
+                val noEffIo = !((xalStrContainsP(leanCode, "def eff_io_e")) != null)
+                val noSpawn = !((xalStrContainsP(leanCode, "def spawn_job")) != null)
                 val nr = run {
                     writeFile(p, full)
                     xalStPrepNegBatches(xalStT7KernelNegs(), tmpDir, "T7Neg", 0L, null, null)
@@ -369,7 +369,7 @@ fun xalStFinishT7Types(leanBin: Any?, tmpDir: Any?, prep: Any?, resMap: Any?, us
             val out = nth(1L, ex)
             val err = nth(2L, ex)
             val noSorryAx = xalStNoSorryAxP(out, err)
-            val noWarn = (!(xalStrContainsP(out, "warning") != null) && !(xalStrContainsP(err, "warning") != null))
+            val noWarn = (!((xalStrContainsP(out, "warning")) != null) && !((xalStrContainsP(err, "warning")) != null))
             val kernOk = xalStTaNegsRefutedP(leanBin, tmpDir, resMap, nkeys, usePre)
             val pass = (rc == 0L &&
                 noSorrySrc != null &&
@@ -420,13 +420,13 @@ fun xalStPrepR6(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                 return listOf("done", null, "R6 positive suite failed to extract: " + leanCode)
             } else {
                 val ppath = tmpDir + "/r6_audit.lean"
-                val hasSpecs = (xalStrContainsP(leanCode, "theorem tree_leaf_r6_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem case_int_r6_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem case_str_r6_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem cond_bool_r6_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem letstar_multi_r6_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem wrap_or_r6_spec") != null)
-                val noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != null)
+                val hasSpecs = ((xalStrContainsP(leanCode, "theorem tree_leaf_r6_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem case_int_r6_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem case_str_r6_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem cond_bool_r6_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem letstar_multi_r6_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem wrap_or_r6_spec")) != null)
+                val noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != null)
                 writeFile(ppath, leanCode)
                 return listOf(
                     "run",
@@ -558,19 +558,19 @@ fun xalStPrepW8(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                 return listOf("done", null, "W8 positive suite failed to extract: " + leanCode)
             } else {
                 val ppath = tmpDir + "/w8_audit.lean"
-                val hasSpecs = (xalStrContainsP(leanCode, "theorem w8_exhaustive_wild_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem w8_col_wild_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem w8_dup_ctor_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem w8_guarded_fall_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_raw_quote") != null &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_veclit") != null &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_case_hit") != null &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_param_fall") != null &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_guard_param_fall") != null &&
-                    xalStrContainsP(leanCode, "theorem law_true_r18_member_data") != null &&
-                    xalStrContainsP(leanCode, "theorem law_true_r18_assoc_data") != null &&
-                    xalStrContainsP(leanCode, "theorem law_true_r18_case_later") != null)
-                val noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != null)
+                val hasSpecs = ((xalStrContainsP(leanCode, "theorem w8_exhaustive_wild_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem w8_col_wild_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem w8_dup_ctor_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem w8_guarded_fall_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_raw_quote")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_veclit")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_case_hit")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_param_fall")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_guard_param_fall")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_true_r18_member_data")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_true_r18_assoc_data")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_true_r18_case_later")) != null)
+                val noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != null)
                 val nr = run {
                     writeFile(ppath, leanCode)
                     xalStPrepNegBatches(xalStW8KernelNegs(), tmpDir, "W8Neg", 0L, null, null)
@@ -805,24 +805,24 @@ fun xalStPrepT9aTypes(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                 return listOf("done", null, "T9A positive suite failed to extract: " + leanCode)
             } else {
                 val p = tmpDir + "/t9a_parity.lean"
-                val hasModel = (xalStrContainsP(leanCode, "aIsUnion") != null &&
-                    xalStrContainsP(leanCode, "aGuardUnion") != null &&
-                    xalStrContainsP(leanCode, "aIsPid") != null &&
-                    xalStrContainsP(leanCode, "if aIsPid ") != null &&
-                    xalStrContainsP(leanCode, "theorem list_or_ref1_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem list_or_ref2_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem list_or_ref3_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem u_dedup_same_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem u_dedup_syn_spec") != null)
-                val noEffRest = (!(xalStrContainsP(leanCode, "def eff_rest_typed") != null) &&
-                    !(xalStrContainsP(leanCode, "def eff_rest_union") != null) &&
-                    !(xalStrContainsP(leanCode, "def eff_rest_bare_list") != null) &&
-                    !(xalStrContainsP(leanCode, "def eff_rest_alias") != null) &&
-                    !(xalStrContainsP(leanCode, "def eff_rest_untyped") != null) &&
-                    !(xalStrContainsP(leanCode, "def t9amod_m_log_rest") != null))
-                val noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != null)
+                val hasModel = ((xalStrContainsP(leanCode, "aIsUnion")) != null &&
+                    (xalStrContainsP(leanCode, "aGuardUnion")) != null &&
+                    (xalStrContainsP(leanCode, "aIsPid")) != null &&
+                    (xalStrContainsP(leanCode, "if aIsPid ")) != null &&
+                    (xalStrContainsP(leanCode, "theorem list_or_ref1_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem list_or_ref2_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem list_or_ref3_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem u_dedup_same_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem u_dedup_syn_spec")) != null)
+                val noEffRest = (!((xalStrContainsP(leanCode, "def eff_rest_typed")) != null) &&
+                    !((xalStrContainsP(leanCode, "def eff_rest_union")) != null) &&
+                    !((xalStrContainsP(leanCode, "def eff_rest_bare_list")) != null) &&
+                    !((xalStrContainsP(leanCode, "def eff_rest_alias")) != null) &&
+                    !((xalStrContainsP(leanCode, "def eff_rest_untyped")) != null) &&
+                    !((xalStrContainsP(leanCode, "def t9amod_m_log_rest")) != null))
+                val noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != null)
                 val prelude = xalEmitPreludeBody()
-                val noEscapes = !(xalStAnyContainsP(prelude, listOf("\nopaque ", "\naxiom ", "sorry")) != null)
+                val noEscapes = !((xalStAnyContainsP(prelude, listOf("\nopaque ", "\naxiom ", "sorry"))) != null)
                 val nr = run {
                     writeFile(p, leanCode + xalStT9aModelObligations())
                     xalStPrepNegBatches(xalStT9aKernelNegs(), tmpDir, "T9ANeg", 0L, null, null)
@@ -1066,29 +1066,29 @@ private fun xalStPrepT9bTypes(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                 return listOf("done", null, "T9B positive suite failed to extract: " + leanCode)
             } else {
                 val p = tmpDir + "/t9b_parity.lean"
-                val hasModel = (xalStrContainsP(leanCode, "aIsVecLen 3") != null &&
-                    xalStrContainsP(leanCode, "aIsI64VecLen 4") != null &&
-                    xalStrContainsP(leanCode, "aIsI32VecLen 4") != null &&
-                    xalStrContainsP(leanCode, "aIsU8VecLen 4") != null &&
-                    xalStrContainsP(leanCode, "aIsF32VecLen 4") != null &&
-                    xalStrContainsP(leanCode, "aIsF64VecLen 4") != null &&
-                    xalStrContainsP(leanCode, ".length = 4") != null &&
-                    xalStrContainsP(leanCode, "def get3_bare_typed") != null &&
-                    xalStrContainsP(leanCode, "theorem get3_spec_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem len4_i64_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem set_get3_i64_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem compose_get3_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem compose_mk4_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem i32_add4_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem u8_last4_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem f32_add4_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem f64_len4_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem use_mod_v4_spec") != null)
-                val noEffIo = (!(xalStrContainsP(leanCode, "def run_io_router") != null) &&
-                    !(xalStrContainsP(leanCode, "def run_io_pipe") != null) &&
-                    !(xalStrContainsP(leanCode, "def run_io_alias") != null) &&
-                    !(xalStrContainsP(leanCode, "def t9bmod_m_run_io") != null))
-                val noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != null)
+                val hasModel = ((xalStrContainsP(leanCode, "aIsVecLen 3")) != null &&
+                    (xalStrContainsP(leanCode, "aIsI64VecLen 4")) != null &&
+                    (xalStrContainsP(leanCode, "aIsI32VecLen 4")) != null &&
+                    (xalStrContainsP(leanCode, "aIsU8VecLen 4")) != null &&
+                    (xalStrContainsP(leanCode, "aIsF32VecLen 4")) != null &&
+                    (xalStrContainsP(leanCode, "aIsF64VecLen 4")) != null &&
+                    (xalStrContainsP(leanCode, ".length = 4")) != null &&
+                    (xalStrContainsP(leanCode, "def get3_bare_typed")) != null &&
+                    (xalStrContainsP(leanCode, "theorem get3_spec_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem len4_i64_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem set_get3_i64_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem compose_get3_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem compose_mk4_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem i32_add4_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem u8_last4_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem f32_add4_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem f64_len4_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_mod_v4_spec")) != null)
+                val noEffIo = (!((xalStrContainsP(leanCode, "def run_io_router")) != null) &&
+                    !((xalStrContainsP(leanCode, "def run_io_pipe")) != null) &&
+                    !((xalStrContainsP(leanCode, "def run_io_alias")) != null) &&
+                    !((xalStrContainsP(leanCode, "def t9bmod_m_run_io")) != null))
+                val noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != null)
                 val nr = run {
                     writeFile(p, leanCode)
                     xalStPrepNegBatches(xalStT9bKernelNegs(), tmpDir, "T9BNeg", 0L, null, null)
@@ -1430,41 +1430,41 @@ private fun xalStPrepT9cTraits(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? 
             } else {
                 val p = tmpDir + "/t9c_parity.lean"
                 val thms = xalStCountOcc(leanCode, "\ntheorem ", 0L, 0L)
-                val hasModel = (xalStrContainsP(leanCode, "def __xat_impl_ord9_i64_cmp9") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_ord9_bool_cmp9") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_ord9_str_cmp9") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_width9_str_width9") != null &&
-                    xalStrContainsP(leanCode, "theorem __xat_impl_ord9_i64_cmp9_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem __xat_impl_width9_i64_width9_spec") != null &&
-                    xalStrContainsP(leanCode, "def pick9__xat_i64_i64") != null &&
-                    xalStrContainsP(leanCode, "def pick9__xat_str_str") != null &&
-                    xalStrContainsP(leanCode, "theorem pick9__xat_bool_str_spec") != null &&
-                    xalStrContainsP(leanCode, "def width_of9__xat_bool") != null &&
-                    xalStrContainsP(leanCode, "def eff_pick9__xat_i64") != null &&
-                    xalStrContainsP(leanCode, "theorem use_cmp9_i64_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem use_pick9_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem use_let9_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem use_cond9_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem use_thread9_spec") != null &&
-                    xalStrContainsP(leanCode, "def mx9__xat_i64") != null &&
-                    xalStrContainsP(leanCode, "theorem mx9__xat_i64_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem __xat_impl_eqv9_i64_same9_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem plain_mx9_spec") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_ord9_score9_cmp9") != null &&
-                    xalStrContainsP(leanCode, "theorem __xat_impl_ord9_score9_cmp9_spec") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_ord9_lvl9_cmp9") != null &&
-                    xalStrContainsP(leanCode, "theorem use_field_recv9_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem use_ctor_recv9_spec") != null &&
-                    xalStrContainsP(leanCode, "def bigger9__xat_score9") != null &&
-                    xalStrContainsP(leanCode, "def head_cmp9__xat_score9") != null &&
-                    xalStrContainsP(leanCode, "AVal.sym \"cmp9\"") != null)
-                val noPoly = (!(xalStrContainsP(leanCode, "def cmp9 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def width9 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def pick9 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def same9 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def mx9 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def width_of9 ") != null))
-                val noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != null)
+                val hasModel = ((xalStrContainsP(leanCode, "def __xat_impl_ord9_i64_cmp9")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_ord9_bool_cmp9")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_ord9_str_cmp9")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_width9_str_width9")) != null &&
+                    (xalStrContainsP(leanCode, "theorem __xat_impl_ord9_i64_cmp9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem __xat_impl_width9_i64_width9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def pick9__xat_i64_i64")) != null &&
+                    (xalStrContainsP(leanCode, "def pick9__xat_str_str")) != null &&
+                    (xalStrContainsP(leanCode, "theorem pick9__xat_bool_str_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def width_of9__xat_bool")) != null &&
+                    (xalStrContainsP(leanCode, "def eff_pick9__xat_i64")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_cmp9_i64_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_pick9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_let9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_cond9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_thread9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def mx9__xat_i64")) != null &&
+                    (xalStrContainsP(leanCode, "theorem mx9__xat_i64_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem __xat_impl_eqv9_i64_same9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem plain_mx9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_ord9_score9_cmp9")) != null &&
+                    (xalStrContainsP(leanCode, "theorem __xat_impl_ord9_score9_cmp9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_ord9_lvl9_cmp9")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_field_recv9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_ctor_recv9_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def bigger9__xat_score9")) != null &&
+                    (xalStrContainsP(leanCode, "def head_cmp9__xat_score9")) != null &&
+                    (xalStrContainsP(leanCode, "AVal.sym \"cmp9\"")) != null)
+                val noPoly = (!((xalStrContainsP(leanCode, "def cmp9 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def width9 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def pick9 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def same9 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def mx9 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def width_of9 ")) != null))
+                val noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != null)
                 val nr = run {
                     writeFile(p, leanCode)
                     xalStPrepNegBatches(xalStT9cKernelNegs(), tmpDir, "T9CNeg", 0L, null, null)
@@ -1830,38 +1830,38 @@ private fun xalStPrepT11Intnum(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? 
             } else {
                 val p = tmpDir + "/t11_intnum.lean"
                 val thms = xalStCountOcc(leanCode, "\ntheorem ", 0L, 0L)
-                val hasModel = (xalStrContainsP(leanCode, "(aGuardTy (aIsInt ") != null &&
-                    xalStrContainsP(leanCode, "(aGuardTy (aIsNum ") != null &&
-                    xalStrContainsP(leanCode, "theorem i_add_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem i_big_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem widen_i64_spec") != null &&
-                    xalStrContainsP(leanCode, "_h_fix61_0 : -1152921504606846976") != null &&
-                    xalStrContainsP(leanCode, "theorem widen_call_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem widen_let_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem law_law_t11_big") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_m11z2feq11_i64_eq11") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_i64_cmp11") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_i64_ne11") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_str_ne11") != null &&
-                    xalStrContainsP(leanCode, "theorem __xat_impl_m11z2ford11_i64_ne11_spec") != null &&
-                    xalStrContainsP(leanCode, "def n11_use_super11__xat_i64") != null &&
-                    xalStrContainsP(leanCode, "theorem m11_priv11_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem law_law_t11_modsuper") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20i64z29_cmp4") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20strz29_cmp4") != null &&
-                    xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20z28listz20strz29z29_cmp4") != null &&
-                    xalStrContainsP(leanCode, "theorem use_nested_spec") != null)
-                val noFix61Int = (!(xalStrContainsP(
+                val hasModel = ((xalStrContainsP(leanCode, "(aGuardTy (aIsInt ")) != null &&
+                    (xalStrContainsP(leanCode, "(aGuardTy (aIsNum ")) != null &&
+                    (xalStrContainsP(leanCode, "theorem i_add_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem i_big_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem widen_i64_spec")) != null &&
+                    (xalStrContainsP(leanCode, "_h_fix61_0 : -1152921504606846976")) != null &&
+                    (xalStrContainsP(leanCode, "theorem widen_call_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem widen_let_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_law_t11_big")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_m11z2feq11_i64_eq11")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_i64_cmp11")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_i64_ne11")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_str_ne11")) != null &&
+                    (xalStrContainsP(leanCode, "theorem __xat_impl_m11z2ford11_i64_ne11_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def n11_use_super11__xat_i64")) != null &&
+                    (xalStrContainsP(leanCode, "theorem m11_priv11_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem law_law_t11_modsuper")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20i64z29_cmp4")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20strz29_cmp4")) != null &&
+                    (xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20z28listz20strz29z29_cmp4")) != null &&
+                    (xalStrContainsP(leanCode, "theorem use_nested_spec")) != null)
+                val noFix61Int = (!((xalStrContainsP(
                         leanCode,
                         "def i_add (__xal_var_x : AVal) (__xal_var_y : AVal) : AVal :=\n  (aGuard (aIn61"
-                    ) != null) &&
-                    !(xalStrContainsP(leanCode, "def ibox_get (__xal_var_b : AVal) : AVal :=\n  (aGuard (aIn61") != null))
-                val noPoly = (!(xalStrContainsP(leanCode, "def cmp11 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def eq11 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def ne11 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def use_super11 ") != null) &&
-                    !(xalStrContainsP(leanCode, "def cmp4 ") != null))
-                val noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != null)
+                    )) != null) &&
+                    !((xalStrContainsP(leanCode, "def ibox_get (__xal_var_b : AVal) : AVal :=\n  (aGuard (aIn61")) != null))
+                val noPoly = (!((xalStrContainsP(leanCode, "def cmp11 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def eq11 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def ne11 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def use_super11 ")) != null) &&
+                    !((xalStrContainsP(leanCode, "def cmp4 ")) != null))
+                val noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != null)
                 val nr = run {
                     writeFile(p, leanCode)
                     xalStPrepNegBatches(xalStT11KernelNegs(), tmpDir, "T11Neg", 0L, null, null)
@@ -2170,7 +2170,7 @@ private fun xalStPrepareAll(specs: Any?, leanBin: Any?, tmpDir: Any?, njobs: Lon
 // Build the prelude, extract and check suites independently, then report in stable suite order.
 // !caps: (!io !fs !exec !actors !try)
 fun xalRunSelfTestSuites(leanBin: Any?, tmpDir: Any?, njobs: Long, threads: Long): Any? {
-    val preOk = (leanBin == null || xalStBuildPrelude(leanBin, tmpDir, njobs, threads) != null)
+    val preOk = (leanBin == null || (xalStBuildPrelude(leanBin, tmpDir, njobs, threads)) != null)
     if (!(preOk != null)) {
         return Pair(null, 0L)
     } else {

@@ -299,10 +299,10 @@ fun xaDwcClsLea(s: Any?, j: Any?, len: Any?, m: Any?, rex: Any?): Any? {
     val dst = xaDwcMreg(m, rex)
     val w = !((rex and 8L) == 0L)
     when {
-        (w != null && dst == 4L && xaDwcMemRbpP(s, j, rex) != null) -> {
+        (w != null && dst == 4L && (xaDwcMemRbpP(s, j, rex)) != null) -> {
             return xaDwcPk(len, 16L, xaDwcMemDisp(s, j))
         }
-        (w != null && dst == 4L && xaDwcMemRspP(s, j, rex) != null) -> {
+        (w != null && dst == 4L && (xaDwcMemRspP(s, j, rex)) != null) -> {
             val d = xaDwcMemDisp(s, j)
             if (d < 0L) {
                 return xaDwcPk(len, 3L, 0L - d)
@@ -310,7 +310,7 @@ fun xaDwcClsLea(s: Any?, j: Any?, len: Any?, m: Any?, rex: Any?): Any? {
                 return xaDwcPk(len, 4L, d)
             }
         }
-        (w != null && dst == 5L && xaDwcMemRspP(s, j, rex) != null) -> {
+        (w != null && dst == 5L && (xaDwcMemRspP(s, j, rex)) != null) -> {
             return xaDwcPk(len, 17L, xaDwcMemDisp(s, j))
         }
         else -> {
@@ -752,7 +752,7 @@ fun xaDwcDecVexBody(s: Any?, st: Any?, i: Any?, end: Any?, rex: Any?, mp: Any?, 
             if (msz < 0L) {
                 return 0L
             } else {
-                val e = (j + msz) + (if (xaDwcVexImmP(mp, op) != null) 1L else 0L)
+                val e = (j + msz) + (if ((xaDwcVexImmP(mp, op)) != null) 1L else 0L)
                 if (e > end) {
                     return 0L
                 } else {
@@ -1685,7 +1685,7 @@ fun xaDwcFnRows(s: Any?, off: Any?, fnlen: Any?, seed: Any?, a64: Any?): Any? {
             }
         }
     }
-    if (!(dec.first != null) || !(xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, a64) != null)) {
+    if (!(dec.first != null) || !((xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, a64)) != null)) {
         return null
     } else {
         val pts = xaDwcDedup(xaDwcMergeAsc(Pair(0L, xaDwcEvPoints(evs, fnlen, null)), tgts, null), -1L, null)
@@ -1724,7 +1724,7 @@ fun xaDwcCsScan(evs: Any?, phase: Any?, sp: Any?, end: Any?, acc: Any?, tgts: An
             !(adj != null) -> {
                 return xaDwcCsResult(acc)
             }
-            xaDwcCsTargetInP(tgts, ev.first) != null -> {
+            (xaDwcCsTargetInP(tgts, ev.first)) != null -> {
                 return null
             }
             (phase == 1L && k == 5L) -> {

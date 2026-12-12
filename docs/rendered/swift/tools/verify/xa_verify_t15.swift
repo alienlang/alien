@@ -76,7 +76,7 @@ private func xanT15FindSym(_ stk: Any?, _ needle: String) -> Any? {
         }
     } else if (symbolp(stk.0) &&
         stk.0 != nil &&
-        xanStrContainsP(stringDowncase(String(stk.0)), needle) != nil) {
+        (xanStrContainsP(stringDowncase(String(stk.0)), needle)) != nil) {
         return stk.0
     } else {
         return xanT15FindSym(stk.1, needle)
@@ -202,7 +202,8 @@ private func xanT15NestedRecP(_ ty: Any?, _ rc: Any?, _ top: Bool, _ depth: Int6
         return !top
     } else if (symbolp(ty) && ty != nil) {
         let s = stringDowncase(String(ty))
-        return ((!top && (rc[0].index(forKey: s) != nil)) || (!top && stringEqAt(s, 0, xanT15RecPfx()) != nil))
+        return ((!top && (rc[0].index(forKey: s) != nil)) ||
+            (!top && (stringEqAt(s, 0, xanT15RecPfx())) != nil))
     } else if (pairp(ty) && ty.0 == "quote") {
         return nil
     } else if (pairp(ty) && xanProperListP(ty) != nil) {
@@ -782,17 +783,17 @@ private func xanT15RwForm(_ e: Any?, _ wenv: Any?, _ want: Any?) -> Any? {
     let hd = e.0
     if (wenv[0].index(forKey: hd) != nil) {
         return xanT15RwGeneric(e, wenv)
-    } else if member(hd, ["let", "let*", "par-let"]) != nil {
+    } else if (member(hd, ["let", "let*", "par-let"])) != nil {
         return xanT15RwLet(e, wenv, want)
-    } else if member(hd, ["bind", "mv-let", "match", "case"]) != nil {
+    } else if (member(hd, ["bind", "mv-let", "match", "case"])) != nil {
         return xanT15RwScoped(e, wenv, want)
     } else if hd == "lambda" {
         return xanT15RwLambda(e, wenv)
-    } else if member(hd, ["if", "progn", "when", "unless"]) != nil {
+    } else if (member(hd, ["if", "progn", "when", "unless"])) != nil {
         return xanT15RwCtl(e, wenv, want)
     } else if hd == "cond" {
         return xanT15RwCond(e, wenv, want)
-    } else if member(hd, ["funcall", "apply"]) != nil {
+    } else if (member(hd, ["funcall", "apply"])) != nil {
         let r = xanT15RwGeneric(e, wenv)
         if r[0] == nil {
             return r
@@ -835,7 +836,7 @@ func xanT15EnvNone(_ syms: Any?, _ env: Any?) -> Any? {
 private func xanT15RwScoped(_ e: Any?, _ wenv: Any?, _ want: Any?) -> Any? {
     if !(pairp(e.1) && pairp(cddr(e))) {
         return xanT15RwGeneric(e, wenv)
-    } else if member(e.0, ["bind", "mv-let"]) != nil {
+    } else if (member(e.0, ["bind", "mv-let"])) != nil {
         let pr = xanT15RwExpr(nth(2, e), wenv, nil)
         if pr[0] == nil {
             return pr
@@ -938,7 +939,7 @@ private func xanT15RwCtl(_ e: Any?, _ wenv: Any?, _ want: Any?) -> Any? {
             let head = (e.0 == "progn" ? ["progn"] : [e.0, c[1]])
             let rest = (e.0 == "progn" ? e.1 : cddr(e))
             let r = xanT15RwTails(rest, wenv, want, e.0 == "if", nil, nil)
-            let implicitNil = (member(e.0, ["when", "unless"]) != nil || (e.0 == "if" && n == 3))
+            let implicitNil = ((member(e.0, ["when", "unless"])) != nil || (e.0 == "if" && n == 3))
             if r[0] == nil {
                 return r
             } else {
@@ -1135,7 +1136,7 @@ private func xanT15RwLambda(_ e: Any?, _ wenv: Any?) -> Any? {
     if !(pairp(e.1) && xanProperListP(cadr(e)) != nil) {
         return xanT15RwGeneric(e, wenv)
     } else {
-        let hasRet = (pairp(cddr(e)) && xanArrowSymP(nth(2, e)) != nil && pairp(cddr(e).1))
+        let hasRet = (pairp(cddr(e)) && (xanArrowSymP(nth(2, e))) != nil && pairp(cddr(e).1))
         let want = (hasRet != nil ? xanT15TyRec(nth(3, e), wenv[1]) : nil)
         let head = (hasRet != nil ? ["lambda", cadr(e), nth(2, e), nth(3, e)] : ["lambda", cadr(e)])
         let body = (hasRet != nil ? cddr(e).1.1 : cddr(e))
@@ -1185,7 +1186,7 @@ private func xanT15RwCallArgs(_ `as`: Any?, _ pts: Any?, _ wenv: Any?, _ f: Any?
         if r[0] == nil {
             return r
         } else if (xanT15ReckP(k) && !(k == want)) {
-            return xanT15Bad("Unmodelled record operation: record value passed as argument " + String(i) + " of " + String(f) + (stringp(want) ? " at another record shape" : ""))
+            return xanT15Bad("Unmodelled record operation: record value passed as argument " + String(i) + " of " + String(f) + ((stringp(want) ? " at another record shape" : "")))
         } else if (stringp(want) && k == "clo") {
             return xanT15Bad("Unmodelled record operation: record obtained from a closure result (argument " + String(i) + " of " + String(f) + ")")
         } else {
@@ -1300,26 +1301,26 @@ private func xanT15RwRecop(_ e: Any?, _ wenv: Any?) -> Any? {
 /// Dispatch one record operation by its (case-folded) builtin name.
 private func xanT15RecopOn(_ op: Any?, _ rx: Any?, _ ri: Any?, _ rest: Any?, _ wenv: Any?) -> Any? {
     let s = stringDowncase(String(op))
-    if member(op, ["map-merge"]) != nil {
+    if (member(op, ["map-merge"])) != nil {
         return xanT15OpMerge(rx, ri, rest, wenv)
-    } else if member(op, ["len", "map-len"]) != nil {
+    } else if (member(op, ["len", "map-len"])) != nil {
         return xanT15OpLen(rx, ri, rest)
-    } else if member(op, ["map-keys", "map-vals"]) != nil {
+    } else if (member(op, ["map-keys", "map-vals"])) != nil {
         return xanT15Bad("Unmodelled record operation: " + s + " of a record")
     } else if !(pairp(rest) && xanT15LitKey(rest.0) != nil) {
         return xanT15Bad("Unmodelled record operation: dynamic key in " + s)
     } else {
         let k = xanT15LitKey(rest.0)
         let f = xanT15FieldOf(ri, k)
-        if (f == nil && !(ri[1] != nil) && !(member(op, ["put", "map-put"]) != nil)) {
+        if (f == nil && !(ri[1] != nil) && !((member(op, ["put", "map-put"])) != nil)) {
             return xanT15Bad("Unmodelled record operation: undeclared key " + k + " of an open record in " + s)
-        } else if member(op, ["get", "map-get"]) != nil {
+        } else if (member(op, ["get", "map-get"])) != nil {
             return xanT15OpGet(rx, ri, f, k, rest.1)
-        } else if member(op, ["get-or", "map-get-or"]) != nil {
+        } else if (member(op, ["get-or", "map-get-or"])) != nil {
             return xanT15OpGetOr(rx, ri, f, k, rest.1, wenv)
-        } else if member(op, ["has", "map-has"]) != nil {
+        } else if (member(op, ["has", "map-has"])) != nil {
             return xanT15OpHas(rx, ri, f, rest.1)
-        } else if member(op, ["put", "map-put"]) != nil {
+        } else if (member(op, ["put", "map-put"])) != nil {
             return xanT15OpPut(rx, ri, f, k, rest.1, wenv)
         } else {
             return xanT15OpDel(rx, ri, f, k, rest.1)
@@ -1343,7 +1344,7 @@ private func xanT15NoKey(_ ri: Any?, _ k: String) -> Any? {
 
 /// Struct name of a canonicalized field type that is itself a record, else nil.
 private func xanT15SnameOf(_ ty: Any?) -> Any? {
-    if (symbolp(ty) && ty != nil && stringEqAt(String(ty), 0, xanT15RecPfx()) != nil) {
+    if (symbolp(ty) && ty != nil && (stringEqAt(String(ty), 0, xanT15RecPfx())) != nil) {
         return String(ty)
     } else {
         return nil
@@ -1732,7 +1733,7 @@ private func xanT15RwContracts(_ xs: Any?, _ wenv: Any?, _ rk: Any?, _ acc: Any?
 /// Rewrite one def: bind its parameters, rewrite contracts and body, add the refinement contracts of record
 /// parameters and of a record return, and keep every record value inside record-typed positions.
 func xanT15RecDef(_ f: Any?, _ rc: Any?, _ sigs: Any?) -> Any? {
-    if !(xanProperListP(f) != nil && xanProperListLen(f) >= 4 && xanProperListP(nth(2, f)) != nil) {
+    if !(xanProperListP(f) != nil && xanProperListLen(f) >= 4 && (xanProperListP(nth(2, f))) != nil) {
         return xanT15Ok(f, nil)
     } else {
         let ps = nth(2, f)
@@ -1834,7 +1835,7 @@ private func xanT15CollectSigs(_ forms: Any?, _ sigs: Any?) -> Any? {
         if (pairp(f) &&
             xanDefHeadP(f.0) != nil &&
             xanProperListLen(f) >= 4 &&
-            xanProperListP(nth(2, f)) != nil) {
+            (xanProperListP(nth(2, f))) != nil) {
             let hdr = cadr(f)
             let nm = (pairp(hdr) ? hdr.0 : hdr)
             let sp = xanT15SplitTail(cddr(f).1)
@@ -1843,7 +1844,7 @@ private func xanT15CollectSigs(_ forms: Any?, _ sigs: Any?) -> Any? {
                 forms.1,
                 (symbolp(nm) ? sigs.merging([stringDowncase(String(nm)): [xanT15ParamTys(nth(2, f), nil), rt]]) { _, new in new } : sigs)
             )
-        } else if (pairp(f) && member(f.0, ["struct", "defstruct"]) != nil && pairp(f.1) && symbolp(cadr(f))) {
+        } else if (pairp(f) && (member(f.0, ["struct", "defstruct"])) != nil && pairp(f.1) && symbolp(cadr(f))) {
             return xanT15CollectSigs(forms.1, xanT15StructSigs(cadr(f), cddr(f), sigs))
         } else {
             return xanT15CollectSigs(forms.1, sigs)
@@ -1883,12 +1884,12 @@ private func xanT15RecForms(_ forms: Any?, _ rc: Any?, _ sigs: Any?, _ acc: Any?
             } else {
                 return xanT15RecForms(forms.1, rc, sigs, (r[1], acc))
             }
-        } else if (pairp(f) && member(f.0, ["impl", "trait"]) != nil && pairp(f.1)) {
+        } else if (pairp(f) && (member(f.0, ["impl", "trait"])) != nil && pairp(f.1)) {
             let skip = ({
                 if (f.0 == "impl" &&
                     pairp(cddr(f)) &&
                     pairp(nth(2, f)) &&
-                    !(xanDefHeadP((nth(2, f)).0) != nil) &&
+                    !((xanDefHeadP((nth(2, f)).0)) != nil) &&
                     !(xanT15KwP((nth(2, f)).0))) {
                     return 3
                 } else {
@@ -1929,7 +1930,7 @@ func xanT15Dropn(_ xs: Any?, _ n: Int64) -> Any? {
 private func xanT15StructRefRec(_ forms: Any?, _ rc: Any?) -> Any? {
     if forms == nil {
         return nil
-    } else if (pairp(forms.0) && member(forms.0.0, ["struct", "defstruct", "data"]) != nil) {
+    } else if (pairp(forms.0) && (member(forms.0.0, ["struct", "defstruct", "data"])) != nil) {
         let bad = xanT15RefRecIn(cddr(forms.0), rc)
         if bad == nil {
             return xanT15StructRefRec(forms.1, rc)
@@ -2057,7 +2058,7 @@ private func xanT15SpaceDecls(_ forms: Any?) -> Any? {
     } else {
         let f = forms.0
         let hit = ({
-            if member(f.0, ["struct", "defstruct", "data", "type", "newtype"]) != nil {
+            if (member(f.0, ["struct", "defstruct", "data", "type", "newtype"])) != nil {
                 return xanT15SpaceIn([cadr(f)])
             } else if f.0 == "trait" {
                 return xanT15SpaceIn([cadr(f), xanT15AssocNames(cddr(f))])
@@ -2414,7 +2415,7 @@ private func xanT15ChkSupers(_ ss: Any?, _ tps: Any?, _ tn: String) -> Any? {
 private func xanT15AllIn(_ xs: Any?, _ ys: Any?) -> Bool {
     if xs == nil {
         return true
-    } else if member(xs.0, ys) != nil {
+    } else if (member(xs.0, ys)) != nil {
         return xanT15AllIn(xs.1, ys)
     } else {
         return nil
@@ -2491,7 +2492,7 @@ private func xanT15WildP(_ aty: Any?) -> Bool {
 func xanT15Match(_ pty: Any?, _ aty: Any?, _ vars: Any?, _ bm: Any?, _ assocs: Any?) -> Any? {
     if xanT15WildP(aty) {
         return (true, bm)
-    } else if (symbolp(pty) && pty != nil && member(String(pty), vars) != nil) {
+    } else if (symbolp(pty) && pty != nil && (member(String(pty), vars)) != nil) {
         if !(bm.index(forKey: String(pty)) != nil) {
             return (true, bm.merging([String(pty): aty]) { _, new in new })
         } else if xanT15Tkey(bm[String(pty)]) == xanT15Tkey(aty) {
@@ -2744,7 +2745,7 @@ private func xanT15Pdecls(_ ds: Any?, _ acc: Any?) -> Any? {
 private func xanT15PatVars(_ ps: Any?, _ vars: Any?, _ acc: Any?) -> Any? {
     if !pairp(ps) {
         return acc
-    } else if (symbolp(ps.0) && ps.0 != nil && member(String(ps.0), vars) != nil) {
+    } else if (symbolp(ps.0) && ps.0 != nil && (member(String(ps.0), vars)) != nil) {
         return xanT15PatVars(ps.1, vars, (String(ps.0), acc))
     } else if pairp(ps.0) {
         return xanT15PatVars(ps.1, vars, xanT15PatVars(ps.0.1, vars, acc))
@@ -2768,7 +2769,7 @@ private func xanT15FirstDup(_ xs: Any?, _ seen: [String: Bool]) -> Any? {
 private func xanT15AnchoredP(_ ps: Any?, _ vars: Any?) -> Bool {
     if !pairp(ps) {
         return nil
-    } else if (symbolp(ps.0) && member(String(ps.0), vars) != nil) {
+    } else if (symbolp(ps.0) && (member(String(ps.0), vars)) != nil) {
         return xanT15AnchoredP(ps.1, vars)
     } else {
         return true
@@ -2966,10 +2967,10 @@ private func xanT15MaBody(_ e: Any?, _ fn: Any?) -> Any? {
         return e
     } else if e.0 == "quote" {
         return e
-    } else if (member(e.0, ["let", "let*"]) != nil && pairp(e.1) && xanProperListP(cadr(e)) != nil) {
+    } else if ((member(e.0, ["let", "let*"])) != nil && pairp(e.1) && xanProperListP(cadr(e)) != nil) {
         return (e.0, (xanT15MaBinders(cadr(e), fn), xanT15MaBodyList(cddr(e), fn)))
     } else if (e.0 == "lambda" && pairp(e.1) && xanProperListP(cadr(e)) != nil) {
-        return ("lambda", (xanT15MaParams(cadr(e), fn), ((pairp(cddr(e)) && xanArrowSymP(nth(2, e)) != nil && pairp(cddr(e).1)) ? (nth(2, e), (fn(nth(3, e)), xanT15MaBodyList(cddr(e).1.1, fn))) : xanT15MaBodyList(cddr(e), fn))))
+        return ("lambda", (xanT15MaParams(cadr(e), fn), ((pairp(cddr(e)) && (xanArrowSymP(nth(2, e))) != nil && pairp(cddr(e).1)) ? (nth(2, e), (fn(nth(3, e)), xanT15MaBodyList(cddr(e).1.1, fn))) : xanT15MaBodyList(cddr(e), fn))))
     } else {
         return (e.0, xanT15MaBodyList(e.1, fn))
     }
@@ -2988,9 +2989,9 @@ private func xanT15MaBinders(_ bs: Any?, _ fn: Any?) -> Any? {
 
 /// Two impl target positions unify (a bare impl variable unifies with anything).
 private func xanT15UnifyPos(_ p: Any?, _ q: Any?, _ vp: Any?, _ vq: Any?) -> Bool {
-    if (symbolp(p) && p != nil && member(String(p), vp) != nil) {
+    if (symbolp(p) && p != nil && (member(String(p), vp)) != nil) {
         return true
-    } else if (symbolp(q) && q != nil && member(String(q), vq) != nil) {
+    } else if (symbolp(q) && q != nil && (member(String(q), vq)) != nil) {
         return true
     } else if (pairp(p) && pairp(q) && p.0 == q.0 && xanProperListLen(p) == xanProperListLen(q)) {
         return xanT15UnifyList(p.1, q.1, vp, vq)
@@ -3222,7 +3223,7 @@ private func xanT15LegacyOnlyP(_ cs: Any?, _ vars: Any?, _ gt: Any?) -> Bool {
         !(cs.0.0 == "=") &&
         !(gt[0].index(forKey: stringDowncase(String(cs.0.0))) != nil) &&
         symbolp(cadr(cs.0)) &&
-        member(String(cadr(cs.0)), vars) != nil) {
+        (member(String(cadr(cs.0)), vars)) != nil) {
         return xanT15LegacyOnlyP(cs.1, vars, gt)
     } else {
         return nil
@@ -3403,7 +3404,7 @@ private func xanT15ExtInsts(_ args: Any?, _ vars: Any?, _ s: Any?, _ `is`: Any?,
 private func xanT15ExtLegacy(_ v: String, _ s: Any?, _ keys: Any?, _ acc: Any?) -> Any? {
     if keys == nil {
         return acc
-    } else if stringEqAt(keys.0, 0, "ctor:") != nil {
+    } else if (stringEqAt(keys.0, 0, "ctor:")) != nil {
         return xanT15ExtLegacy(v, s, keys.1, acc)
     } else {
         let pr = tryParseLisp(keys.0)
@@ -3440,8 +3441,8 @@ private func xanT15VarsIn(_ stk: Any?, _ vars: Any?, _ acc: Any?) -> Any? {
         return xanT15VarsIn((stk.0.0, (stk.0.1, stk.1)), vars, acc)
     } else if (symbolp(stk.0) &&
         stk.0 != nil &&
-        member(String(stk.0), vars) != nil &&
-        !(member(String(stk.0), acc) != nil)) {
+        (member(String(stk.0), vars)) != nil &&
+        !((member(String(stk.0), acc)) != nil)) {
         return xanT15VarsIn(stk.1, vars, (String(stk.0), acc))
     } else {
         return xanT15VarsIn(stk.1, vars, acc)
@@ -3545,7 +3546,7 @@ private func xanT15Comps(_ tuple: Any?) -> String {
 
 /// Name of a generic's instance at a solution tuple.
 func xanT15GenInstName(_ g: String, _ tuple: Any?) -> Any? {
-    return sym(g + "__xt15_" + (tuple == nil ? "unit" : xanT15Comps(tuple)))
+    return sym(g + "__xt15_" + ((tuple == nil ? "unit" : xanT15Comps(tuple))))
 }
 
 /// Walker results: `(vec t expr type nil)`, or `(vec nil msg nil need)` where `need` names a missing instance
@@ -3810,13 +3811,13 @@ func xanT15Tw(_ e: Any?, _ env: Any?, _ want: Any?, _ gt: Any?) -> Any? {
         }
     } else if (env.index(forKey: e.0) != nil) {
         return xanT15TwPlain(e, env, gt)
-    } else if member(e.0, ["let", "let*", "par-let"]) != nil {
+    } else if (member(e.0, ["let", "let*", "par-let"])) != nil {
         return xanT15TwLet(e, env, want, gt)
-    } else if member(e.0, ["bind", "mv-let", "match", "case"]) != nil {
+    } else if (member(e.0, ["bind", "mv-let", "match", "case"])) != nil {
         return xanT15TwScoped(e, env, gt)
     } else if e.0 == "lambda" {
         return xanT15TwLambda(e, env, gt)
-    } else if member(e.0, ["if", "progn", "when", "unless"]) != nil {
+    } else if (member(e.0, ["if", "progn", "when", "unless"])) != nil {
         return xanT15TwCtl(e, env, want, gt)
     } else if e.0 == "cond" {
         return xanT15TwCond(e, env, want, gt)
@@ -4149,7 +4150,7 @@ private func xanT15TwLambda(_ e: Any?, _ env: Any?, _ gt: Any?) -> Any? {
     if !(pairp(e.1) && xanProperListP(cadr(e)) != nil) {
         return xanT15TwPlain(e, env, gt)
     } else {
-        let hasRet = (pairp(cddr(e)) && xanArrowSymP(nth(2, e)) != nil && pairp(cddr(e).1))
+        let hasRet = (pairp(cddr(e)) && (xanArrowSymP(nth(2, e))) != nil && pairp(cddr(e).1))
         let head = (hasRet != nil ? ["lambda", cadr(e), nth(2, e), nth(3, e)] : ["lambda", cadr(e)])
         let body = (hasRet != nil ? cddr(e).1.1 : cddr(e))
         let r = xanT15TwTails(
@@ -4170,7 +4171,7 @@ private func xanT15TwLambda(_ e: Any?, _ env: Any?, _ gt: Any?) -> Any? {
 
 /// Rewrite one def's contracts and body under its parameter types, the return type being the body's expectation.
 func xanT15TwDef(_ d: Any?, _ gt: Any?) -> Any? {
-    if !(xanProperListP(d) != nil && xanProperListLen(d) >= 4 && xanProperListP(nth(2, d)) != nil) {
+    if !(xanProperListP(d) != nil && xanProperListLen(d) >= 4 && (xanProperListP(nth(2, d))) != nil) {
         return xanT15Wok(d, nil)
     } else {
         let sp = xanT15SplitTail(cddr(d).1)
@@ -4273,7 +4274,7 @@ private func xanT15EmitGen(_ gr: Any?, _ sols: Any?, _ gt: Any?, _ acc: Any?) ->
 private func xanT15FreeVars(_ vars: Any?, _ cvars: Any?) -> Any? {
     if vars == nil {
         return nil
-    } else if member(vars.0, cvars) != nil {
+    } else if (member(vars.0, cvars)) != nil {
         return xanT15FreeVars(vars.1, cvars)
     } else {
         return (vars.0, xanT15FreeVars(vars.1, cvars))
@@ -4321,7 +4322,7 @@ private func xanT15EmitForm(_ f: Any?, _ gt: Any?) -> Any? {
         } else {
             return xanT15Wok([r[1]], nil)
         }
-    } else if (member(f.0, ["impl", "trait"]) != nil && xanProperListP(f) != nil) {
+    } else if ((member(f.0, ["impl", "trait"])) != nil && xanProperListP(f) != nil) {
         let r = xanT15TwMembers(f.1, gt, nil)
         if r[0] == nil {
             return r
@@ -4484,7 +4485,7 @@ private func xanT15CollectPsigs(_ forms: Any?, _ gt: Any?, _ sigs: Any?) -> Any?
     } else if (pairp(forms.0) &&
         xanDefHeadP(forms.0.0) != nil &&
         xanProperListLen(forms.0) >= 4 &&
-        xanProperListP(nth(2, forms.0)) != nil &&
+        (xanProperListP(nth(2, forms.0))) != nil &&
         !(xanT15GenP(cadr(forms.0), gt))) {
         let f = forms.0
         let hdr = cadr(f)
@@ -4558,7 +4559,7 @@ private func xanT15BodyAnnots(_ stk: Any?, _ acc: Any?) -> Any? {
         return xanT15BodyAnnots(stk.1, acc)
     } else if stk.0.0 == "quote" {
         return xanT15BodyAnnots(stk.1, acc)
-    } else if (member(stk.0.0, ["let", "let*"]) != nil && pairp(stk.0.1)) {
+    } else if ((member(stk.0.0, ["let", "let*"])) != nil && pairp(stk.0.1)) {
         return xanT15BodyAnnots(xanAppendFast(cddr(stk.0), stk.1), xanT15BinderTys(cadr(stk.0), acc))
     } else if (stk.0.0 == "lambda" && pairp(stk.0.1)) {
         return xanT15BodyAnnots(
@@ -4629,7 +4630,7 @@ private func xanT15PimplCands(_ pats: Any?, _ vars: Any?, _ dem: Any?) -> Any? {
 private func xanT15PosCands(_ p: Any?, _ vars: Any?, _ dem: Any?, _ acc: Any?) -> Any? {
     if dem == nil {
         return acc
-    } else if (xanT15Match(p, dem.0, vars, [:], [:])).0 != nil {
+    } else if ((xanT15Match(p, dem.0, vars, [:], [:])).0) != nil {
         return xanT15PosCands(p, vars, dem.1, (dem.0, acc))
     } else {
         return xanT15PosCands(p, vars, dem.1, acc)
@@ -4796,7 +4797,7 @@ private func xanT15SomeInstOf(_ pi: Any?, _ `is`: Any?) -> Bool {
     if `is` == nil {
         return nil
     } else if (`is`.0[4] == "param" &&
-        (xanT15MatchList(pi[2], `is`.0[1], xanT15MapCar(pi[1]), [:], [:])).0 != nil) {
+        ((xanT15MatchList(pi[2], `is`.0[1], xanT15MapCar(pi[1]), [:], [:])).0) != nil) {
         return true
     } else {
         return xanT15SomeInstOf(pi, `is`.1)

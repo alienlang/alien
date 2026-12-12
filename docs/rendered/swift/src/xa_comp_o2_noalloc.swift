@@ -7,7 +7,7 @@ func xaO2HasRawStructDefuns(_ names: Any?, _ funs: Any?) -> Any? {
         return nil
     } else {
         let frec = (xaSbGet(names.0, funs)).1
-        if xaO2HasRawStructLoop(nth(3, frec)) != nil {
+        if (xaO2HasRawStructLoop(nth(3, frec))) != nil {
             return true
         } else {
             return xaO2HasRawStructDefuns(names.1, funs)
@@ -19,7 +19,7 @@ func xaO2HasRawStructDefuns(_ names: Any?, _ funs: Any?) -> Any? {
 /// `vec-ref` assumptions.
 func xaO2ModHasRawStructP(_ mod: Any?) -> Any? {
     return (Int64(xaCmodXcmobjpfx(mod).count) > 0 ||
-        xaO2HasRawStructDefuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod)) != nil ||
+        (xaO2HasRawStructDefuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod))) != nil ||
         xaO2HasRawStructLoop(xaCmodXcmtops(mod)) != nil)
 }
 
@@ -76,7 +76,7 @@ func xaO2NoallocBuiltin2P(_ hn: Any?, _ args: Any?, _ hasraw: Any?) -> Any? {
         return nth(1, args) == 0
     } else {
         return (xaWordPure2P(hn) != nil ||
-            xaStrIn(
+            (xaStrIn(
                 hn,
                 "eq",
                 "fx+",
@@ -101,7 +101,7 @@ func xaO2NoallocBuiltin2P(_ hn: Any?, _ args: Any?, _ hasraw: Any?) -> Any? {
                 "bytes-find-html-special",
                 "i32-vec-ref",
                 "u8-vec-ref"
-            ) != nil)
+            )) != nil)
     }
 }
 
@@ -116,7 +116,7 @@ func xaO2NoallocBuiltinP(_ hn: Any?, _ args: Any?, _ hasraw: Any?) -> Any? {
         return true
     } else {
         return (argc == 3 &&
-            xaStrIn(hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != nil)
+            (xaStrIn(hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")) != nil)
     }
 }
 
@@ -264,12 +264,12 @@ func xaO2NoallocBodyLoop(_ stk: Any?, _ funs: Any?, _ curset: Any?, _ hasraw: An
                             } else {
                                 return nil
                             }
-                        } else if xaSbHasP(hn, curset) != nil {
+                        } else if (xaSbHasP(hn, curset)) != nil {
                             return xaO2NoallocBodyLoop(xaPushExprsWith(shad, rem, args), funs, curset, hasraw)
                         } else {
                             return nil
                         }
-                    } else if xaO2NoallocBuiltinP(hn, args, hasraw) != nil {
+                    } else if (xaO2NoallocBuiltinP(hn, args, hasraw)) != nil {
                         return xaO2NoallocBodyLoop(xaPushExprsWith(shad, rem, args), funs, curset, hasraw)
                     } else {
                         return nil
@@ -322,7 +322,7 @@ func xaO2NoallocSeedWith(_ names: Any?, _ funs: Any?, _ hasraw: Any?, _ mresTbl:
                 let mres = (mhit != nil ? mhit : xaAnalyzeFnBodyWith(params, body))
                 if (mres.0 == nil &&
                     (nth(1, mres)) == nil &&
-                    xaO2NoallocBodyOkP(params, body, funs, nil, hasraw) != nil) {
+                    (xaO2NoallocBodyOkP(params, body, funs, nil, hasraw)) != nil) {
                     return xaO2NoallocSeedWith(names.1, funs, hasraw, mresTbl, xaSbPut(fn, true, cands), (fn, candlist))
                 } else {
                     return xaO2NoallocSeedWith(names.1, funs, hasraw, mresTbl, cands, candlist)
@@ -343,7 +343,7 @@ func xaO2NoallocFixptStep(_ todo: Any?, _ funs: Any?, _ curset: Any?, _ hasraw: 
     } else {
         let fn = todo.0
         let frec = xaSbGetVal(fn, funs)
-        if xaO2NoallocBodyOkP(nth(2, frec), nth(3, frec), funs, curset, hasraw) != nil {
+        if (xaO2NoallocBodyOkP(nth(2, frec), nth(3, frec), funs, curset, hasraw)) != nil {
             return xaO2NoallocFixptStep(
                 todo.1,
                 funs,
@@ -442,7 +442,7 @@ func xaO2TotalCandOkP(_ it: Any?, _ tset: Any?, _ funs: Any?, _ ftypes: Any?, _ 
     let sfenv0 = nth(4, it)
     let rtype = nth(5, it)
     let tstate = [fn, ftypes, stypes, nil, "sound", funs]
-    return (xaO2TfLoop(
+    return ((xaO2TfLoop(
             xaO2TfPushXs(body, lex0, tenv0, sfenv0, nil),
             tset,
             tstate,
@@ -451,9 +451,9 @@ func xaO2TotalCandOkP(_ it: Any?, _ tset: Any?, _ funs: Any?, _ ftypes: Any?, _ 
             stypes,
             globs,
             nil
-        ) != nil &&
+        )) != nil &&
         (!(rtype == 1) ||
-            xaO2StrictFixnumP(xaTypLastExpr(body), sfenv0, lex0, tenv0, tstate, tset, globs) != nil))
+            (xaO2StrictFixnumP(xaTypLastExpr(body), sfenv0, lex0, tenv0, tstate, tset, globs)) != nil))
 }
 
 /// Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
@@ -463,7 +463,7 @@ func xaO2TotalPrefilter(_ cands: Any?, _ candset: Any?, _ funs: Any?, _ ftypes: 
         return reverse(acc)
     } else {
         let it = cands.0
-        if xaO2TotalCandOkP(it, candset, funs, ftypes, stypes, globs) != nil {
+        if (xaO2TotalCandOkP(it, candset, funs, ftypes, stypes, globs)) != nil {
             return xaO2TotalPrefilter(cands.1, candset, funs, ftypes, stypes, globs, (it, acc))
         } else {
             return xaO2TotalPrefilter(cands.1, candset, funs, ftypes, stypes, globs, acc)
@@ -479,7 +479,7 @@ func xaO2TotalRoundStep(_ todo: Any?, _ curset: Any?, _ funs: Any?, _ ftypes: An
     } else {
         let it = todo.0
         let fn = nth(0, it)
-        if xaO2TotalCandOkP(it, curset, funs, ftypes, stypes, globs) != nil {
+        if (xaO2TotalCandOkP(it, curset, funs, ftypes, stypes, globs)) != nil {
             return xaO2TotalRoundStep(
                 todo.1,
                 curset,
@@ -581,7 +581,7 @@ func xaO2TotalGuardFree(_ names: Any?, _ totaltbl: Any?, _ ftypes: Any?, _ acc: 
     } else {
         let fn = names.0
         let fhit = xaSbGetVal(fn, ftypes)
-        let keep = (xaSbHasP(fn, totaltbl) != nil && xaO2PtypesGuardFreeP((fhit == nil ? nil : fhit.0)) != nil)
+        let keep = ((xaSbHasP(fn, totaltbl)) != nil && (xaO2PtypesGuardFreeP((fhit == nil ? nil : fhit.0))) != nil)
         return xaO2TotalGuardFree(names.1, totaltbl, ftypes, (keep != nil ? xaSbPut(fn, true, acc) : acc))
     }
 }
@@ -725,7 +725,7 @@ func xaO2BceAddLtbnd(_ nm: Any?, _ bnd: Any?, _ ltbnd: Any?) -> Any? {
 /// Records that integer variable `nm <= (len vk)` in `lelen`, deduplicating container names.
 func xaO2BceAddLelen(_ nm: Any?, _ vk: Any?, _ lelen: Any?) -> Any? {
     let cur = xaSbGetVal(nm, lelen)
-    if xaStrInListP(vk, cur) != nil {
+    if (xaStrInListP(vk, cur)) != nil {
         return lelen
     } else {
         return xaAvlPut(nm, (vk, cur), lelen)
@@ -786,7 +786,7 @@ func xaO2BceFxCmpOpP(_ hn: Any?) -> Any? {
 
 /// Checks whether a variable is already proven to be a fixnum (via `tenv=1` or membership in `ge0`).
 func xaO2BceKnownFixP(_ nm: Any?, _ benv: Any?) -> Any? {
-    return (xaTypEnvGet(nm, xaO2BceEnvTenv(benv)) == 1 || xaO2BceAvlTrue(nm, xaO2BceEnvGe0(benv)) != nil)
+    return (xaTypEnvGet(nm, xaO2BceEnvTenv(benv)) == 1 || (xaO2BceAvlTrue(nm, xaO2BceEnvGe0(benv))) != nil)
 }
 
 /// Recognizes an unshadowed `(<len-op> ctr)` call on an unmutated variable and returns `(ctr-type . var-name)`.
@@ -796,7 +796,7 @@ func xaO2BceLenCallVar(_ expr: Any?, _ shad: Any?, _ funs: Any?, _ mset: Any?) -
         let a0 = nth(1, expr)
         let ltp = xaO2BceLenOpTyp(hn)
         if (ltp != nil &&
-            xaO2BceUnshadBiP(hn, shad, funs) != nil &&
+            (xaO2BceUnshadBiP(hn, shad, funs)) != nil &&
             symbolp(a0) &&
             !(String(a0) == "t") &&
             !(String(a0) == "nil") &&
@@ -824,7 +824,7 @@ func xaO2BceNarrowCmpLt(_ cop: Any?, _ isfx: Any?, _ e1: Any?, _ e2: Any?, _ ben
             let nm2 = String(e2)
             let ntenv2 = (isfx != nil ? xaAvlPut(nm2, 1, tenv) : tenv)
             let nge2 = ({
-                if ((isfx != nil || xaO2BceKnownFixP(nm2, benv) != nil) &&
+                if ((isfx != nil || (xaO2BceKnownFixP(nm2, benv)) != nil) &&
                     ((cop == "lt" && e1 >= -1) || (cop == "le" && e1 >= 0))) {
                     return xaAvlPut(nm2, true, ge0)
                 } else {
@@ -840,7 +840,7 @@ func xaO2BceNarrowCmpLt(_ cop: Any?, _ isfx: Any?, _ e1: Any?, _ e2: Any?, _ ben
     } else {
         let nm = String(e1)
         let ntenv = (isfx != nil ? xaAvlPut(nm, 1, tenv) : tenv)
-        let isfix = (isfx != nil || xaO2BceKnownFixP(nm, benv) != nil)
+        let isfix = (isfx != nil || (xaO2BceKnownFixP(nm, benv)) != nil)
         if (numberp(e2) && xaFixnumFits(e2) != nil) {
             let ub = (cop == "lt" ? e2 - 1 : e2)
             return xaO2BceEnvMk(
@@ -861,7 +861,7 @@ func xaO2BceNarrowCmpLt(_ cop: Any?, _ isfx: Any?, _ e1: Any?, _ e2: Any?, _ ben
                 return xaO2BceEnvMk(shad, ntenv, ge0, nlel, xaO2BceAddLtbnd(nm, ("len", lc.1), ltbnd), maxk)
             } else if (pairp(e2) && symbolp(e2.0) && xaListLen(e2.1) == 2) {
                 let rhn = String(e2.0)
-                if ((rhn == "fx-" || rhn == "-") && xaO2BceUnshadBiP(rhn, shad, funs) != nil) {
+                if ((rhn == "fx-" || rhn == "-") && (xaO2BceUnshadBiP(rhn, shad, funs)) != nil) {
                     let ra0 = nth(1, e2)
                     let rk = nth(2, e2)
                     if (numberp(rk) && rk >= 0 && xaFixnumFits(rk) != nil) {
@@ -871,7 +871,7 @@ func xaO2BceNarrowCmpLt(_ cop: Any?, _ isfx: Any?, _ e1: Any?, _ e2: Any?, _ ben
                             return xaO2BceEnvMk(shad, ntenv, ge0, nlel, xaO2BceAddLtbnd(nm, ("len", rlc.1), ltbnd), maxk)
                         } else if (symbolp(ra0) &&
                             (xaSbHasP(String(ra0), mset)) == nil &&
-                            xaO2BceAvlTrue(String(ra0), ge0) != nil) {
+                            (xaO2BceAvlTrue(String(ra0), ge0)) != nil) {
                             return xaO2BceEnvMk(shad, ntenv, ge0, lelen, xaO2BceAddLtbnd(nm, ("var", String(ra0)), ltbnd), maxk)
                         } else {
                             return xaO2BceEnvMk(shad, ntenv, ge0, lelen, ltbnd, maxk)
@@ -903,7 +903,7 @@ func xaO2BceNarrowCmpEq(_ isfx: Any?, _ e1: Any?, _ e2: Any?, _ benv: Any?, _ fu
         xaFixnumFits(e2) != nil) {
         let nm = String(e1)
         let ntenv = (isfx != nil ? xaAvlPut(nm, 1, tenv) : tenv)
-        if (isfx != nil || xaO2BceKnownFixP(nm, benv) != nil) {
+        if (isfx != nil || (xaO2BceKnownFixP(nm, benv)) != nil) {
             return xaO2BceEnvMk(
                 shad,
                 ntenv,
@@ -922,7 +922,7 @@ func xaO2BceNarrowCmpEq(_ isfx: Any?, _ e1: Any?, _ e2: Any?, _ benv: Any?, _ fu
         xaFixnumFits(e1) != nil) {
         let nm = String(e2)
         let ntenv = (isfx != nil ? xaAvlPut(nm, 1, tenv) : tenv)
-        if (isfx != nil || xaO2BceKnownFixP(nm, benv) != nil) {
+        if (isfx != nil || (xaO2BceKnownFixP(nm, benv)) != nil) {
             return xaO2BceEnvMk(
                 shad,
                 ntenv,
@@ -939,7 +939,7 @@ func xaO2BceNarrowCmpEq(_ isfx: Any?, _ e1: Any?, _ e2: Any?, _ benv: Any?, _ fu
         if lc2 != nil {
             let nm = String(e1)
             let ntenv = (isfx != nil ? xaAvlPut(nm, 1, tenv) : tenv)
-            if (isfx != nil || xaO2BceKnownFixP(nm, benv) != nil) {
+            if (isfx != nil || (xaO2BceKnownFixP(nm, benv)) != nil) {
                 return xaO2BceEnvMk(
                     shad,
                     ntenv,
@@ -956,7 +956,7 @@ func xaO2BceNarrowCmpEq(_ isfx: Any?, _ e1: Any?, _ e2: Any?, _ benv: Any?, _ fu
             if lc1 != nil {
                 let nm = String(e2)
                 let ntenv = (isfx != nil ? xaAvlPut(nm, 1, tenv) : tenv)
-                if (isfx != nil || xaO2BceKnownFixP(nm, benv) != nil) {
+                if (isfx != nil || (xaO2BceKnownFixP(nm, benv)) != nil) {
                     return xaO2BceEnvMk(
                         shad,
                         ntenv,
@@ -1006,7 +1006,7 @@ func xaO2BceNarrowLoop(_ wl: Any?, _ benv: Any?, _ funs: Any?, _ mset: Any?) -> 
             } else if ((hn == "not" || hn == "null") &&
                 pairp(args) &&
                 args.1 == nil &&
-                xaO2BceUnshadBiP(hn, shad, funs) != nil) {
+                (xaO2BceUnshadBiP(hn, shad, funs)) != nil) {
                 return xaO2BceNarrowLoop(((args.0, wt == nil), rem), benv, funs, mset)
             } else if (xaO2BceUnshadBiP(hn, shad, funs)) == nil {
                 return xaO2BceNarrowLoop(rem, benv, funs, mset)
@@ -1056,8 +1056,8 @@ func xaO2BceNarrow(_ tst: Any?, _ wt: Any?, _ benv: Any?, _ funs: Any?, _ mset: 
 
 /// Checks whether a variable has an upper bound (`lelen`, `maxk`, or `ltbnd`) preventing `i + k` fixnum overflow.
 func xaO2BceVarBoundedP(_ nm: Any?, _ benv: Any?) -> Any? {
-    if (xaO2BceAvlTrue(nm, xaO2BceEnvLelen(benv)) != nil ||
-        xaO2BceAvlTrue(nm, xaO2BceEnvMaxk(benv)) != nil) {
+    if ((xaO2BceAvlTrue(nm, xaO2BceEnvLelen(benv))) != nil ||
+        (xaO2BceAvlTrue(nm, xaO2BceEnvMaxk(benv))) != nil) {
         return true
     } else {
         let hit = xaAvlGet(nm, xaO2BceEnvLtbnd(benv))
@@ -1079,8 +1079,8 @@ func xaO2BceLtbndBoundedP(_ bnds: Any?, _ benv: Any?) -> Any? {
             return true
         } else {
             let bnm = b.1
-            if (xaO2BceAvlTrue(bnm, xaO2BceEnvLelen(benv)) != nil ||
-                xaO2BceAvlTrue(bnm, xaO2BceEnvMaxk(benv)) != nil) {
+            if ((xaO2BceAvlTrue(bnm, xaO2BceEnvLelen(benv))) != nil ||
+                (xaO2BceAvlTrue(bnm, xaO2BceEnvMaxk(benv))) != nil) {
                 return true
             } else {
                 return xaO2BceLtbndBoundedP(bnds.1, benv)
@@ -1098,7 +1098,7 @@ func xaO2BceExprBoundedP(_ expr: Any?, _ benv: Any?, _ funs: Any?, _ mset: Any?)
         return xaO2BceVarBoundedP(String(expr), benv)
     } else if (pairp(expr) && symbolp(expr.0) && pairp(expr.1) && expr.1.1 == nil) {
         let hn = String(expr.0)
-        return (xaO2BceGe0LenOpP(hn) != nil && xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs) != nil)
+        return (xaO2BceGe0LenOpP(hn) != nil && (xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs)) != nil)
     } else {
         return nil
     }
@@ -1117,7 +1117,7 @@ func xaO2BceAddGe0PairP(_ a: Any?, _ k: Any?, _ benv: Any?, _ funs: Any?, _ mset
             }()) != nil)
     } else {
         return (k <= 1024 &&
-            xaO2BceExprBoundedP(a, benv, funs, mset) != nil &&
+            (xaO2BceExprBoundedP(a, benv, funs, mset)) != nil &&
             (symbolp(a) ? xaO2BceAvlTrue(String(a), xaO2BceEnvGe0(benv)) : pairp(a)) != nil)
     }
 }
@@ -1140,8 +1140,8 @@ func xaO2BceArgGe0P(_ expr: Any?, _ benv: Any?, _ funs: Any?, _ mset: Any?) -> A
         } else if argc == 1 {
             return xaO2BceGe0LenOpP(hn)
         } else if (argc == 2 && (hn == "fx+" || hn == "+")) {
-            return (xaO2BceAddGe0PairP(args.0, nth(1, args), benv, funs, mset) != nil ||
-                xaO2BceAddGe0PairP(nth(1, args), args.0, benv, funs, mset) != nil)
+            return ((xaO2BceAddGe0PairP(args.0, nth(1, args), benv, funs, mset)) != nil ||
+                (xaO2BceAddGe0PairP(nth(1, args), args.0, benv, funs, mset)) != nil)
         } else {
             return nil
         }
@@ -1162,7 +1162,7 @@ func xaO2BceExprLelenPairs(_ expr: Any?, _ benv: Any?, _ funs: Any?, _ mset: Any
         }
     } else if (pairp(expr) && symbolp(expr.0) && xaListLen(expr.1) == 2) {
         let hn = String(expr.0)
-        if ((hn == "fx-" || hn == "-") && xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs) != nil) {
+        if ((hn == "fx-" || hn == "-") && (xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs)) != nil) {
             let c = nth(2, expr)
             if (numberp(c) && c >= 0 && c <= 1024) {
                 let a0 = nth(1, expr)
@@ -1171,7 +1171,7 @@ func xaO2BceExprLelenPairs(_ expr: Any?, _ benv: Any?, _ funs: Any?, _ mset: Any
                     return [lc0]
                 } else if symbolp(a0) {
                     let hit = xaAvlGet(String(a0), xaO2BceEnvLelen(benv))
-                    if (hit != nil && xaO2BceAvlTrue(String(a0), xaO2BceEnvGe0(benv)) != nil) {
+                    if (hit != nil && (xaO2BceAvlTrue(String(a0), xaO2BceEnvGe0(benv))) != nil) {
                         return xaO2BceWrapAnyVars(hit.1, nil)
                     } else {
                         return nil
@@ -1358,7 +1358,7 @@ func xaO2BceBindOneFact(_ vn: Any?, _ rhs: Any?, _ outerBenv: Any?, _ curBenv: A
     } else {
         let rt = xaTypInferVal(rhs, xaO2BceEnvTenv(outerBenv), tstate)
         let ntenv = xaAvlPut(vn, rt, xaO2BceEnvTenv(curBenv))
-        let nge0 = (xaO2BceArgGe0P(rhs, outerBenv, funs, mset) != nil ? xaAvlPut(vn, true, xaO2BceEnvGe0(curBenv)) : xaO2BceEnvGe0(curBenv))
+        let nge0 = ((xaO2BceArgGe0P(rhs, outerBenv, funs, mset)) != nil ? xaAvlPut(vn, true, xaO2BceEnvGe0(curBenv)) : xaO2BceEnvGe0(curBenv))
         let ps = xaO2BceExprLelenPairs(rhs, outerBenv, funs, mset)
         let nlel = xaO2BceAddLelenList(vn, ps, xaO2BceEnvLelen(curBenv))
         let nltb = ({
@@ -1448,7 +1448,7 @@ func xaO2BceSelfFilterLelen(_ pairs: Any?, _ args: Any?, _ pnames: Any?, _ pshad
         return reverse(acc)
     } else {
         let pr = pairs.0
-        if xaO2BceSelfPairOkP(args, pnames, pr.0, pr.1, pshad) != nil {
+        if (xaO2BceSelfPairOkP(args, pnames, pr.0, pr.1, pshad)) != nil {
             return xaO2BceSelfFilterLelen(pairs.1, args, pnames, pshad, (pr, acc))
         } else {
             return xaO2BceSelfFilterLelen(pairs.1, args, pnames, pshad, acc)
@@ -1492,7 +1492,7 @@ func xaO2BceSelfLelenUbP(_ ltb: Any?, _ pshad: Any?, _ ge0: Any?, _ lepairs: Any
     } else {
         let b = ltb.0
         if b.0 == "len" {
-            if (xaStrInListP(b.1, pnames) != nil && (xaSbHasP(b.1, pshad)) == nil) {
+            if ((xaStrInListP(b.1, pnames)) != nil && (xaSbHasP(b.1, pshad)) == nil) {
                 return true
             } else {
                 return xaO2BceSelfLelenUbP(ltb.1, pshad, ge0, lepairs, pnames)
@@ -1500,8 +1500,8 @@ func xaO2BceSelfLelenUbP(_ ltb: Any?, _ pshad: Any?, _ ge0: Any?, _ lepairs: Any
         } else {
             let bj = b.1
             if ((xaSbHasP(bj, pshad)) == nil &&
-                xaO2BceAvlTrue(bj, ge0) != nil &&
-                xaO2BceHasPjInPairsP(bj, pnames, lepairs) != nil) {
+                (xaO2BceAvlTrue(bj, ge0)) != nil &&
+                (xaO2BceHasPjInPairsP(bj, pnames, lepairs)) != nil) {
                 return true
             } else {
                 return xaO2BceSelfLelenUbP(ltb.1, pshad, ge0, lepairs, pnames)
@@ -1549,9 +1549,9 @@ func xaO2BceSelfStepGe0P(_ arg: Any?, _ pn: Any?, _ pshad: Any?, _ benv: Any?, _
             if (numberp(k) && k >= 1 && k <= 1024) {
                 let lhit = xaAvlGet(pn, xaO2BceEnvLtbnd(benv))
                 let ge0 = xaO2BceEnvGe0(benv)
-                return (xaO2BceAvlTrue(pn, ge0) != nil &&
-                    (xaO2BceAvlTrue(pn, xaO2BceEnvMaxk(benv)) != nil ||
-                        (lhit != nil && xaO2BceSelfLelenUbP(lhit.1, pshad, ge0, lepairs, pnames) != nil)))
+                return ((xaO2BceAvlTrue(pn, ge0)) != nil &&
+                    ((xaO2BceAvlTrue(pn, xaO2BceEnvMaxk(benv))) != nil ||
+                        (lhit != nil && (xaO2BceSelfLelenUbP(lhit.1, pshad, ge0, lepairs, pnames)) != nil)))
             } else {
                 return nil
             }
@@ -1576,7 +1576,7 @@ func xaO2BceMergeSelfGe0(_ flags: Any?, _ args: Any?, _ ps: Any?, _ pnames: Any?
             let pn = ps.0
             let ok = ((symbolp(a0) && String(a0) == pn && (xaSbHasP(pn, pshad)) == nil) ||
                 (numberp(a0) && a0 >= 0 && xaFixnumFits(a0) != nil) ||
-                xaO2BceSelfStepGe0P(a0, pn, pshad, benv, lepairs, funs, pnames) != nil)
+                (xaO2BceSelfStepGe0P(a0, pn, pshad, benv, lepairs, funs, pnames)) != nil)
             return xaO2BceMergeSelfGe0(
                 flags.1,
                 args.1,
@@ -1613,7 +1613,7 @@ func xaO2BceMarkEsc(_ nm: Any?, _ tbl: Any?) -> Any? {
     let ent = xaSbGetVal(nm, tbl)
     if ent == nil {
         return tbl
-    } else if nth(0, ent) != nil {
+    } else if (nth(0, ent)) != nil {
         return tbl
     } else {
         return xaSbPut(nm, [true, nth(1, ent), nil, nil, nil, nil], tbl)
@@ -1636,7 +1636,7 @@ func xaO2BceRecordCall(_ hn: Any?, _ args: Any?, _ curfn: Any?, _ mode: Any?, _ 
     let ent = xaSbGetVal(hn, tbl)
     if ent == nil {
         return tbl
-    } else if nth(0, ent) != nil {
+    } else if (nth(0, ent)) != nil {
         return tbl
     } else {
         let frec = xaSbGetVal(hn, funs)
@@ -1728,7 +1728,7 @@ func xaO2BcePushCond(_ cls: Any?, _ benv: Any?, _ pshad: Any?, _ funs: Any?, _ g
             let cbody = cl.1
             let isdef = xaO2TfCondKwP(tst, xaO2BceEnvShad(benv), funs, globs)
             let tbenv = (isdef != nil ? benv : xaO2BceNarrow(tst, true, benv, funs, mset))
-            let nbenv = ((isdef != nil || xaCondIsDefaultP(tst, xaAvlGet("t", xaO2BceEnvShad(benv))) != nil) ? benv : xaO2BceNarrow(tst, nil, benv, funs, mset))
+            let nbenv = ((isdef != nil || (xaCondIsDefaultP(tst, xaAvlGet("t", xaO2BceEnvShad(benv)))) != nil) ? benv : xaO2BceNarrow(tst, nil, benv, funs, mset))
             let s1 = xaO2BcePushList(cbody, tbenv, pshad, stk)
             let s2 = (isdef != nil ? s1 : ([tst, benv, pshad], s1))
             return xaO2BcePushCond(cls.1, nbenv, pshad, funs, globs, mset, s2)
@@ -1779,7 +1779,7 @@ func xaO2BcePushListTbl(_ xs: Any?, _ benv: Any?, _ pshad: Any?, _ tbl: Any?, _ 
             benv,
             pshad,
             tbl,
-            ((pairp(x) || (symbolp(x) && xaSbHasP(String(x), tbl) != nil)) ? ([x, benv, pshad], stk) : stk)
+            ((pairp(x) || (symbolp(x) && (xaSbHasP(String(x), tbl)) != nil)) ? ([x, benv, pshad], stk) : stk)
         )
     }
 }
@@ -1798,7 +1798,7 @@ func xaO2BceScanLoop(_ stk: Any?, _ curfn: Any?, _ mode: Any?, _ tstate: Any?, _
         let shad = xaO2BceEnvShad(benv)
         if symbolp(expr) {
             let nm = String(expr)
-            if (xaSbHasP(nm, tbl) != nil && (xaSbHasP(nm, shad)) == nil) {
+            if ((xaSbHasP(nm, tbl)) != nil && (xaSbHasP(nm, shad)) == nil) {
                 return xaO2BceScanLoop(rem, curfn, mode, tstate, funs, globs, mset, finfo, xaO2BceMarkEsc(nm, tbl))
             } else {
                 return xaO2BceScanLoop(rem, curfn, mode, tstate, funs, globs, mset, finfo, tbl)
@@ -1843,7 +1843,7 @@ func xaO2BceScanLoop(_ stk: Any?, _ curfn: Any?, _ mode: Any?, _ tstate: Any?, _
                         let s1 = ({
                             if argc == 3 {
                                 let e2 = nth(2, args)
-                                if (pairp(e2) || (symbolp(e2) && xaSbHasP(String(e2), tbl) != nil)) {
+                                if (pairp(e2) || (symbolp(e2) && (xaSbHasP(String(e2), tbl)) != nil)) {
                                     return ([e2, xaO2BceNarrow(tst, nil, benv, funs, mset), pshad], rem)
                                 } else {
                                     return rem
@@ -1853,9 +1853,9 @@ func xaO2BceScanLoop(_ stk: Any?, _ curfn: Any?, _ mode: Any?, _ tstate: Any?, _
                             }
                         }())
                         let e1 = nth(1, args)
-                        let s2 = ((pairp(e1) || (symbolp(e1) && xaSbHasP(String(e1), tbl) != nil)) ? ([e1, xaO2BceNarrow(tst, true, benv, funs, mset), pshad], s1) : s1)
+                        let s2 = ((pairp(e1) || (symbolp(e1) && (xaSbHasP(String(e1), tbl)) != nil)) ? ([e1, xaO2BceNarrow(tst, true, benv, funs, mset), pshad], s1) : s1)
                         return xaO2BceScanLoop(
-                            ((pairp(tst) || (symbolp(tst) && xaSbHasP(String(tst), tbl) != nil)) ? ([tst, benv, pshad], s2) : s2),
+                            ((pairp(tst) || (symbolp(tst) && (xaSbHasP(String(tst), tbl)) != nil)) ? ([tst, benv, pshad], s2) : s2),
                             curfn,
                             mode,
                             tstate,
@@ -1998,7 +1998,7 @@ func xaO2BceScanLoop(_ stk: Any?, _ curfn: Any?, _ mode: Any?, _ tstate: Any?, _
                                 tbl
                             )
                         } else {
-                            let tbl2 = ((xaSbHasP(hn, tbl) != nil && (xaSbHasP(hn, shad)) == nil) ? xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) : tbl)
+                            let tbl2 = (((xaSbHasP(hn, tbl)) != nil && (xaSbHasP(hn, shad)) == nil) ? xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) : tbl)
                             return xaO2BceScanLoop(
                                 xaO2BcePushListTbl(args, benv, pshad, tbl2, rem),
                                 curfn,
@@ -2012,7 +2012,7 @@ func xaO2BceScanLoop(_ stk: Any?, _ curfn: Any?, _ mode: Any?, _ tstate: Any?, _
                             )
                         }
                     } else {
-                        let tbl2 = ((xaSbHasP(hn, tbl) != nil && (xaSbHasP(hn, shad)) == nil) ? xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) : tbl)
+                        let tbl2 = (((xaSbHasP(hn, tbl)) != nil && (xaSbHasP(hn, shad)) == nil) ? xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) : tbl)
                         return xaO2BceScanLoop(
                             xaO2BcePushListTbl(args, benv, pshad, tbl2, rem),
                             curfn,
@@ -2130,7 +2130,7 @@ func xaO2BceSeedEqlJ(_ ps: Any?, _ pts: Any?, _ j: Any?, _ allnames: Any?, _ all
             allnames,
             alltypes,
             mset,
-            (xaO2BceRelParamOkP(ps.0, (pairp(pts) ? pts.0 : 0), allnames, mset) != nil ? xaO2BceSeedEqlK(ps.1, (pairp(pts) ? pts.1 : nil), j, j + 1, allnames, mset, acc) : acc)
+            ((xaO2BceRelParamOkP(ps.0, (pairp(pts) ? pts.0 : 0), allnames, mset)) != nil ? xaO2BceSeedEqlK(ps.1, (pairp(pts) ? pts.1 : nil), j, j + 1, allnames, mset, acc) : acc)
         )
     }
 }
@@ -2147,7 +2147,7 @@ func xaO2BceSeedEqlK(_ ps: Any?, _ pts: Any?, _ j: Any?, _ k: Any?, _ allnames: 
             k + 1,
             allnames,
             mset,
-            (xaO2BceRelParamOkP(ps.0, (pairp(pts) ? pts.0 : 0), allnames, mset) != nil ? ((j, k), acc) : acc)
+            ((xaO2BceRelParamOkP(ps.0, (pairp(pts) ? pts.0 : 0), allnames, mset)) != nil ? ((j, k), acc) : acc)
         )
     }
 }
@@ -2183,7 +2183,7 @@ func xaO2BceSeedLenk(_ ps: Any?, _ pts: Any?, _ j: Any?, _ allnames: Any?, _ mse
             j + 1,
             allnames,
             mset,
-            (xaO2BceRelParamOkP(ps.0, (pairp(pts) ? pts.0 : 0), allnames, mset) != nil ? ((j, nil), acc) : acc)
+            ((xaO2BceRelParamOkP(ps.0, (pairp(pts) ? pts.0 : 0), allnames, mset)) != nil ? ((j, nil), acc) : acc)
         )
     }
 }
@@ -2206,8 +2206,8 @@ func xaO2BceArgPtype(_ arg: Any?, _ pshad: Any?, _ mset: Any?, _ cinfo: Any?) ->
         return nil
     } else {
         let nm = String(arg)
-        if (xaSbHasP(nm, pshad) != nil ||
-            xaSbHasP(nm, mset) != nil ||
+        if ((xaSbHasP(nm, pshad)) != nil ||
+            (xaSbHasP(nm, mset)) != nil ||
             !(xaO2BceNameCount(nm, cinfo.0, 0) == 1)) {
             return nil
         } else {
@@ -2239,7 +2239,7 @@ func xaO2BceSameVarP(_ a1: Any?, _ a2: Any?, _ mset: Any?) -> Any? {
 
 /// True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
 func xaO2BceExtEqlP(_ a1: Any?, _ a2: Any?, _ pshad: Any?, _ mset: Any?, _ cinfo: Any?) -> Any? {
-    return (xaO2BceSameVarP(a1, a2, mset) != nil ||
+    return ((xaO2BceSameVarP(a1, a2, mset)) != nil ||
         ({
             let t1 = xaO2BceArgPtype(a1, pshad, mset, cinfo)
             let t2 = xaO2BceArgPtype(a2, pshad, mset, cinfo)
@@ -2271,9 +2271,9 @@ func xaO2BceEqlFilter(_ prs: Any?, _ args: Any?, _ pnames: Any?, _ `self`: Any?,
         let k = prs.0.1
         let ok = ({
             if `self` != nil {
-                return ((xaO2BceSelfPassP(args, pnames, j, pshad) != nil &&
-                        xaO2BceSelfPassP(args, pnames, k, pshad) != nil) ||
-                    xaO2BceSameVarP(nth(j, args), nth(k, args), mset) != nil)
+                return (((xaO2BceSelfPassP(args, pnames, j, pshad)) != nil &&
+                        (xaO2BceSelfPassP(args, pnames, k, pshad)) != nil) ||
+                    (xaO2BceSameVarP(nth(j, args), nth(k, args), mset)) != nil)
             } else {
                 return xaO2BceExtEqlP(nth(j, args), nth(k, args), pshad, mset, cinfo)
             }
@@ -2313,7 +2313,7 @@ func xaO2BceLenkFilter(_ ens: Any?, _ args: Any?, _ pnames: Any?, _ `self`: Any?
         }())
         let nk = ({
             if `self` != nil {
-                if xaO2BceSelfPassP(args, pnames, j, pshad) != nil {
+                if (xaO2BceSelfPassP(args, pnames, j, pshad)) != nil {
                     return ("keep", k)
                 } else {
                     return nil
@@ -2401,7 +2401,7 @@ func xaO2BceInitCandsWith(_ names: Any?, _ mod: Any?, _ hasexps: Any?, _ expset:
                 fid <= 0 ||
                 arity <= 0 ||
                 body == nil ||
-                xaTraceMatchesP(tfn, fn) != nil ||
+                (xaTraceMatchesP(tfn, fn)) != nil ||
                 fn == "xa-std-lparen" ||
                 fn == "xa-std-rparen" ||
                 xaAirLCwHookNameP(fn) != nil) {
@@ -2465,7 +2465,7 @@ func xaO2BceFnBenv0(_ fn: Any?, _ funs: Any?, _ ftypes: Any?, _ tbl: Any?, _ fin
         let shad0 = nth(3, fi)
         let tenv0 = nth(4, fi)
         let ent = xaSbGetVal(fn, tbl)
-        if (ent == nil || nth(0, ent) != nil) {
+        if (ent == nil || (nth(0, ent)) != nil) {
             return xaO2BceEnvMk(shad0, tenv0, nil, nil, nil, nil)
         } else {
             let ge0 = xaO2BceSeedFnGe0(pnames, nth(3, ent), nil)
@@ -2652,7 +2652,7 @@ func xaO2BceFinalize(_ names: Any?, _ tbl: Any?, _ finfo: Any?, _ out: Any?) -> 
         let ent = xaSbGetVal(fn, tbl)
         if ent == nil {
             return xaO2BceFinalize(names.1, tbl, finfo, out)
-        } else if (nth(0, ent) != nil || (nth(1, ent)) == nil) {
+        } else if ((nth(0, ent)) != nil || (nth(1, ent)) == nil) {
             return xaO2BceFinalize(names.1, tbl, finfo, out)
         } else {
             let pnames = nth(0, xaSbGetVal(fn, finfo))
@@ -2796,10 +2796,10 @@ func xaO2FbipUnionCands(_ names: Any?, _ ccand: Any?, _ vcand: Any?, _ mcand: An
         return acc
     } else {
         let fn = names.0
-        if ((ccand != nil && xaSbHasP(fn, ccand) != nil) ||
-            (vcand != nil && xaSbHasP(fn, vcand) != nil) ||
-            (mcand != nil && xaSbHasP(fn, mcand) != nil) ||
-            (rcand != nil && xaSbHasP(fn, rcand) != nil)) {
+        if ((ccand != nil && (xaSbHasP(fn, ccand)) != nil) ||
+            (vcand != nil && (xaSbHasP(fn, vcand)) != nil) ||
+            (mcand != nil && (xaSbHasP(fn, mcand)) != nil) ||
+            (rcand != nil && (xaSbHasP(fn, rcand)) != nil)) {
             return xaO2FbipUnionCands(names.1, ccand, vcand, mcand, rcand, xaSbPut(fn, true, acc))
         } else {
             return xaO2FbipUnionCands(names.1, ccand, vcand, mcand, rcand, acc)
@@ -2815,7 +2815,7 @@ func xaO2FbipFilterCallers(_ names: Any?, _ funs: Any?, _ unionTbl: Any?, _ acc:
         let fn = names.0
         let frec = xaSbGetVal(fn, funs)
         let body = (frec == nil ? nil : nth(3, frec))
-        if (body != nil && xaO2BodyMentionsTblLoop(body, unionTbl) != nil) {
+        if (body != nil && (xaO2BodyMentionsTblLoop(body, unionTbl)) != nil) {
             return xaO2FbipFilterCallers(names.1, funs, unionTbl, (fn, acc))
         } else {
             return xaO2FbipFilterCallers(names.1, funs, unionTbl, acc)
@@ -3153,8 +3153,8 @@ func xaO2RwKeepFrecP(_ frec: Any?) -> Any? {
             } else if (arity == 1 &&
                 pairp(params) &&
                 symbolp(params.0) &&
-                (xaO2AdtAccBodyP(b0, String(params.0), nil) != nil ||
-                    xaO2PredBodyP(b0, String(params.0), nil) != nil)) {
+                ((xaO2AdtAccBodyP(b0, String(params.0), nil)) != nil ||
+                    (xaO2PredBodyP(b0, String(params.0), nil)) != nil)) {
                 return (xaAstExceedsDepthP(body, 200)) == nil
             } else {
                 return nil
@@ -3186,8 +3186,8 @@ func xaO2PrecomputeNoallocRetcnts(_ names: Any?, _ noalloc0: Any?, _ funs: Any?,
         return retcnts
     } else {
         let fn = names.0
-        if (xaSbHasP(fn, noalloc0) != nil && (xaSbGetVal(fn, retcnts)) == nil) {
-            let v = (xaO2FunctionSingleRetP(fn, funs, globs, retcnts) != nil ? 1 : 2)
+        if ((xaSbHasP(fn, noalloc0)) != nil && (xaSbGetVal(fn, retcnts)) == nil) {
+            let v = ((xaO2FunctionSingleRetP(fn, funs, globs, retcnts)) != nil ? 1 : 2)
             return xaO2PrecomputeNoallocRetcnts(names.1, noalloc0, funs, globs, xaSbPut(fn, v, retcnts))
         } else {
             return xaO2PrecomputeNoallocRetcnts(names.1, noalloc0, funs, globs, retcnts)
@@ -3205,7 +3205,7 @@ func xaO2RwCollectItems(_ names: Any?, _ funs: Any?, _ mresTbl: Any?, _ safe: An
         let body = (frec == nil ? nil : nth(3, frec))
         if (frec == nil || body == nil) {
             return xaO2RwCollectItems(names.1, funs, mresTbl, safe, deep)
-        } else if xaAstExceedsDepthP(body, 200) != nil {
+        } else if (xaAstExceedsDepthP(body, 200)) != nil {
             return xaO2RwCollectItems(names.1, funs, mresTbl, safe, (fn, deep))
         } else {
             return xaO2RwCollectItems(names.1, funs, mresTbl, ([fn, frec, xaSbGetVal(fn, mresTbl)], safe), deep)
@@ -3251,7 +3251,7 @@ func xaO2RwChunkLoop(_ items: Any?, _ stubs: Any?, _ globs: Any?, _ fseed: Any?,
         let fchg = rw.1
         let nacc = ({
             if fchg != nil {
-                if xaAstExceedsDepthP(nbody, 200) != nil {
+                if (xaAstExceedsDepthP(nbody, 200)) != nil {
                     return (("deep", fn), acc)
                 } else {
                     let nfrec = [nth(0, frec), nth(1, frec), params, nbody]
@@ -3473,10 +3473,10 @@ func xaO2TransformModMresOpts(_ mod0: Any?, _ mres0: Any?, _ skipGchk: Any?) -> 
     let notc = (xaNthSafe(6, xaCmodCflags(mod0))) != nil
     let hasgen0 = (xaCmodStrictTypesP(mod0) != nil ||
         (st0 != nil &&
-            (xaSbHasP(" ?has_gen", st0) != nil ||
-                (xaSbHasP(" ?has_ho_strong", st0) != nil &&
+            ((xaSbHasP(" ?has_gen", st0)) != nil ||
+                ((xaSbHasP(" ?has_ho_strong", st0)) != nil &&
                     (!(xaTypTableEmptyP(tt0) != nil) || xaCmodSandboxP(mod0) == nil)) ||
-                (xaSbHasP(" ?has_ho", st0) != nil && !(xaTypTableEmptyP(tt0) != nil)))))
+                ((xaSbHasP(" ?has_ho", st0)) != nil && !(xaTypTableEmptyP(tt0) != nil)))))
     let _gchk = ((skipGchk == nil && notc == nil && hasgen0 != nil && (xaSbHasP(" ?o2_transformed", st0)) == nil) ? xaInferTypesModOpts(xaInferFixparamsWith(mod0, mres0), true, nil) : nil)
     let mod = xaStripLetAnnMod(mod0)
     let names = xaCmodXcmfunord(mod)
@@ -3579,7 +3579,7 @@ func xaO2BorrowRawtP(_ rawt: Any?) -> Any? {
     let h = (pairp(rawt) ? rawt.0 : rawt)
     return (symbolp(h) &&
         h != nil &&
-        xaStrIn(
+        (xaStrIn(
             stringDowncase(String(h)),
             "&vec",
             "&map",
@@ -3590,7 +3590,7 @@ func xaO2BorrowRawtP(_ rawt: Any?) -> Any? {
             "&f32-vec",
             "&i32-vec",
             "&u8-vec"
-        ) != nil)
+        )) != nil)
 }
 
 /// Element `i` of a list, or nil past its end (or for a non-list).
@@ -3627,7 +3627,7 @@ func xaO2ParamBorrowP(_ fname: Any?, _ pname: Any?, _ mod: Any?) -> Any? {
     let gf = (st == nil ? nil : xaSbGetVal(" ?gfn:" + fname, st))
     return (idx >= 0 &&
         ((pairp(slot) && slot.0 == "bor") ||
-            (pairp(gf) && xaO2BorrowRawtP(xaO2NthOrNil(gf.0, idx)) != nil)))
+            (pairp(gf) && (xaO2BorrowRawtP(xaO2NthOrNil(gf.0, idx))) != nil)))
 }
 
 /// `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
@@ -3635,7 +3635,7 @@ func xaO2ParamBorrowP(_ fname: Any?, _ pname: Any?, _ mod: Any?) -> Any? {
 func xaO2BorrowMset(_ fname: Any?, _ params: Any?, _ mod: Any?, _ mset: Any?) -> Any? {
     if pairp(params) == nil {
         return mset
-    } else if xaO2ParamBorrowP(fname, String(params.0), mod) != nil {
+    } else if (xaO2ParamBorrowP(fname, String(params.0), mod)) != nil {
         return xaO2BorrowMset(fname, params.1, mod, xaAvlPut(String(params.0), true, mset))
     } else {
         return xaO2BorrowMset(fname, params.1, mod, mset)
@@ -3708,7 +3708,7 @@ func xaO2PrePushCond(_ cls: Any?, _ lex: Any?, _ funs: Any?, _ globs: Any?, _ st
         } else {
             let tst = cl.0
             let iscatch = ((tst == true && (xaSbHasP("t", lex)) == nil) ||
-                ((tst == "else" || tst == "otherwise") && xaO2TfCondKwP(tst, lex, funs, globs) != nil))
+                ((tst == "else" || tst == "otherwise") && (xaO2TfCondKwP(tst, lex, funs, globs)) != nil))
             if iscatch != nil {
                 return xaPushExprsWith(lex, stk, cl.1)
             } else {
@@ -3775,7 +3775,7 @@ func xaO2PreCheckCall(_ hn: Any?, _ args: Any?, _ argc: Any?, _ lex: Any?, _ rem
         return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop)
     } else if (xaNtCastHeadP(hn) != nil && argc == 2) {
         return xaO2PreLoop(xaPushExprsWith(lex, rem, args.1), funs, globs, cspec, intop)
-    } else if xaO2PreSpecialCallP(hn, argc) != nil {
+    } else if (xaO2PreSpecialCallP(hn, argc)) != nil {
         return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop)
     } else {
         let fhit = xaSbGet(hn, funs)
@@ -3818,7 +3818,7 @@ func xaO2PreLoop(_ stk: Any?, _ funs: Any?, _ globs: Any?, _ cspec: Any?, _ into
             return xaO2PreLoop(rem, funs, globs, cspec, intop)
         } else if symbolp(expr) {
             let nm = String(expr)
-            if (xaSbHasP(nm, lex) != nil || nm == "t" || nm == "nil" || xaSbHasP(nm, funs) != nil) {
+            if ((xaSbHasP(nm, lex)) != nil || nm == "t" || nm == "nil" || (xaSbHasP(nm, funs)) != nil) {
                 return xaO2PreLoop(rem, funs, globs, cspec, intop)
             } else {
                 let bn = xaBiName(nm)

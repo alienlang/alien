@@ -10,7 +10,7 @@ func xaoT18bEffTokenP(_ x: Any?) -> Bool {
 
 /// Recognize a non-empty grouped effect specification without treating a type application as an effect.
 func xaoT18bEffArgP(_ x: Any?) -> Bool {
-    return (xaoT18bEffTokenP(x) || (pairp(x) && xaoProperListAllP(x, xaoT18bEffTokenP) != nil))
+    return (xaoT18bEffTokenP(x) || (pairp(x) && (xaoProperListAllP(x, xaoT18bEffTokenP)) != nil))
 }
 
 /// Check a trailing effect argument list once type positions have ended.
@@ -109,9 +109,9 @@ private func xaoT18bEffectConstraintsP(_ cs: Any?) -> Bool {
 
 /// Validate a dyn associated binding and return its type payload for ordinary type validation.
 private func xaoT18bDynAssocP(_ x: Any?) -> Bool {
-    return (xaoListLenEq(x, 3) != nil &&
+    return ((xaoListLenEq(x, 3)) != nil &&
         x.0 == "=" &&
-        xaoListLenEq(cadr(x), 1) != nil &&
+        (xaoListLenEq(cadr(x), 1)) != nil &&
         xaoT15CheadP(cadr(x).0) != nil)
 }
 
@@ -132,7 +132,7 @@ private func xaoT18bDynPayload(_ xs: Any?, _ assocSeen: Bool, _ acc: [Any]) -> A
 
 /// Validate a dyn type while keeping trait names and erased effects out of ordinary type argument traversal.
 func xaoT18bDynTypes(_ args: Any?) -> Any? {
-    if !(xaoListLenEq(args, 1) != nil) {
+    if !((xaoListLenEq(args, 1)) != nil) {
         return "bad"
     } else {
         let spec = args.0
@@ -148,7 +148,7 @@ func xaoT18bDynTypes(_ args: Any?) -> Any? {
 
 /// Rewrite literal map accesses in the receiver without traversing the static trait specification.
 func xaoT18bLitgetPack(_ e: Any?, _ shadow: Any?, _ intVars: Any?, _ impureFns: Any?) -> Any? {
-    if xaoListLenEq(e, 3) != nil {
+    if (xaoListLenEq(e, 3)) != nil {
         let out = xaoT15LgExpr(nth(2, e), shadow, intVars, impureFns)
         if out.1 == 0 {
             return (e, 0)
@@ -162,7 +162,7 @@ func xaoT18bLitgetPack(_ e: Any?, _ shadow: Any?, _ intVars: Any?, _ impureFns: 
 
 /// Rewrite only the value operand of pack-dyn: its trait spec is data, and the pack is not an e-graph law node.
 func xaoT18bOptPack(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: Any?, _ impureFns: Any?, _ shadow: Any?, _ intVars: Any?, _ hasSetq: Any?, _ epset: Any?) -> Any? {
-    if xaoListLenEq(expr, 3) != nil {
+    if (xaoListLenEq(expr, 3)) != nil {
         let (value, _steps, ok, changed, _cert) = xaoOptimizeExprRec(
             nth(2, expr),
             laws,

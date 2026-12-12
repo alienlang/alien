@@ -3229,18 +3229,18 @@ fn xa_acr_x64_shani_tramp_ir(t2: Val, rt_mod: Val, opt_fns: Val, user_lfuncs: Va
         xa_air_mod_funcs(rt_mod),
         xa_air_rt_shake_scan_mod_fns(opt_fns, xa_air_rt_shake_scan_mod_fns(user_lfuncs, None))
     );
-    let t2b = if (!(xa_air_rt_in_list_p("rt_crc32c_hw", refs)).is_none()) {
+    let t2b = if (!((xa_air_rt_in_list_p("rt_crc32c_hw", refs)).is_none())) {
         xa_rt_crc32c_hw_onto(t2)
     } else {
         t2
     };
-    let t2c = if (!(xa_air_rt_in_list_p("rt_x64_detect_avx2_fma", refs)).is_none()) {
+    let t2c = if (!((xa_air_rt_in_list_p("rt_x64_detect_avx2_fma", refs)).is_none())) {
         xa_rt_x64_detect_avx2_onto(t2b)
     } else {
         t2b
     };
-    if ((!(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none()) ||
-        (!(xa_air_rt_in_list_p("rt_sha1_blocks_shani", refs)).is_none())) {
+    if ((!((xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none())) ||
+        (!((xa_air_rt_in_list_p("rt_sha1_blocks_shani", refs)).is_none()))) {
         xa_air_m4b_tramp_shani_only_ir(t2c)
     } else {
         t2c
@@ -3700,7 +3700,7 @@ fn xa_acr_x64_ir_bad_android_p(ir: Val, nums: Val, prev: Val) -> Val {
         pairp(prev) &&
         (head(prev) == xa_op_id("mov-ri")) &&
         (nth(1, prev) == 0) &&
-        (!(member(nth(2, prev), nums)).is_none())) {
+        (!((member(nth(2, prev), nums)).is_none()))) {
         true
     } else {
         xa_acr_x64_ir_bad_android_p(tail(ir), nums, head(ir))

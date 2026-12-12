@@ -215,7 +215,7 @@ private fun xaBeWasmScfgRedP(back: Any?, rpos: Any?, idom: Any?): Any? {
         back == null -> {
             return true
         }
-        xaBeWasmScfgDomP(rpos[back.first.second], rpos[back.first.first], idom) != null -> {
+        (xaBeWasmScfgDomP(rpos[back.first.second], rpos[back.first.first], idom)) != null -> {
             return xaBeWasmScfgRedP(back.second, rpos, idom)
         }
         else -> {
@@ -230,7 +230,7 @@ private fun xaBeWasmScfgSplitU(u: Any?, vs: Any?, idom: Any?, dacc: Any?, indeg:
         return listOf(reverse(dacc), indeg, nbacks)
     } else {
         val v = vs.first
-        if (xaBeWasmScfgDomP(v, u, idom) != null) {
+        if ((xaBeWasmScfgDomP(v, u, idom)) != null) {
             return xaBeWasmScfgSplitU(u, vs.second, idom, dacc, indeg, Pair(Pair(u, v), nbacks))
         } else {
             val c = indeg[v]
@@ -443,7 +443,7 @@ private fun xaBeWasmScfgColdMap(rpo: Any?, ri: Any?, blks: Any?, m: Any?): Any? 
             rpo.second,
             ri + 1L,
             blks,
-            if (xaAirVHasAttrP(xaAirBlkAttrs(b), "cold") != null) (m + (ri to true)) else m
+            if ((xaAirVHasAttrP(xaAirBlkAttrs(b), "cold")) != null) (m + (ri to true)) else m
         )
     }
 }
@@ -506,7 +506,7 @@ private fun xaBeWasmScfgCertEdges(i: Any?, nr: Any?, succs1: Any?, lend: Any?): 
         i >= nr -> {
             return true
         }
-        xaBeWasmScfgCertVs(i, succs1[i], lend) != null -> {
+        (xaBeWasmScfgCertVs(i, succs1[i], lend)) != null -> {
             return xaBeWasmScfgCertEdges(i + 1L, nr, succs1, lend)
         }
         else -> {
@@ -549,7 +549,7 @@ private fun xaBeWasmScfgCertLoops(hs: Any?, allHs: Any?, lend: Any?): Any? {
         hs == null -> {
             return true
         }
-        xaBeWasmScfgCertPair(hs.first, lend[hs.first], allHs, lend) != null -> {
+        (xaBeWasmScfgCertPair(hs.first, lend[hs.first], allHs, lend)) != null -> {
             return xaBeWasmScfgCertLoops(hs.second, allHs, lend)
         }
         else -> {
@@ -653,7 +653,7 @@ private fun xaBeWasmScfgInlifScan(blks1: Any?, bidx1: Any?, preds1: Any?, lend: 
                 lend[join] == null &&
                 ends[bi] == null &&
                 ends[mid] == null &&
-                xaBeWasmScfgInlifTmOkP(xaAirBlkTerm(xaAirVBlkAt(blks1, mid)), bidx1, mid, join) != null)
+                (xaBeWasmScfgInlifTmOkP(xaAirBlkTerm(xaAirVBlkAt(blks1, mid)), bidx1, mid, join)) != null)
             if (!(ok0 != null)) {
                 return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, i + 1L, nr, inlif, skip)
             } else {
@@ -821,7 +821,7 @@ private fun xaBeWasmScfgInLoopRange(i: Any?, e: Any?, blks1: Any?, m: Any?): Any
             i + 1L,
             e,
             blks1,
-            if (xaAirVHasAttrP(xaAirBlkAttrs(b), "cold") != null) m else (m + (i to true))
+            if ((xaAirVHasAttrP(xaAirBlkAttrs(b), "cold")) != null) m else (m + (i to true))
         )
     }
 }
@@ -853,7 +853,7 @@ fun xaBeWasmScfgPlan(blks: Any?, nb: Any?, hasHnd: Any?): Any? {
         val rpos = xaBeWasmScfgRpoPos(rpo, 0L, emptyMap())
         val rg = xaBeWasmScfgRgraph(rpo, 0L, rpos, succs0, emptyMap(), emptyMap())
         val idom = xaBeWasmScfgIdomFix(nr, rg.second, (emptyMap() + (0L to 0L)))
-        if (!(xaBeWasmScfgRedP(nth(2L, dr), rpos, idom) != null)) {
+        if (!((xaBeWasmScfgRedP(nth(2L, dr), rpos, idom)) != null)) {
             return null
         } else {
             val sp = xaBeWasmScfgSplitEdges(0L, nr, rg.first, idom, emptyMap(), emptyMap(), null)
@@ -883,8 +883,8 @@ fun xaBeWasmScfgPlan(blks: Any?, nb: Any?, hasHnd: Any?): Any? {
                 val bidx1 = xaBeWasmBidxLoop(blks1, 0L, nr, emptyMap())
                 val succs1 = xaBeWasmScfgSuccs(blks1, 0L, nr, bidx1, emptyMap())
                 val lhs = mapKeys(lend)
-                if (xaBeWasmScfgCertEdges(0L, nr, succs1, lend) != null &&
-                    xaBeWasmScfgCertLoops(lhs, lhs, lend) != null) {
+                if ((xaBeWasmScfgCertEdges(0L, nr, succs1, lend)) != null &&
+                    (xaBeWasmScfgCertLoops(lhs, lhs, lend)) != null) {
                     val ilp = xaBeWasmScfgInlifPlan(blks1, bidx1, succs1, lend, nr)
                     val nlbl = xaBeWasmScfgNeedLbls(blks1, succs1, ilp.first, 0L, nr, emptyMap())
                     val stgts = xaBeWasmScfgScopeTgts(mapKeys(nlbl), lhs, lend, emptyMap())
@@ -981,7 +981,7 @@ private fun xaBeWasmScfgEmitBlks(blks: Any?, bi: Any?, nb: Any?, lend: Any?, nlb
             val isLp = lend[bi] != null
             val sp = if (isLp != null) fx_2["mchk-span"] else null
             val gh = run {
-                if (isLp != null && sp != null && !(xaBeWasmO(mc, "compact") != null)) {
+                if (isLp != null && sp != null && !((xaBeWasmO(mc, "compact")) != null)) {
                     val gm = sp["ghoist"]
                     if (gm == null) {
                         null
@@ -1008,7 +1008,7 @@ private fun xaBeWasmScfgEmitBlks(blks: Any?, bi: Any?, nb: Any?, lend: Any?, nlb
                 if (isLp != null &&
                     gh == null &&
                     hlst == null &&
-                    !(xaBeWasmO(mc, "compact") != null) &&
+                    !((xaBeWasmO(mc, "compact")) != null) &&
                     sp != null &&
                     inlif[bi] == null &&
                     (inlif[bi + 1L]) == null &&
@@ -1291,7 +1291,7 @@ fun xaBeWasmScfgSelftestCli(): Any? {
 fun xaBeWasmMayGrowP(ins: Any?, ng: Any?): Any? {
     val op = xaAirInstOp(ins).toString()
     when {
-        xaBeWasmSafepointP(ins, ng) != null -> {
+        (xaBeWasmSafepointP(ins, ng)) != null -> {
             return true
         }
         ((op == "call" || op == "call.u" || op == "call.rt") &&
@@ -1334,7 +1334,7 @@ private fun xaBeWasmMchkAffInst(ins: Any?, aff: Any?): Any? {
             (op == "l.val.bits" ||
                 op == "l.val.from.i64" ||
                 op == "l.mov" ||
-                (op == "l.fix.word" && xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != null)) -> {
+                (op == "l.fix.word" && (xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != null)) -> {
                 if (pairp(args) && xaAirVOpTag(args.first) == "var") {
                     val vn = xaAirVOpArg1(args.first).toString()
                     val p = aff[vn]
@@ -1658,7 +1658,7 @@ private fun xaBeWasmMchkSpanAhead(insts: Any?, j: Any?, n: Any?, bnm: Any?, lo: 
         val ins = xaAirVInstAt(insts, j)
         val acc = xaBeWasmMchkAccess(ins, valtbl, aff)
         when {
-            (acc != null && nth(3L, acc) != null && nth(0L, acc) == bnm) -> {
+            (acc != null && (nth(3L, acc)) != null && nth(0L, acc) == bnm) -> {
                 val k = nth(1L, acc)
                 val e = k + nth(2L, acc)
                 val nlo = if (k < lo) k else lo
@@ -1695,7 +1695,7 @@ private fun xaBeWasmMchkInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, cur: Any
         return listOf(cur, skip, spans)
     } else {
         val ins = xaAirVInstAt(insts, ii)
-        if (xaBeWasmSafepointP(ins, ng) != null) {
+        if ((xaBeWasmSafepointP(ins, ng)) != null) {
             return xaBeWasmMchkInsts(
                 insts,
                 ii + 1L,
@@ -1735,7 +1735,7 @@ private fun xaBeWasmMchkInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, cur: Any
                             aff
                         )
                     }
-                    (om != null && xaBeWasmMchkCoveredP(mapKeys(om), om, k, w) != null) -> {
+                    (om != null && (xaBeWasmMchkCoveredP(mapKeys(om), om, k, w)) != null) -> {
                         return xaBeWasmMchkInsts(insts, ii + 1L, n, bi, cur, (skip + (key to true)), spans, ng, valtbl, aff)
                     }
                     else -> {
@@ -1806,7 +1806,7 @@ private fun xaBeWasmLhScanInsts(insts: Any?, ii: Any?, n: Any?, ng: Any?, defs: 
     } else {
         val ins = xaAirVInstAt(insts, ii)
         val op = xaAirInstOp(ins).toString()
-        if (xaBeWasmSafepointP(ins, ng) != null || xaBeWasmMayGrowP(ins, ng) != null) {
+        if ((xaBeWasmSafepointP(ins, ng)) != null || (xaBeWasmMayGrowP(ins, ng)) != null) {
             return listOf(null, defs, hasSt, hasTrap)
         } else {
             val st2 = (hasSt != null ||
@@ -1856,7 +1856,7 @@ private fun xaBeWasmLhScanBlks(blks: Any?, bi: Any?, lh: Any?, le: Any?, bidx: A
         val ni = xaAirVNinsts(insts)
         val defs0 = if (bi == lh) defs else xaBeWasmLhAddParams(xaAirBlkParams(b), defs)
         val ir = xaBeWasmLhScanInsts(insts, 0L, ni, ng, defs0, hasSt, hasTrap)
-        if (!(nth(0L, ir) != null)) {
+        if (!((nth(0L, ir)) != null)) {
             return listOf(null, defs, hasSt, hasEarly, hasTrap, ninsts)
         } else {
             val tm = xaAirBlkTerm(b)
@@ -1864,7 +1864,7 @@ private fun xaBeWasmLhScanBlks(blks: Any?, bi: Any?, lh: Any?, le: Any?, bidx: A
             if (!(safeTm != null)) {
                 return listOf(null, defs, hasSt, hasEarly, hasTrap, ninsts)
             } else {
-                val early2 = (hasEarly != null || (!(bi == lh) && !(xaBeWasmLhTermInLoopP(tm, lh, le, bidx) != null)))
+                val early2 = (hasEarly != null || (!(bi == lh) && !((xaBeWasmLhTermInLoopP(tm, lh, le, bidx)) != null)))
                 return xaBeWasmLhScanBlks(
                     blks,
                     bi + 1L,
@@ -2378,7 +2378,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                     val bnm = bsym.toString()
                     val sc = xaAirVOpArg1(sop)
                     val mt = if (sc == 1L || sc == 2L || sc == 4L || sc == 8L) xaBeWasmLhMatchIdx(xaAirVOpArg1(iop).toString(), sc, xaAirVOpArg1(off), ivNm, aff, sar3) else null
-                    if (mt != null && xaBeWasmLhInvP(bnm, defs, hpm, invMap) != null) {
+                    if (mt != null && (xaBeWasmLhInvP(bnm, defs, hpm, invMap)) != null) {
                         val sh = mt.first
                         val k = mt.second
                         val e = k + xaBeWasmMemWidth(mty)
@@ -2396,7 +2396,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                                     if (k < nth(3L, prev)) k else nth(3L, prev),
                                     if (e > nth(4L, prev)) e else nth(4L, prev),
                                     Pair(key, nth(5L, prev)),
-                                    (nth(6L, prev) != null || isBody != null),
+                                    ((nth(6L, prev)) != null || isBody != null),
                                     nth(7L, prev)
                                 )
                             }
@@ -2499,12 +2499,12 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx:
                 val hps = xaAirBlkParams(hb)
                 val ivNm = if (ivAp != null && ivAp.second == 0L) ivAp.first else null
                 val ivPi = if (ivNm == null) -1L else xaBeWasmLhParamIdx(hps, ivNm, 0L)
-                if (ivPi < 0L || !(xaBeWasmVlhI64TyP(xaAirVDstType(nth(ivPi, hps))) != null)) {
+                if (ivPi < 0L || !((xaBeWasmVlhI64TyP(xaAirVDstType(nth(ivPi, hps)))) != null)) {
                     return unch
                 } else {
                     val sc = xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, emptyMap(), null, null, null, 0L)
                     val isWfh = xaAirVHasAttrP(xaAirBlkAttrs(hb), "lv-wfh")
-                    if (!(nth(0L, sc) != null)) {
+                    if (!((nth(0L, sc)) != null)) {
                         return unch
                     } else {
                         val defs = nth(1L, sc)
@@ -2517,7 +2517,7 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx:
                             if (invMap != null && xaAirVOpTag(limOp) == "var") {
                                 val lnm = xaAirVOpArg1(limOp).toString()
                                 val lap = aff[lnm]
-                                if (lap != null && lap.second == 0L && xaBeWasmLhInvP(lap.first, defs, hpm, invMap) != null) {
+                                if (lap != null && lap.second == 0L && (xaBeWasmLhInvP(lap.first, defs, hpm, invMap)) != null) {
                                     val nm = lap.first
                                     when {
                                         valtbl[nm] != null -> {
@@ -2542,13 +2542,15 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx:
                                     if (leP != null) xaAirVOpArg1(limNorm) >= -34359738368L else xaAirVOpArg1(limNorm) > -34359738368L &&
                                     xaAirVOpArg1(limNorm) <= 34359738368L) ||
                                 (xaAirVOpTag(limNorm) == "var" &&
-                                    xaBeWasmVlhI64TyP(xaAirVOpType(limNorm, valtbl)) != null &&
-                                    xaBeWasmLhInvP(xaAirVOpArg1(limNorm).toString(), defs, hpm, invMap) != null)))
+                                    (xaBeWasmVlhI64TyP(xaAirVOpType(limNorm, valtbl))) != null &&
+                                    (xaBeWasmLhInvP(xaAirVOpArg1(limNorm).toString(), defs, hpm, invMap)) != null)))
                         if (!(limOk != null)) {
                             return unch
                         } else {
                             val ivSym = xaAirVDstName(nth(ivPi, hps))
-                            val trapOk = (!(nth(3L, sc) != null) && !(nth(4L, sc) != null) && (isWfh != null || !(nth(2L, sc) != null)))
+                            val trapOk = (!((nth(3L, sc)) != null) &&
+                                !((nth(4L, sc)) != null) &&
+                                (isWfh != null || !((nth(2L, sc)) != null)))
                             return xaBeWasmLhPlanLoop(
                                 blks,
                                 lh,
@@ -2819,7 +2821,7 @@ fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, va
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 fun xaBeWasmInlineMemP(bi: Any?, fx_2: Any?, mc: Any?): Any? {
-    return (!(xaBeWasmO(mc, "compact") != null) &&
+    return (!((xaBeWasmO(mc, "compact")) != null) &&
         !(fx_2["rt-p"] != null) &&
         (run {
                 val ilb = fx_2["in-loop-blks"]
@@ -2829,7 +2831,7 @@ fun xaBeWasmInlineMemP(bi: Any?, fx_2: Any?, mc: Any?): Any? {
                 run {
                     val scfg = fx_2["scfg"]
                     (scfg != null &&
-                        !(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0L, scfg), bi)), "cold") != null))
+                        !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0L, scfg), bi)), "cold")) != null))
                 })))
 }
 
@@ -3090,7 +3092,7 @@ fun xaBeWasmEmitLoadOpt(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, acc
             val mo = 4096L + (xaAirVOpArg1(off) - sp.first)
             return Pair(xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, mo, r.first)), r.second)
         }
-        xaBeWasmInlineMemP(bi, fx_2, mc) != null -> {
+        (xaBeWasmInlineMemP(bi, fx_2, mc)) != null -> {
             val r = xaBeWasmAddrInline(
                 nth(0L, rest),
                 off,
@@ -3126,7 +3128,7 @@ fun xaBeWasmEmitStoreOpt(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, ac
     when {
         (skip != null &&
             skip[key] != null &&
-            !(xaBeWasmO(mc, "compact") != null &&
+            !((xaBeWasmO(mc, "compact")) != null &&
                 xaBeWasmMemVt(mty) == 126L &&
                 xaBeWasmMemWidth(mty) == 8L &&
                 xaBeWasmSt64OffStub(xaAirVOpArg1(off)) != null)) -> {
@@ -3135,7 +3137,7 @@ fun xaBeWasmEmitStoreOpt(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, ac
             val r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, r0.second, r0.first)
             return Pair(xaBeWasmStoreTyO(mty, xaBeWasmUncheckedMoff(k), r1.first), r1.second)
         }
-        xaBeWasmInlineMemP(bi, fx_2, mc) != null -> {
+        (xaBeWasmInlineMemP(bi, fx_2, mc)) != null -> {
             val r0 = xaBeWasmAddrInline(nth(0L, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, acc)
             val r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, r0.second, r0.first)
             return Pair(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), r1.first), r1.second)
@@ -3194,7 +3196,7 @@ fun xaBeWasmEmitLoadxOpt(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, ac
             val mo = 4096L + (xaAirVOpArg1(off) - sp.first)
             return Pair(xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, mo, r.first)), r.second)
         }
-        xaBeWasmInlineMemP(bi, fx_2, mc) != null -> {
+        (xaBeWasmInlineMemP(bi, fx_2, mc)) != null -> {
             val r = xaBeWasmAddrxInline(
                 nth(0L, rest),
                 nth(1L, rest),
@@ -3237,7 +3239,7 @@ fun xaBeWasmEmitStorexOpt(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, a
             val r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, r0.second, r0.first)
             return Pair(xaBeWasmStoreTyO(mty, xaBeWasmUncheckedMoff(k), r1.first), r1.second)
         }
-        xaBeWasmInlineMemP(bi, fx_2, mc) != null -> {
+        (xaBeWasmInlineMemP(bi, fx_2, mc)) != null -> {
             val r0 = xaBeWasmAddrxInline(
                 nth(0L, rest),
                 nth(1L, rest),
@@ -3271,7 +3273,7 @@ fun xaBeWasmEmitCallInline(ins: Any?, bi: Any?, fx_2: Any?, mc: Any?, acc: Any?)
         xaListLen(args) == 2L &&
         pairp(ds) &&
         ds.second == null &&
-        !(xaBeWasmO(mc, "compact") != null) &&
+        !((xaBeWasmO(mc, "compact")) != null) &&
         !(fx_2["rt-p"] != null)) {
         val ta = fx_2["ta"]
         val tb = fx_2["tb"]
@@ -4299,7 +4301,7 @@ private fun xaBeWasmEnvFind(buf: Any?, pos: Any?, n: Any?, key: Any?, klen: Any?
     } else {
         val z = stringFind(buf, bytesByte(0L), pos)
         val end = if (z < 0L) n else z
-        if ((end - pos) >= klen && stringEqAt(buf, pos, key) != null) {
+        if ((end - pos) >= klen && (stringEqAt(buf, pos, key)) != null) {
             return sub(buf, pos + klen, end)
         } else {
             return xaBeWasmEnvFind(buf, end + 1L, n, key, klen)
@@ -5074,7 +5076,7 @@ private fun xaBeWasmClrTouch(v: Any?, op: Any?, pos: Any?, cdef: Any?, cdead: An
     val isW = (op == 33L || op == 34L)
     val badR = (isR != null && !(cdead != null) && cdef[v] == null)
     val prev = linfo[v]
-    val li2 = if (prev == null) (linfo + (v to listOf(pos, pos, badR))) else (linfo + (v to listOf(nth(0L, prev), pos, (nth(2L, prev) != null || badR != null))))
+    val li2 = if (prev == null) (linfo + (v to listOf(pos, pos, badR))) else (linfo + (v to listOf(nth(0L, prev), pos, ((nth(2L, prev)) != null || badR != null))))
     val cd2 = if (isW != null && !(cdead != null)) (cdef + (v to true)) else cdef
     return Pair(cd2, li2)
 }
@@ -5111,13 +5113,13 @@ private fun xaBeWasmClrEnd(stk: Any?, pos: Any?, cdef: Any?, cdead: Any?, loops:
         val merged = run {
             when {
                 kind == 2L -> {
-                    val td = if (nth(6L, top) != null) nth(4L, top) else fdef
+                    val td = if ((nth(6L, top)) != null) nth(4L, top) else fdef
                     val ed = run {
                         when {
-                            nth(6L, top) != null -> {
+                            (nth(6L, top)) != null -> {
                                 fdef
                             }
-                            nth(3L, top) != null -> {
+                            (nth(3L, top)) != null -> {
                                 "top"
                             }
                             else -> {
@@ -5277,7 +5279,7 @@ private fun xaBeWasmClrGroupIvs(ks: Any?, linfo: Any?, loops: Any?, lvt: Any?, b
         if (vt == null) {
             return xaBeWasmClrGroupIvs(ks.second, linfo, loops, lvt, byVt)
         } else {
-            val s = if (nth(2L, info) != null) -1L else nth(0L, info)
+            val s = if ((nth(2L, info)) != null) -1L else nth(0L, info)
             val e = xaBeWasmClrExtLoops(loops, s, nth(1L, info))
             val key = ((s + 1L) * 1048576L) + v
             val cur = byVt[vt]

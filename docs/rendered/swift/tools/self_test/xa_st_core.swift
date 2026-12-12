@@ -146,7 +146,7 @@ func xatTrimLeft(_ s: Any?, _ idx: Any?, _ n: Any?) -> Any? {
 func xatTrimRight(_ s: Any?, _ end: Any?, _ lo: Any?) -> Any? {
     if end <= lo {
         return lo
-    } else if xatIsWsCc(s[end - 1]) != nil {
+    } else if (xatIsWsCc(s[end - 1])) != nil {
         return xatTrimRight(s, end - 1, lo)
     } else {
         return end
@@ -333,7 +333,7 @@ func xatGenRangeLoop(_ cur: Any?, _ lim: Any?, _ acc: Any?) -> Any? {
 func xatCheckAllTokens(_ s: Any?, _ toks: Any?) -> Any? {
     if toks == nil {
         return nil
-    } else if xatContains(s, toks.0) != nil {
+    } else if (xatContains(s, toks.0)) != nil {
         return xatCheckAllTokens(s, toks.1)
     } else {
         return "missing token: " + toks.0
@@ -363,7 +363,7 @@ func xatWhichLoop(_ name: Any?, _ dirs: Any?) -> Any? {
     } else {
         let p = dirs.0 + "/" + name
         let st = sysStat(p)
-        if (st != nil && !(nth(3, st) != nil) && !((nth(2, st) & 73) == 0)) {
+        if (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0)) {
             return p
         } else {
             return xatWhichLoop(name, dirs.1)
@@ -405,7 +405,7 @@ func xatTdOf(_ path: Any?) -> Any? {
             return path
         } else {
             let nxt = sl + 1
-            if stringEqAt(path, nxt, "c_") != nil {
+            if (stringEqAt(path, nxt, "c_")) != nil {
                 let sl2 = stringFind(path, "/", nxt)
                 if sl2 < 0 {
                     return path
@@ -423,7 +423,7 @@ func xatTdOf(_ path: Any?) -> Any? {
 // !caps: (!io !fs)
 func xatSkip(_ tool: Any?, _ label: Any?, _ refPath: Any?) -> Any? {
     let td = xatTdOf(refPath)
-    print("  [SKIP] " + label + (tool == "=" ? "" : ": " + tool + " not found"))
+    print("  [SKIP] " + label + ((tool == "=" ? "" : ": " + tool + " not found")))
     if td == "" {
     } else {
         let lp = td + "/skips.log"
@@ -476,7 +476,7 @@ func xatLeanSkip(_ label: Any?, _ refPath: Any?) -> Any? {
 // !caps: (!io !fs-ro !exec)
 func xatPreflightLine(_ name: Any?) -> Any? {
     let p = xatWhich(name)
-    return print("  " + name + ": " + (p == "" ? "MISSING (dependent checks will [SKIP])" : p))
+    return print("  " + name + ": " + ((p == "" ? "MISSING (dependent checks will [SKIP])" : p)))
 }
 
 /// Iterate over the optional host toolchain list and print each preflight line.
@@ -496,7 +496,7 @@ func xatPreflight() -> Any? {
     print("--- dependency preflight (kernel-only core; these tools are optional) ---")
     xatPreflightLoop(["as", "ld", "objdump", "ldd", "python3", "node", "gcc"])
     let lp = xatLeanPath()
-    print("  lean: " + (lp == "" ? "MISSING (dependent checks will [SKIP])" : lp))
+    print("  lean: " + ((lp == "" ? "MISSING (dependent checks will [SKIP])" : lp)))
     return print("--- end preflight ---")
 }
 
@@ -523,7 +523,7 @@ func xatCheckLddStatic(_ bin: Any?, _ label: Any?) -> Any? {
     } else {
         let res = sysExec([ldd, bin], "")
         let comb = stringDowncase(cadr(res) + nth(2, res))
-        if xatContains(comb, "not a dynamic executable") != nil {
+        if (xatContains(comb, "not a dynamic executable")) != nil {
             return nil
         } else {
             return label + " ldd not static: " + xatTrunc(comb, 200)
@@ -550,7 +550,7 @@ func xatCountInsnLinesLoop(_ s: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
 
 /// "" when the disassembly looks sane, else the failure reason.
 func xatObjdumpVerdict(_ out: Any?, _ label: Any?) -> Any? {
-    if xatContains(out, "(bad)") != nil {
+    if (xatContains(out, "(bad)")) != nil {
         return label + " objdump found (bad) opcode"
     } else if xatCountInsnLinesLoop(out, 0, 0) < xatMinObjdumpInsns() {
         return label + " objdump produced no usable disassembly (" + String(xatCountInsnLinesLoop(out, 0, 0)) + " instruction lines, expected >= " + String(xatMinObjdumpInsns()) + "); tool present but unusable"
@@ -677,7 +677,7 @@ func xatDmPathSafeLoop(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
 
 /// Check that a socket path is a non-empty string free of ASCII control bytes before launching a compiler daemon.
 func xatDmPathSafeP(_ s: Any?) -> Any? {
-    return (stringp(s) && Int64(s.count) > 0 && xatDmPathSafeLoop(s, 0, Int64(s.count)) != nil)
+    return (stringp(s) && Int64(s.count) > 0 && (xatDmPathSafeLoop(s, 0, Int64(s.count))) != nil)
 }
 
 /// Escape `"` and `\` bytes in a string in linear slices for S-expression daemon RPC requests.
@@ -847,11 +847,11 @@ func xatDmCompileEx(_ dm: Any?, _ comp: Any?, _ lp: Any?, _ bp: Any?, _ o2: Any?
             let (ok, msg) = xatDmColdCompile(comp, lp, bp, o2)
             return (ok, msg, true)
         } else {
-            let req = "(compile-v2 \"" + xatDmEscape(alp) + "\" \"" + xatDmEscape(abp) + "\" nil t t " + (o2 != nil ? "t" : "nil") + " nil nil nil nil \"" + fp + "\" \"" + xatDmEscape(cwd) + "\")\n"
+            let req = "(compile-v2 \"" + xatDmEscape(alp) + "\" \"" + xatDmEscape(abp) + "\" nil t t " + ((o2 != nil ? "t" : "nil")) + " nil nil nil nil \"" + fp + "\" \"" + xatDmEscape(cwd) + "\")\n"
             let reply = xatDmRpc(sock, req, 60000)
-            if (stringp(reply) && xatStartswith(reply, "OK ") != nil) {
+            if (stringp(reply) && (xatStartswith(reply, "OK ")) != nil) {
                 return (true, sub(reply, 3, Int64(reply.count)), true)
-            } else if (stringp(reply) && xatStartswith(reply, "ERR ") != nil) {
+            } else if (stringp(reply) && (xatStartswith(reply, "ERR ")) != nil) {
                 return (nil, sub(reply, 4, Int64(reply.count)), true)
             } else {
                 xatDmStop(dm)
@@ -1525,7 +1525,7 @@ func xatHdrSym(_ hdr: Any?, _ allowEff: Any?, _ allowCon: Any?) -> Any? {
         symbolp(hdr.0) &&
         !(stringDowncase(String(hdr.0)) == "t") &&
         pairp(hdr.1) &&
-        xatTparamsValidP(hdr.1, [:], allowEff, allowCon) != nil) {
+        (xatTparamsValidP(hdr.1, [:], allowEff, allowCon)) != nil) {
         return hdr.0
     } else {
         return nil
@@ -1636,7 +1636,7 @@ func xatStructFields(_ f: Any?, _ tpset: Any?, _ tdecls: Any?) -> Any? {
             if (symbolp(f0.0) &&
                 pairp(f0.1) &&
                 cddr(f0) == nil &&
-                xatIsTypeSpec(nth(1, f0), tpset, tdecls) != nil) {
+                (xatIsTypeSpec(nth(1, f0), tpset, tdecls)) != nil) {
                 return r2
             } else {
                 return f0
@@ -2279,7 +2279,7 @@ func xatAuditThreadSteps(_ fn: Any?, _ steps: Any?, _ bound: Any?, _ arities: An
                 } else if (bound.index(forKey: sh) != nil) {
                     return (fn + ":call_local:" + sh, issues)
                 } else if (arities.index(forKey: sh) != nil) {
-                    if xatArityCallOkP(sh, 1, arities) != nil {
+                    if (xatArityCallOkP(sh, 1, arities)) != nil {
                         return issues
                     } else {
                         return (fn + ":arity:" + sh, issues)
@@ -2312,7 +2312,7 @@ func xatAuditThreadSteps(_ fn: Any?, _ steps: Any?, _ bound: Any?, _ arities: An
                     } else if (bound.index(forKey: sh) != nil) {
                         return (fn + ":call_local:" + sh, issues)
                     } else if (arities.index(forKey: sh) != nil) {
-                        if xatArityCallOkP(sh, xatListLen(sargs) + 1, arities) != nil {
+                        if (xatArityCallOkP(sh, xatListLen(sargs) + 1, arities)) != nil {
                             return issues
                         } else {
                             return (fn + ":arity:" + sh, issues)
@@ -2488,7 +2488,7 @@ func xatAuditWalk(_ fn: Any?, _ stk: Any?, _ arities: Any?, _ builtins: Any?, _ 
                         if (bound.index(forKey: h) != nil) {
                             return (fn + ":call_local:" + h, issues)
                         } else if arity != nil {
-                            if xatArityCallOkP(h, xatListLen(args), arities) != nil {
+                            if (xatArityCallOkP(h, xatListLen(args), arities)) != nil {
                                 return issues
                             } else {
                                 return (fn + ":arity:" + h, issues)
@@ -2661,7 +2661,7 @@ func xatTraitSigsOkLoop(_ sigs: Any?) -> Any? {
                 if xatIsDefunHead(sg.0) != nil {
                     return (xatDefHdrSym(cadr(sg)) != nil &&
                         pairp(cddr(sg)) &&
-                        xatProperListP(nth(2, sg)) != nil &&
+                        (xatProperListP(nth(2, sg))) != nil &&
                         xatListLen(sg) >= 4)
                 } else {
                     return (xatProperListP(cadr(sg)) != nil && pairp(cadr(sg)) && xatListLen(sg) >= 4)
@@ -2834,7 +2834,10 @@ func xatTrImplClauses(_ cls: Any?, _ bad: Any?) -> Any? {
             xatDefHdrSym(cadr(f)) != nil) {
             let fn = String(xatDefHdrSym(cadr(f)))
             let body = xatDefunBody(f)
-            return xatTrImplClauses(cls.1, (xatTrWalk(fn, xatTrPushSeq(body, true, nil)) != nil ? (fn, bad) : bad))
+            return xatTrImplClauses(
+                cls.1,
+                ((xatTrWalk(fn, xatTrPushSeq(body, true, nil))) != nil ? (fn, bad) : bad)
+            )
         } else {
             return xatTrImplClauses(cls.1, bad)
         }
@@ -2859,7 +2862,7 @@ func xatAuditTailRecLoop(_ forms: Any?, _ bad: Any?) -> Any? {
                 let fn = String(hsym)
                 let body = xatDefunBody(f)
                 let stk = xatTrPushSeq(body, true, nil)
-                if xatTrWalk(fn, stk) != nil {
+                if (xatTrWalk(fn, stk)) != nil {
                     return xatAuditTailRecLoop(forms.1, (fn, bad))
                 } else {
                     return xatAuditTailRecLoop(forms.1, bad)
@@ -2882,7 +2885,7 @@ func xatCheckNsLoop(_ names: Any?, _ bad: Any?) -> Any? {
         return reverse(bad)
     } else {
         let d = names.0
-        if (xatStartswith(d, "xa-") != nil || xatStartswith(d, "make-xa-") != nil) {
+        if ((xatStartswith(d, "xa-")) != nil || (xatStartswith(d, "make-xa-")) != nil) {
             return xatCheckNsLoop(names.1, bad)
         } else {
             return xatCheckNsLoop(names.1, (d, bad))
@@ -2896,7 +2899,7 @@ func xatCheckTypeNsLoop(_ tnames: Any?, _ bad: Any?) -> Any? {
         return reverse(bad)
     } else {
         let d = tnames.0
-        if xatStartswith(d, "xa-") != nil {
+        if (xatStartswith(d, "xa-")) != nil {
             return xatCheckTypeNsLoop(tnames.1, bad)
         } else {
             return xatCheckTypeNsLoop(tnames.1, (d, bad))
@@ -2945,13 +2948,13 @@ func xatScanDefNameStart(_ s: Any?, _ idx: Any?, _ n: Any?) -> Any? {
 /// Record a definition at `(`, recognizing the same four literal heads in one scan.
 func xatScanDefAt(_ txt: Any?, _ pos: Any?, _ n: Any?, _ fname: Any?, _ sibMap: Any?) -> Any? {
     let kwLen = ({
-        if stringEqAt(txt, pos, "(def ") != nil {
+        if (stringEqAt(txt, pos, "(def ")) != nil {
             return 5
-        } else if stringEqAt(txt, pos, "(defun ") != nil {
+        } else if (stringEqAt(txt, pos, "(defun ")) != nil {
             return 7
-        } else if stringEqAt(txt, pos, "(defun-local ") != nil {
+        } else if (stringEqAt(txt, pos, "(defun-local ")) != nil {
             return 13
-        } else if stringEqAt(txt, pos, "(def- ") != nil {
+        } else if (stringEqAt(txt, pos, "(def- ")) != nil {
             return 6
         } else {
             return 0
@@ -2999,7 +3002,7 @@ func xatScanSiblingsLoop(_ parentDir: Any?, _ files: Any?, _ sibMap: Any?, _ fcn
         return (sibMap, fcnt)
     } else {
         let fn = files.0
-        if xatEndswith(fn, ".aln") != nil {
+        if (xatEndswith(fn, ".aln")) != nil {
             let p = xatPathJoin(parentDir, fn)
             let st = sysStat(p)
             if (st != nil && (nth(3, st)) == nil) {
@@ -3023,8 +3026,8 @@ func xatScanToolSubdirsLoop(_ toolsDir: Any?, _ entries: Any?, _ sibMap: Any?, _
     } else {
         let e = entries.0
         let p = xatPathJoin(toolsDir, e)
-        let st = ((e == "cli" || e == "scripts" || xatStartswith(e, ".") != nil) ? nil : sysStat(p))
-        if (st != nil && nth(3, st) != nil) {
+        let st = ((e == "cli" || e == "scripts" || (xatStartswith(e, ".")) != nil) ? nil : sysStat(p))
+        if (st != nil && (nth(3, st)) != nil) {
             let (m2, c2) = xatScanSiblingsLoop(p, sysReaddir(p), sibMap, fcnt)
             return xatScanToolSubdirsLoop(toolsDir, entries.1, m2, c2)
         } else {
@@ -3070,7 +3073,7 @@ func xatFindDefFormsByPrefix(_ forms: Any?, _ prefix: Any?, _ acc: Any?) -> Any?
     } else {
         let f = forms.0
         let hsym = ((pairp(f) && pairp(f.1) && symbolp(f.0) && xatIsDefunHead(f.0) != nil) ? xatDefHdrSym(nth(1, f)) : nil)
-        let hit = (hsym != nil && xatStartswith(String(hsym), prefix) != nil)
+        let hit = (hsym != nil && (xatStartswith(String(hsym), prefix)) != nil)
         return xatFindDefFormsByPrefix(forms.1, prefix, (hit != nil ? (f, acc) : acc))
     }
 }
@@ -3120,7 +3123,7 @@ func xatStdDefNames(_ forms: Any?, _ acc: Any?) -> Any? {
         let f = forms.0
         if (pairp(f) && pairp(f.1) && symbolp(f.0) && xatIsDefunHead(f.0) != nil) {
             let hsym = xatDefHdrSym(nth(1, f))
-            if (hsym != nil && xatStartswith(String(hsym), "xa-std-") != nil) {
+            if (hsym != nil && (xatStartswith(String(hsym), "xa-std-")) != nil) {
                 return xatStdDefNames(forms.1, (String(hsym), acc))
             } else {
                 return xatStdDefNames(forms.1, acc)
@@ -3198,7 +3201,7 @@ func xatCheckDefmacroNs(_ forms: Any?) -> Any? {
         pairp(forms.0.1) &&
         symbolp(cadr(forms.0))) {
         let nm = stringDowncase(String(cadr(forms.0)))
-        if xatStartswith(nm, "xa-") != nil {
+        if (xatStartswith(nm, "xa-")) != nil {
             return xatCheckDefmacroNs(forms.1)
         } else {
             return nm
@@ -3294,15 +3297,15 @@ func xatPhase0Wave12Selfcheck() -> Any? {
         return "positive false type dup: " + okTdup.0
     } else if (member("xa-bad-rec", btr)) == nil {
         return "missed non-tail self-rec in generic def"
-    } else if xatMissingAny(bns, ["bad-fn", "badalias", "badgen", "make-xa-bad"]) != nil {
+    } else if (xatMissingAny(bns, ["bad-fn", "badalias", "badgen", "make-xa-bad"])) != nil {
         return "missed namespace violation on generic def or type alias"
-    } else if xatMissingAny(bvar, ["xa-bad-var:unknown:xa-env", "xa-bad-var:unbound:y"]) != nil {
+    } else if (xatMissingAny(bvar, ["xa-bad-var:unknown:xa-env", "xa-bad-var:unbound:y"])) != nil {
         return "missed unknown type-alias call or unbound runtime var"
-    } else if xatMissingAny(blet, ["xa-bad-let:bad_let", "xa-empty-let:bad_let", "xa-nob-let:bad_let"]) != nil {
+    } else if (xatMissingAny(blet, ["xa-bad-let:bad_let", "xa-empty-let:bad_let", "xa-nob-let:bad_let"])) != nil {
         return "missed malformed/empty let binding"
-    } else if xatMissingAny(btp, ["type:bad_decl", "def:bad_hdr"]) != nil {
+    } else if (xatMissingAny(btp, ["type:bad_decl", "def:bad_hdr"])) != nil {
         return "missed duplicate/reserved type parameter"
-    } else if (xatMissingAny(bimp, ["xa-imp-p:bad_params", "xa-imp-l:bad_let", "xa-imp-b:bad_body"]) != nil ||
+    } else if ((xatMissingAny(bimp, ["xa-imp-p:bad_params", "xa-imp-l:bad_let", "xa-imp-b:bad_body"])) != nil ||
         bimpTr != nil) {
         return "improper list audit mismatch"
     } else if (member("xa-dup", bdup)) == nil {

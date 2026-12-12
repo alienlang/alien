@@ -10,7 +10,7 @@ fun xaoT18bEffTokenP(x: Any?): Boolean {
 
 // Recognize a non-empty grouped effect specification without treating a type application as an effect.
 fun xaoT18bEffArgP(x: Any?): Boolean {
-    return (xaoT18bEffTokenP(x) || (pairp(x) && xaoProperListAllP(x, xaoT18bEffTokenP) != null))
+    return (xaoT18bEffTokenP(x) || (pairp(x) && (xaoProperListAllP(x, xaoT18bEffTokenP)) != null))
 }
 
 // Check a trailing effect argument list once type positions have ended.
@@ -100,7 +100,7 @@ fun xaoT18bPreserveImplP(f: Any?, shadow: XaoShadowSet): Boolean {
     return (pairp(f) &&
         f.first == "impl" &&
         pairp(f.second) &&
-        run {
+        (run {
             val parameterized = xaoT15PimplShapeP(f)
             val hdr = if (parameterized != null) nth(2L, f) else cadr(f)
             (pairp(hdr) &&
@@ -108,7 +108,7 @@ fun xaoT18bPreserveImplP(f: Any?, shadow: XaoShadowSet): Boolean {
                     xaoT18bHasEffectP(hdr.second) ||
                     (parameterized != null &&
                         (xaoT18bHasEffectP(xaoT15HdrPre(cadr(f))) || xaoT18bEffectConstraintsP(xaoT15HdrWhere(cadr(f)))))))
-        } != null)
+        }) != null)
 }
 
 // Detect effect arguments supplied only in a parameterized impl's constraints.
@@ -120,9 +120,9 @@ private fun xaoT18bEffectConstraintsP(cs: Any?): Boolean {
 
 // Validate a dyn associated binding and return its type payload for ordinary type validation.
 private fun xaoT18bDynAssocP(x: Any?): Boolean {
-    return (xaoListLenEq(x, 3L) != null &&
+    return ((xaoListLenEq(x, 3L)) != null &&
         x.first == "=" &&
-        xaoListLenEq(cadr(x), 1L) != null &&
+        (xaoListLenEq(cadr(x), 1L)) != null &&
         xaoT15CheadP(cadr(x).first) != null)
 }
 
@@ -149,7 +149,7 @@ private fun xaoT18bDynPayload(xs: Any?, assocSeen: Boolean, acc: List<Any?>): An
 
 // Validate a dyn type while keeping trait names and erased effects out of ordinary type argument traversal.
 fun xaoT18bDynTypes(args: Any?): Any? {
-    if (!(xaoListLenEq(args, 1L) != null)) {
+    if (!((xaoListLenEq(args, 1L)) != null)) {
         return "bad"
     } else {
         val spec = args.first
@@ -169,7 +169,7 @@ fun xaoT18bDynTypes(args: Any?): Any? {
 
 // Rewrite literal map accesses in the receiver without traversing the static trait specification.
 fun xaoT18bLitgetPack(e: Any?, shadow: Any?, intVars: Any?, impureFns: Any?): Any? {
-    if (xaoListLenEq(e, 3L) != null) {
+    if ((xaoListLenEq(e, 3L)) != null) {
         val out = xaoT15LgExpr(nth(2L, e), shadow, intVars, impureFns)
         if (out.second == 0L) {
             return Pair(e, 0L)
@@ -183,7 +183,7 @@ fun xaoT18bLitgetPack(e: Any?, shadow: Any?, intVars: Any?, impureFns: Any?): An
 
 // Rewrite only the value operand of pack-dyn: its trait spec is data, and the pack is not an e-graph law node.
 fun xaoT18bOptPack(expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impureFns: Any?, shadow: Any?, intVars: Any?, hasSetq: Any?, epset: Any?): Any? {
-    if (xaoListLenEq(expr, 3L) != null) {
+    if ((xaoListLenEq(expr, 3L)) != null) {
         val (value, _steps, ok, changed, _cert) = xaoOptimizeExprRec(
             nth(2L, expr),
             laws,

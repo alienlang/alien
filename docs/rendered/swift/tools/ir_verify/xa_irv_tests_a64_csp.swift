@@ -10,7 +10,7 @@ private func xavA64CspV2(_ fname: String, _ ngc: Int64, _ insts: [Any], _ ev: An
 private func xavA64CspTCalls(_ v: [Any], _ i: Int64, _ acc: [Any]) -> [Any] {
     if i >= Int64(v.count) {
         return reverse(acc)
-    } else if member(v[i].0, ["bl", "blr"]) != nil {
+    } else if (member(v[i].0, ["bl", "blr"])) != nil {
         let o = xavA64CspOrigin(v, i, Int64(v.count))
         return xavA64CspTCalls(v, i + 1, ([i, parseLisp(o.0).0, o.1], acc))
     } else {
@@ -297,7 +297,89 @@ private func xavA64CspPosCases() -> [Any] {
             )
         ],
         ["a64-csp-pos-lit-i64", nil, xavA64CspLitI64Dump("xfn_liti64_ok", 40, true)],
-        ["a64-r14-pos-air-phi-fixret", nil, xavA64R14PhiDump("xfn_phip", "ok")]
+        ["a64-r14-pos-air-phi-fixret", nil, xavA64R14PhiDump("xfn_phip", "ok")],
+        [
+            "a64-r14-pos-ubfiz-shift3",
+            nil,
+            xavA64CspTDump(
+                "xfn_r525p1",
+                6,
+                [
+                    ["lbl", "xfn_r525p1"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 64],
+                    ["movz", 16, 6, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stp-off", 16, 16, 29, -4],
+                    ["stp-off", 16, 16, 29, -6],
+                    ["stur-x", 16, 29, -56],
+                    ["movz", 1, 5, 0],
+                    ["ubfm", 1, 1, 61, 0],
+                    ["stur-x", 1, 29, -56],
+                    ["bl", "rt_fbip_i64_vec_ecc"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            )
+        ],
+        [
+            "a64-r14-pos-sbfm-keeps-gpr-tag",
+            nil,
+            xavA64CspTDump(
+                "xfn_r525p2",
+                2,
+                [
+                    ["lbl", "xfn_r525p2"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["and-bm", 10, 2, 0, 2],
+                    ["sbfm", 11, 3, 3, 63],
+                    ["cbnz", 10, ".Lskip"],
+                    ["add-i", 19, 2, 8],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", ".Lskip"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            )
+        ],
+        [
+            "a64-r14-pos-popcnt-fixret",
+            nil,
+            xavA64CspTDump(
+                "xfn_r525p3",
+                2,
+                [
+                    ["lbl", "xfn_r525p3"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["bl", "rt_b_i64_popcnt"],
+                    ["add-r", 19, 0, 0],
+                    ["movz", 1, 7, 0],
+                    ["bl", "rt_b_cons"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            )
+        ]
     ]
 }
 
@@ -2428,6 +2510,117 @@ private func xavA64NegGcR14CasesB() -> [Any] {
             nil,
             xavA64R14PhiDump("xfn_phin4", "switch"),
             "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-ubfiz-shift2-raw",
+            nil,
+            xavA64R14V1(
+                "xfn_r525n1",
+                2,
+                [
+                    ["lbl", "xfn_r525n1"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["movz", 8, 1, 0],
+                    ["ubfm", 8, 8, 62, 0],
+                    ["stur-x", 8, 29, -24],
+                    ["bl", "rt_b_cons"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-ubfx-61-61-raw",
+            nil,
+            xavA64R14V1(
+                "xfn_r525n2",
+                2,
+                [
+                    ["lbl", "xfn_r525n2"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["movz", 8, 1, 0],
+                    ["ubfm", 8, 8, 61, 61],
+                    ["stur-x", 8, 29, -24],
+                    ["bl", "rt_b_cons"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-sbfm-clobbers-tag",
+            nil,
+            xavA64R14V1(
+                "xfn_r525n3",
+                2,
+                [
+                    ["lbl", "xfn_r525n3"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["and-bm", 10, 2, 0, 2],
+                    ["sbfm", 10, 3, 3, 63],
+                    ["cbnz", 10, ".Lskip"],
+                    ["add-i", 19, 2, 8],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", ".Lskip"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r14-neg-r1-csel-unverified-mv",
+            nil,
+            xavA64R14V1(
+                "xfn_r525n4",
+                2,
+                [
+                    ["lbl", "xfn_r525n4"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["movz", 5, 8, 0],
+                    ["movz", 16, 7, 0],
+                    ["csel", 5, 5, 16, "gt"],
+                    ["add-i", 19, 5, 8],
+                    ["bl", "rt_b_cons"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
         ]
     ]
 }
@@ -2739,7 +2932,7 @@ private func xavA64CspSiteMuts(_ form: [Any], _ pick: [Any]) -> [Any] {
         k + 1,
         1,
         { (x: [Any]) -> Bool in
-            return (member(x.0, ["ldur-x", "ldr-x"]) != nil && x.1 == [r, 29, off])
+            return ((member(x.0, ["ldur-x", "ldr-x"])) != nil && x.1 == [r, 29, off])
         }
     )
     let sc = (ri < 0 ? -1 : xavA64CspFind(v, ri + 1, 1, { (x: [Any]) -> Bool in x.1 == [16, 29, off] }))
@@ -3004,7 +3197,7 @@ private func xavA64CspCaptureMut(_ form: [Any], _ pick: [Any]) -> [Any] {
                 k + 1,
                 1,
                 { (x: [Any]) -> Bool in
-                    return (member(x.0, ["ldur-x", "ldr-x"]) != nil && x.1 == [0, 29, nth(2, x0)])
+                    return ((member(x.0, ["ldur-x", "ldr-x"])) != nil && x.1 == [0, 29, nth(2, x0)])
                 }
             )
         }
@@ -3041,7 +3234,7 @@ private func xavA64CspBindMuts(_ form: [Any], _ e: Int64) -> [Any] {
     let ds = (nth(4, s)).1
     let d0 = xavListFold(
         { (a, d) -> Any in
-            if (a == nil && !(xavStrStartsWithP(nth(2, d), "=") != nil)) {
+            if (a == nil && !((xavStrStartsWithP(nth(2, d), "=")) != nil)) {
                 return d
             } else {
                 return a

@@ -35,7 +35,8 @@ def xa_air_rt_w1f_data():
     ]
 
 # Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
-# Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
+# Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW 128=NONBLOCK 256=REGONLY.
+# When NONBLOCK or REGONLY is set, also OR O_NOCTTY (256) so opening a tty device never acquires a controlling terminal.
 def xa_air_rt_w1f_open_flags_routine():
     return [
         sym("routine"),
@@ -76,11 +77,22 @@ def xa_air_rt_w1f_open_flags_routine():
                     [sym("or"), sym("kf"), [sym("if"), [sym("=="), [sym("arch-id")], 0], 131072, 32768]]
                 ]
             ],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("af"), 128], 0],
+                [sym("set!"), sym("kf"), [sym("or"), sym("kf"), 2048]]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("af"), 384], 0],
+                [sym("set!"), sym("kf"), [sym("or"), sym("kf"), 256]]
+            ],
             [sym("ret"), [sym("or"), sym("kf"), [sym("if"), [sym("=="), [sym("arch-id")], 0], 524288, 524288]]]
         ]
     ]
 
 # Returns the fd-open builtin routine: opens a file by path with portable flags, returns fd or -errno.
+# When portable flag 256 (REGONLY) is set, verifies S_IFREG on the open fd via kernel rt_w1s_stat_fd (zero /proc dep).
 def xa_air_rt_w1f_fd_open_routine():
     return [
         sym("routine"),
@@ -117,6 +129,27 @@ def xa_air_rt_w1f_fd_open_routine():
                 sym("while"),
                 [sym("=="), sym("rc"), -4],
                 [sym("set!"), sym("rc"), [sym("sys"), sym("openat"), -100, sym("cpath"), sym("kf"), sym("am")]]
+            ],
+            [
+                sym("if"),
+                [sym("and"), [sym(">="), sym("rc"), 0], [sym("!="), [sym("and"), sym("af"), 256], 0]],
+                [
+                    sym("let*"),
+                    [
+                        [sym("st"), sym("ptr"), [sym("alloca"), 48]],
+                        [sym("src"), sym("i64"), [sym("call"), "rt_w1s_stat_fd", sym("rc"), sym("st")]],
+                        [
+                            sym("fmode"),
+                            sym("i64"),
+                            [sym("if"), [sym("<"), sym("src"), 0], 0, [sym("load"), sym("i64"), sym("st"), 0]]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("<"), sym("src"), 0], [sym("!="), [sym("and"), sym("fmode"), 61440], 32768]],
+                        [sym("progn"), [sym("sys-void"), sym("close"), sym("rc")], [sym("set!"), sym("rc"), -22]]
+                    ]
+                ]
             ],
             [sym("ret"), [sym("fix-word"), [sym("shl"), sym("rc"), 3]]]
         ]

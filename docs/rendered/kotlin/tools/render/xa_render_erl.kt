@@ -260,7 +260,7 @@ fun xarErlBareAtomP(s: Any?, kw: Any?): Any? {
     val n = s.size
     return (n > 0L &&
         xarErlIsLower(s[0]) != null &&
-        xarErlBareAtomCharsP(s, 1L, n) != null &&
+        (xarErlBareAtomCharsP(s, 1L, n)) != null &&
         !kw.containsKey(s))
 }
 
@@ -364,7 +364,7 @@ fun xarErlCapAtom(s: Any?, maxLen: Any?): Any? {
 // capping BEAM UTF-8 atom length safely below BEAM's 255-byte limit.
 fun xarErlAtomLit(raw: Any?, kw: Any?): Any? {
     val r = xarErlCapAtom(xarT18ErlSymbolSpelling(raw), 240L)
-    if (xarErlBareAtomP(r, kw) != null) {
+    if ((xarErlBareAtomP(r, kw)) != null) {
         return r
     } else {
         return xarErlEscapeAtomQ(r)
@@ -857,7 +857,7 @@ fun xarErlIsSingleModP(mlow: Any?, stbl: Any?): Any? {
 // Compute a function or record's Erlang atom name, prefixing `mod__` when multiple modules share one Erlang module.
 fun xarErlFlatFnName(raw: Any?, curmod: Any?, kw: Any?, stbl: Any?): Any? {
     val base = xarErlAtomIdent(raw, kw)
-    if (curmod == null || xarErlIsSingleModP(curmod, stbl) != null) {
+    if (curmod == null || (xarErlIsSingleModP(curmod, stbl)) != null) {
         return base
     } else {
         return xarErlFixAtomHead(xarErlModAtom(curmod, kw) + "__" + base, kw)
@@ -978,7 +978,7 @@ fun xarErlResolveTypeAtom(raw: Any?, env: Any?, stbl: Any?): Any? {
     val kw = if (env == null) emptyMap() else xarErlEnvKw(env)
     val low = stringDowncase(raw)
     val cm = if (env == null) null else xarErlEnvCurmod(env)
-    if (cm != null && xarModHasTypeP(cm, low, stbl) != null) {
+    if (cm != null && (xarModHasTypeP(cm, low, stbl)) != null) {
         return Pair(xarErlFlatFnName(raw, cm, kw, stbl), null)
     } else {
         val n = raw.size
@@ -986,23 +986,23 @@ fun xarErlResolveTypeAtom(raw: Any?, env: Any?, stbl: Any?): Any? {
         when {
             (sl > 0L &&
                 (sl + 1L) < n &&
-                xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null &&
-                !(xarTopTypeP(raw, stbl) != null)) -> {
+                (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null &&
+                !((xarTopTypeP(raw, stbl)) != null)) -> {
                 val pfx = stringDowncase(sub(raw, 0L, sl))
                 val mem = sub(raw, sl + 1L, n)
                 val al = xarErlEnvAliases(env)
                 val tm = if (al == null) pfx else al.getOrDefault(pfx, pfx)
-                if (xarInlineModP(tm, stbl) != null) {
+                if ((xarInlineModP(tm, stbl)) != null) {
                     return Pair(xarErlFlatFnName(mem, tm, kw, stbl), null)
                 } else {
                     return Pair(xarErlModAtom(tm, kw) + ":" + xarErlAtomIdent(mem, kw), true)
                 }
             }
-            run {
+            (run {
                 val uq = xarErlEnvUnqual(env)
                 val tm = if (uq == null) null else uq[low]
-                (tm != null && xarInlineModP(tm, stbl) != null && xarModHasTypeP(tm, low, stbl) != null)
-            } != null -> {
+                (tm != null && (xarInlineModP(tm, stbl)) != null && (xarModHasTypeP(tm, low, stbl)) != null)
+            }) != null -> {
                 return Pair(xarErlFlatFnName(raw, xarErlEnvUnqual(env)[low], kw, stbl), null)
             }
             else -> {
@@ -1031,7 +1031,7 @@ fun xarErlRenderType(ty0: Any?, env: Any?, stbl: Any?, tpset: Any?): Any? {
         xarT12SymLitP(ty) != null -> {
             return xarT12SymUnionErl(listOf(xarT12SymLitName(ty)), kw, null)
         }
-        xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != null -> {
+        (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != null -> {
             return xarErlRenderType(xarT12RefineBase(ty), env, stbl, tpset)
         }
         xarT15RecordP(ty) != null -> {
@@ -1040,7 +1040,7 @@ fun xarErlRenderType(ty0: Any?, env: Any?, stbl: Any?, tpset: Any?): Any? {
         xarT18bDynTypeP(ty) != null -> {
             return xarT18bRenderDynType(ty, "erl", kw, env, stbl, effTp)
         }
-        xarT15ProjectionTrait(ty, stbl) != null -> {
+        (xarT15ProjectionTrait(ty, stbl)) != null -> {
             return "term()"
         }
         symbolp(ty) -> {
@@ -1053,19 +1053,19 @@ fun xarErlRenderType(ty0: Any?, env: Any?, stbl: Any?, tpset: Any?): Any? {
                 (nm == "i64" || nm == "int" || nm == "fixnum") -> {
                     return "integer()"
                 }
-                xarStrEq2(nm, "num", "number") != null -> {
+                (xarStrEq2(nm, "num", "number")) != null -> {
                     return "number()"
                 }
-                xarStrEq2(nm, "f64", "float") != null -> {
+                (xarStrEq2(nm, "f64", "float")) != null -> {
                     return "float()"
                 }
-                xarStrEq2(nm, "bool", "boolean") != null -> {
+                (xarStrEq2(nm, "bool", "boolean")) != null -> {
                     return "boolean()"
                 }
                 (nm == "str" || nm == "string" || nm == "slice") -> {
                     return "string()"
                 }
-                xarStrEq2(nm, "sym", "symbol") != null -> {
+                (xarStrEq2(nm, "sym", "symbol")) != null -> {
                     return "atom()"
                 }
                 nm == "pid" -> {
@@ -1152,7 +1152,7 @@ fun xarErlRenderType(ty0: Any?, env: Any?, stbl: Any?, tpset: Any?): Any? {
                         }
                     }
                 }
-                xarStrEq2(hn, "fn", "function") != null -> {
+                (xarStrEq2(hn, "fn", "function")) != null -> {
                     val ps = if (pairp(args) && xarProperListP(args.first) != null) xarErlRenderTypeList(args.first, env, stbl, effTp, null) else null
                     val rt = if (pairp(args) && pairp(args.second)) xarErlRenderType(cadr(args), env, stbl, effTp) else "any()"
                     return "fun((" + stringJoin(ps, ", ") + ") -> " + rt + ")"
@@ -1230,7 +1230,7 @@ fun xarErlCollectFunsLoop(forms: Any?, curmod: Any?, modCtx: Any?, kw: Any?, stb
                     val (traw, _ty) = xarImplHdr(f)
                     val tkey = xarResolveTraitKeyCtx(traw, modCtx, stbl)
                     val tmod = xarKeyMod(tkey)
-                    val (mems, fwds) = if (xarT15ImplP(f, null, stbl) != null) xarT15ErlCollectImplFuns(f, tkey, curmod, kw, stbl) else xarImplExpansionPartsIn(f, tkey, curmod, stbl)
+                    val (mems, fwds) = if ((xarT15ImplP(f, null, stbl)) != null) xarT15ErlCollectImplFuns(f, tkey, curmod, kw, stbl) else xarImplExpansionPartsIn(f, tkey, curmod, stbl)
                     val (f1, v1, e1) = xarErlCollectFunsLoop(mems, curmod, modCtx, kw, stbl, funs, vars, null, expSeen)
                     val exps1 = xarRevAppend(e1, exps)
                     val seen1 = xarErlAddSeenList(e1, expSeen)
@@ -1314,12 +1314,12 @@ fun xarErlResolveCallTarget(raw: Any?, env: Any?, stbl: Any?): Any? {
     val kw = xarErlEnvKw(env)
     val n = raw.size
     val sl = if (raw == "/" || raw == "fx/" || raw == "f64/") -1L else xarLastSlashLoop(raw, 0L, n, -1L)
-    if (sl > 0L && (sl + 1L) < n && xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null) {
+    if (sl > 0L && (sl + 1L) < n && (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null) {
         val pfx = stringDowncase(sub(raw, 0L, sl))
         val mem = sub(raw, sl + 1L, n)
         val al = xarErlEnvAliases(env)
         val tm = if (al == null) pfx else al.getOrDefault(pfx, pfx)
-        if (xarInlineModP(tm, stbl) != null) {
+        if ((xarInlineModP(tm, stbl)) != null) {
             return xarErlFlatFnName(mem, tm, kw, stbl)
         } else {
             return xarErlModAtom(tm, kw) + ":" + xarErlAtomIdent(mem, kw)
@@ -1329,13 +1329,13 @@ fun xarErlResolveCallTarget(raw: Any?, env: Any?, stbl: Any?): Any? {
         val cm = xarErlEnvCurmod(env)
         when {
             (cm != null &&
-                (xarModHasDefP(cm, low, stbl) != null || xarErlEnvFuns(env).containsKey(cm + "/" + low))) -> {
+                ((xarModHasDefP(cm, low, stbl)) != null || xarErlEnvFuns(env).containsKey(cm + "/" + low))) -> {
                 return xarErlFlatFnName(raw, cm, kw, stbl)
             }
-            run {
+            (run {
                 val uq = xarErlEnvUnqual(env)
-                (uq != null && uq[low] != null && xarInlineModP(uq[low], stbl) != null)
-            } != null -> {
+                (uq != null && uq[low] != null && (xarInlineModP(uq[low], stbl)) != null)
+            }) != null -> {
                 return xarErlFlatFnName(raw, xarErlEnvUnqual(env)[low], kw, stbl)
             }
             else -> {
@@ -1351,7 +1351,7 @@ fun xarErlLookupFunEntry(raw: Any?, env: Any?, stbl: Any?): Any? {
     val kw = xarErlEnvKw(env)
     val n = raw.size
     val sl = if (raw == "/" || raw == "fx/" || raw == "f64/") -1L else xarLastSlashLoop(raw, 0L, n, -1L)
-    if (sl > 0L && (sl + 1L) < n && xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null) {
+    if (sl > 0L && (sl + 1L) < n && (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null) {
         val pfx = stringDowncase(sub(raw, 0L, sl))
         val meml = stringDowncase(sub(raw, sl + 1L, n))
         val al = xarErlEnvAliases(env)
@@ -1383,7 +1383,7 @@ fun xarErlLookupVarMacro(raw: Any?, env: Any?, stbl: Any?): Any? {
     val kw = xarErlEnvKw(env)
     val n = raw.size
     val sl = if (raw == "/" || raw == "fx/" || raw == "f64/") -1L else xarLastSlashLoop(raw, 0L, n, -1L)
-    if (sl > 0L && (sl + 1L) < n && xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null) {
+    if (sl > 0L && (sl + 1L) < n && (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null) {
         val pfx = stringDowncase(sub(raw, 0L, sl))
         val meml = stringDowncase(sub(raw, sl + 1L, n))
         val al = xarErlEnvAliases(env)
@@ -1463,7 +1463,7 @@ fun xarErlStructRecName(raw: Any?, env: Any?, stbl: Any?): Any? {
         val sl = xarLastSlashLoop(key, 0L, key.size, -1L)
         if (sl > 0L &&
             (sl + 1L) < key.size &&
-            xarModHasTypeP(sub(key, 0L, sl), sub(key, sl + 1L, key.size), stbl) != null) {
+            (xarModHasTypeP(sub(key, 0L, sl), sub(key, sl + 1L, key.size), stbl)) != null) {
             val tm = sub(key, 0L, sl)
             val mem = sub(key, sl + 1L, key.size)
             return xarErlFlatFnName(mem, tm, kw, stbl)
@@ -1749,8 +1749,8 @@ fun xarErlStaticBoolP(expr: Any?, env: Any?): Any? {
                 xarErlEnvRmap(env)[hn] != null -> {
                     return null
                 }
-                xarStrEq2(hn, "and", "or") != null -> {
-                    return (xarProperListP(expr.second) != null && xarErlAllStaticBoolP(expr.second, env) != null)
+                (xarStrEq2(hn, "and", "or")) != null -> {
+                    return (xarProperListP(expr.second) != null && (xarErlAllStaticBoolP(expr.second, env)) != null)
                 }
                 else -> {
                     return xarErlBoolHeadP(hn)
@@ -1766,7 +1766,7 @@ fun xarErlAllStaticBoolP(xs: Any?, env: Any?): Any? {
         xs == null -> {
             return true
         }
-        xarErlStaticBoolP(xs.first, env) != null -> {
+        (xarErlStaticBoolP(xs.first, env)) != null -> {
             return xarErlAllStaticBoolP(xs.second, env)
         }
         else -> {
@@ -1842,8 +1842,8 @@ fun xarErlGuardArgsSafeInP(xs: Any?, env: Any?, boolCtx: Any?): Any? {
             return true
         }
         pairp(xs) -> {
-            return (xarErlGuardSafeInP(xs.first, env, boolCtx) != null &&
-                xarErlGuardArgsSafeInP(xs.second, env, boolCtx) != null)
+            return ((xarErlGuardSafeInP(xs.first, env, boolCtx)) != null &&
+                (xarErlGuardArgsSafeInP(xs.second, env, boolCtx)) != null)
         }
         else -> {
             return null
@@ -1874,20 +1874,20 @@ fun xarErlGuardSafeInP(expr: Any?, env: Any?, boolCtx: Any?): Any? {
                 hn == "not" -> {
                     return (boolCtx != null &&
                         xarProperListLen(args) == 1L &&
-                        xarErlGuardSafeInP(args.first, env, true) != null)
+                        (xarErlGuardSafeInP(args.first, env, true)) != null)
                 }
-                xarStrEq2(hn, "and", "or") != null -> {
+                (xarStrEq2(hn, "and", "or")) != null -> {
                     return (boolCtx != null &&
                         xarProperListP(args) != null &&
-                        xarErlGuardArgsSafeInP(args, env, true) != null)
+                        (xarErlGuardArgsSafeInP(args, env, true)) != null)
                 }
                 (hn == "null" || hn == "pairp" || hn == "vecp") -> {
                     return (xarProperListLen(args) == 1L &&
                         xarAtomExprP(args.first) != null &&
-                        xarErlGuardSafeInP(args.first, env, null) != null)
+                        (xarErlGuardSafeInP(args.first, env, null)) != null)
                 }
                 xarErlGuardUnaryPredP(hn) -> {
-                    return (xarProperListLen(args) == 1L && xarErlGuardSafeInP(args.first, env, null) != null)
+                    return (xarProperListLen(args) == 1L && (xarErlGuardSafeInP(args.first, env, null)) != null)
                 }
                 (xarErlGuardOpP(hn) && xarProperListP(args) != null) -> {
                     return xarErlGuardArgsSafeInP(args, env, null)
@@ -1933,14 +1933,14 @@ fun xarErlCond(expr: Any?, env: Any?, stbl: Any?): Any? {
             val (s, u1) = xarErlCond(args.first, env, stbl)
             return Pair("(not " + s + ")", u1)
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n >= 2L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n >= 2L) -> {
             val (parts, u1) = xarErlCondList(args, env, stbl, null)
             val op = if (hn == "and") "andalso" else "orelse"
             return Pair(xarFmtBinChain(parts, op, "    ", 96L), u1)
         }
         else -> {
             val (s, u1) = xarErlExpr(expr, env, stbl, null, 0L)
-            if (xarErlStaticBoolP(expr, env) != null) {
+            if ((xarErlStaticBoolP(expr, env)) != null) {
                 return Pair(s, u1)
             } else {
                 return Pair("al_truthy(" + s + ")", u1)
@@ -1977,17 +1977,17 @@ fun xarErlGuardExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
         (!(local != null) && hn == "or" && n == 0L) -> {
             return Pair("false", xarErlEnvUsed(env))
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n == 1L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n == 1L) -> {
             return xarErlGuardExpr(args.first, env, stbl)
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n >= 2L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n >= 2L) -> {
             val (parts, u1) = xarErlGuardExprList(args, env, stbl, null)
             val op = if (hn == "and") " andalso " else " orelse "
             return Pair("(" + stringJoin(parts, op) + ")", u1)
         }
         else -> {
             val (s, u1) = xarErlExpr(expr, env, stbl, null, 0L)
-            if (xarErlStaticBoolP(expr, env) != null) {
+            if ((xarErlStaticBoolP(expr, env)) != null) {
                 return Pair(s, u1)
             } else {
                 return Pair("((" + s + " =/= nil) andalso (" + s + " =/= false))", u1)
@@ -2126,7 +2126,7 @@ fun xarErlRenderPat(pat: Any?, env: Any?, stbl: Any?, isAdt: Any?, pvars: Any?):
                 nm == "t" -> {
                     return Triple(if (isAdt != null) "_" else "true", env, pvars)
                 }
-                xarAdtZeroFieldInP(pat, env, stbl) != null -> {
+                (xarAdtZeroFieldInP(pat, env, stbl)) != null -> {
                     val (_ak, _bk, vmem, _tm) = xarResolveAdtVar(nm, env, stbl)
                     return Triple("{" + xarErlAdtTag(vmem, kw) + "}", env, pvars)
                 }
@@ -2166,7 +2166,7 @@ fun xarErlRenderPat(pat: Any?, env: Any?, stbl: Any?, isAdt: Any?, pvars: Any?):
                     val (els, env1, pv1) = xarErlPatList(args, env, stbl, isAdt, pvars, null)
                     return Triple("{al_vec, [" + stringJoin(els, ", ") + "]}", env1, pv1)
                 }
-                xarAdtCtorHeadP(hn, env, stbl) != null -> {
+                (xarAdtCtorHeadP(hn, env, stbl)) != null -> {
                     val (_ak, _bk, vmem, _tm) = xarResolveAdtVar(hn, env, stbl)
                     val (els, env1, pv1) = xarErlPatList(args, env, stbl, isAdt, pvars, null)
                     val tag = xarErlAdtTag(vmem, kw)
@@ -2176,7 +2176,7 @@ fun xarErlRenderPat(pat: Any?, env: Any?, stbl: Any?, isAdt: Any?, pvars: Any?):
                         return Triple("{" + tag + ", " + stringJoin(els, ", ") + "}", env1, pv1)
                     }
                 }
-                xarStblHasInP(hn, env, stbl) != null -> {
+                (xarStblHasInP(hn, env, stbl)) != null -> {
                     val rname = xarErlStructRecName(hn, env, stbl)
                     val fields = xarStblGetFieldsIn(hn, env, stbl)
                     val (fls, env1, pv1) = xarErlPatStructFields(fields, args, env, stbl, isAdt, pvars, kw, null)
@@ -2446,7 +2446,7 @@ fun xarErlRenderMvlet(vars: Any?, prod: Any?, body: Any?, env: Any?, stbl: Any?,
 
 // if / cond (using case ... of true -> ...; false -> ... end so ANY expression is valid!)
 fun xarErlFmtBranch(cpad: Any?, head: Any?, bstr: Any?, blvl: Any?): Any? {
-    if (xarStrContainsP(bstr, "\n") != null) {
+    if ((xarStrContainsP(bstr, "\n")) != null) {
         return cpad + head + " ->\n" + xarIndent(blvl) + bstr
     } else {
         return cpad + head + " -> " + bstr
@@ -2529,7 +2529,7 @@ fun xarErlRenderAndor(hn: Any?, args: Any?, env: Any?, stbl: Any?, lvl: Any?): A
         n == 1L -> {
             return xarErlExpr(args.first, env, stbl, null, lvl)
         }
-        xarErlAllStaticBoolP(args, env) != null -> {
+        (xarErlAllStaticBoolP(args, env)) != null -> {
             val (parts, u1) = xarErlExprList(args, env, stbl, null)
             val op = if (hn == "and") "andalso" else "orelse"
             return Pair(xarIndentCont(xarFmtBinChain(parts, op, "    ", 96L), pad), u1)
@@ -2662,7 +2662,7 @@ fun xarErlPatIsWildP(pat: Any?, env: Any?, stbl: Any?, isAdt: Any?): Any? {
         }
         symbolp(pat) -> {
             val nm = pat.toString()
-            return (!(nm == "nil") && !(nm == "t") && !(xarAdtZeroFieldInP(pat, env, stbl) != null))
+            return (!(nm == "nil") && !(nm == "t") && !((xarAdtZeroFieldInP(pat, env, stbl)) != null))
         }
         else -> {
             return null
@@ -2694,7 +2694,7 @@ fun xarErlRenderMatchAlts(alts: Any?, hasG: Any?, guard: Any?, body: Any?, remCl
                     Pair(cpad + pstr + " -> " + bstr, acc)
                 )
             }
-            xarErlGuardSafeP(guard, env1) != null -> {
+            (xarErlGuardSafeP(guard, env1)) != null -> {
                 val (gstr, u2) = xarErlGuardExpr(guard, env1, stbl)
                 val (bstr, u3) = xarErlRenderBody(body, xarErlEnvWithUsed(env1, u2), stbl, true, lvl + 1L)
                 return xarErlRenderMatchAlts(
@@ -2751,7 +2751,7 @@ fun xarErlRenderMatchClauses(clauses: Any?, env: Any?, stbl: Any?, isAdt: Any?, 
             val (pat, hasG, guard, rawBody) = xarSplitMatchClause(cl)
             val body = if (rawBody == null) listOf(null) else rawBody
             val alts = xarErlExpandOrPat(pat)
-            val wildNow = (!(hasG != null) && xarErlPatIsWildP(pat, env, stbl, isAdt) != null)
+            val wildNow = (!(hasG != null) && (xarErlPatIsWildP(pat, env, stbl, isAdt)) != null)
             val (acc1, u1) = xarErlRenderMatchAlts(alts, hasG, guard, body, rem, env, stbl, isAdt, lvl, acc)
             return xarErlRenderMatchClauses(
                 if (wildNow != null) null else rem,
@@ -2795,7 +2795,7 @@ fun xarErlFindWildClause(clauses: Any?, env: Any?, stbl: Any?, isAdt: Any?): Any
         val cl = clauses.first
         if (pairp(cl)) {
             val (pat, hasG, _g, rawBody) = xarSplitMatchClause(cl)
-            if (!(hasG != null) && xarErlPatIsWildP(pat, env, stbl, isAdt) != null) {
+            if (!(hasG != null) && (xarErlPatIsWildP(pat, env, stbl, isAdt)) != null) {
                 if (rawBody == null) {
                     return listOf(null)
                 } else {
@@ -2834,7 +2834,7 @@ fun xarErlRenderRecvAlts(alts: Any?, hasG: Any?, guard: Any?, body: Any?, wildBo
                     Pair(cpad + pstr + " -> " + bstr, acc)
                 )
             }
-            xarErlGuardSafeP(guard, env1) != null -> {
+            (xarErlGuardSafeP(guard, env1)) != null -> {
                 val (gstr, u2) = xarErlGuardExpr(guard, env1, stbl)
                 val (bstr, u3) = xarErlRenderBody(body, xarErlEnvWithUsed(env1, u2), stbl, true, lvl + 1L)
                 return xarErlRenderRecvAlts(
@@ -3003,7 +3003,7 @@ fun xarErlExpr(expr: Any?, env: Any?, stbl: Any?, inSeq: Any?, lvl: Any?): Any? 
                 raw == "t" -> {
                     return Pair("true", u)
                 }
-                xarAdtZeroFieldInP(expr, env, stbl) != null -> {
+                (xarAdtZeroFieldInP(expr, env, stbl)) != null -> {
                     val (_ak, _bk, vmem, _tm) = xarResolveAdtVar(raw, env, stbl)
                     return Pair("{" + xarErlAdtTag(vmem, kw) + "}", u)
                 }
@@ -3047,7 +3047,7 @@ private fun xarErlRenderControlCall(hn: String, args: Any?, n: Long, env: Any?, 
         xarErlMCall(args, env, stbl),
         "self"(0L, "self"),
         (hn == "spawn")(xarErlRenderSpawn(args, env, stbl)),
-        ("erlang:monitor(process, ")(")")(1L, "monitor"),
+        (("erlang:monitor(process, ")(")"))(1L, "monitor"),
         "erlang:demonitor"(1L, "demonitor"),
         (hn == "send" && n == 2L)(
             run {
@@ -3187,14 +3187,14 @@ private fun xarErlRenderNumericCall(hn: String, args: Any?, n: Long, env: Any?, 
         hn,
         n,
         xarErlMCall(args, env, stbl),
-        (xarStrEq2(hn, "/", "fx/") != null && n >= 2L)(
+        ((xarStrEq2(hn, "/", "fx/")) != null && n >= 2L)(
             run {
                 val (avals, u1) = xarErlExprList(args, env, stbl, null)
                 val res = xarRenderHelperFold("al_div", avals.second, avals.first)
                 Pair(if (hn == "fx/") "al_wrap(" + res + ")" else res, u1)
             }
         ),
-        (xarStrEq2(hn, "mod", "fxmod") != null && n >= 2L)(
+        ((xarStrEq2(hn, "mod", "fxmod")) != null && n >= 2L)(
             run {
                 val (avals, u1) = xarErlExprList(args, env, stbl, null)
                 Pair(xarRenderHelperFold("al_mod", avals.second, avals.first), u1)
@@ -3230,7 +3230,7 @@ private fun xarErlRenderNumericCall(hn: String, args: Any?, n: Long, env: Any?, 
                             }
                         }
                     }
-                    (xarStrEq2(hn, "fxshl", "fxshr") != null && n == 2L) -> {
+                    ((xarStrEq2(hn, "fxshl", "fxshr")) != null && n == 2L) -> {
                         val (a0, u1) = xarErlExpr(args.first, env, stbl, null, 0L)
                         val a1Ast = cadr(args)
                         val (a1, u2) = xarErlExpr(a1Ast, xarErlEnvWithUsed(env, u1), stbl, null, 0L)
@@ -3321,7 +3321,7 @@ private fun xarErlRenderCollectionCall(hn: String, args: Any?, n: Long, env: Any
                     }
                     (pairp(tlAst) &&
                         symbolp(tlAst.first) &&
-                        xarStrEq2(tlAst.first.toString(), "list", "cons") != null) -> {
+                        (xarStrEq2(tlAst.first.toString(), "list", "cons")) != null) -> {
                         val (tl, u2) = xarErlExpr(tlAst, xarErlEnvWithUsed(env, u1), stbl, null, 0L)
                         Pair("[" + h + " | " + tl + "]", u2)
                     }
@@ -3368,7 +3368,7 @@ private fun xarErlRenderCollectionCall(hn: String, args: Any?, n: Long, env: Any
                 }
             }
         ),
-        (xarStrEq2(hn, "map-get", "get") != null && n == 2L)(
+        ((xarStrEq2(hn, "map-get", "get")) != null && n == 2L)(
             run {
                 val (m, u1) = xarErlExpr(args.first, env, stbl, null, 0L)
                 val (k, u2) = xarErlExpr(cadr(args), xarErlEnvWithUsed(env, u1), stbl, null, 0L)
@@ -3380,7 +3380,7 @@ private fun xarErlRenderCollectionCall(hn: String, args: Any?, n: Long, env: Any
         "al_vec_get_or"(3L, "vec-get-or", "pvec-get-or"),
         "al_list_head_or"(2L, "list-head-or"),
         "al_try_parse_lisp"(1L, "try-parse-lisp"),
-        (xarStrEq2(hn, "map-has", "has") != null && n == 2L)(
+        ((xarStrEq2(hn, "map-has", "has")) != null && n == 2L)(
             run {
                 val (m, u1) = xarErlExpr(args.first, env, stbl, null, 0L)
                 val (k, u2) = xarErlExpr(cadr(args), xarErlEnvWithUsed(env, u1), stbl, null, 0L)
@@ -3394,7 +3394,7 @@ private fun xarErlRenderCollectionCall(hn: String, args: Any?, n: Long, env: Any
             }
         ),
         "al_put"(3L, "put"),
-        (xarStrEq2(hn, "map-del", "del") != null && n == 2L)(
+        ((xarStrEq2(hn, "map-del", "del")) != null && n == 2L)(
             run {
                 val (m, u1) = xarErlExpr(args.first, env, stbl, null, 0L)
                 val (k, u2) = xarErlExpr(cadr(args), xarErlEnvWithUsed(env, u1), stbl, null, 0L)

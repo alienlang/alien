@@ -11,10 +11,10 @@ private func xalT12DefunFormP(_ f: Any) -> Bool {
     return (pairp(f) &&
         xalProperListP(f) != nil &&
         xalProperListLen(f) >= 4 &&
-        (xalnTagP(f, "def") != nil ||
-            xalnTagP(f, "def-") != nil ||
-            xalnTagP(f, "defun") != nil ||
-            xalnTagP(f, "defun-local") != nil))
+        ((xalnTagP(f, "def")) != nil ||
+            (xalnTagP(f, "def-")) != nil ||
+            (xalnTagP(f, "defun")) != nil ||
+            (xalnTagP(f, "defun-local")) != nil))
 }
 
 /// Lowercased head name of a top-level form, or the empty string for anything unreadable.
@@ -42,7 +42,7 @@ private func xalT12PureP(_ hascap: Bool, _ rawcap: Any) -> Bool {
 private func xalT12AliasKind(_ target: Any, _ tmap: Any) -> String? {
     if xalT12SymsetKind(target) != nil {
         return "symset"
-    } else if xalT12RefineFormP(target, tmap) != nil {
+    } else if (xalT12RefineFormP(target, tmap)) != nil {
         return "refine"
     } else {
         return nil
@@ -62,10 +62,10 @@ private func xalT12CollectAliases(_ forms: Any, _ tmap: Any, _ acc: [Any: Any]) 
             let nm = cadr(f)
             let target = nth(2, f)
             let serr = xalT12SymtypeError(target)
-            let oerr = (xalT12RefineFormP(target, tmap) != nil ? xalT12RefineOpenError(target) : nil)
+            let oerr = ((xalT12RefineFormP(target, tmap)) != nil ? xalT12RefineOpenError(target) : nil)
             if serr != nil {
                 return xalT12Err(serr)
-            } else if xalT12RefineZeroPredP(target, tmap) != nil {
+            } else if (xalT12RefineZeroPredP(target, tmap)) != nil {
                 return xalT12Err("Type error: refinement type alias " + String(nm) + " declares a binder but no predicate: " + formatSexp(target))
             } else if oerr != nil {
                 return xalT12Err(oerr)
@@ -118,10 +118,10 @@ private func xalT12ForwardPass(_ forms: Any, _ acc: [Any: Any]) -> [Any: Any] {
             cadr(f) != nil &&
             !(acc.index(forKey: cadr(f)) != nil) &&
             pairp(nth(2, f)) &&
-            xalProperListP(nth(2, f)) != nil &&
+            (xalProperListP(nth(2, f))) != nil &&
             symbolp((nth(2, f)).0) &&
-            xalT18CompoundCtrHeadP(xalUnbangTypeStr((nth(2, f)).0)) != nil &&
-            xalT18HasRefAnywhereP(nth(2, f), acc, nil, 16) != nil) {
+            (xalT18CompoundCtrHeadP(xalUnbangTypeStr((nth(2, f)).0))) != nil &&
+            (xalT18HasRefAnywhereP(nth(2, f), acc, nil, 16)) != nil) {
             return xalT12ForwardPass(forms.1, acc.merging([cadr(f): ("ctr", nth(2, f))]) { _, new in new })
         } else {
             return xalT12ForwardPass(forms.1, acc)
@@ -151,7 +151,7 @@ private func xalT12ValidateAliases(_ ks: Any, _ amap: [Any: Any], _ tmap: Any) -
 private func xalT12ResolveRefine(_ ty: Any, _ amap: [Any: Any], _ tmap: Any, _ active: [Any: Bool], _ depth: Int64) -> (Bool, Any) {
     if depth <= 0 {
         return xalT12Err("Type error: refinement type alias expansion depth exceeded")
-    } else if !(xalT12RefineFormP(ty, tmap) != nil) {
+    } else if !((xalT12RefineFormP(ty, tmap)) != nil) {
         return xalT12Err("Type error: malformed refinement type " + formatSexp(ty))
     } else {
         let base = ty.0
@@ -255,12 +255,12 @@ private func xalT12RwType(_ ty: Any, _ subject: Any, _ amap: [Any: Any], _ tmap:
         }
     } else if xalT12SymsetKind(ty) != nil {
         return xalT12SymSubject(ty, subject)
-    } else if xalT12RefineFormP(ty, tmap) != nil {
+    } else if (xalT12RefineFormP(ty, tmap)) != nil {
         return [
             nil,
             "Type error: inline refinement type " + formatSexp(ty) + " is not allowed in parameter or return position; declare a (type ...) alias"
         ]
-    } else if xalT12RefineZeroPredP(ty, tmap) != nil {
+    } else if (xalT12RefineZeroPredP(ty, tmap)) != nil {
         return [nil, "Type error: refinement type declares a binder but no predicate: " + formatSexp(ty)]
     } else if (xalT12StructInvariant(ty, subject, srefs)) != nil {
         return ["ok", ty, xalT12StructInvariant(ty, subject, srefs)]
@@ -369,23 +369,23 @@ private func xalT12RwFieldType(_ ty: Any, _ amap: [Any: Any], _ tmap: Any) -> [A
         }
     } else if xalT12SymsetKind(ty) != nil {
         return ["ok", ty, b, [xalT12SymsetFact(xalT12SymsetMembers(xalT12SymsetKind(ty)), b, nil)]]
-    } else if (xalT12RefineFormP(ty, tmap) != nil &&
+    } else if ((xalT12RefineFormP(ty, tmap)) != nil &&
         (xalT12LookupAlias(ty.0, amap, tmap)) != nil &&
         (xalT12LookupAlias(ty.0, amap, tmap)).0 == "refine") {
         return [
             nil,
             "Type error: inline refined field may not refine the refinement alias " + String(ty.0) + "; declare a named (type ...) chain instead"
         ]
-    } else if (xalT12RefineFormP(ty, tmap) != nil && xalT12RefineOpenError(ty) != nil) {
+    } else if ((xalT12RefineFormP(ty, tmap)) != nil && xalT12RefineOpenError(ty) != nil) {
         return [nil, xalT12RefineOpenError(ty)]
-    } else if xalT12RefineFormP(ty, tmap) != nil {
+    } else if (xalT12RefineFormP(ty, tmap)) != nil {
         let r = xalT12ResolveRefine(ty, amap, tmap, [:], 32)
         if r.0 == nil {
             return [nil, r.1]
         } else {
             return ["ok", r.1.0, cadr(ty), r.1.1]
         }
-    } else if xalT12RefineZeroPredP(ty, tmap) != nil {
+    } else if (xalT12RefineZeroPredP(ty, tmap)) != nil {
         return [nil, "Type error: refined field declares a binder but no predicate: " + formatSexp(ty)]
     } else if (xalT18CheckFieldCtr(ty, amap, tmap)) != nil {
         return [nil, xalT18CheckFieldCtr(ty, amap, tmap)]
@@ -602,7 +602,7 @@ private func xalT12RestHasT12P(_ rest: Any, _ amap: [Any: Any], _ tmap: Any) -> 
         let ty = cadr(rest.0)
         return ((xalT12LookupAlias(ty, amap, tmap)) != nil ||
             xalT12SymsetKind(ty) != nil ||
-            xalT12RefineFormP(ty, tmap) != nil)
+            (xalT12RefineFormP(ty, tmap)) != nil)
     } else {
         return nil
     }
@@ -708,7 +708,7 @@ private func xalT12LenvarFacts(_ lv: Any, _ names: Any, _ types: Any, _ rawret: 
 private func xalT12LenvarElemClash(_ types: Any, _ lv: Any, _ rawret: Any) -> Bool {
     if !pairp(types) {
         return xalT12TyNonlenMentionsP(rawret, lv)
-    } else if xalT12TyNonlenMentionsP(types.0, lv) != nil {
+    } else if (xalT12TyNonlenMentionsP(types.0, lv)) != nil {
         return true
     } else {
         return xalT12LenvarElemClash(types.1, lv, rawret)
@@ -1099,7 +1099,7 @@ private func xalT12NarrowSymof(_ condE: Any, _ pol: Bool, _ symof: [Any: Any]) -
                 } else {
                     let ms = ent[1]
                     if pol {
-                        if xalT12MemberP(nm, ms) != nil {
+                        if (xalT12MemberP(nm, ms)) != nil {
                             return symof.merging([v: [true, [nm], true]]) { _, new in new }
                         } else {
                             return symof
@@ -1505,7 +1505,7 @@ private func xalT12RwDefun(_ f: Any, _ amap: [Any: Any], _ tmap: Any, _ srefs: [
 
 /// Second half of the function rewrite: fact generation, body audits and reassembly.
 private func xalT12RwDefunIn(_ f: Any, _ hr: Any, _ praw: Any, _ tparams: Any, _ hasret: Bool, _ rawret: Any, _ hascap: Bool, _ rawcap: Any, _ bforms: Any, _ names: Any, _ types: Any, _ amap: [Any: Any], _ tmap: Any, _ srefs: [Any: Any], _ crefs: [Any: Any], _ decls: [Any: Bool], _ lvsigs: [Any: Any]) -> (Bool, Any) {
-    let lvr = (xalT21cSigHasCompoundP(types, (hasret ? rawret : nil)) != nil ? xalT21cVlenSigFacts(names, types, (hasret ? rawret : nil), tparams, String(hr[0])) : xalT12LenvarLoop(tparams, names, types, (hasret ? rawret : nil), tparams, nil, nil))
+    let lvr = ((xalT21cSigHasCompoundP(types, (hasret ? rawret : nil))) != nil ? xalT21cVlenSigFacts(names, types, (hasret ? rawret : nil), tparams, String(hr[0])) : xalT12LenvarLoop(tparams, names, types, (hasret ? rawret : nil), tparams, nil, nil))
     let pr = xalT12RwParams(praw, amap, tmap, srefs, nil, nil)
     let rr = xalT12RwRet((hasret ? rawret : nil), amap, tmap, srefs)
     if lvr.0 == nil {
@@ -1608,7 +1608,7 @@ private func xalT12CollectLvsigs(_ forms: Any, _ acc: [Any: Any]) -> [Any: Any] 
             return xalT12CollectLvsigs(forms.1, acc)
         } else {
             let hres = xalParseDefunHeaderChecked(cadr(f))
-            let pinfo = (xalProperListP(nth(2, f)) != nil ? xalParseParamListWith(nth(2, f), true) : (nil, nil))
+            let pinfo = ((xalProperListP(nth(2, f))) != nil ? xalParseParamListWith(nth(2, f), true) : (nil, nil))
             if (hres.0 == nil || pinfo.0 == nil || hres.1[1] == nil) {
                 return xalT12CollectLvsigs(forms.1, acc)
             } else {
@@ -1717,7 +1717,7 @@ private func xalT12CheckNested(_ forms: Any) -> String? {
         let f = forms.0
         if (xalT12HeadName(f) == "type" &&
             xalProperListLen(f) == 3 &&
-            xalT12NestedSymlitP(nth(2, f), true) != nil) {
+            (xalT12NestedSymlitP(nth(2, f), true)) != nil) {
             return "Type error: singleton symbol type is only valid in parameter, return, field and " + "alias positions, not nested in " + formatSexp(nth(2, f))
         } else {
             return xalT12CheckNested(forms.1)
@@ -1781,7 +1781,7 @@ private func xalT12LetBinders(_ binds: Any, _ counts: [Any: Int64], _ als: [Any:
         let b = binds.0
         let lp = ((pairp(b) && xalProperListLen(b) == 2) ? xalLetLhsParts(b.0) : nil)
         if lp == nil {
-            return xalT12LetBinders(binds.1, xalT12Bump(counts, xalLetLhsSym(b.0)), als)
+            return xalT12LetBinders(binds.1, (pairp(b) ? xalT12Bump(counts, xalLetLhsSym(b.0)) : counts), als)
         } else {
             let v = lp[0]
             let rhs = cadr(b)
@@ -1969,7 +1969,7 @@ private func xalT12BinderScan(_ stk: [Any], _ tmap: Any, _ blocked: [Any: Bool],
             return xalT12BinderScan(rem, tmap, blocked, `self`)
         } else if !(xalProperListP(e) != nil) {
             return xalT12BinderScan((e.0, (e.1, rem)), tmap, blocked, `self`)
-        } else if xalT12RefineFormP(e, tmap) != nil {
+        } else if (xalT12RefineFormP(e, tmap)) != nil {
             let msg = xalT12BinderScanOne(e, tmap, blocked, `self`)
             if msg == nil {
                 return xalT12BinderScan(rem, tmap, blocked, `self`)

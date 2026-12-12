@@ -80,7 +80,7 @@ func xaoT18CollectRecPatVars(_ args: Any?, _ acc: Any?) -> Any? {
                         return xaoCollectMatchSubpatVars(cadr(el), acc)
                     } else if (n == 3 && xaoT18OptKwP(cadr(el))) {
                         return xaoCollectMatchSubpatVars(nth(2, el), acc)
-                    } else if (n == 4 && xaoT18OptKwP(cadr(el)) && xaoNonNilSymP(nth(2, el)) != nil) {
+                    } else if (n == 4 && xaoT18OptKwP(cadr(el)) && (xaoNonNilSymP(nth(2, el))) != nil) {
                         let bx = nth(2, el)
                         let blow = stringDowncase(String(bx))
                         if (blow == "_" || blow == "t" || blow == "nil") {
@@ -200,7 +200,7 @@ func xaoT18ParseSome(_ expr: Any?, _ tctx: Any?) -> Any? {
                             return nil
                         }
                     } else if pairp(bnds.0) {
-                        if (xaoValidLetBindsWithP(bnds, nil, tctx) != nil && xaoT18SomeBndsVarsOkP(bnds)) {
+                        if ((xaoValidLetBindsWithP(bnds, nil, tctx)) != nil && xaoT18SomeBndsVarsOkP(bnds)) {
                             return (nil, bnds)
                         } else {
                             return nil
@@ -361,7 +361,7 @@ func xaoT18PatWalkRec(_ args: Any?, _ ctors: Any?, _ aliases: Any?, _ acc: Any?)
                         return xaoPatWalk(cadr(el), nil, nil, nil, nil, ctors, aliases, acc)
                     } else if (n == 3 && xaoT18OptKwP(cadr(el))) {
                         return xaoPatWalk(nth(2, el), nil, nil, nil, nil, ctors, aliases, acc)
-                    } else if (n == 4 && xaoT18OptKwP(cadr(el)) && xaoNonNilSymP(nth(2, el)) != nil) {
+                    } else if (n == 4 && xaoT18OptKwP(cadr(el)) && (xaoNonNilSymP(nth(2, el))) != nil) {
                         let bx = nth(2, el)
                         let blow = stringDowncase(String(bx))
                         if (blow == "_" || blow == "t" || blow == "nil") {
@@ -728,12 +728,12 @@ func xaoT18VstepPat(_ p1: Any?, _ p2: Any?, _ ruleName: Any?, _ dir: Any?, _ law
         xaoProperListP(p2) != nil &&
         xaoNonNilSymP(p1.0) != nil &&
         p1.0 == p2.0 &&
-        xaoListLenEq(p1, xaoProperListLen(p2)) != nil) {
+        (xaoListLenEq(p1, xaoProperListLen(p2))) != nil) {
         return nil
     } else if (p1.0 == "quote" || p1.0 == "__xa_vec_lit") {
         return nil
     } else if xaoT18TyPatP(p1) {
-        return (xaoListLenEq(p1, 3) != nil &&
+        return ((xaoListLenEq(p1, 3)) != nil &&
             nth(2, p1) == nth(2, p2) &&
             xaoT18VstepPat(cadr(p1), cadr(p2), ruleName, dir, lawMap, impureFns, shadow, intVars, tctx))
     } else if xaoT18RecPatP(p1) {
@@ -754,7 +754,7 @@ private func xaoT18VstepRecField(_ f1: Any?, _ f2: Any?, _ ruleName: Any?, _ dir
         pairp(f2) &&
         xaoProperListP(f1) != nil &&
         xaoProperListP(f2) != nil &&
-        xaoListLenEq(f1, xaoProperListLen(f2)) != nil &&
+        (xaoListLenEq(f1, xaoProperListLen(f2))) != nil &&
         f1.0 == f2.0) {
         return nil
     } else {

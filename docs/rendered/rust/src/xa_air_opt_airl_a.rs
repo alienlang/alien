@@ -1092,7 +1092,7 @@ pub fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, block
             nth(0, ext),
             tmp_id,
             chg,
-            ((!(nth(1, ext)).is_none()) && (nth(1, ext)).contains_key("__hcase__"))
+            ((!((nth(1, ext)).is_none())) && (nth(1, ext)).contains_key("__hcase__"))
         ]
     } else {
         let orig = al_vec_ref(insts, i);
@@ -1341,8 +1341,8 @@ fn xa_air_opt_l_sr_val_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks
     } else if ((!d.is_none()) &&
         al_eq(head(d), sym("select-val")) &&
         attrs.is_none() &&
-        (!(xa_air_opt_l_fixword_tag0(nth(2, d), def_m, tag0_m)).is_none()) &&
-        (!(xa_air_opt_l_fixword_tag0(nth(3, d), def_m, tag0_m)).is_none())) {
+        (!((xa_air_opt_l_fixword_tag0(nth(2, d), def_m, tag0_m)).is_none())) &&
+        (!((xa_air_opt_l_fixword_tag0(nth(3, d), def_m, tag0_m)).is_none()))) {
         let c_op = nth(1, d);
         let wa = xa_air_opt_l_fixword_tag0(nth(2, d), def_m, tag0_m);
         let wb = xa_air_opt_l_fixword_tag0(nth(3, d), def_m, tag0_m);
@@ -1385,7 +1385,7 @@ fn xa_air_opt_l_sr_val_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks
         let ndef = map_put(map_put(map_put(def_m, t1, vec![sym("val-bits"), sa]), t2, vec![sym("val-bits"), sb]), d0, vec![sym("select-i64"), c_op, vec![sym("var"), t1], vec![sym("var"), t2]]);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tail(tr2), nacc, true)
     } else if (((!d.is_none()) && al_eq(head(d), sym("const-fix"))) ||
-        (!(xa_air_opt_l_hconst_fix(a0, valtbl, blocks)).is_none())) {
+        (!((xa_air_opt_l_hconst_fix(a0, valtbl, blocks)).is_none()))) {
         let kv = if ((!d.is_none()) && al_eq(head(d), sym("const-fix"))) {
             nth(1, d)
         } else {
@@ -1726,8 +1726,12 @@ fn xa_air_opt_l_sr_binop_facts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blo
 // local
 fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: Val, tag0_m: Val, ci64_m: Val, cb1_m: Val, not_b1_m: Val, def_m: Val, subst: Val, ext1: Val, tmp_id: Val, acc: Val, chg: Val, acc_keep: Val, nchg_keep: Val, d0: Val, dsts: Val, opstr: Val, facts: Val, isrc: Val, attrs: Val, ins: Val, fit61_m: Val, alloc_m: Val, fstore1: Val, a0: Val, a1: Val, ca: Val, cb: Val) -> Val {
     if ((opstr == "l.and") &&
-        (((!cb.is_none()) && (tail(cb) == 7) && (!(xa_air_opt_l_match_tag_valbits(a0, def_m)).is_none())) ||
-            ((!ca.is_none()) && (tail(ca) == 7) && (!(xa_air_opt_l_match_tag_valbits(a1, def_m)).is_none())))) {
+        (((!cb.is_none()) &&
+                (tail(cb) == 7) &&
+                (!((xa_air_opt_l_match_tag_valbits(a0, def_m)).is_none()))) ||
+            ((!ca.is_none()) &&
+                (tail(ca) == 7) &&
+                (!((xa_air_opt_l_match_tag_valbits(a1, def_m)).is_none()))))) {
         let tv = if ((!cb.is_none()) && (tail(cb) == 7)) {
             xa_air_opt_l_match_tag_valbits(a0, def_m)
         } else {
@@ -1790,7 +1794,7 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
     } else if ((opstr == "l.sar") &&
         (!cb.is_none()) &&
         (tail(cb) == 3) &&
-        (!(xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks)).is_none())) {
+        (!((xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks)).is_none()))) {
         let mr = xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks);
         let nins = xa_air_mk_inst(dsts, "l.add", vec![head(mr), vec![sym("imm-i"), tail(mr)]], facts, isrc, attrs);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, vec![sym("add-imm"), head(mr), tail(mr)]), subst, vec![map_put(fit61_m, d0, true), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
@@ -1855,7 +1859,7 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
         let ntag0 = (if al_truthy(&(is_t0)) { map_put(tag0_m, d0, true) } else { tag0_m });
         let ndef = map_put(def_m, d0, vec![sym("shl"), x_op, k]);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
-    } else if (!(xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)).is_none()) {
+    } else if (!((xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)).is_none())) {
         xa_air_opt_l_sr_mul_k(
             insts,
             i,
@@ -1879,7 +1883,7 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
             attrs,
             xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)
         )
-    } else if (!(xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m)).is_none()) {
+    } else if (!((xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m)).is_none())) {
         let br = xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m);
         let bk = head(br);
         let bx = nth(1, br);
@@ -1920,7 +1924,7 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
             };
             xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nt0, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
         }
-    } else if (!(xa_air_opt_l_match_ctz_bit(opstr, a0, a1, def_m, valtbl)).is_none()) {
+    } else if (!((xa_air_opt_l_match_ctz_bit(opstr, a0, a1, def_m, valtbl)).is_none())) {
         let cm = xa_air_opt_l_match_ctz_bit(opstr, a0, a1, def_m, valtbl);
         let w_op = tail(cm);
         let tr = xa_air_opt_fresh_var("_sr_bt_", tmp_id, valtbl);
@@ -2474,7 +2478,7 @@ fn xa_air_pwf_ptw_bfs(wl: Val, rev: Val, all_m: Val, flm0: Val, sel: Val) -> Val
     } else {
         let x = head(wl);
         let tw = concat(x, "__pwf");
-        if (sel.contains_key(x) || all_m.contains_key(tw) || (!(xa_sb_get(tw, flm0)).is_none())) {
+        if (sel.contains_key(x) || all_m.contains_key(tw) || (!((xa_sb_get(tw, flm0)).is_none()))) {
             xa_air_pwf_ptw_bfs(tail(wl), rev, all_m, flm0, sel)
         } else {
             xa_air_pwf_ptw_bfs(xa_rev_prepend(rev.get(x), tail(wl)), rev, all_m, flm0, map_put(sel, x, true))
@@ -3018,7 +3022,7 @@ fn xa_air_uiv_fix_bits_p(opnd: Val, valtbl: Val, blks: Val) -> Val {
         let vn = xa_air_v_op_arg1(opnd);
         let site = xa_air_opt_licm_site(vn, valtbl, blks);
         if (!site.is_none()) {
-            if (!(nth(1, site)).is_none()) {
+            if (!((nth(1, site)).is_none())) {
                 {
                     let ins = nth(1, site);
                     let args = xa_air_inst_args(ins);
@@ -3161,7 +3165,7 @@ fn xa_air_uiv_chk_insts(insts: Val, i: i64, n: i64, iv: Val, iv_bits: Val, back_
                 (
                     (!bsite.is_none()) &&
                     (
-                        (!(nth(1, bsite)).is_none()) &&
+                        (!((nth(1, bsite)).is_none())) &&
                         (
                             ((xa_air_inst_op(nth(1, bsite))).to_string() == "l.fix.word") &&
                             (

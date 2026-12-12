@@ -5,10 +5,12 @@
 private fun xanT18bCapTokP(x: Any?): Boolean {
     return (symbolp(x) &&
         x != null &&
-        run {
+        (run {
             val s = x.toString()
-            (s.length > 1L && s[0] == 33L && xanCapNameValidP(stringDowncase(sub(s, 1L, s.length))) != null)
-        } != null)
+            (s.length > 1L &&
+                s[0] == 33L &&
+                (xanCapNameValidP(stringDowncase(sub(s, 1L, s.length)))) != null)
+        }) != null)
 }
 
 // True when symbol `x` is the explicit empty effect token `!pure`.
@@ -58,7 +60,7 @@ private fun xanT18bInsStr(s: String, xs: Any?): Any? {
         s == xs.first -> {
             return xs
         }
-        xanT15StrLt(s, xs.first, 0L) != null -> {
+        (xanT15StrLt(s, xs.first, 0L)) != null -> {
             return Pair(s, xs)
         }
         else -> {
@@ -680,9 +682,9 @@ private fun xanT18bChkMethodEffs(ms: Any?, eps: Any?, tn: String): Any? {
         val m = ms.first
         val mn = m[0]
         val ptys = xanT18bParamTys(m[1], null)
-        val bad = (xanT18bFirstUndeclEff(m[3], eps) != null ||
-            xanT18bUndeclInList(ptys, eps) != null ||
-            xanT18bUndeclInType(m[2], eps) != null)
+        val bad = ((xanT18bFirstUndeclEff(m[3], eps)) != null ||
+            (xanT18bUndeclInList(ptys, eps)) != null ||
+            (xanT18bUndeclInType(m[2], eps)) != null)
         if (bad != null) {
             return Pair(null, "Trait error: undeclared effect variable " + bad + " in method " + mn + " of trait " + tn)
         } else {
@@ -2159,7 +2161,7 @@ private fun xanT18bPosCands(p: Any?, vars: Any?, dem: Any?, acc: Any?): Any? {
         dem == null -> {
             return acc
         }
-        (xanT15Match(p, dem.first, vars, emptyMap(), emptyMap())).first != null -> {
+        ((xanT15Match(p, dem.first, vars, emptyMap(), emptyMap())).first) != null -> {
             return xanT18bPosCands(p, vars, dem.second, Pair(dem.first, acc))
         }
         else -> {
@@ -2643,7 +2645,7 @@ private fun xanT18bCollectPsigs(forms: Any?, gens: Any?, sigs: Any?): Any? {
                 xanDefHeadP(f.first) != null &&
                 xanProperListP(f) != null &&
                 xanProperListLen(f) >= 4L &&
-                xanProperListP(nth(2L, f)) != null) -> {
+                (xanProperListP(nth(2L, f))) != null) -> {
                 val hdr = cadr(f)
                 val nm = if (pairp(hdr)) hdr.first else hdr
                 val low = if (symbolp(nm)) stringDowncase(nm.toString()) else ""
@@ -2724,14 +2726,14 @@ private fun xanT18bReachSeeds(forms: Any?, defs: Any?, seeds: Any?): Any? {
                 val effOnly = xanT18bUncontractedEffDefP(f)
                 return xanT18bReachSeeds(forms.second, defs2, if (effOnly != null) seeds else Pair(f, seeds))
             }
-            (pairp(f) && member(f.first, listOf("law", "bidi-law", "verify-theorem")) != null) -> {
+            (pairp(f) && (member(f.first, listOf("law", "bidi-law", "verify-theorem"))) != null) -> {
                 return xanT18bReachSeeds(forms.second, defs, Pair(f, seeds))
             }
             (pairp(f) &&
-                !(member(
+                !((member(
                     f.first,
                     listOf("trait", "impl", "struct", "defstruct", "data", "type", "export", "export-c", "extern-c")
-                ) != null)) -> {
+                )) != null)) -> {
                 return xanT18bReachSeeds(forms.second, defs, Pair(f, seeds))
             }
             else -> {
@@ -2826,7 +2828,7 @@ private fun xanT18bChkReachDyn(forms: Any?, reach: Any?, dts: Any?): Any? {
                 }
             }
             (pairp(f) &&
-                member(f.first, listOf("law", "bidi-law", "verify-theorem")) != null &&
+                (member(f.first, listOf("law", "bidi-law", "verify-theorem"))) != null &&
                 pairp(f.second)) -> {
                 val hit = xanT18bFindDynWork(listOf(cddr(f)), dts)
                 if (hit != null) {
@@ -2836,10 +2838,10 @@ private fun xanT18bChkReachDyn(forms: Any?, reach: Any?, dts: Any?): Any? {
                 }
             }
             (pairp(f) &&
-                !(member(
+                !((member(
                     f.first,
                     listOf("trait", "impl", "struct", "defstruct", "data", "type", "export", "export-c", "extern-c")
-                ) != null)) -> {
+                )) != null)) -> {
                 val hit = xanT18bFindDynWork(listOf(f), dts)
                 if (hit != null) {
                     return Pair(null, "Unmodelled dyn value: (dyn " + hit + ") in top-level")
@@ -3061,16 +3063,16 @@ private fun xanT18bTw(e: Any?, env: Any?, want: Any?, st: Any?): Any? {
         env.containsKey(e.first) -> {
             return xanT18bTwPlain(e, env, st)
         }
-        member(e.first, listOf("let", "let*", "par-let")) != null -> {
+        (member(e.first, listOf("let", "let*", "par-let"))) != null -> {
             return xanT18bTwLet(e, env, want, st)
         }
-        member(e.first, listOf("bind", "mv-let", "match", "case")) != null -> {
+        (member(e.first, listOf("bind", "mv-let", "match", "case"))) != null -> {
             return xanT18bTwScoped(e, env, st)
         }
         e.first == "lambda" -> {
             return xanT18bTwLambda(e, env, st)
         }
-        member(e.first, listOf("if", "progn", "when", "unless")) != null -> {
+        (member(e.first, listOf("if", "progn", "when", "unless"))) != null -> {
             return xanT18bTwCtl(e, env, want, st)
         }
         e.first == "cond" -> {
@@ -3359,7 +3361,7 @@ private fun xanT18bTwLambda(e: Any?, env: Any?, st: Any?): Any? {
     if (!(pairp(e.second) && xanProperListP(cadr(e)) != null)) {
         return xanT18bTwPlain(e, env, st)
     } else {
-        val hasRet = (pairp(cddr(e)) && xanArrowSymP(nth(2L, e)) != null && pairp(cddr(e).second))
+        val hasRet = (pairp(cddr(e)) && (xanArrowSymP(nth(2L, e))) != null && pairp(cddr(e).second))
         val head = if (hasRet != null) listOf("lambda", cadr(e), nth(2L, e), nth(3L, e)) else listOf("lambda", cadr(e))
         val body = if (hasRet != null) cddr(e).second.second else cddr(e)
         val r = xanT18bTwTails(
@@ -3511,7 +3513,7 @@ private fun xanT18bScalarTyP(s: String): Boolean {
 
 // Rewrite one `def` form under its parameter types.
 private fun xanT18bTwDef(d: Any?, st: Any?): Any? {
-    if (!(xanProperListP(d) != null && xanProperListLen(d) >= 4L && xanProperListP(nth(2L, d)) != null)) {
+    if (!(xanProperListP(d) != null && xanProperListLen(d) >= 4L && (xanProperListP(nth(2L, d))) != null)) {
         return xanT18bWok(d, null)
     } else {
         val rest0 = cddr(d).second
@@ -3797,7 +3799,7 @@ private fun xanT18bEmitForms(forms: Any?, st: Any?, reach: Any?, dts: Any?, acc:
                     }
                 }
             }
-            (member(f.first, listOf("law", "bidi-law", "verify-theorem")) != null &&
+            ((member(f.first, listOf("law", "bidi-law", "verify-theorem"))) != null &&
                 xanProperListLen(f) == 5L) -> {
                 val rl = xanT18bTw(nth(3L, f), xanT18bParamEnv(nth(2L, f), emptyMap()), null, st)
                 if (rl[0] == null) {
@@ -3820,7 +3822,7 @@ private fun xanT18bEmitForms(forms: Any?, st: Any?, reach: Any?, dts: Any?, acc:
             (f.first == "type" && pairp(f.second) && (xanT18bDynInType(nth(2L, f), dts)) != null) -> {
                 return xanT18bEmitForms(forms.second, st, reach, dts, acc)
             }
-            (member(f.first, listOf("struct", "defstruct", "data")) != null &&
+            ((member(f.first, listOf("struct", "defstruct", "data"))) != null &&
                 pairp(f.second) &&
                 (xanT18bDynInType(cddr(f), dts)) != null) -> {
                 return xanT18bEmitForms(forms.second, st, reach, dts, acc)
@@ -4034,7 +4036,7 @@ private fun xanT18bPimplHasInstP(pi: Any?, `is`: Any?): Boolean {
             return null
         }
         (`is`.first[5] == "param" &&
-            (xanT18bMatchList(pi[4], `is`.first[1], xanT18bMapCar(pi[1]), emptyMap(), emptyMap())).first != null) -> {
+            ((xanT18bMatchList(pi[4], `is`.first[1], xanT18bMapCar(pi[1]), emptyMap(), emptyMap())).first) != null) -> {
             return true
         }
         else -> {

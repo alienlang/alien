@@ -521,17 +521,34 @@ fn xar_t21_pat_binders_list(ps: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+/// Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`).
 // local
 fn xar_t21_pat_rec_binders(fs: Val, acc: Val) -> Val {
     if (!pairp(fs)) {
         acc
     } else {
         let f = head(fs);
-        xar_t21_pat_rec_binders(tail(fs), (if (symbolp(f) && (f.to_string().len() > 1) && (al_at(f.to_string(), 0) == 58)) { cons(
+        xar_t21_pat_rec_binders(tail(fs), (if al_eq(f, sym("&open")) { acc } else { (if (symbolp(f) && (f.to_string().len() > 1) && (al_at(f.to_string(), 0) == 58)) { cons(
             string_to_symbol((&f.to_string()[1..f.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
             acc
-        ) } else { (if (pairp(f) && pairp(tail(f))) { xar_t21_pat_binders(head(tail(f)), acc) } else { acc }) }))
+        ) } else { (if pairp(f) { {
+            let n = xar_proper_list_len(f);
+            let k = head(f);
+            let ks = (if symbolp(k) { k.to_string() } else { "" });
+            let opt = (pairp(tail(f)) && al_eq(head(tail(f)), sym(":opt")));
+            if ((n == 1) && (ks.len() > 1) && (al_at(ks, 0) == 58)) {
+                cons(
+                    string_to_symbol((&ks[1..ks.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    acc
+                )
+            } else if (al_truthy(&(opt)) && pairp(tail(tail(f)))) {
+                xar_t21_pat_binders(nth(2, f), acc)
+            } else if ((!al_truthy(&(opt))) && pairp(tail(f))) {
+                xar_t21_pat_binders(head(tail(f)), acc)
+            } else {
+                acc
+            }
+        } } else { acc }) }) }))
     }
 }
 

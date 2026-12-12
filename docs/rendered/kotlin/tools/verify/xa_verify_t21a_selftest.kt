@@ -134,7 +134,7 @@ private fun xanStT21aAllBad(cases: Any?, n: Long): Any? {
             r.first != null -> {
                 return Pair(null, "accepted: " + cases.first.first)
             }
-            !(xanStrContainsP(r.second, cases.first.second) != null) -> {
+            !((xanStrContainsP(r.second, cases.first.second)) != null) -> {
                 return Pair(null, "wrong reason (" + r.second + ") expected (" + cases.first.second + ") for: " + cases.first.first)
             }
             else -> {

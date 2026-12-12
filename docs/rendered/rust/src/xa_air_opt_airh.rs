@@ -1151,7 +1151,7 @@ pub fn xa_air_opt_h_filter_ir_facts(flist: Val, acc: Val) -> Val {
                 (head(f) == "kind") &&
                 pairp(tail(f)) &&
                 stringp(nth(1, f)) &&
-                (!(xa_air_kind_info(nth(1, f))).is_none()))) {
+                (!((xa_air_kind_info(nth(1, f))).is_none())))) {
             xa_air_opt_h_filter_ir_facts(tail(flist), cons(f, acc))
         } else {
             xa_air_opt_h_filter_ir_facts(tail(flist), acc)
@@ -3702,7 +3702,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 let ex1 = (if (cur_bid >= orig_nb) { map_put(extra_blks_m, cur_bid, pre_blk) } else { extra_blks_m });
                 let crpo = head(xa_air_opt_blks_rpo(cblocks, xa_air_fn_blkidx(callee)));
                 let clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), vec![cur_bid, i, cnt]), xa_air_fn_rets(callee), (
-                    (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none()) &&
+                    (!((xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none())) &&
                     (xa_list_len(dsts) == xa_list_len(xa_air_fn_rets(callee)))
                 ), u1, vt1, cnt1, inl_sub1, next_bid, ex1);
                 let u2 = nth(0, clb);

@@ -906,7 +906,7 @@ object AcrHttp {
         } else {
             val r = routes[dynamic.first.toInt()]
             if (routeMethodOkP(r.method, method) &&
-                if (r.prefix != null) startsWithP(path, r.path) else path == r.path != null) {
+                (if (r.prefix != null) startsWithP(path, r.path) else path == r.path) != null) {
                 return r.handler(if (0L == 1L) "req" else req)
             } else {
                 return routeDispatchLoop(routes, dynamic.second, req, method, path, exact)
@@ -1094,10 +1094,10 @@ object AcrHttp {
                             acrHttpText(500L, "Invalid Handler Response")
                         }
                         (res.size == 3L &&
-                            run {
+                            (run {
                                 val st = res[":status"]
                                 (fixnump(st) != null && st >= 100L && st <= 999L)
-                            } != null &&
+                            }) != null &&
                             mapp(res[":headers"]) &&
                             stringp(res[":body"])) -> {
                             out
@@ -1469,7 +1469,7 @@ object AcrHttp {
     // Cold fallback for conn-serve-memo when the inline 7-byte SWAR fast path sees OWS, obs-text, long values or CTLs.
     private fun memoExtractSlow(chunk: String, vlo0: Long, nel: Long): String? {
         val vl = nel - vlo0
-        if (!(run {
+        if (!((run {
             when {
                 vl <= 0L -> {
                     true
@@ -1488,7 +1488,7 @@ object AcrHttp {
                     httpNoCtlP(chunk, vlo0, nel)
                 }
             }
-        } != null)) {
+        }) != null)) {
             return null
         } else {
             val v1 = vlo0 + 1L
@@ -1530,8 +1530,8 @@ object AcrHttp {
                 }
                 (cn > 256L ||
                     nel < vlo0 ||
-                    !(stringEqAt(chunk, nel, suf) != null) ||
-                    !(stringEqAt(chunk, 0L, pre) != null)) -> {
+                    !((stringEqAt(chunk, nel, suf)) != null) ||
+                    !((stringEqAt(chunk, 0L, pre)) != null)) -> {
                     val (st, nreq, nhdrs, nmemo) = tryDeltaStep(chunk, wire, req, hdrs, key)
                     if (st == 2L && nmemo != null) {
                         return connServeDeltaEnter(
@@ -1768,7 +1768,7 @@ object AcrHttp {
                         makePrevReq(if (0L == 1L) "req" else req, wire)
                     )
                 }
-                (!(cn == wlen) || !(stringEqAt(chunk, 0L, wire) != null)) -> {
+                (!(cn == wlen) || !((stringEqAt(chunk, 0L, wire)) != null)) -> {
                     val (st, nreq, nhdrs, nmemo) = tryDeltaStep(chunk, wire, req, hdrs, "")
                     if (st == 2L && nmemo != null) {
                         return connServeDeltaEnter(
@@ -2101,7 +2101,7 @@ object AcrHttp {
                     }
                     (pairp(msg) && msg.first == "drained") -> {
                         val from = nth(1L, msg)
-                        if (member(from, acked) != null) {
+                        if ((member(from, acked)) != null) {
                             return reaperDrain(active, pending, acked, deadlineNs, held)
                         } else {
                             return reaperDrain(active, pending - 1L, Pair(from, acked), deadlineNs, held)
@@ -2283,7 +2283,7 @@ object AcrHttp {
                 ), httpListenerSpecs(listeners.second, reaper, pollMs, idx + 1L))
             }
         }
-        check(Sup.childspec(sym, sym, Bange) != null) { "ensures contract failed" }
+        check((Sup.childspec(sym, sym, Bange)) != null) { "ensures contract failed" }
         return result
     }
 
@@ -2943,7 +2943,7 @@ object AcrHttp {
     private fun <K, U> httpsSessionRequestImpl(sess: HttpsSession, method: String, path: String, headers: Map<K, U>?, body: String, timeoutMs: Long): Pair<HttpsSession, HttpClientResp>? {
         val reqPath = if (stringp(path) && path.length > 0L) path else "/"
         if (!(stringp(method) &&
-            httpTokenRangeP(method, 0L, method.length) != null &&
+            (httpTokenRangeP(method, 0L, method.length)) != null &&
             wireAtomP(reqPath) != null)) {
             Tls.acrTlsClose(sess.conn)
             return null
@@ -3324,10 +3324,10 @@ object AcrHttp {
     private fun <K, U> poolRequestImpl(pool: Any? /* pid<HttpPoolCmd> */, host: String, port: Long, method: String, path: String, headers: Map<K, U>?, body: String, timeoutMs: Long): HttpClientResp? {
         val reqPath = if (path.length > 0L) path else "/"
         if (!__acr_rt_pid_alive(pool) ||
-            !(httpTokenRangeP(method, 0L, method.length) != null &&
+            !((httpTokenRangeP(method, 0L, method.length)) != null &&
                 wireAtomP(reqPath) != null &&
                 wireAtomP(host) != null &&
-                (headers == null || Hc.poolHeadersSafeP(headers, mapKeys(headers)) != null))) {
+                (headers == null || (Hc.poolHeadersSafeP(headers, mapKeys(headers))) != null))) {
             return null
         } else {
             val wire = Hc.formatHttpRequestWire(host, port, method, reqPath, headers, body, true)

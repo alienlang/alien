@@ -337,7 +337,7 @@ func xarT21RustBorSlots(_ raw: String, _ env: Any?, _ stbl: Any?) -> Any? {
             let mem = sub(low, sl + 1, Int64(low.count))
             let al = (env == nil ? nil : xarEnvAliases(env))
             let tm = (al == nil ? pfx : al[pfx, default: pfx])
-            return (stbl["__borfn_" + tm + "/" + mem] != nil || stbl["__borfn_" + low] != nil)
+            return ((stbl["__borfn_" + tm + "/" + mem]) != nil || (stbl["__borfn_" + low]) != nil)
         } else {
             let cm = (env == nil ? nil : xarEnvCurmod(env))
             let hcm = (cm == nil ? nil : stbl["__borfn_" + cm + "/" + low])
@@ -465,7 +465,7 @@ private func xarT21PatBindersList(_ ps: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+/// Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`).
 private func xarT21PatRecBinders(_ fs: Any?, _ acc: Any?) -> Any? {
     if !pairp(fs) {
         return acc
@@ -474,10 +474,24 @@ private func xarT21PatRecBinders(_ fs: Any?, _ acc: Any?) -> Any? {
         return xarT21PatRecBinders(
             fs.1,
             ({
-                if (symbolp(f) && Int64(String(f).count) > 1 && String(f)[0] == 58) {
+                if f == "&open" {
+                    return acc
+                } else if (symbolp(f) && Int64(String(f).count) > 1 && String(f)[0] == 58) {
                     return (sym(sub(String(f), 1, Int64(String(f).count))), acc)
-                } else if (pairp(f) && pairp(f.1)) {
-                    return xarT21PatBinders(cadr(f), acc)
+                } else if pairp(f) {
+                    let n = xarProperListLen(f)
+                    let k = f.0
+                    let ks = (symbolp(k) ? String(k) : "")
+                    let opt = (pairp(f.1) && cadr(f) == ":opt")
+                    if (n == 1 && Int64(ks.count) > 1 && ks[0] == 58) {
+                        return (sym(sub(ks, 1, Int64(ks.count))), acc)
+                    } else if (opt != nil && pairp(cddr(f))) {
+                        return xarT21PatBinders(nth(2, f), acc)
+                    } else if (!(opt != nil) && pairp(f.1)) {
+                        return xarT21PatBinders(cadr(f), acc)
+                    } else {
+                        return acc
+                    }
                 } else {
                     return acc
                 }

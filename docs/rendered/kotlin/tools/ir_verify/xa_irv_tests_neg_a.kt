@@ -8444,6 +8444,75 @@ private fun xavAirNegGroup51(): List<Any?> {
             listOf(1L, 4L, 5L),
             listOf(19L, 5L),
             listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vinserti128-imm2",
+            "xfn_avx2_1",
+            0L,
+            true,
+            listOf(0L, "xfn_avx2_1"),
+            listOf(257L, 0L, 1L, 2L, 2L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vextracti128-imm2",
+            "xfn_avx2_2",
+            0L,
+            true,
+            listOf(0L, "xfn_avx2_2"),
+            listOf(258L, 0L, 1L, 2L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vpsrlq-imm256",
+            "xfn_avx2_3",
+            0L,
+            true,
+            listOf(0L, "xfn_avx2_3"),
+            listOf(253L, 0L, 1L, 256L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vmovq-frame-escape",
+            "xfn_avx2_4",
+            0L,
+            true,
+            listOf(0L, "xfn_avx2_4"),
+            listOf(18L, 5L),
+            listOf(1L, 5L, 4L),
+            listOf(20L, 0L),
+            listOf(259L, 0L, 5L),
+            listOf(1L, 4L, 5L),
+            listOf(19L, 5L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vmovq-raw-root",
+            "xfn_avx2_5",
+            1L,
+            true,
+            listOf(0L, "xfn_avx2_5"),
+            listOf(18L, 5L),
+            listOf(1L, 5L, 4L),
+            listOf(20L, 1L),
+            listOf(12L, 4L, 8L),
+            listOf(142L, 5L, -16L, 7L),
+            listOf(4L, 0L, 8L),
+            listOf(260L, 0L, 1L),
+            listOf(3L, 5L, -16L, 0L),
+            listOf(9L, "rt_b_cons"),
+            listOf(1L, 4L, 5L),
+            listOf(19L, 5L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-op261-oob",
+            "xfn_avx2_6",
+            0L,
+            true,
+            listOf(0L, "xfn_avx2_6"),
+            listOf(261L, 0L, 1L),
+            listOf(21L)
         )
     )
 }

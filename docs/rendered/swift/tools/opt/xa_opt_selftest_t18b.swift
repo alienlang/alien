@@ -6,14 +6,14 @@
 private func xaoStT18bShapes() -> Bool {
     return xaoStReport(
         "t18b-effect-arguments-and-reservations",
-        (xaoFnHdrValidP(["lookup", "a", "!e", ":where", ["store", "a", "!e"]]) != nil &&
-            xaoFnHdrValidP(["lookup", "a", ":where", ["store", "a", ["!io", "!fs"]]]) != nil &&
-            !(xaoFnHdrValidP(["lookup", "a", ":where", ["store", "!io"]]) != nil) &&
-            !(xaoFnHdrValidP(["lookup", "a", ":where", ["store", "a", "!io", "b"]]) != nil) &&
-            xaoOptTraitFormP(["trait", ["store", "s", "!e"], ["fetch", [["x", "s"]], "->", "str", "!e"]]) != nil &&
-            xaoOptParamImplFormP(["impl", ["s", "!e", ":where", ["store", "s", "!e"]], ["store", ["cached", "s"], "!e"]]) != nil &&
-            xaoOptImplFormP(["impl", ["store", "db", ["!io", "!fs"]]]) != nil &&
-            xaoTypeExprPWith(["dyn", ["store", "!io", ["=", ["item"], "i64"]]], nil, true) != nil &&
+        ((xaoFnHdrValidP(["lookup", "a", "!e", ":where", ["store", "a", "!e"]])) != nil &&
+            (xaoFnHdrValidP(["lookup", "a", ":where", ["store", "a", ["!io", "!fs"]]])) != nil &&
+            !((xaoFnHdrValidP(["lookup", "a", ":where", ["store", "!io"]])) != nil) &&
+            !((xaoFnHdrValidP(["lookup", "a", ":where", ["store", "a", "!io", "b"]])) != nil) &&
+            (xaoOptTraitFormP(["trait", ["store", "s", "!e"], ["fetch", [["x", "s"]], "->", "str", "!e"]])) != nil &&
+            (xaoOptParamImplFormP(["impl", ["s", "!e", ":where", ["store", "s", "!e"]], ["store", ["cached", "s"], "!e"]])) != nil &&
+            (xaoOptImplFormP(["impl", ["store", "db", ["!io", "!fs"]]])) != nil &&
+            (xaoTypeExprPWith(["dyn", ["store", "!io", ["=", ["item"], "i64"]]], nil, true)) != nil &&
             xaoMacroReservedP("pack-dyn") != nil &&
             xaoThreadBadHeadP("pack-dyn") != nil),
         "effectful trait headers, dyn associated bindings, and reserved pack-dyn"

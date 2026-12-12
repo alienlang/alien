@@ -2230,20 +2230,20 @@ pub fn xa_air_m4b_data_z(lbl: Val, n: Val, acc: Val) -> Val {
 /// True when the kept runtime routine set `rt-names` retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
 pub fn xa_air_m4b_rt_shani_needed_p(rt_names: Val) -> Val {
     (
-        (!(xa_sb_has_p("rt_w1d_sha256_block", rt_names)).is_none()) ||
+        (!((xa_sb_has_p("rt_w1d_sha256_block", rt_names)).is_none())) ||
         (
-            (!(xa_sb_has_p("rt_w1d_sha_update", rt_names)).is_none()) ||
+            (!((xa_sb_has_p("rt_w1d_sha_update", rt_names)).is_none())) ||
             (
-                (!(xa_sb_has_p("rt_sha256_raw", rt_names)).is_none()) ||
+                (!((xa_sb_has_p("rt_sha256_raw", rt_names)).is_none())) ||
                 (
-                    (!(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)).is_none()) ||
+                    (!((xa_sb_has_p("rt_hmac_sha256_raw", rt_names)).is_none())) ||
                     (
-                        (!(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names)).is_none()) ||
+                        (!((xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names)).is_none())) ||
                         (
-                            (!(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)).is_none()) ||
+                            (!((xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)).is_none())) ||
                             (
-                                (!(xa_sb_has_p("rt_w1d_sha256_midstate_raw", rt_names)).is_none()) ||
-                                (!(xa_sb_has_p("rt_w1d_sha256_from_mid_raw", rt_names)).is_none())
+                                (!((xa_sb_has_p("rt_w1d_sha256_midstate_raw", rt_names)).is_none())) ||
+                                (!((xa_sb_has_p("rt_w1d_sha256_from_mid_raw", rt_names)).is_none()))
                             )
                         )
                     )

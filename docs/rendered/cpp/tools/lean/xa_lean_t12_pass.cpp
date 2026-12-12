@@ -2761,7 +2761,7 @@ inline std::string al_string_downcase(std::string s) {
     if (al_is_null(lp)) {
       return xal_t12_let_binders(
         al_tail(binds),
-        xal_t12_bump(counts, xal_let_lhs_sym(al_head(b))),
+        al_if(al_is_pair(b), [&]() { return xal_t12_bump(counts, xal_let_lhs_sym(al_head(b))); }, [&]() { return counts; }),
         als
       );
     } else {

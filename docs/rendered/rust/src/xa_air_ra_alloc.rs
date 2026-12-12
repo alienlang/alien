@@ -2101,7 +2101,7 @@ fn xa_air_ra_lx_step_live_u(iv: Val, s: i64, cands: Val, cmask: Val, rest_ivs: V
                 let iv_len = xa_air_ra_ranges_len_hot(rs, s, he);
                 let iv_d = xa_air_ra_density_len(iv_w, iv_len);
                 let fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None);
-                let fok = (if pairp(fconf) { (xa_air_ra_evict_one_w(fconf, s, he, iv_len, iv_d, iv_w, wm) >= 0) } else { (if al_eq(fconf, sym("many")) { (!(xa_air_ra_evict_many(al_vec_ref(active, fi), rs, s, he, iv_d, iv_w, wm)).is_none()) } else { None }) });
+                let fok = (if pairp(fconf) { (xa_air_ra_evict_one_w(fconf, s, he, iv_len, iv_d, iv_w, wm) >= 0) } else { (if al_eq(fconf, sym("many")) { (!((xa_air_ra_evict_many(al_vec_ref(active, fi), rs, s, he, iv_d, iv_w, wm)).is_none())) } else { None }) });
                 let ev = if al_truthy(&(fok)) {
                     fi
                 } else {
@@ -3048,7 +3048,7 @@ pub fn xa_air_ra_build_simd_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val 
 pub fn xa_air_ra_has_any_ecs_p(ord: Val, blks: Val) -> Val {
     if ord.is_none() {
         None
-    } else if (!((al_vec_ref(blks, head(ord)))[6]).is_none()) {
+    } else if (!(((al_vec_ref(blks, head(ord)))[6]).is_none())) {
         true
     } else {
         xa_air_ra_has_any_ecs_p(tail(ord), blks)
@@ -3713,7 +3713,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
     } else {
         let order = xa_air_ra_lin_order(mfn);
         let liv = xa_air_ra_liveness(mfn, order, 0);
-        if (!(nth(3, liv)).is_none()) {
+        if (!((nth(3, liv)).is_none())) {
             xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p)
         } else {
             let live_in = nth(0, liv);

@@ -2409,6 +2409,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(s, "par-let") ||
     al_equal(s, "bind") ||
     al_equal(s, "mv-let") ||
+    al_equal(s, "if-some") ||
+    al_equal(s, "when-some") ||
     al_equal(s, "case") ||
     al_equal(s, "match") ||
     al_equal(s, "recv-match") ||
@@ -3116,6 +3118,33 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       true,
       smap,
       xae_t12_fv_push_inits_seq(bs, sc, xae_t12_fv_push_body(al_tail(al_tail(e)), nsc, rem))
+    );
+  } else if (al_equal(hs, "if-some") || al_equal(hs, "when-some")) {
+    const auto sbs = al_if((al_is_pair(bs) && al_is_sym(al_head(bs))), [&]() { return al_list(bs); }, [&]() { return bs; });
+    const auto snsc = xae_t12_fv_add_names(sbs, sc);
+    const auto rest = al_tail(al_tail(e));
+    const auto then_es = [&]() -> AlVal {
+      if (al_equal(hs, "if-some")) {
+        if (al_is_pair(rest)) {
+          return al_list(al_head(rest));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return rest;
+      }
+    }();
+    const auto else_es = al_if((al_equal(hs, "if-some") && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+    return xae_t12_fv_push_bnd_specs(
+      sbs,
+      sc,
+      true,
+      smap,
+      xae_t12_fv_push_inits_seq(
+        sbs,
+        sc,
+        xae_t12_fv_push_body(then_es, snsc, xae_t12_fv_push_body(else_es, sc, rem))
+      )
     );
   } else if (al_equal(hs, "bind") || al_equal(hs, "mv-let")) {
     return xae_t12_fv_push_var_specs(
@@ -4711,6 +4740,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ),
       smap
     );
+  } else if (al_equal(hs, "if-some") || al_equal(hs, "when-some")) {
+    const auto bs0 = xae_t12_nth_or(int64_t{1}, x);
+    const auto sbs = al_if((al_is_pair(bs0) && al_is_sym(al_head(bs0))), [&]() { return al_list(bs0); }, [&]() { return bs0; });
+    const auto rest = xae_t12_tail(int64_t{2}, x);
+    const auto then_es = [&]() -> AlVal {
+      if (al_equal(hs, "if-some")) {
+        if (al_is_pair(rest)) {
+          return al_list(al_head(rest));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return rest;
+      }
+    }();
+    const auto else_es = al_if((al_equal(hs, "if-some") && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+    return xae_t12_sc_push_bnd_specs(
+      sbs,
+      env,
+      true,
+      xae_t12_sc_push_seq(sbs, env, then_es, xae_t12_sc_push_list(else_es, env, stk)),
+      smap
+    );
   } else if (al_equal(hs, "lambda")) {
     return xae_t12_sc_push_lam(
       xae_t12_nth_or(int64_t{1}, x),
@@ -5195,6 +5247,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xae_t12_sc_chk_let(xae_t12_nth_or(int64_t{1}, x), hs, al_head(env), smap, tps);
   } else if (al_equal(hs, "let*")) {
     return xae_t12_sc_chk_seq(xae_t12_nth_or(int64_t{1}, x), al_head(env), smap, tps);
+  } else if (al_equal(hs, "if-some") || al_equal(hs, "when-some")) {
+    const auto bs = xae_t12_nth_or(int64_t{1}, x);
+    if (al_is_pair(bs) && al_is_pair(al_head(bs))) {
+      return xae_t12_sc_chk_seq(bs, al_head(env), smap, tps);
+    } else {
+      return true;
+    }
   } else if (al_equal(hs, "bind") || al_equal(hs, "mv-let")) {
     return xae_t12_sc_chk_vars(
       xae_t12_nth_or(int64_t{1}, x),

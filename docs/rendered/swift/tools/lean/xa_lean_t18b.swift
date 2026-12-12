@@ -9,7 +9,7 @@ private func xalT18bCapTokP(_ x: Any?) -> Bool {
             let s = String(x)
             return (Int64(s.count) > 1 &&
                 s[0] == 33 &&
-                xalCapNameValidP(stringDowncase(sub(s, 1, Int64(s.count)))) != nil)
+                (xalCapNameValidP(stringDowncase(sub(s, 1, Int64(s.count))))) != nil)
         }()) != nil)
 }
 
@@ -57,7 +57,7 @@ private func xalT18bInsStr(_ s: String, _ xs: Any?) -> Any? {
         return [s]
     } else if s == xs.0 {
         return xs
-    } else if xalT15StrLt(s, xs.0, 0) != nil {
+    } else if (xalT15StrLt(s, xs.0, 0)) != nil {
         return (s, xs)
     } else {
         return (xs.0, xalT18bInsStr(s, xs.1))
@@ -544,9 +544,9 @@ private func xalT18bChkMethodEffs(_ ms: Any?, _ eps: Any?, _ tn: String) -> Any?
         let m = ms.0
         let mn = m[0]
         let ptys = xalT18bParamTys(m[1], nil)
-        let bad = (xalT18bFirstUndeclEff(m[3], eps) != nil ||
-            xalT18bUndeclInList(ptys, eps) != nil ||
-            xalT18bUndeclInType(m[2], eps) != nil)
+        let bad = ((xalT18bFirstUndeclEff(m[3], eps)) != nil ||
+            (xalT18bUndeclInList(ptys, eps)) != nil ||
+            (xalT18bUndeclInType(m[2], eps)) != nil)
         if bad != nil {
             return (nil, "Trait error: undeclared effect variable " + bad + " in method " + mn + " of trait " + tn)
         } else {
@@ -1803,7 +1803,7 @@ private func xalT18bPimplCands(_ pats: Any?, _ vars: Any?, _ dem: Any?) -> Any? 
 private func xalT18bPosCands(_ p: Any?, _ vars: Any?, _ dem: Any?, _ acc: Any?) -> Any? {
     if dem == nil {
         return acc
-    } else if (xalT15Match(p, dem.0, vars, [:], [:])).0 != nil {
+    } else if ((xalT15Match(p, dem.0, vars, [:], [:])).0) != nil {
         return xalT18bPosCands(p, vars, dem.1, (dem.0, acc))
     } else {
         return xalT18bPosCands(p, vars, dem.1, acc)
@@ -2221,7 +2221,7 @@ private func xalT18bCollectPsigs(_ forms: Any?, _ gens: Any?, _ sigs: Any?) -> A
             xalT15cDefHeadP(f.0) != nil &&
             xalProperListP(f) != nil &&
             xalProperListLen(f) >= 4 &&
-            xalProperListP(nth(2, f)) != nil) {
+            (xalProperListP(nth(2, f))) != nil) {
             let hdr = cadr(f)
             let nm = (pairp(hdr) ? hdr.0 : hdr)
             let low = (symbolp(nm) ? stringDowncase(String(nm)) : "")
@@ -2284,13 +2284,13 @@ private func xalT18bReachSeeds(_ forms: Any?, _ defs: Any?, _ seeds: Any?) -> An
             let defs2 = (Int64(low.count) > 0 ? defs.merging([low: f]) { _, new in new } : defs)
             let effOnly = xalT18bUncontractedEffDefP(f)
             return xalT18bReachSeeds(forms.1, defs2, (effOnly != nil ? seeds : (f, seeds)))
-        } else if (pairp(f) && member(f.0, ["law", "bidi-law", "verify-theorem"]) != nil) {
+        } else if (pairp(f) && (member(f.0, ["law", "bidi-law", "verify-theorem"])) != nil) {
             return xalT18bReachSeeds(forms.1, defs, (f, seeds))
         } else if (pairp(f) &&
-            !(member(
+            !((member(
                 f.0,
                 ["trait", "impl", "struct", "defstruct", "data", "type", "export", "export-c", "extern-c"]
-            ) != nil)) {
+            )) != nil)) {
             return xalT18bReachSeeds(forms.1, defs, (f, seeds))
         } else {
             return xalT18bReachSeeds(forms.1, defs, seeds)
@@ -2428,7 +2428,7 @@ private func xalT18bChkReachDyn(_ forms: Any?, _ reach: Any?, _ dts: Any?, _ has
             }
         } else if (!(hasRoots != nil) &&
             pairp(f) &&
-            member(f.0, ["law", "bidi-law", "verify-theorem"]) != nil &&
+            (member(f.0, ["law", "bidi-law", "verify-theorem"])) != nil &&
             pairp(f.1)) {
             let hit = xalT18bFindDynWork([cddr(f)], dts)
             if hit != nil {
@@ -2438,10 +2438,10 @@ private func xalT18bChkReachDyn(_ forms: Any?, _ reach: Any?, _ dts: Any?, _ has
             }
         } else if (!(hasRoots != nil) &&
             pairp(f) &&
-            !(member(
+            !((member(
                 f.0,
                 ["trait", "impl", "struct", "defstruct", "data", "type", "export", "export-c", "extern-c"]
-            ) != nil)) {
+            )) != nil)) {
             let hit = xalT18bFindDynWork([f], dts)
             if hit != nil {
                 return (nil, "Unmodelled dyn type (dyn " + hit + ") in top-level")
@@ -2461,7 +2461,7 @@ func xalT18bImplName(_ tn: String, _ tup: Any?, _ m: String) -> Any? {
 
 /// Lowered name of an effect-trait constrained generic at solution tuple `tup`.
 func xalT18bGenInstName(_ g: String, _ tup: Any?) -> Any? {
-    return sym(g + "__xt18_" + (tup == nil ? "unit" : xalT18bComps(tup)))
+    return sym(g + "__xt18_" + ((tup == nil ? "unit" : xalT18bComps(tup))))
 }
 
 /// Join z-encoded type keys of `tup` with `__`.
@@ -2634,13 +2634,13 @@ private func xalT18bTw(_ e: Any?, _ env: Any?, _ want: Any?, _ st: Any?) -> Any?
         }
     } else if (env.index(forKey: e.0) != nil) {
         return xalT18bTwPlain(e, env, st)
-    } else if member(e.0, ["let", "let*", "par-let"]) != nil {
+    } else if (member(e.0, ["let", "let*", "par-let"])) != nil {
         return xalT18bTwLet(e, env, want, st)
-    } else if member(e.0, ["bind", "mv-let", "match", "case"]) != nil {
+    } else if (member(e.0, ["bind", "mv-let", "match", "case"])) != nil {
         return xalT18bTwScoped(e, env, st)
     } else if e.0 == "lambda" {
         return xalT18bTwLambda(e, env, st)
-    } else if member(e.0, ["if", "progn", "when", "unless"]) != nil {
+    } else if (member(e.0, ["if", "progn", "when", "unless"])) != nil {
         return xalT18bTwCtl(e, env, want, st)
     } else if e.0 == "cond" {
         return xalT18bTwCond(e, env, want, st)
@@ -2891,7 +2891,7 @@ private func xalT18bTwLambda(_ e: Any?, _ env: Any?, _ st: Any?) -> Any? {
     if !(pairp(e.1) && xalProperListP(cadr(e)) != nil) {
         return xalT18bTwPlain(e, env, st)
     } else {
-        let hasRet = (pairp(cddr(e)) && xalArrowSymP(nth(2, e)) != nil && pairp(cddr(e).1))
+        let hasRet = (pairp(cddr(e)) && (xalArrowSymP(nth(2, e))) != nil && pairp(cddr(e).1))
         let head = (hasRet != nil ? ["lambda", cadr(e), nth(2, e), nth(3, e)] : ["lambda", cadr(e)])
         let body = (hasRet != nil ? cddr(e).1.1 : cddr(e))
         let r = xalT18bTwTails(
@@ -3029,7 +3029,7 @@ private func xalT18bScalarTyP(_ s: String) -> Bool {
 
 /// Rewrite one `def` form under its parameter types.
 private func xalT18bTwDef(_ d: Any?, _ st: Any?) -> Any? {
-    if !(xalProperListP(d) != nil && xalProperListLen(d) >= 4 && xalProperListP(nth(2, d)) != nil) {
+    if !(xalProperListP(d) != nil && xalProperListLen(d) >= 4 && (xalProperListP(nth(2, d))) != nil) {
         return xalT18bWok(d, nil)
     } else {
         let rest0 = cddr(d).1
@@ -3281,7 +3281,7 @@ private func xalT18bEmitForms(_ forms: Any?, _ st: Any?, _ reach: Any?, _ dts: A
                 }
             }
         } else if (!(hasRoots != nil) &&
-            member(f.0, ["law", "bidi-law", "verify-theorem"]) != nil &&
+            (member(f.0, ["law", "bidi-law", "verify-theorem"])) != nil &&
             xalProperListLen(f) == 5) {
             let rl = xalT18bTw(nth(3, f), xalT18bParamEnv(nth(2, f), [:]), nil, st)
             if rl[0] == nil {
@@ -3303,7 +3303,7 @@ private func xalT18bEmitForms(_ forms: Any?, _ st: Any?, _ reach: Any?, _ dts: A
             }
         } else if (f.0 == "type" && pairp(f.1) && (xalT18bDynInType(nth(2, f), dts)) != nil) {
             return xalT18bEmitForms(forms.1, st, reach, dts, hasRoots, acc)
-        } else if (member(f.0, ["struct", "defstruct", "data"]) != nil &&
+        } else if ((member(f.0, ["struct", "defstruct", "data"])) != nil &&
             pairp(f.1) &&
             (xalT18bDynInType(cddr(f), dts)) != nil) {
             return xalT18bEmitForms(forms.1, st, reach, dts, hasRoots, acc)
@@ -3403,7 +3403,7 @@ private func xalT18bPimplHasInstP(_ pi: Any?, _ `is`: Any?) -> Bool {
     if `is` == nil {
         return nil
     } else if (`is`.0[5] == "param" &&
-        (xalT18bMatchList(pi[4], `is`.0[1], xalT18bMapCar(pi[1]), [:], [:])).0 != nil) {
+        ((xalT18bMatchList(pi[4], `is`.0[1], xalT18bMapCar(pi[1]), [:], [:])).0) != nil) {
         return true
     } else {
         return xalT18bPimplHasInstP(pi, `is`.1)

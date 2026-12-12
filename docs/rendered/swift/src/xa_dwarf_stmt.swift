@@ -42,8 +42,8 @@ func xaDwsInlCtx(_ callSrc: Any?, _ calleeName: Any?, _ siteId: Any?) -> Any? {
     if callSrc == nil {
         return nil
     } else if (!stringp(calleeName) ||
-        xaDwPrefixP(calleeName, "__air_lam_") != nil ||
-        xaDwPrefixP(calleeName, "__") != nil) {
+        (xaDwPrefixP(calleeName, "__air_lam_")) != nil ||
+        (xaDwPrefixP(calleeName, "__")) != nil) {
         return callSrc
     } else {
         return ["inl-site", calleeName, callSrc, siteId]
@@ -281,7 +281,7 @@ func xaDwsVisit(_ form: Any?, _ ctx: Any?, _ s: Any?, _ n: Any?, _ fi: Any?, _ p
             let acc1 = (stringp(ctx) ? ([ctx, form, src], acc) : acc)
             let acc2 = ((stringp(cctx) && !stringp(ctx)) ? ([cctx, nil, src], acc1) : acc1)
             return xaDwsStep(s, n, fi, q + 1, ([0, form, cctx], stk), q, ln2, acc2)
-        } else if xaDwsQuoteP(form, c) != nil {
+        } else if (xaDwsQuoteP(form, c)) != nil {
             let ln2 = xaDwsLineAt(s, lp, q, ln)
             let acc1 = (stringp(ctx) ? ([ctx, form, xaDwsSrc(fi, ln2)], acc) : acc)
             let w = ((c == 44 && (q + 1) < n && charCodeAt(s, q + 1) == 64) ? 2 : 1)
@@ -308,7 +308,7 @@ func xaDwsStep(_ s: Any?, _ n: Any?, _ fi: Any?, _ p: Any?, _ stk: Any?, _ lp: A
             let q = xaDwSkipWs(s, p, n)
             if q >= n {
                 return nil
-            } else if xaDwsBareDotP(s, q, n) != nil {
+            } else if (xaDwsBareDotP(s, q, n)) != nil {
                 return xaDwsVisit(rest, fr[2], s, n, fi, q + 1, ([0, nil, fr[2]], stk.1), lp, ln, acc)
             } else if pairp(rest) {
                 return xaDwsVisit(rest.0, fr[2], s, n, fi, p, ([0, rest.1, fr[2]], stk.1), lp, ln, acc)
@@ -358,7 +358,7 @@ func xaDwsWalkTop(_ forms: Any?, _ s: Any?, _ n: Any?, _ fi: Any?, _ p: Any?, _ 
 /// Position records of source text `s` (file index `fi`): reversed `(owner form src)`, nil when unreadable.
 func xaDwsSourceRecs(_ s: Any?, _ fi: Any?) -> Any? {
     let n = Int64(s.count)
-    let start = ((n >= 2 && stringEqAt(s, 0, "#!") != nil) ? xaStdTokComment(s, 2, n) : 0)
+    let start = ((n >= 2 && (stringEqAt(s, 0, "#!")) != nil) ? xaStdTokComment(s, 2, n) : 0)
     let pr = xaStdParseLispTry(s)
     if !(pr[0] == "ok") {
         return nil
@@ -528,9 +528,9 @@ func xaDwsLUserLocalP(_ nm: Any?) -> Any? {
     return (stringp(nm) &&
         Int64(nm.count) > 0 &&
         !(nm == "_") &&
-        !(xaDwPrefixP(nm, "__") != nil) &&
-        !(xaDwPrefixP(nm, "_xa_") != nil) &&
-        !(xaDwPrefixP(nm, "tcd_") != nil) &&
+        !((xaDwPrefixP(nm, "__")) != nil) &&
+        !((xaDwPrefixP(nm, "_xa_")) != nil) &&
+        !((xaDwPrefixP(nm, "tcd_")) != nil) &&
         stringFind(nm, "#", 0) < 0 &&
         stringFind(nm, "@", 0) < 0)
 }
@@ -671,7 +671,7 @@ func xaDwsPick(_ cs: Any?, _ form: Any?, _ cur: Any?, _ after: Any?, _ before: A
         }
     } else {
         let c = cs.0
-        if !(xaDwsSameP(c.0, form) != nil) {
+        if !((xaDwsSameP(c.0, form)) != nil) {
             return xaDwsPick(cs.1, form, cur, after, before)
         } else {
             let s = c.1
@@ -1014,7 +1014,7 @@ func xaDwsResolveOneXloc(_ vname: Any?, _ vty: Any?, _ locMap: Any?, _ vmap: Any
     let xloc = (ok0 != nil ? (a64 != nil ? xaBeA64ResolveLoc(loc, fr) : xaBeX64ResolveLoc(loc, fr)) : nil)
     if (pairp(xloc) &&
         !(xloc.0 == "mem" && frameless != nil) &&
-        !(xloc.0 == "gpr" && skipCsP != nil && xaDwsCsGprP(xloc.1, a64) != nil) &&
+        !(xloc.0 == "gpr" && skipCsP != nil && (xaDwsCsGprP(xloc.1, a64)) != nil) &&
         !(xloc.0 == "ymm") &&
         (xloc.0 == "gpr" || xloc.0 == "mem" || (vty == "f64" && (xloc.0 == "xmm" || xloc.0 == "fpr")))) {
         return xloc
@@ -1110,7 +1110,7 @@ func xaDwsMatchIr(_ xs: Any?, _ dm: Any?, _ vm: Any?, _ a64: Any?, _ seq: Any?, 
             let hit = xaDwsTakeEq(dm[ins], ins, nil)
             let info = (hit == nil ? nil : hit.0)
             let dm1 = (hit == nil ? dm : dm.merging([ins: hit.1]) { _, new in new })
-            let ld1 = ((pairp(info) && pairp(info.1) && vm != nil && !(xaDwsNofallIrP(ins, a64) != nil)) ? xaDwsMarkDefs(info.1, vm, seq, lastDef) : lastDef)
+            let ld1 = ((pairp(info) && pairp(info.1) && vm != nil && !((xaDwsNofallIrP(ins, a64)) != nil)) ? xaDwsMarkDefs(info.1, vm, seq, lastDef) : lastDef)
             return xaDwsMatchIr(xs.1, dm1, vm, a64, seq + 1, ((ins, info), acc), ld1)
         }
     }
@@ -1177,7 +1177,7 @@ func xaDwsEmitLabels(_ pairs: Any?, _ fl: Any?, _ cur: Any?, _ k: Any?, _ seq: A
         let inl1 = (emitS != nil ? sr.1 : inlCtx)
         let cur1 = (emitS != nil ? src : cur)
         let k1 = (emitS != nil ? k + 1 : k)
-        let nfP = (!(isNon != nil) && xaDwsNofallIrP(ins, a64) != nil)
+        let nfP = (!(isNon != nil) && (xaDwsNofallIrP(ins, a64)) != nil)
         let vidxs = ((svM == nil || nfP != nil) ? nil : svM[seq])
         let next150 = (!(a64 != nil) && pairp(pairs.1) && pairp(pairs.1.0.0) && pairs.1.0.0.0 == 150)
         let acc2 = ((pairp(vidxs) && !(next150 != nil)) ? xaDwsEmitVsLbls(vidxs, fl, a64, acc1) : acc1)
@@ -1289,7 +1289,7 @@ func xaDwsDbgLabelP(_ ins: Any?) -> Any? {
         ins.0 == 0 &&
         pairp(ins.1) &&
         stringp(cadr(ins)) &&
-        xaDwPrefixP(cadr(ins), "xdbg_") != nil)
+        (xaDwPrefixP(cadr(ins), "xdbg_")) != nil)
 }
 
 /// True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label, which
@@ -1423,7 +1423,7 @@ func xaDwsA64NonInsP(_ ins: Any?) -> Any? {
 
 /// Parse `xdbg_<fn>_<k>_<src>` or `xdbg_<fn>_<k>_<src>_i<id>`: `#(k src inl-id)`, or nil for any other label.
 func xaDwsParseLabel(_ l: Any?) -> Any? {
-    if (!(stringp(l) && xaDwPrefixP(l, "xdbg_") != nil) || xaDwPrefixP(l, "xdbg_vs_") != nil) {
+    if (!(stringp(l) && (xaDwPrefixP(l, "xdbg_")) != nil) || (xaDwPrefixP(l, "xdbg_vs_")) != nil) {
         return nil
     } else {
         let u2 = xaDwsLastUs(l, Int64(l.count) - 1)
@@ -1448,7 +1448,7 @@ func xaDwsParseLabel(_ l: Any?) -> Any? {
 
 /// Parse `xdbg_vs_<fn>_<idx>`: `(fn . idx)`, or nil for any other label.
 func xaDwsParseVsLabel(_ l: Any?) -> Any? {
-    if !(stringp(l) && xaDwPrefixP(l, "xdbg_vs_") != nil) {
+    if !(stringp(l) && (xaDwPrefixP(l, "xdbg_vs_")) != nil) {
         return nil
     } else {
         let u = xaDwsLastUs(l, Int64(l.count) - 1)

@@ -1,5 +1,5 @@
 // [Alien pure view (cpp) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=2
+// effects: sys-exec=3
 
 #include <any>
 #include <cstddef>
@@ -974,13 +974,71 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       "Foo.Bar",
     }
   );
+  const auto pure_p = al_cat(as_dir, "/pure_mod.aln");
+  [[maybe_unused]] const auto _wp = al_write_file(pure_p, "(def f ((x i64)) -> i64 (+ x 1))\n");
+  const auto ex_pm = xal_as_exec_self(std::vector<std::string>{"--file", pure_p, "--module", "Bad\naxiom evil : False"});
+  const auto badlet_p = al_cat(as_dir, "/bad_let.aln");
+  [[maybe_unused]] const auto _wb = al_write_file(badlet_p, "(def f () (let (x) x))\n");
+  const auto ex_bl = xal_as_exec_self(std::vector<std::string>{"--file", badlet_p});
+  const auto bl_ok = ((!(al_nth(int64_t{0}, ex_bl) == int64_t{0})) &&
+    (!(al_truthy(xal_str_contains_p(al_nth(int64_t{2}, ex_bl), "Backtrace")))));
+  const auto sym_tgt = al_cat(as_dir, "/sym_tgt.txt");
+  const auto sym_out = al_cat(as_dir, "/sym.out");
+  [[maybe_unused]] const auto _wtgt = al_write_file(sym_tgt, "KEEP");
+  [[maybe_unused]] const auto _wln = al_sys_exec(al_list("/bin/ln", "-s", sym_tgt, sym_out), "");
+  const auto ex_sym = xal_as_exec_self(std::vector<std::string>{"--file", pure_p, "--out", sym_out});
+  const auto sym_ok = ((!(al_nth(int64_t{0}, ex_sym) == int64_t{0})) && al_equal(al_read_file(sym_tgt), "KEEP"));
+  const auto ex_ali = xal_as_exec_self(std::vector<std::string>{"--file", pure_p, "--out", pure_p});
+  const auto ali_ok = al_and(
+    (!(al_nth(int64_t{0}, ex_ali) == int64_t{0})),
+    [&]() -> AlVal {
+      return xal_str_contains_p(al_read_file(pure_p), "(def f");
+    }
+  );
+  const auto ex_dir = xal_as_exec_self(std::vector<std::string>{"--file", pure_p, "--out", as_dir});
+  const auto dir_ok = ((!(al_nth(int64_t{0}, ex_dir) == int64_t{0})) &&
+    (!(al_truthy(xal_str_contains_p(al_nth(int64_t{2}, ex_dir), "Backtrace")))));
+  const auto ex_dd = xal_as_exec_self(std::vector<std::string>{"--file", pure_p, "--", "--bogus"});
+  const auto dd_ok = (!(al_nth(int64_t{0}, ex_dd) == int64_t{0}));
   const auto ok = al_and(
     gen_ok,
     [&]() -> AlVal {
-      return ((al_nth(int64_t{0}, ex_ok) == int64_t{0}) &&
-        (!(al_nth(int64_t{0}, ex_bad) == int64_t{0})) &&
-        (!(al_nth(int64_t{0}, ex_m) == int64_t{0})) &&
-        (!(al_nth(int64_t{0}, ex_p) == int64_t{0})));
+      return al_and(
+        (al_nth(int64_t{0}, ex_ok) == int64_t{0}),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_nth(int64_t{0}, ex_bad) == int64_t{0})),
+            [&]() -> AlVal {
+              return al_and(
+                (!(al_nth(int64_t{0}, ex_m) == int64_t{0})),
+                [&]() -> AlVal {
+                  return al_and(
+                    (!(al_nth(int64_t{0}, ex_p) == int64_t{0})),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (!(al_nth(int64_t{0}, ex_pm) == int64_t{0})),
+                        [&]() -> AlVal {
+                          return al_and(
+                            bl_ok,
+                            [&]() -> AlVal {
+                              return al_and(
+                                sym_ok,
+                                [&]() -> AlVal {
+                                  return al_and(ali_ok, [&]() -> AlVal { return al_and(dir_ok, [&]() -> AlVal { return dd_ok; }); });
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
     }
   );
   return al_truthy(xal_st_report(

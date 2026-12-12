@@ -193,7 +193,7 @@ fun xaDwaClsLdst(w: Any?): Any? {
         val pair = (w and 973078528L) == 671088640L
         val wb = if (rn == 29L || rn == 31L) xaDwaLdstWbP(w, pair) else null
         val wFp = ((rn == 29L && wb != null) ||
-            ((rt == 29L || rt2 == 29L || (rs and 30L) == 28L) && xaDwaLdstWritesX29P(w, pair) != null))
+            ((rt == 29L || rt2 == 29L || (rs and 30L) == 28L) && (xaDwaLdstWritesX29P(w, pair)) != null))
         val wSp = (rn == 31L && wb != null)
         when {
             (w and 4290805759L) == 2843769853L -> {
@@ -288,11 +288,11 @@ fun xaDwaMarkCallBrackets(evs: Any?, fnlen: Any?, tgts: Any?, acc: Any?): Any? {
             e1.first == (p0 + 4L) &&
             xaDwcPkKind(e1.second) == 18L &&
             xaDwcEvTarget(e1, fnlen, true) < 0L &&
-            !(xaDwcCsTargetInP(tgts, p0 + 4L) != null) &&
+            !((xaDwcCsTargetInP(tgts, p0 + 4L)) != null) &&
             e2.first == (p0 + 8L) &&
             xaDwcPkKind(e2.second) == 20L &&
             xaDwcPkArg(e2.second) == 16L &&
-            !(xaDwcCsTargetInP(tgts, p0 + 8L) != null)) {
+            !((xaDwcCsTargetInP(tgts, p0 + 8L)) != null)) {
             return xaDwaMarkCallBrackets(
                 r2.second,
                 fnlen,
@@ -384,7 +384,7 @@ fun xaDwaCsRec(r: Any?, slot: Any?, p: Any?, dirty: Any?, st: Any?): Any? {
         val seen = st[0]
         val acc = st[1]
         when {
-            xaDwaCsSlotUsedP(acc, slot) != null -> {
+            (xaDwaCsSlotUsedP(acc, slot)) != null -> {
                 return "clobber"
             }
             (xaDwaCsRegP(r) != null &&
@@ -436,7 +436,7 @@ fun xaDwaCsStore(w: Any?, p: Any?, fpD: Any?, spD: Any?, dirty: Any?, st: Any?):
 // Walk up to `left` straight-line prologue instructions from offset `p` collecting callee-saved x19..x28 slot saves,
 // tracking `dirty` (x19..x28 bits overwritten so far) and stopping at any branch, call, unknown op, or frame change.
 fun xaDwaCsWalk(s: Any?, off: Any?, fnlen: Any?, p: Any?, fpD: Any?, spD: Any?, tgts: Any?, left: Any?, dirty: Any?, st: Any?): Any? {
-    if (p >= fnlen || left <= 0L || xaDwcCsTargetInP(tgts, p) != null) {
+    if (p >= fnlen || left <= 0L || (xaDwcCsTargetInP(tgts, p)) != null) {
         if (st[1] == null) {
             return null
         } else {
@@ -531,11 +531,11 @@ fun xaDwaCsScan(s: Any?, off: Any?, fnlen: Any?, evs: Any?, tgts: Any?): Any? {
     } else {
         val p0 = stp.first
         val n = xaDwcPkArg(stp.second)
-        if (!(xaDwaPreCleanP(s, off, 0L, p0) != null)) {
+        if (!((xaDwaPreCleanP(s, off, 0L, p0)) != null)) {
             return null
         } else {
             val p1 = p0 + 4L
-            val hasFp = (p1 < fnlen && !(xaDwcCsTargetInP(tgts, p1) != null) && xaDwaWord(s, off + p1) == 2432697341L)
+            val hasFp = (p1 < fnlen && !((xaDwcCsTargetInP(tgts, p1)) != null) && xaDwaWord(s, off + p1) == 2432697341L)
             return xaDwaCsWalk(
                 s,
                 off,

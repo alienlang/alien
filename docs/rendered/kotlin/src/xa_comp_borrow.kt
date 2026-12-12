@@ -68,7 +68,7 @@ fun xaBorToBang(typ: Any?): Any? {
 fun xaBorValidBangP(bang: Any?): Any? {
     if (pairp(bang)) {
         return (xaProperListP(bang) != null &&
-            run {
+            (run {
                 val s = stringDowncase(bang.first.toString())
                 val base = sub(s, 1L, s.length)
                 val argc = xaListLen(bang.second)
@@ -89,7 +89,7 @@ fun xaBorValidBangP(bang: Any?): Any? {
                         null
                     }
                 }
-            } != null)
+            }) != null)
     } else {
         val s = stringDowncase(bang.toString())
         return xaTypeFbipBaseP(sub(s, 1L, s.length))
@@ -271,12 +271,12 @@ fun xaBorBindAliasList(pnames: Any?, vars: Any?, ld: Any?, ad: Any?, uid: Any?, 
 // Builtins that store an argument inside the container they build or update.
 fun xaBorStoreCtorP(fname: Any?): Any? {
     return (stringp(fname) &&
-        xaStrIn(
+        (xaStrIn(
             fname, "cons", "list", "list*", "vec", "map", "make-map", "pvec",
             "pvec-conj", "pvec-set", "append", "put", "map-put", "vec-set", "vec-set!",
             "vec-push", "vec-make", "__xa_par_vec", "make-vec", "hash-set", "send",
             "spawn", "atom", "reset!", "box", "set-box!"
-        ) != null)
+        )) != null)
 }
 
 // Decides a `ubor` value reaching a call argument of `fname` at 1-based index `i` with uniqueness slot `pt`:
@@ -287,7 +287,7 @@ fun xaBorCallArg(v: Any?, pt: Any?, i: Any?, fname: Any?): Any? {
         xaBorSlotP(pt) != null -> {
             return true
         }
-        xaStrIn(if (stringp(fname)) fname else "", "return-val", "values", "catch-return") != null -> {
+        (xaStrIn(if (stringp(fname)) fname else "", "return-val", "values", "catch-return")) != null -> {
             return xaBorErr(v, "be returned")
         }
         (pt == null && xaBorStoreCtorP(fname) != null) -> {
@@ -355,7 +355,7 @@ fun xaBorBuildExt(ks: Any?, globs: Any?, funs: Any?, utbl0: Any?, utbl: Any?): A
         return utbl
     } else {
         val k = ks.first
-        if (stringp(k) && k.size >= 6L && stringEqAt(k, 0L, " ?xb ") != null) {
+        if (stringp(k) && k.size >= 6L && (stringEqAt(k, 0L, " ?xb ")) != null) {
             val nm = sub(k, 5L, k.size)
             val vhit = xaSbGet(k, globs)
             val bmask = if (vhit == null) 0L else vhit.second
@@ -436,7 +436,7 @@ fun xaBorTreeHasLoop(stk: Any?): Any? {
 
 // Rejects a borrow type anywhere in a trait method's parameter or return types.
 fun xaBorChkTraitSig(ps: Any?, ret: Any?, mdisp: Any?, tdisp: Any?): Any? {
-    if (xaBorTreeHasLoop(listOf(ps, ret)) != null) {
+    if ((xaBorTreeHasLoop(listOf(ps, ret))) != null) {
         error("Trait error: borrow annotation & is not supported in the signature of method " + mdisp + " of trait " + tdisp)
     } else {
         return true
@@ -501,7 +501,7 @@ fun xaBorCollectBchk(ks: Any?, globs: Any?, acc: Any?): Any? {
         return acc
     } else {
         val k = ks.first
-        if (stringp(k) && k.size >= 6L && stringEqAt(k, 0L, " ?xb ") != null) {
+        if (stringp(k) && k.size >= 6L && (stringEqAt(k, 0L, " ?xb ")) != null) {
             val vhit = xaSbGet(k, globs)
             val bm = if (vhit == null) 0L else vhit.second
             return xaBorCollectBchk(
@@ -661,14 +661,14 @@ fun xaBorpThunksP(ths: Any?): Any? {
 fun xaBorpShapeP(args: Any?): Any? {
     return (pairp(args) &&
         args.second == null &&
-        run {
+        (run {
             val v = args.first
             (pairp(v) &&
                 symbolp(v.first) &&
                 v.first.toString() == "__xa_par_vec" &&
                 pairp(v.second) &&
                 xaBorpThunksP(v.second) != null)
-        } != null)
+        }) != null)
 }
 
 // Extracts the list of branch body expressions from a validated `__xa_par_vec` thunk list.

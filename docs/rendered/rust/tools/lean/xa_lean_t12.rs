@@ -810,7 +810,7 @@ pub fn xal_t12_type_lenvar(ty: Val, tparams: Val) -> Option<Symbol> {
         None
     } else {
         let lv = tail(parts);
-        if (symbolp(lv) && (!lv.is_none()) && (!(al_eq(lv, true))) && (!(member(lv, tparams)).is_none())) {
+        if (symbolp(lv) && (!lv.is_none()) && (!(al_eq(lv, true))) && (!((member(lv, tparams)).is_none()))) {
             lv
         } else {
             None
@@ -1286,7 +1286,7 @@ fn xal_t14_ctor_loop(ks: Vec<Val>, m: Val, acc: HashMap<Val, bool>) -> HashMap<V
         acc
     } else {
         let e = m.get(head(ks));
-        let hit = (if (!vecp(e)) { None } else { (if ((e.len() >= 4) && symbolp(al_at(e, 0)) && (!(al_at(e, 0)).is_none())) { (if al_eq(al_at(e, 0), sym("make")) { xal_t14_ftypes_proof_p(al_at(e, 3)) } else { (if al_eq(al_at(e, 0), sym("set")) { xal_t14_ftypes_proof_p(al_at(e, 3)) } else { (if al_eq(al_at(e, 0), sym("get")) { None } else { xal_t14_ftypes_proof_p(al_at(e, 3)) }) }) }) } else { None }) });
+        let hit = (if (!vecp(e)) { None } else { (if ((e.len() >= 4) && symbolp(al_at(e, 0)) && (!((al_at(e, 0)).is_none()))) { (if al_eq(al_at(e, 0), sym("make")) { xal_t14_ftypes_proof_p(al_at(e, 3)) } else { (if al_eq(al_at(e, 0), sym("set")) { xal_t14_ftypes_proof_p(al_at(e, 3)) } else { (if al_eq(al_at(e, 0), sym("get")) { None } else { xal_t14_ftypes_proof_p(al_at(e, 3)) }) }) }) } else { None }) });
         xal_t14_ctor_loop(tail(ks), m, (if al_truthy(&(hit)) { map_put(acc, head(ks), true) } else { acc }))
     }
 }

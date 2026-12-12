@@ -22,13 +22,13 @@ fun xaeT18TyPatP(pat: Any?): Boolean {
         stringDowncase(pat.first.toString()) == ":")
 }
 
-// True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+// True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms.
 fun xaeT18ValidVarSymP(x: Any?): Boolean {
     if (x == null || x == true || !symbolp(x)) {
         return null
     } else {
         val s = stringDowncase(x.toString())
-        return (!(s == "nil") && !(s == "t") && !(xaeT15KwSymP(s) != null))
+        return (!(s == "nil") && !(s == "t") && !(s == "_") && !(xaeT15KwSymP(s) != null))
     }
 }
 
@@ -71,10 +71,10 @@ private fun xaeT18ChkDfltBinder(fp: Any?, k: Any?, x: Any?, allowAdt: Any?, dvar
         !symbolp(x) -> {
             return xaeRaise("Match error: record pattern default for " + xaeFormatSexp(k) + " needs a binder or _ (a refutable pattern cannot follow a default)")
         }
-        run {
+        (run {
             val low = stringDowncase(x.toString())
             (!(low == "_") && dvarP(low) != null)
-        } != null -> {
+        }) != null -> {
             return xaeRaise("Match error: record pattern default for " + stringDowncase(k.toString()) + " needs a binder or _ (a variant is not a binder)")
         }
         else -> {
@@ -299,7 +299,7 @@ private fun xaeT18NominalTest(nm: Any?, `val`: Any?, smap: Any?): Any? {
         val low = stringDowncase(nm.toString())
         val dt = smap[sym("__dtype:" + low)]
         when {
-            xaeT21aIsNewtypeP(low, smap) != null -> {
+            (xaeT21aIsNewtypeP(low, smap)) != null -> {
                 return Pair("ok", xaeT21aTypePatTest(low, `val`, smap))
             }
             dt == null -> {
@@ -308,14 +308,14 @@ private fun xaeT18NominalTest(nm: Any?, `val`: Any?, smap: Any?): Any? {
             else -> {
                 return Pair("ok", (xaePlainVecP(`val`) != null &&
                     `val`.size >= 1L &&
-                    run {
+                    (run {
                         val tg = `val`[0]
                         (numberp(tg) &&
                             !f64p(tg) &&
                             xaeFix61p(tg) != null &&
                             tg >= dt.first &&
                             tg < (dt.first + dt.second))
-                    } != null))
+                    }) != null))
             }
         }
     }
@@ -446,7 +446,7 @@ private fun xaeT18CompoundTypeTest(ty: Any?, rawTy: Any?, `val`: Any?, smap: Any
             val sp = xaeT18bTryParseDynSpec(args.first)
             return xaeRaise("Match error: type pattern cannot test (dyn " + (if (sp == null) xaeFormatSexp(args.first) else sp[0]) + "); call a trait method instead")
         }
-        xaeT12RefineP(ty, smap, tpset) != null -> {
+        (xaeT12RefineP(ty, smap, tpset)) != null -> {
             return xaeT18TypeTestP(ty.first, `val`, smap, tpset)
         }
         else -> {
@@ -590,7 +590,7 @@ fun xaeT18RtTypeValidP(rawTy: Any?, smap: Any?, tpset: Any?): Boolean {
                     return true
                 }
                 ((xaeStructLookup(ty, smap)) != null ||
-                    xaeT21aIsNewtypeP(low, smap) != null ||
+                    (xaeT21aIsNewtypeP(low, smap)) != null ||
                     (smap[sym("__dtype:" + low)]) != null) -> {
                     return true
                 }
@@ -605,7 +605,7 @@ fun xaeT18RtTypeValidP(rawTy: Any?, smap: Any?, tpset: Any?): Boolean {
                 rawTy,
                 { hs ->
                     ((xaeStructLookup(sym(hs), smap)) != null ||
-                        xaeT21aIsNewtypeP(hs, smap) != null ||
+                        (xaeT21aIsNewtypeP(hs, smap)) != null ||
                         (smap[sym("__dtype:" + hs)]) != null)
                 },
                 { x -> xaeT12RefineP(x, smap, tpset) },
@@ -640,7 +640,7 @@ fun xaeT18SmvTypeValidP(rawTy: Any?, tbl: Any?, fntps: Any?): Boolean {
                 ((tbl["s:" + low]) != null ||
                     (tbl["d:" + low]) != null ||
                     (xaeStructLookup(ty, smap)) != null ||
-                    xaeT21aIsNewtypeP(low, smap) != null ||
+                    (xaeT21aIsNewtypeP(low, smap)) != null ||
                     (smap[sym("__dtype:" + low)]) != null) -> {
                     return true
                 }
@@ -657,10 +657,10 @@ fun xaeT18SmvTypeValidP(rawTy: Any?, tbl: Any?, fntps: Any?): Boolean {
                     ((tbl["s:" + hs]) != null ||
                         (tbl["d:" + hs]) != null ||
                         (xaeStructLookup(sym(hs), smap)) != null ||
-                        xaeT21aIsNewtypeP(hs, smap) != null ||
+                        (xaeT21aIsNewtypeP(hs, smap)) != null ||
                         (smap[sym("__dtype:" + hs)]) != null)
                 },
-                { x -> (smap.size > 0L && xaeT12RefineP(x, smap, fntps) != null) },
+                { x -> (smap.size > 0L && (xaeT12RefineP(x, smap, fntps)) != null) },
                 { subt -> xaeT18SmvTypeValidP(subt, tbl, fntps) }
             )
         }
@@ -1474,7 +1474,7 @@ fun xaeT18ParseIfmatch(hn: String, args: Any?): Any? {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 private fun xaeT18EvalSomeLoop(bnds: Any?, curLenv: Any?, baseLenv: Any?, genv: Any?, isIf: Boolean, body: Any?, hasElse: Boolean, elseE: Any?, d: Long): Any? {
     if (bnds == null) {
-        val mg = if (xaeGenvHotRedef(genv) == 0L && xaeLenvHasHotBiP(curLenv, baseLenv) != null) (genv + (16L to 1L)) else genv
+        val mg = if (xaeGenvHotRedef(genv) == 0L && (xaeLenvHasHotBiP(curLenv, baseLenv)) != null) (genv + (16L to 1L)) else genv
         if (isIf) {
             return xaeEvalRawD(body, curLenv, mg, d)
         } else {
@@ -1483,6 +1483,7 @@ private fun xaeT18EvalSomeLoop(bnds: Any?, curLenv: Any?, baseLenv: Any?, genv: 
     } else {
         val b = bnds.first
         val `var` = b[0]
+        val rawt = b[1]
         val init = b[2]
         val (v, ng) = xaeEvalNtD(init, curLenv, genv, d)
         if (v == null) {
@@ -1494,7 +1495,12 @@ private fun xaeT18EvalSomeLoop(bnds: Any?, curLenv: Any?, baseLenv: Any?, genv: 
         } else {
             val nl = Pair(Pair(`var`, v), curLenv)
             val ng2 = if (xaeGenvHotRedef(ng) == 0L && xaeHotBiP(`var`) != null) (ng + (16L to 1L)) else ng
-            return xaeT18EvalSomeLoop(bnds.second, nl, baseLenv, ng2, isIf, body, hasElse, elseE, d)
+            if (rawt == null) {
+                return xaeT18EvalSomeLoop(bnds.second, nl, baseLenv, ng2, isIf, body, hasElse, elseE, d)
+            } else {
+                val (_ok, ng3) = xaeT12CheckTypedBinder(listOf(`var`, rawt), nl, ng2, if (isIf) "if-some" else "when-some")
+                return xaeT18EvalSomeLoop(bnds.second, nl, baseLenv, ng3, isIf, body, hasElse, elseE, d)
+            }
         }
     }
 }
@@ -1527,7 +1533,7 @@ fun xaeT18EvalIfmatchD(hn: String, args: Any?, lenv: Any?, genv: Any?, d: Long):
         }
     } else {
         val (alenv, ng2) = xaeT18FinishArmD(res.second, lenv, ng1, d)
-        val mg = if (xaeGenvHotRedef(ng2) == 0L && xaeLenvHasHotBiP(alenv, lenv) != null) (ng2 + (16L to 1L)) else ng2
+        val mg = if (xaeGenvHotRedef(ng2) == 0L && (xaeLenvHasHotBiP(alenv, lenv)) != null) (ng2 + (16L to 1L)) else ng2
         if (isIf != null) {
             return xaeEvalRawD(sp[2], alenv, mg, d)
         } else {
@@ -1622,7 +1628,7 @@ private fun xaeT18PvSomeBnds(bnds: Any?): Boolean {
     } else {
         val b = bnds.first
         val v = b[0]
-        if (xaePvBadBindP(v.toString(), true) != null) {
+        if ((xaePvBadBindP(v.toString(), true)) != null) {
             xaePvForbid(v.toString())
         } else {
             true
@@ -2676,7 +2682,7 @@ private fun xaeT18bChkNestedPat(hn: String, args: Any?, sty: Any?, armIdx: Long,
         else -> {
             val sctors = ctx[2]
             val mp = xaeSplitModPrefix(hn)
-            val crec = (sctors[mp.first + "make-" + mp.second] != null || sctors[hn] != null)
+            val crec = ((sctors[mp.first + "make-" + mp.second]) != null || sctors[hn] != null)
             val ftys = run {
                 when {
                     crec == null -> {

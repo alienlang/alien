@@ -1,13 +1,16 @@
-// [Alien pure view (go) | 16 fns, 0 structs | 4 effectful]
-// effects: sys-exec=2
+// [Alien pure view (go) | 17 fns, 0 structs | 5 effectful]
+// effects: sys-exec=6
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
@@ -259,7 +262,7 @@ func xarStSkTouchSrc() string {
 // Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin.
 // local
 func xarStSkRegressSrc() string {
-	return alCat("(struct Pt (x i64) (y i64))\n", "(data (Res a) (Ok (v a)) (Err (v a)))\n", "(module m\n", "  (data Color (Red) (Blue))\n", "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n", "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n", "(def pair-guard ((p (pair i64 i64))) -> i64\n", "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n", "(def pt-guard ((pt Pt)) -> i64\n", "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n", "(def unwrap-or ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) v)))\n", "(def unwrap-or-pos ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n", "(def greet ((flag bool)) -> str\n", "  (cat (if flag \"yes\" \"no\") \"!\"))\n", "(def str-lens ((s str) (arr (vec i64))) -> i64\n", "  (let ((s2 (cat s \"!\"))\n", "        (t2 (sub s 0 1))\n", "        (n2 (str (len arr))))\n", "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n", "(def mut-demo ((n i64)) -> i64\n", "  (let ((acc 0) (step 1))\n", "    (let* ((i 0) (k 2))\n", "      (while (< i n)\n", "        (setq acc (+ acc step))\n", "        (setq i (+ i 1)))\n", "      (+ acc k))))\n", "(def color-code ((c m/Color)) -> i64\n", "  (match c (m/Red 1) (m/Blue 2)))\n", "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n", "(def packed-nums () -> (list i64)\n", "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n", "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n", "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n", "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n", "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n", "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n", "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n", "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n", "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n")
+	return alCat("(struct Pt (x i64) (y i64))\n", "(data (Res a) (Ok (v a)) (Err (v a)))\n", "(module m\n", "  (data Color (Red) (Blue))\n", "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n", "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n", "(def pair-guard ((p (pair i64 i64))) -> i64\n", "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n", "(def pt-guard ((pt Pt)) -> i64\n", "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n", "(def unwrap-or ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) v)))\n", "(def unwrap-or-pos ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n", "(def greet ((flag bool)) -> str\n", "  (cat (if flag \"yes\" \"no\") \"!\"))\n", "(def str-lens ((s str) (arr (vec i64))) -> i64\n", "  (let ((s2 (cat s \"!\"))\n", "        (t2 (sub s 0 1))\n", "        (n2 (str (len arr))))\n", "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n", "(def mut-demo ((n i64)) -> i64\n", "  (let ((acc 0) (step 1))\n", "    (let* ((i 0) (k 2))\n", "      (while (< i n)\n", "        (setq acc (+ acc step))\n", "        (setq i (+ i 1)))\n", "      (+ acc k))))\n", "(def color-code ((c m/Color)) -> i64\n", "  (match c (m/Red 1) (m/Blue 2)))\n", "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n", "(def packed-nums () -> (list i64)\n", "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n", "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n", "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n", "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n", "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n", "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n", "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n", "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n", "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n", "(def prec-neg-diff ((a i64) (b i64) (c i64) (d i64)) -> i64 (- (- (+ a b) (+ c d))))\n", "(def prec-not-eq ((a i64) (b i64) (c i64) (d i64)) -> bool (not (= (+ a b) (+ c d))))\n", "(def prec-str-diff ((a i64) (b i64) (c i64) (d i64)) -> str (str (- (+ a b) (+ c d))))\n", "(def prec-cond-if ((a (? i64)) (x (? i64)) (y (? i64))) -> i64 (if (if a x y) 1 2))\n", "(def prec-cat-null ((s str) (x (? i64))) -> str (cat s (null x)))\n", "(def prec-str-paren ((a (? i64)) (b (? i64))) -> i64 (if (equal (if a \"(a\" \"b\") (if b \"c\" \")\")) 1 2))\n")
 }
 
 // Verify Swift H1/H2/M7/M8/L1 and nested optional regressions against the rendered regression fixture.
@@ -287,7 +290,13 @@ func xarStSwiftRegressOk(s string) bool {
 			"func optFnRetOpt(_ x: ((Int64) -> Int64?)?) -> ((Int64) -> Int64?)?",
 			"func optFnRetOptFn(_ x: ((Int64) -> ((Int64) -> Int64)?)?) -> ((Int64) -> ((Int64) -> Int64)?)?",
 			"func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?",
+			"return -((a + b) - (c + d))",
+			"return !((a + b) == (c + d))",
+			"return s + (x == nil)",
 		)) &&
+		(!(alTruthy(xarStrContainsP(s, "return -(a + b) - (c + d)")))) &&
+		(!(alTruthy(xarStrContainsP(s, "return !(a + b) == (c + d)")))) &&
+		(!(alTruthy(xarStrContainsP(s, "return s + x == nil")))) &&
 		(!(alTruthy(xarStrContainsP(s, "if a > b {")))) &&
 		(!(alTruthy(xarStrContainsP(s, "let v2")))) &&
 		(!(alTruthy(xarStrContainsP(s, "fatalError(\"non-exhaustive\")")))) &&
@@ -328,7 +337,25 @@ func xarStKotlinRegressOk(s string) bool {
 			"fun optFnRetOpt(x: ((Long) -> Long?)?): ((Long) -> Long?)?",
 			"fun optFnRetOptFn(x: ((Long) -> ((Long) -> Long)?)?): ((Long) -> ((Long) -> Long)?)?",
 			"fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?",
+			"return -((a + b) - (c + d))",
+			"return !((a + b) == (c + d))",
+			"return ((a + b) - (c + d)).toString()",
+			"if ((if (a != null) x else y) != null) {",
+			"if ((if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")) {",
 		)) &&
+		(!(alTruthy(xarStrContainsP(s, "return -(a + b) - (c + d)")))) &&
+		(!(alTruthy(xarStrContainsP(s, "return !(a + b) == (c + d)")))) &&
+		(!(alTruthy(xarStrContainsP(s, "return (a + b) - (c + d).toString()")))) &&
+		(!(alTruthy(xarStrContainsP(s, "if (if (a != null) x else y != null)")))) &&
+		(!(alTruthy(xarStrContainsP(s, "if (if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")")))) &&
+		alEqual(xarWrapRecv("(a + b) - (c + d)"), "((a + b) - (c + d))") &&
+		alEqual(xarWrapRecv("[1] + [2]"), "([1] + [2])") &&
+		alEqual(xarGoWrapRecv("(a + b) - (c + d)"), "((a + b) - (c + d))") &&
+		alEqual(xarCppWrapRecv("(a + b) - (c + d)"), "((a + b) - (c + d))") &&
+		alEqual(xarT21PatBinders(
+			[]any{alSym("record"), []any{alSym(":s")}, []any{alSym(":t"), alSym(":opt"), alSym("u"), "fb"}},
+			nil,
+		), []any{alSym("u"), alSym("s")}) &&
 		(!(alTruthy(xarStrContainsP(s, "10000L,\n        20000L,")))) &&
 		(!(alTruthy(xarStrContainsP(s, "s.size")))) &&
 		(!(alTruthy(xarStrContainsP(s, "s2.size")))) &&
@@ -517,6 +544,87 @@ func xarStSwift(td any) any {
 	}
 }
 
+// Verify standalone alien-render --out rejects symlinks, input aliasing, and directories without clobbering targets.
+// local
+// !caps: (!io !fs !exec)
+func xarStOutGuardOk(td any) bool {
+	srcP := xarPathJoin(td, "og_src.aln")
+	tgtP := xarPathJoin(td, "og_tgt.txt")
+	symP := xarPathJoin(td, "og_sym.out")
+	_w1 := writeFile(srcP, "(def f ((x i64)) -> i64 (+ x 1))\n")
+	_w2 := writeFile(tgtP, "KEEP")
+	_ln := sysExec([]any{"/bin/ln", "-s", tgtP, symP}, "")
+	selfBin := alHead(sysArgv())
+	rSym := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"exec -- \"$@\"",
+			"_",
+			selfBin,
+			"--file",
+			srcP,
+			"--lang",
+			"py",
+			"--out",
+			symP,
+		},
+		"",
+	)
+	rAli := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"exec -- \"$@\"",
+			"_",
+			selfBin,
+			"--file",
+			srcP,
+			"--lang",
+			"py",
+			"--out",
+			srcP,
+		},
+		"",
+	)
+	rDir := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"exec -- \"$@\"",
+			"_",
+			selfBin,
+			"--file",
+			srcP,
+			"--lang",
+			"py",
+			"--out",
+			td,
+		},
+		"",
+	)
+	ok := alAnd(
+		(!(alHead(rSym) == 0)),
+		func() any {
+			return alAnd(
+				alEqual(readFile(tgtP), "KEEP"),
+				func() any {
+					return alAnd(
+						(!(alHead(rAli) == 0)),
+						func() any {
+							return alAnd(xarStrContainsP(readFile(srcP), "(def f"), func() any { return (!(alHead(rDir) == 0)) })
+						},
+					)
+				},
+			)
+		},
+	)
+	xarSafeUnlink(symP)
+	xarSafeUnlink(tgtP)
+	xarSafeUnlink(srcP)
+	return ok
+}
+
 // Self-test case 51: Kotlin renderer (`--lang kotlin` / `kt`) core language, regressions (H2-H5/M2-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
 // !caps: (!io !fs !exec)
 func xarStKotlin(td any) any {
@@ -614,6 +722,7 @@ func xarStKotlin(td any) any {
 			},
 		)
 		toolOk := xarStKotlinToolCheck(td, kt1)
+		outOk := xarStOutGuardOk(td)
 		ok := alAnd(
 			det,
 			func() any {
@@ -629,7 +738,12 @@ func xarStKotlin(td any) any {
 										return alAnd(
 											regOk,
 											func() any {
-												return alAnd(annOk, func() any { return alAnd(mobOk, func() any { return toolOk }) })
+												return alAnd(
+													annOk,
+													func() any {
+														return alAnd(mobOk, func() any { return alAnd(toolOk, func() any { return outOk }) })
+													},
+												)
 											},
 										)
 									},
@@ -656,6 +770,7 @@ func xarStKotlin(td any) any {
 						"ann"(annOk),
 						"mob"(mobOk),
 						"tool"(toolOk),
+						"out"(outOk),
 					)
 				}
 			}(),

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 125 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -556,6 +556,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] bool xav_a64_csp_digits_p(std::string s, int64_t i);
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_xstore_words(std::vector<AlVal> st, std::vector<AlVal> ins, int64_t lo);
 [[nodiscard]] std::optional<std::string> xav_a64_csp_gc_word_bad(auto x, auto vt, AlMap vr);
+[[nodiscard]] bool xav_a64_csp_arena_uw_push_p(std::vector<AlVal> v, int64_t j);
 [[nodiscard]] bool xav_a64_csp_sp_push_p(std::vector<AlVal> ins);
 [[nodiscard]] int64_t xav_a64_csp_first_stale(std::vector<AlVal> st, int64_t m, int64_t r, int64_t lim, int64_t base);
 [[nodiscard]] int64_t xav_a64_csp_first_clob(std::vector<AlVal> st, int64_t m, int64_t r, int64_t lim, int64_t base);
@@ -1855,6 +1856,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return int64_t{0};
     } else if (al_truthy(xav_a64_csp_far_x16_save_p(v, j))) {
       return int64_t{0};
+    } else if (xav_a64_csp_arena_uw_push_p(v, j)) {
+      return int64_t{0};
     } else {
       return gm0;
     }
@@ -1873,6 +1876,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     return std::nullopt;
   }
+}
+
+/// True when `v[j]` is one of the 5 `stp-pre` saves of the exact 13-instruction `h.catch-ret` `rt_arena_unwind_to`
+/// save/restore bracket (xav-a64-arena-uw-bracket-p): `stp-pre`/`ldp-post` preserves any clobbered tokens verbatim.
+// local
+[[nodiscard]] bool xav_a64_csp_arena_uw_push_p(std::vector<AlVal> v, int64_t j) {
+  const auto n = al_len(v);
+  return ((j >= int64_t{0}) &&
+    (j < n) &&
+    al_eq(al_head(al_at(v, j)), al_sym("stp-pre")) &&
+    (al_truthy(xav_a64_arena_uw_bracket_p(v, j, n)) ||
+      ((j >= int64_t{1}) && al_truthy(xav_a64_arena_uw_bracket_p(v, al_fx_sub(j, int64_t{1}), n))) ||
+      ((j >= int64_t{2}) && al_truthy(xav_a64_arena_uw_bracket_p(v, al_fx_sub(j, int64_t{2}), n))) ||
+      ((j >= int64_t{3}) && al_truthy(xav_a64_arena_uw_bracket_p(v, al_fx_sub(j, int64_t{3}), n))) ||
+      ((j >= int64_t{4}) && al_truthy(xav_a64_arena_uw_bracket_p(v, al_fx_sub(j, int64_t{4}), n)))));
 }
 
 /// True for an X store or pair store through `sp` (a register push below the frame, as the Typed Alien-S `l.cas`

@@ -364,7 +364,7 @@ func xaAirOptKbWord(_ op: Any?, _ avM: Any?, _ valtbl: Any?) -> Any? {
         let av = avM[xaAirVOpArg1(op)]
         if av != nil {
             return av
-        } else if xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(op), valtbl), "fix") != nil {
+        } else if (xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(op), valtbl), "fix")) != nil {
             return [nil, 0, -8, nil, nil]
         } else {
             return nil
@@ -446,7 +446,7 @@ func xaAirOptKbShlC(_ f: Any?, _ k: Int64) -> Any? {
         let p = xaAirOptKbPow2(k)
         let lo = nth(3, f)
         let hi = xaAirOptKbHi(f)
-        let ok = (lo != nil && hi != nil && xaAirOptKbWordP(lo * p) != nil && xaAirOptKbWordP(hi * p) != nil)
+        let ok = (lo != nil && hi != nil && (xaAirOptKbWordP(lo * p)) != nil && (xaAirOptKbWordP(hi * p)) != nil)
         return xaAirOptKbMk(
             f.0,
             nth(1, f) - k,
@@ -708,7 +708,7 @@ func xaAirOptKbLoad(_ args: Any?, _ slenM: Any?, _ valtbl: Any?) -> Any? {
         String(xaAirVOpArg1(ty)) == "i64" &&
         xaAirVOpTag(base) == "var" &&
         off == ["imm-i", 3] &&
-        xaAirOptLicmPvecKindP(xaAirVValFacts(xaAirVOpArg1(base), valtbl)) != nil) {
+        (xaAirOptLicmPvecKindP(xaAirVValFacts(xaAirVOpArg1(base), valtbl))) != nil) {
         return xaAirOptKbMk(nil, 0, 2251799813685247, 0, 1125899906842624)
     } else {
         return nil
@@ -831,9 +831,9 @@ func xaAirOptKbCmpEq(_ a: Any?, _ b: Any?) -> Any? {
         return "false"
     } else if (hb != nil && la != nil && hb < la) {
         return "false"
-    } else if (ca != nil && !(xaAirOptKbSubP(ca, xaAirOptKbM(b)) != nil)) {
+    } else if (ca != nil && !((xaAirOptKbSubP(ca, xaAirOptKbM(b))) != nil)) {
         return "false"
-    } else if (cb != nil && !(xaAirOptKbSubP(cb, xaAirOptKbM(a)) != nil)) {
+    } else if (cb != nil && !((xaAirOptKbSubP(cb, xaAirOptKbM(a))) != nil)) {
         return "false"
     } else {
         return nil
@@ -934,8 +934,8 @@ func xaAirOptKbConstFormP(_ ins: Any?, _ c: Any?) -> Any? {
     return (String(xaAirInstOp(ins)) == "l.add" &&
         pairp(args) &&
         pairp(args.1) &&
-        xaAirOptKbImmP(args.0, c) != nil &&
-        xaAirOptKbImmP(nth(1, args), 0) != nil)
+        (xaAirOptKbImmP(args.0, c)) != nil &&
+        (xaAirOptKbImmP(nth(1, args), 0)) != nil)
 }
 
 /// Operand that a chain link reads, as an SSA name: the non-constant operand of an `l.and` with a constant, the
@@ -978,13 +978,13 @@ func xaAirOptKbCandP(_ ins: Any?, _ opstr: Any?, _ av: Any?, _ avM: Any?) -> Any
     if !(xaAirOptKbIntOpP(opstr) != nil) {
         return nil
     } else if c != nil {
-        return (xaAirLFixnumFits(c) != nil && !(xaAirOptKbConstFormP(ins, c) != nil))
+        return (xaAirLFixnumFits(c) != nil && !((xaAirOptKbConstFormP(ins, c)) != nil))
     } else {
         let x = xaAirOptKbLinkSrc(ins, avM)
         let src = xaAirOptKbSrc(av)
         return (x != nil &&
             stringp(src) &&
-            (!(src == x) || (opstr == "l.and" && xaAirOptKbSubP(xaAirOptKbM(avM[x]), nth(2, av)) != nil)))
+            (!(src == x) || (opstr == "l.and" && (xaAirOptKbSubP(xaAirOptKbM(avM[x]), nth(2, av))) != nil)))
     }
 }
 
@@ -1023,7 +1023,7 @@ func xaAirOptKbStepL(_ ins: Any?, _ opstr: Any?, _ valtbl: Any?, _ avM: Any?, _ 
                     foldM,
                     slenM,
                     specM,
-                    (cand != nil || xaAirOptKbCandP(ins, opstr, av, avM) != nil)
+                    (cand != nil || (xaAirOptKbCandP(ins, opstr, av, avM)) != nil)
                 ]
             }
         } else {
@@ -1232,7 +1232,7 @@ func xaAirOptKbParams(_ params: Any?, _ edges: Any?, _ avM: Any?) -> Any? {
         let av = ({
             if j != nil {
                 return j
-            } else if (String(xaAirVParamType(p)) == "val" && xaAirVHasFactP(fs, "fix") != nil) {
+            } else if (String(xaAirVParamType(p)) == "val" && (xaAirVHasFactP(fs, "fix")) != nil) {
                 let rg = xaAirOptKbParamRng(fs)
                 if (rg != nil && (rg.0 * 8) >= -9223372036854775808 && (rg.1 * 8) <= 9223372036854775807) {
                     let lo8 = rg.0 * 8
@@ -1342,7 +1342,7 @@ func xaAirOptKbWalk(_ rpo: Any?, _ blocks: Any?, _ blkidx: Any?, _ rn: Any?, _ v
         let edges = pendM[b]
         let special = (b == 0 ||
             (specM.index(forKey: b) != nil) ||
-            xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler") != nil)
+            (xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) != nil)
         if (!(special != nil) && edges == nil && !(backM.index(forKey: b) != nil)) {
             return xaAirOptKbWalk(
                 rpo.1,
@@ -1442,7 +1442,7 @@ func xaAirOptKbSweepInsts(_ insts: [Any], _ i: Int64, _ foldM: Any?, _ uses: Any
             insts,
             i - 1,
             foldM,
-            ((!(folded != nil) && xaAirOptDceDroppableP(ins, uses) != nil) ? xaAirOptDecUsesOps(xaAirInstArgs(ins), uses) : uses)
+            ((!(folded != nil) && (xaAirOptDceDroppableP(ins, uses)) != nil) ? xaAirOptDecUsesOps(xaAirInstArgs(ins), uses) : uses)
         )
     }
 }
@@ -1478,8 +1478,8 @@ func xaAirOptKbLinkCost(_ ins: Any?, _ avM: Any?) -> Int64 {
     if opstr == "l.val.bits" {
         return 0
     } else if opstr == "l.fix.word" {
-        if (xaAirOptTagsHasP(xaAirInstAttrs(ins), "tag0") != nil ||
-            xaAirOptKbSubP(xaAirOptKbM(xaAirOptKbOpnd(xaAirInstArgs(ins).0, avM)), -8) != nil) {
+        if ((xaAirOptTagsHasP(xaAirInstAttrs(ins), "tag0")) != nil ||
+            (xaAirOptKbSubP(xaAirOptKbM(xaAirOptKbOpnd(xaAirInstArgs(ins).0, avM)), -8)) != nil) {
             return 0
         } else {
             return 1
@@ -1528,7 +1528,7 @@ func xaAirOptKbPlan(_ av: Any?, _ avM: Any?, _ srcBits: Any?) -> Any? {
         }
     }())
     if s == 0 {
-        if (xaAirOptKbSubP(poss, m) != nil && (!(tagged != nil) || srcBits != nil)) {
+        if ((xaAirOptKbSubP(poss, m)) != nil && (!(tagged != nil) || srcBits != nil)) {
             return [0, "copy", 0, m]
         } else if mc == 0 {
             return nil
@@ -1536,10 +1536,10 @@ func xaAirOptKbPlan(_ av: Any?, _ avM: Any?, _ srcBits: Any?) -> Any? {
             return [mc, "and", 0, m]
         }
     } else if s > 0 {
-        if (!(tagged != nil) && xaAirOptKbSubP(xaAirOptKbSar(poss, s), m) != nil) {
+        if (!(tagged != nil) && (xaAirOptKbSubP(xaAirOptKbSar(poss, s), m)) != nil) {
             return [1, "sar", s, m]
         } else if (!(tagged != nil) &&
-            xaAirOptKbSubP(xaAirOptKbShr(poss, s), m) != nil &&
+            (xaAirOptKbSubP(xaAirOptKbShr(poss, s), m)) != nil &&
             xaAirOptKbShr(m, 64 - s) == 0) {
             return [1, "shr", s, m]
         } else if mc == 0 {
@@ -1547,7 +1547,7 @@ func xaAirOptKbPlan(_ av: Any?, _ avM: Any?, _ srcBits: Any?) -> Any? {
         } else {
             return [1 + mc, "sar-and", s, m]
         }
-    } else if (xaAirOptKbSubP(xaAirOptKbShl(poss, 0 - s), m) != nil && (!(tagged != nil) || s <= -3)) {
+    } else if ((xaAirOptKbSubP(xaAirOptKbShl(poss, 0 - s), m)) != nil && (!(tagged != nil) || s <= -3)) {
         return [1, "shl", 0 - s, m]
     } else if mc == 0 {
         return nil
@@ -1594,7 +1594,7 @@ func xaAirOptKbRwInt(_ ins: Any?, _ dn: Any?, _ av: Any?, _ ctx: Any?, _ tmp: An
     if !((nth(2, ctx)).index(forKey: dn) != nil) {
         return nil
     } else if c != nil {
-        if (!(xaAirLFixnumFits(c) != nil) || xaAirOptKbConstFormP(ins, c) != nil) {
+        if (!(xaAirLFixnumFits(c) != nil) || (xaAirOptKbConstFormP(ins, c)) != nil) {
             return nil
         } else {
             return ((xaAirMkInst(
@@ -1751,7 +1751,7 @@ func xaAirOptKbChainP(_ insts: [Any], _ i: Int64, _ args: Any?) -> Any? {
     let op = (d == nil ? "" : xaAirOptKbOpOf(d.1))
     let d2 = (op == "l.val.bits" ? xaAirOptKbNearIns(insts, d.0, xaAirInstArgs(d.1).0) : nil)
     let d3 = ((pairp(d2) && xaAirOptKbOpOf(d2.1) == "l.fix.word") ? xaAirOptKbNearIns(insts, d2.0, xaAirInstArgs(d2.1).0) : d)
-    return (pairp(d3) && xaAirOptKbLinkShapeP(xaAirOptKbOpOf(d3.1), xaAirInstArgs(d3.1)) != nil)
+    return (pairp(d3) && (xaAirOptKbLinkShapeP(xaAirOptKbOpOf(d3.1), xaAirInstArgs(d3.1))) != nil)
 }
 
 /// True for `(l.load (type i64) v (i 6))` reading the length word of an `h.const` string with a recorded length.
@@ -1897,7 +1897,7 @@ func xaAirOptKbCmpDecidedP(_ opstr: Any?, _ insts: [Any], _ i: Int64, _ valtbl: 
                     return nil
                 }
             }())
-            let av0 = ((v == nil || xaAirOptKbTagTestP(insts, i, v) != nil) ? nil : xaAirOptKbNearAv(insts, i, v, valtbl, 6))
+            let av0 = ((v == nil || (xaAirOptKbTagTestP(insts, i, v)) != nil) ? nil : xaAirOptKbNearAv(insts, i, v, valtbl, 6))
             let av = ((av0 != nil || v == nil) ? av0 : xaAirOptKbDefAv(v, valtbl, blocks))
             let k = (av == nil ? nil : xaAirOptKbOpnd((immB != nil ? b : a), [:]))
             return (av != nil && (immB != nil ? xaAirOptKbCmp(opstr, av, k) : xaAirOptKbCmp(opstr, k, av)) != nil)
@@ -1937,12 +1937,12 @@ func xaAirOptKbScanInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?,
         } else if ((flags & 1) == 0 &&
             ((c2 == 108 &&
                     opstr == "l.load" &&
-                    xaAirOptKbConstLenLoadP(xaAirInstArgs(ins), valtbl, blocks) != nil) ||
+                    (xaAirOptKbConstLenLoadP(xaAirInstArgs(ins), valtbl, blocks)) != nil) ||
                 ((c2 == 97 || c2 == 115) &&
-                    xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins)) != nil &&
-                    xaAirOptKbChainP(insts, i, xaAirInstArgs(ins)) != nil) ||
-                (xaAirOptKbCmpOpP(opstr, c2) != nil &&
-                    xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks) != nil))) {
+                    (xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) != nil &&
+                    (xaAirOptKbChainP(insts, i, xaAirInstArgs(ins))) != nil) ||
+                ((xaAirOptKbCmpOpP(opstr, c2)) != nil &&
+                    (xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)) != nil))) {
             return xaAirOptKbScanInsts(insts, i + 1, n, valtbl, blocks, flags | 1)
         } else {
             return xaAirOptKbScanInsts(insts, i + 1, n, valtbl, blocks, flags)
@@ -1977,7 +1977,7 @@ func xaAirOptKbApply(_ fn: Any?, _ blocks: Any?, _ blkidx: Any?, _ valtbl: Any?,
     let rw = xaAirOptKbRwBlks(rpo, blocks, liveM, [wr.0, foldM, uses, blocks, valtbl], 0, [:], nil)
     if Int64(rw.0.count) == 0 {
         return fn
-    } else if nth(2, rw) != nil {
+    } else if (nth(2, rw)) != nil {
         return xaAirOptLCfgDce(xaAirOptRebuildFnBi(fn, xaAirOptHMergeBlks(blocks, 0, Int64(blocks.count), rw.0, nil), blkidx))
     } else {
         return xaAirOptRebuildFnBi(fn, xaAirOptHMergeBlks(blocks, 0, Int64(blocks.count), rw.0, nil), blkidx)
@@ -2000,7 +2000,7 @@ func xaAirOptKbFn(_ fn: Any?) -> Any? {
         let rr = xaAirOptBlksRpoOpt(
             blocks,
             blkidx,
-            ((flags & 2) == 2 || xaAirOptHasHandlerP(blocks, 0, nb) != nil)
+            ((flags & 2) == 2 || (xaAirOptHasHandlerP(blocks, 0, nb)) != nil)
         )
         let rpo = rr.0
         let rn = rr.1
@@ -2084,7 +2084,7 @@ func xaAirOptKbStMemberP(_ v: Any?, _ av: Any?, _ x: Any?) -> Any? {
     let m = xaAirOptKbM(av)
     return ((lo == nil || v >= lo) &&
         (hi == nil || v <= hi) &&
-        xaAirOptKbSubP(v, m) != nil &&
+        (xaAirOptKbSubP(v, m)) != nil &&
         ({
             if src == "k" {
                 return v == m
@@ -2115,7 +2115,7 @@ func xaAirOptKbStXs(_ chain: Any?, _ xs: Any?, _ ranged: Any?, _ acc: Any?) -> A
         let use = (!(ranged != nil) || (x >= 0 && x <= 4095))
         let av0 = (ranged != nil ? ["x", 0, 4095, 0, 4095] : ["x", 0, -1, nil, nil])
         let r = (use != nil ? xaAirOptKbStRun(chain, x, av0) : nil)
-        let ok = (!(use != nil) || r.1 == nil || xaAirOptKbStMemberP(r.0, r.1, x) != nil)
+        let ok = (!(use != nil) || r.1 == nil || (xaAirOptKbStMemberP(r.0, r.1, x)) != nil)
         return xaAirOptKbStXs(
             chain,
             xs.1,
@@ -2299,7 +2299,7 @@ func xaAirOptKbStFoldedP(_ m: Any?, _ fname: Any?, _ dn: Any?) -> Any? {
 /// True when an instruction of the block named bname in function fname reads SSA value vname.
 func xaAirOptKbStBlkReadsP(_ m: Any?, _ fname: Any?, _ bname: Any?, _ vname: Any?) -> Any? {
     let fn = xaAirOptLicmStFindFn(m, fname)
-    return (fn != nil && xaAirOptKbStBlksReadP(xaAirFnBlocks(fn), 0, bname, vname) != nil)
+    return (fn != nil && (xaAirOptKbStBlksReadP(xaAirFnBlocks(fn), 0, bname, vname)) != nil)
 }
 
 /// xa-air-opt-kb-st-blk-reads-p over blocks[b..].
@@ -2317,7 +2317,7 @@ func xaAirOptKbStBlksReadP(_ blocks: [Any], _ b: Int64, _ bname: Any?, _ vname: 
 func xaAirOptKbStInstsReadP(_ insts: [Any], _ i: Int64, _ vname: Any?) -> Any? {
     if i >= Int64(insts.count) {
         return nil
-    } else if xaAirOptKbStHasVarP(xaAirInstArgs(insts[i]), vname) != nil {
+    } else if (xaAirOptKbStHasVarP(xaAirInstArgs(insts[i]), vname)) != nil {
         return true
     } else {
         return xaAirOptKbStInstsReadP(insts, i + 1, vname)
@@ -2348,19 +2348,19 @@ func xaAirOptKbStReviewChecks(_ m0: Any?, _ mk: Any?, _ m: Any?) -> Any? {
         xaAirOptKbStCheck(xaAirVerifyMod(mk).0 != nil, "kb-verify-after-kb"),
         xaAirOptKbStCheck(xaAirOptKbStOps(m, "kb_sel", "l.select") >= 1, "kb-select-join-kept"),
         xaAirOptKbStCheck(
-            !(xaAirOptKbStBlkReadsP(mk, "kb_join", "jn", "x") != nil),
+            !((xaAirOptKbStBlkReadsP(mk, "kb_join", "jn", "x")) != nil),
             "kb-param-join-kept"
         ),
         xaAirOptKbStCheck(
-            !(xaAirOptKbStFoldedP(mk, "kb_irr", "is0") != nil),
+            !((xaAirOptKbStFoldedP(mk, "kb_irr", "is0")) != nil),
             "kb-back-edge-target-live"
         ),
         xaAirOptKbStCheck(
-            !(xaAirOptKbStFoldedP(mk, "kb_hcase", "is0") != nil),
+            !((xaAirOptKbStFoldedP(mk, "kb_hcase", "is0")) != nil),
             "kb-hcase-target-prescan"
         ),
         xaAirOptKbStCheck(
-            (fw != nil && !(xaAirOptTagsHasP(xaAirInstAttrs(fw), "tag0") != nil)),
+            (fw != nil && !((xaAirOptTagsHasP(xaAirInstAttrs(fw), "tag0")) != nil)),
             "kb-no-invented-tag0"
         ),
         xaAirOptKbStCheck((long0 != nil && xaAirOptKbFn(long0) == long0), "kb-no-nonfixnum-mask"),
@@ -2601,9 +2601,9 @@ func xaAirOptLMatchBitReassoc(_ opstr: Any?, _ a0: Any?, _ a1: Any?, _ ca: Any?,
     } else if (opstr == "l.and" && dv.0 == "or-imm" && xaAirOptKbAnd(nth(2, dv), k2) == 0) {
         return ["bin", nth(1, dv), k2]
     } else if (opstr == "l.and" && dv.0 == "or" && k2 >= 0 && k2 <= 7) {
-        if xaAirOptLOpTag0P(nth(2, dv), tag0M) != nil {
+        if (xaAirOptLOpTag0P(nth(2, dv), tag0M)) != nil {
             return ["bin", nth(1, dv), k2]
-        } else if xaAirOptLOpTag0P(nth(1, dv), tag0M) != nil {
+        } else if (xaAirOptLOpTag0P(nth(1, dv), tag0M)) != nil {
             return ["bin", nth(2, dv), k2]
         } else {
             return nil
@@ -2686,17 +2686,17 @@ func xaAirOptLMatchCtzBit(_ opstr: Any?, _ a0: Any?, _ a1: Any?, _ defM: Any?, _
         let v0 = xaAirVOpArg1(a0)
         let v1 = xaAirVOpArg1(a1)
         if opstr == "l.or" {
-            if (String(xaAirVOpType(a0, valtbl)) == "i64" && xaAirOptLCtzSet0P(a1, v0, defM) != nil) {
+            if (String(xaAirVOpType(a0, valtbl)) == "i64" && (xaAirOptLCtzSet0P(a1, v0, defM)) != nil) {
                 return ("set-low0", a0)
-            } else if (String(xaAirVOpType(a1, valtbl)) == "i64" && xaAirOptLCtzSet0P(a0, v1, defM) != nil) {
+            } else if (String(xaAirVOpType(a1, valtbl)) == "i64" && (xaAirOptLCtzSet0P(a0, v1, defM)) != nil) {
                 return ("set-low0", a1)
             } else {
                 return nil
             }
         } else if opstr == "l.and" {
-            if (String(xaAirVOpType(a0, valtbl)) == "i64" && xaAirOptLCtzClr1P(a1, v0, defM) != nil) {
+            if (String(xaAirVOpType(a0, valtbl)) == "i64" && (xaAirOptLCtzClr1P(a1, v0, defM)) != nil) {
                 return ("clr-low1", a0)
-            } else if (String(xaAirVOpType(a1, valtbl)) == "i64" && xaAirOptLCtzClr1P(a0, v1, defM) != nil) {
+            } else if (String(xaAirVOpType(a1, valtbl)) == "i64" && (xaAirOptLCtzClr1P(a0, v1, defM)) != nil) {
                 return ("clr-low1", a1)
             } else {
                 return nil
@@ -2741,8 +2741,8 @@ private func xaAirOptCi64InstOkP(_ ins: Any?, _ valtbl: Any?) -> Any? {
         !(op == "l.add" && nth(1, args) == ["imm-i", 0]) &&
         (String(xaAirVDstType(dsts.0)) == "i64" ||
             (String(xaAirVDstType(dsts.0)) == "b1" &&
-                xaAirOptLDpI64OpP(args.0, valtbl) != nil &&
-                xaAirOptLDpI64OpP(nth(1, args), valtbl) != nil)))
+                (xaAirOptLDpI64OpP(args.0, valtbl)) != nil &&
+                (xaAirOptLDpI64OpP(nth(1, args), valtbl)) != nil)))
 }
 
 /// Counts non-imm32 `imm-i` occurrences across eligible instructions of a block into `(cnt-m . ord-rev)`.
@@ -2751,7 +2751,7 @@ private func xaAirOptCi64Count(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl:
         return (cntM, reverse(ordRev))
     } else {
         let ins = insts[i]
-        if !(xaAirOptCi64InstOkP(ins, valtbl) != nil) {
+        if !((xaAirOptCi64InstOkP(ins, valtbl)) != nil) {
             return xaAirOptCi64Count(insts, i + 1, n, valtbl, cntM, ordRev)
         } else {
             let args = xaAirInstArgs(ins)
@@ -2803,7 +2803,7 @@ private func xaAirOptCi64RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtb
         return acc
     } else {
         let ins = insts[i]
-        if !(xaAirOptCi64InstOkP(ins, valtbl) != nil) {
+        if !((xaAirOptCi64InstOkP(ins, valtbl)) != nil) {
             return xaAirOptCi64RwInsts(insts, i + 1, n, valtbl, km, emitted, (ins, acc))
         } else {
             let args = xaAirInstArgs(ins)
@@ -2925,14 +2925,14 @@ private func xaAirOptCi64Blks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ valtbl
                 return nil
             } else {
                 let cr = xaAirOptCi64Count(insts, 0, ni, valtbl, [:], nil)
-                if xaAirOptCi64RepP(cr.1, cr.0) != nil {
+                if (xaAirOptCi64RepP(cr.1, cr.0)) != nil {
                     return xaAirOptCi64Runs(insts, 0, ni, valtbl, id, nil, nil)
                 } else {
                     return nil
                 }
             }
         }())
-        if (r == nil || !(nth(2, r) != nil)) {
+        if (r == nil || !((nth(2, r)) != nil)) {
             return xaAirOptCi64Blks(
                 blocks,
                 b + 1,
@@ -3029,7 +3029,7 @@ private func xaAirOptUsEntryI64(_ params: Any?, _ m: Any?) -> Any? {
         let p = params.0
         return xaAirOptUsEntryI64(
             params.1,
-            (xaAirVTypeIsP(xaAirVParamType(p), "i64") != nil ? m.merging([xaAirVParamName(p): true]) { _, new in new } : m)
+            ((xaAirVTypeIsP(xaAirVParamType(p), "i64")) != nil ? m.merging([xaAirVParamName(p): true]) { _, new in new } : m)
         )
     }
 }
@@ -3088,12 +3088,12 @@ private func xaAirOptUsScan(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ e64: Any
         let attrs = xaAirBlkAttrs(blk)
         let tm = xaAirBlkTerm(blk)
         let top = (tm == nil ? "" : String(xaAirTermOp(tm)))
-        if (xaAirOptTagsHasP(attrs, "handler") != nil ||
+        if ((xaAirOptTagsHasP(attrs, "handler")) != nil ||
             top == "switch" ||
-            xaAirOptUsHasAbnP(xaAirBlkInsts(blk), 0, Int64(xaAirBlkInsts(blk).count)) != nil) {
+            (xaAirOptUsHasAbnP(xaAirBlkInsts(blk), 0, Int64(xaAirBlkInsts(blk).count))) != nil) {
             return nil
         } else {
-            let g = ((b == 0 || xaAirOptTagsHasP(attrs, "cold") != nil) ? nil : xaAirOptUsBlkGuard(blk, e64))
+            let g = ((b == 0 || (xaAirOptTagsHasP(attrs, "cold")) != nil) ? nil : xaAirOptUsBlkGuard(blk, e64))
             if g == nil {
                 return xaAirOptUsScan(blocks, b + 1, nb, e64, grp, ord)
             } else {
@@ -3188,7 +3188,7 @@ private func xaAirOptUsLca(_ bs: Any?, _ cur: Any?, _ idom: Any?, _ rpoPos: Any?
 private func xaAirOptUsDomSet(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ s: Int64, _ idom: Any?, _ regM: Any?) -> Any? {
     if b >= nb {
         return regM
-    } else if xaAirVDomP(s, b, idom) != nil {
+    } else if (xaAirVDomP(s, b, idom)) != nil {
         if xaAirOptUsParamsFactsP(xaAirBlkParams(blocks[b])) != nil {
             return nil
         } else {
@@ -3224,8 +3224,8 @@ private func xaAirOptUsPfxFreeP(_ ks: Any?, _ pfx: Any?) -> Any? {
 /// Picks prefix `"us<k>#"` unused as a prefix by any block name in `blkidx` or SSA var in `valtbl`.
 private func xaAirOptUsPickPfx(_ k: Int64, _ blkidx: Any?, _ valtbl: Any?) -> Any? {
     let pfx = "us" + String(k) + "#"
-    if (xaAirOptUsPfxFreeP(mapKeys(blkidx), pfx) != nil &&
-        xaAirOptUsPfxFreeP(mapKeys(valtbl), pfx) != nil) {
+    if ((xaAirOptUsPfxFreeP(mapKeys(blkidx), pfx)) != nil &&
+        (xaAirOptUsPfxFreeP(mapKeys(valtbl), pfx)) != nil) {
         return pfx
     } else {
         return xaAirOptUsPickPfx(k + 1, blkidx, valtbl)
@@ -3398,7 +3398,7 @@ private func xaAirOptUsAssemble(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ regM
                 }
             }())
             let attrs = xaAirBlkAttrs(blk)
-            let cattrs = (xaAirOptTagsHasP(attrs, "cold") != nil ? attrs : ("cold", attrs))
+            let cattrs = ((xaAirOptTagsHasP(attrs, "cold")) != nil ? attrs : ("cold", attrs))
             let cblk = xaAirMkBlk(
                 -1,
                 bren[xaAirBlkName(blk)],
@@ -3437,7 +3437,7 @@ private func xaAirOptUsAssemble(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ regM
 func xaAirOptLUnswitchFn(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
-    if (nb < 4 || nb > 128 || !(xaAirVHasAttrP(xaAirFnAttrs(fn), "no-tc") != nil)) {
+    if (nb < 4 || nb > 128 || !((xaAirVHasAttrP(xaAirFnAttrs(fn), "no-tc")) != nil)) {
         return fn
     } else {
         let e64 = xaAirOptUsEntryI64(xaAirBlkParams(blocks[0]), [:])
@@ -3527,7 +3527,7 @@ func xaAirOptKbF64OfBits(_ b: Any?) -> Any? {
                 return xaBeA64F64Ldexp(Double(m + xaAirOptKbF64P52()), e - 1075)
             }
         }())
-        if nth(0, fl) != nil {
+        if (nth(0, fl)) != nil {
             return v * Double(-1)
         } else {
             return v
@@ -3544,7 +3544,7 @@ func xaAirOptKbF64RecipPow2(_ b: Any?) -> Any? {
         return nil
     } else {
         let r = (2046 - e) * xaAirOptKbF64P52()
-        if nth(0, fl) != nil {
+        if (nth(0, fl)) != nil {
             return r - xaAirOptKbTwo63()
         } else {
             return r
@@ -3663,7 +3663,7 @@ func xaAirOptKbF64ConstOf(_ ins: Any?, _ opstr: Any?) -> Any? {
         xaAirVOpTag(nth(1, args)) == "imm-i" &&
         numberp(xaAirVOpArg1(nth(1, args))) &&
         !(f64p(xaAirVOpArg1(nth(1, args)))) &&
-        xaAirOptKbWordP(xaAirVOpArg1(nth(1, args))) != nil) {
+        (xaAirOptKbWordP(xaAirVOpArg1(nth(1, args)))) != nil) {
         return xaAirVOpArg1(nth(1, args))
     } else {
         return nil
@@ -3860,8 +3860,8 @@ func xaAirOptKbF64RwBlks(_ rpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ cm: Any
         let b = rpo.0
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
-        let lp = (xaAirOptKbF64CcP(insts, 0, Int64(insts.count), cm) != nil &&
-            xaAirOptLicmSinkCycP(xaAirOptBlkSuccsOpt(blk, blkidx, nil), b, -1, [:], blocks, blkidx) != nil)
+        let lp = ((xaAirOptKbF64CcP(insts, 0, Int64(insts.count), cm)) != nil &&
+            (xaAirOptLicmSinkCycP(xaAirOptBlkSuccsOpt(blk, blkidx, nil), b, -1, [:], blocks, blkidx)) != nil)
         let r = xaAirOptKbF64RwInsts(insts, 0, Int64(insts.count), cm, valtbl, tmp, nil, nil, lp)
         return xaAirOptKbF64RwBlks(
             rpo.1,
@@ -3893,7 +3893,7 @@ func xaAirOptKbF64RwBlks(_ rpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ cm: Any
 func xaAirOptKbF64Fn(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = (vecp(blocks) ? Int64(blocks.count) : 0)
-    let sc = ((nb == 0 || !(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt") != nil)) ? nil : xaAirOptKbF64Scan(blocks, 0, nb, [:], nil))
+    let sc = ((nb == 0 || !((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != nil)) ? nil : xaAirOptKbF64Scan(blocks, 0, nb, [:], nil))
     if (sc == nil || sc.1 == nil || Int64(sc.0.count) == 0) {
         return fn
     } else {
@@ -3980,7 +3980,7 @@ func xaAirOptKbF64StIdentP(_ xs: Any?, _ c: Any?, _ rc: Any?) -> Any? {
         let rv = xaAirOptKbF64OfBits(rc)
         return (xaBeA64F64ToBits(x / cv) == xaBeA64F64ToBits(x * rv) &&
             xaBeA64F64ToBits(x * Double(2)) == xaBeA64F64ToBits(x + x) &&
-            xaAirOptKbF64StIdentP(xs.1, c, rc) != nil)
+            (xaAirOptKbF64StIdentP(xs.1, c, rc)) != nil)
     }
 }
 
@@ -3993,8 +3993,8 @@ func xaAirOptKbF64StRecipP(_ ks: Any?, _ neg: Any?) -> Any? {
         let rc = xaAirOptKbF64RecipPow2(c)
         return (rc != nil &&
             rc == xaAirOptKbF64StPow2(0 - ks.0, neg) &&
-            xaAirOptKbF64StIdentP(xaAirOptKbF64StPats(), c, rc) != nil &&
-            xaAirOptKbF64StRecipP(ks.1, neg) != nil)
+            (xaAirOptKbF64StIdentP(xaAirOptKbF64StPats(), c, rc)) != nil &&
+            (xaAirOptKbF64StRecipP(ks.1, neg)) != nil)
     }
 }
 
@@ -4029,7 +4029,7 @@ func xaAirOptKbF64StBits(_ m: Any?, _ fname: Any?, _ dn: Any?) -> Any? {
 func xaAirOptKbF64StMulByP(_ m: Any?, _ fname: Any?, _ bits: Any?) -> Any? {
     let fn = xaAirOptLicmStFindFn(m, fname)
     return (fn != nil &&
-        xaAirOptKbF64StMulInstsP(xaAirBlkInsts(xaAirFnBlocks(fn)[0]), 0, m, fname, bits) != nil)
+        (xaAirOptKbF64StMulInstsP(xaAirBlkInsts(xaAirFnBlocks(fn)[0]), 0, m, fname, bits)) != nil)
 }
 
 /// xa-air-opt-kb-f64-st-mul-by-p over insts[i..].
@@ -4074,10 +4074,10 @@ func xaAirOptKbF64Selftest() -> Any? {
                 xaAirOptKbStCheck(xaAirOptKbF64StRt(xaAirOptKbF64StPats()) == nil, "kbf-roundtrip"),
                 xaAirOptKbStCheck(xaAirOptKbF64StNanP(xaAirOptKbF64StNans()), "kbf-nan-no-decode"),
                 xaAirOptKbStCheck(
-                    (xaAirOptKbF64StRecipP(ks, nil) != nil &&
-                        xaAirOptKbF64StRecipP(ks, true) != nil &&
-                        xaAirOptKbF64StRecipP([-1, -3, -100, -1022], nil) != nil &&
-                        xaAirOptKbF64StRecipP([-1, -3, -100, -1022], true) != nil),
+                    ((xaAirOptKbF64StRecipP(ks, nil)) != nil &&
+                        (xaAirOptKbF64StRecipP(ks, true)) != nil &&
+                        (xaAirOptKbF64StRecipP([-1, -3, -100, -1022], nil)) != nil &&
+                        (xaAirOptKbF64StRecipP([-1, -3, -100, -1022], true)) != nil),
                     "kbf-recip-identities"
                 ),
                 xaAirOptKbStCheck(
@@ -4093,8 +4093,8 @@ func xaAirOptKbF64Selftest() -> Any? {
                 xaAirOptKbStCheck(
                     (xaAirOptKbF64StOps(m, "kbf_div", "l.fdiv") == 5 &&
                         xaAirOptKbF64StOps(m, "kbf_div", "l.fmul") == 2 &&
-                        xaAirOptKbF64StMulByP(m, "kbf_div", 4602678819172646912) != nil &&
-                        xaAirOptKbF64StMulByP(m, "kbf_div", -4607182418800017408) != nil),
+                        (xaAirOptKbF64StMulByP(m, "kbf_div", 4602678819172646912)) != nil &&
+                        (xaAirOptKbF64StMulByP(m, "kbf_div", -4607182418800017408)) != nil),
                     "kbf-div-pow2"
                 ),
                 xaAirOptKbStCheck(
@@ -4120,8 +4120,8 @@ func xaAirOptKbF64Selftest() -> Any? {
                     "kbf-fold-edges"
                 ),
                 xaAirOptKbStCheck(
-                    (xaAirOptKbStFoldedP(m, "kbf_cmp", "k1") != nil &&
-                        xaAirOptKbStFoldedP(m, "kbf_cmp", "k2") != nil),
+                    ((xaAirOptKbStFoldedP(m, "kbf_cmp", "k1")) != nil &&
+                        (xaAirOptKbStFoldedP(m, "kbf_cmp", "k2")) != nil),
                     "kbf-fcmp-fold"
                 )
             ],
@@ -4256,7 +4256,7 @@ func xaAirOptKbSpCfgAdd(_ fbs: Any?, _ pm: Any?, _ hm: Any?) -> Any? {
         return xaAirOptKbSpCfgAdd(
             fbs.1,
             xaAirOptKbSpAddPreds(xaAirOptKbSpSuccs(fb), fb.0, pm),
-            (xaAirOptKbSpMemP("handler", nth(4, fb)) != nil ? hm.merging([fb.0: true]) { _, new in new } : hm)
+            ((xaAirOptKbSpMemP("handler", nth(4, fb))) != nil ? hm.merging([fb.0: true]) { _, new in new } : hm)
         )
     }
 }
@@ -4344,7 +4344,7 @@ func xaAirOptKbSpDomP(_ c: Any?, _ f: Any?, _ st: Any?) -> Any? {
     let b = xaAirLStBname(st)
     if c == "all" {
         return (true, st)
-    } else if (!stringp(b) || !stringp(f) || xaAirOptKbSpMemP("handler", xaAirLStBattrs(st)) != nil) {
+    } else if (!stringp(b) || !stringp(f) || (xaAirOptKbSpMemP("handler", xaAirLStBattrs(st))) != nil) {
         return (nil, st)
     } else if (c == nil && b == f) {
         return (true, st)
@@ -4409,7 +4409,7 @@ func xaAirOptKbSpCall(_ ctag: Any?, _ cdata: Any?, _ vnames: Any?, _ env: Any?, 
     } else {
         let nf = (obj == nil ? nil : nth(1, sacc))
         let tag = (obj == nil ? nil : nth(2, sacc))
-        let pr = ((obj == nil || xaAirLSaccProvenP(obj, nf, tag, st) != nil) ? (nil, st) : xaAirOptKbSpFind(obj, "st", nf, tag, st))
+        let pr = ((obj == nil || (xaAirLSaccProvenP(obj, nf, tag, st)) != nil) ? (nil, st) : xaAirOptKbSpFind(obj, "st", nf, tag, st))
         let tmp = pr.0 != nil
         let k = (obj == nil ? nil : xaAirLSaccKey(obj))
         let prev = (tmp != nil ? xaSbGetVal(k, xaAirOptKbSpKm(st)) : nil)
@@ -4430,7 +4430,7 @@ func xaAirOptKbSpCall(_ ctag: Any?, _ cdata: Any?, _ vnames: Any?, _ env: Any?, 
 func xaAirOptKbSpCallDone(_ vres: Any?, _ fr: Any?, _ rem: Any?, _ st: Any?) -> Any? {
     let obj = nth(1, fr)
     let og = nth(5, fr)
-    let st1 = (nth(4, fr) != nil ? xaAirOptKbSpPut(xaAirLSaccKey(obj), nth(6, fr), st) : st)
+    let st1 = ((nth(4, fr)) != nil ? xaAirOptKbSpPut(xaAirLSaccKey(obj), nth(6, fr), st) : st)
     let b = xaAirLStBname(st1)
     let ok = (vres.0 == "ok" && stringp(b))
     let st2 = ((ok != nil && stringp(obj)) ? xaAirOptKbSpAdd(obj, "st", nth(2, fr), nth(3, fr), nil, b, st1) : st1)
@@ -4475,7 +4475,7 @@ func xaAirOptKbSpShape(_ e: Any?, _ p: Any?) -> Any? {
             xaListLen(c) == 3 &&
             c.0 == "__xa_b_eq" &&
             nth(1, c) == ["__xa_b_vec-ref", p, 0] &&
-            xaAirProperListP(nth(2, c)) != nil &&
+            (xaAirProperListP(nth(2, c))) != nil &&
             xaListLen(nth(2, c)) == 2 &&
             (nth(2, c)).0 == "quote" &&
             symbolp(nth(1, nth(2, c))) &&
@@ -4495,7 +4495,7 @@ func xaAirOptKbSpGuard(_ tst: Any?, _ env: Any?, _ thnB: Any?, _ st: Any?) -> An
     let orp = (xaAirProperListP(tst) != nil &&
         xaListLen(tst) == 3 &&
         tst.0 == "or" &&
-        xaAirProperListP(nth(1, tst)) != nil &&
+        (xaAirProperListP(nth(1, tst))) != nil &&
         xaListLen(nth(1, tst)) == 2 &&
         (nth(1, tst)).0 == "__xa_b_null")
     let p = ({

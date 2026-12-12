@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 270 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 271 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -96,10 +96,8 @@ pub fn xa_air_pwf_imm_p(op: Val, k: Val) -> Val {
     (al_eq(xa_air_v_op_tag(op), sym("imm-i")) && (xa_air_v_op_arg1(op) == k))
 }
 
-/// Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
-/// plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
-/// thread context or an arena, or returns abnormally except by a noreturn trap.
-pub fn xa_air_pwf_safe_op_p(op: Val) -> Val {
+/// Strictly read-only pure/load op allowlist for `ro-fns` (zero stores, atomics, calls, allocs, or TC writes).
+pub fn xa_air_pwf_ro_op_p(op: Val) -> Val {
     (
         (op == "h.const") ||
         (
@@ -181,70 +179,64 @@ pub fn xa_air_pwf_safe_op_p(op: Val) -> Val {
                                                                                                                                                                 (
                                                                                                                                                                     (op == "l.tc.load") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (op == "l.store") ||
+                                                                                                                                                                        (op == "l.fix.word") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (op == "l.storex") ||
+                                                                                                                                                                            (op == "l.val.bits") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (op == "l.fix.word") ||
+                                                                                                                                                                                (op == "l.tag") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (op == "l.val.bits") ||
+                                                                                                                                                                                    (op == "l.untag") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (op == "l.tag") ||
+                                                                                                                                                                                        (op == "l.i64.to.ptr") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (op == "l.untag") ||
+                                                                                                                                                                                            (op == "l.ptr.to.i64") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (op == "l.i64.to.ptr") ||
+                                                                                                                                                                                                (op == "l.ptr.add") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (op == "l.ptr.to.i64") ||
+                                                                                                                                                                                                    (op == "l.trunc") ||
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        (op == "l.ptr.add") ||
+                                                                                                                                                                                                        (op == "l.zext") ||
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            (op == "l.trunc") ||
+                                                                                                                                                                                                            (op == "l.sext") ||
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                (op == "l.zext") ||
+                                                                                                                                                                                                                (op == "l.fadd") ||
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    (op == "l.sext") ||
+                                                                                                                                                                                                                    (op == "l.fsub") ||
                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                        (op == "l.fadd") ||
+                                                                                                                                                                                                                        (op == "l.fmul") ||
                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                            (op == "l.fsub") ||
+                                                                                                                                                                                                                            (op == "l.fdiv") ||
                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                (op == "l.fmul") ||
+                                                                                                                                                                                                                                (op == "l.fsqrt") ||
                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                    (op == "l.fdiv") ||
+                                                                                                                                                                                                                                    (op == "l.fma") ||
                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                        (op == "l.fsqrt") ||
+                                                                                                                                                                                                                                        (op == "l.fmsub") ||
                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                            (op == "l.fma") ||
+                                                                                                                                                                                                                                            (op == "l.fmin") ||
                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                (op == "l.fmsub") ||
+                                                                                                                                                                                                                                                (op == "l.fmax") ||
                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                    (op == "l.fmin") ||
+                                                                                                                                                                                                                                                    (op == "l.fcmp") ||
                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                        (op == "l.fmax") ||
+                                                                                                                                                                                                                                                        (op == "l.cvt.i64.f64") ||
                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                            (op == "l.fcmp") ||
+                                                                                                                                                                                                                                                            (op == "l.cvt.f64.i64") ||
                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                (op == "l.cvt.i64.f64") ||
+                                                                                                                                                                                                                                                                (op == "l.cvt.f32.f64") ||
                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                    (op == "l.cvt.f64.i64") ||
+                                                                                                                                                                                                                                                                    (op == "l.cvt.f64.f32") ||
                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                        (op == "l.cvt.f32.f64") ||
+                                                                                                                                                                                                                                                                        (op == "l.bitcast") ||
                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                            (op == "l.cvt.f64.f32") ||
+                                                                                                                                                                                                                                                                            (op == "l.bits.f64") ||
                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                (op == "l.bitcast") ||
+                                                                                                                                                                                                                                                                                (op == "l.f64.bits") ||
                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                    (op == "l.bits.f64") ||
+                                                                                                                                                                                                                                                                                    (op == "l.clz") ||
                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                        (op == "l.f64.bits") ||
-                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                            (op == "l.clz") ||
-                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                (op == "l.ctz") ||
-                                                                                                                                                                                                                                                                                                ((op == "l.popcnt") || ((op == "l.bswap") || ((op == "l.rotr32") || (op == "l.nop"))))
-                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                        (op == "l.ctz") ||
+                                                                                                                                                                                                                                                                                        ((op == "l.popcnt") || ((op == "l.bswap") || ((op == "l.rotr32") || (op == "l.nop"))))
                                                                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                                                                 )
                                                                                                                                                                                                                                                                             )
@@ -314,6 +306,13 @@ pub fn xa_air_pwf_safe_op_p(op: Val) -> Val {
             )
         )
     )
+}
+
+/// Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
+/// plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
+/// thread context or an arena, or returns abnormally except by a noreturn trap.
+pub fn xa_air_pwf_safe_op_p(op: Val) -> Val {
+    al_or(xa_air_pwf_ro_op_p(op), || ((op == "l.store") || (op == "l.storex")))
 }
 
 /// True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
@@ -935,7 +934,7 @@ pub fn xa_air_pwf_ro_insts_p(insts: Val, i: Val, n: Val) -> Val {
         true
     } else {
         let op = xa_air_pwf_op(xa_air_v_inst_at(insts, i));
-        if (al_truthy(&(xa_air_pwf_safe_op_p(op))) && (!(op == "l.store")) && (!(op == "l.storex"))) {
+        if al_truthy(&(xa_air_pwf_ro_op_p(op))) {
             xa_air_pwf_ro_insts_p(insts, al_wrap((i + 1)), n)
         } else {
             None
@@ -1102,7 +1101,7 @@ pub fn xa_air_pwf_ekey(p: Val, arm: Val) -> Val {
 pub fn xa_air_pwf_fresh(pfx: Val, fl: Val) -> Val {
     let nm = concat(pfx, (nth(0, fl)).to_string());
     let fl1 = cons(al_wrap((nth(0, fl) + 1)), tail(fl));
-    if ((!(nth(2, fl)).get(nm).is_none()) || (!(nth(3, fl)).get(nm).is_none())) {
+    if ((!(((nth(2, fl)).get(nm)).is_none())) || (!(((nth(3, fl)).get(nm)).is_none()))) {
         xa_air_pwf_fresh(pfx, fl1)
     } else {
         cons(nm, fl1)
@@ -4901,7 +4900,7 @@ fn xa_air_opt_kd_st_tag_local(fns: Val, names: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let fn_ = head(fns);
-        let nfn = if (!(member(xa_air_fn_name(fn_).to_string(), names)).is_none()) {
+        let nfn = if (!((member(xa_air_fn_name(fn_).to_string(), names)).is_none())) {
             xa_air_mk_fn(
                 xa_air_fn_name(fn_),
                 xa_air_fn_params(fn_),
@@ -4935,7 +4934,7 @@ fn xa_air_opt_kd_st_div_ok(m: Val, nm: Val, u: Val, s: Val) -> Val {
     (
         (!m.is_none()) &&
         (
-            (!(xa_air_opt_licm_st_find_fn(m, nm)).is_none()) &&
+            (!((xa_air_opt_licm_st_find_fn(m, nm)).is_none())) &&
             ((xa_air_opt_loop_st_n(m, nm, "l.udiv") == u) && (xa_air_opt_loop_st_n(m, nm, "l.sdiv") == s))
         )
     )

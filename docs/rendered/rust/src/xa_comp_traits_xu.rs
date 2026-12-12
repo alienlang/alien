@@ -168,7 +168,7 @@ pub fn xa_trxu_own_traits(forms: Val, acc: Val) -> Val {
         pairp(tail(head(forms))) &&
         pairp(nth(1, head(forms))) &&
         symbolp(head(nth(1, head(forms)))) &&
-        (!(head(nth(1, head(forms)))).is_none())) {
+        (!((head(nth(1, head(forms)))).is_none()))) {
         xa_trxu_own_traits(tail(forms), cons(string_downcase((head(nth(1, head(forms)))).to_string()), acc))
     } else {
         xa_trxu_own_traits(tail(forms), acc)
@@ -870,7 +870,7 @@ pub fn xa_trxu_bdef_p(f: Val, pfx: Val) -> Val {
                             if pairp(nth(1, f)) {
                                 if al_truthy(&(xa_proper_list_p(nth(1, f)))) {
                                     if symbolp(head(nth(1, f))) {
-                                        if (!(head(nth(1, f))).is_none()) {
+                                        if (!((head(nth(1, f))).is_none())) {
                                             if al_truthy(&({
                                                     let nm = string_downcase((head(nth(1, f))).to_string());
                                                     if (nm.len() > pfx.len()) {

@@ -87,7 +87,7 @@ private fun xarSkSanitizeBlkLoop(s: String, i: Long, n: Long, seg: Long, acc: An
                 }) -> {
                 return xarSkSanitizeBlkLoop(s, i + 1L, n, i + 1L, Pair(" ", xarCgeFlush(s, seg, i + 1L, acc)))
             }
-            xarCoreMLsPsP(s, i, n, cc) != null -> {
+            (xarCoreMLsPsP(s, i, n, cc)) != null -> {
                 return xarSkSanitizeBlkLoop(s, i + 3L, n, i + 3L, Pair(" ", xarCgeFlush(s, seg, i, acc)))
             }
             cc >= 128L -> {
@@ -121,10 +121,10 @@ private fun xarSkSkipBlkCmt(s: String, i: Long, n: Long, cdepth: Long): Long {
         (cdepth <= 0L || i >= n) -> {
             return i
         }
-        ((i + 2L) <= n && stringEqAt(s, i, "/*") != null) -> {
+        ((i + 2L) <= n && (stringEqAt(s, i, "/*")) != null) -> {
             return xarSkSkipBlkCmt(s, i + 2L, n, cdepth + 1L)
         }
-        ((i + 2L) <= n && stringEqAt(s, i, "*/") != null) -> {
+        ((i + 2L) <= n && (stringEqAt(s, i, "*/")) != null) -> {
             return xarSkSkipBlkCmt(s, i + 2L, n, cdepth - 1L)
         }
         else -> {
@@ -140,13 +140,13 @@ private fun xarSkTopCmt(s: String, i: Long, n: Long, depth: Long): Long {
         i >= n -> {
             return -1L
         }
-        (depth == 0L && (i + 4L) <= n && stringEqAt(s, i, " /* ") != null) -> {
+        (depth == 0L && (i + 4L) <= n && (stringEqAt(s, i, " /* ")) != null) -> {
             return i
         }
-        ((i + 2L) <= n && stringEqAt(s, i, "/*") != null) -> {
+        ((i + 2L) <= n && (stringEqAt(s, i, "/*")) != null) -> {
             return xarSkTopCmt(s, xarSkSkipBlkCmt(s, i + 2L, n, 1L), n, depth)
         }
-        ((i + 2L) <= n && stringEqAt(s, i, "->") != null) -> {
+        ((i + 2L) <= n && (stringEqAt(s, i, "->")) != null) -> {
             return xarSkTopCmt(s, i + 2L, n, depth)
         }
         run {
@@ -173,10 +173,10 @@ private fun xarSkTopArrowP(s: String, i: Long, n: Long, depth: Long): Boolean {
         i >= n -> {
             return null
         }
-        ((i + 2L) <= n && stringEqAt(s, i, "/*") != null) -> {
+        ((i + 2L) <= n && (stringEqAt(s, i, "/*")) != null) -> {
             return xarSkTopArrowP(s, xarSkSkipBlkCmt(s, i + 2L, n, 1L), n, depth)
         }
-        ((i + 2L) <= n && stringEqAt(s, i, "->") != null) -> {
+        ((i + 2L) <= n && (stringEqAt(s, i, "->")) != null) -> {
             if (depth == 0L) {
                 return true
             } else {
@@ -295,7 +295,7 @@ fun xarSwKwMap(): Map<Any?, Any?> {
 
 // Ensure a Swift identifier is non-empty, not underscore-only, does not start with a digit, and backtick-escapes keywords.
 private fun xarSwFixHead(s: String, kw: Any?): String {
-    val s1 = if (s.length == 0L || xarGoAllUnderP(s, 0L, s.length) != null) "v_" else s
+    val s1 = if (s.length == 0L || (xarGoAllUnderP(s, 0L, s.length)) != null) "v_" else s
     val c0 = s1[0]
     val s2 = if (c0 >= 48L && c0 <= 57L) "_" + s1 else s1
     if (kw.containsKey(s2)) {
@@ -326,7 +326,7 @@ private fun xarSwSanitizeIdentBase(raw: String, kw: Any?): String {
     } else {
         val n = raw.length
         val sl = if (raw == "/" || raw == "fx/" || raw == "f64/" || bytesFindByte(raw, 0L, 47L) < 0L) -1L else xarLastSlashLoop(raw, 0L, n, -1L)
-        if (sl > 0L && (sl + 1L) < n && xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null) {
+        if (sl > 0L && (sl + 1L) < n && (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null) {
             val pfx = sub(raw, 0L, sl)
             val mem = sub(raw, sl + 1L, n)
             return xarSwModNs(stringDowncase(pfx), kw) + "." + xarSwSanitizeIdent(mem, kw)
@@ -573,8 +573,8 @@ fun xarSwLookupPascal(raw: String, env: Any?, stbl: Any?, kw: Any?): String {
         val sl = if (raw == "/" || raw == "fx/" || raw == "f64/") -1L else xarLastSlashLoop(raw, 0L, n, -1L)
         if (sl > 0L &&
             (sl + 1L) < n &&
-            xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null &&
-            !(xarTopTypeP(raw, stbl) != null)) {
+            (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null &&
+            !((xarTopTypeP(raw, stbl)) != null)) {
             val pfx = sub(raw, 0L, sl)
             val mem_2 = sub(raw, sl + 1L, n)
             val hit = if (stbl == null) null else stbl["__pascal_" + stringDowncase(raw)]
@@ -663,25 +663,25 @@ private fun xarSwRenderAtomType(ty: Any?, kw: Any?, env: Any?, stbl: Any?, effTp
                 return xarSwPascalIdent(nm, kw)
             }
         }
-        xarStrEq2(nm, "i64", "fixnum") != null -> {
+        (xarStrEq2(nm, "i64", "fixnum")) != null -> {
             return "Int64"
         }
         nm == "int" -> {
             return "Int"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "Double"
         }
         nm == "f32" -> {
             return "Float"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "Bool"
         }
         (nm == "str" || nm == "string" || nm == "slice") -> {
             return "String"
         }
-        xarStrEq2(nm, "sym", "symbol") != null -> {
+        (xarStrEq2(nm, "sym", "symbol")) != null -> {
             return "String"
         }
         nm == "f64-vec" -> {
@@ -787,7 +787,7 @@ private fun xarSwRenderCompoundType(ty: Any?, kw: Any?, env: Any?, stbl: Any?, t
                 }
             }
         }
-        xarStrEq2(hn, "fn", "function") != null -> {
+        (xarStrEq2(hn, "fn", "function")) != null -> {
             val ps = if (pairp(args) && xarProperListP(args.first) != null) xarSwRenderTypeList(args.first, kw, env, stbl, tpset, null) else null
             val rt = if (pairp(args) && pairp(args.second)) xarSwRenderTypeTp(cadr(args), kw, env, stbl, tpset) else "Any"
             return "(" + stringJoin(ps, ", ") + ") -> " + rt
@@ -823,7 +823,7 @@ private fun xarSwRenderCompoundType(ty: Any?, kw: Any?, env: Any?, stbl: Any?, t
                 return "Any?"
             }
         }
-        xarStrEq2(hn, "pid", "future") != null -> {
+        (xarStrEq2(hn, "pid", "future")) != null -> {
             if (pairp(args)) {
                 val inner = xarSkSanitizeBlkCmt(xarStripBlkCmts(xarSwRenderTypeTp(args.first, kw, env, stbl, tpset)))
                 return "Any /* " + hn + "<" + inner + "> */"
@@ -854,13 +854,13 @@ fun xarSwRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?): 
         xarT18bDynTypeP(ty) != null -> {
             return xarT18bRenderDynType(ty, "swift", kw, env, stbl, effTp)
         }
-        xarT15ProjectionTrait(ty, stbl) != null -> {
+        (xarT15ProjectionTrait(ty, stbl)) != null -> {
             return xarT15SwRenderProjection(ty, kw, env, stbl, effTp)
         }
         xarT12SymLitP(ty) != null -> {
             return "String" + xarSkSymCmt(listOf(xarT12SymLitName(ty)))
         }
-        xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != null -> {
+        (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != null -> {
             return xarSwRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset) + " /* " + xarSkSanitizeBlkCmt(xarT12RefineNote(ty)) + " */"
         }
         symbolp(ty) -> {
@@ -976,9 +976,10 @@ fun xarSwWrapRecv(s: String): String {
         return "nil"
     } else {
         val c0 = s[0]
-        val c1 = s[(n - 1L).toInt()]
         if (c0 == 45L ||
-            (xarStrContainsP(s, " ") != null && !(c0 == 40L && c1 == 41L) && !(c0 == 91L && c1 == 93L))) {
+            ((xarStrContainsP(s, " ")) != null &&
+                !((xarBalancedWrapP(s, 40L, 41L)) != null) &&
+                !((xarBalancedWrapP(s, 91L, 93L)) != null))) {
             return "(" + s + ")"
         } else {
             return s
@@ -1013,7 +1014,7 @@ private fun xarSwRenderCondList(xs: Any?, env: Any?, stbl: Any?, acc: Any?): Any
 // Check whether an expression statically produces a Swift `Bool` (so conditions avoid bogus `!= nil`).
 fun xarSwBoolExprP(expr: Any?, env: Any?, stbl: Any?): Boolean {
     when {
-        xarStaticBoolP(expr, env) != null -> {
+        (xarStaticBoolP(expr, env)) != null -> {
             return true
         }
         symbolp(expr) -> {
@@ -1029,9 +1030,9 @@ fun xarSwBoolExprP(expr: Any?, env: Any?, stbl: Any?): Boolean {
             when {
                 (hn == "__xar_t15_call" && pairp(args)) -> {
                     val rt = nth(5L, args.first)
-                    return (symbolp(rt) && xarStrEq2(stringDowncase(rt.toString()), "bool", "boolean") != null)
+                    return (symbolp(rt) && (xarStrEq2(stringDowncase(rt.toString()), "bool", "boolean")) != null)
                 }
-                (xarStrEq2(hn, "has", "map-has") != null && xarProperListLen(args) == 2L) -> {
+                ((xarStrEq2(hn, "has", "map-has")) != null && xarProperListLen(args) == 2L) -> {
                     return true
                 }
                 (hn == "progn" || hn == "with-arena") -> {
@@ -1040,7 +1041,7 @@ fun xarSwBoolExprP(expr: Any?, env: Any?, stbl: Any?): Boolean {
                 ((hn == "let" || hn == "let*" || hn == "par-let") && pairp(args) && pairp(args.second)) -> {
                     return xarSwBoolExprP(xarListLast(args.second), env, stbl)
                 }
-                (xarStrEq2(hn, "mv-let", "bind") != null &&
+                ((xarStrEq2(hn, "mv-let", "bind")) != null &&
                     pairp(args) &&
                     pairp(args.second) &&
                     pairp(cddr(args))) -> {
@@ -1088,7 +1089,7 @@ fun xarSwRenderCond(expr: Any?, env: Any?, stbl: Any?): String {
                 return "!" + xarSwWrapRecv(xarSwRenderCond(inner, env, stbl))
             }
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n >= 2L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n >= 2L) -> {
             return xarFmtBinChain(
                 xarSwRenderCondList(args, env, stbl, null),
                 if (hn == "and") "&&" else "||",
@@ -1101,7 +1102,7 @@ fun xarSwRenderCond(expr: Any?, env: Any?, stbl: Any?): String {
             if (xarSwBoolExprP(expr, env, stbl)) {
                 return s
             } else {
-                return s + " != nil"
+                return xarSwWrapRecv(s) + " != nil"
             }
         }
     }
@@ -1180,10 +1181,10 @@ private fun xarSwRenderInfixArg(arg: Any?, env: Any?, stbl: Any?): String {
     val s = xarSwRenderExpr(arg, env, stbl)
     if (pairp(arg) &&
         symbolp(arg.first) &&
-        run {
+        (run {
             val h = arg.first.toString()
-            (xarSwInfixOp(h) != null || xarStrEq2(h, "and", "or") != null || h == "if" || h == "null")
-        } != null) {
+            (xarSwInfixOp(h) != null || (xarStrEq2(h, "and", "or")) != null || h == "if" || h == "null")
+        }) != null) {
         return "(" + s + ")"
     } else {
         return s
@@ -1505,7 +1506,7 @@ private fun xarSwFmtClosureParams(pnames: Any?, ptypes: Any?, acc: Any?): String
 // Render Swift collection, string, and conversion builtin expressions, returning nil if unhandled.
 private fun xarSwRenderStdBuiltin(hn: String, args: Any?, n: Long, env: Any?, stbl: Any?): Any? {
     when {
-        xarStrEq2(hn, "and", "or") != null -> {
+        (xarStrEq2(hn, "and", "or")) != null -> {
             when {
                 n == 0L -> {
                     if (hn == "and") {
@@ -1534,16 +1535,15 @@ private fun xarSwRenderStdBuiltin(hn: String, args: Any?, n: Long, env: Any?, st
             return xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + " == nil"
         }
         (hn == "string-append" || hn == "cat" || hn == "str-cat") -> {
-            val vals = xarSwRenderExprList(args, env, stbl, null)
             when {
-                vals == null -> {
+                args == null -> {
                     return "\"\""
                 }
-                vals.second == null -> {
-                    return vals.first
+                args.second == null -> {
+                    return xarSwRenderExpr(args.first, env, stbl)
                 }
                 else -> {
-                    return stringJoin(vals, " + ")
+                    return stringJoin(xarSwRenderInfixArgs(args, env, stbl, null), " + ")
                 }
             }
         }
@@ -1591,22 +1591,22 @@ private fun xarSwRenderStdBuiltin(hn: String, args: Any?, n: Long, env: Any?, st
             return xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + "]"
         }
         ((hn == "map-get" || hn == "get") && n == 2L) -> {
-            return (xarT15SwRecordGet(args.first, cadr(args), env, stbl) != null ||
-                xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + "]" != null)
+            return ((xarT15SwRecordGet(args.first, cadr(args), env, stbl)) != null ||
+                (xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + "]") != null)
         }
         ((hn == "map-get-or" || hn == "get-or") && n == 3L) -> {
-            return (xarT15SwRecordGetOr(args.first, cadr(args), cddr(args).first, env, stbl) != null ||
-                xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + ", default: " + xarSwRenderExpr(cddr(args).first, env, stbl) + "]" != null)
+            return ((xarT15SwRecordGetOr(args.first, cadr(args), cddr(args).first, env, stbl)) != null ||
+                (xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + ", default: " + xarSwRenderExpr(cddr(args).first, env, stbl) + "]") != null)
         }
-        (xarStrEq2(hn, "has", "map-has") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "has", "map-has")) != null && n == 2L) -> {
             return "(" + xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + ".index(forKey: " + xarSwRenderExpr(cadr(args), env, stbl) + ") != nil)"
         }
-        (xarStrEq2(hn, "put", "map-put") != null && n == 3L) -> {
+        ((xarStrEq2(hn, "put", "map-put")) != null && n == 3L) -> {
             val v0 = xarSwRenderExpr(cddr(args).first, env, stbl)
             val v = if (v0 == "nil") "Optional<Any>.none as Any" else v0
             return xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + ".merging([" + xarSwRenderExpr(cadr(args), env, stbl) + ": " + v + "]) { _, new in new }"
         }
-        (xarStrEq2(hn, "del", "map-del") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "del", "map-del")) != null && n == 2L) -> {
             return xarSwWrapRecv(xarSwRenderExpr(args.first, env, stbl)) + ".filter { \$0.key != " + xarSwRenderExpr(cadr(args), env, stbl) + " }"
         }
         (hn == "map-fold" && n == 3L) -> {
@@ -1707,9 +1707,9 @@ private fun xarSwRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): String {
             val c = xarSwRenderCond(args.first, env, stbl)
             val th = xarSwRenderExpr(cadr(args), env, stbl)
             val el = if (n >= 3L) xarSwRenderExpr(cddr(args).first, env, stbl) else "nil"
-            if (xarStrContainsP(c, "\n") != null ||
-                xarStrContainsP(th, "\n") != null ||
-                xarStrContainsP(el, "\n") != null) {
+            if ((xarStrContainsP(c, "\n")) != null ||
+                (xarStrContainsP(th, "\n")) != null ||
+                (xarStrContainsP(el, "\n")) != null) {
                 return xarSwRenderIife(expr, env, stbl)
             } else {
                 return "(" + c + " ? " + th + " : " + el + ")"
@@ -1764,7 +1764,7 @@ private fun xarSwRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): String {
                 std != null -> {
                     return std
                 }
-                xarT21aCallP(hn, env, stbl) != null -> {
+                (xarT21aCallP(hn, env, stbl)) != null -> {
                     return xarT21aSwCall(hn, args, env, stbl)
                 }
                 else -> {

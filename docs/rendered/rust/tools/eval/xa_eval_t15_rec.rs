@@ -107,7 +107,7 @@ pub fn xae_t15r_proj_head_p(h: String) -> bool {
 fn xae_t15r_cont_of(ty: Val, smap: Val) -> Val {
     let et = (if (symbolp(ty) &&
         (!ty.is_none()) &&
-        (!(smap.get(string_to_symbol(concat("__typ_decl:", string_downcase(ty.to_string()))))).is_none())) { xae_expand_type(ty, smap, HashMap::new(), HashMap::new(), HashMap::new()) } else { ty });
+        (!((smap.get(string_to_symbol(concat("__typ_decl:", string_downcase(ty.to_string()))))).is_none()))) { xae_expand_type(ty, smap, HashMap::new(), HashMap::new(), HashMap::new()) } else { ty });
     if (!(pairp(et) && symbolp(head(et)) && (!head(et).is_none()) && pairp(tail(et)))) {
         None
     } else if al_truthy(&(xae_t12_refine_p(et, smap, HashMap::new()))) {
@@ -244,7 +244,7 @@ fn xae_t15r_zip_map(ks: Val, vs: Val, acc: Val) -> Val {
 pub fn xae_t15r_raw_hook_p(h: String, smap: Val) -> bool {
     al_or(
         xae_t15r_proj_head_p(h),
-        || (!(smap.get(string_to_symbol(concat("__t15_acc:", h)))).is_none())
+        || (!((smap.get(string_to_symbol(concat("__t15_acc:", h)))).is_none()))
     )
 }
 
@@ -286,7 +286,11 @@ fn xae_t15r_getor_agree(h: String, rt: Val, args: Val, env: Val, ctx: Val) -> Va
 /// True when the static audit types call head `h` by projection: it names the builtin or accessor itself.
 pub fn xae_t15r_static_hook_p(h: String, env: Val, ctx: Val) -> bool {
     if (!env.contains_key(h)) {
-        (if (!(al_at(ctx, 4)).contains_key(h)) { xae_t15r_raw_hook_p(h, al_at(ctx, 0)) } else { None })
+        if (!((al_at(ctx, 4)).contains_key(h))) {
+            xae_t15r_raw_hook_p(h, al_at(ctx, 0))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -584,9 +588,9 @@ pub fn xae_t15r_assoc_clash(anm: String, tname: String, tpset: Val, smap: Val, s
     let base = xae_base_name(anm);
     let mt = xae_trait_of_method(anm, smap);
     let oat = smap.get(string_to_symbol(concat("__trait_at:", anm)));
-    let what = (if (al_truthy(&(xae_known_type_sym_p(string_to_symbol(base)))) || (base == "record")) { concat("builtin type ", base) } else { (if tpset.contains_key(anm) { concat("type parameter ", anm) } else { (if ((!(smap.get(string_to_symbol(concat("__stype:", anm)))).is_none()) ||
-        (!(smap.get(string_to_symbol(concat("__dtype:", anm)))).is_none()) ||
-        (!(xae_lookup_alias(anm, smap)).is_none())) { concat("type ", anm) } else { (if (!mt.is_none()) { concat("trait ", string_downcase(mt.to_string())) } else { (if (!oat.is_none()) { concat("trait ", string_downcase((al_at(oat, 0)).to_string())) } else { (if seen.contains_key(anm) { xae_raise(concat("Trait error: duplicate associated type ", anm, " in trait ", tname)) } else { "" }) }) }) }) }) });
+    let what = (if (al_truthy(&(xae_known_type_sym_p(string_to_symbol(base)))) || (base == "record")) { concat("builtin type ", base) } else { (if tpset.contains_key(anm) { concat("type parameter ", anm) } else { (if ((!((smap.get(string_to_symbol(concat("__stype:", anm)))).is_none())) ||
+        (!((smap.get(string_to_symbol(concat("__dtype:", anm)))).is_none())) ||
+        (!((xae_lookup_alias(anm, smap)).is_none()))) { concat("type ", anm) } else { (if (!mt.is_none()) { concat("trait ", string_downcase(mt.to_string())) } else { (if (!oat.is_none()) { concat("trait ", string_downcase((al_at(oat, 0)).to_string())) } else { (if seen.contains_key(anm) { xae_raise(concat("Trait error: duplicate associated type ", anm, " in trait ", tname)) } else { "" }) }) }) }) }) });
     if (what == "") {
         true
     } else {
@@ -668,7 +672,7 @@ pub fn xae_t15r_chk_binding(x: Val, whole: Val, smap: Val) -> bool {
         xae_t15r_chk_binding_list(tail(tail(x)), whole, smap)
     } else if al_truthy(&(xae_t15_record_head_p(h))) {
         xae_t15r_chk_binding_rec(tail(x), whole, smap)
-    } else if (!(xae_t15r_vecn_len(x, h)).is_none()) {
+    } else if (!((xae_t15r_vecn_len(x, h)).is_none())) {
         let n = head(xae_t15r_vecn_len(x, h));
         if (!(numberp(n) && (!f64p(n)) && (n >= 0) && (n <= 1048576))) {
             xae_t15r_undeclared(whole, n)
@@ -835,10 +839,10 @@ fn xae_t15r_bind_head_ok_p(h: String, smap: Val) -> bool {
                                                 (
                                                     (h == "or") ||
                                                     (
-                                                        (!(smap.get(string_to_symbol(concat("__typ_decl:", h)))).is_none()) ||
+                                                        (!((smap.get(string_to_symbol(concat("__typ_decl:", h)))).is_none())) ||
                                                         (
-                                                            (!(smap.get(string_to_symbol(concat("__trait_at:", h)))).is_none()) ||
-                                                            (!(xae_lookup_alias(h, smap)).is_none())
+                                                            (!((smap.get(string_to_symbol(concat("__trait_at:", h)))).is_none())) ||
+                                                            (!((xae_lookup_alias(h, smap)).is_none()))
                                                         )
                                                     )
                                                 )

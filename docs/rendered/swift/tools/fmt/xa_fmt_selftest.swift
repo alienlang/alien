@@ -22,7 +22,7 @@ private func xafCollectCmtsLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: XafS
             } else {
                 return reverse(acc)
             }
-        } else if xafSpliceAtP(s, p, n) != nil {
+        } else if (xafSpliceAtP(s, p, n)) != nil {
             return xafCollectCmtsLoop(s, p + 2, n, acc)
         } else {
             let end = bytesScanAtom(s, p)
@@ -1005,11 +1005,11 @@ func xafRunN08N09SelfTests() -> Any? {
             "(def f (c1 c2)\n  (list\n    (if (and c1 c2)\n      42\n      \"foo\")\n    (if (and c1 c2)\n      42\n      'x)\n    (if (and c1 c2)\n      42\n      t)))\n",
             all
         ),
-        (xafStUnchanged(
+        ((xafStUnchanged(
                 "n09-nonliteral-bar-x-if-unchanged",
                 "(def f (c1 c2 x)\n  (if c1\n    (if c2\n      42\n      |x|)\n    x))\n",
                 all
-            ) != nil &&
+            )) != nil &&
             ({
                 let (ok, its, _tr) = xafParseCst("\"foo\" |\"foo\"| |\"FOO\"| 123 |123| nil |nil| x |x|")
                 let a0 = xafItemNode(nth(0, its))
@@ -1022,12 +1022,12 @@ func xafRunN08N09SelfTests() -> Any? {
                 let a7 = xafItemNode(nth(7, its))
                 let a8 = xafItemNode(nth(8, its))
                 let chk = (ok != nil &&
-                    !(xafNodeStructEq(a0, a1) != nil) &&
-                    xafNodeStructEq(a1, a2) != nil &&
-                    !(xafNodeStructEq(a3, a4) != nil) &&
-                    !(xafNodeStructEq(a5, a6) != nil) &&
-                    xafNodeStructEq(a7, a8) != nil)
-                print((chk != nil ? "  [PASS] " : "[FAIL] ") + "n09-struct-eq-atom-kinds")
+                    !((xafNodeStructEq(a0, a1)) != nil) &&
+                    (xafNodeStructEq(a1, a2)) != nil &&
+                    !((xafNodeStructEq(a3, a4)) != nil) &&
+                    !((xafNodeStructEq(a5, a6)) != nil) &&
+                    (xafNodeStructEq(a7, a8)) != nil)
+                print(((chk != nil ? "  [PASS] " : "[FAIL] ")) + "n09-struct-eq-atom-kinds")
                 return chk
             }()) != nil)
     )
@@ -1190,7 +1190,7 @@ func xafStThreadTyping(_ name: Any?, _ flags: Any?, _ prelude: Any?, _ defs: Any
             let b2 = cadr(binders)
             let keepFirst = binders.1.1.0
             let before = header + "\n  (let* ((" + b1 + " (step1 " + input + ")) (" + b2 + " (step2 " + b1 + "))) (step3 " + b2 + ")))\n"
-            let after = header + "\n  (->> " + (keepFirst != nil ? "(step1 " + input + ")" : input + "\n    step1") + "\n    step2\n    step3))\n"
+            let after = header + "\n  (->> " + ((keepFirst != nil ? "(step1 " + input + ")" : input + "\n    step1")) + "\n    step2\n    step3))\n"
             return `self`(`self`, rows.1, src + before, expected + after)
         }
     }
@@ -2098,7 +2098,7 @@ private func xafStCoreReader() -> Any? {
                 !(xafAtomIsNumP("1.2.3") != nil) &&
                 !(xafAtomIsNumP("0x1f") != nil) &&
                 !(xafAtomIsNumP("1e+") != nil))
-            print((ok != nil ? "  [PASS] " : "[FAIL] ") + "number-grammar-matches-reader")
+            print(((ok != nil ? "  [PASS] " : "[FAIL] ")) + "number-grammar-matches-reader")
             return ok
         }()),
         ({
@@ -2117,7 +2117,7 @@ private func xafStCoreReader() -> Any? {
                 xafBarLow("|\"|") == "|\"" &&
                 xafBarLow("|a\\|b|") == "a|b" &&
                 xafBarLow("|a\\nb|") == "a\nb")
-            print((ok != nil ? "  [PASS] " : "[FAIL] ") + "bar-symbol-keys")
+            print(((ok != nil ? "  [PASS] " : "[FAIL] ")) + "bar-symbol-keys")
             return ok
         }()),
         xafStCase(
@@ -2410,7 +2410,7 @@ private func xafStIndentCli() -> Any? {
         nth(0, rFix) == 0 &&
         fixed == nth(1, rOut) &&
         nth(0, rAgain) == 0)
-    print((ok != nil ? "  [PASS] " : "[FAIL] ") + "indent-cli-check-exit-1-and-in-place-matches-stdout")
+    print(((ok != nil ? "  [PASS] " : "[FAIL] ")) + "indent-cli-check-exit-1-and-in-place-matches-stdout")
     return ok
 }
 
@@ -2524,16 +2524,16 @@ private func xafStSpliceLiterals() -> Any? {
                 (xafScanMode(", @|foo", 0, 7, nil, nil)) == nil &&
                 (xafScanMode("a@|foo", 0, 6, nil, nil)) == nil &&
                 (xafLineHasCmtLoop("`(,@|a;b|)", 0, 10, nil, nil)) == nil &&
-                xafLineHasCmtLoop("`(,@a ;b", 0, 8, nil, nil) != nil &&
+                (xafLineHasCmtLoop("`(,@a ;b", 0, 8, nil, nil)) != nil &&
                 xafCollectCmtsLoop("`(,@|a;b|) ; real", 0, 17, nil) == ["; real"])
-            print((ok != nil ? "  [PASS] " : "[FAIL] ") + "splice-token-raw-scanners-match-reader")
+            print(((ok != nil ? "  [PASS] " : "[FAIL] ")) + "splice-token-raw-scanners-match-reader")
             return ok
         }()),
         ({
-            let ok = (xafIndSameFormsP("(a\n      b)", "(a\n  b)") != nil &&
-                !(xafIndSameFormsP("(f |a\n  b|)", "(f |a\nb|)") != nil) &&
-                !(xafIndSameFormsP("(f \"a\n  b\")", "(f \"a\nb\")") != nil))
-            print((ok != nil ? "  [PASS] " : "[FAIL] ") + "indent-normalize-one-reader-backstop")
+            let ok = ((xafIndSameFormsP("(a\n      b)", "(a\n  b)")) != nil &&
+                !((xafIndSameFormsP("(f |a\n  b|)", "(f |a\nb|)")) != nil) &&
+                !((xafIndSameFormsP("(f \"a\n  b\")", "(f \"a\nb\")")) != nil))
+            print(((ok != nil ? "  [PASS] " : "[FAIL] ")) + "indent-normalize-one-reader-backstop")
             return ok
         }())
     )
@@ -2554,7 +2554,7 @@ private func xafStIoErrors() -> Any? {
         stringFind(msgMiss, "not found", 0) >= 0 &&
         okF != nil &&
         stringFind(fmtSp, "(let* ((a 1)", 0) >= 0)
-    print((ok != nil ? "  [PASS] " : "[FAIL] ") + "io-errors-clean-no-backtrace")
+    print(((ok != nil ? "  [PASS] " : "[FAIL] ")) + "io-errors-clean-no-backtrace")
     return ok
 }
 

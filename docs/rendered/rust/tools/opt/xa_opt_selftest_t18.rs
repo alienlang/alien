@@ -58,20 +58,20 @@ fn xao_st_t18_binders() -> bool {
             (
                 (v2 == vec![sym("x")]) &&
                 (
-                    (!(member(sym("host"), v3)).is_none()) &&
+                    (!((member(sym("host"), v3)).is_none())) &&
                     (
-                        (!(member(sym("p"), v3)).is_none()) &&
+                        (!((member(sym("p"), v3)).is_none())) &&
                         (
-                            (!(member(sym("tmo"), v3)).is_none()) &&
+                            (!((member(sym("tmo"), v3)).is_none())) &&
                             (
                                 (v3.len() == 3) &&
                                 (
                                     v4.is_none() &&
                                     (
-                                        (!(member(sym("x"), v5)).is_none()) &&
+                                        (!((member(sym("x"), v5)).is_none())) &&
                                         (
-                                            (!(member(sym("y"), v5)).is_none()) &&
-                                            ((!(member(sym("z"), v5)).is_none()) && (v5.len() == 3))
+                                            (!((member(sym("y"), v5)).is_none())) &&
+                                            ((!((member(sym("z"), v5)).is_none())) && (v5.len() == 3))
                                         )
                                     )
                                 )

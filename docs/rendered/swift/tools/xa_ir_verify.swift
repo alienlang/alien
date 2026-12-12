@@ -473,7 +473,7 @@ func xavLibDir(_ cfg: XaiCfgMap) -> String? {
         let i = (sd == nil ? -1 : xavLastSlash(sd, Int64(sd.count) - 1))
         let p = (i > 0 ? sub(sd, 0, i) + "/lib" : "")
         let st = (Int64(p.count) > 0 ? sysStat(p) : nil)
-        if (st != nil && nth(3, st) != nil) {
+        if (st != nil && (nth(3, st)) != nil) {
             return p
         } else {
             return nil
@@ -610,9 +610,9 @@ private func xavCtMergeSegs(_ segs: XaiStrList, _ acc: XaiStrList) -> XaiStrList
 /// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
 private func xavCtDefName(_ ln: String) -> Any? {
     let k = ({
-        if xavStrStartsWithP(ln, "(def ") != nil {
+        if (xavStrStartsWithP(ln, "(def ")) != nil {
             return 5
-        } else if xavStrStartsWithP(ln, "(def- ") != nil {
+        } else if (xavStrStartsWithP(ln, "(def- ")) != nil {
             return 6
         } else {
             return -1
@@ -650,7 +650,7 @@ private func xavCtAnnots(_ lines: XaiStrList, _ no: Int64, _ at: Int64, _ pend: 
     } else {
         let ln = xavTrim(lines.0)
         let n1 = no + 1
-        if xavStrStartsWithP(ln, ";; ct-check:") != nil {
+        if (xavStrStartsWithP(ln, ";; ct-check:")) != nil {
             let p = xavTrim(sub(ln, 12, Int64(ln.count)))
             if (Int64(p.count) == 0 || Int64(pend.count) > 0) {
                 return (nil, nil, 0 - n1)
@@ -659,7 +659,7 @@ private func xavCtAnnots(_ lines: XaiStrList, _ no: Int64, _ at: Int64, _ pend: 
             }
         } else if ln == ";; ct-declassify" {
             return xavCtAnnots(lines.1, n1, n1, pend, true, specs, decl, orph)
-        } else if xavStrStartsWithP(ln, ";") != nil {
+        } else if (xavStrStartsWithP(ln, ";")) != nil {
             return xavCtAnnots(lines.1, n1, at, pend, dc, specs, decl, orph)
         } else {
             let nm = xavCtDefName(ln)
@@ -712,7 +712,7 @@ private func xavCtSummary(_ r: (Int64, Int64), _ isa: String, _ opts: String, _ 
             return "Level A AIR-L + Level B post-RA MIR"
         }
     }())
-    print("CT-CHECK SUMMARY " + (r.1 == 0 ? "PASS" : "FAIL") + ": " + String(r.0) + " of " + String(n) + " checks passed, " + String(r.1) + " failed (isa=" + isa + ", " + opts + ", " + lv + ")")
+    print("CT-CHECK SUMMARY " + ((r.1 == 0 ? "PASS" : "FAIL")) + ": " + String(r.0) + " of " + String(n) + " checks passed, " + String(r.1) + " failed (isa=" + isa + ", " + opts + ", " + lv + ")")
     if r.1 == 0 {
         return 0
     } else {
@@ -879,7 +879,7 @@ func xavDumpRootIsaKind(_ form: Any?) -> (String, String)? {
 func xavVerifyDumpFormBoundRt(_ form: Any?, _ rtTbls: [Any], _ reqArch: Any?, _ fsTargetP: Bool) -> (Bool, String, Int64, Int64, Int64) {
     let rk = xavDumpRootIsaKind(form)
     if (reqArch != nil && fsTargetP && (rk == nil || !(rk.1 == "mir"))) {
-        return (nil, "freestanding target " + String(reqArch) + " requires a MIR dump (got " + (rk == nil ? (pairp(form) ? String(form.0) : "non-list") : rk.1) + ")", 0, 0, 0)
+        return (nil, "freestanding target " + String(reqArch) + " requires a MIR dump (got " + ((rk == nil ? (pairp(form) ? String(form.0) : "non-list") : rk.1)) + ")", 0, 0, 0)
     } else if (reqArch != nil && rk != nil && !(rk.0 == "any") && !(rk.0 == reqArch)) {
         return (nil, "dump root ISA " + rk.0 + " does not match requested target/arch " + String(reqArch), 0, 0, 0)
     } else if (reqArch != nil &&

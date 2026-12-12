@@ -1349,9 +1349,9 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
     return "null";
   } else {
     const auto c0 = al_at_c<0>(s);
-    const auto c1 = al_at(s, al_fx_sub(n, int64_t{1}));
     if ((c0 == int64_t{45}) ||
-      (al_truthy(xar_str_contains_p(s, " ")) && (!((c0 == int64_t{40}) && (c1 == int64_t{41}))))) {
+      (al_truthy(xar_str_contains_p(s, " ")) &&
+        (!(al_truthy(xar_balanced_wrap_p(s, int64_t{40}, int64_t{41})))))) {
       return al_cat("(", s, ")");
     } else {
       return s;
@@ -1553,7 +1553,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
     if (xar_kt_bool_expr_p(expr, env, stbl)) {
       return s;
     } else {
-      return al_cat(s, " != null");
+      return al_cat(xar_kt_wrap_recv(s), " != null");
     }
   }
 }

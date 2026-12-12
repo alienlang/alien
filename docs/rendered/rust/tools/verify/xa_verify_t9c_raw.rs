@@ -155,7 +155,7 @@ pub fn xan_t9c_mixed_match_p(cls: Val, stags: Val, tvenv: Val, gt: Val, has_tv: 
         } else {
             let ntv = xan_t9c_tag_pat(head(c), stags, tvenv);
             let r = xan_t9c_last_expr(tail(c));
-            let tagged = (!(xan_t9c_tvs_of(r, ntv, gt)).is_none());
+            let tagged = (!((xan_t9c_tvs_of(r, ntv, gt)).is_none()));
             al_or(
                 xan_t9c_mixed_join_p(r, ntv, gt),
                 || xan_t9c_mixed_match_p(tail(cls), stags, tvenv, gt, (if al_truthy(&(has_tv)) { has_tv } else { tagged }), (if al_truthy(&(has_conc)) { has_conc } else { (!al_truthy(&(tagged))) }))
@@ -242,7 +242,7 @@ pub fn xan_t9c_mixed_join_p(arg: Val, tvenv: Val, gt: Val) -> Val {
             let a = nth(2, arg);
             let b = nth(3, arg);
             if (a.is_none() || b.is_none()) {
-                (!(xan_t9c_tvs_of((if al_truthy(&(a)) { a } else { b }), tvenv, gt)).is_none())
+                (!((xan_t9c_tvs_of((if al_truthy(&(a)) { a } else { b }), tvenv, gt)).is_none()))
             } else {
                 xan_t9c_mixed_arms_p(vec![a, b], tvenv, gt, None, None)
             }
@@ -505,7 +505,7 @@ pub fn xan_t9c_raw_check_pargs(hn: Val, ps: Val, args: Val, tvenv: Val, xenv: Va
             cons(None, "Type alias expansion size limit exceeded")
         } else if ((!head(ps).is_none()) &&
             (!al_truthy(&(xan_t9c_dynamic_ann_p(epty)))) &&
-            (!(xan_t9c_tvs_of(head(args), tvenv, gt)).is_none()) &&
+            (!((xan_t9c_tvs_of(head(args), tvenv, gt)).is_none())) &&
             (!(al_truthy(&(xat9_slot_ok_p(epty, head(args), xenv, al_at(xctx, 0)))) &&
                 (!(al_truthy(&(xan_t9c_fn_slot_p(epty))) && al_truthy(&(xat9_tail_lambda_p(head(args)))))))) &&
             (!(al_truthy(&(xan_t9c_arg_mixed_ok_p(epty, head(args), tvenv, gt)))))) {
@@ -523,7 +523,7 @@ pub fn xan_t9c_raw_check_pargs(hn: Val, ps: Val, args: Val, tvenv: Val, xenv: Va
 pub fn xan_t9c_raw_check_op_args(hn: Val, args: Val, tvenv: Val, xenv: Val, xctx: Val, gt: Val, ctx: Val) -> Val {
     if args.is_none() {
         cons(true, None)
-    } else if ((!(xan_t9c_tvs_of(head(args), tvenv, gt)).is_none()) &&
+    } else if ((!((xan_t9c_tvs_of(head(args), tvenv, gt)).is_none())) &&
         (!(al_truthy(&(xan_t9c_gradual_p(head(args), xenv, xctx)))))) {
         cons(None, concat("Unconstrained caller type variable passed to ", concat(hn, concat(" in ", ctx))))
     } else {
@@ -913,26 +913,26 @@ pub fn xan_t9c_ret_tv_kind(raw_ret: Val, gtvs: Val) -> Val {
         let h = xan_t9c_lc(head(raw_ret));
         let n = xan_proper_list_len(raw_ret);
         if ((n == 2) && (h == "?")) {
-            if (!(xan_t9c_ret_tv_kind(nth(1, raw_ret), gtvs)).is_none()) {
+            if (!((xan_t9c_ret_tv_kind(nth(1, raw_ret), gtvs)).is_none())) {
                 sym("opt")
             } else {
                 None
             }
         } else if ((n == 2) && (h == "list")) {
-            if (!(xan_t9c_ret_tv_kind(nth(1, raw_ret), gtvs)).is_none()) {
+            if (!((xan_t9c_ret_tv_kind(nth(1, raw_ret), gtvs)).is_none())) {
                 sym("list")
             } else {
                 None
             }
         } else if (((n == 2) || (n == 3)) && ((h == "vec") || (h == "pvec"))) {
-            if (!(xan_t9c_ret_tv_kind(nth(1, raw_ret), gtvs)).is_none()) {
+            if (!((xan_t9c_ret_tv_kind(nth(1, raw_ret), gtvs)).is_none())) {
                 sym("vec")
             } else {
                 None
             }
         } else if ((n == 3) && (h == "pair")) {
-            if ((!(xan_t9c_ret_tv_kind(nth(1, raw_ret), gtvs)).is_none()) ||
-                (!(xan_t9c_ret_tv_kind(nth(2, raw_ret), gtvs)).is_none())) {
+            if ((!((xan_t9c_ret_tv_kind(nth(1, raw_ret), gtvs)).is_none())) ||
+                (!((xan_t9c_ret_tv_kind(nth(2, raw_ret), gtvs)).is_none()))) {
                 sym("bare")
             } else {
                 None

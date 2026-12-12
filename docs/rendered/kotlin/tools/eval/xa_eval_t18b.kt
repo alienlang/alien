@@ -653,7 +653,7 @@ private fun xaeT18bParseSupers(es: Any?, tname: String, tps: Any?, effset: Any?,
                                     effset,
                                     smap,
                                     (seen + (skey to true)),
-                                    if (xaeEffMemberP(sn, nacc) != null) nacc else Pair(sn, nacc),
+                                    if ((xaeEffMemberP(sn, nacc)) != null) nacc else Pair(sn, nacc),
                                     Pair(Pair(sn, idxs), macc),
                                     Pair(Pair(sn, padded), eacc)
                                 )
@@ -811,10 +811,10 @@ private fun xaeT18bMsUseEpP(ms: Any?, ep: String): Boolean {
         !pairp(ms) -> {
             return null
         }
-        run {
+        (run {
             val m = ms.first
             (xaeT18bSexpHasEpP(m[3], ep) || xaeT18bSexpHasEpP(m[2], ep) || xaeT18bSexpHasEpP(m[1], ep))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -1240,7 +1240,7 @@ fun xaeT18bImplNeedsP(args: Any?, smap: Any?): Boolean {
     if (!(pairp(args) && xaeProperListP(args) != null)) {
         return null
     } else {
-        val isp = (xaeT15ImplParFormP(args) != null && !(xaeImplPlainHdrP(args.first, smap) != null))
+        val isp = (xaeT15ImplParFormP(args) != null && !((xaeImplPlainHdrP(args.first, smap)) != null))
         val hdr = if (isp != null) cadr(args) else args.first
         val tname = if (pairp(hdr) && symbolp(hdr.first) && hdr.first != null) stringDowncase(hdr.first.toString()) else ""
         return ((!(tname == "") && (xaeT18bTraitEffRec(tname, smap)) != null) ||
@@ -1550,7 +1550,7 @@ private fun xaeT18bFillDefaults(ms: Any?, tname: String, key: String, submap: An
 // Evaluates a Wave-T18B concrete or parameterized `(impl ...)` with effect arguments and/or `:where`.
 fun xaeT18bEvalImpl(args: Any?, genv: Any?): Any? {
     val smap = xaeGenvStructs(genv)
-    val isp = (xaeT15ImplParFormP(args) != null && !(xaeImplPlainHdrP(args.first, smap) != null))
+    val isp = (xaeT15ImplParFormP(args) != null && !((xaeImplPlainHdrP(args.first, smap)) != null))
     val hdr = if (isp != null) cadr(args) else args.first
     val items = if (isp != null) cddr(args) else args.second
     if (!(pairp(hdr) && xaeProperListP(hdr) != null && symbolp(hdr.first) && hdr.first != null)) {
@@ -1871,10 +1871,10 @@ private fun xaeT18bAbindsHaveUniqueP(abinds: Any?): Boolean {
 fun xaeT18bDynTypeExprP(args: Any?, smap: Any?, tpset: Any?): Boolean {
     return (pairp(args) &&
         args.second == null &&
-        run {
+        (run {
             val sp = xaeT18bTryParseDynSpec(args.first)
             (sp != null && xaeT18bAbindsTypeExprP(sp[2], smap, tpset))
-        } != null)
+        }) != null)
 }
 
 // Checks every bound associated type in `abinds` satisfies `xae-type-expr-p`.
@@ -1883,7 +1883,7 @@ private fun xaeT18bAbindsTypeExprP(abinds: Any?, smap: Any?, tpset: Any?): Boole
         !pairp(abinds) -> {
             return true
         }
-        xaeTypeExprP(abinds.first.second, smap, tpset) != null -> {
+        (xaeTypeExprP(abinds.first.second, smap, tpset)) != null -> {
             return xaeT18bAbindsTypeExprP(abinds.second, smap, tpset)
         }
         else -> {
@@ -2518,7 +2518,7 @@ fun xaeT18bNormDyn(typ: Any?, smap: Any?): String {
 // name (non-empty, not `|`-led, no `|(`) as is, any other length-prefixed as `|<len>:<tname>`, so a printed dyn value
 // is identical in both engines.
 fun xaeT18bDynNom(tname: String): String {
-    if ((tname.length > 0L && !(tname[0] == 124L) && stringFind(tname, "|(", 0L) < 0L)) {
+    if (tname.length > 0L && !(tname[0] == 124L) && stringFind(tname, "|(", 0L) < 0L) {
         return tname
     } else {
         return "|" + tname.length.toString() + ":" + tname
@@ -2550,7 +2550,7 @@ fun xaeT18bDynValP(v: Any?): Boolean {
     return (xaePlainVecP(v) != null &&
         v.size >= 2L &&
         symbolp(v[0]) &&
-        xaeStrPfxP(stringDowncase(v[0].toString()), "__struct_ dyn:") != null)
+        (xaeStrPfxP(stringDowncase(v[0].toString()), "__struct_ dyn:")) != null)
 }
 
 // Runtime dispatch for calling trait method `(tr, m)` on a `dyn` value `dval`.
@@ -2671,7 +2671,7 @@ private fun xaeT18bRtChkPackAssocs(abinds: Any?, amap: Any?, tname: String, rkey
         val ikey = xaeTraitResolveName(otr, rkey, smap)
         val im = if (ikey == null) null else smap[sym("__impl_at:" + otr + ":" + ikey)]
         val gotRaw = if (im == null) null else im[anm]
-        if (gotRaw != null && !(xaeT15HasOpenTyP(gotRaw, emptyMap(), smap) != null)) {
+        if (gotRaw != null && !((xaeT15HasOpenTyP(gotRaw, emptyMap(), smap)) != null)) {
             val gotTy = xaeExpandType(gotRaw, smap, emptyMap(), emptyMap(), emptyMap())
             if (!(stringDowncase(xaeFormatSexp(gotTy)) == stringDowncase(xaeFormatSexp(reqTy)))) {
                 return xaeRaise("Type error: pack-dyn: impl " + tname + " for " + rkey + " binds " + anm + " to " + stringDowncase(xaeFormatSexp(gotTy)) + ", but " + specStr + " requires " + stringDowncase(xaeFormatSexp(reqTy)))
@@ -2974,7 +2974,7 @@ fun xaeT18bAuditTopImpl(args: Any?, smap: Any?): Boolean {
     if (!pairp(args)) {
         return true
     } else {
-        val isp = (xaeT15ImplParFormP(args) != null && !(xaeImplPlainHdrP(args.first, smap) != null))
+        val isp = (xaeT15ImplParFormP(args) != null && !((xaeImplPlainHdrP(args.first, smap)) != null))
         val items = if (isp != null) cddr(args) else args.second
         if (isp != null) {
             val (_tps, eps, _cns, _wc) = xaeParseFnTparamsLoop(args.first, "impl", emptyMap(), null, null, null)
@@ -3028,7 +3028,7 @@ private fun xaeT18bSmapHasEffTraitP(ks: Any?): Boolean {
         !pairp(ks) -> {
             return null
         }
-        xaeStrPfxP(ks.first.toString(), "__trait_eff:") != null -> {
+        (xaeStrPfxP(ks.first.toString(), "__trait_eff:")) != null -> {
             return true
         }
         else -> {
@@ -3042,7 +3042,7 @@ private fun xaeT18bFormsMentionDynP(x: Any?): Boolean {
     when {
         (symbolp(x) && x != null) -> {
             val low = stringDowncase(x.toString())
-            return (low == "dyn" || low == "pack-dyn" || xaeStrPfxP(low, "__struct_ dyn:") != null)
+            return (low == "dyn" || low == "pack-dyn" || (xaeStrPfxP(low, "__struct_ dyn:")) != null)
         }
         vecp(x) -> {
             return xaeT18bVecMentionDynP(x, 0L, x.size)
@@ -3147,7 +3147,9 @@ private fun xaeT18bCollectCtxLoop(forms: Any?, smap: Any?, fsigs: Any?, sctors: 
                 val sc2 = xaeT18bAddDataCtors(cddr(f), dn, tps, sctors)
                 return xaeT18bCollectCtxLoop(forms.second, smap, fsigs, sc2, saccs)
             }
-            (xaeImplDefHeadP(if (pairp(f)) f.first else null) != null && pairp(f.second) && pairp(cddr(f))) -> {
+            ((xaeImplDefHeadP(if (pairp(f)) f.first else null)) != null &&
+                pairp(f.second) &&
+                pairp(cddr(f))) -> {
                 val hi = xaeParseFnHdr(cadr(f))
                 val fnm = stringDowncase(hi[0].toString())
                 val ptys = xaeT15ParamTys(nth(2L, f), null)
@@ -3782,7 +3784,7 @@ private fun xaeT18bInferCtor(crec: Any?, args: Any?, env: Any?, tpset: Any?, ctx
         val ctpset = xaeTparamSet(tps, emptyMap())
         val atys = xaeT18bInferList(args, env, tpset, ctx, null)
         val (ok, b) = xaeT15MatchTyList(ftys, atys, ctpset, ctx[0], emptyMap())
-        if (ok != null && xaeT15AllTpsBoundP(tps, b) != null) {
+        if (ok != null && (xaeT15AllTpsBoundP(tps, b)) != null) {
             return Pair(sym(sn), xaeT18bLookupTps(tps, b, null))
         } else {
             return null
@@ -3829,7 +3831,7 @@ private fun xaeT18bInferFnCall(sig: Any?, args: Any?, env: Any?, tpset: Any?, ct
             val ftpset = xaeTparamSet(tps, emptyMap())
             val atys = xaeT18bInferList(args, env, tpset, ctx, null)
             val (ok, b) = xaeT15MatchTyList(sig[3], atys, ftpset, ctx[0], emptyMap())
-            if (ok != null && xaeT15AllTpsBoundP(tps, b) != null) {
+            if (ok != null && (xaeT15AllTpsBoundP(tps, b)) != null) {
                 return xaeT15SubstMany(rty, b)
             } else {
                 return null
@@ -4364,7 +4366,7 @@ private fun xaeT18bAuditExpr(e: Any?, env: Any?, tpset: Any?, effset: Any?, cns:
                         stringDowncase(args.first.first.toString()) == "quote" &&
                         pairp(args.first.second) &&
                         symbolp(cadr(args.first)) &&
-                        xaeStrPfxP(stringDowncase(cadr(args.first).toString()), "__struct_ dyn:") != null) -> {
+                        (xaeStrPfxP(stringDowncase(cadr(args.first).toString()), "__struct_ dyn:")) != null) -> {
                         return xaeRaise("Type error: dyn values are built only by pack-dyn")
                     }
                     (h == "let" || h == "let*" || h == "par-let") -> {
@@ -4669,7 +4671,7 @@ private fun xaeT18bAuditImpl(args: Any?, ctx: Any?): Boolean {
         return true
     } else {
         val smap = ctx[0]
-        val isp = (xaeT15ImplParFormP(args) != null && !(xaeImplPlainHdrP(args.first, smap) != null))
+        val isp = (xaeT15ImplParFormP(args) != null && !((xaeImplPlainHdrP(args.first, smap)) != null))
         val items = if (isp != null) cddr(args) else args.second
         if (isp != null) {
             val (tps, eps, cns, wcons) = xaeParseFnTparamsLoop(args.first, "impl", emptyMap(), null, null, null)
@@ -4748,7 +4750,7 @@ fun xaeT18bInferT15Gctor(grec: Any?, args: Any?, env: Any?, ctx: Any?): Any? {
     val ctpset = xaeTparamSet(tps, emptyMap())
     val atys = xaeT15InferArgTys(args, env, ctx, null)
     val (ok, b) = xaeT15MatchTyList(ftys, atys, ctpset, ctx[0], emptyMap())
-    if (ok != null && xaeT15AllTpsBoundP(tps, b) != null) {
+    if (ok != null && (xaeT15AllTpsBoundP(tps, b)) != null) {
         return Pair(sym(sn), xaeT18bLookupTps(tps, b, null))
     } else {
         return null
@@ -4772,7 +4774,7 @@ fun xaeT18bCapsWspec(wcons: Any?, params: Any?, effset: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val c = wcons.first
-        if (vecp(c) && c[0] == "trait" && pairp(c[2]) && xaeCapsMentionsP(c[2].second, effset) != null) {
+        if (vecp(c) && c[0] == "trait" && pairp(c[2]) && (xaeCapsMentionsP(c[2].second, effset)) != null) {
             return xaeT18bCapsWspec(
                 wcons.second,
                 params,
@@ -4844,7 +4846,7 @@ fun xaeT18bCapsNamesP(xs: Any?): Boolean {
         }
         (stringp(xs.first) &&
             xs.first.size > 1L &&
-            xaeCapNameValidP(sub(xs.first, 1L, xs.first.size)) != null) -> {
+            (xaeCapNameValidP(sub(xs.first, 1L, xs.first.size))) != null) -> {
             return xaeT18bCapsNamesP(xs.second)
         }
         else -> {

@@ -61,7 +61,7 @@ fun xafReadSourceSafe(path: String): Any? {
         st == null -> {
             return Pair(null, "cannot read " + path + ": file not found")
         }
-        nth(3L, st) != null -> {
+        (nth(3L, st)) != null -> {
             return Pair(null, "cannot read " + path + ": is a directory")
         }
         else -> {
@@ -99,7 +99,7 @@ fun xafProcessFiles(files: XafStrlist, inPlace: Any?, checkOnly: Any?, flags: Li
                     ok == null -> {
                         error("alien-fmt parse error in " + path + ": " + chg)
                     }
-                    (!(src == out) && !(xafCheckCommentsPreserved(src, out) != null)) -> {
+                    (!(src == out) && !((xafCheckCommentsPreserved(src, out)) != null)) -> {
                         error("alien-fmt internal error: comment drift in " + path)
                     }
                     checkOnly != null -> {
@@ -388,8 +388,8 @@ fun xafStCliDiscoveryModes(): Any? {
         stringFind(nth(2L, rTuning), "discovery tuning requires", 0L) >= 0L &&
         xafStSelfTestConflictP(listOf("--discover-macros")) != null &&
         xafStSelfTestConflictP(listOf("--no-letstar")) != null &&
-        xafStSelfTestConflictP(listOf("--discover-prefix", "foo")) != null &&
-        xafStSelfTestConflictP(listOf("--discover-min-gain", "25")) != null &&
+        (xafStSelfTestConflictP(listOf("--discover-prefix", "foo"))) != null &&
+        (xafStSelfTestConflictP(listOf("--discover-min-gain", "25"))) != null &&
         nth(0L, rEmpty) == 2L &&
         stringFind(nth(2L, rEmpty), "at least one input file is required", 0L) >= 0L)
     println((if (ok != null) "  [PASS] " else "[FAIL] ") + "cli-discovery-modes-and-empty-check")

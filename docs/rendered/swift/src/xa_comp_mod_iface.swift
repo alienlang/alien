@@ -356,7 +356,7 @@ func xaAirXaoX64InitIrAcr(_ initlbl: Any?, _ allowskip: Any?, _ cmod: Any?, _ to
     let buf_4 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_3)
     let buf_5 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_4)
     let buf_6 = xaAirXaoX64QuotesBuf(nth(2, pi), qenv, buf_5)
-    let hasTop = (xaCmodXcmtops(smod2) != nil || xaSbHasP(topFn, fnLblMap) != nil)
+    let hasTop = (xaCmodXcmtops(smod2) != nil || (xaSbHasP(topFn, fnLblMap)) != nil)
     let topcode = (hasTop != nil ? xaAsm(nil, call(xaBeX64FnLbl(topFn, fnLblMap))) : nil)
     let splitP = (allowskip != nil && xaCmodSandboxP(smod2) == nil)
     let tpr = ({
@@ -1331,7 +1331,7 @@ func xaXifPick(_ forms: Any?, _ names: Any?, _ acc: Any?) -> Any? {
     if forms == nil {
         return reverse(acc)
     } else {
-        return xaXifPick(forms.1, names, (xaXifHeadInP(forms.0, names) != nil ? (forms.0, acc) : acc))
+        return xaXifPick(forms.1, names, ((xaXifHeadInP(forms.0, names)) != nil ? (forms.0, acc) : acc))
     }
 }
 
@@ -1417,7 +1417,7 @@ func xaXifLenvecRetP(_ rawret: Any?) -> Any? {
         symbolp(rawret.0) &&
         rawret.0 != nil &&
         xaXifLenvecHeadP(stringDowncase(String(rawret.0))) != nil &&
-        (!(pairp(nth(1, rawret))) || xaXifLenIndexP(nth(1, rawret)) != nil))
+        (!(pairp(nth(1, rawret))) || (xaXifLenIndexP(nth(1, rawret))) != nil))
 }
 
 /// Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
@@ -1450,7 +1450,7 @@ func xaXifStripRetRef(_ rawret: Any?, _ fntpset: Any?) -> Any? {
                 stringDowncase(String(t0)) == "record" ||
                 stringDowncase(String(t0)) == "!record")) {
             return rawret
-        } else if xaXifUnionTypeArgP(p0, mentRes) != nil {
+        } else if (xaXifUnionTypeArgP(p0, mentRes)) != nil {
             return rawret
         } else if (mentRes != nil || xaRetPredHeadP(p0) != nil) {
             return t0
@@ -1709,7 +1709,7 @@ func xaXifCanonVlinRaw(_ ty: Any?) -> Any? {
         } else if xaXaoT21RecHeadP(hs) != nil {
             return (ty.0, xaXifCanonVlinRec(ty.1, nil))
         } else if (hs == "fn" && pairp(ty.1) && pairp(ty.1.1)) {
-            let ps = (xaProperListP(nth(1, ty)) != nil ? xaXifCanonVlinList(nth(1, ty), nil) : nth(1, ty))
+            let ps = ((xaProperListP(nth(1, ty))) != nil ? xaXifCanonVlinList(nth(1, ty), nil) : nth(1, ty))
             let rt = xaXifCanonVlinRaw1(nth(2, ty))
             return (ty.0, (ps, (rt, ty.1.1.1)))
         } else if (hs == "dyn" && pairp(ty.1) && pairp(nth(1, ty))) {
@@ -1915,7 +1915,7 @@ func xaXifSigLinesT21(_ defs: Any?, _ stypes: Any?, _ isgen: Any?, _ seen: Any?,
     } else {
         let f = defs.0
         let nm = stringDowncase(String(xaDefHdrName(nth(1, f))))
-        if xaSbGet(nm, seen) != nil {
+        if (xaSbGet(nm, seen)) != nil {
             return xaXifSigLinesT21(defs.1, stypes, isgen, seen, acc, t21p)
         } else {
             let pr = xaXifSigLinePair(f, stypes, isgen)
@@ -1945,7 +1945,7 @@ func xaXifSigLines(_ defs: Any?, _ stypes: Any?, _ isgen: Any?, _ seen: Any?, _ 
 /// Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 /// tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
 func xaXifDefShapeOkP(_ f: Any?) -> Any? {
-    return (xaProperListP(f) != nil && pairp(f.1) && pairp(f.1.1) && xaProperListP(nth(2, f)) != nil)
+    return (xaProperListP(f) != nil && pairp(f.1) && pairp(f.1.1) && (xaProperListP(nth(2, f))) != nil)
 }
 
 /// Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
@@ -2064,11 +2064,11 @@ func xaXifStripDef(_ f: Any?) -> Any? {
             if (pairp(f.1) && pairp(f.1.1) && pairp(f.1.1.1)) {
                 let tail = f.1.1.1
                 let sig = xaSplitDefunSig(tail)
-                if (sig.0 != nil && nth(2, sig) != nil) {
+                if (sig.0 != nil && (nth(2, sig)) != nil) {
                     return [f.0, nth(1, f), nth(2, f), "->", nth(1, sig), nth(3, sig), nil]
                 } else if sig.0 != nil {
                     return [f.0, nth(1, f), nth(2, f), "->", nth(1, sig), nil]
-                } else if nth(2, sig) != nil {
+                } else if (nth(2, sig)) != nil {
                     return [f.0, nth(1, f), nth(2, f), nth(3, sig), nil]
                 } else {
                     return [f.0, nth(1, f), nth(2, f), nil]
@@ -2260,7 +2260,7 @@ func xaXaoIfaceCore(_ forms0: Any?, _ ifm: Any?, _ pins: Any?, _ partial: Any?, 
     let dynp = xaTrdynFormsUseP([udefs, gdefs])
     let feat0 = ({
         if (xaTrmpHasMeta2P(trmetas) != nil ||
-            xaRecFormsUseP([udefs, gdefs, metas0]) != nil ||
+            (xaRecFormsUseP([udefs, gdefs, metas0])) != nil ||
             dynp != nil) {
             if (dynp != nil || xaTrefXifT18P(trmetas) != nil) {
                 return [["__xa_xif_feat", "t15"], ["__xa_xif_feat", "t18"]]
@@ -2271,9 +2271,9 @@ func xaXaoIfaceCore(_ forms0: Any?, _ ifm: Any?, _ pins: Any?, _ partial: Any?, 
             return nil
         }
     }())
-    let t21p = (nth(2, r2) != nil ||
+    let t21p = ((nth(2, r2)) != nil ||
         xaXifMetasNeedT21P(metas0) != nil ||
-        xaNteIfaceT21P(pubMetas, [udefs, gdefs], xaNteMetaNames(xaAppendFast(sdmetas, ifm), nil)) != nil)
+        (xaNteIfaceT21P(pubMetas, [udefs, gdefs], xaNteMetaNames(xaAppendFast(sdmetas, ifm), nil))) != nil)
     let feat = (t21p != nil ? xaAppendFast(feat0, [["__xa_xif_feat", "t21"]]) : feat0)
     let metas = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)))
     let trigs0 = xaTgxTriggerNames(
@@ -2304,9 +2304,9 @@ func xaXifPickItemMetas(_ items: Any?, _ acc: Any?) -> Any? {
         return xaXifPickItemMetas(
             items.1,
             ({
-                if (xaXifItemKindP(it, "xif-meta") != nil &&
+                if ((xaXifItemKindP(it, "xif-meta")) != nil &&
                     !(xaXifDbasePinItemP(it) != nil) &&
-                    !(xaTgxMetaP(nth(1, it)) != nil) &&
+                    !((xaTgxMetaP(nth(1, it))) != nil) &&
                     !(xaXifAbiItemP(it) != nil)) {
                     return (nth(1, it), acc)
                 } else {
@@ -2332,7 +2332,7 @@ func xaXifPickDbasePins(_ items: Any?, _ acc: Any?) -> Any? {
         let it = items.0
         return xaXifPickDbasePins(
             items.1,
-            ((xaXifItemKindP(it, "xif-meta") != nil && xaXifDbasePinItemP(it) != nil) ? (nth(1, it), acc) : acc)
+            (((xaXifItemKindP(it, "xif-meta")) != nil && xaXifDbasePinItemP(it) != nil) ? (nth(1, it), acc) : acc)
         )
     }
 }
@@ -2423,7 +2423,7 @@ func xaXifTypeKnownP(_ rawt: Any?, _ stypes: Any?, _ fntpset: Any?) -> Any? {
 /// struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
 /// an alias name as a struct.
 func xaXifChkKnownType(_ rawt: Any?, _ stypes: Any?, _ fntpset: Any?, _ name: Any?) -> Any? {
-    if xaXifTypeKnownP(rawt, stypes, fntpset) != nil {
+    if (xaXifTypeKnownP(rawt, stypes, fntpset)) != nil {
         return true
     } else {
         fatalError("Link error: interface of " + name + " references unknown type " + xaStdFormatSexp(rawt))
@@ -2477,8 +2477,10 @@ func xaXifApplySigIf(_ name: Any?, _ stub0: Any?, _ ifm: Any?, _ mod: Any?) -> A
     let params = xaXifSanitizeParams(rawparams, stypes, fntpset, name, nil)
     let pr = xaParseTypedParamsTp(params, stypes, fntpset, nil, nil, nil, nil, nil)
     let sig = xaSplitDefunSig(stub.1.1.1)
-    let rawret0 = (sig.0 != nil ? (xaXifLenvecRetP(nth(1, sig)) != nil ? nth(1, sig) : (xaSplitRetRefinementTp(nth(1, sig), stypes, true, fntpset)).0) : nil)
-    let retOk = (sig.0 != nil && !stringp(rawret0) && xaXifChkKnownType(rawret0, stypes, fntpset, name) != nil)
+    let rawret0 = (sig.0 != nil ? ((xaXifLenvecRetP(nth(1, sig))) != nil ? nth(1, sig) : (xaSplitRetRefinementTp(nth(1, sig), stypes, true, fntpset)).0) : nil)
+    let retOk = (sig.0 != nil &&
+        !stringp(rawret0) &&
+        (xaXifChkKnownType(rawret0, stypes, fntpset, name)) != nil)
     let rawret = (retOk != nil ? rawret0 : nil)
     let rtype = (retOk != nil ? xaNormTypeValIn(rawret, stypes, true, fntpset, true) : 0)
     let runiq = ((sig.0 != nil && xaTypeIsUniqueP(rawret0) != nil) ? xaTypeUniqueBase(rawret0) : nil)
@@ -2493,12 +2495,12 @@ func xaXifApplySigIf(_ name: Any?, _ stub0: Any?, _ ifm: Any?, _ mod: Any?) -> A
     }())
     let rawptypes = nth(4, pr)
     let _effok = xaValidateFnTypeEffs((retOk != nil ? (rawret, rawptypes) : rawptypes), effset)
-    let cres = (nth(2, sig) != nil ? xaParseFnCapSpecIn(nth(3, sig), effset) : nil)
+    let cres = ((nth(2, sig)) != nil ? xaParseFnCapSpecIn(nth(3, sig), effset) : nil)
     let fneffdecl = (cres == nil ? nil : nth(1, cres))
     let needGen = (isgenfn != nil ||
         fneff != nil ||
         fneffdecl != nil ||
-        xaXifRawHasParamP((retOk != nil ? (rawret, rawptypes) : rawptypes), stypes) != nil)
+        (xaXifRawHasParamP((retOk != nil ? (rawret, rawptypes) : rawptypes), stypes)) != nil)
     let mod1 = xaBorRecordXb(
         name,
         pu.0,
@@ -2576,10 +2578,10 @@ func xaXifApplySigsLoop(_ items: Any?, _ ifm: Any?, _ mod: Any?) -> Any? {
         return mod
     } else {
         let it = items.0
-        if xaXifItemKindP(it, "xif-sig") != nil {
+        if (xaXifItemKindP(it, "xif-sig")) != nil {
             let fx_2 = xaTrdynStubFix(nth(3, it), ifm, mod)
             return xaXifApplySigsLoop(items.1, ifm, xaXifApplySigIf(nth(1, it), fx_2.0, ifm, fx_2.1))
-        } else if xaXifItemKindP(it, "xif-ustd") != nil {
+        } else if (xaXifItemKindP(it, "xif-ustd")) != nil {
             return xaXifApplySigsLoop(items.1, ifm, xaScanPreMarkUserStd(nth(1, it), mod))
         } else {
             return xaXifApplySigsLoop(items.1, ifm, mod)
@@ -2617,7 +2619,7 @@ func xaXifSigsNeedGenP(_ items: Any?, _ ifm: Any?, _ stypes: Any?) -> Any? {
         return nil
     } else {
         let it = items.0
-        if xaXifItemKindP(it, "xif-sig") != nil {
+        if (xaXifItemKindP(it, "xif-sig")) != nil {
             let stub0 = nth(3, it)
             let stub = ({
                 if ifm == nil {
@@ -2632,7 +2634,7 @@ func xaXifSigsNeedGenP(_ items: Any?, _ ifm: Any?, _ stypes: Any?) -> Any? {
                 }
             }())
             let hdr = (pairp(stub.1) ? nth(1, stub) : nil)
-            if (pairp(hdr) || xaXifRawHasParamP(xaXifStubRawTypes(stub), stypes) != nil) {
+            if (pairp(hdr) || (xaXifRawHasParamP(xaXifStubRawTypes(stub), stypes)) != nil) {
                 return true
             } else {
                 return xaXifSigsNeedGenP(items.1, ifm, stypes)
@@ -2648,9 +2650,9 @@ func xaXifSigsNeedGenP(_ items: Any?, _ ifm: Any?, _ stypes: Any?) -> Any? {
 func xaXifPreMarkGen(_ items: Any?, _ ifm: Any?, _ mod: Any?) -> Any? {
     let tt = xaCmodTyptbl(mod)
     let st = (tt == nil ? nil : tt.1.0)
-    if (st != nil && xaSbHasP(" ?has_gen", st) != nil) {
+    if (st != nil && (xaSbHasP(" ?has_gen", st)) != nil) {
         return mod
-    } else if xaXifSigsNeedGenP(items, ifm, st) != nil {
+    } else if (xaXifSigsNeedGenP(items, ifm, st)) != nil {
         return xaScanPreMarkGen(mod)
     } else {
         return mod
@@ -3087,10 +3089,10 @@ func xaUxdDispatchControl(_ cfd: Any?, _ line: Any?, _ fingerprint: Any?) -> Any
     } else if Int64(line.count) > 65535 {
         _ = xaUxdReplyClose(cfd, "ERR daemon request too large\n")
         return true
-    } else if stringEqAt(line, 0, "(eval ") != nil {
+    } else if (stringEqAt(line, 0, "(eval ")) != nil {
         _ = xaUxdHandleEval(cfd, line)
         return true
-    } else if stringEqAt(line, 0, "(compile-v2 ") != nil {
+    } else if (stringEqAt(line, 0, "(compile-v2 ")) != nil {
         return "compile"
     } else {
         _ = xaUxdReplyClose(cfd, "ERR unknown command\n")
@@ -3130,7 +3132,7 @@ func xaUxdLoopAir(_ lfd: Any?, _ sockPath: Any?, _ fingerprint: Any?) -> Any? {
         if (line == nil || Int64(line.count) == 0) {
             _ = unixClose(cfd)
             return xaUxdLoopAir(lfd, sockPath, fingerprint)
-        } else if xaUxdDispatchAir(cfd, line, fingerprint) != nil {
+        } else if (xaUxdDispatchAir(cfd, line, fingerprint)) != nil {
             return xaUxdLoopAir(lfd, sockPath, fingerprint)
         } else {
             return xaUxdShutdown(lfd, sockPath)
@@ -3284,7 +3286,7 @@ func xaLeanInstChecks(_ ins: Any?, _ va: Any?, _ tbl: Any?, _ acc: Any?) -> Any?
             return xaLeanPushInvalid(191, acc)
         }
     case 47:
-        if !(xaSbHasP(nth(1, ins), tbl) != nil) {
+        if !((xaSbHasP(nth(1, ins), tbl)) != nil) {
             return xaLeanPushInvalid(47, acc)
         } else {
             return acc
@@ -3352,7 +3354,7 @@ func xaLeanInstChecks(_ ins: Any?, _ va: Any?, _ tbl: Any?, _ acc: Any?) -> Any?
             return xaLeanPushSib(211, nth(3, ins), nth(1, ins), nth(2, ins), nth(5, ins), nth(4, ins), acc)
         }
     case 190:
-        if xaBeX64RmwAluP(nth(5, ins)) != nil {
+        if (xaBeX64RmwAluP(nth(5, ins))) != nil {
             return xaLeanPushSib(190, nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
         } else {
             return xaLeanPushInvalid(190, acc)
@@ -3887,7 +3889,7 @@ func xaXifAbiFieldP(_ f: Any?, _ k: Any?) -> Any? {
 func xaXifAbiField(_ m: Any?, _ k: Any?) -> Any? {
     if !pairp(m) {
         return nil
-    } else if xaXifAbiFieldP(m.0, k) != nil {
+    } else if (xaXifAbiFieldP(m.0, k)) != nil {
         return m.0
     } else {
         return xaXifAbiField(m.1, k)
@@ -3903,7 +3905,7 @@ func xaXifAbiEntryP(_ m: Any?) -> Any? {
 func xaXifAbiNoObj(_ fs: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
-    } else if xaXifAbiFieldP(fs.0, "obj") != nil {
+    } else if (xaXifAbiFieldP(fs.0, "obj")) != nil {
         return xaXifAbiNoObj(fs.1, acc)
     } else {
         return xaXifAbiNoObj(fs.1, (fs.0, acc))
@@ -4055,13 +4057,13 @@ func xaXifAbiEntryValidP(_ m: Any?) -> Any? {
         pairp(wk.1) &&
         wk.1.1 == nil &&
         symbolp(nth(1, wk)) &&
-        xaXifAbiWorkerKindOkP(String(nth(1, wk)), nth(1, tg), ps.1, rs.1) != nil &&
+        (xaXifAbiWorkerKindOkP(String(nth(1, wk)), nth(1, tg), ps.1, rs.1)) != nil &&
         nth(2, m) == xaXifAbiEntryWsym(m))
 }
 
 /// True for an interface item `(xif-meta (abi-entry ...))`.
 func xaXifAbiItemP(_ it: Any?) -> Any? {
-    return (xaXifItemKindP(it, "xif-meta") != nil && pairp(it.1) && xaXifAbiEntryP(nth(1, it)) != nil)
+    return ((xaXifItemKindP(it, "xif-meta")) != nil && pairp(it.1) && (xaXifAbiEntryP(nth(1, it))) != nil)
 }
 
 /// Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
@@ -4069,7 +4071,7 @@ func xaXifAbiItemP(_ it: Any?) -> Any? {
 func xaXifAbiEntryStaleLoop(_ items: Any?, _ acc: Any?) -> Any? {
     if items == nil {
         return reverse(acc)
-    } else if (xaXifAbiItemP(items.0) != nil && !(xaXifAbiEntryValidP(nth(1, items.0)) != nil)) {
+    } else if (xaXifAbiItemP(items.0) != nil && !((xaXifAbiEntryValidP(nth(1, items.0))) != nil)) {
         return xaXifAbiEntryStaleLoop(items.1, acc)
     } else {
         return xaXifAbiEntryStaleLoop(items.1, (items.0, acc))
@@ -4179,7 +4181,7 @@ func xaXifAbiEntrySelftest() -> Any? {
             )
         )),
         ("provider-h16", (xaXifAbiEntryValidP(r2) != nil && !(nth(2, r) == nth(2, r2)))),
-        ("no-provider", !(xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", ["provider", ""])) != nil)),
+        ("no-provider", !((xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", ["provider", ""]))) != nil)),
         ("tampered", !(xaXifAbiEntryValidP(badName) != nil)),
         ("version", !(xaXifAbiEntryValidP(badAbi) != nil)),
         ("win64-v2", !(xaXifAbiEntryValidP(badW64V2) != nil)),
@@ -4205,7 +4207,7 @@ func xaXifAbiStSet(_ m: Any?, _ k: Any?, _ f: Any?) -> Any? {
 func xaXifAbiStSetLoop(_ fs: Any?, _ k: Any?, _ f: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
-    } else if xaXifAbiFieldP(fs.0, k) != nil {
+    } else if (xaXifAbiFieldP(fs.0, k)) != nil {
         return xaXifAbiStSetLoop(fs.1, k, f, (f, acc))
     } else {
         return xaXifAbiStSetLoop(fs.1, k, f, (fs.0, acc))
@@ -4311,7 +4313,7 @@ func xaXaoModBodyExpMacP(_ body: Any?, _ exps: Any?) -> Any? {
                 let allS = xaUmacAllSymsLoop([f.1.1.1], nil)
                 if (xaUmacReservedP(mnm) != nil ||
                     (xaAvlGet(mnm, exps)) != nil ||
-                    xaXaoSymInListP("defmacro", allS) != nil) {
+                    (xaXaoSymInListP("defmacro", allS)) != nil) {
                     return true
                 } else {
                     return xaXaoModBodyExpMacP(body.1, exps)
@@ -4339,7 +4341,7 @@ func xaXaoUnitHasExpMacP(_ forms: Any?) -> Any? {
             pairp(f.1) &&
             symbolp(nth(1, f))) {
             let body = f.1.1
-            if xaXaoModBodyExpMacP(body, xaXaoModExportSet(body, nil)) != nil {
+            if (xaXaoModBodyExpMacP(body, xaXaoModExportSet(body, nil))) != nil {
                 return true
             } else {
                 return xaXaoUnitHasExpMacP(forms.1)
@@ -4354,7 +4356,7 @@ func xaXaoUnitHasExpMacP(_ forms: Any?) -> Any? {
 
 /// True only for non-overridable syntax/special forms that cannot be shadowed by top-level user definitions.
 func xaXaoSpecialFormP(_ nm: Any?) -> Any? {
-    return (xaStrIn(
+    return ((xaStrIn(
             nm,
             "t",
             "nil",
@@ -4367,8 +4369,8 @@ func xaXaoSpecialFormP(_ nm: Any?) -> Any? {
             "let",
             "let*",
             "progn"
-        ) != nil ||
-        xaStrIn(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values") != nil)
+        )) != nil ||
+        (xaStrIn(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values")) != nil)
 }
 
 /// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
@@ -4435,7 +4437,7 @@ func xaXaoCollectTodoExtRefs(_ todo: Any?, _ hmap: Any?, _ tmap: Any?, _ mmap: A
         let skip = ({
             if it.0 != nil {
                 return ((xaAvlGet(nm, tmap)) != nil ||
-                    xaStrIn(
+                    (xaStrIn(
                         nm,
                         "i64",
                         "f64",
@@ -4450,7 +4452,7 @@ func xaXaoCollectTodoExtRefs(_ todo: Any?, _ hmap: Any?, _ tmap: Any?, _ mmap: A
                         "pvec",
                         "slice",
                         "fn"
-                    ) != nil)
+                    )) != nil)
             } else {
                 return ((xaAvlGet(nm, hmap)) != nil || (xaAvlGet(nm, mmap)) != nil || xaXaoSpecialFormP(nm) != nil)
             }

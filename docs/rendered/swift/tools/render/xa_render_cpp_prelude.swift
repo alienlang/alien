@@ -1103,7 +1103,7 @@ func xarCppScanAlLoop(_ body: Any?, _ pos: Any?, _ n: Any?, _ hset: Any?, _ acc:
     if hit < 0 {
         return acc
     } else {
-        let prevOk = (hit == 0 || !(xarCppIdentByteP(body[hit - 1]) != nil))
+        let prevOk = (hit == 0 || !((xarCppIdentByteP(body[hit - 1])) != nil))
         let end = xarCppScanIdentEnd(body, hit + 3, n)
         let nextOk = (end < n &&
             ({
@@ -1132,7 +1132,7 @@ func xarCppScanAltypesLoop(_ body: Any?, _ pos: Any?, _ n: Any?, _ tset: Any?, _
     if hit < 0 {
         return acc
     } else {
-        let prevOk = (hit == 0 || !(xarCppIdentByteP(body[hit - 1]) != nil))
+        let prevOk = (hit == 0 || !((xarCppIdentByteP(body[hit - 1])) != nil))
         let end = xarCppScanIdentEnd(body, hit + 2, n)
         let acc2 = ({
             if prevOk != nil {
@@ -1337,39 +1337,39 @@ func xarCppRenderPrelude(_ body: Any?) -> Any? {
 
 /// Check whether `needle` appears in the tiny `prelude` first before scanning `body`.
 func xarCppHasInEither(_ prelude: Any?, _ body: Any?, _ needle: Any?) -> Any? {
-    return (xarStrContainsP(prelude, needle) != nil || xarStrContainsP(body, needle) != nil)
+    return ((xarStrContainsP(prelude, needle)) != nil || (xarStrContainsP(body, needle)) != nil)
 }
 
 /// Emit minimal standard C++20 `#include` headers, probing the small prelude before scanning `body`.
 func xarCppRenderIncludes(_ prelude: Any?, _ body: Any?) -> Any? {
     let needAny = xarStrContainsP(prelude, "std::any")
     let needBit = xarStrContainsP(prelude, "std::bit_cast")
-    let needCmath = (xarStrContainsP(prelude, "std::fma") != nil ||
-        xarStrContainsP(prelude, "std::isnan") != nil ||
-        xarStrContainsP(prelude, "std::sqrt") != nil ||
-        xarStrContainsP(prelude, "std::floor") != nil ||
-        xarStrContainsP(prelude, "std::ceil") != nil ||
-        xarStrContainsP(prelude, "std::round") != nil ||
-        xarStrContainsP(prelude, "std::fabs") != nil)
-    let needCstddef = (xarCppHasInEither(prelude, body, "std::size_t") != nil ||
-        xarCppHasInEither(prelude, body, "std::nullptr_t") != nil)
+    let needCmath = ((xarStrContainsP(prelude, "std::fma")) != nil ||
+        (xarStrContainsP(prelude, "std::isnan")) != nil ||
+        (xarStrContainsP(prelude, "std::sqrt")) != nil ||
+        (xarStrContainsP(prelude, "std::floor")) != nil ||
+        (xarStrContainsP(prelude, "std::ceil")) != nil ||
+        (xarStrContainsP(prelude, "std::round")) != nil ||
+        (xarStrContainsP(prelude, "std::fabs")) != nil)
+    let needCstddef = ((xarCppHasInEither(prelude, body, "std::size_t")) != nil ||
+        (xarCppHasInEither(prelude, body, "std::nullptr_t")) != nil)
     let needLimits = xarCppHasInEither(prelude, body, "std::numeric_limits")
-    let needStdexcept = (xarCppHasInEither(prelude, body, "std::runtime_error") != nil ||
-        xarStrContainsP(prelude, "std::out_of_range") != nil ||
-        xarStrContainsP(prelude, "std::overflow_error") != nil ||
-        xarStrContainsP(prelude, "std::domain_error") != nil)
+    let needStdexcept = ((xarCppHasInEither(prelude, body, "std::runtime_error")) != nil ||
+        (xarStrContainsP(prelude, "std::out_of_range")) != nil ||
+        (xarStrContainsP(prelude, "std::overflow_error")) != nil ||
+        (xarStrContainsP(prelude, "std::domain_error")) != nil)
     let needSv = xarStrContainsP(prelude, "std::string_view")
-    let needTuple = (xarCppHasInEither(prelude, body, "std::tuple") != nil ||
-        xarStrContainsP(body, "std::make_tuple") != nil)
-    let needTt = (xarStrContainsP(prelude, "std::is_") != nil ||
-        xarStrContainsP(prelude, "std::decay_t") != nil ||
-        xarStrContainsP(prelude, "std::enable_if_t") != nil ||
-        xarStrContainsP(prelude, "std::conditional_t") != nil ||
-        xarStrContainsP(body, "std::type_identity_t") != nil ||
-        xarStrContainsP(body, "std::decay_t") != nil)
-    let needConcepts = (xarCppHasInEither(prelude, body, "std::convertible_to") != nil ||
-        xarCppHasInEither(prelude, body, "std::same_as") != nil)
-    return (needAny != nil ? "#include <any>\n" : "") + (needBit != nil ? "#include <bit>\n" : "") + (needCmath != nil ? "#include <cmath>\n" : "") + (needConcepts != nil ? "#include <concepts>\n" : "") + (needCstddef != nil ? "#include <cstddef>\n" : "") + "#include <cstdint>\n" + "#include <functional>\n" + (needLimits != nil ? "#include <limits>\n" : "") + "#include <memory>\n" + "#include <optional>\n" + (needStdexcept != nil ? "#include <stdexcept>\n" : "") + "#include <string>\n" + (needSv != nil ? "#include <string_view>\n" : "") + (needTuple != nil ? "#include <tuple>\n" : "") + (needTt != nil ? "#include <type_traits>\n" : "") + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n"
+    let needTuple = ((xarCppHasInEither(prelude, body, "std::tuple")) != nil ||
+        (xarStrContainsP(body, "std::make_tuple")) != nil)
+    let needTt = ((xarStrContainsP(prelude, "std::is_")) != nil ||
+        (xarStrContainsP(prelude, "std::decay_t")) != nil ||
+        (xarStrContainsP(prelude, "std::enable_if_t")) != nil ||
+        (xarStrContainsP(prelude, "std::conditional_t")) != nil ||
+        (xarStrContainsP(body, "std::type_identity_t")) != nil ||
+        (xarStrContainsP(body, "std::decay_t")) != nil)
+    let needConcepts = ((xarCppHasInEither(prelude, body, "std::convertible_to")) != nil ||
+        (xarCppHasInEither(prelude, body, "std::same_as")) != nil)
+    return ((needAny != nil ? "#include <any>\n" : "")) + ((needBit != nil ? "#include <bit>\n" : "")) + ((needCmath != nil ? "#include <cmath>\n" : "")) + ((needConcepts != nil ? "#include <concepts>\n" : "")) + ((needCstddef != nil ? "#include <cstddef>\n" : "")) + "#include <cstdint>\n" + "#include <functional>\n" + ((needLimits != nil ? "#include <limits>\n" : "")) + "#include <memory>\n" + "#include <optional>\n" + ((needStdexcept != nil ? "#include <stdexcept>\n" : "")) + "#include <string>\n" + ((needSv != nil ? "#include <string_view>\n" : "")) + ((needTuple != nil ? "#include <tuple>\n" : "")) + ((needTt != nil ? "#include <type_traits>\n" : "")) + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n"
 }
 
 /// Emit the C++20 view summary header comment and optional file-level effect summary.
@@ -1449,8 +1449,8 @@ func xarCppPrescanScopeTypes(_ forms: Any?, _ acc: Any?) -> Any? {
         let f = forms.0
         if (pairp(f) &&
             symbolp(f.0) &&
-            (xarStrEq2(String(f.0), "struct", "defstruct") != nil ||
-                xarStrEq2(String(f.0), "data", "deftype") != nil) &&
+            ((xarStrEq2(String(f.0), "struct", "defstruct")) != nil ||
+                (xarStrEq2(String(f.0), "data", "deftype")) != nil) &&
             xarProperListLen(f) >= 2 &&
             (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
             let (_ts, traw, _tps) = xarSplitTypeHdr(cadr(f))
@@ -1519,7 +1519,7 @@ func xarCppPrescanExtrasLoop(_ forms: Any?, _ modPfx: Any?, _ kw: Any?, _ stbl: 
                 let mtys = xarCppPrescanScopeTypes(cddr(f), [:])
                 let s1 = xarCppPrescanExtrasLoop(cddr(f), mpfx, kw, stbl, cases, mtys, [:])
                 return xarCppPrescanExtrasLoop(rem, modPfx, kw, s1, cases, scopeTys, definedTys)
-            } else if (xarStrEq2(hn, "struct", "defstruct") != nil &&
+            } else if ((xarStrEq2(hn, "struct", "defstruct")) != nil &&
                 flen >= 2 &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
                 let (_ssym, sraw, _tps) = xarSplitTypeHdr(cadr(f))
@@ -1541,7 +1541,7 @@ func xarCppPrescanExtrasLoop(_ forms: Any?, _ modPfx: Any?, _ kw: Any?, _ stbl: 
                     scopeTys,
                     definedTys.merging([slow: true]) { _, new in new }
                 )
-            } else if (xarStrEq2(hn, "data", "deftype") != nil &&
+            } else if ((xarStrEq2(hn, "data", "deftype")) != nil &&
                 flen >= 2 &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
                 let (_tsym, traw, tps0) = xarSplitTypeHdr(cadr(f))
@@ -1599,10 +1599,10 @@ func xarCppPrescanExtrasLoop(_ forms: Any?, _ modPfx: Any?, _ kw: Any?, _ stbl: 
                 let (hasRet, rawRet, _hc, _cs, _rq, _en, _dc, _body) = xarSplitDefunPartsEv(rest, evset)
                 let isBool = (hasRet != nil &&
                     symbolp(rawRet) &&
-                    xarStrEq2(stringDowncase(String(rawRet)), "bool", "boolean") != nil)
+                    (xarStrEq2(stringDowncase(String(rawRet)), "bool", "boolean")) != nil)
                 let isOpt = (hasRet != nil && pairp(rawRet) && symbolp(rawRet.0) && stringDowncase(String(rawRet.0)) == "?")
                 let menv = (modPfx == nil ? xarCppEnvEmpty(s1) : xarEnvWithMod(xarCppEnvEmpty(s1), modPfx, [:], [:]))
-                let isLst = (hasRet != nil && xarCppAlienTyIsListP(rawRet, menv, s1) != nil)
+                let isLst = (hasRet != nil && (xarCppAlienTyIsListP(rawRet, menv, s1)) != nil)
                 let s2 = (isBool != nil ? xarCppPutIn(s1, "__cpp_fn_bool", fkey, true) : s1)
                 let s3 = (isOpt != nil ? xarCppPutIn(s2, "__cpp_fn_opt", fkey, true) : s2)
                 let s4 = (isLst != nil ? xarCppPutIn(s3, "__cpp_fn_list", fkey, true) : s3)

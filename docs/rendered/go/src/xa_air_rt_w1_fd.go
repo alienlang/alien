@@ -71,7 +71,8 @@ func xaAirRtW1fData() any {
 }
 
 // Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
-// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
+// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW 128=NONBLOCK 256=REGONLY.
+// When NONBLOCK or REGONLY is set, also OR O_NOCTTY (256) so opening a tty device never acquires a controlling terminal.
 func xaAirRtW1fOpenFlagsRoutine() any {
 	return []any{
 		alSym("routine"),
@@ -120,6 +121,16 @@ func xaAirRtW1fOpenFlagsRoutine() any {
 				},
 			},
 			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), alSym("af"), 128}, 0},
+				[]any{alSym("set!"), alSym("kf"), []any{alSym("or"), alSym("kf"), 2048}},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), alSym("af"), 384}, 0},
+				[]any{alSym("set!"), alSym("kf"), []any{alSym("or"), alSym("kf"), 256}},
+			},
+			[]any{
 				alSym("ret"),
 				[]any{
 					alSym("or"),
@@ -132,6 +143,7 @@ func xaAirRtW1fOpenFlagsRoutine() any {
 }
 
 // Returns the fd-open builtin routine: opens a file by path with portable flags, returns fd or -errno.
+// When portable flag 256 (REGONLY) is set, verifies S_IFREG on the open fd via kernel rt_w1s_stat_fd (zero /proc dep).
 func xaAirRtW1fFdOpenRoutine() any {
 	return []any{
 		alSym("routine"),
@@ -195,6 +207,48 @@ func xaAirRtW1fFdOpenRoutine() any {
 					alSym("set!"),
 					alSym("rc"),
 					[]any{alSym("sys"), alSym("openat"), -100, alSym("cpath"), alSym("kf"), alSym("am")},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym(">="), alSym("rc"), 0},
+					[]any{alSym("!="), []any{alSym("and"), alSym("af"), 256}, 0},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{alSym("st"), alSym("ptr"), []any{alSym("alloca"), 48}},
+						[]any{
+							alSym("src"),
+							alSym("i64"),
+							[]any{alSym("call"), "rt_w1s_stat_fd", alSym("rc"), alSym("st")},
+						},
+						[]any{
+							alSym("fmode"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{alSym("<"), alSym("src"), 0},
+								0,
+								[]any{alSym("load"), alSym("i64"), alSym("st"), 0},
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("or"),
+							[]any{alSym("<"), alSym("src"), 0},
+							[]any{alSym("!="), []any{alSym("and"), alSym("fmode"), 61440}, 32768},
+						},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("sys-void"), alSym("close"), alSym("rc")},
+							[]any{alSym("set!"), alSym("rc"), -22},
+						},
+					},
 				},
 			},
 			[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("rc"), 3}}},

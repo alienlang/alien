@@ -1126,7 +1126,7 @@ function xalInFixnumpTestP(e, env) {
             (
               al_eq(head(e), sym("fixnump")) &&
               (
-                al_bool((!(al_at(env, 0n)).has(sym("fixnump")))) &&
+                al_bool((!((al_at(env, 0n)).has(sym("fixnump"))))) &&
                 (
                   symbolp(head(tail(e))) &&
                   (al_bool((!(head(tail(e)) === null))) && al_bool((!(al_eq(head(tail(e)), true)))))

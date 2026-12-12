@@ -3094,7 +3094,7 @@ fun xaBeA64LayoutCodeFixpoint(forms: Any?, startPos: Any?, vbase: Any?): Any? {
         span < 32768L -> {
             return listOf(lay.first, lay.second, forms)
         }
-        (span < 1048576L && !(xaBeA64HasOobTbzP(forms, startPos, vbase, lay.second) != null)) -> {
+        (span < 1048576L && !((xaBeA64HasOobTbzP(forms, startPos, vbase, lay.second)) != null)) -> {
             return listOf(lay.first, lay.second, forms)
         }
         else -> {
@@ -4170,7 +4170,7 @@ private fun xaBeA64QsRewriteObjCode(forms: Any?, qsSet: Any?, acc: Any?): Any? {
                     Pair(f, Pair(listOf("ldp-post", 29L, 30L, 31L, 2L), Pair(listOf("bl", "xa_qs_chk"), Pair(listOf("stp-pre", 29L, 30L, 31L, -2L), acc))))
                 )
             }
-            (pairp(f) && !(f.first == "lbl") && xaBeA64QsOpsInSetP(f.second, qsSet) != null) -> {
+            (pairp(f) && !(f.first == "lbl") && (xaBeA64QsOpsInSetP(f.second, qsSet)) != null) -> {
                 error("xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: " + f.first.toString())
             }
             else -> {

@@ -341,7 +341,7 @@ func xaTrUnboundLoop(_ ks: Any?, _ tyenv: Any?, _ acc: Any?) -> Any? {
 /// the caller's own type variables (a constrained generic's template check, where `a` may meet an ADT's `a`) is
 /// never mistaken for an unbound parameter of the callee.
 func xaTrInstTy(_ raw: Any?, _ tyenv: Any?, _ tpset: Any?) -> Any? {
-    if xaTrTyOpenP(raw, xaTrUnboundLoop(xaAvlKeysStk([tpset], nil), tyenv, nil)) != nil {
+    if (xaTrTyOpenP(raw, xaTrUnboundLoop(xaAvlKeysStk([tpset], nil), tyenv, nil))) != nil {
         return nil
     } else {
         return xaTrSubstEnv(raw, tyenv)
@@ -396,7 +396,7 @@ func xaTrElemTy(_ ty: Any?) -> Any? {
     if (pairp(ty) &&
         xaProperListP(ty) != nil &&
         symbolp(ty.0) &&
-        xaStrIn(stringDowncase(String(ty.0)), "list", "vec", "pvec") != nil &&
+        (xaStrIn(stringDowncase(String(ty.0)), "list", "vec", "pvec")) != nil &&
         (xaListLen(ty) == 2 || (xaListLen(ty) == 3 && stringDowncase(String(ty.0)) == "vec"))) {
         return nth(1, ty)
     } else {
@@ -411,7 +411,7 @@ func xaTrSlotTys(_ ty: Any?) -> Any? {
         xaProperListP(ty) != nil &&
         symbolp(ty.0) &&
         ty.0 != nil &&
-        xaStrIn(stringDowncase(String(ty.0)), "pair", "tuple") != nil &&
+        (xaStrIn(stringDowncase(String(ty.0)), "pair", "tuple")) != nil &&
         pairp(ty.1)) {
         return ty.1
     } else {
@@ -541,13 +541,13 @@ func xaTrUniformTy(_ tys: Any?, _ first: Any?) -> Any? {
 
 /// Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 func xaTrBuiltinTy(_ hn: Any?, _ tys: Any?) -> Any? {
-    if xaStrIn(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte") != nil {
+    if (xaStrIn(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte")) != nil {
         return "i64"
-    } else if xaStrIn(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp") != nil {
+    } else if (xaStrIn(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp")) != nil {
         return "str"
     } else if hn == "sym" {
         return "sym"
-    } else if xaStrIn(
+    } else if (xaStrIn(
         hn,
         "null",
         "pairp",
@@ -573,9 +573,9 @@ func xaTrBuiltinTy(_ hn: Any?, _ tys: Any?) -> Any? {
         "f64<",
         "f64>",
         "f64="
-    ) != nil {
+    )) != nil {
         return "bool"
-    } else if xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "float") != nil {
+    } else if (xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "float")) != nil {
         return "f64"
     } else if hn == "list" {
         let u = xaTrUniformTy(tys, nil)
@@ -584,10 +584,10 @@ func xaTrBuiltinTy(_ hn: Any?, _ tys: Any?) -> Any? {
         } else {
             return ["list", u]
         }
-    } else if xaStrIn(hn, "+", "-", "*") != nil {
-        if xaTrAllTyP(tys, "i64") != nil {
+    } else if (xaStrIn(hn, "+", "-", "*")) != nil {
+        if (xaTrAllTyP(tys, "i64")) != nil {
             return "i64"
-        } else if xaTrAllTyP(tys, "f64") != nil {
+        } else if (xaTrAllTyP(tys, "f64")) != nil {
             return "f64"
         } else {
             return nil
@@ -677,9 +677,9 @@ func xaTrCallTy(_ hn0: Any?, _ tys: Any?, _ args: Any?, _ tps: Any?, _ ctx: Any?
         return xaTrCdrTy(tys.0)
     } else if (xaTrElemReadHeadP(hn) != nil && pairp(tys)) {
         return xaTrElemReadTy(tys.0, args)
-    } else if (xaStrIn(hn, "get", "map-get") != nil && xaListLen(args) == 2) {
+    } else if ((xaStrIn(hn, "get", "map-get")) != nil && xaListLen(args) == 2) {
         return xaTrRecReadTy(nil, tys, args, tps, ctx)
-    } else if (xaStrIn(hn, "get-or", "map-get-or") != nil && xaListLen(args) == 3) {
+    } else if ((xaStrIn(hn, "get-or", "map-get-or")) != nil && xaListLen(args) == 3) {
         return xaTrRecReadTy(true, tys, args, tps, ctx)
     } else {
         return xaTrxuXfTy(hn0, hn, tys, ctx)
@@ -704,7 +704,7 @@ func xaTrUnify(_ pat: Any?, _ ty: Any?, _ tpset: Any?, _ tyenv: Any?) -> Any? {
         return tyenv
     } else if symbolp(pat) {
         let s = stringDowncase(String(pat))
-        if (xaSbHasP(s, tpset) != nil && (xaAvlGet(s, tyenv)) == nil) {
+        if ((xaSbHasP(s, tpset)) != nil && (xaAvlGet(s, tyenv)) == nil) {
             return xaAvlPut(s, ty, tyenv)
         } else {
             return tyenv
@@ -823,7 +823,7 @@ func xaTrHasImplP(_ tlow: Any?, _ ty: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
     let ident = xaTrTyIdent(ty)
     if d > xaTrDepthCap() {
         return nil
-    } else if (ident != nil && xaSbHasP("i:" + xaTrK2(tlow, ident), ctx) != nil) {
+    } else if (ident != nil && (xaSbHasP("i:" + xaTrK2(tlow, ident), ctx)) != nil) {
         return true
     } else {
         return xaTrHasPimplP(tlow, ty, ctx, d)
@@ -856,7 +856,7 @@ func xaTrHasPimplP(_ tlow: Any?, _ ty: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
 func xaTrHasCpsP(_ tps: Any?, _ tys: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
     if tps == nil {
         return true
-    } else if xaTrHasTraitsP(tps.0.1, tys.0, ctx, d) != nil {
+    } else if (xaTrHasTraitsP(tps.0.1, tys.0, ctx, d)) != nil {
         return xaTrHasCpsP(tps.1, tys.1, ctx, d)
     } else {
         return nil
@@ -870,7 +870,7 @@ func xaTrHasTraitsP(_ traits: Any?, _ ty: Any?, _ ctx: Any?, _ d: Any?) -> Any? 
         return true
     } else if ty == nil {
         return nil
-    } else if xaTrHasImplP(stringDowncase(traits.0), ty, ctx, d) != nil {
+    } else if (xaTrHasImplP(stringDowncase(traits.0), ty, ctx, d)) != nil {
         return xaTrHasTraitsP(traits.1, ty, ctx, d)
     } else {
         return nil
@@ -892,7 +892,7 @@ func xaTrTyDispOf(_ ty: Any?, _ ctx: Any?) -> Any? {
 func xaTrChkOneImpl(_ traits: Any?, _ ty: Any?, _ ctx: Any?) -> Any? {
     if traits == nil {
         return true
-    } else if xaTrHasImplP(stringDowncase(traits.0), ty, ctx, 0) != nil {
+    } else if (xaTrHasImplP(stringDowncase(traits.0), ty, ctx, 0)) != nil {
         return xaTrChkOneImpl(traits.1, ty, ctx)
     } else {
         fatalError("Type error: type " + xaTrTyDispOf(ty, ctx) + " does not implement trait " + traits.0)
@@ -933,7 +933,7 @@ func xaTrCpMemberP(_ nm: Any?, _ cps: Any?) -> Any? {
 func xaTrFreeTps(_ alltp: Any?, _ cps: Any?, _ acc: Any?) -> Any? {
     if alltp == nil {
         return reverse(acc)
-    } else if xaTrCpMemberP(alltp.0, cps) != nil {
+    } else if (xaTrCpMemberP(alltp.0, cps)) != nil {
         return xaTrFreeTps(alltp.1, cps, acc)
     } else {
         return xaTrFreeTps(alltp.1, cps, (alltp.0, acc))
@@ -1030,7 +1030,7 @@ func xaTrAbsP(_ tps: Any?) -> Any? {
 /// Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only).
 func xaTrTvBoundP(_ nm: Any?, _ tlow: Any?, _ tps: Any?) -> Any? {
     let h = xaAvlGet(nm, tps)
-    return (h != nil && pairp(h.1) && xaTrEffMemberP(tlow, h.1) != nil)
+    return (h != nil && pairp(h.1) && (xaTrEffMemberP(tlow, h.1)) != nil)
 }
 
 /// Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution.
@@ -1274,7 +1274,7 @@ func xaTrImplHit(_ tlow: Any?, _ dty: Any?, _ hn: Any?, _ ctx: Any?) -> Any? {
 func xaTrRwMethod(_ hn: Any?, _ args: Any?, _ tys: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
     if xaTrdynRecvP(tys) != nil {
         return xaTrdynRwCall(hn, args, tys, ctx, st)
-    } else if xaTrmpMpTrecP(xaTrmpTrec((xaAvlGet("m:" + hn, ctx)).1, ctx)) != nil {
+    } else if (xaTrmpMpTrecP(xaTrmpTrec((xaAvlGet("m:" + hn, ctx)).1, ctx))) != nil {
         return xaTrmpRwMethod(hn, args, tys, tps, ctx, st)
     } else {
         return xaTrRwMethod1(hn, args, tys, tps, ctx, st)
@@ -1294,7 +1294,7 @@ func xaTrRwMethod1(_ hn: Any?, _ args: Any?, _ tys: Any?, _ tps: Any?, _ ctx: An
     let dty = nth(nth(5, mrec), tys)
     let dname = xaTrTyname(dty)
     let _u = (dty == nil ? fatalError("Type error: cannot infer the receiver type of trait method " + mdisp) : true)
-    let tvar = (dname != nil && xaSbHasP(dname, tps) != nil)
+    let tvar = (dname != nil && (xaSbHasP(dname, tps)) != nil)
     let _tv = ((tvar != nil && (xaTrTvBoundP(dname, tlow, tps)) == nil) ? fatalError("Type error: type parameter " + dname + " lacks required trait constraint " + tdisp) : true)
     let rty = xaTrSubstTp(nth(3, mrec), tp, dty)
     let _ck = xaTrChkArgs(ps, tys, tp, dty, mdisp, 0)
@@ -1333,7 +1333,7 @@ func xaTrRwBmethod(_ hn: Any?, _ args: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any
     let _im = ({
         if pr != nil {
             return true
-        } else if (head != nil && xaTrxuPimplRefusal(tlow, xaTrZenc(head), ctx) != nil) {
+        } else if (head != nil && (xaTrxuPimplRefusal(tlow, xaTrZenc(head), ctx)) != nil) {
             return xaTrxuRefused(tdisp, xaTrTyShow(dty), xaTrxuPimplRefusal(tlow, xaTrZenc(head), ctx))
         } else {
             fatalError("Type error: type " + xaTrTyDispOf(dty, ctx) + " does not implement trait " + tdisp)
@@ -1369,7 +1369,7 @@ func xaTrRwBmethod(_ hn: Any?, _ args: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any
 func xaTrChkConcSupers(_ ss: Any?, _ dty: Any?, _ tdisp: Any?, _ ctx: Any?) -> Any? {
     if ss == nil {
         return true
-    } else if xaTrHasImplP(ss.0, dty, ctx, 0) != nil {
+    } else if (xaTrHasImplP(ss.0, dty, ctx, 0)) != nil {
         return xaTrChkConcSupers(ss.1, dty, tdisp, ctx)
     } else {
         fatalError("Type error: type " + xaTrTyShow(dty) + " must implement supertrait " + xaTrTraitDisp(ss.0, ctx) + " required by " + tdisp)
@@ -1380,7 +1380,7 @@ func xaTrChkConcSupers(_ ss: Any?, _ dty: Any?, _ tdisp: Any?, _ ctx: Any?) -> A
 func xaTrChkTvTraits(_ traits: Any?, _ nm: Any?, _ tps: Any?) -> Any? {
     if traits == nil {
         return true
-    } else if xaTrTvBoundP(nm, stringDowncase(traits.0), tps) != nil {
+    } else if (xaTrTvBoundP(nm, stringDowncase(traits.0), tps)) != nil {
         return xaTrChkTvTraits(traits.1, nm, tps)
     } else {
         fatalError("Type error: type parameter " + nm + " lacks required trait constraint " + traits.0)
@@ -1403,7 +1403,7 @@ func xaTrChkAbsTraits(_ traits: Any?, _ ty: Any?, _ ctx: Any?) -> Any? {
 func xaTrChkAbsLoop(_ traits: Any?, _ ty: Any?, _ h: Any?, _ ctx: Any?) -> Any? {
     if traits == nil {
         return true
-    } else if xaSbHasP("p:" + xaTrK2(stringDowncase(traits.0), h), ctx) != nil {
+    } else if (xaSbHasP("p:" + xaTrK2(stringDowncase(traits.0), h), ctx)) != nil {
         return xaTrChkAbsLoop(traits.1, ty, h, ctx)
     } else {
         fatalError("Type error: type " + xaTrTyShow(ty) + " does not implement trait " + traits.0)
@@ -1421,7 +1421,7 @@ func xaTrChkEntail(_ cps: Any?, _ tys: Any?, _ tps: Any?, _ ctx: Any?, _ fname: 
         let ty = tys.0
         let nm = xaTrTyname(ty)
         let _c = ({
-            if (nm != nil && xaSbHasP(nm, tps) != nil) {
+            if (nm != nil && (xaSbHasP(nm, tps)) != nil) {
                 return xaTrChkTvTraits(cps.0.1, nm, tps)
             } else if nm != nil {
                 return xaTrChkOneImpl(cps.0.1, ty, ctx)
@@ -1457,7 +1457,7 @@ func xaTrTyOpenLoop(_ stk: Any?, _ tpset: Any?) -> Any? {
         if x == nil {
             return xaTrTyOpenLoop(rem, tpset)
         } else if symbolp(x) {
-            if xaSbHasP(stringDowncase(String(x)), tpset) != nil {
+            if (xaSbHasP(stringDowncase(String(x)), tpset)) != nil {
                 return true
             } else {
                 return xaTrTyOpenLoop(rem, tpset)
@@ -1473,13 +1473,13 @@ func xaTrTyOpenLoop(_ stk: Any?, _ tpset: Any?) -> Any? {
 /// Rewrites one call form, resolving trait methods and constrained generics by their argument types.
 func xaTrRwCall(_ hn: Any?, _ e: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
     let r = xaTrmpRwCallArgs(hn, e.1, env, tps, ctx, st)
-    if xaTrEnvHasP(hn, env) != nil {
+    if (xaTrEnvHasP(hn, env)) != nil {
         return [(e.0, nth(0, r)), nil, nth(2, r)]
-    } else if xaSbHasP("f:" + hn, ctx) != nil {
+    } else if (xaSbHasP("f:" + hn, ctx)) != nil {
         return xaTrdynNullWrap(hn, r, e, env, tps, ctx)
-    } else if xaSbHasP("m:" + hn, ctx) != nil {
+    } else if (xaSbHasP("m:" + hn, ctx)) != nil {
         return xaTrRwMethod(hn, nth(0, r), nth(1, r), tps, ctx, nth(2, r))
-    } else if xaSbHasP("g:" + hn, ctx) != nil {
+    } else if (xaSbHasP("g:" + hn, ctx)) != nil {
         return xaTrRwGeneric(hn, nth(0, r), nth(1, r), tps, ctx, nth(2, r))
     } else if stringFind(hn, "__xat__chk", 0) >= 0 {
         fatalError("Trait error: forbidden internal compiler name " + hn + ": a template check copy is never callable")
@@ -1496,8 +1496,15 @@ func xaTrRwLambda(_ hd: Any?, _ args: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any
     let lps = xaTrSubstPlist(nth(0, lh), sub)
     let lret = (sub == nil ? nth(3, lh) : xaTratSubstSub(nth(3, lh), sub))
     let benv = xaTrParamsEnv(lps, env)
-    let r = xaTrRwBody(nth(4, lh), benv, xaTrmpWantPut(tps, (nth(2, lh) != nil ? lret : nil)), ctx, st, nil)
-    let pfx = (nth(2, lh) != nil ? [hd, lps, "->", lret] : [hd, lps])
+    let r = xaTrRwBody(
+        nth(4, lh),
+        benv,
+        xaTrmpWantPut(tps, ((nth(2, lh)) != nil ? lret : nil)),
+        ctx,
+        st,
+        nil
+    )
+    let pfx = ((nth(2, lh)) != nil ? [hd, lps, "->", lret] : [hd, lps])
     return [xaAppendFast(pfx, nth(0, r)), nil, nth(2, r)]
 }
 
@@ -1598,7 +1605,7 @@ func xaTrSdxApply(_ ops: Any?, _ ty: Any?) -> Any? {
 func xaTrMtyClip(_ spec: Any?, _ ity: Any?) -> Any? {
     if (symbolp(nth(1, spec)) && stringDowncase(String(nth(1, spec))) == "any") == nil {
         return nth(1, spec)
-    } else if (xaMpatHn(ity) == "?" && xaMpatMemberEqualP(["nil"], nth(2, spec)) != nil) {
+    } else if (xaMpatHn(ity) == "?" && (xaMpatMemberEqualP(["nil"], nth(2, spec))) != nil) {
         return nth(1, ity)
     } else {
         return ity
@@ -1633,7 +1640,7 @@ func xaTrRwUniqAnn(_ hd: Any?, _ args: Any?, _ env: Any?, _ tps: Any?, _ ctx: An
     let qq = (pairp(q0) && symbolp(q0.0) && String(q0.0) == "quote" && pairp(q0.1))
     let sub = xaTrSubOf(tps)
     let qt = (qq != nil ? (sub != nil ? xaTratSubstSub(nth(1, q0), sub) : xaTratFixTy(nth(1, q0), tps, ctx)) : nil)
-    let _up = ((qq != nil && xaTratHasProjP(qt, ctx) != nil) ? fatalError("Type error: cannot resolve associated type projection " + formatSexp(qt)) : true)
+    let _up = ((qq != nil && (xaTratHasProjP(qt, ctx)) != nil) ? fatalError("Type error: cannot resolve associated type projection " + formatSexp(qt)) : true)
     let r = xaTrmpRwArgsW(
         args,
         [nil, (qq != nil ? xaTratFixTy(qt, tps, ctx) : nil)],
@@ -1646,7 +1653,7 @@ func xaTrRwUniqAnn(_ hd: Any?, _ args: Any?, _ env: Any?, _ tps: Any?, _ ctx: An
         nil,
         nil
     )
-    let chg = (qq != nil && (sub != nil || xaTratHasProjP(nth(1, q0), ctx) != nil))
+    let chg = (qq != nil && (sub != nil || (xaTratHasProjP(nth(1, q0), ctx)) != nil))
     let q = (chg != nil ? ["quote", qt] : q0)
     let ra = nth(0, r)
     let na = (chg != nil ? (ra.0, (nth(1, ra), (q, ra.1.1.1))) : ra)
@@ -1655,16 +1662,16 @@ func xaTrRwUniqAnn(_ hd: Any?, _ args: Any?, _ env: Any?, _ tps: Any?, _ ctx: An
 
 /// Rewrites one compound form, dispatching the binding forms before ordinary calls.
 func xaTrRwForm(_ hd: Any?, _ hn: Any?, _ args: Any?, _ e: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
-    if xaStrIn(hn, "quote", "__xa_vec_lit") != nil {
+    if (xaStrIn(hn, "quote", "__xa_vec_lit")) != nil {
         return [e, (hn == "quote" ? xaTrQuoteTy(args) : "vec"), st]
-    } else if xaStrIn(hn, "let", "let*", "par-let") != nil {
+    } else if (xaStrIn(hn, "let", "let*", "par-let")) != nil {
         let seq = hn == "let*"
         let rb = xaTrRwBnds(args.0, env, env, seq, xaTrmpWantClear(tps), ctx, st, nil)
         let r = xaTrRwBody(args.1, nth(1, rb), tps, ctx, nth(2, rb), nil)
         return [(hd, (nth(0, rb), nth(0, r))), nth(1, r), nth(2, r)]
     } else if hn == "lambda" {
         return xaTrRwLambda(hd, args, env, tps, ctx, st)
-    } else if xaStrIn(hn, "mv-let", "bind") != nil {
+    } else if (xaStrIn(hn, "mv-let", "bind")) != nil {
         return xaTrRwBind(hd, args, e, env, tps, ctx, st)
     } else if hn == "if" {
         let r = xaTrmpRwIfArgs(args, env, tps, ctx, st)
@@ -1687,14 +1694,14 @@ func xaTrRwForm(_ hd: Any?, _ hn: Any?, _ args: Any?, _ e: Any?, _ env: Any?, _ 
     } else if hn == "recv-match" {
         let r = xaTrRwMatchCls(args, env, tps, ctx, st, nil)
         return [(hd, nth(0, r)), nil, nth(1, r)]
-    } else if xaStrIn(hn, "progn", "with-arena", "catch-return") != nil {
+    } else if (xaStrIn(hn, "progn", "with-arena", "catch-return")) != nil {
         let r = xaTrRwBody(args, env, tps, ctx, st, nil)
         return [(hd, nth(0, r)), nth(1, r), nth(2, r)]
     } else if (hn == "__xa_uniq" && xaTrdynMspec(args) != nil) {
         return xaTrdynRwMarker(hd, args, st)
     } else if hn == "__xa_uniq" {
         return xaTrRwUniq(hd, args, env, tps, ctx, st)
-    } else if (hn == "pack-dyn" && xaTrdynPackFormP((hd, args)) != nil) {
+    } else if (hn == "pack-dyn" && (xaTrdynPackFormP((hd, args))) != nil) {
         return xaTrdynRwPack(args, env, tps, ctx, st)
     } else {
         return xaTrRwCall(hn, e, env, tps, ctx, st)
@@ -1728,7 +1735,7 @@ func xaTrRwExpr(_ e: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?) ->
         return [e, xaTrLitTy(e), st]
     } else if symbolp(e) {
         let s = stringDowncase(String(e))
-        if (xaSbHasP("m:" + s, ctx) != nil && (xaTrEnvHasP(s, env)) == nil) {
+        if ((xaSbHasP("m:" + s, ctx)) != nil && (xaTrEnvHasP(s, env)) == nil) {
             fatalError("Unbound variable: " + s)
         } else {
             return [e, (s == "t" ? "bool" : xaTrEnvTy(s, env)), st]
@@ -1773,7 +1780,7 @@ func xaTrHdrCparams(_ ps: Any?, _ fname: Any?, _ acc: Any?) -> Any? {
 func xaTrChkTraits(_ traits: Any?, _ nm: Any?, _ fname: Any?, _ ctx: Any?) -> Any? {
     if traits == nil {
         return true
-    } else if xaSbHasP("t:" + stringDowncase(traits.0), ctx) != nil {
+    } else if (xaSbHasP("t:" + stringDowncase(traits.0), ctx)) != nil {
         return xaTrChkTraits(traits.1, nm, fname, ctx)
     } else {
         fatalError("Type error: unknown trait " + traits.0 + " in constraint on type parameter " + nm + " of " + fname)
@@ -1818,7 +1825,7 @@ func xaTrPushSupers(_ ss: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
         return xaTrPushSupers(
             ss.1,
             ctx,
-            (xaTrEffMemberP(ss.0, xaTrLowList(acc, nil)) != nil ? acc : (xaTrTraitDisp(ss.0, ctx), acc))
+            ((xaTrEffMemberP(ss.0, xaTrLowList(acc, nil))) != nil ? acc : (xaTrTraitDisp(ss.0, ctx), acc))
         )
     }
 }
@@ -1846,7 +1853,7 @@ func xaTrAddSig(_ f: Any?, _ ctx: Any?) -> Any? {
     let tpset = xaStrListToAvl(alltp, nil)
     let cps0 = (pairp(hdr) ? xaTrHdrCparams(hdr.1, fname, nil) : nil)
     let sig = xaSplitDefunSig(f.1.1.1)
-    let ret = (nth(0, sig) != nil ? nth(1, sig) : nil)
+    let ret = ((nth(0, sig)) != nil ? nth(1, sig) : nil)
     let _c = xaTrChkCparams(cps0, fname, ctx)
     let _sh = xaTrefChkShorthand(cps0, fname, ctx)
     let gc = ((xaTrBimplNameP(fname) != nil && (pairp(hdr) && xaTrmpSplitWhere(hdr.1) != nil) == nil) ? [cps0, nil, nil] : xaTrmpGenericCons(hdr, fname, alltp, cps0, nth(2, f), ret, ctx))
@@ -1854,7 +1861,7 @@ func xaTrAddSig(_ f: Any?, _ ctx: Any?) -> Any? {
     if (cps1 == nil && xaTrBimplNameP(fname) == nil) {
         return xaAvlPut(
             "f:" + fname,
-            [nth(2, f), (xaTrTyOpenP(ret, tpset) != nil ? nil : ret), tpset, ret],
+            [nth(2, f), ((xaTrTyOpenP(ret, tpset)) != nil ? nil : ret), tpset, ret],
             ctx
         )
     } else {
@@ -1892,9 +1899,9 @@ func xaTrCollectSigs(_ forms: Any?, _ ctx: Any?) -> Any? {
         let f0 = forms.0
         let f = ((pairp(f0) && f0.0 == "__xa_mod_top" && pairp(f0.1) && pairp(f0.1.1)) ? nth(2, f0) : f0)
         let hn = ((pairp(f) && symbolp(f.0)) ? stringDowncase(String(f.0)) : "")
-        if (xaStrIn(hn, "defun", "defun-local", "def", "def-") != nil && pairp(f.1) && pairp(f.1.1)) {
+        if ((xaStrIn(hn, "defun", "defun-local", "def", "def-")) != nil && pairp(f.1) && pairp(f.1.1)) {
             return xaTrCollectSigs(forms.1, xaTrAddSig(f, ctx))
-        } else if (xaStrIn(hn, "defmacro", "extern-c") != nil &&
+        } else if ((xaStrIn(hn, "defmacro", "extern-c")) != nil &&
             pairp(f.1) &&
             symbolp(nth(1, f)) &&
             (nth(1, f)) != nil) {
@@ -1932,7 +1939,7 @@ func xaTrMacroHit(_ forms: Any?, _ mset: Any?) -> Any? {
         let hit = ({
             if (hn == "trait" && pairp(nth(1, f)) && symbolp((nth(1, f)).0)) {
                 return xaTrMacroHitMs(f.1.1, stringDowncase(String((nth(1, f)).0)), mset, nil)
-            } else if (xaStrIn(hn, "__xa_trait_meta", "__xa_trait_meta2") != nil &&
+            } else if ((xaStrIn(hn, "__xa_trait_meta", "__xa_trait_meta2")) != nil &&
                 pairp(f.1.1.1.1) &&
                 stringp(nth(1, f))) {
                 return xaTrMacroHitMs(xaAppendFast(nth(4, f), xaNthSafe(6, f)), nth(1, f), mset, true)
@@ -1967,7 +1974,7 @@ func xaTrMacroHitMs(_ ms: Any?, _ tlow: Any?, _ mset: Any?, _ meta: Any?) -> Any
                 return nil
             }
         }())
-        if (nm != nil && xaSbHasP(nm, mset) != nil) {
+        if (nm != nil && (xaSbHasP(nm, mset)) != nil) {
             return (nm, tlow)
         } else {
             return xaTrMacroHitMs(ms.1, tlow, mset, meta)
@@ -2027,9 +2034,9 @@ func xaTrChkCollisions(_ ks: Any?, _ ctx: Any?) -> Any? {
             xaTrReservedNameP(nm) != nil ||
             xaTrBuiltinNameP(xaTrBaseName(nm)) != nil) {
             fatalError("Trait error: invalid method name " + nm + " in trait " + tlow)
-        } else if (xaSbHasP("f:" + nm, ctx) != nil ||
-            xaSbHasP("g:" + nm, ctx) != nil ||
-            xaSbHasP("x:" + nm, ctx) != nil) {
+        } else if ((xaSbHasP("f:" + nm, ctx)) != nil ||
+            (xaSbHasP("g:" + nm, ctx)) != nil ||
+            (xaSbHasP("x:" + nm, ctx)) != nil) {
             fatalError("Trait error: method " + nm + " of trait " + tlow + " collides with the definition of " + nm + " in this unit")
         } else {
             return xaTrChkCollisions(ks.1, ctx)
@@ -2051,7 +2058,7 @@ func xaTrSplitRet(_ rawret: Any?) -> Any? {
         symbolp(rawret.0) &&
         rawret.0 != nil &&
         (xaStrIn(stringDowncase(String(rawret.0)), "values", "fn", "struct", "?", "tuple")) == nil &&
-        (xaRetMentionsResultP(nth(1, rawret)) != nil || xaRetPredHeadP(nth(1, rawret)) != nil)) {
+        ((xaRetMentionsResultP(nth(1, rawret))) != nil || (xaRetPredHeadP(nth(1, rawret))) != nil)) {
         return (rawret.0, nth(1, rawret))
     } else {
         return (rawret, nil)
@@ -2081,7 +2088,7 @@ func xaTrRwCtrs(_ body: Any?, _ env: Any?, _ renv: Any?, _ tps: Any?, _ ctx: Any
         pairp(body.0) &&
         symbolp(body.0.0) &&
         body.0.0 != nil &&
-        xaStrIn(stringDowncase(String(body.0.0)), "requires", "ensures", "decreases") != nil) {
+        (xaStrIn(stringDowncase(String(body.0.0)), "requires", "ensures", "decreases")) != nil) {
         let c = body.0
         let r = xaTrRwArgs(c.1, (stringDowncase(String(c.0)) == "ensures" ? renv : env), tps, ctx, st, nil, nil)
         return xaTrRwCtrs(body.1, env, renv, tps, ctx, nth(2, r), ((c.0, nth(0, r)), acc))
@@ -2113,7 +2120,7 @@ func xaTrRwSigBody(_ ps: Any?, _ body: Any?, _ env: Any?, _ rty: Any?, _ rpred: 
 func xaTrRwDef(_ f: Any?, _ hi: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
     let ps = nth(2, f)
     let sig = xaSplitDefunSig(f.1.1.1)
-    let spl = (nth(0, sig) != nil ? xaTrSplitRet(nth(1, sig)) : (nil, nil))
+    let spl = ((nth(0, sig)) != nil ? xaTrSplitRet(nth(1, sig)) : (nil, nil))
     let r = xaTrRwSigBody(
         ps,
         nth(4, sig),
@@ -2125,8 +2132,8 @@ func xaTrRwDef(_ f: Any?, _ hi: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
         st
     )
     let ret = (spl.1 == nil ? nth(1, sig) : [spl.0, nth(1, r)])
-    let tail = (nth(2, sig) != nil ? (nth(3, sig), nth(2, r)) : nth(2, r))
-    let full = (nth(0, sig) != nil ? ("->", (ret, tail)) : tail)
+    let tail = ((nth(2, sig)) != nil ? (nth(3, sig), nth(2, r)) : nth(2, r))
+    let full = ((nth(0, sig)) != nil ? ("->", (ret, tail)) : tail)
     return [(f.0, (nth(1, f), (nth(0, r), full))), nth(3, r)]
 }
 
@@ -2152,7 +2159,7 @@ func xaTrMakeSpec(_ it: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
     let hps = xaAppendFast(xaTrSyms(rest, nil), xaTrEffSyms(xaTrefUndet(nth(11, g), effenv, nil), nil))
     let nps = xaTrSubstParams(nth(0, gp), tyenv, nil)
     let nhdr = (hps == nil ? sym(nth(1, it)) : (sym(nth(1, it)), hps))
-    let spl = (nth(3, g) != nil ? xaTrSplitRet(nth(1, gp)) : (nil, nil))
+    let spl = ((nth(3, g)) != nil ? xaTrSplitRet(nth(1, gp)) : (nil, nil))
     let rty = xaTratSubstSub(spl.0, tyenv)
     let r = xaTrRwSigBody(
         nps,
@@ -2165,8 +2172,8 @@ func xaTrMakeSpec(_ it: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
         [nth(0, st), nth(1, st), nth(3, it)]
     )
     let ret = (spl.1 == nil ? rty : [rty, nth(1, r)])
-    let tail = ((nth(5, g) != nil && (xaTrefPureSymP(nth(2, gp))) == nil) ? (nth(2, gp), nth(2, r)) : nth(2, r))
-    let full = (nth(3, g) != nil ? ("->", (ret, tail)) : tail)
+    let tail = (((nth(5, g)) != nil && (xaTrefPureSymP(nth(2, gp))) == nil) ? (nth(2, gp), nth(2, r)) : nth(2, r))
+    let full = ((nth(3, g)) != nil ? ("->", (ret, tail)) : tail)
     let st2 = nth(3, r)
     return ((nth(0, g), (nhdr, (nth(0, r), full))), [nth(0, st2), nth(1, st2), nth(2, st)])
 }
@@ -2215,11 +2222,11 @@ func xaTrMakeChk(_ fnlow: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
     let nhdr = (sym(xaTrChkName(fnlow)), hps)
     let ps = xaTrmpFixParams(nth(2, g), tps, ctx, nil)
     let ret0 = xaTratFixTy(nth(4, g), tps, ctx)
-    let spl = (nth(3, g) != nil ? xaTrSplitRet(ret0) : (nil, nil))
+    let spl = ((nth(3, g)) != nil ? xaTrSplitRet(ret0) : (nil, nil))
     let r = xaTrRwSigBody(ps, nth(7, g), xaTrParamsEnv(ps, nil), spl.0, spl.1, tps, ctx, st)
     let ret = (spl.1 == nil ? ret0 : [spl.0, nth(1, r)])
-    let tail = (nth(5, g) != nil ? (nth(6, g), nth(2, r)) : nth(2, r))
-    let full = (nth(3, g) != nil ? ("->", (ret, tail)) : tail)
+    let tail = ((nth(5, g)) != nil ? (nth(6, g), nth(2, r)) : nth(2, r))
+    let full = ((nth(3, g)) != nil ? ("->", (ret, tail)) : tail)
     return [("defun-local", (nhdr, (nth(0, r), full))), nth(3, r)]
 }
 
@@ -2244,11 +2251,11 @@ func xaTrRwTop(_ forms: Any?, _ ctx: Any?, _ st: Any?, _ acc: Any?) -> Any? {
         let f = forms.0
         if (pairp(f) && symbolp(f.0) && pairp(f.1)) {
             let hn = stringDowncase(String(f.0))
-            if (xaStrIn(hn, "defun", "defun-local", "def", "def-") != nil && pairp(f.1.1)) {
+            if ((xaStrIn(hn, "defun", "defun-local", "def", "def-")) != nil && pairp(f.1.1)) {
                 let hi = xaParseFnHdr(nth(1, f), "Function error")
-                let r = (xaSbHasP("g:" + nth(0, hi), ctx) != nil ? xaTrMakeChk(nth(0, hi), ctx, st) : xaTrRwDef(f, hi, ctx, st))
+                let r = ((xaSbHasP("g:" + nth(0, hi), ctx)) != nil ? xaTrMakeChk(nth(0, hi), ctx, st) : xaTrRwDef(f, hi, ctx, st))
                 return xaTrRwTop(forms.1, ctx, nth(1, r), (nth(0, r), acc))
-            } else if xaStrIn(
+            } else if (xaStrIn(
                 hn,
                 "export",
                 "extern-c",
@@ -2258,7 +2265,7 @@ func xaTrRwTop(_ forms: Any?, _ ctx: Any?, _ st: Any?, _ acc: Any?) -> Any? {
                 "__xa_type_meta",
                 "__xa_struct_meta",
                 "__xa_data_meta"
-            ) != nil {
+            )) != nil {
                 return xaTrRwTop(forms.1, ctx, st, (f, acc))
             } else if (hn == "__xa_mod_top" && pairp(f.1.1)) {
                 let r = xaTrRwTop1([nth(2, f)], ctx, st)
@@ -2300,7 +2307,7 @@ func xaTrGenQualNames(_ forms: Any?, _ acc: Any?) -> Any? {
             if (pairp(f) &&
                 symbolp(f.0) &&
                 pairp(f.1) &&
-                xaStrIn(stringDowncase(String(f.0)), "defun", "defun-local", "def", "def-") != nil) {
+                (xaStrIn(stringDowncase(String(f.0)), "defun", "defun-local", "def", "def-")) != nil) {
                 return xaTrDefName(f)
             } else {
                 return nil
@@ -2540,7 +2547,7 @@ func xaMacSeedPubVmeta(_ vmeta: Any?, _ seedMods: Any?, _ acc: Any?) -> Any? {
         return xaMacSeedPubVmeta(
             vmeta.1,
             seedMods,
-            (xaMacSeedIsPrivP(vname, seedMods) != nil ? acc : (ent, acc))
+            ((xaMacSeedIsPrivP(vname, seedMods)) != nil ? acc : (ent, acc))
         )
     }
 }
@@ -2578,7 +2585,7 @@ func xaMacSeedMetasLoop(_ ms: Any?, _ seedMods: Any?, _ stbl: Any?, _ alltp: Any
         if (pairp(f) && f.0 == "__xa_struct_meta") {
             let nm = stringDowncase(nth(1, f))
             let s1 = ({
-                if xaMacSeedIsPrivP(nm, seedMods) != nil {
+                if (xaMacSeedIsPrivP(nm, seedMods)) != nil {
                     return xaAvlPut(
                         "__typ_decl:" + nm,
                         [true, ((pairp(f.1.1.1.1) && numberp(nth(4, f))) ? nth(4, f) : 0), xaMacMetaTparams(f)],
@@ -2753,7 +2760,7 @@ func xaPrepUserStdDefs(_ forms: Any?, _ acc: Any?) -> Any? {
             if (xaPrepDefHeadP(stringDowncase(String(f.0))) != nil &&
                 pairp(f.1) &&
                 (xaDefHdrName(nth(1, f))) != nil &&
-                xaPrepStdNameP(String(xaDefHdrName(nth(1, f)))) != nil) {
+                (xaPrepStdNameP(String(xaDefHdrName(nth(1, f))))) != nil) {
                 return xaPrepUserStdDefs(forms.1, xaAvlPut(stringDowncase(String(xaDefHdrName(nth(1, f)))), true, acc))
             } else {
                 return xaPrepUserStdDefs(forms.1, acc)
@@ -2770,7 +2777,7 @@ func xaPrepStdMissing(_ std: Any?, _ defs: Any?) -> Any? {
         return nil
     } else {
         let f = std.0
-        if (pairp(f) && symbolp(nth(1, f)) && xaPrepStdNameP(String(nth(1, f))) != nil) {
+        if (pairp(f) && symbolp(nth(1, f)) && (xaPrepStdNameP(String(nth(1, f)))) != nil) {
             if (xaSbHasP(stringDowncase(String(nth(1, f))), defs)) == nil {
                 return String(nth(1, f))
             } else {
@@ -2838,7 +2845,7 @@ func xaPrepRenameLoop(_ txt: Any?, _ pat: Any?, _ pos: Any?, _ acc: Any?) -> Any
         return xaJoinRev((sub(txt, pos, Int64(txt.count)), acc))
     } else {
         let e = p + Int64(pat.count)
-        if xaPrepDelimP(txt, e) != nil {
+        if (xaPrepDelimP(txt, e)) != nil {
             return xaPrepRenameLoop(
                 txt,
                 pat,
@@ -2880,7 +2887,9 @@ func xaBiName(_ hname: Any?) -> Any? {
 /// as a value, so every effect, capability and purity check must read it as a foreign function (`!ffi`), never as the
 /// builtin it shadows. A `__xa_b_` alias is never an `extern-c` name, so it keeps the builtin, exactly as in lowering.
 func xaExternCP(_ nm: Any?, _ st: Any?) -> Any? {
-    return (st != nil && xaSbHasP(" ?has_extern_c", st) != nil && xaSbHasP(" ?extern_c:" + nm, st) != nil)
+    return (st != nil &&
+        (xaSbHasP(" ?has_extern_c", st)) != nil &&
+        (xaSbHasP(" ?extern_c:" + nm, st)) != nil)
 }
 
 /// Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
@@ -2906,7 +2915,7 @@ func xaPrepStdFormsSn(_ names: Any?) -> Any? {
             return xaStdEmbeddedForms()
         } else {
             let txt0 = xaStdEmbeddedText()
-            let txt1 = (xaStrInListP("vec", names) != nil ? xaPrepRenameSubLoop(txt0, "(apply vec ", "(apply __xa_b_vec ", 0, nil) : txt0)
+            let txt1 = ((xaStrInListP("vec", names)) != nil ? xaPrepRenameSubLoop(txt0, "(apply vec ", "(apply __xa_b_vec ", 0, nil) : txt0)
             return xaStdParseLisp(xaPrepRenameAll(txt1, names))
         }
     }())
@@ -3202,13 +3211,13 @@ func xaNvlLoop(_ stk: Any?, _ vals: Any?) -> Any? {
         let x = fr.1
         if kind == 2 {
             let pr = xaNvlPopN(x.0, vals, nth(1, x))
-            return xaNvlLoop(stk.1, ((xaNvlSameP(pr.0, nth(2, x)) != nil ? nth(2, x) : pr.0), pr.1))
+            return xaNvlLoop(stk.1, (((xaNvlSameP(pr.0, nth(2, x))) != nil ? nth(2, x) : pr.0), pr.1))
         } else if kind == 3 {
             let pr = xaNvlPopN(x, vals, nil)
             return xaNvlLoop(stk.1, (("__xa_vec_lit", pr.0), pr.1))
         } else if kind == 7 {
             let pr = xaNvlPopN(x.0, vals.1, vals.0)
-            return xaNvlLoop(stk.1, ((xaNvlSameP(pr.0, x.1) != nil ? x.1 : pr.0), pr.1))
+            return xaNvlLoop(stk.1, (((xaNvlSameP(pr.0, x.1)) != nil ? x.1 : pr.0), pr.1))
         } else if kind == 8 {
             let a = vals.1.0
             let d = vals.0
@@ -3326,7 +3335,7 @@ func xaChkLetBndsRaw(_ bnds: Any?, _ acc: Any?) -> Any? {
             let v = b.0
             let _ok = ({
                 if symbolp(v) {
-                    if xaChkBadBindP(String(v), true) != nil {
+                    if (xaChkBadBindP(String(v), true)) != nil {
                         fatalError("Forbidden internal compiler op in user code: " + String(v))
                     } else {
                         return true
@@ -3334,7 +3343,7 @@ func xaChkLetBndsRaw(_ bnds: Any?, _ acc: Any?) -> Any? {
                 } else if pairp(v) {
                     let vn = v.0
                     if symbolp(vn) {
-                        let _vok = (xaChkBadBindP(String(vn), true) != nil ? fatalError("Forbidden internal compiler op in user code: " + String(vn)) : true)
+                        let _vok = ((xaChkBadBindP(String(vn), true)) != nil ? fatalError("Forbidden internal compiler op in user code: " + String(vn)) : true)
                         return xaChkDeclLoop(xaChkPushList(v.1, nil))
                     } else {
                         return xaChkDeclLoop([v])
@@ -3345,7 +3354,7 @@ func xaChkLetBndsRaw(_ bnds: Any?, _ acc: Any?) -> Any? {
             }())
             return xaChkLetBndsRaw(bnds.1, xaChkPushList(b.1, acc))
         } else {
-            let _ok = ((symbolp(b) && xaChkBadBindP(String(b), true) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(b)) : true)
+            let _ok = ((symbolp(b) && (xaChkBadBindP(String(b), true)) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(b)) : true)
             return xaChkLetBndsRaw(bnds.1, acc)
         }
     }
@@ -3504,7 +3513,7 @@ func xaFeScanExpr(_ stk: Any?, _ flags: Any?) -> Any? {
                         case 65, 66, 67, 68, 69, 70, 73, 76, 77, 79, 80, 81, 82, 83, 85, 86, 87:
                             return xaFeScanExpr(rem, xaFeScanForm(hd, stringDowncase(raw), args, nil, nil, flags))
                         case 97, 98, 99, 100, 101, 102, 105, 108, 109, 111, 112, 113, 114, 115, 117, 118, 119:
-                            if xaStrHasUpperP(raw, 1, n) != nil {
+                            if (xaStrHasUpperP(raw, 1, n)) != nil {
                                 return xaFeScanExpr(rem, xaFeScanForm(hd, stringDowncase(raw), args, nil, nil, flags))
                             } else {
                                 return xaFeScanExpr(xaChkPushProperList(args, rem), xaFeFlagSet(flags, 4, xaMpatBformNameP(raw)))
@@ -3526,8 +3535,8 @@ func xaFeScanDefun(_ hn: Any?, _ args: Any?, _ rem: Any?, _ flags: Any?) -> Any?
     let isgen = (pairp(args) && pairp(args.0))
     let fn = (pairp(args) ? xaDefHdrName(args.0) : nil)
     let f0 = xaFeFlagSet(flags, 4, (isgen != nil || hn == "def" || hn == "def-"))
-    if (fn != nil && pairp(args.1) && xaChkParamListP(nth(1, args)) != nil) {
-        let _fnok = (xaChkBadBindP(String(fn), nil) != nil ? fatalError("Forbidden internal compiler op in user code: " + String(fn)) : true)
+    if (fn != nil && pairp(args.1) && (xaChkParamListP(nth(1, args))) != nil) {
+        let _fnok = ((xaChkBadBindP(String(fn), nil)) != nil ? fatalError("Forbidden internal compiler op in user code: " + String(fn)) : true)
         let _hdok = (isgen != nil ? xaChkDeclLoop([args.0]) : true)
         let _pok = xaChkTypedParams(nth(1, args))
         let rest = args.1.1
@@ -3537,11 +3546,11 @@ func xaFeScanDefun(_ hn: Any?, _ args: Any?, _ rem: Any?, _ flags: Any?) -> Any?
         let f1 = xaFeFlagSet(
             f0,
             4,
-            (nth(2, sig) != nil ||
-                xaMacRetNeedsP(sig.0, nth(1, sig)) != nil ||
-                xaRefNeedsTopP([("defun", args)]) != nil)
+            ((nth(2, sig)) != nil ||
+                (xaMacRetNeedsP(sig.0, nth(1, sig))) != nil ||
+                (xaRefNeedsTopP([("defun", args)])) != nil)
         )
-        let f2 = xaFeFlagSet(f1, 1, ((f1 & 1) == 0 && xaNvlHasVec([nth(1, args), nth(1, sig)]) != nil))
+        let f2 = xaFeFlagSet(f1, 1, ((f1 & 1) == 0 && (xaNvlHasVec([nth(1, args), nth(1, sig)])) != nil))
         let fntps = (isgen != nil ? xaStrListToAvl(nth(2, xaParseFnHdr(args.0, "Function error")), nil) : nil)
         let sp = ((sig.0 != nil && pairp(nth(1, sig))) ? xaSplitRetRefinementTp(nth(1, sig), nil, nil, fntps) : (nil, nil))
         let s1 = xaChkPushList(nth(4, sig), nil)
@@ -3554,9 +3563,9 @@ func xaFeScanDefun(_ hn: Any?, _ args: Any?, _ rem: Any?, _ flags: Any?) -> Any?
                 return xaFeFlagSet(
                     f0,
                     4,
-                    (nth(2, sig) != nil ||
-                        xaMacParamsNeedP(nth(1, args)) != nil ||
-                        xaMacRetNeedsP(sig.0, nth(1, sig)) != nil)
+                    ((nth(2, sig)) != nil ||
+                        (xaMacParamsNeedP(nth(1, args))) != nil ||
+                        (xaMacRetNeedsP(sig.0, nth(1, sig))) != nil)
                 )
             } else {
                 return f0
@@ -3581,20 +3590,20 @@ func xaFeScanFormB(_ hd: Any?, _ hn: Any?, _ args: Any?, _ istop: Any?, _ rem: A
         }
     } else if (istop != nil && hn == "defmacro") {
         if (pairp(args) && pairp(args.1) && pairp(args.1.1)) {
-            let _mok = ((symbolp(args.0) && xaChkBadBindP(String(args.0), nil) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(args.0)) : true)
+            let _mok = ((symbolp(args.0) && (xaChkBadBindP(String(args.0), nil)) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(args.0)) : true)
             let _pok = xaChkDefmacroParamsBad(nth(1, args))
-            let f1 = xaFeFlagSet(flags, 1, ((flags & 1) == 0 && xaNvlHasVec([args.0, nth(1, args)]) != nil))
+            let f1 = xaFeFlagSet(flags, 1, ((flags & 1) == 0 && (xaNvlHasVec([args.0, nth(1, args)])) != nil))
             return xaFeScanLoop(xaChkPushExprs(args.1.1, nil, rem), f1)
         } else {
             return xaFeScanLoop(rem, flags)
         }
-    } else if xaChkBadOpHeadOpts(hn, !((flags & 16) == 0)) != nil {
+    } else if (xaChkBadOpHeadOpts(hn, !((flags & 16) == 0))) != nil {
         fatalError("Forbidden internal compiler op in user code: " + String(hd))
     } else if hn == "defvar" {
-        let _ok = ((pairp(args) && symbolp(args.0) && xaChkBadBindP(String(args.0), nil) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(args.0)) : true)
+        let _ok = ((pairp(args) && symbolp(args.0) && (xaChkBadBindP(String(args.0), nil)) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(args.0)) : true)
         fatalError("Pure error: Alien is strictly pure; defvar is not supported")
     } else if hn == "setq" {
-        let _ok = ((pairp(args) && symbolp(args.0) && xaChkBadBindP(String(args.0), true) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(args.0)) : true)
+        let _ok = ((pairp(args) && symbolp(args.0) && (xaChkBadBindP(String(args.0), true)) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(args.0)) : true)
         fatalError("Pure error: Alien is strictly pure; setq is not supported")
     } else if hn == "while" {
         fatalError("Pure error: Alien is strictly pure; while is not supported")
@@ -3679,9 +3688,9 @@ func xaFeScanFormB(_ hd: Any?, _ hn: Any?, _ args: Any?, _ istop: Any?, _ rem: A
             let _idok = xaPureIdChk(xaRefLamStripPreds(args.0))
             let _pok = xaChkTypedParams(args.0)
             let lh = xaParseLambdaHdr(args)
-            let _rok = (nth(2, lh) != nil ? xaChkDeclLoop([nth(3, lh)]) : true)
+            let _rok = ((nth(2, lh)) != nil ? xaChkDeclLoop([nth(3, lh)]) : true)
             let f0 = xaFeFlagSet(flags, 4, xaRefLamBindersNeedP(args.0))
-            let f1 = xaFeFlagSet(f0, 1, ((f0 & 1) == 0 && xaNvlHasVec([nth(0, lh), nth(3, lh)]) != nil))
+            let f1 = xaFeFlagSet(f0, 1, ((f0 & 1) == 0 && (xaNvlHasVec([nth(0, lh), nth(3, lh)])) != nil))
             return xaFeScanLoop(xaChkPushExprs(nth(4, lh), nil, rem), f1)
         } else {
             return xaFeScanLoop(xaChkPushExprs(args, nil, rem), flags)

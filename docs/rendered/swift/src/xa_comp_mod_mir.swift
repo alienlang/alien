@@ -60,7 +60,7 @@ func xaAirLeanStrOps(_ ops: Any?, _ refs: Any?) -> Any? {
 func xaAirLeanSeedExt(_ names: Any?, _ defs: Any?, _ va: Any?, _ tbl: Any?) -> Any? {
     if names == nil {
         return tbl
-    } else if xaSbHasP(names.0, defs) != nil {
+    } else if (xaSbHasP(names.0, defs)) != nil {
         return xaAirLeanSeedExt(names.1, defs, va, tbl)
     } else {
         return xaAirLeanSeedExt(names.1, defs, va + 16, xaLblPut(names.0, va, tbl))
@@ -1478,10 +1478,10 @@ private func xaCompRtScanVisited(_ ks: Any?, _ gmask: Any?, _ rtds: Any?) -> Any
             return xaCompRtScanVisited(ks.1, gmask, rtds)
         } else if k == "rt_ffi_trap_msg" {
             return xaCompRtScanVisited(ks.1, gmask | 32, rtds)
-        } else if stringEqAt(k, 0, "rt_d_") != nil {
+        } else if (stringEqAt(k, 0, "rt_d_")) != nil {
             let m1 = ({
-                if (stringEqAt(k, 5, "w1n_") != nil ||
-                    stringEqAt(k, 5, "ryu_") != nil ||
+                if ((stringEqAt(k, 5, "w1n_")) != nil ||
+                    (stringEqAt(k, 5, "ryu_")) != nil ||
                     k == "rt_d_digits100" ||
                     k == "rt_d_f64_pow10" ||
                     k == "rt_d_zero_str" ||
@@ -1493,13 +1493,13 @@ private func xaCompRtScanVisited(_ ks: Any?, _ gmask: Any?, _ rtds: Any?) -> Any
                     k == "rt_d_msg_f64_int" ||
                     k == "rt_d_msg_bits_f64") {
                     return gmask | 1
-                } else if stringEqAt(k, 5, "w1s_") != nil {
+                } else if (stringEqAt(k, 5, "w1s_")) != nil {
                     return gmask | 2
-                } else if stringEqAt(k, 5, "w1f_") != nil {
+                } else if (stringEqAt(k, 5, "w1f_")) != nil {
                     return gmask | 4
-                } else if stringEqAt(k, 5, "w1u_") != nil {
+                } else if (stringEqAt(k, 5, "w1u_")) != nil {
                     return gmask | 8
-                } else if stringEqAt(k, 5, "w2p_") != nil {
+                } else if (stringEqAt(k, 5, "w2p_")) != nil {
                     return gmask | 16
                 } else {
                     return gmask
@@ -2035,7 +2035,7 @@ private func xaCompRtRtdsCompleteP(_ rtds: Any?, _ em: Any?, _ hasFfiP: Any?) ->
         let lbl = rtds.0
         if ((em.index(forKey: lbl) != nil) ||
             lbl == "rt_d_sym_t" ||
-            stringEqAt(lbl, 0, "rt_d_lib_") != nil ||
+            (stringEqAt(lbl, 0, "rt_d_lib_")) != nil ||
             (!(hasFfiP != nil) && xaAirRtPalFfiStrP(lbl) != nil)) {
             return xaCompRtRtdsCompleteP(rtds.1, em, hasFfiP)
         } else {
@@ -2068,7 +2068,7 @@ func xaCompRtLiveDataSelect(_ visited: Any?) -> Any? {
             return s7
         }
     }())
-    if xaCompRtRtdsCompleteP(rtds, s8.1, hasFfiP) != nil {
+    if (xaCompRtRtdsCompleteP(rtds, s8.1, hasFfiP)) != nil {
         return reverse(s8.0)
     } else {
         let pal = xaAirRtPalData()
@@ -2309,7 +2309,7 @@ func xaAirSplitTopFn(_ funcs: Any?, _ topFn: Any?, _ funs: Any?, _ nonAcc: Any?,
         return (reverse(nonAcc), reverse(topAcc))
     } else {
         let afn = funcs.0
-        if (xaAirTopFnP(xaAirFnName(afn), topFn, funs) != nil || xaAirFnBtOwner(afn, funs) == topFn) {
+        if ((xaAirTopFnP(xaAirFnName(afn), topFn, funs)) != nil || xaAirFnBtOwner(afn, funs) == topFn) {
             return xaAirSplitTopFn(funcs.1, topFn, funs, nonAcc, (afn, topAcc))
         } else {
             return xaAirSplitTopFn(funcs.1, topFn, funs, (afn, nonAcc), topAcc)
@@ -2773,7 +2773,7 @@ func xaAirM4bCollectUdataLbls(_ udata: Any?, _ m: Any?) -> Any? {
 /// True when runtime `.data` label `nm` must be retained for `live-lbls` (referenced, zero-file-byte BSS buffer,
 /// `rt_clo_*`, or `rt_jit_symtab`).
 private func xaAirM4bRtDataKeepLblP(_ nm: Any?, _ liveLbls: Any?) -> Any? {
-    return (xaSbHasP(nm, liveLbls) != nil ||
+    return ((xaSbHasP(nm, liveLbls)) != nil ||
         xaRtBssBufferP(nm) != nil ||
         nm == "rt_jit_symtab" ||
         (Int64(nm.count) >= 7 && sub(nm, 0, 7) == "rt_clo_"))
@@ -2822,7 +2822,7 @@ private func xaAirM4bShakeRtDataLoop(_ xs: Any?, _ liveLbls: Any?, _ pin: Any?, 
                 return xaAirM4bShakeRtDataLoop(xs.1, liveLbls, "roots", true, nil, (it, accA))
             } else if nm == "rt_cli_argc" {
                 return xaAirM4bShakeRtDataLoop(xs.1, liveLbls, "semi", true, nil, (it, accA))
-            } else if xaAirM4bRtDataKeepLblP(nm, liveLbls) != nil {
+            } else if (xaAirM4bRtDataKeepLblP(nm, liveLbls)) != nil {
                 return xaAirM4bShakeRtDataLoop(xs.1, liveLbls, nil, true, nil, (it, accA))
             } else {
                 return xaAirM4bShakeRtDataLoop(xs.1, liveLbls, nil, nil, nil, acc)
@@ -3310,7 +3310,7 @@ private func xaM4bAddRelEdge(_ lbl: Any?, _ nextVa: Any?, _ elf: Any?, _ vbase: 
         } else {
             let cur = em[snm]
             let ek = (kd, tnm)
-            if member(ek, cur) != nil {
+            if (member(ek, cur)) != nil {
                 return em
             } else {
                 return em.merging([snm: (ek, cur)]) { _, new in new }
@@ -3499,7 +3499,7 @@ private func xaM4bAddIrEdge(_ snm: Any?, _ kd: Any?, _ lbl: Any?, _ itemsV: Any?
         } else {
             let cur = em[snm]
             let ek = (k1, tnm)
-            if member(ek, cur) != nil {
+            if (member(ek, cur)) != nil {
                 return em
             } else {
                 return em.merging([snm: (ek, cur)]) { _, new in new }
@@ -3580,10 +3580,10 @@ private func xaM4bCollectRtSelfCalls(_ items: Any?, _ elf: Any?, _ vbase: Any?, 
             elf,
             vbase,
             ({
-                if (kd == "rt" && xaM4bRtHasSelfCallP(elf, fo, fo, fe) != nil) {
+                if (kd == "rt" && (xaM4bRtHasSelfCallP(elf, fo, fo, fe)) != nil) {
                     let cur = em[nm]
                     let ek = ("call", nm)
-                    if member(ek, cur) != nil {
+                    if (member(ek, cur)) != nil {
                         return em
                     } else {
                         return em.merging([nm: (ek, cur)]) { _, new in new }
@@ -4081,7 +4081,7 @@ private func xaM4bCollectStubVas(_ ir: Any?, _ tbl1: Any?, _ seen: Any?, _ acc: 
         let ins = ir.0
         if (pairp(ins) && ins.0 == 0 && stringp(nth(1, ins))) {
             let nm = nth(1, ins)
-            if ((seen.index(forKey: nm) != nil) || stringEqAt(nm, 0, ".") != nil) {
+            if ((seen.index(forKey: nm) != nil) || (stringEqAt(nm, 0, ".")) != nil) {
                 return xaM4bCollectStubVas(ir.1, tbl1, seen, acc)
             } else {
                 let va = xaLblGetVal(nm, tbl1)
@@ -4217,7 +4217,7 @@ private func xaM4bPinInit(_ initArgs: Any?, _ ufns: Any?, _ o2P: Any?, _ tbl: An
             fatalError("missing xa_init_program label in grounding table")
         } else if !(numberp(xcmid) && xcmid >= 0 && stringp(topFn) && (hasTop == nil || hasTop == true)) {
             fatalError("invalid init-args header fields")
-        } else if (hasTop != nil && !(xaM4bUfnHasP(ufns, "xfn_" + topFn) != nil)) {
+        } else if (hasTop != nil && !((xaM4bUfnHasP(ufns, "xfn_" + topFn)) != nil)) {
             fatalError("init-args top-fn is not a verified user function: " + topFn)
         } else if !(xaM4bInitPairsOkP(symord) != nil &&
             xaM4bInitPairsOkP(bigord) != nil &&

@@ -188,6 +188,7 @@ template <typename T> inline bool al_is_null(const T& x) {
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -3881,12 +3882,27 @@ template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
           (!(al_truthy(al_get(fx, "framed")))),
           [&]() -> AlVal {
             return al_and(
-              al_equal(al_get(fx, "res"), sexp(int64_t{126})),
+              (!(al_truthy(al_get(fx, "cold-wrap")))),
               [&]() -> AlVal {
                 return al_and(
-                  al_is_null(xa_air_v_op_arg2(al_nth(int64_t{1}, xa_air_term_args(t1)))),
+                  (!(al_truthy(al_get(fx, "has-hnd")))),
                   [&]() -> AlVal {
-                    return xa_be_wasm_f64x2_ret_iv_blk_p(blks, int64_t{0}, al_get(fx, "nb"), hit_nm, iv_nm);
+                    return al_and(
+                      (al_or(al_get(fx, "nat"), [&]() -> AlVal { return int64_t{0}; }) == int64_t{0}),
+                      [&]() -> AlVal {
+                        return al_and(
+                          al_equal(al_get(fx, "res"), sexp(int64_t{126})),
+                          [&]() -> AlVal {
+                            return al_and(
+                              al_is_null(xa_air_v_op_arg2(al_nth(int64_t{1}, xa_air_term_args(t1)))),
+                              [&]() -> AlVal {
+                                return xa_be_wasm_f64x2_ret_iv_blk_p(blks, int64_t{0}, al_get(fx, "nb"), hit_nm, iv_nm);
+                              }
+                            );
+                          }
+                        );
+                      }
+                    );
                   }
                 );
               }

@@ -2838,6 +2838,16 @@ export function xatP21DefmacroRun(dm: unknown, cfg: unknown, td: unknown): unkno
                 ("def p21m_plus10")(),
                 "Phase21 CLI --render py defmacro"
               ),
+              _fail(
+                cli("--compiler", comp, "--render", "py", "--file", lp, "--out", lp),
+                "aliases"(),
+                "Phase21 CLI --render --out input alias rejected"
+              ),
+              _fail(
+                cli("--compiler", comp, "--lean", "--file", lp, "--out", lp),
+                "aliases"(),
+                "Phase21 CLI --lean --out input alias rejected"
+              ),
               _ok(
                 cli("--compiler", comp, "--verify-native", "--file", vnatLp),
                 "[VERIFIED-NATIVE]"(),

@@ -227,7 +227,7 @@ object AcrEts {
     // !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
     private fun strFastShrinkCore(meta: LongArray, slab: ByteArray, bigs: List<String>, bfree: IntArray): String {
         val m1: LongArray = if (Core.strtShouldShrinkMetaP(meta) != null) Core.strtMetaResizeCopy(meta, Core.strtShrinkMetaTarget(meta)) else meta // !unique
-        if (Core.strtShouldShrinkSlabP(m1, slab) != null) {
+        if ((Core.strtShouldShrinkSlabP(m1, slab)) != null) {
             val ns: ByteArray = Core.strtShrinkSlab(m1, slab) // !unique
             val m2: LongArray = Core.strtCompactMeta(m1, slab) // !unique
             return etsShardLoopFast(m2, ns, bigs, bfree)
@@ -240,7 +240,7 @@ object AcrEts {
     // !caps: (!io !actors)
     // !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
     private fun strFastMaybeShrink(meta: LongArray, slab: ByteArray, bigs: List<String>, bfree: IntArray): String {
-        if (Core.strtShouldResetBigsP(meta, bigs) != null) {
+        if ((Core.strtShouldResetBigsP(meta, bigs)) != null) {
             return strFastShrinkCore(Core.strtMetaResetBigs(meta), slab, vecMake(0L, ""), i32VecMake(0L, 0L))
         } else {
             return strFastShrinkCore(meta, slab, bigs, bfree)
@@ -255,13 +255,13 @@ object AcrEts {
         val vl = `val`.length
         val need = Core.strtEntryNeed(kl, vl)
         when {
-            Core.strtSlabFitsP(meta, slab, need) != null -> {
+            (Core.strtSlabFitsP(meta, slab, need)) != null -> {
                 val u = Core.strtUsed(meta)
                 val s1: ByteArray = Core.strtWriteSlabEntry(slab, u, key, `val`) // !unique
                 val m1: LongArray = Core.strtMetaWriteSlot(meta, s, h31, kl, vl, u, need, oldBytes, isNew) // !unique
                 return strFastMaybeShrink(m1, s1, bigs, bfree)
             }
-            Core.strtSlabShouldCompactP(meta, slab, need) != null -> {
+            (Core.strtSlabShouldCompactP(meta, slab, need)) != null -> {
                 val ns0: ByteArray = Core.strtCompactSlab(meta, slab, need) // !unique
                 val m0: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 val u = Core.strtUsed(m0)
@@ -286,13 +286,13 @@ object AcrEts {
         val kl = key.length
         val need = Core.strtEntryNeed(kl, Core.strtSideThresh())
         when {
-            Core.strtSlabFitsP(meta, slab, need) != null -> {
+            (Core.strtSlabFitsP(meta, slab, need)) != null -> {
                 val u = Core.strtUsed(meta)
                 val s1: ByteArray = Core.strtWriteSlabSideEntry(slab, u, key, vid) // !unique
                 val m1: LongArray = Core.strtMetaWriteSideSlot(meta, s, h31, kl, u, need, oldBytes, isNew) // !unique
                 return etsShardLoopFast(m1, s1, bigs, bfree)
             }
-            Core.strtSlabShouldCompactP(meta, slab, need) != null -> {
+            (Core.strtSlabShouldCompactP(meta, slab, need)) != null -> {
                 val ns0: ByteArray = Core.strtCompactSlab(meta, slab, need) // !unique
                 val m0: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 val u = Core.strtUsed(m0)
@@ -353,7 +353,7 @@ object AcrEts {
                 send(from, EtsShardReply.Etsreplyok(ref))
                 return etsShardLoopFast(meta, slab, vecSet(bigs, oldVid, `val`), bfree)
             }
-            (r >= 0L && Core.strtSlotInplaceOkP(meta, r, vl) != null) -> {
+            (r >= 0L && (Core.strtSlotInplaceOkP(meta, r, vl)) != null) -> {
                 send(from, EtsShardReply.Etsreplyok(ref))
                 val s1: ByteArray = Core.strtWriteSlabValInplace(meta, slab, r, `val`) // !unique
                 val m1: LongArray = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
@@ -361,7 +361,7 @@ object AcrEts {
             }
             ((r < 0L && Core.strtNeedsGrowP(meta) != null && !(Core.strtCanGrowMetaP(meta) != null)) ||
                 (isBig != null && !(Core.strtCanAllocBigP(meta) != null)) ||
-                !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != null)) -> {
+                !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != null)) -> {
                 send(from, EtsShardReply.Etsreplyerr(ref, "capacity"))
                 return etsShardLoopFast(meta, slab, bigs, bfree)
             }
@@ -423,14 +423,14 @@ object AcrEts {
             val vl = ns.length
             val oldVid = if (r >= 0L) Core.strtSlotSideVid(meta, slab, r) else -1L
             when {
-                (r >= 0L && Core.strtSlotInplaceOkP(meta, r, vl) != null) -> {
+                (r >= 0L && (Core.strtSlotInplaceOkP(meta, r, vl)) != null) -> {
                     send(from, EtsShardReply.Etsreplyint(ref, nv))
                     val s1: ByteArray = Core.strtWriteSlabValInplace(meta, slab, r, ns) // !unique
                     val m1: LongArray = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
                     return etsShardLoopFast(m1, s1, bigs, bfree)
                 }
                 ((r < 0L && Core.strtNeedsGrowP(meta) != null && !(Core.strtCanGrowMetaP(meta) != null)) ||
-                    !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != null)) -> {
+                    !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != null)) -> {
                     send(from, EtsShardReply.Etsreplyerr(ref, "capacity"))
                     return etsShardLoopFast(meta, slab, bigs, bfree)
                 }
@@ -492,13 +492,13 @@ object AcrEts {
         val kl = key.length
         val need = Core.strtEntryNeed(kl, Core.strtSideThresh())
         when {
-            Core.strtSlabFitsP(meta, slab, need) != null -> {
+            (Core.strtSlabFitsP(meta, slab, need)) != null -> {
                 val u = Core.strtUsed(meta)
                 val s1: ByteArray = Core.strtWriteSlabSideEntry(slab, u, key, vid) // !unique
                 val m1: LongArray = Core.strtMetaWriteSideSlot(meta, slot, h31, kl, u, need, ob, isNew) // !unique
                 return strFastPutMany(m1, s1, bigs, bfree, rest, from, ref)
             }
-            Core.strtSlabShouldCompactP(meta, slab, need) != null -> {
+            (Core.strtSlabShouldCompactP(meta, slab, need)) != null -> {
                 val ns0: ByteArray = Core.strtCompactSlab(meta, slab, need) // !unique
                 val m0: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 val u = Core.strtUsed(m0)
@@ -524,13 +524,13 @@ object AcrEts {
         val vl = `val`.length
         val need = Core.strtEntryNeed(kl, vl)
         when {
-            Core.strtSlabFitsP(meta, slab, need) != null -> {
+            (Core.strtSlabFitsP(meta, slab, need)) != null -> {
                 val u = Core.strtUsed(meta)
                 val s1: ByteArray = Core.strtWriteSlabEntry(slab, u, key, `val`) // !unique
                 val m1: LongArray = Core.strtMetaWriteSlot(meta, slot, h31, kl, vl, u, need, ob, isNew) // !unique
                 return strFastPutMany(m1, s1, bigs, bfree, rest, from, ref)
             }
-            Core.strtSlabShouldCompactP(meta, slab, need) != null -> {
+            (Core.strtSlabShouldCompactP(meta, slab, need)) != null -> {
                 val ns0: ByteArray = Core.strtCompactSlab(meta, slab, need) // !unique
                 val m0: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 val u = Core.strtUsed(m0)
@@ -570,7 +570,7 @@ object AcrEts {
                 (oldVid >= 0L && isBig != null) -> {
                     return strFastPutMany(meta, slab, vecSet(bigs, oldVid, `val`), bfree, rest, from, ref)
                 }
-                (r >= 0L && Core.strtSlotInplaceOkP(meta, r, vl) != null) -> {
+                (r >= 0L && (Core.strtSlotInplaceOkP(meta, r, vl)) != null) -> {
                     val s1: ByteArray = Core.strtWriteSlabValInplace(meta, slab, r, `val`) // !unique
                     val m1: LongArray = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
                     return strFastPutMany(m1, s1, bigs, bfree, rest, from, ref)
@@ -584,7 +584,7 @@ object AcrEts {
                     }
                 }
                 ((isBig != null && !(Core.strtCanAllocBigP(meta) != null)) ||
-                    !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != null)) -> {
+                    !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != null)) -> {
                     send(from, EtsShardReply.Etsreplyerr(ref, "capacity"))
                     return etsShardLoopFast(meta, slab, bigs, bfree)
                 }
@@ -880,7 +880,7 @@ object AcrEts {
                 val nm: LongArray = Core.strtMetaResizeCopy(meta, ncap) // !unique
                 val ntn: IntArray = Core.strtRemapTnodes(meta, nm, tn, i32VecMake(ncap, -1L), 0L, ocap) // !unique
                 val nw: LongArray = Core.strtRemapWheel(meta, nm, tn, w, 0L, ocap) // !unique
-                if (Core.strtShouldShrinkSlabP(nm, slab) != null) {
+                if ((Core.strtShouldShrinkSlabP(nm, slab)) != null) {
                     val ns: ByteArray = Core.strtShrinkSlab(nm, slab) // !unique
                     val nm2: LongArray = Core.strtCompactMeta(nm, slab) // !unique
                     return etsShardLoopTtl(nm2, ns, bigs, bfree, ntn, nw)
@@ -888,7 +888,7 @@ object AcrEts {
                     return etsShardLoopTtl(nm, slab, bigs, bfree, ntn, nw)
                 }
             }
-            Core.strtShouldShrinkSlabP(meta, slab) != null -> {
+            (Core.strtShouldShrinkSlabP(meta, slab)) != null -> {
                 val ns: ByteArray = Core.strtShrinkSlab(meta, slab) // !unique
                 val m2: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 return etsShardLoopTtl(m2, ns, bigs, bfree, tn, w)
@@ -903,7 +903,7 @@ object AcrEts {
     // !caps: (!io !actors)
     // !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
     private fun strTtlMaybeShrink(meta: LongArray, slab: ByteArray, bigs: List<String>, bfree: IntArray, tn: IntArray, w: LongArray): String {
-        if (Core.strtShouldResetBigsP(meta, bigs) != null) {
+        if ((Core.strtShouldResetBigsP(meta, bigs)) != null) {
             return strTtlShrinkCore(Core.strtMetaResetBigs(meta), slab, vecMake(0L, ""), i32VecMake(0L, 0L), tn, w)
         } else {
             return strTtlShrinkCore(meta, slab, bigs, bfree, tn, w)
@@ -925,7 +925,7 @@ object AcrEts {
                 val nm: LongArray = Core.strtMetaResizeCopy(m0, ncap) // !unique
                 val ntn: IntArray = Core.strtRemapTnodes(m0, nm, tn, i32VecMake(ncap, -1L), 0L, ocap) // !unique
                 val nw: LongArray = Core.strtRemapWheel(m0, nm, tn, w, 0L, ocap) // !unique
-                if (Core.strtShouldShrinkSlabP(nm, slab) != null) {
+                if ((Core.strtShouldShrinkSlabP(nm, slab)) != null) {
                     val ns: ByteArray = Core.strtShrinkSlab(nm, slab) // !unique
                     val nm2: LongArray = Core.strtCompactMeta(nm, slab) // !unique
                     return strTtlDispatch(nm2, ns, b0, bf0, ntn, nw, cmd, nowNs, nowMs, evicted)
@@ -933,7 +933,7 @@ object AcrEts {
                     return strTtlDispatch(nm, slab, b0, bf0, ntn, nw, cmd, nowNs, nowMs, evicted)
                 }
             }
-            Core.strtShouldShrinkSlabP(m0, slab) != null -> {
+            (Core.strtShouldShrinkSlabP(m0, slab)) != null -> {
                 val ns: ByteArray = Core.strtShrinkSlab(m0, slab) // !unique
                 val m2: LongArray = Core.strtCompactMeta(m0, slab) // !unique
                 return strTtlDispatch(m2, ns, b0, bf0, tn, w, cmd, nowNs, nowMs, evicted)
@@ -1015,7 +1015,7 @@ object AcrEts {
         val vl = `val`.length
         val need = Core.strtEntryNeed(kl, vl)
         when {
-            Core.strtSlabFitsP(meta, slab, need) != null -> {
+            (Core.strtSlabFitsP(meta, slab, need)) != null -> {
                 val u = Core.strtUsed(meta)
                 val s1: ByteArray = Core.strtWriteSlabEntry(slab, u, key, `val`) // !unique
                 val m1: LongArray = Core.strtMetaWriteSlot(meta, s, h31, kl, vl, u, need, oldBytes, isNew) // !unique
@@ -1025,7 +1025,7 @@ object AcrEts {
                     return strTtlFinishLink(m1, s1, bigs, bfree, tn, w, s, withTtl, expMs)
                 }
             }
-            Core.strtSlabShouldCompactP(meta, slab, need) != null -> {
+            (Core.strtSlabShouldCompactP(meta, slab, need)) != null -> {
                 val ns0: ByteArray = Core.strtCompactSlab(meta, slab, need) // !unique
                 val m0: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 val u = Core.strtUsed(m0)
@@ -1058,13 +1058,13 @@ object AcrEts {
         val kl = key.length
         val need = Core.strtEntryNeed(kl, Core.strtSideThresh())
         when {
-            Core.strtSlabFitsP(meta, slab, need) != null -> {
+            (Core.strtSlabFitsP(meta, slab, need)) != null -> {
                 val u = Core.strtUsed(meta)
                 val s1: ByteArray = Core.strtWriteSlabSideEntry(slab, u, key, vid) // !unique
                 val m1: LongArray = Core.strtMetaWriteSideSlot(meta, s, h31, kl, u, need, oldBytes, isNew) // !unique
                 return strTtlFinishLink(m1, s1, bigs, bfree, tn, w, s, withTtl, expMs)
             }
-            Core.strtSlabShouldCompactP(meta, slab, need) != null -> {
+            (Core.strtSlabShouldCompactP(meta, slab, need)) != null -> {
                 val ns0: ByteArray = Core.strtCompactSlab(meta, slab, need) // !unique
                 val m0: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 val u = Core.strtUsed(m0)
@@ -1127,7 +1127,7 @@ object AcrEts {
         val isBig = vl >= Core.strtSideThresh()
         val oldVid = if (r >= 0L) Core.strtSlotSideVid(meta, slab, r) else -1L
         val needsWn = (withTtl && (r < 0L || tn[r.toInt()] < 0L))
-        val inpl = (r >= 0L && Core.strtSlotInplaceOkP(meta, r, vl) != null)
+        val inpl = (r >= 0L && (Core.strtSlotInplaceOkP(meta, r, vl)) != null)
         when {
             (needsWn != null && !(Wh.wheelCanAllocP(w) != null)) -> {
                 send(from, EtsShardReply.Etsreplyerr(ref, "capacity"))
@@ -1145,7 +1145,7 @@ object AcrEts {
             }
             ((r < 0L && Core.strtNeedsGrowP(meta) != null && !(Core.strtCanGrowMetaP(meta) != null)) ||
                 (isBig != null && !(Core.strtCanAllocBigP(meta) != null)) ||
-                !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != null)) -> {
+                !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != null)) -> {
                 send(from, EtsShardReply.Etsreplyerr(ref, "capacity"))
                 return etsShardLoopTtl(meta, slab, bigs, bfree, tn, w)
             }
@@ -1248,14 +1248,14 @@ object AcrEts {
             val vl = ns.length
             val oldVid = if (r >= 0L) Core.strtSlotSideVid(meta, slab, r) else -1L
             when {
-                (r >= 0L && Core.strtSlotInplaceOkP(meta, r, vl) != null) -> {
+                (r >= 0L && (Core.strtSlotInplaceOkP(meta, r, vl)) != null) -> {
                     send(from, EtsShardReply.Etsreplyint(ref, nv))
                     val s1: ByteArray = Core.strtWriteSlabValInplace(meta, slab, r, ns) // !unique
                     val m1: LongArray = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
                     return etsShardLoopTtl(m1, s1, bigs, bfree, tn, w)
                 }
                 ((r < 0L && Core.strtNeedsGrowP(meta) != null && !(Core.strtCanGrowMetaP(meta) != null)) ||
-                    !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != null)) -> {
+                    !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != null)) -> {
                     send(from, EtsShardReply.Etsreplyerr(ref, "capacity"))
                     return etsShardLoopTtl(meta, slab, bigs, bfree, tn, w)
                 }
@@ -1314,13 +1314,13 @@ object AcrEts {
         val kl = key.length
         val need = Core.strtEntryNeed(kl, Core.strtSideThresh())
         when {
-            Core.strtSlabFitsP(meta, slab, need) != null -> {
+            (Core.strtSlabFitsP(meta, slab, need)) != null -> {
                 val u = Core.strtUsed(meta)
                 val s1: ByteArray = Core.strtWriteSlabSideEntry(slab, u, key, vid) // !unique
                 val m1: LongArray = Core.strtMetaWriteSideSlot(meta, slot, h31, kl, u, need, ob, isNew) // !unique
                 return strTtlPutMany(m1, s1, bigs, bfree, tn, w, rest, from, ref)
             }
-            Core.strtSlabShouldCompactP(meta, slab, need) != null -> {
+            (Core.strtSlabShouldCompactP(meta, slab, need)) != null -> {
                 val ns0: ByteArray = Core.strtCompactSlab(meta, slab, need) // !unique
                 val m0: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 val u = Core.strtUsed(m0)
@@ -1346,13 +1346,13 @@ object AcrEts {
         val vl = `val`.length
         val need = Core.strtEntryNeed(kl, vl)
         when {
-            Core.strtSlabFitsP(meta, slab, need) != null -> {
+            (Core.strtSlabFitsP(meta, slab, need)) != null -> {
                 val u = Core.strtUsed(meta)
                 val s1: ByteArray = Core.strtWriteSlabEntry(slab, u, key, `val`) // !unique
                 val m1: LongArray = Core.strtMetaWriteSlot(meta, slot, h31, kl, vl, u, need, ob, isNew) // !unique
                 return strTtlPutMany(m1, s1, bigs, bfree, tn, w, rest, from, ref)
             }
-            Core.strtSlabShouldCompactP(meta, slab, need) != null -> {
+            (Core.strtSlabShouldCompactP(meta, slab, need)) != null -> {
                 val ns0: ByteArray = Core.strtCompactSlab(meta, slab, need) // !unique
                 val m0: LongArray = Core.strtCompactMeta(meta, slab) // !unique
                 val u = Core.strtUsed(m0)
@@ -1421,7 +1421,7 @@ object AcrEts {
                         return strTtlPutMany(meta, slab, b1, bfree, tn, w, rest, from, ref)
                     }
                 }
-                (r >= 0L && Core.strtSlotInplaceOkP(meta, r, vl) != null) -> {
+                (r >= 0L && (Core.strtSlotInplaceOkP(meta, r, vl)) != null) -> {
                     val s1: ByteArray = Core.strtWriteSlabValInplace(meta, slab, r, `val`) // !unique
                     val m1: LongArray = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
                     val oldNid = tn[r.toInt()]
@@ -1442,7 +1442,7 @@ object AcrEts {
                     }
                 }
                 ((isBig != null && !(Core.strtCanAllocBigP(meta) != null)) ||
-                    !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != null)) -> {
+                    !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != null)) -> {
                     send(from, EtsShardReply.Etsreplyerr(ref, "capacity"))
                     return etsShardLoopTtl(meta, slab, bigs, bfree, tn, w)
                 }

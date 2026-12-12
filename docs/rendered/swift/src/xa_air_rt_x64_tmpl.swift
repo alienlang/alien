@@ -87,7 +87,7 @@ func xaAirM4bTmplDigitsP(_ s: Any?, _ i: Any?, _ j: Any?) -> Any? {
 /// Parse the signed decimal 64-bit data word in [i, j) (at most 19 digits); its value may exceed the fixnum range.
 func xaAirM4bTmplInt(_ s: Any?, _ i: Any?, _ j: Any?) -> Any? {
     let d = ((i < j && charCodeAt(s, i) == 45) ? i + 1 : i)
-    if (d < j && (j - d) <= 19 && xaAirM4bTmplDigitsP(s, d, j) != nil) {
+    if (d < j && (j - d) <= 19 && (xaAirM4bTmplDigitsP(s, d, j)) != nil) {
         return (Int64(sub(s, i, j)) ?? 0)
     } else {
         return xaAirM4bTmplCorrupt()
@@ -223,7 +223,7 @@ func xaAirM4bTmplLinkAt(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
 /// Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
 /// emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
 func xaAirM4bTmplReadFpre(_ text: Any?, _ i: Any?, _ n: Any?, _ p: Any?) -> Any? {
-    if (i >= n || !(stringEqAt(text, i, "(fpre ") != nil)) {
+    if (i >= n || !((stringEqAt(text, i, "(fpre ")) != nil)) {
         return (i, p)
     } else {
         let start = i + 6
@@ -232,8 +232,8 @@ func xaAirM4bTmplReadFpre(_ text: Any?, _ i: Any?, _ n: Any?, _ p: Any?) -> Any?
         let name = (e > start ? sub(text, start, e) : "")
         if (name == "" ||
             !(eol == (e + 10)) ||
-            !(stringEqAt(text, e, " avx2-fma)") != nil) ||
-            xaSbGetVal(name, p) != nil) {
+            !((stringEqAt(text, e, " avx2-fma)")) != nil) ||
+            (xaSbGetVal(name, p)) != nil) {
             return xaAirM4bTmplCorrupt()
         } else {
             return xaAirM4bTmplReadFpre(text, eol + 1, n, xaSbPut(name, true, p))
@@ -606,7 +606,7 @@ func xaAirM4bTmplLinkInfo(_ index: Any?, _ k: Any?, _ names: Any?, _ als: Any?) 
 /// Fail back to live runtime lowering until all alternatives are represented in the template shards.
 private func xaAirM4bTmplHaveJitAltsP(_ alts: Any?, _ recs: Any?) -> Any? {
     return (alts == nil ||
-        (xaSbHasP(cdar(alts), recs) != nil && xaAirM4bTmplHaveJitAltsP(alts.1, recs) != nil))
+        ((xaSbHasP(cdar(alts), recs)) != nil && (xaAirM4bTmplHaveJitAltsP(alts.1, recs)) != nil))
 }
 
 /// Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
@@ -617,7 +617,7 @@ func xaAirM4bTmplStandaloneLinkInfoAlts(_ index: Any?, _ alts: Any?) -> Any? {
         return nil
     } else if alts == nil {
         return [li.0, li.1, recs]
-    } else if xaAirM4bTmplHaveJitAltsP(alts, recs) != nil {
+    } else if (xaAirM4bTmplHaveJitAltsP(alts, recs)) != nil {
         let link = xaAirRtStandaloneJitAliases(alts, recs, li.1)
         return [li.0, link.1, link.0]
     } else {
@@ -636,7 +636,7 @@ func xaAirM4bStandaloneJitStubs(_ alts: Any?, _ rtNames: Any?, _ acc: Any?) -> A
         return acc
     } else {
         let edge = alts.0
-        let a = (xaSbHasP(edge.1, rtNames) != nil ? xaAsm(acc, label(edge.0), jmp(edge.1)) : acc)
+        let a = ((xaSbHasP(edge.1, rtNames)) != nil ? xaAsm(acc, label(edge.0), jmp(edge.1)) : acc)
         return xaAirM4bStandaloneJitStubs(alts.1, rtNames, a)
     }
 }
@@ -646,7 +646,10 @@ func xaAirM4bTmplErrRoots(_ names: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return acc
     } else {
-        return xaAirM4bTmplErrRoots(names.1, (stringEqAt(names.0, 0, "rt_err_") != nil ? (names.0, acc) : acc))
+        return xaAirM4bTmplErrRoots(
+            names.1,
+            ((stringEqAt(names.0, 0, "rt_err_")) != nil ? (names.0, acc) : acc)
+        )
     }
 }
 
@@ -660,17 +663,17 @@ func xaAirM4bTmplReach(_ wl: Any?, _ visited: Any?, _ recs: Any?, _ als: Any?, _
     } else {
         let sym = wl.0
         let rest = wl.1
-        if (!stringp(sym) || xaSbHasP(sym, visited) != nil) {
+        if (!stringp(sym) || (xaSbHasP(sym, visited)) != nil) {
             return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index)
         } else {
             let start0 = xaSbGetVal(sym, recs)
             let canon = (start0 == nil ? xaSbGetVal(sym, als) : nil)
             let key = (canon == nil ? sym : canon)
             let start = (canon == nil ? start0 : xaSbGetVal(canon, recs))
-            if (canon != nil && xaSbHasP(key, visited) != nil) {
+            if (canon != nil && (xaSbHasP(key, visited)) != nil) {
                 return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index)
             } else if start == nil {
-                let clo = (stringEqAt(key, 0, "rt_clo_") != nil ? xaSbGetVal(key, bcloTbl) : nil)
+                let clo = ((stringEqAt(key, 0, "rt_clo_")) != nil ? xaSbGetVal(key, bcloTbl) : nil)
                 let rest1 = (clo == nil ? xaAirRtTrampDeps(key, rest) : (clo.0, rest))
                 return xaAirM4bTmplReach(rest1, xaSbPut(key, true, visited), recs, als, bcloTbl, index)
             } else {
@@ -690,9 +693,9 @@ func xaAirM4bTmplReach(_ wl: Any?, _ visited: Any?, _ recs: Any?, _ als: Any?, _
 func xaAirM4bTmplKept(_ rnames: Any?, _ visited: Any?, _ recs: Any?, _ acc: Any?) -> Any? {
     if rnames == nil {
         return acc
-    } else if !(xaSbHasP(rnames.0, visited) != nil) {
+    } else if !((xaSbHasP(rnames.0, visited)) != nil) {
         return xaAirM4bTmplKept(rnames.1, visited, recs, acc)
-    } else if xaSbHasP(rnames.0, recs) != nil {
+    } else if (xaSbHasP(rnames.0, recs)) != nil {
         return xaAirM4bTmplKept(rnames.1, visited, recs, (rnames.0, acc))
     } else {
         return nil
@@ -827,15 +830,15 @@ func xaAirM4bAnyFullRuntimeRefP(_ refs: Any?) -> Any? {
 /// Use the same policy in unfused AIR-L compiles, retaining the full set for embedded compiler hooks.
 func xaAirM4bModUsesJitP(_ lmod: Any?, _ bclos: Any?) -> Any? {
     return (xaAirRtAnyJitFnP(xaAirModFuncs(lmod)) != nil ||
-        xaAirM4bAnyFullRuntimeRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil)) != nil ||
+        (xaAirM4bAnyFullRuntimeRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil))) != nil ||
         xaAirM4bAnyFullRuntimeRefP(bclos) != nil)
 }
 
 /// Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
 /// A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
 func xaAirM4bUnbackedJitRoots(_ refs: Any?, _ bclos: Any?, _ roots: Any?, _ compactP: Any?) -> Any? {
-    if (xaAirRtM4bStrInP("rt_b_xa_jit_call", refs) != nil ||
-        xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos) != nil) {
+    if ((xaAirRtM4bStrInP("rt_b_xa_jit_call", refs)) != nil ||
+        (xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos)) != nil) {
         return ("rt_w2s_jit_cli_exec", (compactP != nil ? roots : ("rt_w2s_jit_cli_cleanup", roots)))
     } else {
         return roots

@@ -8,7 +8,7 @@ fun xaoT21aFieldName(f: Any?): Any? {
         n == 3L -> {
             return "val"
         }
-        (n == 4L && xaoNonNilSymP(nth(3L, f)) != null) -> {
+        (n == 4L && (xaoNonNilSymP(nth(3L, f))) != null) -> {
             val fn = stringDowncase((nth(3L, f)).toString())
             if (fn.length == 0L || fn == "_" || fn == "p" || xaoStrHasSlash(fn) != null) {
                 return null
@@ -47,14 +47,14 @@ fun xaoT21aBangNewtypeP(s: String, curAl: Any?): Boolean {
     return (curAl != null &&
         s.length > 1L &&
         s[0] == 33L &&
-        run {
+        (run {
             val tail = sub(s, 1L, s.length)
             (curAl.containsKey(tail) &&
                 run {
                     val ent = curAl[tail]
                     (vecp(ent) && ent.size >= 4L && ent[0] == "nominal" && ent[3] == "newtype" && ent[1] == null)
                 })
-        } != null)
+        }) != null)
 }
 
 // Validate a newtype's base type expression under its header's `(tpset, epset)` and `aliases` scope.

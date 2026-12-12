@@ -7,8 +7,8 @@ fun xaoFilterUnshadowedLawsLoop(laws: Any?, shadow: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val law = laws.first
-        if (xaoPatUsesShadowP(xaoLawLhs(law), shadow) != null ||
-            xaoPatUsesShadowP(xaoLawRhs(law), shadow) != null) {
+        if ((xaoPatUsesShadowP(xaoLawLhs(law), shadow)) != null ||
+            (xaoPatUsesShadowP(xaoLawRhs(law), shadow)) != null) {
             return xaoFilterUnshadowedLawsLoop(laws.second, shadow, acc)
         } else {
             return xaoFilterUnshadowedLawsLoop(laws.second, shadow, Pair(law, acc))
@@ -245,7 +245,7 @@ fun xaoEgraphOptimizeSingleKCtx(expr: Any?, laws: Any?, maxIters: Any?, nodeCap:
         val lawIdx = xaoEnsureLawIndex(laws)
         val litRules = lawIdx[2]
         val relOps = lawIdx[3]
-        if (litRules == null && !(xaoExprHasRelevantOpLoop(listOf(expr), relOps, shadow) != null)) {
+        if (litRules == null && !((xaoExprHasRelevantOpLoop(listOf(expr), relOps, shadow)) != null)) {
             return listOf(expr, null, true, null)
         } else {
             val ares = run {
@@ -375,7 +375,7 @@ fun xaoOptBindings(binds: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impur
         return listOf(reverse(acc), allOk, anyChg, reverse(bcerts))
     } else {
         val b = binds.first
-        if (pairp(b) && xaoListLenEqFast(b, 2L) != null) {
+        if (pairp(b) && (xaoListLenEqFast(b, 2L)) != null) {
             val (ov, steps, ok, chg, pcert) = xaoOptimizeExprRec(cadr(b), laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
             val iv1 = xaoDropSetqIv(cadr(b), hasSetq, intVars)
             val bc = listOf(xaoBindVarSym(b), cadr(b), ov, pcert, b.first)
@@ -420,7 +420,7 @@ fun xaoOptLetstarBindings(binds: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?
         return listOf(reverse(acc), shadow, intVars, listOf(allOk, anyChg, reverse(bcerts)))
     } else {
         val b = binds.first
-        if (pairp(b) && xaoListLenEqFast(b, 2L) != null) {
+        if (pairp(b) && (xaoListLenEqFast(b, 2L)) != null) {
             val (ov, steps, ok, chg, pcert) = xaoOptimizeExprRec(cadr(b), laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
             val nb = listOf(b.first, ov)
             val vs = xaoBindVarSym(nb)
@@ -833,7 +833,7 @@ fun xaoOptimizeExprRecK(expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, i
             hd == "par-let" -> {
                 return listOf(expr, null, true, null, null)
             }
-            (hd == "future" && xaoListLenEqFast(expr, 2L) != null) -> {
+            (hd == "future" && (xaoListLenEqFast(expr, 2L)) != null) -> {
                 val (obody, _fsteps, ok, chg, fpc) = xaoOptimizeExprRec(
                     cadr(expr),
                     laws,
@@ -868,7 +868,7 @@ fun xaoOptimizeExprRecK(expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, i
             (hd == "mv-let" || hd == "bind") -> {
                 if (!(xaoProperListLen(expr) >= 4L &&
                     xaoProperListP(cadr(expr)) != null &&
-                    xaoValidTypedBindersWithP(cadr(expr), epset) != null)) {
+                    (xaoValidTypedBindersWithP(cadr(expr), epset)) != null)) {
                     return listOf(expr, null, true, null, null)
                 } else {
                     val (orhs, rsteps, ok1, chg1, rpc) = xaoOptimizeExprRec(
@@ -1055,7 +1055,7 @@ fun xaoOptimizeExprRecK(expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, i
                     if (chg != null) listOf("opaque", certs) else null
                 )
             }
-            (hd == "setq" && xaoListLenEqFast(expr, 3L) != null) -> {
+            (hd == "setq" && (xaoListLenEqFast(expr, 3L)) != null) -> {
                 val (ov, vsteps, ok, chg, vpc) = xaoOptimizeExprRec(
                     nth(2L, expr),
                     laws,
@@ -1107,7 +1107,7 @@ fun xaoOptimizeExprRecK(expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, i
 // xao-optimize-expr-rec-k arm for let/par-let: optimizes the bindings and then the body under the parallel
 // binding envs, returning (values expr steps ok changed cert) with a let cert when the shape allows it.
 fun xaoOptRecLet(hd: Any?, expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impureFns: Any?, shadow: Any?, intVars: Any?, hasSetq: Any?, epset: Any?): Any? {
-    if (!(xaoProperListP(cadr(expr)) != null && xaoValidLetBindsWithP(cadr(expr), null, epset) != null)) {
+    if (!(xaoProperListP(cadr(expr)) != null && (xaoValidLetBindsWithP(cadr(expr), null, epset)) != null)) {
         return listOf(expr, null, true, null, null)
     } else {
         val muts = if (hasSetq != null) xaoCollectSetqVarsList(cddr(expr), xaoBindsRhsSetqSyms(cadr(expr), null)) else null
@@ -1151,8 +1151,8 @@ fun xaoOptRecLet(hd: Any?, expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?
                     null
                 }
                 (hd == "let" &&
-                    xaoListLenEqFast(obody, 1L) != null &&
-                    xaoValidLetBindsWithP(cadr(expr), null, epset) != null) -> {
+                    (xaoListLenEqFast(obody, 1L)) != null &&
+                    (xaoValidLetBindsWithP(cadr(expr), null, epset)) != null) -> {
                     listOf("let", bcerts, bodyCerts.first)
                 }
                 else -> {
@@ -1173,7 +1173,7 @@ fun xaoOptRecLet(hd: Any?, expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?
 // xao-optimize-expr-rec-k arm for let*: optimizes the bindings sequentially and the body under the final
 // envs, returning (values expr steps ok changed cert) with a let* cert when the shape allows it.
 fun xaoOptRecLetstar(expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impureFns: Any?, shadow: Any?, intVars: Any?, hasSetq: Any?, epset: Any?): Any? {
-    if (!(xaoProperListP(cadr(expr)) != null && xaoValidLetBindsWithP(cadr(expr), null, epset) != null)) {
+    if (!(xaoProperListP(cadr(expr)) != null && (xaoValidLetBindsWithP(cadr(expr), null, epset)) != null)) {
         return listOf(expr, null, true, null, null)
     } else {
         val muts = if (hasSetq != null) xaoCollectSetqVarsList(cddr(expr), xaoBindsRhsSetqSyms(cadr(expr), null)) else null
@@ -1218,7 +1218,8 @@ fun xaoOptRecLetstar(expr: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impu
                 !(anyc != null) -> {
                     null
                 }
-                (xaoListLenEqFast(obody, 1L) != null && xaoValidLetBindsWithP(cadr(expr), null, epset) != null) -> {
+                ((xaoListLenEqFast(obody, 1L)) != null &&
+                    (xaoValidLetBindsWithP(cadr(expr), null, epset)) != null) -> {
                     listOf("let*", bcerts, bodyCerts.first)
                 }
                 else -> {
@@ -1373,7 +1374,7 @@ fun xaoShadowStructFields(sn: String, fields: List<Any?>, acc: XaoUniqShadowSet)
 private fun xaoStructAmbiguousExtra(r2: Any?, tpset: XaoStrSet): Any? {
     if (pairp(r2) && r2.second == null && pairp(r2.first) && !pairp(r2.first.first)) {
         val f0 = r2.first
-        if (xaoListLenEq(f0, 2L) != null &&
+        if ((xaoListLenEq(f0, 2L)) != null &&
             xaoNonNilSymP(cadr(f0)) != null &&
             !xaoKnownFieldTypeP(cadr(f0)) &&
             !tpset.containsKey(stringDowncase(cadr(f0).toString()))) {
@@ -1527,7 +1528,7 @@ fun xaoExtractStructFieldsWith(r2: Any?, tpset: XaoStrSet): Any? {
                 pairp(f0.first) -> {
                     return f0
                 }
-                (xaoListLenEq(f0, 2L) != null &&
+                ((xaoListLenEq(f0, 2L)) != null &&
                     (xaoKnownFieldTypeP(cadr(f0)) ||
                         (symbolp(cadr(f0)) && tpset.containsKey(stringDowncase(cadr(f0).toString()))))) -> {
                     return r2
@@ -1703,7 +1704,7 @@ private fun xaoRawI64StructFieldsP(tps: List<String>, fields: List<Any?>, aliase
     return (tps == null &&
         xaoProperListP(fields) != null &&
         xaoListAllPairsP(fields) &&
-        xaoRawI64FtysP(xaoFieldTypesLoop(fields, null), aliases) != null)
+        (xaoRawI64FtysP(xaoFieldTypesLoop(fields, null), aliases)) != null)
 }
 
 // True when every element is a `(name type)` field spec.
@@ -2089,9 +2090,9 @@ fun <K, V> xaoShadowMerge(a: Map<K, V>, b: Map<K, V>): Map<K, V> {
 private fun xaoDefunCertifiablePCtx(params: Any?, allowBig: Any?, origBody: Any?, optBody: Any?, bodyCerts: Any?, chg: Any?, ok: Any?, psh: Any?, piv: Any?, lawMap: Any?, bmap: Any?, tctx: Any?): Any? {
     if (chg == null ||
         ok == null ||
-        !(xaoListLenEq(origBody, 1L) != null) ||
-        !(xaoListLenEq(optBody, 1L) != null) ||
-        !(xaoListLenEq(bodyCerts, 1L) != null)) {
+        !((xaoListLenEq(origBody, 1L)) != null) ||
+        !((xaoListLenEq(optBody, 1L)) != null) ||
+        !((xaoListLenEq(bodyCerts, 1L)) != null)) {
         return null
     } else {
         val (pok, _binders, vmap, _pmap) = xaoBuildParamCertEnvs(params, allowBig, emptyMap(), null, emptyMap(), emptyMap())
@@ -2102,7 +2103,7 @@ private fun xaoDefunCertifiablePCtx(params: Any?, allowBig: Any?, origBody: Any?
             val eOpt = optBody.first
             val pc = bodyCerts.first
             return (!(eOrig == eOpt) &&
-                xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx) != null)
+                (xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx)) != null)
         }
     }
 }
@@ -2610,9 +2611,9 @@ fun xaoOptOneDefunFormA(f: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impu
         val rawret = xaoPrefixRetType(prefix)
         val rbase = if (rawret == null) null else (xaoSplitRetRefinementWithCtx(rawret, tpset, tctx, topShadow)).first
         val rok = ((rawret == null ||
-                (!(xaoInlineRefineTypeP(rawret, tpset, tctx) != null) &&
-                    xaoTypeExprPWithEff(rbase, tpset, tctx, true) != null)) &&
-            !(xaoDefLengthClashP(params, rawret, tpset, xaoEnvAl(aliases)) != null))
+                (!((xaoInlineRefineTypeP(rawret, tpset, tctx)) != null) &&
+                    (xaoTypeExprPWithEff(rbase, tpset, tctx, true)) != null)) &&
+            !((xaoDefLengthClashP(params, rawret, tpset, xaoEnvAl(aliases))) != null))
         if (rok == null) {
             return listOf(f, 1L, 0L, 0L, null)
         } else {
@@ -2627,8 +2628,8 @@ fun xaoOptOneDefunFormA(f: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impu
             val setqVars = xaoCollectSetqVarsList(body, null)
             val hasSetq = setqVars != null
             val piv = if (hasSetq != null) xaoIntvarsDelMutSyms(setqVars, piv0) else piv0
-            val lg = if (!(hasSetq != null) && xaoT15LitgetOnP(requireLeanCert, bmap) != null) xaoT15LitgetBody(body, psh, piv, impureFns) else Pair(body, 0L)
-            val lgChg = (lg.second > 0L && xaoLitgetVerifyList(body, lg.first, psh, piv, impureFns) != null)
+            val lg = if (!(hasSetq != null) && (xaoT15LitgetOnP(requireLeanCert, bmap)) != null) xaoT15LitgetBody(body, psh, piv, impureFns) else Pair(body, 0L)
+            val lgChg = (lg.second > 0L && (xaoLitgetVerifyList(body, lg.first, psh, piv, impureFns)) != null)
             val body1 = if (lgChg != null) lg.first else body
             val (obody00, ok, chg00, bodyCerts0) = run {
                 val rootK = xaoDefRootClass(fhdr, prefix, body1)
@@ -2662,10 +2663,10 @@ fun xaoOptOneDefunFormA(f: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impu
             val lawMap = if (requireLeanCert != null && chg != null) xaoEnsureLawIndex(laws)[4] else null
             val revertP = (requireLeanCert != null &&
                 chg != null &&
-                !(xaoDefunCertifiablePCtx(
+                !((xaoDefunCertifiablePCtx(
                     params, allowBig, body, obody, bodyCerts, chg, ok, certPsh, piv, lawMap,
                     bmap, tctx
-                ) != null))
+                )) != null))
             val useObody = if (revertP != null) body else obody
             val useCerts = if (revertP != null) null else bodyCerts
             val useChg = if (revertP != null) null else chg
@@ -2783,7 +2784,7 @@ fun xaoOptOneTopFormA(f: Any?, laws: Any?, maxIters: Any?, nodeCap: Any?, impure
                 return listOf(Pair("module", Pair(cadr(f), mobody)), mcnts[0], mcnts[1], mcnts[2], mcrecs)
             }
         }
-        xaoT18bPreserveImplP(f, topShadow) != null -> {
+        (xaoT18bPreserveImplP(f, topShadow)) != null -> {
             return listOf(f, xaoCountDefuns(xaoImplMemberForms(f), 0L), 0L, 0L, null)
         }
         xaoOptImplFormP(f) != null -> {
@@ -3075,7 +3076,7 @@ fun <A> xaoSplit4ChunksBy(items: List<A>, weightFn: (A) -> Long): List<List<A>> 
 // Partition shadow-tagged top-level forms into 4 AST-balanced deterministic chunks for 4-core pmap-vec optimization.
 fun xaoSplit4Chunks(pforms: List<Pair<XaoShadowSet, Any?>>): List<Any?> {
     val result = xaoSplit4ChunksBy(pforms, { pf -> xaoFormOptWeight(pf.second) })
-    check(listOf(pair(xaoShadowSet, any)) != null) { "ensures contract failed" }
+    check((listOf(pair(xaoShadowSet, any))) != null) { "ensures contract failed" }
     return result
 }
 

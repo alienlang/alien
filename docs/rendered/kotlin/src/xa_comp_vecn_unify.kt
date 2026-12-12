@@ -14,7 +14,7 @@ fun xaVluSubstWorkN(slot: Any?, subst: Any?, depth: Any?): Any? {
             return null
         }
         xaVecnIntLitP(slot) != null -> {
-            if (xaVlinInBoundP(slot, 1073741824L) != null) {
+            if ((xaVlinInBoundP(slot, 1073741824L)) != null) {
                 return listOf(slot, null)
             } else {
                 return null
@@ -39,7 +39,7 @@ fun xaVluSubstWorkN(slot: Any?, subst: Any?, depth: Any?): Any? {
         }
         xaVlinP(slot) != null -> {
             val c0 = nth(1L, slot)
-            if (xaVlinInBoundP(c0, 1073741824L) != null) {
+            if ((xaVlinInBoundP(c0, 1073741824L)) != null) {
                 return xaVluSubstTerms(nth(2L, slot), subst, depth - 1L, listOf(c0, null))
             } else {
                 return null
@@ -407,7 +407,7 @@ fun xaVluWidenVnEval(t0: Any?, uvset: Any?, kstk: Any?): Any? {
             return xaVluWidenVnCont(t0, uvset, kstk)
         }
         t0.first == "vn" -> {
-            val len0 = if (xaVluLenHasUvInP(nth(3L, t0), uvset) != null) null else nth(3L, t0)
+            val len0 = if ((xaVluLenHasUvInP(nth(3L, t0), uvset)) != null) null else nth(3L, t0)
             return xaVluWidenVnEval(
                 nth(2L, t0),
                 uvset,
@@ -792,7 +792,7 @@ fun xaVluSolveOneVar(c0: Any?, u: Any?, a: Any?, rest: Any?, facts: Any?): Any? 
                 sol == null -> {
                     return listOf("budget")
                 }
-                xaVlinNonnegP(sol, facts) != null -> {
+                (xaVlinNonnegP(sol, facts)) != null -> {
                     return listOf("bind", u, sol)
                 }
                 else -> {
@@ -906,7 +906,7 @@ fun xaVluChkRem(rem: Any?, subst: Any?, absorbed: Any?): Any? {
             return listOf("budget", l1, l2)
         } else {
             val fl = (xaVluSplitFlex(nth(1L, diff), null, null)).first
-            if (xaVluAnyAbsorbedP(fl, absorbed) != null) {
+            if ((xaVluAnyAbsorbedP(fl, absorbed)) != null) {
                 return xaVluChkRem(rem.second, subst, absorbed)
             } else {
                 return listOf(
@@ -927,7 +927,7 @@ fun xaVluOrHasVnP(ms: Any?, subst: Any?): Any? {
         ms == null -> {
             return null
         }
-        xaVluTypeHasVnP(ms.first, subst) != null -> {
+        (xaVluTypeHasVnP(ms.first, subst)) != null -> {
             return true
         }
         else -> {
@@ -1236,7 +1236,7 @@ fun xaVluTxRaise(err: Any?, subst: Any?): Any? {
             error("Type error: length " + xaVluFmtSlot(nth(1L, err), names) + " inferred for " + xaVluUvDispName(nth(2L, err), names) + " may be negative")
         }
         tag == "budget" -> {
-            error("Type error: length " + xaVluFmtSlot(if (xaVlinP(nth(2L, err)) != null) nth(2L, err) else nth(1L, err), names) + " exceeds the length budget")
+            error("Type error: length " + xaVluFmtSlot(if ((xaVlinP(nth(2L, err))) != null) nth(2L, err) else nth(1L, err), names) + " exceeds the length budget")
         }
         tag == "replay" -> {
             error("Type error: argument expected " + xaGtypFmtEval(nth(2L, err), subst, null) + ", got " + xaGtypFmtEval(nth(1L, err), subst, null))
@@ -1281,7 +1281,7 @@ fun xaVluApplyUnkTail(ps: Any?, npre: Any?, subst: Any?, acc: Any?): Any? {
             ps.second,
             npre - 1L,
             subst,
-            Pair(if (npre <= 0L && xaVluTypeHasVnP(p, subst) != null && (xaGtypEffCastBadP(p, subst)) == null) null else p, acc)
+            Pair(if (npre <= 0L && (xaVluTypeHasVnP(p, subst)) != null && (xaGtypEffCastBadP(p, subst)) == null) null else p, acc)
         )
     }
 }
@@ -1291,7 +1291,7 @@ fun xaVluApplyUnkTail(ps: Any?, npre: Any?, subst: Any?, acc: Any?): Any? {
 fun xaVluApplyVn(hn: Any?, ft0: Any?, argsOrig: Any?, argVals: Any?, env: Any?, state: Any?, dyn: Any?): Any? {
     val remOrig = if (pairp(argsOrig)) argsOrig.second else null
     val ap = xaGtypApplyArgs(ft0, argVals.second, remOrig, env, state, dyn)
-    if (nth(3L, ap) != null) {
+    if ((nth(3L, ap)) != null) {
         return xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, nth(2L, ap))
     } else {
         val dyn1 = xaGtypChkApplyClaims(hn, argVals.second, remOrig, nth(1L, ft0), env, state, nth(2L, ap))
@@ -1387,7 +1387,7 @@ fun xaVluLeEval(expr: Any?, env: Any?, state: Any?, subst: Any?, depth: Any?, no
         val n1 = nodes + 1L
         when {
             xaVecnIntLitP(expr) != null -> {
-                if (xaVlinInBoundP(expr, 1048576L) != null) {
+                if ((xaVlinInBoundP(expr, 1048576L)) != null) {
                     return xaVluLeCont(listOf(expr, null), env, state, subst, depth, n1, kstk)
                 } else {
                     return null
@@ -1396,7 +1396,7 @@ fun xaVluLeEval(expr: Any?, env: Any?, state: Any?, subst: Any?, depth: Any?, no
             (symbolp(expr) && expr != null) -> {
                 val nm = expr.toString()
                 val mset = state[4]
-                val lh = if (xaSbHasP(nm, mset) != null) null else xaAvlGet(" ?le:" + nm, env.second)
+                val lh = if ((xaSbHasP(nm, mset)) != null) null else xaAvlGet(" ?le:" + nm, env.second)
                 if (lh != null && lh.second != null) {
                     return xaVluLeCont(xaVluSubstWork(lh.second, subst), env, state, subst, depth, n1, kstk)
                 } else {
@@ -1456,7 +1456,7 @@ fun xaVluLeEval(expr: Any?, env: Any?, state: Any?, subst: Any?, depth: Any?, no
                                         Pair(listOf("mul", args.first, depth), kstk)
                                     )
                                 }
-                                (xaVecnIntLitP(nth(1L, args)) != null && nth(1L, args) >= 0L && nth(1L, args) <= 1048576L) -> {
+                                ((xaVecnIntLitP(nth(1L, args))) != null && nth(1L, args) >= 0L && nth(1L, args) <= 1048576L) -> {
                                     return xaVluLeEval(
                                         args.first,
                                         env,
@@ -1569,7 +1569,7 @@ fun xaVluEnvBindLen(vn: Any?, rhs: Any?, evalenv: Any?, mset: Any?, state: Any?,
 // Recognizes the six Wave-T21 length-aware vector builtins at their exact arities.
 fun xaVluBiP(hn: Any?, argc: Any?): Any? {
     when {
-        (argc == 2L && xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop") != null) -> {
+        (argc == 2L && (xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop")) != null) -> {
             return true
         }
         (argc == 3L && hn == "vec-sub") -> {
@@ -1691,7 +1691,7 @@ fun xaVluTupleElemLoop(es: Any?, e0: Any?, subst: Any?): Any? {
 // Builds a length-indexed vector type when `len` is valid and non-negativity is entailed, else unindexed.
 fun xaVluMkVecRes(fam: Any?, elem: Any?, len: Any?, facts: Any?): Any? {
     when {
-        (len != null && xaVlinNonnegP(len, facts) != null) -> {
+        (len != null && (xaVlinNonnegP(len, facts)) != null) -> {
             return xaGtypMkVnK(fam, elem, len, "inf")
         }
         !(fam == "vec") -> {
@@ -1721,14 +1721,14 @@ fun xaVluElemUnifyNom(e1: Any?, e2: Any?, empty1: Any?, empty2: Any?, state: Any
             return Pair(null, dyn)
         }
         d1 == null -> {
-            if (xaGtypEffClaimNegP(d2, dyn.first) != null) {
+            if ((xaGtypEffClaimNegP(d2, dyn.first)) != null) {
                 error("Type error in " + state[0] + ": argument to vec-append cannot erase effect obligation")
             } else {
                 return Pair(null, dyn)
             }
         }
         d2 == null -> {
-            if (xaGtypEffClaimNegP(d1, dyn.first) != null) {
+            if ((xaGtypEffClaimNegP(d1, dyn.first)) != null) {
                 error("Type error in " + state[0] + ": argument to vec-append cannot erase effect obligation")
             } else {
                 return Pair(null, dyn)
@@ -1741,7 +1741,7 @@ fun xaVluElemUnifyNom(e1: Any?, e2: Any?, empty1: Any?, empty2: Any?, state: Any
             } else {
                 val dyn1 = u1.second
                 val u2 = xaGtypUnifyOne(d2, d1, dyn1)
-                if (u2.first != null && xaGtypInvEqLoop(listOf(Pair(d1, d2)), u2.second.first) != null) {
+                if (u2.first != null && (xaGtypInvEqLoop(listOf(Pair(d1, d2)), u2.second.first)) != null) {
                     val dyn2 = u2.second
                     return Pair(xaGtypResolveEval(xaGtypBotKeep(d1, d2, dyn2.first), dyn2.first, null), dyn2)
                 } else {
@@ -1771,7 +1771,7 @@ fun xaVluEvalAppend(argVals: Any?, state: Any?, dyn: Any?): Any? {
         }
         !pairp(i1) -> {
             val f2 = nth(0L, i2)
-            if (f2 == "vec" && xaGtypEffClaimNegP(nth(1L, i2), subst) != null) {
+            if (f2 == "vec" && (xaGtypEffClaimNegP(nth(1L, i2), subst)) != null) {
                 error("Type error in " + state[0] + ": argument to vec-append cannot erase effect obligation")
             } else {
                 return Pair(if (f2 == "vec") "vec" else f2, dyn)
@@ -1779,7 +1779,7 @@ fun xaVluEvalAppend(argVals: Any?, state: Any?, dyn: Any?): Any? {
         }
         !pairp(i2) -> {
             val f1 = nth(0L, i1)
-            if (f1 == "vec" && xaGtypEffClaimNegP(nth(1L, i1), subst) != null) {
+            if (f1 == "vec" && (xaGtypEffClaimNegP(nth(1L, i1), subst)) != null) {
                 error("Type error in " + state[0] + ": argument to vec-append cannot erase effect obligation")
             } else {
                 return Pair(if (f1 == "vec") "vec" else f1, dyn)
@@ -1857,7 +1857,7 @@ fun xaVluPushChkElem(fam: Any?, elem: Any?, empty0: Any?, tx: Any?, state: Any?,
             return Pair(if (dt == "__err__") null else dt, dyn)
         }
         (xaGtypDeref(elem, dyn.first)) == null -> {
-            if (xaGtypEffClaimNegP(tx, dyn.first) != null) {
+            if ((xaGtypEffClaimNegP(tx, dyn.first)) != null) {
                 error("Type error in " + state[0] + ": argument to vec-push cannot erase effect obligation")
             } else {
                 return Pair(null, dyn)
@@ -1948,9 +1948,9 @@ fun xaVluEvalSlice(hn: Any?, argc: Any?, argsOrig: Any?, argVals: Any?, env: Any
             val dtop = if (dres == null) null else xaVlinSub(vlen, hi)
             val ok = (dres != null &&
                 dtop != null &&
-                xaVlinNonnegP(lo, facts) != null &&
-                xaVlinNonnegP(dres, facts) != null &&
-                xaVlinNonnegP(dtop, facts) != null)
+                (xaVlinNonnegP(lo, facts)) != null &&
+                (xaVlinNonnegP(dres, facts)) != null &&
+                (xaVlinNonnegP(dtop, facts)) != null)
             return Pair(xaVluMkVecRes(fam, elem, if (ok != null) dres else null, facts), dyn1)
         }
     }
@@ -2064,13 +2064,13 @@ fun xaVluMonoChkBi(hn: Any?, argc: Any?, args: Any?, env: Any?, state: Any?): An
         (hn == "vec-push" && argc == 2L) -> {
             val t1 = xaTypInferVal(nth(1L, args), env, state)
             when {
-                (stringp(k0) && (k0 == "f64-vec" || k0 == "f32-vec") && !(xaTypCompatP(t1, "num") != null)) -> {
+                (stringp(k0) && (k0 == "f64-vec" || k0 == "f32-vec") && !((xaTypCompatP(t1, "num")) != null)) -> {
                     error("Type error in " + state.first + ": argument to vec-push expected num, got " + xaTypName(t1))
                 }
                 (stringp(k0) &&
                     !(k0 == "vec") &&
                     !(k0 == "f64-vec" || k0 == "f32-vec") &&
-                    !(xaTypCompatP(t1, 1L) != null)) -> {
+                    !((xaTypCompatP(t1, 1L)) != null)) -> {
                     error("Type error in " + state.first + ": argument to vec-push expected i64, got " + xaTypName(t1))
                 }
                 else -> {
@@ -2082,10 +2082,10 @@ fun xaVluMonoChkBi(hn: Any?, argc: Any?, args: Any?, env: Any?, state: Any?): An
             val t1 = xaTypInferVal(nth(1L, args), env, state)
             val t2 = xaTypInferVal(nth(2L, args), env, state)
             when {
-                !(xaTypCompatP(t1, 1L) != null) -> {
+                !((xaTypCompatP(t1, 1L)) != null) -> {
                     error("Type error in " + state.first + ": argument to vec-sub expected i64, got " + xaTypName(t1))
                 }
-                !(xaTypCompatP(t2, 1L) != null) -> {
+                !((xaTypCompatP(t2, 1L)) != null) -> {
                     error("Type error in " + state.first + ": argument to vec-sub expected i64, got " + xaTypName(t2))
                 }
                 else -> {
@@ -2095,7 +2095,7 @@ fun xaVluMonoChkBi(hn: Any?, argc: Any?, args: Any?, env: Any?, state: Any?): An
         }
         ((hn == "vec-take" || hn == "vec-drop") && argc == 2L) -> {
             val t1 = xaTypInferVal(nth(1L, args), env, state)
-            if (xaTypCompatP(t1, 1L) != null) {
+            if ((xaTypCompatP(t1, 1L)) != null) {
                 return true
             } else {
                 error("Type error in " + state.first + ": argument to " + hn + " expected i64, got " + xaTypName(t1))

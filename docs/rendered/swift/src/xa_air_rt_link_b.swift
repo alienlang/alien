@@ -4,28 +4,28 @@
 /// Accumulate upper capability bits (raws, pvec, map, pfold, pmapv, pmap, jit-sb, cli-gen) for symbol `nm`.
 private func xaAirRtDietRefBitsHi(_ nm: Any?, _ bits: Any?) -> Any? {
     let b8 = ({
-        if (xaAirRtDietHasSubP(nm, "raws") != nil ||
-            xaAirRtDietHasSubP(nm, "f64_struct") != nil ||
-            xaAirRtDietHasSubP(nm, "i64_struct") != nil) {
+        if ((xaAirRtDietHasSubP(nm, "raws")) != nil ||
+            (xaAirRtDietHasSubP(nm, "f64_struct")) != nil ||
+            (xaAirRtDietHasSubP(nm, "i64_struct")) != nil) {
             return bits | 256
         } else {
             return bits
         }
     }())
-    let b9 = (xaAirRtDietHasSubP(nm, "pvec") != nil ? b8 | 512 : b8)
+    let b9 = ((xaAirRtDietHasSubP(nm, "pvec")) != nil ? b8 | 512 : b8)
     let b10 = ({
-        if (xaAirRtDietHasSubP(nm, "map") != nil ||
-            xaAirRtDietHasSubP(nm, "hnode") != nil ||
-            xaAirRtDietHasSubP(nm, "parse_lisp") != nil ||
-            xaAirRtDietHasSubP(nm, "json") != nil) {
+        if ((xaAirRtDietHasSubP(nm, "map")) != nil ||
+            (xaAirRtDietHasSubP(nm, "hnode")) != nil ||
+            (xaAirRtDietHasSubP(nm, "parse_lisp")) != nil ||
+            (xaAirRtDietHasSubP(nm, "json")) != nil) {
             return b9 | 1024
         } else {
             return b9
         }
     }())
     let b11 = ({
-        if (stringEqAt(nm, 0, "rt_b_pfold") != nil ||
-            stringEqAt(nm, 0, "rt_clo_pfold") != nil ||
+        if ((stringEqAt(nm, 0, "rt_b_pfold")) != nil ||
+            (stringEqAt(nm, 0, "rt_clo_pfold")) != nil ||
             nm == "rt_acr_pfold") {
             return b10 | 2048
         } else {
@@ -33,8 +33,8 @@ private func xaAirRtDietRefBitsHi(_ nm: Any?, _ bits: Any?) -> Any? {
         }
     }())
     let b12 = ({
-        if (stringEqAt(nm, 0, "rt_b_pmap_vec") != nil ||
-            stringEqAt(nm, 0, "rt_clo_pmap_vec") != nil ||
+        if ((stringEqAt(nm, 0, "rt_b_pmap_vec")) != nil ||
+            (stringEqAt(nm, 0, "rt_clo_pmap_vec")) != nil ||
             nm == "rt_acr_pmap_vec") {
             return b11 | 4096
         } else {
@@ -42,16 +42,16 @@ private func xaAirRtDietRefBitsHi(_ nm: Any?, _ bits: Any?) -> Any? {
         }
     }())
     let b14 = ({
-        if (xaAirRtDietHasSubP(nm, "xa_jit_sandbox") != nil ||
-            xaAirRtDietHasSubP(nm, "xa_jit_compile") != nil ||
-            xaAirRtDietHasSubP(nm, "w2s_sb_common") != nil ||
+        if ((xaAirRtDietHasSubP(nm, "xa_jit_sandbox")) != nil ||
+            (xaAirRtDietHasSubP(nm, "xa_jit_compile")) != nil ||
+            (xaAirRtDietHasSubP(nm, "w2s_sb_common")) != nil ||
             nm == "rt_sandbox_worker_main" ||
-            stringEqAt(nm, 0, "rt_b_node_") != nil ||
-            stringEqAt(nm, 0, "rt_clo_node_") != nil ||
-            stringEqAt(nm, 0, "rt_acr_node_") != nil ||
-            stringEqAt(nm, 0, "rt_b_recv") != nil ||
-            stringEqAt(nm, 0, "rt_clo_recv") != nil ||
-            stringEqAt(nm, 0, "rt_acr_recv") != nil ||
+            (stringEqAt(nm, 0, "rt_b_node_")) != nil ||
+            (stringEqAt(nm, 0, "rt_clo_node_")) != nil ||
+            (stringEqAt(nm, 0, "rt_acr_node_")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_recv")) != nil ||
+            (stringEqAt(nm, 0, "rt_clo_recv")) != nil ||
+            (stringEqAt(nm, 0, "rt_acr_recv")) != nil ||
             nm == "rt_w2p_dec_val" ||
             nm == "rt_wire_decode") {
             return b12 | 16384
@@ -199,26 +199,26 @@ private func xaAirRtAppendCliZeroAlts(_ uAll: Any?, _ cmod: Any?, _ cliMainP: An
             return a0
         } else {
             let b0 = (("rt_cli_file_arg", "rt_err_arity"), (("rt_cli_aln_file_arg", "rt_err_arity"), (("rt_cli_aln_manifest", "rt_err_arity"), a0)))
-            let parseOff = !(xaAirRtInListP("rt_b_parse_lisp", uAll) != nil)
-            let consOff = (scalarP != nil && !(cliArgsP != nil) && !(xaAirRtInListP("rt_b_cons", uAll) != nil))
+            let parseOff = !((xaAirRtInListP("rt_b_parse_lisp", uAll)) != nil)
+            let consOff = (scalarP != nil && !(cliArgsP != nil) && !((xaAirRtInListP("rt_b_cons", uAll)) != nil))
             let cstrNoop = (consOff != nil &&
-                !(xaAirRtInListP("rt_b_sys_argv", uAll) != nil) &&
-                !(xaAirRtInListP("rt_w1s_str_from_cstr", uAll) != nil))
+                !((xaAirRtInListP("rt_b_sys_argv", uAll)) != nil) &&
+                !((xaAirRtInListP("rt_w1s_str_from_cstr", uAll)) != nil))
             let b1 = (parseOff != nil ? (("rt_b_parse_lisp", (cstrNoop != nil ? "rt_cli_parse_zero_args_cstr" : "rt_cli_parse_zero_args")), (("rt_cli_args_list", "rt_cli_noop_id"), b0)) : b0)
-            let cstrOff = (!(xaAirRtInListP("rt_cstr_to_num", uAll) != nil) &&
+            let cstrOff = (!((xaAirRtInListP("rt_cstr_to_num", uAll)) != nil) &&
                 (cmod == nil || xaCmodXcmbigord(cmod) == nil))
             let b2 = (cstrOff != nil ? (("rt_cstr_to_num", "rt_err_arity"), b1) : b1)
             let s2nOff = (cstrOff != nil &&
                 parseOff != nil &&
                 (ubits & 1) == 0 &&
-                !(xaAirRtInListP("rt_b_string_to_number", uAll) != nil) &&
-                !(xaAirRtInListP("rt_b_int", uAll) != nil))
+                !((xaAirRtInListP("rt_b_string_to_number", uAll)) != nil) &&
+                !((xaAirRtInListP("rt_b_int", uAll)) != nil))
             let b2b = (s2nOff != nil ? (("rt_b_string_to_number", "rt_err_arity"), b2) : b2)
             let b3 = (consOff != nil ? (("rt_b_cons", "rt_err_arity"), b2b) : b2b)
             let b4 = (cstrNoop != nil ? (("rt_w1s_str_from_cstr", "rt_cli_noop_id"), b3) : b3)
-            let b5 = ((scalarP != nil && !(xaAirRtInListP("rt_b_reverse", uAll) != nil)) ? (("rt_b_reverse", "rt_cli_noop_id"), b4) : b4)
-            let b6 = ((scalarP != nil && !(xaAirRtInListP("rt_b_car", uAll) != nil)) ? (("rt_b_car", "rt_err_arity"), b5) : b5)
-            if (scalarP != nil && !(xaAirRtInListP("rt_b_cdr", uAll) != nil)) {
+            let b5 = ((scalarP != nil && !((xaAirRtInListP("rt_b_reverse", uAll)) != nil)) ? (("rt_b_reverse", "rt_cli_noop_id"), b4) : b4)
+            let b6 = ((scalarP != nil && !((xaAirRtInListP("rt_b_car", uAll)) != nil)) ? (("rt_b_car", "rt_err_arity"), b5) : b5)
+            if (scalarP != nil && !((xaAirRtInListP("rt_b_cdr", uAll)) != nil)) {
                 return (("rt_b_cdr", "rt_err_arity"), b6)
             } else {
                 return b6
@@ -239,9 +239,9 @@ func xaAirRtCompactElfAltsExt(_ uRefs: Any?, _ uAll: Any?, _ extraRoots: Any?, _
     let tryP = (parP != nil || xaAirRtRefsUseTryP(uBoth) != nil)
     let cloP = (parP != nil || tryP != nil || xaAirRtRefsUseCloP(uBoth) != nil)
     let arenaP = (parP != nil || xaAirRtRefsUseArenaP(uBoth) != nil)
-    let cliArgsP = (xaAirRtInListP("rt_b_cli_args", uBoth) != nil ||
-        xaAirRtInListP("rt_clo_cli_args", uBoth) != nil)
-    let allZeroEff = (allZeroP != nil && !(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots) != nil))
+    let cliArgsP = ((xaAirRtInListP("rt_b_cli_args", uBoth)) != nil ||
+        (xaAirRtInListP("rt_clo_cli_args", uBoth)) != nil)
+    let allZeroEff = (allZeroP != nil && !((xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots)) != nil))
     let a0 = xaAirRtStandaloneJitAlts()
     let a1 = (parP != nil ? a0 : (("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0))
     let a2 = ({
@@ -398,8 +398,8 @@ func xaAirRtCompactObjAltsExt(_ uRefs: Any?, _ extraRoots: Any?, _ libP: Any?, _
             )
         }
     }())
-    let i64ErrP = (xaAirRtInListP("rt_err_i64_val", uRefs) != nil ||
-        xaAirRtInListP("rt_err_i64_val", extraRoots) != nil)
+    let i64ErrP = ((xaAirRtInListP("rt_err_i64_val", uRefs)) != nil ||
+        (xaAirRtInListP("rt_err_i64_val", extraRoots)) != nil)
     let a2 = (cloP != nil ? a1 : (("rt_err_arity_clo", "rt_err_arity"), a1))
     let a2a = (i64ErrP != nil ? a2 : (("rt_err_i64_msg", "rt_err_type"), a2))
     let a2b = ({
@@ -509,20 +509,20 @@ private func xaAirRtRefsUseCloP(_ refs: Any?) -> Any? {
 /// True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads.
 private func xaAirRtRefUsesParP(_ nm: Any?) -> Any? {
     return (stringp(nm) &&
-        (stringEqAt(nm, 0, "rt_b_spawn") != nil ||
-            stringEqAt(nm, 0, "rt_b_send") != nil ||
-            stringEqAt(nm, 0, "rt_b_recv") != nil ||
-            stringEqAt(nm, 0, "rt_b_self") != nil ||
-            stringEqAt(nm, 0, "rt_b_monitor") != nil ||
-            stringEqAt(nm, 0, "rt_b_node_") != nil ||
-            stringEqAt(nm, 0, "rt_b_par_") != nil ||
-            stringEqAt(nm, 0, "rt_b_pmap") != nil ||
-            stringEqAt(nm, 0, "rt_b_pfold") != nil ||
-            stringEqAt(nm, 0, "rt_b_future") != nil ||
-            stringEqAt(nm, 0, "rt_b_force") != nil ||
-            stringEqAt(nm, 0, "rt_b_make_pid") != nil ||
-            stringEqAt(nm, 0, "rt_acr_") != nil ||
-            stringEqAt(nm, 0, "rt_pal_thread_") != nil ||
+        ((stringEqAt(nm, 0, "rt_b_spawn")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_send")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_recv")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_self")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_monitor")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_node_")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_par_")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_pmap")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_pfold")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_future")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_force")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_make_pid")) != nil ||
+            (stringEqAt(nm, 0, "rt_acr_")) != nil ||
+            (stringEqAt(nm, 0, "rt_pal_thread_")) != nil ||
             nm == "rt_w2p_enter_multicore" ||
             nm == "rt_w2p_pool_init"))
 }
@@ -571,7 +571,7 @@ func xaAirRtStandaloneJitAliases(_ alts: Any?, _ recs: Any?, _ aliases: Any?) ->
         return (recs, aliases)
     } else {
         let base = xaAirRtNonjitSbAlts()
-        let base1 = (xaAirRtAltsHasTargetP(alts, "rt_sb_unlock_locks_nopar") != nil ? (("rt_w1s_fut_weak_sweep", "rt_lib_actor_detach_nopar"), base) : base)
+        let base1 = ((xaAirRtAltsHasTargetP(alts, "rt_sb_unlock_locks_nopar")) != nil ? (("rt_w1s_fut_weak_sweep", "rt_lib_actor_detach_nopar"), base) : base)
         let p0 = xaAirRtApplyAliasEdges(base1, recs, aliases)
         return xaAirRtApplyAliasEdges(alts, p0.0, p0.1)
     }
@@ -722,7 +722,7 @@ func xaAirRtFnsBcloLists(_ fns: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
 func xaAirRtMergeBcloList(_ xs: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return (seen, acc)
-    } else if xaSbHasP(xs.0, seen) != nil {
+    } else if (xaSbHasP(xs.0, seen)) != nil {
         return xaAirRtMergeBcloList(xs.1, seen, acc)
     } else {
         return xaAirRtMergeBcloList(xs.1, xaSbPut(xs.0, true, seen), (xs.0, acc))
@@ -1285,7 +1285,7 @@ private func xaAirRtJitDropFpre(_ names: Any?, _ p: Any?, _ rev: Any?) -> Any? {
         return reverse(rev)
     } else {
         let nm = names.0
-        return xaAirRtJitDropFpre(names.1, p, (xaSbGetVal(nm, p) != nil ? rev : (nm, rev)))
+        return xaAirRtJitDropFpre(names.1, p, ((xaSbGetVal(nm, p)) != nil ? rev : (nm, rev)))
     }
 }
 
@@ -1338,8 +1338,8 @@ func xaAirRtModUsesJitP(_ lmod: Any?) -> Any? {
         return nil
     } else {
         return (xaAirRtAnyJitFnP(xaAirModFuncs(lmod)) != nil ||
-            xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil)) != nil ||
-            xaAirRtAnyJitRefP(xaAirRtCollectBcloRefs(lmod, nil)) != nil)
+            (xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil))) != nil ||
+            (xaAirRtAnyJitRefP(xaAirRtCollectBcloRefs(lmod, nil))) != nil)
     }
 }
 
@@ -1383,7 +1383,7 @@ func xaAirRtM4bPadPairP(_ a: Any?, _ b: Any?) -> Any? {
 func xaAirRtM4bUnwindPads(_ xs: Any?, _ acc: Any?) -> Any? {
     if (xs == nil || xs.1 == nil) {
         return reverse(acc)
-    } else if xaAirRtM4bPadPairP(xs.0, xs.1.0) != nil {
+    } else if (xaAirRtM4bPadPairP(xs.0, xs.1.0)) != nil {
         return xaAirRtM4bUnwindPads(xs.1.1, (nth(2, xs.0), acc))
     } else {
         return xaAirRtM4bUnwindPads(xs.1, acc)
@@ -1437,7 +1437,7 @@ func xaAirRtM4bStalePads(_ ir: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
         return xaAirRtM4bStalePads(
             ir,
             lbls.1,
-            (xaAirRtM4bPadReloadsP(xaAirRtM4bAfterLabel(ir, lbls.0), nil, nil, nil) != nil ? acc : (lbls.0, acc))
+            ((xaAirRtM4bPadReloadsP(xaAirRtM4bAfterLabel(ir, lbls.0), nil, nil, nil)) != nil ? acc : (lbls.0, acc))
         )
     }
 }
@@ -1498,8 +1498,8 @@ func xaAirRtM4bSelftest() -> Any? {
         if (vshkX64.0 != nil &&
             vshkA64.0 != nil &&
             shkPrX64.1 == lmap &&
-            xaAirRtFnSubsetP(xaAirModFuncs(shkX64), xaAirRtFnNamesMap(xaAirModFuncs(shknX64), [:])) != nil &&
-            xaAirRtFnSubsetP(xaAirModFuncs(shkA64), xaAirRtFnNamesMap(xaAirModFuncs(shknA64), [:])) != nil) {
+            (xaAirRtFnSubsetP(xaAirModFuncs(shkX64), xaAirRtFnNamesMap(xaAirModFuncs(shknX64), [:]))) != nil &&
+            (xaAirRtFnSubsetP(xaAirModFuncs(shkA64), xaAirRtFnNamesMap(xaAirModFuncs(shknA64), [:]))) != nil) {
             return e2
         } else {
             return ("shaken-mod parity/verify failed", e2)
@@ -1509,7 +1509,8 @@ func xaAirRtM4bSelftest() -> Any? {
     let pads = xaAirRtM4bUnwindPads(trampIr, nil)
     let stale = xaAirRtM4bStalePads(trampIr, pads, nil)
     let e4 = ({
-        if !(xaAirRtM4bStrInP("rt_sb_catch", pads) != nil && xaAirRtM4bStrInP("rt_try_catch", pads) != nil) {
+        if !((xaAirRtM4bStrInP("rt_sb_catch", pads)) != nil &&
+            (xaAirRtM4bStrInP("rt_try_catch", pads)) != nil) {
             return ("m4b unwind landing pads not found: " + String(pads), e3)
         } else if stale == nil {
             return e3
@@ -1646,7 +1647,7 @@ func xaAirRtBlksCallP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ target: Any?) -> 
         let insts = xaAirBlkInsts(blk)
         let tm = xaAirBlkTerm(blk)
         let targs = (tm == nil ? nil : xaAirTermArgs(tm))
-        if (xaAirRtInstsCallP(insts, 0, xaAirVNinsts(insts), target) != nil ||
+        if ((xaAirRtInstsCallP(insts, 0, xaAirVNinsts(insts), target)) != nil ||
             (tm != nil && xaAirTermOp(tm) == "tailcall" && pairp(targs) && targs.0 == ["imm-sym", target])) {
             return true
         } else {
@@ -1781,10 +1782,10 @@ private func xaAirRtSelftestGrowEqset(_ mX64: Any?, _ mA64: Any?, _ e5: Any?) ->
     let e6 = ({
         if (growX64 != nil &&
             growA64 != nil &&
-            xaAirRtFnCallsP(growX64, "rt_gc_entry") != nil &&
-            !(xaAirRtFnCallsP(growX64, "rt_gc_run") != nil) &&
-            xaAirRtFnCallsP(growA64, "rt_gc_entry") != nil &&
-            !(xaAirRtFnCallsP(growA64, "rt_gc_run") != nil)) {
+            (xaAirRtFnCallsP(growX64, "rt_gc_entry")) != nil &&
+            !((xaAirRtFnCallsP(growX64, "rt_gc_run")) != nil) &&
+            (xaAirRtFnCallsP(growA64, "rt_gc_entry")) != nil &&
+            !((xaAirRtFnCallsP(growA64, "rt_gc_run")) != nil)) {
             return e5
         } else {
             return ("rt_gc_grow_for gc_entry check failed", e5)
@@ -2031,12 +2032,12 @@ private func xaAirRtSelftestMiscChecks(_ e10: Any?) -> Any? {
     )
     let e12 = (merged == [["routine", "b", 5], ["routine", "a", 2], "b", nil, ["routine", "c", 6], ["extra", "form"]] ? e11 : ("indexed runtime merge changed declaration order or override semantics", e11))
     let e13 = ({
-        if (xaAirRtSelftestArchTdP("aarch64-apple-darwin", 1) != nil &&
-            xaAirRtSelftestArchTdP("aarch64-apple-ios", 1) != nil &&
-            xaAirRtSelftestArchTdP("aarch64-linux-android", 1) != nil &&
-            xaAirRtSelftestArchTdP("aarch64-linux", 1) != nil &&
-            xaAirRtSelftestArchTdP("x86-64-linux-android", 0) != nil &&
-            xaAirRtSelftestArchTdP("x86-64-linux", 0) != nil) {
+        if ((xaAirRtSelftestArchTdP("aarch64-apple-darwin", 1)) != nil &&
+            (xaAirRtSelftestArchTdP("aarch64-apple-ios", 1)) != nil &&
+            (xaAirRtSelftestArchTdP("aarch64-linux-android", 1)) != nil &&
+            (xaAirRtSelftestArchTdP("aarch64-linux", 1)) != nil &&
+            (xaAirRtSelftestArchTdP("x86-64-linux-android", 0)) != nil &&
+            (xaAirRtSelftestArchTdP("x86-64-linux", 0)) != nil) {
             return e12
         } else {
             return ("(arch-id) ignored the ISA of a target descriptor", e12)
@@ -2112,7 +2113,7 @@ func xaAirRtRawWorklistIndexed(_ wl: Any?, _ visited: Any?, _ aliasM: Any?, _ bo
         let rest = wl.1
         let canon = (stringp(sym) ? xaSbGetVal(sym, aliasM) : nil)
         let key = (canon == nil ? sym : canon)
-        if (!stringp(key) || xaSbHasP(key, visited) != nil) {
+        if (!stringp(key) || (xaSbHasP(key, visited)) != nil) {
             return xaAirRtRawWorklistIndexed(rest, visited, aliasM, bodyM, target, bcloTbl, index)
         } else {
             let visited1 = xaSbPut(key, true, visited)
@@ -2142,7 +2143,7 @@ func xaAirRtRawLiveData(_ data: Any?, _ visited: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let item = data.0
-        return xaAirRtRawLiveData(data.1, visited, (xaSbHasP(item.0, visited) != nil ? (item, acc) : acc))
+        return xaAirRtRawLiveData(data.1, visited, ((xaSbHasP(item.0, visited)) != nil ? (item, acc) : acc))
     }
 }
 
@@ -2157,16 +2158,16 @@ func xaAirRtLiveDataForms(_ forms: Any?, _ palM: Any?, _ visited: Any?, _ acc: A
         let f = forms.0
         let lbl = ((pairp(f) && pairp(f.1)) ? f.1.0 : nil)
         if (stringp(lbl) &&
-            (xaSbHasP(lbl, palM) != nil ||
-                !(xaSbHasP(lbl, visited) != nil) ||
-                (xaAirRtPalFfiStrP(lbl) != nil && !(xaSbHasP("rt_ffi_trap_msg", visited) != nil)))) {
+            ((xaSbHasP(lbl, palM)) != nil ||
+                !((xaSbHasP(lbl, visited)) != nil) ||
+                (xaAirRtPalFfiStrP(lbl) != nil && !((xaSbHasP("rt_ffi_trap_msg", visited)) != nil)))) {
             return xaAirRtLiveDataForms(forms.1, palM, visited, acc)
         } else {
             let dr = xaAirParseData(f)
             if xaAirErrP(dr) != nil {
                 fatalError(dr.1)
-            } else if (xaSbHasP(dr.1.0, visited) != nil &&
-                (!(xaAirRtPalFfiStrP(dr.1.0) != nil) || xaSbHasP("rt_ffi_trap_msg", visited) != nil)) {
+            } else if ((xaSbHasP(dr.1.0, visited)) != nil &&
+                (!(xaAirRtPalFfiStrP(dr.1.0) != nil) || (xaSbHasP("rt_ffi_trap_msg", visited)) != nil)) {
                 return xaAirRtLiveDataForms(forms.1, palM, visited, (dr.1, acc))
             } else {
                 return xaAirRtLiveDataForms(forms.1, palM, visited, acc)
@@ -2184,7 +2185,7 @@ func xaAirRtStaticDataItems(_ forms: Any?, _ palM: Any?, _ tbl: Any?, _ acc: Any
     } else {
         let f = forms.0
         let lbl = ((pairp(f) && pairp(f.1)) ? f.1.0 : nil)
-        if (stringp(lbl) && xaSbHasP(lbl, palM) != nil) {
+        if (stringp(lbl) && (xaSbHasP(lbl, palM)) != nil) {
             return xaAirRtStaticDataItems(forms.1, palM, tbl, acc)
         } else {
             let dr = xaAirParseData(f)
@@ -2210,8 +2211,8 @@ func xaAirRtLiveDataItems(_ items: Any?, _ visited: Any?, _ acc: Any?, _ bacc: A
     } else {
         let it = items.0
         let lbl = it.0.0
-        if (xaSbHasP(lbl, visited) != nil &&
-            (!(xaAirRtPalFfiStrP(lbl) != nil) || xaSbHasP("rt_ffi_trap_msg", visited) != nil)) {
+        if ((xaSbHasP(lbl, visited)) != nil &&
+            (!(xaAirRtPalFfiStrP(lbl) != nil) || (xaSbHasP("rt_ffi_trap_msg", visited)) != nil)) {
             return xaAirRtLiveDataItems(items.1, visited, (it.0, acc), (it.1, bacc))
         } else {
             return xaAirRtLiveDataItems(items.1, visited, acc, bacc)

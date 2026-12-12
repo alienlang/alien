@@ -33,14 +33,14 @@ fun xaoT15PimplShapeP(f: Any?): Boolean {
     return (pairp(f) &&
         xaoProperListP(f) != null &&
         xaoProperListLen(f) >= 3L &&
-        run {
+        (run {
             val y = nth(2L, f)
             (pairp(y) &&
                 xaoProperListP(y) != null &&
                 xaoNonNilSymP(y.first) != null &&
                 !(xaoDefunHeadP(y.first) != null) &&
                 !xaoT15KwSymP(y.first))
-        } != null)
+        }) != null)
 }
 
 // A trait, impl-variable or type-parameter symbol: a trait name that is also not a keyword.
@@ -140,7 +140,8 @@ fun xaoT15PimplFormP(f: Any?): Boolean {
     return (pairp(f) &&
         f.first == "impl" &&
         xaoT15PimplShapeP(f) &&
-        (xaoT15PimplDeclsOkP(cadr(f), emptyMap(), 0L) || xaoFnHdrValidP(Pair("impl", cadr(f))) != null) &&
+        (xaoT15PimplDeclsOkP(cadr(f), emptyMap(), 0L) ||
+            (xaoFnHdrValidP(Pair("impl", cadr(f)))) != null) &&
         xaoT15ImplHeadOkP(nth(2L, f)))
 }
 
@@ -195,7 +196,7 @@ fun xaoT15TraitFormP(f: Any?): Boolean {
         pairp(cadr(f)) &&
         xaoProperListP(cadr(f)) != null &&
         xaoT15TvarP(cadr(f).first) &&
-        xaoT18bTraitParamsOkP(cadr(f).second, emptyMap(), null) != null &&
+        (xaoT18bTraitParamsOkP(cadr(f).second, emptyMap(), null)) != null &&
         xaoT15TraitBodyOkP(cddr(f)))
 }
 
@@ -295,18 +296,18 @@ private fun xaoT15CheadP(x: Any?): Boolean {
 fun xaoT15ConstraintOkP(c: Any?): Boolean {
     return (pairp(c) &&
         xaoProperListP(c) != null &&
-        run {
+        (run {
             if (xaoT15SymIsP(c.first, "=")) {
-                (xaoListLenEq(c, 3L) != null &&
+                ((xaoListLenEq(c, 3L)) != null &&
                     pairp(cadr(c)) &&
                     xaoProperListP(cadr(c)) != null &&
                     xaoT15CheadP(cadr(c).first) &&
                     xaoT15CtypesOkP(cadr(c).second, 0L) &&
                     xaoT15CtypeOkP(nth(2L, c)))
             } else {
-                (xaoT15CheadP(c.first) && xaoT18bTraitArgsOkP(c.second, xaoT15CtypeOkP, null) != null)
+                (xaoT15CheadP(c.first) && (xaoT18bTraitArgsOkP(c.second, xaoT15CtypeOkP, null)) != null)
             }
-        } != null)
+        }) != null)
 }
 
 // Validate a non-empty `:where` tail (an empty one, or any non-constraint entry, is rejected).
@@ -406,8 +407,8 @@ fun xaoT15RecFieldTypes(fs: List<Any?>, seen: XaoStrSet, tpset: Any?, acc: List<
             val okShape = (pairp(f) &&
                 xaoProperListP(f) != null &&
                 xaoT15RecKeyP(f.first) &&
-                ((xaoListLenEq(f, 2L) != null && !xaoT15KwSymP(cadr(f))) ||
-                    (xaoListLenEq(f, 3L) != null && xaoT15SymIsP(cadr(f), ":opt") && !(xaoT15KwSymP(nth(2L, f))))))
+                (((xaoListLenEq(f, 2L)) != null && !xaoT15KwSymP(cadr(f))) ||
+                    ((xaoListLenEq(f, 3L)) != null && xaoT15SymIsP(cadr(f), ":opt") && !(xaoT15KwSymP(nth(2L, f))))))
             val low = if (okShape != null) stringDowncase(f.first.toString()) else ""
             if (!(okShape != null) || seen.containsKey(low)) {
                 return "bad"
@@ -416,7 +417,7 @@ fun xaoT15RecFieldTypes(fs: List<Any?>, seen: XaoStrSet, tpset: Any?, acc: List<
                     fs.second,
                     (seen + (low to true)),
                     tpset,
-                    Pair(if (xaoListLenEq(f, 2L) != null) cadr(f) else nth(2L, f), acc)
+                    Pair(if ((xaoListLenEq(f, 2L)) != null) cadr(f) else nth(2L, f), acc)
                 )
             }
         }
@@ -499,7 +500,7 @@ private fun xaoT15Scan(stk: List<Any?>, mode: String, visiting: XaoStrSet, budge
                         (mode == "rec" && xaoT15RecHeadP(e.first)) -> {
                             return true
                         }
-                        (member(mode, listOf("taint", "assoc")) != null && xaoT15AssocNameP(e.first, al)) -> {
+                        ((member(mode, listOf("taint", "assoc"))) != null && xaoT15AssocNameP(e.first, al)) -> {
                             return true
                         }
                         else -> {
@@ -513,7 +514,7 @@ private fun xaoT15Scan(stk: List<Any?>, mode: String, visiting: XaoStrSet, budge
                         (mode == "taint" && (s == "int" || s == "integer" || s == "num" || s == "number")) -> {
                             return true
                         }
-                        (member(mode, listOf("taint", "assoc")) != null && xaoT15AssocNameP(e, al)) -> {
+                        ((member(mode, listOf("taint", "assoc"))) != null && xaoT15AssocNameP(e, al)) -> {
                             return true
                         }
                         (al != null && al.containsKey(s) && !visiting.containsKey(s)) -> {
@@ -648,12 +649,12 @@ fun xaoT15RegAssoc(forms: Any?, mpfx: String, aliases: Any?): Any? {
 // A declaration head whose name is space-led (struct, data, type, defstruct).
 private fun xaoT15SpaceDeclP(f: Any?): Boolean {
     return (pairp(f) &&
-        member(f.first, listOf("struct", "defstruct", "data", "type", "newtype")) != null &&
+        (member(f.first, listOf("struct", "defstruct", "data", "type", "newtype"))) != null &&
         pairp(f.second) &&
-        run {
+        (run {
             val h = if (pairp(cadr(f))) cadr(f).first else cadr(f)
             (xaoNonNilSymP(h) != null && xaoT15SpaceNameP(h.toString()))
-        } != null)
+        }) != null)
 }
 
 // True when a program holds a trait or impl the optimizer cannot read (its method names would then fail to shadow
@@ -721,7 +722,7 @@ private fun xaoT15AnyShadowedP(ns: Any?, shadow: Any?): Boolean {
 fun xaoT15LitKeyP(k: Any?): Boolean {
     return (pairp(k) &&
         k.first == "quote" &&
-        xaoListLenEq(k, 2L) != null &&
+        (xaoListLenEq(k, 2L)) != null &&
         xaoNonNilSymP(cadr(k)) != null &&
         !(cadr(k) == true))
 }
@@ -738,14 +739,14 @@ fun xaoT15LitmapEntries(m: Any?): Any? {
         !(pairp(m) && xaoProperListP(m) != null) -> {
             return "bad"
         }
-        (member(m.first, listOf("make-map", "map")) != null && m.second == null) -> {
+        ((member(m.first, listOf("make-map", "map"))) != null && m.second == null) -> {
             return null
         }
         m.first == "map" -> {
             return xaoT15LitmapPairs(m.second, null)
         }
-        (member(m.first, listOf("map-put", "put")) != null &&
-            xaoListLenEq(m, 4L) != null &&
+        ((member(m.first, listOf("map-put", "put"))) != null &&
+            (xaoListLenEq(m, 4L)) != null &&
             xaoT15LitKeyP(nth(2L, m))) -> {
             val base = xaoT15LitmapEntries(cadr(m))
             if (base == "bad") {
@@ -799,8 +800,8 @@ private fun xaoT15OthersDroppableP(es: Any?, kn: String, shadow: Any?, intVars: 
         xaoT15LitKeyName(es.first.first) == kn -> {
             return xaoT15OthersDroppableP(es.second, kn, shadow, intVars, impureFns)
         }
-        (xaoPureExprShP(es.first.second, shadow, impureFns) != null &&
-            xaoTotalExprP(es.first.second, shadow, intVars) != null) -> {
+        ((xaoPureExprShP(es.first.second, shadow, impureFns)) != null &&
+            (xaoTotalExprP(es.first.second, shadow, intVars)) != null) -> {
             return xaoT15OthersDroppableP(es.second, kn, shadow, intVars, impureFns)
         }
         else -> {
@@ -828,8 +829,8 @@ private fun xaoT15EntryFor(es: Any?, kn: String): Any? {
 // else `'none`. Absent keys are never folded.
 fun xaoT15LitgetStep(e: Any?, shadow: Any?, intVars: Any?, impureFns: Any?): Any? {
     if (!(pairp(e) &&
-        member(e.first, listOf("get", "map-get")) != null &&
-        xaoListLenEq(e, 3L) != null &&
+        (member(e.first, listOf("get", "map-get"))) != null &&
+        (xaoListLenEq(e, 3L)) != null &&
         xaoT15LitKeyP(nth(2L, e)) &&
         !xaoT15LitgetShadowedP(shadow))) {
         return "none"
@@ -901,10 +902,10 @@ fun xaoT15BinderNames(e: Any?): Any? {
         !(pairp(e) && pairp(e.second)) -> {
             return null
         }
-        member(e.first, listOf("let", "let*", "par-let")) != null -> {
+        (member(e.first, listOf("let", "let*", "par-let"))) != null -> {
             return xaoT15LetNames(cadr(e), null)
         }
-        member(e.first, listOf("lambda", "bind", "mv-let")) != null -> {
+        (member(e.first, listOf("lambda", "bind", "mv-let"))) != null -> {
             return xaoT15ParamNames(cadr(e), null)
         }
         e.first == "match" -> {
@@ -1023,7 +1024,7 @@ fun xaoT15LgExpr(e: Any?, shadow: Any?, intVars: Any?, impureFns: Any?): Any? {
         xaoT15LgOpaqueHeadP(e.first) -> {
             return Pair(e, 0L)
         }
-        member(e.first, listOf("let", "let*", "par-let")) != null -> {
+        (member(e.first, listOf("let", "let*", "par-let"))) != null -> {
             if (pairp(e.second)) {
                 return xaoT15LgBinding(
                     e,
@@ -1051,7 +1052,7 @@ fun xaoT15LgExpr(e: Any?, shadow: Any?, intVars: Any?, impureFns: Any?): Any? {
                 return Pair(e, 0L)
             }
         }
-        member(e.first, listOf("bind", "mv-let")) != null -> {
+        (member(e.first, listOf("bind", "mv-let"))) != null -> {
             if (pairp(e.second) && pairp(cddr(e)) && xaoProperListP(cadr(e)) != null) {
                 return xaoT15LgBinding(
                     e,
@@ -1111,10 +1112,10 @@ fun xaoT15FormShadow(e: Any?, shadow: Any?): Any? {
         !(pairp(e) && pairp(e.second)) -> {
             return shadow
         }
-        member(e.first, listOf("let", "let*", "par-let")) != null -> {
+        (member(e.first, listOf("let", "let*", "par-let"))) != null -> {
             return xaoT15LetBinders(cadr(e), shadow)
         }
-        member(e.first, listOf("lambda", "bind", "mv-let")) != null -> {
+        (member(e.first, listOf("lambda", "bind", "mv-let"))) != null -> {
             if (xaoProperListP(cadr(e)) != null) {
                 return xaoShadowAddParams(cadr(e), shadow)
             } else {
@@ -1169,7 +1170,7 @@ fun xaoT15LitgetOnP(requireLeanCert: Boolean, bmap: Any?): Boolean {
 fun xaoT15AssocBindingP(m: Any?): Boolean {
     return (pairp(m) &&
         xaoProperListP(m) != null &&
-        xaoListLenEq(m, 3L) != null &&
+        (xaoListLenEq(m, 3L)) != null &&
         xaoT15SymIsP(m.first, ":type") &&
         xaoT15TvarP(cadr(m)))
 }

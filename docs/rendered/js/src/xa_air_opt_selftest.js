@@ -3121,11 +3121,35 @@ function xaAirOptR496Selftest() {
       )
       : null
   );
+  const pst = mapPut(mapPut(mapPut(mapPut(new Map(), "v0", cons(sym("f64"), "p0")), "v1", cons(sym("f64"), "p1")), "v2", cons(sym("f64"), "p0")), "v3", cons(sym("f64"), null));
+  const pl2 = [cons(0n, "a"), cons(1n, "b")];
+  const pl1 = [cons(0n, "a")];
+  const ptwProvOk = (
+    al_truthy(xaAirPtwCallArgsOkP(pl2, [[sym("var"), "v0"], [sym("var"), "v1"]], pst, sym("f64")))
+      ? (
+        (!(al_truthy(xaAirPtwCallArgsOkP(pl2, [[sym("var"), "v0"], [sym("var"), "v2"]], pst, sym("f64")))))
+          ? (
+            (!(al_truthy(xaAirPtwCallArgsOkP(pl2, [[sym("var"), "v0"], [sym("var"), "v3"]], pst, sym("f64")))))
+              ? (
+                al_truthy(xaAirPtwCallArgsOkP(pl1, [[sym("var"), "v3"]], pst, sym("f64")))
+                  ? (
+                    al_equal(xaAirPtwMeetVal(cons(sym("f64"), "p0"), cons(sym("f64"), "p1")), cons(sym("f64"), null)) &&
+                    al_equal(xaAirPtwMeetVal(cons(sym("f64"), "p0"), cons(sym("f64"), "p0")), cons(sym("f64"), "p0"))
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
   return append(
     xaAirOptLicmStFails(
       [
         xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-        xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
+        xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
+        xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard")
       ],
       null
     ),

@@ -3753,7 +3753,7 @@ pub fn xa_air_ra_bs_rf64_ok_p(air_fn: Val, mir0: Val, rm: Val, target: Val) -> V
     let ra1 = nth(2, rm);
     if (!(al_eq(nth(0, rm), air_fn))) {
         if (xa_air_ra_res_total_frame_bytes(ra1) < xa_air_ra_res_total_frame_bytes(ra0)) {
-            if (!(head(xa_air_ra_check_result(mfn1, target, ra1))).is_none()) {
+            if (!((head(xa_air_ra_check_result(mfn1, target, ra1))).is_none())) {
                 xa_air_ra_bs_rf64_none_left_p(nth(0, rm), mfn1, ra1, target)
             } else {
                 None
@@ -3808,8 +3808,8 @@ pub fn xa_air_ra_bs_lc_same_p(rm: Val, a: Val, b: Val) -> Val {
 pub fn xa_air_ra_bs_lc_ok_p(rm: Val, target: Val, max_movs: Val, a: Val, b: Val) -> Val {
     let mfn = nth(0, nth(1, rm));
     let res = nth(2, rm);
-    if (!(head(xa_air_ra_check_result(mfn, target, res))).is_none()) {
-        if (!(xa_air_ra_loop_depths(xa_air_ra_res_order(res), mfn[3])).is_none()) {
+    if (!((head(xa_air_ra_check_result(mfn, target, res))).is_none())) {
+        if (!((xa_air_ra_loop_depths(xa_air_ra_res_order(res), mfn[3])).is_none())) {
             if (nth(1, xa_air_ra_loop_stats_res(mfn, res, xa_air_ra_ls_fw(rm, target))) <= max_movs) {
                 (if a.is_none() { true } else { xa_air_ra_bs_lc_same_p(rm, a, b) })
             } else {

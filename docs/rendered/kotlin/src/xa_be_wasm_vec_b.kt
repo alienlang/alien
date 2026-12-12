@@ -1184,16 +1184,16 @@ private fun xaBeWasmW256InstOkP(ins: Any?, valtbl: Any?, mc: Any?): Any? {
     val ds = xaAirInstDsts(ins)
     val d0 = if (pairp(ds)) ds.first else null
     val dty = if (d0 == null) null else xaAirVDstType(d0)
-    val hasW = (xaBeA64VWideTyP(dty) != null || xaBeA64VWideOpsP(xaAirInstArgs(ins), valtbl) != null)
+    val hasW = (xaBeA64VWideTyP(dty) != null || (xaBeA64VWideOpsP(xaAirInstArgs(ins), valtbl)) != null)
     when {
         !(hasW != null) -> {
             return true
         }
         (op == "v.div" || op == "v.sqrt") -> {
-            return (pairp(dty) && xaBeWasmVflP((nth(1L, dty)).toString()) != null)
+            return (pairp(dty) && (xaBeWasmVflP((nth(1L, dty)).toString())) != null)
         }
         op == "v.fma" -> {
-            if (pairp(dty) && xaBeWasmVflP((nth(1L, dty)).toString()) != null) {
+            if (pairp(dty) && (xaBeWasmVflP((nth(1L, dty)).toString())) != null) {
                 return (xaBeWasmFnInfo(xaBeWasmFmaHelper((nth(1L, dty)).toString() == "f32", null), mc)) != null
             } else {
                 return true
@@ -1211,7 +1211,7 @@ private fun xaBeWasmW256InstsOkP(insts: Any?, i: Any?, n: Any?, valtbl: Any?, mc
         i >= n -> {
             return true
         }
-        xaBeWasmW256InstOkP(xaAirVInstAt(insts, i), valtbl, mc) != null -> {
+        (xaBeWasmW256InstOkP(xaAirVInstAt(insts, i), valtbl, mc)) != null -> {
             return xaBeWasmW256InstsOkP(insts, i + 1L, n, valtbl, mc)
         }
         else -> {
@@ -1226,7 +1226,7 @@ private fun xaBeWasmW256BlksOkP(blks: Any?, b: Any?, nb: Any?, valtbl: Any?, mc:
         return true
     } else {
         val insts = xaAirBlkInsts(xaAirVBlkAt(blks, b))
-        if (xaBeWasmW256InstsOkP(insts, 0L, xaAirVNinsts(insts), valtbl, mc) != null) {
+        if ((xaBeWasmW256InstsOkP(insts, 0L, xaAirVNinsts(insts), valtbl, mc)) != null) {
             return xaBeWasmW256BlksOkP(blks, b + 1L, nb, valtbl, mc)
         } else {
             return null
@@ -1241,7 +1241,7 @@ fun xaBeWasmW256Fn(fn: Any?, mc: Any?): Any? {
         return fn
     } else {
         val blks = xaAirFnBlocks(fn)
-        if (xaBeWasmW256BlksOkP(blks, 0L, xaAirVNblks(blks), xaAirFnValtbl(fn), mc) != null) {
+        if ((xaBeWasmW256BlksOkP(blks, 0L, xaAirVNblks(blks), xaAirFnValtbl(fn), mc)) != null) {
             return xaBeA64NeonW256Fn(fn)
         } else {
             return xaAirOptLvAvx2StripFn(fn)
@@ -1280,10 +1280,14 @@ private fun xaBeWasmVpairBlkAdd16(insts: Any?, i: Any?, n: Any?, lvt: Any?, m: A
                 val a1 = nth(1L, args)
                 val dn = xaAirVDstName(ds.first)
                 when {
-                    (xaAirVOpTag(a1) == "imm-i" && xaAirVOpArg1(a1) == 16L && xaBeWasmVpairI64OpP(a0, lvt) != null) -> {
+                    (xaAirVOpTag(a1) == "imm-i" &&
+                        xaAirVOpArg1(a1) == 16L &&
+                        (xaBeWasmVpairI64OpP(a0, lvt)) != null) -> {
                         (m + (dn to a0))
                     }
-                    (xaAirVOpTag(a0) == "imm-i" && xaAirVOpArg1(a0) == 16L && xaBeWasmVpairI64OpP(a1, lvt) != null) -> {
+                    (xaAirVOpTag(a0) == "imm-i" &&
+                        xaAirVOpArg1(a0) == 16L &&
+                        (xaBeWasmVpairI64OpP(a1, lvt)) != null) -> {
                         (m + (dn to a1))
                     }
                     else -> {
@@ -1327,16 +1331,16 @@ private fun xaBeWasmVpairMatchP(ins0: Any?, ins1: Any?, add16: Any?, valtbl: Any
             val d0 = xaAirInstDsts(ins0).first
             val d1 = xaAirInstDsts(ins1).first
             return (nth(1L, a0) == nth(1L, a1) &&
-                xaBeWasmVpairOff16P(nth(2L, a0), nth(2L, a1), add16) != null &&
+                (xaBeWasmVpairOff16P(nth(2L, a0), nth(2L, a1), add16)) != null &&
                 xaBeWasmV128TyP(xaAirVDstType(d0)) != null &&
                 xaBeWasmV128TyP(xaAirVDstType(d1)) != null &&
                 !(xaAirVDstName(d0) == xaAirVDstName(d1)))
         }
         (op0 == "v.store" && op1 == "v.store") -> {
             return (nth(1L, a0) == nth(1L, a1) &&
-                xaBeWasmVpairOff16P(nth(2L, a0), nth(2L, a1), add16) != null &&
-                xaBeWasmV128TyP(xaAirVOpType(nth(3L, a0), valtbl)) != null &&
-                xaBeWasmV128TyP(xaAirVOpType(nth(3L, a1), valtbl)) != null)
+                (xaBeWasmVpairOff16P(nth(2L, a0), nth(2L, a1), add16)) != null &&
+                (xaBeWasmV128TyP(xaAirVOpType(nth(3L, a0), valtbl))) != null &&
+                (xaBeWasmV128TyP(xaAirVOpType(nth(3L, a1), valtbl))) != null)
         }
         else -> {
             return null
@@ -1351,7 +1355,7 @@ private fun xaBeWasmVpairScanInsts(insts: Any?, i: Any?, n: Any?, bi: Any?, add1
             return Pair(ppos, fused)
         }
         ((i + 1L) < n &&
-            xaBeWasmVpairMatchP(xaAirVInstAt(insts, i), xaAirVInstAt(insts, i + 1L), add16, valtbl) != null) -> {
+            (xaBeWasmVpairMatchP(xaAirVInstAt(insts, i), xaAirVInstAt(insts, i + 1L), add16, valtbl)) != null) -> {
             val off1 = nth(2L, xaAirInstArgs(xaAirVInstAt(insts, i + 1L)))
             val v1 = if (xaAirVOpTag(off1) == "var") xaAirVOpArg1(off1) else null
             val fused1 = run {
@@ -1461,7 +1465,7 @@ fun xaBeWasmEmitVpair(ins0: Any?, ins1: Any?, bi: Any?, ii: Any?, fx: Any?, mc: 
     val unck = (skip != null && skip[k0] != null && (skip[k0 + 1L]) != null)
     val r0 = run {
         when {
-            xaBeWasmVpairSkipP(k0, fx) != null -> {
+            (xaBeWasmVpairSkipP(k0, fx)) != null -> {
                 val rb = xaBeWasmOp(bop, 126L, null, fx, mc, acc)
                 val ro = xaBeWasmOp(oop, 126L, null, fx, rb.second, xaObjWasmOp(167L, rb.first))
                 listOf(xaObjWasmOp(106L, xaObjWasmOp(167L, ro.first)), ro.second, 0L)
@@ -1528,7 +1532,7 @@ private fun xaBeWasmNloopsScan(blks: Any?, bidx: Any?, preds: Any?, h: Any?, nb:
             xaAirTermOp(tb).toString() == "jump" &&
             bidx[xaAirVOpArg1(xaAirTermArgs(tb).first)] == h &&
             preds[b] == listOf(h) &&
-            xaBeWasmNloopPredsOkP(preds[h], h, b) != null)
+            (xaBeWasmNloopPredsOkP(preds[h], h, b)) != null)
         if (!(okT != null)) {
             return xaBeWasmNloopsScan(blks, bidx, preds, h + 1L, nb, hdrs, bodies)
         } else {
@@ -1804,7 +1808,7 @@ fun xaBeWasmGdTagTail(insts: Any?, ni: Any?): Any? {
 fun xaBeWasmGdErrStr(eb: Any?): Any? {
     if (eb == null ||
         pairp(xaAirBlkParams(eb)) ||
-        xaAirVHasAttrP(xaAirBlkAttrs(eb), "handler") != null) {
+        (xaAirVHasAttrP(xaAirBlkAttrs(eb), "handler")) != null) {
         return null
     } else {
         val `is` = xaAirBlkInsts(eb)
@@ -1836,7 +1840,7 @@ fun xaBeWasmGdErrStr(eb: Any?): Any? {
 private fun xaBeWasmGdJumpOnlyP(blk: Any?, tgt: Any?): Any? {
     return (blk != null &&
         xaAirBlkParams(blk) == null &&
-        !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) &&
+        !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) &&
         xaAirVNinsts(xaAirBlkInsts(blk)) == 0L &&
         run {
             val tm = xaAirBlkTerm(blk)
@@ -1853,7 +1857,7 @@ private fun xaBeWasmGdJumpOnlyP(blk: Any?, tgt: Any?): Any? {
 private fun xaBeWasmGdMatchSub104(b_sub: Any?, v: Any?, err: Any?, bmap: Any?, uc: Any?): Any? {
     if (b_sub == null ||
         pairp(xaAirBlkParams(b_sub)) ||
-        xaAirVHasAttrP(xaAirBlkAttrs(b_sub), "handler") != null ||
+        (xaAirVHasAttrP(xaAirBlkAttrs(b_sub), "handler")) != null ||
         !(xaAirVNinsts(xaAirBlkInsts(b_sub)) == 3L)) {
         return null
     } else {
@@ -1902,14 +1906,14 @@ private fun xaBeWasmGdMatchSub104(b_sub: Any?, v: Any?, err: Any?, bmap: Any?, u
             val okNm = nth(1L, nth(1L, ta))
             val f1 = nth(1L, nth(2L, ta))
             when {
-                (svu == 1L && (f1 == err || xaBeWasmGdJumpOnlyP(bmap[f1], err) != null)) -> {
+                (svu == 1L && (f1 == err || (xaBeWasmGdJumpOnlyP(bmap[f1], err)) != null)) -> {
                     return okNm
                 }
                 (svu == 2L || svu == 3L) -> {
                     val b120 = bmap[f1]
                     if (b120 != null &&
                         xaAirBlkParams(b120) == null &&
-                        !(xaAirVHasAttrP(xaAirBlkAttrs(b120), "handler") != null) &&
+                        !((xaAirVHasAttrP(xaAirBlkAttrs(b120), "handler")) != null) &&
                         xaAirVNinsts(xaAirBlkInsts(b120)) == 1L &&
                         xaAirBlkTerm(b120) != null) {
                         val j0 = xaAirVInstAt(xaAirBlkInsts(b120), 0L)
@@ -1956,7 +1960,7 @@ private fun xaBeWasmGdMatchSub104(b_sub: Any?, v: Any?, err: Any?, bmap: Any?, u
                                 return null
                             }
                             svu == 2L -> {
-                                if (f2 == err || xaBeWasmGdJumpOnlyP(bmap[f2], err) != null) {
+                                if (f2 == err || (xaBeWasmGdJumpOnlyP(bmap[f2], err)) != null) {
                                     return okNm
                                 } else {
                                     return null
@@ -1966,7 +1970,7 @@ private fun xaBeWasmGdMatchSub104(b_sub: Any?, v: Any?, err: Any?, bmap: Any?, u
                                 val b152 = bmap[f2]
                                 if (b152 != null &&
                                     xaAirBlkParams(b152) == null &&
-                                    !(xaAirVHasAttrP(xaAirBlkAttrs(b152), "handler") != null) &&
+                                    !((xaAirVHasAttrP(xaAirBlkAttrs(b152), "handler")) != null) &&
                                     xaAirVNinsts(xaAirBlkInsts(b152)) == 1L &&
                                     xaAirTermOp(xaAirBlkTerm(b152)).toString() == "br") {
                                     val k0 = xaAirVInstAt(xaAirBlkInsts(b152), 0L)
@@ -2017,7 +2021,7 @@ private fun xaBeWasmGdMatchStruct(b_len: Any?, v: Any?, err: Any?, bmap: Any?, u
     val ni = run {
         if (b_len == null ||
             pairp(xaAirBlkParams(b_len)) ||
-            xaAirVHasAttrP(xaAirBlkAttrs(b_len), "handler") != null) {
+            (xaAirVHasAttrP(xaAirBlkAttrs(b_len), "handler")) != null) {
             -1L
         } else {
             xaAirVNinsts(xaAirBlkInsts(b_len))
@@ -2109,7 +2113,7 @@ private fun xaBeWasmGdMatchStruct(b_len: Any?, v: Any?, err: Any?, bmap: Any?, u
             val bt = bmap[nth(1L, nth(1L, ta))]
             if (bt != null &&
                 xaAirBlkParams(bt) == null &&
-                !(xaAirVHasAttrP(xaAirBlkAttrs(bt), "handler") != null) &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(bt), "handler")) != null) &&
                 xaAirVNinsts(xaAirBlkInsts(bt)) == 5L &&
                 xaAirTermOp(xaAirBlkTerm(bt)).toString() == "br") {
                 val tis = xaAirBlkInsts(bt)
@@ -2174,7 +2178,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
     val ni = run {
         if (b_len == null ||
             pairp(xaAirBlkParams(b_len)) ||
-            xaAirVHasAttrP(xaAirBlkAttrs(b_len), "handler") != null) {
+            (xaAirVHasAttrP(xaAirBlkAttrs(b_len), "handler")) != null) {
             -1L
         } else {
             xaAirVNinsts(xaAirBlkInsts(b_len))
@@ -2271,7 +2275,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
             val bt0 = bmap[nth(1L, nth(1L, ta))]
             if (bt0 != null &&
                 xaAirBlkParams(bt0) == null &&
-                !(xaAirVHasAttrP(xaAirBlkAttrs(bt0), "handler") != null) &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(bt0), "handler")) != null) &&
                 xaAirVNinsts(xaAirBlkInsts(bt0)) == 4L &&
                 xaAirTermOp(xaAirBlkTerm(bt0)).toString() == "br") {
                 val tis = xaAirBlkInsts(bt0)
@@ -2320,7 +2324,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                 }
                 if (blo != null &&
                     xaAirBlkParams(blo) == null &&
-                    !(xaAirVHasAttrP(xaAirBlkAttrs(blo), "handler") != null) &&
+                    !((xaAirVHasAttrP(xaAirBlkAttrs(blo), "handler")) != null) &&
                     xaAirVNinsts(xaAirBlkInsts(blo)) == 1L &&
                     xaAirTermOp(xaAirBlkTerm(blo)).toString() == "br") {
                     val lo0 = xaAirVInstAt(xaAirBlkInsts(blo), 0L)
@@ -2350,7 +2354,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                     }
                     if (bhi != null &&
                         xaAirBlkParams(bhi) == null &&
-                        !(xaAirVHasAttrP(xaAirBlkAttrs(bhi), "handler") != null) &&
+                        !((xaAirVHasAttrP(xaAirBlkAttrs(bhi), "handler")) != null) &&
                         xaAirVNinsts(xaAirBlkInsts(bhi)) == 1L &&
                         xaAirTermOp(xaAirBlkTerm(bhi)).toString() == "br") {
                         val hi0 = xaAirVInstAt(xaAirBlkInsts(bhi), 0L)
@@ -2375,7 +2379,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                             (nth(2L, nth(1L, hita))) == null &&
                             bj_nm == nth(1L, nth(2L, lota)) &&
                             if (cseCt != null) (xaListLen(hiFa) == 1L && xaAirVOpTag(hiFa.first) == "var" && xaAirVOpArg1(hiFa.first) == ct0) else hiFa == null &&
-                            xaBeWasmGdAdtSlowOkP(
+                            (xaBeWasmGdAdtSlowOkP(
                                 bmap[nth(1L, nth(2L, tta))],
                                 bmap[bj_nm],
                                 bj_nm,
@@ -2389,7 +2393,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                                 err,
                                 bmap,
                                 uc
-                            ) != null) {
+                            )) != null) {
                             return listOf(lfx, lo_w, hi_w, ok, liveLv)
                         } else {
                             return null
@@ -2674,14 +2678,14 @@ private fun xaBeWasmGdOutlineBlks(blks: Any?, bi: Any?, nb: Any?, bmap: Any?, uc
                 val err = nth(1L, nth(2L, ta))
                 val eb = bmap[err]
                 val estr = xaBeWasmGdErrStr(eb)
-                val rtypeP = (estr != null && xaBeWasmGdIsRtypeErrP(estr, dm) != null)
+                val rtypeP = (estr != null && (xaBeWasmGdIsRtypeErrP(estr, dm)) != null)
                 val subLen = if (k == 5L && rtypeP != null) xaBeWasmGdMatchSub104(bmap[ok], v, err, bmap, uc) else null
                 val stM = if (subLen == null) null else xaBeWasmGdMatchStruct(bmap[subLen], v, err, bmap, uc)
                 val adtM = if (subLen == null || stM != null) null else xaBeWasmGdMatchAdt(bmap[subLen], v, err, bmap, uc)
                 val etrap = run {
                     if (eb != null &&
                         xaAirBlkParams(eb) == null &&
-                        !(xaAirVHasAttrP(xaAirBlkAttrs(eb), "handler") != null) &&
+                        !((xaAirVHasAttrP(xaAirBlkAttrs(eb), "handler")) != null) &&
                         xaAirVNinsts(xaAirBlkInsts(eb)) == 0L &&
                         xaAirBlkTerm(eb) != null &&
                         xaAirTermOp(xaAirBlkTerm(eb)).toString() == "trap") {
@@ -2976,7 +2980,7 @@ private fun xaBeWasmGdMatchChkSub(b_sub: Any?, v: Any?, err: Any?, uc: Any?): An
     val ni = run {
         if (b_sub == null ||
             pairp(xaAirBlkParams(b_sub)) ||
-            xaAirVHasAttrP(xaAirBlkAttrs(b_sub), "handler") != null) {
+            (xaAirVHasAttrP(xaAirBlkAttrs(b_sub), "handler")) != null) {
             -1L
         } else {
             xaAirVNinsts(xaAirBlkInsts(b_sub))
@@ -3142,7 +3146,7 @@ private fun xaBeWasmGdConstRetKey(b: Any?): Any? {
                     null
                 }
             }
-            if (rnm == null || (!(rnm == "rt_b_cons") && !(stringEqAt(rnm, 0L, "rt_alloc_vec") != null))) {
+            if (rnm == null || (!(rnm == "rt_b_cons") && !((stringEqAt(rnm, 0L, "rt_alloc_vec")) != null))) {
                 return null
             } else {
                 val ak = xaBeWasmGdJoinConstArgs(la.second, cm, "")
@@ -3159,7 +3163,7 @@ private fun xaBeWasmGdConstRetKey(b: Any?): Any? {
 // Return canonical signature key for a 0-param cold trap or pure-constant return block `b`, or nil if not deduplicable.
 // Skips constant-return merging when `dbg-p` (`-g`) is enabled so DWARF line attribution is never shifted.
 private fun xaBeWasmGdTrapKey(b: Any?, dbgP: Any?): Any? {
-    if (pairp(xaAirBlkParams(b)) || xaAirVHasAttrP(xaAirBlkAttrs(b), "handler") != null) {
+    if (pairp(xaAirBlkParams(b)) || (xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")) != null) {
         return null
     } else {
         val es = xaBeWasmGdErrStr(b)
@@ -3351,8 +3355,8 @@ private fun xaBeWasmGdMatchMapRaw(insts: Any?, ni: Any?, tm: Any?, bmap: Any?, u
                 xaBeWasmGdPredOf(blks, 0L, nb, sbNm, 0L) == 1L &&
                 xaAirBlkParams(eb) == null &&
                 xaAirBlkParams(sb) == null &&
-                !(xaAirVHasAttrP(xaAirBlkAttrs(eb), "handler") != null) &&
-                !(xaAirVHasAttrP(xaAirBlkAttrs(sb), "handler") != null) &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(eb), "handler")) != null) &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(sb), "handler")) != null) &&
                 xaAirVNinsts(xaAirBlkInsts(sb)) == 1L &&
                 xaAirBlkTerm(eb) != null &&
                 xaAirTermOp(xaAirBlkTerm(eb)).toString() == "jump" &&
@@ -3774,7 +3778,7 @@ private fun xaBeWasmVValtypeP(vt: Any?): Any? {
 
 // True when `vt` is a valid Wasm value type allowed under options `wo` (rejecting `v128` under `--wasm-no-simd`).
 private fun xaBeWasmVValtypeOkP(vt: Any?, wo: Any?): Any? {
-    return (xaBeWasmVValtypeP(vt) != null && (!(vt == 123L) || !(xaBeWasmVWo(wo, "no-simd") != null)))
+    return (xaBeWasmVValtypeP(vt) != null && (!(vt == 123L) || !((xaBeWasmVWo(wo, "no-simd")) != null)))
 }
 
 // True when `rt` is a valid Wasm reference type byte (`funcref` 0x70 or `externref` 0x6F).
@@ -3791,7 +3795,7 @@ private fun xaBeWasmVValtypes(bv: Any?, pos: Any?, end: Any?, rem: Any?, wo: Any
         pos >= end -> {
             return "truncated valtype vector"
         }
-        !(xaBeWasmVValtypeOkP(bv[pos.toInt()], wo) != null) -> {
+        !((xaBeWasmVValtypeOkP(bv[pos.toInt()], wo)) != null) -> {
             return "invalid or forbidden valtype byte " + bv[pos.toInt()].toString()
         }
         else -> {
@@ -3860,7 +3864,7 @@ private fun xaBeWasmVSkipLocals(bv: Any?, pos: Any?, end: Any?, rem: Any?, tot: 
                 p1 >= end -> {
                     return "truncated local valtype in Code body"
                 }
-                !(xaBeWasmVValtypeOkP(bv[p1.toInt()], wo) != null) -> {
+                !((xaBeWasmVValtypeOkP(bv[p1.toInt()], wo)) != null) -> {
                     return "invalid or forbidden local valtype byte " + bv[p1.toInt()].toString()
                 }
                 else -> {
@@ -3976,7 +3980,7 @@ private fun xaBeWasmVCustom(bv: Any?, p0: Any?, p1: Any?, wo: Any?): Any? {
             ne > p1 -> {
                 return "Custom section name overruns section"
             }
-            (xaBeWasmVWo(wo, "strip") != null &&
+            ((xaBeWasmVWo(wo, "strip")) != null &&
                 nlen == 4L &&
                 bv[ns.toInt()] == 110L &&
                 bv[(ns + 1L).toInt()] == 97L &&
@@ -4087,7 +4091,7 @@ private fun xaBeWasmVImports(bv: Any?, pos: Any?, end: Any?, rem: Any?, st: Any?
                                 (p3 + 2L) > end -> {
                                     return "truncated global import"
                                 }
-                                !(xaBeWasmVValtypeOkP(bv[p3.toInt()], wo) != null) -> {
+                                !((xaBeWasmVValtypeOkP(bv[p3.toInt()], wo)) != null) -> {
                                     return "invalid or forbidden global import valtype"
                                 }
                                 (!(bv[(p3 + 1L).toInt()] == 0L) && !(bv[(p3 + 1L).toInt()] == 1L)) -> {
@@ -4107,7 +4111,7 @@ private fun xaBeWasmVImports(bv: Any?, pos: Any?, end: Any?, rem: Any?, st: Any?
                         }
                         kind == 4L -> {
                             when {
-                                xaBeWasmVWo(wo, "no-eh") != null -> {
+                                (xaBeWasmVWo(wo, "no-eh")) != null -> {
                                     return "tag import emitted under --wasm-no-eh"
                                 }
                                 p3 >= end -> {
@@ -4179,7 +4183,7 @@ private fun xaBeWasmVTables(bv: Any?, pos: Any?, end: Any?, rem: Any?): Any? {
 // Verify `rem` Tag section (`id == 13`) entries against `ntypes` and `--wasm-no-eh`; returns nil or error string.
 private fun xaBeWasmVTags(bv: Any?, pos: Any?, end: Any?, rem: Any?, ntypes: Any?, wo: Any?): Any? {
     when {
-        xaBeWasmVWo(wo, "no-eh") != null -> {
+        (xaBeWasmVWo(wo, "no-eh")) != null -> {
             return "Tag section emitted under --wasm-no-eh"
         }
         rem <= 0L -> {
@@ -4291,7 +4295,7 @@ private fun xaBeWasmVConstExpr(bv: Any?, pos: Any?, end: Any?, st: Any?, wo: Any
             }
             op == 253L -> {
                 when {
-                    xaBeWasmVWo(wo, "no-simd") != null -> {
+                    (xaBeWasmVWo(wo, "no-simd")) != null -> {
                         return "SIMD v128.const emitted under --wasm-no-simd"
                     }
                     (p1 >= end || !(bv[p1.toInt()] == 12L) || (p1 + 17L) > end) -> {
@@ -4322,7 +4326,7 @@ private fun xaBeWasmVGlobals(bv: Any?, pos: Any?, end: Any?, rem: Any?, st: Any?
         (pos + 2L) > end -> {
             return "truncated Global entry"
         }
-        !(xaBeWasmVValtypeOkP(bv[pos.toInt()], wo) != null) -> {
+        !((xaBeWasmVValtypeOkP(bv[pos.toInt()], wo)) != null) -> {
             return "invalid or forbidden Global valtype"
         }
         (!(bv[(pos + 1L).toInt()] == 0L) && !(bv[(pos + 1L).toInt()] == 1L)) -> {
@@ -4556,7 +4560,7 @@ private fun xaBeWasmVSimdLaneMax(sub: Any?): Any? {
 
 // Verify immediates of a `0xFD` SIMD128 instruction starting after `0xFD`; returns next offset or error string.
 private fun xaBeWasmVInstSimd(bv: Any?, pos: Any?, end: Any?, st: Any?, wo: Any?): Any? {
-    if (xaBeWasmVWo(wo, "no-simd") != null) {
+    if ((xaBeWasmVWo(wo, "no-simd")) != null) {
         return "SIMD128 opcode emitted under --wasm-no-simd"
     } else {
         val sr = xaBeWasmVUleb(bv, pos, end, 0L, 0L)
@@ -4723,7 +4727,7 @@ private fun xaBeWasmVBlocktype(bv: Any?, pos: Any?, end: Any?, st: Any?, wo: Any
     } else {
         val b = bv[pos.toInt()]
         when {
-            (b == 64L || xaBeWasmVValtypeOkP(b, wo) != null) -> {
+            (b == 64L || (xaBeWasmVValtypeOkP(b, wo)) != null) -> {
                 return pos + 1L
             }
             b == 123L -> {
@@ -4767,7 +4771,7 @@ private fun xaBeWasmVInstStep(op: Any?, bv: Any?, p1: Any?, end: Any?, depth: An
             }
         }
         (op == 12L || op == 13L || op == 9L) -> {
-            if (op == 9L && xaBeWasmVWo(wo, "no-eh") != null) {
+            if (op == 9L && (xaBeWasmVWo(wo, "no-eh")) != null) {
                 return "rethrow emitted under --wasm-no-eh"
             } else {
                 val r = xaBeWasmVUleb(bv, p1, end, 0L, 0L)
@@ -4793,7 +4797,7 @@ private fun xaBeWasmVInstStep(op: Any?, bv: Any?, p1: Any?, end: Any?, depth: An
             }
         }
         op == 8L -> {
-            if (xaBeWasmVWo(wo, "no-eh") != null) {
+            if ((xaBeWasmVWo(wo, "no-eh")) != null) {
                 return "throw emitted under --wasm-no-eh"
             } else {
                 val r = xaBeWasmVUleb(bv, p1, end, 0L, 0L)
@@ -4811,7 +4815,7 @@ private fun xaBeWasmVInstStep(op: Any?, bv: Any?, p1: Any?, end: Any?, depth: An
             }
         }
         (op == 16L || op == 18L || op == 210L) -> {
-            if (op == 18L && xaBeWasmVWo(wo, "no-tail-call") != null) {
+            if (op == 18L && (xaBeWasmVWo(wo, "no-tail-call")) != null) {
                 return "return_call emitted under --wasm-no-tail-call"
             } else {
                 val r = xaBeWasmVUleb(bv, p1, end, 0L, 0L)
@@ -4829,7 +4833,7 @@ private fun xaBeWasmVInstStep(op: Any?, bv: Any?, p1: Any?, end: Any?, depth: An
             }
         }
         (op == 17L || op == 19L) -> {
-            if (op == 19L && xaBeWasmVWo(wo, "no-tail-call") != null) {
+            if (op == 19L && (xaBeWasmVWo(wo, "no-tail-call")) != null) {
                 return "return_call_indirect emitted under --wasm-no-tail-call"
             } else {
                 val r1 = xaBeWasmVUleb(bv, p1, end, 0L, 0L)
@@ -4977,7 +4981,7 @@ private fun xaBeWasmVCodeInsts(bv: Any?, pos: Any?, end: Any?, depth: Any?, st: 
         val p1 = pos + 1L
         when {
             (op == 2L || op == 3L || op == 4L || op == 6L) -> {
-                if (op == 6L && xaBeWasmVWo(wo, "no-eh") != null) {
+                if (op == 6L && (xaBeWasmVWo(wo, "no-eh")) != null) {
                     return "try opcode emitted under --wasm-no-eh"
                 } else {
                     val p2 = xaBeWasmVBlocktype(bv, p1, end, st, wo)
@@ -4990,7 +4994,7 @@ private fun xaBeWasmVCodeInsts(bv: Any?, pos: Any?, end: Any?, depth: Any?, st: 
             }
             (op == 5L || op == 25L) -> {
                 when {
-                    (op == 25L && xaBeWasmVWo(wo, "no-eh") != null) -> {
+                    (op == 25L && (xaBeWasmVWo(wo, "no-eh")) != null) -> {
                         return "catch_all emitted under --wasm-no-eh"
                     }
                     depth < 2L -> {
@@ -5003,7 +5007,7 @@ private fun xaBeWasmVCodeInsts(bv: Any?, pos: Any?, end: Any?, depth: Any?, st: 
             }
             op == 7L -> {
                 when {
-                    xaBeWasmVWo(wo, "no-eh") != null -> {
+                    (xaBeWasmVWo(wo, "no-eh")) != null -> {
                         return "catch emitted under --wasm-no-eh"
                     }
                     depth < 2L -> {
@@ -5027,7 +5031,7 @@ private fun xaBeWasmVCodeInsts(bv: Any?, pos: Any?, end: Any?, depth: Any?, st: 
             }
             op == 24L -> {
                 when {
-                    xaBeWasmVWo(wo, "no-eh") != null -> {
+                    (xaBeWasmVWo(wo, "no-eh")) != null -> {
                         return "delegate emitted under --wasm-no-eh"
                     }
                     depth < 2L -> {
@@ -5128,7 +5132,7 @@ private fun xaBeWasmVCodeBodies(bv: Any?, pos: Any?, end: Any?, rem: Any?, idx: 
 // Verify Wasm Memory section (`id == 5`) limits and single-memory / `--wasm-import-memory` invariants.
 private fun xaBeWasmVMemory(bv: Any?, pos: Any?, end: Any?, st: Any?, wo: Any?): Any? {
     when {
-        xaBeWasmVWo(wo, "import-memory") != null -> {
+        (xaBeWasmVWo(wo, "import-memory")) != null -> {
             return "Memory section emitted under --wasm-import-memory"
         }
         xaBeWasmVSget(st, "nmem") > 0L -> {
@@ -5424,7 +5428,7 @@ private fun xaBeWasmVSecs(bv: Any?, pos: Any?, n: Any?, prevRk: Any?, st: Any?, 
             (ndcnt != null && !(ndcnt == ndata)) -> {
                 return "DataCount section count != Data section count"
             }
-            (xaBeWasmVWo(wo, "import-memory") != null && xaBeWasmVSget(st, "nmem") <= 0L) -> {
+            ((xaBeWasmVWo(wo, "import-memory")) != null && xaBeWasmVSget(st, "nmem") <= 0L) -> {
                 return "--wasm-import-memory enabled but no imported linear memory found"
             }
             else -> {
@@ -5515,7 +5519,7 @@ private fun xaBeWasmVCountVals(ks: Any?, vt: Any?, n: Any?): Any? {
         ks == null -> {
             return n
         }
-        xaBeWasmValP(ks.first, vt) != null -> {
+        (xaBeWasmValP(ks.first, vt)) != null -> {
             return xaBeWasmVCountVals(ks.second, vt, n + 1L)
         }
         else -> {
@@ -5564,9 +5568,9 @@ private fun xaBeWasmVShadowOne(f: Any?, maxSlots: Any?, availBytes: Any?, mc: An
             val sp = xaBeWasmSeedParams(fps, eps, 0L, emptyMap(), emptyMap())
             val al = xaBeWasmAssignLocals(blks, 0L, nb, sp.first, sp.second, np, null)
             val ntemp = run {
-                if (xaBeWasmHasV128LocalP(nth(3L, al)) != null ||
-                    xaBeWasmFnHasSdotP(blks, 0L, nb) != null ||
-                    xaBeWasmFnHasF64LoadxP(blks, 0L, nb) != null) {
+                if ((xaBeWasmHasV128LocalP(nth(3L, al))) != null ||
+                    (xaBeWasmFnHasSdotP(blks, 0L, nb)) != null ||
+                    (xaBeWasmFnHasF64LoadxP(blks, 0L, nb)) != null) {
                     21L
                 } else {
                     17L

@@ -202,7 +202,7 @@ fun xanLinDivCoeffs(cs: Any?, d: Any?, acc: Any?): Any? {
 
 // Exact CG integer division cut: requires d > 0 and d | c_i for all i
 fun xanLinCgDiv(l: Any?, d: Any?): Any? {
-    if (d <= 0L || !(xanLinAllDivP(l.second, d) != null)) {
+    if (d <= 0L || !((xanLinAllDivP(l.second, d)) != null)) {
         return null
     } else {
         return Pair(xanCeilDiv(l.first, d), xanLinDivCoeffs(l.second, d, null))
@@ -255,7 +255,7 @@ fun xanLinValidCoeffsP(cs: Any?, prev: Any?, terms: Any?): Any? {
                 numberp(p.second) &&
                 !(p.second == 0L) &&
                 (prev == null || prev < p.first) &&
-                xanTermIsIntP(p.first, terms) != null)) {
+                (xanTermIsIntP(p.first, terms)) != null)) {
                 return null
             } else {
                 return xanLinValidCoeffsP(cs.second, p.first, terms)
@@ -266,7 +266,7 @@ fun xanLinValidCoeffsP(cs: Any?, prev: Any?, terms: Any?): Any? {
 
 // Kernel check verifying a linear inequality is canonically well-formed over integer terms.
 fun xanLinValidP(l: Any?, terms: Any?): Any? {
-    return (pairp(l) && numberp(l.first) && xanLinValidCoeffsP(l.second, null, terms) != null)
+    return (pairp(l) && numberp(l.first) && (xanLinValidCoeffsP(l.second, null, terms)) != null)
 }
 
 // Pure lexicographic order on sparse monomials (guarantees multiplicative monotonicity over Z[x]).
@@ -679,7 +679,7 @@ fun xanKPolyReplayDefs(steps: Any?, bank: Any?, bankN: Any?, terms: Any?, pmap: 
                 val i2 = nth(3L, st)
                 if (!numberp(v) ||
                     pmap.containsKey(v) ||
-                    !(xanTermIsIntP(v, terms) != null) ||
+                    !((xanTermIsIntP(v, terms)) != null) ||
                     !numberp(i1) ||
                     !numberp(i2) ||
                     i1 < 0L ||
@@ -712,8 +712,8 @@ fun xanKPolyReplayDefs(steps: Any?, bank: Any?, bankN: Any?, terms: Any?, pmap: 
                         val vb = td[2]
                         if (va == v ||
                             vb == v ||
-                            !(xanTermIsIntP(va, terms) != null) ||
-                            !(xanTermIsIntP(vb, terms) != null)) {
+                            !((xanTermIsIntP(va, terms)) != null) ||
+                            !((xanTermIsIntP(vb, terms)) != null)) {
                             return Pair(null, null)
                         } else {
                             val pa = pmap.getOrDefault(va, xanPolyVar(va))
@@ -733,8 +733,8 @@ fun xanKPolyReplayDefs(steps: Any?, bank: Any?, bankN: Any?, terms: Any?, pmap: 
 
 // Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
 fun xanKCheckPolyDefEq(bank: Any?, bankN: Any?, terms: Any?, v1: Any?, v2: Any?, defSteps: Any?): Any? {
-    if (!(xanTermIsIntP(v1, terms) != null) ||
-        !(xanTermIsIntP(v2, terms) != null) ||
+    if (!((xanTermIsIntP(v1, terms)) != null) ||
+        !((xanTermIsIntP(v2, terms)) != null) ||
         !(xanProperListP(defSteps) != null)) {
         return null
     } else {
@@ -812,8 +812,8 @@ fun xanKCheckTeqList(hypsLe: Any?, hypsTeq: Any?, terms: Any?, pfs: Any?, a1: An
             return null
         }
         else -> {
-            return (xanKCheckTeq(hypsLe, hypsTeq, terms, pfs.first, a1.first, a2.first, depth + 1L) != null &&
-                xanKCheckTeqList(hypsLe, hypsTeq, terms, pfs.second, a1.second, a2.second, depth) != null)
+            return ((xanKCheckTeq(hypsLe, hypsTeq, terms, pfs.first, a1.first, a2.first, depth + 1L)) != null &&
+                (xanKCheckTeqList(hypsLe, hypsTeq, terms, pfs.second, a1.second, a2.second, depth)) != null)
         }
     }
 }
@@ -845,8 +845,8 @@ fun xanKCheckTeq(hypsLe: Any?, hypsTeq: Any?, terms: Any?, pf: Any?, t1: Any?, t
                 val mid = nth(1L, pf)
                 return (numberp(mid) &&
                     terms.containsKey(mid) &&
-                    xanKCheckTeq(hypsLe, hypsTeq, terms, nth(2L, pf), t1, mid, depth + 1L) != null &&
-                    xanKCheckTeq(hypsLe, hypsTeq, terms, nth(3L, pf), mid, t2, depth + 1L) != null)
+                    (xanKCheckTeq(hypsLe, hypsTeq, terms, nth(2L, pf), t1, mid, depth + 1L)) != null &&
+                    (xanKCheckTeq(hypsLe, hypsTeq, terms, nth(3L, pf), mid, t2, depth + 1L)) != null)
             }
             (tag == "congr" && xanProperListLen(pf) == 2L) -> {
                 val d1 = terms[t1]
@@ -855,16 +855,16 @@ fun xanKCheckTeq(hypsLe: Any?, hypsTeq: Any?, terms: Any?, pf: Any?, t1: Any?, t
                     d2[0] == "app" &&
                     d1[1] == d2[1] &&
                     xanProperListP(cadr(pf)) != null &&
-                    xanKCheckTeqList(hypsLe, hypsTeq, terms, cadr(pf), d1[2], d2[2], depth) != null)
+                    (xanKCheckTeqList(hypsLe, hypsTeq, terms, cadr(pf), d1[2], d2[2], depth)) != null)
             }
             (tag == "lia-eq" && xanProperListLen(pf) == 3L) -> {
-                if (!(xanTermIsIntP(t1, terms) != null && xanTermIsIntP(t2, terms) != null)) {
+                if (!((xanTermIsIntP(t1, terms)) != null && (xanTermIsIntP(t2, terms)) != null)) {
                     return null
                 } else {
                     val ltIneq = xanLinLt(t1, t2)
                     val gtIneq = xanLinLt(t2, t1)
-                    return (xanKCheckRefutation(Pair(ltIneq, hypsLe), hypsTeq, null, terms, nth(1L, pf), depth + 1L) != null &&
-                        xanKCheckRefutation(Pair(gtIneq, hypsLe), hypsTeq, null, terms, nth(2L, pf), depth + 1L) != null)
+                    return ((xanKCheckRefutation(Pair(ltIneq, hypsLe), hypsTeq, null, terms, nth(1L, pf), depth + 1L)) != null &&
+                        (xanKCheckRefutation(Pair(gtIneq, hypsLe), hypsTeq, null, terms, nth(2L, pf), depth + 1L)) != null)
                 }
             }
             (tag == "struct-proj" && xanProperListLen(pf) == 2L) -> {
@@ -913,8 +913,8 @@ fun xanKCheckTeq(hypsLe: Any?, hypsTeq: Any?, terms: Any?, pf: Any?, t1: Any?, t
                     val j = nth(1L, d1[2])
                     if (!(terms.containsKey(vs) &&
                         terms.containsKey(vlenId) &&
-                        xanTermIsIntP(j, terms) != null &&
-                        xanTermIsIntP(vlenId, terms) != null)) {
+                        (xanTermIsIntP(j, terms)) != null &&
+                        (xanTermIsIntP(vlenId, terms)) != null)) {
                         return null
                     } else {
                         val ds = terms[vs]
@@ -933,25 +933,25 @@ fun xanKCheckTeq(hypsLe: Any?, hypsTeq: Any?, terms: Any?, pf: Any?, t1: Any?, t
                             val i = nth(1L, ds[2])
                             val x = nth(2L, ds[2])
                             return (x == t2 &&
-                                xanTermIsIntP(i, terms) != null &&
-                                xanTermIsIntP(x, terms) != null &&
-                                xanKCheckTeq(hypsLe, hypsTeq, terms, eqIj, i, j, depth + 1L) != null &&
-                                xanKCheckRefutation(
+                                (xanTermIsIntP(i, terms)) != null &&
+                                (xanTermIsIntP(x, terms)) != null &&
+                                (xanKCheckTeq(hypsLe, hypsTeq, terms, eqIj, i, j, depth + 1L)) != null &&
+                                (xanKCheckRefutation(
                                     Pair(xanLinAdd(xanLinVar(i), xanLinConst(1L)), hypsLe),
                                     hypsTeq,
                                     null,
                                     terms,
                                     certGe0,
                                     depth + 1L
-                                ) != null &&
-                                xanKCheckRefutation(
+                                )) != null &&
+                                (xanKCheckRefutation(
                                     Pair(xanLinDiff(vlenId, i), hypsLe),
                                     hypsTeq,
                                     null,
                                     terms,
                                     certLt,
                                     depth + 1L
-                                ) != null)
+                                )) != null)
                         }
                     }
                 }
@@ -970,7 +970,7 @@ fun xanKCheckTeq(hypsLe: Any?, hypsTeq: Any?, terms: Any?, pf: Any?, t1: Any?, t
                     val vt = d1[1].second
                     val vm = nth(0L, d1[2])
                     val j = nth(1L, d1[2])
-                    if (!(terms.containsKey(vm) && xanTermIsIntP(j, terms) != null)) {
+                    if (!(terms.containsKey(vm) && (xanTermIsIntP(j, terms)) != null)) {
                         return null
                     } else {
                         val dm = terms[vm]
@@ -984,17 +984,17 @@ fun xanKCheckTeq(hypsLe: Any?, hypsTeq: Any?, terms: Any?, pf: Any?, t1: Any?, t
                             val n = nth(0L, dm[2])
                             val x = nth(1L, dm[2])
                             return (x == t2 &&
-                                xanTermIsIntP(n, terms) != null &&
-                                xanTermIsIntP(x, terms) != null &&
-                                xanKCheckRefutation(
+                                (xanTermIsIntP(n, terms)) != null &&
+                                (xanTermIsIntP(x, terms)) != null &&
+                                (xanKCheckRefutation(
                                     Pair(xanLinAdd(xanLinVar(j), xanLinConst(1L)), hypsLe),
                                     hypsTeq,
                                     null,
                                     terms,
                                     certGe0,
                                     depth + 1L
-                                ) != null &&
-                                xanKCheckRefutation(Pair(xanLinDiff(n, j), hypsLe), hypsTeq, null, terms, certLt, depth + 1L) != null)
+                                )) != null &&
+                                (xanKCheckRefutation(Pair(xanLinDiff(n, j), hypsLe), hypsTeq, null, terms, certLt, depth + 1L)) != null)
                         }
                     }
                 }
@@ -1023,7 +1023,7 @@ fun xanKCheckTeq(hypsLe: Any?, hypsTeq: Any?, terms: Any?, pf: Any?, t1: Any?, t
                         idx < xanProperListLen(d2[2]) &&
                         nth(idx, d1[2]) == t1 &&
                         nth(idx, d2[2]) == t2 &&
-                        xanKCheckTeq(hypsLe, hypsTeq, terms, eqC, c1, c2, depth + 1L) != null)
+                        (xanKCheckTeq(hypsLe, hypsTeq, terms, eqC, c1, c2, depth + 1L)) != null)
                 }
             }
             else -> {
@@ -1105,7 +1105,7 @@ fun xanKCgMccormick(st: Any?, bank: Any?, bankN: Any?, terms: Any?): Any? {
         } else {
             val va = td[1]
             val vb = td[2]
-            if (!(xanTermIsIntP(va, terms) != null && xanTermIsIntP(vb, terms) != null)) {
+            if (!((xanTermIsIntP(va, terms)) != null && (xanTermIsIntP(vb, terms)) != null)) {
                 return null
             } else {
                 val b1 = xanKExtractUnitBound(bank[i1], va)
@@ -1154,7 +1154,7 @@ fun xanKCgMulConst(st: Any?, bank: Any?, bankN: Any?, terms: Any?): Any? {
         } else {
             val va = td[1]
             val vb = td[2]
-            if (!(xanTermIsIntP(va, terms) != null && xanTermIsIntP(vb, terms) != null)) {
+            if (!((xanTermIsIntP(va, terms)) != null && (xanTermIsIntP(vb, terms)) != null)) {
                 return null
             } else {
                 val vc = if (wa == 0L) va else vb
@@ -1184,7 +1184,7 @@ fun xanKCgMulSq(st: Any?, terms: Any?): Any? {
         return null
     } else {
         val td = terms[mv]
-        if (td[0] == "mul" && td[1] == td[2] && xanTermIsIntP(td[1], terms) != null) {
+        if (td[0] == "mul" && td[1] == td[2] && (xanTermIsIntP(td[1], terms)) != null) {
             return xanLinVarC(mv, -1L)
         } else {
             return null
@@ -1206,7 +1206,7 @@ fun xanKCgFdivC(st: Any?, terms: Any?): Any? {
             val va = td[1]
             val d = td[2]
             when {
-                (!(xanTermIsIntP(va, terms) != null) || !numberp(d) || d == 0L) -> {
+                (!((xanTermIsIntP(va, terms)) != null) || !numberp(d) || d == 0L) -> {
                     return null
                 }
                 d > 0L -> {
@@ -1246,7 +1246,7 @@ fun xanKCgFmodC(st: Any?, terms: Any?): Any? {
         if (!(tr[0] == "fmod-c" &&
             tq[0] == "fdiv-c" &&
             tr[1] == tq[1] &&
-            xanTermIsIntP(tr[1], terms) != null &&
+            (xanTermIsIntP(tr[1], terms)) != null &&
             numberp(tr[2]) &&
             numberp(tq[2]) &&
             tr[2] == tq[2] &&
@@ -1312,8 +1312,8 @@ fun xanKCgFdivVar(st: Any?, bank: Any?, bankN: Any?, terms: Any?): Any? {
             tq[2] == tr[2] &&
             tp[1] == qv &&
             tp[2] == tq[2] &&
-            xanTermIsIntP(tq[1], terms) != null &&
-            xanTermIsIntP(tq[2], terms) != null)) {
+            (xanTermIsIntP(tq[1], terms)) != null &&
+            (xanTermIsIntP(tq[2], terms)) != null)) {
             return null
         } else {
             val va = tq[1]
@@ -1358,15 +1358,15 @@ fun xanKCgEqStep(st: Any?, tag: Any?, bank: Any?, bankN: Any?, hypsLe: Any?, hyp
     val side = nth(4L, st)
     if (numberp(side) &&
         (side == 1L || side == -1L) &&
-        run {
+        (run {
             if (tag == "poly-eq") {
-                (xanProperListP(pf) != null && xanKCheckPolyDefEq(bank, bankN, terms, v1, v2, pf) != null)
+                (xanProperListP(pf) != null && (xanKCheckPolyDefEq(bank, bankN, terms, v1, v2, pf)) != null)
             } else {
-                (xanTermIsIntP(v1, terms) != null &&
-                    xanTermIsIntP(v2, terms) != null &&
-                    xanKCheckTeq(hypsLe, hypsTeq, terms, pf, v1, v2, depth + 1L) != null)
+                ((xanTermIsIntP(v1, terms)) != null &&
+                    (xanTermIsIntP(v2, terms)) != null &&
+                    (xanKCheckTeq(hypsLe, hypsTeq, terms, pf, v1, v2, depth + 1L)) != null)
             }
-        } != null) {
+        }) != null) {
         if (side == 1L) {
             return xanLinDiff(v1, v2)
         } else {
@@ -1496,7 +1496,7 @@ fun xanKCheckRefutation(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, terms: Any?,
                         return null
                     }
                     steps == null -> {
-                        return (cidx < xanProperListLen(hypsLe) && xanLinIsContraP(xanKHypAt(hypsLe, cidx)) != null)
+                        return (cidx < xanProperListLen(hypsLe) && (xanLinIsContraP(xanKHypAt(hypsLe, cidx))) != null)
                     }
                     (steps.second == null &&
                         pairp(steps.first) &&
@@ -1506,10 +1506,10 @@ fun xanKCheckRefutation(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, terms: Any?,
                         val weights = cadr(steps.first)
                         return (pairp(weights) &&
                             xanProperListP(weights) != null &&
-                            run {
+                            (run {
                                 val r = xanKCombHyps(weights, hypsLe, cidx, xanLinConst(0L))
                                 (r.first != null && xanLinIsContraP(r.second) != null)
-                            } != null)
+                            }) != null)
                     }
                     else -> {
                         val loaded = xanKLoadBank(hypsLe, 0L, emptyMap())
@@ -1523,13 +1523,13 @@ fun xanKCheckRefutation(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, terms: Any?,
                 val k = nth(2L, cert)
                 val lcert = nth(3L, cert)
                 val rcert = nth(4L, cert)
-                if (!(xanLinValidP(lexpr, terms) != null && numberp(k))) {
+                if (!((xanLinValidP(lexpr, terms)) != null && numberp(k))) {
                     return null
                 } else {
                     val leftLe = xanLinAdd(lexpr, xanLinConst(0L - k))
                     val rightLe = xanLinAdd(xanLinNeg(lexpr), xanLinConst(k + 1L))
-                    return (xanKCheckRefutation(Pair(leftLe, hypsLe), hypsTeq, hypsTne, terms, lcert, depth + 1L) != null &&
-                        xanKCheckRefutation(Pair(rightLe, hypsLe), hypsTeq, hypsTne, terms, rcert, depth + 1L) != null)
+                    return ((xanKCheckRefutation(Pair(leftLe, hypsLe), hypsTeq, hypsTne, terms, lcert, depth + 1L)) != null &&
+                        (xanKCheckRefutation(Pair(rightLe, hypsLe), hypsTeq, hypsTne, terms, rcert, depth + 1L)) != null)
                 }
             }
             (tag == "teq-contra" && xanProperListLen(cert) == 4L) -> {
@@ -1538,8 +1538,8 @@ fun xanKCheckRefutation(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, terms: Any?,
                 val epf = nth(3L, cert)
                 return (numberp(t1) &&
                     numberp(t2) &&
-                    xanPairMemSymP(hypsTne, t1, t2) != null &&
-                    xanKCheckTeq(hypsLe, hypsTeq, terms, epf, t1, t2, depth + 1L) != null)
+                    (xanPairMemSymP(hypsTne, t1, t2)) != null &&
+                    (xanKCheckTeq(hypsLe, hypsTeq, terms, epf, t1, t2, depth + 1L)) != null)
             }
             (tag == "ctor-disjoint" && xanProperListLen(cert) == 4L) -> {
                 val t1 = nth(1L, cert)
@@ -1547,8 +1547,8 @@ fun xanKCheckRefutation(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, terms: Any?,
                 val epf = nth(3L, cert)
                 return (numberp(t1) &&
                     numberp(t2) &&
-                    xanTermsDisjointP(t1, t2, terms) != null &&
-                    xanKCheckTeq(hypsLe, hypsTeq, terms, epf, t1, t2, depth + 1L) != null)
+                    (xanTermsDisjointP(t1, t2, terms)) != null &&
+                    (xanKCheckTeq(hypsLe, hypsTeq, terms, epf, t1, t2, depth + 1L)) != null)
             }
             else -> {
                 return null
@@ -1860,7 +1860,7 @@ fun xanSCcCheckDisjointInner(id1: Any?, rest: Any?, terms: Any?, adj: Any?): Any
         return null
     } else {
         val id2 = rest.first
-        if (xanTermsDisjointP(id1, id2, terms) != null) {
+        if ((xanTermsDisjointP(id1, id2, terms)) != null) {
             val pf = xanSCcFindProof(adj, id1, id2)
             if (pf != null) {
                 return listOf("ctor-disjoint", id1, id2, pf)
@@ -1902,7 +1902,7 @@ fun xanSCcCollectIntEqsInner(id1: Any?, rest: Any?, terms: Any?, adj: Any?, acc:
         return acc
     } else {
         val id2 = rest.first
-        if (xanTermIsIntP(id2, terms) != null) {
+        if ((xanTermIsIntP(id2, terms)) != null) {
             val pf = xanSCcFindProof(adj, id1, id2)
             if (pf != null) {
                 return xanSCcCollectIntEqsInner(id1, rest.second, terms, adj, Pair(listOf(id1, id2, pf), acc))
@@ -1921,7 +1921,7 @@ fun xanSCcCollectIntEqsList(tids: Any?, terms: Any?, adj: Any?, acc: Any?): Any?
         return acc
     } else {
         val id1 = tids.first
-        if (xanTermIsIntP(id1, terms) != null) {
+        if ((xanTermIsIntP(id1, terms)) != null) {
             return xanSCcCollectIntEqsList(
                 tids.second,
                 terms,
@@ -3364,7 +3364,7 @@ fun xanRatMax(r1: Any?, r2: Any?): Any? {
         r2 == null -> {
             return r1
         }
-        xanRatLeP(r1, r2) != null -> {
+        (xanRatLeP(r1, r2)) != null -> {
             return r2
         }
         else -> {
@@ -3382,7 +3382,7 @@ fun xanRatMin(r1: Any?, r2: Any?): Any? {
         r2 == null -> {
             return r1
         }
-        xanRatLeP(r1, r2) != null -> {
+        (xanRatLeP(r1, r2)) != null -> {
             return r1
         }
         else -> {
@@ -3786,8 +3786,8 @@ private fun xanSQuickCg(hyps: List<Any?>): Any? {
 // Attempt a pure LIA refutation using precomputed nonlinear metadata and return the certificate only if the kernel checker verifies it.
 fun xanSProveLiaOnlyEx(hypsLe: Any?, hypsTeq: Any?, allTids: Any?, terms: Any?, nlInfo: Any?): Any? {
     val cert = (xanSQuickCg(hypsLe) != null ||
-        xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, null, nlInfo, 0L) != null)
-    if (cert != null && xanKCheckRefutation(hypsLe, hypsTeq, null, terms, cert, 0L) != null) {
+        (xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, null, nlInfo, 0L)) != null)
+    if (cert != null && (xanKCheckRefutation(hypsLe, hypsTeq, null, terms, cert, 0L)) != null) {
         return cert
     } else {
         return null
@@ -3921,7 +3921,7 @@ fun xanSAddIntArgs(args: XanIntlist, terms: Map<Long, Any?>, m: XanIntuset): Xan
         return m
     } else {
         val a = args.first
-        if (xanTermIsIntP(a, terms) != null) {
+        if ((xanTermIsIntP(a, terms)) != null) {
             return xanSAddIntArgs(args.second, terms, (m + (a to true)))
         } else {
             return xanSAddIntArgs(args.second, terms, m)
@@ -3956,8 +3956,8 @@ fun xanSAddTneInts(hypsTne: List<Pair<Long, Long>>, terms: Map<Long, Any?>, m: X
         val p = hypsTne.first
         val a = p.first
         val b = p.second
-        val m1: XanIntuset = if (xanTermIsIntP(a, terms) != null) (m + (a to true)) else m
-        val m2: XanIntuset = if (xanTermIsIntP(b, terms) != null) (m1 + (b to true)) else m1
+        val m1: XanIntuset = if ((xanTermIsIntP(a, terms)) != null) (m + (a to true)) else m
+        val m2: XanIntuset = if ((xanTermIsIntP(b, terms)) != null) (m1 + (b to true)) else m1
         return xanSAddTneInts(hypsTne.second, terms, m2)
     }
 }
@@ -3968,7 +3968,7 @@ fun xanSAddAdjInts(ks: XanIntlist, terms: Map<Long, Any?>, m: XanIntuset): XanIn
         return m
     } else {
         val k = ks.first
-        if (xanTermIsIntP(k, terms) != null) {
+        if ((xanTermIsIntP(k, terms)) != null) {
             return xanSAddAdjInts(ks.second, terms, (m + (k to true)))
         } else {
             return xanSAddAdjInts(ks.second, terms, m)
@@ -4039,9 +4039,9 @@ fun xanProveRefutationCore(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, nextId: A
     val adj1 = xanSCcAddStructProjs(allTids, terms, adj0)
     val adj2 = xanSCcAddVecAxioms(allTids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj1)
     val adj3 = xanSCcSaturateBuckets(buckets, terms, adj2, 5L)
-    val ccHit = (xanSCcCheckTne(hypsTne, adj3) != null || xanSCcCheckDisjoint(allTids, terms, adj3) != null)
+    val ccHit = ((xanSCcCheckTne(hypsTne, adj3)) != null || (xanSCcCheckDisjoint(allTids, terms, adj3)) != null)
     if (ccHit != null) {
-        if (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, ccHit, 0L) != null) {
+        if ((xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, ccHit, 0L)) != null) {
             return Pair("ok", ccHit)
         } else {
             return Pair("kernel-err", "Internal kernel rejection on CC certificate")
@@ -4050,7 +4050,7 @@ fun xanProveRefutationCore(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, nextId: A
         val ccEqs = xanSCcCollectIntEqs(allTids, terms, adj3, null)
         val liaCert = xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, ccEqs, nlInfo, 0L)
         if (liaCert != null) {
-            if (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, liaCert, 0L) != null) {
+            if ((xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, liaCert, 0L)) != null) {
                 return Pair("ok", liaCert)
             } else {
                 return Pair("kernel-err", "Internal kernel rejection on LIA certificate")
@@ -4066,9 +4066,9 @@ fun xanProveRefutationCore(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, nextId: A
                 } else {
                     val adj4 = noR.second
                     val adj5 = xanSCcSaturateBuckets(buckets, terms, adj4, 4L)
-                    val ccHit2 = (xanSCcCheckTne(hypsTne, adj5) != null || xanSCcCheckDisjoint(allTids, terms, adj5) != null)
+                    val ccHit2 = ((xanSCcCheckTne(hypsTne, adj5)) != null || (xanSCcCheckDisjoint(allTids, terms, adj5)) != null)
                     if (ccHit2 != null) {
-                        if (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, ccHit2, 0L) != null) {
+                        if ((xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, ccHit2, 0L)) != null) {
                             return Pair("ok", ccHit2)
                         } else {
                             return Pair("kernel-err", "Internal kernel rejection on NO-CC certificate")
@@ -4080,7 +4080,7 @@ fun xanProveRefutationCore(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, nextId: A
                             liaCert2 == null -> {
                                 return Pair("unproved", null)
                             }
-                            xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, liaCert2, 0L) != null -> {
+                            (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, liaCert2, 0L)) != null -> {
                                 return Pair("ok", liaCert2)
                             }
                             else -> {
@@ -4102,7 +4102,7 @@ fun xanProveRefutation(hypsLe: Any?, hypsTeq: Any?, hypsTne: Any?, nextId: Any?,
         cert == null -> {
             return xanProveRefutationCore(hypsLe, hypsTeq, hypsTne, nextId, terms)
         }
-        xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, 0L) != null -> {
+        (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, 0L)) != null -> {
             return Pair("ok", cert)
         }
         else -> {

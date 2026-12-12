@@ -4556,7 +4556,7 @@ function xalT9cFoldFunctionpP(hn: string, args: unknown, argTypes: readonly unkn
             (
               al_bool((!env.has(hn))) &&
               (
-                al_bool((!(al_at(ctx, 8n)).has(hn))) &&
+                al_bool((!((al_at(ctx, 8n)).has(hn)))) &&
                 (
                   pairp(args) &&
                   (

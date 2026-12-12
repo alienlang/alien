@@ -359,7 +359,7 @@ private func xavT2BindOneAirFn(_ fe: [Any], _ fnName: String, _ afnMap: Any?, _ 
             if (afnMap.index(forKey: fnName) != nil) {
                 return afnMap[fnName]
             } else if (Int64(fnName.count) > 3 &&
-                stringEqAt(fnName, 0, "fn_") != nil &&
+                (stringEqAt(fnName, 0, "fn_")) != nil &&
                 (afnMap.index(forKey: sub(fnName, 3, Int64(fnName.count))) != nil)) {
                 return afnMap[sub(fnName, 3, Int64(fnName.count))]
             } else {
@@ -744,16 +744,16 @@ private func xavT2InLoadDst(_ arch: String, _ ins: Any?, _ j: Int64) -> Int64 {
             xavListLen(ins) >= 4 &&
             nth(2, ins) == 29 &&
             nth(3, ins) == want &&
-            fixnump(nth(1, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil) {
             return nth(1, ins)
         } else if (pairp(ins) &&
             (ins.0 == "ldp-d-off" || ins.0 == "ldp-off") &&
             xavListLen(ins) >= 5 &&
             nth(3, ins) == 29 &&
-            fixnump(nth(4, ins)) != nil) {
-            if (nth(4, ins) == (j + 2) && fixnump(nth(1, ins)) != nil) {
+            (fixnump(nth(4, ins))) != nil) {
+            if (nth(4, ins) == (j + 2) && (fixnump(nth(1, ins))) != nil) {
                 return nth(1, ins)
-            } else if ((nth(4, ins) + 1) == (j + 2) && fixnump(nth(2, ins)) != nil) {
+            } else if ((nth(4, ins) + 1) == (j + 2) && (fixnump(nth(2, ins))) != nil) {
                 return nth(2, ins)
             } else {
                 return -1
@@ -766,7 +766,7 @@ private func xavT2InLoadDst(_ arch: String, _ ins: Any?, _ j: Int64) -> Int64 {
         xavListLen(ins) >= 4 &&
         nth(2, ins) == 5 &&
         nth(3, ins) == want &&
-        fixnump(nth(1, ins)) != nil) {
+        (fixnump(nth(1, ins))) != nil) {
         return nth(1, ins)
     } else {
         return -1
@@ -790,8 +790,8 @@ private func xavT2CheckEntry(_ arch: String, _ fnName: String, _ ec: Any?, _ mIn
     if !(pairp(ec) &&
         xavListLen(ec) >= 3 &&
         xavAirId(ec.0) == "entry-copy" &&
-        fixnump(nth(1, ec)) != nil &&
-        fixnump(nth(2, ec)) != nil) {
+        (fixnump(nth(1, ec))) != nil &&
+        (fixnump(nth(2, ec))) != nil) {
         return (nil, fnName + ": malformed tier2-v1 entry-copy clause", [:])
     } else {
         let s0 = nth(1, ec)
@@ -829,9 +829,9 @@ private func xavT2CheckEntryRows(_ arch: String, _ fnName: String, _ rows: Any?,
         let r = rows.0
         if !(pairp(r) &&
             xavListLen(r) == 4 &&
-            fixnump(nth(0, r)) != nil &&
-            fixnump(nth(2, r)) != nil &&
-            fixnump(nth(3, r)) != nil) {
+            (fixnump(nth(0, r))) != nil &&
+            (fixnump(nth(2, r))) != nil &&
+            (fixnump(nth(3, r))) != nil) {
             return (nil, fnName + ": malformed entry-copy row (expected (J AIR-VID MACH-IDX LOC))", seen, cdefs)
         } else {
             let j = nth(0, r)
@@ -919,24 +919,24 @@ private func xavT2OutStoreSrc(_ arch: String, _ ins: Any?, _ j: Int64) -> Any? {
             xavListLen(ins) >= 4 &&
             nth(2, ins) == 31 &&
             nth(3, ins) == want &&
-            fixnump(nth(1, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil) {
             return ("fp", nth(1, ins))
         } else if (pairp(ins) &&
             ins.0 == "str-x" &&
             xavListLen(ins) >= 4 &&
             nth(2, ins) == 31 &&
             nth(3, ins) == want &&
-            fixnump(nth(1, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil) {
             return ("gpr", nth(1, ins))
         } else if (pairp(ins) &&
             (ins.0 == "stp-d-off" || ins.0 == "stp-off") &&
             xavListLen(ins) >= 5 &&
             nth(3, ins) == 31 &&
-            fixnump(nth(4, ins)) != nil) {
+            (fixnump(nth(4, ins))) != nil) {
             let cls = (ins.0 == "stp-d-off" ? "fp" : "gpr")
-            if (nth(4, ins) == j && fixnump(nth(1, ins)) != nil) {
+            if (nth(4, ins) == j && (fixnump(nth(1, ins))) != nil) {
                 return (cls, nth(1, ins))
-            } else if ((nth(4, ins) + 1) == j && fixnump(nth(2, ins)) != nil) {
+            } else if ((nth(4, ins) + 1) == j && (fixnump(nth(2, ins))) != nil) {
                 return (cls, nth(2, ins))
             } else {
                 return nil
@@ -949,14 +949,14 @@ private func xavT2OutStoreSrc(_ arch: String, _ ins: Any?, _ j: Int64) -> Any? {
         xavListLen(ins) >= 4 &&
         nth(1, ins) == 4 &&
         nth(2, ins) == want &&
-        fixnump(nth(3, ins)) != nil) {
+        (fixnump(nth(3, ins))) != nil) {
         return ("fp", nth(3, ins))
     } else if (pairp(ins) &&
         ins.0 == 3 &&
         xavListLen(ins) >= 4 &&
         nth(1, ins) == 4 &&
         nth(2, ins) == want &&
-        fixnump(nth(3, ins)) != nil) {
+        (fixnump(nth(3, ins))) != nil) {
         return ("gpr", nth(3, ins))
     } else {
         return nil
@@ -1046,9 +1046,9 @@ private func xavT2X64GprArg(_ i: Int64) -> Int64 {
 /// Parse FP register number from `"xmmN"` or `"dN"`.
 private func xavT2FpRegNum(_ nm: String) -> Int64 {
     let n = Int64(nm.count)
-    if (n > 3 && stringEqAt(nm, 0, "xmm") != nil) {
+    if (n > 3 && (stringEqAt(nm, 0, "xmm")) != nil) {
         return Int64(sub(nm, 3, n))
-    } else if (n > 1 && stringEqAt(nm, 0, "d") != nil) {
+    } else if (n > 1 && (stringEqAt(nm, 0, "d")) != nil) {
         return Int64(sub(nm, 1, n))
     } else {
         return -1
@@ -1109,7 +1109,7 @@ private func xavT2ApplyCdefs(_ arch: String, _ ins: Any?, _ binds: Any?, _ tmap:
         let r = b.0
         let vid = b.1
         let fpP = (arch == "a64" ? (pairp(ins) && (ins.0 == "ldr-d" || ins.0 == "ldp-d-off")) : (pairp(ins) && ins.0 == 95))
-        let k = (fpP != nil ? "f:" : "g:") + String(r)
+        let k = ((fpP != nil ? "f:" : "g:")) + String(r)
         return xavT2ApplyCdefs(arch, ins, binds.1, tmap.merging([k: "param:" + vid]) { _, new in new })
     }
 }
@@ -1117,16 +1117,16 @@ private func xavT2ApplyCdefs(_ arch: String, _ ins: Any?, _ binds: Any?, _ tmap:
 /// True when token key `k` names an ABI callee-saved register on `arch` (x64: rbx/rbp/r12..r15; a64: x19..x29/d8..d15).
 private func xavT2CalleeSavedKeyP(_ arch: String, _ k: String) -> Bool {
     if arch == "a64" {
-        if (Int64(k.count) > 2 && stringEqAt(k, 0, "g:") != nil) {
+        if (Int64(k.count) > 2 && (stringEqAt(k, 0, "g:")) != nil) {
             let r = Int64(sub(k, 2, Int64(k.count)))
             return (r >= 19 && r <= 29)
-        } else if (Int64(k.count) > 2 && stringEqAt(k, 0, "f:") != nil) {
+        } else if (Int64(k.count) > 2 && (stringEqAt(k, 0, "f:")) != nil) {
             let r = Int64(sub(k, 2, Int64(k.count)))
             return (r >= 8 && r <= 15)
         } else {
             return nil
         }
-    } else if (Int64(k.count) > 2 && stringEqAt(k, 0, "g:") != nil) {
+    } else if (Int64(k.count) > 2 && (stringEqAt(k, 0, "g:")) != nil) {
         let r = Int64(sub(k, 2, Int64(k.count)))
         return (r == 3 || r == 5 || (r >= 12 && r <= 15))
     } else {
@@ -1147,7 +1147,7 @@ private func xavT2KeepCallTokens(_ arch: String, _ ks: Any?, _ tmap: Any?, _ acc
             tmap,
             ({
                 if (stringp(k) &&
-                    ((Int64(k.count) >= 2 && stringEqAt(k, 0, "m:") != nil) ||
+                    ((Int64(k.count) >= 2 && (stringEqAt(k, 0, "m:")) != nil) ||
                         xavT2CcKeyP(k) ||
                         k == "sp" ||
                         k == "f64clean" ||
@@ -1167,7 +1167,7 @@ private func xavT2DropPfxOverlap(_ ks: Any?, _ pfx: String, _ plen: Int64, _ lo:
         return tmap
     } else {
         let k = ks.0
-        if (stringp(k) && Int64(k.count) > plen && stringEqAt(k, 0, pfx) != nil) {
+        if (stringp(k) && Int64(k.count) > plen && (stringEqAt(k, 0, pfx)) != nil) {
             let d = Int64(sub(k, plen, Int64(k.count)))
             if (d < hi && lo < (d + 8)) {
                 return xavT2DropPfxOverlap(ks.1, pfx, plen, lo, hi, tmap.filter { $0.key != k })
@@ -1196,7 +1196,7 @@ private func xavT2DropAllMem(_ ks: Any?, _ tmap: Any?) -> Any? {
         return tmap
     } else {
         let k = ks.0
-        if (stringp(k) && Int64(k.count) > 2 && stringEqAt(k, 0, "m:") != nil) {
+        if (stringp(k) && Int64(k.count) > 2 && (stringEqAt(k, 0, "m:")) != nil) {
             return xavT2DropAllMem(ks.1, tmap.filter { $0.key != k })
         } else {
             return xavT2DropAllMem(ks.1, tmap)
@@ -1210,7 +1210,7 @@ private func xavT2DropAllTc(_ ks: Any?, _ tmap: Any?) -> Any? {
         return tmap
     } else {
         let k = ks.0
-        if (stringp(k) && Int64(k.count) > 3 && stringEqAt(k, 0, "tc:") != nil) {
+        if (stringp(k) && Int64(k.count) > 3 && (stringEqAt(k, 0, "tc:")) != nil) {
             return xavT2DropAllTc(ks.1, tmap.filter { $0.key != k })
         } else {
             return xavT2DropAllTc(ks.1, tmap)
@@ -1230,7 +1230,7 @@ private func xavT2CatchKeepTokens(_ ks: Any?, _ tmap: Any?, _ acc: Any?) -> Any?
             tmap,
             ({
                 if (stringp(k) &&
-                    ((Int64(k.count) >= 2 && stringEqAt(k, 0, "m:") != nil) ||
+                    ((Int64(k.count) >= 2 && (stringEqAt(k, 0, "m:")) != nil) ||
                         xavT2CcKeyP(k) ||
                         k == "sp" ||
                         k == "f64clean")) {
@@ -1255,7 +1255,7 @@ private func xavT2LblStr(_ x: Any?) -> String {
 
 /// Parse `"fp:DISP"` token into integer `DISP`, or return `nil`.
 private func xavT2ParseFpOff(_ tok: Any?) -> Any? {
-    if (stringp(tok) && Int64(tok.count) > 3 && stringEqAt(tok, 0, "fp:") != nil) {
+    if (stringp(tok) && Int64(tok.count) > 3 && (stringEqAt(tok, 0, "fp:")) != nil) {
         return Int64(sub(tok, 3, Int64(tok.count)))
     } else {
         return nil
@@ -1296,7 +1296,7 @@ private func xavT2ProveFrameSp(_ arch: String, _ imap: Any?, _ i: Int64, _ n: In
                 xavListLen(ins) >= 4 &&
                 nth(1, ins) == 31 &&
                 nth(2, ins) == 31 &&
-                fixnump(nth(3, ins)) != nil) {
+                (fixnump(nth(3, ins))) != nil) {
                 if !(seenBp && fixnump(proSp) != nil) {
                     return nil
                 } else if inPro {
@@ -1309,7 +1309,7 @@ private func xavT2ProveFrameSp(_ arch: String, _ imap: Any?, _ i: Int64, _ n: In
                 xavListLen(ins) >= 4 &&
                 nth(1, ins) == 31 &&
                 nth(2, ins) == 31 &&
-                fixnump(nth(3, ins)) != nil) {
+                (fixnump(nth(3, ins))) != nil) {
                 if (seenBp && fixnump(proSp) != nil && !inPro) {
                     return xavT2ProveFrameSp(arch, imap, i + 1, n, proSp, curSp + nth(3, ins), nil, true)
                 } else {
@@ -1359,7 +1359,7 @@ private func xavT2ProveFrameSp(_ arch: String, _ imap: Any?, _ i: Int64, _ n: In
         } else if ((op == 20 || op == 18) && inPro && seenBp && fixnump(proSp) != nil) {
             let ns = proSp - 8
             return xavT2ProveFrameSp(arch, imap, i + 1, n, ns, ns, true, true)
-        } else if (op == 12 && xavListLen(ins) >= 3 && nth(1, ins) == 4 && fixnump(nth(2, ins)) != nil) {
+        } else if (op == 12 && xavListLen(ins) >= 3 && nth(1, ins) == 4 && (fixnump(nth(2, ins))) != nil) {
             if (inPro && seenBp && fixnump(proSp) != nil) {
                 let ns = proSp - nth(2, ins)
                 return xavT2ProveFrameSp(arch, imap, i + 1, n, ns, ns, true, true)
@@ -1428,7 +1428,7 @@ private func xavT2StepCallTok(_ arch: String, _ tgt: Any?, _ lblToAir: Any?, _ i
         let isAir = (lblToAir.index(forKey: tgt) != nil)
         let t1a = ((!(isAir != nil) && tgt == "rt_w1d_vec_writable" && (tmap.index(forKey: "hclean") != nil)) ? t1.merging(["hclean": "1"]) { _, new in new } : t1)
         let cname = (isAir != nil ? lblToAir[tgt] : tgt)
-        let ck = (isAir != nil ? "cc:" : "rcc:") + cname
+        let ck = ((isAir != nil ? "cc:" : "rcc:")) + cname
         let pfx = (isAir != nil ? "call:" : "rtcall:")
         let k = ((t1a.index(forKey: ck) != nil) ? t1a[ck] : 0)
         if fixnump(k) != nil {
@@ -1991,8 +1991,8 @@ private func xavT2AirTokParams(_ ps: Any?, _ acc: Any?) -> Any? {
 
 /// True when AIR-L operation `op` / `rhs` may write mutable heap memory (invalidating subsequent `l.load` tokens).
 private func xavT2AirHeapWriteP(_ op: String, _ rhs: Any?) -> Bool {
-    if (xavStrStartsWithP(op, "l.store") != nil ||
-        xavStrStartsWithP(op, "l.atomic") != nil ||
+    if ((xavStrStartsWithP(op, "l.store")) != nil ||
+        (xavStrStartsWithP(op, "l.atomic")) != nil ||
         op == "call" ||
         op == "call.dir" ||
         op == "l.call.dir" ||
@@ -2129,7 +2129,7 @@ private func xavT2AirTokBody(_ forms: Any?, _ acc: Any?, _ ccnt: Any?, _ f64v: A
                         n >= 2 &&
                         pairp(nth(1, rhs)) &&
                         xavAirId((nth(1, rhs)).0) == "i" &&
-                        fixnump(nth(1, nth(1, rhs))) != nil) {
+                        (fixnump(nth(1, nth(1, rhs)))) != nil) {
                         return "imm:" + String(nth(1, nth(1, rhs)) << 3)
                     } else if ((op == "l.copy" || op == "h.refine" || op == "l.bits.f64" || op == "l.f64.bits") && n >= 2) {
                         return xavT2AirOpTok(nth(1, rhs), acc)
@@ -2188,7 +2188,7 @@ private func xavT2AirTokBody(_ forms: Any?, _ acc: Any?, _ ccnt: Any?, _ f64v: A
                         n >= 4 &&
                         pairp(nth(3, rhs)) &&
                         xavAirId((nth(3, rhs)).0) == "i" &&
-                        fixnump(nth(1, nth(3, rhs))) != nil &&
+                        (fixnump(nth(1, nth(3, rhs)))) != nil &&
                         (hclean || xavT2AirF64UnboxLoadP(rhs, f64v1))) {
                         let ta = xavT2AirOpTok(nth(2, rhs), acc)
                         if stringp(ta) {
@@ -2285,7 +2285,7 @@ private func xavT2StepTokX64Default(_ ins: Any?, _ idx: Int64, _ tmap: Any?) -> 
     let tok = "inst:" + String(idx)
     if (!(wm == 0) || !(xw == 0)) {
         return xavT2InvalMask(xw, 0, 16, "f:", tok, xavT2InvalMask(wm, 0, 16, "g:", tok, tmap))
-    } else if (!xavT2X64NowriteOpP(ins.0) && xavListLen(ins) >= 2 && fixnump(nth(1, ins)) != nil) {
+    } else if (!xavT2X64NowriteOpP(ins.0) && xavListLen(ins) >= 2 && (fixnump(nth(1, ins))) != nil) {
         let d = String(nth(1, ins))
         return (tmap.merging(["g:" + d: tok]) { _, new in new }).merging(["f:" + d: tok]) { _, new in new }
     } else {
@@ -2318,22 +2318,22 @@ private func xavT2X64BaseFpOff(_ base: Int64, _ tmap: Any?) -> Any? {
 /// `rtcall:*`, `(load ...)`, `rodata:*`, or `clo:self`).
 private func xavT2HeapBaseTokP(_ tok: Any?) -> Bool {
     return (stringp(tok) &&
-        (xavStrStartsWithP(tok, "param:") != nil ||
-            xavStrStartsWithP(tok, "call:") != nil ||
-            xavStrStartsWithP(tok, "rtcall:") != nil ||
-            xavStrStartsWithP(tok, "(load ") != nil ||
-            xavStrStartsWithP(tok, "rodata:") != nil ||
+        ((xavStrStartsWithP(tok, "param:")) != nil ||
+            (xavStrStartsWithP(tok, "call:")) != nil ||
+            (xavStrStartsWithP(tok, "rtcall:")) != nil ||
+            (xavStrStartsWithP(tok, "(load ")) != nil ||
+            (xavStrStartsWithP(tok, "rodata:")) != nil ||
             tok == "clo:self"))
 }
 
 /// True when `tok` is a fresh in-function runtime `rtcall:rt_alloc*#k` box-initialization base token.
 private func xavT2FreshAllocTokP(_ tok: Any?) -> Bool {
-    return (stringp(tok) && xavStrStartsWithP(tok, "rtcall:rt_alloc") != nil)
+    return (stringp(tok) && (xavStrStartsWithP(tok, "rtcall:rt_alloc")) != nil)
 }
 
 /// Parse `"tc:off:DISP"` token into integer `DISP`, or return `nil`.
 private func xavT2ParseTcOff(_ tok: Any?) -> Any? {
-    if (stringp(tok) && Int64(tok.count) > 7 && stringEqAt(tok, 0, "tc:off:") != nil) {
+    if (stringp(tok) && Int64(tok.count) > 7 && (stringEqAt(tok, 0, "tc:off:")) != nil) {
         return Int64(sub(tok, 7, Int64(tok.count)))
     } else {
         return nil
@@ -2342,7 +2342,7 @@ private func xavT2ParseTcOff(_ tok: Any?) -> Any? {
 
 /// Parse `"imm:N"` token into bounded fixnum `N` (`|N| <= 1<<30`) for pointer arithmetic, or return `nil`.
 private func xavT2ParseImmFx(_ tok: Any?) -> Any? {
-    if (stringp(tok) && Int64(tok.count) > 4 && stringEqAt(tok, 0, "imm:") != nil) {
+    if (stringp(tok) && Int64(tok.count) > 4 && (stringEqAt(tok, 0, "imm:")) != nil) {
         let v = (Int64(sub(tok, 4, Int64(tok.count))) ?? 0)
         if (fixnump(v) != nil && v >= -1073741824 && v <= 1073741824) {
             return v
@@ -2421,10 +2421,10 @@ private func xavT2StepStoreX64(_ ins: Any?, _ idx: Int64, _ mkind: Int64, _ base
             let lo = boff + disp
             let hi = lo + ((width > 0 ? width : 8))
             let td = xavT2DropMemOverlap(mapKeys(tmap), lo, hi, tmap)
-            if (op == 3 && width == 8 && xavListLen(ins) >= 4 && fixnump(nth(3, ins)) != nil) {
+            if (op == 3 && width == 8 && xavListLen(ins) >= 4 && (fixnump(nth(3, ins))) != nil) {
                 let sk = "g:" + String(nth(3, ins))
                 return td.merging(["m:" + String(lo): ((tmap.index(forKey: sk) != nil) ? tmap[sk] : "inst:" + String(idx))]) { _, new in new }
-            } else if (op == 96 && width == 8 && xavListLen(ins) >= 4 && fixnump(nth(3, ins)) != nil) {
+            } else if (op == 96 && width == 8 && xavListLen(ins) >= 4 && (fixnump(nth(3, ins))) != nil) {
                 let sk = "f:" + String(nth(3, ins))
                 return td.merging(["m:" + String(lo): ((tmap.index(forKey: sk) != nil) ? tmap[sk] : "inst:" + String(idx))]) { _, new in new }
             } else {
@@ -2466,11 +2466,11 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
         } else if (op == 9 || op == 59) {
             let tgt = ((op == 9 && pairp(ins.1) && stringp(nth(1, ins))) ? nth(1, ins) : nil)
             return xavT2StepCallTok("x64", tgt, lblToAir, idx, tmap)
-        } else if ((op == 71 || op == 150) && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil) {
+        } else if ((op == 71 || op == 150) && xavListLen(ins) >= 3 && (fixnump(nth(1, ins))) != nil) {
             return xavT2DropTcOverlap(mapKeys(tmap), nth(1, ins), nth(1, ins) + 8, tmap)
         } else if ins == [1, 5, 4] {
             return (tmap.merging(["sp": "fp:0"]) { _, new in new }).merging(["g:5": "fp:0"]) { _, new in new }
-        } else if (op == 1 && xavListLen(ins) >= 3 && nth(1, ins) == 4 && fixnump(nth(2, ins)) != nil) {
+        } else if (op == 1 && xavListLen(ins) >= 3 && nth(1, ins) == 4 && (fixnump(nth(2, ins))) != nil) {
             let boff = xavT2X64BaseFpOff(nth(2, ins), tmap)
             if fixnump(boff) != nil {
                 return tmap.merging(["sp": "fp:" + String(boff)]) { _, new in new }
@@ -2484,8 +2484,8 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             )
         } else if ((op == 12 || op == 11) &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             return xavT2X64StepAddsub(op, nth(1, ins), nth(2, ins), idx, tmap)
         } else if (op == 18 || op == 20) {
             let so = ((tmap.index(forKey: "sp") != nil) ? xavT2ParseFpOff(tmap["sp"]) : nil)
@@ -2495,7 +2495,7 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             } else {
                 return xavT2DropAllMem(mapKeys(tmap), tmap)
             }
-        } else if (op == 19 && xavListLen(ins) >= 2 && fixnump(nth(1, ins)) != nil) {
+        } else if (op == 19 && xavListLen(ins) >= 2 && (fixnump(nth(1, ins))) != nil) {
             let dst = nth(1, ins)
             let so = ((tmap.index(forKey: "sp") != nil) ? xavT2ParseFpOff(tmap["sp"]) : nil)
             let t1 = ({
@@ -2517,25 +2517,31 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
                     (tmap.filter { $0.key != "hclean" }).filter { $0.key != "f64clean" }
                 )
             )
-        } else if (op == 4 && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil && numberp(nth(2, ins))) {
+        } else if (op == 4 && xavListLen(ins) >= 3 && (fixnump(nth(1, ins))) != nil && numberp(nth(2, ins))) {
             return tmap.merging(["g:" + String(nth(1, ins)): "imm:" + String(nth(2, ins))]) { _, new in new }
         } else if ((op == 24 || op == 27 || op == 163) &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
+            (fixnump(nth(1, ins))) != nil &&
             nth(1, ins) == nth(2, ins)) {
             return tmap.merging(["g:" + String(nth(1, ins)): "imm:0"]) { _, new in new }
-        } else if (op == 168 && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil && nth(1, ins) == nth(2, ins)) {
+        } else if (op == 168 &&
+            xavListLen(ins) >= 3 &&
+            (fixnump(nth(1, ins))) != nil &&
+            nth(1, ins) == nth(2, ins)) {
             return tmap.merging(["f:" + String(nth(1, ins)): "imm:0"]) { _, new in new }
-        } else if (op == 113 && xavListLen(ins) >= 4 && fixnump(nth(1, ins)) != nil && nth(2, ins) == nth(3, ins)) {
+        } else if (op == 113 &&
+            xavListLen(ins) >= 4 &&
+            (fixnump(nth(1, ins))) != nil &&
+            nth(2, ins) == nth(3, ins)) {
             return tmap.merging(["f:" + String(nth(1, ins)): "imm:0"]) { _, new in new }
-        } else if (op == 180 && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil) {
+        } else if (op == 180 && xavListLen(ins) >= 3 && (fixnump(nth(1, ins))) != nil) {
             let lbl = xavT2LblStr(nth(2, ins))
             return tmap.merging(["f:" + String(nth(1, ins)): ((rmap.index(forKey: lbl) != nil) ? "imm:" + rmap[lbl] : "rodata:" + lbl)]) { _, new in new }
         } else if (op == 14 &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             let boff = xavT2X64BaseFpOff(nth(2, ins), tmap)
             let tc1 = xavT2TcAdd(tmap["g:" + String(nth(2, ins)), default: nil], nth(3, ins))
             return tmap.merging(["g:" + String(nth(1, ins)): ({
@@ -2547,7 +2553,10 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
                     return "inst:" + String(idx)
                 }
             }())]) { _, new in new }
-        } else if (op == 1 && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil && fixnump(nth(2, ins)) != nil) {
+        } else if (op == 1 &&
+            xavListLen(ins) >= 3 &&
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let sr = nth(2, ins)
             let dk = "g:" + String(nth(1, ins))
             if sr == 5 {
@@ -2560,16 +2569,16 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             }
         } else if ((op == 94 || op == 152) &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let sk = "f:" + String(nth(2, ins))
             let dk = "f:" + String(nth(1, ins))
             return tmap.merging([dk: ((tmap.index(forKey: sk) != nil) ? tmap[sk] : "inst:" + String(idx))]) { _, new in new }
         } else if (fixnump(op) != nil &&
             ((op >= 86 && op <= 89) || op == 184 || op == 185) &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let dk = "f:" + String(nth(1, ins))
             let sk = "f:" + String(nth(2, ins))
             let ta = ((tmap.index(forKey: dk) != nil) ? tmap[dk] : nil)
@@ -2590,29 +2599,41 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
                 }
             }())
             return tmap.merging([dk: ((stringp(ta) && stringp(tb)) ? xavT2BinTok(bop, ta, tb) : "inst:" + String(idx))]) { _, new in new }
-        } else if (op == 90 && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil && fixnump(nth(2, ins)) != nil) {
+        } else if (op == 90 &&
+            xavListLen(ins) >= 3 &&
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let dk = "f:" + String(nth(1, ins))
             let sk = "f:" + String(nth(2, ins))
             let ta = ((tmap.index(forKey: sk) != nil) ? tmap[sk] : nil)
             return tmap.merging([dk: (stringp(ta) ? "(fsqrt " + ta + ")" : "inst:" + String(idx))]) { _, new in new }
         } else if ((op == 92 || op == 116) &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let dk = "f:" + String(nth(1, ins))
-            let sk = (op == 92 ? "g:" : "f:") + String(nth(2, ins))
+            let sk = ((op == 92 ? "g:" : "f:")) + String(nth(2, ins))
             let ta = ((tmap.index(forKey: sk) != nil) ? tmap[sk] : nil)
             let tag = (op == 92 ? "(i2f " : "(f32tof64 ")
             return tmap.merging([dk: (stringp(ta) ? tag + ta + ")" : "inst:" + String(idx))]) { _, new in new }
-        } else if (op == 79 && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil && fixnump(nth(2, ins)) != nil) {
+        } else if ((op == 79 || op == 259) &&
+            xavListLen(ins) >= 3 &&
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let sk = "g:" + String(nth(2, ins))
             let dk = "f:" + String(nth(1, ins))
             return tmap.merging([dk: ((tmap.index(forKey: sk) != nil) ? tmap[sk] : "inst:" + String(idx))]) { _, new in new }
-        } else if (op == 80 && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil && fixnump(nth(2, ins)) != nil) {
+        } else if ((op == 80 || op == 260) &&
+            xavListLen(ins) >= 3 &&
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let sk = "f:" + String(nth(2, ins))
             let dk = "g:" + String(nth(1, ins))
             return tmap.merging([dk: ((tmap.index(forKey: sk) != nil) ? tmap[sk] : "inst:" + String(idx))]) { _, new in new }
-        } else if (op == 70 && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil && fixnump(nth(2, ins)) != nil) {
+        } else if (op == 70 &&
+            xavListLen(ins) >= 3 &&
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let off = nth(2, ins)
             let tk = "tc:" + String(nth(2, ins))
             let dk = "g:" + String(nth(1, ins))
@@ -2629,13 +2650,13 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             }())]) { _, new in new }
         } else if ((op == 2 || op == 95) &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             let boff = xavT2X64BaseFpOff(nth(2, ins), tmap)
             let bk = "g:" + String(nth(2, ins))
             let bt = ((tmap.index(forKey: bk) != nil) ? tmap[bk] : nil)
-            let dk = (op == 95 ? "f:" : "g:") + String(nth(1, ins))
+            let dk = ((op == 95 ? "f:" : "g:")) + String(nth(1, ins))
             if fixnump(boff) != nil {
                 let mk = "m:" + String(boff + nth(3, ins))
                 return tmap.merging([dk: ((tmap.index(forKey: mk) != nil) ? tmap[mk] : "inst:" + String(idx))]) { _, new in new }
@@ -2710,7 +2731,7 @@ private func xavT2StepTokA64Default(_ ins: Any?, _ idx: Int64, _ tmap: Any?) -> 
     let tok = "inst:" + String(idx)
     if !(fm == 0) {
         return xavT2InvalMask(fm, 0, 32, "f:", tok, tmap)
-    } else if (!xavT2A64NowriteOpP(ins.0) && xavListLen(ins) >= 2 && fixnump(nth(1, ins)) != nil) {
+    } else if (!xavT2A64NowriteOpP(ins.0) && xavListLen(ins) >= 2 && (fixnump(nth(1, ins))) != nil) {
         return tmap.merging(["g:" + String(nth(1, ins)): tok]) { _, new in new }
     } else {
         return tmap
@@ -2784,7 +2805,7 @@ private func xavT2A64SrcTok(_ r: Int64, _ fpP: Bool, _ idx: Int64, _ tmap: Any?)
     if (!fpP && r == 31) {
         return "imm:0"
     } else {
-        let sk = (fpP ? "f:" : "g:") + String(r)
+        let sk = ((fpP ? "f:" : "g:")) + String(r)
         if (tmap.index(forKey: sk) != nil) {
             return tmap[sk]
         } else {
@@ -2811,12 +2832,12 @@ private func xavT2StepStoreA64(_ ins: Any?, _ idx: Int64, _ base: Int64, _ lo: I
         let td = xavT2DropMemOverlap(mapKeys(tmap), elo, ehi, tmap)
         if ((op == "str-x" || op == "str-d" || op == "stur-x" || op == "stur-d") &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil) {
             return td.merging(["m:" + String(elo): xavT2A64SrcTok(nth(1, ins), (op == "str-d" || op == "stur-d"), idx, tmap)]) { _, new in new }
         } else if ((op == "stp-off" || op == "stp-d-off") &&
             xavListLen(ins) >= 5 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let fpP = op == "stp-d-off"
             let t1 = td.merging(["m:" + String(elo): xavT2A64SrcTok(nth(1, ins), fpP, idx, tmap)]) { _, new in new }
             return t1.merging(["m:" + String(elo + 8): xavT2A64SrcTok(nth(2, ins), fpP, idx, tmap)]) { _, new in new }
@@ -2911,31 +2932,31 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             return tmap.merging(["sp": "fp:0"]) { _, new in new }
         } else if (op == "fmov-di" &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             return tmap.merging(["f:" + String(nth(1, ins)): "imm:" + xavT2A64FmovImm8Str(nth(2, ins))]) { _, new in new }
-        } else if (op == "v-movi0" && xavListLen(ins) >= 2 && fixnump(nth(1, ins)) != nil) {
+        } else if (op == "v-movi0" && xavListLen(ins) >= 2 && (fixnump(nth(1, ins))) != nil) {
             return tmap.merging(["f:" + String(nth(1, ins)): "imm:0"]) { _, new in new }
         } else if (op == "movz" &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             return tmap.merging(["g:" + String(nth(1, ins)): "imm:" + xavT2U64Sstr(xavT2U16Shift(nth(2, ins), nth(3, ins)))]) { _, new in new }
         } else if (op == "movn" &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             return tmap.merging(["g:" + String(nth(1, ins)): "imm:" + xavT2U64Sstr("18446744073709551615" /* BigInt */ - xavT2U16Shift(nth(2, ins), nth(3, ins)))]) { _, new in new }
         } else if (op == "movk" &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             let dk = "g:" + String(nth(1, ins))
             let old = ((tmap.index(forKey: dk) != nil) ? tmap[dk] : nil)
-            if (stringp(old) && Int64(old.count) > 4 && stringEqAt(old, 0, "imm:") != nil) {
+            if (stringp(old) && Int64(old.count) > 4 && (stringEqAt(old, 0, "imm:")) != nil) {
                 let ov0 = (Int64(sub(old, 4, Int64(old.count))) ?? 0)
                 let ov = (ov0 < 0 ? ov0 + "18446744073709551616" /* BigInt */ : ov0)
                 let nv = xavT2U16Insert(ov, nth(2, ins), nth(3, ins))
@@ -2943,14 +2964,14 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             } else {
                 return tmap.merging([dk: "inst:" + String(idx)]) { _, new in new }
             }
-        } else if ((op == "adrp" || op == "adr-lbl") && xavListLen(ins) >= 3 && fixnump(nth(1, ins)) != nil) {
+        } else if ((op == "adrp" || op == "adr-lbl") && xavListLen(ins) >= 3 && (fixnump(nth(1, ins))) != nil) {
             return tmap.merging(["g:" + String(nth(1, ins)): "rodata:" + xavT2LblStr(nth(2, ins))]) { _, new in new }
-        } else if (op == "add-lo12" && xavListLen(ins) >= 4 && fixnump(nth(1, ins)) != nil) {
+        } else if (op == "add-lo12" && xavListLen(ins) >= 4 && (fixnump(nth(1, ins))) != nil) {
             return tmap.merging(["g:" + String(nth(1, ins)): "rodata:" + xavT2LblStr(nth(3, ins))]) { _, new in new }
         } else if (op == "mov-rr" &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let sr = nth(2, ins)
             let dk = "g:" + String(nth(1, ins))
             if sr == 29 {
@@ -2963,15 +2984,15 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             }
         } else if (op == "fmov-dd" &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let sk = "f:" + String(nth(2, ins))
             let dk = "f:" + String(nth(1, ins))
             return tmap.merging([dk: ((tmap.index(forKey: sk) != nil) ? tmap[sk] : "inst:" + String(idx))]) { _, new in new }
         } else if (op == "fmov-dx" &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let dk = "f:" + String(nth(1, ins))
             let sk = "g:" + String(nth(2, ins))
             return tmap.merging([dk: ({
@@ -2985,8 +3006,8 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             }())]) { _, new in new }
         } else if (op == "fmov-xd" &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let sk = "f:" + String(nth(2, ins))
             let dk = "g:" + String(nth(1, ins))
             return tmap.merging([dk: ((tmap.index(forKey: sk) != nil) ? tmap[sk] : "inst:" + String(idx))]) { _, new in new }
@@ -2997,9 +3018,9 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
                 op == "fmin-d" ||
                 op == "fmax-d") &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             let dk = "f:" + String(nth(1, ins))
             let ta = ((tmap.index(forKey: "f:" + String(nth(2, ins))) != nil) ? tmap["f:" + String(nth(2, ins))] : nil)
             let tb = ((tmap.index(forKey: "f:" + String(nth(3, ins))) != nil) ? tmap["f:" + String(nth(3, ins))] : nil)
@@ -3021,10 +3042,10 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             return tmap.merging([dk: ((stringp(ta) && stringp(tb)) ? xavT2BinTok(bop, ta, tb) : "inst:" + String(idx))]) { _, new in new }
         } else if ((op == "fneg-d" || op == "fsqrt-d" || op == "fcvt-ds" || op == "scvtf-dx") &&
             xavListLen(ins) >= 3 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil) {
             let dk = "f:" + String(nth(1, ins))
-            let sk = (op == "scvtf-dx" ? "g:" : "f:") + String(nth(2, ins))
+            let sk = ((op == "scvtf-dx" ? "g:" : "f:")) + String(nth(2, ins))
             let ta = ({
                 if (op == "scvtf-dx" && nth(2, ins) == 31) {
                     return "imm:0"
@@ -3048,26 +3069,26 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             return tmap.merging([dk: (stringp(ta) ? tag + ta + ")" : "inst:" + String(idx))]) { _, new in new }
         } else if ((op == "sub-i" || op == "add-i" || op == "add-i12") &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             let imm = (op == "add-i12" ? nth(3, ins) << 12 : nth(3, ins))
             return xavT2A64StepAddsubI(op, nth(1, ins), nth(2, ins), imm, idx, tmap)
         } else if ((op == "add-r" || op == "sub-r") &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             return xavT2A64StepAddsubR(op, nth(1, ins), nth(2, ins), nth(3, ins), idx, tmap)
         } else if ((op == "ldr-x" || op == "ldr-d" || op == "ldur-x" || op == "ldur-d") &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             let boff = xavT2A64BaseFpOff(nth(2, ins), tmap)
             let bk = "g:" + String(nth(2, ins))
             let bt = ((tmap.index(forKey: bk) != nil) ? tmap[bk] : nil)
-            let dk = ((op == "ldr-d" || op == "ldur-d") ? "f:" : "g:") + String(nth(1, ins))
+            let dk = (((op == "ldr-d" || op == "ldur-d") ? "f:" : "g:")) + String(nth(1, ins))
             if fixnump(boff) != nil {
                 let mk = "m:" + String(boff + nth(3, ins))
                 return tmap.merging([dk: ((tmap.index(forKey: mk) != nil) ? tmap[mk] : "inst:" + String(idx))]) { _, new in new }
@@ -3083,7 +3104,10 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
                         return "inst:" + String(idx)
                     }
                 }())]) { _, new in new }
-            } else if (nth(3, ins) == 0 && stringp(bt) && Int64(bt.count) > 7 && stringEqAt(bt, 0, "rodata:") != nil) {
+            } else if (nth(3, ins) == 0 &&
+                stringp(bt) &&
+                Int64(bt.count) > 7 &&
+                (stringEqAt(bt, 0, "rodata:")) != nil) {
                 let lbl = sub(bt, 7, Int64(bt.count))
                 return tmap.merging([dk: ((rmap.index(forKey: lbl) != nil) ? "imm:" + rmap[lbl] : bt)]) { _, new in new }
             } else if (xavT2HeapBaseTokP(bt) &&
@@ -3095,10 +3119,10 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
             }
         } else if ((op == "ldp-off" || op == "ldp-d-off") &&
             xavListLen(ins) >= 5 &&
-            fixnump(nth(3, ins)) != nil &&
-            fixnump(nth(1, ins)) != nil &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(4, ins)) != nil) {
+            (fixnump(nth(3, ins))) != nil &&
+            (fixnump(nth(1, ins))) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(4, ins))) != nil) {
             let boff = xavT2A64BaseFpOff(nth(3, ins), tmap)
             let pfx = (op == "ldp-d-off" ? "f:" : "g:")
             if fixnump(boff) != nil {
@@ -3138,8 +3162,8 @@ private func xavT2StepTokA64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
 /// True when token map key `k` is a per-callee call ordinal (`"cc:C"` or `"rcc:T"`).
 private func xavT2CcKeyP(_ k: Any?) -> Bool {
     return (stringp(k) &&
-        ((Int64(k.count) >= 3 && stringEqAt(k, 0, "cc:") != nil) ||
-            (Int64(k.count) >= 4 && stringEqAt(k, 0, "rcc:") != nil)))
+        ((Int64(k.count) >= 3 && (stringEqAt(k, 0, "cc:")) != nil) ||
+            (Int64(k.count) >= 4 && (stringEqAt(k, 0, "rcc:")) != nil)))
 }
 
 /// Poison any `"cc:C"` key present in `m2` that is absent from `m1`.
@@ -3714,7 +3738,7 @@ private func xavT2CollectSlotIdxs(_ slots: Any?, _ acc: Any?) -> Any? {
         let s = slots.0
         return xavT2CollectSlotIdxs(
             slots.1,
-            ((pairp(s) && xavListLen(s) == 3 && fixnump(nth(2, s)) != nil) ? acc.merging([nth(2, s): true]) { _, new in new } : acc)
+            ((pairp(s) && xavListLen(s) == 3 && (fixnump(nth(2, s))) != nil) ? acc.merging([nth(2, s): true]) { _, new in new } : acc)
         )
     }
 }
@@ -3724,8 +3748,8 @@ private func xavT2CollectSlotIdxs(_ slots: Any?, _ acc: Any?) -> Any? {
 private func xavT2CheckOneCall(_ arch: String, _ fnName: String, _ rec: Any?, _ ac: Any?, _ imap: Any?, _ n: Int64, _ outBytes: Int64, _ pset: Any?, _ snaps: Any?, _ usedC: Any?, _ usedS: Any?) -> Any? {
     if !(pairp(rec) &&
         xavListLen(rec) >= 3 &&
-        fixnump(nth(0, rec)) != nil &&
-        fixnump(nth(2, rec)) != nil) {
+        (fixnump(nth(0, rec))) != nil &&
+        (fixnump(nth(2, rec))) != nil) {
         return (nil, fnName + ": malformed tier2-v1 call record", usedC, usedS)
     } else {
         let cidx = nth(0, rec)
@@ -3780,7 +3804,7 @@ private func xavT2CheckCallSlots(_ arch: String, _ fnName: String, _ slots: Any?
         return (true, "OK", used)
     } else {
         let s = slots.0
-        if !(pairp(s) && xavListLen(s) == 3 && fixnump(nth(0, s)) != nil && fixnump(nth(2, s)) != nil) {
+        if !(pairp(s) && xavListLen(s) == 3 && (fixnump(nth(0, s))) != nil && (fixnump(nth(2, s))) != nil) {
             return (nil, fnName + ": malformed tier2-v1 call slot entry (expected (J AIR-VID MACH-IDX))", used)
         } else {
             let j = nth(0, s)
@@ -3789,7 +3813,7 @@ private func xavT2CheckCallSlots(_ arch: String, _ fnName: String, _ slots: Any?
             let expVid = ((svmap != nil && (svmap.index(forKey: j) != nil)) ? svmap[j] : nil)
             let srcP = ((sidx >= 0 && sidx < cidx) ? xavT2OutStoreSrc(arch, imap[sidx], j) : nil)
             let tmap = ((snaps.index(forKey: sidx) != nil) ? snaps[sidx] : [:])
-            let sk = (srcP == nil ? "" : (srcP.0 == "fp" ? "f:" : "g:") + String(srcP.1))
+            let sk = (srcP == nil ? "" : ((srcP.0 == "fp" ? "f:" : "g:")) + String(srcP.1))
             let tok = ((Int64(sk.count) > 0 && (tmap.index(forKey: sk) != nil)) ? tmap[sk] : nil)
             let expTok = ((airToks.index(forKey: vid) != nil) ? airToks[vid] : nil)
             if (j < 0 || j >= mc) {
@@ -3807,7 +3831,7 @@ private func xavT2CheckCallSlots(_ arch: String, _ fnName: String, _ slots: Any?
             } else if !stringp(expTok) {
                 return (nil, fnName + "@" + String(sidx) + ": Tier-2 out slot " + String(j) + " has unmodeled AIR value '" + vid + "'", used)
             } else if !(xavT2TokMatchP(tok, expTok)) {
-                return (nil, fnName + "@" + String(sidx) + ": Tier-2 out slot " + String(j) + " stores token '" + (stringp(tok) ? tok : "<undef>") + "', expected '" + expTok + "' for '" + vid + "'", used)
+                return (nil, fnName + "@" + String(sidx) + ": Tier-2 out slot " + String(j) + " stores token '" + ((stringp(tok) ? tok : "<undef>")) + "', expected '" + expTok + "' for '" + vid + "'", used)
             } else {
                 return xavT2CheckCallSlots(
                     arch,
@@ -3947,7 +3971,7 @@ private func xavT2CheckRawMvNoTcLoop(_ arch: String, _ fnName: String, _ imap: A
                 }
             } else if (ins.0 == 71 &&
                 xavListLen(ins) >= 3 &&
-                fixnump(nth(1, ins)) != nil &&
+                (fixnump(nth(1, ins))) != nil &&
                 nth(1, ins) < 264 &&
                 (nth(1, ins) + 8) > 216) {
                 let off = nth(1, ins)
@@ -3957,7 +3981,7 @@ private func xavT2CheckRawMvNoTcLoop(_ arch: String, _ fnName: String, _ imap: A
                 return !(zeroClr != nil)
             } else if (ins.0 == 150 &&
                 xavListLen(ins) >= 3 &&
-                fixnump(nth(1, ins)) != nil &&
+                (fixnump(nth(1, ins))) != nil &&
                 nth(1, ins) < 264 &&
                 (nth(1, ins) + 8) > 216) {
                 return !(hasCall && nth(1, ins) == 224 && nth(2, ins) == 0)
@@ -3987,7 +4011,7 @@ private func xavT2AirFnNeedsEvP(_ arch: String, _ afn: Any?) -> Bool {
             return (xavT2ConvHasP(attrs, "raw-f64-v2") ||
                 xavT2ConvHasP(attrs, "raw-mv") ||
                 pairp(nth(0, acalls)) ||
-                nth(2, acalls) != nil)
+                (nth(2, acalls)) != nil)
         }
     }
 }
@@ -3996,7 +4020,7 @@ private func xavT2AirFnNeedsEvP(_ arch: String, _ afn: Any?) -> Bool {
 private func xavTier2VerifyBound(_ arch: String, _ fent: [Any], _ imap: Any?, _ afn: Any?, _ v2P: Bool, _ hasLmod: Bool, _ lblToAir: Any?) -> (Bool, String) {
     let flen = xavListLen(fent)
     let fnName = ((pairp(fent) && stringp(nth(0, fent))) ? nth(0, fent) : "?")
-    let totBytes = ((pairp(fent) && flen >= 3 && fixnump(nth(2, fent)) != nil) ? nth(2, fent) : 0)
+    let totBytes = ((pairp(fent) && flen >= 3 && (fixnump(nth(2, fent))) != nil) ? nth(2, fent) : 0)
     let needT2 = ((v2P && hasLmod) || xavT2AirFnNeedsEvP(arch, afn))
     if (flen < 7 && needT2 != nil) {
         return (nil, fnName + ": missing required (ev 1 (tier2-v1 ...)) evidence")
@@ -4065,7 +4089,7 @@ private func xavTier2VerifyBound(_ arch: String, _ fent: [Any], _ imap: Any?, _ 
                     return (nil, fnName + ": tier2-v1 layout disagrees with recomputed signature layout")
                 } else if !(mIn == expMin) {
                     return (nil, fnName + ": tier2-v1 M-IN disagrees with recomputed layout")
-                } else if nth(2, acalls) != nil {
+                } else if (nth(2, acalls)) != nil {
                     return (nil, fnName + ": forbidden Tier-2 tailcall in AIR-L")
                 } else if !(outB == expOb) {
                     return (nil, fnName + ": tier2-v1 OUT-BYTES disagrees with derived AIR-L Tier-2 calls")
@@ -4259,8 +4283,8 @@ private func xavT2CfgBlkStep(_ imap: Any?, _ i: Int64, _ end: Int64, _ need: Int
         } else if (op == 76 &&
             xavListLen(ins) >= 4 &&
             nth(1, ins) == "le" &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil &&
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil &&
             i > 0) {
             let dst = nth(2, ins)
             let src = nth(3, ins)
@@ -4282,15 +4306,15 @@ private func xavT2CfgBlkStep(_ imap: Any?, _ i: Int64, _ end: Int64, _ need: Int
         } else if (op == 3 &&
             xavListLen(ins) >= 4 &&
             nth(1, ins) == 5 &&
-            fixnump(nth(2, ins)) != nil &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(2, ins))) != nil &&
+            (fixnump(nth(3, ins))) != nil) {
             let disp = nth(2, ins)
             let src = nth(3, ins)
             let known = (defs | 12304) & 65535
             let srcOk = !((known & (1 << src)) == 0)
             let s1 = (srcOk != nil ? slots.merging([disp: true]) { _, new in new } : slots.filter { $0.key != disp })
             return xavT2CfgBlkStep(imap, i + 1, end, need, defs, s1, cand, mvmin)
-        } else if (op == 142 && xavListLen(ins) >= 4 && nth(1, ins) == 5 && fixnump(nth(2, ins)) != nil) {
+        } else if (op == 142 && xavListLen(ins) >= 4 && nth(1, ins) == 5 && (fixnump(nth(2, ins))) != nil) {
             return xavT2CfgBlkStep(
                 imap,
                 i + 1,
@@ -4303,9 +4327,9 @@ private func xavT2CfgBlkStep(_ imap: Any?, _ i: Int64, _ end: Int64, _ need: Int
             )
         } else if (op == 2 &&
             xavListLen(ins) >= 4 &&
-            fixnump(nth(1, ins)) != nil &&
+            (fixnump(nth(1, ins))) != nil &&
             nth(2, ins) == 5 &&
-            fixnump(nth(3, ins)) != nil) {
+            (fixnump(nth(3, ins))) != nil) {
             let dst = nth(1, ins)
             let disp = nth(3, ins)
             let bit = 1 << dst

@@ -78,9 +78,9 @@ private func xaeT21aValidSymP(_ s: Any?) -> Bool {
             low == "unquote" ||
             low == "unquote-splicing") {
             return nil
-        } else if (xaeStrPfxP(low, "__xa_") != nil ||
-            xaeStrPfxP(low, "__xam_") != nil ||
-            xaeStrPfxP(low, "xa-std-") != nil) {
+        } else if ((xaeStrPfxP(low, "__xa_")) != nil ||
+            (xaeStrPfxP(low, "__xam_")) != nil ||
+            (xaeStrPfxP(low, "xa-std-")) != nil) {
             return nil
         } else {
             return true
@@ -512,7 +512,7 @@ private func xaeT21aBaseTarget(_ ty: Any?, _ tpset: Any?, _ smap: Any?, _ depth:
         let hs = xaeUnbangTypeStr(ty.0)
         if (smap.index(forKey: sym("__nt_base:" + hs)) != nil) {
             return hs
-        } else if xaeT12RefineP(ty, smap, tpset) != nil {
+        } else if (xaeT12RefineP(ty, smap, tpset)) != nil {
             return xaeT21aBaseTarget(ty.0, tpset, smap, depth + 1)
         } else if (xaeLookupAlias(hs, smap)) != nil {
             let ar = xaeLookupAlias(hs, smap)
@@ -754,11 +754,11 @@ func xaeT21aErasedName(_ nm: String, _ smap: Any?) -> String {
             return String(pt.0)
         }
     } else if stringp(pt) {
-        if xaeStrPfxP(pt, "opt:") != nil {
+        if (xaeStrPfxP(pt, "opt:")) != nil {
             return "(? " + sub(pt, 4, Int64(pt.count)) + ")"
-        } else if xaeStrPfxP(pt, "tup:") != nil {
+        } else if (xaeStrPfxP(pt, "tup:")) != nil {
             return "tuple"
-        } else if xaeStrPfxP(pt, "sym:") != nil {
+        } else if (xaeStrPfxP(pt, "sym:")) != nil {
             return "'" + sub(pt, 4, Int64(pt.count))
         } else {
             return pt
@@ -791,7 +791,7 @@ func xaeT21aValidateQualSym(_ isAmp: Bool, _ tail: String, _ smap: Any?, _ intar
         if (ar != nil && ar == 0) {
             return true
         } else {
-            return xaeRaise("Type error: type " + tail + " expects " + String(ar) + (ar == 1 ? " type argument, got 0" : " type arguments, got 0"))
+            return xaeRaise("Type error: type " + tail + " expects " + String(ar) + ((ar == 1 ? " type argument, got 0" : " type arguments, got 0")))
         }
     }
 }
@@ -808,7 +808,7 @@ func xaeT21aValidateQualApp(_ isAmp: Bool, _ tail: String, _ args: Any?, _ smap:
         let ar = xaeLookupTdeclArity(tail, smap)
         let n = xaeProperListLenLoop(args, 0)
         if (ar == nil || !(n == ar)) {
-            return xaeRaise("Type error: type " + tail + " expects " + String(ar) + (ar == 1 ? " type argument, got " : " type arguments, got ") + String(n))
+            return xaeRaise("Type error: type " + tail + " expects " + String(ar) + ((ar == 1 ? " type argument, got " : " type arguments, got ")) + String(n))
         } else {
             return xaeValidateTargListPos(args, xaeLookupTdeclParams(tail, smap), nil, tail, smap, tpset, effset)
         }
@@ -871,13 +871,13 @@ func xaeT21aBangNtOkP(_ s: String, _ smap: Any?) -> Bool {
         return (stringp(pt) &&
             (xaeTypeFbipBaseP(pt) != nil ||
                 pt == "strbuf" ||
-                xaeStrPfxP(pt, "rec:") != nil ||
-                xaeStrPfxP(pt, "vecn:") != nil ||
-                xaeStrPfxP(pt, "i64vn:") != nil ||
-                xaeStrPfxP(pt, "f64vn:") != nil ||
-                xaeStrPfxP(pt, "f32vn:") != nil ||
-                xaeStrPfxP(pt, "i32vn:") != nil ||
-                xaeStrPfxP(pt, "u8vn:") != nil))
+                (xaeStrPfxP(pt, "rec:")) != nil ||
+                (xaeStrPfxP(pt, "vecn:")) != nil ||
+                (xaeStrPfxP(pt, "i64vn:")) != nil ||
+                (xaeStrPfxP(pt, "f64vn:")) != nil ||
+                (xaeStrPfxP(pt, "f32vn:")) != nil ||
+                (xaeStrPfxP(pt, "i32vn:")) != nil ||
+                (xaeStrPfxP(pt, "u8vn:")) != nil))
     }
 }
 
@@ -1018,7 +1018,7 @@ private func xaeT21aHelperNames(_ nm: String, _ smap: Any?) -> Any? {
         let fstr = stringDowncase(String(rec[2]))
         let mp = xaeSplitModPrefix(nm)
         let tl = [nm + "-" + fstr, nm + "-with-" + fstr]
-        return (mp.0 + "make-" + mp.1, (smap[sym("__nt_affine:" + nm)] != nil ? tl : (nm + "-p", tl)))
+        return (mp.0 + "make-" + mp.1, ((smap[sym("__nt_affine:" + nm)]) != nil ? tl : (nm + "-p", tl)))
     }
 }
 
@@ -1383,7 +1383,7 @@ func xaeT21nDeclTy(_ texpr: Any?, _ cx: Any?) -> Any? {
 func xaeT21nHelperTy(_ h: String, _ args: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     let smap = ctx[0]
     let mp = xaeSplitModPrefix(h)
-    let mk = (xaeStrPfxP(mp.1, "make-") != nil ? mp.0 + sub(mp.1, 5, Int64(mp.1.count)) : "")
+    let mk = ((xaeStrPfxP(mp.1, "make-")) != nil ? mp.0 + sub(mp.1, 5, Int64(mp.1.count)) : "")
     if (!(mk == "") && (smap.index(forKey: sym("__nt_base:" + mk)) != nil)) {
         if pairp((smap[sym("__nt_base:" + mk)])[0]) {
             return nil
@@ -1557,7 +1557,7 @@ func xaeT21nTopForms(_ forms: Any?, _ cx: Any?, _ acc: Any?) -> Any? {
 /// methods are rewritten under the impl's abstract context (xae-t21n-impl-cx).
 func xaeT21nTop(_ f: Any?, _ cx: Any?) -> Any? {
     let h = xaeTopHead(f)
-    if xaeImplDefHeadP((pairp(f) ? f.0 : nil)) != nil {
+    if (xaeImplDefHeadP((pairp(f) ? f.0 : nil))) != nil {
         return xaeT21nDef(f, cx)
     } else if (h == "impl" && xaeProperListP(f) != nil && pairp(f.1)) {
         if xaeT15ImplParFormP(f.1) != nil {
@@ -1578,7 +1578,7 @@ func xaeT21nTop(_ f: Any?, _ cx: Any?) -> Any? {
         h == "law" ||
         h == "bidi-law" ||
         h == "verify-theorem" ||
-        xaeStrPfxP(h, "__xa_") != nil) {
+        (xaeStrPfxP(h, "__xa_")) != nil) {
         return f
     } else {
         return xaeT21nEx(f, [:], cx)
@@ -1704,7 +1704,7 @@ func xaeT21nAbsWhere(_ ws: Any?, _ bs: Any?, _ fs: Any?) -> Any? {
 /// entry.
 func xaeT21nTrName(_ x: Any?) -> String {
     if stringp(x) {
-        if xaeStrPfxP(x, "!") != nil {
+        if (xaeStrPfxP(x, "!")) != nil {
             return ""
         } else {
             return x
@@ -2169,7 +2169,7 @@ func xaeT21nKnownTyP(_ ty: Any?, _ tn: String, _ cx: Any?) -> Bool {
     } else if (symbolp(ty) && ty != nil) {
         let h = String(ty)
         return ((cx[1].index(forKey: h) != nil) ||
-            xaeImplTargetOkP(h, cx[0][0]) != nil ||
+            (xaeImplTargetOkP(h, cx[0][0])) != nil ||
             xaeT21nConcImplP(tn, h, cx[0][2][tn, default: nil]) ||
             xaeT21nBuiltinTyP(h) ||
             (cx[5].index(forKey: h) != nil))
@@ -2181,8 +2181,8 @@ func xaeT21nKnownTyP(_ ty: Any?, _ tn: String, _ cx: Any?) -> Bool {
 /// True for a bare built-in type name, including the compiler's `| dyn:<trait>|` nominal. None is an impl target (an
 /// impl targets a primitive, struct or data name), so such a type implements no trait, as in the compiler.
 func xaeT21nBuiltinTyP(_ h: String) -> Bool {
-    return (xaeStrPfxP(h, " dyn:") != nil ||
-        xaeStrPfxP(h, "__struct_ dyn:") != nil ||
+    return ((xaeStrPfxP(h, " dyn:")) != nil ||
+        (xaeStrPfxP(h, "__struct_ dyn:")) != nil ||
         (member(
             h,
             [
@@ -2284,7 +2284,7 @@ func xaeT21nCsWalk(_ cs: Any?, _ bm: Any?, _ chk: Any?) -> Bool {
     } else if (symbolp(cs.0) && cs.0 != nil && stringDowncase(String(cs.0)) == ":where") {
         return xaeT21nWcsWalk(cs.1, bm, chk)
     } else if (pairp(cs.0) && symbolp(cs.0.0) && cs.0.0 != nil) {
-        return (chk(cs.0.1, bm[stringDowncase(String(cs.0.0)), default: nil]) != nil &&
+        return ((chk(cs.0.1, bm[stringDowncase(String(cs.0.0)), default: nil])) != nil &&
             xaeT21nCsWalk(cs.1, bm, chk))
     } else {
         return xaeT21nCsWalk(cs.1, bm, chk)
@@ -2298,7 +2298,7 @@ func xaeT21nWcsWalk(_ ws: Any?, _ bm: Any?, _ chk: Any?) -> Bool {
     } else {
         let w = ws.0
         let ta = ((pairp(w) && xaeProperListP(w) != nil && symbolp(w.0) && w.0 != nil && !(String(w.0) == "=")) ? xaeT18bStripEffArgs(w.1) : nil)
-        return ((!(pairp(ta) && ta.1 == nil) || chk([w.0], xaeT21nNorm(xaeT15SubstMany(ta.0, bm))) != nil) &&
+        return ((!(pairp(ta) && ta.1 == nil) || (chk([w.0], xaeT21nNorm(xaeT15SubstMany(ta.0, bm)))) != nil) &&
             xaeT21nWcsWalk(ws.1, bm, chk))
     }
 }
@@ -2477,8 +2477,8 @@ func xaeT21nEntTrs(_ trs: Any?, _ bt: Any?, _ cx: Any?) -> Bool {
                 if tn == "" {
                     return true
                 } else if (symbolp(bt) && bt != nil && (bs.index(forKey: String(bt)) != nil)) {
-                    return (xaeEffMemberP(tn, bs[String(bt)]) != nil ||
-                        xaeRaise("Type error: type parameter " + String(bt) + " lacks required trait constraint " + tn) != nil)
+                    return ((xaeEffMemberP(tn, bs[String(bt)])) != nil ||
+                        (xaeRaise("Type error: type parameter " + String(bt) + " lacks required trait constraint " + tn)) != nil)
                 } else if (symbolp(bt) && bt != nil) {
                     return (xaeT21nImplOkP(tn, bt, cx, 0) || xaeT21nNoImpl(bt, tn))
                 } else if (pairp(bt) && symbolp(bt.0) && bt.0 != nil) {
@@ -2501,7 +2501,7 @@ func xaeT21nEntOpen(_ trs: Any?, _ bt: Any?, _ cx: Any?) -> Bool {
 /// `xa-trmp-chk-entailed` does: the constraint `(tn d)` must be entailed (xae-t21n-entailed-p).
 func xaeT21nChkEntailed(_ tn: String, _ d: Any?, _ cx: Any?) -> Bool {
     return (xaeT21nEntailedP(tn, d, cx, 0) ||
-        xaeRaise("Type error: constraint (" + tn + " " + stringDowncase(xaeFormatSexp(xaeT21nDispTy(d))) + ") is not entailed in " + cx[6][0]) != nil)
+        (xaeRaise("Type error: constraint (" + tn + " " + stringDowncase(xaeFormatSexp(xaeT21nDispTy(d))) + ") is not entailed in " + cx[6][0])) != nil)
 }
 
 /// Entailment of constraint `(tn ty)` inside the template being rewritten, as the compiler's `xa-trmp-entailed-p`
@@ -2512,7 +2512,7 @@ func xaeT21nEntailedP(_ tn: String, _ ty: Any?, _ cx: Any?, _ d: Int64) -> Bool 
     let bs = cx[6][1]
     if d > 16 {
         return nil
-    } else if xaeEffMemberP(xaeT21nFactKey(tn, ty), cx[6][2]) != nil {
+    } else if (xaeEffMemberP(xaeT21nFactKey(tn, ty), cx[6][2])) != nil {
         return true
     } else if (symbolp(ty) && ty != nil && (bs.index(forKey: String(ty)) != nil)) {
         return xaeEffMemberP(tn, bs[String(ty)])
@@ -2816,7 +2816,7 @@ func xaeT21nGenCsChk(_ cns: Any?, _ wcons: Any?, _ b: Any?, _ cx: Any?) -> Bool 
 /// True when every call is.
 func xaeT21nGcsWalk(_ cns: Any?, _ wcons: Any?, _ b: Any?, _ chk: Any?) -> Bool {
     if pairp(cns) {
-        return ((!pairp(cns.0) || chk(cns.0.1, b[String(cns.0.0), default: nil]) != nil) &&
+        return ((!pairp(cns.0) || (chk(cns.0.1, b[String(cns.0.0), default: nil])) != nil) &&
             xaeT21nGcsWalk(cns.1, wcons, b, chk))
     } else if !pairp(wcons) {
         return true
@@ -2827,7 +2827,7 @@ func xaeT21nGcsWalk(_ cns: Any?, _ wcons: Any?, _ b: Any?, _ chk: Any?) -> Bool 
             pairp(xaeT18bStripEffArgs(w[2])) &&
             xaeT18bStripEffArgs(w[2]).1 == nil)
     }()) {
-        return (chk([wcons.0[1]], xaeT21nNorm(xaeT15SubstMany(xaeT18bStripEffArgs(wcons.0[2]).0, b))) != nil &&
+        return ((chk([wcons.0[1]], xaeT21nNorm(xaeT15SubstMany(xaeT18bStripEffArgs(wcons.0[2]).0, b)))) != nil &&
             xaeT21nGcsWalk(nil, wcons.1, b, chk))
     } else {
         return xaeT21nGcsWalk(nil, wcons.1, b, chk)
@@ -2980,7 +2980,7 @@ func xaeT21nChkPfx() -> String {
 func xaeT21nPackSlotChk(_ specs: Any?, _ otr: String, _ key: String, _ v: Any?, _ smap: Any?) -> Bool {
     if !pairp(specs) {
         return true
-    } else if !(xaeStrPfxP(String(specs.0), xaeT21nChkPfx()) != nil) {
+    } else if !((xaeStrPfxP(String(specs.0), xaeT21nChkPfx())) != nil) {
         return xaeT21nPackSlotChk(specs.1, otr, key, v, smap)
     } else {
         let pr = xaeT21nSpecParse(String(specs.0))
@@ -3142,7 +3142,7 @@ func xaeT21nStepCall(_ h: String, _ sargs0: Any?, _ ct: Any?, _ env: Any?, _ cx:
     let ptys = msig[2]
     let k = xaeProperListLenLoop(sargs0, 0)
     let si = xaeT21nSelfIdx(ptys, tp, 0)
-    if (si < 0 || !(k + 1) == xaeProperListLenLoop(ptys, 0)) {
+    if (si < 0 || !((k + 1) == xaeProperListLenLoop(ptys, 0))) {
         return (nil, nil)
     } else {
         let d = (si == k ? ct : xaeT21nTy(nth(si, sargs0), env, cx))
@@ -3178,8 +3178,8 @@ func xaeT21nScan(_ stk: Any?, _ acc: Any?) -> Any? {
             return xaeT21nScan((x.0, (x.1, rem)), acc)
         } else if (symbolp(x) &&
             x != nil &&
-            xaeStrPfxP(String(x), xaeT21nSpecPfx()) != nil &&
-            !(xaeStrPfxP(String(x), xaeT21nChkPfx()) != nil)) {
+            (xaeStrPfxP(String(x), xaeT21nSpecPfx())) != nil &&
+            !((xaeStrPfxP(String(x), xaeT21nChkPfx())) != nil)) {
             return xaeT21nScan(rem, acc.merging([String(x): true]) { _, new in new })
         } else {
             return xaeT21nScan(rem, acc)
@@ -3449,7 +3449,7 @@ func xaeT21nPackOkey(_ args: Any?) -> String {
 
 /// True for an unforgeable `pack-dyn` impl-key marker symbol.
 func xaeT21nKeySymP(_ x: Any?) -> Bool {
-    return (symbolp(x) && x != nil && xaeStrPfxP(String(x), xaeT21nKeyPfx()) != nil)
+    return (symbolp(x) && x != nil && (xaeStrPfxP(String(x), xaeT21nKeyPfx())) != nil)
 }
 
 /// True when `xs` is a non-empty proper list of unforgeable specialization symbols.
@@ -3458,7 +3458,7 @@ func xaeT21nSpecSymsP(_ xs: Any?) -> Bool {
         return nil
     } else if !pairp(xs) {
         return nil
-    } else if !(symbolp(xs.0) && xs.0 != nil && xaeStrPfxP(String(xs.0), xaeT21nSpecPfx()) != nil) {
+    } else if !(symbolp(xs.0) && xs.0 != nil && (xaeStrPfxP(String(xs.0), xaeT21nSpecPfx())) != nil) {
         return nil
     } else if xs.1 == nil {
         return true

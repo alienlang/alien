@@ -117,7 +117,7 @@ fn xal_mv_candidate(f: Val) -> Val {
         (xal_proper_list_len(f) == 6) &&
         (al_eq(head(f), sym("def")) || al_eq(head(f), sym("def-"))) &&
         symbolp(nth(1, f)) &&
-        (!(nth(1, f)).is_none()) &&
+        (!((nth(1, f)).is_none())) &&
         (xal_mv_nm(nth(3, f)) == "->")) {
         let tys = xal_mv_ret_types(nth(4, f));
         if tys.is_none() {
@@ -471,7 +471,7 @@ fn xal_mv_structs(forms: Val, s: Val, acc: Val) -> Val {
     } else {
         let c = xal_mv_candidate(head(forms));
         let tys = (if ((!c.is_none()) && al_truthy(&(xal_mv_mem(s, head(c))))) { tail(c) } else { None });
-        xal_mv_structs(tail(forms), s, if (tys.is_none() || (!(xal_mv_assoc(tys, acc)).is_none())) {
+        xal_mv_structs(tail(forms), s, if (tys.is_none() || (!((xal_mv_assoc(tys, acc)).is_none()))) {
             acc
         } else {
             cons(cons(tys, al_wrap((1 + acc.len()))), acc)
@@ -653,7 +653,7 @@ fn xal_mv_rw(e: Val, ctx: Val, tail_2: Val, d: Val) -> Val {
             cons(sym("cond"), xal_mv_rw_cond(tail(e), ctx, tail_2, d))
         } else if al_eq(h, sym("progn")) {
             cons(sym("progn"), xal_mv_rw_body(tail(e), ctx, tail_2, d))
-        } else if (al_truthy(&(tail_2)) && (!(al_at(ctx, 2)).is_none()) && (xal_mv_nm(h) == "values")) {
+        } else if (al_truthy(&(tail_2)) && (!((al_at(ctx, 2)).is_none())) && (xal_mv_nm(h) == "values")) {
             cons(xal_mv_make(al_at(ctx, 2)), xal_mv_rw_all(tail(e), ctx, d))
         } else if symbolp(h) {
             cons(h, xal_mv_rw_all(tail(e), ctx, d))

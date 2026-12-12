@@ -1919,7 +1919,7 @@ pub fn xac_symlink_p(path: Val) -> bool {
 // !caps: (!fs-ro !try)
 pub fn xac_dir_p(p: String) -> bool {
     let st = xac_try_stat(p);
-    ((!st.is_none()) && (!(nth(3, st)).is_none()))
+    ((!st.is_none()) && (!((nth(3, st)).is_none())))
 }
 
 /// Scan NUL-delimited KEY=VAL records in /proc/self/environ for an exact variable name match.
@@ -2792,7 +2792,7 @@ fn xac_mc_read_meta(path: String, key: String) -> Val {
                             tail(tail(tail(rec))).is_none() &&
                             al_truthy(&(xac_mc_str_list_p(head(rec)))) &&
                             al_truthy(&(xac_mc_str_list_p(head(tail(rec)))))) {
-                            vec![xac_mc_strs_to_set(head(rec), HashMap::new()), head(tail(rec)), (!(nth(2, rec)).is_none())]
+                            vec![xac_mc_strs_to_set(head(rec), HashMap::new()), head(tail(rec)), (!((nth(2, rec)).is_none()))]
                         } else {
                             None
                         }

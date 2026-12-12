@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 4 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 5 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xan_run_self_test/0, xan_print_help/0, xan_parse_args/2, xa_cli_main/0]).
 
@@ -228,6 +228,17 @@ xan_parse_args(Args, Opts) ->
             end
     end.
 
+%% Read a regular file under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+% local
+% !caps: (!fs-ro !try)
+% -spec xan_safe_read_file(string()) -> xan_respair().
+xan_safe_read_file(Fp) ->
+    Rd = al_try(fun() -> read_file(Fp) end),
+    case ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok)) of
+        true -> al_cons(true, al_at(Rd, 1));
+        false -> al_cons(nil, ("cannot read input file: " ++ Fp))
+    end.
+
 %% Exported CLI entrypoint dispatching help, self-test, single-file verification, and --equiv-orig equivalence modes.
 % !caps: (!io !fs-ro !try)
 xa_cli_main() ->
@@ -259,9 +270,15 @@ xa_cli_main() ->
                                         (not al_truthy(xan_regular_file_p(OrigFp)))) of
                                         true -> xan_err(("original file not found: " ++ OrigFp));
                                         false -> case (not (OrigFp =:= nil orelse OrigFp =:= [])) of
-                                            true -> OrigSrc = read_file(OrigFp),
-                                            OptSrc = read_file(Fp),
-                                            Er = xan_verify_opt_equiv(OrigSrc, OptSrc),
+                                            true -> RdOrig = xan_safe_read_file(OrigFp),
+                                            RdOpt = case al_truthy(al_car(RdOrig)) of
+                                                true -> xan_safe_read_file(Fp);
+                                                false -> RdOrig
+                                            end,
+                                            Er = case al_truthy(al_car(RdOpt)) of
+                                                true -> xan_verify_opt_equiv(al_cdr(RdOrig), al_cdr(RdOpt));
+                                                false -> RdOpt
+                                            end,
                                             Ms = xan_format_ms((sys_time_ns() - T0)),
                                             case al_null(al_car(Er)) of
                                                 true ->
@@ -283,8 +300,11 @@ xa_cli_main() ->
                                                     end,
                                                     0
                                             end;
-                                            false -> Src = read_file(Fp),
-                                            Vr = xan_verify_source(Src),
+                                            false -> Rd = xan_safe_read_file(Fp),
+                                            Vr = case al_truthy(al_car(Rd)) of
+                                                true -> xan_verify_source(al_cdr(Rd));
+                                                false -> Rd
+                                            end,
                                             Ms_1 = xan_format_ms((sys_time_ns() - T0)),
                                             case al_null(al_car(Vr)) of
                                                 true ->
@@ -360,6 +380,11 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_null(nil) -> true;
 al_null([]) -> true;

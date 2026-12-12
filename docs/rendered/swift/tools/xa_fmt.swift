@@ -59,7 +59,7 @@ func xafReadSourceSafe(_ path: String) -> Any? {
     let st = ((vecp(stR) && stR[0] == "ok") ? stR[1] : nil)
     if st == nil {
         return (nil, "cannot read " + path + ": file not found")
-    } else if nth(3, st) != nil {
+    } else if (nth(3, st)) != nil {
         return (nil, "cannot read " + path + ": is a directory")
     } else {
         let rd = xaTry({ readFile(path) })
@@ -93,7 +93,7 @@ func xafProcessFiles(_ files: XafStrlist, _ inPlace: Any?, _ checkOnly: Any?, _ 
                 let (ok, chg, out) = xafFormatSource(src, flags)
                 if ok == nil {
                     fatalError("alien-fmt parse error in " + path + ": " + chg)
-                } else if (!(src == out) && !(xafCheckCommentsPreserved(src, out) != nil)) {
+                } else if (!(src == out) && !((xafCheckCommentsPreserved(src, out)) != nil)) {
                     fatalError("alien-fmt internal error: comment drift in " + path)
                 } else if checkOnly != nil {
                     if chg != nil {
@@ -383,11 +383,11 @@ func xafStCliDiscoveryModes() -> Any? {
         stringFind(nth(2, rTuning), "discovery tuning requires", 0) >= 0 &&
         xafStSelfTestConflictP(["--discover-macros"]) != nil &&
         xafStSelfTestConflictP(["--no-letstar"]) != nil &&
-        xafStSelfTestConflictP(["--discover-prefix", "foo"]) != nil &&
-        xafStSelfTestConflictP(["--discover-min-gain", "25"]) != nil &&
+        (xafStSelfTestConflictP(["--discover-prefix", "foo"])) != nil &&
+        (xafStSelfTestConflictP(["--discover-min-gain", "25"])) != nil &&
         nth(0, rEmpty) == 2 &&
         stringFind(nth(2, rEmpty), "at least one input file is required", 0) >= 0)
-    print((ok != nil ? "  [PASS] " : "[FAIL] ") + "cli-discovery-modes-and-empty-check")
+    print(((ok != nil ? "  [PASS] " : "[FAIL] ")) + "cli-discovery-modes-and-empty-check")
     return ok
 }
 

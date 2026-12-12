@@ -48,7 +48,7 @@ private func xarT15TestTryRender(_ src: String, _ lang: String) -> Any? {
 private func xarT15TestHasList(_ hay: String, _ needles: Any?) -> Bool {
     if needles == nil {
         return true
-    } else if xarStrContainsP(hay, needles.0) != nil {
+    } else if (xarStrContainsP(hay, needles.0)) != nil {
         return xarT15TestHasList(hay, needles.1)
     } else {
         return nil
@@ -57,7 +57,7 @@ private func xarT15TestHasList(_ hay: String, _ needles: Any?) -> Bool {
 
 /// Confirm that internal Wave-T15 resolution markers never leak into target code.
 private func xarT15TestNoMarkersP(_ out: String) -> Bool {
-    return (Int64(out.count) > 0 && xarStMHasNone(out, "__xar_t15_call", "__xar_t15_generic") != nil)
+    return (Int64(out.count) > 0 && (xarStMHasNone(out, "__xar_t15_call", "__xar_t15_generic")) != nil)
 }
 
 /// Type-check rendered TypeScript with `tsc --noEmit --strict` when installed, else emit `[SKIP]`.
@@ -92,7 +92,7 @@ private func xarT15TestRunRust(_ td: Any?, _ stem: String, _ hdr: String, _ rs: 
     } else {
         let src = xarPathJoin(td, stem + ".rs")
         let exe = xarPathJoin(td, stem + "_bin")
-        let full = (Int64(hdr.count) > 0 ? hdr + "\n" : "") + rs + "\n" + tail + "\n"
+        let full = ((Int64(hdr.count) > 0 ? hdr + "\n" : "")) + rs + "\n" + tail + "\n"
         let _w = writeFile(src, full)
         let cr = sysExec([rc, "--edition=2021", "-o", exe, src], "")
         xarSafeUnlink(src)
@@ -234,26 +234,26 @@ private func xarT15TestConvTextOk(_ py: String, _ js: String, _ ts: String, _ rs
         xarT15TestNoMarkersP(go) &&
         xarT15TestNoMarkersP(erl) &&
         xarT15TestNoMarkersP(cpp) &&
-        xarHasAll(py, "Protocol", "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool") != nil &&
-        xarHasAll(js, "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool") != nil &&
-        xarHasAll(ts, "interface Convert", "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool") != nil &&
-        xarHasAll(
+        (xarHasAll(py, "Protocol", "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool")) != nil &&
+        (xarHasAll(js, "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool")) != nil &&
+        (xarHasAll(ts, "interface Convert", "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool")) != nil &&
+        (xarHasAll(
             rs,
             "pub trait Convert",
             "impl Convert<String> for i64",
             "impl Convert<f64> for i64",
             "impl Convert<bool> for i64"
-        ) != nil &&
-        xarHasAll(go, "type Convert[", "interface") != nil &&
-        xarHasAll(erl, "convert_i64_str", "convert_i64_f64", "convert_i64_bool") != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(go, "type Convert[", "interface")) != nil &&
+        (xarHasAll(erl, "convert_i64_str", "convert_i64_f64", "convert_i64_bool")) != nil &&
+        (xarHasAll(
             cpp,
             "struct Convert",
             "template <>",
             "Convert<int64_t, std::string>",
             "Convert<int64_t, double>",
             "Convert<int64_t, bool>"
-        ) != nil)
+        )) != nil)
 }
 
 /// Build the Rust main driver exercising all Convert impls and return-only call sites.
@@ -372,20 +372,20 @@ private func xarT15TestSeqTextOk(_ py: String, _ js: String, _ ts: String, _ rs:
         xarT15TestNoMarkersP(go) &&
         xarT15TestNoMarkersP(erl) &&
         xarT15TestNoMarkersP(cpp) &&
-        xarHasAll(py, "Seq", "Elem", "Seq_str", "Seq_i64") != nil &&
-        xarHasAll(js, "Seq_str", "Seq_i64") != nil &&
-        xarHasAll(ts, "interface Seq", "Seq_str", "Seq_i64") != nil &&
-        xarHasAll(
+        (xarHasAll(py, "Seq", "Elem", "Seq_str", "Seq_i64")) != nil &&
+        (xarHasAll(js, "Seq_str", "Seq_i64")) != nil &&
+        (xarHasAll(ts, "interface Seq", "Seq_str", "Seq_i64")) != nil &&
+        (xarHasAll(
             rs,
             "pub trait Seq",
             "type Elem;",
             "type Elem = i64;",
             "type Elem = String;",
             "<C as Seq>::Elem"
-        ) != nil &&
-        xarHasAll(go, "type Seq[", "interface") != nil &&
-        xarHasAll(erl, "seq_head_str", "seq_head_i64", "Elem") != nil &&
-        xarHasAll(cpp, "struct Seq", "using Elem = int64_t;", "using Elem = std::string;") != nil)
+        )) != nil &&
+        (xarHasAll(go, "type Seq[", "interface")) != nil &&
+        (xarHasAll(erl, "seq_head_str", "seq_head_i64", "Elem")) != nil &&
+        (xarHasAll(cpp, "struct Seq", "using Elem = int64_t;", "using Elem = std::string;")) != nil)
 }
 
 /// Self-test: associated types Seq/Elem and :where constraints across all 10 targets with live execution.
@@ -598,25 +598,25 @@ private func xarT15TestRecTextOk(_ py: String, _ js: String, _ ts: String, _ rs:
         xarT15TestNoMarkersP(go) &&
         xarT15TestNoMarkersP(erl) &&
         xarT15TestNoMarkersP(cpp) &&
-        xarHasAll(
+        (xarHasAll(
             py,
             "Annotated[dict[_AlSym, Any], \"record :host",
             ":timeout",
             "Annotated[dict[Any, Any], \"record :host",
             "open",
             "@unique"
-        ) != nil &&
-        xarHasAll(js, "Map<symbol, *>", "@unique") != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(js, "Map<symbol, *>", "@unique")) != nil &&
+        (xarHasAll(
             ts,
             "AlRecord<{ \":host\": string; \":note\"?: string | null; \":port\": bigint; \":timeout\"?: bigint | null; \":tls\": boolean | null }>",
             "ReadonlyMap<unknown, unknown>",
             "/** @unique */"
-        ) != nil &&
-        xarHasAll(rs, "HashMap<Val, Val> /* record {:host: String", "/* record {:host: String} open */") != nil &&
-        xarHasAll(go, "map[any]any /* record {:host string", "/* record {:host string} open */") != nil &&
-        xarHasAll(erl, "#{':host' := string()", "':timeout' => integer()", "_ => term()") != nil &&
-        xarHasAll(cpp, "AlMap /* record {:host: std::string", "/* record {:host: std::string} open */") != nil)
+        )) != nil &&
+        (xarHasAll(rs, "HashMap<Val, Val> /* record {:host: String", "/* record {:host: String} open */")) != nil &&
+        (xarHasAll(go, "map[any]any /* record {:host string", "/* record {:host string} open */")) != nil &&
+        (xarHasAll(erl, "#{':host' := string()", "':timeout' => integer()", "_ => term()")) != nil &&
+        (xarHasAll(cpp, "AlMap /* record {:host: std::string", "/* record {:host: std::string} open */")) != nil)
 }
 
 /// Build the Rust driver exercising closed, open (with numeric key), row-polymorphic, and unique records.
@@ -747,7 +747,7 @@ private func xarT15TestDiagRaisesAll(_ src: String, _ langs: Any?, _ needle: Str
         return true
     } else {
         let (ok, msg) = xarT15TestTryRender(src, langs.0)
-        if (!(ok != nil) && xarStrContainsP(msg, needle) != nil) {
+        if (!(ok != nil) && (xarStrContainsP(msg, needle)) != nil) {
             return xarT15TestDiagRaisesAll(src, langs.1, needle)
         } else {
             return nil
@@ -820,16 +820,16 @@ private func xarT15TestRecordCalls() -> Bool {
     let check = { (src) in
         return xarAllP(langs, { (lang) in xarT15TestNoMarkersP(xarT15TestRender(src, lang)) })
     }
-    return (xarStReport(
+    return ((xarStReport(
             "t15-record-refinement-call",
             check(portSrc),
             "refinement binder shares its alias name"
-        ) != nil &&
-        xarStReport(
+        )) != nil &&
+        (xarStReport(
             "t15-record-row-call",
             check(rowSrc),
             "row-polymorphic record call across all 10 targets"
-        ) != nil)
+        )) != nil)
 }
 
 /// Check that C++ aliases and flattened witness names get an explicit collision diagnostic.

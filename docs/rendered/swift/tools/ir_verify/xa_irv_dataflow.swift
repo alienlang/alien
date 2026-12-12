@@ -1376,9 +1376,9 @@ func xavInstRwMasks(_ ins: Any?) -> Any? {
         return (xavBitm(d) | xavBitm(s), xavBitm(d), 0, 0)
     case 77:
         return (xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0, 0)
-    case 79, 92:
+    case 79, 92, 259:
         return (xavBitm(xavI2(ins)), 0, 0, xavBitm(xavI1(ins)))
-    case 80, 84, 93, 132:
+    case 80, 84, 93, 132, 260:
         return (0, xavBitm(xavI1(ins)), xavBitm(xavI2(ins)), 0)
     case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134:
         return (xavBitm(xavI2(ins)), 0, 0, xavBitm(xavI1(ins)))
@@ -1433,7 +1433,7 @@ func xavInstRwMasks(_ ins: Any?) -> Any? {
         } else {
             return (0, 0, xavBitm(s1) | xavBitm(s2), xavBitm(d))
         }
-    case 164, 165, 166, 167, 173, 214, 225, 226:
+    case 164, 165, 166, 167, 173, 214, 225, 226, 253, 254, 255, 256, 258:
         return (0, 0, xavBitm(xavI2(ins)), xavBitm(xavI1(ins)))
     case 168:
         let d = xavI1(ins)
@@ -1451,7 +1451,7 @@ func xavInstRwMasks(_ ins: Any?) -> Any? {
         return (0, 0, xavBitm(d) | xavBitm(s), xavBitm(d))
     case 171:
         return (xavBitm(xavI2(ins)), 0, 0, xavBitm(xavI1(ins)))
-    case 172, 174:
+    case 172, 174, 249, 250, 251, 252, 257:
         return (0, 0, xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)), xavBitm(xavI1(ins)))
     case 175, 176:
         return (0, 0, xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)))
@@ -1731,21 +1731,21 @@ func xavMemAccessInfo(_ ins: Any?) -> Any? {
 func xavStaticDataTagP(_ lbl: Any?, _ tag: Int64, _ codeLbls: XaiStrSet) -> Bool {
     if (!stringp(lbl) ||
         (codeLbls != nil && (codeLbls.index(forKey: xavLblKey(lbl)) != nil)) ||
-        xavAmirUserNsP(lbl, "xfn_") != nil ||
-        xavAmirUserNsP(lbl, "xfn:") != nil ||
+        (xavAmirUserNsP(lbl, "xfn_")) != nil ||
+        (xavAmirUserNsP(lbl, "xfn:")) != nil ||
         lbl == "rt_clo_name" ||
         lbl == "rt_clo_name_in_table") {
         return nil
     } else {
         switch tag {
         case 2:
-            return (xavAmirUserNsP(lbl, "xstr_") != nil || xavAmirUserNsP(lbl, "xbx_db_") != nil)
+            return ((xavAmirUserNsP(lbl, "xstr_")) != nil || (xavAmirUserNsP(lbl, "xbx_db_")) != nil)
         case 4:
-            return (xavAmirUserNsP(lbl, "xclo_") != nil ||
-                xavAmirUserNsP(lbl, "xclo:") != nil ||
-                xavStrStartsWithP(lbl, "rt_clo_") != nil)
+            return ((xavAmirUserNsP(lbl, "xclo_")) != nil ||
+                (xavAmirUserNsP(lbl, "xclo:")) != nil ||
+                (xavStrStartsWithP(lbl, "rt_clo_")) != nil)
         case 5:
-            return (xavAmirUserNsP(lbl, "xbx_df64_") != nil || xavAmirUserNsP(lbl, "xbx_dtv_") != nil)
+            return ((xavAmirUserNsP(lbl, "xbx_df64_")) != nil || (xavAmirUserNsP(lbl, "xbx_dtv_")) != nil)
         default:
             return nil
         }
@@ -1758,9 +1758,9 @@ func xavRripNonfxLblP(_ lbl: Any?) -> Any? {
     return (stringp(lbl) &&
         (lbl == "rt_val_t" ||
             lbl == "rt_val_empty_str" ||
-            xavAmirUserNsP(lbl, "xsym_") != nil ||
-            xavAmirUserNsP(lbl, "xbig_") != nil ||
-            xavAmirUserNsP(lbl, "xq_") != nil))
+            (xavAmirUserNsP(lbl, "xsym_")) != nil ||
+            (xavAmirUserNsP(lbl, "xbig_")) != nil ||
+            (xavAmirUserNsP(lbl, "xq_")) != nil))
 }
 
 /// Runtime helpers known to return non-fixnum tagged pointers (never fixnums)
@@ -1783,7 +1783,7 @@ func xavRtNonfxRetP(_ tgt: Any?) -> Any? {
 func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: Int64, _ rsp: Int64, _ framed: Bool, _ nslots: Int64, _ vk: Int64, _ rslots: XaiRslotsMap, _ r10Alloc: Bool, _ nfx: Int64, _ codeLbls: XaiStrSet, _ fpm: XaiFpMap) -> Any? {
     let op = ins.0
     switch op {
-    case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 177, 183, 235, 236, 245, 246, 247:
+    case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 177, 183, 235, 236, 245, 246, 247, 260:
         let d = xavI1(ins)
         return (xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
     case 53:
@@ -1799,7 +1799,7 @@ func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: I
             xavI1(prevIns) == dst &&
             xavI2(prevIns) == cnt &&
             xavVkGet(prevVk, dst) == 1 &&
-            !(xavNfxP(prevNfx, dst) != nil))
+            !((xavNfxP(prevNfx, dst)) != nil))
         if cnt == 0 {
             return (vk, rslots, nfx)
         } else if isPow2Mod != nil {
@@ -1819,7 +1819,7 @@ func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: I
                 return cur
             } else if cnt >= 3 {
                 return 1
-            } else if (cur == 2 || xavNfxP(nfx, dst) != nil) {
+            } else if (cur == 2 || (xavNfxP(nfx, dst)) != nil) {
                 return 2
             } else if cur == 1 {
                 return 1
@@ -1841,7 +1841,7 @@ func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: I
         let k = ({
             if (imm & 7) == 0 {
                 return 1
-            } else if (sk == 2 || xavNfxP(nfx, src) != nil) {
+            } else if (sk == 2 || (xavNfxP(nfx, src)) != nil) {
                 return 2
             } else if sk == 1 {
                 return 1
@@ -1957,7 +1957,7 @@ private func xavUpdateVkindMem(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
                 let sk = xavVkGet(vk, src)
                 if (sk == 2 || sk == 0) {
                     return (vk, xavRsPut(rslots, roff, true), nfx)
-                } else if xavNfxP(nfx, src) != nil {
+                } else if (xavNfxP(nfx, src)) != nil {
                     return (vk, xavRsPut(rslots, roff, "nfx"), nfx)
                 } else {
                     return (vk, xavRsDel(rslots, roff), nfx)
@@ -2027,7 +2027,7 @@ private func xavUpdateVkindMem(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
                 let rt = xavRsGet(rslots, roff)
                 return (rt == "nfx" || rt == "nfx-nil")
             }()))
-        let dnfx = (op == 74 ? (ln != nil || xavNfxP(nfx, 0) != nil) : ln)
+        let dnfx = (op == 74 ? (ln != nil || (xavNfxP(nfx, 0)) != nil) : ln)
         let nrslots = (fp != nil ? xavTaintStoreRange(roff, roff + 8, rslots) : rslots)
         return (xavVkSet(vk, d, dk), nrslots, xavNfxPut(nfx, d, dnfx))
     case 96, 98, 107, 115, 122, 128, 151:
@@ -2103,7 +2103,7 @@ private func xavUpdateVkindMem(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
                 vk,
                 d,
                 ({
-                    if (dk == 2 || sk == 2 || xavNfxP(nfx, d) != nil || xavNfxP(nfx, s) != nil) {
+                    if (dk == 2 || sk == 2 || (xavNfxP(nfx, d)) != nil || (xavNfxP(nfx, s)) != nil) {
                         return 2
                     } else if (dk == 1 && sk == 1) {
                         return 1
@@ -2125,7 +2125,7 @@ private func xavUpdateVkindMem(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
             vk,
             d,
             ({
-                if (dk == 2 || sk == 2 || xavNfxP(nfx, d) != nil || xavNfxP(nfx, s) != nil) {
+                if (dk == 2 || sk == 2 || (xavNfxP(nfx, d)) != nil || (xavNfxP(nfx, s)) != nil) {
                     return 2
                 } else if (dk == 1 && sk == 1) {
                     return 1
@@ -2172,17 +2172,17 @@ private func xavUpdateVkindAlu(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
                     ({
                         let pk = xavVkGet(prevVk, d)
                         return ((pk == 1 || pk == 3) &&
-                            !(xavNfxP(prevNfx, d) != nil) &&
+                            !((xavNfxP(prevNfx, d)) != nil) &&
                             (sk == 1 || sk == 3) &&
-                            !(xavNfxP(nfx, s) != nil))
+                            !((xavNfxP(nfx, s)) != nil))
                     }())) ||
                 (nth(1, prevIns) == s &&
                     ({
                         let pk = xavVkGet(prevVk, s)
                         return ((pk == 1 || pk == 3) &&
-                            !(xavNfxP(prevNfx, s) != nil) &&
+                            !((xavNfxP(prevNfx, s)) != nil) &&
                             (dk == 1 || dk == 3) &&
-                            !(xavNfxP(nfx, d) != nil))
+                            !((xavNfxP(nfx, d)) != nil))
                     }()))))
         return (xavVkSet(
             vk,
@@ -2194,7 +2194,7 @@ private func xavUpdateVkindAlu(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
                     return xavImulImmKind(nth(2, prevIns))
                 } else if xavImmMovP(prevIns, d, s) {
                     return xavImulImmKind(nth(2, prevIns))
-                } else if (dk == 2 || sk == 2 || xavNfxP(nfx, d) != nil || xavNfxP(nfx, s) != nil) {
+                } else if (dk == 2 || sk == 2 || (xavNfxP(nfx, d)) != nil || (xavNfxP(nfx, s)) != nil) {
                     return 2
                 } else if (dk == 1 && sk == 1) {
                     return 1
@@ -2207,7 +2207,7 @@ private func xavUpdateVkindAlu(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
         let d = nth(1, ins)
         let dk = xavVkGet(vk, d)
         let k = ({
-            if (dk == 2 || xavNfxP(nfx, d) != nil) {
+            if (dk == 2 || (xavNfxP(nfx, d)) != nil) {
                 return 2
             } else if dk == 1 {
                 return 1
@@ -2245,7 +2245,7 @@ private func xavUpdateVkindAlu(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
     case 76:
         let d = nth(2, ins)
         let s = nth(3, ins)
-        return (xavVkSet(vk, d, xavVkJoin1(xavVkGet(vk, d), xavVkGet(vk, s))), rslots, xavNfxPut(nfx, d, (xavNfxP(nfx, d) != nil || xavNfxP(nfx, s) != nil)))
+        return (xavVkSet(vk, d, xavVkJoin1(xavVkGet(vk, d), xavVkGet(vk, s))), rslots, xavNfxPut(nfx, d, ((xavNfxP(nfx, d)) != nil || (xavNfxP(nfx, s)) != nil)))
     case 54, 55:
         return (xavVkSet(xavVkSet(xavVkSet(vk, 1, 2), 6, 2), 7, 2), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 1), 6), 7))
     case 243, 244:
@@ -2255,8 +2255,8 @@ private func xavUpdateVkindAlu(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
         let k = ({
             if (xavVkGet(vk, 0) == 2 ||
                 xavVkGet(vk, r) == 2 ||
-                xavNfxP(nfx, 0) != nil ||
-                xavNfxP(nfx, r) != nil) {
+                (xavNfxP(nfx, 0)) != nil ||
+                (xavNfxP(nfx, r)) != nil) {
                 return 2
             } else {
                 return 3
@@ -2304,7 +2304,7 @@ func xavGprWriteSuperset(_ ins: [Any]) -> Int64 {
         return 16
     case 19:
         return xavBitm(xavI1(ins)) | 16
-    case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 248, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 230, 231, 232, 234, 237, 239, 240, 241, 242:
+    case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 248, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 230, 231, 232, 234, 237, 239, 240, 241, 242, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259:
         return 0
     default:
         let (_r, wm, _xr, _xw) = xavAmirRwMasks(ins)
@@ -2504,7 +2504,7 @@ func xavImplIdiomW(_ imap: XaiInstVec, _ lo: Int64, _ idx: Int64, _ f: Int64) ->
 /// True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
 private func xavSlotEqPureOpP(_ op: Int64) -> Bool {
     switch op {
-    case 0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 34, 35, 36, 38, 40, 42, 44, 52, 56, 60, 63, 69, 70, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 99, 100, 101, 102, 114, 116, 117, 118, 119, 120, 135, 139, 140, 141, 143, 145, 148, 152, 153, 154, 155, 156, 157, 163, 168, 169, 170, 179, 180, 181, 184, 185, 187, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206, 245, 246, 247:
+    case 0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 34, 35, 36, 38, 40, 42, 44, 52, 56, 60, 63, 69, 70, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 99, 100, 101, 102, 114, 116, 117, 118, 119, 120, 135, 139, 140, 141, 143, 145, 148, 152, 153, 154, 155, 156, 157, 163, 168, 169, 170, 179, 180, 181, 184, 185, 187, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206, 245, 246, 247, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260:
         return true
     default:
         return nil
@@ -3101,14 +3101,14 @@ private func xavZeroGuardShape(_ imap: XaiInstVec, _ s: Int64, _ i0: Int64) -> (
         numberp(nth(1, ins1)) &&
         numberp(nth(2, ins1)) &&
         !(f64p(nth(2, ins1))) &&
-        xavI32OkP(nth(2, ins1)) != nil &&
+        (xavI32OkP(nth(2, ins1))) != nil &&
         (nth(2, ins1) & 7) == 0) {
         return (nth(1, ins1), cc0, true)
     } else if (op1 == 31 &&
         numberp(nth(1, ins1)) &&
         numberp(nth(2, ins1)) &&
         !(f64p(nth(2, ins1))) &&
-        xavI32OkP(nth(2, ins1)) != nil) {
+        (xavI32OkP(nth(2, ins1))) != nil) {
         return (nth(1, ins1), cc0, nil)
     } else if (op1 == 141 && numberp(nth(1, ins1)) && (i0 - 2) >= s) {
         let ins2 = imap[i0 - 2]
@@ -3190,7 +3190,7 @@ func xavNonnilGuardEdge(_ imap: XaiInstVec, _ s: Int64, _ e: Int64, _ l2b: XaiSt
                 numberp(nth(1, ins1)) &&
                 numberp(nth(2, ins1)) &&
                 !(f64p(nth(2, ins1))) &&
-                xavI32OkP(nth(2, ins1)) != nil) {
+                (xavI32OkP(nth(2, ins1))) != nil) {
                 return nth(1, ins1)
             } else {
                 return -1
@@ -3525,9 +3525,10 @@ func xavA64HpPreStep(_ ins: [Any], _ hpPre: XaiIntIntMap, _ consts: XaiIntIntMap
             } else if (op == "ubfm" &&
                 fixnump(xavI3(ins)) != nil &&
                 fixnump(xavI4(ins)) != nil &&
-                xavI3(ins) >= 33 &&
+                xavI3(ins) >= 1 &&
                 xavI3(ins) <= 61 &&
-                xavI3(ins) == (xavI4(ins) + 1)) {
+                xavI4(ins) >= 0 &&
+                xavI4(ins) < xavI3(ins)) {
                 return xavBit(rd)
             } else if (op == "mov-rr" &&
                 fixnump(xavI2(ins)) != nil &&
@@ -3710,8 +3711,8 @@ private func xavA64ImapFind(_ entries: [Any], _ idx: Int64) -> Any {
         let e = entries.0
         if (pairp(e) &&
             xavListLen(e) >= 5 &&
-            fixnump(nth(3, e)) != nil &&
-            fixnump(nth(4, e)) != nil &&
+            (fixnump(nth(3, e))) != nil &&
+            (fixnump(nth(4, e))) != nil &&
             nth(3, e) <= idx &&
             idx < nth(4, e)) {
             return (nth(0, e), nth(1, e))
@@ -3732,7 +3733,7 @@ private func xavA64ScanXstrFn(_ insts: [Any], _ idx: Int64, _ entries: [Any], _ 
             ins.0 == "adr-lbl-add" &&
             xavI3(ins) == 2 &&
             stringp(xavI2(ins)) &&
-            xavAmirUserNsP(xavI2(ins), "xstr_") != nil) {
+            (xavAmirUserNsP(xavI2(ins), "xstr_")) != nil) {
             let lbl = xavI2(ins)
             let loc = xavA64ImapFind(entries, idx)
             let bl = ({
@@ -3796,7 +3797,7 @@ private func xavA64InstsHasXstrP(_ insts: [Any], _ fl: Int64) -> Bool {
             if (op == "adr-lbl-add" &&
                 xavI3(ins) == 2 &&
                 stringp(xavI2(ins)) &&
-                xavAmirUserNsP(xavI2(ins), "xstr_") != nil) {
+                (xavAmirUserNsP(xavI2(ins), "xstr_")) != nil) {
                 return fl | 1
             } else if ((op == "add-i" && fixnump(xavI3(ins)) != nil && xavI3(ins) >= 14) ||
                 op == "add-i12" ||
@@ -4054,7 +4055,7 @@ func xavA64SaSpoffStore(_ op: String, _ ins: [Any], _ spRel: Int64, _ spOff: Any
             xavI2(ins) == 29 &&
             xavI3(ins) < 0 &&
             fixnump(xavI1(ins)) != nil &&
-            xavA64TcmNt5P(tcm, xavI1(ins)) != nil &&
+            (xavA64TcmNt5P(tcm, xavI1(ins))) != nil &&
             !((xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5) & 1024) == 0)) {
             return (so1a == nil ? [:] : so1a).merging([380: xavI3(ins)]) { _, new in new }
         } else if (op == "stp-off" && xavI3(ins) == 29 && fixnump(xavI4(ins)) != nil && xavI4(ins) < 0) {

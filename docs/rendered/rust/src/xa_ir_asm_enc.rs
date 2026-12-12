@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 247 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -287,7 +287,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 | 132 | 133 | 161 | 162 => {
             5
         }
-        112 => {
+        112 | 253 | 254 | 255 | 257 | 258 => {
             6
         }
         120 => {
@@ -348,7 +348,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 8
             }
         }
-        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 | 212 | 213 | 214 => {
+        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 | 212 | 213 | 214 | 249 | 250 | 251 | 252 | 256 | 259 | 260 => {
             5
         }
         168 => {
@@ -838,35 +838,65 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         81 => {
             xa_enc_movdquxm_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
-        82 => {
-            xa_enc_xx_raw(102, 116, nth(1, ins), nth(2, ins), acc)
-        }
-        83 => {
-            xa_enc_xx_raw(102, 235, nth(1, ins), nth(2, ins), acc)
+        82 | 83 | 85 | 91 | 99 | 100 | 101 | 102 => {
+            xa_enc_xx_raw(102, {
+                match op {
+                    82 => {
+                        116
+                    }
+                    83 => {
+                        235
+                    }
+                    85 => {
+                        108
+                    }
+                    91 => {
+                        46
+                    }
+                    99 => {
+                        88
+                    }
+                    100 => {
+                        89
+                    }
+                    101 => {
+                        20
+                    }
+                    _ => {
+                        21
+                    }
+                }
+            }, nth(1, ins), nth(2, ins), acc)
         }
         84 => {
             xa_enc_pmovmskb_raw(nth(1, ins), nth(2, ins), acc)
         }
-        85 => {
-            xa_enc_xx_raw(102, 108, nth(1, ins), nth(2, ins), acc)
-        }
-        86 => {
-            xa_enc_xx_raw(242, 88, nth(1, ins), nth(2, ins), acc)
-        }
-        87 => {
-            xa_enc_xx_raw(242, 92, nth(1, ins), nth(2, ins), acc)
-        }
-        88 => {
-            xa_enc_xx_raw(242, 89, nth(1, ins), nth(2, ins), acc)
-        }
-        89 => {
-            xa_enc_xx_raw(242, 94, nth(1, ins), nth(2, ins), acc)
-        }
-        90 => {
-            xa_enc_xx_raw(242, 81, nth(1, ins), nth(2, ins), acc)
-        }
-        91 => {
-            xa_enc_xx_raw(102, 46, nth(1, ins), nth(2, ins), acc)
+        86 | 87 | 88 | 89 | 90 | 94 | 117 => {
+            xa_enc_xx_raw(242, {
+                match op {
+                    86 => {
+                        88
+                    }
+                    87 => {
+                        92
+                    }
+                    88 => {
+                        89
+                    }
+                    89 => {
+                        94
+                    }
+                    90 => {
+                        81
+                    }
+                    94 => {
+                        16
+                    }
+                    _ => {
+                        90
+                    }
+                }
+            }, nth(1, ins), nth(2, ins), acc)
         }
         92 => {
             xa_enc_pfx_rexw_xr_raw(242, 42, nth(1, ins), nth(2, ins), acc)
@@ -874,32 +904,35 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         93 => {
             xa_enc_cvttsd2si_raw(nth(1, ins), nth(2, ins), acc)
         }
-        94 => {
-            xa_enc_xx_raw(242, 16, nth(1, ins), nth(2, ins), acc)
+        95 | 97 | 114 => {
+            xa_enc_pfx_xmem_raw({
+                match op {
+                    95 => {
+                        242
+                    }
+                    97 => {
+                        102
+                    }
+                    _ => {
+                        243
+                    }
+                }
+            }, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
-        95 => {
-            xa_enc_pfx_xmem_raw(242, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        }
-        96 => {
-            xa_enc_pfx_xmem_raw(242, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        }
-        97 => {
-            xa_enc_pfx_xmem_raw(102, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        }
-        98 => {
-            xa_enc_pfx_xmem_raw(102, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        }
-        99 => {
-            xa_enc_xx_raw(102, 88, nth(1, ins), nth(2, ins), acc)
-        }
-        100 => {
-            xa_enc_xx_raw(102, 89, nth(1, ins), nth(2, ins), acc)
-        }
-        101 => {
-            xa_enc_xx_raw(102, 20, nth(1, ins), nth(2, ins), acc)
-        }
-        102 => {
-            xa_enc_xx_raw(102, 21, nth(1, ins), nth(2, ins), acc)
+        96 | 98 | 115 => {
+            xa_enc_pfx_xmem_raw({
+                match op {
+                    96 => {
+                        242
+                    }
+                    98 => {
+                        102
+                    }
+                    _ => {
+                        243
+                    }
+                }
+            }, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
         }
         103 => {
             cons(xa_pk2(15, 162), acc)
@@ -916,11 +949,20 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         107 => {
             xa_enc_vex_ymem_raw(1, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
         }
-        108 => {
-            xa_enc_vex_yyy_raw(1, 0, 88, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        }
-        109 => {
-            xa_enc_vex_yyy_raw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        108 | 109 | 113 => {
+            xa_enc_vex_yyy_raw(1, 0, {
+                match op {
+                    108 => {
+                        88
+                    }
+                    109 => {
+                        89
+                    }
+                    _ => {
+                        239
+                    }
+                }
+            }, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         110 => {
             xa_enc_vex_rrr_pp_raw(2, 1, 1, (if (nth(4, ins) == 0) { 0 } else { 1 }), 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -931,26 +973,20 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         112 => {
             xa_enc_vextractf128_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
-        113 => {
-            xa_enc_vex_yyy_raw(1, 0, 239, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        }
-        114 => {
-            xa_enc_pfx_xmem_raw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        }
-        115 => {
-            xa_enc_pfx_xmem_raw(243, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        }
-        116 => {
-            xa_enc_xx_raw(243, 90, nth(1, ins), nth(2, ins), acc)
-        }
-        117 => {
-            xa_enc_xx_raw(242, 90, nth(1, ins), nth(2, ins), acc)
-        }
-        118 => {
-            xa_enc_xx_raw(243, 88, nth(1, ins), nth(2, ins), acc)
-        }
-        119 => {
-            xa_enc_xx_raw(243, 89, nth(1, ins), nth(2, ins), acc)
+        116 | 118 | 119 => {
+            xa_enc_xx_raw(243, {
+                match op {
+                    116 => {
+                        90
+                    }
+                    118 => {
+                        88
+                    }
+                    _ => {
+                        89
+                    }
+                }
+            }, nth(1, ins), nth(2, ins), acc)
         }
         120 => {
             xa_enc_idxop_disp_raw(1, 99, nth(1, ins), nth(2, ins), nth(3, ins), 2, xa_idx_disp(ins), acc)
@@ -1059,17 +1095,110 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         151 => {
             xa_enc_pfx_xmem_raw(243, 127, nth(3, ins), nth(1, ins), nth(2, ins), acc)
         }
-        152 => {
-            xa_enc_xx_raw(102, 111, nth(1, ins), nth(2, ins), acc)
+        152 | 153 | 154 | 168 | 179 | 181 | 192 | 193 | 194 | 195 | 199 | 201 | 203 | 204 | 205 | 206 | 208 | 209 => {
+            xa_enc_xx_raw(102, {
+                match op {
+                    152 => {
+                        111
+                    }
+                    153 => {
+                        109
+                    }
+                    154 => {
+                        254
+                    }
+                    168 => {
+                        239
+                    }
+                    179 => {
+                        252
+                    }
+                    181 => {
+                        100
+                    }
+                    192 => {
+                        212
+                    }
+                    193 => {
+                        251
+                    }
+                    194 => {
+                        92
+                    }
+                    195 => {
+                        219
+                    }
+                    199 => {
+                        250
+                    }
+                    201 => {
+                        93
+                    }
+                    203 => {
+                        95
+                    }
+                    204 => {
+                        102
+                    }
+                    205 => {
+                        244
+                    }
+                    206 => {
+                        98
+                    }
+                    208 => {
+                        94
+                    }
+                    _ => {
+                        81
+                    }
+                }
+            }, nth(1, ins), nth(2, ins), acc)
         }
-        153 => {
-            xa_enc_xx_raw(102, 109, nth(1, ins), nth(2, ins), acc)
+        169 | 170 | 198 | 200 | 202 => {
+            xa_enc_0f_xx_raw({
+                match op {
+                    169 => {
+                        88
+                    }
+                    170 => {
+                        89
+                    }
+                    198 => {
+                        92
+                    }
+                    200 => {
+                        93
+                    }
+                    _ => {
+                        95
+                    }
+                }
+            }, nth(1, ins), nth(2, ins), acc)
         }
-        154 => {
-            xa_enc_xx_raw(102, 254, nth(1, ins), nth(2, ins), acc)
-        }
-        179 => {
-            xa_enc_xx_raw(102, 252, nth(1, ins), nth(2, ins), acc)
+        158 | 159 | 160 | 240 | 241 | 242 => {
+            xa_enc_0f38_xx_raw({
+                match op {
+                    158 => {
+                        203
+                    }
+                    159 => {
+                        204
+                    }
+                    160 => {
+                        205
+                    }
+                    240 => {
+                        200
+                    }
+                    241 => {
+                        201
+                    }
+                    _ => {
+                        202
+                    }
+                }
+            }, nth(1, ins), nth(2, ins), acc)
         }
         155 => {
             xa_enc_xxi_raw(102, 112, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -1080,26 +1209,8 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         157 => {
             xa_enc_pfx_0f3a_xxi_raw(102, 15, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
-        158 => {
-            xa_enc_0f38_xx_raw(203, nth(1, ins), nth(2, ins), acc)
-        }
-        159 => {
-            xa_enc_0f38_xx_raw(204, nth(1, ins), nth(2, ins), acc)
-        }
-        160 => {
-            xa_enc_0f38_xx_raw(205, nth(1, ins), nth(2, ins), acc)
-        }
         239 => {
             xa_enc_0f3a_xxi_raw(204, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        }
-        240 => {
-            xa_enc_0f38_xx_raw(200, nth(1, ins), nth(2, ins), acc)
-        }
-        241 => {
-            xa_enc_0f38_xx_raw(201, nth(1, ins), nth(2, ins), acc)
-        }
-        242 => {
-            xa_enc_0f38_xx_raw(202, nth(1, ins), nth(2, ins), acc)
         }
         243 => {
             cons(xa_pk2(243, 170), acc)
@@ -1140,15 +1251,6 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         167 => {
             xa_enc_vex_yy_pp_raw(1, 0, 90, nth(1, ins), nth(2, ins), acc)
         }
-        168 => {
-            xa_enc_xx_raw(102, 239, nth(1, ins), nth(2, ins), acc)
-        }
-        169 => {
-            xa_enc_0f_xx_raw(88, nth(1, ins), nth(2, ins), acc)
-        }
-        170 => {
-            xa_enc_0f_xx_raw(89, nth(1, ins), nth(2, ins), acc)
-        }
         171 => {
             xa_enc_vex_ymem_pp_raw(2, 1, 37, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
@@ -1176,59 +1278,11 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         180 => {
             xa_enc_movdqu_xrip_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
         }
-        181 => {
-            xa_enc_xx_raw(102, 100, nth(1, ins), nth(2, ins), acc)
-        }
         184 => {
             xa_enc_xx_raw(242, 93, nth(1, ins), nth(2, ins), acc)
         }
         185 => {
             xa_enc_xx_raw(242, 95, nth(1, ins), nth(2, ins), acc)
-        }
-        192 => {
-            xa_enc_xx_raw(102, 212, nth(1, ins), nth(2, ins), acc)
-        }
-        193 => {
-            xa_enc_xx_raw(102, 251, nth(1, ins), nth(2, ins), acc)
-        }
-        194 => {
-            xa_enc_xx_raw(102, 92, nth(1, ins), nth(2, ins), acc)
-        }
-        195 => {
-            xa_enc_xx_raw(102, 219, nth(1, ins), nth(2, ins), acc)
-        }
-        198 => {
-            xa_enc_0f_xx_raw(92, nth(1, ins), nth(2, ins), acc)
-        }
-        199 => {
-            xa_enc_xx_raw(102, 250, nth(1, ins), nth(2, ins), acc)
-        }
-        200 => {
-            xa_enc_0f_xx_raw(93, nth(1, ins), nth(2, ins), acc)
-        }
-        201 => {
-            xa_enc_xx_raw(102, 93, nth(1, ins), nth(2, ins), acc)
-        }
-        202 => {
-            xa_enc_0f_xx_raw(95, nth(1, ins), nth(2, ins), acc)
-        }
-        203 => {
-            xa_enc_xx_raw(102, 95, nth(1, ins), nth(2, ins), acc)
-        }
-        204 => {
-            xa_enc_xx_raw(102, 102, nth(1, ins), nth(2, ins), acc)
-        }
-        205 => {
-            xa_enc_xx_raw(102, 244, nth(1, ins), nth(2, ins), acc)
-        }
-        206 => {
-            xa_enc_xx_raw(102, 98, nth(1, ins), nth(2, ins), acc)
-        }
-        208 => {
-            xa_enc_xx_raw(102, 94, nth(1, ins), nth(2, ins), acc)
-        }
-        209 => {
-            xa_enc_xx_raw(102, 81, nth(1, ins), nth(2, ins), acc)
         }
         212 => {
             xa_enc_vex_yyy_raw(1, 0, 92, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -1260,29 +1314,52 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             xa_enc_fpx_raw(op, ins, acc)
         }
-        227 => {
-            cons(xa_pk1(236), acc)
+        227 | 229 | 230 | 232 | 237 => {
+            cons(
+                xa_pk1(
+                    {
+                        match op {
+                            227 => {
+                                236
+                            }
+                            229 => {
+                                237
+                            }
+                            230 => {
+                                238
+                            }
+                            232 => {
+                                239
+                            }
+                            _ => {
+                                244
+                            }
+                        }
+                    }
+                ),
+                acc
+            )
         }
-        228 => {
-            cons(xa_pk2(102, 237), acc)
-        }
-        229 => {
-            cons(xa_pk1(237), acc)
-        }
-        230 => {
-            cons(xa_pk1(238), acc)
-        }
-        231 => {
-            cons(xa_pk2(102, 239), acc)
-        }
-        232 => {
-            cons(xa_pk1(239), acc)
-        }
-        233 => {
-            cons(xa_pk2(15, 50), acc)
-        }
-        234 => {
-            cons(xa_pk2(15, 48), acc)
+        228 | 231 | 233 | 234 => {
+            cons(
+                {
+                    match op {
+                        228 => {
+                            xa_pk2(102, 237)
+                        }
+                        231 => {
+                            xa_pk2(102, 239)
+                        }
+                        233 => {
+                            xa_pk2(15, 50)
+                        }
+                        _ => {
+                            xa_pk2(15, 48)
+                        }
+                    }
+                },
+                acc
+            )
         }
         235 => {
             let r = xa_chk_reg16(nth(1, ins), "rdrand");
@@ -1291,9 +1368,6 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         236 => {
             let r = xa_chk_reg16(nth(1, ins), "rdseed");
             cons(xa_pk4((72 | xa_reg_hi(r)), 15, 199, (248 | (r & 7))), acc)
-        }
-        237 => {
-            cons(xa_pk1(244), acc)
         }
         238 => {
             xa_enc_div32_raw(nth(1, ins), acc)
@@ -1334,8 +1408,175 @@ pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         xa_enc_inst_raw_low(ins, vaddr, lbls, acc)
     } else if (op < 130) {
         xa_enc_inst_raw_mid(ins, vaddr, lbls, acc)
+    } else if (op >= 249) {
+        xa_enc_avx2_int_raw(op, ins, acc)
     } else {
         xa_enc_inst_raw_high(ins, vaddr, lbls, acc)
+    }
+}
+
+/// Validate a 1-bit AVX2 128-bit lane selector immediate (0 or 1).
+// local
+fn xa_chk_u1(n: Val, what: Val) -> Val {
+    if (numberp(n) && (!f64p(n)) && ((n == 0) || (n == 1))) {
+        n
+    } else {
+        panic!("{}", concat("Invalid 0..1 lane immediate in ", what, ": ", n.to_string()));
+    }
+}
+
+/// Encode first-class 256-bit AVX2 integer and VEX.128 vmovq opcodes 249..260 (3-byte VEX).
+pub fn xa_enc_avx2_int_raw(op: Val, ins: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(nth(1, ins), "avx2-int");
+    let s = xa_chk_reg16(nth(2, ins), "avx2-int");
+    match op {
+        249 | 250 | 251 | 252 => {
+            xa_enc_vex_yyy_pp_raw(1, 1, 0, {
+                match op {
+                    249 => {
+                        251
+                    }
+                    250 => {
+                        219
+                    }
+                    251 => {
+                        244
+                    }
+                    _ => {
+                        108
+                    }
+                }
+            }, d, s, xa_chk_reg16(nth(3, ins), "avx2-int"), acc)
+        }
+        253 | 254 => {
+            let b1 = xa_vex_b1(0, xa_reg_hi(s), 1);
+            let b2 = xa_vex_b2_pp(0, d, 1, 1);
+            let mrm = xa_modrm(3, (if (op == 253) { 2 } else { 6 }), xa_reg_lo(s));
+            let ib = xa_chk_u8(nth(3, ins), "vpsrlq/vpsllq");
+            cons(xa_pk6(196, b1, b2, 115, mrm, ib), acc)
+        }
+        255 => {
+            let b1 = xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s), 1);
+            let b2 = xa_vex_b2_pp(0, 0, 1, 1);
+            let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+            let ib = xa_chk_u8(nth(3, ins), "vpshufd");
+            cons(xa_pk6(196, b1, b2, 112, mrm, ib), acc)
+        }
+        256 => {
+            xa_enc_vex_yy_pp_raw(2, 1, 89, d, s, acc)
+        }
+        257 => {
+            let s2 = xa_chk_reg16(nth(3, ins), "vinserti128");
+            let ib = xa_chk_u1(nth(4, ins), "vinserti128");
+            let b1 = xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), 3);
+            let b2 = xa_vex_b2_pp(0, s, 1, 1);
+            let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s2));
+            cons(xa_pk6(196, b1, b2, 56, mrm, ib), acc)
+        }
+        258 => {
+            let ib = xa_chk_u1(nth(3, ins), "vextracti128");
+            let b1 = xa_vex_b1(xa_reg_hi(s), xa_reg_hi(d), 3);
+            let b2 = xa_vex_b2_pp(0, 0, 1, 1);
+            let mrm = xa_modrm(3, xa_reg_lo(s), xa_reg_lo(d));
+            cons(xa_pk6(196, b1, b2, 57, mrm, ib), acc)
+        }
+        259 => {
+            xa_enc_vex_rrr_pp_raw(1, 1, 1, 0, 110, d, 0, s, acc)
+        }
+        260 => {
+            xa_enc_vex_rrr_pp_raw(1, 1, 1, 0, 126, s, 0, d, acc)
+        }
+        _ => {
+            xa_x64_mir_unknown_err(op)
+        }
+    }
+}
+
+/// Render first-class 256-bit AVX2 integer and VEX.128 vmovq opcodes 249..260 in Intel-syntax GAS (same bounds as encoder).
+pub fn xa_gas_avx2_int(op: Val, ins: Val) -> Val {
+    let d = xa_chk_reg16(nth(1, ins), "avx2-int");
+    let s = xa_chk_reg16(nth(2, ins), "avx2-int");
+    match op {
+        249 | 250 | 251 | 252 => {
+            xa_gas_yyy(
+                {
+                    match op {
+                        249 => {
+                            "  vpsubq "
+                        }
+                        250 => {
+                            "  vpand "
+                        }
+                        251 => {
+                            "  vpmuludq "
+                        }
+                        _ => {
+                            "  vpunpcklqdq "
+                        }
+                    }
+                },
+                d,
+                s,
+                xa_chk_reg16(nth(3, ins), "avx2-int")
+            )
+        }
+        253 | 254 | 255 => {
+            xa_cat5(
+                {
+                    match op {
+                        253 => {
+                            "  vpsrlq "
+                        }
+                        254 => {
+                            "  vpsllq "
+                        }
+                        _ => {
+                            "  vpshufd "
+                        }
+                    }
+                },
+                xa_ymm_name(d),
+                ", ",
+                xa_ymm_name(s),
+                xa_cat3(", ", (xa_chk_u8(nth(3, ins), "avx2-int")).to_string(), "\n")
+            )
+        }
+        256 => {
+            xa_cat5("  vpbroadcastq ", xa_ymm_name(d), ", ", xa_xmm_name(s), "\n")
+        }
+        257 => {
+            xa_cat5(
+                "  vinserti128 ",
+                xa_ymm_name(d),
+                ", ",
+                xa_ymm_name(s),
+                xa_cat5(
+                    ", ",
+                    xa_xmm_name(xa_chk_reg16(nth(3, ins), "vinserti128")),
+                    ", ",
+                    (xa_chk_u1(nth(4, ins), "vinserti128")).to_string(),
+                    "\n"
+                )
+            )
+        }
+        258 => {
+            xa_cat5(
+                "  vextracti128 ",
+                xa_xmm_name(d),
+                ", ",
+                xa_ymm_name(s),
+                xa_cat3(", ", (xa_chk_u1(nth(3, ins), "vextracti128")).to_string(), "\n")
+            )
+        }
+        259 => {
+            xa_cat5("  vmovq ", xa_xmm_name(d), ", ", xa_reg_name(s), "\n")
+        }
+        260 => {
+            xa_cat5("  vmovq ", xa_reg_name(d), ", ", xa_xmm_name(s), "\n")
+        }
+        _ => {
+            xa_x64_mir_unknown_err(op)
+        }
     }
 }
 
@@ -1417,9 +1658,9 @@ pub fn xa_enc_xorrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
     }
 }
 
-/// Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
+/// Assert that a register number lies in 0..15 (exact integer, never f64) before emitting REX/ModRM bits.
 pub fn xa_chk_reg16(r: Val, what: Val) -> Val {
-    if ((r >= 0) && (r <= 15)) {
+    if (numberp(r) && (!f64p(r)) && (r >= 0) && (r <= 15)) {
         r
     } else {
         panic!("{}", concat(what, ": register out of range 0..15: ", r.to_string()));
@@ -1634,7 +1875,7 @@ pub fn xa_enc_xx_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val
 
 /// Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
 pub fn xa_chk_u8(n: Val, what: Val) -> Val {
-    if (numberp(n) && (n >= 0) && (n <= 255)) {
+    if (numberp(n) && (!f64p(n)) && (n >= 0) && (n <= 255)) {
         n
     } else {
         panic!("{}", concat("Invalid u8 immediate in ", what, ": ", n.to_string()));
@@ -4553,7 +4794,7 @@ pub fn xa_obj_x64_unw_pre_ok_p(ins: Val) -> Val {
         19 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 145 | 148 | 163 | 183 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 145 | 148 | 163 | 183 | 260 => {
             let d = nth(1, ins);
             (!((d == 4) || (d == 5)))
         }
@@ -4817,9 +5058,9 @@ pub fn xa_obj_x64_win64_probe_expand(insts: Val, acc: Val) -> Val {
 
 /// Assemble x86-64 code/data IR honoring tc-r15 and Win64 unwind options; target-aware callers get flat sections.
 pub fn xa_emit_x64_obj_bundle_opts(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val) -> Val {
-    let tc_r15_p = (!(xa_obj_x64_opt_get(opts, sym("tc-r15"), None)).is_none());
-    let win64_p = (!(xa_obj_x64_opt_get(opts, sym("win64"), None)).is_none());
-    let flat_p = (!(assoc(sym("target"), opts)).is_none());
+    let tc_r15_p = (!((xa_obj_x64_opt_get(opts, sym("tc-r15"), None)).is_none()));
+    let win64_p = (!((xa_obj_x64_opt_get(opts, sym("win64"), None)).is_none()));
+    let flat_p = (!((assoc(sym("target"), opts)).is_none()));
     if ((!al_truthy(&(tc_r15_p))) && (!al_truthy(&(win64_p)))) {
         xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, flat_p)
     } else {

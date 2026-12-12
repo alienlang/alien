@@ -381,7 +381,7 @@ pub fn xao_ls_eval(pat: Val, env: Val) -> Val {
         }
     } else if al_eq(tag, sym("papp")) {
         let vs = xao_ls_eval_args(nth(2, pat), env, None);
-        if (vs.is_none() && (!(nth(2, pat)).is_none())) {
+        if (vs.is_none() && (!((nth(2, pat)).is_none()))) {
             None
         } else {
             xao_ls_apply(nth(1, pat), vs)
@@ -1429,7 +1429,7 @@ pub fn xao_if_branches_same_class_p(a: Val, b: Val, shadow: Val, int_vars: XaoSy
 /// Literal, quoted symbol or fixnum variable: statically valid and bound, so dropping it never hides an unbound name
 /// or a bad call that made the original fail to compile.
 pub fn xao_trivial_term_p(e: Val, shadow: Val, int_vars: XaoSymAnyMap) -> bool {
-    if (!(xao_branch_class(e, shadow, int_vars)).is_none()) {
+    if (!((xao_branch_class(e, shadow, int_vars)).is_none())) {
         (if (!pairp(e)) { true } else { al_or(xao_fl_form_p(e), || al_eq(head(e), sym("quote"))) })
     } else {
         None
@@ -1757,7 +1757,7 @@ fn xao_resolve_type_head(ty: Val, al: Val, visiting: Val, depth: i64) -> Val {
         if ((!al1.is_none()) && (!visiting.contains_key(s)) && al1.contains_key(s)) {
             let entry = al1.get(s);
             if (vecp(entry) && al_eq(al_at(entry, 0), sym("alias")) && (al_at(entry, 1)).is_none()) {
-                let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { al1 });
+                let eal = (if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) { al_at(entry, 3) } else { al1 });
                 xao_resolve_type_head(al_at(entry, 2), eal, map_put(visiting, s, true), al_wrap((depth + 1)))
             } else {
                 (base, al1)
@@ -1774,10 +1774,10 @@ fn xao_resolve_type_head(ty: Val, al: Val, visiting: Val, depth: i64) -> Val {
             let entry = al1.get(hs);
             if (vecp(entry) &&
                 al_eq(al_at(entry, 0), sym("alias")) &&
-                (!(al_at(entry, 1)).is_none()) &&
+                (!((al_at(entry, 1)).is_none())) &&
                 (xao_proper_list_len(args) == xao_proper_list_len(al_at(entry, 1)))) {
                 let subst = xao_bind_ty_subst(al_at(entry, 1), args, al1, HashMap::new());
-                let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { al1 });
+                let eal = (if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) { al_at(entry, 3) } else { al1 });
                 let inst = xao_subst_ty_vars(al_at(entry, 2), subst, 0);
                 xao_resolve_type_head(inst, eal, map_put(visiting, hs, true), al_wrap((depth + 1)))
             } else {
@@ -1973,7 +1973,7 @@ fn xao_type_taint_kind(ty: Val, al: Val, visiting: Val, depth: i64) -> Val {
             } else {
                 let entry = al1.get(s);
                 if (vecp(entry) && al_eq(al_at(entry, 0), sym("alias")) && (al_at(entry, 1)).is_none()) {
-                    let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { al1 });
+                    let eal = (if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) { al_at(entry, 3) } else { al1 });
                     xao_type_taint_kind(al_at(entry, 2), eal, map_put(visiting, s, true), al_wrap((depth + 1)))
                 } else if (vecp(entry) && al_eq(al_at(entry, 0), sym("nominal"))) {
                     None
@@ -2013,10 +2013,10 @@ fn xao_type_taint_kind(ty: Val, al: Val, visiting: Val, depth: i64) -> Val {
                 let entry = al1.get(hs);
                 if (vecp(entry) &&
                     al_eq(al_at(entry, 0), sym("alias")) &&
-                    (!(al_at(entry, 1)).is_none()) &&
+                    (!((al_at(entry, 1)).is_none())) &&
                     (xao_proper_list_len(args) == xao_proper_list_len(al_at(entry, 1)))) {
                     let subst = xao_bind_ty_subst(al_at(entry, 1), args, al1, HashMap::new());
-                    let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { al1 });
+                    let eal = (if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) { al_at(entry, 3) } else { al1 });
                     let inst = xao_subst_ty_vars(al_at(entry, 2), subst, 0);
                     xao_type_taint_kind(inst, eal, map_put(visiting, hs, true), al_wrap((depth + 1)))
                 } else if (vecp(entry) && al_eq(al_at(entry, 0), sym("nominal"))) {

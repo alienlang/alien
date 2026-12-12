@@ -471,14 +471,26 @@ def xar_t21_pat_binders_list(ps, acc):
     else:
         return xar_t21_pat_binders_list(tail(ps), xar_t21_pat_binders(head(ps), acc))
 
-# Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+# Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`).
 # local
 def xar_t21_pat_rec_binders(fs, acc):
     if (not pairp(fs)):
         return acc
     else:
         f = head(fs)
-        return xar_t21_pat_rec_binders(tail(fs), (cons(string_to_symbol(al_sub(str(f), 1, al_len(str(f)))), acc) if (symbolp(f) and (al_len(str(f)) > 1) and al_num_eq(al_at(str(f), 0), 58)) else (xar_t21_pat_binders(head(tail(f)), acc) if (pairp(f) and pairp(tail(f))) else acc)))
+        return xar_t21_pat_rec_binders(tail(fs), (acc if al_eq(f, sym("&open")) else (cons(string_to_symbol(al_sub(str(f), 1, al_len(str(f)))), acc) if (symbolp(f) and (al_len(str(f)) > 1) and al_num_eq(al_at(str(f), 0), 58)) else ((
+            lambda n:
+                (
+                    lambda k:
+                        (
+                            lambda ks:
+                                (
+                                    lambda opt:
+                                        (cons(string_to_symbol(al_sub(ks, 1, al_len(ks))), acc) if (al_num_eq(n, 1) and (al_len(ks) > 1) and al_num_eq(al_at(ks, 0), 58)) else (xar_t21_pat_binders(nth(2, f), acc) if (al_truthy(opt) and pairp(tail(tail(f)))) else (xar_t21_pat_binders(head(tail(f)), acc) if ((not al_truthy(opt)) and pairp(tail(f))) else acc)))
+                                )((pairp(tail(f)) and al_eq(head(tail(f)), sym(":opt"))))
+                        )((str(k) if symbolp(k) else ""))
+                )(head(f))
+        )(xar_proper_list_len(f)) if pairp(f) else acc))))
 
 # Collect all binder variable symbols introduced by a `match`/`recv-match` pattern so shadowed Rust borrows are cleared.
 def xar_t21_pat_binders(pat, acc):

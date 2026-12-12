@@ -652,7 +652,7 @@ pub fn xao_dir_p(path: String) -> bool {
         None
     } else {
         let st = al_at(r, 1);
-        ((!st.is_none()) && (!(nth(3, st)).is_none()))
+        ((!st.is_none()) && (!((nth(3, st)).is_none())))
     }
 }
 
@@ -2227,7 +2227,7 @@ pub fn xao_parse_program(src: String) -> (bool, Val) {
         let forms = tail(r);
         let res = vec![
             xao_mg_collect(forms, None, None, HashMap::new()),
-            (!(xao_mg_imports(forms, None)).is_none()),
+            (!((xao_mg_imports(forms, None)).is_none())),
             None,
             None,
             None

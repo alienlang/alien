@@ -37,7 +37,7 @@ fun xarEnsureCacheDirSlow(dir: String): XarResult {
 // Check whether a mode-0600 nlink=1 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount.
 // !caps: (!fs-ro !exec !try)
 fun xarCacheSentinelOkP(canonDir: String, procSt: XarVecres, mnts: Any?): Boolean {
-    if (!(vecGetOr(procSt, 2L, null) != null && xarPosixDacMountP(mnts, canonDir) != null)) {
+    if (!((vecGetOr(procSt, 2L, null)) != null && (xarPosixDacMountP(mnts, canonDir)) != null)) {
         return null
     } else {
         val uidStr = vecGetOr(procSt, 1L, "")
@@ -48,8 +48,8 @@ fun xarCacheSentinelOkP(canonDir: String, procSt: XarVecres, mnts: Any?): Boolea
         } else {
             val bs = xarStatBatch(null, listOf(canonDir, sent))
             if (bs.first == null ||
-                !(xarStatRecDir0700P(nth(0L, bs.second), uidStr) != null) ||
-                !(xarStatRecRegP(nth(1L, bs.second), uidStr, 384L) != null)) {
+                !((xarStatRecDir0700P(nth(0L, bs.second), uidStr)) != null) ||
+                !((xarStatRecRegP(nth(1L, bs.second), uidStr, 384L)) != null)) {
                 return null
             } else {
                 val sr = xarTryMmapFile(sent)
@@ -78,7 +78,7 @@ fun xarEnsureCacheDir(dir: Any?, procEnv: Any?, procSt: XarVecres, mnts: Any?): 
             val st = sysLstat(clean)
             if (xarDirStatP(st) != null &&
                 (nth(2L, st) and 4095L) == 448L &&
-                vecGetOr(procSt, 2L, null) != null) {
+                (vecGetOr(procSt, 2L, null)) != null) {
                 val rp = xarRealpath(clean)
                 if (rp != null && xarCacheSentinelOkP(rp, procSt, mnts)) {
                     return Pair(true, rp)
@@ -95,7 +95,7 @@ fun xarEnsureCacheDir(dir: Any?, procEnv: Any?, procSt: XarVecres, mnts: Any?): 
 // Compute the per-user fallback cache path ${TMPDIR:-/tmp}/alien-script-cache-<uid> using /proc/self data (zero forks).
 // !caps: !exec
 fun xarDefaultTmpCache(procEnv: Any?, procSt: XarVecres): XarResult {
-    if (vecGetOr(procSt, 0L, null) != null && (vecGetOr(procSt, 1L, null)) != null) {
+    if ((vecGetOr(procSt, 0L, null)) != null && (vecGetOr(procSt, 1L, null)) != null) {
         val tdRaw = xarGetenv(procEnv, "TMPDIR")
         val td = if (tdRaw != null && tdRaw.size > 0L) tdRaw else "/tmp"
         return Pair(true, td + "/alien-script-cache-" + vecGetOr(procSt, 1L, ""))
@@ -134,7 +134,7 @@ fun xarResolveCacheDir(explicit: Any?, repoRoot: Any?, procEnv: Any?, procSt: Xa
                     r.first != null -> {
                         return r
                     }
-                    xarStrContainsP(r.second, "Security error") != null -> {
+                    (xarStrContainsP(r.second, "Security error")) != null -> {
                         return r
                     }
                     else -> {
@@ -180,13 +180,13 @@ fun xarCacheCheck(cacheDir: String, key: String, procSt: XarVecres, mnts: Any?):
         return null
     } else {
         val ownOk = run {
-            if (vecGetOr(procSt, 2L, null) != null && xarPosixDacMountP(mnts, cacheDir) != null) {
+            if ((vecGetOr(procSt, 2L, null)) != null && (xarPosixDacMountP(mnts, cacheDir)) != null) {
                 val uidStr = vecGetOr(procSt, 1L, "")
                 val bs = xarStatBatch(null, listOf(cacheDir, entry, sidecar))
                 (bs.first != null &&
-                    xarStatRecDir0700P(nth(0L, bs.second), uidStr) != null &&
-                    xarStatRecRegP(nth(1L, bs.second), uidStr, 448L) != null &&
-                    xarStatRecRegP(nth(2L, bs.second), uidStr, 384L) != null)
+                    (xarStatRecDir0700P(nth(0L, bs.second), uidStr)) != null &&
+                    (xarStatRecRegP(nth(1L, bs.second), uidStr, 448L)) != null &&
+                    (xarStatRecRegP(nth(2L, bs.second), uidStr, 384L)) != null)
             } else {
                 xarCacheCheckOwnersSlow(cacheDir, entry, sidecar)
             }
@@ -224,13 +224,13 @@ fun xarCacheCheck(cacheDir: String, key: String, procSt: XarVecres, mnts: Any?):
 fun xarBuildAlienCmd(cli: String, compiler: String, libDir: Any?, opts: XarOpts, scriptPath: String, outBin: String): XarStrlist {
     val p0 = listOf(cli, "--compiler", compiler)
     val p1 = if (libDir != null) append(p0, listOf("--lib-dir", libDir)) else p0
-    val p2 = if (opts.getOrDefault("o2", null) != null) append(p1, listOf("-O2")) else p1
+    val p2 = if ((opts.getOrDefault("o2", null)) != null) append(p1, listOf("-O2")) else p1
     val p3 = run {
         when {
-            opts.getOrDefault("no-typecheck", null) != null -> {
+            (opts.getOrDefault("no-typecheck", null)) != null -> {
                 append(p2, listOf("--no-typecheck"))
             }
-            opts.getOrDefault("strict-types", null) != null -> {
+            (opts.getOrDefault("strict-types", null)) != null -> {
                 append(p2, listOf("--strict-types"))
             }
             else -> {
@@ -240,9 +240,9 @@ fun xarBuildAlienCmd(cli: String, compiler: String, libDir: Any?, opts: XarOpts,
     }
     val caps = opts.getOrDefault("caps", null)
     val p4 = if (caps != null) append(p3, listOf("--caps", caps)) else p3
-    val p5 = if (opts.getOrDefault("check-contracts", null) != null) append(p4, listOf("--check-contracts")) else p4
-    val p6 = if (opts.getOrDefault("fast", null) != null) append(p5, listOf("--fast")) else p5
-    val p7 = if (opts.getOrDefault("shake", null) != null) append(p6, listOf("--shake")) else p6
+    val p5 = if ((opts.getOrDefault("check-contracts", null)) != null) append(p4, listOf("--check-contracts")) else p4
+    val p6 = if ((opts.getOrDefault("fast", null)) != null) append(p5, listOf("--fast")) else p5
+    val p7 = if ((opts.getOrDefault("shake", null)) != null) append(p6, listOf("--shake")) else p6
     val safeScript = run {
         if (xarStartsWithDashP(scriptPath) != null &&
             xarLastSlash(scriptPath, scriptPath.length - 1L) < 0L) {
@@ -322,7 +322,7 @@ fun xarRefreshHintBestEffort(cacheDir: String, hintKey: Any?, fullKey: String): 
             val st = sysLstat(tmpPath)
             if (xarRegStatP(st) != null && (nth(2L, st) and 4095L) == 384L) {
                 val rn = xaTry({ sysRename(tmpPath, hintPath) })
-                if (vecGetOr(rn, 0L, "err") == "ok" && vecGetOr(rn, 1L, null) != null) {
+                if (vecGetOr(rn, 0L, "err") == "ok" && (vecGetOr(rn, 1L, null)) != null) {
                     return null
                 } else {
                     val _u = xaTry({ sysUnlink(tmpPath) })
@@ -390,10 +390,10 @@ private fun xarStampFps(recs: Any?, acc: XarStrlist): XarStrlist {
 // !caps: (!fs !try)
 private fun xarSnapMkdir(dir: String): Boolean {
     return (xarDirStatP(xarTryLstat(dir)) != null ||
-        run {
+        (run {
             val _r = xaTry({ sysMkdir(dir) })
             xarDirStatP(xarTryLstat(dir))
-        } != null)
+        }) != null)
 }
 
 // Write the source bytes `txt` to the new mode-0600 file `path`; true on success.
@@ -476,10 +476,10 @@ private fun xarWriteSnapshot(stageDir: String, src: String, mods: List<XarVecres
 // True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
 private fun xarStaleTempNameP(name: String): Boolean {
     return (name.length > 5L &&
-        stringEqAt(name, 0L, ".tmp.") != null &&
-        (stringEqAt(name, 5L, "stage.") != null ||
-            stringEqAt(name, 5L, "hint-") != null ||
-            stringEqAt(name, 5L, "owner.") != null))
+        (stringEqAt(name, 0L, ".tmp.")) != null &&
+        ((stringEqAt(name, 5L, "stage.")) != null ||
+            (stringEqAt(name, 5L, "hint-")) != null ||
+            (stringEqAt(name, 5L, "owner.")) != null))
 }
 
 // Remove listed alien-run temporaries whose mtime is over a day older than now-sec (no live compile runs that long).
@@ -590,11 +590,11 @@ private fun xarCachePublishStaged(stageDir: String, stagedBin: String, stagedSha
                         xarRmTempDir(stageDir)
                         return listOf("sys-err", "failed to chmod 0600 cache sha256 sidecar")
                     }
-                    !(sysRename(stagedSha, sidecar) != null) -> {
+                    !((sysRename(stagedSha, sidecar)) != null) -> {
                         xarRmTempDir(stageDir)
                         return listOf("sys-err", "failed to publish cache sha256 sidecar")
                     }
-                    !(sysRename(stagedBin, entry) != null) -> {
+                    !((sysRename(stagedBin, entry)) != null) -> {
                         xarRmTempDir(stageDir)
                         return listOf("sys-err", "failed to publish cached script binary")
                     }
@@ -755,7 +755,7 @@ fun xarPickFastCacheDir(explicit: Any?, repoRoot: Any?, procEnv: Any?, procSt: X
                 repoRoot != null -> {
                     return xarPathJoin(xarPathJoin(repoRoot, ".build_cache"), "scripts")
                 }
-                (vecGetOr(procSt, 0L, null) != null && (vecGetOr(procSt, 1L, null)) != null) -> {
+                ((vecGetOr(procSt, 0L, null)) != null && (vecGetOr(procSt, 1L, null)) != null) -> {
                     val tdRaw = xarGetenv(procEnv, "TMPDIR")
                     val td = if (tdRaw != null && tdRaw.size > 0L) tdRaw else "/tmp"
                     return td + "/alien-script-cache-" + vecGetOr(procSt, 1L, "")
@@ -853,12 +853,12 @@ fun xarVerifyFastWarmEntry(canonDir: String, stDir0: Any?, sent: String, stSent:
             val rCli = nth(3L, recs)
             val rBin = nth(4L, recs)
             val rSha = nth(5L, recs)
-            if (!(xarStatRecDir0700P(rDir, uidStr) != null &&
-                xarStatRecRegP(rSent, uidStr, 384L) != null &&
+            if (!((xarStatRecDir0700P(rDir, uidStr)) != null &&
+                (xarStatRecRegP(rSent, uidStr, 384L)) != null &&
                 xarStatRecAnyRegP(rComp) != null &&
                 xarStatRecAnyRegP(rCli) != null &&
-                xarStatRecRegP(rBin, uidStr, 448L) != null &&
-                xarStatRecRegP(rSha, uidStr, 384L) != null)) {
+                (xarStatRecRegP(rBin, uidStr, 448L)) != null &&
+                (xarStatRecRegP(rSha, uidStr, 384L)) != null)) {
                 return Pair("miss", null)
             } else {
                 val toolFp = rpComp + ":" + rComp[3] + "\n" + rpCli + ":" + rCli[3]
@@ -903,7 +903,7 @@ fun xarTryFastWarmHit(rawDir: Any?, opts: XarOpts, compiler: String, cli: String
             shit != null -> {
                 return Pair("sec", "Security error: refusing symlinked cache directory: " + shit)
             }
-            !(vecGetOr(procSt, 2L, null) != null) -> {
+            !((vecGetOr(procSt, 2L, null)) != null) -> {
                 return Pair("miss", null)
             }
             else -> {
@@ -914,7 +914,7 @@ fun xarTryFastWarmHit(rawDir: Any?, opts: XarOpts, compiler: String, cli: String
                     return Pair("miss", null)
                 } else {
                     val canonDir = if (xarAbsCleanP(clean) != null) clean else xarRealpath(clean)
-                    if (canonDir == null || !(xarPosixDacMountP(mnts, canonDir) != null)) {
+                    if (canonDir == null || !((xarPosixDacMountP(mnts, canonDir)) != null)) {
                         return Pair("miss", null)
                     } else {
                         val sent = xarPathJoin(canonDir, ".alien-run-v2-owner")
@@ -1062,8 +1062,8 @@ fun xarCapsPartsValidLoop(s: Any?, n: Any?, start: Any?, i: Any?): Any? {
             return xarCapsNameOkP(sub(s, start, n))
         }
         s[i.toInt()] == 44L -> {
-            return (xarCapsNameOkP(sub(s, start, i)) != null &&
-                xarCapsPartsValidLoop(s, n, i + 1L, i + 1L) != null)
+            return ((xarCapsNameOkP(sub(s, start, i))) != null &&
+                (xarCapsPartsValidLoop(s, n, i + 1L, i + 1L)) != null)
         }
         else -> {
             return xarCapsPartsValidLoop(s, n, start, i + 1L)
@@ -1077,7 +1077,7 @@ fun xarCapsValidP(s: Any?): Any? {
         s == "none" ||
         s == "all" ||
         s == "*" ||
-        xarCapsPartsValidLoop(s, s.size, 0L, 0L) != null)
+        (xarCapsPartsValidLoop(s, s.size, 0L, 0L)) != null)
 }
 
 // Print alien-run usage and option reference to stdout.
@@ -1270,7 +1270,7 @@ fun xarStAllDistinctP(xs: Any?): Any? {
         xs == null -> {
             return true
         }
-        xarStrListContainsP(xs.second, xs.first) != null -> {
+        (xarStrListContainsP(xs.second, xs.first)) != null -> {
             return null
         }
         else -> {
@@ -1329,7 +1329,7 @@ fun xarStExecEnvNocache(tmpdir: String, cmd: XarStrlist): XarVecres {
 fun xarEndsWithP(s: String, sfx: String): Boolean {
     val slen = s.length
     val flen = sfx.length
-    return (slen >= flen && xarMatchAtLoop(s, slen - flen, sfx, 0L, flen) != null)
+    return (slen >= flen && (xarMatchAtLoop(s, slen - flen, sfx, 0L, flen)) != null)
 }
 
 // Read inode:nlink to verify hardlink rejection and inode replacement.
@@ -1346,11 +1346,11 @@ private fun xarStAuditFsChecks(base: XarStrlist, work: String, st0: List<Long>):
     val mi3 = mi2 + "104 102 0:82 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n"
     val mi4 = "100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - ext4 /dev/vda2 rw\n" + "102 100 0:80 / /a/parent rw,relatime - fuse fuse rw\n"
     val mi5 = "100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n" + "102 100 0:80 / /a/parent rw,relatime - vfat /dev/vda3 rw\n"
-    val ok15 = (!(xarMountExecOkP(mi1, "/a/parent/sub/comp") != null) &&
-        xarMountExecOkP(mi2, "/a/parent/sub/comp") != null &&
-        !(xarMountExecOkP(mi3, "/a/parent/sub/comp") != null) &&
-        !(xarPosixDacMountP(mi4, "/a/parent/sub/c") != null) &&
-        !(xarPosixDacMountP(mi5, "/a/parent/sub/c") != null))
+    val ok15 = (!((xarMountExecOkP(mi1, "/a/parent/sub/comp")) != null) &&
+        (xarMountExecOkP(mi2, "/a/parent/sub/comp")) != null &&
+        !((xarMountExecOkP(mi3, "/a/parent/sub/comp")) != null) &&
+        !((xarPosixDacMountP(mi4, "/a/parent/sub/c")) != null) &&
+        !((xarPosixDacMountP(mi5, "/a/parent/sub/c")) != null))
     val st15 = xarStRecord(
         ok15,
         "mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
@@ -1380,14 +1380,14 @@ private fun xarStAuditFsChecks(base: XarStrlist, work: String, st0: List<Long>):
     val r163 = xarMStRun(base, "--cache-dir", hlCache, hlScript)
     val sh4 = xarStInoNlink(hlSha)
     val ok16 = (xarMRc0(r160) != null &&
-        xarMOkOut(r161, "hl-ok\n") != null &&
+        (xarMOkOut(r161, "hl-ok\n")) != null &&
         !(in1 == in2) &&
         xarEndsWithP(in2, ":1") &&
         xarEndsWithP(sn2, ":1") &&
-        xarMOkOut(r162, "hl-ok\n") != null &&
+        (xarMOkOut(r162, "hl-ok\n")) != null &&
         !(in2 == in3) &&
         xarEndsWithP(in3, ":1") &&
-        xarMOkOut(r163, "hl-ok\n") != null &&
+        (xarMOkOut(r163, "hl-ok\n")) != null &&
         !(sh3 == sh4) &&
         xarEndsWithP(sh4, ":1"))
     val st16 = xarStRecord(
@@ -1489,7 +1489,7 @@ private fun xarStEntryRejectedP(base: XarStrlist, flags: XarStrlist, script: Str
     val r = xarStExec(append(base, append(flags, listOf(script))))
     return (vecGetOr(r, 0L, 0L) == 1L &&
         vecGetOr(r, 1L, "x") == "" &&
-        xarStrContainsP(vecGetOr(r, 2L, ""), diagSub) != null)
+        (xarStrContainsP(vecGetOr(r, 2L, ""), diagSub)) != null)
 }
 
 // Run self-test checks 24..26: scripts lacking an exported xa-cli-main fail closed instead of silently exiting 0,
@@ -1548,8 +1548,8 @@ fun xarStRunEntryChecks(cli: String, base: XarStrlist, work: String, st0: List<L
     val rGen = xarStExec(append(base, append(cf, listOf(epGen))))
     val left = if (xarDirP(epCache) != null) xarStDirEntryCount(epCache) else 0L
     val ok24 = (rejOk != null &&
-        xarMOkOut(rTop, "top-ran\n") != null &&
-        xarMOkOut(rCall, "called-ran\n") != null &&
+        (xarMOkOut(rTop, "top-ran\n")) != null &&
+        (xarMOkOut(rCall, "called-ran\n")) != null &&
         vecGetOr(rMac, 0L, 1L) == 5L &&
         vecGetOr(rMac, 1L, "") == "macro-ran\n" &&
         vecGetOr(rGen, 0L, 1L) == 6L &&
@@ -1577,7 +1577,7 @@ fun xarStRunEntryChecks(cli: String, base: XarStrlist, work: String, st0: List<L
     val r25a = xarStExec(ttCmd)
     val _wv2 = writeFile(ttScript, v1Src)
     val r25b = xarStExec(ttCmd)
-    val ok25 = (xarMOkOut(r25a, "v2\n") != null && xarMOkOut(r25b, "v1\n") != null)
+    val ok25 = ((xarMOkOut(r25a, "v2\n")) != null && (xarMOkOut(r25b, "v1\n")) != null)
     val st25 = xarStRecord(
         ok25,
         "source edited mid-compile is never cached under the pre-edit key",
@@ -1594,10 +1594,10 @@ fun xarStRunEntryChecks(cli: String, base: XarStrlist, work: String, st0: List<L
     val r26b = xarMStRun(base, "--cache-dir", swCache, swScript)
     val ok26 = (xarMRc0(r26a) != null &&
         xarMRc0(r26s) != null &&
-        xarMOkOut(r26b, "sw2\n") != null &&
+        (xarMOkOut(r26b, "sw2\n")) != null &&
         (xarTryLstat(xarPathJoin(swCache, ".tmp.stage.OLDX"))) == null &&
         (xarTryLstat(xarPathJoin(swCache, ".tmp.hint-1"))) == null &&
-        xarDirP(xarPathJoin(swCache, ".tmp.stage.NEWX")) != null &&
+        (xarDirP(xarPathJoin(swCache, ".tmp.stage.NEWX"))) != null &&
         (xarTryLstat(xarPathJoin(swCache, ".tmp.keep"))) != null)
     val st26 = xarStRecord(
         ok26,
@@ -1647,10 +1647,10 @@ private fun xarStRunLibcacheChecks(cli: String, base: XarStrlist, work: String, 
     val r27b = xarStExec(append(base, append(lcArgs, listOf(lcScript))))
     val b27 = xarStExec(append(base, append(lcArgs, listOf("--build-only", lcScript))))
     val d27 = if (xarMRc0(b27) != null) xarStExec(listOf(xarMOut1(b27))) else listOf(1L, "", "", 0L)
-    val ok27 = (xarMOkOut(r27a, "ab=41\n") != null &&
+    val ok27 = ((xarMOkOut(r27a, "ab=41\n")) != null &&
         xarMRc0(r27e) != null &&
-        xarMOkOut(r27b, "ab=42\n") != null &&
-        xarMOkOut(d27, "ab=42\n") != null)
+        (xarMOkOut(r27b, "ab=42\n")) != null &&
+        (xarMOkOut(d27, "ab=42\n")) != null)
     val st27 = xarStRecord(
         ok27,
         "edit to only an imported --lib-dir module is seen by run, --build-only and its binary",
@@ -1669,9 +1669,9 @@ private fun xarStRunLibcacheChecks(cli: String, base: XarStrlist, work: String, 
     val r28b = xarStExec(append(abEnv, append(base, append(abArgs, listOf(lcScript)))))
     val b28 = xarStExec(append(abEnv, append(base, append(abArgs, listOf("--build-only", lcScript)))))
     val d28 = if (xarMRc0(b28) != null) xarStExec(listOf(xarMOut1(b28))) else listOf(1L, "", "", 0L)
-    val ok28 = (xarMOkOut(r28a, "ab=42\n") != null &&
-        xarMOkOut(r28b, "ab=42\n") != null &&
-        xarMOkOut(d28, "ab=42\n") != null)
+    val ok28 = ((xarMOkOut(r28a, "ab=42\n")) != null &&
+        (xarMOkOut(r28b, "ab=42\n")) != null &&
+        (xarMOkOut(d28, "ab=42\n")) != null)
     return xarStRecord(
         ok28,
         "module edited and restored mid-compile (A-B-A, same content hash) is never cached stale",
@@ -1701,7 +1701,7 @@ private fun xarStSnapCase(cli: String, base: XarStrlist, dir: String, wcli: Stri
     val r2 = xarStExec(append(env, append(base, append(args, listOf(script)))))
     val b = xarStExec(append(env, append(base, append(args, listOf("--build-only", script)))))
     val d = if (xarMRc0(b) != null) xarStExec(listOf(xarMOut1(b))) else listOf(1L, "", "", 0L)
-    return Pair((xarMOkOut(r1, want) != null && xarMOkOut(r2, want) != null && xarMOkOut(d, want) != null), "run1=" + xarMOut1(r1) + " run2=" + xarMOut1(r2) + " built=" + xarMOut1(d) + " " + vecGetOr(r1, 2L, ""))
+    return Pair(((xarMOkOut(r1, want)) != null && (xarMOkOut(r2, want)) != null && (xarMOkOut(d, want)) != null), "run1=" + xarMOut1(r1) + " run2=" + xarMOut1(r2) + " built=" + xarMOut1(d) + " " + vecGetOr(r1, 2L, ""))
 }
 
 // Run self-test checks 29 and 30: the binary cached under a key is built from exactly the sources the key hashes, even
@@ -1779,8 +1779,8 @@ fun xarStRunSafetyAndSpeed(base: XarStrlist, work: String, cacheDir: String, st0
     val r10Io = xarMStRun(base, "--cache-dir", cacheDir, "--caps", "none", ioScript)
     val r10IoOk = xarMStRun(base, "--cache-dir", cacheDir, "--caps", "io", ioScript)
     val ok10 = (xarMRc0(r10Pure) != null &&
-        xarMFailHas(r10Io, "Capability error") != null &&
-        xarMOkOut(r10IoOk, "io-ok\n") != null)
+        (xarMFailHas(r10Io, "Capability error")) != null &&
+        (xarMOkOut(r10IoOk, "io-ok\n")) != null)
     val st10 = xarStRecord(
         ok10,
         "--caps static isolation (pure ok, !io rejected under none)",
@@ -1790,9 +1790,9 @@ fun xarStRunSafetyAndSpeed(base: XarStrlist, work: String, cacheDir: String, st0
     val r11Ok = xarMStRun(base, "--cache-dir", cacheDir, "--check-contracts", ccScript)
     val r11Req = xarMStRun(base, "--cache-dir", cacheDir, "--check-contracts", ccScript, "req")
     val r11Ens = xarMStRun(base, "--cache-dir", cacheDir, "--check-contracts", ccScript, "ens")
-    val ok11 = (xarMOkOut(r11Ok, "6\n") != null &&
-        xarMFailHas(r11Req, "Contract violation") != null &&
-        xarMFailHas(r11Ens, "Contract violation") != null)
+    val ok11 = ((xarMOkOut(r11Ok, "6\n")) != null &&
+        (xarMFailHas(r11Req, "Contract violation")) != null &&
+        (xarMFailHas(r11Ens, "Contract violation")) != null)
     val st11 = xarStRecord(
         ok11,
         "--check-contracts catches requires & ensures violations",
@@ -1844,8 +1844,8 @@ fun xarStRunSafetyAndSpeed(base: XarStrlist, work: String, cacheDir: String, st0
     val ok13 = (xarMRc0(r13Sp) != null &&
         wantSp != null &&
         xarMOut1(r13Sp) == wantSp &&
-        xarMOkOut(r13Cold, "fast-ok\n") != null &&
-        xarMOkOut(r13Warm, "fast-ok\n") != null &&
+        (xarMOkOut(r13Cold, "fast-ok\n")) != null &&
+        (xarMOkOut(r13Warm, "fast-ok\n")) != null &&
         vecGetOr(r13Warm, 3L, 0L) < vecGetOr(r13Cold, 3L, 0L) &&
         vecGetOr(r13Warm, 3L, 0L) < 50000000L)
     val st13 = xarStRecord(
@@ -1866,10 +1866,10 @@ private fun xarStRunCoreChecks(base: XarStrlist, rawBase: XarStrlist, work: Stri
     val b1 = xarMStRun(base, "--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript)
     val bin1 = xarTrim(vecGetOr(b1, 1L, ""))
     val stamp1 = xarStStamp("%i:%Z", bin1)
-    val ok1 = (xarMOkOut(r1, "val=15\n") != null &&
+    val ok1 = ((xarMOkOut(r1, "val=15\n")) != null &&
         xarMRc0(b1) != null &&
         xarRegularFileP(bin1) != null &&
-        xarRegularFileP(bin1 + ".sha256") != null)
+        (xarRegularFileP(bin1 + ".sha256")) != null)
     val st1 = xarStRecord(
         ok1,
         "cold compile + transitive --lib-dir import",
@@ -1878,7 +1878,7 @@ private fun xarStRunCoreChecks(base: XarStrlist, rawBase: XarStrlist, work: Stri
     )
     val r2 = xarStExec(cmdApp)
     val stamp2 = xarStStamp("%i:%Z", bin1)
-    val ok2 = (xarMOkOut(r2, "val=15\n") != null &&
+    val ok2 = ((xarMOkOut(r2, "val=15\n")) != null &&
         stamp1.length > 0L &&
         stamp1 == stamp2 &&
         vecGetOr(r2, 3L, 0L) < vecGetOr(r1, 3L, 0L))
@@ -1895,7 +1895,7 @@ private fun xarStRunCoreChecks(base: XarStrlist, rawBase: XarStrlist, work: Stri
     val r3 = xarStExec(cmdApp)
     val b3 = xarMStRun(base, "--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript)
     val bin3 = xarTrim(vecGetOr(b3, 1L, ""))
-    val ok3 = (xarMOkOut(r3, "val2=15\n") != null && !(bin3 == bin1))
+    val ok3 = ((xarMOkOut(r3, "val2=15\n")) != null && !(bin3 == bin1))
     val st3 = xarStRecord(
         ok3,
         "cache invalidation on script change",
@@ -1906,7 +1906,7 @@ private fun xarStRunCoreChecks(base: XarStrlist, rawBase: XarStrlist, work: Stri
     val r4 = xarStExec(cmdApp)
     val b4 = xarMStRun(base, "--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript)
     val bin4 = xarTrim(vecGetOr(b4, 1L, ""))
-    val ok4 = (xarMOkOut(r4, "val2=42\n") != null && !(bin4 == bin3))
+    val ok4 = ((xarMOkOut(r4, "val2=42\n")) != null && !(bin4 == bin3))
     val st4 = xarStRecord(
         ok4,
         "cache invalidation on transitive module change",
@@ -1918,8 +1918,8 @@ private fun xarStRunCoreChecks(base: XarStrlist, rawBase: XarStrlist, work: Stri
         "--", "-j", "4"
     )
     val r5b = xarMStRun(base, "--cache-dir", cacheDir, "--", argsScript, "--help")
-    val ok5 = (xarMOkOut(r5a, "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") != null &&
-        xarMOkOut(r5b, "(\"--help\")\n") != null)
+    val ok5 = ((xarMOkOut(r5a, "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n")) != null &&
+        (xarMOkOut(r5b, "(\"--help\")\n")) != null)
     val st5 = xarStRecord(
         ok5,
         "verbatim argument forwarding (--help/--unknown/--)",
@@ -1945,7 +1945,7 @@ private fun xarStRunCoreChecks(base: XarStrlist, rawBase: XarStrlist, work: Stri
     val d7 = if (xarMRc0(b7) != null && xarAbsPathP(bin7) != null && xarExecutableP(bin7) != null) xarStExec(listOf(bin7, "direct", "--ok")) else listOf(1L, "", "", 0L)
     val bad7 = xarMStRun(base, "--build-only", "--no-cache", argsScript)
     val ok7 = (xarMRc0(b7) != null &&
-        xarMOkOut(d7, "(\"direct\" \"--ok\")\n") != null &&
+        (xarMOkOut(d7, "(\"direct\" \"--ok\")\n")) != null &&
         vecGetOr(bad7, 0L, 0L) == 2L)
     val st7 = xarStRecord(
         ok7,
@@ -1966,11 +1966,11 @@ private fun xarStRunCoreChecks(base: XarStrlist, rawBase: XarStrlist, work: Stri
         tmpRoot,
         append(rawBase, listOf("--cache-dir", cacheDir, "--build-only", argsScript))
     )
-    val ok8 = (xarMOkOut(r8a, "(\"nocache\")\n") != null &&
+    val ok8 = ((xarMOkOut(r8a, "(\"nocache\")\n")) != null &&
         left8a == 0L &&
         vecGetOr(r8b, 0L, 0L) == 42L &&
         left8b == 0L &&
-        xarMOkOut(r8c, "(\"env-nocache\")\n") != null &&
+        (xarMOkOut(r8c, "(\"env-nocache\")\n")) != null &&
         left8c == 0L &&
         !(xarDirP(unusedCache) != null) &&
         xarMRc0(r8d) != null &&
@@ -2030,12 +2030,12 @@ private fun xarStRunSymlinkChecks(base: XarStrlist, work: String, cacheDir: Stri
         "./app.aln"
     )
     val tgtCnt = xarStDirEntryCount(realSymTgt)
-    val ok9 = (xarMAllFailHas("symlink", r9a, r9c, r9e, r9j, r9k, r9l, r9h, r9i, r9m) != null &&
+    val ok9 = ((xarMAllFailHas("symlink", r9a, r9c, r9e, r9j, r9k, r9l, r9h, r9i, r9m)) != null &&
         xarMRc0(r9b) != null &&
         tgtCnt == 0L &&
-        xarMOkOut(r9d, "(\"sgid-ok\")\n") != null &&
-        xarMOkOut(r9f, "(\"dpwd-ok\")\n") != null &&
-        xarMOkOut(r9g, "val2=42\n") != null)
+        (xarMOkOut(r9d, "(\"sgid-ok\")\n")) != null &&
+        (xarMOkOut(r9f, "(\"dpwd-ok\")\n")) != null &&
+        (xarMOkOut(r9g, "val2=42\n")) != null)
     return xarStRecord(
         ok9,
         "cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)",
@@ -2055,10 +2055,10 @@ private fun xarStRunTypecheckChecks(base: XarStrlist, work: String, cacheDir: St
     val bin14a = xarMOut1(b14a)
     val bin14b = xarMOut1(b14b)
     val ok14 = (!(vecGetOr(r14a, 0L, 0L) == 0L) &&
-        (xarStrContainsP(vecGetOr(r14a, 2L, ""), "Type error") != null ||
-            xarStrContainsP(vecGetOr(r14a, 1L, ""), "Type error") != null) &&
-        xarMOkOut(r14b, "2\n") != null &&
-        xarMOkOut(r14c, "2\n") != null &&
+        ((xarStrContainsP(vecGetOr(r14a, 2L, ""), "Type error")) != null ||
+            (xarStrContainsP(vecGetOr(r14a, 1L, ""), "Type error")) != null) &&
+        (xarMOkOut(r14b, "2\n")) != null &&
+        (xarMOkOut(r14c, "2\n")) != null &&
         xarMRc0(b14a) != null &&
         xarMRc0(b14b) != null &&
         xarRegularFileP(bin14a) != null &&
@@ -2080,8 +2080,8 @@ private fun xarStRunTypecheckChecks(base: XarStrlist, work: String, cacheDir: St
     val bin15d = xarMOut1(b15d)
     val bin15n = xarMOut1(b15n)
     val bin15s = xarMOut1(b15s)
-    val ok15s = (xarMFailHas(r15Cf, "--strict-types cannot be combined with --no-typecheck") != null &&
-        xarMOkOut(r15Run, "strict-ok\n") != null &&
+    val ok15s = ((xarMFailHas(r15Cf, "--strict-types cannot be combined with --no-typecheck")) != null &&
+        (xarMOkOut(r15Run, "strict-ok\n")) != null &&
         xarMRc0(b15d) != null &&
         xarMRc0(b15n) != null &&
         xarMRc0(b15s) != null &&

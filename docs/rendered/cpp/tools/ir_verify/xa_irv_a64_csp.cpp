@@ -2551,7 +2551,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// True for the AIR call opcodes with a machine call per lowering path.
 // local
 [[nodiscard]] bool xav_a64_csp_call_op_p(AlVal op) {
-  return al_truthy(al_member(op, sexp("call", "call.u", "call.rt", "call.clo", "call.ext", "call.ext.raw")));
+  return al_truthy(al_member(op, sexp("call", "call.u", "call.rt", "call.clo", "h.mv.call", "call.ext", "call.ext.raw")));
 }
 
 /// Recomputed safepoint bit of AIR call `pi` (the verifier's copy of the MIR rules): `call.ext*` none; `call.rt` none
@@ -3676,8 +3676,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (!(al_truthy(xav_a64_csp_ptr_src_p(c, al_at_c<2>(cx), al_at_c<6>(cx))))) &&
       al_truthy(fixnump(xav_i3(ins))) &&
       al_truthy(fixnump(xav_i4(ins))) &&
-      (xav_i3(ins) == al_fx_add(xav_i4(ins), int64_t{1})) &&
-      (xav_i4(ins) <= int64_t{60})) {
+      (xav_i3(ins) >= int64_t{1}) &&
+      (xav_i3(ins) <= int64_t{61}) &&
+      (xav_i4(ins) >= int64_t{0}) &&
+      (xav_i4(ins) < xav_i3(ins))) {
       return xav_a64_csp_gset(st, d, al_sym("tag0"));
     } else {
       return xav_a64_csp_step_mem(st, ins, j, cx);

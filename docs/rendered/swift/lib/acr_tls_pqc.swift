@@ -177,7 +177,7 @@ enum AcrTlsPqc {
     /// Verify a pure ML-DSA signature (empty context) of kind over msg with public key pk (strict FIPS 204 lengths).
     static func tlsMldsaVerify(_ kind: String, _ pk: String, _ msg: String, _ sig: String) -> Bool {
         let lvl = tlsMldsaLevel(kind)
-        return (lvl > 0 && Mldsa.mldsaVerify(lvl, pk, msg, "", sig) != nil)
+        return (lvl > 0 && (Mldsa.mldsaVerify(lvl, pk, msg, "", sig)) != nil)
     }
 
     /// Value of one ASCII hex digit.

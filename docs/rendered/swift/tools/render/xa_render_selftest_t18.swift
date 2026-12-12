@@ -49,7 +49,7 @@ private func xarT18StTryRender(_ src: String, _ lang: String) -> Any? {
 /// Confirm rendered output is non-empty and leaks zero internal Wave-T18 or Wave-T15 markers.
 private func xarT18StNoMarkersP(_ out: String) -> Bool {
     return (Int64(out.count) > 0 &&
-        xarStMHasNone(
+        (xarStMHasNone(
             out,
             "__xar_t18_kind",
             "__xar_t18_as",
@@ -67,14 +67,14 @@ private func xarT18StNoMarkersP(_ out: String) -> Bool {
             "__xar_t18_rs_some",
             "__xar_t15_call",
             "__xar_t15_generic"
-        ) != nil)
+        )) != nil)
 }
 
 /// Check that every substring in `needles` occurs in `hay`.
 private func xarT18StHasList(_ hay: String, _ needles: Any?) -> Bool {
     if needles == nil {
         return true
-    } else if xarStrContainsP(hay, needles.0) != nil {
+    } else if (xarStrContainsP(hay, needles.0)) != nil {
         return xarT18StHasList(hay, needles.1)
     } else {
         return nil
@@ -83,8 +83,8 @@ private func xarT18StHasList(_ hay: String, _ needles: Any?) -> Bool {
 
 /// Verify a fail-closed diagnostic uses the exact Section 10.2 unsupported-construct format for `lang`.
 private func xarT18StUnsupportedP(_ msg: String, _ lang: String) -> Bool {
-    return (xarStrContainsP(msg, "render: ") != nil &&
-        xarStrContainsP(msg, " is not supported in " + lang) != nil)
+    return ((xarStrContainsP(msg, "render: ")) != nil &&
+        (xarStrContainsP(msg, " is not supported in " + lang)) != nil)
 }
 
 /// Probe whether the resolved `python3` binary is Python 3.12+ (supporting PEP 695 `type X = ...`).
@@ -106,7 +106,7 @@ private func xarT18StPyCompatLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: An
         let nl = stringFind(s, "\n", i)
         let end = (nl < 0 ? n : nl + 1)
         let ln = sub(s, i, end)
-        let ln2 = ((Int64(ln.count) > 5 && stringEqAt(ln, 0, "type ") != nil && stringFind(ln, " = ", 5) >= 0) ? sub(ln, 5, Int64(ln.count)) : ln)
+        let ln2 = ((Int64(ln.count) > 5 && (stringEqAt(ln, 0, "type ")) != nil && stringFind(ln, " = ", 5) >= 0) ? sub(ln, 5, Int64(ln.count)) : ln)
         return xarT18StPyCompatLoop(s, end, n, (ln2, acc))
     }
 }
@@ -255,7 +255,7 @@ private func xarT18StRunRust(_ td: Any?, _ stem: String, _ hdr: String, _ rs: St
     } else {
         let src = xarPathJoin(td, stem + ".rs")
         let exe = xarPathJoin(td, stem + "_bin")
-        let full = (Int64(hdr.count) > 0 ? hdr + "\n" : "") + rs + "\n" + tail + "\n"
+        let full = ((Int64(hdr.count) > 0 ? hdr + "\n" : "")) + rs + "\n" + tail + "\n"
         let _w = writeFile(src, full)
         let cr = sysExec([rc, "--edition=2021", "-o", exe, src], "")
         xarSafeUnlink(src)
@@ -296,7 +296,7 @@ private func xarT18StSec7JsDrv(_ isTs: Bool) -> String {
     let tr = (isTs ? ": string" : "")
     let ea = (isTs ? ": any" : "")
     let ma = (isTs ? "<any, any>" : "")
-    return "function _mf(fn" + ta + ")" + tr + " {\n" + "  try { fn(); return 'noerr'; }\n" + "  catch (e" + ea + ") { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; }\n" + "}\n" + "const out = [\n" + "  String(route(new Map" + ma + "([[sym(':method'), 'GET'], [sym(':path'), '/ab']]))),\n" + "  String(route(new Map" + ma + "([[sym(':method'), 'GET'], [sym(':path'), '/ab'], [sym(':timeout'), 7n]]))),\n" + "  String(route(new Map" + ma + "([[sym(':method'), 'POST'], [sym(':path'), '/']]))),\n" + "  String(describe(null)), String(describe(7n)), String(describe('abc')),\n" + "  String(describe(new Map" + ma + "([[sym(':path'), 'xy'], [sym(':z'), 1n]]))),\n" + "  _mf(() => describe(sym('q'))),\n" + "  _mf(() => describe(1152921504606846976n * 4n)),\n" + "  String(f(new Map" + ma + "([[sym(':a'), 1n]]))),\n" + "  String(f(new Map" + ma + "([[sym(':a'), 1n], [sym(':b'), 2n]])) === sym('no')),\n" + "  String(f(new Map" + ma + "([[sym(':a'), null]])) === null),\n" + "  String(f(new Map" + ma + "()) === sym('no')),\n" + "  String(g(new Map" + ma + "([[sym(':a'), 4n], [sym(':q'), 0n]]))),\n" + "  String(g(new Map" + ma + "([[sym(':a'), 's']]))),\n" + "  (h(1n, 2n)" + (isTs ? " as any" : "") + ").map(String).join(','),\n" + "  String(h(null, 2n) === sym('none')),\n" + "];\n" + "console.log(out.join('|'));\n"
+    return "function _mf(fn" + ta + ")" + tr + " {\n" + "  try { fn(); return 'noerr'; }\n" + "  catch (e" + ea + ") { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; }\n" + "}\n" + "const out = [\n" + "  String(route(new Map" + ma + "([[sym(':method'), 'GET'], [sym(':path'), '/ab']]))),\n" + "  String(route(new Map" + ma + "([[sym(':method'), 'GET'], [sym(':path'), '/ab'], [sym(':timeout'), 7n]]))),\n" + "  String(route(new Map" + ma + "([[sym(':method'), 'POST'], [sym(':path'), '/']]))),\n" + "  String(describe(null)), String(describe(7n)), String(describe('abc')),\n" + "  String(describe(new Map" + ma + "([[sym(':path'), 'xy'], [sym(':z'), 1n]]))),\n" + "  _mf(() => describe(sym('q'))),\n" + "  _mf(() => describe(1152921504606846976n * 4n)),\n" + "  String(f(new Map" + ma + "([[sym(':a'), 1n]]))),\n" + "  String(f(new Map" + ma + "([[sym(':a'), 1n], [sym(':b'), 2n]])) === sym('no')),\n" + "  String(f(new Map" + ma + "([[sym(':a'), null]])) === null),\n" + "  String(f(new Map" + ma + "()) === sym('no')),\n" + "  String(g(new Map" + ma + "([[sym(':a'), 4n], [sym(':q'), 0n]]))),\n" + "  String(g(new Map" + ma + "([[sym(':a'), 's']]))),\n" + "  (h(1n, 2n)" + ((isTs ? " as any" : "")) + ").map(String).join(','),\n" + "  String(h(null, 2n) === sym('none')),\n" + "];\n" + "console.log(out.join('|'));\n"
 }
 
 /// Erlang eval expression checking all 16 reduced Contract Section 7 assertions.
@@ -327,7 +327,7 @@ private func xarT18StSec7Dyn(_ td: Any?, _ is312: Bool) -> Bool {
     let (efOk, efMsg) = xarT18StTryRender(src, "erl")
     let (tscOk, tscErr) = xarT18StCheckTsc(td, "t18_sec7", ts)
     let erlFc = (!(efOk != nil) &&
-        xarStrContainsP(efMsg, "render: type pattern str is not supported in erl") != nil)
+        (xarStrContainsP(efMsg, "render: type pattern str is not supported in erl")) != nil)
     let ok = (nom != nil &&
         okPy != nil &&
         okJs != nil &&
@@ -338,7 +338,7 @@ private func xarT18StSec7Dyn(_ td: Any?, _ is312: Bool) -> Bool {
     return xarStReport(
         "t18-sec7-dynamic",
         ok,
-        (ok != nil ? "Contract sec 7 (route/describe/f/g/h) live parity on py/js/ts/erl + erl fail-closed (: s str) ok" : xarStMFlags("nom"(nom), "py"(okPy), "js"(okJs), "ts"(okTs), "erl"(okErl), "erl-fc"(erlFc)) + " tsc=" + xarOkstr(tscOk, tscErr) + (erlFc != nil ? "" : " erl-msg=" + efMsg))
+        (ok != nil ? "Contract sec 7 (route/describe/f/g/h) live parity on py/js/ts/erl + erl fail-closed (: s str) ok" : xarStMFlags("nom"(nom), "py"(okPy), "js"(okJs), "ts"(okTs), "erl"(okErl), "erl-fc"(erlFc)) + " tsc=" + xarOkstr(tscOk, tscErr) + ((erlFc != nil ? "" : " erl-msg=" + efMsg)))
     )
 }
 
@@ -369,7 +369,7 @@ private func xarT18StSemJsDrv(_ isTs: Bool) -> String {
     let ea = (isTs ? ": any" : "")
     let va = (isTs ? ": any" : "")
     let ma = (isTs ? "<any, any>" : "")
-    return "const _err = (fn" + ta + ") => { try { fn(); return 'noerr'; } catch (e" + ea + ") { return String(e && e.message || e); } };\n" + "const _s = (x" + va + ")" + (isTs ? ": string" : "") + " => typeof x === 'symbol' ? (Symbol.keyFor(x) ?? '') : (x === null ? 'nil' : (Array.isArray(x) ? '[' + x.map(_s).join(',') + ']' : String(x)));\n" + "const _m = (ps" + (isTs ? ": [any, any][]" : "") + ") => new Map" + ma + "(ps);\n" + "let cnt = 0;\n" + "const _b = (v" + (isTs ? ": bigint" : "") + ") => () => { cnt++; return v; };\n" + "cnt = 0; const o1 = dfltOnce(_m([]), _b(5n)), c1 = cnt;\n" + "cnt = 0; const o2 = dfltOnce(_m([]), _b(0n)), c2 = cnt;\n" + "cnt = 0; const o3 = dfltOnce(_m([[sym(':a'), 3n]]), _b(5n)), c3 = cnt;\n" + "cnt = 0; const o4 = dfltOnce(_m([[sym(':a'), 3n], [sym(':z'), 1n]]), _b(5n)), c4 = cnt;\n" + "const MN = -1152921504606846976n, MX = 1152921504606846975n;\n" + "const out = [\n" + "  _s(phaseOrder(_m([[sym(':b'), 2n]]))), _s(phaseOrder(_m([[sym(':a'), 10n], [sym(':b'), 1n]]))),\n" + "  _s(phaseOrder(_m([[sym(':a'), null], [sym(':b'), 1n]]))), _err(() => phaseOrder(_m([[sym(':b'), 1n]]))),\n" + "  _s(nestedPhase(_m([[sym(':left'), _m([])], [sym(':right'), _m([[sym(':ok'), 2n]])]]))),\n" + "  _err(() => dfltOrder(_m([]))), _err(() => dfltOrder(_m([[sym(':a'), 1n]]))), _s(dfltOrder(_m([[sym(':a'), 1n], [sym(':b'), 2n]]))),\n" + "  _s(dfltScope(_m([[sym(':x'), 7n]]))), _s(dfltScope(_m([[sym(':x'), 7n], [sym(':y'), 20n]]))),\n" + "  _err(() => dfltGuardTrap(_m([]))), _s(dfltGuardTrap(_m([[sym(':a'), 9n]]))),\n" + "  [o1, c1, o2, c2, o3, c3, o4, c4].map(String).join(','),\n" + "  _s(nilCases(_m([[sym(':a'), null]]))), _s(nilCases(_m([[sym(':a'), 7n]]))), _s(nilCases(_m([]))),\n" + "  _s(nilCases(_m([[sym(':b'), null]]))), _s(nilCases(_m([[sym(':b'), 9n]]))), _s(nilCases(_m([[sym(':c'), 1n]]))),\n" + "  [dfltNil(_m([])), dfltNil(_m([[sym(':a'), null]])), dfltNil(_m([[sym(':a'), 5n]])), dfltNil(_m([[sym(':a'), 5n], [sym(':b'), 1n]]))].map(String).join(','),\n" + "  [true, null, 0n, 1n, sym('yes'), 'true'].map((v) => _s(strictBool(v))).join(','),\n" + "  [_m([[sym(':b'), true]]), _m([[sym(':b'), null]]), _m([[sym(':b'), 1n]]), _m([[sym(':b'), 0n]]), _m([[sym(':b'), sym('yes')]]), _m([]), _m([[sym(':b'), true], [sym(':x'), 1n]])].map((v) => _s(strictBoolRec(v))).join(','),\n" + "  [true, null, sym('a'), 0n, 1n, 'a'].map((v) => _s(boolOrSym(v))).join(','),\n" + "  [sym('a'), sym(':k'), true, null, 1n].map((v) => _s(symOnly(v))).join(','),\n" + "  [0n, MN, MX, MN - 1n, MX + 1n, 1152921504606846976n * 4n, 1.5, true, null].map((v) => _s(fix61Kind(v))).join(','),\n" + "  [MN, MX, MN - 1n, MX + 1n, true].map((v) => String(fixnumTest(v))).join(','),\n" + "  _s(punDemo(_m([[sym(':host'), 'srv'], [sym(':port'), 80n], [sym(':x'), 1n]]))),\n" + "  _s(whenSomeDemo(3n, 4n)) + ',' + _s(whenSomeDemo(null, 4n)),\n" + "  _s(whenMatchDemo(_m([[sym(':k'), 5n], [sym(':z'), 0n]]))) + ',' + _s(whenMatchDemo(_m([[sym(':k'), 'no']]))),\n" + "  _s(ifSomeShort(null)),\n" + "];\n" + "console.log(out.join('|'));\n"
+    return "const _err = (fn" + ta + ") => { try { fn(); return 'noerr'; } catch (e" + ea + ") { return String(e && e.message || e); } };\n" + "const _s = (x" + va + ")" + ((isTs ? ": string" : "")) + " => typeof x === 'symbol' ? (Symbol.keyFor(x) ?? '') : (x === null ? 'nil' : (Array.isArray(x) ? '[' + x.map(_s).join(',') + ']' : String(x)));\n" + "const _m = (ps" + ((isTs ? ": [any, any][]" : "")) + ") => new Map" + ma + "(ps);\n" + "let cnt = 0;\n" + "const _b = (v" + ((isTs ? ": bigint" : "")) + ") => () => { cnt++; return v; };\n" + "cnt = 0; const o1 = dfltOnce(_m([]), _b(5n)), c1 = cnt;\n" + "cnt = 0; const o2 = dfltOnce(_m([]), _b(0n)), c2 = cnt;\n" + "cnt = 0; const o3 = dfltOnce(_m([[sym(':a'), 3n]]), _b(5n)), c3 = cnt;\n" + "cnt = 0; const o4 = dfltOnce(_m([[sym(':a'), 3n], [sym(':z'), 1n]]), _b(5n)), c4 = cnt;\n" + "const MN = -1152921504606846976n, MX = 1152921504606846975n;\n" + "const out = [\n" + "  _s(phaseOrder(_m([[sym(':b'), 2n]]))), _s(phaseOrder(_m([[sym(':a'), 10n], [sym(':b'), 1n]]))),\n" + "  _s(phaseOrder(_m([[sym(':a'), null], [sym(':b'), 1n]]))), _err(() => phaseOrder(_m([[sym(':b'), 1n]]))),\n" + "  _s(nestedPhase(_m([[sym(':left'), _m([])], [sym(':right'), _m([[sym(':ok'), 2n]])]]))),\n" + "  _err(() => dfltOrder(_m([]))), _err(() => dfltOrder(_m([[sym(':a'), 1n]]))), _s(dfltOrder(_m([[sym(':a'), 1n], [sym(':b'), 2n]]))),\n" + "  _s(dfltScope(_m([[sym(':x'), 7n]]))), _s(dfltScope(_m([[sym(':x'), 7n], [sym(':y'), 20n]]))),\n" + "  _err(() => dfltGuardTrap(_m([]))), _s(dfltGuardTrap(_m([[sym(':a'), 9n]]))),\n" + "  [o1, c1, o2, c2, o3, c3, o4, c4].map(String).join(','),\n" + "  _s(nilCases(_m([[sym(':a'), null]]))), _s(nilCases(_m([[sym(':a'), 7n]]))), _s(nilCases(_m([]))),\n" + "  _s(nilCases(_m([[sym(':b'), null]]))), _s(nilCases(_m([[sym(':b'), 9n]]))), _s(nilCases(_m([[sym(':c'), 1n]]))),\n" + "  [dfltNil(_m([])), dfltNil(_m([[sym(':a'), null]])), dfltNil(_m([[sym(':a'), 5n]])), dfltNil(_m([[sym(':a'), 5n], [sym(':b'), 1n]]))].map(String).join(','),\n" + "  [true, null, 0n, 1n, sym('yes'), 'true'].map((v) => _s(strictBool(v))).join(','),\n" + "  [_m([[sym(':b'), true]]), _m([[sym(':b'), null]]), _m([[sym(':b'), 1n]]), _m([[sym(':b'), 0n]]), _m([[sym(':b'), sym('yes')]]), _m([]), _m([[sym(':b'), true], [sym(':x'), 1n]])].map((v) => _s(strictBoolRec(v))).join(','),\n" + "  [true, null, sym('a'), 0n, 1n, 'a'].map((v) => _s(boolOrSym(v))).join(','),\n" + "  [sym('a'), sym(':k'), true, null, 1n].map((v) => _s(symOnly(v))).join(','),\n" + "  [0n, MN, MX, MN - 1n, MX + 1n, 1152921504606846976n * 4n, 1.5, true, null].map((v) => _s(fix61Kind(v))).join(','),\n" + "  [MN, MX, MN - 1n, MX + 1n, true].map((v) => String(fixnumTest(v))).join(','),\n" + "  _s(punDemo(_m([[sym(':host'), 'srv'], [sym(':port'), 80n], [sym(':x'), 1n]]))),\n" + "  _s(whenSomeDemo(3n, 4n)) + ',' + _s(whenSomeDemo(null, 4n)),\n" + "  _s(whenMatchDemo(_m([[sym(':k'), 5n], [sym(':z'), 0n]]))) + ',' + _s(whenMatchDemo(_m([[sym(':k'), 'no']]))),\n" + "  _s(ifSomeShort(null)),\n" + "];\n" + "console.log(out.join('|'));\n"
 }
 
 /// Expected JS/TS output string for the Section 3 semantics edge battery.
@@ -398,10 +398,10 @@ private func xarT18StAdtMixDyn(_ td: Any?) -> Bool {
         xarT18StNoMarkersP(js) &&
         xarT18StNoMarkersP(ts) &&
         xarT18StNoMarkersP(erl) &&
-        xarStRunPy(td, "t18-adt-mix-py", py, pyDrv, "0|5|17|mf|0|105|mf") != nil &&
-        xarStRunJs(td, "t18-adt-mix-js", js, jsDrv, "0|5|17|mf|0|105|mf") != nil &&
-        xarStRunTs(td, "t18_adt_mix_ts", ts, tsDrv, "0|5|17|mf|0|105|mf") != nil &&
-        xarStRunErl(td, "t18-adt-mix-erl", erl, erlExpr, "{0,5,17,mf,0,105,mf}") != nil)
+        (xarStRunPy(td, "t18-adt-mix-py", py, pyDrv, "0|5|17|mf|0|105|mf")) != nil &&
+        (xarStRunJs(td, "t18-adt-mix-js", js, jsDrv, "0|5|17|mf|0|105|mf")) != nil &&
+        (xarStRunTs(td, "t18_adt_mix_ts", ts, tsDrv, "0|5|17|mf|0|105|mf")) != nil &&
+        (xarStRunErl(td, "t18-adt-mix-erl", erl, erlExpr, "{0,5,17,mf,0,105,mf}")) != nil)
 }
 
 /// Self-test 2: defaults-phase ordering, absent/present nil, strict bool, fix61, binding forms across py/js/ts/erl.
@@ -448,10 +448,10 @@ private func xarT18StStaticGo(_ td: Any?) -> Bool {
     let (ok7, g7) = xarT18StTryRender(s7, "go")
     let (okg, goOut) = xarT18StTryRender(gs, "go")
     let diag = (!(ok7 != nil) &&
-        xarStrContainsP(
+        (xarStrContainsP(
             g7,
             "render: optional binding with erased numeric operands is not supported in go"
-        ) != nil)
+        )) != nil)
     if !(okg != nil) {
         return xarStReport("t18-static-go", nil, "render err: " + goOut)
     } else {
@@ -500,7 +500,7 @@ private func xarT18StStaticCpp(_ td: Any?) -> Bool {
         return xarStReport(
             "t18-static-cpp",
             nil,
-            "render err: s7=" + (ok7 != nil ? "ok" : c7) + " sem=" + (oks != nil ? "ok" : cs)
+            "render err: s7=" + ((ok7 != nil ? "ok" : c7)) + " sem=" + ((oks != nil ? "ok" : cs))
         )
     } else {
         let nom = (xarT18StNoMarkersP(c7) && xarT18StNoMarkersP(cs))
@@ -534,7 +534,7 @@ private func xarT18StCheckSkLang(_ td: Any?, _ stem: String, _ src: String, _ la
         return [ok, lang + ":" + xarStMFlags("det"(det), "bal"(bal), "nom"(nom), "tool"(tool))]
     } else {
         let fc = (!(ok1 != nil) && xarT18StUnsupportedP(o1, lang))
-        return [fc, lang + ":" + (fc != nil ? "unsupported-ok" : "err=" + o1)]
+        return [fc, lang + ":" + ((fc != nil ? "unsupported-ok" : "err=" + o1))]
     }
 }
 
@@ -582,7 +582,7 @@ private func xarT18StStaticRustSk(_ td: Any?) -> Bool {
         xarT18StRunRust(td, "t18_rust_typed", "", rsOut, rsTail, "8|-1|9"))
     let r7Ok = (okR7 != nil ? (xarT18StNoMarkersP(rs7) && xarStSkBalancedP(rs7) != nil) : xarT18StUnsupportedP(rs7, "rust"))
     let rmFc = (!(okRm != nil) &&
-        xarStrContainsP(rsm, "render: mixed nominal match is not supported in rust") != nil)
+        (xarStrContainsP(rsm, "render: mixed nominal match is not supported in rust")) != nil)
     let sw = xarT18StCheckSkLang(td, "t18_swift_typed", xarT18StSkTypedSrc(), "swift")
     let kt = xarT18StCheckSkLang(td, "t18_kotlin_typed", xarT18StSkTypedSrc(), "kotlin")
     let swFc = xarT18StDiagAll(
@@ -616,7 +616,7 @@ private func xarT18StDiagAll(_ src: String, _ langs: Any?, _ needle: String) -> 
         return true
     } else {
         let (ok, msg) = xarT18StTryRender(src, langs.0)
-        if (!(ok != nil) && xarStrContainsP(msg, needle) != nil) {
+        if (!(ok != nil) && (xarStrContainsP(msg, needle)) != nil) {
             return xarT18StDiagAll(src, langs.1, needle)
         } else {
             return nil
@@ -895,12 +895,12 @@ private func xarT18StSkSymLitNoNarrow() -> Bool {
         xarT18StNoMarkersP(ktOut) &&
         xarStSkBalancedP(swOut) != nil &&
         xarStSkBalancedP(ktOut) != nil &&
-        !(xarStrContainsP(swOut, "if let b = x as? Bool, b { return \"t\" }") != nil) &&
-        !(xarStrContainsP(ktOut, "is String -> _x; true -> \"t\"") != nil) &&
-        xarStrContainsP(swOut, ", true)") != nil &&
-        xarStrContainsP(swOut, ", \"hello\")") != nil &&
-        xarStrContainsP(ktOut, "== (true as Any?)") != nil &&
-        xarStrContainsP(ktOut, "== (\"hello\" as Any?)") != nil)
+        !((xarStrContainsP(swOut, "if let b = x as? Bool, b { return \"t\" }")) != nil) &&
+        !((xarStrContainsP(ktOut, "is String -> _x; true -> \"t\"")) != nil) &&
+        (xarStrContainsP(swOut, ", true)")) != nil &&
+        (xarStrContainsP(swOut, ", \"hello\")")) != nil &&
+        (xarStrContainsP(ktOut, "== (true as Any?)")) != nil &&
+        (xarStrContainsP(ktOut, "== (\"hello\" as Any?)")) != nil)
 }
 
 /// Assert that every fixture in `srcs` fails closed on `sym` in both Swift and Kotlin.
@@ -948,13 +948,13 @@ private func xarT18StSkSymDisjoint(_ td: Any?) -> Bool {
     let swShape = (swOk != nil &&
         xarT18StNoMarkersP(swOut) &&
         xarStSkBalancedP(swOut) != nil &&
-        xarStrContainsP(swOut, "if v is String { return true }; if let b = v as? Bool { return b }") != nil &&
-        xarStrContainsP(swOut, "if let b = x as? Bool, b { return \"t\" }") != nil)
+        (xarStrContainsP(swOut, "if v is String { return true }; if let b = v as? Bool { return b }")) != nil &&
+        (xarStrContainsP(swOut, "if let b = x as? Bool, b { return \"t\" }")) != nil)
     let ktShape = (ktOk != nil &&
         xarT18StNoMarkersP(ktOut) &&
         xarStSkBalancedP(ktOut) != nil &&
-        xarStrContainsP(ktOut, "_x is String || _x == true") != nil &&
-        xarStrContainsP(ktOut, "is String -> _x; true -> \"t\"") != nil)
+        (xarStrContainsP(ktOut, "_x is String || _x == true")) != nil &&
+        (xarStrContainsP(ktOut, "is String -> _x; true -> \"t\"")) != nil)
     let litOk = xarT18StSkSymLitNoNarrow()
     let swRun = (swShape != nil ? xarT18StRunSwiftSym(td, swOut) : nil)
     let ktRun = (ktShape != nil ? xarT18StRunKotlinSym(td, ktOut) : nil)

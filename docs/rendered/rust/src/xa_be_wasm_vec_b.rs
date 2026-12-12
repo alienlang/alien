@@ -313,7 +313,7 @@ pub fn xa_be_wasm_emit_tree(ins: Val, want: Val, fx: Val, mc: Val, acc: Val) -> 
             {
                 let r = xa_be_wasm_op(head(args), 126, None, fx, mc, acc);
                 vec![
-                    if (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")).is_none()) {
+                    if (!((xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")).is_none())) {
                         head(r)
                     } else {
                         cons(131, xa_obj_wasm_i64_const(-8, head(r)))
@@ -982,7 +982,7 @@ pub fn xa_be_wasm_emit_loadx_diet(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
         let r2 = xa_be_wasm_op(off, 126, None, fx, tail(r1), head(r1));
         cons(xa_be_wasm_set_pre(dn, dsk, 126, fx, xa_obj_wasm_call(nth(0, stub), head(r2))), tail(r2))
     } else {
-        let chk_p = (!(xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none());
+        let chk_p = (!((xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none()));
         if al_truthy(&(chk_p)) {
             let r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0);
             cons(
@@ -1125,7 +1125,7 @@ pub fn xa_be_wasm_emit_storex_diet(ins: Val, fx: Val, mc: Val, acc: Val) -> Val 
         let r3 = xa_be_wasm_op(vop, 126, None, fx, tail(r2), head(r2));
         cons(xa_obj_wasm_call(nth(0, stub), head(r3)), tail(r3))
     } else {
-        let chk_p = (!(xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none());
+        let chk_p = (!((xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none()));
         if al_truthy(&(chk_p)) {
             let r0 = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc);
             let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
@@ -1152,7 +1152,7 @@ fn xa_be_wasm_w256_inst_ok_p(ins: Val, valtbl: Val, mc: Val) -> Val {
         (if pairp(dty) { xa_be_wasm_vfl_p((nth(1, dty)).to_string()) } else { None })
     } else if (op == "v.fma") {
         if (pairp(dty) && al_truthy(&(xa_be_wasm_vfl_p((nth(1, dty)).to_string())))) {
-            (!(xa_be_wasm_fn_info(xa_be_wasm_fma_helper(((nth(1, dty)).to_string() == "f32"), None), mc)).is_none())
+            (!((xa_be_wasm_fn_info(xa_be_wasm_fma_helper(((nth(1, dty)).to_string() == "f32"), None), mc)).is_none()))
         } else {
             true
         }
@@ -1427,7 +1427,10 @@ pub fn xa_be_wasm_emit_vpair(ins0: Val, ins1: Val, bi: Val, ii: Val, fx: Val, mc
     let oop = nth(2, a0);
     let skip = fx.get("mchk-skip");
     let k0 = al_wrap((al_wrap((bi * 4294967296)) + ii));
-    let unck = ((!skip.is_none()) && ((!skip.get(k0).is_none()) && (!(skip.get(al_wrap((k0 + 1)))).is_none())));
+    let unck = (
+        (!skip.is_none()) &&
+        ((!skip.get(k0).is_none()) && (!((skip.get(al_wrap((k0 + 1)))).is_none())))
+    );
     let r0 = (if al_truthy(&(xa_be_wasm_vpair_skip_p(k0, fx))) { {
         let rb = xa_be_wasm_op(bop, 126, None, fx, mc, acc);
         let ro = xa_be_wasm_op(oop, 126, None, fx, tail(rb), xa_obj_wasm_op(167, head(rb)));
@@ -2850,7 +2853,7 @@ fn xa_be_wasm_gd_outline_blks(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, d
             } else if ((k == 5) &&
                 (ekind == "type") &&
                 (xa_list_len(etrap) == 1) &&
-                (!(xa_be_wasm_gd_match_chk_sub(bmap.get(ok), v, err, uc)).is_none())) {
+                (!((xa_be_wasm_gd_match_chk_sub(bmap.get(ok), v, err, uc)).is_none()))) {
                 let sm = xa_be_wasm_gd_match_chk_sub(bmap.get(ok), v, err, uc);
                 let p0 = xa_be_wasm_gd_keep_tail(insts, ni, bv, av, cv, uc, xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - 3)), None));
                 let p1 = cons(

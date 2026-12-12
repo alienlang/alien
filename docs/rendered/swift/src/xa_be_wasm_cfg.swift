@@ -206,7 +206,7 @@ private func xaBeWasmScfgDomP(_ a: Any?, _ b: Any?, _ idom: Any?) -> Any? {
 private func xaBeWasmScfgRedP(_ back: Any?, _ rpos: Any?, _ idom: Any?) -> Any? {
     if back == nil {
         return true
-    } else if xaBeWasmScfgDomP(rpos[back.0.1], rpos[back.0.0], idom) != nil {
+    } else if (xaBeWasmScfgDomP(rpos[back.0.1], rpos[back.0.0], idom)) != nil {
         return xaBeWasmScfgRedP(back.1, rpos, idom)
     } else {
         return nil
@@ -219,7 +219,7 @@ private func xaBeWasmScfgSplitU(_ u: Any?, _ vs: Any?, _ idom: Any?, _ dacc: Any
         return [reverse(dacc), indeg, nbacks]
     } else {
         let v = vs.0
-        if xaBeWasmScfgDomP(v, u, idom) != nil {
+        if (xaBeWasmScfgDomP(v, u, idom)) != nil {
             return xaBeWasmScfgSplitU(u, vs.1, idom, dacc, indeg, ((u, v), nbacks))
         } else {
             let c = indeg[v]
@@ -428,7 +428,7 @@ private func xaBeWasmScfgColdMap(_ rpo: Any?, _ ri: Any?, _ blks: Any?, _ m: Any
             rpo.1,
             ri + 1,
             blks,
-            (xaAirVHasAttrP(xaAirBlkAttrs(b), "cold") != nil ? m.merging([ri: true]) { _, new in new } : m)
+            ((xaAirVHasAttrP(xaAirBlkAttrs(b), "cold")) != nil ? m.merging([ri: true]) { _, new in new } : m)
         )
     }
 }
@@ -479,7 +479,7 @@ private func xaBeWasmScfgCertVs(_ u: Any?, _ vs: Any?, _ lend: Any?) -> Any? {
 private func xaBeWasmScfgCertEdges(_ i: Any?, _ nr: Any?, _ succs1: Any?, _ lend: Any?) -> Any? {
     if i >= nr {
         return true
-    } else if xaBeWasmScfgCertVs(i, succs1[i], lend) != nil {
+    } else if (xaBeWasmScfgCertVs(i, succs1[i], lend)) != nil {
         return xaBeWasmScfgCertEdges(i + 1, nr, succs1, lend)
     } else {
         return nil
@@ -514,7 +514,7 @@ private func xaBeWasmScfgCertPair(_ h1: Any?, _ e1: Any?, _ hs: Any?, _ lend: An
 private func xaBeWasmScfgCertLoops(_ hs: Any?, _ allHs: Any?, _ lend: Any?) -> Any? {
     if hs == nil {
         return true
-    } else if xaBeWasmScfgCertPair(hs.0, lend[hs.0], allHs, lend) != nil {
+    } else if (xaBeWasmScfgCertPair(hs.0, lend[hs.0], allHs, lend)) != nil {
         return xaBeWasmScfgCertLoops(hs.1, allHs, lend)
     } else {
         return nil
@@ -608,7 +608,7 @@ private func xaBeWasmScfgInlifScan(_ blks1: Any?, _ bidx1: Any?, _ preds1: Any?,
             lend[join] == nil &&
             ends[bi] == nil &&
             ends[mid] == nil &&
-            xaBeWasmScfgInlifTmOkP(xaAirBlkTerm(xaAirVBlkAt(blks1, mid)), bidx1, mid, join) != nil)
+            (xaBeWasmScfgInlifTmOkP(xaAirBlkTerm(xaAirVBlkAt(blks1, mid)), bidx1, mid, join)) != nil)
         if !(ok0 != nil) {
             return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, i + 1, nr, inlif, skip)
         } else {
@@ -772,7 +772,7 @@ private func xaBeWasmScfgInLoopRange(_ i: Any?, _ e: Any?, _ blks1: Any?, _ m: A
             i + 1,
             e,
             blks1,
-            (xaAirVHasAttrP(xaAirBlkAttrs(b), "cold") != nil ? m : m.merging([i: true]) { _, new in new })
+            ((xaAirVHasAttrP(xaAirBlkAttrs(b), "cold")) != nil ? m : m.merging([i: true]) { _, new in new })
         )
     }
 }
@@ -799,7 +799,7 @@ func xaBeWasmScfgPlan(_ blks: Any?, _ nb: Any?, _ hasHnd: Any?) -> Any? {
         let rpos = xaBeWasmScfgRpoPos(rpo, 0, [:])
         let rg = xaBeWasmScfgRgraph(rpo, 0, rpos, succs0, [:], [:])
         let idom = xaBeWasmScfgIdomFix(nr, rg.1, [:].merging([0: 0]) { _, new in new })
-        if !(xaBeWasmScfgRedP(nth(2, dr), rpos, idom) != nil) {
+        if !((xaBeWasmScfgRedP(nth(2, dr), rpos, idom)) != nil) {
             return nil
         } else {
             let sp = xaBeWasmScfgSplitEdges(0, nr, rg.0, idom, [:], [:], nil)
@@ -829,8 +829,8 @@ func xaBeWasmScfgPlan(_ blks: Any?, _ nb: Any?, _ hasHnd: Any?) -> Any? {
                 let bidx1 = xaBeWasmBidxLoop(blks1, 0, nr, [:])
                 let succs1 = xaBeWasmScfgSuccs(blks1, 0, nr, bidx1, [:])
                 let lhs = mapKeys(lend)
-                if (xaBeWasmScfgCertEdges(0, nr, succs1, lend) != nil &&
-                    xaBeWasmScfgCertLoops(lhs, lhs, lend) != nil) {
+                if ((xaBeWasmScfgCertEdges(0, nr, succs1, lend)) != nil &&
+                    (xaBeWasmScfgCertLoops(lhs, lhs, lend)) != nil) {
                     let ilp = xaBeWasmScfgInlifPlan(blks1, bidx1, succs1, lend, nr)
                     let nlbl = xaBeWasmScfgNeedLbls(blks1, succs1, ilp.0, 0, nr, [:])
                     let stgts = xaBeWasmScfgScopeTgts(mapKeys(nlbl), lhs, lend, [:])
@@ -932,7 +932,7 @@ private func xaBeWasmScfgEmitBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ lend: 
         let isLp = lend[bi] != nil
         let sp = (isLp != nil ? fx_2["mchk-span"] : nil)
         let gh = ({
-            if (isLp != nil && sp != nil && !(xaBeWasmO(mc, "compact") != nil)) {
+            if (isLp != nil && sp != nil && !((xaBeWasmO(mc, "compact")) != nil)) {
                 let gm = sp["ghoist"]
                 if gm == nil {
                     return nil
@@ -959,7 +959,7 @@ private func xaBeWasmScfgEmitBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ lend: 
             if (isLp != nil &&
                 gh == nil &&
                 hlst == nil &&
-                !(xaBeWasmO(mc, "compact") != nil) &&
+                !((xaBeWasmO(mc, "compact")) != nil) &&
                 sp != nil &&
                 inlif[bi] == nil &&
                 (inlif[bi + 1]) == nil &&
@@ -1216,7 +1216,7 @@ func xaBeWasmScfgSelftestCli() -> Any? {
 /// True when instruction `ins` may grow linear memory (requiring `$tlim8` refresh when hoisted).
 func xaBeWasmMayGrowP(_ ins: Any?, _ ng: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
-    if xaBeWasmSafepointP(ins, ng) != nil {
+    if (xaBeWasmSafepointP(ins, ng)) != nil {
         return true
     } else if ((op == "call" || op == "call.u" || op == "call.rt") &&
         ng[xaAirVCalleeName(xaAirInstArgs(ins))] != nil) {
@@ -1253,7 +1253,7 @@ private func xaBeWasmMchkAffInst(_ ins: Any?, _ aff: Any?) -> Any? {
         if (op == "l.val.bits" ||
             op == "l.val.from.i64" ||
             op == "l.mov" ||
-            (op == "l.fix.word" && xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != nil)) {
+            (op == "l.fix.word" && (xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != nil)) {
             if (pairp(args) && xaAirVOpTag(args.0) == "var") {
                 let vn = String(xaAirVOpArg1(args.0))
                 let p = aff[vn]
@@ -1605,7 +1605,7 @@ private func xaBeWasmMchkSpanAhead(_ insts: Any?, _ j: Any?, _ n: Any?, _ bnm: A
     } else {
         let ins = xaAirVInstAt(insts, j)
         let acc = xaBeWasmMchkAccess(ins, valtbl, aff)
-        if (acc != nil && nth(3, acc) != nil && nth(0, acc) == bnm) {
+        if (acc != nil && (nth(3, acc)) != nil && nth(0, acc) == bnm) {
             let k = nth(1, acc)
             let e = k + nth(2, acc)
             let nlo = (k < lo ? k : lo)
@@ -1635,7 +1635,7 @@ private func xaBeWasmMchkInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?,
         return [cur, skip, spans]
     } else {
         let ins = xaAirVInstAt(insts, ii)
-        if xaBeWasmSafepointP(ins, ng) != nil {
+        if (xaBeWasmSafepointP(ins, ng)) != nil {
             return xaBeWasmMchkInsts(
                 insts,
                 ii + 1,
@@ -1673,7 +1673,7 @@ private func xaBeWasmMchkInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?,
                         valtbl,
                         aff
                     )
-                } else if (om != nil && xaBeWasmMchkCoveredP(mapKeys(om), om, k, w) != nil) {
+                } else if (om != nil && (xaBeWasmMchkCoveredP(mapKeys(om), om, k, w)) != nil) {
                     return xaBeWasmMchkInsts(
                         insts,
                         ii + 1,
@@ -1753,7 +1753,7 @@ private func xaBeWasmLhScanInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ ng: Any
     } else {
         let ins = xaAirVInstAt(insts, ii)
         let op = String(xaAirInstOp(ins))
-        if (xaBeWasmSafepointP(ins, ng) != nil || xaBeWasmMayGrowP(ins, ng) != nil) {
+        if ((xaBeWasmSafepointP(ins, ng)) != nil || (xaBeWasmMayGrowP(ins, ng)) != nil) {
             return [nil, defs, hasSt, hasTrap]
         } else {
             let st2 = (hasSt != nil ||
@@ -1803,7 +1803,7 @@ private func xaBeWasmLhScanBlks(_ blks: Any?, _ bi: Any?, _ lh: Any?, _ le: Any?
         let ni = xaAirVNinsts(insts)
         let defs0 = (bi == lh ? defs : xaBeWasmLhAddParams(xaAirBlkParams(b), defs))
         let ir = xaBeWasmLhScanInsts(insts, 0, ni, ng, defs0, hasSt, hasTrap)
-        if !(nth(0, ir) != nil) {
+        if !((nth(0, ir)) != nil) {
             return [nil, defs, hasSt, hasEarly, hasTrap, ninsts]
         } else {
             let tm = xaAirBlkTerm(b)
@@ -1811,7 +1811,7 @@ private func xaBeWasmLhScanBlks(_ blks: Any?, _ bi: Any?, _ lh: Any?, _ le: Any?
             if !(safeTm != nil) {
                 return [nil, defs, hasSt, hasEarly, hasTrap, ninsts]
             } else {
-                let early2 = (hasEarly != nil || (!(bi == lh) && !(xaBeWasmLhTermInLoopP(tm, lh, le, bidx) != nil)))
+                let early2 = (hasEarly != nil || (!(bi == lh) && !((xaBeWasmLhTermInLoopP(tm, lh, le, bidx)) != nil)))
                 return xaBeWasmLhScanBlks(
                     blks,
                     bi + 1,
@@ -2324,7 +2324,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                 let bnm = String(bsym)
                 let sc = xaAirVOpArg1(sop)
                 let mt = ((sc == 1 || sc == 2 || sc == 4 || sc == 8) ? xaBeWasmLhMatchIdx(String(xaAirVOpArg1(iop)), sc, xaAirVOpArg1(off), ivNm, aff, sar3) : nil)
-                if (mt != nil && xaBeWasmLhInvP(bnm, defs, hpm, invMap) != nil) {
+                if (mt != nil && (xaBeWasmLhInvP(bnm, defs, hpm, invMap)) != nil) {
                     let sh = mt.0
                     let k = mt.1
                     let e = k + xaBeWasmMemWidth(mty)
@@ -2342,7 +2342,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                                 (k < nth(3, prev) ? k : nth(3, prev)),
                                 (e > nth(4, prev) ? e : nth(4, prev)),
                                 (key, nth(5, prev)),
-                                (nth(6, prev) != nil || isBody != nil),
+                                ((nth(6, prev)) != nil || isBody != nil),
                                 nth(7, prev)
                             ]
                         }
@@ -2440,12 +2440,12 @@ private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: An
                 let hps = xaAirBlkParams(hb)
                 let ivNm = ((ivAp != nil && ivAp.1 == 0) ? ivAp.0 : nil)
                 let ivPi = (ivNm == nil ? -1 : xaBeWasmLhParamIdx(hps, ivNm, 0))
-                if (ivPi < 0 || !(xaBeWasmVlhI64TyP(xaAirVDstType(nth(ivPi, hps))) != nil)) {
+                if (ivPi < 0 || !((xaBeWasmVlhI64TyP(xaAirVDstType(nth(ivPi, hps)))) != nil)) {
                     return unch
                 } else {
                     let sc = xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, [:], nil, nil, nil, 0)
                     let isWfh = xaAirVHasAttrP(xaAirBlkAttrs(hb), "lv-wfh")
-                    if !(nth(0, sc) != nil) {
+                    if !((nth(0, sc)) != nil) {
                         return unch
                     } else {
                         let defs = nth(1, sc)
@@ -2458,7 +2458,7 @@ private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: An
                             if (invMap != nil && xaAirVOpTag(limOp) == "var") {
                                 let lnm = String(xaAirVOpArg1(limOp))
                                 let lap = aff[lnm]
-                                if (lap != nil && lap.1 == 0 && xaBeWasmLhInvP(lap.0, defs, hpm, invMap) != nil) {
+                                if (lap != nil && lap.1 == 0 && (xaBeWasmLhInvP(lap.0, defs, hpm, invMap)) != nil) {
                                     let nm = lap.0
                                     if valtbl[nm] != nil {
                                         return ["var", nm]
@@ -2479,13 +2479,13 @@ private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: An
                                     (leP != nil ? xaAirVOpArg1(limNorm) >= -34359738368 : xaAirVOpArg1(limNorm) > -34359738368) &&
                                     xaAirVOpArg1(limNorm) <= 34359738368) ||
                                 (xaAirVOpTag(limNorm) == "var" &&
-                                    xaBeWasmVlhI64TyP(xaAirVOpType(limNorm, valtbl)) != nil &&
-                                    xaBeWasmLhInvP(String(xaAirVOpArg1(limNorm)), defs, hpm, invMap) != nil)))
+                                    (xaBeWasmVlhI64TyP(xaAirVOpType(limNorm, valtbl))) != nil &&
+                                    (xaBeWasmLhInvP(String(xaAirVOpArg1(limNorm)), defs, hpm, invMap)) != nil)))
                         if !(limOk != nil) {
                             return unch
                         } else {
                             let ivSym = xaAirVDstName(nth(ivPi, hps))
-                            let trapOk = (!(nth(3, sc) != nil) && !(nth(4, sc) != nil) && (isWfh != nil || !(nth(2, sc) != nil)))
+                            let trapOk = (!((nth(3, sc)) != nil) && !((nth(4, sc)) != nil) && (isWfh != nil || !((nth(2, sc)) != nil)))
                             return xaBeWasmLhPlanLoop(
                                 blks,
                                 lh,
@@ -2739,7 +2739,7 @@ func xaBeWasmMchkPlan(_ blks: Any?, _ infos: Any?, _ nb: Any?, _ scfg: Any?, _ n
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 func xaBeWasmInlineMemP(_ bi: Any?, _ fx_2: Any?, _ mc: Any?) -> Any? {
-    return (!(xaBeWasmO(mc, "compact") != nil) &&
+    return (!((xaBeWasmO(mc, "compact")) != nil) &&
         !(fx_2["rt-p"] != nil) &&
         (({
                 let ilb = fx_2["in-loop-blks"]
@@ -2748,7 +2748,8 @@ func xaBeWasmInlineMemP(_ bi: Any?, _ fx_2: Any?, _ mc: Any?) -> Any? {
             (fx_2["use-tlim8"] != nil &&
                 ({
                     let scfg = fx_2["scfg"]
-                    return (scfg != nil && !(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold") != nil))
+                    return (scfg != nil &&
+                        !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")) != nil))
                 }()))))
 }
 
@@ -2988,7 +2989,7 @@ func xaBeWasmEmitLoadOpt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ mc
         let r = xaBeWasmSpanAddr(nth(0, rest), sp.0, sp.1, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc))
         let mo = 4096 + (xaAirVOpArg1(off) - sp.0)
         return (xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, mo, r.0)), r.1)
-    } else if xaBeWasmInlineMemP(bi, fx_2, mc) != nil {
+    } else if (xaBeWasmInlineMemP(bi, fx_2, mc)) != nil {
         let r = xaBeWasmAddrInline(
             nth(0, rest),
             off,
@@ -3015,7 +3016,7 @@ func xaBeWasmEmitStoreOpt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ m
     let skip = fx_2["mchk-skip"]
     if (skip != nil &&
         skip[key] != nil &&
-        !(xaBeWasmO(mc, "compact") != nil &&
+        !((xaBeWasmO(mc, "compact")) != nil &&
             xaBeWasmMemVt(mty) == 126 &&
             xaBeWasmMemWidth(mty) == 8 &&
             xaBeWasmSt64OffStub(xaAirVOpArg1(off)) != nil)) {
@@ -3023,7 +3024,7 @@ func xaBeWasmEmitStoreOpt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ m
         let r0 = xaBeWasmUncheckedAddr(nth(0, rest), k, fx_2, mc, acc)
         let r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx_2, r0.1, r0.0)
         return (xaBeWasmStoreTyO(mty, xaBeWasmUncheckedMoff(k), r1.0), r1.1)
-    } else if xaBeWasmInlineMemP(bi, fx_2, mc) != nil {
+    } else if (xaBeWasmInlineMemP(bi, fx_2, mc)) != nil {
         let r0 = xaBeWasmAddrInline(nth(0, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, acc)
         let r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx_2, r0.1, r0.0)
         return (xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), r1.0), r1.1)
@@ -3077,7 +3078,7 @@ func xaBeWasmEmitLoadxOpt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ m
         )
         let mo = 4096 + (xaAirVOpArg1(off) - sp.0)
         return (xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, mo, r.0)), r.1)
-    } else if xaBeWasmInlineMemP(bi, fx_2, mc) != nil {
+    } else if (xaBeWasmInlineMemP(bi, fx_2, mc)) != nil {
         let r = xaBeWasmAddrxInline(
             nth(0, rest),
             nth(1, rest),
@@ -3110,7 +3111,7 @@ func xaBeWasmEmitStorexOpt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ 
         let r0 = xaBeWasmUncheckedAddrx(nth(0, rest), nth(1, rest), nth(2, rest), k, fx_2, mc, acc)
         let r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx_2, r0.1, r0.0)
         return (xaBeWasmStoreTyO(mty, xaBeWasmUncheckedMoff(k), r1.0), r1.1)
-    } else if xaBeWasmInlineMemP(bi, fx_2, mc) != nil {
+    } else if (xaBeWasmInlineMemP(bi, fx_2, mc)) != nil {
         let r0 = xaBeWasmAddrxInline(
             nth(0, rest),
             nth(1, rest),
@@ -3142,7 +3143,7 @@ func xaBeWasmEmitCallInline(_ ins: Any?, _ bi: Any?, _ fx_2: Any?, _ mc: Any?, _
         xaListLen(args) == 2 &&
         pairp(ds) &&
         ds.1 == nil &&
-        !(xaBeWasmO(mc, "compact") != nil) &&
+        !((xaBeWasmO(mc, "compact")) != nil) &&
         !(fx_2["rt-p"] != nil)) {
         let ta = fx_2["ta"]
         let tb = fx_2["tb"]
@@ -4098,7 +4099,7 @@ private func xaBeWasmEnvFind(_ buf: Any?, _ pos: Any?, _ n: Any?, _ key: Any?, _
     } else {
         let z = stringFind(buf, bytesByte(0), pos)
         let end = (z < 0 ? n : z)
-        if ((end - pos) >= klen && stringEqAt(buf, pos, key) != nil) {
+        if ((end - pos) >= klen && (stringEqAt(buf, pos, key)) != nil) {
             return sub(buf, pos + klen, end)
         } else {
             return xaBeWasmEnvFind(buf, end + 1, n, key, klen)
@@ -4774,7 +4775,7 @@ private func xaBeWasmClrTouch(_ v: Any?, _ op: Any?, _ pos: Any?, _ cdef: Any?, 
     let isW = (op == 33 || op == 34)
     let badR = (isR != nil && !(cdead != nil) && cdef[v] == nil)
     let prev = linfo[v]
-    let li2 = (prev == nil ? linfo.merging([v: [pos, pos, badR]]) { _, new in new } : linfo.merging([v: [nth(0, prev), pos, (nth(2, prev) != nil || badR != nil)]]) { _, new in new })
+    let li2 = (prev == nil ? linfo.merging([v: [pos, pos, badR]]) { _, new in new } : linfo.merging([v: [nth(0, prev), pos, ((nth(2, prev)) != nil || badR != nil)]]) { _, new in new })
     let cd2 = ((isW != nil && !(cdead != nil)) ? cdef.merging([v: true]) { _, new in new } : cdef)
     return (cd2, li2)
 }
@@ -4810,11 +4811,11 @@ private func xaBeWasmClrEnd(_ stk: Any?, _ pos: Any?, _ cdef: Any?, _ cdead: Any
         let loops2 = (kind == 1 ? ((nth(1, top), pos), loops) : loops)
         let merged = ({
             if kind == 2 {
-                let td = (nth(6, top) != nil ? nth(4, top) : fdef)
+                let td = ((nth(6, top)) != nil ? nth(4, top) : fdef)
                 let ed = ({
-                    if nth(6, top) != nil {
+                    if (nth(6, top)) != nil {
                         return fdef
-                    } else if nth(3, top) != nil {
+                    } else if (nth(3, top)) != nil {
                         return "top"
                     } else {
                         return nth(2, top)
@@ -4938,7 +4939,7 @@ private func xaBeWasmClrGroupIvs(_ ks: Any?, _ linfo: Any?, _ loops: Any?, _ lvt
         if vt == nil {
             return xaBeWasmClrGroupIvs(ks.1, linfo, loops, lvt, byVt)
         } else {
-            let s = (nth(2, info) != nil ? -1 : nth(0, info))
+            let s = ((nth(2, info)) != nil ? -1 : nth(0, info))
             let e = xaBeWasmClrExtLoops(loops, s, nth(1, info))
             let key = ((s + 1) * 1048576) + v
             let cur = byVt[vt]

@@ -1094,7 +1094,7 @@ enum AcrTlsMsg {
 
     /// Bind the signature to the RFC 8446 server or client CertificateVerify context and handshake hash.
     static func tlsCvContext(_ thHash: String, _ client: Bool) -> String {
-        return "                                                                " + (client ? "TLS 1.3, client CertificateVerify" : "TLS 1.3, server CertificateVerify") + bytesByte(0) + thHash
+        return "                                                                " + ((client ? "TLS 1.3, client CertificateVerify" : "TLS 1.3, server CertificateVerify")) + bytesByte(0) + thHash
     }
 
     /// Validate EncryptedExtensions for this ClientHello: only the empty SNI acknowledgement, a well-formed
@@ -1146,7 +1146,7 @@ enum AcrTlsMsg {
     /// Comparison always scans every verify byte.
     static func tlsFinishedOk(_ msg: String, _ key: String, _ th: String) -> Bool {
         let n = 4 + Int64(key.count)
-        return (Int64(msg.count) == n && bytesCtEq(sub(msg, 4, n), tls13FinishedVerify(key, th)) != nil)
+        return (Int64(msg.count) == n && (bytesCtEq(sub(msg, 4, n), tls13FinishedVerify(key, th))) != nil)
     }
 
     /// A boolean option is set unless absent, "0", "false" or "no".

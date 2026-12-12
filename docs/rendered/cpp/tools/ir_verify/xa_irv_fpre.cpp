@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 131 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 132 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1772,6 +1772,28 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     (op == int64_t{198}));
 }
 
+/// True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
+/// `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
+/// vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+// local
+[[nodiscard]] bool xav_fp_avx2_int_op_p(int64_t map_sel, int64_t op) {
+  return (((map_sel == int64_t{2}) && (op == int64_t{89})) ||
+    ((map_sel == int64_t{3}) && ((op == int64_t{56}) || (op == int64_t{57}))) ||
+    ((map_sel == int64_t{1}) &&
+      ((op == int64_t{251}) ||
+        (op == int64_t{219}) ||
+        (op == int64_t{244}) ||
+        (op == int64_t{108}) ||
+        (op == int64_t{115}) ||
+        (op == int64_t{112}) ||
+        (op == int64_t{212}) ||
+        (op == int64_t{239}) ||
+        (op == int64_t{235}) ||
+        (op == int64_t{116}) ||
+        (op == int64_t{111}) ||
+        (op == int64_t{127}))));
+}
+
 /// Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
 // local
 [[nodiscard]] std::vector<AlVal> xav_fp_dec_vex(std::string s, int64_t p0, int64_t p, int64_t end, int64_t pc) {
@@ -1795,6 +1817,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     const auto map_sel = al_if(al_truthy(vex3), [&]() { return (b1 & int64_t{31}); }, [&]() { return int64_t{1}; });
     const auto rex_r = (((b1 & int64_t{128}) == int64_t{0}) ? int64_t{1} : int64_t{0});
     const auto rex_b = ((al_truthy(vex3) && ((b1 & int64_t{32}) == int64_t{0})) ? int64_t{1} : int64_t{0});
+    const auto vex_l = (!((al_at(s, al_fx_add(p, (al_truthy(vex3) ? int64_t{2} : int64_t{1}))) & int64_t{4}) == int64_t{0}));
     const auto op = al_at(s, al_fx_add(p, hdr));
     const auto p_mrm = al_fx_add(p, al_fx_add(hdr, int64_t{1}));
     if ((map_sel < int64_t{1}) || (map_sel > int64_t{3})) {
@@ -1833,6 +1856,12 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto p_end = al_if(((p_imm >= int64_t{0}) && al_truthy(has_imm)), [&]() { return al_fx_add(p_imm, int64_t{1}); }, [&]() { return p_imm; });
       const auto fpx = [&]() -> AlVal {
         if ((map_sel == int64_t{2}) && xav_fp_fma3_op_p(op)) {
+          return al_sym("fma");
+        } else if (al_truthy(vex_l) && xav_fp_avx2_int_op_p(map_sel, op)) {
+          return al_sym("fma");
+        } else if (al_truthy(vex3) &&
+          (map_sel == int64_t{1}) &&
+          ((op == int64_t{110}) || (op == int64_t{126}))) {
           return al_sym("fma");
         } else if (((map_sel == int64_t{2}) && (op == int64_t{19})) ||
           ((map_sel == int64_t{3}) && (op == int64_t{29}))) {
@@ -5816,6 +5845,78 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       al_sym("stub"),
       fma_ret,
       "contains forbidden FMA/F16C instruction"
+    ),
+    al_list(
+      "avx2-vpaddq-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{197}, int64_t{245}, int64_t{212}, int64_t{194}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpxor-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{117}, int64_t{239}, int64_t{194}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vmovdqu-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{126}, int64_t{111}, int64_t{193}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpsubq-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{117}, int64_t{251}, int64_t{194}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx-vmovq-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{249}, int64_t{110}, int64_t{192}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpaddq-guarded",
+      "xfn_u",
+      al_sym("user"),
+      al_cat(xav_fp_u_bytes(sexp(int64_t{76}, int64_t{139}, int64_t{29}), {}), xav_fp_u_rel32(al_fx_add(st, int64_t{7}), g_fma), xav_fp_u_bytes(
+        sexp(
+          int64_t{77},
+          int64_t{133},
+          int64_t{219},
+          int64_t{117},
+          int64_t{1},
+          int64_t{195},
+          int64_t{197},
+          int64_t{245},
+          int64_t{212},
+          int64_t{194},
+          int64_t{195}
+        ),
+        {}
+      )),
+      "GUARDED"
     ),
     al_list("highbyte", "rt_unit", al_sym("rt"), c_hb1, "UNGUARDED"),
     al_list("highbyte2", "rt_unit", al_sym("rt"), c_hb2, "UNGUARDED")

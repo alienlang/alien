@@ -269,7 +269,7 @@ private fun xavT2RowEqP(got: Any?, exp: Any?): Boolean {
         nth(0L, got) == nth(0L, exp) &&
         xavT2RepEqP(nth(1L, got), nth(1L, exp)) &&
         xavAirId(nth(2L, got)) == nth(2L, exp) &&
-        run {
+        (run {
             val gl = nth(3L, got)
             val el = nth(3L, exp)
             when {
@@ -293,7 +293,7 @@ private fun xavT2RowEqP(got: Any?, exp: Any?): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // True when dumped layout row list `gots` matches recomputed rows `exps` entry for entry.
@@ -409,7 +409,7 @@ private fun xavT2BindOneAirFn(fe: List<Any?>, fnName: String, afnMap: Any?, posA
                     afnMap[fnName]
                 }
                 (fnName.length > 3L &&
-                    stringEqAt(fnName, 0L, "fn_") != null &&
+                    (stringEqAt(fnName, 0L, "fn_")) != null &&
                     afnMap.containsKey(sub(fnName, 3L, fnName.length))) -> {
                     afnMap[sub(fnName, 3L, fnName.length)]
                 }
@@ -589,7 +589,7 @@ private fun xavT2CheckAirAbiBody(fnm: String, forms: Any?, fmap: Any?): Pair<Boo
                 }) ||
             (symbolp(rh) &&
                 rh != null &&
-                run {
+                (run {
                     val s = rh.toString()
                     (s.length > 0L &&
                         byte(s, 0L) <= 90L &&
@@ -597,7 +597,7 @@ private fun xavT2CheckAirAbiBody(fnm: String, forms: Any?, fmap: Any?): Pair<Boo
                             val op = stringDowncase(s)
                             (op == "call" || op == "call.u" || op == "tailcall" || op == "tailcall.u")
                         })
-                } != null))
+                }) != null))
         val cname = if (isDir != null) xavT2CallCallee(rhs) else null
         if (cname == null || !fmap.containsKey(cname)) {
             return xavT2CheckAirAbiBody(fnm, forms.second, fmap)
@@ -851,19 +851,19 @@ private fun xavT2InLoadDst(arch: String, ins: Any?, j: Long): Long {
                     xavListLen(ins) >= 4L &&
                     nth(2L, ins) == 29L &&
                     nth(3L, ins) == want &&
-                    fixnump(nth(1L, ins)) != null) -> {
+                    (fixnump(nth(1L, ins))) != null) -> {
                     return nth(1L, ins)
                 }
                 (pairp(ins) &&
                     (ins.first == "ldp-d-off" || ins.first == "ldp-off") &&
                     xavListLen(ins) >= 5L &&
                     nth(3L, ins) == 29L &&
-                    fixnump(nth(4L, ins)) != null) -> {
+                    (fixnump(nth(4L, ins))) != null) -> {
                     when {
-                        (nth(4L, ins) == (j + 2L) && fixnump(nth(1L, ins)) != null) -> {
+                        (nth(4L, ins) == (j + 2L) && (fixnump(nth(1L, ins))) != null) -> {
                             return nth(1L, ins)
                         }
-                        ((nth(4L, ins) + 1L) == (j + 2L) && fixnump(nth(2L, ins)) != null) -> {
+                        ((nth(4L, ins) + 1L) == (j + 2L) && (fixnump(nth(2L, ins))) != null) -> {
                             return nth(2L, ins)
                         }
                         else -> {
@@ -881,7 +881,7 @@ private fun xavT2InLoadDst(arch: String, ins: Any?, j: Long): Long {
             xavListLen(ins) >= 4L &&
             nth(2L, ins) == 5L &&
             nth(3L, ins) == want &&
-            fixnump(nth(1L, ins)) != null) -> {
+            (fixnump(nth(1L, ins))) != null) -> {
             return nth(1L, ins)
         }
         else -> {
@@ -911,8 +911,8 @@ private fun xavT2CheckEntry(arch: String, fnName: String, ec: Any?, mIn: Long, l
     if (!(pairp(ec) &&
         xavListLen(ec) >= 3L &&
         xavAirId(ec.first) == "entry-copy" &&
-        fixnump(nth(1L, ec)) != null &&
-        fixnump(nth(2L, ec)) != null)) {
+        (fixnump(nth(1L, ec))) != null &&
+        (fixnump(nth(2L, ec))) != null)) {
         return Triple(null, fnName + ": malformed tier2-v1 entry-copy clause", emptyMap())
     } else {
         val s0 = nth(1L, ec)
@@ -955,9 +955,9 @@ private fun xavT2CheckEntryRows(arch: String, fnName: String, rows: Any?, s0: Lo
         val r = rows.first
         if (!(pairp(r) &&
             xavListLen(r) == 4L &&
-            fixnump(nth(0L, r)) != null &&
-            fixnump(nth(2L, r)) != null &&
-            fixnump(nth(3L, r)) != null)) {
+            (fixnump(nth(0L, r))) != null &&
+            (fixnump(nth(2L, r))) != null &&
+            (fixnump(nth(3L, r))) != null)) {
             return listOf(
                 null,
                 fnName + ": malformed entry-copy row (expected (J AIR-VID MACH-IDX LOC))",
@@ -1083,7 +1083,7 @@ private fun xavT2OutStoreSrc(arch: String, ins: Any?, j: Long): Any? {
                     xavListLen(ins) >= 4L &&
                     nth(2L, ins) == 31L &&
                     nth(3L, ins) == want &&
-                    fixnump(nth(1L, ins)) != null) -> {
+                    (fixnump(nth(1L, ins))) != null) -> {
                     return Pair("fp", nth(1L, ins))
                 }
                 (pairp(ins) &&
@@ -1091,20 +1091,20 @@ private fun xavT2OutStoreSrc(arch: String, ins: Any?, j: Long): Any? {
                     xavListLen(ins) >= 4L &&
                     nth(2L, ins) == 31L &&
                     nth(3L, ins) == want &&
-                    fixnump(nth(1L, ins)) != null) -> {
+                    (fixnump(nth(1L, ins))) != null) -> {
                     return Pair("gpr", nth(1L, ins))
                 }
                 (pairp(ins) &&
                     (ins.first == "stp-d-off" || ins.first == "stp-off") &&
                     xavListLen(ins) >= 5L &&
                     nth(3L, ins) == 31L &&
-                    fixnump(nth(4L, ins)) != null) -> {
+                    (fixnump(nth(4L, ins))) != null) -> {
                     val cls = if (ins.first == "stp-d-off") "fp" else "gpr"
                     when {
-                        (nth(4L, ins) == j && fixnump(nth(1L, ins)) != null) -> {
+                        (nth(4L, ins) == j && (fixnump(nth(1L, ins))) != null) -> {
                             return Pair(cls, nth(1L, ins))
                         }
-                        ((nth(4L, ins) + 1L) == j && fixnump(nth(2L, ins)) != null) -> {
+                        ((nth(4L, ins) + 1L) == j && (fixnump(nth(2L, ins))) != null) -> {
                             return Pair(cls, nth(2L, ins))
                         }
                         else -> {
@@ -1122,7 +1122,7 @@ private fun xavT2OutStoreSrc(arch: String, ins: Any?, j: Long): Any? {
             xavListLen(ins) >= 4L &&
             nth(1L, ins) == 4L &&
             nth(2L, ins) == want &&
-            fixnump(nth(3L, ins)) != null) -> {
+            (fixnump(nth(3L, ins))) != null) -> {
             return Pair("fp", nth(3L, ins))
         }
         (pairp(ins) &&
@@ -1130,7 +1130,7 @@ private fun xavT2OutStoreSrc(arch: String, ins: Any?, j: Long): Any? {
             xavListLen(ins) >= 4L &&
             nth(1L, ins) == 4L &&
             nth(2L, ins) == want &&
-            fixnump(nth(3L, ins)) != null) -> {
+            (fixnump(nth(3L, ins))) != null) -> {
             return Pair("gpr", nth(3L, ins))
         }
         else -> {
@@ -1238,10 +1238,10 @@ private fun xavT2X64GprArg(i: Long): Long {
 private fun xavT2FpRegNum(nm: String): Long {
     val n = nm.length
     when {
-        (n > 3L && stringEqAt(nm, 0L, "xmm") != null) -> {
+        (n > 3L && (stringEqAt(nm, 0L, "xmm")) != null) -> {
             return (sub(nm, 3L, n)).toLong()
         }
-        (n > 1L && stringEqAt(nm, 0L, "d") != null) -> {
+        (n > 1L && (stringEqAt(nm, 0L, "d")) != null) -> {
             return (sub(nm, 1L, n)).toLong()
         }
         else -> {
@@ -1312,11 +1312,11 @@ private fun xavT2CalleeSavedKeyP(arch: String, k: String): Boolean {
     when {
         arch == "a64" -> {
             when {
-                (k.length > 2L && stringEqAt(k, 0L, "g:") != null) -> {
+                (k.length > 2L && (stringEqAt(k, 0L, "g:")) != null) -> {
                     val r = (sub(k, 2L, k.length)).toLong()
                     return (r >= 19L && r <= 29L)
                 }
-                (k.length > 2L && stringEqAt(k, 0L, "f:") != null) -> {
+                (k.length > 2L && (stringEqAt(k, 0L, "f:")) != null) -> {
                     val r = (sub(k, 2L, k.length)).toLong()
                     return (r >= 8L && r <= 15L)
                 }
@@ -1325,7 +1325,7 @@ private fun xavT2CalleeSavedKeyP(arch: String, k: String): Boolean {
                 }
             }
         }
-        (k.length > 2L && stringEqAt(k, 0L, "g:") != null) -> {
+        (k.length > 2L && (stringEqAt(k, 0L, "g:")) != null) -> {
             val r = (sub(k, 2L, k.length)).toLong()
             return (r == 3L || r == 5L || (r >= 12L && r <= 15L))
         }
@@ -1348,7 +1348,7 @@ private fun xavT2KeepCallTokens(arch: String, ks: Any?, tmap: Any?, acc: Any?): 
             tmap,
             run {
                 if (stringp(k) &&
-                    ((k.size >= 2L && stringEqAt(k, 0L, "m:") != null) ||
+                    ((k.size >= 2L && (stringEqAt(k, 0L, "m:")) != null) ||
                         xavT2CcKeyP(k) ||
                         k == "sp" ||
                         k == "f64clean" ||
@@ -1368,7 +1368,7 @@ private fun xavT2DropPfxOverlap(ks: Any?, pfx: String, plen: Long, lo: Long, hi:
         return tmap
     } else {
         val k = ks.first
-        if (stringp(k) && k.size > plen && stringEqAt(k, 0L, pfx) != null) {
+        if (stringp(k) && k.size > plen && (stringEqAt(k, 0L, pfx)) != null) {
             val d = (sub(k, plen, k.size)).toLong()
             if (d < hi && lo < (d + 8L)) {
                 return xavT2DropPfxOverlap(ks.second, pfx, plen, lo, hi, (tmap - k))
@@ -1397,7 +1397,7 @@ private fun xavT2DropAllMem(ks: Any?, tmap: Any?): Any? {
         return tmap
     } else {
         val k = ks.first
-        if (stringp(k) && k.size > 2L && stringEqAt(k, 0L, "m:") != null) {
+        if (stringp(k) && k.size > 2L && (stringEqAt(k, 0L, "m:")) != null) {
             return xavT2DropAllMem(ks.second, (tmap - k))
         } else {
             return xavT2DropAllMem(ks.second, tmap)
@@ -1411,7 +1411,7 @@ private fun xavT2DropAllTc(ks: Any?, tmap: Any?): Any? {
         return tmap
     } else {
         val k = ks.first
-        if (stringp(k) && k.size > 3L && stringEqAt(k, 0L, "tc:") != null) {
+        if (stringp(k) && k.size > 3L && (stringEqAt(k, 0L, "tc:")) != null) {
             return xavT2DropAllTc(ks.second, (tmap - k))
         } else {
             return xavT2DropAllTc(ks.second, tmap)
@@ -1431,7 +1431,7 @@ private fun xavT2CatchKeepTokens(ks: Any?, tmap: Any?, acc: Any?): Any? {
             tmap,
             run {
                 if (stringp(k) &&
-                    ((k.size >= 2L && stringEqAt(k, 0L, "m:") != null) ||
+                    ((k.size >= 2L && (stringEqAt(k, 0L, "m:")) != null) ||
                         xavT2CcKeyP(k) ||
                         k == "sp" ||
                         k == "f64clean")) {
@@ -1456,7 +1456,7 @@ private fun xavT2LblStr(x: Any?): String {
 
 // Parse `"fp:DISP"` token into integer `DISP`, or return `nil`.
 private fun xavT2ParseFpOff(tok: Any?): Any? {
-    if (stringp(tok) && tok.size > 3L && stringEqAt(tok, 0L, "fp:") != null) {
+    if (stringp(tok) && tok.size > 3L && (stringEqAt(tok, 0L, "fp:")) != null) {
         return (sub(tok, 3L, tok.size)).toLong()
     } else {
         return null
@@ -1500,7 +1500,7 @@ private fun xavT2ProveFrameSp(arch: String, imap: Any?, i: Long, n: Long, proSp:
                         xavListLen(ins) >= 4L &&
                         nth(1L, ins) == 31L &&
                         nth(2L, ins) == 31L &&
-                        fixnump(nth(3L, ins)) != null) -> {
+                        (fixnump(nth(3L, ins))) != null) -> {
                         when {
                             !(seenBp && fixnump(proSp) != null) -> {
                                 return null
@@ -1518,7 +1518,7 @@ private fun xavT2ProveFrameSp(arch: String, imap: Any?, i: Long, n: Long, proSp:
                         xavListLen(ins) >= 4L &&
                         nth(1L, ins) == 31L &&
                         nth(2L, ins) == 31L &&
-                        fixnump(nth(3L, ins)) != null) -> {
+                        (fixnump(nth(3L, ins))) != null) -> {
                         if (seenBp && fixnump(proSp) != null && !inPro) {
                             return xavT2ProveFrameSp(arch, imap, i + 1L, n, proSp, curSp + nth(3L, ins), null, true)
                         } else {
@@ -1577,7 +1577,7 @@ private fun xavT2ProveFrameSp(arch: String, imap: Any?, i: Long, n: Long, proSp:
                 val ns = proSp - 8L
                 return xavT2ProveFrameSp(arch, imap, i + 1L, n, ns, ns, true, true)
             }
-            (op == 12L && xavListLen(ins) >= 3L && nth(1L, ins) == 4L && fixnump(nth(2L, ins)) != null) -> {
+            (op == 12L && xavListLen(ins) >= 3L && nth(1L, ins) == 4L && (fixnump(nth(2L, ins))) != null) -> {
                 if (inPro && seenBp && fixnump(proSp) != null) {
                     val ns = proSp - nth(2L, ins)
                     return xavT2ProveFrameSp(arch, imap, i + 1L, n, ns, ns, true, true)
@@ -2248,8 +2248,8 @@ private fun xavT2AirTokParams(ps: Any?, acc: Any?): Any? {
 // True when AIR-L operation `op` / `rhs` may write mutable heap memory (invalidating subsequent `l.load` tokens).
 private fun xavT2AirHeapWriteP(op: String, rhs: Any?): Boolean {
     when {
-        (xavStrStartsWithP(op, "l.store") != null ||
-            xavStrStartsWithP(op, "l.atomic") != null ||
+        ((xavStrStartsWithP(op, "l.store")) != null ||
+            (xavStrStartsWithP(op, "l.atomic")) != null ||
             op == "call" ||
             op == "call.dir" ||
             op == "l.call.dir" ||
@@ -2390,7 +2390,7 @@ private fun xavT2AirTokBody(forms: Any?, acc: Any?, ccnt: Any?, f64v: Any?, hcle
                             n >= 2L &&
                             pairp(nth(1L, rhs)) &&
                             xavAirId((nth(1L, rhs)).first) == "i" &&
-                            fixnump(nth(1L, nth(1L, rhs))) != null) -> {
+                            (fixnump(nth(1L, nth(1L, rhs)))) != null) -> {
                             "imm:" + (nth(1L, nth(1L, rhs)) shl 3L).toString()
                         }
                         ((op == "l.copy" || op == "h.refine" || op == "l.bits.f64" || op == "l.f64.bits") && n >= 2L) -> {
@@ -2458,7 +2458,7 @@ private fun xavT2AirTokBody(forms: Any?, acc: Any?, ccnt: Any?, f64v: Any?, hcle
                             n >= 4L &&
                             pairp(nth(3L, rhs)) &&
                             xavAirId((nth(3L, rhs)).first) == "i" &&
-                            fixnump(nth(1L, nth(3L, rhs))) != null &&
+                            (fixnump(nth(1L, nth(3L, rhs)))) != null &&
                             (hclean || xavT2AirF64UnboxLoadP(rhs, f64v1))) -> {
                             val ta = xavT2AirOpTok(nth(2L, rhs), acc)
                             if (stringp(ta)) {
@@ -2532,7 +2532,7 @@ private fun xavT2InvalMask(mask: Long, r: Long, nreg: Long, pfx: String, tok: St
 // True when x86-64 MIR opcode `op` writes neither GPRs nor XMMs (stores, branches, compares, fences, nops).
 private fun xavT2X64NowriteOpP(op: Any?): Boolean {
     return (fixnump(op) != null &&
-        run {
+        (run {
             when (op) {
                 0L, 3L, 5L, 6L, 7L, 8L, 9L, 10L, 13L, 17L, 18L, 20L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 46L, 47L, 48L, 49L, 50L, 51L, 59L, 60L, 71L, 75L, 91L, 96L, 98L, 105L, 107L, 115L, 122L, 128L, 136L, 142L, 144L, 150L, 151L, 178L, 186L, 188L, 190L, 191L, 211L, 248L -> {
                     true
@@ -2541,7 +2541,7 @@ private fun xavT2X64NowriteOpP(op: Any?): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Fallback x86-64 token invalidation using exact `xav-amir-rw-masks` (fails closed on unknown opcodes by invalidating
@@ -2553,7 +2553,7 @@ private fun xavT2StepTokX64Default(ins: Any?, idx: Long, tmap: Any?): Any? {
         (!(wm == 0L) || !(xw == 0L)) -> {
             return xavT2InvalMask(xw, 0L, 16L, "f:", tok, xavT2InvalMask(wm, 0L, 16L, "g:", tok, tmap))
         }
-        (!xavT2X64NowriteOpP(ins.first) && xavListLen(ins) >= 2L && fixnump(nth(1L, ins)) != null) -> {
+        (!xavT2X64NowriteOpP(ins.first) && xavListLen(ins) >= 2L && (fixnump(nth(1L, ins))) != null) -> {
             val d = (nth(1L, ins)).toString()
             return ((tmap + ("g:" + d to tok)) + ("f:" + d to tok))
         }
@@ -2592,22 +2592,22 @@ private fun xavT2X64BaseFpOff(base: Long, tmap: Any?): Any? {
 // `rtcall:*`, `(load ...)`, `rodata:*`, or `clo:self`).
 private fun xavT2HeapBaseTokP(tok: Any?): Boolean {
     return (stringp(tok) &&
-        (xavStrStartsWithP(tok, "param:") != null ||
-            xavStrStartsWithP(tok, "call:") != null ||
-            xavStrStartsWithP(tok, "rtcall:") != null ||
-            xavStrStartsWithP(tok, "(load ") != null ||
-            xavStrStartsWithP(tok, "rodata:") != null ||
+        ((xavStrStartsWithP(tok, "param:")) != null ||
+            (xavStrStartsWithP(tok, "call:")) != null ||
+            (xavStrStartsWithP(tok, "rtcall:")) != null ||
+            (xavStrStartsWithP(tok, "(load ")) != null ||
+            (xavStrStartsWithP(tok, "rodata:")) != null ||
             tok == "clo:self"))
 }
 
 // True when `tok` is a fresh in-function runtime `rtcall:rt_alloc*#k` box-initialization base token.
 private fun xavT2FreshAllocTokP(tok: Any?): Boolean {
-    return (stringp(tok) && xavStrStartsWithP(tok, "rtcall:rt_alloc") != null)
+    return (stringp(tok) && (xavStrStartsWithP(tok, "rtcall:rt_alloc")) != null)
 }
 
 // Parse `"tc:off:DISP"` token into integer `DISP`, or return `nil`.
 private fun xavT2ParseTcOff(tok: Any?): Any? {
-    if (stringp(tok) && tok.size > 7L && stringEqAt(tok, 0L, "tc:off:") != null) {
+    if (stringp(tok) && tok.size > 7L && (stringEqAt(tok, 0L, "tc:off:")) != null) {
         return (sub(tok, 7L, tok.size)).toLong()
     } else {
         return null
@@ -2616,7 +2616,7 @@ private fun xavT2ParseTcOff(tok: Any?): Any? {
 
 // Parse `"imm:N"` token into bounded fixnum `N` (`|N| <= 1<<30`) for pointer arithmetic, or return `nil`.
 private fun xavT2ParseImmFx(tok: Any?): Any? {
-    if (stringp(tok) && tok.size > 4L && stringEqAt(tok, 0L, "imm:") != null) {
+    if (stringp(tok) && tok.size > 4L && (stringEqAt(tok, 0L, "imm:")) != null) {
         val v = (sub(tok, 4L, tok.size)).toLong()
         if (fixnump(v) != null && v >= -1073741824L && v <= 1073741824L) {
             return v
@@ -2710,11 +2710,11 @@ private fun xavT2StepStoreX64(ins: Any?, idx: Long, mkind: Long, base: Long, dis
                 val hi = lo + (if (width > 0L) width else 8L)
                 val td = xavT2DropMemOverlap(mapKeys(tmap), lo, hi, tmap)
                 when {
-                    (op == 3L && width == 8L && xavListLen(ins) >= 4L && fixnump(nth(3L, ins)) != null) -> {
+                    (op == 3L && width == 8L && xavListLen(ins) >= 4L && (fixnump(nth(3L, ins))) != null) -> {
                         val sk = "g:" + (nth(3L, ins)).toString()
                         (td + ("m:" + lo.toString() to if (tmap.containsKey(sk)) tmap[sk] else "inst:" + idx.toString()))
                     }
-                    (op == 96L && width == 8L && xavListLen(ins) >= 4L && fixnump(nth(3L, ins)) != null) -> {
+                    (op == 96L && width == 8L && xavListLen(ins) >= 4L && (fixnump(nth(3L, ins))) != null) -> {
                         val sk = "f:" + (nth(3L, ins)).toString()
                         (td + ("m:" + lo.toString() to if (tmap.containsKey(sk)) tmap[sk] else "inst:" + idx.toString()))
                     }
@@ -2762,13 +2762,13 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
                 val tgt = if (op == 9L && pairp(ins.second) && stringp(nth(1L, ins))) nth(1L, ins) else null
                 return xavT2StepCallTok("x64", tgt, lblToAir, idx, tmap)
             }
-            ((op == 71L || op == 150L) && xavListLen(ins) >= 3L && fixnump(nth(1L, ins)) != null) -> {
+            ((op == 71L || op == 150L) && xavListLen(ins) >= 3L && (fixnump(nth(1L, ins))) != null) -> {
                 return xavT2DropTcOverlap(mapKeys(tmap), nth(1L, ins), nth(1L, ins) + 8L, tmap)
             }
             ins == listOf(1L, 5L, 4L) -> {
                 return ((tmap + ("sp" to "fp:0")) + ("g:5" to "fp:0"))
             }
-            (op == 1L && xavListLen(ins) >= 3L && nth(1L, ins) == 4L && fixnump(nth(2L, ins)) != null) -> {
+            (op == 1L && xavListLen(ins) >= 3L && nth(1L, ins) == 4L && (fixnump(nth(2L, ins))) != null) -> {
                 val boff = xavT2X64BaseFpOff(nth(2L, ins), tmap)
                 if (fixnump(boff) != null) {
                     return (tmap + ("sp" to "fp:" + boff.toString()))
@@ -2781,8 +2781,8 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             ((op == 12L || op == 11L) &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 return xavT2X64StepAddsub(op, nth(1L, ins), nth(2L, ins), idx, tmap)
             }
             (op == 18L || op == 20L) -> {
@@ -2794,7 +2794,7 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
                     return xavT2DropAllMem(mapKeys(tmap), tmap)
                 }
             }
-            (op == 19L && xavListLen(ins) >= 2L && fixnump(nth(1L, ins)) != null) -> {
+            (op == 19L && xavListLen(ins) >= 2L && (fixnump(nth(1L, ins))) != null) -> {
                 val dst = nth(1L, ins)
                 val so = if (tmap.containsKey("sp")) xavT2ParseFpOff(tmap["sp"]) else null
                 val t1 = run {
@@ -2819,36 +2819,36 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
                     xavT2DropAllMem(mapKeys(tmap), ((tmap - "hclean") - "f64clean"))
                 )
             }
-            (op == 4L && xavListLen(ins) >= 3L && fixnump(nth(1L, ins)) != null && numberp(nth(2L, ins))) -> {
+            (op == 4L && xavListLen(ins) >= 3L && (fixnump(nth(1L, ins))) != null && numberp(nth(2L, ins))) -> {
                 return (tmap + ("g:" + (nth(1L, ins)).toString() to "imm:" + (nth(2L, ins)).toString()))
             }
             ((op == 24L || op == 27L || op == 163L) &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
+                (fixnump(nth(1L, ins))) != null &&
                 nth(1L, ins) == nth(2L, ins)) -> {
                 return (tmap + ("g:" + (nth(1L, ins)).toString() to "imm:0"))
             }
             (op == 168L &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
+                (fixnump(nth(1L, ins))) != null &&
                 nth(1L, ins) == nth(2L, ins)) -> {
                 return (tmap + ("f:" + (nth(1L, ins)).toString() to "imm:0"))
             }
             (op == 113L &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
+                (fixnump(nth(1L, ins))) != null &&
                 nth(2L, ins) == nth(3L, ins)) -> {
                 return (tmap + ("f:" + (nth(1L, ins)).toString() to "imm:0"))
             }
-            (op == 180L && xavListLen(ins) >= 3L && fixnump(nth(1L, ins)) != null) -> {
+            (op == 180L && xavListLen(ins) >= 3L && (fixnump(nth(1L, ins))) != null) -> {
                 val lbl = xavT2LblStr(nth(2L, ins))
                 return (tmap + ("f:" + (nth(1L, ins)).toString() to if (rmap.containsKey(lbl)) "imm:" + rmap[lbl] else "rodata:" + lbl))
             }
             (op == 14L &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 val boff = xavT2X64BaseFpOff(nth(2L, ins), tmap)
                 val tc1 = xavT2TcAdd(tmap.getOrDefault("g:" + (nth(2L, ins)).toString(), null), nth(3L, ins))
                 return (tmap + ("g:" + (nth(1L, ins)).toString() to run {
@@ -2867,8 +2867,8 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             (op == 1L &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val sr = nth(2L, ins)
                 val dk = "g:" + (nth(1L, ins)).toString()
                 when {
@@ -2886,8 +2886,8 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             ((op == 94L || op == 152L) &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val sk = "f:" + (nth(2L, ins)).toString()
                 val dk = "f:" + (nth(1L, ins)).toString()
                 return (tmap + (dk to if (tmap.containsKey(sk)) tmap[sk] else "inst:" + idx.toString()))
@@ -2895,8 +2895,8 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             (fixnump(op) != null &&
                 ((op >= 86L && op <= 89L) || op == 184L || op == 185L) &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val dk = "f:" + (nth(1L, ins)).toString()
                 val sk = "f:" + (nth(2L, ins)).toString()
                 val ta = if (tmap.containsKey(dk)) tmap[dk] else null
@@ -2927,8 +2927,8 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             (op == 90L &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val dk = "f:" + (nth(1L, ins)).toString()
                 val sk = "f:" + (nth(2L, ins)).toString()
                 val ta = if (tmap.containsKey(sk)) tmap[sk] else null
@@ -2936,34 +2936,34 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             ((op == 92L || op == 116L) &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val dk = "f:" + (nth(1L, ins)).toString()
                 val sk = (if (op == 92L) "g:" else "f:") + (nth(2L, ins)).toString()
                 val ta = if (tmap.containsKey(sk)) tmap[sk] else null
                 val tag = if (op == 92L) "(i2f " else "(f32tof64 "
                 return (tmap + (dk to if (stringp(ta)) tag + ta + ")" else "inst:" + idx.toString()))
             }
-            (op == 79L &&
+            ((op == 79L || op == 259L) &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val sk = "g:" + (nth(2L, ins)).toString()
                 val dk = "f:" + (nth(1L, ins)).toString()
                 return (tmap + (dk to if (tmap.containsKey(sk)) tmap[sk] else "inst:" + idx.toString()))
             }
-            (op == 80L &&
+            ((op == 80L || op == 260L) &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val sk = "f:" + (nth(2L, ins)).toString()
                 val dk = "g:" + (nth(1L, ins)).toString()
                 return (tmap + (dk to if (tmap.containsKey(sk)) tmap[sk] else "inst:" + idx.toString()))
             }
             (op == 70L &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val off = nth(2L, ins)
                 val tk = "tc:" + (nth(2L, ins)).toString()
                 val dk = "g:" + (nth(1L, ins)).toString()
@@ -2986,9 +2986,9 @@ private fun xavT2StepTokX64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             ((op == 2L || op == 95L) &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 val boff = xavT2X64BaseFpOff(nth(2L, ins), tmap)
                 val bk = "g:" + (nth(2L, ins)).toString()
                 val bt = if (tmap.containsKey(bk)) tmap[bk] else null
@@ -3082,7 +3082,7 @@ private fun xavT2StepTokA64Default(ins: Any?, idx: Long, tmap: Any?): Any? {
         !(fm == 0L) -> {
             return xavT2InvalMask(fm, 0L, 32L, "f:", tok, tmap)
         }
-        (!xavT2A64NowriteOpP(ins.first) && xavListLen(ins) >= 2L && fixnump(nth(1L, ins)) != null) -> {
+        (!xavT2A64NowriteOpP(ins.first) && xavListLen(ins) >= 2L && (fixnump(nth(1L, ins))) != null) -> {
             return (tmap + ("g:" + (nth(1L, ins)).toString() to tok))
         }
         else -> {
@@ -3204,13 +3204,13 @@ private fun xavT2StepStoreA64(ins: Any?, idx: Long, base: Long, lo: Long, hi: Lo
             when {
                 ((op == "str-x" || op == "str-d" || op == "stur-x" || op == "stur-d") &&
                     xavListLen(ins) >= 4L &&
-                    fixnump(nth(1L, ins)) != null) -> {
+                    (fixnump(nth(1L, ins))) != null) -> {
                     return (td + ("m:" + elo.toString() to xavT2A64SrcTok(nth(1L, ins), (op == "str-d" || op == "stur-d"), idx, tmap)))
                 }
                 ((op == "stp-off" || op == "stp-d-off") &&
                     xavListLen(ins) >= 5L &&
-                    fixnump(nth(1L, ins)) != null &&
-                    fixnump(nth(2L, ins)) != null) -> {
+                    (fixnump(nth(1L, ins))) != null &&
+                    (fixnump(nth(2L, ins))) != null) -> {
                     val fpP = op == "stp-d-off"
                     val t1 = (td + ("m:" + elo.toString() to xavT2A64SrcTok(nth(1L, ins), fpP, idx, tmap)))
                     return (t1 + ("m:" + (elo + 8L).toString() to xavT2A64SrcTok(nth(2L, ins), fpP, idx, tmap)))
@@ -3321,35 +3321,35 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             (op == "fmov-di" &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 return (tmap + ("f:" + (nth(1L, ins)).toString() to "imm:" + xavT2A64FmovImm8Str(nth(2L, ins))))
             }
-            (op == "v-movi0" && xavListLen(ins) >= 2L && fixnump(nth(1L, ins)) != null) -> {
+            (op == "v-movi0" && xavListLen(ins) >= 2L && (fixnump(nth(1L, ins))) != null) -> {
                 return (tmap + ("f:" + (nth(1L, ins)).toString() to "imm:0"))
             }
             (op == "movz" &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 return (tmap + ("g:" + (nth(1L, ins)).toString() to "imm:" + xavT2U64Sstr(xavT2U16Shift(nth(2L, ins), nth(3L, ins)))))
             }
             (op == "movn" &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 return (tmap + ("g:" + (nth(1L, ins)).toString() to "imm:" + xavT2U64Sstr(java.math.BigInteger("18446744073709551615") - xavT2U16Shift(nth(2L, ins), nth(3L, ins)))))
             }
             (op == "movk" &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 val dk = "g:" + (nth(1L, ins)).toString()
                 val old = if (tmap.containsKey(dk)) tmap[dk] else null
-                if (stringp(old) && old.size > 4L && stringEqAt(old, 0L, "imm:") != null) {
+                if (stringp(old) && old.size > 4L && (stringEqAt(old, 0L, "imm:")) != null) {
                     val ov0 = (sub(old, 4L, old.size)).toLong()
                     val ov = if (ov0 < 0L) ov0 + java.math.BigInteger("18446744073709551616") else ov0
                     val nv = xavT2U16Insert(ov, nth(2L, ins), nth(3L, ins))
@@ -3358,16 +3358,16 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
                     return (tmap + (dk to "inst:" + idx.toString()))
                 }
             }
-            ((op == "adrp" || op == "adr-lbl") && xavListLen(ins) >= 3L && fixnump(nth(1L, ins)) != null) -> {
+            ((op == "adrp" || op == "adr-lbl") && xavListLen(ins) >= 3L && (fixnump(nth(1L, ins))) != null) -> {
                 return (tmap + ("g:" + (nth(1L, ins)).toString() to "rodata:" + xavT2LblStr(nth(2L, ins))))
             }
-            (op == "add-lo12" && xavListLen(ins) >= 4L && fixnump(nth(1L, ins)) != null) -> {
+            (op == "add-lo12" && xavListLen(ins) >= 4L && (fixnump(nth(1L, ins))) != null) -> {
                 return (tmap + ("g:" + (nth(1L, ins)).toString() to "rodata:" + xavT2LblStr(nth(3L, ins))))
             }
             (op == "mov-rr" &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val sr = nth(2L, ins)
                 val dk = "g:" + (nth(1L, ins)).toString()
                 when {
@@ -3385,16 +3385,16 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             (op == "fmov-dd" &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val sk = "f:" + (nth(2L, ins)).toString()
                 val dk = "f:" + (nth(1L, ins)).toString()
                 return (tmap + (dk to if (tmap.containsKey(sk)) tmap[sk] else "inst:" + idx.toString()))
             }
             (op == "fmov-dx" &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val dk = "f:" + (nth(1L, ins)).toString()
                 val sk = "g:" + (nth(2L, ins)).toString()
                 return (tmap + (dk to run {
@@ -3413,8 +3413,8 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             (op == "fmov-xd" &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val sk = "f:" + (nth(2L, ins)).toString()
                 val dk = "g:" + (nth(1L, ins)).toString()
                 return (tmap + (dk to if (tmap.containsKey(sk)) tmap[sk] else "inst:" + idx.toString()))
@@ -3426,9 +3426,9 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
                     op == "fmin-d" ||
                     op == "fmax-d") &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 val dk = "f:" + (nth(1L, ins)).toString()
                 val ta = if (tmap.containsKey("f:" + (nth(2L, ins)).toString())) tmap["f:" + (nth(2L, ins)).toString()] else null
                 val tb = if (tmap.containsKey("f:" + (nth(3L, ins)).toString())) tmap["f:" + (nth(3L, ins)).toString()] else null
@@ -3458,8 +3458,8 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             ((op == "fneg-d" || op == "fsqrt-d" || op == "fcvt-ds" || op == "scvtf-dx") &&
                 xavListLen(ins) >= 3L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null) -> {
                 val dk = "f:" + (nth(1L, ins)).toString()
                 val sk = (if (op == "scvtf-dx") "g:" else "f:") + (nth(2L, ins)).toString()
                 val ta = run {
@@ -3495,24 +3495,24 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             ((op == "sub-i" || op == "add-i" || op == "add-i12") &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 val imm = if (op == "add-i12") nth(3L, ins) shl 12L else nth(3L, ins)
                 return xavT2A64StepAddsubI(op, nth(1L, ins), nth(2L, ins), imm, idx, tmap)
             }
             ((op == "add-r" || op == "sub-r") &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 return xavT2A64StepAddsubR(op, nth(1L, ins), nth(2L, ins), nth(3L, ins), idx, tmap)
             }
             ((op == "ldr-x" || op == "ldr-d" || op == "ldur-x" || op == "ldur-d") &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 val boff = xavT2A64BaseFpOff(nth(2L, ins), tmap)
                 val bk = "g:" + (nth(2L, ins)).toString()
                 val bt = if (tmap.containsKey(bk)) tmap[bk] else null
@@ -3539,7 +3539,7 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
                             }
                         }))
                     }
-                    (nth(3L, ins) == 0L && stringp(bt) && bt.size > 7L && stringEqAt(bt, 0L, "rodata:") != null) -> {
+                    (nth(3L, ins) == 0L && stringp(bt) && bt.size > 7L && (stringEqAt(bt, 0L, "rodata:")) != null) -> {
                         val lbl = sub(bt, 7L, bt.size)
                         return (tmap + (dk to if (rmap.containsKey(lbl)) "imm:" + rmap[lbl] else bt))
                     }
@@ -3554,10 +3554,10 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
             }
             ((op == "ldp-off" || op == "ldp-d-off") &&
                 xavListLen(ins) >= 5L &&
-                fixnump(nth(3L, ins)) != null &&
-                fixnump(nth(1L, ins)) != null &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(4L, ins)) != null) -> {
+                (fixnump(nth(3L, ins))) != null &&
+                (fixnump(nth(1L, ins))) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(4L, ins))) != null) -> {
                 val boff = xavT2A64BaseFpOff(nth(3L, ins), tmap)
                 val pfx = if (op == "ldp-d-off") "f:" else "g:"
                 if (fixnump(boff) != null) {
@@ -3591,8 +3591,8 @@ private fun xavT2StepTokA64(ins: Any?, idx: Long, rmap: Any?, proSp: Any?, lblTo
 // True when token map key `k` is a per-callee call ordinal (`"cc:C"` or `"rcc:T"`).
 private fun xavT2CcKeyP(k: Any?): Boolean {
     return (stringp(k) &&
-        ((k.size >= 3L && stringEqAt(k, 0L, "cc:") != null) ||
-            (k.size >= 4L && stringEqAt(k, 0L, "rcc:") != null)))
+        ((k.size >= 3L && (stringEqAt(k, 0L, "cc:")) != null) ||
+            (k.size >= 4L && (stringEqAt(k, 0L, "rcc:")) != null)))
 }
 
 // Poison any `"cc:C"` key present in `m2` that is absent from `m1`.
@@ -4225,7 +4225,7 @@ private fun xavT2CollectSlotIdxs(slots: Any?, acc: Any?): Any? {
         val s = slots.first
         return xavT2CollectSlotIdxs(
             slots.second,
-            if (pairp(s) && xavListLen(s) == 3L && fixnump(nth(2L, s)) != null) (acc + (nth(2L, s) to true)) else acc
+            if (pairp(s) && xavListLen(s) == 3L && (fixnump(nth(2L, s))) != null) (acc + (nth(2L, s) to true)) else acc
         )
     }
 }
@@ -4235,8 +4235,8 @@ private fun xavT2CollectSlotIdxs(slots: Any?, acc: Any?): Any? {
 private fun xavT2CheckOneCall(arch: String, fnName: String, rec: Any?, ac: Any?, imap: Any?, n: Long, outBytes: Long, pset: Any?, snaps: Any?, usedC: Any?, usedS: Any?): Any? {
     if (!(pairp(rec) &&
         xavListLen(rec) >= 3L &&
-        fixnump(nth(0L, rec)) != null &&
-        fixnump(nth(2L, rec)) != null)) {
+        (fixnump(nth(0L, rec))) != null &&
+        (fixnump(nth(2L, rec))) != null)) {
         return listOf(null, fnName + ": malformed tier2-v1 call record", usedC, usedS)
     } else {
         val cidx = nth(0L, rec)
@@ -4323,7 +4323,10 @@ private fun xavT2CheckCallSlots(arch: String, fnName: String, slots: Any?, cidx:
         return Triple(true, "OK", used)
     } else {
         val s = slots.first
-        if (!(pairp(s) && xavListLen(s) == 3L && fixnump(nth(0L, s)) != null && fixnump(nth(2L, s)) != null)) {
+        if (!(pairp(s) &&
+            xavListLen(s) == 3L &&
+            (fixnump(nth(0L, s))) != null &&
+            (fixnump(nth(2L, s))) != null)) {
             return Triple(null, fnName + ": malformed tier2-v1 call slot entry (expected (J AIR-VID MACH-IDX))", used)
         } else {
             val j = nth(0L, s)
@@ -4532,7 +4535,7 @@ private fun xavT2CheckRawMvNoTcLoop(arch: String, fnName: String, imap: Any?, i:
                 }
                 (ins.first == 71L &&
                     xavListLen(ins) >= 3L &&
-                    fixnump(nth(1L, ins)) != null &&
+                    (fixnump(nth(1L, ins))) != null &&
                     nth(1L, ins) < 264L &&
                     (nth(1L, ins) + 8L) > 216L) -> {
                     val off = nth(1L, ins)
@@ -4543,7 +4546,7 @@ private fun xavT2CheckRawMvNoTcLoop(arch: String, fnName: String, imap: Any?, i:
                 }
                 (ins.first == 150L &&
                     xavListLen(ins) >= 3L &&
-                    fixnump(nth(1L, ins)) != null &&
+                    (fixnump(nth(1L, ins))) != null &&
                     nth(1L, ins) < 264L &&
                     (nth(1L, ins) + 8L) > 216L) -> {
                     !(hasCall && nth(1L, ins) == 224L && nth(2L, ins) == 0L)
@@ -4575,7 +4578,7 @@ private fun xavT2AirFnNeedsEvP(arch: String, afn: Any?): Boolean {
             return (xavT2ConvHasP(attrs, "raw-f64-v2") ||
                 xavT2ConvHasP(attrs, "raw-mv") ||
                 pairp(nth(0L, acalls)) ||
-                nth(2L, acalls) != null)
+                (nth(2L, acalls)) != null)
         }
     }
 }
@@ -4584,7 +4587,7 @@ private fun xavT2AirFnNeedsEvP(arch: String, afn: Any?): Boolean {
 private fun xavTier2VerifyBound(arch: String, fent: List<Any?>, imap: Any?, afn: Any?, v2P: Boolean, hasLmod: Boolean, lblToAir: Any?): Pair<Boolean, String> {
     val flen = xavListLen(fent)
     val fnName = if (pairp(fent) && stringp(nth(0L, fent))) nth(0L, fent) else "?"
-    val totBytes = if (pairp(fent) && flen >= 3L && fixnump(nth(2L, fent)) != null) nth(2L, fent) else 0L
+    val totBytes = if (pairp(fent) && flen >= 3L && (fixnump(nth(2L, fent))) != null) nth(2L, fent) else 0L
     val needT2 = ((v2P && hasLmod) || xavT2AirFnNeedsEvP(arch, afn))
     when {
         (flen < 7L && needT2 != null) -> {
@@ -4670,7 +4673,7 @@ private fun xavTier2VerifyBound(arch: String, fent: List<Any?>, imap: Any?, afn:
                                 !(mIn == expMin) -> {
                                     return Pair(null, fnName + ": tier2-v1 M-IN disagrees with recomputed layout")
                                 }
-                                nth(2L, acalls) != null -> {
+                                (nth(2L, acalls)) != null -> {
                                     return Pair(null, fnName + ": forbidden Tier-2 tailcall in AIR-L")
                                 }
                                 !(outB == expOb) -> {
@@ -4891,8 +4894,8 @@ private fun xavT2CfgBlkStep(imap: Any?, i: Long, end: Long, need: Long, defs: Lo
             (op == 76L &&
                 xavListLen(ins) >= 4L &&
                 nth(1L, ins) == "le" &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null &&
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null &&
                 i > 0L) -> {
                 val dst = nth(2L, ins)
                 val src = nth(3L, ins)
@@ -4920,8 +4923,8 @@ private fun xavT2CfgBlkStep(imap: Any?, i: Long, end: Long, need: Long, defs: Lo
             (op == 3L &&
                 xavListLen(ins) >= 4L &&
                 nth(1L, ins) == 5L &&
-                fixnump(nth(2L, ins)) != null &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(2L, ins))) != null &&
+                (fixnump(nth(3L, ins))) != null) -> {
                 val disp = nth(2L, ins)
                 val src = nth(3L, ins)
                 val known = (defs or 12304L) and 65535L
@@ -4929,14 +4932,14 @@ private fun xavT2CfgBlkStep(imap: Any?, i: Long, end: Long, need: Long, defs: Lo
                 val s1 = if (srcOk != null) (slots + (disp to true)) else (slots - disp)
                 return xavT2CfgBlkStep(imap, i + 1L, end, need, defs, s1, cand, mvmin)
             }
-            (op == 142L && xavListLen(ins) >= 4L && nth(1L, ins) == 5L && fixnump(nth(2L, ins)) != null) -> {
+            (op == 142L && xavListLen(ins) >= 4L && nth(1L, ins) == 5L && (fixnump(nth(2L, ins))) != null) -> {
                 return xavT2CfgBlkStep(imap, i + 1L, end, need, defs, (slots + (nth(2L, ins) to true)), cand, mvmin)
             }
             (op == 2L &&
                 xavListLen(ins) >= 4L &&
-                fixnump(nth(1L, ins)) != null &&
+                (fixnump(nth(1L, ins))) != null &&
                 nth(2L, ins) == 5L &&
-                fixnump(nth(3L, ins)) != null) -> {
+                (fixnump(nth(3L, ins))) != null) -> {
                 val dst = nth(1L, ins)
                 val disp = nth(3L, ins)
                 val bit = 1L shl dst

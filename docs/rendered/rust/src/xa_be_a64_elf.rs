@@ -2667,7 +2667,7 @@ fn xa_be_a64_peep_has_rot_loop_p(xs: Val) -> Val {
                             (!test.is_none()) &&
                             (
                                 (!(hdr == nth(2, test))) &&
-                                (!(xa_be_a64_peep_loop_latch(nth(3, test), hdr, nth(2, test), 96, None)).is_none())
+                                (!((xa_be_a64_peep_loop_latch(nth(3, test), hdr, nth(2, test), 96, None)).is_none()))
                             )
                         )
                     }
@@ -3005,7 +3005,10 @@ fn xa_be_a64_peep_drop_keys_loop(ks: Val, m: Val, drop_m: Val, acc: Val) -> Val 
             true
         } else {
             if pairp(v) {
-                (drop_m.contains_key(nth(3, v)) || ((!(nth(4, v)).is_none()) && drop_m.contains_key(nth(4, v))))
+                (
+                    drop_m.contains_key(nth(3, v)) ||
+                    ((!((nth(4, v)).is_none())) && drop_m.contains_key(nth(4, v)))
+                )
             } else {
                 drop_m.contains_key(v)
             }
@@ -3316,7 +3319,7 @@ fn xa_be_a64_fn_layout_loop_ext(forms: Val, pos: Val, vbase: Val, pending: Val, 
                         let lbl = nth(2, form);
                         if (stringp(lbl) && (!fn_str_lbls.contains_key(lbl))) {
                             if ((xa_be_a64_cc_code(nth(1, form)) < 14) &&
-                                (!(xa_be_a64_ext_br_short_tgt(lbl, fn_vaddr, gtbl_in)).is_none())) {
+                                (!((xa_be_a64_ext_br_short_tgt(lbl, fn_vaddr, gtbl_in)).is_none()))) {
                                 4
                             } else {
                                 8
@@ -3327,7 +3330,7 @@ fn xa_be_a64_fn_layout_loop_ext(forms: Val, pos: Val, vbase: Val, pending: Val, 
                     } else if __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
                         let lbl = nth(2, form);
                         if (stringp(lbl) && (!fn_str_lbls.contains_key(lbl))) {
-                            if (!(xa_be_a64_ext_br_short_tgt(lbl, fn_vaddr, gtbl_in)).is_none()) {
+                            if (!((xa_be_a64_ext_br_short_tgt(lbl, fn_vaddr, gtbl_in)).is_none())) {
                                 4
                             } else {
                                 8
@@ -4283,7 +4286,7 @@ fn xa_be_a64_rot_collect(xs: Val, all_refs: Val, b_refs: Val, rot_m: Val, acc: V
             (head(tail(ins)) == head(tail(nth(2, r1)))) &&
             (!(head(tail(head(r1))) == head(tail(ins)))) &&
             (!(head(tail(head(r1))) == xa_be_a64_peep_br_tgt(head(tail(r1))))) &&
-            (!(xa_be_a64_peep_invert_br(head(tail(r1)), head(tail(ins)))).is_none())) {
+            (!((xa_be_a64_peep_invert_br(head(tail(r1)), head(tail(ins)))).is_none()))) {
             let lh = head(tail(head(r1)));
             let br_ins = head(tail(r1));
             let lb = head(tail(ins));
@@ -4331,7 +4334,7 @@ fn xa_be_a64_rot_collect(xs: Val, all_refs: Val, b_refs: Val, rot_m: Val, acc: V
                 let lh = head(tail(ins));
                 let br_ins = head(r1);
                 if (!(lh == xa_be_a64_peep_br_tgt(br_ins))) {
-                    if (!(xa_be_a64_peep_invert_br(br_ins, lh)).is_none()) {
+                    if (!((xa_be_a64_peep_invert_br(br_ins, lh)).is_none())) {
                         xa_be_a64_rot_has_b_after_p(tail(r1), lh)
                     } else {
                         None

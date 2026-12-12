@@ -167,7 +167,7 @@ private func xafT18MultilineNoCmtP(_ nd: Any?, _ src: Any?) -> Bool {
             return (nl >= 0 &&
                 nl < xafNodeEnd(nd) &&
                 nd[2] == nil &&
-                !(xafAnyP(nd[1], { (it) in xafItemHasCmtsP(it) }) != nil))
+                !((xafAnyP(nd[1], { (it) in xafItemHasCmtsP(it) })) != nil))
         }()))
 }
 
@@ -254,7 +254,7 @@ func xafT18XformPat(_ patNd: Any?, _ bound: Any?, _ flags: Any?) -> Any? {
             } else if hn == "record" {
                 let args = items.1
                 let (chg, args2) = xafT18XformRecFpats(args, bound, flags, nil, nil)
-                let wrapP = (!(chg != nil) && pairp(args) && pairp(args.1) && xafNodeOverColP(patNd, src, 88) != nil)
+                let wrapP = (!(chg != nil) && pairp(args) && pairp(args.1) && (xafNodeOverColP(patNd, src, 88)) != nil)
                 if (chg != nil || wrapP != nil) {
                     return (true, xafT18MkRecPatNode((items.0, (chg != nil ? args2 : args)), patNd[2]))
                 } else {
@@ -386,7 +386,7 @@ func xafT18XformForm(_ nd: Any?, _ hn: String, _ items: Any?, _ bound: Any?, _ f
         if (isIf != nil && n == 4) {
             let (chg2, t2) = xafXformNode(xafItemNode(nth(2, items)), b2, flags)
             let (chg3, e2) = xafXformNode(xafItemNode(nth(3, items)), bound, flags)
-            let any = (chg1 != nil || chg2 != nil || chg3 != nil || xafNodeOverColP(nd, src, 80) != nil)
+            let any = (chg1 != nil || chg2 != nil || chg3 != nil || (xafNodeOverColP(nd, src, 80)) != nil)
             if any != nil {
                 return (true, xafT18MkBindFormNode(
                     [
@@ -402,7 +402,7 @@ func xafT18XformForm(_ nd: Any?, _ hn: String, _ items: Any?, _ bound: Any?, _ f
             }
         } else {
             let (chg2, bd2) = xafXformItems(cddr(items), b2, flags)
-            let any = (chg1 != nil || chg2 != nil || xafNodeOverColP(nd, src, 80) != nil)
+            let any = (chg1 != nil || chg2 != nil || (xafNodeOverColP(nd, src, 80)) != nil)
             if any != nil {
                 return (true, xafT18MkBindFormNode(
                     (items.0, ((chg1 != nil ? xafItemWithNode(cadr(items), bnds2) : cadr(items)), bd2)),
@@ -427,7 +427,7 @@ func xafT18XformForm(_ nd: Any?, _ hn: String, _ items: Any?, _ bound: Any?, _ f
                 chg2 != nil ||
                 chg3 != nil ||
                 chg4 != nil ||
-                xafNodeOverColP(nd, src, 80) != nil)
+                (xafNodeOverColP(nd, src, 80)) != nil)
             if any != nil {
                 return (true, xafT18MkBindFormNode(
                     [
@@ -444,7 +444,7 @@ func xafT18XformForm(_ nd: Any?, _ hn: String, _ items: Any?, _ bound: Any?, _ f
             }
         } else {
             let (chg3, bd2) = xafXformItems(cddr(items).1, b2, flags)
-            let any = (chg1 != nil || chg2 != nil || chg3 != nil || xafNodeOverColP(nd, src, 80) != nil)
+            let any = (chg1 != nil || chg2 != nil || chg3 != nil || (xafNodeOverColP(nd, src, 80)) != nil)
             if any != nil {
                 return (true, xafT18MkBindFormNode(
                     (items.0, ((chg1 != nil ? xafItemWithNode(patIt, p2) : patIt), ((chg2 != nil ? xafItemWithNode(nth(2, items), e2) : nth(2, items)), bd2))),

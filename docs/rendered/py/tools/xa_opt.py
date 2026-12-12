@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 10 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 15 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,15 +10,34 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Fail-closed result: every form kept verbatim, defuns counted, rewritten=0 verified=0, no Lean certificate records.
 def xao_guard_keep_all(forms: list[Any]):
@@ -141,18 +160,98 @@ def xao_parse_program_file(in_path: str, lib_dirs: XaoStrList) -> tuple[bool, An
             else:
                 return cons(None, ("parse error in " + in_path + ": " + err))
 
+# Return true when `p` contains ASCII control bytes unsafe in file paths.
+# local
+def xao_path_bad_ctrl_p(p: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_truthy((lambda c: (al_bool((c < 32)) or al_bool(al_num_eq(c, 127))))(al_at(p, i))):
+        return True
+    else:
+        return xao_path_bad_ctrl_p(p, al_wrap((i + 1)), n)
+
+# Strip trailing slashes from a path while preserving `"/"`.
+# local
+def xao_strip_slashes(p: str, n: int) -> str:
+    if ((n > 1) and al_num_eq(al_at(p, al_wrap((n - 1))), 47)):
+        return xao_strip_slashes(p, al_wrap((n - 1)))
+    else:
+        return al_sub(p, 0, n)
+
+# Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+# local
+# !caps: (!fs-ro !try)
+def xao_out_symlink_hit_loop(p: str, i: int, n: int):
+    if (i > n):
+        return None
+    elif ((i < n) and (not al_num_eq(al_at(p, i), 47))):
+        return xao_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+    else:
+        pfx = al_sub(p, 0, i)
+        if (al_num_eq(al_len(pfx), 0) or al_equal(pfx, ".") or al_equal(pfx, "..")):
+            return xao_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+        else:
+            lr = xa_try((lambda : sys_lstat(pfx)))
+            st = (al_at(lr, 1) if (vecp(lr) and al_eq(al_at(lr, 0), sym("ok"))) else None)
+            if ((not (st is None)) and al_num_eq((nth(2, st) & 61440), 40960)):
+                return pfx
+            else:
+                return xao_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+
+# Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+# local
+# !caps: (!fs-ro !try)
+def xao_validate_out_path(flag: str, out_path):
+    if (out_path is None):
+        return None
+    elif (al_num_eq(al_len(out_path), 0) or
+        al_truthy(xao_path_bad_ctrl_p(out_path, 0, al_len(out_path)))):
+        return ("invalid " + flag + " path: " + out_path)
+    else:
+        p = xao_strip_slashes(out_path, al_len(out_path))
+        shit = xao_out_symlink_hit_loop(p, (1 if ((al_len(p) > 0) and al_num_eq(al_at(p, 0), 47)) else 0), al_len(p))
+        if (not (shit is None)):
+            return ("Security error: refusing symlinked " + flag + " path: " + shit)
+        elif al_truthy((
+            lambda sr:
+                (
+                    lambda st:
+                        (nth(3, st) if (not (st is None)) else None)
+                )((al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None))
+        )(xa_try((lambda : sys_stat(out_path))))):
+            return (flag + " path is a directory: " + out_path)
+        else:
+            return None
+
+# Safely write `text` to `out-path` under `xa-try`, returning nil on success or an error message string.
+# local
+# !caps: (!fs !try)
+def xao_safe_write_file(out_path: str, text: str):
+    wr = xa_try((lambda : write_file(out_path, text)))
+    if (vecp(wr) and al_eq(al_at(wr, 0), sym("ok"))):
+        return None
+    else:
+        return ("cannot write output file: " + out_path)
+
 # Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
 # !caps: (!io !fs !try)
 def xao_run_optimize_file(opts: XaoOptsMap) -> int:
     in_path = opts.get("file")
     laws_path = opts.get("laws")
     lean_proof_path = opts.get("emit-lean-proof")
+    out_path = opts.get("out")
     lib_dirs = reverse(opts.get("lib-dirs"))
     lib_err = xao_validate_lib_dirs(lib_dirs)
+    out_err = al_or(
+        xao_validate_out_path("--out", out_path),
+        lambda: xao_validate_out_path("--emit-lean-proof", lean_proof_path)
+    )
     if (in_path is None):
         return xao_err("missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)")
     elif (not (lib_err is None)):
         return xao_err(lib_err)
+    elif (not (out_err is None)):
+        return xao_err(out_err)
     elif ((not (laws_path is None)) and (not (lean_proof_path is None))):
         return xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate")
     elif (not al_truthy(xao_regular_file_p(in_path))):
@@ -170,7 +269,7 @@ def xao_run_optimize_file(opts: XaoOptsMap) -> int:
                 )
             ))(pf(xao_parse_program_file(in_path, lib_dirs))),
             (
-                lambda iters, ncap, out_path, want_stats:
+                lambda iters, ncap, want_stats:
                     (
                         lambda oforms, sv, crecs:
                             (
@@ -194,14 +293,20 @@ def xao_run_optimize_file(opts: XaoOptsMap) -> int:
                                                                                                 if (not (laws_path is None))
                                                                                                 else None
                                                                                             ), (
-                                                                                                write_file(lean_proof_path, xao_emit_lean_proof_text(crecs, laws))
-                                                                                                if (not (lean_proof_path is None))
-                                                                                                else None
-                                                                                            ), (
-                                                                                                (write_file(out_path, out_txt), (print(st_line) if al_truthy(want_stats) else None))[-1]
-                                                                                                if (not (out_path is None))
-                                                                                                else (xao_write_stdout(out_txt), (xao_write_stderr((st_line + "\n")) if al_truthy(want_stats) else None))[-1]
-                                                                                            ), 0)[-1]
+                                                                                                lambda lerr:
+                                                                                                    (xao_err(lerr) if (not (lerr is None)) else ((
+                                                                                                        lambda werr:
+                                                                                                            (
+                                                                                                                xao_err(werr)
+                                                                                                                if (not (werr is None))
+                                                                                                                else ((print(st_line) if al_truthy(want_stats) else None), 0)[-1]
+                                                                                                            )
+                                                                                                    )(xao_safe_write_file(out_path, out_txt)) if (not (out_path is None)) else (xao_write_stdout(out_txt), (xao_write_stderr((st_line + "\n")) if al_truthy(want_stats) else None), 0)[-1]))
+                                                                                            )((
+                                                                                                    xao_safe_write_file(lean_proof_path, xao_emit_lean_proof_text(crecs, laws))
+                                                                                                    if (not (lean_proof_path is None))
+                                                                                                    else None
+                                                                                                )))[-1]
                                                                                     )(xao_format_stats(dcnt, rcnt, vcnt, al_at(sv, 5), al_bool((not (laws_path is None))), onodes, nnodes, ms))
                                                                             )(xao_ms_since(t0))
                                                                     )(xao_format_out(oforms))
@@ -211,7 +316,7 @@ def xao_run_optimize_file(opts: XaoOptsMap) -> int:
                                     )(al_at(sv, 1))
                             )(al_at(sv, 0))
                     )(*(xao_optimize_program_guarded_res_lg(al_at(pf, 0), laws, iters, ncap, al_bool((not (lean_proof_path is None))), al_at(pf, 1), (al_bool((lean_proof_path is None)) and al_bool((not al_truthy(opts.get("equiv-orig"))))))))
-            )(opts.get("iters"), opts.get("node-cap"), opts.get("out"), opts.get("stats"))
+            )(opts.get("iters"), opts.get("node-cap"), opts.get("stats"))
         )
 
 # Exported CLI entrypoint dispatching help, built-in law listing, self-test, and file optimization modes.

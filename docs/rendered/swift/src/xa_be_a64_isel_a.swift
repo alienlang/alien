@@ -363,7 +363,7 @@ func xaBeA64EmitPrologueOpts(_ fnLbl: Any?, _ aliases: Any?, _ noguardP: Any?, _
     let savedRoots = xaBeA64FrSavedRoots(fr)
     let kRoots = xaListLen(savedRoots)
     let totBelow = xaBeA64FrTotBelow(fr)
-    let sbP = (!(noguardP != nil) && xaCmodSandboxP(nth(2, st)) != nil)
+    let sbP = (!(noguardP != nil) && (xaCmodSandboxP(nth(2, st))) != nil)
     let _sbFchk = ((sbP != nil && totBelow > 32768) ? fatalError("Sandbox frame size limit exceeded") : true)
     let _gcFchk = (countedP != nil ? xaFrameSlotsCheck(nTot) : 0)
     let st0 = xaBeA64EmitEntryAliases(aliases, xaBeA64Emit(["lbl", fnLbl], st))
@@ -445,7 +445,7 @@ func xaBeA64EntryParamSplit(_ params: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: 
         let targs = xaAirRaTgtArgs(target)
         let tfp = xaAirRaTgtFp(target)
         if fpOrSimd != nil {
-            if xaAirIntFpArgRegP(nil, fidx) != nil {
+            if (xaAirIntFpArgRegP(nil, fidx)) != nil {
                 return xaBeA64EntryParamSplit(
                     params.1,
                     gidx,
@@ -460,7 +460,7 @@ func xaBeA64EntryParamSplit(_ params: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: 
                 )
             } else {
                 let nextEidx = eidx + ((simdP != nil ? 2 : 1))
-                if !(xaBeA64ExtraArgSlotOkP(eidx, rk) != nil) {
+                if !((xaBeA64ExtraArgSlotOkP(eidx, rk)) != nil) {
                     fatalError("A64 entry extra-args overflow at slot " + String(eidx))
                 } else {
                     return xaBeA64EntryParamSplit(
@@ -491,7 +491,7 @@ func xaBeA64EntryParamSplit(_ params: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: 
                 extras
             )
         } else {
-            if !(xaBeA64ExtraArgSlotOkP(eidx, "gpr") != nil) {
+            if !((xaBeA64ExtraArgSlotOkP(eidx, "gpr")) != nil) {
                 fatalError("A64 entry extra-args overflow at slot " + String(eidx))
             } else {
                 return xaBeA64EntryParamSplit(
@@ -519,7 +519,7 @@ func xaBeA64LoadExtraParamsLoop(_ extras: Any?, _ fr: Any?, _ st: Any?) -> Any? 
         let it = extras.0
         let eidx = nth(0, it)
         let rk = nth(1, it)
-        let _chk = (xaBeA64ExtraArgSlotOkP(eidx, rk) != nil ? nil : fatalError("A64 callee extra-args overflow at slot " + String(eidx)))
+        let _chk = ((xaBeA64ExtraArgSlotOkP(eidx, rk)) != nil ? nil : fatalError("A64 callee extra-args overflow at slot " + String(eidx)))
         let xloc = xaBeA64ResolveLocTyped(nth(2, it), rk == "simd", fr)
         let off = 512 + (8 * eidx)
         let st1 = ({
@@ -1107,7 +1107,7 @@ func xaBeA64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?
     let u32P = (!(signedP != nil) &&
         !(remP != nil) &&
         String(d0Ty) == "i64" &&
-        xaBeA64AttrFlagP(attrs, "u32") != nil)
+        (xaBeA64AttrFlagP(attrs, "u32")) != nil)
     let wty = String(d0Ty)
     let sub64P = (wty == "i8" || wty == "i16" || wty == "i32")
     let dg = xaBeA64OpGprId(dstXloc)
@@ -1443,7 +1443,7 @@ func xaBeA64EmitLoadEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ atomP: Any?
         } else {
             return xaBeA64LoadFromMem(dstXloc, mty, 16, disp, fr, s1)
         }
-    } else if xaBeA64RegOffRegsOkP(bg, og) != nil {
+    } else if (xaBeA64RegOffRegsOkP(bg, og)) != nil {
         return xaBeA64EmitRegoffLoad(dstXloc, mty, zextP, bg, og, 0, fr, st)
     } else if xaBeA64RegOkP(og) != nil {
         let __th_1 = st
@@ -1592,7 +1592,7 @@ func xaBeA64StoreToMem(_ ty: Any?, _ baseReg: Any?, _ disp: Any?, _ opVal: Any?,
             let __th_3 = xaBeA64Emit(["cmp-i", 16, 0], __th_2)
             let __th_4 = xaBeA64Emit(["cset", 16, "ne"], __th_3)
             return xaBeA64EmitStoreOff("b", 16, baseReg, disp, 17, __th_4)
-        } else if xaBeA64OffDirectP(disp, 1) != nil {
+        } else if (xaBeA64OffDirectP(disp, 1)) != nil {
             let __th_1 = st
             let __th_2 = xaBeA64LoadOpGpr(opVal, 17, locMap, vmap, fr, nil, dataMap, __th_1)
             let __th_3 = xaBeA64Emit(["cmp-i", 17, 0], __th_2)
@@ -1630,7 +1630,7 @@ func xaBeA64StoreToMem(_ ty: Any?, _ baseReg: Any?, _ disp: Any?, _ opVal: Any?,
             let __th_1 = st
             let __th_2 = xaBeA64LoadOpGpr(opVal, 16, locMap, vmap, fr, nil, dataMap, __th_1)
             return xaBeA64EmitStoreOff(wk, 16, baseReg, disp, 17, __th_2)
-        } else if xaBeA64OffDirectP(disp, xaBeA64WkScale(wk)) != nil {
+        } else if (xaBeA64OffDirectP(disp, xaBeA64WkScale(wk))) != nil {
             let __th_1 = st
             let __th_2 = xaBeA64LoadOpGpr(opVal, 17, locMap, vmap, fr, nil, dataMap, __th_1)
             return xaBeA64EmitStoreOff(wk, 17, baseReg, disp, 17, __th_2)
@@ -1697,7 +1697,7 @@ func xaBeA64EmitStore(_ args: Any?, _ atomP: Any?, _ locMap: Any?, _ vmap: Any?,
                 return "str-rx"
             }
         }())
-        if xaBeA64RegOffRegsOkP(bg, og) != nil {
+        if (xaBeA64RegOffRegsOkP(bg, og)) != nil {
             if vg >= 0 {
                 return xaBeA64Emit([sop, vg, bg, og, 0], st)
             } else if zP != nil {
@@ -1890,7 +1890,7 @@ func xaBeA64EmitLoadxEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ zextP: Any
     let dispVal = xaBeA64DispImm(opDisp)
     let scOk = (dispVal != nil && (scVal == 1 || scVal == asz))
     let sbit = (scVal == 1 ? 0 : 1)
-    if (scOk != nil && xaBeA64RegOffRegsOkP(bg, ig) != nil) {
+    if (scOk != nil && (xaBeA64RegOffRegsOkP(bg, ig)) != nil) {
         let hasDisp = !(dispVal == 0)
         let base = (hasDisp != nil ? 16 : bg)
         let st0 = (hasDisp != nil ? xaBeA64EmitAddOff(16, bg, dispVal, 17, st) : st)
@@ -1964,7 +1964,7 @@ func xaBeA64EmitStorex(_ args: Any?, _ valtbl: Any?, _ locMap: Any?, _ vmap: Any
     let vg = (vVarP != nil ? xaBeA64OpGprId(vXloc) : -1)
     let vx = (vVarP != nil ? xaBeA64OpFprId(vXloc) : -1)
     let zP = (xaAirVOpTag(opVal) == "imm-i" && xaAirVOpArg1(opVal) == 0)
-    if (scOk != nil && xaBeA64RegOffRegsOkP(bg, ig) != nil) {
+    if (scOk != nil && (xaBeA64RegOffRegsOkP(bg, ig)) != nil) {
         let hasDisp = !(dispVal == 0)
         let base = (hasDisp != nil ? 16 : bg)
         let vtmp = (hasDisp != nil ? 17 : 16)
@@ -2136,7 +2136,7 @@ func xaBeA64CspSaves(_ ctx: Any?, _ ipos: Any?) -> Any? {
 func xaBeA64PairsMaxRaw(_ pairs: Any?, _ mx: Any?) -> Any? {
     if pairs == nil {
         return mx
-    } else if xaAirRaRawSlotP(nth(1, pairs.0)) != nil {
+    } else if (xaAirRaRawSlotP(nth(1, pairs.0))) != nil {
         return xaBeA64PairsMaxRaw(pairs.1, xaBeA64Max2(mx, nth(1, nth(1, pairs.0))))
     } else {
         return xaBeA64PairsMaxRaw(pairs.1, mx)
@@ -2513,7 +2513,7 @@ private func xaBeA64EmitAllocFillLoop(_ dstXloc: Any?, _ opHdr: Any?, _ valFillP
         return xaBeA64Emit(["lbl", lfend], __th_11)
     }())
     if (!(valFillP != nil) ||
-        (xaAirVOpTag(opHdr) == "imm-i" && !(xaAirVHdrKindHasValP(xaAirVOpArg1(opHdr) % 256) != nil))) {
+        (xaAirVOpTag(opHdr) == "imm-i" && !((xaAirVHdrKindHasValP(xaAirVOpArg1(opHdr) % 256)) != nil))) {
         return xaBeA64StoreGpr(dstXloc, 0, st7)
     } else {
         let lwbR = xaBeA64NewLbl(".Lalwb_", st7)
@@ -2712,7 +2712,7 @@ func xaBeA64SplitCallArgs(_ args: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?
         let targs = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
         let tfp = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"]
         if fpOrSimd != nil {
-            if xaAirIntFpArgRegP(nil, fidx) != nil {
+            if (xaAirIntFpArgRegP(nil, fidx)) != nil {
                 let dstReg = nth(fidx, tfp)
                 if tag == "var" {
                     let loc0 = xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(op)))
@@ -2743,7 +2743,7 @@ func xaBeA64SplitCallArgs(_ args: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?
                         extras
                     )
                 }
-            } else if !(xaBeA64ExtraArgSlotOkP(eidx, rk) != nil) {
+            } else if !((xaBeA64ExtraArgSlotOkP(eidx, rk)) != nil) {
                 fatalError("A64 call extra-args overflow at slot " + String(eidx))
             } else {
                 return xaBeA64SplitCallArgs(
@@ -2790,7 +2790,7 @@ func xaBeA64SplitCallArgs(_ args: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?
                 )
             }
         } else {
-            if !(xaBeA64ExtraArgSlotOkP(eidx, "gpr") != nil) {
+            if !((xaBeA64ExtraArgSlotOkP(eidx, "gpr")) != nil) {
                 fatalError("A64 call extra-args overflow at slot " + String(eidx))
             } else {
                 return xaBeA64SplitCallArgs(
@@ -2818,7 +2818,7 @@ func xaBeA64StoreExtraCallArgsLoop(_ extras: Any?, _ lastC: Any?, _ locMap: Any?
         let it = extras.0
         let eidx = nth(0, it)
         let rk = nth(1, it)
-        let _chk = (xaBeA64ExtraArgSlotOkP(eidx, rk) != nil ? nil : fatalError("A64 call extra-args overflow at slot " + String(eidx)))
+        let _chk = ((xaBeA64ExtraArgSlotOkP(eidx, rk)) != nil ? nil : fatalError("A64 call extra-args overflow at slot " + String(eidx)))
         let op = nth(2, it)
         let off = 512 + (8 * eidx)
         let tag = xaAirVOpTag(op)
@@ -3113,7 +3113,7 @@ func xaBeA64DstsNeedMvP(_ dsts: Any?, _ useCntM: Any?, _ seenG0: Any?) -> Any? {
             return xaBeA64DstsNeedMvP(dsts.1, useCntM, seenG0)
         } else if !(seenG0 != nil) {
             return xaBeA64DstsNeedMvP(dsts.1, useCntM, true)
-        } else if (useCntM == nil || xaBeA64UseCntHas(useCntM, xaAirVDstName(d)) != nil) {
+        } else if (useCntM == nil || (xaBeA64UseCntHas(useCntM, xaAirVDstName(d))) != nil) {
             return true
         } else {
             return xaBeA64DstsNeedMvP(dsts.1, useCntM, true)
@@ -3154,7 +3154,7 @@ func xaBeA64EmitMvGprRecvCore(_ raLocs: Any?, _ xlocs: Any?, _ liveFlags: Any?, 
     let maxReg = (n > 8 ? 7 : n - 1)
     let rest8 = xaBeA64DropFirstN(xlocs, 8)
     let rest8L = xaBeA64DropFirstN(liveFlags, 8)
-    let need8plus = (xaListLen(rest8) > 4 || xaBeA64AnyLiveInNP(rest8L, 4) != nil)
+    let need8plus = (xaListLen(rest8) > 4 || (xaBeA64AnyLiveInNP(rest8L, 4)) != nil)
     let needClamp = xaBeA64AnyLiveInNP(liveFlags.1, maxReg)
     if (!(needClamp != nil) && !(need8plus != nil)) {
         let st1 = (live0 != nil ? xaBeA64StoreGpr(xloc0, 0, st) : st)
@@ -3244,12 +3244,12 @@ func xaBeA64SplitRecvDstsEx(_ dsts: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: An
         let fpOrSimd = (rk == "fp" || rk == "simd")
         let vid = xaAirRaVmapGet(vmap, dname)
         let liveP = ((xaBeA64FrLiveM(fr).index(forKey: vid) != nil) &&
-            (useCntM == nil || xaBeA64UseCntHas(useCntM, dname) != nil))
+            (useCntM == nil || (xaBeA64UseCntHas(useCntM, dname)) != nil))
         let loc0 = xaBeA64RaLoc(locMap, vid)
         let loc = ((rk == "simd" && xaAirRaRawSlotP(loc0) != nil) ? ["simd-slot", nth(1, loc0)] : loc0)
         let tfp = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"]
         if fpOrSimd != nil {
-            if !(xaBeA64FpRetCountOkP(fidx + 1) != nil) {
+            if !((xaBeA64FpRetCountOkP(fidx + 1)) != nil) {
                 fatalError("A64 recv FP overflow: max 8 FP/SIMD return regs, got idx " + String(fidx))
             } else {
                 let np = (liveP != nil ? ((loc, nth(fidx, tfp)), fpPairs) : fpPairs)
@@ -3368,7 +3368,7 @@ func xaBeA64EmitCallCloEx(_ dsts: Any?, _ args: Any?, _ locMap: Any?, _ vmap: An
     let opClo = args.0
     let cargs = args.1
     let argc = xaListLen(cargs)
-    if (argc <= 8 && xaListLen(dsts) <= 1 && xaBeA64ArgsAllGprP(cargs, valtbl) != nil) {
+    if (argc <= 8 && xaListLen(dsts) <= 1 && (xaBeA64ArgsAllGprP(cargs, valtbl)) != nil) {
         let lslowR = xaBeA64NewLbl(".Lccslw_", st)
         let lslow = lslowR.0
         let ldoneR = xaBeA64NewLbl(".Lccdn_", lslowR.1)
@@ -3412,7 +3412,7 @@ func xaBeA64EmitCallCloEx(_ dsts: Any?, _ args: Any?, _ locMap: Any?, _ vmap: An
         let st5 = [nth(1, st5b), nth(0, st5b), nth(2, st5b)]
         return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st5)
     } else {
-        let st0 = (xaBeA64DstsNeedMvP(dsts, useCntM, nil) != nil ? xaBeA64Emit(["str-x", 31, 28, 224], st) : st)
+        let st0 = ((xaBeA64DstsNeedMvP(dsts, useCntM, nil)) != nil ? xaBeA64Emit(["str-x", 31, 28, 224], st) : st)
         let st1 = xaBeA64StageArgvLoop(cargs, 0, argc, fr, locMap, vmap, dataMap, st0)
         let st2 = xaBeA64LoadOpGpr(opClo, 0, locMap, vmap, fr, nil, dataMap, st1)
         let __th_1 = ({
@@ -3436,7 +3436,7 @@ func xaBeA64EmitCallRtEx(_ dsts: Any?, _ args: Any?, _ locMap: Any?, _ vmap: Any
     let rtName = xaAirVCalleeName(args)
     let cargs = args.1
     let varP = xaBeA64RtVariadicP(rtName)
-    let st0 = (xaBeA64DstsNeedMvP(dsts, useCntM, nil) != nil ? xaBeA64Emit(["str-x", 31, 28, 224], st) : st)
+    let st0 = ((xaBeA64DstsNeedMvP(dsts, useCntM, nil)) != nil ? xaBeA64Emit(["str-x", 31, 28, 224], st) : st)
     if varP != nil {
         let argc = xaListLen(cargs)
         let st1 = xaBeA64StageArgvLoop(cargs, 0, argc, fr, locMap, vmap, dataMap, st0)

@@ -1321,7 +1321,8 @@ enum AcrQuicSansioCore {
         if pins == nil {
             return nil
         } else if (Int64(pins.0.count) == 32 &&
-            (C.ctEq(pins.0, spkiPin) != nil || (Int64(rawEd.count) == 32 && C.ctEq(pins.0, rawEd) != nil))) {
+            ((C.ctEq(pins.0, spkiPin)) != nil ||
+                (Int64(rawEd.count) == 32 && (C.ctEq(pins.0, rawEd)) != nil))) {
             return true
         } else {
             return pinMatchesP(pins.1, spkiPin, rawEd)
@@ -1412,7 +1413,7 @@ enum AcrQuicSansioCore {
                     let rtok = tpm[2, default: ""]
                     let tpOk = (alpn == "h3" &&
                         (tpm.index(forKey: 0) != nil) &&
-                        C.ctEq(tpOdcid, hs.origDcid) != nil &&
+                        (C.ctEq(tpOdcid, hs.origDcid)) != nil &&
                         (tpm.index(forKey: 15) != nil) &&
                         Int64(tpIscid.count) > 0 &&
                         Int64(tpIscid.count) <= 20 &&
@@ -1475,7 +1476,7 @@ enum AcrQuicSansioCore {
                     let hs2 = HsState(stage: 1, initSl: hs.initSl, hsSl: 0, wrapSl: hs.wrapSl, hsSecSl: 0, clientScid: hs.clientScid, origDcid: hs.origDcid, transcript: hs.transcript, hsBuf: shbuf, wrappedFkc: "")
                     let cr2 = QsoCtx(sessionId: cr.sessionId, gen: cr.gen, suiteId: cr.suiteId, aeadLimit: cr.aeadLimit, rxKuEpoch: 0, txKuEpoch: 0, curRxPhase: 0, curTxPhase: 0, prevKeyLive: nil, scrubbed: nil, opaqueHandle: hs.initSl, hsState: encodeHsState(hs2))
                     return R.ok((cr2, QsoTlsStep(txCryptoInit: "", txCryptoHs: "", hsKeysReady: nil, appKeysReady: nil, verifiedIdFin: nil, alpn: "", tpInitScid: "", tpOrigDcid: "", tpRetryScid: "", tpMaxData: 0, tpMaxStreamData: 0, tpMaxBidi: 0, tpMaxUni: 0, tpResetToken: "", facts: emptyFacts())))
-                } else if !(4 + ml) == Int64(shbuf.count) {
+                } else if !((4 + ml) == Int64(shbuf.count)) {
                     return R.err("ERR_PROTO")
                 } else {
                     let sh = parseSh(sub(shbuf, 4, Int64(shbuf.count)))
@@ -1655,7 +1656,7 @@ enum AcrQuicSansioCore {
                         return ct
                     }())
                     let leafPin = C.sha256(Xext.x509certSpkiDer(leafCert))
-                    let srvTp = tpBytes(0, origDcid) + (Int64(resetTok16.count) == 16 ? tpBytes(2, resetTok16) : "") + tpInt(4, 1048576) + tpInt(5, 262144) + tpInt(6, 262144) + tpInt(7, 262144) + tpInt(8, 100) + tpInt(9, 100) + tpBytes(15, srvScid) + (Int64(retryScid.count) > 0 ? tpBytes(16, retryScid) : "")
+                    let srvTp = tpBytes(0, origDcid) + ((Int64(resetTok16.count) == 16 ? tpBytes(2, resetTok16) : "")) + tpInt(4, 1048576) + tpInt(5, 262144) + tpInt(6, 262144) + tpInt(7, 262144) + tpInt(8, 100) + tpInt(9, 100) + tpBytes(15, srvScid) + ((Int64(retryScid.count) > 0 ? tpBytes(16, retryScid) : ""))
                     let ee = hsWrap(8, vec16(tlsExt(16, vec16(bytesByte(2) + "h3")) + tlsExt(57, srvTp)))
                     let certMsg = hsWrap(11, bytesByte(0) + vec24(vec24(leafDer) + u16be(0)))
                     let trCt = trSh + ee + certMsg

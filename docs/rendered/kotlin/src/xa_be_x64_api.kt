@@ -124,7 +124,7 @@ fun xaBeX64ShSlotTouch(ins: Any?, off: Any?, groot: Any?): Any? {
                     d == off -> {
                         return "kill"
                     }
-                    xaBeX64ShOverlapP(d, 8L, off) != null -> {
+                    (xaBeX64ShOverlapP(d, 8L, off)) != null -> {
                         return "use"
                     }
                     else -> {
@@ -136,14 +136,14 @@ fun xaBeX64ShSlotTouch(ins: Any?, off: Any?, groot: Any?): Any? {
             }
         }
         39L, 136L, 144L, 96L, 115L, 98L, 151L, 107L, 122L, 128L -> {
-            if (nth(1L, ins) == 5L && xaBeX64ShOverlapP(nth(2L, ins), 32L, off) != null) {
+            if (nth(1L, ins) == 5L && (xaBeX64ShOverlapP(nth(2L, ins), 32L, off)) != null) {
                 return "use"
             } else {
                 return null
             }
         }
         2L, 38L, 135L, 143L, 245L, 95L, 114L, 81L, 97L, 111L, 126L, 134L, 171L, 106L, 121L, 127L -> {
-            if (nth(2L, ins) == 5L && xaBeX64ShOverlapP(nth(3L, ins), 32L, off) != null) {
+            if (nth(2L, ins) == 5L && (xaBeX64ShOverlapP(nth(3L, ins), 32L, off)) != null) {
                 return "use"
             } else {
                 return null
@@ -198,10 +198,10 @@ fun xaBeX64ShSlotTouch(ins: Any?, off: Any?, groot: Any?): Any? {
 // spin-wait hint, falls through like an ordinary instruction).
 fun xaBeX64ShPauseExitP(iv: Any?, i: Any?): Any? {
     return (i > 0L &&
-        run {
+        (run {
             val p = iv[(i - 1L).toInt()]
-            (p.first == 9L && xaBeX64GcdNoreturnLblP(nth(1L, p)) != null)
-        } != null)
+            (p.first == 9L && (xaBeX64GcdNoreturnLblP(nth(1L, p))) != null)
+        }) != null)
 }
 
 // At a function exit or noreturn transfer reading GPR mask `mask`, a raw slot is dead and a register is dead unless
@@ -292,7 +292,7 @@ private fun xaBeX64ShDeadWalk(iv: Any?, n: Any?, lblPos: Any?, kind: Any?, dst: 
                     ((kind == "slot" || kind == "groot") && !(tgt == "rt_sb_stack_err")) -> {
                         return null
                     }
-                    xaBeX64ShExitOkP(kind, dst, if (tgt == "rt_sb_stack_err") 13360L else 65535L) != null -> {
+                    (xaBeX64ShExitOkP(kind, dst, if (tgt == "rt_sb_stack_err") 13360L else 65535L)) != null -> {
                         return xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, i + 1L, wl, seen, b1)
                     }
                     else -> {
@@ -310,7 +310,7 @@ private fun xaBeX64ShDeadWalk(iv: Any?, n: Any?, lblPos: Any?, kind: Any?, dst: 
                     xaBeX64PeepLocalLblP(tgt) != null -> {
                         return null
                     }
-                    xaBeX64ShExitOkP(kind, dst, 49160L or xaBeX64LvCallUseMask(tgt, callArityM)) != null -> {
+                    (xaBeX64ShExitOkP(kind, dst, 49160L or xaBeX64LvCallUseMask(tgt, callArityM))) != null -> {
                         return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, wl, seen, b1)
                     }
                     else -> {
@@ -319,7 +319,7 @@ private fun xaBeX64ShDeadWalk(iv: Any?, n: Any?, lblPos: Any?, kind: Any?, dst: 
                 }
             }
             21L -> {
-                if (kind == "groot" || xaBeX64ShExitOkP(kind, dst, 61759L) != null) {
+                if (kind == "groot" || (xaBeX64ShExitOkP(kind, dst, 61759L)) != null) {
                     return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, wl, seen, b1)
                 } else {
                     return null
@@ -329,7 +329,7 @@ private fun xaBeX64ShDeadWalk(iv: Any?, n: Any?, lblPos: Any?, kind: Any?, dst: 
                 return null
             }
             75L -> {
-                if (xaBeX64ShPauseExitP(iv, i) != null) {
+                if ((xaBeX64ShPauseExitP(iv, i)) != null) {
                     return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, wl, seen, b1)
                 } else {
                     return xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, i + 1L, wl, seen, b1)
@@ -379,8 +379,8 @@ fun xaBeX64ShMovesDeadP(moves: Any?, iv: Any?, n: Any?, lblPos: Any?, start: Any
         val mi = xaBeX64ShMovInfo(moves.first)
         val k0 = mi.first
         val k = if (k0 == "slot" && nth(1L, mi) >= gcLo) "groot" else k0
-        return (xaBeX64ShDeadP(iv, n, lblPos, k, nth(1L, mi), callArityM, listOf(start), emptyMap(), 96L) != null &&
-            xaBeX64ShMovesDeadP(moves.second, iv, n, lblPos, start, callArityM, gcLo) != null)
+        return ((xaBeX64ShDeadP(iv, n, lblPos, k, nth(1L, mi), callArityM, listOf(start), emptyMap(), 96L)) != null &&
+            (xaBeX64ShMovesDeadP(moves.second, iv, n, lblPos, start, callArityM, gcLo)) != null)
     }
 }
 
@@ -391,11 +391,11 @@ fun xaBeX64ShGcLo(iv: Any?, n: Any?): Any? {
     val pidx = xaBeX64ShFindPush(iv, 0L, if (n < 16L) n else 16L)
     if (pidx < 0L ||
         (pidx + 2L) >= n ||
-        !(xaBeX64RtcIns3P(iv[(pidx + 1L).toInt()], 1L, 5L, 4L) != null) ||
+        !((xaBeX64RtcIns3P(iv[(pidx + 1L).toInt()], 1L, 5L, 4L)) != null) ||
         !((iv[(pidx + 2L).toInt()]).first == 20L) ||
         !(numberp(nth(1L, iv[(pidx + 2L).toInt()]))) ||
         nth(1L, iv[(pidx + 2L).toInt()]) < 0L ||
-        xaBeX64ShHdrWrittenP(iv, pidx + 3L, n) != null) {
+        (xaBeX64ShHdrWrittenP(iv, pidx + 3L, n)) != null) {
         return -1000000000L
     } else {
         return -8L - (8L * nth(1L, iv[(pidx + 2L).toInt()]))
@@ -423,17 +423,17 @@ fun xaBeX64ShHdrWrittenP(iv: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return null
         }
-        run {
+        (run {
             val ins = iv[i.toInt()]
             when (ins.first) {
                 3L, 142L, 39L, 136L, 144L, 96L, 115L, 98L, 151L, 107L, 122L, 128L -> {
-                    (nth(1L, ins) == 5L && xaBeX64ShOverlapP(nth(2L, ins), 32L, -8L) != null)
+                    (nth(1L, ins) == 5L && (xaBeX64ShOverlapP(nth(2L, ins), 32L, -8L)) != null)
                 }
                 else -> {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -582,7 +582,7 @@ private fun xaBeX64ShLblPos(iv: Any?, i: Any?, n: Any?, m: Map<Any?, Any?>): Map
             iv,
             i + 1L,
             n,
-            if (ins.first == 0L && xaBeX64PeepLocalLblP(nth(1L, ins)) != null) (m + (nth(1L, ins) to i)) else m
+            if (ins.first == 0L && (xaBeX64PeepLocalLblP(nth(1L, ins))) != null) (m + (nth(1L, ins) to i)) else m
         )
     }
 }
@@ -723,7 +723,7 @@ fun xaBeX64ShSrcsKilledP(moves: Any?, iv: Any?, fi: Any?, f: Any?): Any? {
             val ins = moves.first
             val op = ins.first
             ((op == 1L || op == 3L) &&
-                !(xaBeX64ShRegKilledP(iv, fi - 1L, if (op == 1L) nth(2L, ins) else nth(3L, ins), f) != null))
+                !((xaBeX64ShRegKilledP(iv, fi - 1L, if (op == 1L) nth(2L, ins) else nth(3L, ins), f)) != null))
         } -> {
             return null
         }
@@ -756,8 +756,8 @@ fun xaBeX64ShGuardHazardP(iv: Any?, fi: Any?, moves: Any?, hasSeteP: Any?): Any?
                     op == 28L &&
                     nth(1L, iv[(fi + 1L).toInt()]) == "ne" &&
                     xaBeX64ShMovesReadRegP(moves) != null &&
-                    !(xaBeX64ShRegKilledP(iv, fi - 1L, nth(1L, fs), nth(1L, fs)) != null) &&
-                    !(xaBeX64ShSrcsKilledP(moves, iv, fi, nth(1L, fs)) != null)))
+                    !((xaBeX64ShRegKilledP(iv, fi - 1L, nth(1L, fs), nth(1L, fs))) != null) &&
+                    !((xaBeX64ShSrcsKilledP(moves, iv, fi, nth(1L, fs))) != null)))
         }
         else -> {
             return null
@@ -771,7 +771,7 @@ fun xaBeX64ShFirstLbl(iv: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return n
         }
-        (iv[i.toInt()].first == 0L && xaBeX64PeepLocalLblP(nth(1L, iv[i.toInt()])) != null) -> {
+        (iv[i.toInt()].first == 0L && (xaBeX64PeepLocalLblP(nth(1L, iv[i.toInt()]))) != null) -> {
             return i
         }
         else -> {
@@ -788,9 +788,9 @@ fun xaBeX64ShCollect(iv: Any?, i: Any?, n: Any?, lblPos: Any?, callArityM: Any?,
         return reverse(acc)
     } else {
         val ins = iv[i.toInt()]
-        if (ins.first == 5L && xaBeX64PeepLocalLblP(nth(2L, ins)) != null) {
+        if (ins.first == 5L && (xaBeX64PeepLocalLblP(nth(2L, ins))) != null) {
             val fs = iv[(i - 1L).toInt()]
-            val fm = if (xaBeX64ShHotArmP(fs, nth(1L, ins)) != null) xaBeX64ShFlagSrcMask(fs) else -1L
+            val fm = if ((xaBeX64ShHotArmP(fs, nth(1L, ins))) != null) xaBeX64ShFlagSrcMask(fs) else -1L
             val si = if (fm < 0L) null else lblPos[nth(2L, ins)]
             val sb = if (si == null) null else xaBeX64ShStub(iv, si + 1L, n, 0L, null)
             val ks = if (sb == null) null else xaBeX64ShLocs(sb.first, null)
@@ -798,10 +798,10 @@ fun xaBeX64ShCollect(iv: Any?, i: Any?, n: Any?, lblPos: Any?, callArityM: Any?,
                 !(sb.second == nth(2L, ins)) &&
                 lblPos[sb.second] != null &&
                 (fm and xaBeX64ShMovesWmask(sb.first, 0L)) == 0L &&
-                xaBeX64ShMovesSafeP(sb.first, safeMin) != null &&
-                !(xaBeX64ShGuardHazardP(iv, i - 1L, sb.first, hasSeteP) != null) &&
-                !(xaBeX64ShAnyKeyP(ks, touched) != null) &&
-                xaBeX64ShMovesDeadP(sb.first, iv, n, lblPos, i + 1L, callArityM, gcLo) != null) {
+                (xaBeX64ShMovesSafeP(sb.first, safeMin)) != null &&
+                !((xaBeX64ShGuardHazardP(iv, i - 1L, sb.first, hasSeteP)) != null) &&
+                !((xaBeX64ShAnyKeyP(ks, touched)) != null) &&
+                (xaBeX64ShMovesDeadP(sb.first, iv, n, lblPos, i + 1L, callArityM, gcLo)) != null) {
                 return xaBeX64ShCollect(
                     iv,
                     i + 1L,
@@ -882,7 +882,7 @@ fun xaBeX64ShStubListP(xs: Any?, k: Any?): Any? {
             return null
         }
         xs.first.first == 7L -> {
-            return (k > 0L && xaBeX64PeepLocalLblP(nth(1L, xs.first)) != null)
+            return (k > 0L && (xaBeX64PeepLocalLblP(nth(1L, xs.first))) != null)
         }
         k >= 2L -> {
             return null
@@ -1076,7 +1076,7 @@ fun xaBeX64JrfRw(iv: Any?, i: Any?, n: Any?, pm: Any?, acc: Any?): Any? {
             }
             if (r != null &&
                 !(jf == "bad") &&
-                xaBeX64JrfAllP(jf, r) != null &&
+                (xaBeX64JrfAllP(jf, r)) != null &&
                 !(r == 4L) &&
                 !(r == 5L) &&
                 !(r == 11L)) {
@@ -1189,7 +1189,7 @@ fun xaBeX64RtcEpi(xs: Any?, k: Any?, acc: Any?): Any? {
             }) -> {
             return xaBeX64RtcEpi(xs.second, k + 1L, Pair(xs.first, acc))
         }
-        (xaBeX64RtcIns3P(xs.first, 1L, 4L, 5L) != null &&
+        ((xaBeX64RtcIns3P(xs.first, 1L, 4L, 5L)) != null &&
             pairp(xs.second) &&
             (nth(1L, xs)).first == 19L &&
             nth(1L, nth(1L, xs)) == 5L &&
@@ -1211,7 +1211,7 @@ fun xaBeX64SteadyPrescan(xs: Any?, prev: Any?, stubs: Any?, jccs: Any?, flags: A
     if (xs == null) {
         if (pairp(jccs) &&
             pairp(stubs) &&
-            xaBeX64ShAnyKeyP(jccs, xaBeX64ShPutKeys(stubs, emptyMap())) != null) {
+            (xaBeX64ShAnyKeyP(jccs, xaBeX64ShPutKeys(stubs, emptyMap()))) != null) {
             return flags or 1L
         } else {
             return flags
@@ -1224,7 +1224,7 @@ fun xaBeX64SteadyPrescan(xs: Any?, prev: Any?, stubs: Any?, jccs: Any?, flags: A
                 return xaBeX64SteadyPrescan(
                     xs.second,
                     ins,
-                    if (xaBeX64PeepLocalLblP(nth(1L, ins)) != null && xaBeX64ShStubListP(xs.second, 0L) != null) Pair(nth(1L, ins), stubs) else stubs,
+                    if ((xaBeX64PeepLocalLblP(nth(1L, ins))) != null && (xaBeX64ShStubListP(xs.second, 0L)) != null) Pair(nth(1L, ins), stubs) else stubs,
                     jccs,
                     flags
                 )
@@ -1237,8 +1237,8 @@ fun xaBeX64SteadyPrescan(xs: Any?, prev: Any?, stubs: Any?, jccs: Any?, flags: A
                     run {
                         if (pairp(prev) &&
                             xaBeX64ShFlagSrcMask(prev) >= 0L &&
-                            xaBeX64PeepLocalLblP(nth(2L, ins)) != null &&
-                            xaBeX64ShHotArmP(prev, nth(1L, ins)) != null) {
+                            (xaBeX64PeepLocalLblP(nth(2L, ins))) != null &&
+                            (xaBeX64ShHotArmP(prev, nth(1L, ins))) != null) {
                             Pair(nth(2L, ins), jccs)
                         } else {
                             jccs
@@ -1254,7 +1254,7 @@ fun xaBeX64SteadyPrescan(xs: Any?, prev: Any?, stubs: Any?, jccs: Any?, flags: A
                     if ((f1 and 2L) == 0L &&
                         xaBeX64TcoRtOkP(tgt) != null &&
                         (xaBeX64RtcEpi(
-                            if (pairp(xs.second) && xaBeX64RtcMvClearP(nth(1L, xs)) != null) xs.second.second else xs.second,
+                            if (pairp(xs.second) && (xaBeX64RtcMvClearP(nth(1L, xs))) != null) xs.second.second else xs.second,
                             0L,
                             null
                         )) != null) {
@@ -1337,15 +1337,15 @@ fun xaBeX64RtTailcallAnyP(xs: Any?): Any? {
         xs == null -> {
             return null
         }
-        run {
+        (run {
             val ins = xs.first
             (ins.first == 9L &&
-                xaBeX64TcoRtOkP(nth(1L, ins)) != null &&
+                (xaBeX64TcoRtOkP(nth(1L, ins))) != null &&
                 run {
-                    val r1 = if (pairp(xs.second) && xaBeX64RtcMvClearP(nth(1L, xs)) != null) xs.second.second else xs.second
+                    val r1 = if (pairp(xs.second) && (xaBeX64RtcMvClearP(nth(1L, xs))) != null) xs.second.second else xs.second
                     (xaBeX64RtcEpi(r1, 0L, null)) != null
                 })
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -1360,8 +1360,8 @@ fun xaBeX64RtTailcall(xs: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val ins = xs.first
-        if (ins.first == 9L && xaBeX64TcoRtOkP(nth(1L, ins)) != null) {
-            val r1 = if (pairp(xs.second) && xaBeX64RtcMvClearP(nth(1L, xs)) != null) xs.second.second else xs.second
+        if (ins.first == 9L && (xaBeX64TcoRtOkP(nth(1L, ins))) != null) {
+            val r1 = if (pairp(xs.second) && (xaBeX64RtcMvClearP(nth(1L, xs))) != null) xs.second.second else xs.second
             val ep = xaBeX64RtcEpi(r1, 0L, null)
             if (ep == null) {
                 return xaBeX64RtTailcall(xs.second, Pair(ins, acc))
@@ -1481,7 +1481,7 @@ private fun xaBeX64GsReachWalk(iv: Any?, n: Any?, lblPos: Any?, i: Any?, wl: Any
                     }
                 }
             }
-            (op == 21L || (op == 75L && xaBeX64ShPauseExitP(iv, i) != null)) -> {
+            (op == 21L || (op == 75L && (xaBeX64ShPauseExitP(iv, i)) != null)) -> {
                 return xaBeX64GsReachOkP(iv, n, lblPos, wl, seen, b1)
             }
             op == 60L -> {
@@ -1502,7 +1502,7 @@ fun xaBeX64GsPushes(iv: Any?, i: Any?, n: Any?, acc: Any?): Any? {
             return acc
         }
         xaBeX64GsPushRbpP(iv[i.toInt()]) != null -> {
-            if ((i + 1L) < n && xaBeX64RtcIns3P(iv[(i + 1L).toInt()], 1L, 5L, 4L) != null) {
+            if ((i + 1L) < n && (xaBeX64RtcIns3P(iv[(i + 1L).toInt()], 1L, 5L, 4L)) != null) {
                 return xaBeX64GsPushes(iv, i + 1L, n, Pair(i, acc))
             } else {
                 return -1L
@@ -1577,7 +1577,7 @@ private fun xaBeX64GsFlagsWalk(iv: Any?, n: Any?, lblPos: Any?, i: Any?, wl: Any
                     }
                 }
             }
-            (op == 21L || (op == 75L && xaBeX64ShPauseExitP(iv, i) != null)) -> {
+            (op == 21L || (op == 75L && (xaBeX64ShPauseExitP(iv, i)) != null)) -> {
                 return xaBeX64GsFlagsDeadP(iv, n, lblPos, wl, seen, b1)
             }
             else -> {
@@ -1610,11 +1610,11 @@ fun xaBeX64GsClobberOkP(ps: Any?, iv: Any?, n: Any?, lblPos: Any?): Any? {
                 return null
             }
             (!(lc == "dead") &&
-                !(xaBeX64ShDeadP(iv, n, lblPos, "reg", 11L, null, listOf(ps.first), emptyMap(), 512L) != null)) -> {
+                !((xaBeX64ShDeadP(iv, n, lblPos, "reg", 11L, null, listOf(ps.first), emptyMap(), 512L)) != null)) -> {
                 return null
             }
             (!(lc == "dead") &&
-                !(xaBeX64GsFlagsDeadP(iv, n, lblPos, listOf(ps.first), emptyMap(), 512L) != null)) -> {
+                !((xaBeX64GsFlagsDeadP(iv, n, lblPos, listOf(ps.first), emptyMap(), 512L)) != null)) -> {
                 return null
             }
             else -> {
@@ -1632,7 +1632,7 @@ fun xaBeX64GsLocalClobber(iv: Any?, i: Any?, n: Any?, r11Done: Any?, flDone: Any
     } else {
         val ins = iv[i.toInt()]
         val op = ins.first
-        if (run {
+        if ((run {
             when (op) {
                 0L, 5L, 6L, 7L, 8L, 21L, 51L, 191L, 60L, 75L -> {
                     true
@@ -1641,7 +1641,7 @@ fun xaBeX64GsLocalClobber(iv: Any?, i: Any?, n: Any?, r11Done: Any?, flDone: Any
                     null
                 }
             }
-        } != null) {
+        }) != null) {
             return "unknown"
         } else {
             val u = xaBeX64LvStep(ins, 0L, null, null, null, 61759L)
@@ -1705,8 +1705,8 @@ fun xaBeX64GsPrecheck(xs: Any?): Any? {
             return (pairp(xs.second) &&
                 pairp(xs.second.second) &&
                 pairp(xs.second.second.second) &&
-                xaBeX64GsFastGuardP(xs.first, nth(1L, xs), nth(2L, xs)) != null &&
-                !(xaBeX64GsPushRbpP(nth(3L, xs)) != null) &&
+                (xaBeX64GsFastGuardP(xs.first, nth(1L, xs), nth(2L, xs))) != null &&
+                !((xaBeX64GsPushRbpP(nth(3L, xs))) != null) &&
                 xaBeX64GsHasPushP(xs.second.second.second) != null)
         }
     }
@@ -1734,8 +1734,8 @@ fun xaBeX64GsPushRbpP(ins: Any?): Any? {
 
 // True when `a b c` are the 3-instruction fast stack guard `mov r11, gs:[504]; cmp rsp, r11; jbe rt_sb_stack_err`.
 fun xaBeX64GsFastGuardP(a: Any?, b: Any?, c: Any?): Any? {
-    return (xaBeX64RtcIns3P(a, 70L, 11L, 504L) != null &&
-        xaBeX64RtcIns3P(b, 22L, 4L, 11L) != null &&
+    return ((xaBeX64RtcIns3P(a, 70L, 11L, 504L)) != null &&
+        (xaBeX64RtcIns3P(b, 22L, 4L, 11L)) != null &&
         c.first == 5L &&
         nth(2L, c) == "rt_sb_stack_err" &&
         nth(1L, c) == "be")
@@ -1790,10 +1790,10 @@ fun xaBeX64GsTrapsOnlyP(xs: Any?): Any? {
 // True when `xs` starts with a trap frame `(18 5) (1 5 4) (9 trap) (75)` calling a noreturn runtime trap.
 fun xaBeX64FgsTrapFrameP(xs: Any?): Any? {
     return (pairp(xs.second) &&
-        xaBeX64RtcIns3P(nth(1L, xs), 1L, 5L, 4L) != null &&
+        (xaBeX64RtcIns3P(nth(1L, xs), 1L, 5L, 4L)) != null &&
         pairp(xs.second.second) &&
         (nth(2L, xs)).first == 9L &&
-        xaBeX64GcdNoreturnLblP(nth(1L, nth(2L, xs))) != null &&
+        (xaBeX64GcdNoreturnLblP(nth(1L, nth(2L, xs)))) != null &&
         pairp(xs.second.second.second) &&
         (nth(3L, xs)).first == 75L)
 }
@@ -1831,8 +1831,8 @@ fun xaBeX64GuardSinkCfg(ir: Any?): Any? {
         val n = iv.size
         val g0 = xaBeX64GsSkipLbls(iv, 0L, n)
         if (!((g0 + 3L) < n &&
-            xaBeX64GsFastGuardP(iv[g0.toInt()], iv[(g0 + 1L).toInt()], iv[(g0 + 2L).toInt()]) != null &&
-            !(xaBeX64GsPushRbpP(iv[(g0 + 3L).toInt()]) != null))) {
+            (xaBeX64GsFastGuardP(iv[g0.toInt()], iv[(g0 + 1L).toInt()], iv[(g0 + 2L).toInt()])) != null &&
+            !((xaBeX64GsPushRbpP(iv[(g0 + 3L).toInt()])) != null))) {
             return ir
         } else {
             val ps = xaBeX64GsPushes(iv, g0 + 3L, n, null)
@@ -1840,8 +1840,8 @@ fun xaBeX64GuardSinkCfg(ir: Any?): Any? {
                 return ir
             } else {
                 val lblPos = xaBeX64ShBodyLblPos(iv, g0 + 3L, n, emptyMap())
-                if (xaBeX64GsReachOkP(iv, n, lblPos, listOf(g0 + 3L), emptyMap(), 4096L) != null &&
-                    xaBeX64GsClobberOkP(ps, iv, n, lblPos) != null) {
+                if ((xaBeX64GsReachOkP(iv, n, lblPos, listOf(g0 + 3L), emptyMap(), 4096L)) != null &&
+                    (xaBeX64GsClobberOkP(ps, iv, n, lblPos)) != null) {
                     return xaBeX64GsRebuild(iv, 0L, n, g0, null)
                 } else {
                     return ir
@@ -1961,7 +1961,7 @@ private fun xaBeX64NzcFixBitsP(v: Any?, defs: Any?, valtbl: Any?): Any? {
     val fs = if (pairp(vt)) nth(2L, vt) else null
     val pd = if (p == null) null else defs[p]
     return (p != null &&
-        (xaAirVHasFactP(fs, "fix") != null ||
+        ((xaAirVHasFactP(fs, "fix")) != null ||
             (pd != null && xaAirInstOp(pd).toString() == "l.fix.word")))
 }
 
@@ -2023,7 +2023,7 @@ private fun xaBeX64NzcScan(insts: Any?, i: Any?, n: Any?, v: Any?, k: Any?, vFix
                 nzs.containsKey(xaAirVOpArg1(a))) -> {
                 return xaBeX64NzcScan(insts, i + 1L, n, v, k, vFixP, nzs, (res + (xaAirVDstName(d) to true)))
             }
-            xaBeX64NzcDiffP(ins, v, k, vFixP) != null -> {
+            (xaBeX64NzcDiffP(ins, v, k, vFixP)) != null -> {
                 return xaBeX64NzcScan(insts, i + 1L, n, v, k, vFixP, (nzs + (xaAirVDstName(d) to true)), res)
             }
             else -> {
@@ -2070,7 +2070,7 @@ private fun xaBeX64NzcBlk(blks: Any?, i: Any?, defs: Any?, refs: Any?, valtbl: A
             sn,
             vk.first,
             vk.second,
-            (vk.second == 0L && xaBeX64NzcFixBitsP(vk.first, defs, valtbl) != null),
+            (vk.second == 0L && (xaBeX64NzcFixBitsP(vk.first, defs, valtbl)) != null),
             res
         )
     }
@@ -2125,11 +2125,11 @@ private fun xaBeX64NzcHasCtzP(blks: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return null
         }
-        xaBeX64NzcInstsCtzP(
+        (xaBeX64NzcInstsCtzP(
             xaAirBlkInsts(xaAirVBlkAt(blks, i)),
             0L,
             xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blks, i)))
-        ) != null -> {
+        )) != null -> {
             return true
         }
         else -> {
@@ -2159,7 +2159,7 @@ private fun xaBeX64NzcInstsCtzP(insts: Any?, i: Any?, n: Any?): Any? {
 fun xaBeX64NzCtzMap(airFn: Any?): Any? {
     val blks = xaAirFnBlocks(airFn)
     val n = xaAirVNblks(blks)
-    if (n == 0L || !(xaBeX64NzcHasCtzP(blks, 0L, n) != null)) {
+    if (n == 0L || !((xaBeX64NzcHasCtzP(blks, 0L, n)) != null)) {
         return null
     } else {
         val refs = xaBeX64NzcRefs(xaBeX64NzcAllForms(blks, 0L, n, null), emptyMap())
@@ -2257,7 +2257,7 @@ private fun xaBeX64RmwFindOp(insts: Any?, k: Any?, n: Any?, w: Any?, fuel: Any?)
         xaBeX64RmwOp(xaAirVInstAt(insts, k), w) > 0L -> {
             return k
         }
-        xaBeX64RmwPureP(xaAirVInstAt(insts, k)) != null -> {
+        (xaBeX64RmwPureP(xaAirVInstAt(insts, k))) != null -> {
             return xaBeX64RmwFindOp(insts, k + 1L, n, w, fuel - 1L)
         }
         else -> {
@@ -2295,7 +2295,7 @@ private fun xaBeX64RmwAt(insts: Any?, i: Any?, n: Any?, ctx: Any?, m: Any?): Any
     if (!(pairp(ds) &&
         ds.second == null &&
         xaAirVDstType(ds.first).toString() == "i64" &&
-        xaBeX64RmwMemP(ld, "l.load", null, null) != null)) {
+        (xaBeX64RmwMemP(ld, "l.load", null, null)) != null)) {
         return m
     } else {
         val w = xaAirVDstName(ds.first)
@@ -2311,16 +2311,16 @@ private fun xaBeX64RmwAt(insts: Any?, i: Any?, n: Any?, ctx: Any?, m: Any?): Any
         val bg = xaBeX64RmwGpr(nth(1L, args), ctx)
         val ig = xaBeX64RmwGpr(nth(2L, args), ctx)
         if (!(s != null &&
-            xaBeX64RmwMemP(s, "l.store", p, o) != null &&
+            (xaBeX64RmwMemP(s, "l.store", p, o)) != null &&
             xaAirVOpTag(sv) == "var" &&
             xaAirVOpArg1(sv) == nw &&
             xaBeX64UseCnt(ctx[8], nw) == 1L &&
-            (xaBeX64SibRegsOkP(bg, ig) != null || xaBeX64SibRegsOkP(ig, bg) != null))) {
+            ((xaBeX64SibRegsOkP(bg, ig)) != null || (xaBeX64SibRegsOkP(ig, bg)) != null))) {
             return m
         } else {
             val aargs = xaAirInstArgs(a)
             val x = if (xaAirVOpTag(aargs.first) == "var" && xaAirVOpArg1(aargs.first) == w) nth(1L, aargs) else aargs.first
-            val swap = !(xaBeX64SibRegsOkP(bg, ig) != null)
+            val swap = !((xaBeX64SibRegsOkP(bg, ig)) != null)
             if (!(xaAirVOpTag(x) == "var" ||
                 (xaAirVOpTag(x) == "imm-i" && xaBeX64I32Fits(xaAirVOpArg1(x)) != null))) {
                 return m
@@ -2450,7 +2450,7 @@ fun xaBeX64PredAdd(b: Any?, ss: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
 // Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 fun xaBeX64FtAlignM(ord: Any?, blks: Any?, bmap: Any?, alignM: Any?): Any? {
     val nb = xaAirVNblks(blks)
-    if (nb <= 1L || !(xaBeX64BlksHasLhP(blks, 1L, nb) != null)) {
+    if (nb <= 1L || !((xaBeX64BlksHasLhP(blks, 1L, nb)) != null)) {
         return alignM
     } else {
         return xaBeX64FtAlignLoop(ord, null, xaBeX64PredSets(blks, 0L, nb, bmap, emptyMap()), alignM)
@@ -2725,7 +2725,7 @@ fun xaBeX64GcdMarkTraps(xs: Any?, prevTrapP: Any?, acc: Any?): Any? {
         } else {
             return xaBeX64GcdMarkTraps(
                 xs.second,
-                (op == 9L && xaBeX64GcdNoreturnLblP(nth(1L, ins)) != null),
+                (op == 9L && (xaBeX64GcdNoreturnLblP(nth(1L, ins))) != null),
                 Pair(ins, acc)
             )
         }
@@ -2891,7 +2891,7 @@ fun xaBeX64GcdSeedBack(blks: Any?, i: Any?, nb: Any?, lblM: Any?, m: Any?): Any?
             i + 1L,
             nb,
             lblM,
-            if (xaBeX64GcdHasBackP(b[2], i, lblM) != null) (m + (i to true)) else m
+            if ((xaBeX64GcdHasBackP(b[2], i, lblM)) != null) (m + (i to true)) else m
         )
     }
 }
@@ -2927,7 +2927,7 @@ fun xaBeX64GcdLoopSweep(blks: Any?, i: Any?, nb: Any?, lblM: Any?, inLoop: Any?,
         else -> {
             val b = blks[i.toInt()]
             val reach = ((b[3] != null && (i + 1L) < nb && inLoop.containsKey(i + 1L)) ||
-                xaBeX64GcdSuccInLoopP(b[2], lblM, inLoop) != null)
+                (xaBeX64GcdSuccInLoopP(b[2], lblM, inLoop)) != null)
             if (reach != null) {
                 return xaBeX64GcdLoopSweep(blks, i - 1L, nb, lblM, (inLoop + (i to true)), true)
             } else {
@@ -2970,7 +2970,7 @@ fun xaBeX64GcdMaxLoopPlan(blks: Any?, i: Any?, nb: Any?, inLoop: Any?, fl: Any?)
 
 // Compute a loop-safe prologue GC count floor so hot loops never execute per-iteration `[rbp-8]` count stores.
 fun xaBeX64GcdSafeFloor(bodyGcd: Any?, coldIdx: Any?, plan: Any?, fl: Any?, nTot: Any?): Any? {
-    if (!(xaBeX64GcdHasHotPlanP(plan, coldIdx) != null)) {
+    if (!((xaBeX64GcdHasHotPlanP(plan, coldIdx)) != null)) {
         return fl
     } else {
         val hb = xaBeX64GcdHotBlks(bodyGcd, 0L, coldIdx, plan, 0L, 0L, null, null, null, emptyMap(), null)

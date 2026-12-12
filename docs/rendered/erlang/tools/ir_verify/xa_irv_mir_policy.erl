@@ -2765,6 +2765,7 @@ xav_amir_clob_dead_mask(Ins, PrevIns, C0, Spill, Rsp, Framed, Rslots, Fpm, Rmask
                         (Op =:= 70) orelse
                         (Op =:= 80) orelse
                         (Op =:= 93) orelse
+                        (Op =:= 260) orelse
                         al_truthy(xav_amir_setcc_zext_p(Ins, PrevIns)) orelse
                         (((Op =:= 24) orelse (Op =:= 27) orelse (Op =:= 163)) andalso (xav_i1(Ins) =:= xav_i2(Ins)))) of
                         true -> (C0 band Notw);
@@ -4432,7 +4433,7 @@ xav_amir_cfi_slot_elig_p(St, Base, Disp) ->
                                                 (((Ea band 7) =:= 0) andalso
                                                     (al_wrap((Ea + 8)) =< -16) andalso
                                                     ((xav_cfm_get(al_at(St, 16), Ea) band 5) =:= 0) andalso
-                                                    ((Tag =:= nil orelse Tag =:= []) orelse (Tag =:= nfx)))
+                                                    ((Tag =:= nil orelse Tag =:= []) orelse (Tag =:= nfx) orelse (Tag =:= 'nfx-nil')))
                                             end;
                                         false -> nil
                                     end;

@@ -645,7 +645,43 @@ xa_op_id_v2(Op) ->
                                                                                                     true -> 175;
                                                                                                     false -> case (Op =:= "vfmadd213ps-yyy") of
                                                                                                         true -> 176;
-                                                                                                        false -> xa_op_id_bad(Op)
+                                                                                                        false -> case (Op =:= "vpsubq-yyy") of
+                                                                                                            true -> 249;
+                                                                                                            false -> case (Op =:= "vpand-yyy") of
+                                                                                                                true -> 250;
+                                                                                                                false -> case (Op =:= "vpmuludq-yyy") of
+                                                                                                                    true -> 251;
+                                                                                                                    false -> case (Op =:= "vpunpcklqdq-yyy") of
+                                                                                                                        true -> 252;
+                                                                                                                        false -> case (Op =:= "vpsrlq-yyi") of
+                                                                                                                            true -> 253;
+                                                                                                                            false -> case (Op =:= "vpsllq-yyi") of
+                                                                                                                                true -> 254;
+                                                                                                                                false -> case (Op =:= "vpshufd-yyi") of
+                                                                                                                                    true -> 255;
+                                                                                                                                    false -> case (Op =:= "vpbroadcastq-yx") of
+                                                                                                                                        true -> 256;
+                                                                                                                                        false -> case (Op =:= "vinserti128-yyxi") of
+                                                                                                                                            true -> 257;
+                                                                                                                                            false -> case (Op =:= "vextracti128-xyi") of
+                                                                                                                                                true -> 258;
+                                                                                                                                                false -> case (Op =:= "vmovq-xr") of
+                                                                                                                                                    true -> 259;
+                                                                                                                                                    false -> case (Op =:= "vmovq-rx") of
+                                                                                                                                                        true -> 260;
+                                                                                                                                                        false -> xa_op_id_bad(Op)
+                                                                                                                                                    end
+                                                                                                                                                end
+                                                                                                                                            end
+                                                                                                                                        end
+                                                                                                                                    end
+                                                                                                                                end
+                                                                                                                            end
+                                                                                                                        end
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end
                                                                                                     end
                                                                                                 end
                                                                                             end
@@ -2219,8 +2255,8 @@ xa_peep_o2_fold_lea(Prev, Ins, Op2, Acc, Rem) ->
 xa_peep_op_modifies_reg_p(Ins, Reg) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 17; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 248; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 144; AlCase_1 =:= 150; AlCase_1 =:= 79; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 97; AlCase_1 =:= 98; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 105; AlCase_1 =:= 106; AlCase_1 =:= 107; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 111; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 121; AlCase_1 =:= 122; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 128; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 134; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 171; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 178; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 194; AlCase_1 =:= 195; AlCase_1 =:= 196; AlCase_1 =:= 197; AlCase_1 =:= 198; AlCase_1 =:= 199; AlCase_1 =:= 200; AlCase_1 =:= 201; AlCase_1 =:= 202; AlCase_1 =:= 203; AlCase_1 =:= 204; AlCase_1 =:= 205; AlCase_1 =:= 206; AlCase_1 =:= 208; AlCase_1 =:= 209; AlCase_1 =:= 210; AlCase_1 =:= 211; AlCase_1 =:= 212; AlCase_1 =:= 213; AlCase_1 =:= 214; AlCase_1 =:= 215; AlCase_1 =:= 216; AlCase_1 =:= 217; AlCase_1 =:= 218; AlCase_1 =:= 219; AlCase_1 =:= 220; AlCase_1 =:= 221; AlCase_1 =:= 222; AlCase_1 =:= 223; AlCase_1 =:= 224; AlCase_1 =:= 225; AlCase_1 =:= 226 -> nil;
-        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 2; AlCase_2 =:= 4; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 14; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 37; AlCase_2 =:= 38; AlCase_2 =:= 40; AlCase_2 =:= 42; AlCase_2 =:= 44; AlCase_2 =:= 187; AlCase_2 =:= 245; AlCase_2 =:= 246; AlCase_2 =:= 247; AlCase_2 =:= 56; AlCase_2 =:= 57; AlCase_2 =:= 58; AlCase_2 =:= 61; AlCase_2 =:= 62; AlCase_2 =:= 67; AlCase_2 =:= 69; AlCase_2 =:= 70; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 189; AlCase_2 =:= 80; AlCase_2 =:= 84; AlCase_2 =:= 93; AlCase_2 =:= 120; AlCase_2 =:= 132; AlCase_2 =:= 135; AlCase_2 =:= 137; AlCase_2 =:= 183; AlCase_2 =:= 138; AlCase_2 =:= 207; AlCase_2 =:= 139; AlCase_2 =:= 141; AlCase_2 =:= 143; AlCase_2 =:= 148; AlCase_2 =:= 163; AlCase_2 =:= 177 -> (al_nth(1, Ins) =:= Reg);
+        AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 17; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 248; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 144; AlCase_1 =:= 150; AlCase_1 =:= 79; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 97; AlCase_1 =:= 98; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 105; AlCase_1 =:= 106; AlCase_1 =:= 107; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 111; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 121; AlCase_1 =:= 122; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 128; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 134; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 171; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 178; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 194; AlCase_1 =:= 195; AlCase_1 =:= 196; AlCase_1 =:= 197; AlCase_1 =:= 198; AlCase_1 =:= 199; AlCase_1 =:= 200; AlCase_1 =:= 201; AlCase_1 =:= 202; AlCase_1 =:= 203; AlCase_1 =:= 204; AlCase_1 =:= 205; AlCase_1 =:= 206; AlCase_1 =:= 208; AlCase_1 =:= 209; AlCase_1 =:= 210; AlCase_1 =:= 211; AlCase_1 =:= 212; AlCase_1 =:= 213; AlCase_1 =:= 214; AlCase_1 =:= 215; AlCase_1 =:= 216; AlCase_1 =:= 217; AlCase_1 =:= 218; AlCase_1 =:= 219; AlCase_1 =:= 220; AlCase_1 =:= 221; AlCase_1 =:= 222; AlCase_1 =:= 223; AlCase_1 =:= 224; AlCase_1 =:= 225; AlCase_1 =:= 226; AlCase_1 =:= 249; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 252; AlCase_1 =:= 253; AlCase_1 =:= 254; AlCase_1 =:= 255; AlCase_1 =:= 256; AlCase_1 =:= 257; AlCase_1 =:= 258; AlCase_1 =:= 259 -> nil;
+        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 2; AlCase_2 =:= 4; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 14; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 37; AlCase_2 =:= 38; AlCase_2 =:= 40; AlCase_2 =:= 42; AlCase_2 =:= 44; AlCase_2 =:= 187; AlCase_2 =:= 245; AlCase_2 =:= 246; AlCase_2 =:= 247; AlCase_2 =:= 56; AlCase_2 =:= 57; AlCase_2 =:= 58; AlCase_2 =:= 61; AlCase_2 =:= 62; AlCase_2 =:= 67; AlCase_2 =:= 69; AlCase_2 =:= 70; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 189; AlCase_2 =:= 80; AlCase_2 =:= 84; AlCase_2 =:= 93; AlCase_2 =:= 120; AlCase_2 =:= 132; AlCase_2 =:= 135; AlCase_2 =:= 137; AlCase_2 =:= 183; AlCase_2 =:= 138; AlCase_2 =:= 207; AlCase_2 =:= 139; AlCase_2 =:= 141; AlCase_2 =:= 143; AlCase_2 =:= 148; AlCase_2 =:= 163; AlCase_2 =:= 177; AlCase_2 =:= 260 -> (al_nth(1, Ins) =:= Reg);
         AlCase_3 when AlCase_3 =:= 76; AlCase_3 =:= 140; AlCase_3 =:= 145 -> (al_nth(2, Ins) =:= Reg);
         _ -> true
     end.
@@ -3045,16 +3081,16 @@ xa_gcd_regpos(Op) ->
     case Op of
         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105; AlCase_1 =:= 142; AlCase_1 =:= 150; AlCase_1 =:= 186; AlCase_1 =:= 227; AlCase_1 =:= 228; AlCase_1 =:= 229; AlCase_1 =:= 230; AlCase_1 =:= 231; AlCase_1 =:= 232; AlCase_1 =:= 233; AlCase_1 =:= 234; AlCase_1 =:= 237; AlCase_1 =:= 243; AlCase_1 =:= 244 -> nil;
         AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 189; AlCase_2 =:= 139; AlCase_2 =:= 163 -> [1, 2];
-        AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 238; AlCase_3 =:= 67; AlCase_3 =:= 70; AlCase_3 =:= 80; AlCase_3 =:= 84; AlCase_3 =:= 93; AlCase_3 =:= 132; AlCase_3 =:= 137; AlCase_3 =:= 183; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 141; AlCase_3 =:= 177; AlCase_3 =:= 178; AlCase_3 =:= 235; AlCase_3 =:= 236 -> [1];
+        AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 238; AlCase_3 =:= 67; AlCase_3 =:= 70; AlCase_3 =:= 80; AlCase_3 =:= 84; AlCase_3 =:= 93; AlCase_3 =:= 132; AlCase_3 =:= 137; AlCase_3 =:= 183; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 141; AlCase_3 =:= 177; AlCase_3 =:= 178; AlCase_3 =:= 235; AlCase_3 =:= 236; AlCase_3 =:= 260 -> [1];
         AlCase_4 when AlCase_4 =:= 2; AlCase_4 =:= 14; AlCase_4 =:= 38; AlCase_4 =:= 135; AlCase_4 =:= 143; AlCase_4 =:= 245 -> [1];
         AlCase_5 when AlCase_5 =:= 3; AlCase_5 =:= 39; AlCase_5 =:= 136; AlCase_5 =:= 144; AlCase_5 =:= 72; AlCase_5 =:= 73; AlCase_5 =:= 74 -> [3];
-        AlCase_6 when AlCase_6 =:= 17; AlCase_6 =:= 71; AlCase_6 =:= 79; AlCase_6 =:= 92; AlCase_6 =:= 140 -> [2];
+        AlCase_6 when AlCase_6 =:= 17; AlCase_6 =:= 71; AlCase_6 =:= 79; AlCase_6 =:= 92; AlCase_6 =:= 140; AlCase_6 =:= 259 -> [2];
         AlCase_7 when AlCase_7 =:= 40; AlCase_7 =:= 42; AlCase_7 =:= 44; AlCase_7 =:= 187; AlCase_7 =:= 120; AlCase_7 =:= 148; AlCase_7 =:= 246; AlCase_7 =:= 247 -> [1, 3];
         AlCase_8 when AlCase_8 =:= 196; AlCase_8 =:= 197; AlCase_8 =:= 210 -> [3];
         211 -> [2];
         AlCase_9 when AlCase_9 =:= 41; AlCase_9 =:= 43; AlCase_9 =:= 45; AlCase_9 =:= 188; AlCase_9 =:= 190; AlCase_9 =:= 248 -> [2, 3];
         AlCase_10 when AlCase_10 =:= 76; AlCase_10 =:= 145 -> [2, 3];
-        AlCase_11 when AlCase_11 =:= 81; AlCase_11 =:= 82; AlCase_11 =:= 83; AlCase_11 =:= 85; AlCase_11 =:= 86; AlCase_11 =:= 87; AlCase_11 =:= 88; AlCase_11 =:= 89; AlCase_11 =:= 90; AlCase_11 =:= 91; AlCase_11 =:= 94; AlCase_11 =:= 95; AlCase_11 =:= 96; AlCase_11 =:= 97; AlCase_11 =:= 98; AlCase_11 =:= 99; AlCase_11 =:= 100; AlCase_11 =:= 101; AlCase_11 =:= 102; AlCase_11 =:= 106; AlCase_11 =:= 107; AlCase_11 =:= 108; AlCase_11 =:= 109; AlCase_11 =:= 110; AlCase_11 =:= 111; AlCase_11 =:= 112; AlCase_11 =:= 113; AlCase_11 =:= 114; AlCase_11 =:= 115; AlCase_11 =:= 116; AlCase_11 =:= 117; AlCase_11 =:= 118; AlCase_11 =:= 119; AlCase_11 =:= 121; AlCase_11 =:= 122; AlCase_11 =:= 123; AlCase_11 =:= 124; AlCase_11 =:= 125; AlCase_11 =:= 126; AlCase_11 =:= 127; AlCase_11 =:= 128; AlCase_11 =:= 129; AlCase_11 =:= 130; AlCase_11 =:= 131; AlCase_11 =:= 133; AlCase_11 =:= 134; AlCase_11 =:= 151; AlCase_11 =:= 152; AlCase_11 =:= 153; AlCase_11 =:= 154; AlCase_11 =:= 155; AlCase_11 =:= 156; AlCase_11 =:= 157; AlCase_11 =:= 158; AlCase_11 =:= 159; AlCase_11 =:= 160; AlCase_11 =:= 161; AlCase_11 =:= 162; AlCase_11 =:= 164; AlCase_11 =:= 165; AlCase_11 =:= 166; AlCase_11 =:= 167; AlCase_11 =:= 168; AlCase_11 =:= 169; AlCase_11 =:= 170; AlCase_11 =:= 171; AlCase_11 =:= 172; AlCase_11 =:= 173; AlCase_11 =:= 174; AlCase_11 =:= 175; AlCase_11 =:= 176; AlCase_11 =:= 179; AlCase_11 =:= 180; AlCase_11 =:= 181; AlCase_11 =:= 184; AlCase_11 =:= 185; AlCase_11 =:= 192; AlCase_11 =:= 193; AlCase_11 =:= 194; AlCase_11 =:= 195; AlCase_11 =:= 198; AlCase_11 =:= 199; AlCase_11 =:= 200; AlCase_11 =:= 201; AlCase_11 =:= 202; AlCase_11 =:= 203; AlCase_11 =:= 204; AlCase_11 =:= 205; AlCase_11 =:= 206; AlCase_11 =:= 208; AlCase_11 =:= 209; AlCase_11 =:= 212; AlCase_11 =:= 213; AlCase_11 =:= 214; AlCase_11 =:= 215; AlCase_11 =:= 216; AlCase_11 =:= 217; AlCase_11 =:= 218; AlCase_11 =:= 219; AlCase_11 =:= 220; AlCase_11 =:= 221; AlCase_11 =:= 222; AlCase_11 =:= 223; AlCase_11 =:= 224; AlCase_11 =:= 225; AlCase_11 =:= 226; AlCase_11 =:= 239; AlCase_11 =:= 240; AlCase_11 =:= 241; AlCase_11 =:= 242 -> nil;
+        AlCase_11 when AlCase_11 =:= 81; AlCase_11 =:= 82; AlCase_11 =:= 83; AlCase_11 =:= 85; AlCase_11 =:= 86; AlCase_11 =:= 87; AlCase_11 =:= 88; AlCase_11 =:= 89; AlCase_11 =:= 90; AlCase_11 =:= 91; AlCase_11 =:= 94; AlCase_11 =:= 95; AlCase_11 =:= 96; AlCase_11 =:= 97; AlCase_11 =:= 98; AlCase_11 =:= 99; AlCase_11 =:= 100; AlCase_11 =:= 101; AlCase_11 =:= 102; AlCase_11 =:= 106; AlCase_11 =:= 107; AlCase_11 =:= 108; AlCase_11 =:= 109; AlCase_11 =:= 110; AlCase_11 =:= 111; AlCase_11 =:= 112; AlCase_11 =:= 113; AlCase_11 =:= 114; AlCase_11 =:= 115; AlCase_11 =:= 116; AlCase_11 =:= 117; AlCase_11 =:= 118; AlCase_11 =:= 119; AlCase_11 =:= 121; AlCase_11 =:= 122; AlCase_11 =:= 123; AlCase_11 =:= 124; AlCase_11 =:= 125; AlCase_11 =:= 126; AlCase_11 =:= 127; AlCase_11 =:= 128; AlCase_11 =:= 129; AlCase_11 =:= 130; AlCase_11 =:= 131; AlCase_11 =:= 133; AlCase_11 =:= 134; AlCase_11 =:= 151; AlCase_11 =:= 152; AlCase_11 =:= 153; AlCase_11 =:= 154; AlCase_11 =:= 155; AlCase_11 =:= 156; AlCase_11 =:= 157; AlCase_11 =:= 158; AlCase_11 =:= 159; AlCase_11 =:= 160; AlCase_11 =:= 161; AlCase_11 =:= 162; AlCase_11 =:= 164; AlCase_11 =:= 165; AlCase_11 =:= 166; AlCase_11 =:= 167; AlCase_11 =:= 168; AlCase_11 =:= 169; AlCase_11 =:= 170; AlCase_11 =:= 171; AlCase_11 =:= 172; AlCase_11 =:= 173; AlCase_11 =:= 174; AlCase_11 =:= 175; AlCase_11 =:= 176; AlCase_11 =:= 179; AlCase_11 =:= 180; AlCase_11 =:= 181; AlCase_11 =:= 184; AlCase_11 =:= 185; AlCase_11 =:= 192; AlCase_11 =:= 193; AlCase_11 =:= 194; AlCase_11 =:= 195; AlCase_11 =:= 198; AlCase_11 =:= 199; AlCase_11 =:= 200; AlCase_11 =:= 201; AlCase_11 =:= 202; AlCase_11 =:= 203; AlCase_11 =:= 204; AlCase_11 =:= 205; AlCase_11 =:= 206; AlCase_11 =:= 208; AlCase_11 =:= 209; AlCase_11 =:= 212; AlCase_11 =:= 213; AlCase_11 =:= 214; AlCase_11 =:= 215; AlCase_11 =:= 216; AlCase_11 =:= 217; AlCase_11 =:= 218; AlCase_11 =:= 219; AlCase_11 =:= 220; AlCase_11 =:= 221; AlCase_11 =:= 222; AlCase_11 =:= 223; AlCase_11 =:= 224; AlCase_11 =:= 225; AlCase_11 =:= 226; AlCase_11 =:= 239; AlCase_11 =:= 240; AlCase_11 =:= 241; AlCase_11 =:= 242; AlCase_11 =:= 249; AlCase_11 =:= 250; AlCase_11 =:= 251; AlCase_11 =:= 252; AlCase_11 =:= 253; AlCase_11 =:= 254; AlCase_11 =:= 255; AlCase_11 =:= 256; AlCase_11 =:= 257; AlCase_11 =:= 258 -> nil;
         _ -> unk
     end.
 
@@ -4449,10 +4485,43 @@ xa_gas_inst_high(Op, Ins) ->
         );
         150 -> xa_cat5("  mov qword ptr gs:[", al_str(al_nth(1, Ins)), "], ", al_str(al_nth(2, Ins)), "\n");
         151 -> xa_gas_mr("  movdqu xmmword ptr ", al_nth(1, Ins), al_nth(2, Ins), xa_xmm_name(al_nth(3, Ins)));
-        152 -> xa_gas_xx("  movdqa ", al_nth(1, Ins), al_nth(2, Ins));
-        153 -> xa_gas_xx("  punpckhqdq ", al_nth(1, Ins), al_nth(2, Ins));
-        154 -> xa_gas_xx("  paddd ", al_nth(1, Ins), al_nth(2, Ins));
-        179 -> xa_gas_xx("  paddb ", al_nth(1, Ins), al_nth(2, Ins));
+        AlCase_3 when AlCase_3 =:= 152; AlCase_3 =:= 153; AlCase_3 =:= 154; AlCase_3 =:= 156; AlCase_3 =:= 159; AlCase_3 =:= 160; AlCase_3 =:= 168; AlCase_3 =:= 169; AlCase_3 =:= 170; AlCase_3 =:= 179; AlCase_3 =:= 181; AlCase_3 =:= 184; AlCase_3 =:= 185; AlCase_3 =:= 192; AlCase_3 =:= 193; AlCase_3 =:= 194; AlCase_3 =:= 195; AlCase_3 =:= 198; AlCase_3 =:= 199; AlCase_3 =:= 200; AlCase_3 =:= 201; AlCase_3 =:= 202; AlCase_3 =:= 203; AlCase_3 =:= 204; AlCase_3 =:= 205; AlCase_3 =:= 206; AlCase_3 =:= 208; AlCase_3 =:= 209; AlCase_3 =:= 240; AlCase_3 =:= 241; AlCase_3 =:= 242 -> xa_gas_xx(
+            case Op of
+                152 -> "  movdqa ";
+                153 -> "  punpckhqdq ";
+                154 -> "  paddd ";
+                156 -> "  pshufb ";
+                159 -> "  sha256msg1 ";
+                160 -> "  sha256msg2 ";
+                168 -> "  pxor ";
+                169 -> "  addps ";
+                170 -> "  mulps ";
+                179 -> "  paddb ";
+                181 -> "  pcmpgtb ";
+                184 -> "  minsd ";
+                185 -> "  maxsd ";
+                192 -> "  paddq ";
+                193 -> "  psubq ";
+                194 -> "  subpd ";
+                195 -> "  pand ";
+                198 -> "  subps ";
+                199 -> "  psubd ";
+                200 -> "  minps ";
+                201 -> "  minpd ";
+                202 -> "  maxps ";
+                203 -> "  maxpd ";
+                204 -> "  pcmpgtd ";
+                205 -> "  pmuludq ";
+                206 -> "  punpckldq ";
+                208 -> "  divpd ";
+                209 -> "  sqrtpd ";
+                240 -> "  sha1nexte ";
+                241 -> "  sha1msg1 ";
+                _ -> "  sha1msg2 "
+            end,
+            al_nth(1, Ins),
+            al_nth(2, Ins)
+        );
         155 -> xa_cat5(
             "  pshufd ",
             xa_xmm_name(al_nth(1, Ins)),
@@ -4460,7 +4529,6 @@ xa_gas_inst_high(Op, Ins) ->
             xa_xmm_name(al_nth(2, Ins)),
             xa_cat3(", ", al_str(al_nth(3, Ins)), "\n")
         );
-        156 -> xa_gas_xx("  pshufb ", al_nth(1, Ins), al_nth(2, Ins));
         157 -> xa_cat5(
             "  palignr ",
             xa_xmm_name(al_nth(1, Ins)),
@@ -4475,8 +4543,6 @@ xa_gas_inst_high(Op, Ins) ->
             xa_xmm_name(al_nth(2, Ins)),
             ", xmm0\n"
         );
-        159 -> xa_gas_xx("  sha256msg1 ", al_nth(1, Ins), al_nth(2, Ins));
-        160 -> xa_gas_xx("  sha256msg2 ", al_nth(1, Ins), al_nth(2, Ins));
         239 -> xa_cat5(
             "  sha1rnds4 ",
             xa_xmm_name(al_nth(1, Ins)),
@@ -4484,9 +4550,6 @@ xa_gas_inst_high(Op, Ins) ->
             xa_xmm_name(al_nth(2, Ins)),
             xa_cat3(", ", al_str(al_nth(3, Ins)), "\n")
         );
-        240 -> xa_gas_xx("  sha1nexte ", al_nth(1, Ins), al_nth(2, Ins));
-        241 -> xa_gas_xx("  sha1msg1 ", al_nth(1, Ins), al_nth(2, Ins));
-        242 -> xa_gas_xx("  sha1msg2 ", al_nth(1, Ins), al_nth(2, Ins));
         243 -> "  rep stosb\n";
         244 -> "  rep stosq\n";
         245 -> xa_cat5(
@@ -4529,15 +4592,21 @@ xa_gas_inst_high(Op, Ins) ->
         165 -> xa_cat5("  vbroadcastsd ", xa_ymm_name(al_nth(1, Ins)), ", ", xa_xmm_name(al_nth(2, Ins)), "\n");
         166 -> xa_cat5("  vbroadcastss ", xa_ymm_name(al_nth(1, Ins)), ", ", xa_xmm_name(al_nth(2, Ins)), "\n");
         167 -> xa_cat5("  vcvtps2pd ", xa_ymm_name(al_nth(1, Ins)), ", ", xa_xmm_name(al_nth(2, Ins)), "\n");
-        168 -> xa_gas_xx("  pxor ", al_nth(1, Ins), al_nth(2, Ins));
-        169 -> xa_gas_xx("  addps ", al_nth(1, Ins), al_nth(2, Ins));
-        170 -> xa_gas_xx("  mulps ", al_nth(1, Ins), al_nth(2, Ins));
         171 -> xa_gas_ym("  vpmovsxdq ", "xmmword ptr ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
-        172 -> xa_gas_yyy("  vpaddq ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         173 -> xa_cat5("  vpmovsxdq ", xa_ymm_name(al_nth(1, Ins)), ", ", xa_xmm_name(al_nth(2, Ins)), "\n");
-        174 -> xa_gas_yyy("  vpor ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
-        175 -> xa_gas_yyy("  vfmadd213pd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
-        176 -> xa_gas_yyy("  vfmadd213ps ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
+        AlCase_4 when AlCase_4 =:= 172; AlCase_4 =:= 174; AlCase_4 =:= 175; AlCase_4 =:= 176; AlCase_4 =:= 212; AlCase_4 =:= 213 -> xa_gas_yyy(
+            case Op of
+                172 -> "  vpaddq ";
+                174 -> "  vpor ";
+                175 -> "  vfmadd213pd ";
+                176 -> "  vfmadd213ps ";
+                212 -> "  vsubpd ";
+                _ -> "  vdivpd "
+            end,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins)
+        );
         177 -> xa_cat3("  rdgsbase ", xa_reg_name(al_nth(1, Ins)), "\n");
         178 -> xa_cat3("  wrgsbase ", xa_reg_name(al_nth(1, Ins)), "\n");
         180 -> xa_cat5(
@@ -4547,26 +4616,6 @@ xa_gas_inst_high(Op, Ins) ->
             xa_gas_lbl(al_nth(2, Ins)),
             "]\n"
         );
-        181 -> xa_gas_xx("  pcmpgtb ", al_nth(1, Ins), al_nth(2, Ins));
-        184 -> xa_gas_xx("  minsd ", al_nth(1, Ins), al_nth(2, Ins));
-        185 -> xa_gas_xx("  maxsd ", al_nth(1, Ins), al_nth(2, Ins));
-        192 -> xa_gas_xx("  paddq ", al_nth(1, Ins), al_nth(2, Ins));
-        193 -> xa_gas_xx("  psubq ", al_nth(1, Ins), al_nth(2, Ins));
-        194 -> xa_gas_xx("  subpd ", al_nth(1, Ins), al_nth(2, Ins));
-        195 -> xa_gas_xx("  pand ", al_nth(1, Ins), al_nth(2, Ins));
-        198 -> xa_gas_xx("  subps ", al_nth(1, Ins), al_nth(2, Ins));
-        199 -> xa_gas_xx("  psubd ", al_nth(1, Ins), al_nth(2, Ins));
-        200 -> xa_gas_xx("  minps ", al_nth(1, Ins), al_nth(2, Ins));
-        201 -> xa_gas_xx("  minpd ", al_nth(1, Ins), al_nth(2, Ins));
-        202 -> xa_gas_xx("  maxps ", al_nth(1, Ins), al_nth(2, Ins));
-        203 -> xa_gas_xx("  maxpd ", al_nth(1, Ins), al_nth(2, Ins));
-        204 -> xa_gas_xx("  pcmpgtd ", al_nth(1, Ins), al_nth(2, Ins));
-        205 -> xa_gas_xx("  pmuludq ", al_nth(1, Ins), al_nth(2, Ins));
-        206 -> xa_gas_xx("  punpckldq ", al_nth(1, Ins), al_nth(2, Ins));
-        208 -> xa_gas_xx("  divpd ", al_nth(1, Ins), al_nth(2, Ins));
-        209 -> xa_gas_xx("  sqrtpd ", al_nth(1, Ins), al_nth(2, Ins));
-        212 -> xa_gas_yyy("  vsubpd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
-        213 -> xa_gas_yyy("  vdivpd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         214 -> xa_cat5("  vsqrtpd ", xa_ymm_name(al_nth(1, Ins)), ", ", xa_ymm_name(al_nth(2, Ins)), "\n");
         238 -> xa_cat3("  div ", xa_reg32_name(al_nth(1, Ins)), "\n");
         186 -> case al_nth(1, Ins) of
@@ -4586,7 +4635,10 @@ xa_gas_inst(Ins) ->
         true -> xa_gas_inst_low(Op, Ins);
         false -> case (Op < 120) of
             true -> xa_gas_inst_mid(Op, Ins);
-            false -> xa_gas_inst_high(Op, Ins)
+            false -> case (Op >= 249) of
+                true -> xa_gas_avx2_int(Op, Ins);
+                false -> xa_gas_inst_high(Op, Ins)
+            end
         end
     end.
 

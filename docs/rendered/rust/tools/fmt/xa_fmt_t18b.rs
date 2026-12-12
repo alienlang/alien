@@ -151,7 +151,7 @@ fn xaf_t18b_header_list(src: String, items: Vec<Vec<Val>>, col: i64, acc: Vec<St
 // local
 fn xaf_t18b_header_node(src: String, nd: Vec<Val>, col: i64) -> Val {
     if al_eq(al_at(nd, 0), sym("list")) {
-        if (!(al_at(nd, 2)).is_none()) {
+        if (!((al_at(nd, 2)).is_none())) {
             None
         } else {
             let inside = xaf_t18b_header_list(src, al_at(nd, 1), al_wrap((col + 1)), None);

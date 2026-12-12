@@ -1534,7 +1534,7 @@ pub fn xan_t9c_parse_pimpl(f: Val, traits: Val) -> Val {
             {
                 let tvs = al_at(hv, 0);
                 let tmpl = nth(1, hdr);
-                if (!(al_at(hv, 2)).is_none()) {
+                if (!((al_at(hv, 2)).is_none())) {
                     cons(None, "A parameterized impl may not bind an effect parameter")
                 } else if tvs.is_none() {
                     cons(None, "A parameterized impl must bind at least one constrained type parameter")
@@ -3295,7 +3295,7 @@ pub fn xan_t9c_check_gen_args(ps: Val, args: Val, g: Val, tvenv: Val, cmap: Val,
             let epty = xat9_expand_ann(pty, al_at(gt, 11), HashMap::new());
             if ((!pty.is_none()) &&
                 (!al_truthy(&(xan_t9c_dynamic_ann_p(epty)))) &&
-                (!(xan_t9c_tvs_of(head(args), tvenv, gt)).is_none()) &&
+                (!((xan_t9c_tvs_of(head(args), tvenv, gt)).is_none())) &&
                 (!(al_truthy(&(xan_t9c_arg_mixed_ok_p(epty, head(args), tvenv, gt)))))) {
                 xan_err_cat(
                     "Unconstrained call to constrained generic ",
@@ -3511,7 +3511,7 @@ pub fn xan_t9c_check_recv_args(ps: Val, args: Val, tvlc: Val, rty: Val, trlc: Va
     } else if (!(symbolp(xan_t9c_param_type(head(ps))) && (xan_t9c_lc(xan_t9c_param_type(head(ps))) == tvlc))) {
         let pty = xan_t9c_param_type(head(ps));
         let arg_tvs = xan_t9c_tvs_of(head(args), tvenv, gt);
-        if ((!pty.is_none()) && (!(xan_t9c_ty_tvs(pty, vec![string_to_symbol(tvlc)], None)).is_none())) {
+        if ((!pty.is_none()) && (!((xan_t9c_ty_tvs(pty, vec![string_to_symbol(tvlc)], None)).is_none()))) {
             if (!(al_truthy(&(xan_t9c_tvs_have_trait_p(arg_tvs, trlc, cmap))))) {
                 xan_err_cat("Unconstrained trait method call: ", what)
             } else {

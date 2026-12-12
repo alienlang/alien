@@ -21,7 +21,7 @@ fun xaBeWasmShadowHi(mc: Any?): Any? {
         numberp(sk) -> {
             return xaBeWasmShadowLo() + (sk * 1024L)
         }
-        xaBeWasmO(mc, "compact") != null -> {
+        (xaBeWasmO(mc, "compact")) != null -> {
             return 331776L
         }
         else -> {
@@ -37,7 +37,7 @@ fun xaBeWasmOutbuf(mc: Any?): Any? {
 
 // Output capture buffer capacity in bytes (1 MiB, 4 KiB under --wasm-compact).
 fun xaBeWasmOutbufCap(mc: Any?): Any? {
-    if (xaBeWasmO(mc, "compact") != null) {
+    if ((xaBeWasmO(mc, "compact")) != null) {
         return 4096L
     } else {
         return 1048576L
@@ -65,7 +65,7 @@ fun xaBeWasmFfiSize(mc: Any?): Any? {
         mc["mcu-nogc"] != null -> {
             return 0L
         }
-        xaBeWasmO(mc, "compact") != null -> {
+        (xaBeWasmO(mc, "compact")) != null -> {
             return 65536L
         }
         else -> {
@@ -1161,7 +1161,8 @@ fun xaBeWasmValP(name: Any?, valtbl: Any?): Any? {
     val e = if (valtbl == null) null else valtbl[name]
     return ((if (e == null) "val" else xaBeWasmTyname(nth(1L, e))) == "val" &&
         !(pairp(e) &&
-            (xaAirVHasFactP(nth(2L, e), "fix") != null || xaAirVHasFactP(nth(2L, e), "nogc-imm") != null)))
+            ((xaAirVHasFactP(nth(2L, e), "fix")) != null ||
+                (xaAirVHasFactP(nth(2L, e), "nogc-imm")) != null)))
 }
 
 // Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
@@ -1257,7 +1258,7 @@ fun xaBeWasmGcScanInsts(insts: Any?, i: Any?, n: Any?, known: Any?, gc: Any?, cs
                 (op == "call" || op == "call.u" || op == "call.rt") -> {
                     xaBeWasmGcCall(xaAirVCalleeName(xaAirInstArgs(ins)), op == "call.rt", known, gc, cs)
                 }
-                xaBeWasmSafepointP(ins, emptyMap()) != null -> {
+                (xaBeWasmSafepointP(ins, emptyMap())) != null -> {
                     Pair(true, cs)
                 }
                 else -> {
@@ -1409,7 +1410,7 @@ fun xaBeWasmFilterVals(names: Any?, valtbl: Any?, acc: Any?): Any? {
         names == null -> {
             return acc
         }
-        xaBeWasmValP(names.first, valtbl) != null -> {
+        (xaBeWasmValP(names.first, valtbl)) != null -> {
             return xaBeWasmFilterVals(names.second, valtbl, Pair(names.first, acc))
         }
         else -> {
@@ -1603,7 +1604,7 @@ fun xaBeWasmAcrossBlk(insts: Any?, i: Any?, live: Any?, valtbl: Any?, bi: Any?, 
         val dn = xaBeWasmDstNames(xaAirInstDsts(ins), null)
         val after = xaBeWasmSetDelList(dn, live)
         val acc1 = run {
-            if (xaBeWasmSafepointP(ins, ng) != null) {
+            if ((xaBeWasmSafepointP(ins, ng)) != null) {
                 val xs = xaBeWasmSetAddList(xaBeWasmPostUses(ins, valtbl), after)
                 (acc + ((bi * 100000L) + i to mapKeys(xs)))
             } else {
@@ -1651,7 +1652,7 @@ fun xaBeWasmAcrossCounts(keys: Any?, across: Any?, blks: Any?, m: Any?): Any? {
             keys.second,
             across,
             blks,
-            if (b != null && xaAirVHasAttrP(xaAirBlkAttrs(b), "cold") != null) m else xaBeWasmKconstCount(across[keys.first], m)
+            if (b != null && (xaAirVHasAttrP(xaAirBlkAttrs(b), "cold")) != null) m else xaBeWasmKconstCount(across[keys.first], m)
         )
     }
 }
@@ -1887,7 +1888,7 @@ fun xaBeWasmKconstInsts(insts: Any?, i: Any?, n: Any?, lvt: Any?, dm: Any?, uses
             }
         }
         val rm = if (w != null && lvt[nm] == 126L && (k <= 1L || (w >= -64L && w < 64L))) (m.first + (nm to w)) else m.first
-        val np = if (fw != null || (hc != null && (w != null || xaBeWasmStaticConstP(op, dm) != null))) (m.second + (nm to true)) else m.second
+        val np = if (fw != null || (hc != null && (w != null || (xaBeWasmStaticConstP(op, dm)) != null))) (m.second + (nm to true)) else m.second
         return xaBeWasmKconstInsts(insts, i + 1L, n, lvt, dm, uses, Pair(rm, np))
     }
 }
@@ -2569,17 +2570,27 @@ fun xaBeWasmBufAppend(buf: Any?, cap: Any?, lenAddr: Any?, lsrc: Any?, ln: Any?,
     }
 }
 
-// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
+// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated)
+// and mark `g_inited = 3` when initialized so pure-leaf fast paths detect dirty `lasterr` without a linear-memory load.
 fun xaBeWasmLasterrAppend(lsrc: Any?, ln: Any?, lt: Any?, mc: Any?, acc: Any?): Any? {
-    return xaBeWasmBufAppend(
-        xaBeWasmLasterr(mc),
-        4095L,
-        xaBeWasmScratch(mc) + 24L,
-        lsrc,
-        ln,
-        lt,
-        true,
-        acc
+    return xaBeWasmAsm(
+        xaBeWasmBufAppend(
+            xaBeWasmLasterr(mc),
+            4095L,
+            xaBeWasmScratch(mc) + 24L,
+            lsrc,
+            ln,
+            lt,
+            true,
+            acc
+        ),
+        gget(xaBeWasmGInited()),
+        i32(2L),
+        op(70L),
+        `if`(64L),
+        i32(3L),
+        gset(xaBeWasmGInited()),
+        end()
     )
 }
 
@@ -3494,7 +3505,7 @@ fun xaBeWasmThunkBody(nm: Any?, mc: Any?): Any? {
     val ptys = nth(1L, info)
     val n = xaListLen(ptys)
     val rvt = xaBeWasmInfoRvt(info)
-    if (xaBeWasmVariadicP(nm, mc) != null) {
+    if ((xaBeWasmVariadicP(nm, mc)) != null) {
         val a = xaBeWasmAsm(null, lget(0L), gset(xaBeWasmGClo()), xaBeWasmThunkVar(info, rvt, mc))
         return xaBeWasmThunkRet(rvt, a)
     } else {
@@ -3514,7 +3525,7 @@ fun xaBeWasmThunkBody(nm: Any?, mc: Any?): Any? {
             gset(xaBeWasmGClo())
         )
         val a1 = xaBeWasmThunkArgs(ptys, 0L, a0)
-        if (!(nth(4L, info) != null) && rvt != null && rvt == 126L) {
+        if (!((nth(4L, info)) != null) && rvt != null && rvt == 126L) {
             return xaBeWasmRcall(nth(0L, info), mc, a1)
         } else {
             return xaBeWasmThunkRet(rvt, xaBeWasmCallLegacy(info, xaObjWasmCall(nth(0L, info), a1)))
@@ -4041,7 +4052,7 @@ fun xaBeWasmGenRtInit(mc: Any?): Any? {
         null,
         gget(xaBeWasmGInited()),
         i32(2L),
-        op(70L),
+        op(78L),
         `if`(64L),
         ret(),
         end(),
@@ -4100,7 +4111,7 @@ fun xaBeWasmInitCallProg(mc: Any?, acc: Any?): Any? {
 
 // Open the try of the runtime initializer (nothing under --wasm-no-eh, where a failed init traps with $inited at 1).
 fun xaBeWasmInitTry(mc: Any?, acc: Any?): Any? {
-    if (xaBeWasmO(mc, "no-eh") != null) {
+    if ((xaBeWasmO(mc, "no-eh")) != null) {
         return acc
     } else {
         return xaObjWasmTry(64L, acc)
@@ -4109,7 +4120,7 @@ fun xaBeWasmInitTry(mc: Any?, acc: Any?): Any? {
 
 // Close the initializer try: a host exception marks initialization failed (-1) and propagates.
 fun xaBeWasmInitCatch(mc: Any?, acc: Any?): Any? {
-    if (xaBeWasmO(mc, "no-eh") != null) {
+    if ((xaBeWasmO(mc, "no-eh")) != null) {
         return acc
     } else {
         return xaBeWasmAsm(acc, catchAll(), i32(-1L), gset(xaBeWasmGInited()), rethrow(0L), end())
@@ -4302,8 +4313,8 @@ fun xaBeWasmGenExport(d: Any?, mc: Any?): Any? {
     val rvt = if (ret.toString() == "void") null else xaBeWasmFfiVt(ret)
     val info = xaBeWasmFnInfo(afn, mc)
     if (info == null) error("xa-be-wasm: export-c target not found: " + afn.toString()) else true
-    if (xaBeWasmO(mc, "no-eh") != null &&
-        run {
+    if ((xaBeWasmO(mc, "no-eh")) != null &&
+        (run {
             val imps = mc["imports"]
             val caps = mc["caps"]
             val nogc = mc["nogc"]
@@ -4312,8 +4323,8 @@ fun xaBeWasmGenExport(d: Any?, mc: Any?): Any? {
                 caps["uses-arena"] == null &&
                 caps["uses-ffi-cleanup"] == null &&
                 nogc[afn.toString()] != null &&
-                xaBeWasmMcuMarshalsNogcP(nogc, mc) != null)
-        } != null &&
+                (xaBeWasmMcuMarshalsNogcP(nogc, mc)) != null)
+        }) != null &&
         xaBeWasmExpNogcIntP(d) != null) {
         return xaBeWasmGenExportMcu(csym, pvts, rvt, ps, info, ret, mc)
     } else {
@@ -4337,6 +4348,8 @@ fun xaBeWasmGenExport(d: Any?, mc: Any?): Any? {
             i32(xaBeWasmLasterr(mc)),
             i32(0L),
             mem(58L, 0L, 0L),
+            i32(2L),
+            gset(xaBeWasmGInited()),
             xaBeWasmPro(fx_2, mc),
             xaBeWasmExpParams(ps, 0L, fx_2, mc),
             xaBeWasmAccAppend(call),
@@ -4371,7 +4384,7 @@ fun xaBeWasmO(mc: Any?, k: Any?): Any? {
 // exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
 // top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 fun xaBeWasmHelperGuard(sv: Any?, bt: Any?, body: Any?, dflt: Any?, mc: Any?): Any? {
-    if (xaBeWasmO(mc, "no-eh") != null) {
+    if ((xaBeWasmO(mc, "no-eh")) != null) {
         return xaBeWasmAsm(
             null,
             xaBeWasmEnter(mc),
@@ -4404,7 +4417,7 @@ fun xaBeWasmHelperGuard(sv: Any?, bt: Any?, body: Any?, dflt: Any?, mc: Any?): A
 
 // Leave through the exit tag, or trap with `unreachable` under --wasm-no-eh (which emits no exception handling).
 fun xaBeWasmExitThrow(mc: Any?, acc: Any?): Any? {
-    if (xaBeWasmO(mc, "no-eh") != null) {
+    if ((xaBeWasmO(mc, "no-eh")) != null) {
         return xaObjWasmUnreachable(acc)
     } else {
         return xaObjWasmThrow(xaBeWasmExitTag(), acc)
@@ -4526,7 +4539,7 @@ fun xaBeWasmGenHelpers(mc: Any?, libPfx: Any?): Any? {
             xaObjWasmMem(40L, 2L, 0L, xaObjWasmI32Const(scr + 8L, null))
         ),
         run {
-            if (mcu != null && xaBeWasmO(mc, "no-eh") != null) {
+            if (mcu != null && (xaBeWasmO(mc, "no-eh")) != null) {
                 listOf(
                     pfx + "alien_lib_init",
                     null,
@@ -4773,7 +4786,7 @@ fun xaBeWasmRegAir(fns: Any?, idx: Any?, mc: Any?, userP: Any?): Any? {
                 !(varP != null) &&
                 pairp(rets.second) &&
                 xaListLen(rets) <= 8L &&
-                xaBeWasmNativeRetsP(xaAirFnBlocks(f), 0L, xaListLen(rets)) != null)
+                (xaBeWasmNativeRetsP(xaAirFnBlocks(f), 0L, xaListLen(rets))) != null)
         )
         return xaBeWasmRegAir(
             fns.second,
@@ -4962,7 +4975,7 @@ fun xaBeWasmThunkRecs(ord: Any?, mc: Any?, acc: Any?): Any? {
         return acc
     } else {
         val nm = ord.first
-        val locals = if (xaBeWasmVariadicP(nm, mc) != null) xaBeWasmGenLocals() else null
+        val locals = if ((xaBeWasmVariadicP(nm, mc)) != null) xaBeWasmGenLocals() else null
         return xaBeWasmThunkRecs(
             ord.second,
             mc,
@@ -5189,18 +5202,19 @@ fun xaBeWasmWasiImports(wasi: Any?): Any? {
 // Lowering marks modules with validated extern-c imports privileged for FFI.
 // !caps: (!fs-ro !exec !try)
 fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap: Any?, libP: Any?, libPfx: Any?, exps: Any?, exts: Any?, tgtDesc: Any?, nurseryBytes: Any?, shakeP: Any?, checkP: Any?): Any? {
-    val ffiPrivP = (pairp(exts) && xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") != null)
+    val ffiPrivP = (pairp(exts) && (xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")) != null)
     val check = xaAirVerifyModOpts(lmod, ffiPrivP)
     if (check.first != null) true else error(xaAirDrvJoinErrs(nth(1L, check), ""))
     val td = tgtDesc
     val wasi = xaTgtWasiP(td)
     val hasFfi = (exps != null || exts != null)
     val lmod1 = if (shakeP != null) xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) else lmod
-    val lmod2 = xaBeWasmSpecF64Mod(xaBeWasmSpecPrintMod(lmod1, dataMap), cmod, td)
+    val wlPr = xaBeWasmPrepLeafMod(lmod1, exps, td)
+    val lmod2 = xaBeWasmSpecF64Mod(xaBeWasmSpecPrintMod(wlPr.first, dataMap), cmod, td)
     val bcloTbl = xaAirRtBcloTable()
     val bcloRefs0 = xaAirRtCollectBcloRefs(lmod2, cmod)
     val bcloFlbls0 = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null)
-    val bcloFlbls = if (xaBeWasmExpsHasTyP(exps, "c-bytes") != null) Pair("rt_ffi_cbytes_to_val", bcloFlbls0) else bcloFlbls0
+    val bcloFlbls = if ((xaBeWasmExpsHasTyP(exps, "c-bytes")) != null) Pair("rt_ffi_cbytes_to_val", bcloFlbls0) else bcloFlbls0
     val caps0 = xaBeWasmAnalyzeCaps(lmod2, dataMap, exps, exts, bcloFlbls)
     val rtChk = xaBeWasmBuildRtChecked(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0, libP)
     val rtBuilt = rtChk.first
@@ -5246,8 +5260,9 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
         val __th_16 = xaBeWasmMput("flm-any", fnLblMap, __th_15)
         val __th_17 = xaBeWasmMput("wo", nth(8L, td), __th_16)
         val __th_18 = xaBeWasmMput("mcu-nogc", mcuOk, __th_17)
-        val __th_19 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_18)
-        xaBeWasmMput("nursery", if (numberp(nurseryBytes)) nurseryBytes else 4194304L, __th_19)
+        val __th_19 = xaBeWasmMput("wleaf-map", wlPr.second, __th_18)
+        val __th_20 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_19)
+        xaBeWasmMput("nursery", if (numberp(nurseryBytes)) nurseryBytes else 4194304L, __th_20)
     }
     val mc0b = run {
         if (wasi != null) {
@@ -5313,7 +5328,11 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
     val gi = xaBeWasmGenInitProgramDiet(topFn, xaAppendFast(cu.first, xaAppendFast(cr.first, co.first)), mc2)
     val mc3 = gi.second
     val rti = xaBeWasmGenRtInit(mc3)
-    val expRecs = xaBeWasmGenExports(exps, mc3, null)
+    val expRecs = xaBeWasmGenExports(
+        exps,
+        xaBeWasmMput("wleaf-recs", xaBeWasmIndexWleafRecs(cu.first, emptyMap()), mc3),
+        null
+    )
     val gens = if (libP != null) expRecs else Pair(xaBeWasmGenMain(xaBeWasmEntryName(mc3), mc3), expRecs)
     val helpers = xaBeWasmGenHelpers(mc3, libPfx)
     val _hn = if (xaListLen(helpers) == helpersN) true else error("xa-be-wasm: " + xaListLen(helpers).toString() + " host helper exports, but helpers-n reserves " + helpersN.toString())
@@ -5361,13 +5380,13 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
     val allNms = xaAppendFast(xaBeWasmImportNames(imports, null), nth(2L, fin))
     val shk = run {
         when {
-            (dbg != null && xaBeWasmO(mc6, "compact") != null) -> {
+            (dbg != null && (xaBeWasmO(mc6, "compact")) != null) -> {
                 xaBeWasmShakeCompactDbg(nth(0L, fin), nimp, shkRoots, allNms)
             }
             dbg != null -> {
                 xaObjWasmPpShakeDbg(nth(0L, fin), nimp, shkRoots)
             }
-            xaBeWasmO(mc6, "compact") != null -> {
+            (xaBeWasmO(mc6, "compact")) != null -> {
                 xaBeWasmShakeCompact(nth(0L, fin), nimp, shkRoots, allNms)
             }
             else -> {
@@ -5388,13 +5407,13 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
         Pair("table", listOf(nthunk + 1L, nthunk + 1L)),
         Pair("memory", if (impMem != null) null else listOf(initPages, maxPages)),
         Pair("mem-import", if (impMem != null) listOf("env", "memory", initPages, maxPages) else null),
-        Pair("tags", if (xaBeWasmO(mc6, "no-eh") != null) null else listOf(xaBeWasmVoidType(), xaBeWasmVoidType())),
+        Pair("tags", if ((xaBeWasmO(mc6, "no-eh")) != null) null else listOf(xaBeWasmVoidType(), xaBeWasmVoidType())),
         Pair("globals", xaBeWasmGlobals((initPages * 65536L) - 4096L, ffiBase, ffiLimit, mc6)),
         Pair("exports", exports),
         Pair("start", null),
         Pair("elems", if (nthunk == 0L) null else listOf(listOf(1L, xaBeWasmRemapIdxs(tslots, remap, null)))),
         Pair("datas", segs),
-        Pair("names", if (xaBeWasmO(mc6, "strip") != null) null else xaBeWasmKeepNames(allNms, 0L, remap, null)),
+        Pair("names", if ((xaBeWasmO(mc6, "strip")) != null) null else xaBeWasmKeepNames(allNms, 0L, remap, null)),
         Pair("customs", xaObjWasmDwarfCustoms(
             nth(2L, types),
             allNms,

@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -3180,12 +3181,27 @@ func xaBeWasmF64x2MatchDist(blks any, bi any, le any, ivSym any, bm any, fx_2 an
 					(!(alTruthy(alGet(fx_2, "framed")))),
 					func() any {
 						return alAnd(
-							alEqual(alGet(fx_2, "res"), []any{126}),
+							(!(alTruthy(alGet(fx_2, "cold-wrap")))),
 							func() any {
 								return alAnd(
-									(xaAirVOpArg2(nth(1, xaAirTermArgs(t1))) == nil),
+									(!(alTruthy(alGet(fx_2, "has-hnd")))),
 									func() any {
-										return xaBeWasmF64x2RetIvBlkP(blks, 0, alGet(fx_2, "nb"), hitNm, ivNm)
+										return alAnd(
+											(alOr(alGet(fx_2, "nat"), func() any { return 0 }) == 0),
+											func() any {
+												return alAnd(
+													alEqual(alGet(fx_2, "res"), []any{126}),
+													func() any {
+														return alAnd(
+															(xaAirVOpArg2(nth(1, xaAirTermArgs(t1))) == nil),
+															func() any {
+																return xaBeWasmF64x2RetIvBlkP(blks, 0, alGet(fx_2, "nb"), hitNm, ivNm)
+															},
+														)
+													},
+												)
+											},
+										)
 									},
 								)
 							},

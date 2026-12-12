@@ -350,7 +350,7 @@ pub fn xa_air_v_step_arena_insts(insts: Val, i: Val, n: Val, rstk: Val, avals: V
         let ad = xa_air_v_stack_arena_depth(rstk, 0);
         let e1 = xa_air_v_check_killed_vars(xa_air_v_inst_vars(inst), killed, emit_p, fn_name, blk_name, src, errs);
         let cf = xa_air_v_stack_catch_frame(rstk);
-        let nh1 = if ((!cf.is_none()) && (!(nth(1, cf)).is_none()) && al_truthy(&(xa_air_v_any_call_op_p(opstr)))) {
+        let nh1 = if ((!cf.is_none()) && (!((nth(1, cf)).is_none())) && al_truthy(&(xa_air_v_any_call_op_p(opstr)))) {
             {
                 let hid = nth(1, cf);
                 let h_ad = xa_air_v_stack_catch_arena_depth(rstk);
@@ -564,7 +564,7 @@ pub fn xa_air_v_arena_df_loop(wl: Val, in_wl: Val, blocks: Val, blkidx: Val, rst
             let cf = xa_air_v_stack_catch_frame(orstk);
             let houts = if ((!term.is_none()) &&
                     (!cf.is_none()) &&
-                    (!(nth(1, cf)).is_none()) &&
+                    (!((nth(1, cf)).is_none())) &&
                     (xa_air_term_op(term).to_string() == "h.catch-ret")) {
                 {
                     let hid = nth(1, cf);
@@ -2587,7 +2587,7 @@ pub fn xa_air_v_step_consume_insts(insts: Val, i: Val, n: Val, rstk: Val, consum
             c1
         };
         let cf = xa_air_v_stack_catch_frame(rstk);
-        let nh1 = if ((!cf.is_none()) && (!(nth(1, cf)).is_none()) && al_truthy(&(xa_air_v_any_call_op_p(opstr)))) {
+        let nh1 = if ((!cf.is_none()) && (!((nth(1, cf)).is_none())) && al_truthy(&(xa_air_v_any_call_op_p(opstr)))) {
             cons(vec![vec![vec![nth(1, cf), None, true]], c2], houts)
         } else {
             houts
@@ -2688,7 +2688,7 @@ pub fn xa_air_v_consume_df_loop(wl: Val, in_wl: Val, blocks: Val, blkidx: Val, r
         let cf = xa_air_v_stack_catch_frame(orstk);
         let houts = if ((!term.is_none()) &&
                 (!cf.is_none()) &&
-                (!(nth(1, cf)).is_none()) &&
+                (!((nth(1, cf)).is_none())) &&
                 (xa_air_term_op(term).to_string() == "h.catch-ret")) {
             cons(vec![vec![vec![nth(1, cf), None, true]], cout], houts0)
         } else {

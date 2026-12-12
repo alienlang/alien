@@ -38,6 +38,9 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
     if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
     if type(i) is not int: raise TypeError("index must be an integer")
@@ -646,8 +649,10 @@ def xal_t21a_st_records() -> str | None:
     tmap = map_put({}, "buf", [0])
     hk1, may1 = xal_iface_header_key("(newtype UserId i64)\n", "0123456789abcdef")
     hk2, may2 = xal_iface_header_key("(newtype UserId f64)\n", "fedcba9876543210")
-    if (not al_equal(xal_sig_scanner_ver(), "xsg8-scan-v9")):
-        return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9"
+    if (not al_equal(xal_sig_scanner_ver(), "xsg8-scan-v10")):
+        return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10"
+    elif (not al_num_eq(al_map_get_or(al_at(xal_scan_sigs("(def f-rec ((r (!record (:x i64)))) -> i64 1)"), 8), "f-rec", 0), 1)):
+        return "Self-test failed: xal-scan-sigs missed !record uniqueness bit"
     elif (not (al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t21\")")) and
         (xal_xif_meta_dup_key("(__xa_xif_feat \"t21\")") is None))):
         return "Self-test failed: t21a feature marker validation or dup key"

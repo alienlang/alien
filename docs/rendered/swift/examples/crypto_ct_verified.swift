@@ -63,7 +63,7 @@ func insecureEarlyExitEq(_ a: String, _ b: String, _ i: Int64, _ n: Int64) -> Bo
 
 /// One "name=ok" line, or "name=FAIL" when a self-check does not hold.
 private func check(_ name: String, _ ok: Bool) -> String {
-    return name + (ok ? "=ok" : "=FAIL")
+    return name + ((ok ? "=ok" : "=FAIL"))
 }
 
 /// Pure demo driver: RFC 4231 test case 2 MAC verification, a forged tag, key selection and the leaky compare.

@@ -179,7 +179,7 @@ private fun xafT18MultilineNoCmtP(nd: Any?, src: Any?): Boolean {
             (nl >= 0L &&
                 nl < xafNodeEnd(nd) &&
                 nd[2] == null &&
-                !(xafAnyP(nd[1], { it -> xafItemHasCmtsP(it) }) != null))
+                !((xafAnyP(nd[1], { it -> xafItemHasCmtsP(it) })) != null))
         })
 }
 
@@ -279,7 +279,7 @@ fun xafT18XformPat(patNd: Any?, bound: Any?, flags: Any?): Any? {
                     val wrapP = (!(chg != null) &&
                         pairp(args) &&
                         pairp(args.second) &&
-                        xafNodeOverColP(patNd, src, 88L) != null)
+                        (xafNodeOverColP(patNd, src, 88L)) != null)
                     if (chg != null || wrapP != null) {
                         return Pair(true, xafT18MkRecPatNode(Pair(items.first, if (chg != null) args2 else args), patNd[2]))
                     } else {
@@ -419,7 +419,7 @@ fun xafT18XformForm(nd: Any?, hn: String, items: Any?, bound: Any?, flags: Any?)
             if (isIf != null && n == 4L) {
                 val (chg2, t2) = xafXformNode(xafItemNode(nth(2L, items)), b2, flags)
                 val (chg3, e2) = xafXformNode(xafItemNode(nth(3L, items)), bound, flags)
-                val any = (chg1 != null || chg2 != null || chg3 != null || xafNodeOverColP(nd, src, 80L) != null)
+                val any = (chg1 != null || chg2 != null || chg3 != null || (xafNodeOverColP(nd, src, 80L)) != null)
                 if (any != null) {
                     return Pair(true, xafT18MkBindFormNode(
                         listOf(
@@ -435,7 +435,7 @@ fun xafT18XformForm(nd: Any?, hn: String, items: Any?, bound: Any?, flags: Any?)
                 }
             } else {
                 val (chg2, bd2) = xafXformItems(cddr(items), b2, flags)
-                val any = (chg1 != null || chg2 != null || xafNodeOverColP(nd, src, 80L) != null)
+                val any = (chg1 != null || chg2 != null || (xafNodeOverColP(nd, src, 80L)) != null)
                 if (any != null) {
                     return Pair(true, xafT18MkBindFormNode(
                         Pair(items.first, Pair(if (chg1 != null) xafItemWithNode(cadr(items), bnds2) else cadr(items), bd2)),
@@ -461,7 +461,7 @@ fun xafT18XformForm(nd: Any?, hn: String, items: Any?, bound: Any?, flags: Any?)
                     chg2 != null ||
                     chg3 != null ||
                     chg4 != null ||
-                    xafNodeOverColP(nd, src, 80L) != null)
+                    (xafNodeOverColP(nd, src, 80L)) != null)
                 if (any != null) {
                     return Pair(true, xafT18MkBindFormNode(
                         listOf(
@@ -478,7 +478,7 @@ fun xafT18XformForm(nd: Any?, hn: String, items: Any?, bound: Any?, flags: Any?)
                 }
             } else {
                 val (chg3, bd2) = xafXformItems(cddr(items).second, b2, flags)
-                val any = (chg1 != null || chg2 != null || chg3 != null || xafNodeOverColP(nd, src, 80L) != null)
+                val any = (chg1 != null || chg2 != null || chg3 != null || (xafNodeOverColP(nd, src, 80L)) != null)
                 if (any != null) {
                     return Pair(true, xafT18MkBindFormNode(
                         Pair(items.first, Pair(if (chg1 != null) xafItemWithNode(patIt, p2) else patIt, Pair(if (chg2 != null) xafItemWithNode(nth(2L, items), e2) else nth(2L, items), bd2))),

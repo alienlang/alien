@@ -1756,7 +1756,7 @@ pub fn xa_air_sroa_bx_chase(b: Val, ctx: Val, hit: Val, fuel: i64) -> Val {
         } else {
             None
         }
-    } else if ((fuel <= 0) || (!(nth(1, ctx)).contains_key(x))) {
+    } else if ((fuel <= 0) || (!((nth(1, ctx)).contains_key(x)))) {
         cons(sym("raw"), x)
     } else {
         xa_air_sroa_bx_chase((nth(1, ctx)).get(x), ctx, true, al_wrap((fuel - 1)))
@@ -1872,7 +1872,7 @@ pub fn xa_air_sroa_bx_win_ok_p(kf: Val, tf: Val) -> Val {
             let tg = (if tf.is_none() { None } else { tail(tf) });
             (
                 ((!numberp(tg)) || (tg == nth(1, ki))) &&
-                ((nth(2, ki) <= 3) && ((!(nth(4, ki)).is_none()) || (11 <= al_wrap((nth(3, ki) + 8)))))
+                ((nth(2, ki) <= 3) && ((!((nth(4, ki)).is_none())) || (11 <= al_wrap((nth(3, ki) + 8)))))
             )
         }
     }
@@ -2473,7 +2473,7 @@ pub fn xa_air_ipa_selftest() -> Val {
                     "ipa-clone-mode-attrs"
                 ),
                 xa_air_opt_licm_st_check(
-                    ((xa_air_v_get_attr(bm, "bmask")).is_none() && (!(xa_air_v_get_attr(bm, "pure")).is_none())),
+                    ((xa_air_v_get_attr(bm, "bmask")).is_none() && (!((xa_air_v_get_attr(bm, "pure")).is_none()))),
                     "ipa-drop-bmask"
                 )
             ],
@@ -2512,7 +2512,7 @@ pub fn xa_air_opt_l_sbpos_split_cands(rpo: Val, blocks: Val, preds: Val, in_m: V
                                         (!term.is_none()) &&
                                         (
                                             (xa_air_term_op(term).to_string() == "br") &&
-                                            (!(xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none())
+                                            (!((xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none()))
                                         )
                                     )
                                 )

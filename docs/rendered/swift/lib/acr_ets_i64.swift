@@ -155,7 +155,7 @@ enum AcrEtsI64 {
         if i >= n {
             return acc
         } else {
-            return i64CountHits(tab, ks, i + 1, n, (Core.i64tHas(tab, ks[i]) != nil ? acc + 1 : acc))
+            return i64CountHits(tab, ks, i + 1, n, ((Core.i64tHas(tab, ks[i])) != nil ? acc + 1 : acc))
         }
     }
 
@@ -166,7 +166,7 @@ enum AcrEtsI64 {
             return dst
         } else {
             let k = ks[i]
-            if Core.i64tHas(tab, k) != nil {
+            if (Core.i64tHas(tab, k)) != nil {
                 return i64FillFkeys(tab, ks, i + 1, n, i64VecSet(dst, j, k), j + 1)
             } else {
                 return i64FillFkeys(tab, ks, i + 1, n, dst, j)
@@ -288,7 +288,7 @@ enum AcrEtsI64 {
         case .etsi64cmdttl(let key, let from, let ref, let dl):
             if i64ExpiredP(dl) {
             } else {
-                send(from, EtsI64Reply.etsi64replyint(ref, (Core.i64tHas(tab, key) != nil ? -1 : -2)))
+                send(from, EtsI64Reply.etsi64replyint(ref, ((Core.i64tHas(tab, key)) != nil ? -1 : -2)))
             }
             return i64ShardLoopFast(tab)
         case .etsi64cmdexpirenow(let from, let ref, let dl):

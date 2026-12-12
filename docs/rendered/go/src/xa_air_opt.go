@@ -4253,7 +4253,7 @@ func xaAirPwfRoScanInsts(insts any, i any, n any, cs any) any {
 		ins := xaAirVInstAt(insts, i)
 		op := xaAirPwfOp(ins)
 		args := xaAirInstArgs(ins)
-		if (alTruthy(xaAirPwfSafeOpP(op)) && (!(alEqual(op, "l.store"))) && (!(alEqual(op, "l.storex")))) {
+		if alTruthy(xaAirPwfRoOpP(op)) {
 			return xaAirPwfRoScanInsts(insts, alWrap((i + 1)), n, cs)
 		} else if (alEqual(op, "call.rt") && pairp(args) && alTruthy(xaAirPwfRoRtOkP(xaAirVCalleeName(args)))) {
 			return xaAirPwfRoScanInsts(insts, alWrap((i + 1)), n, cs)

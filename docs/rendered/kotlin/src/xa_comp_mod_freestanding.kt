@@ -309,7 +309,7 @@ private fun xaFsValidateSection(sec: Any?): Any? {
             sec.size < 2L ||
             sec.size > 64L ||
             !(charCodeAt(sec, 0L) == 46L) ||
-            !(xaFsCharsOkLoop(sec, 0L, sec.size, "sec") != null)) -> {
+            !((xaFsCharsOkLoop(sec, 0L, sec.size, "sec")) != null)) -> {
             error("freestanding: invalid --section name: " + sec.toString())
         }
         (sec == ".data" ||
@@ -318,7 +318,7 @@ private fun xaFsValidateSection(sec: Any?): Any? {
             sec == ".strtab" ||
             sec == ".shstrtab" ||
             sec == ".note.GNU-stack" ||
-            xaFsPfxP(sec, ".rela") != null) -> {
+            (xaFsPfxP(sec, ".rela")) != null) -> {
             error("freestanding: --section collides with reserved ELF section: " + sec)
         }
         else -> {
@@ -333,16 +333,16 @@ private fun xaFsValidateSymPfx(pfx: Any?): Any? {
         (pfx == null || pfx.size == 0L) -> {
             return ""
         }
-        (!(xaFsAlphaP(charCodeAt(pfx, 0L)) != null) ||
-            !(xaFsCharsOkLoop(pfx, 0L, pfx.size, "cident") != null)) -> {
+        (!((xaFsAlphaP(charCodeAt(pfx, 0L))) != null) ||
+            !((xaFsCharsOkLoop(pfx, 0L, pfx.size, "cident")) != null)) -> {
             error("freestanding: invalid --sym-prefix: " + pfx)
         }
-        (xaFsPfxP(pfx, "_") != null ||
-            xaFsPfxP(pfx, "rt_") != null ||
-            xaFsPfxP(pfx, "xa_") != null ||
-            xaFsPfxP(pfx, "m4b_") != null ||
-            xaFsPfxP(pfx, "acr_") != null ||
-            xaFsPfxP(pfx, "alien_") != null) -> {
+        ((xaFsPfxP(pfx, "_")) != null ||
+            (xaFsPfxP(pfx, "rt_")) != null ||
+            (xaFsPfxP(pfx, "xa_")) != null ||
+            (xaFsPfxP(pfx, "m4b_")) != null ||
+            (xaFsPfxP(pfx, "acr_")) != null ||
+            (xaFsPfxP(pfx, "alien_")) != null) -> {
             error("freestanding: --sym-prefix uses reserved prefix: " + pfx)
         }
         else -> {
@@ -365,25 +365,25 @@ private fun xaFsValidateTrapMode(raw: Any?, hasObj: Any?, hasElf: Any?, hasBin: 
                 return Pair("extern", "rt_prim_oob")
             }
         }
-        xaFsPfxP(tm, "sym:") != null -> {
+        (xaFsPfxP(tm, "sym:")) != null -> {
             val nm = sub(tm, 4L, tm.size)
             when {
                 (!(hasObj != null) || hasElf != null || hasBin != null) -> {
                     error("freestanding: --trap-mode sym:NAME is valid only with --out-obj (not --out-elf or --out-bin)")
                 }
                 (nm.length == 0L ||
-                    !(xaFsAlphaP(charCodeAt(nm, 0L)) != null || charCodeAt(nm, 0L) == 95L) ||
-                    !(xaFsCharsOkLoop(nm, 0L, nm.length, "cident") != null)) -> {
+                    !((xaFsAlphaP(charCodeAt(nm, 0L))) != null || charCodeAt(nm, 0L) == 95L) ||
+                    !((xaFsCharsOkLoop(nm, 0L, nm.length, "cident")) != null)) -> {
                     error("freestanding: invalid --trap-mode symbol name: " + nm)
                 }
-                (xaFsPfxP(nm, "_") != null ||
-                    (xaFsPfxP(nm, "rt_") != null && !(nm == "rt_prim_oob")) ||
-                    xaFsPfxP(nm, "xa_") != null ||
-                    xaFsPfxP(nm, "xfn_") != null ||
-                    xaFsPfxP(nm, "xfn:") != null ||
-                    xaFsPfxP(nm, "m4b_") != null ||
-                    xaFsPfxP(nm, "acr_") != null ||
-                    xaFsPfxP(nm, "alien_") != null) -> {
+                ((xaFsPfxP(nm, "_")) != null ||
+                    ((xaFsPfxP(nm, "rt_")) != null && !(nm == "rt_prim_oob")) ||
+                    (xaFsPfxP(nm, "xa_")) != null ||
+                    (xaFsPfxP(nm, "xfn_")) != null ||
+                    (xaFsPfxP(nm, "xfn:")) != null ||
+                    (xaFsPfxP(nm, "m4b_")) != null ||
+                    (xaFsPfxP(nm, "acr_")) != null ||
+                    (xaFsPfxP(nm, "alien_")) != null) -> {
                     error("freestanding: --trap-mode symbol uses reserved prefix: " + nm)
                 }
                 else -> {
@@ -595,7 +595,7 @@ private fun xaFsExtractQdefsLoop(stk: Any?, dm: Any?, dups: Any?, cnt: Any?, acc
                         body.first == "quote" &&
                         pairp(body.second) &&
                         body.second.second == null &&
-                        xaAirProperListP(nth(1L, body)) != null) -> {
+                        (xaAirProperListP(nth(1L, body))) != null) -> {
                         val qs = nth(1L, body)
                         val ncnt = cnt + xaListLen(qs)
                         if (ncnt > 4096L) {
@@ -754,7 +754,7 @@ private fun xaFsScanSrcMeta(forms: Any?, symPfx: Any?, allowFpSimd: Any?, struct
 
 // True when `s` is non-empty NUL-free printable ASCII matching `[A-Za-z0-9_.-]+`.
 private fun xaFsElfSymOkP(s: Any?): Any? {
-    return (stringp(s) && s.size > 0L && xaFsCharsOkLoop(s, 0L, s.size, "sym") != null)
+    return (stringp(s) && s.size > 0L && (xaFsCharsOkLoop(s, 0L, s.size, "sym")) != null)
 }
 
 // Unconditionally validate ELF symbol representability and pairwise uniqueness before label assignment.
@@ -908,7 +908,7 @@ private fun xaFsAuditBlkInsts(insts: Any?, i: Any?, n: Any?, fnNm: Any?, isa: An
         val op = xaAirInstOp(ins).toString()
         val attrs = xaAirInstAttrs(ins)
         val _ty = xaFsCheckAirTys(xaAirInstDsts(ins), fnNm, op)
-        val _sp = if (xaAirVHasAttrP(attrs, "safepoint") != null) error("freestanding AIR-L audit: safepoint instruction forbidden in " + fnNm) else true
+        val _sp = if ((xaAirVHasAttrP(attrs, "safepoint")) != null) error("freestanding AIR-L audit: safepoint instruction forbidden in " + fnNm) else true
         when {
             xaFsAirOpBaseP(op) != null -> {
                 return xaFsAuditBlkInsts(insts, i + 1L, n, fnNm, isa, isrP, leafSet, allowPrivP, allowFpSimd, hasPriv)
@@ -989,8 +989,8 @@ private fun xaFsAuditLmodFns(funcs: Any?, isa: Any?, leafSet: Any?, allowPrivP: 
         val fattrs = xaAirFnAttrs(fn)
         val isrP = xaAirVHasAttrP(fattrs, "isr")
         val _a = run {
-            if (xaAirVHasAttrP(fattrs, "noguard") != null &&
-                xaAirVHasAttrP(fattrs, "no-tc") != null &&
+            if ((xaAirVHasAttrP(fattrs, "noguard")) != null &&
+                (xaAirVHasAttrP(fattrs, "no-tc")) != null &&
                 xaAirFnCaps(fn) == 0L) {
                 true
             } else {
@@ -1426,7 +1426,7 @@ private fun xaFsAuditX64FnLoop(xs: Any?, fnNm: Any?, locM: Any?, callM: Any?, is
                 }
             }
         }
-        val _isrw = if (isrP != null && inBody != null && xaFsX64ClobbersSlotP(ins, soffM) != null) error("freestanding MIR audit: x86-64 ISR body overwrites saved GPR slot in " + fnNm) else true
+        val _isrw = if (isrP != null && inBody != null && (xaFsX64ClobbersSlotP(ins, soffM)) != null) error("freestanding MIR audit: x86-64 ISR body overwrites saved GPR slot in " + fnNm) else true
         val clob1 = clob or xaFsX64DefMask(ins)
         return xaFsAuditX64FnLoop(
             r1,
@@ -1460,7 +1460,7 @@ private fun xaFsAuditX64IsrRets(xs: Any?, fnNm: Any?, clob: Any?, savedM: Any?, 
         val ins = xs.first
         if (ins.first == 21L) {
             val rm = xaFsX64IsrEpiRestores(revPrev, null, null, emptyMap())
-            if (rm != null && xaFsX64IsrMaskOk(clob, 0L, savedM, rm) != null) {
+            if (rm != null && (xaFsX64IsrMaskOk(clob, 0L, savedM, rm)) != null) {
                 return xaFsAuditX64IsrRets(xs.second, fnNm, clob, savedM, Pair(ins, revPrev))
             } else {
                 error("freestanding MIR audit: x86-64 ISR leaf fails to restore clobbered GPRs before ret in " + fnNm)
@@ -1516,7 +1516,7 @@ private fun xaFsA64OpBaseP(op: Any?): Any? {
 // True when `enc15` is one of the 21 readable (`ro`/`rw`) `xa-air-a64-sysreg-info` encodings.
 private fun xaFsA64SysregReadOkP(enc: Any?): Any? {
     return (numberp(enc) &&
-        run {
+        (run {
             when (enc) {
                 24322L, 24320L, 24345L, 24346L, 24344L, 16389L, 16432L, 22816L, 22817L, 16944L, 17984L, 17986L, 17987L, 18011L, 18016L, 18018L, 18019L, 18020L, 18021L, 18022L, 18023L -> {
                     true
@@ -1525,13 +1525,13 @@ private fun xaFsA64SysregReadOkP(enc: Any?): Any? {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // True when `enc15` is one of the 16 writable (`wo`/`rw`) `xa-air-a64-sysreg-info` encodings.
 private fun xaFsA64SysregWriteOkP(enc: Any?): Any? {
     return (numberp(enc) &&
-        run {
+        (run {
             when (enc) {
                 24345L, 24346L, 24344L, 16944L, 17985L, 17987L, 18009L, 18013L, 18014L, 18015L, 18017L, 18019L, 18020L, 18021L, 18022L, 18023L -> {
                     true
@@ -1540,7 +1540,7 @@ private fun xaFsA64SysregWriteOkP(enc: Any?): Any? {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // True when AArch64 opcode `op` is in the opt-in `--allow-fp-simd` popcnt sequence.
@@ -1560,10 +1560,10 @@ private fun xaFsA64PrivOkP(ins: Any?): Any? {
     val op = ins.first
     when (op) {
         "mrs-sysreg" -> {
-            return (xaListLen(ins) == 3L && xaFsA64SysregReadOkP(nth(2L, ins)) != null)
+            return (xaListLen(ins) == 3L && (xaFsA64SysregReadOkP(nth(2L, ins))) != null)
         }
         "msr-sysreg" -> {
-            return (xaListLen(ins) == 3L && xaFsA64SysregWriteOkP(nth(2L, ins)) != null)
+            return (xaListLen(ins) == 3L && (xaFsA64SysregWriteOkP(nth(2L, ins))) != null)
         }
         "hvc", "smc" -> {
             return (xaListLen(ins) == 2L && nth(1L, ins) == 0L)
@@ -1781,7 +1781,7 @@ private fun xaFsAuditA64IsrRets(xs: Any?, fnNm: Any?, clob: Any?, savedM: Any?, 
         val ins = xs.first
         if (ins.first == "ret") {
             val rm = xaFsA64IsrEpiRestores(revPrev, null, null, emptyMap())
-            if (rm != null && xaFsA64IsrMaskOk(clob, 0L, savedM, rm) != null) {
+            if (rm != null && (xaFsA64IsrMaskOk(clob, 0L, savedM, rm)) != null) {
                 return xaFsAuditA64IsrRets(xs.second, fnNm, clob, savedM, Pair(ins, revPrev))
             } else {
                 error("freestanding MIR audit: AArch64 ISR leaf fails to restore clobbered GPRs before ret in " + fnNm)
@@ -1822,7 +1822,7 @@ private fun xaFsA64ClobbersSlotP(ins: Any?, soffM: Any?): Any? {
 private fun xaFsA64CheckRz(ins: Any?, framed: Any?, depth: Any?, fnNm: Any?): Any? {
     val op = ins.first
     when {
-        run {
+        (run {
             when (op) {
                 "ldur-x", "stur-x", "ldur-w", "stur-w", "ldursw-x", "ldur-h", "stur-h", "ldursh-x", "ldur-b", "stur-b", "ldursb-x" -> {
                     true
@@ -1831,7 +1831,7 @@ private fun xaFsA64CheckRz(ins: Any?, framed: Any?, depth: Any?, fnNm: Any?): An
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             val b = nth(2L, ins)
             val off = nth(3L, ins)
             when {
@@ -1846,7 +1846,7 @@ private fun xaFsA64CheckRz(ins: Any?, framed: Any?, depth: Any?, fnNm: Any?): An
                 }
             }
         }
-        run {
+        (run {
             when (op) {
                 "stp-off", "ldp-off" -> {
                     true
@@ -1855,7 +1855,7 @@ private fun xaFsA64CheckRz(ins: Any?, framed: Any?, depth: Any?, fnNm: Any?): An
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             val b = nth(3L, ins)
             val boff = nth(4L, ins) * 8L
             when {
@@ -1870,7 +1870,7 @@ private fun xaFsA64CheckRz(ins: Any?, framed: Any?, depth: Any?, fnNm: Any?): An
                 }
             }
         }
-        (run {
+        ((run {
                 when (op) {
                     "ldr-rx", "str-rx", "ldr-rw", "str-rw", "ldrsw-rx", "ldr-rh", "str-rh", "ldrsh-rx", "ldr-rb", "str-rb", "ldrsb-rx" -> {
                         true
@@ -1879,7 +1879,7 @@ private fun xaFsA64CheckRz(ins: Any?, framed: Any?, depth: Any?, fnNm: Any?): An
                         null
                     }
                 }
-            } != null &&
+            }) != null &&
             (nth(2L, ins) == 31L || nth(2L, ins) == 29L)) -> {
             error("freestanding MIR audit: AArch64 indexed access on sp/x29 forbidden in " + fnNm)
         }
@@ -1924,8 +1924,8 @@ private fun xaFsAuditA64FnLoop(xs: Any?, fnNm: Any?, locM: Any?, callM: Any?, is
             }
         }
         val gops = xaFsA64GprOps(ins)
-        val _x28 = if (xaFsIntInP(gops, 28L) != null) error("freestanding MIR audit: TC register x28 forbidden in " + fnNm) else true
-        val _x18 = if (isrP != null && xaFsIntInP(gops, 18L) != null) error("freestanding MIR audit: x18 forbidden in (attrs isr) leaf " + fnNm) else true
+        val _x28 = if ((xaFsIntInP(gops, 28L)) != null) error("freestanding MIR audit: TC register x28 forbidden in " + fnNm) else true
+        val _x18 = if (isrP != null && (xaFsIntInP(gops, 18L)) != null) error("freestanding MIR audit: x18 forbidden in (attrs isr) leaf " + fnNm) else true
         val framed1 = (framed != null || ins == listOf("mov-rr", 29L, 31L))
         val depth1 = run {
             when {
@@ -1953,7 +1953,7 @@ private fun xaFsAuditA64FnLoop(xs: Any?, fnNm: Any?, locM: Any?, callM: Any?, is
         }
         val md1 = if (depth1 > maxDepth) depth1 else maxDepth
         val _rz = xaFsA64CheckRz(ins, framed1, md1, fnNm)
-        val _isrw = if (isrP != null && inBody != null && xaFsA64ClobbersSlotP(ins, soffM) != null) error("freestanding MIR audit: AArch64 ISR body overwrites saved GPR slot in " + fnNm) else true
+        val _isrw = if (isrP != null && inBody != null && (xaFsA64ClobbersSlotP(ins, soffM)) != null) error("freestanding MIR audit: AArch64 ISR body overwrites saved GPR slot in " + fnNm) else true
         val _tgt = run {
             when (op) {
                 "b", "b-far" -> {
@@ -2133,7 +2133,7 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
         }
         (pairp(xs.second) &&
             pairp(xs.second.second) &&
-            run {
+            (run {
                 val i0 = xs.first
                 val i1 = nth(1L, xs)
                 val i2 = nth(2L, xs)
@@ -2149,11 +2149,12 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
                     !(nth(1L, i1) == nth(2L, i0)) &&
                     !(nth(2L, i0) == nth(1L, i0)) &&
                     !(nth(2L, i0) == 4L) &&
-                    run {
+                    (run {
                         val dp = nth(3L, i0)
-                        (xaAirOptKbImm32P(xaIdxDisp(i1) + dp) != null && xaAirOptKbImm32P(xaIdxDisp(i2) + dp) != null)
-                    } != null)
-            } != null) -> {
+                        ((xaAirOptKbImm32P(xaIdxDisp(i1) + dp)) != null &&
+                            (xaAirOptKbImm32P(xaIdxDisp(i2) + dp)) != null)
+                    }) != null)
+            }) != null) -> {
             val i0 = xs.first
             val i1 = nth(1L, xs)
             val i2 = nth(2L, xs)
@@ -2168,7 +2169,7 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
             )
         }
         (pairp(xs.second) &&
-            run {
+            (run {
                 val i0 = xs.first
                 val i1 = nth(1L, xs)
                 (i0.first == 77L &&
@@ -2179,7 +2180,7 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
                     !(nth(2L, i0) == 4L) &&
                     !(nth(2L, i1) == nth(1L, i0)) &&
                     xaFsX64FlagsDeadP(xaFsX64NextReal(xs.second.second)) != null)
-            } != null) -> {
+            }) != null) -> {
             val i0 = xs.first
             val i1 = nth(1L, xs)
             val d = nth(1L, i0)
@@ -2191,7 +2192,7 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
             )
         }
         (pairp(xs.second) &&
-            run {
+            (run {
                 val i0 = xs.first
                 val i1 = nth(1L, xs)
                 (i0.first == 35L &&
@@ -2200,11 +2201,11 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
                     nth(2L, i0) == 3L &&
                     nth(2L, i1) == 3L &&
                     xaFsX64FlagsDeadP(xaFsX64NextReal(xs.second.second)) != null)
-            } != null) -> {
+            }) != null) -> {
             return xaFsX64PeepMul10(xs.second.second, Pair(listOf(31L, nth(1L, xs.first), -8L), acc))
         }
         (pairp(xs.second) &&
-            run {
+            (run {
                 val i0 = xs.first
                 val i1 = nth(1L, xs)
                 (i0.first == 34L &&
@@ -2214,14 +2215,14 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
                     nth(2L, i1) == 1L &&
                     !(nth(1L, i0) == 4L) &&
                     xaFsX64FlagsDeadP(xaFsX64NextReal(xs.second.second)) != null)
-            } != null) -> {
+            }) != null) -> {
             val r = nth(1L, xs.first)
             return xaFsX64PeepMul10(xs.second.second, Pair(listOf(148L, r, r, r, 0L, -1L), acc))
         }
         (((xs.first.first == 28L && nth(1L, xs.first) == nth(2L, xs.first)) ||
                 (xs.first.first == 10L && nth(2L, xs.first) == 0L)) &&
             xaListLen(xs) >= 8L &&
-            run {
+            (run {
                 val r = nth(1L, xs.first)
                 val i1 = nth(1L, xs)
                 val i2 = nth(2L, xs)
@@ -2250,7 +2251,7 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
                     i7.first == 76L &&
                     (nth(1L, i7) == "e" || nth(1L, i7) == "ne" || nth(1L, i7) == "z" || nth(1L, i7) == "nz") &&
                     xaFsX64FlagsDeadP(xaFsX64NextReal(tail7.second)) != null)
-            } != null) -> {
+            }) != null) -> {
             return xaFsX64PeepMul10(xs.second.second.second, acc)
         }
         (xs.first.first == 31L &&
@@ -2505,7 +2506,7 @@ private fun xaFsX64TrampBody(xs: Any?, lbl: Any?, entry: Any?, n: Any?, acc: Any
         when {
             (n > 0L &&
                 (op == 7L || op == 8L) &&
-                xaFsX64LocLblP(nth(1L, ins), entry) != null &&
+                (xaFsX64LocLblP(nth(1L, ins), entry)) != null &&
                 !(nth(1L, ins) == lbl)) -> {
                 return Pair(reverse(acc), nth(1L, ins))
             }
@@ -2526,7 +2527,7 @@ private fun xaFsX64FindTramps(xs: Any?, entry: Any?, tm: Any?): Any? {
     } else {
         val ins = xs.first
         val r1 = xs.second
-        if (ins.first == 0L && xaFsX64LocLblP(nth(1L, ins), entry) != null) {
+        if (ins.first == 0L && (xaFsX64LocLblP(nth(1L, ins), entry)) != null) {
             val tb = xaFsX64TrampBody(r1, nth(1L, ins), entry, 0L, null)
             return xaFsX64FindTramps(r1, entry, if (tb == null) tm else (tm + (nth(1L, ins) to tb)))
         } else {
@@ -2562,7 +2563,7 @@ private fun xaFsX64FindLatches(xs: Any?, entry: Any?, lm: Any?): Any? {
         val ins = xs.first
         val r1 = xs.second
         if (ins.first == 0L &&
-            xaFsX64LocLblP(nth(1L, ins), entry) != null &&
+            (xaFsX64LocLblP(nth(1L, ins), entry)) != null &&
             pairp(r1) &&
             pairp(r1.second) &&
             pairp(r1.second.second)) {
@@ -2573,10 +2574,10 @@ private fun xaFsX64FindLatches(xs: Any?, entry: Any?, lm: Any?): Any? {
             val eins = r1.second.second.first
             if ((cop == 10L || cop == 22L || cop == 28L) &&
                 (jop == 5L || jop == 6L) &&
-                xaBeX64InvertibleCcP(nth(1L, jins)) != null &&
-                xaFsX64LocLblP(nth(2L, jins), entry) != null &&
+                (xaBeX64InvertibleCcP(nth(1L, jins))) != null &&
+                (xaFsX64LocLblP(nth(2L, jins), entry)) != null &&
                 eins.first == 0L &&
-                xaFsX64LocLblP(nth(1L, eins), entry) != null) {
+                (xaFsX64LocLblP(nth(1L, eins), entry)) != null) {
                 return xaFsX64FindLatches(
                     r1,
                     entry,
@@ -2601,7 +2602,7 @@ private fun xaFsX64NextLbl(xs: Any?, entry: Any?): Any? {
             (op == 50L || op == 51L || op == 191L) -> {
                 return xaFsX64NextLbl(xs.second, entry)
             }
-            (op == 0L && xaFsX64LocLblP(nth(1L, xs.first), entry) != null) -> {
+            (op == 0L && (xaFsX64LocLblP(nth(1L, xs.first), entry)) != null) -> {
                 return nth(1L, xs.first)
             }
             else -> {
@@ -2793,7 +2794,7 @@ private fun xaFsAnyOobP(prepped: Any?, isX64: Any?): Any? {
         prepped == null -> {
             return null
         }
-        xaFsIrUsesOobP(prepped.first.second, isX64) != null -> {
+        (xaFsIrUsesOobP(prepped.first.second, isX64)) != null -> {
             return true
         }
         else -> {
@@ -3622,8 +3623,8 @@ private fun xaFsCheckCIdent(s: Any?, ctx: Any?): Any? {
     when {
         (!stringp(s) ||
             s.size == 0L ||
-            !(xaFsAlphaP(charCodeAt(s, 0L)) != null) ||
-            !(xaFsCharsOkLoop(s, 0L, s.size, "cident") != null)) -> {
+            !((xaFsAlphaP(charCodeAt(s, 0L))) != null) ||
+            !((xaFsCharsOkLoop(s, 0L, s.size, "cident")) != null)) -> {
             error("freestanding --emit-header: invalid C/C++ identifier for " + ctx + ": " + s.toString())
         }
         stringFind(s, "__", 0L) >= 0L -> {
@@ -3942,7 +3943,7 @@ private fun xaFsBuildSymmap(path: Any?, tgtName: Any?, isa: Any?, secName: Any?,
         }
     }
     val tsym = if (hasOob != null) trapSym else null
-    if (xaFsSfxP(path, ".json") != null) {
+    if ((xaFsSfxP(path, ".json")) != null) {
         return bytesConcat(
             listOf(
                 "{\n  \"target\": ",
@@ -4466,7 +4467,7 @@ private fun xaFsHlCountInsts(insts: Any?, i: Any?, n: Any?, isX64: Any?, cntM: A
         val ins = insts[i.toInt()]
         val op = xaAirInstOp(ins).toString()
         val args = xaAirInstArgs(ins)
-        if (xaFsHlOpP(op, isX64) != null && pairp(args) && pairp(args.second)) {
+        if ((xaFsHlOpP(op, isX64)) != null && pairp(args) && pairp(args.second)) {
             val c0 = xaFsHlBigImm(op, nth(0L, args))
             val c1 = xaFsHlBigImm(op, nth(1L, args))
             val r0 = run {
@@ -4600,7 +4601,7 @@ private fun xaFsHlRwInsts(insts: Any?, i: Any?, n: Any?, isX64: Any?, km: Any?, 
         val ins = insts[i.toInt()]
         val op = xaAirInstOp(ins).toString()
         val args = xaAirInstArgs(ins)
-        if (xaFsHlOpP(op, isX64) != null && pairp(args) && pairp(args.second)) {
+        if ((xaFsHlOpP(op, isX64)) != null && pairp(args) && pairp(args.second)) {
             val a0 = nth(0L, args)
             val a1 = nth(1L, args)
             val c0 = xaFsHlBigImm(op, a0)
@@ -4666,7 +4667,7 @@ private fun xaFsHlLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: Any?,
         val pre = nth(2L, li)
         if (pre == null ||
             (numberp(pre) && hm.containsKey(pre)) ||
-            !(xaAirOptLhLoopSafeP(bids, bm) != null)) {
+            !((xaAirOptLhLoopSafeP(bids, bm)) != null)) {
             return xaFsHlLoops(
                 hdrs.second, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id,
                 isX64, chg
@@ -4923,7 +4924,7 @@ private fun xaFsHlAllSafeP(bm: Any?, b: Any?, nb: Any?): Any? {
         b >= nb -> {
             return true
         }
-        !(xaAirOptLhLoopSafeP(listOf(b), bm) != null) -> {
+        !((xaAirOptLhLoopSafeP(listOf(b), bm)) != null) -> {
             return null
         }
         else -> {
@@ -4939,9 +4940,9 @@ private fun xaFsHoistImm64Fn(fn: Any?, isX64: Any?): Any? {
     val blkidx = xaAirFnBlkidx(fn)
     if (nb <= 1L ||
         blkidx == null ||
-        !(xaAirOptLicmHasRetreatP(blocks, 0L, nb, blkidx) != null) ||
-        xaAirOptHasHandlerP(blocks, 0L, nb) != null ||
-        xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0L, nb, null), blocks) != null) {
+        !((xaAirOptLicmHasRetreatP(blocks, 0L, nb, blkidx)) != null) ||
+        (xaAirOptHasHandlerP(blocks, 0L, nb)) != null ||
+        (xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0L, nb, null), blocks)) != null) {
         return fn
     } else {
         val valtbl = xaAirFnValtbl(fn)
@@ -4958,7 +4959,7 @@ private fun xaFsHoistImm64Fn(fn: Any?, isX64: Any?): Any? {
             val hdrs = xaAirOptLicmHeaders(rpo, hm, null)
             val res = xaFsHlLoops(hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm0, null, 0L, isX64, null)
             val bm1 = nth(0L, res)
-            val doLca = ((nth(1L, res)) == null && xaFsHlAllSafeP(bm1, 0L, nb) != null)
+            val doLca = ((nth(1L, res)) == null && (xaFsHlAllSafeP(bm1, 0L, nb)) != null)
             val sc = if (doLca != null) xaFsHlScanConstBlks(bm1, 0L, nb, isX64, idom, rn, emptyMap(), emptyMap(), null) else null
             val pm = run {
                 if (sc == null) {
@@ -4980,7 +4981,7 @@ private fun xaFsHoistImm64Fn(fn: Any?, isX64: Any?): Any? {
             val lp = if (hasLca != null) xaFsHlDedupLcaPass1(bm1, 0L, nb, isX64, nth(0L, pm), nth(1L, pm), emptyMap()) else null
             val bm2 = if (hasLca != null) lp.first else bm1
             val subst = if (hasLca != null) lp.second else null
-            val chg = (nth(3L, res) != null || hasLca != null)
+            val chg = ((nth(3L, res)) != null || hasLca != null)
             if (!(chg != null)) {
                 return fn
             } else {
@@ -5000,8 +5001,8 @@ private fun xaFsTagO2Fns(fns: Any?, acc: Any?): Any? {
     } else {
         val fn = fns.first
         val as0 = xaAirFnAttrs(fn)
-        val as1 = if (xaAirVHasAttrP(as0, "loop-opt") != null) as0 else Pair("loop-opt", as0)
-        val as2 = if (xaAirVHasAttrP(as1, "no-loop-vec") != null) as1 else Pair("no-loop-vec", as1)
+        val as1 = if ((xaAirVHasAttrP(as0, "loop-opt")) != null) as0 else Pair("loop-opt", as0)
+        val as2 = if ((xaAirVHasAttrP(as1, "no-loop-vec")) != null) as1 else Pair("no-loop-vec", as1)
         val nfn = xaAirMkFn(
             xaAirFnName(fn),
             xaAirFnParams(fn),

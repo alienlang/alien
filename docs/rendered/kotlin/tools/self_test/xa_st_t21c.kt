@@ -50,7 +50,7 @@ fun xatT21cGuardCase(cfg: Any?, dual: Any?): Any? {
 // Both paths must retain the return-only entry precondition after closed-world rewriting.
 // !caps: !exec
 fun xatT21cRetGuards(cfg: Any?): Any? {
-    return (xatT21cGuardCase(cfg, null) != null || xatT21cGuardCase(cfg, true) != null)
+    return ((xatT21cGuardCase(cfg, null)) != null || (xatT21cGuardCase(cfg, true)) != null)
 }
 
 // Identifies the vector length slots whose compound syntax Stage-0 may only skip in declarations.
@@ -152,7 +152,7 @@ fun xatPhase0T21Selfcheck(forms: Any?): Any? {
         (xatT21cSourceGuard(listOf(listOf("def", "x", listOf(listOf("v", listOf("vec", "i64", listOf("+", 1L, "n")))), "v")))) == null -> {
             return "annotation guard did not reject"
         }
-        xatT21cSourceGuard(listOf(listOf("def", "x", null, listOf("quote", listOf("vec-tail", "v"))))) != null -> {
+        (xatT21cSourceGuard(listOf(listOf("def", "x", null, listOf("quote", listOf("vec-tail", "v")))))) != null -> {
             return "guard rejected quoted data"
         }
         else -> {

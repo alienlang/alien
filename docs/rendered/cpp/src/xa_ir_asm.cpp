@@ -1064,6 +1064,30 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
     return int64_t{175};
   } else if (al_equal(op, "vfmadd213ps-yyy")) {
     return int64_t{176};
+  } else if (al_equal(op, "vpsubq-yyy")) {
+    return int64_t{249};
+  } else if (al_equal(op, "vpand-yyy")) {
+    return int64_t{250};
+  } else if (al_equal(op, "vpmuludq-yyy")) {
+    return int64_t{251};
+  } else if (al_equal(op, "vpunpcklqdq-yyy")) {
+    return int64_t{252};
+  } else if (al_equal(op, "vpsrlq-yyi")) {
+    return int64_t{253};
+  } else if (al_equal(op, "vpsllq-yyi")) {
+    return int64_t{254};
+  } else if (al_equal(op, "vpshufd-yyi")) {
+    return int64_t{255};
+  } else if (al_equal(op, "vpbroadcastq-yx")) {
+    return int64_t{256};
+  } else if (al_equal(op, "vinserti128-yyxi")) {
+    return int64_t{257};
+  } else if (al_equal(op, "vextracti128-xyi")) {
+    return int64_t{258};
+  } else if (al_equal(op, "vmovq-xr")) {
+    return int64_t{259};
+  } else if (al_equal(op, "vmovq-rx")) {
+    return int64_t{260};
   } else {
     return xa_op_id_bad(op);
   }
@@ -3545,6 +3569,17 @@ template <typename A = AlVal>
       case int64_t{224}:
       case int64_t{225}:
       case int64_t{226}:
+      case int64_t{249}:
+      case int64_t{250}:
+      case int64_t{251}:
+      case int64_t{252}:
+      case int64_t{253}:
+      case int64_t{254}:
+      case int64_t{255}:
+      case int64_t{256}:
+      case int64_t{257}:
+      case int64_t{258}:
+      case int64_t{259}:
       {
         return nullptr;
       }
@@ -3605,6 +3640,7 @@ template <typename A = AlVal>
       case int64_t{148}:
       case int64_t{163}:
       case int64_t{177}:
+      case int64_t{260}:
       {
         return (al_nth(int64_t{1}, ins) == reg);
       }
@@ -4941,6 +4977,7 @@ template <typename A = AlVal>
       case int64_t{178}:
       case int64_t{235}:
       case int64_t{236}:
+      case int64_t{260}:
       {
         return sexp(int64_t{1});
       }
@@ -4968,6 +5005,7 @@ template <typename A = AlVal>
       case int64_t{79}:
       case int64_t{92}:
       case int64_t{140}:
+      case int64_t{259}:
       {
         return sexp(int64_t{2});
       }
@@ -5116,6 +5154,16 @@ template <typename A = AlVal>
       case int64_t{240}:
       case int64_t{241}:
       case int64_t{242}:
+      case int64_t{249}:
+      case int64_t{250}:
+      case int64_t{251}:
+      case int64_t{252}:
+      case int64_t{253}:
+      case int64_t{254}:
+      case int64_t{255}:
+      case int64_t{256}:
+      case int64_t{257}:
+      case int64_t{258}:
       {
         return nullptr;
       }
@@ -7604,20 +7652,170 @@ template <typename A = AlVal>
         );
       }
       case int64_t{152}:
-      {
-        return xa_gas_xx("  movdqa ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
       case int64_t{153}:
-      {
-        return xa_gas_xx("  punpckhqdq ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
       case int64_t{154}:
-      {
-        return xa_gas_xx("  paddd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
+      case int64_t{156}:
+      case int64_t{159}:
+      case int64_t{160}:
+      case int64_t{168}:
+      case int64_t{169}:
+      case int64_t{170}:
       case int64_t{179}:
+      case int64_t{181}:
+      case int64_t{184}:
+      case int64_t{185}:
+      case int64_t{192}:
+      case int64_t{193}:
+      case int64_t{194}:
+      case int64_t{195}:
+      case int64_t{198}:
+      case int64_t{199}:
+      case int64_t{200}:
+      case int64_t{201}:
+      case int64_t{202}:
+      case int64_t{203}:
+      case int64_t{204}:
+      case int64_t{205}:
+      case int64_t{206}:
+      case int64_t{208}:
+      case int64_t{209}:
+      case int64_t{240}:
+      case int64_t{241}:
+      case int64_t{242}:
       {
-        return xa_gas_xx("  paddb ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
+        return xa_gas_xx(
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{152}:
+                {
+                  return "  movdqa ";
+                }
+                case int64_t{153}:
+                {
+                  return "  punpckhqdq ";
+                }
+                case int64_t{154}:
+                {
+                  return "  paddd ";
+                }
+                case int64_t{156}:
+                {
+                  return "  pshufb ";
+                }
+                case int64_t{159}:
+                {
+                  return "  sha256msg1 ";
+                }
+                case int64_t{160}:
+                {
+                  return "  sha256msg2 ";
+                }
+                case int64_t{168}:
+                {
+                  return "  pxor ";
+                }
+                case int64_t{169}:
+                {
+                  return "  addps ";
+                }
+                case int64_t{170}:
+                {
+                  return "  mulps ";
+                }
+                case int64_t{179}:
+                {
+                  return "  paddb ";
+                }
+                case int64_t{181}:
+                {
+                  return "  pcmpgtb ";
+                }
+                case int64_t{184}:
+                {
+                  return "  minsd ";
+                }
+                case int64_t{185}:
+                {
+                  return "  maxsd ";
+                }
+                case int64_t{192}:
+                {
+                  return "  paddq ";
+                }
+                case int64_t{193}:
+                {
+                  return "  psubq ";
+                }
+                case int64_t{194}:
+                {
+                  return "  subpd ";
+                }
+                case int64_t{195}:
+                {
+                  return "  pand ";
+                }
+                case int64_t{198}:
+                {
+                  return "  subps ";
+                }
+                case int64_t{199}:
+                {
+                  return "  psubd ";
+                }
+                case int64_t{200}:
+                {
+                  return "  minps ";
+                }
+                case int64_t{201}:
+                {
+                  return "  minpd ";
+                }
+                case int64_t{202}:
+                {
+                  return "  maxps ";
+                }
+                case int64_t{203}:
+                {
+                  return "  maxpd ";
+                }
+                case int64_t{204}:
+                {
+                  return "  pcmpgtd ";
+                }
+                case int64_t{205}:
+                {
+                  return "  pmuludq ";
+                }
+                case int64_t{206}:
+                {
+                  return "  punpckldq ";
+                }
+                case int64_t{208}:
+                {
+                  return "  divpd ";
+                }
+                case int64_t{209}:
+                {
+                  return "  sqrtpd ";
+                }
+                case int64_t{240}:
+                {
+                  return "  sha1nexte ";
+                }
+                case int64_t{241}:
+                {
+                  return "  sha1msg1 ";
+                }
+                default: break;
+              }
+            }
+            return "  sha1msg2 ";
+          }(),
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins)
+        );
       }
       case int64_t{155}:
       {
@@ -7628,10 +7826,6 @@ template <typename A = AlVal>
           xa_xmm_name(al_nth(int64_t{2}, ins)),
           xa_cat3(", ", al_str(al_nth(int64_t{3}, ins)), "\n")
         );
-      }
-      case int64_t{156}:
-      {
-        return xa_gas_xx("  pshufb ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
       }
       case int64_t{157}:
       {
@@ -7653,14 +7847,6 @@ template <typename A = AlVal>
           ", xmm0\n"
         );
       }
-      case int64_t{159}:
-      {
-        return xa_gas_xx("  sha256msg1 ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{160}:
-      {
-        return xa_gas_xx("  sha256msg2 ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
       case int64_t{239}:
       {
         return xa_cat5(
@@ -7670,18 +7856,6 @@ template <typename A = AlVal>
           xa_xmm_name(al_nth(int64_t{2}, ins)),
           xa_cat3(", ", al_str(al_nth(int64_t{3}, ins)), "\n")
         );
-      }
-      case int64_t{240}:
-      {
-        return xa_gas_xx("  sha1nexte ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{241}:
-      {
-        return xa_gas_xx("  sha1msg1 ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{242}:
-      {
-        return xa_gas_xx("  sha1msg2 ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
       }
       case int64_t{243}:
       {
@@ -7804,32 +7978,11 @@ template <typename A = AlVal>
           "\n"
         );
       }
-      case int64_t{168}:
-      {
-        return xa_gas_xx("  pxor ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{169}:
-      {
-        return xa_gas_xx("  addps ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{170}:
-      {
-        return xa_gas_xx("  mulps ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
       case int64_t{171}:
       {
         return xa_gas_ym(
           "  vpmovsxdq ",
           "xmmword ptr ",
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins)
-        );
-      }
-      case int64_t{172}:
-      {
-        return xa_gas_yyy(
-          "  vpaddq ",
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           al_nth(int64_t{3}, ins)
@@ -7845,28 +7998,43 @@ template <typename A = AlVal>
           "\n"
         );
       }
+      case int64_t{172}:
       case int64_t{174}:
-      {
-        return xa_gas_yyy(
-          "  vpor ",
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins)
-        );
-      }
       case int64_t{175}:
-      {
-        return xa_gas_yyy(
-          "  vfmadd213pd ",
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins)
-        );
-      }
       case int64_t{176}:
+      case int64_t{212}:
+      case int64_t{213}:
       {
         return xa_gas_yyy(
-          "  vfmadd213ps ",
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{172}:
+                {
+                  return "  vpaddq ";
+                }
+                case int64_t{174}:
+                {
+                  return "  vpor ";
+                }
+                case int64_t{175}:
+                {
+                  return "  vfmadd213pd ";
+                }
+                case int64_t{176}:
+                {
+                  return "  vfmadd213ps ";
+                }
+                case int64_t{212}:
+                {
+                  return "  vsubpd ";
+                }
+                default: break;
+              }
+            }
+            return "  vdivpd ";
+          }(),
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           al_nth(int64_t{3}, ins)
@@ -7888,96 +8056,6 @@ template <typename A = AlVal>
           ", xmmword ptr [rip + ",
           xa_gas_lbl(al_nth(int64_t{2}, ins)),
           "]\n"
-        );
-      }
-      case int64_t{181}:
-      {
-        return xa_gas_xx("  pcmpgtb ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{184}:
-      {
-        return xa_gas_xx("  minsd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{185}:
-      {
-        return xa_gas_xx("  maxsd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{192}:
-      {
-        return xa_gas_xx("  paddq ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{193}:
-      {
-        return xa_gas_xx("  psubq ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{194}:
-      {
-        return xa_gas_xx("  subpd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{195}:
-      {
-        return xa_gas_xx("  pand ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{198}:
-      {
-        return xa_gas_xx("  subps ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{199}:
-      {
-        return xa_gas_xx("  psubd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{200}:
-      {
-        return xa_gas_xx("  minps ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{201}:
-      {
-        return xa_gas_xx("  minpd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{202}:
-      {
-        return xa_gas_xx("  maxps ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{203}:
-      {
-        return xa_gas_xx("  maxpd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{204}:
-      {
-        return xa_gas_xx("  pcmpgtd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{205}:
-      {
-        return xa_gas_xx("  pmuludq ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{206}:
-      {
-        return xa_gas_xx("  punpckldq ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{208}:
-      {
-        return xa_gas_xx("  divpd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{209}:
-      {
-        return xa_gas_xx("  sqrtpd ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
-      }
-      case int64_t{212}:
-      {
-        return xa_gas_yyy(
-          "  vsubpd ",
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins)
-        );
-      }
-      case int64_t{213}:
-      {
-        return xa_gas_yyy(
-          "  vdivpd ",
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins)
         );
       }
       case int64_t{214}:
@@ -8033,6 +8111,8 @@ template <typename A = AlVal>
     return xa_gas_inst_low(op, ins);
   } else if (op < int64_t{120}) {
     return xa_gas_inst_mid(op, ins);
+  } else if (op >= int64_t{249}) {
+    return xa_gas_avx2_int(op, ins);
   } else {
     return xa_gas_inst_high(op, ins);
   }

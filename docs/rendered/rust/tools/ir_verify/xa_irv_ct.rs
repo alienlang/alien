@@ -514,7 +514,7 @@ pub fn xcb_stack_load(st: Val, off: i64, w: i64, signed_p: bool) -> Val {
     } else {
         let s = xav_list_any_p(
             (|a: i64| -> bool {
-                (!(xct_s(xcb_slot(st, a))).is_none())
+                (!((xct_s(xcb_slot(st, a))).is_none()))
             }),
             sp
         );
@@ -1026,7 +1026,7 @@ pub fn xcb_hp_fresh_norm(c: XaiCfgMap, st0: Val, st: Val, ins: Val, idx: i64) ->
 /// the result is exactly that 0/1 bit (the stale upper bits and their taint are discarded), else a zero extension.
 pub fn xcb_movzx8(st: Val, d: i64) -> Val {
     let e = (al_at(st, 3)).get(concat("lb", d.to_string()));
-    if (pairp(e) && (!(xcb_vn(st, d)).is_none()) && (head(e) == xcb_vn(st, d))) {
+    if (pairp(e) && (!((xcb_vn(st, d)).is_none())) && (head(e) == xcb_vn(st, d))) {
         xct_zext(tail(e), 1)
     } else {
         xct_zext(xcb_reg(st, d), 8)
@@ -1465,7 +1465,7 @@ pub fn xcb_step_simd(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let fl = xcb_simd_float_p(op);
     let three = xcb_simd_three_p(op);
     let d = al_wrap((16 + nth(1, ins)));
-    let avs = (if (op == 79) { vec![xcb_reg(st, nth(2, ins))] } else { (if ((op == 80) || (op == 84) || (op == 132) || (op == 93)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if (op == 92) { vec![xcb_reg(st, d), xcb_reg(st, nth(2, ins))] } else { (if (op == 94) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, d)] } else { (if ((op == 152) ||
+    let avs = (if ((op == 79) || (op == 259)) { vec![xcb_reg(st, nth(2, ins))] } else { (if ((op == 80) || (op == 84) || (op == 132) || (op == 93) || (op == 260)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if (op == 92) { vec![xcb_reg(st, d), xcb_reg(st, nth(2, ins))] } else { (if (op == 94) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, d)] } else { (if ((op == 152) ||
         (op == 164) ||
         (op == 165) ||
         (op == 166) ||
@@ -1475,7 +1475,12 @@ pub fn xcb_step_simd(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (op == 133) ||
         (op == 214) ||
         (op == 225) ||
-        (op == 226)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if (op == 220) { vec![xcb_reg(st, d)] } else { (if al_truthy(&(xcb_fma_p(op))) { vec![
+        (op == 226) ||
+        (op == 253) ||
+        (op == 254) ||
+        (op == 255) ||
+        (op == 256) ||
+        (op == 258)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if (op == 220) { vec![xcb_reg(st, d)] } else { (if al_truthy(&(xcb_fma_p(op))) { vec![
         xcb_reg(st, d),
         xcb_reg(st, al_wrap((16 + nth(2, ins)))),
         xcb_reg(st, al_wrap((16 + nth(3, ins))))
@@ -1500,12 +1505,16 @@ pub fn xcb_step_simd(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         c
     };
-    let dst = (if ((op == 80) || (op == 84) || (op == 132) || (op == 93)) { nth(1, ins) } else { d });
+    let dst = if ((op == 80) || (op == 84) || (op == 132) || (op == 93) || (op == 260)) {
+        nth(1, ins)
+    } else {
+        d
+    };
     if (op == 91) {
         (c1, xcb_set_flags(st, xct_s(r), None), 0, None)
     } else if (op == 94) {
         (c1, xcb_set(st, dst, xct_join(head(avs2), nth(1, avs2))), 0, None)
-    } else if ((op == 79) || (op == 80) || (op == 152) || (op == 164)) {
+    } else if ((op == 79) || (op == 80) || (op == 152) || (op == 164) || (op == 259) || (op == 260)) {
         (c1, xcb_set(st, dst, head(avs2)), 0, None)
     } else {
         (c1, xcb_set(st, dst, r), 0, None)
@@ -1584,7 +1593,31 @@ pub fn xcb_simd_three_p(op: i64) -> bool {
         (|x: i64| -> bool {
             (x == op)
         }),
-        vec![108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213]
+        vec![
+            108,
+            109,
+            110,
+            113,
+            123,
+            124,
+            125,
+            129,
+            130,
+            131,
+            161,
+            162,
+            172,
+            174,
+            175,
+            176,
+            212,
+            213,
+            249,
+            250,
+            251,
+            252,
+            257
+        ]
     )
 }
 
@@ -1644,7 +1677,14 @@ pub fn xcb_simd_op_p(op: i64) -> bool {
                     239,
                     240,
                     241,
-                    242
+                    242,
+                    253,
+                    254,
+                    255,
+                    256,
+                    258,
+                    259,
+                    260
                 ]
             )
         )
@@ -2904,7 +2944,7 @@ pub fn xcb_read_dump(path: String) -> Val {
             );
             if (!(vecp(pr) && al_eq(al_at(pr, 0), sym("ok")))) {
                 (None, None, concat("parse error in ", path, ": ", (al_at(pr, 1)).to_string()))
-            } else if ((al_at(pr, 1)).is_none() || (!(tail(al_at(pr, 1))).is_none())) {
+            } else if ((al_at(pr, 1)).is_none() || (!((tail(al_at(pr, 1))).is_none()))) {
                 (None, None, concat("expected exactly one form in ", path))
             } else {
                 (true, head(al_at(pr, 1)), None)

@@ -198,7 +198,7 @@ private func xacFsTrapModeErr(_ opts: XacOpts) -> Any {
     if (tm == nil || tm == "inline") {
         return nil
     } else if (tm == "extern" ||
-        (xacStartsWithP(tm, "sym:") != nil && Int64(tm.count) > 4 && !(xacHasBadPathCtrlP(tm) != nil))) {
+        ((xacStartsWithP(tm, "sym:")) != nil && Int64(tm.count) > 4 && !(xacHasBadPathCtrlP(tm) != nil))) {
         if opts["out-obj"] == nil {
             return "--trap-mode " + tm + " requires --out-obj"
         } else if (opts["bin"] != nil || opts["out-bin"] != nil) {
@@ -345,7 +345,7 @@ private func xacFsCheckOutPaths(_ specs: [[Any]]) -> Any {
                 return "Security error: refusing symlinked " + flag + " path: " + shit
             } else if ({
                 let st = xacTryStat(outP)
-                return (st != nil && nth(3, st) != nil)
+                return (st != nil && (nth(3, st)) != nil)
             }()) != nil {
                 return flag + " path is a directory: " + outP
             } else {
@@ -606,7 +606,7 @@ private func xacFsCheckStagedFiles(_ staged: [[Any]]) -> Any {
 private func xacFsPublishStaged(_ staged: [[Any]]) -> Any {
     if staged == nil {
         return nil
-    } else if !(sysRename(staged.0[3], staged.0[2]) != nil) {
+    } else if !((sysRename(staged.0[3], staged.0[2])) != nil) {
         return "could not publish output: " + staged.0[2]
     } else {
         return xacFsPublishStaged(staged.1)
@@ -662,7 +662,7 @@ private func xacFsExecStaged(_ opts: XacOpts, _ compiler: String, _ irvBin: Any,
                 return xacErr(missErr)
             }
         } else {
-            let mirPath = (tmpMir != nil || xacFsFindStaged(staged, "emit-mir") != nil)
+            let mirPath = (tmpMir != nil || (xacFsFindStaged(staged, "emit-mir")) != nil)
             let ivRes = (opts["verify-ir"] != nil ? xacFsRunIrVerify(opts, irvBin, mirPath, t0) : (true, 0))
             if ivRes.0 == nil {
                 xacFsRmDirs(allDirs)
@@ -701,7 +701,7 @@ func xacDispatchFreestanding(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) ->
                     e(xacErrOpts(opts, "verify-ir", e, 1, t0)),
                     (irvBin((opts["verify-ir"] != nil ? xacResolveIrVerifyBin(opts, selfDir) : (true, nil))))(),
                     ({
-                        let tErr = (xacFsCheckToolAlias(specs, compiler, "compiler") != nil ||
+                        let tErr = ((xacFsCheckToolAlias(specs, compiler, "compiler")) != nil ||
                             (stringp(irvBin) ? xacFsCheckToolAlias(specs, irvBin, "ir verifier") : nil) != nil)
                         if tErr != nil {
                             return xacErrOpts(opts, "compile", tErr, 1, t0)
@@ -848,6 +848,15 @@ func xacLeanAlienSPreErr(_ opts: XacOpts) -> Any {
         return ("lean", "--lean --alien-s accepts only --out (got " + opts["lean-out-flag"] + ")")
     } else if (outP != nil && (Int64(outP.count) == 0 || xacHasBadPathCtrlP(outP) != nil)) {
         return ("lean", "invalid --out path: " + outP)
+    } else if (outP != nil && !(opts["check"] != nil) && xacPathSymlinkHit(outP) != nil) {
+        return ("lean", "Security error: refusing symlinked --out path: " + xacPathSymlinkHit(outP))
+    } else if (outP != nil &&
+        !(opts["check"] != nil) &&
+        ({
+            let st = xacTryStat(outP)
+            return (st != nil && (nth(3, st)) != nil)
+        }()) != nil) {
+        return ("lean", "--out path is a directory: " + outP)
     } else if (fileP != nil && outP != nil && xacFsPathsAliasP(fileP, outP)) {
         return ("lean", "path alias: --file and --out refer to the same path (" + fileP + ")")
     } else if (srcs != nil && outP != nil && (xacLeanSourcesAliasErr(srcs, outP)) != nil) {
@@ -927,7 +936,7 @@ func xacDoLeanAlienS(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
                     let out = nth(1, ex)
                     let err = nth(2, ex)
                     let nrc = xacNormRc(rc)
-                    let label = (xacOrigLabel(opts, "file") != nil || "" != nil)
+                    let label = ((xacOrigLabel(opts, "file")) != nil || "" != nil)
                     if opts["json"] != nil {
                         if rc == 0 {
                             print(bytesConcat(

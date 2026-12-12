@@ -69,7 +69,8 @@ func xafT15PimplHdrP(_ a0: [Any], _ a1: [Any]) -> Bool {
                         pairp(a0[1].1) &&
                         ({
                             let vset = xafT15BareTyvarSet(a0[1], [:])
-                            return (vset != nil && xafAnyP(a1[1].1, { (it) in xafT15NodeUsesVarP(xafItemNode(it), vset) }) != nil)
+                            return (vset != nil &&
+                                (xafAnyP(a1[1].1, { (it) in xafT15NodeUsesVarP(xafItemNode(it), vset) })) != nil)
                         }()) != nil)))
         }()) != nil)
 }
@@ -77,7 +78,7 @@ func xafT15PimplHdrP(_ a0: [Any], _ a1: [Any]) -> Bool {
 /// True when a trait or impl form is N-ary (>= 2 type arguments) or carries `:type` associated-type entries,
 /// preventing macro folding inside its members while preserving Wave-T11 unary folding behavior.
 func xafT15NoFoldTraitImplP(_ hn: String, _ hdr: [[Any]], _ members: [[Any]]) -> Bool {
-    return (xafAnyP(members, { (it) in xafT15AssocEntryP(xafItemNode(it)) }) != nil ||
+    return ((xafAnyP(members, { (it) in xafT15AssocEntryP(xafItemNode(it)) })) != nil ||
         ({
             let appIt = ((hn == "impl" && pairp(hdr.1)) ? cadr(hdr) : hdr.0)
             let appNd = xafItemNode(appIt)
@@ -145,7 +146,7 @@ func xafT15XformRecordType(_ nd: Any?, _ items: Any?, _ bound: Any?, _ flags: An
     let args = items.1
     let (chg, args2) = xafT15XformRecArgs(args, bound, flags, nil, nil)
     let newArgs = (chg != nil ? args2 : args)
-    let wrapP = (!(chg != nil) && pairp(args) && pairp(args.1) && xafNodeOverColP(nd, src, 88) != nil)
+    let wrapP = (!(chg != nil) && pairp(args) && pairp(args.1) && (xafNodeOverColP(nd, src, 88)) != nil)
     if (chg != nil || wrapP != nil) {
         return (true, xafT15MkRecNode((hdIt, newArgs), nd[2]))
     } else {
@@ -169,11 +170,12 @@ func xafT15XformWhereHdr(_ hdrNd: Any?, _ bound: Any?) -> Any? {
     if !(hdrNd[0] == "list" && pairp(hdrNd[1])) {
         return (nil, hdrNd)
     } else {
-        let (_pre, wIt, ctrs) = xafT15SplitWhere(hdrNd[1], nil)
-        if (wIt != nil &&
+        let (pre, wIt, ctrs) = xafT15SplitWhere(hdrNd[1], nil)
+        if (pairp(pre) &&
+            wIt != nil &&
             pairp(ctrs) &&
-            (xafNodeOverColP(hdrNd, bound["__xaf_src__"], 80) != nil ||
-                xafT18bTraitHdrChangeP(ctrs, bound) != nil)) {
+            ((xafNodeOverColP(hdrNd, bound["__xaf_src__"], 80)) != nil ||
+                (xafT18bTraitHdrChangeP(ctrs, bound)) != nil)) {
             return (true, xafT15MkWhereHdrNode(hdrNd[1], hdrNd[2]))
         } else {
             return (nil, hdrNd)
@@ -243,8 +245,16 @@ func xafT15EmitWhereHdr(_ src: Any?, _ nd: Any?, _ col: Any?) -> Any? {
         return "(" + sub(inl, 1, Int64(inl.count)) + ")"
     } else {
         let (pre, wIt, ctrs) = xafT15SplitWhere(items, nil)
-        let preInl = xafEmitInlineArgs(src, pre, col + 1, nil)
-        let preS = (preInl != nil ? sub(preInl, 1, Int64(preInl.count)) : xafEmitLinesLoop(src, pre, col + 2, nil))
+        let preInl = (pre == nil ? nil : xafEmitInlineArgs(src, pre, col + 1, nil))
+        let preS = ({
+            if pre == nil {
+                return ""
+            } else if (preInl != nil && Int64(preInl.count) > 0) {
+                return sub(preInl, 1, Int64(preInl.count))
+            } else {
+                return xafEmitLinesLoop(src, pre, col + 2, nil)
+            }
+        }())
         let wS = xafEmitItemBody(src, wIt, col + 2)
         let c0 = ctrs.0
         let onSameCol = col + 3 + Int64(preS.count) + Int64(wS.count)
@@ -295,6 +305,11 @@ private func xafStT15Traits() -> Any? {
             "t15-where-long-wraps-under-first",
             "(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n" + "  (convert (convert x)))\n",
             "(def (transform-seq-values a b c :where (Convert a b)\n" + "                                        (Convert b c)\n" + "                                        (Show a)\n" + "                                        (Show c))\n" + "  ((x a)) -> c\n" + "  (convert (convert x)))\n",
+            all
+        ),
+        xafStUnchanged(
+            "t15-where-empty-prefix-malformed-no-corrupt",
+            "(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n",
             all
         ),
         xafStUnchanged(

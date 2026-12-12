@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 223 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -104,6 +104,20 @@ def xa_be_wasm_epi(fx, mc, acc):
         else:
             return a1
 
+# True when runtime callee `nm` is a non-recursive fatal error leaf (bounded one-shot exit depth, safe for `noframe-nat`).
+# local
+def xa_be_wasm_nf_fatal_rt_p(nm):
+    return (
+        al_equal(nm, "rt_err_i64_val") or
+        (
+            al_equal(nm, "rt_err_not_num") or
+            (
+                al_equal(nm, "rt_err_type") or
+                (al_equal(nm, "rt_err_pair") or al_equal(nm, "rt_wasm_error_str"))
+            )
+        )
+    )
+
 # Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
 # Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
 def xa_be_wasm_nf_scan_insts(insts, i, n, cold_p, known, nogc, ab, ac, hb, hc):
@@ -117,7 +131,11 @@ def xa_be_wasm_nf_scan_insts(insts, i, n, cold_p, known, nogc, ab, ac, hb, hc):
         else:
             dir_p = (al_equal(op, "call") or (al_equal(op, "call.u") or al_equal(op, "call.rt")))
             nm = (xa_air_v_callee_name(xa_air_inst_args(ins)) if al_truthy(dir_p) else None)
-            rt_leaf = ((xa_be_wasm_rt_nogc_p(nm) if stringp(nm) else None) if al_equal(op, "call.rt") else None)
+            rt_leaf = (
+                (al_or(xa_be_wasm_rt_nogc_p(nm), lambda: xa_be_wasm_nf_fatal_rt_p(nm)) if stringp(nm) else None)
+                if al_equal(op, "call.rt")
+                else None
+            )
             known_p = ((stringp(nm) and al_bool((not (known.get(nm) is None)))) if al_truthy(dir_p) else None)
             cwrap_sp = (xa_be_wasm_safepoint_p(ins, nogc) if al_truthy(cold_p) else None)
             ab1 = (

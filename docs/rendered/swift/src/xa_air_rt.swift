@@ -251,7 +251,7 @@ func xaAirRtStSetLoops(_ st: Any?, _ loops: Any?) -> Any? {
 /// Probes prefixed numeric candidates until finding an unused SSA value or block name.
 func xaAirRtFreshNameLoop(_ pfx: Any?, _ id: Any?, _ used: Any?) -> Any? {
     let cand = pfx + String(id)
-    if xaSbHasP(cand, used) != nil {
+    if (xaSbHasP(cand, used)) != nil {
         return xaAirRtFreshNameLoop(pfx, id + 1, used)
     } else {
         return [cand, id + 1, xaSbPut(cand, true, used)]
@@ -1046,8 +1046,8 @@ func xaAirRtConstTrueP(_ form: Any?) -> Any? {
     if (pairp(form) &&
         xaAirProperListP(form) != nil &&
         xaListLen(form) == 3 &&
-        xaAirRtIntLitP(nth(1, form)) != nil &&
-        xaAirRtIntLitP(nth(2, form)) != nil) {
+        (xaAirRtIntLitP(nth(1, form))) != nil &&
+        (xaAirRtIntLitP(nth(2, form))) != nil) {
         let hd = xaAirRtKwStr(form.0)
         return ((hd == "==" && nth(1, form) == nth(2, form)) ||
             (hd == "!=" && !(nth(1, form) == nth(2, form))))
@@ -1133,11 +1133,11 @@ func xaAirRtPeelI64Const(_ expr: Any?, _ acc: Any?) -> Any? {
         let hd = xaAirRtKwStr(expr.0)
         let a = nth(1, expr)
         let b = nth(2, expr)
-        if (hd == "+" && xaAirRtIntLitP(b) != nil && xaAirRtDispOkP(acc + b) != nil) {
+        if (hd == "+" && xaAirRtIntLitP(b) != nil && (xaAirRtDispOkP(acc + b)) != nil) {
             return xaAirRtPeelI64Const(a, acc + b)
-        } else if (hd == "+" && xaAirRtIntLitP(a) != nil && xaAirRtDispOkP(acc + a) != nil) {
+        } else if (hd == "+" && xaAirRtIntLitP(a) != nil && (xaAirRtDispOkP(acc + a)) != nil) {
             return xaAirRtPeelI64Const(b, acc + a)
-        } else if (hd == "-" && xaAirRtIntLitP(b) != nil && xaAirRtDispOkP(acc - b) != nil) {
+        } else if (hd == "-" && xaAirRtIntLitP(b) != nil && (xaAirRtDispOkP(acc - b)) != nil) {
             return xaAirRtPeelI64Const(a, acc - b)
         } else {
             return (expr, acc)
@@ -1169,8 +1169,8 @@ func xaAirRtPeelBase(_ baseForm: Any?) -> Any? {
             }
         } else if (hd == "ptr+" &&
             n == 3 &&
-            xaAirRtIntLitP(nth(2, baseForm)) != nil &&
-            xaAirRtDispOkP(nth(2, baseForm)) != nil) {
+            (xaAirRtIntLitP(nth(2, baseForm))) != nil &&
+            (xaAirRtDispOkP(nth(2, baseForm))) != nil) {
             return (nth(1, baseForm), nth(2, baseForm))
         } else {
             return (baseForm, 0)
@@ -1226,7 +1226,7 @@ func xaAirRtFoldMem(_ mty: Any?, _ baseForm: Any?, _ offForm: Any?) -> Any? {
     let k1 = op.1
     let tot = k0 + k1
     let sc = xaAirRtNativeSibScale(mty)
-    if (xaAirRtIntLitP(o0) != nil && xaAirRtDispOkP(o0 + tot) != nil) {
+    if (xaAirRtIntLitP(o0) != nil && (xaAirRtDispOkP(o0 + tot)) != nil) {
         let cdisp = o0 + tot
         if (sc > 0 &&
             pairp(b0) &&
@@ -1234,7 +1234,7 @@ func xaAirRtFoldMem(_ mty: Any?, _ baseForm: Any?, _ offForm: Any?) -> Any? {
             xaListLen(b0) == 2 &&
             xaAirRtKwStr(b0.0) == "i64->ptr" &&
             pairp(nth(1, b0)) &&
-            xaAirProperListP(nth(1, b0)) != nil &&
+            (xaAirProperListP(nth(1, b0))) != nil &&
             xaListLen(nth(1, b0)) == 3 &&
             xaAirRtKwStr((nth(1, b0)).0) == "+") {
             let a1 = nth(1, nth(1, b0))
@@ -1251,14 +1251,14 @@ func xaAirRtFoldMem(_ mty: Any?, _ baseForm: Any?, _ offForm: Any?) -> Any? {
             }())
             if idx2 != nil {
                 let bp2 = xaAirRtPeelBase(["i64->ptr", a1])
-                if xaAirRtDispOkP(cdisp + bp2.1) != nil {
+                if (xaAirRtDispOkP(cdisp + bp2.1)) != nil {
                     return ["loadx", bp2.0, idx2, sc, cdisp + bp2.1]
                 } else {
                     return ["load", b0, cdisp]
                 }
             } else if (idx1 != nil && symbolp(a2)) {
                 let bp2 = xaAirRtPeelBase(["i64->ptr", a2])
-                if xaAirRtDispOkP(cdisp + bp2.1) != nil {
+                if (xaAirRtDispOkP(cdisp + bp2.1)) != nil {
                     return ["loadx", bp2.0, idx1, sc, cdisp + bp2.1]
                 } else {
                     return ["load", b0, cdisp]
@@ -1303,7 +1303,7 @@ func xaAirRtStepCond(_ condE: Any?, _ tb: Any?, _ targs: Any?, _ fb: Any?, _ far
             return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(tb, targs, st))
         } else if (hd == "and" && n == 2) {
             return xaAirRtStepCond(nth(1, condE), tb, targs, fb, fargs, kstk, st)
-        } else if (hd == "and" && n >= 3 && xaAirRtB1ExprP(nth(1, condE)) != nil) {
+        } else if (hd == "and" && n >= 3 && (xaAirRtB1ExprP(nth(1, condE))) != nil) {
             let brm = xaAirRtFreshBlk("ca_", st)
             let mid = brm.0
             let restE = (n == 3 ? nth(2, condE) : ("and", condE.1.1))
@@ -1320,7 +1320,7 @@ func xaAirRtStepCond(_ condE: Any?, _ tb: Any?, _ targs: Any?, _ fb: Any?, _ far
             return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(fb, fargs, st))
         } else if (hd == "or" && n == 2) {
             return xaAirRtStepCond(nth(1, condE), tb, targs, fb, fargs, kstk, st)
-        } else if (hd == "or" && n >= 3 && xaAirRtB1ExprP(nth(1, condE)) != nil) {
+        } else if (hd == "or" && n >= 3 && (xaAirRtB1ExprP(nth(1, condE))) != nil) {
             let brm = xaAirRtFreshBlk("co_", st)
             let mid = brm.0
             let restE = (n == 3 ? nth(2, condE) : ("or", condE.1.1))
@@ -1346,7 +1346,7 @@ func xaAirRtTcSlotTy(_ sname: Any?) -> Any? {
     let info = xaAirTcSlotInfo(sname)
     if info == nil {
         fatalError("xa-air-rt: unknown TC slot " + sname)
-    } else if nth(1, info) != nil {
+    } else if (nth(1, info)) != nil {
         return "val"
     } else {
         return "i64"
@@ -1644,7 +1644,7 @@ func xaAirRtSPutW(_ w: Any?, _ off: Any?, _ mode: Any?, _ ptr: Any?, _ len: Any?
             return -1
         }
     }())
-    let litP = (vmax >= 0 && xaAirRtSImmFitsP(val, vmax) != nil)
+    let litP = (vmax >= 0 && (xaAirRtSImmFitsP(val, vmax)) != nil)
     let specs = ((vmax >= 0 && !(litP != nil)) ? xaAppendFast(ispecs, [["l.ugt", val, ["imm-i", vmax]]]) : ispecs)
     let st1 = (specs == nil ? st : xaAirRtSGuarded(specs, st))
     let ad = xaAirRtSAddr(ptr, idx, off, st1)
@@ -1674,7 +1674,7 @@ func xaAirRtSMmioChecked(_ w: Any?, _ mode: Any?, _ len: Any?, _ base: Any?, _ i
             fatalError("xa-air-rt: invalid MMIO width")
         }
     }())
-    let nativeP = (xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))) != nil ? fatalError("Alien-S: MMIO is not supported on wasm32") : true)
+    let nativeP = ((xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) != nil ? fatalError("Alien-S: MMIO is not supported on wasm32") : true)
     let vmax = ({
         if w == 1 {
             return 255
@@ -1687,7 +1687,7 @@ func xaAirRtSMmioChecked(_ w: Any?, _ mode: Any?, _ len: Any?, _ base: Any?, _ i
         }
     }())
     let bchecks = xaAirRtSIdxSpecs(mode, len, idx, w)
-    let vchecks = ((val != nil && vmax >= 0 && !(xaAirRtSImmFitsP(val, vmax) != nil)) ? xaAppendFast(bchecks, [["l.ugt", val, ["imm-i", vmax]]]) : bchecks)
+    let vchecks = ((val != nil && vmax >= 0 && !((xaAirRtSImmFitsP(val, vmax)) != nil)) ? xaAppendFast(bchecks, [["l.ugt", val, ["imm-i", vmax]]]) : bchecks)
     if mask == 0 {
         if vchecks == nil {
             return st
@@ -1716,13 +1716,13 @@ private func xaAirRtIsaAttrs(_ kind: Any?, _ sysreg: Any?, _ st: Any?) -> Any? {
     let chain = xaAirRtTargetChain(xaAirRtStTarget(st))
     let _tgt = ({
         if arch == "x64" {
-            if xaAirRtInListP("x86-64", chain) != nil {
+            if (xaAirRtInListP("x86-64", chain)) != nil {
                 return true
             } else {
                 fatalError("Alien-S: x86-64 ISA intrinsic " + kind + " is not supported on this target")
             }
         } else if arch == "a64" {
-            if xaAirRtInListP("aarch64", chain) != nil {
+            if (xaAirRtInListP("aarch64", chain)) != nil {
                 return true
             } else {
                 fatalError("Alien-S: AArch64 ISA intrinsic " + kind + " is not supported on this target")
@@ -1778,7 +1778,7 @@ func xaAirRtSMmioPut(_ extra: Any?, _ vals: Any?, _ st: Any?) -> Any? {
 func xaAirRtSAtomicChecked(_ extra: Any?, _ len: Any?, _ base: Any?, _ idx: Any?, _ st: Any?) -> Any? {
     let alP = extra.0
     let mode = xaAirRtKwStr(extra.1)
-    let _chk = (xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))) != nil ? fatalError("Alien-S: atomic slice ops are not supported on wasm32") : true)
+    let _chk = ((xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) != nil ? fatalError("Alien-S: atomic slice ops are not supported on wasm32") : true)
     let bchecks = xaAirRtSIdxSpecs(mode, len, idx, 8)
     if alP != nil {
         if bchecks == nil {
@@ -1889,7 +1889,7 @@ func xaAirRtSCallLeaf(_ callee: Any?, _ vals: Any?, _ st: Any?) -> Any? {
 
 /// Emits a volatile load after rejecting wasm32 targets.
 private func xaAirRtEmitLoadVol(_ mty: Any?, _ vals: Any?, _ st: Any?) -> Any? {
-    let _chk = (xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))) != nil ? fatalError("Alien-S: MMIO is not supported on wasm32") : true)
+    let _chk = ((xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) != nil ? fatalError("Alien-S: MMIO is not supported on wasm32") : true)
     return xaAirRtEmit1(
         "lv_",
         mty,
@@ -2095,7 +2095,7 @@ func xaAirRtFinishExprCall(_ kind: Any?, _ extra: Any?, _ vals: Any?, _ st: Any?
         let vty = (nth(0, vals)).1
         if !(xaAirVVecTypeP(vty) != nil) {
             fatalError("xa-air-rt: vred expects a (vec ELEM LANES) operand")
-        } else if (xaAirVFloatTypeP(nth(1, vty)) != nil && (extra == "and" || extra == "or" || extra == "xor")) {
+        } else if ((xaAirVFloatTypeP(nth(1, vty))) != nil && (extra == "and" || extra == "or" || extra == "xor")) {
             fatalError("xa-air-rt: vred and/or/xor needs integer lanes")
         } else {
             return xaAirRtEmit1(
@@ -2785,7 +2785,7 @@ func xaAirRtStepExpr(_ form: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
                 return xaAirRtApplyKVal((fr.1, "f64"), kstk, st)
             }
         } else if hd == "arch-id" {
-            let aid = (xaAirRtInListP("aarch64", xaAirRtTargetChain(xaAirRtStTarget(st))) != nil ? 1 : 0)
+            let aid = ((xaAirRtInListP("aarch64", xaAirRtTargetChain(xaAirRtStTarget(st)))) != nil ? 1 : 0)
             return xaAirRtApplyKVal((["imm-i", aid], "i64"), kstk, st)
         } else if hd == "alloca" {
             let sz = nth(1, form)
@@ -2913,9 +2913,9 @@ private func xaAirRtStepExprAlu(_ hd: Any?, _ form: Any?, _ kstk: Any?, _ st: An
         return xaAirRtEvalArgs("ptr+", nil, [nth(1, form), nth(2, form)], nil, kstk, st)
     } else if hd == "select" {
         if (xaListLen(form) == 4 &&
-            xaAirRtB1ExprP(nth(1, form)) != nil &&
-            xaAirRtIntLitP(nth(2, form)) != nil &&
-            xaAirRtIntLitP(nth(3, form)) != nil &&
+            (xaAirRtB1ExprP(nth(1, form))) != nil &&
+            (xaAirRtIntLitP(nth(2, form))) != nil &&
+            (xaAirRtIntLitP(nth(3, form))) != nil &&
             nth(2, form) == 1 &&
             nth(3, form) == 0) {
             return xaAirRtEvalArgs("ty-unop", ("l.zext", "i64"), [nth(1, form)], nil, kstk, st)
@@ -3122,7 +3122,7 @@ private func xaAirRtStepExprSimd(_ hd: Any?, _ form: Any?, _ kstk: Any?, _ st: A
     } else if hd == "vzero" {
         let vty = xaAirRtParseTy(nth(1, form))
         let chk = (xaAirVVecTypeP(vty) != nil ? true : fatalError("xa-air-rt: vzero expects (vec ELEM LANES)"))
-        let z = (xaAirVFloatTypeP(nth(1, vty)) != nil ? ["imm-f", "0.0"] : ["imm-i", 0])
+        let z = ((xaAirVFloatTypeP(nth(1, vty))) != nil ? ["imm-f", "0.0"] : ["imm-i", 0])
         let res = xaAirRtEmit1("vz_", vty, "v.broadcast", [["imm-type", vty], z], st)
         return xaAirRtApplyKVal(res.0, kstk, res.1)
     } else if hd == "vmask" {
@@ -3152,7 +3152,7 @@ private func xaAirRtStepExprSimd(_ hd: Any?, _ form: Any?, _ kstk: Any?, _ st: A
             return xaAirRtEvalArgs("vget", (xaAirRtParseTy(nth(1, form)), k), [nth(2, form)], nil, kstk, st)
         }
     } else {
-        fatalError("xa-air-rt: unsupported expr op " + (stringp(hd) ? hd : formatSexp(form)))
+        fatalError("xa-air-rt: unsupported expr op " + ((stringp(hd) ? hd : formatSexp(form))))
     }
 }
 
@@ -3236,7 +3236,7 @@ func xaAirRtStepStmt(_ form: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
                 let attrs = xaAirRtIsaAttrs(kind, nil, st)
                 return xaAirRtEvalArgs("let-mv", [bs, "l.isa", nil, attrs], expr.1.1, true, kstk1, st)
             } else {
-                fatalError("xa-air-rt: unsupported let-mv expr " + (stringp(ehd) ? ehd : formatSexp(expr)))
+                fatalError("xa-air-rt: unsupported let-mv expr " + ((stringp(ehd) ? ehd : formatSexp(expr))))
             }
         } else if hd == "set!" {
             let nm = xaAirIdentStr(nth(1, form))

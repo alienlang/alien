@@ -211,7 +211,7 @@ pub fn xa_mod_uses_loop(stk: Val, acc: Val) -> Val {
         } else {
             let h = head(x);
             let nm = (if (symbolp(h) && (!h.is_none())) { string_downcase(h.to_string()) } else { None });
-            let acc2 = if (nm.is_none() || (!(xa_sb_has_p(nm, bnd)).is_none())) {
+            let acc2 = if (nm.is_none() || (!((xa_sb_has_p(nm, bnd)).is_none()))) {
                 acc
             } else {
                 xa_avl_put(nm, true, acc)
@@ -437,7 +437,7 @@ pub fn xa_mod_import_binds(body: Val, modmap: Val, uses: Val, mname: Val, acc: V
         } else {
             xa_mod_parse_imp_opts(tail(tail(f)), tname, expmap, None, None, None)
         };
-        let ks = if (opts.is_none() || (!(nth(0, opts)).is_none())) {
+        let ks = if (opts.is_none() || (!((nth(0, opts)).is_none()))) {
             None
         } else {
             xa_avl_keys_stk(vec![(if al_truthy(&(nth(2, opts))) { nth(1, opts) } else { expmap })], None)
@@ -715,7 +715,7 @@ pub fn xa_mpp_drop_syms(syms: Val, mset: Val, acc: Val) -> Val {
     } else {
         xa_mpp_drop_syms(tail(syms), mset, if (symbolp(head(syms)) &&
                 (!head(syms).is_none()) &&
-                (!(xa_avl_get(string_downcase(head(syms).to_string()), mset)).is_none())) {
+                (!((xa_avl_get(string_downcase(head(syms).to_string()), mset)).is_none()))) {
             acc
         } else {
             cons(head(syms), acc)
@@ -871,7 +871,7 @@ pub fn xa_mpp_source(forms0: Val, ref_: Val) -> Val {
             })
         );
         if ((al_at(chk, 0) == sym("ok")) &&
-            (!(al_at(chk, 1)).is_none()) &&
+            (!((al_at(chk, 1)).is_none())) &&
             al_truthy(&(xa_mpm_alpha_eq(xa_norm_vec_lits(ref_), xa_norm_vec_lits(al_at(chk, 1)))))) {
             txt
         } else {
@@ -923,7 +923,7 @@ pub fn xa_xif_pub_trait_metas(metas: Val, privmap: Val, sig_types: Val, acc: Val
         };
         let keep = (
             nm.is_none() ||
-            ((xa_mod_priv_hit(nm, privmap)).is_none() || (!(xa_sb_has_p(nm, sig_types)).is_none()))
+            ((xa_mod_priv_hit(nm, privmap)).is_none() || (!((xa_sb_has_p(nm, sig_types)).is_none())))
         );
         xa_xif_pub_trait_metas(tail(metas), privmap, sig_types, (if al_truthy(&(keep)) { cons(m, acc) } else { acc }))
     }
@@ -1009,7 +1009,7 @@ pub fn xa_mod_decl_owner_p(f: Val, owners: Val) -> Val {
     let sl = (if nm.is_none() { -1 } else { xa_mod_last_slash(nm, 0, -1) });
     (
         (sl > 0) &&
-        (!(xa_sb_has_p((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), owners)).is_none())
+        (!((xa_sb_has_p((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), owners)).is_none()))
     )
 }
 
@@ -2188,7 +2188,9 @@ fn xa_obj_fs_x64_tramp(d: Val, flbl: Val, idx: Val, fn_lbl_map: Val, td: Val, ne
     let params = xa_ffi_exp_params(d);
     let ret_ty = xa_ffi_exp_ret(d).to_string();
     let on_err = xa_ffi_exp_on_error(d);
-    let clone0 = xa_be_x64_leaf_clone_try(d, flbl, idx, td);
+    let untag0 = xa_be_x64_leaf_untag_clone_try(d, flbl, idx, td);
+    let clone0 = (if untag0.is_none() { xa_be_x64_leaf_clone_try(d, flbl, idx, td) } else { untag0 });
+    let untag_p = (!untag0.is_none());
     let cl_res = (if (!clone0.is_none()) { cons(clone0, need) } else { (if (!(al_truthy(&(xa_obj_fs_call_sig_ok_p(params, ret_ty))))) { None } else { {
         let req_fx = ((ret_ty == "i64") || (ret_ty == "int"));
         let cl = xa_obj_fs_air_closure(vec![cons(flbl, req_fx)], idx, fn_lbl_map, HashMap::new());
@@ -2219,7 +2221,11 @@ fn xa_obj_fs_x64_tramp(d: Val, flbl: Val, idx: Val, fn_lbl_map: Val, td: Val, ne
         let g0a = cons(vec![16, 11, "rt_lib_fs_guard"], vec![vec![0, c_sym]]);
         let g0 = (if al_truthy(&(has64)) { g0a } else { cons(vec![10, 11, 0], g0a) });
         let g1 = cons(vec![5, "ne", l_slow], xa_be_x64_leaf_chk_args_td(params, None, g0));
-        let g2 = xa_be_x64_leaf_tag_args_td(params, 0, 0, 0, None, cons(vec![0, l_tag], g1));
+        let g2 = if al_truthy(&(untag_p)) {
+            cons(vec![0, l_tag], g1)
+        } else {
+            xa_be_x64_leaf_tag_args_td(params, 0, 0, 0, None, cons(vec![0, l_tag], g1))
+        };
         let s0 = cons(vec![27, 11, 11], vec![vec![0, l_slow]]);
         let s1 = if al_truthy(&(has64)) {
             cons(vec![5, "ne", l_ovf], xa_be_x64_leaf_chk_args_td(params, None, s0))
@@ -2942,7 +2948,9 @@ fn xa_obj_fs_a64_tramp(d: Val, flbl: Val, idx: Val, fn_lbl_map: Val, need: Val) 
     let params = xa_ffi_exp_params(d);
     let ret_ty = xa_ffi_exp_ret(d).to_string();
     let on_err = xa_ffi_exp_on_error(d);
-    let clone0 = xa_be_a64_leaf_clone_try(d, flbl, idx);
+    let untag0 = xa_be_a64_leaf_untag_clone_try(d, flbl, idx);
+    let clone0 = (if untag0.is_none() { xa_be_a64_leaf_clone_try(d, flbl, idx) } else { untag0 });
+    let untag_p = (!untag0.is_none());
     let cl_res = (if (!clone0.is_none()) { cons(clone0, need) } else { (if (!(al_truthy(&(xa_obj_fs_call_sig_ok_p(params, ret_ty))))) { None } else { {
         let req_fx = ((ret_ty == "i64") || (ret_ty == "int"));
         let cl = xa_obj_fs_air_closure(vec![cons(flbl, req_fx)], idx, fn_lbl_map, HashMap::new());
@@ -2984,7 +2992,11 @@ fn xa_obj_fs_a64_tramp(d: Val, flbl: Val, idx: Val, fn_lbl_map: Val, need: Val) 
             cons(vec![sym("cbnz"), 9, l_slow], __th_3)
         };
         let g1 = xa_be_a64_leaf_check_args(params, 0, l_slow, g0);
-        let g2 = xa_be_a64_leaf_tag_args(params, 0, cons(vec![sym("lbl"), l_tag], g1));
+        let g2 = if al_truthy(&(untag_p)) {
+            cons(vec![sym("lbl"), l_tag], g1)
+        } else {
+            xa_be_a64_leaf_tag_args(params, 0, cons(vec![sym("lbl"), l_tag], g1))
+        };
         let s0 = xa_be_a64_leaf_check_args(params, 0, l_ovf, vec![vec![sym("lbl"), l_slow]]);
         let s1 = {
             let __th_1 = s0;

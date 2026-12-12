@@ -1052,7 +1052,7 @@ enum AcrSwim {
                 return swimLoop(st0)
             case .swimupdatecrdt(let key, let val, let replyTo):
                 let cm = st0.crdts
-                if ((cm.index(forKey: key) != nil) && !(Crdt.crdtSameVariant(cm[key], val) != nil)) {
+                if ((cm.index(forKey: key) != nil) && !((Crdt.crdtSameVariant(cm[key], val)) != nil)) {
                     send(replyTo, SwimReply.swimrejected(st0.me, "incompatible CRDT variant for key"))
                     return swimLoop(st0)
                 } else {

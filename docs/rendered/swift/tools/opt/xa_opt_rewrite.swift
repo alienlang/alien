@@ -7,8 +7,8 @@ func xaoFilterUnshadowedLawsLoop(_ laws: Any?, _ shadow: Any?, _ acc: Any?) -> A
         return reverse(acc)
     } else {
         let law = laws.0
-        if (xaoPatUsesShadowP(xaoLawLhs(law), shadow) != nil ||
-            xaoPatUsesShadowP(xaoLawRhs(law), shadow) != nil) {
+        if ((xaoPatUsesShadowP(xaoLawLhs(law), shadow)) != nil ||
+            (xaoPatUsesShadowP(xaoLawRhs(law), shadow)) != nil) {
             return xaoFilterUnshadowedLawsLoop(laws.1, shadow, acc)
         } else {
             return xaoFilterUnshadowedLawsLoop(laws.1, shadow, (law, acc))
@@ -222,7 +222,7 @@ func xaoEgraphOptimizeSingleKCtx(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _
         let lawIdx = xaoEnsureLawIndex(laws)
         let litRules = lawIdx[2]
         let relOps = lawIdx[3]
-        if (litRules == nil && !(xaoExprHasRelevantOpLoop([expr], relOps, shadow) != nil)) {
+        if (litRules == nil && !((xaoExprHasRelevantOpLoop([expr], relOps, shadow)) != nil)) {
             return (expr, nil, true, nil)
         } else {
             let ares = ({
@@ -345,7 +345,7 @@ func xaoOptBindings(_ binds: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: An
         return (reverse(acc), allOk, anyChg, reverse(bcerts))
     } else {
         let b = binds.0
-        if (pairp(b) && xaoListLenEqFast(b, 2) != nil) {
+        if (pairp(b) && (xaoListLenEqFast(b, 2)) != nil) {
             let (ov, steps, ok, chg, pcert) = xaoOptimizeExprRec(cadr(b), laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
             let iv1 = xaoDropSetqIv(cadr(b), hasSetq, intVars)
             let bc = [xaoBindVarSym(b), cadr(b), ov, pcert, b.0]
@@ -390,7 +390,7 @@ func xaoOptLetstarBindings(_ binds: Any?, _ laws: Any?, _ maxIters: Any?, _ node
         return (reverse(acc), shadow, intVars, [allOk, anyChg, reverse(bcerts)])
     } else {
         let b = binds.0
-        if (pairp(b) && xaoListLenEqFast(b, 2) != nil) {
+        if (pairp(b) && (xaoListLenEqFast(b, 2)) != nil) {
             let (ov, steps, ok, chg, pcert) = xaoOptimizeExprRec(cadr(b), laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
             let nb = [b.0, ov]
             let vs = xaoBindVarSym(nb)
@@ -895,7 +895,7 @@ func xaoOptimizeExprRecK(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap
             return xaoT18bOptPack(expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
         } else if hd == "par-let" {
             return (expr, nil, true, nil, nil)
-        } else if (hd == "future" && xaoListLenEqFast(expr, 2) != nil) {
+        } else if (hd == "future" && (xaoListLenEqFast(expr, 2)) != nil) {
             let (obody, _fsteps, ok, chg, fpc) = xaoOptimizeExprRec(
                 cadr(expr),
                 laws,
@@ -919,7 +919,7 @@ func xaoOptimizeExprRecK(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap
         } else if (hd == "mv-let" || hd == "bind") {
             if !(xaoProperListLen(expr) >= 4 &&
                 xaoProperListP(cadr(expr)) != nil &&
-                xaoValidTypedBindersWithP(cadr(expr), epset) != nil) {
+                (xaoValidTypedBindersWithP(cadr(expr), epset)) != nil) {
                 return (expr, nil, true, nil, nil)
             } else {
                 let (orhs, rsteps, ok1, chg1, rpc) = xaoOptimizeExprRec(
@@ -1098,7 +1098,7 @@ func xaoOptimizeExprRecK(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap
                 nil
             )
             return ((chg != nil ? (hd, oargs) : expr), nil, ok, chg, (chg != nil ? ["opaque", certs] : nil))
-        } else if (hd == "setq" && xaoListLenEqFast(expr, 3) != nil) {
+        } else if (hd == "setq" && (xaoListLenEqFast(expr, 3)) != nil) {
             let (ov, vsteps, ok, chg, vpc) = xaoOptimizeExprRec(
                 nth(2, expr),
                 laws,
@@ -1154,7 +1154,7 @@ func xaoOptimizeExprRecK(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap
 /// xao-optimize-expr-rec-k arm for let/par-let: optimizes the bindings and then the body under the parallel
 /// binding envs, returning (values expr steps ok changed cert) with a let cert when the shape allows it.
 func xaoOptRecLet(_ hd: Any?, _ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: Any?, _ impureFns: Any?, _ shadow: Any?, _ intVars: Any?, _ hasSetq: Any?, _ epset: Any?) -> Any? {
-    if !(xaoProperListP(cadr(expr)) != nil && xaoValidLetBindsWithP(cadr(expr), nil, epset) != nil) {
+    if !(xaoProperListP(cadr(expr)) != nil && (xaoValidLetBindsWithP(cadr(expr), nil, epset)) != nil) {
         return (expr, nil, true, nil, nil)
     } else {
         let muts = (hasSetq != nil ? xaoCollectSetqVarsList(cddr(expr), xaoBindsRhsSetqSyms(cadr(expr), nil)) : nil)
@@ -1196,8 +1196,8 @@ func xaoOptRecLet(_ hd: Any?, _ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ no
             if !(anyc != nil) {
                 return nil
             } else if (hd == "let" &&
-                xaoListLenEqFast(obody, 1) != nil &&
-                xaoValidLetBindsWithP(cadr(expr), nil, epset) != nil) {
+                (xaoListLenEqFast(obody, 1)) != nil &&
+                (xaoValidLetBindsWithP(cadr(expr), nil, epset)) != nil) {
                 return ["let", bcerts, bodyCerts.0]
             } else {
                 return ["opaque", xaoAppendFast(xaoBcertsPcerts(bcerts, nil), bodyCerts)]
@@ -1210,7 +1210,7 @@ func xaoOptRecLet(_ hd: Any?, _ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ no
 /// xao-optimize-expr-rec-k arm for let*: optimizes the bindings sequentially and the body under the final
 /// envs, returning (values expr steps ok changed cert) with a let* cert when the shape allows it.
 func xaoOptRecLetstar(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: Any?, _ impureFns: Any?, _ shadow: Any?, _ intVars: Any?, _ hasSetq: Any?, _ epset: Any?) -> Any? {
-    if !(xaoProperListP(cadr(expr)) != nil && xaoValidLetBindsWithP(cadr(expr), nil, epset) != nil) {
+    if !(xaoProperListP(cadr(expr)) != nil && (xaoValidLetBindsWithP(cadr(expr), nil, epset)) != nil) {
         return (expr, nil, true, nil, nil)
     } else {
         let muts = (hasSetq != nil ? xaoCollectSetqVarsList(cddr(expr), xaoBindsRhsSetqSyms(cadr(expr), nil)) : nil)
@@ -1253,7 +1253,7 @@ func xaoOptRecLetstar(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: A
         let pc = ({
             if !(anyc != nil) {
                 return nil
-            } else if (xaoListLenEqFast(obody, 1) != nil && xaoValidLetBindsWithP(cadr(expr), nil, epset) != nil) {
+            } else if ((xaoListLenEqFast(obody, 1)) != nil && (xaoValidLetBindsWithP(cadr(expr), nil, epset)) != nil) {
                 return ["let*", bcerts, bodyCerts.0]
             } else {
                 return ["opaque", xaoAppendFast(xaoBcertsPcerts(bcerts, nil), bodyCerts)]
@@ -1422,7 +1422,7 @@ func xaoShadowStructFields(_ sn: String, _ fields: [Any], _ acc: XaoUniqShadowSe
 private func xaoStructAmbiguousExtra(_ r2: Any?, _ tpset: XaoStrSet) -> Any? {
     if (pairp(r2) && r2.1 == nil && pairp(r2.0) && !pairp(r2.0.0)) {
         let f0 = r2.0
-        if (xaoListLenEq(f0, 2) != nil &&
+        if ((xaoListLenEq(f0, 2)) != nil &&
             xaoNonNilSymP(cadr(f0)) != nil &&
             !xaoKnownFieldTypeP(cadr(f0)) &&
             !(tpset.index(forKey: stringDowncase(String(cadr(f0)))) != nil)) {
@@ -1559,7 +1559,7 @@ func xaoExtractStructFieldsWith(_ r2: Any?, _ tpset: XaoStrSet) -> Any? {
         let f0 = r2.0
         if pairp(f0.0) {
             return f0
-        } else if (xaoListLenEq(f0, 2) != nil &&
+        } else if ((xaoListLenEq(f0, 2)) != nil &&
             (xaoKnownFieldTypeP(cadr(f0)) ||
                 (symbolp(cadr(f0)) && (tpset.index(forKey: stringDowncase(String(cadr(f0)))) != nil)))) {
             return r2
@@ -1716,7 +1716,7 @@ private func xaoRawI64StructFieldsP(_ tps: [String], _ fields: [Any], _ aliases:
     return (tps == nil &&
         xaoProperListP(fields) != nil &&
         xaoListAllPairsP(fields) &&
-        xaoRawI64FtysP(xaoFieldTypesLoop(fields, nil), aliases) != nil)
+        (xaoRawI64FtysP(xaoFieldTypesLoop(fields, nil), aliases)) != nil)
 }
 
 /// True when every element is a `(name type)` field spec.
@@ -2061,9 +2061,9 @@ func xaoShadowMerge<K, V>(_ a: [K: V], _ b: [K: V]) -> [K: V] {
 private func xaoDefunCertifiablePCtx(_ params: Any?, _ allowBig: Any?, _ origBody: Any?, _ optBody: Any?, _ bodyCerts: Any?, _ chg: Any?, _ ok: Any?, _ psh: Any?, _ piv: Any?, _ lawMap: Any?, _ bmap: Any?, _ tctx: Any?) -> Any? {
     if (chg == nil ||
         ok == nil ||
-        !(xaoListLenEq(origBody, 1) != nil) ||
-        !(xaoListLenEq(optBody, 1) != nil) ||
-        !(xaoListLenEq(bodyCerts, 1) != nil)) {
+        !((xaoListLenEq(origBody, 1)) != nil) ||
+        !((xaoListLenEq(optBody, 1)) != nil) ||
+        !((xaoListLenEq(bodyCerts, 1)) != nil)) {
         return nil
     } else {
         let (pok, _binders, vmap, _pmap) = xaoBuildParamCertEnvs(params, allowBig, [:], nil, [:], [:])
@@ -2074,7 +2074,7 @@ private func xaoDefunCertifiablePCtx(_ params: Any?, _ allowBig: Any?, _ origBod
             let eOpt = optBody.0
             let pc = bodyCerts.0
             return (!(eOrig == eOpt) &&
-                xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx) != nil)
+                (xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx)) != nil)
         }
     }
 }
@@ -2589,9 +2589,9 @@ func xaoOptOneDefunFormA(_ f: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: A
         let rawret = xaoPrefixRetType(prefix)
         let rbase = (rawret == nil ? nil : (xaoSplitRetRefinementWithCtx(rawret, tpset, tctx, topShadow)).0)
         let rok = ((rawret == nil ||
-                (!(xaoInlineRefineTypeP(rawret, tpset, tctx) != nil) &&
-                    xaoTypeExprPWithEff(rbase, tpset, tctx, true) != nil)) &&
-            !(xaoDefLengthClashP(params, rawret, tpset, xaoEnvAl(aliases)) != nil))
+                (!((xaoInlineRefineTypeP(rawret, tpset, tctx)) != nil) &&
+                    (xaoTypeExprPWithEff(rbase, tpset, tctx, true)) != nil)) &&
+            !((xaoDefLengthClashP(params, rawret, tpset, xaoEnvAl(aliases))) != nil))
         if rok == nil {
             return (f, 1, 0, 0, nil)
         } else {
@@ -2606,8 +2606,8 @@ func xaoOptOneDefunFormA(_ f: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: A
             let setqVars = xaoCollectSetqVarsList(body, nil)
             let hasSetq = setqVars != nil
             let piv = (hasSetq != nil ? xaoIntvarsDelMutSyms(setqVars, piv0) : piv0)
-            let lg = ((!(hasSetq != nil) && xaoT15LitgetOnP(requireLeanCert, bmap) != nil) ? xaoT15LitgetBody(body, psh, piv, impureFns) : (body, 0))
-            let lgChg = (lg.1 > 0 && xaoLitgetVerifyList(body, lg.0, psh, piv, impureFns) != nil)
+            let lg = ((!(hasSetq != nil) && (xaoT15LitgetOnP(requireLeanCert, bmap)) != nil) ? xaoT15LitgetBody(body, psh, piv, impureFns) : (body, 0))
+            let lgChg = (lg.1 > 0 && (xaoLitgetVerifyList(body, lg.0, psh, piv, impureFns)) != nil)
             let body1 = (lgChg != nil ? lg.0 : body)
             let (obody00, ok, chg00, bodyCerts0) = ({
                 let rootK = xaoDefRootClass(fhdr, prefix, body1)
@@ -2648,7 +2648,7 @@ func xaoOptOneDefunFormA(_ f: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: A
             let lawMap = ((requireLeanCert != nil && chg != nil) ? xaoEnsureLawIndex(laws)[4] : nil)
             let revertP = (requireLeanCert != nil &&
                 chg != nil &&
-                !(xaoDefunCertifiablePCtx(
+                !((xaoDefunCertifiablePCtx(
                     params,
                     allowBig,
                     body,
@@ -2661,7 +2661,7 @@ func xaoOptOneDefunFormA(_ f: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: A
                     lawMap,
                     bmap,
                     tctx
-                ) != nil))
+                )) != nil))
             let useObody = (revertP != nil ? body : obody)
             let useCerts = (revertP != nil ? nil : bodyCerts)
             let useChg = (revertP != nil ? nil : chg)
@@ -2787,7 +2787,7 @@ func xaoOptOneTopFormA(_ f: Any?, _ laws: Any?, _ maxIters: Any?, _ nodeCap: Any
             )
             return (("module", (cadr(f), mobody)), mcnts[0], mcnts[1], mcnts[2], mcrecs)
         }
-    } else if xaoT18bPreserveImplP(f, topShadow) != nil {
+    } else if (xaoT18bPreserveImplP(f, topShadow)) != nil {
         return (f, xaoCountDefuns(xaoImplMemberForms(f), 0), 0, 0, nil)
     } else if xaoOptImplFormP(f) != nil {
         let implShadow = xaoShadowMerge(topShadow, xaoCollectTopShadow(cddr(f), [:]))

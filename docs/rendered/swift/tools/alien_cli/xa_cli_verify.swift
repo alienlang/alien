@@ -1873,7 +1873,7 @@ func xacExtractStatUintLoop(_ text: String, _ key: String, _ klen: Int64, _ star
     if hit < 0 {
         return nil
     } else {
-        let okBnd = (hit == 0 || xacWsByteP(text[hit - 1]) != nil)
+        let okBnd = (hit == 0 || (xacWsByteP(text[hit - 1])) != nil)
         let dstart = hit + klen
         if okBnd != nil {
             let dend = xacScanDigitsEnd(text, dstart, Int64(text.count))
@@ -1900,7 +1900,7 @@ func xacExtractStatUintLastLoop(_ text: String, _ key: String, _ klen: Int64, _ 
     if hit < 0 {
         return lastV
     } else {
-        let okBnd = (hit == 0 || xacWsByteP(text[hit - 1]) != nil)
+        let okBnd = (hit == 0 || (xacWsByteP(text[hit - 1])) != nil)
         let dstart = hit + klen
         if okBnd != nil {
             let dend = xacScanDigitsEnd(text, dstart, Int64(text.count))
@@ -2014,7 +2014,7 @@ func xacRunOptForVerify(_ opts: XacOpts, _ selfDir: String, _ srcPath: String) -
                         xacSafeUnlink(tmpOpt)
                         xacSafeUnlink(tmpCert)
                         xacRmTempDir(tmpDir)
-                        return (nil, "alien-opt rewrite verification failed (rewritten=" + (rw == nil ? "missing" : String(rw)) + ", verified=" + (vf == nil ? "missing" : String(vf)) + ")")
+                        return (nil, "alien-opt rewrite verification failed (rewritten=" + ((rw == nil ? "missing" : String(rw))) + ", verified=" + ((vf == nil ? "missing" : String(vf))) + ")")
                     } else {
                         if (wantStats != nil && opts["json"] == nil) {
                             xacWriteStdout(out)
@@ -2080,7 +2080,7 @@ func xacLeanScanLoop(_ s: String, _ i: Int64, _ n: Int64, _ thm: Int64, _ thmNam
             } else {
                 return xacLeanScanLoop(s, i + 1, n, thm, thmNames, forb, modName, 0, (istk.0 - 1, istk.1))
             }
-        } else if (c == 33 && (i + 1) < n && s[i + 1] == 34 && i > 0 && xacLeanIdentCharP(s[i - 1]) != nil) {
+        } else if (c == 33 && (i + 1) < n && s[i + 1] == 34 && i > 0 && (xacLeanIdentCharP(s[i - 1])) != nil) {
             let ir = xacLeanSkipInterpStr(s, i + 2, n)
             if ir.0 != nil {
                 return xacLeanScanLoop(s, ir.1, n, thm, thmNames, forb, modName, 0, (0, istk))
@@ -2373,7 +2373,7 @@ private func xacCollectAxiomBody(_ text: String, _ seg: String, _ pos: Int64, _ 
     if nestedLb >= 0 {
         return (nil, "malformed Lean axiom report: nested '[' in " + tname)
     } else if rb >= 0 {
-        if !(rb + 1) == Int64(seg.count) {
+        if !((rb + 1) == Int64(seg.count)) {
             return (nil, "malformed Lean axiom report: trailing text after ']' in " + tname)
         } else {
             let body = bytesConcat(reverse((sub(seg, 0, rb), acc)))
@@ -2470,7 +2470,7 @@ func xacScanAxiomLines(_ text: String, _ i: Int64, _ n: Int64, _ reported: XacSt
                             } else if (pairp(chk) && chk.1 == " ") {
                                 return (nil, "malformed Lean axiom report: missing comma in " + tname)
                             } else {
-                                return (nil, "forbidden Lean axiom in " + tname + ": " + (pairp(chk) ? chk.1 : axBody))
+                                return (nil, "forbidden Lean axiom in " + tname + ": " + ((pairp(chk) ? chk.1 : axBody)))
                             }
                         } else {
                             return xacScanAxiomLines(text, nextI, n, reported.merging([tname: true]) { _, new in new })
@@ -2480,7 +2480,7 @@ func xacScanAxiomLines(_ text: String, _ i: Int64, _ n: Int64, _ reported: XacSt
             }
         } else if noaxPos >= 0 {
             let tname = xacExtractQuotedThm(line, noaxPos)
-            if (tname == nil || !(noaxPos + 31) == Int64(line.count)) {
+            if (tname == nil || !((noaxPos + 31) == Int64(line.count))) {
                 return (nil, "malformed Lean axiom report: " + line)
             } else {
                 return xacScanAxiomLines(text, nxt, n, reported.merging([tname: true]) { _, new in new })
@@ -2560,9 +2560,9 @@ func xacVerifyOptCert(_ leanExe: String, _ optDir: String, _ selfDir: String, _ 
                     let btSorry = "uses " + bytesByte(96) + "sorry" + bytesByte(96)
                     if (!(rcR == 0) || !(xacRegularFileP(oleanPath) != nil)) {
                         return (nil, xacPickLeanErrMsg(outR, errR, "Lean 4 compilation of alien_opt_rules.lean failed"))
-                    } else if (xacStrContainsP(fullR, "sorryAx") != nil ||
-                        xacStrContainsP(fullR, "uses 'sorry'") != nil ||
-                        xacStrContainsP(fullR, btSorry) != nil) {
+                    } else if ((xacStrContainsP(fullR, "sorryAx")) != nil ||
+                        (xacStrContainsP(fullR, "uses 'sorry'")) != nil ||
+                        (xacStrContainsP(fullR, btSorry)) != nil) {
                         return (nil, "alien_opt_rules.lean output references sorryAx/sorry")
                     } else if xacHasLeanWarningP(fullR) != nil {
                         return (nil, xacPickLeanErrMsg(outR, errR, "alien_opt_rules.lean emitted a Lean 4 warning"))
@@ -2578,9 +2578,9 @@ func xacVerifyOptCert(_ leanExe: String, _ optDir: String, _ selfDir: String, _ 
                                 let fullC = outC + "\n" + errC
                                 if !(rcC == 0) {
                                     return (nil, xacPickLeanErrMsg(outC, errC, "Lean 4 kernel verification of alien-opt certificate failed"))
-                                } else if (xacStrContainsP(fullC, "sorryAx") != nil ||
-                                    xacStrContainsP(fullC, "uses 'sorry'") != nil ||
-                                    xacStrContainsP(fullC, btSorry) != nil) {
+                                } else if ((xacStrContainsP(fullC, "sorryAx")) != nil ||
+                                    (xacStrContainsP(fullC, "uses 'sorry'")) != nil ||
+                                    (xacStrContainsP(fullC, btSorry)) != nil) {
                                     return (nil, "alien-opt Lean certificate output references sorryAx/sorry")
                                 } else if xacHasLeanWarningP(fullC) != nil {
                                     return (nil, xacPickLeanErrMsg(outC, errC, "alien-opt Lean certificate emitted a Lean 4 warning"))
@@ -2631,7 +2631,7 @@ func xacEmitVerifyOk(_ opts: XacOpts, _ path: String, _ source: String, _ contra
                 ]
             ))
         } else {
-            print("[VERIFIED] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, Lean 4 kernel exit=0" + ", contracts=" + String(contracts) + ", theorems=" + String(theorems) + (optThms > 0 ? ", opt_theorems=" + String(optThms) : "") + ", sorry=0 (" + String(leanLines) + " lines) in " + ms + " ms")
+            print("[VERIFIED] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, Lean 4 kernel exit=0" + ", contracts=" + String(contracts) + ", theorems=" + String(theorems) + ((optThms > 0 ? ", opt_theorems=" + String(optThms) : "")) + ", sorry=0 (" + String(leanLines) + " lines) in " + ms + " ms")
         }
         return 0
     }
@@ -2727,9 +2727,9 @@ func xacVerifyLeanKernel(_ opts: XacOpts, _ fileP: String, _ leanBin: String, _ 
                     } else {
                         let btSorry = "uses " + bytesByte(96) + "sorry" + bytesByte(96)
                         let fullK = outK + "\n" + errK
-                        if (xacStrContainsP(fullK, "sorryAx") != nil ||
-                            xacStrContainsP(fullK, "uses 'sorry'") != nil ||
-                            xacStrContainsP(fullK, btSorry) != nil) {
+                        if ((xacStrContainsP(fullK, "sorryAx")) != nil ||
+                            (xacStrContainsP(fullK, "uses 'sorry'")) != nil ||
+                            (xacStrContainsP(fullK, btSorry)) != nil) {
                             return xacErrOpts(opts, "verify", "Lean 4 verification output references sorryAx/sorry", 1, t0)
                         } else if xacHasLeanWarningP(fullK) != nil {
                             return xacErrOpts(
@@ -2905,7 +2905,7 @@ func xacRunOptForVerifyNative(_ opts: XacOpts, _ selfDir: String, _ verifyBin: S
                     let vf = xacExtractStatUintLast(combined, "verified=")
                     if (rw == nil || vf == nil || !(rw == vf)) {
                         xacRmTempDir(tmpDir)
-                        return (nil, "alien-opt rewrite verification failed (rewritten=" + (rw == nil ? "missing" : String(rw)) + ", verified=" + (vf == nil ? "missing" : String(vf)) + ")")
+                        return (nil, "alien-opt rewrite verification failed (rewritten=" + ((rw == nil ? "missing" : String(rw))) + ", verified=" + ((vf == nil ? "missing" : String(vf))) + ")")
                     } else {
                         let exEq = sysExec([verifyBin, "--equiv-orig", srcPath, "--file", snapOpt, "--stats"], "")
                         let rcEq = nth(0, exEq)
@@ -2973,7 +2973,7 @@ func xacEmitVerifyNativeOk(_ opts: XacOpts, _ path: String, _ source: String, _ 
                 ]
             ))
         } else {
-            print("[VERIFIED-NATIVE] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, native kernel exit=0" + ", contracts=" + String(contracts) + ", specs=" + String(specs) + ", laws=" + String(laws) + ", vcs=" + String(vcs) + ", kernel_certs=" + String(certs) + (optRw > 0 ? ", opt_verified=" + String(optRw) : "") + (opts["opt"] != nil ? ", opt_equiv_certs=" + String(optCerts) : "") + " in " + ms + " ms")
+            print("[VERIFIED-NATIVE] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, native kernel exit=0" + ", contracts=" + String(contracts) + ", specs=" + String(specs) + ", laws=" + String(laws) + ", vcs=" + String(vcs) + ", kernel_certs=" + String(certs) + ((optRw > 0 ? ", opt_verified=" + String(optRw) : "")) + ((opts["opt"] != nil ? ", opt_equiv_certs=" + String(optCerts) : "")) + " in " + ms + " ms")
         }
         return 0
     }
@@ -3400,7 +3400,7 @@ private func xacStreamFdWithStat(_ p: String) -> (Any, Any) {
     } else {
         let st = xacTryStat(p)
         if (st != nil &&
-            !(nth(3, st) != nil) &&
+            !((nth(3, st)) != nil) &&
             ({
                 let ty = nth(2, st) & 61440
                 return (ty == 4096 || ty == 8192 || ty == 49152)

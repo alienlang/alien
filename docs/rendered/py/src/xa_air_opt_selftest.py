@@ -3015,11 +3015,35 @@ def xa_air_opt_r496_selftest():
         if (not (f_pw is None))
         else None
     )
+    pst = map_put(map_put(map_put(map_put({}, "v0", cons(sym("f64"), "p0")), "v1", cons(sym("f64"), "p1")), "v2", cons(sym("f64"), "p0")), "v3", cons(sym("f64"), None))
+    pl2 = [cons(0, "a"), cons(1, "b")]
+    pl1 = [cons(0, "a")]
+    ptw_prov_ok = (
+        (
+            (
+                (
+                    (
+                        al_equal(xa_air_ptw_meet_val(cons(sym("f64"), "p0"), cons(sym("f64"), "p1")), cons(sym("f64"), None)) and
+                        al_equal(xa_air_ptw_meet_val(cons(sym("f64"), "p0"), cons(sym("f64"), "p0")), cons(sym("f64"), "p0"))
+                    )
+                    if al_truthy(xa_air_ptw_call_args_ok_p(pl1, [[sym("var"), "v3"]], pst, sym("f64")))
+                    else None
+                )
+                if (not al_truthy(xa_air_ptw_call_args_ok_p(pl2, [[sym("var"), "v0"], [sym("var"), "v3"]], pst, sym("f64"))))
+                else None
+            )
+            if (not al_truthy(xa_air_ptw_call_args_ok_p(pl2, [[sym("var"), "v0"], [sym("var"), "v2"]], pst, sym("f64"))))
+            else None
+        )
+        if al_truthy(xa_air_ptw_call_args_ok_p(pl2, [[sym("var"), "v0"], [sym("var"), "v1"]], pst, sym("f64")))
+        else None
+    )
     return append(
         xa_air_opt_licm_st_fails(
             [
                 xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
-                xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
+                xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst"),
+                xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard")
             ],
             None
         ),

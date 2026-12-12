@@ -68,7 +68,7 @@ func xalXifParseSig(_ body: String) -> Any? {
         let s2 = stringFind(body, " ", s1 + 1)
         if s2 <= (s1 + 1) {
             return nil
-        } else if !(xalIsIntSlice(body, s1 + 1, s2) != nil) {
+        } else if !((xalIsIntSlice(body, s1 + 1, s2)) != nil) {
             return nil
         } else {
             let nm = xalUnescSlice(body, 0, s1)
@@ -77,7 +77,7 @@ func xalXifParseSig(_ body: String) -> Any? {
                 return nil
             } else {
                 let (ar, ok) = xalParseIntSlice(body, s1 + 1, s2)
-                if (ok != nil && ar >= 0 && xalXifValidStubArP(nm, ar, stub) != nil) {
+                if (ok != nil && ar >= 0 && (xalXifValidStubArP(nm, ar, stub)) != nil) {
                     return [nm, ar, stub]
                 } else {
                     return nil
@@ -92,7 +92,7 @@ func xalXifParseLoop(_ text: String, _ pos: Int64, _ n: Int64, _ seenT: Bool, _ 
     if pos >= n {
         if !(xalT18IfaceMetaOkP(metas) != nil) {
             return (nil, "Malformed interface metadata line")
-        } else if !(xalT21IfaceOkP(metas, sigs) != nil) {
+        } else if !((xalT21IfaceOkP(metas, sigs)) != nil) {
             return (nil, "cross-unit interface of unit uses Wave-T21 records without the t21 marker")
         } else {
             return ([trigs, reverse(metas), reverse(sigs)], nil)
@@ -149,7 +149,7 @@ func xalXifParseLoop(_ text: String, _ pos: Int64, _ n: Int64, _ seenT: Bool, _ 
 /// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
 /// W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 func xalXifParse(_ text: String) -> Any? {
-    if !(stringEqAt(text, 0, "XIF1\n") != nil) {
+    if !((stringEqAt(text, 0, "XIF1\n")) != nil) {
         return (nil, "Invalid interface header")
     } else if !(xaXaoAbiEntryCheck(text) != nil) {
         return (nil, "Invalid interface abi-entry record")
@@ -289,7 +289,7 @@ func xalUnitMayHaveIfaceLoop(_ s: String, _ i: Int64, _ n: Int64, _ depth: Int64
             }
         } else {
             let e = bytesScanAtom(s, i + 1)
-            if ((c == 100 || c == 68) && xalMacMatchAtP(s, i, n) != nil) {
+            if ((c == 100 || c == 68) && (xalMacMatchAtP(s, i, n)) != nil) {
                 return true
             } else if ((e - i) == 6 && (c == 118 || c == 86) && stringDowncase(sub(s, i, e)) == "values") {
                 return true
@@ -423,7 +423,7 @@ private func xalIfaceHdrAtom(_ s: String, _ i: Int64, _ n: Int64, _ depth: Int64
     if (e < n &&
         (s[e] == 124 || s[e] == 92 || (s[e] < 32 && !(s[e] == 9 || s[e] == 10 || s[e] == 13)))) {
         return (nil, true)
-    } else if ((c == 100 || c == 68) && xalMacMatchAtP(s, i, n) != nil) {
+    } else if ((c == 100 || c == 68) && (xalMacMatchAtP(s, i, n)) != nil) {
         return (nil, true)
     } else if ((e - i) == 6 && (c == 118 || c == 86) && stringDowncase(sub(s, i, e)) == "values") {
         return (nil, true)
@@ -697,7 +697,7 @@ func xalXifCollectLoopWith(_ origPaths: Any?, _ paths: Any?, _ hashes: Any?, _ s
         let p = paths.0
         let h16 = hashes.0
         let cachedSrc = (srcMap != nil ? srcMap[idx] : nil)
-        let src = (cachedSrc != nil || xalReadMatchingSource(p, h16) != nil)
+        let src = (cachedSrc != nil || (xalReadMatchingSource(p, h16)) != nil)
         let (xifKey, mayIf) = xalIfaceHeaderKey(src, h16)
         if (src != nil && !(mayIf != nil)) {
             return xalXifCollectLoopWith(
@@ -882,7 +882,7 @@ func xalXifOneFieldHitSib(_ nstr: String, _ sigs: XalVeclist, _ tparams: Any?, _
 
 /// Test whether one `__xa_struct_meta` or `__xa_data_meta` string references any sibling meta trigger in `tmap`.
 func xalXifSdMetaNeedsP(_ m: String, _ sigs: XalVeclist, _ `self`: Int64, _ tmap: [String: XalIntlist]) -> Bool {
-    if stringEqAt(m, 0, "(__xa_struct_meta") != nil {
+    if (stringEqAt(m, 0, "(__xa_struct_meta")) != nil {
         let r = tryParseLisp(m)
         if !(r[0] == "ok") {
             return true
@@ -903,7 +903,7 @@ func xalXifSdMetaNeedsP(_ m: String, _ sigs: XalVeclist, _ `self`: Int64, _ tmap
                     xalXifOneFieldHitSib(nstr, sigs, tparams, `self`, tmap))
             }
         }
-    } else if stringEqAt(m, 0, "(__xa_data_meta") != nil {
+    } else if (stringEqAt(m, 0, "(__xa_data_meta")) != nil {
         let r = tryParseLisp(m)
         if !(r[0] == "ok") {
             return true
@@ -960,7 +960,7 @@ func xalDbaseAlloc(_ h: Int64, _ cnt: Int64, _ taken: XalIdxset) -> Int64 {
 
 /// (name . base) of an XIF1 `__xa_data_meta` or private `__xa_data_base` metadata text, or nil for any other meta.
 func xalDbaseMetaNb(_ m: String) -> Any? {
-    if !(stringEqAt(m, 0, "(__xa_data_meta") != nil || stringEqAt(m, 0, "(__xa_data_base") != nil) {
+    if !((stringEqAt(m, 0, "(__xa_data_meta")) != nil || (stringEqAt(m, 0, "(__xa_data_base")) != nil) {
         return nil
     } else {
         let r = tryParseLisp(m)
@@ -1066,7 +1066,7 @@ func xalXifRefinePlan(_ idx: Any?, _ mode: Any?, _ pins: Any?, _ imap: Any?, _ i
         let needsSib = (!(mode == "pin") &&
             rec != nil &&
             (xalXifSdNeedsRefineP(idx, rec, ictx) ||
-                xalT21aNeedsRefineP(idx, rec, ictx) != nil ||
+                (xalT21aNeedsRefineP(idx, rec, ictx)) != nil ||
                 (hasIface != nil && Int64(sum[6].count) > 0) ||
                 xalXifTgenRetryP(rec[1])))
         let sib = (needsSib != nil ? xalXifMetaTextRefine(idx, sum[5], sum[10], sum[6], ictx) : "")
@@ -1105,7 +1105,7 @@ func xalXifRefinePlan(_ idx: Any?, _ mode: Any?, _ pins: Any?, _ imap: Any?, _ i
             let p = paths.0
             let h16 = hashes.0
             let cachedSrc = (srcMap != nil ? srcMap[idx] : nil)
-            let src = (cachedSrc != nil || xalReadMatchingSource(p, h16) != nil)
+            let src = (cachedSrc != nil || (xalReadMatchingSource(p, h16)) != nil)
             let nprev = (mode == "pin" ? prevItems : prevItems.merging([idx: items]) { _, new in new })
             let (hkey, _may) = xalIfaceHeaderKey(src, h16)
             let xp = xalXifPath(cacheDir, compKey, xalHash16Multi(["xifr3", hkey, items]))
@@ -1162,7 +1162,7 @@ func xalXifRefinePlan(_ idx: Any?, _ mode: Any?, _ pins: Any?, _ imap: Any?, _ i
 func xalXifTgenRetryP(_ metas: XalStrlist) -> Bool {
     if metas == nil {
         return nil
-    } else if stringEqAt(metas.0, 0, "(__xa_tgen_retry") != nil {
+    } else if (stringEqAt(metas.0, 0, "(__xa_tgen_retry")) != nil {
         return true
     } else {
         return xalXifTgenRetryP(metas.1)
@@ -1411,7 +1411,7 @@ func xalXifMetaName(_ m: String) -> Any? {
 /// Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
 /// name, or a (trait, type) impl pair, which two units must never both provide.
 func xalXifMetaDupKey(_ m: String) -> Any? {
-    if xalT15MemberP(xalT15MetaHead(m), ["__xa_impl_meta2", "__xa_xif_feat"]) != nil {
+    if (xalT15MemberP(xalT15MetaHead(m), ["__xa_impl_meta2", "__xa_xif_feat"])) != nil {
         return nil
     } else if xalT15MetaHead(m) == "__xa_newtype_meta" {
         return xalT21aDupKey(m)
@@ -1445,10 +1445,10 @@ func xalXifMetaDupKey1(_ m: String) -> Any? {
         let nm = xalXifMetaName(m)
         if nm == nil {
             return nil
-        } else if (stringEqAt(m, 0, "(__xa_tgen_meta") != nil || stringEqAt(m, 0, "(__xa_tgen_none") != nil) {
+        } else if ((stringEqAt(m, 0, "(__xa_tgen_meta")) != nil || (stringEqAt(m, 0, "(__xa_tgen_none")) != nil) {
             return ("tgen", nm)
         } else {
-            return ((stringEqAt(m, 0, "(__xa_mod_meta") != nil ? "mod" : "typ"), nm)
+            return (((stringEqAt(m, 0, "(__xa_mod_meta")) != nil ? "mod" : "typ"), nm)
         }
     }
 }
@@ -1498,7 +1498,7 @@ func xalXifTraitMethodsOf(_ ms: XalStrlist, _ acc: [Any]) -> [Any] {
     } else {
         let m = ms.0
         let h = xalT15MetaHead(m)
-        let r = (xalT15MemberP(h, ["__xa_trait_meta", "__xa_trait_meta2"]) != nil ? tryParseLisp(m) : nil)
+        let r = ((xalT15MemberP(h, ["__xa_trait_meta", "__xa_trait_meta2"])) != nil ? tryParseLisp(m) : nil)
         let f = ((r != nil && r[0] == "ok" && pairp(r[1])) ? r[1].0 : nil)
         return xalXifTraitMethodsOf(
             ms.1,
@@ -1706,7 +1706,7 @@ func xalMergeOwnerMap(_ src: [String: Int64], _ dst: [String: Int64]) -> [String
 /// Parses the authenticated leading `;; xao-xme-meta: ((macs...) (imps...))` line of an `.xme` file, returning
 /// `(macs . imps)` or `nil` when missing or malformed.
 func xalParseXmeMeta(_ txt: String) -> Any? {
-    if !(stringEqAt(txt, 0, ";; xao-xme-meta: ") != nil) {
+    if !((stringEqAt(txt, 0, ";; xao-xme-meta: ")) != nil) {
         return nil
     } else {
         let nl = bytesFindByte(txt, 17, 10)
@@ -1806,11 +1806,11 @@ func xalXifModExpsOf(_ ms: XalStrlist, _ acc: [String: XalStrlist]) -> [String: 
         return acc
     } else {
         let m = ms.0
-        let r = (stringEqAt(m, 0, "(__xa_mod_meta") != nil ? tryParseLisp(m) : nil)
+        let r = ((stringEqAt(m, 0, "(__xa_mod_meta")) != nil ? tryParseLisp(m) : nil)
         let f = ((r != nil && r[0] == "ok" && pairp(r[1])) ? r[1].0 : nil)
         return xalXifModExpsOf(
             ms.1,
-            ((pairp(f) && xalListLen(f) == 6 && stringp(nth(1, f)) && xalXifStrListP(nth(2, f)) != nil) ? acc.merging([stringDowncase(nth(1, f)): nth(2, f)]) { _, new in new } : acc)
+            ((pairp(f) && xalListLen(f) == 6 && stringp(nth(1, f)) && (xalXifStrListP(nth(2, f))) != nil) ? acc.merging([stringDowncase(nth(1, f)): nth(2, f)]) { _, new in new } : acc)
         )
     }
 }
@@ -1832,7 +1832,7 @@ func xalPreModEntries(_ ents: [Any], _ acc: [String: XalStrlist]) -> [String: Xa
         let e = ents.0
         return xalPreModEntries(
             ents.1,
-            ((pairp(e) && xalListLen(e) == 5 && stringp(nth(0, e)) && xalXifStrListP(nth(1, e)) != nil) ? acc.merging([stringDowncase(nth(0, e)): nth(1, e)]) { _, new in new } : acc)
+            ((pairp(e) && xalListLen(e) == 5 && stringp(nth(0, e)) && (xalXifStrListP(nth(1, e))) != nil) ? acc.merging([stringDowncase(nth(0, e)): nth(1, e)]) { _, new in new } : acc)
         )
     }
 }
@@ -2169,8 +2169,8 @@ func xalXifMetaItems(_ idxs: XalIntlist, _ ictx: [Any], _ acc: XalStrlist) -> Xa
 func xalXifMetaItemsOne(_ metas: XalStrlist, _ acc: XalStrlist) -> XalStrlist {
     if metas == nil {
         return acc
-    } else if (stringEqAt(metas.0, 0, "(__xa_data_base") != nil ||
-        stringEqAt(metas.0, 0, "(__xa_tgen_retry") != nil) {
+    } else if ((stringEqAt(metas.0, 0, "(__xa_data_base")) != nil ||
+        (stringEqAt(metas.0, 0, "(__xa_tgen_retry")) != nil) {
         return xalXifMetaItemsOne(metas.1, acc)
     } else {
         return xalXifMetaItemsOne(metas.1, ("(xif-meta " + metas.0 + ")\n", acc))
@@ -2257,7 +2257,8 @@ func xalXifMetaTrigSyms(_ txt: String) -> XalStrlist {
     let r = tryParseLisp(txt)
     if !(r[0] == "ok") {
         return nil
-    } else if (stringEqAt(txt, 0, "(__xa_trait_meta") != nil || stringEqAt(txt, 0, "(__xa_impl_meta") != nil) {
+    } else if ((stringEqAt(txt, 0, "(__xa_trait_meta")) != nil ||
+        (stringEqAt(txt, 0, "(__xa_impl_meta")) != nil) {
         return xalXifSymsStrLoop([r[1]], nil)
     } else {
         return xalXifSymsLoop([r[1]], nil)
@@ -2387,7 +2388,7 @@ func xalXifImplNames(_ metas: XalStrlist, _ smap: XalVecmap, _ acc: XalStrset) -
         return xalXifImplNames(
             metas.1,
             smap,
-            (stringEqAt(metas.0, 0, "(__xa_impl_meta") != nil ? xalXifImplNamesOf(metas.0, smap, acc) : acc)
+            ((stringEqAt(metas.0, 0, "(__xa_impl_meta")) != nil ? xalXifImplNamesOf(metas.0, smap, acc) : acc)
         )
     }
 }
@@ -2446,7 +2447,7 @@ func xalXifMarkSigNames(_ metas: XalStrlist, _ smap: XalVecmap, _ acc: XalStrset
             metas.1,
             smap,
             ({
-                if stringEqAt(metas.0, 0, "(__xa_type_meta") != nil {
+                if (stringEqAt(metas.0, 0, "(__xa_type_meta")) != nil {
                     let r = tryParseLisp(metas.0)
                     if (r[0] == "ok" &&
                         pairp(r[1]) &&

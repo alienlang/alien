@@ -182,7 +182,7 @@ func xanLinDivCoeffs(_ cs: Any?, _ d: Any?, _ acc: Any?) -> Any? {
 
 /// Exact CG integer division cut: requires d > 0 and d | c_i for all i
 func xanLinCgDiv(_ l: Any?, _ d: Any?) -> Any? {
-    if (d <= 0 || !(xanLinAllDivP(l.1, d) != nil)) {
+    if (d <= 0 || !((xanLinAllDivP(l.1, d)) != nil)) {
         return nil
     } else {
         return (xanCeilDiv(l.0, d), xanLinDivCoeffs(l.1, d, nil))
@@ -227,7 +227,7 @@ func xanLinValidCoeffsP(_ cs: Any?, _ prev: Any?, _ terms: Any?) -> Any? {
             numberp(p.1) &&
             !(p.1 == 0) &&
             (prev == nil || prev < p.0) &&
-            xanTermIsIntP(p.0, terms) != nil) {
+            (xanTermIsIntP(p.0, terms)) != nil) {
             return nil
         } else {
             return xanLinValidCoeffsP(cs.1, p.0, terms)
@@ -237,7 +237,7 @@ func xanLinValidCoeffsP(_ cs: Any?, _ prev: Any?, _ terms: Any?) -> Any? {
 
 /// Kernel check verifying a linear inequality is canonically well-formed over integer terms.
 func xanLinValidP(_ l: Any?, _ terms: Any?) -> Any? {
-    return (pairp(l) && numberp(l.0) && xanLinValidCoeffsP(l.1, nil, terms) != nil)
+    return (pairp(l) && numberp(l.0) && (xanLinValidCoeffsP(l.1, nil, terms)) != nil)
 }
 
 /// Pure lexicographic order on sparse monomials (guarantees multiplicative monotonicity over Z[x]).
@@ -592,7 +592,7 @@ func xanKPolyReplayDefs(_ steps: Any?, _ bank: Any?, _ bankN: Any?, _ terms: Any
             let i2 = nth(3, st)
             if (!numberp(v) ||
                 (pmap.index(forKey: v) != nil) ||
-                !(xanTermIsIntP(v, terms) != nil) ||
+                !((xanTermIsIntP(v, terms)) != nil) ||
                 !numberp(i1) ||
                 !numberp(i2) ||
                 i1 < 0 ||
@@ -622,7 +622,10 @@ func xanKPolyReplayDefs(_ steps: Any?, _ bank: Any?, _ bankN: Any?, _ terms: Any
                 } else {
                     let va = td[1]
                     let vb = td[2]
-                    if (va == v || vb == v || !(xanTermIsIntP(va, terms) != nil) || !(xanTermIsIntP(vb, terms) != nil)) {
+                    if (va == v ||
+                        vb == v ||
+                        !((xanTermIsIntP(va, terms)) != nil) ||
+                        !((xanTermIsIntP(vb, terms)) != nil)) {
                         return (nil, nil)
                     } else {
                         let pa = pmap[va, default: xanPolyVar(va)]
@@ -640,8 +643,8 @@ func xanKPolyReplayDefs(_ steps: Any?, _ bank: Any?, _ bankN: Any?, _ terms: Any
 
 /// Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
 func xanKCheckPolyDefEq(_ bank: Any?, _ bankN: Any?, _ terms: Any?, _ v1: Any?, _ v2: Any?, _ defSteps: Any?) -> Any? {
-    if (!(xanTermIsIntP(v1, terms) != nil) ||
-        !(xanTermIsIntP(v2, terms) != nil) ||
+    if (!((xanTermIsIntP(v1, terms)) != nil) ||
+        !((xanTermIsIntP(v2, terms)) != nil) ||
         !(xanProperListP(defSteps) != nil)) {
         return nil
     } else {
@@ -714,8 +717,8 @@ func xanKCheckTeqList(_ hypsLe: Any?, _ hypsTeq: Any?, _ terms: Any?, _ pfs: Any
     } else if (!pairp(pfs) || !pairp(a1) || !pairp(a2)) {
         return nil
     } else {
-        return (xanKCheckTeq(hypsLe, hypsTeq, terms, pfs.0, a1.0, a2.0, depth + 1) != nil &&
-            xanKCheckTeqList(hypsLe, hypsTeq, terms, pfs.1, a1.1, a2.1, depth) != nil)
+        return ((xanKCheckTeq(hypsLe, hypsTeq, terms, pfs.0, a1.0, a2.0, depth + 1)) != nil &&
+            (xanKCheckTeqList(hypsLe, hypsTeq, terms, pfs.1, a1.1, a2.1, depth)) != nil)
     }
 }
 
@@ -742,8 +745,8 @@ func xanKCheckTeq(_ hypsLe: Any?, _ hypsTeq: Any?, _ terms: Any?, _ pf: Any?, _ 
             let mid = nth(1, pf)
             return (numberp(mid) &&
                 (terms.index(forKey: mid) != nil) &&
-                xanKCheckTeq(hypsLe, hypsTeq, terms, nth(2, pf), t1, mid, depth + 1) != nil &&
-                xanKCheckTeq(hypsLe, hypsTeq, terms, nth(3, pf), mid, t2, depth + 1) != nil)
+                (xanKCheckTeq(hypsLe, hypsTeq, terms, nth(2, pf), t1, mid, depth + 1)) != nil &&
+                (xanKCheckTeq(hypsLe, hypsTeq, terms, nth(3, pf), mid, t2, depth + 1)) != nil)
         } else if (tag == "congr" && xanProperListLen(pf) == 2) {
             let d1 = terms[t1]
             let d2 = terms[t2]
@@ -751,15 +754,15 @@ func xanKCheckTeq(_ hypsLe: Any?, _ hypsTeq: Any?, _ terms: Any?, _ pf: Any?, _ 
                 d2[0] == "app" &&
                 d1[1] == d2[1] &&
                 xanProperListP(cadr(pf)) != nil &&
-                xanKCheckTeqList(hypsLe, hypsTeq, terms, cadr(pf), d1[2], d2[2], depth) != nil)
+                (xanKCheckTeqList(hypsLe, hypsTeq, terms, cadr(pf), d1[2], d2[2], depth)) != nil)
         } else if (tag == "lia-eq" && xanProperListLen(pf) == 3) {
-            if !(xanTermIsIntP(t1, terms) != nil && xanTermIsIntP(t2, terms) != nil) {
+            if !((xanTermIsIntP(t1, terms)) != nil && (xanTermIsIntP(t2, terms)) != nil) {
                 return nil
             } else {
                 let ltIneq = xanLinLt(t1, t2)
                 let gtIneq = xanLinLt(t2, t1)
-                return (xanKCheckRefutation((ltIneq, hypsLe), hypsTeq, nil, terms, nth(1, pf), depth + 1) != nil &&
-                    xanKCheckRefutation((gtIneq, hypsLe), hypsTeq, nil, terms, nth(2, pf), depth + 1) != nil)
+                return ((xanKCheckRefutation((ltIneq, hypsLe), hypsTeq, nil, terms, nth(1, pf), depth + 1)) != nil &&
+                    (xanKCheckRefutation((gtIneq, hypsLe), hypsTeq, nil, terms, nth(2, pf), depth + 1)) != nil)
             }
         } else if (tag == "struct-proj" && xanProperListLen(pf) == 2) {
             let idx = cadr(pf)
@@ -806,8 +809,8 @@ func xanKCheckTeq(_ hypsLe: Any?, _ hypsTeq: Any?, _ terms: Any?, _ pf: Any?, _ 
                 let j = nth(1, d1[2])
                 if !((terms.index(forKey: vs) != nil) &&
                     (terms.index(forKey: vlenId) != nil) &&
-                    xanTermIsIntP(j, terms) != nil &&
-                    xanTermIsIntP(vlenId, terms) != nil) {
+                    (xanTermIsIntP(j, terms)) != nil &&
+                    (xanTermIsIntP(vlenId, terms)) != nil) {
                     return nil
                 } else {
                     let ds = terms[vs]
@@ -826,18 +829,18 @@ func xanKCheckTeq(_ hypsLe: Any?, _ hypsTeq: Any?, _ terms: Any?, _ pf: Any?, _ 
                         let i = nth(1, ds[2])
                         let x = nth(2, ds[2])
                         return (x == t2 &&
-                            xanTermIsIntP(i, terms) != nil &&
-                            xanTermIsIntP(x, terms) != nil &&
-                            xanKCheckTeq(hypsLe, hypsTeq, terms, eqIj, i, j, depth + 1) != nil &&
-                            xanKCheckRefutation(
+                            (xanTermIsIntP(i, terms)) != nil &&
+                            (xanTermIsIntP(x, terms)) != nil &&
+                            (xanKCheckTeq(hypsLe, hypsTeq, terms, eqIj, i, j, depth + 1)) != nil &&
+                            (xanKCheckRefutation(
                                 (xanLinAdd(xanLinVar(i), xanLinConst(1)), hypsLe),
                                 hypsTeq,
                                 nil,
                                 terms,
                                 certGe0,
                                 depth + 1
-                            ) != nil &&
-                            xanKCheckRefutation((xanLinDiff(vlenId, i), hypsLe), hypsTeq, nil, terms, certLt, depth + 1) != nil)
+                            )) != nil &&
+                            (xanKCheckRefutation((xanLinDiff(vlenId, i), hypsLe), hypsTeq, nil, terms, certLt, depth + 1)) != nil)
                     }
                 }
             }
@@ -855,7 +858,7 @@ func xanKCheckTeq(_ hypsLe: Any?, _ hypsTeq: Any?, _ terms: Any?, _ pf: Any?, _ 
                 let vt = d1[1].1
                 let vm = nth(0, d1[2])
                 let j = nth(1, d1[2])
-                if !((terms.index(forKey: vm) != nil) && xanTermIsIntP(j, terms) != nil) {
+                if !((terms.index(forKey: vm) != nil) && (xanTermIsIntP(j, terms)) != nil) {
                     return nil
                 } else {
                     let dm = terms[vm]
@@ -869,17 +872,17 @@ func xanKCheckTeq(_ hypsLe: Any?, _ hypsTeq: Any?, _ terms: Any?, _ pf: Any?, _ 
                         let n = nth(0, dm[2])
                         let x = nth(1, dm[2])
                         return (x == t2 &&
-                            xanTermIsIntP(n, terms) != nil &&
-                            xanTermIsIntP(x, terms) != nil &&
-                            xanKCheckRefutation(
+                            (xanTermIsIntP(n, terms)) != nil &&
+                            (xanTermIsIntP(x, terms)) != nil &&
+                            (xanKCheckRefutation(
                                 (xanLinAdd(xanLinVar(j), xanLinConst(1)), hypsLe),
                                 hypsTeq,
                                 nil,
                                 terms,
                                 certGe0,
                                 depth + 1
-                            ) != nil &&
-                            xanKCheckRefutation((xanLinDiff(n, j), hypsLe), hypsTeq, nil, terms, certLt, depth + 1) != nil)
+                            )) != nil &&
+                            (xanKCheckRefutation((xanLinDiff(n, j), hypsLe), hypsTeq, nil, terms, certLt, depth + 1)) != nil)
                     }
                 }
             }
@@ -907,7 +910,7 @@ func xanKCheckTeq(_ hypsLe: Any?, _ hypsTeq: Any?, _ terms: Any?, _ pf: Any?, _ 
                     idx < xanProperListLen(d2[2]) &&
                     nth(idx, d1[2]) == t1 &&
                     nth(idx, d2[2]) == t2 &&
-                    xanKCheckTeq(hypsLe, hypsTeq, terms, eqC, c1, c2, depth + 1) != nil)
+                    (xanKCheckTeq(hypsLe, hypsTeq, terms, eqC, c1, c2, depth + 1)) != nil)
             }
         } else {
             return nil
@@ -978,7 +981,7 @@ func xanKCgMccormick(_ st: Any?, _ bank: Any?, _ bankN: Any?, _ terms: Any?) -> 
         } else {
             let va = td[1]
             let vb = td[2]
-            if !(xanTermIsIntP(va, terms) != nil && xanTermIsIntP(vb, terms) != nil) {
+            if !((xanTermIsIntP(va, terms)) != nil && (xanTermIsIntP(vb, terms)) != nil) {
                 return nil
             } else {
                 let b1 = xanKExtractUnitBound(bank[i1], va)
@@ -1027,7 +1030,7 @@ func xanKCgMulConst(_ st: Any?, _ bank: Any?, _ bankN: Any?, _ terms: Any?) -> A
         } else {
             let va = td[1]
             let vb = td[2]
-            if !(xanTermIsIntP(va, terms) != nil && xanTermIsIntP(vb, terms) != nil) {
+            if !((xanTermIsIntP(va, terms)) != nil && (xanTermIsIntP(vb, terms)) != nil) {
                 return nil
             } else {
                 let vc = (wa == 0 ? va : vb)
@@ -1057,7 +1060,7 @@ func xanKCgMulSq(_ st: Any?, _ terms: Any?) -> Any? {
         return nil
     } else {
         let td = terms[mv]
-        if (td[0] == "mul" && td[1] == td[2] && xanTermIsIntP(td[1], terms) != nil) {
+        if (td[0] == "mul" && td[1] == td[2] && (xanTermIsIntP(td[1], terms)) != nil) {
             return xanLinVarC(mv, -1)
         } else {
             return nil
@@ -1078,7 +1081,7 @@ func xanKCgFdivC(_ st: Any?, _ terms: Any?) -> Any? {
         } else {
             let va = td[1]
             let d = td[2]
-            if (!(xanTermIsIntP(va, terms) != nil) || !numberp(d) || d == 0) {
+            if (!((xanTermIsIntP(va, terms)) != nil) || !numberp(d) || d == 0) {
                 return nil
             } else if d > 0 {
                 if w == 1 {
@@ -1114,7 +1117,7 @@ func xanKCgFmodC(_ st: Any?, _ terms: Any?) -> Any? {
         if !(tr[0] == "fmod-c" &&
             tq[0] == "fdiv-c" &&
             tr[1] == tq[1] &&
-            xanTermIsIntP(tr[1], terms) != nil &&
+            (xanTermIsIntP(tr[1], terms)) != nil &&
             numberp(tr[2]) &&
             numberp(tq[2]) &&
             tr[2] == tq[2] &&
@@ -1175,8 +1178,8 @@ func xanKCgFdivVar(_ st: Any?, _ bank: Any?, _ bankN: Any?, _ terms: Any?) -> An
             tq[2] == tr[2] &&
             tp[1] == qv &&
             tp[2] == tq[2] &&
-            xanTermIsIntP(tq[1], terms) != nil &&
-            xanTermIsIntP(tq[2], terms) != nil) {
+            (xanTermIsIntP(tq[1], terms)) != nil &&
+            (xanTermIsIntP(tq[2], terms)) != nil) {
             return nil
         } else {
             let va = tq[1]
@@ -1217,11 +1220,11 @@ func xanKCgEqStep(_ st: Any?, _ tag: Any?, _ bank: Any?, _ bankN: Any?, _ hypsLe
         (side == 1 || side == -1) &&
         ({
             if tag == "poly-eq" {
-                return (xanProperListP(pf) != nil && xanKCheckPolyDefEq(bank, bankN, terms, v1, v2, pf) != nil)
+                return (xanProperListP(pf) != nil && (xanKCheckPolyDefEq(bank, bankN, terms, v1, v2, pf)) != nil)
             } else {
-                return (xanTermIsIntP(v1, terms) != nil &&
-                    xanTermIsIntP(v2, terms) != nil &&
-                    xanKCheckTeq(hypsLe, hypsTeq, terms, pf, v1, v2, depth + 1) != nil)
+                return ((xanTermIsIntP(v1, terms)) != nil &&
+                    (xanTermIsIntP(v2, terms)) != nil &&
+                    (xanKCheckTeq(hypsLe, hypsTeq, terms, pf, v1, v2, depth + 1)) != nil)
             }
         }()) != nil) {
         if side == 1 {
@@ -1334,7 +1337,7 @@ func xanKCheckRefutation(_ hypsLe: Any?, _ hypsTeq: Any?, _ hypsTne: Any?, _ ter
             if !(numberp(cidx) && cidx >= 0 && xanProperListP(steps) != nil) {
                 return nil
             } else if steps == nil {
-                return (cidx < xanProperListLen(hypsLe) && xanLinIsContraP(xanKHypAt(hypsLe, cidx)) != nil)
+                return (cidx < xanProperListLen(hypsLe) && (xanLinIsContraP(xanKHypAt(hypsLe, cidx))) != nil)
             } else if (steps.1 == nil &&
                 pairp(steps.0) &&
                 caar(steps) == "comb" &&
@@ -1357,13 +1360,13 @@ func xanKCheckRefutation(_ hypsLe: Any?, _ hypsTeq: Any?, _ hypsTne: Any?, _ ter
             let k = nth(2, cert)
             let lcert = nth(3, cert)
             let rcert = nth(4, cert)
-            if !(xanLinValidP(lexpr, terms) != nil && numberp(k)) {
+            if !((xanLinValidP(lexpr, terms)) != nil && numberp(k)) {
                 return nil
             } else {
                 let leftLe = xanLinAdd(lexpr, xanLinConst(0 - k))
                 let rightLe = xanLinAdd(xanLinNeg(lexpr), xanLinConst(k + 1))
-                return (xanKCheckRefutation((leftLe, hypsLe), hypsTeq, hypsTne, terms, lcert, depth + 1) != nil &&
-                    xanKCheckRefutation((rightLe, hypsLe), hypsTeq, hypsTne, terms, rcert, depth + 1) != nil)
+                return ((xanKCheckRefutation((leftLe, hypsLe), hypsTeq, hypsTne, terms, lcert, depth + 1)) != nil &&
+                    (xanKCheckRefutation((rightLe, hypsLe), hypsTeq, hypsTne, terms, rcert, depth + 1)) != nil)
             }
         } else if (tag == "teq-contra" && xanProperListLen(cert) == 4) {
             let t1 = nth(1, cert)
@@ -1371,16 +1374,16 @@ func xanKCheckRefutation(_ hypsLe: Any?, _ hypsTeq: Any?, _ hypsTne: Any?, _ ter
             let epf = nth(3, cert)
             return (numberp(t1) &&
                 numberp(t2) &&
-                xanPairMemSymP(hypsTne, t1, t2) != nil &&
-                xanKCheckTeq(hypsLe, hypsTeq, terms, epf, t1, t2, depth + 1) != nil)
+                (xanPairMemSymP(hypsTne, t1, t2)) != nil &&
+                (xanKCheckTeq(hypsLe, hypsTeq, terms, epf, t1, t2, depth + 1)) != nil)
         } else if (tag == "ctor-disjoint" && xanProperListLen(cert) == 4) {
             let t1 = nth(1, cert)
             let t2 = nth(2, cert)
             let epf = nth(3, cert)
             return (numberp(t1) &&
                 numberp(t2) &&
-                xanTermsDisjointP(t1, t2, terms) != nil &&
-                xanKCheckTeq(hypsLe, hypsTeq, terms, epf, t1, t2, depth + 1) != nil)
+                (xanTermsDisjointP(t1, t2, terms)) != nil &&
+                (xanKCheckTeq(hypsLe, hypsTeq, terms, epf, t1, t2, depth + 1)) != nil)
         } else {
             return nil
         }
@@ -1666,7 +1669,7 @@ func xanSCcCheckDisjointInner(_ id1: Any?, _ rest: Any?, _ terms: Any?, _ adj: A
         return nil
     } else {
         let id2 = rest.0
-        if xanTermsDisjointP(id1, id2, terms) != nil {
+        if (xanTermsDisjointP(id1, id2, terms)) != nil {
             let pf = xanSCcFindProof(adj, id1, id2)
             if pf != nil {
                 return ["ctor-disjoint", id1, id2, pf]
@@ -1708,7 +1711,7 @@ func xanSCcCollectIntEqsInner(_ id1: Any?, _ rest: Any?, _ terms: Any?, _ adj: A
         return acc
     } else {
         let id2 = rest.0
-        if xanTermIsIntP(id2, terms) != nil {
+        if (xanTermIsIntP(id2, terms)) != nil {
             let pf = xanSCcFindProof(adj, id1, id2)
             if pf != nil {
                 return xanSCcCollectIntEqsInner(id1, rest.1, terms, adj, ([id1, id2, pf], acc))
@@ -1727,7 +1730,7 @@ func xanSCcCollectIntEqsList(_ tids: Any?, _ terms: Any?, _ adj: Any?, _ acc: An
         return acc
     } else {
         let id1 = tids.0
-        if xanTermIsIntP(id1, terms) != nil {
+        if (xanTermIsIntP(id1, terms)) != nil {
             return xanSCcCollectIntEqsList(
                 tids.1,
                 terms,
@@ -2977,7 +2980,7 @@ func xanRatMax(_ r1: Any?, _ r2: Any?) -> Any? {
         return r2
     } else if r2 == nil {
         return r1
-    } else if xanRatLeP(r1, r2) != nil {
+    } else if (xanRatLeP(r1, r2)) != nil {
         return r2
     } else {
         return r1
@@ -2990,7 +2993,7 @@ func xanRatMin(_ r1: Any?, _ r2: Any?) -> Any? {
         return r2
     } else if r2 == nil {
         return r1
-    } else if xanRatLeP(r1, r2) != nil {
+    } else if (xanRatLeP(r1, r2)) != nil {
         return r1
     } else {
         return r2
@@ -3347,8 +3350,8 @@ private func xanSQuickCg(_ hyps: [Any]) -> Any {
 /// Attempt a pure LIA refutation using precomputed nonlinear metadata and return the certificate only if the kernel checker verifies it.
 func xanSProveLiaOnlyEx(_ hypsLe: Any?, _ hypsTeq: Any?, _ allTids: Any?, _ terms: Any?, _ nlInfo: Any?) -> Any? {
     let cert = (xanSQuickCg(hypsLe) != nil ||
-        xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, nil, nlInfo, 0) != nil)
-    if (cert != nil && xanKCheckRefutation(hypsLe, hypsTeq, nil, terms, cert, 0) != nil) {
+        (xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, nil, nlInfo, 0)) != nil)
+    if (cert != nil && (xanKCheckRefutation(hypsLe, hypsTeq, nil, terms, cert, 0)) != nil) {
         return cert
     } else {
         return nil
@@ -3478,7 +3481,7 @@ func xanSAddIntArgs(_ args: XanIntlist, _ terms: [Int64: Any], _ m: XanIntuset) 
         return m
     } else {
         let a = args.0
-        if xanTermIsIntP(a, terms) != nil {
+        if (xanTermIsIntP(a, terms)) != nil {
             return xanSAddIntArgs(args.1, terms, m.merging([a: true]) { _, new in new })
         } else {
             return xanSAddIntArgs(args.1, terms, m)
@@ -3513,8 +3516,8 @@ func xanSAddTneInts(_ hypsTne: [(Int64, Int64)], _ terms: [Int64: Any], _ m: Xan
         let p = hypsTne.0
         let a = p.0
         let b = p.1
-        let m1: XanIntuset = (xanTermIsIntP(a, terms) != nil ? m.merging([a: true]) { _, new in new } : m)
-        let m2: XanIntuset = (xanTermIsIntP(b, terms) != nil ? m1.merging([b: true]) { _, new in new } : m1)
+        let m1: XanIntuset = ((xanTermIsIntP(a, terms)) != nil ? m.merging([a: true]) { _, new in new } : m)
+        let m2: XanIntuset = ((xanTermIsIntP(b, terms)) != nil ? m1.merging([b: true]) { _, new in new } : m1)
         return xanSAddTneInts(hypsTne.1, terms, m2)
     }
 }
@@ -3525,7 +3528,7 @@ func xanSAddAdjInts(_ ks: XanIntlist, _ terms: [Int64: Any], _ m: XanIntuset) ->
         return m
     } else {
         let k = ks.0
-        if xanTermIsIntP(k, terms) != nil {
+        if (xanTermIsIntP(k, terms)) != nil {
             return xanSAddAdjInts(ks.1, terms, m.merging([k: true]) { _, new in new })
         } else {
             return xanSAddAdjInts(ks.1, terms, m)
@@ -3596,9 +3599,9 @@ func xanProveRefutationCore(_ hypsLe: Any?, _ hypsTeq: Any?, _ hypsTne: Any?, _ 
     let adj1 = xanSCcAddStructProjs(allTids, terms, adj0)
     let adj2 = xanSCcAddVecAxioms(allTids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj1)
     let adj3 = xanSCcSaturateBuckets(buckets, terms, adj2, 5)
-    let ccHit = (xanSCcCheckTne(hypsTne, adj3) != nil || xanSCcCheckDisjoint(allTids, terms, adj3) != nil)
+    let ccHit = ((xanSCcCheckTne(hypsTne, adj3)) != nil || (xanSCcCheckDisjoint(allTids, terms, adj3)) != nil)
     if ccHit != nil {
-        if xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, ccHit, 0) != nil {
+        if (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, ccHit, 0)) != nil {
             return ("ok", ccHit)
         } else {
             return ("kernel-err", "Internal kernel rejection on CC certificate")
@@ -3607,7 +3610,7 @@ func xanProveRefutationCore(_ hypsLe: Any?, _ hypsTeq: Any?, _ hypsTne: Any?, _ 
         let ccEqs = xanSCcCollectIntEqs(allTids, terms, adj3, nil)
         let liaCert = xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, ccEqs, nlInfo, 0)
         if liaCert != nil {
-            if xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, liaCert, 0) != nil {
+            if (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, liaCert, 0)) != nil {
                 return ("ok", liaCert)
             } else {
                 return ("kernel-err", "Internal kernel rejection on LIA certificate")
@@ -3623,9 +3626,9 @@ func xanProveRefutationCore(_ hypsLe: Any?, _ hypsTeq: Any?, _ hypsTne: Any?, _ 
                 } else {
                     let adj4 = noR.1
                     let adj5 = xanSCcSaturateBuckets(buckets, terms, adj4, 4)
-                    let ccHit2 = (xanSCcCheckTne(hypsTne, adj5) != nil || xanSCcCheckDisjoint(allTids, terms, adj5) != nil)
+                    let ccHit2 = ((xanSCcCheckTne(hypsTne, adj5)) != nil || (xanSCcCheckDisjoint(allTids, terms, adj5)) != nil)
                     if ccHit2 != nil {
-                        if xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, ccHit2, 0) != nil {
+                        if (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, ccHit2, 0)) != nil {
                             return ("ok", ccHit2)
                         } else {
                             return ("kernel-err", "Internal kernel rejection on NO-CC certificate")
@@ -3635,7 +3638,7 @@ func xanProveRefutationCore(_ hypsLe: Any?, _ hypsTeq: Any?, _ hypsTne: Any?, _ 
                         let liaCert2 = (ccEqs2 == nil ? nil : xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, ccEqs2, nlInfo, 0))
                         if liaCert2 == nil {
                             return ("unproved", nil)
-                        } else if xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, liaCert2, 0) != nil {
+                        } else if (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, liaCert2, 0)) != nil {
                             return ("ok", liaCert2)
                         } else {
                             return ("kernel-err", "Internal kernel rejection on NO-LIA certificate")
@@ -3653,7 +3656,7 @@ func xanProveRefutation(_ hypsLe: Any?, _ hypsTeq: Any?, _ hypsTne: Any?, _ next
     let cert = xanSQuickCg(hypsLe)
     if cert == nil {
         return xanProveRefutationCore(hypsLe, hypsTeq, hypsTne, nextId, terms)
-    } else if xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, 0) != nil {
+    } else if (xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, 0)) != nil {
         return ("ok", cert)
     } else {
         return ("kernel-err", "Internal kernel rejection on direct CG certificate")

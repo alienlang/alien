@@ -2836,17 +2836,27 @@ func xaBeWasmBufAppend(buf any, cap_2 any, lenAddr any, lsrc any, ln any, lt any
 	}
 }
 
-// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
+// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated)
+// and mark `g_inited = 3` when initialized so pure-leaf fast paths detect dirty `lasterr` without a linear-memory load.
 func xaBeWasmLasterrAppend(lsrc any, ln any, lt any, mc any, acc any) any {
-	return xaBeWasmBufAppend(
-		xaBeWasmLasterr(mc),
-		4095,
-		(xaBeWasmScratch(mc) + 24),
-		lsrc,
-		ln,
-		lt,
-		true,
-		acc,
+	return xaBeWasmAsm(
+		xaBeWasmBufAppend(
+			xaBeWasmLasterr(mc),
+			4095,
+			(xaBeWasmScratch(mc) + 24),
+			lsrc,
+			ln,
+			lt,
+			true,
+			acc,
+		),
+		gget(xaBeWasmGInited()),
+		i32(2),
+		op(70),
+		if_(64),
+		i32(3),
+		gset(xaBeWasmGInited()),
+		end(),
 	)
 }
 
@@ -4375,7 +4385,7 @@ func xaBeWasmGenRtInit(mc any) any {
 		nil,
 		gget(xaBeWasmGInited()),
 		i32(2),
-		op(70),
+		op(78),
 		if_(64),
 		ret(),
 		end(),
@@ -4682,6 +4692,8 @@ func xaBeWasmGenExport(d any, mc any) any {
 			i32(xaBeWasmLasterr(mc)),
 			i32(0),
 			mem(58, 0, 0),
+			i32(2),
+			gset(xaBeWasmGInited()),
 			xaBeWasmPro(fx_2, mc),
 			xaBeWasmExpParams(ps, 0, fx_2, mc),
 			xaBeWasmAccAppend(call),
@@ -5543,7 +5555,8 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	wasi := xaTgtWasiP(td)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
 	lmod1 := func() any { if alTruthy(shakeP) { return xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) }; return lmod }()
-	lmod2 := xaBeWasmSpecF64Mod(xaBeWasmSpecPrintMod(lmod1, dataMap), cmod, td)
+	wlPr := xaBeWasmPrepLeafMod(lmod1, exps, td)
+	lmod2 := xaBeWasmSpecF64Mod(xaBeWasmSpecPrintMod(alHead(wlPr), dataMap), cmod, td)
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod2, cmod)
 	bcloFlbls0 := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
@@ -5593,11 +5606,12 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 		__th_16 := xaBeWasmMput("flm-any", fnLblMap, __th_15)
 		__th_17 := xaBeWasmMput("wo", nth(8, td), __th_16)
 		__th_18 := xaBeWasmMput("mcu-nogc", mcuOk, __th_17)
-		__th_19 := xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_18)
+		__th_19 := xaBeWasmMput("wleaf-map", alTail(wlPr), __th_18)
+		__th_20 := xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_19)
 		return xaBeWasmMput(
 			"nursery",
 			func() any { if numberp(nurseryBytes) { return nurseryBytes }; return 4194304 }(),
-			__th_19,
+			__th_20,
 		)
 	}()
 	mc0b := func() any {
@@ -5668,7 +5682,11 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	)
 	mc3 := alTail(gi)
 	rti := xaBeWasmGenRtInit(mc3)
-	expRecs := xaBeWasmGenExports(exps, mc3, nil)
+	expRecs := xaBeWasmGenExports(
+		exps,
+		xaBeWasmMput("wleaf-recs", xaBeWasmIndexWleafRecs(alHead(cu), map[any]any{}), mc3),
+		nil,
+	)
 	gens := func() any { if alTruthy(libP) { return expRecs }; return alCons(xaBeWasmGenMain(xaBeWasmEntryName(mc3), mc3), expRecs) }()
 	helpers := xaBeWasmGenHelpers(mc3, libPfx)
 	_hn := func() any { if (xaListLen(helpers) == helpersN) { return true }; return func() any { panic(alCat("xa-be-wasm: ", alCat(alStr(xaListLen(helpers)), " host helper exports, but helpers-n reserves ", alStr(helpersN)))) }() }()

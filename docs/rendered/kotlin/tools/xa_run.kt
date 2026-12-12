@@ -15,20 +15,21 @@ fun xaCliMain(): Long {
             (opts(xarParseArgsLoop(args, xarDefaultOpts())))(),
             run {
                 when {
-                    opts.getOrDefault("help", null) != null -> {
+                    (opts.getOrDefault("help", null)) != null -> {
                         xarPrintHelp()
                     }
-                    opts.getOrDefault("self-test", null) != null -> {
+                    (opts.getOrDefault("self-test", null)) != null -> {
                         val selfExe = xarRealSelfExe(argv0)
                         val selfDir = if (xarAbsPathP(selfExe) != null) xarDirname(selfExe) else ""
                         val mnts = xarLoadMountinfo()
                         xarRunSelfTest(opts, selfExe, selfDir, mnts)
                     }
-                    (opts.getOrDefault("strict-types", null) != null &&
-                        opts.getOrDefault("no-typecheck", null) != null) -> {
+                    ((opts.getOrDefault("strict-types", null)) != null &&
+                        (opts.getOrDefault("no-typecheck", null)) != null) -> {
                         xarErr("--strict-types cannot be combined with --no-typecheck", 2L)
                     }
-                    (opts.getOrDefault("build-only", null) != null && opts.getOrDefault("no-cache", null) != null) -> {
+                    ((opts.getOrDefault("build-only", null)) != null &&
+                        (opts.getOrDefault("no-cache", null)) != null) -> {
                         xarErr("--build-only cannot be combined with --no-cache", 2L)
                     }
                     (opts.getOrDefault("script", null)) == null -> {
@@ -78,8 +79,8 @@ fun xaCliMain(): Long {
                                             (libDir(xarResolveLibDir(opts.getOrDefault("lib-dir", null), repoRoot)))(),
                                             run {
                                                 val envNoCache = xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE") == "1"
-                                                val noCache = (opts.getOrDefault("no-cache", null) != null ||
-                                                    (envNoCache != null && !(opts.getOrDefault("build-only", null) != null)))
+                                                val noCache = ((opts.getOrDefault("no-cache", null)) != null ||
+                                                    (envNoCache != null && !((opts.getOrDefault("build-only", null)) != null)))
                                                 if (noCache != null) {
                                                     xarRunNoCache(opts, cli, compiler, libDir)
                                                 } else {

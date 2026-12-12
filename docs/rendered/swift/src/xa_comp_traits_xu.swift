@@ -84,7 +84,7 @@ func xaTrxuMetaVdecls(_ vs: Any?, _ raws: Any?, _ acc: Any?) -> Any? {
             pairp(r) &&
             stringp(r.0) &&
             v.0 == r.0 &&
-            xaProperListP(xaNthSafe(2, v)) != nil &&
+            (xaProperListP(xaNthSafe(2, v))) != nil &&
             xaProperListP(r.1) != nil &&
             xaListLen(xaNthSafe(2, v)) == xaListLen(r.1))
         return xaTrxuMetaVdecls(
@@ -645,7 +645,7 @@ func xaTrxuSeedP1(_ tlow: Any?, _ targets: Any?, _ ivars: Any?, _ ctx: Any?) -> 
         xaTrxuSymListP(tysym.1) == nil ||
         (xaListLen(tysym.1) == xaListLen(ivars)) == nil) {
         fatalError("Impl error: malformed parameterized impl record of trait " + tlow)
-    } else if xaSbHasP(pkey, ctx) != nil {
+    } else if (xaSbHasP(pkey, ctx)) != nil {
         fatalError("Impl error: overlapping impls of trait " + tlow + " for " + xaTrTyShow(tysym) + " and for an impl of the same constructor in a separately compiled unit")
     } else {
         return xaAvlPut(pkey, [ivars, xaTrLows(tysym.1, nil), tysym, xaTrTyShow(tysym)], ctx)
@@ -676,7 +676,7 @@ func xaTrxuSeedPp(_ tlow: Any?, _ r: Any?, _ ctx: Any?) -> Any? {
     let ms = (ifm == nil ? nil : ifm.1)
     if (sp.0 == nil && (xaTrxuFindTraitMeta(tlow, ms)) == nil) {
         return ctx
-    } else if (sp.0 == nil && xaTrxuFindOldPimpl(tlow, xaTrBimplChead((nth(3, r)).0), ms) != nil) {
+    } else if (sp.0 == nil && (xaTrxuFindOldPimpl(tlow, xaTrBimplChead((nth(3, r)).0), ms)) != nil) {
         return xaTrxuSeedPpOld(tlow, r, ctx)
     } else if sp.0 == nil {
         fatalError("Impl error: parameterized impl record of trait " + tlow + " has no matching impl record")
@@ -783,7 +783,7 @@ func xaTrxuTnameP(_ s: Any?) -> Any? {
 
 /// Validates a mangled component: a non-empty string of lowercase letters, digits and `_`.
 func xaTrxuCompP(_ s: Any?) -> Any? {
-    return (stringp(s) && Int64(s.count) > 0 && xaTrxuCompLoop(s, 0, Int64(s.count)) != nil)
+    return (stringp(s) && Int64(s.count) > 0 && (xaTrxuCompLoop(s, 0, Int64(s.count))) != nil)
 }
 
 /// Byte loop of `xa-trxu-comp-p`.
@@ -845,20 +845,20 @@ func xaTrxuBdefP(_ f: Any?, _ pfx: Any?) -> Any? {
         xaListLen(f) >= 4 &&
         symbolp(f.0) &&
         f.0 != nil &&
-        xaStrIn(stringDowncase(String(f.0)), "def", "def-", "defun", "defun-local") != nil &&
+        (xaStrIn(stringDowncase(String(f.0)), "def", "def-", "defun", "defun-local")) != nil &&
         pairp(nth(1, f)) &&
-        xaProperListP(nth(1, f)) != nil &&
+        (xaProperListP(nth(1, f))) != nil &&
         symbolp((nth(1, f)).0) &&
         ((nth(1, f)).0) != nil &&
         ({
             let nm = stringDowncase(String((nth(1, f)).0))
             return (Int64(nm.count) > Int64(pfx.count) &&
                 sub(nm, 0, Int64(pfx.count)) == pfx &&
-                xaTrxuCompP(sub(nm, Int64(pfx.count), Int64(nm.count))) != nil)
+                (xaTrxuCompP(sub(nm, Int64(pfx.count), Int64(nm.count)))) != nil)
         }()) != nil &&
         pairp((nth(1, f)).1) &&
-        xaTgxValidTpsP((nth(1, f)).1) != nil &&
-        xaProperListP(nth(2, f)) != nil &&
+        (xaTgxValidTpsP((nth(1, f)).1)) != nil &&
+        (xaProperListP(nth(2, f))) != nil &&
         xaTgxHasBodyP(f.1.1.1) != nil)
 }
 
@@ -868,7 +868,7 @@ func xaTrxuBdefsP(_ ds: Any?, _ pfx: Any?, _ seen: Any?) -> Any? {
         return true
     } else if pairp(ds) == nil {
         return nil
-    } else if (xaTrxuBdefP(ds.0, pfx) != nil && (xaSbHasP(xaTgxDefName(ds.0), seen)) == nil) {
+    } else if ((xaTrxuBdefP(ds.0, pfx)) != nil && (xaSbHasP(xaTgxDefName(ds.0), seen)) == nil) {
         return xaTrxuBdefsP(ds.1, pfx, xaAvlPut(xaTgxDefName(ds.0), true, seen))
     } else {
         return nil
@@ -885,8 +885,8 @@ func xaTrxuLinksP(_ ls: Any?, _ own: Any?) -> Any? {
     } else if (pairp(ls.0) &&
         xaProperListP(ls.0) != nil &&
         xaListLen(ls.0) == 6 &&
-        xaTgxValidNameP(nth(0, ls.0)) != nil &&
-        xaTgxValidLinksP([ls.0], xaTrNameMod(nth(0, ls.0))) != nil &&
+        (xaTgxValidNameP(nth(0, ls.0))) != nil &&
+        (xaTgxValidLinksP([ls.0], xaTrNameMod(nth(0, ls.0)))) != nil &&
         (nth(4, ls.0) == true || (Int64(own.count) > 0 && xaTrNameMod(nth(0, ls.0)) == own))) {
         return xaTrxuLinksP(ls.1, own)
     } else {
@@ -902,25 +902,25 @@ func xaTrxuLinksP(_ ls: Any?, _ own: Any?) -> Any? {
 func xaTrxuValidMetaP(_ m: Any?) -> Any? {
     let h = xaTrxuHead(m)
     return (xaProperListP(m) != nil &&
-        xaTrxuTnameP(nth(1, m)) != nil &&
+        (xaTrxuTnameP(nth(1, m))) != nil &&
         ({
             if h == "__xa_pimpl_meta" {
                 return (xaListLen(m) == 9 &&
-                    xaTrxuCompP(nth(2, m)) != nil &&
-                    xaTrxuTargetsP(nth(3, m)) != nil &&
-                    xaProperListP(nth(4, m)) != nil &&
-                    xaTrxuIvarsP(nth(4, m), nil) != nil &&
-                    xaTrxuOwnerP(nth(5, m)) != nil &&
-                    xaTrxuIvarsInP(nth(4, m), nth(3, m)) != nil &&
+                    (xaTrxuCompP(nth(2, m))) != nil &&
+                    (xaTrxuTargetsP(nth(3, m))) != nil &&
+                    (xaProperListP(nth(4, m))) != nil &&
+                    (xaTrxuIvarsP(nth(4, m), nil)) != nil &&
+                    (xaTrxuOwnerP(nth(5, m))) != nil &&
+                    (xaTrxuIvarsInP(nth(4, m), nth(3, m))) != nil &&
                     xaTrxuTargetsComp(nth(3, m), xaTrxuIvarNames(nth(4, m), nil), nil) == nth(2, m) &&
                     pairp(nth(6, m)) &&
-                    xaTrxuBdefsP(nth(6, m), xaTrBimplName(nth(1, m), nth(2, m), ""), nil) != nil &&
-                    xaTrxuLinksP(nth(7, m), nth(5, m)) != nil &&
-                    xaTgxValidFreesP(nth(8, m)) != nil)
+                    (xaTrxuBdefsP(nth(6, m), xaTrBimplName(nth(1, m), nth(2, m), ""), nil)) != nil &&
+                    (xaTrxuLinksP(nth(7, m), nth(5, m))) != nil &&
+                    (xaTgxValidFreesP(nth(8, m))) != nil)
             } else if h == "__xa_tdef_meta" {
                 return (xaListLen(m) == 7 &&
-                    xaTrxuMethP(nth(2, m)) != nil &&
-                    xaTrxuOwnerP(nth(3, m)) != nil &&
+                    (xaTrxuMethP(nth(2, m))) != nil &&
+                    (xaTrxuOwnerP(nth(3, m))) != nil &&
                     nth(3, m) == ({
                         let md = xaTrNameMod(nth(1, m))
                         if md == nil {
@@ -929,17 +929,17 @@ func xaTrxuValidMetaP(_ m: Any?) -> Any? {
                             return md
                         }
                     }()) &&
-                    xaTgxValidDefP(nth(4, m), xaTrxuTdefName(nth(1, m), nth(2, m))) != nil &&
-                    xaTrxuLinksP(nth(5, m), nth(3, m)) != nil &&
-                    xaTgxValidFreesP(nth(6, m)) != nil)
+                    (xaTgxValidDefP(nth(4, m), xaTrxuTdefName(nth(1, m), nth(2, m)))) != nil &&
+                    (xaTrxuLinksP(nth(5, m), nth(3, m))) != nil &&
+                    (xaTgxValidFreesP(nth(6, m))) != nil)
             } else if h == "__xa_pimpl_none" {
                 return (xaListLen(m) == 4 &&
-                    xaTrxuCompP(nth(2, m)) != nil &&
+                    (xaTrxuCompP(nth(2, m))) != nil &&
                     stringp(nth(3, m)) &&
                     Int64((nth(3, m)).count) > 0)
             } else if h == "__xa_tdef_none" {
                 return (xaListLen(m) == 4 &&
-                    xaTrxuMethP(nth(2, m)) != nil &&
+                    (xaTrxuMethP(nth(2, m))) != nil &&
                     stringp(nth(3, m)) &&
                     Int64((nth(3, m)).count) > 0)
             } else {
@@ -1000,7 +1000,7 @@ func xaTrxuInhWalk(_ fs: Any?, _ forms: Any?, _ ifm: Any?, _ acc: Any?) -> Any? 
 func xaTrxuFindTraitMeta(_ tlow: Any?, _ ifm: Any?) -> Any? {
     if pairp(ifm) == nil {
         return nil
-    } else if (xaStrIn(xaTrxuHead(ifm.0), "__xa_trait_meta", "__xa_trait_meta2") != nil &&
+    } else if ((xaStrIn(xaTrxuHead(ifm.0), "__xa_trait_meta", "__xa_trait_meta2")) != nil &&
         nth(1, ifm.0) == tlow) {
         return ifm.0
     } else {
@@ -1079,7 +1079,7 @@ func xaTrxuXinhLoop(_ ms: Any?, _ dms: Any?, _ have: Any?, _ tlow: Any?, _ comp:
             env,
             bm,
             sg,
-            (((xaStrInListP(nm, dms)) == nil || xaTrmpMsHasP(nm, have) != nil) ? acc : (xaTrxuXinhStub(ms.0, sym(xaTrImplNameC(tlow, comp, nm)), env, bm, sg), acc))
+            (((xaStrInListP(nm, dms)) == nil || (xaTrmpMsHasP(nm, have)) != nil) ? acc : (xaTrxuXinhStub(ms.0, sym(xaTrImplNameC(tlow, comp, nm)), env, bm, sg), acc))
         )
     }
 }
@@ -1122,7 +1122,7 @@ func xaTrxuSubst(_ ty: Any?, _ env: Any?, _ bm: Any?) -> Any? {
         } else {
             return hit.1
         }
-    } else if (pairp(ty) && symbolp(ty.0) && ty.0 != nil && xaTrxuBindOf(ty.0, bm) != nil) {
+    } else if (pairp(ty) && symbolp(ty.0) && ty.0 != nil && (xaTrxuBindOf(ty.0, bm)) != nil) {
         return nth(1, xaTrxuBindOf(ty.0, bm))
     } else if pairp(ty) {
         return (xaTrxuSubst1(ty.0, env, bm), xaTrxuSubst1(ty.1, env, bm))
@@ -1215,7 +1215,7 @@ func xaTrxuMangledPfx(_ e: Any?) -> Any? {
 func xaTrxuAddInh(_ dms: Any?, _ ms: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
     if dms == nil {
         return acc
-    } else if xaTrmpMsHasP(dms.0, ms) != nil {
+    } else if (xaTrmpMsHasP(dms.0, ms)) != nil {
         return xaTrxuAddInh(dms.1, ms, pfx, acc)
     } else {
         return xaTrxuAddInh(dms.1, ms, pfx, xaAppendFast(acc, [[dms.0, pfx + xaTrZenc(dms.0)]]))
@@ -1299,7 +1299,7 @@ func xaTrxuMentions(_ stk: Any?, _ gset: Any?, _ acc: Any?) -> Any? {
             return xaTrxuMentions((x.0, (x.1, stk.1)), gset, acc)
         } else if ((symbolp(x) && x != nil) || stringp(x)) {
             let l = stringDowncase(String(x))
-            return xaTrxuMentions(stk.1, gset, (xaSbHasP(l, gset) != nil ? xaAvlPut(l, true, acc) : acc))
+            return xaTrxuMentions(stk.1, gset, ((xaSbHasP(l, gset)) != nil ? xaAvlPut(l, true, acc) : acc))
         } else {
             return xaTrxuMentions(stk.1, gset, acc)
         }
@@ -1324,7 +1324,7 @@ func xaTrxuReach(_ work: Any?, _ rmap: Any?, _ seen: Any?) -> Any? {
 func xaTrxuPushNew(_ xs: Any?, _ seen: Any?, _ work: Any?) -> Any? {
     if xs == nil {
         return work
-    } else if xaSbHasP(xs.0, seen) != nil {
+    } else if (xaSbHasP(xs.0, seen)) != nil {
         return xaTrxuPushNew(xs.1, seen, work)
     } else {
         return xaTrxuPushNew(xs.1, seen, (xs.0, work))
@@ -1344,7 +1344,7 @@ func xaTrxuAddAll(_ xs: Any?, _ set: Any?) -> Any? {
 func xaTrxuGroupLoop(_ gen: Any?, _ rmap: Any?, _ all: Any?, _ tbl: Any?) -> Any? {
     if gen == nil {
         return tbl
-    } else if xaSbHasP(nth(0, gen.0), tbl) != nil {
+    } else if (xaSbHasP(nth(0, gen.0), tbl)) != nil {
         return xaTrxuGroupLoop(gen.1, rmap, all, tbl)
     } else {
         let v = nth(0, gen.0)
@@ -1372,7 +1372,7 @@ func xaTrxuAllGen(_ gen: Any?, _ acc: Any?) -> Any? {
 func xaTrxuSccMembers(_ ks: Any?, _ v: Any?, _ rmap: Any?, _ full: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
-    } else if (ks.0 == v || xaSbHasP(v, xaTrxuReach([ks.0], rmap, nil)) != nil) {
+    } else if (ks.0 == v || (xaSbHasP(v, xaTrxuReach([ks.0], rmap, nil))) != nil) {
         let h = xaAvlGet(ks.0, full)
         return xaTrxuSccMembers(ks.1, v, rmap, full, (h == nil ? acc : (h.1, acc)))
     } else {
@@ -1434,7 +1434,7 @@ func xaTrxuReplace(_ s: Any?, _ pat: Any?, _ rep: Any?, _ i: Any?, _ acc: Any?) 
     let j = (Int64(pat.count) == 0 ? -1 : stringFind(s, pat, i))
     if j < 0 {
         return acc + sub(s, i, Int64(s.count))
-    } else if (xaTrxuDelimP(s, j - 1) != nil && xaTrxuDelimP(s, j + Int64(pat.count)) != nil) {
+    } else if ((xaTrxuDelimP(s, j - 1)) != nil && (xaTrxuDelimP(s, j + Int64(pat.count))) != nil) {
         return xaTrxuReplace(s, pat, rep, j + Int64(pat.count), acc + sub(s, i, j) + rep)
     } else {
         return xaTrxuReplace(s, pat, rep, j + Int64(pat.count), acc + sub(s, i, j + Int64(pat.count)))
@@ -1518,7 +1518,7 @@ func xaTrxuIvarNames(_ es: Any?, _ acc: Any?) -> Any? {
 func xaTrxuIvarsInP(_ es: Any?, _ ts: Any?) -> Any? {
     if pairp(es) == nil {
         return true
-    } else if xaSbHasP(es.0.0, xaTgxSyms([ts], nil)) != nil {
+    } else if (xaSbHasP(es.0.0, xaTgxSyms([ts], nil))) != nil {
         return xaTrxuIvarsInP(es.1, ts)
     } else {
         return nil
@@ -1535,7 +1535,7 @@ func xaTrxuTargetsComp(_ ts: Any?, _ ivs: Any?, _ acc: Any?) -> Any? {
     } else {
         let t0 = ts.0
         let c = ({
-            if (symbolp(t0) && t0 != nil && xaStrInListP(stringDowncase(String(t0)), ivs) != nil) {
+            if (symbolp(t0) && t0 != nil && (xaStrInListP(stringDowncase(String(t0)), ivs)) != nil) {
                 return "zv"
             } else if (symbolp(t0) && t0 != nil) {
                 return xaTrZenc(String(t0))
@@ -1575,7 +1575,7 @@ func xaTrxuPubRecs(_ recs: Any?, _ privmap: Any?, _ sigTypes: Any?, _ acc: Any?)
             recs.1,
             privmap,
             sigTypes,
-            (((xaModPrivHit(nm, privmap)) == nil || xaSbHasP(nm, sigTypes) != nil) ? (recs.0, acc) : acc)
+            (((xaModPrivHit(nm, privmap)) == nil || (xaSbHasP(nm, sigTypes)) != nil) ? (recs.0, acc) : acc)
         )
     }
 }
@@ -1590,7 +1590,7 @@ func xaTrxuChkPubLink(_ nm: Any?, _ pub: Any?, _ mods: Any?) -> Any? {
         return true
     } else if ({
         let hit = xaAvlGet(m, mods)
-        return (hit != nil && xaSbHasP(xaSplitModPrefix(nm).1, nth(0, hit.1)) != nil)
+        return (hit != nil && (xaSbHasP(xaSplitModPrefix(nm).1, nth(0, hit.1))) != nil)
     }()) != nil {
         return true
     } else {
@@ -1609,7 +1609,7 @@ func xaTrxuSeedSigs(_ items: Any?, _ ifm: Any?, _ ctx: Any?) -> Any? {
         return xaTrxuSeedSigs(
             items.1,
             ifm,
-            ((xaXifItemKindP(it, "xif-sig") != nil && stringp(nth(1, it)) && pairp(it.1.1.1)) ? xaTrxuSeedSig(nth(1, it), nth(3, it), ifm, ctx) : ctx)
+            (((xaXifItemKindP(it, "xif-sig")) != nil && stringp(nth(1, it)) && pairp(it.1.1.1)) ? xaTrxuSeedSig(nth(1, it), nth(3, it), ifm, ctx) : ctx)
         )
     }
 }
@@ -1650,11 +1650,11 @@ func xaTrxuSeedSig(_ nm: Any?, _ stub0: Any?, _ ifm: Any?, _ ctx: Any?) -> Any? 
 func xaTrxuStubSig(_ stub: Any?, _ hdr: Any?) -> Any? {
     let sig = (pairp(stub.1.1) ? xaSplitDefunSig(stub.1.1.1) : nil)
     let tpset = (pairp(hdr) ? xaStrListToAvl(xaTrxuHdrNames(hdr.1, nil), nil) : nil)
-    let ret = ((sig != nil && nth(0, sig) != nil) ? nth(1, sig) : nil)
+    let ret = ((sig != nil && (nth(0, sig)) != nil) ? nth(1, sig) : nil)
     if ret == nil {
         return nil
     } else {
-        return [nth(2, stub), (xaTrTyOpenP(ret, tpset) != nil ? nil : ret), tpset, ret]
+        return [nth(2, stub), ((xaTrTyOpenP(ret, tpset)) != nil ? nil : ret), tpset, ret]
     }
 }
 

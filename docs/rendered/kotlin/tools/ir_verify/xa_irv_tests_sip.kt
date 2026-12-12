@@ -313,7 +313,7 @@ private fun xavSipFinalIrLoop(comp: String, cases: List<Any?>): String {
             ""
         )
         val out = nth(1L, r)
-        if (r.first == 0L && stringEqAt(out, 0L, nth(1L, c)) != null) {
+        if (r.first == 0L && (stringEqAt(out, 0L, nth(1L, c))) != null) {
             return xavSipFinalIrLoop(comp, cases.second)
         } else {
             return "final x86-64 IR check, expected " + nth(1L, c) + ": " + out + nth(2L, r)
@@ -830,7 +830,7 @@ fun xavRunVscrUnitTests(): Any? {
             xavAmirRtUseMask("rt_f16_widen_v") == 192L) -> {
             return Pair(null, "vscr unit failed: vector scratch helper arity/use-mask mismatch")
         }
-        !(xavStrContainsP(unfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame") != null) -> {
+        !((xavStrContainsP(unfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame")) != null) -> {
             return Pair(null, "vscr unit failed: unframed end overlap check missed: " + unfErr)
         }
         else -> {

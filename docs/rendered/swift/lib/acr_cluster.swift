@@ -143,7 +143,7 @@ enum AcrCluster {
     /// Pre-listen PIDs use node 0 as a local alias, but exit notices use the current node ID.
     private static func localWatchKey(_ p: ServicePid, _ nid: Int64) -> String {
         let key = formatSexp(p)
-        if stringEqAt(key, 0, "#<pid:0.") != nil {
+        if (stringEqAt(key, 0, "#<pid:0.")) != nil {
             return "#<pid:" + String(nid) + sub(key, 7, Int64(key.count))
         } else {
             return key
@@ -651,7 +651,7 @@ enum AcrCluster {
                 return Tls.acrTlsRead(conn, ms)
             }
         }()
-        precondition(pair(Tls.tlsconnection, r) != nil, "ensures contract failed")
+        precondition((pair(Tls.tlsconnection, r)) != nil, "ensures contract failed")
         return result
     }
 
@@ -1132,7 +1132,7 @@ enum AcrCluster {
                 }
             }
         }()
-        precondition(pair(Tls.tlsconnection, str) != nil, "ensures contract failed")
+        precondition((pair(Tls.tlsconnection, str)) != nil, "ensures contract failed")
         return result
     }
 

@@ -694,7 +694,7 @@ pub fn xat21_norm_ty(ty: Val, st: Val, fuel: i64) -> Val {
         ty
     } else if al_truthy(&(xat21_name_p(ty))) {
         let a = al_map_get_or(al_at(st, 4), xat21_lc(ty), None);
-        if ((!a.is_none()) && (al_at(a, 1)).is_none() && (!(al_at(st, 9)).contains_key(xat21_lc(ty)))) {
+        if ((!a.is_none()) && (al_at(a, 1)).is_none() && (!((al_at(st, 9)).contains_key(xat21_lc(ty))))) {
             xat21_norm_ty(xat21_unrefine(al_at(a, 2)), st, al_wrap((fuel - 1)))
         } else {
             ty
@@ -703,7 +703,7 @@ pub fn xat21_norm_ty(ty: Val, st: Val, fuel: i64) -> Val {
         al_truthy(&(xat21_plist_p(ty))) &&
         al_truthy(&(xat21_name_p(head(ty)))) &&
         (al_at(st, 4)).contains_key(xat21_lc(head(ty))) &&
-        (!(al_at((al_at(st, 4)).get(xat21_lc(head(ty))), 1)).is_none())) {
+        (!((al_at((al_at(st, 4)).get(xat21_lc(head(ty))), 1)).is_none()))) {
         let a = (al_at(st, 4)).get(xat21_lc(head(ty)));
         xat21_norm_ty(xat21_subst_ty(xat21_unrefine(al_at(a, 2)), xat21_zip_sm(al_at(a, 1), tail(ty), HashMap::new())), st, al_wrap((fuel - 1)))
     } else if (pairp(ty) && al_truthy(&(xat21_plist_p(ty))) && (!(al_truthy(&(xat21_is(head(ty), "dyn")))))) {
@@ -1041,7 +1041,7 @@ pub fn xat21_pat_env(pat: Val, env: Val, tvs: Val, st: Val) -> Val {
         xat21_pat_env(tail(pat), xat21_pat_env(head(pat), env, tvs, st), tvs, st)
     } else if (al_truthy(&(xat21_name_p(pat))) &&
         (!(xat21_lc(pat) == "_")) &&
-        (!(al_at(st, 7)).contains_key(xat21_lc(pat)))) {
+        (!((al_at(st, 7)).contains_key(xat21_lc(pat))))) {
         xat21_env_bind(env, pat, None)
     } else {
         env
@@ -1160,7 +1160,7 @@ pub fn xat21_tyof_call(e: Val, env: Val, cx: Val) -> Val {
     } else if (al_at(st, 5)).contains_key(h) {
         let d = (al_at(st, 5)).get(h);
         if ((al_at(d, 3)).is_none() ||
-            (!(xat21_ty_tvar(al_at(d, 3), xat21_set_of(al_at(d, 1), HashMap::new()))).is_none())) {
+            (!((xat21_ty_tvar(al_at(d, 3), xat21_set_of(al_at(d, 1), HashMap::new()))).is_none()))) {
             None
         } else {
             xat21_unrefine(al_at(d, 3))
@@ -1448,7 +1448,7 @@ pub fn xat21_walk_pack(e: Val, env: Val, cx: Val, acc: Val) -> Val {
     let ty = xat21_tyof(nth(2, e), env, cx);
     let site = xat21_site_of(e, sp, gk, ty, cx);
     let g = al_map_get_or(al_at(cx, 3), gk, None);
-    let out = (if (g.is_none() || (!(al_at(site, 5)).is_none())) { vec![head(e), nth(1, e), head(rx)] } else { (if al_eq(al_at(site, 2), sym("tparam")) { vec![al_at(g, 2), head(rx)] } else { {
+    let out = (if (g.is_none() || (!((al_at(site, 5)).is_none()))) { vec![head(e), nth(1, e), head(rx)] } else { (if al_eq(al_at(site, 2), sym("tparam")) { vec![al_at(g, 2), head(rx)] } else { {
         let c = al_map_get_or(al_at(g, 1), al_at(site, 3), None);
         if c.is_none() {
             vec![head(e), nth(1, e), head(rx)]
@@ -1703,7 +1703,7 @@ pub fn xat21_closed_err(tn: String, mi: Val, whole: Val) -> Val {
         xat21_msg_d7(tn, mh)
     } else if (al_truthy(&(exported)) && (!al_truthy(&(whole)))) {
         xat21_msg_d6(tn)
-    } else if (al_truthy(&(exported)) && (!(xat21_ext_import(al_at(mi, 2), al_at(mi, 1))).is_none())) {
+    } else if (al_truthy(&(exported)) && (!((xat21_ext_import(al_at(mi, 2), al_at(mi, 1))).is_none()))) {
         xat21_msg_d7(tn, xat21_ext_import(al_at(mi, 2), al_at(mi, 1)))
     } else {
         None
@@ -1729,7 +1729,7 @@ pub fn xat21_occ(stk: Val, ctx: String, st: Val, acc: Val) -> Val {
 
 /// True when a parameter list mentions a `dyn` type (a law quantifying over dyn keeps the Wave-T18 message).
 pub fn xat21_params_dyn_p(ps: Val) -> bool {
-    (!(xat21_occ(vec![ps], "", xat21_empty_st(), None)).is_none())
+    (!((xat21_occ(vec![ps], "", xat21_empty_st(), None)).is_none()))
 }
 
 /// Walk a def-like form `(head name params tail...)`: the tail is walked under the parameter scope.
@@ -1973,7 +1973,7 @@ pub fn xat21_find_impl(tn: String, ck: String, ty: Val, st: Val, irs: Val) -> Va
     } else if ((!(al_truthy(&(al_at(head(irs), 6))))) && (xat21_ty_key(al_at(head(irs), 1), st) == ck)) {
         head(irs)
     } else if (al_truthy(&(al_at(head(irs), 6))) &&
-        (!(xat21_pat_match(al_at(head(irs), 1), ty, xat21_set_of(xat21_hdr_tvs(nth(1, al_at(head(irs), 7)), None), HashMap::new()), map_put(HashMap::new(), "", true))).is_none())) {
+        (!((xat21_pat_match(al_at(head(irs), 1), ty, xat21_set_of(xat21_hdr_tvs(nth(1, al_at(head(irs), 7)), None), HashMap::new()), map_put(HashMap::new(), "", true))).is_none()))) {
         head(irs)
     } else {
         xat21_find_impl(tn, ck, ty, st, tail(irs))
@@ -1986,7 +1986,7 @@ pub fn xat21_assoc_ok_p(ks: Val, am: Val, ir: Val, st: Val) -> bool {
         true
     } else if al_truthy(&(al_at(ir, 6))) {
         true
-    } else if (!(al_at(ir, 4)).contains_key(head(ks))) {
+    } else if (!((al_at(ir, 4)).contains_key(head(ks)))) {
         xat21_assoc_ok_p(tail(ks), am, ir, st)
     } else if ((!(xat21_ty_key((al_at(ir, 4)).get(head(ks)), st) == xat21_ty_key(am.get(head(ks)), st))) &&
         al_truthy(&(xat21_ground_p(xat21_norm_ty((al_at(ir, 4)).get(head(ks)), st, 16), st))) &&
@@ -2128,7 +2128,7 @@ pub fn xat21_variants_of(sites: Val, tn: Val, g: Val, st: Val, vs: Val, tp: Val)
         let tr = (al_at(st, 0)).get(tn);
         if (!(al_at(s, 1) == tn)) {
             xat21_variants_of(tail(sites), tn, g, st, vs, tp)
-        } else if (!(al_at(s, 5)).is_none()) {
+        } else if (!((al_at(s, 5)).is_none())) {
             cons(None, al_at(s, 5))
         } else if al_eq(al_at(s, 2), sym("tparam")) {
             if al_truthy(&(xat21_has_pimpl_p(tn, al_at(st, 1)))) {
@@ -2191,7 +2191,7 @@ pub fn xat21_variant_err(tn: String, vs: Val, st: Val) -> Val {
         None
     } else if al_truthy(&(al_at(al_at(head(vs), 2), 8))) {
         xat21_msg_d4(tn, al_at(head(vs), 0), xat21_impure_method(al_at(head(vs), 2), (al_at(st, 0)).get(tn)))
-    } else if (!(xat21_ty_bad(al_at(head(vs), 1), st, HashMap::new(), 24)).is_none()) {
+    } else if (!((xat21_ty_bad(al_at(head(vs), 1), st, HashMap::new(), 24)).is_none())) {
         xat21_msg_d5(tn, al_at(head(vs), 0), xat21_ty_bad(al_at(head(vs), 1), st, HashMap::new(), 24))
     } else {
         xat21_variant_err(tn, tail(vs), st)
@@ -2202,7 +2202,7 @@ pub fn xat21_variant_err(tn: String, vs: Val, st: Val) -> Val {
 /// site diagnostics, D6/D7, D3, D9 (instance cap), D4, D5.
 pub fn xat21_check_group(g: Val, sites: Val, st: Val, mi: Val, whole: Val) -> Val {
     let tn = al_at(g, 0);
-    if (!(al_at(st, 0)).contains_key(tn)) {
+    if (!((al_at(st, 0)).contains_key(tn))) {
         cons(None, xat21_msg_d3(tn, al_at(g, 1)))
     } else {
         xat21_let_ok((vr(xat21_variants_of(reverse(sites), tn, g, st, None, None)))(), {
@@ -2214,7 +2214,7 @@ pub fn xat21_check_group(g: Val, sites: Val, st: Val, mi: Val, whole: Val) -> Va
                 cons(None, xat21_msg_d3(tn, al_at(g, 1)))
             } else if (xat21_plen(vs) > xat21_inst_cap()) {
                 cons(None, xat21_msg_d9(tn, al_at(g, 1), xat21_plen(vs)))
-            } else if (!(xat21_variant_err(tn, vs, st)).is_none()) {
+            } else if (!((xat21_variant_err(tn, vs, st)).is_none())) {
                 cons(None, xat21_variant_err(tn, vs, st))
             } else {
                 cons(true, vr)
@@ -3328,7 +3328,7 @@ pub fn xat21_beta_binds(ps: Val, args: Val, bs: Val, ts: Val, ctx: String, pts: 
             cons(None, xat21_msg_dup("parameter", nm, "lambda", ctx))
         } else if (!pairp(p)) {
             xat21_beta_binds(tail(ps), tail(args), cons(vec![nm, head(args)], bs), ts, ctx, pts, map_put(seen, xat21_lc(nm), true))
-        } else if (!(xat21_kind_test(ty, nm)).is_none()) {
+        } else if (!((xat21_kind_test(ty, nm)).is_none())) {
             xat21_beta_binds(tail(ps), tail(args), cons(vec![nm, head(args)], bs), {
                 let k = xat21_kind_test(ty, nm);
                 if (al_eq(k, true) || al_truthy(&(xat21_guarded_p(head(args), ty, pts)))) {
@@ -3564,7 +3564,7 @@ pub fn xat21_rf_param(p: Val, ptys: Val, bound: Val, rs: Val, ctx: String) -> Va
         al_truthy(&(xat21_refine_shape_p(nth(1, head(tail(p))), ptys)))) {
         let ty = nth(1, head(tail(p)));
         xat21_rf_checked(nm, vec![sym("?"), head(ty)], tail(tail(ty)), head(tail(ty)), true, ptys, bound, rs, ctx)
-    } else if (!(xat21_nested_refine(head(tail(p)), ptys)).is_none()) {
+    } else if (!((xat21_nested_refine(head(tail(p)), ptys)).is_none())) {
         cons(None, xat21_msg_r1(xat21_nested_refine(head(tail(p)), ptys), ctx))
     } else if (pairp(tail(tail(p))) && al_truthy(&(xat21_pred_binder_bad_p(nm)))) {
         cons(None, xat21_msg_pred_binder(nm))
@@ -3634,7 +3634,7 @@ pub fn xat21_rf_ret(rt: Val, ptys: Val, bound: Val, rs: Val, ctx: String) -> Val
         al_truthy(&(xat21_name_p(head(head(tail(rt)))))) &&
         (!al_truthy(&(xat21_type_head_p(head(head(tail(rt)))))))) {
         xat21_let_ok((r(xat21_rp(head(tail(rt)), HashMap::new(), rs, ctx)))(), cons(true, cons(vec![head(rt), head(r)], tail(r))))
-    } else if (!(xat21_nested_refine(rt, ptys)).is_none()) {
+    } else if (!((xat21_nested_refine(rt, ptys)).is_none())) {
         cons(None, xat21_msg_r1(xat21_nested_refine(rt, ptys), ctx))
     } else if al_truthy(&(xat21_refine_shape_p(xat21_unq(rt), ptys))) {
         cons(None, xat21_msg_r1(rt, ctx))
@@ -3705,7 +3705,7 @@ pub fn xat21_pat_bad(pat: Val, ptys: Val, ctx: String) -> Val {
         let ty = nth(2, pat);
         if al_truthy(&(xat21_pred_binder_bad_p(nth(1, pat)))) {
             xat21_msg_pred_binder(nth(1, pat))
-        } else if (al_truthy(&(xat21_refine_shape_p(ty, ptys))) || (!(xat21_nested_refine(ty, ptys)).is_none())) {
+        } else if (al_truthy(&(xat21_refine_shape_p(ty, ptys))) || (!((xat21_nested_refine(ty, ptys)).is_none()))) {
             xat21_msg_r1(ty, ctx)
         } else {
             None
@@ -3754,7 +3754,7 @@ pub fn xat21_binds_bad(bs: Val, ptys: Val, ctx: String) -> Val {
         if al_truthy(&(xat21_pred_binder_bad_p(nm))) {
             xat21_msg_pred_binder(nm)
         } else if ((!ty.is_none()) &&
-            (al_truthy(&(xat21_refine_shape_p(ty, ptys))) || (!(xat21_nested_refine(ty, ptys)).is_none()))) {
+            (al_truthy(&(xat21_refine_shape_p(ty, ptys))) || (!((xat21_nested_refine(ty, ptys)).is_none())))) {
             xat21_msg_r1(ty, ctx)
         } else {
             xat21_binds_bad(tail(bs), ptys, ctx)
@@ -3774,7 +3774,7 @@ pub fn xat21_params_bad(ps: Val, ptys: Val, ctx: String) -> Val {
             xat21_msg_pred_binder(head(p))
         } else if ((!tail(p).is_none()) &&
             (al_truthy(&(xat21_refine_shape_p(tail(p), ptys))) ||
-                (!(xat21_nested_refine(tail(p), ptys)).is_none()))) {
+                (!((xat21_nested_refine(tail(p), ptys)).is_none())))) {
             xat21_msg_r1(tail(p), ctx)
         } else {
             xat21_params_bad(tail(ps), ptys, ctx)

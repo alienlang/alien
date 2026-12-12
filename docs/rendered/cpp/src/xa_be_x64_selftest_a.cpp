@@ -2099,7 +2099,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
               return al_and(
                 xa_be_x64_ir_has_exact_op_p(out_live, sexp(int64_t{70}, int64_t{0}, int64_t{600})),
                 [&]() -> AlVal {
-                  return xa_be_x64_ir_has_exact_op_p(out_bsr, sexp(int64_t{70}, int64_t{11}, int64_t{600}));
+                  return al_and(
+                    xa_be_x64_ir_has_exact_op_p(out_bsr, sexp(int64_t{70}, int64_t{11}, int64_t{600})),
+                    [&]() -> AlVal {
+                      return (!(al_truthy(xa_be_x64_r11_dead_cfg_p(
+                        al_list(sexp(int64_t{1}, int64_t{0}, int64_t{7})),
+                        AlMap{},
+                        nullptr
+                      ))));
+                    }
+                  );
                 }
               );
             }

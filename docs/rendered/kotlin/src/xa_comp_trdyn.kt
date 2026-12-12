@@ -43,7 +43,7 @@ fun xaTrdynTyName(ty: Any?): Any? {
 // Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
 // dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
 fun xaTrdynUnref(ty: Any?): Any? {
-    if (xaTrStructRefP(ty) != null && xaTrdynNameP(stringDowncase((nth(1L, ty)).toString())) != null) {
+    if (xaTrStructRefP(ty) != null && (xaTrdynNameP(stringDowncase((nth(1L, ty)).toString()))) != null) {
         return nth(1L, ty)
     } else {
         return ty
@@ -203,7 +203,7 @@ fun xaTrdynInsBind(b: Any?, xs: Any?, acc: Any?): Any? {
         xs == null -> {
             return xaTrRevOnto(acc, listOf(b))
         }
-        xaTrefStrLt(b.first, xs.first.first) != null -> {
+        (xaTrefStrLt(b.first, xs.first.first)) != null -> {
             return xaTrRevOnto(acc, Pair(b, xs))
         }
         else -> {
@@ -260,7 +260,7 @@ fun xaTrdynOrderLoop(stk: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any?
         (stk == null || n > xaTrSuperCap()) -> {
             return reverse(acc)
         }
-        xaSbHasP(stk.first, seen) != null -> {
+        (xaSbHasP(stk.first, seen)) != null -> {
             return xaTrdynOrderLoop(stk.second, ctx, seen, acc, n + 1L)
         }
         else -> {
@@ -375,7 +375,7 @@ fun xaTrdynSafeTry(tlow: Any?, binds: Any?, ctx: Any?, d: Any?): Any? {
     val tps = xaTrmpTrecTps(trec)
     return (trec != null &&
         xaListLen(tps) == 1L &&
-        xaTrdynMethodsOkP(nth(2L, trec), tps.first, binds, tlow, ctx) != null)
+        (xaTrdynMethodsOkP(nth(2L, trec), tps.first, binds, tlow, ctx)) != null)
 }
 
 // Boolean form of the O2 / O3 method checks.
@@ -415,13 +415,13 @@ fun xaTrdynMethodWhy(r: Any?, tp: Any?, binds: Any?, tlow: Any?, ctx: Any?): Any
         (pairp(ps) && symbolp(p0) && p0 != null && stringDowncase(p0.toString()) == tp) == null -> {
             return "method " + nth(1L, r) + " does not take Self as its first parameter"
         }
-        xaTrdynMentionsP(
+        (xaTrdynMentionsP(
             listOf(
                 xaTrdynBindTys(xaTrefPtys(ps.second, null), binds, tp, null),
                 xaTrdynBindTy(nth(3L, r), binds, tp)
             ),
             tp
-        ) != null -> {
+        )) != null -> {
             return "method " + nth(1L, r) + " mentions Self outside its receiver"
         }
         else -> {
@@ -443,7 +443,7 @@ fun xaTrdynBindTy(ty: Any?, binds: Any?, tp: Any?): Any? {
             ty.second.second == null &&
             symbolp(nth(1L, ty)) &&
             stringDowncase((nth(1L, ty)).toString()) == tp &&
-            xaTrdynBindOf(xaTrBaseName(stringDowncase(ty.first.toString())), binds) != null) -> {
+            (xaTrdynBindOf(xaTrBaseName(stringDowncase(ty.first.toString())), binds)) != null) -> {
             return (xaTrdynBindOf(xaTrBaseName(stringDowncase(ty.first.toString())), binds)).second
         }
         pairp(ty) -> {
@@ -519,7 +519,7 @@ fun xaTrdynProjIn(stk: Any?, tp: Any?, assocs: Any?, binds: Any?): Any? {
         pairp(stk.first) == null -> {
             return xaTrdynProjIn(stk.second, tp, assocs, binds)
         }
-        run {
+        (run {
             val ty = stk.first
             (symbolp(ty.first) &&
                 ty.first != null &&
@@ -527,9 +527,9 @@ fun xaTrdynProjIn(stk: Any?, tp: Any?, assocs: Any?, binds: Any?): Any? {
                 ty.second.second == null &&
                 symbolp(nth(1L, ty)) &&
                 stringDowncase((nth(1L, ty)).toString()) == tp &&
-                xaTrdynAssocDeclaredP(xaTrBaseName(stringDowncase(ty.first.toString())), assocs) != null &&
+                (xaTrdynAssocDeclaredP(xaTrBaseName(stringDowncase(ty.first.toString())), assocs)) != null &&
                 (xaTrdynBindOf(xaTrBaseName(stringDowncase(ty.first.toString())), binds)) == null)
-        } != null -> {
+        }) != null -> {
             return stk.first.first.toString()
         }
         else -> {
@@ -714,7 +714,7 @@ fun xaTrdynColMcls(cls: Any?, recvP: Any?, rem: Any?): Any? {
             if (pairp(cl)) {
                 val pat = cl.first
                 val r0 = xaTrdynPushMode(cl.second, "expr", rem)
-                if (recvP != null && xaTrdynHeadP(pat, ":after") != null) {
+                if (recvP != null && (xaTrdynHeadP(pat, ":after")) != null) {
                     xaTrdynPushMode(pat.second, "expr", r0)
                 } else {
                     Pair(Pair(pat, "pat"), r0)
@@ -764,7 +764,7 @@ fun xaTrdynColImpl(es: Any?, rem: Any?): Any? {
         return rem
     } else {
         val e = es.first
-        val r1 = if (xaTrdynHeadP(e, ":type") != null && pairp(e.second) && pairp(e.second.second)) Pair(Pair(nth(2L, e), "ty"), rem) else Pair(Pair(e, "expr"), rem)
+        val r1 = if ((xaTrdynHeadP(e, ":type")) != null && pairp(e.second) && pairp(e.second.second)) Pair(Pair(nth(2L, e), "ty"), rem) else Pair(Pair(e, "expr"), rem)
         return xaTrdynColImpl(es.second, r1)
     }
 }
@@ -793,17 +793,17 @@ fun xaTrdynColExprStep(x: Any?, rem: Any?, acc: Any?, ctx: Any?): Any? {
             (hn == "case" && pairp(args)) -> {
                 return xaTrdynCollectM(Pair(Pair(args.first, "expr"), xaTrdynColCaseCls(args.second, rem)), acc, ctx)
             }
-            (xaStrIn(hn, "let", "let*", "par-let") != null && pairp(args)) -> {
+            ((xaStrIn(hn, "let", "let*", "par-let")) != null && pairp(args)) -> {
                 return xaTrdynCollectM(xaTrdynColBnds(args.first, xaTrdynPushMode(args.second, "expr", rem)), acc, ctx)
             }
-            (xaStrIn(hn, "mv-let", "bind") != null && pairp(args)) -> {
+            ((xaStrIn(hn, "mv-let", "bind")) != null && pairp(args)) -> {
                 return xaTrdynCollectM(
                     xaTrdynColParams(args.first, xaTrdynPushMode(args.second, "expr", rem)),
                     acc,
                     ctx
                 )
             }
-            (xaStrIn(hn, "if-some", "when-some") != null && pairp(args)) -> {
+            ((xaStrIn(hn, "if-some", "when-some")) != null && pairp(args)) -> {
                 return xaTrdynCollectM(xaTrdynColSome(args.first, xaTrdynPushMode(args.second, "expr", rem)), acc, ctx)
             }
             (hn == "match" && pairp(args)) -> {
@@ -816,7 +816,7 @@ fun xaTrdynColExprStep(x: Any?, rem: Any?, acc: Any?, ctx: Any?): Any? {
             hn == "recv-match" -> {
                 return xaTrdynCollectM(xaTrdynColMcls(args, true, rem), acc, ctx)
             }
-            (xaStrIn(hn, "if-match", "when-match") != null && pairp(args)) -> {
+            ((xaStrIn(hn, "if-match", "when-match")) != null && pairp(args)) -> {
                 return xaTrdynCollectM(
                     Pair(Pair(args.first, "pat"), xaTrdynPushMode(args.second, "expr", rem)),
                     acc,
@@ -826,20 +826,20 @@ fun xaTrdynColExprStep(x: Any?, rem: Any?, acc: Any?, ctx: Any?): Any? {
             (hn == "lambda" && pairp(args)) -> {
                 return xaTrdynCollectM(xaTrdynColParams(args.first, xaTrdynColSigTail(args.second, rem)), acc, ctx)
             }
-            (xaStrIn(hn, "def", "def-", "defun", "defun-local") != null &&
+            ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != null &&
                 pairp(args) &&
                 pairp(args.second)) -> {
                 val r1 = xaTrdynColParams(nth(1L, args), xaTrdynColSigTail(args.second.second, rem))
                 val r2 = if (pairp(args.first)) xaTrdynPushMode(args.first.second, "ty", r1) else r1
                 return xaTrdynCollectM(r2, acc, ctx)
             }
-            (xaStrIn(hn, "struct", "defstruct") != null && pairp(args)) -> {
+            ((xaStrIn(hn, "struct", "defstruct")) != null && pairp(args)) -> {
                 return xaTrdynCollectM(xaTrdynColSfields(args.second, rem), acc, ctx)
             }
             (hn == "data" && pairp(args)) -> {
                 return xaTrdynCollectM(xaTrdynColDvars(args.second, rem), acc, ctx)
             }
-            (xaStrIn(hn, "type", "newtype") != null && pairp(args) && pairp(args.second)) -> {
+            ((xaStrIn(hn, "type", "newtype")) != null && pairp(args) && pairp(args.second)) -> {
                 return xaTrdynCollectM(Pair(Pair(nth(1L, args), "ty"), rem), acc, ctx)
             }
             (hn == "impl" && pairp(args)) -> {
@@ -848,18 +848,20 @@ fun xaTrdynColExprStep(x: Any?, rem: Any?, acc: Any?, ctx: Any?): Any? {
             (hn == "__xa_mod_top" && pairp(args) && pairp(args.second)) -> {
                 return xaTrdynCollectM(Pair(Pair(nth(1L, args), "expr"), rem), acc, ctx)
             }
-            xaStrIn(
+            (xaStrIn(
                 hn, "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta",
                 "__xa_newtype_meta", "__xa_trait_meta", "__xa_trait_meta2"
-            ) != null -> {
+            )) != null -> {
                 return xaTrdynCollectM(xaTrdynPushMode(args, "ty", rem), acc, ctx)
             }
             (hn == "__xa_uniq" && pairp(args) && pairp(args.second)) -> {
                 val q = xaNthSafe(2L, args)
-                val r1 = if (xaTrdynHeadP(q, "quote") != null && pairp(q.second)) Pair(Pair(nth(1L, q), "ty"), rem) else rem
+                val r1 = if ((xaTrdynHeadP(q, "quote")) != null && pairp(q.second)) Pair(Pair(nth(1L, q), "ty"), rem) else rem
                 return xaTrdynCollectM(Pair(Pair(nth(1L, args), "expr"), r1), acc, ctx)
             }
-            (xaStrIn(hn, "law", "bidi-law", "verify-theorem") != null && pairp(args) && pairp(args.second)) -> {
+            ((xaStrIn(hn, "law", "bidi-law", "verify-theorem")) != null &&
+                pairp(args) &&
+                pairp(args.second)) -> {
                 return xaTrdynCollectM(
                     xaTrdynColParams(nth(1L, args), xaTrdynPushMode(args.second.second, "expr", rem)),
                     acc,
@@ -890,19 +892,19 @@ fun xaTrdynCollectM(stk: Any?, acc: Any?, ctx: Any?): Any? {
             }
             mode == "ty" -> {
                 when {
-                    (xaTrdynHeadP(x, "quote") != null || xaTrdynHeadP(x, "__xa_vec_lit") != null) -> {
+                    ((xaTrdynHeadP(x, "quote")) != null || (xaTrdynHeadP(x, "__xa_vec_lit")) != null) -> {
                         return xaTrdynCollectM(rem, acc, ctx)
                     }
                     xaTrdynQqFormP(x) != null -> {
                         return xaTrdynCollectM(xaTrdynPushMode(xaTrdynQqHoles(x, null), "expr", rem), acc, ctx)
                     }
-                    xaTrdynDynTyP(x, ctx) != null -> {
+                    (xaTrdynDynTyP(x, ctx)) != null -> {
                         return xaTrdynCollectM(rem, Pair(nth(1L, x), acc), ctx)
                     }
                     xaTrdynPackFormP(x) != null -> {
                         return xaTrdynCollectM(
                             xaTrdynPushMode(x.second.second, "expr", rem),
-                            if (xaTrdynTyName(nth(1L, x)) != null) acc else Pair(nth(1L, x), acc),
+                            if ((xaTrdynTyName(nth(1L, x))) != null) acc else Pair(nth(1L, x), acc),
                             ctx
                         )
                     }
@@ -913,13 +915,13 @@ fun xaTrdynCollectM(stk: Any?, acc: Any?, ctx: Any?): Any? {
             }
             mode == "pat" -> {
                 when {
-                    (xaTrdynHeadP(x, "quote") != null || xaTrdynHeadP(x, "__xa_vec_lit") != null) -> {
+                    ((xaTrdynHeadP(x, "quote")) != null || (xaTrdynHeadP(x, "__xa_vec_lit")) != null) -> {
                         return xaTrdynCollectM(rem, acc, ctx)
                     }
-                    (xaTrdynHeadP(x, ":") != null && xaProperListP(x) != null && xaListLen(x) == 3L) -> {
+                    ((xaTrdynHeadP(x, ":")) != null && xaProperListP(x) != null && xaListLen(x) == 3L) -> {
                         return xaTrdynCollectM(Pair(Pair(nth(1L, x), "pat"), Pair(Pair(nth(2L, x), "ty"), rem)), acc, ctx)
                     }
-                    xaTrdynHeadP(x, "record") != null -> {
+                    (xaTrdynHeadP(x, "record")) != null -> {
                         return xaTrdynCollectM(xaTrdynColRecItems(x.second, rem), acc, ctx)
                     }
                     else -> {
@@ -948,11 +950,11 @@ fun xaTrdynCollectTy(stk: Any?, acc: Any?, ctx: Any?): Any? {
 // Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 // `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
 fun xaTrdynDynTyP(x: Any?, ctx: Any?): Any? {
-    return (xaTrdynHeadP(x, "dyn") != null &&
+    return ((xaTrdynHeadP(x, "dyn")) != null &&
         pairp(x.second) &&
         x.second.second == null &&
         (ctx == "all" ||
-            run {
+            (run {
                 val sp = nth(1L, x)
                 when {
                     (symbolp(sp) && sp != null) -> {
@@ -965,13 +967,13 @@ fun xaTrdynDynTyP(x: Any?, ctx: Any?): Any? {
                         null
                     }
                 }
-            } != null))
+            }) != null))
 }
 
 // Tests whether a form is a `(pack-dyn spec expr)` coercion: exactly two operands, so a `case` clause such as
 // `(pack-dyn t)` that merely names the symbol is never read as one.
 fun xaTrdynPackFormP(x: Any?): Any? {
-    return (xaTrdynHeadP(x, "pack-dyn") != null &&
+    return ((xaTrdynHeadP(x, "pack-dyn")) != null &&
         pairp(x.second) &&
         pairp(x.second.second) &&
         x.second.second.second == null)
@@ -980,7 +982,7 @@ fun xaTrdynPackFormP(x: Any?): Any? {
 // Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
 // holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
 fun xaTrdynQqFormP(x: Any?): Any? {
-    return (xaTrdynHeadP(x, "quasiquote") != null && pairp(x.second) && x.second.second == null)
+    return ((xaTrdynHeadP(x, "quasiquote")) != null && pairp(x.second) && x.second.second == null)
 }
 
 // Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
@@ -1083,7 +1085,7 @@ fun xaTrdynMetas(specs: Any?, ctx: Any?, seen: Any?, acc: Any?): Any? {
     } else {
         val p = xaTrdynSpecParseX(specs.first, ctx)
         val nm = xaTrdynNomName(nth(0L, p), nth(2L, p))
-        if (xaSbHasP(nm, seen) != null) {
+        if ((xaSbHasP(nm, seen)) != null) {
             return xaTrdynMetas(specs.second, ctx, seen, acc)
         } else {
             val _t = xaTrdynSpecType(specs.first, ctx)
@@ -1160,13 +1162,13 @@ fun xaTrdynRwTy(x: Any?, ctx: Any?): Any? {
         pairp(x) == null -> {
             return x
         }
-        (xaTrdynHeadP(x, "quote") != null || xaTrdynHeadP(x, "__xa_vec_lit") != null) -> {
+        ((xaTrdynHeadP(x, "quote")) != null || (xaTrdynHeadP(x, "__xa_vec_lit")) != null) -> {
             return x
         }
         xaTrdynQqFormP(x) != null -> {
             return listOf(x.first, xaTrdynRwQq(nth(1L, x), 0L, ctx))
         }
-        xaTrdynDynTyP(x, ctx) != null -> {
+        (xaTrdynDynTyP(x, ctx)) != null -> {
             return xaTrdynSpecType(nth(1L, x), ctx)
         }
         xaTrdynPackFormP(x) != null -> {
@@ -1322,13 +1324,13 @@ fun xaTrdynRwPat(p: Any?, ctx: Any?): Any? {
         !pairp(p) -> {
             return p
         }
-        (xaTrdynHeadP(p, "quote") != null || xaTrdynHeadP(p, "__xa_vec_lit") != null) -> {
+        ((xaTrdynHeadP(p, "quote")) != null || (xaTrdynHeadP(p, "__xa_vec_lit")) != null) -> {
             return p
         }
-        (xaTrdynHeadP(p, ":") != null && xaProperListP(p) != null && xaListLen(p) == 3L) -> {
+        ((xaTrdynHeadP(p, ":")) != null && xaProperListP(p) != null && xaListLen(p) == 3L) -> {
             return listOf(p.first, xaTrdynRwPat1(nth(1L, p), ctx), xaTrdynRwTy1(nth(2L, p), ctx))
         }
-        xaTrdynHeadP(p, "record") != null -> {
+        (xaTrdynHeadP(p, "record")) != null -> {
             return Pair(p.first, xaTrdynRwRecItems(p.second, ctx, null))
         }
         else -> {
@@ -1391,7 +1393,7 @@ fun xaTrdynRwMcls(cls: Any?, recvP: Any?, ctx: Any?, acc: Any?): Any? {
         val ncl = run {
             if (pairp(cl)) {
                 val pat = cl.first
-                Pair(if (recvP != null && xaTrdynHeadP(pat, ":after") != null) Pair(pat.first, xaTrdynRwElems(pat.second, ctx, null)) else xaTrdynRwPat1(pat, ctx), xaTrdynRwElems(cl.second, ctx, null))
+                Pair(if (recvP != null && (xaTrdynHeadP(pat, ":after")) != null) Pair(pat.first, xaTrdynRwElems(pat.second, ctx, null)) else xaTrdynRwPat1(pat, ctx), xaTrdynRwElems(cl.second, ctx, null))
             } else {
                 cl
             }
@@ -1406,7 +1408,7 @@ fun xaTrdynRwImpl(es: Any?, ctx: Any?, acc: Any?): Any? {
         return xaRevPrepend(acc, es)
     } else {
         val e = es.first
-        val ne = if (xaTrdynHeadP(e, ":type") != null && pairp(e.second) && pairp(e.second.second)) listOf(nth(0L, e), nth(1L, e), xaTrdynRwTy1(nth(2L, e), ctx)) else xaTrdynRw1(e, ctx)
+        val ne = if ((xaTrdynHeadP(e, ":type")) != null && pairp(e.second) && pairp(e.second.second)) listOf(nth(0L, e), nth(1L, e), xaTrdynRwTy1(nth(2L, e), ctx)) else xaTrdynRw1(e, ctx)
         return xaTrdynRwImpl(es.second, ctx, Pair(ne, acc))
     }
 }
@@ -1439,13 +1441,13 @@ fun xaTrdynRw(x: Any?, ctx: Any?): Any? {
                 (hn == "case" && pairp(args)) -> {
                     return Pair(hd, Pair(xaTrdynRw1(args.first, ctx), xaTrdynRwCaseCls(args.second, ctx, null)))
                 }
-                (xaStrIn(hn, "let", "let*", "par-let") != null && pairp(args)) -> {
+                ((xaStrIn(hn, "let", "let*", "par-let")) != null && pairp(args)) -> {
                     return Pair(hd, Pair(xaTrdynRwBnds(args.first, ctx, null), xaTrdynRwElems(args.second, ctx, null)))
                 }
-                (xaStrIn(hn, "mv-let", "bind") != null && pairp(args)) -> {
+                ((xaStrIn(hn, "mv-let", "bind")) != null && pairp(args)) -> {
                     return Pair(hd, Pair(xaTrdynRwParams(args.first, ctx, null), xaTrdynRwElems(args.second, ctx, null)))
                 }
-                (xaStrIn(hn, "if-some", "when-some") != null && pairp(args)) -> {
+                ((xaStrIn(hn, "if-some", "when-some")) != null && pairp(args)) -> {
                     return Pair(hd, Pair(xaTrdynRwSome(args.first, ctx), xaTrdynRwElems(args.second, ctx, null)))
                 }
                 (hn == "match" && pairp(args)) -> {
@@ -1454,25 +1456,25 @@ fun xaTrdynRw(x: Any?, ctx: Any?): Any? {
                 hn == "recv-match" -> {
                     return Pair(hd, xaTrdynRwMcls(args, true, ctx, null))
                 }
-                (xaStrIn(hn, "if-match", "when-match") != null && pairp(args)) -> {
+                ((xaStrIn(hn, "if-match", "when-match")) != null && pairp(args)) -> {
                     return Pair(hd, Pair(xaTrdynRwPat1(args.first, ctx), xaTrdynRwElems(args.second, ctx, null)))
                 }
                 (hn == "lambda" && pairp(args)) -> {
                     return Pair(hd, Pair(xaTrdynRwParams(args.first, ctx, null), xaTrdynRwSigTail(args.second, ctx)))
                 }
-                (xaStrIn(hn, "def", "def-", "defun", "defun-local") != null &&
+                ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != null &&
                     pairp(args) &&
                     pairp(args.second)) -> {
                     val nhdr = if (pairp(args.first)) Pair(args.first.first, xaTrdynRwTyElems(args.first.second, ctx, null)) else args.first
                     return Pair(hd, Pair(nhdr, Pair(xaTrdynRwParams(nth(1L, args), ctx, null), xaTrdynRwSigTail(args.second.second, ctx))))
                 }
-                (xaStrIn(hn, "struct", "defstruct") != null && pairp(args)) -> {
+                ((xaStrIn(hn, "struct", "defstruct")) != null && pairp(args)) -> {
                     return Pair(hd, Pair(args.first, xaTrdynRwSfields(args.second, ctx, null)))
                 }
                 (hn == "data" && pairp(args)) -> {
                     return Pair(hd, Pair(args.first, xaTrdynRwDvars(args.second, ctx, null)))
                 }
-                (xaStrIn(hn, "type", "newtype") != null && pairp(args) && pairp(args.second)) -> {
+                ((xaStrIn(hn, "type", "newtype")) != null && pairp(args) && pairp(args.second)) -> {
                     return Pair(hd, Pair(args.first, Pair(xaTrdynRwTy1(nth(1L, args), ctx), args.second.second)))
                 }
                 (hn == "impl" && pairp(args)) -> {
@@ -1481,22 +1483,24 @@ fun xaTrdynRw(x: Any?, ctx: Any?): Any? {
                 (hn == "__xa_mod_top" && pairp(args) && pairp(args.second)) -> {
                     return listOf(hd, args.first, xaTrdynRw1(nth(1L, args), ctx))
                 }
-                xaStrIn(
+                (xaStrIn(
                     hn, "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta",
                     "__xa_newtype_meta", "__xa_trait_meta", "__xa_trait_meta2"
-                ) != null -> {
+                )) != null -> {
                     return Pair(hd, xaTrdynRwTyElems(args, ctx, null))
                 }
                 (hn == "__xa_uniq" && pairp(args) && pairp(args.second)) -> {
                     val q = xaNthSafe(2L, args)
-                    val nq = if (xaTrdynHeadP(q, "quote") != null && pairp(q.second)) listOf(q.first, xaTrdynRwTy1(nth(1L, q), ctx)) else q
+                    val nq = if ((xaTrdynHeadP(q, "quote")) != null && pairp(q.second)) listOf(q.first, xaTrdynRwTy1(nth(1L, q), ctx)) else q
                     if (pairp(args.second.second)) {
                         return Pair(hd, Pair(args.first, Pair(xaTrdynRw1(nth(1L, args), ctx), Pair(nq, args.second.second.second))))
                     } else {
                         return listOf(hd, args.first, xaTrdynRw1(nth(1L, args), ctx))
                     }
                 }
-                (xaStrIn(hn, "law", "bidi-law", "verify-theorem") != null && pairp(args) && pairp(args.second)) -> {
+                ((xaStrIn(hn, "law", "bidi-law", "verify-theorem")) != null &&
+                    pairp(args) &&
+                    pairp(args.second)) -> {
                     return Pair(hd, Pair(args.first, Pair(xaTrdynRwParams(nth(1L, args), ctx, null), xaTrdynRwElems(args.second.second, ctx, null))))
                 }
                 else -> {
@@ -1528,7 +1532,7 @@ fun xaTrdynRwQq(x: Any?, depth: Any?, ctx: Any?): Any? {
         pairp(x) == null -> {
             return x
         }
-        ((xaTrdynHeadP(x, "unquote") != null || xaTrdynHeadP(x, "unquote-splicing") != null) &&
+        (((xaTrdynHeadP(x, "unquote")) != null || (xaTrdynHeadP(x, "unquote-splicing")) != null) &&
             pairp(x.second) &&
             x.second.second == null) -> {
             return listOf(
@@ -1539,7 +1543,7 @@ fun xaTrdynRwQq(x: Any?, depth: Any?, ctx: Any?): Any? {
         xaTrdynQqFormP(x) != null -> {
             return listOf(x.first, xaTrdynRwQq1(nth(1L, x), depth + 1L, ctx))
         }
-        xaTrdynHeadP(x, "__xa_vec_lit") != null -> {
+        (xaTrdynHeadP(x, "__xa_vec_lit")) != null -> {
             return Pair(x.first, xaTrdynRwQqElems(x.second, depth, ctx, null))
         }
         else -> {
@@ -1596,7 +1600,7 @@ fun xaTrdynTraitNames(forms: Any?, ifm: Any?, acc: Any?): Any? {
     when {
         pairp(forms) -> {
             val f = forms.first
-            val h = if (xaTrdynHeadP(f, "trait") != null && pairp(f.second)) nth(1L, f) else null
+            val h = if ((xaTrdynHeadP(f, "trait")) != null && pairp(f.second)) nth(1L, f) else null
             val nm = run {
                 when {
                     (symbolp(h) && h != null) -> {
@@ -1622,7 +1626,7 @@ fun xaTrdynTraitNames(forms: Any?, ifm: Any?, acc: Any?): Any? {
                 null,
                 ifm.second,
                 run {
-                    if ((xaTrdynHeadP(m, "__xa_trait_meta2") != null || xaTrdynHeadP(m, "__xa_trait_meta") != null) &&
+                    if (((xaTrdynHeadP(m, "__xa_trait_meta2")) != null || (xaTrdynHeadP(m, "__xa_trait_meta")) != null) &&
                         pairp(m.second) &&
                         stringp(nth(1L, m))) {
                         Pair(stringDowncase(nth(1L, m)), acc)
@@ -1799,7 +1803,10 @@ fun xaTrdynShowSets(sets: Any?, acc: Any?): Any? {
 
 // Tests whether an inferred receiver type is unusable for packing: unknown, `any`, open or itself dyn.
 fun xaTrdynBadRecvP(c: Any?, tps: Any?): Any? {
-    return (c == null || xaTrTyKey(c) == "any" || xaTrdynTyName(c) != null || xaTrTyOpenP(c, tps) != null)
+    return (c == null ||
+        xaTrTyKey(c) == "any" ||
+        xaTrdynTyName(c) != null ||
+        (xaTrTyOpenP(c, tps)) != null)
 }
 
 // Variance check of a pack's effect arguments against the receiver's instance effects (Section 4.4).
@@ -1812,7 +1819,7 @@ fun xaTrdynChkPackEffs(teps: Any?, vars: Any?, eff: Any?, req: Any?, tdisp: Any?
             val `var` = if (pairp(vars)) vars.first else "inv"
             val e = if (pairp(eff)) eff.first else null
             val r = if (pairp(req)) req.first else null
-            if (xaTrefVarOkP(`var`, e, r) != null) {
+            if ((xaTrefVarOkP(`var`, e, r)) != null) {
                 return xaTrdynChkPackEffs(
                     teps.second,
                     if (pairp(vars)) vars.second else null,
@@ -1885,7 +1892,7 @@ fun xaTrdynChkPackBinds(binds: Any?, tlow: Any?, c: Any?, tdisp: Any?, cshow: An
 // every impl, as `(name . type)`, or nil when no impl selects it.
 fun xaTrdynProjBind(aname: Any?, c: Any?, ctx: Any?): Any? {
     val proj = listOf(sym(aname), c)
-    val nt = if (xaTratProjP(proj, ctx) != null) xaTratNormalize(proj, ctx, null) else proj
+    val nt = if ((xaTratProjP(proj, ctx)) != null) xaTratNormalize(proj, ctx, null) else proj
     if (nt == proj) {
         return null
     } else {
@@ -2006,7 +2013,7 @@ fun xaTrdynRwPack(args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
     val re = xaTrRwExpr(nth(1L, args), env, xaTrmpWantClear(tps), ctx, st)
     val c = nth(1L, re)
     when {
-        (xaTrAbsP(tps) != null && c != null && xaTrTyOpenP(c, tps) != null) -> {
+        (xaTrAbsP(tps) != null && c != null && (xaTrTyOpenP(c, tps)) != null) -> {
             val _e = xaTrmpChkEntailed(tlow, tdisp, listOf(c), tps, ctx)
             return listOf(
                 listOf("__xa_uniq", null, nth(0L, re), null, listOf("quote", listOf("__xa_dynabs", nt))),
@@ -2014,10 +2021,10 @@ fun xaTrdynRwPack(args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
                 nth(2L, re)
             )
         }
-        xaTrdynErasableP(c, nth(1L, info), tlow, tps, ctx) != null -> {
+        (xaTrdynErasableP(c, nth(1L, info), tlow, tps, ctx)) != null -> {
             return xaTrdynRwPackC(nt, nm, info, tlow, tdisp, nth(0L, re), xaTrdynMark(c), ctx, nth(2L, re))
         }
-        xaTrdynBadRecvP(c, tps) != null -> {
+        (xaTrdynBadRecvP(c, tps)) != null -> {
             error("Type error: pack-dyn needs a statically known receiver type for trait " + tdisp + "; annotate the operand")
         }
         else -> {
@@ -2037,9 +2044,9 @@ fun xaTrdynErasableP(c: Any?, binds: Any?, tlow: Any?, tps: Any?, ctx: Any?): An
         xaTrAbsP(tps) == null &&
         pairp(c) &&
         xaProperListP(c) != null &&
-        xaTrTyOpenP(c, tps) != null &&
+        (xaTrTyOpenP(c, tps)) != null &&
         xaTrTyHead(c) != null &&
-        xaTrdynFreeImplsP(Pair(tlow, xaTrAllSupers(tlow, ctx)), xaTrTyHead(c), ctx) != null)
+        (xaTrdynFreeImplsP(Pair(tlow, xaTrAllSupers(tlow, ctx)), xaTrTyHead(c), ctx)) != null)
 }
 
 // True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
@@ -2049,8 +2056,8 @@ fun xaTrdynFreeImplsP(tls: Any?, head: Any?, ctx: Any?): Any? {
     } else {
         val pr = xaAvlGet("p:" + xaTrK2(tls.first, head), ctx)
         return (pr != null &&
-            xaTrdynCpsFreeP(nth(0L, pr.second)) != null &&
-            xaTrdynFreeImplsP(tls.second, head, ctx) != null)
+            (xaTrdynCpsFreeP(nth(0L, pr.second))) != null &&
+            (xaTrdynFreeImplsP(tls.second, head, ctx)) != null)
     }
 }
 
@@ -2131,7 +2138,7 @@ fun xaTrdynDispTy(dty: Any?, tlow: Any?, tps: Any?, ctx: Any?): Any? {
         if (pairp(dty) &&
             xaProperListP(dty) != null &&
             xaTrAbsP(tps) == null &&
-            xaTrTyOpenP(dty, tps) != null &&
+            (xaTrTyOpenP(dty, tps)) != null &&
             xaTrTyHead(dty) != null) {
             xaAvlGet("p:" + xaTrK2(tlow, xaTrTyHead(dty)), ctx)
         } else {
@@ -2139,7 +2146,7 @@ fun xaTrdynDispTy(dty: Any?, tlow: Any?, tps: Any?, ctx: Any?): Any? {
         }
     }
     if (pr != null &&
-        xaTrdynCpsFreeP(nth(0L, pr.second)) != null &&
+        (xaTrdynCpsFreeP(nth(0L, pr.second))) != null &&
         xaListLen(nth(1L, pr.second)) == xaListLen(dty.second)) {
         return xaTrdynMark(dty)
     } else {
@@ -2153,10 +2160,10 @@ fun xaTrdynMarkedVars(tvs: Any?, benv: Any?, acc: Any?): Any? {
         tvs == null -> {
             return reverse(acc)
         }
-        run {
+        (run {
             val h = xaAvlGet(tvs.first, benv)
             (h != null && xaTrdynMarkP(h.second) != null)
-        } != null -> {
+        }) != null -> {
             return xaTrdynMarkedVars(tvs.second, benv, Pair(tvs.first, acc))
         }
         else -> {
@@ -2171,10 +2178,10 @@ fun xaTrdynUnmarkEnv(tvs: Any?, benv: Any?): Any? {
         tvs == null -> {
             return benv
         }
-        run {
+        (run {
             val h = xaAvlGet(tvs.first, benv)
             (h != null && xaTrdynMarkP(h.second) != null)
-        } != null -> {
+        }) != null -> {
             return xaTrdynUnmarkEnv(tvs.second, xaAvlPut(tvs.first, sym(tvs.first), benv))
         }
         else -> {
@@ -2187,7 +2194,7 @@ fun xaTrdynUnmarkEnv(tvs: Any?, benv: Any?): Any? {
 fun xaTrdynRwPackC(nt: Any?, nm: Any?, info: Any?, tlow: Any?, tdisp: Any?, e: Any?, c: Any?, ctx: Any?, st: Any?): Any? {
     val cshow = xaTrTyShow(xaTrdynUnmark(c))
     val spec = sub(xaTrdynShow(nt, ctx), 1L, (xaTrdynShow(nt, ctx)).size - 1L)
-    val _im = if (xaTrmpHasImplP(tlow, listOf(c), ctx, 0L) != null) true else xaTrmpNoImpl(tdisp, listOf(c), ctx)
+    val _im = if ((xaTrmpHasImplP(tlow, listOf(c), ctx, 0L)) != null) true else xaTrmpNoImpl(tdisp, listOf(c), ctx)
     val trec = xaTrmpTrec(tlow, ctx)
     val eff = xaTrefInstEffs(tlow, listOf(c), ctx, 0L)
     val _ef = xaTrdynChkPackEffs(
@@ -2215,7 +2222,7 @@ fun xaTrdynRwPackC(nt: Any?, nm: Any?, info: Any?, tlow: Any?, tdisp: Any?, e: A
                     "__xa_dynpack",
                     nt,
                     xaTrdynUnmark(c),
-                    if (xaStrInListP("contra", xaTrefTrecVars(trec)) != null) null else dt
+                    if ((xaStrInListP("contra", xaTrefTrecVars(trec))) != null) null else dt
                 )
             )
         ),
@@ -2241,7 +2248,7 @@ fun xaTrdynSlotOf(m: Any?, order: Any?, i: Any?): Any? {
 
 // Tests whether a trait method call's receiver (its first argument type) is a dyn value.
 fun xaTrdynRecvP(tys: Any?): Any? {
-    return (pairp(tys) && (xaTrdynTyName(tys.first) != null || xaTrdynHeadP(tys.first, "dyn") != null))
+    return (pairp(tys) && (xaTrdynTyName(tys.first) != null || (xaTrdynHeadP(tys.first, "dyn")) != null))
 }
 
 // The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
@@ -2251,7 +2258,7 @@ fun xaTrdynNominal(x: Any?, ctx: Any?): Any? {
         xaTrdynTyName(x) != null -> {
             return xaTrdynUnref(x)
         }
-        (xaTrdynHeadP(x, "dyn") != null && pairp(x.second)) -> {
+        ((xaTrdynHeadP(x, "dyn")) != null && pairp(x.second)) -> {
             return xaTrdynSpecType(nth(1L, x), ctx)
         }
         else -> {
@@ -2305,7 +2312,7 @@ fun xaTrdynNullWrap(hn: Any?, r0: Any?, e: Any?, env: Any?, tps: Any?, ctx: Any?
         xaTrCallTy(hn, nth(1L, r0), nth(0L, r0), tps, ctx),
         nth(2L, r0)
     )
-    val vf = if (pairp(e.second) || xaTrEnvHasP(hn, env) != null) null else xaAvlGet("vf:" + hn, ctx)
+    val vf = if (pairp(e.second) || (xaTrEnvHasP(hn, env)) != null) null else xaAvlGet("vf:" + hn, ctx)
     val w = if (vf == null) null else xaTrmpUnopt(xaTrmpWantGet(tps))
     if (vf != null &&
         vf.second.second.second == null &&
@@ -2316,7 +2323,7 @@ fun xaTrdynNullWrap(hn: Any?, r0: Any?, e: Any?, env: Any?, tps: Any?, ctx: Any?
         xaListLen(w.second) == xaListLen(vf.second.second.first) &&
         (xaTrdynMentionsP(listOf(w), "__xat_w")) == null &&
         (xaTratHasProjP(w, ctx)) == null &&
-        (xaTrTyOpenP(w, tps) != null || xaTrdynHasNomP(listOf(w)) != null)) {
+        ((xaTrTyOpenP(w, tps)) != null || xaTrdynHasNomP(listOf(w)) != null)) {
         return listOf(
             listOf("__xa_uniq", null, nth(0L, r), null, listOf("quote", listOf("__xa_dynnull", w))),
             w,
@@ -2338,19 +2345,19 @@ fun xaTrdynMspec(args: Any?): Any? {
         pairp(args.second.second.second) &&
         args.second.second.second.second == null) {
         val q = nth(3L, args)
-        if (xaTrdynHeadP(q, "quote") != null &&
+        if ((xaTrdynHeadP(q, "quote")) != null &&
             pairp(q.second) &&
             pairp(nth(1L, q)) &&
             symbolp((nth(1L, q)).first) &&
             ((nth(1L, q)).first) != null &&
-            xaStrIn(
+            (xaStrIn(
                 stringDowncase(((nth(1L, q)).first).toString()),
                 "__xa_dynpack",
                 "__xa_dynm",
                 "__xa_dynself",
                 "__xa_dynabs",
                 "__xa_dynnull"
-            ) != null) {
+            )) != null) {
             return nth(1L, q)
         } else {
             return null
@@ -2468,7 +2475,7 @@ fun xaTrdynEvalNull(spec: Any?, rhs: Any?, env: Any?, kstk: Any?, state: Any?, d
     val dt = xaTrdynRaw(nth(1L, spec), state)
     val ct = xaGtypDeref(r.first, r.second.first)
     return xaGtypCont(
-        if (xaTrdynNullOkP(rhs, ct, dt, env, state) != null) dt else r.first,
+        if ((xaTrdynNullOkP(rhs, ct, dt, env, state)) != null) dt else r.first,
         env,
         kstk,
         state,
@@ -2491,14 +2498,14 @@ fun xaTrdynNullOkP(rhs: Any?, ct: Any?, dt: Any?, env: Any?, state: Any?): Any? 
         rhs.second == null &&
         (xaAvlGet(rhs.first.toString(), env.first)) == null &&
         (ct == "struct:" + tname || (pairp(ct) && ct.first == "g" && nth(1L, ct) == tname)) &&
-        run {
+        (run {
             val frec = if (state[1] == null) null else state[1][rhs.first.toString()]
             if (frec == null || (pairp(frec) && xaListLen(frec) == 4L && (nth(3L, frec)) == null)) {
                 xaTrdynNullXctorP(rhs.first.toString(), tname, state[3])
             } else {
                 xaTrdynNullCtorP(frec, tname, state[3])
             }
-        } != null)
+        }) != null)
 }
 
 // Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
@@ -2548,10 +2555,10 @@ fun xaTrdynCtyName(t0: Any?): Any? {
         (stringp(t0) &&
             t0.size > 12L &&
             sub(t0, 0L, 7L) == "struct:" &&
-            xaTrdynNameP(sub(t0, 7L, t0.size)) != null) -> {
+            (xaTrdynNameP(sub(t0, 7L, t0.size))) != null) -> {
             return sub(t0, 7L, t0.size)
         }
-        (pairp(t0) && t0.first == "g" && pairp(t0.second) && xaTrdynNameP(nth(1L, t0)) != null) -> {
+        (pairp(t0) && t0.first == "g" && pairp(t0.second) && (xaTrdynNameP(nth(1L, t0))) != null) -> {
             return nth(1L, t0)
         }
         else -> {
@@ -2571,12 +2578,12 @@ fun xaTrdynCtyFind(stk: Any?, n: Any?): Any? {
             return xaTrdynCtyName(stk.first)
         }
         (pairp(stk.first) &&
-            xaStrIn(stk.first.first, "or", "ja") != null &&
+            (xaStrIn(stk.first.first, "or", "ja")) != null &&
             pairp(stk.first.second) &&
             pairp(nth(1L, stk.first))) -> {
             return xaTrdynCtyFind(xaAppendFast(nth(1L, stk.first), stk.second), n + 1L)
         }
-        (pairp(stk.first) && xaStrIn(stk.first.first, "u", "?") != null) -> {
+        (pairp(stk.first) && (xaStrIn(stk.first.first, "u", "?")) != null) -> {
             return xaTrdynCtyFind(xaAppendFast(stk.first.second, stk.second), n + 1L)
         }
         else -> {
@@ -2600,22 +2607,22 @@ fun xaTrdynOpaqueChk(hn: Any?, t0: Any?, state: Any?): Any? {
 // in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 fun xaTrdynBiOpaque(hn: Any?, argVals: Any?, state: Any?, dyn: Any?): Any? {
     when {
-        xaStrIn(
+        (xaStrIn(
             hn, "at", "vec-ref", "elt", "nth", "len", "vec-len", "length", "equal",
             "eq", "=", "hash", "vec->list", "vec-slice", "vec-sub", "vec-append",
             "vec-take", "vec-drop", "vec-tail", "vec-copy", "vec-concat", "pvec-ref",
             "pvec-get", "pvec-get-or", "pvec-len", "slice", "sub", "car", "cdr",
             "first", "rest", "reverse", "string-length", "aref"
-        ) != null -> {
+        )) != null -> {
             return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 1000L)
         }
-        xaStrIn(
+        (xaStrIn(
             hn, "put", "get", "get-or", "map-get", "map-get-or", "map-put", "has",
             "map-has", "del", "map-del", "vec-set", "vec-get-or"
-        ) != null -> {
+        )) != null -> {
             return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 2L)
         }
-        xaStrIn(hn, "vec-push", "pvec-push", "pvec-set") != null -> {
+        (xaStrIn(hn, "vec-push", "pvec-push", "pvec-set")) != null -> {
             return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 1L)
         }
         hn == "pmap-vec" -> {
@@ -2774,8 +2781,8 @@ fun xaTrdynDeclared(forms: Any?, acc: Any?): Any? {
         pairp(forms) == null -> {
             return acc
         }
-        (xaTrdynHeadP(forms.first, "__xa_struct_meta") != null &&
-            xaTrdynNameP(xaNthSafe(1L, forms.first)) != null) -> {
+        ((xaTrdynHeadP(forms.first, "__xa_struct_meta")) != null &&
+            (xaTrdynNameP(xaNthSafe(1L, forms.first))) != null) -> {
             return xaTrdynDeclared(forms.second, xaAvlPut(nth(1L, forms.first), true, acc))
         }
         else -> {
@@ -2791,10 +2798,10 @@ fun xaTrdynCanon(x: Any?): Any? {
         pairp(x) == null -> {
             return x
         }
-        xaTrdynHeadP(x, "quote") != null -> {
+        (xaTrdynHeadP(x, "quote")) != null -> {
             return x
         }
-        (xaTrdynHeadP(x, "dyn") != null &&
+        ((xaTrdynHeadP(x, "dyn")) != null &&
             pairp(x.second) &&
             x.second.second == null &&
             pairp(nth(1L, x)) &&
@@ -2856,8 +2863,8 @@ fun xaTrdynPatUntestable(nm: Any?): Any? {
 // opacity): a `vec` / `tuple` pattern against a dyn member.
 fun xaTrdynMtyOpaqueP(tm: Any?, m: Any?): Any? {
     return ((xaTrdynCtyFind(listOf(m), 0L)) != null &&
-        ((stringp(tm) && xaStrIn(tm, "vec", "tuple", "vector") != null) ||
-            (pairp(tm) && tm.first == "g" && xaStrIn(nth(1L, tm), "vec", "tuple", "vector") != null)))
+        ((stringp(tm) && (xaStrIn(tm, "vec", "tuple", "vector")) != null) ||
+            (pairp(tm) && tm.first == "g" && (xaStrIn(nth(1L, tm), "vec", "tuple", "vector")) != null)))
 }
 
 // Trait of the dyn nominal inside a checker member, for diagnostics.

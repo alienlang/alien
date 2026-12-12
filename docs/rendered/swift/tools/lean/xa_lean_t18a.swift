@@ -36,7 +36,7 @@ private func xalT18aFindRes(_ stk: Any?) -> Any? {
         } else {
             return xalT18aFindRes((stk.0.0, (stk.0.1, stk.1)))
         }
-    } else if xalStrContainsP(xalT18aNm(stk.0), "__xt18a_") != nil {
+    } else if (xalStrContainsP(xalT18aNm(stk.0), "__xt18a_")) != nil {
         return stk.0
     } else {
         return xalT18aFindRes(stk.1)
@@ -179,7 +179,7 @@ private func xalT18aParseBinds(_ b: Any?, _ who: String) -> Any? {
         } else {
             return (nil, msg)
         }
-    } else if xalListAllP({ (x) in xalT18aBindOkP(x) }, b) != nil {
+    } else if (xalListAllP({ (x) in xalT18aBindOkP(x) }, b)) != nil {
         return (true, b)
     } else {
         return (nil, msg)
@@ -526,7 +526,7 @@ private func xalT18aMentions(_ stk: Any?, _ names: Any?) -> Any? {
         } else {
             return xalT18aMentions((stk.0.0, (stk.0.1, stk.1)), names)
         }
-    } else if (symbolp(stk.0) && stk.0 != nil && !(stk.0 == "_") && member(stk.0, names) != nil) {
+    } else if (symbolp(stk.0) && stk.0 != nil && !(stk.0 == "_") && (member(stk.0, names)) != nil) {
         return stk.0
     } else {
         return xalT18aMentions(stk.1, names)
@@ -747,7 +747,7 @@ private func xalT18aTyCtx(_ forms: Any?, _ aliases: Any?, _ noms: Any?) -> Any? 
                 aliases.merging([xalT18aNm(cadr(f)): ((aliases.index(forKey: xalT18aNm(cadr(f))) != nil) ? "__xt18a_dup" : nth(2, f))]) { _, new in new },
                 noms
             )
-        } else if member(hd, ["struct", "defstruct", "data"]) != nil {
+        } else if (member(hd, ["struct", "defstruct", "data"])) != nil {
             return xalT18aTyCtx(forms.1, aliases, noms.merging([xalT18aNm(nm): np]) { _, new in new })
         } else {
             return xalT18aTyCtx(forms.1, aliases, noms)
@@ -800,9 +800,9 @@ private func xalT18aTyExp(_ ty: Any?, _ ctx: Any?, _ tps: Any?, _ depth: Int64) 
     } else if symbolp(ty) {
         if xalT18aBuiltinTyP(s) {
             return (true, ty)
-        } else if member(s, ["fn", "function", "slice", "pid", "future", "strbuf", "pvec"]) != nil {
+        } else if (member(s, ["fn", "function", "slice", "pid", "future", "strbuf", "pvec"])) != nil {
             return (nil, "Unmodelled type pattern " + formatSexp(ty))
-        } else if member(ty, tps) != nil {
+        } else if (member(ty, tps)) != nil {
             return (nil, "Match error: type pattern cannot test " + formatSexp(ty))
         } else if (ctx[1].index(forKey: s) != nil) {
             if ctx[1][s] == 0 {
@@ -823,7 +823,7 @@ private func xalT18aTyExp(_ ty: Any?, _ ctx: Any?, _ tps: Any?, _ depth: Int64) 
         return xalLetOk((x(xalT18aTyExp(cadr(ty), ctx, tps, depth + 1)))(), (true, ["?", x]))
     } else if (s == "or" && xalProperListLen(ty) >= 3) {
         return xalLetOk((xs(xalT18aTyExpList(ty.1, ctx, tps, depth, nil)))(), (true, ("or", xs)))
-    } else if member(s, ["list", "vec", "tuple", "map"]) != nil {
+    } else if (member(s, ["list", "vec", "tuple", "map"])) != nil {
         return (true, (s == "tuple" ? "vec" : sym(s)))
     } else {
         return (nil, "Unmodelled type pattern " + formatSexp(ty))
@@ -853,16 +853,16 @@ private func xalT18aAliasExp(_ ty: Any?, _ body: Any?, _ ctx: Any?, _ tps: Any?,
     } else if (pairp(body) &&
         xalProperListLen(body) >= 3 &&
         symbolp(cadr(body)) &&
-        !(member(
+        !((member(
             bh,
             ["or", "?", "list", "vec", "tuple", "map", "quote", "fn", "pid", "future", "pvec", "pair"]
-        ) != nil)) {
+        )) != nil)) {
         return (nil, "Unmodelled type pattern " + formatSexp(ty))
     } else {
         let r = xalT18aTyExp(body, ctx, tps, depth + 1)
         if r.0 != nil {
             return r
-        } else if xalStrContainsP(r.1, "Unmodelled") != nil {
+        } else if (xalStrContainsP(r.1, "Unmodelled")) != nil {
             return (nil, "Unmodelled type pattern " + formatSexp(ty))
         } else {
             return r
@@ -978,7 +978,7 @@ func xalT18aTyTest(_ ty: Any?, _ sv: String, _ vmap: Any?, _ smap: Any?) -> Any?
         return "(some (aTruth (aVecP " + sv + ")))"
     } else if s == "map" {
         return "(some (aTruth (aMapP " + sv + ")))"
-    } else if member(s, ["i64-vec", "i32-vec", "u8-vec", "f32-vec", "f64-vec"]) != nil {
+    } else if (member(s, ["i64-vec", "i32-vec", "u8-vec", "f32-vec", "f64-vec"])) != nil {
         return "(some (aTruth (" + (assoc(
             s,
             [
@@ -1252,7 +1252,7 @@ func xalT18aEmitClause(_ sr: Any?, _ rest: Any?, _ nf: Any?, _ intVars: Any?, _ 
             bvars
         )
         let nextStr = xalEmitMatchClauses(rest, nf, intVars, tenv, bvars, isAdt)
-        return "(let __xal_fall := fun (_ : Unit) => " + nextStr + "; " + (conds == nil ? arm : xalMatchPatTestAs(xalAvalJoinPatConds(conds), arm, nextStr, "__xal_fall ()")) + ")"
+        return "(let __xal_fall := fun (_ : Unit) => " + nextStr + "; " + ((conds == nil ? arm : xalMatchPatTestAs(xalAvalJoinPatConds(conds), arm, nextStr, "__xal_fall ()"))) + ")"
     }
 }
 

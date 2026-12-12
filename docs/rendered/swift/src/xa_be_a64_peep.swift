@@ -126,7 +126,7 @@ func xaBeA64EmitF64ImmToFpr(_ xloc: Any?, _ op: Any?, _ st: Any?) -> Any? {
 func xaBeA64RtNhrP(_ callee: Any?) -> Any? {
     return (stringp(callee) &&
         xaBeA64RtNogcP(callee) != nil &&
-        !(stringEqAt(callee, 0, "rt_arena_") != nil) &&
+        !((stringEqAt(callee, 0, "rt_arena_")) != nil) &&
         !(xaBeA64RtVariadicP(callee) != nil) &&
         !(callee == "rt_rem_slot") &&
         !(callee == "rt_b_recv_stash_put") &&
@@ -158,13 +158,13 @@ func xaBeA64NhrLOpOkP(_ op: Any?) -> Any? {
         op == "l.hl.set" ||
         op == "l.tc.load" ||
         op == "l.tc.store" ||
-        stringEqAt(op, 0, "l.arena") != nil)
+        (stringEqAt(op, 0, "l.arena")) != nil)
 }
 
 /// Classify one call for NHR analysis: `deps` (t = none yet, list = module callees) or nil when the call is not provable.
 func xaBeA64NhrCallDeps(_ op: Any?, _ args: Any?, _ attrs: Any?, _ deps: Any?) -> Any? {
     let callee = xaAirVCalleeName(args)
-    if (callee == nil || (pairp(attrs) && xaAirVHasAttrP(attrs, "safepoint") != nil)) {
+    if (callee == nil || (pairp(attrs) && (xaAirVHasAttrP(attrs, "safepoint")) != nil)) {
         return nil
     } else if xaAirVCallOpP(op) != nil {
         return (callee, (deps == true ? nil : deps))
@@ -187,9 +187,9 @@ func xaBeA64NhrInstDeps(_ insts: Any?, _ i: Any?, _ n: Any?, _ deps: Any?) -> An
                 return xaBeA64NhrCallDeps(op, xaAirInstArgs(ins), xaAirInstAttrs(ins), deps)
             } else if (op == "h.const" || op == "h.refine") {
                 return deps
-            } else if stringEqAt(op, 0, "v.") != nil {
+            } else if (stringEqAt(op, 0, "v.")) != nil {
                 return deps
-            } else if (stringEqAt(op, 0, "l.") != nil && xaBeA64NhrLOpOkP(op) != nil) {
+            } else if ((stringEqAt(op, 0, "l.")) != nil && xaBeA64NhrLOpOkP(op) != nil) {
                 return deps
             } else {
                 return nil
@@ -209,7 +209,7 @@ func xaBeA64NhrBlkDeps(_ blocks: Any?, _ i: Any?, _ n: Any?, _ deps: Any?) -> An
         let op = String(xaAirTermOp(tm))
         let args = xaAirTermArgs(tm)
         let d1 = ({
-            if xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != nil {
+            if (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil {
                 return nil
             } else if (xaAirVCallOpP(op) != nil || op == "tailcall.rt") {
                 return xaBeA64NhrCallDeps(op, args, xaAirTermAttrs(tm), deps)
@@ -339,7 +339,7 @@ func xaBeA64NhrDemoteCall(_ mi: Any?, _ ins: Any?, _ op: Any?, _ c0: Any?, _ nhr
         let callee = xaAirVCalleeName(xaAirInstArgs(ins))
         if (callee != nil &&
             (nhrM.index(forKey: callee) != nil) &&
-            !(pairp(attrs) && xaAirVHasAttrP(attrs, "safepoint") != nil)) {
+            !(pairp(attrs) && (xaAirVHasAttrP(attrs, "safepoint")) != nil)) {
             return mi.merging([4: xaAirRaMinstFlags(mi) - 1]) { _, new in new }
         } else {
             return mi
@@ -374,7 +374,7 @@ func xaBeA64PeepCsetSinkScan(_ xs: Any?, _ r: Any?, _ fuel: Any?, _ midsRev: Any
         }
     } else if fuel <= 0 {
         return nil
-    } else if xaBeA64PeepCsetNeutralP(xs.0, r) != nil {
+    } else if (xaBeA64PeepCsetNeutralP(xs.0, r)) != nil {
         return xaBeA64PeepCsetSinkScan(xs.1, r, fuel - 1, (xs.0, midsRev))
     } else {
         return nil
@@ -414,7 +414,7 @@ func xaBeA64PeepHasOpP(_ xs: Any?, _ op: Any?) -> Any? {
 /// Pre-peephole pass: sinks `cset` next to its `cmp-i #0` so the backward fusion folds `cset; cmp; csel/b.cc` (bool
 /// boxing of `fcmp` results). Returns `ir` itself when it contains no `cset`.
 func xaBeA64PeepPre(_ ir: Any?) -> Any? {
-    if xaBeA64PeepHasOpP(ir, "cset") != nil {
+    if (xaBeA64PeepHasOpP(ir, "cset")) != nil {
         return xaBeA64PeepPreLoop(ir, nil)
     } else {
         return ir
@@ -432,7 +432,7 @@ func xaBeA64PeepStLdRep(_ ins: Any?, _ ins1: Any?) -> Any? {
     let op1 = ins1.0
     if ((op == "str-x" || op == "stur-x") &&
         (op1 == "ldr-x" || op1 == "ldur-x") &&
-        xaBeA64PeepFrameBaseP(nth(2, ins)) != nil &&
+        (xaBeA64PeepFrameBaseP(nth(2, ins))) != nil &&
         nth(2, ins) == nth(2, ins1) &&
         nth(3, ins) == nth(3, ins1) &&
         numberp(nth(1, ins)) &&
@@ -453,7 +453,7 @@ func xaBeA64PeepStLdRep(_ ins: Any?, _ ins1: Any?) -> Any? {
 func xaBeA64PeepDeadMovP(_ ins: Any?, _ ins1: Any?) -> Any? {
     let d = nth(1, ins)
     let s = nth(2, ins)
-    return (numberp(d) && numberp(s) && d < 29 && s < 31 && xaBeA64PeepKillsGprP(ins1, d) != nil)
+    return (numberp(d) && numberp(s) && d < 29 && s < 31 && (xaBeA64PeepKillsGprP(ins1, d)) != nil)
 }
 
 /// Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead.
@@ -479,7 +479,7 @@ func xaBeA64PeepCmp0Br(_ ins: Any?, _ ins1: Any?, _ rest: Any?, _ flagM: Any?) -
                 return nil
             }
         }())
-        if (br != nil && xaBeA64PeepFlagsDeadBothP(rest, tgt, flagM) != nil) {
+        if (br != nil && (xaBeA64PeepFlagsDeadBothP(rest, tgt, flagM)) != nil) {
             return br
         } else {
             return nil
@@ -535,11 +535,11 @@ private func xaBeA64PeepFoldAlus(_ ins: Any?, _ ins1: Any?, _ rest: Any?, _ flag
             return nil
         } else if (op2 == "bcond" &&
             (nth(1, ins2) == "mi" || nth(1, ins2) == "pl") &&
-            xaBeA64PeepFlagsDeadBothP(rest.1, nth(2, ins2), flagM) != nil) {
+            (xaBeA64PeepFlagsDeadBothP(rest.1, nth(2, ins2), flagM)) != nil) {
             return ((sop, ins.1), rest)
         } else if ((op2 == "cset" || op2 == "csel" || op2 == "csinc" || op2 == "csinv" || op2 == "csneg") &&
-            xaBeA64PeepZnCcP((op2 == "cset" ? nth(2, ins2) : nth(4, ins2))) != nil &&
-            xaBeA64PeepFlagsDeadNextP(rest.1, flagM, 16) != nil) {
+            (xaBeA64PeepZnCcP((op2 == "cset" ? nth(2, ins2) : nth(4, ins2)))) != nil &&
+            (xaBeA64PeepFlagsDeadNextP(rest.1, flagM, 16)) != nil) {
             return ((sop, ins.1), rest)
         } else {
             return nil
@@ -577,16 +577,16 @@ private func xaBeA64PeepFoldAndBit(_ ins: Any?, _ ins1: Any?, _ rest: Any?, _ fl
         let tail = rest.1
         if (op2 == "bcond" &&
             (nth(1, ins2) == "eq" || nth(1, ins2) == "e" || nth(1, ins2) == "ne") &&
-            xaBeA64PeepFlagsDeadBothP(tail, nth(2, ins2), flagM) != nil &&
+            (xaBeA64PeepFlagsDeadBothP(tail, nth(2, ins2), flagM)) != nil &&
             d == 16 &&
             x16OkP != nil &&
-            xaBeA64PeepGprDeadInP(tail, 16, 8) != nil) {
+            (xaBeA64PeepGprDeadInP(tail, 16, 8)) != nil) {
             return ([(nth(1, ins2) == "ne" ? "tbnz" : "tbz"), rn, bit, nth(2, ins2)], tail)
         } else if (op2 == "cset" &&
             nth(2, ins2) == "ne" &&
             nth(1, ins2) < 31 &&
-            (nth(1, ins2) == d || xaBeA64PeepGprDeadInP(tail, d, 8) != nil) &&
-            xaBeA64PeepFlagsDeadNextP(tail, flagM, 16) != nil) {
+            (nth(1, ins2) == d || (xaBeA64PeepGprDeadInP(tail, d, 8)) != nil) &&
+            (xaBeA64PeepFlagsDeadNextP(tail, flagM, 16)) != nil) {
             return (xaBeA64PeepBitExtract(nth(1, ins2), rn, bit), tail)
         } else {
             return nil
@@ -714,7 +714,7 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
                 return ((c1 != nil && c1 == nth(2, ins)) || (c2 != nil && c2 == nth(1, ins)))
             }())) {
             return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, acc, true)
-        } else if (op == "mov-rr" && pairp(ins1) && xaBeA64PeepDeadMovP(ins, ins1) != nil) {
+        } else if (op == "mov-rr" && pairp(ins1) && (xaBeA64PeepDeadMovP(ins, ins1)) != nil) {
             return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, acc, true)
         } else if (op == "mov-rr" &&
             pairp(ins1) &&
@@ -724,12 +724,12 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
             !(nth(1, ins) == 9) &&
             !(nth(1, ins) == nth(2, ins)) &&
             ({
-                let fmo = (xaBeA64PeepFoldMovOp(nth(1, ins), nth(2, ins), ins1) != nil ||
-                    xaBeA64PeepFoldMovMem(nth(1, ins), nth(2, ins), ins1, rest.1) != nil)
+                let fmo = ((xaBeA64PeepFoldMovOp(nth(1, ins), nth(2, ins), ins1)) != nil ||
+                    (xaBeA64PeepFoldMovMem(nth(1, ins), nth(2, ins), ins1, rest.1)) != nil)
                 return fmo != nil
             }())) {
-            let fmo = (xaBeA64PeepFoldMovOp(nth(1, ins), nth(2, ins), ins1) != nil ||
-                xaBeA64PeepFoldMovMem(nth(1, ins), nth(2, ins), ins1, rest.1) != nil)
+            let fmo = ((xaBeA64PeepFoldMovOp(nth(1, ins), nth(2, ins), ins1)) != nil ||
+                (xaBeA64PeepFoldMovMem(nth(1, ins), nth(2, ins), ins1, rest.1)) != nil)
             return xaBeA64PeepPostLoopEx((fmo, rest.1), refM, flagM, backM, x16OkP, copyM, acc, true)
         } else if ins1 == nil {
             return xaBeA64PeepPostLoopEx(
@@ -749,7 +749,7 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
             (ins1.0 == "str-x" || ins1.0 == "stur-x") &&
             nth(1, ins1) == 16 &&
             !(nth(2, ins1) == 16) &&
-            xaBeA64PeepGprDeadInP(rest.1, 16, 8) != nil) {
+            (xaBeA64PeepGprDeadInP(rest.1, 16, 8)) != nil) {
             return xaBeA64PeepPostLoopEx(
                 ([ins1.0, 31, nth(2, ins1), nth(3, ins1)], rest.1),
                 refM,
@@ -773,7 +773,7 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
                 acc,
                 true
             )
-        } else if (op == "b" && xaBeA64PeepLeadingLblP(rest, cadr(ins)) != nil) {
+        } else if (op == "b" && (xaBeA64PeepLeadingLblP(rest, cadr(ins))) != nil) {
             return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, acc, true)
         } else if (op == "bcond" || op == "cbz" || op == "cbnz" || op == "tbz" || op == "tbnz") {
             let tgt = xaBeA64PeepBrTgt(ins)
@@ -789,10 +789,10 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
                 return xaBeA64PeepPostLoopEx(ccmp, refM, flagM, backM, x16OkP, copyM, acc, true)
             } else if td != nil {
                 return xaBeA64PeepPostLoopEx(td, refM, flagM, backM, x16OkP, copyM, acc, true)
-            } else if xaBeA64PeepLeadingLblP(rest, tgt) != nil {
+            } else if (xaBeA64PeepLeadingLblP(rest, tgt)) != nil {
                 return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, acc, true)
             } else if (ins1.0 == "b" &&
-                xaBeA64PeepLeadingLblP(rest.1, tgt) != nil &&
+                (xaBeA64PeepLeadingLblP(rest.1, tgt)) != nil &&
                 (xaBeA64PeepInvertBr(ins, cadr(ins1))) != nil) {
                 let inv = xaBeA64PeepInvertBr(ins, cadr(ins1))
                 return xaBeA64PeepPostLoopEx((inv, rest.1), refM, flagM, backM, x16OkP, copyM, acc, true)
@@ -823,7 +823,7 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
                 ins1.0 == "cset" &&
                 nth(1, ins1) < 31 &&
                 (nth(2, ins1) == "lt" || nth(2, ins1) == "l" || nth(2, ins1) == "mi") &&
-                xaBeA64PeepFlagsDeadNextP(rest.1, flagM, 16) != nil) {
+                (xaBeA64PeepFlagsDeadNextP(rest.1, flagM, 16)) != nil) {
                 return xaBeA64PeepPostLoopEx(
                     rest.1,
                     refM,
@@ -886,7 +886,7 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
             let bit = (64 - nth(2, ins)) & 63
             if (ins1.0 == "bcond" &&
                 (nth(1, ins1) == "eq" || nth(1, ins1) == "e" || nth(1, ins1) == "ne") &&
-                xaBeA64PeepFlagsDeadBothP(rest.1, nth(2, ins1), flagM) != nil) {
+                (xaBeA64PeepFlagsDeadBothP(rest.1, nth(2, ins1), flagM)) != nil) {
                 return xaBeA64PeepPostLoopEx(
                     ([(nth(1, ins1) == "ne" ? "tbnz" : "tbz"), nth(1, ins), bit, nth(2, ins1)], rest.1),
                     refM,
@@ -900,7 +900,7 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
             } else if (ins1.0 == "cset" &&
                 nth(2, ins1) == "ne" &&
                 nth(1, ins1) < 31 &&
-                xaBeA64PeepFlagsDeadNextP(rest.1, flagM, 16) != nil) {
+                (xaBeA64PeepFlagsDeadNextP(rest.1, flagM, 16)) != nil) {
                 let be = xaBeA64PeepBitExtract(nth(1, ins1), nth(1, ins), bit)
                 return xaBeA64PeepPostLoopEx(
                     rest.1,
@@ -1076,7 +1076,7 @@ private func xaBeA64PeepPostFix(_ ir: Any?, _ info: Any?, _ rem: Any?) -> Any? {
     if rem <= 0 {
         return ir
     } else {
-        let x16Ok = (info == nil ? nil : !(xaBeA64PeepX16UeP(ir, nil) != nil))
+        let x16Ok = (info == nil ? nil : !((xaBeA64PeepX16UeP(ir, nil)) != nil))
         let r = xaBeA64PeepPostLoopEx(
             ir,
             (info != nil ? nth(0, info) : nil),
@@ -1320,7 +1320,7 @@ func xaBeA64ElidePureLeafFrame(_ ir: Any?, _ noTcP: Any?, _ noguardP: Any?, _ co
         !(countedP != nil) &&
         !(hasFp != nil) &&
         !(xaBeA64Tier2InP(ir) != nil) &&
-        xaBeA64PureLeafScan(ir, 0) != nil) {
+        (xaBeA64PureLeafScan(ir, 0)) != nil) {
         return xaBeA64PureLeafStrip(ir, nil)
     } else {
         return ir
@@ -1522,10 +1522,10 @@ func xaBeA64ScalarPeepSelftest() -> Any? {
             let irMul = xaBeA64Peephole(xaBeA64ParseIr("((lbl \"xfn_m\") (orr-r 3 0 1) (tst-bm 3 0 2) (bcond \"ne\" 9) (sbfm 3 0 3 63) (mul 2 3 1) (and-bm 2 2 61 60) (mov-rr 0 2) (ret) (lbl 9) (brk 0))"))
             let irCse = xaBeA64Peephole(xaBeA64ParseIr("((lbl \"xfn_c\") (adr-ldr-x 0 \"rt_val_t\") (adr-ldr-x 1 \"rt_val_t\") (add-r 0 0 1) (ret))"))
             let irRt = xaBeA64Peephole(xaBeA64ParseIr("((lbl \"rt_w2p_intern_t\") (adr-ldr-x 3 \"rt_val_t\") (cbz 3 9) (cmp-i 3 7) (bcond \"ne\" 8) (lbl 9) (movz 0 0 0) (ret) (lbl 8) (mov-rr 0 3) (ret))"))
-            return (!(xaBeA64IrHasOpP(irMul, "and-bm") != nil) &&
-                xaBeA64IrHasExactOpP(irCse, ["mov-rr", 1, 0]) != nil &&
-                xaBeA64IrHasOpP(irRt, "cbz") != nil &&
-                xaBeA64IrHasOpP(irRt, "cmp-i") != nil)
+            return (!((xaBeA64IrHasOpP(irMul, "and-bm")) != nil) &&
+                (xaBeA64IrHasExactOpP(irCse, ["mov-rr", 1, 0])) != nil &&
+                (xaBeA64IrHasOpP(irRt, "cbz")) != nil &&
+                (xaBeA64IrHasOpP(irRt, "cmp-i")) != nil)
         }()) != nil &&
         xaBeA64ScalarPeepAdvSelftest() != nil)
 }
@@ -1586,29 +1586,29 @@ private func xaBeA64ScalarPeepAdvSelftest() -> Any? {
     let irBlr = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))"))
     let irBlx = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))"))
     let irCtu = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"))
-    return (xaBeA64IrHasExactOpP(irJtb, ["add-i", 16, 0, 16]) != nil &&
-        xaBeA64IrHasExactOpP(irX16, ["add-i", 16, 0, 16]) != nil &&
-        xaBeA64IrHasExactOpP(irX16, ["ldr-rx", 3, 16, 4, 3]) != nil &&
-        xaBeA64IrHasExactOpP(irRmv, ["cset", 1, "eq"]) != nil &&
-        xaBeA64IrHasExactOpP(irAb, ["and-bm", 16, 3, 63, 0]) != nil &&
-        xaBeA64IrHasExactOpP(irDt, ["lbl", 11]) != nil &&
-        !(xaBeA64IrHasExactOpP(irSw, ["cmp-r", 16, 16]) != nil) &&
-        xaBeA64IrHasExactOpP(irSw, ["cmp-r", 17, 16]) != nil &&
-        xaBeA64IrHasExactOpP(irRl, ["mov-rr", 5, 2]) != nil &&
-        xaBeA64IrHasExactOpP(irRl, ["mov-rr", 5, 1]) != nil &&
-        xaBeA64IrHasExactOpP(irMv, ["movz", 1, 336, 0]) != nil &&
-        !(xaBeA64IrHasOpP(irFpLdp, "ldp-off") != nil) &&
-        xaBeA64IrHasExactOpP(irFpInit1, ["stp-off", 16, 16, 29, -4]) != nil &&
-        xaBeA64IrHasExactOpP(irFpInit2, ["stp-off", 16, 16, 29, -4]) != nil &&
-        xaBeA64IrHasExactOpP(irFpInit3, ["stp-off", 16, 16, 29, -4]) != nil &&
-        xaBeA64IrHasExactOpP(irFpInit4, ["stp-off", 16, 16, 29, -4]) != nil &&
-        xaBeA64IrHasOpP(irNilRef1, "tbnz") != nil &&
-        xaBeA64IrHasOpP(irNilRef2, "cmp-i") != nil &&
-        !(xaBeA64IrHasOpP(irC16, "stp-off") != nil) &&
-        xaBeA64IrHasExactOpP(irOv, ["stp-off", 16, 16, 29, -4]) != nil &&
-        xaBeA64IrHasExactOpP(irBlr, ["lbl", 11]) != nil &&
-        xaBeA64IrHasExactOpP(irBlx, ["lbl", 11]) != nil &&
-        xaBeA64IrHasExactOpP(irCtu, ["lbl", 11]) != nil &&
+    return ((xaBeA64IrHasExactOpP(irJtb, ["add-i", 16, 0, 16])) != nil &&
+        (xaBeA64IrHasExactOpP(irX16, ["add-i", 16, 0, 16])) != nil &&
+        (xaBeA64IrHasExactOpP(irX16, ["ldr-rx", 3, 16, 4, 3])) != nil &&
+        (xaBeA64IrHasExactOpP(irRmv, ["cset", 1, "eq"])) != nil &&
+        (xaBeA64IrHasExactOpP(irAb, ["and-bm", 16, 3, 63, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(irDt, ["lbl", 11])) != nil &&
+        !((xaBeA64IrHasExactOpP(irSw, ["cmp-r", 16, 16])) != nil) &&
+        (xaBeA64IrHasExactOpP(irSw, ["cmp-r", 17, 16])) != nil &&
+        (xaBeA64IrHasExactOpP(irRl, ["mov-rr", 5, 2])) != nil &&
+        (xaBeA64IrHasExactOpP(irRl, ["mov-rr", 5, 1])) != nil &&
+        (xaBeA64IrHasExactOpP(irMv, ["movz", 1, 336, 0])) != nil &&
+        !((xaBeA64IrHasOpP(irFpLdp, "ldp-off")) != nil) &&
+        (xaBeA64IrHasExactOpP(irFpInit1, ["stp-off", 16, 16, 29, -4])) != nil &&
+        (xaBeA64IrHasExactOpP(irFpInit2, ["stp-off", 16, 16, 29, -4])) != nil &&
+        (xaBeA64IrHasExactOpP(irFpInit3, ["stp-off", 16, 16, 29, -4])) != nil &&
+        (xaBeA64IrHasExactOpP(irFpInit4, ["stp-off", 16, 16, 29, -4])) != nil &&
+        (xaBeA64IrHasOpP(irNilRef1, "tbnz")) != nil &&
+        (xaBeA64IrHasOpP(irNilRef2, "cmp-i")) != nil &&
+        !((xaBeA64IrHasOpP(irC16, "stp-off")) != nil) &&
+        (xaBeA64IrHasExactOpP(irOv, ["stp-off", 16, 16, 29, -4])) != nil &&
+        (xaBeA64IrHasExactOpP(irBlr, ["lbl", 11])) != nil &&
+        (xaBeA64IrHasExactOpP(irBlx, ["lbl", 11])) != nil &&
+        (xaBeA64IrHasExactOpP(irCtu, ["lbl", 11])) != nil &&
         (xaBeA64PeepFoldCselOp(["add-i", 31, 0, 1], ["csel", 1, 31, 2, "eq"])) == nil &&
         (xaBeA64PeepFoldCselOp(["neg-r", 31, 0], ["csel", 1, 31, 2, "eq"])) == nil &&
         (xaBeA64PeepFoldCselOp(["mvn-r", 31, 0], ["csel", 1, 2, 31, "eq"])) == nil)
@@ -1882,7 +1882,7 @@ private func xaBeA64HcLoops(_ hdrs: Any?, _ hm: Any?, _ predsM: Any?, _ rn: Any?
         let li = xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl)
         let bids = nth(1, li)
         let pre = nth(2, li)
-        if (pre == nil || !(xaAirOptLhLoopSafeP(bids, bm) != nil)) {
+        if (pre == nil || !((xaAirOptLhLoopSafeP(bids, bm)) != nil)) {
             return xaBeA64HcLoops(hdrs.1, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, chg)
         } else {
             let cr = xaBeA64HcCountBlks(bids, bm, valtbl, [:], nil)
@@ -1939,10 +1939,10 @@ func xaBeA64HoistLoopConsts(_ fn: Any?) -> Any? {
     let blkidx = xaAirFnBlkidx(fn)
     if (nb <= 1 ||
         blkidx == nil ||
-        xaAirVHasAttrP(xaAirFnAttrs(fn), "isr") != nil ||
-        !(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx) != nil) ||
-        xaAirOptHasHandlerP(blocks, 0, nb) != nil ||
-        xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks) != nil) {
+        (xaAirVHasAttrP(xaAirFnAttrs(fn), "isr")) != nil ||
+        !((xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx)) != nil) ||
+        (xaAirOptHasHandlerP(blocks, 0, nb)) != nil ||
+        (xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks)) != nil) {
         return fn
     } else {
         let valtbl = xaAirFnValtbl(fn)
@@ -1958,7 +1958,7 @@ func xaBeA64HoistLoopConsts(_ fn: Any?) -> Any? {
             let bm0 = xaAirOptLicmBmInit(blocks, 0, nb, [:])
             let hdrs = xaAirOptLicmHeaders(rpo, hm, nil)
             let res = xaBeA64HcLoops(hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm0, nil, 0, nil)
-            if !(nth(3, res) != nil) {
+            if !((nth(3, res)) != nil) {
                 return fn
             } else {
                 let blks = xaAirOptLicmBlksFromBm(blocks, 0, nb, nth(0, res), nil)
@@ -2109,12 +2109,12 @@ func xaBeA64OwnNewRun(_ xv: Any?, _ j0: Any?, _ j: Any?, _ e: Any?, _ iv: Any?, 
                         return nil
                     }
                 } else if ((j + 1) < e &&
-                    member((xv[j + 1]).0, ["cmp-i", "cmp-r", "cmn-i", "tst-bm"]) != nil &&
+                    (member((xv[j + 1]).0, ["cmp-i", "cmp-r", "cmn-i", "tst-bm"])) != nil &&
                     pairp(xaBeA64EvDstRegs(ins)) &&
                     xaBeA64EvScratchOnlyP(xaBeA64EvDstRegs(ins)) != nil) {
                     return nil
-                } else if (member(ins.0, ["csel", "csinc", "csinv", "csneg"]) != nil &&
-                    xaBeA64OwnAllLblsP(iv, dv, 0) != nil &&
+                } else if ((member(ins.0, ["csel", "csinc", "csinv", "csneg"])) != nil &&
+                    (xaBeA64OwnAllLblsP(iv, dv, 0)) != nil &&
                     vecp(po) &&
                     !(po[2] != nil) &&
                     po[0] >= 0) {
@@ -2197,7 +2197,7 @@ func xaBeA64OwnUniqBr(_ iv: Any?, _ ov: Any?, _ dv: Any?, _ i: Any?, _ n: Any?, 
 func xaBeA64EvScratchOnlyP(_ rs: Any?) -> Any? {
     if rs == nil {
         return true
-    } else if member(rs.0, ["x16", "x17"]) != nil {
+    } else if (member(rs.0, ["x16", "x17"])) != nil {
         return xaBeA64EvScratchOnlyP(rs.1)
     } else {
         return nil
@@ -2242,7 +2242,7 @@ func xaBeA64OwnSource(_ ins: Any?, _ iv: Any?, _ dv: Any?, _ nth: Any?) -> Any? 
         if km0 >= 0 {
             return km0
         } else if (pairp(ins.1.1.1) &&
-            member(
+            (member(
                 ins.0,
                 [
                     "add-i",
@@ -2264,7 +2264,7 @@ func xaBeA64OwnSource(_ ins: Any?, _ iv: Any?, _ dv: Any?, _ nth: Any?) -> Any? 
                     "eor-bm",
                     "tst-bm"
                 ]
-            ) != nil) {
+            )) != nil) {
             return xaBeA64OwnSameImm(ins, iv, dv, Int64(dv.count))
         } else {
             return -1
@@ -2272,7 +2272,7 @@ func xaBeA64OwnSource(_ ins: Any?, _ iv: Any?, _ dv: Any?, _ nth: Any?) -> Any? 
     }())
     let k0 = xaBeA64OwnNthOp(ins.0, iv, dv, 0, nth)
     let k = (k0 >= 0 ? k0 : xaBeA64OwnLastOp(ins.0, iv, dv, Int64(dv.count)))
-    if (member(ins.0, ["mov-rr", "fmov-dd"]) != nil && kw >= 0) {
+    if ((member(ins.0, ["mov-rr", "fmov-dd"])) != nil && kw >= 0) {
         return kw
     } else if (kw >= 0 && iv[kw].0 == ins.0) {
         return kw
@@ -2343,7 +2343,7 @@ func xaBeA64OwnLastOp(_ op: Any?, _ iv: Any?, _ dv: Any?, _ e: Any?) -> Any? {
 func xaBeA64OwnLastWrites(_ r: Any?, _ iv: Any?, _ dv: Any?, _ e: Any?) -> Any? {
     if e <= 0 {
         return -1
-    } else if xaBeA64EvWritesP(iv[dv[e - 1]], r) != nil {
+    } else if (xaBeA64EvWritesP(iv[dv[e - 1]], r)) != nil {
         return dv[e - 1]
     } else {
         return xaBeA64OwnLastWrites(r, iv, dv, e - 1)
@@ -2477,7 +2477,7 @@ func xaBeA64EvRegOpP(_ op: Any?) -> Any? {
 func xaBeA64EvSwPrefix(_ v: Any?, _ os: Any?, _ ev: Any?, _ evo: Any?) -> Any? {
     let pp = xaBeA64EvPushAt(v, 0, Int64(v.count))
     let b0 = xaBeA64EvFirstOwned(evo, 0, Int64(evo.count))
-    if (pp <= 4 || b0 < 0 || xaBeA64EvExitInP(v, 4, pp) != nil) {
+    if (pp <= 4 || b0 < 0 || (xaBeA64EvExitInP(v, 4, pp)) != nil) {
         return os
     } else {
         return xaBeA64EvSwLoop(v, os, ev, evo, 0, pp, b0, nil)
@@ -2489,7 +2489,7 @@ func xaBeA64EvSwPrefix(_ v: Any?, _ os: Any?, _ ev: Any?, _ evo: Any?) -> Any? {
 func xaBeA64EvExitInP(_ v: Any?, _ i: Any?, _ e: Any?) -> Any? {
     if i >= e {
         return nil
-    } else if member(v[i].0, ["ret", "brk", "bl", "blr"]) != nil {
+    } else if (member(v[i].0, ["ret", "brk", "bl", "blr"])) != nil {
         return true
     } else {
         return xaBeA64EvExitInP(v, i + 1, e)
@@ -2546,9 +2546,9 @@ func xaBeA64EvSameOp(_ ins: Any?, _ ev: Any?, _ evo: Any?, _ lo: Any?, _ hi: Any
         (xaListLen(ins) < 3 ||
             ev[lo].1.1 == ins.1.1 ||
             (xaListLen(ins) == 4 &&
-                member(ins.0, ["add-r", "sub-r", "adds-r", "subs-r", "mul", "and-r", "orr-r", "eor-r"]) != nil) ||
+                (member(ins.0, ["add-r", "sub-r", "adds-r", "subs-r", "mul", "and-r", "orr-r", "eor-r"])) != nil) ||
             (xaListLen(ins) >= 4 &&
-                member(
+                (member(
                     ins.0,
                     [
                         "add-i",
@@ -2568,7 +2568,7 @@ func xaBeA64EvSameOp(_ ins: Any?, _ ev: Any?, _ evo: Any?, _ lo: Any?, _ hi: Any
                         "eor-bm",
                         "tst-bm"
                     ]
-                ) != nil &&
+                )) != nil &&
                 ev[lo].1.1.1 == ins.1.1.1))) {
         return lo
     } else {
@@ -2738,7 +2738,7 @@ func xaBeA64EvCallOwn(_ v: Any?, _ ov: Any?, _ afn: Any?, _ fnLblMap: Any?, _ j:
             !vecp(o) ||
             o[2] != nil ||
             o[0] < 0 ||
-            xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, o[0], o[1]), m, nil, fnLblMap) != nil)
+            (xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, o[0], o[1]), m, nil, fnLblMap)) != nil)
         let i2 = (ok != nil ? -1 : xaBeA64EvPrevCall(afn, o[0], o[1] - 1, m, fnLblMap))
         let rs = (i2 >= 0 ? xaBeA64EvRunStart(ov, j, o) : -1)
         let i2Ok = (i2 >= 0 &&
@@ -2769,7 +2769,7 @@ func xaBeA64EvCallOwn(_ v: Any?, _ ov: Any?, _ afn: Any?, _ fnLblMap: Any?, _ j:
 func xaBeA64EvPrevBlkCall(_ ov: Any?, _ j: Any?, _ o: Any?, _ afn: Any?, _ m: Any?, _ fnLblMap: Any?) -> Any? {
     if (m.0 == "bl" &&
         stringp(nth(1, m)) &&
-        (!(stringEqAt(nth(1, m), 0, "rt_") != nil) || stringEqAt(nth(1, m), 0, "rt_b_") != nil)) {
+        (!((stringEqAt(nth(1, m), 0, "rt_")) != nil) || (stringEqAt(nth(1, m), 0, "rt_b_")) != nil)) {
         return xaBeA64EvPrevBlkCallK(ov, xaBeA64EvRunStart(ov, j, o), afn, m, fnLblMap, 3)
     } else {
         return nil
@@ -2852,7 +2852,7 @@ func xaBeA64EvNextCall(_ afn: Any?, _ bid: Any?, _ i: Any?, _ m: Any?, _ fnLblMa
     let ni = xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(xaAirFnBlocks(afn), bid)))
     if i >= ni {
         return -1
-    } else if xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, bid, i), m, nil, fnLblMap) != nil {
+    } else if (xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, bid, i), m, nil, fnLblMap)) != nil {
         return i
     } else {
         return xaBeA64EvNextCall(afn, bid, i + 1, m, fnLblMap)
@@ -2863,7 +2863,7 @@ func xaBeA64EvNextCall(_ afn: Any?, _ bid: Any?, _ i: Any?, _ m: Any?, _ fnLblMa
 func xaBeA64EvPrevCall(_ afn: Any?, _ bid: Any?, _ i: Any?, _ m: Any?, _ fnLblMap: Any?) -> Any? {
     if i < 0 {
         return -1
-    } else if xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, bid, i), m, nil, fnLblMap) != nil {
+    } else if (xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, bid, i), m, nil, fnLblMap)) != nil {
         return i
     } else {
         return xaBeA64EvPrevCall(afn, bid, i - 1, m, fnLblMap)
@@ -2980,7 +2980,7 @@ func xaBeA64EvSwPush(_ iv: Any?) -> Any? {
     if (nil != nil &&
         p > 4 &&
         !((iv[p - 1]).0 == "lbl") &&
-        !(xaBeA64EvStubAfterP(iv, p + 1, Int64(iv.count)) != nil)) {
+        !((xaBeA64EvStubAfterP(iv, p + 1, Int64(iv.count))) != nil)) {
         return p
     } else {
         return -1
@@ -2992,7 +2992,7 @@ func xaBeA64EvSwPush(_ iv: Any?) -> Any? {
 func xaBeA64EvStubAfterP(_ iv: Any?, _ j: Any?, _ n: Any?) -> Any? {
     if j >= n {
         return true
-    } else if member(iv[j].0, ["bl", "blr", "brk", "ret"]) != nil {
+    } else if (member(iv[j].0, ["bl", "blr", "brk", "ret"])) != nil {
         return true
     } else if (iv[j].0 == "lbl" || xaBeA64EvBrP(iv[j]) != nil) {
         return nil
@@ -3072,7 +3072,7 @@ func xaBeA64EvMainRun(_ iv: Any?, _ ov: Any?, _ runs: Any?) -> Any? {
 func xaBeA64EvCallRun(_ iv: Any?, _ runs: Any?) -> Any? {
     if runs == nil {
         return nil
-    } else if xaBeA64EvHasCallP(iv, runs.0.0, runs.0.1) != nil {
+    } else if (xaBeA64EvHasCallP(iv, runs.0.0, runs.0.1)) != nil {
         return runs.0
     } else {
         return xaBeA64EvCallRun(iv, runs.1)
@@ -3139,9 +3139,9 @@ func xaBeA64EvDupApply(_ iv: Any?, _ ov: Any?, _ j: Any?, _ n: Any?, _ rs: Any?,
         let cand = (pairp(r) &&
             !(r == mains[k]) &&
             !(iv[j].0 == "lbl") &&
-            (pre != nil || !(xaBeA64EvProBeforeP(iv, ov, r.0 - 1) != nil)) &&
-            !(xaBeA64EvHasCallP(iv, r.0, r.1) != nil) &&
-            xaBeA64EvCopyLikeP(iv, r.0, r.1, mains[k]) != nil)
+            (pre != nil || !((xaBeA64EvProBeforeP(iv, ov, r.0 - 1)) != nil)) &&
+            !((xaBeA64EvHasCallP(iv, r.0, r.1)) != nil) &&
+            (xaBeA64EvCopyLikeP(iv, r.0, r.1, mains[k])) != nil)
         let pz = (cand != nil ? xaBeA64EvPrevOwned(iv, ov, r.0 - 1) : nil)
         let nz = (cand != nil ? xaBeA64EvNextOwned(iv, ov, r.1, n) : nil)
         let lo = ((cand != nil && r.0 > 0 && (iv[r.0 - 1]).0 == "lbl") ? ov[r.0 - 1] : nil)
@@ -3182,15 +3182,15 @@ func xaBeA64EvDupApply(_ iv: Any?, _ ov: Any?, _ j: Any?, _ n: Any?, _ rs: Any?,
 func xaBeA64EvCopyLikeP(_ iv: Any?, _ s: Any?, _ e: Any?, _ m: Any?) -> Any? {
     let d = xaBeA64EvOpsOf(iv, s, e, nil)
     return (pairp(m) &&
-        xaBeA64EvOpsPrefixP(reverse(d), reverse(xaBeA64EvOpsOf(iv, m.0, m.1, nil))) != nil &&
-        (pairp(d) || !(xaBeA64EvBrInP(iv, s, e) != nil)))
+        (xaBeA64EvOpsPrefixP(reverse(d), reverse(xaBeA64EvOpsOf(iv, m.0, m.1, nil)))) != nil &&
+        (pairp(d) || !((xaBeA64EvBrInP(iv, s, e)) != nil)))
 }
 
 /// Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`.
 func xaBeA64EvOpsOf(_ iv: Any?, _ s: Any?, _ e: Any?, _ acc: Any?) -> Any? {
     if s >= e {
         return acc
-    } else if (member(iv[s].0, ["lbl", "mov-rr", "fmov-dd"]) != nil || xaBeA64EvBrP(iv[s]) != nil) {
+    } else if ((member(iv[s].0, ["lbl", "mov-rr", "fmov-dd"])) != nil || xaBeA64EvBrP(iv[s]) != nil) {
         return xaBeA64EvOpsOf(iv, s + 1, e, acc)
     } else {
         return xaBeA64EvOpsOf(iv, s + 1, e, (iv[s].0, acc))
@@ -3277,7 +3277,7 @@ func xaBeA64EvDupOverlay(_ iv: Any?, _ bv: Any?, _ dv: Any?, _ j: Any?, _ n: Any
         let mf = xaBeA64EvOwnerAt(bv, [d[0], d[1], nil], 0, n)
         let ok = (!(b0 == b1) &&
             mf >= 0 &&
-            xaBeA64EvCopyLikeP(iv, j, e, (mf, xaBeA64EvSameRun(bv, mf, n, bv[mf]))) != nil)
+            (xaBeA64EvCopyLikeP(iv, j, e, (mf, xaBeA64EvSameRun(bv, mf, n, bv[mf])))) != nil)
         return xaBeA64EvDupOverlay(iv, bv, dv, e, n, xaBeA64EvPushRange((ok != nil ? dv : bv), j, e, acc), pp)
     }
 }
@@ -3296,7 +3296,7 @@ func xaBeA64EvDupCheck(_ iv: Any?, _ ov: Any?, _ j: Any?, _ n: Any?, _ acc: Any?
         let d = ov[j]
         let e = xaBeA64EvSameRun(ov, j, n, d)
         let mf = xaBeA64EvOwnerAt(ov, [d[0], d[1], nil], 0, n)
-        let ok = (mf >= 0 && xaBeA64EvCopyLikeP(iv, j, e, (mf, xaBeA64EvSameRun(ov, mf, n, ov[mf]))) != nil)
+        let ok = (mf >= 0 && (xaBeA64EvCopyLikeP(iv, j, e, (mf, xaBeA64EvSameRun(ov, mf, n, ov[mf])))) != nil)
         let pv = (acc == nil ? "pro" : acc.0)
         return xaBeA64EvDupCheck(
             iv,
@@ -3469,7 +3469,7 @@ func xaBeA64EvFixColdOwners(_ v: Any?, _ ov: Any?, _ j: Any?, _ n: Any?, _ cset:
             let l0 = v[j]
             let lbl = (l0.0 == "lbl" ? nth(1, l0) : nil)
             let hos = (lbl == nil ? nil : bmap[lbl])
-            let ok = (lbl == nil || xaBeA64EvOwnersHasP(hos, o[0], o[1]) != nil)
+            let ok = (lbl == nil || (xaBeA64EvOwnersHasP(hos, o[0], o[1])) != nil)
             let ho = ((ok != nil || hos == nil) ? nil : hos.0)
             let trapP = (e > j && (v[e - 1]).0 == "brk")
             let no = ({
@@ -3503,7 +3503,7 @@ func xaBeA64EvTwinsLoop(_ v: Any?, _ mv: Any?, _ j: Any?, _ pp: Any?, _ re: Any?
         return reverse(acc)
     } else if (j >= pp ||
         mv[j] != nil ||
-        member(v[j].0, ["lbl", "mov-rr", "fmov-dd"]) != nil ||
+        (member(v[j].0, ["lbl", "mov-rr", "fmov-dd"])) != nil ||
         xaBeA64EvBrP(v[j]) != nil) {
         return xaBeA64EvTwinsLoop(v, mv, j + 1, pp, re, n, c, (mv[j], acc))
     } else {
@@ -3521,7 +3521,7 @@ func xaBeA64EvTwinsLoop(_ v: Any?, _ mv: Any?, _ j: Any?, _ pp: Any?, _ re: Any?
 func xaBeA64EvTwinAt(_ v: Any?, _ mv: Any?, _ ins: Any?, _ c: Any?, _ e: Any?) -> Any? {
     if c >= e {
         return -1
-    } else if (pairp(xaBeA64EvPosKey(mv[c])) && xaBeA64EvTwinP(v[c], ins) != nil) {
+    } else if (pairp(xaBeA64EvPosKey(mv[c])) && (xaBeA64EvTwinP(v[c], ins)) != nil) {
         return c
     } else {
         return xaBeA64EvTwinAt(v, mv, ins, c + 1, e)
@@ -3583,7 +3583,7 @@ func xaBeA64EvHotKeys(_ iv: Any?, _ ov: Any?, _ j: Any?, _ n: Any?, _ m: Any?) -
     if j >= n {
         return m
     } else {
-        let k = ((member(iv[j].0, ["lbl", "mov-rr", "fmov-dd"]) != nil || xaBeA64EvBrP(iv[j]) != nil) ? nil : xaBeA64EvPosKey(ov[j]))
+        let k = (((member(iv[j].0, ["lbl", "mov-rr", "fmov-dd"])) != nil || xaBeA64EvBrP(iv[j]) != nil) ? nil : xaBeA64EvPosKey(ov[j]))
         return xaBeA64EvHotKeys(iv, ov, j + 1, n, (k == nil ? m : m.merging([k: true]) { _, new in new }))
     }
 }
@@ -3601,7 +3601,7 @@ func xaBeA64EvPrefixDups(_ iv: Any?, _ ov: Any?, _ tv: Any?, _ j: Any?, _ e: Any
         let pv = (pairp(acc) ? acc.0 : nil)
         let glueP = (iv[j].0 == "lbl" ||
             xaBeA64EvBrP(iv[j]) != nil ||
-            member(iv[j].0, ["mov-rr", "fmov-dd"]) != nil)
+            (member(iv[j].0, ["mov-rr", "fmov-dd"])) != nil)
         let o1 = ({
             if (pairp(k) && (ks.index(forKey: k) != nil)) {
                 if tv[j] == o {
@@ -3638,7 +3638,7 @@ func xaBeA64EvRegionEnd(_ iv: Any?, _ mv: Any?, _ j: Any?, _ n: Any?) -> Any? {
     if (ins == nil ||
         (!(ins == ["stp-pre", 29, 30, 31, -2]) &&
             !(ins.0 == "mov-rr") &&
-            (member(ins.0, ["lbl", "bl", "blr"]) != nil ||
+            ((member(ins.0, ["lbl", "bl", "blr"])) != nil ||
                 pairp(xaBeA64EvPosKey(mv[j])) ||
                 (xaBeA64EvBrP(ins) != nil && !(ins.0 == "b"))))) {
         return j
@@ -3838,7 +3838,7 @@ func xaBeA64EvTwoP(_ afn: Any?, _ runs: Any?, _ bid: Any?, _ idx: Any?) -> Any? 
     let ins = xaBeA64EvAirIns(afn, bid, idx)
     return (ins != nil &&
         xaBeA64OpStr(xaAirInstOp(ins)) == "call.clo" &&
-        xaBeA64EvHasColdP(runs, bid, idx) != nil)
+        (xaBeA64EvHasColdP(runs, bid, idx)) != nil)
 }
 
 /// `(blk idx path start end)` text of one range of owner `o`.
@@ -3979,7 +3979,7 @@ func xaBeA64EvCalls(_ v: Any?, _ j: Any?, _ n: Any?, _ own: Any?, _ kv: Any?, _ 
             let hit = (vecp(o) &&
                 o[0] >= 0 &&
                 !(used.index(forKey: kv[j]) != nil) &&
-                xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, o[0], o[1]), m, o[2], fnLblMap) != nil)
+                (xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, o[0], o[1]), m, o[2], fnLblMap)) != nil)
             if hit != nil {
                 let fl = xaBeA64EvMflags(mfn, o[0], o[1])
                 let path = xaBeA64EvPath(o, xaBeA64EvTwoP(afn, runs, o[0], o[1]))
@@ -4016,7 +4016,7 @@ func xaBeA64EvCalls(_ v: Any?, _ j: Any?, _ n: Any?, _ own: Any?, _ kv: Any?, _ 
                     runs,
                     fnLblMap,
                     used,
-                    (" (" + String(j) + " " + og + (stringEqAt(og, 0, "(rt trap") != nil ? " 0)" : " 1)"), acc),
+                    (" (" + String(j) + " " + og + (((stringEqAt(og, 0, "(rt trap")) != nil ? " 0)" : " 1)")), acc),
                     bound
                 )
             }
@@ -4077,7 +4077,7 @@ func xaBeA64EvOrdinary(_ bound: Any?, _ m: Any?) -> Any? {
 func xaBeA64EvFirstDef(_ v: Any?, _ s: Any?, _ e: Any?, _ loc: Any?) -> Any? {
     if s >= e {
         return -1
-    } else if xaBeA64EvWritesP(v[s], loc) != nil {
+    } else if (xaBeA64EvWritesP(v[s], loc)) != nil {
         return s
     } else {
         return xaBeA64EvFirstDef(v, s + 1, e, loc)
@@ -4089,7 +4089,7 @@ func xaBeA64EvFirstDef(_ v: Any?, _ s: Any?, _ e: Any?, _ loc: Any?) -> Any? {
 func xaBeA64EvLastDef(_ v: Any?, _ s: Any?, _ e: Any?, _ loc: Any?) -> Any? {
     if e <= s {
         return -1
-    } else if xaBeA64EvWritesP(v[e - 1], loc) != nil {
+    } else if (xaBeA64EvWritesP(v[e - 1], loc)) != nil {
         return e - 1
     } else {
         return xaBeA64EvLastDef(v, s, e - 1, loc)
@@ -4101,9 +4101,9 @@ func xaBeA64EvLastDef(_ v: Any?, _ s: Any?, _ e: Any?, _ loc: Any?) -> Any? {
 func xaBeA64EvLastDefBl(_ v: Any?, _ s: Any?, _ e: Any?, _ loc: Any?) -> Any? {
     if e <= s {
         return -1
-    } else if xaBeA64EvWritesP(v[e - 1], loc) != nil {
+    } else if (xaBeA64EvWritesP(v[e - 1], loc)) != nil {
         return e - 1
-    } else if (member((v[e - 1]).0, ["bl", "blr"]) != nil && (loc == "x0" || loc == "")) {
+    } else if ((member((v[e - 1]).0, ["bl", "blr"])) != nil && (loc == "x0" || loc == "")) {
         return e - 1
     } else {
         return xaBeA64EvLastDefBl(v, s, e - 1, loc)
@@ -4116,7 +4116,7 @@ func xaBeA64EvRaReg(_ bind: Any?, _ nm: Any?) -> Any? {
     let loc = (vid == nil ? nil : xaBeA64RaLoc(bind[8], vid))
     if (stringp(loc) &&
         Int64(loc.count) >= 2 &&
-        (stringEqAt(loc, 0, "x") != nil || stringEqAt(loc, 0, "d") != nil) &&
+        ((stringEqAt(loc, 0, "x")) != nil || (stringEqAt(loc, 0, "d")) != nil) &&
         xaBeA64GprId(loc) < 29) {
         return loc
     } else {
@@ -4139,16 +4139,16 @@ func xaBeA64EvLocP(_ bind: Any?, _ nm: Any?) -> Any? {
 func xaBeA64EvAnchor(_ v: Any?, _ h: Any?, _ hs: Any?, _ loc: Any?, _ afn: Any?, _ bind: Any?) -> Any? {
     let s = nth(1, h)
     let e = nth(2, h)
-    let codeP = (s < e && !(xaBeA64EvLblsOnlyP(v, s, e) != nil))
+    let codeP = (s < e && !((xaBeA64EvLblsOnlyP(v, s, e)) != nil))
     let j0 = (loc == "" ? -1 : xaBeA64EvLastDefBl(v, s, e, loc))
     let j0a = ({
         if (j0 >= 0 && (j0 + 1) < e) {
             let jn2 = xaBeA64EvLastNonaddr(v, j0 + 1, e)
             if (jn2 >= 0 &&
-                member(
+                (member(
                     v[jn2].0,
                     ["add-r", "sub-r", "add-i", "sub-i", "mul", "madd", "msub", "and-r", "orr-r", "eor-r"]
-                ) != nil) {
+                )) != nil) {
                 return jn2
             } else {
                 return j0
@@ -4164,13 +4164,13 @@ func xaBeA64EvAnchor(_ v: Any?, _ h: Any?, _ hs: Any?, _ loc: Any?, _ afn: Any?,
         if (nx == nil ||
             loc == "" ||
             xaBeA64EvOwnerReg(afn, bind, nth(0, nx)) == loc ||
-            xaBeA64EvHasCallP(v, nth(1, nx), nth(2, nx)) != nil) {
+            (xaBeA64EvHasCallP(v, nth(1, nx), nth(2, nx))) != nil) {
             return -1
         } else {
             return xaBeA64EvFirstDef(v, nth(1, nx), nth(2, nx), loc)
         }
     }())
-    let jp = ((pv == nil || loc == "" || xaBeA64EvHasCallP(v, nth(1, pv), nth(2, pv)) != nil) ? -1 : xaBeA64EvLastDef(v, nth(1, pv), nth(2, pv), loc))
+    let jp = ((pv == nil || loc == "" || (xaBeA64EvHasCallP(v, nth(1, pv), nth(2, pv))) != nil) ? -1 : xaBeA64EvLastDef(v, nth(1, pv), nth(2, pv), loc))
     if j0a >= 0 {
         return j0a
     } else if codeP != nil {
@@ -4206,7 +4206,7 @@ func xaBeA64EvSpillDef(_ v: Any?, _ s: Any?, _ e: Any?) -> Any? {
     let r = ({
         if k < 0 {
             return ""
-        } else if member(v[k].0, ["stur-d", "str-d"]) != nil {
+        } else if (member(v[k].0, ["stur-d", "str-d"])) != nil {
             return "d" + String(nth(1, v[k]))
         } else {
             return xaBeA64EvAnchorReg(["ldur-x", nth(1, v[k])], "")
@@ -4224,8 +4224,8 @@ func xaBeA64EvSpillDef(_ v: Any?, _ s: Any?, _ e: Any?) -> Any? {
 func xaBeA64EvLastStore(_ v: Any?, _ s: Any?, _ e: Any?) -> Any? {
     if e <= s {
         return -1
-    } else if (member((v[e - 1]).0, ["stur-x", "str-x", "stur-d", "str-d"]) != nil &&
-        !(member((v[e - 1]).0, ["stur-x", "str-x"]) != nil &&
+    } else if ((member((v[e - 1]).0, ["stur-x", "str-x", "stur-d", "str-d"])) != nil &&
+        !((member((v[e - 1]).0, ["stur-x", "str-x"])) != nil &&
             nth(1, v[e - 1]) == 16 &&
             ({
                 let d16 = xaBeA64EvLastDefBl(v, s, e - 1, "x16")
@@ -4243,13 +4243,13 @@ func xaBeA64EvLastNonaddr(_ v: Any?, _ s: Any?, _ e: Any?) -> Any? {
     let j = xaBeA64EvLastDef(v, s, e, "")
     if j < 0 {
         return -1
-    } else if (member(v[j].0, ["add-i", "sub-i", "add-i12", "sub-i12"]) != nil && nth(2, v[j]) == 29) {
+    } else if ((member(v[j].0, ["add-i", "sub-i", "add-i12", "sub-i12"])) != nil && nth(2, v[j]) == 29) {
         return xaBeA64EvLastNonaddr(v, s, j)
     } else if (v[j].0 == "ldr-x" &&
         nth(1, v[j]) == nth(2, v[j]) &&
         nth(3, v[j]) == 0 &&
         j > s &&
-        member((v[j - 1]).0, ["sub-i", "sub-i12"]) != nil &&
+        (member((v[j - 1]).0, ["sub-i", "sub-i12"])) != nil &&
         nth(1, v[j - 1]) == nth(1, v[j]) &&
         nth(2, v[j - 1]) == 29) {
         return xaBeA64EvLastNonaddr(v, s, j - 1)
@@ -4263,7 +4263,7 @@ func xaBeA64EvLastNonaddr(_ v: Any?, _ s: Any?, _ e: Any?) -> Any? {
 /// RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
 func xaBeA64EvOwnerReg(_ afn: Any?, _ bind: Any?, _ o: Any?) -> Any? {
     let ins = xaBeA64EvAirIns(afn, o[0], o[1])
-    let ds = ((ins == nil || xaBeA64EvTermP(afn, o[0], o[1]) != nil) ? nil : xaAirInstDsts(ins))
+    let ds = ((ins == nil || (xaBeA64EvTermP(afn, o[0], o[1])) != nil) ? nil : xaAirInstDsts(ins))
     if pairp(ds) {
         return xaBeA64EvRaReg(bind, xaAirVDstName(ds.0))
     } else {
@@ -4360,10 +4360,10 @@ func xaBeA64EvGprsBelow29(_ rs: Any?, _ acc: Any?) -> Any? {
 /// Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
 /// first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
 func xaBeA64EvAnchorReg(_ ins: Any?, _ rloc: Any?) -> Any? {
-    let ds = (member(ins.0, ["bl", "blr"]) != nil ? ["x0"] : xaBeA64EvDstRegs(ins))
+    let ds = ((member(ins.0, ["bl", "blr"])) != nil ? ["x0"] : xaBeA64EvDstRegs(ins))
     if ds == nil {
         return ""
-    } else if (!(rloc == "") && member(rloc, ds) != nil) {
+    } else if (!(rloc == "") && (member(rloc, ds)) != nil) {
         return rloc
     } else {
         return ds.0
@@ -4375,7 +4375,7 @@ func xaBeA64EvDstReg(_ ins: Any?) -> Any? {
     let op = ins.0
     if (xaBeA64PeepSingleGprDefP(op) != nil && numberp(nth(1, ins)) && nth(1, ins) < 29) {
         return "x" + String(nth(1, ins))
-    } else if member(
+    } else if (member(
         op,
         [
             "fadd-d",
@@ -4422,9 +4422,9 @@ func xaBeA64EvDstReg(_ ins: Any?) -> Any? {
             "v-dup-d",
             "v-movi0"
         ]
-    ) != nil {
+    )) != nil {
         return "d" + String(nth(1, ins))
-    } else if member(
+    } else if (member(
         op,
         [
             "v-add",
@@ -4454,7 +4454,7 @@ func xaBeA64EvDstReg(_ ins: Any?) -> Any? {
             "v-fdiv",
             "v-fsqrt"
         ]
-    ) != nil {
+    )) != nil {
         return "d" + String(nth(2, ins))
     } else {
         return ""
@@ -4502,26 +4502,26 @@ func xaBeA64EvDefs(_ hs: Any?, _ v: Any?, _ afn: Any?, _ bound: Any?, _ acc: Any
 func xaBeA64EvDefsLoop(_ hr: Any?, _ hs: Any?, _ v: Any?, _ afn: Any?, _ bound: Any?, _ acc: Any?, _ bind: Any?, _ claimed: Any?, _ pass: Any?) -> Any? {
     if hr == nil {
         return (acc, claimed)
-    } else if !(nth(1, hr.0) < nth(2, hr.0)) == (pass == 0) {
+    } else if !((nth(1, hr.0) < nth(2, hr.0)) == (pass == 0)) {
         return xaBeA64EvDefsLoop(hr.1, hs, v, afn, bound, acc, bind, claimed, pass)
     } else {
         let o = nth(0, hr.0)
         let ins = xaBeA64EvAirIns(afn, o[0], o[1])
-        let dsts = ((ins == nil || xaBeA64EvTermP(afn, o[0], o[1]) != nil) ? nil : xaAirInstDsts(ins))
+        let dsts = ((ins == nil || (xaBeA64EvTermP(afn, o[0], o[1])) != nil) ? nil : xaAirInstDsts(ins))
         let op = (ins == nil ? "" : xaBeA64OpStr(xaAirInstOp(ins)))
         let d0 = (pairp(dsts) ? dsts.0 : nil)
-        let fpP = (d0 != nil && member(String(xaAirVDstType(d0)), ["f64", "f32"]) != nil)
+        let fpP = (d0 != nil && (member(String(xaAirVDstType(d0)), ["f64", "f32"])) != nil)
         let rloc = (d0 == nil ? "" : xaBeA64EvRaReg(bind, xaAirVDstName(d0)))
         let fpv = ((pass == 1 && d0 != nil && !(xaBeA64EvCallOpP(op) != nil) && xaBeA64EvCopySrc(ins) == nil) ? xaBeA64EvFusedPrev(afn, hs, bind, o, v) : -1)
         let j0 = ({
             if (d0 == nil || xaBeA64EvCallOpP(op) != nil) {
                 return -1
-            } else if (!(xaBeA64EvLocP(bind, xaAirVDstName(d0)) != nil) &&
+            } else if (!((xaBeA64EvLocP(bind, xaAirVDstName(d0))) != nil) &&
                 (pass == 1 || String(xaAirVDstType(d0)) == "b1")) {
                 return fpv
             } else if (String(xaAirVDstType(d0)) == "b1" && nth(1, hr.0) >= nth(2, hr.0)) {
                 return -1
-            } else if (pass == 0 && xaBeA64EvFusedNextP(afn, hs, bind, o, rloc, v, hr.0) != nil) {
+            } else if (pass == 0 && (xaBeA64EvFusedNextP(afn, hs, bind, o, rloc, v, hr.0)) != nil) {
                 return -1
             } else {
                 let ja = xaBeA64EvAnchor(v, hr.0, hs, rloc, afn, bind)
@@ -4639,7 +4639,7 @@ func xaBeA64EvDupAnchors(_ v: Any?, _ own: Any?, _ afn: Any?, _ j: Any?, _ n: An
         if (xaBeA64EvDupP(o) != nil && o[3] > 0) {
             let e = xaBeA64EvSameRun(own, j, n, o)
             let ins = xaBeA64EvAirIns(afn, o[0], o[1])
-            let ds = ((ins == nil || xaBeA64EvTermP(afn, o[0], o[1]) != nil || xaBeA64EvCopySrc(ins) != nil) ? nil : xaAirInstDsts(ins))
+            let ds = ((ins == nil || (xaBeA64EvTermP(afn, o[0], o[1])) != nil || xaBeA64EvCopySrc(ins) != nil) ? nil : xaAirInstDsts(ins))
             let ja = (pairp(ds) ? xaBeA64EvLastNonaddr(v, j, e) : -1)
             let r = (ja >= 0 ? xaBeA64EvAnchorReg(v[ja], "") : "")
             let k = (o[0], o[1])
@@ -4649,7 +4649,7 @@ func xaBeA64EvDupAnchors(_ v: Any?, _ own: Any?, _ afn: Any?, _ j: Any?, _ n: An
                 afn,
                 e,
                 n,
-                ((ja < 0 || r == "" || member(r, ["x16", "x17"]) != nil) ? m : m.merging([k: ((ja, r), ((m.index(forKey: k) != nil) ? m[k] : nil))]) { _, new in new })
+                ((ja < 0 || r == "" || (member(r, ["x16", "x17"])) != nil) ? m : m.merging([k: ((ja, r), ((m.index(forKey: k) != nil) ? m[k] : nil))]) { _, new in new })
             )
         } else {
             return xaBeA64EvDupAnchors(v, own, afn, j + 1, n, m)
@@ -4697,7 +4697,7 @@ func xaBeA64EvMvDefs(_ h: Any?, _ v: Any?, _ dsts: Any?, _ hc: Any?, _ bind: Any
         let d = dsts.0
         let fpP = member(String(xaAirVDstType(d)), ["f64", "f32"])
         let k = (fpP != nil ? f : g)
-        let abi = (fpP != nil ? "d" : "x") + String(k)
+        let abi = ((fpP != nil ? "d" : "x")) + String(k)
         let rloc = xaBeA64EvRaReg(bind, xaAirVDstName(d))
         let rl = (rloc == "" ? (k < 8 ? abi : "") : rloc)
         let jc = ((fpP != nil || k >= 8) ? -1 : xaBeA64EvRecvCsel(v, cj + 1, nth(2, h), k))
@@ -4804,7 +4804,7 @@ func xaBeA64EvParamDefsLoop(_ ps: Any?, _ bind: Any?, _ acc: Any?) -> Any? {
 func xaBeA64EvFusedNextP(_ afn: Any?, _ hs: Any?, _ bind: Any?, _ o: Any?, _ rloc: Any?, _ v: Any?, _ h: Any?) -> Any? {
     let nx = xaBeA64EvAirIns(afn, o[0], o[1] + 1)
     let r = xaBeA64EvRunAt(hs, o[0], o[1] + 1)
-    let ds = ((nx == nil || xaBeA64EvTermP(afn, o[0], o[1] + 1) != nil) ? nil : xaAirInstDsts(nx))
+    let ds = ((nx == nil || (xaBeA64EvTermP(afn, o[0], o[1] + 1)) != nil) ? nil : xaAirInstDsts(nx))
     let rn = (pairp(ds) ? xaBeA64EvRaReg(bind, xaAirVDstName(ds.0)) : "")
     return (pairp(r) &&
         nth(1, r) >= nth(2, r) &&
@@ -4820,9 +4820,9 @@ func xaBeA64EvFusedNextP(_ afn: Any?, _ hs: Any?, _ bind: Any?, _ o: Any?, _ rlo
                     xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) < 0 &&
                     jw >= 0 &&
                     jw == (nth(2, h) - 1) &&
-                    !(member(xaBeA64EvAnchorReg(v[jw], ""), ["x16", "x17"]) != nil) &&
-                    !(xaBeA64EvHasCallP(v, nth(1, h), nth(2, h)) != nil) &&
-                    !(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(xaBeA64EvAirIns(afn, o[0], o[1])))) != nil))
+                    !((member(xaBeA64EvAnchorReg(v[jw], ""), ["x16", "x17"])) != nil) &&
+                    !((xaBeA64EvHasCallP(v, nth(1, h), nth(2, h))) != nil) &&
+                    !((xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(xaBeA64EvAirIns(afn, o[0], o[1]))))) != nil))
             }())))
 }
 
@@ -4830,7 +4830,7 @@ func xaBeA64EvFusedNextP(_ afn: Any?, _ hs: Any?, _ bind: Any?, _ o: Any?, _ rlo
 func xaBeA64EvHasCallP(_ v: Any?, _ s: Any?, _ e: Any?) -> Any? {
     if s >= e {
         return nil
-    } else if member(v[s].0, ["bl", "blr"]) != nil {
+    } else if (member(v[s].0, ["bl", "blr"])) != nil {
         return true
     } else {
         return xaBeA64EvHasCallP(v, s + 1, e)
@@ -4849,7 +4849,7 @@ func xaBeA64EvFusedPrev(_ afn: Any?, _ hs: Any?, _ bind: Any?, _ o: Any?, _ v: A
     if (pairp(ph) &&
         nth(1, ph) < nth(2, ph) &&
         !(prl == "") &&
-        xaBeA64EvFusedNextP(afn, hs, bind, po, prl, v, ph) != nil) {
+        (xaBeA64EvFusedNextP(afn, hs, bind, po, prl, v, ph)) != nil) {
         return xaBeA64EvLastDef(v, nth(1, ph), nth(2, ph), "")
     } else {
         return -1
@@ -4884,7 +4884,7 @@ func xaBeA64EvCopySrc(_ ins: Any?) -> Any? {
             op == "l.bitcast" ||
             op == "l.mov" ||
             op == "h.refine" ||
-            (op == "l.fix.word" && xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0") != nil))) {
+            (op == "l.fix.word" && (xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0")) != nil))) {
         return xaAirVOpArg1(a0)
     } else {
         return nil
@@ -4958,6 +4958,6 @@ func xaBeA64CspBindEv(_ irList: Any?, _ bind: Any?, _ xcmdata: Any?) -> Any? {
     )
     let t2 = xaBeA64Tier2DumpEv(afn, irList)
     let ro = ((!(t2 == "") && xaBeA64Tier2OutBytes(afn) > 0) ? xaBeA64T2FmtRodata(irList, xcmdata) : "")
-    return " (ev 1 " + csp + (t2 == "" ? ")" : " " + t2 + ro + ")")
+    return " (ev 1 " + csp + ((t2 == "" ? ")" : " " + t2 + ro + ")"))
 }
 

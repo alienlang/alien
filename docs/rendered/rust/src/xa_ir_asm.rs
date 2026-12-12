@@ -530,6 +530,30 @@ pub fn xa_op_id_v2(op: String) -> i64 {
         175
     } else if (op == "vfmadd213ps-yyy") {
         176
+    } else if (op == "vpsubq-yyy") {
+        249
+    } else if (op == "vpand-yyy") {
+        250
+    } else if (op == "vpmuludq-yyy") {
+        251
+    } else if (op == "vpunpcklqdq-yyy") {
+        252
+    } else if (op == "vpsrlq-yyi") {
+        253
+    } else if (op == "vpsllq-yyi") {
+        254
+    } else if (op == "vpshufd-yyi") {
+        255
+    } else if (op == "vpbroadcastq-yx") {
+        256
+    } else if (op == "vinserti128-yyxi") {
+        257
+    } else if (op == "vextracti128-xyi") {
+        258
+    } else if (op == "vmovq-xr") {
+        259
+    } else if (op == "vmovq-rx") {
+        260
     } else {
         xa_op_id_bad(op)
     }
@@ -2382,10 +2406,10 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, rem: Val) ->
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 248 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 248 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 | 259 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 | 260 => {
             (nth(1, ins) == reg)
         }
         76 | 140 | 145 => {
@@ -3307,7 +3331,7 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 => {
             vec![1, 2]
         }
-        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 207 | 141 | 177 | 178 | 235 | 236 => {
+        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 207 | 141 | 177 | 178 | 235 | 236 | 260 => {
             vec![1]
         }
         2 | 14 | 38 | 135 | 143 | 245 => {
@@ -3316,7 +3340,7 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         3 | 39 | 136 | 144 | 72 | 73 | 74 => {
             vec![3]
         }
-        17 | 71 | 79 | 92 | 140 => {
+        17 | 71 | 79 | 92 | 140 | 259 => {
             vec![2]
         }
         40 | 42 | 44 | 187 | 120 | 148 | 246 | 247 => {
@@ -3334,7 +3358,7 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         76 | 145 => {
             vec![2, 3]
         }
-        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 239 | 240 | 241 | 242 => {
+        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 239 | 240 | 241 | 242 | 249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 => {
             None
         }
         _ => {
@@ -4747,23 +4771,107 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         151 => {
             xa_gas_mr("  movdqu xmmword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
         }
-        152 => {
-            xa_gas_xx("  movdqa ", nth(1, ins), nth(2, ins))
-        }
-        153 => {
-            xa_gas_xx("  punpckhqdq ", nth(1, ins), nth(2, ins))
-        }
-        154 => {
-            xa_gas_xx("  paddd ", nth(1, ins), nth(2, ins))
-        }
-        179 => {
-            xa_gas_xx("  paddb ", nth(1, ins), nth(2, ins))
+        152 | 153 | 154 | 156 | 159 | 160 | 168 | 169 | 170 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 240 | 241 | 242 => {
+            xa_gas_xx({
+                match op {
+                    152 => {
+                        "  movdqa "
+                    }
+                    153 => {
+                        "  punpckhqdq "
+                    }
+                    154 => {
+                        "  paddd "
+                    }
+                    156 => {
+                        "  pshufb "
+                    }
+                    159 => {
+                        "  sha256msg1 "
+                    }
+                    160 => {
+                        "  sha256msg2 "
+                    }
+                    168 => {
+                        "  pxor "
+                    }
+                    169 => {
+                        "  addps "
+                    }
+                    170 => {
+                        "  mulps "
+                    }
+                    179 => {
+                        "  paddb "
+                    }
+                    181 => {
+                        "  pcmpgtb "
+                    }
+                    184 => {
+                        "  minsd "
+                    }
+                    185 => {
+                        "  maxsd "
+                    }
+                    192 => {
+                        "  paddq "
+                    }
+                    193 => {
+                        "  psubq "
+                    }
+                    194 => {
+                        "  subpd "
+                    }
+                    195 => {
+                        "  pand "
+                    }
+                    198 => {
+                        "  subps "
+                    }
+                    199 => {
+                        "  psubd "
+                    }
+                    200 => {
+                        "  minps "
+                    }
+                    201 => {
+                        "  minpd "
+                    }
+                    202 => {
+                        "  maxps "
+                    }
+                    203 => {
+                        "  maxpd "
+                    }
+                    204 => {
+                        "  pcmpgtd "
+                    }
+                    205 => {
+                        "  pmuludq "
+                    }
+                    206 => {
+                        "  punpckldq "
+                    }
+                    208 => {
+                        "  divpd "
+                    }
+                    209 => {
+                        "  sqrtpd "
+                    }
+                    240 => {
+                        "  sha1nexte "
+                    }
+                    241 => {
+                        "  sha1msg1 "
+                    }
+                    _ => {
+                        "  sha1msg2 "
+                    }
+                }
+            }, nth(1, ins), nth(2, ins))
         }
         155 => {
             xa_cat5("  pshufd ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), xa_cat3(", ", (nth(3, ins)).to_string(), "\n"))
-        }
-        156 => {
-            xa_gas_xx("  pshufb ", nth(1, ins), nth(2, ins))
         }
         157 => {
             xa_cat5("  palignr ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), xa_cat3(", ", (nth(3, ins)).to_string(), "\n"))
@@ -4771,23 +4879,8 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         158 => {
             xa_cat5("  sha256rnds2 ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), ", xmm0\n")
         }
-        159 => {
-            xa_gas_xx("  sha256msg1 ", nth(1, ins), nth(2, ins))
-        }
-        160 => {
-            xa_gas_xx("  sha256msg2 ", nth(1, ins), nth(2, ins))
-        }
         239 => {
             xa_cat5("  sha1rnds4 ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), xa_cat3(", ", (nth(3, ins)).to_string(), "\n"))
-        }
-        240 => {
-            xa_gas_xx("  sha1nexte ", nth(1, ins), nth(2, ins))
-        }
-        241 => {
-            xa_gas_xx("  sha1msg1 ", nth(1, ins), nth(2, ins))
-        }
-        242 => {
-            xa_gas_xx("  sha1msg2 ", nth(1, ins), nth(2, ins))
         }
         243 => {
             "  rep stosb\n"
@@ -4828,32 +4921,35 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         167 => {
             xa_cat5("  vcvtps2pd ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
         }
-        168 => {
-            xa_gas_xx("  pxor ", nth(1, ins), nth(2, ins))
-        }
-        169 => {
-            xa_gas_xx("  addps ", nth(1, ins), nth(2, ins))
-        }
-        170 => {
-            xa_gas_xx("  mulps ", nth(1, ins), nth(2, ins))
-        }
         171 => {
             xa_gas_ym("  vpmovsxdq ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        }
-        172 => {
-            xa_gas_yyy("  vpaddq ", nth(1, ins), nth(2, ins), nth(3, ins))
         }
         173 => {
             xa_cat5("  vpmovsxdq ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
         }
-        174 => {
-            xa_gas_yyy("  vpor ", nth(1, ins), nth(2, ins), nth(3, ins))
-        }
-        175 => {
-            xa_gas_yyy("  vfmadd213pd ", nth(1, ins), nth(2, ins), nth(3, ins))
-        }
-        176 => {
-            xa_gas_yyy("  vfmadd213ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+        172 | 174 | 175 | 176 | 212 | 213 => {
+            xa_gas_yyy({
+                match op {
+                    172 => {
+                        "  vpaddq "
+                    }
+                    174 => {
+                        "  vpor "
+                    }
+                    175 => {
+                        "  vfmadd213pd "
+                    }
+                    176 => {
+                        "  vfmadd213ps "
+                    }
+                    212 => {
+                        "  vsubpd "
+                    }
+                    _ => {
+                        "  vdivpd "
+                    }
+                }
+            }, nth(1, ins), nth(2, ins), nth(3, ins))
         }
         177 => {
             xa_cat3("  rdgsbase ", xa_reg_name(nth(1, ins)), "\n")
@@ -4863,66 +4959,6 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         180 => {
             xa_cat5("  movdqu ", xa_xmm_name(nth(1, ins)), ", xmmword ptr [rip + ", xa_gas_lbl(nth(2, ins)), "]\n")
-        }
-        181 => {
-            xa_gas_xx("  pcmpgtb ", nth(1, ins), nth(2, ins))
-        }
-        184 => {
-            xa_gas_xx("  minsd ", nth(1, ins), nth(2, ins))
-        }
-        185 => {
-            xa_gas_xx("  maxsd ", nth(1, ins), nth(2, ins))
-        }
-        192 => {
-            xa_gas_xx("  paddq ", nth(1, ins), nth(2, ins))
-        }
-        193 => {
-            xa_gas_xx("  psubq ", nth(1, ins), nth(2, ins))
-        }
-        194 => {
-            xa_gas_xx("  subpd ", nth(1, ins), nth(2, ins))
-        }
-        195 => {
-            xa_gas_xx("  pand ", nth(1, ins), nth(2, ins))
-        }
-        198 => {
-            xa_gas_xx("  subps ", nth(1, ins), nth(2, ins))
-        }
-        199 => {
-            xa_gas_xx("  psubd ", nth(1, ins), nth(2, ins))
-        }
-        200 => {
-            xa_gas_xx("  minps ", nth(1, ins), nth(2, ins))
-        }
-        201 => {
-            xa_gas_xx("  minpd ", nth(1, ins), nth(2, ins))
-        }
-        202 => {
-            xa_gas_xx("  maxps ", nth(1, ins), nth(2, ins))
-        }
-        203 => {
-            xa_gas_xx("  maxpd ", nth(1, ins), nth(2, ins))
-        }
-        204 => {
-            xa_gas_xx("  pcmpgtd ", nth(1, ins), nth(2, ins))
-        }
-        205 => {
-            xa_gas_xx("  pmuludq ", nth(1, ins), nth(2, ins))
-        }
-        206 => {
-            xa_gas_xx("  punpckldq ", nth(1, ins), nth(2, ins))
-        }
-        208 => {
-            xa_gas_xx("  divpd ", nth(1, ins), nth(2, ins))
-        }
-        209 => {
-            xa_gas_xx("  sqrtpd ", nth(1, ins), nth(2, ins))
-        }
-        212 => {
-            xa_gas_yyy("  vsubpd ", nth(1, ins), nth(2, ins), nth(3, ins))
-        }
-        213 => {
-            xa_gas_yyy("  vdivpd ", nth(1, ins), nth(2, ins), nth(3, ins))
         }
         214 => {
             xa_cat5("  vsqrtpd ", xa_ymm_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), "\n")
@@ -4962,6 +4998,8 @@ pub fn xa_gas_inst(ins: Val) -> Val {
         xa_gas_inst_low(op, ins)
     } else if (op < 120) {
         xa_gas_inst_mid(op, ins)
+    } else if (op >= 249) {
+        xa_gas_avx2_int(op, ins)
     } else {
         xa_gas_inst_high(op, ins)
     }

@@ -91,7 +91,7 @@ func xaMacGensymPfx(_ pfx: Any?, _ gid: Any?) -> Any? {
     let used = ((pairp(u0) && u0.0 == "lazy") ? xaMacUsedNames(u0.1, nil) : u0)
     let name = pfx + String(gid.0)
     let next = (gid.0 + 1, used)
-    if xaAvlGet(name, used) != nil {
+    if (xaAvlGet(name, used)) != nil {
         return xaMacGensymPfx(pfx, next)
     } else {
         return (sym(name), next)
@@ -227,7 +227,7 @@ func xaMacHasMatchLoop(_ stk: Any?) -> Any? {
             let args = expr.1
             if symbolp(hd) == nil {
                 return xaMacHasMatchLoop(xaRevPrependSafe(expr, rem))
-            } else if xaStrIn(String(hd), "if-some", "when-some", "if-match", "when-match") != nil {
+            } else if (xaStrIn(String(hd), "if-some", "when-some", "if-match", "when-match")) != nil {
                 return true
             } else {
                 switch hd {
@@ -279,7 +279,7 @@ func xaMacHasMatchLoop(_ stk: Any?) -> Any? {
                         case 95, 66, 67, 70, 76, 77, 80, 81, 82, 85:
                             return xaMacHasMatchStr(stringDowncase(raw), args, rem)
                         case 98, 99, 102, 108, 109, 112, 113, 114, 117:
-                            if xaStrHasUpperP(raw, 1, n) != nil {
+                            if (xaStrHasUpperP(raw, 1, n)) != nil {
                                 return xaMacHasMatchStr(stringDowncase(raw), args, rem)
                             } else {
                                 return xaMacHasMatchLoop(xaRevPrependSafe(args, rem))
@@ -353,7 +353,7 @@ func xaSplitDefunSig(_ rest: Any?) -> Any? {
 func xaRetPredHeadSymP(_ hd: Any?) -> Any? {
     return (symbolp(hd) &&
         hd != nil &&
-        xaStrIn(
+        (xaStrIn(
             stringDowncase(String(hd)),
             "=",
             "<",
@@ -382,7 +382,7 @@ func xaRetPredHeadSymP(_ hd: Any?) -> Any? {
             "stringp",
             "symbolp",
             "futurep"
-        ) != nil)
+        )) != nil)
 }
 
 /// Tests whether `hd` names a declared parameterized user type (a generic struct, ADT, or type alias) in the
@@ -444,8 +444,8 @@ func xaRetOrTypeArgsLoop(_ stk: Any?, _ ctx: Any?) -> Any? {
             return xaRetOrTypeArgsLoop(rem, ctx)
         } else if xaRetPredHeadSymP(a.0) != nil {
             return nil
-        } else if (xaRetUserTypeHeadP(a.0, ctx) != nil ||
-            xaStrIn(
+        } else if ((xaRetUserTypeHeadP(a.0, ctx)) != nil ||
+            (xaStrIn(
                 stringDowncase(String(a.0)),
                 "list",
                 "vec",
@@ -472,7 +472,7 @@ func xaRetOrTypeArgsLoop(_ stk: Any?, _ ctx: Any?) -> Any? {
                 "!u8-vec",
                 "record",
                 "!record"
-            ) != nil) {
+            )) != nil) {
             return xaRetOrTypeArgsLoop(rem, ctx)
         } else {
             return nil
@@ -483,7 +483,7 @@ func xaRetOrTypeArgsLoop(_ stk: Any?, _ ctx: Any?) -> Any? {
 /// Recognizes a closed union TYPE argument `(or T1 T2 ...)` (nested unions and `nil` members included), so the `or`
 /// refinement head never swallows the element type of `-> (<container> (or ...))`.
 func xaRetOrTypeUnionP(_ p0: Any?, _ ctx: Any?) -> Any? {
-    return (xaRetOrUnionShapeP(p0) != nil && xaRetOrTypeArgsLoop(p0.1, ctx) != nil)
+    return (xaRetOrUnionShapeP(p0) != nil && (xaRetOrTypeArgsLoop(p0.1, ctx)) != nil)
 }
 
 /// Tests whether a 2-element return spec's second item starts with a known refinement predicate head,
@@ -525,7 +525,7 @@ func xaSplitRetRefinementTp(_ rawret: Any?, _ stbl: Any?, _ isstypes: Any?, _ tp
                 if (td != nil && nth(1, td) > 0) {
                     if (nth(1, td) == 1 &&
                         mentRes == nil &&
-                        xaIsTypeExprLoop([(p0, true)], stbl, isstypes, tpset, true, true) != nil) {
+                        (xaIsTypeExprLoop([(p0, true)], stbl, isstypes, tpset, true, true)) != nil) {
                         return (rawret, nil)
                     } else if mentRes != nil {
                         return (t0, p0)
@@ -533,7 +533,7 @@ func xaSplitRetRefinementTp(_ rawret: Any?, _ stbl: Any?, _ isstypes: Any?, _ tp
                         return (rawret, nil)
                     }
                 } else if (ts == "list" || ts == "vec" || ts == "pvec" || ts == "!vec" || ts == "future" || ts == "pid") {
-                    if (mentRes != nil || xaRetPredHeadCtxP(p0, ["tbl", stbl, isstypes]) != nil) {
+                    if (mentRes != nil || (xaRetPredHeadCtxP(p0, ["tbl", stbl, isstypes])) != nil) {
                         return (t0, p0)
                     } else {
                         return (rawret, nil)
@@ -595,7 +595,7 @@ func xaParseOneCapIn(_ sym: Any?, _ effset: Any?) -> Any? {
                 fatalError("Capability error: functions are pure by default; !pure is removed")
             } else if xaCapNameValidP(low) != nil {
                 return ("cap", low)
-            } else if (effset != nil && xaSbHasP(low, effset) != nil) {
+            } else if (effset != nil && (xaSbHasP(low, effset)) != nil) {
                 return ("evar", low)
             } else {
                 fatalError("Unknown capability annotation: " + raw)
@@ -792,7 +792,7 @@ func xaCcPsetUnion(_ a: Any?, _ b: Any?) -> Any? {
         return b
     } else if b == nil {
         return a
-    } else if xaCcStrMemP(a.0, b) != nil {
+    } else if (xaCcStrMemP(a.0, b)) != nil {
         return xaCcPsetUnion(a.1, b)
     } else {
         return xaCcPsetUnion(a.1, (a.0, b))
@@ -1099,7 +1099,7 @@ func xaCcMutCont(_ pval: Any?, _ mut: Any?, _ kstk: Any?, _ state: Any?) -> Any?
                 state
             )
         } else if kind == "if-els" {
-            if nth(2, fr) != nil {
+            if (nth(2, fr)) != nil {
                 return xaCcMutEval(nth(1, fr), nth(3, fr), mut, (["if-done", pval], rem), state)
             } else {
                 return xaCcMutCont(pval, mut, rem, state)
@@ -1144,7 +1144,7 @@ func xaCcMutCont(_ pval: Any?, _ mut: Any?, _ kstk: Any?, _ state: Any?) -> Any?
 func xaCcAnyConsumedFreeP(_ params: Any?, _ pu: Any?, _ dead: Any?, _ free: Any?, _ uid: Any?) -> Any? {
     if (params == nil || pu == nil) {
         return nil
-    } else if (pu.0 != nil && xaUqDeadHasP(uid, dead) != nil && xaSbHasP(String(params.0), free) != nil) {
+    } else if (pu.0 != nil && (xaUqDeadHasP(uid, dead)) != nil && (xaSbHasP(String(params.0), free)) != nil) {
         return true
     } else {
         return xaCcAnyConsumedFreeP(params.1, pu.1, dead, free, uid + 1)
@@ -1183,7 +1183,7 @@ func xaCcCopyBindsLoop(_ params: Any?, _ pu: Any?, _ dead: Any?, _ val: Any?, _ 
         let consumed = xaUqDeadHasP(uid, dead)
         let returned = (pairp(val) && val.0 == "uvar" && uid == nth(2, val))
         let copyP = (xaSbHasP(ps, mut)) != nil
-        let next = ((base != nil && (consumed != nil || returned != nil) && xaSbHasP(ps, free) != nil) ? (xaCcCopyBind(p, base, copyP), acc) : acc)
+        let next = ((base != nil && (consumed != nil || returned != nil) && (xaSbHasP(ps, free)) != nil) ? (xaCcCopyBind(p, base, copyP), acc) : acc)
         return xaCcCopyBindsLoop(params.1, pu.1, dead, val, free, mut, uid + 1, next)
     }
 }
@@ -1218,7 +1218,7 @@ func xaCcCopyBindsU(_ fname: Any?, _ params: Any?, _ pu: Any?, _ enss: Any?, _ b
                 [nth(0, state), nth(1, state), nth(2, state), fname, nth(3, state)]
             )
             let dead = nth(1, r)
-            let mut = (xaCcAnyConsumedFreeP(params, pu, dead, free, 1) != nil ? (xaCcMutSeq(body, xaCcMutInitEnv(params, pu, nil), nil, nil, state)).1 : nil)
+            let mut = ((xaCcAnyConsumedFreeP(params, pu, dead, free, 1)) != nil ? (xaCcMutSeq(body, xaCcMutInitEnv(params, pu, nil), nil, nil, state)).1 : nil)
             return xaCcCopyBindsLoop(params, pu, dead, r.0, free, mut, 1, nil)
         }
     }
@@ -1228,7 +1228,7 @@ func xaCcCopyBindsU(_ fname: Any?, _ params: Any?, _ pu: Any?, _ enss: Any?, _ b
 func xaCcAnyFreeP(_ params: Any?, _ pu: Any?, _ free: Any?) -> Any? {
     if (params == nil || pu == nil) {
         return nil
-    } else if (pu.0 != nil && xaSbHasP(String(params.0), free) != nil) {
+    } else if (pu.0 != nil && (xaSbHasP(String(params.0), free)) != nil) {
         return true
     } else {
         return xaCcAnyFreeP(params.1, pu.1, free)
@@ -1279,7 +1279,7 @@ func xaMacParamsNeedP(_ ps: Any?) -> Any? {
     } else {
         let p = ps.0
         if (pairp(p) && pairp(p.1) && pairp(p.1.1)) {
-            if xaMacHasMatchLoop([nth(2, p)]) != nil {
+            if (xaMacHasMatchLoop([nth(2, p)])) != nil {
                 return true
             } else {
                 return xaMacParamsNeedP(ps.1)
@@ -1333,10 +1333,10 @@ func xaMacTopNeedsP(_ forms: Any?) -> Any? {
             } else if (hn == "defun" || hn == "defun-local") {
                 let sig = xaSplitDefunSig(f.1.1.1)
                 if (pairp(nth(1, f)) ||
-                    xaMacHasMatchLoop(nth(4, sig)) != nil ||
-                    nth(2, sig) != nil ||
-                    xaMacParamsNeedP(nth(2, f)) != nil ||
-                    xaMacRetNeedsP(sig.0, nth(1, sig)) != nil ||
+                    (xaMacHasMatchLoop(nth(4, sig))) != nil ||
+                    (nth(2, sig)) != nil ||
+                    (xaMacParamsNeedP(nth(2, f))) != nil ||
+                    (xaMacRetNeedsP(sig.0, nth(1, sig))) != nil ||
                     xaRefNeedsP([f]) != nil) {
                     return true
                 } else {
@@ -1388,7 +1388,7 @@ func xaChkNotValuesType(_ rawt: Any?) -> Any? {
 /// Heuristic identifying type expressions in 2-element lists to disambiguate `(defstruct S (x T))` vs
 /// `(defstruct S (x y))`.
 func xaMacFieldTexprPIn(_ texpr: Any?, _ stbl: Any?, _ tpset: Any?) -> Any? {
-    if xaIsTypeExprLoop([(texpr, nil)], stbl, nil, tpset, nil, true) != nil {
+    if (xaIsTypeExprLoop([(texpr, nil)], stbl, nil, tpset, nil, true)) != nil {
         return true
     } else if (pairp(texpr) && xaProperListP(texpr) != nil && symbolp(texpr.0)) {
         return true
@@ -1422,7 +1422,7 @@ func xaMacStructFieldsInWith(_ form: Any?, _ stbl: Any?, _ tpset: Any?) -> Any? 
                 if (symbolp(f0.0) &&
                     pairp(f0.1) &&
                     xaRefFieldTailOkP(f0.1.1) != nil &&
-                    xaMacFieldTexprPIn(nth(1, f0), stbl, tpset) != nil) {
+                    (xaMacFieldTexprPIn(nth(1, f0), stbl, tpset)) != nil) {
                     return r2
                 } else {
                     return f0
@@ -1596,7 +1596,7 @@ func xaMacDataBuildVmetaIn(_ tname: Any?, _ vars: Any?, _ base: Any?, _ idx: Any
             fatalError("Data error: invalid variant spec in " + tname)
         } else {
             let vname = (symbolp(v) ? stringDowncase(String(v)) : stringDowncase(String(v.0)))
-            if xaStrIn(vname, "nil", "t", "_", "record", ":") != nil {
+            if (xaStrIn(vname, "nil", "t", "_", "record", ":")) != nil {
                 fatalError("Data error: reserved variant name " + vname)
             } else {
                 let fspecs0 = (pairp(v) ? v.1 : nil)

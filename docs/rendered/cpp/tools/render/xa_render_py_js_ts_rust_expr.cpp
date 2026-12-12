@@ -1364,11 +1364,10 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     return "()";
   } else {
     const auto c0 = al_at_c<0>(s);
-    const auto c1 = al_at(s, int64_t{-1});
     if ((c0 == int64_t{45}) ||
       (al_truthy(xar_str_contains_p(s, " ")) &&
-        (!((c0 == int64_t{40}) && (c1 == int64_t{41}))) &&
-        (!((c0 == int64_t{91}) && (c1 == int64_t{93}))))) {
+        (!(al_truthy(xar_balanced_wrap_p(s, int64_t{40}, int64_t{41})))) &&
+        (!(al_truthy(xar_balanced_wrap_p(s, int64_t{91}, int64_t{93})))))) {
       return al_cat("(", s, ")");
     } else {
       return s;

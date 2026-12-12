@@ -181,6 +181,16 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -887,8 +897,10 @@ func xalT21aStRecords() *string {
 	tmap := alPut(map[any]any{}, "buf", []any{0})
 	hk1, may1 := xalIfaceHeaderKey("(newtype UserId i64)\n", "0123456789abcdef")
 	hk2, may2 := xalIfaceHeaderKey("(newtype UserId f64)\n", "fedcba9876543210")
-	if (!(alEqual(xalSigScannerVer(), "xsg8-scan-v9"))) {
-		return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9"
+	if (!(alEqual(xalSigScannerVer(), "xsg8-scan-v10"))) {
+		return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10"
+	} else if (!(alMapGetOr(alAt(xalScanSigs("(def f-rec ((r (!record (:x i64)))) -> i64 1)"), 8), "f-rec", 0) == 1)) {
+		return "Self-test failed: xal-scan-sigs missed !record uniqueness bit"
 	} else if (!(alTruthy(xalXifValidMetaP("(__xa_xif_feat \"t21\")")) &&
 		(xalXifMetaDupKey("(__xa_xif_feat \"t21\")") == nil))) {
 		return "Self-test failed: t21a feature marker validation or dup key"

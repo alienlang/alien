@@ -210,7 +210,7 @@ enum AcrEts {
     // !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
     private static func strFastShrinkCore(_ meta: [Int64], _ slab: [UInt8], _ bigs: [String], _ bfree: [Int32]) -> String {
         let m1: [Int64] = (Core.strtShouldShrinkMetaP(meta) != nil ? Core.strtMetaResizeCopy(meta, Core.strtShrinkMetaTarget(meta)) : meta) // !unique
-        if Core.strtShouldShrinkSlabP(m1, slab) != nil {
+        if (Core.strtShouldShrinkSlabP(m1, slab)) != nil {
             let ns: [UInt8] = Core.strtShrinkSlab(m1, slab) // !unique
             let m2: [Int64] = Core.strtCompactMeta(m1, slab) // !unique
             return etsShardLoopFast(m2, ns, bigs, bfree)
@@ -223,7 +223,7 @@ enum AcrEts {
     // !caps: (!io !actors)
     // !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
     private static func strFastMaybeShrink(_ meta: [Int64], _ slab: [UInt8], _ bigs: [String], _ bfree: [Int32]) -> String {
-        if Core.strtShouldResetBigsP(meta, bigs) != nil {
+        if (Core.strtShouldResetBigsP(meta, bigs)) != nil {
             return strFastShrinkCore(Core.strtMetaResetBigs(meta), slab, vecMake(0, ""), i32VecMake(0, 0))
         } else {
             return strFastShrinkCore(meta, slab, bigs, bfree)
@@ -237,12 +237,12 @@ enum AcrEts {
         let kl = Int64(key.count)
         let vl = Int64(val.count)
         let need = Core.strtEntryNeed(kl, vl)
-        if Core.strtSlabFitsP(meta, slab, need) != nil {
+        if (Core.strtSlabFitsP(meta, slab, need)) != nil {
             let u = Core.strtUsed(meta)
             let s1: [UInt8] = Core.strtWriteSlabEntry(slab, u, key, val) // !unique
             let m1: [Int64] = Core.strtMetaWriteSlot(meta, s, h31, kl, vl, u, need, oldBytes, isNew) // !unique
             return strFastMaybeShrink(m1, s1, bigs, bfree)
-        } else if Core.strtSlabShouldCompactP(meta, slab, need) != nil {
+        } else if (Core.strtSlabShouldCompactP(meta, slab, need)) != nil {
             let ns0: [UInt8] = Core.strtCompactSlab(meta, slab, need) // !unique
             let m0: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             let u = Core.strtUsed(m0)
@@ -264,12 +264,12 @@ enum AcrEts {
     private static func strFastWriteSideSlab(_ meta: [Int64], _ slab: [UInt8], _ bigs: [String], _ bfree: [Int32], _ s: Int64, _ key: String, _ vid: Int64, _ h31: Int64, _ oldBytes: Int64, _ isNew: Bool) -> String {
         let kl = Int64(key.count)
         let need = Core.strtEntryNeed(kl, Core.strtSideThresh())
-        if Core.strtSlabFitsP(meta, slab, need) != nil {
+        if (Core.strtSlabFitsP(meta, slab, need)) != nil {
             let u = Core.strtUsed(meta)
             let s1: [UInt8] = Core.strtWriteSlabSideEntry(slab, u, key, vid) // !unique
             let m1: [Int64] = Core.strtMetaWriteSideSlot(meta, s, h31, kl, u, need, oldBytes, isNew) // !unique
             return etsShardLoopFast(m1, s1, bigs, bfree)
-        } else if Core.strtSlabShouldCompactP(meta, slab, need) != nil {
+        } else if (Core.strtSlabShouldCompactP(meta, slab, need)) != nil {
             let ns0: [UInt8] = Core.strtCompactSlab(meta, slab, need) // !unique
             let m0: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             let u = Core.strtUsed(m0)
@@ -326,14 +326,14 @@ enum AcrEts {
         if (oldVid >= 0 && isBig != nil) {
             send(from, EtsShardReply.etsreplyok(ref))
             return etsShardLoopFast(meta, slab, vecSet(bigs, oldVid, val), bfree)
-        } else if (r >= 0 && Core.strtSlotInplaceOkP(meta, r, vl) != nil) {
+        } else if (r >= 0 && (Core.strtSlotInplaceOkP(meta, r, vl)) != nil) {
             send(from, EtsShardReply.etsreplyok(ref))
             let s1: [UInt8] = Core.strtWriteSlabValInplace(meta, slab, r, val) // !unique
             let m1: [Int64] = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
             return etsShardLoopFast(m1, s1, bigs, bfree)
         } else if ((r < 0 && Core.strtNeedsGrowP(meta) != nil && !(Core.strtCanGrowMetaP(meta) != nil)) ||
             (isBig != nil && !(Core.strtCanAllocBigP(meta) != nil)) ||
-            !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != nil)) {
+            !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != nil)) {
             send(from, EtsShardReply.etsreplyerr(ref, "capacity"))
             return etsShardLoopFast(meta, slab, bigs, bfree)
         } else if oldVid >= 0 {
@@ -389,13 +389,13 @@ enum AcrEts {
             let kl = Int64(key.count)
             let vl = Int64(ns.count)
             let oldVid = (r >= 0 ? Core.strtSlotSideVid(meta, slab, r) : -1)
-            if (r >= 0 && Core.strtSlotInplaceOkP(meta, r, vl) != nil) {
+            if (r >= 0 && (Core.strtSlotInplaceOkP(meta, r, vl)) != nil) {
                 send(from, EtsShardReply.etsreplyint(ref, nv))
                 let s1: [UInt8] = Core.strtWriteSlabValInplace(meta, slab, r, ns) // !unique
                 let m1: [Int64] = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
                 return etsShardLoopFast(m1, s1, bigs, bfree)
             } else if ((r < 0 && Core.strtNeedsGrowP(meta) != nil && !(Core.strtCanGrowMetaP(meta) != nil)) ||
-                !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != nil)) {
+                !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != nil)) {
                 send(from, EtsShardReply.etsreplyerr(ref, "capacity"))
                 return etsShardLoopFast(meta, slab, bigs, bfree)
             } else if oldVid >= 0 {
@@ -451,12 +451,12 @@ enum AcrEts {
     private static func strFastPmSideSlab(_ meta: [Int64], _ slab: [UInt8], _ bigs: [String], _ bfree: [Int32], _ slot: Int64, _ key: String, _ vid: Int64, _ h31: Int64, _ ob: Int64, _ isNew: Bool, _ rest: [(String, String)], _ from: Any /* pid<EtsShardReply> */, _ ref: Int64) -> String {
         let kl = Int64(key.count)
         let need = Core.strtEntryNeed(kl, Core.strtSideThresh())
-        if Core.strtSlabFitsP(meta, slab, need) != nil {
+        if (Core.strtSlabFitsP(meta, slab, need)) != nil {
             let u = Core.strtUsed(meta)
             let s1: [UInt8] = Core.strtWriteSlabSideEntry(slab, u, key, vid) // !unique
             let m1: [Int64] = Core.strtMetaWriteSideSlot(meta, slot, h31, kl, u, need, ob, isNew) // !unique
             return strFastPutMany(m1, s1, bigs, bfree, rest, from, ref)
-        } else if Core.strtSlabShouldCompactP(meta, slab, need) != nil {
+        } else if (Core.strtSlabShouldCompactP(meta, slab, need)) != nil {
             let ns0: [UInt8] = Core.strtCompactSlab(meta, slab, need) // !unique
             let m0: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             let u = Core.strtUsed(m0)
@@ -479,12 +479,12 @@ enum AcrEts {
         let kl = Int64(key.count)
         let vl = Int64(val.count)
         let need = Core.strtEntryNeed(kl, vl)
-        if Core.strtSlabFitsP(meta, slab, need) != nil {
+        if (Core.strtSlabFitsP(meta, slab, need)) != nil {
             let u = Core.strtUsed(meta)
             let s1: [UInt8] = Core.strtWriteSlabEntry(slab, u, key, val) // !unique
             let m1: [Int64] = Core.strtMetaWriteSlot(meta, slot, h31, kl, vl, u, need, ob, isNew) // !unique
             return strFastPutMany(m1, s1, bigs, bfree, rest, from, ref)
-        } else if Core.strtSlabShouldCompactP(meta, slab, need) != nil {
+        } else if (Core.strtSlabShouldCompactP(meta, slab, need)) != nil {
             let ns0: [UInt8] = Core.strtCompactSlab(meta, slab, need) // !unique
             let m0: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             let u = Core.strtUsed(m0)
@@ -520,7 +520,7 @@ enum AcrEts {
             let oldVid = (r >= 0 ? Core.strtSlotSideVid(meta, slab, r) : -1)
             if (oldVid >= 0 && isBig != nil) {
                 return strFastPutMany(meta, slab, vecSet(bigs, oldVid, val), bfree, rest, from, ref)
-            } else if (r >= 0 && Core.strtSlotInplaceOkP(meta, r, vl) != nil) {
+            } else if (r >= 0 && (Core.strtSlotInplaceOkP(meta, r, vl)) != nil) {
                 let s1: [UInt8] = Core.strtWriteSlabValInplace(meta, slab, r, val) // !unique
                 let m1: [Int64] = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
                 return strFastPutMany(m1, s1, bigs, bfree, rest, from, ref)
@@ -532,7 +532,7 @@ enum AcrEts {
                     return strFastPutMany(Core.strtMetaGrowCopy(meta), slab, bigs, bfree, entries, from, ref)
                 }
             } else if ((isBig != nil && !(Core.strtCanAllocBigP(meta) != nil)) ||
-                !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != nil)) {
+                !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != nil)) {
                 send(from, EtsShardReply.etsreplyerr(ref, "capacity"))
                 return etsShardLoopFast(meta, slab, bigs, bfree)
             } else if oldVid >= 0 {
@@ -716,14 +716,14 @@ enum AcrEts {
             let nm: [Int64] = Core.strtMetaResizeCopy(meta, ncap) // !unique
             let ntn: [Int32] = Core.strtRemapTnodes(meta, nm, tn, i32VecMake(ncap, -1), 0, ocap) // !unique
             let nw: [Int64] = Core.strtRemapWheel(meta, nm, tn, w, 0, ocap) // !unique
-            if Core.strtShouldShrinkSlabP(nm, slab) != nil {
+            if (Core.strtShouldShrinkSlabP(nm, slab)) != nil {
                 let ns: [UInt8] = Core.strtShrinkSlab(nm, slab) // !unique
                 let nm2: [Int64] = Core.strtCompactMeta(nm, slab) // !unique
                 return etsShardLoopTtl(nm2, ns, bigs, bfree, ntn, nw)
             } else {
                 return etsShardLoopTtl(nm, slab, bigs, bfree, ntn, nw)
             }
-        } else if Core.strtShouldShrinkSlabP(meta, slab) != nil {
+        } else if (Core.strtShouldShrinkSlabP(meta, slab)) != nil {
             let ns: [UInt8] = Core.strtShrinkSlab(meta, slab) // !unique
             let m2: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             return etsShardLoopTtl(m2, ns, bigs, bfree, tn, w)
@@ -736,7 +736,7 @@ enum AcrEts {
     // !caps: (!io !actors)
     // !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
     private static func strTtlMaybeShrink(_ meta: [Int64], _ slab: [UInt8], _ bigs: [String], _ bfree: [Int32], _ tn: [Int32], _ w: [Int64]) -> String {
-        if Core.strtShouldResetBigsP(meta, bigs) != nil {
+        if (Core.strtShouldResetBigsP(meta, bigs)) != nil {
             return strTtlShrinkCore(Core.strtMetaResetBigs(meta), slab, vecMake(0, ""), i32VecMake(0, 0), tn, w)
         } else {
             return strTtlShrinkCore(meta, slab, bigs, bfree, tn, w)
@@ -757,14 +757,14 @@ enum AcrEts {
             let nm: [Int64] = Core.strtMetaResizeCopy(m0, ncap) // !unique
             let ntn: [Int32] = Core.strtRemapTnodes(m0, nm, tn, i32VecMake(ncap, -1), 0, ocap) // !unique
             let nw: [Int64] = Core.strtRemapWheel(m0, nm, tn, w, 0, ocap) // !unique
-            if Core.strtShouldShrinkSlabP(nm, slab) != nil {
+            if (Core.strtShouldShrinkSlabP(nm, slab)) != nil {
                 let ns: [UInt8] = Core.strtShrinkSlab(nm, slab) // !unique
                 let nm2: [Int64] = Core.strtCompactMeta(nm, slab) // !unique
                 return strTtlDispatch(nm2, ns, b0, bf0, ntn, nw, cmd, nowNs, nowMs, evicted)
             } else {
                 return strTtlDispatch(nm, slab, b0, bf0, ntn, nw, cmd, nowNs, nowMs, evicted)
             }
-        } else if Core.strtShouldShrinkSlabP(m0, slab) != nil {
+        } else if (Core.strtShouldShrinkSlabP(m0, slab)) != nil {
             let ns: [UInt8] = Core.strtShrinkSlab(m0, slab) // !unique
             let m2: [Int64] = Core.strtCompactMeta(m0, slab) // !unique
             return strTtlDispatch(m2, ns, b0, bf0, tn, w, cmd, nowNs, nowMs, evicted)
@@ -839,7 +839,7 @@ enum AcrEts {
         let kl = Int64(key.count)
         let vl = Int64(val.count)
         let need = Core.strtEntryNeed(kl, vl)
-        if Core.strtSlabFitsP(meta, slab, need) != nil {
+        if (Core.strtSlabFitsP(meta, slab, need)) != nil {
             let u = Core.strtUsed(meta)
             let s1: [UInt8] = Core.strtWriteSlabEntry(slab, u, key, val) // !unique
             let m1: [Int64] = Core.strtMetaWriteSlot(meta, s, h31, kl, vl, u, need, oldBytes, isNew) // !unique
@@ -848,7 +848,7 @@ enum AcrEts {
             } else {
                 return strTtlFinishLink(m1, s1, bigs, bfree, tn, w, s, withTtl, expMs)
             }
-        } else if Core.strtSlabShouldCompactP(meta, slab, need) != nil {
+        } else if (Core.strtSlabShouldCompactP(meta, slab, need)) != nil {
             let ns0: [UInt8] = Core.strtCompactSlab(meta, slab, need) // !unique
             let m0: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             let u = Core.strtUsed(m0)
@@ -878,12 +878,12 @@ enum AcrEts {
     private static func strTtlWriteSideSlab(_ meta: [Int64], _ slab: [UInt8], _ bigs: [String], _ bfree: [Int32], _ tn: [Int32], _ w: [Int64], _ s: Int64, _ key: String, _ vid: Int64, _ h31: Int64, _ oldBytes: Int64, _ isNew: Bool, _ withTtl: Bool, _ expMs: Int64) -> String {
         let kl = Int64(key.count)
         let need = Core.strtEntryNeed(kl, Core.strtSideThresh())
-        if Core.strtSlabFitsP(meta, slab, need) != nil {
+        if (Core.strtSlabFitsP(meta, slab, need)) != nil {
             let u = Core.strtUsed(meta)
             let s1: [UInt8] = Core.strtWriteSlabSideEntry(slab, u, key, vid) // !unique
             let m1: [Int64] = Core.strtMetaWriteSideSlot(meta, s, h31, kl, u, need, oldBytes, isNew) // !unique
             return strTtlFinishLink(m1, s1, bigs, bfree, tn, w, s, withTtl, expMs)
-        } else if Core.strtSlabShouldCompactP(meta, slab, need) != nil {
+        } else if (Core.strtSlabShouldCompactP(meta, slab, need)) != nil {
             let ns0: [UInt8] = Core.strtCompactSlab(meta, slab, need) // !unique
             let m0: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             let u = Core.strtUsed(m0)
@@ -968,7 +968,7 @@ enum AcrEts {
         let isBig = vl >= Core.strtSideThresh()
         let oldVid = (r >= 0 ? Core.strtSlotSideVid(meta, slab, r) : -1)
         let needsWn = (withTtl && (r < 0 || tn[r] < 0))
-        let inpl = (r >= 0 && Core.strtSlotInplaceOkP(meta, r, vl) != nil)
+        let inpl = (r >= 0 && (Core.strtSlotInplaceOkP(meta, r, vl)) != nil)
         if (needsWn != nil && !(Wh.wheelCanAllocP(w) != nil)) {
             send(from, EtsShardReply.etsreplyerr(ref, "capacity"))
             return etsShardLoopTtl(meta, slab, bigs, bfree, tn, w)
@@ -982,7 +982,7 @@ enum AcrEts {
             return strTtlFinishLink(m1, s1, bigs, bfree, tn, w, r, withTtl, expMs)
         } else if ((r < 0 && Core.strtNeedsGrowP(meta) != nil && !(Core.strtCanGrowMetaP(meta) != nil)) ||
             (isBig != nil && !(Core.strtCanAllocBigP(meta) != nil)) ||
-            !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != nil)) {
+            !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != nil)) {
             send(from, EtsShardReply.etsreplyerr(ref, "capacity"))
             return etsShardLoopTtl(meta, slab, bigs, bfree, tn, w)
         } else if oldVid >= 0 {
@@ -1118,13 +1118,13 @@ enum AcrEts {
             let kl = Int64(key.count)
             let vl = Int64(ns.count)
             let oldVid = (r >= 0 ? Core.strtSlotSideVid(meta, slab, r) : -1)
-            if (r >= 0 && Core.strtSlotInplaceOkP(meta, r, vl) != nil) {
+            if (r >= 0 && (Core.strtSlotInplaceOkP(meta, r, vl)) != nil) {
                 send(from, EtsShardReply.etsreplyint(ref, nv))
                 let s1: [UInt8] = Core.strtWriteSlabValInplace(meta, slab, r, ns) // !unique
                 let m1: [Int64] = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
                 return etsShardLoopTtl(m1, s1, bigs, bfree, tn, w)
             } else if ((r < 0 && Core.strtNeedsGrowP(meta) != nil && !(Core.strtCanGrowMetaP(meta) != nil)) ||
-                !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != nil)) {
+                !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != nil)) {
                 send(from, EtsShardReply.etsreplyerr(ref, "capacity"))
                 return etsShardLoopTtl(meta, slab, bigs, bfree, tn, w)
             } else if oldVid >= 0 {
@@ -1161,12 +1161,12 @@ enum AcrEts {
     private static func strTtlPmSideSlab(_ meta: [Int64], _ slab: [UInt8], _ bigs: [String], _ bfree: [Int32], _ tn: [Int32], _ w: [Int64], _ slot: Int64, _ key: String, _ vid: Int64, _ h31: Int64, _ ob: Int64, _ isNew: Bool, _ rest: [(String, String)], _ from: Any /* pid<EtsShardReply> */, _ ref: Int64) -> String {
         let kl = Int64(key.count)
         let need = Core.strtEntryNeed(kl, Core.strtSideThresh())
-        if Core.strtSlabFitsP(meta, slab, need) != nil {
+        if (Core.strtSlabFitsP(meta, slab, need)) != nil {
             let u = Core.strtUsed(meta)
             let s1: [UInt8] = Core.strtWriteSlabSideEntry(slab, u, key, vid) // !unique
             let m1: [Int64] = Core.strtMetaWriteSideSlot(meta, slot, h31, kl, u, need, ob, isNew) // !unique
             return strTtlPutMany(m1, s1, bigs, bfree, tn, w, rest, from, ref)
-        } else if Core.strtSlabShouldCompactP(meta, slab, need) != nil {
+        } else if (Core.strtSlabShouldCompactP(meta, slab, need)) != nil {
             let ns0: [UInt8] = Core.strtCompactSlab(meta, slab, need) // !unique
             let m0: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             let u = Core.strtUsed(m0)
@@ -1189,12 +1189,12 @@ enum AcrEts {
         let kl = Int64(key.count)
         let vl = Int64(val.count)
         let need = Core.strtEntryNeed(kl, vl)
-        if Core.strtSlabFitsP(meta, slab, need) != nil {
+        if (Core.strtSlabFitsP(meta, slab, need)) != nil {
             let u = Core.strtUsed(meta)
             let s1: [UInt8] = Core.strtWriteSlabEntry(slab, u, key, val) // !unique
             let m1: [Int64] = Core.strtMetaWriteSlot(meta, slot, h31, kl, vl, u, need, ob, isNew) // !unique
             return strTtlPutMany(m1, s1, bigs, bfree, tn, w, rest, from, ref)
-        } else if Core.strtSlabShouldCompactP(meta, slab, need) != nil {
+        } else if (Core.strtSlabShouldCompactP(meta, slab, need)) != nil {
             let ns0: [UInt8] = Core.strtCompactSlab(meta, slab, need) // !unique
             let m0: [Int64] = Core.strtCompactMeta(meta, slab) // !unique
             let u = Core.strtUsed(m0)
@@ -1258,7 +1258,7 @@ enum AcrEts {
                 } else {
                     return strTtlPutMany(meta, slab, b1, bfree, tn, w, rest, from, ref)
                 }
-            } else if (r >= 0 && Core.strtSlotInplaceOkP(meta, r, vl) != nil) {
+            } else if (r >= 0 && (Core.strtSlotInplaceOkP(meta, r, vl)) != nil) {
                 let s1: [UInt8] = Core.strtWriteSlabValInplace(meta, slab, r, val) // !unique
                 let m1: [Int64] = Core.strtMetaUpdateInplace(meta, r, h31, vl) // !unique
                 let oldNid = tn[r]
@@ -1278,7 +1278,7 @@ enum AcrEts {
                     return strTtlPutMany(m1, s1, bigs, bfree, tn, w, rest, from, ref)
                 }
             } else if ((isBig != nil && !(Core.strtCanAllocBigP(meta) != nil)) ||
-                !(Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl)) != nil)) {
+                !((Core.strtCanFitSlabP(meta, slab, Core.strtEntryNeed(kl, vl))) != nil)) {
                 send(from, EtsShardReply.etsreplyerr(ref, "capacity"))
                 return etsShardLoopTtl(meta, slab, bigs, bfree, tn, w)
             } else {

@@ -516,7 +516,7 @@ fun xaAirRtW1dLut256Rev(i: Any?, vals: Any?, acc: Any?): Any? {
     if (i < 0L) {
         return acc
     } else {
-        val v = if (xaAirRtW1dInListP(i, vals) != null) 1L else 0L
+        val v = if ((xaAirRtW1dInListP(i, vals)) != null) 1L else 0L
         return xaAirRtW1dLut256Rev(i - 1L, vals, Pair(v, acc))
     }
 }
@@ -2869,7 +2869,7 @@ fun xaAirRtW1dA64Shared(): Any? {
 // unless every name matched exactly one routine, so a rename cannot leave a kernel on its portable stub.
 fun xaAirRtW1dShareX64Arms(names: Any?, forms: Any?, acc: Any?): Any? {
     if (forms == null) {
-        if (xaAirRtW1dAllOnceP(names, acc) != null) {
+        if ((xaAirRtW1dAllOnceP(names, acc)) != null) {
             return reverse(acc)
         } else {
             error("xa-air-rt-w1d: a shared x86-64 kernel name matches no routine or several")
@@ -2879,7 +2879,7 @@ fun xaAirRtW1dShareX64Arms(names: Any?, forms: Any?, acc: Any?): Any? {
         return xaAirRtW1dShareX64Arms(
             names,
             forms.second,
-            Pair(if (xaAirRtW1dInListP(nth(1L, f), names) != null) xaAirRtW1dAddA64Arm(f) else f, acc)
+            Pair(if ((xaAirRtW1dInListP(nth(1L, f), names)) != null) xaAirRtW1dAddA64Arm(f) else f, acc)
         )
     }
 }
@@ -2931,7 +2931,7 @@ fun xaAirRtW1dAddA64Arm(f: Any?): Any? {
     if (!(pairp(x86) &&
         x86.first == "x86-64" &&
         xaListLen(f) == 7L &&
-        !(xaAirRtW1dHasArmP(impl.second, "aarch64") != null))) {
+        !((xaAirRtW1dHasArmP(impl.second, "aarch64")) != null))) {
         error("xa-air-rt-w1d: cannot share the x86-64 arm of " + (nth(1L, f)).toString())
     } else {
         return listOf(

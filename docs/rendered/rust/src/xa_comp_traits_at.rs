@@ -121,7 +121,7 @@ pub fn xa_trat_parse_decls(es: Val, disp: Val, tlow: Val, tps: Val, ctx: Val, se
         let _sh = if (al_truthy(&(xa_proper_list_p(e))) &&
                 pairp(tail(e)) &&
                 symbolp(nth(1, e)) &&
-                (!(nth(1, e)).is_none()) &&
+                (!((nth(1, e)).is_none())) &&
                 (xa_trmp_kw_p(nth(1, e))).is_none() &&
                 (xa_decl_name_bad_p(nth(1, e))).is_none()) {
             true
@@ -299,7 +299,7 @@ pub fn xa_trat_parse_bindings(es: Val, trec: Val, tdisp: Val, tydisp: Val, ivs: 
         let _sh = if (al_truthy(&(xa_proper_list_p(e))) &&
                 (xa_list_len(e) == 3) &&
                 symbolp(nth(1, e)) &&
-                (!(nth(1, e)).is_none())) {
+                (!((nth(1, e)).is_none()))) {
             true
         } else {
             panic!("{}", concat("Impl error: malformed associated type binding ", concat(format_sexp(e), concat(" in impl of trait ", concat(tdisp, concat(" for ", tydisp))))))
@@ -914,7 +914,7 @@ pub fn xa_trat_ref_collect(forms: Val, acc: Val, ctx: Val) -> Val {
             stringp(nth(1, f))) {
             let low = string_downcase(nth(1, f));
             let tps = xa_str_list_to_avl(xa_tr_meta_tps(nth(3, f), None), None);
-            let ctx1 = if ((xa_list_len(f) == 6) && (!(nth(5, f)).is_none())) {
+            let ctx1 = if ((xa_list_len(f) == 6) && (!((nth(5, f)).is_none()))) {
                 xa_avl_put(concat("tyar:", low), true, ctx)
             } else {
                 ctx
@@ -1028,7 +1028,7 @@ pub fn xa_trat_mod_assoc_loop(es: Val, n: Val, typmap: Val) -> Val {
     } else if (al_truthy(&(xa_trmp_assoc_entry_p(head(es)))) &&
         pairp(tail(head(es))) &&
         symbolp(nth(1, head(es))) &&
-        (!(nth(1, head(es))).is_none())) {
+        (!((nth(1, head(es))).is_none()))) {
         xa_trat_mod_assoc_loop(tail(es), n, xa_avl_put(string_downcase((nth(1, head(es))).to_string()), n, typmap))
     } else {
         xa_trat_mod_assoc_loop(tail(es), n, typmap)
@@ -1197,7 +1197,7 @@ pub fn xa_trmp_valid_methods2_p(ms: Val) -> Val {
         (xa_list_len(head(ms)) == 5) &&
         al_truthy(&(xa_tr_meta_str_p(nth(0, head(ms))))) &&
         al_truthy(&(xa_tr_valid_params_p(nth(1, head(ms))))) &&
-        (!(nth(2, head(ms))).is_none()) &&
+        (!((nth(2, head(ms))).is_none())) &&
         al_truthy(&(xa_tr_valid_effs_p(nth(3, head(ms))))) &&
         al_truthy(&(xa_tr_valid_ctrs_p(nth(4, head(ms)))))) {
         xa_trmp_valid_methods2_p(tail(ms))
@@ -1530,7 +1530,7 @@ pub fn xa_trmp_valid_binds_p(bs: Val) -> Val {
         al_truthy(&(xa_proper_list_p(head(bs)))) &&
         (xa_list_len(head(bs)) == 2) &&
         al_truthy(&(xa_tr_meta_str_p(head(head(bs))))) &&
-        (!(nth(1, head(bs))).is_none())) {
+        (!((nth(1, head(bs))).is_none()))) {
         xa_trmp_valid_binds_p(tail(bs))
     } else {
         None

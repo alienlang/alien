@@ -1,5 +1,5 @@
 // [Alien pure view (rust) | 57 fns, 0 structs | 53 effectful]
-// effects: sys-exec=16, spawn=2
+// effects: sys-exec=17, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1176,7 +1176,7 @@ pub fn xao_st_t9a_ret_union(laws: Val, tmp_dir: Val) -> Val {
                                             (
                                                 (xao_user_struct_ret_p(vec![vec![sym("or"), sym("i64"), sym("str")], vec![sym("not"), vec![sym("null"), sym("result")]]])).is_none() &&
                                                 (
-                                                    (!(head(xao_parse_program("(def f ((x i64)) -> (or i64 str) (->> x (+ 1)))"))).is_none()) &&
+                                                    (!((head(xao_parse_program("(def f ((x i64)) -> (or i64 str) (->> x (+ 1)))"))).is_none())) &&
                                                     (head(xao_parse_program("(def f ((x i64)) -> ((or i64 str) (->>)) x)"))).is_none()
                                                 )
                                             )
@@ -3036,9 +3036,9 @@ pub fn xao_st_t9b_ret_split(laws: Val, tmp_dir: Val, certs: Val, ep_e: Val) -> V
                                                                                                         ep_e
                                                                                                     ))) {
                                                                                                     (
-                                                                                                        (!(head(xao_parse_program("(def f ((v (i64-vec 4))) -> (i64-vec 4) (->> v))"))).is_none()) &&
+                                                                                                        (!((head(xao_parse_program("(def f ((v (i64-vec 4))) -> (i64-vec 4) (->> v))"))).is_none())) &&
                                                                                                         (
-                                                                                                            (!(head(xao_parse_program("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (> (i64-vec-len result) 0)) (->> v))"))).is_none()) &&
+                                                                                                            (!((head(xao_parse_program("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (> (i64-vec-len result) 0)) (->> v))"))).is_none())) &&
                                                                                                             (
                                                                                                                 (head(xao_parse_program("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (->>)) v)"))).is_none() &&
                                                                                                                 (head(xao_parse_program("(def (f !e) ((r (Router !e))) -> ((Router !e) (->>)) !e r)"))).is_none()
@@ -6350,6 +6350,21 @@ pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
         xao_st_test_t18b(laws),
         xao_st_test_t21(laws),
         xao_st_test_t21a(laws),
+        {
+            let sym_tgt = concat(tmp_dir, "/opt_sym_tgt.txt");
+            let sym_out = concat(tmp_dir, "/opt_sym.out");
+            let _w = write_file(sym_tgt, "KEEP");
+            let _l = sys_exec(vec!["/bin/ln", "-s", sym_tgt, sym_out], "");
+            let e_sym = xao_validate_out_path("--out", sym_out);
+            let e_dir = xao_validate_out_path("--out", tmp_dir);
+            let e_ok = xao_validate_out_path("--out", concat(tmp_dir, "/opt_ok.aln"));
+            let out_ok = (
+                (!e_sym.is_none()) &&
+                ((!e_dir.is_none()) && (e_ok.is_none() && (read_file(sym_tgt) == "KEEP")))
+            );
+            print(concat("  [", (if al_truthy(&(out_ok)) { "PASS" } else { "FAIL" }), "] cli-out-symlink-and-dir-guard"));
+            out_ok
+        },
         xao_st_finish_lean_chain(chain, certs)
     );
     let ms = xao_format_ms((sys_time_ns() - t0));

@@ -2940,7 +2940,7 @@ fn xa_air_ra_rngl_insts(minsts: Vec<Val>, i: i64, defs: Val, uses: Val, ipos: i6
         }
     } else if pairp(uses) {
         let vid = head(uses)[1];
-        if ((nlm > 0) && (!(xa_air_ra_lm_get(lm, vid)).is_none())) {
+        if ((nlm > 0) && (!((xa_air_ra_lm_get(lm, vid)).is_none()))) {
             xa_air_ra_rngl_insts(minsts, i, None, tail(uses), ipos, rng, lm, nlm, lout)
         } else {
             let ent = rng.get(vid);

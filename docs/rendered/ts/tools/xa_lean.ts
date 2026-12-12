@@ -1,11 +1,12 @@
-// [Alien pure view (ts) | 27 fns, 0 structs | 13 effectful]
-// effects: sys-exec=5
+// [Alien pure view (ts) | 36 fns, 0 structs | 19 effectful]
+// effects: sys-exec=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -293,7 +294,11 @@ export function xalParseArgsLoop(args: XalStrlist, opts: ReadonlyMap<string, unk
     } else if (al_equal(a, "--self-test")) {
       return xalParseArgsLoop(rest, mapPut(opts, "self-test", true));
     } else if (al_equal(a, "--")) {
-      return cons(true, opts);
+      if ((rest === null)) {
+        return cons(true, opts);
+      } else {
+        return cons(null, ("unexpected argument after --: " + head(rest)));
+      }
     } else {
       return cons(null, ("unknown argument: " + a));
     }
@@ -529,10 +534,15 @@ function xalAsFinishOutput(opts: ReadonlyMap<string, unknown>, modName: string, 
       return xalErr("--check requires --out <existing.lean>");
     } else if ((!al_truthy(xalRegularFileP(outPath)))) {
       return xalErr(("--check target not found: " + outPath));
-    } else if ((!(al_equal(readFile(outPath), res)))) {
-      return xalErr(("--check drift detected: " + outPath + " differs from freshly extracted Lean 4"));
     } else {
-      return 0n;
+      const rd = xalSafeReadFile(outPath);
+      if ((head(rd) === null)) {
+        return xalErr(tail(rd));
+      } else if ((!(al_equal(tail(rd), res)))) {
+        return xalErr(("--check drift detected: " + outPath + " differs from freshly extracted Lean 4"));
+      } else {
+        return 0n;
+      }
     }
   } else {
     const stLine = (
@@ -540,12 +550,25 @@ function xalAsFinishOutput(opts: ReadonlyMap<string, unknown>, modName: string, 
         ? ("ALIEN-S prelude=1 lines=" + al_str(xalCountLines(res)) + " ms=" + al_str(xalMsSince(t0)))
         : ("ALIEN-S structs=" + al_str(al_at(stats, 0n)) + " leaves=" + al_str(al_at(stats, 1n)) + " isr_leaves=" + al_str(al_at(stats, 2n)) + " priv_leaves=" + al_str(al_at(stats, 3n)) + " lines=" + al_str(al_at(stats, 4n)) + " ms=" + al_str(xalMsSince(t0)))
     );
-    if ((!(outPath === null))) {
-      writeFile(outPath, res);
-      if (al_truthy(wantStats)) {
-        print(stLine);
+    const inputs = (() => {
+      const f = al_map_get_or(opts, "file", null);
+      const srcs = xalSourcePaths(al_map_get_or(opts, "sources", null), null);
+      if ((f === null)) {
+        return srcs;
+      } else {
+        return cons(f, srcs);
       }
-      return 0n;
+    })();
+    if ((!(outPath === null))) {
+      const werr = xalSafeWriteOut(outPath, res, inputs);
+      if ((!(werr === null))) {
+        return xalErr(werr);
+      } else {
+        if (al_truthy(wantStats)) {
+          print(stLine);
+        }
+        return 0n;
+      }
     } else {
       xalWriteStdout(res);
       if (al_truthy(wantStats)) {
@@ -670,49 +693,241 @@ function xalCheckNoAlienSFlags(opts: ReadonlyMap<string, unknown>): string | nul
   }
 }
 
+/** Return true when `p` contains ASCII control bytes unsafe in file paths. */
+// local
+function xalPathBadCtrlP(p: string, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const c = al_at(p, i);
+    return (al_bool((c < 32n)) || al_bool((c === 127n)));
+  })())) {
+    return true;
+  } else {
+    return xalPathBadCtrlP(p, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Strip trailing slashes from a path while preserving `"/"`. */
+// local
+function xalStripSlashes(p: string, n: bigint): string {
+  if (((n > 1n) && (al_at(p, al_wrap((n - 1n))) === 47n))) {
+    return xalStripSlashes(p, al_wrap((n - 1n)));
+  } else {
+    return al_sub(p, 0n, n);
+  }
+}
+
+/** Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil. */
+// local
+/** @caps (!fs-ro !try) */
+function xalOutSymlinkHitLoop(p: string, i: bigint, n: bigint): unknown {
+  if ((i > n)) {
+    return null;
+  } else if (((i < n) && (!(al_at(p, i) === 47n)))) {
+    return xalOutSymlinkHitLoop(p, al_wrap((i + 1n)), n);
+  } else {
+    const pfx = al_sub(p, 0n, i);
+    if (((al_len(pfx) === 0n) || al_equal(pfx, ".") || al_equal(pfx, ".."))) {
+      return xalOutSymlinkHitLoop(p, al_wrap((i + 1n)), n);
+    } else {
+      const lr = xaTry(
+        (() => {
+          return sysLstat(pfx);
+        })
+      );
+      const st = ((vecp(lr) && al_eq(al_at(lr, 0n), sym("ok"))) ? al_at(lr, 1n) : null);
+      if (((!(st === null)) && ((nth(2n, st) & 61440n) === 40960n))) {
+        return pfx;
+      } else {
+        return xalOutSymlinkHitLoop(p, al_wrap((i + 1n)), n);
+      }
+    }
+  }
+}
+
+/** Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`). */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xalSameFileP(a: string, b: string): boolean {
+  const ra = xaTry(
+    (() => {
+      return sysStat(a);
+    })
+  );
+  const rb = xaTry(
+    (() => {
+      return sysStat(b);
+    })
+  );
+  const sa = ((vecp(ra) && al_eq(al_at(ra, 0n), sym("ok"))) ? al_at(ra, 1n) : null);
+  const sb = ((vecp(rb) && al_eq(al_at(rb, 0n), sym("ok"))) ? al_at(rb, 1n) : null);
+  if (((sa === null) || (sb === null))) {
+    return null;
+  } else if (((!(al_equal(nth(0n, sa), nth(0n, sb)))) ||
+    (!(al_equal(nth(1n, sa), nth(1n, sb)))) ||
+    (!(nth(2n, sa) === nth(2n, sb))))) {
+    return null;
+  } else if (al_equal(a, b)) {
+    return true;
+  } else {
+    return al_bool((head(sysExec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b], "")) === 0n));
+  }
+}
+
+/** Check whether `out-path` aliases any input path in `inputs`. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xalAliasesAnyP(outPath: string, inputs: unknown): boolean {
+  if ((inputs === null)) {
+    return null;
+  } else if ((stringp(head(inputs)) && al_truthy(xalSameFileP(outPath, head(inputs))))) {
+    return true;
+  } else {
+    return xalAliasesAnyP(outPath, tail(inputs));
+  }
+}
+
+/** Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xalValidateOutPath(outPath: unknown, inputs: unknown): unknown {
+  if ((outPath === null)) {
+    return null;
+  } else if (((al_len(outPath) === 0n) || al_truthy(xalPathBadCtrlP(outPath, 0n, al_len(outPath))))) {
+    return ("invalid --out path: " + outPath);
+  } else {
+    const p = xalStripSlashes(outPath, al_len(outPath));
+    const shit = xalOutSymlinkHitLoop(p, (((al_len(p) > 0n) && (al_at(p, 0n) === 47n)) ? 1n : 0n), al_len(p));
+    if ((!(shit === null))) {
+      return ("Security error: refusing symlinked --out path: " + shit);
+    } else if (al_truthy(xalAliasesAnyP(outPath, inputs))) {
+      return ("refusing to overwrite input file: " + outPath);
+    } else if (al_truthy((() => {
+      const sr = xaTry(
+        (() => {
+          return sysStat(outPath);
+        })
+      );
+      const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
+      return ((!(st === null)) ? nth(3n, st) : null);
+    })())) {
+      return ("--out path is a directory: " + outPath);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Extract path portion from `--source <path[:defs]>` entries for output alias checking. */
+// local
+function xalSourcePaths(srcs: unknown, acc: unknown): unknown {
+  if ((srcs === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(srcs);
+    const c = bytesFindByte(s, 0n, 58n);
+    const p = ((c > 0n) ? al_sub(s, 0n, c) : s);
+    return xalSourcePaths(tail(srcs), cons(p, cons(s, acc)));
+  }
+}
+
+/** Write `text` to `out-path` after validating safety, returning nil on success or an error message string. */
+// local
+/** @caps (!fs !fs-ro !exec !try) */
+function xalSafeWriteOut(outPath: string, text: string, inputs: unknown): unknown {
+  const oerr = xalValidateOutPath(outPath, inputs);
+  if ((!(oerr === null))) {
+    return oerr;
+  } else {
+    const wr = xaTry(
+      (() => {
+        return writeFile(outPath, text);
+      })
+    );
+    if ((vecp(wr) && al_eq(al_at(wr, 0n), sym("ok")))) {
+      return null;
+    } else {
+      return ("cannot write output file: " + outPath);
+    }
+  }
+}
+
+/** Read `path` under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`. */
+// local
+/** @caps (!fs-ro !try) */
+function xalSafeReadFile(path: string): unknown {
+  const rd = xaTry(
+    (() => {
+      return readFile(path);
+    })
+  );
+  if ((vecp(rd) && al_eq(al_at(rd, 0n), sym("ok")))) {
+    return cons(true, al_at(rd, 1n));
+  } else {
+    return cons(null, ("cannot read file: " + path));
+  }
+}
+
 /** Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats. */
-/** @caps (!io !fs) */
+/** @caps (!io !fs !exec !try) */
 export function xalRunExtractFile(opts: ReadonlyMap<string, unknown>): bigint {
   const inPath = al_map_get_or(opts, "file", null);
+  const outPath = al_map_get_or(opts, "out", null);
   if ((inPath === null)) {
     return xalErr("missing --file <in.aln> (or pass --self-test / --help)");
   } else if ((!al_truthy(xalRegularFileP(inPath)))) {
     return xalErr(("input file not found: " + inPath));
+  } else if ((!(xalValidateOutPath(outPath, [inPath]) === null))) {
+    return xalErr(xalValidateOutPath(outPath, [inPath]));
   } else {
     const t0 = sysTimeNs();
     const rootsS = al_map_get_or(opts, "roots", null);
     const roots = ((rootsS === null) ? null : xalSplitCommas(rootsS, 0n, 0n, null));
-    const src = readFile(inPath);
-    const pres = (((!(rootsS === null)) && (roots === null)) ? cons(null, "--roots needs at least one name") : ((roots === null) ? xalParseLispGuarded(src) : xalParseLispForRoots(src)));
-    if ((head(pres) === null)) {
-      return xalErr(("parse error in " + inPath + ": " + tail(pres)));
+    const rd = xalSafeReadFile(inPath);
+    if ((head(rd) === null)) {
+      return xalErr(tail(rd));
     } else {
-      const modName = al_map_get_or(opts, "module", "AlienExtracted");
-      const outPath = al_map_get_or(opts, "out", null);
-      const wantStats = al_map_get_or(opts, "stats", null);
-      const [ok, res, dcnt, lcnt] = xalTranslateProgramRoots(
+      const src = tail(rd);
+      const pres = (((!(rootsS === null)) && (roots === null)) ? cons(null, "--roots needs at least one name") : ((roots === null) ? xalParseLispGuarded(src) : xalParseLispForRoots(src)));
+      if ((head(pres) === null)) {
+        return xalErr(("parse error in " + inPath + ": " + tail(pres)));
+      } else {
+        const modName = al_map_get_or(opts, "module", "AlienExtracted");
+        const wantStats = al_map_get_or(opts, "stats", null);
+        if ((!al_truthy(xalAsValidLeanModP(modName)))) {
+          return xalErr(("invalid Lean --module name: " + modName));
+        } else {
+          const [ok, res, dcnt, lcnt] = xalTranslateProgramRoots(
   xalT18cLeanEraseForms(tail(pres), null),
   modName,
   (al_truthy((opts.get("import-prelude") ?? null)) ? sym("open") : null),
   roots
 );
-      if ((ok === null)) {
-        return xalErr(res);
-      } else {
-        const ms = xalMsSince(t0);
-        const stLine = xalFormatStats(dcnt, true, lcnt, ms);
-        if ((!(outPath === null))) {
-          writeFile(outPath, res);
-          if (al_truthy(wantStats)) {
-            print(stLine);
-          }
-        } else {
-          xalWriteStdout(res);
-          if (al_truthy(wantStats)) {
-            xalWriteStderr((stLine + "\n"));
+          if ((ok === null)) {
+            return xalErr(res);
+          } else {
+            const ms = xalMsSince(t0);
+            const stLine = xalFormatStats(dcnt, true, lcnt, ms);
+            if ((!(outPath === null))) {
+              const werr = xalSafeWriteOut(outPath, res, [inPath]);
+              if ((!(werr === null))) {
+                return xalErr(werr);
+              } else {
+                if (al_truthy(wantStats)) {
+                  print(stLine);
+                }
+                return 0n;
+              }
+            } else {
+              xalWriteStdout(res);
+              if (al_truthy(wantStats)) {
+                xalWriteStderr((stLine + "\n"));
+              }
+              return 0n;
+            }
           }
         }
-        return 0n;
       }
     }
   }
@@ -720,16 +935,21 @@ export function xalRunExtractFile(opts: ReadonlyMap<string, unknown>): bigint {
 
 /** Emits the standalone shared AlienPrelude.lean module to `--out` or stdout. */
 // local
-/** @caps (!io !fs) */
+/** @caps (!io !fs !exec !try) */
 function xalRunEmitPrelude(opts: ReadonlyMap<string, unknown>): bigint {
   const outPath = al_map_get_or(opts, "out", null);
   const res = xalEmitPreludeStandalone();
   if ((!(outPath === null))) {
-    writeFile(outPath, res);
+    const werr = xalSafeWriteOut(outPath, res, null);
+    if ((!(werr === null))) {
+      return xalErr(werr);
+    } else {
+      return 0n;
+    }
   } else {
     xalWriteStdout(res);
+    return 0n;
   }
-  return 0n;
 }
 
 /** Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction. */

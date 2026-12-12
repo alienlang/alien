@@ -223,13 +223,16 @@ func xaeT18TyPatP(pat any) bool {
 		alEqual(stringDowncase(alStr(alHead(pat))), ":"))
 }
 
-// True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+// True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms.
 func xaeT18ValidVarSymP(x any) bool {
 	if ((x == nil) || alEq(x, true) || (!symbolp(x))) {
 		return nil
 	} else {
 		s := stringDowncase(alStr(x))
-		return ((!(alEqual(s, "nil"))) && (!(alEqual(s, "t"))) && (!alTruthy(xaeT15KwSymP(s))))
+		return ((!(alEqual(s, "nil"))) &&
+			(!(alEqual(s, "t"))) &&
+			(!(alEqual(s, "_"))) &&
+			(!alTruthy(xaeT15KwSymP(s))))
 	}
 }
 
@@ -1608,6 +1611,7 @@ func xaeT18EvalSomeLoop(bnds any, curLenv any, baseLenv any, genv any, isIf bool
 	} else {
 		b := alHead(bnds)
 		var_ := alAt(b, 0)
+		rawt := alAt(b, 1)
 		init := alAt(b, 2)
 		v, ng := xaeEvalNtD(init, curLenv, genv, d)
 		if (v == nil) {
@@ -1619,7 +1623,17 @@ func xaeT18EvalSomeLoop(bnds any, curLenv any, baseLenv any, genv any, isIf bool
 		} else {
 			nl := alCons(alCons(var_, v), curLenv)
 			ng2 := func() any { if ((xaeGenvHotRedef(ng) == 0) && alTruthy(xaeHotBiP(var_))) { return alPut(ng, 16, 1) }; return ng }()
-			return xaeT18EvalSomeLoop(alTail(bnds), nl, baseLenv, ng2, isIf, body, hasElse, elseE, d)
+			if (rawt == nil) {
+				return xaeT18EvalSomeLoop(alTail(bnds), nl, baseLenv, ng2, isIf, body, hasElse, elseE, d)
+			} else {
+				_, ng3 := xaeT12CheckTypedBinder(
+	[]any{var_, rawt},
+	nl,
+	ng2,
+	func() any { if alTruthy(isIf) { return "if-some" }; return "when-some" }(),
+)
+				return xaeT18EvalSomeLoop(alTail(bnds), nl, baseLenv, ng3, isIf, body, hasElse, elseE, d)
+			}
 		}
 	}
 }

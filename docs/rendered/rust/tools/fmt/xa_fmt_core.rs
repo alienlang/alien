@@ -1040,7 +1040,7 @@ pub fn xaf_is_user_mac_p(hn: Val, bound: Val) -> Val {
         } else {
             al_or(
                 xaf_has_mac_p(hn, bound),
-                || if (!(al_map_get_or(bound, sym("__xaf_ext_imp__"), None)).is_none()) {
+                || if (!((al_map_get_or(bound, sym("__xaf_ext_imp__"), None)).is_none())) {
                     if al_truthy(&({
                             let ls = bound.get("__xaf_ldef_set__");
                             (ls.is_none() || (!ls.contains_key(hn)))
@@ -2614,7 +2614,7 @@ pub fn xaf_lhs_is_uniq_p(lhs_nd: Val, bmap: Val) -> Val {
                     let all_tmaps = (if bmap.is_none() { None } else { bmap.get("__xaf_mtypes__") });
                     let fn_tps = (if bmap.is_none() { None } else { bmap.get("__xaf_fn_tparams__") });
                     let evars = (if bmap.is_none() { None } else { bmap.get("__xaf_evars__") });
-                    let has_ext = ((!bmap.is_none()) && (!(al_map_get_or(bmap, sym("__xaf_ext_imp__"), None)).is_none()));
+                    let has_ext = ((!bmap.is_none()) && (!((al_map_get_or(bmap, sym("__xaf_ext_imp__"), None)).is_none())));
                     xaf_node_has_bang_type_loop(vec![vec![xaf_item_node(head(tail(al_at(lhs_nd, 1)))), tmap, fn_tps, true]], all_tmaps, has_ext, evars, HashMap::new())
                 }
             } else {
@@ -2742,7 +2742,7 @@ pub fn xaf_split_last_loop<A>(xs: Vec<A>, acc: Vec<A>) -> Val {
 
 /// Check whether a CST item carries any leading or end-of-line comments.
 pub fn xaf_item_has_cmts_p(it: Vec<Val>) -> bool {
-    ((!(xaf_strip_blank_triv(xaf_item_triv(it), None)).is_none()) || (xaf_item_eol(it).len() > 0))
+    ((!((xaf_strip_blank_triv(xaf_item_triv(it), None)).is_none())) || (xaf_item_eol(it).len() > 0))
 }
 
 /// Check whether any item in a list carries comments that would be lost or reordered by a rewrite.
@@ -2755,7 +2755,7 @@ pub fn xaf_items_have_cmts_p(items: Vec<Vec<Val>>) -> bool {
 /// Returns (values t step-pairs-list) in execution order, or (values nil nil).
 pub fn xaf_match_thread_step(nd: Val, target: Val, allow_unwrap: Val, bound: Val) -> Val {
     if ((!(al_eq(al_at(nd, 0), sym("list")))) ||
-        (!(xaf_strip_blank_triv(al_at(nd, 2), None)).is_none())) {
+        (!((xaf_strip_blank_triv(al_at(nd, 2), None)).is_none()))) {
         (None, None)
     } else {
         let items = al_at(nd, 1);
@@ -2921,7 +2921,7 @@ pub fn xaf_peel_leaf_safe_sym(nd: Val, bound: Val) -> Val {
 pub fn xaf_maybe_peel_init(init_it: Val, steps: Val, bound: Val, allow_nested: Val) -> Val {
     let nd = xaf_item_node(init_it);
     if ((!(al_eq(al_at(nd, 0), sym("list")))) ||
-        (!(xaf_strip_blank_triv(al_at(nd, 2), None)).is_none())) {
+        (!((xaf_strip_blank_triv(al_at(nd, 2), None)).is_none()))) {
         (init_it, steps)
     } else {
         let items = al_at(nd, 1);
@@ -3340,7 +3340,7 @@ pub fn xaf_try_then_guard(nd: Val, bound: Val) -> Val {
                     (xaf_item_eol(tst2_it).len() > 0) ||
                     (xaf_item_eol(thn1_it).len() > 0) ||
                     al_truthy(&(xaf_item_has_cmts_p(els2_it))) ||
-                    (!(xaf_strip_blank_triv(al_at(thn1_nd, 2), None)).is_none()) ||
+                    (!((xaf_strip_blank_triv(al_at(thn1_nd, 2), None)).is_none())) ||
                     (!al_truthy(&(xaf_and_splice_ok_p(xaf_item_node(tst1_it))))) ||
                     (!al_truthy(&(xaf_and_splice_ok_p(xaf_item_node(tst2_it)))))) {
                     (None, nd)

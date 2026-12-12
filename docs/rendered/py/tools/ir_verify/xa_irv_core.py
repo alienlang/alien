@@ -2402,7 +2402,7 @@ def xav_inst_needs_ubnd_p(ins: list[Any], op: int) -> bool:
 # local
 def xav_inst_needs_ptr60_p(ins: list[Any], op: int) -> bool:
     __xar_case_k = op
-    if al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
+    if al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171) or al_equal(__xar_case_k, 259):
         return True
     elif al_equal(__xar_case_k, 31):
         return (

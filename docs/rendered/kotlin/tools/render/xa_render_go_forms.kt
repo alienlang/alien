@@ -52,8 +52,8 @@ fun xarGoLetPrepLoop(bnds: Any?, outerEnv: Any?, env: Any?, stbl: Any?, acc: Any
         val tyS = if (hasTy != null) xarGoRenderType(ty, xarEnvKw(env), outerEnv, stbl) else null
         val ity = run {
             if (tyS == null) {
-                (xarT18GoLetType(sym, rhs, outerEnv, stbl) != null ||
-                    xarT15GoLetInferredTy(rhs, outerEnv, stbl) != null)
+                ((xarT18GoLetType(sym, rhs, outerEnv, stbl)) != null ||
+                    (xarT15GoLetInferredTy(rhs, outerEnv, stbl)) != null)
             } else {
                 tyS
             }
@@ -298,17 +298,17 @@ fun xarGoRenderMatchStmt(scrut: Any?, clauses: Any?, mode: Any?, lvl: Any?, env:
     val isAdt = xarMatchAdtInP(clauses, env, stbl)
     val isAdtLit = ((pairp(scrut) &&
             symbolp(scrut.first) &&
-            xarAdtCtorHeadP(scrut.first.toString(), env, stbl) != null) ||
+            (xarAdtCtorHeadP(scrut.first.toString(), env, stbl)) != null) ||
         (symbolp(scrut) &&
             xarEnvRmap(env)[scrut.toString()] == null &&
-            xarAdtZeroFieldInP(scrut, env, stbl) != null))
+            (xarAdtZeroFieldInP(scrut, env, stbl)) != null))
     val (mv, env2) = xarGoEnvAlloc("__xar_m", env)
     val slt = if (symbolp(scrut) && stbl != null) stbl["__go_ltype_" + sstr] else null
     val stbl2 = if (stringp(slt)) (stbl + ("__go_ltype_" + mv to slt)) else stbl
     val mstr = xarGoRenderMatchClauses(mv, clauses, mode, lvl, env2, stbl2, true, isAdt, multiRet, null)
     val bindS = run {
         when {
-            !(xarStrContainsP(mstr, mv) != null) -> {
+            !((xarStrContainsP(mstr, mv)) != null) -> {
                 pad + "_ = " + sstr + "\n"
             }
             isAdtLit != null -> {
@@ -352,7 +352,7 @@ fun xarGoRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, 
         when {
             pairp(rem) -> {
                 val s1 = run {
-                    if (xarStmtNeedsBlockP(cur, true) != null) {
+                    if ((xarStmtNeedsBlockP(cur, true)) != null) {
                         val pad = xarGoIndent(lvl)
                         pad + "{\n" + xarGoRenderStmts(listOf(cur), "void", lvl + 1L, env, stbl, null, null) + pad + "}\n"
                     } else {
@@ -377,7 +377,7 @@ fun xarGoRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, 
                         val cbody = if (args == null) listOf(null) else args
                         return bytesConcat(reverse(Pair(pad + "// with-arena\n" + xarGoRenderStmts(cbody, mode, lvl, env, stbl, multiRet, null), acc)))
                     }
-                    (xarStrEq2(hn, "let", "par-let") != null && pairp(args)) -> {
+                    ((xarStrEq2(hn, "let", "par-let")) != null && pairp(args)) -> {
                         val bnds = args.first
                         val body = if (args.second == null) listOf(null) else args.second
                         val isPar = hn == "par-let"
@@ -401,7 +401,7 @@ fun xarGoRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, 
                             return xarGoRenderStmts(body, mode, lvl, env2, stbl2, multiRet, Pair(bstr, acc))
                         }
                     }
-                    (xarStrEq2(hn, "mv-let", "bind") != null && pairp(args) && pairp(args.second)) -> {
+                    ((xarStrEq2(hn, "mv-let", "bind")) != null && pairp(args) && pairp(args.second)) -> {
                         val vars = args.first
                         val prod = cadr(args)
                         val body = if (cddr(args) == null) listOf(null) else cddr(args)
@@ -662,7 +662,7 @@ fun xarGoRenderDefunEnv(form: Any?, kindTag: Any?, env0: Any?, stbl: Any?): Any?
     val kw = xarEnvKw(env0)
     val cm = xarEnvCurmod(env0)
     val baseFn = xarGoSanitizeIdent(fnRaw, kw)
-    val fnName = if (cm != null && !(xarGoSoleModP(cm, stbl) != null)) xarGoFixHead(xarGoModFlatPfx(cm, kw) + "__" + baseFn, kw) else baseFn
+    val fnName = if (cm != null && !((xarGoSoleModP(cm, stbl)) != null)) xarGoFixHead(xarGoModFlatPfx(cm, kw) + "__" + baseFn, kw) else baseFn
     val modCtx = xarEnvToModCtx(env0)
     val (tvars0, tpset0) = xarDisambigTparams(tparams, kw, true)
     val tpset = xarT12TpsetWithLens(tpset0, lenvs)
@@ -784,7 +784,7 @@ fun xarGoTraitNameIn(traw: String, env: Any?, stbl: Any?, kw: Any?): String {
     val tmod = xarKeyMod(tkey)
     val tbase = xarKeyBase(tkey)
     val pbase = xarGoPascalIdent(stbl.getOrDefault("__trait_pascal_" + tkey, tbase), kw)
-    if (tmod != null && !(xarGoSoleModP(tmod, stbl) != null)) {
+    if (tmod != null && !((xarGoSoleModP(tmod, stbl)) != null)) {
         return xarGoFixHead(xarGoModPascalPfx(tmod, kw) + "__" + pbase, kw)
     } else {
         return pbase
@@ -883,7 +883,7 @@ fun xarGoDefaultsName(tname: String, stbl: Any?): String {
 // Emit a trait's Go default-method helper: an empty generic struct whose methods forward to the
 // shared default functions, which every impl struct embeds so an omitted method is promoted from it.
 fun xarGoTraitDefaults(f: Any?, tname: String, tv: String, env: Any?, stbl: Any?, kw: Any?, tpset: Any?): String {
-    val ds = xarFilter(xarTraitDefaults(f), { d -> !(xarDefaultMonoP(f, d) != null) })
+    val ds = xarFilter(xarTraitDefaults(f), { d -> !((xarDefaultMonoP(f, d)) != null) })
     if (ds == null) {
         return ""
     } else {
@@ -907,7 +907,7 @@ fun xarGoTraitDefaults(f: Any?, tname: String, tv: String, env: Any?, stbl: Any?
 // inline-module prefix when `mod` is non-nil and not the sole package module.
 fun xarGoModFnNameFor(raw: String, mod: Any?, stbl: Any?, kw: Any?): String {
     val base = xarGoSanitizeIdent(raw, kw)
-    if (mod != null && !(xarGoSoleModP(mod, stbl) != null)) {
+    if (mod != null && !((xarGoSoleModP(mod, stbl)) != null)) {
         return xarGoFixHead(xarGoModFlatPfx(mod, kw) + "__" + base, kw)
     } else {
         return base
@@ -1068,7 +1068,7 @@ fun xarGoTraitForwarders(mlows: Any?, tkey: String, tf: Any?, recs: Any?, env: A
         val mlow = mlows.first
         val tmod = xarKeyMod(tkey)
         val defs = xarFilter(recs, { r -> xarImplHasMemberP(xarImplRecForm(r), mlow) })
-        val skip = (defs == null || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != null))
+        val skip = (defs == null || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != null))
         return xarGoTraitForwarders(
             mlows.second,
             tkey,
@@ -1127,7 +1127,7 @@ fun xarGoImplTyLabel(ty: Any?, env: Any?, stbl: Any?): String {
                     tmod == null -> {
                         return stringDowncase(raw)
                     }
-                    xarGoSoleModP(tmod, stbl) != null -> {
+                    (xarGoSoleModP(tmod, stbl)) != null -> {
                         return stringDowncase(mem)
                     }
                     else -> {
@@ -1153,7 +1153,7 @@ fun xarGoImplTyLabel(ty: Any?, env: Any?, stbl: Any?): String {
 // the trait's and target type's modules when non-sole, a compile-time conformance check (concrete
 // impls of declared traits), and the monomorphic forwarders.
 fun xarGoRenderImplEnv(f: Any?, env: Any?, stbl: Any?): Any? {
-    if (xarT15ImplP(f, env, stbl) != null) {
+    if ((xarT15ImplP(f, env, stbl)) != null) {
         return xarT15GoRenderImpl(f, env, stbl) + xarT18bGoDynImplExtra(f, env, stbl)
     } else {
         val (traw, ty) = xarImplHdr(f)
@@ -1171,8 +1171,8 @@ fun xarGoRenderImplEnv(f: Any?, env: Any?, stbl: Any?): Any? {
         val ds = xarFilter(
             xarImplMembers(f),
             { d ->
-                (!(xarImplMemberStubP(f, d) != null) ||
-                    xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f)) != null)
+                (!((xarImplMemberStubP(f, d)) != null) ||
+                    (xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f))) != null)
             }
         )
         val bodies = xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, null)
@@ -1193,7 +1193,7 @@ fun xarGoRenderImplEnv(f: Any?, env: Any?, stbl: Any?): Any? {
         val dynExtra = if (isDyn != null) xarT18bGoDynImplExtra(f, env, stbl) else ""
         val pstructExtra = xarT18bGoPstructMethods(f, tkey, base, tvars, stblIp, env, stbl, kw)
         val fwd = run {
-            if (xarImplIsLastRecP(f, cm, recs) != null) {
+            if ((xarImplIsLastRecP(f, cm, recs)) != null) {
                 xarGoTraitForwarders(
                     xarTraitMethodLows(tf, xarTraitImpls(tkey, stbl)),
                     tkey,
@@ -1412,7 +1412,7 @@ fun xarGoRenderDefstructEnv(form: Any?, env: Any?, stbl: Any?): Any? {
     val makeRaw = "make-" + snameRaw
     val userHasMake = xarEnvRmap(env)[makeRaw] != null
     val makeBase = xarGoSanitizeIdent(makeRaw, kw)
-    val makeFn = if (cm != null && !(xarGoSoleModP(cm, stbl) != null)) xarGoFixHead(xarGoModFlatPfx(cm, kw) + "__" + makeBase, kw) else makeBase
+    val makeFn = if (cm != null && !((xarGoSoleModP(cm, stbl)) != null)) xarGoFixHead(xarGoModFlatPfx(cm, kw) + "__" + makeBase, kw) else makeBase
     val ctor = if (userHasMake != null) "" else "func " + makeFn + tdecl + "(" + xarGoCtorParams(pnames, ftypes, null) + ") " + cname + tuse + " {\n" + "\treturn " + cname + tuse + "{" + xarGoCtorInits(fnames, pnames, null) + "}\n" + "}\n\n"
     return tdef + ctor
 }
@@ -1489,7 +1489,7 @@ fun xarGoRenderImport(args: Any?, stbl: Any?): Any? {
     } else {
         val mraw = args.first.toString()
         val mlow = stringDowncase(mraw)
-        if (xarInlineModP(mlow, stbl) != null) {
+        if ((xarInlineModP(mlow, stbl)) != null) {
             return ""
         } else {
             val (hasAl, alias, hasOn, onlys) = xarParseImportOpts(args.second, null, null, null, null)
@@ -1528,7 +1528,7 @@ fun xarGoRenderTopForm(f: Any?, env: Any?, stbl: Any?, annotate: Any?, docmap: A
                     (hn == "defmacro" && symbolp(cadr(f))))) -> {
                 val ktag = run {
                     when {
-                        xarStrEq2(hn, "defun-local", "def-") != null -> {
+                        (xarStrEq2(hn, "defun-local", "def-")) != null -> {
                             "local"
                         }
                         hn == "defmacro" -> {
@@ -1541,7 +1541,7 @@ fun xarGoRenderTopForm(f: Any?, env: Any?, stbl: Any?, annotate: Any?, docmap: A
                 }
                 return xarGoRenderDefunEnv(f, ktag, env, stbl)
             }
-            (xarStrEq2(hn, "defstruct", "struct") != null &&
+            ((xarStrEq2(hn, "defstruct", "struct")) != null &&
                 flen >= 2L &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) -> {
                 return xarGoRenderDefstructEnv(f, env, stbl)
@@ -2088,14 +2088,14 @@ private fun xarGoFpxPrelude(used: Map<Any?, Any?>): String {
 fun xarGoRenderPrelude(body: Any?): Any? {
     val names = xarHelpersUsedLoop(xarGoHelperNames(), body, null)
     val u0 = xarListToSet(names)
-    val u0b = if (xarStrContainsP(body, "alNarrow[") != null) (u0 + ("alNarrow" to true)) else u0
+    val u0b = if ((xarStrContainsP(body, "alNarrow[")) != null) (u0 + ("alNarrow" to true)) else u0
     val u1 = if (u0b.containsKey("alAnd") || u0b.containsKey("alOr")) (u0b + ("alTruthy" to true)) else u0b
     val u2 = if (u1.containsKey("alVecRef")) (u1 + ("alAt" to true)) else u1
     val u2b = if (u2.containsKey("alEqual")) (u2 + ("alEq" to true)) else u2
-    val u3 = if (xarStrContainsP(body, "AlSym") != null) (u2b + ("AlSym" to true)) else u2b
-    val u4 = if (xarStrContainsP(body, "AlPid") != null) (u3 + ("AlPid" to true)) else u3
+    val u3 = if ((xarStrContainsP(body, "AlSym")) != null) (u2b + ("AlSym" to true)) else u2b
+    val u4 = if ((xarStrContainsP(body, "AlPid")) != null) (u3 + ("AlPid" to true)) else u3
     val u5 = run {
-        if (xarStrContainsP(body, "AlPair") != null ||
+        if ((xarStrContainsP(body, "AlPair")) != null ||
             u4.containsKey("alListHeadOr") ||
             u4.containsKey("alVecFromList") ||
             u4.containsKey("alLen") ||
@@ -2244,7 +2244,7 @@ fun xarRenderGoProgramFull(forms0: Any?, annotate: Any?, cases: Any?, docs: Any?
         val body = xarGoRenderTopLoop(forms, stbl, annotate, env0, docs, "t:", 0L, null)
         val prelude = xarGoRenderPrelude(body)
         val numpre = xarT11NumPrelude("go", stbl)
-        val out = xarGoFixUtf8(if (body.size == 0L) banner else banner + (if (xarStrContainsP(prelude, "alMath.") != null) "import alMath \"math\"\n\n" else "") + prelude + numpre + body)
+        val out = xarGoFixUtf8(if (body.size == 0L) banner else banner + (if ((xarStrContainsP(prelude, "alMath.")) != null) "import alMath \"math\"\n\n" else "") + prelude + numpre + body)
         listOf(out, stats[0], stats[1], stats[2], xarCountLines(out))
     }
     return listOf(r[0], r[1], r[2], r[3], r[4])

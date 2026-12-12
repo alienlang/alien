@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -3075,10 +3076,22 @@ export function xaBeWasmF64x2MatchDist(blks: unknown, bi: unknown, le: unknown, 
         const dirRet = (
           (!(al_truthy((fx_2.get("framed") ?? null))))
             ? (
-              al_equal((fx_2.get("res") ?? null), [126n])
+              (!(al_truthy((fx_2.get("cold-wrap") ?? null))))
                 ? (
-                  (xaAirVOpArg2(nth(1n, xaAirTermArgs(t1))) === null)
-                    ? xaBeWasmF64x2RetIvBlkP(blks, 0n, (fx_2.get("nb") ?? null), hitNm, ivNm)
+                  (!(al_truthy((fx_2.get("has-hnd") ?? null))))
+                    ? (
+                      (al_or((fx_2.get("nat") ?? null), () => 0n) === 0n)
+                        ? (
+                          al_equal((fx_2.get("res") ?? null), [126n])
+                            ? (
+                              (xaAirVOpArg2(nth(1n, xaAirTermArgs(t1))) === null)
+                                ? xaBeWasmF64x2RetIvBlkP(blks, 0n, (fx_2.get("nb") ?? null), hitNm, ivNm)
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
                     : null
                 )
                 : null

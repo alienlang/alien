@@ -237,13 +237,13 @@ object AcrObserverHttp {
         val n = host.length
         val c = run {
             when {
-                stringEqAt(host, 0L, "127.0.0.1") != null -> {
+                (stringEqAt(host, 0L, "127.0.0.1")) != null -> {
                     9L
                 }
-                stringEqAt(host, 0L, "localhost") != null -> {
+                (stringEqAt(host, 0L, "localhost")) != null -> {
                     9L
                 }
-                stringEqAt(host, 0L, "[::1]") != null -> {
+                (stringEqAt(host, 0L, "[::1]")) != null -> {
                     5L
                 }
                 else -> {

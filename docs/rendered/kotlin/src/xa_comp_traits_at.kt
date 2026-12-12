@@ -11,7 +11,7 @@ fun xaTratProjP(x: Any?, ctx: Any?): Any? {
     return (pairp(x) &&
         symbolp(x.first) &&
         x.first != null &&
-        xaSbHasP("at:" + stringDowncase(x.first.toString()), ctx) != null)
+        (xaSbHasP("at:" + stringDowncase(x.first.toString()), ctx)) != null)
 }
 
 // Owning trait of an associated type name, or nil.
@@ -50,7 +50,7 @@ fun xaTratBounds(xs: Any?, adisp: Any?, disp: Any?, ctx: Any?, acc: Any?): Any? 
             val blow = stringDowncase(xs.first.toString())
             val br = xaTrmpTrec(blow, ctx)
             when {
-                (br == null && xaSbHasP(" ?iface", ctx) != null) -> {
+                (br == null && (xaSbHasP(" ?iface", ctx)) != null) -> {
                     return xaTratBounds(xs.second, adisp, disp, ctx, Pair(blow, acc))
                 }
                 br == null -> {
@@ -82,10 +82,10 @@ fun xaTratChkName(nm: Any?, adisp: Any?, disp: Any?, tps: Any?, ctx: Any?, seen:
         (xaPrimTypeNameP(base) != null || base == "record") -> {
             return xaTratCollide(adisp, disp, "builtin type " + base)
         }
-        xaStrInListP(nm, tps) != null -> {
+        (xaStrInListP(nm, tps)) != null -> {
             return xaTratCollide(adisp, disp, "type parameter " + nm)
         }
-        (xaSbHasP("ty:" + nm, ctx) != null || xaSbHasP("tya:" + nm, ctx) != null) -> {
+        ((xaSbHasP("ty:" + nm, ctx)) != null || (xaSbHasP("tya:" + nm, ctx)) != null) -> {
             return xaTratCollide(adisp, disp, "type " + nm)
         }
         mh != null -> {
@@ -94,7 +94,7 @@ fun xaTratChkName(nm: Any?, adisp: Any?, disp: Any?, tps: Any?, ctx: Any?, seen:
         ah != null -> {
             return xaTratCollide(adisp, disp, "trait " + ah.second)
         }
-        xaSbHasP(nm, seen) != null -> {
+        (xaSbHasP(nm, seen)) != null -> {
             error("Trait error: duplicate associated type " + adisp + " in trait " + disp)
         }
         else -> {
@@ -182,7 +182,7 @@ fun xaTratBareTy(ty: Any?, env: Any?): Any? {
         (pairp(ty) &&
             symbolp(ty.first) &&
             ty.first != null &&
-            xaSbHasP(stringDowncase(ty.first.toString()), env) != null) -> {
+            (xaSbHasP(stringDowncase(ty.first.toString()), env)) != null) -> {
             return Pair(ty.first, xaTratBareList(ty.second, env, null))
         }
         pairp(ty) -> {
@@ -241,7 +241,7 @@ fun xaTratBareEntry(m: Any?, env: Any?): Any? {
         (pairp(m) && xaProperListP(m) != null && symbolp(m.first) && pairp(m.second)) == null -> {
             return m
         }
-        (xaStrIn(xaTrBaseName(stringDowncase(m.first.toString())), "def", "defun") != null &&
+        ((xaStrIn(xaTrBaseName(stringDowncase(m.first.toString())), "def", "defun")) != null &&
             pairp(m.second.second)) -> {
             return Pair(m.first, Pair(nth(1L, m), xaTratBareSig(m.second.second, env, true)))
         }
@@ -388,16 +388,16 @@ fun xaTratBindKids(x: Any?, whole: Any?, adisp: Any?, ivs: Any?, ctx: Any?): Any
                 }
             }
         }
-        (h == "fn" && pairp(x.second) && xaProperListP(nth(1L, x)) != null) -> {
+        (h == "fn" && pairp(x.second) && (xaProperListP(nth(1L, x))) != null) -> {
             return xaAppendFast(nth(1L, x), xaTratFnTail(x.second.second))
         }
-        xaTratRefinedAliasP(h, ctx) != null -> {
+        (xaTratRefinedAliasP(h, ctx)) != null -> {
             error("Type error: associated type " + adisp + " cannot be bound to the refined alias " + x.first.toString() + "; bind its base type")
         }
         (xaBuiltinTypeCtorP(h) != null ||
-            xaSbHasP("ty:" + h, ctx) != null ||
-            xaSbHasP("tya:" + h, ctx) != null ||
-            xaSbHasP("at:" + h, ctx) != null) -> {
+            (xaSbHasP("ty:" + h, ctx)) != null ||
+            (xaSbHasP("tya:" + h, ctx)) != null ||
+            (xaSbHasP("at:" + h, ctx)) != null) -> {
             return x.second
         }
         else -> {
@@ -426,9 +426,9 @@ fun xaTratFnTail(xs: Any?): Any? {
         }
         (pairp(xs.second) &&
             pairp(nth(1L, xs)) &&
-            xaProperListP(nth(1L, xs)) != null &&
+            (xaProperListP(nth(1L, xs))) != null &&
             symbolp((nth(1L, xs)).first) &&
-            xaSymBangP((nth(1L, xs)).first) != null) -> {
+            (xaSymBangP((nth(1L, xs)).first)) != null) -> {
             return Pair(xs.first, xaAppendFast(nth(1L, xs), xs.second.second))
         }
         else -> {
@@ -457,15 +457,15 @@ fun xaTratChkBindSym(x: Any?, whole: Any?, adisp: Any?, ivs: Any?, ctx: Any?): A
                 }
             }
         }
-        xaTratRefinedAliasP(low, ctx) != null -> {
+        (xaTratRefinedAliasP(low, ctx)) != null -> {
             error("Type error: associated type " + adisp + " cannot be bound to the refined alias " + raw + "; bind its base type")
         }
-        (xaStrInListP(low, ivs) != null ||
+        ((xaStrInListP(low, ivs)) != null ||
             xaPrimTypeNameP(low) != null ||
-            xaSbHasP("ty:" + low, ctx) != null ||
-            xaSbHasP("tya:" + low, ctx) != null ||
-            xaSbHasP("at:" + low, ctx) != null ||
-            xaStrIn(low, "t", "nil") != null) -> {
+            (xaSbHasP("ty:" + low, ctx)) != null ||
+            (xaSbHasP("tya:" + low, ctx)) != null ||
+            (xaSbHasP("at:" + low, ctx)) != null ||
+            (xaStrIn(low, "t", "nil")) != null) -> {
             return true
         }
         else -> {
@@ -489,8 +489,8 @@ fun xaTratNoteAlias(f: Any?, disp: Any?, ctx: Any?): Any? {
     return xaAvlPut(
         "tyar:" + low,
         (ref != null ||
-            xaTratRefinedAliasP(low, ctx) != null ||
-            xaTratTyHasRefP(listOf(b), tps, null, ctx) != null),
+            (xaTratRefinedAliasP(low, ctx)) != null ||
+            (xaTratTyHasRefP(listOf(b), tps, null, ctx)) != null),
         xaAvlPut("tya:" + low, disp, ctx)
     )
 }
@@ -526,7 +526,7 @@ fun xaTratHasProjLoop(stk: Any?, ctx: Any?): Any? {
         pairp(stk.first) == null -> {
             return xaTratHasProjLoop(stk.second, ctx)
         }
-        xaTratProjP(stk.first, ctx) != null -> {
+        (xaTratProjP(stk.first, ctx)) != null -> {
             return true
         }
         else -> {
@@ -541,7 +541,7 @@ fun xaTratNorm(ty: Any?, ctx: Any?, self: Any?, bud: Any?, path: Any?): Any? {
         pairp(ty) == null -> {
             return Pair(ty, bud)
         }
-        xaTratProjP(ty, ctx) != null -> {
+        (xaTratProjP(ty, ctx)) != null -> {
             val ra = xaTratNormList(ty.second, ctx, self, bud, path, null)
             return xaTratNormProj(Pair(ty.first, ra.first), ctx, self, ra.second, path)
         }
@@ -582,7 +582,7 @@ fun xaTratNormProj(p: Any?, ctx: Any?, self: Any?, bud: Any?, path: Any?): Any? 
     val _ar = xaTrmpChkArity(p.first.toString(), xaTrmpTrecN(trec), xaListLen(p.second))
     val key = "normalize|" + xaTrK3(tlow, formatSexp(xaTrmpKeys(p.second, null)), alow)
     val _b = if (bud <= 0L) xaTratBudgetErr(tlow, ctx) else true
-    val _c = if (xaStrInListP(key, path) != null) error("Type error: trait resolution for " + xaTrTraitDisp(tlow, ctx) + " is cyclic") else true
+    val _c = if ((xaStrInListP(key, path)) != null) error("Type error: trait resolution for " + xaTrTraitDisp(tlow, ctx) + " is cyclic") else true
     val hit = xaTratLookup(alow, tlow, p.second, ctx, self)
     if (hit == null) {
         return Pair(p, bud - 1L)
@@ -603,7 +603,7 @@ fun xaTratLookup(alow: Any?, tlow: Any?, tys: Any?, ctx: Any?, self: Any?): Any?
         ab != null -> {
             return xaTratMustBind(alow, tlow, tys, xaTratBoundIn(alow, ab.second, null), ctx)
         }
-        (ident != null && xaSbHasP("i:" + xaTrK2(tlow, ident), ctx) != null) -> {
+        (ident != null && (xaSbHasP("i:" + xaTrK2(tlow, ident), ctx)) != null) -> {
             return xaTratMustBind(alow, tlow, tys, null, ctx)
         }
         else -> {
@@ -697,14 +697,14 @@ fun xaTratSkolemize(ty: Any?, tps: Any?, ctx: Any?): Any? {
         pairp(ty) == null -> {
             return ty
         }
-        (xaTratProjP(ty, ctx) != null && xaTrTyOpenP(ty, tps) != null) -> {
+        ((xaTratProjP(ty, ctx)) != null && (xaTrTyOpenP(ty, tps)) != null) -> {
             val eh = xaAvlGet(" ?eqs", tps)
             val hit = if (eh == null) null else xaTratEqLookup(xaTrTyKey(ty), eh.second)
             when {
                 hit == null -> {
                     return sym(xaTratSkolemName(ty))
                 }
-                xaAvlGet(" ?eqv", tps) != null -> {
+                (xaAvlGet(" ?eqv", tps)) != null -> {
                     return hit
                 }
                 else -> {
@@ -779,14 +779,14 @@ fun xaTratCollectProjs(stk: Any?, tps: Any?, ctx: Any?, seen: Any?, acc: Any?): 
         pairp(stk.first) == null -> {
             return xaTratCollectProjs(stk.second, tps, ctx, seen, acc)
         }
-        (xaTratProjP(stk.first, ctx) != null && xaTrTyOpenP(stk.first, tps) != null) -> {
+        ((xaTratProjP(stk.first, ctx)) != null && (xaTrTyOpenP(stk.first, tps)) != null) -> {
             val k = xaTrTyKey(stk.first)
             return xaTratCollectProjs(
                 stk.second,
                 tps,
                 ctx,
                 xaAvlPut(k, true, seen),
-                if (xaSbHasP(k, seen) != null) acc else Pair(stk.first, acc)
+                if ((xaSbHasP(k, seen)) != null) acc else Pair(stk.first, acc)
             )
         }
         (symbolp(stk.first.first) &&
@@ -848,10 +848,10 @@ fun xaTratAddSkolems(projs: Any?, tps: Any?, ctx: Any?, hs: Any?): Any? {
 fun xaTratAddSkolems1(projs: Any?, tps: Any?, ctx: Any?, hs: Any?): Any? {
     val p = projs.first
     val eh = xaAvlGet(" ?eqs", tps)
-    val fixed = (eh != null && xaTratEqLookup(xaTrTyKey(p), eh.second) != null)
+    val fixed = (eh != null && (xaTratEqLookup(xaTrTyKey(p), eh.second)) != null)
     val nm = xaTratSkolemName(p)
     val bs = xaTratAssocBounds(stringDowncase(p.first.toString()), ctx)
-    if (fixed != null || xaStrInListP(nm, xaTratSymNames(hs, null)) != null) {
+    if (fixed != null || (xaStrInListP(nm, xaTratSymNames(hs, null))) != null) {
         return xaTratAddSkolems(projs.second, tps, ctx, hs)
     } else {
         return xaTratAddSkolems(projs.second, xaAvlPut(nm, bs, tps), ctx, Pair(sym(nm), hs))
@@ -898,7 +898,7 @@ fun xaTratRecRefKids(items: Any?, stk: Any?): Any? {
         pairp(items) == null -> {
             return stk
         }
-        xaRecSymIsP(items.first, "&open") != null -> {
+        (xaRecSymIsP(items.first, "&open")) != null -> {
             return stk
         }
         else -> {
@@ -937,7 +937,8 @@ fun xaTratTyHasRefP(stk: Any?, tps: Any?, tnames: Any?, ctx: Any?): Any? {
             }
             symbolp(x) -> {
                 val low = stringDowncase(x.toString())
-                if ((tps != null && xaSbHasP(low, tps) != null) == null && xaTratRefinedAliasP(low, ctx) != null) {
+                if ((tps != null && (xaSbHasP(low, tps)) != null) == null &&
+                    (xaTratRefinedAliasP(low, ctx)) != null) {
                     return true
                 } else {
                     return xaTratTyHasRefP(rem, tps, tnames, ctx)
@@ -955,13 +956,13 @@ fun xaTratTyHasRefP(stk: Any?, tps: Any?, tnames: Any?, ctx: Any?): Any? {
                     (tnames != null && xaRefSpecKind(x, tnames, tps) == 2L) -> {
                         return true
                     }
-                    ((tps != null && xaSbHasP(h, tps) != null) == null && xaTratRefinedAliasP(h, ctx) != null) -> {
+                    ((tps != null && (xaSbHasP(h, tps)) != null) == null && (xaTratRefinedAliasP(h, ctx)) != null) -> {
                         return true
                     }
                     xaRecTypeP(x) != null -> {
                         return xaTratTyHasRefP(xaTratRecRefKids(x.second, rem), tps, tnames, ctx)
                     }
-                    (h == "fn" && pairp(x.second) && xaProperListP(nth(1L, x)) != null) -> {
+                    (h == "fn" && pairp(x.second) && (xaProperListP(nth(1L, x))) != null) -> {
                         return xaTratTyHasRefP(
                             xaAppendFast(nth(1L, x), xaAppendFast(xaTratFnTail(x.second.second), rem)),
                             tps,
@@ -1024,7 +1025,7 @@ fun xaTratRefStep(aliases: Any?, tnames: Any?, ctx: Any?, chg: Any?): Any? {
     } else {
         val a = aliases.first
         val low = nth(0L, a)
-        if (xaTratRefinedAliasP(low, ctx) != null ||
+        if ((xaTratRefinedAliasP(low, ctx)) != null ||
             (xaTratTyHasRefP(listOf(nth(2L, a)), nth(1L, a), tnames, ctx)) == null) {
             return xaTratRefStep(aliases.second, tnames, ctx, chg)
         } else {
@@ -1146,9 +1147,9 @@ fun xaTratChkDefCollisions(ks: Any?, ctx: Any?): Any? {
         }
         (ks.first.size > 3L && sub(ks.first, 0L, 3L) == "at:") -> {
             val nm = sub(ks.first, 3L, ks.first.size)
-            if (xaSbHasP("f:" + nm, ctx) != null ||
-                xaSbHasP("g:" + nm, ctx) != null ||
-                xaSbHasP("x:" + nm, ctx) != null) {
+            if ((xaSbHasP("f:" + nm, ctx)) != null ||
+                (xaSbHasP("g:" + nm, ctx)) != null ||
+                (xaSbHasP("x:" + nm, ctx)) != null) {
                 error("Trait error: associated type " + nm + " of trait " + (xaAvlGet(ks.first, ctx)).second + " collides with the definition of " + nm + " in this unit")
             } else {
                 return xaTratChkDefCollisions(ks.second, ctx)
@@ -1228,7 +1229,7 @@ fun xaTratIfaceProjP(stk: Any?, atset: Any?): Any? {
         }
         (symbolp(stk.first.first) &&
             stk.first.first != null &&
-            xaSbHasP(stringDowncase(stk.first.first.toString()), atset) != null) -> {
+            (xaSbHasP(stringDowncase(stk.first.first.toString()), atset)) != null) -> {
             return true
         }
         else -> {
@@ -1255,7 +1256,7 @@ fun xaTratIfaceStrip(defs: Any?, atset: Any?, acc: Any?): Any? {
 
 // One definition of `xa-trat-iface-strip`.
 fun xaTratStripDef(f: Any?, atset: Any?): Any? {
-    if ((pairp(f) && pairp(f.second) && pairp(f.second.second) && xaProperListP(nth(2L, f)) != null) == null) {
+    if ((pairp(f) && pairp(f.second) && pairp(f.second.second) && (xaProperListP(nth(2L, f))) != null) == null) {
         return f
     } else {
         val ps = xaTratStripParams(nth(2L, f), atset, null)
@@ -1265,7 +1266,7 @@ fun xaTratStripDef(f: Any?, atset: Any?): Any? {
                 symbolp(rest.first) &&
                 rest.first.toString() == "->" &&
                 pairp(rest.second) &&
-                xaTratIfaceProjP(listOf(nth(1L, rest)), atset) != null) {
+                (xaTratIfaceProjP(listOf(nth(1L, rest)), atset)) != null) {
                 rest.second.second
             } else {
                 rest
@@ -1284,7 +1285,7 @@ fun xaTratStripParams(ps: Any?, atset: Any?, acc: Any?): Any? {
         return xaTratStripParams(
             ps.second,
             atset,
-            Pair(if (pairp(p) && pairp(p.second) && xaTratIfaceProjP(listOf(nth(1L, p)), atset) != null) p.first else p, acc)
+            Pair(if (pairp(p) && pairp(p.second) && (xaTratIfaceProjP(listOf(nth(1L, p)), atset)) != null) p.first else p, acc)
         )
     }
 }
@@ -1319,11 +1320,11 @@ fun xaTrmpValidMethods2P(ms: Any?): Any? {
         (pairp(ms.first) &&
             xaProperListP(ms.first) != null &&
             xaListLen(ms.first) == 5L &&
-            xaTrMetaStrP(nth(0L, ms.first)) != null &&
-            xaTrValidParamsP(nth(1L, ms.first)) != null &&
+            (xaTrMetaStrP(nth(0L, ms.first))) != null &&
+            (xaTrValidParamsP(nth(1L, ms.first))) != null &&
             (nth(2L, ms.first)) != null &&
-            xaTrValidEffsP(nth(3L, ms.first)) != null &&
-            xaTrValidCtrsP(nth(4L, ms.first)) != null) -> {
+            (xaTrValidEffsP(nth(3L, ms.first))) != null &&
+            (xaTrValidCtrsP(nth(4L, ms.first))) != null) -> {
             return xaTrmpValidMethods2P(ms.second)
         }
         else -> {
@@ -1345,7 +1346,7 @@ fun xaTrmpValidSmapsP(sm: Any?, n: Any?): Any? {
             xaProperListP(sm.first) != null &&
             xaTrMetaStrP(sm.first.first) != null &&
             pairp(sm.first.second) &&
-            xaTrmpIdxsP(sm.first.second, n) != null) -> {
+            (xaTrmpIdxsP(sm.first.second, n)) != null) -> {
             return xaTrmpValidSmapsP(sm.second, n)
         }
         else -> {
@@ -1382,7 +1383,7 @@ fun xaTrmpValidAssocsP(`as`: Any?): Any? {
             xaProperListP(`as`.first) != null &&
             xaListLen(`as`.first) == 2L &&
             xaTrMetaStrP(`as`.first.first) != null &&
-            xaTrmpStrsP(nth(1L, `as`.first)) != null) -> {
+            (xaTrmpStrsP(nth(1L, `as`.first))) != null) -> {
             return xaTrmpValidAssocsP(`as`.second)
         }
         else -> {
@@ -1394,19 +1395,19 @@ fun xaTrmpValidAssocsP(`as`: Any?): Any? {
 // Validates a `__xa_trait_meta2` record (mirrored by `xal-xif-valid-meta2-p` in the linker).
 fun xaTrmpValidTrait2P(m: Any?): Any? {
     return (xaProperListP(m) != null &&
-        xaStrIn(xaListLen(m).toString(), "8", "9") != null &&
+        (xaStrIn(xaListLen(m).toString(), "8", "9")) != null &&
         xaTrefValidTraitSlotP(m) != null &&
-        xaTrmpMetaNameP(nth(1L, m)) != null &&
-        xaTrMetaStrP(nth(2L, m)) != null &&
+        (xaTrmpMetaNameP(nth(1L, m))) != null &&
+        (xaTrMetaStrP(nth(2L, m))) != null &&
         pairp(nth(3L, m)) &&
-        xaTrmpStrsP(nth(3L, m)) != null &&
-        xaTrmpFreshP(xaTrmpLowsOf(nth(3L, m), null), null) != null &&
+        (xaTrmpStrsP(nth(3L, m))) != null &&
+        (xaTrmpFreshP(xaTrmpLowsOf(nth(3L, m), null), null)) != null &&
         pairp(nth(4L, m)) &&
-        xaTrmpValidMethods2P(nth(4L, m)) != null &&
-        xaTrmpValidSmapsP(nth(5L, m), xaListLen(nth(3L, m))) != null &&
+        (xaTrmpValidMethods2P(nth(4L, m))) != null &&
+        (xaTrmpValidSmapsP(nth(5L, m), xaListLen(nth(3L, m)))) != null &&
         (xaTrmpSelfSuperP(nth(5L, m), nth(1L, m))) == null &&
-        xaTrmpValidAssocsP(nth(6L, m)) != null &&
-        xaTrmpStrsP(nth(7L, m)) != null)
+        (xaTrmpValidAssocsP(nth(6L, m))) != null &&
+        (xaTrmpStrsP(nth(7L, m))) != null)
 }
 
 // A published template header's `:where` tail: the keyword is `:where` and at least one constraint follows,
@@ -1496,7 +1497,7 @@ fun xaTrmpIvarsUsedP(ivs: Any?, pats: Any?): Any? {
         ivs == null -> {
             return true
         }
-        xaTrmpTyMentionsP(listOf(pats), ivs.first) != null -> {
+        (xaTrmpTyMentionsP(listOf(pats), ivs.first)) != null -> {
             return xaTrmpIvarsUsedP(ivs.second, pats)
         }
         else -> {
@@ -1519,9 +1520,9 @@ fun xaTrmpValidPatsP(ps: Any?, ivs: Any?, seen: Any?, anchored: Any?): Any? {
         }
         (symbolp(ps.first) && ps.first != null) -> {
             val v = stringDowncase(ps.first.toString())
-            return (xaStrInListP(v, ivs) != null &&
+            return ((xaStrInListP(v, ivs)) != null &&
                 (xaSbHasP(v, seen)) == null &&
-                xaTrmpValidPatsP(ps.second, ivs, xaAvlPut(v, true, seen), anchored) != null)
+                (xaTrmpValidPatsP(ps.second, ivs, xaAvlPut(v, true, seen), anchored)) != null)
         }
         (pairp(ps.first) &&
             xaProperListP(ps.first) != null &&
@@ -1529,9 +1530,9 @@ fun xaTrmpValidPatsP(ps: Any?, ivs: Any?, seen: Any?, anchored: Any?): Any? {
             pairp(ps.first.second)) -> {
             val vs = xaTrLows(ps.first.second, null)
             return (xaListLen(vs) == xaListLen(ps.first.second) &&
-                xaTrmpAllInP(vs, ivs) != null &&
-                xaTrmpFreshP(vs, seen) != null &&
-                xaTrmpValidPatsP(ps.second, ivs, xaStrListToAvl(vs, seen), true) != null)
+                (xaTrmpAllInP(vs, ivs)) != null &&
+                (xaTrmpFreshP(vs, seen)) != null &&
+                (xaTrmpValidPatsP(ps.second, ivs, xaStrListToAvl(vs, seen), true)) != null)
         }
         else -> {
             return null
@@ -1545,7 +1546,7 @@ fun xaTrmpFreshP(vs: Any?, seen: Any?): Any? {
         vs == null -> {
             return true
         }
-        xaSbHasP(vs.first, seen) != null -> {
+        (xaSbHasP(vs.first, seen)) != null -> {
             return null
         }
         else -> {
@@ -1558,19 +1559,19 @@ fun xaTrmpFreshP(vs: Any?, seen: Any?): Any? {
 // variable constraint lists and binding pairs.
 fun xaTrmpValidImpl2P(m: Any?): Any? {
     return (xaProperListP(m) != null &&
-        xaStrIn(xaListLen(m).toString(), "6", "7") != null &&
-        xaTrmpMetaNameP(nth(1L, m)) != null &&
+        (xaStrIn(xaListLen(m).toString(), "6", "7")) != null &&
+        (xaTrmpMetaNameP(nth(1L, m))) != null &&
         pairp(nth(2L, m)) &&
-        xaProperListP(nth(2L, m)) != null &&
-        xaProperListP(nth(4L, m)) != null &&
-        xaTrmpValidIvarsP(nth(4L, m)) != null &&
-        xaTrefIvarsCleanP(nth(4L, m)) != null &&
-        xaTrefValidImplSlotP(m, xaTrmpIvarNames(nth(4L, m), null)) != null &&
-        xaTrmpValidPatsP(nth(2L, m), xaTrmpIvarNames(nth(4L, m), null), null, null) != null &&
-        xaTrmpIvarsUsedP(xaTrmpIvarNames(nth(4L, m), null), nth(2L, m)) != null &&
-        xaProperListP(nth(3L, m)) != null &&
-        xaTrValidImplMethodsP(nth(3L, m)) != null &&
-        xaTrmpValidBindsP(nth(5L, m)) != null)
+        (xaProperListP(nth(2L, m))) != null &&
+        (xaProperListP(nth(4L, m))) != null &&
+        (xaTrmpValidIvarsP(nth(4L, m))) != null &&
+        (xaTrefIvarsCleanP(nth(4L, m))) != null &&
+        (xaTrefValidImplSlotP(m, xaTrmpIvarNames(nth(4L, m), null))) != null &&
+        (xaTrmpValidPatsP(nth(2L, m), xaTrmpIvarNames(nth(4L, m), null), null, null)) != null &&
+        (xaTrmpIvarsUsedP(xaTrmpIvarNames(nth(4L, m), null), nth(2L, m))) != null &&
+        (xaProperListP(nth(3L, m))) != null &&
+        (xaTrValidImplMethodsP(nth(3L, m))) != null &&
+        (xaTrmpValidBindsP(nth(5L, m))) != null)
 }
 
 // Validates `(("<var>" "<trait>" ...) ...)`.
@@ -1632,7 +1633,7 @@ fun xaTrmpValidMetaP(m: Any?): Any? {
         h == "__xa_xif_feat" -> {
             return (xaProperListP(m) != null &&
                 xaListLen(m) == 2L &&
-                xaStrIn(nth(1L, m), "t15", "t18", "t21") != null)
+                (xaStrIn(nth(1L, m), "t15", "t18", "t21")) != null)
         }
         else -> {
             return null
@@ -1649,7 +1650,7 @@ fun xaTrmpImplsLast(forms: Any?, pre: Any?, post: Any?): Any? {
         }
         (pairp(forms.first) &&
             symbolp(forms.first.first) &&
-            xaStrIn(stringDowncase(forms.first.first.toString()), "__xa_impl_meta", "__xa_impl_meta2") != null) -> {
+            (xaStrIn(stringDowncase(forms.first.first.toString()), "__xa_impl_meta", "__xa_impl_meta2")) != null) -> {
             return xaTrmpImplsLast(forms.second, pre, Pair(forms.first, post))
         }
         else -> {
@@ -1665,7 +1666,7 @@ fun xaTrmpIfaceMpImplP(f: Any?): Any? {
     return (pairp(h) &&
         pairp(h.second) &&
         (pairp(h.second.second) ||
-            xaTrmpHasAssocP(if (xaTrmpPimplFormP(f) != null) f.second.second.second else f.second.second) != null))
+            (xaTrmpHasAssocP(if (xaTrmpPimplFormP(f) != null) f.second.second.second else f.second.second)) != null))
 }
 
 // Interface lowering of a Wave-T15 impl: a concrete impl's methods become `def`s of their shared-contract helper

@@ -525,7 +525,7 @@ func xaSbAstForm(_ hd: Any?, _ hn: Any?, _ args: Any?, _ depth: Any?, _ rem: Any
         } else {
             let nn = xaSbCheckLamParams(args.0, depth, nodes)
             let lh = xaParseLambdaHdr(args)
-            let rn = (nth(2, lh) != nil ? xaSbCheckDeclLoop([(nth(3, lh), depth + 1)], nn) : nn)
+            let rn = ((nth(2, lh)) != nil ? xaSbCheckDeclLoop([(nth(3, lh), depth + 1)], nn) : nn)
             let pr = xaSbPushListChecked(nth(4, lh), depth + 1, rem, rn)
             return xaSbAstLoop(pr.0, pr.1, ormult)
         }
@@ -841,7 +841,7 @@ func xaPureSyntaxLoop(_ stk: Any?) -> Any? {
                     } else {
                         let _idok = xaPureIdChk(xaRefLamStripPreds(args.0))
                         let lh = xaParseLambdaHdr(args)
-                        let _retok = ((nth(2, lh) != nil && xaLamRetHasUniqP(nth(3, lh)) != nil) ? fatalError("Type error: uniqueness annotation ! is not supported in lambda return type") : true)
+                        let _retok = (((nth(2, lh)) != nil && (xaLamRetHasUniqP(nth(3, lh))) != nil) ? fatalError("Type error: uniqueness annotation ! is not supported in lambda return type") : true)
                         let nbnd = xaSymSetAddList(nth(1, lh), bnd)
                         return xaPureSyntaxLoop(xaPurePushItems(nth(4, lh), nbnd, nil, rem))
                     }
@@ -898,7 +898,7 @@ func xaPureIdChkLoop(_ ps: Any?) -> Any? {
             (p.0 == nil) == nil &&
             pairp(p.1) &&
             p.1.1 == nil) {
-            if xaTypeIsUniqueP(nth(1, p)) != nil {
+            if (xaTypeIsUniqueP(nth(1, p))) != nil {
                 fatalError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
             } else {
                 let _b = xaBorChkLambdaParam(nth(1, p))
@@ -921,7 +921,7 @@ func xaPureIdChk(_ ps: Any?) -> Any? {
 func xaChkBinderUniqLoop(_ ps: Any?) -> Any? {
     if pairp(ps) == nil {
         return true
-    } else if (pairp(ps.0) && pairp(ps.0.1) && xaTypeIsUniqueP(nth(1, ps.0)) != nil) {
+    } else if (pairp(ps.0) && pairp(ps.0.1) && (xaTypeIsUniqueP(nth(1, ps.0))) != nil) {
         fatalError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
     } else if (pairp(ps.0) && pairp(ps.0.1)) {
         let _b = xaBorChkLambdaParam(nth(1, ps.0))
@@ -950,9 +950,9 @@ func xaChkLamHdrTypes(_ lh: Any?) -> Any? {
     let ps = nth(0, lh)
     let _uq = xaChkBinderUniqLoop(ps)
     let _nv = xaChkBinderNotValuesLoop(ps)
-    if (nth(2, lh) != nil && xaLamRetHasUniqP(nth(3, lh)) != nil) {
+    if ((nth(2, lh)) != nil && (xaLamRetHasUniqP(nth(3, lh))) != nil) {
         fatalError("Type error: uniqueness annotation ! is not supported in lambda/bind")
-    } else if nth(2, lh) != nil {
+    } else if (nth(2, lh)) != nil {
         return xaBorChkNotHere(nth(3, lh))
     } else {
         return true
@@ -1061,9 +1061,9 @@ private func xaFevThreadLoop(_ cur: Any?, _ steps: Any?) -> Any? {
 
 /// True when `hn` is a supported direct-host builtin and `argc` matches its exact arity.
 private func xaFevBiArityOkP(_ hn: Any?, _ argc: Any?) -> Any? {
-    if xaStrIn(hn, "list", "append", "cat", "string-append") != nil {
+    if (xaStrIn(hn, "list", "append", "cat", "string-append")) != nil {
         return true
-    } else if xaStrIn(
+    } else if (xaStrIn(
         hn,
         "car",
         "cdr",
@@ -1095,9 +1095,9 @@ private func xaFevBiArityOkP(_ hn: Any?, _ argc: Any?) -> Any? {
         "error",
         "__xam_spl",
         "xa-std-proper-list-p"
-    ) != nil {
+    )) != nil {
         return argc == 1
-    } else if xaStrIn(
+    } else if (xaStrIn(
         hn,
         "cons",
         "nth",
@@ -1129,11 +1129,11 @@ private func xaFevBiArityOkP(_ hn: Any?, _ argc: Any?) -> Any? {
         "__xam_mg",
         "__xam_len",
         "__xam_drop"
-    ) != nil {
+    )) != nil {
         return argc == 2
     } else if (hn == "+" || hn == "*") {
         return argc >= 2
-    } else if xaStrIn(hn, "sub", "substring", "string-find", "string-eq-at") != nil {
+    } else if (xaStrIn(hn, "sub", "substring", "string-find", "string-eq-at")) != nil {
         return argc == 3
     } else {
         return nil
@@ -1151,7 +1151,7 @@ private func xaFevLetBndsOkP(_ bs: Any?, _ isStar: Any?, _ seen: Any?) -> Any? {
         bs.0.0 != nil &&
         !(bs.0.0 == true)) {
         let bn = stringDowncase(String(bs.0.0))
-        if ((xaChkBadBindP(bn, nil) != nil && !(bn == "__xa_qs")) ||
+        if (((xaChkBadBindP(bn, nil)) != nil && !(bn == "__xa_qs")) ||
             (!(isStar != nil) && (seen.index(forKey: bn) != nil))) {
             return nil
         } else {
@@ -1172,7 +1172,7 @@ private func xaFevLamParamsOk(_ ps: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
         return (true, reverse(acc))
     } else if (pairp(ps) && symbolp(ps.0) && ps.0 != nil && !(ps.0 == true)) {
         let bn = stringDowncase(String(ps.0))
-        if (bn == "&rest" || xaChkBadBindP(bn, nil) != nil || (seen.index(forKey: bn) != nil)) {
+        if (bn == "&rest" || (xaChkBadBindP(bn, nil)) != nil || (seen.index(forKey: bn) != nil)) {
             return nil
         } else {
             return xaFevLamParamsOk(ps.1, seen.merging([bn: true]) { _, new in new }, (sym(bn), acc))
@@ -1278,7 +1278,7 @@ private func xaFevPrepEv(_ e: Any?, _ lex: Any?, _ harity: Any?, _ kstk: Any?) -
                 return nil
             }
         } else if hn == "quasiquote" {
-            if (pairp(args) && args.1 == nil && xaFevQqOkP([(args.0, 0)]) != nil) {
+            if (pairp(args) && args.1 == nil && (xaFevQqOkP([(args.0, 0)])) != nil) {
                 return xaFevPrepEv(xaQqExpandArgs(args), lex, harity, kstk)
             } else {
                 return nil
@@ -1305,7 +1305,7 @@ private func xaFevPrepEv(_ e: Any?, _ lex: Any?, _ harity: Any?, _ kstk: Any?) -
             return xaFevPrepList(args, lex, harity, ([1, hd], kstk))
         } else if (hn == "let" || hn == "let*") {
             let isSt = hn == "let*"
-            if (pairp(args) && pairp(args.1) && xaFevLetBndsOkP(args.0, isSt, [:]) != nil) {
+            if (pairp(args) && pairp(args.1) && (xaFevLetBndsOkP(args.0, isSt, [:])) != nil) {
                 return xaFevPrepBnds(args.0, nil, args.1, hd, lex, lex, isSt, harity, kstk)
             } else {
                 return nil
@@ -1342,7 +1342,7 @@ private func xaFevPrepEv(_ e: Any?, _ lex: Any?, _ harity: Any?, _ kstk: Any?) -
             } else {
                 return nil
             }
-        } else if xaFevBiArityOkP(hn, xaFevPlen(args, 0)) != nil {
+        } else if (xaFevBiArityOkP(hn, xaFevPlen(args, 0))) != nil {
             return xaFevPrepList(args, lex, harity, ([1, hd], kstk))
         } else {
             return nil
@@ -1516,7 +1516,7 @@ private func xaFevParseHparams(_ ps: Any?, _ nacc: Any?, _ tacc: Any?) -> Any? {
         let p = ps.0
         if (symbolp(p) && p != nil && !(p == true) && !(stringDowncase(String(p)) == "&rest")) {
             let bn = stringDowncase(String(p))
-            if xaChkBadBindP(bn, nil) != nil {
+            if (xaChkBadBindP(bn, nil)) != nil {
                 return nil
             } else {
                 return xaFevParseHparams(ps.1, (bn, nacc), (nil, tacc))
@@ -1524,7 +1524,7 @@ private func xaFevParseHparams(_ ps: Any?, _ nacc: Any?, _ tacc: Any?) -> Any? {
         } else if (pairp(p) && xaFevPlen(p, 0) == 2 && symbolp(p.0) && p.0 != nil && !(p.0 == true)) {
             let bn = stringDowncase(String(p.0))
             let ty = xaFevScalarTy(nth(1, p))
-            if (ty == nil || xaChkBadBindP(bn, nil) != nil) {
+            if (ty == nil || (xaChkBadBindP(bn, nil)) != nil) {
                 return nil
             } else {
                 return xaFevParseHparams(ps.1, (bn, nacc), (ty, tacc))
@@ -1610,7 +1610,7 @@ private func xaFevIndexHelpers(_ helpers: Any?, _ harity: Any?, _ fnMap: Any?, _
             let body = nth(4, sig)
             if (lex0 == nil ||
                 rty == nil ||
-                nth(2, sig) != nil ||
+                (nth(2, sig)) != nil ||
                 xaFevHasVeclitP(body) != nil ||
                 (nth(0, cs)) != nil ||
                 (nth(1, cs)) != nil ||
@@ -1705,7 +1705,7 @@ private func xaFevTchkUargsP(_ atys: Any?, _ ptys: Any?) -> Any? {
         return nil
     } else if (atys.0 == "lam-p" && ptys.0 != nil && !(ptys.0 == "any")) {
         return nil
-    } else if xaFevTyCompatP(atys.0, ptys.0) != nil {
+    } else if (xaFevTyCompatP(atys.0, ptys.0)) != nil {
         return xaFevTchkUargsP(atys.1, ptys.1)
     } else {
         return nil
@@ -1749,7 +1749,7 @@ private func xaFevTchkArgsP(_ atys: Any?, _ ptys: Any?) -> Any? {
         return true
     } else if (atys == nil || ptys == nil) {
         return nil
-    } else if xaFevTyCompatP(atys.0, ptys.0) != nil {
+    } else if (xaFevTyCompatP(atys.0, ptys.0)) != nil {
         return xaFevTchkArgsP(atys.1, ptys.1)
     } else {
         return nil
@@ -1760,7 +1760,7 @@ private func xaFevTchkArgsP(_ atys: Any?, _ ptys: Any?) -> Any? {
 private func xaFevTchkAllP(_ atys: Any?, _ exp: Any?) -> Any? {
     if atys == nil {
         return true
-    } else if xaFevTyCompatP(atys.0, exp) != nil {
+    } else if (xaFevTyCompatP(atys.0, exp)) != nil {
         return xaFevTchkAllP(atys.1, exp)
     } else {
         return nil
@@ -1808,50 +1808,50 @@ private func xaFevBiListAcc(_ hn: Any?, _ ty: Any?) -> Any? {
 private func xaFevBiTchk(_ hn: Any?, _ atys: Any?) -> Any? {
     if hn == "error" {
         return "bot"
-    } else if xaStrIn(hn, "cat", "string-append", "string-downcase") != nil {
-        if xaFevTchkAllP(atys, "str") != nil {
+    } else if (xaStrIn(hn, "cat", "string-append", "string-downcase")) != nil {
+        if (xaFevTchkAllP(atys, "str")) != nil {
             return "str"
         } else {
             return nil
         }
-    } else if xaStrIn(hn, "sub", "substring") != nil {
-        if xaFevTchkArgsP(atys, ["str", "i64", "i64"]) != nil {
+    } else if (xaStrIn(hn, "sub", "substring")) != nil {
+        if (xaFevTchkArgsP(atys, ["str", "i64", "i64"])) != nil {
             return "str"
         } else {
             return nil
         }
     } else if hn == "string-find" {
-        if xaFevTchkArgsP(atys, ["str", "str", "i64"]) != nil {
+        if (xaFevTchkArgsP(atys, ["str", "str", "i64"])) != nil {
             return "i64"
         } else {
             return nil
         }
     } else if hn == "string-eq-at" {
-        if xaFevTchkArgsP(atys, ["str", "i64", "str"]) != nil {
+        if (xaFevTchkArgsP(atys, ["str", "i64", "str"])) != nil {
             return "bool"
         } else {
             return nil
         }
-    } else if xaStrIn(hn, "char-code-at", "byte") != nil {
-        if xaFevTchkArgsP(atys, ["str", "i64"]) != nil {
+    } else if (xaStrIn(hn, "char-code-at", "byte")) != nil {
+        if (xaFevTchkArgsP(atys, ["str", "i64"])) != nil {
             return "i64"
         } else {
             return nil
         }
     } else if hn == "string-length" {
-        if xaFevTchkArgsP(atys, ["str"]) != nil {
+        if (xaFevTchkArgsP(atys, ["str"])) != nil {
             return "i64"
         } else {
             return nil
         }
-    } else if xaStrIn(hn, "len", "length") != nil {
+    } else if (xaStrIn(hn, "len", "length")) != nil {
         if xaFevFnTyP(atys.0) != nil {
             return nil
         } else {
             return "i64"
         }
     } else if hn == "at" {
-        if (!(xaFevFnTyP(atys.0) != nil) && xaFevTyCompatP(nth(1, atys), "i64") != nil) {
+        if (!(xaFevFnTyP(atys.0) != nil) && (xaFevTyCompatP(nth(1, atys), "i64")) != nil) {
             let a0 = atys.0
             if a0 == "str" {
                 return "i64"
@@ -1865,47 +1865,47 @@ private func xaFevBiTchk(_ hn: Any?, _ atys: Any?) -> Any? {
         } else {
             return nil
         }
-    } else if xaStrIn(hn, "str", "format-sexp") != nil {
+    } else if (xaStrIn(hn, "str", "format-sexp")) != nil {
         return "str"
     } else if hn == "symbol-to-string" {
-        if xaFevTchkArgsP(atys, ["sym"]) != nil {
+        if (xaFevTchkArgsP(atys, ["sym"])) != nil {
             return "str"
         } else {
             return nil
         }
-    } else if xaStrIn(hn, "bytes-byte", "bytes-u32") != nil {
-        if xaFevTchkArgsP(atys, ["i64"]) != nil {
+    } else if (xaStrIn(hn, "bytes-byte", "bytes-u32")) != nil {
+        if (xaFevTchkArgsP(atys, ["i64"])) != nil {
             return "str"
         } else {
             return nil
         }
     } else if hn == "bytes-concat" {
-        if xaFevTchkArgsP(atys, ["list"]) != nil {
+        if (xaFevTchkArgsP(atys, ["list"])) != nil {
             return "str"
         } else {
             return nil
         }
-    } else if xaStrIn(hn, "sym", "string-to-symbol") != nil {
+    } else if (xaStrIn(hn, "sym", "string-to-symbol")) != nil {
         return "sym"
-    } else if xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "-", "/", "mod") != nil {
-        if xaFevTchkArgsP(atys, ["i64", "i64"]) != nil {
+    } else if (xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "-", "/", "mod")) != nil {
+        if (xaFevTchkArgsP(atys, ["i64", "i64"])) != nil {
             return "i64"
         } else {
             return nil
         }
     } else if (hn == "+" || hn == "*") {
-        if xaFevTchkAllP(atys, "i64") != nil {
+        if (xaFevTchkAllP(atys, "i64")) != nil {
             return "i64"
         } else {
             return nil
         }
-    } else if xaStrIn(hn, "fx=", "fx<", "fx>", "fx<=", "fx>=", "=", "<", ">", "<=", ">=") != nil {
-        if xaFevTchkArgsP(atys, ["i64", "i64"]) != nil {
+    } else if (xaStrIn(hn, "fx=", "fx<", "fx>", "fx<=", "fx>=", "=", "<", ">", "<=", ">=")) != nil {
+        if (xaFevTchkArgsP(atys, ["i64", "i64"])) != nil {
             return "bool"
         } else {
             return nil
         }
-    } else if xaStrIn(
+    } else if (xaStrIn(
         hn,
         "null",
         "not",
@@ -1918,10 +1918,10 @@ private func xaFevBiTchk(_ hn: Any?, _ atys: Any?) -> Any? {
         "eq",
         "equal",
         "xa-std-proper-list-p"
-    ) != nil {
+    )) != nil {
         return "bool"
     } else if hn == "nth" {
-        if xaFevTyCompatP(atys.0, "i64") != nil {
+        if (xaFevTyCompatP(atys.0, "i64")) != nil {
             let a1 = nth(1, atys)
             if (pairp(a1) && a1.0 == "list-of") {
                 return a1.1
@@ -1933,22 +1933,22 @@ private func xaFevBiTchk(_ hn: Any?, _ atys: Any?) -> Any? {
         } else {
             return nil
         }
-    } else if xaStrIn(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr") != nil {
+    } else if (xaStrIn(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr")) != nil {
         return xaFevBiListAcc(hn, atys.0)
     } else if hn == "__xam_mg" {
-        if xaFevTchkArgsP(atys, ["i64", "str"]) != nil {
+        if (xaFevTchkArgsP(atys, ["i64", "str"])) != nil {
             return "sym"
         } else {
             return nil
         }
     } else if hn == "__xam_len" {
-        if xaFevTyCompatP(nth(1, atys), "i64") != nil {
+        if (xaFevTyCompatP(nth(1, atys), "i64")) != nil {
             return "i64"
         } else {
             return nil
         }
     } else if hn == "__xam_drop" {
-        if xaFevTyCompatP(atys.0, "i64") != nil {
+        if (xaFevTyCompatP(atys.0, "i64")) != nil {
             return "any"
         } else {
             return nil
@@ -2146,7 +2146,7 @@ private func xaFevTchkList(_ xs: Any?, _ tenv: Any?, _ fnMap: Any?, _ kstk: Any?
 /// Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough.
 private func xaFevTchkCond(_ cls: Any?, _ accTy: Any?, _ hasDef: Any?, _ tenv: Any?, _ fnMap: Any?, _ req: Any?, _ kstk: Any?) -> Any? {
     if cls == nil {
-        if (!(hasDef != nil) && req != nil && !(xaFevTyCompatP("nil", req) != nil)) {
+        if (!(hasDef != nil) && req != nil && !((xaFevTyCompatP("nil", req)) != nil)) {
             return nil
         } else {
             return xaFevTchkCo(
@@ -2177,7 +2177,7 @@ private func xaFevTchkCond(_ cls: Any?, _ accTy: Any?, _ hasDef: Any?, _ tenv: A
 /// Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists.
 private func xaFevTchkCase(_ cls: Any?, _ accTy: Any?, _ hasDef: Any?, _ tenv: Any?, _ fnMap: Any?, _ req: Any?, _ kstk: Any?) -> Any? {
     if cls == nil {
-        if (!(hasDef != nil) && req != nil && !(xaFevTyCompatP("nil", req) != nil)) {
+        if (!(hasDef != nil) && req != nil && !((xaFevTyCompatP("nil", req)) != nil)) {
             return nil
         } else {
             return xaFevTchkCo(
@@ -2199,7 +2199,7 @@ private func xaFevTchkCase(_ cls: Any?, _ accTy: Any?, _ hasDef: Any?, _ tenv: A
 private func xaFevTchkCall(_ hd: Any?, _ atys: Any?, _ fnMap: Any?, _ req: Any?, _ kstk: Any?) -> Any? {
     if (fnMap.index(forKey: hd) != nil) {
         let hf = fnMap[hd]
-        if xaFevTchkUargsP(atys, nth(1, hf)) != nil {
+        if (xaFevTchkUargsP(atys, nth(1, hf))) != nil {
             return xaFevTchkCo(
                 ({
                     let rt = nth(2, hf)
@@ -2233,7 +2233,7 @@ private func xaFevTchkCall(_ hd: Any?, _ atys: Any?, _ fnMap: Any?, _ req: Any?,
 
 /// Continuation dispatcher for `xa-fev-tchk-ev`, failing closed (`nil`) on any type mismatch against `req`.
 private func xaFevTchkCo(_ ty: Any?, _ fnMap: Any?, _ req: Any?, _ kstk: Any?) -> Any? {
-    if (req != nil && !(xaFevTyCompatP(ty, req) != nil)) {
+    if (req != nil && !((xaFevTyCompatP(ty, req)) != nil)) {
         return nil
     } else if kstk == nil {
         return ty
@@ -2291,7 +2291,7 @@ private func xaFevTchkCo(_ ty: Any?, _ fnMap: Any?, _ req: Any?, _ kstk: Any?) -
         } else if k == 7 {
             return xaFevTchkCo(
                 ({
-                    if nth(1, fr) != nil {
+                    if (nth(1, fr)) != nil {
                         return xaFevTyJoinAll(ty, "bot")
                     } else if reverse(ty).0 == "bool" {
                         return "bool"
@@ -2385,13 +2385,13 @@ private func xaFevExprHasLamP(_ stk: Any?) -> Any? {
 /// True when any indexed helper or macro body contains a `(lambda ...)` form.
 private func xaFevEnvHasLamP(_ fks: Any?, _ fnMap: Any?, _ mks: Any?, _ macMap: Any?) -> Any? {
     if pairp(fks) {
-        if xaFevExprHasLamP([nth(3, fnMap[fks.0])]) != nil {
+        if (xaFevExprHasLamP([nth(3, fnMap[fks.0])])) != nil {
             return true
         } else {
             return xaFevEnvHasLamP(fks.1, fnMap, mks, macMap)
         }
     } else if pairp(mks) {
-        if xaFevExprHasLamP([nth(3, macMap[mks.0])]) != nil {
+        if (xaFevExprHasLamP([nth(3, macMap[mks.0])])) != nil {
             return true
         } else {
             return xaFevEnvHasLamP(nil, fnMap, mks.1, macMap)
@@ -2498,7 +2498,7 @@ func xaFevBuildEnv(_ ready: Any?, _ helpers: Any?, _ forms: Any?) -> Any? {
                 let macMap = xaFevIndexMacros(ready, hset, [:])
                 if (fnMap == nil || macMap == nil) {
                     return nil
-                } else if ((typedP != nil || xaFevEnvHasLamP(mapKeys(fnMap), fnMap, mapKeys(macMap), macMap) != nil) &&
+                } else if ((typedP != nil || (xaFevEnvHasLamP(mapKeys(fnMap), fnMap, mapKeys(macMap), macMap)) != nil) &&
                     ((xaFevTchkHelpers(mapKeys(fnMap), fnMap)) == nil ||
                         (xaFevTchkMacros(mapKeys(macMap), macMap, fnMap)) == nil)) {
                     return nil
@@ -2683,7 +2683,7 @@ private func xaFevCaseStep(_ v: Any?, _ cls: Any?, _ env: Any?, _ fnMap: Any?, _
         let mr = xaFevCaseMatch(cl.0, v, fuel)
         if mr == nil {
             return nil
-        } else if nth(1, mr) != nil {
+        } else if (nth(1, mr)) != nil {
             return xaFevEvalSeq(cl.1, env, fnMap, nth(2, mr), mem, depth, kstk)
         } else {
             return xaFevCaseStep(v, cls.1, env, fnMap, nth(2, mr), mem, depth, kstk)
@@ -2991,7 +2991,7 @@ func xaFevCallMacro(_ mname: Any?, _ args: Any?, _ mid: Any?, _ fenv: Any?, _ fu
             return nil
         } else {
             let r = xaFevEval(nth(3, mspec), menv, fnMap, fuel, mem, 0, nil)
-            if (r == nil || xaFevHasCloP([nth(1, r)]) != nil) {
+            if (r == nil || (xaFevHasCloP([nth(1, r)])) != nil) {
                 return nil
             } else {
                 return r

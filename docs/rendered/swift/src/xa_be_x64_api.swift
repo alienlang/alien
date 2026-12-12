@@ -106,7 +106,7 @@ func xaBeX64ShSlotTouch(_ ins: Any?, _ off: Any?, _ groot: Any?) -> Any? {
             let d = nth(2, ins)
             if d == off {
                 return "kill"
-            } else if xaBeX64ShOverlapP(d, 8, off) != nil {
+            } else if (xaBeX64ShOverlapP(d, 8, off)) != nil {
                 return "use"
             } else {
                 return nil
@@ -115,13 +115,13 @@ func xaBeX64ShSlotTouch(_ ins: Any?, _ off: Any?, _ groot: Any?) -> Any? {
             return nil
         }
     case 39, 136, 144, 96, 115, 98, 151, 107, 122, 128:
-        if (nth(1, ins) == 5 && xaBeX64ShOverlapP(nth(2, ins), 32, off) != nil) {
+        if (nth(1, ins) == 5 && (xaBeX64ShOverlapP(nth(2, ins), 32, off)) != nil) {
             return "use"
         } else {
             return nil
         }
     case 2, 38, 135, 143, 245, 95, 114, 81, 97, 111, 126, 134, 171, 106, 121, 127:
-        if (nth(2, ins) == 5 && xaBeX64ShOverlapP(nth(3, ins), 32, off) != nil) {
+        if (nth(2, ins) == 5 && (xaBeX64ShOverlapP(nth(3, ins), 32, off)) != nil) {
             return "use"
         } else {
             return nil
@@ -170,7 +170,7 @@ func xaBeX64ShPauseExitP(_ iv: Any?, _ i: Any?) -> Any? {
     return (i > 0 &&
         ({
             let p = iv[i - 1]
-            return (p.0 == 9 && xaBeX64GcdNoreturnLblP(nth(1, p)) != nil)
+            return (p.0 == 9 && (xaBeX64GcdNoreturnLblP(nth(1, p))) != nil)
         }()) != nil)
 }
 
@@ -259,7 +259,7 @@ private func xaBeX64ShDeadWalk(_ iv: Any?, _ n: Any?, _ lblPos: Any?, _ kind: An
                 return nil
             } else if ((kind == "slot" || kind == "groot") && !(tgt == "rt_sb_stack_err")) {
                 return nil
-            } else if xaBeX64ShExitOkP(kind, dst, (tgt == "rt_sb_stack_err" ? 13360 : 65535)) != nil {
+            } else if (xaBeX64ShExitOkP(kind, dst, (tgt == "rt_sb_stack_err" ? 13360 : 65535))) != nil {
                 return xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, i + 1, wl, seen, b1)
             } else {
                 return nil
@@ -271,13 +271,13 @@ private func xaBeX64ShDeadWalk(_ iv: Any?, _ n: Any?, _ lblPos: Any?, _ kind: An
                 return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, (ti, wl), seen, b1)
             } else if xaBeX64PeepLocalLblP(tgt) != nil {
                 return nil
-            } else if xaBeX64ShExitOkP(kind, dst, 49160 | xaBeX64LvCallUseMask(tgt, callArityM)) != nil {
+            } else if (xaBeX64ShExitOkP(kind, dst, 49160 | xaBeX64LvCallUseMask(tgt, callArityM))) != nil {
                 return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, wl, seen, b1)
             } else {
                 return nil
             }
         case 21:
-            if (kind == "groot" || xaBeX64ShExitOkP(kind, dst, 61759) != nil) {
+            if (kind == "groot" || (xaBeX64ShExitOkP(kind, dst, 61759)) != nil) {
                 return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, wl, seen, b1)
             } else {
                 return nil
@@ -285,7 +285,7 @@ private func xaBeX64ShDeadWalk(_ iv: Any?, _ n: Any?, _ lblPos: Any?, _ kind: An
         case 60:
             return nil
         case 75:
-            if xaBeX64ShPauseExitP(iv, i) != nil {
+            if (xaBeX64ShPauseExitP(iv, i)) != nil {
                 return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, wl, seen, b1)
             } else {
                 return xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, i + 1, wl, seen, b1)
@@ -325,8 +325,8 @@ func xaBeX64ShMovesDeadP(_ moves: Any?, _ iv: Any?, _ n: Any?, _ lblPos: Any?, _
         let mi = xaBeX64ShMovInfo(moves.0)
         let k0 = mi.0
         let k = ((k0 == "slot" && nth(1, mi) >= gcLo) ? "groot" : k0)
-        return (xaBeX64ShDeadP(iv, n, lblPos, k, nth(1, mi), callArityM, [start], [:], 96) != nil &&
-            xaBeX64ShMovesDeadP(moves.1, iv, n, lblPos, start, callArityM, gcLo) != nil)
+        return ((xaBeX64ShDeadP(iv, n, lblPos, k, nth(1, mi), callArityM, [start], [:], 96)) != nil &&
+            (xaBeX64ShMovesDeadP(moves.1, iv, n, lblPos, start, callArityM, gcLo)) != nil)
     }
 }
 
@@ -337,11 +337,11 @@ func xaBeX64ShGcLo(_ iv: Any?, _ n: Any?) -> Any? {
     let pidx = xaBeX64ShFindPush(iv, 0, (n < 16 ? n : 16))
     if (pidx < 0 ||
         (pidx + 2) >= n ||
-        !(xaBeX64RtcIns3P(iv[pidx + 1], 1, 5, 4) != nil) ||
+        !((xaBeX64RtcIns3P(iv[pidx + 1], 1, 5, 4)) != nil) ||
         !((iv[pidx + 2]).0 == 20) ||
         !(numberp(nth(1, iv[pidx + 2]))) ||
         nth(1, iv[pidx + 2]) < 0 ||
-        xaBeX64ShHdrWrittenP(iv, pidx + 3, n) != nil) {
+        (xaBeX64ShHdrWrittenP(iv, pidx + 3, n)) != nil) {
         return -1000000000
     } else {
         return -8 - (8 * nth(1, iv[pidx + 2]))
@@ -367,7 +367,7 @@ func xaBeX64ShHdrWrittenP(_ iv: Any?, _ i: Any?, _ n: Any?) -> Any? {
         let ins = iv[i]
         switch ins.0 {
         case 3, 142, 39, 136, 144, 96, 115, 98, 151, 107, 122, 128:
-            return (nth(1, ins) == 5 && xaBeX64ShOverlapP(nth(2, ins), 32, -8) != nil)
+            return (nth(1, ins) == 5 && (xaBeX64ShOverlapP(nth(2, ins), 32, -8)) != nil)
         default:
             return nil
         }
@@ -493,7 +493,7 @@ private func xaBeX64ShLblPos(_ iv: Any?, _ i: Any?, _ n: Any?, _ m: [AnyHashable
             iv,
             i + 1,
             n,
-            ((ins.0 == 0 && xaBeX64PeepLocalLblP(nth(1, ins)) != nil) ? m.merging([nth(1, ins): i]) { _, new in new } : m)
+            ((ins.0 == 0 && (xaBeX64PeepLocalLblP(nth(1, ins))) != nil) ? m.merging([nth(1, ins): i]) { _, new in new } : m)
         )
     }
 }
@@ -618,7 +618,7 @@ func xaBeX64ShSrcsKilledP(_ moves: Any?, _ iv: Any?, _ fi: Any?, _ f: Any?) -> A
         let ins = moves.0
         let op = ins.0
         return ((op == 1 || op == 3) &&
-            !(xaBeX64ShRegKilledP(iv, fi - 1, (op == 1 ? nth(2, ins) : nth(3, ins)), f) != nil))
+            !((xaBeX64ShRegKilledP(iv, fi - 1, (op == 1 ? nth(2, ins) : nth(3, ins)), f)) != nil))
     }()) {
         return nil
     } else {
@@ -647,8 +647,8 @@ func xaBeX64ShGuardHazardP(_ iv: Any?, _ fi: Any?, _ moves: Any?, _ hasSeteP: An
                 op == 28 &&
                 nth(1, iv[fi + 1]) == "ne" &&
                 xaBeX64ShMovesReadRegP(moves) != nil &&
-                !(xaBeX64ShRegKilledP(iv, fi - 1, nth(1, fs), nth(1, fs)) != nil) &&
-                !(xaBeX64ShSrcsKilledP(moves, iv, fi, nth(1, fs)) != nil)))
+                !((xaBeX64ShRegKilledP(iv, fi - 1, nth(1, fs), nth(1, fs))) != nil) &&
+                !((xaBeX64ShSrcsKilledP(moves, iv, fi, nth(1, fs))) != nil)))
     } else {
         return nil
     }
@@ -658,7 +658,7 @@ func xaBeX64ShGuardHazardP(_ iv: Any?, _ fi: Any?, _ moves: Any?, _ hasSeteP: An
 func xaBeX64ShFirstLbl(_ iv: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return n
-    } else if (iv[i].0 == 0 && xaBeX64PeepLocalLblP(nth(1, iv[i])) != nil) {
+    } else if (iv[i].0 == 0 && (xaBeX64PeepLocalLblP(nth(1, iv[i]))) != nil) {
         return i
     } else {
         return xaBeX64ShFirstLbl(iv, i + 1, n)
@@ -673,9 +673,9 @@ func xaBeX64ShCollect(_ iv: Any?, _ i: Any?, _ n: Any?, _ lblPos: Any?, _ callAr
         return reverse(acc)
     } else {
         let ins = iv[i]
-        if (ins.0 == 5 && xaBeX64PeepLocalLblP(nth(2, ins)) != nil) {
+        if (ins.0 == 5 && (xaBeX64PeepLocalLblP(nth(2, ins))) != nil) {
             let fs = iv[i - 1]
-            let fm = (xaBeX64ShHotArmP(fs, nth(1, ins)) != nil ? xaBeX64ShFlagSrcMask(fs) : -1)
+            let fm = ((xaBeX64ShHotArmP(fs, nth(1, ins))) != nil ? xaBeX64ShFlagSrcMask(fs) : -1)
             let si = (fm < 0 ? nil : lblPos[nth(2, ins)])
             let sb = (si == nil ? nil : xaBeX64ShStub(iv, si + 1, n, 0, nil))
             let ks = (sb == nil ? nil : xaBeX64ShLocs(sb.0, nil))
@@ -683,10 +683,10 @@ func xaBeX64ShCollect(_ iv: Any?, _ i: Any?, _ n: Any?, _ lblPos: Any?, _ callAr
                 !(sb.1 == nth(2, ins)) &&
                 lblPos[sb.1] != nil &&
                 (fm & xaBeX64ShMovesWmask(sb.0, 0)) == 0 &&
-                xaBeX64ShMovesSafeP(sb.0, safeMin) != nil &&
-                !(xaBeX64ShGuardHazardP(iv, i - 1, sb.0, hasSeteP) != nil) &&
-                !(xaBeX64ShAnyKeyP(ks, touched) != nil) &&
-                xaBeX64ShMovesDeadP(sb.0, iv, n, lblPos, i + 1, callArityM, gcLo) != nil) {
+                (xaBeX64ShMovesSafeP(sb.0, safeMin)) != nil &&
+                !((xaBeX64ShGuardHazardP(iv, i - 1, sb.0, hasSeteP)) != nil) &&
+                !((xaBeX64ShAnyKeyP(ks, touched)) != nil) &&
+                (xaBeX64ShMovesDeadP(sb.0, iv, n, lblPos, i + 1, callArityM, gcLo)) != nil) {
                 return xaBeX64ShCollect(
                     iv,
                     i + 1,
@@ -754,7 +754,7 @@ func xaBeX64ShStubListP(_ xs: Any?, _ k: Any?) -> Any? {
     if xs == nil {
         return nil
     } else if xs.0.0 == 7 {
-        return (k > 0 && xaBeX64PeepLocalLblP(nth(1, xs.0)) != nil)
+        return (k > 0 && (xaBeX64PeepLocalLblP(nth(1, xs.0))) != nil)
     } else if k >= 2 {
         return nil
     } else if xaBeX64ShMovInfo(xs.0) == nil {
@@ -923,7 +923,7 @@ func xaBeX64JrfRw(_ iv: Any?, _ i: Any?, _ n: Any?, _ pm: Any?, _ acc: Any?) -> 
             }())
             if (r != nil &&
                 !(jf == "bad") &&
-                xaBeX64JrfAllP(jf, r) != nil &&
+                (xaBeX64JrfAllP(jf, r)) != nil &&
                 !(r == 4) &&
                 !(r == 5) &&
                 !(r == 11)) {
@@ -1017,7 +1017,7 @@ func xaBeX64RtcEpi(_ xs: Any?, _ k: Any?, _ acc: Any?) -> Any? {
             return (r == 3 || r == 12 || r == 13 || r == 14 || r == 15)
         }())) {
         return xaBeX64RtcEpi(xs.1, k + 1, (xs.0, acc))
-    } else if (xaBeX64RtcIns3P(xs.0, 1, 4, 5) != nil &&
+    } else if ((xaBeX64RtcIns3P(xs.0, 1, 4, 5)) != nil &&
         pairp(xs.1) &&
         (nth(1, xs)).0 == 19 &&
         nth(1, nth(1, xs)) == 5 &&
@@ -1035,7 +1035,7 @@ func xaBeX64RtcEpi(_ xs: Any?, _ k: Any?, _ acc: Any?) -> Any? {
 /// `lea`) or catch-frame push (tail-call conversion declined).
 func xaBeX64SteadyPrescan(_ xs: Any?, _ prev: Any?, _ stubs: Any?, _ jccs: Any?, _ flags: Any?) -> Any? {
     if xs == nil {
-        if (pairp(jccs) && pairp(stubs) && xaBeX64ShAnyKeyP(jccs, xaBeX64ShPutKeys(stubs, [:])) != nil) {
+        if (pairp(jccs) && pairp(stubs) && (xaBeX64ShAnyKeyP(jccs, xaBeX64ShPutKeys(stubs, [:]))) != nil) {
             return flags | 1
         } else {
             return flags
@@ -1047,7 +1047,7 @@ func xaBeX64SteadyPrescan(_ xs: Any?, _ prev: Any?, _ stubs: Any?, _ jccs: Any?,
             return xaBeX64SteadyPrescan(
                 xs.1,
                 ins,
-                ((xaBeX64PeepLocalLblP(nth(1, ins)) != nil && xaBeX64ShStubListP(xs.1, 0) != nil) ? (nth(1, ins), stubs) : stubs),
+                (((xaBeX64PeepLocalLblP(nth(1, ins))) != nil && (xaBeX64ShStubListP(xs.1, 0)) != nil) ? (nth(1, ins), stubs) : stubs),
                 jccs,
                 flags
             )
@@ -1059,8 +1059,8 @@ func xaBeX64SteadyPrescan(_ xs: Any?, _ prev: Any?, _ stubs: Any?, _ jccs: Any?,
                 ({
                     if (pairp(prev) &&
                         xaBeX64ShFlagSrcMask(prev) >= 0 &&
-                        xaBeX64PeepLocalLblP(nth(2, ins)) != nil &&
-                        xaBeX64ShHotArmP(prev, nth(1, ins)) != nil) {
+                        (xaBeX64PeepLocalLblP(nth(2, ins))) != nil &&
+                        (xaBeX64ShHotArmP(prev, nth(1, ins))) != nil) {
                         return (nth(2, ins), jccs)
                     } else {
                         return jccs
@@ -1074,7 +1074,11 @@ func xaBeX64SteadyPrescan(_ xs: Any?, _ prev: Any?, _ stubs: Any?, _ jccs: Any?,
             let f2 = ({
                 if ((f1 & 2) == 0 &&
                     xaBeX64TcoRtOkP(tgt) != nil &&
-                    (xaBeX64RtcEpi(((pairp(xs.1) && xaBeX64RtcMvClearP(nth(1, xs)) != nil) ? xs.1.1 : xs.1), 0, nil)) != nil) {
+                    (xaBeX64RtcEpi(
+                        ((pairp(xs.1) && (xaBeX64RtcMvClearP(nth(1, xs))) != nil) ? xs.1.1 : xs.1),
+                        0,
+                        nil
+                    )) != nil) {
                     return f1 | 2
                 } else {
                     return f1
@@ -1145,9 +1149,9 @@ func xaBeX64RtTailcallAnyP(_ xs: Any?) -> Any? {
     } else if ({
         let ins = xs.0
         return (ins.0 == 9 &&
-            xaBeX64TcoRtOkP(nth(1, ins)) != nil &&
+            (xaBeX64TcoRtOkP(nth(1, ins))) != nil &&
             ({
-                let r1 = ((pairp(xs.1) && xaBeX64RtcMvClearP(nth(1, xs)) != nil) ? xs.1.1 : xs.1)
+                let r1 = ((pairp(xs.1) && (xaBeX64RtcMvClearP(nth(1, xs))) != nil) ? xs.1.1 : xs.1)
                 return (xaBeX64RtcEpi(r1, 0, nil)) != nil
             }()))
     }()) != nil {
@@ -1163,8 +1167,8 @@ func xaBeX64RtTailcall(_ xs: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let ins = xs.0
-        if (ins.0 == 9 && xaBeX64TcoRtOkP(nth(1, ins)) != nil) {
-            let r1 = ((pairp(xs.1) && xaBeX64RtcMvClearP(nth(1, xs)) != nil) ? xs.1.1 : xs.1)
+        if (ins.0 == 9 && (xaBeX64TcoRtOkP(nth(1, ins))) != nil) {
+            let r1 = ((pairp(xs.1) && (xaBeX64RtcMvClearP(nth(1, xs))) != nil) ? xs.1.1 : xs.1)
             let ep = xaBeX64RtcEpi(r1, 0, nil)
             if ep == nil {
                 return xaBeX64RtTailcall(xs.1, (ins, acc))
@@ -1259,7 +1263,7 @@ private func xaBeX64GsReachWalk(_ iv: Any?, _ n: Any?, _ lblPos: Any?, _ i: Any?
             } else {
                 return xaBeX64GsReachOkP(iv, n, lblPos, wl, seen, b1)
             }
-        } else if (op == 21 || (op == 75 && xaBeX64ShPauseExitP(iv, i) != nil)) {
+        } else if (op == 21 || (op == 75 && (xaBeX64ShPauseExitP(iv, i)) != nil)) {
             return xaBeX64GsReachOkP(iv, n, lblPos, wl, seen, b1)
         } else if op == 60 {
             return nil
@@ -1275,7 +1279,7 @@ func xaBeX64GsPushes(_ iv: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else if xaBeX64GsPushRbpP(iv[i]) != nil {
-        if ((i + 1) < n && xaBeX64RtcIns3P(iv[i + 1], 1, 5, 4) != nil) {
+        if ((i + 1) < n && (xaBeX64RtcIns3P(iv[i + 1], 1, 5, 4)) != nil) {
             return xaBeX64GsPushes(iv, i + 1, n, (i, acc))
         } else {
             return -1
@@ -1335,7 +1339,7 @@ private func xaBeX64GsFlagsWalk(_ iv: Any?, _ n: Any?, _ lblPos: Any?, _ i: Any?
             } else {
                 return xaBeX64GsFlagsDeadP(iv, n, lblPos, wl, seen, b1)
             }
-        } else if (op == 21 || (op == 75 && xaBeX64ShPauseExitP(iv, i) != nil)) {
+        } else if (op == 21 || (op == 75 && (xaBeX64ShPauseExitP(iv, i)) != nil)) {
             return xaBeX64GsFlagsDeadP(iv, n, lblPos, wl, seen, b1)
         } else {
             let u = xaBeX64LvStep(ins, 0, nil, nil, nil, 61759)
@@ -1359,9 +1363,9 @@ func xaBeX64GsClobberOkP(_ ps: Any?, _ iv: Any?, _ n: Any?, _ lblPos: Any?) -> A
         let lc = xaBeX64GsLocalClobber(iv, ps.0, n, nil, nil, 24)
         if lc == "live" {
             return nil
-        } else if (!(lc == "dead") && !(xaBeX64ShDeadP(iv, n, lblPos, "reg", 11, nil, [ps.0], [:], 512) != nil)) {
+        } else if (!(lc == "dead") && !((xaBeX64ShDeadP(iv, n, lblPos, "reg", 11, nil, [ps.0], [:], 512)) != nil)) {
             return nil
-        } else if (!(lc == "dead") && !(xaBeX64GsFlagsDeadP(iv, n, lblPos, [ps.0], [:], 512) != nil)) {
+        } else if (!(lc == "dead") && !((xaBeX64GsFlagsDeadP(iv, n, lblPos, [ps.0], [:], 512)) != nil)) {
             return nil
         } else {
             return xaBeX64GsClobberOkP(ps.1, iv, n, lblPos)
@@ -1436,8 +1440,8 @@ func xaBeX64GsPrecheck(_ xs: Any?) -> Any? {
         return (pairp(xs.1) &&
             pairp(xs.1.1) &&
             pairp(xs.1.1.1) &&
-            xaBeX64GsFastGuardP(xs.0, nth(1, xs), nth(2, xs)) != nil &&
-            !(xaBeX64GsPushRbpP(nth(3, xs)) != nil) &&
+            (xaBeX64GsFastGuardP(xs.0, nth(1, xs), nth(2, xs))) != nil &&
+            !((xaBeX64GsPushRbpP(nth(3, xs))) != nil) &&
             xaBeX64GsHasPushP(xs.1.1.1) != nil)
     }
 }
@@ -1460,8 +1464,8 @@ func xaBeX64GsPushRbpP(_ ins: Any?) -> Any? {
 
 /// True when `a b c` are the 3-instruction fast stack guard `mov r11, gs:[504]; cmp rsp, r11; jbe rt_sb_stack_err`.
 func xaBeX64GsFastGuardP(_ a: Any?, _ b: Any?, _ c: Any?) -> Any? {
-    return (xaBeX64RtcIns3P(a, 70, 11, 504) != nil &&
-        xaBeX64RtcIns3P(b, 22, 4, 11) != nil &&
+    return ((xaBeX64RtcIns3P(a, 70, 11, 504)) != nil &&
+        (xaBeX64RtcIns3P(b, 22, 4, 11)) != nil &&
         c.0 == 5 &&
         nth(2, c) == "rt_sb_stack_err" &&
         nth(1, c) == "be")
@@ -1506,10 +1510,10 @@ func xaBeX64GsTrapsOnlyP(_ xs: Any?) -> Any? {
 /// True when `xs` starts with a trap frame `(18 5) (1 5 4) (9 trap) (75)` calling a noreturn runtime trap.
 func xaBeX64FgsTrapFrameP(_ xs: Any?) -> Any? {
     return (pairp(xs.1) &&
-        xaBeX64RtcIns3P(nth(1, xs), 1, 5, 4) != nil &&
+        (xaBeX64RtcIns3P(nth(1, xs), 1, 5, 4)) != nil &&
         pairp(xs.1.1) &&
         (nth(2, xs)).0 == 9 &&
-        xaBeX64GcdNoreturnLblP(nth(1, nth(2, xs))) != nil &&
+        (xaBeX64GcdNoreturnLblP(nth(1, nth(2, xs)))) != nil &&
         pairp(xs.1.1.1) &&
         (nth(3, xs)).0 == 75)
 }
@@ -1542,8 +1546,8 @@ func xaBeX64GuardSinkCfg(_ ir: Any?) -> Any? {
         let n = Int64(iv.count)
         let g0 = xaBeX64GsSkipLbls(iv, 0, n)
         if !((g0 + 3) < n &&
-            xaBeX64GsFastGuardP(iv[g0], iv[g0 + 1], iv[g0 + 2]) != nil &&
-            !(xaBeX64GsPushRbpP(iv[g0 + 3]) != nil)) {
+            (xaBeX64GsFastGuardP(iv[g0], iv[g0 + 1], iv[g0 + 2])) != nil &&
+            !((xaBeX64GsPushRbpP(iv[g0 + 3])) != nil)) {
             return ir
         } else {
             let ps = xaBeX64GsPushes(iv, g0 + 3, n, nil)
@@ -1551,8 +1555,8 @@ func xaBeX64GuardSinkCfg(_ ir: Any?) -> Any? {
                 return ir
             } else {
                 let lblPos = xaBeX64ShBodyLblPos(iv, g0 + 3, n, [:])
-                if (xaBeX64GsReachOkP(iv, n, lblPos, [g0 + 3], [:], 4096) != nil &&
-                    xaBeX64GsClobberOkP(ps, iv, n, lblPos) != nil) {
+                if ((xaBeX64GsReachOkP(iv, n, lblPos, [g0 + 3], [:], 4096)) != nil &&
+                    (xaBeX64GsClobberOkP(ps, iv, n, lblPos)) != nil) {
                     return xaBeX64GsRebuild(iv, 0, n, g0, nil)
                 } else {
                     return ir
@@ -1663,7 +1667,7 @@ private func xaBeX64NzcFixBitsP(_ v: Any?, _ defs: Any?, _ valtbl: Any?) -> Any?
     let fs = (pairp(vt) ? nth(2, vt) : nil)
     let pd = (p == nil ? nil : defs[p])
     return (p != nil &&
-        (xaAirVHasFactP(fs, "fix") != nil || (pd != nil && String(xaAirInstOp(pd)) == "l.fix.word")))
+        ((xaAirVHasFactP(fs, "fix")) != nil || (pd != nil && String(xaAirInstOp(pd)) == "l.fix.word")))
 }
 
 /// True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)`,
@@ -1722,7 +1726,7 @@ private func xaBeX64NzcScan(_ insts: Any?, _ i: Any?, _ n: Any?, _ v: Any?, _ k:
                 nzs,
                 res.merging([xaAirVDstName(d): true]) { _, new in new }
             )
-        } else if xaBeX64NzcDiffP(ins, v, k, vFixP) != nil {
+        } else if (xaBeX64NzcDiffP(ins, v, k, vFixP)) != nil {
             return xaBeX64NzcScan(
                 insts,
                 i + 1,
@@ -1776,7 +1780,7 @@ private func xaBeX64NzcBlk(_ blks: Any?, _ i: Any?, _ defs: Any?, _ refs: Any?, 
             sn,
             vk.0,
             vk.1,
-            (vk.1 == 0 && xaBeX64NzcFixBitsP(vk.0, defs, valtbl) != nil),
+            (vk.1 == 0 && (xaBeX64NzcFixBitsP(vk.0, defs, valtbl)) != nil),
             res
         )
     }
@@ -1825,11 +1829,11 @@ private func xaBeX64NzcBlks(_ blks: Any?, _ i: Any?, _ n: Any?, _ defs: Any?, _ 
 private func xaBeX64NzcHasCtzP(_ blks: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return nil
-    } else if xaBeX64NzcInstsCtzP(
+    } else if (xaBeX64NzcInstsCtzP(
         xaAirBlkInsts(xaAirVBlkAt(blks, i)),
         0,
         xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blks, i)))
-    ) != nil {
+    )) != nil {
         return true
     } else {
         return xaBeX64NzcHasCtzP(blks, i + 1, n)
@@ -1853,7 +1857,7 @@ private func xaBeX64NzcInstsCtzP(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
 func xaBeX64NzCtzMap(_ airFn: Any?) -> Any? {
     let blks = xaAirFnBlocks(airFn)
     let n = xaAirVNblks(blks)
-    if (n == 0 || !(xaBeX64NzcHasCtzP(blks, 0, n) != nil)) {
+    if (n == 0 || !((xaBeX64NzcHasCtzP(blks, 0, n)) != nil)) {
         return nil
     } else {
         let refs = xaBeX64NzcRefs(xaBeX64NzcAllForms(blks, 0, n, nil), [:])
@@ -1959,7 +1963,7 @@ private func xaBeX64RmwFindOp(_ insts: Any?, _ k: Any?, _ n: Any?, _ w: Any?, _ 
         return -1
     } else if xaBeX64RmwOp(xaAirVInstAt(insts, k), w) > 0 {
         return k
-    } else if xaBeX64RmwPureP(xaAirVInstAt(insts, k)) != nil {
+    } else if (xaBeX64RmwPureP(xaAirVInstAt(insts, k))) != nil {
         return xaBeX64RmwFindOp(insts, k + 1, n, w, fuel - 1)
     } else {
         return -1
@@ -1995,7 +1999,7 @@ private func xaBeX64RmwAt(_ insts: Any?, _ i: Any?, _ n: Any?, _ ctx: Any?, _ m:
     if !(pairp(ds) &&
         ds.1 == nil &&
         String(xaAirVDstType(ds.0)) == "i64" &&
-        xaBeX64RmwMemP(ld, "l.load", nil, nil) != nil) {
+        (xaBeX64RmwMemP(ld, "l.load", nil, nil)) != nil) {
         return m
     } else {
         let w = xaAirVDstName(ds.0)
@@ -2011,16 +2015,16 @@ private func xaBeX64RmwAt(_ insts: Any?, _ i: Any?, _ n: Any?, _ ctx: Any?, _ m:
         let bg = xaBeX64RmwGpr(nth(1, args), ctx)
         let ig = xaBeX64RmwGpr(nth(2, args), ctx)
         if !(s != nil &&
-            xaBeX64RmwMemP(s, "l.store", p, o) != nil &&
+            (xaBeX64RmwMemP(s, "l.store", p, o)) != nil &&
             xaAirVOpTag(sv) == "var" &&
             xaAirVOpArg1(sv) == nw &&
             xaBeX64UseCnt(ctx[8], nw) == 1 &&
-            (xaBeX64SibRegsOkP(bg, ig) != nil || xaBeX64SibRegsOkP(ig, bg) != nil)) {
+            ((xaBeX64SibRegsOkP(bg, ig)) != nil || (xaBeX64SibRegsOkP(ig, bg)) != nil)) {
             return m
         } else {
             let aargs = xaAirInstArgs(a)
             let x = ((xaAirVOpTag(aargs.0) == "var" && xaAirVOpArg1(aargs.0) == w) ? nth(1, aargs) : aargs.0)
-            let swap = !(xaBeX64SibRegsOkP(bg, ig) != nil)
+            let swap = !((xaBeX64SibRegsOkP(bg, ig)) != nil)
             if !(xaAirVOpTag(x) == "var" ||
                 (xaAirVOpTag(x) == "imm-i" && xaBeX64I32Fits(xaAirVOpArg1(x)) != nil)) {
                 return m
@@ -2142,7 +2146,7 @@ func xaBeX64PredAdd(_ b: Any?, _ ss: Any?, _ acc: [AnyHashable: Any]) -> [AnyHas
 /// Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 func xaBeX64FtAlignM(_ ord: Any?, _ blks: Any?, _ bmap: Any?, _ alignM: Any?) -> Any? {
     let nb = xaAirVNblks(blks)
-    if (nb <= 1 || !(xaBeX64BlksHasLhP(blks, 1, nb) != nil)) {
+    if (nb <= 1 || !((xaBeX64BlksHasLhP(blks, 1, nb)) != nil)) {
         return alignM
     } else {
         return xaBeX64FtAlignLoop(ord, nil, xaBeX64PredSets(blks, 0, nb, bmap, [:]), alignM)
@@ -2441,7 +2445,7 @@ func xaBeX64GcdMarkTraps(_ xs: Any?, _ prevTrapP: Any?, _ acc: Any?) -> Any? {
         if (prevTrapP != nil && op == 75) {
             return xaBeX64GcdMarkTraps(xs.1, nil, ([46, 0], acc))
         } else {
-            return xaBeX64GcdMarkTraps(xs.1, (op == 9 && xaBeX64GcdNoreturnLblP(nth(1, ins)) != nil), (ins, acc))
+            return xaBeX64GcdMarkTraps(xs.1, (op == 9 && (xaBeX64GcdNoreturnLblP(nth(1, ins))) != nil), (ins, acc))
         }
     }
 }
@@ -2587,7 +2591,7 @@ func xaBeX64GcdSeedBack(_ blks: Any?, _ i: Any?, _ nb: Any?, _ lblM: Any?, _ m: 
             i + 1,
             nb,
             lblM,
-            (xaBeX64GcdHasBackP(b[2], i, lblM) != nil ? m.merging([i: true]) { _, new in new } : m)
+            ((xaBeX64GcdHasBackP(b[2], i, lblM)) != nil ? m.merging([i: true]) { _, new in new } : m)
         )
     }
 }
@@ -2616,7 +2620,7 @@ func xaBeX64GcdLoopSweep(_ blks: Any?, _ i: Any?, _ nb: Any?, _ lblM: Any?, _ in
     } else {
         let b = blks[i]
         let reach = ((b[3] != nil && (i + 1) < nb && (inLoop.index(forKey: i + 1) != nil)) ||
-            xaBeX64GcdSuccInLoopP(b[2], lblM, inLoop) != nil)
+            (xaBeX64GcdSuccInLoopP(b[2], lblM, inLoop)) != nil)
         if reach != nil {
             return xaBeX64GcdLoopSweep(blks, i - 1, nb, lblM, inLoop.merging([i: true]) { _, new in new }, true)
         } else {
@@ -2658,7 +2662,7 @@ func xaBeX64GcdMaxLoopPlan(_ blks: Any?, _ i: Any?, _ nb: Any?, _ inLoop: Any?, 
 
 /// Compute a loop-safe prologue GC count floor so hot loops never execute per-iteration `[rbp-8]` count stores.
 func xaBeX64GcdSafeFloor(_ bodyGcd: Any?, _ coldIdx: Any?, _ plan: Any?, _ fl: Any?, _ nTot: Any?) -> Any? {
-    if !(xaBeX64GcdHasHotPlanP(plan, coldIdx) != nil) {
+    if !((xaBeX64GcdHasHotPlanP(plan, coldIdx)) != nil) {
         return fl
     } else {
         let hb = xaBeX64GcdHotBlks(bodyGcd, 0, coldIdx, plan, 0, 0, nil, nil, nil, [:], nil)

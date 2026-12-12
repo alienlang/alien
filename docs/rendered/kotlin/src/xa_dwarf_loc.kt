@@ -1207,7 +1207,7 @@ fun xaDwlApplyLoads(mask: Any?, slots: Any?, loads: Any?, a64: Any?): Any? {
         val r = ld.first
         val d = ld.second
         val m1 = mask and xaDwlNot(xaDwlBit(r), a64)
-        val m2 = if (xaDwlSlotHasP(slots, d) != null) m1 or xaDwlBit(r) else m1
+        val m2 = if ((xaDwlSlotHasP(slots, d)) != null) m1 or xaDwlBit(r) else m1
         return xaDwlApplyLoads(m2, slots, loads.second, a64)
     }
 }
@@ -1302,7 +1302,7 @@ fun xaDwlStepInst(st: Any?, s: Any?, off: Any?, rel: Any?, nxt: Any?, pk: Any?, 
     val x16o = st[1]
     val x17o = st[2]
     val setupP = kind == 5L
-    val tdP = (!(setupP != null) && xaDwlFrameTeardownP(pk, a64) != null)
+    val tdP = (!(setupP != null) && (xaDwlFrameTeardownP(pk, a64)) != null)
     val fp1 = run {
         when {
             setupP != null -> {
@@ -1480,7 +1480,7 @@ fun xaDwlHomeValidP(home: Any?, p: Any?): Any? {
 // else lowest GPR, else first frame slot, else nil.
 fun xaDwlPickHome(curHome: Any?, p: Any?, a64: Any?): Any? {
     when {
-        xaDwlHomeValidP(curHome, p) != null -> {
+        (xaDwlHomeValidP(curHome, p)) != null -> {
             return curHome
         }
         else -> {
@@ -1635,7 +1635,7 @@ fun xaDwlFnLocsJtInv(s: Any?, off: Any?, fnlen: Any?, n: Any?, a64: Any?, jtRels
             val decs = dec.second
             val tlist0 = xaDwcFnTargets(decs, fnlen, null, a64)
             val tlist = xaDwcDedup(xaDwcIsort(append(tlist0, jtRels)), -1L, null)
-            if (!(xaDwcFnCheckTargets(s, off, off + fnlen, off, tlist, a64) != null)) {
+            if (!((xaDwcFnCheckTargets(s, off, off + fnlen, off, tlist, a64)) != null)) {
                 return null
             } else {
                 val tgts = xaDwlTargetCounts(tlist, emptyMap())
@@ -1681,7 +1681,7 @@ fun xaDwlDwreg(r: Any?, a64: Any?): Any? {
 
 // True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`).
 fun xaDwlPtrTypeP(ty: Any?): Any? {
-    return (stringp(ty) && (xaDwPrefixP(ty, "struct:") != null || xaDwPrefixP(ty, "data:") != null))
+    return (stringp(ty) && ((xaDwPrefixP(ty, "struct:")) != null || (xaDwPrefixP(ty, "data:")) != null))
 }
 
 // Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
@@ -1772,7 +1772,7 @@ fun xaDwlCuParams(fs: Any?, funs: Any?, ftypes: Any?, img: Any?, vb: Any?, m: An
         return Pair(m, xaDwJoin(reverse(loc)))
     } else {
         val f = fs.first
-        val rec = if (f[3] != null && f[6] == 0L && !(xaDwlF64FnP(f[2], ftypes) != null)) xaSbGetVal(f[2], funs) else null
+        val rec = if (f[3] != null && f[6] == 0L && !((xaDwlF64FnP(f[2], ftypes)) != null)) xaSbGetVal(f[2], funs) else null
         val names = if (rec == null) null else xaDwlParams(rec)
         if (names == null) {
             return xaDwlCuParams(fs.second, funs, ftypes, img, vb, m, pos, loc, a64)
@@ -2395,9 +2395,9 @@ fun xaDwlJtAddrs(lbls: Any?, tbl: Any?, lo: Any?, hi: Any?, acc: Any?): Any? {
     } else {
         val l = lbls.first
         if (stringp(l) &&
-            (xaDwPrefixP(l, "xjta_") != null ||
-                xaDwPrefixP(l, "xjtd_") != null ||
-                xaDwPrefixP(l, "xjtb_") != null)) {
+            ((xaDwPrefixP(l, "xjta_")) != null ||
+                (xaDwPrefixP(l, "xjtd_")) != null ||
+                (xaDwPrefixP(l, "xjtb_")) != null)) {
             val a = xaDwLblAddr(tbl[l])
             return xaDwlJtAddrs(
                 lbls.second,
@@ -2488,7 +2488,7 @@ fun xaDwlLocalEndOff(s: Any?, off: Any?, fnlen: Any?, i: Any?, startOff: Any?, t
                         k == 0L -> {
                             return nxt
                         }
-                        if (a64 != null) xaDwlA64FpStoreP(w, xloc.second, x16o, x17o, null) else xaDwlX64FpStoreP(s, off + i, off + nxt, xloc.second, null) != null -> {
+                        (if (a64 != null) xaDwlA64FpStoreP(w, xloc.second, x16o, x17o, null) else xaDwlX64FpStoreP(s, off + i, off + nxt, xloc.second, null)) != null -> {
                             return i
                         }
                         else -> {
@@ -2595,7 +2595,7 @@ fun xaDwlMemWrittenP(s: Any?, off: Any?, fnlen: Any?, cur: Any?, soff: Any?, `va
             return null
         } else {
             val pk = if (a64 != null) xaDwaDecode(s, off + prel, off + fnlen) else xaDwcDecode(s, off + prel, off + fnlen)
-            if (pk == 0L || xaDwlFrameTeardownP(pk, a64) != null) {
+            if (pk == 0L || (xaDwlFrameTeardownP(pk, a64)) != null) {
                 return null
             } else {
                 val w = if (a64 != null) xaDwaWord(s, off + prel) else 0L
@@ -2605,14 +2605,14 @@ fun xaDwlMemWrittenP(s: Any?, off: Any?, fnlen: Any?, cur: Any?, soff: Any?, `va
                     (k == 0L || k == 3L || k == 4L) -> {
                         return null
                     }
-                    run {
+                    (run {
                         if (a64 != null) {
                             val xo = xaDwlA64PrevX1617(s, off, prel, tcnt, nofall, pmap)
                             xaDwlA64FpStoreP(w, `val`, xo.first, xo.second, true)
                         } else {
                             xaDwlX64FpStoreP(s, off + prel, off + cur, `val`, true)
                         }
-                    } != null -> {
+                    }) != null -> {
                         return true
                     }
                     else -> {
@@ -2662,7 +2662,7 @@ fun xaDwlTryOneVar(rec: Any?, fstarts: Any?, flo: Any?, fhi: Any?, img: Any?, vb
             val off = flo - vb
             val fnlen = fhi - flo
             val prel = if (mapp(pmap)) pmap[soff] else null
-            val wOk = if (xloc.first == "mem") xaDwlMemWrittenP(img, off, fnlen, soff, soff, xloc.second, tcnt, nofall, pmap, a64, 4L) else (numberp(prel) && xaDwlInstWritesLocP(img, off + prel, off + soff, xloc, a64) != null)
+            val wOk = if (xloc.first == "mem") xaDwlMemWrittenP(img, off, fnlen, soff, soff, xloc.second, tcnt, nofall, pmap, a64, 4L) else (numberp(prel) && (xaDwlInstWritesLocP(img, off + prel, off + soff, xloc, a64)) != null)
             if (!(wOk != null)) {
                 return null
             } else {
@@ -2832,7 +2832,7 @@ fun xaDwlParamTypeKey(ty: Any?): Any? {
     when {
         stringp(ty) -> {
             val s = stringDowncase(ty)
-            if (xaDwPrefixP(s, "struct:") != null || xaDwPrefixP(s, "data:") != null) {
+            if ((xaDwPrefixP(s, "struct:")) != null || (xaDwPrefixP(s, "data:")) != null) {
                 return s
             } else {
                 return "val"
@@ -2912,7 +2912,7 @@ fun xaDwlCuAll(fs: Any?, funs: Any?, ftypes: Any?, img: Any?, vb: Any?, fnLocals
         val flo = f[0]
         val fhi = f[1]
         val jts1 = xaDwsSkipBelow(jts, flo)
-        val rec = if (funs != null && f[3] != null && f[6] == 0L && !(xaDwlF64FnP(f[2], ftypes) != null)) xaSbGetVal(f[2], funs) else null
+        val rec = if (funs != null && f[3] != null && f[6] == 0L && !((xaDwlF64FnP(f[2], ftypes)) != null)) xaSbGetVal(f[2], funs) else null
         val pnames = if (rec == null) null else xaDwlParams(rec)
         val ptys = if (pnames == null) null else xaDwlFnPtypes(f[2], ftypes)
         val im = if (pnames == null) Pair(0L, 0L) else xaDwlFnInv(f[2], rec, pnames)

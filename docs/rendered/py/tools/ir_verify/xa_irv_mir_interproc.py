@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 223 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from collections.abc import Sequence
 # Alien semantics helpers used below
@@ -2566,7 +2566,6 @@ def xav_a64_arg_read_mask(ins: list[Any]) -> int:
 # True when `imap[i..i+13)` (inside `[i, e)`) is the exact AArch64 `h.catch-ret` save/restore bracket around
 # `rt_arena_unwind_to` (`stp-pre` x0..x7 + x9/x30, `ldr-x 0 9 8; mov-rr 1 9; bl rt_arena_unwind_to`, `ldp-post` back),
 # which preserves `x0..x7` identically without consuming dead argument lanes.
-# local
 def xav_a64_arena_uw_bracket_p(imap: list[Any], i: int, e: int) -> bool:
     return (
         al_bool((al_wrap((i + 13)) <= e)) and
@@ -2667,19 +2666,71 @@ def xav_a64_arg_xfer_use(imap: list[Any], s: int, i: int, ins: list[Any], op: An
     else:
         return 0
 
+# Return the bitmask of `x1..x7` saved by an ISR prologue store `ins = imap[i]` whose private frame slot is only
+# restored verbatim in pure epilogue tails (never read/aliased in the body, no `[x28 + 216]` MV count store).
+# local
+def xav_a64_arg_pro_skip(imap: list[Any], i: int, ins: list[Any], bmap: list[Any], l2b: XaiStrIntMap) -> int:
+    op = head(ins)
+    n = al_len(imap)
+    if ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and
+        al_equal(xav_i2(ins), 29) and
+        al_truthy(fixnump(xav_i1(ins))) and
+        al_truthy(fixnump(xav_i3(ins)))):
+        r = xav_i1(ins)
+        sl = xav_i3(ins)
+        if ((r >= 1) and
+            (r <= 7) and
+            (sl >= -4096) and
+            (sl <= -8) and
+            al_truthy(xav_a64_reg_slot_ok_p(imap, 0, n, i, sl, r, None, 0, bmap, l2b))):
+            return xav_bit(r)
+        else:
+            return 0
+    elif (al_eq(op, sym("stp-off")) and
+        al_equal(xav_i3(ins), 29) and
+        al_truthy(fixnump(xav_i1(ins))) and
+        al_truthy(fixnump(xav_i2(ins))) and
+        al_truthy(fixnump(xav_i4(ins))) and
+        (not al_equal(xav_i1(ins), xav_i2(ins)))):
+        r1 = xav_i1(ins)
+        r2 = xav_i2(ins)
+        sl = al_wrap((8 * xav_i4(ins)))
+        m1 = (
+            xav_bit(r1)
+            if ((r1 >= 1) and
+                (r1 <= 7) and
+                (sl >= -4096) and
+                (sl <= -8) and
+                al_truthy(xav_a64_reg_slot_ok_p(imap, 0, n, i, sl, r1, None, 0, bmap, l2b)))
+            else 0
+        )
+        m2 = (
+            xav_bit(r2)
+            if ((r2 >= 1) and
+                (r2 <= 7) and
+                (al_wrap((sl + 8)) >= -4096) and
+                (al_wrap((sl + 8)) <= -8) and
+                al_truthy(xav_a64_reg_slot_ok_p(imap, 0, n, i, al_wrap((sl + 8)), r2, None, 0, bmap, l2b)))
+            else 0
+        )
+        return (m1 | m2)
+    else:
+        return 0
+
 # Argument summary of AArch64 block `imap[i..e)` (start `s`): (values use def callees), `use` the x0..x7 it reads before
 # writing them, `def` those it writes (a call all eight) and `callees` its `(user-target . available-mask)` calls and
 # tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one; a verified
-# `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`).
+# `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`; pure ISR prologue saves of `x1..x7`
+# in block 0 restored only in epilogue tails do not count as argument reads).
 # local
-def xav_a64_arg_blk(imap: list[Any], s: int, i: int, e: int, l2b: XaiStrIntMap, use: int, def__2: int, cs: list[Any]) -> tuple[int, int, list[Any]]:
+def xav_a64_arg_blk(imap: list[Any], s: int, i: int, e: int, bmap: list[Any], l2b: XaiStrIntMap, entry_p: bool, use: int, def__2: int, cs: list[Any]) -> tuple[int, int, list[Any]]:
     if (i >= e):
         return (use, def__2, cs)
     else:
         ins = al_at(imap, i)
         op = head(ins)
         if (al_eq(op, sym("stp-pre")) and al_truthy(xav_a64_arena_uw_bracket_p(imap, i, e))):
-            return xav_a64_arg_blk(imap, s, al_wrap((i + 13)), e, l2b, use, def__2, cs)
+            return xav_a64_arg_blk(imap, s, al_wrap((i + 13)), e, bmap, l2b, entry_p, use, def__2, cs)
         else:
             avail = (255 & (def__2 ^ -1))
             tgt = (lambda __xar_k: (xav_i1(ins) if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("bl")) else (xav_i2(ins) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) else (xav_i3(ins) if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else None))))(op)
@@ -2692,8 +2743,10 @@ def xav_a64_arg_blk(imap: list[Any], s: int, i: int, e: int, l2b: XaiStrIntMap, 
             )
             tgu = (stringp(tg) and al_bool((not al_truthy(string_eq_at(tg, 0, "rt_")))))
             xu = (0 if al_truthy(tgu) else xav_a64_arg_xfer_use(imap, s, i, ins, op, tgt, rt))
-            u1 = (use | (((xav_a64_arg_read_mask(ins) & 255) | xu) & avail))
-            return xav_a64_arg_blk(imap, s, al_wrap((i + 1)), e, l2b, u1, (
+            pskip = (xav_a64_arg_pro_skip(imap, i, ins, bmap, l2b) if al_truthy(entry_p) else 0)
+            rm = ((xav_a64_arg_read_mask(ins) & 255) & (pskip ^ -1))
+            u1 = (use | ((rm | xu) & avail))
+            return xav_a64_arg_blk(imap, s, al_wrap((i + 1)), e, bmap, l2b, entry_p, u1, (
                 (def__2 | 255)
                 if (al_eq(op, sym("bl")) or al_eq(op, sym("blr")))
                 else (def__2 | (xav_a64_gpr_write_mask(ins) & 255))
@@ -2707,15 +2760,11 @@ def xav_a64_arg_sums(cfg: list[Any], b: int, acc: list[Any]) -> list[Any]:
         return acc
     else:
         imap = nth(0, cfg)
-        br = al_at(nth(1, cfg), b)
-        u, d, cs = xav_a64_arg_blk(imap, head(br), head(br), tail(br), nth(3, cfg), 0, 0, None)
+        bmap = nth(1, cfg)
+        br = al_at(bmap, b)
+        u, d, cs = xav_a64_arg_blk(imap, head(br), head(br), tail(br), bmap, nth(3, cfg), al_bool(al_num_eq(b, 0)), 0, 0, None)
         return xav_a64_arg_sums(cfg, al_wrap((b + 1)), cons(
-            [
-                u,
-                d,
-                xav_a64_x9_succs(imap, nth(1, cfg), b, nth(2, cfg), nth(3, cfg), nth(4, cfg), nth(5, cfg)),
-                cs
-            ],
+            [u, d, xav_a64_x9_succs(imap, bmap, b, nth(2, cfg), nth(3, cfg), nth(4, cfg), nth(5, cfg)), cs],
             acc
         ))
 
@@ -3253,12 +3302,12 @@ def xav_a64_x9_epi_tail_p(imap: list[Any], i: int, n: int, bmap: list[Any], l2b:
         else:
             return None
 
-# True when `ins` is a load from x29-relative `slot` exclusively into `x9` (and not aliasing `x9` with another reg).
+# True when `ins` is a load from x29-relative `slot` exclusively into `reg` (and not aliasing `reg` with another reg).
 # local
-def xav_a64_x9_slot_reload_p(ins: list[Any], slot: int) -> bool:
+def xav_a64_reg_slot_reload_p(ins: list[Any], slot: int, reg: int) -> bool:
     op = head(ins)
     if ((al_eq(op, sym("ldur-x")) or al_eq(op, sym("ldr-x"))) and
-        al_equal(xav_i1(ins), 9) and
+        al_equal(xav_i1(ins), reg) and
         al_equal(xav_i2(ins), 29) and
         al_equal(xav_i3(ins), slot)):
         return True
@@ -3267,9 +3316,9 @@ def xav_a64_x9_slot_reload_p(ins: list[Any], slot: int) -> bool:
         al_truthy(fixnump(xav_i4(ins))) and
         (not al_equal(xav_i1(ins), xav_i2(ins)))):
         return (
-            (al_equal(xav_i1(ins), 9) and al_bool(al_num_eq(al_wrap((8 * xav_i4(ins))), slot))) or
+            (al_equal(xav_i1(ins), reg) and al_bool(al_num_eq(al_wrap((8 * xav_i4(ins))), slot))) or
             (
-                al_equal(xav_i2(ins), 9) and
+                al_equal(xav_i2(ins), reg) and
                 al_bool(al_num_eq(al_wrap((al_wrap((8 * xav_i4(ins))) + 8)), slot))
             )
         )
@@ -3289,54 +3338,59 @@ def xav_a64_any_mem_base(ins: list[Any]) -> int:
         return -1
 
 # True when `imap[i..n)` never escapes `x29` or aliases `[x29 + slot]` via `sp`, only accesses `[x29 + slot]`
-# via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
-# `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
-# Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
+# via epilogue reloads into `reg`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
+# `sp` (`depth` tracks push depth and must return to 0), sees at least one such epilogue reload (`seen-reload`), and
+# for `reg != 9` (ISR callee-saves of `x1..x7`) never stores a multi-value count `[x28 + 216]`.
 # local
-def xav_a64_x9_slot_ok_p(imap: list[Any], i: int, n: int, save_idx: int, slot: int, seen_reload: bool, depth: int, bmap: list[Any], l2b: XaiStrIntMap) -> bool:
+def xav_a64_reg_slot_ok_p(imap: list[Any], i: int, n: int, save_idx: int, slot: int, reg: int, seen_reload: bool, depth: int, bmap: list[Any], l2b: XaiStrIntMap) -> bool:
     if (i >= n):
         return (al_bool(al_num_eq(depth, 0)) if al_truthy(seen_reload) else None)
     elif al_num_eq(i, save_idx):
-        return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, depth, bmap, l2b)
+        return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, depth, bmap, l2b)
     else:
         ins = al_at(imap, i)
         op = head(ins)
         rng = xav_a64_x29_slot_range(ins)
-        if (not (rng is None)):
+        if ((not al_num_eq(reg, 9)) and
+            (al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) and
+            al_equal(xav_i2(ins), 28) and
+            al_equal(xav_i3(ins), 216)):
+            return None
+        elif (not (rng is None)):
             if ((head(rng) < al_wrap((slot + 8))) and (tail(rng) > slot)):
                 return (
                     (
-                        xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, True, depth, bmap, l2b)
+                        xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, True, depth, bmap, l2b)
                         if al_truthy(xav_a64_x9_epi_tail_p(imap, al_wrap((i + 1)), n, bmap, l2b, 4))
                         else None
                     )
-                    if al_truthy(xav_a64_x9_slot_reload_p(ins, slot))
+                    if al_truthy(xav_a64_reg_slot_reload_p(ins, slot, reg))
                     else None
                 )
             else:
-                return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, depth, bmap, l2b)
+                return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, depth, bmap, l2b)
         elif al_eq(op, sym("lbl")):
-            return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, depth, bmap, l2b)
+            return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, depth, bmap, l2b)
         elif ((i < save_idx) and
             (al_equal(ins, [sym("stp-pre"), 29, 30, 31, -2]) or
                 al_equal(ins, [sym("mov-rr"), 29, 31]) or
                 ((al_eq(op, sym("sub-i")) or al_eq(op, sym("sub-i12")) or al_eq(op, sym("sub-ext"))) and
                     al_equal(xav_i1(ins), 31) and
                     al_equal(xav_i2(ins), 31)))):
-            return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, depth, bmap, l2b)
+            return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, depth, bmap, l2b)
         elif ((i > save_idx) and
             al_equal(ins, [sym("mov-rr"), 31, 29]) and
             (al_wrap((i + 2)) < n) and
             al_equal(al_at(imap, al_wrap((i + 1))), [sym("ldp-post"), 29, 30, 31, 2]) and
             al_equal(al_at(imap, al_wrap((i + 2))), [sym("ret")])):
-            return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, depth, bmap, l2b)
+            return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, depth, bmap, l2b)
         elif ((i > save_idx) and
             al_equal(ins, [sym("ldp-post"), 29, 30, 31, 2]) and
             (i > 0) and
             al_equal(al_at(imap, al_wrap((i - 1))), [sym("mov-rr"), 31, 29]) and
             (al_wrap((i + 1)) < n) and
             al_equal(al_at(imap, al_wrap((i + 1))), [sym("ret")])):
-            return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, depth, bmap, l2b)
+            return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, depth, bmap, l2b)
         elif ((i > save_idx) and
             al_eq(op, sym("stp-pre")) and
             al_equal(xav_i3(ins), 31) and
@@ -3345,7 +3399,7 @@ def xav_a64_x9_slot_ok_p(imap: list[Any], i: int, n: int, save_idx: int, slot: i
             (not al_equal(xav_i2(ins), 29)) and
             (not al_equal(xav_i1(ins), 31)) and
             (not al_equal(xav_i2(ins), 31))):
-            return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, al_wrap((depth + 1)), bmap, l2b)
+            return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, al_wrap((depth + 1)), bmap, l2b)
         elif ((i > save_idx) and
             (depth > 0) and
             al_eq(op, sym("ldp-post")) and
@@ -3355,7 +3409,7 @@ def xav_a64_x9_slot_ok_p(imap: list[Any], i: int, n: int, save_idx: int, slot: i
             (not al_equal(xav_i2(ins), 29)) and
             (not al_equal(xav_i1(ins), 31)) and
             (not al_equal(xav_i2(ins), 31))):
-            return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, al_wrap((depth - 1)), bmap, l2b)
+            return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, al_wrap((depth - 1)), bmap, l2b)
         elif (al_eq(op, sym("stp-pre")) or al_eq(op, sym("ldp-post"))):
             return None
         elif al_truthy(xav_a64_any_mem_p(ins)):
@@ -3368,14 +3422,14 @@ def xav_a64_x9_slot_ok_p(imap: list[Any], i: int, n: int, save_idx: int, slot: i
                 (not al_num_eq((xav_a64_gpr_write_mask(ins) & xav_bit(29)), 0))):
                 return None
             else:
-                return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, depth, bmap, l2b)
+                return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, depth, bmap, l2b)
         elif ((not al_num_eq((xav_a64_gpr_val_read_mask(ins) & (xav_bit(29) | xav_bit(31))), 0)) or
             (not al_num_eq((xav_a64_gpr_write_mask(ins) & xav_bit(29)), 0)) or
             (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("mov-rr")) or al_equal(__xar_k, sym("add-i")) or al_equal(__xar_k, sym("add-i12")) or al_equal(__xar_k, sym("sub-i")) or al_equal(__xar_k, sym("sub-i12")) or al_equal(__xar_k, sym("add-ext")) or al_equal(__xar_k, sym("sub-ext")) else None))(op)) and
                 al_equal(xav_i1(ins), 31))):
             return None
         else:
-            return xav_a64_x9_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, seen_reload, depth, bmap, l2b)
+            return xav_a64_reg_slot_ok_p(imap, al_wrap((i + 1)), n, save_idx, slot, reg, seen_reload, depth, bmap, l2b)
 
 # Index GPR for register-indexed AArch64 loads/stores (`ldr-r*`/`str-r*`), or -1 for all other instructions.
 # local
@@ -3407,7 +3461,7 @@ def xav_a64_x9_blk_eff(imap: list[Any], i: int, e: int, env: XaiStrSet, x10e: bo
         elif (al_truthy(entry_p) and
             (sl >= -4096) and
             (sl <= -8) and
-            al_truthy(xav_a64_x9_slot_ok_p(imap, 0, al_len(imap), i, sl, None, 0, bmap, l2b))):
+            al_truthy(xav_a64_reg_slot_ok_p(imap, 0, al_len(imap), i, sl, 9, None, 0, bmap, l2b))):
             return xav_a64_x9_blk_eff(imap, al_wrap((i + 1)), e, env, x10e, None, bmap, l2b)
         elif (al_truthy(xav_a64_x9_read_p(ins, env)) or
             (al_truthy(x10e) and

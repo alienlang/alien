@@ -197,7 +197,7 @@ func xaBeX64CspSaves(_ ctx: Any?, _ ipos: Any?) -> Any? {
 func xaBeX64PairsMaxRaw(_ pairs: Any?, _ mx: Any?) -> Any? {
     if pairs == nil {
         return mx
-    } else if xaAirRaRawSlotP(nth(1, pairs.0)) != nil {
+    } else if (xaAirRaRawSlotP(nth(1, pairs.0))) != nil {
         return xaBeX64PairsMaxRaw(pairs.1, xaBeX64Max2(mx, nth(1, nth(1, pairs.0))))
     } else {
         return xaBeX64PairsMaxRaw(pairs.1, mx)
@@ -266,7 +266,7 @@ func xaBeX64EmitCspRestoresIn(_ coldP: Any?, _ saves: Any?, _ fr: Any?, _ st: An
             coldP,
             saves.1,
             fr,
-            (xaAirRaGcSlotP(nth(1, sv)) != nil ? xaBeX64EmitIn(coldP, [142, 5, sx.1, 7], st1) : st1)
+            ((xaAirRaGcSlotP(nth(1, sv))) != nil ? xaBeX64EmitIn(coldP, [142, 5, sx.1, 7], st1) : st1)
         )
     }
 }
@@ -520,7 +520,7 @@ func xaBeX64EmitAllocFillPost(_ dstXloc: Any?, _ opHdr: Any?, _ valFillP: Any?, 
         return xaBeX64Emit([0, lfend], __th_12)
     }())
     if (!(valFillP != nil) ||
-        (xaAirVOpTag(opHdr) == "imm-i" && !(xaAirVHdrKindHasValP(xaAirVOpArg1(opHdr) % 256) != nil))) {
+        (xaAirVOpTag(opHdr) == "imm-i" && !((xaAirVHdrKindHasValP(xaAirVOpArg1(opHdr) % 256)) != nil))) {
         return xaBeX64StoreGpr(dstXloc, 0, st7)
     } else {
         return xaBeX64EmitAllocFillWb(dstXloc, opHdr, tmp1, tmp2, tmp3, fillStageOff, st7)
@@ -722,7 +722,7 @@ func xaBeX64SplitCallArgs(_ args: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?
         let targs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
         let tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"]
         if fpOrSimd != nil {
-            if xaAirIntFpArgRegP(nil, fidx) != nil {
+            if (xaAirIntFpArgRegP(nil, fidx)) != nil {
                 let dstReg = nth(fidx, tfp)
                 if tag == "var" {
                     let loc0 = locMap[xaAirRaVmapGet(vmap, xaAirVOpArg1(op))]
@@ -753,7 +753,7 @@ func xaBeX64SplitCallArgs(_ args: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?
                         extras
                     )
                 }
-            } else if !(xaBeX64ExtraArgSlotOkP(eidx, rk) != nil) {
+            } else if !((xaBeX64ExtraArgSlotOkP(eidx, rk)) != nil) {
                 fatalError("x64 call extra-args overflow at slot " + String(eidx))
             } else {
                 return xaBeX64SplitCallArgs(
@@ -800,7 +800,7 @@ func xaBeX64SplitCallArgs(_ args: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?
                 )
             }
         } else {
-            if !(xaBeX64ExtraArgSlotOkP(eidx, "gpr") != nil) {
+            if !((xaBeX64ExtraArgSlotOkP(eidx, "gpr")) != nil) {
                 fatalError("x64 call extra-args overflow at slot " + String(eidx))
             } else {
                 return xaBeX64SplitCallArgs(
@@ -839,7 +839,7 @@ func xaBeX64StoreExtraCallArgsLoop(_ extras: Any?, _ t0: Any?, _ tmp0: Any?, _ l
         let it = extras.0
         let eidx = nth(0, it)
         let rk = nth(1, it)
-        let _chk = (xaBeX64ExtraArgSlotOkP(eidx, rk) != nil ? nil : fatalError("x64 call extra-args overflow at slot " + String(eidx)))
+        let _chk = ((xaBeX64ExtraArgSlotOkP(eidx, rk)) != nil ? nil : fatalError("x64 call extra-args overflow at slot " + String(eidx)))
         let op = nth(2, it)
         let off = 512 + (8 * eidx)
         let st1 = ({
@@ -1125,7 +1125,7 @@ func xaBeX64EmitMvGprRecvCore(_ raLocs: Any?, _ xlocs: Any?, _ liveFlags: Any?, 
 /// Check whether a named AIR vreg has a live RA interval (used to skip storing dead results).
 func xaBeX64VnameLiveP(_ vname: Any?, _ vmap: Any?, _ liveM: Any?) -> Any? {
     let vid = xaAirRaVmapGet(vmap, vname)
-    return (vid != nil && xaBeX64LiveVidP(liveM, vid) != nil)
+    return (vid != nil && (xaBeX64LiveVidP(liveM, vid)) != nil)
 }
 
 /// Partition call return destinations into GPR return lanes and xmm0..xmm7 FP/SIMD parcopy pairs.
@@ -1144,7 +1144,7 @@ func xaBeX64SplitRecvDsts(_ dsts: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?
         let loc = ((rk == "simd" && xaAirRaRawSlotP(loc0) != nil) ? ["simd-slot", nth(1, loc0)] : loc0)
         let tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"]
         if fpOrSimd != nil {
-            if !(xaBeX64FpRetCountOkP(fidx + 1) != nil) {
+            if !((xaBeX64FpRetCountOkP(fidx + 1)) != nil) {
                 fatalError("x64 recv FP overflow: max 8 FP/SIMD return regs, got idx " + String(fidx))
             } else {
                 let np = (liveP != nil ? ((loc, nth(fidx, tfp)), fpPairs) : fpPairs)
@@ -1207,7 +1207,7 @@ func xaBeX64DstsUnusedP(_ dsts: Any?, _ useCntM: Any?) -> Any? {
 /// Destinations a call must receive: a multi-result call whose results after the first are never used receives only
 /// its first result (no MV-marker pre-clear, check or nil fill); `xa-be-x64-mv-post-clear` then clears the marker.
 func xaBeX64MvLiveDsts(_ dsts: Any?, _ useCntM: Any?) -> Any? {
-    if (pairp(dsts) && pairp(dsts.1) && xaBeX64DstsUnusedP(dsts.1, useCntM) != nil) {
+    if (pairp(dsts) && pairp(dsts.1) && (xaBeX64DstsUnusedP(dsts.1, useCntM)) != nil) {
         return [dsts.0]
     } else {
         return dsts
@@ -1286,7 +1286,7 @@ func xaBeX64EmitCallClo(_ dsts: Any?, _ args: Any?, _ locMap: Any?, _ vmap: Any?
     let opClo = args.0
     let cargs = args.1
     let argc = xaListLen(cargs)
-    if (argc <= 6 && xaListLen(dsts) <= 1 && xaBeX64ArgsAllGprP(cargs, valtbl) != nil) {
+    if (argc <= 6 && xaListLen(dsts) <= 1 && (xaBeX64ArgsAllGprP(cargs, valtbl)) != nil) {
         let lslowR = xaBeX64NewLbl(".Lccslw_", st)
         let lslow = lslowR.0
         let ldoneR = xaBeX64NewLbl(".Lccdn_", lslowR.1)

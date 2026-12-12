@@ -29,7 +29,7 @@ private fun xaoStT12AllInP(txt: String, needles: List<String>): Boolean {
         needles == null -> {
             return true
         }
-        xaoStrContainsP(txt, needles.first) != null -> {
+        (xaoStrContainsP(txt, needles.first)) != null -> {
             return xaoStT12AllInP(txt, needles.second)
         }
         else -> {
@@ -45,7 +45,7 @@ private fun xaoStT12NoneInP(txt: String, needles: List<String>): Boolean {
         needles == null -> {
             return true
         }
-        xaoStrContainsP(txt, needles.first) != null -> {
+        (xaoStrContainsP(txt, needles.first)) != null -> {
             return null
         }
         else -> {
@@ -191,9 +191,9 @@ private fun xaoStT12SymNegatives(laws: Any?): Boolean {
 private fun xaoStT12SymGrammar(): Boolean {
     return xaoStReport(
         "t12-sym-type-grammar",
-        (xaoTypeExprPWith(listOf("quote", "ok"), null, null) != null &&
-            xaoTypeExprPWith(listOf("or", listOf("quote", "get"), listOf("quote", "post")), null, null) != null &&
-            xaoTypeExprPWith(
+        ((xaoTypeExprPWith(listOf("quote", "ok"), null, null)) != null &&
+            (xaoTypeExprPWith(listOf("or", listOf("quote", "get"), listOf("quote", "post")), null, null)) != null &&
+            (xaoTypeExprPWith(
                 listOf(
                     "or",
                     listOf("quote", "get"),
@@ -203,9 +203,9 @@ private fun xaoStT12SymGrammar(): Boolean {
                 ),
                 null,
                 null
-            ) != null &&
-            xaoTypeExprPWith(listOf("or", listOf("quote", "ok"), "str"), null, null) != null &&
-            xaoTypeExprPWith(listOf("or", listOf("or", "i64", "str"), "bool"), null, null) != null &&
+            )) != null &&
+            (xaoTypeExprPWith(listOf("or", listOf("quote", "ok"), "str"), null, null)) != null &&
+            (xaoTypeExprPWith(listOf("or", listOf("or", "i64", "str"), "bool"), null, null)) != null &&
             (xaoTypeExprPWith(listOf("quote", null), null, true)) == null &&
             (xaoTypeExprPWith(listOf("quote", true), null, true)) == null &&
             (xaoTypeExprPWith(listOf("quote", 3L), null, true)) == null &&
@@ -331,9 +331,9 @@ private fun xaoStT12VlenNegatives(laws: Any?): Boolean {
         ),
         xaoStReport(
             "t12-vlen-literal-unchanged",
-            (xaoTypeExprPWith(listOf("i64-vec", 0L), null, null) != null &&
-                xaoTypeExprPWith(listOf("i64-vec", 1048576L), null, null) != null &&
-                xaoTypeExprPWith(listOf("vec", "i64", 4L), null, null) != null &&
+            ((xaoTypeExprPWith(listOf("i64-vec", 0L), null, null)) != null &&
+                (xaoTypeExprPWith(listOf("i64-vec", 1048576L), null, null)) != null &&
+                (xaoTypeExprPWith(listOf("vec", "i64", 4L), null, null)) != null &&
                 (xaoTypeExprPWith(listOf("i64-vec", 1048577L), null, true)) == null &&
                 (xaoTypeExprPWith(listOf("i64-vec", -1L), null, true)) == null &&
                 (xaoTypeExprPWith(listOf("i64-vec", "4.0".toDouble()), null, true)) == null),
@@ -351,7 +351,7 @@ fun xaoStTestT12LengthVars(laws: Any?): Boolean {
         xaoStT12Roundtrip("t12-vlen-roundtrip", xaoStT12VlenSrc(), xaoStT12VlenExpected(), 2L, laws),
         xaoStReport(
             "t12-vlen-grammar",
-            (xaoProperListAllP(
+            ((xaoProperListAllP(
                     listOf(
                         listOf("i64-vec", "n"),
                         listOf("!i64-vec", "n"),
@@ -368,8 +368,8 @@ fun xaoStTestT12LengthVars(laws: Any?): Boolean {
                         listOf("!vec", "i64", "n")
                     ),
                     { ty -> xaoTypeExprPWith(ty, tpN, null) }
-                ) != null &&
-                xaoProperListAllP(
+                )) != null &&
+                (xaoProperListAllP(
                     listOf(
                         listOf("i64-vec", "m"),
                         listOf("f64-vec", "m"),
@@ -379,7 +379,7 @@ fun xaoStTestT12LengthVars(laws: Any?): Boolean {
                         listOf("vec", "e", "e")
                     ),
                     { ty -> (xaoTypeExprPWith(ty, tpN, true)) == null }
-                ) != null),
+                )) != null),
             "symbolic lengths accepted only for header-bound binders, never free, never dual-purpose"
         ),
         xaoStT12VlenNegatives(laws)
@@ -457,18 +457,18 @@ fun xaoStTestT12Refinements(laws: Any?): Boolean {
         ),
         xaoStReport(
             "t12-refine-grammar",
-            (xaoTypeExprPWith(listOf("i64", "p", listOf(">=", "p", 1L)), null, null) != null &&
-                xaoTypeExprPWith(
+            ((xaoTypeExprPWith(listOf("i64", "p", listOf(">=", "p", 1L)), null, null)) != null &&
+                (xaoTypeExprPWith(
                     listOf("i64", "p", listOf("and", listOf(">=", "p", 1L), listOf("<=", "p", 65535L))),
                     null,
                     null
-                ) != null &&
-                xaoTypeExprPWith(
+                )) != null &&
+                (xaoTypeExprPWith(
                     listOf("i64", "p", listOf(">=", "p", 1L), listOf("<=", "p", 65535L)),
                     null,
                     null
-                ) != null &&
-                xaoTypeExprPWith(listOf("str", "s", listOf(">", listOf("string-length", "s"), 0L)), null, null) != null &&
+                )) != null &&
+                (xaoTypeExprPWith(listOf("str", "s", listOf(">", listOf("string-length", "s"), 0L)), null, null)) != null &&
                 (xaoTypeExprPWith(listOf("i64", "p"), null, true)) == null &&
                 (xaoTypeExprPWith(listOf("i64", "i64", listOf(">=", "i64", 1L)), null, true)) == null &&
                 (xaoTypeExprPWith(listOf("i64", true, listOf(">=", true, 1L)), null, true)) == null &&
@@ -992,9 +992,9 @@ fun xaoStTestT12ReviewB(laws: Any?, tmpDir: Any?): Boolean {
         ),
         xaoStReport(
             "t12-grammar-caps",
-            (xaoTypeExprPWith(xaoStT12SymUnion(512L, null), null, null) != null &&
+            ((xaoTypeExprPWith(xaoStT12SymUnion(512L, null), null, null)) != null &&
                 (xaoTypeExprPWith(xaoStT12SymUnion(513L, null), null, true)) == null &&
-                xaoTypeExprPWith(xaoStT12RefineOf(64L, null), null, null) != null &&
+                (xaoTypeExprPWith(xaoStT12RefineOf(64L, null), null, null)) != null &&
                 (xaoTypeExprPWith(xaoStT12RefineOf(65L, null), null, true)) == null),
             "closed symbol union capped at 512 arms, refinement capped at 64 predicates"
         ),

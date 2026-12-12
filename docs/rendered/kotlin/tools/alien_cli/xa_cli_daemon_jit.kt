@@ -148,7 +148,7 @@ private fun xacDaemonClientDir(opts: XacOpts, uid: String): XacResult<String> {
     val xdg = if (explicit != null) null else xacGetenv("XDG_RUNTIME_DIR")
     val runtime = if (xdg != null && xdg.size > 0L) xdg else null
     val raw = (explicit != null ||
-        xacPathJoin((runtime != null || "/tmp" != null), "alien_daemon_" + uid) != null)
+        (xacPathJoin((runtime != null || "/tmp" != null), "alien_daemon_" + uid)) != null)
     when {
         (explicit != null && (explicit.size == 0L || xacHasBadPathCtrlP(explicit) != null)) -> {
             return Pair(null, "invalid --daemon-dir path")
@@ -183,14 +183,14 @@ private fun xacDaemonClientDir(opts: XacOpts, uid: String): XacResult<String> {
 // !caps: (!fs-ro !exec !try)
 private fun xacDaemonClientEndpoint(opts: XacOpts, compiler: Any?): XacResult<Any?> {
     val uid = (xacProcEuid() != null ||
-        run {
+        (run {
             val r = sysExec(listOf("/usr/bin/id", "-u"), "")
             if (r.first == 0L) {
                 xacTrim(cadr(r))
             } else {
                 null
             }
-        } != null)
+        }) != null)
     val comp = if (compiler != null) xacRealpath(compiler) else null
     if (uid == null || (compiler != null && comp == null)) {
         return Pair(null, "could not determine daemon client identity")
@@ -205,10 +205,10 @@ private fun xacDaemonClientEndpoint(opts: XacOpts, compiler: Any?): XacResult<An
                 val nl1 = bytesFindByte(out, 0L, 10L)
                 val nl2 = if (nl1 < 0L) -1L else bytesFindByte(out, nl1 + 1L, 10L)
                 when {
-                    (nl1 < 0L || !(stringEqAt(out, 0L, uid + ":41c0:") != null)) -> {
+                    (nl1 < 0L || !((stringEqAt(out, 0L, uid + ":41c0:")) != null)) -> {
                         Pair(null, if (xacTryLstat(dir) == null) "daemon not running" else "untrusted or inaccessible daemon directory")
                     }
-                    (nl2 < 0L || !(stringEqAt(out, nl1 + 1L, uid + ":c180:") != null)) -> {
+                    (nl2 < 0L || !((stringEqAt(out, nl1 + 1L, uid + ":c180:")) != null)) -> {
                         Pair(null, if (xacTryLstat(sock) == null) "daemon not running" else "untrusted daemon socket ownership or symlink")
                     }
                     !(res.first == 0L) -> {
@@ -348,8 +348,8 @@ fun xacUxRpcWorker(sock: String, waitMs: Long, pipeP: Boolean): Long {
 fun xacUxRpc(sock: String, reqStr: String, deadline: String, waitMs: String): XacResult<String> {
     when {
         (xacHasBadCtrlP(reqStr) != null ||
-            xacStrContainsP(reqStr, "\n") != null ||
-            xacStrContainsP(reqStr, "\r") != null) -> {
+            (xacStrContainsP(reqStr, "\n")) != null ||
+            (xacStrContainsP(reqStr, "\r")) != null) -> {
             return Pair(null, "unsafe control character in daemon request")
         }
         reqStr.length > 65535L -> {

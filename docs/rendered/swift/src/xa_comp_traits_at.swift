@@ -11,7 +11,7 @@ func xaTratProjP(_ x: Any?, _ ctx: Any?) -> Any? {
     return (pairp(x) &&
         symbolp(x.0) &&
         x.0 != nil &&
-        xaSbHasP("at:" + stringDowncase(String(x.0)), ctx) != nil)
+        (xaSbHasP("at:" + stringDowncase(String(x.0)), ctx)) != nil)
 }
 
 /// Owning trait of an associated type name, or nil.
@@ -46,7 +46,7 @@ func xaTratBounds(_ xs: Any?, _ adisp: Any?, _ disp: Any?, _ ctx: Any?, _ acc: A
     } else {
         let blow = stringDowncase(String(xs.0))
         let br = xaTrmpTrec(blow, ctx)
-        if (br == nil && xaSbHasP(" ?iface", ctx) != nil) {
+        if (br == nil && (xaSbHasP(" ?iface", ctx)) != nil) {
             return xaTratBounds(xs.1, adisp, disp, ctx, (blow, acc))
         } else if br == nil {
             fatalError("Trait error: unknown trait " + String(xs.0) + " bounding associated type " + adisp)
@@ -71,15 +71,15 @@ func xaTratChkName(_ nm: Any?, _ adisp: Any?, _ disp: Any?, _ tps: Any?, _ ctx: 
         fatalError("Trait error: invalid associated type name " + adisp + " in trait " + disp)
     } else if (xaPrimTypeNameP(base) != nil || base == "record") {
         return xaTratCollide(adisp, disp, "builtin type " + base)
-    } else if xaStrInListP(nm, tps) != nil {
+    } else if (xaStrInListP(nm, tps)) != nil {
         return xaTratCollide(adisp, disp, "type parameter " + nm)
-    } else if (xaSbHasP("ty:" + nm, ctx) != nil || xaSbHasP("tya:" + nm, ctx) != nil) {
+    } else if ((xaSbHasP("ty:" + nm, ctx)) != nil || (xaSbHasP("tya:" + nm, ctx)) != nil) {
         return xaTratCollide(adisp, disp, "type " + nm)
     } else if mh != nil {
         return xaTratCollide(adisp, disp, "trait " + mh.1)
     } else if ah != nil {
         return xaTratCollide(adisp, disp, "trait " + ah.1)
-    } else if xaSbHasP(nm, seen) != nil {
+    } else if (xaSbHasP(nm, seen)) != nil {
         fatalError("Trait error: duplicate associated type " + adisp + " in trait " + disp)
     } else {
         return true
@@ -150,7 +150,7 @@ func xaTratBareTy(_ ty: Any?, _ env: Any?) -> Any? {
     } else if (pairp(ty) &&
         symbolp(ty.0) &&
         ty.0 != nil &&
-        xaSbHasP(stringDowncase(String(ty.0)), env) != nil) {
+        (xaSbHasP(stringDowncase(String(ty.0)), env)) != nil) {
         return (ty.0, xaTratBareList(ty.1, env, nil))
     } else if pairp(ty) {
         return xaTratBareList(ty, env, nil)
@@ -200,7 +200,7 @@ func xaTratBareMsLoop(_ ms: Any?, _ env: Any?, _ acc: Any?) -> Any? {
 func xaTratBareEntry(_ m: Any?, _ env: Any?) -> Any? {
     if (pairp(m) && xaProperListP(m) != nil && symbolp(m.0) && pairp(m.1)) == nil {
         return m
-    } else if (xaStrIn(xaTrBaseName(stringDowncase(String(m.0))), "def", "defun") != nil && pairp(m.1.1)) {
+    } else if ((xaStrIn(xaTrBaseName(stringDowncase(String(m.0))), "def", "defun")) != nil && pairp(m.1.1)) {
         return (m.0, (nth(1, m), xaTratBareSig(m.1.1, env, true)))
     } else {
         return (m.0, xaTratBareSig(m.1, env, nil))
@@ -322,14 +322,14 @@ func xaTratBindKids(_ x: Any?, _ whole: Any?, _ adisp: Any?, _ ivs: Any?, _ ctx:
         } else {
             return nil
         }
-    } else if (h == "fn" && pairp(x.1) && xaProperListP(nth(1, x)) != nil) {
+    } else if (h == "fn" && pairp(x.1) && (xaProperListP(nth(1, x))) != nil) {
         return xaAppendFast(nth(1, x), xaTratFnTail(x.1.1))
-    } else if xaTratRefinedAliasP(h, ctx) != nil {
+    } else if (xaTratRefinedAliasP(h, ctx)) != nil {
         fatalError("Type error: associated type " + adisp + " cannot be bound to the refined alias " + String(x.0) + "; bind its base type")
     } else if (xaBuiltinTypeCtorP(h) != nil ||
-        xaSbHasP("ty:" + h, ctx) != nil ||
-        xaSbHasP("tya:" + h, ctx) != nil ||
-        xaSbHasP("at:" + h, ctx) != nil) {
+        (xaSbHasP("ty:" + h, ctx)) != nil ||
+        (xaSbHasP("tya:" + h, ctx)) != nil ||
+        (xaSbHasP("at:" + h, ctx)) != nil) {
         return x.1
     } else {
         return xaTratUndeclared(whole, formatSexp(x.0))
@@ -354,9 +354,9 @@ func xaTratFnTail(_ xs: Any?) -> Any? {
         return nil
     } else if (pairp(xs.1) &&
         pairp(nth(1, xs)) &&
-        xaProperListP(nth(1, xs)) != nil &&
+        (xaProperListP(nth(1, xs))) != nil &&
         symbolp((nth(1, xs)).0) &&
-        xaSymBangP((nth(1, xs)).0) != nil) {
+        (xaSymBangP((nth(1, xs)).0)) != nil) {
         return (xs.0, xaAppendFast(nth(1, xs), xs.1.1))
     } else {
         return xs
@@ -377,14 +377,14 @@ func xaTratChkBindSym(_ x: Any?, _ whole: Any?, _ adisp: Any?, _ ivs: Any?, _ ct
         } else {
             return xaTratUndeclared(whole, raw)
         }
-    } else if xaTratRefinedAliasP(low, ctx) != nil {
+    } else if (xaTratRefinedAliasP(low, ctx)) != nil {
         fatalError("Type error: associated type " + adisp + " cannot be bound to the refined alias " + raw + "; bind its base type")
-    } else if (xaStrInListP(low, ivs) != nil ||
+    } else if ((xaStrInListP(low, ivs)) != nil ||
         xaPrimTypeNameP(low) != nil ||
-        xaSbHasP("ty:" + low, ctx) != nil ||
-        xaSbHasP("tya:" + low, ctx) != nil ||
-        xaSbHasP("at:" + low, ctx) != nil ||
-        xaStrIn(low, "t", "nil") != nil) {
+        (xaSbHasP("ty:" + low, ctx)) != nil ||
+        (xaSbHasP("tya:" + low, ctx)) != nil ||
+        (xaSbHasP("at:" + low, ctx)) != nil ||
+        (xaStrIn(low, "t", "nil")) != nil) {
         return true
     } else {
         return xaTratUndeclared(whole, raw)
@@ -406,8 +406,8 @@ func xaTratNoteAlias(_ f: Any?, _ disp: Any?, _ ctx: Any?) -> Any? {
     return xaAvlPut(
         "tyar:" + low,
         (ref != nil ||
-            xaTratRefinedAliasP(low, ctx) != nil ||
-            xaTratTyHasRefP([b], tps, nil, ctx) != nil),
+            (xaTratRefinedAliasP(low, ctx)) != nil ||
+            (xaTratTyHasRefP([b], tps, nil, ctx)) != nil),
         xaAvlPut("tya:" + low, disp, ctx)
     )
 }
@@ -440,7 +440,7 @@ func xaTratHasProjLoop(_ stk: Any?, _ ctx: Any?) -> Any? {
         return nil
     } else if pairp(stk.0) == nil {
         return xaTratHasProjLoop(stk.1, ctx)
-    } else if xaTratProjP(stk.0, ctx) != nil {
+    } else if (xaTratProjP(stk.0, ctx)) != nil {
         return true
     } else {
         return xaTratHasProjLoop((stk.0.0, (stk.0.1, stk.1)), ctx)
@@ -451,7 +451,7 @@ func xaTratHasProjLoop(_ stk: Any?, _ ctx: Any?) -> Any? {
 func xaTratNorm(_ ty: Any?, _ ctx: Any?, _ `self`: Any?, _ bud: Any?, _ path: Any?) -> Any? {
     if pairp(ty) == nil {
         return (ty, bud)
-    } else if xaTratProjP(ty, ctx) != nil {
+    } else if (xaTratProjP(ty, ctx)) != nil {
         let ra = xaTratNormList(ty.1, ctx, `self`, bud, path, nil)
         return xaTratNormProj((ty.0, ra.0), ctx, `self`, ra.1, path)
     } else {
@@ -486,7 +486,7 @@ func xaTratNormProj(_ p: Any?, _ ctx: Any?, _ `self`: Any?, _ bud: Any?, _ path:
     let _ar = xaTrmpChkArity(String(p.0), xaTrmpTrecN(trec), xaListLen(p.1))
     let key = "normalize|" + xaTrK3(tlow, formatSexp(xaTrmpKeys(p.1, nil)), alow)
     let _b = (bud <= 0 ? xaTratBudgetErr(tlow, ctx) : true)
-    let _c = (xaStrInListP(key, path) != nil ? fatalError("Type error: trait resolution for " + xaTrTraitDisp(tlow, ctx) + " is cyclic") : true)
+    let _c = ((xaStrInListP(key, path)) != nil ? fatalError("Type error: trait resolution for " + xaTrTraitDisp(tlow, ctx) + " is cyclic") : true)
     let hit = xaTratLookup(alow, tlow, p.1, ctx, `self`)
     if hit == nil {
         return (p, bud - 1)
@@ -504,7 +504,7 @@ func xaTratLookup(_ alow: Any?, _ tlow: Any?, _ tys: Any?, _ ctx: Any?, _ `self`
         return xaTratBoundIn(alow, nth(2, `self`), sh)
     } else if ab != nil {
         return xaTratMustBind(alow, tlow, tys, xaTratBoundIn(alow, ab.1, nil), ctx)
-    } else if (ident != nil && xaSbHasP("i:" + xaTrK2(tlow, ident), ctx) != nil) {
+    } else if (ident != nil && (xaSbHasP("i:" + xaTrK2(tlow, ident), ctx)) != nil) {
         return xaTratMustBind(alow, tlow, tys, nil, ctx)
     } else {
         return xaTratLookupPp(alow, tys, xaTrmpPpOf(tlow, ctx), ctx)
@@ -515,7 +515,7 @@ func xaTratLookup(_ alow: Any?, _ tlow: Any?, _ tys: Any?, _ ctx: Any?, _ `self`
 /// with the same diagnostic that compile reports, whichever unit is built first.
 func xaTratMustBind(_ alow: Any?, _ tlow: Any?, _ tys: Any?, _ b: Any?, _ ctx: Any?) -> Any? {
     if b == nil {
-        fatalError("Impl error: impl of trait " + xaTrTraitDisp(tlow, ctx) + " for " + (tys.1 == nil ? xaTrTyShow(tys.0) : xaTrmpTupleShow(tys)) + " does not bind associated type " + alow)
+        fatalError("Impl error: impl of trait " + xaTrTraitDisp(tlow, ctx) + " for " + ((tys.1 == nil ? xaTrTyShow(tys.0) : xaTrmpTupleShow(tys))) + " does not bind associated type " + alow)
     } else {
         return b
     }
@@ -582,12 +582,12 @@ func xaTratFixTy(_ ty: Any?, _ tps: Any?, _ ctx: Any?) -> Any? {
 func xaTratSkolemize(_ ty: Any?, _ tps: Any?, _ ctx: Any?) -> Any? {
     if pairp(ty) == nil {
         return ty
-    } else if (xaTratProjP(ty, ctx) != nil && xaTrTyOpenP(ty, tps) != nil) {
+    } else if ((xaTratProjP(ty, ctx)) != nil && (xaTrTyOpenP(ty, tps)) != nil) {
         let eh = xaAvlGet(" ?eqs", tps)
         let hit = (eh == nil ? nil : xaTratEqLookup(xaTrTyKey(ty), eh.1))
         if hit == nil {
             return sym(xaTratSkolemName(ty))
-        } else if xaAvlGet(" ?eqv", tps) != nil {
+        } else if (xaAvlGet(" ?eqv", tps)) != nil {
             return hit
         } else {
             return xaTratSkolemize1(hit, xaAvlPut(" ?eqv", true, tps), ctx)
@@ -636,7 +636,7 @@ func xaTratSkolemArgs(_ xs: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let c = xaTrTyComp(xs.0)
-        return xaTratSkolemArgs(xs.1, acc + "_" + (c == nil ? xaTrZenc(formatSexp(xs.0)) : c))
+        return xaTratSkolemArgs(xs.1, acc + "_" + ((c == nil ? xaTrZenc(formatSexp(xs.0)) : c)))
     }
 }
 
@@ -647,14 +647,14 @@ func xaTratCollectProjs(_ stk: Any?, _ tps: Any?, _ ctx: Any?, _ seen: Any?, _ a
         return reverse(acc)
     } else if pairp(stk.0) == nil {
         return xaTratCollectProjs(stk.1, tps, ctx, seen, acc)
-    } else if (xaTratProjP(stk.0, ctx) != nil && xaTrTyOpenP(stk.0, tps) != nil) {
+    } else if ((xaTratProjP(stk.0, ctx)) != nil && (xaTrTyOpenP(stk.0, tps)) != nil) {
         let k = xaTrTyKey(stk.0)
         return xaTratCollectProjs(
             stk.1,
             tps,
             ctx,
             xaAvlPut(k, true, seen),
-            (xaSbHasP(k, seen) != nil ? acc : (stk.0, acc))
+            ((xaSbHasP(k, seen)) != nil ? acc : (stk.0, acc))
         )
     } else if (symbolp(stk.0.0) &&
         stringDowncase(String(stk.0.0)) == "__xa_uniq" &&
@@ -693,10 +693,10 @@ func xaTratAddSkolems(_ projs: Any?, _ tps: Any?, _ ctx: Any?, _ hs: Any?) -> An
 func xaTratAddSkolems1(_ projs: Any?, _ tps: Any?, _ ctx: Any?, _ hs: Any?) -> Any? {
     let p = projs.0
     let eh = xaAvlGet(" ?eqs", tps)
-    let fixed = (eh != nil && xaTratEqLookup(xaTrTyKey(p), eh.1) != nil)
+    let fixed = (eh != nil && (xaTratEqLookup(xaTrTyKey(p), eh.1)) != nil)
     let nm = xaTratSkolemName(p)
     let bs = xaTratAssocBounds(stringDowncase(String(p.0)), ctx)
-    if (fixed != nil || xaStrInListP(nm, xaTratSymNames(hs, nil)) != nil) {
+    if (fixed != nil || (xaStrInListP(nm, xaTratSymNames(hs, nil))) != nil) {
         return xaTratAddSkolems(projs.1, tps, ctx, hs)
     } else {
         return xaTratAddSkolems(projs.1, xaAvlPut(nm, bs, tps), ctx, (sym(nm), hs))
@@ -741,7 +741,7 @@ func xaTratSubstSub(_ ty: Any?, _ sub: Any?) -> Any? {
 func xaTratRecRefKids(_ items: Any?, _ stk: Any?) -> Any? {
     if pairp(items) == nil {
         return stk
-    } else if xaRecSymIsP(items.0, "&open") != nil {
+    } else if (xaRecSymIsP(items.0, "&open")) != nil {
         return stk
     } else {
         let it = items.0
@@ -772,7 +772,7 @@ func xaTratTyHasRefP(_ stk: Any?, _ tps: Any?, _ tnames: Any?, _ ctx: Any?) -> A
             return xaTratTyHasRefP(rem, tps, tnames, ctx)
         } else if symbolp(x) {
             let low = stringDowncase(String(x))
-            if ((tps != nil && xaSbHasP(low, tps) != nil) == nil && xaTratRefinedAliasP(low, ctx) != nil) {
+            if ((tps != nil && (xaSbHasP(low, tps)) != nil) == nil && (xaTratRefinedAliasP(low, ctx)) != nil) {
                 return true
             } else {
                 return xaTratTyHasRefP(rem, tps, tnames, ctx)
@@ -785,11 +785,11 @@ func xaTratTyHasRefP(_ stk: Any?, _ tps: Any?, _ tnames: Any?, _ ctx: Any?) -> A
                 return xaTratTyHasRefP(rem, tps, tnames, ctx)
             } else if (tnames != nil && xaRefSpecKind(x, tnames, tps) == 2) {
                 return true
-            } else if ((tps != nil && xaSbHasP(h, tps) != nil) == nil && xaTratRefinedAliasP(h, ctx) != nil) {
+            } else if ((tps != nil && (xaSbHasP(h, tps)) != nil) == nil && (xaTratRefinedAliasP(h, ctx)) != nil) {
                 return true
             } else if xaRecTypeP(x) != nil {
                 return xaTratTyHasRefP(xaTratRecRefKids(x.1, rem), tps, tnames, ctx)
-            } else if (h == "fn" && pairp(x.1) && xaProperListP(nth(1, x)) != nil) {
+            } else if (h == "fn" && pairp(x.1) && (xaProperListP(nth(1, x))) != nil) {
                 return xaTratTyHasRefP(
                     xaAppendFast(nth(1, x), xaAppendFast(xaTratFnTail(x.1.1), rem)),
                     tps,
@@ -845,7 +845,7 @@ func xaTratRefStep(_ aliases: Any?, _ tnames: Any?, _ ctx: Any?, _ chg: Any?) ->
     } else {
         let a = aliases.0
         let low = nth(0, a)
-        if (xaTratRefinedAliasP(low, ctx) != nil ||
+        if ((xaTratRefinedAliasP(low, ctx)) != nil ||
             (xaTratTyHasRefP([nth(2, a)], nth(1, a), tnames, ctx)) == nil) {
             return xaTratRefStep(aliases.1, tnames, ctx, chg)
         } else {
@@ -953,9 +953,9 @@ func xaTratChkDefCollisions(_ ks: Any?, _ ctx: Any?) -> Any? {
         return true
     } else if (Int64(ks.0.count) > 3 && sub(ks.0, 0, 3) == "at:") {
         let nm = sub(ks.0, 3, Int64(ks.0.count))
-        if (xaSbHasP("f:" + nm, ctx) != nil ||
-            xaSbHasP("g:" + nm, ctx) != nil ||
-            xaSbHasP("x:" + nm, ctx) != nil) {
+        if ((xaSbHasP("f:" + nm, ctx)) != nil ||
+            (xaSbHasP("g:" + nm, ctx)) != nil ||
+            (xaSbHasP("x:" + nm, ctx)) != nil) {
             fatalError("Trait error: associated type " + nm + " of trait " + (xaAvlGet(ks.0, ctx)).1 + " collides with the definition of " + nm + " in this unit")
         } else {
             return xaTratChkDefCollisions(ks.1, ctx)
@@ -1010,7 +1010,9 @@ func xaTratIfaceProjP(_ stk: Any?, _ atset: Any?) -> Any? {
         return xaTratIfaceProjP(stk.1, atset)
     } else if (symbolp(stk.0.0) && String(stk.0.0) == "=" && pairp(stk.0.1) && pairp(stk.0.1.1)) {
         return xaTratIfaceProjP((stk.0.1.1, stk.1), atset)
-    } else if (symbolp(stk.0.0) && stk.0.0 != nil && xaSbHasP(stringDowncase(String(stk.0.0)), atset) != nil) {
+    } else if (symbolp(stk.0.0) &&
+        stk.0.0 != nil &&
+        (xaSbHasP(stringDowncase(String(stk.0.0)), atset)) != nil) {
         return true
     } else {
         return xaTratIfaceProjP((stk.0.0, (stk.0.1, stk.1)), atset)
@@ -1031,7 +1033,7 @@ func xaTratIfaceStrip(_ defs: Any?, _ atset: Any?, _ acc: Any?) -> Any? {
 
 /// One definition of `xa-trat-iface-strip`.
 func xaTratStripDef(_ f: Any?, _ atset: Any?) -> Any? {
-    if (pairp(f) && pairp(f.1) && pairp(f.1.1) && xaProperListP(nth(2, f)) != nil) == nil {
+    if (pairp(f) && pairp(f.1) && pairp(f.1.1) && (xaProperListP(nth(2, f))) != nil) == nil {
         return f
     } else {
         let ps = xaTratStripParams(nth(2, f), atset, nil)
@@ -1041,7 +1043,7 @@ func xaTratStripDef(_ f: Any?, _ atset: Any?) -> Any? {
                 symbolp(rest.0) &&
                 String(rest.0) == "->" &&
                 pairp(rest.1) &&
-                xaTratIfaceProjP([nth(1, rest)], atset) != nil) {
+                (xaTratIfaceProjP([nth(1, rest)], atset)) != nil) {
                 return rest.1.1
             } else {
                 return rest
@@ -1060,7 +1062,7 @@ func xaTratStripParams(_ ps: Any?, _ atset: Any?, _ acc: Any?) -> Any? {
         return xaTratStripParams(
             ps.1,
             atset,
-            (((pairp(p) && pairp(p.1) && xaTratIfaceProjP([nth(1, p)], atset) != nil) ? p.0 : p), acc)
+            (((pairp(p) && pairp(p.1) && (xaTratIfaceProjP([nth(1, p)], atset)) != nil) ? p.0 : p), acc)
         )
     }
 }
@@ -1087,11 +1089,11 @@ func xaTrmpValidMethods2P(_ ms: Any?) -> Any? {
     } else if (pairp(ms.0) &&
         xaProperListP(ms.0) != nil &&
         xaListLen(ms.0) == 5 &&
-        xaTrMetaStrP(nth(0, ms.0)) != nil &&
-        xaTrValidParamsP(nth(1, ms.0)) != nil &&
+        (xaTrMetaStrP(nth(0, ms.0))) != nil &&
+        (xaTrValidParamsP(nth(1, ms.0))) != nil &&
         (nth(2, ms.0)) != nil &&
-        xaTrValidEffsP(nth(3, ms.0)) != nil &&
-        xaTrValidCtrsP(nth(4, ms.0)) != nil) {
+        (xaTrValidEffsP(nth(3, ms.0))) != nil &&
+        (xaTrValidCtrsP(nth(4, ms.0))) != nil) {
         return xaTrmpValidMethods2P(ms.1)
     } else {
         return nil
@@ -1108,7 +1110,7 @@ func xaTrmpValidSmapsP(_ sm: Any?, _ n: Any?) -> Any? {
         xaProperListP(sm.0) != nil &&
         xaTrMetaStrP(sm.0.0) != nil &&
         pairp(sm.0.1) &&
-        xaTrmpIdxsP(sm.0.1, n) != nil) {
+        (xaTrmpIdxsP(sm.0.1, n)) != nil) {
         return xaTrmpValidSmapsP(sm.1, n)
     } else {
         return nil
@@ -1136,7 +1138,7 @@ func xaTrmpValidAssocsP(_ `as`: Any?) -> Any? {
         xaProperListP(`as`.0) != nil &&
         xaListLen(`as`.0) == 2 &&
         xaTrMetaStrP(`as`.0.0) != nil &&
-        xaTrmpStrsP(nth(1, `as`.0)) != nil) {
+        (xaTrmpStrsP(nth(1, `as`.0))) != nil) {
         return xaTrmpValidAssocsP(`as`.1)
     } else {
         return nil
@@ -1146,19 +1148,19 @@ func xaTrmpValidAssocsP(_ `as`: Any?) -> Any? {
 /// Validates a `__xa_trait_meta2` record (mirrored by `xal-xif-valid-meta2-p` in the linker).
 func xaTrmpValidTrait2P(_ m: Any?) -> Any? {
     return (xaProperListP(m) != nil &&
-        xaStrIn(String(xaListLen(m)), "8", "9") != nil &&
+        (xaStrIn(String(xaListLen(m)), "8", "9")) != nil &&
         xaTrefValidTraitSlotP(m) != nil &&
-        xaTrmpMetaNameP(nth(1, m)) != nil &&
-        xaTrMetaStrP(nth(2, m)) != nil &&
+        (xaTrmpMetaNameP(nth(1, m))) != nil &&
+        (xaTrMetaStrP(nth(2, m))) != nil &&
         pairp(nth(3, m)) &&
-        xaTrmpStrsP(nth(3, m)) != nil &&
-        xaTrmpFreshP(xaTrmpLowsOf(nth(3, m), nil), nil) != nil &&
+        (xaTrmpStrsP(nth(3, m))) != nil &&
+        (xaTrmpFreshP(xaTrmpLowsOf(nth(3, m), nil), nil)) != nil &&
         pairp(nth(4, m)) &&
-        xaTrmpValidMethods2P(nth(4, m)) != nil &&
-        xaTrmpValidSmapsP(nth(5, m), xaListLen(nth(3, m))) != nil &&
+        (xaTrmpValidMethods2P(nth(4, m))) != nil &&
+        (xaTrmpValidSmapsP(nth(5, m), xaListLen(nth(3, m)))) != nil &&
         (xaTrmpSelfSuperP(nth(5, m), nth(1, m))) == nil &&
-        xaTrmpValidAssocsP(nth(6, m)) != nil &&
-        xaTrmpStrsP(nth(7, m)) != nil)
+        (xaTrmpValidAssocsP(nth(6, m))) != nil &&
+        (xaTrmpStrsP(nth(7, m))) != nil)
 }
 
 /// A published template header's `:where` tail: the keyword is `:where` and at least one constraint follows,
@@ -1231,7 +1233,7 @@ func xaTrmpSelfSuperP(_ sm: Any?, _ tlow: Any?) -> Any? {
 func xaTrmpIvarsUsedP(_ ivs: Any?, _ pats: Any?) -> Any? {
     if ivs == nil {
         return true
-    } else if xaTrmpTyMentionsP([pats], ivs.0) != nil {
+    } else if (xaTrmpTyMentionsP([pats], ivs.0)) != nil {
         return xaTrmpIvarsUsedP(ivs.1, pats)
     } else {
         return nil
@@ -1248,15 +1250,15 @@ func xaTrmpValidPatsP(_ ps: Any?, _ ivs: Any?, _ seen: Any?, _ anchored: Any?) -
         return xaTrmpValidPatsP(ps.1, ivs, seen, true)
     } else if (symbolp(ps.0) && ps.0 != nil) {
         let v = stringDowncase(String(ps.0))
-        return (xaStrInListP(v, ivs) != nil &&
+        return ((xaStrInListP(v, ivs)) != nil &&
             (xaSbHasP(v, seen)) == nil &&
-            xaTrmpValidPatsP(ps.1, ivs, xaAvlPut(v, true, seen), anchored) != nil)
+            (xaTrmpValidPatsP(ps.1, ivs, xaAvlPut(v, true, seen), anchored)) != nil)
     } else if (pairp(ps.0) && xaProperListP(ps.0) != nil && symbolp(ps.0.0) && pairp(ps.0.1)) {
         let vs = xaTrLows(ps.0.1, nil)
         return (xaListLen(vs) == xaListLen(ps.0.1) &&
-            xaTrmpAllInP(vs, ivs) != nil &&
-            xaTrmpFreshP(vs, seen) != nil &&
-            xaTrmpValidPatsP(ps.1, ivs, xaStrListToAvl(vs, seen), true) != nil)
+            (xaTrmpAllInP(vs, ivs)) != nil &&
+            (xaTrmpFreshP(vs, seen)) != nil &&
+            (xaTrmpValidPatsP(ps.1, ivs, xaStrListToAvl(vs, seen), true)) != nil)
     } else {
         return nil
     }
@@ -1266,7 +1268,7 @@ func xaTrmpValidPatsP(_ ps: Any?, _ ivs: Any?, _ seen: Any?, _ anchored: Any?) -
 func xaTrmpFreshP(_ vs: Any?, _ seen: Any?) -> Any? {
     if vs == nil {
         return true
-    } else if xaSbHasP(vs.0, seen) != nil {
+    } else if (xaSbHasP(vs.0, seen)) != nil {
         return nil
     } else {
         return xaTrmpFreshP(vs.1, xaAvlPut(vs.0, true, seen))
@@ -1277,19 +1279,19 @@ func xaTrmpFreshP(_ vs: Any?, _ seen: Any?) -> Any? {
 /// variable constraint lists and binding pairs.
 func xaTrmpValidImpl2P(_ m: Any?) -> Any? {
     return (xaProperListP(m) != nil &&
-        xaStrIn(String(xaListLen(m)), "6", "7") != nil &&
-        xaTrmpMetaNameP(nth(1, m)) != nil &&
+        (xaStrIn(String(xaListLen(m)), "6", "7")) != nil &&
+        (xaTrmpMetaNameP(nth(1, m))) != nil &&
         pairp(nth(2, m)) &&
-        xaProperListP(nth(2, m)) != nil &&
-        xaProperListP(nth(4, m)) != nil &&
-        xaTrmpValidIvarsP(nth(4, m)) != nil &&
-        xaTrefIvarsCleanP(nth(4, m)) != nil &&
-        xaTrefValidImplSlotP(m, xaTrmpIvarNames(nth(4, m), nil)) != nil &&
-        xaTrmpValidPatsP(nth(2, m), xaTrmpIvarNames(nth(4, m), nil), nil, nil) != nil &&
-        xaTrmpIvarsUsedP(xaTrmpIvarNames(nth(4, m), nil), nth(2, m)) != nil &&
-        xaProperListP(nth(3, m)) != nil &&
-        xaTrValidImplMethodsP(nth(3, m)) != nil &&
-        xaTrmpValidBindsP(nth(5, m)) != nil)
+        (xaProperListP(nth(2, m))) != nil &&
+        (xaProperListP(nth(4, m))) != nil &&
+        (xaTrmpValidIvarsP(nth(4, m))) != nil &&
+        (xaTrefIvarsCleanP(nth(4, m))) != nil &&
+        (xaTrefValidImplSlotP(m, xaTrmpIvarNames(nth(4, m), nil))) != nil &&
+        (xaTrmpValidPatsP(nth(2, m), xaTrmpIvarNames(nth(4, m), nil), nil, nil)) != nil &&
+        (xaTrmpIvarsUsedP(xaTrmpIvarNames(nth(4, m), nil), nth(2, m))) != nil &&
+        (xaProperListP(nth(3, m))) != nil &&
+        (xaTrValidImplMethodsP(nth(3, m))) != nil &&
+        (xaTrmpValidBindsP(nth(5, m))) != nil)
 }
 
 /// Validates `(("<var>" "<trait>" ...) ...)`.
@@ -1337,7 +1339,9 @@ func xaTrmpValidMetaP(_ m: Any?) -> Any? {
     } else if h == "__xa_impl_meta2" {
         return xaTrmpValidImpl2P(m)
     } else if h == "__xa_xif_feat" {
-        return (xaProperListP(m) != nil && xaListLen(m) == 2 && xaStrIn(nth(1, m), "t15", "t18", "t21") != nil)
+        return (xaProperListP(m) != nil &&
+            xaListLen(m) == 2 &&
+            (xaStrIn(nth(1, m), "t15", "t18", "t21")) != nil)
     } else {
         return nil
     }
@@ -1350,7 +1354,7 @@ func xaTrmpImplsLast(_ forms: Any?, _ pre: Any?, _ post: Any?) -> Any? {
         return xaAppendFast(reverse(pre), reverse(post))
     } else if (pairp(forms.0) &&
         symbolp(forms.0.0) &&
-        xaStrIn(stringDowncase(String(forms.0.0)), "__xa_impl_meta", "__xa_impl_meta2") != nil) {
+        (xaStrIn(stringDowncase(String(forms.0.0)), "__xa_impl_meta", "__xa_impl_meta2")) != nil) {
         return xaTrmpImplsLast(forms.1, pre, (forms.0, post))
     } else {
         return xaTrmpImplsLast(forms.1, (forms.0, pre), post)
@@ -1363,7 +1367,7 @@ func xaTrmpIfaceMpImplP(_ f: Any?) -> Any? {
     let h = xaTrmpImplHdr(f)
     return (pairp(h) &&
         pairp(h.1) &&
-        (pairp(h.1.1) || xaTrmpHasAssocP((xaTrmpPimplFormP(f) != nil ? f.1.1.1 : f.1.1)) != nil))
+        (pairp(h.1.1) || (xaTrmpHasAssocP((xaTrmpPimplFormP(f) != nil ? f.1.1.1 : f.1.1))) != nil))
 }
 
 /// Interface lowering of a Wave-T15 impl: a concrete impl's methods become `def`s of their shared-contract helper
@@ -1479,7 +1483,7 @@ func xaTrmpFmtGenIdents(_ names: Any?, _ funs: Any?, _ gctx: Any?, _ objid: Any?
 /// types (the instance signature, which drives its runtime guards), with the unit's own prefix removed.
 func xaTrmpGidOf(_ nm: Any?, _ hit: Any?, _ sigs: Any?, _ objid: Any?) -> Any? {
     let sh = (sigs == nil ? nil : xaSbGet(nm, sigs))
-    let txt = formatSexp(xaTrmpFnBodyRec(hit)) + " |sig " + (sh == nil ? "-" : formatSexp(sh.1))
+    let txt = formatSexp(xaTrmpFnBodyRec(hit)) + " |sig " + ((sh == nil ? "-" : formatSexp(sh.1)))
     return 1 | xaTrmpGenIdent(xaTrmpUnprefix(txt, objid, 0, ""))
 }
 

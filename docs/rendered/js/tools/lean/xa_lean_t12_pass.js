@@ -2060,7 +2060,7 @@ function xalT12LetBinders(binds, counts, als) {
     const b = head(binds);
     const lp = ((pairp(b) && (xalProperListLen(b) === 2n)) ? xalLetLhsParts(head(b)) : null);
     if ((lp === null)) {
-      return xalT12LetBinders(tail(binds), xalT12Bump(counts, xalLetLhsSym(head(b))), als);
+      return xalT12LetBinders(tail(binds), (pairp(b) ? xalT12Bump(counts, xalLetLhsSym(head(b))) : counts), als);
     } else {
       const v = al_at(lp, 0n);
       const rhs = head(tail(b));

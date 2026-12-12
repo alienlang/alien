@@ -2609,73 +2609,77 @@ xa_be_x64_lbl_tail_map(Xs, M) ->
     end.
 
 %% Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+%% Uses `'done` for cleanly terminated paths; falling off end-of-IR (`(null cur)`) fails closed (`nil`).
 % local
 % -spec xa_be_x64_r11_dead_wl(any(), any(), any(), any(), any(), integer()) -> any().
 xa_be_x64_r11_dead_wl(Cur, Wl, LblM, Defs, Seen, Budget) ->
     case (Budget =< 0) of
         true -> nil;
-        false -> case (Cur =:= nil orelse Cur =:= []) of
+        false -> case (Cur =:= done) of
             true -> case (Wl =:= nil orelse Wl =:= []) of
                 true -> true;
                 false -> xa_be_x64_r11_dead_wl(al_car(Wl), al_cdr(Wl), LblM, Defs, Seen, al_wrap((Budget - 1)))
             end;
-            false -> Ins = al_car(Cur),
-            Op = al_car(Ins),
-            B1 = al_wrap((Budget - 1)),
-            case (Op =:= 0) of
-                true -> Lbl = al_nth(1, Ins),
-                case maps:is_key(Lbl, Seen) of
-                    true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
-                    false -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, al_put(Seen, Lbl, true), B1)
-                end;
-                false -> case (Op =:= 21) of
-                    true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
-                    false -> case ((Op =:= 7) orelse (Op =:= 8)) of
-                        true -> Tgt = al_nth(1, Ins),
-                        case maps:is_key(Tgt, LblM) of
-                            true -> case maps:is_key(Tgt, Seen) of
-                                true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
-                                false -> xa_be_x64_r11_dead_wl(maps:get(Tgt, LblM, nil), Wl, LblM, Defs, al_put(Seen, Tgt, true), B1)
-                            end;
-                            false -> case al_truthy(xa_be_x64_r11_ext_clobber_p(Tgt, Defs)) of
-                                true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
-                                false -> nil
-                            end
-                        end;
-                        false -> case ((Op =:= 5) orelse (Op =:= 6)) of
-                            true -> Tgt_1 = al_nth(2, Ins),
-                            case maps:is_key(Tgt_1, LblM) of
-                                true -> Wl1 = case maps:is_key(Tgt_1, Seen) of
-                                    true -> Wl;
-                                    false -> al_cons(maps:get(Tgt_1, LblM, nil), Wl)
-                                end,
-                                S1 = case maps:is_key(Tgt_1, Seen) of
-                                    true -> Seen;
-                                    false -> al_put(Seen, Tgt_1, true)
-                                end,
-                                xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl1, LblM, Defs, S1, B1);
-                                false -> case al_truthy(xa_be_x64_r11_ext_clobber_p(Tgt_1, Defs)) of
-                                    true -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, Seen, B1);
+            false -> case (Cur =:= nil orelse Cur =:= []) of
+                true -> nil;
+                false -> Ins = al_car(Cur),
+                Op = al_car(Ins),
+                B1 = al_wrap((Budget - 1)),
+                case (Op =:= 0) of
+                    true -> Lbl = al_nth(1, Ins),
+                    case maps:is_key(Lbl, Seen) of
+                        true -> xa_be_x64_r11_dead_wl(done, Wl, LblM, Defs, Seen, B1);
+                        false -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, al_put(Seen, Lbl, true), B1)
+                    end;
+                    false -> case (Op =:= 21) of
+                        true -> xa_be_x64_r11_dead_wl(done, Wl, LblM, Defs, Seen, B1);
+                        false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                            true -> Tgt = al_nth(1, Ins),
+                            case maps:is_key(Tgt, LblM) of
+                                true -> case maps:is_key(Tgt, Seen) of
+                                    true -> xa_be_x64_r11_dead_wl(done, Wl, LblM, Defs, Seen, B1);
+                                    false -> xa_be_x64_r11_dead_wl(maps:get(Tgt, LblM, nil), Wl, LblM, Defs, al_put(Seen, Tgt, true), B1)
+                                end;
+                                false -> case al_truthy(xa_be_x64_r11_ext_clobber_p(Tgt, Defs)) of
+                                    true -> xa_be_x64_r11_dead_wl(done, Wl, LblM, Defs, Seen, B1);
                                     false -> nil
                                 end
                             end;
-                            false -> case (Op =:= 9) of
-                                true -> case al_truthy(xa_be_x64_r11_ext_clobber_p(al_nth(1, Ins), Defs)) of
-                                    true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
-                                    false -> nil
+                            false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                                true -> Tgt_1 = al_nth(2, Ins),
+                                case maps:is_key(Tgt_1, LblM) of
+                                    true -> Wl1 = case maps:is_key(Tgt_1, Seen) of
+                                        true -> Wl;
+                                        false -> al_cons(maps:get(Tgt_1, LblM, nil), Wl)
+                                    end,
+                                    S1 = case maps:is_key(Tgt_1, Seen) of
+                                        true -> Seen;
+                                        false -> al_put(Seen, Tgt_1, true)
+                                    end,
+                                    xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl1, LblM, Defs, S1, B1);
+                                    false -> case al_truthy(xa_be_x64_r11_ext_clobber_p(Tgt_1, Defs)) of
+                                        true -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, Seen, B1);
+                                        false -> nil
+                                    end
                                 end;
-                                false -> case ((Op =:= 78) orelse (Op =:= 139)) of
-                                    true -> case (al_nth(2, Ins) =:= 11) of
-                                        true -> nil;
-                                        false -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, Seen, B1)
+                                false -> case (Op =:= 9) of
+                                    true -> case al_truthy(xa_be_x64_r11_ext_clobber_p(al_nth(1, Ins), Defs)) of
+                                        true -> xa_be_x64_r11_dead_wl(done, Wl, LblM, Defs, Seen, B1);
+                                        false -> nil
                                     end;
-                                    false -> U = xa_be_x64_lv_step(Ins, 0, nil, nil, nil, 61759),
-                                    A = xa_be_x64_lv_step(Ins, 131071, nil, nil, nil, 61759),
-                                    case (not ((U band 2048) =:= 0)) of
-                                        true -> nil;
-                                        false -> case ((A band 2048) =:= 0) of
-                                            true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
+                                    false -> case ((Op =:= 78) orelse (Op =:= 139)) of
+                                        true -> case (al_nth(2, Ins) =:= 11) of
+                                            true -> nil;
                                             false -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, Seen, B1)
+                                        end;
+                                        false -> U = xa_be_x64_lv_step(Ins, 0, nil, nil, nil, 61759),
+                                        A = xa_be_x64_lv_step(Ins, 131071, nil, nil, nil, 61759),
+                                        case (not ((U band 2048) =:= 0)) of
+                                            true -> nil;
+                                            false -> case ((A band 2048) =:= 0) of
+                                                true -> xa_be_x64_r11_dead_wl(done, Wl, LblM, Defs, Seen, B1);
+                                                false -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, Seen, B1)
+                                            end
                                         end
                                     end
                                 end

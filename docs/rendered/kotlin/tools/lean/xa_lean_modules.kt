@@ -93,7 +93,7 @@ fun xalCheckI64vecExpr(expr: Any?, vt: Any?, fnName: Any?, vmap: Any?): Any? {
                         ra.first == null -> {
                             return ra
                         }
-                        (xalProperListP(args) != null && xalVecSafeP(hd, args, vt) != null) -> {
+                        (xalProperListP(args) != null && (xalVecSafeP(hd, args, vt)) != null) -> {
                             return Pair(true, null)
                         }
                         else -> {
@@ -222,7 +222,7 @@ private fun xalCheckI64vecDefunsLoop(defuns: Any?, smap: Any?, dmap: Any?, vmap:
             val smap1 = xalMapDelSyms(smap, fnTparams)
             val dmap1 = xalMapDelSyms(dmap, fnTparams)
             val retK = xalTypeKind(retTy, smap1, dmap1)
-            val allowBig = (pairp(retK) && xalnTagP(retK, "struct") != null)
+            val allowBig = (pairp(retK) && (xalnTagP(retK, "struct")) != null)
             val vt0a = xalBindI64ParamsOnly(params, ptypes, emptyMap(), smap1, dmap1, allowBig)
             val vt0 = if (mapKeys(fnVlens) == null) vt0a else (vt0a + (14L to fnVlens))
             return xalLetOk(
@@ -302,16 +302,16 @@ fun xalCheckI64vecTopNondefuns(forms: Any?, tmap: Any?, vmap: Any?): Any? {
                 (xalParseDefstructFormWith(f, tmap)) != null ||
                 xalParseDataForm(f) != null ||
                 (pairp(f) &&
-                    (xalnTagP(f, "export") != null ||
-                        xalnTagP(f, "type") != null ||
-                        xalnTagP(f, "extern-c") != null ||
-                        xalnTagP(f, "export-c") != null))) -> {
+                    ((xalnTagP(f, "export")) != null ||
+                        (xalnTagP(f, "type")) != null ||
+                        (xalnTagP(f, "extern-c")) != null ||
+                        (xalnTagP(f, "export-c")) != null))) -> {
                 return xalCheckI64vecTopNondefuns(forms.second, tmap, vmap)
             }
             (pairp(f) &&
-                (xalnTagP(f, "law") != null ||
-                    xalnTagP(f, "bidi-law") != null ||
-                    xalnTagP(f, "verify-theorem") != null) &&
+                ((xalnTagP(f, "law")) != null ||
+                    (xalnTagP(f, "bidi-law")) != null ||
+                    (xalnTagP(f, "verify-theorem")) != null) &&
                 xalProperListLen(f) >= 5L &&
                 symbolp(cadr(f))) -> {
                 return xalLetOk(
@@ -790,7 +790,7 @@ fun xalInMatchTy(cls: Any?, sty: Any?, env: Any?, acc: Any?): Any? {
 // Binds the targets of a `bind`/`mv-let` to the component types of a direct `(values ...)` producer.
 fun xalInBindMv(vars: Any?, prod: Any?, env: Any?): Any? {
     val vs = xalMvBinderSyms(vars, null)
-    if (pairp(prod) && xalnTagP(prod, "values") != null && xalProperListP(prod) != null) {
+    if (pairp(prod) && (xalnTagP(prod, "values")) != null && xalProperListP(prod) != null) {
         return xalInBindMvLoop(vs, prod.second, env)
     } else {
         return xalInEnvClear(env, vs)
@@ -1363,7 +1363,7 @@ fun xalModValidSegP(s: Any?): Any? {
         s.size >= 1L &&
         s.size <= 64L &&
         xalModSegStartP(s[0]) != null &&
-        xalModValidSegLoop(s, 1L, s.size) != null)
+        (xalModValidSegLoop(s, 1L, s.size)) != null)
 }
 
 // Validates a dot-separated module path, enforcing non-empty segments and at most 8 segments.
@@ -1402,7 +1402,7 @@ fun xalModValidNameP(s: Any?): Any? {
     return (stringp(s) &&
         s.size >= 1L &&
         s.size <= 64L &&
-        xalModValidNameLoop(s, 0L, s.size, 0L, 1L) != null)
+        (xalModValidNameLoop(s, 0L, s.size, 0L, 1L)) != null)
 }
 
 // Fast pre-check detecting whether a file contains any top-level `(module ...)` or `(import ...)` forms.
@@ -1411,7 +1411,7 @@ fun xalModHasFormsP(forms: Any?): Any? {
         return null
     } else {
         val f = forms.first
-        if (pairp(f) && symbolp(f.first) && f.first != null && !(xalnTagP(f, true) != null)) {
+        if (pairp(f) && symbolp(f.first) && f.first != null && !((xalnTagP(f, true)) != null)) {
             val hn = stringDowncase(f.first.toString())
             if (hn == "module" || hn == "import") {
                 return true
@@ -2369,7 +2369,7 @@ fun xalModIsAdtCtorP(nm: Any?, unqual: Any?, env: Any?): Any? {
     val adtset = env[3]
     val modmap = env[6]
     when {
-        (curmod != null && xalModIsNullaryAdtP(nm, adtset) != null) -> {
+        (curmod != null && (xalModIsNullaryAdtP(nm, adtset)) != null) -> {
             return true
         }
         (unqual == null || !unqual.containsKey(nm)) -> {
@@ -2381,7 +2381,7 @@ fun xalModIsAdtCtorP(nm: Any?, unqual: Any?, env: Any?): Any? {
                 return null
             } else {
                 val mrec = modmap[tmod]
-                return (mrec[0].containsKey(nm) && xalModIsNullaryAdtP(nm, mrec[3]) != null)
+                return (mrec[0].containsKey(nm) && (xalModIsNullaryAdtP(nm, mrec[3])) != null)
             }
         }
     }
@@ -2454,7 +2454,7 @@ fun xalModRwSym(s: Any?, lex: Any?, istype: Any?, env: Any?): Any? {
                             }
                             (unqual != null && unqual.containsKey(nm)) -> {
                                 val uhit = unqual[nm]
-                                if (xalModIsExportedTypeP(uhit.first, nm, modmap) != null) {
+                                if ((xalModIsExportedTypeP(uhit.first, nm, modmap)) != null) {
                                     return Pair(true, sym(uhit.second))
                                 } else {
                                     return Pair(true, s)
@@ -2568,7 +2568,7 @@ fun xalModTypeExprListP(xs: Any?, env: Any?, allowBang: Any?): Any? {
         xs == null -> {
             return true
         }
-        (pairp(xs) && xalModTypeExprPWith(xs.first, env, allowBang, true) != null) -> {
+        (pairp(xs) && (xalModTypeExprPWith(xs.first, env, allowBang, true)) != null) -> {
             return xalModTypeExprListP(xs.second, env, allowBang)
         }
         else -> {
@@ -2589,7 +2589,7 @@ fun xalModOrMemberListP(xs: Any?, env: Any?, hasNonNil: Any?): Any? {
         xs.first == null -> {
             return xalModOrMemberListP(xs.second, env, hasNonNil)
         }
-        xalModTypeExprPWith(xs.first, env, null, true) != null -> {
+        (xalModTypeExprPWith(xs.first, env, null, true)) != null -> {
             return xalModOrMemberListP(xs.second, env, true)
         }
         else -> {
@@ -2614,7 +2614,7 @@ private fun xalModCheckTypeAppArgsP(args: Any?, kinds: Any?, env: Any?): Any? {
                 return null
             }
         }
-        xalModTypeExprPWith(args.first, env, null, true) != null -> {
+        (xalModTypeExprPWith(args.first, env, null, true)) != null -> {
             return xalModCheckTypeAppArgsP(args.second, kinds.second, env)
         }
         else -> {
@@ -2647,7 +2647,7 @@ fun xalModTypeExprPWith(expr: Any?, env: Any?, allowBang: Any?, inArg: Any?): An
             xalProperListP(expr) != null &&
             symbolp(expr.first) &&
             expr.first != null &&
-            !(xalnTagP(expr, true) != null)) -> {
+            !((xalnTagP(expr, true)) != null)) -> {
             val hd = expr.first
             val args = expr.second
             val hasBang = xalSymBangP(hd)
@@ -2656,7 +2656,7 @@ fun xalModTypeExprPWith(expr: Any?, env: Any?, allowBang: Any?, inArg: Any?): An
             when {
                 hasBang != null -> {
                     return (allowBang != null &&
-                        run {
+                        (run {
                             when {
                                 s == "vec" -> {
                                     when {
@@ -2664,7 +2664,7 @@ fun xalModTypeExprPWith(expr: Any?, env: Any?, allowBang: Any?, inArg: Any?): An
                                             xalModTypeExprPWith(args.first, env, null, true)
                                         }
                                         n == 2L -> {
-                                            (xalModTypeExprPWith(args.first, env, null, true) != null &&
+                                            ((xalModTypeExprPWith(args.first, env, null, true)) != null &&
                                                 xalT21cLenSlotKP(cadr(args)) != null)
                                         }
                                         else -> {
@@ -2676,13 +2676,13 @@ fun xalModTypeExprPWith(expr: Any?, env: Any?, allowBang: Any?, inArg: Any?): An
                                     (n == 1L && xalT21cLenSlotKP(args.first) != null)
                                 }
                                 s == "map" -> {
-                                    (n == 2L && xalModTypeExprListP(args, env, null) != null)
+                                    (n == 2L && (xalModTypeExprListP(args, env, null)) != null)
                                 }
                                 else -> {
                                     null
                                 }
                             }
-                        } != null)
+                        }) != null)
                 }
                 s == "vec" -> {
                     when {
@@ -2690,7 +2690,7 @@ fun xalModTypeExprPWith(expr: Any?, env: Any?, allowBang: Any?, inArg: Any?): An
                             return xalModTypeExprPWith(args.first, env, null, true)
                         }
                         n == 2L -> {
-                            return (xalModTypeExprPWith(args.first, env, null, true) != null &&
+                            return ((xalModTypeExprPWith(args.first, env, null, true)) != null &&
                                 xalT21cLenSlotKP(cadr(args)) != null)
                         }
                         else -> {
@@ -2702,19 +2702,19 @@ fun xalModTypeExprPWith(expr: Any?, env: Any?, allowBang: Any?, inArg: Any?): An
                     return (n == 1L && xalT21cLenSlotKP(args.first) != null)
                 }
                 (s == "list" || s == "pvec" || s == "?" || s == "future" || s == "pid") -> {
-                    return (n == 1L && xalModTypeExprPWith(args.first, env, null, true) != null)
+                    return (n == 1L && (xalModTypeExprPWith(args.first, env, null, true)) != null)
                 }
                 s == "or" -> {
-                    return (n >= 2L && xalModOrMemberListP(args, env, null) != null)
+                    return (n >= 2L && (xalModOrMemberListP(args, env, null)) != null)
                 }
                 (s == "map" || s == "pair") -> {
-                    return (n == 2L && xalModTypeExprListP(args, env, null) != null)
+                    return (n == 2L && (xalModTypeExprListP(args, env, null)) != null)
                 }
                 s == "tuple" -> {
-                    return (n >= 1L && xalModTypeExprListP(args, env, null) != null)
+                    return (n >= 1L && (xalModTypeExprListP(args, env, null)) != null)
                 }
                 s == "values" -> {
-                    return (inArg == null && n >= 1L && xalModTypeExprListP(args, env, null) != null)
+                    return (inArg == null && n >= 1L && (xalModTypeExprListP(args, env, null)) != null)
                 }
                 s == "struct" -> {
                     return (n == 1L &&
@@ -2722,18 +2722,18 @@ fun xalModTypeExprPWith(expr: Any?, env: Any?, allowBang: Any?, inArg: Any?): An
                         args.first != null &&
                         !(args.first == true) &&
                         !(xalKnownTypeSymP(args.first) != null) &&
-                        xalTmapEntryIsZeroP(xalModTypeAritySym(args.first, env)) != null)
+                        (xalTmapEntryIsZeroP(xalModTypeAritySym(args.first, env))) != null)
                 }
                 (s == "fn" || s == "function") -> {
                     return ((n == 2L || n == 3L) &&
                         xalProperListP(args.first) != null &&
-                        xalModTypeExprListP(args.first, env, null) != null &&
-                        xalModTypeExprPWith(cadr(args), env, null, true) != null &&
-                        (n == 2L || xalFnEffSpecShapeP(nth(2L, args)) != null))
+                        (xalModTypeExprListP(args.first, env, null)) != null &&
+                        (xalModTypeExprPWith(cadr(args), env, null, true)) != null &&
+                        (n == 2L || (xalFnEffSpecShapeP(nth(2L, args))) != null))
                 }
                 else -> {
                     val ar = xalModTypeAritySym(hd, env)
-                    return (pairp(ar) && n == xalProperListLen(ar) && xalModCheckTypeAppArgsP(args, ar, env) != null)
+                    return (pairp(ar) && n == xalProperListLen(ar) && (xalModCheckTypeAppArgsP(args, ar, env)) != null)
                 }
             }
         }
@@ -2834,7 +2834,7 @@ fun xalModPatEval(pat: Any?, headp: Any?, env: Any?, pvars: Any?, kstk: Any?): A
                 headp != null -> {
                     return xalModPatCont(xalModRwSym(pat, null, null, env), pvars, env, kstk)
                 }
-                (xalLastSlashLoop(sn, 0L, -1L) >= 0L || xalModIsAdtCtorP(sn, env[4], env) != null) -> {
+                (xalLastSlashLoop(sn, 0L, -1L) >= 0L || (xalModIsAdtCtorP(sn, env[4], env)) != null) -> {
                     return xalModPatCont(xalModRwSym(pat, null, null, env), pvars, env, kstk)
                 }
                 else -> {
@@ -3363,7 +3363,7 @@ fun xalModRetIsRefinementP(rawret: Any?, env: Any?): Any? {
     val tpset = env[7]
     val resIsTp = (tpset != null && tpset.containsKey("result"))
     when {
-        (p0 == "result" && !(resIsTp != null) && !(xalModTypeExprPWith(p0, env, null, true) != null)) -> {
+        (p0 == "result" && !(resIsTp != null) && !((xalModTypeExprPWith(p0, env, null, true)) != null)) -> {
             return true
         }
         !pairp(p0) -> {
@@ -3394,7 +3394,7 @@ fun xalModRetIsRefinementP(rawret: Any?, env: Any?): Any? {
                     if (!(mres != null) &&
                         symbolp(p0.first) &&
                         stringDowncase(p0.first.toString()) == "or" &&
-                        xalModTypeExprPWith(p0, env, null, true) != null) {
+                        (xalModTypeExprPWith(p0, env, null, true)) != null) {
                         return null
                     } else {
                         return (mres != null || xalRetPredHeadP(p0) != null)
@@ -3409,7 +3409,7 @@ fun xalModRetIsRefinementP(rawret: Any?, env: Any?): Any? {
                                 (ar == 1L &&
                                     !(mres != null) &&
                                     pairp(ent) &&
-                                    if (ent.first == "eff") xalFnEffSpecShapeP(p0) else xalModTypeExprPWith(p0, env, null, true) != null) -> {
+                                    (if (ent.first == "eff") xalFnEffSpecShapeP(p0) else xalModTypeExprPWith(p0, env, null, true)) != null) -> {
                                     return null
                                 }
                                 mres != null -> {
@@ -3438,7 +3438,7 @@ fun xalModRwRetSig(rawret: Any?, lex: Any?, env: Any?): Any? {
     if (pairp(rawret) &&
         xalProperListP(rawret) != null &&
         xalProperListLen(rawret) == 2L &&
-        xalModRetIsRefinementP(rawret, env) != null) {
+        (xalModRetIsRefinementP(rawret, env)) != null) {
         val t0 = rawret.first
         val p0 = cadr(rawret)
         return xalLetOk(
@@ -4457,12 +4457,12 @@ fun xalStT18cLeanErasure(): Boolean {
     val ok = (pb.first != null &&
         pp.first != null &&
         pf.first != null &&
-        run {
+        (run {
             val (ok1, r1, _d1, _l1) = xalTranslateProgramRoots(xalT18cLeanEraseForms(pb.second, null), "T18c", null, null)
             val (ok2, r2, _d2, _l2) = xalTranslateProgramRoots(pp.second, "T18c", null, null)
             val (ok3, _r3, _d3, _l3) = xalTranslateProgramRoots(xalT18cLeanEraseForms(pf.second, null), "T18c", null, null)
             (ok1 != null && ok2 != null && r1 == r2 && ok3 == null)
-        } != null)
+        }) != null)
     println((if (ok != null) "[PASS] " else "[FAIL] ") + "Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed")
     return ok
 }

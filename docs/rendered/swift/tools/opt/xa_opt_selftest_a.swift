@@ -5,7 +5,7 @@
 /// Print a [PASS]/[FAIL] line for one self-test check and return its boolean outcome.
 // !caps: !io
 func xaoStReport(_ name: Any?, _ ok: Any?, _ detail: Any?) -> Any? {
-    print((ok != nil ? "[PASS] " : "[FAIL] ") + name + (Int64(detail.count) == 0 ? "" : " -- " + detail))
+    print(((ok != nil ? "[PASS] " : "[FAIL] ")) + name + ((Int64(detail.count) == 0 ? "" : " -- " + detail)))
     return ok
 }
 
@@ -17,7 +17,7 @@ func xaoStCheckOpt(_ name: Any?, _ expr: Any?, _ expected: Any?, _ laws: Any?) -
     return xaoStReport(
         name,
         pass,
-        formatSexp(expr) + " => " + formatSexp(opt) + " (expected " + formatSexp(expected) + ", steps=" + String(xaoProperListLen(steps)) + ", verified=" + (ok != nil ? "t" : "nil") + ")"
+        formatSexp(expr) + " => " + formatSexp(opt) + " (expected " + formatSexp(expected) + ", steps=" + String(xaoProperListLen(steps)) + ", verified=" + ((ok != nil ? "t" : "nil")) + ")"
     )
 }
 
@@ -170,7 +170,7 @@ func xaoStE2eParity(_ laws: Any?, _ tmpDir: Any?) -> Any? {
                 return xaoStReport(
                     "e2e-compile-parity",
                     pass,
-                    "defuns=" + String(dcnt) + " rewritten=" + String(rcnt) + " verified=" + String(vcnt) + " nodes=" + String(onodes) + "->" + String(nnodes) + " parity=" + (out1 == out2 ? "EXACT" : "MISMATCH")
+                    "defuns=" + String(dcnt) + " rewritten=" + String(rcnt) + " verified=" + String(vcnt) + " nodes=" + String(onodes) + "->" + String(nnodes) + " parity=" + ((out1 == out2 ? "EXACT" : "MISMATCH"))
                 )
             }
         }
@@ -704,7 +704,7 @@ func xaoStTestMacroGuardAndLaws(_ laws: Any?) -> Any? {
         a7 != nil &&
         a8 != nil &&
         a9 != nil &&
-        xaoStCheckProg(
+        (xaoStCheckProg(
             "quasiquote-template-kept",
             "(def f ((x i64)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) (fx+ x 0)))",
             [
@@ -716,7 +716,7 @@ func xaoStTestMacroGuardAndLaws(_ laws: Any?) -> Any? {
                 ]
             ],
             laws
-        ) != nil)
+        )) != nil)
 }
 
 /// Reject overflowing aggregate costs in both extraction tables, even if a later addition would wrap back positive.
@@ -753,17 +753,17 @@ func xaoStTestEmitLeanProof(_ laws: Any?) -> Any? {
         let hasCalc = xaoStrContainsP(leanTxt, "theorem opt_calc_v_sound")
         let hasDead = xaoStrContainsP(leanTxt, "theorem opt_dead_br_sound")
         let hasApp = xaoStrContainsP(leanTxt, "theorem opt_app_id_sound")
-        let hasSlet = (xaoStrContainsP(leanTxt, "theorem opt_strict_let_sound (p_x : OptVal)") != nil &&
-            xaoStrContainsP(leanTxt, "(evalLet (evalCar (.ok p_x)) (fun _lv_0 => (evalIf (.ok _lv_0)") != nil &&
-            xaoStrContainsP(leanTxt, "(evalLet (evalCar (.ok p_x)) (fun _lv_0 => (.ok (ofFix 1))))") != nil)
+        let hasSlet = ((xaoStrContainsP(leanTxt, "theorem opt_strict_let_sound (p_x : OptVal)")) != nil &&
+            (xaoStrContainsP(leanTxt, "(evalLet (evalCar (.ok p_x)) (fun _lv_0 => (evalIf (.ok _lv_0)")) != nil &&
+            (xaoStrContainsP(leanTxt, "(evalLet (evalCar (.ok p_x)) (fun _lv_0 => (.ok (ofFix 1))))")) != nil)
         let hasHy = xaoStrContainsP(
             leanTxt,
             "theorem opt_hy_param_sound (p_evaladd : BitVec 61) (p_offix : BitVec 61)"
         )
         let hasAx = xaoStrContainsP(leanTxt, "#print axioms opt_calc_v_sound")
-        let noSorry = (!(xaoStrContainsP(leanTxt, "sorry") != nil) &&
-            !(xaoStrContainsP(leanTxt, "admit") != nil) &&
-            !(xaoStrContainsP(leanTxt, "axiom ") != nil))
+        let noSorry = (!((xaoStrContainsP(leanTxt, "sorry")) != nil) &&
+            !((xaoStrContainsP(leanTxt, "admit")) != nil) &&
+            !((xaoStrContainsP(leanTxt, "axiom ")) != nil))
         let condReverted = (oformsC == presCond.1 && svC[1] == 0 && svC[2] == 0 && rcntNc == 1)
         let pass = (rcnt == 5 &&
             vcnt == 5 &&
@@ -790,7 +790,7 @@ func xaoStTestEmitLeanProof(_ laws: Any?) -> Any? {
 /// Self-test covering packed typed vectors, with-arena, refinements, match :when, recv-match :after, and module/import shadows.
 // !caps: !io
 func xaoStTestSprint234(_ laws: Any?) -> Any? {
-    let vecOpsOk = (xaoProperListAllP(
+    let vecOpsOk = ((xaoProperListAllP(
             [
                 "f32-vec-make",
                 "f32-vec-from-list",
@@ -821,11 +821,11 @@ func xaoStTestSprint234(_ laws: Any?) -> Any? {
                 "u8-vec-sum"
             ],
             { (op) in xaoPureOpP(op) }
-        ) != nil &&
-        xaoPureExprP(["f32-vec-dot", "a", "b"]) != nil &&
-        xaoPureExprP(["i32-vec-sum", "v"]) != nil &&
-        xaoPureExprP(["u8-vec-find", "buf", 65, 0]) != nil &&
-        xaoPureExprP(["with-arena", ["+", "x", 0]]) != nil &&
+        )) != nil &&
+        (xaoPureExprP(["f32-vec-dot", "a", "b"])) != nil &&
+        (xaoPureExprP(["i32-vec-sum", "v"])) != nil &&
+        (xaoPureExprP(["u8-vec-find", "buf", 65, 0])) != nil &&
+        (xaoPureExprP(["with-arena", ["+", "x", 0]])) != nil &&
         (xaoPureExprP(["with-arena", ["print", 1]])) == nil &&
         (xaoPureExprP(["recv-match", ["_", 1]])) == nil &&
         (xaoPureExprP(["module", "m"])) == nil &&
@@ -834,7 +834,7 @@ func xaoStTestSprint234(_ laws: Any?) -> Any? {
         (xaoPureExprP(["setq", "x", 1])) == nil &&
         (xaoPureExprP(["while", nil, 1])) == nil &&
         xaoValidCapSpecP("!dyn") != nil &&
-        xaoValidCapSpecP(["!io", "!dyn"]) != nil &&
+        (xaoValidCapSpecP(["!io", "!dyn"])) != nil &&
         xaoValidCapSpecP("!pure") == nil &&
         (xaoValidCapSpecP(["!pure", "!io"])) == nil)
     let t1 = xaoStReport(
@@ -848,24 +848,24 @@ func xaoStTestSprint234(_ laws: Any?) -> Any? {
         ["let", [["c", 1]], ["f32-vecp", "x"]],
         laws
     )
-    let t3 = (xaoStCheckOpt(
+    let t3 = ((xaoStCheckOpt(
             "sp234-partial-vec-cond-guarded",
             ["if", ["f32-vec-ref", "v", 0], 1, 1],
             ["if", ["f32-vec-ref", "v", 0], 1, 1],
             laws
-        ) != nil &&
-        xaoStCheckOpt(
+        )) != nil &&
+        (xaoStCheckOpt(
             "sp234-partial-vec-carcons-guarded",
             ["car", ["cons", 1, ["f32-vec-ref", "v", 0]]],
             ["car", ["cons", 1, ["f32-vec-ref", "v", 0]]],
             laws
-        ) != nil &&
-        xaoStCheckOpt(
+        )) != nil &&
+        (xaoStCheckOpt(
             "sp234-partial-vec-ifsame-opt",
             ["let", [["c", 1]], ["if", "c", ["f32-vec-ref", "v", 0], ["f32-vec-ref", "v", 0]]],
             ["let", [["c", 1]], ["f32-vec-ref", "v", 0]],
             laws
-        ) != nil)
+        )) != nil)
     let t4 = xaoStCheckOpt(
         "sp234-arena-recv-zero-guarded",
         ["list", ["*", ["with-arena", ["print", 1]], 0], ["*", ["recv-match", ["x", "x"]], 0]],
@@ -1166,9 +1166,9 @@ func xaoRcCheck(_ txt: Any?) -> Any? {
     if b[0] == "ok" {
         if m.0 == nil {
             return "tool rejects input the compiler accepts"
-        } else if xaoRcSame(b[1], xaoFlDec(m.1)) != nil {
+        } else if (xaoRcSame(b[1], xaoFlDec(m.1))) != nil {
             return nil
-        } else if !(xaoRcSame(b[1], xaoFlDec(m.1)) != nil) {
+        } else if !((xaoRcSame(b[1], xaoFlDec(m.1))) != nil) {
             return "AST differs from the compiler's reader"
         } else {
             return nil
@@ -1229,9 +1229,9 @@ func xaoStTestReaderParity(_ laws: Any?) -> Any? {
     if cp == nil {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     } else {
-        print((e2 == nil ? "[PASS] " : "[FAIL] ") + "reader-corpus " + cp + (e2 == nil ? "" : ": " + e2))
+        print(((e2 == nil ? "[PASS] " : "[FAIL] ")) + "reader-corpus " + cp + ((e2 == nil ? "" : ": " + e2)))
     }
-    print((e1 == nil ? "[PASS] " : "[FAIL] ") + "reader-snippets" + (e1 == nil ? "" : ": " + e1))
+    print(((e1 == nil ? "[PASS] " : "[FAIL] ")) + "reader-snippets" + ((e1 == nil ? "" : ": " + e1)))
     return (ok != nil && r1 != nil && r2 != nil)
 }
 
@@ -1330,7 +1330,7 @@ func xaoStTestR5R4Soundness(_ laws: Any?, _ tmpDir: Any?) -> Any? {
             let (of, _sv, _cr) = xaoOptimizeProgramGuarded(pc1.1, laws, 4, 250, nil, tmpDir)
             let out = xaoFormatOut(of)
             let re = xaoParseProgram(out)
-            return (re.0 != nil && re.1 == pc1.1 && !(xaoStrContainsP(out, "1e999") != nil))
+            return (re.0 != nil && re.1 == pc1.1 && !((xaoStrContainsP(out, "1e999")) != nil))
         } else {
             return nil
         }
@@ -1352,20 +1352,20 @@ func xaoStTestR5R4Soundness(_ laws: Any?, _ tmpDir: Any?) -> Any? {
         ((xaoParseProgram("(def f (x) `#(,@(->> x (let ((a 1)) a))))")).0) == nil &&
         ((xaoParseProgram("(def f () ``(a ,,(->>)))")).0) == nil &&
         ((xaoParseProgram("(def f () !actors (recv-match ((:after (->>)) 0)))")).0) == nil)
-    let tGood = ((xaoParseProgram("(def f (x) (->> x (+ 1) (* 2)))")).0 != nil &&
-        (xaoParseProgram("(def f (x) (->> x))")).0 != nil &&
-        (xaoParseProgram("(def f (t) (->> 1 t))")).0 != nil &&
-        (xaoParseProgram("(def g (t) (->> 1 (t 2)))")).0 != nil &&
-        (xaoParseProgram("(def f () '(->>))")).0 != nil &&
-        (xaoParseProgram("(def f () '(->> x t))")).0 != nil &&
-        (xaoParseProgram("(def f () #((->>)))")).0 != nil &&
-        (xaoParseProgram("(def f () ``(a ,(->>)))")).0 != nil &&
-        (xaoParseProgram("(def f () `#((->>)))")).0 != nil &&
-        (xaoParseProgram("(def f () ``#(,(->>)))")).0 != nil)
+    let tGood = (((xaoParseProgram("(def f (x) (->> x (+ 1) (* 2)))")).0) != nil &&
+        ((xaoParseProgram("(def f (x) (->> x))")).0) != nil &&
+        ((xaoParseProgram("(def f (t) (->> 1 t))")).0) != nil &&
+        ((xaoParseProgram("(def g (t) (->> 1 (t 2)))")).0) != nil &&
+        ((xaoParseProgram("(def f () '(->>))")).0) != nil &&
+        ((xaoParseProgram("(def f () '(->> x t))")).0) != nil &&
+        ((xaoParseProgram("(def f () #((->>)))")).0) != nil &&
+        ((xaoParseProgram("(def f () ``(a ,(->>)))")).0) != nil &&
+        ((xaoParseProgram("(def f () `#((->>)))")).0) != nil &&
+        ((xaoParseProgram("(def f () ``#(,(->>)))")).0) != nil)
     let r413 = xaoStReport(
         "r4-13-thread-shape-parity",
         (tBad != nil && tGood != nil),
-        ((tBad != nil && tGood != nil) ? "malformed ->> rejected (12/12), valid/bound-t/quoted/nested-qq ->> accepted (10/10)" : "t-bad=" + (tBad != nil ? "ok" : "FAIL") + " t-good=" + (tGood != nil ? "ok" : "FAIL"))
+        ((tBad != nil && tGood != nil) ? "malformed ->> rejected (12/12), valid/bound-t/quoted/nested-qq ->> accepted (10/10)" : "t-bad=" + ((tBad != nil ? "ok" : "FAIL")) + " t-good=" + ((tGood != nil ? "ok" : "FAIL")))
     )
     return (r55 != nil && r56 != nil && r57 != nil && r45 != nil && r413 != nil)
 }
@@ -1464,7 +1464,7 @@ func xaoStW2cGenHeaders(_ laws: Any?, _ tmpDir: Any?) -> Any? {
         ({
             let (of, _sv, cr) = xaoOptimizeProgramCertEx(genCertP.1, laws, 4, 250, true)
             return (of == [["def", ["id-lean", "a"], [["x", "i64"], ["y", "a"]], "->", "i64", "x"]] &&
-                xaoStrContainsP(xaoEmitLeanProofText(cr, laws), "theorem opt_id_lean_sound") != nil)
+                (xaoStrContainsP(xaoEmitLeanProofText(cr, laws), "theorem opt_id_lean_sound")) != nil)
         }()) != nil)
     let genBadP = xaoParseProgram("(def (bad) (x) (+ x 0))\n(def (bad2 1) (x) (+ x 0))\n")
     let genBadOk = (genBadP.0 != nil &&
@@ -1498,17 +1498,17 @@ func xaoStW2cContainers(_ laws: Any?, _ tmpDir: Any?) -> Any? {
         xaoBuiltinTypeCtorP("fn") != nil &&
         xaoKnownFieldTypeP("pvec") != nil &&
         xaoKnownFieldTypeP("fn") != nil &&
-        xaoKnownFieldTypeP(["!vec", "i64"]) != nil &&
-        xaoKnownFieldTypeP(["pvec", ["vec", "i64"]]) != nil &&
-        xaoKnownFieldTypeP(["!map", "str", ["pvec", "i64"]]) != nil &&
-        xaoKnownFieldTypeP(["fn", ["i64"], "i64"]) != nil &&
-        xaoTypeExprPWith(["pvec", "i64"], nil, nil) != nil &&
-        xaoTypeExprPWith(["!vec", "i64"], nil, nil) != nil &&
-        xaoTypeExprPWith(["!map", "str", "i64"], nil, nil) != nil &&
-        xaoTypeExprPWith(["pvec", ["vec", "i64"]], nil, nil) != nil &&
-        xaoTypeExprPWith(["!vec", ["list", "i64"]], nil, nil) != nil &&
-        xaoTypeExprPWith(["!map", "str", ["pvec", "i64"]], nil, nil) != nil &&
-        xaoTypeExprPWith(["fn", [["pvec", "a"], "i64"], ["pair", "a", "bool"]], tpA, nil) != nil &&
+        (xaoKnownFieldTypeP(["!vec", "i64"])) != nil &&
+        (xaoKnownFieldTypeP(["pvec", ["vec", "i64"]])) != nil &&
+        (xaoKnownFieldTypeP(["!map", "str", ["pvec", "i64"]])) != nil &&
+        (xaoKnownFieldTypeP(["fn", ["i64"], "i64"])) != nil &&
+        (xaoTypeExprPWith(["pvec", "i64"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["!vec", "i64"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["!map", "str", "i64"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["pvec", ["vec", "i64"]], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["!vec", ["list", "i64"]], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["!map", "str", ["pvec", "i64"]], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["fn", [["pvec", "a"], "i64"], ["pair", "a", "bool"]], tpA, nil)) != nil &&
         (xaoTypeExprPWith(["vec", ["!vec", "i64"]], nil, nil)) == nil &&
         (xaoTypeExprPWith(["!vec", "i64", "str"], nil, nil)) == nil &&
         xaoSplitRetBaseType(["pvec", ["vec", "i64"]]) == ["pvec", ["vec", "i64"]] &&
@@ -1536,9 +1536,9 @@ func xaoStW2cContainers(_ laws: Any?, _ tmpDir: Any?) -> Any? {
         (xaoUserStructRetP([["!vec", "i64"], [">", ["vec-len", "result"], 0]])) == nil &&
         (xaoUserStructRetP([["pvec", "i64"], [">", ["pvec-len", "result"], 0]])) == nil &&
         (xaoUserStructRetP([["fn", ["i64"], "i64"], ["not", ["null", "result"]]])) == nil &&
-        xaoUserStructRetPWith("a", tpA) != nil &&
-        xaoUserStructRetP(["option", "i64"]) != nil &&
-        xaoUserStructRetP(["struct", "foo"]) != nil &&
+        (xaoUserStructRetPWith("a", tpA)) != nil &&
+        (xaoUserStructRetP(["option", "i64"])) != nil &&
+        (xaoUserStructRetP(["struct", "foo"])) != nil &&
         ((xaoParseProgram("(def f ((v (!vec i64))) -> ((!vec i64) (->>)) v)")).0) == nil &&
         ((xaoParseProgram("(def f ((v (pvec (vec i64)))) -> (pvec (vec i64)) (->> v))")).0) != nil)
     let contSrc = "(def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 (fx+ n 0)))\n" + "(def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv (fx+ n 0)))\n" + "(def c3 ((m (!map str i64)) (n i64)) -> (!map str i64) (map-put m \"k\" (fx+ n 0)))\n" + "(def c4 ((n i64)) -> ((fn (i64) i64) (not (null result))) (lambda ((y i64)) (+ y (fx+ n 0))))\n" + "(def c5 ((n i64)) -> (pvec (vec i64)) (pvec-push (pvec-empty) (vec (fx+ n 0))))\n" + "(def c6 ((n i64)) -> (!vec (list i64)) (vec (list (fx+ n 0))))\n"
@@ -1603,12 +1603,12 @@ func xaoStW2cStdlibHelpers(_ laws: Any?, _ tmpDir: Any?) -> Any? {
         xaoPureOpP("pvec-get-or") != nil &&
         xaoPureOpP("list-head-or") != nil &&
         xaoPureOpP("try-parse-lisp") != nil &&
-        xaoPureExprP(["map-get-or", "m", "k", 0]) != nil &&
-        xaoPureExprP(["get-or", "m", "k", 0]) != nil &&
-        xaoPureExprP(["vec-get-or", "v", 0, 0]) != nil &&
-        xaoPureExprP(["pvec-get-or", "pv", 0, 0]) != nil &&
-        xaoPureExprP(["list-head-or", "xs", 0]) != nil &&
-        xaoPureExprP(["try-parse-lisp", "s"]) != nil &&
+        (xaoPureExprP(["map-get-or", "m", "k", 0])) != nil &&
+        (xaoPureExprP(["get-or", "m", "k", 0])) != nil &&
+        (xaoPureExprP(["vec-get-or", "v", 0, 0])) != nil &&
+        (xaoPureExprP(["pvec-get-or", "pv", 0, 0])) != nil &&
+        (xaoPureExprP(["list-head-or", "xs", 0])) != nil &&
+        (xaoPureExprP(["try-parse-lisp", "s"])) != nil &&
         (xaoTotalExprP(["map-get-or", "m", "k", 0], [:], [:])) == nil &&
         (xaoTotalExprP(["get-or", "m", "k", 0], [:], [:])) == nil &&
         (xaoTotalExprP(["vec-get-or", "v", 0, 0], [:], [:])) == nil &&
@@ -1662,12 +1662,12 @@ func xaoStW2cStdlibHelpers(_ laws: Any?, _ tmpDir: Any?) -> Any? {
             ],
             laws
         ) &&
-        xaoStKept(
+        (xaoStKept(
             "w2c-map-get-or-impure-arg",
             ["if", "c", ["map-get-or", ["print", 1], "k", 0], ["map-get-or", ["print", 1], "k", 0]],
             laws
-        ) != nil &&
-        xaoStCheckProg(
+        )) != nil &&
+        (xaoStCheckProg(
             "w2c-shadow-map-get-or",
             "(def map-get-or (m k d) !io (print k) d)\n(def f (c m k) (if c (map-get-or m k 0) (map-get-or m k 0)))",
             [
@@ -1680,7 +1680,7 @@ func xaoStW2cStdlibHelpers(_ laws: Any?, _ tmpDir: Any?) -> Any? {
                 ]
             ],
             laws
-        ) != nil)
+        )) != nil)
     let helpersImpForms = (xaoParseProgram("(def lk (m k) (map-get-or m k 0))\n(def tp (s) (try-parse-lisp s))\n")).1
     let helpersImpMap = xaoFindImpureDefuns(helpersImpForms)
     let helpersImpOk = (!(helpersImpMap.index(forKey: "lk") != nil) && !(helpersImpMap.index(forKey: "tp") != nil))
@@ -1696,27 +1696,27 @@ func xaoStW2cStdlibHelpers(_ laws: Any?, _ tmpDir: Any?) -> Any? {
                 sv[5] == 1)
         }()))
     let m1CustomOk = (dropLres.0 != nil &&
-        xaoStKept(
+        (xaoStKept(
             "w2c-m1-custom-drop-map-get-or-kept",
             ["keep-first", "x", ["map-get-or", "m", "k", 0]],
             dropLaws
-        ) != nil &&
-        xaoStKept(
+        )) != nil &&
+        (xaoStKept(
             "w2c-m1-custom-drop-try-parse-kept",
             ["keep-first", "x", ["try-parse-lisp", "s"]],
             dropLaws
-        ) != nil &&
-        xaoStCheckOpt(
+        )) != nil &&
+        (xaoStCheckOpt(
             "w2c-m1-custom-drop-lit-ok",
             ["let", [["x", 1]], ["keep-first", "x", 42]],
             ["let", [["x", 1]], "x"],
             dropLaws
-        ) != nil &&
-        xaoStReport(
+        )) != nil &&
+        (xaoStReport(
             "w2c-m1-custom-drop-total-add-ok",
             m1AddOk,
             "custom dropping law drops provably total (+ a 1) on i64 param"
-        ) != nil)
+        )) != nil)
     let r4 = xaoStReport(
         "w2c-pure-stdlib-helpers",
         (helpersPureOk != nil && helpersSoundOk != nil && helpersImpOk != nil && m1CustomOk != nil),
@@ -1826,11 +1826,11 @@ func xaoStN07Unresolved(_ laws: Any?, _ tmpDir: Any?, _ relRoot: Any?, _ emptyDi
                 sv1[1] == 0 &&
                 sv1[2] == 0 &&
                 cr1 == nil &&
-                xaoStrContainsP(lean1, "def usedLaws : List String :=\n  []") != nil &&
-                !(xaoStrContainsP(lean1, "theorem opt_f_sound") != nil) &&
-                !(xaoStrContainsP(lean1, "theorem opt_g_sound") != nil) &&
-                !(xaoStrContainsP(lean1, "theorem opt_h_sound") != nil) &&
-                !(xaoStrContainsP(lean1, "theorem opt_k_sound") != nil))
+                (xaoStrContainsP(lean1, "def usedLaws : List String :=\n  []")) != nil &&
+                !((xaoStrContainsP(lean1, "theorem opt_f_sound")) != nil) &&
+                !((xaoStrContainsP(lean1, "theorem opt_g_sound")) != nil) &&
+                !((xaoStrContainsP(lean1, "theorem opt_h_sound")) != nil) &&
+                !((xaoStrContainsP(lean1, "theorem opt_k_sound")) != nil))
         }()) != nil &&
         ({
             let (of2, sv2, cr2) = xaoOptimizeProgramGuardedEx(pDot.1, laws, 4, 250, true, emptyDir, nil)
@@ -1874,10 +1874,10 @@ func xaoStN07Dotted(_ laws: Any?, _ tmpDir: Any?, _ relRoot: Any?, _ lib1: Any?,
             return (of == expEvil &&
                 sv[1] == 1 &&
                 sv[2] == 1 &&
-                xaoStrContainsP(leanTxt, "theorem opt_k_sound") != nil &&
-                !(xaoStrContainsP(leanTxt, "theorem opt_f_sound") != nil) &&
-                !(xaoStrContainsP(leanTxt, "theorem opt_g_sound") != nil) &&
-                !(xaoStrContainsP(leanTxt, "theorem opt_h_sound") != nil))
+                (xaoStrContainsP(leanTxt, "theorem opt_k_sound")) != nil &&
+                !((xaoStrContainsP(leanTxt, "theorem opt_f_sound")) != nil) &&
+                !((xaoStrContainsP(leanTxt, "theorem opt_g_sound")) != nil) &&
+                !((xaoStrContainsP(leanTxt, "theorem opt_h_sound")) != nil))
         }()) != nil)
     let resLibdirOk = (pEvil.0 != nil &&
         ({
@@ -1999,16 +1999,16 @@ func xaoStTestT7(_ laws: Any?, _ tmpDir: Any?) -> Any? {
 /// t7 part 1: (values T1 ...) types and typed bind/mv-let binders.
 // !caps: (!io !fs !try)
 func xaoStT7ValuesBind(_ laws: Any?, _ tmpDir: Any?, _ lmap: Any?, _ ivN: Any?) -> Any? {
-    let valTypesOk = (xaoTypeExprPWith(["values", "i64"], nil, nil) != nil &&
-        xaoTypeExprPWith(["values", "i64", "str"], nil, nil) != nil &&
-        xaoTypeExprPWith(["values", ["?", "i64"], ["tuple", "i64", "str"]], nil, nil) != nil &&
+    let valTypesOk = ((xaoTypeExprPWith(["values", "i64"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["values", "i64", "str"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["values", ["?", "i64"], ["tuple", "i64", "str"]], nil, nil)) != nil &&
         (xaoTypeExprPWith("values", nil, true)) == nil &&
         (xaoTypeExprPWith(["values"], nil, true)) == nil &&
         (xaoTypeExprPWith(["values", "!vec"], nil, true)) == nil &&
         (xaoTypeExprPWith(["values", "i64", ["!vec", "i64"]], nil, true)) == nil &&
         xaoSplitRetRefinementWith(["values", ["list", "i64"]], nil) == (["values", ["list", "i64"]], nil) &&
         (xaoUserStructRetP(["values", "i64", "str"])) == nil &&
-        xaoValidTypedBindersP(["a", ["b", "i64"], ["c", ["?", "str"]]]) != nil &&
+        (xaoValidTypedBindersP(["a", ["b", "i64"], ["c", ["?", "str"]]])) != nil &&
         (xaoValidTypedBindersP([["a", "!vec"], "b"])) == nil &&
         (xaoValidTypedBindersP([["a", ["!vec", "i64"]], "b"])) == nil &&
         (xaoValidTypedBindersP([["a", "!map"]])) == nil &&
@@ -2054,7 +2054,7 @@ func xaoStT7ValuesBind(_ laws: Any?, _ tmpDir: Any?, _ lmap: Any?, _ ivN: Any?) 
         ]
     ]
     let bindProgOk = xaoStCheckProg("t7-typed-bind-prog", bindSrc, bindExp, laws)
-    let bindVerOk = (xaoVerifyOneStepCtx(
+    let bindVerOk = ((xaoVerifyOneStepCtx(
             ["bind", [["a", "i64"], "b"], ["values", ["fx+", "n", 0], 1], ["fx+", "n", 0]],
             ["bind", [["a", "i64"], "b"], ["values", "n", 1], ["fx+", "n", 0]],
             "fxadd-zero-r",
@@ -2063,8 +2063,8 @@ func xaoStT7ValuesBind(_ laws: Any?, _ tmpDir: Any?, _ lmap: Any?, _ ivN: Any?) 
             nil,
             [:],
             ivN
-        ) != nil &&
-        xaoVerifyOneStepCtx(
+        )) != nil &&
+        (xaoVerifyOneStepCtx(
             ["mv-let", [["a", "i64"], "b"], ["values", 1, 2], ["fx+", "n", 0]],
             ["mv-let", [["a", "i64"], "b"], ["values", 1, 2], "n"],
             "fxadd-zero-r",
@@ -2073,7 +2073,7 @@ func xaoStT7ValuesBind(_ laws: Any?, _ tmpDir: Any?, _ lmap: Any?, _ ivN: Any?) 
             nil,
             [:],
             ivN
-        ) != nil &&
+        )) != nil &&
         (xaoVerifyOneStepCtx(
             ["bind", [["a", "!vec"], "b"], ["values", "v", 1], ["fx+", "n", 0]],
             ["bind", [["a", "!vec"], "b"], ["values", "v", 1], "n"],
@@ -2106,10 +2106,10 @@ func xaoStT7ValuesBind(_ laws: Any?, _ tmpDir: Any?, _ lmap: Any?, _ ivN: Any?) 
 // !caps: (!io !fs !try)
 func xaoStT7Nullable(_ laws: Any?, _ tmpDir: Any?, _ tpA: Any?) -> Any? {
     let optTypesOk = (xaoBuiltinTypeCtorP("?") != nil &&
-        xaoTypeExprPWith(["?", "i64"], nil, nil) != nil &&
-        xaoTypeExprPWith(["?", ["list", "i64"]], nil, nil) != nil &&
-        xaoTypeExprPWith(["?", ["?", "i64"]], nil, nil) != nil &&
-        xaoTypeExprPWith(["?", "a"], tpA, nil) != nil &&
+        (xaoTypeExprPWith(["?", "i64"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["?", ["list", "i64"]], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["?", ["?", "i64"]], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["?", "a"], tpA, nil)) != nil &&
         (xaoTypeExprPWith("?", nil, true)) == nil &&
         (xaoTypeExprPWith(["?"], nil, true)) == nil &&
         (xaoTypeExprPWith(["?", "i64", "str"], nil, true)) == nil &&
@@ -2148,14 +2148,14 @@ func xaoStT7Nullable(_ laws: Any?, _ tmpDir: Any?, _ tpA: Any?) -> Any? {
 /// t7 part 3: optionally typed lambda params and return annotations.
 // !caps: (!io !fs !try)
 func xaoStT7TypedLambda(_ laws: Any?, _ tmpDir: Any?, _ epE: Any?, _ lmap: Any?, _ ivN: Any?) -> Any? {
-    let lamValOk = (xaoValidLambdaFormP(["lambda", [["x", "i64"], "y"], ["+", "x", "y"]]) != nil &&
-        xaoValidLambdaFormP(["lambda", [["x", "i64"], "y"], "->", "i64", ["+", "x", "y"]]) != nil &&
-        xaoValidLambdaFormP(["lambda", nil, "->", ["?", "i64"], nil]) != nil &&
+    let lamValOk = ((xaoValidLambdaFormP(["lambda", [["x", "i64"], "y"], ["+", "x", "y"]])) != nil &&
+        (xaoValidLambdaFormP(["lambda", [["x", "i64"], "y"], "->", "i64", ["+", "x", "y"]])) != nil &&
+        (xaoValidLambdaFormP(["lambda", nil, "->", ["?", "i64"], nil])) != nil &&
         (xaoValidLambdaFormP(["lambda", [["f", ["fn", ["i64"], "i64", "!e"]]], "->", "i64", ["funcall", "f", 1]])) == nil &&
-        xaoValidLambdaFormWithP(
+        (xaoValidLambdaFormWithP(
             ["lambda", [["f", ["fn", ["i64"], "i64", "!e"]]], "->", "i64", ["funcall", "f", 1]],
             epE
-        ) != nil &&
+        )) != nil &&
         (xaoValidLambdaFormP(["lambda", [["x", "!vec"]], "x"])) == nil &&
         (xaoValidLambdaFormP(["lambda", [["x", ["!vec", "i64"]]], "x"])) == nil &&
         (xaoValidLambdaFormP(["lambda", [["x", "!i64-vec"]], "x"])) == nil &&
@@ -2165,7 +2165,7 @@ func xaoStT7TypedLambda(_ laws: Any?, _ tmpDir: Any?, _ epE: Any?, _ lmap: Any?,
         (xaoValidLambdaFormP(["lambda", [["x", "i64"]], "->", "i64"])) == nil &&
         (xaoValidLambdaFormP(["lambda", [["x", "i64"]], "->", "?", "x"])) == nil &&
         (xaoValidLambdaFormP(["lambda", [["x", "i64"]], "->", ["tuple"], "x"])) == nil &&
-        xaoPureExprP(["lambda", [["x", "i64"], "y"], "->", "i64", ["+", "x", "y"]]) != nil &&
+        (xaoPureExprP(["lambda", [["x", "i64"], "y"], "->", "i64", ["+", "x", "y"]])) != nil &&
         (xaoPureExprP(["lambda", [["x", "!vec"]], "x"])) == nil &&
         (xaoPureExprP(["lambda", ["x"], "->", "!vec", "x"])) == nil &&
         (xaoTotalExprP(["lambda", [["x", "!vec"]], "x"], [:], [:])) == nil &&
@@ -2194,7 +2194,7 @@ func xaoStT7TypedLambda(_ laws: Any?, _ tmpDir: Any?, _ epE: Any?, _ lmap: Any?,
         ["def", "l6", [["n", "i64"]], ["lambda", ["x"], "->", "!vec", ["fx+", "n", 0]]]
     ]
     let lamProgOk = xaoStCheckProg("t7-typed-lambda-prog", lamSrc, lamExp, laws)
-    let lamVerOk = (xaoVerifyOneStepCtx(
+    let lamVerOk = ((xaoVerifyOneStepCtx(
             ["lambda", [["x", "i64"], "y"], "->", "i64", ["fx+", "n", 0]],
             ["lambda", [["x", "i64"], "y"], "->", "i64", "n"],
             "fxadd-zero-r",
@@ -2203,7 +2203,7 @@ func xaoStT7TypedLambda(_ laws: Any?, _ tmpDir: Any?, _ epE: Any?, _ lmap: Any?,
             nil,
             [:],
             ivN
-        ) != nil &&
+        )) != nil &&
         (xaoVerifyOneStepCtx(
             ["lambda", [["x", "i64"]], "->", ["tuple", ["fx+", "n", 0], "str"], "x"],
             ["lambda", [["x", "i64"]], "->", ["tuple", "n", "str"], "x"],
@@ -2259,11 +2259,11 @@ func xaoStT7EffectHeaders(_ laws: Any?, _ tmpDir: Any?, _ tpA: Any?, _ epE: Any?
         xaoEparamSymP("!i64-vec") == nil &&
         xaoEparamSymP("!u8-vec") == nil &&
         xaoEparamSymP("e") == nil &&
-        xaoFnHdrValidP(["f", "!e"]) != nil &&
+        (xaoFnHdrValidP(["f", "!e"])) != nil &&
         xaoFnHdrName(["f", "!e"]) == "f" &&
         (xaoFnHdrTparams(["f", "!e"])) == nil &&
         xaoFnHdrEparams(["f", "!e"]) == ["!e"] &&
-        xaoFnHdrValidP(["f", "a", "b", "!e1", "!e2"]) != nil &&
+        (xaoFnHdrValidP(["f", "a", "b", "!e1", "!e2"])) != nil &&
         xaoFnHdrTparams(["f", "a", "b", "!e1", "!e2"]) == ["a", "b"] &&
         xaoFnHdrEparams(["f", "a", "b", "!e1", "!e2"]) == ["!e1", "!e2"] &&
         (xaoFnHdrValidP(["f", "a", "a"])) == nil &&
@@ -2275,26 +2275,26 @@ func xaoStT7EffectHeaders(_ laws: Any?, _ tmpDir: Any?, _ tpA: Any?, _ epE: Any?
         (xaoFnHdrValidP(["f", "!vec"])) == nil &&
         (xaoFnHdrValidP(["f", "!"])) == nil &&
         xaoTypeHdrValidP("box") != nil &&
-        xaoTypeHdrValidP(["box", "a"]) != nil &&
-        xaoTypeHdrValidP(["box", "!e"]) != nil &&
-        xaoTypeHdrValidP(["box", "a", "!e"]) != nil &&
+        (xaoTypeHdrValidP(["box", "a"])) != nil &&
+        (xaoTypeHdrValidP(["box", "!e"])) != nil &&
+        (xaoTypeHdrValidP(["box", "a", "!e"])) != nil &&
         (xaoTypeHdrValidP(["box", "!io"])) == nil &&
         (xaoTypeHdrValidP(["box", "!vec"])) == nil &&
         (xaoTypeHdrValidP(["box", "a", "a"])) == nil &&
         xaoTypeHdrValidP(["box"]) == nil &&
-        xaoTypeExprPWithEff(["fn", ["i64"], "i64", nil], nil, nil, nil) != nil &&
-        xaoTypeExprPWithEff(["fn", ["i64"], "i64", "!pure"], nil, nil, nil) != nil &&
-        xaoTypeExprPWithEff(["fn", ["i64"], "i64", "!io"], nil, nil, nil) != nil &&
-        xaoTypeExprPWithEff(["fn", ["i64"], "i64", ["!io", "!fs-ro"]], nil, nil, nil) != nil &&
-        xaoTypeExprPWithEff(["fn", ["a"], "a", "!e"], tpA, epE, nil) != nil &&
-        xaoTypeExprPWithEff(["fn", ["a"], "a", ["!io", "!e"]], tpA, epE, nil) != nil &&
+        (xaoTypeExprPWithEff(["fn", ["i64"], "i64", nil], nil, nil, nil)) != nil &&
+        (xaoTypeExprPWithEff(["fn", ["i64"], "i64", "!pure"], nil, nil, nil)) != nil &&
+        (xaoTypeExprPWithEff(["fn", ["i64"], "i64", "!io"], nil, nil, nil)) != nil &&
+        (xaoTypeExprPWithEff(["fn", ["i64"], "i64", ["!io", "!fs-ro"]], nil, nil, nil)) != nil &&
+        (xaoTypeExprPWithEff(["fn", ["a"], "a", "!e"], tpA, epE, nil)) != nil &&
+        (xaoTypeExprPWithEff(["fn", ["a"], "a", ["!io", "!e"]], tpA, epE, nil)) != nil &&
         (xaoTypeExprPWithEff(["fn", ["i64"], "i64", "!e"], nil, nil, true)) == nil &&
         (xaoTypeExprPWithEff(["fn", ["i64"], "i64", ["!io", "!e"]], nil, nil, true)) == nil &&
         (xaoTypeExprPWithEff(["fn", ["i64"], "i64", ["!pure", "!io"]], nil, epE, true)) == nil &&
         (xaoTypeExprPWithEff(["fn", ["i64"], "i64", "!vec"], nil, epE, true)) == nil &&
         (xaoTypeExprPWithEff(["fn", ["i64"], "i64", "foo"], nil, epE, true)) == nil &&
-        xaoValidCapSpecWithP("!e", epE) != nil &&
-        xaoValidCapSpecWithP(["!io", "!e"], epE) != nil &&
+        (xaoValidCapSpecWithP("!e", epE)) != nil &&
+        (xaoValidCapSpecWithP(["!io", "!e"], epE)) != nil &&
         (xaoValidCapSpecWithP("!e", nil)) == nil &&
         xaoSplitRetRefinementWithEff(["fn", ["i64"], "i64", "!e"], nil, epE) == (["fn", ["i64"], "i64", "!e"], nil) &&
         xaoSplitRetRefinementWithEff(
@@ -2345,7 +2345,7 @@ func xaoStT7EffectHeaders(_ laws: Any?, _ tmpDir: Any?, _ tpA: Any?, _ epE: Any?
         ({
             let (of, _sv, cr) = xaoOptimizeProgramCertEx(effCertP.1, laws, 4, 250, true)
             return (of == [["def", ["poly-lean", "!e"], [["n", "i64"]], "->", "i64", "!e", "n"]] &&
-                xaoStrContainsP(xaoEmitLeanProofText(cr, laws), "theorem opt_poly_lean_sound") != nil)
+                (xaoStrContainsP(xaoEmitLeanProofText(cr, laws), "theorem opt_poly_lean_sound")) != nil)
         }()) != nil &&
         ((xaoParseProgram("(def (f !e) ((x i64)) -> i64 !e (->> x (+ 1)))")).0) != nil &&
         ((xaoParseProgram("(def (f !e) ((x i64)) -> i64 !e (->>))")).0) == nil)
@@ -2363,16 +2363,16 @@ func xaoStT7FutureTuple(_ laws: Any?, _ tmpDir: Any?) -> Any? {
     let ftTypesOk = (xaoBuiltinTypeCtorP("future") != nil &&
         xaoBuiltinTypeCtorP("tuple") != nil &&
         xaoKnownFieldTypeP("future") != nil &&
-        xaoTypeExprPWith("future", nil, nil) != nil &&
-        xaoTypeExprPWith(["future", "i64"], nil, nil) != nil &&
-        xaoTypeExprPWith(["future", ["list", "i64"]], nil, nil) != nil &&
+        (xaoTypeExprPWith("future", nil, nil)) != nil &&
+        (xaoTypeExprPWith(["future", "i64"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["future", ["list", "i64"]], nil, nil)) != nil &&
         (xaoTypeExprPWith(["future"], nil, true)) == nil &&
         (xaoTypeExprPWith(["future", "i64", "str"], nil, true)) == nil &&
         (xaoTypeExprPWith(["future", "!vec"], nil, true)) == nil &&
         (xaoTypeExprPWith(["future", ["!vec", "i64"]], nil, true)) == nil &&
-        xaoTypeExprPWith(["tuple", "i64"], nil, nil) != nil &&
-        xaoTypeExprPWith(["tuple", "i64", "str", "bool"], nil, nil) != nil &&
-        xaoTypeExprPWith(["tuple", ["?", "i64"], ["future", "str"]], nil, nil) != nil &&
+        (xaoTypeExprPWith(["tuple", "i64"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["tuple", "i64", "str", "bool"], nil, nil)) != nil &&
+        (xaoTypeExprPWith(["tuple", ["?", "i64"], ["future", "str"]], nil, nil)) != nil &&
         (xaoTypeExprPWith("tuple", nil, true)) == nil &&
         (xaoTypeExprPWith(["tuple"], nil, true)) == nil &&
         (xaoTypeExprPWith(["tuple", "!vec"], nil, true)) == nil &&
@@ -2504,14 +2504,14 @@ func xaoStT7AuditRegressions(_ laws: Any?, _ tmpDir: Any?, _ epE: Any?) -> Any? 
         ]
     ]
     let m1Ok = ((xaoValidTypedBindersP([["g", ["fn", ["i64"], "i64", "!undeclared"]]])) == nil &&
-        xaoValidTypedBindersWithP([["g", ["fn", ["i64"], "i64", "!e"]]], epE) != nil &&
+        (xaoValidTypedBindersWithP([["g", ["fn", ["i64"], "i64", "!e"]]], epE)) != nil &&
         (xaoValidLambdaFormP(["lambda", [["x", "i64"]], "->", ["fn", ["i64"], "i64", "!undeclared"], "x"])) == nil &&
-        xaoValidLambdaFormWithP(
+        (xaoValidLambdaFormWithP(
             ["lambda", [["x", "i64"]], "->", ["fn", ["i64"], "i64", "!e"], "x"],
             epE
-        ) != nil &&
-        xaoStCheckProg("t7-m1-undeclared-eff-prog", m1Src, m1Exp, laws) != nil)
-    let l1Ok = (xaoTypeExprPWith(["struct", "foo"], nil, nil) != nil &&
+        )) != nil &&
+        (xaoStCheckProg("t7-m1-undeclared-eff-prog", m1Src, m1Exp, laws)) != nil)
+    let l1Ok = ((xaoTypeExprPWith(["struct", "foo"], nil, nil)) != nil &&
         (xaoTypeExprPWith(["struct", "!vec"], nil, true)) == nil &&
         (xaoTypeExprPWith(["struct", "!e"], nil, true)) == nil &&
         (xaoTypeExprPWithEff(["struct", "!e"], nil, epE, true)) == nil &&
@@ -2707,7 +2707,7 @@ func xaoStTestMacroGuard2(_ laws: Any?, _ tmpDir: Any?) -> Any? {
                 sv[1] == 0 &&
                 sv[2] == 0 &&
                 cr == nil &&
-                !(xaoStrContainsP(lean, "theorem opt_f_sound") != nil))
+                !((xaoStrContainsP(lean, "theorem opt_f_sound")) != nil))
         }()))
     let o4LibP = xaoParseProgram("(import o4ext) (def f ((x i64)) -> i64 (fx* x 8)) (def g ((y i64)) -> i64 (fx+ y 0))")
     let o4LibOk = (o4LibP.0 != nil &&
@@ -2869,7 +2869,7 @@ func xaoStTestMacroGuard2(_ laws: Any?, _ tmpDir: Any?) -> Any? {
             "opt9-fail-closed-still-checks-code",
             (((xaoParseProgram("(import o9nosuch) (def f () (->>))")).0) == nil &&
                 ((xaoParseProgram("(mystery 1) (def f (c) (if c (->>) 0))")).0) == nil &&
-                (xaoParseProgram("(mystery 1) (def f (c) (if c (foo (->>)) 0))")).0 != nil),
+                ((xaoParseProgram("(mystery 1) (def f (c) (if c (foo (->>)) 0))")).0) != nil),
             "under fail-closed guards ->> is still validated outside possible macro calls"
         )
     )
@@ -3058,7 +3058,7 @@ func xaoStTestR2Fixes(_ laws: Any?, _ tmpDir: Any?) -> Any? {
     let mmMacros = [:].merging(["m": true]) { _, new in new }
     let mmOk = ({
         let (pforms, _n) = xaoMgProtectLoop(mmForms, mmMacros, nil, 0)
-        return ((xaoMgRestoreLoop(mmForms, pforms, mmMacros, nil)).0 != nil &&
+        return (((xaoMgRestoreLoop(mmForms, pforms, mmMacros, nil)).0) != nil &&
             (xaoMgRestoreLoop(mmForms, pforms, mmMacros, nil)).1 == mmForms &&
             ((xaoMgRestoreLoop(mmForms, pforms.1, mmMacros, nil)).0) == nil &&
             ((xaoMgRestoreLoop(
@@ -3193,15 +3193,15 @@ func xaoStTestR2Fixes(_ laws: Any?, _ tmpDir: Any?) -> Any? {
                     [[["if", true, "s", 0], "s", "if-true", "fwd"]],
                     laws
                 )) == nil &&
-                xaoVerifyRewrite(["if", true, 1, 2], 1, [[["if", true, 1, 2], 1, "if-true", "fwd"]], laws) != nil &&
-                xaoVerifyRewrite(["fx+", 1, 2], 3, [[["fx+", 1, 2], 3, "const-fold", "fwd"]], laws) != nil),
+                (xaoVerifyRewrite(["if", true, 1, 2], 1, [[["if", true, 1, 2], 1, "if-true", "fwd"]], laws)) != nil &&
+                (xaoVerifyRewrite(["fx+", 1, 2], 3, [[["fx+", 1, 2], 3, "const-fold", "fwd"]], laws)) != nil),
             "narrowing steps (car-cons, generic fold, mixed if) are refused by the verifier; same-class if and fixnum fold verify"
         ),
         xaoStReport(
             "r2-f3-vector-macro-args",
-            ((xaoParseProgram("(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (x)) (quote (list (quote quote) x)))) (gen-mac) (def f () `#(,(mym (->>))))")).0 != nil &&
-                (xaoParseProgram("(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (p)) (quote (list (quote quote) (car p))))) (gen-mac) (def f () `#(,(mym (1 . 2))))")).0 != nil &&
-                (xaoParseProgram("(import vm) (def f () `#(,(mym (->>))))")).0 != nil &&
+            (((xaoParseProgram("(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (x)) (quote (list (quote quote) x)))) (gen-mac) (def f () `#(,(mym (->>))))")).0) != nil &&
+                ((xaoParseProgram("(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (p)) (quote (list (quote quote) (car p))))) (gen-mac) (def f () `#(,(mym (1 . 2))))")).0) != nil &&
+                ((xaoParseProgram("(import vm) (def f () `#(,(mym (->>))))")).0) != nil &&
                 ((xaoParseProgram("(def f () `#(,(foo (->>))))")).0) == nil),
             "a possible macro named only inside a quasiquoted #(...) still shields its arguments under fail-closed guards"
         ),
@@ -3213,8 +3213,8 @@ func xaoStTestR2Fixes(_ laws: Any?, _ tmpDir: Any?) -> Any? {
                 ((xaoParseProgram("(def f () (quasiquote a . 1.5))")).0) == nil &&
                 ((xaoParseProgram("(defmacro m (a . 1.5) a) (def main () 1)")).0) == nil &&
                 ((xaoParseProgram("(defmacro m (a) a . 1.5) (def main () 1)")).0) == nil &&
-                (xaoParseProgram("(def f () (quote (a . 1.5)))")).0 != nil &&
-                (xaoParseProgram("(defmacro m (a . rest) a) (def main () 1)")).0 != nil),
+                ((xaoParseProgram("(def f () (quote (a . 1.5)))")).0) != nil &&
+                ((xaoParseProgram("(defmacro m (a . rest) a) (def main () 1)")).0) != nil),
             "dotted float tails in quote, (un)quasiquote and defmacro params/spines are rejected; quoted dotted floats parse"
         ),
         xaoStKeptGuarded(
@@ -3233,9 +3233,9 @@ func xaoStTestR2Fixes(_ laws: Any?, _ tmpDir: Any?) -> Any? {
             "r2-f6-single-cap-slot",
             (((xaoParseProgram("(def !foo (x) x) (def f () !io (!foo (->>)) 42)")).0) == nil &&
                 ((xaoParseProgram("(def f () -> i64 !io (->>) 42)")).0) == nil &&
-                (xaoParseProgram("(def !foo (x) x) (def f () !io (!foo 1) 42)")).0 != nil &&
-                (xaoParseProgram("(def f () (!io) (->> 1 (+ 2)))")).0 != nil &&
-                (xaoParseProgram("(def f () -> (i64 (->> result (+ 1))) 1)")).0 != nil),
+                ((xaoParseProgram("(def !foo (x) x) (def f () !io (!foo 1) 42)")).0) != nil &&
+                ((xaoParseProgram("(def f () (!io) (->> 1 (+ 2)))")).0) != nil &&
+                ((xaoParseProgram("(def f () -> (i64 (->> result (+ 1))) 1)")).0) != nil),
             "->> checks skip at most one -> ret and one capability slot, like the compiler's def header split"
         ),
         xaoStReport(

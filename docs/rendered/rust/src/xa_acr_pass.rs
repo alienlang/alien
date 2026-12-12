@@ -1066,7 +1066,7 @@ fn xa_acr_p_rw_inst(ins: Val, fn_name: Val, user_fns: Val, valtbl: Val) -> Val {
         let tgt = xa_air_v_callee_name(args);
         if al_truthy(&(xa_acr_p_forbidden_hclo_p(tgt, user_fns))) {
             panic!("{}", xa_cat4("acr-pass: unsupported closure target in ", fn_name, ": ", tgt));
-        } else if (!(xa_acr_p_rewrite_link_hook(tgt, user_fns)).is_none()) {
+        } else if (!((xa_acr_p_rewrite_link_hook(tgt, user_fns)).is_none())) {
             panic!("{}", xa_cat4("acr-pass: hook stub used as a first-class value in ", fn_name, ": ", tgt));
         } else {
             let prefixed_p = xa_acr_p_starts_with_p(tgt, "__xa_b_");
@@ -1093,7 +1093,7 @@ fn xa_acr_p_rw_inst(ins: Val, fn_name: Val, user_fns: Val, valtbl: Val) -> Val {
         let tgt = (if pairp(args) { xa_air_v_op_arg1(head(args)).to_string() } else { "" });
         if al_truthy(&(xa_acr_p_forbidden_sym_p(tgt))) {
             panic!("{}", xa_cat4("acr-pass: unsupported l.sym.addr target in ", fn_name, ": ", tgt));
-        } else if (!(xa_acr_p_rewrite_link_hook(tgt, user_fns)).is_none()) {
+        } else if (!((xa_acr_p_rewrite_link_hook(tgt, user_fns)).is_none())) {
             panic!("{}", xa_cat4("acr-pass: hook stub used as a first-class value in ", fn_name, ": ", tgt));
         } else {
             xa_acr_p_audit_ops_stk(args, fn_name, opstr);

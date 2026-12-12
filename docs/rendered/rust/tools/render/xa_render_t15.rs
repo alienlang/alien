@@ -5748,7 +5748,7 @@ pub fn xar_t15_pjtr_call(args: Val, env: Val, stbl: Val, lang: String) -> String
     if (lang == "rust") {
         let trait_ = nth(0, meta);
         let tuple_2 = nth(2, meta);
-        let is_scoped = (!(nth(4, meta)).is_none());
+        let is_scoped = (!((nth(4, meta)).is_none()));
         let st_d = xar_stbl_rust_dyn(stbl, "rust");
         let t0 = xar_render_type_in(head(tuple_2), "rust", kw, env, st_d);
         let trest = xar_render_type_list_in(tail(tuple_2), "rust", kw, env, st_d, None);

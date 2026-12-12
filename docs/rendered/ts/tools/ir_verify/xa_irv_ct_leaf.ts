@@ -903,12 +903,12 @@ export function xclCondChk(cx: unknown, i: bigint, ins: unknown, st: unknown, pr
       al_equal((cx.get("arch") ?? null), "aarch64")
         ? (
           al_truthy(member(al_at(ins, 9n), [10n, 11n]))
-            ? al_bool((!(cx.get("lead") ?? null).has(i)))
+            ? al_bool((!((cx.get("lead") ?? null).has(i))))
             : null
         )
         : (
           al_truthy(member(al_at(ins, 9n), [5n, 6n]))
-            ? al_bool((!(cx.get("lead") ?? null).has(i)))
+            ? al_bool((!((cx.get("lead") ?? null).has(i))))
             : null
         )
     )) &&

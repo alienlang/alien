@@ -2949,7 +2949,7 @@ fn xav_a64_load_elig_p(base: i64, off: i64, st: Vec<Val>) -> bool {
                 (
                     ((al_map_get_or(al_at(st, 24), w, 0) & 1) == 0) &&
                     (
-                        (!(al_at(st, 24)).contains_key(-16)) &&
+                        (!((al_at(st, 24)).contains_key(-16))) &&
                         (((w >= 232) && (w < 264)) || ((w >= 512) && (w < 8704)))
                     )
                 )
@@ -3041,8 +3041,8 @@ fn xav_a64_elig_gen(ins: Vec<Val>, st: Vec<Val>, rbit: i64, nconsts: XaiIntIntMa
         if ((!(b == 31)) &&
             (!(b == 29)) &&
             (!(b == 28)) &&
-            (!(al_at(st, 14)).contains_key(b)) &&
-            (!(al_at(st, 15)).contains_key(b)) &&
+            (!((al_at(st, 14)).contains_key(b))) &&
+            (!((al_at(st, 15)).contains_key(b))) &&
             al_truthy(&(xav_a64_heap_index_p(x, st))) &&
             al_truthy(&(xav_a64_load_elig_p(b, 0, st)))) {
             rbit
@@ -4957,7 +4957,7 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
             if (!(pairp(entry_ins) && al_eq(head(entry_ins), sym("lbl")) && (nth(1, entry_ins) == fn_name))) {
                 (None, concat(fn_name, ": AArch64 function must start with (lbl \"", fn_name, "\")"), 0)
             } else {
-                let allow_priv = ((ctx.len() > 11) && (!(al_at(ctx, 11)).is_none()));
+                let allow_priv = ((ctx.len() > 11) && (!((al_at(ctx, 11)).is_none())));
                 let pe = if (pairp(cfg) && (!al_truthy(&(allow_priv)))) {
                     ""
                 } else {
@@ -5056,7 +5056,7 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
     } else if ((nth(1, xav_mir_dump_root_of(form, "a64")) == 1) &&
         (!al_truthy(&(xav_a64_csp_legacy_p(rt_tbls))))) {
         (None, "-v1 xa-air-a64-mir-dump root requires --legacy-dump (use the versioned -v2 dump)", 0, 0, 0)
-    } else if (!(xav_mir_dump_form_ev_err(form, "a64")).is_none()) {
+    } else if (!((xav_mir_dump_form_ev_err(form, "a64")).is_none())) {
         (None, concat("[", nth(1, form), " A64-MIR] ", (xav_mir_dump_form_ev_err(form, "a64")).to_string()), 0, 0, 0)
     } else {
         let mode = nth(1, form);

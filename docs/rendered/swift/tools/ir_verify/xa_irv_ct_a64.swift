@@ -269,11 +269,11 @@ func xcaShiftAv(_ av: Any?, _ kind: String, _ k: Int64) -> Any? {
 /// Shift kind of a shifted-register mnemonic suffix, or nil for the plain register form.
 func xcaShKind(_ op: Any?) -> Any {
     let s = String(op)
-    if xavStrEndsWithP(s, "-lsl") != nil {
+    if (xavStrEndsWithP(s, "-lsl")) != nil {
         return "lsl"
-    } else if xavStrEndsWithP(s, "-lsr") != nil {
+    } else if (xavStrEndsWithP(s, "-lsr")) != nil {
         return "lsr"
-    } else if xavStrEndsWithP(s, "-asr") != nil {
+    } else if (xavStrEndsWithP(s, "-asr")) != nil {
         return "asr"
     } else {
         return nil
@@ -302,21 +302,21 @@ func xcaAlu2(_ fam: String, _ a: Any?, _ b: Any?) -> Any? {
 /// Operation family of a register ALU mnemonic.
 func xcaAluFam(_ op: Any?) -> String {
     let s = String(op)
-    if xavStrStartsWithP(s, "adds") != nil {
+    if (xavStrStartsWithP(s, "adds")) != nil {
         return "add"
-    } else if xavStrStartsWithP(s, "add") != nil {
+    } else if (xavStrStartsWithP(s, "add")) != nil {
         return "add"
-    } else if xavStrStartsWithP(s, "subs") != nil {
+    } else if (xavStrStartsWithP(s, "subs")) != nil {
         return "sub"
-    } else if xavStrStartsWithP(s, "sub") != nil {
+    } else if (xavStrStartsWithP(s, "sub")) != nil {
         return "sub"
-    } else if xavStrStartsWithP(s, "and") != nil {
+    } else if (xavStrStartsWithP(s, "and")) != nil {
         return "and"
-    } else if xavStrStartsWithP(s, "bic") != nil {
+    } else if (xavStrStartsWithP(s, "bic")) != nil {
         return "bic"
-    } else if xavStrStartsWithP(s, "orr") != nil {
+    } else if (xavStrStartsWithP(s, "orr")) != nil {
         return "orr"
-    } else if xavStrStartsWithP(s, "orn") != nil {
+    } else if (xavStrStartsWithP(s, "orn")) != nil {
         return "orn"
     } else {
         return "eor"
@@ -377,7 +377,7 @@ func xcaStepAddi(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
     let s = String(op)
     let fl = (op == "adds-i" || op == "adds-i12" || op == "subs-i" || op == "subs-i12")
     let subP = xavStrStartsWithP(s, "sub")
-    let k0 = (xavStrEndsWithP(s, "12") != nil ? nth(3, ins) * 4096 : nth(3, ins))
+    let k0 = ((xavStrEndsWithP(s, "12")) != nil ? nth(3, ins) * 4096 : nth(3, ins))
     let k = (subP != nil ? 0 - k0 : k0)
     let d = nth(1, ins)
     let a = xcbReg(st, nth(2, ins))
@@ -420,13 +420,13 @@ func xcaStepAddi(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
 func xcaStepBm(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let op = ins.0
     let s = String(op)
-    let n = (xavStrEndsWithP(s, "0") != nil ? 0 : 1)
+    let n = ((xavStrEndsWithP(s, "0")) != nil ? 0 : 1)
     let mask = xcaBmAv(n, nth(3, ins), nth(4, ins))
     let a = xcaRz(st, nth(2, ins))
     let r = ({
-        if xavStrStartsWithP(s, "and") != nil {
+        if (xavStrStartsWithP(s, "and")) != nil {
             return xctAnd(a, mask)
-        } else if xavStrStartsWithP(s, "orr") != nil {
+        } else if (xavStrStartsWithP(s, "orr")) != nil {
             return xctOr(a, mask)
         } else {
             return xctXor(a, mask)
@@ -512,9 +512,9 @@ func xcaStepBits(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
 func xcaMulFixTag(_ st: Any?, _ rn: Int64, _ a: Any?, _ rm: Int64, _ b: Any?) -> Any? {
     let vn = (rn == 31 ? nil : xcbVn(st, rn))
     let vm = (rm == 31 ? nil : xcbVn(st, rm))
-    if (vn != nil && xctFixMulNoOvfP(a, b) != nil) {
+    if (vn != nil && (xctFixMulNoOvfP(a, b)) != nil) {
         return [vn, xctKo(b)]
-    } else if (vm != nil && xctFixMulNoOvfP(b, a) != nil) {
+    } else if (vm != nil && (xctFixMulNoOvfP(b, a)) != nil) {
         return [vm, xctKo(a)]
     } else {
         return nil
@@ -560,7 +560,7 @@ func xcaStepMul(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
             return xcaVshiftK(op, a, xctKo(b) & ((op == "rorv32" ? 31 : 63)))
         } else if (op == "asrv" && xctFx(a) != nil) {
             return (xctData([a, b])).merging([4: true]) { _, new in new }
-        } else if (op == "udiv32" || op == "rorv32" || xavStrStartsWithP(String(op), "crc32c") != nil) {
+        } else if (op == "udiv32" || op == "rorv32" || (xavStrStartsWithP(String(op), "crc32c")) != nil) {
             return xctZext(xctData([a, b]), 32)
         } else {
             return xctData([a, b])
@@ -574,7 +574,7 @@ func xcaStepMul(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
                 st1[0],
                 st1[1],
                 st1[2],
-                st1[3].merging([(op == "smulh" ? "mh" : "ml") + String(nvn): ftag]) { _, new in new }
+                st1[3].merging([((op == "smulh" ? "mh" : "ml")) + String(nvn): ftag]) { _, new in new }
             ]
         } else {
             return st1
@@ -604,7 +604,7 @@ func xcaStepMov(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let s = nth(2, ins)
     if d == 31 {
         return (c, xcbSet(st, 31, xcbReg(st, s)), 0, nil)
-    } else if (s == 27 && xctHpRegP(xcbReg(st, 27)) != nil) {
+    } else if (s == 27 && (xctHpRegP(xcbReg(st, 27))) != nil) {
         let (c2, st2) = xcbHpCopy(c, st, d, 27, idx)
         return (c2, st2, 0, nil)
     } else {
@@ -639,7 +639,7 @@ func xcaStepCmp(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         }
     }())
     let b = ({
-        if xavStrEndsWithP(s, "12") != nil {
+        if (xavStrEndsWithP(s, "12")) != nil {
             return xctConst(nth(2, ins) * 4096)
         } else if immP != nil {
             return xctConst(nth(2, ins))
@@ -664,7 +664,7 @@ func xcaStepCmp(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         return xcaStepCcmp(c, st, ins, a, b, same, fs)
     } else if (op == "cmn-i" || op == "cmn-i12") {
         return (c, xcbSetFlags(st, fs, xcbArithSrc(xctAddsub(a, b, nil))), 0, nil)
-    } else if xavStrStartsWithP(s, "tst") != nil {
+    } else if (xavStrStartsWithP(s, "tst")) != nil {
         return (c, xcbSetFlags(st, fs, xcaLogicSrc((same != nil ? a : xctAnd(a, b)))), 0, nil)
     } else {
         let needVn = (va == nil && !(n == 31))
@@ -784,25 +784,25 @@ func xcaStepCsel(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
 /// Access shape of a single-register load/store mnemonic: (list width signed-p vector-p) or nil.
 func xcaMemShape(_ op: Any?) -> Any {
     let s = String(op)
-    if (xavStrEndsWithP(s, "sw-x") != nil || xavStrEndsWithP(s, "sw-rx") != nil) {
+    if ((xavStrEndsWithP(s, "sw-x")) != nil || (xavStrEndsWithP(s, "sw-rx")) != nil) {
         return [4, true, nil]
-    } else if (xavStrEndsWithP(s, "sh-x") != nil || xavStrEndsWithP(s, "sh-rx") != nil) {
+    } else if ((xavStrEndsWithP(s, "sh-x")) != nil || (xavStrEndsWithP(s, "sh-rx")) != nil) {
         return [2, true, nil]
-    } else if (xavStrEndsWithP(s, "sb-x") != nil || xavStrEndsWithP(s, "sb-rx") != nil) {
+    } else if ((xavStrEndsWithP(s, "sb-x")) != nil || (xavStrEndsWithP(s, "sb-rx")) != nil) {
         return [1, true, nil]
-    } else if (xavStrEndsWithP(s, "-x") != nil || xavStrEndsWithP(s, "-rx") != nil) {
+    } else if ((xavStrEndsWithP(s, "-x")) != nil || (xavStrEndsWithP(s, "-rx")) != nil) {
         return [8, nil, nil]
-    } else if (xavStrEndsWithP(s, "-w") != nil || xavStrEndsWithP(s, "-rw") != nil) {
+    } else if ((xavStrEndsWithP(s, "-w")) != nil || (xavStrEndsWithP(s, "-rw")) != nil) {
         return [4, nil, nil]
-    } else if (xavStrEndsWithP(s, "-h") != nil || xavStrEndsWithP(s, "-rh") != nil) {
+    } else if ((xavStrEndsWithP(s, "-h")) != nil || (xavStrEndsWithP(s, "-rh")) != nil) {
         return [2, nil, nil]
-    } else if (xavStrEndsWithP(s, "-b") != nil || xavStrEndsWithP(s, "-rb") != nil) {
+    } else if ((xavStrEndsWithP(s, "-b")) != nil || (xavStrEndsWithP(s, "-rb")) != nil) {
         return [1, nil, nil]
-    } else if (xavStrEndsWithP(s, "-d") != nil || xavStrEndsWithP(s, "-rd") != nil) {
+    } else if ((xavStrEndsWithP(s, "-d")) != nil || (xavStrEndsWithP(s, "-rd")) != nil) {
         return [8, nil, true]
-    } else if (xavStrEndsWithP(s, "-s") != nil || xavStrEndsWithP(s, "-rs") != nil) {
+    } else if ((xavStrEndsWithP(s, "-s")) != nil || (xavStrEndsWithP(s, "-rs")) != nil) {
         return [4, nil, true]
-    } else if (xavStrEndsWithP(s, "-q") != nil || xavStrEndsWithP(s, "-rq") != nil) {
+    } else if ((xavStrEndsWithP(s, "-q")) != nil || (xavStrEndsWithP(s, "-rq")) != nil) {
         return [16, nil, true]
     } else {
         return nil
@@ -889,7 +889,7 @@ func xcaStepMem(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let rt = nth(1, ins)
     let b = nth(2, ins)
     let regP = xavListLen(ins) == 5
-    let acq = (xavStrStartsWithP(s, "ldar") != nil || xavStrStartsWithP(s, "stlr") != nil)
+    let acq = ((xavStrStartsWithP(s, "ldar")) != nil || (xavStrStartsWithP(s, "stlr")) != nil)
     let ix = ((regP != nil && !(nth(3, ins) == 31)) ? nth(3, ins) : -1)
     let disp = ({
         if regP != nil {
@@ -913,15 +913,15 @@ func xcaStepPair(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
     let op = ins.0
     let s = String(op)
     let w = ({
-        if xavStrStartsWithP(s, "ldp-q") != nil {
+        if (xavStrStartsWithP(s, "ldp-q")) != nil {
             return 16
-        } else if xavStrStartsWithP(s, "stp-q") != nil {
+        } else if (xavStrStartsWithP(s, "stp-q")) != nil {
             return 16
         } else {
             return 8
         }
     }())
-    let vecP = (xavStrEndsWithP(s, "-d-off") != nil || xavStrEndsWithP(s, "-q-off") != nil)
+    let vecP = ((xavStrEndsWithP(s, "-d-off")) != nil || (xavStrEndsWithP(s, "-q-off")) != nil)
     let r1 = nth(1, ins)
     let r2 = nth(2, ins)
     let b = nth(3, ins)
@@ -933,7 +933,7 @@ func xcaStepPair(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
     } else if op == "ldp-post" {
         let (c1, st1) = xcaLdPair(c, st, idx, r1, r2, b, 0, 8)
         return (c1, xcbSet(st1, b, xcbSoImm(xctAddsub(xcbReg(st, b), xctConst(off), nil), xcbReg(st, b), off)), 0, nil)
-    } else if xavStrStartsWithP(s, "stp") != nil {
+    } else if (xavStrStartsWithP(s, "stp")) != nil {
         let (c1, st1, k1, t1) = xcaSt(c, st, idx, b, -1, off, w, xcaStVal(st, r1, vecP))
         return xcaSt(c1, st1, idx, b, -1, off + w, w, xcaStVal(st, r2, vecP))
     } else {
@@ -1122,7 +1122,7 @@ func xcaStepCall(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
         } else {
             return (c2, xcbSet(st2, 30, xctPub()), 0, nil)
         }
-    } else if (stringp(tgt) && xavStrStartsWithP(tgt, "rt_") != nil) {
+    } else if (stringp(tgt) && (xavStrStartsWithP(tgt, "rt_")) != nil) {
         let (c2, st2) = xcaRtCall(c, st, tgt, idx)
         if st2 == nil {
             return (c2, st, 3, nil)
@@ -1140,7 +1140,7 @@ func xcaTail(_ c: XaiCfgMap, _ st: Any?, _ tgt: String, _ idx: Int64) -> Any? {
     if ((c["mfns"].index(forKey: tgt) != nil) && sp != nil) {
         let (c2, ex) = xcbUserCall(c, st, tgt, sp, true, idx)
         return xcbAddExit(c2, ex)
-    } else if xavStrStartsWithP(tgt, "rt_") != nil {
+    } else if (xavStrStartsWithP(tgt, "rt_")) != nil {
         let (c2, st2) = xcaRtCall(c, st, tgt, idx)
         return xcbAddExit(c2, st2)
     } else {
@@ -1245,7 +1245,7 @@ func xcaStepCond(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
     let secret = (bc != nil ? fl[0] : xctS(v))
     let local = (c["lmap"].index(forKey: tgt) != nil)
     let sel = (local != nil &&
-        xctDeclassP(c, c["fnname"]) != nil &&
+        (xctDeclassP(c, c["fnname"])) != nil &&
         xcaPureTailP(c, c["lmap"][tgt], 0) &&
         xcaPureTailP(c, idx + 1, 0))
     let c1 = ({
@@ -1283,7 +1283,7 @@ func xcaStepCond(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
 func xcaStepJmp(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let op = ins.0
     if op == "ret" {
-        if xctS(xcaRz(st, 30)) != nil {
+        if (xctS(xcaRz(st, 30))) != nil {
             return (xctViol(c, xcbWhere(c, idx) + ": ret on secret link register x30"), st, 3, nil)
         } else if (xcaSp(st) != nil && xcaSp(st) == 0) {
             return (xcbAddExit(c, st), st, 3, nil)
@@ -1296,7 +1296,7 @@ func xcaStepJmp(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         return (xcaTail(c, st, nth(1, ins), idx), st, 3, nil)
     } else if op == "brk" {
         return (c, st, 3, nil)
-    } else if xctS(xcaRz(st, nth(1, ins))) != nil {
+    } else if (xctS(xcaRz(st, nth(1, ins)))) != nil {
         return (xctViol(c, xcbWhere(c, idx) + ": indirect " + String(op) + " on secret target register"), st, 3, nil)
     } else if op == "blr" {
         return (xctViol(c, xcbWhere(c, idx) + ": indirect blr (unaudited control transfer, fail closed)"), st, 3, nil)
@@ -1317,7 +1317,7 @@ func xcaStepJmp(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
 /// writes it), so a helper called after a rewrite would read and write thread state the model never sees.
 func xcaStep(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let (c2, st2, ctl, tgt) = xcaStepOp(c, st, ins, idx)
-    if (st2 == nil || xctSameP(xcbReg(st, 28), xcbReg(st2, 28)) != nil) {
+    if (st2 == nil || (xctSameP(xcbReg(st, 28), xcbReg(st2, 28))) != nil) {
         return (c2, st2, ctl, tgt)
     } else {
         return (xctViol(c2, xcbWhere(c, idx) + ": write to the TCB register x28 (fail closed)"), st2, ctl, tgt)

@@ -505,14 +505,14 @@ private fun xaeHasNanLoop(stk: List<Any?>, seen: Map<Any?, Any?>): Boolean {
                 }
             }
             xaeRawStructP(item) != null -> {
-                if (xaeEqtHas(seen, item) != null) {
+                if ((xaeEqtHas(seen, item)) != null) {
                     return xaeHasNanLoop(rem, seen)
                 } else {
                     return xaeHasNanLoop(Pair(xaeRawStructInner(item), rem), xaeEqtAdd(seen, item))
                 }
             }
             (pairp(item) || vecp(item)) -> {
-                if (xaeEqtHas(seen, item) != null) {
+                if ((xaeEqtHas(seen, item)) != null) {
                     return xaeHasNanLoop(rem, seen)
                 } else {
                     val ns = xaeEqtAdd(seen, item)
@@ -1006,7 +1006,7 @@ fun xaeBAppend(args: Any?, genv: Any?): Any? {
         args == null -> {
             return null
         }
-        xaeLenGtP(args, 1030L) != null -> {
+        (xaeLenGtP(args, 1030L)) != null -> {
             xaeAppendChkLongRev(reverse(args).second)
             return apply(append, args)
         }
@@ -1334,7 +1334,7 @@ private fun alInit92() {
 
 // Builtin handler for string-append using compiler-parity >1030-arg diagnostics and bytes-concat.
 fun xaeBStringAppend(args: Any?, genv: Any?): Any? {
-    if (xaeLenGtP(args, 1030L) != null) {
+    if ((xaeLenGtP(args, 1030L)) != null) {
         xaeCheckStrListLong(args)
     } else {
         xaeCheckStrList(args, "string-append")
@@ -1744,7 +1744,7 @@ fun xaeValHasRawLoop(stk: List<Any?>, seen: Map<Any?, Any?>): Boolean {
                 return true
             }
             (pairp(item) || vecp(item) || mapp(item)) -> {
-                if (xaeEqtHas(seen, item) != null) {
+                if ((xaeEqtHas(seen, item)) != null) {
                     return xaeValHasRawLoop(rem, seen)
                 } else {
                     val ns = xaeEqtAdd(seen, item)
@@ -2258,7 +2258,7 @@ fun xaeModValidSegP(s: Any?): Any? {
         s.size >= 1L &&
         s.size <= 64L &&
         xaeModAlphaP(s[0]) != null &&
-        xaeModValidSegLoop(s, 1L, s.size) != null)
+        (xaeModValidSegLoop(s, 1L, s.size)) != null)
 }
 
 // Validates dot-separated module path segments (at most 8 segments, each starting with alpha/_).
@@ -2297,7 +2297,7 @@ fun xaeModValidNameP(s: Any?): Any? {
     return (stringp(s) &&
         s.size >= 1L &&
         s.size <= 64L &&
-        xaeModValidNameLoop(s, 0L, s.size, 0L, 1L) != null)
+        (xaeModValidNameLoop(s, 0L, s.size, 0L, 1L)) != null)
 }
 
 // Finds the byte index of the rightmost '/' in a string, or -1 if unqualified.
@@ -3474,7 +3474,7 @@ fun xaeModRwType(texpr: Any?, tpset: Any?, env: Any?): Any? {
         xaeT15RecordFormP(texpr) != null -> {
             return xaeT15ModRwRecord(texpr, tpset, env, emptyMap())
         }
-        (xaeT12RefineShapeP(texpr) != null && xaeT12ModRefineBaseP(texpr.first, tpset, env) != null) -> {
+        (xaeT12RefineShapeP(texpr) != null && (xaeT12ModRefineBaseP(texpr.first, tpset, env)) != null) -> {
             return xaeT12ModRwRtype(texpr, tpset, env, emptyMap())
         }
         (pairp(texpr) && xaeProperListLenLoop(texpr, 0L) >= 0L) -> {
@@ -3541,7 +3541,7 @@ fun xaeModSubpatEval(pat: Any?, headp: Any?, env: Any?, pvars: Any?, baseLex: An
                 headp != null -> {
                     return Pair(xaeModRwSym(pat, emptyMap(), null, env), pvars)
                 }
-                (xaeModLastSlash(sn, 0L, -1L) >= 0L || xaeModIsAdtCtorP(sn, env[4], env) != null) -> {
+                (xaeModLastSlash(sn, 0L, -1L) >= 0L || (xaeModIsAdtCtorP(sn, env[4], env)) != null) -> {
                     return Pair(xaeModRwSym(pat, emptyMap(), null, env), pvars)
                 }
                 else -> {

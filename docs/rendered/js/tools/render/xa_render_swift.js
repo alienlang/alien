@@ -1026,11 +1026,10 @@ function xarSwWrapRecv(s) {
     return "nil";
   } else {
     const c0 = al_at(s, 0n);
-    const c1 = al_at(s, al_wrap((n - 1n)));
     if (((c0 === 45n) ||
       (al_truthy(xarStrContainsP(s, " ")) &&
-        (!((c0 === 40n) && (c1 === 41n))) &&
-        (!((c0 === 91n) && (c1 === 93n)))))) {
+        (!(al_truthy(xarBalancedWrapP(s, 40n, 41n)))) &&
+        (!(al_truthy(xarBalancedWrapP(s, 91n, 93n))))))) {
       return ("(" + s + ")");
     } else {
       return s;
@@ -1143,7 +1142,7 @@ function xarSwRenderCond(expr, env, stbl) {
     if (al_truthy(xarSwBoolExprP(expr, env, stbl))) {
       return s;
     } else {
-      return (s + " != nil");
+      return (xarSwWrapRecv(s) + " != nil");
     }
   }
 }
@@ -1568,13 +1567,12 @@ function xarSwRenderStdBuiltin(hn, args, n, env, stbl) {
   } else if ((al_equal(hn, "null") && (n === 1n))) {
     return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + " == nil");
   } else if ((al_equal(hn, "string-append") || al_equal(hn, "cat") || al_equal(hn, "str-cat"))) {
-    const vals = xarSwRenderExprList(args, env, stbl, null);
-    if ((vals === null)) {
+    if ((args === null)) {
       return "\"\"";
-    } else if ((tail(vals) === null)) {
-      return head(vals);
+    } else if ((tail(args) === null)) {
+      return xarSwRenderExpr(head(args), env, stbl);
     } else {
-      return stringJoin(vals, " + ");
+      return stringJoin(xarSwRenderInfixArgs(args, env, stbl, null), " + ");
     }
   } else if (((al_equal(hn, "str") || al_equal(hn, "int->str") || al_equal(hn, "number-to-string")) &&
     (n === 1n))) {

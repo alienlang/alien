@@ -810,7 +810,7 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
             let rest_ty = al_at(drec, 16);
             let epset = (if feps.is_none() { None } else { xal_mod_str_list_to_map(feps, HashMap::new()) });
             let local_fn_tmap = (if ftps.is_none() { fn_tmap } else { xal_tmap_with_tparams(tmap, ftps) });
-            if (!(al_at(drec, 10)).is_none()) {
+            if (!((al_at(drec, 10)).is_none())) {
                 cons(None, al_at(drec, 10))
             } else if (!(al_truthy(&(xal_check_opt_types_valid_eff_p(al_at(drec, 3), local_fn_tmap, epset, true, None))) &&
                 ((al_at(drec, 4)).is_none() ||
@@ -830,9 +830,9 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
                     concat("Type error: invalid &rest parameter type in defun ", (al_at(drec, 0)).to_string())
                 )
             } else if al_eq(al_at(drec, 9), sym("effect")) {
-                if ((!(al_at(drec, 6)).is_none()) ||
-                    (!(al_at(drec, 7)).is_none()) ||
-                    (!(al_at(drec, 8)).is_none())) {
+                if ((!((al_at(drec, 6)).is_none())) ||
+                    (!((al_at(drec, 7)).is_none())) ||
+                    (!((al_at(drec, 8)).is_none()))) {
                     cons(
                         None,
                         concat("Lean verify error: effectful function ", (al_at(drec, 0)).to_string(), " cannot have requires/ensures/decreases contracts")
@@ -1794,7 +1794,7 @@ pub fn xal_pure_int_expr_p(expr: Val, vars: Val) -> Val {
     if numberp(expr) {
         true
     } else if symbolp(expr) {
-        (!(member(expr, vars)).is_none())
+        (!((member(expr, vars)).is_none()))
     } else if (!pairp(expr)) {
         None
     } else if (!symbolp(head(expr))) {

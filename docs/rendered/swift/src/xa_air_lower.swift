@@ -1623,7 +1623,7 @@ func xaAirLParseParamsCollect(_ ps: Any?, _ seen: Any?, _ rawsRev: Any?) -> Any?
         } else {
             let nm = pr.1.0
             let gk = pr.1.1
-            if xaSbHasP(nm, seen) != nil {
+            if (xaSbHasP(nm, seen)) != nil {
                 return xaAirErr("air-lower: duplicate parameter " + nm)
             } else {
                 return xaAirLParseParamsCollect(ps.1, xaSbPut(nm, true, seen), ((nm, gk), rawsRev))
@@ -2002,7 +2002,7 @@ private func xaAirLRetcntHasP(_ name: Any?, _ arities: Any?) -> Any? {
 func xaAirLInferCallRetcnt(_ hn: Any?, _ env: Any?, _ fnRetMap: Any?) -> Any? {
     let aliasP = (hn != nil && xaBiAliasP(hn) != nil)
     let name = (aliasP != nil ? xaBiName(hn) : hn)
-    let lexicalP = (!(aliasP != nil) && name != nil && xaSbHasP(name, env) != nil)
+    let lexicalP = (!(aliasP != nil) && name != nil && (xaSbHasP(name, env)) != nil)
     let rc = ((aliasP != nil || lexicalP != nil || name == nil) ? nil : xaAirLRetcntGet(name, fnRetMap))
     if rc != nil {
         return rc
@@ -2019,7 +2019,7 @@ func xaAirLInferCallRetcnt(_ hn: Any?, _ env: Any?, _ fnRetMap: Any?) -> Any? {
 func xaAirLInferCallRetcntArgs(_ hn: Any?, _ args: Any?, _ env: Any?, _ fnRetMap: Any?) -> Any? {
     let aliasP = (hn != nil && xaBiAliasP(hn) != nil)
     let name = (aliasP != nil ? xaBiName(hn) : hn)
-    let lexicalP = (!(aliasP != nil) && name != nil && xaSbHasP(name, env) != nil)
+    let lexicalP = (!(aliasP != nil) && name != nil && (xaSbHasP(name, env)) != nil)
     let rc = ((aliasP != nil || lexicalP != nil || name == nil) ? nil : xaAirLRetcntGet(name, fnRetMap))
     if rc != nil {
         return rc
@@ -2032,9 +2032,9 @@ func xaAirLInferCallRetcntArgs(_ hn: Any?, _ args: Any?, _ env: Any?, _ fnRetMap
             let tBase = (tAlias != nil ? xaBiName(tnm) : tnm)
             if (tBase == "funcall" || tBase == "apply") {
                 return -1
-            } else if (!(tAlias != nil) && xaSbHasP(tBase, env) != nil) {
+            } else if (!(tAlias != nil) && (xaSbHasP(tBase, env)) != nil) {
                 return -1
-            } else if (!(tAlias != nil) && xaAirLRetcntHasP(tBase, fnRetMap) != nil) {
+            } else if (!(tAlias != nil) && (xaAirLRetcntHasP(tBase, fnRetMap)) != nil) {
                 return xaAirLRetcntGet(tBase, fnRetMap)
             } else if tBase == "ffi-f64-dot-norm-ptr" {
                 return 2
@@ -2098,7 +2098,7 @@ private func xaAirLInferRetcntCall(_ mode: Any?, _ args: Any?, _ env: Any?, _ in
     let rc = xaAirLInferCallRetcntArgs(hn, args, env, fnRetMap)
     let bn = (xaBiAliasP(hn) != nil ? xaBiName(hn) : hn)
     if (inCatch != nil &&
-        (rc < 0 || xaAirLRetcntHasP(hn, fnRetMap) != nil || bn == "funcall" || bn == "apply")) {
+        (rc < 0 || (xaAirLRetcntHasP(hn, fnRetMap)) != nil || bn == "funcall" || bn == "apply")) {
         return -1
     } else if !(mode == "tail") {
         return xaAirLInferRetcntLoop(s1, fnRetMap, hasMv, maxCnt)
@@ -2316,13 +2316,13 @@ func xaAirLFnsigsToRetmapDefs(_ defs: Any?, _ m: Any?) -> Any? {
 /// The prefilter must admit every call the fixed-point pass could widen.
 func xaAirLCallCanMvP(_ hn: Any?, _ env: Any?, _ mvSet: Any?, _ fnRetMap: Any?) -> Any? {
     return (!(xaAirLInferCallRetcnt(hn, env, fnRetMap) == 1) ||
-        (hn != nil && !(xaBiAliasP(hn) != nil) && xaSbHasP(hn, mvSet) != nil))
+        (hn != nil && !(xaBiAliasP(hn) != nil) && (xaSbHasP(hn, mvSet)) != nil))
 }
 
 /// Prefilter helper checking whether a call (including `funcall`/`apply` of a candidate callee) may yield multiple values.
 func xaAirLCallCanMvPArgs(_ hn: Any?, _ args: Any?, _ env: Any?, _ mvSet: Any?, _ fnRetMap: Any?) -> Any? {
     return (!(xaAirLInferCallRetcntArgs(hn, args, env, fnRetMap) == 1) ||
-        (hn != nil && !(xaBiAliasP(hn) != nil) && xaSbHasP(hn, mvSet) != nil) ||
+        (hn != nil && !(xaBiAliasP(hn) != nil) && (xaSbHasP(hn, mvSet)) != nil) ||
         ({
             let bn = ((hn != nil && xaBiAliasP(hn) != nil) ? xaBiName(hn) : hn)
             return ((bn == "funcall" || bn == "apply") &&
@@ -2330,7 +2330,7 @@ func xaAirLCallCanMvPArgs(_ hn: Any?, _ args: Any?, _ env: Any?, _ mvSet: Any?, 
                 symbolp(args.0) &&
                 ({
                     let tnm = symbolToString(args.0)
-                    return (!(xaBiAliasP(tnm) != nil) && xaSbHasP(tnm, mvSet) != nil)
+                    return (!(xaBiAliasP(tnm) != nil) && (xaSbHasP(tnm, mvSet)) != nil)
                 }()) != nil)
         }()) != nil)
 }
@@ -2350,7 +2350,7 @@ func xaAirLExprCanMvLoop(_ stk: Any?, _ mvSet: Any?, _ fnRetMap: Any?) -> Any? {
         if (!pairp(e) || !(xaAirProperListP(e) != nil)) {
             return xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)
         } else if !symbolp(e.0) {
-            return (mode == "tail" || inCatch != nil || xaAirLExprCanMvLoop(rem, mvSet, fnRetMap) != nil)
+            return (mode == "tail" || inCatch != nil || (xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)) != nil)
         } else {
             let hn = symbolToString(e.0)
             let args = e.1
@@ -2472,21 +2472,21 @@ func xaAirLExprCanMvLoop(_ stk: Any?, _ mvSet: Any?, _ fnRetMap: Any?) -> Any? {
                     let step = reverse(args.1).0
                     let head = (pairp(step) ? step.0 : step)
                     let lhn = (symbolp(head) ? symbolToString(head) : nil)
-                    return (xaAirLCallCanMvP(lhn, env, mvSet, fnRetMap) != nil ||
-                        xaAirLExprCanMvLoop(rem, mvSet, fnRetMap) != nil)
+                    return ((xaAirLCallCanMvP(lhn, env, mvSet, fnRetMap)) != nil ||
+                        (xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)) != nil)
                 } else {
                     return xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)
                 }
             } else {
                 let bn = (xaBiAliasP(hn) != nil ? xaBiName(hn) : hn)
                 return (((inCatch != nil || mode == "tail") &&
-                        xaAirLCallCanMvPArgs(hn, args, env, mvSet, fnRetMap) != nil) ||
-                    (inCatch != nil && (xaSbHasP(hn, fnRetMap) != nil || bn == "funcall" || bn == "apply")) ||
-                    xaAirLExprCanMvLoop(
+                        (xaAirLCallCanMvPArgs(hn, args, env, mvSet, fnRetMap)) != nil) ||
+                    (inCatch != nil && ((xaSbHasP(hn, fnRetMap)) != nil || bn == "funcall" || bn == "apply")) ||
+                    (xaAirLExprCanMvLoop(
                         (inCatch != nil ? xaAirLPushAllMode(args, "scan-ret", env, true, rem) : rem),
                         mvSet,
                         fnRetMap
-                    ) != nil)
+                    )) != nil)
             }
         }
     }
@@ -2500,7 +2500,7 @@ func xaAirLBuildMvCandSet(_ defs: Any?, _ acc: Any?) -> Any? {
         let d = defs.0
         return xaAirLBuildMvCandSet(
             defs.1,
-            ((nth(5, d) != nil || nth(8, d) != nil) ? acc : xaSbPut(nth(0, d), true, acc))
+            (((nth(5, d)) != nil || (nth(8, d)) != nil) ? acc : xaSbPut(nth(0, d), true, acc))
         )
     }
 }
@@ -2721,14 +2721,14 @@ func xaAirLStdGetorP(_ d: Any?, _ fnSigs: Any?) -> Any? {
         (nth(7, d)) == nil &&
         (nth(8, d)) == nil &&
         nth(3, d) == 0 &&
-        xaAirLStdGetorBodyP(nth(4, d)) != nil &&
-        !(xaSbHasP("if", fnSigs) != nil ||
-            xaSbHasP("let", fnSigs) != nil ||
-            xaSbHasP("null", fnSigs) != nil ||
-            xaSbHasP("mapp", fnSigs) != nil ||
-            xaSbHasP("map-get", fnSigs) != nil ||
-            xaSbHasP("map-has", fnSigs) != nil ||
-            xaSbHasP("error", fnSigs) != nil))
+        (xaAirLStdGetorBodyP(nth(4, d))) != nil &&
+        !((xaSbHasP("if", fnSigs)) != nil ||
+            (xaSbHasP("let", fnSigs)) != nil ||
+            (xaSbHasP("null", fnSigs)) != nil ||
+            (xaSbHasP("mapp", fnSigs)) != nil ||
+            (xaSbHasP("map-get", fnSigs)) != nil ||
+            (xaSbHasP("map-has", fnSigs)) != nil ||
+            (xaSbHasP("error", fnSigs)) != nil))
 }
 
 /// Signature-table key of the stdlib marker for function `nm` (see `xa-air-l-std-getor-mark`).
@@ -2748,8 +2748,8 @@ func xaAirLStdGetorCallP(_ fname: Any?, _ fnSigs: Any?) -> Any? {
 func xaAirLStdGetorMark(_ defs: Any?, _ sigs0: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
-    } else if (xaAirLStdGetorP(defs.0, sigs0) != nil &&
-        !(xaSbHasP(xaAirLStdGetorKey(nth(0, defs.0)), acc) != nil)) {
+    } else if ((xaAirLStdGetorP(defs.0, sigs0)) != nil &&
+        !((xaSbHasP(xaAirLStdGetorKey(nth(0, defs.0)), acc)) != nil)) {
         return xaAirLStdGetorMark(
             defs.1,
             sigs0,
@@ -2849,10 +2849,10 @@ func xaAirLExactMvLoop(_ stk: Any?, _ n: Any?, _ fnRetMap: Any?, _ sigs: Any?, _
             } else {
                 let aliasP = xaBiAliasP(hn)
                 let bn = (aliasP != nil ? xaBiName(hn) : hn)
-                if (!(aliasP != nil) && xaSbHasP(hn, env) != nil) {
+                if (!(aliasP != nil) && (xaSbHasP(hn, env)) != nil) {
                     return nil
-                } else if (!(aliasP != nil) && (xaSbHasP(hn, fnRetMap) != nil || xaSbHasP(hn, sigs) != nil)) {
-                    if (xaSbGetVal(hn, exactM) != nil && xaSbGetVal(hn, fnRetMap) == n) {
+                } else if (!(aliasP != nil) && ((xaSbHasP(hn, fnRetMap)) != nil || (xaSbHasP(hn, sigs)) != nil)) {
+                    if ((xaSbGetVal(hn, exactM)) != nil && xaSbGetVal(hn, fnRetMap) == n) {
                         return xaAirLExactMvLoop(rem, n, fnRetMap, sigs, exactM)
                     } else {
                         return nil
@@ -2877,7 +2877,7 @@ func xaAirLExactCands(_ defs: Any?, _ fnRetMap: Any?, _ acc: Any?) -> Any? {
         return xaAirLExactCands(
             defs.1,
             fnRetMap,
-            ((numberp(rc) && rc >= 2 && !(nth(5, d) != nil) && !(nth(8, d) != nil)) ? xaSbPut(nth(0, d), true, acc) : acc)
+            ((numberp(rc) && rc >= 2 && !((nth(5, d)) != nil) && !((nth(8, d)) != nil)) ? xaSbPut(nth(0, d), true, acc) : acc)
         )
     }
 }
@@ -2889,7 +2889,7 @@ func xaAirLExactFpPass(_ defs: Any?, _ fnRetMap: Any?, _ sigs: Any?, _ exactM: A
     } else {
         let d = defs.0
         let fname = nth(0, d)
-        if !(xaSbGetVal(fname, exactM) != nil) {
+        if !((xaSbGetVal(fname, exactM)) != nil) {
             return xaAirLExactFpPass(defs.1, fnRetMap, sigs, exactM, changed)
         } else {
             let n = xaSbGetVal(fname, fnRetMap)
@@ -2926,7 +2926,7 @@ func xaAirLScanTopLoop(_ forms: Any?, _ fnSigs: Any?, _ defsRev: Any?, _ topsRev
         let baseRes = ({
             if topsRev == nil {
                 return xaAirOk([fnSigs, reverse(defsRev)])
-            } else if xaSbHasP(tfn, fnSigs) != nil {
+            } else if (xaSbHasP(tfn, fnSigs)) != nil {
                 return xaAirErr("air-lower: top-level expressions conflict with existing " + tfn + " definition")
             } else {
                 let mainDef = [tfn, nil, 1, 0, reverse(topsRev), true, nil, nil, true, nil]
@@ -2951,7 +2951,7 @@ func xaAirLScanTopLoop(_ forms: Any?, _ fnSigs: Any?, _ defsRev: Any?, _ topsRev
                 } else {
                     let d = dr.1
                     let fnm = nth(0, d)
-                    if xaSbHasP(fnm, fnSigs) != nil {
+                    if (xaSbHasP(fnm, fnSigs)) != nil {
                         return xaAirErr("air-lower: duplicate function " + fnm)
                     } else {
                         let nsigs = xaSbPut(fnm, [xaListLen(nth(1, d)), nth(2, d), nth(3, d), nth(7, d)], fnSigs)
@@ -2964,7 +2964,7 @@ func xaAirLScanTopLoop(_ forms: Any?, _ fnSigs: Any?, _ defsRev: Any?, _ topsRev
                 let csym = xaFfiExtCSym(d)
                 let ps = xaFfiExtParams(d)
                 let rty = xaFfiExtRet(d)
-                if xaSbHasP(anm, fnSigs) != nil {
+                if (xaSbHasP(anm, fnSigs)) != nil {
                     return xaAirErr("air-lower: duplicate function " + anm)
                 } else {
                     let nsigs = xaSbPut(anm, [xaFfiListLen(ps), 1, 512, nil, nil, nil, "extern-c", csym, ps, rty], fnSigs)
@@ -3757,7 +3757,7 @@ func xaAirLCheckLetBinds(_ bs: Any?, _ seen: Any?) -> Any? {
             return xaAirErr("air-lower: malformed let binding")
         } else {
             let nm = bn.0
-            if xaSbHasP(nm, seen) != nil {
+            if (xaSbHasP(nm, seen)) != nil {
                 return xaAirErr("air-lower: duplicate let binding " + nm)
             } else {
                 return xaAirLCheckLetBinds(bs.1, xaSbPut(nm, true, seen))
@@ -3778,7 +3778,7 @@ func xaAirLCheckMvVars(_ vars: Any?, _ seen: Any?) -> Any? {
             let nm = xaAirLVarSymStr(v)
             if nm == nil {
                 return xaAirErr("air-lower: invalid mv-let/bind variable")
-            } else if xaSbHasP(nm, seen) != nil {
+            } else if (xaSbHasP(nm, seen)) != nil {
                 return xaAirErr("air-lower: duplicate mv-let/bind variable " + nm)
             } else {
                 return xaAirLCheckMvVars(vars.1, xaSbPut(nm, true, seen))

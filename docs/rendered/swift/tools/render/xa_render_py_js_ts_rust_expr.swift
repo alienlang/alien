@@ -67,7 +67,7 @@ func xarPjtrMPrelude(_ used: Any?, _ pairs: Any?...) -> Any? {
 
 /// Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust.
 func xarLitNil(_ lang: Any?) -> Any? {
-    if xarStrEq2(lang, "js", "ts") != nil {
+    if (xarStrEq2(lang, "js", "ts")) != nil {
         return "null"
     } else {
         return "None"
@@ -96,7 +96,7 @@ func xarLitFalse(_ lang: Any?) -> Any? {
 /// never silently loses precision; in Rust a literal beyond i64 is an `i128` literal and one beyond i128 is a
 /// `compile_error!`, so a too-wide literal never compiles to a wrong value.
 func xarRenderIntLit(_ q: Any?, _ lang: Any?) -> Any? {
-    if xarStrEq2(lang, "js", "ts") != nil {
+    if (xarStrEq2(lang, "js", "ts")) != nil {
         return String(q) + "n"
     } else if lang == "rust" {
         if (q > "170141183460469231731687303715884105727" /* BigInt */ ||
@@ -164,8 +164,8 @@ func xarStaticBoolP(_ expr: Any?, _ env: Any?) -> Any? {
         let hn = String(expr.0)
         if xarEnvRmap(env)[hn] != nil {
             return nil
-        } else if xarStrEq2(hn, "and", "or") != nil {
-            return (xarProperListP(expr.1) != nil && xarAllStaticBoolP(expr.1, env) != nil)
+        } else if (xarStrEq2(hn, "and", "or")) != nil {
+            return (xarProperListP(expr.1) != nil && (xarAllStaticBoolP(expr.1, env)) != nil)
         } else {
             return xarBoolHeadP(hn)
         }
@@ -239,7 +239,7 @@ func xarCmpHeadP(_ hn: Any?) -> Any? {
 
 /// Wrap a native boolean expression in `al_bool(...)` for Python/JS/TS so Alien predicates yield `True`/`None` or `true`/`null`.
 func xarWrapAlBool(_ s: Any?, _ lang: Any?) -> Any? {
-    if (lang == "py" || xarStrEq2(lang, "js", "ts") != nil) {
+    if (lang == "py" || (xarStrEq2(lang, "js", "ts")) != nil) {
         return "al_bool(" + s + ")"
     } else {
         return s
@@ -248,9 +248,10 @@ func xarWrapAlBool(_ s: Any?, _ lang: Any?) -> Any? {
 
 /// Return true when `(hn ...)` with arity `n` renders directly as a host boolean expression.
 func xarRawBoolCallP(_ hn: Any?, _ n: Any?) -> Any? {
-    return ((xarStrEq2(hn, "not", "null") != nil && n == 1) ||
-        (xarStrEq2(hn, "map-has", "has") != nil && n == 2) ||
-        (xarPjtrMStrIn(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp") != nil && n == 1) ||
+    return (((xarStrEq2(hn, "not", "null")) != nil && n == 1) ||
+        ((xarStrEq2(hn, "map-has", "has")) != nil && n == 2) ||
+        ((xarPjtrMStrIn(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) != nil &&
+            n == 1) ||
         (xarCmpHeadP(hn) != nil && n >= 2))
 }
 
@@ -278,17 +279,17 @@ func xarRenderRawBoolCall(_ hn: Any?, _ args: Any?, _ n: Any?, _ env: Any?, _ st
         let a0 = xarRenderExpr(args.0, env, stbl, lang)
         if lang == "py" {
             return "(" + a0 + " is None)"
-        } else if xarStrEq2(lang, "js", "ts") != nil {
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
             return "(" + a0 + " === null)"
         } else {
             return xarWrapRecv(a0) + ".is_none()"
         }
-    } else if (xarStrEq2(hn, "map-has", "has") != nil && n == 2) {
+    } else if ((xarStrEq2(hn, "map-has", "has")) != nil && n == 2) {
         let m = xarRenderExpr(args.0, env, stbl, lang)
         let k = xarRenderExpr(cadr(args), env, stbl, lang)
         if lang == "py" {
             return "(" + k + " in " + m + ")"
-        } else if xarStrEq2(lang, "js", "ts") != nil {
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
             return xarWrapRecv(m) + ".has(" + k + ")"
         } else {
             return xarWrapRecv(m) + ".contains_key(" + k + ")"
@@ -315,7 +316,7 @@ func xarRenderRawBoolCall(_ hn: Any?, _ args: Any?, _ n: Any?, _ env: Any?, _ st
         }())
         if lang == "py" {
             return "isinstance(" + v + ", list)"
-        } else if xarStrEq2(lang, "js", "ts") != nil {
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
             if jsCtor == nil {
                 return "Array.isArray(" + v + ")"
             } else {
@@ -343,7 +344,7 @@ func xarRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> Any
         return xarT18Expr(expr, env, stbl, lang)
     } else if (!(local != nil) && hn == "not" && n == 1) {
         return xarNotStr(xarRenderCond(args.0, env, stbl, lang), lang)
-    } else if (!(local != nil) && xarStrEq2(hn, "and", "or") != nil && n >= 2) {
+    } else if (!(local != nil) && (xarStrEq2(hn, "and", "or")) != nil && n >= 2) {
         return xarFmtBinChain(
             xarRenderCondList(args, env, stbl, lang, nil),
             xarCondOp(hn, lang),
@@ -356,7 +357,7 @@ func xarRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> Any
             return rb
         } else {
             let s = xarRenderExpr(expr, env, stbl, lang)
-            if xarStaticBoolP(expr, env) != nil {
+            if (xarStaticBoolP(expr, env)) != nil {
                 return s
             } else {
                 return xarTruthyCall(s, lang)
@@ -375,7 +376,7 @@ func xarAtomExprP(_ e: Any?) -> Any? {
 func xarAllStaticBoolP(_ xs: Any?, _ env: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if xarStaticBoolP(xs.0, env) != nil {
+    } else if (xarStaticBoolP(xs.0, env)) != nil {
         return xarAllStaticBoolP(xs.1, env)
     } else {
         return nil
@@ -533,7 +534,7 @@ func xarHelpersUsedLoop(_ hs: Any?, _ body: Any?, _ acc: Any?) -> Any? {
     if hs == nil {
         return reverse(acc)
     } else {
-        return xarHelpersUsedLoop(hs.1, body, (xarStrContainsP(body, hs.0 + "(") != nil ? (hs.0, acc) : acc))
+        return xarHelpersUsedLoop(hs.1, body, ((xarStrContainsP(body, hs.0 + "(")) != nil ? (hs.0, acc) : acc))
     }
 }
 
@@ -569,31 +570,31 @@ func xarPreludePy(_ used: Any?) -> Any? {
 func xarPreludeJs(_ used: Any?, _ ts: Any?) -> Any? {
     let a = (ts != nil ? ": any" : "")
     let r = (ts != nil ? ": any" : "")
-    return ((used.index(forKey: "sym") != nil) ? "const sym = (s" + (ts != nil ? ": string" : "") + ")" + (ts != nil ? ": symbol" : "") + " => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name\n" : "") + ((used.index(forKey: "al_str") != nil) ? "const al_str = (x" + a + ")" + (ts != nil ? ": string" : "") + " => (typeof x === \"symbol\" ? (Symbol.keyFor(x) ?? x.description ?? \"\") : (x === null ? \"nil\" : (x === true ? \"t\" : (x === false ? \"nil\" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n\n" : "") + ((used.index(forKey: "al_truthy") != nil) ? "const al_truthy = (x" + a + ") => x !== null && x !== undefined && x !== false; // only nil is false (0, \"\", [] are true)\n" : "") + ((used.index(forKey: "al_bool") != nil) ? "const al_bool = (x" + a + ")" + r + " => (x ? true : null); // Alien predicates return true or null (nil)\n" : "") + ((used.index(forKey: "al_or") != nil) ? "const al_or = (a" + a + ", b" + a + ") => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand\n" : "") + ((used.index(forKey: "al_eq") != nil) ? "const al_eq = (a" + a + ", b" + a + ")" + r + " => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)\n" : "") + ((used.index(forKey: "al_equal") != nil) ? "function al_equal(a" + a + ", b" + a + ")" + r + " { // equal: structural (NaN != NaN even in shared containers); returns true or null\n" + "  if (a === null || typeof a !== \"object\") return a === b ? true : null;\n" + "  if (b === null || typeof b !== \"object\") return null;\n" + "  if (Array.isArray(a) !== Array.isArray(b)) return null;\n" + "  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;\n" + "  if (a.constructor !== b.constructor) return null;\n" + "  const ka = Object.keys(a), kb = Object.keys(b);\n" + "  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;\n" + "}\n" : "") + ({
+    return (((used.index(forKey: "sym") != nil) ? "const sym = (s" + ((ts != nil ? ": string" : "")) + ")" + ((ts != nil ? ": symbol" : "")) + " => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name\n" : "")) + (((used.index(forKey: "al_str") != nil) ? "const al_str = (x" + a + ")" + ((ts != nil ? ": string" : "")) + " => (typeof x === \"symbol\" ? (Symbol.keyFor(x) ?? x.description ?? \"\") : (x === null ? \"nil\" : (x === true ? \"t\" : (x === false ? \"nil\" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n\n" : "")) + (((used.index(forKey: "al_truthy") != nil) ? "const al_truthy = (x" + a + ") => x !== null && x !== undefined && x !== false; // only nil is false (0, \"\", [] are true)\n" : "")) + (((used.index(forKey: "al_bool") != nil) ? "const al_bool = (x" + a + ")" + r + " => (x ? true : null); // Alien predicates return true or null (nil)\n" : "")) + (((used.index(forKey: "al_or") != nil) ? "const al_or = (a" + a + ", b" + a + ") => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand\n" : "")) + (((used.index(forKey: "al_eq") != nil) ? "const al_eq = (a" + a + ", b" + a + ")" + r + " => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)\n" : "")) + (((used.index(forKey: "al_equal") != nil) ? "function al_equal(a" + a + ", b" + a + ")" + r + " { // equal: structural (NaN != NaN even in shared containers); returns true or null\n" + "  if (a === null || typeof a !== \"object\") return a === b ? true : null;\n" + "  if (b === null || typeof b !== \"object\") return null;\n" + "  if (Array.isArray(a) !== Array.isArray(b)) return null;\n" + "  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;\n" + "  if (a.constructor !== b.constructor) return null;\n" + "  const ka = Object.keys(a), kb = Object.keys(b);\n" + "  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;\n" + "}\n" : "")) + (({
         if ((used.index(forKey: "al_at") != nil) ||
             (used.index(forKey: "al_len") != nil) ||
             (used.index(forKey: "al_sub") != nil)) {
-            return "function al_bytes(s" + a + ")" + r + " { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF\n" + "  const out" + (ts != nil ? ": number[]" : "") + " = [];\n" + "  for (const ch of s) {\n" + "    const c = ch.codePointAt(0)" + (ts != nil ? "!" : "") + ";\n" + "    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);\n" + "    else for (const b of new TextEncoder().encode(ch)) out.push(b);\n" + "  }\n" + "  return Uint8Array.from(out);\n" + "}\n"
+            return "function al_bytes(s" + a + ")" + r + " { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF\n" + "  const out" + ((ts != nil ? ": number[]" : "")) + " = [];\n" + "  for (const ch of s) {\n" + "    const c = ch.codePointAt(0)" + ((ts != nil ? "!" : "")) + ";\n" + "    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);\n" + "    else for (const b of new TextEncoder().encode(ch)) out.push(b);\n" + "  }\n" + "  return Uint8Array.from(out);\n" + "}\n"
         } else {
             return ""
         }
-    }()) + ({
+    }())) + (({
         if ((used.index(forKey: "al_idx") != nil) ||
             (used.index(forKey: "al_at") != nil) ||
             (used.index(forKey: "al_sub") != nil) ||
             (used.index(forKey: "al_vec_ref") != nil) ||
             (used.index(forKey: "al_vec_get_or") != nil)) {
-            return "function al_idx(i" + a + ")" + (ts != nil ? ": number" : "") + " { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien\n" + "  if (typeof i !== \"bigint\") throw new TypeError(\"index must be an integer\");\n" + "  return Number(i);\n" + "}\n"
+            return "function al_idx(i" + a + ")" + ((ts != nil ? ": number" : "")) + " { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien\n" + "  if (typeof i !== \"bigint\") throw new TypeError(\"index must be an integer\");\n" + "  return Number(i);\n" + "}\n"
         } else {
             return ""
         }
-    }()) + ((used.index(forKey: "al_at") != nil) ? "function al_at(v" + a + ", i" + a + ")" + r + " { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n" + "  if (v === null) return null;\n" + "  const b = typeof v === \"string\" ? al_bytes(v) : v; // strings are byte strings (UTF-8)\n" + "  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);\n" + "  if (k < 0 || k >= b.length) throw new Error(\"Index out of bounds\");\n" + "  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt\n" + "}\n" : "") + ((used.index(forKey: "al_len") != nil) ? "function al_len(v" + a + ")" + r + " { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)\n" + "  if (v === null) return 0n;\n" + "  return BigInt(typeof v === \"string\" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));\n" + "}\n" : "") + ((used.index(forKey: "al_sub") != nil) ? "function al_sub(s" + a + ", i" + a + ", j" + a + ")" + r + " { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)\n" + "  if (typeof s !== \"string\") return s.slice(al_idx(i), al_idx(j));\n" + "  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));\n" + "}\n" : "") + ((used.index(forKey: "al_vec_ref") != nil) ? "function al_vec_ref(v" + a + ", i" + a + ")" + r + " { // negative i counts from the end; out of range is an error\n" + "  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);\n" + "  if (k < 0 || k >= v.length) throw new Error(\"Index out of bounds\");\n" + "  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt\n" + "}\n" : "") + ((used.index(forKey: "al_map_get_or") != nil) ? "function al_map_get_or(m" + a + ", k" + a + ", d" + a + ")" + r + " { // preserves nil values when key is present\n" + "  if (!(m instanceof Map)) throw new TypeError(\"map-get-or: expected map\");\n" + "  return m.has(k) ? m.get(k) : d;\n" + "}\n" : "") + ((used.index(forKey: "al_map_fold") != nil) ? "function al_map_fold(fn" + a + ", init" + a + ", m" + a + ")" + r + " { // unordered fold calling fn(acc, k, v) for each entry\n" + "  if (typeof fn !== \"function\") throw new TypeError(\"map-fold: expected function\");\n" + "  if (!(m instanceof Map)) throw new TypeError(\"map-fold: expected map\");\n" + "  let acc = init;\n" + "  for (const [k, v] of m.entries()) acc = fn(acc, k, v);\n" + "  return acc;\n" + "}\n" : "") + ((used.index(forKey: "al_vec_get_or") != nil) ? "function al_vec_get_or(v" + a + ", i" + a + ", d" + a + ")" + r + " { // negative i counts from the end; out of range returns default\n" + "  if (!Array.isArray(v)) throw new TypeError(\"vec-get-or: expected vec\");\n" + "  const idx = al_idx(i);\n" + "  const k = idx < 0 ? v.length + idx : idx;\n" + "  return (k >= 0 && k < v.length) ? v[k] : d;\n" + "}\n" : "") + ((used.index(forKey: "al_list_head_or") != nil) ? "function al_list_head_or(xs" + a + ", d" + a + ")" + r + " { // head of list or default\n" + "  if (xs === null || xs === undefined) return d;\n" + "  if (!Array.isArray(xs)) throw new TypeError(\"list-head-or: expected list\");\n" + "  return xs.length === 0 ? d : xs[0];\n" + "}\n" : "") + ((used.index(forKey: "al_int") != nil) ? "function al_int(x" + a + ")" + r + " { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n" + "  if (typeof x === \"bigint\") return x;\n" + "  if (typeof x === \"number\") { if (!Number.isFinite(x)) throw new RangeError(\"int of a non-finite float\"); return BigInt(Math.trunc(x)); }\n" + "  if (typeof x === \"string\") { const m = /^[ \\t\\n\\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }\n" + "  throw new TypeError(\"int: unsupported operand\");\n" + "}\n" : "") + ((used.index(forKey: "al_div") != nil) ? "function al_div(a" + a + ", b" + a + ")" + r + " { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error\n" + "  if (typeof a === \"bigint\" && typeof b === \"bigint\") {\n" + "    if (b === 0n) throw new Error(\"division by zero\");\n" + "    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;\n" + "  }\n" + "  if (typeof a === \"number\" && typeof b === \"number\") return a / b;\n" + "  throw new TypeError(\"Cannot mix integer and float operands\");\n" + "}\n" : "") + ((used.index(forKey: "al_mod") != nil) ? "function al_mod(a" + a + ", b" + a + ")" + r + " { // integer floored modulo: result has the sign of b\n" + "  if (typeof a !== \"bigint\" || typeof b !== \"bigint\") throw new TypeError(\"mod expects integer operands\");\n" + "  if (b === 0n) throw new Error(\"division by zero\");\n" + "  const m = a % b;\n" + "  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;\n" + "}\n" : "") + ((used.index(forKey: "al_wrap") != nil) ? "const al_wrap = (x" + a + ")" + r + " => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)\n" : "")
+    }())) + (((used.index(forKey: "al_at") != nil) ? "function al_at(v" + a + ", i" + a + ")" + r + " { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n" + "  if (v === null) return null;\n" + "  const b = typeof v === \"string\" ? al_bytes(v) : v; // strings are byte strings (UTF-8)\n" + "  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);\n" + "  if (k < 0 || k >= b.length) throw new Error(\"Index out of bounds\");\n" + "  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt\n" + "}\n" : "")) + (((used.index(forKey: "al_len") != nil) ? "function al_len(v" + a + ")" + r + " { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)\n" + "  if (v === null) return 0n;\n" + "  return BigInt(typeof v === \"string\" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));\n" + "}\n" : "")) + (((used.index(forKey: "al_sub") != nil) ? "function al_sub(s" + a + ", i" + a + ", j" + a + ")" + r + " { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)\n" + "  if (typeof s !== \"string\") return s.slice(al_idx(i), al_idx(j));\n" + "  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));\n" + "}\n" : "")) + (((used.index(forKey: "al_vec_ref") != nil) ? "function al_vec_ref(v" + a + ", i" + a + ")" + r + " { // negative i counts from the end; out of range is an error\n" + "  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);\n" + "  if (k < 0 || k >= v.length) throw new Error(\"Index out of bounds\");\n" + "  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt\n" + "}\n" : "")) + (((used.index(forKey: "al_map_get_or") != nil) ? "function al_map_get_or(m" + a + ", k" + a + ", d" + a + ")" + r + " { // preserves nil values when key is present\n" + "  if (!(m instanceof Map)) throw new TypeError(\"map-get-or: expected map\");\n" + "  return m.has(k) ? m.get(k) : d;\n" + "}\n" : "")) + (((used.index(forKey: "al_map_fold") != nil) ? "function al_map_fold(fn" + a + ", init" + a + ", m" + a + ")" + r + " { // unordered fold calling fn(acc, k, v) for each entry\n" + "  if (typeof fn !== \"function\") throw new TypeError(\"map-fold: expected function\");\n" + "  if (!(m instanceof Map)) throw new TypeError(\"map-fold: expected map\");\n" + "  let acc = init;\n" + "  for (const [k, v] of m.entries()) acc = fn(acc, k, v);\n" + "  return acc;\n" + "}\n" : "")) + (((used.index(forKey: "al_vec_get_or") != nil) ? "function al_vec_get_or(v" + a + ", i" + a + ", d" + a + ")" + r + " { // negative i counts from the end; out of range returns default\n" + "  if (!Array.isArray(v)) throw new TypeError(\"vec-get-or: expected vec\");\n" + "  const idx = al_idx(i);\n" + "  const k = idx < 0 ? v.length + idx : idx;\n" + "  return (k >= 0 && k < v.length) ? v[k] : d;\n" + "}\n" : "")) + (((used.index(forKey: "al_list_head_or") != nil) ? "function al_list_head_or(xs" + a + ", d" + a + ")" + r + " { // head of list or default\n" + "  if (xs === null || xs === undefined) return d;\n" + "  if (!Array.isArray(xs)) throw new TypeError(\"list-head-or: expected list\");\n" + "  return xs.length === 0 ? d : xs[0];\n" + "}\n" : "")) + (((used.index(forKey: "al_int") != nil) ? "function al_int(x" + a + ")" + r + " { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n" + "  if (typeof x === \"bigint\") return x;\n" + "  if (typeof x === \"number\") { if (!Number.isFinite(x)) throw new RangeError(\"int of a non-finite float\"); return BigInt(Math.trunc(x)); }\n" + "  if (typeof x === \"string\") { const m = /^[ \\t\\n\\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }\n" + "  throw new TypeError(\"int: unsupported operand\");\n" + "}\n" : "")) + (((used.index(forKey: "al_div") != nil) ? "function al_div(a" + a + ", b" + a + ")" + r + " { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error\n" + "  if (typeof a === \"bigint\" && typeof b === \"bigint\") {\n" + "    if (b === 0n) throw new Error(\"division by zero\");\n" + "    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;\n" + "  }\n" + "  if (typeof a === \"number\" && typeof b === \"number\") return a / b;\n" + "  throw new TypeError(\"Cannot mix integer and float operands\");\n" + "}\n" : "")) + (((used.index(forKey: "al_mod") != nil) ? "function al_mod(a" + a + ", b" + a + ")" + r + " { // integer floored modulo: result has the sign of b\n" + "  if (typeof a !== \"bigint\" || typeof b !== \"bigint\") throw new TypeError(\"mod expects integer operands\");\n" + "  if (b === 0n) throw new Error(\"division by zero\");\n" + "  const m = a % b;\n" + "  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;\n" + "}\n" : "")) + (((used.index(forKey: "al_wrap") != nil) ? "const al_wrap = (x" + a + ")" + r + " => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)\n" : ""))
 }
 
 /// Emit Rust semantics comments, the `AlienTruthy` truthiness rule behind `al_truthy`/`al_or`, and the
 /// `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present in the view.
 func xarPreludeRust(_ used: Any?) -> Any? {
-    return ({
+    return (({
         if ((used.index(forKey: "al_truthy") != nil) ||
             (used.index(forKey: "al_or") != nil) ||
             (used.index(forKey: "al_eq") != nil) ||
@@ -608,7 +609,7 @@ func xarPreludeRust(_ used: Any?) -> Any? {
         } else {
             return ""
         }
-    }()) + ((used.index(forKey: "al_truthy") != nil) ? "pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n" : "") + ((used.index(forKey: "al_or") != nil) ? "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n" : "") + ((used.index(forKey: "al_vec_ref") != nil) ? "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }\n" : "") + ((used.index(forKey: "al_div") != nil) ? "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n" : "") + ((used.index(forKey: "al_mod") != nil) ? "fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored\n" : "") + ((used.index(forKey: "al_wrap") != nil) ? "fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits\n" : "")
+    }())) + (((used.index(forKey: "al_truthy") != nil) ? "pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n" : "")) + (((used.index(forKey: "al_or") != nil) ? "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n" : "")) + (((used.index(forKey: "al_vec_ref") != nil) ? "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }\n" : "")) + (((used.index(forKey: "al_div") != nil) ? "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n" : "")) + (((used.index(forKey: "al_mod") != nil) ? "fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored\n" : "")) + (((used.index(forKey: "al_wrap") != nil) ? "fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits\n" : ""))
 }
 
 /// Definitions for exactly the al_* helpers that BODY calls (empty when none).
@@ -627,7 +628,7 @@ func xarDropName(_ xs: Any?, _ n: Any?) -> Any? {
 /// including transitive dependencies.
 func xarRenderPrelude(_ body: Any?, _ lang: Any?) -> Any? {
     let names0 = xarHelpersUsedLoop(xarHelperNames(), body, nil)
-    let names1 = ((lang == "py" && xarStrContainsP(body, "_AlSym") != nil) ? ("sym", names0) : names0)
+    let names1 = ((lang == "py" && (xarStrContainsP(body, "_AlSym")) != nil) ? ("sym", names0) : names0)
     let names = (lang == "rust" ? xarDropName(names1, "sym") : names1)
     let t15Pre = xarT15PjtrPrelude(body, lang)
     let t21Pre = xarT21PjtrPrelude(body, lang)
@@ -670,9 +671,10 @@ func xarWrapRecv(_ s: Any?) -> Any? {
         return "()"
     } else {
         let c0 = s[0]
-        let c1 = s[-1]
         if (c0 == 45 ||
-            (xarStrContainsP(s, " ") != nil && !(c0 == 40 && c1 == 41) && !(c0 == 91 && c1 == 93))) {
+            ((xarStrContainsP(s, " ")) != nil &&
+                !((xarBalancedWrapP(s, 40, 41)) != nil) &&
+                !((xarBalancedWrapP(s, 91, 93)) != nil))) {
             return "(" + s + ")"
         } else {
             return s
@@ -793,7 +795,7 @@ func xarRenderQqList(_ xs: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?, _ dept
                 let es = xarRenderExpr(cadr(it), env, stbl, lang)
                 if lang == "py" {
                     return "*" + xarWrapRecv(es)
-                } else if xarStrEq2(lang, "js", "ts") != nil {
+                } else if (xarStrEq2(lang, "js", "ts")) != nil {
                     return "..." + xarWrapRecv(es)
                 } else {
                     return "unquote_splicing(" + es + ")"
@@ -886,7 +888,7 @@ func xarInfixOp(_ hn: Any?, _ lang: Any?) -> Any? {
         ("<="("fx<=", "f64<="))("<="),
         (">"("fx>", "f64>"))(">"),
         (">="("fx>=", "f64>="))(">="),
-        ("="("fx=", "f64=", "eq", "equal"))((xarStrEq2(lang, "js", "ts") != nil ? "===" : "==")),
+        ("="("fx=", "f64=", "eq", "equal"))(((xarStrEq2(lang, "js", "ts")) != nil ? "===" : "==")),
         "and"((lang == "py" ? "and" : "&&")),
         "or"((lang == "py" ? "or" : "||")),
         `else`(nil)
@@ -931,14 +933,14 @@ func xarRenderInfixRaw(_ hn: Any?, _ args: Any?, _ env: Any?, _ stbl: Any?, _ la
         )
     } else if n == 1 {
         let a0 = xarRenderExpr(args.0, env, stbl, lang)
-        if xarPjtrMStrIn(hn, "-", "fx-", "f64-") != nil {
+        if (xarPjtrMStrIn(hn, "-", "fx-", "f64-")) != nil {
             return "(-" + xarWrapRecv(a0) + ")"
-        } else if xarPjtrMStrIn(hn, "+", "fx+", "f64+", "*", "fx*", "f64*", "and", "or") != nil {
+        } else if (xarPjtrMStrIn(hn, "+", "fx+", "f64+", "*", "fx*", "f64*", "and", "or")) != nil {
             return a0
         } else {
             return xarSanitizeIdent(hn, lang, xarEnvKw(env)) + "(" + a0 + ")"
         }
-    } else if (xarStrEq2(hn, "fxshl", "fxshr") != nil && n == 2) {
+    } else if ((xarStrEq2(hn, "fxshl", "fxshr")) != nil && n == 2) {
         let a0 = xarRenderExpr(args.0, env, stbl, lang)
         let a1Ast = cadr(args)
         let a1 = xarRenderExpr(a1Ast, env, stbl, lang)
@@ -1176,7 +1178,7 @@ func xarFmtUntypedParams(_ ps: Any?, _ hasRest: Any?, _ lang: Any?, _ acc: Any?)
         let entry = ({
             if (hasRest != nil && isLast != nil && lang == "py") {
                 return "*" + nm
-            } else if (hasRest != nil && isLast != nil && xarStrEq2(lang, "js", "ts") != nil) {
+            } else if (hasRest != nil && isLast != nil && (xarStrEq2(lang, "js", "ts")) != nil) {
                 return "..." + nm
             } else {
                 return nm
@@ -1209,8 +1211,8 @@ func xarFmtTsLambdaParams(_ pnames: Any?, _ ptypes: Any?, _ hasRest: Any?, _ acc
         let entry = ({
             if isRest != nil {
                 let arr = ({
-                    if (xarStrContainsP(et, "=>") != nil ||
-                        xarStrContainsP(et, " | ") != nil ||
+                    if ((xarStrContainsP(et, "=>")) != nil ||
+                        (xarStrContainsP(et, " | ")) != nil ||
                         (Int64(et.count) >= 9 && sub(et, 0, 9) == "readonly ")) {
                         return "readonly (" + et + ")[]"
                     } else {
@@ -1286,13 +1288,13 @@ func xarRenderCompoundExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?
     let hd = expr.0
     let args = expr.1
     let hn = String(hd)
-    if (xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match") != nil ||
+    if ((xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) != nil ||
         xarMonadicFormP(expr) != nil) {
         let badArity = (!(xarMonadicFormP(expr) != nil) &&
-            (xarStrEq2(hn, "mv-let", "bind") != nil ? !(pairp(args) && pairp(args.1)) : !pairp(args)))
+            ((xarStrEq2(hn, "mv-let", "bind")) != nil ? !(pairp(args) && pairp(args.1)) : !pairp(args)))
         if badArity != nil {
             return xarLitNil(lang)
-        } else if xarStrEq2(lang, "js", "ts") != nil {
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
             let bstr = xarRenderStmts([expr], "ret", 1, env, stbl, lang, nil)
             return "(() => {\n" + bstr + "})()"
         } else if lang == "rust" {
@@ -1300,11 +1302,11 @@ func xarRenderCompoundExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?
             return "{\n" + bstr + "}"
         } else if xarMonadicFormP(expr) != nil {
             return xarPyMonadicExpr(expr, env, stbl)
-        } else if xarStrEq2(hn, "let", "par-let") != nil {
+        } else if (xarStrEq2(hn, "let", "par-let")) != nil {
             return xarPyLetExpr(args.0, args.1, env, stbl)
         } else if hn == "let*" {
             return xarPyLetstarExpr(args.0, args.1, env, stbl)
-        } else if xarStrEq2(hn, "mv-let", "bind") != nil {
+        } else if (xarStrEq2(hn, "mv-let", "bind")) != nil {
             return xarPyMvletExpr(args.0, cadr(args), cddr(args), env, stbl)
         } else if hn == "case" {
             let (kv, env2) = xarEnvAlloc("__xar_k", env, "py", true)
@@ -1320,7 +1322,7 @@ func xarRenderCompoundExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?
         } else {
             return xarPyRecvMatchExpr(args, env, stbl)
         }
-    } else if xarStrEq2(hn, "progn", "with-arena") != nil {
+    } else if (xarStrEq2(hn, "progn", "with-arena")) != nil {
         return xarRenderPrognExpr(args, env, stbl, lang)
     } else if hn == "cond" {
         return xarRenderCondExprLoop(args, env, stbl, lang)
@@ -1335,13 +1337,13 @@ func xarRenderCompoundExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?
         let argS = (vals == nil ? "\"error\"" : stringJoin(vals, ", "))
         if lang == "py" {
             return "raise_err(" + argS + ")"
-        } else if xarStrEq2(lang, "js", "ts") != nil {
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
             return "(() => { throw new Error(" + argS + "); })()"
         } else {
             return "panic!(\"{}\", " + listHeadOr(vals, "\"error\"") + ")"
         }
     } else if hn == "catch-return" {
-        if xarStrEq2(lang, "js", "ts") != nil {
+        if (xarStrEq2(lang, "js", "ts")) != nil {
             let bstr = xarRenderStmts([expr], "ret", 1, env, stbl, lang, nil)
             return "(() => {\n" + bstr + "})()"
         } else {
@@ -1583,7 +1585,7 @@ private func xarPjtrMCallList(_ fn: String, _ args: Any?, _ env: Any?, _ stbl: A
 
 /// Render typed arrays, indexing, maps and scalar conversions for the shared targets.
 private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ args: Any?, _ n: Int64, _ env: Any?, _ stbl: Any?, _ lang: String) -> String {
-    if (xarPjtrMStrIn(
+    if ((xarPjtrMStrIn(
             hn,
             "vec-ref",
             "at",
@@ -1592,11 +1594,11 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
             "f32-vec-ref",
             "i32-vec-ref",
             "u8-vec-ref"
-        ) != nil &&
+        )) != nil &&
         n == 2) {
         let v0 = xarRenderExpr(args.0, env, stbl, lang)
         let i = xarRenderExpr(cadr(args), env, stbl, lang)
-        let litOk = (numberp(cadr(args)) && cadr(args) >= 0 && xarStrEq2(lang, "py", "rust") != nil)
+        let litOk = (numberp(cadr(args)) && cadr(args) >= 0 && (xarStrEq2(lang, "py", "rust")) != nil)
         if hn == "at" {
             return "al_at(" + v0 + ", " + i + ")"
         } else if litOk != nil {
@@ -1604,7 +1606,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
         } else {
             return "al_vec_ref(" + v0 + ", " + i + ")"
         }
-    } else if (xarPjtrMStrIn(
+    } else if ((xarPjtrMStrIn(
             hn,
             "vec-make",
             "i64-vec-make",
@@ -1612,7 +1614,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
             "f32-vec-make",
             "i32-vec-make",
             "u8-vec-make"
-        ) != nil &&
+        )) != nil &&
         n == 2) {
         let cnt = xarRenderExpr(args.0, env, stbl, lang)
         let fill = xarRenderExpr(cadr(args), env, stbl, lang)
@@ -1626,18 +1628,18 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
         )
         return xarLangCase(
             lang,
-            "([" + (hn == "f64-vec-make" ? "float(" + fill + ")" : fill) + "] * " + xarWrapRecv(cnt) + ")",
-            (jsCtor == nil ? "new Array(al_idx(" + cnt + ")).fill(" + fill + ")" : "new " + jsCtor + "(al_idx(" + cnt + ")).fill(" + (xarPjtrMStrIn(hn, "u8-vec-make", "i32-vec-make", "f64-vec-make") != nil ? "Number(" + fill + ")" : fill) + ")"),
-            "vec![" + (hn == "f64-vec-make" ? "(" + fill + ") as f64" : fill) + "; (" + cnt + ") as usize]"
+            "([" + ((hn == "f64-vec-make" ? "float(" + fill + ")" : fill)) + "] * " + xarWrapRecv(cnt) + ")",
+            (jsCtor == nil ? "new Array(al_idx(" + cnt + ")).fill(" + fill + ")" : "new " + jsCtor + "(al_idx(" + cnt + ")).fill(" + (((xarPjtrMStrIn(hn, "u8-vec-make", "i32-vec-make", "f64-vec-make")) != nil ? "Number(" + fill + ")" : fill)) + ")"),
+            "vec![" + ((hn == "f64-vec-make" ? "(" + fill + ") as f64" : fill)) + "; (" + cnt + ") as usize]"
         )
-    } else if (xarPjtrMStrIn(
+    } else if ((xarPjtrMStrIn(
             hn,
             "i64-vec-from-list",
             "f64-vec-from-list",
             "f32-vec-from-list",
             "i32-vec-from-list",
             "u8-vec-from-list"
-        ) != nil &&
+        )) != nil &&
         n == 1) {
         let xs = xarRenderExpr(args.0, env, stbl, lang)
         let jsCtor = xarPjtrMStrCase(
@@ -1654,7 +1656,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
             ({
                 if jsCtor == nil {
                     return "[..." + xs + "]"
-                } else if xarPjtrMStrIn(hn, "f64-vec-from-list", "u8-vec-from-list", "i32-vec-from-list") != nil {
+                } else if (xarPjtrMStrIn(hn, "f64-vec-from-list", "u8-vec-from-list", "i32-vec-from-list")) != nil {
                     return jsCtor + ".from(" + xs + ", Number)"
                 } else {
                     return "new " + jsCtor + "(" + xs + ")"
@@ -1662,7 +1664,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
             }()),
             xarWrapRecv(xs) + ".clone()"
         )
-    } else if (xarPjtrMStrIn(hn, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum") != nil &&
+    } else if ((xarPjtrMStrIn(hn, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")) != nil &&
         n == 1) {
         let v = xarRenderExpr(args.0, env, stbl, lang)
         return xarLangCase(
@@ -1671,7 +1673,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
             ({
                 if hn == "i64-vec-sum" {
                     return xarWrapRecv(v) + ".reduce((a, b) => a + b, 0n)"
-                } else if xarStrEq2(hn, "i32-vec-sum", "u8-vec-sum") != nil {
+                } else if (xarStrEq2(hn, "i32-vec-sum", "u8-vec-sum")) != nil {
                     return xarWrapRecv(v) + ".reduce((a, b) => a + BigInt(b), 0n)"
                 } else {
                     return xarWrapRecv(v) + ".reduce((a, b) => a + b, 0)"
@@ -1689,21 +1691,21 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
                 }
             }())
         )
-    } else if (xarStrEq2(hn, "map-get", "get") != nil && n == 2) {
+    } else if ((xarStrEq2(hn, "map-get", "get")) != nil && n == 2) {
         return xarT15PjtrRenderGet(args, env, stbl, lang)
-    } else if (xarStrEq2(hn, "map-get-or", "get-or") != nil && n == 3) {
+    } else if ((xarStrEq2(hn, "map-get-or", "get-or")) != nil && n == 3) {
         return xarPjtrMCallList("al_map_get_or", args, env, stbl, lang)
     } else if (hn == "map-fold" && n == 3) {
         return xarPjtrMCallList("al_map_fold", args, env, stbl, lang)
-    } else if (xarStrEq2(hn, "vec-get-or", "pvec-get-or") != nil && n == 3) {
+    } else if ((xarStrEq2(hn, "vec-get-or", "pvec-get-or")) != nil && n == 3) {
         return xarPjtrMCallList("al_vec_get_or", args, env, stbl, lang)
     } else if (hn == "list-head-or" && n == 2) {
         return xarPjtrMCallList("al_list_head_or", args, env, stbl, lang)
-    } else if (xarStrEq2(hn, "map-put", "put") != nil && n == 3) {
+    } else if ((xarStrEq2(hn, "map-put", "put")) != nil && n == 3) {
         return xarPjtrMCallList(xarEnvLookupStr("map-put", env, lang), args, env, stbl, lang)
-    } else if (xarStrEq2(hn, "map-del", "del") != nil && n == 2) {
+    } else if ((xarStrEq2(hn, "map-del", "del")) != nil && n == 2) {
         return xarPjtrMCallList(xarEnvLookupStr("map-del", env, lang), args, env, stbl, lang)
-    } else if (xarPjtrMStrIn(hn, "slice", "substring", "sub") != nil && n == 3) {
+    } else if ((xarPjtrMStrIn(hn, "slice", "substring", "sub")) != nil && n == 3) {
         let s = xarWrapRecv(xarRenderExpr(args.0, env, stbl, lang))
         let i = xarRenderExpr(cadr(args), env, stbl, lang)
         let j = xarRenderExpr(cddr(args).0, env, stbl, lang)
@@ -1712,9 +1714,9 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
         } else {
             return "al_sub(" + s + ", " + i + ", " + j + ")"
         }
-    } else if (xarStrEq2(hn, "char-code-at", "byte") != nil && n == 2) {
+    } else if ((xarStrEq2(hn, "char-code-at", "byte")) != nil && n == 2) {
         return "al_at(" + xarRenderExpr(args.0, env, stbl, lang) + ", " + xarRenderExpr(cadr(args), env, stbl, lang) + ")"
-    } else if (xarPjtrMStrIn(
+    } else if ((xarPjtrMStrIn(
             hn,
             "string-length",
             "vec-len",
@@ -1727,7 +1729,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
             "i32-vec-len",
             "u8-vec-len",
             "len"
-        ) != nil &&
+        )) != nil &&
         n == 1) {
         let x = xarRenderExpr(args.0, env, stbl, lang)
         if lang == "rust" {
@@ -1735,7 +1737,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
         } else {
             return "al_len(" + x + ")"
         }
-    } else if xarStrEq2(hn, "string-append", "cat") != nil {
+    } else if (xarStrEq2(hn, "string-append", "cat")) != nil {
         let vals = xarRenderExprList(args, env, stbl, lang, nil)
         if lang == "rust" {
             return "concat(" + stringJoin(vals, ", ") + ")"
@@ -1749,7 +1751,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
     } else if (hn == "str" && n == 1) {
         let x = xarRenderExpr(args.0, env, stbl, lang)
         return xarLangCase(lang, "str(" + x + ")", "al_str(" + x + ")", xarWrapRecv(x) + ".to_string()")
-    } else if (xarStrEq2(hn, "string-to-symbol", "sym") != nil && n == 1) {
+    } else if ((xarStrEq2(hn, "string-to-symbol", "sym")) != nil && n == 1) {
         return xarEnvLookupStr("string-to-symbol", env, lang) + "(" + xarRenderExpr(args.0, env, stbl, lang) + ")"
     } else if (hn == "int" && n == 1) {
         let x = xarRenderExpr(args.0, env, stbl, lang)
@@ -1765,7 +1767,7 @@ private func xarRenderPrimitiveCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ ar
 
 /// Render compound and constructor calls before falling back to the scoped function.
 private func xarRenderCompoundCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ args: Any?, _ n: Int64, _ env: Any?, _ stbl: Any?, _ lang: String) -> String {
-    if (xarStrEq2(hn, "car", "cdr") != nil && n == 1) {
+    if ((xarStrEq2(hn, "car", "cdr")) != nil && n == 1) {
         return xarT15PjtrRenderCarcdr(hn, args.0, env, stbl, lang)
     } else if (hn == "cadr" && n == 1) {
         return "head(tail(" + xarRenderExpr(args.0, env, stbl, lang) + "))"
@@ -1773,7 +1775,7 @@ private func xarRenderCompoundCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ arg
         return "tail(tail(" + xarRenderExpr(args.0, env, stbl, lang) + "))"
     } else if (hn == "list" && n == 0) {
         return xarLitNil(lang)
-    } else if xarStrEq2(hn, "list", "vec") != nil {
+    } else if (xarStrEq2(hn, "list", "vec")) != nil {
         return xarFmtDelim(
             (lang == "rust" ? "vec![" : "["),
             "]",
@@ -1804,12 +1806,12 @@ private func xarRenderCompoundCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ arg
         let vals = xarRenderExprList(args, env, stbl, lang, nil)
         if xarProperListLen(vals) == 1 {
             return vals.0
-        } else if xarStrEq2(lang, "js", "ts") != nil {
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
             return "[" + stringJoin(vals, ", ") + "]"
         } else {
             return "(" + stringJoin(vals, ", ") + ")"
         }
-    } else if (xarPjtrMStrIn(
+    } else if ((xarPjtrMStrIn(
             hn,
             "let",
             "par-let",
@@ -1826,10 +1828,10 @@ private func xarRenderCompoundCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ arg
             "error",
             "catch-return",
             "return-val"
-        ) != nil ||
+        )) != nil ||
         xarMonadicFormP(expr) != nil) {
         return xarRenderCompoundExpr(expr, env, stbl, lang)
-    } else if xarPjtrMStrIn(
+    } else if (xarPjtrMStrIn(
         hn,
         "mmap-file",
         "f64-vec-axpy",
@@ -1851,11 +1853,11 @@ private func xarRenderCompoundCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ arg
         "unix-read-line",
         "unix-write",
         "unix-close"
-    ) != nil {
+    )) != nil {
         return xarPjtrMCallList(xarEnvLookupStr(hn, env, lang), args, env, stbl, lang)
-    } else if xarT21aCallP(hn, env, stbl) != nil {
+    } else if (xarT21aCallP(hn, env, stbl)) != nil {
         return xarT21aPjtrCall(hn, args, env, stbl, lang)
-    } else if xarAdtCtorHeadP(hn, env, stbl) != nil {
+    } else if (xarAdtCtorHeadP(hn, env, stbl)) != nil {
         let (adtKey, baseKey, vmem, tmod) = xarResolveAdtVar(hn, env, stbl)
         let kw = xarEnvKw(env)
         let vname = xarLookupPascalIn(hn, env, stbl, kw, lang)
@@ -1896,9 +1898,9 @@ private func xarRenderCompoundCall(_ expr: Any?, _ hd: Any?, _ hn: String, _ arg
                 (((stbl.index(forKey: "__has_traits") != nil) &&
                         ({
                             let (tl, mlow) = xarMethodTraitIn(rawHd, env, stbl)
-                            return (tl != nil && xarTraitOwnsMethodP(tl, mlow, stbl) != nil)
+                            return (tl != nil && (xarTraitOwnsMethodP(tl, mlow, stbl)) != nil)
                         }()) != nil) ||
-                    xarT15PjtrRustWhereFnP(rawHd, env, stbl) != nil)) {
+                    (xarT15PjtrRustWhereFnP(rawHd, env, stbl)) != nil)) {
                 return xarRustCoerceTraitStrArgs(args, vals1, stbl, nil)
             } else {
                 return vals1
@@ -1941,7 +1943,7 @@ func xarRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?)
                 return vals0
             }
         }())
-        let vals = ((lang == "rust" && xarT15PjtrRustWhereFnP(hn, env, stbl) != nil) ? xarRustCoerceTraitStrArgs(args, vals1, stbl, nil) : vals1)
+        let vals = ((lang == "rust" && (xarT15PjtrRustWhereFnP(hn, env, stbl)) != nil) ? xarRustCoerceTraitStrArgs(args, vals1, stbl, nil) : vals1)
         let fn = xarEnvLookupInOpt(hn, env, stbl, lang, nil)
         return fn + "(" + stringJoin(vals, ", ") + ")"
     } else if xarFpxBuiltinP(hn) != nil {
@@ -1971,11 +1973,11 @@ func xarRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?)
         } else {
             return "[" + inner + "]"
         }
-    } else if xarStrEq2(hn, "and", "or") != nil {
+    } else if (xarStrEq2(hn, "and", "or")) != nil {
         return xarRenderAndor(hn, args, env, stbl, lang)
     } else if (hn == "eq" && n == 2) {
         return xarPjtrMCallList("al_eq", args, env, stbl, lang)
-    } else if (hn == "equal" && n == 2 && (lang == "py" || xarStrEq2(lang, "js", "ts") != nil)) {
+    } else if (hn == "equal" && n == 2 && (lang == "py" || (xarStrEq2(lang, "js", "ts")) != nil)) {
         return xarPjtrMCallList("al_equal", args, env, stbl, lang)
     } else if (hn == "f64/" && lang == "py" && n >= 2) {
         let vals = xarPyFloatVals(args, xarRenderExprList(args, env, stbl, lang, nil), nil)
@@ -1986,12 +1988,12 @@ func xarRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?)
     } else if (hn == "fx/" && n >= 2 && !(lang == "py")) {
         let vals = xarRenderExprList(args, env, stbl, lang, nil)
         return xarFxWrap(xarRenderHelperFold("al_div", vals.1, vals.0))
-    } else if (xarStrEq2(hn, "mod", "fxmod") != nil && n >= 2 && !(lang == "py")) {
+    } else if ((xarStrEq2(hn, "mod", "fxmod")) != nil && n >= 2 && !(lang == "py")) {
         let vals = xarRenderExprList(args, env, stbl, lang, nil)
         return xarRenderHelperFold("al_mod", vals.1, vals.0)
-    } else if xarRawBoolCallP(hn, n) != nil {
+    } else if (xarRawBoolCallP(hn, n)) != nil {
         return xarWrapAlBool(xarRenderRawBoolCall(hn, args, n, env, stbl, lang), lang)
-    } else if xarInfixOp(hn, lang) != nil {
+    } else if (xarInfixOp(hn, lang)) != nil {
         return xarRenderInfix(hn, args, env, stbl, lang)
     } else if (hn == "if" && n >= 2) {
         return xarFmtCondExpr(
@@ -2110,10 +2112,10 @@ func xarResolveAdtVarBare(_ raw: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
 /// Decide whether a slash-bearing variant symbol is a real `module/variant` reference, so a top-level
 /// variant whose own name contains a slash (`|V/a|`) is never split at that slash.
 func xarAdtVarQualP(_ raw: Any?, _ tm: Any?, _ meml: Any?, _ stbl: Any?) -> Any? {
-    if xarModHasTypeP(tm, meml, stbl) != nil {
+    if (xarModHasTypeP(tm, meml, stbl)) != nil {
         return true
     } else {
-        return !(xarTopTypeP(raw, stbl) != nil)
+        return !((xarTopTypeP(raw, stbl)) != nil)
     }
 }
 
@@ -2133,7 +2135,7 @@ func xarResolveAdtVar(_ raw: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
             let tm = (al == nil ? pfx : al[pfx, default: pfx])
             let bk = tm + "/" + meml
             let ak = "__adt_" + bk
-            if ((stbl.index(forKey: ak) != nil) && xarAdtVarQualP(raw, tm, meml, stbl) != nil) {
+            if ((stbl.index(forKey: ak) != nil) && (xarAdtVarQualP(raw, tm, meml, stbl)) != nil) {
                 return (ak, bk, mem, tm)
             } else {
                 return xarResolveAdtVarBare(raw, env, stbl)
@@ -2242,7 +2244,7 @@ func xarRenderExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> Any
     } else if stringp(expr) {
         return xarEscapeStr(expr)
     } else if symbolp(expr) {
-        if (xarEnvRmap(env)[String(expr)] == nil && xarAdtZeroFieldInP(expr, env, stbl) != nil) {
+        if (xarEnvRmap(env)[String(expr)] == nil && (xarAdtZeroFieldInP(expr, env, stbl)) != nil) {
             let (ak, _bk, _m, tmod) = xarResolveAdtVar(String(expr), env, stbl)
             let kw = xarEnvKw(env)
             let vname = xarLookupPascalIn(String(expr), env, stbl, kw, lang)
@@ -2319,7 +2321,7 @@ private func xarPjtrMPatCondIn(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: 
             return nilChk
         } else if nm == "t" {
             return trueChk
-        } else if xarAdtZeroFieldInP(pat, env, stbl) != nil {
+        } else if (xarAdtZeroFieldInP(pat, env, stbl)) != nil {
             return xarPjtrMPatStructIn(nm, nil, nil, scrut, env, stbl, lang)
         } else {
             return tLit
@@ -2363,7 +2365,7 @@ private func xarPjtrMPatCondIn(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: 
             return xarPjtrMPatListIn(args, scrut, env, stbl, lang)
         } else if hn == "vec" {
             return xarPjtrMPatVecIn(args, 0, xarProperListLen(args), scrut, env, stbl, lang, nil)
-        } else if xarStblHasInP(hn, env, stbl) != nil {
+        } else if (xarStblHasInP(hn, env, stbl)) != nil {
             return xarPjtrMPatStructIn(hn, xarStblGetFieldsIn(hn, env, stbl), args, scrut, env, stbl, lang)
         } else {
             return fLit
@@ -2539,7 +2541,7 @@ func xarPatCollectBindsIn(_ pat: Any?, _ access: Any?, _ env: Any?, _ stbl: Any?
         return acc
     } else if symbolp(pat) {
         let nm = String(pat)
-        if (nm == "_" || nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != nil) {
+        if (nm == "_" || nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != nil) {
             return acc
         } else {
             return ((pat, access), acc)
@@ -2566,7 +2568,7 @@ func xarPatCollectBindsIn(_ pat: Any?, _ access: Any?, _ env: Any?, _ stbl: Any?
             return xarPatCollectListBindsIn(args, access, env, stbl, lang, acc)
         } else if hn == "vec" {
             return xarPatCollectVecBindsIn(args, 0, access, env, stbl, lang, acc)
-        } else if xarStblHasInP(hn, env, stbl) != nil {
+        } else if (xarStblHasInP(hn, env, stbl)) != nil {
             return xarPatCollectStructBindsIn(
                 xarStblGetFieldsIn(hn, env, stbl),
                 args,
@@ -2643,7 +2645,7 @@ func xarPatBindVarsIn(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ acc: Any?) -> An
         return acc
     } else if symbolp(pat) {
         let nm = String(pat)
-        if (nm == "_" || nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != nil) {
+        if (nm == "_" || nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != nil) {
             return acc
         } else {
             return acc.merging([nm: true]) { _, new in new }
@@ -2678,13 +2680,13 @@ func xarMapSameKeysLoop(_ ks: Any?, _ b: Any?) -> Any? {
 }
 
 func xarMapSameKeysP(_ a: Any?, _ b: Any?) -> Any? {
-    return (Int64(a.count) == Int64(b.count) && xarMapSameKeysLoop(mapKeys(a), b) != nil)
+    return (Int64(a.count) == Int64(b.count) && (xarMapSameKeysLoop(mapKeys(a), b)) != nil)
 }
 
 func xarOrSameVarsLoop(_ ps: Any?, _ v0: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     if ps == nil {
         return true
-    } else if !(xarMapSameKeysP(v0, xarPatBindVarsIn(ps.0, env, stbl, [:])) != nil) {
+    } else if !((xarMapSameKeysP(v0, xarPatBindVarsIn(ps.0, env, stbl, [:]))) != nil) {
         return nil
     } else {
         return xarOrSameVarsLoop(ps.1, v0, env, stbl)
@@ -2725,7 +2727,7 @@ func xarPatHasOrBindsInP(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
 func xarPatsHasOrBindsInP(_ ps: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     if ps == nil {
         return nil
-    } else if xarPatHasOrBindsInP(ps.0, env, stbl) != nil {
+    } else if (xarPatHasOrBindsInP(ps.0, env, stbl)) != nil {
         return true
     } else {
         return xarPatsHasOrBindsInP(ps.1, env, stbl)
@@ -2775,7 +2777,7 @@ func xarPatExpandOrList(_ ps: Any?, _ env: Any?, _ stbl: Any?, _ acc: Any?) -> A
 }
 
 func xarPatExpandOrsIn(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
-    if !(xarPatHasOrBindsInP(pat, env, stbl) != nil) {
+    if !((xarPatHasOrBindsInP(pat, env, stbl)) != nil) {
         return [pat]
     } else if String(pat.0) == "or" {
         return xarPatExpandOrList(pat.1, env, stbl, nil)
@@ -2848,7 +2850,7 @@ func xarSplitRecvClauses(_ clauses: Any?, _ accP: Any?) -> Any? {
 func xarPatIsAdtInP(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     if (pairp(pat) && symbolp(pat.0) && String(pat.0) == "or") {
         return xarPatsAnyAdtInP(pat.1, env, stbl)
-    } else if (pairp(pat) && symbolp(pat.0) && xarAdtCtorHeadP(String(pat.0), env, stbl) != nil) {
+    } else if (pairp(pat) && symbolp(pat.0) && (xarAdtCtorHeadP(String(pat.0), env, stbl)) != nil) {
         return true
     } else if (symbolp(pat) &&
         ({
@@ -2857,7 +2859,7 @@ func xarPatIsAdtInP(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
                 !(sn == "else") &&
                 !(sn == "t") &&
                 !(sn == "nil") &&
-                xarAdtCtorHeadP(String(pat), env, stbl) != nil)
+                (xarAdtCtorHeadP(String(pat), env, stbl)) != nil)
         }()) != nil) {
         return true
     } else {
@@ -2868,7 +2870,7 @@ func xarPatIsAdtInP(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
 func xarPatsAnyAdtInP(_ ps: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     if ps == nil {
         return nil
-    } else if xarPatIsAdtInP(ps.0, env, stbl) != nil {
+    } else if (xarPatIsAdtInP(ps.0, env, stbl)) != nil {
         return true
     } else {
         return xarPatsAnyAdtInP(ps.1, env, stbl)
@@ -2884,7 +2886,7 @@ func xarMatchAdtInP(_ clauses: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         let cl = clauses.0
         if !pairp(cl) {
             return xarMatchAdtInP(clauses.1, env, stbl)
-        } else if xarPatIsAdtInP(cl.0, env, stbl) != nil {
+        } else if (xarPatIsAdtInP(cl.0, env, stbl)) != nil {
             return true
         } else {
             return xarMatchAdtInP(clauses.1, env, stbl)
@@ -2931,7 +2933,7 @@ func xarPyMatchExprLoop(_ mv: Any?, _ clauses: Any?, _ env: Any?, _ stbl: Any?, 
         } else {
             let (pat, hasG, `guard`, rawBody) = xarSplitMatchClause(cl)
             let body = (rawBody == nil ? [nil] : rawBody)
-            if xarPatHasOrBindsInP(pat, env, stbl) != nil {
+            if (xarPatHasOrBindsInP(pat, env, stbl)) != nil {
                 let alts = xarPatExpandOrsIn(pat, env, stbl)
                 if hasG != nil {
                     return xarPyMatchExprOrAlts(mv, alts, `guard`, body, rem, env, stbl, isAdt, nil)
@@ -3015,7 +3017,10 @@ func xarPyPatIsVarInP(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     return (symbolp(pat) &&
         ({
             let nm = String(pat)
-            return (!(nm == "_") && !(nm == "nil") && !(nm == "t") && !(xarAdtZeroFieldInP(pat, env, stbl) != nil))
+            return (!(nm == "_") &&
+                !(nm == "nil") &&
+                !(nm == "t") &&
+                !((xarAdtZeroFieldInP(pat, env, stbl)) != nil))
         }()))
 }
 
@@ -3041,7 +3046,7 @@ func xarPyPatHasBindsInP(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
 func xarPyPatsAnyBindInP(_ ps: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     if ps == nil {
         return nil
-    } else if xarPyPatHasBindsInP(ps.0, env, stbl) != nil {
+    } else if (xarPyPatHasBindsInP(ps.0, env, stbl)) != nil {
         return true
     } else {
         return xarPyPatsAnyBindInP(ps.1, env, stbl)
@@ -3061,7 +3066,7 @@ func xarPyConsFlatten(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ acc: Any?) -> An
         return (xarAppendFast(reverse(acc), pat.1), nil, true)
     } else if (symbolp(pat) && String(pat) == "_") {
         return (reverse(acc), "_", true)
-    } else if xarPyPatIsVarInP(pat, env, stbl) != nil {
+    } else if (xarPyPatIsVarInP(pat, env, stbl)) != nil {
         return (reverse(acc), pat, true)
     } else {
         return (nil, nil, nil)
@@ -3079,7 +3084,7 @@ func xarPyPatCanMatchInP(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any?)
         return nil
     } else if symbolp(pat) {
         let nm = String(pat)
-        return (nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != nil || isLast != nil)
+        return (nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != nil || isLast != nil)
     } else if !pairp(pat) {
         return nil
     } else if (symbolp(pat.0) && pat.0 == "quote") {
@@ -3090,21 +3095,21 @@ func xarPyPatCanMatchInP(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any?)
         let hn = String(pat.0)
         let args = pat.1
         if hn == "or" {
-            return (xarOrSameVarsInP(args, env, stbl) != nil &&
+            return ((xarOrSameVarsInP(args, env, stbl)) != nil &&
                 xarPyPatsNoQuoteP(args) != nil &&
-                xarPyPatsCanMatchOrInP(args, env, stbl, isLast) != nil)
+                (xarPyPatsCanMatchOrInP(args, env, stbl, isLast)) != nil)
         } else if hn == "cons" {
             if xarProperListLen(args) == 2 {
                 let (heads, _tail, okF) = xarPyConsFlatten(pat, env, stbl, nil)
-                return (okF != nil && xarPyPatsCanMatchInP(heads, env, stbl, true) != nil)
+                return (okF != nil && (xarPyPatsCanMatchInP(heads, env, stbl, true)) != nil)
             } else {
                 return nil
             }
-        } else if xarStrEq2(hn, "list", "vec") != nil {
+        } else if (xarStrEq2(hn, "list", "vec")) != nil {
             return xarPyPatsCanMatchInP(args, env, stbl, true)
-        } else if xarStblHasInP(hn, env, stbl) != nil {
+        } else if (xarStblHasInP(hn, env, stbl)) != nil {
             return (xarProperListLen(args) == xarProperListLen(xarStblGetFieldsIn(hn, env, stbl)) &&
-                xarPyPatsCanMatchInP(args, env, stbl, true) != nil)
+                (xarPyPatsCanMatchInP(args, env, stbl, true)) != nil)
         } else {
             return nil
         }
@@ -3117,7 +3122,7 @@ func xarPyPatCanMatchInP(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any?)
 func xarPyPatsCanMatchInP(_ ps: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any?) -> Any? {
     if ps == nil {
         return true
-    } else if xarPyPatCanMatchInP(ps.0, env, stbl, isLast) != nil {
+    } else if (xarPyPatCanMatchInP(ps.0, env, stbl, isLast)) != nil {
         return xarPyPatsCanMatchInP(ps.1, env, stbl, isLast)
     } else {
         return nil
@@ -3131,7 +3136,7 @@ func xarPyPatsCanMatchOrInP(_ ps: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any
         return true
     } else if ps.1 == nil {
         return xarPyPatCanMatchInP(ps.0, env, stbl, isLast)
-    } else if xarPyPatCanMatchInP(ps.0, env, stbl, nil) != nil {
+    } else if (xarPyPatCanMatchInP(ps.0, env, stbl, nil)) != nil {
         return xarPyPatsCanMatchOrInP(ps.1, env, stbl, isLast)
     } else {
         return nil
@@ -3170,7 +3175,7 @@ func xarPyMatchAllOkLoop(_ clauses: Any?, _ env: Any?, _ stbl: Any?, _ isAdt: An
             let allowWild = (rem == nil || hasG != nil)
             if (isAdt != nil && pat == true && !(allowWild != nil)) {
                 return nil
-            } else if xarPyPatCanMatchInP(pat, env, stbl, allowWild) != nil {
+            } else if (xarPyPatCanMatchInP(pat, env, stbl, allowWild)) != nil {
                 return xarPyMatchAllOkLoop(rem, env, stbl, isAdt)
             } else {
                 return nil
@@ -3252,7 +3257,7 @@ func xarPyCompilePatIn(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ guards: Any?, _
             return ("None", guards, stars, env, gid)
         } else if nm == "t" {
             return ("True", guards, stars, env, gid)
-        } else if xarAdtZeroFieldInP(pat, env, stbl) != nil {
+        } else if (xarAdtZeroFieldInP(pat, env, stbl)) != nil {
             return (xarLookupPascalIn(nm, env, stbl, xarStblKw(stbl, "py"), "py") + "()", guards, stars, env, gid)
         } else if (shared != nil && (shared.index(forKey: nm) != nil)) {
             return (shared[nm], guards, stars, env, gid)
@@ -3297,7 +3302,7 @@ func xarPyCompilePatIn(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ guards: Any?, _
                 let (tstr, g2, s2, env2, gid2) = xarPyCompilePatIn(tailPat, env1, stbl, g1, s1, gid1, shared)
                 let isW = tstr == "_"
                 let restP = (isW != nil ? "*_" : "*" + tstr)
-                let s3 = ((isW != nil || xarStrListHasP(s2, tstr) != nil) ? s2 : (tstr, s2))
+                let s3 = ((isW != nil || (xarStrListHasP(s2, tstr)) != nil) ? s2 : (tstr, s2))
                 return ("[" + stringJoin(xarAppendFast(ps, [restP]), ", ") + "]", g2, s3, env2, gid2)
             }
         } else if hn == "list" {
@@ -3410,7 +3415,7 @@ func xarEmitPatBinds(_ bnds: Any?, _ lvl: Any?, _ env: Any?, _ lang: Any?, _ acc
         let line = ({
             if lang == "py" {
                 return pad + nm + " = " + aexpr + "\n"
-            } else if xarStrEq2(lang, "js", "ts") != nil {
+            } else if (xarStrEq2(lang, "js", "ts")) != nil {
                 return pad + "const " + nm + " = " + aexpr + ";\n"
             } else {
                 return pad + "let " + nm + " = " + aexpr + ";\n"
@@ -3443,7 +3448,7 @@ func xarRenderGuardWithBinds(_ `guard`: Any?, _ bnds: Any?, _ env2: Any?, _ stbl
         let (pnames, accs) = xarCollectGuardBindParts(bnds, env2, lang, nil, nil)
         if lang == "py" {
             return "(lambda " + stringJoin(pnames, ", ") + ": " + gstr + ")(" + stringJoin(accs, ", ") + ")"
-        } else if xarStrEq2(lang, "js", "ts") != nil {
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
             return "((" + stringJoin(pnames, ", ") + ") => " + gstr + ")(" + stringJoin(accs, ", ") + ")"
         } else {
             return "(|" + stringJoin(pnames, ", ") + "| " + gstr + ")(" + stringJoin(accs, ", ") + ")"
@@ -3526,7 +3531,7 @@ func xarFmtIfHdr(_ pad: String, _ kw: String, _ cstr: String, _ lang: String) ->
     if lang == "py" {
         let wc = xarIndentCont(xarWrapPyCond(cstr), pad)
         return pad + kw + " " + wc + ":\n"
-    } else if xarStrEq2(lang, "js", "ts") != nil {
+    } else if (xarStrEq2(lang, "js", "ts")) != nil {
         return pad + kw + " (" + xarIndentCont(cstr, pad) + ") {\n"
     } else {
         return pad + kw + " " + xarIndentCont(cstr, pad) + " {\n"
@@ -3546,7 +3551,7 @@ func xarRenderJsRetMatchClauses(_ scrut: Any?, _ clauses: Any?, _ lvl: Any?, _ e
         } else {
             let (pat, hasG, `guard`, rawBody) = xarSplitMatchClause(cl)
             let body = (rawBody == nil ? [nil] : rawBody)
-            if xarPatHasOrBindsInP(pat, env, stbl) != nil {
+            if (xarPatHasOrBindsInP(pat, env, stbl)) != nil {
                 let alts = xarPatExpandOrsIn(pat, env, stbl)
                 if hasG != nil {
                     return xarRenderIfMatchOrGuarded(
@@ -3628,7 +3633,7 @@ func xarRenderJsRetMatchClauses(_ scrut: Any?, _ clauses: Any?, _ lvl: Any?, _ e
 /// Lower a `match` into an `if`/`elif`/`else` (or `if`/`else if`/`else`) statement chain across Python
 /// fallback, JS/TS, and Rust fallback.
 func xarRenderIfMatchClauses(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?, _ first: Any?, _ isAdt: Any?, _ acc: Any?) -> Any? {
-    if (first != nil && acc == nil && xarStrEq2(lang, "js", "ts") != nil && mode == "ret") {
+    if (first != nil && acc == nil && (xarStrEq2(lang, "js", "ts")) != nil && mode == "ret") {
         return xarRenderJsRetMatchClauses(scrut, clauses, lvl, env, stbl, lang, isAdt, nil)
     } else if clauses == nil {
         if !(mode == "void") {
@@ -3640,7 +3645,7 @@ func xarRenderIfMatchClauses(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ lvl
                     } else {
                         return pad + "else:\n" + xarEmitRetStr("None", mode, lvl + 1, lang)
                     }
-                } else if xarStrEq2(lang, "js", "ts") != nil {
+                } else if (xarStrEq2(lang, "js", "ts")) != nil {
                     if first != nil {
                         return pad + "return null;\n"
                     } else {
@@ -3667,7 +3672,7 @@ func xarRenderIfMatchClauses(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ lvl
         } else {
             let (pat, hasG, `guard`, rawBody) = xarSplitMatchClause(cl)
             let body = (rawBody == nil ? [nil] : rawBody)
-            if xarPatHasOrBindsInP(pat, env, stbl) != nil {
+            if (xarPatHasOrBindsInP(pat, env, stbl)) != nil {
                 let alts = xarPatExpandOrsIn(pat, env, stbl)
                 if hasG != nil {
                     return xarRenderIfMatchOrGuarded(
@@ -3802,7 +3807,7 @@ func xarRustPatOkInP(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any?) -> 
         return (nm == "_" ||
             nm == "nil" ||
             nm == "t" ||
-            xarAdtZeroFieldInP(pat, env, stbl) != nil ||
+            (xarAdtZeroFieldInP(pat, env, stbl)) != nil ||
             isLast != nil)
     } else if !pairp(pat) {
         return nil
@@ -3812,10 +3817,11 @@ func xarRustPatOkInP(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any?) -> 
         let hn = String(pat.0)
         let args = pat.1
         if hn == "or" {
-            return (xarOrSameVarsInP(args, env, stbl) != nil && xarRustPatsOkInP(args, env, stbl, isLast) != nil)
-        } else if xarStblHasInP(hn, env, stbl) != nil {
+            return ((xarOrSameVarsInP(args, env, stbl)) != nil &&
+                (xarRustPatsOkInP(args, env, stbl, isLast)) != nil)
+        } else if (xarStblHasInP(hn, env, stbl)) != nil {
             return (xarProperListLen(args) == xarProperListLen(xarStblGetFieldsIn(hn, env, stbl)) &&
-                xarRustPatsOkInP(args, env, stbl, true) != nil)
+                (xarRustPatsOkInP(args, env, stbl, true)) != nil)
         } else {
             return nil
         }
@@ -3828,7 +3834,7 @@ func xarRustPatOkInP(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any?) -> 
 func xarRustPatsOkInP(_ ps: Any?, _ env: Any?, _ stbl: Any?, _ isLast: Any?) -> Any? {
     if ps == nil {
         return true
-    } else if xarRustPatOkInP(ps.0, env, stbl, isLast) != nil {
+    } else if (xarRustPatOkInP(ps.0, env, stbl, isLast)) != nil {
         return xarRustPatsOkInP(ps.1, env, stbl, isLast)
     } else {
         return nil
@@ -3847,7 +3853,7 @@ func xarRustMatchAllOkInP(_ clauses: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
             return nil
         } else {
             let (pat, hasG, _g, _b) = xarSplitMatchClause(cl)
-            if xarRustPatOkInP(pat, env, stbl, (rem == nil || hasG != nil)) != nil {
+            if (xarRustPatOkInP(pat, env, stbl, (rem == nil || hasG != nil))) != nil {
                 return xarRustMatchAllOkInP(rem, env, stbl)
             } else {
                 return nil
@@ -3875,7 +3881,7 @@ func xarRustCompilePatIn(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ shared: Any?)
             return ("None", env)
         } else if nm == "t" {
             return ("true", env)
-        } else if xarAdtZeroFieldInP(pat, env, stbl) != nil {
+        } else if (xarAdtZeroFieldInP(pat, env, stbl)) != nil {
             let (ak, _bk, _m, tmod) = xarResolveAdtVar(nm, env, stbl)
             let kw = xarStblKw(stbl, "rust")
             let sname = xarLookupPascalIn(nm, env, stbl, kw, "rust")
@@ -3914,7 +3920,7 @@ func xarRustCompilePatIn(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ shared: Any?)
                     return sname
                 }
             }())
-            if (ak == nil && xarStblHasInP(hn, env, stbl) != nil) {
+            if (ak == nil && (xarStblHasInP(hn, env, stbl)) != nil) {
                 return xarRustCompileStructPat(sname, xarStblGetFieldsIn(hn, env, stbl), args, env, stbl, shared, kw)
             } else {
                 let (ps, env2) = xarRustCompilePatListIn(args, env, stbl, shared, nil)
@@ -3974,7 +3980,7 @@ func xarRustCompilePat(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
 /// last arm is guarded.
 func xarRenderRustMatchClauses(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stbl: Any?, _ isAdt: Any?, _ lastGuarded: Any?, _ acc: Any?) -> Any? {
     if clauses == nil {
-        let acc2 = (lastGuarded != nil ? (xarIndent(lvl) + "_ => " + (mode == "void" ? "{}\n" : "None\n"), acc) : acc)
+        let acc2 = (lastGuarded != nil ? (xarIndent(lvl) + "_ => " + ((mode == "void" ? "{}\n" : "None\n")), acc) : acc)
         return bytesConcat(reverse(acc2))
     } else {
         let cl = clauses.0

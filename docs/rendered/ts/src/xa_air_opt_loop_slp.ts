@@ -691,7 +691,7 @@ export function xaAirOptLvUArgs(as: unknown, ws: unknown, ren: unknown, acc: unk
 export function xaAirOptLvUWalk(b: bigint, ws: unknown, lp: unknown, pwfm: unknown, fx: unknown, steps: bigint): unknown {
   if (((steps > 160n) ||
     (al_vec_ref(ws, 7n) > 400n) ||
-    (!(al_vec_ref(lp, 1n)).has(b)) ||
+    (!((al_vec_ref(lp, 1n)).has(b))) ||
     (b === al_vec_ref(lp, 0n)) ||
     al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(al_vec_ref(fx, 0n), b)), "cold")))) {
     return null;
@@ -802,7 +802,7 @@ export function xaAirOptLvEvVar(vn: unknown, cx: unknown, xv: unknown, ms: unkno
   const site = xaAirOptLicmSite(vn, al_vec_ref(fx, 2n), al_vec_ref(fx, 0n));
   if ((site === null)) {
     return null;
-  } else if ((!(al_vec_ref(lp, 1n)).has(nth(0n, site)))) {
+  } else if ((!((al_vec_ref(lp, 1n)).has(nth(0n, site))))) {
     return [[sym("var"), vn], ms, flags, null];
   } else if ((!(nth(1n, site) === null))) {
     return xaAirOptLvEvIns(nth(1n, site), cx, xv, ms, flags, d);
@@ -958,7 +958,7 @@ export function xaAirOptLvSk(a: unknown, cx: unknown, d: bigint): unknown {
       : null
   );
   const ins = (
-    ((site === null) || (!(al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site))))
+    ((site === null) || (!((al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site)))))
       ? null
       : nth(1n, site)
   );
@@ -1400,7 +1400,7 @@ export function xaAirOptLvCnVar(vn: unknown, cx: unknown, d: bigint): unknown {
   const two = al_bool((xaListLen(args) === 2n));
   if ((site === null)) {
     return null;
-  } else if ((!(al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site)))) {
+  } else if ((!((al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site))))) {
     return cons([sym("o"), vn], 0n);
   } else if ((ins === null)) {
     return cons([sym("hp"), vn], 0n);
@@ -1852,7 +1852,7 @@ export function xaAirOptLvVtOp(r: unknown, cx: unknown, ety: unknown, lds: unkno
   if (((vop === null) ||
     (!(xaListLen(args) === (al_truthy(un) ? 1n : (al_truthy(ternary) ? 3n : 2n)))) ||
     (site === null) ||
-    (!(al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site))))) {
+    (!((al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site)))))) {
     return null;
   } else {
     const x = xaAirOptLvVt(nth(0n, args), cx, ety, lds, al_wrap((d + 1n)));
@@ -2630,7 +2630,7 @@ export function xaAirOptLvSvRebc(a: unknown, cx: unknown, env: unknown, bm: unkn
     (
       al_bool(bm.has(al_str(r))) &&
       (
-        al_bool((!(al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site)))) ||
+        al_bool((!((al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site))))) ||
         al_bool((al_vec_ref(cx, 6n)).has(nm))
       )
     )
@@ -3207,7 +3207,7 @@ export function xaAirOptLvURoute(ins: unknown, cx: unknown, hps: unknown, dps: u
   const j = xaAirOptLoopParamIdx(hps, nm, 0n);
   const op = (((site === null) ||
     acc.has(nm) ||
-    (!(al_equal(xaAirOptLicmTypeOf(nm, al_vec_ref(fx, 2n)), "val")))) ? null : ((!(al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site))) ? v : (((j >= 0n) && (al_vec_ref(cx, 6n)).has(nm)) ? nth(j, dps) : null)));
+    (!(al_equal(xaAirOptLicmTypeOf(nm, al_vec_ref(fx, 2n)), "val")))) ? null : ((!((al_vec_ref(al_vec_ref(cx, 0n), 1n)).has(nth(0n, site)))) ? v : (((j >= 0n) && (al_vec_ref(cx, 6n)).has(nm)) ? nth(j, dps) : null)));
   if ((op === null)) {
     return acc;
   } else {

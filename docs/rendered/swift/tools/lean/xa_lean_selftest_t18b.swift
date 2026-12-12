@@ -177,7 +177,7 @@ private func xalStT18bChkNegs(_ cases: Any?, _ n: Int64) -> Any? {
             let (ok, msg, _dc, _lc) = xalTranslateProgramRoots(pr.1, "T18bNeg", nil, roots)
             if ok != nil {
                 return (nil, "accepted negative case: " + src)
-            } else if !(xalStrContainsP(msg, want) != nil) {
+            } else if !((xalStrContainsP(msg, want)) != nil) {
                 return (nil, "wrong diagnostic (" + msg + ") expected (" + want + ")")
             } else {
                 return xalStT18bChkNegs(cases.1, n + 1)
@@ -224,16 +224,16 @@ func xalStPrepT18b(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
                 let f2 = tmpDir + "/t18b_roots.lean"
                 let f3 = tmpDir + "/t18b_mod.lean"
                 let f4 = tmpDir + "/t18b_kneg.lean"
-                let hasModel = (!(xalStrContainsP(c1, "sorry") != nil) &&
-                    !(xalStrContainsP(c2, "sorry") != nil) &&
-                    !(xalStrContainsP(c3, "sorry") != nil) &&
-                    xalStrContainsP(c1, "theorem demo1_spec") != nil &&
-                    xalStrContainsP(c1, "theorem demo2_spec") != nil &&
-                    xalStrContainsP(c1, "theorem demo3_spec") != nil &&
-                    xalStrContainsP(c1, "theorem demo4_spec") != nil &&
-                    xalStrContainsP(c1, "theorem demo5_spec") != nil &&
-                    xalStrContainsP(c2, "theorem pure_ok_spec") != nil &&
-                    xalStrContainsP(c3, "theorem demo_spec") != nil)
+                let hasModel = (!((xalStrContainsP(c1, "sorry")) != nil) &&
+                    !((xalStrContainsP(c2, "sorry")) != nil) &&
+                    !((xalStrContainsP(c3, "sorry")) != nil) &&
+                    (xalStrContainsP(c1, "theorem demo1_spec")) != nil &&
+                    (xalStrContainsP(c1, "theorem demo2_spec")) != nil &&
+                    (xalStrContainsP(c1, "theorem demo3_spec")) != nil &&
+                    (xalStrContainsP(c1, "theorem demo4_spec")) != nil &&
+                    (xalStrContainsP(c1, "theorem demo5_spec")) != nil &&
+                    (xalStrContainsP(c2, "theorem pure_ok_spec")) != nil &&
+                    (xalStrContainsP(c3, "theorem demo_spec")) != nil)
                 writeFile(f1, c1)
                 writeFile(f2, c2)
                 writeFile(f3, c3)
@@ -263,21 +263,21 @@ func xalStFinishT18b(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: An
         let e3 = xalStGetLeanRes(leanBin, tmpDir, resMap, "t18b_mod", st[2], usePre)
         let e4 = xalStGetLeanRes(leanBin, tmpDir, resMap, "t18b_kneg", st[3], usePre)
         let ok1 = (nth(0, e1) == 0 &&
-            xalStNoSorryAxP(nth(1, e1), nth(2, e1)) != nil &&
-            xalStNoWarnP(nth(1, e1), nth(2, e1)) != nil)
+            (xalStNoSorryAxP(nth(1, e1), nth(2, e1))) != nil &&
+            (xalStNoWarnP(nth(1, e1), nth(2, e1))) != nil)
         let ok2 = (nth(0, e2) == 0 &&
-            xalStNoSorryAxP(nth(1, e2), nth(2, e2)) != nil &&
-            xalStNoWarnP(nth(1, e2), nth(2, e2)) != nil)
+            (xalStNoSorryAxP(nth(1, e2), nth(2, e2))) != nil &&
+            (xalStNoWarnP(nth(1, e2), nth(2, e2))) != nil)
         let ok3 = (nth(0, e3) == 0 &&
-            xalStNoSorryAxP(nth(1, e3), nth(2, e3)) != nil &&
-            xalStNoWarnP(nth(1, e3), nth(2, e3)) != nil)
+            (xalStNoSorryAxP(nth(1, e3), nth(2, e3))) != nil &&
+            (xalStNoWarnP(nth(1, e3), nth(2, e3))) != nil)
         let k4Out = nth(1, e4) + "\n" + nth(2, e4)
-        let ok4 = (!(nth(0, e4) == 0) && xalStrContainsP(k4Out, "unsolved goals") != nil)
+        let ok4 = (!(nth(0, e4) == 0) && (xalStrContainsP(k4Out, "unsolved goals")) != nil)
         let pass = (st[6] != nil && ok1 != nil && ok2 != nil && ok3 != nil && ok4 != nil)
         return xalStReport(
             "t18b-eff-traits-dyn-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(st[4]) + " rejected=" + String(st[5]) + " roots_ok=t mod_ok=t kernel_refuted=1/1" : "has_model=" + (st[6] != nil ? "t" : "nil") + " ok1=" + (ok1 != nil ? "t" : "nil") + " rc1=" + String(nth(0, e1)) + " err1=" + nth(2, e1) + " ok2=" + (ok2 != nil ? "t" : "nil") + " rc2=" + String(nth(0, e2)) + " err2=" + nth(2, e2) + " ok3=" + (ok3 != nil ? "t" : "nil") + " rc3=" + String(nth(0, e3)) + " err3=" + nth(2, e3) + " ok4=" + (ok4 != nil ? "t" : "nil") + " rc4=" + String(nth(0, e4)))
+            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(st[4]) + " rejected=" + String(st[5]) + " roots_ok=t mod_ok=t kernel_refuted=1/1" : "has_model=" + ((st[6] != nil ? "t" : "nil")) + " ok1=" + ((ok1 != nil ? "t" : "nil")) + " rc1=" + String(nth(0, e1)) + " err1=" + nth(2, e1) + " ok2=" + ((ok2 != nil ? "t" : "nil")) + " rc2=" + String(nth(0, e2)) + " err2=" + nth(2, e2) + " ok3=" + ((ok3 != nil ? "t" : "nil")) + " rc3=" + String(nth(0, e3)) + " err3=" + nth(2, e3) + " ok4=" + ((ok4 != nil ? "t" : "nil")) + " rc4=" + String(nth(0, e4)))
         )
     }
 }

@@ -1412,8 +1412,8 @@ enum AcrHttp {
                 )
             } else if (cn > 256 ||
                 nel < vlo0 ||
-                !(stringEqAt(chunk, nel, suf) != nil) ||
-                !(stringEqAt(chunk, 0, pre) != nil)) {
+                !((stringEqAt(chunk, nel, suf)) != nil) ||
+                !((stringEqAt(chunk, 0, pre)) != nil)) {
                 let (st, nreq, nhdrs, nmemo) = tryDeltaStep(chunk, wire, req, hdrs, key)
                 if (st == 2 && nmemo != nil) {
                     return connServeDeltaEnter(
@@ -1669,7 +1669,7 @@ enum AcrHttp {
                     cache,
                     makePrevReq((0 == 1 ? "req" : req), wire)
                 )
-            } else if (!(cn == wlen) || !(stringEqAt(chunk, 0, wire) != nil)) {
+            } else if (!(cn == wlen) || !((stringEqAt(chunk, 0, wire)) != nil)) {
                 let (st, nreq, nhdrs, nmemo) = tryDeltaStep(chunk, wire, req, hdrs, "")
                 if (st == 2 && nmemo != nil) {
                     return connServeDeltaEnter(
@@ -1999,7 +1999,7 @@ enum AcrHttp {
                     return reaperDrain(active, pending, acked, deadlineNs, held)
                 } else if (pairp(msg) && msg.0 == "drained") {
                     let from = nth(1, msg)
-                    if member(from, acked) != nil {
+                    if (member(from, acked)) != nil {
                         return reaperDrain(active, pending, acked, deadlineNs, held)
                     } else {
                         return reaperDrain(active, pending - 1, (from, acked), deadlineNs, held)
@@ -2170,7 +2170,7 @@ enum AcrHttp {
                 ), httpListenerSpecs(listeners.1, reaper, pollMs, idx + 1))
             }
         }()
-        precondition(Sup.childspec(sym, sym, Bange) != nil, "ensures contract failed")
+        precondition((Sup.childspec(sym, sym, Bange)) != nil, "ensures contract failed")
         return result
     }
 
@@ -2805,7 +2805,7 @@ enum AcrHttp {
     private static func httpsSessionRequestImpl<K, U>(_ sess: HttpsSession, _ method: String, _ path: String, _ headers: [K: U]?, _ body: String, _ timeoutMs: Int64) -> (HttpsSession, HttpClientResp)? {
         let reqPath = ((stringp(path) && Int64(path.count) > 0) ? path : "/")
         if !(stringp(method) &&
-            httpTokenRangeP(method, 0, Int64(method.count)) != nil &&
+            (httpTokenRangeP(method, 0, Int64(method.count))) != nil &&
             wireAtomP(reqPath) != nil) {
             Tls.acrTlsClose(sess.conn)
             return nil
@@ -3119,10 +3119,10 @@ enum AcrHttp {
     private static func poolRequestImpl<K, U>(_ pool: Any /* pid<HttpPoolCmd> */, _ host: String, _ port: Int64, _ method: String, _ path: String, _ headers: [K: U]?, _ body: String, _ timeoutMs: Int64) -> HttpClientResp? {
         let reqPath = (Int64(path.count) > 0 ? path : "/")
         if (!__acr_rt_pid_alive(pool) ||
-            !(httpTokenRangeP(method, 0, Int64(method.count)) != nil &&
+            !((httpTokenRangeP(method, 0, Int64(method.count))) != nil &&
                 wireAtomP(reqPath) != nil &&
                 wireAtomP(host) != nil &&
-                (headers == nil || Hc.poolHeadersSafeP(headers, mapKeys(headers)) != nil))) {
+                (headers == nil || (Hc.poolHeadersSafeP(headers, mapKeys(headers))) != nil))) {
             return nil
         } else {
             let wire = Hc.formatHttpRequestWire(host, port, method, reqPath, headers, body, true)

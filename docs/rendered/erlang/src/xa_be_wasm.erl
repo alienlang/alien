@@ -2003,17 +2003,21 @@ xa_be_wasm_buf_append(Buf, Cap, LenAddr, Lsrc, Ln, Lt, NulTermP, Acc) ->
         false -> xa_obj_wasm_mem(54, 2, 0, Base)
     end.
 
-%% Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
+%% Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated)
+%% and mark `g_inited = 3` when initialized so pure-leaf fast paths detect dirty `lasterr` without a linear-memory load.
 xa_be_wasm_lasterr_append(Lsrc, Ln, Lt, Mc, Acc) ->
-    xa_be_wasm_buf_append(
-        xa_be_wasm_lasterr(Mc),
-        4095,
-        (xa_be_wasm_scratch(Mc) + 24),
-        Lsrc,
-        Ln,
-        Lt,
-        true,
-        Acc
+    xa_be_wasm_asm(
+        xa_be_wasm_buf_append(
+            xa_be_wasm_lasterr(Mc),
+            4095,
+            (xa_be_wasm_scratch(Mc) + 24),
+            Lsrc,
+            Ln,
+            Lt,
+            true,
+            Acc
+        ),
+        [gget(xa_be_wasm_g_inited()), i32(2), op(70), nil, i32(3), gset(xa_be_wasm_g_inited()), end_()]
     ).
 
 %% Load the table index only after checking the untagged closure address.
@@ -2849,7 +2853,7 @@ xa_be_wasm_gen_rt_init(Mc) ->
     Tc = xa_be_wasm_tc_base(),
     A = xa_be_wasm_asm(
         nil,
-        [gget(xa_be_wasm_g_inited()), i32(2), op(70), nil, ret(), end_(), gget(xa_be_wasm_g_inited()), nil, xa_be_wasm_exit_throw(Mc), end_(), i32(1), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_try(Mc), i32(Tc), i64(Tc), mem(55, 3, 0), i32((Tc + 504)), i64(
+        [gget(xa_be_wasm_g_inited()), i32(2), op(78), nil, ret(), end_(), gget(xa_be_wasm_g_inited()), nil, xa_be_wasm_exit_throw(Mc), end_(), i32(1), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_try(Mc), i32(Tc), i64(Tc), mem(55, 3, 0), i32((Tc + 504)), i64(
             case al_truthy(maps:get("mcu-nogc", Mc, nil)) of
                 true -> 12288;
                 false -> 266240
@@ -3080,7 +3084,7 @@ xa_be_wasm_gen_export(D, Mc) ->
             end,
             Body = xa_be_wasm_asm(
                 nil,
-                [call_fn("__wasm_rt_init", Mc), i32((xa_be_wasm_scratch(Mc) + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr(Mc)), i32(0), mem(58, 0, 0), xa_be_wasm_pro(Fx, Mc), xa_be_wasm_exp_params(Ps, 0, Fx, Mc), xa_be_wasm_acc_append(Call), xa_be_wasm_ffi_out(Ret, Mc)]
+                [call_fn("__wasm_rt_init", Mc), i32((xa_be_wasm_scratch(Mc) + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr(Mc)), i32(0), mem(58, 0, 0), i32(2), gset(xa_be_wasm_g_inited()), xa_be_wasm_pro(Fx, Mc), xa_be_wasm_exp_params(Ps, 0, Fx, Mc), xa_be_wasm_acc_append(Call), xa_be_wasm_ffi_out(Ret, Mc)]
             ),
             A0 = xa_be_wasm_helper_guard(Sv, Bt, Body, xa_be_wasm_ffi_err_val(Ret, xa_ffi_exp_on_error(D), nil), Mc),
             [
@@ -3914,7 +3918,8 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
         true -> xa_be_wasm_shake_user_lmod(Lmod, Cmod, TopFn, FnLblMap, LibP, Exps);
         false -> Lmod
     end,
-    Lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(Lmod1, DataMap), Cmod, Td),
+    WlPr = xa_be_wasm_prep_leaf_mod(Lmod1, Exps, Td),
+    Lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(al_car(WlPr), DataMap), Cmod, Td),
     BcloTbl = xa_air_rt_bclo_table(),
     BcloRefs0 = xa_air_rt_collect_bclo_refs(Lmod2, Cmod),
     BcloFlbls0 = xa_be_a64_collect_bclo_flbls(BcloRefs0, BcloTbl, nil),
@@ -3966,14 +3971,15 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
         _Th16 = xa_be_wasm_mput("flm-any", FnLblMap, _Th15),
         _Th17 = xa_be_wasm_mput("wo", al_nth(8, Td), _Th16),
         _Th18 = xa_be_wasm_mput("mcu-nogc", McuOk, _Th17),
-        _Th19 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), _Th18),
+        _Th19 = xa_be_wasm_mput("wleaf-map", al_cdr(WlPr), _Th18),
+        _Th20 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), _Th19),
         xa_be_wasm_mput(
             "nursery",
             case is_number(NurseryBytes) of
                 true -> NurseryBytes;
                 false -> 4194304
             end,
-            _Th19
+            _Th20
         )
     end,
     Mc0b = case al_truthy(Wasi) of
@@ -4038,7 +4044,11 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
     ),
     Mc3 = al_cdr(Gi),
     Rti = xa_be_wasm_gen_rt_init(Mc3),
-    ExpRecs = xa_be_wasm_gen_exports(Exps, Mc3, nil),
+    ExpRecs = xa_be_wasm_gen_exports(
+        Exps,
+        xa_be_wasm_mput("wleaf-recs", xa_be_wasm_index_wleaf_recs(al_car(Cu), #{}), Mc3),
+        nil
+    ),
     Gens = case al_truthy(LibP) of
         true -> ExpRecs;
         false -> al_cons(xa_be_wasm_gen_main(xa_be_wasm_entry_name(Mc3), Mc3), ExpRecs)

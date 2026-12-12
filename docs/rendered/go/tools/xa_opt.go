@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 10 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 15 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,8 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -23,6 +25,39 @@ func alEq(a, b any) (eq bool) {
 	}()
 	return a == b
 }
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
+	default:
+		return alEq(a, b)
+	}
+}
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -81,6 +116,16 @@ func alLen(v any) int64 {
 		return n
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -271,18 +316,129 @@ func xaoParseProgramFile(inPath string, libDirs XaoStrList) struct{ Head bool; T
 	}
 }
 
+// Return true when `p` contains ASCII control bytes unsafe in file paths.
+// local
+func xaoPathBadCtrlP(p string, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		c := alAt(p, i)
+		return ((c < 32) || (c == 127))
+	}()) {
+		return true
+	} else {
+		return xaoPathBadCtrlP(p, alWrap((i + 1)), n)
+	}
+}
+
+// Strip trailing slashes from a path while preserving `"/"`.
+// local
+func xaoStripSlashes(p string, n int64) string {
+	if ((n > 1) && (alAt(p, alWrap((n - 1))) == 47)) {
+		return xaoStripSlashes(p, alWrap((n - 1)))
+	} else {
+		return alSub(p, 0, n)
+	}
+}
+
+// Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+// local
+// !caps: (!fs-ro !try)
+func xaoOutSymlinkHitLoop(p string, i int64, n int64) any {
+	if (i > n) {
+		return nil
+	} else if ((i < n) && (!(alAt(p, i) == 47))) {
+		return xaoOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+	} else {
+		pfx := alSub(p, 0, i)
+		if ((alLen(pfx) == 0) || alEqual(pfx, ".") || alEqual(pfx, "..")) {
+			return xaoOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+		} else {
+			lr := xaTry(
+				func() any {
+					return sysLstat(pfx)
+				},
+			)
+			st := func() any { if (vecp(lr) && alEq(alAt(lr, 0), alSym("ok"))) { return alAt(lr, 1) }; return nil }()
+			if ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)) {
+				return pfx
+			} else {
+				return xaoOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+			}
+		}
+	}
+}
+
+// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+// local
+// !caps: (!fs-ro !try)
+func xaoValidateOutPath(flag string, outPath any) any {
+	if (outPath == nil) {
+		return nil
+	} else if ((alLen(outPath) == 0) || alTruthy(xaoPathBadCtrlP(outPath, 0, alLen(outPath)))) {
+		return alCat("invalid ", flag, " path: ", outPath)
+	} else {
+		p := xaoStripSlashes(outPath, alLen(outPath))
+		shit := xaoOutSymlinkHitLoop(
+			p,
+			func() any { if ((alLen(p) > 0) && (alAt(p, 0) == 47)) { return 1 }; return 0 }(),
+			alLen(p),
+		)
+		if (!(shit == nil)) {
+			return alCat("Security error: refusing symlinked ", flag, " path: ", shit)
+		} else if alTruthy(func() any {
+			sr := xaTry(
+				func() any {
+					return sysStat(outPath)
+				},
+			)
+			st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
+			return alAnd((!(st == nil)), func() any { return nth(3, st) })
+		}()) {
+			return alCat(flag, " path is a directory: ", outPath)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Safely write `text` to `out-path` under `xa-try`, returning nil on success or an error message string.
+// local
+// !caps: (!fs !try)
+func xaoSafeWriteFile(outPath string, text string) any {
+	wr := xaTry(
+		func() any {
+			return writeFile(outPath, text)
+		},
+	)
+	if (vecp(wr) && alEq(alAt(wr, 0), alSym("ok"))) {
+		return nil
+	} else {
+		return alCat("cannot write output file: ", outPath)
+	}
+}
+
 // Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
 // !caps: (!io !fs !try)
 func xaoRunOptimizeFile(opts XaoOptsMap) int64 {
 	inPath := alGet(opts, "file")
 	lawsPath := alGet(opts, "laws")
 	leanProofPath := alGet(opts, "emit-lean-proof")
+	outPath := alGet(opts, "out")
 	libDirs := reverse(alGet(opts, "lib-dirs"))
 	libErr := xaoValidateLibDirs(libDirs)
+	outErr := alOr(
+		xaoValidateOutPath("--out", outPath),
+		func() any {
+			return xaoValidateOutPath("--emit-lean-proof", leanProofPath)
+		},
+	)
 	if (inPath == nil) {
 		return xaoErr("missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)")
 	} else if (!(libErr == nil)) {
 		return xaoErr(libErr)
+	} else if (!(outErr == nil)) {
+		return xaoErr(outErr)
 	} else if ((!(lawsPath == nil)) && (!(leanProofPath == nil))) {
 		return xaoErr("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate")
 	} else if (!alTruthy(xaoRegularFileP(inPath))) {
@@ -296,7 +452,6 @@ func xaoRunOptimizeFile(opts XaoOptsMap) int64 {
 			func() any {
 				iters := alGet(opts, "iters")
 				ncap := alGet(opts, "node-cap")
-				outPath := alGet(opts, "out")
 				wantStats := alGet(opts, "stats")
 				oforms, sv, crecs := xaoOptimizeProgramGuardedResLg(
 				alAt(pf, 0),
@@ -321,21 +476,26 @@ func xaoRunOptimizeFile(opts XaoOptsMap) int64 {
 				if (!(lawsPath == nil)) {
 					xaoWriteStderr(alCat("alien-opt: warning: custom laws from ", lawsPath, " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=", alStr(alAt(sv, 5)), ", not verified\n"))
 				}
-				if (!(leanProofPath == nil)) {
-					writeFile(leanProofPath, xaoEmitLeanProofText(crecs, laws))
-				}
-				if (!(outPath == nil)) {
-					writeFile(outPath, outTxt)
-					if alTruthy(wantStats) {
-						print(stLine)
+				lerr := func() any { if (!(leanProofPath == nil)) { return xaoSafeWriteFile(leanProofPath, xaoEmitLeanProofText(crecs, laws)) }; return nil }()
+				if (!(lerr == nil)) {
+					return xaoErr(lerr)
+				} else if (!(outPath == nil)) {
+					werr := xaoSafeWriteFile(outPath, outTxt)
+					if (!(werr == nil)) {
+						return xaoErr(werr)
+					} else {
+						if alTruthy(wantStats) {
+							print(stLine)
+						}
+						return 0
 					}
 				} else {
 					xaoWriteStdout(outTxt)
 					if alTruthy(wantStats) {
 						xaoWriteStderr(alCat(stLine, "\n"))
 					}
+					return 0
 				}
-				return 0
 			}(),
 		)
 	}

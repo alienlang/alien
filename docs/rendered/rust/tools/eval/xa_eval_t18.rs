@@ -43,13 +43,13 @@ pub fn xae_t18_ty_pat_p(pat: Val) -> bool {
     )
 }
 
-/// True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+/// True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms.
 pub fn xae_t18_valid_var_sym_p(x: Val) -> bool {
     if (x.is_none() || al_eq(x, true) || (!symbolp(x))) {
         None
     } else {
         let s = string_downcase(x.to_string());
-        ((!(s == "nil")) && ((!(s == "t")) && (!al_truthy(&(xae_t15_kw_sym_p(s))))))
+        ((!(s == "nil")) && ((!(s == "t")) && ((!(s == "_")) && (!al_truthy(&(xae_t15_kw_sym_p(s)))))))
     }
 }
 
@@ -277,7 +277,7 @@ fn xae_t18_builtin_leaf_p(s: String) -> bool {
 fn xae_t18_nominal_test(nm: Val, val: Val, smap: Val) -> Val {
     let st = xae_struct_lookup(nm, smap);
     if (!st.is_none()) {
-        cons(sym("ok"), (!(xae_pattern_payload(val, head(st), al_wrap((tail(st) + 1)), smap)).is_none()))
+        cons(sym("ok"), (!((xae_pattern_payload(val, head(st), al_wrap((tail(st) + 1)), smap)).is_none())))
     } else {
         let low = string_downcase(nm.to_string());
         let dt = smap.get(string_to_symbol(concat("__dtype:", low)));
@@ -544,21 +544,21 @@ pub fn xae_t18_rt_type_valid_p(raw_ty: Val, smap: Val, tpset: Val) -> bool {
             xae_raise(concat("Match error: type pattern cannot test ", xae_format_sexp(raw_ty)))
         } else if al_truthy(&(xae_t18_builtin_leaf_p(low))) {
             true
-        } else if ((!(xae_struct_lookup(ty, smap)).is_none()) ||
+        } else if ((!((xae_struct_lookup(ty, smap)).is_none())) ||
             al_truthy(&(xae_t21a_is_newtype_p(low, smap))) ||
-            (!(smap.get(string_to_symbol(concat("__dtype:", low)))).is_none())) {
+            (!((smap.get(string_to_symbol(concat("__dtype:", low)))).is_none()))) {
             true
         } else {
             xae_raise(concat("Match error: type pattern cannot test ", xae_format_sexp(raw_ty)))
         }
     } else if (pairp(ty) && symbolp(head(ty)) && (!head(ty).is_none())) {
         xae_t18_chk_compound_ty(ty, raw_ty, (|hs| {
-            if (!(xae_struct_lookup(string_to_symbol(hs), smap)).is_none()) {
+            if (!((xae_struct_lookup(string_to_symbol(hs), smap)).is_none())) {
                 true
             } else {
                 al_or(
                     xae_t21a_is_newtype_p(hs, smap),
-                    || (!(smap.get(string_to_symbol(concat("__dtype:", hs)))).is_none())
+                    || (!((smap.get(string_to_symbol(concat("__dtype:", hs)))).is_none()))
                 )
             }
         }), (|x| {
@@ -589,29 +589,29 @@ pub fn xae_t18_smv_type_valid_p(raw_ty: Val, tbl: Val, fntps: Val) -> bool {
             xae_raise(concat("Match error: type pattern cannot test ", xae_format_sexp(raw_ty)))
         } else if al_truthy(&(xae_t18_builtin_leaf_p(low))) {
             true
-        } else if ((!(tbl.get(concat("s:", low))).is_none()) ||
-            (!(tbl.get(concat("d:", low))).is_none()) ||
-            (!(xae_struct_lookup(ty, smap)).is_none()) ||
+        } else if ((!((tbl.get(concat("s:", low))).is_none())) ||
+            (!((tbl.get(concat("d:", low))).is_none())) ||
+            (!((xae_struct_lookup(ty, smap)).is_none())) ||
             al_truthy(&(xae_t21a_is_newtype_p(low, smap))) ||
-            (!(smap.get(string_to_symbol(concat("__dtype:", low)))).is_none())) {
+            (!((smap.get(string_to_symbol(concat("__dtype:", low)))).is_none()))) {
             true
         } else {
             xae_raise(concat("Match error: type pattern cannot test ", xae_format_sexp(raw_ty)))
         }
     } else if (pairp(ty) && symbolp(head(ty)) && (!head(ty).is_none())) {
         xae_t18_chk_compound_ty(ty, raw_ty, (|hs| {
-            if (!(tbl.get(concat("s:", hs))).is_none()) {
+            if (!((tbl.get(concat("s:", hs))).is_none())) {
                 true
             } else {
-                if (!(tbl.get(concat("d:", hs))).is_none()) {
+                if (!((tbl.get(concat("d:", hs))).is_none())) {
                     true
                 } else {
-                    if (!(xae_struct_lookup(string_to_symbol(hs), smap)).is_none()) {
+                    if (!((xae_struct_lookup(string_to_symbol(hs), smap)).is_none())) {
                         true
                     } else {
                         al_or(
                             xae_t21a_is_newtype_p(hs, smap),
-                            || (!(smap.get(string_to_symbol(concat("__dtype:", hs)))).is_none())
+                            || (!((smap.get(string_to_symbol(concat("__dtype:", hs)))).is_none()))
                         )
                     }
                 }
@@ -685,7 +685,7 @@ fn xae_t18_match_rec_fields(fields: Val, val: Val, lenv: Val, genv: Val, pcnt: i
 pub fn xae_t18_match_record(pat: Val, val: Val, lenv: Val, genv: Val) -> Val {
     let smap = xae_genv_structs(genv);
     let rec = xae_t18_parse_rec_pat(pat, None, true, (|low| {
-        (!(xae_dvar_lookup(string_to_symbol(low), smap)).is_none())
+        (!((xae_dvar_lookup(string_to_symbol(low), smap)).is_none()))
     }));
     if (!al_truthy(&(xae_mapp(val)))) {
         None
@@ -885,7 +885,7 @@ fn xae_t18_rt_add_binder(sym0: Val, seen: Val) -> Val {
 pub fn xae_t18_pat_dups_rec(pat: Val, genv: Val, seen: Val) -> Val {
     let smap = xae_genv_structs(genv);
     let rec = xae_t18_parse_rec_pat(pat, None, true, (|low| {
-        (!(xae_dvar_lookup(string_to_symbol(low), smap)).is_none())
+        (!((xae_dvar_lookup(string_to_symbol(low), smap)).is_none()))
     }));
     xae_t18_pat_dups_rec_loop(al_at(rec, 1), genv, seen)
 }
@@ -912,7 +912,7 @@ fn xae_t18_pat_dups_rec_loop(fields: Val, genv: Val, seen: Val) -> Val {
 pub fn xae_t18_pat_or_vars_rec(pat: Val, genv: Val, acc: Val) -> Val {
     let smap = xae_genv_structs(genv);
     let rec = xae_t18_parse_rec_pat(pat, None, true, (|low| {
-        (!(xae_dvar_lookup(string_to_symbol(low), smap)).is_none())
+        (!((xae_dvar_lookup(string_to_symbol(low), smap)).is_none()))
     }));
     xae_t18_pat_or_vars_rec_loop(al_at(rec, 1), genv, acc)
 }
@@ -943,7 +943,7 @@ pub fn xae_t18_validate_pat_rt(pat: Val, smap: Val, tpset: Val, in_or: bool) -> 
         xae_t18_validate_pat_rt(head(pr), smap, tpset, in_or)
     } else if al_truthy(&(xae_t18_rec_pat_p(pat))) {
         let rec = xae_t18_parse_rec_pat(pat, in_or, true, (|low| {
-            (!(xae_dvar_lookup(string_to_symbol(low), smap)).is_none())
+            (!((xae_dvar_lookup(string_to_symbol(low), smap)).is_none()))
         }));
         xae_t18_validate_rec_subs_rt(al_at(rec, 1), smap, tpset, in_or)
     } else if al_eq(head(pat), sym("or")) {
@@ -1040,7 +1040,7 @@ fn xae_t18_chk_list_no_dflt_in_or(ps: Val, in_or: bool) -> bool {
 /// Static-audit `xae-smv-pt-chk` handler for `(record ...)` and `(: ...)` patterns (with `in-or` tracking).
 pub fn xae_t18_smv_pt_chk_rec(pat: Val, allow_adt: Val, tbl: Val, in_or: bool) -> bool {
     let rec = xae_t18_parse_rec_pat(pat, in_or, allow_adt, (|low| {
-        (!(xae_smv_var(tbl, low)).is_none())
+        (!((xae_smv_var(tbl, low)).is_none()))
     }));
     xae_t18_smv_pt_chk_rec_subs(al_at(rec, 1), allow_adt, tbl, in_or)
 }
@@ -1093,7 +1093,7 @@ pub fn xae_t18_smv_pt_chk_or(pat: Val, allow_adt: Val, tbl: Val, in_or: bool) ->
             } else {
                 xae_raise("match: cons pattern expects 2 args")
             }
-        } else if (!(tbl.get(concat("s:", hn))).is_none()) {
+        } else if (!((tbl.get(concat("s:", hn))).is_none())) {
             if (xae_proper_list_len_loop(tail(pat), 0) == tbl.get(concat("s:", hn))) {
                 xae_t18_smv_pt_chk_or_list(tail(pat), allow_adt, tbl, true)
             } else {
@@ -1149,7 +1149,7 @@ pub fn xae_t18_rec_extract_items(args: Val, binders_acc: Val, subpats_acc: Val) 
             } else if ((n == 4) &&
                 al_truthy(&(xae_t18_opt_kw_p(head(tail(el))))) &&
                 symbolp(nth(2, el)) &&
-                (!(nth(2, el)).is_none())) {
+                (!((nth(2, el)).is_none()))) {
                 let bx = nth(2, el);
                 let blow = string_downcase(bx.to_string());
                 if ((blow == "_") || (blow == "t") || (blow == "nil")) {
@@ -1355,6 +1355,7 @@ fn xae_t18_eval_some_loop(bnds: Val, cur_lenv: Val, base_lenv: Val, genv: Val, i
     } else {
         let b = head(bnds);
         let var = al_at(b, 0);
+        let rawt = al_at(b, 1);
         let init = al_at(b, 2);
         let (v, ng) = xae_eval_nt_d(init, cur_lenv, genv, d);
         if v.is_none() {
@@ -1370,7 +1371,17 @@ fn xae_t18_eval_some_loop(bnds: Val, cur_lenv: Val, base_lenv: Val, genv: Val, i
             } else {
                 ng
             };
-            xae_t18_eval_some_loop(tail(bnds), nl, base_lenv, ng2, is_if, body, has_else, else_e, d)
+            if rawt.is_none() {
+                xae_t18_eval_some_loop(tail(bnds), nl, base_lenv, ng2, is_if, body, has_else, else_e, d)
+            } else {
+                let (_ok, ng3) = xae_t12_check_typed_binder(
+    vec![var, rawt],
+    nl,
+    ng2,
+    (if al_truthy(&(is_if)) { "if-some" } else { "when-some" })
+);
+                xae_t18_eval_some_loop(tail(bnds), nl, base_lenv, ng3, is_if, body, has_else, else_e, d)
+            }
         }
     }
 }
@@ -1511,7 +1522,7 @@ fn xae_t18_pv_some_bnds(bnds: Val) -> bool {
         } else {
             true;
         }
-        if (!(al_at(b, 1)).is_none()) {
+        if (!((al_at(b, 1)).is_none())) {
             xae_pv_decl(al_at(b, 1));
         } else {
             true;
@@ -1563,7 +1574,7 @@ fn xae_t18_validate_some_bnds_types(bnds: Val, smap: Val, tpset: Val, effset: Va
         true
     } else {
         let b = head(bnds);
-        if (!(al_at(b, 1)).is_none()) {
+        if (!((al_at(b, 1)).is_none())) {
             xae_chk_not_values_type(xae_validate_and_expand_type(al_at(b, 1), smap, tpset, effset));
         } else {
             true;
@@ -2127,7 +2138,7 @@ pub fn xae_t18b_chk_bi_opaque(h: String, args: Val, env: Val, tpset: Val, ctx: V
         (al_at(ctx, 1)).contains_key(h) ||
         (al_at(ctx, 2)).contains_key(h) ||
         (al_at(ctx, 3)).contains_key(h) ||
-        (!(xae_trait_of_method(h, al_at(ctx, 0))).is_none())) {
+        (!((xae_trait_of_method(h, al_at(ctx, 0))).is_none()))) {
         true
     } else if ((h == "funcall") && pairp(args) && symbolp(head(args)) && (!head(args).is_none())) {
         xae_t18b_chk_bi_opaque(string_downcase(head(args).to_string()), tail(args), env, tpset, ctx)
