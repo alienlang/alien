@@ -112,8 +112,8 @@
   ;; Names used by both date formatting and RFC 5322/HTTP date parsing.
   (def- months () -> str "JanFebMarAprMayJunJulAugSepOctNovDec")
 
-  ;; Gregorian day-of-week returns ISO order (Monday first).
-  (def- weekdays () -> str "MonTueWedThuFriSatSun")
+  ;; Gregorian day-of-week returns Sunday=0..Saturday=6 (matches datetime/day-of-week).
+  (def- weekdays () -> str "SunMonTueWedThuFriSat")
 
   ;; Decode one exact three-character calendar name, returning a one-based index or zero.
   (def- calendar-name ((s str) (table str)) -> i64
@@ -123,7 +123,7 @@
   ;; Pad a small nonnegative number to a two-digit time component.
   (def- two ((n i64)) -> str (if (fx< n 10) (cat "0" (str n)) (str n)))
 
-  ;; Validate a modern date-time: optional weekday, exact year, calendar date, and numeric timezone.
+  ;; Validate a modern date-time: optional weekday (0=Sun..6=Sat or -1 if omitted), exact year, calendar date, and numeric timezone.
   (def- parse-date-fields ((xs (list str)) (dow i64)) -> (? (dt/DateTime i64 i64 i64))
     (if (not (fx= (len xs) 5)) nil
       (let* ((day (nth 0 xs)) (month (calendar-name (nth 1 xs) (months))) (year (nth 2 xs))
@@ -135,7 +135,7 @@
                                      "T" time (if (fx= (len time) 5) ":00" "") (sub zone 0 3) ":" (sub zone 3 5)))
             ((res/Err _) nil)
             ((res/Ok v)
-             (if (or (fx= dow 0)
+             (if (or (fx< dow 0)
                       (match (dt/day-of-week (dt/datetime-date v)) ((res/Ok d) (fx= d dow)) (_ nil))) v nil)))))))
 
   ;; Split at spaces, preserving empty tokens so invalid syntax is not silently repaired.
@@ -152,8 +152,8 @@
           (let ((a (car xs)))
             (if (and (fx= (len a) 4) (fx= (byte a 3) 44))
               (let ((dow (calendar-name (sub a 0 3) (weekdays))))
-                (if (fx> dow 0) (parse-date-fields (cdr xs) dow) nil))
-              (parse-date-fields xs 0)))))))
+                (if (fx> dow 0) (parse-date-fields (cdr xs) (fx- dow 1)) nil))
+              (parse-date-fields xs -1)))))))
 
   ;; Verify a printable date before it can enter a header line.
   (def mail-date-p ((s str)) -> bool (not (null (parse-mail-date s))))
@@ -167,7 +167,7 @@
          (match (dt/day-of-week d)
            ((res/Err _) (res/Err (MailErrInvalid "invalid mail date")))
            ((res/Ok dow)
-            (let* ((p (fx* (fx- dow 1) 3))
+            (let* ((p (fx* dow 3))
                    (s (cat (sub (weekdays) p (fx+ p 3)) ", " (two (dt/civildate-day d)) " " (sub (months) m (fx+ m 3))
                          " " (str (dt/civildate-year d)) " " (two (dt/civiltime-hour tm)) ":" (two (dt/civiltime-minute tm))
                          ":" (two (dt/civiltime-second tm)) " +0000")))

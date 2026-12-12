@@ -1057,9 +1057,8 @@
         ((fx= f 2)
          (let* ((base (fx* (fx- (pc-wkst pc) 4) 86400))
                 (w (fdiv (fx- c base) 604800))
-                (s (fx+ base (fx* 604800 w)))
-                (d0 (fx* (fx/ (pc-dts pc) 86400) 86400)))
-           (values (if (fx< s d0) d0 s) (fx+ s 604799) (fx= (pmod (fx- w anc) iv) 0))))
+                (s (fx+ base (fx* 604800 w))))
+           (values s (fx+ s 604799) (fx= (pmod (fx- w anc) iv) 0))))
         (else
          (let* ((u (case f (3 86400) (4 3600) (5 60) (else 1))) (q (fx/ c u)) (ps (fx* u q)))
            (values ps (fx+ ps (fx- u 1)) (fx= (pmod (fx- q anc) iv) 0)))))))

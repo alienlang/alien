@@ -167,6 +167,20 @@
                                          (and (is? (c/rrule-matches? b 1706659200) t) (is? (c/rrule-matches? b 1706572800) nil)
                                               (is? (c/rrule-take (rp "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1,1,1,1,1,1,1,1,1,1,1,1,1,1" 1704067200) 2)
                                                    (list 1704067200 1707091200)))))
+    (chk "WEEKLY BYSETPOS indexes full week before DTSTART filter"
+         (let* ((dts 1704272400) ; Wed 2024-01-03 09:00:00Z
+                (w1 (rp "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=1" dts))
+                (w2 (rp "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=2" dts))
+                (wm1 (rp "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=-1" dts))
+                (e1 (rp "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=1" 0))
+                (e3 (rp "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=3" 0)))
+           (and (is? (c/rrule-take w1 3) (list 1704704400 1705309200 1705914000))
+                (is? (c/rrule-matches? w1 dts) nil)
+                (is? (c/rrule-take w2 3) (list 1704272400 1704877200 1705482000))
+                (is? (c/rrule-matches? w2 dts) t)
+                (is? (c/rrule-take wm1 3) (list 1704445200 1705050000 1705654800))
+                (is? (c/rrule-take e1 2) (list 345600 950400))
+                (is? (c/rrule-take e3 2) (list 86400 691200)))))
     (chk "INTERVAL alignment in the never analysis"
          (and (is? (c/rrule-take (rp "FREQ=MONTHLY;INTERVAL=2;BYMONTH=1,2,4,6;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11;BYSETPOS=366,-366,365,-365,364,-364,363,-363,362,-362,361,-361;COUNT=1" 2678400) 3) nil)
               (is? (c/rrule-take (rp "FREQ=YEARLY;INTERVAL=4;BYMONTH=2;BYMONTHDAY=29" 1609459200) 3) nil)
