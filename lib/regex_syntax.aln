@@ -8,7 +8,7 @@
 (module regex_syntax
   (import result :as r)
   (export Prog prog-code prog-ctab prog-m prog-pf prog-pf1 prog-anch prog-lit
-          PfSpec pfspec-kind pfspec-lit pfspec-b1 pfspec-min pfspec-max pfspec-b2 pfspec-d2 pfspec-pre
+          PfSpec make-pfspec pfspec-kind pfspec-lit pfspec-b1 pfspec-min pfspec-max pfspec-b2 pfspec-d2 pfspec-pre
           Compiled compiled-fwd compiled-rev compiled-ngroups compiled-fixed-len compiled-exact-lit
           compiled-fixed-caps compiled-pf
           compile-pattern digit-p digits-end digits-val
@@ -88,7 +88,6 @@
   ;; Zero-width assertion opcode; kinds: 1 \A, 2 $, 3 ^ (?m), 4 $ (?m), 5 \b, 6 \B, 7 \z.
   (def- op-assert () -> i64 6)
 
-
   ;; ---------------------------------------------------------------------------
   ;; Byte sets (8 words of 32 bits)
   ;; ---------------------------------------------------------------------------
@@ -126,16 +125,38 @@
       ((and (fx>= b 97) (set-has a b)) (set-fold (set-add a (fx- b 32)) (fx+ b 1)))
       (t (set-fold a (fx+ b 1)))))
 
-  ;; Number of members from byte b on.
+  ;; Popcount over the 8 32-bit words of byte set a from word w on (8 steps instead of 256).
+  (def- set-count-words ((a i64-vec) (w i64) (acc i64)) -> i64
+    (if (fx>= w 8) acc (set-count-words a (fx+ w 1) (fx+ acc (i64-popcnt (at a w))))))
+
+  ;; Number of members from byte b on (uses 8-word hardware popcount when b == 0).
   (def- set-count ((a i64-vec) (b i64) (acc i64)) -> i64
-    (if (fx> b 255) acc (set-count a (fx+ b 1) (if (set-has a b) (fx+ acc 1) acc))))
+    (cond
+      ((fx= b 0) (set-count-words a 0 acc))
+      ((fx> b 255) acc)
+      (t (set-count a (fx+ b 1) (if (set-has a b) (fx+ acc 1) acc)))))
+
+  ;; Smallest member from word w on using hardware i64-ctz (at most 8 steps).
+  (def- set-first-word ((a i64-vec) (w i64)) -> i64
+    (if (fx>= w 8)
+      -1
+      (let ((v (at a w)))
+        (if (fx> v 0) (fx+ (fxshl w 5) (i64-ctz v)) (set-first-word a (fx+ w 1))))))
 
   ;; Smallest member at or above b, or -1.
   (def- set-first ((a i64-vec) (b i64)) -> i64
     (cond
+      ((fx= b 0) (set-first-word a 0))
       ((fx> b 255) -1)
       ((set-has a b) b)
       (t (set-first a (fx+ b 1)))))
+
+  ;; Largest member in a (scanning from byte b downward), or -1.
+  (def- set-last ((a i64-vec) (b i64)) -> i64
+    (cond
+      ((fx< b 0) -1)
+      ((set-has a b) b)
+      (t (set-last a (fx- b 1)))))
 
   ;; Set of the ASCII decimal digits.
   (def- set-digit () -> i64-vec
@@ -157,13 +178,22 @@
   (def- set-all () -> i64-vec
     (set-negate (set-empty) 0))
 
+  ;; Expands 4 membership bits in v into a little-endian u32 of 0/1 bytes for strbuf-push-u32!.
+  (def- bits4-u32 ((v i64)) -> i64
+    (fxor (fxor (fxand v 1) (fxshl (fxand (fxshr v 1) 1) 8))
+          (fxor (fxshl (fxand (fxshr v 2) 1) 16) (fxshl (fxand (fxshr v 3) 1) 24))))
+
+  ;; Appends the 32 membership bytes of word w (8 u32 writes) into out.
+  (def- set-table-word ((v i64) (k i64) (out !strbuf)) -> !strbuf
+    (if (fx>= k 32) out (set-table-word (fxshr v 4) (fx+ k 4) (strbuf-push-u32! out (bits4-u32 v)))))
+
+  ;; Appends 256 membership bytes for words w..7 into out with zero cons or 1-byte string allocations.
+  (def- set-table-words ((a i64-vec) (w i64) (out !strbuf)) -> str
+    (if (fx>= w 8) (strbuf-to-str out) (set-table-words a (fx+ w 1) (set-table-word (at a w) 0 out))))
+
   ;; 256-byte membership table (byte 1 for members, 0 otherwise) of a set.
   (def- set-table ((a i64-vec)) -> str
-    (string-join (set-table-loop a 255 nil) ""))
-
-  ;; Table bytes for members b down to 0, prepended to acc.
-  (def- set-table-loop ((a i64-vec) (b i64) (acc (list str))) -> (list str)
-    (if (fx< b 0) acc (set-table-loop a (fx- b 1) (cons (if (set-has a b) (bytes-byte 1) (bytes-byte 0)) acc))))
+    (set-table-words a 0 (strbuf-new 256)))
 
   ;; True for an ASCII word byte.
   (def- word-byte-p ((c i64)) -> bool
@@ -184,7 +214,6 @@
       ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
       ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
       (t -1)))
-
 
   ;; ---------------------------------------------------------------------------
   ;; Parser
@@ -504,7 +533,6 @@
         ((fx= (byte s (fx+ i 1)) 98) (EByte 8 (fx+ i 2)))
         (t (esc-common s i)))))
 
-
   ;; ---------------------------------------------------------------------------
   ;; NFA compiler
   ;; ---------------------------------------------------------------------------
@@ -672,8 +700,8 @@
           (emit-opt-loop (emit-body em1 x sz dl) x sz nb greedy dl (fx- k 1) end)))))
 
   ;; Bytes a match can start with, gathered over epsilon edges from the pcs on stack (assertions are passable);
-  ;; nil when MATCH is reachable without consuming.
-  (def- first-scan ((prog i64-vec) (ctab str) (stack (list i64)) (seen (map i64 bool)) (bits i64-vec)) -> (? i64-vec)
+  ;; nil when MATCH is reachable without consuming (uses flat !i32-vec visited flags, zero map allocations).
+  (def- first-scan ((prog i64-vec) (ctab str) (stack (list i64)) (seen !i32-vec) (bits i64-vec)) -> (? i64-vec)
     (if (null stack)
       bits
       (let* ((pc (car stack))
@@ -682,13 +710,13 @@
              (op (at prog o))
              (a (at prog (fx+ o 1))))
         (cond
-          ((has seen pc) (first-scan prog ctab rest seen bits))
+          ((fx= (at seen pc) 1) (first-scan prog ctab rest seen bits))
           ((fx= op (op-match)) nil)
-          ((fx= op (op-byte)) (first-scan prog ctab rest (put seen pc t) (set-add bits a)))
-          ((fx= op (op-class)) (first-scan prog ctab rest (put seen pc t) (table-union bits ctab a 0)))
-          ((fx= op (op-jmp)) (first-scan prog ctab (cons a rest) (put seen pc t) bits))
-          ((fx= op (op-split)) (first-scan prog ctab (cons a (cons (at prog (fx+ o 2)) rest)) (put seen pc t) bits))
-          (t (first-scan prog ctab (cons (fx+ pc 1) rest) (put seen pc t) bits))))))
+          ((fx= op (op-byte)) (first-scan prog ctab rest (put seen pc 1) (set-add bits a)))
+          ((fx= op (op-class)) (first-scan prog ctab rest (put seen pc 1) (table-union bits ctab a 0)))
+          ((fx= op (op-jmp)) (first-scan prog ctab (cons a rest) (put seen pc 1) bits))
+          ((fx= op (op-split)) (first-scan prog ctab (cons a (cons (at prog (fx+ o 2)) rest)) (put seen pc 1) bits))
+          (t (first-scan prog ctab (cons (fx+ pc 1) rest) (put seen pc 1) bits))))))
 
   ;; Set bits with the members of the class table at offset off added, from byte b on.
   (def- table-union ((bits i64-vec) (ctab str) (off i64) (b i64)) -> i64-vec
@@ -698,7 +726,7 @@
       (t (table-union bits ctab off (fx+ b 1)))))
 
   ;; True when some consuming or MATCH instruction is reachable from stack without passing \A.
-  (def- anchor-scan ((prog i64-vec) (stack (list i64)) (seen (map i64 bool))) -> bool
+  (def- anchor-scan ((prog i64-vec) (stack (list i64)) (seen !i32-vec)) -> bool
     (if (null stack)
       nil
       (let* ((pc (car stack))
@@ -706,25 +734,25 @@
              (o (fx* 3 pc))
              (op (at prog o)))
         (cond
-          ((has seen pc) (anchor-scan prog rest seen))
+          ((fx= (at seen pc) 1) (anchor-scan prog rest seen))
           ((fx<= op (op-match)) t)
-          ((fx= op (op-jmp)) (anchor-scan prog (cons (at prog (fx+ o 1)) rest) (put seen pc t)))
-          ((fx= op (op-split)) (anchor-scan prog (cons (at prog (fx+ o 1)) (cons (at prog (fx+ o 2)) rest)) (put seen pc t)))
-          ((and (fx= op (op-assert)) (fx= (at prog (fx+ o 1)) 1)) (anchor-scan prog rest (put seen pc t)))
-          (t (anchor-scan prog (cons (fx+ pc 1) rest) (put seen pc t)))))))
+          ((fx= op (op-jmp)) (anchor-scan prog (cons (at prog (fx+ o 1)) rest) (put seen pc 1)))
+          ((fx= op (op-split)) (anchor-scan prog (cons (at prog (fx+ o 1)) (cons (at prog (fx+ o 2)) rest)) (put seen pc 1)))
+          ((and (fx= op (op-assert)) (fx= (at prog (fx+ o 1)) 1)) (anchor-scan prog rest (put seen pc 1)))
+          (t (anchor-scan prog (cons (fx+ pc 1) rest) (put seen pc 1)))))))
 
   ;; Bytes every match starts with: the BYTE instructions on the unbranched path from pc that SAVE, JMP and
-  ;; assertion steps continue, up to 64 bytes (steps bounds the walk).
-  (def- lit-prefix ((code i64-vec) (pc i64) (steps i64) (nb i64) (acc (list str))) -> str
+  ;; assertion steps continue, up to 64 bytes (zero cons/string-join overhead via !strbuf).
+  (def- lit-prefix ((code i64-vec) (pc i64) (steps i64) (nb i64) (out !strbuf)) -> str
     (let* ((o (fx* 3 pc))
            (op (at code o)))
       (cond
-        ((or (fx> steps (len code)) (fx>= nb 64)) (string-join (reverse acc) ""))
+        ((or (fx> steps (len code)) (fx>= nb 64)) (strbuf-to-str out))
         ((fx= op (op-byte))
-         (lit-prefix code (at code (fx+ o 2)) (fx+ steps 1) (fx+ nb 1) (cons (bytes-byte (at code (fx+ o 1))) acc)))
-        ((fx= op (op-jmp)) (lit-prefix code (at code (fx+ o 1)) (fx+ steps 1) nb acc))
-        ((or (fx= op (op-save)) (fx= op (op-assert))) (lit-prefix code (fx+ pc 1) (fx+ steps 1) nb acc))
-        (t (string-join (reverse acc) "")))))
+         (lit-prefix code (at code (fx+ o 2)) (fx+ steps 1) (fx+ nb 1) (strbuf-push-byte! out (at code (fx+ o 1)))))
+        ((fx= op (op-jmp)) (lit-prefix code (at code (fx+ o 1)) (fx+ steps 1) nb out))
+        ((or (fx= op (op-save)) (fx= op (op-assert))) (lit-prefix code (fx+ pc 1) (fx+ steps 1) nb out))
+        (t (strbuf-to-str out)))))
 
   ;; Program for tree nd: SAVE 0, the tree, SAVE 1, MATCH, plus its prefilter, anchoring and literal prefix.
   (def- compile-prog ((nd Node)) -> (r/Result Prog str)
@@ -734,18 +762,17 @@
         (let* (((tix0 (map str i64)) (map))
                (em1 (emit (make-asm nil 0 nil tix0 0) (op-save) 0 0))
                (em2 (emit-node em1 nd 0))
-               (em3 (emit (emit em2 (op-save) 1 0) (op-match) 0 0))
-               (code (i64-vec-from-list (reverse (asm-code em3))))
-               (ctab (string-join (reverse (asm-tabs em3)) ""))
-               ((seen0 (map i64 bool)) (map))
-               (fs (first-scan code ctab (list 0) seen0 (set-empty)))
-               (anch (not (anchor-scan code (list 0) seen0)))
-               (cnt (if (null fs) 0 (set-count fs 0 0)))
-               (pf (if (or (null fs) (fx= cnt 256) (fx= cnt 1)) "" (set-table fs)))
-               (pf1 (if (and fs (fx= cnt 1)) (set-first fs 0) -1)))
-          (if (fx= (asm-pc em3) total)
-            (r/Ok (make-prog code ctab total pf pf1 anch (lit-prefix code 0 0 0 nil)))
-            (r/Err "regex: internal error (NFA size mismatch)"))))))
+               (em3 (emit (emit em2 (op-save) 1 0) (op-match) 0 0)))
+          (if (not (fx= (asm-pc em3) total))
+            (r/Err "regex: internal error (NFA size mismatch)")
+            (let* ((code (i64-vec-from-list (reverse (asm-code em3))))
+                   (ctab (string-join (reverse (asm-tabs em3)) ""))
+                   (fs (first-scan code ctab (list 0) (i32-vec-make total 0) (set-empty)))
+                   (anch (not (anchor-scan code (list 0) (i32-vec-make total 0))))
+                   (cnt (if (null fs) 0 (set-count fs 0 0)))
+                   (pf (if (or (null fs) (fx= cnt 256) (fx= cnt 1)) "" (set-table fs)))
+                   (pf1 (if (and fs (fx= cnt 1)) (set-first fs 0) -1)))
+              (r/Ok (make-prog code ctab total pf pf1 anch (lit-prefix code 0 0 0 (strbuf-new 64))))))))))
 
   ;; Tree for the reversed strings of nd's language with capture groups dropped: concatenations run backwards and
   ;; assertions keep their kind, since the reverse search tests them at the same subject offsets.
@@ -916,8 +943,8 @@
   (def- flat-top ((nd Node) (_tail (list Node))) -> (list Node)
     (flat-work (list nd) nil t nil))
 
-  ;; One required literal run discovered along the top-level concatenation.
-  (struct LitRun (s str) (mn i64) (mx i64) (pre i64-vec))
+  ;; One required literal run discovered along the top-level concatenation, with optional follow-byte range [alo, ahi].
+  (struct LitRun (s str) (mn i64) (mx i64) (pre i64-vec) (alo i64) (ahi i64))
 
   ;; Collects consecutive literal bytes from xs (up to 32 bytes) into out, returning (run-str, rest-xs).
   (def- take-lit-run ((xs (list Node)) (out !strbuf)) -> (values str (list Node))
@@ -928,17 +955,38 @@
         ((NEmpty) (take-lit-run (cdr xs) out))
         (_ (values (strbuf-to-str out) xs)))))
 
+  ;; Sound [lo, hi] bounding box of the mandatory first byte of non-nullable nd (span < 128), else (-1, 0).
+  (def- node-first-range ((nd Node)) -> (values i64 i64)
+    (match nd
+      ((NLit b) (values b b))
+      ((NSet bits)
+       (let ((lo (set-first bits 0)) (hi (set-last bits 255)))
+         (if (and (fx>= lo 0) (fx<= lo hi) (fx< (fx- hi lo) 128)) (values lo hi) (values -1 0))))
+      ((NGroup _g x) (node-first-range x))
+      ((NRep x lo _hi _g) (if (and (fx>= lo 1) (not (nullable x))) (node-first-range x) (values -1 0)))
+      ((NCat xs) (list-first-range xs))
+      (_ (values -1 0))))
+
+  ;; First mandatory byte bounding box of a flattened item list, skipping empty/assertion items.
+  (def- list-first-range ((xs (list Node))) -> (values i64 i64)
+    (if (null xs) (values -1 0)
+      (match (car xs)
+        ((NEmpty) (list-first-range (cdr xs)))
+        ((NAssert _k) (list-first-range (cdr xs)))
+        (_ (if (nullable (car xs)) (values -1 0) (node-first-range (car xs)))))))
+
   ;; Walks flattened top-level items, recording every required literal run with its offset bounds and prefix charset.
   (def- collect-runs ((xs (list Node)) (pmin i64) (pmax i64) (pset i64-vec) (acc (list LitRun))) -> (list LitRun)
     (if (null xs) (reverse acc)
       (match (car xs)
         ((NLit _b)
          (bind ((rs str) (rest (list Node))) (take-lit-run xs (strbuf-new 32))
-           (let* ((rl (len rs))
-                  (pmin1 (let ((v (fx+ pmin rl))) (if (fx> v 100000) 100000 v)))
-                  (pmax1 (if (fx< pmax 0) -1 (cap-bound (fx+ pmax rl))))
-                  (pset1 (add-str-bytes rs 0 rl pset)))
-             (collect-runs rest pmin1 pmax1 pset1 (cons (make-litrun rs pmin pmax pset) acc)))))
+           (bind ((alo i64) (ahi i64)) (list-first-range rest)
+             (let* ((rl (len rs))
+                    (pmin1 (let ((v (fx+ pmin rl))) (if (fx> v 100000) 100000 v)))
+                    (pmax1 (if (fx< pmax 0) -1 (cap-bound (fx+ pmax rl))))
+                    (pset1 (add-str-bytes rs 0 rl pset)))
+               (collect-runs rest pmin1 pmax1 pset1 (cons (make-litrun rs pmin pmax pset alo ahi) acc))))))
         (_ (bind ((a i64) (b i64)) (node-bounds (car xs))
              (let ((pmin1 (let ((v (fx+ pmin a))) (if (fx> v 100000) 100000 v)))
                    (pmax1 (if (or (fx< pmax 0) (fx< b 0)) -1 (cap-bound (fx+ pmax b))))
@@ -949,14 +997,79 @@
   (def- add-str-bytes ((s str) (i i64) (n i64) (acc i64-vec)) -> i64-vec
     (if (fx>= i n) acc (add-str-bytes s (fx+ i 1) n (set-add acc (byte s i)))))
 
-  ;; General byte rarity heuristic for selecting the rarest required byte when multiple candidates exist.
+  ;; Static 256-byte general English/ASCII/code rarity table (higher = rarer, 0..55), modeled on standard memmem tables.
+  (defmacro make-rarity-lut ()
+    (let ((score (lambda (b)
+                   (cond
+                     ((or (= b 32) (= b 10) (= b 9) (= b 13)) 0)
+                     ((= b 101) 5)
+                     ((or (= b 116) (= b 97) (= b 111) (= b 105) (= b 110) (= b 115) (= b 114)) 8)
+                     ((or (= b 104) (= b 108) (= b 100) (= b 99)) 14)
+                     ((or (= b 117) (= b 109) (= b 102) (= b 112) (= b 103) (= b 119) (= b 121) (= b 98)) 22)
+                     ((or (= b 118) (= b 107) (and (>= b 48) (<= b 57)) (= b 45) (= b 95) (= b 61)
+                          (= b 47) (= b 46) (= b 44) (= b 34) (= b 39))
+                      30)
+                     ((or (= b 120) (= b 106) (= b 113) (= b 122) (and (>= b 65) (<= b 90))) 42)
+                     (t 55)))))
+      (let ((go (lambda (me i acc)
+                  (if (= i 256) (bytes-concat (reverse acc))
+                    (me me (+ i 1) (cons (bytes-byte (score i)) acc))))))
+        (go go 0 nil))))
+
+  ;; Returns the static byte-rarity lookup table.
+  (def- rarity-lut () -> str
+    (make-rarity-lut))
+
+  ;; General byte rarity score (0 = most frequent whitespace, 55 = rarest punctuation/control/non-ASCII).
   (def- byte-rarity ((b i64)) -> i64
+    (byte (rarity-lut) b))
+
+  ;; Index of the rarest byte in rs[i..n), returning best index bi with rarity br.
+  (def- rarest-idx ((rs str) (i i64) (n i64) (bi i64) (br i64)) -> i64
+    (if (fx>= i n) bi
+      (let ((r (byte-rarity (byte rs i))))
+        (if (fx> r br) (rarest-idx rs (fx+ i 1) n i r) (rarest-idx rs (fx+ i 1) n bi br)))))
+
+  ;; Index of the second-rarest byte in rs[i..n) distinct from i1 (preferring distinct byte value and wider span).
+  (def- second-rarest-idx ((rs str) (i i64) (n i64) (i1 i64) (b1 i64) (bi i64) (bsc i64)) -> i64
     (cond
-      ((or (fx= b 32) (fx= b 10) (fx= b 9)) 0)
-      ((and (fx>= b 97) (fx<= b 122)) 10)
-      ((or (and (fx>= b 48) (fx<= b 57)) (fx= b 45)) 20)
-      ((and (fx>= b 65) (fx<= b 90)) 35)
-      (t 50)))
+      ((fx>= i n) bi)
+      ((fx= i i1) (second-rarest-idx rs (fx+ i 1) n i1 b1 bi bsc))
+      (t
+       (let* ((b (byte rs i))
+              (d (let ((x (fx- i i1))) (if (fx< x 0) (fx- 0 x) x)))
+              (sc (fx+ (fx* (byte-rarity b) 256) (fx+ (if (fx= b b1) 0 128) (if (fx< d 127) d 127)))))
+         (if (fx> sc bsc)
+           (second-rarest-idx rs (fx+ i 1) n i1 b1 i sc)
+           (second-rarest-idx rs (fx+ i 1) n i1 b1 bi bsc))))))
+
+  ;; Selects a rare-endpoint sub-slice of literal rs (len >= 3) for AVX2 2-byte string-find when strictly rarer (>= +10).
+  (def- rare-sub-lit ((rs str)) -> (values str i64)
+    (let ((rl (len rs)))
+      (if (fx< rl 3)
+        (values rs 0)
+        (let* ((i1 (rarest-idx rs 0 rl 0 -1))
+               (i2 (second-rarest-idx rs 0 rl i1 (byte rs i1) (if (fx= i1 0) 1 0) -1))
+               (lo (if (fx< i1 i2) i1 i2))
+               (hi (if (fx< i1 i2) i2 i1))
+               (cur (fx+ (byte-rarity (byte rs 0)) (byte-rarity (byte rs (fx- rl 1)))))
+               (best (fx+ (byte-rarity (byte rs lo)) (byte-rarity (byte rs hi)))))
+          (if (and (fx>= best (fx+ cur 10)) (or (fx> lo 0) (fx< (fx+ hi 1) rl)))
+            (values (sub rs lo (fx+ hi 1)) lo)
+            (values rs 0))))))
+
+  ;; Builds a kind-1 or kind-2 PfSpec for a bounded literal run rs at [mn, mx], using rare-pair sub-slice when faster.
+  (def- make-lit-pf ((kind i64) (rs str) (mn i64) (mx i64) (b2 i64) (d2 i64)) -> PfSpec
+    (let ((rl (len rs)) (b0 (byte rs 0)))
+      (cond
+        ((and (fx= rl 2) (fx> (byte-rarity (byte rs 1)) (byte-rarity b0)))
+         (make-pfspec 2 "" (byte rs 1) (fx+ mn 1) (fx+ mx 1) b0 -1 ""))
+        ((fx>= rl 3)
+         (bind ((sub-lit str) (off i64)) (rare-sub-lit rs)
+           (if (and (fx= off 0) (fx= (len sub-lit) rl))
+             (make-pfspec kind rs b0 mn mx b2 d2 "")
+             (make-pfspec 2 sub-lit (byte sub-lit 0) (fx+ mn off) (fx+ mx off) -1 0 ""))))
+        (t (make-pfspec kind rs b0 mn mx b2 d2 "")))))
 
   ;; Finds another required literal run with exact constant distance from run r0, returning (b2, d2) or (-1, 0).
   (def- find-partner ((r0 LitRun) (all (list LitRun)) (best-b2 i64) (best-d2 i64) (best-sc i64)) -> (values i64 i64)
@@ -987,16 +1100,15 @@
                          ((fx>= b2 0) (fx- (fx+ 400 (fx+ (byte-rarity b0) (byte-rarity b2))) (fx- mx mn)))
                          (t (fx- (fx+ 200 (byte-rarity b0)) (fx- mx mn))))))
               (if (fx> sc best-sc)
-                (let ((spec (if (and (fx= rl 2) (fx> (byte-rarity (byte rs 1)) (byte-rarity b0)))
-                              (make-pfspec 2 "" (byte rs 1) (fx+ mn 1) (fx+ mx 1) b0 -1 "")
-                              (make-pfspec kind rs b0 mn mx b2 d2 ""))))
-                  (pick-best-run (cdr xs) all spec sc))
+                (pick-best-run (cdr xs) all (make-lit-pf kind rs mn mx b2 d2) sc)
                 (pick-best-run (cdr xs) all best best-sc))))
           (let* ((pre (litrun-pre r0)) (pcnt (set-count pre 0 0)))
-            (if (and (fx> pcnt 0) (fx< pcnt 200))
-              (let ((sc (fx+ 150 (fx+ (fx* rl 20) (byte-rarity b0)))))
+            (if (and (fx> pcnt 0) (fx<= pcnt 256))
+              (let* ((disj (if (set-has pre b0) 0 120))
+                     (sc (fx+ 150 (fx+ (fx* rl 20) (fx+ (byte-rarity b0) disj))))
+                     (pre-tab (if (fx= pcnt 256) "" (set-table pre))))
                 (if (fx> sc best-sc)
-                  (pick-best-run (cdr xs) all (make-pfspec 3 rs b0 mn -1 -1 0 (set-table pre)) sc)
+                  (pick-best-run (cdr xs) all (make-pfspec 3 rs b0 mn -1 (litrun-alo r0) (litrun-ahi r0) pre-tab) sc)
                   (pick-best-run (cdr xs) all best best-sc)))
               (pick-best-run (cdr xs) all best best-sc)))))))
 
@@ -1005,7 +1117,7 @@
     (if anch
       (make-pfspec 0 "" -1 0 0 -1 0 "")
       (let* ((base (cond
-                     ((fx>= (len lit) 2) (make-pfspec 1 lit (byte lit 0) 0 0 -1 0 ""))
+                     ((fx>= (len lit) 2) (make-lit-pf 1 lit 0 0 -1 0))
                      ((fx>= pf1 0) (make-pfspec 1 "" pf1 0 0 -1 0 ""))
                      (t (make-pfspec 0 "" -1 0 0 -1 0 ""))))
              (base-sc (cond

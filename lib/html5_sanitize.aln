@@ -100,6 +100,17 @@
         (t
          (has schemes (bytes-ascii-downcase (strbuf-to-str (scheme-run v i b (strbuf-new 16)))))))))
 
+  ;; Zero-allocation http:/https: fast path ahead of general url-safe-range? (exact same WHATWG scheme validation).
+  (def- url-safe-fast? ((v str) (a i64) (b i64) (sch (map str bool)) (smask i64)) -> bool
+    (let ((i (lead v a b)))
+      (if (and (fx<= (fx+ i 5) b) (fx= (fxor (bytes-u32-at v i) 538976288) 1886680168))
+        (let ((c4 (byte v (fx+ i 4))))
+          (cond
+            ((fx= c4 58) (fx= (fxand smask 1) 1))
+            ((and (fx= (fxor c4 32) 115) (fx< (fx+ i 5) b) (fx= (byte v (fx+ i 5)) 58)) (fx= (fxand smask 2) 2))
+            (t (url-safe-range? v i b sch))))
+        (url-safe-range? v i b sch))))
+
   ;; True when a URL attribute value is safe (see url-safe-range?).
   (def html-url-safe? ((url str) (schemes (map str bool))) -> bool
     (url-safe-range? url 0 (len url) schemes))
@@ -122,21 +133,12 @@
       ((10) (or (string-eq-at x a "formaction") (string-eq-at x a "background") (string-eq-at x a "xlink:href")))
       (else nil)))
 
-  ;; True when attribute x[a..b) with value v[va..vb) passes the URL checks: every token of a URL list attribute
-  ;; (srcset, imagesrcset, ping), the whole value of a single-URL attribute, and anything else unconditionally.
-  (def- attr-url-ok? ((z San) (x str) (a i64) (b i64) (v str) (va i64) (vb i64)) -> bool
-    (let ((sch (sanitizeopts-schemes (san-o z))))
-      (cond ((url-list-attr? x a b) (urls-safe? v va vb sch))
-            ((url-attr? x a b) (url-safe-range? v va vb sch))
-            (t t))))
-
-  ;; True when every token of v[i..b) split at ASCII whitespace and commas passes url-safe-range?: a conservative
-  ;; reading of srcset candidates (URL plus descriptor) and ping URL lists, since every URL starts a token.
-  (def- urls-safe? ((v str) (i i64) (b i64) (sch (map str bool))) -> bool
+  ;; True when every token of v[i..b) split at ASCII whitespace and commas passes url-safe-fast?.
+  (def- urls-safe? ((v str) (i i64) (b i64) (sch (map str bool)) (smask i64)) -> bool
     (let ((a (sep-skip v i b)))
       (or (fx>= a b)
           (let ((e (sep-end v a b)))
-            (and (url-safe-range? v a e sch) (urls-safe? v e b sch))))))
+            (and (url-safe-fast? v a e sch smask) (urls-safe? v e b sch smask))))))
 
   ;; True for the separators of URL lists: ASCII whitespace and comma.
   (def- url-sep? ((c i64)) -> bool
@@ -150,32 +152,47 @@
   (def- sep-end ((v str) (i i64) (b i64)) -> i64
     (if (or (fx>= i b) (url-sep? (byte v i))) i (sep-end v (fx+ i 1) b)))
 
-  ;; True when x[a..b) (with precomputed byte length ln) equals one of names (zero allocation).
-  (def- url-name-in? ((x str) (a i64) (ln i64) (names (list str))) -> bool
-    (and (not (null names))
-         (or (and (fx= ln (len (car names))) (string-eq-at x a (car names))) (url-name-in? x a ln (cdr names)))))
+  ;; Finds x[a..a+ln) in a bucket of (name . url-kind) pairs, returning url-kind (0/1/2) or -1 if absent.
+  (def- bucket-kind ((x str) (a i64) (ln i64) (entries (list (pair str i64)))) -> i64
+    (if (null entries) -1
+      (let* ((e (car entries)) (nm (car e)))
+        (if (and (fx= ln (len nm)) (string-eq-at x a nm))
+          (cdr e)
+          (bucket-kind x a ln (cdr entries))))))
 
-  ;; Inserts every allowed attribute name into a 32-bucket table indexed by its first byte mod 32 (empty names in slot 0).
-  (def- build-attr-buckets ((xs (list str)) (b (!vec (list str)))) -> (vec (list str))
+  ;; Inserts allowed non-on* attribute names into a 32-bucket table tagged with url-kind (0 plain, 1 URL, 2 URL list).
+  (def- build-attr-buckets ((xs (list str)) (b (!vec (list (pair str i64))))) -> (vec (list (pair str i64)))
     (if (null xs) b
-      (let* ((nm (car xs)) (idx (if (fx> (len nm) 0) (fxand (byte nm 0) 31) 0)))
-        (build-attr-buckets (cdr xs) (put b idx (cons nm (at b idx)))))))
+      (let* ((nm (car xs)) (ln (len nm)))
+        (if (and (fx>= ln 2) (fx= (fxor (byte nm 0) 32) 111) (fx= (fxor (byte nm 1) 32) 110))
+          (build-attr-buckets (cdr xs) b)
+          (let* ((idx (if (fx> ln 0) (fxand (byte nm 0) 31) 0))
+                 (uk (cond ((url-list-attr? nm 0 ln) 2) ((url-attr? nm 0 ln) 1) (t 0))))
+            (build-attr-buckets (cdr xs) (put b idx (cons (cons nm uk) (at b idx)))))))))
 
-  ;; True when attribute name x[a..b) is in the 32-bucket allowlist (O(1) bucket probe, zero string copy).
-  (def- attr-allowed? ((buckets (vec (list str))) (x str) (a i64) (b i64)) -> bool
+  ;; Looks up attribute name x[a..b) in the 32-bucket allowlist: -1 disallowed, 0 plain, 1 single URL, 2 URL list.
+  (def- attr-kind ((buckets (vec (list (pair str i64)))) (x str) (a i64) (b i64)) -> i64
     (let* ((ln (fx- b a)) (idx (if (fx> ln 0) (fxand (byte x a) 31) 0)))
-      (url-name-in? x a ln (at buckets idx))))
+      (bucket-kind x a ln (at buckets idx))))
 
-  ;; Per-call sanitizer state: frozen arena and strings, options, 32-bucket attribute allowlist, and known-tag class table.
-  (struct San (m i64-vec) (s str) (strs (pvec str)) (o SanitizeOpts) (buckets (vec (list str))) (cls i64-vec))
+  ;; Per-call sanitizer state: frozen arena and strings, options, scheme bitmask, tagged 32-bucket allowlist, and tag class table.
+  (struct San (m i64-vec) (s str) (strs (pvec str)) (o SanitizeOpts) (smask i64)
+          (buckets (vec (list (pair str i64)))) (cls i64-vec))
 
-  ;; Fills the per-known-tag class table.
+  ;; Fills the per-known-tag class table: 0 drop, 1 keep, 2 unwrap, 3 keep-void, 5 keep-pre/listing.
   (def- fill-cls ((o SanitizeOpts) (id i64) (n i64) (v !i64-vec)) -> !i64-vec
     (if (fx>= id n) v
-      (fill-cls o (fx+ id 1) n
-        (i64-vec-set v id (cond ((forbid-content? id) 0) ((has (sanitizeopts-tags o) (tg/html-tag-name id)) 1) (t 2))))))
+      (let ((c (cond
+                 ((forbid-content? id) 0)
+                 ((has (sanitizeopts-tags o) (tg/html-tag-name id))
+                  (cond
+                    ((fx= (fxand (tg/html-tag-props-i64 id) (tg/pbit void)) (tg/pbit void)) 3)
+                    ((or (fx= id (tg/tag pre)) (fx= id (tg/tag listing))) 5)
+                    (t 1)))
+                 (t 2))))
+        (fill-cls o (fx+ id 1) n (put v id c)))))
 
-  ;; Classifies element e: 0 drop with content, 1 keep, 2 unwrap (keep children only).
+  ;; Classifies element e: 0 drop with content, 1 keep, 2 unwrap, 3 keep-void, 5 keep-pre/listing.
   (def- classify ((z San) (e i64)) -> i64
     (let* ((m (san-m z)) (t0 (d/nd-tag m e)) (cv (san-cls z)))
       (cond ((not (fx= (d/nd-ns m e) 0)) 0)
@@ -200,59 +217,64 @@
   (defmacro src-of (z src)
     (list 'if (list 'fx< src 0) (list 'san-s z) (list 'pvec-ref (list 'san-strs z) src)))
 
-  ;; Returns the entity for byte b in attribute (attr? true) or text context, or "" when b is copied verbatim; CR is
-  ;; written as &#13; because the tokenizer would turn a literal CR into LF.
-  (def- esc-of ((b i64) (attr? bool)) -> str
-    (cond ((fx= b 38) "&amp;") ((fx= b 60) "&lt;") ((fx= b 62) "&gt;") ((and attr? (fx= b 34)) "&quot;") ((fx= b 13) "&#13;")
-          (t "")))
-
   ;; Appends v[i..n) escaped for a double-quoted attribute value (& " < > CR) or text (& < > CR), plus U+00A0 as &nbsp;,
-  ;; sharing html5's SWAR escape scanner and stopping immediately once output exceeds cap bytes.
+  ;; sharing html5's SWAR escape scanner and checking strbuf-len once per chunk.
   (def- push-esc ((sb !strbuf) (v str) (i i64) (n i64) (attr? bool) (cap i64)) -> !strbuf
-    (if (or (fx>= i n) (fx> (strbuf-len sb) cap)) sb
-      (let* ((j (h/html-esc-end v i n (if attr? 8 4)))
-             (room (fx- cap (strbuf-len sb)))
-             (run (fx- j i)))
-        (if (fx> run room)
-          (strbuf-push-slice! sb v i (fx+ i (fx+ room 1)))
-          (let (((sb1 !strbuf) (if (fx> run 0) (strbuf-push-slice! sb v i j) sb)))
-            (if (fx>= j n) sb1
-              (let* ((b (byte v j)) (e (esc-of b attr?)))
-                (cond
-                  ((fx> (len e) 0) (push-esc (strbuf-push-str! sb1 e) v (fx+ j 1) n attr? cap))
-                  ((and (fx< (fx+ j 1) n) (fx= (byte v (fx+ j 1)) 160)) (push-esc (strbuf-push-str! sb1 "&nbsp;") v (fx+ j 2) n attr? cap))
-                  (t (push-esc (strbuf-push-byte! sb1 b) v (fx+ j 1) n attr? cap))))))))))
+    (if (fx>= i n) sb
+      (let ((cur (strbuf-len sb)))
+        (if (fx> cur cap) sb
+          (let* ((j (h/html-esc-end v i n (if attr? 8 4)))
+                 (room (fx- cap cur))
+                 (run (fx- j i)))
+            (if (fx> run room)
+              (strbuf-push-slice! sb v i (fx+ i (fx+ room 1)))
+              (let (((sb1 !strbuf) (if (fx> run 0) (strbuf-push-slice! sb v i j) sb)))
+                (if (fx>= j n) sb1
+                  (let ((b (byte v j)))
+                    (cond
+                      ((fx= b 38) (push-esc (strbuf-push-str! sb1 "&amp;") v (fx+ j 1) n attr? cap))
+                      ((fx= b 60) (push-esc (strbuf-push-str! sb1 "&lt;") v (fx+ j 1) n attr? cap))
+                      ((fx= b 62) (push-esc (strbuf-push-str! sb1 "&gt;") v (fx+ j 1) n attr? cap))
+                      ((and attr? (fx= b 34)) (push-esc (strbuf-push-str! sb1 "&quot;") v (fx+ j 1) n attr? cap))
+                      ((fx= b 13) (push-esc (strbuf-push-str! sb1 "&#13;") v (fx+ j 1) n attr? cap))
+                      ((and (fx< (fx+ j 1) n) (fx= (byte v (fx+ j 1)) 160))
+                       (push-esc (strbuf-push-str! sb1 "&nbsp;") v (fx+ j 2) n attr? cap))
+                      (t (push-esc (strbuf-push-byte! sb1 b) v (fx+ j 1) n attr? cap))))))))))))
 
-  ;; Appends the surviving attributes of the c records at r: not on*, allowlisted, and URL values with a safe scheme.
+  ;; Appends the surviving attributes of the c records at r: allowlisted (pre-filtered of on*) and URL-checked when tagged.
   (def- push-attrs ((sb !strbuf) (z San) (r i64) (c i64) (cap i64)) -> !strbuf
-    (if (or (fx<= c 0) (fx> (strbuf-len sb) cap)) sb
-      (let* ((m (san-m z)) (nx (src-of z (at m r))) (na (at m (fx+ r 1))) (nb (at m (fx+ r 2)))
-             (vx (src-of z (at m (fx+ r 3)))) (va (at m (fx+ r 4))) (vb (at m (fx+ r 5)))
-             (keep (and (not (and (fx>= (fx- nb na) 2) (fx= (fxor (byte nx na) 32) 111) (fx= (fxor (byte nx (fx+ na 1)) 32) 110)))
-                        (attr-allowed? (san-buckets z) nx na nb)
-                        (attr-url-ok? z nx na nb vx va vb))))
-        (if (not keep) (push-attrs sb z (fx+ r 6) (fx- c 1) cap)
-          (let* ((room (fx- cap (strbuf-len sb)))
-                 (nlen (fx- nb na)))
-            (if (fx> (fx+ nlen 4) room)
-              (let ((take (cond ((fx<= room 0) 0) ((fx< room nlen) room) (t nlen))))
-                (strbuf-push-str! (strbuf-push-slice! (strbuf-push-byte! sb 32) nx na (fx+ na take)) "=\"\""))
-              (let (((sb1 !strbuf) (strbuf-push-str! (strbuf-push-slice! (strbuf-push-byte! sb 32) nx na nb) "=\"")))
-                (push-attrs (strbuf-push-byte! (push-esc sb1 vx va vb t cap) 34) z (fx+ r 6) (fx- c 1) cap))))))))
+    (if (fx<= c 0) sb
+      (let ((cur (strbuf-len sb)))
+        (if (fx> cur cap) sb
+          (let* ((m (san-m z)) (nx (src-of z (at m r))) (na (at m (fx+ r 1))) (nb (at m (fx+ r 2)))
+                 (uk (attr-kind (san-buckets z) nx na nb)))
+            (if (fx< uk 0)
+              (push-attrs sb z (fx+ r 6) (fx- c 1) cap)
+              (let* ((vx (src-of z (at m (fx+ r 3)))) (va (at m (fx+ r 4))) (vb (at m (fx+ r 5)))
+                     (url-ok (cond
+                               ((fx= uk 0) t)
+                               ((fx= uk 1) (url-safe-fast? vx va vb (sanitizeopts-schemes (san-o z)) (san-smask z)))
+                               (t (urls-safe? vx va vb (sanitizeopts-schemes (san-o z)) (san-smask z))))))
+                (if (not url-ok)
+                  (push-attrs sb z (fx+ r 6) (fx- c 1) cap)
+                  (let* ((room (fx- cap cur))
+                         (nlen (fx- nb na)))
+                    (if (fx> (fx+ nlen 4) room)
+                      (let ((take (cond ((fx<= room 0) 0) ((fx< room nlen) room) (t nlen))))
+                        (strbuf-push-str! (strbuf-push-slice! (strbuf-push-byte! sb 32) nx na (fx+ na take)) "=\"\""))
+                      (let (((sb1 !strbuf) (strbuf-push-u16! (strbuf-push-slice! (strbuf-push-byte! sb 32) nx na nb) 8765)))
+                        (push-attrs (strbuf-push-byte! (push-esc sb1 vx va vb t cap) 34) z (fx+ r 6) (fx- c 1) cap))))))))))))
 
   ;; Appends text pieces from p escaped for text, stopping once output exceeds cap bytes.
   (def- push-pieces ((sb !strbuf) (z San) (p i64) (cap i64)) -> !strbuf
-    (if (or (fx< p 0) (fx> (strbuf-len sb) cap)) sb
+    (if (fx< p 0) sb
       (let ((m (san-m z)))
-        (push-pieces (push-esc sb (src-of z (i64-vec-ref m p)) (i64-vec-ref m (fx+ p 1)) (i64-vec-ref m (fx+ p 2)) nil cap)
-                     z (i64-vec-ref m (fx+ p 3)) cap))))
+        (push-pieces (push-esc sb (src-of z (at m p)) (at m (fx+ p 1)) (at m (fx+ p 2)) nil cap)
+                     z (at m (fx+ p 3)) cap))))
 
-  ;; True when kept element n is a pre or listing whose first emitted content (looking through dropped nodes and
-  ;; into unwrapped elements) is text starting with LF: the parser drops one leading LF after those start tags, so
-  ;; the sanitizer re-emits it to keep its output a fixpoint.
+  ;; True when kept pre/listing element n has first emitted content starting with LF (parser drops one leading LF).
   (def- lead-lf? ((z San) (n i64)) -> bool
-    (let* ((m (san-m z)) (t0 (d/nd-tag m n)))
-      (and (or (fx= t0 (tg/tag pre)) (fx= t0 (tg/tag listing))) (fx= (first-out z n (d/nd-get m n first)) 1))))
+    (fx= (first-out z n (d/nd-get (san-m z) n first)) 1))
 
   ;; Classifies the first output produced from cur onward in preorder below stop: 0 nothing, 1 text starting with LF,
   ;; 2 anything else (a kept tag, a kept comment or other text). Iterative, so deep trees cannot exhaust the stack.
@@ -262,7 +284,7 @@
         (cond
           ((fx= k 1)
            (let ((cls (classify z cur)) (f (d/nd-get m cur first)))
-             (cond ((fx= cls 1) 2)
+             (cond ((fx= (fxand cls 1) 1) 2)
                    ((and (fx= cls 2) (fx>= f 0)) (first-out z stop f))
                    (t (first-out z stop (after m stop cur))))))
           ((fx= k 2)
@@ -285,18 +307,29 @@
               ((fx= (byte (src-of z (i64-vec-ref m p)) a) 10) 1)
               (t 2)))))
 
-  ;; Appends the opening output of node n: a kept start tag with its surviving attributes, escaped text, or a safe
-  ;; comment (when comments are kept), stopping once output exceeds cap bytes.
-  (def- open-node ((sb !strbuf) (z San) (n i64) (cls i64) (cap i64)) -> !strbuf
-    (let* ((m (san-m z)) (k (d/nd-kind m n)))
+  ;; Emits closing tag for element tag id t0 via inline u16 `</` + tag name + `>`.
+  (def- push-close-tag ((sb !strbuf) (z San) (t0 i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-u16! sb 12092) (tag-name z t0)) 62))
+
+  ;; Appends the opening output of node n: a kept start tag with its surviving attributes, escaped text (fast-pathing
+  ;; single-piece text nodes), or a safe comment (when comments are kept), stopping once output exceeds cap bytes.
+  (def- open-node ((sb !strbuf) (z San) (m i64-vec) (n i64) (cls i64) (cap i64)) -> !strbuf
+    (let ((k (d/nd-kind m n)))
       (cond
         ((fx= k 1)
-         (if (fx= cls 1)
-           (let (((sb1 !strbuf) (strbuf-push-byte! (push-attrs (strbuf-push-str! (strbuf-push-byte! sb 60) (tag-name z (d/nd-tag m n))) z
-                                                    (d/nd-get m n y) (d/nd-get m n x) cap) 62)))
-             (if (lead-lf? z n) (strbuf-push-byte! sb1 10) sb1))
+         (if (fx= (fxand cls 1) 1)
+           (let* ((ac (d/nd-get m n x))
+                  ((sb0 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb 60) (tag-name z (d/nd-tag m n))))
+                  ((sb1 !strbuf) (strbuf-push-byte! (if (fx> ac 0) (push-attrs sb0 z (d/nd-get m n y) ac cap) sb0) 62)))
+             (if (and (fx= cls 5) (lead-lf? z n)) (strbuf-push-byte! sb1 10) sb1))
            sb))
-        ((fx= k 2) (push-pieces sb z (d/nd-get m n x) cap))
+        ((fx= k 2)
+         (let ((p (d/nd-get m n x)))
+           (if (fx< p 0) sb
+             (let ((nx (at m (fx+ p 3))))
+               (if (fx< nx 0)
+                 (push-esc sb (src-of z (at m p)) (at m (fx+ p 1)) (at m (fx+ p 2)) nil cap)
+                 (push-pieces sb z p cap))))))
         ((and (fx= k 3) (sanitizeopts-comments (san-o z)))
          (let ((v (d/ref-str (san-s z) (san-strs z) (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z))))
            (if (not (comment-safe? v)) sb
@@ -310,43 +343,42 @@
                  (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<!--") v) "-->"))))))
         (t sb))))
 
-  ;; True when element e is an HTML void element.
-  (def- void? ((m i64-vec) (e i64)) -> bool
-    (fx= (fxand (tg/html-tag-props (d/nd-tag m e)) (tg/pbit void)) (tg/pbit void)))
-
-  ;; Appends the end tag of a kept non-void element.
-  (def- close-node ((sb !strbuf) (z San) (n i64)) -> !strbuf
-    (let ((m (san-m z)))
-      (if (and (fx= (d/nd-kind m n) 1) (fx= (classify z n) 1) (not (void? m n)))
-        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "</") (tag-name z (d/nd-tag m n))) 62)
-        sb)))
+  ;; Appends the end tag of a kept non-void element (cls 1 or 5; void elements have cls 3).
+  (def- close-node ((sb !strbuf) (z San) (m i64-vec) (n i64)) -> !strbuf
+    (if (fx= (d/nd-kind m n) 1)
+      (let ((cls (classify z n)))
+        (if (or (fx= cls 1) (fx= cls 5))
+          (push-close-tag sb z (d/nd-tag m n))
+          sb))
+      sb))
 
   ;; Walks the subtree below stop from cur in one self-tail-recursive loop, skipping dropped subtrees, until the output
   ;; passes cap bytes; up? selects ascending to close parents and advance to the next sibling.
-  (def- walk ((sb !strbuf) (z San) (stop i64) (cur i64) (cap i64) (up? bool)) -> !strbuf
+  (def- walk ((sb !strbuf) (z San) (m i64-vec) (stop i64) (cur i64) (cap i64) (up? bool)) -> !strbuf
     (cond
-      ((or (fx< cur 0) (fx> (strbuf-len sb) cap)) sb)
+      ((fx< cur 0) sb)
       (up?
-       (let* ((m (san-m z)) (nx (d/nd-get m cur next)))
+       (let ((nx (d/nd-get m cur next)))
          (if (fx>= nx 0)
-           (walk sb z stop nx cap nil)
+           (if (fx> (strbuf-len sb) cap) sb (walk sb z m stop nx cap nil))
            (let ((p (d/nd-get m cur parent)))
-             (if (or (fx< p 0) (fx= p stop)) sb (walk (close-node sb z p) z stop p cap t))))))
+             (cond
+               ((or (fx< p 0) (fx= p stop)) sb)
+               ((fx> (strbuf-len sb) cap) sb)
+               (t (walk (close-node sb z m p) z m stop p cap t)))))))
       (t
-       (let* ((m (san-m z))
-              (k (d/nd-kind m cur))
+       (let* ((k (d/nd-kind m cur))
               (cls (if (fx= k 1) (classify z cur) 1))
-              ((sb1 !strbuf) (if (fx= cls 0) sb (open-node sb z cur cls cap)))
+              ((sb1 !strbuf) (if (fx= cls 0) sb (open-node sb z m cur cls cap)))
               (f (d/nd-get m cur first)))
          (cond
-           ((fx> (strbuf-len sb1) cap) sb1)
-           ((and (fx= k 1) (not (fx= cls 0)) (fx>= f 0) (not (void? m cur)))
-            (walk sb1 z stop f cap nil))
+           ((and (fx= k 1) (not (fx= cls 0)) (not (fx= cls 3)) (fx>= f 0))
+            (if (fx> (strbuf-len sb1) cap) sb1 (walk sb1 z m stop f cap nil)))
            (t
-            (walk (if (and (fx= k 1) (fx= cls 1) (not (void? m cur)))
-                    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb1 "</") (tag-name z (d/nd-tag m cur))) 62)
+            (walk (if (and (fx= k 1) (or (fx= cls 1) (fx= cls 5)))
+                    (push-close-tag sb1 z (d/nd-tag m cur))
                     sb1)
-                  z stop cur cap t)))))))
+                  z m stop cur cap t)))))))
 
   ;; Sanitizes the children of a parsed document or fragment into markup, iterating to a fixpoint when the options
   ;; ask for verification (see html-sanitize-opts).
@@ -359,25 +391,27 @@
 
   ;; One sanitizing pass over a parsed arena, reusing precomputed attribute buckets and tag classes.
   (def- sanitize-arena-once ((m i64-vec) (s str) (strs (pvec str)) (root i64) (o SanitizeOpts)
-                             (bkt (vec (list str))) (cls i64-vec)) -> (res/Result str str)
+                             (bkt (vec (list (pair str i64)))) (cls i64-vec)) -> (res/Result str str)
     (let* ((cap (h/htmllimits-output (sanitizeopts-limits o)))
            (est (fx+ (len s) 1024))
            (cap-hi (if (fx< cap 67108848) (fx+ cap 16) 67108864))
            (init-cap (if (fx< est cap-hi) est cap-hi))
-           (z (make-san m s strs o bkt cls))
-           ((sb !strbuf) (walk (strbuf-new init-cap) z root (d/nd-get m root first) cap nil)))
+           (sch (sanitizeopts-schemes o))
+           (smask (fxor (if (has sch "http") 1 0) (if (has sch "https") 2 0)))
+           (z (make-san m s strs o smask bkt cls))
+           ((sb !strbuf) (walk (strbuf-new init-cap) z m root (d/nd-get m root first) cap nil)))
       (if (fx> (strbuf-len sb) cap) (res/Err "html5: sanitized output exceeds max-output bytes")
         (res/Ok (strbuf-to-str sb)))))
 
   ;; Sanitizes markup once via the unindexed HtmlRawFrag parser (cannot reach selector APIs).
-  (def- sanitize-once ((src str) (o SanitizeOpts) (bkt (vec (list str))) (cls i64-vec)) -> (res/Result str str)
+  (def- sanitize-once ((src str) (o SanitizeOpts) (bkt (vec (list (pair str i64)))) (cls i64-vec)) -> (res/Result str str)
     (match (h/html-parse-fragment-raw src "body" (sanitizeopts-limits o))
       ((res/Err e) (res/Err e))
       ((res/Ok rf) (sanitize-arena-once (h/htmlrawfrag-mem rf) (h/htmlrawfrag-src rf) (h/htmlrawfrag-strs rf)
                      (h/htmlrawfrag-root rf) o bkt cls))))
 
   ;; Re-sanitizes out until it is a fixpoint, at most k more rounds.
-  (def- converge ((out str) (o SanitizeOpts) (bkt (vec (list str))) (cls i64-vec) (k i64)) -> (res/Result str str)
+  (def- converge ((out str) (o SanitizeOpts) (bkt (vec (list (pair str i64)))) (cls i64-vec) (k i64)) -> (res/Result str str)
     (match (sanitize-once out o bkt cls)
       ((res/Err e) (res/Err e))
       ((res/Ok again)
