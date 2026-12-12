@@ -74,30 +74,27 @@
            (let ((eci (bits s (fx+ p 3) 21 0))) (if (and (fx>= eci 16384) (fx<= eci 999999)) (fx+ p 24) -1)))
           (t -1)))))
 
-  ;; Validates each mode's header, count and entire body before any bit or output access.
+  ;; Validates each mode's header, count and entire body in one strictly self-tail-recursive loop (O(1) stack on Wasm32).
   (def- segments ((s str) (v i64) (p i64) (end i64) (budget i64) (out !strbuf)) -> (res/Result str str)
     (if (fx< (fx- end p) 4)
       (if (fx= (bits s p (fx- end p) 0) 0) (res/Ok (strbuf-to-str out)) (res/Err "qr: truncated mode"))
-      (let* ((mode (bits s p 4 0)) (next (fx+ p 4)))
+      (let* ((mode (bits s p 4 0)) (next0 (fx+ p 4)))
         (cond
           ((fx= mode 0) (res/Ok (strbuf-to-str out)))
-          ((fx= mode 7) (let ((pos (eci-next s next end)))
+          ((fx= mode 7) (let ((pos (eci-next s next0 end)))
                           (if (fx< pos 0) (res/Err "qr: invalid ECI assignment") (segments s v pos end budget out))))
-          ((or (fx= mode 1) (fx= mode 2) (fx= mode 4)) (segment s v mode next end budget out))
+          ((or (fx= mode 1) (fx= mode 2) (fx= mode 4))
+           (let* ((w (q/qr-count-width mode v)) (body (fx+ next0 w)))
+             (if (fx> body end) (res/Err "qr: truncated character count")
+               (let* ((count (bits s next0 w 0)) (next (fx+ body (body-width mode count))) (remaining (fx- budget count)))
+                 (cond
+                   ((fx> next end) (res/Err "qr: truncated segment"))
+                   ((fx< remaining 0) (res/Err "qr: decoded payload exceeds byte limit"))
+                   ((fx= mode 4) (segments s v next end remaining (raw s body count out)))
+                   ((not (valid-groups? s body count mode)) (res/Err "qr: invalid grouped digits"))
+                   (t (segments s v next end remaining
+                        (if (fx= mode 1) (numeric s body count out) (alpha s body count (q/qr-alphabet) out)))))))))
           (t (res/Err "qr: unsupported segment mode"))))))
-
-  ;; Decodes a checked segment and continues at the next mode indicator.
-  (def- segment ((s str) (v i64) (mode i64) (p i64) (end i64) (budget i64) (out !strbuf)) -> (res/Result str str)
-    (let* ((w (q/qr-count-width mode v)) (body (fx+ p w)))
-      (if (fx> body end) (res/Err "qr: truncated character count")
-        (let* ((count (bits s p w 0)) (next (fx+ body (body-width mode count))) (remaining (fx- budget count)))
-          (cond
-            ((fx> next end) (res/Err "qr: truncated segment"))
-            ((fx< remaining 0) (res/Err "qr: decoded payload exceeds byte limit"))
-            ((fx= mode 4) (segments s v next end remaining (raw s body count out)))
-            ((not (valid-groups? s body count mode)) (res/Err "qr: invalid grouped digits"))
-            (t (segments s v next end remaining
-                 (if (fx= mode 1) (numeric s body count out) (alpha s body count (q/qr-alphabet) out)))))))))
 
   ;; Concatenates supported segments into one exact byte string under the caller's output limit.
   (def qr-segments ((s str) (v i64) (budget i64)) -> (res/Result str str)
