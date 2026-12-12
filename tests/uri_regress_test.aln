@@ -79,7 +79,51 @@
          (match (expand tpl-w (map "a" "x")) ((r/Ok s) (fx= (len s) 3000)) ((r/Err _) nil))
          (match (expand tpl-p (map)) ((r/Ok s) (fx= (len s) 15000)) ((r/Err _) nil)))))
 
+;; Verify uri-resolve and uri-resolve-span-into! agree on single/multi /./, trailing /., rare punctuation, and short tails.
+(def- span-resolve-cases? ((base str) (cases (list (pair str str)))) -> bool
+  (if (null cases) t
+    (let* ((ref (car (car cases))) (want (cdr (car cases)))
+           (pad-b (cat "XX" base "YY")) (pad-r (cat "ZZ" ref "WW"))
+           (got-span (strbuf-to-str (u/uri-resolve-span-into! pad-b 2 (fx+ 2 (len base)) pad-r 2 (fx+ 2 (len ref)) (strbuf-new 64))))
+           (got-eof (strbuf-to-str (u/uri-resolve-span-into! base 0 (len base) ref 0 (len ref) (strbuf-new 64)))))
+      (and (text? (u/uri-resolve base ref) want)
+           (equal got-span want)
+           (equal got-eof want)
+           (span-resolve-cases? base (cdr cases))))))
+
+;; Check SWAR8 relative-ref and single-/./ fast-path edge cases against expected RFC 3986 resolutions.
+(def- swar8-span-tests () -> bool
+  (and (span-resolve-cases? "https://example.test:8443/p/1/source/index"
+         (list (cons "../item/./detail?from=queue#top" "https://example.test:8443/p/1/item/detail?from=queue#top")
+               (cons "../item/./" "https://example.test:8443/p/1/item/")
+               (cons "../item/./?a=1&b=2#x" "https://example.test:8443/p/1/item/?a=1&b=2#x")
+               (cons "../item/./a/./b" "https://example.test:8443/p/1/item/a/b")
+               (cons "../item/." "https://example.test:8443/p/1/item/")
+               (cons "../item/.?q=1" "https://example.test:8443/p/1/item/?q=1")
+               (cons "../item/file.txt" "https://example.test:8443/p/1/item/file.txt")
+               (cons ".././item" "https://example.test:8443/p/1/item")
+               (cons "././item/./detail" "https://example.test:8443/p/1/source/item/detail")
+               (cons "../../item/./detail" "https://example.test:8443/p/item/detail")
+               (cons "../." "https://example.test:8443/p/1/")
+               (cons "../.." "https://example.test:8443/p/")
+               (cons "../.hidden" "https://example.test:8443/p/1/.hidden")
+               (cons "../a..b" "https://example.test:8443/p/1/a..b")
+               (cons "../a/.." "https://example.test:8443/p/1/")
+               (cons "../item//./detail" "https://example.test:8443/p/1/item//detail")
+               (cons "x!$'()*+,;=_~/@:?k=v~1!#f_2" "https://example.test:8443/p/1/source/x!$'()*+,;=_~/@:?k=v~1!#f_2")
+               (cons "a" "https://example.test:8443/p/1/source/a")
+               (cons "?q" "https://example.test:8443/p/1/source/index?q")
+               (cons "#f" "https://example.test:8443/p/1/source/index#f")))
+       (span-resolve-cases? "https://my-host.test:8443"
+         (list (cons "../a/./b" "https://my-host.test:8443/a/b")
+               (cons "rel" "https://my-host.test:8443/rel")))
+       (err? (u/uri-resolve "https://example.test/a/b" "x!:y"))
+       (err? (u/uri-resolve "https://example.test/a/b" "bad<char"))
+       (err? (u/uri-resolve "https://example.test/a/b" (cat "ok?x=" (bytes-byte 195) (bytes-byte 169))))))
+
 ;; One marker only when every regression check passed.
 (def main () -> str
-  (let ((failures (check "Wasm32 --wasm-no-tail-call stack safety" (wasm-stack-uri) (tests))))
+  (let ((failures (->> (tests)
+                    (check "SWAR8 span resolution and single-/./ edge cases" (swar8-span-tests))
+                    (check "Wasm32 --wasm-no-tail-call stack safety" (wasm-stack-uri)))))
     (if (null failures) "URI_REGRESS_OK" (cat "URI REGRESS FAIL: " (format-sexp (reverse failures))))))
