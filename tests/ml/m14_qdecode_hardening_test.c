@@ -298,6 +298,173 @@ static void native_hardening_cases(void) {
             shm_unlink(sname);
         }
     }
+
+    /* 6. rt_dcn_grave_reserve: rejects negative/overflowing counts and cap doubling UB cleanly. */
+    {
+        RtDcnProdCtx dcx;
+        memset(&dcx, 0, sizeof(dcx));
+        CHECK(!rt_dcn_grave_reserve(NULL, 1));
+        CHECK(!rt_dcn_grave_reserve(&dcx, -1));
+        CHECK(rt_dcn_grave_reserve(&dcx, 0));
+        dcx.n_grave = INT_MAX;
+        dcx.cap_grave = INT_MAX;
+        CHECK(!rt_dcn_grave_reserve(&dcx, 1));
+        dcx.n_grave = INT_MAX / 2 + 1;
+        dcx.cap_grave = INT_MAX / 2 + 1;
+        CHECK(!rt_dcn_grave_reserve(&dcx, INT_MAX / 2 + 1));
+        dcx.n_grave = 0;
+        dcx.cap_grave = 0;
+        CHECK(rt_dcn_grave_reserve(&dcx, 2) && dcx.cap_grave >= 2 && dcx.grave != NULL);
+        free(dcx.grave);
+    }
+
+    /* 7. rt_dg_reserve_marks / rt_dg_null_marks: rejects uint32_t wrap and 0x80000000*2 -> 0 realloc UAF. */
+    {
+        RtDistGraph dg;
+        memset(&dg, 0, sizeof(dg));
+        dg.n_marks = UINT32_MAX - 1u;
+        dg.cap_marks = UINT32_MAX;
+        CHECK(!rt_dg_null_marks(&dg));
+        dg.n_marks = 0x80000000u;
+        dg.cap_marks = 0x80000000u;
+        CHECK(!rt_dg_null_marks(&dg));
+        memset(&dg, 0, sizeof(dg));
+        CHECK(rt_dg_null_marks(&dg) && dg.n_marks == 2u && dg.cap_marks >= 2u && dg.marks != NULL && dg.coll_pg != NULL);
+        free(dg.marks);
+        free(dg.coll_pg);
+    }
+
+    /* 8. rt_cgp_add_site, rt_cgp_new_node, rt_cgraph_pin/add_ref/reserve_owned & rt_cg_alloc_log_note: no signed cap*2 UB. */
+    {
+        RtCgPatch cgp;
+        memset(&cgp, 0, sizeof(cgp));
+        cgp.n_sites = INT_MAX / 2 + 1;
+        cgp.cap_sites = INT_MAX / 2 + 1;
+        CHECK(!rt_cgp_add_site(&cgp, 0, 0u, 0, 0u));
+        cgp.n_nodes = INT_MAX / 2 + 1;
+        cgp.cap_nodes = INT_MAX / 2 + 1;
+        CHECK(rt_cgp_new_node(&cgp, NULL, 0) == NULL);
+
+        RtState *cst = calloc(1, sizeof(*cst));
+        CHECK(cst != NULL);
+        if (cst) {
+            cst->cgraphs[1].n_pinned_pool = INT_MAX / 2 + 1;
+            cst->cgraphs[1].cap_pinned_pool = INT_MAX / 2 + 1;
+            CHECK(!rt_cgraph_pin(cst, 1, 0, 64u));
+            cst->cgraphs[1].n_owned = INT_MAX / 2 + 1;
+            cst->cgraphs[1].cap_owned = INT_MAX / 2 + 1;
+            CHECK(!rt_cgraph_add_ref(cst, 1, 0));
+            cst->cu.is_capturing = true;
+            cst->cu.capturing_gid = 1;
+            CHECK(!rt_cgraph_reserve_owned(cst));
+
+            cst->cg_alloc_log.active = true;
+            cst->cg_alloc_log.n = INT_MAX / 2 + 1;
+            cst->cg_alloc_log.cap = INT_MAX / 2 + 1;
+            rt_cg_alloc_log_note(cst, 0, 64u);
+            CHECK(cst->cg_alloc_log.overflow);
+            free(cst);
+        }
+    }
+
+    /* 9. rt_st_json_str & rt_st_appendf: reject size_t overflow without infinite doubling loop; valid escapes work. */
+    {
+        char *jbuf = NULL;
+        size_t jlen = 0, jcap = 0;
+        CHECK(!rt_st_json_str(&jbuf, &jlen, &jcap, NULL, 1u));
+        CHECK(!rt_st_json_str(&jbuf, &jlen, &jcap, "a", SIZE_MAX / 6u));
+        jlen = SIZE_MAX - 2u;
+        CHECK(!rt_st_json_str(&jbuf, &jlen, &jcap, "a", 1u));
+        CHECK(!rt_st_appendf(&jbuf, &jlen, &jcap, "abc"));
+        jlen = 0u;
+        CHECK(rt_st_json_str(&jbuf, &jlen, &jcap, "a\"b\x01", 4u));
+        CHECK(rt_st_appendf(&jbuf, &jlen, &jcap, ":1"));
+        CHECK(jbuf != NULL && jlen == 14u && memcmp(jbuf, "\"a\\\"b\\u0001\":1", 14u) == 0);
+        free(jbuf);
+    }
+
+    /* 10. rt_omni_parse_wav: rejects NULL/truncated/malformed inputs and handles odd trailing chunks without overflow. */
+    {
+        const unsigned char *wdata = NULL;
+        uint64_t wns = 0;
+        int wfmt = 0;
+        uint32_t wrate = 0;
+        CHECK(!rt_omni_parse_wav(NULL, 64u, &wdata, &wns, &wfmt, &wrate));
+        unsigned char wav[55];
+        memset(wav, 0, sizeof(wav));
+        memcpy(wav + 0, "RIFF", 4);
+        wav[4] = 47;
+        memcpy(wav + 8, "WAVE", 4);
+        memcpy(wav + 12, "JUNK", 4);
+        wav[16] = 3; /* odd-sized chunk -> 1-byte pad */
+        memcpy(wav + 24, "fmt ", 4);
+        wav[28] = 16;
+        wav[32] = 1; /* PCM */
+        wav[34] = 1; /* mono */
+        wav[36] = 0x80; wav[37] = 0x3E; /* 16000 Hz */
+        wav[46] = 16; /* 16-bit */
+        /* Truncated odd trailing chunk with no room for pad byte must return false cleanly. */
+        memcpy(wav + 48, "JUNK", 4);
+        wav[52] = 0;
+        CHECK(!rt_omni_parse_wav(wav, 55u, &wdata, &wns, &wfmt, &wrate));
+        /* Valid mono PCM16 WAV with 2 samples (4 bytes data). */
+        unsigned char wav_ok[48];
+        memset(wav_ok, 0, sizeof(wav_ok));
+        memcpy(wav_ok + 0, "RIFF", 4);
+        wav_ok[4] = 40;
+        memcpy(wav_ok + 8, "WAVE", 4);
+        memcpy(wav_ok + 12, "fmt ", 4);
+        wav_ok[16] = 16;
+        wav_ok[20] = 1;
+        wav_ok[22] = 1;
+        wav_ok[24] = 0x80; wav_ok[25] = 0x3E;
+        wav_ok[34] = 16;
+        memcpy(wav_ok + 36, "data", 4);
+        wav_ok[40] = 4;
+        CHECK(rt_omni_parse_wav(wav_ok, sizeof(wav_ok), &wdata, &wns, &wfmt, &wrate));
+        CHECK(wdata == wav_ok + 44 && wns == 2u && wfmt == 1 && wrate == 16000u);
+    }
+
+    /* 11. rt_etbe_write_slot: confined path guard refuses overwriting a symlink or FIFO, allows regular file. */
+    {
+        char etmp[] = "/tmp/m14_etbe_XXXXXX";
+        char *edir = mkdtemp(etmp);
+        CHECK(edir != NULL);
+        if (edir) {
+            int dfd = open(edir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            CHECK(dfd >= 0);
+            if (dfd >= 0) {
+                char lpath[256], rpath[256];
+                snprintf(lpath, sizeof(lpath), "%s/sym.delta", edir);
+                snprintf(rpath, sizeof(rpath), "%s/reg.delta", edir);
+                CHECK(symlink("/etc/hosts", lpath) == 0);
+                uint8_t pbuf[64];
+                memset(pbuf, 0, sizeof(pbuf));
+                RtEtbeDeltaSlot ds;
+                memset(&ds, 0, sizeof(ds));
+                ds.pref.dirfd = dfd;
+                ds.pref.unsafe = false;
+                ds.pref.in_session = false;
+                snprintf(ds.pref.leaf, sizeof(ds.pref.leaf), "sym.delta");
+                ds.max_dirty = 0;
+                ds.D = 4;
+                ds.elem_bytes = 4;
+                ds.pinned_buf = pbuf;
+                ds.pinned_cap = sizeof(pbuf);
+                char eerr[128] = {0};
+                CHECK(!rt_etbe_write_slot(&ds, eerr, sizeof(eerr)));
+                struct stat lsb;
+                CHECK(lstat(lpath, &lsb) == 0 && S_ISLNK(lsb.st_mode));
+                snprintf(ds.pref.leaf, sizeof(ds.pref.leaf), "reg.delta");
+                CHECK(rt_etbe_write_slot(&ds, eerr, sizeof(eerr)));
+                CHECK(lstat(rpath, &lsb) == 0 && S_ISREG(lsb.st_mode));
+                close(dfd);
+                unlink(lpath);
+                unlink(rpath);
+            }
+            rmdir(edir);
+        }
+    }
 }
 
 /* Runs every case group (or only the one named in argv[1]: scale-zero, reference, fp16-inf, nonfinite, rne,
@@ -320,6 +487,7 @@ int main(int argc, char **argv) {
     if (!*only || strcmp(only, "native") == 0) native_hardening_cases();
     CHECK(st->active_handles == 0);
     rt_qd_scratch_free(st);
+    rt_host_pool_drain(st);
     rt_pool_destroy(&st->pool);
     free(st);
     if (failures) {
