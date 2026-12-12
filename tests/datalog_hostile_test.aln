@@ -464,6 +464,15 @@
          ((r/Ok db) (equal (dl/dl-db-digest db) want))
          (_ nil))))
 
+;; Builds a program exercising dense 1-key agg, CSR/TBM BA-batch with kcol0==hs1, mutrec FastBin3, and bulk bin-filter.
+(def- build-r9-src () -> str
+  (cat (build-ring-edges 0 20 (strbuf-new 1024))
+       "u1(0). u1(1). u1(2). u1(3). u1(4). u1(5). u1(6). u1(7). u1(8). u1(9). u1(10). u1(11). u1(12). u1(13). u1(14). u1(15).\n"
+       "f_eq(X,Y):-e(X,Y),X=Y. f_ne(Y,X):-e(X,Y),X!=Y,!u1(X). "
+       "r(A,X):-e(A,X). r(A,X):-r(X,Y),e(A,X). "
+       "a(X,Y):-e(X,Y). b(X,Y):-e(Y,X). a(X,Y):-b(U,V),a(U,X),a(V,Y). "
+       "s1(K,sum(V),count(V),min(V),max(V)):-e(K,V). s2(S,count(K),min(K),max(K)):-s1(K,S,_,_,_).\n"))
+
 ;; Runs targeted regressions for Regime 1/2/3 bitmatrix paths, demotion, dense 3-way Row-OR, and O(n) parser.
 (def- run-engine-regressions () -> bool (!io !try)
   (let* ((lim (dl/default-datalog-limits))
@@ -562,12 +571,26 @@
                         ((m5 !i32-vec) (i32-vec-set (i32-vec-set m4 320 3) 321 4))
                         (b-out (dar/rel-contains-buf-upto? m5 1 320 1)))
                    (and p-ok wild-atom-ok wild-ord-ok u-in (not u-out) b-in (not b-out))))
+               500))
+         (r9 (timed-safe?
+               (lambda () -> bool
+                 (let* ((s9 (build-r9-src))
+                        (zf0 (cat (build-ring-edges 0 20 (strbuf-new 1024)) "f0(X,Y):-e(X,Y),X=Y.\n"))
+                        (zf1 (cat (build-ring-edges 0 20 (strbuf-new 1024)) "e(5,5). f1(X,Y):-e(X,Y),X=Y.\n"))
+                        (ok-p (parity-src? s9))
+                        (ok-z0 (match (dl/dl-eval-src-limits zf0 (dl/dataloglimits-with-max-tuples lim 40))
+                                 ((r/Ok db) (fx= (dl/dl-rel-count db "f0") 0))
+                                 (_ nil)))
+                        (ok-z1 (r/err-p (dl/dl-eval-src-limits zf1 (dl/dataloglimits-with-max-tuples lim 41))))
+                        (ok-zs (r/err-p (dl/dl-eval-src-limits zf0 (dl/dataloglimits-with-max-join-steps lim 10)))))
+                   (and ok-p ok-z0 ok-z1 ok-zs)))
                500)))
     (print (cat "engine_reg: r1=" (if r1 "1" "0") " r2=" (if r2 "1" "0")
                 " r3=" (if r3 "1" "0") " r4=" (if r4 "1" "0")
                 " r5=" (if r5 "1" "0") " r6=" (if r6 "1" "0")
-                " r7=" (if r7 "1" "0") " r8=" (if r8 "1" "0")))
-    (and r1 r2 r3 r4 r5 r6 r7 r8)))
+                " r7=" (if r7 "1" "0") " r8=" (if r8 "1" "0")
+                " r9=" (if r9 "1" "0")))
+    (and r1 r2 r3 r4 r5 r6 r7 r8 r9)))
 
 ;; Main entrypoint: runs crafted hostile suite + engine regressions + N fuzz trials and prints status.
 (def main () -> i64 (!io !fs-ro !try)
