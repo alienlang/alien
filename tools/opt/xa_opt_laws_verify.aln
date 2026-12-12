@@ -390,7 +390,7 @@
 
 ;; Read, parse, and sanity-check a custom --laws file.
 (def xao-load-laws-file ((path str)) -> (pair bool any) (!fs-ro !try)
-  (if (not (xao-regular-file-p path))
+  (if (not (xao-mod-file-p path))
     (cons nil (cat "laws file not found: " path))
     (let ((rd (xa-try (lambda () (read-file path)))))
       (if (not (eq (at rd 0) 'ok))

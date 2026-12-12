@@ -219,9 +219,9 @@
 
 ;; A non-negative decimal integer token of at most 18 digits (so it stays a fixnum), or -1.
 (def- int-tok ((t0 str)) -> i64
-  (if (or (fx= (len t0) 0) (fx> (len t0) 18))
+  (if (or (fx= (len t0) 0) (fx> (len t0) 18) (not (s/digits-p t0)))
       -1
-    (let ((v (s/parse-int-strict t0)))
+    (let ((v (s/parse-uint t0)))
       (if (or (null v) (fx< v 0)) -1 v))))
 
 ;; The integer value of key (first token), or -1 when absent or malformed.

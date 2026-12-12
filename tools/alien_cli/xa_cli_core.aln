@@ -614,6 +614,13 @@
   (let ((r (xa-try (lambda () (sys-lstat path)))))
     (if (eq (at r 0) 'ok) (at r 1) nil)))
 
+;; Read a file under xa-try, returning `(cons t bytes)` or `(cons nil err-msg)` so CLI/JSON modes never backtrace on EACCES.
+(def xac-try-read-file ((path str)) -> (xac-Result any) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (and (vecp r) (eq (at r 0) 'ok))
+      (cons t (at r 1))
+      (cons nil (cat "cannot read file: " path)))))
+
 ;; Check via sys-stat that a path exists and is a regular file (S_IFREG).
 (def xac-regular-file-p ((path str)) -> bool (!fs-ro !try)
   (let ((st (xac-try-stat path)))
