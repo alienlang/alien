@@ -3159,6 +3159,11 @@ static void run_r2_p2_vector_host_tests(AdmShell *sh, const char *root, const ch
                                                        &tpfd, tleaf, sizeof(tleaf)) == ADM_ERR_CAPACITY_EXCEEDED,
               "p2vec: peak transient FD exhaustion returns ADM_ERR_CAPACITY_EXCEEDED");
         if (tpfd >= 0) close(tpfd);
+        tpfd = -1;
+        CHECK(adm_store_vec_split_and_check_parent(sh_h, exp_path, true, UINT32_MAX,
+                                                   &tpfd, tleaf, sizeof(tleaf)) == ADM_ERR_CAPACITY_EXCEEDED,
+              "p2vec: UINT32_MAX reserve_fds must not wrap past 23-FD budget");
+        if (tpfd >= 0) close(tpfd);
     }
 
     /* 4b. Export temp-name aliasing regression (Sol #8): request exact next .adm_vec_exp_<pid>_<seq>.tmp as leaf! */

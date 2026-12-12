@@ -625,22 +625,25 @@
           ((fx= (i64-vec-ref ok i) 1) (compact xs ok (i64-vec-set out j (i64-vec-ref xs i)) (fx+ i 1) (fx+ j 1)))
           (t (compact xs ok out (fx+ i 1) j))))
 
-  ;; Collect up to need owned pks in [cur, hi] from the (val, pk) index for exact value v, seeking past cursor pk.
-  (def- sidx-eq-pks ((tr bt/OrdTree) (v dbt/DbVal) (owned (fn (i64) bool)) (cur i64) (hi i64) (need i64) (acc (list i64))) -> (list i64)
-    (if (or (fx<= need 0) (fx> cur hi)) (reverse acc)
-      (let ((raw (if (fx= cur (dbt/DB-I61-MIN)) (bt/ord-range tr v v 512) (bt/ord-range-after tr v v v (fx- cur 1) 512))))
-        (if (null raw) (reverse acc) (sidx-eq-take tr v owned raw hi need acc)))))
-
-  ;; Filter one ascending pk chunk for sidx-eq-pks, stopping as soon as pk > hi or need reaches 0.
-  (def- sidx-eq-take ((tr bt/OrdTree) (v dbt/DbVal) (owned (fn (i64) bool)) (raw (list i64)) (hi i64) (need i64) (acc (list i64))) -> (list i64)
+  ;; Collect up to need owned pks in [cur, hi] from the (val, pk) index for exact value v (strictly self-tail-recursive).
+  (def- sidx-eq-pks ((tr bt/OrdTree) (v dbt/DbVal) (owned (fn (i64) bool)) (raw (list i64))
+                     (cur i64) (hi i64) (need i64) (acc (list i64))) -> (list i64)
     (cond
-      ((or (fx<= need 0) (null raw)) (reverse acc))
+      ((fx<= need 0) (reverse acc))
+      ((null raw)
+       (if (fx> cur hi) (reverse acc)
+         (let ((chunk (if (fx= cur (dbt/DB-I61-MIN)) (bt/ord-range tr v v 512) (bt/ord-range-after tr v v v (fx- cur 1) 512))))
+           (if (null chunk) (reverse acc) (sidx-eq-pks tr v owned chunk cur hi need acc)))))
       ((fx> (car raw) hi) (reverse acc))
-      ((null (cdr raw))
-       (let* ((k (car raw)) (ok (funcall owned k)) (acc1 (if ok (cons k acc) acc)) (n1 (if ok (fx- need 1) need)))
-         (if (or (fx<= n1 0) (fx>= k hi)) (reverse acc1) (sidx-eq-pks tr v owned (fx+ k 1) hi n1 acc1))))
-      ((funcall owned (car raw)) (sidx-eq-take tr v owned (cdr raw) hi (fx- need 1) (cons (car raw) acc)))
-      (t (sidx-eq-take tr v owned (cdr raw) hi need acc))))
+      (t
+       (let* ((k (car raw))
+              (ok (funcall owned k))
+              (acc1 (if ok (cons k acc) acc))
+              (n1 (if ok (fx- need 1) need))
+              (rest (cdr raw)))
+         (if (null rest)
+           (if (or (fx<= n1 0) (fx>= k hi)) (reverse acc1) (sidx-eq-pks tr v owned nil (fx+ k 1) hi n1 acc1))
+           (sidx-eq-pks tr v owned rest cur hi n1 acc1))))))
 
   ;; SIDX: owned KV rows with pk in [cursor, hi] and vlo <= val <= vhi, located through the index and returned in pk
   ;; order, at most limit per page (more set, cursor at the next match). Equality lookups seek by (val, cursor); wide
@@ -651,7 +654,7 @@
         ((or (fx< limit 1) (fx> limit (daq-scan-limit)) (not (fx= (len b) 36))) (error "AQL pushdown: bad index lookup"))
         ((fx> vlo vhi) (rows-reply nil 0 nil))
         ((fx= vlo vhi)
-         (let ((pg (take-pks (sidx-eq-pks tr (dbt/DbInt vlo) owned (car bd) (cdr bd) (fx+ limit 1) nil) limit nil)))
+         (let ((pg (take-pks (sidx-eq-pks tr (dbt/DbInt vlo) owned nil (car bd) (cdr bd) (fx+ limit 1) nil) limit nil)))
            (rows-reply (not (null (cdr pg))) (if (null (cdr pg)) 0 (car (cdr pg))) (pk-rows snap (car pg) nil))))
         (t
          (let ((raw (bt/ord-range tr (dbt/DbInt vlo) (dbt/DbInt vhi) 65537)))
