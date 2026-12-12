@@ -177,6 +177,12 @@
     t))
 
 ;; Gate 1b: fail-closed checks on packed APIs (bad cfg, dtype, arch, missing ref/kid).
+;; True when a kernel named nm is present in ks.
+(def- has-kspec-p ((ks (list ple/MmoePleKSpec)) (nm str)) -> bool
+  (cond ((null ks) nil)
+        ((equal (ple/mmoeplekspec-name (car ks)) nm) t)
+        (t (has-kspec-p (cdr ks) nm))))
+
 (def- gate1b-fail-closed! () -> bool (!io !try)
   (let* ((ok-c (ple/make-mmoeplecfg 'bf16 'bce 16 32 32 16 4 4 2))
          (bad-c (ple/make-mmoeplecfg 'i32 'bce 16 32 32 16 4 4 2))
@@ -213,7 +219,13 @@
     (check "dymix-bmm-tc grid non-pos -> 0" (fx= (car (bmt/mmoe-dymix-bmm-tc-grid 4 0 512)) 0))
     (check "bad dt dymix-bmm-tc" (fails-p (lambda () (bmt/mmoe-dymix-bmm-tc-ptx 'f32))))
     (check "tower1-bwd-splits B=4096 -> 54" (fx= (pk/mmoe-tower1-bwd-splits 4096) 54))
-    (print "[PASS] Gate 1b: fail-closed packed config / dtype / arch / compile! / grid-math checks")
+    ;; Assert all 4 new TC kernels are present in mmoe-ple-all-kernels-for.
+    (let ((all-ks (ple/mmoe-ple-all-kernels-for "sm_80")))
+      (check "all-kernels has mmoe_tower01_tc_fwd_train_bf16" (has-kspec-p all-ks "mmoe_tower01_tc_fwd_train_bf16"))
+      (check "all-kernels has mmoe_tower01_tc_fwd_train_f16" (has-kspec-p all-ks "mmoe_tower01_tc_fwd_train_f16"))
+      (check "all-kernels has mmoe_dymix_bmm_tc_bf16" (has-kspec-p all-ks "mmoe_dymix_bmm_tc_bf16"))
+      (check "all-kernels has mmoe_dymix_bmm_tc_f16" (has-kspec-p all-ks "mmoe_dymix_bmm_tc_f16")))
+    (print "[PASS] Gate 1b: fail-closed packed config / dtype / arch / compile! / grid-math / inventory checks")
     t))
 
 ;; Verifies every packed kernel guards its feature-dim u32 loop bound (<= 2^32 - 257 = 4294967039)
@@ -287,7 +299,8 @@
     (let* ((k (car ks)) (nm (ple/mmoeplekspec-name k)) (ptx (ple/mmoeplekspec-ptx k))
            (tpos (string-find ptx "  @%p28 trap;" 0))
            (mpos (first-mem-pos ptx))
-           (gblk (cat "  mov.u32 %r92, %ntid.x;\n  setp.ne.u32 %p28, %r92, 256;\n  mov.u32 %r92, %ntid.y;\n"
+           (gblk (cat "  mov.u32 %r92, %ntid.x;\n  setp.ne.u32 %p28, %r92, " (str (ple/mmoeplekspec-threads k))
+                      ";\n  mov.u32 %r92, %ntid.y;\n"
                       "  xor.b32 %r92, %r92, 1;\n  mov.u32 %r91, %ntid.z;\n  xor.b32 %r91, %r91, 1;\n"
                       "  or.b32 %r92, %r92, %r91;\n  mov.u32 %r91, %nctaid.z;\n  xor.b32 %r91, %r91, 1;\n"
                       "  or.b32 %r92, %r92, %r91;\n  setp.ne.u32 %p29, %r92, 0;\n  or.pred %p28, %p28, %p29;"))
@@ -1060,6 +1073,25 @@
       "      for(size_t i=0;i<ltp;i++){float a=rd_e(t1,i,dt),b=rd_e(t2,i,dt);"
       "        if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 14;}"
       "      cuCtxDestroy(ctx); return 0;}"
+      "    if(mode==7){"
+      "      T=1; ly=(uint64_t)T*B*D; lw0=(uint64_t)T*TW*D; lw1=(uint64_t)T*TW; lo=(uint64_t)T*B; ltp=(uint64_t)T*B*TW;"
+      "      uint16_t* hy=calloc(ly,2),*hw0=calloc(lw0,2),*hw1=calloc(lw1,2);"
+      "      hy[0]=0x0400u; hw0[0]=0x1000u; hw1[0]=0x7800u;"
+      "      hy[1*D+1]=0x5c00u; hw0[1*D+1]=0x5c00u; hw1[1]=0x3800u;"
+      "      cuMemcpyHtoD(dy,hy,ly*2); cuMemcpyHtoD(dw0,hw0,lw0*2); cuMemcpyHtoD(dw1,hw1,lw1*2);"
+      "      uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1,ptp=dtp1;"
+      "      void* a1[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
+      "      if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
+      "      uint16_t* o1=calloc(lo,2),*o2=calloc(lo,2),*t1=calloc(ltp,2),*t2=calloc(ltp,2);"
+      "      cuMemcpyDtoH(o1,do1,lo*2); cuMemcpyDtoH(t1,dtp1,ltp*2);"
+      "      cuMemcpyHtoD(dy+2,hy,ly*2); cuMemcpyHtoD(dw0+2,hw0,lw0*2); cuMemcpyHtoD(dw1+2,hw1,lw1*2);"
+      "      py=dy+2; pw0=dw0+2; pw1=dw1+2; po=do2+2; ptp=dtp2+2;"
+      "      void* a2[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
+      "      if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
+      "      cuMemcpyDtoH(o2,do2+2,lo*2); cuMemcpyDtoH(t2,dtp2+2,ltp*2);"
+      "      if(t1[0]!=0x0000u||t2[0]!=0x0000u||o1[0]!=0x0000u||o2[0]!=0x0000u)return 15;"
+      "      if(t1[1*TW+1]!=0x7c00u||t2[1*TW+1]!=0x7c00u||o1[1]!=0x7c00u||o2[1]!=0x7c00u)return 16;"
+      "      cuCtxDestroy(ctx); return 0;}"
       "    uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1,ptp=dtp1; unsigned bx=256;"
       "    if(mode==1)pw0=dw0+1; else if(mode==2)bx=128; else if(mode==3)py=0;"
       "    else if(mode==4)ptp=dy; else if(mode==5)po=dtp1;"
@@ -1116,6 +1148,7 @@
              (_ck (check (cat "compile new_tc_probe: " (at rc 2)) (fx= (at rc 0) 0))))
         (run-tf-probe! bin "t01t bf16 +2B parity" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "0"))
         (run-tf-probe! bin "t01t f16 +2B parity" (list tt-f16 (tf/mmoe-tower01-tc-fwd-train-name 'f16) "0" "2" "0"))
+        (run-tf-probe! bin "t01t f16 roundtrip underflow+overflow (aligned & +2B)" (list tt-f16 (tf/mmoe-tower01-tc-fwd-train-name 'f16) "0" "2" "7"))
         (run-tf-probe! bin "t01t bf16 +1B 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "1"))
         (run-tf-probe! bin "t01t bf16 bdim 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "2"))
         (run-tf-probe! bin "t01t bf16 NULL 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "3"))
@@ -1149,6 +1182,97 @@
   (test-packed-cell! sess "mmoe-f16-v256-t4-e7" (ple/make-mmoeplecfg 'f16 'mse 16 16 256 8 4 7 0) 134)
   (test-packed-cell! sess "mmoe-f16-v256-t4-e32" (ple/make-mmoeplecfg 'f16 'bce 8 8 256 8 4 32 0) 135)
   t)
+
+;; Regression (tower01-roundtrip): verifies packed train plan matches baseline on f16 T=1, B=64, D=32, TW=256
+;; for both subnormal underflow (y_mix=2^-14, w_t0=2^-11, w_t1=32768 -> logit == 0) and finite overflow
+;; (y_mix=256, w_t0=256, w_t1=0.5 -> logit == +Inf).
+(def- test-tower01-roundtrip! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (ple/make-mmoeplecfg 'f16 'mse 64 32 32 256 1 1 0))
+         (vx (let* (((d0 !f32-vec) (f32-vec-make (fx* 64 32) 0.0))
+                    ((d1 !f32-vec) (put d0 0 0.00006103515625)))
+               (put d1 33 256.0)))
+         (vwe (let* (((d0 !f32-vec) (f32-vec-make (fx* 32 32) 0.0))
+                     ((d1 !f32-vec) (put d0 0 1.0)))
+                (put d1 33 1.0)))
+         (vwg (f32-vec-make 32 0.0))
+         (vwt0 (let* (((d0 !f32-vec) (f32-vec-make (fx* 256 32) 0.0))
+                      ((d1 !f32-vec) (put d0 0 0.00048828125)))
+                 (put d1 33 256.0)))
+         (vwt1 (let* (((d0 !f32-vec) (f32-vec-make 256 0.0))
+                      ((d1 !f32-vec) (put d0 0 32768.0)))
+                 (put d1 1 0.5)))
+         (hx (upload-dt! sess vx 'f16)) (htgt (ok "h1-tgt" (rt/rt-upload-f32 sess (f32-vec-make 64 0.0))))
+         (htw (ok "h1-tw" (rt/rt-upload-f32 sess (f32-vec-make 1 1.0))))
+         (hwe (upload-dt! sess vwe 'f16)) (hwg (upload-dt! sess vwg 'f16))
+         (hwt0 (upload-dt! sess vwt0 'f16)) (hwt1 (upload-dt! sess vwt1 'f16))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (hb (ok "h1-bt" (ple/mmoe-ple-train-plan-compile!
+                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                           c trefs 7)))
+         (hp (ok "h1-pt" (ple/mmoe-ple-packed-train-plan-compile!
+                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                           c trefs 7)))
+         (tins (list hx htgt htw hwe hwg hwt0 hwt1))
+         (ob (run-plan! sess hb tins)) (op (run-plan! sess hp tins))
+         (blog (download-dt! sess (at ob 1) 'f16)) (plog (download-dt! sess (at op 1) 'f16))
+         (b0 (f64 (f32-vec-ref blog 0))) (p0 (f64 (f32-vec-ref plog 0)))
+         (b1 (f64 (f32-vec-ref blog 1))) (p1 (f64 (f32-vec-ref plog 1))))
+    (free-all! sess ob) (free-all! sess op)
+    (free-plan! sess hb) (free-plan! sess hp)
+    (free-all! sess tins)
+    (check (cat "tower01-roundtrip underflow baseline==0 got=" (str b0)) (f64= b0 0.0))
+    (check (cat "tower01-roundtrip underflow packed==0 got=" (str p0)) (f64= p0 0.0))
+    (check (cat "tower01-roundtrip overflow baseline==+Inf got=" (str b1)) (f64> b1 1.0e30))
+    (check (cat "tower01-roundtrip overflow packed==+Inf got=" (str p1)) (f64> p1 1.0e30))
+    t))
+
+;; Fills a contiguous range [i, hi) of a unique f32-vec with val.
+(def- fill-f32-range! ((v !f32-vec) (i i64) (hi i64) (val f64)) -> !f32-vec
+  (if (fx>= i hi) v
+    (let (((v1 !f32-vec) (put v i val)))
+      (fill-f32-range! v1 (fx+ i 1) hi val))))
+
+;; Regression (splitk-f16-cancellation): verifies 16-bit Split-K d_w_t0 accumulates in FP32 and casts once:
+;; f16, T=1, B=2052, D=5, TW=3 with 4-split partials (+65536, -65536, 256, 0) -> d_w_t0[0] == 256 (NOT NaN).
+(def- test-splitk-f16-cancellation! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (ple/make-mmoeplecfg 'f16 'mse 2052 1 5 3 1 1 0))
+         (vx (let* (((d0 !f32-vec) (f32-vec-make 2052 0.0))
+                    ((d1 !f32-vec) (fill-f32-range! d0 0 512 8.0))
+                    ((d2 !f32-vec) (fill-f32-range! d1 513 1025 8.0)))
+               (fill-f32-range! d2 1026 1028 8.0)))
+         (vt (let* (((d0 !f32-vec) (f32-vec-make 2052 0.0))
+                    ((d1 !f32-vec) (fill-f32-range! d0 0 512 -8.0))
+                    ((d2 !f32-vec) (fill-f32-range! d1 513 1025 24.0)))
+               (fill-f32-range! d2 1026 1028 -8.0)))
+         (vwe (let (((d0 !f32-vec) (f32-vec-make 5 0.0))) (put d0 0 1.0)))
+         (vwg (f32-vec-make 1 0.0))
+         (vwt0 (let (((d0 !f32-vec) (f32-vec-make 15 0.0))) (put d0 0 1.0)))
+         (vwt1 (let (((d0 !f32-vec) (f32-vec-make 3 0.0))) (put d0 0 1.0)))
+         (hx (upload-dt! sess vx 'f16)) (htgt (ok "h2-tgt" (rt/rt-upload-f32 sess vt)))
+         (htw (ok "h2-tw" (rt/rt-upload-f32 sess (f32-vec-make 1 1026.0))))
+         (hwe (upload-dt! sess vwe 'f16)) (hwg (upload-dt! sess vwg 'f16))
+         (hwt0 (upload-dt! sess vwt0 'f16)) (hwt1 (upload-dt! sess vwt1 'f16))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (hb (ok "h2-bt" (ple/mmoe-ple-train-plan-compile!
+                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                           c trefs 7)))
+         (hp (ok "h2-pt" (ple/mmoe-ple-packed-train-plan-compile!
+                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                           c trefs 7)))
+         (tins (list hx htgt htw hwe hwg hwt0 hwt1))
+         (ob (run-plan! sess hb tins)) (op (run-plan! sess hp tins))
+         (bdwt0 (download-dt! sess (at ob 6) 'f16)) (pdwt0 (download-dt! sess (at op 6) 'f16))
+         (b0 (f64 (f32-vec-ref bdwt0 0))) (p0 (f64 (f32-vec-ref pdwt0 0))))
+    (free-all! sess ob) (free-all! sess op)
+    (free-plan! sess hb) (free-plan! sess hp)
+    (free-all! sess tins)
+    (check (cat "splitk-f16-cancellation baseline d_w_t0[0]==256 got=" (str b0)) (f64= b0 256.0))
+    (check (cat "splitk-f16-cancellation packed d_w_t0[0]==256 got=" (str p0)) (f64= p0 256.0))
+    t))
 
 ;; Runs Gate 2a parity suite across MMoE/PLE, f32/bf16/f16, BCE/MSE, odd/aligned/limit/multi-CTA, NaN, scalar fallback.
 (def- gate2a-parity! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -1187,6 +1311,8 @@
   (test-packed-cell! sess "mmoe-bf16-t01t-multi" (ple/make-mmoeplecfg 'bf16 'bce 320 64 256 256 4 4 0) 144)
   (test-packed-cell! sess "mmoe-bf16-b2048-sk4" (ple/make-mmoeplecfg 'bf16 'bce 2048 32 128 256 2 4 0) 145)
   (test-packed-cell! sess "mmoe-f16-b2052-sk4-odd" (ple/make-mmoeplecfg 'f16 'mse 2052 32 64 96 2 4 0) 146)
+  (test-tower01-roundtrip! sess)
+  (test-splitk-f16-cancellation! sess)
   (test-nan-inf-packed! sess)
   (test-nan-in-x-dt! sess 'f32)
   (test-nan-in-x-dt! sess 'bf16)

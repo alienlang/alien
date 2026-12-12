@@ -1583,7 +1583,8 @@
                      (cons (str plan-id) (cons (str (car ins)) (append (cdr ins) tail))))))))
       (parse-batch-handles (rt-rpc-framed sess id-str (string-join tokens " ")))))
 
-  ;; Queues a precompiled daemon plan asynchronously without joining the GPU stream.
+  ;; Requests asynchronous replay of a precompiled daemon plan when eligible; the daemon may
+  ;; still join synchronously, so callers must call rt-sync before treating a reply as GPU completion.
   (def rt-plan-run-async ((sess RtSession)
                           (plan-id i64)
                           (in-hs (list i64))
