@@ -1961,7 +1961,7 @@ func xaAirRaBridgeBuildUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ops
 						return []any{alSym("fixed"), cloReg}
 					} else if alTruthy(callP) {
 						if alEq(rk, alSym("fp")) {
-							if (fidx < 8) {
+							if ((fidx < 8) && (fidx < xaListLen(tfp))) {
 								return []any{alSym("fixed"), nth(fidx, tfp)}
 							} else {
 								return alSym("fp")
@@ -2040,7 +2040,7 @@ func xaAirRaBridgeBuildDefs(dvids any, idx any, vrepM any, opstr any, target any
 				return []any{alSym("tied"), 0}
 			} else if (alTruthy(callP) || alTruthy(retP)) {
 				if alEq(rk, alSym("fp")) {
-					if (fidx < 8) {
+					if ((fidx < 8) && (fidx < xaListLen(tfp))) {
 						return []any{alSym("fixed"), nth(fidx, tfp)}
 					} else {
 						return alSym("fp")
@@ -2392,8 +2392,18 @@ func xaAirRaBridgeCatchStepInsts(insts any, i any, n any, bmap any, cstk any, ab
 				nil,
 			)
 		} else {
-			callP := xaAirVAnyCallOpP(opstr)
-			if (alTruthy(callP) && pairp(cstk)) {
+			throwP := alOr(
+				xaAirVAnyCallOpP(opstr),
+				func() any {
+					return alOr(
+						xaAirRaBridgeIsHGcOpP(opstr),
+						func() any {
+							return (alEqual(opstr, "h.arena.enter") || alEqual(opstr, "h.arena.exit"))
+						},
+					)
+				},
+			)
+			if (alTruthy(throwP) && pairp(cstk)) {
 				if alTruthy(pushedFull) {
 					return xaAirRaBridgeCatchStepInsts(insts, alWrap((i + 1)), n, bmap, cstk, abnAcc, htargetsAcc, true)
 				} else {
@@ -2490,7 +2500,7 @@ func xaAirRaBridgeCatchWl(q any, vis any, blocks any, bmap any, cstkIn any, abnE
 		stk1 := nth(0, sr)
 		abn0 := nth(1, sr)
 		htargets := nth(2, sr)
-		abn2 := func() any { if (pairp(stk1) && alEqual(tmOp, "h.catch-ret")) { return xaAppendFast(stk1, abn0) }; return abn0 }()
+		abn2 := func() any { if (pairp(stk1) && (alEqual(tmOp, "h.catch-ret") || alEqual(tmOp, "trap"))) { return xaAppendFast(stk1, abn0) }; return abn0 }()
 		abnM1 := func() any { if (abn2 == nil) { return abnEdgesM }; return alPut(abnEdgesM, bid, xaAirRaIsetFromList(abn2)) }()
 		succs := xaAirRaBridgeCatchSuccs(blocks, blk, bmap)
 		pr1 := xaAirRaBridgeCatchWlPush(succs, stk1, cstkIn, q1, vis)

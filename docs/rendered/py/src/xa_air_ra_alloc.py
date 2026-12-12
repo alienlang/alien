@@ -2331,7 +2331,8 @@ def xa_air_ra_ae_post_abn_suf(minsts, i, n, cstk, ce_rem, abn_acc):
             return xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cons(hid, cstk), ce_next, cons(hid, abn_acc))
         elif (not al_num_eq((fl & 128), 0)):
             return xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, (tail(cstk) if pairp(cstk) else None), ce_next, abn_acc)
-        elif (pairp(cstk) and ((not al_num_eq((fl & 2), 0)) or al_equal(mi[0], "h.catch-ret"))):
+        elif (pairp(cstk) and
+            ((not al_num_eq((fl & 19), 0)) or al_equal(mi[0], "h.catch-ret") or al_equal(mi[0], "trap"))):
             return xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cstk, ce_next, xa_append_fast(cstk, abn_acc))
         else:
             return xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cstk, ce_next, abn_acc)

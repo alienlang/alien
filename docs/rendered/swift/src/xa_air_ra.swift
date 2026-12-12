@@ -1729,7 +1729,7 @@ func xaAirRaBridgeBuildUsesRaw(_ rawArgs: Any?, _ rawIdx: Any?, _ vmap: Any?, _ 
                         return ["fixed", cloReg]
                     } else if callP != nil {
                         if rk == "fp" {
-                            if fidx < 8 {
+                            if (fidx < 8 && fidx < xaListLen(tfp)) {
                                 return ["fixed", nth(fidx, tfp)]
                             } else {
                                 return "fp"
@@ -1799,7 +1799,7 @@ func xaAirRaBridgeBuildDefs(_ dvids: Any?, _ idx: Any?, _ vrepM: Any?, _ opstr: 
                 return ["tied", 0]
             } else if (callP != nil || retP != nil) {
                 if rk == "fp" {
-                    if fidx < 8 {
+                    if (fidx < 8 && fidx < xaListLen(tfp)) {
                         return ["fixed", nth(fidx, tfp)]
                     } else {
                         return "fp"
@@ -2099,8 +2099,11 @@ func xaAirRaBridgeCatchStepInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bmap: An
                 nil
             )
         } else {
-            let callP = xaAirVAnyCallOpP(opstr)
-            if (callP != nil && pairp(cstk)) {
+            let throwP = (xaAirVAnyCallOpP(opstr) != nil ||
+                xaAirRaBridgeIsHGcOpP(opstr) != nil ||
+                opstr == "h.arena.enter" ||
+                opstr == "h.arena.exit")
+            if (throwP != nil && pairp(cstk)) {
                 if pushedFull != nil {
                     return xaAirRaBridgeCatchStepInsts(insts, i + 1, n, bmap, cstk, abnAcc, htargetsAcc, true)
                 } else {
@@ -2179,7 +2182,7 @@ func xaAirRaBridgeCatchWl(_ q: Any?, _ vis: Any?, _ blocks: Any?, _ bmap: Any?, 
         let stk1 = nth(0, sr)
         let abn0 = nth(1, sr)
         let htargets = nth(2, sr)
-        let abn2 = ((pairp(stk1) && tmOp == "h.catch-ret") ? xaAppendFast(stk1, abn0) : abn0)
+        let abn2 = ((pairp(stk1) && (tmOp == "h.catch-ret" || tmOp == "trap")) ? xaAppendFast(stk1, abn0) : abn0)
         let abnM1 = (abn2 == nil ? abnEdgesM : abnEdgesM.merging([bid: xaAirRaIsetFromList(abn2)]) { _, new in new })
         let succs = xaAirRaBridgeCatchSuccs(blocks, blk, bmap)
         let pr1 = xaAirRaBridgeCatchWlPush(succs, stk1, cstkIn, q1, vis)
