@@ -280,11 +280,29 @@
 ;; Contiguous lowercase hex of bytes.
 (def- bytes->hexc ((b str)) -> str (bytes-concat (bytes-hex-loop b 0 (len b) nil)))
 
+;; Verify Q8_0 quantizer propagates NaN/Inf to non-finite F16 scales and handles subnormals without overflowing roundf.
+(def- check-q8-nonfinite () -> (list str)
+  (let* ((qnan 2143289344)
+         (pinf 2139095040)
+         (one 1065353216)
+         (subn 1)
+         (z30 (rep-int 30 0))
+         (q-mix-nan (st/q8-0-quantize-row (words->bytes (cons one (cons qnan z30))) 0 1))
+         (q-all-nan (st/q8-0-quantize-row (words->bytes (rep-int 32 qnan)) 0 1))
+         (q-mix-inf (st/q8-0-quantize-row (words->bytes (cons one (cons pinf z30))) 0 1))
+         (q-inf-nan (st/q8-0-quantize-row (words->bytes (cons pinf (cons qnan z30))) 0 1))
+         (q-subn (st/q8-0-quantize-row (words->bytes (cons subn (cons (fxor subn 2147483648) z30))) 0 1))
+         (b1 (if (and (not (st/q8-0-scales-finite-p q-mix-nan)) (fx= (ad/u16 q-mix-nan 0) 32256)) nil (list "mix-nan")))
+         (b2 (if (and (not (st/q8-0-scales-finite-p q-all-nan)) (fx= (ad/u16 q-all-nan 0) 32256)) b1 (cons "all-nan" b1)))
+         (b3 (if (and (not (st/q8-0-scales-finite-p q-mix-inf)) (fx= (ad/u16 q-mix-inf 0) 31744)) b2 (cons "mix-inf" b2)))
+         (b4 (if (and (not (st/q8-0-scales-finite-p q-inf-nan)) (fx= (ad/u16 q-inf-nan 0) 32256)) b3 (cons "inf-nan" b3))))
+    (if (st/q8-0-scales-finite-p q-subn) b4 (cons "subnormal" b4))))
+
 ;; The Q8_0 golden suite.
 (def- check-q8-golden () -> i64 !io
-  (let ((bad (q8-bad (q8-golden) 0 nil)))
+  (let ((bad (append (q8-bad (q8-golden) 0 nil) (check-q8-nonfinite))))
     (if (null bad)
-      (progn (print "[PASS] vision Q8_0 quantizer: 5 GGUF reference blocks (incl. roundf(63.5) = 64 and a zero block) match an independent numpy oracle") 0)
+      (progn (print "[PASS] vision Q8_0 quantizer: 5 GGUF reference blocks (incl. roundf(63.5) = 64 and a zero block) + NaN/Inf/subnormal checks match oracle") 0)
       (progn (print-err (cat "[FAIL] vision Q8_0 quantizer golden blocks: " (string-join bad "; "))) 1))))
 
 ;; Indices of golden blocks the quantizer gets wrong.

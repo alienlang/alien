@@ -703,8 +703,8 @@
                 (non-pure-dependency (cons (cadr node) rest) (put seen id t)))
                (t (non-pure-dependency rest seen)))))))))
 
-  ;; Encodes sorted tensor entries into JSON header fragments, binary payload chunks, total data bytes, and header wire
-  ;; length, failing fast before escaping or packing when header or total output would exceed the 64 MiB string ceiling.
+  ;; Encodes sorted tensor entries in a strictly self-tail-recursive loop (O(1) stack), failing fast before
+  ;; escaping or packing when header or total output would exceed the 64 MiB string ceiling.
   (def- encode-tensors-loop ((keys (list str))
                              (tmap (map str any))
                              (off i64)
@@ -715,7 +715,10 @@
     (if (null keys)
       (ok (list (reverse hdr-acc) (reverse bin-acc) off hdr-bytes))
       (let* ((k (car keys))
-             (tval (map-get tmap k)))
+             (tval (map-get tmap k))
+             (dep (if (and (ten/tensor-p tval) (not (ten/tensor-is-pure-p tval)))
+                    (non-pure-dependency (list tval) (map))
+                    nil)))
         (cond
           ((fx= (len k) 0)
            (err "safetensors-encode: tensor name cannot be empty"))
@@ -723,23 +726,24 @@
            (err "safetensors-encode: tensor name cannot be __metadata__"))
           ((not (ten/tensor-p tval))
            (err (cat "safetensors-encode: value is not a Tensor for key " (err-key k))))
-          ((not (ten/tensor-is-pure-p tval))
-           (let ((dep (non-pure-dependency (list tval) (map))))
-             (cond
-               ((eq dep 'rt)
-                (err (cat "safetensors-encode: evaluate and download runtime-backed tensor before encoding key " (err-key k))))
-               ((eq dep 'sym)
-                (err (cat "safetensors-encode: cannot encode symbolic tensor for key " (err-key k))))
-               (t (encode-one-tensor k tval keys tmap off hdr-bytes hdr-acc bin-acc)))))
-          (t (encode-one-tensor k tval keys tmap off hdr-bytes hdr-acc bin-acc))))))
+          ((eq dep 'rt)
+           (err (cat "safetensors-encode: evaluate and download runtime-backed tensor before encoding key " (err-key k))))
+          ((eq dep 'sym)
+           (err (cat "safetensors-encode: cannot encode symbolic tensor for key " (err-key k))))
+          (t
+           (let ((one (encode-one-tensor k tval off hdr-bytes)))
+             (if (not (ok-p one))
+               one
+               (let ((r (cdr one)))
+                 (encode-tensors-loop (cdr keys) tmap (nth 0 r) (nth 1 r)
+                                      (cons (nth 2 r) hdr-acc) (cons (nth 3 r) bin-acc))))))))))
 
   ;; Returns t iff every dimension in a tensor shape is non-negative.
   (def- shape-nonneg-p ((xs (list i64))) -> bool
     (or (null xs) (and (fx>= (car xs) 0) (shape-nonneg-p (cdr xs)))))
 
-  ;; Validates rank, dtype, and 64 MiB header/output budget for one tensor entry, then packs its payload and continues.
-  (def- encode-one-tensor ((k str) (tval ten/Tensor) (keys (list str)) (tmap (map str any)) (off i64)
-                           (hdr-bytes i64) (hdr-acc (list str)) (bin-acc (list str))) -> (pair sym any)
+  ;; Validates rank, dtype, and 64 MiB header/output budget for one tensor entry, returning (ok . (end next-hdr entry bytes)).
+  (def- encode-one-tensor ((k str) (tval ten/Tensor) (off i64) (hdr-bytes i64)) -> (pair sym any)
     (if (fx> (ten/tensor-rank tval) (max-tensor-rank))
       (err (cat "safetensors-encode: tensor rank exceeds 8 for key " (err-key k)))
       (let* ((dt (ten/tensor-dtype tval))
@@ -777,10 +781,7 @@
                        ((fx> (fx+ (fx+ 8 hlen) end) (max-header-bytes))
                         (err "safetensors-encode: output exceeds 64 MiB limit"))
                        (t
-                        (let ((bstr (pack-tensor-bytes dt tval))
-                              (entry (cat (json-quote k) tail)))
-                          (encode-tensors-loop (cdr keys) tmap end (fx- raw-hlen 2)
-                                               (cons entry hdr-acc) (cons bstr bin-acc)))))))))))))))
+                        (ok (list end (fx- raw-hlen 2) (cat (json-quote k) tail) (pack-tensor-bytes dt tval)))))))))))))))
 
   ;; Joins a list of strings with a single comma separator.
   (def- join-comma-loop ((xs (list str)) (first bool) (acc (list str))) -> str

@@ -570,6 +570,30 @@
         (assert-eq (cat label " " (symbol-to-string arch) " 0 spill loads") 0 (ta/ptxasstats-spill-loads ps))
         t))))
 
+;; Verify quant.aln overflow guards for ggml_q8_0/q4_0/q4_g32 and wrap-free quant-packed-extents.
+(def- test-quant-overflow-regressions! ((sess rt/RtSession) (wh i64)) -> bool (!io !fs !net !try)
+  (let* ((max-fx 1152921504606846975)
+         ;; n=46116860184273879, k=32: 20*n <= max-fx < 34*n (catches ggml_q8_0 20 vs 34 byte formula bug).
+         (n-ggml-edge 46116860184273879)
+         (k-huge 1152921504606846944)
+         (qw8 (qnt/make-quantweight 'ggml_q8_0 max-fx 32 32 1 2 100))
+         (qw4 (qnt/make-quantweight 'ggml_q4_0 max-fx 32 32 1 2 100))
+         (e8 (qnt/quant-packed-extents qw8))
+         (e4 (qnt/quant-packed-extents qw4)))
+    (assert-eq "ggml_q8_0 extents huge-n u8" 36893488147419103232 (list-nth e8 1))
+    (assert-eq "ggml_q8_0 extents huge-n f16" 1152921504606846976 (list-nth e8 3))
+    (assert-eq "ggml_q4_0 extents huge-n u8" 18446744073709551616 (list-nth e4 1))
+    (assert-eq "ggml_q4_0 extents huge-n f16" 1152921504606846976 (list-nth e4 3))
+    (assert-err "quantize-weight! ggml_q8_0 overflow edge"
+                (qnt/quantize-weight! sess 'ggml_q8_0 wh n-ggml-edge 32))
+    (assert-err "quantize-weight! q4_g32 huge-k wrap"
+                (qnt/quantize-weight! sess 'q4_g32 wh 2 k-huge))
+    (assert-err "quant-ggml-from-raw! ggml_q8_0 overflow"
+                (qnt/quant-ggml-from-raw! sess 'ggml_q8_0 wh n-ggml-edge 32 0))
+    (assert-err "quant-ggml-from-raw! ggml_q4_0 overflow"
+                (qnt/quant-ggml-from-raw! sess 'ggml_q4_0 wh max-fx 32 0))
+    t))
+
 ;; Verify quant.aln error-path cleanup and Bug #4 bias validation, plus triton.aln Q4/Q8/Paged edge cases.
 (def- test-quant-and-triton-adversarial! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   ;; 3a. quant.aln tests on live native daemon.
@@ -579,6 +603,7 @@
           (xa-try
             (lambda ()
               (let* ((wh4x32 (assert-ok "up w4x32" (rt/rt-upload-f32 sess (const-f32-vec 128 0.5))))
+                     (_ovf (test-quant-overflow-regressions! sess wh4x32))
                      (wh1x8 (assert-ok "up w1x8" (rt/rt-upload-f32 sess (const-f32-vec 8 0.5))))
                      (wh-nan (assert-ok "up nan" (rt/rt-upload-f32 sess (list->f32-vec (list 1.0 (num/f64-nan) 2.0 3.0)))))
                      (wh-i32 (assert-ok "up i32" (rt/rt-upload-i32 sess (i32-vec-make 16 1))))
