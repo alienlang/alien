@@ -647,54 +647,51 @@
                        (if (fx> full n) (cons full t) (cons (fx+ n 1) nil))))))))
             (cons (fx+ n 1) nil))))))
 
-  ;; Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
-  ;; socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
-  (def- resp-attempt ((fd i64) (chunks (list str)) (total i64) (last i64) (need i64) (exact bool) (deadline i64) (drained bool))
+  ;; Self-tail-recursive RESP read/decode loop: reads without overshooting exact frame ends or the 16 MiB
+  ;; cap, and attempts decode on exact-length hits, drained reads, buffer cap, or 2x growth (O(1) stack).
+  (def- resp-fill ((fd i64) (chunks (list str)) (total i64) (last i64) (need i64) (exact bool) (deadline i64)
+                   (blocking bool) (try-now bool))
       -> (Result (pair RespVal (pair str i64)) str) !io
-    (if (or (and (fx>= total need) (or exact drained (fx>= total (fx* 2 last))))
-            (fx>= total 16842768))
-      (let ((joined (join-chunks chunks)))
-        (match (resp-decode-at joined 0)
-          ((Ok p) (Ok (cons (car p) (cons joined (cdr p)))))
-          ((Err e)
-           (if (err-incomplete-p e)
-             (if (fx>= total 16842768)
-               (Err "limit: RESP frame buffer exceeded 16 MiB")
-               (let ((np (resp-need joined)))
-                 (resp-fill fd (list joined) total total (car np) (cdr np) deadline t)))
-             (Err e)))))
-      (resp-fill fd chunks total last need exact deadline drained)))
-
-  ;; Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
-  ;; frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
-  (def- resp-fill ((fd i64) (chunks (list str)) (total i64) (last i64) (need i64) (exact bool) (deadline i64) (blocking bool))
-      -> (Result (pair RespVal (pair str i64)) str) !io
-    (let* ((tmo (if blocking (remaining-ms deadline) 0))
-           (rem-cap (fx- 16842768 total))
-           (rem-exact (if (and exact (fx> need total)) (fx- need total) rem-cap))
-           (want0 (if (fx< rem-exact rem-cap) rem-exact rem-cap))
-           (want
-             (cond
-               ((fx> want0 65536) 65536)
-               ((fx< want0 1) 1)
-               (t want0))))
-      (if (and blocking (fx<= tmo 0))
-        (Err "io: Redis request deadline exceeded")
-        (let ((chunk (net/acr-tcp-read-opt fd want tmo)))
-          (cond
-            ((null chunk)
-             (if blocking
-               (Err "io: TCP read timeout or error")
-               (resp-attempt fd chunks total last need exact deadline t)))
-            ((fx= (len chunk) 0)
-             (let ((joined (join-chunks chunks)))
-               (match (resp-decode-at joined 0)
-                 ((Ok p) (Ok (cons (car p) (cons joined (cdr p)))))
-                 ((Err e)
-                  (if (err-incomplete-p e) (Err "io: unexpected EOF from Redis server") (Err e))))))
-            (t
-             (let ((nt (fx+ total (len chunk))))
-               (resp-attempt fd (cons chunk chunks) nt last need exact deadline nil))))))))
+    (if try-now
+      (if (or (and (fx>= total need) (or exact blocking (fx>= total (fx* 2 last))))
+              (fx>= total 16842768))
+        (let ((joined (join-chunks chunks)))
+          (match (resp-decode-at joined 0)
+            ((Ok p) (Ok (cons (car p) (cons joined (cdr p)))))
+            ((Err e)
+             (if (err-incomplete-p e)
+               (if (fx>= total 16842768)
+                 (Err "limit: RESP frame buffer exceeded 16 MiB")
+                 (let ((np (resp-need joined)))
+                   (resp-fill fd (list joined) total total (car np) (cdr np) deadline t nil)))
+               (Err e)))))
+        (resp-fill fd chunks total last need exact deadline blocking nil))
+      (let* ((tmo (if blocking (remaining-ms deadline) 0))
+             (rem-cap (fx- 16842768 total))
+             (rem-exact (if (and exact (fx> need total)) (fx- need total) rem-cap))
+             (want0 (if (fx< rem-exact rem-cap) rem-exact rem-cap))
+             (want
+               (cond
+                 ((fx> want0 65536) 65536)
+                 ((fx< want0 1) 1)
+                 (t want0))))
+        (if (and blocking (fx<= tmo 0))
+          (Err "io: Redis request deadline exceeded")
+          (let ((chunk (net/acr-tcp-read-opt fd want tmo)))
+            (cond
+              ((null chunk)
+               (if blocking
+                 (Err "io: TCP read timeout or error")
+                 (resp-fill fd chunks total last need exact deadline t t)))
+              ((fx= (len chunk) 0)
+               (let ((joined (join-chunks chunks)))
+                 (match (resp-decode-at joined 0)
+                   ((Ok p) (Ok (cons (car p) (cons joined (cdr p)))))
+                   ((Err e)
+                    (if (err-incomplete-p e) (Err "io: unexpected EOF from Redis server") (Err e))))))
+              (t
+               (let ((nt (fx+ total (len chunk))))
+                 (resp-fill fd (cons chunk chunks) nt last need exact deadline nil t)))))))))
 
   ;; Read one complete RESP frame at cursor cur (buffer . offset). Frames already buffered decode in
   ;; place without copying; otherwise the unread tail is compacted once and more bytes are read.
@@ -707,7 +704,7 @@
          (if (err-incomplete-p e)
            (let* ((rest (if (fx= pos 0) buf (sub buf pos (len buf))))
                   (np (resp-need rest)))
-             (resp-fill fd (list rest) (len rest) (len rest) (car np) (cdr np) deadline t))
+             (resp-fill fd (list rest) (len rest) (len rest) (car np) (cdr np) deadline t nil))
            (Err e))))))
 
   ;; Read the reply to one command, skipping (at most RESP-MAX-PUSH-SKIP) out-of-band RESP3 Push frames
