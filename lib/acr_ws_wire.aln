@@ -266,23 +266,40 @@
                  (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126))
              (header-name-loop s (fx+ i 1) end)))))
 
-  ;; Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-  ;; Reject obs-fold, invalid field names, and control bytes in values.
-  (def parse-headers-loop ((raw str) (pos i64) (n i64) (acc (map str str))) -> (? (map str str))
-    (if (fx>= pos n)
+  ;; Join collected per-header value fragments in wire order into acc in O(N) total time.
+  (def- join-header-frags ((frags (map str (list str))) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks)
       acc
-      (let* ((crlf (string-find raw "\r\n" pos))
-             (eol (if (fx>= crlf 0) crlf n))
-             (next-pos (if (fx>= crlf 0) (fx+ crlf 2) n))
-             (colon (bytes-find-byte raw pos 58)))
+      (let* ((k (car ks))
+             (vals (get frags k))
+             (joined (if (null (cdr vals)) (car vals) (string-join (reverse vals) ", ")))
+             (v1 (if (has acc k) (cat (get acc k) ", " joined) joined)))
+        (join-header-frags frags (cdr ks) (put acc k v1)))))
+
+  ;; Scan header lines within raw[pos..n) into reversed per-key value lists without crossing bound n.
+  (def- parse-headers-frags ((raw str) (pos i64) (n i64) (frags (map str (list str)))) -> (? (map str (list str)))
+    (if (fx>= pos n)
+      frags
+      (let* ((crlf0 (string-find raw "\r\n" pos))
+             (has-crlf (and (fx>= crlf0 0) (fx< crlf0 n)))
+             (eol (if has-crlf crlf0 n))
+             (next-pos (if has-crlf (fx+ crlf0 2) n))
+             (colon (bytes-find-byte-in raw pos eol 58)))
         (if (or (fx<= colon pos) (fx>= colon eol)
                 (not (header-name-loop raw pos colon))
                 (not (no-ctl-loop raw (fx+ colon 1) eol)))
           nil
           (let* ((k (ascii-lower (sub raw pos colon)))
                  (v (trim-ows (sub raw (fx+ colon 1) eol)))
-                 (v1 (if (has acc k) (cat (get acc k) ", " v) v)))
-            (parse-headers-loop raw next-pos n (put acc k v1)))))))
+                 (prev (if (has frags k) (get frags k) nil)))
+            (parse-headers-frags raw next-pos n (put frags k (cons v prev))))))))
+
+  ;; Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+  ;; Reject obs-fold, invalid field names, and control bytes in values without reading past n.
+  (def parse-headers-loop ((raw str) (pos i64) (n i64) (acc (map str str))) -> (? (map str str))
+    (let* ((lim (let ((rlen (len raw))) (if (fx< n rlen) n rlen)))
+           (frags (parse-headers-frags raw pos lim (map))))
+      (if (null frags) nil (join-header-frags frags (map-keys frags) acc))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. RFC 6455 Wire Frame Encoding & Decoding (Masking, 7/16/64-bit Lengths)
