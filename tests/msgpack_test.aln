@@ -345,6 +345,31 @@
                    (_ nil))))
            (_ nil)))))
 
+;; Builds a flat n-element MpVal nil list.
+(def- flat-mp-nils ((n i64) (acc (list mp/MpVal))) -> (list mp/MpVal)
+  (if (fx<= n 0) acc (flat-mp-nils (fx- n 1) (cons (mp/mp-nil) acc))))
+
+;; Builds a flat n-entry string-keyed MpVal map entry list.
+(def- flat-mp-entries ((n i64) (acc (list (pair mp/MpVal mp/MpVal)))) -> (list (pair mp/MpVal mp/MpVal))
+  (if (fx<= n 0) acc
+    (let ((k (match (mp/mp-str (cat "k" (str n))) ((res/Ok v) v) (_ (mp/mp-nil)))))
+      (flat-mp-entries (fx- n 1) (cons (cons k (mp/mp-nil)) acc)))))
+
+;; Builds a flat n-entry native JSON map.
+(def- flat-jmap ((n i64) (acc (map str i64))) -> (map str i64)
+  (if (fx<= n 0) acc (flat-jmap (fx- n 1) (put acc (cat "k" (str n)) n))))
+
+;; Verifies O(1)-stack JSON bridge and map encoding on 4000-item flat containers (Wasm32 --wasm-no-tail-call).
+(def- wide-flat-o1-stack? () -> bool
+  (let* ((a (match (mp/mp-array (flat-mp-nils 4000 nil)) ((res/Ok v) v) (_ (mp/mp-nil))))
+         (m (match (mp/mp-map (flat-mp-entries 4000 nil)) ((res/Ok v) v) (_ (mp/mp-nil))))
+         (jm (flat-jmap 4000 (map)))
+         (low-d (mp/mpopts-with-max-depth (mp/mp-default-opts) 32)))
+    (and (res/ok-p (mp/mp-to-json a))
+         (res/ok-p (mp/mp-to-json m))
+         (res/ok-p (mp/mp-from-json jm))
+         (res/ok-p (mp/mp-encode-opts m low-d)))))
+
 ;; Returns the success marker only after every pure conformance section passes.
 (def main () -> str
   (cond
@@ -361,4 +386,5 @@
     ((not (json?)) "FAIL json bridge")
     ((not (fast-path-regressions?)) "FAIL fast-path regressions")
     ((not (depth128-parity?)) "FAIL depth-128 Wasm32 parity")
+    ((not (wide-flat-o1-stack?)) "FAIL wide-flat O(1)-stack Wasm32 parity")
     (t "ALL_TESTS_PASSED")))
