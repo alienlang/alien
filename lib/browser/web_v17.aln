@@ -647,9 +647,10 @@
     (if (fx<= matches 0)
       -1
       (let* ((c (if (or (fx< cur 0) (fx>= cur matches)) 0 cur))
-             (d (fxmod delta matches))
-             (raw (fxmod (fx+ (fx+ c d) matches) matches)))
-        (if (fx< raw 0) (fx+ raw matches) raw))))
+             (d0 (fxmod delta matches))
+             (d (if (fx< d0 0) (fx+ d0 matches) d0))
+             (rem (fx- matches c)))
+        (if (fx< d rem) (fx+ c d) (fx- d rem)))))
 
   ;; --- 6. Combined Live V16+V17 Render Budget (`#80`) & Rule 14 GIF Guard (`#81`) ---
 

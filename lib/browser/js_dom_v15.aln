@@ -419,6 +419,31 @@
              (if (fx> v 65535) nil (valid-port-go s (fx+ i 1) n v)))
            nil)))))
 
+  (def- host-bad-byte? ((b i64)) -> bool
+    (or (fx<= b 32) (fx= b 127) (fx= b 34) (fx= b 35) (fx= b 37) (fx= b 39)
+        (fx= b 47) (fx= b 58) (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 64)
+        (fx= b 91) (fx= b 92) (fx= b 93) (fx= b 94) (fx= b 96) (fx= b 123)
+        (fx= b 124) (fx= b 125)))
+
+  (def- host-clean-go? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((host-bad-byte? (byte s i)) nil)
+      (t (host-clean-go? s (fx+ i 1) n))))
+
+  (def- ipv6-body-ok? ((s str) (i i64) (end i64) (has-colon bool)) -> bool
+    (if (fx>= i end)
+      has-colon
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 58) (ipv6-body-ok? s (fx+ i 1) end t))
+          ((or (fx= b 46) (fx>= (hex-val b) 0)) (ipv6-body-ok? s (fx+ i 1) end has-colon))
+          (t nil)))))
+
+  (def- tuple-origin-scheme? ((scheme str)) -> bool
+    (or (equal scheme "http") (equal scheme "https") (equal scheme "ws")
+        (equal scheme "wss") (equal scheme "ftp")))
+
   (def v15-url-parse ((input str) (base str)) -> (res/Result ParsedUrl str)
     (let* ((s0 (trim-s input))
            (full
@@ -453,6 +478,7 @@
                (is-v6 (and (fx> (len auth) 0) (fx= (byte auth 0) 91)))
                (rb (if is-v6 (bytes-find-byte auth 0 93) -1))
                (v6-bad (and is-v6 (or (fx< rb 2)
+                                      (not (ipv6-body-ok? auth 1 rb nil))
                                       (and (fx< (fx+ rb 1) (len auth))
                                            (not (fx= (byte auth (fx+ rb 1)) 58))))))
                (col (if is-v6
@@ -460,17 +486,22 @@
                       (bytes-find-byte auth 0 58)))
                (host (lower-s (if (fx< col 0) auth (sub auth 0 col))))
                (port (if (fx< col 0) "" (sub auth (fx+ col 1) (len auth))))
-               (orig (cat proto "//" host (if (fx> (len port) 0) (cat ":" port) "")))
-               (href (cat orig path search hash)))
+               (host-ok (if is-v6 (not v6-bad) (and (fx> (len host) 0) (host-clean-go? host 0 (len host)))))
+               (auth-canon (cat proto "//" host (if (fx> (len port) 0) (cat ":" port) "")))
+               (orig (if (tuple-origin-scheme? scheme) auth-canon "null"))
+               (href (cat auth-canon path search hash)))
           (cond
-            ((or v6-bad (fx= (len host) 0) (fx>= (bytes-find-byte host 0 64) 0)) (res/Err "TypeError: Invalid URL host"))
+            ((not host-ok) (res/Err "TypeError: Invalid URL host"))
             ((and (fx> (len port) 0) (not (valid-port-go port 0 (len port) 0))) (res/Err "TypeError: Invalid URL port"))
             (t (res/Ok (make-parsedurl proto host port path search hash orig href))))))))
 
   (def v15-url-rebuild-with-search ((pu ParsedUrl) (qs str)) -> ParsedUrl
     (let* ((s1 (cond ((fx= (len qs) 0) "") ((fx= (byte qs 0) 63) qs) (t (cat "?" qs))))
-           (hr (cat (parsedurl-origin pu) (parsedurl-pathname pu) s1 (parsedurl-hash pu))))
-      (make-parsedurl (parsedurl-protocol pu) (parsedurl-hostname pu) (parsedurl-port pu)
+           (port (parsedurl-port pu))
+           (base-auth (cat (parsedurl-protocol pu) "//" (parsedurl-hostname pu)
+                           (if (fx> (len port) 0) (cat ":" port) "")))
+           (hr (cat base-auth (parsedurl-pathname pu) s1 (parsedurl-hash pu))))
+      (make-parsedurl (parsedurl-protocol pu) (parsedurl-hostname pu) port
                       (parsedurl-pathname pu) s1 (parsedurl-hash pu) (parsedurl-origin pu) hr)))
 
   ;; application/x-www-form-urlencoded encode/decode (prevents query/fragment injection!).

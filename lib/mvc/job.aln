@@ -240,12 +240,14 @@
            (e (if (fx< c 0) n c)))
       (if (fx= i e)
         (res/Err "cron: empty list item")
-        (res/result-and-then (parse-cron-item (sub s i e) lo hi is-dow)
-          (lambda ((m i64)) -> (res/Result i64 str)
-            (let ((acc1 (fxor acc m)))
-              (if (fx< c 0) (res/Ok acc1)
-                (if (fx>= (fx+ c 1) n) (res/Err "cron: trailing comma")
-                  (parse-cron-field s (fx+ c 1) lo hi is-dow acc1)))))))))
+        (match (parse-cron-item (sub s i e) lo hi is-dow)
+          ((res/Err err) (res/Err err))
+          ((res/Ok m)
+           (let ((acc1 (fxor acc m)))
+             (cond
+               ((fx< c 0) (res/Ok acc1))
+               ((fx>= (fx+ c 1) n) (res/Err "cron: trailing comma"))
+               (t (parse-cron-field s (fx+ c 1) lo hi is-dow acc1)))))))))
 
   (def- expand-cron-macro ((s str)) -> str
     (let ((d (string-downcase s)))

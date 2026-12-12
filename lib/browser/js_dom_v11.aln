@@ -777,28 +777,35 @@
         (let ((after (bi/skip-block toks (fx+ rp 2) 1)))
           (if (fx< after 0) (res/Err "SyntaxError: unterminated '{'") (res/Ok (vec s1 s2 rp after)))))))
 
-  ;; Polymorphic bounded array join with nested array support (enforces 64 KiB output cap and fuel charging via callback).
+  ;; O(1)-stack iterative loop backing `join-array-p` over an explicit stack of `(vec, idx, sep)` frames.
+  (def- (join-array-iter a) ((stk (list (tuple (vec a) i64 str))) (sb !strbuf) (cap i64)
+                             (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str)))
+      -> (res/Result str str)
+    (if (null stk)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((fr (car stk)) (rest (cdr stk))
+             (xs (at fr 0)) (i (at fr 1)) (sep (at fr 2)))
+        (if (fx>= i (len xs))
+          (join-array-iter rest sb cap is-arr is-nullish to-s)
+          (let ((sep-len (if (fx> i 0) (len sep) 0)))
+            (if (fx> (fx+ (strbuf-len sb) sep-len) cap)
+              (res/Err "ERR_LIMIT: Array.join output exceeds 64 KiB")
+              (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb sep) sb))
+                     (nxt-stk (cons (vec xs (fx+ i 1) sep) rest))
+                     (v (at xs i))
+                     (sub-arr (is-arr v)))
+                (if (not (null sub-arr))
+                  (join-array-iter (cons (vec sub-arr 0 ",") nxt-stk) s1 cap is-arr is-nullish to-s)
+                  (let ((part (if (is-nullish v) "" (to-s v))))
+                    (if (fx> (fx+ (strbuf-len s1) (len part)) cap)
+                      (res/Err "ERR_LIMIT: Array.join output exceeds 64 KiB")
+                      (join-array-iter nxt-stk (strbuf-push-str! s1 part) cap is-arr is-nullish to-s)))))))))))
+
+  ;; Polymorphic bounded array join with nested array support (enforces 64 KiB output cap, O(1) stack).
   (def (join-array-p a) ((xs (vec a)) (i i64) (sep str) (sb !strbuf) (cap i64)
                          (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str)))
       -> (res/Result str str)
-    (if (fx>= i (len xs))
-      (res/Ok (strbuf-to-str sb))
-      (let* ((v (at xs i))
-             (sub-arr (is-arr v))
-             (part-res (cond
-                         ((not (null sub-arr))
-                          (join-array-p sub-arr 0 "," (strbuf-new 16) cap is-arr is-nullish to-s))
-                         ((is-nullish v) (res/Ok ""))
-                         (t (res/Ok (to-s v))))))
-        (match part-res
-          ((res/Err e) (res/Err e))
-          ((res/Ok part)
-           (let ((need (fx+ (strbuf-len sb) (fx+ (if (fx> i 0) (len sep) 0) (len part)))))
-             (if (fx> need cap)
-               (res/Err "ERR_LIMIT: Array.join output exceeds 64 KiB")
-               (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb sep) sb))
-                      ((s2 !strbuf) (strbuf-push-str! s1 part)))
-                 (join-array-p xs (fx+ i 1) sep s2 cap is-arr is-nullish to-s)))))))))
+    (join-array-iter (list (vec xs i sep)) sb cap is-arr is-nullish to-s))
 
   ;; Polymorphic linear search returning first matching index >= i, or -1.
   (def (array-search-p a) ((xs (vec a)) (i i64) (target a) (eq? (fn (a a) bool))) -> i64
