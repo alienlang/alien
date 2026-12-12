@@ -1399,13 +1399,16 @@
              (xcl-run-syms s arch syms (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1))))))))
 
 ;; --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
-(def xcl-run-elf ((path str) want) -> bool (!io !fs-ro)
-  (let* ((s (read-file path)) (pe (xcl-elf s)))
-    (if (stringp pe) (progn (print (cat "CT-LEAF FAIL " path ": " pe)) nil)
-      (let* ((arch (at pe 0)) (syms (at pe 1))
-             (r (if (null want) (xcl-run-syms s arch syms (xcl-known-leaves arch) nil t 0) (xcl-run-syms s arch syms want t t 0))))
-        (print (cat "CT-LEAF SUMMARY " arch " " path ": " (str (cdr r)) " leaves audited, " (if (car r) "all pass" "FAIL")))
-        (and (car r) (fx> (cdr r) 0))))))
+(def xcl-run-elf ((path str) want) -> bool (!io !fs-ro !try)
+  (let ((rf (xa-try (lambda () -> str (read-file path)))))
+    (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
+      (progn (print (cat "CT-LEAF FAIL " path ": read error: " (str (if (vecp rf) (at rf 1) rf)))) nil)
+      (let* ((s (at rf 1)) (pe (xcl-elf s)))
+        (if (stringp pe) (progn (print (cat "CT-LEAF FAIL " path ": " pe)) nil)
+          (let* ((arch (at pe 0)) (syms (at pe 1))
+                 (r (if (null want) (xcl-run-syms s arch syms (xcl-known-leaves arch) nil t 0) (xcl-run-syms s arch syms want t t 0))))
+            (print (cat "CT-LEAF SUMMARY " arch " " path ": " (str (cdr r)) " leaves audited, " (if (car r) "all pass" "FAIL")))
+            (and (car r) (fx> (cdr r) 0))))))))
 
 ;; --ct-leaf-hex <hex>: audit a raw instruction stream for arch under the policy of leaf name nm (default: pointer
 ;; arguments, no verdict branches). True on success.

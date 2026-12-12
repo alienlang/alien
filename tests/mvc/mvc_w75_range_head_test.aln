@@ -357,7 +357,12 @@
          (chk "spec cap from" (equal (hc/range-spec-render (need "cap from" (sc/storage-range-spec-cap (hc/RangeFrom 5) 100)))
                                      "bytes=5-104"))
          (chk "spec cap suffix" (equal (hc/range-spec-render (need "cap suffix" (sc/storage-range-spec-cap (hc/RangeSuffix 500) 100)))
-                                       "bytes=-100")))))
+                                       "bytes=-100"))
+         (chk "clamp negative start is empty without wrap" (fx< (sc/storage-range-clamp -5 1152921504606846975 64) -5))
+         (chk "spec cap negative RangeFrom -> nil" (null (sc/storage-range-spec-cap (hc/RangeFrom -1) 100)))
+         (chk "spec cap negative RangeFromTo -> nil" (null (sc/storage-range-spec-cap (hc/RangeFromTo -1 10) 100)))
+         (chk "spec cap negative RangeFromTo end -> nil" (null (sc/storage-range-spec-cap (hc/RangeFromTo 0 -1) 100)))
+         (chk "spec cap negative RangeSuffix -> nil" (null (sc/storage-range-spec-cap (hc/RangeSuffix -1) 100))))))
 
 ;; Require a present value.
 (def- (need v) ((label str) (x (? v))) -> v
