@@ -1819,7 +1819,7 @@
          (car (xa-air-verify-mod-opts (cdr r) t)))))
 
 ;; W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-;; passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+;; passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 (def- xa-air-opt-st-w10b-join-diamond-p ()
   (let* ((src (cat "(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) "
                    "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) "
@@ -1831,7 +1831,8 @@
          (p (xa-air-parse-str src))
          (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
          (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f"))))
-    (and fn (fx= (xa-air-opt-st-count-op fn "l.eq") 1)
+    (and fn (fx= (xa-air-opt-st-count-op fn "l.eq") 0)
+         (fx= (vec-len (xa-air-fn-blocks fn)) 1)
          (car (xa-air-verify-mod-opts (cdr r) t)))))
 
 ;; W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
@@ -2538,7 +2539,8 @@
                                     (equal (xa-air-opt-st-br-arm-target fn-tr "pa" 2) "j")) "w6c-jt-trap-no-bypass")
           (xa-air-opt-st-check (and fn-pu (equal (xa-air-opt-st-br-arm-target fn-pu "pa" 2) "j")) "w6c-jt-param-use-no-bypass")
           (xa-air-opt-st-check (and fn-ok (equal (xa-air-opt-st-br-arm-target fn-ok "pa" 2) "pos"))
-            "w6c-jt-param-ok-threaded"))))
+            "w6c-jt-param-ok-threaded")
+          (xa-air-opt-st-r1-brs-check))))
 
 ;;; ============================================================================
 ;;; f64 box forwarding self-test (xa-air-sroa-bx-selftest, run first by xa-air-sroa-selftest)

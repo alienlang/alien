@@ -787,7 +787,27 @@
       ((not fx-guard-ok) 'stub-hoist-fx-guard-r1)
       ((not fx-sete-ok) 'stub-hoist-sete-narrow)
       ((not xt-ok) 'fix-ext-jcc-stripped-frame)
+      ((not (xa-be-x64-steady-ovf-r11-ok-p)) 'tc-ovf-r11-dead-cfg)
       (t t))))
+
+;; Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
+;; and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
+(def- xa-be-x64-steady-ovf-r11-ok-p ()
+  (let* ((ir-dead (list '(0 "xfn_d") '(70 11 600) '(3 5 -96 11) '(150 200 0)
+                        '(29 7 7) '(5 "ne" ".Lt") '(2 0 5 -96) '(21)
+                        '(0 ".Lt") '(1 6 7) '(9 "rt_err_i64_val")))
+         (out-dead (xa-be-x64-tc-ovf-leaf-fwd ir-dead))
+         (ir-live (list '(0 "xfn_l") '(70 11 600) '(3 5 -96 11) '(150 200 0)
+                        '(29 7 7) '(5 "ne" ".Lt") '(2 0 5 -96) '(21)
+                        '(0 ".Lt") '(1 0 11) '(21)))
+         (out-live (xa-be-x64-tc-ovf-leaf-fwd ir-live))
+         (ir-bsr (list '(0 "xfn_b") '(70 11 600) '(3 5 -96 11) '(78 11 7) '(1 0 11) '(21)))
+         (out-bsr (xa-be-x64-tc-ovf-leaf-fwd ir-bsr)))
+    (and (not (xa-be-x64-ir-has-exact-op-p out-dead '(70 11 600)))
+         (xa-be-x64-ir-has-exact-op-p out-dead '(70 0 600))
+         (xa-be-x64-ir-has-exact-op-p out-live '(70 11 600))
+         (xa-be-x64-ir-has-exact-op-p out-live '(70 0 600))
+         (xa-be-x64-ir-has-exact-op-p out-bsr '(70 11 600)))))
 
 ;; Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns
 ;; `(fx-guard-ok fx-sete-ok xt-ok)` for `xa-be-x64-steady-selftest`.
