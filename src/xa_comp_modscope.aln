@@ -886,8 +886,6 @@
          (next (if (and (pairp args) (pairp (cdr args))) (cons (nth 1 args) rem) rem)))
     (xa-mod-chk-priv-loop-ex next privmap ownmod chk-types-p)))
 
-
-
 ;;; ============================================================================
 ;;; Freestanding Native ELF64 --lib Dead-GC Shaking (x86-64-linux & aarch64-linux)
 ;;; ============================================================================
@@ -902,9 +900,11 @@
 
 ;; True when `insts[i..n-1]` contains only `h.const` instructions.
 (def- xa-obj-fs-only-const-p (insts i n)
-  (if (fx>= i n) t
-    (if (equal (str (xa-air-inst-op (vec-ref insts i))) "h.const")
-      (xa-obj-fs-only-const-p insts (fx+ i 1) n) nil)))
+  (cond
+    ((fx>= i n) t)
+    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.const")
+     (xa-obj-fs-only-const-p insts (fx+ i 1) n))
+    (t nil)))
 
 ;; True when `fn` (optional module init top-fn) is trivial: 1 block with only `h.const` and `ret`.
 (def- xa-obj-fs-fn-trivial-p (fn)
@@ -945,8 +945,8 @@
   (let ((v (if (numberp on-err) on-err 0)))
     (cond
       ((equal ret-ty "void") (cons (list 21) acc))
-      ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons (list 21) (cons (list 85 0 0) acc)))
-      ((fx= v 0) (cons (list 21) (cons (list 27 0 0) acc)))
+      ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons (list 21) (cons (list 168 0 0) acc)))
+      ((= v 0) (cons (list 21) (cons (list 27 0 0) acc)))
       (t (cons (list 21) (cons (list 4 0 v) acc))))))
 
 ;; Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
@@ -1027,25 +1027,24 @@
            (top0 (if (null tm) "" (xa-air-term-op tm)))
            (top (if (stringp top0) top0 (str top0)))
            (targs (if (null tm) nil (xa-air-term-args tm))))
-      (if (null (car ir))
-        (cons nil nil)
-        (cond
-          ((and (equal top "ret") (pairp targs) (null (cdr targs)))
-           (let* ((rv (car targs))
-                  (rv-ok (or (null req-fix)
-                             (and (eq (xa-air-v-op-tag rv) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 rv)))
-                             (and (eq (xa-air-v-op-tag rv) 'var)
-                                  (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 rv) vt) "fix")))))
-             (if rv-ok (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cdr ir)) (cons nil nil))))
-          ((or (equal top "jump") (equal top "br"))
-           (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cdr ir)))
-          ((or (equal top "tailcall") (equal top "tailcall.u"))
-           (let* ((cnm (xa-air-v-callee-name targs))
-                  (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil)))
-             (if (stringp clbl)
-               (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cons (cons clbl req-fix) (cdr ir)))
-               (cons nil nil))))
-          (t (cons nil nil)))))))
+      (cond
+        ((null (car ir)) (cons nil nil))
+        ((and (equal top "ret") (pairp targs) (null (cdr targs)))
+         (let* ((rv (car targs))
+                (rv-ok (or (null req-fix)
+                           (and (eq (xa-air-v-op-tag rv) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 rv)))
+                           (and (eq (xa-air-v-op-tag rv) 'var)
+                                (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 rv) vt) "fix")))))
+           (if rv-ok (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cdr ir)) (cons nil nil))))
+        ((or (equal top "jump") (equal top "br"))
+         (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cdr ir)))
+        ((or (equal top "tailcall") (equal top "tailcall.u"))
+         (let* ((cnm (xa-air-v-callee-name targs))
+                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil)))
+           (if (stringp clbl)
+             (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cons (cons clbl req-fix) (cdr ir)))
+             (cons nil nil))))
+        (t (cons nil nil))))))
 
 ;; Per-export transitive closure of zero-GC pure-scalar helpers; `todo` holds `(lbl . req-fix)` pairs.
 (def- xa-obj-fs-air-closure (todo idx fn-lbl-map vis)
@@ -1072,12 +1071,12 @@
        (not (xa-be-leaf-has-f64-p params))
        (or (equal ret-ty "i64") (equal ret-ty "int") (equal ret-ty "bool") (equal ret-ty "void"))))
 
-;; Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap stores `41/43/45`, no `%gs:`, no syscall, no indirect call/jmp).
+;; Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap loads/stores `40..45/190`, no XMM `220`, no `%gs:`, no syscall, no indirect call/jmp).
 (def- xa-obj-fs-x64-op-ok-p (op)
   (case op
-    ((0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
-      31 32 33 34 35 36 37 38 39 40 42 44 51 52 56 57 58 61 62 63 64 65 66 67
-      69 76 77 78 140 141 142 143 144 145 146 147 148 149 163 183 190 191 207 220) t)
+    ((0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 18 19 20 21 22 23 24 25 26 27 28 29 30
+      31 32 33 34 35 36 37 38 39 51 52 56 57 58 61 62 63 64 65 66 67
+      69 76 77 78 137 138 139 140 141 142 143 144 145 148 163 183 189 191 207) t)
     (otherwise nil)))
 
 (def- xa-obj-fs-x64-csave-p (r)
@@ -1108,11 +1107,11 @@
       ((or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14)
            (fx= op 15) (fx= op 16) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26)
            (fx= op 27) (fx= op 29) (fx= op 30) (fx= op 31) (fx= op 32) (fx= op 33)
-           (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 37) (fx= op 38) (fx= op 40)
-           (fx= op 42) (fx= op 44) (fx= op 56) (fx= op 57) (fx= op 58) (fx= op 61)
-           (fx= op 62) (fx= op 63) (fx= op 64) (fx= op 67) (fx= op 69) (fx= op 77)
-           (fx= op 78) (fx= op 141) (fx= op 143) (fx= op 148) (fx= op 149)
-           (fx= op 163) (fx= op 183) (fx= op 207) (fx= op 220))
+           (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 37) (fx= op 38) (fx= op 56)
+           (fx= op 57) (fx= op 58) (fx= op 61) (fx= op 62) (fx= op 63) (fx= op 64)
+           (fx= op 67) (fx= op 69) (fx= op 77) (fx= op 78) (fx= op 137) (fx= op 138)
+           (fx= op 139) (fx= op 141) (fx= op 143) (fx= op 148) (fx= op 163)
+           (fx= op 183) (fx= op 189) (fx= op 207))
        (nth 1 ins))
       ((or (fx= op 76) (fx= op 140) (fx= op 145)) (nth 2 ins))
       (t -1))))
@@ -1216,6 +1215,8 @@
                                (or (not (eq st 'framed)) (not (equal (nth 1 ins) 5))
                                    (not (numberp (nth 2 ins))) (fx> (nth 2 ins) -8)
                                    (xa-obj-fs-off-hits-slot-p (nth 2 ins) s-offs))))
+               (is-epil-mov-rsp (and (eq st 'framed) (equal ins (list 1 4 5)) (pairp (cdr xs))
+                                     (equal (car (cdr xs)) (list 19 5))))
                (is-epil-pop (and (eq st 'framed) (equal ins (list 19 5)) (pairp (cdr xs))
                                  (let* ((nx (car (cdr xs))) (nop (if (pairp nx) (car nx) -1)))
                                    (or (fx= nop 21) (and (or (fx= nop 7) (fx= nop 8))
@@ -1232,9 +1233,11 @@
                       ((and (stringp dat) (not (and (fx= op 16) (equal dat "rt_val_t"))))
                        (cat "disallowed data target " dat))
                       ((and (eq st 'pre) (or (fx= op 18) (fx= op 19) (fx= op 20) is-call)) "stack/call before prologue")
+                      ((and (eq st 'pre) (equal dst 4)) "clobbered rsp before prologue")
                       ((and (eq st 'pre) (xa-obj-fs-x64-csave-p dst)) (cat "pre-frame csave write " (str dst)))
                       ((and (eq st 'framed) (or (fx= op 18) (fx= op 20) (and (fx= op 19) (not is-epil-pop)))) "unbalanced push/pop")
                       ((and (eq st 'framed) (equal dst 5)) "clobbered rbp")
+                      ((and (eq st 'framed) (equal dst 4) (not is-epil-mov-rsp)) "clobbered rsp")
                       (bad-store "store outside framed local spill slots")
                       ((and (eq st 'framed) (xa-obj-fs-x64-csave-p dst) (not (has slot-m dst)))
                        (cat "unsaved csave reg " (str dst)))
@@ -1312,17 +1315,18 @@
          (ret-ty (str (xa-ffi-exp-ret d)))
          (on-err (xa-ffi-exp-on-error d))
          (clone0 (xa-be-x64-leaf-clone-try d flbl idx td))
-         (cl-res (if (not (null clone0))
-                   (cons clone0 need)
-                   (if (not (xa-obj-fs-call-sig-ok-p params ret-ty))
-                     nil
-                     (let* ((req-fx (or (equal ret-ty "i64") (equal ret-ty "int")))
-                            (cl (xa-obj-fs-air-closure (list (cons flbl req-fx)) idx fn-lbl-map (map))))
-                       (if (null cl)
-                         nil
-                         (cons (xa-append-fast (list (list 18 5) (list 9 flbl) (list 19 5))
-                                 (xa-append-fast (xa-be-x64-leaf-ret-conv ret-ty) (list (list 21))))
-                           (xa-obj-fs-merge-keys (map-keys cl) need))))))))
+         (cl-res
+           (cond
+             ((not (null clone0)) (cons clone0 need))
+             ((not (xa-obj-fs-call-sig-ok-p params ret-ty)) nil)
+             (t
+              (let* ((req-fx (or (equal ret-ty "i64") (equal ret-ty "int")))
+                     (cl (xa-obj-fs-air-closure (list (cons flbl req-fx)) idx fn-lbl-map (map))))
+                (if (null cl)
+                  nil
+                  (cons (xa-append-fast (list (list 18 5) (list 9 flbl) (list 19 5))
+                          (xa-append-fast (xa-be-x64-leaf-ret-conv ret-ty) (list (list 21))))
+                    (xa-obj-fs-merge-keys (map-keys cl) need))))))))
     (if (null cl-res)
       (error (cat "--freestanding requires zero-GC pure-scalar exports (failed on " c-sym ")"))
       (let* ((body (car cl-res))
@@ -1423,9 +1427,7 @@
       ((equal ret-ty "void") (cons '(ret) acc))
       ((or (equal ret-ty "f64") (equal ret-ty "f32"))
        (cons '(ret) (cons '(fmov-dx 0 0) (cons '(movz 0 0 0) acc))))
-      ((and (fx>= v 0) (fx<= v 65535)) (cons '(ret) (cons (list 'movz 0 v 0) acc)))
-      ((and (fx< v 0) (fx>= v -65536)) (cons '(ret) (cons (list 'movn 0 (fx- -1 v) 0) acc)))
-      (t (cons '(ret) (xa-be-a64-jit-emit-mov64-onto 0 v acc))))))
+      (t (cons '(ret) (xa-be-a64-emit-imm64-onto 0 v acc))))))
 
 ;; Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 (def- xa-obj-fs-a64-lifecycle (lib-pfx)
@@ -1608,6 +1610,8 @@
                                    (or (not (eq st 'framed)) (not (equal (nth 2 ins) 29))
                                        (not (numberp (nth 3 ins))) (fx> (nth 3 ins) -8)
                                        (xa-obj-fs-off-hits-slot-p (nth 3 ins) s-offs)))))
+               (is-epil-mov-sp (and (eq st 'framed) (equal ins '(mov-rr 31 29)) (pairp (cdr xs))
+                                    (equal (car (cdr xs)) '(ldp-post 29 30 31 2))))
                (is-epil-ldp (and (eq st 'framed) (equal ins '(ldp-post 29 30 31 2)) (pairp (cdr xs))
                                  (let* ((nx (car (cdr xs))) (nop (if (pairp nx) (car nx) nil)))
                                    (or (eq nop 'ret) (and (eq nop 'b) (stringp (nth 1 nx)) (has need (nth 1 nx)))))))
@@ -1617,8 +1621,10 @@
                                (xa-obj-fs-slots-match-p (map-keys slot-m) slot-m
                                  (xa-obj-fs-a64-collect-restores (cdr (cdr prev)) (map))))))
                (wr-ok (if (eq st 'pre)
-                        (and (not (xa-obj-fs-a64-csave-p wr1)) (not (xa-obj-fs-a64-csave-p wr2)))
-                        (and (not (equal wr1 29)) (not (equal wr1 30))
+                        (and (not (equal wr1 31)) (not (equal wr2 31))
+                             (not (xa-obj-fs-a64-csave-p wr1)) (not (xa-obj-fs-a64-csave-p wr2)))
+                        (and (or (not (equal wr1 31)) is-epil-mov-sp) (not (equal wr2 31))
+                             (not (equal wr1 29)) (not (equal wr1 30))
                              (not (equal wr2 29)) (not (equal wr2 30))
                              (or (not (xa-obj-fs-a64-csave-p wr1)) (has slot-m wr1))
                              (or (not (xa-obj-fs-a64-csave-p wr2)) (has slot-m wr2)))))
@@ -1694,20 +1700,21 @@
          (ret-ty (str (xa-ffi-exp-ret d)))
          (on-err (xa-ffi-exp-on-error d))
          (clone0 (xa-be-a64-leaf-clone-try d flbl idx))
-         (cl-res (if (not (null clone0))
-                   (cons clone0 need)
-                   (if (not (xa-obj-fs-call-sig-ok-p params ret-ty))
-                     nil
-                     (let* ((req-fx (or (equal ret-ty "i64") (equal ret-ty "int")))
-                            (cl (xa-obj-fs-air-closure (list (cons flbl req-fx)) idx fn-lbl-map (map)))
-                            (rc (cond
-                                  ((or (equal ret-ty "i64") (equal ret-ty "int")) '((sbfm 0 0 3 63) (ret)))
-                                  ((equal ret-ty "bool") '((cmp-i 0 7) (cset 0 "ne") (ret)))
-                                  (t '((ret))))))
-                       (if (null cl)
-                         nil
-                         (cons (xa-append-fast (list '(stp-pre 29 30 31 -2) (list 'bl flbl) '(ldp-post 29 30 31 2)) rc)
-                           (xa-obj-fs-merge-keys (map-keys cl) need))))))))
+         (cl-res
+           (cond
+             ((not (null clone0)) (cons clone0 need))
+             ((not (xa-obj-fs-call-sig-ok-p params ret-ty)) nil)
+             (t
+              (let* ((req-fx (or (equal ret-ty "i64") (equal ret-ty "int")))
+                     (cl (xa-obj-fs-air-closure (list (cons flbl req-fx)) idx fn-lbl-map (map)))
+                     (rc (cond
+                           ((or (equal ret-ty "i64") (equal ret-ty "int")) '((sbfm 0 0 3 63) (ret)))
+                           ((equal ret-ty "bool") '((cmp-i 0 7) (cset 0 "ne") (ret)))
+                           (t '((ret))))))
+                (if (null cl)
+                  nil
+                  (cons (xa-append-fast (list '(stp-pre 29 30 31 -2) (list 'bl flbl) '(ldp-post 29 30 31 2)) rc)
+                    (xa-obj-fs-merge-keys (map-keys cl) need))))))))
     (if (null cl-res)
       (error (cat "--freestanding requires zero-GC pure-scalar exports (failed on " c-sym ")"))
       (let* ((body (car cl-res))
@@ -1786,6 +1793,17 @@
            (r (xa-obj-fs-a64-tramp d flbl idx fn-lbl-map need)))
       (xa-obj-fs-a64-tramps-loop (cdr exps) fn-lbl-map idx (cdr r) (cons (car r) acc)))))
 
+;; Collect any control/data label referenced in AArch64 freestanding IR that is missing from `def-m`.
+(def- xa-obj-fs-a64-ext-refs (insts def-m acc)
+  (if (null insts)
+    acc
+    (let* ((ins (car insts))
+           (c (xa-obj-fs-a64-ctl-target ins))
+           (d (xa-obj-fs-a64-data-target ins))
+           (lbl (if (stringp c) c d)))
+      (xa-obj-fs-a64-ext-refs (cdr insts) def-m
+        (if (and (stringp lbl) (null (get def-m lbl))) (cons lbl acc) acc)))))
+
 ;; Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`.
 (def xa-obj-build-a64-freestanding-ir (lmod1 cmod0 top-fn exps exts cbs lib-pfx fn-lbl-map u-irs)
   (let* ((_v (xa-obj-fs-validate lmod1 cmod0 top-fn exps exts cbs))
@@ -1794,5 +1812,9 @@
          (help-ir (xa-obj-fs-a64-emit-helpers u-irs (cdr tr) nil))
          (code-all (xa-append-fast (xa-obj-fs-a64-lifecycle lib-pfx) (xa-append-fast (car tr) help-ir)))
          (data-all (xa-be-a64-x86data-to-a64-loop (xa-obj-fs-data-x64) nil))
+         (def-m (xa-obj-fs-a64-local-defs data-all (xa-obj-fs-a64-local-defs code-all (map))))
+         (ext-syms (xa-obj-fs-a64-ext-refs code-all def-m nil))
+         (_z (if (null ext-syms) t
+               (error (cat "--freestanding internal error: unresolved AArch64 external symbols: " (str ext-syms)))))
          (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx nil) (xa-obj-export-c-syms exps nil))))
     (list code-all data-all 0 gdefs nil (xa-cmod-xcmdbg cmod0))))
