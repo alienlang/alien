@@ -23,24 +23,24 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 
 ## Results
 
-Three interleaved rounds on pinned logical CPU 48 (`gcc 15.2.1 -O3`, `go1.27.3`, Node `v24.19.0`, Python `3.14.10`; see [`results.json`](results.json)). SHA-256 digests were identical across all five arms: parse `20701ec18413344b7465b67b7129e003bfa89d8dba2cd383f5f537de2ed371d2`, query `ae2290a71cc79887ff28419584b532cb6e5ab93601bfd740b491dd9ac4a207f1`, sanitize `6823c0f49bafe12b774e1a5ebba722dfbeb4e49689011480c59812228577e5f8`.
+Five interleaved rounds on pinned logical CPU 140 (`gcc 11.5.0 -O3`, `go1.27.3`, Node `v24.19.0`, Python `3.9.25`; see [`results.json`](results.json)). SHA-256 digests were identical across all five arms: parse `20701ec18413344b7465b67b7129e003bfa89d8dba2cd383f5f537de2ed371d2`, query `ae2290a71cc79887ff28419584b532cb6e5ab93601bfd740b491dd9ac4a207f1`, sanitize `6823c0f49bafe12b774e1a5ebba722dfbeb4e49689011480c59812228577e5f8`.
 
 - **Parse (2 MiB document, median ms):**
   - **Alien `-O2`:** **36.5**
   - **C `-O3` (ASan/UBSan/LSan clean):** 6.2
-  - **Go:** 16.4
+  - **Go:** 20.0
   - **Node.js (V8):** 53.7
   - **Python 3.14:** 488.6
 - **200 `querySelectorAll` queries (median ms):**
   - **Alien `-O2`:** **137.6**
   - **C `-O3` (ASan/UBSan/LSan clean):** 100.2
-  - **Go:** 211.4
+  - **Go:** 305.1
   - **Node.js (V8):** 313.9
   - **Python 3.14:** 4,635.2
 - **Sanitize + serialize (median ms):**
   - **Alien `-O2`:** **43.7**
   - **C `-O3` (ASan/UBSan/LSan clean):** 14.1
-  - **Go:** 23.8
+  - **Go:** 305.1
   - **Node.js (V8):** 114.7
   - **Python 3.14:** 567.1
 
