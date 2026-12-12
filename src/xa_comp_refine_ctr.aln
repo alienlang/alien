@@ -361,12 +361,20 @@
     env
     (xa-ref-wr-env-adds (xa-ref-wr-env-add env (xa-ref-wr-bnd (car bs) let-p)) (cdr bs) let-p)))
 
-;; Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
-;; a pattern binds names in shapes this pass does not model.
+;; Shadows every variable a pattern (a `match`/`recv-match`/`if-match`/`when-match` pattern or loop spec) binds,
+;; handling `record` puns/sub-patterns and `(: pat T)` type patterns without shadowing default expressions or types.
 (def xa-ref-wr-env-shadow (stk env)
   (cond
     ((null stk) env)
-    ((pairp (car stk)) (xa-ref-wr-env-shadow (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) env))
+    ((pairp (car stk))
+     (let* ((p (car stk))
+            (hn (if (symbolp (car p)) (xa-ref-low (car p)) "")))
+       (cond
+         ((xa-str-in hn "quote" "__xa_vec_lit") (xa-ref-wr-env-shadow (cdr stk) env))
+         ((equal hn "record") (xa-ref-wr-env-shadow (xa-ref-fv-push-rec-items (cdr p) (cdr stk)) env))
+         ((and (equal hn ":") (xa-proper-list-p p) (equal (xa-list-len p) 3))
+          (xa-ref-wr-env-shadow (cons (nth 1 p) (cdr stk)) env))
+         (t (xa-ref-wr-env-shadow (cons (car p) (cons (cdr p) (cdr stk))) env)))))
     ((and (symbolp (car stk)) (not (null (car stk))))
      (xa-ref-wr-env-shadow (cdr stk) (xa-avl-put (xa-ref-low (car stk)) " ?sh" env)))
     (t (xa-ref-wr-env-shadow (cdr stk) env))))
@@ -399,16 +407,17 @@
        (cons (list 's (list (cons 'r (car (car bs))) (list 'e (nth 1 (car bs)) env))) acc)))
     (t (xa-ref-wr-letstar-items (cdr bs) (xa-ref-wr-env-add env (xa-ref-wr-bnd (car bs) t)) (cons (cons 'r (car bs)) acc)))))
 
-;; Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
-;; under a scope where every pattern symbol is shadowed when `pat-p`.
+;; Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
+;; expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
 (def xa-ref-wr-clause-items (cls env pat-p acc)
   (cond
     ((null cls) (reverse acc))
     ((null (pairp cls)) (xa-rev-prepend acc (list (cons 'tail cls))))
     ((and (pairp (car cls)) (xa-proper-list-p (car cls)))
-     (let ((cenv (if pat-p (xa-ref-wr-env-shadow (list (car (car cls))) env) env)))
+     (let ((cenv (if pat-p (xa-ref-wr-env-shadow (list (car (car cls))) env) env))
+           (hitem (if pat-p (list 'p (car (car cls)) env) (cons 'r (car (car cls))))))
        (xa-ref-wr-clause-items (cdr cls) env pat-p
-         (cons (list 's (cons (cons 'r (car (car cls))) (xa-ref-wr-items (cdr (car cls)) cenv nil))) acc))))
+         (cons (list 's (cons hitem (xa-ref-wr-items (cdr (car cls)) cenv nil))) acc))))
     (t (xa-ref-wr-clause-items (cdr cls) env pat-p (cons (cons 'r (car cls)) acc)))))
 
 ;; Plan items of `cond` clauses: every element of a clause (test and body) is walked as an expression, but the
@@ -449,8 +458,44 @@
          (cons (list 'e (nth 2 x) env)
            (xa-ref-wr-items (cdr (cdr (cdr x))) (xa-ref-wr-env-adds env (nth 1 x) nil) nil)))))))
 
-;; Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
-;; list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+;; Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
+;; then-branch while keeping the else-branch under the outer scope `env`.
+(def xa-ref-wr-plan-some (x hs env)
+  (let* ((bs0 (nth 1 x))
+         (rest (cdr (cdr x)))
+         (is-if (equal hs "if-some"))
+         (then-es (if is-if (if (pairp rest) (list (car rest)) nil) rest))
+         (else-es (if (and is-if (pairp rest)) (cdr rest) nil)))
+    (cond
+      ((and (pairp bs0) (symbolp (car bs0)) (xa-proper-list-p bs0) (equal (xa-list-len bs0) 2))
+       (let ((benv (xa-ref-wr-env-add env (xa-ref-wr-let-bnd bs0 env))))
+         (cons (cons 'r (car x))
+           (cons (list 's (list (cons 'r (car bs0)) (list 'e (nth 1 bs0) env)))
+             (xa-append-fast (xa-ref-wr-items then-es benv nil) (xa-ref-wr-items else-es env nil))))))
+      ((pairp bs0)
+       (let ((r (xa-ref-wr-letstar-items bs0 env nil)))
+         (cons (cons 'r (car x))
+           (cons (list 's (car r))
+             (xa-append-fast (xa-ref-wr-items then-es (cdr r) nil) (xa-ref-wr-items else-es env nil))))))
+      (t (xa-ref-wr-items x env nil)))))
+
+;; Plan of `if-match` / `when-match` for the write-check walk: walks record pattern defaults and the scrutinee
+;; under `env`, shadows pattern binders in the then-branch, and keeps any else-branch under `env`.
+(def xa-ref-wr-plan-ifm (x hs env)
+  (let* ((pat (nth 1 x))
+         (scrut (nth 2 x))
+         (rest (cdr (cdr (cdr x))))
+         (is-if (equal hs "if-match"))
+         (penv (xa-ref-wr-env-shadow (list pat) env))
+         (then-es (if is-if (if (pairp rest) (list (car rest)) nil) rest))
+         (else-es (if (and is-if (pairp rest)) (cdr rest) nil)))
+    (cons (cons 'r (car x))
+      (cons (list 'p pat env)
+        (cons (list 'e scrut env)
+          (xa-append-fast (xa-ref-wr-items then-es penv nil) (xa-ref-wr-items else-es env nil)))))))
+
+;; Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
+;; walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
 (def xa-ref-wr-plan (x env)
   (let ((hs (if (symbolp (car x)) (xa-ref-low (car x)) "")))
     (cond
@@ -459,6 +504,8 @@
       ((and (xa-str-in hs "let" "let*" "par-let" "lambda") (pairp (cdr x)) (pairp (cdr (cdr x))))
        (xa-ref-wr-plan-bind x hs env))
       ((and (xa-str-in hs "bind" "mv-let") (>= (xa-list-len x) 3)) (xa-ref-wr-plan-bind x hs env))
+      ((and (xa-str-in hs "if-some" "when-some") (>= (xa-list-len x) 3)) (xa-ref-wr-plan-some x hs env))
+      ((and (xa-str-in hs "if-match" "when-match") (>= (xa-list-len x) 4)) (xa-ref-wr-plan-ifm x hs env))
       ((and (xa-str-in hs "match" "case") (pairp (cdr x)))
        (cons (cons 'r (car x)) (cons (list 'e (nth 1 x) env) (xa-ref-wr-clause-items (cdr (cdr x)) env (equal hs "match") nil))))
       ((equal hs "recv-match") (cons (cons 'r (car x)) (xa-ref-wr-clause-items (cdr x) env t nil)))
@@ -557,6 +604,47 @@
     ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote")) (xa-ref-wr-cont x cx kstk))
     (t (xa-ref-wr-step cx (cons (list 'n (xa-ref-wr-plan x env) nil env nil) kstk)))))
 
+;; Plan items walking sub-patterns of a compound pattern for nested record default expressions.
+(def xa-ref-wr-pat-items (xs env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-rev-prepend acc (list (cons 'tail xs))))
+    (t (xa-ref-wr-pat-items (cdr xs) env (cons (list 'p (car xs) env) acc)))))
+
+;; Plan items walking `(record ...)` field items: default expressions (`n = 4`) are walked as code under `env`,
+;; nested sub-patterns (`n = 2` / `n = 3`) are walked as patterns, and keys/puns/`&open` stay verbatim.
+(def xa-ref-wr-pat-rec-items (its env acc)
+  (cond
+    ((null its) (reverse acc))
+    ((null (pairp its)) (xa-rev-prepend acc (list (cons 'tail its))))
+    ((or (null (pairp (car its))) (null (xa-proper-list-p (car its))))
+     (xa-ref-wr-pat-rec-items (cdr its) env (cons (cons 'r (car its)) acc)))
+    (t
+     (let* ((it (car its))
+            (n (xa-list-len it))
+            (item (cond
+                    ((equal n 4)
+                     (list 's (list (cons 'r (nth 0 it)) (cons 'r (nth 1 it)) (cons 'r (nth 2 it)) (list 'e (nth 3 it) env))))
+                    ((equal n 3)
+                     (list 's (list (cons 'r (nth 0 it)) (cons 'r (nth 1 it)) (list 'p (nth 2 it) env))))
+                    ((equal n 2)
+                     (list 's (list (cons 'r (nth 0 it)) (list 'p (nth 1 it) env))))
+                    (t (cons 'r it)))))
+       (xa-ref-wr-pat-rec-items (cdr its) env (cons item acc))))))
+
+;; Walks a pattern `p` for record default expressions under `env`, skipping patterns with no record/type slots.
+(def xa-ref-wr-pat (p env cx kstk)
+  (if (or (null (pairp p)) (null (xa-mpat-pslots-p p)))
+    (xa-ref-wr-cont p cx kstk)
+    (let ((hn (xa-mpat-hn p)))
+      (cond
+        ((equal hn "record")
+         (xa-ref-wr-step cx (cons (list 's (cons (cons 'r (car p)) (xa-ref-wr-pat-rec-items (cdr p) env nil)) nil nil nil) kstk)))
+        ((and (equal hn ":") (xa-proper-list-p p) (equal (xa-list-len p) 3))
+         (xa-ref-wr-step cx (cons (list 's (list (cons 'r (car p)) (list 'p (nth 1 p) env) (cons 'r (nth 2 p))) nil nil nil) kstk)))
+        (t
+         (xa-ref-wr-step cx (cons (list 's (cons (cons 'r (car p)) (xa-ref-wr-pat-items (cdr p) env nil)) nil nil nil) kstk)))))))
+
 ;; Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
 ;; `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
 (def xa-ref-wr-step (cx kstk)
@@ -573,6 +661,7 @@
           ((eq (car it) 'r) (xa-ref-wr-step cx (cons (list (car fr) (cdr items) (cons (cdr it) acc) (nth 3 fr) (nth 4 fr)) rem)))
           ((eq (car it) 'tail) (xa-ref-wr-step cx (cons (list (car fr) (cdr items) acc (nth 3 fr) (cdr it)) rem)))
           ((eq (car it) 's) (xa-ref-wr-step cx (cons (list 's (nth 1 it) nil nil nil) (cons nfr rem))))
+          ((eq (car it) 'p) (xa-ref-wr-pat (nth 1 it) (nth 2 it) cx (cons nfr rem)))
           (t (xa-ref-wr-eval (nth 1 it) (nth 2 it) cx (cons nfr rem))))))))
 
 ;; Hands a finished value to the frame below it (or returns it when the stack is empty).
@@ -590,7 +679,7 @@
     (t (xa-ref-wr-any-ctr-p (cdr ps) rtab tnames))))
 
 ;; True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
-;; `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+;; `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
 (def xa-ref-wr-binders-p (stk n)
   (cond
     ((or (null stk) (> n 200000)) (> n 200000))
@@ -598,7 +687,7 @@
      (let ((x (car stk)))
        (cond
          ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote")) (xa-ref-wr-binders-p (cdr stk) (+ n 1)))
-         ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "lambda" "let" "let*" "par-let" "bind" "mv-let")) t)
+         ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "lambda" "let" "let*" "par-let" "bind" "mv-let" "if-some" "when-some")) t)
          (t (xa-ref-wr-binders-p (cons (car x) (cons (cdr x) (cdr stk))) (+ n 1))))))
     (t (xa-ref-wr-binders-p (cdr stk) (+ n 1)))))
 
