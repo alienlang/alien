@@ -2710,15 +2710,6 @@
                     (not (has frefs pn)) (not (has valtbl (cat "uiv2_" pn))) (not (has valtbl (cat "uiv2s_" pn))))))
       (xa-air-uiv2-cand-pos (cdr ps) (fx+ j 1) frefs valtbl (if ok (put m j t) m)))))
 
-;; If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
-(def- xa-air-uiv2-fixword-src (av (b i64) valtbl blocks idom)
-  (let ((st (xa-air-opt-licm-site av valtbl blocks)))
-    (if (or (null st) (null (nth 1 st)) (not (xa-air-v-dom-p (nth 0 st) b idom))) nil
-      (let* ((ins (nth 1 st)) (as (xa-air-inst-args ins)))
-        (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
-                 (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var))
-          (xa-air-v-op-arg1 (car as)) nil)))))
-
 ;; Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
 (def- xa-air-uiv2-rw-edges ((blocks vec) (b i64) (nb i64) hname sel-pos sel-nm valtbl idom (tid i64) add-m tm-m)
   (if (fx>= b nb) (list add-m tm-m tid)
@@ -2750,7 +2741,7 @@
                  (cons (list 'sw-arm (nth 1 op) (nth 0 r)) acc) (nth 1 r) (or chg (nth 3 r)))))
             (t (xa-air-uiv2-rw-tops (cdr ops) b hname sel-pos sel-nm valtbl blocks idom tid (cons op acc) adds chg))))))
 
-;; Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or untagging `val`.
+;; Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`.
 (def- xa-air-uiv2-rw-ea (ea (j i64) (b i64) sel-pos sel-nm valtbl blocks idom (tid i64) acc adds)
   (if (null ea) (list (reverse acc) adds tid)
     (let ((a (car ea)) (sp (get sel-pos j)))
@@ -2758,17 +2749,24 @@
         (let* ((av (xa-air-v-op-arg1 a)) (hit-u (get sel-nm av)))
           (if (not (null hit-u))
             (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid (cons (list 'var hit-u) acc) adds)
-            (let ((fw (xa-air-uiv2-fixword-src av b valtbl blocks idom)))
-              (if (not (null fw))
-                (let* ((fr (xa-air-opt-fresh-var "uiv2e_" tid valtbl)) (un (car fr))
-                       (i1 (xa-air-mk-inst (list (list un "i64")) "l.sar" (list (list 'var fw) '(imm-i 3)) nil nil nil)))
-                  (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr) (cons (list 'var un) acc) (cons i1 adds)))
-                (let* ((fr1 (xa-air-opt-fresh-var "uiv2b_" tid valtbl)) (bn (car fr1))
-                       (fr2 (xa-air-opt-fresh-var "uiv2e_" (cdr fr1) valtbl)) (un (car fr2))
-                       (i1 (xa-air-mk-inst (list (list bn "i64")) "l.val.bits" (list a) nil nil nil))
-                       (i2 (xa-air-mk-inst (list (list un "i64")) "l.sar" (list (list 'var bn) '(imm-i 3)) nil nil nil)))
-                  (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2)
-                    (cons (list 'var un) acc) (cons i2 (cons i1 adds))))))))))))
+            (let* ((iv (xa-air-blk-insts (vec-ref blocks b))) (ni (vec-len iv))
+                   (fw (xa-air-uiv2-fixword-src av b valtbl blocks idom))
+                   (vb (if (null fw) (if (eq (xa-air-v-op-tag a) 'var) (xa-air-uiv-find-vbits iv 0 ni av) nil) fw))
+                   (hs (if (null vb) nil (xa-air-uiv2-find-sar3 iv 0 ni vb))))
+              (cond
+                ((not (null hs))
+                 (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid (cons (list 'var hs) acc) adds))
+                ((not (null vb))
+                 (let* ((fr (xa-air-opt-fresh-var "uiv2e_" tid valtbl)) (un (car fr))
+                        (i1 (xa-air-mk-inst (list (list un "i64")) "l.sar" (list (list 'var vb) '(imm-i 3)) nil nil nil)))
+                   (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr) (cons (list 'var un) acc) (cons i1 adds))))
+                (t
+                 (let* ((fr1 (xa-air-opt-fresh-var "uiv2b_" tid valtbl)) (bn (car fr1))
+                        (fr2 (xa-air-opt-fresh-var "uiv2e_" (cdr fr1) valtbl)) (un (car fr2))
+                        (i1 (xa-air-mk-inst (list (list bn "i64")) "l.val.bits" (list a) nil nil nil))
+                        (i2 (xa-air-mk-inst (list (list un "i64")) "l.sar" (list (list 'var bn) '(imm-i 3)) nil nil nil)))
+                   (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2)
+                     (cons (list 'var un) acc) (cons i2 (cons i1 adds)))))))))))))
 
 ;; Rewrite header params, prepend `l.shl`, drop `(l.val.bits p)` into `subst`, materialize `val` re-tags ONLY inside
 ;; exit/cold blocks that actually use `p` directly (never in the hot loop header!), and hoist invariant `l.val.bits(fix)` in `H`.
