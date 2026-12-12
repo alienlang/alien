@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
 % effects: pmap=1
 -module(alien_mod).
--export([xa_air_r2ss_pure_sink_p/2, xa_air_opt_r2_sched_sel_fn/1, xa_air_opt_r2_unswitch_leaf_fn/1, xa_air_opt_r2_jthread_fn/1, xa_air_opt_r2_unroll2_strided_fn/1, xa_air_opt_r2_slp2_fn/1, xa_air_opt_dp_rel_edge/4, xa_air_opt_r2_rec_tc_peel_fn/1, xa_air_r2u_ren_he_insts/5, xa_air_r2u_he_reenters_p/3, xa_air_opt_r2_hoisted_var_p/1, xa_air_opt_r2_hoisted_op_p/1, xa_air_opt_r2_pow2_exp64/1, xa_air_opt_r2_eval_bin64_arith/3, xa_air_opt_r2_rec_mul_def/8, xa_air_opt_r2_match_mul_reassoc/7, xa_air_opt_r2_emit_mul_reassoc/25, xa_air_opt_r2_kb_mul_trig_p/5, xa_air_r2g_expr_key/3, xa_air_opt_r2_dp_bw_mul_sub/4, xa_air_opt_r2_gvn_fn/1, xa_air_opt_r2_tvec_clean_fn/1, xa_air_opt_r2_selftest/0]).
+-export([xa_air_r2ss_pure_sink_p/2, xa_air_opt_r2_sched_sel_fn/1, xa_air_opt_r2_unswitch_leaf_fn/1, xa_air_opt_r2_jthread_fn/1, xa_air_opt_r2_unroll2_strided_fn/1, xa_air_opt_r2_slp2_fn/1, xa_air_opt_dp_rel_edge/4, xa_air_opt_r2_rec_tc_peel_fn/1, xa_air_r2u_ren_he_insts/5, xa_air_r2u_he_reenters_p/3, xa_air_opt_r2_hoisted_var_p/1, xa_air_opt_r2_hoisted_op_p/1, xa_air_opt_r2_pow2_exp64/1, xa_air_opt_r2_eval_bin64_arith/3, xa_air_opt_r2_rec_mul_def/8, xa_air_opt_r2_match_mul_reassoc/7, xa_air_opt_r2_emit_mul_reassoc/25, xa_air_opt_r2_kb_mul_trig_p/5, xa_air_r2g_expr_key/3, xa_air_opt_r2_dp_bw_mul_sub/4, xa_air_opt_r2_gvn_fn/1, xa_air_opt_r2_tvec_clean_fn/1, xa_air_opt_r2_selftest/0, xa_air_opt_r2_st_guards_p/0]).
 
 %% Same-block `l.select` CSE and pure `i64`/`b1` def-near-use sinking.
 % local
@@ -5024,6 +5024,7 @@ xa_air_r2t_insts(Insts, I, N, Blocks, Nb, CurB, Blkidx, PredsM, DefM, NgDef, Val
                                         Tr1 = case ((Op =:= "l.trunc") andalso
                                             (xa_list_len(Args) =:= 2) andalso
                                             (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                                            (al_str(xa_air_v_op_type(al_nth(1, Args), Valtbl)) =:= "i64") andalso
                                             (xa_air_opt_kb_width(Dty) > 0)) of
                                             true -> al_put(TrM, D0, al_cons(xa_air_opt_kb_width(Dty), xa_air_v_op_arg1(al_nth(1, Args))));
                                             false -> TrM
@@ -5424,6 +5425,33 @@ xa_air_opt_r2_selftest() ->
         ],
         nil
     ).
+
+%% Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes.
+xa_air_opt_r2_st_guards_p() ->
+    S1 = "(air-module r2_trm (func f ((x i8)) -> (i64) (attrs loop-opt) (block entry ((x i8)) (= (a i32) (l.zext (type i32) x)) (= (b i8) (l.trunc (type i8) a)) (= (c i64) (l.zext (type i64) b)) (ret c))))",
+    P1 = xa_air_parse_str(S1),
+    F1 = case al_truthy(xa_air_err_p(P1)) of
+        true -> nil;
+        false -> xa_air_opt_r2_tvec_clean_fn(al_car(xa_air_mod_funcs(al_cdr(P1))))
+    end,
+    V1 = case (F1 =:= nil orelse F1 =:= []) of
+        true -> nil;
+        false -> xa_air_verify_mod(xa_air_mk_mod("r2_trm", nil, [F1], nil))
+    end,
+    S2 = ("(air-module r3_ref (func f ((c b1) (p val) (k i64)) -> (i64) (attrs loop-opt) " ++ "(block entry ((c b1) (p val) (k i64)) (= (s i64) (l.select c (i 8) (i 0))) (= (g b1) (l.eq k (i 0))) (br g t_blk f_blk)) " ++ "(block t_blk () (= (pr val) (h.refine p (fact fix))) (= (pb i64) (l.val.bits pr)) (= (r i64) (l.add pb s)) (ret r)) " ++ "(block f_blk () (ret (i 0)))))"),
+    P2 = xa_air_parse_str(S2),
+    F2 = case al_truthy(xa_air_err_p(P2)) of
+        true -> nil;
+        false -> xa_air_opt_r3_sink_dom_fn(al_car(xa_air_mod_funcs(al_cdr(P2))))
+    end,
+    V2 = case (F2 =:= nil orelse F2 =:= []) of
+        true -> nil;
+        false -> xa_air_verify_mod(xa_air_mk_mod("r3_ref", nil, [F2], nil))
+    end,
+    ((not (V1 =:= nil orelse V1 =:= [])) andalso
+        (not al_null(al_car(V1))) andalso
+        (not (V2 =:= nil orelse V2 =:= [])) andalso
+        (not al_null(al_car(V2)))).
 
 %% Alien semantics helpers
 
