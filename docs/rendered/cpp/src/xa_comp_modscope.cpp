@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 150 fns, 0 structs | 17 effectful]
+// [Alien pure view (cpp) | 151 fns, 0 structs | 17 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2275,7 +2275,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   if (al_equal(ret_ty, "void")) {
     return al_cons(al_list(int64_t{21}), acc);
   } else if (al_equal(ret_ty, "f64") || al_equal(ret_ty, "f32")) {
-    return al_cons(al_list(int64_t{21}), al_cons(al_list(int64_t{85}, int64_t{0}, int64_t{0}), acc));
+    return al_cons(al_list(int64_t{21}), al_cons(al_list(int64_t{168}, int64_t{0}, int64_t{0}), acc));
   } else if (v == int64_t{0}) {
     return al_cons(al_list(int64_t{21}), al_cons(al_list(int64_t{27}, int64_t{0}, int64_t{0}), acc));
   } else {
@@ -2422,44 +2422,30 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     const auto targs = al_if(al_is_null(tm), [&]() { return nullptr; }, [&]() { return xa_air_term_args(tm); });
     if (al_is_null(al_head(ir))) {
       return al_cons(nullptr, nullptr);
-    } else {
-      if (al_equal(top, "ret") && al_is_pair(targs) && al_is_null(al_tail(targs))) {
-        const auto rv = al_head(targs);
-        const auto rv_ok = al_or(
-          al_is_null(req_fix),
-          [&]() -> AlVal {
-            return al_or(
-              al_and(
-                al_eq(xa_air_v_op_tag(rv), al_sym("imm-i")),
-                [&]() -> AlVal {
-                  return xa_air_l_fixnum_fits(xa_air_v_op_arg1(rv));
-                }
-              ),
+    } else if (al_equal(top, "ret") && al_is_pair(targs) && al_is_null(al_tail(targs))) {
+      const auto rv = al_head(targs);
+      const auto rv_ok = al_or(
+        al_is_null(req_fix),
+        [&]() -> AlVal {
+          return al_or(
+            al_and(
+              al_eq(xa_air_v_op_tag(rv), al_sym("imm-i")),
               [&]() -> AlVal {
-                return al_and(
-                  al_eq(xa_air_v_op_tag(rv), al_sym("var")),
-                  [&]() -> AlVal {
-                    return xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(rv), vt), "fix");
-                  }
-                );
+                return xa_air_l_fixnum_fits(xa_air_v_op_arg1(rv));
               }
-            );
-          }
-        );
-        if (al_truthy(rv_ok)) {
-          return xa_obj_fs_air_blks_callees(
-            blks,
-            al_fx_add(b, int64_t{1}),
-            nb,
-            fn_lbl_map,
-            vt,
-            req_fix,
-            al_tail(ir)
+            ),
+            [&]() -> AlVal {
+              return al_and(
+                al_eq(xa_air_v_op_tag(rv), al_sym("var")),
+                [&]() -> AlVal {
+                  return xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(rv), vt), "fix");
+                }
+              );
+            }
           );
-        } else {
-          return al_cons(nullptr, nullptr);
         }
-      } else if (al_equal(top, "jump") || al_equal(top, "br")) {
+      );
+      if (al_truthy(rv_ok)) {
         return xa_obj_fs_air_blks_callees(
           blks,
           al_fx_add(b, int64_t{1}),
@@ -2469,25 +2455,37 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           req_fix,
           al_tail(ir)
         );
-      } else if (al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) {
-        const auto cnm = xa_air_v_callee_name(targs);
-        const auto clbl = al_if(al_is_str(cnm), [&]() { return xa_obj_resolve_fn_lbl(cnm, fn_lbl_map); }, [&]() { return nullptr; });
-        if (al_is_str(clbl)) {
-          return xa_obj_fs_air_blks_callees(
-            blks,
-            al_fx_add(b, int64_t{1}),
-            nb,
-            fn_lbl_map,
-            vt,
-            req_fix,
-            al_cons(al_cons(clbl, req_fix), al_tail(ir))
-          );
-        } else {
-          return al_cons(nullptr, nullptr);
-        }
       } else {
         return al_cons(nullptr, nullptr);
       }
+    } else if (al_equal(top, "jump") || al_equal(top, "br")) {
+      return xa_obj_fs_air_blks_callees(
+        blks,
+        al_fx_add(b, int64_t{1}),
+        nb,
+        fn_lbl_map,
+        vt,
+        req_fix,
+        al_tail(ir)
+      );
+    } else if (al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) {
+      const auto cnm = xa_air_v_callee_name(targs);
+      const auto clbl = al_if(al_is_str(cnm), [&]() { return xa_obj_resolve_fn_lbl(cnm, fn_lbl_map); }, [&]() { return nullptr; });
+      if (al_is_str(clbl)) {
+        return xa_obj_fs_air_blks_callees(
+          blks,
+          al_fx_add(b, int64_t{1}),
+          nb,
+          fn_lbl_map,
+          vt,
+          req_fix,
+          al_cons(al_cons(clbl, req_fix), al_tail(ir))
+        );
+      } else {
+        return al_cons(nullptr, nullptr);
+      }
+    } else {
+      return al_cons(nullptr, nullptr);
     }
   }
 }
@@ -2558,11 +2556,11 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   );
 }
 
-/// Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap stores `41/43/45`, no `%gs:`, no syscall, no indirect call/jmp).
+/// Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap loads/stores `40..45/190`, no XMM `220`, no `%gs:`, no syscall, no indirect call/jmp).
 // local
 [[nodiscard]] AlVal xa_obj_fs_x64_op_ok_p(auto op) {
   const auto xar_case_k = op;
-  if (al_equal(xar_case_k, int64_t{0}) || al_equal(xar_case_k, int64_t{1}) || al_equal(xar_case_k, int64_t{2}) || al_equal(xar_case_k, int64_t{3}) || al_equal(xar_case_k, int64_t{4}) || al_equal(xar_case_k, int64_t{5}) || al_equal(xar_case_k, int64_t{6}) || al_equal(xar_case_k, int64_t{7}) || al_equal(xar_case_k, int64_t{8}) || al_equal(xar_case_k, int64_t{9}) || al_equal(xar_case_k, int64_t{10}) || al_equal(xar_case_k, int64_t{11}) || al_equal(xar_case_k, int64_t{12}) || al_equal(xar_case_k, int64_t{13}) || al_equal(xar_case_k, int64_t{14}) || al_equal(xar_case_k, int64_t{15}) || al_equal(xar_case_k, int64_t{16}) || al_equal(xar_case_k, int64_t{17}) || al_equal(xar_case_k, int64_t{18}) || al_equal(xar_case_k, int64_t{19}) || al_equal(xar_case_k, int64_t{20}) || al_equal(xar_case_k, int64_t{21}) || al_equal(xar_case_k, int64_t{22}) || al_equal(xar_case_k, int64_t{23}) || al_equal(xar_case_k, int64_t{24}) || al_equal(xar_case_k, int64_t{25}) || al_equal(xar_case_k, int64_t{26}) || al_equal(xar_case_k, int64_t{27}) || al_equal(xar_case_k, int64_t{28}) || al_equal(xar_case_k, int64_t{29}) || al_equal(xar_case_k, int64_t{30}) || al_equal(xar_case_k, int64_t{31}) || al_equal(xar_case_k, int64_t{32}) || al_equal(xar_case_k, int64_t{33}) || al_equal(xar_case_k, int64_t{34}) || al_equal(xar_case_k, int64_t{35}) || al_equal(xar_case_k, int64_t{36}) || al_equal(xar_case_k, int64_t{37}) || al_equal(xar_case_k, int64_t{38}) || al_equal(xar_case_k, int64_t{39}) || al_equal(xar_case_k, int64_t{40}) || al_equal(xar_case_k, int64_t{42}) || al_equal(xar_case_k, int64_t{44}) || al_equal(xar_case_k, int64_t{51}) || al_equal(xar_case_k, int64_t{52}) || al_equal(xar_case_k, int64_t{56}) || al_equal(xar_case_k, int64_t{57}) || al_equal(xar_case_k, int64_t{58}) || al_equal(xar_case_k, int64_t{61}) || al_equal(xar_case_k, int64_t{62}) || al_equal(xar_case_k, int64_t{63}) || al_equal(xar_case_k, int64_t{64}) || al_equal(xar_case_k, int64_t{65}) || al_equal(xar_case_k, int64_t{66}) || al_equal(xar_case_k, int64_t{67}) || al_equal(xar_case_k, int64_t{69}) || al_equal(xar_case_k, int64_t{76}) || al_equal(xar_case_k, int64_t{77}) || al_equal(xar_case_k, int64_t{78}) || al_equal(xar_case_k, int64_t{140}) || al_equal(xar_case_k, int64_t{141}) || al_equal(xar_case_k, int64_t{142}) || al_equal(xar_case_k, int64_t{143}) || al_equal(xar_case_k, int64_t{144}) || al_equal(xar_case_k, int64_t{145}) || al_equal(xar_case_k, int64_t{146}) || al_equal(xar_case_k, int64_t{147}) || al_equal(xar_case_k, int64_t{148}) || al_equal(xar_case_k, int64_t{149}) || al_equal(xar_case_k, int64_t{163}) || al_equal(xar_case_k, int64_t{183}) || al_equal(xar_case_k, int64_t{190}) || al_equal(xar_case_k, int64_t{191}) || al_equal(xar_case_k, int64_t{207}) || al_equal(xar_case_k, int64_t{220})) {
+  if (al_equal(xar_case_k, int64_t{0}) || al_equal(xar_case_k, int64_t{1}) || al_equal(xar_case_k, int64_t{2}) || al_equal(xar_case_k, int64_t{3}) || al_equal(xar_case_k, int64_t{4}) || al_equal(xar_case_k, int64_t{5}) || al_equal(xar_case_k, int64_t{6}) || al_equal(xar_case_k, int64_t{7}) || al_equal(xar_case_k, int64_t{8}) || al_equal(xar_case_k, int64_t{9}) || al_equal(xar_case_k, int64_t{10}) || al_equal(xar_case_k, int64_t{11}) || al_equal(xar_case_k, int64_t{12}) || al_equal(xar_case_k, int64_t{13}) || al_equal(xar_case_k, int64_t{14}) || al_equal(xar_case_k, int64_t{15}) || al_equal(xar_case_k, int64_t{16}) || al_equal(xar_case_k, int64_t{18}) || al_equal(xar_case_k, int64_t{19}) || al_equal(xar_case_k, int64_t{20}) || al_equal(xar_case_k, int64_t{21}) || al_equal(xar_case_k, int64_t{22}) || al_equal(xar_case_k, int64_t{23}) || al_equal(xar_case_k, int64_t{24}) || al_equal(xar_case_k, int64_t{25}) || al_equal(xar_case_k, int64_t{26}) || al_equal(xar_case_k, int64_t{27}) || al_equal(xar_case_k, int64_t{28}) || al_equal(xar_case_k, int64_t{29}) || al_equal(xar_case_k, int64_t{30}) || al_equal(xar_case_k, int64_t{31}) || al_equal(xar_case_k, int64_t{32}) || al_equal(xar_case_k, int64_t{33}) || al_equal(xar_case_k, int64_t{34}) || al_equal(xar_case_k, int64_t{35}) || al_equal(xar_case_k, int64_t{36}) || al_equal(xar_case_k, int64_t{37}) || al_equal(xar_case_k, int64_t{38}) || al_equal(xar_case_k, int64_t{39}) || al_equal(xar_case_k, int64_t{51}) || al_equal(xar_case_k, int64_t{52}) || al_equal(xar_case_k, int64_t{56}) || al_equal(xar_case_k, int64_t{57}) || al_equal(xar_case_k, int64_t{58}) || al_equal(xar_case_k, int64_t{61}) || al_equal(xar_case_k, int64_t{62}) || al_equal(xar_case_k, int64_t{63}) || al_equal(xar_case_k, int64_t{64}) || al_equal(xar_case_k, int64_t{65}) || al_equal(xar_case_k, int64_t{66}) || al_equal(xar_case_k, int64_t{67}) || al_equal(xar_case_k, int64_t{69}) || al_equal(xar_case_k, int64_t{76}) || al_equal(xar_case_k, int64_t{77}) || al_equal(xar_case_k, int64_t{78}) || al_equal(xar_case_k, int64_t{137}) || al_equal(xar_case_k, int64_t{138}) || al_equal(xar_case_k, int64_t{139}) || al_equal(xar_case_k, int64_t{140}) || al_equal(xar_case_k, int64_t{141}) || al_equal(xar_case_k, int64_t{142}) || al_equal(xar_case_k, int64_t{143}) || al_equal(xar_case_k, int64_t{144}) || al_equal(xar_case_k, int64_t{145}) || al_equal(xar_case_k, int64_t{148}) || al_equal(xar_case_k, int64_t{163}) || al_equal(xar_case_k, int64_t{183}) || al_equal(xar_case_k, int64_t{189}) || al_equal(xar_case_k, int64_t{191}) || al_equal(xar_case_k, int64_t{207})) {
     return true;
   } else if (al_equal(xar_case_k, al_sym("otherwise"))) {
     return nullptr;
@@ -2641,9 +2639,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     (op == int64_t{36}) ||
     (op == int64_t{37}) ||
     (op == int64_t{38}) ||
-    (op == int64_t{40}) ||
-    (op == int64_t{42}) ||
-    (op == int64_t{44}) ||
     (op == int64_t{56}) ||
     (op == int64_t{57}) ||
     (op == int64_t{58}) ||
@@ -2655,14 +2650,16 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     (op == int64_t{69}) ||
     (op == int64_t{77}) ||
     (op == int64_t{78}) ||
+    (op == int64_t{137}) ||
+    (op == int64_t{138}) ||
+    (op == int64_t{139}) ||
     (op == int64_t{141}) ||
     (op == int64_t{143}) ||
     (op == int64_t{148}) ||
-    (op == int64_t{149}) ||
     (op == int64_t{163}) ||
     (op == int64_t{183}) ||
-    (op == int64_t{207}) ||
-    (op == int64_t{220})) {
+    (op == int64_t{189}) ||
+    (op == int64_t{207})) {
     return al_nth(int64_t{1}, ins);
   } else if ((op == int64_t{76}) || (op == int64_t{140}) || (op == int64_t{145})) {
     return al_nth(int64_t{2}, ins);
@@ -2888,6 +2885,10 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           );
         }
       );
+      const auto is_epil_mov_rsp = (al_eq(st, al_sym("framed")) &&
+        al_equal(ins, al_list(int64_t{1}, int64_t{4}, int64_t{5})) &&
+        al_is_pair(al_tail(xs)) &&
+        al_equal(al_head(al_tail(xs)), al_list(int64_t{19}, int64_t{5})));
       const auto is_epil_pop = al_and(
         al_eq(st, al_sym("framed")),
         [&]() -> AlVal {
@@ -2954,6 +2955,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         } else if (al_eq(st, al_sym("pre")) &&
           ((op == int64_t{18}) || (op == int64_t{19}) || (op == int64_t{20}) || al_truthy(is_call))) {
           return "stack/call before prologue";
+        } else if (al_eq(st, al_sym("pre")) && al_equal(dst, int64_t{4})) {
+          return "clobbered rsp before prologue";
         } else if (al_eq(st, al_sym("pre")) && al_truthy(xa_obj_fs_x64_csave_p(dst))) {
           return al_cat("pre-frame csave write ", al_str(dst));
         } else if (al_eq(st, al_sym("framed")) &&
@@ -2963,6 +2966,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           return "unbalanced push/pop";
         } else if (al_eq(st, al_sym("framed")) && al_equal(dst, int64_t{5})) {
           return "clobbered rbp";
+        } else if (al_eq(st, al_sym("framed")) && al_equal(dst, int64_t{4}) && (!al_truthy(is_epil_mov_rsp))) {
+          return "clobbered rsp";
         } else if (al_truthy(bad_store)) {
           return "store outside framed local spill slots";
         } else if (al_eq(st, al_sym("framed")) &&
@@ -3311,12 +3316,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     return al_cons(sexp(al_sym("ret")), acc);
   } else if (al_equal(ret_ty, "f64") || al_equal(ret_ty, "f32")) {
     return al_cons(sexp(al_sym("ret")), al_cons(sexp(al_sym("fmov-dx"), int64_t{0}, int64_t{0}), al_cons(sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}), acc)));
-  } else if ((v >= int64_t{0}) && (v <= int64_t{65535})) {
-    return al_cons(sexp(al_sym("ret")), al_cons(al_list(al_sym("movz"), int64_t{0}, v, int64_t{0}), acc));
-  } else if ((v < int64_t{0}) && (v >= int64_t{-65536})) {
-    return al_cons(sexp(al_sym("ret")), al_cons(al_list(al_sym("movn"), int64_t{0}, al_fx_sub(int64_t{-1}, v), int64_t{0}), acc));
   } else {
-    return al_cons(sexp(al_sym("ret")), xa_be_a64_jit_emit_mov64_onto(int64_t{0}, v, acc));
+    return al_cons(sexp(al_sym("ret")), xa_be_a64_emit_imm64_onto(int64_t{0}, v, acc));
   }
 }
 
@@ -3708,6 +3709,10 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           );
         }
       );
+      const auto is_epil_mov_sp = (al_eq(st, al_sym("framed")) &&
+        al_equal(ins, sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29})) &&
+        al_is_pair(al_tail(xs)) &&
+        al_equal(al_head(al_tail(xs)), sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2})));
       const auto is_epil_ldp = al_and(
         al_eq(st, al_sym("framed")),
         [&]() -> AlVal {
@@ -3764,14 +3769,23 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       }();
       const auto wr_ok = [&]() -> AlVal {
         if (al_eq(st, al_sym("pre"))) {
-          return ((!al_truthy(xa_obj_fs_a64_csave_p(wr1))) && (!al_truthy(xa_obj_fs_a64_csave_p(wr2))));
+          return ((!(al_equal(wr1, int64_t{31}))) &&
+            (!(al_equal(wr2, int64_t{31}))) &&
+            (!al_truthy(xa_obj_fs_a64_csave_p(wr1))) &&
+            (!al_truthy(xa_obj_fs_a64_csave_p(wr2))));
         } else {
-          return ((!(al_equal(wr1, int64_t{29}))) &&
-            (!(al_equal(wr1, int64_t{30}))) &&
-            (!(al_equal(wr2, int64_t{29}))) &&
-            (!(al_equal(wr2, int64_t{30}))) &&
-            ((!al_truthy(xa_obj_fs_a64_csave_p(wr1))) || al_has(slot_m, wr1)) &&
-            ((!al_truthy(xa_obj_fs_a64_csave_p(wr2))) || al_has(slot_m, wr2)));
+          return al_and(
+            al_or((!(al_equal(wr1, int64_t{31}))), [&]() -> AlVal { return is_epil_mov_sp; }),
+            [&]() -> AlVal {
+              return ((!(al_equal(wr2, int64_t{31}))) &&
+                (!(al_equal(wr1, int64_t{29}))) &&
+                (!(al_equal(wr1, int64_t{30}))) &&
+                (!(al_equal(wr2, int64_t{29}))) &&
+                (!(al_equal(wr2, int64_t{30}))) &&
+                ((!al_truthy(xa_obj_fs_a64_csave_p(wr1))) || al_has(slot_m, wr1)) &&
+                ((!al_truthy(xa_obj_fs_a64_csave_p(wr2))) || al_has(slot_m, wr2)));
+            }
+          );
         }
       }();
       const auto ok = al_and(
@@ -4125,6 +4139,24 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
+/// Collect any control/data label referenced in AArch64 freestanding IR that is missing from `def-m`.
+// local
+[[nodiscard]] AlVal xa_obj_fs_a64_ext_refs(auto insts, auto def_m, auto acc) {
+  if (al_is_null(insts)) {
+    return acc;
+  } else {
+    const auto ins = al_head(insts);
+    const auto c = xa_obj_fs_a64_ctl_target(ins);
+    const auto d = xa_obj_fs_a64_data_target(ins);
+    const auto lbl = al_if(al_is_str(c), [&]() { return c; }, [&]() { return d; });
+    return xa_obj_fs_a64_ext_refs(
+      al_tail(insts),
+      def_m,
+      al_if((al_is_str(lbl) && al_is_null(al_get(def_m, lbl))), [&]() { return al_cons(lbl, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
 /// Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`.
 [[nodiscard]] AlVal xa_obj_build_a64_freestanding_ir(auto lmod1, auto cmod0, auto top_fn, auto exps, auto exts, auto cbs, auto lib_pfx, auto fn_lbl_map, auto u_irs) {
   [[maybe_unused]] const auto _v = xa_obj_fs_validate(lmod1, cmod0, top_fn, exps, exts, cbs);
@@ -4133,6 +4165,15 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   const auto help_ir = xa_obj_fs_a64_emit_helpers(u_irs, al_tail(tr), nullptr);
   const auto code_all = xa_append_fast(xa_obj_fs_a64_lifecycle(lib_pfx), xa_append_fast(al_head(tr), help_ir));
   const auto data_all = xa_be_a64_x86data_to_a64_loop(xa_obj_fs_data_x64(), nullptr);
+  const auto def_m = xa_obj_fs_a64_local_defs(data_all, xa_obj_fs_a64_local_defs(code_all, AlMap{}));
+  const auto ext_syms = xa_obj_fs_a64_ext_refs(code_all, def_m, nullptr);
+  [[maybe_unused]] const auto _z = [&]() -> AlVal {
+    if (al_is_null(ext_syms)) {
+      return true;
+    } else {
+      throw std::runtime_error(al_str(al_cat("--freestanding internal error: unresolved AArch64 external symbols: ", al_str(ext_syms))));
+    }
+  }();
   const auto gdefs = xa_append_fast(
     xa_obj_life_names_opt(lib_pfx, nullptr),
     xa_obj_export_c_syms(exps, nullptr)
