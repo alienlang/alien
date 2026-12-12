@@ -3655,7 +3655,7 @@
             (cfg (dw.schema/dw-default-config))
             (q (lambda ((a str)) -> bool (w7-check-aql-parity cfg tabs a))))
        (check "w10-par-fast-paths"
-              (and (w10-prefix-ok) (w10-q4-ok) (w10-q5-q6-ok)
+              (and (w10-prefix-ok) (w10-q4-ok) (w10-q5-q6-ok) (w10-r9-ok)
                    (q "(query :from h7 :group (uid) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
                    (q "(query :from h7 :group (reg) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
                    (q "(query :from h7 :group (uid) :select ((as (count *) c)) :order ((asc c)) :limit 10 :offset 3)")
@@ -3691,6 +3691,134 @@
                    ((result/Err _) nil)))))
        (and (q "abcdefg" 5 31.0) (q "abcdefg1" 3 14.0)
             (q "abcdefg1234567" 2 12.0) (q "abcdefg12345678" 1 8.0))))))
+
+(def- r9-make-stripes ((n i64) (mk (fn (i64) dw.column/DwStripe)) (i i64) (acc (pvec dw.column/DwStripe))) -> (pvec dw.column/DwStripe)
+  (if (fx>= i n) acc (r9-make-stripes n mk (fx+ i 1) (pvec-push acc (funcall mk i)))))
+
+;; R9 regressions: Dw2KeyHT row-0 dup, flip-ok miss+match bound across 8 chunks, post-join filter pushdown step-limit,
+;; max-steps=0, Direct1 (COUNT, SUM) Top-N T=1==T=8, and DwStrDict LIMIT + SUM T=1==T=8!
+(def- w10-r9-ok () -> bool (!actors)
+  (let* ((cfg (dw.schema/dw-default-config))
+         (step-err-p (lambda ((r (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))) -> bool
+                       (match r ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil))))
+         ;; 1) flip-ok: L has 400 unique keys [1..400], R has 2000 rows all keyed 400 across 8 chunks, ms=2000 -> 399+2000 > 2000!
+         (sc-k1 (match (dw.schema/dw-make-schema "k1" (dw.schema/dw-pvec-from-list (list (dw.schema/make-dwcoldef "k" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "v" (dw.schema/DwI32) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-k1"))))
+         (l-flip (dw.column/dw-table-from-stripes sc-k1
+                   (r9-make-stripes 400
+                     (lambda ((i i64)) -> dw.column/DwStripe
+                       (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-k1
+                         (pvec-push (pvec-empty) (dw.column/make-dwchunk 1 (dw.schema/dw-pvec-from-list
+                           (list (dw.column/ChunkI64 (i64-vec-make 1 (fx+ i 1)) nil) (dw.column/ChunkI32 (i32-vec-make 1 10) nil))))) 0))
+                     0 (pvec-empty))))
+         (r-flip (dw.column/dw-table-from-stripes sc-k1
+                   (r9-make-stripes 8
+                     (lambda ((_i i64)) -> dw.column/DwStripe
+                       (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-k1
+                         (pvec-push (pvec-empty) (dw.column/make-dwchunk 250 (dw.schema/dw-pvec-from-list
+                           (list (dw.column/ChunkI64 (i64-vec-make 250 400) nil) (dw.column/ChunkI32 (i32-vec-make 250 20) nil))))) 0))
+                     0 (pvec-empty))))
+         ;; 2) Post-join filter pushdown: L=[1], R=[(1,10),(1,20)], post-filter v=10, ms=1 -> must NOT mask DwErrStepLimit!
+         (l-pj (dw.column/dw-table-from-stripes sc-k1 (pvec-push (pvec-empty)
+                 (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-k1 (pvec-push (pvec-empty)
+                   (dw.column/make-dwchunk 1 (dw.schema/dw-pvec-from-list (list (dw.column/ChunkI64 (i64-vec-make 1 1) nil) (dw.column/ChunkI32 (i32-vec-make 1 1) nil))))) 0))))
+         (r-pj (dw.column/dw-table-from-stripes sc-k1 (pvec-push (pvec-empty)
+                 (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-k1 (pvec-push (pvec-empty)
+                   (dw.column/make-dwchunk 2 (dw.schema/dw-pvec-from-list
+                     (list (dw.column/ChunkI64 (i64-vec-make 2 1) nil) (dw.column/ChunkI32 (i32-vec-set (i32-vec-make 2 10) 1 20) nil))))) 0))))
+         (tabs-f (map-put (map-put (map-put (map-put (make-map) "lf" l-flip) "rf" r-flip) "lp" l-pj) "rp" r-pj))
+         (cfg-2000 (dw.schema/make-dwexecconfig 2097152 268435456 2000 1000000 0 t nil 1))
+         (cfg-s1 (dw.schema/make-dwexecconfig 2097152 268435456 1 1000000 0 t nil 1))
+         (cfg-s0 (dw.schema/make-dwexecconfig 2097152 268435456 0 1000000 0 t nil 1))
+         (q-flip "(query :from lf :join ((inner rf :on (= lf.k rf.k))) :select (k))")
+         (flip-ok (and (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 1 cfg-2000 tabs-f q-flip))
+                       (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 8 cfg-2000 tabs-f q-flip))))
+         (pl-pj-jn (dw.plan/PlanHashJoin (dw.plan/JoinInner)
+                     (dw.plan/PlanScan "lp" (dw.schema/dw-pvec-from-list (list 0 1)) nil)
+                     (dw.plan/PlanScan "rp" (dw.schema/dw-pvec-from-list (list 0 1)) nil)
+                     (pvec-push (pvec-empty) 0) (pvec-push (pvec-empty) 0) nil nil))
+         (pl-pj-filt (dw.plan/PlanFilter pl-pj-jn (dw.plan/PredCmp (dw.plan/CmpEq) (dw.plan/ExprCol 3) (dw.plan/ExprLit (dw.schema/DwValI32 10)))))
+         (pl-pj-agg (dw.plan/PlanHashAgg pl-pj-filt (pvec-empty) (pvec-push (pvec-empty) (dw.plan/make-dwaggspec (dw.plan/AggCountStar) -1 nil "c"))))
+         (push-ok (and (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 1 cfg-s1 tabs-f pl-pj-filt))
+                       (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 8 cfg-s1 tabs-f pl-pj-filt))
+                       (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 1 cfg-s1 tabs-f pl-pj-agg))
+                       (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 8 cfg-s1 tabs-f pl-pj-agg))))
+         ;; 3) max-steps=0 on 1-match INNER join -> DwErrStepLimit at T=1, T=8, and dw-vec-eval-plan!
+         (ms0-ok (and (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 1 cfg-s0 tabs-f pl-pj-jn))
+                      (funcall step-err-p (dw.aql_exec_par/dw-par-eval-plan 8 cfg-s0 tabs-f pl-pj-jn))
+                      (funcall step-err-p (dw.aql_exec_vec/dw-vec-eval-plan cfg-s0 tabs-f pl-pj-jn))))
+         ;; 4) Dw2KeyHT row-0 duplicate (next=[-1, 0]) in fused 2-key profit join: 10*2=20 > ms=10 -> DwErrStepLimit!
+         (sc-l2 (match (dw.schema/dw-make-schema "l2" (dw.schema/dw-pvec-from-list
+                  (list (dw.schema/make-dwcoldef "pk" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "sk" (dw.schema/DwI64) nil)
+                        (dw.schema/make-dwcoldef "ep" (dw.schema/DwF64) nil) (dw.schema/make-dwcoldef "disc" (dw.schema/DwF64) nil)
+                        (dw.schema/make-dwcoldef "qty" (dw.schema/DwI32) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-l2"))))
+         (sc-ps (match (dw.schema/dw-make-schema "ps" (dw.schema/dw-pvec-from-list
+                  (list (dw.schema/make-dwcoldef "pk" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "sk" (dw.schema/DwI64) nil)
+                        (dw.schema/make-dwcoldef "sc" (dw.schema/DwF64) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-ps"))))
+         (sc-su (match (dw.schema/dw-make-schema "su" (dw.schema/dw-pvec-from-list
+                  (list (dw.schema/make-dwcoldef "sk" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "nk" (dw.schema/DwI32) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-su"))))
+         (tbl-l2 (dw.column/dw-table-from-stripes sc-l2 (pvec-push (pvec-empty)
+                   (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-l2 (pvec-push (pvec-empty)
+                     (dw.column/make-dwchunk 10 (dw.schema/dw-pvec-from-list
+                       (list (dw.column/ChunkI64 (i64-vec-make 10 1) nil) (dw.column/ChunkI64 (i64-vec-make 10 1) nil)
+                             (dw.column/ChunkF64 (f64-vec-make 10 10.0) nil) (dw.column/ChunkF64 (f64-vec-make 10 0.0) nil)
+                             (dw.column/ChunkI32 (i32-vec-make 10 1) nil))))) 0))))
+         (tbl-ps (dw.column/dw-table-from-stripes sc-ps (pvec-push (pvec-empty)
+                   (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-ps (pvec-push (pvec-empty)
+                     (dw.column/make-dwchunk 2 (dw.schema/dw-pvec-from-list
+                       (list (dw.column/ChunkI64 (i64-vec-make 2 1) nil) (dw.column/ChunkI64 (i64-vec-make 2 1) nil)
+                             (dw.column/ChunkF64 (f64-vec-make 2 1.0) nil))))) 0))))
+         (tbl-su (dw.column/dw-table-from-stripes sc-su (pvec-push (pvec-empty)
+                   (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-su (pvec-push (pvec-empty)
+                     (dw.column/make-dwchunk 1 (dw.schema/dw-pvec-from-list
+                       (list (dw.column/ChunkI64 (i64-vec-make 1 1) nil) (dw.column/ChunkI32 (i32-vec-make 1 5) nil))))) 0))))
+         (tabs-2k (map-put (map-put (map-put (make-map) "l2" tbl-l2) "ps" tbl-ps) "su" tbl-su))
+         (cfg-s10 (dw.schema/make-dwexecconfig 2097152 268435456 10 1000000 0 t nil 1))
+         (q-2k "(query :from l2 :join ((inner ps :on (and (= l2.pk ps.pk) (= l2.sk ps.sk))) (inner su :on (= l2.sk su.sk))) :group (nk) :select ((as (sum (- (* ep (- 1.0 disc)) (* sc qty))) p)))")
+         (k2-ok (and (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s10 tabs-2k q-2k))
+                     (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s10 tabs-2k q-2k))))
+         ;; 5) Direct1 (COUNT(*), SUM(f64)) Top-N: 16 chunks, span=2048, [1e16, 0, -1e16, 1] -> T=1 == T=8 == (0, 4, 1.0)!
+         (sc-d1 (match (dw.schema/dw-make-schema "d1" (dw.schema/dw-pvec-from-list
+                  (list (dw.schema/make-dwcoldef "g" (dw.schema/DwI32) nil) (dw.schema/make-dwcoldef "f" (dw.schema/DwF64) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-d1"))))
+         (tbl-d1 (dw.column/dw-table-from-stripes sc-d1
+                   (r9-make-stripes 16
+                     (lambda ((i i64)) -> dw.column/DwStripe
+                       (let ((gv (if (fx< i 4) 0 2047))
+                             (fv (cond ((fx= i 0) 1e16) ((fx= i 1) 0.0) ((fx= i 2) -1e16) ((fx= i 3) 1.0) (t -1.0))))
+                         (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-d1 (pvec-push (pvec-empty)
+                           (dw.column/make-dwchunk 1 (dw.schema/dw-pvec-from-list
+                             (list (dw.column/ChunkI32 (i32-vec-make 1 gv) nil) (dw.column/ChunkF64 (f64-vec-make 1 fv) nil))))) 0)))
+                     0 (pvec-empty))))
+         (tabs-d1 (map-put (make-map) "d1" tbl-d1))
+         (q-d1 "(query :from d1 :group (g) :select ((count *) (as (sum f) s)) :order ((desc s)) :limit 1)")
+         (d1-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-d1 q-d1))
+         (d1-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-d1 q-d1))
+         (d1-ok (and (equal d1-1 d1-8)
+                     (match d1-1 ((result/Ok (cons r nil)) (match (pvec-ref r 2) ((dw.schema/DwValF64 v) (f64= v 1.0)) (_ nil))) (_ nil))))
+         ;; 6) DwStrDict LIMIT 1 + SUM(f64) parity across T=1 & T=8!
+         (sc-dc (match (dw.schema/dw-make-schema "dc" (dw.schema/dw-pvec-from-list
+                  (list (dw.schema/make-dwcoldef "s" (dw.schema/DwStrDict) nil) (dw.schema/make-dwcoldef "f" (dw.schema/DwF64) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-dc"))))
+         (dict2 (dw.schema/dw-pvec-from-list (list "alpha" "zeta")))
+         (tbl-dc (dw.column/dw-table-from-stripes sc-dc
+                   (r9-make-stripes 16
+                     (lambda ((i i64)) -> dw.column/DwStripe
+                       (let ((cid (if (fx< i 4) 1 0))
+                             (fv (cond ((fx= i 0) 1e16) ((fx= i 1) 0.0) ((fx= i 2) -1e16) ((fx= i 3) 1.0) (t 2.0))))
+                         (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-dc (pvec-push (pvec-empty)
+                           (dw.column/make-dwchunk 1 (dw.schema/dw-pvec-from-list
+                             (list (dw.column/ChunkStrDict (i32-vec-make 1 cid) dict2 nil) (dw.column/ChunkF64 (f64-vec-make 1 fv) nil))))) 0)))
+                     0 (pvec-empty))))
+         (tabs-dc (map-put (make-map) "dc" tbl-dc))
+         (dc-l1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-dc "(query :from dc :group (s) :select ((count *)) :limit 1)"))
+         (dc-l8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-dc "(query :from dc :group (s) :select ((count *)) :limit 1)"))
+         (dc-s1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-dc "(query :from dc :group (s) :select ((count *) (as (sum f) sf)) :order ((asc s)))"))
+         (dc-s8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-dc "(query :from dc :group (s) :select ((count *) (as (sum f) sf)) :order ((asc s)))"))
+         (dc-ok (and (equal dc-l1 dc-l8)
+                     (match dc-l1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValStr s) (equal s "zeta")) (_ nil))) (_ nil))
+                     (equal dc-s1 dc-s8)
+                     (match dc-s1
+                       ((result/Ok (cons _ (cons r1 nil))) (match (pvec-ref r1 2) ((dw.schema/DwValF64 v) (f64= v 1.0)) (_ nil)))
+                       (_ nil)))))
+    (and flip-ok push-ok ms0-ok k2-ok d1-ok dc-ok)))
 
 ;; Build a null-free 3-column table from rows of i64-like values (DwValI64 for i64/ts, DwValI32/DwValF64 per type).
 (def- w10-rows-tbl ((sc dw.schema/DwSchema) (rows (list (pvec dw.schema/DwVal)))) -> dw.column/DwTable
@@ -4044,7 +4172,12 @@
          (r7-ok (and lj-agg-step-ok r8-step-ok
                      (equal gt-1 gt-8)
                      (match gt-1 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 0.0)) (_ nil))) (_ nil))
-                     (result/ok-p hts-1) (equal hts-1 hts-8)
+                     (equal hts-1 hts-8)
+                     (match hts-1
+                       ((result/Ok (cons r nil))
+                        (and (match (pvec-ref r 0) ((dw.schema/DwValI64 v) (fx= v 10000000)) (_ nil))
+                             (match (pvec-ref r 1) ((dw.schema/DwValI64 v) (fx= v 2)) (_ nil))))
+                       (_ nil))
                      (equal duae-1 duae-8)
                      (match duae-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValI32 v) (fx= v 10)) (_ nil))) (_ nil))
                      (equal al257-1 al257-8)
