@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3431,6 +3431,137 @@ func xaBeA64PpRetgtStore(st any, oldR any, newR any) any {
 	}
 }
 
+// Decode 64-bit signed constant from 1-insn `(movz/movn r imm 0)` with `0 <= r <= 28`, or nil.
+// local
+func xaBeA64PpMovw0Val(ins any) any {
+	op := alHead(ins)
+	if ((alEq(op, alSym("movz")) || alEq(op, alSym("movn"))) &&
+		(nth(1, ins) >= 0) &&
+		(nth(1, ins) < 29) &&
+		(nth(3, ins) == 0)) {
+		if alEq(op, alSym("movz")) {
+			return nth(2, ins)
+		} else {
+			return alWrap((-1 - nth(2, ins)))
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when `cmp-r`/`cmp-i` instruction `ins` reads GPR `r`.
+// local
+func xaBeA64PpCmpUsesP(ins any, r any) any {
+	return ((nth(1, ins) == r) || (alEq(alHead(ins), alSym("cmp-r")) && (nth(2, ins) == r)))
+}
+
+// Try to fold `(movz/movn rA kA 0); (movz/movn rB kB 0); (cmp-r/cmp-i ...); (csel d rA rB cc)` into 3 insns
+// (`movz/movn keep; cmp; csinc/csneg/csinv`) when the dropped constant reg is unused by `cmp` and dead after `csel`.
+// local
+func xaBeA64PpFoldMov2Csel(i0 any, i1 any, i2 any, i3 any, tail any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any) any {
+	v0 := xaBeA64PpMovw0Val(i0)
+	v1 := xaBeA64PpMovw0Val(i1)
+	op2 := alHead(i2)
+	if ((v0 == nil) ||
+		(v1 == nil) ||
+		(nth(1, i0) == nth(1, i1)) ||
+		(!(alEq(op2, alSym("cmp-r")) || alEq(op2, alSym("cmp-i")))) ||
+		(!(alEq(alHead(i3), alSym("csel")))) ||
+		(nth(1, i3) < 0) ||
+		(nth(1, i3) >= 29)) {
+		return nil
+	} else {
+		r0 := nth(1, i0)
+		r1 := nth(1, i1)
+		d := nth(1, i3)
+		a := nth(2, i3)
+		b := nth(3, i3)
+		cc := nth(4, i3)
+		inv := func() any { if (xaBeA64CcCode(cc) < 14) { return xaBeA64InvertCc(cc) }; return nil }()
+		if (inv == nil) {
+			return nil
+		} else if ((a == r0) && (b == r1)) {
+			r1Ok := alAnd(
+				(!(alTruthy(xaBeA64PpCmpUsesP(i2, r1)))),
+				func() any {
+					return alOr(
+						(d == r1),
+						func() any {
+							return xaBeA64PpDeadAfterP(r1, tail, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32)
+						},
+					)
+				},
+			)
+			r0Ok := alAnd(
+				(!(alTruthy(xaBeA64PpCmpUsesP(i2, r0)))),
+				func() any {
+					return alOr(
+						(d == r0),
+						func() any {
+							return xaBeA64PpDeadAfterP(r0, tail, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32)
+						},
+					)
+				},
+			)
+			if (alTruthy(r1Ok) && (v1 == alWrap((0 - v0)))) {
+				return []any{i0, i2, []any{alSym("csneg"), d, r0, r0, cc}}
+			} else if (alTruthy(r1Ok) && (v1 == alWrap((-1 - v0)))) {
+				return []any{i0, i2, []any{alSym("csinv"), d, r0, r0, cc}}
+			} else if (alTruthy(r1Ok) && (v1 == alWrap((v0 + 1)))) {
+				return []any{i0, i2, []any{alSym("csinc"), d, r0, r0, cc}}
+			} else if (alTruthy(r0Ok) && (v0 == alWrap((0 - v1)))) {
+				return []any{i1, i2, []any{alSym("csneg"), d, r1, r1, inv}}
+			} else if (alTruthy(r0Ok) && (v0 == alWrap((-1 - v1)))) {
+				return []any{i1, i2, []any{alSym("csinv"), d, r1, r1, inv}}
+			} else if (alTruthy(r0Ok) && (v0 == alWrap((v1 + 1)))) {
+				return []any{i1, i2, []any{alSym("csinc"), d, r1, r1, inv}}
+			} else {
+				return nil
+			}
+		} else if ((a == r1) && (b == r0)) {
+			r0Ok := alAnd(
+				(!(alTruthy(xaBeA64PpCmpUsesP(i2, r0)))),
+				func() any {
+					return alOr(
+						(d == r0),
+						func() any {
+							return xaBeA64PpDeadAfterP(r0, tail, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32)
+						},
+					)
+				},
+			)
+			r1Ok := alAnd(
+				(!(alTruthy(xaBeA64PpCmpUsesP(i2, r1)))),
+				func() any {
+					return alOr(
+						(d == r1),
+						func() any {
+							return xaBeA64PpDeadAfterP(r1, tail, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32)
+						},
+					)
+				},
+			)
+			if (alTruthy(r0Ok) && (v0 == alWrap((0 - v1)))) {
+				return []any{i1, i2, []any{alSym("csneg"), d, r1, r1, cc}}
+			} else if (alTruthy(r0Ok) && (v0 == alWrap((-1 - v1)))) {
+				return []any{i1, i2, []any{alSym("csinv"), d, r1, r1, cc}}
+			} else if (alTruthy(r0Ok) && (v0 == alWrap((v1 + 1)))) {
+				return []any{i1, i2, []any{alSym("csinc"), d, r1, r1, cc}}
+			} else if (alTruthy(r1Ok) && (v1 == alWrap((0 - v0)))) {
+				return []any{i0, i2, []any{alSym("csneg"), d, r0, r0, inv}}
+			} else if (alTruthy(r1Ok) && (v1 == alWrap((-1 - v0)))) {
+				return []any{i0, i2, []any{alSym("csinv"), d, r0, r0, inv}}
+			} else if (alTruthy(r1Ok) && (v1 == alWrap((v0 + 1)))) {
+				return []any{i0, i2, []any{alSym("csinc"), d, r0, r0, inv}}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
 // Post-liveness AArch64 micro-peepholes (`mvn+and -> bic`, dead `sbfm`/`ubfm`/`movz 0` before narrow store, `cmp+bcond+sub -> subs+bcond`,
 // `add1/neg/mvn + csel`, `cset+cmp0+csel*`, `cset+cbz/cbnz -> bcond/cbz/tbz`, `and+cmp0 -> tst/tbz`, and dead `add-i 16`).
 // local
@@ -3621,6 +3752,44 @@ func xaBeA64PostPeepLoop(xs any, lblM any, linM any, flagM any, callUseM any, si
 				singleRetP,
 				rawMvP,
 				alCons(xaBeA64PeepFoldCselOp(ins, alHead(r1)), acc),
+			)
+		} else if ((alEq(op, alSym("movz")) || alEq(op, alSym("movn"))) &&
+			pairp(r1) &&
+			pairp(alTail(r1)) &&
+			pairp(alTail(alTail(r1))) &&
+			(!(xaBeA64PpFoldMov2Csel(
+				ins,
+				alHead(r1),
+				alHead(alTail(r1)),
+				alHead(alTail(alTail(r1))),
+				alTail(alTail(alTail(r1))),
+				lblM,
+				linM,
+				callUseM,
+				singleRetP,
+				rawMvP,
+			) == nil))) {
+			rep := xaBeA64PpFoldMov2Csel(
+				ins,
+				alHead(r1),
+				alHead(alTail(r1)),
+				alHead(alTail(alTail(r1))),
+				alTail(alTail(alTail(r1))),
+				lblM,
+				linM,
+				callUseM,
+				singleRetP,
+				rawMvP,
+			)
+			return xaBeA64PostPeepLoop(
+				alTail(alTail(alTail(r1))),
+				lblM,
+				linM,
+				flagM,
+				callUseM,
+				singleRetP,
+				rawMvP,
+				xaRevPrepend(rep, acc),
 			)
 		} else if (alEq(op, alSym("add-i")) &&
 			alEqual(nth(3, ins), 16) &&

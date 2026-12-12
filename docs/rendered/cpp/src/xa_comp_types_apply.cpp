@@ -2394,6 +2394,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       } else if (al_truthy(xa_str_in(hn, "+", "-", "*", "/"))) {
         const auto dyn2 = xa_gtyp_chk_num_ops(hn, arg_vals, state, dyn1);
         return al_cons(al_if((argc > int64_t{0}), [&]() { return xa_gtyp_num_res_type(arg_vals, al_head(dyn2), "i64"); }, [&]() { return "i64"; }), dyn2);
+      } else if (al_equal(hn, "mod") && al_equal(argc, int64_t{2})) {
+        return al_cons(xa_gtyp_num_res_type(arg_vals, al_head(dyn1), "i64"), dyn1);
       } else if (al_truthy(xa_str_in(hn, "<", "<=", ">", ">=", "="))) {
         const auto dyn2 = xa_gtyp_chk_num_ops(hn, arg_vals, state, dyn1);
         return al_cons("bool", dyn2);

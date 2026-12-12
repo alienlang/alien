@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3438,6 +3438,26 @@ def xa_air_r1_lh_set(blocks: list[Any], b: int, nb: int, m):
         is_lh = xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "loop-header")
         return xa_air_r1_lh_set(blocks, al_wrap((b + 1)), nb, (map_put(m, b, True) if al_truthy(is_lh) else m))
 
+# True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
+# use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+# local
+def xa_air_r1_sbr_user_moves_p(insts: list[Any], i: int, n: int, tb: int, dset, lm, vt):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        l = (lm.get(xa_air_v_dst_name(head(ds))) if (pairp(ds) and (tail(ds) is None)) else None)
+        if ((not (l is None)) and
+            (not al_num_eq(l, tb)) and
+            al_truthy(xa_air_sbb_ops_uses_any_p(as_, dset)) and
+            al_truthy(xa_air_r1_pure_sink_op_p(str(xa_air_inst_op(ins)))) and
+            al_truthy(xa_air_r1_no_val_args_p(as_, vt))):
+            return True
+        else:
+            return xa_air_r1_sbr_user_moves_p(insts, al_wrap((i + 1)), n, tb, dset, lm, vt)
+
 # Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 # non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 # local
@@ -3493,8 +3513,16 @@ def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, 
                                                                             (
                                                                                 (
                                                                                     (
-                                                                                        al_bool((not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(us), dn)))) and
-                                                                                        al_bool((not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(us)), dn))))
+                                                                                        (
+                                                                                            (
+                                                                                                lambda ti:
+                                                                                                    al_bool((not al_truthy(xa_air_r1_sbr_user_moves_p(ti, 0, al_len(ti), head(tail(us)), map_put({}, dn, True), lm, vt))))
+                                                                                            )(xa_air_blk_insts(al_vec_ref(blocks, head(tail(us)))))
+                                                                                            if (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(us)), dn)))
+                                                                                            else None
+                                                                                        )
+                                                                                        if (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(us), dn)))
+                                                                                        else None
                                                                                     )
                                                                                     if al_truthy(xa_air_r1_no_lh_path_p(head(tail(us)), b, idom, lh_m, nb))
                                                                                     else None

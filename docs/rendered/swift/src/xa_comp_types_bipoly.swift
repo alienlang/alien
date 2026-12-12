@@ -1137,6 +1137,8 @@ func xaGtypMkNils(_ n: Int64, _ acc: [Any]) -> [Any] {
 func xaGtypBiRetType(_ hn: Any?, _ argc: Any?) -> Any? {
     if (argc == 3 && hn == "ffi-f64-dot-norm-ptr") {
         return ["values", ["f64", "f64"], true]
+    } else if (argc == 2 && hn == "mod") {
+        return "int"
     } else {
         return xaGtypNormBase(xaTypBuiltinRet(hn, argc))
     }

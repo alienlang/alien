@@ -4501,6 +4501,98 @@ fn xa_air_rt_w1s_los_routines() -> Val {
                     ]
                 ]
             ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1s_los_drop",
+            vec![vec![sym("m"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 8, -1], 1],
+                vec![sym("ret")]
+            ],
+            vec![
+                sym("let"),
+                vec![vec![sym("bytes"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 0]]],
+                vec![
+                    sym("impl"),
+                    vec![sym("apple"), vec![sym("call-void"), "rt_pal_munmap_raw", sym("m"), sym("bytes")]],
+                    vec![sym("portable"), vec![sym("sys-void"), sym("munmap"), sym("m"), sym("bytes")]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1s_los_release_all_tc",
+            vec![vec![sym("tc"), sym("i64")], vec![sym("unmap_tab"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69704]], 0, 0],
+            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69712]], 0, 0],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("tab"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0]
+                    ]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("tab"), 0], vec![sym("ret")]],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("len"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tab")], 8]],
+                        vec![sym("cap"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tab")], 0]],
+                        vec![sym("ep"), sym("i64"), vec![sym("+"), sym("tab"), 16]],
+                        vec![sym("i"), sym("i64"), 0]
+                    ],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("i"), sym("len")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("m"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("loadx"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], sym("i"), 8, 0],
+                                        -2
+                                    ]
+                                ]
+                            ],
+                            vec![sym("call-void"), "rt_w1s_los_drop", sym("m")]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ],
+                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("tab")], 8, 0],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("unmap_tab"), 0],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("bytes"), sym("i64"), vec![sym("call"), "rt_w1s_sbin_bytes", sym("cap")]]],
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0, 0],
+                            vec![
+                                sym("impl"),
+                                vec![sym("apple"), vec![sym("call-void"), "rt_pal_munmap_raw", sym("tab"), sym("bytes")]],
+                                vec![sym("portable"), vec![sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("len"), 0],
+                            vec![sym("call-void"), "rt_w1s_sbin_reindex", sym("tab"), 0]
+                        ]
+                    ]
+                ]
+            ]
         ]
     ]
 }

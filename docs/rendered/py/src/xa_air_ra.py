@@ -3706,7 +3706,12 @@ def xa_air_ra_lx_refill_loop(pairs, cx, loc_map, occ, used: int, rem):
             fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], elig1)
             tl = (None if (iv[7] is None) else loc_map.get(iv[7]))
             ti = (xa_air_ra_lx_cand_idx(tl, cx[5], elig1) if stringp(tl) else -1)
-            r0 = (fi if ((fi >= 0) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs))) else (ti if ((ti >= 0) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, ti), rs))) else (xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) if (not al_num_eq(elig1, 0)) else -1)))
+            pi = (
+                -1
+                if al_num_eq(elig1, 0)
+                else xa_air_ra_lx_partner_w(iv, elig1, occ, rs, s, 0, loc_map, cx[5], cx)
+            )
+            r0 = (fi if ((fi >= 0) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs))) else (ti if ((ti >= 0) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, ti), rs))) else (pi if (pi >= 0) else (xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) if (not al_num_eq(elig1, 0)) else -1))))
             r = (
                 xa_air_ra_lx_refill_pick(cands, elig, occ, rs)
                 if ((r0 < 0) and (w >= 40) and (not al_num_eq(elig, elig1)))
@@ -4055,13 +4060,20 @@ def xa_air_ra_density_len(w: int, rlen: int) -> int:
         return al_wrap((al_wrap((w * 1024)) // (al_wrap((16 + rlen)) if (rlen > 0) else 16)))
 
 # Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-# too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+# too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+# density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
 def xa_air_ra_evict_one_w(ent, s: int, hot_end: int, iv_len: int, iv_d: int, iv_w: int, weight_m) -> int:
     other = tail(tail(ent))
     w = xa_air_ra_iv_weight(other[0], weight_m)
     olen = xa_air_ra_ranges_len_hot(head(tail(ent)), s, hot_end)
     ow = xa_air_ra_density_len(w, olen)
-    if ((w < iv_w) and ((ow < iv_d) or ((olen >= iv_len) and (ow <= iv_d)))):
+    if ((w < 100) and
+        (iv_w >= 100) and
+        al_eq(xa_air_ra_rep_kind(other[1]), sym("raw-int")) and
+        (not al_equal(other[1], "ptr")) and
+        (not ((al_len(other) > 4) and al_truthy(other[4])))):
+        return ow
+    elif ((w < iv_w) and ((ow < iv_d) or ((olen >= iv_len) and (ow <= iv_d)))):
         return ow
     elif ((w <= al_wrap((iv_w * 2))) and (olen >= al_wrap((iv_len * 32))) and (al_wrap((ow * 4)) < iv_d)):
         return ow

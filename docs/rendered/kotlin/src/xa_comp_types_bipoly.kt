@@ -1518,10 +1518,16 @@ fun xaGtypMkNils(n: Long, acc: List<Any?>): List<Any?> {
 
 // Generic return type of builtin `hn` at arity `argc`, preserving multi-value builtins like `ffi-f64-dot-norm-ptr`.
 fun xaGtypBiRetType(hn: Any?, argc: Any?): Any? {
-    if (argc == 3L && hn == "ffi-f64-dot-norm-ptr") {
-        return listOf("values", listOf("f64", "f64"), true)
-    } else {
-        return xaGtypNormBase(xaTypBuiltinRet(hn, argc))
+    when {
+        (argc == 3L && hn == "ffi-f64-dot-norm-ptr") -> {
+            return listOf("values", listOf("f64", "f64"), true)
+        }
+        (argc == 2L && hn == "mod") -> {
+            return "int"
+        }
+        else -> {
+            return xaGtypNormBase(xaTypBuiltinRet(hn, argc))
+        }
     }
 }
 

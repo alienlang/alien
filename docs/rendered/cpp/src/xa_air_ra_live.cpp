@@ -6909,17 +6909,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+/// Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`.
 // local
-[[nodiscard]] AlVal xa_air_ra_evict_many_loop(auto occ, auto rs, int64_t s, int64_t hot_end, auto weight_m, int64_t wsum, int64_t lsum, int64_t mend) {
+[[nodiscard]] AlVal xa_air_ra_evict_many_loop(auto occ, auto rs, int64_t s, int64_t hot_end, auto weight_m, int64_t wsum, int64_t lsum, int64_t mend, auto keep) {
   if (al_is_null(occ)) {
-    return std::vector<AlVal>{wsum, lsum, mend};
+    return std::vector<AlVal>{wsum, lsum, mend, keep};
   } else if ((al_head(al_head(occ)) >= s) &&
     al_truthy(xa_air_ra_ranges_meet_p(al_head(al_tail(al_head(occ))), rs))) {
     const auto ent = al_head(occ);
     const auto other = al_tail(al_tail(ent));
     const auto w = xa_air_ra_iv_weight(al_at_c<0>(other), weight_m);
     const auto rl = xa_air_ra_ranges_len_hot(al_head(al_tail(ent)), s, hot_end);
+    const auto k1 = al_or(
+      keep,
+      [&]() -> AlVal {
+        return al_or(
+          al_and((al_len(other) > int64_t{4}), [&]() -> AlVal { return al_at_c<4>(other); }),
+          [&]() -> AlVal {
+            return (al_equal(al_at_c<1>(other), "ptr") ||
+              (!(al_eq(xa_air_ra_rep_kind(al_at_c<1>(other)), al_sym("raw-int")))));
+          }
+        );
+      }
+    );
     return xa_air_ra_evict_many_loop(
       al_tail(occ),
       rs,
@@ -6928,10 +6940,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
       weight_m,
       al_fx_add(wsum, w),
       al_fx_add(lsum, rl),
-      xa_air_ra_max2(mend, al_head(ent))
+      xa_air_ra_max2(mend, al_head(ent)),
+      k1
     );
   } else {
-    return xa_air_ra_evict_many_loop(al_tail(occ), rs, s, hot_end, weight_m, wsum, lsum, mend);
+    return xa_air_ra_evict_many_loop(
+      al_tail(occ),
+      rs,
+      s,
+      hot_end,
+      weight_m,
+      wsum,
+      lsum,
+      mend,
+      keep
+    );
   }
 }
 
@@ -6945,11 +6968,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
     weight_m,
     int64_t{0},
     int64_t{0},
-    int64_t{-1}
+    int64_t{-1},
+    nullptr
   );
   const auto ws = al_at_c<0>(sm);
   const auto ow = xa_air_ra_density_len(ws, al_at_c<1>(sm));
-  if ((ws < iv_w) && (ow < iv_d)) {
+  if (((ws < int64_t{100}) && (iv_w >= int64_t{100}) && (!al_truthy(al_at_c<3>(sm)))) ||
+    ((ws < iv_w) && (ow < iv_d))) {
     return al_cons(ow, al_at_c<2>(sm));
   } else {
     return nullptr;

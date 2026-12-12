@@ -962,8 +962,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_append_fast(
         sexp(
           al_cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
-          al_cons("rt_w2p_sbin_drop", "rt_lib_stop_threads_nopar"),
-          al_cons("rt_w2p_sbin_release_all_tc", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+          al_cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
           al_cons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
         ),
         xa_append_fast(xa_air_rt_compact_nopar_alts(), a0)
