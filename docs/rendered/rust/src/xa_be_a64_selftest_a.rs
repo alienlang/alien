@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 93 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2665,21 +2665,177 @@ pub fn xa_be_a64_td_x1617_selftest() -> Val {
         vec![o4, o56, o57, o59, o59, o10],
         vec![i_st, vec![sym("ldur-x"), 1, 21, 35], vec![sym("ldur-x"), 2, 21, 43], i_b]
     );
+    if (xa_be_a64_peep_fold_tail_diamond(br, td_x16, 10, ref_, bm)).is_none() {
+        if (xa_be_a64_peep_fold_tail_diamond(br, td_x17, 10, ref_, bm)).is_none() {
+            if (xa_be_a64_peep_fold_tail_diamond(br, td_movk, 10, ref_, bm)).is_none() {
+                if pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16, 10, ref_, bm)) {
+                    if pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, 10, ref_, bm)) {
+                        if pairp(xa_be_a64_peep_fold_tail_diamond(br, td_ok, 10, ref_, bm)) {
+                            if (nth(1, own_res) == o6) {
+                                if (nth(2, own_res) == o8) {
+                                    if (nth(1, ld_res) == o56) {
+                                        (if (nth(2, ld_res) == o57) { xa_be_a64_cold_stub_csel_selftest() } else { None })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Verify A-CSP cold-range isolation across shrink-wrap early-ret + cold rt_div_zero stubs and 3/4-insn csneg/csinv folding.
+pub fn xa_be_a64_cold_stub_csel_selftest() -> Val {
+    let ir_cs = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("cmp-i"), 3, 0],
+        vec![sym("bcond"), "le", 13],
+        vec![sym("sbfm"), 2, 3, 3, 63],
+        vec![sym("cbz"), 2, 14],
+        vec![sym("sdiv"), 5, 4, 2],
+        vec![sym("ret")],
+        vec![sym("lbl"), 11],
+        vec![sym("bl"), "rt_err_not_num"],
+        vec![sym("brk"), 0],
+        vec![sym("lbl"), 13],
+        vec![sym("mov-rr"), 0, 2],
+        vec![sym("str-x"), 31, 28, 224],
+        vec![sym("ret")],
+        vec![sym("lbl"), 14],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("bl"), "rt_div_zero"],
+        vec![sym("brk"), 0]
+    ];
+    let v_cs = xa_air_list_to_vec(ir_cs);
+    let o02 = vec![0, 2, None];
+    let o41 = vec![4, 1, None];
+    let o42 = vec![4, 2, None];
+    let o80 = vec![8, 0, None];
+    let o42c = vec![4, 2, true];
+    let os_cs = vec![
+        sym("pro"),
+        o02,
+        o02,
+        o41,
+        None,
+        o42,
+        o42,
+        o80,
+        o80,
+        o80,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        o42c,
+        o42c
+    ];
+    let pos_cs = map_put(map_put(map_put(HashMap::new(), 0, 0), 4, 1), 8, 2);
+    let fin = xa_be_a64_ev_final_owners(v_cs, ir_cs, os_cs, pos_cs);
+    let ir_rt = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("cbz"), 0, 10],
+        vec![sym("cbz"), 1, 13],
+        vec![sym("ret")],
+        vec![sym("lbl"), 10],
+        vec![sym("bl"), "rt_div_zero"],
+        vec![sym("brk"), 0],
+        vec![sym("lbl"), 13],
+        vec![sym("mov-rr"), 0, 2],
+        vec![sym("ret")]
+    ];
+    let os_rt = vec![sym("pro"), o02, o41, o42, o42c, o42c, o42c, None, None, None];
+    let st_rt = xa_be_a64_ev_stubs(
+        ir_rt,
+        os_rt,
+        None,
+        None,
+        None,
+        xa_be_a64_ev_br_owners(ir_rt, os_rt, HashMap::new())
+    );
+    let f_neg = xa_be_a64_peep_fold_csel_fuse3(
+        vec![sym("neg-r"), 6, 1],
+        vec![vec![sym("cmp-i"), 5, 0], vec![sym("csel"), 5, 1, 6, "eq"], vec![sym("ret")]],
+        vec![64, 0, 0]
+    );
+    let f_imm4 = xa_be_a64_peep_fold_csel_fuse3(
+        vec![sym("movz"), 4, 56, 0],
+        vec![
+            vec![sym("movn"), 5, 55, 0],
+            vec![sym("cmp-r"), 0, 1],
+            vec![sym("csel"), 4, 4, 5, "eq"],
+            vec![sym("ret")]
+        ],
+        vec![48, 48, 16, 0]
+    );
+    let f_inv3 = xa_be_a64_peep_fold_csel_fuse3(
+        vec![sym("movz"), 4, 42, 0],
+        vec![vec![sym("movn"), 5, 42, 0], vec![sym("csel"), 4, 4, 5, "gt"], vec![sym("ret")]],
+        vec![48, 16, 0]
+    );
     (
-        (xa_be_a64_peep_fold_tail_diamond(br, td_x16, 10, ref_, bm)).is_none() &&
+        (al_at(fin, 10) == o80) &&
         (
-            (xa_be_a64_peep_fold_tail_diamond(br, td_x17, 10, ref_, bm)).is_none() &&
+            (al_at(fin, 13) == o80) &&
             (
-                (xa_be_a64_peep_fold_tail_diamond(br, td_movk, 10, ref_, bm)).is_none() &&
+                (al_at(fin, 14) == vec![4, 1, true]) &&
                 (
-                    pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16, 10, ref_, bm)) &&
+                    (al_at(fin, 18) == vec![4, 1, true]) &&
                     (
-                        pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, 10, ref_, bm)) &&
+                        (nth(7, st_rt) == vec![-1, -1, true]) &&
                         (
-                            pairp(xa_be_a64_peep_fold_tail_diamond(br, td_ok, 10, ref_, bm)) &&
+                            (nth(9, st_rt) == vec![-1, -1, true]) &&
                             (
-                                (nth(1, own_res) == o6) &&
-                                ((nth(2, own_res) == o8) && ((nth(1, ld_res) == o56) && (nth(2, ld_res) == o57)))
+                                pairp(f_neg) &&
+                                (
+                                    (nth(1, f_neg) == vec![sym("cmp-i"), 5, 0]) &&
+                                    (
+                                        (nth(2, f_neg) == vec![sym("csneg"), 5, 1, 1, "eq"]) &&
+                                        (
+                                            pairp(f_imm4) &&
+                                            (
+                                                (nth(1, f_imm4) == vec![sym("movz"), 4, 56, 0]) &&
+                                                (
+                                                    (nth(2, f_imm4) == vec![sym("cmp-r"), 0, 1]) &&
+                                                    (
+                                                        (head(nth(3, f_imm4)) == vec![sym("csneg"), 4, 4, 4, "eq"]) &&
+                                                        (
+                                                            pairp(f_inv3) &&
+                                                            (
+                                                                (nth(1, f_inv3) == vec![sym("movz"), 4, 42, 0]) &&
+                                                                (nth(2, f_inv3) == vec![sym("csinv"), 4, 4, 4, "gt"])
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )

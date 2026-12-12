@@ -1391,6 +1391,12 @@ pub fn xa_be_a64_peep_bwd_fuse3(ins: Val, out: Val, lout: Val, flag_m: Val, ft_f
             } else {
                 None
             }
+        } else if (al_eq(op, sym("neg-r")) ||
+            al_eq(op, sym("mvn-r")) ||
+            al_eq(op, sym("add-i")) ||
+            al_eq(op, sym("movz")) ||
+            al_eq(op, sym("movn"))) {
+            xa_be_a64_peep_fold_csel_fuse3(ins, out, lout)
         } else {
             None
         }
@@ -1477,7 +1483,7 @@ fn xa_be_a64_peep_bwd_blk_fast(rev_insns: Val, live: Val, out: Val, lout: Val, d
                 } else {
                     let f3 = if al_truthy(&({
                             let __xar_case_k_2 = op;
-                            if __xar_case_k_2 == sym("add-r") || __xar_case_k_2 == sym("add-r-lsl") || __xar_case_k_2 == sym("mul") || __xar_case_k_2 == sym("ubfm") || __xar_case_k_2 == sym("sbfm") || __xar_case_k_2 == sym("ldr-b") || __xar_case_k_2 == sym("ldur-b") || __xar_case_k_2 == sym("ldr-rb") || __xar_case_k_2 == sym("ldr-h") || __xar_case_k_2 == sym("ldur-h") || __xar_case_k_2 == sym("ldr-rh") || __xar_case_k_2 == sym("ldr-w") || __xar_case_k_2 == sym("ldur-w") || __xar_case_k_2 == sym("ldr-rw") {
+                            if __xar_case_k_2 == sym("add-r") || __xar_case_k_2 == sym("add-r-lsl") || __xar_case_k_2 == sym("mul") || __xar_case_k_2 == sym("ubfm") || __xar_case_k_2 == sym("sbfm") || __xar_case_k_2 == sym("ldr-b") || __xar_case_k_2 == sym("ldur-b") || __xar_case_k_2 == sym("ldr-rb") || __xar_case_k_2 == sym("ldr-h") || __xar_case_k_2 == sym("ldur-h") || __xar_case_k_2 == sym("ldr-rh") || __xar_case_k_2 == sym("ldr-w") || __xar_case_k_2 == sym("ldur-w") || __xar_case_k_2 == sym("ldr-rw") || __xar_case_k_2 == sym("neg-r") || __xar_case_k_2 == sym("mvn-r") || __xar_case_k_2 == sym("add-i") || __xar_case_k_2 == sym("movz") || __xar_case_k_2 == sym("movn") {
                                 true
                             } else {
                                 None

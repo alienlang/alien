@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 92 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 93 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_be_a64_ir_has_op_p/2, xa_be_a64_ir_has_exact_op_p/2, xa_be_a64_ir_index_exact/3, xa_be_a64_ir_index_op/3, xa_be_a64_ir_count_op_loop/3, xa_be_a64_ir_has_lbl_def_p/2, xa_be_a64_ir_has_lbl_ref_p/2, xa_be_a64_selftest_src/0, xa_be_a64_selftest_priv_src/0, xa_be_a64_far_unconditional_selftest/0, xa_be_a64_packed_far_unconditional_selftest/0, xa_be_a64_neon_enc_table/0, xa_be_a64_neon_bad_forms/0, xa_be_a64_neon_enc_loop/2, xa_be_a64_neon_bad_loop/2, xa_be_a64_ins_match_p/2, xa_be_a64_ir_match_p/2, xa_be_a64_neon_cat_irs/2, xa_be_a64_neon_missing_loop/3, xa_be_a64_neon_selftest_src/0, xa_be_a64_neon_lower_pats/0, xa_be_a64_neon_lower_check/1, xa_be_a64_neon_selftest/0, xa_be_a64_jtbl_arms_text/4, xa_be_a64_ir_has_cmp_i_p/2, xa_be_a64_p4_codegen_selftest/0, xa_be_a64_r2_codegen_selftest/0, xa_be_a64_r3_codegen_selftest/0, xa_be_a64_r5_local_peep_selftest/0, xa_be_a64_csp_own_peep_selftest/0, xa_be_a64_td_x1617_selftest/0, xa_be_a64_pcmix_seed/4, xa_be_a64_pcmix_init/4, xa_be_a64_pcmix_sim/3, xa_be_a64_pcmix_check/4, xa_be_a64_pcmix_run/2, xa_be_a64_air_elf_cli/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out/7, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers_opt/2, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_be_a64_compile_mod_par/6, xa_be_a64_compile_fns_packed_loop_sv/9, xa_be_a64_compile_fns_packed_loop_nhr/10, xa_be_a64_compile_fns_packed_loop/8, xa_be_a64_par_compile_packed_chunk/1, xa_be_a64_par_merge_packed_res/14, xa_be_a64_compile_mod_packed_par/6, xa_be_a64_compile_mod_packed_par_nhr/7, xa_be_a64_compile_full_rt_packed/5, xa_be_a64_ast_sv_builtin_p/1, xa_be_a64_ast_sv_push_cond/3, xa_be_a64_ast_sv_push_case/3, xa_be_a64_ast_sv_push_all/3, xa_be_a64_ast_sv_expr_loop/4, xa_be_a64_ast_sv_init/5, xa_be_a64_compute_ast_sv_lbls/3, xa_be_a64_split_fused_chunks_loop/13, xa_be_a64_dedup_refs_loop/3, xa_be_a64_par_fused_chunk_loop/17, xa_be_a64_par_fused_chunk/1, xa_be_a64_par_merge_fused_res/17, xa_be_a64_compile_mod_par_opts/7, xa_be_a64_compile_mod_full_opts/7, xa_be_a64_compile_mod_opts/5, xa_be_a64_compile_mod/4]).
+-export([xa_be_a64_ir_has_op_p/2, xa_be_a64_ir_has_exact_op_p/2, xa_be_a64_ir_index_exact/3, xa_be_a64_ir_index_op/3, xa_be_a64_ir_count_op_loop/3, xa_be_a64_ir_has_lbl_def_p/2, xa_be_a64_ir_has_lbl_ref_p/2, xa_be_a64_selftest_src/0, xa_be_a64_selftest_priv_src/0, xa_be_a64_far_unconditional_selftest/0, xa_be_a64_packed_far_unconditional_selftest/0, xa_be_a64_neon_enc_table/0, xa_be_a64_neon_bad_forms/0, xa_be_a64_neon_enc_loop/2, xa_be_a64_neon_bad_loop/2, xa_be_a64_ins_match_p/2, xa_be_a64_ir_match_p/2, xa_be_a64_neon_cat_irs/2, xa_be_a64_neon_missing_loop/3, xa_be_a64_neon_selftest_src/0, xa_be_a64_neon_lower_pats/0, xa_be_a64_neon_lower_check/1, xa_be_a64_neon_selftest/0, xa_be_a64_jtbl_arms_text/4, xa_be_a64_ir_has_cmp_i_p/2, xa_be_a64_p4_codegen_selftest/0, xa_be_a64_r2_codegen_selftest/0, xa_be_a64_r3_codegen_selftest/0, xa_be_a64_r5_local_peep_selftest/0, xa_be_a64_csp_own_peep_selftest/0, xa_be_a64_td_x1617_selftest/0, xa_be_a64_cold_stub_csel_selftest/0, xa_be_a64_pcmix_seed/4, xa_be_a64_pcmix_init/4, xa_be_a64_pcmix_sim/3, xa_be_a64_pcmix_check/4, xa_be_a64_pcmix_run/2, xa_be_a64_air_elf_cli/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out/7, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers_opt/2, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_be_a64_compile_mod_par/6, xa_be_a64_compile_fns_packed_loop_sv/9, xa_be_a64_compile_fns_packed_loop_nhr/10, xa_be_a64_compile_fns_packed_loop/8, xa_be_a64_par_compile_packed_chunk/1, xa_be_a64_par_merge_packed_res/14, xa_be_a64_compile_mod_packed_par/6, xa_be_a64_compile_mod_packed_par_nhr/7, xa_be_a64_compile_full_rt_packed/5, xa_be_a64_ast_sv_builtin_p/1, xa_be_a64_ast_sv_push_cond/3, xa_be_a64_ast_sv_push_case/3, xa_be_a64_ast_sv_push_all/3, xa_be_a64_ast_sv_expr_loop/4, xa_be_a64_ast_sv_init/5, xa_be_a64_compute_ast_sv_lbls/3, xa_be_a64_split_fused_chunks_loop/13, xa_be_a64_dedup_refs_loop/3, xa_be_a64_par_fused_chunk_loop/17, xa_be_a64_par_fused_chunk/1, xa_be_a64_par_merge_fused_res/17, xa_be_a64_compile_mod_par_opts/7, xa_be_a64_compile_mod_full_opts/7, xa_be_a64_compile_mod_opts/5, xa_be_a64_compile_mod/4]).
 
 %% Selftest helper: check whether an AArch64 IR list contains any instruction with mnemonic `op`.
 xa_be_a64_ir_has_op_p(Ir, Op) ->
@@ -2389,16 +2389,121 @@ xa_be_a64_td_x1617_selftest() ->
         [O4, O56, O57, O59, O59, O10],
         [ISt, ['ldur-x', 1, 21, 35], ['ldur-x', 2, 21, 43], IB]
     ),
-    (al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdX16, 10, Ref, Bm)) andalso
-        al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdX17, 10, Ref, Bm)) andalso
-        al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdMovk, 10, Ref, Bm)) andalso
-        al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdDef16, 10, Ref, Bm)) andalso
-        al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdDef16k, 10, Ref, Bm)) andalso
-        al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdOk, 10, Ref, Bm)) andalso
-        (al_nth(1, OwnRes) =:= O6) andalso
-        (al_nth(2, OwnRes) =:= O8) andalso
-        (al_nth(1, LdRes) =:= O56) andalso
-        (al_nth(2, LdRes) =:= O57)).
+    case al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdX16, 10, Ref, Bm)) of
+        true ->
+            case al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdX17, 10, Ref, Bm)) of
+                true ->
+                    case al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdMovk, 10, Ref, Bm)) of
+                        true ->
+                            case al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdDef16, 10, Ref, Bm)) of
+                                true ->
+                                    case al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdDef16k, 10, Ref, Bm)) of
+                                        true ->
+                                            case al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdOk, 10, Ref, Bm)) of
+                                                true ->
+                                                    case (al_nth(1, OwnRes) =:= O6) of
+                                                        true ->
+                                                            case (al_nth(2, OwnRes) =:= O8) of
+                                                                true ->
+                                                                    case (al_nth(1, LdRes) =:= O56) of
+                                                                        true ->
+                                                                            case (al_nth(2, LdRes) =:= O57) of true -> xa_be_a64_cold_stub_csel_selftest(); false -> nil end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Verify A-CSP cold-range isolation across shrink-wrap early-ret + cold rt_div_zero stubs and 3/4-insn csneg/csinv folding.
+xa_be_a64_cold_stub_csel_selftest() ->
+    IrCs = [
+        [lbl, "f"],
+        ['cmp-i', 3, 0],
+        [bcond, "le", 13],
+        [sbfm, 2, 3, 3, 63],
+        [cbz, 2, 14],
+        [sdiv, 5, 4, 2],
+        [ret],
+        [lbl, 11],
+        [bl, "rt_err_not_num"],
+        [brk, 0],
+        [lbl, 13],
+        ['mov-rr', 0, 2],
+        ['str-x', 31, 28, 224],
+        [ret],
+        [lbl, 14],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        [bl, "rt_div_zero"],
+        [brk, 0]
+    ],
+    VCs = xa_air_list_to_vec(IrCs),
+    O02 = al_vec([0, 2, nil]),
+    O41 = al_vec([4, 1, nil]),
+    O42 = al_vec([4, 2, nil]),
+    O80 = al_vec([8, 0, nil]),
+    O42c = al_vec([4, 2, true]),
+    OsCs = [pro, O02, O02, O41, nil, O42, O42, O80, O80, O80, nil, nil, nil, nil, nil, nil, nil, O42c, O42c],
+    PosCs = al_put(al_put(al_put(#{}, 0, 0), 4, 1), 8, 2),
+    Fin = xa_be_a64_ev_final_owners(VCs, IrCs, OsCs, PosCs),
+    IrRt = [
+        [lbl, "f"],
+        [cbz, 0, 10],
+        [cbz, 1, 13],
+        [ret],
+        [lbl, 10],
+        [bl, "rt_div_zero"],
+        [brk, 0],
+        [lbl, 13],
+        ['mov-rr', 0, 2],
+        [ret]
+    ],
+    OsRt = [pro, O02, O41, O42, O42c, O42c, O42c, nil, nil, nil],
+    StRt = xa_be_a64_ev_stubs(IrRt, OsRt, nil, nil, nil, xa_be_a64_ev_br_owners(IrRt, OsRt, #{})),
+    FNeg = xa_be_a64_peep_fold_csel_fuse3(
+        ['neg-r', 6, 1],
+        [['cmp-i', 5, 0], [csel, 5, 1, 6, "eq"], [ret]],
+        [64, 0, 0]
+    ),
+    FImm4 = xa_be_a64_peep_fold_csel_fuse3(
+        [movz, 4, 56, 0],
+        [[movn, 5, 55, 0], ['cmp-r', 0, 1], [csel, 4, 4, 5, "eq"], [ret]],
+        [48, 48, 16, 0]
+    ),
+    FInv3 = xa_be_a64_peep_fold_csel_fuse3(
+        [movz, 4, 42, 0],
+        [[movn, 5, 42, 0], [csel, 4, 4, 5, "gt"], [ret]],
+        [48, 16, 0]
+    ),
+    ((al_at(Fin, 10) =:= O80) andalso
+        (al_at(Fin, 13) =:= O80) andalso
+        (al_at(Fin, 14) =:= al_vec([4, 1, true])) andalso
+        (al_at(Fin, 18) =:= al_vec([4, 1, true])) andalso
+        (al_nth(7, StRt) =:= al_vec([-1, -1, true])) andalso
+        (al_nth(9, StRt) =:= al_vec([-1, -1, true])) andalso
+        (is_list(FNeg) andalso FNeg =/= []) andalso
+        (al_nth(1, FNeg) =:= ['cmp-i', 5, 0]) andalso
+        (al_nth(2, FNeg) =:= [csneg, 5, 1, 1, "eq"]) andalso
+        (is_list(FImm4) andalso FImm4 =/= []) andalso
+        (al_nth(1, FImm4) =:= [movz, 4, 56, 0]) andalso
+        (al_nth(2, FImm4) =:= ['cmp-r', 0, 1]) andalso
+        (al_car(al_nth(3, FImm4)) =:= [csneg, 4, 4, 4, "eq"]) andalso
+        (is_list(FInv3) andalso FInv3 =/= []) andalso
+        (al_nth(1, FInv3) =:= [movz, 4, 42, 0]) andalso
+        (al_nth(2, FInv3) =:= [csinv, 4, 4, 4, "gt"])).
 
 %% Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
 %% initially holds the location itself as a unique token.

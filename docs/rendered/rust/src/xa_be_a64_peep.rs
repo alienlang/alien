@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2936,16 +2936,23 @@ pub fn xa_be_a64_ev_pos_of(pos: Val, bid: Val) -> Val {
 }
 
 /// Backward fill of unmatched owners over the reversed owners `rv` and instructions `ri`: each nil takes the owner of
-/// the next matched instruction (`nx`), unless that instruction is a label or the unmatched instruction is a branch (pass
-/// glue ending a block, or a branch a pass retargeted, belongs to the code before it), in which case it is left nil for
-/// xa-be-a64-ev-fill-fwd. `nl`: the next matched instruction is a label.
+/// the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
+/// instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
+/// which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
 pub fn xa_be_a64_ev_fill(rv: Val, ri: Val, nx: Val, nl: Val, acc: Val) -> Val {
     if rv.is_none() {
         acc
     } else {
         let m = head(rv);
-        let o = (if (!m.is_none()) { m } else { (if (al_truthy(&(nl)) || al_truthy(&(xa_be_a64_ev_br_p(head(ri))))) { None } else { nx }) });
-        xa_be_a64_ev_fill(tail(rv), tail(ri), (if m.is_none() { nx } else { m }), (if m.is_none() { nl } else { al_eq(head(head(ri)), sym("lbl")) }), cons(o, acc))
+        let op = head(head(ri));
+        let term_p = member(op, vec![sym("ret"), sym("brk"), sym("b"), sym("b-far"), sym("br")]);
+        let o = (if (!m.is_none()) { m } else { (if (al_truthy(&(nl)) || al_truthy(&(term_p)) || al_truthy(&(xa_be_a64_ev_br_p(head(ri))))) { None } else { nx }) });
+        let nl1 = if m.is_none() {
+            (if al_truthy(&(nl)) { nl } else { (if al_eq(op, sym("lbl")) { true } else { term_p }) })
+        } else {
+            al_eq(op, sym("lbl"))
+        };
+        xa_be_a64_ev_fill(tail(rv), tail(ri), (if m.is_none() { nx } else { m }), nl1, cons(o, acc))
     }
 }
 
@@ -2993,6 +3000,24 @@ pub fn xa_be_a64_ev_cold_lbl(ir: Val, os: Val, pv: Val, acc: Val) -> Val {
     }
 }
 
+/// True when an unmatched stub body starting at `ir`/`os` ends in a call-free `ret` (a shrink-wrap early exit stub).
+// local
+fn xa_be_a64_ev_stub_ret_p(ir: Val, os: Val) -> Val {
+    if (ir.is_none() || os.is_none() || (!head(os).is_none())) {
+        None
+    } else if al_eq(head(head(ir)), sym("lbl")) {
+        None
+    } else if al_truthy(&(member(head(head(ir)), vec![sym("bl"), sym("blr")]))) {
+        None
+    } else if al_eq(head(head(ir)), sym("ret")) {
+        true
+    } else if al_truthy(&(member(head(head(ir)), vec![sym("brk"), sym("b"), sym("b-far"), sym("br")]))) {
+        None
+    } else {
+        xa_be_a64_ev_stub_ret_p(tail(ir), tail(os))
+    }
+}
+
 /// Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 /// cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 /// label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
@@ -3005,7 +3030,10 @@ pub fn xa_be_a64_ev_stubs(ir: Val, os: Val, cold_p: Val, stub: Val, acc: Val, bo
         let lbl_p = al_eq(head(head(ir)), sym("lbl"));
         let c1 = (if al_truthy(&(cold_p)) { cold_p } else { (if vecp(o) { al_at(o, 2) } else { None }) });
         let bw = (if al_truthy(&(lbl_p)) { bo.get(nth(1, head(ir))) } else { None });
-        let s1 = (if (!o.is_none()) { None } else { (if (al_truthy(&(c1)) && al_truthy(&(lbl_p))) { if (vecp(bw) && (!(al_truthy(&(al_at(bw, 2))))) && (al_at(bw, 0) >= 0)) {
+        let s1 = (if (!o.is_none()) { None } else { (if (al_truthy(&(c1)) && al_truthy(&(lbl_p))) { if (vecp(bw) &&
+                (!(al_truthy(&(al_at(bw, 2))))) &&
+                (al_at(bw, 0) >= 0) &&
+                (!(al_truthy(&(xa_be_a64_ev_stub_ret_p(tail(ir), tail(os))))))) {
             vec![al_at(bw, 0), al_at(bw, 1), true]
         } else {
             vec![-1, -1, true]
@@ -3264,7 +3292,7 @@ pub fn xa_be_a64_ev_mono(os: Val, pos: Val, cur: Val, hc: Val, closed: Val, acc:
         xa_be_a64_ev_mono(tail(os), pos, cur, hc, closed, cons(head(os), acc))
     } else {
         let o = head(os);
-        let ok = (if (!vecp(o)) { (!vecp(cur)) } else { (if al_truthy(&(al_at(o, 2))) { ((o == cur) || (!(closed.contains_key(xa_be_a64_ev_key(o, pos))))) } else { (if (!vecp(hc)) { (!(closed.contains_key(al_at(o, 0)))) } else { (if (al_at(o, 0) == al_at(hc, 0)) { (al_at(o, 1) >= al_at(hc, 1)) } else { (!(closed.contains_key(al_at(o, 0)))) }) }) }) });
+        let ok = (if (!vecp(o)) { (!vecp(cur)) } else { (if al_truthy(&(al_at(o, 2))) { ((al_at(o, 0) < 0) || ((o == cur) || (!(closed.contains_key(xa_be_a64_ev_key(o, pos)))))) } else { (if (!vecp(hc)) { (!(closed.contains_key(al_at(o, 0)))) } else { (if (al_at(o, 0) == al_at(hc, 0)) { (al_at(o, 1) >= al_at(hc, 1)) } else { (!(closed.contains_key(al_at(o, 0)))) }) }) }) });
         let o1 = (if al_truthy(&(ok)) { o } else { cur });
         let c1 = if (al_truthy(&(ok)) && vecp(cur) && al_truthy(&(al_at(cur, 2))) && (!(o == cur))) {
             map_put(closed, xa_be_a64_ev_key(cur, pos), true)
@@ -3770,37 +3798,118 @@ pub fn xa_be_a64_ev_br_tgt(ins: Val) -> Val {
     }
 }
 
-/// Map `lbl -> list of hot owners` in `ov` that branch to `lbl`, built in one O(N) pass.
+/// Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
 pub fn xa_be_a64_ev_hot_br_map(v: Val, ov: Val, j: Val, n: Val, m: Val) -> Val {
     if (j >= n) {
         m
     } else {
-        let o = al_at(ov, j);
-        let tg = if (vecp(o) &&
-                (!(al_truthy(&(al_at(o, 2))))) &&
-                (!al_truthy(&(xa_be_a64_ev_dup_p(o)))) &&
-                (al_at(o, 0) >= 0)) {
-            xa_be_a64_ev_br_tgt(al_at(v, j))
-        } else {
-            None
-        };
-        xa_be_a64_ev_hot_br_map(v, ov, al_wrap((j + 1)), n, (if tg.is_none() { m } else { map_put(m, tg, cons(o, m.get(tg))) }))
+        let tg = xa_be_a64_ev_br_tgt(al_at(v, j));
+        xa_be_a64_ev_hot_br_map(v, ov, al_wrap((j + 1)), n, (if tg.is_none() { m } else { map_put(m, tg, cons(al_at(ov, j), m.get(tg))) }))
     }
 }
 
-/// True when hot owner list `os` contains `(bid, idx)`.
+/// True when owner list `os` contains hot AIR owner `(bid, idx)`.
 pub fn xa_be_a64_ev_owners_has_p(os: Val, bid: Val, idx: Val) -> Val {
     if os.is_none() {
         None
-    } else if ((al_at(head(os), 0) == bid) && (al_at(head(os), 1) == idx)) {
+    } else if al_truthy(&({
+        let o = head(os);
+        (
+            vecp(o) &&
+            (
+                (!(al_truthy(&(al_at(o, 2))))) &&
+                ((!al_truthy(&(xa_be_a64_ev_dup_p(o)))) && ((al_at(o, 0) == bid) && (al_at(o, 1) == idx)))
+            )
+        )
+    })) {
         true
     } else {
         xa_be_a64_ev_owners_has_p(tail(os), bid, idx)
     }
 }
 
-/// Re-attribute any cold range `[j, e)` in `ov` whose owner hot range no longer branches to its entry label to the
-/// actual entering hot owner (or prologue stub `(-1 -1 t)` for a noreturn trap when that owner already has a cold range).
+/// True when every entrant in `os` belongs to hot or cold `(bid, idx)` (never `pro`, a duplicate, or another AIR owner).
+// local
+fn xa_be_a64_ev_owners_only_p(os: Val, bid: Val, idx: Val) -> Val {
+    if os.is_none() {
+        true
+    } else if al_truthy(&({
+        let o = head(os);
+        (
+            vecp(o) &&
+            ((!al_truthy(&(xa_be_a64_ev_dup_p(o)))) && ((al_at(o, 0) == bid) && (al_at(o, 1) == idx)))
+        )
+    })) {
+        xa_be_a64_ev_owners_only_p(tail(os), bid, idx)
+    } else {
+        None
+    }
+}
+
+/// First hot AIR owner `(vec bid idx nil)` (`bid >= 0`, not duplicate) in `os`, or nil.
+// local
+fn xa_be_a64_ev_first_hot_owner(os: Val) -> Val {
+    if os.is_none() {
+        None
+    } else if al_truthy(&({
+        let o = head(os);
+        (
+            vecp(o) &&
+            (
+                (!(al_truthy(&(al_at(o, 2))))) &&
+                ((!al_truthy(&(xa_be_a64_ev_dup_p(o)))) && (al_at(o, 0) >= 0))
+            )
+        )
+    })) {
+        head(os)
+    } else {
+        xa_be_a64_ev_first_hot_owner(tail(os))
+    }
+}
+
+/// True when cold range v[j, e) holds no call other than a noreturn trap `bl` immediately followed by `brk`.
+// local
+fn xa_be_a64_ev_stub_safe_p(v: Val, j: Val, e: Val) -> Val {
+    if (j >= e) {
+        true
+    } else if al_eq(head(al_at(v, j)), sym("blr")) {
+        None
+    } else if al_eq(head(al_at(v, j)), sym("bl")) {
+        if al_truthy(&(xa_be_a64_csp_ev_noreturn_p(nth(1, al_at(v, j))))) {
+            if (al_wrap((j + 1)) < e) {
+                if al_eq(head(al_at(v, al_wrap((j + 1)))), sym("brk")) {
+                    xa_be_a64_ev_stub_safe_p(v, al_wrap((j + 1)), e)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        xa_be_a64_ev_stub_safe_p(v, al_wrap((j + 1)), e)
+    }
+}
+
+/// True when v[j, e) is straight-line (no internal labels, branches, returns, or indirect calls).
+// local
+fn xa_be_a64_ev_straight_p(v: Val, j: Val, e: Val) -> Val {
+    if (j >= e) {
+        true
+    } else if (al_eq(head(al_at(v, j)), sym("lbl")) ||
+        al_eq(head(al_at(v, j)), sym("blr")) ||
+        al_truthy(&(xa_be_a64_ev_br_p(al_at(v, j))))) {
+        None
+    } else {
+        xa_be_a64_ev_straight_p(v, al_wrap((j + 1)), e)
+    }
+}
+
+/// Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
+/// its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
+/// to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
 pub fn xa_be_a64_ev_fix_cold_owners(v: Val, ov: Val, j: Val, n: Val, cset: Val, bmap: Val, acc: Val) -> Val {
     if (j >= n) {
         xa_air_list_to_vec(reverse(acc))
@@ -3813,10 +3922,62 @@ pub fn xa_be_a64_ev_fix_cold_owners(v: Val, ov: Val, j: Val, n: Val, cset: Val, 
             let l0 = al_at(v, j);
             let lbl = (if al_eq(head(l0), sym("lbl")) { nth(1, l0) } else { None });
             let hos = (if lbl.is_none() { None } else { bmap.get(lbl) });
-            let ok = (if lbl.is_none() { true } else { xa_be_a64_ev_owners_has_p(hos, al_at(o, 0), al_at(o, 1)) });
-            let ho = (if (al_truthy(&(ok)) || hos.is_none()) { None } else { head(hos) });
-            let trap_p = ((e > j) && al_eq(head(al_at(v, al_wrap((e - 1)))), sym("brk")));
-            let no = (if al_truthy(&(ok)) { o } else { (if (vecp(ho) && (!(cset.contains_key(cons(al_at(ho, 0), al_at(ho, 1)))))) { vec![al_at(ho, 0), al_at(ho, 1), true] } else { (if al_truthy(&(trap_p)) { vec![-1, -1, true] } else { o }) }) });
+            let stub_ok = xa_be_a64_ev_stub_safe_p(v, j, e);
+            let trap_p = if al_truthy(&(stub_ok)) {
+                ((e > j) && al_eq(head(al_at(v, al_wrap((e - 1)))), sym("brk")))
+            } else {
+                None
+            };
+            let small_trap_p = if al_truthy(&(trap_p)) {
+                if (al_wrap((e - j)) <= 7) {
+                    xa_be_a64_ev_straight_p(v, al_wrap((j + 1)), al_wrap((e - 1)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ret_stub_p = if al_truthy(&(stub_ok)) {
+                ((e > j) && al_eq(head(al_at(v, al_wrap((e - 1)))), sym("ret")))
+            } else {
+                None
+            };
+            let ok = if (!al_truthy(&(ret_stub_p))) {
+                if lbl.is_none() {
+                    true
+                } else {
+                    if al_truthy(&(xa_be_a64_ev_owners_has_p(hos, al_at(o, 0), al_at(o, 1)))) {
+                        if al_truthy(&(small_trap_p)) {
+                            small_trap_p
+                        } else {
+                            xa_be_a64_ev_owners_only_p(hos, al_at(o, 0), al_at(o, 1))
+                        }
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let ho = if (al_truthy(&(ok)) || hos.is_none() || al_truthy(&(ret_stub_p))) {
+                None
+            } else {
+                xa_be_a64_ev_first_hot_owner(hos)
+            };
+            let ho_ok = if vecp(ho) {
+                if (!(cset.contains_key(cons(al_at(ho, 0), al_at(ho, 1))))) {
+                    if al_truthy(&(small_trap_p)) {
+                        small_trap_p
+                    } else {
+                        xa_be_a64_ev_owners_only_p(hos, al_at(ho, 0), al_at(ho, 1))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let no = (if al_truthy(&(ok)) { o } else { (if al_truthy(&(ho_ok)) { vec![al_at(ho, 0), al_at(ho, 1), true] } else { (if (al_truthy(&(trap_p)) || al_truthy(&(ret_stub_p))) { vec![-1, -1, true] } else { o }) }) });
             let cset1 = if ((!al_truthy(&(ok))) && vecp(no) && (al_at(no, 0) >= 0)) {
                 map_put(cset, cons(al_at(no, 0), al_at(no, 1)), true)
             } else {

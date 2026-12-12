@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_a64_r5_media_leaf_ir/2, xa_be_a64_pair_gap1_store/2, xa_be_a64_pp_re_pair/3, xa_be_a64_pp_fold_shift_pub/8, xa_be_a64_pp_ext_rule/8, xa_be_a64_pp_try_cset_gap/8, xa_be_a64_pp_val_cse/1, xa_be_a64_pp_fwd_fp_reloads/2, xa_be_a64_lh_regoff_op_p/1, xa_be_a64_lh_regoff_st_p/1, xa_be_a64_lh_jmp_tgt/1, xa_be_a64_lh_live_at/3, xa_be_a64_lh_index_pub/5, xa_be_a64_lh_vec_tail/4, xa_be_a64_pp_hoist_base_off/6, xa_be_a64_ab_trap_p/1, xa_be_a64_pp_hoist_arg_base/6, xa_be_a64_opt_trackb_selftest/0]).
+-export([xa_a64_r5_media_leaf_ir/2, xa_be_a64_pair_gap1_store/2, xa_be_a64_pp_re_pair/3, xa_be_a64_pp_fold_shift_pub/8, xa_be_a64_pp_ext_rule/8, xa_be_a64_pp_try_cset_gap/8, xa_be_a64_pp_val_cse/1, xa_be_a64_pp_fwd_fp_reloads/2, xa_be_a64_lh_regoff_op_p/1, xa_be_a64_lh_regoff_st_p/1, xa_be_a64_lh_jmp_tgt/1, xa_be_a64_lh_live_at/3, xa_be_a64_lh_index_pub/5, xa_be_a64_lh_vec_tail/4, xa_be_a64_pp_hoist_base_off/6, xa_be_a64_ab_trap_p/1, xa_be_a64_pp_hoist_arg_base/6, xa_be_a64_opt_trackb_selftest/0, xa_be_a64_peep_fold_csel_fuse3/3]).
 
 %% Encode a 3-register ARMv8 instruction word `(base | rm<<16 | rn<<5 | rd)` as `(raw-u32 w)`.
 % local
@@ -4166,6 +4166,126 @@ xa_be_a64_lh_selftest_run(Ir) ->
     case (Rw =:= Ir) of
         true -> nil;
         false -> Rw
+    end.
+
+%% Fold paired `movz`/`movn` constants (`a`, `b` differing by `-a`, `~a`, or `a+1`) + `csel` into `csneg`/`csinv`/`csinc`, or nil.
+% local
+xa_be_a64_peep_fold_csel_imm_op(Ins, O0, Csel) ->
+    Op0 = al_car(Ins),
+    Op1 = al_car(O0),
+    A = al_nth(1, Ins),
+    V = al_nth(2, Ins),
+    Sh0 = al_nth(3, Ins),
+    B = al_nth(1, O0),
+    V2 = al_nth(2, O0),
+    Sh1 = al_nth(3, O0),
+    Dst = al_nth(1, Csel),
+    R1 = al_nth(2, Csel),
+    R2 = al_nth(3, Csel),
+    Cc = al_nth(4, Csel),
+    case (not ((A >= 0) andalso
+        (A =< 25) andalso
+        (B >= 0) andalso
+        (B =< 25) andalso
+        (not (A =:= B)) andalso
+        (Sh0 =:= 0) andalso
+        (Sh1 =:= 0) andalso
+        (xa_be_a64_cc_code(Cc) < 14))) of
+        true -> nil;
+        false ->
+            Cop = case ((Op0 =:= movz) andalso (Op1 =:= movn) andalso (V > 0) andalso (V2 =:= al_wrap((V - 1)))) of
+                true -> csneg;
+                false -> case ((Op0 =:= movz) andalso (Op1 =:= movn) andalso (V2 =:= V)) of
+                    true -> csinv;
+                    false -> case ((Op0 =:= movz) andalso (Op1 =:= movz) andalso (V2 =:= al_wrap((V + 1)))) of
+                        true -> csinc;
+                        false -> case ((Op0 =:= movn) andalso (Op1 =:= movz) andalso (V2 =:= al_wrap((V + 1)))) of
+                            true -> csneg;
+                            false -> case ((Op0 =:= movn) andalso (Op1 =:= movz) andalso (V2 =:= V)) of
+                                true -> csinv;
+                                false -> case ((Op0 =:= movn) andalso (Op1 =:= movn) andalso (V > 0) andalso (V2 =:= al_wrap((V - 1)))) of
+                                    true -> csinc;
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end,
+            case (Cop =:= nil orelse Cop =:= []) of
+                true -> nil;
+                false -> case ((R1 =:= A) andalso (R2 =:= B)) of
+                    true -> [Cop, Dst, A, A, Cc];
+                    false -> case ((R1 =:= B) andalso (R2 =:= A)) of
+                        true -> [Cop, Dst, A, A, xa_be_a64_invert_cc(Cc)];
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Fold 3/4-insn `neg-r`/`mvn-r`/`add-i 1` + pure `cmp` + `csel` and paired `movz`/`movn` + `[pure cmp]` + `csel` into `csneg`/`csinv`/`csinc`.
+xa_be_a64_peep_fold_csel_fuse3(Ins, Out, Lout) ->
+    Op = al_car(Ins),
+    O0 = al_car(Out),
+    O1 = al_car(al_cdr(Out)),
+    TailOut = al_cdr(al_cdr(Out)),
+    TailLout = al_cdr(al_cdr(Lout)),
+    Laft = al_car(al_cdr(Lout)),
+    case ((Op =:= 'neg-r') orelse (Op =:= 'mvn-r') orelse (Op =:= 'add-i')) of
+        true -> D = al_nth(1, Ins),
+        case ((D >= 0) andalso
+            (D =< 25) andalso
+            al_truthy(xa_be_a64_peep_pure_cmp_p(al_car(O0))) andalso
+            (al_car(O1) =:= csel) andalso
+            ((xa_be_a64_peep_live_ud(O0, 0, 0, nil) band xa_be_a64_peep_gbit(D)) =:= 0) andalso
+            ((al_nth(1, O1) =:= D) orelse ((Laft band xa_be_a64_peep_gbit(D)) =:= 0))) of
+            true ->
+                Fused = xa_be_a64_peep_fold_csel_op(Ins, O1),
+                case (Fused =:= nil orelse Fused =:= []) of
+                    true -> nil;
+                    false -> [cselcmp, O0, Fused, TailOut, TailLout, Laft]
+                end;
+            false -> nil
+        end;
+        false -> case (((Op =:= movz) orelse (Op =:= movn)) andalso
+            ((al_car(O0) =:= movz) orelse (al_car(O0) =:= movn))) of
+            true -> B = al_nth(1, O0),
+            case ((B >= 0) andalso
+                (B =< 25) andalso
+                (al_car(O1) =:= csel) andalso
+                ((al_nth(1, O1) =:= B) orelse ((Laft band xa_be_a64_peep_gbit(B)) =:= 0))) of
+                true -> Fused_1 = xa_be_a64_peep_fold_csel_imm_op(Ins, O0, O1),
+                case (Fused_1 =:= nil orelse Fused_1 =:= []) of
+                    true -> nil;
+                    false -> [cselimm, Ins, Fused_1, TailOut, TailLout, Laft]
+                end;
+                false -> case ((B >= 0) andalso
+                    (B =< 25) andalso
+                    al_truthy(xa_be_a64_peep_pure_cmp_p(al_car(O1))) andalso
+                    (is_list(TailOut) andalso TailOut =/= []) andalso
+                    (al_car(al_car(TailOut)) =:= csel) andalso
+                    ((xa_be_a64_peep_live_ud(O1, 0, 0, nil) band xa_be_a64_peep_gbit(B)) =:= 0) andalso
+                    al_truthy(begin
+                        O2 = al_car(TailOut),
+                        LAft2 = al_car(TailLout),
+                        ((al_nth(1, O2) =:= B) orelse ((LAft2 band xa_be_a64_peep_gbit(B)) =:= 0))
+                    end)) of
+                    true -> O2_1 = al_car(TailOut),
+                    Fused_2 = xa_be_a64_peep_fold_csel_imm_op(Ins, O0, O2_1),
+                    case (Fused_2 =:= nil orelse Fused_2 =:= []) of
+                        true -> nil;
+                        false ->
+                            LAft2_1 = al_car(TailLout),
+                            Ud2 = xa_be_a64_peep_live_ud(Fused_2, 0, 0, nil),
+                            LBef2 = ((LAft2_1 band (536870911 bxor (Ud2 bsr 29))) bor (Ud2 band 536870911)),
+                            [cselimm4, Ins, O1, al_cons(Fused_2, al_cdr(TailOut)), TailLout, LBef2]
+                    end;
+                    false -> nil
+                end
+            end;
+            false -> nil
+        end
     end.
 
 %% Alien semantics helpers

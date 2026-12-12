@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 92 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 93 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2698,22 +2698,163 @@ export function xaBeA64TdX1617Selftest(): unknown {
     [iSt, [sym("ldur-x"), 1n, 21n, 35n], [sym("ldur-x"), 2n, 21n, 43n], iB]
   );
   return (
-    al_bool((xaBeA64PeepFoldTailDiamond(br, tdX16, 10n, ref, bm) === null)) &&
+    (xaBeA64PeepFoldTailDiamond(br, tdX16, 10n, ref, bm) === null)
+      ? (
+        (xaBeA64PeepFoldTailDiamond(br, tdX17, 10n, ref, bm) === null)
+          ? (
+            (xaBeA64PeepFoldTailDiamond(br, tdMovk, 10n, ref, bm) === null)
+              ? (
+                pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16, 10n, ref, bm))
+                  ? (
+                    pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10n, ref, bm))
+                      ? (
+                        pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10n, ref, bm))
+                          ? (
+                            al_equal(nth(1n, ownRes), o6)
+                              ? (
+                                al_equal(nth(2n, ownRes), o8)
+                                  ? (
+                                    al_equal(nth(1n, ldRes), o56)
+                                      ? (al_equal(nth(2n, ldRes), o57) ? xaBeA64ColdStubCselSelftest() : null)
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Verify A-CSP cold-range isolation across shrink-wrap early-ret + cold rt_div_zero stubs and 3/4-insn csneg/csinv folding. */
+export function xaBeA64ColdStubCselSelftest(): unknown {
+  const irCs = [
+    [sym("lbl"), "f"],
+    [sym("cmp-i"), 3n, 0n],
+    [sym("bcond"), "le", 13n],
+    [sym("sbfm"), 2n, 3n, 3n, 63n],
+    [sym("cbz"), 2n, 14n],
+    [sym("sdiv"), 5n, 4n, 2n],
+    [sym("ret")],
+    [sym("lbl"), 11n],
+    [sym("bl"), "rt_err_not_num"],
+    [sym("brk"), 0n],
+    [sym("lbl"), 13n],
+    [sym("mov-rr"), 0n, 2n],
+    [sym("str-x"), 31n, 28n, 224n],
+    [sym("ret")],
+    [sym("lbl"), 14n],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("bl"), "rt_div_zero"],
+    [sym("brk"), 0n]
+  ];
+  const vCs = xaAirListToVec(irCs);
+  const o02 = [0n, 2n, null];
+  const o41 = [4n, 1n, null];
+  const o42 = [4n, 2n, null];
+  const o80 = [8n, 0n, null];
+  const o42c = [4n, 2n, true];
+  const osCs = [
+    sym("pro"),
+    o02,
+    o02,
+    o41,
+    null,
+    o42,
+    o42,
+    o80,
+    o80,
+    o80,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    o42c,
+    o42c
+  ];
+  const posCs = mapPut(mapPut(mapPut(new Map(), 0n, 0n), 4n, 1n), 8n, 2n);
+  const fin = xaBeA64EvFinalOwners(vCs, irCs, osCs, posCs);
+  const irRt = [
+    [sym("lbl"), "f"],
+    [sym("cbz"), 0n, 10n],
+    [sym("cbz"), 1n, 13n],
+    [sym("ret")],
+    [sym("lbl"), 10n],
+    [sym("bl"), "rt_div_zero"],
+    [sym("brk"), 0n],
+    [sym("lbl"), 13n],
+    [sym("mov-rr"), 0n, 2n],
+    [sym("ret")]
+  ];
+  const osRt = [sym("pro"), o02, o41, o42, o42c, o42c, o42c, null, null, null];
+  const stRt = xaBeA64EvStubs(irRt, osRt, null, null, null, xaBeA64EvBrOwners(irRt, osRt, new Map()));
+  const fNeg = xaBeA64PeepFoldCselFuse3(
+    [sym("neg-r"), 6n, 1n],
+    [[sym("cmp-i"), 5n, 0n], [sym("csel"), 5n, 1n, 6n, "eq"], [sym("ret")]],
+    [64n, 0n, 0n]
+  );
+  const fImm4 = xaBeA64PeepFoldCselFuse3(
+    [sym("movz"), 4n, 56n, 0n],
+    [[sym("movn"), 5n, 55n, 0n], [sym("cmp-r"), 0n, 1n], [sym("csel"), 4n, 4n, 5n, "eq"], [sym("ret")]],
+    [48n, 48n, 16n, 0n]
+  );
+  const fInv3 = xaBeA64PeepFoldCselFuse3(
+    [sym("movz"), 4n, 42n, 0n],
+    [[sym("movn"), 5n, 42n, 0n], [sym("csel"), 4n, 4n, 5n, "gt"], [sym("ret")]],
+    [48n, 16n, 0n]
+  );
+  return (
+    al_equal(al_at(fin, 10n), o80) &&
     (
-      al_bool((xaBeA64PeepFoldTailDiamond(br, tdX17, 10n, ref, bm) === null)) &&
+      al_equal(al_at(fin, 13n), o80) &&
       (
-        al_bool((xaBeA64PeepFoldTailDiamond(br, tdMovk, 10n, ref, bm) === null)) &&
+        al_equal(al_at(fin, 14n), [4n, 1n, true]) &&
         (
-          pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16, 10n, ref, bm)) &&
+          al_equal(al_at(fin, 18n), [4n, 1n, true]) &&
           (
-            pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10n, ref, bm)) &&
+            al_equal(nth(7n, stRt), [-1n, -1n, true]) &&
             (
-              pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10n, ref, bm)) &&
+              al_equal(nth(9n, stRt), [-1n, -1n, true]) &&
               (
-                al_equal(nth(1n, ownRes), o6) &&
+                pairp(fNeg) &&
                 (
-                  al_equal(nth(2n, ownRes), o8) &&
-                  (al_equal(nth(1n, ldRes), o56) && al_equal(nth(2n, ldRes), o57))
+                  al_equal(nth(1n, fNeg), [sym("cmp-i"), 5n, 0n]) &&
+                  (
+                    al_equal(nth(2n, fNeg), [sym("csneg"), 5n, 1n, 1n, "eq"]) &&
+                    (
+                      pairp(fImm4) &&
+                      (
+                        al_equal(nth(1n, fImm4), [sym("movz"), 4n, 56n, 0n]) &&
+                        (
+                          al_equal(nth(2n, fImm4), [sym("cmp-r"), 0n, 1n]) &&
+                          (
+                            al_equal(head(nth(3n, fImm4)), [sym("csneg"), 4n, 4n, 4n, "eq"]) &&
+                            (
+                              pairp(fInv3) &&
+                              (
+                                al_equal(nth(1n, fInv3), [sym("movz"), 4n, 42n, 0n]) &&
+                                al_equal(nth(2n, fInv3), [sym("csinv"), 4n, 4n, 4n, "gt"])
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
                 )
               )
             )

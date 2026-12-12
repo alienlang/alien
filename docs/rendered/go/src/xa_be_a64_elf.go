@@ -1606,6 +1606,12 @@ func xaBeA64PeepBwdFuse3(ins any, out any, lout any, flagM any, ftFdead any) any
 			} else {
 				return nil
 			}
+		} else if (alEq(op, alSym("neg-r")) ||
+			alEq(op, alSym("mvn-r")) ||
+			alEq(op, alSym("add-i")) ||
+			alEq(op, alSym("movz")) ||
+			alEq(op, alSym("movn"))) {
+			return xaBeA64PeepFoldCselFuse3(ins, out, lout)
 		} else {
 			return nil
 		}
@@ -1704,7 +1710,7 @@ func xaBeA64PeepBwdBlkFast(revInsns any, live any, out any, lout any, dmov any, 
 						if alTruthy(func() any {
 							__xar_case_k_2 := op
 							switch __xar_case_k_2 {
-							case alSym("add-r"), alSym("add-r-lsl"), alSym("mul"), alSym("ubfm"), alSym("sbfm"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldr-rb"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldr-rh"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldr-rw"):
+							case alSym("add-r"), alSym("add-r-lsl"), alSym("mul"), alSym("ubfm"), alSym("sbfm"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldr-rb"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldr-rh"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldr-rw"), alSym("neg-r"), alSym("mvn-r"), alSym("add-i"), alSym("movz"), alSym("movn"):
 								return true
 							default:
 								return nil

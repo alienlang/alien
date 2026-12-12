@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3425,28 +3425,31 @@ func xaBeA64EvPosOf(pos any, bid any) any {
 }
 
 // Backward fill of unmatched owners over the reversed owners `rv` and instructions `ri`: each nil takes the owner of
-// the next matched instruction (`nx`), unless that instruction is a label or the unmatched instruction is a branch (pass
-// glue ending a block, or a branch a pass retargeted, belongs to the code before it), in which case it is left nil for
-// xa-be-a64-ev-fill-fwd. `nl`: the next matched instruction is a label.
+// the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
+// instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
+// which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
 func xaBeA64EvFill(rv any, ri any, nx any, nl any, acc any) any {
 	if (rv == nil) {
 		return acc
 	} else {
 		m := alHead(rv)
+		op := alHead(alHead(ri))
+		termP := member(op, []any{alSym("ret"), alSym("brk"), alSym("b"), alSym("b-far"), alSym("br")})
 		o := func() any {
 			if (!(m == nil)) {
 				return m
-			} else if (alTruthy(nl) || alTruthy(xaBeA64EvBrP(alHead(ri)))) {
+			} else if (alTruthy(nl) || alTruthy(termP) || alTruthy(xaBeA64EvBrP(alHead(ri)))) {
 				return nil
 			} else {
 				return nx
 			}
 		}()
+		nl1 := func() any { if (m == nil) { return alOr(nl, func() any { return alOr(alEq(op, alSym("lbl")), func() any { return termP }) }) }; return alEq(op, alSym("lbl")) }()
 		return xaBeA64EvFill(
 			alTail(rv),
 			alTail(ri),
 			func() any { if (m == nil) { return nx }; return m }(),
-			func() any { if (m == nil) { return nl }; return alEq(alHead(alHead(ri)), alSym("lbl")) }(),
+			nl1,
 			alCons(o, acc),
 		)
 	}
@@ -3498,6 +3501,24 @@ func xaBeA64EvColdLbl(ir any, os any, pv any, acc any) any {
 	}
 }
 
+// True when an unmatched stub body starting at `ir`/`os` ends in a call-free `ret` (a shrink-wrap early exit stub).
+// local
+func xaBeA64EvStubRetP(ir any, os any) any {
+	if ((ir == nil) || (os == nil) || (!(alHead(os) == nil))) {
+		return nil
+	} else if alEq(alHead(alHead(ir)), alSym("lbl")) {
+		return nil
+	} else if alTruthy(member(alHead(alHead(ir)), []any{alSym("bl"), alSym("blr")})) {
+		return nil
+	} else if alEq(alHead(alHead(ir)), alSym("ret")) {
+		return true
+	} else if alTruthy(member(alHead(alHead(ir)), []any{alSym("brk"), alSym("b"), alSym("b-far"), alSym("br")})) {
+		return nil
+	} else {
+		return xaBeA64EvStubRetP(alTail(ir), alTail(os))
+	}
+}
+
 // Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 // cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 // label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
@@ -3514,7 +3535,10 @@ func xaBeA64EvStubs(ir any, os any, coldP any, stub any, acc any, bo any) any {
 			if (!(o == nil)) {
 				return nil
 			} else if (alTruthy(c1) && alTruthy(lblP)) {
-				if (vecp(bw) && (!(alTruthy(alAt(bw, 2)))) && (alAt(bw, 0) >= 0)) {
+				if (vecp(bw) &&
+					(!(alTruthy(alAt(bw, 2)))) &&
+					(alAt(bw, 0) >= 0) &&
+					(!(alTruthy(xaBeA64EvStubRetP(alTail(ir), alTail(os)))))) {
 					return []any{alAt(bw, 0), alAt(bw, 1), true}
 				} else {
 					return []any{-1, -1, true}
@@ -3826,7 +3850,7 @@ func xaBeA64EvMono(os any, pos any, cur any, hc any, closed any, acc any) any {
 			if (!vecp(o)) {
 				return (!vecp(cur))
 			} else if alTruthy(alAt(o, 2)) {
-				return (alEqual(o, cur) || (!(alHas(closed, xaBeA64EvKey(o, pos)))))
+				return ((alAt(o, 0) < 0) || alEqual(o, cur) || (!(alHas(closed, xaBeA64EvKey(o, pos)))))
 			} else if (!vecp(hc)) {
 				return (!(alHas(closed, alAt(o, 0))))
 			} else if (alAt(o, 0) == alAt(hc, 0)) {
@@ -4420,36 +4444,116 @@ func xaBeA64EvBrTgt(ins any) any {
 	}
 }
 
-// Map `lbl -> list of hot owners` in `ov` that branch to `lbl`, built in one O(N) pass.
+// Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
 func xaBeA64EvHotBrMap(v any, ov any, j any, n any, m any) any {
 	if (j >= n) {
 		return m
 	} else {
-		o := alAt(ov, j)
-		tg := func() any { if (vecp(o) && (!(alTruthy(alAt(o, 2)))) && (!alTruthy(xaBeA64EvDupP(o))) && (alAt(o, 0) >= 0)) { return xaBeA64EvBrTgt(alAt(v, j)) }; return nil }()
+		tg := xaBeA64EvBrTgt(alAt(v, j))
 		return xaBeA64EvHotBrMap(
 			v,
 			ov,
 			alWrap((j + 1)),
 			n,
-			func() any { if (tg == nil) { return m }; return alPut(m, tg, alCons(o, alGet(m, tg))) }(),
+			func() any { if (tg == nil) { return m }; return alPut(m, tg, alCons(alAt(ov, j), alGet(m, tg))) }(),
 		)
 	}
 }
 
-// True when hot owner list `os` contains `(bid, idx)`.
+// True when owner list `os` contains hot AIR owner `(bid, idx)`.
 func xaBeA64EvOwnersHasP(os any, bid any, idx any) any {
 	if (os == nil) {
 		return nil
-	} else if ((alAt(alHead(os), 0) == bid) && (alAt(alHead(os), 1) == idx)) {
+	} else if alTruthy(func() any {
+		o := alHead(os)
+		return (vecp(o) &&
+			(!(alTruthy(alAt(o, 2)))) &&
+			(!alTruthy(xaBeA64EvDupP(o))) &&
+			(alAt(o, 0) == bid) &&
+			(alAt(o, 1) == idx))
+	}()) {
 		return true
 	} else {
 		return xaBeA64EvOwnersHasP(alTail(os), bid, idx)
 	}
 }
 
-// Re-attribute any cold range `[j, e)` in `ov` whose owner hot range no longer branches to its entry label to the
-// actual entering hot owner (or prologue stub `(-1 -1 t)` for a noreturn trap when that owner already has a cold range).
+// True when every entrant in `os` belongs to hot or cold `(bid, idx)` (never `pro`, a duplicate, or another AIR owner).
+// local
+func xaBeA64EvOwnersOnlyP(os any, bid any, idx any) any {
+	if (os == nil) {
+		return true
+	} else if alTruthy(func() any {
+		o := alHead(os)
+		return (vecp(o) && (!alTruthy(xaBeA64EvDupP(o))) && (alAt(o, 0) == bid) && (alAt(o, 1) == idx))
+	}()) {
+		return xaBeA64EvOwnersOnlyP(alTail(os), bid, idx)
+	} else {
+		return nil
+	}
+}
+
+// First hot AIR owner `(vec bid idx nil)` (`bid >= 0`, not duplicate) in `os`, or nil.
+// local
+func xaBeA64EvFirstHotOwner(os any) any {
+	if (os == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		o := alHead(os)
+		return (vecp(o) && (!(alTruthy(alAt(o, 2)))) && (!alTruthy(xaBeA64EvDupP(o))) && (alAt(o, 0) >= 0))
+	}()) {
+		return alHead(os)
+	} else {
+		return xaBeA64EvFirstHotOwner(alTail(os))
+	}
+}
+
+// True when cold range v[j, e) holds no call other than a noreturn trap `bl` immediately followed by `brk`.
+// local
+func xaBeA64EvStubSafeP(v any, j any, e any) any {
+	if (j >= e) {
+		return true
+	} else if alEq(alHead(alAt(v, j)), alSym("blr")) {
+		return nil
+	} else if alEq(alHead(alAt(v, j)), alSym("bl")) {
+		return alAnd(
+			xaBeA64CspEvNoreturnP(nth(1, alAt(v, j))),
+			func() any {
+				return alAnd(
+					(alWrap((j + 1)) < e),
+					func() any {
+						return alAnd(
+							alEq(alHead(alAt(v, alWrap((j + 1)))), alSym("brk")),
+							func() any {
+								return xaBeA64EvStubSafeP(v, alWrap((j + 1)), e)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return xaBeA64EvStubSafeP(v, alWrap((j + 1)), e)
+	}
+}
+
+// True when v[j, e) is straight-line (no internal labels, branches, returns, or indirect calls).
+// local
+func xaBeA64EvStraightP(v any, j any, e any) any {
+	if (j >= e) {
+		return true
+	} else if (alEq(alHead(alAt(v, j)), alSym("lbl")) ||
+		alEq(alHead(alAt(v, j)), alSym("blr")) ||
+		alTruthy(xaBeA64EvBrP(alAt(v, j)))) {
+		return nil
+	} else {
+		return xaBeA64EvStraightP(v, alWrap((j + 1)), e)
+	}
+}
+
+// Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
+// its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
+// to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
 func xaBeA64EvFixColdOwners(v any, ov any, j any, n any, cset any, bmap any, acc any) any {
 	if (j >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -4462,15 +4566,64 @@ func xaBeA64EvFixColdOwners(v any, ov any, j any, n any, cset any, bmap any, acc
 			l0 := alAt(v, j)
 			lbl := func() any { if alEq(alHead(l0), alSym("lbl")) { return nth(1, l0) }; return nil }()
 			hos := func() any { if (lbl == nil) { return nil }; return alGet(bmap, lbl) }()
-			ok := alOr((lbl == nil), func() any { return xaBeA64EvOwnersHasP(hos, alAt(o, 0), alAt(o, 1)) })
-			ho := func() any { if (alTruthy(ok) || (hos == nil)) { return nil }; return alHead(hos) }()
-			trapP := ((e > j) && alEq(alHead(alAt(v, alWrap((e - 1)))), alSym("brk")))
+			stubOk := xaBeA64EvStubSafeP(v, j, e)
+			trapP := alAnd(
+				stubOk,
+				func() any {
+					return ((e > j) && alEq(alHead(alAt(v, alWrap((e - 1)))), alSym("brk")))
+				},
+			)
+			smallTrapP := alAnd(
+				trapP,
+				func() any {
+					return alAnd(
+						(alWrap((e - j)) <= 7),
+						func() any {
+							return xaBeA64EvStraightP(v, alWrap((j + 1)), alWrap((e - 1)))
+						},
+					)
+				},
+			)
+			retStubP := alAnd(
+				stubOk,
+				func() any {
+					return ((e > j) && alEq(alHead(alAt(v, alWrap((e - 1)))), alSym("ret")))
+				},
+			)
+			ok := alAnd(
+				(!alTruthy(retStubP)),
+				func() any {
+					return alOr(
+						(lbl == nil),
+						func() any {
+							return alAnd(
+								xaBeA64EvOwnersHasP(hos, alAt(o, 0), alAt(o, 1)),
+								func() any {
+									return alOr(smallTrapP, func() any { return xaBeA64EvOwnersOnlyP(hos, alAt(o, 0), alAt(o, 1)) })
+								},
+							)
+						},
+					)
+				},
+			)
+			ho := func() any { if (alTruthy(ok) || (hos == nil) || alTruthy(retStubP)) { return nil }; return xaBeA64EvFirstHotOwner(hos) }()
+			hoOk := alAnd(
+				vecp(ho),
+				func() any {
+					return alAnd(
+						(!(alHas(cset, alCons(alAt(ho, 0), alAt(ho, 1))))),
+						func() any {
+							return alOr(smallTrapP, func() any { return xaBeA64EvOwnersOnlyP(hos, alAt(ho, 0), alAt(ho, 1)) })
+						},
+					)
+				},
+			)
 			no := func() any {
 				if alTruthy(ok) {
 					return o
-				} else if (vecp(ho) && (!(alHas(cset, alCons(alAt(ho, 0), alAt(ho, 1)))))) {
+				} else if alTruthy(hoOk) {
 					return []any{alAt(ho, 0), alAt(ho, 1), true}
-				} else if alTruthy(trapP) {
+				} else if (alTruthy(trapP) || alTruthy(retStubP)) {
 					return []any{-1, -1, true}
 				} else {
 					return o

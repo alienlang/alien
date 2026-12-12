@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 237 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3366,17 +3366,24 @@ export function xaBeA64EvPosOf(pos: unknown, bid: unknown): unknown {
 
 /**
  * Backward fill of unmatched owners over the reversed owners `rv` and instructions `ri`: each nil takes the owner of
- * the next matched instruction (`nx`), unless that instruction is a label or the unmatched instruction is a branch (pass
- * glue ending a block, or a branch a pass retargeted, belongs to the code before it), in which case it is left nil for
- * xa-be-a64-ev-fill-fwd. `nl`: the next matched instruction is a label.
+ * the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
+ * instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
+ * which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
  */
 export function xaBeA64EvFill(rv: unknown, ri: unknown, nx: unknown, nl: unknown, acc: unknown): unknown {
   if ((rv === null)) {
     return acc;
   } else {
     const m = head(rv);
-    const o = ((!(m === null)) ? m : ((al_truthy(nl) || al_truthy(xaBeA64EvBrP(head(ri)))) ? null : nx));
-    return xaBeA64EvFill(tail(rv), tail(ri), ((m === null) ? nx : m), ((m === null) ? nl : al_eq(head(head(ri)), sym("lbl"))), cons(o, acc));
+    const op = head(head(ri));
+    const termP = member(op, [sym("ret"), sym("brk"), sym("b"), sym("b-far"), sym("br")]);
+    const o = ((!(m === null)) ? m : ((al_truthy(nl) || al_truthy(termP) || al_truthy(xaBeA64EvBrP(head(ri)))) ? null : nx));
+    const nl1 = (
+      (m === null)
+        ? (al_truthy(nl) ? nl : (al_eq(op, sym("lbl")) ? true : termP))
+        : al_eq(op, sym("lbl"))
+    );
+    return xaBeA64EvFill(tail(rv), tail(ri), ((m === null) ? nx : m), nl1, cons(o, acc));
   }
 }
 
@@ -3426,6 +3433,24 @@ export function xaBeA64EvColdLbl(ir: unknown, os: unknown, pv: unknown, acc: unk
   }
 }
 
+/** True when an unmatched stub body starting at `ir`/`os` ends in a call-free `ret` (a shrink-wrap early exit stub). */
+// local
+function xaBeA64EvStubRetP(ir: unknown, os: unknown): unknown {
+  if (((ir === null) || (os === null) || (!(head(os) === null)))) {
+    return null;
+  } else if (al_eq(head(head(ir)), sym("lbl"))) {
+    return null;
+  } else if (al_truthy(member(head(head(ir)), [sym("bl"), sym("blr")]))) {
+    return null;
+  } else if (al_eq(head(head(ir)), sym("ret"))) {
+    return true;
+  } else if (al_truthy(member(head(head(ir)), [sym("brk"), sym("b"), sym("b-far"), sym("br")]))) {
+    return null;
+  } else {
+    return xaBeA64EvStubRetP(tail(ir), tail(os));
+  }
+}
+
 /**
  * Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
  * cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
@@ -3441,7 +3466,10 @@ export function xaBeA64EvStubs(ir: unknown, os: unknown, coldP: unknown, stub: u
     const c1 = (al_truthy(coldP) ? coldP : (vecp(o) ? al_at(o, 2n) : null));
     const bw = (al_truthy(lblP) ? (bo.get(nth(1n, head(ir))) ?? null) : null);
     const s1 = ((!(o === null)) ? null : ((al_truthy(c1) && al_truthy(lblP)) ? (
-      (vecp(bw) && (!(al_truthy(al_at(bw, 2n)))) && (al_at(bw, 0n) >= 0n))
+      (vecp(bw) &&
+        (!(al_truthy(al_at(bw, 2n)))) &&
+        (al_at(bw, 0n) >= 0n) &&
+        (!(al_truthy(xaBeA64EvStubRetP(tail(ir), tail(os))))))
         ? [al_at(bw, 0n), al_at(bw, 1n), true]
         : [-1n, -1n, true]
     ) : stub));
@@ -3707,7 +3735,10 @@ export function xaBeA64EvMono(os: unknown, pos: unknown, cur: unknown, hc: unkno
     return xaBeA64EvMono(tail(os), pos, cur, hc, closed, cons(head(os), acc));
   } else {
     const o = head(os);
-    const ok = ((!vecp(o)) ? al_bool((!vecp(cur))) : (al_truthy(al_at(o, 2n)) ? (al_equal(o, cur) || al_bool((!(closed.has(xaBeA64EvKey(o, pos)))))) : ((!vecp(hc)) ? al_bool((!(closed.has(al_at(o, 0n))))) : ((al_at(o, 0n) === al_at(hc, 0n)) ? al_bool((al_at(o, 1n) >= al_at(hc, 1n))) : al_bool((!(closed.has(al_at(o, 0n)))))))));
+    const ok = ((!vecp(o)) ? al_bool((!vecp(cur))) : (al_truthy(al_at(o, 2n)) ? (
+      al_bool((al_at(o, 0n) < 0n)) ||
+      (al_equal(o, cur) || al_bool((!(closed.has(xaBeA64EvKey(o, pos))))))
+    ) : ((!vecp(hc)) ? al_bool((!(closed.has(al_at(o, 0n))))) : ((al_at(o, 0n) === al_at(hc, 0n)) ? al_bool((al_at(o, 1n) >= al_at(hc, 1n))) : al_bool((!(closed.has(al_at(o, 0n)))))))));
     const o1 = (al_truthy(ok) ? o : cur);
     const c1 = (
       (al_truthy(ok) && vecp(cur) && al_truthy(al_at(cur, 2n)) && (!(al_equal(o, cur))))
@@ -4220,38 +4251,125 @@ export function xaBeA64EvBrTgt(ins: unknown): unknown {
   }
 }
 
-/** Map `lbl -> list of hot owners` in `ov` that branch to `lbl`, built in one O(N) pass. */
+/** Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass. */
 export function xaBeA64EvHotBrMap(v: unknown, ov: unknown, j: unknown, n: unknown, m: unknown): unknown {
   if ((j >= n)) {
     return m;
   } else {
-    const o = al_at(ov, j);
-    const tg = (
-      (vecp(o) &&
-        (!(al_truthy(al_at(o, 2n)))) &&
-        (!al_truthy(xaBeA64EvDupP(o))) &&
-        (al_at(o, 0n) >= 0n))
-        ? xaBeA64EvBrTgt(al_at(v, j))
-        : null
-    );
-    return xaBeA64EvHotBrMap(v, ov, al_wrap((j + 1n)), n, ((tg === null) ? m : mapPut(m, tg, cons(o, (m.get(tg) ?? null)))));
+    const tg = xaBeA64EvBrTgt(al_at(v, j));
+    return xaBeA64EvHotBrMap(v, ov, al_wrap((j + 1n)), n, ((tg === null) ? m : mapPut(m, tg, cons(al_at(ov, j), (m.get(tg) ?? null)))));
   }
 }
 
-/** True when hot owner list `os` contains `(bid, idx)`. */
+/** True when owner list `os` contains hot AIR owner `(bid, idx)`. */
 export function xaBeA64EvOwnersHasP(os: unknown, bid: unknown, idx: unknown): unknown {
   if ((os === null)) {
     return null;
-  } else if (((al_at(head(os), 0n) === bid) && (al_at(head(os), 1n) === idx))) {
+  } else if (al_truthy((() => {
+    const o = head(os);
+    return (
+      vecp(o) &&
+      (
+        al_bool((!(al_truthy(al_at(o, 2n))))) &&
+        (
+          al_bool((!al_truthy(xaBeA64EvDupP(o)))) &&
+          (al_bool((al_at(o, 0n) === bid)) && al_bool((al_at(o, 1n) === idx)))
+        )
+      )
+    );
+  })())) {
     return true;
   } else {
     return xaBeA64EvOwnersHasP(tail(os), bid, idx);
   }
 }
 
+/** True when every entrant in `os` belongs to hot or cold `(bid, idx)` (never `pro`, a duplicate, or another AIR owner). */
+// local
+function xaBeA64EvOwnersOnlyP(os: unknown, bid: unknown, idx: unknown): unknown {
+  if ((os === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const o = head(os);
+    return (
+      vecp(o) &&
+      (
+        al_bool((!al_truthy(xaBeA64EvDupP(o)))) &&
+        (al_bool((al_at(o, 0n) === bid)) && al_bool((al_at(o, 1n) === idx)))
+      )
+    );
+  })())) {
+    return xaBeA64EvOwnersOnlyP(tail(os), bid, idx);
+  } else {
+    return null;
+  }
+}
+
+/** First hot AIR owner `(vec bid idx nil)` (`bid >= 0`, not duplicate) in `os`, or nil. */
+// local
+function xaBeA64EvFirstHotOwner(os: unknown): unknown {
+  if ((os === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const o = head(os);
+    return (
+      vecp(o) &&
+      (
+        al_bool((!(al_truthy(al_at(o, 2n))))) &&
+        (al_bool((!al_truthy(xaBeA64EvDupP(o)))) && al_bool((al_at(o, 0n) >= 0n)))
+      )
+    );
+  })())) {
+    return head(os);
+  } else {
+    return xaBeA64EvFirstHotOwner(tail(os));
+  }
+}
+
+/** True when cold range v[j, e) holds no call other than a noreturn trap `bl` immediately followed by `brk`. */
+// local
+function xaBeA64EvStubSafeP(v: unknown, j: unknown, e: unknown): unknown {
+  if ((j >= e)) {
+    return true;
+  } else if (al_eq(head(al_at(v, j)), sym("blr"))) {
+    return null;
+  } else if (al_eq(head(al_at(v, j)), sym("bl"))) {
+    return (
+      al_truthy(xaBeA64CspEvNoreturnP(nth(1n, al_at(v, j))))
+        ? (
+          (al_wrap((j + 1n)) < e)
+            ? (
+              al_eq(head(al_at(v, al_wrap((j + 1n)))), sym("brk"))
+                ? xaBeA64EvStubSafeP(v, al_wrap((j + 1n)), e)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else {
+    return xaBeA64EvStubSafeP(v, al_wrap((j + 1n)), e);
+  }
+}
+
+/** True when v[j, e) is straight-line (no internal labels, branches, returns, or indirect calls). */
+// local
+function xaBeA64EvStraightP(v: unknown, j: unknown, e: unknown): unknown {
+  if ((j >= e)) {
+    return true;
+  } else if ((al_eq(head(al_at(v, j)), sym("lbl")) ||
+    al_eq(head(al_at(v, j)), sym("blr")) ||
+    al_truthy(xaBeA64EvBrP(al_at(v, j))))) {
+    return null;
+  } else {
+    return xaBeA64EvStraightP(v, al_wrap((j + 1n)), e);
+  }
+}
+
 /**
- * Re-attribute any cold range `[j, e)` in `ov` whose owner hot range no longer branches to its entry label to the
- * actual entering hot owner (or prologue stub `(-1 -1 t)` for a noreturn trap when that owner already has a cold range).
+ * Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
+ * its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
+ * to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
  */
 export function xaBeA64EvFixColdOwners(v: unknown, ov: unknown, j: unknown, n: unknown, cset: unknown, bmap: unknown, acc: unknown): unknown {
   if ((j >= n)) {
@@ -4265,10 +4383,46 @@ export function xaBeA64EvFixColdOwners(v: unknown, ov: unknown, j: unknown, n: u
       const l0 = al_at(v, j);
       const lbl = (al_eq(head(l0), sym("lbl")) ? nth(1n, l0) : null);
       const hos = ((lbl === null) ? null : (bmap.get(lbl) ?? null));
-      const ok = ((lbl === null) ? true : xaBeA64EvOwnersHasP(hos, al_at(o, 0n), al_at(o, 1n)));
-      const ho = ((al_truthy(ok) || (hos === null)) ? null : head(hos));
-      const trapP = (al_bool((e > j)) && al_eq(head(al_at(v, al_wrap((e - 1n)))), sym("brk")));
-      const no = (al_truthy(ok) ? o : ((vecp(ho) && (!(cset.has(cons(al_at(ho, 0n), al_at(ho, 1n)))))) ? [al_at(ho, 0n), al_at(ho, 1n), true] : (al_truthy(trapP) ? [-1n, -1n, true] : o)));
+      const stubOk = xaBeA64EvStubSafeP(v, j, e);
+      const trapP = (
+        al_truthy(stubOk)
+          ? (al_bool((e > j)) && al_eq(head(al_at(v, al_wrap((e - 1n)))), sym("brk")))
+          : null
+      );
+      const smallTrapP = (
+        al_truthy(trapP)
+          ? ((al_wrap((e - j)) <= 7n) ? xaBeA64EvStraightP(v, al_wrap((j + 1n)), al_wrap((e - 1n))) : null)
+          : null
+      );
+      const retStubP = (
+        al_truthy(stubOk)
+          ? (al_bool((e > j)) && al_eq(head(al_at(v, al_wrap((e - 1n)))), sym("ret")))
+          : null
+      );
+      const ok = (
+        (!al_truthy(retStubP))
+          ? (
+            (lbl === null)
+              ? true
+              : (
+                al_truthy(xaBeA64EvOwnersHasP(hos, al_at(o, 0n), al_at(o, 1n)))
+                  ? (al_truthy(smallTrapP) ? smallTrapP : xaBeA64EvOwnersOnlyP(hos, al_at(o, 0n), al_at(o, 1n)))
+                  : null
+              )
+          )
+          : null
+      );
+      const ho = ((al_truthy(ok) || (hos === null) || al_truthy(retStubP)) ? null : xaBeA64EvFirstHotOwner(hos));
+      const hoOk = (
+        vecp(ho)
+          ? (
+            (!(cset.has(cons(al_at(ho, 0n), al_at(ho, 1n)))))
+              ? (al_truthy(smallTrapP) ? smallTrapP : xaBeA64EvOwnersOnlyP(hos, al_at(ho, 0n), al_at(ho, 1n)))
+              : null
+          )
+          : null
+      );
+      const no = (al_truthy(ok) ? o : (al_truthy(hoOk) ? [al_at(ho, 0n), al_at(ho, 1n), true] : ((al_truthy(trapP) || al_truthy(retStubP)) ? [-1n, -1n, true] : o)));
       const cset1 = (
         ((!al_truthy(ok)) && vecp(no) && (al_at(no, 0n) >= 0n))
           ? mapPut(cset, cons(al_at(no, 0n), al_at(no, 1n)), true)

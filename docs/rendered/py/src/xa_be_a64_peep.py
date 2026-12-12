@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2523,16 +2523,23 @@ def xa_be_a64_ev_pos_of(pos, bid):
         return p
 
 # Backward fill of unmatched owners over the reversed owners `rv` and instructions `ri`: each nil takes the owner of
-# the next matched instruction (`nx`), unless that instruction is a label or the unmatched instruction is a branch (pass
-# glue ending a block, or a branch a pass retargeted, belongs to the code before it), in which case it is left nil for
-# xa-be-a64-ev-fill-fwd. `nl`: the next matched instruction is a label.
+# the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
+# instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
+# which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
 def xa_be_a64_ev_fill(rv, ri, nx, nl, acc):
     if (rv is None):
         return acc
     else:
         m = head(rv)
-        o = (m if (not (m is None)) else (None if (al_truthy(nl) or al_truthy(xa_be_a64_ev_br_p(head(ri)))) else nx))
-        return xa_be_a64_ev_fill(tail(rv), tail(ri), (nx if (m is None) else m), (nl if (m is None) else al_eq(head(head(ri)), sym("lbl"))), cons(o, acc))
+        op = head(head(ri))
+        term_p = member(op, [sym("ret"), sym("brk"), sym("b"), sym("b-far"), sym("br")])
+        o = (m if (not (m is None)) else (None if (al_truthy(nl) or al_truthy(term_p) or al_truthy(xa_be_a64_ev_br_p(head(ri)))) else nx))
+        nl1 = (
+            (nl if al_truthy(nl) else (True if al_eq(op, sym("lbl")) else term_p))
+            if (m is None)
+            else al_eq(op, sym("lbl"))
+        )
+        return xa_be_a64_ev_fill(tail(rv), tail(ri), (nx if (m is None) else m), nl1, cons(o, acc))
 
 # True for a branch or return instruction (it ends the code of its owner).
 def xa_be_a64_ev_br_p(ins):
@@ -2578,6 +2585,22 @@ def xa_be_a64_ev_cold_lbl(ir, os, pv, acc):
         o1 = (pv if al_truthy(cont) else o)
         return xa_be_a64_ev_cold_lbl(tail(ir), tail(os), o1, cons(o1, acc))
 
+# True when an unmatched stub body starting at `ir`/`os` ends in a call-free `ret` (a shrink-wrap early exit stub).
+# local
+def xa_be_a64_ev_stub_ret_p(ir, os):
+    if ((ir is None) or (os is None) or (not (head(os) is None))):
+        return None
+    elif al_eq(head(head(ir)), sym("lbl")):
+        return None
+    elif al_truthy(member(head(head(ir)), [sym("bl"), sym("blr")])):
+        return None
+    elif al_eq(head(head(ir)), sym("ret")):
+        return True
+    elif al_truthy(member(head(head(ir)), [sym("brk"), sym("b"), sym("b-far"), sym("br")])):
+        return None
+    else:
+        return xa_be_a64_ev_stub_ret_p(tail(ir), tail(os))
+
 # Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 # cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 # label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
@@ -2592,7 +2615,10 @@ def xa_be_a64_ev_stubs(ir, os, cold_p, stub, acc, bo):
         bw = (bo.get(nth(1, head(ir))) if al_truthy(lbl_p) else None)
         s1 = (None if (not (o is None)) else ((
             [al_at(bw, 0), al_at(bw, 1), True]
-            if (vecp(bw) and (not al_truthy(al_at(bw, 2))) and (al_at(bw, 0) >= 0))
+            if (vecp(bw) and
+                (not al_truthy(al_at(bw, 2))) and
+                (al_at(bw, 0) >= 0) and
+                (not al_truthy(xa_be_a64_ev_stub_ret_p(tail(ir), tail(os)))))
             else [-1, -1, True]
         ) if (al_truthy(c1) and al_truthy(lbl_p)) else stub))
         return xa_be_a64_ev_stubs(tail(ir), tail(os), c1, s1, cons((s1 if (vecp(s1) and (o is None)) else o), acc), bo)
@@ -2814,7 +2840,10 @@ def xa_be_a64_ev_mono(os, pos, cur, hc, closed, acc):
         return xa_be_a64_ev_mono(tail(os), pos, cur, hc, closed, cons(head(os), acc))
     else:
         o = head(os)
-        ok = (al_bool((not vecp(cur))) if (not vecp(o)) else ((al_equal(o, cur) or al_bool((not (xa_be_a64_ev_key(o, pos) in closed)))) if al_truthy(al_at(o, 2)) else (al_bool((not (al_at(o, 0) in closed))) if (not vecp(hc)) else (al_bool((al_at(o, 1) >= al_at(hc, 1))) if al_num_eq(al_at(o, 0), al_at(hc, 0)) else al_bool((not (al_at(o, 0) in closed)))))))
+        ok = (al_bool((not vecp(cur))) if (not vecp(o)) else ((
+            al_bool((al_at(o, 0) < 0)) or
+            (al_equal(o, cur) or al_bool((not (xa_be_a64_ev_key(o, pos) in closed))))
+        ) if al_truthy(al_at(o, 2)) else (al_bool((not (al_at(o, 0) in closed))) if (not vecp(hc)) else (al_bool((al_at(o, 1) >= al_at(hc, 1))) if al_num_eq(al_at(o, 0), al_at(hc, 0)) else al_bool((not (al_at(o, 0) in closed)))))))
         o1 = (o if al_truthy(ok) else cur)
         c1 = (
             map_put(closed, xa_be_a64_ev_key(cur, pos), True)
@@ -3249,33 +3278,112 @@ def xa_be_a64_ev_br_tgt(ins):
     else:
         return None
 
-# Map `lbl -> list of hot owners` in `ov` that branch to `lbl`, built in one O(N) pass.
+# Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
 def xa_be_a64_ev_hot_br_map(v, ov, j, n, m):
     if (j >= n):
         return m
     else:
-        o = al_at(ov, j)
-        tg = (
-            xa_be_a64_ev_br_tgt(al_at(v, j))
-            if (vecp(o) and
-                (not al_truthy(al_at(o, 2))) and
-                (not al_truthy(xa_be_a64_ev_dup_p(o))) and
-                (al_at(o, 0) >= 0))
-            else None
-        )
-        return xa_be_a64_ev_hot_br_map(v, ov, al_wrap((j + 1)), n, (m if (tg is None) else map_put(m, tg, cons(o, m.get(tg)))))
+        tg = xa_be_a64_ev_br_tgt(al_at(v, j))
+        return xa_be_a64_ev_hot_br_map(v, ov, al_wrap((j + 1)), n, (m if (tg is None) else map_put(m, tg, cons(al_at(ov, j), m.get(tg)))))
 
-# True when hot owner list `os` contains `(bid, idx)`.
+# True when owner list `os` contains hot AIR owner `(bid, idx)`.
 def xa_be_a64_ev_owners_has_p(os, bid, idx):
     if (os is None):
         return None
-    elif (al_num_eq(al_at(head(os), 0), bid) and al_num_eq(al_at(head(os), 1), idx)):
+    elif al_truthy((
+        lambda o:
+            (
+                vecp(o) and
+                (
+                    al_bool((not al_truthy(al_at(o, 2)))) and
+                    (
+                        al_bool((not al_truthy(xa_be_a64_ev_dup_p(o)))) and
+                        (al_bool(al_num_eq(al_at(o, 0), bid)) and al_bool(al_num_eq(al_at(o, 1), idx)))
+                    )
+                )
+            )
+    )(head(os))):
         return True
     else:
         return xa_be_a64_ev_owners_has_p(tail(os), bid, idx)
 
-# Re-attribute any cold range `[j, e)` in `ov` whose owner hot range no longer branches to its entry label to the
-# actual entering hot owner (or prologue stub `(-1 -1 t)` for a noreturn trap when that owner already has a cold range).
+# True when every entrant in `os` belongs to hot or cold `(bid, idx)` (never `pro`, a duplicate, or another AIR owner).
+# local
+def xa_be_a64_ev_owners_only_p(os, bid, idx):
+    if (os is None):
+        return True
+    elif al_truthy((
+        lambda o:
+            (
+                vecp(o) and
+                (
+                    al_bool((not al_truthy(xa_be_a64_ev_dup_p(o)))) and
+                    (al_bool(al_num_eq(al_at(o, 0), bid)) and al_bool(al_num_eq(al_at(o, 1), idx)))
+                )
+            )
+    )(head(os))):
+        return xa_be_a64_ev_owners_only_p(tail(os), bid, idx)
+    else:
+        return None
+
+# First hot AIR owner `(vec bid idx nil)` (`bid >= 0`, not duplicate) in `os`, or nil.
+# local
+def xa_be_a64_ev_first_hot_owner(os):
+    if (os is None):
+        return None
+    elif al_truthy((
+        lambda o:
+            (
+                vecp(o) and
+                (
+                    al_bool((not al_truthy(al_at(o, 2)))) and
+                    (al_bool((not al_truthy(xa_be_a64_ev_dup_p(o)))) and al_bool((al_at(o, 0) >= 0)))
+                )
+            )
+    )(head(os))):
+        return head(os)
+    else:
+        return xa_be_a64_ev_first_hot_owner(tail(os))
+
+# True when cold range v[j, e) holds no call other than a noreturn trap `bl` immediately followed by `brk`.
+# local
+def xa_be_a64_ev_stub_safe_p(v, j, e):
+    if (j >= e):
+        return True
+    elif al_eq(head(al_at(v, j)), sym("blr")):
+        return None
+    elif al_eq(head(al_at(v, j)), sym("bl")):
+        return (
+            (
+                (
+                    xa_be_a64_ev_stub_safe_p(v, al_wrap((j + 1)), e)
+                    if al_eq(head(al_at(v, al_wrap((j + 1)))), sym("brk"))
+                    else None
+                )
+                if (al_wrap((j + 1)) < e)
+                else None
+            )
+            if al_truthy(xa_be_a64_csp_ev_noreturn_p(nth(1, al_at(v, j))))
+            else None
+        )
+    else:
+        return xa_be_a64_ev_stub_safe_p(v, al_wrap((j + 1)), e)
+
+# True when v[j, e) is straight-line (no internal labels, branches, returns, or indirect calls).
+# local
+def xa_be_a64_ev_straight_p(v, j, e):
+    if (j >= e):
+        return True
+    elif (al_eq(head(al_at(v, j)), sym("lbl")) or
+        al_eq(head(al_at(v, j)), sym("blr")) or
+        al_truthy(xa_be_a64_ev_br_p(al_at(v, j)))):
+        return None
+    else:
+        return xa_be_a64_ev_straight_p(v, al_wrap((j + 1)), e)
+
+# Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
+# its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
+# to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
 def xa_be_a64_ev_fix_cold_owners(v, ov, j, n, cset, bmap, acc):
     if (j >= n):
         return xa_air_list_to_vec(reverse(acc))
@@ -3288,10 +3396,62 @@ def xa_be_a64_ev_fix_cold_owners(v, ov, j, n, cset, bmap, acc):
             l0 = al_at(v, j)
             lbl = (nth(1, l0) if al_eq(head(l0), sym("lbl")) else None)
             hos = (None if (lbl is None) else bmap.get(lbl))
-            ok = (True if (lbl is None) else xa_be_a64_ev_owners_has_p(hos, al_at(o, 0), al_at(o, 1)))
-            ho = (None if (al_truthy(ok) or (hos is None)) else head(hos))
-            trap_p = (al_bool((e > j)) and al_eq(head(al_at(v, al_wrap((e - 1)))), sym("brk")))
-            no = (o if al_truthy(ok) else ([al_at(ho, 0), al_at(ho, 1), True] if (vecp(ho) and (not (cons(al_at(ho, 0), al_at(ho, 1)) in cset))) else ([-1, -1, True] if al_truthy(trap_p) else o)))
+            stub_ok = xa_be_a64_ev_stub_safe_p(v, j, e)
+            trap_p = (
+                (al_bool((e > j)) and al_eq(head(al_at(v, al_wrap((e - 1)))), sym("brk")))
+                if al_truthy(stub_ok)
+                else None
+            )
+            small_trap_p = (
+                (
+                    xa_be_a64_ev_straight_p(v, al_wrap((j + 1)), al_wrap((e - 1)))
+                    if (al_wrap((e - j)) <= 7)
+                    else None
+                )
+                if al_truthy(trap_p)
+                else None
+            )
+            ret_stub_p = (
+                (al_bool((e > j)) and al_eq(head(al_at(v, al_wrap((e - 1)))), sym("ret")))
+                if al_truthy(stub_ok)
+                else None
+            )
+            ok = (
+                (
+                    True
+                    if (lbl is None)
+                    else (
+                        (
+                            small_trap_p
+                            if al_truthy(small_trap_p)
+                            else xa_be_a64_ev_owners_only_p(hos, al_at(o, 0), al_at(o, 1))
+                        )
+                        if al_truthy(xa_be_a64_ev_owners_has_p(hos, al_at(o, 0), al_at(o, 1)))
+                        else None
+                    )
+                )
+                if (not al_truthy(ret_stub_p))
+                else None
+            )
+            ho = (
+                None
+                if (al_truthy(ok) or (hos is None) or al_truthy(ret_stub_p))
+                else xa_be_a64_ev_first_hot_owner(hos)
+            )
+            ho_ok = (
+                (
+                    (
+                        small_trap_p
+                        if al_truthy(small_trap_p)
+                        else xa_be_a64_ev_owners_only_p(hos, al_at(ho, 0), al_at(ho, 1))
+                    )
+                    if (not (cons(al_at(ho, 0), al_at(ho, 1)) in cset))
+                    else None
+                )
+                if vecp(ho)
+                else None
+            )
+            no = (o if al_truthy(ok) else ([al_at(ho, 0), al_at(ho, 1), True] if al_truthy(ho_ok) else ([-1, -1, True] if (al_truthy(trap_p) or al_truthy(ret_stub_p)) else o)))
             cset1 = (
                 map_put(cset, cons(al_at(no, 0), al_at(no, 1)), True)
                 if ((not al_truthy(ok)) and vecp(no) and (al_at(no, 0) >= 0))
