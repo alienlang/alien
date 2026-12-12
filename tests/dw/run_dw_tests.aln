@@ -3905,19 +3905,48 @@
          (c5wr-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5w q5-red))
          (c5wr-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5w q5-red))
          (c5w-ok (and (funcall c5-zero-ok c5w-1) (equal c5w-1 c5w-8) (funcall c5-zero-ok c5wr-1) (equal c5wr-1 c5wr-8)))
-         ;; R3 H1/H2/M1 regressions: CTE DwValI32 type preservation, PlanSort(Q6) T=1==T=8, and PlanLimit(PlanScan) early-stop!
+         ;; R3/R4 regressions: aggregate CTE DwValI32 key preservation, PlanSort(Q6), PlanTopN(Q6), PlanFilter HAVING(Q5), and LIMIT 1!
+         (q-cte-agg "(with ((co_agg (query :from co :group (c_nat) :select ((as (sum o_ok) s))))) (query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :group (c_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)) :order ((desc rev))))")
          (q-cte-i32 "(with ((c (query :from li :select (sd)))) (query :from c :select (sd) :limit 1))")
+         (q-cte-g32 "(with ((co2 (query :from co :group (c_nat) :select ((as (sum o_ok) ok_sum))))) (query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :group (c_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)) :having (>= rev -1e300) :order ((desc rev))))")
          (cte-i32-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q-cte-i32))
          (cte-i32-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q-cte-i32))
+         (cte-g32-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5c q-cte-g32))
+         (cte-g32-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5c q-cte-g32))
          (cte-i32-ok (and (equal cte-i32-1 cte-i32-8)
                           (match cte-i32-1
                             ((result/Ok (cons row nil)) (match (pvec-ref row 0) ((dw.schema/DwValI32 v) (fx= v 800)) (_ nil)))
-                            (_ nil))))
+                            (_ nil))
+                          (funcall c5-zero-ok cte-g32-1) (equal cte-g32-1 cte-g32-8)))
+         ;; Explicit aggregate CTE with GROUP BY i32 + SUM(f64) (Codex R4 H1!) verifying DwValI32 key preservation at T=1 == T=8!
+         (q-agg-cte-join "(with ((lig (query :from li :group (sd) :select ((as (sum ep) s))))) (query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :group (s_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)) :order ((desc rev))))")
+         (q-agg-cte-i32 "(with ((lig (query :from li :group (sd) :select ((as (sum ep) s))))) (query :from lig :join ((inner co :on (= lig.sd co.c_nat)) (inner s2 :on (= lig.sd s2.s_nat))) :group (sd) :select ((as (sum s) tot))))")
+         (agg-cte-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5c q-agg-cte-join))
+         (agg-cte-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5c q-agg-cte-join))
+         (agg-i32-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q-agg-cte-i32))
+         (agg-i32-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q-agg-cte-i32))
+         (agg-cte-ok (and (funcall c5-zero-ok agg-cte-1) (equal agg-cte-1 agg-cte-8)
+                          (equal agg-i32-1 agg-i32-8)))
+         (q6-zero-ok (lambda ((r (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))) -> bool
+                       (match r
+                         ((result/Ok (cons row nil)) (match (pvec-ref row 0) ((dw.schema/DwValF64 v) (f64= v 0.0)) (_ nil)))
+                         (_ nil))))
          (q6-sorted "(query :from li :where (and (>= sd 730) (< sd 1095) (>= disc 1.0) (<= disc 1.0) (< qty 24)) :select ((as (sum (* ep disc)) rev)) :order ((asc rev)))")
-         (q6-sort-ok (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q6c q6-sorted)
-                            (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q6c q6-sorted)))
-         (lim1-ok (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs "(query :from li :select (ok sd) :limit 1)")
-                         (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs "(query :from li :select (ok sd) :limit 1)")))
+         (q6-topn "(query :from li :where (and (>= sd 730) (< sd 1095) (>= disc 1.0) (<= disc 1.0) (< qty 24)) :select ((as (sum (* ep disc)) rev)) :order ((asc rev)) :limit 1)")
+         (q6s-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q6c q6-sorted))
+         (q6s-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q6c q6-sorted))
+         (q6t-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q6c q6-topn))
+         (q6t-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q6c q6-topn))
+         (q6-sort-ok (and (funcall q6-zero-ok q6s-1) (equal q6s-1 q6s-8)
+                          (funcall q6-zero-ok q6t-1) (equal q6t-1 q6t-8)))
+         (lim1-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs "(query :from li :select (ok sd) :limit 1)"))
+         (lim1-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs "(query :from li :select (ok sd) :limit 1)"))
+         (lim1-ok (and (equal lim1-1 lim1-8)
+                       (match lim1-1
+                         ((result/Ok (cons row nil))
+                          (and (match (pvec-ref row 0) ((dw.schema/DwValI64 v) (fx= v 1)) (_ nil))
+                               (match (pvec-ref row 1) ((dw.schema/DwValI32 v) (fx= v 800)) (_ nil))))
+                         (_ nil))))
          ;; L5 regression: dw-topn-f64-scan / dw-topn-i64-scan kcap=0 does not OOB!
          (top0-ok (and (fx= (cdr (au/dw-topn-f64-scan (u8-vec-make 1 1) (f64-vec-make 1 1.0) (i64-vec-make 1 1) nil 0 t 0 0 0 (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0)) 0)
                        (fx= (cdr (au/dw-topn-i64-scan (u8-vec-make 1 1) (i64-vec-make 1 1) (i64-vec-make 1 1) nil 0 t 0 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) 0)) 0)))
@@ -3935,7 +3964,7 @@
     (and (equal r6-1 r6-8) (equal r6e-1 r6e-8) (equal r5-1 r5-8)
          e1-ok h12-ok (equal c6-1 c6-8) (equal c6-8 c6-b) q6-8row-ok
          (funcall c5-zero-ok c5-1) (equal c5-1 c5-8) (equal c5-8 c5r-1) (equal c5r-1 c5r-8)
-         c5cte-ok c5w-ok cte-i32-ok q6-sort-ok lim1-ok
+         c5cte-ok c5w-ok cte-i32-ok agg-cte-ok q6-sort-ok lim1-ok
          top0-ok q6-match-ok contra-ok
          (match r6-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 12.0)) (_ nil))) (_ nil))
          (match r5-8 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 188.0)) (_ nil))) (_ nil)))))

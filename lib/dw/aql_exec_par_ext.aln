@@ -253,7 +253,7 @@
                  (_ nil)))
               (_ nil)))))))
 
-  ;; Streaming serial fold of fixed data blocks at w <= 1 (holds only 2 live states max; exact same left-to-right fold!).
+  ;; Streaming serial fold of fixed data blocks at w <= 1 (O(1) states: <= 3 live during merge; exact same left-to-right fold!).
   (def- mp2-fold-blks-seq ((ctx Mp2EqCtx) (rgs (list (pair i64 i64))) (ns i64)
                            (acc (? fj/DwFjState))) -> (pair bool (list fj/DwFjState))
     (if (null rgs)
@@ -354,7 +354,7 @@
                                      (rs (pmap (lambda ((gr (list (pair i64 i64)))) (mp2-run-blk-grp ctx gr ns nil)) grps)))
                                 (mp2-flatten-grps rs nil))))))))))))))))
 
-  ;; Streaming serial fold of fixed data blocks for generic dw-fj-mp-slice at w <= 1 (<= 2 live states max!).
+  ;; Streaming serial fold of fixed data blocks for generic dw-fj-mp-slice at w <= 1 (O(1) states: <= 3 live during merge!).
   (def- mp-fold-blks-seq ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
                           (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64)) (bpv (pvec sj/DwMpBuild))
                           (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
