@@ -38,7 +38,7 @@
     os-fs-register-domain os-fs-respawn-domain os-fs-get-domain os-fs-set-domain
     os-fs-cap-derive os-fs-cap-revoke-slot os-fs-check-egress os-fs-mint-root-cap
     os-fs-gc os-fs-compact
-    os-fs-set-media os-fs-get-space os-fs-outcome-ok-p
+    os-fs-set-media os-fs-get-space os-fs-outcome-ok-p os-fs-err-clean
     os-fs-store-quarantined-p os-fs-store-with-caps os-fs-gc-dead-caps os-fs-store-with-hot os-fs-store-with-durable
     os-fs-scrub-hot-by os-fs-store-dom-gens os-fs-make-ctx-for os-fs-meta-to-acc-obj
     os-fs-publish-atomic os-fs-publish-atomic-tracked os-fs-prosp-bounds-pair os-fs-store-node-getter os-fs-store-has-blob-p os-fs-store-read-blob-bytes os-fs-store-read-blob-range os-fs-store-merkle-update-right os-fs-store-filter-new-nodes os-fs-obj-in-any-snap
@@ -103,6 +103,7 @@
     (broker-resvs (map i64 NetBrokerReservation)) (next-resv-id i64) (held-spaces (map i64 i64)) (held-doms (map i64 i64)) (active-handoffs (map i64 (vec i64))) (next-handoff-id i64) (extent-cids (pair (map str bool) i64)) (wire-cache (map i64 (vec any))))
 
   (def os-fs-outcome-ok-p ((o FsOutcome)) -> bool (fx= (fsoutcome-kind o) (FS-OUTCOME-OK)))
+  (def os-fs-err-clean ((st FsStore) (msg str)) -> FsOutcome (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil msg))
 
   (def- empty-guards () -> GuardState (make-guardstate nil 0 nil 0 0 0 0 0))
 
@@ -312,7 +313,7 @@
   (def os-fs-emergency-quarantine-from-handoff ((st FsStore) (handoff-tok (pair i64 i64))) -> FsOutcome
     (let* ((bt (car handoff-tok)) (hid (cdr handoff-tok)) (ah (fsstore-active-handoffs st)))
       (if (or (not (fx= bt (fsstore-boot-id st))) (not (has ah hid)))
-        (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RIGHTS: unknown or stale caller handoff token")
+        (os-fs-err-clean st "ERR_RIGHTS: denied")
         (let* ((st-latched (store-with-emerg-pending
                              (store-with-flags st t (fsstore-quarantined st) (fsstore-repair-pending st)
                                                (fsstore-nor-dirty-tail st) (fsstore-guards st)) t))
@@ -326,17 +327,17 @@
 
   (def os-fs-mint-broker-auth ((st FsStore) (supervisor-dom i64)) -> (res/Result BrokerAuth str)
     (if (and (not (fx= supervisor-dom 1)) (not (fx= supervisor-dom 2)))
-      (res/Err "ERR_RIGHTS: BrokerAuth is supervisor-only")
+      (res/Err "ERR_RIGHTS: denied")
       (res/Ok (make-brokerauth (fsstore-boot-id st) supervisor-dom 1))))
 
   (def os-fs-mint-compositor-auth ((st FsStore) (supervisor-dom i64)) -> (res/Result BrokerAuth str)
     (if (and (not (fx= supervisor-dom 1)) (not (fx= supervisor-dom 2)))
-      (res/Err "ERR_RIGHTS: CompositorAuth is supervisor-only")
+      (res/Err "ERR_RIGHTS: denied")
       (res/Ok (make-brokerauth (fsstore-boot-id st) supervisor-dom 2))))
 
   (def os-fs-mint-transport-auth ((st FsStore) (supervisor-dom i64)) -> (res/Result BrokerAuth str)
     (if (and (not (fx= supervisor-dom 1)) (not (fx= supervisor-dom 2)))
-      (res/Err "ERR_RIGHTS: TransportAuth is supervisor-only")
+      (res/Err "ERR_RIGHTS: denied")
       (res/Ok (make-brokerauth (fsstore-boot-id st) supervisor-dom 3))))
 
   (def- resv-active-loop ((hids (list i64)) (ah (map i64 (vec i64))) (rid i64)) -> bool
@@ -373,7 +374,7 @@
                              (rtag str) (lexp i64) (ancs (list (pair i64 i64)))) -> (res/Result (pair FsStore i64) str)
     (let ((rm0 (sweep-resvs (fsstore-broker-resvs st) (fsstore-active-handoffs st) now-ms)))
       (if (fx>= (len (map-keys rm0)) 64)
-        (res/Err "ERR_LIMIT: max 64 active broker reservations reached")
+        (res/Err "ERR_LIMIT: exceeded")
         (let* ((rid (fsstore-next-resv-id st))
                (r (make-netbrokerreservation (fsstore-boot-id st) sid oid cid sz cslot sep os od og oep pep cls fgn rtag lexp ancs)))
           (res/Ok (cons (store-with-resvs st (put rm0 rid r) (fx+ rid 1)) rid))))))
@@ -427,7 +428,7 @@
   (def os-fs-enter-delivery-excl ((st FsStore)) -> (res/Result FsStore str)
     (let ((g (fsstore-guards st)))
       (if (fx> (guardstate-delivery-shared g) 0)
-        (res/Err "ERR_STATE: DeliveryGate has active shared deliveries (drain before exclusive)")
+        (res/Err "ERR_STATE: invalid")
         (res/Ok (store-with-flags st (fsstore-quarantine-pending st) (fsstore-quarantined st)
                   (fsstore-repair-pending st) (fsstore-nor-dirty-tail st)
                   (make-guardstate (guardstate-store-coord g) 0 t (guardstate-space-barrier g) (guardstate-prov-lock g)
@@ -469,7 +470,7 @@
   (def os-fs-enter-dom-prov-id ((st FsStore) (did i64)) -> (res/Result FsStore str)
     (let ((g (fsstore-guards st)) (hd (fsstore-held-doms st)))
       (if (or (has hd did) (has hd 0) (and (fx= did 0) (not (null (map-keys hd)))))
-        (res/Err "ERR_STATE: DomainProvLock busy for Domain")
+        (res/Err "ERR_STATE: invalid")
         (res/Ok (store-with-barriers st
                   (make-guardstate (guardstate-store-coord g) (guardstate-delivery-shared g) (guardstate-delivery-excl g)
                                    (guardstate-space-barrier g) (fx+ (guardstate-prov-lock g) 1)
@@ -491,7 +492,7 @@
   (def os-fs-broker-acquire-gates-id ((st FsStore) (sid i64) (did i64) (resv-id i64))
       -> (res/Result (pair FsStore (pair i64 i64)) str)
     (if (or (fx<= sid 0) (fx<= did 0))
-      (res/Err "ERR_ARG: broker handoff requires positive space_id and dom_id")
+      (res/Err "ERR_ARG: invalid")
       (let* ((rg0 (os-fs-enter-delivery-shared st))
              (rg1 (if (res/err-p rg0) rg0 (os-fs-enter-space-barrier-id (res/ok-val rg0) sid)))
              (rg2 (if (res/err-p rg1) rg1 (os-fs-enter-dom-prov-id (res/ok-val rg1) did))))
@@ -509,12 +510,12 @@
   (def os-fs-broker-release-gates-id ((st FsStore) (htok (pair i64 i64))) -> FsOutcome
     (let ((hboot (car htok)) (hid (cdr htok)) (ah (fsstore-active-handoffs st)))
       (if (or (not (fx= hboot (fsstore-boot-id st))) (not (has ah hid)))
-        (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: unknown, cross-boot, stale, or already released handoff token")
+        (os-fs-err-clean st "ERR_STATE: invalid")
         (let* ((hv (get ah hid)) (sid (at hv 0)) (did (at hv 1))
                (hs (fsstore-held-spaces st)) (hd (fsstore-held-doms st)))
           (if (or (not (has hs sid)) (not (has hd did))
                   (not (fx= (get hs sid) hid)) (not (fx= (get hd did) hid)))
-            (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: handoff ownership mismatch")
+            (os-fs-err-clean st "ERR_STATE: invalid")
             (let* ((s0 (store-with-handoffs st (fsstore-guards st) hs hd (del ah hid) (fsstore-next-handoff-id st)))
                    (s1 (os-fs-leave-space-barrier-id (os-fs-leave-dom-prov-id s0 did) sid)))
               (os-fs-leave-delivery-shared s1)))))))
@@ -527,7 +528,7 @@
   (def os-fs-emergency-quarantine ((st FsStore)) -> FsOutcome
     (cond
       ((or (fsstore-fallback-quarantine st) (not (fsstore-promoted-rw st)))
-       (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RO: terminal read-only store forbids emergency writes"))
+       (os-fs-err-clean st "ERR_RO: read-only"))
       ((fx= (fxand (superblock-flags (fsstore-sb st)) 4) 4)
        (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine st nil) nil "ERR_STATE: emergency_quarantine_persisted"))
       ;; Never mint a conflicting N+1 superblock when a partial mirror generation is already on media!
@@ -823,7 +824,7 @@
     (if (null sids) (res/Ok t)
       (let* ((sp (get spaces (car sids))) (pd (os-fs-pinned-delta-bytes st sp)))
         (if (fx> (fx+ (spacestate-snap-bytes sp) pd) (spacestate-max-snap-bytes sp))
-          (res/Err "ERR_QUOTA: retained snapshot + pinned stream delta exceeds max_snap_bytes")
+          (res/Err "ERR_QUOTA: exceeded")
           (check-live-pinned-snap-quota st (cdr sids) spaces)))))
 
   ;; Finalize a durable commit; preserves exact field parity with os-fs-store-with-durable + retire-dead-streams-after.
@@ -873,23 +874,23 @@
            (ecnt1 (cons (cdr pa1) (fx+ (cdr ec1) (car pa1))))
            (rb-post (if fast-skip (res/Ok t) (let ((r (os-fs-check-snap-budgets sps1 (fsstore-wiped-spaces st1) (fsstore-tier st1)))) (if (res/err-p r) r (check-live-pinned-snap-quota st1 (map-keys sps1) sps1))))))
       (cond
-        ((res/err-p r-pc1) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err r-pc1)) nil))
-        ((and (not pre-ok) (fx> (cdr ecnt1) (os-fs-profile-max-blobs (fsstore-tier st1)))) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: T1 blob index budget exceeded") nil))
-        ((and (not fast-skip) (not (os-fs-pub-counters-ok-p (superblock-sb-seq sb1) (fsstore-next-seq st1) (fx+ (len b-recs) (len m-recs)) nsid1 sps1))) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: post-compaction 52-bit counter ceiling exhausted") nil))
-        ((res/err-p rb-post) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rb-post)) nil))
-        ((and (not fast-skip) (or (not (recs-within-max-p b-recs mpl)) (not (recs-within-max-p m-recs mpl)))) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: rebuilt record payload exceeds max_rec_payload") nil))
+        ((res/err-p r-pc1) (cons (os-fs-err-clean st1 (res/err-err r-pc1)) nil))
+        ((and (not pre-ok) (fx> (cdr ecnt1) (os-fs-profile-max-blobs (fsstore-tier st1)))) (cons (os-fs-err-clean st1 "ERR_LIMIT: T1 blob index budget exceeded") nil))
+        ((and (not fast-skip) (not (os-fs-pub-counters-ok-p (superblock-sb-seq sb1) (fsstore-next-seq st1) (fx+ (len b-recs) (len m-recs)) nsid1 sps1))) (cons (os-fs-err-clean st1 "ERR_LIMIT: post-compaction 52-bit counter ceiling exhausted") nil))
+        ((res/err-p rb-post) (cons (os-fs-err-clean st1 (res/err-err rb-post)) nil))
+        ((and (not fast-skip) (or (not (recs-within-max-p b-recs mpl)) (not (recs-within-max-p m-recs mpl)))) (cons (os-fs-err-clean st1 "ERR_LIMIT: exceeded") nil))
         ((and (not pre-ok) (if allow-sec-reserve (or (fx>= tot-w avail2) (fx> (fx+ occ-post1 pc1) tot1)) (or (fx> tot-w (fx- avail2 esec)) (fx> (fx+ occ-post1 pc1) tot1))))
-         (if allow-sec-reserve (cons (os-fs-emergency-quarantine st1) nil) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_QUOTA: planned wire + prospective compaction exceeds ring capacity") nil)))
+         (if allow-sec-reserve (cons (os-fs-emergency-quarantine st1) nil) (cons (os-fs-err-clean st1 "ERR_QUOTA: planned wire + prospective compaction exceeds ring capacity") nil)))
         (t
          (let* ((no-bl (fx= (len (cdr pb)) 0))
                 (va (if no-bl nil (write-ring-and-flush be (fsstore-media st1) (superblock-ring-tail sb1) ls le (cdr pb) nil)))
                 (ma (if no-bl (fsstore-media st1) (at va 0))) (issa (if no-bl nil (at va 1))) (ra (if no-bl nil (at va 2))))
            (if (and (not no-bl) (res/err-p ra))
-             (if (not issa) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st1 ma) nil (res/err-err ra)) nil)
+             (if (not issa) (cons (os-fs-err-clean (store-with-media st1 ma) (res/err-err ra)) nil)
                (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 ma) (fsbackend-nor-mode be)) nil (res/err-err ra)) nil))
              (let* ((vb (write-ring-and-flush be ma (car pb) ls le (cdr pm) issa)) (mb (at vb 0)) (issb (at vb 1)) (rb2 (at vb 2)))
                (if (res/err-p rb2)
-                 (if (not issb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st1 mb) nil (res/err-err rb2)) nil)
+                 (if (not issb) (cons (os-fs-err-clean (store-with-media st1 mb) (res/err-err rb2)) nil)
                    (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 mb) (fsbackend-nor-mode be)) nil (res/err-err rb2)) nil))
                  (let* ((sb2 (make-superblock (superblock-version sb1) (superblock-flags sb1) (fx+ (superblock-sb-seq sb1) 1) new-last-seq
                                               (superblock-ckpt-seq sb1) ls (superblock-ring-cap sb1) (superblock-ring-head sb1) new-rt eb1
@@ -911,11 +912,11 @@
                                  (esec i64) (ub-ok bool) (pre0 (? (vec any))) (wc0 (map i64 (vec any)))
                                  (rebuild-fn (? (fn (FsStore) (res/Result (vec any) str))))) -> (pair FsOutcome bool)
     (let ((rsb (os-fs-enter-space-barrier-id st-co tgt-sid)))
-      (if (res/err-p rsb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-co nil (res/err-err rsb)) nil)
+      (if (res/err-p rsb) (cons (os-fs-err-clean st-co (res/err-err rsb)) nil)
         (let* ((st1 (res/ok-val rsb))
                (rebuilt (if (and need-compact (not (null rebuild-fn))) (rebuild-fn st1)
                           (res/Ok (vec blob-recs meta-recs new-spaces new-blobs new-nsid new-nsnap val))))
-               (out (if (res/err-p rebuilt) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rebuilt)) nil)
+               (out (if (res/err-p rebuilt) (cons (os-fs-err-clean st1 (res/err-err rebuilt)) nil)
                       (let ((rv (res/ok-val rebuilt)))
                         (publish-write-phase2 st1 be (fsstore-sb st1) (at rv 0) (at rv 1) (at rv 2) (at rv 3) (at rv 4) (at rv 5) (at rv 6)
                                               allow-sec-reserve esec (and (not need-compact) ub-ok) pre0 wc0 nil))))
@@ -938,20 +939,20 @@
                                      (new-nsid i64) (new-nsnap i64) (val any) (allow-sec-reserve bool)
                                      (rebuild-fn (? (fn (FsStore) (res/Result (vec any) str))))) -> (pair FsOutcome bool)
     (cond
-      ((os-fs-store-quarantined-p st) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: store quarantined") nil))
-      ((fsstore-repair-pending st) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: repair_pending blocks writes") nil))
-      ((not (fsstore-promoted-rw st)) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RO: store not promoted read-write") nil))
+      ((os-fs-store-quarantined-p st) (cons (os-fs-err-clean st "ERR_STATE: store quarantined") nil))
+      ((fsstore-repair-pending st) (cons (os-fs-err-clean st "ERR_STATE: repair_pending blocks writes") nil))
+      ((not (fsstore-promoted-rw st)) (cons (os-fs-err-clean st "ERR_RO: store not promoted read-write") nil))
       ((not (os-fs-pub-counters-ok-p-fast (superblock-sb-seq (fsstore-sb st)) (fsstore-next-seq st) (fx+ (len blob-recs) (len meta-recs)) new-nsid new-spaces (fsstore-spaces st)))
-       (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: persisted 52-bit counter ceiling exhausted") nil))
+       (cons (os-fs-err-clean st "ERR_LIMIT: persisted 52-bit counter ceiling exhausted") nil))
       (t
        (let* ((rwc (os-fs-check-live-pub-budgets-fast new-spaces (fsstore-spaces st) (fsstore-wire-cache st) (fsstore-wiped-spaces st) (fsstore-tier st)))
               (rb (cond ((res/err-p rwc) (res/Err (res/err-err rwc))) ((fx= (len (fsstore-pinned-views st)) 0) (res/Ok t))
                         (t (check-live-pinned-snap-quota st (map-keys new-spaces) new-spaces))))
               (mpl0 (superblock-max-rec-payload (fsstore-sb st))))
          (cond
-           ((res/err-p rb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rb)) nil))
+           ((res/err-p rb) (cons (os-fs-err-clean st (res/err-err rb)) nil))
            ((or (not (recs-within-max-p blob-recs mpl0)) (not (recs-within-max-p meta-recs mpl0)))
-            (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: record payload exceeds sb.max_rec_payload") nil))
+            (cons (os-fs-err-clean st "ERR_LIMIT: exceeded") nil))
            (t
             (let* ((sb (fsstore-sb st)) (be (fsstore-backend st)) (eb (superblock-erase-block-size sb))
                    (esec (os-fs-emergency-sec-reserve eb (superblock-prog-unit sb)))
@@ -979,14 +980,14 @@
                                      (or (fx> (fx+ tot-w0 esec) avail) (fx> (fx+ occ-post0 pc-b) tot-b))))))
                    (co-opt (if need-compact (os-fs-compact st) (make-fsoutcome (FS-OUTCOME-OK) st nil ""))))
               (cond
-                (over-new (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: T1 blob index budget exceeded") nil))
-                ((res/err-p r-pcb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err r-pcb)) nil))
+                (over-new (cons (os-fs-err-clean st "ERR_LIMIT: T1 blob index budget exceeded") nil))
+                ((res/err-p r-pcb) (cons (os-fs-err-clean st (res/err-err r-pcb)) nil))
                 ((fx= (fsoutcome-kind co-opt) (FS-OUTCOME-INDETERMINATE)) (cons co-opt t))
-                ((fx= (fsoutcome-kind co-opt) (FS-OUTCOME-COMMITTED-REPAIR)) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (fsoutcome-store co-opt) nil "ERR_STATE: repair_pending_prereq_compaction") nil))
+                ((fx= (fsoutcome-kind co-opt) (FS-OUTCOME-COMMITTED-REPAIR)) (cons (os-fs-err-clean (fsoutcome-store co-opt) "ERR_STATE: repair_pending_prereq_compaction") nil))
                 ((not (os-fs-outcome-ok-p co-opt))
                  (if (and allow-sec-reserve (s/starts-with (fsoutcome-err co-opt) "ERR_QUOTA"))
                    (cons (os-fs-emergency-quarantine (fsoutcome-store co-opt)) nil)
-                   (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (fsoutcome-store co-opt) nil (fsoutcome-err co-opt)) nil)))
+                   (cons (os-fs-err-clean (fsoutcome-store co-opt) (fsoutcome-err co-opt)) nil)))
                 (t
                  (let* ((st-co (fsoutcome-store co-opt))
                         (tgt-sid (if (not (null meta-recs)) (logrecord-space-id (car meta-recs)) 0))
@@ -1065,7 +1066,7 @@
         (if (not (has spaces sid))
           (if (fx< sid nsid)
             (verify-boot-spaces (cdr specs) spaces nsid boot-chunk)
-            (res/Err "ERR_CORRUPT: required boot Space missing"))
+            (res/Err "ERR_CORRUPT: invalid"))
           (let ((live (get spaces sid)))
             (if (or (not (equal (spacestate-name live) (prof/spacepolicy-name sp)))
                     (not (fx= (spacestate-owner-dom live) (prof/spacepolicy-owner-dom sp)))
@@ -1077,7 +1078,7 @@
                     (not (fx= (spacestate-max-objs live) (prof/spacepolicy-max-objs sp)))
                     (not (fx= (spacestate-max-ckpt-bytes live) (prof/spacepolicy-max-ckpt-bytes sp)))
                     (and (not (spacestate-encrypted live)) (not (fx= (spacestate-chunk-size live) boot-chunk))))
-              (res/Err "ERR_CORRUPT: boot SpacePolicy / sync_ceiling / pinned chunk_size mismatch")
+              (res/Err "ERR_CORRUPT: invalid")
               (verify-boot-spaces (cdr specs) spaces nsid boot-chunk)))))))
 
   (def- verify-boot-sealed ((specs (list prof/BootSealedSpec)) (spaces (map i64 SpaceState))
@@ -1089,10 +1090,10 @@
           (res/Err "ERR_CORRUPT: BootSealedSpec target Space missing")
           (let* ((sp (get spaces sid)) (lk (os-fs-label-key 1 lbl)))
             (cond
-              ((spacestate-encrypted sp) (res/Err "ERR_CORRUPT: BootSealedSpec forbids encrypted Space"))
+              ((spacestate-encrypted sp) (res/Err "ERR_CORRUPT: invalid"))
               ((not (fx= (spacestate-chunk-size sp) boot-chunk))
-               (res/Err "ERR_CORRUPT: BootSealedSpec Space chunk_size != pinned boot_chunk_size"))
-              ((not (has (spacestate-labels sp) lk)) (res/Err "ERR_CORRUPT: required BootSealedSpec manifest missing"))
+               (res/Err "ERR_CORRUPT: invalid"))
+              ((not (has (spacestate-labels sp) lk)) (res/Err "ERR_CORRUPT: invalid"))
               (t
                (let* ((oid (get (spacestate-labels sp) lk))
                       (om (get (spacestate-entries sp) oid))
@@ -1104,7 +1105,7 @@
                          (not (fx= (objectmeta-owner-dom om) 1))
                          (not (fx= (objectmeta-allowed-sinks om) 3))
                          (not (fx= (objectmeta-origin-foreign om) 0)))
-                   (res/Err "ERR_CORRUPT: BootSealedSpec manifest content/owner/sinks/sealed mismatch")
+                   (res/Err "ERR_CORRUPT: invalid")
                    (verify-boot-sealed (cdr specs) spaces boot-chunk))))))))))
 
   (def- filter-nonrevoked-grants ((gs (list prof/AppGrantSpec)) (spaces (map i64 SpaceState))
@@ -1141,6 +1142,16 @@
           (remint-dynamic-roots-loop (cdr sids) boot-spaces st)
           (let ((rm (os-fs-mint-root-cap st sid)))
             (remint-dynamic-roots-loop (cdr sids) boot-spaces (if (res/ok-p rm) (car (res/ok-val rm)) st)))))))
+
+  ;; Build a mounted FsStore from shared ReplayState fields and mode-specific promotion/quarantine flags.
+  (def- mount-make-store ((tier i64) (bid i64) (sb Superblock) (be FsBackend) (m any) (tok i64) (ro-ep i64)
+                           (rw bool) (domains (map i64 acc/DomainState)) (nsnap i64) (enc-mode bool)
+                           (qp bool) (q bool) (pm bool) (fb bool) (rs ReplayState)) -> FsStore
+    (make-fsstore tier bid sb be m tok ro-ep rw (replaystate-spaces rs) (replaystate-blobs rs) (replaystate-blob-locs rs)
+                  (map) domains (map) (map) nil (map) (replaystate-next-space-id rs) 1 1 (fx+ (superblock-durable-seq sb) 1)
+                  nsnap 0 enc-mode qp q nil (replaystate-nor-dirty-tail rs) nil nil pm fb nil (empty-guards)
+                  (replaystate-locked-recs rs) (replaystate-locked-slices rs) (replaystate-locked-blob-cids rs)
+                  (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs) (map)))
 
   ;; Mount an AlienFS store with mandatory reboot-monotonic `prev-boot-id` (Design section 3.1):
   ;; guarantees `prev-boot-id < live_boot <= ACC-MAX-ID` even on zero-commit same-nonce reboots!
@@ -1183,21 +1194,10 @@
                 ((res/err-p vb) (res/Err (res/err-err vb)))
                 (is-fb
                  ;; TERMINAL READ-ONLY MOUNT BEFORE STEP C: ZERO media writes, ZERO caps minted!
-                 (res/Ok (make-fsstore tier bid sb be m0 tok ro-ep nil (replaystate-spaces rs) (replaystate-blobs rs) (replaystate-blob-locs rs)
-                                       (map) domains (map) (map) nil (map)
-                                       (replaystate-next-space-id rs) 1 1 (fx+ (superblock-durable-seq sb) 1) nsnap 0
-                                       enc-mode t t nil (replaystate-nor-dirty-tail rs) nil nil nil t nil
-                                       (empty-guards) (replaystate-locked-recs rs) (replaystate-locked-slices rs)
-                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs) (map))))
+                 (res/Ok (mount-make-store tier bid sb be m0 tok ro-ep nil domains nsnap enc-mode t t nil t rs)))
                 (enc-mode
                  ;; Provisional Phase 1 state on encrypted store: ZERO Step C writes and ZERO caps until Phase 2!
-                 (res/Ok (make-fsstore tier bid sb be m0 tok ro-ep nil (replaystate-spaces rs) (replaystate-blobs rs) (replaystate-blob-locs rs)
-                                       (map) domains (map) (map) nil (map)
-                                       (replaystate-next-space-id rs) 1 1 (fx+ (superblock-durable-seq sb) 1) nsnap 0
-                                       enc-mode nil nil nil (replaystate-nor-dirty-tail rs) nil nil
-                                       (mountscanresult-pending-mirror scan) nil nil (empty-guards)
-                                       (replaystate-locked-recs rs) (replaystate-locked-slices rs)
-                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs) (map))))
+                 (res/Ok (mount-make-store tier bid sb be m0 tok ro-ep nil domains nsnap enc-mode nil nil (mountscanresult-pending-mirror scan) nil rs)))
                 (t
                  (if (not (fsbackend-erase-evidence-ok be))
                    (res/Err "ERR_INVAL: writable mount requires erase-evidence-qualified backend")
@@ -1213,21 +1213,13 @@
                                        (cons m1 (res/Ok t)))))
                            (if (res/err-p (cdr rep))
                              (res/Err (cat "ERR_CORRUPT: Step C AOSB mirror repair failed: " (res/err-err (cdr rep))))
-                             (let* ((st0 (make-fsstore tier bid sb be (car rep) tok ro-ep t
-                                                       (replaystate-spaces rs) (replaystate-blobs rs) (replaystate-blob-locs rs)
-                                                       (map) domains (map) (map) nil (map)
-                                                       (replaystate-next-space-id rs) 1 1
-                                                       (fx+ (superblock-durable-seq sb) 1) nsnap 0
-                                                       enc-mode nil nil nil (replaystate-nor-dirty-tail rs)
-                                                       nil nil nil nil nil (empty-guards)
-                                                       (replaystate-locked-recs rs) (replaystate-locked-slices rs)
-                                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs) (map)))
+                             (let* ((st0 (mount-make-store tier bid sb be (car rep) tok ro-ep t domains nsnap enc-mode nil nil nil nil rs))
                                       (st1 (if (fsstore-nor-dirty-tail st0)
                                              (let ((co (os-fs-compact st0)))
                                                (if (os-fs-outcome-ok-p co) (fsoutcome-store co) nil))
                                              st0)))
                                (if (null st1)
-                                 (res/Err "ERR_CORRUPT: Step C NOR dirty-tail compaction failed")
+                                 (res/Err "ERR_CORRUPT: invalid")
                                  (let* ((live-grants (filter-nonrevoked-grants boot-grants (fsstore-spaces st1) nil))
                                         (r-st2 (if (null live-grants)
                                                  (res/Ok st1)
@@ -1282,7 +1274,7 @@
              (pl (prof/bootsealedspec-payload bs))
              (rtree (os-fs-blob-build-tree pl boot-chunk)))
         (if (res/err-p rtree)
-          (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rtree))
+          (os-fs-err-clean st (res/err-err rtree))
           (let* ((cid (car (res/ok-val rtree))) (nodes (cdr (res/ok-val rtree)))
                  (oid (spacestate-next-obj-id sp))
                  (om (make-objectmeta oid cid (prof/bootsealedspec-type-bit bs) (prof/bootsealedspec-conf-cls bs)
@@ -1354,7 +1346,7 @@
                              (boot-chunk i64)) -> FsOutcome
     (cond
       ((or (fx> (superblock-durable-seq (fsstore-sb st)) 0) (not (null (map-keys (fsstore-spaces st)))))
-       (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: os-fs-provision-boot requires fresh empty store"))
+       (os-fs-err-clean st "ERR_STATE: invalid"))
       (t
        (let* ((rs (prof/os-prof-validate-spaces boot-spaces))
               (rg (if (res/err-p rs) rs (prof/os-prof-validate-grants boot-grants (res/ok-val rs))))
@@ -1366,17 +1358,17 @@
                           (fsstore-next-slot-id st) (fsstore-boot-id st)
                           (os-fs-store-dom-gens st) (store-dom-untrusted st) (res/ok-val re)))))
          (cond
-           ((res/err-p rs) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rs)))
-           ((res/err-p rg) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rg)))
-           ((res/err-p rb) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rb)))
+           ((res/err-p rs) (os-fs-err-clean st (res/err-err rs)))
+           ((res/err-p rg) (os-fs-err-clean st (res/err-err rg)))
+           ((res/err-p rb) (os-fs-err-clean st (res/err-err rb)))
            ((not (fx= boot-chunk (os-fs-profile-max-chunk (fsstore-tier st))))
-            (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_CORRUPT: boot chunk_size must equal trusted profile chunk_size"))
+            (os-fs-err-clean st "ERR_CORRUPT: boot chunk_size must equal trusted profile chunk_size"))
            ((not (boot-spaces-enc-compat-p boot-spaces (fsstore-enc-mode st)))
-            (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_KIND: encrypted boot Space requires os_fs_crypto"))
+            (os-fs-err-clean st "ERR_KIND: invalid"))
            ((not (boot-spaces-below-max-p boot-spaces))
-            (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: boot Space ID exceeds 52-bit allocator ceiling"))
-           ((res/err-p re) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err re)))
-           ((res/err-p rm-pre) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rm-pre)))
+            (os-fs-err-clean st "ERR_LIMIT: boot Space ID exceeds 52-bit allocator ceiling"))
+           ((res/err-p re) (os-fs-err-clean st (res/err-err re)))
+           ((res/err-p rm-pre) (os-fs-err-clean st (res/err-err rm-pre)))
            (t
             (let ((o1 (prov-spaces-loop st (sort-boot-spaces boot-spaces nil) boot-chunk)))
               (if (not (os-fs-outcome-ok-p o1)) (boot-nonclean-fail o1)
@@ -1446,7 +1438,7 @@
       ((or (has (fsstore-held-doms st) dom-id) (has (fsstore-held-doms st) 0)
            (handoff-depends-on-dom-p (map-keys (fsstore-active-handoffs st)) (fsstore-active-handoffs st)
              (fsstore-broker-resvs st) (fsstore-cap-table st) dom-id))
-       (res/Err "ERR_STATE: DomainProvLock or DeliveryGate active; drain deliveries before domain respawn"))
+       (res/Err "ERR_STATE: invalid"))
       ((not (has (fsstore-domains st) dom-id)) (res/Err "ERR_PRINCIPAL: unknown domain"))
       (t
        (let* ((d (get (fsstore-domains st) dom-id))
@@ -1461,9 +1453,9 @@
     (let ((st (os-fs-gc-dead-caps st0 now-ms)))
     (cond
       ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
-      ((not (fsstore-promoted-rw st)) (res/Err "ERR_STATE: store is provisional or read-only"))
+      ((not (fsstore-promoted-rw st)) (res/Err "ERR_STATE: invalid"))
       ((or (not (has (fsstore-cap-table st) parent-slot)) (not (has (fsstore-domains st) caller-dom)))
-       (res/Err "ERR_RIGHTS: unknown parent slot or caller domain"))
+       (res/Err "ERR_RIGHTS: denied"))
       (t
        (let* ((pcap (get (fsstore-cap-table st) parent-slot))
               (sid (acc/caprecord-space-id pcap))
@@ -1471,7 +1463,7 @@
               (rdom-id (acc/caprecord-owner-dom req)))
          (if (or (not (has (fsstore-spaces st) sid)) (not (has (fsstore-domains st) rdom-id))
                  (spacestate-op-revoked (get (fsstore-spaces st) sid)))
-           (res/Err "ERR_RIGHTS: unknown or revoked Space / recipient domain")
+           (res/Err "ERR_RIGHTS: denied")
            (let* ((sp (get (fsstore-spaces st) sid))
                   (rdom (get (fsstore-domains st) rdom-id))
                   (ctx (os-fs-make-ctx-for st pcap now-ms (spacestate-obj-epoch sp)))
@@ -1501,7 +1493,7 @@
       -> (res/Result FsStore str)
     (cond
       ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
-      ((not (fsstore-promoted-rw st)) (res/Err "ERR_STATE: store is provisional or read-only"))
+      ((not (fsstore-promoted-rw st)) (res/Err "ERR_STATE: invalid"))
       ((or (not (has (fsstore-cap-table st) auth-slot))
            (not (has (fsstore-cap-table st) target-slot))
            (not (has (fsstore-domains st) caller-dom)))
@@ -1527,7 +1519,7 @@
                        (acc/caprecord-obj-epoch acap) (spacestate-obj-epoch (get (fsstore-spaces st) sid))
                        (acc/caprecord-slot-epoch acap) (acc/caprecord-slot-epoch acap)))
                 (not (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp acap))))
-            (res/Err "ERR_RIGHTS: cap-revoke-slot denied"))
+            (res/Err "ERR_RIGHTS: denied"))
            ((or (has (fsstore-held-spaces st) (acc/caprecord-space-id tcap))
                 (has (fsstore-held-spaces st) 0)
                 (has (fsstore-held-doms st) (acc/caprecord-owner-dom tcap))
@@ -1563,14 +1555,14 @@
   (def os-fs-mint-root-cap ((st FsStore) (space-id i64)) -> (res/Result (pair FsStore acc/CapRecord) str)
     (cond
       ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
-      ((not (fsstore-promoted-rw st)) (res/Err "ERR_STATE: store is provisional or read-only"))
-      ((not (has (fsstore-spaces st) space-id)) (res/Err "ERR_NOT_FOUND: unknown Space"))
+      ((not (fsstore-promoted-rw st)) (res/Err "ERR_STATE: invalid"))
+      ((not (has (fsstore-spaces st) space-id)) (res/Err "ERR_NOT_FOUND: missing"))
       (t
        (let* ((sp (get (fsstore-spaces st) space-id)) (own (spacestate-owner-dom sp)))
          (cond
-           ((spacestate-op-revoked sp) (res/Err "ERR_STATE: cannot mint root cap for revoked Space"))
-           ((not (has (fsstore-domains st) own)) (res/Err "ERR_PRINCIPAL: Space owner domain not registered"))
-           ((fx>= (os-fs-count-dom-slots (fsstore-cap-table st) own) 128) (res/Err "ERR_LIMIT: domain cap table full"))
+           ((spacestate-op-revoked sp) (res/Err "ERR_STATE: invalid"))
+           ((not (has (fsstore-domains st) own)) (res/Err "ERR_PRINCIPAL: invalid"))
+           ((fx>= (os-fs-count-dom-slots (fsstore-cap-table st) own) 128) (res/Err "ERR_LIMIT: exceeded"))
            (t
             (let* ((dom (get (fsstore-domains st) own))
                    (nsid (fsstore-next-slot-id st))
@@ -1707,17 +1699,17 @@
 
   (def os-fs-compact ((st FsStore)) -> FsOutcome
     (cond
-      ((os-fs-store-quarantined-p st) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: store quarantined"))
-      ((fsstore-repair-pending st) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: repair_pending blocks compaction"))
-      ((not (fsstore-promoted-rw st)) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RO: store not promoted rw"))
+      ((os-fs-store-quarantined-p st) (os-fs-err-clean st "ERR_STATE: store quarantined"))
+      ((fsstore-repair-pending st) (os-fs-err-clean st "ERR_STATE: repair_pending blocks compaction"))
+      ((not (fsstore-promoted-rw st)) (os-fs-err-clean st "ERR_RO: store not promoted rw"))
       (t
        (let ((rgc (gc-checked st)))
-         (if (res/err-p rgc) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rgc))
+         (if (res/err-p rgc) (os-fs-err-clean st (res/err-err rgc))
            (let* ((st-gc (res/ok-val rgc))
                   (sps1 (map-fold (lambda ((acc (map i64 SpaceState)) (sid i64) (sp SpaceState)) -> (map i64 SpaceState)
                                     (put acc sid (prune-space-fences st-gc sp))) (map) (fsstore-spaces st-gc)))
                   (rb (os-fs-check-snap-budgets sps1 (fsstore-wiped-spaces st-gc) (fsstore-tier st-gc))))
-             (if (res/err-p rb) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rb))
+             (if (res/err-p rb) (os-fs-err-clean st (res/err-err rb))
                (let* ((sb (fsstore-sb st-gc)) (be (fsstore-backend st-gc))
                       (eb (superblock-erase-block-size sb)) (pu (superblock-prog-unit sb))
                       (ls (superblock-log-start sb)) (rc (superblock-ring-cap sb)) (le (fx+ ls rc))
@@ -1740,9 +1732,9 @@
                  (cond
                    ((or (fx>= (superblock-sb-seq sb) 4503599627370495) (fx> ckpt-seq 4503599627370495) (fx> last-seq 4503599627370495)
                         (not (os-fs-pub-counters-ok-p (superblock-sb-seq sb) (fsstore-next-seq st-gc) 0 (fsstore-next-space-id st-gc) sps1)))
-                    (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: compaction 52-bit counter ceiling exhausted"))
+                    (os-fs-err-clean st "ERR_LIMIT: compaction 52-bit counter ceiling exhausted"))
                    ((fx> (fx+ need-blks occ-blks) tot-blks)
-                    (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_QUOTA: disjoint compaction blocks overlap active ring"))
+                    (os-fs-err-clean st "ERR_QUOTA: disjoint compaction blocks overlap active ring"))
                    (t
                     (let* ((b0 (fx/ new-rh eb)) (b-end (fx+ b0 need-blks)) (le-blk (fx/ le eb))
                            (re1 (os-fs-erase-blocks-range be (fsstore-media st-gc) b0 (if (fx> b-end le-blk) le-blk b-end) nil))
@@ -1750,7 +1742,7 @@
                                   (os-fs-erase-blocks-range be (at re1 0) (fx/ ls eb) (fx+ (fx/ ls eb) (fx- b-end le-blk)) (at re1 1)))))
                       (if (res/err-p (at re2 2))
                         (if (not (at re2 1))
-                          (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st-gc (at re2 0)) nil (res/err-err (at re2 2)))
+                          (os-fs-err-clean (store-with-media st-gc (at re2 0)) (res/err-err (at re2 2)))
                           (let ((sq (enter-quarantine (store-with-media st-gc (at re2 0)) nil)))
                             (make-fsoutcome (FS-OUTCOME-INDETERMINATE)
                               (store-with-flags sq (fsstore-quarantine-pending sq) (fsstore-quarantined sq) t (fsstore-nor-dirty-tail sq) (fsstore-guards sq))
