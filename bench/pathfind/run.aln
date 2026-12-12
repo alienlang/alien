@@ -7,6 +7,22 @@
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
+(import sjson :as sjson)
+
+;; Strip any local build suffix (+...) from a version string.
+(def- strip-plus ((v str)) -> str
+  (let ((p (string-find v "+" 0))) (if (fx< p 0) v (sub v 0 p))))
+
+;; Extract first 3 whitespace-separated tokens of a Go version line.
+(def- clean-go-ver ((line str)) -> str
+  (let ((xs (s/split-ws line)))
+    (if (fx>= (len xs) 3) (cat (nth 0 xs) " " (nth 1 xs) " " (nth 2 xs)) line)))
+
+;; Return portable sanitizer compiler version before any trailing parenthetical.
+(def- clean-san-ver ((cc str)) -> str !exec
+  (let* ((line (car (s/split-lines (checked (list cc "--version") "san version"))))
+         (p (string-find line " (" 0)))
+    (if (fx< p 0) (s/trim line) (s/trim (sub line 0 p)))))
 
 ;; Benchmark arm prefix ending immediately before the workload name and fixture scratch directory.
 (struct Arm (name str) (argv (list str)))
@@ -55,13 +71,16 @@
           (make-arm "C-sanitizers" (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:hard_rss_limit_mb=2048"
                                      "UBSAN_OPTIONS=halt_on_error=1" san)))))
 
-;; Prints host toolchain versions outside all timed regions.
-(def- versions ((gcc str) (go-bin str) (node str) (py str)) -> i64 (!io !exec)
-  (progn
-    (print (car (s/split-lines (checked (list gcc "--version") "gcc version"))))
-    (print (checked (list go-bin "version") "Go version"))
-    (print (cat "Node " (checked (list node "--version") "Node version")))
-    (print (checked (list py "--version") "Python version")) 0))
+;; Prints host toolchain versions and returns portable tool_versions map.
+(def- versions ((gcc str) (go-bin str) (node str) (py str) (san-cc str)) -> (map str any) (!io !exec)
+  (let* ((v-c (car (s/split-lines (checked (list gcc "--version") "gcc version"))))
+         (v-go (clean-go-ver (checked (list go-bin "version") "Go version")))
+         (v-nd (cat "Node " (checked (list node "--version") "Node version")))
+         (v-py (strip-plus (checked (list py "--version") "Python version")))
+         (v-san (clean-san-ver san-cc)))
+    (print v-c) (print v-go) (print v-nd) (print v-py)
+    (put (put (put (put (put (put (map) "alien" "-O2 --strict-types --caps io,fs-ro,fs")
+                             "c" v-c) "go" v-go) "node" v-nd) "python" v-py) "sanitizer" v-san)))
 
 ;; Extracts key=value from prepare output line.
 (def- parse-kv ((out str) (key str)) -> str
@@ -110,17 +129,44 @@
                " " (str (nth (fx- n 1) v)) " " hash))
       (summarize (cdr arms) work hash out))))
 
-;; Verifies C ASan+UBSan+LSan cleanliness first, then times all 5 arms on each workload.
-(def- workloads ((todo (list (pair str str))) (arms (list Arm)) (san Arm) (cpu str) (tmp str) (n i64)) -> i64 (!io !exec)
-  (if (null todo) 0
+;; Convert a list of nanosecond timings to milliseconds in order.
+(def- ns-to-ms ((xs (list i64))) -> (list f64)
+  (if (null xs) nil (cons (f64/ (f64 (car xs)) 1000000.0) (ns-to-ms (cdr xs)))))
+
+;; Build JSON arms map from sorted nanosecond lists.
+(def- json-arms ((arms (list Arm)) (out (map str (list i64))) (acc (map str any))) -> (map str any)
+  (if (null arms) acc
+    (let* ((nm (arm-name (car arms))) (v (get-or out nm nil)) (n (len v))
+           (med-ms (f64/ (f64 (nth (fxshr n 1) v)) 1000000.0)))
+      (json-arms (cdr arms) out (put acc nm (put (put (map) "median_ms" med-ms) "samples_ms" (apply vec (ns-to-ms v))))))))
+
+;; Verifies C ASan+UBSan+LSan cleanliness first, then times all 5 arms on each workload and returns workload JSON map.
+(def- workloads ((todo (list (pair str str))) (arms (list Arm)) (san Arm) (cpu str) (tmp str) (n i64) (acc (map str any)))
+  -> (map str any) (!io !exec)
+  (if (null todo) acc
     (let* ((w (car (car todo))) (hash (cdr (car todo))) (_ns (sample san w cpu tmp hash)))
       (print (cat "[PASS] " w " C ASan+UBSan+LSan; checksum " hash))
-      (summarize arms w hash (rounds arms 0 n w cpu tmp hash (map)))
-      (workloads (cdr todo) arms san cpu tmp n))))
+      (let* ((res (rounds arms 0 n w cpu tmp hash (map)))
+             (wobj (put (put (map) "checksum" hash) "arms" (json-arms arms res (map)))))
+        (summarize arms w hash res)
+        (workloads (cdr todo) arms san cpu tmp n (put acc w wobj))))))
+
+;; Write structured results.json when --out-json or ALIEN_OUT_JSON is set.
+(def- maybe-write-json ((out-arg str) (cpu i64) (n i64) (tv (map str any)) (up-b str) (up-a str)
+                         (ws (map str any))) -> i64 (!fs !exec)
+  (let* ((env-p (sh/getenv "ALIEN_OUT_JSON"))
+         (path (cond ((fx> (len out-arg) 0) out-arg) ((and (stringp env-p) (fx> (len env-p) 0)) env-p) (t ""))))
+    (if (fx= (len path) 0) 0
+      (let ((doc (put (put (put (put (put (put (put (put (put (put (map) "schema" 1) "suite" "pathfind")
+                                                      "cpu" cpu) "rounds" n)
+                                                 "timing_mode" "in_process_wall_ms")
+                                            "c_sanitizers" (sjson/json-bool t))
+                                       "tool_versions" tv) "uptime_before" up-b) "uptime_after" up-a) "workloads" ws)))
+        (write-file path (cat (sjson/encode-pretty doc) "\n")) 0))))
 
 ;; Generates fixtures, verifies exact A*==JPS and Bidir==CH checksums, and runs all 4 workloads.
-(def- perform ((root str) (src str) (tmp str) (cpu str) (n i64)
-               (gcc str) (go-bin str) (node str) (py str) (san-cc str)) -> i64 (!io !exec)
+(def- perform ((root str) (src str) (tmp str) (cpu str) (n i64) (out-arg str)
+               (gcc str) (go-bin str) (node str) (py str) (san-cc str)) -> i64 (!io !fs !exec)
   (let* ((all (build-arms root src tmp gcc go-bin node py san-cc)) (arm (car all)) (san (nth 5 all))
          (timed (list arm (nth 1 all) (nth 2 all) (nth 3 all) (nth 4 all)))
          (prep (checked (append (arm-argv arm) (list "prepare" tmp)) "fixture generation"))
@@ -128,31 +174,36 @@
          (rbh (parse-kv prep "road_bidir_hash"))
          (rch (parse-kv prep "road_ch_hash")))
     (print prep)
-    (versions gcc go-bin node py)
-    (print (cat "CPU=" cpu " rounds=" (str n)))
-    (print (cat "uptime before: " (checked (list "uptime") "uptime")))
-    (workloads (list (cons "grid_astar" gh) (cons "grid_jps" gh)
-                 (cons "road_bidir" rbh) (cons "road_ch" rch)) timed san cpu tmp n)
-    (print (cat "uptime after: " (checked (list "uptime") "uptime")))
-    (print "ALL_BENCHMARKS_PASSED") 0))
+    (let* ((tv (versions gcc go-bin node py san-cc))
+           (up-b (checked (list "uptime") "uptime")))
+      (print (cat "CPU=" cpu " rounds=" (str n)))
+      (print (cat "uptime before: " up-b))
+      (let* ((ws (workloads (list (cons "grid_astar" gh) (cons "grid_jps" gh)
+                              (cons "road_bidir" rbh) (cons "road_ch" rch)) timed san cpu tmp n (map)))
+             (up-a (checked (list "uptime") "uptime")))
+        (print (cat "uptime after: " up-a))
+        (print "ALL_BENCHMARKS_PASSED")
+        (maybe-write-json out-arg (int cpu) n tv up-b up-a ws)
+        0))))
 
-;; Parses optional --cpu N (default 0) and --rounds R (odd 3..11, default 3).
-(def- parse ((xs (list str)) (cpu str) (n i64)) -> (pair str i64)
+;; Parses optional --cpu N (default 0), --rounds R (odd 3..11, default 3), and --out-json PATH.
+(def- parse ((xs (list str)) (cpu str) (n i64) (out-arg str)) -> (vec any)
   (cond
-    ((null xs) (cons (if (equal cpu "") "0" cpu) n))
+    ((null xs) (vec (if (equal cpu "") "0" cpu) n out-arg))
     ((null (cdr xs)) (error "missing option value"))
     ((equal (car xs) "--cpu")
      (let* ((value (cadr xs)) (i (int value)))
-       (if (and (fixnump i) (fx>= i 0) (equal (str i) value)) (parse (cddr xs) value n) (error "invalid CPU"))))
+       (if (and (fixnump i) (fx>= i 0) (equal (str i) value)) (parse (cddr xs) value n out-arg) (error "invalid CPU"))))
     ((equal (car xs) "--rounds")
      (let ((i (s/parse-pos-int (cadr xs))))
-       (if (and (fixnump i) (fx>= i 3) (fx<= i 11) (fx= (fxand i 1) 1)) (parse (cddr xs) cpu i)
+       (if (and (fixnump i) (fx>= i 3) (fx<= i 11) (fx= (fxand i 1) 1)) (parse (cddr xs) cpu i out-arg)
          (error "rounds must be odd and between 3 and 11"))))
+    ((equal (car xs) "--out-json") (parse (cddr xs) cpu n (cadr xs)))
     (t (error (cat "unknown option " (car xs))))))
 
 ;; Preflights required tools and executes the pinned 5-language benchmark inside a private scratch dir.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
-  (let* ((cfg (parse (cdr (sys-argv)) "" 3))
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((cfg (parse (cdr (sys-argv)) "" 3 ""))
          (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
          (root (sh/dirname (sh/dirname src)))
          (gcc (resolve-tool "ALIEN_CC" "gcc"))
@@ -171,5 +222,5 @@
         (if (not (stringp cc)) (progn (print (cat "[SKIP] C sanitizer build: " (str (cdr p)))) 77)
           (let ((tmp (sh/mktemp-dir "alien-pathfind-bench")))
             (if (not (stringp tmp)) (error "failed to make private scratch directory")
-              (let ((rc (perform root src tmp (car cfg) (cdr cfg) gcc go-bin node py cc)))
+              (let ((rc (perform root src tmp (at cfg 0) (at cfg 1) (at cfg 2) gcc go-bin node py cc)))
                 (sh/rm-rf tmp) rc))))))))

@@ -1,57 +1,281 @@
 {
-  "suite": "vision",
-  "image_size": "2048x2048",
+  "c_sanitizers": true,
+  "cpu": 24,
+  "cpu_8c": "24-31",
   "rounds": 5,
-  "reps": 1,
-  "cpu_1c": "24",
-  "cpus_8c": "24-31",
-  "load_before": "00:00:59 up 2 days, 12:54, 0 users, load average: 20.53, 16.54, 19.35",
-  "load_after": "00:02:40 up 2 days, 12:55, 0 users, load average: 22.81, 17.87, 19.50",
-  "sanitizers": "clean (ASan + UBSan + LSan, every workload)",
-  "toolchains": {
-    "c": "gcc 15.2.1 -std=c11 -O3 -march=native",
-    "go": "go 1.27.3",
-    "node": "node v24.19.0",
-    "python": "python 3.14.10 + numpy 2.5.5"
+  "schema": 1,
+  "suite": "vision",
+  "timing_mode": "in_process_wall_ms",
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3",
+    "node": "Node v24.19.0",
+    "python": "Python 3.14.10 / NumPy 2.5.5",
+    "sanitizer": "clang version 21.1.0"
   },
-  "checksums": {
-    "gaussian_blur": "6cd9988b",
-    "canny_edges": "7daeafe5",
-    "lanczos3_resize": "f34ddc26",
-    "cc_harris": "0a7e3b0b"
-  },
-  "median_ms": {
-    "gaussian_blur": {
-      "alien_1c": 65.4,
-      "alien_8c": 16.7,
-      "c": 96.8,
-      "go": 130.6,
-      "node": 245.6,
-      "python": 605.2
-    },
-    "canny_edges": {
-      "alien_1c": 79.4,
-      "alien_8c": 29.4,
-      "c": 128.4,
-      "go": 181.1,
-      "node": 273.1,
-      "python": 902.6
-    },
-    "lanczos3_resize": {
-      "alien_1c": 24.6,
-      "alien_8c": 7.4,
-      "c": 25.8,
-      "go": 33.3,
-      "node": 71.2,
-      "python": 505.6
+  "uptime_after": "01:10:36 up 2 days, 14:03,  0 users,  load average: 12.55, 12.72, 13.54",
+  "uptime_before": "01:08:58 up 2 days, 14:02,  0 users,  load average: 12.52, 12.53, 13.56",
+  "workloads": {
+    "canny": {
+      "arms": {
+        "Alien -O2 (1c)": {
+          "median_ms": 74.035004,
+          "samples_ms": [
+            74.035004,
+            75.567934,
+            75.039778,
+            73.598617,
+            73.854032
+          ]
+        },
+        "Alien -O2 (8c)": {
+          "median_ms": 27.202954,
+          "samples_ms": [
+            26.879787,
+            27.827835,
+            29.633445,
+            26.746637,
+            27.202954
+          ]
+        },
+        "C -O3 -march=native": {
+          "median_ms": 83.3904,
+          "samples_ms": [
+            86.5567,
+            83.3904,
+            83.5225,
+            82.1218,
+            82.2668
+          ]
+        },
+        "Go": {
+          "median_ms": 179.1253,
+          "samples_ms": [
+            183.1442,
+            178.9621,
+            179.1253,
+            181.07,
+            176.0176
+          ]
+        },
+        "Node V8": {
+          "median_ms": 268.7395,
+          "samples_ms": [
+            283.5467,
+            263.6189,
+            266.192,
+            270.5138,
+            268.7395
+          ]
+        },
+        "Python/NumPy": {
+          "median_ms": 866.4953,
+          "samples_ms": [
+            866.4953,
+            877.0092,
+            867.302,
+            848.7416,
+            849.2195
+          ]
+        }
+      },
+      "checksum": "7daeafe5"
     },
     "cc_harris": {
-      "alien_1c": 156.1,
-      "alien_8c": 90.6,
-      "c": 209.1,
-      "go": 294.3,
-      "node": 599.2,
-      "python": 2310.4
+      "arms": {
+        "Alien -O2 (1c)": {
+          "median_ms": 144.808215,
+          "samples_ms": [
+            144.808215,
+            144.405929,
+            144.815977,
+            145.834801,
+            142.056009
+          ]
+        },
+        "Alien -O2 (8c)": {
+          "median_ms": 88.272289,
+          "samples_ms": [
+            101.307302,
+            91.49978,
+            84.453586,
+            83.05495,
+            88.272289
+          ]
+        },
+        "C -O3 -march=native": {
+          "median_ms": 214.2585,
+          "samples_ms": [
+            225.688,
+            214.2585,
+            216.4924,
+            211.3216,
+            212.8261
+          ]
+        },
+        "Go": {
+          "median_ms": 289.956,
+          "samples_ms": [
+            299.4756,
+            288.0079,
+            290.1086,
+            289.956,
+            284.9671
+          ]
+        },
+        "Node V8": {
+          "median_ms": 601.0987,
+          "samples_ms": [
+            601.0987,
+            561.1592,
+            549.8948,
+            654.7125,
+            630.4072
+          ]
+        },
+        "Python/NumPy": {
+          "median_ms": 2272.4737,
+          "samples_ms": [
+            2273.7822,
+            2261.5145,
+            2279.6016,
+            2272.4737,
+            2226.314
+          ]
+        }
+      },
+      "checksum": "0a7e3b0b"
+    },
+    "gauss": {
+      "arms": {
+        "Alien -O2 (1c)": {
+          "median_ms": 59.690959,
+          "samples_ms": [
+            62.372997,
+            59.690959,
+            59.898261,
+            58.777623,
+            59.009261
+          ]
+        },
+        "Alien -O2 (8c)": {
+          "median_ms": 16.878604,
+          "samples_ms": [
+            16.795317,
+            17.273608,
+            17.892951,
+            16.736178,
+            16.878604
+          ]
+        },
+        "C -O3 -march=native": {
+          "median_ms": 98.3636,
+          "samples_ms": [
+            101.1926,
+            98.3636,
+            98.9541,
+            97.7905,
+            97.8033
+          ]
+        },
+        "Go": {
+          "median_ms": 130.996,
+          "samples_ms": [
+            132.8269,
+            131.0332,
+            130.9077,
+            130.996,
+            129.9603
+          ]
+        },
+        "Node V8": {
+          "median_ms": 244.0345,
+          "samples_ms": [
+            244.0482,
+            235.2462,
+            236.4064,
+            244.0345,
+            247.9659
+          ]
+        },
+        "Python/NumPy": {
+          "median_ms": 590.7664,
+          "samples_ms": [
+            597.1091,
+            606.0705,
+            590.7664,
+            568.4148,
+            567.1072
+          ]
+        }
+      },
+      "checksum": "6cd9988b"
+    },
+    "lanczos": {
+      "arms": {
+        "Alien -O2 (1c)": {
+          "median_ms": 23.829193,
+          "samples_ms": [
+            23.829193,
+            23.962794,
+            23.770594,
+            23.470541,
+            23.973329
+          ]
+        },
+        "Alien -O2 (8c)": {
+          "median_ms": 7.238373,
+          "samples_ms": [
+            7.371072,
+            7.238373,
+            7.621961,
+            7.093023,
+            6.941627
+          ]
+        },
+        "C -O3 -march=native": {
+          "median_ms": 25.7962,
+          "samples_ms": [
+            25.93,
+            25.7962,
+            25.8256,
+            25.7626,
+            25.7794
+          ]
+        },
+        "Go": {
+          "median_ms": 33.3269,
+          "samples_ms": [
+            33.4135,
+            33.3269,
+            33.4479,
+            33.3194,
+            33.2141
+          ]
+        },
+        "Node V8": {
+          "median_ms": 71.2634,
+          "samples_ms": [
+            70.9509,
+            71.2572,
+            71.3214,
+            71.2634,
+            71.2676
+          ]
+        },
+        "Python/NumPy": {
+          "median_ms": 482.6739,
+          "samples_ms": [
+            485.8973,
+            491.4027,
+            482.6739,
+            476.2819,
+            477.3126
+          ]
+        }
+      },
+      "checksum": "f34ddc26"
     }
   }
 }

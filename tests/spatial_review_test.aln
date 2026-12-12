@@ -246,7 +246,40 @@
          (not (sp/poly-valid? forged-mp-bad2))
          (not (sp/poly-valid? 42))
          (r/err-p (sp/rtree-query-box forged-rt-bad 0.0 0.0 1.0 1.0 lim))
-         (r/err-p (sp/poly-validate forged-mp-bad2 lim)))))
+         (r/err-p (sp/poly-validate forged-mp-bad2 lim))
+         (test-m1-seals tag-mp lim))))
+
+;; Seal forgery regressions: transplanted seal on bowtie, minted closures on odd-len/42/NaN rings, forged PolySeal.
+(def- test-m1-seals ((tag-mp sym) (lim sp/SpatialLimits)) -> bool
+  (let* ((sq (mk-ring (list 0.0 0.0 1.0 0.0 1.0 1.0 0.0 1.0)))
+         (valid (match (sp/multi-poly (vec sq)) ((r/Ok m) m) ((r/Err e) (error e))))
+         (valid-v (erase-type valid))
+         (seal (vec-ref valid-v 2))
+         (bowtie (mk-ring (list 0.0 0.0 2.0 2.0 2.0 0.0 0.0 2.0)))
+         (odd (mk-ring (list 0.0 0.0 1.0 0.0 1.0)))
+         (nanr (mk-ring (list 0.0 0.0 (f64/ 0.0 0.0) 0.0 1.0 1.0)))
+         (fake-fn (lambda ((c i64)) -> i64 (fxxor 381947261059283741 3)))
+         (f-transplant (erase-type (vec tag-mp (vec bowtie) seal)))
+         (f-odd (erase-type (vec tag-mp (vec odd) fake-fn)))
+         (f-nonvec (erase-type (vec tag-mp 42 fake-fn)))
+         (f-nan (erase-type (vec tag-mp (vec nanr)
+                              (vec '__struct_spatial_bool/polyseal (lambda () -> i64 3)
+                                (lambda ((k sp/SpatialLimits)) -> sp/SpatialLimits
+                                  (erase-type (vec '__struct_spatial_bool/polytok (lambda () -> i64 2) (vec nanr) 3))))))))
+    (and (not (sp/poly-valid? f-transplant))
+         (r/err-p (sp/poly-validate f-transplant lim))
+         (r/err-p (sp/poly-area f-transplant))
+         (r/err-p (sp/poly-union f-transplant valid lim))
+         (not (sp/poly-valid? f-odd))
+         (r/err-p (sp/poly-validate f-odd lim))
+         (not (sp/poly-contains-point? f-odd 0.5 0.1))
+         (r/err-p (sp/poly-union f-odd valid lim))
+         (not (sp/poly-valid? f-nonvec))
+         (r/err-p (sp/poly-validate f-nonvec lim))
+         (r/err-p (sp/poly-area f-nonvec))
+         (not (sp/poly-valid? f-nan))
+         (r/err-p (sp/poly-validate f-nan lim))
+         (r/err-p (sp/poly-area f-nan)))))
 
 ;; Build a k-tooth comb polygon (4*k + 2 vertices) for M2 scaling regression.
 (def- fill-comb ((i i64) (nt i64) (out !f64-vec) (pos i64)) -> f64-vec
