@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 105 fns, 0 structs | 0 effectful]
 % effects: pmap=1
 -module(alien_mod).
--export([xa_air_r2ss_pure_sink_p/2, xa_air_opt_r2_sched_sel_fn/1, xa_air_opt_r2_unswitch_leaf_fn/1, xa_air_opt_r2_jthread_fn/1, xa_air_opt_r2_unroll2_strided_fn/1, xa_air_opt_r2_slp2_fn/1, xa_air_opt_dp_rel_edge/4, xa_air_opt_r2_rec_tc_peel_fn/1, xa_air_r2u_ren_he_insts/5, xa_air_r2u_he_reenters_p/3, xa_air_opt_r2_hoisted_var_p/1, xa_air_opt_r2_hoisted_op_p/1, xa_air_opt_r2_pow2_exp64/1, xa_air_opt_r2_eval_bin64_arith/3, xa_air_opt_r2_rec_mul_def/8, xa_air_opt_r2_match_mul_reassoc/7, xa_air_opt_r2_emit_mul_reassoc/25, xa_air_opt_r2_kb_mul_trig_p/5, xa_air_r2g_expr_key/3, xa_air_opt_r2_dp_bw_mul_sub/4, xa_air_opt_r2_gvn_fn/1, xa_air_opt_r2_tvec_clean_fn/1, xa_air_opt_r2_selftest/0, xa_air_opt_r2_st_guards_p/0]).
+-export([xa_air_r2ss_pure_sink_p/2, xa_air_opt_r2_sched_sel_fn/1, xa_air_opt_r2_unswitch_leaf_fn/1, xa_air_opt_r2_jthread_fn/1, xa_air_opt_r2_unroll2_strided_fn/1, xa_air_opt_r2_slp2_fn/1, xa_air_opt_dp_rel_edge/4, xa_air_opt_r2_rec_tc_peel_fn/1, xa_air_r2u_ren_he_insts/5, xa_air_r2u_he_reenters_p/3, xa_air_opt_r2_hoisted_var_p/1, xa_air_opt_r2_hoisted_op_p/1, xa_air_opt_r2_pow2_exp64/1, xa_air_opt_r2_eval_bin64_arith/3, xa_air_opt_r2_rec_mul_def/8, xa_air_opt_r2_match_mul_reassoc/7, xa_air_opt_r2_emit_mul_reassoc/25, xa_air_opt_r2_kb_mul_trig_p/5, xa_air_r2g_expr_key/3, xa_air_opt_r2_dp_bw_mul_sub/4, xa_air_opt_r2_gvn_fn/1, xa_air_opt_r2_tvec_clean_fn/1, xa_air_opt_r2_selftest/0, xa_air_opt_r2_st_guards_p/0, xa_air_uiv2_fixword_src/5, xa_air_uiv2_find_sar3/4]).
 
 %% Same-block `l.select` CSE and pure `i64`/`b1` def-near-use sinking.
 % local
@@ -5452,6 +5452,48 @@ xa_air_opt_r2_st_guards_p() ->
         (not al_null(al_car(V1))) andalso
         (not (V2 =:= nil orelse V2 =:= [])) andalso
         (not al_null(al_car(V2)))).
+
+%% If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
+% -spec xa_air_uiv2_fixword_src(any(), integer(), any(), any(), any()) -> any().
+xa_air_uiv2_fixword_src(Av, B, Valtbl, Blocks, Idom) ->
+    St = xa_air_opt_licm_site(Av, Valtbl, Blocks),
+    case ((St =:= nil orelse St =:= []) orelse
+        al_null(al_nth(1, St)) orelse
+        (not al_truthy(xa_air_v_dom_p(al_nth(0, St), B, Idom)))) of
+        true -> nil;
+        false ->
+            Ins = al_nth(1, St),
+            As = xa_air_inst_args(Ins),
+            case ((xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) =:= "l.fix.word") andalso
+                (is_list(As) andalso As =/= []) andalso
+                al_null(al_cdr(As)) andalso
+                (xa_air_v_op_tag(al_car(As)) =:= var)) of
+                true -> xa_air_v_op_arg1(al_car(As));
+                false -> nil
+            end
+    end.
+
+%% Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
+% -spec xa_air_uiv2_find_sar3(list(), integer(), integer(), any()) -> any().
+xa_air_uiv2_find_sar3(Iv, I, N, Bn) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Iv, I),
+            As = xa_air_inst_args(Ins),
+            Ds = xa_air_inst_dsts(Ins),
+            case ((xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) =:= "l.sar") andalso
+                (is_list(Ds) andalso Ds =/= []) andalso
+                (is_list(As) andalso As =/= []) andalso
+                al_pairp(al_cdr(As)) andalso
+                (xa_air_v_op_tag(al_car(As)) =:= var) andalso
+                (xa_air_v_op_arg1(al_car(As)) =:= Bn) andalso
+                (xa_air_v_op_tag(al_car(al_cdr(As))) =:= 'imm-i') andalso
+                (xa_air_v_op_arg1(al_car(al_cdr(As))) =:= 3)) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> xa_air_uiv2_find_sar3(Iv, al_wrap((I + 1)), N, Bn)
+            end
+    end.
 
 %% Alien semantics helpers
 

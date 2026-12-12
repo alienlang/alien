@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -5480,5 +5480,47 @@ func xaAirOptR2StGuardsP() any {
 	f2 := func() any { if alTruthy(xaAirErrP(p2)) { return nil }; return xaAirOptR3SinkDomFn(alHead(xaAirModFuncs(alTail(p2)))) }()
 	v2 := func() any { if (f2 == nil) { return nil }; return xaAirVerifyMod(xaAirMkMod("r3_ref", nil, []any{f2}, nil)) }()
 	return ((!(v1 == nil)) && (!(alHead(v1) == nil)) && (!(v2 == nil)) && (!(alHead(v2) == nil)))
+}
+
+// If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
+func xaAirUiv2FixwordSrc(av any, b int64, valtbl any, blocks any, idom any) any {
+	st := xaAirOptLicmSite(av, valtbl, blocks)
+	if ((st == nil) || (nth(1, st) == nil) || (!(alTruthy(xaAirVDomP(nth(0, st), b, idom))))) {
+		return nil
+	} else {
+		ins := nth(1, st)
+		as := xaAirInstArgs(ins)
+		if (alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.fix.word") &&
+			pairp(as) &&
+			(alTail(as) == nil) &&
+			alEq(xaAirVOpTag(alHead(as)), alSym("var"))) {
+			return xaAirVOpArg1(alHead(as))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
+func xaAirUiv2FindSar3(iv []any, i int64, n int64, bn any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(iv, i)
+		as := xaAirInstArgs(ins)
+		ds := xaAirInstDsts(ins)
+		if (alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.sar") &&
+			pairp(ds) &&
+			pairp(as) &&
+			pairp(alTail(as)) &&
+			alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
+			alEqual(xaAirVOpArg1(alHead(as)), bn) &&
+			alEq(xaAirVOpTag(alHead(alTail(as))), alSym("imm-i")) &&
+			alEqual(xaAirVOpArg1(alHead(alTail(as))), 3)) {
+			return xaAirVDstName(alHead(ds))
+		} else {
+			return xaAirUiv2FindSar3(iv, alWrap((i + 1)), n, bn)
+		}
+	}
 }
 

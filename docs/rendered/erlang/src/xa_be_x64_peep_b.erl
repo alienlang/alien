@@ -5172,7 +5172,10 @@ xa_be_x64_lf_pre_idx_ok_p(Acc, Cnt, IdxR) ->
                 (Op =:= 6) orelse
                 (Op =:= 10) orelse
                 (Op =:= 22) orelse
-                (Op =:= 28)) of
+                (Op =:= 28) orelse
+                (((Op =:= 1) orelse (Op =:= 4)) andalso
+                    (not (al_nth(1, Ins) =:= IdxR)) andalso
+                    (not (al_nth(1, Ins) =:= Cnt)))) of
                 true -> xa_be_x64_lf_pre_idx_ok_p(al_cdr(Acc), Cnt, IdxR);
                 false -> case ((Op =:= 36) andalso
                     (al_nth(1, Ins) =:= IdxR) andalso
@@ -5430,53 +5433,57 @@ xa_be_x64_lf_match_latch(OrigRev, Acc) ->
 % local
 % -spec xa_be_x64_lf_lane_hdr(any(), integer(), integer(), any(), any()) -> any().
 xa_be_x64_lf_lane_hdr(Xs, J, Step, Cnt, IdxR) ->
-    case (Step =:= 32) of
-        true -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> nil;
-            false ->
-                I0 = al_car(Xs),
-                case ((al_car(I0) =:= 187) andalso (al_nth(3, I0) =:= Cnt)) of
-                    true -> [al_nth(1, I0), al_nth(2, I0), al_wrap((xa_be_x64_avx_imm4(I0) - al_wrap((8 * J)))), -1, al_cdr(Xs)];
-                    false -> nil
-                end
-        end;
-        false -> case ((J =:= 0) andalso (IdxR >= 0)) of
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        ((al_car(al_car(Xs)) =:= 51) orelse (al_car(al_car(Xs)) =:= 191))) of
+        true -> xa_be_x64_lf_lane_hdr(al_cdr(Xs), J, Step, Cnt, IdxR);
+        false -> case (Step =:= 32) of
             true -> case (Xs =:= nil orelse Xs =:= []) of
                 true -> nil;
                 false ->
-                    I0_1 = al_car(Xs),
-                    case ((al_car(I0_1) =:= 187) andalso (al_nth(3, I0_1) =:= IdxR)) of
-                        true -> [al_nth(1, I0_1), al_nth(2, I0_1), xa_be_x64_avx_imm4(I0_1), IdxR, al_cdr(Xs)];
+                    I0 = al_car(Xs),
+                    case ((al_car(I0) =:= 187) andalso (al_nth(3, I0) =:= Cnt)) of
+                        true -> [al_nth(1, I0), al_nth(2, I0), al_wrap((xa_be_x64_avx_imm4(I0) - al_wrap((8 * J)))), -1, al_cdr(Xs)];
                         false -> nil
                     end
             end;
-            false -> case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs)) orelse al_null(al_cdr(al_cdr(Xs)))) of
-                true -> nil;
-                false -> I0_2 = al_car(Xs),
-                I1 = al_car(al_cdr(Xs)),
-                I2 = al_nth(2, Xs),
-                O0 = al_car(I0_2),
-                Ix = case (J =:= 0) of
-                    true -> case ((O0 =:= 1) andalso (al_nth(2, I0_2) =:= Cnt)) of
-                        true -> al_nth(1, I0_2);
-                        false -> -1
-                    end;
-                    false -> case ((O0 =:= 14) andalso (al_nth(2, I0_2) =:= Cnt) andalso (al_nth(3, I0_2) =:= al_wrap((64 * J)))) of
-                        true -> al_nth(1, I0_2);
-                        false -> -1
+            false -> case ((J =:= 0) andalso (IdxR >= 0)) of
+                true -> case (Xs =:= nil orelse Xs =:= []) of
+                    true -> nil;
+                    false ->
+                        I0_1 = al_car(Xs),
+                        case ((al_car(I0_1) =:= 187) andalso (al_nth(3, I0_1) =:= IdxR)) of
+                            true -> [al_nth(1, I0_1), al_nth(2, I0_1), xa_be_x64_avx_imm4(I0_1), IdxR, al_cdr(Xs)];
+                            false -> nil
+                        end
+                end;
+                false -> case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs)) orelse al_null(al_cdr(al_cdr(Xs)))) of
+                    true -> nil;
+                    false -> I0_2 = al_car(Xs),
+                    I1 = al_car(al_cdr(Xs)),
+                    I2 = al_nth(2, Xs),
+                    O0 = al_car(I0_2),
+                    Ix = case (J =:= 0) of
+                        true -> case ((O0 =:= 1) andalso (al_nth(2, I0_2) =:= Cnt)) of
+                            true -> al_nth(1, I0_2);
+                            false -> -1
+                        end;
+                        false -> case ((O0 =:= 14) andalso (al_nth(2, I0_2) =:= Cnt) andalso (al_nth(3, I0_2) =:= al_wrap((64 * J)))) of
+                            true -> al_nth(1, I0_2);
+                            false -> -1
+                        end
+                    end,
+                    case ((Ix >= 0) andalso
+                        (not (Ix =:= 4)) andalso
+                        (not (Ix =:= 5)) andalso
+                        (not (Ix =:= Cnt)) andalso
+                        (al_car(I1) =:= 36) andalso
+                        (al_nth(1, I1) =:= Ix) andalso
+                        (al_nth(2, I1) =:= 3) andalso
+                        (al_car(I2) =:= 187) andalso
+                        (al_nth(3, I2) =:= Ix)) of
+                        true -> [al_nth(1, I2), al_nth(2, I2), xa_be_x64_avx_imm4(I2), Ix, al_cdr(al_cdr(al_cdr(Xs)))];
+                        false -> nil
                     end
-                end,
-                case ((Ix >= 0) andalso
-                    (not (Ix =:= 4)) andalso
-                    (not (Ix =:= 5)) andalso
-                    (not (Ix =:= Cnt)) andalso
-                    (al_car(I1) =:= 36) andalso
-                    (al_nth(1, I1) =:= Ix) andalso
-                    (al_nth(2, I1) =:= 3) andalso
-                    (al_car(I2) =:= 187) andalso
-                    (al_nth(3, I2) =:= Ix)) of
-                    true -> [al_nth(1, I2), al_nth(2, I2), xa_be_x64_avx_imm4(I2), Ix, al_cdr(al_cdr(al_cdr(Xs)))];
-                    false -> nil
                 end
             end
         end

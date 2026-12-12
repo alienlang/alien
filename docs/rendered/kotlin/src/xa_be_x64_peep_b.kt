@@ -4796,7 +4796,14 @@ private fun xaBeX64LfPreIdxOkP(acc: Any?, cnt: Any?, idxR: Any?): Any? {
         val ins = acc.first
         val op = ins.first
         when {
-            (op == 51L || op == 191L || op == 5L || op == 6L || op == 10L || op == 22L || op == 28L) -> {
+            (op == 51L ||
+                op == 191L ||
+                op == 5L ||
+                op == 6L ||
+                op == 10L ||
+                op == 22L ||
+                op == 28L ||
+                ((op == 1L || op == 4L) && !(nth(1L, ins) == idxR) && !(nth(1L, ins) == cnt))) -> {
                 return xaBeX64LfPreIdxOkP(acc.second, cnt, idxR)
             }
             (op == 36L && nth(1L, ins) == idxR && nth(2L, ins) == 3L && pairp(acc.second)) -> {
@@ -5029,6 +5036,9 @@ private fun xaBeX64LfMatchLatch(origRev: Any?, acc: Any?): Any? {
 // Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
 private fun xaBeX64LfLaneHdr(xs: Any?, j: Long, step: Long, cnt: Any?, idxR: Any?): Any? {
     when {
+        (pairp(xs) && (xs.first.first == 51L || xs.first.first == 191L)) -> {
+            return xaBeX64LfLaneHdr(xs.second, j, step, cnt, idxR)
+        }
         step == 32L -> {
             if (xs == null) {
                 return null

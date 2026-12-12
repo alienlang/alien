@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 105 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 
 #include <any>
@@ -6511,5 +6511,49 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (!al_is_null(al_head(v1))) &&
     (!al_is_null(v2)) &&
     (!al_is_null(al_head(v2))));
+}
+
+/// If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
+[[nodiscard]] AlVal xa_air_uiv2_fixword_src(auto av, int64_t b, auto valtbl, auto blocks, auto idom) {
+  const auto st = xa_air_opt_licm_site(av, valtbl, blocks);
+  if (al_is_null(st) ||
+    al_is_null(al_nth(int64_t{1}, st)) ||
+    (!(al_truthy(xa_air_v_dom_p(al_nth(int64_t{0}, st), b, idom))))) {
+    return nullptr;
+  } else {
+    const auto ins = al_nth(int64_t{1}, st);
+    const auto as = xa_air_inst_args(ins);
+    if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.fix.word") &&
+      al_is_pair(as) &&
+      al_is_null(al_tail(as)) &&
+      al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var"))) {
+      return xa_air_v_op_arg1(al_head(as));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
+[[nodiscard]] AlVal xa_air_uiv2_find_sar3(std::vector<AlVal> iv, int64_t i, int64_t n, auto bn) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(iv, i);
+    const auto as = xa_air_inst_args(ins);
+    const auto ds = xa_air_inst_dsts(ins);
+    if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.sar") &&
+      al_is_pair(ds) &&
+      al_is_pair(as) &&
+      al_is_pair(al_tail(as)) &&
+      al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
+      al_equal(xa_air_v_op_arg1(al_head(as)), bn) &&
+      al_eq(xa_air_v_op_tag(al_head(al_tail(as))), al_sym("imm-i")) &&
+      al_equal(xa_air_v_op_arg1(al_head(al_tail(as))), int64_t{3})) {
+      return xa_air_v_dst_name(al_head(ds));
+    } else {
+      return xa_air_uiv2_find_sar3(iv, al_fx_add(i, int64_t{1}), n, bn);
+    }
+  }
 }
 
