@@ -6928,10 +6928,107 @@ endstream endobj
          (p (check (not (w17/v17-gif-meta-ok? 640 400 20 5 20000000)) "v17-r2-gif-oob-no-trap" p)))
     p))
 
+;; Build a chain of n OP_CONST_BOOL; OP_JMP_IF_FALSE instructions followed by a terminal opcode.
+(def- build-branch-chain ((v !u8-vec) (i i64) (n i64) (tail-expr bool) (impure bool)) -> u8-vec
+  (if (fx>= i n)
+    (let ((off (fx* n 7)))
+      (cond
+        (impure
+         (let* (((v1 !u8-vec) (u8-vec-set v off (ast/OP-CONST-BOOL)))
+                ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 1) 1))
+                ((v3 !u8-vec) (u8-vec-set v2 (fx+ off 2) (ast/OP-STORE-FIELD)))
+                ((v4 !u8-vec) (u8-vec-set v3 (fx+ off 3) 0)))
+           (u8-vec-set v4 (fx+ off 4) (ast/OP-HALT))))
+        (tail-expr
+         (let* (((v1 !u8-vec) (u8-vec-set v off (ast/OP-CONST-BOOL)))
+                ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 1) 1)))
+           (u8-vec-set v2 (fx+ off 2) (ast/OP-HALT))))
+        (t (u8-vec-set v off (ast/OP-HALT)))))
+    (let* ((off (fx* i 7)) (nxt (fx+ off 7))
+           ((v1 !u8-vec) (u8-vec-set v off (ast/OP-CONST-BOOL)))
+           ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 1) 0))
+           ((v3 !u8-vec) (u8-vec-set v2 (fx+ off 2) (ast/OP-JMP-IF-FALSE)))
+           ((v4 !u8-vec) (u8-vec-set v3 (fx+ off 3) (fxand nxt 255)))
+           ((v5 !u8-vec) (u8-vec-set v4 (fx+ off 4) (fxand (fxshr nxt 8) 255)))
+           ((v6 !u8-vec) (u8-vec-set v5 (fx+ off 5) (fxand (fxshr nxt 16) 255)))
+           ((v7 !u8-vec) (u8-vec-set v6 (fx+ off 6) (fxand (fxshr nxt 24) 255))))
+      (build-branch-chain v7 (fx+ i 1) n tail-expr impure))))
+
+;; Build n flat sibling text nodes in O(1) stack.
+(def- mk-flat-siblings ((n i64) (acc (list ast/AmlNode))) -> (list ast/AmlNode)
+  (if (fx<= n 0) acc
+    (mk-flat-siblings (fx- n 1)
+      (cons (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) "x" 0 0 nil nil) acc))))
+
+;; Audit regressions: VM verifier & patch O(1) Wasm32 stack, patch scheme/mixed-content seals, :same-origin cap_mask, FNV-1a XOR.
+(def- test-browser-deep-audit-regressions ((p0 i64)) -> i64 !io
+  (let* ((n-br 6000)
+         (code-h (build-branch-chain (u8-vec-make (fx+ (fx* n-br 7) 1) 0) 0 n-br nil nil))
+         (actn-h (ast/make-amlactn nil (list (ast/make-amlhandler 0 0 0)) nil code-h (vec) 10000 10000))
+         (p (check (is-ok? (vm/aml-vm-verify actn-h nil)) "audit-vm-verify-6000-branches-handler-o1-stack" p0))
+         (code-e (build-branch-chain (u8-vec-make (fx+ (fx* n-br 7) 3) 0) 0 n-br t nil))
+         (actn-e (ast/make-amlactn nil nil (list (ast/make-amlexpr 0 0 0)) code-e (vec) 10000 10000))
+         (p (check (is-ok? (vm/aml-vm-verify actn-e nil)) "audit-vm-verify-6000-branches-pure-expr-o1-stack" p))
+         (code-bad (build-branch-chain (u8-vec-make (fx+ (fx* n-br 7) 5) 0) 0 n-br t t))
+         (actn-bad (ast/make-amlactn (list (ast/make-amlstatefield "x" (ast/FT-BOOL) 0 ""))
+                                     nil (list (ast/make-amlexpr 0 0 0)) code-bad (vec) 10000 10000))
+         (p (check (is-err? (vm/aml-vm-verify actn-bad nil)) "audit-vm-verify-6000-branches-impure-expr-rejected" p))
+         ;; Wide sibling list live-patch (O(1) stack on Wasm32 --wasm-no-tail-call)
+         (root-w (ast/make-amlnode (ast/NK-PAGE) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil (mk-flat-siblings 6000 nil)))
+         (doc-w (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest)
+                                 (vec (ast/default-computed-style)) root-w nil 0))
+         (upol (u/url-default-policy))
+         (lims (lim/browser-default-limits))
+         (ins-nd (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) "tail" 0 0 nil nil))
+         (p (check (match (patch/aml-patch-apply doc-w nil 1
+                            (patch/make-amlpatch 1 2 (list (patch/PSetText (list 5999) "ok")
+                                                           (patch/PInsertChild nil 6000 ins-nd)
+                                                           (patch/PRemoveChild nil 6000)))
+                            upol lims)
+                     ((res/Ok _) t) ((res/Err _) nil))
+                   "audit-patch-6000-siblings-o1-stack" p))
+         ;; Live-patch remote->aml: link and mixed-content https->http IMG/EMBED seals
+         (https-orig (u/make-origin (vs/SCHEME-HTTPS) "https" "example.com" 443 nil))
+         (lnk-nd (ast/make-amlnode (ast/NK-LINK) 0 0 (ast/SENTINEL-ACTION-NONE) "https://example.com/a" 0 0 nil nil))
+         (doc-lnk (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest)
+                                   (vec (ast/default-computed-style))
+                                   (ast/make-amlnode (ast/NK-PAGE) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil (list lnk-nd)) nil 0))
+         (p (check (is-err? (patch/aml-patch-apply-scoped doc-lnk nil 1
+                              (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0) "aml://settings")))
+                              0 https-orig upol lims))
+                   "audit-patch-blocks-remote-aml-link" p))
+         (http-upol (u/make-urlpolicy t nil nil 2048))
+         (mc-caps (ast/make-capmanifest (fxor (lim/CAP-IMG-ALLOWLIST) (lim/CAP-EMBED)) 0 nil
+                                        (list "http://cdn.example.com") (list "http://cdn.example.com")
+                                        (list (ast/make-embedpolicy 0 0 nil nil nil))))
+         (doc-mc (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") mc-caps (vec (ast/default-computed-style))
+                                  (ast/make-amlnode (ast/NK-PAGE) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil nil) nil 2))
+         (mc-img (ast/make-amlnode (ast/NK-IMG) 0 0 (ast/SENTINEL-ACTION-NONE) "http://cdn.example.com/a.png" 0 0 nil nil))
+         (mc-emb (ast/make-amlnode (ast/NK-EMBED) 0 0 (ast/SENTINEL-ACTION-NONE) "http://cdn.example.com/f" 0 0 nil nil))
+         (p (check (and (is-err? (patch/aml-patch-apply-scoped doc-mc nil 1
+                                   (patch/make-amlpatch 1 2 (list (patch/PInsertChild nil 0 mc-img)))
+                                   (lim/CAP-IMG-ALLOWLIST) https-orig http-upol lims))
+                        (is-err? (patch/aml-patch-apply-scoped doc-mc nil 1
+                                   (patch/make-amlpatch 1 2 (list (patch/PInsertChild nil 0 mc-emb)))
+                                   (lim/CAP-EMBED) https-orig http-upol lims)))
+                   "audit-patch-blocks-mixed-content-img-and-embed" p))
+         ;; sec_validate: cap_mask=0 with :same-origin in net_origins MUST fail ERR_CAP_MISMATCH
+         (so-caps (ast/make-capmanifest 0 0 (list ":same-origin") nil nil nil))
+         (so-doc (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") so-caps (vec (ast/default-computed-style))
+                                  (ast/make-amlnode (ast/NK-PAGE) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil nil) nil 0))
+         (p (check (not (sv/secreport-ok (sv/aml-sec-audit so-doc https-orig (sv/audit-default-policy))))
+                   "audit-sec-validate-rejects-same-origin-without-cap-bit" p))
+         ;; js_dom_v15: dual FNV-1a uses XOR (not OR), distinguishing bodies that previously collided
+         (p (check (not (equal (jd15/v15-fetch-req-sig "GET" "https://a.test/x" nil "a\\x00" "same-origin")
+                               (jd15/v15-fetch-req-sig "GET" "https://a.test/x" nil "a\\x01" "same-origin")))
+                   "audit-v15-fetch-req-sig-fnv1a-xor-no-collision" p)))
+    p))
+
 (def- run-v17-security-tests ((p0 i64)) -> i64 !io
-  (test-v17-live-engine-and-regressions
-    (test-v17-chrome-forms-find-live
-      (test-v17-contracts-css-layout p0))))
+  (test-browser-deep-audit-regressions
+    (test-v17-live-engine-and-regressions
+      (test-v17-chrome-forms-find-live
+        (test-v17-contracts-css-layout p0)))))
 
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((p0 0)
