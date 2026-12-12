@@ -734,8 +734,7 @@ def xa_air_rt_w1r5_pal8_rows_routine():
                                                     sym("dp"),
                                                     [sym("+"), sym("rp"), 1],
                                                     sym("pp"),
-                                                    sym("rb"),
-                                                    sym("hd")
+                                                    sym("rb")
                                                 ],
                                                 0
                                             ],
