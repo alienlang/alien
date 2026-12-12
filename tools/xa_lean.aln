@@ -101,15 +101,21 @@
     (let ((cur (get-or opts key nil)))
       (xal-parse-args-loop (cdr rest) (put opts key (xal-append-fast cur (list (car rest))))))))
 
+;; Tail-recursively parses an integer in 1..16 without BigInt allocation (fails closed as soon as acc > 16).
+(def- xal-parse-jobs-loop ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+  (cond
+    ((fx> acc 16) nil)
+    ((fx>= i n) (if (fx>= acc 1) acc nil))
+    (t
+     (let ((c (at s i)))
+       (if (and (fx>= c 48) (fx<= c 57))
+         (xal-parse-jobs-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+         nil)))))
+
 ;; Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
-(def xal-parse-jobs-str ((s str))
+(def xal-parse-jobs-str ((s str)) -> (? i64)
   (let ((n (len s)))
-    (if (or (fx= n 0) (not (xal-all-digits s 0 n)))
-      nil
-      (let ((v (int s)))
-        (if (and (>= v 1) (<= v 16))
-          (fx+ 0 v)
-          nil)))))
+    (if (fx= n 0) nil (xal-parse-jobs-loop s 0 n 0))))
 
 ;; Consumes and validates the `--jobs` flag value, returning exit code 2 on missing or out-of-range values.
 (def xal-take-jobs ((rest xal-StrList) (opts (map str any))) -> xal-ResPair
@@ -185,14 +191,17 @@
     (t (xal-as-rfind-byte s (fx- i 1) b))))
 
 ;; Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+;; Colons inside directory components (before the last `/`) are preserved as part of the path.
 (def- xal-as-parse-source-spec ((spec str)) -> xal-ResPair
-  (let ((col (xal-as-rfind-byte spec (fx- (len spec) 1) 58)))
-    (if (fx< col 0)
-      (if (fx= (len spec) 0)
+  (let* ((n (len spec))
+         (col (xal-as-rfind-byte spec (fx- n 1) 58))
+         (sl (xal-as-rfind-byte spec (fx- n 1) 47)))
+    (if (or (fx< col 0) (fx< col sl))
+      (if (fx= n 0)
         (cons nil "empty --source path")
         (cons t (cons spec nil)))
       (let ((p (sub spec 0 col))
-            (ds (xal-split-commas (sub spec (fx+ col 1) (len spec)) 0 0 nil)))
+            (ds (xal-split-commas (sub spec (fx+ col 1) n) 0 0 nil)))
         (cond
           ((fx= (len p) 0) (cons nil (cat "empty path in --source " spec)))
           ((null ds) (cons nil (cat "empty quoted-def list in --source " spec)))
@@ -207,27 +216,34 @@
       (t (sub path 0 sl)))))
 
 ;; Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
-(def- xal-as-load-one-source ((path str) (qdefs (list str)) (standalone-p bool)) -> xal-ResPair !fs-ro
+(def- xal-as-load-one-source ((path str) (qdefs (list str)) (standalone-p bool)) -> xal-ResPair (!fs-ro !try)
   (if (not (xal-regular-file-p path))
     (cons nil (cat "input file not found: " path))
-    (let ((pr (try-parse-lisp (read-file path))))
-      (cond
-        ((not (eq (at pr 0) 'ok))
-         (cons nil (cat "parse error in " path ": " (str (at pr 1)))))
-        ((null qdefs) (cons t (at pr 1)))
-        (t (xal-as-extract-quoted-defs (at pr 1) qdefs standalone-p))))))
+    (let ((rd (xal-safe-read-file path)))
+      (if (null (car rd))
+        rd
+        (let ((pr (try-parse-lisp (cdr rd))))
+          (cond
+            ((not (eq (at pr 0) 'ok))
+             (cons nil (cat "parse error in " path ": " (str (at pr 1)))))
+            ((null qdefs) (cons t (at pr 1)))
+            (t (xal-as-extract-quoted-defs (at pr 1) qdefs standalone-p))))))))
 
 ;; Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
-(def- xal-as-load-sources ((specs (list str)) (standalone-p bool) (acc (list any))) -> xal-ResPair !fs-ro
+;; When a raw spec itself names an existing regular file (including a basename containing `:`), loads it whole.
+(def- xal-as-load-sources ((specs (list str)) (standalone-p bool) (acc (list any))) -> xal-ResPair (!fs-ro !try)
   (if (null specs)
     (cons t acc)
-    (xal-let-ok ((sp (xal-as-parse-source-spec (car specs)))
-                 (fs (xal-as-load-one-source (car sp) (cdr sp) standalone-p)))
-      (xal-as-load-sources (cdr specs) standalone-p (xal-append-fast acc fs)))))
+    (let ((raw (car specs)))
+      (xal-let-ok ((sp (if (and (fx> (len raw) 0) (xal-regular-file-p raw))
+                         (cons t (cons raw nil))
+                         (xal-as-parse-source-spec raw)))
+                   (fs (xal-as-load-one-source (car sp) (cdr sp) standalone-p)))
+        (xal-as-load-sources (cdr specs) standalone-p (xal-append-fast acc fs))))))
 
 ;; Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
 (def- xal-as-verify-in-tmp ((lean-bin str) (tmp-dir str) (mod-name str) (src str)
-                            (import-pre bool) (pre-mod str) (out-path (? str))) -> xal-ResPair (!fs !exec)
+                            (import-pre bool) (pre-mod str) (out-path (? str))) -> xal-ResPair (!fs !exec !try)
   (let ((pre-ok
           (if (not import-pre)
             (cons t t)
@@ -239,7 +255,7 @@
                        (let* ((dir (if (null out-path) "." (xal-as-dirname out-path)))
                               (cand (cat dir "/" pre-mod ".lean")))
                          (if (xal-regular-file-p cand)
-                           (cons t (read-file cand))
+                           (xal-safe-read-file cand)
                            (cons nil (cat "--verify-lean: custom prelude not found at " cand)))))))
               (if (null (car pre-src))
                 pre-src
@@ -483,13 +499,15 @@
           (cat "--out path is a directory: " out-path))
          (t nil))))))
 
-;; Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
+;; Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec`).
 (def- xal-source-paths (srcs acc)
   (if (null srcs)
     (reverse acc)
     (let* ((s (car srcs))
-           (c (xal-as-rfind-byte s (fx- (len s) 1) 58))
-           (p (if (fx> c 0) (sub s 0 c) s)))
+           (n (len s))
+           (c (xal-as-rfind-byte s (fx- n 1) 58))
+           (sl (xal-as-rfind-byte s (fx- n 1) 47))
+           (p (if (and (fx> c 0) (fx> c sl)) (sub s 0 c) s)))
       (xal-source-paths (cdr srcs) (cons p (cons s acc))))))
 
 ;; Write `text` to `out-path` after validating safety, returning nil on success or an error message string.
