@@ -2883,7 +2883,7 @@
                   (and (not (null fc)) (not (null vr)) (car vr) (fx= (xa-air-opt-st-count-callee fc "m") 0) (fx= (xa-air-opt-st-count-callee fc "l") 0)))
                 "o2-interpass-fold-3hop-verified"))
             (xa-air-opt-st-srng-binop-checks))
-          (append (xa-air-opt-su-selftest) (xa-air-opt-kd-selftest)))))))
+          (append (xa-air-opt-su-selftest) (append (xa-air-opt-kd-selftest) (xa-air-opt-r496-selftest))))))))
 
 ;; W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
 ;; its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
