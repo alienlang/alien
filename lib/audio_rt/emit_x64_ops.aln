@@ -1352,11 +1352,12 @@
          nil))
       ((ir/IMask k _) (if (and (fx>= k 0) (fx<= k 30)) (cons 0 (fx- (fxshl 1 k) 1)) nil))
       ((ir/IClamp lo hi a)
-       (if-some (pa (iexpr-bounds ib a))
-         (let ((l1 (if (fx> (car pa) lo) (car pa) lo))
-               (h1 (if (fx< (cdr pa) hi) (cdr pa) hi)))
-           (if (fx<= l1 h1) (cons l1 h1) (cons lo hi)))
-         (cons lo hi)))))
+       (if (fx> lo hi) nil
+         (if-some (pa (iexpr-bounds ib a))
+           (let ((l1 (if (fx> (car pa) lo) (car pa) lo))
+                 (h1 (if (fx< (cdr pa) hi) (cdr pa) hi)))
+             (if (fx<= l1 h1) (cons l1 h1) (cons lo hi)))
+           (cons lo hi))))))
 
   ;; Match `clamp-lo` (`max(inner, lo)`) returning `(inner . lo)`, or `nil`.
   (def- match-i32-max-k ((e ir/Expr)) -> (? (pair ir/Expr i64))
