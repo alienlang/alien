@@ -1117,7 +1117,9 @@
                   (strict-pid
                    (let ((ap (xa-gtyp-apply-args ft0 (cdr arg_vals) rem-orig env state dyn)))
                      (if (nth 3 ap)
-                       (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
+                       (let* ((r0 (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap)))
+                              (dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (cdr r0))))
+                         (cons (car r0) dyn1))
                        (let* ((tl (xa-gtyp-deref (cdr (xa-gtyp-split-last (cdr arg_vals) nil)) (car dyn)))
                               (_rt (if (and sp (pairp tl) (equal (car tl) "tp"))
                                      (error
@@ -1135,7 +1137,9 @@
                   (strict-mono
                    (let ((ap (xa-gtyp-apply-args ft0 (cdr arg_vals) rem-orig env state dyn)))
                      (if (nth 3 ap)
-                       (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
+                       (let* ((r0 (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap)))
+                              (dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (cdr r0))))
+                         (cons (car r0) dyn1))
                        (let ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
                          (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
                   (t
