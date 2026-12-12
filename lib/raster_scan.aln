@@ -1819,20 +1819,33 @@
                  (dispatch-radial-lut! px delta edata ecnt w h bx0 bx1 bw stride by0 by1 eo nz
                                        cx cy r fx fy lut spread ops)))))))))
 
-  ;; Iterates FillOp list threading one reusable delta buffer across every op with zero intermediate delta allocations.
+  ;; Splits at most rem FillOps from ops into (chunk, rest) so px32-fill-ops keeps O(1) call stack on Wasm32 --wasm-no-tail-call.
+  (def- split-fill-ops ((ops (list FillOp)) (rem i64) (acc (list FillOp))) -> (values (list FillOp) (list FillOp))
+    (if (or (null ops) (fx<= rem 0))
+      (values (reverse acc) ops)
+      (split-fill-ops (cdr ops) (fx- rem 1) (cons (car ops) acc))))
+
+  ;; Iterates a bounded FillOp chunk threading one reusable delta buffer across ops with zero intermediate delta allocations.
   (def- fill-ops-loop! ((ops (list FillOp)) (px !i32-vec) (delta !f64-vec) (w i64) (h i64)) -> !i32-vec
     (if (null ops)
       px
       (let ((op (car ops)))
         (fill-one-op! px delta w h (fillop-clip op) (fillop-edges op) (fillop-fill-rule op) (fillop-paint op) (cdr ops)))))
 
-  ;; Rasterizes a list of FillOps into affine packed RGBA !i32-vec reusing a single 64-row scanline delta buffer
+  ;; Processes FillOps in bounded 32-op chunks (self-tail-recursive -> O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- fill-ops-chunks! ((ops (list FillOp)) (px !i32-vec) (w i64) (h i64) (init-n i64)) -> !i32-vec
+    (if (null ops)
+      px
+      (bind ((chunk (list FillOp)) (rest (list FillOp))) (split-fill-ops ops 32 nil)
+        (fill-ops-chunks! rest (fill-ops-loop! chunk px (f64-vec-make init-n 0.0) w h) w h init-n))))
+
+  ;; Rasterizes a list of FillOps into affine packed RGBA !i32-vec reusing a 64-row scanline delta buffer per chunk
   ;; (starts at min(w+1, 256)*64 doubles to keep L2/page-fault footprint small and grows on demand for wider spans).
   (def px32-fill-ops ((px !i32-vec) (w i64) (h i64) (ops (list FillOp))) -> !i32-vec
     (if (or (null ops) (fx<= w 0) (fx<= h 0))
       px
       (let ((init-w (if (fx< (fx+ w 1) 256) (fx+ w 1) 256)))
-        (fill-ops-loop! ops px (f64-vec-make (fx* 64 init-w) 0.0) w h))))
+        (fill-ops-chunks! ops px w h (fx* 64 init-w)))))
 
   ;; Rasterizes packed Edges into affine packed RGBA !i32-vec with exact analytic AA, fill-rule, and Paint.
   (def px32-fill-edges ((px !i32-vec) (w i64) (h i64) (clip ClipRect)

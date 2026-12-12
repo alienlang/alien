@@ -2991,6 +2991,7 @@
         (list (xa-air-opt-licm-st-check dp-ok "r496-dp-raw-vec-set-no-vl-cse")
               (xa-air-opt-licm-st-check pw-ok "r496-pwf-chain-lenof-fact-subst")
               (xa-air-opt-licm-st-check ptw-prov-ok "ptw-provenance-alias-guard")
-              (xa-air-opt-licm-st-check rg-ok "c3-sl-loop-retguard-fix-kept"))
+              (xa-air-opt-licm-st-check rg-ok "c3-sl-loop-retguard-fix-kept")
+              (xa-air-opt-licm-st-check (xa-air-opt-r2-st-guards-p) "r2-trm-width-and-r3-sink-refine"))
         nil)
       (xa-air-opt-l-c3-selftest))))

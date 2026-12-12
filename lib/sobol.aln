@@ -157,25 +157,23 @@
   (def sobol-uniform ((x i64)) -> f64
     (f64* (f64 x) 2.3283064365386963e-10))
 
-  ;; Emits one row at out[off..off+dim); when c >= 0 also XOR-advances x by direction column c and resumes fill-tiles.
-  (def- emit-one-row ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (idx i64) (off i64) (rem i64) (c i64) (j i64)) -> !f64-vec
-    (cond
-      ((fx>= j dim) (if (fx< c 0) out (fill-tiles out x dirs dim (fx+ idx 1) (fx+ off dim) (fx- rem 1))))
-      ((fx< c 0)
-       (let ((v (fx+ (i64-vec-ref x j) 0)))
-         (emit-one-row (f64-vec-set out (fx+ off j) (f64* (f64 v) 2.3283064365386963e-10)) x dirs dim idx off rem c (fx+ j 1))))
-      (t
-       (let ((v (fx+ (i64-vec-ref x j) 0)))
-         (emit-one-row (f64-vec-set out (fx+ off j) (f64* (f64 v) 2.3283064365386963e-10))
-                       (i64-vec-set x j (fxxor v (i64-vec-ref dirs (fx+ (fx* j 32) c))))
-                       dirs dim idx off rem c (fx+ j 1))))))
+  ;; Emits one row at out[off..off+dim) borrowing state x (pure self-tail loop, O(1) stack on Wasm32).
+  (def- emit-one-row-out ((out !f64-vec) (x &i64-vec) (dim i64) (off i64) (j i64)) -> !f64-vec
+    (if (fx>= j dim) out
+      (let ((v (fx+ (i64-vec-ref x j) 0)))
+        (emit-one-row-out (f64-vec-set out (fx+ off j) (f64* (f64 v) 2.3283064365386963e-10)) x dim off (fx+ j 1)))))
 
-  ;; Emits and XOR-advances 4 rows per iteration for one dimension j on a 4-aligned tile (idx0 % 4 == 0, tn % 4 == 0).
-  ;; Uses constant Gray bits c=0,1,0 for rows 0..2 so only 1 i64-ctz and 1 dirs load run every 4 rows (#505 BCE).
-  (def- fill-dim-tile4 ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (j i64) (dj i64) (d0 i64) (d1 i64)
-                        (x0 i64) (idx0 i64) (r i64) (tn i64) (toff i64) (rem i64)) -> !f64-vec
-    (if (fx>= r tn)
-      (fill-tile-dims4 out (i64-vec-set x j x0) dirs dim (fx+ j 1) idx0 tn toff rem)
+  ;; XOR-advances state x[0..dim) in place by direction column c (pure self-tail loop, O(1) stack on Wasm32).
+  (def- advance-x-row ((x !i64-vec) (dirs i64-vec) (dim i64) (c i64) (j i64)) -> !i64-vec
+    (if (fx>= j dim) x
+      (let ((v (fx+ (i64-vec-ref x j) 0)))
+        (advance-x-row (i64-vec-set x j (fxxor v (i64-vec-ref dirs (fx+ (fx* j 32) c)))) dirs dim c (fx+ j 1)))))
+
+  ;; Emits 4 rows per iteration for one dimension j on a 4-aligned tile (idx0 % 4 == 0, tn % 4 == 0).
+  ;; Pure self-tail leaf mutating only out (#505 BCE, 1 i64-ctz per 4 rows, O(1) stack on Wasm32).
+  (def- fill-dim-tile4 ((out !f64-vec) (dirs i64-vec) (dim i64) (j i64) (dj i64) (d0 i64) (d1 i64)
+                        (x0 i64) (idx0 i64) (r i64) (tn i64) (toff i64)) -> !f64-vec
+    (if (fx>= r tn) out
       (let* ((x1 (fxxor x0 d0))
              (x2 (fxxor x1 d1))
              (x3 (fxxor x2 d0))
@@ -186,28 +184,41 @@
              ((o2 !f64-vec) (f64-vec-set o1 (fx+ b dim) (f64* (f64 x1) s)))
              ((o3 !f64-vec) (f64-vec-set o2 (fx+ b (fxshl dim 1)) (f64* (f64 x2) s)))
              ((o4 !f64-vec) (f64-vec-set o3 (fx+ b (fx* dim 3)) (f64* (f64 x3) s))))
-        (fill-dim-tile4 o4 x dirs dim j dj d0 d1 x4 idx0 (fx+ r 4) tn toff rem))))
+        (fill-dim-tile4 o4 dirs dim j dj d0 d1 x4 idx0 (fx+ r 4) tn toff))))
 
-  ;; Walks dimensions j = 0..dim-1 within a 4-aligned tn-row tile, hoisting d0 = dirs[dj] and d1 = dirs[dj+1].
-  (def- fill-tile-dims4 ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (j i64)
-                         (idx0 i64) (tn i64) (toff i64) (rem i64)) -> !f64-vec
-    (if (fx>= j dim)
-      (fill-tiles out x dirs dim (fx+ idx0 tn) (fx+ toff (fx* tn dim)) (fx- rem tn))
+  ;; Walks dimensions j = 0..dim-1 within a 4-aligned tn-row tile mutating only out (self-tail-recursive).
+  (def- fill-tile-dims4-out ((out !f64-vec) (x &i64-vec) (dirs i64-vec) (dim i64) (j i64)
+                             (idx0 i64) (tn i64) (toff i64)) -> !f64-vec
+    (if (fx>= j dim) out
       (let* ((dj (fx* j 32))
              (xj (fx+ (i64-vec-ref x j) 0))
              (d0 (fx+ (i64-vec-ref dirs dj) 0))
-             (d1 (fx+ (i64-vec-ref dirs (fx+ dj 1)) 0)))
-        (fill-dim-tile4 out x dirs dim j dj d0 d1 xj idx0 0 tn toff rem))))
+             (d1 (fx+ (i64-vec-ref dirs (fx+ dj 1)) 0))
+             ((o1 !f64-vec) (fill-dim-tile4 out dirs dim j dj d0 d1 xj idx0 0 tn toff)))
+        (fill-tile-dims4-out o1 x dirs dim (fx+ j 1) idx0 tn toff))))
 
-  ;; Processes rem = count - 1 rows: aligns idx to a multiple of 4, runs 128-row 4-wide L1 tiles, finishes tail + last row.
+  ;; Advances state x[0..dim) after a tn-row tile from the exact last-row 32-bit unsigned value stored in out.
+  (def- advance-x-tile4 ((x !i64-vec) (out &f64-vec) (dirs i64-vec) (dim i64) (j i64)
+                         (last-off i64) (c i64)) -> !i64-vec
+    (if (fx>= j dim) x
+      (let* ((v0 (f64->int (f64* (f64-vec-ref out (fx+ last-off j)) 4294967296.0)))
+             (x3 (if (fixnump v0) (fx+ v0 0) 0))
+             (x4 (fxxor x3 (i64-vec-ref dirs (fx+ (fx* j 32) c)))))
+        (advance-x-tile4 (i64-vec-set x j x4) out dirs dim (fx+ j 1) last-off c))))
+
+  ;; Processes rem = count - 1 rows in a self-tail-recursive O(1)-stack loop (4-wide 128-row L1 tiles).
   (def- fill-tiles ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (idx i64) (off i64) (rem i64)) -> !f64-vec
     (cond
-      ((fx<= rem 0) (emit-one-row out x dirs dim idx off 0 -1 0))
+      ((fx<= rem 0) (emit-one-row-out out x dim off 0))
       ((or (not (fx= (fxand idx 3) 0)) (fx< rem 4))
-       (emit-one-row out x dirs dim idx off rem (i64-ctz (fx+ idx 1)) 0))
+       (let* (((o1 !f64-vec) (emit-one-row-out out x dim off 0))
+              ((x1 !i64-vec) (advance-x-row x dirs dim (i64-ctz (fx+ idx 1)) 0)))
+         (fill-tiles o1 x1 dirs dim (fx+ idx 1) (fx+ off dim) (fx- rem 1))))
       (t
-       (let ((tn (if (fx< rem 128) (fxand rem -4) 128)))
-         (fill-tile-dims4 out x dirs dim 0 idx tn off rem)))))
+       (let* ((tn (if (fx< rem 128) (fxand rem -4) 128))
+              ((o1 !f64-vec) (fill-tile-dims4-out out x dirs dim 0 idx tn off))
+              ((x1 !i64-vec) (advance-x-tile4 x o1 dirs dim 0 (fx+ off (fx* (fx- tn 1) dim)) (i64-ctz (fx+ idx tn)))))
+         (fill-tiles o1 x1 dirs dim (fx+ idx tn) (fx+ off (fx* tn dim)) (fx- rem tn))))))
 
   ;; Validates a point request against the dimension, index-space and packed-vector limits before allocating.
   (def- request-error ((dim i64) (start i64) (count i64)) -> str
