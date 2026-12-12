@@ -5292,66 +5292,104 @@ pub fn xa_be_x64_lv_rw_extra(ins: Val, op: Val, rem: Val, o0: Val, o0_op: Val, l
 }
 
 /// Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-/// proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
+/// proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp`/`rsp` escapes.
 pub fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> Val {
     if xs.is_none() {
         cons(true, slot_ok)
     } else {
         let ins = head(xs);
         let op = head(ins);
+        let r1 = tail(xs);
         if (op == 60) {
             None
         } else if (!al_truthy(&(slot_ok))) {
-            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
-        } else if (al_truthy(&({
-                match op {
-                    0 | 5 | 6 | 7 | 8 | 9 | 21 | 59 => {
-                        true
-                    }
-                    _ => {
-                        None
-                    }
-                }
-            })) ||
-            (ins == vec![18, 5]) ||
-            (ins == vec![19, 5]) ||
-            (ins == vec![1, 5, 4]) ||
-            (ins == vec![1, 4, 5]) ||
-            ((ins == vec![14, 11, 5, 16]) && pairp(tail(xs)) && (head(tail(xs)) == vec![71, 224, 11])) ||
-            ((op == 14) &&
-                (nth(2, ins) == 5) &&
-                (nth(3, ins) >= gc_lo) &&
-                pairp(tail(xs)) &&
-                ((head(head(tail(xs))) == 9) ||
-                    ((head(tail(xs)) == vec![163, 11, 11]) &&
-                        pairp(tail(tail(xs))) &&
-                        (nth(2, xs) == vec![71, 224, 11]) &&
-                        pairp(tail(tail(tail(xs)))) &&
-                        (head(nth(3, xs)) == 9))))) {
-            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)
+            xa_be_x64_lr_fn_ok(r1, gc_lo, safe_min, None)
         } else if (((op == 2) || (op == 3) || (op == 142)) &&
             ((if (op == 2) { nth(2, ins) } else { nth(1, ins) }) == 5) &&
-            (!((op == 3) && (nth(3, ins) == 5))) &&
-            (!((op == 2) && (nth(1, ins) == 5)))) {
+            ((op == 142) ||
+                al_truthy(&(xa_be_x64_lr_gpr_p((if (op == 2) { nth(1, ins) } else { nth(3, ins) })))))) {
             let off = (if (op == 2) { nth(3, ins) } else { nth(2, ins) });
-            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, (((off & 7) == 0) && ((off >= gc_lo) || (off >= safe_min))))
-        } else if (al_truthy(&({
-                match op {
-                    54 | 55 | 243 | 244 => {
-                        true
-                    }
-                    _ => {
-                        None
-                    }
+            xa_be_x64_lr_fn_ok(r1, gc_lo, safe_min, (((off & 7) == 0) && ((off >= gc_lo) || (off >= safe_min))))
+        } else if al_truthy(&({
+            match op {
+                0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 68 | 75 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 103 | 104 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 150 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 186 | 191 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 237 | 239 | 240 | 241 | 242 | 249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 => {
+                    None
                 }
-            })) ||
-            (((op == 2) || (op == 3) || (op == 142)) &&
-                ((if (op == 2) { nth(2, ins) } else { nth(1, ins) }) == 4)) ||
-            (!((xa_be_x64_lv_step(ins, 0, None, None, None, 0) & 32) == 0)) ||
-            ((xa_be_x64_lv_step(ins, 131071, None, None, None, 65535) & 32) == 0)) {
-            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
+                54 | 55 | 243 | 244 => {
+                    true
+                }
+                1 => {
+                    (
+                        (!(ins == vec![1, 5, 4])) &&
+                        (
+                            (!(ins == vec![1, 4, 5])) &&
+                            (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins)))) && al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins))))))
+                        )
+                    )
+                }
+                14 => {
+                    (!((al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins)))) && al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins))))) ||
+                        (((ins == vec![14, 11, 4, 8]) || (ins == vec![14, 11, 5, 16])) &&
+                            pairp(r1) &&
+                            (head(r1) == vec![71, 224, 11])) ||
+                        ((ins == vec![14, 9, 5, 16]) && pairp(r1) && (head(r1) == vec![71, 224, 9])) ||
+                        (al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins)))) &&
+                            (nth(2, ins) == 5) &&
+                            (nth(3, ins) >= gc_lo) &&
+                            pairp(r1) &&
+                            ((head(head(r1)) == 9) ||
+                                ((head(r1) == vec![163, 11, 11]) &&
+                                    pairp(tail(r1)) &&
+                                    (head(tail(r1)) == vec![71, 224, 11]) &&
+                                    pairp(tail(tail(r1))) &&
+                                    (head(nth(2, r1)) == 9))))))
+                }
+                18 => {
+                    ((nth(1, ins) == 4) || ((nth(1, ins) == 5) && (!(pairp(r1) && (head(r1) == vec![1, 5, 4])))))
+                }
+                11 | 12 => {
+                    (nth(1, ins) == 5)
+                }
+                19 => {
+                    (nth(1, ins) == 4)
+                }
+                22 => {
+                    (
+                        (!(ins == vec![22, 4, 11])) &&
+                        (
+                            (!(ins == vec![22, 9, 4])) &&
+                            (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins)))) && al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins))))))
+                        )
+                    )
+                }
+                4 | 10 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 59 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 96 | 98 | 107 | 115 | 122 | 128 | 132 | 137 | 138 | 141 | 142 | 151 | 177 | 178 | 183 | 207 | 235 | 236 | 238 | 260 => {
+                    (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins))))))
+                }
+                17 | 71 | 79 | 81 | 92 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 140 | 171 | 259 => {
+                    (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins))))))
+                }
+                2 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 38 | 56 | 69 | 77 | 78 | 135 | 139 | 143 | 163 | 189 | 211 | 245 => {
+                    (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins)))) && al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins))))))
+                }
+                3 | 39 | 72 | 73 | 74 | 136 | 144 => {
+                    (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins)))) && al_truthy(&(xa_be_x64_lr_gpr_p(nth(3, ins))))))
+                }
+                76 | 145 | 196 | 197 | 210 => {
+                    (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins)))) && al_truthy(&(xa_be_x64_lr_gpr_p(nth(3, ins))))))
+                }
+                40 | 41 | 42 | 43 | 44 | 45 | 120 | 148 | 187 | 188 | 190 | 246 | 247 | 248 => {
+                    (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins)))) &&
+                        al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins)))) &&
+                        al_truthy(&(xa_be_x64_lr_gpr_p(nth(3, ins))))))
+                }
+                _ => {
+                    true
+                }
+            }
+        })) {
+            xa_be_x64_lr_fn_ok(r1, gc_lo, safe_min, None)
         } else {
-            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)
+            xa_be_x64_lr_fn_ok(r1, gc_lo, safe_min, slot_ok)
         }
     }
 }
