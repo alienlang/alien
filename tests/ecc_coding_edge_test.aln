@@ -135,12 +135,50 @@
        (let ((p (ld/ldpcdecode-posterior out)))
          (and (f64= (f64-vec-ref p 0) 0.0) (equal (f64->bits (f64-vec-ref p 0)) 0)))))))
 
+;; Build a mixed-magnitude [1e-5, 9999.0] Viterbi LLR frame whose step 4006 ML decision requires per-step normalization.
+(def- fill-vit-mix ((cw u8-vec) (v !f64-vec) (i i64) (steps i64) (ones i64)) -> f64-vec
+  (cond
+    ((fx>= i steps) v)
+    ((fx< i 4000)
+     (let* ((k (fxshl i 1)) (h (fxand (fx* (fx+ i 1) 2654435761) 3))
+            (a (if (fx= (fxand h 1) 0) 9999.0 -9999.0)) (b (if (fx= (fxand h 2) 0) 9999.0 -9999.0)))
+       (fill-vit-mix cw (f64-vec-set (f64-vec-set v k a) (fx+ k 1) b) (fx+ i 1) steps ones)))
+    ((fx< i 4006)
+     (let ((k (fxshl i 1))) (fill-vit-mix cw (f64-vec-set (f64-vec-set v k 9999.0) (fx+ k 1) 9999.0) (fx+ i 1) steps ones)))
+    ((fx< i 4013)
+     (let* ((j (fxshl (fx- i 4006) 1)) (k (fxshl i 1))
+            (b0 (u8-vec-ref cw j)) (b1 (u8-vec-ref cw (fx+ j 1)))
+            (o0 (if (= b0 1) (fx+ ones 1) ones))
+            (l0 (cond ((= b0 0) 9999.0) ((fx= o0 1) -1.00001e-5) ((fx<= o0 5) -1.0e-5) (t 1.0e-5)))
+            (o1 (if (= b1 1) (fx+ o0 1) o0))
+            (l1 (cond ((= b1 0) 9999.0) ((fx= o1 1) -1.00001e-5) ((fx<= o1 5) -1.0e-5) (t 1.0e-5))))
+       (fill-vit-mix cw (f64-vec-set (f64-vec-set v k l0) (fx+ k 1) l1) (fx+ i 1) steps o1)))
+    (t (let ((k (fxshl i 1))) (fill-vit-mix cw (f64-vec-set (f64-vec-set v k 9999.0) (fx+ k 1) 9999.0) (fx+ i 1) steps ones)))))
+
+;; Verify per-step normalization preserves exact ML decoding on mixed [1e-5, 9999.0] LLRs across steps=4096 and 4097,
+;; plus -0.0 / all-zero LLR tie-breaking and 1-bit frames.
+(def- viterbi-norm-precision-ok? ((g i64-vec) (lim rs/EccLimits)) -> bool
+  (match (vc/ecc-conv-encode 7 g 'terminated (u8-vec-from-list '(1)) lim)
+    ((r/Err _) nil)
+    ((r/Ok cw)
+     (let ((v4096 (fill-vit-mix cw (f64-vec-make (fx* 4096 2) 0.0) 0 4096 0))
+           (v4097 (fill-vit-mix cw (f64-vec-make (fx* 4097 2) 0.0) 0 4097 0))
+           (zeros (f64-vec-make 14 -0.0)))
+       (and (match (vc/ecc-viterbi-decode 7 g 'terminated v4096 lim)
+              ((r/Ok d) (= (u8-vec-ref d 4006) 1)) ((r/Err _) nil))
+            (match (vc/ecc-viterbi-decode 7 g 'terminated v4097 lim)
+              ((r/Ok d) (= (u8-vec-ref d 4006) 1)) ((r/Err _) nil))
+            (match (vc/ecc-viterbi-decode 7 g 'terminated zeros lim)
+              ((r/Ok d) (and (fx= (len d) 1) (= (u8-vec-ref d 0) 0))) ((r/Err _) nil)))))))
+
 ;; Run the full suite at native -O2 and GC64K.
 (def main () -> str
   (let ((lim (rs/ecc-default-limits)))
     (if (and (edge-loop 0 60000 lim)
              (viterbi-huge-llr-one (i64-vec-from-list '(121 91)) lim)
              (viterbi-huge-llr-one (i64-vec-from-list '(109 79)) lim)
+             (viterbi-norm-precision-ok? (i64-vec-from-list '(121 91)) lim)
+             (viterbi-norm-precision-ok? (i64-vec-from-list '(91 121)) lim)
              (ldpc-neg-zero-ok? lim))
       "ECC_EDGE_OK trials=60000 rejected=45000 finite=15000 raises=0"
       (error "ECC edge suite failed"))))

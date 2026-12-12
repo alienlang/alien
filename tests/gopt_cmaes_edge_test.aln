@@ -126,6 +126,18 @@
       (if pass (trials (fx+ k 1) lo hi x (if accept (fx+ ok 1) ok) (if accept bad (fx+ bad 1)))
         (cat "GOPT_EDGE_FAILED case=" (str j) " trial=" (str k))))))
 
+;; Verify 4,000-eval DIRECT runs in O(1) stack (Wasm32 --wasm-no-tail-call) and CMA-ES survives subnormal scales.
+(def- wasm-and-scale-regress? () -> bool
+  (let* ((lim (g/gopt-default-limits))
+         (lo6 (f64-vec-make 6 -5.0)) (hi6 (f64-vec-make 6 5.0))
+         (r-dir (d/gopt-direct-solve sphere lo6 hi6 'direct 1.0e-4 4000 5000 lim))
+         (lo2 (f64-vec-make 2 -1.0e-155)) (hi2 (f64-vec-make 2 1.0e-155))
+         (x2 (f64-vec-make 2 0.0))
+         (r-cma (c/gopt-cmaes-solve sphere x2 lo2 hi2 1.0e-156 7 60 0.0 t 'clip 'none 0 lim)))
+    (and (r/ok-p r-dir) (r/ok-p r-cma))))
+
 ;; Default and small-heap binaries run the same corpus without try or exception recovery.
 (def main () -> str
-  (trials 0 (f64-vec-make 1 -1.0) (f64-vec-make 1 1.0) (f64-vec-make 1 0.0) 0 0))
+  (if (not (wasm-and-scale-regress?))
+    "GOPT_EDGE_FAILED wasm-and-scale-regress"
+    (trials 0 (f64-vec-make 1 -1.0) (f64-vec-make 1 1.0) (f64-vec-make 1 0.0) 0 0)))
