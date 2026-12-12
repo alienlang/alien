@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6333,6 +6333,60 @@ func xaAirOptSar3CancelFn(fn0 any) any {
 			blks2 := func() any { if (alLen(sm) == 0) { return blks1 }; return xaAirOptApplySubstBlks(blks1, 0, nb, sm, nil) }()
 			return xaAirOptDceFn(xaAirOptRebuildFnBi(fn, blks2, xaAirFnBlkidx(fn)))
 		}
+	}
+}
+
+// Match an `i32` min/max `l.select` node (`tag-p = nil`, untagged `i64`), returning `('mm vop A B)` or nil.
+func xaAirOptLvMmtI32Sel(b any, d int64, lp any, iv any, fx any) any {
+	sa := func() any { if ((d > 0) && alEqual(xaAirOptLoopDefOp(b, fx), "l.select")) { return xaAirOptLoopDefArgs(b, fx) }; return nil }()
+	cm := func() any { if (xaListLen(sa) == 3) { return xaAirOptLvMmtCmp(nth(0, sa), fx) }; return nil }()
+	c0 := func() any { if (cm == nil) { return nil }; return nth(1, cm) }()
+	c1 := func() any { if (cm == nil) { return nil }; return nth(2, cm) }()
+	ta := func() any { if (cm == nil) { return nil }; return nth(1, sa) }()
+	fa := func() any { if (cm == nil) { return nil }; return nth(2, sa) }()
+	ct := func() any {
+		if (cm == nil) {
+			return nil
+		} else if alTruthy(xaAirOptLvMmtSelSameP(ta, c0, lp, fx)) {
+			return c0
+		} else if alTruthy(xaAirOptLvMmtSelSameP(ta, c1, lp, fx)) {
+			return c1
+		} else {
+			return nil
+		}
+	}()
+	cf := func() any {
+		if (ct == nil) {
+			return nil
+		} else if alTruthy(xaAirOptLvMmtSelSameP(fa, c0, lp, fx)) {
+			return c0
+		} else if alTruthy(xaAirOptLvMmtSelSameP(fa, c1, lp, fx)) {
+			return c1
+		} else {
+			return nil
+		}
+	}()
+	dir := func() any { if ((cf == nil) || alEqual(ct, cf)) { return nil }; return xaAirOptLvMmDir(nth(0, cm), c0, c1, ct, cf, true) }()
+	na := func() any { if (dir == nil) { return nil }; return xaAirOptLvMmtI32(ta, alWrap((d - 1)), nil, lp, iv, fx) }()
+	nb := func() any { if (na == nil) { return nil }; return xaAirOptLvMmtI32(fa, alWrap((d - 1)), nil, lp, iv, fx) }()
+	if (nb == nil) {
+		return nil
+	} else {
+		return []any{alSym("mm"), alHead(dir), na, nb}
+	}
+}
+
+// `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
+func xaAirOptLvMmtI32Dm(dm any, d int64, lp any, iv any, fx any) any {
+	ct := xaAirOptLvMmtCorr(nth(3, dm), nth(1, dm), nth(2, dm), fx)
+	cf := xaAirOptLvMmtCorr(nth(4, dm), nth(1, dm), nth(2, dm), fx)
+	dir := func() any { if ((ct == nil) || (cf == nil) || alEqual(ct, cf)) { return nil }; return xaAirOptLvMmDir(nth(0, dm), nth(1, dm), nth(2, dm), ct, cf, true) }()
+	na := func() any { if (dir == nil) { return nil }; return xaAirOptLvMmtI32(ct, alWrap((d - 1)), true, lp, iv, fx) }()
+	nb := func() any { if (na == nil) { return nil }; return xaAirOptLvMmtI32(cf, alWrap((d - 1)), true, lp, iv, fx) }()
+	if (nb == nil) {
+		return nil
+	} else {
+		return []any{alSym("mm"), alHead(dir), na, nb}
 	}
 }
 

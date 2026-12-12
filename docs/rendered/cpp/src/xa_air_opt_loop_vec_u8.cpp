@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 175 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7774,6 +7774,83 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto blks2 = al_if((al_len(sm) == int64_t{0}), [&]() { return blks1; }, [&]() { return xa_air_opt_apply_subst_blks(blks1, int64_t{0}, nb, sm, nullptr); });
       return xa_air_opt_dce_fn(xa_air_opt_rebuild_fn_bi(fn, blks2, xa_air_fn_blkidx(fn)));
     }
+  }
+}
+
+/// Match an `i32` min/max `l.select` node (`tag-p = nil`, untagged `i64`), returning `('mm vop A B)` or nil.
+[[nodiscard]] AlVal xa_air_opt_lv_mmt_i32_sel(auto b, int64_t d, auto lp, auto iv, auto fx) {
+  const auto sa = al_if(((d > int64_t{0}) && al_equal(xa_air_opt_loop_def_op(b, fx), "l.select")), [&]() { return xa_air_opt_loop_def_args(b, fx); }, [&]() { return nullptr; });
+  const auto cm = al_if((xa_list_len(sa) == int64_t{3}), [&]() { return xa_air_opt_lv_mmt_cmp(al_nth(int64_t{0}, sa), fx); }, [&]() { return nullptr; });
+  const auto c0 = al_if(al_is_null(cm), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{1}, cm); });
+  const auto c1 = al_if(al_is_null(cm), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{2}, cm); });
+  const auto ta = al_if(al_is_null(cm), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{1}, sa); });
+  const auto fa = al_if(al_is_null(cm), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{2}, sa); });
+  const auto ct = [&]() -> AlVal {
+    if (al_is_null(cm)) {
+      return nullptr;
+    } else if (al_truthy(xa_air_opt_lv_mmt_sel_same_p(ta, c0, lp, fx))) {
+      return c0;
+    } else if (al_truthy(xa_air_opt_lv_mmt_sel_same_p(ta, c1, lp, fx))) {
+      return c1;
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto cf = [&]() -> AlVal {
+    if (al_is_null(ct)) {
+      return nullptr;
+    } else if (al_truthy(xa_air_opt_lv_mmt_sel_same_p(fa, c0, lp, fx))) {
+      return c0;
+    } else if (al_truthy(xa_air_opt_lv_mmt_sel_same_p(fa, c1, lp, fx))) {
+      return c1;
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto dir = al_if((al_is_null(cf) || al_equal(ct, cf)), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_mm_dir(al_nth(int64_t{0}, cm), c0, c1, ct, cf, true); });
+  const auto na = al_if(al_is_null(dir), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_mmt_i32(ta, al_fx_sub(d, int64_t{1}), nullptr, lp, iv, fx); });
+  const auto nb = al_if(al_is_null(na), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_mmt_i32(fa, al_fx_sub(d, int64_t{1}), nullptr, lp, iv, fx); });
+  if (al_is_null(nb)) {
+    return nullptr;
+  } else {
+    return al_list(al_sym("mm"), al_head(dir), na, nb);
+  }
+}
+
+/// `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
+[[nodiscard]] AlVal xa_air_opt_lv_mmt_i32_dm(auto dm, int64_t d, auto lp, auto iv, auto fx) {
+  const auto ct = xa_air_opt_lv_mmt_corr(
+    al_nth(int64_t{3}, dm),
+    al_nth(int64_t{1}, dm),
+    al_nth(int64_t{2}, dm),
+    fx
+  );
+  const auto cf = xa_air_opt_lv_mmt_corr(
+    al_nth(int64_t{4}, dm),
+    al_nth(int64_t{1}, dm),
+    al_nth(int64_t{2}, dm),
+    fx
+  );
+  const auto dir = [&]() -> AlVal {
+    if (al_is_null(ct) || al_is_null(cf) || al_equal(ct, cf)) {
+      return nullptr;
+    } else {
+      return xa_air_opt_lv_mm_dir(
+        al_nth(int64_t{0}, dm),
+        al_nth(int64_t{1}, dm),
+        al_nth(int64_t{2}, dm),
+        ct,
+        cf,
+        true
+      );
+    }
+  }();
+  const auto na = al_if(al_is_null(dir), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_mmt_i32(ct, al_fx_sub(d, int64_t{1}), true, lp, iv, fx); });
+  const auto nb = al_if(al_is_null(na), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_mmt_i32(cf, al_fx_sub(d, int64_t{1}), true, lp, iv, fx); });
+  if (al_is_null(nb)) {
+    return nullptr;
+  } else {
+    return al_list(al_sym("mm"), al_head(dir), na, nb);
   }
 }
 

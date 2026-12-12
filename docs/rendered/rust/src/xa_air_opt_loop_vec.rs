@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 176 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4692,47 +4692,6 @@ pub fn xa_air_opt_lv_mmt_fwd_ok_p(ta: Val, jn: Val, lp: Val, fx: Val) -> Val {
     )
 }
 
-/// Resolves tagged `i32` operand b: `(l.val.bits P)` of a diamond join parameter P becomes `('mm vop A B)` over the
-/// tagged compare operands (depth d left; integer min/max is exact in either operand order), else an i32 map leaf.
-pub fn xa_air_opt_lv_mmt_i32(b: Val, d: i64, lp: Val, iv: Val, fx: Val) -> Val {
-    let pa = if (xa_air_opt_loop_def_op(b, fx) == "l.val.bits") {
-        head(xa_air_opt_loop_def_args(b, fx))
-    } else {
-        None
-    };
-    let hit = if ((d > 0) && al_truthy(&(xa_air_opt_licm_var_p(pa)))) {
-        xa_air_opt_lv_find_bparam(lp[2], lp[0], fx[0], nth(1, pa))
-    } else {
-        None
-    };
-    let dm = (if hit.is_none() { None } else { xa_air_opt_lv_mmt_dmd(head(hit), lp, fx) });
-    if hit.is_none() {
-        xa_air_opt_lv_map_leaf(b, "i32", "i32-vec", 4, true, lp, iv, fx)
-    } else if dm.is_none() {
-        None
-    } else {
-        xa_air_opt_lv_mmt_i32_dm(dm, d, lp, iv, fx)
-    }
-}
-
-/// `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
-pub fn xa_air_opt_lv_mmt_i32_dm(dm: Val, d: i64, lp: Val, iv: Val, fx: Val) -> Val {
-    let ct = xa_air_opt_lv_mmt_corr(nth(3, dm), nth(1, dm), nth(2, dm), fx);
-    let cf = xa_air_opt_lv_mmt_corr(nth(4, dm), nth(1, dm), nth(2, dm), fx);
-    let dir = if (ct.is_none() || cf.is_none() || (ct == cf)) {
-        None
-    } else {
-        xa_air_opt_lv_mm_dir(nth(0, dm), nth(1, dm), nth(2, dm), ct, cf, true)
-    };
-    let na = (if dir.is_none() { None } else { xa_air_opt_lv_mmt_i32(ct, al_wrap((d - 1)), lp, iv, fx) });
-    let nb = (if na.is_none() { None } else { xa_air_opt_lv_mmt_i32(cf, al_wrap((d - 1)), lp, iv, fx) });
-    if nb.is_none() {
-        None
-    } else {
-        vec![sym("mm"), head(dir), na, nb]
-    }
-}
-
 /// Resolves a float operand: `l.fmin`/`l.fmax`, or a diamond join on `olt`/`ogt` (`(T < F) ? T : F` is exactly
 /// `v.min T F`), becomes `('mm vop A B)` (depth d left), else a float map leaf. An `f32` node needs a load or node
 /// first and an (exact-f32, so non-NaN) scalar second, so no NaN lane is ever selected.
@@ -4821,7 +4780,7 @@ pub fn xa_air_opt_lv_mmt_expr(val: Val, ety: Val, kind: Val, sc: i64, lp: Val, i
     } else {
         None
     };
-    let tree = (if (ety == "i32") { (if tb.is_none() { None } else { xa_air_opt_lv_mmt_i32(tb, 2, lp, iv, fx) }) } else { (if (ety == "f32") { if al_truthy(&(cv_p)) {
+    let tree = (if (ety == "i32") { (if (!tb.is_none()) { xa_air_opt_lv_mmt_i32(tb, 2, true, lp, iv, fx) } else { (if (!tr.is_none()) { xa_air_opt_lv_mmt_i32(tr, 2, None, lp, iv, fx) } else { None }) }) } else { (if (ety == "f32") { if al_truthy(&(cv_p)) {
         xa_air_opt_lv_mmt_flt(v2, ety, kind, sc, 2, lp, iv, fx)
     } else {
         None
