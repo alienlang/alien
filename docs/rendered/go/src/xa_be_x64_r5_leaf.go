@@ -6807,10 +6807,10 @@ func xaR5xJpegEncHuffBlk(acc any) any {
 	a2 := xaAsm(
 		a1,
 		movRr(10, 15),
-		addRi(10, 4096),
+		addRi(10, 14336),
 		cmpRi(7, 0),
 		jcc("e", "Lr5j_ac_b0"),
-		addRi(10, 1024),
+		addRi(10, 2048),
 		label("Lr5j_ac_b0"),
 		movRr(7, 15),
 		addRi(7, 10240),
@@ -6841,10 +6841,11 @@ func xaR5xJpegEncHuffBlk(acc any) any {
 		jcc("b", "Lr5j_ac_sym"),
 		subRi(9, 16),
 		movMr(4, 504, 0),
-		movRm32(0, 10, 960),
+		movRm(0, 10, 1920),
 		movRr(1, 0),
-		shrRi(1, 16),
-		andRi(0, 65535),
+		shrRi(1, 32),
+		shlRi(0, 32),
+		shrRi(0, 32),
 	)
 	a3 := xaR5xJpegPut64(a2c, "Lr5j_zr_nf", "Lr5j_zr_fl")
 	a4 := xaAsm(
@@ -6858,19 +6859,16 @@ func xaR5xJpegEncHuffBlk(acc any) any {
 		movRr(1, 2),
 		shrRi(1, 16),
 		andRi(2, 65535),
-		movRr(11, 9),
-		shlRi(11, 4),
-		orRr(11, 1),
-		shlRi(11, 2),
-		addRr(11, 10),
-		movRm32(0, 11, 0),
-		movRr(6, 0),
-		shrRi(6, 16),
-		andRi(0, 65535),
-		shlRcl(0),
+		shlRi(9, 4),
+		orRr(9, 1),
+		shlRi(9, 3),
+		addRr(9, 10),
+		movRm(0, 9, 0),
+		movRr(1, 0),
+		shrRi(1, 32),
+		shlRi(0, 32),
+		shrRi(0, 32),
 		orRr(0, 2),
-		addRr(6, 1),
-		movRr(1, 6),
 	)
 	a5 := xaR5xJpegPut64(a4, "Lr5j_ac_nf", "Lr5j_ac_fl")
 	a6 := xaAsm(
@@ -6879,10 +6877,11 @@ func xaR5xJpegEncHuffBlk(acc any) any {
 		label("Lr5j_ac_end"),
 		cmpRi(3, 62),
 		jcc("ge", "Lr5j_blk_done"),
-		movRm32(0, 10, 0),
+		movRm(0, 10, 0),
 		movRr(1, 0),
-		shrRi(1, 16),
-		andRi(0, 65535),
+		shrRi(1, 32),
+		shlRi(0, 32),
+		shrRi(0, 32),
 	)
 	a7 := xaR5xJpegPut64(a6, "Lr5j_eb_nf", "Lr5j_eb_fl")
 	return a7
