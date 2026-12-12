@@ -1123,7 +1123,7 @@ pub fn xa_be_wasm_emit_call(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: V
         let a1 = (if (!dsk.is_none()) { xa_obj_wasm_mem(55, 3, al_wrap((8 * dsk)), xa_be_wasm_conv(nth(2, cr), 126, nth(0, cr))) } else { (if al_truthy(&(nth(4, info))) { {
             let p = xa_be_wasm_native_pops(xa_be_wasm_info_rvts(info), ds, None);
             xa_be_wasm_native_pad(tail(p), xa_be_wasm_info_nres(info), fx, xa_be_wasm_native_recv(head(p), fx, nth(0, cr)))
-        } } else { xa_be_wasm_recv(ds, nth(2, cr), xa_be_wasm_info_nres(info), fx, nth(0, cr)) }) });
+        } } else { xa_be_wasm_recv(ds, nth(2, cr), None, fx, nth(0, cr)) }) });
         cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a1), nth(1, cr))
     }
 }

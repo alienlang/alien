@@ -4858,7 +4858,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Seed any operand whose symbol/label resolves to a function in `l2n`.
+/// Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`).
 // local
 [[nodiscard]] AlVal xa_be_wasm_mvn_seed_ops(auto ops, auto l2n, auto seeds) {
   if (al_is_null(ops)) {
@@ -4866,13 +4866,25 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else {
     const auto o = al_head(ops);
     const auto tg = xa_air_v_op_tag(o);
-    const auto a1 = al_if((al_eq(tg, al_sym("sym")) || al_eq(tg, al_sym("lbl")) || al_eq(tg, al_sym("imm-s"))), [&]() { return xa_air_v_op_arg1(o); }, [&]() { return nullptr; });
-    const auto hit = al_if(((!al_is_null(a1)) && (al_is_str(a1) || al_is_sym(a1))), [&]() { return al_get(l2n, al_str(a1)); }, [&]() { return nullptr; });
-    return xa_be_wasm_mvn_seed_ops(
-      al_tail(ops),
-      l2n,
-      al_if(al_is_null(hit), [&]() { return seeds; }, [&]() { return al_put(seeds, hit, true); })
-    );
+    if (al_eq(tg, al_sym("imm-sym")) ||
+      al_eq(tg, al_sym("imm-str")) ||
+      al_eq(tg, al_sym("sym")) ||
+      al_eq(tg, al_sym("lbl")) ||
+      al_eq(tg, al_sym("imm-s"))) {
+      const auto a1 = xa_air_v_op_arg1(o);
+      const auto hit = al_if(((!al_is_null(a1)) && (al_is_str(a1) || al_is_sym(a1))), [&]() { return al_get(l2n, al_str(a1)); }, [&]() { return nullptr; });
+      return xa_be_wasm_mvn_seed_ops(
+        al_tail(ops),
+        l2n,
+        al_if(al_is_null(hit), [&]() { return seeds; }, [&]() { return al_put(seeds, hit, true); })
+      );
+    } else if (al_eq(tg, al_sym("blk-ref"))) {
+      return xa_be_wasm_mvn_seed_ops(xa_append_fast(xa_air_v_op_arg2(o), al_tail(ops)), l2n, seeds);
+    } else if (al_eq(tg, al_sym("sw-arm"))) {
+      return xa_be_wasm_mvn_seed_ops(al_cons(xa_air_v_op_arg2(o), al_tail(ops)), l2n, seeds);
+    } else {
+      return xa_be_wasm_mvn_seed_ops(al_tail(ops), l2n, seeds);
+    }
   }
 }
 
@@ -4889,14 +4901,15 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       if (al_equal(op, "h.clo.new")) {
         const auto cn = xa_air_v_callee_name(args);
         const auto hit = al_if(al_is_str(cn), [&]() { return al_get(l2n, cn); }, [&]() { return nullptr; });
+        const auto s0 = xa_be_wasm_mvn_seed_ops(al_tail(args), l2n, seeds);
         if (al_is_null(hit)) {
           if (al_is_str(cn)) {
-            return al_put(seeds, cn, true);
+            return al_put(s0, cn, true);
           } else {
-            return seeds;
+            return s0;
           }
         } else {
-          return al_put(seeds, hit, true);
+          return al_put(s0, hit, true);
         }
       } else if (al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) {
         const auto ds = xa_air_inst_dsts(ins);
@@ -4937,7 +4950,19 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto top = al_if(al_is_null(tm), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tm)); });
     if (al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt")) {
       const auto targs = xa_air_term_args(tm);
-      const auto cal = xa_air_v_callee_name(targs);
+      const auto cal0 = xa_air_v_callee_name(targs);
+      const auto cal = [&]() -> AlVal {
+        if (al_is_str(cal0)) {
+          const auto h = al_get(l2n, cal0);
+          if (al_is_null(h)) {
+            return cal0;
+          } else {
+            return h;
+          }
+        } else {
+          return nullptr;
+        }
+      }();
       const auto s2 = xa_be_wasm_mvn_seed_ops(al_tail(targs), l2n, s1);
       const auto ta2 = al_if(al_is_str(cal), [&]() { return al_put(tadj, nm, al_cons(cal, al_get(tadj, nm))); }, [&]() { return tadj; });
       return xa_be_wasm_mvn_scan_blks(nm, blks, al_fx_add(i, int64_t{1}), n, l2n, s2, ta2);
@@ -4948,7 +4973,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+/// Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges.
 // local
 [[nodiscard]] AlVal xa_be_wasm_mvn_scan_fns(auto fns, auto l2n, auto seeds, auto tadj) {
   if (al_is_null(fns)) {
@@ -4956,7 +4981,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else {
     const auto f = al_head(fns);
     const auto nm = xa_air_fn_name(f);
-    const auto s0 = al_if(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results")), [&]() { return al_put(seeds, nm, true); }, [&]() { return seeds; });
+    const auto s0 = [&]() -> AlVal {
+      if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results")) ||
+        al_is_pair(al_tail(xa_air_fn_rets(f)))) {
+        return al_put(seeds, nm, true);
+      } else {
+        return seeds;
+      }
+    }();
     const auto blks = xa_air_fn_blocks(f);
     const auto r = xa_be_wasm_mvn_scan_blks(nm, blks, int64_t{0}, xa_air_v_nblks(blks), l2n, s0, tadj);
     return xa_be_wasm_mvn_scan_fns(al_tail(fns), l2n, al_head(r), al_tail(r));

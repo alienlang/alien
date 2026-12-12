@@ -1283,7 +1283,7 @@ func xaBeWasmEmitCall(ins any, bi any, ii any, fx any, mc any, acc any) any {
 					xaBeWasmNativeRecv(alHead(p), fx, nth(0, cr)),
 				)
 			} else {
-				return xaBeWasmRecv(ds, nth(2, cr), xaBeWasmInfoNres(info), fx, nth(0, cr))
+				return xaBeWasmRecv(ds, nth(2, cr), nil, fx, nth(0, cr))
 			}
 		}()
 		return alCons(xaBeWasmReloadAt(bi, ii, xs, fx, a1), nth(1, cr))

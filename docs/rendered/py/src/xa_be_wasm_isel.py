@@ -1032,7 +1032,7 @@ def xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc):
         a1 = (xa_obj_wasm_mem(55, 3, al_wrap((8 * dsk)), xa_be_wasm_conv(nth(2, cr), 126, nth(0, cr))) if (not (dsk is None)) else ((
             lambda p:
                 xa_be_wasm_native_pad(tail(p), xa_be_wasm_info_nres(info), fx, xa_be_wasm_native_recv(head(p), fx, nth(0, cr)))
-        )(xa_be_wasm_native_pops(xa_be_wasm_info_rvts(info), ds, None)) if al_truthy(nth(4, info)) else xa_be_wasm_recv(ds, nth(2, cr), xa_be_wasm_info_nres(info), fx, nth(0, cr))))
+        )(xa_be_wasm_native_pops(xa_be_wasm_info_rvts(info), ds, None)) if al_truthy(nth(4, info)) else xa_be_wasm_recv(ds, nth(2, cr), None, fx, nth(0, cr))))
         return cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a1), nth(1, cr))
 
 # Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args.
