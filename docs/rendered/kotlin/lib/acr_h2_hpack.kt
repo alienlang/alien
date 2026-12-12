@@ -255,10 +255,21 @@ object AcrH2Hpack {
                 }
             }
             ftype == 5L -> {
-                if (sid == 0L) {
-                    return Pair(1L, "PUSH_PROMISE frame on stream 0")
-                } else {
-                    return null
+                val padded = !((flags and 8L) == 0L)
+                val hdr = if (padded != null) 5L else 4L
+                when {
+                    sid == 0L -> {
+                        return Pair(1L, "PUSH_PROMISE frame on stream 0")
+                    }
+                    plen < hdr -> {
+                        return Pair(6L, "PUSH_PROMISE frame too short")
+                    }
+                    (padded != null && (hdr + byte(payload, 0L)) > plen) -> {
+                        return Pair(1L, "PUSH_PROMISE padding exceeds payload")
+                    }
+                    else -> {
+                        return null
+                    }
                 }
             }
             ftype == 6L -> {
@@ -478,18 +489,24 @@ object AcrH2Hpack {
         }
     }
 
-    // Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos.
+    // Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s).
     fun hpackIntDecode(s: String, pos: Long, n: Long): HpIntRes {
         val end = s.length
-        if (pos >= end) {
-            return HpIntRes.Hpinterr("empty input for HPACK integer")
-        } else {
-            val maxP = (1L shl n) - 1L
-            val `val` = byte(s, pos) and maxP
-            if (`val` < maxP) {
-                return HpIntRes.Hpintok(`val`, pos + 1L)
-            } else {
-                return hpackIntDecLoop(s, pos + 1L, end, `val`, 0L)
+        when {
+            (pos < 0L || pos >= end) -> {
+                return HpIntRes.Hpinterr("empty input for HPACK integer")
+            }
+            (n < 1L || n > 8L) -> {
+                return HpIntRes.Hpinterr("invalid HPACK integer prefix bits")
+            }
+            else -> {
+                val maxP = (1L shl n) - 1L
+                val `val` = byte(s, pos) and maxP
+                if (`val` < maxP) {
+                    return HpIntRes.Hpintok(`val`, pos + 1L)
+                } else {
+                    return hpackIntDecLoop(s, pos + 1L, end, `val`, 0L)
+                }
             }
         }
     }
@@ -939,10 +956,11 @@ object AcrH2Hpack {
         }
     }
 
-    // Update the HPACK context's active max dynamic table size, evicting entries as needed.
+    // Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
     fun acrH2HpackSetMaxSize(ctx: HpackCtx, newMax: Long): HpackCtx {
-        val ev = hpackEvict(ctx.entries, ctx.size, newMax)
-        return HpackCtx(ev.first, ev.second, newMax, ctx.protoMaxSize, ctx.huff, ctx.pendingUpd, ctx.staticNames)
+        val nm = if (newMax < 0L) 0L else newMax
+        val ev = hpackEvict(ctx.entries, ctx.size, nm)
+        return HpackCtx(ev.first, ev.second, nm, ctx.protoMaxSize, ctx.huff, ctx.pendingUpd, ctx.staticNames)
     }
 
     // Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context; a shrink evicts entries and

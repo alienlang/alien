@@ -1385,7 +1385,7 @@ loss_deadline(C, I) ->
 % -spec pto_deadline(qconn(), integer()) -> integer().
 pto_deadline(C, I) ->
     Sp = cspace(C, I),
-    acr_quic_tx:pto_deadline_val(sn_tmax(qspace_sent(Sp)), keys_ok(qspace_tx(Sp)), qconn_cc(C), I).
+    acr_quic_tx:pto_deadline_val(sn_tmax(qspace_sent(Sp)), space_tx_ok(C, I), qconn_cc(C), I).
 
 %% Earliest PTO deadline across spaces.
 % local
@@ -1399,7 +1399,7 @@ pto_any(C) ->
 probe_space(C, I) ->
     Sp = cspace(C, I),
     P = sn_min(qspace_sent(Sp)),
-    case ((P =:= nil orelse P =:= []) orelse (not al_truthy(keys_ok(qspace_tx(Sp))))) of
+    case ((P =:= nil orelse P =:= []) orelse (not al_truthy(space_tx_ok(C, I)))) of
         true -> C;
         false ->
             C1 = cset(C, I, qspace_with_sent(Sp, sn_drop_min(qspace_sent(Sp)))),
@@ -2353,6 +2353,7 @@ quic_debug_acks(Cfg, N, Step, Fs, Now, Ptos) ->
     C = debug_ptos(frames_loop(C1, 2, Fs, Now), Ptos),
     Sp2 = cspace(C, 2),
     Left = sn_all(qspace_sent(Sp2), nil),
+    PtoDl = pto_deadline(C, 2),
     _W = acr_quic_tx:sku_wipe_bang(qconn_ku(C)),
     [
         qconn_err_code(C),
@@ -2364,7 +2365,7 @@ quic_debug_acks(Cfg, N, Step, Fs, Now, Ptos) ->
         al_len(qspace_pending(Sp2)),
         pn_sum(Left, 0),
         loss_deadline(C, 2),
-        pto_deadline(C, 2),
+        PtoDl,
         pending_digest(qspace_pending(Sp2), 0, 0)
     ].
 

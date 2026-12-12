@@ -1093,7 +1093,7 @@ enum AcrQuic {
     /// PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
     private static func ptoDeadline(_ c: QConn, _ i: Int64) -> Int64 {
         let sp = cspace(c, i)
-        return Qtx.ptoDeadlineVal(snTmax(sp.sent), keysOk(sp.tx), c.cc, i)
+        return Qtx.ptoDeadlineVal(snTmax(sp.sent), spaceTxOk(c, i), c.cc, i)
     }
 
     /// Earliest PTO deadline across spaces.
@@ -1105,7 +1105,7 @@ enum AcrQuic {
     private static func probeSpace(_ c: QConn, _ i: Int64) -> QConn {
         let sp = cspace(c, i)
         let p = snMin(sp.sent)
-        if (p == nil || !keysOk(sp.tx)) {
+        if (p == nil || !(spaceTxOk(c, i))) {
             return c
         } else {
             let c1 = cset(c, i, qspaceWithSent(sp, snDropMin(sp.sent)))
@@ -1937,6 +1937,7 @@ enum AcrQuic {
         let c = debugPtos(framesLoop(c1, 2, fs, now), ptos)
         let sp2 = cspace(c, 2)
         let left = snAll(sp2.sent, nil)
+        let ptoDl = ptoDeadline(c, 2)
         let _w = Qtx.skuWipeBang(c.ku)
         return [
             c.errCode,
@@ -1948,7 +1949,7 @@ enum AcrQuic {
             Int64(sp2.pending.count),
             pnSum(left, 0),
             lossDeadline(c, 2),
-            ptoDeadline(c, 2),
+            ptoDl,
             pendingDigest(sp2.pending, 0, 0)
         ]
     }

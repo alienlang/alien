@@ -838,26 +838,31 @@ def acr_quic_wire__reasm_drain(ck: AcrQuicWire__ChunkTree, rxo: int, acc: list[s
 
 # Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
 # trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-# held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-# buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-# included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+# held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+# is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+# keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+# over every buffered chunk.
 def acr_quic_wire__reasm_insert(chunks: AcrQuicWire__ChunkTree, rxo: int, off: int, d: str, cap: int) -> AcrQuicWire__RxIns:
-    end = al_wrap((off + al_len(d)))
-    if (al_num_eq(al_len(d), 0) or (end <= rxo)):
-        return acr_quic_wire__make_rxins(chunks, rxo, None, True)
-    elif (off <= rxo):
-        head_2 = al_sub(d, al_wrap((rxo - off)), al_len(d))
-        ab = acr_quic_wire__absorb(chunks, end, "")
-        first = ([head_2] if al_num_eq(al_len(tail(ab)), 0) else [tail(ab), head_2])
-        return acr_quic_wire__reasm_drain(head(ab), al_wrap((end + al_len(tail(ab)))), first)
+    dlen = al_len(d)
+    if ((off < 0) or (off > al_wrap((acr_quic_wire__vlq_ceiling() - dlen)))):
+        return acr_quic_wire__make_rxins(chunks, rxo, None, None)
     else:
-        ps = acr_quic_wire__uncovered_pieces(chunks, off, d)
-        if (ps is None):
+        end = al_wrap((off + dlen))
+        if (al_num_eq(dlen, 0) or (end <= rxo)):
             return acr_quic_wire__make_rxins(chunks, rxo, None, True)
-        elif (al_wrap((acr_quic_wire__ck_count(chunks) + al_len(ps))) > cap):
-            return acr_quic_wire__make_rxins(chunks, rxo, None, None)
+        elif (off <= rxo):
+            head_2 = al_sub(d, al_wrap((rxo - off)), dlen)
+            ab = acr_quic_wire__absorb(chunks, end, "")
+            first = ([head_2] if al_num_eq(al_len(tail(ab)), 0) else [tail(ab), head_2])
+            return acr_quic_wire__reasm_drain(head(ab), al_wrap((end + al_len(tail(ab)))), first)
         else:
-            return acr_quic_wire__make_rxins(acr_quic_wire__put_pieces(chunks, ps), rxo, None, True)
+            ps = acr_quic_wire__uncovered_pieces(chunks, off, d)
+            if (ps is None):
+                return acr_quic_wire__make_rxins(chunks, rxo, None, True)
+            elif (al_wrap((acr_quic_wire__ck_count(chunks) + al_len(ps))) > cap):
+                return acr_quic_wire__make_rxins(chunks, rxo, None, None)
+            else:
+                return acr_quic_wire__make_rxins(acr_quic_wire__put_pieces(chunks, ps), rxo, None, True)
 
 # Total length of byte chunks.
 def acr_quic_wire__chunks_len(xs: list[str], acc: int) -> int:
@@ -1317,15 +1322,16 @@ def acr_quic_wire__sn_all[F](st: AcrQuicWire__SentTree[F], acc: list[AcrQuicWire
         case _:
             return acc
 
-# Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+# Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms.
 def acr_quic_wire__loss_delay(cc: AcrQuicWire__QCong) -> int:
-    return acr_quic_wire__imax(1000000, al_wrap((al_wrap((9 * acr_quic_wire__imax(acr_quic_wire__qcong_srtt(cc), acr_quic_wire__qcong_latest(cc)))) // 8)))
+    r = acr_quic_wire__imax(acr_quic_wire__qcong_srtt(cc), acr_quic_wire__qcong_latest(cc))
+    return acr_quic_wire__imax(1000000, al_wrap((r + al_wrap((r // 8)))))
 
 # Probe timeout period for space i, before exponential backoff.
 def acr_quic_wire__pto_period(cc: AcrQuicWire__QCong, i: int) -> int:
     return al_wrap((acr_quic_wire__qcong_srtt(cc) + al_wrap((acr_quic_wire__imax(al_wrap((4 * acr_quic_wire__qcong_rttvar(cc))), 1000000) + (5000000 if al_num_eq(i, 2) else 0)))))
 
-# Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+# Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
 def acr_quic_wire__rtt_update(cc: AcrQuicWire__QCong, sample: int) -> AcrQuicWire__QCong:
     s = acr_quic_wire__imax(sample, 1000)
     if al_num_eq(acr_quic_wire__qcong_latest(cc), 0):
@@ -1334,13 +1340,15 @@ def acr_quic_wire__rtt_update(cc: AcrQuicWire__QCong, sample: int) -> AcrQuicWir
             s
         )
     else:
-        var = al_wrap((al_wrap((al_wrap((3 * acr_quic_wire__qcong_rttvar(cc))) // 4)) + al_wrap((acr_quic_wire__imax(al_wrap((acr_quic_wire__qcong_srtt(cc) - s)), al_wrap((s - acr_quic_wire__qcong_srtt(cc)))) // 4))))
+        srtt = acr_quic_wire__qcong_srtt(cc)
+        rv = acr_quic_wire__qcong_rttvar(cc)
+        diff = (al_wrap((srtt - s)) if (srtt >= s) else al_wrap((s - srtt)))
+        rv34 = al_wrap((al_wrap((al_wrap((rv // 4)) * 3)) + al_wrap((al_wrap(((rv & 3) * 3)) // 4))))
+        var = al_wrap((rv34 + al_wrap((diff // 4))))
+        sr78 = al_wrap((al_wrap((al_wrap((srtt // 8)) * 7)) + al_wrap((al_wrap(((srtt & 7) * 7)) // 8))))
         return acr_quic_wire__qcong_with_latest(
             acr_quic_wire__qcong_with_rttvar(
-                acr_quic_wire__qcong_with_srtt(
-                    cc,
-                    al_wrap((al_wrap((al_wrap((7 * acr_quic_wire__qcong_srtt(cc))) // 8)) + al_wrap((s // 8))))
-                ),
+                acr_quic_wire__qcong_with_srtt(cc, al_wrap((sr78 + al_wrap((s // 8))))),
                 var
             ),
             s
@@ -1573,7 +1581,7 @@ def acr_quic_wire__pn_decode(largest: int, truncated: int, nbits: int) -> int:
     win = al_wrap((1 << (acr_quic_wire__imax(1, acr_quic_wire__imin(32, nbits)) & 63)))
     hwin = (win >> 1)
     mask = al_wrap((win - 1))
-    cand = (al_wrap((expected - (expected & mask))) | truncated)
+    cand = (al_wrap((expected - (expected & mask))) | (truncated & mask))
     if ((cand <= al_wrap((expected - hwin))) and
         (cand < al_wrap((acr_quic_wire__vlq_ceiling() - win)))):
         return al_wrap((cand + win))
@@ -1957,7 +1965,8 @@ def acr_quic_wire__stream_reset_step(st: AcrQuicWire__QStream, fl: AcrQuicWire__
             acr_quic_wire__imax(0, al_wrap((final - acr_quic_wire__qstream_rx_read(st))))
         )
 
-# Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+# Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+# clamping at max-stream-count without 61-bit overflow.
 def acr_quic_wire__flow_credit_streams(fl: AcrQuicWire__QFlow, w: int, uni: bool) -> tuple[AcrQuicWire__QFlow, int]:
     closed = al_wrap((1 + (
         acr_quic_wire__qflow_peer_uni_closed(fl)
@@ -1977,17 +1986,22 @@ def acr_quic_wire__flow_credit_streams(fl: AcrQuicWire__QFlow, w: int, uni: bool
     if (al_wrap((lim - closed)) >= acr_quic_wire__imax(1, al_wrap((w // 2)))):
         return cons(fl1, 0)
     else:
-        nl = al_wrap((closed + w))
-        return cons(
-            (
-                acr_quic_wire__qflow_with_our_max_uni(fl1, nl)
-                if al_truthy(uni)
-                else acr_quic_wire__qflow_with_our_max_bidi(fl1, nl)
-            ),
-            nl
-        )
+        cap = acr_quic_wire__max_stream_count()
+        wpos = acr_quic_wire__imax(0, w)
+        nl = (cap if ((closed >= cap) or (wpos > al_wrap((cap - closed)))) else al_wrap((closed + wpos)))
+        if (nl <= lim):
+            return cons(fl1, 0)
+        else:
+            return cons(
+                (
+                    acr_quic_wire__qflow_with_our_max_uni(fl1, nl)
+                    if al_truthy(uni)
+                    else acr_quic_wire__qflow_with_our_max_bidi(fl1, nl)
+                ),
+                nl
+            )
 
-# Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+# Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil.
 def acr_quic_wire__flow_open_stream(fl: AcrQuicWire__QFlow, client: bool, bidi: bool, rx_max: int) -> tuple[AcrQuicWire__QFlow, AcrQuicWire__QStream] | None:
     n = (acr_quic_wire__qflow_next_bidi(fl) if al_truthy(bidi) else acr_quic_wire__qflow_next_uni(fl))
     lim = (
@@ -1995,10 +2009,10 @@ def acr_quic_wire__flow_open_stream(fl: AcrQuicWire__QFlow, client: bool, bidi: 
         if al_truthy(bidi)
         else acr_quic_wire__qflow_peer_max_uni(fl)
     )
-    sid = al_wrap((al_wrap((n * 4)) + al_wrap(((0 if al_truthy(client) else 1) + (0 if al_truthy(bidi) else 2)))))
-    if (n >= lim):
+    if ((n < 0) or (n >= lim) or (n >= acr_quic_wire__max_stream_count())):
         return None
     else:
+        sid = al_wrap((al_wrap((n * 4)) + al_wrap(((0 if al_truthy(client) else 1) + (0 if al_truthy(bidi) else 2)))))
         return cons(
             (
                 acr_quic_wire__qflow_with_next_bidi(fl, al_wrap((n + 1)))

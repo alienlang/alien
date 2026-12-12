@@ -258,9 +258,20 @@ validate_h2_frame(Frame) ->
                             end
                         end;
                         false -> case (Ftype =:= 5) of
-                            true -> case (Sid =:= 0) of
+                            true -> Padded = (not ((Flags band 8) =:= 0)),
+                            Hdr = case al_truthy(Padded) of
+                                true -> 5;
+                                false -> 4
+                            end,
+                            case (Sid =:= 0) of
                                 true -> al_cons(1, "PUSH_PROMISE frame on stream 0");
-                                false -> nil
+                                false -> case (Plen < Hdr) of
+                                    true -> al_cons(6, "PUSH_PROMISE frame too short");
+                                    false -> case (al_truthy(Padded) andalso (al_wrap((Hdr + al_at(Payload, 0))) > Plen)) of
+                                        true -> al_cons(1, "PUSH_PROMISE padding exceeds payload");
+                                        false -> nil
+                                    end
+                                end
                             end;
                             false -> case (Ftype =:= 6) of
                                 true -> case (not (Sid =:= 0)) of
@@ -469,19 +480,21 @@ hpack_int_dec_loop(S, Pos, End, Acc, Shift) ->
             end
     end.
 
-%% Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos.
+%% Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s).
 % -spec hpack_int_decode(string(), integer(), integer()) -> hpintres().
 hpack_int_decode(S, Pos, N) ->
     End = al_len(S),
-    case (Pos >= End) of
+    case ((Pos < 0) orelse (Pos >= End)) of
         true -> {hpinterr, "empty input for HPACK integer"};
-        false ->
-            MaxP = al_wrap((al_wrap((1 bsl (N band 63))) - 1)),
+        false -> case ((N < 1) orelse (N > 8)) of
+            true -> {hpinterr, "invalid HPACK integer prefix bits"};
+            false -> MaxP = al_wrap((al_wrap((1 bsl (N band 63))) - 1)),
             Val = (al_at(S, Pos) band MaxP),
             case (Val < MaxP) of
                 true -> {hpintok, Val, al_wrap((Pos + 1))};
                 false -> hpack_int_dec_loop(S, al_wrap((Pos + 1)), End, Val, 0)
             end
+        end
     end.
 
 %% Return the 257-element RFC 7541 Appendix B Huffman code bit-length vector (0..255 + EOS=256).
@@ -1224,14 +1237,18 @@ hpack_evict(Entries, Sz, TargetMax) ->
             hpack_evict(Rest, al_wrap((Sz - Esz)), TargetMax)
     end.
 
-%% Update the HPACK context's active max dynamic table size, evicting entries as needed.
+%% Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
 % -spec acr_h2_hpack_set_max_size(hpackctx(), integer()) -> hpackctx().
 acr_h2_hpack_set_max_size(Ctx, NewMax) ->
-    Ev = hpack_evict(hpackctx_entries(Ctx), hpackctx_size(Ctx), NewMax),
+    Nm = case (NewMax < 0) of
+        true -> 0;
+        false -> NewMax
+    end,
+    Ev = hpack_evict(hpackctx_entries(Ctx), hpackctx_size(Ctx), Nm),
     make_hpackctx(
         al_car(Ev),
         al_cdr(Ev),
-        NewMax,
+        Nm,
         hpackctx_proto_max_size(Ctx),
         hpackctx_huff(Ctx),
         hpackctx_pending_upd(Ctx),

@@ -284,8 +284,14 @@ export namespace acr_h2_hpack {
         return null;
       }
     } else if ((ftype === 5n)) {
+      const padded = al_bool((!((flags & 8n) === 0n)));
+      const hdr = (al_truthy(padded) ? 5n : 4n);
       if ((sid === 0n)) {
         return cons(1n, "PUSH_PROMISE frame on stream 0");
+      } else if ((plen < hdr)) {
+        return cons(6n, "PUSH_PROMISE frame too short");
+      } else if ((al_truthy(padded) && (al_wrap((hdr + al_at(payload, 0n))) > plen))) {
+        return cons(1n, "PUSH_PROMISE padding exceeds payload");
       } else {
         return null;
       }
@@ -469,11 +475,13 @@ export namespace acr_h2_hpack {
     }
   }
 
-  /** Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos. */
+  /** Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s). */
   export function hpackIntDecode(s: string, pos: bigint, n: bigint): HpIntRes {
     const end = al_len(s);
-    if ((pos >= end)) {
+    if (((pos < 0n) || (pos >= end))) {
       return HpIntErr("empty input for HPACK integer");
+    } else if (((n < 1n) || (n > 8n))) {
+      return HpIntErr("invalid HPACK integer prefix bits");
     } else {
       const maxP = al_wrap((al_wrap((1n << (n & 63n))) - 1n));
       const val = (al_at(s, pos) & maxP);
@@ -1011,13 +1019,14 @@ export namespace acr_h2_hpack {
     }
   }
 
-  /** Update the HPACK context's active max dynamic table size, evicting entries as needed. */
+  /** Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed. */
   export function acrH2HpackSetMaxSize(ctx: HpackCtx, newMax: bigint): HpackCtx {
-    const ev = hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), newMax);
+    const nm = ((newMax < 0n) ? 0n : newMax);
+    const ev = hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), nm);
     return makeHpackctx(
       ev[0],
       ev[1],
-      newMax,
+      nm,
       hpackctxProtoMaxSize(ctx),
       hpackctxHuff(ctx),
       hpackctxPendingUpd(ctx),

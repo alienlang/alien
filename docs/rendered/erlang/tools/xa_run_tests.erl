@@ -4179,6 +4179,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "o2-loop-vec-fma-mv",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "o2lvfmamv",
+                xrt_aln_script(Repo, "tests/multi_target/o2_loop_vec_fma_mv_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "r434-frontend-soundness-hygiene",
             "",
             al_vec([
