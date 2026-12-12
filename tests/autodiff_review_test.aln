@@ -276,9 +276,207 @@
          (h-eq (ad/hyper-rsub-const 4.25 h) (ad/hyper-sub (ad/make-hyperdual 4.25 0.0 0.0 0.0) h))
          (jac-deep-check))))
 
+;; Absolute value helper for floating-point tolerance checks.
+(def- abs-f ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Deterministic LCG step for randomized DAG reuse stress testing.
+(def- lcg-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Initializes identity map map[i] = i for input slots [0..n).
+(def- init-idmap ((m !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) m (init-idmap (i32-vec-set m i i) (fx+ i 1) n)))
+
+;; Runs one randomized DAG on both legacy ad-rev-grad and reusable ad-tbuf and verifies exact gradient parity.
+(def- tbuf-rand-step ((buf !f64-vec) (meta !i64-vec) (cap i64) (seed i64) (iter i64) (total i64)) -> bool
+  (if (fx>= iter total) t
+    (let* ((s1 (lcg-next seed)) (n (fx+ 1 (fxmod s1 5)))
+           (s2 (lcg-next s1)) (ops (fx+ 1 (fxmod s2 8)))
+           (s-ops (lcg-next s2))
+           (x (tbuf-fill-x (f64-vec-make n 0.0) 0 n s2))
+           ((m0 !i64-vec) (rev/ad-tbuf-seed-meta meta n cap))
+           ((b0 !f64-vec) (rev/ad-tbuf-seed-buf buf x cap))
+           (ref (rev/ad-rev-grad
+                  (lambda ((tp rev/Tape) (nn i64)) -> rev/Tape
+                    (tp-build-rand tp (init-idmap (i32-vec-make cap 0) 0 nn) nn (fx+ nn ops) s-ops))
+                  x (ad/ad-limits))))
+      (match ref
+        ((res/Err _) nil)
+        ((res/Ok g) (tbuf-build-rand m0 b0 g n n (fx+ n ops) cap s-ops iter total))))))
+
+;; Builds the identical random DAG on the legacy immutable ad-tape from seed s.
+(def- tp-build-rand ((tp rev/Tape) (idmap !i32-vec) (cur i64) (end i64) (s i64)) -> rev/Tape
+  (if (fx>= cur end) tp
+    (let* ((s1 (lcg-next s)) (op (fxmod s1 10))
+           (s2 (lcg-next s1)) (ta (i32-vec-ref idmap (fxmod s2 cur)))
+           (s3 (lcg-next s2)) (tb (i32-vec-ref idmap (fxmod s3 cur)))
+           (t1 (cond
+                 ((fx= op 0) (rev/ad-tape-add tp ta tb))
+                 ((fx= op 1) (rev/ad-tape-sub tp ta tb))
+                 ((fx= op 2) (rev/ad-tape-mul tp ta tb))
+                 ((fx= op 3) (rev/ad-tape-mul tp ta ta))
+                 ((fx= op 4) (rev/ad-tape-neg tp ta))
+                 ((fx= op 5) (let ((t0 (rev/ad-tape-const tp 0.5))) (rev/ad-tape-mul t0 (rev/ad-tape-last t0) ta)))
+                 ((fx= op 6) (let ((t0 (rev/ad-tape-const tp 1.25))) (rev/ad-tape-sub t0 (rev/ad-tape-last t0) ta)))
+                 ((fx= op 7) (rev/ad-tape-sin tp ta))
+                 ((fx= op 8) (rev/ad-tape-cos tp ta))
+                 (t (rev/ad-tape-const tp 0.75)))))
+      (tp-build-rand t1 (i32-vec-set idmap cur (rev/ad-tape-last t1)) (fx+ cur 1) end s3))))
+
+;; Populates n bounded test inputs in [-0.7, 0.7] from LCG seed.
+(def- tbuf-fill-x ((x !f64-vec) (i i64) (n i64) (s i64)) -> !f64-vec
+  (if (fx>= i n) x
+    (let* ((s1 (lcg-next s)) (v (f64/ (f64 (fx- (fxmod s1 15) 7)) 10.0)))
+      (tbuf-fill-x (f64-vec-set x i v) (fx+ i 1) n s1))))
+
+;; Checks that swept ad-tbuf adjoints match legacy ad-tape gradient within 1e-11 across [i..n).
+(def- tbuf-grad-close? ((buf &f64-vec) (cap i64) (g f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (f64< (abs-f (f64- (rev/ad-tbuf-adj buf cap i) (f64-vec-ref g i))) 1e-11)
+         (tbuf-grad-close? buf cap g (fx+ i 1) n))))
+
+;; Appends identical random DAG ops to ad-tbuf, sweeps at cur == end, checks gradient parity, and tail-calls next iter.
+(def- tbuf-build-rand ((meta !i64-vec) (buf !f64-vec) (g f64-vec) (n i64) (cur i64) (end i64)
+                       (cap i64) (s i64) (iter i64) (total i64)) -> bool
+  (if (fx>= cur end)
+    (let* ((out (fx- end 1))
+           ((b2 !f64-vec) (rev/ad-tbuf-sweep buf meta out cap n)))
+      (if (and (rev/ad-tbuf-ok? b2 cap) (tbuf-grad-close? b2 cap g 0 n))
+        (tbuf-rand-step b2 meta cap s (fx+ iter 1) total)
+        nil))
+    (let* ((s1 (lcg-next s)) (op (fxmod s1 10))
+           (s2 (lcg-next s1)) (a (fxmod s2 cur))
+           (s3 (lcg-next s2)) (b (fxmod s3 cur)))
+      (cond
+        ((fx= op 0)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a b) (rev/ad-tbuf-val-add buf cur cap a b)
+           g n (fx+ cur 1) end cap s3 iter total))
+        ((fx= op 1)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a b) (rev/ad-tbuf-val-sub buf cur cap a b)
+           g n (fx+ cur 1) end cap s3 iter total))
+        ((fx= op 2)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a b) (rev/ad-tbuf-val-mul buf cur cap a b)
+           g n (fx+ cur 1) end cap s3 iter total))
+        ((fx= op 3)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a cap) (rev/ad-tbuf-val-sq buf cur cap a)
+           g n (fx+ cur 1) end cap s3 iter total))
+        ((fx= op 4)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a cap) (rev/ad-tbuf-val-neg buf cur cap a)
+           g n (fx+ cur 1) end cap s3 iter total))
+        ((fx= op 5)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a cap) (rev/ad-tbuf-val-scale buf cur cap 0.5 a)
+           g n (fx+ cur 1) end cap s3 iter total))
+        ((fx= op 6)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a cap) (rev/ad-tbuf-val-rsub-const buf cur cap 1.25 a)
+           g n (fx+ cur 1) end cap s3 iter total))
+        ((fx= op 7)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a cap) (rev/ad-tbuf-val-sin buf cur cap a)
+           g n (fx+ cur 1) end cap s3 iter total))
+        ((fx= op 8)
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur a cap) (rev/ad-tbuf-val-cos buf cur cap a)
+           g n (fx+ cur 1) end cap s3 iter total))
+        (t
+         (tbuf-build-rand (rev/ad-tbuf-meta-put meta cur cap cap) (rev/ad-tbuf-val-const buf cur cap 0.75)
+           g n (fx+ cur 1) end cap s3 iter total))))))
+
+;; Verifies ad-tbuf scalar ops (div, exp, log, sqrt), reuse with fewer inputs, forward-ref rejection, and overflow safety.
+(def- tbuf-check () -> bool
+  (let* ((cap 16) (lim (ad/ad-limits))
+         ((meta !i64-vec) (rev/ad-tbuf-new-meta cap lim))
+         ((buf !f64-vec) (rev/ad-tbuf-new-buf cap lim))
+         ;; Pass A: n=2, f = x0 * x1 at (1, 2) -> grad (2, 1)
+         ((m0 !i64-vec) (rev/ad-tbuf-meta-put (rev/ad-tbuf-seed-meta meta 2 cap) 2 0 1))
+         ((b0 !f64-vec) (rev/ad-tbuf-val-mul (rev/ad-tbuf-seed-buf buf (f64-vec-from-list (list 1.0 2.0)) cap) 2 cap 0 1))
+         ((b1 !f64-vec) (rev/ad-tbuf-sweep b0 m0 2 cap 2))
+         (ok-a (and (rev/ad-tbuf-ok? b1 cap) (f64= (rev/ad-tbuf-adj b1 cap 0) 2.0) (f64= (rev/ad-tbuf-adj b1 cap 1) 1.0)))
+         ;; Pass B (repro_stale): reuse same buf/meta with n=1, f = x0^2 + x0^2 at x0=3 -> grad 12 (NOT 18)
+         ((m1 !i64-vec) (rev/ad-tbuf-meta-put (rev/ad-tbuf-meta-put (rev/ad-tbuf-seed-meta m0 1 cap) 1 0 cap) 2 1 1))
+         ((b2 !f64-vec) (rev/ad-tbuf-val-add
+                          (rev/ad-tbuf-val-sq (rev/ad-tbuf-seed-buf b1 (f64-vec-from-list (list 3.0)) cap) 1 cap 0) 2 cap 1 1))
+         ((b3 !f64-vec) (rev/ad-tbuf-sweep b2 m1 2 cap 1))
+         (ok-b (and (rev/ad-tbuf-ok? b3 cap) (f64= (rev/ad-tbuf-value b3 2) 18.0) (f64= (rev/ad-tbuf-adj b3 cap 0) 12.0)))
+         ;; Pass C: div, exp, log, sqrt on x0=2.0 -> f = sqrt(log(exp(x0)) / x0) = 1.0, df/dx0 = 0.0
+         ((m2 !i64-vec) (rev/ad-tbuf-meta-put
+                          (rev/ad-tbuf-meta-put
+                            (rev/ad-tbuf-meta-put
+                              (rev/ad-tbuf-meta-put (rev/ad-tbuf-seed-meta m1 1 cap) 1 0 cap) 2 1 cap) 3 2 0) 4 3 cap))
+         ((b4 !f64-vec) (rev/ad-tbuf-val-sqrt
+                          (rev/ad-tbuf-val-div
+                            (rev/ad-tbuf-val-log
+                              (rev/ad-tbuf-val-exp (rev/ad-tbuf-seed-buf b3 (f64-vec-from-list (list 2.0)) cap) 1 cap 0)
+                              2 cap 1)
+                            3 cap 2 0)
+                          4 cap 3))
+         ((b5 !f64-vec) (rev/ad-tbuf-sweep b4 m2 4 cap 1))
+         (ok-c (and (rev/ad-tbuf-ok? b5 cap) (f64< (abs-f (f64- (rev/ad-tbuf-value b5 4) 1.0)) 1e-12)
+                    (f64< (abs-f (rev/ad-tbuf-adj b5 cap 0)) 1e-12)))
+         ;; Pass D (repro_unchecked): forward reference node 1 = x0 + node 5 must fail closed with ok?=false
+         ((m3 !i64-vec) (rev/ad-tbuf-meta-put (rev/ad-tbuf-seed-meta m2 1 cap) 1 0 5))
+         ((b6 !f64-vec) (rev/ad-tbuf-val-add (rev/ad-tbuf-seed-buf b5 (f64-vec-from-list (list 2.0)) cap) 1 cap 0 5))
+         ((b7 !f64-vec) (rev/ad-tbuf-sweep b6 m3 1 cap 1))
+         (ok-fwd (not (rev/ad-tbuf-ok? b7 cap)))
+         ;; Pass E: capacity overflow & mismatched buffer length must fail closed without panicking
+         ((b8 !f64-vec) (rev/ad-tbuf-val-add (rev/ad-tbuf-seed-buf b7 (f64-vec-from-list (list 2.0)) cap) cap cap 0 0))
+         (ok-cap (and (not (rev/ad-tbuf-ok? b8 cap)) (not (rev/ad-tbuf-ok? b8 4))))
+         ;; Pass F: 3000 randomized DAG reuse stress test against legacy ad-tape
+         (ok-rand (tbuf-rand-step b8 m3 cap 42 0 3000)))
+    (and ok-a ok-b ok-c ok-fwd ok-cap ok-rand)))
+
+;; Verifies unboxed hyper-u-* primitives, ad-hessian-u, ad-jet-init-var, and ad-jet4-* against boxed Dual/HyperDual.
+(def- fast-ad-check () -> bool
+  (let* ((a (ad/make-hyperdual 0.45 1.0 0.0 0.0)) (b (ad/make-hyperdual -0.3 0.0 1.0 0.0))
+         (h-ref (ad/hyper-add (ad/hyper-exp (ad/hyper-mul (ad/hyper-sq a) (ad/hyper-rsub-const 1.5 b)))
+                  (ad/hyper-sub (ad/hyper-scale 2.5 (ad/hyper-sin a)) (ad/hyper-cos b))))
+         (ok-hu
+          (bind ((a2v f64) (a21 f64) (a22 f64) (a212 f64)) (ad/hyper-u-sq 0.45 1.0 0.0 0.0)
+            (bind ((rbv f64) (rb1 f64) (rb2 f64) (rb12 f64)) (ad/hyper-u-rsub-const 1.5 -0.3 0.0 1.0 0.0)
+              (bind ((mv f64) (m1 f64) (m2 f64) (m12 f64)) (ad/hyper-u-mul a2v a21 a22 a212 rbv rb1 rb2 rb12)
+                (bind ((ev f64) (e1 f64) (e2 f64) (e12 f64)) (ad/hyper-u-exp mv m1 m2 m12)
+                  (bind ((sv f64) (s1 f64) (s2 f64) (s12 f64)) (ad/hyper-u-sin 0.45 1.0 0.0 0.0)
+                    (bind ((ssv f64) (ss1 f64) (ss2 f64) (ss12 f64)) (ad/hyper-u-scale 2.5 sv s1 s2 s12)
+                      (bind ((cv f64) (c1 f64) (c2 f64) (c12 f64)) (ad/hyper-u-cos -0.3 0.0 1.0 0.0)
+                        (bind ((dv f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sub ssv ss1 ss2 ss12 cv c1 c2 c12)
+                          (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (ad/hyper-u-add ev e1 e2 e12 dv d1 d2 d12)
+                            (and (f64< (abs-f (f64- rv (ad/hyperdual-v h-ref))) 1e-13)
+                                 (f64< (abs-f (f64- r1 (ad/hyperdual-d1 h-ref))) 1e-13)
+                                 (f64< (abs-f (f64- r2 (ad/hyperdual-d2 h-ref))) 1e-13)
+                                 (f64< (abs-f (f64- r12 (ad/hyperdual-d12 h-ref))) 1e-13))))))))))))
+         (hu-fn (lambda ((x f64-vec) (ia i64) (ib i64)) -> (values f64 f64 f64 f64)
+                  (let ((x0 (f64-vec-ref x 0)) (x1 (f64-vec-ref x 1))
+                        (d10 (if (fx= ia 0) 1.0 0.0)) (d20 (if (fx= ib 0) 1.0 0.0))
+                        (d11 (if (fx= ia 1) 1.0 0.0)) (d21 (if (fx= ib 1) 1.0 0.0)))
+                    (bind ((p0 f64) (p1 f64) (p2 f64) (p12 f64)) (ad/hyper-u-sq x0 d10 d20 0.0)
+                      (ad/hyper-u-mul p0 p1 p2 p12 x1 d11 d21 0.0)))))
+         (ok-hess
+          (match (ad/ad-hessian-u hu-fn (f64-vec-from-list (list 3.0 2.0)) (ad/ad-limits))
+            ((res/Err _) nil)
+            ((res/Ok h)
+             (and (f64< (abs-f (f64- (f64-vec-ref h 0) 4.0)) 1e-12)
+                  (f64< (abs-f (f64- (f64-vec-ref h 1) 6.0)) 1e-12)
+                  (f64< (abs-f (f64- (f64-vec-ref h 2) 6.0)) 1e-12)
+                  (f64< (abs-f (f64- (f64-vec-ref h 3) 0.0)) 1e-12)))))
+         ;; ad-jet-init-var + ad-jet4-{add,mul,scale,sq,rsub-const,exp} on f(p) = p0*exp(-1.3*(0.5-p1)^2) + p2 + 0.5*p3
+         ((w0 !f64-vec) (ad/ad-jet-init-var (ad/ad-jet-init-var
+                          (ad/ad-jet-init-var (ad/ad-jet-init-var (f64-vec-make 30 0.0) 5 0 2.0 0) 5 1 0.7 1)
+                          5 2 0.2 2) 5 3 -0.1 3))
+         ((w1 !f64-vec) (ad/ad-jet4-exp (ad/ad-jet4-scale (ad/ad-jet4-sq (ad/ad-jet4-rsub-const w0 4 0.5 1) 4 4) 4 -1.3 4) 4 4))
+         ((w2 !f64-vec) (ad/ad-jet4-mul w1 4 0 4))
+         ((w3 !f64-vec) (ad/ad-jet4-scale w2 5 0.5 3))
+         ((w4 !f64-vec) (ad/ad-jet4-add w3 5 2 5))
+         ((w5 !f64-vec) (ad/ad-jet4-add w4 4 4 5))
+         (ez (math/exp (f64* -1.3 0.04)))
+         (ok-jet (and (f64< (abs-f (f64- (f64-vec-ref w5 20) (f64+ (f64* 2.0 ez) 0.15))) 1e-12)
+                      (f64< (abs-f (f64- (f64-vec-ref w5 21) ez)) 1e-12)
+                      (f64< (abs-f (f64- (f64-vec-ref w5 22) (f64* (f64* 2.0 ez) (f64* 2.6 -0.2)))) 1e-12)
+                      (f64< (abs-f (f64- (f64-vec-ref w5 23) 1.0)) 1e-12)
+                      (f64< (abs-f (f64- (f64-vec-ref w5 24) 0.5)) 1e-12))))
+    (and ok-hu ok-hess ok-jet)))
+
 ;; Requires all individual review regressions and their negative controls to pass.
 (def main () -> str
   (let ((r (report)))
     (if (and (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")
-             (sincos-check) (helpers-check))
-      "AUTODIFF_REVIEW_OK" (error (cat r " sc=" (bit (sincos-check)) " hlp=" (bit (helpers-check)))))))
+             (sincos-check) (helpers-check) (tbuf-check) (fast-ad-check))
+      "AUTODIFF_REVIEW_OK"
+      (error (cat r " sc=" (bit (sincos-check)) " hlp=" (bit (helpers-check))
+                  " tb=" (bit (tbuf-check)) " fad=" (bit (fast-ad-check)))))))
