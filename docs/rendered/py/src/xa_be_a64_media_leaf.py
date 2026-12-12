@@ -1745,39 +1745,43 @@ def xa_be_a64_pp_gap1_load(xs, fp_only, safe_min):
                                             (
                                                 (
                                                     (
-                                                        al_or(
-                                                            xa_be_a64_peep_pure_reg_mid_p(i1),
-                                                            lambda: (
-                                                                (
+                                                        (
+                                                            al_or(
+                                                                xa_be_a64_peep_pure_reg_mid_p(i1),
+                                                                lambda: (
                                                                     (
                                                                         (
                                                                             (
-                                                                                al_bool((nth(2, i1) < 29)) and
-                                                                                (al_bool((not al_num_eq(nth(2, i1), 16))) and al_bool((not al_num_eq(nth(2, i1), 17))))
+                                                                                (
+                                                                                    al_bool((nth(2, i1) < 29)) and
+                                                                                    (al_bool((not al_num_eq(nth(2, i1), 16))) and al_bool((not al_num_eq(nth(2, i1), 17))))
+                                                                                )
+                                                                                if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-w")) or al_equal(__xar_k, sym("stur-w")) or al_equal(__xar_k, sym("str-h")) or al_equal(__xar_k, sym("stur-h")) or al_equal(__xar_k, sym("str-b")) or al_equal(__xar_k, sym("stur-b")) else None))(head(i1)))
+                                                                                else None
                                                                             )
-                                                                            if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-w")) or al_equal(__xar_k, sym("stur-w")) or al_equal(__xar_k, sym("str-h")) or al_equal(__xar_k, sym("stur-h")) or al_equal(__xar_k, sym("str-b")) or al_equal(__xar_k, sym("stur-b")) else None))(head(i1)))
+                                                                            if (lo < -16)
                                                                             else None
                                                                         )
-                                                                        if (lo < -16)
+                                                                        if (lo >= safe_min)
                                                                         else None
                                                                     )
-                                                                    if (lo >= safe_min)
+                                                                    if al_num_eq(b, 29)
                                                                     else None
                                                                 )
-                                                                if al_num_eq(b, 29)
-                                                                else None
                                                             )
+                                                            if (not al_num_eq(r2, b))
+                                                            else None
                                                         )
-                                                        if (not al_num_eq(r2, b))
+                                                        if (not al_num_eq(r0, b))
                                                         else None
                                                     )
-                                                    if (not al_num_eq(r0, b))
+                                                    if (not al_num_eq(b, 17))
                                                     else None
                                                 )
-                                                if (not al_num_eq(b, 17))
+                                                if (not al_num_eq(b, 16))
                                                 else None
                                             )
-                                            if (not al_num_eq(b, 16))
+                                            if (b < 30)
                                             else None
                                         )
                                         if (r2 < 29)
@@ -1835,7 +1839,9 @@ def xa_be_a64_dfp_scan(xs, o1, o2, wmask, seen, rem, prev):
         if ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and al_equal(nth(2, ins), 29)):
             rv = nth(1, ins)
             off = nth(3, ins)
-            if ((al_num_eq(off, o1) or al_num_eq(off, o2)) and
+            if (not al_num_eq((off & 7), 0)):
+                return None
+            elif ((al_num_eq(off, o1) or al_num_eq(off, o2)) and
                 (seen.get(off) is None) and
                 (rv < 29) and
                 (not al_num_eq(rv, 16)) and
@@ -2431,6 +2437,16 @@ def xa_be_a64_wave2_selftest_a():
         None,
         -128
     )
+    gl_lr = xa_be_a64_pp_re_pair(
+        [[sym("ldr-x"), 1, 30, 0], [sym("add-i"), 30, 30, 8], [sym("ldr-x"), 2, 30, 8], [sym("ret")]],
+        None,
+        -128
+    )
+    gs_sp = xa_be_a64_pp_re_pair(
+        [[sym("str-x"), 1, 31, 0], [sym("ldur-x"), 2, 29, -32], [sym("str-x"), 2, 31, 8], [sym("ret")]],
+        None,
+        -128
+    )
     rm_ok = xa_be_a64_pp_clean_rev_mov([[sym("mov-rr"), 1, 2], [sym("mov-rr"), 2, 1], [sym("mov-rr"), 3, 3], [sym("ret")]])
     df_ok = xa_be_a64_pp_fold_dead_fp_st([
         [sym("stp-pre"), 29, 30, 31, -2],
@@ -2447,6 +2463,44 @@ def xa_be_a64_wave2_selftest_a():
         [sym("stur-x"), 3, 29, -32],
         [sym("ret")]
     ], -128)
+    df_ua = xa_be_a64_pp_fold_dead_fp_st([
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("stp-off"), 16, 19, 29, -6],
+        [sym("stur-x"), 5, 29, -44],
+        [sym("stur-x"), 0, 29, -48],
+        [sym("ret")]
+    ], -128)
+    fp_sp = xa_be_a64_pp_fwd_fp_reloads(
+        [
+            [sym("lbl"), "f"],
+            [sym("stur-x"), 1, 29, -32],
+            [sym("str-x"), 2, 31, 0],
+            [sym("ldur-x"), 3, 29, -32],
+            [sym("ret")]
+        ],
+        -128
+    )
+    fp_sp2 = xa_be_a64_pp_fwd_fp_reloads(
+        [
+            [sym("lbl"), "f"],
+            [sym("stur-x"), 1, 29, -32],
+            [sym("stp-off"), 2, 4, 31, 0],
+            [sym("ldur-x"), 3, 29, -32],
+            [sym("ret")]
+        ],
+        -128
+    )
+    fp_ua = xa_be_a64_pp_fwd_fp_reloads(
+        [
+            [sym("lbl"), "f"],
+            [sym("stur-x"), 1, 29, -32],
+            [sym("stur-x"), 2, 29, -28],
+            [sym("ldur-x"), 3, 29, -32],
+            [sym("ret")]
+        ],
+        -128
+    )
     return (
         (
             (
@@ -2464,11 +2518,35 @@ def xa_be_a64_wave2_selftest_a():
                                                             (
                                                                 (
                                                                     (
-                                                                        xa_be_a64_ir_has_exact_op_p(df_ac, [sym("stp-off"), 16, 2, 29, -4])
-                                                                        if al_truthy(xa_be_a64_ir_has_exact_op_p(df_ok, [sym("stp-off"), 0, 19, 29, -6]))
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                xa_be_a64_ir_has_exact_op_p(fp_ua, [sym("ldur-x"), 3, 29, -32])
+                                                                                                if al_truthy(xa_be_a64_ir_has_exact_op_p(fp_sp2, [sym("ldur-x"), 3, 29, -32]))
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_truthy(xa_be_a64_ir_has_exact_op_p(fp_sp, [sym("ldur-x"), 3, 29, -32]))
+                                                                                            else None
+                                                                                        )
+                                                                                        if al_truthy(xa_be_a64_ir_has_exact_op_p(df_ua, [sym("stp-off"), 16, 19, 29, -6]))
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_truthy(xa_be_a64_ir_has_exact_op_p(df_ac, [sym("stp-off"), 16, 2, 29, -4]))
+                                                                                    else None
+                                                                                )
+                                                                                if al_truthy(xa_be_a64_ir_has_exact_op_p(df_ok, [sym("stp-off"), 0, 19, 29, -6]))
+                                                                                else None
+                                                                            )
+                                                                            if al_equal(rm_ok, [[sym("mov-rr"), 1, 2], [sym("ret")]])
+                                                                            else None
+                                                                        )
+                                                                        if (not al_truthy(xa_be_a64_ir_has_op_p(gs_sp, sym("stp-off"))))
                                                                         else None
                                                                     )
-                                                                    if al_equal(rm_ok, [[sym("mov-rr"), 1, 2], [sym("ret")]])
+                                                                    if (not al_truthy(xa_be_a64_ir_has_op_p(gl_lr, sym("ldp-off"))))
                                                                     else None
                                                                 )
                                                                 if (not al_truthy(xa_be_a64_ir_has_op_p(gl_eq, sym("ldp-off"))))

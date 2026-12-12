@@ -1111,37 +1111,41 @@ xa_be_a64_pp_gap1_load(Xs, FpOnly, SafeMin) ->
                                                                 true ->
                                                                     case (R2 < 29) of
                                                                         true ->
-                                                                            case (not (B =:= 16)) of
+                                                                            case (B < 30) of
                                                                                 true ->
-                                                                                    case (not (B =:= 17)) of
+                                                                                    case (not (B =:= 16)) of
                                                                                         true ->
-                                                                                            case (not (R0 =:= B)) of
+                                                                                            case (not (B =:= 17)) of
                                                                                                 true ->
-                                                                                                    case (not (R2 =:= B)) of
+                                                                                                    case (not (R0 =:= B)) of
                                                                                                         true ->
-                                                                                                            case xa_be_a64_peep_pure_reg_mid_p(I1) of
-                                                                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                                                                                _ ->
-                                                                                                                    case (B =:= 29) of
-                                                                                                                        true ->
-                                                                                                                            case (Lo >= SafeMin) of
+                                                                                                            case (not (R2 =:= B)) of
+                                                                                                                true ->
+                                                                                                                    case xa_be_a64_peep_pure_reg_mid_p(I1) of
+                                                                                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                                                                        _ ->
+                                                                                                                            case (B =:= 29) of
                                                                                                                                 true ->
-                                                                                                                                    case (Lo < -16) of
+                                                                                                                                    case (Lo >= SafeMin) of
                                                                                                                                         true ->
-                                                                                                                                            case al_truthy(case al_car(I1) of
-                                                                                                                                                AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-b' -> true;
-                                                                                                                                                _ -> nil
-                                                                                                                                            end) of
+                                                                                                                                            case (Lo < -16) of
                                                                                                                                                 true ->
-                                                                                                                                                    ((al_nth(2, I1) < 29) andalso (not (al_nth(2, I1) =:= 16)) andalso (not (al_nth(2, I1) =:= 17)));
+                                                                                                                                                    case al_truthy(case al_car(I1) of
+                                                                                                                                                        AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-b' -> true;
+                                                                                                                                                        _ -> nil
+                                                                                                                                                    end) of
+                                                                                                                                                        true ->
+                                                                                                                                                            ((al_nth(2, I1) < 29) andalso (not (al_nth(2, I1) =:= 16)) andalso (not (al_nth(2, I1) =:= 17)));
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
                                                                                                                                                 false -> nil
                                                                                                                                             end;
                                                                                                                                         false -> nil
                                                                                                                                     end;
                                                                                                                                 false -> nil
-                                                                                                                            end;
-                                                                                                                        false -> nil
-                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end;
+                                                                                                                false -> nil
                                                                                                             end;
                                                                                                         false -> nil
                                                                                                     end;
@@ -1209,22 +1213,25 @@ xa_be_a64_dfp_scan(Xs, O1, O2, Wmask, Seen, Rem, Prev) ->
             case (((Op =:= 'stur-x') orelse (Op =:= 'str-x')) andalso (al_nth(2, Ins) =:= 29)) of
                 true -> Rv = al_nth(1, Ins),
                 Off = al_nth(3, Ins),
-                case (((Off =:= O1) orelse (Off =:= O2)) andalso
-                    al_null(maps:get(Off, Seen, nil)) andalso
-                    (Rv < 29) andalso
-                    (not (Rv =:= 16)) andalso
-                    (not (Rv =:= 17)) andalso
-                    ((Wmask band al_wrap((1 bsl (Rv band 63)))) =:= 0)) of
-                    true -> [Off, Rv, xa_rev_prepend(Prev, al_cdr(Xs))];
-                    false -> xa_be_a64_dfp_scan(
-                        al_cdr(Xs),
-                        O1,
-                        O2,
-                        Wmask,
-                        al_put(Seen, Off, true),
-                        al_wrap((Rem - 1)),
-                        al_cons(Ins, Prev)
-                    )
+                case (not ((Off band 7) =:= 0)) of
+                    true -> nil;
+                    false -> case (((Off =:= O1) orelse (Off =:= O2)) andalso
+                        al_null(maps:get(Off, Seen, nil)) andalso
+                        (Rv < 29) andalso
+                        (not (Rv =:= 16)) andalso
+                        (not (Rv =:= 17)) andalso
+                        ((Wmask band al_wrap((1 bsl (Rv band 63)))) =:= 0)) of
+                        true -> [Off, Rv, xa_rev_prepend(Prev, al_cdr(Xs))];
+                        false -> xa_be_a64_dfp_scan(
+                            al_cdr(Xs),
+                            O1,
+                            O2,
+                            Wmask,
+                            al_put(Seen, Off, true),
+                            al_wrap((Rem - 1)),
+                            al_cons(Ins, Prev)
+                        )
+                    end
                 end;
                 false -> case ((Op =:= 'stp-off') andalso (al_nth(3, Ins) =:= 29)) of
                     true -> S1 = al_wrap((al_nth(4, Ins) * 8)),
@@ -2141,6 +2148,16 @@ xa_be_a64_wave2_selftest_a() ->
     GlOk = xa_be_a64_pp_re_pair([['ldr-x', 1, 3, 0], [movz, 5, 7, 0], ['ldr-x', 2, 3, 8], [ret]], nil, -128),
     GlMk = xa_be_a64_pp_re_pair([['ldr-x', 1, 3, 0], [movk, 3, 1, 16], ['ldr-x', 2, 3, 8], [ret]], nil, -128),
     GlEq = xa_be_a64_pp_re_pair([['ldr-x', 1, 3, 0], [movz, 5, 7, 0], ['ldr-x', 1, 3, 8], [ret]], nil, -128),
+    GlLr = xa_be_a64_pp_re_pair(
+        [['ldr-x', 1, 30, 0], ['add-i', 30, 30, 8], ['ldr-x', 2, 30, 8], [ret]],
+        nil,
+        -128
+    ),
+    GsSp = xa_be_a64_pp_re_pair(
+        [['str-x', 1, 31, 0], ['ldur-x', 2, 29, -32], ['str-x', 2, 31, 8], [ret]],
+        nil,
+        -128
+    ),
     RmOk = xa_be_a64_pp_clean_rev_mov([['mov-rr', 1, 2], ['mov-rr', 2, 1], ['mov-rr', 3, 3], [ret]]),
     DfOk = xa_be_a64_pp_fold_dead_fp_st(
         [
@@ -2161,6 +2178,29 @@ xa_be_a64_wave2_selftest_a() ->
             ['stur-x', 3, 29, -32],
             [ret]
         ],
+        -128
+    ),
+    DfUa = xa_be_a64_pp_fold_dead_fp_st(
+        [
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['stp-off', 16, 19, 29, -6],
+            ['stur-x', 5, 29, -44],
+            ['stur-x', 0, 29, -48],
+            [ret]
+        ],
+        -128
+    ),
+    FpSp = xa_be_a64_pp_fwd_fp_reloads(
+        [[lbl, "f"], ['stur-x', 1, 29, -32], ['str-x', 2, 31, 0], ['ldur-x', 3, 29, -32], [ret]],
+        -128
+    ),
+    FpSp2 = xa_be_a64_pp_fwd_fp_reloads(
+        [[lbl, "f"], ['stur-x', 1, 29, -32], ['stp-off', 2, 4, 31, 0], ['ldur-x', 3, 29, -32], [ret]],
+        -128
+    ),
+    FpUa = xa_be_a64_pp_fwd_fp_reloads(
+        [[lbl, "f"], ['stur-x', 1, 29, -32], ['stur-x', 2, 29, -28], ['ldur-x', 3, 29, -32], [ret]],
         -128
     ),
     case al_truthy(xa_be_a64_ir_has_op_p(ScOk, 'cmp-r-lsl')) of
@@ -2193,11 +2233,35 @@ xa_be_a64_wave2_selftest_a() ->
                                                                                                                 true ->
                                                                                                                     case (not al_truthy(xa_be_a64_ir_has_op_p(GlEq, 'ldp-off'))) of
                                                                                                                         true ->
-                                                                                                                            case (RmOk =:= [['mov-rr', 1, 2], [ret]]) of
+                                                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(GlLr, 'ldp-off'))) of
                                                                                                                                 true ->
-                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(DfOk, ['stp-off', 0, 19, 29, -6])) of
+                                                                                                                                    case (not al_truthy(xa_be_a64_ir_has_op_p(GsSp, 'stp-off'))) of
                                                                                                                                         true ->
-                                                                                                                                            xa_be_a64_ir_has_exact_op_p(DfAc, ['stp-off', 16, 2, 29, -4]);
+                                                                                                                                            case (RmOk =:= [['mov-rr', 1, 2], [ret]]) of
+                                                                                                                                                true ->
+                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(DfOk, ['stp-off', 0, 19, 29, -6])) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(DfAc, ['stp-off', 16, 2, 29, -4])) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(DfUa, ['stp-off', 16, 19, 29, -6])) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(FpSp, ['ldur-x', 3, 29, -32])) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(FpSp2, ['ldur-x', 3, 29, -32])) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            xa_be_a64_ir_has_exact_op_p(FpUa, ['ldur-x', 3, 29, -32]);
+                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                    end;
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
                                                                                                                                         false -> nil
                                                                                                                                     end;
                                                                                                                                 false -> nil
