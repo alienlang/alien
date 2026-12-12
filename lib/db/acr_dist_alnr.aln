@@ -681,12 +681,16 @@
     (if (null rs) (reverse acc)
       (let ((off (fx+ 5 (fx* 16 (bytes-u32-at (car rs) 1))))) (hyb-stats (cdr rs) (cons (cat (bytes-byte 0) (sub (car rs) off (len (car rs)))) acc)))))
 
+  ;; Overflow-safe 4x candidate pool size for hybrid RRF search (clamped to u32-safe 2^30).
+  (def- hybrid-cand ((k i64)) -> i64
+    (cond ((fx<= k 0) 0) ((fx> k 268435456) 1073741824) (t (fx* k 4))))
+
   ;; Hybrid search: Reciprocal Rank Fusion (k = 60) of the distributed vector and BM25 candidates (4k each). The
   ;; vector top-k and the BM25 statistics travel in ONE fused round (op 44), followed by the BM25 scoring round, so
   ;; every shard serves two requests per query instead of three. nil only when a shard failed; an empty side (for
   ;; example zero lexical matches) still fuses the other side.
   (def dist-alnr-hybrid ((s DanSess) (q f32-vec) (text str) (k i64)) -> (pair DanSess (? (list (pair i64 f64)))) (!io !actors)
-    (let* ((kk (fx* k 4)) (terms (sd/dan-uniq (sd/dan-toks text) (map) nil))
+    (let* ((kk (hybrid-cand k)) (terms (sd/dan-uniq (sd/dan-toks text) (map) nil))
            (c (fanout s 44 (cat (bytes-u32 kk) (dn/dan-enc-f32s q) (dn/dan-enc-strs terms)) 400)))
       (if (null (cdr c)) (cons (car c) nil)
         (let* ((vh (dn/dan-sort-hits (all-hits (cdr c) nil) nil kk)) (st (sum-stats (hyb-stats (cdr c) nil) 0 0 nil)) (n (at st 0)))
@@ -724,9 +728,11 @@
       (if (or (null terms) (fx= n 0)) nil
         (sd/dan-fts-topk f terms n (f64/ (f64 (sd/ftsside-total f)) (f64 n)) (sd/dan-fts-dfs f terms nil) k))))
 
-  ;; Single-node RRF hybrid oracle.
+  ;; Single-node RRF hybrid oracle (overflow-safe 4x candidate pool).
   (def dist-alnr-oracle-hybrid ((docs (list (tuple i64 f32-vec str))) (q f32-vec) (text str) (k i64)) -> (list (pair i64 f64))
-    (aq/aql-rrf (list (dist-alnr-oracle-vec docs q (fx* k 4)) (dist-alnr-oracle-fts docs text (fx* k 4))) k 60.0))
+    (if (fx<= k 0) nil
+      (let ((kk (hybrid-cand k)))
+        (aq/aql-rrf (list (dist-alnr-oracle-vec docs q kk) (dist-alnr-oracle-fts docs text kk)) k 60.0))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Online Shard Split & Merge

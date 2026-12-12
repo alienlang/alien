@@ -9,8 +9,10 @@
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as st)
+(import db.btree :as bt)
 (import db.cidx :as cx)
 (import db.aql :as aq)
+(import db.acr_dist_aql_push :as daqp)
 (import db.aql_multi :as aqm)
 (import db.sql_render :as sr)
 (import db.vector :as vec)
@@ -387,6 +389,55 @@
             (ck "render-reject-empty-ident" (match (sr/sql-quote-ident "") ((res/Err _) t) (_ nil))))
       nil)))
 
+;; Build a depth-n nested AqlNot predicate over base (tail-recursive).
+(def- nest-not-pred ((p aq/AqlPred) (n i64)) -> aq/AqlPred
+  (if (fx<= n 0) p (nest-not-pred (aq/AqlNot p) (fx- n 1))))
+
+;; Build a depth-n nested AqlAnd chain of AqlTrue around base (tail-recursive).
+(def- nest-and-pred ((p aq/AqlPred) (n i64)) -> aq/AqlPred
+  (if (fx<= n 0) p (nest-and-pred (aq/AqlAnd (aq/AqlTrue) p) (fx- n 1))))
+
+;; Build a depth-n nested AqlPFilter plan chain over src (tail-recursive).
+(def- nest-filter-plan ((p aq/AqlPlan) (n i64)) -> aq/AqlPlan
+  (if (fx<= n 0) p (nest-filter-plan (aq/AqlPFilter p (aq/AqlTrue)) (fx- n 1))))
+
+;; Section 10: IEEE-754 total-order dbval-compare/OrdTree, DB-I61-MIN aql-limit, and O(1)-stack deep AQL/pushdown.
+(def- test-edge-and-deep () -> (list str)
+  (let* ((pinf (f64/ 1.0 0.0))
+         (ninf (f64- 0.0 pinf))
+         (nan (f64/ 0.0 0.0))
+         (nnan (f64- 0.0 nan))
+         (tr (bt/ord-insert (bt/ord-insert (bt/ord-insert (bt/ord-empty) (dbt/DbReal -2.5) 1) (dbt/DbReal 0.0) 2)
+                            (dbt/DbReal 3.5) 3))
+         (inf-rng (bt/ord-range tr (dbt/DbReal ninf) (dbt/DbReal pinf) -1))
+         (snap (fixture))
+         (rows (aq/aql-scan snap 1))
+         (lim-min (aq/aql-limit rows 2 (dbt/DB-I61-MIN)))
+         (r0 (car rows))
+         (p-even (nest-not-pred (aq/AqlEq 0 (dbt/DbInt 1)) 3000))
+         (p-odd (nest-not-pred (aq/AqlEq 0 (dbt/DbInt 1)) 3001))
+         (p-and (nest-and-pred (aq/AqlEq 0 (dbt/DbInt 1)) 2000))
+         (deep-plan (nest-filter-plan (aq/AqlPScan 1) 1500))
+         (enc-deep (daqp/daq-enc-pred (nest-not-pred (aq/AqlTrue) 2000))))
+    (sum-fails
+      (list (ck "dbval-cmp-ninf-lt-finite" (fx< (dbt/dbval-compare (dbt/DbReal ninf) (dbt/DbReal -1.0)) 0))
+            (ck "dbval-cmp-finite-lt-pinf" (fx< (dbt/dbval-compare (dbt/DbReal 1.0) (dbt/DbReal pinf)) 0))
+            (ck "dbval-cmp-ninf-lt-pinf" (fx< (dbt/dbval-compare (dbt/DbReal ninf) (dbt/DbReal pinf)) 0))
+            (ck "dbval-cmp-pinf-lt-nan" (fx< (dbt/dbval-compare (dbt/DbReal pinf) (dbt/DbReal nan)) 0))
+            (ck "dbval-eq-inf-distinct" (not (dbt/dbval-eq (dbt/DbReal ninf) (dbt/DbReal pinf))))
+            (ck "dbval-eq-pinf-nan-distinct" (not (dbt/dbval-eq (dbt/DbReal pinf) (dbt/DbReal nan))))
+            (ck "dbval-eq-nan-canon" (and (dbt/dbval-eq (dbt/DbReal nan) (dbt/DbReal nnan))
+                                          (equal (dbt/dbval-key-str (dbt/DbReal nan)) "R:nan")
+                                          (equal (dbt/dbval-key-str (dbt/DbReal nnan)) "R:nan")))
+            (ck "ord-range-inf-bounds" (equal inf-rng (list 1 2 3)))
+            (ck "aql-limit-i61-min-keeps-all" (fx= (len lim-min) (fx- (len rows) 2)))
+            (ck "aql-pred-eval-deep-not" (and (fx= (aq/aql-pred-eval p-even r0) 1)
+                                              (fx= (aq/aql-pred-eval p-odd r0) 0)))
+            (ck "aql-pred-eval-deep-and" (fx= (aq/aql-pred-eval p-and r0) 1))
+            (ck "aql-run-deep-plan" (match (aq/aql-run snap deep-plan) ((res/Ok rs) (fx= (len rs) (len rows))) (_ nil)))
+            (ck "daq-enc-pred-deep" (and (fx= (len enc-deep) 2001) (fx= (byte enc-deep 0) 12) (fx= (byte enc-deep 2000) 0))))
+      nil)))
+
 ;; Prints one section verdict (naming every failed check) and returns its failure count.
 (def- report ((name str) (fails (list str))) -> i64 !io
   (let ((_ (print (if (null fails) (cat "[PASS] " name) (cat "[FAIL] " name ": " (string-join fails ", "))))))
@@ -406,6 +457,7 @@
                             (report "aql joins" (test-joins))
                             (report "aql matviews" (test-matviews))
                             (report "aql multimodal" (test-multimodal))
-                            (report "sql_render (render only)" (test-sql-render)))
+                            (report "sql_render (render only)" (test-sql-render))
+                            (report "ieee754/i61/o1-stack regressions" (test-edge-and-deep)))
                       0)))
     (if (fx= total 0) (let ((_ (print "AQL_ENGINE_W10_OK"))) 0) total)))
