@@ -945,6 +945,53 @@
              (xa-umac-fmr-clr (cdr rcls) sc mode
                (cons (list 1 (car cl)) (xa-umac-fmr-xs (cdr cl) nsc (cons (list 2 (xa-umac-fw-len cl 0) nil) wk)))))))))))
 
+;; Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution.
+(def- xa-umac-fmr-sbn (bs osc nsc racc nb rest isif lenx wk)
+  (if (null bs)
+    (xa-rev-prepend racc
+      (cons (list 2 nb nil)
+        (if (and isif (pairp rest))
+          (cons (list 0 (car rest) nsc) (xa-umac-fmr-xs (cdr rest) osc (cons (list 2 lenx nil) wk)))
+          (xa-umac-fmr-xs rest nsc (cons (list 2 lenx nil) wk)))))
+    (let ((b (car bs)))
+      (if (and (pairp b) (fx= (xa-umac-fw-len b 0) 2))
+        (xa-umac-fmr-sbn (cdr bs) osc (xa-umac-fw-bind-one (car b) nsc)
+          (cons (list 2 2 nil) (cons (list 0 (nth 1 b) nsc) (cons (list 1 (car b)) racc)))
+          (fx+ nb 1) rest isif lenx wk)
+        (xa-umac-fmr-sbn (cdr bs) osc (xa-umac-fw-bind-one b nsc)
+          (cons (list 1 b) racc) (fx+ nb 1) rest isif lenx wk)))))
+
+;; Queue `if-some`/`when-some` onto the module-output resolution stack.
+(def- xa-umac-fmr-some (x isif sc wk)
+  (let ((lx (xa-umac-fw-len x 0)))
+    (if (or (fx< lx 3) (null (pairp (nth 1 x))))
+      (cons (list 1 x) wk)
+      (let ((sp (nth 1 x)) (rest (cdr (cdr x))))
+        (cond
+          ((and (symbolp (car sp)) (fx= (xa-umac-fw-len sp 0) 2))
+           (let ((bsc (xa-umac-fw-bind-one (car sp) sc)))
+             (cons (list 1 (car x)) (cons (list 1 (car sp)) (cons (list 0 (nth 1 sp) sc)
+               (cons (list 2 2 nil)
+                 (if (and isif (pairp rest))
+                   (cons (list 0 (car rest) bsc) (xa-umac-fmr-xs (cdr rest) sc (cons (list 2 lx nil) wk)))
+                   (xa-umac-fmr-xs rest bsc (cons (list 2 lx nil) wk)))))))))
+          ((fx>= (xa-umac-fw-len sp 0) 0)
+           (xa-umac-fmr-sbn sp sc sc (list (list 1 (car x))) 0 rest isif lx wk))
+          (t (cons (list 1 x) wk)))))))
+
+;; Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns.
+(def- xa-umac-fmr-ifm (x isif sc wk)
+  (let ((lx (xa-umac-fw-len x 0)))
+    (if (fx< lx 4)
+      (cons (list 1 x) wk)
+      (let ((pat (nth 1 x)) (psc (xa-umac-fw-pat-lex (nth 1 x) sc)) (rest (cdr (cdr (cdr x)))))
+        (if (null psc)
+          nil
+          (cons (list 1 (car x)) (cons (list 1 pat) (cons (list 0 (nth 2 x) sc)
+            (if (and isif (pairp rest))
+              (cons (list 0 (car rest) psc) (xa-umac-fmr-xs (cdr rest) sc (cons (list 2 lx nil) wk)))
+              (xa-umac-fmr-xs rest psc (cons (list 2 lx nil) wk)))))))))))
+
 ;; Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 (def- xa-umac-fmr-form (x hn sc wk)
   (cond
@@ -972,6 +1019,8 @@
        (cons (list 1 (car x)) (cons (list 1 (nth 1 x)) (cons (list 0 (nth 2 x) sc)
          (xa-umac-fmr-xs (cdr (cdr (cdr x))) (xa-umac-fw-bind-ps (nth 1 x) sc) (cons (list 2 (xa-umac-fw-len x 0) nil) wk)))))
        (cons (list 1 x) wk)))
+    ((or (equal hn "if-some") (equal hn "when-some")) (xa-umac-fmr-some x (equal hn "if-some") sc wk))
+    ((or (equal hn "if-match") (equal hn "when-match")) (xa-umac-fmr-ifm x (equal hn "if-match") sc wk))
     ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")) nil)
     ((equal hn "cond")
      (let ((w1 (xa-umac-fmr-clr (reverse (cdr x)) sc 0 (cons (list 2 (xa-umac-fw-len x 0) nil) wk))))

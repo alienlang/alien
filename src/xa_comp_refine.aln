@@ -174,7 +174,7 @@
 ;; Binding and clause special forms the free-variable scan models exactly: their binders extend the scope and only
 ;; their expression positions are scanned (a `case` key and a `match` pattern are data, never references).
 (def xa-ref-fv-binder-head-p (s)
-  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "case" "match" "recv-match" "cond"))
+  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "if-some" "when-some" "case" "match" "recv-match" "cond"))
 
 ;; Heads whose sub-expression the free-variable scan skips: `quote` and a vector literal, whose data are not
 ;; expressions at all (a `quasiquote` template is data too, but its holes are code: `xa-ref-qq-code`). Every other form,
@@ -321,6 +321,15 @@
       ((equal hs "let*")
        (xa-ref-fv-push-bnd-specs bs sc t tn
          (xa-ref-fv-push-inits-seq bs sc (xa-ref-fv-push-body (cdr (cdr e)) nsc rem))))
+      ((or (equal hs "if-some") (equal hs "when-some"))
+       (let* ((sbs (if (and (pairp bs) (symbolp (car bs))) (list bs) bs))
+              (snsc (xa-ref-fv-add-names sbs sc))
+              (rest (cdr (cdr e)))
+              (then-es (if (equal hs "if-some") (if (pairp rest) (list (car rest)) nil) rest))
+              (else-es (if (and (equal hs "if-some") (pairp rest)) (cdr rest) nil)))
+         (xa-ref-fv-push-bnd-specs sbs sc t tn
+           (xa-ref-fv-push-inits-seq sbs sc
+             (xa-ref-fv-push-body then-es snsc (xa-ref-fv-push-body else-es sc rem))))))
       ;; `(bind (vars) producer body...)`: the producer sees the outer scope, the body the binders as well.
       ((or (equal hs "bind") (equal hs "mv-let"))
        (xa-ref-fv-push-var-specs bs nsc tn
@@ -782,6 +791,11 @@
        (xa-ref-hy-chk-lam x (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
       ((xa-str-in hs "let" "par-let") (xa-ref-hy-chk-let-bnds (xa-nth-safe 1 x) hs (car env) rtab tn (cdr env)))
       ((equal hs "let*") (xa-ref-hy-chk-seq-bnds (xa-nth-safe 1 x) (car env) rtab tn (cdr env)))
+      ((xa-str-in hs "if-some" "when-some")
+       (let ((bs (xa-nth-safe 1 x)))
+         (if (and (pairp bs) (pairp (car bs)))
+           (xa-ref-hy-chk-seq-bnds bs (car env) rtab tn (cdr env))
+           t)))
       ((xa-str-in hs "bind" "mv-let")
        (xa-ref-hy-chk-vars (xa-nth-safe 1 x) hs (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
       (t t))))
@@ -789,8 +803,8 @@
 ;; Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
 ;; with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
 ;; parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
-;; binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
-;; inside a generic record alias's field spec nothing else did until a use expanded it.
+;; / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
+;; (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
 (def xa-ref-tp-chk-node (x hs tps rtab tn)
   (cond
     ((and (equal hs "lambda") (xa-ref-lam-form-p x))
@@ -798,6 +812,9 @@
        (and (xa-ref-tp-chk-specs (xa-nth-safe 1 x) tps rtab tn)
          (or (null (nth 0 sig)) (xa-ref-tp-chk-type (xa-ref-tp-ret-head (nth 1 sig) tn tps) tps rtab tn)))))
     ((xa-str-in hs "let" "let*" "par-let") (xa-ref-tp-chk-bnds (xa-nth-safe 1 x) tps rtab tn))
+    ((xa-str-in hs "if-some" "when-some")
+     (let ((bs (xa-nth-safe 1 x)))
+       (if (and (pairp bs) (pairp (car bs))) (xa-ref-tp-chk-bnds bs tps rtab tn) t)))
     ((xa-str-in hs "bind" "mv-let") (xa-ref-tp-chk-specs (xa-nth-safe 1 x) tps rtab tn))
     (t t)))
 
@@ -943,6 +960,14 @@
     ((equal hs "let*")
      (xa-ref-hy-push-bnd-specs (xa-nth-safe 1 x) env t tn
        (xa-ref-hy-push-seq (xa-nth-safe 1 x) env (xa-ref-tail 2 x) stk)))
+    ((xa-str-in hs "if-some" "when-some")
+     (let* ((bs0 (xa-nth-safe 1 x))
+            (sbs (if (and (pairp bs0) (symbolp (car bs0))) (list bs0) bs0))
+            (rest (xa-ref-tail 2 x))
+            (then-es (if (equal hs "if-some") (if (pairp rest) (list (car rest)) nil) rest))
+            (else-es (if (and (equal hs "if-some") (pairp rest)) (cdr rest) nil)))
+       (xa-ref-hy-push-bnd-specs sbs env t tn
+         (xa-ref-hy-push-seq sbs env then-es (xa-ref-hy-push-list else-es env stk)))))
     ((equal hs "lambda") (xa-ref-hy-push-lam x env tn stk))
     ((xa-str-in hs "bind" "mv-let")
      (let ((benv (xa-ref-hy-env-add (xa-nth-safe 1 x) env)))
@@ -1656,8 +1681,42 @@
         node
         (cons (car node) (cons (car r) (cons (nth 2 node) (xa-append-fast (cdr r) (cdr (cdr (cdr node)))))))))))
 
-;; Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
-;; own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
+;; Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
+;; still short-circuits to `else` and later initializers never see an unvalidated value.
+(def xa-ref-rw-some-bnds (bnds who rtab tnames tps bacc chg)
+  (if (null (pairp bnds))
+    (cons (reverse bacc) chg)
+    (let ((b (car bnds)))
+      (if (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2)
+               (pairp (car b)) (xa-proper-list-p (car b)) (equal (xa-list-len (car b)) 2)
+               (symbolp (car (car b))) (not (null (car (car b)))))
+        (let* ((nm (car (car b)))
+               (r (xa-ref-type-pred (nth 1 (car b)) nm rtab tnames tps who)))
+          (if (null r)
+            (xa-ref-rw-some-bnds (cdr bnds) who rtab tnames tps (cons b bacc) chg)
+            (let ((wrapped
+                    (list 'let (list (list '__xa_sv (nth 1 b)))
+                      (list 'if (list '__xa_b_null '__xa_sv)
+                        nil
+                        (list 'let (list (list (list nm (car r)) '__xa_sv))
+                          (xa-ref-mk-assert (cdr r) who nm)
+                          nm)))))
+              (xa-ref-rw-some-bnds (cdr bnds) who rtab tnames tps
+                (cons (list (list nm (car r)) wrapped) bacc) t))))
+        (xa-ref-rw-some-bnds (cdr bnds) who rtab tnames tps (cons b bacc) chg)))))
+
+;; Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+(def xa-ref-rw-some-form (node hn rtab tnames tps)
+  (if (or (null (xa-proper-list-p node)) (< (xa-list-len node) 3)
+          (null (pairp (nth 1 node))) (null (xa-proper-list-p (nth 1 node))) (null (pairp (car (nth 1 node)))))
+    node
+    (let ((r (xa-ref-rw-some-bnds (nth 1 node) hn rtab tnames tps nil nil)))
+      (if (null (cdr r))
+        node
+        (cons (car node) (cons (car r) (cdr (cdr node))))))))
+
+;; Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
+;; after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 ;; parameters in scope, which a binder's type names as the parameter, never as a refined alias.
 (def xa-ref-lam-fix (node rtab tnames tps)
   (cond
@@ -1666,6 +1725,7 @@
      (let ((hn (xa-ref-low (car node))))
        (cond
          ((xa-str-in hn "let" "let*" "par-let") (xa-ref-rw-let-form node hn rtab tnames tps))
+         ((xa-str-in hn "if-some" "when-some") (xa-ref-rw-some-form node hn rtab tnames tps))
          ((xa-str-in hn "bind" "mv-let") (xa-ref-rw-bind-form node hn rtab tnames tps))
          (t node))))
     (t node)))
@@ -1883,7 +1943,7 @@
     (t (xa-ref-has-upper-p s (fx+ i 1) n))))
 
 ;; Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
-;; 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+;; 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
 (def xa-ref-lam-head-kind (c)
   (cond
     ((or (null c) (not (symbolp c))) 0)
@@ -1891,6 +1951,7 @@
     ((eq c 'lambda) 2)
     ((or (eq c 'let) (eq c 'let*) (eq c 'par-let)) 3)
     ((or (eq c 'bind) (eq c 'mv-let)) 4)
+    ((or (eq c 'if-some) (eq c 'when-some)) 5)
     (t
      (let* ((s (str c))
             (n (len s)))
@@ -1901,6 +1962,7 @@
              ((equal hs "lambda") 2)
              ((xa-str-in hs "let" "let*" "par-let") 3)
              ((xa-str-in hs "bind" "mv-let") 4)
+             ((xa-str-in hs "if-some" "when-some") 5)
              (t 0)))
          0)))))
 
@@ -1948,6 +2010,7 @@
        (or (xa-ref-lam-binders-need-p (nth 1 x)) (xa-ref-ret-refined-p (cdr (cdr x))))))
     ((fx= hk 3) (and (pairp (cdr (cdr x))) (xa-ref-bnds-refined-p (nth 1 x))))
     ((fx= hk 4) (and (pairp (cdr (cdr x))) (pairp (cdr (cdr (cdr x)))) (xa-ref-binders-refined-p (nth 1 x))))
+    ((fx= hk 5) (and (pairp (cdr (cdr x))) (pairp (nth 1 x)) (pairp (car (nth 1 x))) (xa-ref-bnds-refined-p (nth 1 x))))
     (t nil)))
 
 ;; True when a `let` binding list holds a typed binding `((name T) init)` whose `T` may spell a refinement.
