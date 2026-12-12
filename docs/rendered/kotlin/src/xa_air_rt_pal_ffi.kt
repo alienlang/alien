@@ -264,18 +264,72 @@ private fun xaAirRtPalFfiStringsAndCleanup(): Any? {
                 "let",
                 listOf(listOf("n", "i64", 0L), listOf("found", "i64", 0L)),
                 listOf(
-                    "while",
-                    listOf("<", "n", 16777216L),
+                    "impl",
                     listOf(
-                        "if",
+                        "wasm32",
                         listOf(
-                            "==",
-                            listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", listOf("+", "p", "n")), 0L)),
-                            0L
-                        ),
-                        listOf("progn", listOf("set!", "found", 1L), listOf("break"))
+                            "let",
+                            listOf(listOf("top", "i64", listOf("shl", listOf("call", "rt_wasm_memory_size"), 16L))),
+                            listOf(
+                                "if",
+                                listOf("u>=", "p", "top"),
+                                listOf(
+                                    "progn",
+                                    listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_oob")),
+                                    listOf("ret", listOf(null))
+                                )
+                            ),
+                            listOf(
+                                "while",
+                                listOf("<", "n", 16777216L),
+                                listOf(
+                                    "if",
+                                    listOf("u>=", "n", listOf("-", "top", "p")),
+                                    listOf(
+                                        "progn",
+                                        listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_oob")),
+                                        listOf("ret", listOf(null))
+                                    )
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "==",
+                                        listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", listOf("+", "p", "n")), 0L)),
+                                        0L
+                                    ),
+                                    listOf("progn", listOf("set!", "found", 1L), listOf("break"))
+                                ),
+                                listOf("set!", "n", listOf("+", "n", 1L))
+                            )
+                        )
                     ),
-                    listOf("set!", "n", listOf("+", "n", 1L))
+                    listOf(
+                        "portable",
+                        listOf(
+                            "while",
+                            listOf("<", "n", 16777216L),
+                            listOf(
+                                "if",
+                                listOf("u<", listOf("+", "p", "n"), "p"),
+                                listOf(
+                                    "progn",
+                                    listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_ptr_ovf")),
+                                    listOf("ret", listOf(null))
+                                )
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "==",
+                                    listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", listOf("+", "p", "n")), 0L)),
+                                    0L
+                                ),
+                                listOf("progn", listOf("set!", "found", 1L), listOf("break"))
+                            ),
+                            listOf("set!", "n", listOf("+", "n", 1L))
+                        )
+                    )
                 ),
                 listOf(
                     "if",
@@ -332,6 +386,7 @@ private fun xaAirRtPalFfiStringsAndCleanup(): Any? {
                     listOf("ret", listOf(null))
                 )
             ),
+            listOf("call", "rt_ffi_ptr_add_raw", "p", "n"),
             listOf(
                 "let*",
                 listOf(
@@ -1639,6 +1694,7 @@ private fun xaAirRtPalFfiWideScalars(): Any? {
                         listOf("ret", listOf(null))
                     )
                 ),
+                listOf("call", "rt_ffi_ptr_add_raw", "addr", 8L),
                 listOf(
                     "let",
                     listOf(listOf("x", "i64", listOf("load", "i64", listOf("i64->ptr", "addr"), 0L))),
@@ -1713,6 +1769,7 @@ private fun xaAirRtPalFfiWideScalars(): Any? {
                         listOf("ret", listOf(null))
                     )
                 ),
+                listOf("call", "rt_ffi_ptr_add_raw", "addr", 8L),
                 listOf(
                     "let",
                     listOf(listOf("x", "i64", listOf("call", "rt_ffi_val_to_i64", "v"))),
@@ -1781,6 +1838,7 @@ private fun xaAirRtPalFfiWideScalars(): Any? {
                         listOf("ret", listOf(null))
                     )
                 ),
+                listOf("call", "rt_ffi_ptr_add_raw", "addr", 8L),
                 listOf(
                     "let",
                     listOf(listOf("x", "f64", listOf("load", "f64", listOf("i64->ptr", "addr"), 0L))),
@@ -1849,6 +1907,7 @@ private fun xaAirRtPalFfiWideScalars(): Any? {
                         listOf("ret", listOf(null))
                     )
                 ),
+                listOf("call", "rt_ffi_ptr_add_raw", "addr", 8L),
                 listOf(
                     "let",
                     listOf(listOf("x", "f64", listOf("call", "rt_f64_unbox", "v"))),
@@ -4338,6 +4397,8 @@ private fun xaAirRtPalFfiDotAndAllocation(): Any? {
                         listOf("ret", listOf("f", 0.0))
                     )
                 ),
+                listOf("call", "rt_ffi_ptr_add_raw", "a", listOf("shl", "n", 3L)),
+                listOf("call", "rt_ffi_ptr_add_raw", "b", listOf("shl", "n", 3L)),
                 listOf(
                     "if",
                     listOf(
@@ -4476,6 +4537,8 @@ private fun xaAirRtPalFfiDotAndAllocation(): Any? {
                         listOf("ret", listOf(null), listOf(null))
                     )
                 ),
+                listOf("call", "rt_ffi_ptr_add_raw", "a", listOf("shl", "n", 3L)),
+                listOf("call", "rt_ffi_ptr_add_raw", "b", listOf("shl", "n", 3L)),
                 listOf(
                     "if",
                     listOf(
