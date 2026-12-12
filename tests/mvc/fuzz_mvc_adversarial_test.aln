@@ -593,7 +593,10 @@
            (err-p (job/cron-schedule-make "s" "* * * * *" "bad|q" "j" "{}" 3))
            (err-p (job/cron-schedule-make "s" "* * * * *" "q" "j" (rep "x" 65537) 3))
            (err-p (job/cron-schedule-make "s" "* * * * *" "q" "j" "{}" 0))))
-    7))
+    (chk "cron-60k-comma-list-o1-stack"
+      (and (res/ok-p (job/cron-parse (cat (rep "0," 60000) "0 * * * *")))
+           (err-p (job/cron-parse (cat (rep "0," 60000) " * * * *")))))
+    8))
 
 ;; Seeded fuzz over cron-parse: random 5-token expressions never crash and valid parses evaluate cleanly.
 (def- fuzz-cron ((x i64) (n i64) (tv (vec str)) (acc i64)) -> i64

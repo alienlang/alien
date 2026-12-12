@@ -508,15 +508,17 @@
   (def class-tok-valid? ((s str)) -> bool
     (and (> (len s) 0) (class-tok-valid-go? s 0 (len s))))
 
-  ;; Copy the class tokens other than the removed token in their existing order.
-  (def- class-remove-go ((cur str) (tok str) (i i64) (n i64) (acc str)) -> str
+  ;; Copy the class tokens other than the removed token in their existing order (O(N) via !strbuf).
+  (def- class-remove-go! ((cur str) (tok str) (i i64) (n i64) (sb !strbuf)) -> str
     (cond
-      ((>= i n) acc)
-      ((jws? (byte cur i)) (class-remove-go cur tok (+ i 1) n acc))
+      ((fx>= i n) (strbuf-to-str sb))
+      ((jws? (byte cur i)) (class-remove-go! cur tok (fx+ i 1) n sb))
       (t
        (let* ((e (scan-non-ws cur i n)) (w (sub cur i e)))
-         (class-remove-go cur tok e n
-           (if (equal w tok) acc (if (= (len acc) 0) w (cat acc " " w))))))))
+         (if (equal w tok)
+           (class-remove-go! cur tok e n sb)
+           (let (((s1 !strbuf) (if (fx= (strbuf-len sb) 0) sb (strbuf-push-byte! sb 32))))
+             (class-remove-go! cur tok e n (strbuf-push-str! s1 w))))))))
 
   ;; Toggle/add/remove a class token inside an attribute string cleanly.
   (def class-update ((cur str) (op str) (tok str)) -> str
@@ -527,7 +529,7 @@
            (has-t cur)
            ((= (len cur) 0) tok)
            (t (cat cur " " tok))))
-        ((equal op "remove") (if (not has-t) cur (class-remove-go cur tok 0 (len cur) "")))
+        ((equal op "remove") (if (not has-t) cur (class-remove-go! cur tok 0 (len cur) (strbuf-new (len cur)))))
         ((equal op "toggle") (class-update cur (if has-t "remove" "add") tok))
         (t cur))))
 
@@ -724,14 +726,20 @@
         (equal vl "clearTimeout") (equal vl "clearInterval") (equal vl "queueMicrotask")
         (equal vl "requestAnimationFrame") (equal vl "addEventListener") (equal vl "window") (equal vl "globalThis")))
 
+  ;; O(1)-stack iterative scan for an if/else body (handles arbitrarily deep `if(...)if(...)...` chains).
+  (def- body-end-loop ((toks (vec JTok)) (i i64) (open i64)) -> i64
+    (if (tok-id? toks i "if")
+      (body-end-loop toks (paren-end toks (fx+ i 1)) (fx+ open 1))
+      (let ((e1 (if (tok-punc? toks i "{") (skip-block toks (fx+ i 1) 1) (generic-end toks i i 0))))
+        (cond
+          ((fx< e1 0) e1)
+          ((and (fx> open 0) (tok-id? toks e1 "else"))
+           (body-end-loop toks (fx+ e1 1) (fx- open 1)))
+          (t e1)))))
+
   ;; End of an if/else body at i: a block, an if/else chain, or a single statement; -1 if a `{` block is unterminated.
   (def body-end ((toks (vec JTok)) (i i64)) -> i64
-    (cond
-      ((tok-punc? toks i "{") (skip-block toks (+ i 1) 1))
-      ((tok-id? toks i "if")
-       (let ((e1 (body-end toks (paren-end toks (+ i 1)))))
-         (if (and (>= e1 0) (tok-id? toks e1 "else")) (body-end toks (+ e1 1)) e1)))
-      (t (generic-end toks i i 0))))
+    (body-end-loop toks i 0))
 
   ;; Scan a block; only punctuation braces nest. Set checked to return -1 on missing close brace before EOF.
   (def- block-end ((toks (vec JTok)) (pos i64) (depth i64) (checked bool)) -> i64

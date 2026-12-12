@@ -411,11 +411,14 @@
               (res/Err "ERR_STORAGE_URL: canonical URL exceeds 2048 bytes"))
              (t (res/Ok canon))))))))
 
-  (def- drop-bookmark-url ((bs (list Bookmark)) (url str)) -> (list Bookmark)
+  (def- drop-bookmark-url-go ((bs (list Bookmark)) (url str) (acc (list Bookmark))) -> (list Bookmark)
     (cond
-      ((null bs) nil)
-      ((equal (bookmark-url (car bs)) url) (drop-bookmark-url (cdr bs) url))
-      (t (cons (car bs) (drop-bookmark-url (cdr bs) url)))))
+      ((null bs) (reverse acc))
+      ((equal (bookmark-url (car bs)) url) (drop-bookmark-url-go (cdr bs) url acc))
+      (t (drop-bookmark-url-go (cdr bs) url (cons (car bs) acc)))))
+
+  (def- drop-bookmark-url ((bs (list Bookmark)) (url str)) -> (list Bookmark)
+    (drop-bookmark-url-go bs url nil))
 
   ;; Add or update a validated bookmark (capped at 1024 bookmarks).
   (def storage-bookmark-add ((st BrowserStorage) (raw-url str) (title str) (folder str) (now-ms i64))
@@ -445,12 +448,15 @@
       (browserstorage-bookmarks st)
       (filter-bm-folder (browserstorage-bookmarks st) folder)))
 
-  (def- filter-bm-folder ((bs (list Bookmark)) (folder str)) -> (list Bookmark)
+  (def- filter-bm-folder-go ((bs (list Bookmark)) (folder str) (acc (list Bookmark))) -> (list Bookmark)
     (cond
-      ((null bs) nil)
+      ((null bs) (reverse acc))
       ((equal (bookmark-folder (car bs)) folder)
-       (cons (car bs) (filter-bm-folder (cdr bs) folder)))
-      (t (filter-bm-folder (cdr bs) folder))))
+       (filter-bm-folder-go (cdr bs) folder (cons (car bs) acc)))
+      (t (filter-bm-folder-go (cdr bs) folder acc))))
+
+  (def- filter-bm-folder ((bs (list Bookmark)) (folder str)) -> (list Bookmark)
+    (filter-bm-folder-go bs folder nil))
 
   (def- find-hist-visits ((hs (list HistoryItem)) (url str)) -> i64
     (cond
@@ -458,14 +464,20 @@
       ((equal (historyitem-url (car hs)) url) (historyitem-visits (car hs)))
       (t (find-hist-visits (cdr hs) url))))
 
-  (def- drop-hist-url ((hs (list HistoryItem)) (url str)) -> (list HistoryItem)
+  (def- drop-hist-url-go ((hs (list HistoryItem)) (url str) (acc (list HistoryItem))) -> (list HistoryItem)
     (cond
-      ((null hs) nil)
-      ((equal (historyitem-url (car hs)) url) (drop-hist-url (cdr hs) url))
-      (t (cons (car hs) (drop-hist-url (cdr hs) url)))))
+      ((null hs) (reverse acc))
+      ((equal (historyitem-url (car hs)) url) (drop-hist-url-go (cdr hs) url acc))
+      (t (drop-hist-url-go (cdr hs) url (cons (car hs) acc)))))
+
+  (def- drop-hist-url ((hs (list HistoryItem)) (url str)) -> (list HistoryItem)
+    (drop-hist-url-go hs url nil))
+
+  (def- take-n-hist-go ((hs (list HistoryItem)) (n i64) (acc (list HistoryItem))) -> (list HistoryItem)
+    (if (or (null hs) (fx<= n 0)) (reverse acc) (take-n-hist-go (cdr hs) (fx- n 1) (cons (car hs) acc))))
 
   (def- take-n-hist ((hs (list HistoryItem)) (n i64)) -> (list HistoryItem)
-    (if (or (null hs) (fx<= n 0)) nil (cons (car hs) (take-n-hist (cdr hs) (fx- n 1)))))
+    (take-n-hist-go hs n nil))
 
   ;; Record a validated navigation in browser history (MRU ordered, capped at 4096 entries).
   (def storage-history-record ((st BrowserStorage) (raw-url str) (title str) (now-ms i64))
@@ -498,8 +510,9 @@
       ((ci-match-at? h i q 0 qn) t)
       (t (ci-contains? h q (fx+ i 1) lim-i qn))))
 
-  (def- search-hist-go ((hs (list HistoryItem)) (q str) (qn i64) (rem i64)) -> (list HistoryItem)
-    (if (or (null hs) (fx<= rem 0)) nil
+  (def- search-hist-go ((hs (list HistoryItem)) (q str) (qn i64) (rem i64) (acc (list HistoryItem))) -> (list HistoryItem)
+    (if (or (null hs) (fx<= rem 0))
+      (reverse acc)
       (let* ((it (car hs))
              (u-s (historyitem-url it))
              (t-s (historyitem-title it))
@@ -507,13 +520,13 @@
                       (and (fx>= (len u-s) qn) (ci-contains? u-s q 0 (fx- (len u-s) qn) qn))
                       (and (fx>= (len t-s) qn) (ci-contains? t-s q 0 (fx- (len t-s) qn) qn)))))
         (if hit
-          (cons it (search-hist-go (cdr hs) q qn (fx- rem 1)))
-          (search-hist-go (cdr hs) q qn rem)))))
+          (search-hist-go (cdr hs) q qn (fx- rem 1) (cons it acc))
+          (search-hist-go (cdr hs) q qn rem acc)))))
 
   ;; Search omnibox history (returns up to clamped max-results in MRU order).
   (def storage-history-search ((st BrowserStorage) (query str) (max-results i64)) -> (list HistoryItem)
     (let ((cap (cond ((fx< max-results 1) 1) ((fx> max-results 64) 64) (t max-results))))
-      (search-hist-go (browserstorage-history st) query (len query) cap)))
+      (search-hist-go (browserstorage-history st) query (len query) cap nil)))
 
   ;; ===========================================================================
   ;; Canonical Binary Snapshot Codec (ALST1 + IEEE CRC-32)

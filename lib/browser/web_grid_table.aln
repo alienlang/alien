@@ -544,14 +544,18 @@
     (cond ((null ks) nil) ((not (equal (car ks) "t:dark")) t) (t (has-js-state? (cdr ks)))))
 
   ;; Fast ignored-tag counter for static pages with zero JS.
+  (def- rev-append-ln ((rev (list lh/LegacyNode)) (tail (list lh/LegacyNode))) -> (list lh/LegacyNode)
+    (if (null rev) tail (rev-append-ln (cdr rev) (cons (car rev) tail))))
+
   (def count-ignored ((ns (list lh/LegacyNode)) (acc i64)) -> i64
     (if (null ns)
       acc
       (let* ((nd (car ns)) (tg (lh/legacynode-tag nd)))
         (if (equal tg "#text")
           (count-ignored (cdr ns) acc)
-          (let ((a1 (fx+ acc (if (ws/ignored-tag? tg) 1 0))))
-            (count-ignored (cdr ns) (if (ws/skip-tag? tg) a1 (count-ignored (lh/legacynode-children nd) a1))))))))
+          (let* ((a1 (fx+ acc (if (ws/ignored-tag? tg) 1 0)))
+                 (nxt (if (ws/skip-tag? tg) (cdr ns) (rev-append-ln (reverse (lh/legacynode-children nd)) (cdr ns)))))
+            (count-ignored nxt a1))))))
 
   ;; True when any inline script in ss contains non-whitespace bytes.
   (def has-nonempty-scripts? ((ss (list str))) -> bool
@@ -638,8 +642,8 @@
                  (key (cond ((fx>= cnt 4000) "") ((not (equal idv "")) idv) ((equal tg "body") "__body")
                             ((or oc? (equal tg "button") (equal tg "input") (has attrs "class")) (cat "__n" (lim/lim-i64->str nid))) (t "")))
                  (k1 (if (equal key "") keys (put keys nid key))) (c1 (if (equal key "") cnt (fx+ cnt 1)))
-                 (subr (if (ws/skip-tag? tg) (cons k1 c1) (walk-dom-keys-nojs hdoc has-oc? (lh/legacynode-children nd) k1 c1))))
-            (walk-dom-keys-nojs hdoc has-oc? (cdr ns) (car subr) (cdr subr)))))))
+                 (nxt (if (ws/skip-tag? tg) (cdr ns) (rev-append-ln (reverse (lh/legacynode-children nd)) (cdr ns)))))
+            (walk-dom-keys-nojs hdoc has-oc? nxt k1 c1))))))
 
   ;; Build a clickable-key lookup map from a list of DOM keys registered by lazy alien_browser_js.wasm.
   (def keys-to-clk ((ks (list str)) (acc (map str bool))) -> (map str bool)
