@@ -239,7 +239,18 @@
            ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 "\"t") (str i)) "\":") (str i))))
       (mk-hf-vocab (fx+ i 1) n s2))))
 
-;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety for WordPiece, BPE specials, 4,000-line tiktoken, and HF preflight.
+;; Builds n distinct special token pairs to stress bpe_special O(1)-stack BFS trie and failure-link construction.
+(def- mk-many-specials ((i i64) (n i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx>= i n) acc
+    (mk-many-specials (fx+ i 1) n (cons (cons (cat "<sp_" (str i) "_tok>") (fx+ 256 i)) acc))))
+
+;; Builds a corpus with n distinct whitespace-separated pieces to stress bpe_train O(1)-stack indexing and learning.
+(def- mk-train-corpus ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-train-corpus (fx+ i 1) n (strbuf-push-str! (strbuf-push-str! sb " w") (str i)))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety for WordPiece, BPE specials, 4,000-line tiktoken, HF preflight,
+;; 1,500-special Aho-Corasick build, and 5,000-piece BPE training.
 (def- wasm-o1-stack () -> bool
   (let* ((v (put (put (put (put (map) "[UNK]" 0) "play" 1) "##ing" 2) "!" 3))
          (wp (ok (wp/wordpiece-new v "[UNK]" 64 t)))
@@ -251,7 +262,12 @@
          (sids (ok (b/bpe-encode-with-special ms sdoc (b/AllowAll))))
          (tlines (cat (ranks 0 (strbuf-new 2048)) (mk-tiktoken-lines 0 4000 (strbuf-new 65536))))
          (tmod (ok (b/bpe-load-tiktoken tlines (pre/Raw) (b/bpe-default-limits))))
-         (hfjson (mk-hf-vocab 0 4000 (strbuf-push-str! (strbuf-new 65536) "{\"model\":{\"vocab\":{"))))
+         (hfjson (mk-hf-vocab 0 4000 (strbuf-push-str! (strbuf-new 65536) "{\"model\":{\"vocab\":{")))
+         (lim2k (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 1024 33554432 2048 33554432))
+         (base2k (ok (b/bpe-train "" 256 (pre/Raw) lim2k)))
+         (ms1500 (ok (b/bpe-with-specials base2k (mk-many-specials 0 1500 nil))))
+         (sp-hit (ok (b/bpe-encode-with-special ms1500 "<sp_1499_tok>" (b/AllowAll))))
+         (tr-mod (ok (b/bpe-train (mk-train-corpus 0 5000 (strbuf-new 40960)) 300 (pre/Gpt2) (b/bpe-default-limits)))))
     (and (check (fx= (i32-vec-len wids) 10500) "wordpiece 3500-word O(1)-stack count")
          (check (and (fx= (i32-vec-ref wids 0) 1) (fx= (i32-vec-ref wids 1) 2) (fx= (i32-vec-ref wids 2) 3)
                      (fx= (i32-vec-ref wids 10499) 3)) "wordpiece 3500-word O(1)-stack values")
@@ -259,7 +275,9 @@
          (check (and (fx= (i32-vec-ref sids 0) 97) (fx= (i32-vec-ref sids 1) 300)
                      (fx= (i32-vec-ref sids 6999) 300)) "bpe 3500-special O(1)-stack values")
          (check (fx= (len (ok (b/bpe-decode-bytes tmod (i32-vec-make 1 4999)))) 3) "bpe_wire 4000-line tiktoken O(1)-stack")
-         (check (bhg/preflight hfjson (b/bpe-default-limits)) "bpe_hf_guard 4000-entry vocab O(1)-stack"))))
+         (check (bhg/preflight hfjson (b/bpe-default-limits)) "bpe_hf_guard 4000-entry vocab O(1)-stack")
+         (check (and (fx= (i32-vec-len sp-hit) 1) (fx= (i32-vec-ref sp-hit 0) 1755)) "bpe_special 1500-special O(1)-stack")
+         (check (fx> (len (ok (b/bpe-decode-bytes tr-mod (i32-vec-make 1 256)))) 0) "bpe_train 5000-piece O(1)-stack"))))
 
 ;; Runs all cases under the same no-capabilities compile and execution path.
 (def main () -> str
