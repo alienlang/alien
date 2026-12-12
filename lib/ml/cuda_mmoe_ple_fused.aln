@@ -1040,6 +1040,12 @@
   (def- bmm ((p PlePe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> PlePe
     (emit p (string-join (list "BMM" a b (str batch) (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
 
+  ;; Emits BMM_EX a b batch m n k ta tb out-dt 1 (bf16/f16 inputs -> f32/bf16/f16 output).
+  (def- bmm-ex ((p PlePe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64)
+                (ta bool) (tb bool) (out-dt sym)) -> PlePe
+    (emit p (string-join (list "BMM_EX" a b (str batch) (str m) (str n) (str k)
+                               (if ta "1" "0") (if tb "1" "0") (str out-dt) "1") " ")))
+
   ;; Emits cuBLASLt LT_GEMM ep a b none m n k ta tb.
   (def- lt-gemm ((p PlePe) (ep str) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> PlePe
     (emit p (string-join (list "LT_GEMM" ep a b "none" (str m) (str n) (str k)
@@ -1193,7 +1199,7 @@
       (cons (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
             (cat-kspecs (list 'f32 'bf16 'f16) arch))))
 
-  ;; Builds dtype-parameterized kernel specs for dts (all 48 per-dtype kernel variants (49 total with loss-final)).
+  ;; Builds dtype-parameterized kernel specs for dts (all 63 per-dtype kernel variants, 64 total with loss-final).
   (def- cat-kspecs ((dts (list sym)) (arch str)) -> (list MmoePleKSpec)
     (if (null dts) nil
       (let ((dt (car dts)))
@@ -1224,7 +1230,11 @@
                                          (tf/mmoe-dxgate-add-dx-ptx-for arch dt) 256))
                 (if (not (eq dt 'f32))
                   (list (make-mmoeplekspec (tf/mmoe-tower01-tc-fwd-name dt)
-                                           (tf/mmoe-tower01-tc-fwd-ptx-for arch dt) 256))
+                                           (tf/mmoe-tower01-tc-fwd-ptx-for arch dt) 256)
+                        (make-mmoeplekspec (tf/mmoe-tower01-tc-fwd-train-name dt)
+                                           (tf/mmoe-tower01-tc-fwd-train-ptx-for arch dt) 256)
+                        (make-mmoeplekspec (bmt/mmoe-dymix-bmm-tc-name dt)
+                                           (bmt/mmoe-dymix-bmm-tc-ptx-for arch dt) 128))
                   nil)
                 (cat-kspecs (cdr dts) arch)))))
 
@@ -1572,12 +1582,14 @@
            (sk-wt0 (pk/mmoe-dwt0-splits dt bb tw dd))
            (p9r (if (fx> sk-wt0 1)
                   (let* ((mn (fx* tw dd))
-                         (p9a (bmm p8 (rref r-dt0p) (rref r-ymix) (fx* tt sk-wt0) tw dd (fx/ bb sk-wt0) t nil))
+                         (p9a (if (eq dt 'f32)
+                                (bmm p8 (rref r-dt0p) (rref r-ymix) (fx* tt sk-wt0) tw dd (fx/ bb sk-wt0) t nil)
+                                (bmm-ex p8 (rref r-dt0p) (rref r-ymix) (fx* tt sk-wt0) tw dd (fx/ bb sk-wt0) t nil 'f32)))
                          (r-dwt0p (last-reg p9a))
                          (p9b (alloc p9a dt (fx* tt mn) nil))
                          (r-dwt0o (last-reg p9b))
                          (p9c (klaunch p9b kids (pk/mmoe-splitk-sum-name dt) (pk/mmoe-splitk-sum-grid dt mn tt) 256
-                                       (list (cat "r:" dts ":" (rref r-dwt0p)) (cat "w:" dts ":" (rref r-dwt0o))
+                                       (list (cat "r:f32:" (rref r-dwt0p)) (cat "w:" dts ":" (rref r-dwt0o))
                                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str sk-wt0)) (cat "s:u32:" (str mn))))))
                     (cons p9c r-dwt0o))
                   (let ((p9a (bmm p8 (rref r-dt0p) (rref r-ymix) tt tw dd bb t nil)))
