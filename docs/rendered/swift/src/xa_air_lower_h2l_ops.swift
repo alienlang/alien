@@ -2480,34 +2480,35 @@ func xaAirH2lEmitF64ToInt(_ rtn: Any?, _ xOp: Any?, _ kf: Any?, _ dst: Any?, _ s
 }
 
 /// Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
-/// conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+/// conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
+/// delegating to unboxed lowering when `elidebox` hits.
 func xaAirH2lEmitF64Num(_ numOp: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
-    let src = xaAirH2lStSrc(st)
-    let wr = xaAirH2lEmitFresh("i64", "l.val.bits", [numOp], st)
-    let w = wr.0
-    let tgr = xaAirH2lEmitFresh("i64", "l.and", [["var", w], ["imm-i", 7]], wr.1)
-    let ifr = xaAirH2lEmitFresh("b1", "l.eq", [["var", tgr.0], ["imm-i", 0]], tgr.1)
-    let brf = xaAirH2lFreshBlk(ifr.1)
-    let fblk = brf.0
-    let brs = xaAirH2lFreshBlk(brf.1)
-    let sblk = brs.0
-    let brj = xaAirH2lFreshBlk(brs.1)
-    let jblk = brj.0
-    let fvr = xaAirH2lFreshVal(brj.1)
-    let f_res = fvr.0
-    let st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(ifr.0, fblk, nil, sblk, nil, src), fvr.1)
-    let st2 = xaAirH2lOpenBlk(fblk, nil, nil, st1)
-    let sr = xaAirH2lEmitFresh("i64", "l.sar", [["var", w], ["imm-i", 3]], st2)
-    let cvr = xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", [["var", sr.0]], sr.1)
-    let st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [cvr.0], src), cvr.1)
-    let st4 = xaAirH2lOpenBlk(sblk, nil, ["cold"], st3)
-    let uvr = xaAirH2lEmitFresh("f64", "call.rt", [["imm-sym", "rt_f64_unbox"], numOp], st4)
-    let st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [uvr.0], src), uvr.1)
-    let st6 = xaAirH2lOpenBlk(jblk, [[f_res, "f64", nil]], nil, st5)
-    if (dst != nil && xaSbHasP(dst, xaAirH2lStElidebox(st6)) != nil) {
-        return xaAirH2lStSetF64map(st6, xaSbPut(dst, f_res, xaAirH2lStF64map(st6)))
+    if (dst != nil && xaSbHasP(dst, xaAirH2lStElidebox(st)) != nil) {
+        return xaAirH2lEmitF64DynUnboxedEx(numOp, dst, true, st)
     } else {
-        return (xaAirH2lBoxF64To(f_res, dst, facts, attrs, st6)).1
+        let src = xaAirH2lStSrc(st)
+        let wr = xaAirH2lEmitFresh("i64", "l.val.bits", [numOp], st)
+        let w = wr.0
+        let tgr = xaAirH2lEmitFresh("i64", "l.and", [["var", w], ["imm-i", 7]], wr.1)
+        let ifr = xaAirH2lEmitFresh("b1", "l.eq", [["var", tgr.0], ["imm-i", 0]], tgr.1)
+        let brf = xaAirH2lFreshBlk(ifr.1)
+        let fblk = brf.0
+        let brs = xaAirH2lFreshBlk(brf.1)
+        let sblk = brs.0
+        let brj = xaAirH2lFreshBlk(brs.1)
+        let jblk = brj.0
+        let rvr = (dst == nil ? xaAirH2lFreshVal(brj.1) : (dst, brj.1))
+        let r_dst = rvr.0
+        let st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(ifr.0, fblk, nil, sblk, nil, src), rvr.1)
+        let st2 = xaAirH2lOpenBlk(fblk, nil, nil, st1)
+        let sr = xaAirH2lEmitFresh("i64", "l.sar", [["var", w], ["imm-i", 3]], st2)
+        let cvr = xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", [["var", sr.0]], sr.1)
+        let bxr = xaAirH2lBoxF64To(cvr.0, nil, nil, nil, cvr.1)
+        let st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [bxr.0], src), bxr.1)
+        let st4 = xaAirH2lOpenBlk(sblk, nil, ["cold"], st3)
+        let cr = xaAirH2lEmitFresh("val", "call.rt", [["imm-sym", "rt_b_f64_i64"], numOp], st4)
+        let st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [cr.0], src), cr.1)
+        return xaAirH2lOpenBlk(jblk, [[r_dst, "val", nil]], nil, st5)
     }
 }
 
@@ -3572,8 +3573,26 @@ private func xaAirH2lLowerRtNumber(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         if kfix1 != nil {
             return xaAirH2lEmitF64FromFix(nth(1, args), bConst, dst, facts, attrs, st0)
         } else if kf64 != nil {
-            let fr = xaAirH2lUnboxF64Chk(nth(1, args), true, nil, src, st0)
-            return (xaAirH2lBoxF64To(fr.0, dst, facts, attrs, fr.1)).1
+            let a1 = nth(1, args)
+            let elideD = (dst != nil && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != nil)
+            let isVar = xaAirVOpTag(a1) == "var"
+            let elideS = (isVar != nil && xaSbHasP(xaAirVOpArg1(a1), xaAirH2lStElidebox(st0)) != nil)
+            if dst == nil {
+                return st0
+            } else if (isVar != nil && !(elideD != nil) && !(elideS != nil)) {
+                let brj = xaAirH2lFreshBlk(st0)
+                let jblk = brj.0
+                let st1 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [xaAirVOpArg1(a1)], src), brj.1)
+                let st2 = xaAirH2lOpenBlk(jblk, [[dst, "val", nil]], nil, st1)
+                if uvf == nil {
+                    return st2
+                } else {
+                    return xaAirH2lStSetF64map(st2, xaSbPut(dst, uvf, xaAirH2lStF64map(st2)))
+                }
+            } else {
+                let fr = xaAirH2lUnboxF64Chk(a1, true, nil, src, st0)
+                return (xaAirH2lBoxF64To(fr.0, dst, facts, attrs, fr.1)).1
+            }
         } else if (dst != nil && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != nil) {
             return xaAirH2lEmitF64DynUnboxedEx(nth(1, args), dst, numP, st0)
         } else if numP != nil {

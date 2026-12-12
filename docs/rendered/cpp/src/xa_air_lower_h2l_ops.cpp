@@ -432,6 +432,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_h2l_lookup_unboxed_f64(auto x_op, auto st);
 [[nodiscard]] AlVal xa_air_h2l_unbox_f64_chk(auto x_op, auto known_f64, auto fail_blk, auto src, auto st);
 [[nodiscard]] AlVal xa_air_h2l_box_f64_to(auto fvar, auto dst, auto facts, auto attrs, auto st);
+[[nodiscard]] AlVal xa_air_h2l_emit_f64_dyn_unboxed_ex(auto num_op, auto dst, auto num_only_p, auto st);
 [[nodiscard]] AlVal xa_air_h2l_op_is_num_p(auto opnd, auto valtbl, auto blocks, auto kmap, auto fuel);
 [[nodiscard]] AlVal xa_air_h2l_select_num_p(auto a, auto b, auto valtbl, auto blocks, auto kmap, auto fuel);
 [[nodiscard]] AlVal xa_air_h2l_f64_const_raw(auto dsts, auto args, auto st);
@@ -5668,68 +5669,66 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
-/// conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
-[[nodiscard]] AlVal xa_air_h2l_emit_f64_num(auto num_op, auto dst, auto facts, auto attrs, auto st) {
-  const auto src = xa_air_h2l_st_src(st);
-  const auto wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(num_op), st);
-  const auto w = al_head(wr);
-  const auto tgr = xa_air_h2l_emit_fresh(
-    "i64",
-    "l.and",
-    al_list(al_list(al_sym("var"), w), al_list(al_sym("imm-i"), int64_t{7})),
-    al_tail(wr)
-  );
-  const auto ifr = xa_air_h2l_emit_fresh(
-    "b1",
-    "l.eq",
-    al_list(al_list(al_sym("var"), al_head(tgr)), al_list(al_sym("imm-i"), int64_t{0})),
-    al_tail(tgr)
-  );
-  const auto brf = xa_air_h2l_fresh_blk(al_tail(ifr));
-  const auto fblk = al_head(brf);
-  const auto brs = xa_air_h2l_fresh_blk(al_tail(brf));
-  const auto sblk = al_head(brs);
-  const auto brj = xa_air_h2l_fresh_blk(al_tail(brs));
-  const auto jblk = al_head(brj);
-  const auto fvr = xa_air_h2l_fresh_val(al_tail(brj));
-  const auto f_res = al_head(fvr);
-  const auto st1 = xa_air_h2l_close_blk(
-    xa_air_h2l_br_term(al_head(ifr), fblk, nullptr, sblk, nullptr, src),
-    al_tail(fvr)
-  );
-  const auto st2 = xa_air_h2l_open_blk(fblk, nullptr, nullptr, st1);
-  const auto sr = xa_air_h2l_emit_fresh(
-    "i64",
-    "l.sar",
-    al_list(al_list(al_sym("var"), w), al_list(al_sym("imm-i"), int64_t{3})),
-    st2
-  );
-  const auto cvr = xa_air_h2l_emit_fresh(
-    "f64",
-    "l.cvt.f64.i64",
-    al_list(al_list(al_sym("var"), al_head(sr))),
-    al_tail(sr)
-  );
-  const auto st3 = xa_air_h2l_close_blk(
-    xa_air_h2l_jump_term(jblk, al_list(al_head(cvr)), src),
-    al_tail(cvr)
-  );
-  const auto st4 = xa_air_h2l_open_blk(sblk, nullptr, al_list("cold"), st3);
-  const auto uvr = xa_air_h2l_emit_fresh(
-    "f64",
-    "call.rt",
-    al_list(al_list(al_sym("imm-sym"), "rt_f64_unbox"), num_op),
-    st4
-  );
-  const auto st5 = xa_air_h2l_close_blk(
-    xa_air_h2l_jump_term(jblk, al_list(al_head(uvr)), src),
-    al_tail(uvr)
-  );
-  const auto st6 = xa_air_h2l_open_blk(jblk, al_list(al_list(f_res, "f64", nullptr)), nullptr, st5);
-  if ((!al_is_null(dst)) && al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st6)))) {
-    return xa_air_h2l_st_set_f64map(st6, xa_sb_put(dst, f_res, xa_air_h2l_st_f64map(st6)));
+/// conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
+/// delegating to unboxed lowering when `elidebox` hits.
+[[nodiscard]] AlVal xa_air_h2l_emit_f64_num(auto num_op, auto dst, [[maybe_unused]] auto facts, [[maybe_unused]] auto attrs, auto st) {
+  if ((!al_is_null(dst)) && al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st)))) {
+    return xa_air_h2l_emit_f64_dyn_unboxed_ex(num_op, dst, true, st);
   } else {
-    return al_tail(xa_air_h2l_box_f64_to(f_res, dst, facts, attrs, st6));
+    const auto src = xa_air_h2l_st_src(st);
+    const auto wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(num_op), st);
+    const auto w = al_head(wr);
+    const auto tgr = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.and",
+      al_list(al_list(al_sym("var"), w), al_list(al_sym("imm-i"), int64_t{7})),
+      al_tail(wr)
+    );
+    const auto ifr = xa_air_h2l_emit_fresh(
+      "b1",
+      "l.eq",
+      al_list(al_list(al_sym("var"), al_head(tgr)), al_list(al_sym("imm-i"), int64_t{0})),
+      al_tail(tgr)
+    );
+    const auto brf = xa_air_h2l_fresh_blk(al_tail(ifr));
+    const auto fblk = al_head(brf);
+    const auto brs = xa_air_h2l_fresh_blk(al_tail(brf));
+    const auto sblk = al_head(brs);
+    const auto brj = xa_air_h2l_fresh_blk(al_tail(brs));
+    const auto jblk = al_head(brj);
+    const auto rvr = al_if(al_is_null(dst), [&]() { return xa_air_h2l_fresh_val(al_tail(brj)); }, [&]() { return al_cons(dst, al_tail(brj)); });
+    const auto r_dst = al_head(rvr);
+    const auto st1 = xa_air_h2l_close_blk(
+      xa_air_h2l_br_term(al_head(ifr), fblk, nullptr, sblk, nullptr, src),
+      al_tail(rvr)
+    );
+    const auto st2 = xa_air_h2l_open_blk(fblk, nullptr, nullptr, st1);
+    const auto sr = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.sar",
+      al_list(al_list(al_sym("var"), w), al_list(al_sym("imm-i"), int64_t{3})),
+      st2
+    );
+    const auto cvr = xa_air_h2l_emit_fresh(
+      "f64",
+      "l.cvt.f64.i64",
+      al_list(al_list(al_sym("var"), al_head(sr))),
+      al_tail(sr)
+    );
+    const auto bxr = xa_air_h2l_box_f64_to(al_head(cvr), nullptr, nullptr, nullptr, al_tail(cvr));
+    const auto st3 = xa_air_h2l_close_blk(
+      xa_air_h2l_jump_term(jblk, al_list(al_head(bxr)), src),
+      al_tail(bxr)
+    );
+    const auto st4 = xa_air_h2l_open_blk(sblk, nullptr, al_list("cold"), st3);
+    const auto cr = xa_air_h2l_emit_fresh(
+      "val",
+      "call.rt",
+      al_list(al_list(al_sym("imm-sym"), "rt_b_f64_i64"), num_op),
+      st4
+    );
+    const auto st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, al_list(al_head(cr)), src), al_tail(cr));
+    return xa_air_h2l_open_blk(jblk, al_list(al_list(r_dst, "val", nullptr)), nullptr, st5);
   }
 }
 
@@ -7939,8 +7938,39 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(kfix1)) {
       return xa_air_h2l_emit_f64_from_fix(al_nth(int64_t{1}, args), b_const, dst, facts, attrs, st0);
     } else if (al_truthy(kf64)) {
-      const auto fr = xa_air_h2l_unbox_f64_chk(al_nth(int64_t{1}, args), true, nullptr, src, st0);
-      return al_tail(xa_air_h2l_box_f64_to(al_head(fr), dst, facts, attrs, al_tail(fr)));
+      const auto a1 = al_nth(int64_t{1}, args);
+      const auto elide_d = al_and(
+        (!al_is_null(dst)),
+        [&]() -> AlVal {
+          return xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0));
+        }
+      );
+      const auto is_var = al_eq(xa_air_v_op_tag(a1), al_sym("var"));
+      const auto elide_s = al_and(
+        is_var,
+        [&]() -> AlVal {
+          return xa_sb_has_p(xa_air_v_op_arg1(a1), xa_air_h2l_st_elidebox(st0));
+        }
+      );
+      if (al_is_null(dst)) {
+        return st0;
+      } else if (al_truthy(is_var) && (!al_truthy(elide_d)) && (!al_truthy(elide_s))) {
+        const auto brj = xa_air_h2l_fresh_blk(st0);
+        const auto jblk = al_head(brj);
+        const auto st1 = xa_air_h2l_close_blk(
+          xa_air_h2l_jump_term(jblk, al_list(xa_air_v_op_arg1(a1)), src),
+          al_tail(brj)
+        );
+        const auto st2 = xa_air_h2l_open_blk(jblk, al_list(al_list(dst, "val", nullptr)), nullptr, st1);
+        if (al_is_null(uvf)) {
+          return st2;
+        } else {
+          return xa_air_h2l_st_set_f64map(st2, xa_sb_put(dst, uvf, xa_air_h2l_st_f64map(st2)));
+        }
+      } else {
+        const auto fr = xa_air_h2l_unbox_f64_chk(a1, true, nullptr, src, st0);
+        return al_tail(xa_air_h2l_box_f64_to(al_head(fr), dst, facts, attrs, al_tail(fr)));
+      }
     } else if ((!al_is_null(dst)) && al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0)))) {
       return xa_air_h2l_emit_f64_dyn_unboxed_ex(al_nth(int64_t{1}, args), dst, num_p, st0);
     } else if (al_truthy(num_p)) {
