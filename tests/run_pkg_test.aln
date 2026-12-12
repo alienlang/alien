@@ -606,6 +606,9 @@
       nil)
     (run-peak-live-cases repo-dir alien tmp-dir "json_mem" "tests/json_mem_test.aln" (list "--caps" "none")
       (json-mem-cases) "JSON_MEM_OK" (mem-limits 100663296 2147483648 0) (list 'o1 'o2))
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "json_mem skewed-first-element presize (GC64K)" "tests/json_mem_test.aln"
+      (list "--caps" "none") (list "sjson-encode-skewed" "json-stringify-skewed") "JSON_MEM_OK"
+      (mem-limits 100663296 536870912 0) (list 'o1gc 'o2gc))
     (run-peak-live-cases repo-dir alien tmp-dir "sse_mem" "tests/sse_mem_test.aln" (list "--caps" "none")
       (sse-mem-cases) "SSE_MEM_OK" (mem-limits 100663296 1073741824 0) (list 'o1 'o2))))
 
