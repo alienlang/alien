@@ -1,0 +1,189 @@
+;;; Pure shared validation, budget policy, and native u64 SplitMix64 primitives for Bayesian inference.
+(module bayes_limits
+  (import ml.math_pure :as m)
+  (import result :as r)
+  (export BayesLimits bayes-limits bayes-default-limits limits? cell-cap work-cap
+    in-range? as-fix fits? finite? finite-vector? positive? unit? clamp
+    GaussianTarget BayesRng make-bayesrng bayesrng-hi bayesrng-lo
+    rng-from-seed rng-next rng-fold rng-bits60 rng-unit-f64
+    rng-uniform rng-normal rng-normal-vec rng-normal-axpy axpy store! le? ge?)
+
+  ;; Includes equality without treating NaN as being ordered.
+  (def le? ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+
+  ;; Includes equality without treating NaN as being ordered.
+  (def ge? ((x f64) (y f64)) -> bool (or (f64> x y) (f64= x y)))
+
+  ;; Bounds any dense allocation and worst-case scalar work before dispatch.
+  (struct BayesLimits (max-cells int) (max-work int))
+  (type GaussianTarget (fn (f64-vec) (pair f64 f64-vec)))
+
+  ;; SplitMix64 state kept as two 32-bit fixnum limbs, bit-exact with splitmix64.c and prop/PropRng.
+  (struct BayesRng (hi i64) (lo i64))
+
+  ;; Narrows an erased reader value only after the caller validates its representation.
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Accepts only fixnums in the closed interval, before any fixnum arithmetic.
+  (def (in-range? a) ((x a) (lo int) (hi int)) -> bool
+    (and (fixnump x) (fixnump lo) (fixnump hi)
+         (let (((n i64) (narrow x))) (and (fx>= n lo) (fx<= n hi)))))
+
+  ;; Narrows a validated fixnum; returns zero for other representations.
+  (def (as-fix a) ((x a)) -> i64 (if (fixnump x) (narrow x) 0))
+
+  ;; Rejects unsupported limits without allocating any workspace.
+  (def bayes-limits ((cells int) (work int)) -> (r/Result BayesLimits str)
+    (if (and (in-range? cells 1 33554432) (in-range? work 1 1000000000))
+      (r/Ok (make-BayesLimits cells work))
+      (r/Err "bayes: invalid cell or work limit")))
+
+  ;; Supplies bounded defaults for small- and medium-dimensional inference.
+  (def bayes-default-limits () -> BayesLimits (make-BayesLimits 33554432 1000000000))
+
+  ;; Checks nominal arity/tag and both raw lanes, including hostile reader values.
+  (def (limits? a) ((raw a)) -> bool
+    (and (bayeslimits-p raw)
+         (let (((v (vec a)) (narrow raw)))
+           (and (in-range? (at v 1) 1 33554432) (in-range? (at v 2) 1 1000000000)))))
+
+  ;; Reads the validated dense-cell budget.
+  (def cell-cap ((l BayesLimits)) -> i64 (as-fix (bayeslimits-max-cells l)))
+
+  ;; Reads the validated work budget.
+  (def work-cap ((l BayesLimits)) -> i64 (as-fix (bayeslimits-max-work l)))
+
+  ;; Checks a nonnegative product before multiplication or allocation.
+  (def (fits? a b c) ((x a) (y b) (cap c)) -> bool
+    (and (fixnump x) (fixnump y) (fixnump cap)
+         (let ((u (as-fix x)) (v (as-fix y)) (k (as-fix cap)))
+           (and (fx>= u 0) (fx>= v 0) (fx>= k 0) (or (fx= v 0) (fx<= u (fx/ k v)))))))
+
+  ;; Rejects both infinities and NaN without target-specific classification.
+  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Inline finite test for hot loops: an exported def boxes its f64 argument on every call.
+  (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Visits a packed buffer without allocating per coordinate, using a BCE-friendly exit.
+  (def- finite-loop? ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fin? (f64-vec-ref v i)) (finite-loop? v (fx+ i 1) n)) (t nil)))
+
+  ;; Ensures no invalid float is passed into a numerical kernel.
+  (def finite-vector? ((v f64-vec)) -> bool (finite-loop? v 0 (len v)))
+
+  ;; Accepts only finite, strictly positive scales.
+  (def positive? ((x f64)) -> bool (and (finite? x) (f64> x 0.0)))
+
+  ;; Checks open-interval probabilities used by adaptation.
+  (def unit? ((x f64)) -> bool (and (f64> x 0.0) (f64< x 1.0)))
+
+  ;; Clamps a finite intermediate to an inclusive interval.
+  (def clamp ((x f64) (lo f64) (hi f64)) -> f64
+    (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
+
+  ;; Pack two 32-bit SplitMix64 limbs into an unboxed 64-bit u64 word.
+  (defmacro hl-u64 (h l) `(u64-or (u64-shl ,h 32) ,l))
+
+  ;; Inline Stafford-13 finalizer on a raw 64-bit SplitMix64 word via native unboxed u64 ALU.
+  (defmacro sm-mix-u64 (z)
+    `(let* ((z0# ,z)
+            (z1# (u64* (u64-xor z0# (u64-shr z0# 30)) 13787848793156543929))
+            (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931)))
+       (u64-xor z2# (u64-shr z2# 31))))
+
+  ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from top 60 output bits.
+  (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
+
+  ;; Seeds a SplitMix64 state from seed mod 2^64, bit-exact with splitmix64.c.
+  (def rng-from-seed ((seed i64)) -> BayesRng
+    (let ((z (u64 seed)))
+      (make-bayesrng (as-fix (u64-shr z 32)) (as-fix (u64-and z 4294967295)))))
+
+  ;; Advances a SplitMix64 state by one golden-gamma step modulo 2^64.
+  (def rng-next ((r BayesRng)) -> BayesRng
+    (let ((z (u64+ (hl-u64 (bayesrng-hi r) (bayesrng-lo r)) 11400714819323198485)))
+      (make-bayesrng (as-fix (u64-shr z 32)) (as-fix (u64-and z 4294967295)))))
+
+  ;; Child state k of r: Stafford-13 mixed output at step k + 1, matching prop/rng-fold bit-for-bit.
+  (def rng-fold ((r BayesRng) (k i64)) -> BayesRng
+    (let* ((z (u64+ (hl-u64 (bayesrng-hi r) (bayesrng-lo r))
+                    (u64* (u64 (+ k 1)) 11400714819323198485)))
+           (m0 (sm-mix-u64 z)))
+      (make-bayesrng (as-fix (u64-shr m0 32)) (as-fix (u64-and m0 4294967295)))))
+
+  ;; Top 60 bits of the next SplitMix64 output as a fixnum in [0, 2^60).
+  (def rng-bits60 ((s BayesRng)) -> i64
+    (as-fix (u64-shr (sm-mix-u64 (u64+ (hl-u64 (bayesrng-hi s) (bayesrng-lo s)) 11400714819323198485)) 4)))
+
+  ;; Half-open [0, 1) uniform double with 53 random bits, matching prop/rng-unit-f64 bit-for-bit.
+  (def rng-unit-f64 ((s BayesRng)) -> f64
+    (f64* (f64 (fxshr (rng-bits60 s) 7)) 1.1102230246251565e-16))
+
+  ;; Reflected uniform (1 - u) in (0, 1] for safe log/Box-Muller draws.
+  (def rng-uniform ((s BayesRng)) -> f64 (bits-unif-m (rng-bits60 s)))
+
+  ;; Draws one standard normal via Box-Muller using two consecutive SplitMix64 words.
+  (def rng-normal ((s BayesRng)) -> f64
+    (let* ((z1 (u64+ (hl-u64 (bayesrng-hi s) (bayesrng-lo s)) 11400714819323198485))
+           (z2 (u64+ z1 11400714819323198485))
+           (b1 (as-fix (u64-shr (sm-mix-u64 z1) 4)))
+           (b2 (as-fix (u64-shr (sm-mix-u64 z2) 4))))
+      (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m b1))))
+        (m/cos (f64* 6.283185307179586 (bits-unif-m b2))))))
+
+  ;; Fills normals i..n-1 in one pass using native u64 ALU while carrying fixnum limbs (h, l).
+  (def- normal-fill! ((h i64) (l i64) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec BayesRng)
+    (if (fx>= i n)
+      (cons out (make-bayesrng h l))
+      (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
+             (z2 (u64+ z1 11400714819323198485))
+             (h2 (as-fix (u64-shr z2 32))) (l2 (as-fix (u64-and z2 4294967295)))
+             (b1 (as-fix (u64-shr (sm-mix-u64 z1) 4)))
+             (b2 (as-fix (u64-shr (sm-mix-u64 z2) 4)))
+             (v (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m b1))))
+                  (m/cos (f64* 6.283185307179586 (bits-unif-m b2))))))
+        (normal-fill! h2 l2 (fx+ i 1) n (f64-vec-set out i v)))))
+
+  ;; Draws n standard normals with no per-draw allocation, advancing state by 2n words.
+  (def rng-normal-vec ((s BayesRng) (n int)) -> (pair f64-vec BayesRng)
+    (let ((m0 (if (in-range? n 1 33554432) (as-fix n) 0)))
+      (normal-fill! (bayesrng-hi s) (bayesrng-lo s) 0 m0 (f64-vec-make m0 0.0))))
+
+  ;; Fills x[i] + a * z_i for lanes i..n-1 using native u64 SplitMix64 ALU.
+  (def- normal-axpy! ((x f64-vec) (a f64) (h i64) (l i64) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec BayesRng)
+    (if (fx>= i n)
+      (cons out (make-bayesrng h l))
+      (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
+             (z2 (u64+ z1 11400714819323198485))
+             (h2 (as-fix (u64-shr z2 32))) (l2 (as-fix (u64-and z2 4294967295)))
+             (b1 (as-fix (u64-shr (sm-mix-u64 z1) 4)))
+             (b2 (as-fix (u64-shr (sm-mix-u64 z2) 4)))
+             (v (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m b1))))
+                  (m/cos (f64* 6.283185307179586 (bits-unif-m b2))))))
+        (normal-axpy! x a h2 l2 (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* a v)))))))
+
+  ;; Gaussian random-walk proposal x + a * z with one standard normal per lane, consuming two words per lane.
+  (def rng-normal-axpy ((x f64-vec) (a f64) (s BayesRng)) -> (pair f64-vec BayesRng)
+    (let ((n (len x)))
+      (normal-axpy! x a (bayesrng-hi s) (bayesrng-lo s) 0 n (f64-vec-make n 0.0))))
+
+  ;; Fills a fresh vector without contracting scalar floating-point operations.
+  (def- axpy! ((x f64-vec) (y f64-vec) (a f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (axpy! x y a (fx+ i 1) n
+        (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* a (f64-vec-ref y i)))))))
+
+  ;; Forms a linear combination for validated equal-size workspace vectors.
+  (def axpy ((x f64-vec) (y f64-vec) (a f64)) -> f64-vec
+    (let ((n (len x))) (axpy! x y a 0 n (f64-vec-make n 0.0))))
+
+  ;; Copies a validated row into a chain's or particle bank's affine output.
+  (def- store-loop! ((x f64-vec) (base i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (store-loop! x base (fx+ i 1) n (f64-vec-set out (fx+ base i) (f64-vec-ref x i)))))
+
+  ;; Copies a packed row into a preflighted affine buffer, ignoring invalid offsets.
+  (def store! ((x f64-vec) (base int) (out !f64-vec)) -> !f64-vec
+    (let ((n (len x)))
+      (if (in-range? base 0 (fx- (len out) n)) (store-loop! x (as-fix base) 0 n out) out))))

@@ -201,7 +201,8 @@
             (if (!= (and pal_flags 64) 0)  (set! out (or out 16777216))) ;; O_CLOEXEC = 0x1000000
             (if (!= (and pal_flags 128) 0) (set! out (or out 256)))      ;; O_NOFOLLOW = 0x100
             (if (!= (and pal_flags 256) 0) (set! out (or out 1048576)))  ;; O_DIRECTORY = 0x100000
-            (if (!= (and pal_flags 512) 0) (set! out (or out 2048))))    ;; O_EXCL = 0x800
+            (if (!= (and pal_flags 512) 0) (set! out (or out 2048)))     ;; O_EXCL = 0x800
+            (if (!= (and pal_flags 1024) 0) (set! out (or out 131072)))) ;; O_NOCTTY = 0x20000
           (aarch64
             (if (!= (and pal_flags 4) 0)   (set! out (or out 64)))       ;; O_CREAT = 0x40
             (if (!= (and pal_flags 8) 0)   (set! out (or out 512)))      ;; O_TRUNC = 0x200
@@ -210,7 +211,8 @@
             (if (!= (and pal_flags 64) 0)  (set! out (or out 524288)))   ;; O_CLOEXEC = 0x80000
             (if (!= (and pal_flags 128) 0) (set! out (or out 32768)))    ;; O_NOFOLLOW = 0x8000 (arm64 uapi)
             (if (!= (and pal_flags 256) 0) (set! out (or out 16384)))    ;; O_DIRECTORY = 0x4000 (arm64 uapi)
-            (if (!= (and pal_flags 512) 0) (set! out (or out 128))))     ;; O_EXCL = 0x80
+            (if (!= (and pal_flags 512) 0) (set! out (or out 128)))      ;; O_EXCL = 0x80
+            (if (!= (and pal_flags 1024) 0) (set! out (or out 256))))    ;; O_NOCTTY = 0x100
           (portable
             (if (!= (and pal_flags 4) 0)   (set! out (or out 64)))       ;; O_CREAT = 0x40
             (if (!= (and pal_flags 8) 0)   (set! out (or out 512)))      ;; O_TRUNC = 0x200
@@ -219,7 +221,8 @@
             (if (!= (and pal_flags 64) 0)  (set! out (or out 524288)))   ;; O_CLOEXEC = 0x80000
             (if (!= (and pal_flags 128) 0) (set! out (or out 131072)))   ;; O_NOFOLLOW = 0x20000
             (if (!= (and pal_flags 256) 0) (set! out (or out 65536)))    ;; O_DIRECTORY = 0x10000
-            (if (!= (and pal_flags 512) 0) (set! out (or out 128)))))    ;; O_EXCL = 0x80
+            (if (!= (and pal_flags 512) 0) (set! out (or out 128)))      ;; O_EXCL = 0x80
+            (if (!= (and pal_flags 1024) 0) (set! out (or out 256)))))   ;; O_NOCTTY = 0x100
         (ret out)))
    ))
 
@@ -1696,6 +1699,7 @@
             (if (!= (and lfl 524288) 0) (set! pfl (or pfl 64)))
             (if (!= (and lfl 32768) 0)  (set! pfl (or pfl 128)))  ;; O_NOFOLLOW (arm64)
             (if (!= (and lfl 16384) 0)  (set! pfl (or pfl 256)))  ;; O_DIRECTORY (arm64)
+            (if (!= (and lfl 256) 0)    (set! pfl (or pfl 1024))) ;; O_NOCTTY (0x100 -> Darwin 0x20000)
             (let* ((dfd i64 (if (== dirfd -100) -2 dirfd))
                    (os_fl i64 (call "rt_pal_map_open_flags" pfl))
                    (fd i64 (sext i64 (trunc i32 (call-ext-raw "openat" 3 dfd path os_fl mode)))))

@@ -8,6 +8,8 @@
 (import db.store :as st)
 (import db.wal :as wal)
 (import db.dsl :as dsl)
+;; Required by dsl/defquery-* macro expansion (supplies make-queryast).
+(import db.sql_render :as sr)
 (import db.aql :as aq)
 (import db.storage :as stor)
 

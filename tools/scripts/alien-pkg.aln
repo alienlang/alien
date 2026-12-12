@@ -1229,13 +1229,10 @@
     (t (let ((b (read-capped (spath sp (car (car ls))) budget)))
          (if (null b) (cons nil nil) (map-files sp (cdr ls) (fx- budget (len b)) (cons (cons (car (car ls)) b) acc)))))))
 
-;; The bytes of path when it is a regular file of at most cap bytes, read through one descriptor: a stat of the path
-;; refuses anything but a regular file, and any size over cap, before it is opened; the open descriptor's own size
-;; (fstat) must be at most cap, and one positioned read of that size plus one byte must return exactly that size, so a
-;; file that grows or shrinks, or reports a size its content does not have (a procfs file reports 0), is refused after
-;; at most size + 1 bytes. The descriptor is closed on every path. Every probe runs under xa-try, so a symlink loop or
-;; an unreadable directory is nil, never a crash (a path swapped to a FIFO between the stat and the open can still
-;; block the open: a local denial of service only). nil otherwise.
+;; The bytes of path when it is a regular file of at most cap bytes: pre-checks S_IFREG and size via sys-stat (so
+;; side-effectful device nodes are never opened), opens non-blocking REGONLY (O_RDONLY|O_NONBLOCK|O_NOCTTY|O_CLOEXEC
+;; + kernel AT_EMPTY_PATH S_IFREG verification, zero /proc dependency), reads exact size bytes (up to 64 MiB inclusive)
+;; with a 1-byte EOF probe, and closes the descriptor on every path. Every probe runs under xa-try (nil on error).
 (def- read-capped ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try) (m5cli/read-capped path cap))
 
 ;; True when path exists or is a (possibly dangling) symbolic link; a probe error counts as existing (fail closed).
@@ -1271,7 +1268,7 @@
              (release-checked sp args out (s/split-lines hraw))))))))
 
 ;; The release builder after the spec's scalars, optional board fields and digests are checked (before any input file is read).
-(def- release-checked ((sp Spec) (args (list str)) (out str) (hist (list str))) -> i64 (!io !fs !try)
+(def- release-checked ((sp Spec) (args (list str)) (out str) (hist (list str))) -> i64 (!io !fs !exec !try)
   (let ((bi (bad-ints sp (release-ints))) (bo (bad-opt-board sp (opt-board-ints)))
         (bd (bad-digests sp (list "aosp1" "aosbs1" "aosn1" "aosd1" "aosh1"))))
     (cond
@@ -1452,7 +1449,7 @@
         (t (res/Ok t))))))
 
 ;; The release builder over a loaded spec and its inputs.
-(def- release-from ((sp Spec) (in RelIn) (args (list str)) (out str) (hist (list str))) -> i64 (!io !fs !try)
+(def- release-from ((sp Spec) (in RelIn) (args (list str)) (out str) (hist (list str))) -> i64 (!io !fs !exec !try)
   (let* ((bs (load-bundles (relin-bundles in) (sint sp "chunk_size") nil))
          (pi (bc/bpk-aosi1-decode (relin-aosi1 in)))
          (pw (resolve-aosp1-wire sp in))
@@ -1503,7 +1500,7 @@
 ;; projections, AOSD1 platform budget/dom=17, strict ELF64 when requested, and write the release slot.
 (def- release-companions ((sp Spec) (in RelIn) (args (list str)) (out str) (hist (list str))
                            (bs (list (pair bc/AppManifest str))) (pol bc/InitPolicy) (pw str)
-                           (keys (list Key)) (strict bool)) -> i64 (!io !fs !try)
+                           (keys (list Key)) (strict bool)) -> i64 (!io !fs !exec !try)
   (let* ((tier (sint sp "tier"))
          (dp (if (equal pw "") (res/Ok nil) (bp/bpk-decode-aosp1-wire pw)))
          (dn (if (equal (relin-aosn1-wire in) "") (res/Ok nil) (bp/bpk-decode-aosn1-wire (relin-aosn1-wire in))))
@@ -1578,7 +1575,7 @@
 
 ;; Assemble, sign, verify and write the slot image; hf is (history lines . boot-Space fingerprint).
 (def- release-write ((sp Spec) (in RelIn) (args (list str)) (out str) (bs (list (pair bc/AppManifest str))) (keys (list Key))
-                     (hf (pair (list str) str))) -> i64 (!io !fs !try)
+                     (hf (pair (list str) str))) -> i64 (!io !fs !exec !try)
   (let* ((m (spec-release sp in (app-rows bs (fx+ (len (relin-kernel in)) (len (relin-init in))) nil)))
          (uw (bc/bpk-aosu1-encode m)) (recovery (fx= (sint sp "kind") 2)) (sb (sign-doc keys (if recovery 3 2) uw))
          (size (bc/bpk-slot-size (len uw) (len sb) (len (relin-pkg in))
@@ -1602,22 +1599,17 @@
       ((fx> size (sint sp "partition_size")) (fail "slot image exceeds its partition"))
       ((res/err-p vr) (fail (res/err-err vr)))
       ((fx> (len htext) 16777216) (fail "the history output would exceed its 16 MiB reader cap; nothing was written"))
-      ((not (sh/write-atomic out img nil)) (fail "cannot write the slot output (a link, a directory or an I/O error)"))
-      ((not (history-written-p ho htext))
-       (fail "--history-out names the slot output through a link, or cannot be written; the history was not written"))
-      (t (progn (print (cat "aosu1 " (bc/bpk-hex (sha256 uw)) " slot " (bc/bpk-hex (sha256 img)) " " (str (len img)) " B")) 0)))))
+      (t
+       (let ((pub-err (if (null ho)
+                          (m5cli/publish-release-slot out img)
+                        (m5cli/publish-release-with-history out img ho htext))))
+         (if (fx> (len pub-err) 0)
+             (fail pub-err)
+           (progn (print (cat "aosu1 " (bc/bpk-hex (sha256 uw)) " slot " (bc/bpk-hex (sha256 img)) " " (str (len img)) " B")) 0)))))))
 
 ;; The total bytes of the bundles.
 (def- bundles-len ((bs (list (pair bc/AppManifest str))) (acc i64)) -> i64
   (if (null bs) acc (bundles-len (cdr bs) (fx+ acc (len (cdr (car bs)))))))
-
-;; Write the history text to ho (when given) only if ho still does not exist after the slot was written (a link to
-;; the slot output would exist by now); t when written or not requested.
-(def- history-written-p ((ho (? str)) (text str)) -> bool (!fs !try)
-  (cond
-    ((null ho) t)
-    ((taken-p ho) nil)
-    (t (sh/write-atomic ho text nil))))
 
 ;; History lines joined once with newlines, trimmed, blank lines dropped (one string-join, no prefix copying).
 (def- join-lines ((ls (list str))) -> str

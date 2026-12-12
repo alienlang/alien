@@ -807,7 +807,8 @@
          (xa-be-x64-ir-has-exact-op-p out-dead '(70 0 600))
          (xa-be-x64-ir-has-exact-op-p out-live '(70 11 600))
          (xa-be-x64-ir-has-exact-op-p out-live '(70 0 600))
-         (xa-be-x64-ir-has-exact-op-p out-bsr '(70 11 600)))))
+         (xa-be-x64-ir-has-exact-op-p out-bsr '(70 11 600))
+         (not (xa-be-x64-r11-dead-cfg-p (list '(1 0 7)) (map) nil)))))
 
 ;; Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns
 ;; `(fx-guard-ok fx-sete-ok xt-ok)` for `xa-be-x64-steady-selftest`.

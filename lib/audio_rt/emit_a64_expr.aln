@@ -1489,7 +1489,7 @@
                     (cons b3 (cons lp2 (map)))))
              (b3p (car pap)) (lp3a (car (cdr pap))) (aps (cdr (cdr pap)))
              (env1 (map-put env vn sl))
-             (ixc0 (vec/prune-ixc (map-keys (vec/csestate-ixc cs0)) (vec/csestate-ixc cs0) (cat "$" vn) (map)))
+             (ixc0 (vec/prune-ixc (map-keys (vec/csestate-ixc cs0)) (vec/csestate-ixc cs0) (vec/iexpr-var-tok vn) (map)))
              (cs-pre (vec/cse-for-enter cs0 vn n muts kregs1 ixc0 kvecs1))
              (ctx-pre (stepctx-with-nn-fv-cse
                         (cond
@@ -1497,10 +1497,10 @@
                           ((equal vn (StepCtxRec-aptr-vn ctx)) (stepctx-with-pins ctx vc2 "" (map)))
                           (t (stepctx-with-vconsts ctx vc2)))
                         nil (filter-unwritten (rm-str (StepCtxRec-fin-vars ctx) vn nil) body nil) cs-pre))
-             ;; 2. Precompute repeated loop-body `IExpr`s (`ixc`) into remaining spare GPRs
+             ;; 2. Precompute repeated loop-body `IExpr`s (`ixc`) into remaining spare GPRs (capped at `sp-g1`)
              (sp-g1 (fx- (ra/lp-free-gregs lp3a) pk-g))
              (cix (if (and (fx> sp-g1 0) (not (null (cdr cse-p))))
-                    (vec/emit-cache-iexprs b3p lp3a (cdr cse-p) ixc0
+                    (vec/emit-cache-iexprs b3p lp3a (cdr cse-p) sp-g1 ixc0
                       (lambda ((bx buf/A64Buf) (ix ir/IExpr) (d i64)) -> buf/A64Buf
                         (eval-iexpr-to bx ctx-pre env1 ix d 0)))
                     (cons b3p (cons lp3a ixc0))))
@@ -1560,7 +1560,7 @@
                          (env1 (map-put env vn sl))
                          (cs0 (vec/cse-drop-muts (StepCtxRec-cse ctx) body))
                          (muts (vec/stmts-mutated-vars body nil))
-                         (ixc0 (vec/prune-ixc (map-keys (vec/csestate-ixc cs0)) (vec/csestate-ixc cs0) (cat "$" vn) (map)))
+                         (ixc0 (vec/prune-ixc (map-keys (vec/csestate-ixc cs0)) (vec/csestate-ixc cs0) (vec/iexpr-var-tok vn) (map)))
                          (cs-b (vec/cse-for-enter cs0 vn n muts (vec/csestate-kregs cs0) ixc0 (vec/csestate-kvecs cs0)))
                          (ctx-b (stepctx-with-nn-fv-cse
                                   (if (equal vn (StepCtxRec-aptr-vn ctx))

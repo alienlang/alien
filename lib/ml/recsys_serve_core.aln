@@ -41,7 +41,8 @@
           parse-reload-request
           dlrm-cfg-to-config-map parse-dlrm-config-map
           decode-infer-bundle-raw
-          parse-bundle-manifest-meta decode-safetensors-raw-shard validate-dlrm-raw-shapes
+          parse-bundle-manifest-meta decode-safetensors-raw-shard decode-safetensors-raw-shard-checked validate-dlrm-raw-shapes
+          model-expected-dense-shapes
           dlrm-param-memory-bytes
           compile-dlrm-plan-spec compile-dlrm-tbe-plan-spec compile-dlrm-quant-plan-spec
           compile-dlrm-engine-plan-spec dlrm-resident-names model-resident-names
@@ -906,6 +907,11 @@
   (def decode-safetensors-raw-shard ((shard-bytes str) (exp-sha str)) -> (pair sym any)
     (decode-safetensors-raw-shard-impl shard-bytes exp-sha))
 
+  ;; Validates one safetensors shard with Phase-1 metadata allowlist/budget precheck before Phase-2 payload scanning.
+  (def decode-safetensors-raw-shard-checked ((shard-bytes str) (exp-sha str)
+                                             (allowlist (? (list any)))) -> (pair sym any)
+    (decode-safetensors-raw-shard-checked-impl shard-bytes exp-sha allowlist))
+
   ;; Parses manifest.json metadata for single-file or sharded bundles, returning (ok . (ver cfg shards-list)).
   (def parse-bundle-manifest-meta ((manifest-str str)) -> (pair sym any)
     (parse-bundle-manifest-meta-impl manifest-str))
@@ -1375,6 +1381,91 @@
                         (check-mlp-req-loop shapes "head" 0 (fx+ (fx* 2 d) (hstuservecfg-num-dense cfg))
                                             (append (hstuservecfg-head-dims cfg) (list 1)) (cdr rl)))))
              (if (eq (car rh) 'err) rh (finish-shape-check shapes (car (cdr rh))))))))))
+
+  ;; Adds expected MLP dense weight and optional bias shapes for prefix.0..k-1 into acc.
+  (def- expected-mlp-dense-loop ((prefix str) (idx i64) (in-dim i64) (layers (list i64))
+                                 (acc (map str (list i64)))) -> (map str (list i64))
+    (if (null layers)
+      acc
+      (let* ((out-dim (car layers))
+             (wk (cat "dense." prefix "." (str idx) ".w"))
+             (bk (cat "dense." prefix "." (str idx) ".b")))
+        (expected-mlp-dense-loop prefix (fx+ idx 1) out-dim (cdr layers)
+                                 (put (put acc wk (list out-dim in-dim)) bk (list out-dim))))))
+
+  ;; Adds expected MMoE expert MLP dense shapes for experts e..num-experts-1.
+  (def- expected-mmoe-experts ((cfg MmoeServeCfg) (e i64) (in-dim i64)
+                               (acc (map str (list i64)))) -> (map str (list i64))
+    (if (fx>= e (mmoeservecfg-num-experts cfg))
+      acc
+      (expected-mmoe-experts cfg (fx+ e 1) in-dim
+                             (expected-mlp-dense-loop (cat "expert." (str e)) 0 in-dim
+                                                      (mmoeservecfg-expert-dims cfg) acc))))
+
+  ;; Adds expected MMoE gate and tower dense shapes for tasks t-idx..num-tasks-1.
+  (def- expected-mmoe-tasks ((cfg MmoeServeCfg) (t-idx i64) (in-dim i64) (exp-out i64)
+                             (acc (map str (list i64)))) -> (map str (list i64))
+    (if (fx>= t-idx (mmoeservecfg-num-tasks cfg))
+      acc
+      (let* ((ne (mmoeservecfg-num-experts cfg))
+             (gk (cat "dense.gate." (str t-idx)))
+             (a1 (put (put acc (cat gk ".w") (list ne in-dim)) (cat gk ".b") (list ne)))
+             (a2 (expected-mlp-dense-loop (cat "tower." (str t-idx)) 0 exp-out
+                                          (append (mmoeservecfg-tower-dims cfg) (list 1)) a1)))
+        (expected-mmoe-tasks cfg (fx+ t-idx 1) in-dim exp-out a2))))
+
+  ;; Adds expected DCNv2 cross-layer dense shapes for layers i..n-1.
+  (def- expected-dcn-cross ((i i64) (n i64) (dim i64) (acc (map str (list i64)))) -> (map str (list i64))
+    (if (fx>= i n)
+      acc
+      (let ((pk (cat "dense.cross." (str i))))
+        (expected-dcn-cross (fx+ i 1) n dim
+                            (put (put acc (cat pk ".w") (list dim dim)) (cat pk ".b") (list dim))))))
+
+  ;; Adds expected HSTU layer dense shapes for layers l..num-layers-1.
+  (def- expected-hstu-layers ((cfg HstuServeCfg) (l i64) (acc (map str (list i64)))) -> (map str (list i64))
+    (if (fx>= l (hstuservecfg-num-layers cfg))
+      acc
+      (let* ((d (hstuservecfg-d-model cfg))
+             (hd (fx* (hstuservecfg-num-heads cfg) (hstuservecfg-head-dim cfg)))
+             (p (cat "dense.hstu." (str l)))
+             (a1 (put (put acc (cat p ".norm1.w") (list d)) (cat p ".norm1.b") (list d)))
+             (a2 (put (put a1 (cat p ".uvqk.w") (list (fx* 4 hd) d)) (cat p ".uvqk.b") (list (fx* 4 hd))))
+             (a3 (put (put a2 (cat p ".norm2.w") (list hd)) (cat p ".norm2.b") (list hd)))
+             (a4 (put (put a3 (cat p ".out.w") (list d hd)) (cat p ".out.b") (list d))))
+        (expected-hstu-layers cfg (fx+ l 1) a4))))
+
+  ;; Returns the exact allowed dense.* parameter shape map for model-type/cfg for fail-fast per-shard validation.
+  (def model-expected-dense-shapes ((model-type sym) (cfg any)) -> (map str (list i64))
+    (cond
+      ((eq model-type 'dlrm)
+       (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+              (d (rec/dlrmcfg-embedding-dim cfg))
+              (f-cnt (len (rec/dlrmcfg-table-names cfg)))
+              (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
+              (a1 (expected-mlp-dense-loop "dense_arch" 0 nd (rec/dlrmcfg-dense-arch-layers cfg) (map))))
+         (expected-mlp-dense-loop "over_arch" 0 over-in (rec/dlrmcfg-over-arch-layers cfg) a1)))
+      ((eq model-type 'mmoe)
+       (let* ((d (mmoeservecfg-emb-dim cfg))
+              (in-dim (emb-ranker-in-dim (mmoeservecfg-num-dense cfg) d (mmoeservecfg-table-names cfg)))
+              (a1 (expected-mmoe-experts cfg 0 in-dim (map))))
+         (expected-mmoe-tasks cfg 0 in-dim (last-i64 (mmoeservecfg-expert-dims cfg)) a1)))
+      ((eq model-type 'dcnv2)
+       (let* ((d (dcnservecfg-emb-dim cfg))
+              (in-dim (emb-ranker-in-dim (dcnservecfg-num-dense cfg) d (dcnservecfg-table-names cfg)))
+              (deep (dcnservecfg-deep-dims cfg))
+              (a1 (expected-dcn-cross 0 (dcnservecfg-num-cross cfg) in-dim (map)))
+              (a2 (if (null deep) a1 (expected-mlp-dense-loop "deep" 0 in-dim deep a1)))
+              (deep-out (if (null deep) in-dim (last-i64 deep)))
+              (head-in (if (eq (dcnservecfg-structure cfg) 'parallel)
+                         (if (null deep) in-dim (fx+ in-dim deep-out))
+                         deep-out)))
+         (put (put a2 "dense.head.w" (list 1 head-in)) "dense.head.b" (list 1))))
+      (t
+       (let* ((d (hstuservecfg-d-model cfg))
+              (a1 (expected-hstu-layers cfg 0 (map))))
+         (expected-mlp-dense-loop "head" 0 (fx+ (fx* 2 d) (hstuservecfg-num-dense cfg))
+                                  (append (hstuservecfg-head-dims cfg) (list 1)) a1)))))
 
   ;; Returns the ordered sparse table names whose shards a model streams into its fused TBE table.
   (def model-table-names ((model-type sym) (cfg any)) -> (list str)

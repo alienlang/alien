@@ -1331,7 +1331,7 @@
         (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m k taken (cons blk acc) changed)
         (let* ((extra (xa-append-fast (nth 1 r1) (xa-append-fast (nth 1 r2) (nth 0 m))))
                (ninsts (xa-air-brs-append-insts (xa-air-blk-insts blk) extra))
-               (nterm (xa-air-opt-loop-jump (list 'blk-ref (nth 0 r1) (nth 1 m))))
+               (nterm (xa-air-mk-term "jump" (list (list 'blk-ref (nth 0 r1) (nth 1 m))) (xa-air-term-src term) nil))
                (nblk (xa-air-mk-blk (xa-air-blk-id blk) bnm (xa-air-blk-params blk)
                        ninsts nterm (xa-air-blk-attrs blk))))
           (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m (nth 2 m) (nth 3 m) (cons nblk acc) t))))))

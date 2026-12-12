@@ -154,6 +154,59 @@ static int cmd_sample(const char *path) {
         }
     }
     free(mask); free(hist); free(logits); free(scratch); fclose(fp);
+    /* Verify zero-write greedy fast-path: double-aligned scratch untouched, NEON winner updates
+     * across vector lanes (ids 5,6,8), lowest-id ties, -0/+0 ties, sNaN/qNaN/+Inf/-Inf, and mask. */
+    {
+        const uint32_t vs[] = {1u, 3u, 4u, 7u, 8u, 9u, 17u};
+        const uint32_t bad_bits[] = {0x7FC00001u, 0x7F800001u, 0x7F800000u, 0xFF800000u};
+        ampk_sampling gs = {0.0, 0, 1.0, 0.0, 1.0, 0u};
+        _Alignas(double) uint8_t sc[12u * 17u + 3u];
+        for (size_t vi = 0; vi < sizeof(vs) / sizeof(vs[0]); vi++) {
+            uint32_t v = vs[vi];
+            float lg[17];
+            for (uint32_t k = 0; k < v; k++) lg[k] = (k == 0u) ? -0.0f : ((k == v - 1u) ? 0.0f : -1.0f);
+            memset(sc, 0xA5, sizeof(sc));
+            int32_t tok = -1;
+            ampk_err err = {0, NULL};
+            if (ampk_sample_core(lg, v, NULL, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_OK || tok != 0) {
+                fprintf(stderr, "[FAIL] greedy -0/+0 tie v=%u got tok=%d\n", v, tok);
+                return 1;
+            }
+            for (size_t b = 0; b < sizeof(sc); b++) {
+                if (sc[b] != 0xA5u) { fprintf(stderr, "[FAIL] greedy touched scratch byte %zu\n", b); return 1; }
+            }
+            if (v == 9u) {
+                float tie9[9] = {-2.0f, -1.0f, 0.5f, 1.0f, 2.0f, 5.5f, 5.5f, 3.0f, 5.5f};
+                if (ampk_sample_core(tie9, 9u, NULL, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_OK || tok != 5) {
+                    fprintf(stderr, "[FAIL] greedy vector tie at 5/6/8 got tok=%d\n", tok);
+                    return 1;
+                }
+                tie9[8] = 6.25f;
+                if (ampk_sample_core(tie9, 9u, NULL, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_OK || tok != 8) {
+                    fprintf(stderr, "[FAIL] greedy tail winner at id=8 got tok=%d\n", tok);
+                    return 1;
+                }
+                uint8_t msk[2] = {0xFFu, 0x00u}; /* masks out id 8 (non-finite on masked id must be ignored) */
+                uint32_t nanb = 0x7FC00001u;
+                memcpy(&tie9[8], &nanb, 4u);
+                if (ampk_sample_core(tie9, 9u, msk, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_OK || tok != 5) {
+                    fprintf(stderr, "[FAIL] greedy masked NaN id=8 got tok=%d\n", tok);
+                    return 1;
+                }
+            }
+            for (uint32_t pos = 0; pos < v; pos++) {
+                for (size_t bi = 0; bi < 4u; bi++) {
+                    for (uint32_t k = 0; k < v; k++) lg[k] = (float)k * 0.1f;
+                    uint32_t bits = bad_bits[bi];
+                    memcpy(&lg[pos], &bits, 4u);
+                    if (ampk_sample_core(lg, v, NULL, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_ERR_NONFINITE) {
+                        fprintf(stderr, "[FAIL] greedy missed non-finite v=%u pos=%u bi=%zu\n", v, pos, bi);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
     printf("[PASS] sampler oracle: %d vectors bit-exact with ref_sample.aln\n", count);
     return 0;
 }

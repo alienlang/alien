@@ -14,34 +14,33 @@
   (import os_boot_ops_v2 :as ops2)
 
   (export
-    read-capped u32-ok-p seq52-ok-p path-occupied-p unlink-created-file link-noclobber-p cleanup-rot-lock
-    rot-rollback-msg write-rot-bundle bq-spec-keys bq-bool-ok-p bq-print-failures
+    read-capped u32-ok-p seq52-ok-p path-occupied-p same-inode-p unlink-created-file unlink-owned-file
+    link-noclobber-p cleanup-rot-lock rot-rollback-msg write-rot-bundle publish-release-slot publish-release-with-history
+    bq-spec-keys bq-bool-ok-p bq-print-failures
     verify-entry-files-p verify-resource-files-p run-ota-stage inspect-postv1-bytes)
 
-  ;; Open path read-only and read it within cap through the descriptor (size from fstat, one read of size + 1 bytes).
+  ;; Open path with O_RDONLY|O_NONBLOCK|O_NOCTTY|O_CLOEXEC + kernel AT_EMPTY_PATH S_IFREG check (zero /proc dep),
+  ;; read exact sz bytes (supports exact 64 MiB), and probe 1 EOF byte at offset sz.
   (def- read-fd ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
-    (let* ((o (xa-try (lambda () (fd-open path 0 0)))) (fd (if (eq (at o 0) 'ok) (at o 1) -1)))
-      (if (fx< fd 0)
-          nil
+    (let* ((o (xa-try (lambda () (fd-open path 384 0)))) (fd (if (eq (at o 0) 'ok) (at o 1) -1)))
+      (if (fx< fd 0) nil
         (let* ((sz (fd-size fd))
-               (rd (if (or (fx< sz 0) (fx> sz cap)) (xa-try (lambda () (error "over cap"))) (xa-try (lambda () (fd-pread fd (fx+ sz 1) 0)))))
+               (rd (if (or (fx< sz 0) (fx> sz cap))
+                       (xa-try (lambda () (error "over cap"))) (xa-try (lambda () (fd-pread fd sz 0)))))
+               (eof (if (and (eq (at rd 0) 'ok) (fx= (len (at rd 1)) sz))
+                        (xa-try (lambda () (fd-pread fd 1 sz))) (xa-try (lambda () (error "eof skip")))))
                (closed (fd-close fd)))
-          (cond
-            ((not (eq (at rd 0) 'ok)) nil)
-            ((not (fx= closed 0)) nil)
-            ((not (fx= (len (at rd 1)) sz)) nil)
-            (t (at rd 1)))))))
+          (if (and (eq (at rd 0) 'ok) (eq (at eof 0) 'ok) (fx= closed 0)
+                   (fx= (len (at rd 1)) sz) (fx= (len (at eof 1)) 0))
+              (at rd 1) nil)))))
 
-  ;; Read regular file path within cap (clamped to BPK-STR-CAP) bytes (stat pre-check + fd-size/fd-pread); returns nil on error or oversize.
+  ;; Pre-check S_IFREG + size <= cap before open (avoids side-effectful device opens), then open non-blocking REGONLY.
   (def read-capped ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
     (let* ((lim (if (fx> cap (bc/BPK-STR-CAP)) (bc/BPK-STR-CAP) cap))
-           (st (xa-try (lambda () (sys-stat path)))))
-      (cond
-        ((not (eq (at st 0) 'ok)) nil)
-        ((null (at st 1)) nil)
-        ((not (fx= (fxand (at (at st 1) 2) 61440) 32768)) nil)
-        ((or (fx< (at (at st 1) 0) 0) (fx> (at (at st 1) 0) lim)) nil)
-        (t (read-fd path lim)))))
+           (st (if (fx< lim 0) (xa-try (lambda () (error "neg"))) (xa-try (lambda () (sys-stat path))))))
+      (if (and (eq (at st 0) 'ok) (not (null (at st 1))) (fx= (fxand (at (at st 1) 2) 61440) 32768)
+               (fx>= (at (at st 1) 0) 0) (fx<= (at (at st 1) 0) lim))
+          (read-fd path lim) nil)))
 
   ;; True when v is within unsigned 32-bit range [0, 4294967295].
   (def u32-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4294967295)))
@@ -49,28 +48,39 @@
   ;; True when v is within the 52-bit release_seq range [0, 4503599627370495].
   (def seq52-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4503599627370495)))
 
-  ;; True when path p already exists (any entry type, including dangling or looping symlinks) via no-follow sys-lstat,
-  ;; failing closed (t) on probe errors.
+  ;; True when path p exists (including dangling/looping symlinks) via no-follow sys-lstat; fails closed (t) on error.
   (def path-occupied-p ((p str)) -> bool (!fs-ro !try)
-    (let ((st (xa-try (lambda () (sys-lstat p)))))
-      (or (not (eq (at st 0) 'ok)) (not (null (at st 1))))))
+    (let ((st (xa-try (lambda () (sys-lstat p))))) (or (not (eq (at st 0) 'ok)) (not (null (at st 1))))))
 
-  ;; Safely unlink a regular file created by this invocation without following symlinks or touching directories:
-  ;; verifies S_IFREG (0100000 = 32768) via sys-lstat before `rm -f --` and confirms absence via sys-lstat after.
-  ;; Returns 0 on verified absence/removal, 1 if non-regular or removal failed.
+  ;; Query "dev:ino\n" of path p without following symlinks via coreutils stat, or "" on error.
+  (def- path-dev-ino ((p str)) -> str (!exec !try)
+    (let ((r (xa-try (lambda () (sh/exec-cmd (list "stat" "-c" "%d:%i" "--" p) "")))))
+      (if (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0)) (at (at r 1) 1) "")))
+
+  ;; True when dst exists (no symlink follow) with the exact same (st_dev, st_ino) as staged file src.
+  (def same-inode-p ((src str) (dst str)) -> bool (!exec !try)
+    (let ((a (path-dev-ino src)) (b (path-dev-ino dst))) (and (fx> (len a) 0) (equal a b))))
+
+  ;; Safely unlink a staging regular file inside our lock directory (verifies S_IFREG via sys-lstat).
   (def unlink-created-file ((p str)) -> i64 (!fs-ro !exec !try)
-    (let ((r (xa-try
-               (lambda ()
-                 (let ((st (sys-lstat p)))
-                   (cond
-                     ((null st) 0)
-                     ((not (fx= (fxand (at st 2) 61440) 32768)) 1)
-                     ((and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" p) "") 0) 0) (null (sys-lstat p))) 0)
-                     (t 1)))))))
+    (let ((r (xa-try (lambda ()
+                       (let ((st (sys-lstat p)))
+                         (cond ((null st) 0) ((not (fx= (fxand (at st 2) 61440) 32768)) 1)
+                               ((and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" p) "") 0) 0) (null (sys-lstat p))) 0)
+                               (t 1)))))))
       (if (eq (at r 0) 'ok) (at r 1) 1)))
 
-  ;; Non-recursive exact-destination no-clobber link (`ln -T`: treats dst strictly as a normal file like link(2),
-  ;; returning EEXIST on any pre-existing file, directory, or symlink-to-directory rather than linking into a directory).
+  ;; Safely unlink dst ONLY if it still matches exact (st_dev, st_ino) of staged hardlink src; never removes another writer's file.
+  (def unlink-owned-file ((dst str) (src str)) -> i64 (!fs-ro !exec !try)
+    (let ((r (xa-try (lambda ()
+                       (let ((st (sys-lstat dst)))
+                         (cond ((null st) 0) ((not (fx= (fxand (at st 2) 61440) 32768)) 1)
+                               ((not (same-inode-p src dst)) 1)
+                               ((and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" dst) "") 0) 0) (not (same-inode-p src dst))) 0)
+                               (t 1)))))))
+      (if (eq (at r 0) 'ok) (at r 1) 1)))
+
+  ;; Non-recursive exact-destination no-clobber link (`ln -T`: EEXIST on any file, dir, or symlink-to-dir).
   (def link-noclobber-p ((src str) (dst str)) -> bool !exec
     (fx= (at (sh/exec-cmd (list "ln" "-T" "--" src dst) "") 0) 0))
 
@@ -81,21 +91,18 @@
       (let ((r (xa-try (lambda () (at (sh/exec-cmd (list "rmdir" "--" lck) "") 0)))))
         (if (eq (at r 0) 'ok) (at r 1) 1))))
 
-  ;; Roll back a list of paths created by this invocation, checking each unlink's actual exit status.
-  (def rot-rollback-msg ((failed-dst str) (created (list str)) (ok-cnt i64) (fail-cnt i64)) -> str (!fs-ro !exec !try)
+  ;; Roll back (dst . staged-src) pairs created by this invocation, verifying exact (dev, ino) before unlink.
+  (def rot-rollback-msg ((failed-dst str) (created (list (pair str str))) (ok-cnt i64) (fail-cnt i64)) -> str (!fs-ro !exec !try)
     (cond
       ((null created)
        (if (fx= fail-cnt 0)
-           (cat "cannot publish AOSPR1 output files (ln -T failed on " failed-dst "; rolled back "
-                (str ok-cnt) " created file(s))")
-         (cat "cannot publish AOSPR1 output files (ln -T failed on " failed-dst "; INCOMPLETE rollback: removed "
-              (str ok-cnt) ", failed " (str fail-cnt) ")")))
-      ((fx= (unlink-created-file (car created)) 0)
+           (cat "cannot publish AOSPR1 output files (ln -T failed on " failed-dst "; rolled back " (str ok-cnt) " created file(s))")
+         (cat "cannot publish AOSPR1 output files (ln -T failed on " failed-dst "; INCOMPLETE rollback: removed " (str ok-cnt) ", failed " (str fail-cnt) ")")))
+      ((fx= (unlink-owned-file (car (car created)) (cdr (car created))) 0)
        (rot-rollback-msg failed-dst (cdr created) (fx+ ok-cnt 1) fail-cnt))
       (t (rot-rollback-msg failed-dst (cdr created) ok-cnt (fx+ fail-cnt 1)))))
 
-  ;; Publish the 4 rotation bundle files under an exclusive kernel-atomic mkdir lock (<out>.lck), staging inside
-  ;; the lock directory and publishing each exact destination with no-clobber `ln -T`.
+  ;; Publish the 4 rotation bundle files under an exclusive mkdir lock (<out>.lck) via no-clobber `ln -T` and inode-verified rollback.
   (def write-rot-bundle ((lck str) (p1 str) (b1 str) (p2 str) (b2 str) (p3 str) (b3 str) (p4 str) (b4 str))
       -> str (!fs !fs-ro !exec !try)
     (if (not (fx= (at (sh/exec-cmd (list "mkdir" "--" lck) "") 0) 0))
@@ -107,20 +114,68 @@
              (err (cond
                     ((not staged) "cannot publish AOSPR1 output files (staging write failed)")
                     ((not (link-noclobber-p s1 p1)) (rot-rollback-msg p1 nil 0 0))
-                    ((not (link-noclobber-p s2 p2)) (rot-rollback-msg p2 (list p1) 0 0))
-                    ((not (link-noclobber-p s3 p3)) (rot-rollback-msg p3 (list p2 p1) 0 0))
-                    ((not (link-noclobber-p s4 p4)) (rot-rollback-msg p4 (list p3 p2 p1) 0 0))
+                    ((not (link-noclobber-p s2 p2)) (rot-rollback-msg p2 (list (cons p1 s1)) 0 0))
+                    ((not (link-noclobber-p s3 p3)) (rot-rollback-msg p3 (list (cons p2 s2) (cons p1 s1)) 0 0))
+                    ((not (link-noclobber-p s4 p4)) (rot-rollback-msg p4 (list (cons p3 s3) (cons p2 s2) (cons p1 s1)) 0 0))
                     (t ""))))
         (progn (cleanup-rot-lock lck s1 s2 s3 s4) err))))
 
+  ;; Roll back `ho` via inode-checked unlink and format exact complete vs incomplete rollback diagnostic.
+  (def- hist-rollback-err ((base str) (ho str) (shf str)) -> str (!fs-ro !exec !try)
+    (if (fx= (unlink-owned-file ho shf) 0) (cat base "; rolled back --history-out")
+      (cat base "; INCOMPLETE rollback: --history-out could not be removed")))
+
+  ;; Publish slot-only output under the same cooperative `<out>.lck` mkdir lock used by `--history-out` releases
+  ;; so a slot-only release can never race or rename over a concurrent `--history-out` publication targeting `<out>`.
+  (def publish-release-slot ((out str) (img str)) -> str (!fs !fs-ro !exec !try)
+    (let ((lck (cat out ".lck")))
+      (if (not (fx= (at (sh/exec-cmd (list "mkdir" "--" lck) "") 0) 0))
+          "cannot lock --out (exclusive mkdir lock failed); nothing was written"
+        (let ((ok (sh/write-atomic out img nil)))
+          (progn (xa-try (lambda () (sh/exec-cmd (list "rmdir" "--" lck) "")))
+                 (if ok "" "cannot write the slot output (a link, a directory or an I/O error)"))))))
+
+  ;; Atomically stage slot `out` and history `ho` under ordered exclusive locks `<out>.lck` + `<ho>.lck`, link `ho`
+  ;; via no-clobber `ln -T`, verify `out != ho` by inode, commit `out` with `sys-rename`, and report rollback status.
+  (def publish-release-with-history ((out str) (img str) (ho str) (htext str)) -> str (!fs !fs-ro !exec !try)
+    (let* ((lck-h (cat ho ".lck")) (lck-o (cat out ".lck"))
+           (l1 (if (bc/bpk-bytes-lt-p lck-o lck-h) lck-o lck-h)) (l2 (if (bc/bpk-bytes-lt-p lck-o lck-h) lck-h lck-o))
+           (odir (sh/dirname out)) (s-out (sh/path-join odir (cat ".tmp.slot." (sh/rand-hex 8))))
+           (pr (xa-try (lambda () (and (sh/dir-p odir) (not (sh/symlink-p out)) (not (sh/dir-p out))
+                                       (not (sh/exists-p s-out)) (not (sh/symlink-p s-out))))))
+           (out-ok (and (eq (at pr 0) 'ok) (at pr 1))))
+      (cond
+        ((equal lck-o lck-h) "--history-out names the slot output; neither slot nor history was written")
+        ((path-occupied-p ho) "--history-out already exists (or is a link); neither slot nor history was written")
+        ((not out-ok) "cannot write the slot output (a link, a directory or missing parent); neither slot nor history was written")
+        ((not (fx= (at (sh/exec-cmd (list "mkdir" "--" l1) "") 0) 0))
+         "cannot lock output paths (exclusive mkdir lock failed); neither slot nor history was written")
+        ((not (fx= (at (sh/exec-cmd (list "mkdir" "--" l2) "") 0) 0))
+         (progn (xa-try (lambda () (sh/exec-cmd (list "rmdir" "--" l1) "")))
+                "cannot lock output paths (exclusive mkdir lock failed); neither slot nor history was written"))
+        (t
+         (let* ((shf (sh/path-join lck-h "h")) (w-out (xa-try (lambda () (bytes-write-file img s-out 420))))
+                (err (cond
+                       ((not (eq (at w-out 0) 'ok)) "cannot stage the slot output (I/O error); neither slot nor history was written")
+                       ((not (sh/write-atomic shf htext nil)) "cannot stage --history-out; neither slot nor history was written")
+                       ((not (link-noclobber-p shf ho))
+                        "--history-out already exists or cannot be published atomically (ln -T); neither slot nor history was written")
+                       ((same-inode-p shf out) (hist-rollback-err "--history-out names the slot output through a link" ho shf))
+                       ((let ((sr (xa-try (lambda () (and (not (sh/symlink-p out)) (sys-rename s-out out))))))
+                          (or (not (eq (at sr 0) 'ok)) (not (at sr 1))))
+                        (hist-rollback-err "cannot publish the slot output (rename failed)" ho shf))
+                       (t ""))))
+           (progn (xa-try (lambda () (if (sh/exists-p s-out) (sys-unlink s-out) nil))) (unlink-created-file shf)
+                  (xa-try (lambda () (sh/exec-cmd (list "rmdir" "--" l2) "")))
+                  (xa-try (lambda () (sh/exec-cmd (list "rmdir" "--" l1) ""))) err))))))
+
   ;; All 25 required keys of a `board-qual --spec <file>` report (zero aliased or hardcoded fields).
   (def bq-spec-keys () -> (list str)
-    (list "board_id" "fw_ver" "s1_ver" "tpm_profile" "qual_mode"
-          "worst_case_boot_ms" "wdt_budget_ms" "hw_wdt_max_ms" "progress_to_confirm_ok"
-          "s1_peak_mem_bytes" "payload_bytes" "board_mem_bound"
+    (list "board_id" "fw_ver" "s1_ver" "tpm_profile" "qual_mode" "worst_case_boot_ms" "wdt_budget_ms"
+          "hw_wdt_max_ms" "progress_to_confirm_ok" "s1_peak_mem_bytes" "payload_bytes" "board_mem_bound"
           "tpm_atomic_nv_ok" "nv_writes_per_boot" "max_boots" "unlock_install_nv_budget" "tpm_nv_endurance"
-          "all_resets_via_stage1" "secondary_cpu_reset_ok" "dma_reset_qualified"
-          "tcg_mor_locked" "s3_ph_disabled" "crb_retire_ok" "nor_readback_ok" "vb_enforced"))
+          "all_resets_via_stage1" "secondary_cpu_reset_ok" "dma_reset_qualified" "tcg_mor_locked"
+          "s3_ph_disabled" "crb_retire_ok" "nor_readback_ok" "vb_enforced"))
 
   ;; True when integer spec flag v is strictly 0 or 1.
   (def bq-bool-ok-p ((v i64)) -> bool (or (fx= v 0) (fx= v 1)))
@@ -159,86 +214,56 @@
       (if (res/err-p da) (fail1 (cat "AOST1 decode failed: " (res/err-err da)))
         (let* ((anc (res/ok-val da)) (pk (sg/bpk-sig-prepare anc)))
           (cond
-            ((not (fx= dcls (bc/trustanchorset-device-class anc)))
-             (fail1 "OTA --device-class does not match AOST1 trust anchor device_class"))
+            ((not (fx= dcls (bc/trustanchorset-device-class anc))) (fail1 "OTA --device-class does not match AOST1 trust anchor device_class"))
             ((res/err-p pk) (fail1 (cat "AOST1 prepare failed: " (res/err-err pk))))
-            (t (let* ((req (ops2/make-otafetchreq t dcls tier s1v (bc/trustanchorset-trust-epoch anc)
-                                                  sf rf msvn rseq rsvn rscm aosh1 ota-w rrec))
-                      (st (ops2/ops-ota-stage-aosupd1 (res/ok-val pk) (bc/trustanchorset-thr-release anc)
-                                                      (res/ok-val pk) (bc/trustanchorset-thr-recovery anc) req)))
+            (t (let* ((req (ops2/make-otafetchreq t dcls tier s1v (bc/trustanchorset-trust-epoch anc) sf rf msvn rseq rsvn rscm aosh1 ota-w rrec))
+                      (st (ops2/ops-ota-stage-aosupd1 (res/ok-val pk) (bc/trustanchorset-thr-release anc) (res/ok-val pk) (bc/trustanchorset-thr-recovery anc) req)))
                  (if (res/err-p st) (fail1 (res/err-err st))
                    (let ((su (res/ok-val st)))
-                     (print (cat "ota-stage OK rel_seq=" (str (ops2/otastagedupdate-rel-seq su))
-                                 " rel_svn=" (str (ops2/otastagedupdate-rel-svn su))
-                                 " aosu1_dig=" (bc/bpk-hex (ops2/otastagedupdate-aosu1-dig su))))
-                     0)))))))))
+                     (print (cat "ota-stage OK rel_seq=" (str (ops2/otastagedupdate-rel-seq su)) " rel_svn=" (str (ops2/otastagedupdate-rel-svn su)) " aosu1_dig=" (bc/bpk-hex (ops2/otastagedupdate-aosu1-dig su)))) 0)))))))))
 
   ;; Inspect an AOSPR1 publisher rotation certificate.
   (def- inspect-aospr1 ((b str)) -> i64 !io
     (let ((r (pi/pkg-aospr1-decode b)))
       (if (res/err-p r) (fail1 (res/err-err r))
         (let ((c (res/ok-val r)))
-          (print (cat "AOSPR1 app_id " (pi/pubrotationcert-app-id c)
-                      " rot_seq " (str (pi/pubrotationcert-rot-seq c))
-                      " device_class " (str (pi/pubrotationcert-device-class c))
-                      " lineage " (bc/bpk-hex (pi/pubrotationcert-lineage-id c))
-                      " old_pin " (bc/bpk-hex (pi/pubrotationcert-old-pub-dig c))
-                      " new_pin " (bc/bpk-hex (pi/pubrotationcert-new-pub-dig c))))
-          0))))
+          (print (cat "AOSPR1 app_id " (pi/pubrotationcert-app-id c) " rot_seq " (str (pi/pubrotationcert-rot-seq c))
+                      " device_class " (str (pi/pubrotationcert-device-class c)) " lineage " (bc/bpk-hex (pi/pubrotationcert-lineage-id c))
+                      " old_pin " (bc/bpk-hex (pi/pubrotationcert-old-pub-dig c)) " new_pin " (bc/bpk-hex (pi/pubrotationcert-new-pub-dig c)))) 0))))
 
   ;; Inspect an AOSUPD1 OTA update container (system slot + optional recovery slot) within partition cap.
   (def- inspect-aosupd1 ((b str) (cap i64)) -> i64 !io
-    (let* ((lim (if (fx> cap 0) cap (len b)))
-           (ur (bc/bpk-update-split b lim lim)))
+    (let* ((lim (if (fx> cap 0) cap (len b))) (ur (bc/bpk-update-split b lim lim)))
       (if (res/err-p ur) (fail1 (res/err-err ur))
         (let* ((sys-s (car (res/ok-val ur))) (rec-s (cdr (res/ok-val ur)))
                (sf-r (bc/bpk-slot-split sys-s lim))
-               (rf-r (if (fx= (len rec-s) 0) (res/Ok nil)
-                       (let ((rr (bc/bpk-slot-split rec-s lim)))
-                         (if (res/err-p rr) (res/Err (res/err-err rr)) (res/Ok t))))))
+               (rf-r (if (fx= (len rec-s) 0) (res/Ok nil) (let ((rr (bc/bpk-slot-split rec-s lim))) (if (res/err-p rr) (res/Err (res/err-err rr)) (res/Ok t))))))
           (cond
             ((res/err-p sf-r) (fail1 (res/err-err sf-r)))
             ((res/err-p rf-r) (fail1 (res/err-err rf-r)))
-            (t (progn
-                 (print (cat "AOSUPD1 " (str (len b)) " B sys_slot " (str (len sys-s)) " B rec_slot "
-                             (str (len rec-s)) " B sys_aosu1 "
-                             (bc/bpk-hex (sha256 (bc/slotframe-aosu1-wire (res/ok-val sf-r))))))
-                 0)))))))
+            (t (progn (print (cat "AOSUPD1 " (str (len b)) " B sys_slot " (str (len sys-s)) " B rec_slot " (str (len rec-s))
+                                  " B sys_aosu1 " (bc/bpk-hex (sha256 (bc/slotframe-aosu1-wire (res/ok-val sf-r)))))) 0)))))))
 
   ;; Inspect a 160-byte AOSUF1 UnlockMeta envelope header (MAC verification requires hardware FK).
   (def- inspect-aosuf1 ((b str)) -> i64 !io
-    (if (or (not (fx= (len b) 160)) (not (fx= (byte b 7) 1)))
-        (fail1 "AOSUF1 invalid version or length (must be 160 B, ver 1)")
-      (let* ((gen (bc/bpk-rd-u64 b 24)) (uep (bc/bpk-rd-u64 b 32)) (fails (bc/bpk-rd-u64 b 40))
-             (mf (bc/bpk-rd-u32 b 48)) (lf (bc/bpk-rd-u64 b 52))
-             (bms (bc/bpk-rd-u32 b 60)) (cms (bc/bpk-rd-u32 b 64))
-             (wipe (byte b 68)) (enr (byte b 69)) (pad (bc/bpk-rd-u16 b 70))
-             (mk (bc/bpk-rd-u32 b 72)) (ps (bc/bpk-rd-u32 b 76)) (ln (bc/bpk-rd-u32 b 80)))
-        (if (or (not (seq52-ok-p gen)) (not (seq52-ok-p uep)) (not (seq52-ok-p fails)) (not (seq52-ok-p lf))
-                (fx< mf 1) (fx> mf 1024) (fx< bms 1) (fx> bms cms)
-                (fx> wipe 1) (fx> enr 1) (not (fx= pad 0))
-                (fx< mk 64) (fx> mk 131072) (fx< ps 1) (fx> ps 32)
+    (if (or (not (fx= (len b) 160)) (not (fx= (byte b 7) 1))) (fail1 "AOSUF1 invalid version or length (must be 160 B, ver 1)")
+      (let* ((gen (bc/bpk-rd-u64 b 24)) (uep (bc/bpk-rd-u64 b 32)) (fails (bc/bpk-rd-u64 b 40)) (mf (bc/bpk-rd-u32 b 48))
+             (lf (bc/bpk-rd-u64 b 52)) (bms (bc/bpk-rd-u32 b 60)) (cms (bc/bpk-rd-u32 b 64)) (wipe (byte b 68)) (enr (byte b 69))
+             (pad (bc/bpk-rd-u16 b 70)) (mk (bc/bpk-rd-u32 b 72)) (ps (bc/bpk-rd-u32 b 76)) (ln (bc/bpk-rd-u32 b 80)))
+        (if (or (not (seq52-ok-p gen)) (not (seq52-ok-p uep)) (not (seq52-ok-p fails)) (not (seq52-ok-p lf)) (fx< mf 1) (fx> mf 1024)
+                (fx< bms 1) (fx> bms cms) (fx> wipe 1) (fx> enr 1) (not (fx= pad 0)) (fx< mk 64) (fx> mk 131072) (fx< ps 1) (fx> ps 32)
                 (not (fx= ln 1)) (fx> (fx* mk ps) 1048576))
             (fail1 "AOSUF1 header field out of range")
-          (progn
-            (print (cat "AOSUF1 160 B uuid " (bc/bpk-hex (sub b 8 24)) " gen " (str gen)
-                        " user_epoch " (str uep) " fails " (str fails) "/" (str mf)
-                        " backoff " (str bms) ".." (str cms) "ms"
-                        " enrolled " (str enr) " wipe " (str wipe)
-                        " argon2=" (str mk) "KiB/" (str ps) "p/" (str ln) "l (MAC unverified: requires hardware FK)"))
-            0)))))
+          (progn (print (cat "AOSUF1 160 B uuid " (bc/bpk-hex (sub b 8 24)) " gen " (str gen) " user_epoch " (str uep)
+                             " fails " (str fails) "/" (str mf) " backoff " (str bms) ".." (str cms) "ms"
+                             " enrolled " (str enr) " wipe " (str wipe) " argon2=" (str mk) "KiB/" (str ps) "p/" (str ln) "l (MAC unverified: requires hardware FK)")) 0)))))
 
   ;; Inspect an AOSKW1 T3-Wasm OPFS envelope header (AEAD verification requires origin WebCrypto seed).
   (def- inspect-aoskw1 ((b str)) -> i64 !io
-    (if (or (fx< (len b) 44) (not (fx= (byte b 7) 1)))
-        (fail1 "AOSKW1 invalid version or length (must be >= 44 B, ver 1)")
+    (if (or (fx< (len b) 44) (not (fx= (byte b 7) 1))) (fail1 "AOSKW1 invalid version or length (must be >= 44 B, ver 1)")
       (let ((gen (bc/bpk-rd-u64 b 8)))
-        (if (or (fx< gen 1) (not (seq52-ok-p gen)))
-            (fail1 "AOSKW1 wire generation out of 52-bit range (>= 1 required)")
-          (progn
-            (print (cat "AOSKW1 " (str (len b)) " B gen " (str gen) " nonce 12 B ct "
-                        (str (fx- (len b) 28)) " B (AEAD unverified: requires origin WebCrypto seed)"))
-            0)))))
+        (if (or (fx< gen 1) (not (seq52-ok-p gen))) (fail1 "AOSKW1 wire generation out of 52-bit range (>= 1 required)")
+          (progn (print (cat "AOSKW1 " (str (len b)) " B gen " (str gen) " nonce 12 B ct " (str (fx- (len b) 28)) " B (AEAD unverified: requires origin WebCrypto seed)")) 0)))))
 
   ;; Dispatch post-v1 artifact magic (AOSPR1, AOSUPD1, AOSUF1, AOSKW1); returns -1 if magic is not post-v1.
   (def inspect-postv1-bytes ((b str) (cap i64)) -> i64 !io
