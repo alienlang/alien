@@ -299,7 +299,7 @@
             (jacobi-sq wv norms dims (fx+ q 1) (fx+ oq n2) app)
             (let* ((op (fx* p n2))
                    (apq (self-dot8 wv op oq 0 (fxand n -8) n 0.0 0.0 0.0 0.0))
-                   (sig (if (and (f64> app 1.0e-150) (f64< app 1.0e150) (f64> aqq 1.0e-150) (f64< aqq 1.0e150))
+                   (sig (if (and (f64> app 1.0e-130) (f64< app 1.0e145) (f64> aqq 1.0e-130) (f64< aqq 1.0e145))
                           (f64> (f64* apq apq) (f64* 1.0e-30 (f64* app aqq)))
                           (f64> (if (f64< apq 0.0) (f64- 0.0 apq) apq)
                                 (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))))
@@ -385,7 +385,7 @@
             (jacobi-q wm vm norms dims (fx+ q 1) (fx+ oq rows) app)
             (let* ((op (fx* p rows))
                    (apq (self-dot8 wm op oq 0 (fxand rows -8) rows 0.0 0.0 0.0 0.0))
-                   (sig (if (and (f64> app 1.0e-150) (f64< app 1.0e150) (f64> aqq 1.0e-150) (f64< aqq 1.0e150))
+                   (sig (if (and (f64> app 1.0e-130) (f64< app 1.0e145) (f64> aqq 1.0e-130) (f64< aqq 1.0e145))
                           (f64> (f64* apq apq) (f64* 1.0e-30 (f64* app aqq)))
                           (f64> (if (f64< apq 0.0) (f64- 0.0 apq) apq)
                                 (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))))
@@ -594,28 +594,63 @@
         (qr-apply-rhs! am (slice-axpy-ext! bm1 am (fx+ colj (fx+ k 1)) (fx+ colk (fx+ k 1)) 0 tlen (f64- 0.0 w))
                        colk k rows (fx+ j 1) rhs tau))))
 
+  ;; Largest |am[soff+i]| over i in [0, n) for scale-invariant Householder fallback.
+  (def- col-max-abs ((am &f64-vec) (soff i64) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let* ((x (f64-vec-ref am (fx+ soff i))) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (col-max-abs am soff (fx+ i 1) n (if (f64> ax best) ax best)))))
+
+  ;; Squared Euclidean norm of am[soff..soff+n) / scale (overflow- and subnormal-safe).
+  (def- col-scaled-norm2 ((am &f64-vec) (soff i64) (i i64) (n i64) (scale f64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let ((s (f64/ (f64-vec-ref am (fx+ soff i)) scale)))
+        (col-scaled-norm2 am soff (fx+ i 1) n scale (f64+ acc (f64* s s))))))
+
+  ;; Writes (am[soff+i] / scale) / sv0 into vk[i] without forming an overflowing 1 / (scale * sv0).
+  (def- copy-div2-into! ((am &f64-vec) (soff i64) (i i64) (n i64) (scale f64) (sv0 f64) (vk !f64-vec)) -> !f64-vec
+    (if (fx>= i n) vk
+      (copy-div2-into! am soff (fx+ i 1) n scale sv0
+        (f64-vec-set vk i (f64/ (f64/ (f64-vec-ref am (fx+ soff i)) scale) sv0)))))
+
   ;; In-place column-major Householder QR of am (rows x cols), simultaneously applying Q^T to bm (rows x rhs).
-  ;; Copies scaled Householder vector into reusable vk for contiguous step-1 trailing column updates.
+  ;; Uses fast unscaled norm on normal columns and exact peak-scaled fallback when tn2/x0^2 approach underflow or overflow.
   (def- qr-hh-loop ((am !f64-vec) (bm !f64-vec) (taus !f64-vec) (rm !f64-vec) (vk !f64-vec)
                     (rows i64) (cols i64) (rhs i64) (k i64)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
     (if (fx>= k cols) (vec am bm taus rm)
-      (let* ((colk (fx* k rows)) (tlen (fx- (fx- rows k) 1))
-             (x0 (f64-vec-ref am (fx+ colk k)))
-             (tn2 (col-norm2 am (fx+ colk (fx+ k 1)) tlen)))
-        (if (f64= tn2 0.0)
-          (let (((rm1 !f64-vec) (f64-vec-set (copy-r-col! am colk k cols 0 rm) (fx+ (fx* k cols) k) x0)))
-            (qr-hh-loop am bm (f64-vec-set taus k 0.0) rm1 vk rows cols rhs (fx+ k 1)))
-          (let* ((nm (f64sqrt (f64+ (f64* x0 x0) tn2)))
+      (let* ((colk (fx* k rows)) (tlen (fx- (fx- rows k) 1)) (toff (fx+ colk (fx+ k 1)))
+             (x0 (f64-vec-ref am (fx+ colk k))) (x02 (f64* x0 x0))
+             (tn2 (col-norm2 am toff tlen)))
+        (if (and (f64> tn2 1.0e-290) (f64< tn2 1.0e290) (f64< x02 1.0e290))
+          (let* ((nm (f64sqrt (f64+ x02 tn2)))
                  (beta (if (f64< x0 0.0) nm (f64- 0.0 nm)))
                  (v0 (f64- x0 beta))
                  (tau (f64/ (f64- beta x0) beta))
                  (inv (f64/ 1.0 v0))
-                 ((vk1 !f64-vec) (copy-scale-into! am (fx+ colk (fx+ k 1)) 0 tlen inv vk))
-                 ((am1 !f64-vec) (copy-from0! vk1 (fx+ colk (fx+ k 1)) 0 tlen am))
+                 ((vk1 !f64-vec) (copy-scale-into! am toff 0 tlen inv vk))
+                 ((am1 !f64-vec) (copy-from0! vk1 toff 0 tlen am))
                  ((rm1 !f64-vec) (f64-vec-set (copy-r-col! am1 colk k cols 0 rm) (fx+ (fx* k cols) k) beta))
                  ((am2 !f64-vec) (qr-apply-trail! am1 vk1 k rows (fx+ k 1) cols tau))
                  ((bm1 !f64-vec) (if (fx> rhs 0) (qr-apply-rhs! am2 bm colk k rows 0 rhs tau) bm)))
-            (qr-hh-loop am2 bm1 (f64-vec-set taus k tau) rm1 vk1 rows cols rhs (fx+ k 1)))))))
+            (qr-hh-loop am2 bm1 (f64-vec-set taus k tau) rm1 vk1 rows cols rhs (fx+ k 1)))
+          (let ((tpeak (col-max-abs am toff 0 tlen 0.0)))
+            (if (f64= tpeak 0.0)
+              (let (((rm1 !f64-vec) (f64-vec-set (copy-r-col! am colk k cols 0 rm) (fx+ (fx* k cols) k) x0)))
+                (qr-hh-loop am bm (f64-vec-set taus k 0.0) rm1 vk rows cols rhs (fx+ k 1)))
+              (let* ((ax0 (if (f64< x0 0.0) (f64- 0.0 x0) x0))
+                     (scale (if (f64> ax0 tpeak) ax0 tpeak))
+                     (sx0 (f64/ x0 scale))
+                     (stn2 (col-scaled-norm2 am toff 0 tlen scale 0.0))
+                     (snm (f64sqrt (f64+ (f64* sx0 sx0) stn2)))
+                     (sbeta (if (f64< sx0 0.0) snm (f64- 0.0 snm)))
+                     (sv0 (f64- sx0 sbeta))
+                     (tau (f64/ (f64- sbeta sx0) sbeta))
+                     (beta (f64* sbeta scale))
+                     ((vk1 !f64-vec) (copy-div2-into! am toff 0 tlen scale sv0 vk))
+                     ((am1 !f64-vec) (copy-from0! vk1 toff 0 tlen am))
+                     ((rm1 !f64-vec) (f64-vec-set (copy-r-col! am1 colk k cols 0 rm) (fx+ (fx* k cols) k) beta))
+                     ((am2 !f64-vec) (qr-apply-trail! am1 vk1 k rows (fx+ k 1) cols tau))
+                     ((bm1 !f64-vec) (if (fx> rhs 0) (qr-apply-rhs! am2 bm colk k rows 0 rhs tau) bm)))
+                (qr-hh-loop am2 bm1 (f64-vec-set taus k tau) rm1 vk1 rows cols rhs (fx+ k 1)))))))))
 
   ;; Applies stored Householder reflections k=cols-1..0 backward onto column-major um (rows x rcols) in place.
   (def- qr-back-apply! ((am &f64-vec) (taus &f64-vec) (um !f64-vec) (rows i64) (rcols i64) (k i64)) -> !f64-vec

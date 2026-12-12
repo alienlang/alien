@@ -1,6 +1,8 @@
 ;;; Strict zero-caps conformance for k-means++, exact KD tree, and gradient boosting.
 (import result :as res)
 (import trees :as tml)
+(import trees_bins :as tbins)
+(import trees_hist :as thist)
 (import trees_kmeans :as km)
 (import optim :as o)
 (import stats_num :as n)
@@ -231,6 +233,68 @@
   (let ((m (unwrap (km/kmeans-fit-fixed (f64-vec-from-list (list 0.0 0.1 10.0 10.1)) 4 1 2 6000 7 nil))))
     (fx= (km/kmeans-iterations m) 6000)))
 
+;; Initializes an identity index buffer for constructing the anti-Hoare quantile fallback test.
+(def- adv-init-ids ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v (adv-init-ids (i64-vec-set v i i) (fx+ i 1) n)))
+
+;; Reads the current adversary key at position pos (unassigned entries sit above all assigned small keys).
+(def- adv-gv ((ids &i64-vec) (vals &i64-vec) (pos i64)) -> i64
+  (let* ((id (i64-vec-ref ids pos)) (x (i64-vec-ref vals id)))
+    (if (fx< x 0) (fx+ 1000000000 id) x)))
+
+;; Mirrors trees_bins hoare-scan to build an exact budget-exhausting adversarial column.
+(def- adv-hoare ((ids !i64-vec) (vals &i64-vec) (i i64) (j i64) (p i64)) -> !i64-vec
+  (cond
+    ((fx>= i j) (i64-vec-set ids (fx- (i64-vec-len ids) 1) i))
+    ((fx< (adv-gv ids vals i) p) (adv-hoare ids vals (fx+ i 1) j p))
+    ((fx> (adv-gv ids vals j) p) (adv-hoare ids vals i (fx- j 1) p))
+    (t
+     (let ((a (i64-vec-ref ids i)) (b (i64-vec-ref ids j)))
+       (adv-hoare (i64-vec-set (i64-vec-set ids i b) j a) vals (fx+ i 1) (fx- j 1) p)))))
+
+;; Assigns small keys to lo and mid across 25 steps so part-quantiles enters sort-merge on a large slice.
+(def- adv-build ((ids !i64-vec) (vals !i64-vec) (lo i64) (hi i64) (ns i64) (st i64)) -> i64-vec
+  (let ((sz (fx- hi lo)))
+    (if (or (fx>= st 25) (fx<= sz 16)) vals
+      (let* ((mid (fx+ lo (fx/ sz 2))) (id0 (i64-vec-ref ids lo)) (x0 (i64-vec-ref vals id0))
+             ((v1 !i64-vec) (if (fx< x0 0) (i64-vec-set vals id0 ns) vals))
+             (ns1 (if (fx< x0 0) (fx+ ns 1) ns))
+             (id1 (i64-vec-ref ids mid)) (x1 (i64-vec-ref v1 id1))
+             ((v2 !i64-vec) (if (fx< x1 0) (i64-vec-set v1 id1 ns1) v1))
+             (ns2 (if (fx< x1 0) (fx+ ns1 1) ns1))
+             (a (i64-vec-ref v2 id0)) (b (i64-vec-ref v2 id1)) (p (if (fx> a b) a b))
+             ((ids2 !i64-vec) (adv-hoare ids v2 lo (fx- hi 1) p))
+             (i (i64-vec-ref ids2 (fx- (i64-vec-len ids2) 1)))
+             (s (cond ((fx>= i hi) (fx- hi 1)) ((fx= i lo) (fx+ lo 1))
+                  ((and (not (fx> (adv-gv ids2 v2 i) p)) (fx< (fx+ i 1) hi)) (fx+ i 1)) (t i))))
+        (adv-build ids2 v2 s hi ns2 (fx+ st 1))))))
+
+;; Materializes adversary keys into an f64 feature vector.
+(def- adv-materialize ((vals i64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (i64-vec-ref vals i)))
+      (adv-materialize vals (fx+ i 1) n (f64-vec-set out i (f64 (if (fx< x 0) (fx+ 1000000000 i) x)))))))
+
+;; Verifies trees_bins sort-merge fallback handles adversarial budget exhaustion (O(1) Wasm32 stack)
+;; and scan-reg-exact preserves exact ascending feature tie-breaking when (score - base) + base loses 1 ULP.
+(def- bins-and-hist-edge? () -> bool
+  (let* ((n 2048)
+         (vals (adv-build (adv-init-ids (i64-vec-make (fx+ n 1) 0) 0 n) (i64-vec-make n -1) 0 n 0 0))
+         (xadv (adv-materialize vals 0 n (f64-vec-make n 0.0)))
+         (bsadv (tbins/bin-matrix xadv n 1))
+         (cuts (tbins/bins-thresholds bsadv))
+         (ok-bins (and (f64= (f64-vec-ref cuts 0) 7.0) (f64> (f64-vec-ref cuts 254) 1000000000.0)))
+         (xt (f64-vec-from-list (list 0.0 0.0  1.0 1.0  1.0 1.0)))
+         (bst (tbins/bin-matrix xt 3 2))
+         (rids (i32-vec-from-list (list 0 1 2)))
+         (g (f64sqrt (f64/ 4503599627370497.0 1.5)))
+         (h (f64* -0.5 g))
+         (grad (f64-vec-from-list (list g h h)))
+         (opts (thist/make-gbdtoptions 1 1 2 1 1.0 0.0 0.5))
+         (bt (car (thist/build-tree-reg bst grad rids 3 2 opts (f64-vec-make 3 0.0))))
+         (ok-tie (fx= (fxand (i32-vec-ref (thist/builttree-splits bt) 0) 4095) 0)))
+    (and ok-bins ok-tie)))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
   (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
@@ -241,4 +305,5 @@
     ((not (settled-fit?)) (error "fixed-budget Lloyd fit"))
     ((not (bucket-ties?)) (error "KD leaf ties and tiny radius"))
     ((not (gradient-overflow?)) (error "gradient finiteness fallback"))
+    ((not (bins-and-hist-edge?)) (error "bins sort-merge and hist tie-break"))
     (t "ALL_TESTS_PASSED")))
