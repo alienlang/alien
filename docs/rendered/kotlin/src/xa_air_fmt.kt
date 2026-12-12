@@ -5597,7 +5597,8 @@ fun xaAirOptR2PostFn(fn: Any?): Any? {
         val f0 = xaAirOptR2SplitDomEqFn(f0b)
         val f1 = xaAirR2uRounds(f0, 10L)
         val f1b = if (f1 == f0) f1 else xaAirR2jLoop(f1, 64L)
-        val f2a = xaAirOptR2PostDomFn(xaAirOptLFnCore(xaAirOptR1Sar3Fn(f1b)))
+        val f1s = xaAirOptR1Sar3Fn(f1b)
+        val f2a = xaAirOptR2PostDomFn(if (f1s == fn) f1s else xaAirOptLFnCore(f1s))
         val f2 = if (f1b == f0) f2a else xaAirOptR2MemfwdFn(xaAirOptR2Slp2Fn(f2a))
         val f2u = xaAirOptR2UnswitchLeafFn(f2)
         val f2u2 = if (f2u == f2) f2u else xaAirR2uRounds(f2u, 4L)
@@ -5606,10 +5607,11 @@ fun xaAirOptR2PostFn(fn: Any?): Any? {
         val f3 = xaAirOptR2ConstHoistFn(f2b)
         val f3u = xaAirOptUnboxTagIvFn(f3)
         val f4 = xaAirOptR2Unroll2StridedFn(f3u)
-        if (f4 == f3u) {
-            return f4
+        val f5 = if (f4 == f3u) f4 else xaAirOptR1Sar3Fn(f4)
+        if (f5 == fn) {
+            return f5
         } else {
-            return xaAirOptR1Sar3Fn(f4)
+            return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f5))
         }
     }
 }

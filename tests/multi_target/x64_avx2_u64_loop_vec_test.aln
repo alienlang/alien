@@ -150,6 +150,41 @@
     "          (murmur-fold b1 0 64 (u64 16909060))\n"
     "          (murmur-fold b1 0 200 (u64 16909060))\n"
     "          (murmur-fold b16 0 4096 (u64 16909060)))))\n"
+    "(def- stripe4-hyb ((s str) (i i64) (lim i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> (list int)\n"
+    "  (if (fx>= i lim)\n"
+    "    (list v1 v2 v3 v4)\n"
+    "    (let ((p1 11400714785074694791) (p2 14029467366897019727))\n"
+    "      (stripe4-hyb s (fx+ i 32) lim\n"
+    "        (u64* (u64-rotl (u64+ v1 (u64* (bytes-u64-at s i) p2)) 31) p1)\n"
+    "        (u64* (u64-rotl (u64+ v2 (u64* (bytes-u64-at s (fx+ i 8)) p2)) 31) p1)\n"
+    "        (u64* (u64-rotl (u64+ v3 (u64* (bytes-u64-at s (fx+ i 16)) p2)) 31) p1)\n"
+    "        (u64* (u64-rotl (u64+ v4 (u64* (bytes-u64-at s (fx+ i 24)) p2)) 31) p1)))))\n"
+    "(def- stripe4-pure ((s str) (i i64) (lim i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> (list int)\n"
+    "  (if (fx>= i lim)\n"
+    "    (list v1 v2 v3 v4)\n"
+    "    (let ((c 11400714819323198485))\n"
+    "      (stripe4-pure s (fx+ i 32) lim\n"
+    "        (u64-xor (u64-rotl (u64+ v1 (bytes-u64-at s i)) 19) c)\n"
+    "        (u64-xor (u64-rotl (u64+ v2 (bytes-u64-at s (fx+ i 8))) 19) c)\n"
+    "        (u64-xor (u64-rotl (u64+ v3 (bytes-u64-at s (fx+ i 16))) 19) c)\n"
+    "        (u64-xor (u64-rotl (u64+ v4 (bytes-u64-at s (fx+ i 24))) 19) c)))))\n"
+    "(def- run-stripe-cases () -> any\n"
+    "  (let* ((b32 (mk-buf 0 32 nil))\n"
+    "         (b128 (mk-buf 0 128 nil))\n"
+    "         (b160 (mk-buf 0 160 nil))\n"
+    "         (b256 (mk-buf 0 256 nil))\n"
+    "         (b4096 (cat (cat (cat b256 b256) (cat b256 b256)) (cat (cat b256 b256) (cat b256 b256)))))\n"
+    "    (list\n"
+    "      (stripe4-hyb b32 0 0 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-hyb b32 0 32 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-hyb b128 0 128 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-hyb b160 0 160 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-hyb b4096 0 2048 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-pure b32 0 0 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-pure b32 0 32 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-pure b128 0 128 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-pure b160 0 160 (u64 1) (u64 2) (u64 3) (u64 4))\n"
+    "      (stripe4-pure b4096 0 2048 (u64 1) (u64 2) (u64 3) (u64 4)))))\n"
     "(def- run-all () -> any\n"
     "  (let ((ns (fill-ns (i64-vec-make 22 0) '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 15 16 17 31 32 33 64 129) 0)))\n"
     "    (list\n"
@@ -162,6 +197,7 @@
     "      (nonlin-rec 0 65 (u64 123456789))\n"
     "      (dep-acc 0 65 (u64 3) (u64 17))\n"
     "      (run-murmur-cases)\n"
+    "      (run-stripe-cases)\n"
     "      (with-live-f64 65 2.5))))\n"
     "(print (run-all))\n"))
 
@@ -225,14 +261,18 @@
              (ok-m1 (any-fn-matches-p fns '("add    $0xc0," "vpsrlq" "vpor" "vzeroupper") '("vmovdqu")))
              (ok-m2 (any-fn-matches-p fns '(",4)," "vpmuludq" "vpbroadcastq" "vzeroupper") '("vmovdqu")))
              (ok-m3 (any-fn-matches-p fns '("vinserti128" "vpaddq" "vzeroupper") '("add    $0xc0," ",4)," "vmovdqu")))
-             (ok-m4 (any-fn-matches-p fns '("vmovdqu" "vpmuludq" "vextracti128" "vzeroupper") '())))
+             (ok-m4 (any-fn-matches-p fns '("vmovdqu" "vpmuludq" "vextracti128" "vzeroupper") '("ror    $0x21")))
+             (ok-m5h (any-fn-matches-p fns '("vmovdqu" "vpmuludq" "vextracti128" "ror    $0x21" "vzeroupper") '()))
+             (ok-m5p (any-fn-matches-p fns '("vmovdqu" "vinserti128" "vpaddq" "vextracti128" "vzeroupper") '("vpmuludq"))))
         (fx+ (ck ok-avx "x86-64 --out-obj emits first-class 256-bit AVX2 ymm opcodes + vzeroupper (zero legacy pmuludq/pshufb)"
                  (if ok-avx "" "missing expected 256-bit AVX2 ymm instructions or found legacy SSE"))
-             (ck (and ok-m1 ok-m2 ok-m3 ok-m4)
-                 "x86-64 --out-obj per-function proof: Mode 1 (8s+16v), Mode 2 (4s+8v), Mode 3 (Pure), Mode 4 (load-prep+fold) all fired"
+             (ck (and ok-m1 ok-m2 ok-m3 ok-m4 ok-m5h ok-m5p)
+                 "x86-64 --out-obj per-function proof: Mode 1 (8s+16v), Mode 2 (4s+8v), Mode 3 (Pure), Mode 4 (load-prep+fold), Mode 5 (5H+5P 4-lane stripe) all fired"
                  (cat (if ok-m1 "m1=OK " "m1=MISS ")
                    (cat (if ok-m2 "m2=OK " "m2=MISS ")
-                     (cat (if ok-m3 "m3=OK " "m3=MISS ") (if ok-m4 "m4=OK" "m4=MISS"))))))))))
+                     (cat (if ok-m3 "m3=OK " "m3=MISS ")
+                       (cat (if ok-m4 "m4=OK " "m4=MISS ")
+                         (cat (if ok-m5h "m5h=OK " "m5h=MISS ") (if ok-m5p "m5p=OK" "m5p=MISS"))))))))))))
 
 ;; Extra direct IR unit tests for Mode 4 load-prep+fold (counter-dep rejection & split) and GAS/encoder bounds parity.
 (def- check-ir-units-ext ((comp str)) -> i64 (!io !exec)
@@ -260,6 +300,41 @@
                               "(27 0 8) (37 8 10) (187 8 3 1 16) "
                               "(27 0 8) (37 8 10) (187 8 3 1 8) "
                               "(27 0 8) (37 8 10) (187 8 3 1 0)) nil 0 1 1)")) ""))
+         (st-5p (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args"
+                  (cat "(((5 \"l\" 9) (10 1 4096) (11 1 32) "
+                       "(27 9 12) (183 9 45) (23 9 11) (187 11 3 1 24) "
+                       "(27 8 12) (183 8 45) (23 8 11) (187 11 3 1 16) "
+                       "(27 7 12) (183 7 45) (23 7 11) (187 11 3 1 8) "
+                       "(27 6 12) (183 6 45) (23 6 11) (187 11 3 1 0)) nil nil 0 960 1)")) ""))
+         (st-5h (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args"
+                  (cat "(((5 \"l\" 9) (10 1 4096) (11 1 32) "
+                       "(37 9 13) (183 9 33) (23 9 11) (37 11 12) (187 11 3 1 24) "
+                       "(37 8 13) (183 8 33) (23 8 11) (37 11 12) (187 11 3 1 16) "
+                       "(37 7 13) (183 7 33) (23 7 11) (37 11 12) (187 11 3 1 8) "
+                       "(37 6 13) (183 6 33) (23 6 11) (37 11 12) (187 11 3 1 0)) nil nil 0 960 1)")) ""))
+         (st-xdep (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args"
+                    (cat "(((5 \"l\" 9) (10 1 4096) (11 1 32) "
+                         "(27 9 12) (183 9 45) (23 9 11) (187 11 3 1 24) "
+                         "(27 8 12) (183 8 45) (23 8 11) (187 11 3 1 16) "
+                         "(27 7 12) (183 7 45) (23 7 11) (187 11 3 1 8) "
+                         "(23 6 7) (183 6 45) (23 6 11) (187 11 3 1 0)) nil nil 0 960 1)")) ""))
+         (st-gap (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args"
+                   (cat "(((5 \"l\" 9) (10 1 4096) (11 1 32) "
+                        "(27 9 12) (183 9 45) (23 9 11) (187 11 3 1 32) "
+                        "(27 8 12) (183 8 45) (23 8 11) (187 11 3 1 16) "
+                        "(27 7 12) (183 7 45) (23 7 11) (187 11 3 1 8) "
+                        "(27 6 12) (183 6 45) (23 6 11) (187 11 3 1 0)) nil nil 0 960 1)")) ""))
+         (st-limw (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args"
+                    (cat "(((5 \"l\" 9) (22 1 2) (2 2 5 -32) (11 1 32) (3 5 -32 13) "
+                         "(27 9 12) (183 9 45) (23 9 11) (187 11 3 1 24) (27 8 12) (183 8 45) (23 8 11) (187 11 3 1 16) "
+                         "(27 7 12) (183 7 45) (23 7 11) (187 11 3 1 8) (27 6 12) (183 6 45) (23 6 11) (187 11 3 1 0)) "
+                         "((3 5 -32 0)) nil 0 960 1)")) ""))
+         (st-jlm (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args"
+                   (cat "(((5 \"l\" 9) (22 1 2) (2 2 5 -32) (11 1 32) "
+                        "(27 9 12) (183 9 45) (23 9 11) (187 11 3 1 24) (27 8 12) (183 8 45) (23 8 11) (187 11 3 1 16) "
+                        "(27 7 12) (183 7 45) (23 7 11) (187 11 3 1 8) (27 6 12) (183 6 45) (23 6 11) (187 11 3 1 0)) "
+                        "nil nil 0 960 1)")) ""))
+         (lr-st (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-selftest" "--args" "()") ""))
          (g-reg (sh/exec-cmd (list comp "--call" "xa-gas-inst" "--args" "((249 16 1 2))") ""))
          (g-i257 (sh/exec-cmd (list comp "--call" "xa-gas-inst" "--args" "((257 0 1 2 2))") ""))
          (g-i258 (sh/exec-cmd (list comp "--call" "xa-gas-inst" "--args" "((258 0 1 255))") ""))
@@ -275,10 +350,25 @@
                        "IR-unit: Mode 4 lf-analyze accepts pure step-32 load-prep+fold loop" (at lf-ok 1))
                    (fx+ (ck (and (fx= (at lf-hoist-add 0) 0) (s/starts-with (s/trim (at lf-hoist-add 1)) "(jl-i 1 4096 -1 32 3 0 "))
                             "IR-unit: Mode 4 lf-analyze sinks hoisted add-cnt latch past lane-3 scalar fold" (at lf-hoist-add 1))
-                        (ck (and (not (fx= (at g-reg 0) 0)) (not (fx= (at g-i257 0) 0)) (not (fx= (at g-i258 0) 0))
-                                 (not (fx= (at e-reg 0) 0)) (not (fx= (at e-i257 0) 0)) (not (fx= (at e-i258 0) 0)))
-                            "IR-unit: GAS and direct encoder both fail closed on reg=16, vinserti128 imm=2, vextracti128 imm=255"
-                            (cat (str (at g-reg 0)) (cat "/" (str (at e-reg 0)))))))))))
+                        (fx+ (ck (and (fx= (at st-5p 0) 0) (s/contains (at st-5p 1) "(6 7 8 9) (pure "))
+                                 "IR-unit: Mode 5 st-analyze accepts 4-lane Pure 5P stripe loop" (at st-5p 1))
+                             (fx+ (ck (and (fx= (at st-5h 0) 0) (s/contains (at st-5h 1) "(6 7 8 9) (hyb "))
+                                      "IR-unit: Mode 5 st-analyze accepts 4-lane Hybrid 5H stripe loop" (at st-5h 1))
+                                  (fx+ (ck (and (fx= (at st-limw 0) 0) (equal (s/trim (at st-limw 1)) "nil")
+                                                (fx= (at st-jlm 0) 0) (s/contains (at st-jlm 1) "(6 7 8 9) (pure "))
+                                           "IR-unit: Mode 5 st-analyze rejects a jl-m body that rewrites the limit slot (control accepted)"
+                                           (cat (at st-limw 1) (cat " / " (at st-jlm 1))))
+                                       (fx+ (ck (and (fx= (at lr-st 0) 0) (equal (s/trim (at lr-st 1)) "(t t t)"))
+                                                "IR-unit: loop rotation keeps a header store whose slot the header loads; exit-only store still sinks"
+                                                (at lr-st 1))
+                                            (fx+ (ck (and (fx= (at st-xdep 0) 0) (equal (s/trim (at st-xdep 1)) "nil")
+                                                          (fx= (at st-gap 0) 0) (equal (s/trim (at st-gap 1)) "nil"))
+                                                     "IR-unit: Mode 5 st-analyze rejects cross-lane dependency and non-contiguous stride"
+                                                     (cat (at st-xdep 1) (cat " / " (at st-gap 1))))
+                                                 (ck (and (not (fx= (at g-reg 0) 0)) (not (fx= (at g-i257 0) 0)) (not (fx= (at g-i258 0) 0))
+                                                          (not (fx= (at e-reg 0) 0)) (not (fx= (at e-i257 0) 0)) (not (fx= (at e-i258 0) 0)))
+                                                     "IR-unit: GAS and direct encoder both fail closed on reg=16, vinserti128 imm=2, vextracti128 imm=255"
+                                                     (cat (str (at g-reg 0)) (cat "/" (str (at e-reg 0))))))))))))))))
 
 ;; Direct compiler IR unit tests for all 6 latch kinds (`js`/`jl-r`/`jl-m`/`jl-i`/`jg`/`jne1`), negative rejections, & `%r10` mask.
 (def- check-ir-units ((comp str)) -> i64 (!io !exec)
@@ -469,8 +559,10 @@
                         (s/contains out1 "11984163081493062822")
                         (s/contains out1 "3.75)")
                         (s/contains out1 "3.141592653589793")
+                        (s/contains out1 "13542197501288032738 38329 (16909060 12681433733742843099 2510248462079052767 10109938315086394055 5610654152965702916)")
+                        (s/contains out1 "(7580759157243867200 1471978308352136875 16555501546772822965 4692239119695193587)")
                         (s/ends-with out1
-                          "13542197501288032738 38329 (16909060 12681433733742843099 2510248462079052767 10109938315086394055 5610654152965702916) (12080128715541935709 12.5))")))
+                          "(9515827873970872382 392918897483754153 17816144413187321073 3699228816042076168)) (12080128715541935709 12.5))")))
            (f0 (fx+ (ck (and (fx= (at c1 0) 0) pinned)
                         "x86-64 -O1 build+run (non-empty + pinned exact golden values)" (if pinned "" out1))
                     (fx+ (ck (and (fx= (at c2 0) 0) nonempty (car r2) (equal (cdr r2) out1))

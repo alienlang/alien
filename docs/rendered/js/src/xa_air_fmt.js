@@ -5244,7 +5244,8 @@ function xaAirOptR2PostFn(fn) {
     const f0 = xaAirOptR2SplitDomEqFn(f0b);
     const f1 = xaAirR2uRounds(f0, 10n);
     const f1b = (al_eq(f1, f0) ? f1 : xaAirR2jLoop(f1, 64n));
-    const f2a = xaAirOptR2PostDomFn(xaAirOptLFnCore(xaAirOptR1Sar3Fn(f1b)));
+    const f1s = xaAirOptR1Sar3Fn(f1b);
+    const f2a = xaAirOptR2PostDomFn((al_eq(f1s, fn) ? f1s : xaAirOptLFnCore(f1s)));
     const f2 = (al_eq(f1b, f0) ? f2a : xaAirOptR2MemfwdFn(xaAirOptR2Slp2Fn(f2a)));
     const f2u = xaAirOptR2UnswitchLeafFn(f2);
     const f2u2 = (al_eq(f2u, f2) ? f2u : xaAirR2uRounds(f2u, 4n));
@@ -5253,10 +5254,11 @@ function xaAirOptR2PostFn(fn) {
     const f3 = xaAirOptR2ConstHoistFn(f2b);
     const f3u = xaAirOptUnboxTagIvFn(f3);
     const f4 = xaAirOptR2Unroll2StridedFn(f3u);
-    if (al_eq(f4, f3u)) {
-      return f4;
+    const f5 = (al_eq(f4, f3u) ? f4 : xaAirOptR1Sar3Fn(f4));
+    if (al_eq(f5, fn)) {
+      return f5;
     } else {
-      return xaAirOptR1Sar3Fn(f4);
+      return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f5));
     }
   }
 }

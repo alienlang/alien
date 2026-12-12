@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3023,6 +3023,63 @@ func xaBeX64SwFallback(ir any, prePro any, pro any, rest any, fr any, spillM any
 		} else {
 			return xaBeX64SwReadloopRet(ir, prePro, pro, rest, fr, spillM, cmod)
 		}
+	}
+}
+
+// Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+func xaBeX64LrSelftest() any {
+	a := []any{
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 32},
+		[]any{3, 5, -24, 7},
+		[]any{4, 6, 10},
+		[]any{4, 0, 0},
+		[]any{0, 1},
+		[]any{2, 2, 5, -24},
+		[]any{11, 2, 1},
+		[]any{3, 5, -24, 2},
+		[]any{22, 2, 6},
+		[]any{5, "ge", 2},
+		[]any{11, 0, 1},
+		[]any{7, 1},
+		[]any{0, 2},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	b := []any{
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 32},
+		[]any{4, 6, 10},
+		[]any{4, 0, 0},
+		[]any{0, 1},
+		[]any{1, 2, 7},
+		[]any{11, 2, 1},
+		[]any{3, 5, -24, 2},
+		[]any{22, 2, 6},
+		[]any{5, "ge", 2},
+		[]any{11, 0, 1},
+		[]any{11, 7, 1},
+		[]any{7, 1},
+		[]any{0, 2},
+		[]any{2, 0, 5, -24},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	ra := xaBeX64LivenessOptR3(a, xaBeX64CollectRefLbls(a, map[any]any{}), nil, nil, -1000000000, nil)
+	rb := xaBeX64LivenessOptR3(b, xaBeX64CollectRefLbls(b, map[any]any{}), nil, nil, -1000000000, nil)
+	return []any{
+		(member([]any{0, ".Llrx_1"}, ra) == nil),
+		(!(member(
+			[]any{5, "l", ".Llrb_1"},
+			member([]any{3, 5, -24, 2}, alTail(member([]any{3, 5, -24, 2}, ra))),
+		) == nil)),
+		alEqual(alHead(alTail(member([]any{0, ".Llrx_1"}, rb))), []any{3, 5, -24, 2}),
 	}
 }
 

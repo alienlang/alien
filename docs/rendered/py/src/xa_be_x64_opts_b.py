@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2287,6 +2287,59 @@ def xa_be_x64_sw_fallback(ir, pre_pro, pro, rest, fr, spill_m, cmod):
             return r2
         else:
             return xa_be_x64_sw_readloop_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+
+# Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+def xa_be_x64_lr_selftest():
+    a = [
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 32],
+        [3, 5, -24, 7],
+        [4, 6, 10],
+        [4, 0, 0],
+        [0, 1],
+        [2, 2, 5, -24],
+        [11, 2, 1],
+        [3, 5, -24, 2],
+        [22, 2, 6],
+        [5, "ge", 2],
+        [11, 0, 1],
+        [7, 1],
+        [0, 2],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    b = [
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 32],
+        [4, 6, 10],
+        [4, 0, 0],
+        [0, 1],
+        [1, 2, 7],
+        [11, 2, 1],
+        [3, 5, -24, 2],
+        [22, 2, 6],
+        [5, "ge", 2],
+        [11, 0, 1],
+        [11, 7, 1],
+        [7, 1],
+        [0, 2],
+        [2, 0, 5, -24],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    ra = xa_be_x64_liveness_opt_r3(a, xa_be_x64_collect_ref_lbls(a, {}), None, None, -1000000000, None)
+    rb = xa_be_x64_liveness_opt_r3(b, xa_be_x64_collect_ref_lbls(b, {}), None, None, -1000000000, None)
+    return [
+        al_bool((member([0, ".Llrx_1"], ra) is None)),
+        al_bool((not (member([5, "l", ".Llrb_1"], member([3, 5, -24, 2], tail(member([3, 5, -24, 2], ra)))) is None))),
+        al_equal(head(tail(member([0, ".Llrx_1"], rb))), [3, 5, -24, 2])
+    ]
 
 # Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
 # straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible

@@ -5645,7 +5645,13 @@ xa_air_opt_r2_post_fn(Fn) ->
                 true -> F1;
                 false -> xa_air_r2j_loop(F1, 64)
             end,
-            F2a = xa_air_opt_r2_post_dom_fn(xa_air_opt_l_fn_core(xa_air_opt_r1_sar3_fn(F1b))),
+            F1s = xa_air_opt_r1_sar3_fn(F1b),
+            F2a = xa_air_opt_r2_post_dom_fn(
+                case (F1s =:= Fn) of
+                    true -> F1s;
+                    false -> xa_air_opt_l_fn_core(F1s)
+                end
+            ),
             F2 = case (F1b =:= F0) of
                 true -> F2a;
                 false -> xa_air_opt_r2_memfwd_fn(xa_air_opt_r2_slp2_fn(F2a))
@@ -5660,9 +5666,13 @@ xa_air_opt_r2_post_fn(Fn) ->
             F3 = xa_air_opt_r2_const_hoist_fn(F2b),
             F3u = xa_air_opt_unbox_tag_iv_fn(F3),
             F4 = xa_air_opt_r2_unroll2_strided_fn(F3u),
-            case (F4 =:= F3u) of
+            F5 = case (F4 =:= F3u) of
                 true -> F4;
                 false -> xa_air_opt_r1_sar3_fn(F4)
+            end,
+            case (F5 =:= Fn) of
+                true -> F5;
+                false -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(F5))
             end
     end.
 

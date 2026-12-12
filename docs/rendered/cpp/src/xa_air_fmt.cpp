@@ -6624,7 +6624,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto f0 = xa_air_opt_r2_split_dom_eq_fn(f0b);
     const auto f1 = xa_air_r2u_rounds(f0, int64_t{10});
     const auto f1b = al_if(al_eq(f1, f0), [&]() { return f1; }, [&]() { return xa_air_r2j_loop(f1, int64_t{64}); });
-    const auto f2a = xa_air_opt_r2_post_dom_fn(xa_air_opt_l_fn_core(xa_air_opt_r1_sar3_fn(f1b)));
+    const auto f1s = xa_air_opt_r1_sar3_fn(f1b);
+    const auto f2a = xa_air_opt_r2_post_dom_fn(al_if(al_eq(f1s, fn), [&]() { return f1s; }, [&]() { return xa_air_opt_l_fn_core(f1s); }));
     const auto f2 = al_if(al_eq(f1b, f0), [&]() { return f2a; }, [&]() { return xa_air_opt_r2_memfwd_fn(xa_air_opt_r2_slp2_fn(f2a)); });
     const auto f2u = xa_air_opt_r2_unswitch_leaf_fn(f2);
     const auto f2u2 = al_if(al_eq(f2u, f2), [&]() { return f2u; }, [&]() { return xa_air_r2u_rounds(f2u, int64_t{4}); });
@@ -6633,10 +6634,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto f3 = xa_air_opt_r2_const_hoist_fn(f2b);
     const auto f3u = xa_air_opt_unbox_tag_iv_fn(f3);
     const auto f4 = xa_air_opt_r2_unroll2_strided_fn(f3u);
-    if (al_eq(f4, f3u)) {
-      return f4;
+    const auto f5 = al_if(al_eq(f4, f3u), [&]() { return f4; }, [&]() { return xa_air_opt_r1_sar3_fn(f4); });
+    if (al_eq(f5, fn)) {
+      return f5;
     } else {
-      return xa_air_opt_r1_sar3_fn(f4);
+      return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f5));
     }
   }
 }

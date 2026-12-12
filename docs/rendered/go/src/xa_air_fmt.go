@@ -5600,7 +5600,8 @@ func xaAirOptR2PostFn(fn any) any {
 		f0 := xaAirOptR2SplitDomEqFn(f0b)
 		f1 := xaAirR2uRounds(f0, 10)
 		f1b := func() any { if alEq(f1, f0) { return f1 }; return xaAirR2jLoop(f1, 64) }()
-		f2a := xaAirOptR2PostDomFn(xaAirOptLFnCore(xaAirOptR1Sar3Fn(f1b)))
+		f1s := xaAirOptR1Sar3Fn(f1b)
+		f2a := xaAirOptR2PostDomFn(func() any { if alEq(f1s, fn) { return f1s }; return xaAirOptLFnCore(f1s) }())
 		f2 := func() any { if alEq(f1b, f0) { return f2a }; return xaAirOptR2MemfwdFn(xaAirOptR2Slp2Fn(f2a)) }()
 		f2u := xaAirOptR2UnswitchLeafFn(f2)
 		f2u2 := func() any { if alEq(f2u, f2) { return f2u }; return xaAirR2uRounds(f2u, 4) }()
@@ -5609,10 +5610,11 @@ func xaAirOptR2PostFn(fn any) any {
 		f3 := xaAirOptR2ConstHoistFn(f2b)
 		f3u := xaAirOptUnboxTagIvFn(f3)
 		f4 := xaAirOptR2Unroll2StridedFn(f3u)
-		if alEq(f4, f3u) {
-			return f4
+		f5 := func() any { if alEq(f4, f3u) { return f4 }; return xaAirOptR1Sar3Fn(f4) }()
+		if alEq(f5, fn) {
+			return f5
 		} else {
-			return xaAirOptR1Sar3Fn(f4)
+			return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f5))
 		}
 	}
 }

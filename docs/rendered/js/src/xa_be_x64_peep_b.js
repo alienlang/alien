@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 175 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3509,10 +3509,14 @@ function xaBeX64AvxFnPrescan(xs, seen, hasBack) {
       return null;
     } else if ((op === 0n)) {
       const l = nth(1n, ins);
-      return xaBeX64AvxFnPrescan(tail(xs), (numberp(l) ? mapPut(seen, l, true) : seen), hasBack);
+      return xaBeX64AvxFnPrescan(tail(xs), (al_truthy(xaBeX64PeepLocalLblP(l)) ? mapPut(seen, l, true) : seen), hasBack);
     } else if (((op === 5n) || (op === 6n))) {
       const tgt = nth(2n, ins);
-      return xaBeX64AvxFnPrescan(tail(xs), seen, (al_truthy(hasBack) ? hasBack : (numberp(tgt) && al_bool(seen.has(tgt)))));
+      return xaBeX64AvxFnPrescan(tail(xs), seen, (
+        al_truthy(hasBack)
+          ? hasBack
+          : (al_truthy(xaBeX64PeepLocalLblP(tgt)) ? al_bool(seen.has(tgt)) : null)
+      ));
     } else if (((!(op === 7n)) &&
       (!(op === 8n)) &&
       (!(op === 9n)) &&
@@ -4834,24 +4838,25 @@ function xaBeX64LfSink1(ins, xs, cnt, moved, acc) {
   }
 }
 
-/** Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops. */
+/** Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 32/256` with adjacent `sar`/`187`/latch ops. */
 // local
 function xaBeX64LfNormLeas(xs, cnt, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else {
     const ins = head(xs);
+    const op = head(ins);
     const r1 = tail(xs);
     const hoistP = al_or(
       (
-        (head(ins) === 14n)
+        (op === 14n)
           ? (
             (nth(2n, ins) === cnt)
               ? (() => {
                 const d = nth(1n, ins);
                 const k = nth(3n, ins);
                 return (
-                  (al_bool((d === cnt)) && al_bool((k === 256n))) ||
+                  (al_bool((d === cnt)) && (al_bool((k === 256n)) || al_bool((k === 32n)))) ||
                   (
                     al_bool((!(d === cnt))) &&
                     (al_bool((k === 64n)) || (al_bool((k === 128n)) || al_bool((k === 192n))))
@@ -4863,10 +4868,10 @@ function xaBeX64LfNormLeas(xs, cnt, acc) {
           : null
       ),
       () => (
-        al_bool((head(ins) === 11n)) &&
+        al_bool((op === 11n)) &&
         (
           al_bool((nth(1n, ins) === cnt)) &&
-          (al_bool((nth(2n, ins) === 256n)) || al_bool((nth(2n, ins) === 32n)))
+          (numberp(nth(2n, ins)) && (al_bool((nth(2n, ins) === 256n)) || al_bool((nth(2n, ins) === 32n))))
         )
       )
     );
@@ -5418,5 +5423,883 @@ function xaBeX64ChkAvx2IntOk(op, ins) {
       )
       : null
   );
+}
+
+/** Peel up to 2 trailing `cnt`-copy / `cnt>>3` setup ops from reversed latch tail `r`; returns `(list idx-r copy-r rem)`. */
+// local
+/** @param {bigint} n */
+function xaBeX64StPeelTail(r, cnt, idxR, copyR, n) {
+  if (((r === null) || (n <= 0n))) {
+    return [idxR, copyR, r];
+  } else {
+    const i0 = head(r);
+    const op0 = head(i0);
+    if (((idxR < 0n) &&
+      (op0 === 36n) &&
+      (nth(2n, i0) === 3n) &&
+      pairp(tail(r)) &&
+      al_truthy((() => {
+        const p = head(tail(r));
+        const ir = nth(1n, i0);
+        return (
+          al_bool((head(p) === 1n)) &&
+          (
+            al_bool((nth(1n, p) === ir)) &&
+            (
+              al_bool((!(ir === cnt))) &&
+              (
+                al_bool((!(ir === 4n))) &&
+                (
+                  al_bool((!(ir === 5n))) &&
+                  (
+                    al_bool((!(ir === copyR))) &&
+                    (al_bool((nth(2n, p) === cnt)) || (al_bool((copyR >= 0n)) && al_bool((nth(2n, p) === copyR))))
+                  )
+                )
+              )
+            )
+          )
+        );
+      })()))) {
+      return xaBeX64StPeelTail(tail(tail(r)), cnt, nth(1n, i0), copyR, al_wrap((n - 1n)));
+    } else if (((copyR < 0n) &&
+      (op0 === 1n) &&
+      (nth(2n, i0) === cnt) &&
+      al_truthy((() => {
+        const cr = nth(1n, i0);
+        return (
+          al_bool((!(cr === cnt))) &&
+          (al_bool((!(cr === 4n))) && (al_bool((!(cr === 5n))) && al_bool((!(cr === idxR)))))
+        );
+      })()))) {
+      return xaBeX64StPeelTail(tail(r), cnt, idxR, nth(1n, i0), al_wrap((n - 1n)));
+    } else {
+      return [idxR, copyR, r];
+    }
+  }
+}
+
+/** Verify reversed preheader `acc` immediately before `(0 lh)` defines `idx-r = cnt >> 3` and/or `copy-r = cnt`. */
+// local
+function xaBeX64StPreOkP(acc, cnt, idxR, copyR, limR) {
+  if (((idxR < 0n) && (copyR < 0n))) {
+    return true;
+  } else if ((acc === null)) {
+    return null;
+  } else {
+    const i0 = head(acc);
+    const op0 = head(i0);
+    if ((al_truthy((() => {
+        switch (op0) {
+          case 5n:
+          case 6n:
+          case 10n:
+          case 22n:
+          case 28n:
+          case 51n:
+          case 191n:
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()) ||
+      ((limR >= 0n) && (op0 === 2n) && (nth(1n, i0) === limR) && (nth(2n, i0) === 5n)))) {
+      return xaBeX64StPreOkP(tail(acc), cnt, idxR, copyR, limR);
+    } else if (((idxR >= 0n) &&
+      (op0 === 36n) &&
+      (nth(1n, i0) === idxR) &&
+      (nth(2n, i0) === 3n) &&
+      pairp(tail(acc)) &&
+      al_truthy((() => {
+        const p = head(tail(acc));
+        return (
+          al_bool((head(p) === 1n)) &&
+          (
+            al_bool((nth(1n, p) === idxR)) &&
+            (al_bool((nth(2n, p) === cnt)) || (al_bool((copyR >= 0n)) && al_bool((nth(2n, p) === copyR))))
+          )
+        );
+      })()))) {
+      return xaBeX64StPreOkP(tail(tail(acc)), cnt, -1n, copyR, limR);
+    } else if (((copyR >= 0n) && (op0 === 1n) && (nth(1n, i0) === copyR) && (nth(2n, i0) === cnt))) {
+      return xaBeX64StPreOkP(tail(acc), cnt, idxR, -1n, limR);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Match a bottom-tested `jl-r`/`jl-m`/`jl-i` latch for Mode 5; returns `(list kind cnt lim idx-r copy-r body-fwd)` or nil. */
+// local
+function xaBeX64StMatchLatch(origRev, acc) {
+  const jcc = head(origRev);
+  const r0 = tail(origRev);
+  if (((r0 === null) ||
+    (!(((head(jcc) === 5n) || (head(jcc) === 6n)) && al_equal(nth(1n, jcc), "l"))))) {
+    return null;
+  } else {
+    const cmp = head(r0);
+    const cop = head(cmp);
+    const r1 = tail(r0);
+    const cm = (((cop === 22n) &&
+      (!(nth(1n, cmp) === nth(2n, cmp))) &&
+      (!(nth(1n, cmp) === 4n)) &&
+      (!(nth(1n, cmp) === 5n)) &&
+      (!(nth(2n, cmp) === 4n)) &&
+      (!(nth(2n, cmp) === 5n))) ? (() => {
+      const cnt = nth(1n, cmp);
+      const lr = nth(2n, cmp);
+      if ((pairp(r1) &&
+        (head(head(r1)) === 2n) &&
+        (nth(1n, head(r1)) === lr) &&
+        (nth(2n, head(r1)) === 5n) &&
+        numberp(nth(3n, head(r1))) &&
+        (nth(3n, head(r1)) < 0n) &&
+        (!(nth(3n, head(r1)) === -8n)))) {
+        return [sym("jl-m"), cnt, cons(nth(3n, head(r1)), lr), tail(r1)];
+      } else {
+        return [sym("jl-r"), cnt, lr, r1];
+      }
+    })() : (((cop === 10n) &&
+      (!(nth(1n, cmp) === 4n)) &&
+      (!(nth(1n, cmp) === 5n)) &&
+      numberp(nth(2n, cmp)) &&
+      al_truthy(xaBeX64I32Fits(nth(2n, cmp)))) ? [sym("jl-i"), nth(1n, cmp), nth(2n, cmp), r1] : null));
+    if ((cm === null)) {
+      return null;
+    } else {
+      const kind = nth(0n, cm);
+      const cnt = nth(1n, cm);
+      const lim = nth(2n, cm);
+      const limR = (al_eq(kind, sym("jl-m")) ? tail(lim) : -1n);
+      const pt = xaBeX64StPeelTail(nth(3n, cm), cnt, -1n, -1n, 2n);
+      const idxR = nth(0n, pt);
+      const copyR = nth(1n, pt);
+      if ((((limR < 0n) || ((!(limR === idxR)) && (!(limR === copyR)))) &&
+        al_truthy(xaBeX64StPreOkP(acc, cnt, idxR, copyR, limR)))) {
+        return [kind, cnt, lim, idxR, copyR, reverse(nth(2n, pt))];
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Fail-closed check proving raw scratch slot `off` is unconditionally overwritten in `xs` before any read/branch/call. */
+// local
+/** @param {bigint} fuel */
+function xaBeX64StSlotDeadP(xs, off, fuel) {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) || (op === 51n) || (op === 191n))) {
+      return xaBeX64StSlotDeadP(tail(xs), off, al_wrap((fuel - 1n)));
+    } else if ((((op === 3n) || (op === 142n)) && (nth(1n, ins) === 5n) && (nth(2n, ins) === off))) {
+      return true;
+    } else if (((op === 2n) && (nth(2n, ins) === 5n) && (nth(3n, ins) === off))) {
+      return null;
+    } else if (al_truthy((() => {
+      switch (op) {
+        case 1n:
+        case 2n:
+        case 3n:
+        case 4n:
+        case 11n:
+        case 12n:
+        case 14n:
+        case 23n:
+        case 24n:
+        case 25n:
+        case 26n:
+        case 27n:
+        case 31n:
+        case 32n:
+        case 33n:
+        case 34n:
+        case 35n:
+        case 36n:
+        case 37n:
+        case 61n:
+        case 62n:
+        case 77n:
+        case 142n:
+        case 148n:
+        case 163n:
+        case 183n:
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      return xaBeX64StSlotDeadP(tail(xs), off, al_wrap((fuel - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Verify all scratch slots in `ws` are proven dead in `after`. */
+// local
+function xaBeX64StSlotsDeadP(ws, after) {
+  if ((ws === null)) {
+    return true;
+  } else if (al_truthy(xaBeX64StSlotDeadP(after, head(ws), 12n))) {
+    return xaBeX64StSlotsDeadP(tail(ws), after);
+  } else {
+    return null;
+  }
+}
+
+/** Copy length-`n` vector `v` into a fresh `vec`. */
+// local
+function xaBeX64AvxCopyVec(v, i, n, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaBeX64AvxCopyVec(v, al_wrap((i + 1n)), n, cons(al_vec_ref(v, i), acc));
+  }
+}
+
+/** Symbolically execute one body instruction for Mode 5; state `s` = `(vec env st def-m use-m base tagged loads mid-env senv wslots)`. */
+// local
+function xaBeX64StSymStep(ins, s, cnt) {
+  const op = head(ins);
+  const env = al_vec_ref(s, 0n);
+  const st = al_vec_ref(s, 1n);
+  const dm = al_vec_ref(s, 2n);
+  const um = al_vec_ref(s, 3n);
+  const base = al_vec_ref(s, 4n);
+  const tgd = al_vec_ref(s, 5n);
+  const lds = al_vec_ref(s, 6n);
+  const menv = al_vec_ref(s, 7n);
+  const senv = al_vec_ref(s, 8n);
+  const wsl = al_vec_ref(s, 9n);
+  const nodes = head(st);
+  const nn = head(tail(st));
+  if (((op === 51n) || (op === 191n))) {
+    return s;
+  } else if ((op === 1n)) {
+    const d = nth(1n, ins);
+    const sr = nth(2n, ins);
+    if (((d === 4n) || (d === 5n) || (sr === 4n) || (sr === 5n))) {
+      return null;
+    } else {
+      return [
+        vecSet(env, d, al_vec_ref(env, sr)),
+        st,
+        (dm | al_wrap((1n << (d & 63n)))),
+        xaBeX64AvxReadBit(sr, dm, um),
+        base,
+        tgd,
+        lds,
+        menv,
+        senv,
+        wsl
+      ];
+    }
+  } else if ((op === 3n)) {
+    const off = nth(2n, ins);
+    const src = nth(3n, ins);
+    if (((!(nth(1n, ins) === 5n)) ||
+      (off >= 0n) ||
+      (off === -8n) ||
+      (!((off & 7n) === 0n)) ||
+      (src === 4n) ||
+      (src === 5n))) {
+      return null;
+    } else {
+      return [
+        env,
+        st,
+        dm,
+        xaBeX64AvxReadBit(src, dm, um),
+        base,
+        tgd,
+        lds,
+        menv,
+        mapPut(senv, off, al_vec_ref(env, src)),
+        (senv.has(off) ? wsl : cons(off, wsl))
+      ];
+    }
+  } else if ((op === 2n)) {
+    const d = nth(1n, ins);
+    const off = nth(3n, ins);
+    if (((!(nth(2n, ins) === 5n)) || (d === 4n) || (d === 5n) || (!senv.has(off)))) {
+      return null;
+    } else {
+      return [
+        vecSet(env, d, (senv.get(off) ?? null)),
+        st,
+        (dm | al_wrap((1n << (d & 63n)))),
+        um,
+        base,
+        tgd,
+        lds,
+        menv,
+        senv,
+        wsl
+      ];
+    }
+  } else if ((op === 187n)) {
+    const d = nth(1n, ins);
+    const b = nth(2n, ins);
+    const ix = nth(3n, ins);
+    const nl = xaListLen(lds);
+    const bsp = nth(al_wrap((al_wrap((nn - 1n)) - al_vec_ref(env, b))), nodes);
+    const isp = nth(al_wrap((al_wrap((nn - 1n)) - al_vec_ref(env, ix))), nodes);
+    if (((nl >= 8n) ||
+      (d === 4n) ||
+      (d === 5n) ||
+      (b === 4n) ||
+      (b === 5n) ||
+      (b === cnt) ||
+      (ix === 4n) ||
+      (ix === 5n) ||
+      (!(al_eq(head(bsp), sym("init")))) ||
+      ((base >= 0n) && (!(base === nth(1n, bsp)))) ||
+      (!(al_eq(head(isp), sym("bidx")) || al_eq(head(isp), sym("cnt")))))) {
+      return null;
+    } else {
+      const isT = al_eq(head(isp), sym("bidx"));
+      if (((nl > 0n) && (!(al_eq(isT, tgd))))) {
+        return null;
+      } else {
+        const n = xaBeX64AvxIntern([sym("ld"), nl], st);
+        const u1 = xaBeX64AvxReadBit(b, dm, xaBeX64AvxReadBit(ix, dm, um));
+        return [
+          vecSet(env, d, head(n)),
+          tail(n),
+          (dm | al_wrap((1n << (d & 63n)))),
+          u1,
+          nth(1n, bsp),
+          isT,
+          cons(cons((nth(1n, isp) + xaBeX64AvxImm4(ins)), head(n)), lds),
+          ((nl === 4n) ? xaBeX64AvxCopyVec(env, 0n, 16n, null) : menv),
+          senv,
+          wsl
+        ];
+      }
+    }
+  } else if (((op === 11n) || (op === 12n) || (op === 14n))) {
+    const d = nth(1n, ins);
+    const sr = ((op === 14n) ? nth(2n, ins) : d);
+    const k = ((op === 14n) ? nth(3n, ins) : nth(2n, ins));
+    const ssp = (
+      ((d === 4n) || (d === 5n) || (sr === 4n) || (sr === 5n) || (!numberp(k)) || f64p(k))
+        ? null
+        : nth(al_wrap((al_wrap((nn - 1n)) - al_vec_ref(env, sr))), nodes)
+    );
+    if ((ssp === null)) {
+      return null;
+    } else if ((al_eq(head(ssp), sym("cnt")) || al_eq(head(ssp), sym("bidx")))) {
+      const nc = (nth(1n, ssp) + ((op === 12n) ? (0n - k) : k));
+      if ((!al_truthy(xaBeX64I32Fits(nc)))) {
+        return null;
+      } else {
+        const n = xaBeX64AvxIntern([head(ssp), nc], st);
+        return [
+          vecSet(env, d, head(n)),
+          tail(n),
+          (dm | al_wrap((1n << (d & 63n)))),
+          xaBeX64AvxReadBit(sr, dm, um),
+          base,
+          tgd,
+          lds,
+          menv,
+          senv,
+          wsl
+        ];
+      }
+    } else if ((d === cnt)) {
+      return null;
+    } else {
+      const r = xaBeX64AvxSymStep(ins, env, st, dm, um, -1n, null);
+      if ((r === null)) {
+        return null;
+      } else {
+        return [nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r), base, tgd, lds, menv, senv, wsl];
+      }
+    }
+  } else if (((op === 36n) &&
+    al_equal(nth(2n, ins), 3n) &&
+    (!(nth(1n, ins) === 4n)) &&
+    (!(nth(1n, ins) === 5n)) &&
+    (!(nth(1n, ins) === cnt)))) {
+    const d = nth(1n, ins);
+    const dsp = nth(al_wrap((al_wrap((nn - 1n)) - al_vec_ref(env, d))), nodes);
+    if ((al_eq(head(dsp), sym("cnt")) && ((nth(1n, dsp) & 7n) === 0n))) {
+      const n = xaBeX64AvxIntern([sym("bidx"), (nth(1n, dsp) >> 3n)], st);
+      return [
+        vecSet(env, d, head(n)),
+        tail(n),
+        (dm | al_wrap((1n << (d & 63n)))),
+        xaBeX64AvxReadBit(d, dm, um),
+        base,
+        tgd,
+        lds,
+        menv,
+        senv,
+        wsl
+      ];
+    } else {
+      return null;
+    }
+  } else {
+    const r = xaBeX64AvxSymStep(ins, env, st, dm, um, cnt, null);
+    if ((r === null)) {
+      return null;
+    } else {
+      return [nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r), base, tgd, lds, menv, senv, wsl];
+    }
+  }
+}
+
+/** Run symbolic execution over all Mode 5 body instructions `xs`. */
+// local
+function xaBeX64StSymLoop(xs, s, cnt) {
+  if ((xs === null)) {
+    return s;
+  } else if ((head(tail(al_vec_ref(s, 1n))) > 240n)) {
+    return null;
+  } else {
+    const s1 = xaBeX64StSymStep(head(xs), s, cnt);
+    if ((s1 === null)) {
+      return null;
+    } else {
+      return xaBeX64StSymLoop(tail(xs), s1, cnt);
+    }
+  }
+}
+
+/** Verify load offsets equal `d0 + 8*k` for `k = 0..n-1` and split load node IDs into `(cons ld0 ld1)`. */
+// local
+function xaBeX64StCheckLds(lds, d0, k, ld0, ld1) {
+  if ((lds === null)) {
+    return cons(reverse(ld0), reverse(ld1));
+  } else {
+    const p = head(lds);
+    if ((!(al_equal(head(p), (d0 + al_wrap((8n * k))))))) {
+      return null;
+    } else {
+      return xaBeX64StCheckLds(tail(lds), d0, al_wrap((k + 1n)), ((k < 4n) ? cons(tail(p), ld0) : ld0), ((k >= 4n) ? cons(tail(p), ld1) : ld1));
+    }
+  }
+}
+
+/** Compute bottom-up `(reg-mask . ld-mask)` per node `0..n-1` (bit 16 of `reg-mask` marks `cnt`/`bidx` dependency). */
+// local
+function xaBeX64StMasks(nodes, i, n, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const sp = al_vec_ref(nodes, i);
+    const op = head(sp);
+    const m = (() => {
+      switch (op) {
+        case sym("init"):
+        {
+          return cons(al_wrap((1n << (nth(1n, sp) & 63n))), 0n);
+        }
+        case sym("cnt"):
+        case sym("bidx"):
+        {
+          return cons(65536n, 0n);
+        }
+        case sym("const"):
+        {
+          return cons(0n, 0n);
+        }
+        case sym("ld"):
+        {
+          return cons(0n, al_wrap((1n << (nth(1n, sp) & 63n))));
+        }
+        case sym("neg"):
+        case sym("not"):
+        case sym("shl"):
+        case sym("shr"):
+        case sym("ror"):
+        {
+          return nth(al_wrap((al_wrap((i - 1n)) - nth(1n, sp))), acc);
+        }
+        default:
+        {
+          const a = nth(al_wrap((al_wrap((i - 1n)) - nth(1n, sp))), acc);
+          const b = nth(al_wrap((al_wrap((i - 1n)) - nth(2n, sp))), acc);
+          return cons((head(a) | head(b)), (tail(a) | tail(b)));
+        }
+      }
+    })();
+    return xaBeX64StMasks(nodes, al_wrap((i + 1n)), n, cons(m, acc));
+  }
+}
+
+/** Order 4 independent accumulators in `state-m` by lane load index `0..3`, or nil. */
+// local
+function xaBeX64StOrderAccs(r, stateM, env0, masks, vvec) {
+  if ((r >= 16n)) {
+    if (((al_vec_ref(vvec, 0n) >= 0n) &&
+      (al_vec_ref(vvec, 1n) >= 0n) &&
+      (al_vec_ref(vvec, 2n) >= 0n) &&
+      (al_vec_ref(vvec, 3n) >= 0n))) {
+      return [al_vec_ref(vvec, 0n), al_vec_ref(vvec, 1n), al_vec_ref(vvec, 2n), al_vec_ref(vvec, 3n)];
+    } else {
+      return null;
+    }
+  } else if (((stateM & al_wrap((1n << (r & 63n)))) === 0n)) {
+    return xaBeX64StOrderAccs(al_wrap((r + 1n)), stateM, env0, masks, vvec);
+  } else {
+    const m = al_vec_ref(masks, al_vec_ref(env0, r));
+    const k = xaBeX64LfSingleBit(tail(m), 0n);
+    if (((k >= 0n) &&
+      (k < 4n) &&
+      (al_vec_ref(vvec, k) < 0n) &&
+      ((head(m) & 65536n) === 0n) &&
+      ((head(m) & stateM) === al_wrap((1n << (r & 63n)))))) {
+      return xaBeX64StOrderAccs(al_wrap((r + 1n)), stateM, env0, masks, vecSet(vvec, k, r));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Iterative worklist unifier for 4 parallel stripe lanes into `(list tdag inv-consts root-tid)` (node 0 = `'ld`, 1 = `'acc`). */
+// local
+function xaBeX64StUnifyWl(stk, memo, tdagRev, icM, icRev, nodes, badRm, rts) {
+  if ((xaListLen(tdagRev) > 64n)) {
+    return null;
+  } else if ((stk === null)) {
+    return [xaAirListToVec(reverse(tdagRev)), reverse(icRev), (memo.get(rts) ?? null)];
+  } else {
+    const top = head(stk);
+    const rest = tail(stk);
+    if (al_eq(head(top), sym("build"))) {
+      const b = tail(top);
+      const ts = nth(0n, b);
+      const kind = nth(1n, b);
+      const op = nth(2n, b);
+      const tid = xaListLen(tdagRev);
+      const tn = (al_eq(kind, sym("un")) ? [sym("un"), op, (memo.get(nth(4n, b)) ?? null)] : (al_eq(kind, sym("sh")) ? [sym("sh"), op, (memo.get(nth(4n, b)) ?? null), nth(3n, b)] : [sym("bin"), op, (memo.get(nth(4n, b)) ?? null), (memo.get(nth(5n, b)) ?? null)]));
+      return xaBeX64StUnifyWl(rest, (memo.has(ts) ? memo : mapPut(memo, ts, tid)), (memo.has(ts) ? tdagRev : cons(tn, tdagRev)), icM, icRev, nodes, badRm, rts);
+    } else {
+      const ts = tail(top);
+      if (memo.has(ts)) {
+        return xaBeX64StUnifyWl(rest, memo, tdagRev, icM, icRev, nodes, badRm, rts);
+      } else {
+        const id0 = head(ts);
+        const sp0 = al_vec_ref(nodes, id0);
+        const op0 = head(sp0);
+        const tid = xaListLen(tdagRev);
+        if ((al_truthy(xaBeX64AvxAllEqP(tail(ts), id0)) &&
+          (al_eq(op0, sym("const")) ||
+            (al_eq(op0, sym("init")) && ((badRm & al_wrap((1n << (nth(1n, sp0) & 63n)))) === 0n))))) {
+          const dd = xaBeX64AvxDedupItem(cons((al_eq(op0, sym("init")) ? sym("reg") : sym("imm")), nth(1n, sp0)), icM, icRev);
+          return xaBeX64StUnifyWl(rest, mapPut(memo, ts, tid), cons([sym("inv"), head(dd)], tdagRev), head(tail(dd)), tail(tail(dd)), nodes, badRm, rts);
+        } else if (al_truthy((() => {
+          const isSh = (al_eq(op0, sym("shl")) || (al_eq(op0, sym("shr")) || al_eq(op0, sym("ror"))));
+          return (
+            al_truthy((al_truthy(isSh) ? isSh : (al_eq(op0, sym("neg")) || al_eq(op0, sym("not")))))
+              ? xaBeX64AvxSameOpP(tail(ts), op0, (al_truthy(isSh) ? nth(2n, sp0) : null), nodes)
+              : null
+          );
+        })())) {
+          const isSh = (al_eq(op0, sym("shl")) || (al_eq(op0, sym("shr")) || al_eq(op0, sym("ror"))));
+          const c1 = xaBeX64AvxNthChild(ts, 1n, nodes, null);
+          return xaBeX64StUnifyWl(cons(
+            cons(sym("visit"), c1),
+            cons(
+              cons(
+                sym("build"),
+                [
+                  ts,
+                  (al_truthy(isSh) ? sym("sh") : sym("un")),
+                  op0,
+                  (al_truthy(isSh) ? nth(2n, sp0) : null),
+                  c1,
+                  null
+                ]
+              ),
+              rest
+            )
+          ), memo, tdagRev, icM, icRev, nodes, badRm, rts);
+        } else if (((al_eq(op0, sym("add")) ||
+            al_eq(op0, sym("sub")) ||
+            al_eq(op0, sym("xor")) ||
+            al_eq(op0, sym("or")) ||
+            al_eq(op0, sym("and")) ||
+            al_eq(op0, sym("mul"))) &&
+          al_truthy(xaBeX64AvxSameOpP(tail(ts), op0, null, nodes)))) {
+          const ch = xaBeX64AvxBinChildren(ts, al_bool((!(al_eq(op0, sym("sub"))))), nodes);
+          return xaBeX64StUnifyWl(cons(
+            cons(sym("visit"), head(ch)),
+            cons(
+              cons(sym("visit"), tail(ch)),
+              cons(cons(sym("build"), [ts, sym("bin"), op0, null, head(ch), tail(ch)]), rest)
+            )
+          ), memo, tdagRev, icM, icRev, nodes, badRm, rts);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Compute per-node `(has-acc . has-ld)` and `(acc-mul . ld-mul)` over unified `tdag`. */
+// local
+function xaBeX64StDagFlags(tdag, i, n, ha, hl, am, lm) {
+  if ((i >= n)) {
+    return [ha, hl, am, lm];
+  } else {
+    const nd = al_vec_ref(tdag, i);
+    const tag = head(nd);
+    if ((al_eq(tag, sym("ld")) || al_eq(tag, sym("acc")) || al_eq(tag, sym("inv")))) {
+      return xaBeX64StDagFlags(tdag, al_wrap((i + 1n)), n, ha, hl, am, lm);
+    } else if ((al_eq(tag, sym("un")) || al_eq(tag, sym("sh")))) {
+      const a = nth(2n, nd);
+      return xaBeX64StDagFlags(tdag, al_wrap((i + 1n)), n, vecSet(ha, i, al_vec_ref(ha, a)), vecSet(hl, i, al_vec_ref(hl, a)), am, lm);
+    } else {
+      const a = nth(2n, nd);
+      const b = nth(3n, nd);
+      const a1 = al_or(al_vec_ref(ha, a), () => al_vec_ref(ha, b));
+      const l1 = al_or(al_vec_ref(hl, a), () => al_vec_ref(hl, b));
+      const mp = al_eq(nth(1n, nd), sym("mul"));
+      return xaBeX64StDagFlags(tdag, al_wrap((i + 1n)), n, vecSet(ha, i, a1), vecSet(hl, i, l1), (al_truthy(am) ? am : (al_truthy(mp) ? a1 : null)), (al_truthy(lm) ? lm : (al_truthy(mp) ? ((!al_truthy(a1)) ? l1 : null) : null)));
+    }
+  }
+}
+
+/** Extract linear scalar fold ops from `acc` (node 1) to `root`, returning `(list k-tid fold-ops)` or nil. */
+// local
+function xaBeX64StExtractFold(tdag, invs, ha, hl, i, n, cur, kTid, fops) {
+  if ((i >= n)) {
+    if (((kTid >= 0n) && pairp(fops) && (cur === al_wrap((n - 1n))))) {
+      return [kTid, reverse(fops)];
+    } else {
+      return null;
+    }
+  } else if ((!(al_truthy(al_vec_ref(ha, i))))) {
+    return xaBeX64StExtractFold(tdag, invs, ha, hl, al_wrap((i + 1n)), n, cur, kTid, fops);
+  } else {
+    const nd = al_vec_ref(tdag, i);
+    const tag = head(nd);
+    if (((al_eq(tag, sym("un")) || al_eq(tag, sym("sh"))) && (nth(2n, nd) === cur))) {
+      return xaBeX64StExtractFold(tdag, invs, ha, hl, al_wrap((i + 1n)), n, i, kTid, cons([nth(1n, nd), (al_eq(tag, sym("sh")) ? nth(3n, nd) : null)], fops));
+    } else if (al_eq(tag, sym("bin"))) {
+      const op = nth(1n, nd);
+      const a = nth(2n, nd);
+      const b = nth(3n, nd);
+      const other = ((a === cur) ? b : (((b === cur) && (!(al_eq(op, sym("sub"))))) ? a : -1n));
+      if ((other < 0n)) {
+        return null;
+      } else {
+        const ond = al_vec_ref(tdag, other);
+        if ((al_eq(head(ond), sym("inv")) &&
+          al_truthy((() => {
+            const ck = nth(nth(1n, ond), invs);
+            return (
+              al_eq(head(ck), sym("reg"))
+                ? true
+                : al_or(xaBeX64I32Fits(tail(ck)), () => al_bool((kTid >= 0n)))
+            );
+          })()))) {
+          return xaBeX64StExtractFold(tdag, invs, ha, hl, al_wrap((i + 1n)), n, i, kTid, cons([op, nth(nth(1n, ond), invs)], fops));
+        } else if ((al_truthy(al_vec_ref(hl, other)) && (kTid < 0n))) {
+          return xaBeX64StExtractFold(tdag, invs, ha, hl, al_wrap((i + 1n)), n, i, other, cons([op, sym("k")], fops));
+        } else {
+          return null;
+        }
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Rebuild a compact `prep` sub-DAG from nodes `0..k-tid` containing only `(ld)`, prep ops, and prep-only invariants. */
+// local
+function xaBeX64StPrunePrep(tdag, invs, i, kTid, idM, pRev, icM, icRev) {
+  if ((i > kTid)) {
+    return [xaAirListToVec(reverse(pRev)), reverse(icRev), (idM.get(kTid) ?? null)];
+  } else {
+    const nd = al_vec_ref(tdag, i);
+    const tag = head(nd);
+    const nid = xaListLen(pRev);
+    if (al_eq(tag, sym("ld"))) {
+      return xaBeX64StPrunePrep(tdag, invs, al_wrap((i + 1n)), kTid, mapPut(idM, i, 0n), cons(nd, pRev), icM, icRev);
+    } else if (al_eq(tag, sym("inv"))) {
+      const dd = xaBeX64AvxDedupItem(nth(nth(1n, nd), invs), icM, icRev);
+      return xaBeX64StPrunePrep(tdag, invs, al_wrap((i + 1n)), kTid, mapPut(idM, i, nid), cons([sym("inv"), head(dd)], pRev), head(tail(dd)), tail(tail(dd)));
+    } else if (((al_eq(tag, sym("un")) || al_eq(tag, sym("sh"))) && idM.has(nth(2n, nd)))) {
+      return xaBeX64StPrunePrep(tdag, invs, al_wrap((i + 1n)), kTid, mapPut(idM, i, nid), cons(
+        (
+          al_eq(tag, sym("un"))
+            ? [sym("un"), nth(1n, nd), (idM.get(nth(2n, nd)) ?? null)]
+            : [sym("sh"), nth(1n, nd), (idM.get(nth(2n, nd)) ?? null), nth(3n, nd)]
+        ),
+        pRev
+      ), icM, icRev);
+    } else if ((al_eq(tag, sym("bin")) && idM.has(nth(2n, nd)) && idM.has(nth(3n, nd)))) {
+      return xaBeX64StPrunePrep(tdag, invs, al_wrap((i + 1n)), kTid, mapPut(idM, i, nid), cons(
+        [sym("bin"), nth(1n, nd), (idM.get(nth(2n, nd)) ?? null), (idM.get(nth(3n, nd)) ?? null)],
+        pRev
+      ), icM, icRev);
+    } else {
+      return xaBeX64StPrunePrep(tdag, invs, al_wrap((i + 1n)), kTid, idM, pRev, icM, icRev);
+    }
+  }
+}
+
+/** Run Mode 5 symbolic execution over `body`, returning state vector `s` or nil. */
+// local
+function xaBeX64StRunSym(body, cnt, idxR, copyR) {
+  const init = xaBeX64AvxInitSym(0n, null, null, new Map());
+  const n16 = xaBeX64AvxIntern([sym("cnt"), 0n], nth(1n, init));
+  const n17 = xaBeX64AvxIntern([sym("bidx"), 0n], tail(n16));
+  const e0 = vecSet(nth(0n, init), cnt, head(n16));
+  const e1 = ((copyR >= 0n) ? vecSet(e0, copyR, head(n16)) : e0);
+  return xaBeX64StSymLoop(body, [
+    ((idxR >= 0n) ? vecSet(e1, idxR, head(n17)) : e1),
+    tail(n17),
+    0n,
+    0n,
+    -1n,
+    null,
+    null,
+    null,
+    new Map(),
+    null
+  ], cnt);
+}
+
+/** Build final Mode 5 plan (`pure` 5P or `hyb` 5H) from unified `(tdag invs rtid)`, or nil. */
+// local
+function xaBeX64StPickMode(u0) {
+  const tdag = nth(0n, u0);
+  const invs = nth(1n, u0);
+  const rtid = nth(2n, u0);
+  const nt = al_len(tdag);
+  const fl = xaBeX64StDagFlags(tdag, 2n, nt, vecSet(xaBeX64AvxMkvec(nt, null, null), 1n, true), vecSet(xaBeX64AvxMkvec(nt, null, null), 0n, true), null, null);
+  if (((!(al_truthy(nth(2n, fl)))) && (nt >= 4n))) {
+    return [sym("pure"), tdag, invs, rtid];
+  } else if (al_truthy(nth(3n, fl))) {
+    const ex = xaBeX64StExtractFold(tdag, invs, nth(0n, fl), nth(1n, fl), 2n, nt, 1n, -1n, null);
+    if ((ex === null)) {
+      return null;
+    } else {
+      const pr = xaBeX64StPrunePrep(tdag, invs, 0n, nth(0n, ex), new Map(), null, new Map(), null);
+      return [sym("hyb"), nth(0n, pr), nth(1n, pr), nth(2n, pr), nth(1n, ex)];
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil. */
+/** @param {bigint} refCnt */
+function xaBeX64StAnalyze(origRev, afterJcc, acc, entryLive, exitLive, refCnt) {
+  const lm = (
+    ((refCnt === 1n) && ((entryLive & 65536n) === 0n) && ((exitLive & 65536n) === 0n))
+      ? xaBeX64StMatchLatch(origRev, acc)
+      : null
+  );
+  if ((lm === null)) {
+    return null;
+  } else {
+    const kind = nth(0n, lm);
+    const cnt = nth(1n, lm);
+    const lim = nth(2n, lm);
+    const idxR = nth(3n, lm);
+    const copyR = nth(4n, lm);
+    const s = xaBeX64StRunSym(nth(5n, lm), cnt, idxR, copyR);
+    if ((s === null)) {
+      return null;
+    } else {
+      const env = al_vec_ref(s, 0n);
+      const nodes = xaAirListToVec(reverse(head(al_vec_ref(s, 1n))));
+      const nn = al_len(nodes);
+      const dm = al_vec_ref(s, 2n);
+      const um = al_vec_ref(s, 3n);
+      const base = al_vec_ref(s, 4n);
+      const tgd = al_vec_ref(s, 5n);
+      const lds = reverse(al_vec_ref(s, 6n));
+      const nl = xaListLen(lds);
+      const menv = al_vec_ref(s, 7n);
+      const csp = al_vec_ref(nodes, al_vec_ref(env, cnt));
+      const wantSt = al_wrap(((al_truthy(tgd) ? 64n : 8n) * nl));
+      const limR = (al_eq(kind, sym("jl-r")) ? lim : (al_eq(kind, sym("jl-m")) ? tail(lim) : -1n));
+      const skipM = (48n | (al_wrap((1n << (cnt & 63n))) | (((copyR >= 0n) ? al_wrap((1n << (copyR & 63n))) : 0n) | (((idxR >= 0n) ? al_wrap((1n << (idxR & 63n))) : 0n) | ((limR >= 0n) ? al_wrap((1n << (limR & 63n))) : 0n)))));
+      const stM = ((dm & (65535n ^ skipM)) & (um | (exitLive & 65535n)));
+      const ldp = (((nl === 4n) || (nl === 8n)) ? xaBeX64StCheckLds(lds, head(head(lds)), 0n, null, null) : null);
+      if (((ldp === null) ||
+        (!(al_eq(head(csp), sym("cnt")))) ||
+        (!(nth(1n, csp) === wantSt)) ||
+        (base < 0n) ||
+        (!((dm & al_wrap((1n << (base & 63n)))) === 0n)) ||
+        (al_eq(kind, sym("jl-r")) && (!((dm & al_wrap((1n << (lim & 63n)))) === 0n))) ||
+        (al_eq(kind, sym("jl-m")) && (!((um & al_wrap((1n << (limR & 63n)))) === 0n))) ||
+        (!al_truthy(xaBeX64I32Fits(head(head(lds))))) ||
+        ((nl === 8n) && (!(al_truthy(xaBeX64I32Fits((head(head(lds)) + 32n)))))) ||
+        (!(al_truthy(xaBeX64StSlotsDeadP(al_vec_ref(s, 9n), afterJcc)))) ||
+        (al_eq(kind, sym("jl-m")) && (al_vec_ref(s, 8n)).has(head(lim))))) {
+        return null;
+      } else {
+        const vs = xaBeX64StOrderAccs(0n, stM, ((nl === 8n) ? menv : env), xaBeX64StMasks(nodes, 0n, nn, null), [-1n, -1n, -1n, -1n]);
+        if ((vs === null)) {
+          return null;
+        } else {
+          const ef = ((nl === 8n) ? menv : env);
+          const badRm = (dm | skipM);
+          const r0 = [
+            al_vec_ref(ef, nth(0n, vs)),
+            al_vec_ref(ef, nth(1n, vs)),
+            al_vec_ref(ef, nth(2n, vs)),
+            al_vec_ref(ef, nth(3n, vs))
+          ];
+          const u0 = xaBeX64StUnifyWl([cons(sym("visit"), r0)], mapPut(mapPut(new Map(), head(ldp), 0n), vs, 1n), [[sym("acc")], [sym("ld")]], new Map(), null, nodes, badRm, r0);
+          const r1 = [
+            al_vec_ref(env, nth(0n, vs)),
+            al_vec_ref(env, nth(1n, vs)),
+            al_vec_ref(env, nth(2n, vs)),
+            al_vec_ref(env, nth(3n, vs))
+          ];
+          const u1 = (
+            ((u0 === null) || (nl === 4n))
+              ? u0
+              : xaBeX64StUnifyWl([cons(sym("visit"), r1)], mapPut(mapPut(new Map(), tail(ldp), 0n), r0, 1n), [[sym("acc")], [sym("ld")]], new Map(), null, nodes, badRm, r1)
+          );
+          const mode = (((!(u1 === null)) && al_equal(u0, u1)) ? xaBeX64StPickMode(u0) : null);
+          if ((mode === null)) {
+            return null;
+          } else {
+            return [
+              kind,
+              cnt,
+              lim,
+              idxR,
+              copyR,
+              wantSt,
+              tgd,
+              ((nl === 8n) ? 2n : 1n),
+              base,
+              head(head(lds)),
+              vs,
+              mode,
+              xaBeX64AvxInvRegMask(nth(1n, u0), 0n)
+            ];
+          }
+        }
+      }
+    }
+  }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3465,6 +3465,60 @@ function xaBeX64SwFallback(ir, prePro, pro, rest, fr, spillM, cmod) {
       return xaBeX64SwReadloopRet(ir, prePro, pro, rest, fr, spillM, cmod);
     }
   }
+}
+
+/** Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks. */
+function xaBeX64LrSelftest() {
+  const a = [
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 32n],
+    [3n, 5n, -24n, 7n],
+    [4n, 6n, 10n],
+    [4n, 0n, 0n],
+    [0n, 1n],
+    [2n, 2n, 5n, -24n],
+    [11n, 2n, 1n],
+    [3n, 5n, -24n, 2n],
+    [22n, 2n, 6n],
+    [5n, "ge", 2n],
+    [11n, 0n, 1n],
+    [7n, 1n],
+    [0n, 2n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const b = [
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 32n],
+    [4n, 6n, 10n],
+    [4n, 0n, 0n],
+    [0n, 1n],
+    [1n, 2n, 7n],
+    [11n, 2n, 1n],
+    [3n, 5n, -24n, 2n],
+    [22n, 2n, 6n],
+    [5n, "ge", 2n],
+    [11n, 0n, 1n],
+    [11n, 7n, 1n],
+    [7n, 1n],
+    [0n, 2n],
+    [2n, 0n, 5n, -24n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const ra = xaBeX64LivenessOptR3(a, xaBeX64CollectRefLbls(a, new Map()), null, null, -1000000000n, null);
+  const rb = xaBeX64LivenessOptR3(b, xaBeX64CollectRefLbls(b, new Map()), null, null, -1000000000n, null);
+  return [
+    al_bool((member([0n, ".Llrx_1"], ra) === null)),
+    al_bool((!(member([5n, "l", ".Llrb_1"], member([3n, 5n, -24n, 2n], tail(member([3n, 5n, -24n, 2n], ra)))) === null))),
+    al_equal(head(tail(member([0n, ".Llrx_1"], rb))), [3n, 5n, -24n, 2n])
+  ];
 }
 
 /**

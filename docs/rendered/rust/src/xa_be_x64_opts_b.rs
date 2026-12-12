@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2662,6 +2662,74 @@ fn xa_be_x64_sw_fallback(ir: Val, pre_pro: Val, pro: Val, rest: Val, fr: Val, sp
             xa_be_x64_sw_readloop_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
         }
     }
+}
+
+/// Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+pub fn xa_be_x64_lr_selftest() -> Val {
+    let a = vec![
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 32],
+        vec![3, 5, -24, 7],
+        vec![4, 6, 10],
+        vec![4, 0, 0],
+        vec![0, 1],
+        vec![2, 2, 5, -24],
+        vec![11, 2, 1],
+        vec![3, 5, -24, 2],
+        vec![22, 2, 6],
+        vec![5, "ge", 2],
+        vec![11, 0, 1],
+        vec![7, 1],
+        vec![0, 2],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let b = vec![
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 32],
+        vec![4, 6, 10],
+        vec![4, 0, 0],
+        vec![0, 1],
+        vec![1, 2, 7],
+        vec![11, 2, 1],
+        vec![3, 5, -24, 2],
+        vec![22, 2, 6],
+        vec![5, "ge", 2],
+        vec![11, 0, 1],
+        vec![11, 7, 1],
+        vec![7, 1],
+        vec![0, 2],
+        vec![2, 0, 5, -24],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let ra = xa_be_x64_liveness_opt_r3(
+        a,
+        xa_be_x64_collect_ref_lbls(a, HashMap::new()),
+        None,
+        None,
+        -1000000000,
+        None
+    );
+    let rb = xa_be_x64_liveness_opt_r3(
+        b,
+        xa_be_x64_collect_ref_lbls(b, HashMap::new()),
+        None,
+        None,
+        -1000000000,
+        None
+    );
+    vec![
+        (member(vec![0, ".Llrx_1"], ra)).is_none(),
+        (!((member(vec![5, "l", ".Llrb_1"], member(vec![3, 5, -24, 2], tail(member(vec![3, 5, -24, 2], ra))))).is_none())),
+        (head(tail(member(vec![0, ".Llrx_1"], rb))) == vec![3, 5, -24, 2])
+    ]
 }
 
 /// Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
