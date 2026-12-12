@@ -57,6 +57,40 @@
         (spill-cfg (fxand x9 65535) (fxand x8 65535) (fxand x7 65535) (fxand x2 65535)
           (fxand x1 65535) (fxand x0 65535) (fx- n 1))))))
 
+;; Raw i64 + raw f64 values live only into a catch-return / xa-try handler across a throwing call
+;; (verifies xa-be-x64-dss-cfg fails closed when any local label has its address taken by h.catch.enter).
+(def risky-throw ((x i64)) -> i64 !try
+  (if (fx= x 0) (error "boom") (fx+ x 1)))
+
+(def catch-only-raw ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g f64) (flag i64)) !try
+  (let* ((k0 (fx+ (fx* a 7) (fx* b 11)))
+         (k1 (fx+ (fx* c 13) (fx* d 17)))
+         (k2 (fx+ (fx* e 19) (fx* f 23)))
+         (k3 (fxxor k0 k1))
+         (k4 (fx+ k1 k2))
+         (k5 (fx- k2 k0))
+         (k6 (fx+ k3 k4))
+         (k7 (fxxor k4 k5))
+         (fk (f64+ (f64* g 3.0) 1.5))
+         (r (xa-try (lambda () (risky-throw flag)))))
+    (if (eq (at r 0) 'ok)
+      (list (fx+ (at r 1) 1000) 0.0)
+      (list (fx+ (fx+ (fx+ k0 k1) (fx+ k2 k3)) (fx+ (fx+ k4 k5) (fx+ k6 k7))) fk))))
+
+;; Equality/inequality counted-loop BCE -> unsigned guard (`l.eq -> l.uge`, `l.ne -> l.ult`) edge cases:
+;; inverted `fx=`, swapped `fx!=` (`lim` on left), negative `b0` (must route to slow path), stride 2 (`c=16`),
+;; and secondary use of the compare boolean `done`.
+(def eq-loop-s1 ((s str) (i i64) (lim i64) (acc i64)) -> i64
+  (let ((done (fx= i lim)))
+    (if done
+      (if done acc -1)
+      (eq-loop-s1 s (fx+ i 1) lim (fx+ acc (if (fx>= i 0) (byte s i) (fx- 0 i)))))))
+
+(def ne-swap-s2 ((s str) (i i64) (lim i64) (acc i64)) -> i64
+  (if (not (fx= lim i))
+    (ne-swap-s2 s (fx+ i 2) lim (fx+ acc (byte s i)))
+    acc))
+
 ;; Build a string of `n` repeating ASCII bytes starting at `base` using an affine `!strbuf`.
 (def fill-str ((out !strbuf) (i i64) (n i64) (base i64)) -> str
   (if (fx>= i n) (strbuf-to-str out)
@@ -73,5 +107,9 @@
          ;; Large >= 256 KiB strbuf + bytes-ascii-downcase exercising rt_w1s_pfree_large_alloc + old-gen freeze.
          (big (fill-str (strbuf-new 300000) 0 300000 65))
          (low (bytes-ascii-downcase big))
-         (r5 (list (len low) (byte low 0) (byte low 25) (byte low 299999))))
-    (list r1 r2 r3 r4 r5)))
+         (r5 (list (len low) (byte low 0) (byte low 25) (byte low 299999)))
+         (r6 (list (catch-only-raw 1 2 3 4 5 6 4.0 1) (catch-only-raw 1 2 3 4 5 6 4.0 0)))
+         ;; eq->uge / ne->ult fast-clone & negative-b0 / empty / swapped-operand slow-path parity.
+         (r7 (list (eq-loop-s1 s280 0 16 0) (eq-loop-s1 s280 -4 12 0) (eq-loop-s1 s280 12 12 7)
+                   (ne-swap-s2 s280 0 20 0) (ne-swap-s2 s280 20 20 5))))
+    (list r1 r2 r3 r4 r5 r6 r7)))
