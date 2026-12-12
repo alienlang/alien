@@ -1476,8 +1476,8 @@ func xaeMacReservedP(_ hn: Any?) -> Any? {
         (Int64(hn.count) >= 8 && sub(hn, 0, 8) == "xa-pvec-"))
 }
 
-/// Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
-func xaeMacMgidLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+/// Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow.
+func xaeMacMgidLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: Int64) -> Int64 {
     if i >= n {
         return -1
     } else {
@@ -1489,7 +1489,12 @@ func xaeMacMgidLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
                 return -1
             }
         } else if (c >= 48 && c <= 57) {
-            return xaeMacMgidLoop(s, i + 1, n, (acc * 10) + (c - 48))
+            let d = c - 48
+            if (acc > 115292150460684697 || (acc == 115292150460684697 && d > 5)) {
+                return -1
+            } else {
+                return xaeMacMgidLoop(s, i + 1, n, (acc * 10) + d)
+            }
         } else {
             return -1
         }
@@ -1922,24 +1927,9 @@ func xaeMacRwGs(_ form: Any?, _ inQq: Any?, _ depth: Any?) -> Any? {
     }
 }
 
-/// Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
-func xaeMacParseMgId(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
-    if i >= n {
-        return -1
-    } else {
-        let c = s[i]
-        if c == 95 {
-            if i > 5 {
-                return acc
-            } else {
-                return -1
-            }
-        } else if (c >= 48 && c <= 57) {
-            return xaeMacParseMgId(s, i + 1, n, (acc * 10) + (c - 48))
-        } else {
-            return -1
-        }
-    }
+/// Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow.
+func xaeMacParseMgId(_ s: String, _ i: Int64, _ n: Int64, _ acc: Int64) -> Int64 {
+    return xaeMacMgidLoop(s, i, n, acc)
 }
 
 /// Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.

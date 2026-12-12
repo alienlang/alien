@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 36 fns, 0 structs | 19 effectful]
+// [Alien pure view (rust) | 37 fns, 0 structs | 19 effectful]
 // effects: sys-exec=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -167,18 +167,34 @@ fn xal_take_list(flag: String, rest: XalStrlist, opts: HashMap<String, Val>, key
     }
 }
 
-/// Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
-pub fn xal_parse_jobs_str(s: String) -> Val {
-    let n = s.len();
-    if ((n == 0) || (!(al_truthy(&(xal_all_digits(s, 0, n)))))) {
+/// Tail-recursively parses an integer in 1..16 without BigInt allocation (fails closed as soon as acc > 16).
+// local
+fn xal_parse_jobs_loop(s: String, i: i64, n: i64, acc: i64) -> Option<i64> {
+    if (acc > 16) {
         None
-    } else {
-        let v = (s as i64);
-        if ((v >= 1) && (v <= 16)) {
-            al_wrap((0 + v))
+    } else if (i >= n) {
+        if (acc >= 1) {
+            acc
         } else {
             None
         }
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xal_parse_jobs_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        } else {
+            None
+        }
+    }
+}
+
+/// Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
+pub fn xal_parse_jobs_str(s: String) -> Option<i64> {
+    let n = s.len();
+    if (n == 0) {
+        None
+    } else {
+        xal_parse_jobs_loop(s, 0, n, 0)
     }
 }
 
@@ -316,18 +332,21 @@ fn xal_as_rfind_byte(s: String, i: i64, b: i64) -> i64 {
 }
 
 /// Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+/// Colons inside directory components (before the last `/`) are preserved as part of the path.
 // local
 fn xal_as_parse_source_spec(spec: String) -> XalRespair {
-    let col = xal_as_rfind_byte(spec, al_wrap((spec.len() - 1)), 58);
-    if (col < 0) {
-        if (spec.len() == 0) {
+    let n = spec.len();
+    let col = xal_as_rfind_byte(spec, al_wrap((n - 1)), 58);
+    let sl = xal_as_rfind_byte(spec, al_wrap((n - 1)), 47);
+    if ((col < 0) || (col < sl)) {
+        if (n == 0) {
             cons(None, "empty --source path")
         } else {
             cons(true, cons(spec, None))
         }
     } else {
         let p = (&spec[0..col] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let ds = xal_split_commas((&spec[al_wrap((col + 1))..spec.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 0, None);
+        let ds = xal_split_commas((&spec[al_wrap((col + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 0, None);
         if (p.len() == 0) {
             cons(None, concat("empty path in --source ", spec))
         } else if ds.is_none() {
@@ -353,31 +372,44 @@ fn xal_as_dirname(path: String) -> String {
 
 /// Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
 // local
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 fn xal_as_load_one_source(path: String, qdefs: Vec<String>, standalone_p: bool) -> XalRespair {
     if (!al_truthy(&(xal_regular_file_p(path)))) {
         cons(None, concat("input file not found: ", path))
     } else {
-        let pr = try_parse_lisp(read_file(path));
-        if (!(al_eq(al_at(pr, 0), sym("ok")))) {
-            cons(None, concat("parse error in ", path, ": ", (al_at(pr, 1)).to_string()))
-        } else if qdefs.is_none() {
-            cons(true, al_at(pr, 1))
+        let rd = xal_safe_read_file(path);
+        if head(rd).is_none() {
+            rd
         } else {
-            xal_as_extract_quoted_defs(al_at(pr, 1), qdefs, standalone_p)
+            let pr = try_parse_lisp(tail(rd));
+            if (!(al_eq(al_at(pr, 0), sym("ok")))) {
+                cons(None, concat("parse error in ", path, ": ", (al_at(pr, 1)).to_string()))
+            } else if qdefs.is_none() {
+                cons(true, al_at(pr, 1))
+            } else {
+                xal_as_extract_quoted_defs(al_at(pr, 1), qdefs, standalone_p)
+            }
         }
     }
 }
 
 /// Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+/// When a raw spec itself names an existing regular file (including a basename containing `:`), loads it whole.
 // local
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 fn xal_as_load_sources(specs: Vec<String>, standalone_p: bool, acc: Vec<Val>) -> XalRespair {
     if specs.is_none() {
         cons(true, acc)
     } else {
+        let raw = head(specs);
         xal_let_ok(
-            sp(xal_as_parse_source_spec(head(specs)))(fs(xal_as_load_one_source(head(sp), tail(sp), standalone_p))),
+            (sp(
+                if ((raw.len() > 0) && al_truthy(&(xal_regular_file_p(raw)))) {
+                    cons(true, cons(raw, None))
+                } else {
+                    xal_as_parse_source_spec(raw)
+                }
+            ))(fs(xal_as_load_one_source(head(sp), tail(sp), standalone_p))),
             xal_as_load_sources(tail(specs), standalone_p, xal_append_fast(acc, fs))
         )
     }
@@ -385,7 +417,7 @@ fn xal_as_load_sources(specs: Vec<String>, standalone_p: bool, acc: Vec<Val>) ->
 
 /// Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
 // local
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 fn xal_as_verify_in_tmp(lean_bin: String, tmp_dir: String, mod_name: String, src: String, import_pre: bool, pre_mod: String, out_path: Option<String>) -> XalRespair {
     let pre_ok = if (!al_truthy(&(import_pre))) {
         cons(true, true)
@@ -400,7 +432,7 @@ fn xal_as_verify_in_tmp(lean_bin: String, tmp_dir: String, mod_name: String, src
                     let dir = (if out_path.is_none() { "." } else { xal_as_dirname(out_path) });
                     let cand = concat(dir, "/", pre_mod, ".lean");
                     if al_truthy(&(xal_regular_file_p(cand))) {
-                        cons(true, read_file(cand))
+                        xal_safe_read_file(cand)
                     } else {
                         cons(None, concat("--verify-lean: custom prelude not found at ", cand))
                     }
@@ -788,15 +820,17 @@ fn xal_validate_out_path(out_path: Val, inputs: Val) -> Val {
     }
 }
 
-/// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
+/// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec`).
 // local
 fn xal_source_paths(srcs: Val, acc: Val) -> Val {
     if srcs.is_none() {
         reverse(acc)
     } else {
         let s = head(srcs);
-        let c = xal_as_rfind_byte(s, al_wrap((s.len() - 1)), 58);
-        let p = if (c > 0) {
+        let n = s.len();
+        let c = xal_as_rfind_byte(s, al_wrap((n - 1)), 58);
+        let sl = xal_as_rfind_byte(s, al_wrap((n - 1)), 47);
+        let p = if ((c > 0) && (c > sl)) {
             (&s[0..c] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else {
             s

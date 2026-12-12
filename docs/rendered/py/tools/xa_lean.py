@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 36 fns, 0 structs | 19 effectful]
+# [Alien pure view (python) | 37 fns, 0 structs | 19 effectful]
 # effects: sys-exec=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -185,17 +185,30 @@ def xal_take_list(flag: str, rest: XalStrlist, opts: dict[str, Any], key: str) -
         cur = al_map_get_or(opts, key, None)
         return xal_parse_args_loop(tail(rest), map_put(opts, key, xal_append_fast(cur, [head(rest)])))
 
-# Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
-def xal_parse_jobs_str(s: str):
-    n = al_len(s)
-    if (al_num_eq(n, 0) or (not al_truthy(xal_all_digits(s, 0, n)))):
+# Tail-recursively parses an integer in 1..16 without BigInt allocation (fails closed as soon as acc > 16).
+# local
+def xal_parse_jobs_loop(s: str, i: int, n: int, acc: int) -> int | None:
+    if (acc > 16):
         return None
-    else:
-        v = al_int(s)
-        if ((v >= 1) and (v <= 16)):
-            return al_wrap((0 + v))
+    elif (i >= n):
+        if (acc >= 1):
+            return acc
         else:
             return None
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xal_parse_jobs_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        else:
+            return None
+
+# Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
+def xal_parse_jobs_str(s: str) -> int | None:
+    n = al_len(s)
+    if al_num_eq(n, 0):
+        return None
+    else:
+        return xal_parse_jobs_loop(s, 0, n, 0)
 
 # Consumes and validates the `--jobs` flag value, returning exit code 2 on missing or out-of-range values.
 def xal_take_jobs(rest: XalStrlist, opts: dict[str, Any]) -> XalRespair:
@@ -305,17 +318,20 @@ def xal_as_rfind_byte(s: str, i: int, b: int) -> int:
         return xal_as_rfind_byte(s, al_wrap((i - 1)), b)
 
 # Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+# Colons inside directory components (before the last `/`) are preserved as part of the path.
 # local
 def xal_as_parse_source_spec(spec: str) -> XalRespair:
-    col = xal_as_rfind_byte(spec, al_wrap((al_len(spec) - 1)), 58)
-    if (col < 0):
-        if al_num_eq(al_len(spec), 0):
+    n = al_len(spec)
+    col = xal_as_rfind_byte(spec, al_wrap((n - 1)), 58)
+    sl = xal_as_rfind_byte(spec, al_wrap((n - 1)), 47)
+    if ((col < 0) or (col < sl)):
+        if al_num_eq(n, 0):
             return cons(None, "empty --source path")
         else:
             return cons(True, cons(spec, None))
     else:
         p = al_sub(spec, 0, col)
-        ds = xal_split_commas(al_sub(spec, al_wrap((col + 1)), al_len(spec)), 0, 0, None)
+        ds = xal_split_commas(al_sub(spec, al_wrap((col + 1)), n), 0, 0, None)
         if al_num_eq(al_len(p), 0):
             return cons(None, ("empty path in --source " + spec))
         elif (ds is None):
@@ -336,34 +352,46 @@ def xal_as_dirname(path: str) -> str:
 
 # Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
 # local
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xal_as_load_one_source(path: str, qdefs: list[str], standalone_p: bool) -> XalRespair:
     if (not al_truthy(xal_regular_file_p(path))):
         return cons(None, ("input file not found: " + path))
     else:
-        pr = try_parse_lisp(read_file(path))
-        if (not al_eq(al_at(pr, 0), sym("ok"))):
-            return cons(None, ("parse error in " + path + ": " + str(al_at(pr, 1))))
-        elif (qdefs is None):
-            return cons(True, al_at(pr, 1))
+        rd = xal_safe_read_file(path)
+        if (head(rd) is None):
+            return rd
         else:
-            return xal_as_extract_quoted_defs(al_at(pr, 1), qdefs, standalone_p)
+            pr = try_parse_lisp(tail(rd))
+            if (not al_eq(al_at(pr, 0), sym("ok"))):
+                return cons(None, ("parse error in " + path + ": " + str(al_at(pr, 1))))
+            elif (qdefs is None):
+                return cons(True, al_at(pr, 1))
+            else:
+                return xal_as_extract_quoted_defs(al_at(pr, 1), qdefs, standalone_p)
 
 # Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+# When a raw spec itself names an existing regular file (including a basename containing `:`), loads it whole.
 # local
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xal_as_load_sources(specs: list[str], standalone_p: bool, acc: list[Any]) -> XalRespair:
     if (specs is None):
         return cons(True, acc)
     else:
+        raw = head(specs)
         return xal_let_ok(
-            sp(xal_as_parse_source_spec(head(specs)))(fs(xal_as_load_one_source(head(sp), tail(sp), standalone_p))),
+            (sp(
+                (
+                    cons(True, cons(raw, None))
+                    if ((al_len(raw) > 0) and al_truthy(xal_regular_file_p(raw)))
+                    else xal_as_parse_source_spec(raw)
+                )
+            ))(fs(xal_as_load_one_source(head(sp), tail(sp), standalone_p))),
             xal_as_load_sources(tail(specs), standalone_p, xal_append_fast(acc, fs))
         )
 
 # Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
 # local
-# !caps: (!fs !exec)
+# !caps: (!fs !exec !try)
 def xal_as_verify_in_tmp(lean_bin: str, tmp_dir: str, mod_name: str, src: str, import_pre: bool, pre_mod: str, out_path: str | None) -> XalRespair:
     pre_ok = (
         cons(True, True)
@@ -397,7 +425,7 @@ def xal_as_verify_in_tmp(lean_bin: str, tmp_dir: str, mod_name: str, src: str, i
                                         (
                                             lambda cand:
                                                 (
-                                                    cons(True, read_file(cand))
+                                                    xal_safe_read_file(cand)
                                                     if al_truthy(xal_regular_file_p(cand))
                                                     else cons(None, ("--verify-lean: custom prelude not found at " + cand))
                                                 )
@@ -704,15 +732,17 @@ def xal_validate_out_path(out_path, inputs):
         else:
             return None
 
-# Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
+# Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec`).
 # local
 def xal_source_paths(srcs, acc):
     if (srcs is None):
         return reverse(acc)
     else:
         s = head(srcs)
-        c = xal_as_rfind_byte(s, al_wrap((al_len(s) - 1)), 58)
-        p = (al_sub(s, 0, c) if (c > 0) else s)
+        n = al_len(s)
+        c = xal_as_rfind_byte(s, al_wrap((n - 1)), 58)
+        sl = xal_as_rfind_byte(s, al_wrap((n - 1)), 47)
+        p = (al_sub(s, 0, c) if ((c > 0) and (c > sl)) else s)
         return xal_source_paths(tail(srcs), cons(p, cons(s, acc)))
 
 # Write `text` to `out-path` after validating safety, returning nil on success or an error message string.

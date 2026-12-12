@@ -2776,12 +2776,17 @@ func xcbArchCtx(_ c: XaiCfgMap, _ arch: String) -> XaiCfgMap {
     }
 }
 
-/// Decimal value of the digit string s from i.
-func xcbDigits(_ s: String, _ i: Int64, _ acc: Int64) -> Int64 {
+/// Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed.
+func xcbDigits(_ s: String, _ i: Int64, _ acc: Int64) -> Int64? {
     if i >= Int64(s.count) {
         return acc
     } else {
-        return xcbDigits(s, i + 1, (acc * 10) + (s[i] - 48))
+        let d = s[i] - 48
+        if (acc > 115292150460684697 || (acc == 115292150460684697 && d > 5)) {
+            return nil
+        } else {
+            return xcbDigits(s, i + 1, (acc * 10) + d)
+        }
     }
 }
 

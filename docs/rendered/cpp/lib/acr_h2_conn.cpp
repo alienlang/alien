@@ -1316,6 +1316,8 @@ struct ReadFrameRes;
     const auto st = ph.status;
     if (st < int64_t{100}) {
       return ph_fail(ph, "missing or invalid :status");
+    } else if (st == int64_t{101}) {
+      return ph_fail(ph, ":status 101 is not allowed in HTTP/2");
     } else if ((ph.clen >= int64_t{0}) && ((st < int64_t{200}) || (st == int64_t{204}))) {
       return ph_fail(ph, "content-length forbidden on 1xx/204 response");
     } else {

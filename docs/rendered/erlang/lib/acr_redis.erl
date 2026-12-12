@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 98 fns, 12 structs | 44 effectful]
+% [Alien pure view (erlang) | 97 fns, 12 structs | 43 effectful]
 % effects: spawn=3
 -module(acr_redis).
 -export([resp_max_depth/0, resp_max_bulk_len/0, resp_max_elems/0, resp_max_line_len/0, resp_max_push_skip/0, redis_max_timeout_ms/0, redis_pool_checkout_ms/0, resp_encode/1, resp_encode_cmd/1, resp_decode_at/2, resp_decode/1, redis_connect/3, redis_cmd/2, redis_get/2, redis_set/3, redis_del/2, redis_incr/2, redis_pipeline/2, redis_close/1, redis_pool_start/4, redis_pool_checkout/2, redis_pool_checkin/2, redis_pool_drop/2, redis_pool_cmd_opts/3, redis_pool_cmd/2, redis_pool_stats/1, redis_pool_stop/1]).
@@ -989,82 +989,79 @@ resp_need(Buf) ->
             end
     end.
 
-%% Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
-%% socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
+%% Self-tail-recursive RESP read/decode loop: reads without overshooting exact frame ends or the 16 MiB
+%% cap, and attempts decode on exact-length hits, drained reads, buffer cap, or 2x growth (O(1) stack).
 % local
 % !caps: !io
-% -spec resp_attempt(integer(), list(string()), integer(), integer(), integer(), boolean(), integer(), boolean()) -> result({respval(), {string(), integer()}}, string()).
-resp_attempt(Fd, Chunks, Total, Last, Need, Exact, Deadline, Drained) ->
-    case (((Total >= Need) andalso
-            (al_truthy(Exact) orelse al_truthy(Drained) orelse (Total >= al_wrap((2 * Last))))) orelse
-        (Total >= 16842768)) of
+% -spec resp_fill(integer(), list(string()), integer(), integer(), integer(), boolean(), integer(), boolean(), boolean()) -> result({respval(), {string(), integer()}}, string()).
+resp_fill(Fd, Chunks, Total, Last, Need, Exact, Deadline, Blocking, TryNow) ->
+    case al_truthy(TryNow) of
         true ->
-            Joined = join_chunks(Chunks),
-            case resp_decode_at(Joined, 0) of
-                _ -> ok([al_car(p) | al_cons(Joined, al_cdr(p))]);
-                _ -> case al_truthy(err_incomplete_p(e)) of
-                    true ->
-                        case (Total >= 16842768) of
-                            true -> err("limit: RESP frame buffer exceeded 16 MiB");
-                            false ->
-                                Np = resp_need(Joined),
-                                resp_fill(Fd, [Joined], Total, Total, al_car(Np), al_cdr(Np), Deadline, true)
-                        end;
-                    false -> err(e)
-                end;
-                _ -> nil
-            end;
-        false -> resp_fill(Fd, Chunks, Total, Last, Need, Exact, Deadline, Drained)
-    end.
-
-%% Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
-%% frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
-% local
-% !caps: !io
-% -spec resp_fill(integer(), list(string()), integer(), integer(), integer(), boolean(), integer(), boolean()) -> result({respval(), {string(), integer()}}, string()).
-resp_fill(Fd, Chunks, Total, Last, Need, Exact, Deadline, Blocking) ->
-    Tmo = case al_truthy(Blocking) of
-        true -> remaining_ms(Deadline);
-        false -> 0
-    end,
-    RemCap = al_wrap((16842768 - Total)),
-    RemExact = case (al_truthy(Exact) andalso (Need > Total)) of
-        true -> al_wrap((Need - Total));
-        false -> RemCap
-    end,
-    Want0 = case (RemExact < RemCap) of
-        true -> RemExact;
-        false -> RemCap
-    end,
-    Want = case (Want0 > 65536) of
-        true -> 65536;
-        false -> case (Want0 < 1) of
-            true -> 1;
-            false -> Want0
-        end
-    end,
-    case (al_truthy(Blocking) andalso (Tmo =< 0)) of
-        true -> err("io: Redis request deadline exceeded");
-        false ->
-            Chunk = acr_net:acr_tcp_read_opt(Fd, Want, Tmo),
-            case (Chunk =:= nil orelse Chunk =:= []) of
-                true -> case al_truthy(Blocking) of
-                    true -> err("io: TCP read timeout or error");
-                    false -> resp_attempt(Fd, Chunks, Total, Last, Need, Exact, Deadline, true)
-                end;
-                false -> case (al_len(Chunk) =:= 0) of
-                    true -> Joined = join_chunks(Chunks),
+            case (((Total >= Need) andalso
+                    (al_truthy(Exact) orelse al_truthy(Blocking) orelse (Total >= al_wrap((2 * Last))))) orelse
+                (Total >= 16842768)) of
+                true ->
+                    Joined = join_chunks(Chunks),
                     case resp_decode_at(Joined, 0) of
                         _ -> ok([al_car(p) | al_cons(Joined, al_cdr(p))]);
                         _ -> case al_truthy(err_incomplete_p(e)) of
-                            true -> err("io: unexpected EOF from Redis server");
+                            true ->
+                                case (Total >= 16842768) of
+                                    true -> err("limit: RESP frame buffer exceeded 16 MiB");
+                                    false ->
+                                        Np = resp_need(Joined),
+                                        resp_fill(Fd, [Joined], Total, Total, al_car(Np), al_cdr(Np), Deadline, true, nil)
+                                end;
                             false -> err(e)
                         end;
                         _ -> nil
                     end;
-                    false -> Nt = al_wrap((Total + al_len(Chunk))),
-                    resp_attempt(Fd, al_cons(Chunk, Chunks), Nt, Last, Need, Exact, Deadline, nil)
+                false -> resp_fill(Fd, Chunks, Total, Last, Need, Exact, Deadline, Blocking, nil)
+            end;
+        false ->
+            Tmo = case al_truthy(Blocking) of
+                true -> remaining_ms(Deadline);
+                false -> 0
+            end,
+            RemCap = al_wrap((16842768 - Total)),
+            RemExact = case (al_truthy(Exact) andalso (Need > Total)) of
+                true -> al_wrap((Need - Total));
+                false -> RemCap
+            end,
+            Want0 = case (RemExact < RemCap) of
+                true -> RemExact;
+                false -> RemCap
+            end,
+            Want = case (Want0 > 65536) of
+                true -> 65536;
+                false -> case (Want0 < 1) of
+                    true -> 1;
+                    false -> Want0
                 end
+            end,
+            case (al_truthy(Blocking) andalso (Tmo =< 0)) of
+                true -> err("io: Redis request deadline exceeded");
+                false ->
+                    Chunk = acr_net:acr_tcp_read_opt(Fd, Want, Tmo),
+                    case (Chunk =:= nil orelse Chunk =:= []) of
+                        true -> case al_truthy(Blocking) of
+                            true -> err("io: TCP read timeout or error");
+                            false -> resp_fill(Fd, Chunks, Total, Last, Need, Exact, Deadline, true, true)
+                        end;
+                        false -> case (al_len(Chunk) =:= 0) of
+                            true -> Joined_1 = join_chunks(Chunks),
+                            case resp_decode_at(Joined_1, 0) of
+                                _ -> ok([al_car(p) | al_cons(Joined_1, al_cdr(p))]);
+                                _ -> case al_truthy(err_incomplete_p(e)) of
+                                    true -> err("io: unexpected EOF from Redis server");
+                                    false -> err(e)
+                                end;
+                                _ -> nil
+                            end;
+                            false -> Nt = al_wrap((Total + al_len(Chunk))),
+                            resp_fill(Fd, al_cons(Chunk, Chunks), Nt, Last, Need, Exact, Deadline, nil, true)
+                        end
+                    end
             end
     end.
 
@@ -1085,7 +1082,7 @@ read_one_resp(Fd, Cur, Deadline) ->
                     false -> al_sub(Buf, Pos, al_len(Buf))
                 end,
                 Np = resp_need(Rest),
-                resp_fill(Fd, [Rest], al_len(Rest), al_len(Rest), al_car(Np), al_cdr(Np), Deadline, true);
+                resp_fill(Fd, [Rest], al_len(Rest), al_len(Rest), al_car(Np), al_cdr(Np), Deadline, true, nil);
             false -> err(e)
         end;
         _ -> nil

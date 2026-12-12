@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 36 fns, 0 structs | 19 effectful]
+// [Alien pure view (go) | 37 fns, 0 structs | 19 effectful]
 // effects: sys-exec=6
 package alien
 
@@ -378,18 +378,34 @@ func xalTakeList(flag string, rest XalStrlist, opts map[string]any, key string) 
 	}
 }
 
+// Tail-recursively parses an integer in 1..16 without BigInt allocation (fails closed as soon as acc > 16).
+// local
+func xalParseJobsLoop(s string, i int64, n int64, acc int64) *int64 {
+	if (acc > 16) {
+		return nil
+	} else if (i >= n) {
+		if (acc >= 1) {
+			return acc
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xalParseJobsLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
 // Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
-func xalParseJobsStr(s string) any {
+func xalParseJobsStr(s string) *int64 {
 	n := alLen(s)
-	if ((n == 0) || (!(alTruthy(xalAllDigits(s, 0, n))))) {
+	if (n == 0) {
 		return nil
 	} else {
-		v := alInt(s)
-		if ((v >= 1) && (v <= 16)) {
-			return alWrap((0 + v))
-		} else {
-			return nil
-		}
+		return xalParseJobsLoop(s, 0, n, 0)
 	}
 }
 
@@ -522,18 +538,21 @@ func xalAsRfindByte(s string, i int64, b int64) int64 {
 }
 
 // Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+// Colons inside directory components (before the last `/`) are preserved as part of the path.
 // local
 func xalAsParseSourceSpec(spec string) XalRespair {
-	col := xalAsRfindByte(spec, alWrap((alLen(spec) - 1)), 58)
-	if (col < 0) {
-		if (alLen(spec) == 0) {
+	n := alLen(spec)
+	col := xalAsRfindByte(spec, alWrap((n - 1)), 58)
+	sl := xalAsRfindByte(spec, alWrap((n - 1)), 47)
+	if ((col < 0) || (col < sl)) {
+		if (n == 0) {
 			return alCons(nil, "empty --source path")
 		} else {
 			return alCons(true, alCons(spec, nil))
 		}
 	} else {
 		p := alSub(spec, 0, col)
-		ds := xalSplitCommas(alSub(spec, alWrap((col + 1)), alLen(spec)), 0, 0, nil)
+		ds := xalSplitCommas(alSub(spec, alWrap((col + 1)), n), 0, 0, nil)
 		if (alLen(p) == 0) {
 			return alCons(nil, alCat("empty path in --source ", spec))
 		} else if (ds == nil) {
@@ -559,31 +578,38 @@ func xalAsDirname(path string) string {
 
 // Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
 // local
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalAsLoadOneSource(path string, qdefs []string, standaloneP bool) XalRespair {
 	if (!alTruthy(xalRegularFileP(path))) {
 		return alCons(nil, alCat("input file not found: ", path))
 	} else {
-		pr := tryParseLisp(readFile(path))
-		if (!(alEq(alAt(pr, 0), alSym("ok")))) {
-			return alCons(nil, alCat("parse error in ", path, ": ", alStr(alAt(pr, 1))))
-		} else if (qdefs == nil) {
-			return alCons(true, alAt(pr, 1))
+		rd := xalSafeReadFile(path)
+		if (alHead(rd) == nil) {
+			return rd
 		} else {
-			return xalAsExtractQuotedDefs(alAt(pr, 1), qdefs, standaloneP)
+			pr := tryParseLisp(alTail(rd))
+			if (!(alEq(alAt(pr, 0), alSym("ok")))) {
+				return alCons(nil, alCat("parse error in ", path, ": ", alStr(alAt(pr, 1))))
+			} else if (qdefs == nil) {
+				return alCons(true, alAt(pr, 1))
+			} else {
+				return xalAsExtractQuotedDefs(alAt(pr, 1), qdefs, standaloneP)
+			}
 		}
 	}
 }
 
 // Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+// When a raw spec itself names an existing regular file (including a basename containing `:`), loads it whole.
 // local
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalAsLoadSources(specs []string, standaloneP bool, acc []any) XalRespair {
 	if (specs == nil) {
 		return alCons(true, acc)
 	} else {
+		raw := alHead(specs)
 		return xalLetOk(
-			sp(xalAsParseSourceSpec(alHead(specs)))(fs(xalAsLoadOneSource(alHead(sp), alTail(sp), standaloneP))),
+			(sp(func() any { if ((alLen(raw) > 0) && alTruthy(xalRegularFileP(raw))) { return alCons(true, alCons(raw, nil)) }; return xalAsParseSourceSpec(raw) }()))(fs(xalAsLoadOneSource(alHead(sp), alTail(sp), standaloneP))),
 			xalAsLoadSources(alTail(specs), standaloneP, xalAppendFast(acc, fs)),
 		)
 	}
@@ -591,7 +617,7 @@ func xalAsLoadSources(specs []string, standaloneP bool, acc []any) XalRespair {
 
 // Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
 // local
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 func xalAsVerifyInTmp(leanBin string, tmpDir string, modName string, src string, importPre bool, preMod string, outPath *string) XalRespair {
 	preOk := func() any {
 		if (!alTruthy(importPre)) {
@@ -606,7 +632,7 @@ func xalAsVerifyInTmp(leanBin string, tmpDir string, modName string, src string,
 					dir := func() any { if (outPath == nil) { return "." }; return xalAsDirname(outPath) }()
 					cand := alCat(dir, "/", preMod, ".lean")
 					if alTruthy(xalRegularFileP(cand)) {
-						return alCons(true, readFile(cand))
+						return xalSafeReadFile(cand)
 					} else {
 						return alCons(nil, alCat("--verify-lean: custom prelude not found at ", cand))
 					}
@@ -998,15 +1024,17 @@ func xalValidateOutPath(outPath any, inputs any) any {
 	}
 }
 
-// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
+// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec`).
 // local
 func xalSourcePaths(srcs any, acc any) any {
 	if (srcs == nil) {
 		return reverse(acc)
 	} else {
 		s := alHead(srcs)
-		c := xalAsRfindByte(s, alWrap((alLen(s) - 1)), 58)
-		p := func() any { if (c > 0) { return alSub(s, 0, c) }; return s }()
+		n := alLen(s)
+		c := xalAsRfindByte(s, alWrap((n - 1)), 58)
+		sl := xalAsRfindByte(s, alWrap((n - 1)), 47)
+		p := func() any { if ((c > 0) && (c > sl)) { return alSub(s, 0, c) }; return s }()
 		return xalSourcePaths(alTail(srcs), alCons(p, alCons(s, acc)))
 	}
 }

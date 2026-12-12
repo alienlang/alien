@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 52 fns, 0 structs | 2 effectful]
 package acr_ws_wire
 
 // Alien semantics helpers used below
@@ -127,6 +127,8 @@ func alSub(s any, i, j int64) any {
 }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -496,16 +498,31 @@ func headerNameLoop(s string, i int64, end int64) bool {
 	}
 }
 
-// Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-// Reject obs-fold, invalid field names, and control bytes in values.
-func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string) *map[string]string {
-	if (pos >= n) {
+// Join collected per-header value fragments in wire order into acc in O(N) total time.
+// local
+func joinHeaderFrags(frags map[string][]string, ks []string, acc map[string]string) map[string]string {
+	if (ks == nil) {
 		return acc
 	} else {
-		crlf := stringFind(raw, "\r\n", pos)
-		eol := func() any { if (crlf >= 0) { return crlf }; return n }()
-		nextPos := func() any { if (crlf >= 0) { return alWrap((crlf + 2)) }; return n }()
-		colon := bytesFindByte(raw, pos, 58)
+		k := alHead(ks)
+		vals := frags[k]
+		joined := func() any { if (alTail(vals) == nil) { return alHead(vals) }; return stringJoin(reverse(vals), ", ") }()
+		v1 := func() any { if alHas(acc, k) { return alCat(acc[k], ", ", joined) }; return joined }()
+		return joinHeaderFrags(frags, alTail(ks), alPut(acc, k, v1))
+	}
+}
+
+// Scan header lines within raw[pos..n) into reversed per-key value lists without crossing bound n.
+// local
+func parseHeadersFrags(raw string, pos int64, n int64, frags map[string][]string) *map[string][]string {
+	if (pos >= n) {
+		return frags
+	} else {
+		crlf0 := stringFind(raw, "\r\n", pos)
+		hasCrlf := ((crlf0 >= 0) && (crlf0 < n))
+		eol := func() any { if alTruthy(hasCrlf) { return crlf0 }; return n }()
+		nextPos := func() any { if alTruthy(hasCrlf) { return alWrap((crlf0 + 2)) }; return n }()
+		colon := bytesFindByteIn(raw, pos, eol, 58)
 		if ((colon <= pos) ||
 			(colon >= eol) ||
 			(!(alTruthy(headerNameLoop(raw, pos, colon)))) ||
@@ -514,9 +531,28 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string) *ma
 		} else {
 			k := asciiLower(alSub(raw, pos, colon))
 			v := trimOws(alSub(raw, alWrap((colon + 1)), eol))
-			v1 := func() any { if alHas(acc, k) { return alCat(acc[k], ", ", v) }; return v }()
-			return parseHeadersLoop(raw, nextPos, n, alPut(acc, k, v1))
+			prev := func() any { if alHas(frags, k) { return frags[k] }; return nil }()
+			return parseHeadersFrags(raw, nextPos, n, alPut(frags, k, alCons(v, prev)))
 		}
+	}
+}
+
+// Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+// Reject obs-fold, invalid field names, and control bytes in values without reading past n.
+func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string) *map[string]string {
+	lim := func() any {
+		rlen := alLen(raw)
+		if (n < rlen) {
+			return n
+		} else {
+			return rlen
+		}
+	}()
+	frags := parseHeadersFrags(raw, pos, lim, map[any]any{})
+	if (frags == nil) {
+		return nil
+	} else {
+		return joinHeaderFrags(frags, mapKeys(frags), acc)
 	}
 }
 

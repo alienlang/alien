@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 36 fns, 0 structs | 19 effectful]
+// [Alien pure view (ts) | 37 fns, 0 structs | 19 effectful]
 // effects: sys-exec=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -211,18 +211,34 @@ function xalTakeList(flag: string, rest: XalStrlist, opts: ReadonlyMap<string, u
   }
 }
 
-/** Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`. */
-export function xalParseJobsStr(s: string): unknown {
-  const n = al_len(s);
-  if (((n === 0n) || (!(al_truthy(xalAllDigits(s, 0n, n)))))) {
+/** Tail-recursively parses an integer in 1..16 without BigInt allocation (fails closed as soon as acc > 16). */
+// local
+function xalParseJobsLoop(s: string, i: bigint, n: bigint, acc: bigint): bigint | null {
+  if ((acc > 16n)) {
     return null;
-  } else {
-    const v = al_int(s);
-    if (((v >= 1n) && (v <= 16n))) {
-      return al_wrap((0n + v));
+  } else if ((i >= n)) {
+    if ((acc >= 1n)) {
+      return acc;
     } else {
       return null;
     }
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xalParseJobsLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`. */
+export function xalParseJobsStr(s: string): bigint | null {
+  const n = al_len(s);
+  if ((n === 0n)) {
+    return null;
+  } else {
+    return xalParseJobsLoop(s, 0n, n, 0n);
   }
 }
 
@@ -349,19 +365,24 @@ function xalAsRfindByte(s: string, i: bigint, b: bigint): bigint {
   }
 }
 
-/** Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`. */
+/**
+ * Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+ * Colons inside directory components (before the last `/`) are preserved as part of the path.
+ */
 // local
 function xalAsParseSourceSpec(spec: string): XalRespair {
-  const col = xalAsRfindByte(spec, al_wrap((al_len(spec) - 1n)), 58n);
-  if ((col < 0n)) {
-    if ((al_len(spec) === 0n)) {
+  const n = al_len(spec);
+  const col = xalAsRfindByte(spec, al_wrap((n - 1n)), 58n);
+  const sl = xalAsRfindByte(spec, al_wrap((n - 1n)), 47n);
+  if (((col < 0n) || (col < sl))) {
+    if ((n === 0n)) {
       return cons(null, "empty --source path");
     } else {
       return cons(true, cons(spec, null));
     }
   } else {
     const p = al_sub(spec, 0n, col);
-    const ds = xalSplitCommas(al_sub(spec, al_wrap((col + 1n)), al_len(spec)), 0n, 0n, null);
+    const ds = xalSplitCommas(al_sub(spec, al_wrap((col + 1n)), n), 0n, 0n, null);
     if ((al_len(p) === 0n)) {
       return cons(null, ("empty path in --source " + spec));
     } else if ((ds === null)) {
@@ -387,31 +408,46 @@ function xalAsDirname(path: string): string {
 
 /** Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry. */
 // local
-/** @caps !fs-ro */
+/** @caps (!fs-ro !try) */
 function xalAsLoadOneSource(path: string, qdefs: readonly string[], standaloneP: boolean): XalRespair {
   if ((!al_truthy(xalRegularFileP(path)))) {
     return cons(null, ("input file not found: " + path));
   } else {
-    const pr = tryParseLisp(readFile(path));
-    if ((!(al_eq(al_at(pr, 0n), sym("ok"))))) {
-      return cons(null, ("parse error in " + path + ": " + al_str(al_at(pr, 1n))));
-    } else if ((qdefs === null)) {
-      return cons(true, al_at(pr, 1n));
+    const rd = xalSafeReadFile(path);
+    if ((head(rd) === null)) {
+      return rd;
     } else {
-      return xalAsExtractQuotedDefs(al_at(pr, 1n), qdefs, standaloneP);
+      const pr = tryParseLisp(tail(rd));
+      if ((!(al_eq(al_at(pr, 0n), sym("ok"))))) {
+        return cons(null, ("parse error in " + path + ": " + al_str(al_at(pr, 1n))));
+      } else if ((qdefs === null)) {
+        return cons(true, al_at(pr, 1n));
+      } else {
+        return xalAsExtractQuotedDefs(al_at(pr, 1n), qdefs, standaloneP);
+      }
     }
   }
 }
 
-/** Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms. */
+/**
+ * Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+ * When a raw spec itself names an existing regular file (including a basename containing `:`), loads it whole.
+ */
 // local
-/** @caps !fs-ro */
+/** @caps (!fs-ro !try) */
 function xalAsLoadSources(specs: readonly string[], standaloneP: boolean, acc: readonly unknown[]): XalRespair {
   if ((specs === null)) {
     return cons(true, acc);
   } else {
+    const raw = head(specs);
     return xalLetOk(
-      sp(xalAsParseSourceSpec(head(specs)))(fs(xalAsLoadOneSource(head(sp), tail(sp), standaloneP))),
+      (sp(
+        (
+          ((al_len(raw) > 0n) && al_truthy(xalRegularFileP(raw)))
+            ? cons(true, cons(raw, null))
+            : xalAsParseSourceSpec(raw)
+        )
+      ))(fs(xalAsLoadOneSource(head(sp), tail(sp), standaloneP))),
       xalAsLoadSources(tail(specs), standaloneP, xalAppendFast(acc, fs))
     );
   }
@@ -419,7 +455,7 @@ function xalAsLoadSources(specs: readonly string[], standaloneP: boolean, acc: r
 
 /** Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir. */
 // local
-/** @caps (!fs !exec) */
+/** @caps (!fs !exec !try) */
 function xalAsVerifyInTmp(leanBin: string, tmpDir: string, modName: string, src: string, importPre: boolean, preMod: string, outPath: string | null): XalRespair {
   const preOk = (
     (!al_truthy(importPre))
@@ -434,7 +470,7 @@ function xalAsVerifyInTmp(leanBin: string, tmpDir: string, modName: string, src:
               const dir = ((outPath === null) ? "." : xalAsDirname(outPath));
               const cand = (dir + "/" + preMod + ".lean");
               if (al_truthy(xalRegularFileP(cand))) {
-                return cons(true, readFile(cand));
+                return xalSafeReadFile(cand);
               } else {
                 return cons(null, ("--verify-lean: custom prelude not found at " + cand));
               }
@@ -819,15 +855,17 @@ function xalValidateOutPath(outPath: unknown, inputs: unknown): unknown {
   }
 }
 
-/** Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split). */
+/** Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec`). */
 // local
 function xalSourcePaths(srcs: unknown, acc: unknown): unknown {
   if ((srcs === null)) {
     return reverse(acc);
   } else {
     const s = head(srcs);
-    const c = xalAsRfindByte(s, al_wrap((al_len(s) - 1n)), 58n);
-    const p = ((c > 0n) ? al_sub(s, 0n, c) : s);
+    const n = al_len(s);
+    const c = xalAsRfindByte(s, al_wrap((n - 1n)), 58n);
+    const sl = xalAsRfindByte(s, al_wrap((n - 1n)), 47n);
+    const p = (((c > 0n) && (c > sl)) ? al_sub(s, 0n, c) : s);
     return xalSourcePaths(tail(srcs), cons(p, cons(s, acc)));
   }
 }

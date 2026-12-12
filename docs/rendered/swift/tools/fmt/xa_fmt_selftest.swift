@@ -2547,13 +2547,18 @@ private func xafStIoErrors() -> Any? {
     let (okMiss, msgMiss) = xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln")
     let sp120k = xafStRepeat(12000, "          ", nil)
     let srcSp = "(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" + sp120k + "b))))\n"
+    let srcCrlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n"
     let (okF, _chg, fmtSp) = xafFormatSource(srcSp, [true, true, true, true, nil, nil])
+    let (okCr, _ccr, fmtCr) = xafFormatSource(srcCrlf, [true, true, true, true, nil, nil])
     let ok = (okDir == nil &&
         stringFind(msgDir, "directory", 0) >= 0 &&
         okMiss == nil &&
         stringFind(msgMiss, "not found", 0) >= 0 &&
         okF != nil &&
-        stringFind(fmtSp, "(let* ((a 1)", 0) >= 0)
+        stringFind(fmtSp, "(let* ((a 1)", 0) >= 0 &&
+        okCr != nil &&
+        stringFind(fmtCr, "(list\r\n\r\n", 0) >= 0 &&
+        stringFind(fmtCr, " \r\n", 0) < 0)
     print(((ok != nil ? "  [PASS] " : "[FAIL] ")) + "io-errors-clean-no-backtrace")
     return ok
 }

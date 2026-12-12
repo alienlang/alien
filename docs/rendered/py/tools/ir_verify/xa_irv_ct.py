@@ -2449,12 +2449,16 @@ def xcb_arch_ctx(c: XaiCfgMap, arch: str) -> XaiCfgMap:
     else:
         return map_put(c, "arch", "x64")
 
-# Decimal value of the digit string s from i.
-def xcb_digits(s: str, i: int, acc: int) -> int:
+# Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed.
+def xcb_digits(s: str, i: int, acc: int) -> int | None:
     if (i >= al_len(s)):
         return acc
     else:
-        return xcb_digits(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+        d = al_wrap((al_at(s, i) - 48))
+        if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
+            return None
+        else:
+            return xcb_digits(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + d)))
 
 # Parameter kinds for a MIR-only check: raw scalars up to the largest secret index.
 def xcb_raw_kinds(idxs: list[Any]) -> XaiStrList:

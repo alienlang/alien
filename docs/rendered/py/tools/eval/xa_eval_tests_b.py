@@ -9,6 +9,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
@@ -2260,90 +2261,102 @@ def xae_parity_t7_types_wave8_eval():
                                     (
                                         (
                                             (
-                                                xae_check_eval(
-                                                    "w8-eval10-adt-pred-forged-len",
-                                                    "(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))\n       (let* ((a (MkA 1))\n              (bad (vec (vec-ref a 0) 1 2 3)))\n         (list (MyT-p a) (MyT-p bad)))",
-                                                    [True, True]
+                                                (
+                                                    (
+                                                        (
+                                                            xae_check_eval(
+                                                                "w8-eval10-adt-pred-forged-len",
+                                                                "(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))\n       (let* ((a (MkA 1))\n              (bad (vec (vec-ref a 0) 1 2 3)))\n         (list (MyT-p a) (MyT-p bad)))",
+                                                                [True, True]
+                                                            )
+                                                            if al_truthy(xae_check_eval(
+                                                                "w8-eval9-dag-send-raw",
+                                                                "(struct Pt (x i64) (y i64))\n       (def mk-dag (n leaf)\n         (if (= n 0) leaf\n           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x)\n         (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (mk-dag 20 (make-Pt 7 8))))\n         (send (self) d)\n         (Pt-x (walk 20 (recv))))",
+                                                                7
+                                                            ))
+                                                            else None
+                                                        )
+                                                        if al_truthy(xae_check_eval(
+                                                            "w8-eval8-case-vec-datum",
+                                                            "(list\n         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))\n         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))\n         (case 1 (#(1 2) 'hit-1) (else 'miss-1))\n         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))",
+                                                            [sym("miss-vec"), sym("hit-sym"), sym("hit-1"), sym("hit-nested")]
+                                                        ))
+                                                        else None
+                                                    )
+                                                    if al_truthy(xae_check_eval(
+                                                        "w8-eval6-elt-raw-struct",
+                                                        "(struct Pt (x i64) (y i64))\n       (let ((p (make-Pt 10 20)))\n         (list (elt p 0) (elt p 1) (elt p 2)))",
+                                                        [None, None, None]
+                                                    ))
+                                                    else None
                                                 )
-                                                if al_truthy(xae_check_eval(
-                                                    "w8-eval9-dag-send-raw",
-                                                    "(struct Pt (x i64) (y i64))\n       (def mk-dag (n leaf)\n         (if (= n 0) leaf\n           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x)\n         (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (mk-dag 20 (make-Pt 7 8))))\n         (send (self) d)\n         (Pt-x (walk 20 (recv))))",
-                                                    7
-                                                ))
+                                                if al_truthy(xae_check_error_msg("w8-eval5-host-err-caught", "(f64->int (f64/ 0.0 0.0))", "f64->int:"))
                                                 else None
                                             )
                                             if al_truthy(xae_check_eval(
-                                                "w8-eval8-case-vec-datum",
-                                                "(list\n         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))\n         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))\n         (case 1 (#(1 2) 'hit-1) (else 'miss-1))\n         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))",
-                                                [sym("miss-vec"), sym("hit-sym"), sym("hit-1"), sym("hit-nested")]
+                                                "w8-eval4-lam-mv-nonl-err",
+                                                "(let ((f (lambda () -> (values i64 str) (values 10 20))))\n         (xa-try (lambda () (f))))",
+                                                [sym("err"), "Type error: lambda return slot 1 failed runtime type check"]
                                             ))
                                             else None
                                         )
                                         if al_truthy(xae_check_eval(
-                                            "w8-eval6-elt-raw-struct",
-                                            "(struct Pt (x i64) (y i64))\n       (let ((p (make-Pt 10 20)))\n         (list (elt p 0) (elt p 1) (elt p 2)))",
-                                            [None, None, None]
+                                            "w8-eval4-lam-def-mv-trunc",
+                                            "(def (wrap a) ((x a))\n         (let ((f (lambda () -> a (values x 99))))\n           (bind (u v) (f) (list u v))))\n       (def d1 () -> (values i64) (values 10 20))\n       (def d2 () -> (values any) (values 10 20))\n       (let ((l-any (lambda () -> any (values 10 20)))\n             (l-bool (lambda () -> bool (values 10 20)))\n             (l-opt (lambda () -> (? any) (values 10 20)))\n             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))\n             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))\n             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))\n         (list\n           (bind (a b) (l-any) (list a b))\n           (bind (a b) (l-bool) (list a b))\n           (bind (a b) (l-opt) (list a b))\n           (wrap 42)\n           (bind (a b c) (l-mv1) (list a b c))\n           (bind (a b c) (l-mv2) (list a b c))\n           (bind (a b c) (l-mv-triv) (list a b c))\n           (bind (a b) (d1) (list a b))\n           (bind (a b) (d2) (list a b))))",
+                                            [
+                                                [10, None],
+                                                [10, None],
+                                                [10, None],
+                                                [42, None],
+                                                [10, "hi", None],
+                                                [10, 20, None],
+                                                [10, 20, 30],
+                                                [10, None],
+                                                [10, None]
+                                            ]
                                         ))
                                         else None
                                     )
-                                    if al_truthy(xae_check_error_msg("w8-eval5-host-err-caught", "(f64->int (f64/ 0.0 0.0))", "f64->int:"))
+                                    if al_truthy(xae_check_eval(
+                                        "w8-eval3-raw-length",
+                                        "(struct P1 (a i64))\n       (struct P4 (a i64) (b i64) (c i64) (d i64))\n       (struct F4 (a f64) (b f64) (c f64) (d f64))\n       (list (length (make-P1 1))\n             (length (make-P4 1 2 3 4))\n             (length (make-F4 1.0 2.0 3.0 4.0)))",
+                                        [2, 5, 5]
+                                    ))
                                     else None
                                 )
-                                if al_truthy(xae_check_eval(
-                                    "w8-eval4-lam-mv-nonl-err",
-                                    "(let ((f (lambda () -> (values i64 str) (values 10 20))))\n         (xa-try (lambda () (f))))",
-                                    [sym("err"), "Type error: lambda return slot 1 failed runtime type check"]
+                                if al_truthy(xae_check_error(
+                                    "w8-eval2-nan-map-merge-closure-send",
+                                    "(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))\n              (m1 (map-merge (map) m0)))\n         (send (self) m1))"
                                 ))
                                 else None
                             )
-                            if al_truthy(xae_check_eval(
-                                "w8-eval4-lam-def-mv-trunc",
-                                "(def (wrap a) ((x a))\n         (let ((f (lambda () -> a (values x 99))))\n           (bind (u v) (f) (list u v))))\n       (def d1 () -> (values i64) (values 10 20))\n       (def d2 () -> (values any) (values 10 20))\n       (let ((l-any (lambda () -> any (values 10 20)))\n             (l-bool (lambda () -> bool (values 10 20)))\n             (l-opt (lambda () -> (? any) (values 10 20)))\n             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))\n             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))\n             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))\n         (list\n           (bind (a b) (l-any) (list a b))\n           (bind (a b) (l-bool) (list a b))\n           (bind (a b) (l-opt) (list a b))\n           (wrap 42)\n           (bind (a b c) (l-mv1) (list a b c))\n           (bind (a b c) (l-mv2) (list a b c))\n           (bind (a b c) (l-mv-triv) (list a b c))\n           (bind (a b) (d1) (list a b))\n           (bind (a b) (d2) (list a b))))",
-                                [
-                                    [10, None],
-                                    [10, None],
-                                    [10, None],
-                                    [42, None],
-                                    [10, "hi", None],
-                                    [10, 20, None],
-                                    [10, 20, 30],
-                                    [10, None],
-                                    [10, None]
-                                ]
+                            if al_truthy(xae_check_error(
+                                "w8-eval2-nan-map-fpt-closure-send",
+                                "(struct FPt (x f64) (y f64))\n       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))\n         (send (self) m))"
                             ))
                             else None
                         )
                         if al_truthy(xae_check_eval(
-                            "w8-eval3-raw-length",
-                            "(struct P1 (a i64))\n       (struct P4 (a i64) (b i64) (c i64) (d i64))\n       (struct F4 (a f64) (b f64) (c f64) (d f64))\n       (list (length (make-P1 1))\n             (length (make-P4 1 2 3 4))\n             (length (make-F4 1.0 2.0 3.0 4.0)))",
-                            [2, 5, 5]
+                            "w8-eval2-nan-map-raw-send",
+                            "(struct Pt (x i64) (y i64))\n       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))\n         (send (self) m)\n         (let ((got (recv)))\n           (list (len got) (mapp got) (vecp got) (equal got got))))",
+                            [1, True, None, None]
                         ))
                         else None
                     )
-                    if al_truthy(xae_check_error(
-                        "w8-eval2-nan-map-merge-closure-send",
-                        "(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))\n              (m1 (map-merge (map) m0)))\n         (send (self) m1))"
+                    if al_truthy(xae_check_eval(
+                        "w8-eval1-deep-list-equal",
+                        "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
+                        True
                     ))
                     else None
                 )
-                if al_truthy(xae_check_error(
-                    "w8-eval2-nan-map-fpt-closure-send",
-                    "(struct FPt (x f64) (y f64))\n       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))\n         (send (self) m))"
-                ))
+                if al_num_eq(xae_mac_parse_mg_id("__mg_99999999999999999999999999_x", 5, 33, 0), -1)
                 else None
             )
-            if al_truthy(xae_check_eval(
-                "w8-eval2-nan-map-raw-send",
-                "(struct Pt (x i64) (y i64))\n       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))\n         (send (self) m)\n         (let ((got (recv)))\n           (list (len got) (mapp got) (vecp got) (equal got got))))",
-                [1, True, None, None]
-            ))
+            if al_num_eq(xae_mac_mgid_loop("__mg_1152921504606846976_x", 5, 26, 0), -1)
             else None
         )
-        if al_truthy(xae_check_eval(
-            "w8-eval1-deep-list-equal",
-            "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
-            True
-        ))
+        if al_num_eq(xae_mac_mgid_loop("__mg_1152921504606846975_x", 5, 26, 0), 1152921504606846975)
         else None
     )
 

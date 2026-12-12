@@ -882,7 +882,7 @@ pub mod acr_h3 {
         }
     }
 
-    /// Parse a three-digit :status value, or -1.
+    /// Parse a three-digit :status value in 100..599, or -1.
     // local
     fn parse_status(s: String) -> i64 {
         if (!(s.len() == 3)) {
@@ -891,7 +891,7 @@ pub mod acr_h3 {
             let a = al_wrap((al_at(s, 0) - 48));
             let b = al_wrap((al_at(s, 1) - 48));
             let c = al_wrap((al_at(s, 2) - 48));
-            if ((a < 1) || (a > 9) || (b < 0) || (b > 9) || (c < 0) || (c > 9)) {
+            if ((a < 1) || (a > 5) || (b < 0) || (b > 9) || (c < 0) || (c > 9)) {
                 -1
             } else {
                 al_wrap((al_wrap((a * 100)) + al_wrap((al_wrap((b * 10)) + c))))

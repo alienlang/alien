@@ -3174,7 +3174,12 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   const auto [ok_miss, msg_miss] = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln");
   const auto sp120k = xaf_st_repeat(int64_t{12000}, "          ", nullptr);
   const auto src_sp = al_cat("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n", sp120k, "b))))\n");
+  const auto src_crlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n";
   const auto [ok_f, _chg, fmt_sp] = xaf_format_source(src_sp, std::vector<AlVal>{true, true, true, true, nullptr, nullptr});
+  const auto [ok_cr, _ccr, fmt_cr] = xaf_format_source(
+    src_crlf,
+    std::vector<AlVal>{true, true, true, true, nullptr, nullptr}
+  );
   const auto ok = al_and(
     al_is_null(ok_dir),
     [&]() -> AlVal {
@@ -3190,7 +3195,18 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
                   return al_and(
                     ok_f,
                     [&]() -> AlVal {
-                      return (al_string_find(fmt_sp, "(let* ((a 1)", int64_t{0}) >= int64_t{0});
+                      return al_and(
+                        (al_string_find(fmt_sp, "(let* ((a 1)", int64_t{0}) >= int64_t{0}),
+                        [&]() -> AlVal {
+                          return al_and(
+                            ok_cr,
+                            [&]() -> AlVal {
+                              return ((al_string_find(fmt_cr, "(list\r\n\r\n", int64_t{0}) >= int64_t{0}) &&
+                                (al_string_find(fmt_cr, " \r\n", int64_t{0}) < int64_t{0}));
+                            }
+                          );
+                        }
+                      );
                     }
                   );
                 }

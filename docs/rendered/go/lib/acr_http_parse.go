@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 4 structs | 37 effectful]
+// [Alien pure view (go) | 149 fns, 4 structs | 39 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -1407,8 +1407,45 @@ func requestHostOkP(version string, method string, path string, headers HttpHead
 	}
 }
 
-// Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
-// to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+// Gather loop for read-header-range: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n\r\n".
+// local
+// !caps: !io
+func readHeaderRangeGather(fd int64, parts []string, pending int64, tail string, maxBytes int64, timeoutMs int64) []any {
+	if (pending >= alWrap((maxBytes + 4))) {
+		return []any{alSym("too-large"), "header too large", 0, 0}
+	} else {
+		rem := alWrap((alWrap((maxBytes + 4)) - pending))
+		want := func() any { if (rem < 4096) { return rem }; return 4096 }()
+		chunk := net.acrTcpReadOpt(fd, want, timeoutMs)
+		if (chunk == nil) {
+			return []any{alSym("timeout"), "header read timeout", 0, 0}
+		} else if (alLen(chunk) == 0) {
+			if (pending == 0) {
+				return []any{alSym("eof"), "clean eof", 0, 0}
+			} else {
+				return []any{alSym("eof-partial"), "unexpected eof in headers", 0, 0}
+			}
+		} else {
+			probe := func() any { if (alLen(tail) == 0) { return chunk }; return alCat(tail, chunk) }()
+			k := stringFind(probe, "\r\n\r\n", 0)
+			nextParts := alCons(chunk, parts)
+			nextPending := alWrap((pending + alLen(chunk)))
+			if (k >= 0) {
+				idx := alWrap((alWrap((pending - alLen(tail))) + k))
+				if (idx > maxBytes) {
+					return []any{alSym("too-large"), "header too large", 0, 0}
+				} else {
+					return []any{alSym("ok"), dlJoin(nextParts), idx, 0}
+				}
+			} else {
+				return readHeaderRangeGather(fd, nextParts, nextPending, tlsTail(probe, 3), maxBytes, timeoutMs)
+			}
+		}
+	}
+}
+
+// Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
+// linearly via chunk lists and join once when "\r\n\r\n" arrives.
 // local
 // !caps: !io
 func readHeaderRange(fd int64, buf string, start int64, maxBytes int64, timeoutMs int64, scanFrom int64) []any {
@@ -1423,25 +1460,11 @@ func readHeaderRange(fd int64, buf string, start int64, maxBytes int64, timeoutM
 		}
 	} else if (pending >= alWrap((maxBytes + 4))) {
 		return []any{alSym("too-large"), "header too large", 0, 0}
+	} else if (pending == 0) {
+		return readHeaderRangeGather(fd, nil, 0, "", maxBytes, timeoutMs)
 	} else {
-		rem := alWrap((alWrap((maxBytes + 4)) - pending))
-		want := func() any { if (rem < 4096) { return rem }; return 4096 }()
-		chunk := net.acrTcpReadOpt(fd, want, timeoutMs)
-		if (chunk == nil) {
-			return []any{alSym("timeout"), "header read timeout", 0, 0}
-		} else if (alLen(chunk) == 0) {
-			if (pending == 0) {
-				return []any{alSym("eof"), "clean eof", 0, 0}
-			} else {
-				return []any{alSym("eof-partial"), "unexpected eof in headers", 0, 0}
-			}
-		} else if (pending == 0) {
-			return readHeaderRange(fd, chunk, 0, maxBytes, timeoutMs, 0)
-		} else {
-			nextBuf := alCat(func() any { if (start == 0) { return buf }; return alSub(buf, start, blen) }(), chunk)
-			nextScan := func() any { if (pending > 3) { return alWrap((pending - 3)) }; return 0 }()
-			return readHeaderRange(fd, nextBuf, 0, maxBytes, timeoutMs, nextScan)
-		}
+		head := func() any { if (start == 0) { return buf }; return alSub(buf, start, blen) }()
+		return readHeaderRangeGather(fd, []any{head}, pending, tlsTail(head, 3), maxBytes, timeoutMs)
 	}
 }
 
@@ -1502,6 +1525,38 @@ func readExactBody(fd int64, buf string, want int64, timeoutMs int64) RdRes {
 	}
 }
 
+// Gather loop for read-line-crlf: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n".
+// local
+// !caps: !io
+func readLineCrlfGather(fd int64, parts []string, total int64, tail string, maxLine int64, timeoutMs int64) RdRes {
+	if (total >= alWrap((maxLine + 2))) {
+		return []any{alSym("err"), "line too long", ""}
+	} else {
+		rem := alWrap((alWrap((maxLine + 2)) - total))
+		want := func() any { if (rem < 1024) { return rem }; return 1024 }()
+		chunk := net.acrTcpReadOpt(fd, want, timeoutMs)
+		if ((chunk == nil) || (alLen(chunk) == 0)) {
+			return []any{alSym("err"), "unexpected eof or timeout reading line", ""}
+		} else {
+			probe := func() any { if (alLen(tail) == 0) { return chunk }; return alCat(tail, chunk) }()
+			k := stringFind(probe, "\r\n", 0)
+			nextParts := alCons(chunk, parts)
+			nextTotal := alWrap((total + alLen(chunk)))
+			if (k >= 0) {
+				idx := alWrap((alWrap((total - alLen(tail))) + k))
+				if (idx > maxLine) {
+					return []any{alSym("err"), "line too long", ""}
+				} else {
+					joined := dlJoin(nextParts)
+					return []any{alSym("ok"), alSub(joined, 0, idx), alSub(joined, alWrap((idx + 2)), alLen(joined))}
+				}
+			} else {
+				return readLineCrlfGather(fd, nextParts, nextTotal, tlsTail(probe, 1), maxLine, timeoutMs)
+			}
+		}
+	}
+}
+
 // Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
 // local
 // !caps: !io
@@ -1517,17 +1572,10 @@ func readLineCrlf(fd int64, buf string, maxLine int64, timeoutMs int64, scanFrom
 		blen := alLen(buf)
 		if (blen >= alWrap((maxLine + 2))) {
 			return []any{alSym("err"), "line too long", ""}
+		} else if (blen == 0) {
+			return readLineCrlfGather(fd, nil, 0, "", maxLine, timeoutMs)
 		} else {
-			rem := alWrap((alWrap((maxLine + 2)) - blen))
-			want := func() any { if (rem < 1024) { return rem }; return 1024 }()
-			chunk := net.acrTcpReadOpt(fd, want, timeoutMs)
-			if ((chunk == nil) || (alLen(chunk) == 0)) {
-				return []any{alSym("err"), "unexpected eof or timeout reading line", ""}
-			} else {
-				nextBuf := func() any { if (blen == 0) { return chunk }; return alCat(buf, chunk) }()
-				nextScan := func() any { if (blen > 1) { return alWrap((blen - 1)) }; return 0 }()
-				return readLineCrlf(fd, nextBuf, maxLine, timeoutMs, nextScan)
-			}
+			return readLineCrlfGather(fd, []any{buf}, blen, tlsTail(buf, 1), maxLine, timeoutMs)
 		}
 	}
 }
@@ -3168,11 +3216,11 @@ func formatHttpResponseParts(status0 int64, hdrs HttpRespHeaders, body0 string, 
 		return formatSimpleResponse(
 			statusLine,
 			func() any {
-				__xar_t18_tmp529 := canonicalContentTypeLine(ct)
-				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp529) {
+				__xar_t18_tmp533 := canonicalContentTypeLine(ct)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp533) {
 					return alCat("content-type: ", sanitizeHdrStr(alStr(ct)), "\r\n")
 				} else {
-					line := __xar_t18_tmp529
+					line := __xar_t18_tmp533
 					return line
 				}
 			}(),

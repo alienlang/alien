@@ -1043,6 +1043,8 @@ func finishParsedHeaders(ph H2ParsedHeaders, mode int64, seen map[string]bool) H
 		st := h2parsedheadersStatus(ph)
 		if (st < 100) {
 			return phFail(ph, "missing or invalid :status")
+		} else if (st == 101) {
+			return phFail(ph, ":status 101 is not allowed in HTTP/2")
 		} else if ((h2parsedheadersClen(ph) >= 0) && ((st < 200) || (st == 204))) {
 			return phFail(ph, "content-length forbidden on 1xx/204 response")
 		} else {

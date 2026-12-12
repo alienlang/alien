@@ -2877,7 +2877,9 @@ func xafStIoErrors() any {
 	okMiss, msgMiss := xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln")
 	sp120k := xafStRepeat(12000, "          ", nil)
 	srcSp := alCat("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n", sp120k, "b))))\n")
+	srcCrlf := "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n"
 	okF, _, fmtSp := xafFormatSource(srcSp, []any{true, true, true, true, nil, nil})
+	okCr, _, fmtCr := xafFormatSource(srcCrlf, []any{true, true, true, true, nil, nil})
 	ok := alAnd(
 		(okDir == nil),
 		func() any {
@@ -2890,7 +2892,22 @@ func xafStIoErrors() any {
 							return alAnd(
 								(stringFind(msgMiss, "not found", 0) >= 0),
 								func() any {
-									return alAnd(okF, func() any { return (stringFind(fmtSp, "(let* ((a 1)", 0) >= 0) })
+									return alAnd(
+										okF,
+										func() any {
+											return alAnd(
+												(stringFind(fmtSp, "(let* ((a 1)", 0) >= 0),
+												func() any {
+													return alAnd(
+														okCr,
+														func() any {
+															return ((stringFind(fmtCr, "(list\r\n\r\n", 0) >= 0) && (stringFind(fmtCr, " \r\n", 0) < 0))
+														},
+													)
+												},
+											)
+										},
+									)
 								},
 							)
 						},

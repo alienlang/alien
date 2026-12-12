@@ -567,7 +567,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] bool xcb_gpr_params_p(auto ps);
 [[nodiscard]] XaiCfgMap xcb_seed_extra_args(XaiCfgMap c, std::vector<AlVal> avs, int64_t i, int64_t nreg);
 [[nodiscard]] XaiCfgMap xcb_arch_ctx(XaiCfgMap c, std::string arch);
-[[nodiscard]] int64_t xcb_digits(std::string s, int64_t i, int64_t acc);
+[[nodiscard]] std::optional<int64_t> xcb_digits(std::string s, int64_t i, int64_t acc);
 [[nodiscard]] XaiStrList xcb_raw_kinds(std::vector<AlVal> idxs);
 [[nodiscard]] XaiStrList xcb_raw_kinds_loop(int64_t n, XaiStrList acc);
 [[nodiscard]] std::string xcb_opt_of(std::string tag);
@@ -4521,16 +4521,18 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Decimal value of the digit string s from i.
-[[nodiscard]] int64_t xcb_digits(std::string s, int64_t i, int64_t acc) {
+/// Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed.
+[[nodiscard]] std::optional<int64_t> xcb_digits(std::string s, int64_t i, int64_t acc) {
   if (i >= al_len(s)) {
     return acc;
   } else {
-    return xcb_digits(
-      s,
-      al_fx_add(i, int64_t{1}),
-      al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(al_at(s, i), int64_t{48}))
-    );
+    const auto d = al_fx_sub(al_at(s, i), int64_t{48});
+    if ((acc > int64_t{115292150460684697LL}) ||
+      ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
+      return std::nullopt;
+    } else {
+      return xcb_digits(s, al_fx_add(i, int64_t{1}), al_fx_add(al_fx_mul(acc, int64_t{10}), d));
+    }
   }
 }
 

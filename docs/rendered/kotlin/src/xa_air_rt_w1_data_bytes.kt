@@ -2120,54 +2120,34 @@ private fun xaAirRtW1dBytesPart05(): Any? {
                 listOf(
                     "let",
                     listOf(
-                        listOf("pos", "i64", listOf("sar", "wstart", 3L)),
-                        listOf("slen", "i64", listOf("load", "i64", listOf("i64->ptr", "ws"), 6L))
-                    ),
-                    listOf(
-                        "if",
-                        listOf("u>=", "pos", "slen"),
-                        listOf(
-                            "if",
-                            listOf("<", "pos", 0L),
-                            listOf(
-                                "tailcall",
-                                "rt_w1d_bytes_scan_atom_full",
-                                listOf("i64->val", "ws"),
-                                listOf("i64->val", "wstart")
-                            ),
-                            listOf("ret", listOf("fix-word", listOf("shl", "slen", 3L)))
-                        )
+                        listOf("slen", "i64", listOf("load", "i64", listOf("i64->ptr", "ws"), 6L)),
+                        listOf("sp", "ptr", listOf("i64->ptr", listOf("+", "ws", 14L))),
+                        listOf("w", "i64", 0L)
                     ),
                     listOf(
                         "let",
-                        listOf(
-                            listOf("sp", "ptr", listOf("i64->ptr", "ws")),
-                            listOf("lut", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_lut_delim"))))
-                        ),
+                        listOf(listOf("pos", "i64", listOf("sar", "wstart", 3L))),
                         listOf(
                             "if",
+                            listOf("u>=", "pos", "slen"),
                             listOf(
-                                "!=",
+                                "if",
+                                listOf("<", "wstart", 0L),
                                 listOf(
-                                    "zext",
-                                    "i64",
-                                    listOf(
-                                        "load",
-                                        "i8",
-                                        "lut",
-                                        listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 14L)))
-                                    )
+                                    "tailcall",
+                                    "rt_w1d_bytes_scan_atom_full",
+                                    listOf("i64->val", "ws"),
+                                    listOf("i64->val", "wstart")
                                 ),
-                                0L
-                            ),
-                            listOf("ret", listOf("i64->val", "wstart"))
+                                listOf("ret", listOf("fix-word", listOf("shl", "slen", 3L)))
+                            )
                         ),
                         listOf(
                             "if",
                             listOf(">", listOf("+", "pos", 8L), "slen"),
                             listOf(
-                                "progn",
-                                listOf("set!", "pos", listOf("+", "pos", 1L)),
+                                "let",
+                                listOf(listOf("lut", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_lut_delim"))))),
                                 listOf(
                                     "while",
                                     listOf("<", "pos", "slen"),
@@ -2178,12 +2158,7 @@ private fun xaAirRtW1dBytesPart05(): Any? {
                                             listOf(
                                                 "zext",
                                                 "i64",
-                                                listOf(
-                                                    "load",
-                                                    "i8",
-                                                    "lut",
-                                                    listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 14L)))
-                                                )
+                                                listOf("load", "i8", "lut", listOf("zext", "i64", listOf("load", "i8", "sp", "pos")))
                                             ),
                                             0L
                                         ),
@@ -2194,138 +2169,109 @@ private fun xaAirRtW1dBytesPart05(): Any? {
                                 listOf("ret", listOf("fix-word", listOf("shl", "slen", 3L)))
                             )
                         ),
+                        listOf("set!", "w", listOf("load", "i64", "sp", "pos"))
+                    ),
+                    listOf(
+                        "let",
+                        listOf(listOf("m", "i64", listOf("or", "w", listOf("-", "w", 3255307777713450285L)))),
                         listOf(
-                            "if",
+                            "let",
+                            listOf(listOf("x1", "i64", listOf("xor", "w", 4268070197446523707L))),
                             listOf(
-                                "!=",
+                                "set!",
+                                "m",
                                 listOf(
-                                    "zext",
-                                    "i64",
+                                    "or",
+                                    "m",
+                                    listOf("and", listOf("-", "x1", 72340172838076673L), listOf("xor", "x1", -1L))
+                                )
+                            )
+                        ),
+                        listOf(
+                            "let",
+                            listOf(listOf("x2", "i64", listOf("xor", "w", 6944656592455360608L))),
+                            listOf(
+                                "set!",
+                                "m",
+                                listOf(
+                                    "and",
                                     listOf(
-                                        "load",
-                                        "i8",
-                                        "lut",
-                                        listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 15L)))
-                                    )
-                                ),
-                                0L
-                            ),
-                            listOf("ret", listOf("i64->val", listOf("+", "wstart", 8L)))
+                                        "or",
+                                        "m",
+                                        listOf("and", listOf("-", "x2", 72340172838076673L), listOf("xor", "x2", -1L))
+                                    ),
+                                    -9187201950435737472L
+                                )
+                            )
                         ),
                         listOf(
                             "if",
+                            listOf("==", "m", 0L),
                             listOf(
-                                "!=",
-                                listOf(
-                                    "zext",
-                                    "i64",
-                                    listOf(
-                                        "load",
-                                        "i8",
-                                        "lut",
-                                        listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 16L)))
-                                    )
-                                ),
-                                0L
-                            ),
-                            listOf("ret", listOf("i64->val", listOf("+", "wstart", 16L)))
+                                "tailcall",
+                                "rt_w1d_scan_atom_rest",
+                                "sp",
+                                listOf("+", listOf("sar", "wstart", 3L), 8L),
+                                "slen"
+                            )
                         ),
                         listOf(
-                            "if",
+                            "let*",
                             listOf(
-                                "!=",
-                                listOf(
-                                    "zext",
-                                    "i64",
-                                    listOf(
-                                        "load",
-                                        "i8",
-                                        "lut",
-                                        listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 17L)))
-                                    )
-                                ),
-                                0L
+                                listOf("k8", "i64", listOf("and", listOf("ctz", "m"), 56L)),
+                                listOf("b", "i64", listOf("and", listOf("shr", "w", "k8"), 255L))
                             ),
-                            listOf("ret", listOf("i64->val", listOf("+", "wstart", 24L)))
-                        ),
-                        listOf(
-                            "if",
                             listOf(
-                                "!=",
+                                "if",
                                 listOf(
-                                    "zext",
-                                    "i64",
-                                    listOf(
-                                        "load",
-                                        "i8",
-                                        "lut",
-                                        listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 18L)))
-                                    )
+                                    "or",
+                                    listOf("u>=", "b", 64L),
+                                    listOf("==", listOf("and", listOf("shr", 576482214255011328L, "b"), 1L), 0L)
                                 ),
-                                0L
-                            ),
-                            listOf("ret", listOf("i64->val", listOf("+", "wstart", 32L)))
-                        ),
-                        listOf(
-                            "if",
-                            listOf(
-                                "!=",
                                 listOf(
-                                    "zext",
-                                    "i64",
+                                    "progn",
                                     listOf(
-                                        "load",
-                                        "i8",
-                                        "lut",
-                                        listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 19L)))
-                                    )
-                                ),
-                                0L
-                            ),
-                            listOf("ret", listOf("i64->val", listOf("+", "wstart", 40L)))
-                        ),
-                        listOf(
-                            "if",
-                            listOf(
-                                "!=",
-                                listOf(
-                                    "zext",
-                                    "i64",
+                                        "if",
+                                        listOf("==", "b", 96L),
+                                        listOf("ret", listOf("i64->val", listOf("+", "wstart", "k8")))
+                                    ),
+                                    listOf("set!", "m", listOf("and", "m", listOf("-", "m", 1L))),
                                     listOf(
-                                        "load",
-                                        "i8",
-                                        "lut",
-                                        listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 20L)))
-                                    )
-                                ),
-                                0L
-                            ),
-                            listOf("ret", listOf("i64->val", listOf("+", "wstart", 48L)))
-                        ),
-                        listOf(
-                            "if",
-                            listOf(
-                                "!=",
-                                listOf(
-                                    "zext",
-                                    "i64",
+                                        "let",
+                                        listOf(listOf("lut", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_lut_delim"))))),
+                                        listOf(
+                                            "while",
+                                            listOf("!=", "m", 0L),
+                                            listOf(
+                                                "let",
+                                                listOf(listOf("k2", "i64", listOf("and", listOf("ctz", "m"), 56L))),
+                                                listOf(
+                                                    "if",
+                                                    listOf(
+                                                        "!=",
+                                                        listOf(
+                                                            "zext",
+                                                            "i64",
+                                                            listOf("load", "i8", "lut", listOf("and", listOf("shr", "w", "k2"), 255L))
+                                                        ),
+                                                        0L
+                                                    ),
+                                                    listOf("ret", listOf("i64->val", listOf("+", "wstart", "k2")))
+                                                ),
+                                                listOf("set!", "m", listOf("and", "m", listOf("-", "m", 1L)))
+                                            )
+                                        )
+                                    ),
                                     listOf(
-                                        "load",
-                                        "i8",
-                                        "lut",
-                                        listOf("zext", "i64", listOf("load", "i8", "sp", listOf("+", "pos", 21L)))
+                                        "tailcall",
+                                        "rt_w1d_scan_atom_rest",
+                                        "sp",
+                                        listOf("+", listOf("sar", "wstart", 3L), 8L),
+                                        "slen"
                                     )
-                                ),
-                                0L
+                                )
                             ),
-                            listOf("ret", listOf("i64->val", listOf("+", "wstart", 56L)))
-                        ),
-                        listOf(
-                            "tailcall",
-                            "rt_w1d_scan_atom_rest",
-                            listOf("ptr+", "sp", 14L),
-                            listOf("+", "pos", 8L),
-                            "slen"
+                            listOf("ret", listOf("i64->val", listOf("+", "wstart", "k8")))
                         )
                     )
                 )

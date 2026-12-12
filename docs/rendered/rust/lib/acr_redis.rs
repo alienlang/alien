@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 98 fns, 12 structs | 44 effectful]
+// [Alien pure view (rust) | 97 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1005,65 +1005,27 @@ pub mod acr_redis {
         }
     }
 
-    /// Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
-    /// socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
+    /// Self-tail-recursive RESP read/decode loop: reads without overshooting exact frame ends or the 16 MiB
+    /// cap, and attempts decode on exact-length hits, drained reads, buffer cap, or 2x growth (O(1) stack).
     // local
     // !caps: !io
-    fn resp_attempt(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, exact: bool, deadline: i64, drained: bool) -> Result<(RespVal, (String, i64)), String> {
-        if (((total >= need) &&
-                (al_truthy(&(exact)) || al_truthy(&(drained)) || (total >= al_wrap((2 * last))))) ||
-            (total >= 16842768)) {
-            let joined = join_chunks(chunks);
-            let __xar_m = resp_decode_at(joined, 0);
-            if false {
-                ok(cons(head(p), cons(joined, tail(p))))
-            } else if false {
-                if al_truthy(&(err_incomplete_p(e))) {
-                    if (total >= 16842768) {
-                        err("limit: RESP frame buffer exceeded 16 MiB")
-                    } else {
-                        let np = resp_need(joined);
-                        resp_fill(fd, vec![joined], total, total, head(np), tail(np), deadline, true)
-                    }
-                } else {
-                    err(e)
-                }
-            } else {
-                None
-            }
-        } else {
-            resp_fill(fd, chunks, total, last, need, exact, deadline, drained)
-        }
-    }
-
-    /// Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
-    /// frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
-    // local
-    // !caps: !io
-    fn resp_fill(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, exact: bool, deadline: i64, blocking: bool) -> Result<(RespVal, (String, i64)), String> {
-        let tmo = (if al_truthy(&(blocking)) { remaining_ms(deadline) } else { 0 });
-        let rem_cap = al_wrap((16842768 - total));
-        let rem_exact = (if (al_truthy(&(exact)) && (need > total)) { al_wrap((need - total)) } else { rem_cap });
-        let want0 = (if (rem_exact < rem_cap) { rem_exact } else { rem_cap });
-        let want = (if (want0 > 65536) { 65536 } else { (if (want0 < 1) { 1 } else { want0 }) });
-        if (al_truthy(&(blocking)) && (tmo <= 0)) {
-            err("io: Redis request deadline exceeded")
-        } else {
-            let chunk = net::acr_tcp_read_opt(fd, want, tmo);
-            if chunk.is_none() {
-                if al_truthy(&(blocking)) {
-                    err("io: TCP read timeout or error")
-                } else {
-                    resp_attempt(fd, chunks, total, last, need, exact, deadline, true)
-                }
-            } else if (chunk.len() == 0) {
+    fn resp_fill(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, exact: bool, deadline: i64, blocking: bool, try_now: bool) -> Result<(RespVal, (String, i64)), String> {
+        if al_truthy(&(try_now)) {
+            if (((total >= need) &&
+                    (al_truthy(&(exact)) || al_truthy(&(blocking)) || (total >= al_wrap((2 * last))))) ||
+                (total >= 16842768)) {
                 let joined = join_chunks(chunks);
                 let __xar_m = resp_decode_at(joined, 0);
                 if false {
                     ok(cons(head(p), cons(joined, tail(p))))
                 } else if false {
                     if al_truthy(&(err_incomplete_p(e))) {
-                        err("io: unexpected EOF from Redis server")
+                        if (total >= 16842768) {
+                            err("limit: RESP frame buffer exceeded 16 MiB")
+                        } else {
+                            let np = resp_need(joined);
+                            resp_fill(fd, vec![joined], total, total, head(np), tail(np), deadline, true, None)
+                        }
                     } else {
                         err(e)
                     }
@@ -1071,8 +1033,42 @@ pub mod acr_redis {
                     None
                 }
             } else {
-                let nt = al_wrap((total + chunk.len()));
-                resp_attempt(fd, cons(chunk, chunks), nt, last, need, exact, deadline, None)
+                resp_fill(fd, chunks, total, last, need, exact, deadline, blocking, None)
+            }
+        } else {
+            let tmo = (if al_truthy(&(blocking)) { remaining_ms(deadline) } else { 0 });
+            let rem_cap = al_wrap((16842768 - total));
+            let rem_exact = (if (al_truthy(&(exact)) && (need > total)) { al_wrap((need - total)) } else { rem_cap });
+            let want0 = (if (rem_exact < rem_cap) { rem_exact } else { rem_cap });
+            let want = (if (want0 > 65536) { 65536 } else { (if (want0 < 1) { 1 } else { want0 }) });
+            if (al_truthy(&(blocking)) && (tmo <= 0)) {
+                err("io: Redis request deadline exceeded")
+            } else {
+                let chunk = net::acr_tcp_read_opt(fd, want, tmo);
+                if chunk.is_none() {
+                    if al_truthy(&(blocking)) {
+                        err("io: TCP read timeout or error")
+                    } else {
+                        resp_fill(fd, chunks, total, last, need, exact, deadline, true, true)
+                    }
+                } else if (chunk.len() == 0) {
+                    let joined = join_chunks(chunks);
+                    let __xar_m = resp_decode_at(joined, 0);
+                    if false {
+                        ok(cons(head(p), cons(joined, tail(p))))
+                    } else if false {
+                        if al_truthy(&(err_incomplete_p(e))) {
+                            err("io: unexpected EOF from Redis server")
+                        } else {
+                            err(e)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    let nt = al_wrap((total + chunk.len()));
+                    resp_fill(fd, cons(chunk, chunks), nt, last, need, exact, deadline, None, true)
+                }
             }
         }
     }
@@ -1095,7 +1091,7 @@ pub mod acr_redis {
                     (&buf[pos..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 };
                 let np = resp_need(rest);
-                resp_fill(fd, vec![rest], rest.len(), rest.len(), head(np), tail(np), deadline, true)
+                resp_fill(fd, vec![rest], rest.len(), rest.len(), head(np), tail(np), deadline, true, None)
             } else {
                 err(e)
             }

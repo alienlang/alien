@@ -670,6 +670,7 @@ using XafzPoolResMap = std::unordered_map<int64_t, XafzPoolRes>;
 using XafzBytePred = std::function<bool(int64_t)>;
 
 [[nodiscard]] std::tuple<int64_t, int64_t, std::string> xaf_gen_int_expr(int64_t seed, int64_t depth, XafzVarList vars, int64_t vid, bool fix_only);
+[[nodiscard]] std::tuple<bool, XafzStrMap, int64_t, std::optional<std::string>> xaf_parse_batch_out_loop(std::string text, int64_t i, int64_t n, int64_t exp_n, int64_t exp_t2, XafzStrMap res_map, bool ok_p, int64_t t2_cnt);
 [[nodiscard]] XafzOkAny xaf_parse_args_loop(XafzStrList args, XafzCfg cfg);
 
 /// Thread the (seed vid) pair SV through one `xaf-gen-int-expr` call per name in NAMES (each at DEPTH over
@@ -819,30 +820,36 @@ using XafzBytePred = std::function<bool(int64_t)>;
   }
 }
 
-/// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-[[nodiscard]] AlVal xaf_parse_uint_loop(std::string s, int64_t i, int64_t n, AlVal acc) {
+/// Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow.
+[[nodiscard]] std::optional<int64_t> xaf_parse_uint_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
   if (i >= n) {
     return acc;
   } else {
     const auto c = al_at(s, i);
     if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return xaf_parse_uint_loop(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        ((acc * int64_t{10}) + al_fx_sub(c, int64_t{48}))
-      );
+      const auto d = al_fx_sub(c, int64_t{48});
+      if ((acc > int64_t{115292150460684697LL}) ||
+        ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
+        return std::nullopt;
+      } else {
+        return xaf_parse_uint_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
+        );
+      }
     } else {
-      return nullptr;
+      return std::nullopt;
     }
   }
 }
 
-/// Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
-[[nodiscard]] AlVal xaf_parse_uint(std::string s) {
+/// Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts.
+[[nodiscard]] std::optional<int64_t> xaf_parse_uint(std::string s) {
   const auto n = al_len(s);
   if (n == int64_t{0}) {
-    return nullptr;
+    return std::nullopt;
   } else {
     return xaf_parse_uint_loop(s, int64_t{0}, n, int64_t{0});
   }
@@ -2408,7 +2415,23 @@ template <typename A = AlVal>
     (!(xaf_ir_pass_summary_p(malformed, int64_t{0}, al_len(malformed), false))) &&
     (!(xaf_ir_output_has_skip_p(pass, ""))) &&
     xaf_ir_output_has_skip_p(pass_skip, "") &&
-    xaf_ir_output_has_skip_p("[SKIP] encoder: as not found\n", ""));
+    xaf_ir_output_has_skip_p("[SKIP] encoder: as not found\n", "") &&
+    al_equal(xaf_parse_uint("1152921504606846975"), int64_t{1152921504606846975LL}) &&
+    al_is_null(xaf_parse_uint("1152921504606846976")) &&
+    al_is_null(xaf_parse_uint("9999999999999999999999999999")) &&
+    al_truthy([&]() -> AlVal {
+      const auto [bok, _bm, _bt, _berr] = xaf_parse_batch_out_loop(
+        "BATCH_OK 9999999999999999999999999999 0\n",
+        int64_t{0},
+        int64_t{40},
+        int64_t{1},
+        int64_t{0},
+        {},
+        false,
+        int64_t{0}
+      );
+      return al_is_null(bok);
+    }()));
 }
 
 /// Run the live alien-ir-verify CFG verifier under a timeout, requiring an IR-VERIFY PASS marker and returning (values err ir-skip-count).
@@ -3030,7 +3053,7 @@ template <typename A = AlVal>
         if (al_is_null(cnt_n) || al_is_null(t2_n) || (!((cnt_n == exp_n) && (t2_n == exp_t2)))) {
           return std::make_tuple(false, res_map, t2_cnt, al_cat("unexpected BATCH_OK counts: ", xaf_trunc(line, int64_t{160})));
         } else {
-          return xaf_parse_batch_out_loop(text, nxt, n, exp_n, exp_t2, res_map, true, t2_n);
+          return xaf_parse_batch_out_loop(text, nxt, n, exp_n, exp_t2, res_map, true, (*t2_n));
         }
       }
     } else {

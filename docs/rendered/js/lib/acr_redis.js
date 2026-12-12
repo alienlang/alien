@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 98 fns, 12 structs | 44 effectful]
+// [Alien pure view (js) | 97 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1115,60 +1115,16 @@ function acr_redis__respNeed(buf) {
 }
 
 /**
- * Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
- * socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
+ * Self-tail-recursive RESP read/decode loop: reads without overshooting exact frame ends or the 16 MiB
+ * cap, and attempts decode on exact-length hits, drained reads, buffer cap, or 2x growth (O(1) stack).
  */
 // local
-/** @param {bigint} fd @param {readonly string[]} chunks @param {bigint} total @param {bigint} last @param {bigint} need @param {boolean} exact @param {bigint} deadline @param {boolean} drained @caps !io @returns {Result<[AcrRedis__RespVal, [string, bigint]], string>} */
-function acr_redis__respAttempt(fd, chunks, total, last, need, exact, deadline, drained) {
-  if ((((total >= need) && (al_truthy(exact) || al_truthy(drained) || (total >= al_wrap((2n * last))))) ||
-    (total >= 16842768n))) {
-    const joined = acr_redis__joinChunks(chunks);
-    const __xar_m = acr_redis__respDecodeAt(joined, 0n);
-    if (false) {
-      return ok(cons(head(p), cons(joined, tail(p))));
-    }
-    if (false) {
-      if (al_truthy(acr_redis__errIncompleteP(e))) {
-        if ((total >= 16842768n)) {
-          return err("limit: RESP frame buffer exceeded 16 MiB");
-        } else {
-          const np = acr_redis__respNeed(joined);
-          return acr_redis__respFill(fd, [joined], total, total, head(np), tail(np), deadline, true);
-        }
-      } else {
-        return err(e);
-      }
-    }
-    return null;
-  } else {
-    return acr_redis__respFill(fd, chunks, total, last, need, exact, deadline, drained);
-  }
-}
-
-/**
- * Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
- * frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
- */
-// local
-/** @param {bigint} fd @param {readonly string[]} chunks @param {bigint} total @param {bigint} last @param {bigint} need @param {boolean} exact @param {bigint} deadline @param {boolean} blocking @caps !io @returns {Result<[AcrRedis__RespVal, [string, bigint]], string>} */
-function acr_redis__respFill(fd, chunks, total, last, need, exact, deadline, blocking) {
-  const tmo = (al_truthy(blocking) ? acr_redis__remainingMs(deadline) : 0n);
-  const remCap = al_wrap((16842768n - total));
-  const remExact = ((al_truthy(exact) && (need > total)) ? al_wrap((need - total)) : remCap);
-  const want0 = ((remExact < remCap) ? remExact : remCap);
-  const want = ((want0 > 65536n) ? 65536n : ((want0 < 1n) ? 1n : want0));
-  if ((al_truthy(blocking) && (tmo <= 0n))) {
-    return err("io: Redis request deadline exceeded");
-  } else {
-    const chunk = net.acrTcpReadOpt(fd, want, tmo);
-    if ((chunk === null)) {
-      if (al_truthy(blocking)) {
-        return err("io: TCP read timeout or error");
-      } else {
-        return acr_redis__respAttempt(fd, chunks, total, last, need, exact, deadline, true);
-      }
-    } else if ((al_len(chunk) === 0n)) {
+/** @param {bigint} fd @param {readonly string[]} chunks @param {bigint} total @param {bigint} last @param {bigint} need @param {boolean} exact @param {bigint} deadline @param {boolean} blocking @param {boolean} tryNow @caps !io @returns {Result<[AcrRedis__RespVal, [string, bigint]], string>} */
+function acr_redis__respFill(fd, chunks, total, last, need, exact, deadline, blocking, tryNow) {
+  if (al_truthy(tryNow)) {
+    if ((((total >= need) &&
+        (al_truthy(exact) || al_truthy(blocking) || (total >= al_wrap((2n * last))))) ||
+      (total >= 16842768n))) {
       const joined = acr_redis__joinChunks(chunks);
       const __xar_m = acr_redis__respDecodeAt(joined, 0n);
       if (false) {
@@ -1176,15 +1132,54 @@ function acr_redis__respFill(fd, chunks, total, last, need, exact, deadline, blo
       }
       if (false) {
         if (al_truthy(acr_redis__errIncompleteP(e))) {
-          return err("io: unexpected EOF from Redis server");
+          if ((total >= 16842768n)) {
+            return err("limit: RESP frame buffer exceeded 16 MiB");
+          } else {
+            const np = acr_redis__respNeed(joined);
+            return acr_redis__respFill(fd, [joined], total, total, head(np), tail(np), deadline, true, null);
+          }
         } else {
           return err(e);
         }
       }
       return null;
     } else {
-      const nt = al_wrap((total + al_len(chunk)));
-      return acr_redis__respAttempt(fd, cons(chunk, chunks), nt, last, need, exact, deadline, null);
+      return acr_redis__respFill(fd, chunks, total, last, need, exact, deadline, blocking, null);
+    }
+  } else {
+    const tmo = (al_truthy(blocking) ? acr_redis__remainingMs(deadline) : 0n);
+    const remCap = al_wrap((16842768n - total));
+    const remExact = ((al_truthy(exact) && (need > total)) ? al_wrap((need - total)) : remCap);
+    const want0 = ((remExact < remCap) ? remExact : remCap);
+    const want = ((want0 > 65536n) ? 65536n : ((want0 < 1n) ? 1n : want0));
+    if ((al_truthy(blocking) && (tmo <= 0n))) {
+      return err("io: Redis request deadline exceeded");
+    } else {
+      const chunk = net.acrTcpReadOpt(fd, want, tmo);
+      if ((chunk === null)) {
+        if (al_truthy(blocking)) {
+          return err("io: TCP read timeout or error");
+        } else {
+          return acr_redis__respFill(fd, chunks, total, last, need, exact, deadline, true, true);
+        }
+      } else if ((al_len(chunk) === 0n)) {
+        const joined = acr_redis__joinChunks(chunks);
+        const __xar_m = acr_redis__respDecodeAt(joined, 0n);
+        if (false) {
+          return ok(cons(head(p), cons(joined, tail(p))));
+        }
+        if (false) {
+          if (al_truthy(acr_redis__errIncompleteP(e))) {
+            return err("io: unexpected EOF from Redis server");
+          } else {
+            return err(e);
+          }
+        }
+        return null;
+      } else {
+        const nt = al_wrap((total + al_len(chunk)));
+        return acr_redis__respFill(fd, cons(chunk, chunks), nt, last, need, exact, deadline, null, true);
+      }
     }
   }
 }
@@ -1206,7 +1201,7 @@ function acr_redis__readOneResp(fd, cur, deadline) {
     if (al_truthy(acr_redis__errIncompleteP(e))) {
       const rest = ((pos === 0n) ? buf : al_sub(buf, pos, al_len(buf)));
       const np = acr_redis__respNeed(rest);
-      return acr_redis__respFill(fd, [rest], al_len(rest), al_len(rest), head(np), tail(np), deadline, true);
+      return acr_redis__respFill(fd, [rest], al_len(rest), al_len(rest), head(np), tail(np), deadline, true, null);
     } else {
       return err(e);
     }

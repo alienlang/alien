@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 52 fns, 0 structs | 2 effectful]
 -module(acr_ws_wire).
 -export([u16_be_at/2, u32_be_at/2, acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, ws_valid_client_key_p/1, bytes_ct_eq_loop/5, bytes_ct_eq/2, acr_ws_rand_bytes/1, trim_ows/1, wire_atom_p/1, header_has_token_ci/2, head_framing_ok_p/1, parse_headers_loop/4, ws_xor_mask_chunks/4, ws_unmask/4, encode_ws_frame/5, ws_valid_utf8_p/1, encode_close_payload/2, ws_valid_opcode_p/1, ws_valid_close_code_p/1, ws_fast_plen/4]).
 
@@ -386,23 +386,44 @@ header_name_loop(S, I, End) ->
             end
     end.
 
-%% Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-%% Reject obs-fold, invalid field names, and control bytes in values.
-% -spec parse_headers_loop(string(), integer(), integer(), #{string() => string()}) -> #{string() => string()} | nil.
-parse_headers_loop(Raw, Pos, N, Acc) ->
-    case (Pos >= N) of
+%% Join collected per-header value fragments in wire order into acc in O(N) total time.
+% local
+% -spec join_header_frags(#{string() => list(string())}, list(string()), #{string() => string()}) -> #{string() => string()}.
+join_header_frags(Frags, Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
         false ->
-            Crlf = string_find(Raw, "\r\n", Pos),
-            Eol = case (Crlf >= 0) of
-                true -> Crlf;
+            K = al_car(Ks),
+            Vals = maps:get(K, Frags, nil),
+            Joined = case al_null(al_cdr(Vals)) of
+                true -> al_car(Vals);
+                false -> string_join(lists:reverse(Vals), ", ")
+            end,
+            V1 = case maps:is_key(K, Acc) of
+                true -> (maps:get(K, Acc, nil) ++ ", " ++ Joined);
+                false -> Joined
+            end,
+            join_header_frags(Frags, al_cdr(Ks), al_put(Acc, K, V1))
+    end.
+
+%% Scan header lines within raw[pos..n) into reversed per-key value lists without crossing bound n.
+% local
+% -spec parse_headers_frags(string(), integer(), integer(), #{string() => list(string())}) -> #{string() => list(string())} | nil.
+parse_headers_frags(Raw, Pos, N, Frags) ->
+    case (Pos >= N) of
+        true -> Frags;
+        false ->
+            Crlf0 = string_find(Raw, "\r\n", Pos),
+            HasCrlf = ((Crlf0 >= 0) andalso (Crlf0 < N)),
+            Eol = case al_truthy(HasCrlf) of
+                true -> Crlf0;
                 false -> N
             end,
-            NextPos = case (Crlf >= 0) of
-                true -> al_wrap((Crlf + 2));
+            NextPos = case al_truthy(HasCrlf) of
+                true -> al_wrap((Crlf0 + 2));
                 false -> N
             end,
-            Colon = bytes_find_byte(Raw, Pos, 58),
+            Colon = bytes_find_byte_in(Raw, Pos, Eol, 58),
             case ((Colon =< Pos) orelse
                 (Colon >= Eol) orelse
                 (not al_truthy(header_name_loop(Raw, Pos, Colon))) orelse
@@ -411,12 +432,29 @@ parse_headers_loop(Raw, Pos, N, Acc) ->
                 false ->
                     K = ascii_lower(al_sub(Raw, Pos, Colon)),
                     V = trim_ows(al_sub(Raw, al_wrap((Colon + 1)), Eol)),
-                    V1 = case maps:is_key(K, Acc) of
-                        true -> (maps:get(K, Acc, nil) ++ ", " ++ V);
-                        false -> V
+                    Prev = case maps:is_key(K, Frags) of
+                        true -> maps:get(K, Frags, nil);
+                        false -> nil
                     end,
-                    parse_headers_loop(Raw, NextPos, N, al_put(Acc, K, V1))
+                    parse_headers_frags(Raw, NextPos, N, al_put(Frags, K, al_cons(V, Prev)))
             end
+    end.
+
+%% Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+%% Reject obs-fold, invalid field names, and control bytes in values without reading past n.
+% -spec parse_headers_loop(string(), integer(), integer(), #{string() => string()}) -> #{string() => string()} | nil.
+parse_headers_loop(Raw, Pos, N, Acc) ->
+    Lim = begin
+        Rlen = al_len(Raw),
+        case (N < Rlen) of
+            true -> N;
+            false -> Rlen
+        end
+    end,
+    Frags = parse_headers_frags(Raw, Pos, Lim, #{}),
+    case (Frags =:= nil orelse Frags =:= []) of
+        true -> nil;
+        false -> join_header_frags(Frags, maps:keys(Frags), Acc)
     end.
 
 %% Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
@@ -704,4 +742,14 @@ al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

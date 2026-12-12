@@ -1,5 +1,5 @@
 % [Alien pure view (erlang) | 22 fns, 0 structs | 5 effectful]
-% effects: sys-exec=3
+% effects: sys-exec=5
 -module(alien_mod).
 -export([xal_as_translate_str/2, xal_as_axioms_strict_p/3, xal_as_run_lean_strict/5, xal_st_run_alien_s/2]).
 
@@ -531,6 +531,30 @@ xal_as_st_cli_check(AsDir, Src) ->
     _Wc = write_file(ColSrc, Src),
     ExCali = xal_as_exec_self(["--alien-s", "--source", (ColSrc ++ ":add_one"), "--out", ColSrc]),
     CaliOk = ((not (al_nth(0, ExCali) =:= 0)) andalso (read_file(ColSrc) =:= Src)),
+    ExCplain = xal_as_exec_self(
+        [
+            "--alien-s",
+            "--source",
+            ColSrc,
+            "--module",
+            "AlienSSelfTest",
+            "--import-prelude",
+            "--mmio-model",
+            "trace",
+            "--isa-oracle",
+            "aarch64"
+        ]
+    ),
+    CplainOk = (al_nth(0, ExCplain) =:= 0),
+    NrPath = (ColDir ++ "/no_read.aln"),
+    _Wnr = write_file(NrPath, Src),
+    _Ch0 = sys_exec(["/bin/chmod", "000", NrPath], ""),
+    ExNr = xal_as_exec_self(["--alien-s", "--file", NrPath]),
+    _Ch6 = sys_exec(["/bin/chmod", "644", NrPath], ""),
+    NrOk = ((not (al_nth(0, ExNr) =:= 0)) andalso
+        (not al_truthy(xal_str_contains_p(al_nth(2, ExNr), "Backtrace")))),
+    ExJb = xal_as_exec_self(["--jobs", "999999999999999999999999999999"]),
+    JbOk = (al_nth(0, ExJb) =:= 2),
     ExDir = xal_as_exec_self(["--file", PureP, "--out", AsDir]),
     DirOk = ((not (al_nth(0, ExDir) =:= 0)) andalso
         (not al_truthy(xal_str_contains_p(al_nth(2, ExDir), "Backtrace")))),
@@ -556,7 +580,19 @@ xal_as_st_cli_check(AsDir, Src) ->
                                                                         true ->
                                                                             case al_truthy(CaliOk) of
                                                                                 true ->
-                                                                                    case al_truthy(DirOk) of true -> DdOk; false -> nil end;
+                                                                                    case al_truthy(CplainOk) of
+                                                                                        true ->
+                                                                                            case al_truthy(NrOk) of
+                                                                                                true ->
+                                                                                                    case al_truthy(JbOk) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(DirOk) of true -> DdOk; false -> nil end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
                                                                                 false -> nil
                                                                             end;
                                                                         false -> nil

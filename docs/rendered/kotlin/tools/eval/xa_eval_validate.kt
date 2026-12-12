@@ -1726,8 +1726,8 @@ fun xaeMacReservedP(hn: Any?): Any? {
         (hn.size >= 8L && sub(hn, 0L, 8L) == "xa-pvec-"))
 }
 
-// Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
-fun xaeMacMgidLoop(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+// Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow.
+fun xaeMacMgidLoop(s: String, i: Long, n: Long, acc: Long): Long {
     if (i >= n) {
         return -1L
     } else {
@@ -1741,7 +1741,12 @@ fun xaeMacMgidLoop(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
                 }
             }
             (c >= 48L && c <= 57L) -> {
-                return xaeMacMgidLoop(s, i + 1L, n, (acc * 10L) + (c - 48L))
+                val d = c - 48L
+                if (acc > 115292150460684697L || (acc == 115292150460684697L && d > 5L)) {
+                    return -1L
+                } else {
+                    return xaeMacMgidLoop(s, i + 1L, n, (acc * 10L) + d)
+                }
             }
             else -> {
                 return -1L
@@ -2242,28 +2247,9 @@ fun xaeMacRwGs(form: Any?, inQq: Any?, depth: Any?): Any? {
     }
 }
 
-// Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
-fun xaeMacParseMgId(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
-    if (i >= n) {
-        return -1L
-    } else {
-        val c = s[i.toInt()]
-        when {
-            c == 95L -> {
-                if (i > 5L) {
-                    return acc
-                } else {
-                    return -1L
-                }
-            }
-            (c >= 48L && c <= 57L) -> {
-                return xaeMacParseMgId(s, i + 1L, n, (acc * 10L) + (c - 48L))
-            }
-            else -> {
-                return -1L
-            }
-        }
-    }
+// Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow.
+fun xaeMacParseMgId(s: String, i: Long, n: Long, acc: Long): Long {
+    return xaeMacMgidLoop(s, i, n, acc)
 }
 
 // Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.

@@ -2,9 +2,20 @@
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+}
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
   for (const ch of s) {
@@ -955,8 +966,22 @@ export function xclSelftestLoop(cases: unknown, n: bigint): unknown {
   }
 }
 
-/** Leaf auditor self-test entry used by `alien-ir-verify --self-test`. */
+/** Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`. */
 export function xclSelftest(): unknown {
-  return xclSelftestLoop(xclUnitCases(), 0n);
+  const jtblOk = (
+    al_equal(xcbDigits("1152921504606846975", 0n, 0n), 1152921504606846975n) &&
+    (
+      al_bool((xcbDigits("1152921504606846976", 0n, 0n) === null)) &&
+      (
+        al_bool((xcbDigits("2305843009213693953", 0n, 0n) === null)) &&
+        al_eq(xcbJtblIdxs(mapPut(mapPut(new Map(), "lmap", mapPut(new Map(), 1n, 10n)), "jtbls", [cons("t", ["2305843009213693953"])])), sym("bad"))
+      )
+    )
+  );
+  if ((!al_truthy(jtblOk))) {
+    return cons(null, "xcb-digits 61-bit overflow wraparound regression");
+  } else {
+    return xclSelftestLoop(xclUnitCases(), 0n);
+  }
 }
 

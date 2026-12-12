@@ -439,22 +439,27 @@ func xafMsSince(t0 any) any {
 	}
 }
 
-// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-func xafParseUintLoop(s string, i int64, n int64, acc any) any {
+// Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow.
+func xafParseUintLoop(s string, i int64, n int64, acc int64) *int64 {
 	if (i >= n) {
 		return acc
 	} else {
 		c := alAt(s, i)
 		if ((c >= 48) && (c <= 57)) {
-			return xafParseUintLoop(s, alWrap((i + 1)), n, ((acc * 10) + alWrap((c - 48))))
+			d := alWrap((c - 48))
+			if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+				return nil
+			} else {
+				return xafParseUintLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
+			}
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	}
 }
 
-// Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
-func xafParseUint(s string) any {
+// Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts.
+func xafParseUint(s string) *int64 {
 	n := alLen(s)
 	if (n == 0) {
 		return nil
@@ -2013,7 +2018,23 @@ func xafIrSummarySelfTest() bool {
 		(!(alTruthy(xafIrPassSummaryP(malformed, 0, alLen(malformed), nil)))) &&
 		(!(alTruthy(xafIrOutputHasSkipP(pass, "")))) &&
 		alTruthy(xafIrOutputHasSkipP(passSkip, "")) &&
-		alTruthy(xafIrOutputHasSkipP("[SKIP] encoder: as not found\n", "")))
+		alTruthy(xafIrOutputHasSkipP("[SKIP] encoder: as not found\n", "")) &&
+		alEqual(xafParseUint("1152921504606846975"), 1152921504606846975) &&
+		(xafParseUint("1152921504606846976") == nil) &&
+		(xafParseUint("9999999999999999999999999999") == nil) &&
+		alTruthy(func() any {
+			bok, _, _, _ := xafParseBatchOutLoop(
+			"BATCH_OK 9999999999999999999999999999 0\n",
+			0,
+			40,
+			1,
+			0,
+			map[any]any{},
+			nil,
+			0,
+		)
+			return (bok == nil)
+		}()))
 }
 
 // Run the live alien-ir-verify CFG verifier under a timeout, requiring an IR-VERIFY PASS marker and returning (values err ir-skip-count).

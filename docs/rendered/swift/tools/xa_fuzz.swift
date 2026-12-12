@@ -181,22 +181,27 @@ func xafMsSince(_ t0: Any) -> Any {
     }
 }
 
-/// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-func xafParseUintLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: Any) -> Any {
+/// Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow.
+func xafParseUintLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: Int64) -> Int64? {
     if i >= n {
         return acc
     } else {
         let c = s[i]
         if (c >= 48 && c <= 57) {
-            return xafParseUintLoop(s, i + 1, n, (acc * 10) + (c - 48))
+            let d = c - 48
+            if (acc > 115292150460684697 || (acc == 115292150460684697 && d > 5)) {
+                return nil
+            } else {
+                return xafParseUintLoop(s, i + 1, n, (acc * 10) + d)
+            }
         } else {
             return nil
         }
     }
 }
 
-/// Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
-func xafParseUint(_ s: String) -> Any {
+/// Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts.
+func xafParseUint(_ s: String) -> Int64? {
     let n = Int64(s.count)
     if n == 0 {
         return nil
@@ -1686,7 +1691,14 @@ private func xafIrSummarySelfTest() -> Bool {
         !(xafIrPassSummaryP(malformed, 0, Int64(malformed.count), nil)) &&
         !(xafIrOutputHasSkipP(pass, "")) &&
         xafIrOutputHasSkipP(passSkip, "") &&
-        xafIrOutputHasSkipP("[SKIP] encoder: as not found\n", ""))
+        xafIrOutputHasSkipP("[SKIP] encoder: as not found\n", "") &&
+        xafParseUint("1152921504606846975") == 1152921504606846975 &&
+        xafParseUint("1152921504606846976") == nil &&
+        xafParseUint("9999999999999999999999999999") == nil &&
+        ({
+            let (bok, _bm, _bt, _berr) = xafParseBatchOutLoop("BATCH_OK 9999999999999999999999999999 0\n", 0, 40, 1, 0, [:], nil, 0)
+            return bok == nil
+        }()))
 }
 
 /// Run the live alien-ir-verify CFG verifier under a timeout, requiring an IR-VERIFY PASS marker and returning (values err ir-skip-count).

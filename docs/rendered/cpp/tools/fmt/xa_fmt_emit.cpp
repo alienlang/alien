@@ -515,7 +515,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   );
 }
 
-/// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
+/// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies
+/// and blank/whitespace-only (including CRLF) lines untouched.
 [[nodiscard]] AlVal xaf_reindent_lines(auto s, auto i, auto n, auto delta, auto instr, auto acc) {
   if (i >= n) {
     return al_bytes_concat(al_reverse(acc));
@@ -526,7 +527,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     const auto line = al_sub(s, i, lend);
     const auto nl_s = ((nl < int64_t{0}) ? "" : "\n");
     const auto instr2 = xaf_scan_mode(s, i, lend, instr, nullptr);
-    if (al_truthy(xaf_lit_p(instr)) || (al_len(line) == int64_t{0})) {
+    const auto hws_end = xaf_skip_horiz_ws(s, i, lend);
+    if (al_truthy(xaf_lit_p(instr)) || (hws_end >= lend)) {
       return xaf_reindent_lines(s, nxt, n, delta, instr2, al_cons(al_cat(line, nl_s), acc));
     } else {
       const auto lsp = xaf_count_lead_spaces(s, i, lend);

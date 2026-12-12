@@ -3156,97 +3156,117 @@ inline AlVal al_print(const AlVal&) { return nullptr; }
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] AlVal xae_parity_t7_types_wave8_eval() {
   return al_and(
-    xae_check_eval(
-      "w8-eval1-deep-list-equal",
-      "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
-      true
-    ),
+    (xae_mac_mgid_loop("__mg_1152921504606846975_x", int64_t{5}, int64_t{26}, int64_t{0}) == int64_t{1152921504606846975LL}),
     [&]() -> AlVal {
       return al_and(
-        xae_check_eval(
-          "w8-eval2-nan-map-raw-send",
-          "(struct Pt (x i64) (y i64))\n       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))\n         (send (self) m)\n         (let ((got (recv)))\n           (list (len got) (mapp got) (vecp got) (equal got got))))",
-          al_list(int64_t{1}, true, nullptr, nullptr)
-        ),
+        (xae_mac_mgid_loop("__mg_1152921504606846976_x", int64_t{5}, int64_t{26}, int64_t{0}) == int64_t{-1}),
         [&]() -> AlVal {
           return al_and(
-            xae_check_error(
-              "w8-eval2-nan-map-fpt-closure-send",
-              "(struct FPt (x f64) (y f64))\n       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))\n         (send (self) m))"
-            ),
+            (xae_mac_parse_mg_id(
+              "__mg_99999999999999999999999999_x",
+              int64_t{5},
+              int64_t{33},
+              int64_t{0}
+            ) == int64_t{-1}),
             [&]() -> AlVal {
               return al_and(
-                xae_check_error(
-                  "w8-eval2-nan-map-merge-closure-send",
-                  "(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))\n              (m1 (map-merge (map) m0)))\n         (send (self) m1))"
+                xae_check_eval(
+                  "w8-eval1-deep-list-equal",
+                  "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
+                  true
                 ),
                 [&]() -> AlVal {
                   return al_and(
                     xae_check_eval(
-                      "w8-eval3-raw-length",
-                      "(struct P1 (a i64))\n       (struct P4 (a i64) (b i64) (c i64) (d i64))\n       (struct F4 (a f64) (b f64) (c f64) (d f64))\n       (list (length (make-P1 1))\n             (length (make-P4 1 2 3 4))\n             (length (make-F4 1.0 2.0 3.0 4.0)))",
-                      al_list(int64_t{2}, int64_t{5}, int64_t{5})
+                      "w8-eval2-nan-map-raw-send",
+                      "(struct Pt (x i64) (y i64))\n       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))\n         (send (self) m)\n         (let ((got (recv)))\n           (list (len got) (mapp got) (vecp got) (equal got got))))",
+                      al_list(int64_t{1}, true, nullptr, nullptr)
                     ),
                     [&]() -> AlVal {
                       return al_and(
-                        xae_check_eval(
-                          "w8-eval4-lam-def-mv-trunc",
-                          "(def (wrap a) ((x a))\n         (let ((f (lambda () -> a (values x 99))))\n           (bind (u v) (f) (list u v))))\n       (def d1 () -> (values i64) (values 10 20))\n       (def d2 () -> (values any) (values 10 20))\n       (let ((l-any (lambda () -> any (values 10 20)))\n             (l-bool (lambda () -> bool (values 10 20)))\n             (l-opt (lambda () -> (? any) (values 10 20)))\n             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))\n             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))\n             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))\n         (list\n           (bind (a b) (l-any) (list a b))\n           (bind (a b) (l-bool) (list a b))\n           (bind (a b) (l-opt) (list a b))\n           (wrap 42)\n           (bind (a b c) (l-mv1) (list a b c))\n           (bind (a b c) (l-mv2) (list a b c))\n           (bind (a b c) (l-mv-triv) (list a b c))\n           (bind (a b) (d1) (list a b))\n           (bind (a b) (d2) (list a b))))",
-                          al_list(
-                            al_list(int64_t{10}, nullptr),
-                            al_list(int64_t{10}, nullptr),
-                            al_list(int64_t{10}, nullptr),
-                            al_list(int64_t{42}, nullptr),
-                            al_list(int64_t{10}, "hi", nullptr),
-                            al_list(int64_t{10}, int64_t{20}, nullptr),
-                            al_list(int64_t{10}, int64_t{20}, int64_t{30}),
-                            al_list(int64_t{10}, nullptr),
-                            al_list(int64_t{10}, nullptr)
-                          )
+                        xae_check_error(
+                          "w8-eval2-nan-map-fpt-closure-send",
+                          "(struct FPt (x f64) (y f64))\n       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))\n         (send (self) m))"
                         ),
                         [&]() -> AlVal {
                           return al_and(
-                            xae_check_eval(
-                              "w8-eval4-lam-mv-nonl-err",
-                              "(let ((f (lambda () -> (values i64 str) (values 10 20))))\n         (xa-try (lambda () (f))))",
-                              std::vector<AlVal>{
-                                al_sym("err"),
-                                "Type error: lambda return slot 1 failed runtime type check",
-                              }
+                            xae_check_error(
+                              "w8-eval2-nan-map-merge-closure-send",
+                              "(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))\n              (m1 (map-merge (map) m0)))\n         (send (self) m1))"
                             ),
                             [&]() -> AlVal {
                               return al_and(
-                                xae_check_error_msg(
-                                  "w8-eval5-host-err-caught",
-                                  "(f64->int (f64/ 0.0 0.0))",
-                                  "f64->int:"
+                                xae_check_eval(
+                                  "w8-eval3-raw-length",
+                                  "(struct P1 (a i64))\n       (struct P4 (a i64) (b i64) (c i64) (d i64))\n       (struct F4 (a f64) (b f64) (c f64) (d f64))\n       (list (length (make-P1 1))\n             (length (make-P4 1 2 3 4))\n             (length (make-F4 1.0 2.0 3.0 4.0)))",
+                                  al_list(int64_t{2}, int64_t{5}, int64_t{5})
                                 ),
                                 [&]() -> AlVal {
                                   return al_and(
                                     xae_check_eval(
-                                      "w8-eval6-elt-raw-struct",
-                                      "(struct Pt (x i64) (y i64))\n       (let ((p (make-Pt 10 20)))\n         (list (elt p 0) (elt p 1) (elt p 2)))",
-                                      al_list(nullptr, nullptr, nullptr)
+                                      "w8-eval4-lam-def-mv-trunc",
+                                      "(def (wrap a) ((x a))\n         (let ((f (lambda () -> a (values x 99))))\n           (bind (u v) (f) (list u v))))\n       (def d1 () -> (values i64) (values 10 20))\n       (def d2 () -> (values any) (values 10 20))\n       (let ((l-any (lambda () -> any (values 10 20)))\n             (l-bool (lambda () -> bool (values 10 20)))\n             (l-opt (lambda () -> (? any) (values 10 20)))\n             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))\n             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))\n             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))\n         (list\n           (bind (a b) (l-any) (list a b))\n           (bind (a b) (l-bool) (list a b))\n           (bind (a b) (l-opt) (list a b))\n           (wrap 42)\n           (bind (a b c) (l-mv1) (list a b c))\n           (bind (a b c) (l-mv2) (list a b c))\n           (bind (a b c) (l-mv-triv) (list a b c))\n           (bind (a b) (d1) (list a b))\n           (bind (a b) (d2) (list a b))))",
+                                      al_list(
+                                        al_list(int64_t{10}, nullptr),
+                                        al_list(int64_t{10}, nullptr),
+                                        al_list(int64_t{10}, nullptr),
+                                        al_list(int64_t{42}, nullptr),
+                                        al_list(int64_t{10}, "hi", nullptr),
+                                        al_list(int64_t{10}, int64_t{20}, nullptr),
+                                        al_list(int64_t{10}, int64_t{20}, int64_t{30}),
+                                        al_list(int64_t{10}, nullptr),
+                                        al_list(int64_t{10}, nullptr)
+                                      )
                                     ),
                                     [&]() -> AlVal {
                                       return al_and(
                                         xae_check_eval(
-                                          "w8-eval8-case-vec-datum",
-                                          "(list\n         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))\n         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))\n         (case 1 (#(1 2) 'hit-1) (else 'miss-1))\n         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))",
-                                          al_list(al_sym("miss-vec"), al_sym("hit-sym"), al_sym("hit-1"), al_sym("hit-nested"))
+                                          "w8-eval4-lam-mv-nonl-err",
+                                          "(let ((f (lambda () -> (values i64 str) (values 10 20))))\n         (xa-try (lambda () (f))))",
+                                          std::vector<AlVal>{
+                                            al_sym("err"),
+                                            "Type error: lambda return slot 1 failed runtime type check",
+                                          }
                                         ),
                                         [&]() -> AlVal {
                                           return al_and(
-                                            xae_check_eval(
-                                              "w8-eval9-dag-send-raw",
-                                              "(struct Pt (x i64) (y i64))\n       (def mk-dag (n leaf)\n         (if (= n 0) leaf\n           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x)\n         (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (mk-dag 20 (make-Pt 7 8))))\n         (send (self) d)\n         (Pt-x (walk 20 (recv))))",
-                                              int64_t{7}
+                                            xae_check_error_msg(
+                                              "w8-eval5-host-err-caught",
+                                              "(f64->int (f64/ 0.0 0.0))",
+                                              "f64->int:"
                                             ),
                                             [&]() -> AlVal {
-                                              return xae_check_eval(
-                                                "w8-eval10-adt-pred-forged-len",
-                                                "(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))\n       (let* ((a (MkA 1))\n              (bad (vec (vec-ref a 0) 1 2 3)))\n         (list (MyT-p a) (MyT-p bad)))",
-                                                al_list(true, true)
+                                              return al_and(
+                                                xae_check_eval(
+                                                  "w8-eval6-elt-raw-struct",
+                                                  "(struct Pt (x i64) (y i64))\n       (let ((p (make-Pt 10 20)))\n         (list (elt p 0) (elt p 1) (elt p 2)))",
+                                                  al_list(nullptr, nullptr, nullptr)
+                                                ),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    xae_check_eval(
+                                                      "w8-eval8-case-vec-datum",
+                                                      "(list\n         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))\n         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))\n         (case 1 (#(1 2) 'hit-1) (else 'miss-1))\n         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))",
+                                                      al_list(al_sym("miss-vec"), al_sym("hit-sym"), al_sym("hit-1"), al_sym("hit-nested"))
+                                                    ),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        xae_check_eval(
+                                                          "w8-eval9-dag-send-raw",
+                                                          "(struct Pt (x i64) (y i64))\n       (def mk-dag (n leaf)\n         (if (= n 0) leaf\n           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x)\n         (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (mk-dag 20 (make-Pt 7 8))))\n         (send (self) d)\n         (Pt-x (walk 20 (recv))))",
+                                                          int64_t{7}
+                                                        ),
+                                                        [&]() -> AlVal {
+                                                          return xae_check_eval(
+                                                            "w8-eval10-adt-pred-forged-len",
+                                                            "(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))\n       (let* ((a (MkA 1))\n              (bad (vec (vec-ref a 0) 1 2 3)))\n         (list (MyT-p a) (MyT-p bad)))",
+                                                            al_list(true, true)
+                                                          );
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
                                               );
                                             }
                                           );

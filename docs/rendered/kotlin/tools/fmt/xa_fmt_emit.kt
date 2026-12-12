@@ -22,7 +22,8 @@ fun xafCountLeadSpaces(s: Any?, i: Any?, n: Any?): Any? {
     return xafCountLeadSpacesLoop(s, i, n, 0L)
 }
 
-// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
+// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies
+// and blank/whitespace-only (including CRLF) lines untouched.
 fun xafReindentLines(s: Any?, i: Any?, n: Any?, delta: Any?, instr: Any?, acc: Any?): Any? {
     if (i >= n) {
         return bytesConcat(reverse(acc))
@@ -33,7 +34,8 @@ fun xafReindentLines(s: Any?, i: Any?, n: Any?, delta: Any?, instr: Any?, acc: A
         val line = sub(s, i, lend)
         val nlS = if (nl < 0L) "" else "\n"
         val instr2 = xafScanMode(s, i, lend, instr, null)
-        if (xafLitP(instr) != null || line.length == 0L) {
+        val hwsEnd = xafSkipHorizWs(s, i, lend)
+        if (xafLitP(instr) != null || hwsEnd >= lend) {
             return xafReindentLines(s, nxt, n, delta, instr2, Pair(line + nlS, acc))
         } else {
             val lsp = xafCountLeadSpaces(s, i, lend)

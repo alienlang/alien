@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 125 fns, 0 structs | 35 effectful]
+// [Alien pure view (ts) | 141 fns, 0 structs | 36 effectful]
 // effects: sys-exec=10, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -343,7 +343,7 @@ function xalCountCpusMask(txt: string, i: bigint, n: bigint, acc: bigint): bigin
     return acc;
   } else {
     const c = al_at(txt, i);
-    if ((c === 10n)) {
+    if (((c === 10n) || (c === 13n))) {
       return acc;
     } else if (((c === 44n) || (c === 9n) || (c === 32n))) {
       return xalCountCpusMask(txt, al_wrap((i + 1n)), n, acc);
@@ -358,42 +358,268 @@ function xalCountCpusMask(txt: string, i: bigint, n: bigint, acc: bigint): bigin
   }
 }
 
-/** Parse a non-negative ASCII integer from `txt[i..n)` after skipping spaces/tabs, returning -1 if absent. */
+/** True when ASCII byte `c` is space, tab, LF, or CR. */
 // local
-function xalParseMemKb(txt: string, i: bigint, n: bigint, acc: bigint, seen: boolean): bigint {
+function xalCgWsP(c: bigint): boolean {
+  return (
+    al_bool((c === 32n)) ||
+    (al_bool((c === 9n)) || (al_bool((c === 10n)) || al_bool((c === 13n))))
+  );
+}
+
+/** Advance `i` past ASCII spaces and tabs in `txt[i..n)`. */
+// local
+function xalCgSkipHws(txt: string, i: bigint, n: bigint): bigint {
+  if (((i < n) && ((al_at(txt, i) === 32n) || (al_at(txt, i) === 9n)))) {
+    return xalCgSkipHws(txt, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Advance `i` past ASCII whitespace (space, tab, LF, CR) in `txt[i..n)`. */
+// local
+function xalCgSkipWs(txt: string, i: bigint, n: bigint): bigint {
+  if (((i < n) && al_truthy(xalCgWsP(al_at(txt, i))))) {
+    return xalCgSkipWs(txt, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** True when `txt[i..n)` holds only ASCII whitespace (rejecting malformed trailing tokens). */
+// local
+function xalCgTrailingWsP(txt: string, i: bigint, n: bigint): boolean {
+  return al_bool((xalCgSkipWs(txt, i, n) >= n));
+}
+
+/**
+ * Overflow-safe non-negative ASCII integer token parser returning `(cons val end-idx)`.
+ * Returns `val >= 0` for exact values <= 10^16, `-2` for valid integers > 10^16 (no 61-bit wrap or BigInt), and `-1` if malformed.
+ */
+export function xalParseU60Tok(txt: string, i: bigint, n: bigint, acc: bigint, seen: boolean, ov: boolean): [bigint, bigint] {
   if ((i >= n)) {
-    if (al_truthy(seen)) {
-      return acc;
+    return cons((al_truthy(seen) ? (al_truthy(ov) ? -2n : acc) : -1n), i);
+  } else {
+    const c = al_at(txt, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      if ((al_truthy(ov) || (acc > 10000000000000000n))) {
+        return xalParseU60Tok(txt, al_wrap((i + 1n)), n, acc, true, true);
+      } else {
+        return xalParseU60Tok(txt, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))), true, null);
+      }
+    } else if (al_truthy(xalCgWsP(c))) {
+      return cons((al_truthy(seen) ? (al_truthy(ov) ? -2n : acc) : -1n), i);
+    } else {
+      return cons(-1n, i);
+    }
+  }
+}
+
+/**
+ * Parse one cgroup memory limit file (`memory.max` or `memory.limit_in_bytes`) as exact bytes (`>= 0`),
+ * `-2` for valid overflow/unlimited values (> 10^16 bytes), or `-1` for `max`, empty, or malformed text.
+ */
+export function xalParseCgMemBytes(txt: string): bigint {
+  const n = al_len(txt);
+  const i0 = xalCgSkipWs(txt, 0n, n);
+  if ((i0 >= n)) {
+    return -1n;
+  } else {
+    const pr = xalParseU60Tok(txt, i0, n, 0n, null, null);
+    const v = pr[0];
+    if (((!(v === -1n)) && al_truthy(xalCgTrailingWsP(txt, pr[1], n)))) {
+      return v;
     } else {
       return -1n;
     }
+  }
+}
+
+/**
+ * Parse cgroup v2 `cpu.max` (`"<quota|max> <period>"`) into effective integer CPU count `>= 1`, or `-1` if unlimited/invalid.
+ * Clamps zero or fractional (< 1 CPU) quotas to `1` and rejects period `<= 0` without dividing by zero.
+ */
+export function xalParseCg2CpuMax(txt: string): bigint {
+  const n = al_len(txt);
+  const i0 = xalCgSkipWs(txt, 0n, n);
+  if ((i0 >= n)) {
+    return -1n;
+  } else if (((al_wrap((i0 + 3n)) <= n) &&
+    al_truthy(stringEqAt(txt, i0, "max")) &&
+    ((al_wrap((i0 + 3n)) === n) || al_truthy(xalCgWsP(al_at(txt, al_wrap((i0 + 3n)))))))) {
+    return -1n;
   } else {
-    const c = al_at(txt, i);
-    if (((!al_truthy(seen)) && ((c === 32n) || (c === 9n)))) {
-      return xalParseMemKb(txt, al_wrap((i + 1n)), n, acc, null);
-    } else if (((c >= 48n) && (c <= 57n))) {
-      return xalParseMemKb(txt, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))), true);
+    const qr = xalParseU60Tok(txt, i0, n, 0n, null, null);
+    const qv = qr[0];
+    const i1 = qr[1];
+    const i2 = xalCgSkipHws(txt, i1, n);
+    if (((qv === -1n) || (i2 === i1) || (i2 >= n))) {
+      return -1n;
     } else {
-      if (al_truthy(seen)) {
-        return acc;
-      } else {
+      const pr = xalParseU60Tok(txt, i2, n, 0n, null, null);
+      const pv = pr[0];
+      if (((pv <= 0n) || (!(al_truthy(xalCgTrailingWsP(txt, pr[1], n)))))) {
         return -1n;
+      } else if ((qv === -2n)) {
+        return -1n;
+      } else {
+        const cpus = al_wrap(al_div(qv, pv));
+        if ((cpus < 1n)) {
+          return 1n;
+        } else {
+          return cpus;
+        }
       }
     }
   }
 }
 
-/** Read one cgroup v2 limit file (`memory.max`) as a byte count, or -1 for `max`, a missing file or bad text. */
+/**
+ * Parse cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` texts into effective CPU count `>= 1`, or `-1` if unlimited/invalid.
+ * Treats negative quotas (e.g. `-1`) and huge overflows as unlimited, clamps `0`/fractional quotas to `1`, and guards `period <= 0`.
+ */
+export function xalParseCg1CpuQuota(qtxt: string, ptxt: string): bigint {
+  const qn = al_len(qtxt);
+  const qi = xalCgSkipWs(qtxt, 0n, qn);
+  const pn = al_len(ptxt);
+  const pi = xalCgSkipWs(ptxt, 0n, pn);
+  if (((qi >= qn) || (pi >= pn))) {
+    return -1n;
+  } else if ((al_at(qtxt, qi) === 45n)) {
+    return -1n;
+  } else {
+    const qr = xalParseU60Tok(qtxt, qi, qn, 0n, null, null);
+    const qv = qr[0];
+    const pr = xalParseU60Tok(ptxt, pi, pn, 0n, null, null);
+    const pv = pr[0];
+    if (((qv === -1n) || (qv === -2n) || (!(al_truthy(xalCgTrailingWsP(qtxt, qr[1], qn)))))) {
+      return -1n;
+    } else if (((pv <= 0n) || (!(al_truthy(xalCgTrailingWsP(ptxt, pr[1], pn)))))) {
+      return -1n;
+    } else {
+      const cpus = al_wrap(al_div(qv, pv));
+      if ((cpus < 1n)) {
+        return 1n;
+      } else {
+        return cpus;
+      }
+    }
+  }
+}
+
+/** Trim trailing CR and `/` bytes from a cgroup relative path slice. */
+// local
+function xalCgTrimEnd(s: string, e: bigint): bigint {
+  if (((e > 0n) && ((al_at(s, al_wrap((e - 1n))) === 13n) || (al_at(s, al_wrap((e - 1n))) === 47n)))) {
+    return xalCgTrimEnd(s, al_wrap((e - 1n)));
+  } else {
+    return e;
+  }
+}
+
+/** Sanitize a relative cgroup path from `/proc/self/cgroup` into `""` (root) or `"/..."`, returning nil on traversal/NUL. */
+export function xalCgSanitizePath(raw: string): string | null {
+  const e = xalCgTrimEnd(raw, al_len(raw));
+  const p = al_sub(raw, 0n, e);
+  if ((e === 0n)) {
+    return "";
+  } else if ((!(al_at(p, 0n) === 47n))) {
+    return null;
+  } else if ((bytesFindByte(p, 0n, 0n) >= 0n)) {
+    return null;
+  } else if ((al_equal(p, "/..") ||
+    (stringFind(p, "/../", 0n) >= 0n) ||
+    ((e >= 3n) && al_truthy(stringEqAt(p, al_wrap((e - 3n)), "/.."))))) {
+    return null;
+  } else {
+    return p;
+  }
+}
+
+/** True when comma-separated cgroup v1 controller list `ctrls[i..n)` contains an exact match for `want`. */
+// local
+function xalCgCtrlHasP(ctrls: string, i: bigint, n: bigint, want: string): boolean {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const cm = bytesFindByte(ctrls, i, 44n);
+    const end = ((cm < 0n) ? n : cm);
+    if (((al_wrap((end - i)) === al_len(want)) && al_truthy(stringEqAt(ctrls, i, want)))) {
+      return true;
+    } else if ((cm < 0n)) {
+      return null;
+    } else {
+      return xalCgCtrlHasP(ctrls, al_wrap((cm + 1n)), n, want);
+    }
+  }
+}
+
+/** Extract the sanitized cgroup v2 (`0::`) relative path from `/proc/self/cgroup` text, or nil if absent/invalid. */
+export function xalCgFindV2Path(txt: string): string | null {
+  const pos = (
+    al_truthy(stringEqAt(txt, 0n, "0::"))
+      ? 0n
+      : (() => {
+        const p = stringFind(txt, "\n0::", 0n);
+        if ((p < 0n)) {
+          return -1n;
+        } else {
+          return al_wrap((p + 1n));
+        }
+      })()
+  );
+  if ((pos < 0n)) {
+    return null;
+  } else {
+    const st = al_wrap((pos + 3n));
+    const nl = bytesFindByte(txt, st, 10n);
+    return xalCgSanitizePath(al_sub(txt, st, ((nl < 0n) ? al_len(txt) : nl)));
+  }
+}
+
+/** Scan `/proc/self/cgroup` lines `i..n` for a cgroup v1 hierarchy line naming controller `ctrl`, returning its sanitized path or nil. */
+export function xalCgFindV1PathLoop(txt: string, i: bigint, n: bigint, ctrl: string): string | null {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const nl = bytesFindByte(txt, i, 10n);
+    const le = ((nl < 0n) ? n : nl);
+    const nxt = ((nl < 0n) ? n : al_wrap((nl + 1n)));
+    const c1 = bytesFindByte(txt, i, 58n);
+    const c2 = (((c1 > i) && (c1 < le)) ? bytesFindByte(txt, al_wrap((c1 + 1n)), 58n) : -1n);
+    if (((c2 > c1) &&
+      (c2 < le) &&
+      (!((al_wrap((c1 - i)) === 1n) && (al_at(txt, i) === 48n))) &&
+      al_truthy(xalCgCtrlHasP(txt, al_wrap((c1 + 1n)), c2, ctrl)))) {
+      return xalCgSanitizePath(al_sub(txt, al_wrap((c2 + 1n)), le));
+    } else {
+      return xalCgFindV1PathLoop(txt, nxt, n, ctrl);
+    }
+  }
+}
+
+/** Extract the sanitized cgroup v1 relative path for controller `ctrl` from `/proc/self/cgroup` text, or nil if absent. */
+export function xalCgFindV1Path(txt: string, ctrl: string): string | null {
+  return xalCgFindV1PathLoop(txt, 0n, al_len(txt), ctrl);
+}
+
+/** Read one cgroup memory limit file as exact bytes (`>= 0`), or `-1` for `max`, overflow (> 10^16 B), missing, or bad text. */
 // local
 /** @caps (!fs-ro !try) */
-function xalCgReadLimit(path: string): bigint {
+function xalCgReadMemLimit(path: string): bigint {
   const r = xaTry(
     (() => {
       return readFile(path);
     })
   );
   if ((al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n)))) {
-    return xalParseMemKb(al_at(r, 1n), 0n, al_len(al_at(r, 1n)), 0n, null);
+    const v = xalParseCgMemBytes(al_at(r, 1n));
+    if ((v >= 0n)) {
+      return v;
+    } else {
+      return -1n;
+    }
   } else {
     return -1n;
   }
@@ -410,118 +636,201 @@ function xalCgParent(cg: string): string {
   }
 }
 
-/** Smallest cgroup v2 `memory.max` from `cg` up to the hierarchy root (levels without a limit are skipped), or -1. */
+/** Smallest finite cgroup memory limit (`base + cg + "/" + fname`) from `cg` up to root, or `-1`. */
 // local
 /** @caps (!fs-ro !try) */
-function xalCgMemWalk(cg: string, best: bigint): bigint {
-  const v = xalCgReadLimit(("/sys/fs/cgroup" + cg + "/memory.max"));
+function xalCgMemWalk(base: string, cg: string, fname: string, best: bigint): bigint {
+  const v = xalCgReadMemLimit((base + cg + "/" + fname));
   const nb = (((v >= 0n) && ((best < 0n) || (v < best))) ? v : best);
   if (al_equal(cg, "")) {
     return nb;
   } else {
-    return xalCgMemWalk(xalCgParent(cg), nb);
+    return xalCgMemWalk(base, xalCgParent(cg), fname, nb);
   }
 }
 
-/** Effective cgroup v2 memory limit of this process in KiB (the `0::` line of `/proc/self/cgroup`), or -1 if none. */
+/** Smallest finite cgroup v2 `cpu.max` CPU count (`>= 1`) from `cg` up to root, or `-1`. */
 // local
 /** @caps (!fs-ro !try) */
-function xalCgMemLimitKb(): bigint {
+function xalCg2CpuWalk(cg: string, best: bigint): bigint {
+  const r = xaTry(
+    (() => {
+      return readFile(("/sys/fs/cgroup" + cg + "/cpu.max"));
+    })
+  );
+  const v = (
+    (al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n)))
+      ? xalParseCg2CpuMax(al_at(r, 1n))
+      : -1n
+  );
+  const nb = (((v >= 1n) && ((best < 1n) || (v < best))) ? v : best);
+  if (al_equal(cg, "")) {
+    return nb;
+  } else {
+    return xalCg2CpuWalk(xalCgParent(cg), nb);
+  }
+}
+
+/** Smallest finite cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` CPU count (`>= 1`) from `cg` up to root, or `-1`. */
+// local
+/** @caps (!fs-ro !try) */
+function xalCg1CpuWalk(base: string, cg: string, best: bigint): bigint {
+  const rq = xaTry(
+    (() => {
+      return readFile((base + cg + "/cpu.cfs_quota_us"));
+    })
+  );
+  const rp = (
+    (al_eq(al_at(rq, 0n), sym("ok")) && stringp(al_at(rq, 1n)))
+      ? xaTry(
+        (() => {
+          return readFile((base + cg + "/cpu.cfs_period_us"));
+        })
+      )
+      : [sym("err"), ""]
+  );
+  const v = (
+    (al_eq(al_at(rq, 0n), sym("ok")) &&
+      stringp(al_at(rq, 1n)) &&
+      al_eq(al_at(rp, 0n), sym("ok")) &&
+      stringp(al_at(rp, 1n)))
+      ? xalParseCg1CpuQuota(al_at(rq, 1n), al_at(rp, 1n))
+      : -1n
+  );
+  const nb = (((v >= 1n) && ((best < 1n) || (v < best))) ? v : best);
+  if (al_equal(cg, "")) {
+    return nb;
+  } else {
+    return xalCg1CpuWalk(base, xalCgParent(cg), nb);
+  }
+}
+
+/** Effective `(cons mem-kb cpu-quota)` from cgroup v2 (`memory.max`, `cpu.max`) with cgroup v1 fallback, or `(-1 . -1)`. */
+// local
+/** @caps (!fs-ro !try) */
+function xalCgLimits(): [bigint, bigint] {
   const r = xaTry(
     (() => {
       return readFile("/proc/self/cgroup");
     })
   );
   if ((!(al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))))) {
-    return -1n;
+    return cons(-1n, -1n);
   } else {
     const txt = al_at(r, 1n);
-    const pos = (
-      al_truthy(stringEqAt(txt, 0n, "0::"))
-        ? 0n
+    const v2 = xalCgFindV2Path(txt);
+    const m2 = ((v2 === null) ? -1n : xalCgMemWalk("/sys/fs/cgroup", v2, "memory.max", -1n));
+    const c2 = ((v2 === null) ? -1n : xalCg2CpuWalk(v2, -1n));
+    const m1 = (
+      (m2 >= 0n)
+        ? m2
         : (() => {
-          const p = stringFind(txt, "\n0::", 0n);
-          if ((p < 0n)) {
+          const mp = xalCgFindV1Path(txt, "memory");
+          if ((mp === null)) {
             return -1n;
           } else {
-            return al_wrap((p + 1n));
+            return xalCgMemWalk("/sys/fs/cgroup/memory", mp, "memory.limit_in_bytes", -1n);
           }
         })()
     );
-    if ((pos < 0n)) {
+    const c1 = (
+      (c2 >= 1n)
+        ? c2
+        : (() => {
+          const cp = xalCgFindV1Path(txt, "cpu");
+          if ((cp === null)) {
+            return -1n;
+          } else {
+            const q0 = xalCg1CpuWalk("/sys/fs/cgroup/cpu", cp, -1n);
+            if ((q0 >= 1n)) {
+              return q0;
+            } else {
+              return xalCg1CpuWalk("/sys/fs/cgroup/cpu,cpuacct", cp, -1n);
+            }
+          }
+        })()
+    );
+    return cons(((m1 < 0n) ? -1n : al_wrap(al_div(m1, 1024n))), c1);
+  }
+}
+
+/** Return the byte offset right after line-anchored `key` in `txt` (at offset 0 or after `\n`), or `-1`. */
+// local
+function xalFindLineValPos(txt: string, key: string): bigint {
+  if (al_truthy(stringEqAt(txt, 0n, key))) {
+    return al_len(key);
+  } else {
+    const p = stringFind(txt, ("\n" + key), 0n);
+    if ((p < 0n)) {
       return -1n;
     } else {
-      const st = al_wrap((pos + 3n));
-      const nl = bytesFindByte(txt, st, 10n);
-      const raw = al_sub(txt, st, ((nl < 0n) ? al_len(txt) : nl));
-      const lim = xalCgMemWalk((al_equal(raw, "/") ? "" : raw), -1n);
-      if ((lim < 0n)) {
-        return -1n;
-      } else {
-        return al_wrap(al_div(lim, 1024n));
-      }
+      return al_wrap((al_wrap((p + 1n)) + al_len(key)));
     }
   }
 }
 
 /**
- * Return the default worker ceiling from the smaller of `/proc/meminfo` `MemAvailable:` and the cgroup v2
- * `memory.max` limit (12 when >= 16 GiB, else 4), so a memory-capped container never gets more than the old default.
+ * Pure worker-count computation combining CPU affinity (`ncpu`), host `MemAvailable:` KiB (`avail-kb`, `-2` = >10^16, `-1` = unknown),
+ * cgroup memory KiB (`cg-mem-kb`, `-1` = none), and cgroup CPU quota (`cg-cpu`, `-1` = none); always returns `1..12`.
  */
-// local
-/** @caps (!fs-ro !try) */
-function xalDefaultWorkerCap(): bigint {
-  const r = xaTry(
-    (() => {
-      return readFile("/proc/meminfo");
-    })
-  );
-  if ((!(al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))))) {
-    return 4n;
+export function xalComputeDefaultWorkers(ncpu: bigint, availKb: bigint, cgMemKb: bigint, cgCpu: bigint): bigint {
+  const effMem = ((cgMemKb >= 0n) ? (((availKb === -1n) || (availKb === -2n) || (cgMemKb < availKb)) ? cgMemKb : availKb) : availKb);
+  const cap = (((effMem === -2n) || (effMem >= 16777216n)) ? 12n : 4n);
+  const baseCpu = ((ncpu <= 0n) ? 4n : ncpu);
+  const effCpu = (((cgCpu >= 1n) && (cgCpu < baseCpu)) ? cgCpu : baseCpu);
+  const res = ((effCpu > cap) ? cap : effCpu);
+  if ((res < 1n)) {
+    return 1n;
   } else {
-    const txt = al_at(r, 1n);
-    const pos = stringFind(txt, "\nMemAvailable:", 0n);
-    const avail = ((pos < 0n) ? -1n : xalParseMemKb(txt, al_wrap((pos + 14n)), al_len(txt), 0n, null));
-    const cg = xalCgMemLimitKb();
-    const eff = (((cg >= 0n) && ((avail < 0n) || (cg < avail))) ? cg : avail);
-    if ((eff >= 16777216n)) {
-      return 12n;
-    } else {
-      return 4n;
-    }
+    return res;
   }
 }
 
 /**
- * Auto-scale default `--workers 0` from Linux `/proc/self/status` `Cpus_allowed:` and the memory ceiling, clamped to
- * `1..12` with >= 16 GiB available (host and cgroup) or `1..4` otherwise (fallback `4`).
+ * Auto-scale default `--workers 0` from `/proc/self/status` `Cpus_allowed:`, `/proc/meminfo` `MemAvailable:`,
+ * and cgroup v2/v1 CPU & memory limits; always clamped to `1..12` (or `1..4` under < 16 GiB).
  */
 /** @caps (!fs-ro !try) */
 export function xalDefaultWorkers(): bigint {
-  const r = xaTry(
+  const rs = xaTry(
     (() => {
       return readFile("/proc/self/status");
     })
   );
-  if ((!(al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))))) {
-    return 4n;
-  } else {
-    const txt = al_at(r, 1n);
-    const pos = stringFind(txt, "\nCpus_allowed:\t", 0n);
-    if ((pos < 0n)) {
-      return 4n;
-    } else {
-      const ncpu = xalCountCpusMask(txt, al_wrap((pos + 15n)), al_len(txt), 0n);
-      const cap = xalDefaultWorkerCap();
-      if ((ncpu <= 0n)) {
-        return 4n;
-      } else if ((ncpu > cap)) {
-        return cap;
-      } else {
-        return ncpu;
-      }
-    }
-  }
+  const ncpu = (
+    (al_eq(al_at(rs, 0n), sym("ok")) && stringp(al_at(rs, 1n)))
+      ? (() => {
+        const txt = al_at(rs, 1n);
+        const pos = xalFindLineValPos(txt, "Cpus_allowed:");
+        if ((pos < 0n)) {
+          return 0n;
+        } else {
+          return xalCountCpusMask(txt, pos, al_len(txt), 0n);
+        }
+      })()
+      : 0n
+  );
+  const rm = xaTry(
+    (() => {
+      return readFile("/proc/meminfo");
+    })
+  );
+  const avail = (
+    (al_eq(al_at(rm, 0n), sym("ok")) && stringp(al_at(rm, 1n)))
+      ? (() => {
+        const txt = al_at(rm, 1n);
+        const pos = xalFindLineValPos(txt, "MemAvailable:");
+        if ((pos < 0n)) {
+          return -1n;
+        } else {
+          const st = xalCgSkipHws(txt, pos, al_len(txt));
+          return head(xalParseU60Tok(txt, st, al_len(txt), 0n, null, null));
+        }
+      })()
+      : -1n
+  );
+  const cg = xalCgLimits();
+  return xalComputeDefaultWorkers(ncpu, avail, cg[0], cg[1]);
 }
 
 /** Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly. */

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 4 structs | 37 effectful]
+# [Alien pure view (python) | 149 fns, 4 structs | 39 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -1202,8 +1202,39 @@ def acr_http_parse__request_host_ok_p(version: str, method: str, path: str, head
                 else None
             )
 
-# Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
-# to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+# Gather loop for read-header-range: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n\r\n".
+# local
+# !caps: !io
+def acr_http_parse__read_header_range_gather(fd: int, parts: list[str], pending: int, tail_2: str, max_bytes: int, timeout_ms: int) -> tuple[str, str, int, int]:
+    if (pending >= al_wrap((max_bytes + 4))):
+        return [sym("too-large"), "header too large", 0, 0]
+    else:
+        rem = al_wrap((al_wrap((max_bytes + 4)) - pending))
+        want = (rem if (rem < 4096) else 4096)
+        chunk = net.acr_tcp_read_opt(fd, want, timeout_ms)
+        if (chunk is None):
+            return [sym("timeout"), "header read timeout", 0, 0]
+        elif al_num_eq(al_len(chunk), 0):
+            if al_num_eq(pending, 0):
+                return [sym("eof"), "clean eof", 0, 0]
+            else:
+                return [sym("eof-partial"), "unexpected eof in headers", 0, 0]
+        else:
+            probe = (chunk if al_num_eq(al_len(tail_2), 0) else (tail_2 + chunk))
+            k = string_find(probe, "\r\n\r\n", 0)
+            next_parts = cons(chunk, parts)
+            next_pending = al_wrap((pending + al_len(chunk)))
+            if (k >= 0):
+                idx = al_wrap((al_wrap((pending - al_len(tail_2))) + k))
+                if (idx > max_bytes):
+                    return [sym("too-large"), "header too large", 0, 0]
+                else:
+                    return [sym("ok"), acr_http_parse__dl_join(next_parts), idx, 0]
+            else:
+                return acr_http_parse__read_header_range_gather(fd, next_parts, next_pending, tls_tail(probe, 3), max_bytes, timeout_ms)
+
+# Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
+# linearly via chunk lists and join once when "\r\n\r\n" arrives.
 # local
 # !caps: !io
 def acr_http_parse__read_header_range(fd: int, buf: str, start: int, max_bytes: int, timeout_ms: int, scan_from: int) -> tuple[str, str, int, int]:
@@ -1217,23 +1248,11 @@ def acr_http_parse__read_header_range(fd: int, buf: str, start: int, max_bytes: 
             return [sym("ok"), buf, idx, start]
     elif (pending >= al_wrap((max_bytes + 4))):
         return [sym("too-large"), "header too large", 0, 0]
+    elif al_num_eq(pending, 0):
+        return acr_http_parse__read_header_range_gather(fd, None, 0, "", max_bytes, timeout_ms)
     else:
-        rem = al_wrap((al_wrap((max_bytes + 4)) - pending))
-        want = (rem if (rem < 4096) else 4096)
-        chunk = net.acr_tcp_read_opt(fd, want, timeout_ms)
-        if (chunk is None):
-            return [sym("timeout"), "header read timeout", 0, 0]
-        elif al_num_eq(al_len(chunk), 0):
-            if al_num_eq(pending, 0):
-                return [sym("eof"), "clean eof", 0, 0]
-            else:
-                return [sym("eof-partial"), "unexpected eof in headers", 0, 0]
-        elif al_num_eq(pending, 0):
-            return acr_http_parse__read_header_range(fd, chunk, 0, max_bytes, timeout_ms, 0)
-        else:
-            next_buf = ((buf if al_num_eq(start, 0) else al_sub(buf, start, blen)) + chunk)
-            next_scan = (al_wrap((pending - 3)) if (pending > 3) else 0)
-            return acr_http_parse__read_header_range(fd, next_buf, 0, max_bytes, timeout_ms, next_scan)
+        head_2 = (buf if al_num_eq(start, 0) else al_sub(buf, start, blen))
+        return acr_http_parse__read_header_range_gather(fd, [head_2], pending, tls_tail(head_2, 3), max_bytes, timeout_ms)
 
 # Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible.
 # local
@@ -1287,6 +1306,33 @@ def acr_http_parse__read_exact_body(fd: int, buf: str, want: int, timeout_ms: in
     else:
         return acr_http_parse__read_exact_loop(fd, want, blen, timeout_ms, [buf])
 
+# Gather loop for read-line-crlf: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n".
+# local
+# !caps: !io
+def acr_http_parse__read_line_crlf_gather(fd: int, parts: list[str], total: int, tail_2: str, max_line: int, timeout_ms: int) -> AcrHttpParse__RdRes:
+    if (total >= al_wrap((max_line + 2))):
+        return [sym("err"), "line too long", ""]
+    else:
+        rem = al_wrap((al_wrap((max_line + 2)) - total))
+        want = (rem if (rem < 1024) else 1024)
+        chunk = net.acr_tcp_read_opt(fd, want, timeout_ms)
+        if ((chunk is None) or al_num_eq(al_len(chunk), 0)):
+            return [sym("err"), "unexpected eof or timeout reading line", ""]
+        else:
+            probe = (chunk if al_num_eq(al_len(tail_2), 0) else (tail_2 + chunk))
+            k = string_find(probe, "\r\n", 0)
+            next_parts = cons(chunk, parts)
+            next_total = al_wrap((total + al_len(chunk)))
+            if (k >= 0):
+                idx = al_wrap((al_wrap((total - al_len(tail_2))) + k))
+                if (idx > max_line):
+                    return [sym("err"), "line too long", ""]
+                else:
+                    joined = acr_http_parse__dl_join(next_parts)
+                    return [sym("ok"), al_sub(joined, 0, idx), al_sub(joined, al_wrap((idx + 2)), al_len(joined))]
+            else:
+                return acr_http_parse__read_line_crlf_gather(fd, next_parts, next_total, tls_tail(probe, 1), max_line, timeout_ms)
+
 # Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
 # local
 # !caps: !io
@@ -1301,16 +1347,10 @@ def acr_http_parse__read_line_crlf(fd: int, buf: str, max_line: int, timeout_ms:
         blen = al_len(buf)
         if (blen >= al_wrap((max_line + 2))):
             return [sym("err"), "line too long", ""]
+        elif al_num_eq(blen, 0):
+            return acr_http_parse__read_line_crlf_gather(fd, None, 0, "", max_line, timeout_ms)
         else:
-            rem = al_wrap((al_wrap((max_line + 2)) - blen))
-            want = (rem if (rem < 1024) else 1024)
-            chunk = net.acr_tcp_read_opt(fd, want, timeout_ms)
-            if ((chunk is None) or al_num_eq(al_len(chunk), 0)):
-                return [sym("err"), "unexpected eof or timeout reading line", ""]
-            else:
-                next_buf = (chunk if al_num_eq(blen, 0) else (buf + chunk))
-                next_scan = (al_wrap((blen - 1)) if (blen > 1) else 0)
-                return acr_http_parse__read_line_crlf(fd, next_buf, max_line, timeout_ms, next_scan)
+            return acr_http_parse__read_line_crlf_gather(fd, [buf], blen, tls_tail(buf, 1), max_line, timeout_ms)
 
 # Validates one non-empty chunked trailer line (RFC 9112 7.1.2): token name before ':',
 # no CTL bytes in value, and no forbidden framing/routing fields (Content-Length, Transfer-Encoding, Host).
@@ -2502,11 +2542,11 @@ def acr_http_parse__format_http_response_parts(status0: int, hdrs: AcrHttpParse_
     elif (al_num_eq(hlen, 1) and ("content-type" in hdrs)):
         ct = hdrs.get("content-type")
         return acr_http_parse__format_simple_response(status_line, (
-            lambda __xar_t18_tmp529:
+            lambda __xar_t18_tmp533:
                 (
                     ("content-type: " + acr_http_parse__sanitize_hdr_str(str(ct)) + "\r\n")
-                    if (__xar_t18_tmp529 is None)
-                    else (lambda line: line)(__xar_t18_tmp529)
+                    if (__xar_t18_tmp533 is None)
+                    else (lambda line: line)(__xar_t18_tmp533)
                 )
         )(acr_http_parse__canonical_content_type_line(ct)), conn_hdr, body, al_len(body0), no_body)
     else:

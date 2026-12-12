@@ -193,22 +193,27 @@ pub fn xaf_ms_since(t0: Val) -> Val {
     }
 }
 
-/// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-pub fn xaf_parse_uint_loop(s: String, i: i64, n: i64, acc: Val) -> Val {
+/// Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow.
+pub fn xaf_parse_uint_loop(s: String, i: i64, n: i64, acc: i64) -> Option<i64> {
     if (i >= n) {
         acc
     } else {
         let c = al_at(s, i);
         if ((c >= 48) && (c <= 57)) {
-            xaf_parse_uint_loop(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
+            let d = al_wrap((c - 48));
+            if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+                None
+            } else {
+                xaf_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+            }
         } else {
             None
         }
     }
 }
 
-/// Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
-pub fn xaf_parse_uint(s: String) -> Val {
+/// Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts.
+pub fn xaf_parse_uint(s: String) -> Option<i64> {
     let n = s.len();
     if (n == 0) {
         None
@@ -1793,7 +1798,26 @@ fn xaf_ir_summary_self_test() -> bool {
                     if (!(al_truthy(&(xaf_ir_pass_summary_p(malformed, 0, malformed.len(), None))))) {
                         if (!(al_truthy(&(xaf_ir_output_has_skip_p(pass, ""))))) {
                             if al_truthy(&(xaf_ir_output_has_skip_p(pass_skip, ""))) {
-                                xaf_ir_output_has_skip_p("[SKIP] encoder: as not found\n", "")
+                                if al_truthy(&(xaf_ir_output_has_skip_p("[SKIP] encoder: as not found\n", ""))) {
+                                    if (xaf_parse_uint("1152921504606846975") == 1152921504606846975) {
+                                        if xaf_parse_uint("1152921504606846976").is_none() {
+                                            if xaf_parse_uint("9999999999999999999999999999").is_none() {
+                                                {
+                                                    let (bok, _bm, _bt, _berr) = xaf_parse_batch_out_loop("BATCH_OK 9999999999999999999999999999 0\n", 0, 40, 1, 0, HashMap::new(), None, 0);
+                                                    bok.is_none()
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }

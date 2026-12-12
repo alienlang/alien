@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 29 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -7329,47 +7329,7 @@ def xa_air_rt_w1d_hamt_part_15():
                         ],
                         [
                             sym("if"),
-                            [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
-                            [
-                                sym("while"),
-                                [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
-                                [
-                                    sym("let"),
-                                    [
-                                        [
-                                            sym("ew"),
-                                            sym("i64"),
-                                            [
-                                                sym("val->i64"),
-                                                [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("cur_w")], [sym("and"), sym("h"), 31], 8, 11]
-                                            ]
-                                        ]
-                                    ],
-                                    [
-                                        sym("if"),
-                                        [sym("=="), [sym("and"), sym("ew"), 4], 0],
-                                        [
-                                            sym("let"),
-                                            [
-                                                [
-                                                    sym("hit"),
-                                                    sym("b1"),
-                                                    [
-                                                        sym("=="),
-                                                        [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
-                                                        sym("kw")
-                                                    ]
-                                                ],
-                                                [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]]
-                                            ],
-                                            [sym("ret"), [sym("select"), sym("hit"), sym("v"), [None]]]
-                                        ]
-                                    ],
-                                    [sym("set!"), sym("cur_w"), sym("ew")],
-                                    [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5]],
-                                    [sym("set!"), sym("bm"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3]]
-                                ]
-                            ],
+                            [sym("!="), [sym("trunc"), sym("i32"), sym("bm")], -1],
                             [
                                 sym("let"),
                                 [
@@ -7420,6 +7380,42 @@ def xa_air_rt_w1d_hamt_part_15():
                                         ]
                                     ]
                                 ]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("ew"),
+                                        sym("i64"),
+                                        [
+                                            sym("val->i64"),
+                                            [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("cur_w")], [sym("and"), sym("h"), 31], 8, 11]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("=="), [sym("and"), sym("ew"), 4], 0],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [
+                                                sym("hit"),
+                                                sym("b1"),
+                                                [
+                                                    sym("=="),
+                                                    [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
+                                                    sym("kw")
+                                                ]
+                                            ],
+                                            [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]]
+                                        ],
+                                        [sym("ret"), [sym("select"), sym("hit"), sym("v"), [None]]]
+                                    ]
+                                ],
+                                [sym("set!"), sym("cur_w"), sym("ew")],
+                                [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5]],
+                                [sym("set!"), sym("bm"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3]]
                             ]
                         ],
                         [
@@ -7522,44 +7518,7 @@ def xa_air_rt_w1d_hamt_part_15():
                         ],
                         [
                             sym("if"),
-                            [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
-                            [
-                                sym("while"),
-                                [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
-                                [
-                                    sym("let"),
-                                    [
-                                        [
-                                            sym("ew"),
-                                            sym("i64"),
-                                            [
-                                                sym("val->i64"),
-                                                [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("cur_w")], [sym("and"), sym("h"), 31], 8, 11]
-                                            ]
-                                        ]
-                                    ],
-                                    [
-                                        sym("if"),
-                                        [sym("=="), [sym("and"), sym("ew"), 4], 0],
-                                        [
-                                            sym("ret"),
-                                            [
-                                                sym("select"),
-                                                [
-                                                    sym("=="),
-                                                    [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
-                                                    sym("kw")
-                                                ],
-                                                [sym("true")],
-                                                [None]
-                                            ]
-                                        ]
-                                    ],
-                                    [sym("set!"), sym("cur_w"), sym("ew")],
-                                    [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5]],
-                                    [sym("set!"), sym("bm"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3]]
-                                ]
-                            ],
+                            [sym("!="), [sym("trunc"), sym("i32"), sym("bm")], -1],
                             [
                                 sym("let"),
                                 [
@@ -7607,6 +7566,39 @@ def xa_air_rt_w1d_hamt_part_15():
                                         ]
                                     ]
                                 ]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("ew"),
+                                        sym("i64"),
+                                        [
+                                            sym("val->i64"),
+                                            [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("cur_w")], [sym("and"), sym("h"), 31], 8, 11]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("=="), [sym("and"), sym("ew"), 4], 0],
+                                    [
+                                        sym("ret"),
+                                        [
+                                            sym("select"),
+                                            [
+                                                sym("=="),
+                                                [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
+                                                sym("kw")
+                                            ],
+                                            [sym("true")],
+                                            [None]
+                                        ]
+                                    ]
+                                ],
+                                [sym("set!"), sym("cur_w"), sym("ew")],
+                                [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5]],
+                                [sym("set!"), sym("bm"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3]]
                             ]
                         ],
                         [
@@ -7675,7 +7667,7 @@ def xa_air_rt_w1d_hamt_part_15():
     ]
 
 # Part 15b of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
-# `rt_b_map_get_id_sub` .. `rt_b_map_get_str_sub` (2 non-cold sub-node continuations for inline root probes).
+# `rt_b_map_get_id_sub` (1 non-cold sub-node continuation for inline identity-key root probes).
 # local
 def xa_air_rt_w1d_hamt_part_15b():
     return [
@@ -7697,47 +7689,7 @@ def xa_air_rt_w1d_hamt_part_15b():
                 ],
                 [
                     sym("if"),
-                    [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
-                    [
-                        sym("while"),
-                        [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
-                        [
-                            sym("let"),
-                            [
-                                [
-                                    sym("ew"),
-                                    sym("i64"),
-                                    [
-                                        sym("val->i64"),
-                                        [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("cur_w")], [sym("and"), sym("h"), 31], 8, 11]
-                                    ]
-                                ]
-                            ],
-                            [
-                                sym("if"),
-                                [sym("=="), [sym("and"), sym("ew"), 4], 0],
-                                [
-                                    sym("let"),
-                                    [
-                                        [
-                                            sym("hit"),
-                                            sym("b1"),
-                                            [
-                                                sym("=="),
-                                                [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
-                                                sym("kw")
-                                            ]
-                                        ],
-                                        [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]]
-                                    ],
-                                    [sym("ret"), [sym("select"), sym("hit"), sym("v"), [None]]]
-                                ]
-                            ],
-                            [sym("set!"), sym("cur_w"), sym("ew")],
-                            [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5]],
-                            [sym("set!"), sym("bm"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3]]
-                        ]
-                    ],
+                    [sym("!="), [sym("trunc"), sym("i32"), sym("bm")], -1],
                     [
                         sym("let"),
                         [
@@ -7797,6 +7749,42 @@ def xa_air_rt_w1d_hamt_part_15b():
                                 ]
                             ]
                         ]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("ew"),
+                                sym("i64"),
+                                [
+                                    sym("val->i64"),
+                                    [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("cur_w")], [sym("and"), sym("h"), 31], 8, 11]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("and"), sym("ew"), 4], 0],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("hit"),
+                                        sym("b1"),
+                                        [
+                                            sym("=="),
+                                            [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
+                                            sym("kw")
+                                        ]
+                                    ],
+                                    [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]]
+                                ],
+                                [sym("ret"), [sym("select"), sym("hit"), sym("v"), [None]]]
+                            ]
+                        ],
+                        [sym("set!"), sym("cur_w"), sym("ew")],
+                        [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5]],
+                        [sym("set!"), sym("bm"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3]]
                     ]
                 ],
                 [
@@ -7862,7 +7850,14 @@ def xa_air_rt_w1d_hamt_part_15b():
                 ],
                 [sym("ret"), [None]]
             ]
-        ],
+        ]
+    ]
+
+# Part 15c of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
+# `rt_b_map_get_str_sub` (1 non-cold sub-node continuation for inline short-string root probes).
+# local
+def xa_air_rt_w1d_hamt_part_15c():
+    return [
         [
             sym("routine"),
             "rt_b_map_get_str_sub",
@@ -8982,6 +8977,7 @@ def xa_air_rt_w1d_hamt_a_routines():
             xa_air_rt_w1d_hamt_part_14(),
             xa_air_rt_w1d_hamt_part_15(),
             xa_air_rt_w1d_hamt_part_15b(),
+            xa_air_rt_w1d_hamt_part_15c(),
             xa_air_rt_w1d_hamt_part_16()
         ]
     )

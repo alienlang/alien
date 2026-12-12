@@ -78,7 +78,10 @@ export function xafCountLeadSpaces(s: unknown, i: unknown, n: unknown): unknown 
   return xafCountLeadSpacesLoop(s, i, n, 0n);
 }
 
-/** Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched. */
+/**
+ * Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies
+ * and blank/whitespace-only (including CRLF) lines untouched.
+ */
 export function xafReindentLines(s: unknown, i: unknown, n: unknown, delta: unknown, instr: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
@@ -89,7 +92,8 @@ export function xafReindentLines(s: unknown, i: unknown, n: unknown, delta: unkn
     const line = al_sub(s, i, lend);
     const nlS = ((nl < 0n) ? "" : "\n");
     const instr2 = xafScanMode(s, i, lend, instr, null);
-    if ((al_truthy(xafLitP(instr)) || (al_len(line) === 0n))) {
+    const hwsEnd = xafSkipHorizWs(s, i, lend);
+    if ((al_truthy(xafLitP(instr)) || (hwsEnd >= lend))) {
       return xafReindentLines(s, nxt, n, delta, instr2, cons((line + nlS), acc));
     } else {
       const lsp = xafCountLeadSpaces(s, i, lend);

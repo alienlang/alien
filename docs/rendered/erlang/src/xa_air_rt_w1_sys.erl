@@ -848,56 +848,71 @@ xa_air_rt_w1s_hof_routines_part_04() ->
                             [ns, i64, ['tc-load', 'nursery-start']],
                             [ne, i64, ['tc-load', 'nursery-end']],
                             [ab, i64, ['tc-load', 'arena-base']],
-                            [lo, i64, [select, ['u<=', ab, ns], ns, ab]],
-                            [lo1, i64, ['+', lo, 1]],
-                            [span, i64, [select, ['u>=', lo, ne], 0, ['-', ne, lo]]]
+                            [lo, i64, [select, ['u<=', ab, ns], ns, ab]]
                         ],
-                        ['if', ['u>=', ['-', c0, lo1], span], [tailcall, "rt_w1s_rev_copy", lst, [nil]]],
-                        [store, ptr, ['i64->ptr', c0], 15, ['i64->ptr', 7]],
+                        ['if', ['u>=', lo, ne], [tailcall, "rt_w1s_rev_copy", lst, [nil]]],
                         [
                             'let',
-                            [[d1, i64, ['-', c1, lo1]]],
-                            ['if', ['!=', ['and', d1, 7], 0], [ret, lst]],
-                            ['if', ['u>=', d1, span], [tailcall, "rt_w1s_rev_copy", ['i64->val', c1], lst]],
+                            [[lo1, i64, ['+', lo, 1]], [span, i64, ['-', ne, lo]]],
+                            ['if', ['u>=', ['-', c0, lo1], span], [tailcall, "rt_w1s_rev_copy", lst, [nil]]],
+                            [store, ptr, ['i64->ptr', c0], 15, ['i64->ptr', 7]],
                             [
                                 'let',
-                                [[c2, ptr, [load, ptr, ['i64->ptr', c1], 15]]],
-                                [store, ptr, ['i64->ptr', c1], 15, ['i64->ptr', c0]],
-                                ['if', ['==', ['ptr->i64', c2], 7], [ret, ['i64->val', c1]]],
+                                [[d1, i64, ['-', c1, lo1]]],
+                                ['if', ['!=', ['and', d1, 7], 0], [ret, lst]],
+                                ['if', ['u>=', d1, span], [tailcall, "rt_w1s_rev_copy", ['i64->val', c1], lst]],
                                 [
                                     'let',
-                                    [[cur, ptr, c2], [acc, ptr, ['i64->ptr', c1]]],
+                                    [[c2, i64, ['val->i64', [load, val, ['i64->ptr', c1], 15]]]],
+                                    [store, ptr, ['i64->ptr', c1], 15, ['i64->ptr', c0]],
+                                    ['if', ['==', c2, 7], [ret, ['i64->val', c1]]],
                                     [
-                                        while,
-                                        ['==', 1, 1],
+                                        'let',
+                                        [[d2, i64, ['-', c2, lo1]]],
+                                        ['if', ['!=', ['and', d2, 7], 0], [ret, ['i64->val', c1]]],
+                                        ['if', ['u>=', d2, span], [tailcall, "rt_w1s_rev_copy", ['i64->val', c2], ['i64->val', c1]]],
                                         [
                                             'let',
-                                            [[da, i64, ['-', ['ptr->i64', cur], lo1]]],
-                                            ['if', ['!=', ['and', da, 7], 0], [ret, ['i64->val', ['ptr->i64', acc]]]],
-                                            [
-                                                'if',
-                                                ['u>=', da, span],
-                                                [tailcall, "rt_w1s_rev_copy", ['i64->val', ['ptr->i64', cur]], ['i64->val', ['ptr->i64', acc]]]
-                                            ],
+                                            [[c3, ptr, [load, ptr, ['i64->ptr', c2], 15]]],
+                                            [store, ptr, ['i64->ptr', c2], 15, ['i64->ptr', c1]],
+                                            ['if', ['==', ['ptr->i64', c3], 7], [ret, ['i64->val', c2]]],
                                             [
                                                 'let',
-                                                [[ca, ptr, [load, ptr, cur, 15]]],
-                                                [store, ptr, cur, 15, acc],
+                                                [[cur, ptr, c3], [acc, ptr, ['i64->ptr', c2]]],
                                                 [
-                                                    'let',
-                                                    [[db, i64, ['-', ['ptr->i64', ca], lo1]]],
-                                                    ['if', ['!=', ['and', db, 7], 0], [ret, ['i64->val', ['ptr->i64', cur]]]],
-                                                    [
-                                                        'if',
-                                                        ['u>=', db, span],
-                                                        [tailcall, "rt_w1s_rev_copy", ['i64->val', ['ptr->i64', ca]], ['i64->val', ['ptr->i64', cur]]]
-                                                    ],
+                                                    while,
+                                                    ['==', 1, 1],
                                                     [
                                                         'let',
-                                                        [[cb, ptr, [load, ptr, ca, 15]]],
-                                                        [store, ptr, ca, 15, cur],
-                                                        ['set!', acc, ca],
-                                                        ['set!', cur, cb]
+                                                        [[da, i64, ['-', ['ptr->i64', cur], lo1]]],
+                                                        ['if', ['!=', ['and', da, 7], 0], [ret, ['i64->val', ['ptr->i64', acc]]]],
+                                                        [
+                                                            'if',
+                                                            ['u>=', da, span],
+                                                            [tailcall, "rt_w1s_rev_copy", ['i64->val', ['ptr->i64', cur]], ['i64->val', ['ptr->i64', acc]]]
+                                                        ],
+                                                        [
+                                                            'let',
+                                                            [[ca, ptr, [load, ptr, cur, 15]]],
+                                                            [store, ptr, cur, 15, acc],
+                                                            [
+                                                                'let',
+                                                                [[db, i64, ['-', ['ptr->i64', ca], lo1]]],
+                                                                ['if', ['!=', ['and', db, 7], 0], [ret, ['i64->val', ['ptr->i64', cur]]]],
+                                                                [
+                                                                    'if',
+                                                                    ['u>=', db, span],
+                                                                    [tailcall, "rt_w1s_rev_copy", ['i64->val', ['ptr->i64', ca]], ['i64->val', ['ptr->i64', cur]]]
+                                                                ],
+                                                                [
+                                                                    'let',
+                                                                    [[cb, ptr, [load, ptr, ca, 15]]],
+                                                                    [store, ptr, ca, 15, cur],
+                                                                    ['set!', acc, ca],
+                                                                    ['set!', cur, cb]
+                                                                ]
+                                                            ]
+                                                        ]
                                                     ]
                                                 ]
                                             ]

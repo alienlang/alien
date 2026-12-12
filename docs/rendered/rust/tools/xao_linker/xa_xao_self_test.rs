@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 48 fns, 0 structs | 12 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2215,6 +2215,66 @@ pub fn xal_st_dbg_parity() -> Option<String> {
             vec![sym("f64")]
         )))))) {
         "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed"
+    } else {
+        None
+    }
+}
+
+/// Verify cgroup v1/v2 CPU + memory auto-worker parsing, 61-bit overflow safety, period-0 guard, and path sanitization.
+// !caps: (!fs-ro !try)
+pub fn xal_st_cgroup_workers() -> Option<String> {
+    let huge = "99999999999999999999999999999999999999999999999999";
+    let cg1 = "4:cpuset:/cs\n5:cpu,cpuacct:/dock/c1\n6:memory:/dock/m1/\r\n";
+    let dw = xal_default_workers();
+    if ((!(xal_parse_cg_mem_bytes("805306368\n") == 805306368)) ||
+        (!(xal_parse_cg_mem_bytes("max\n") == -1)) ||
+        (!(xal_parse_cg_mem_bytes("2305843009213693952\n") == -2)) ||
+        (!(xal_parse_cg_mem_bytes("2305843009213698048\n") == -2)) ||
+        (!(xal_parse_cg_mem_bytes("9223372036854771712\n") == -2)) ||
+        (!(xal_parse_cg_mem_bytes(concat(huge, "\n")) == -2)) ||
+        (!(xal_parse_cg_mem_bytes("0abc") == -1)) ||
+        (!(xal_parse_cg_mem_bytes("123 456") == -1)) ||
+        (!(xal_parse_cg_mem_bytes("  \n") == -1))) {
+        "cgroup-workers self-test: xal-parse-cg-mem-bytes overflow or malformed-input check failed"
+    } else if ((!(xal_parse_cg2_cpu_max("max 100000\n") == -1)) ||
+        (!(xal_parse_cg2_cpu_max("0 100000\n") == 1)) ||
+        (!(xal_parse_cg2_cpu_max("50000 100000\n") == 1)) ||
+        (!(xal_parse_cg2_cpu_max("200000 100000\n") == 2)) ||
+        (!(xal_parse_cg2_cpu_max("250000 100000\n") == 2)) ||
+        (!(xal_parse_cg2_cpu_max("100000 0\n") == -1)) ||
+        (!(xal_parse_cg2_cpu_max(concat(huge, " 100000\n")) == -1)) ||
+        (!(xal_parse_cg2_cpu_max(concat("100000 ", huge, "\n")) == -1)) ||
+        (!(xal_parse_cg2_cpu_max("100000\n") == -1)) ||
+        (!(xal_parse_cg2_cpu_max("100000 100000 extra\n") == -1)) ||
+        (!(xal_parse_cg2_cpu_max("  \n") == -1))) {
+        "cgroup-workers self-test: xal-parse-cg2-cpu-max edge-case check failed"
+    } else if ((!(xal_parse_cg1_cpu_quota("-1\n", "100000\n") == -1)) ||
+        (!(xal_parse_cg1_cpu_quota("0\n", "100000\n") == 1)) ||
+        (!(xal_parse_cg1_cpu_quota("50000\n", "100000\n") == 1)) ||
+        (!(xal_parse_cg1_cpu_quota("300000\n", "100000\n") == 3)) ||
+        (!(xal_parse_cg1_cpu_quota("100000\n", "0\n") == -1)) ||
+        (!(xal_parse_cg1_cpu_quota(concat(huge, "\n"), "100000\n") == -1)) ||
+        (!(xal_parse_cg1_cpu_quota("", "100000\n") == -1)) ||
+        (!(xal_parse_cg1_cpu_quota("100000\n", "") == -1))) {
+        "cgroup-workers self-test: xal-parse-cg1-cpu-quota edge-case check failed"
+    } else if ((!(xal_cg_sanitize_path("/") == "")) ||
+        (!(xal_cg_sanitize_path("/a/b/\r") == "/a/b")) ||
+        (!xal_cg_sanitize_path("/a/../b").is_none()) ||
+        (!xal_cg_sanitize_path("rel/path").is_none()) ||
+        (!(xal_cg_find_v2_path("0::/user.slice/x\n") == "/user.slice/x")) ||
+        (!(xal_cg_find_v1_path(cg1, "cpu") == "/dock/c1")) ||
+        (!(xal_cg_find_v1_path(cg1, "memory") == "/dock/m1"))) {
+        "cgroup-workers self-test: cgroup path extraction or sanitization failed"
+    } else if ((!(xal_compute_default_workers(166, 158000000, -1, -1) == 12)) ||
+        (!(xal_compute_default_workers(166, 158000000, 786432, -1) == 4)) ||
+        (!(xal_compute_default_workers(166, 158000000, -1, 1) == 1)) ||
+        (!(xal_compute_default_workers(166, 158000000, -1, 2) == 2)) ||
+        (!(xal_compute_default_workers(0, 158000000, -1, 1) == 1)) ||
+        (!(xal_compute_default_workers(166, -2, -1, -1) == 12)) ||
+        (!(xal_compute_default_workers(2, 158000000, -1, 8) == 2)) ||
+        (dw < 1) ||
+        (dw > 12)) {
+        "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed"
     } else {
         None
     }

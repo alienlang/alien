@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 52 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -384,16 +384,31 @@ pub mod acr_ws_wire {
         }
     }
 
-    /// Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-    /// Reject obs-fold, invalid field names, and control bytes in values.
-    pub fn parse_headers_loop(raw: String, pos: i64, n: i64, acc: HashMap<String, String>) -> Option<HashMap<String, String>> {
-        if (pos >= n) {
+    /// Join collected per-header value fragments in wire order into acc in O(N) total time.
+    // local
+    fn join_header_frags(frags: HashMap<String, Vec<String>>, ks: Vec<String>, acc: HashMap<String, String>) -> HashMap<String, String> {
+        if ks.is_none() {
             acc
         } else {
-            let crlf = string_find(raw, "\r\n", pos);
-            let eol = (if (crlf >= 0) { crlf } else { n });
-            let next_pos = (if (crlf >= 0) { al_wrap((crlf + 2)) } else { n });
-            let colon = bytes_find_byte(raw, pos, 58);
+            let k = head(ks);
+            let vals = frags.get(k);
+            let joined = (if tail(vals).is_none() { head(vals) } else { string_join(reverse(vals), ", ") });
+            let v1 = (if acc.contains_key(k) { concat(acc.get(k), ", ", joined) } else { joined });
+            join_header_frags(frags, tail(ks), map_put(acc, k, v1))
+        }
+    }
+
+    /// Scan header lines within raw[pos..n) into reversed per-key value lists without crossing bound n.
+    // local
+    fn parse_headers_frags(raw: String, pos: i64, n: i64, frags: HashMap<String, Vec<String>>) -> Option<HashMap<String, Vec<String>>> {
+        if (pos >= n) {
+            frags
+        } else {
+            let crlf0 = string_find(raw, "\r\n", pos);
+            let has_crlf = ((crlf0 >= 0) && (crlf0 < n));
+            let eol = (if al_truthy(&(has_crlf)) { crlf0 } else { n });
+            let next_pos = (if al_truthy(&(has_crlf)) { al_wrap((crlf0 + 2)) } else { n });
+            let colon = bytes_find_byte_in(raw, pos, eol, 58);
             if ((colon <= pos) ||
                 (colon >= eol) ||
                 (!(al_truthy(&(header_name_loop(raw, pos, colon))))) ||
@@ -402,9 +417,28 @@ pub mod acr_ws_wire {
             } else {
                 let k = ascii_lower((&raw[pos..colon] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
                 let v = trim_ows((&raw[al_wrap((colon + 1))..eol] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                let v1 = (if acc.contains_key(k) { concat(acc.get(k), ", ", v) } else { v });
-                parse_headers_loop(raw, next_pos, n, map_put(acc, k, v1))
+                let prev = (if frags.contains_key(k) { frags.get(k) } else { None });
+                parse_headers_frags(raw, next_pos, n, map_put(frags, k, cons(v, prev)))
             }
+        }
+    }
+
+    /// Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+    /// Reject obs-fold, invalid field names, and control bytes in values without reading past n.
+    pub fn parse_headers_loop(raw: String, pos: i64, n: i64, acc: HashMap<String, String>) -> Option<HashMap<String, String>> {
+        let lim = {
+            let rlen = raw.len();
+            if (n < rlen) {
+                n
+            } else {
+                rlen
+            }
+        };
+        let frags = parse_headers_frags(raw, pos, lim, HashMap::new());
+        if frags.is_none() {
+            None
+        } else {
+            join_header_frags(frags, map_keys(frags), acc)
         }
     }
 

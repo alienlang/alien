@@ -1,5 +1,5 @@
 // [Alien pure view (cpp) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=3
+// effects: sys-exec=5
 
 #include <any>
 #include <cstddef>
@@ -1009,6 +1009,30 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     }
   );
   const auto cali_ok = ((!(al_nth(int64_t{0}, ex_cali) == int64_t{0})) && al_equal(al_read_file(col_src), src));
+  const auto ex_cplain = xal_as_exec_self(
+    std::vector<std::string>{
+      "--alien-s",
+      "--source",
+      col_src,
+      "--module",
+      "AlienSSelfTest",
+      "--import-prelude",
+      "--mmio-model",
+      "trace",
+      "--isa-oracle",
+      "aarch64",
+    }
+  );
+  const auto cplain_ok = (al_nth(int64_t{0}, ex_cplain) == int64_t{0});
+  const auto nr_path = al_cat(col_dir, "/no_read.aln");
+  [[maybe_unused]] const auto _wnr = al_write_file(nr_path, src);
+  [[maybe_unused]] const auto _ch0 = al_sys_exec(al_list("/bin/chmod", "000", nr_path), "");
+  const auto ex_nr = xal_as_exec_self(std::vector<std::string>{"--alien-s", "--file", nr_path});
+  [[maybe_unused]] const auto _ch6 = al_sys_exec(al_list("/bin/chmod", "644", nr_path), "");
+  const auto nr_ok = ((!(al_nth(int64_t{0}, ex_nr) == int64_t{0})) &&
+    (!(al_truthy(xal_str_contains_p(al_nth(int64_t{2}, ex_nr), "Backtrace")))));
+  const auto ex_jb = xal_as_exec_self(std::vector<std::string>{"--jobs", "999999999999999999999999999999"});
+  const auto jb_ok = (al_nth(int64_t{0}, ex_jb) == int64_t{2});
   const auto ex_dir = xal_as_exec_self(std::vector<std::string>{"--file", pure_p, "--out", as_dir});
   const auto dir_ok = ((!(al_nth(int64_t{0}, ex_dir) == int64_t{0})) &&
     (!(al_truthy(xal_str_contains_p(al_nth(int64_t{2}, ex_dir), "Backtrace")))));
@@ -1041,7 +1065,22 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
                                   return al_and(
                                     ali_ok,
                                     [&]() -> AlVal {
-                                      return al_and(cali_ok, [&]() -> AlVal { return al_and(dir_ok, [&]() -> AlVal { return dd_ok; }); });
+                                      return al_and(
+                                        cali_ok,
+                                        [&]() -> AlVal {
+                                          return al_and(
+                                            cplain_ok,
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                nr_ok,
+                                                [&]() -> AlVal {
+                                                  return al_and(jb_ok, [&]() -> AlVal { return al_and(dir_ok, [&]() -> AlVal { return dd_ok; }); });
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
                                     }
                                   );
                                 }

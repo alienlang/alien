@@ -2268,79 +2268,91 @@ function xaeParityT7TypesRawStructs() {
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeParityT7TypesWave8Eval() {
   return (
-    al_truthy(xaeCheckEval(
-      "w8-eval1-deep-list-equal",
-      "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
-      true
-    ))
+    (xaeMacMgidLoop("__mg_1152921504606846975_x", 5n, 26n, 0n) === 1152921504606846975n)
       ? (
-        al_truthy(xaeCheckEval(
-          "w8-eval2-nan-map-raw-send",
-          "(struct Pt (x i64) (y i64))\n       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))\n         (send (self) m)\n         (let ((got (recv)))\n           (list (len got) (mapp got) (vecp got) (equal got got))))",
-          [1n, true, null, null]
-        ))
+        (xaeMacMgidLoop("__mg_1152921504606846976_x", 5n, 26n, 0n) === -1n)
           ? (
-            al_truthy(xaeCheckError(
-              "w8-eval2-nan-map-fpt-closure-send",
-              "(struct FPt (x f64) (y f64))\n       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))\n         (send (self) m))"
-            ))
+            (xaeMacParseMgId("__mg_99999999999999999999999999_x", 5n, 33n, 0n) === -1n)
               ? (
-                al_truthy(xaeCheckError(
-                  "w8-eval2-nan-map-merge-closure-send",
-                  "(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))\n              (m1 (map-merge (map) m0)))\n         (send (self) m1))"
+                al_truthy(xaeCheckEval(
+                  "w8-eval1-deep-list-equal",
+                  "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
+                  true
                 ))
                   ? (
                     al_truthy(xaeCheckEval(
-                      "w8-eval3-raw-length",
-                      "(struct P1 (a i64))\n       (struct P4 (a i64) (b i64) (c i64) (d i64))\n       (struct F4 (a f64) (b f64) (c f64) (d f64))\n       (list (length (make-P1 1))\n             (length (make-P4 1 2 3 4))\n             (length (make-F4 1.0 2.0 3.0 4.0)))",
-                      [2n, 5n, 5n]
+                      "w8-eval2-nan-map-raw-send",
+                      "(struct Pt (x i64) (y i64))\n       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))\n         (send (self) m)\n         (let ((got (recv)))\n           (list (len got) (mapp got) (vecp got) (equal got got))))",
+                      [1n, true, null, null]
                     ))
                       ? (
-                        al_truthy(xaeCheckEval(
-                          "w8-eval4-lam-def-mv-trunc",
-                          "(def (wrap a) ((x a))\n         (let ((f (lambda () -> a (values x 99))))\n           (bind (u v) (f) (list u v))))\n       (def d1 () -> (values i64) (values 10 20))\n       (def d2 () -> (values any) (values 10 20))\n       (let ((l-any (lambda () -> any (values 10 20)))\n             (l-bool (lambda () -> bool (values 10 20)))\n             (l-opt (lambda () -> (? any) (values 10 20)))\n             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))\n             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))\n             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))\n         (list\n           (bind (a b) (l-any) (list a b))\n           (bind (a b) (l-bool) (list a b))\n           (bind (a b) (l-opt) (list a b))\n           (wrap 42)\n           (bind (a b c) (l-mv1) (list a b c))\n           (bind (a b c) (l-mv2) (list a b c))\n           (bind (a b c) (l-mv-triv) (list a b c))\n           (bind (a b) (d1) (list a b))\n           (bind (a b) (d2) (list a b))))",
-                          [
-                            [10n, null],
-                            [10n, null],
-                            [10n, null],
-                            [42n, null],
-                            [10n, "hi", null],
-                            [10n, 20n, null],
-                            [10n, 20n, 30n],
-                            [10n, null],
-                            [10n, null]
-                          ]
+                        al_truthy(xaeCheckError(
+                          "w8-eval2-nan-map-fpt-closure-send",
+                          "(struct FPt (x f64) (y f64))\n       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))\n         (send (self) m))"
                         ))
                           ? (
-                            al_truthy(xaeCheckEval(
-                              "w8-eval4-lam-mv-nonl-err",
-                              "(let ((f (lambda () -> (values i64 str) (values 10 20))))\n         (xa-try (lambda () (f))))",
-                              [sym("err"), "Type error: lambda return slot 1 failed runtime type check"]
+                            al_truthy(xaeCheckError(
+                              "w8-eval2-nan-map-merge-closure-send",
+                              "(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))\n              (m1 (map-merge (map) m0)))\n         (send (self) m1))"
                             ))
                               ? (
-                                al_truthy(xaeCheckErrorMsg("w8-eval5-host-err-caught", "(f64->int (f64/ 0.0 0.0))", "f64->int:"))
+                                al_truthy(xaeCheckEval(
+                                  "w8-eval3-raw-length",
+                                  "(struct P1 (a i64))\n       (struct P4 (a i64) (b i64) (c i64) (d i64))\n       (struct F4 (a f64) (b f64) (c f64) (d f64))\n       (list (length (make-P1 1))\n             (length (make-P4 1 2 3 4))\n             (length (make-F4 1.0 2.0 3.0 4.0)))",
+                                  [2n, 5n, 5n]
+                                ))
                                   ? (
                                     al_truthy(xaeCheckEval(
-                                      "w8-eval6-elt-raw-struct",
-                                      "(struct Pt (x i64) (y i64))\n       (let ((p (make-Pt 10 20)))\n         (list (elt p 0) (elt p 1) (elt p 2)))",
-                                      [null, null, null]
+                                      "w8-eval4-lam-def-mv-trunc",
+                                      "(def (wrap a) ((x a))\n         (let ((f (lambda () -> a (values x 99))))\n           (bind (u v) (f) (list u v))))\n       (def d1 () -> (values i64) (values 10 20))\n       (def d2 () -> (values any) (values 10 20))\n       (let ((l-any (lambda () -> any (values 10 20)))\n             (l-bool (lambda () -> bool (values 10 20)))\n             (l-opt (lambda () -> (? any) (values 10 20)))\n             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))\n             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))\n             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))\n         (list\n           (bind (a b) (l-any) (list a b))\n           (bind (a b) (l-bool) (list a b))\n           (bind (a b) (l-opt) (list a b))\n           (wrap 42)\n           (bind (a b c) (l-mv1) (list a b c))\n           (bind (a b c) (l-mv2) (list a b c))\n           (bind (a b c) (l-mv-triv) (list a b c))\n           (bind (a b) (d1) (list a b))\n           (bind (a b) (d2) (list a b))))",
+                                      [
+                                        [10n, null],
+                                        [10n, null],
+                                        [10n, null],
+                                        [42n, null],
+                                        [10n, "hi", null],
+                                        [10n, 20n, null],
+                                        [10n, 20n, 30n],
+                                        [10n, null],
+                                        [10n, null]
+                                      ]
                                     ))
                                       ? (
                                         al_truthy(xaeCheckEval(
-                                          "w8-eval8-case-vec-datum",
-                                          "(list\n         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))\n         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))\n         (case 1 (#(1 2) 'hit-1) (else 'miss-1))\n         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))",
-                                          [sym("miss-vec"), sym("hit-sym"), sym("hit-1"), sym("hit-nested")]
+                                          "w8-eval4-lam-mv-nonl-err",
+                                          "(let ((f (lambda () -> (values i64 str) (values 10 20))))\n         (xa-try (lambda () (f))))",
+                                          [sym("err"), "Type error: lambda return slot 1 failed runtime type check"]
                                         ))
                                           ? (
-                                            al_truthy(xaeCheckEval(
-                                              "w8-eval9-dag-send-raw",
-                                              "(struct Pt (x i64) (y i64))\n       (def mk-dag (n leaf)\n         (if (= n 0) leaf\n           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x)\n         (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (mk-dag 20 (make-Pt 7 8))))\n         (send (self) d)\n         (Pt-x (walk 20 (recv))))",
-                                              7n
-                                            ))
-                                              ? xaeCheckEval(
-                                                "w8-eval10-adt-pred-forged-len",
-                                                "(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))\n       (let* ((a (MkA 1))\n              (bad (vec (vec-ref a 0) 1 2 3)))\n         (list (MyT-p a) (MyT-p bad)))",
-                                                [true, true]
+                                            al_truthy(xaeCheckErrorMsg("w8-eval5-host-err-caught", "(f64->int (f64/ 0.0 0.0))", "f64->int:"))
+                                              ? (
+                                                al_truthy(xaeCheckEval(
+                                                  "w8-eval6-elt-raw-struct",
+                                                  "(struct Pt (x i64) (y i64))\n       (let ((p (make-Pt 10 20)))\n         (list (elt p 0) (elt p 1) (elt p 2)))",
+                                                  [null, null, null]
+                                                ))
+                                                  ? (
+                                                    al_truthy(xaeCheckEval(
+                                                      "w8-eval8-case-vec-datum",
+                                                      "(list\n         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))\n         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))\n         (case 1 (#(1 2) 'hit-1) (else 'miss-1))\n         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))",
+                                                      [sym("miss-vec"), sym("hit-sym"), sym("hit-1"), sym("hit-nested")]
+                                                    ))
+                                                      ? (
+                                                        al_truthy(xaeCheckEval(
+                                                          "w8-eval9-dag-send-raw",
+                                                          "(struct Pt (x i64) (y i64))\n       (def mk-dag (n leaf)\n         (if (= n 0) leaf\n           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x)\n         (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (mk-dag 20 (make-Pt 7 8))))\n         (send (self) d)\n         (Pt-x (walk 20 (recv))))",
+                                                          7n
+                                                        ))
+                                                          ? xaeCheckEval(
+                                                            "w8-eval10-adt-pred-forged-len",
+                                                            "(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))\n       (let* ((a (MkA 1))\n              (bad (vec (vec-ref a 0) 1 2 3)))\n         (list (MyT-p a) (MyT-p bad)))",
+                                                            [true, true]
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
                                               )
                                               : null
                                           )
