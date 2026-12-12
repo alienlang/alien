@@ -3736,6 +3736,33 @@
       (_ nil))))
 
 ;; Zero-SelVec Q6 (dw-fast-q6-mul2-slice) & 2-build cross-eq Q5 (dw-par-mp2-eq-m1m) T=1 == T=8 parity regressions.
+;; Guard match-i32-rng-pred against CmpLt DW-I61-MIN wrapping hi-1 to DW-I61-MAX.
+(def- d2q1-min-guard-ok () -> bool
+  (let* ((sc-q1 (match (dw.schema/dw-make-schema "q1m"
+                         (dw.schema/dw-pvec-from-list
+                           (list (dw.schema/make-dwcoldef "g0" (dw.schema/DwI32) nil)
+                                 (dw.schema/make-dwcoldef "g1" (dw.schema/DwI32) nil)
+                                 (dw.schema/make-dwcoldef "sd" (dw.schema/DwI64) nil)
+                                 (dw.schema/make-dwcoldef "ep" (dw.schema/DwF64) nil)
+                                 (dw.schema/make-dwcoldef "disc" (dw.schema/DwF64) nil)
+                                 (dw.schema/make-dwcoldef "tax" (dw.schema/DwF64) nil)))
+                         (pvec-empty))
+                  ((result/Ok x) x) ((result/Err _) (error "sc-q1"))))
+         (ch-q1 (dw.column/make-dwchunk 2
+                  (dw.schema/dw-pvec-from-list
+                    (list (dw.column/ChunkI32 (i32-vec-make 2 1) nil) (dw.column/ChunkI32 (i32-vec-make 2 2) nil)
+                          (dw.column/ChunkI64 (i64-vec-make 2 100) nil) (dw.column/ChunkF64 (f64-vec-make 2 50.0) nil)
+                          (dw.column/ChunkF64 (f64-vec-make 2 0.05) nil) (dw.column/ChunkF64 (f64-vec-make 2 0.02) nil)))))
+         (tb-q1 (dw.column/dw-table-from-stripes sc-q1 (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-q1 (pvec-push (pvec-empty) ch-q1) 0))))
+         (q-min "(query :from q1m :where (< sd -1152921504606846976) :group (g0 g1) :select ((sum (* (* ep (- 1.0 disc)) (+ 1.0 tax)))))"))
+    (match (dw.aql/dw-aql-parse-plan (map-put (make-map) "q1m" tb-q1) q-min)
+      ((result/Ok bnd)
+       (match (dw.aql/dwaqlbound-plan bnd)
+         ((dw.plan/PlanHashAgg (dw.plan/PlanScan _ _ pp) gcs aggs)
+          (null (fast/dw-fast-plan-d2-q1 tb-q1 pp gcs aggs)))
+         (_ nil)))
+      (_ nil))))
+
 (def- w10-q5-q6-ok () -> bool (!actors)
   (let* ((sc-li (match (dw.schema/dw-make-schema "li"
                          (dw.schema/dw-pvec-from-list
@@ -4037,7 +4064,7 @@
          e1-ok h12-ok (equal c6-1 c6-8) (equal c6-8 c6-b) q6-8row-ok
          (funcall c5-zero-ok c5-1) (equal c5-1 c5-8) (equal c5-8 c5r-1) (equal c5r-1 c5r-8)
          c5cte-ok c5w-ok cte-i32-ok agg-cte-ok q6-sort-ok lim1-ok
-         top0-ok q6-match-ok contra-ok
+         top0-ok q6-match-ok contra-ok (d2q1-min-guard-ok)
          (match r6-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 12.0)) (_ nil))) (_ nil))
          (match r5-8 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 188.0)) (_ nil))) (_ nil)))))
 

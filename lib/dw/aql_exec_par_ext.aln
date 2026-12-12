@@ -158,14 +158,38 @@
     (v1-i64 (? i64-vec)) (v1-i32 (? i32-vec))
     (ac i64) (bc i64) (min0 i64) (nslots i64))
 
-  ;; Inner loop for i64 cross-build equality columns within one fixed data block [lo..hi).
+  ;; Extracts non-null `(k0, k1, va, vb, nr)` for chunk `lo` when unpredicated, or `nil` to decline.
+  (def- mp2-chunk-cols ((ctx Mp2EqCtx) (lo i64)) -> (? (tuple i64-vec i64-vec f64-vec f64-vec i64))
+    (let* ((it (pvec-ref (mp2eqctx-work ctx) lo)) (ch (car it)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch)))
+      (if (not (null (cdr it))) nil
+        (match (pvec-ref cols (mp2eqctx-lk0 ctx))
+          ((c/ChunkI64 k0 nil)
+           (match (pvec-ref cols (mp2eqctx-lk1 ctx))
+             ((c/ChunkI64 k1 nil)
+              (match (pvec-ref cols (mp2eqctx-ac ctx))
+                ((c/ChunkF64 va nil)
+                 (match (pvec-ref cols (mp2eqctx-bc ctx))
+                   ((c/ChunkF64 vb nil) (vec k0 k1 va vb nr))
+                   (_ nil)))
+                (_ nil)))
+             (_ nil)))
+          (_ nil)))))
+
+  ;; Self-tail-recursive chunk+row loop for i64 cross-build equality columns within fixed data block [lo..hi) (O(1) Wasm32 stack).
   (def- mp2-eq-row-i64 ((ctx Mp2EqCtx) (lo i64) (hi i64)
                         (k0 i64-vec) (dir0 i32-vec) (bmin0 i64) (bmax0 i64)
                         (k1 i64-vec) (dir1 i32-vec) (bmin1 i64) (bmax1 i64)
                         (v0 i64-vec) (v1 i64-vec) (va f64-vec) (vb f64-vec)
                         (min0 i64) (lim0 i64) (i i64) (n i64)
                         (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? fj/DwFjState)
-    (if (fx>= i n) (mp2-eq-slice-lp ctx (fx+ lo 1) hi fv cv us)
+    (if (fx>= i n)
+      (let ((lo1 (fx+ lo 1)) (ns (mp2eqctx-nslots ctx)))
+        (if (fx>= lo1 hi)
+          (fj/make-dwfjstate fv (i64-vec-make ns 0) cv us ns 1)
+          (let ((cc (mp2-chunk-cols ctx lo1)))
+            (if (null cc) nil
+              (mp2-eq-row-i64 ctx lo1 hi (vec-ref cc 0) dir0 bmin0 bmax0 (vec-ref cc 1) dir1 bmin1 bmax1
+                              v0 v1 (vec-ref cc 2) (vec-ref cc 3) min0 lim0 0 (vec-ref cc 4) fv cv us)))))
       (let ((x0 (i64-vec-ref k0 i)))
         (if (or (fx< x0 bmin0) (fx> x0 bmax0))
           (mp2-eq-row-i64 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
@@ -190,14 +214,21 @@
                                                 (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) 1))
                                                 (u8-vec-set us sl 1)))))))))))))))))
 
-  ;; Inner loop for i32 cross-build equality columns within one fixed data block [lo..hi).
+  ;; Self-tail-recursive chunk+row loop for i32 cross-build equality columns within fixed data block [lo..hi) (O(1) Wasm32 stack).
   (def- mp2-eq-row-i32 ((ctx Mp2EqCtx) (lo i64) (hi i64)
                         (k0 i64-vec) (dir0 i32-vec) (bmin0 i64) (bmax0 i64)
                         (k1 i64-vec) (dir1 i32-vec) (bmin1 i64) (bmax1 i64)
                         (v0 i32-vec) (v1 i32-vec) (va f64-vec) (vb f64-vec)
                         (min0 i64) (lim0 i64) (i i64) (n i64)
                         (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? fj/DwFjState)
-    (if (fx>= i n) (mp2-eq-slice-lp ctx (fx+ lo 1) hi fv cv us)
+    (if (fx>= i n)
+      (let ((lo1 (fx+ lo 1)) (ns (mp2eqctx-nslots ctx)))
+        (if (fx>= lo1 hi)
+          (fj/make-dwfjstate fv (i64-vec-make ns 0) cv us ns 1)
+          (let ((cc (mp2-chunk-cols ctx lo1)))
+            (if (null cc) nil
+              (mp2-eq-row-i32 ctx lo1 hi (vec-ref cc 0) dir0 bmin0 bmax0 (vec-ref cc 1) dir1 bmin1 bmax1
+                              v0 v1 (vec-ref cc 2) (vec-ref cc 3) min0 lim0 0 (vec-ref cc 4) fv cv us)))))
       (let ((x0 (i64-vec-ref k0 i)))
         (if (or (fx< x0 bmin0) (fx> x0 bmax0))
           (mp2-eq-row-i32 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
@@ -227,33 +258,21 @@
     (let ((ns (mp2eqctx-nslots ctx)))
       (if (fx>= lo hi)
         (fj/make-dwfjstate fv (i64-vec-make ns 0) cv us ns 1)
-        (let* ((it (pvec-ref (mp2eqctx-work ctx) lo)) (ch (car it)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch)))
-          (if (not (null (cdr it))) nil
-            (match (pvec-ref cols (mp2eqctx-lk0 ctx))
-              ((c/ChunkI64 k0 nil)
-               (match (pvec-ref cols (mp2eqctx-lk1 ctx))
-                 ((c/ChunkI64 k1 nil)
-                  (match (pvec-ref cols (mp2eqctx-ac ctx))
-                    ((c/ChunkF64 va nil)
-                     (match (pvec-ref cols (mp2eqctx-bc ctx))
-                       ((c/ChunkF64 vb nil)
-                        (let ((v064 (mp2eqctx-v0-i64 ctx)) (v164 (mp2eqctx-v1-i64 ctx))
-                              (v032 (mp2eqctx-v0-i32 ctx)) (v132 (mp2eqctx-v1-i32 ctx))
-                              (lim0 (fx- ns 1)))
-                          (cond
-                            ((and (not (null v064)) (not (null v164)))
-                             (mp2-eq-row-i64 ctx lo hi k0 (mp2eqctx-dir0 ctx) (mp2eqctx-bmin0 ctx) (mp2eqctx-bmax0 ctx)
-                                             k1 (mp2eqctx-dir1 ctx) (mp2eqctx-bmin1 ctx) (mp2eqctx-bmax1 ctx)
-                                             v064 v164 va vb (mp2eqctx-min0 ctx) lim0 0 nr fv cv us))
-                            ((and (not (null v032)) (not (null v132)))
-                             (mp2-eq-row-i32 ctx lo hi k0 (mp2eqctx-dir0 ctx) (mp2eqctx-bmin0 ctx) (mp2eqctx-bmax0 ctx)
-                                             k1 (mp2eqctx-dir1 ctx) (mp2eqctx-bmin1 ctx) (mp2eqctx-bmax1 ctx)
-                                             v032 v132 va vb (mp2eqctx-min0 ctx) lim0 0 nr fv cv us))
-                            (t nil))))
-                       (_ nil)))
-                    (_ nil)))
-                 (_ nil)))
-              (_ nil)))))))
+        (let ((cc (mp2-chunk-cols ctx lo)))
+          (if (null cc) nil
+            (let ((v064 (mp2eqctx-v0-i64 ctx)) (v164 (mp2eqctx-v1-i64 ctx))
+                  (v032 (mp2eqctx-v0-i32 ctx)) (v132 (mp2eqctx-v1-i32 ctx))
+                  (lim0 (fx- ns 1)))
+              (cond
+                ((and (not (null v064)) (not (null v164)))
+                 (mp2-eq-row-i64 ctx lo hi (vec-ref cc 0) (mp2eqctx-dir0 ctx) (mp2eqctx-bmin0 ctx) (mp2eqctx-bmax0 ctx)
+                                 (vec-ref cc 1) (mp2eqctx-dir1 ctx) (mp2eqctx-bmin1 ctx) (mp2eqctx-bmax1 ctx)
+                                 v064 v164 (vec-ref cc 2) (vec-ref cc 3) (mp2eqctx-min0 ctx) lim0 0 (vec-ref cc 4) fv cv us))
+                ((and (not (null v032)) (not (null v132)))
+                 (mp2-eq-row-i32 ctx lo hi (vec-ref cc 0) (mp2eqctx-dir0 ctx) (mp2eqctx-bmin0 ctx) (mp2eqctx-bmax0 ctx)
+                                 (vec-ref cc 1) (mp2eqctx-dir1 ctx) (mp2eqctx-bmin1 ctx) (mp2eqctx-bmax1 ctx)
+                                 v032 v132 (vec-ref cc 2) (vec-ref cc 3) (mp2eqctx-min0 ctx) lim0 0 (vec-ref cc 4) fv cv us))
+                (t nil))))))))
 
   ;; Streaming serial fold of fixed data blocks at w <= 1 (O(1) states: <= 3 live during merge; exact same left-to-right fold!).
   (def- mp2-fold-blks-seq ((ctx Mp2EqCtx) (rgs (list (pair i64 i64))) (ns i64)
