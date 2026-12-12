@@ -11,16 +11,17 @@
 
 (module regex_dfa
   (import regex_syntax :as sx)
-  (export Dfa dfa-of dfa-words dfa-setup dfa-find dfa-match-start dfa-yes-no dfa-last dfa-stop dfa-base
-          OnePass onepass-compile onepass-run)
+  (export Dfa dfa-of dfa-empty dfa-words dfa-setup dfa-find dfa-match-start dfa-yes-no dfa-last dfa-stop dfa-base
+          dfa-find-kind3 OnePass onepass-compile onepass-run)
 
   ;; DFA context of one pattern: forward and reversed programs (instructions, class tables), the class of each byte,
   ;; the symbol count (byte classes, final newline, edge), each symbol's representative byte and context class, the
-  ;; generalized SIMD prefilter specification, forward anchoring, assertion-free flag, first-byte class bitmask
-  ;; (for exact-start tracking), partial fixed capture offsets, and max program size.
+  ;; generalized SIMD prefilter specification (plus full exact prefix literal pf-full), forward anchoring,
+  ;; assertion-free flag, first-byte class bitmask (for exact-start tracking), partial fixed capture offsets, and max
+  ;; program size.
   (struct Dfa (fcode i64-vec) (fctab str) (rcode i64-vec) (rctab str) (bcls str) (nsym i64) (rep str) (sctx str)
     (pf-kind i64) (pf-lit str) (pf-b1 i64) (pf-min i64) (pf-max i64) (pf-b2 i64) (pf-d2 i64) (pf-pre str)
-    (anch bool) (no-assert bool) (fcls-mask i64) (fcaps i64-vec) (mm i64))
+    (pf-full str) (anch bool) (no-assert bool) (fcls-mask i64) (fcaps i64-vec) (mm i64))
 
   ;; Per-transition constants: program, class tables, representative bytes, symbol, left and right context classes,
   ;; context of the next state, direction, whether a MATCH may be accepted, and the two stamp generations.
@@ -44,9 +45,9 @@
       ((fx= kind 1) (fx= b off))
       (t (word-byte-p b))))
 
-  ;; Clears the renumbering scratch words from i to the end of the area.
-  (def- scratch-reset ((cv !i64-vec) (i i64)) -> !i64-vec
-    (if (fx> i 768) cv (scratch-reset (put cv i -1) (fx+ i 1))))
+  ;; Clears only the active renumbering scratch range [i, end) (2 * ncls words instead of all 512).
+  (def- scratch-reset ((cv !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx>= i end) cv (scratch-reset (put cv i -1) (fx+ i 1) end)))
 
   ;; Splits every class at byte b and above into its members inside and outside one set, numbering the new classes
   ;; in order of their smallest byte; next is the next new class number.
@@ -59,30 +60,49 @@
           (refine-loop (put cv b id) kind ctab off (fx+ b 1) next)
           (refine-loop (put (put cv key next) b next) kind ctab off (fx+ b 1) (fx+ next 1))))))
 
-  ;; Classes refined by one set.
+  ;; Classes refined by one set, resetting only the 2 * ncls scratch entries that refine-loop can index.
   (def- refine ((cv !i64-vec) (kind i64) (ctab str) (off i64)) -> !i64-vec
-    (refine-loop (scratch-reset cv 257) kind ctab off 0 0))
+    (let ((ncls (at cv 256)))
+      (refine-loop (scratch-reset cv 257 (fx+ 257 (fx* 2 ncls))) kind ctab off 0 0)))
 
-  ;; Refines the classes by the set of each consuming instruction from pc on, each distinct byte or table once.
-  (def- refine-prog ((cv !i64-vec) (code i64-vec) (ctab str) (pc i64) (m i64)) -> !i64-vec
+  ;; Splits all marked single-byte literals (cv[769+b] == 1) into singleton classes and compacts classes in one O(256) pass.
+  (def- compact-singles ((cv !i64-vec) (b i64) (next i64)) -> !i64-vec
+    (cond
+      ((fx> b 255) (put cv 256 next))
+      ((fx= (at cv (fx+ 769 b)) 1)
+       (compact-singles (put cv b next) (fx+ b 1) (fx+ next 1)))
+      (t
+       (let* ((key (fx+ 257 (at cv b)))
+              (id (at cv key)))
+         (if (fx>= id 0)
+           (compact-singles (put cv b id) (fx+ b 1) next)
+           (compact-singles (put (put cv key next) b next) (fx+ b 1) (fx+ next 1)))))))
+
+  ;; Refines classes by each distinct class table (op 1) immediately, and records every literal byte (op 0) for a
+  ;; single O(256) compaction pass instead of running a full 256-byte refinement per literal byte.
+  (def- refine-prog ((cv !i64-vec) (code i64-vec) (ctab str) (pc i64) (m i64) (has-byte bool)) -> !i64-vec
     (if (fx>= pc m)
-      cv
+      (if has-byte
+        (let ((ncls (at cv 256)))
+          (compact-singles (scratch-reset cv 257 (fx+ 257 ncls)) 0 0))
+        cv)
       (let* ((o (fx* 3 pc))
              (op (at code o))
              (a (at code (fx+ o 1))))
         (cond
-          ((and (fx= op 0) (fx= (at cv (fx+ 769 a)) 0))
-           (refine-prog (refine (put cv (fx+ 769 a) 1) 1 ctab a) code ctab (fx+ pc 1) m))
+          ((fx= op 0)
+           (refine-prog (put cv (fx+ 769 a) 1) code ctab (fx+ pc 1) m t))
           ((and (fx= op 1) (fx= (at cv (fx+ 1025 (fxshr a 8))) 0))
-           (refine-prog (refine (put cv (fx+ 1025 (fxshr a 8)) 1) 0 ctab a) code ctab (fx+ pc 1) m))
-          (t (refine-prog cv code ctab (fx+ pc 1) m))))))
+           (refine-prog (refine (put cv (fx+ 1025 (fxshr a 8)) 1) 0 ctab a) code ctab (fx+ pc 1) m has-byte))
+          (t (refine-prog cv code ctab (fx+ pc 1) m has-byte))))))
 
-  ;; Byte classes of a program: bytes that every consuming instruction, the newline tests and the word-byte tests
-  ;; treat alike share a class.
-  (def- classes ((code i64-vec) (ctab str) (m i64)) -> !i64-vec
+  ;; Byte classes of a program: splits by newline and word-bytes only when assertions exist (no-assert avoids unused
+  ;; context classes and shrinks every transition table row).
+  (def- classes ((code i64-vec) (ctab str) (m i64) (no-assert bool)) -> !i64-vec
     (let* (((cv0 !i64-vec) (i64-vec-make (fx+ 1025 (fx+ (fxshr (len ctab) 8) 1)) 0))
-           ((cv !i64-vec) (put cv0 256 1)))
-      (refine-prog (refine (refine cv 1 ctab 10) 2 ctab 0) code ctab 0 m)))
+           ((cv1 !i64-vec) (put cv0 256 1))
+           ((cv2 !i64-vec) (if no-assert cv1 (refine (refine cv1 1 ctab 10) 2 ctab 0))))
+      (refine-prog cv2 code ctab 0 m nil)))
 
   ;; The class of each byte as a 256-byte string.
   (def- cls-string ((cv !i64-vec) (b i64) (out !strbuf)) -> str
@@ -124,21 +144,26 @@
     (let* ((fw (sx/compiled-fwd c))
            (rv (sx/compiled-rev c))
            (pf (sx/compiled-pf c))
-           ((cv !i64-vec) (classes (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw)))
+           (no-assert (not (has-assert-p (sx/prog-code fw) 0 (sx/prog-m fw))))
+           ((cv !i64-vec) (classes (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) no-assert))
            (nbc (at cv 256))
            (bcls (cls-string cv 0 (strbuf-new 256)))
            (rep (rep-string bcls 0 0 (strbuf-new (fx+ nbc 2))))
            (sctx (ctx-string rep 0 nbc (strbuf-new (fx+ nbc 2))))
-           (no-assert (not (has-assert-p (sx/prog-code fw) 0 (sx/prog-m fw))))
            (fmask (if (and no-assert (not (sx/prog-anch fw)) (fx< (sx/compiled-fixed-len c) 0) (fx<= nbc 59)
                            (or (fx>= (sx/prog-pf1 fw) 0) (fx> (len (sx/prog-pf fw)) 0)))
                     (first-cls-mask rep (sx/prog-pf fw) (sx/prog-pf1 fw) 0 nbc 0)
                     0)))
       (make-dfa (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-code rv) (sx/prog-ctab rv) bcls (fx+ nbc 2) rep sctx
                 (sx/pfspec-kind pf) (sx/pfspec-lit pf) (sx/pfspec-b1 pf) (sx/pfspec-min pf) (sx/pfspec-max pf)
-                (sx/pfspec-b2 pf) (sx/pfspec-d2 pf) (sx/pfspec-pre pf)
+                (sx/pfspec-b2 pf) (sx/pfspec-d2 pf) (sx/pfspec-pre pf) (sx/prog-lit fw)
                 (sx/prog-anch fw) no-assert fmask (sx/compiled-fixed-caps c)
                 (if (fx> (sx/prog-m fw) (sx/prog-m rv)) (sx/prog-m fw) (sx/prog-m rv)))))
+
+  ;; Placeholder DFA for pure-literal Regex values that execute directly on SIMD string-find without DFA tables.
+  (def dfa-empty () -> Dfa
+    (let ((ev (i64-vec-make 0 0)))
+      (make-dfa ev "" ev "" "" 2 "" "" 0 "" -1 0 0 -1 0 "" "" nil t 0 ev 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Memory layout
@@ -603,6 +628,77 @@
   (def- next-hw ((hw i64) (ctx i64) (fl i64)) -> i64
     (fxor (fxand hw 3) (if (fx= (fxand fl 8) 8) (fxshl ctx 3) 0)))
 
+  ;; Fast assertion-free epsilon closure with all hot scalars in registers (6 args, zero Tx loads or op-6 checks).
+  (def- closure-plain ((code i64-vec) (mem !i32-vec) (base i64) (sp i64) (st2 i64) (g2 i64)) -> !i32-vec
+    (if (fx<= sp base)
+      mem
+      (let* ((sp1 (fx- sp 1))
+             (q (at mem sp1))
+             (si (fx+ st2 q)))
+        (if (fx= (at mem si) g2)
+          (closure-plain code mem base sp1 st2 g2)
+          (let* ((o (fx* 3 q))
+                 (op (at code o))
+                 ((m0 !i32-vec) (put mem si g2)))
+            (case op
+              (3 (closure-plain code (put m0 sp1 (at code (fx+ o 1))) base sp st2 g2))
+              (4 (closure-plain code (put (put m0 sp1 (at code (fx+ o 2))) sp (at code (fx+ o 1))) base (fx+ sp 1) st2 g2))
+              (5 (closure-plain code (put m0 sp1 (fx+ q 1)) base sp st2 g2))
+              (else
+               (let ((nn (at m0 31)) (nw (at m0 25)))
+                 (closure-plain code (put (put m0 (fx+ nw nn) q) 31 (fx+ nn 1)) base sp1 st2 g2)))))))))
+
+  ;; Copies non-g2-stamped leaves from cached start-state arena slice [i, end) directly into state under construction.
+  (def- copy-start-leaves ((mem !i32-vec) (i i64) (end i64) (st2 i64) (g2 i64) (nw i64) (nn i64)) -> !i32-vec
+    (if (fx>= i end)
+      (put mem 31 nn)
+      (let* ((q (at mem i))
+             (si (fx+ st2 q)))
+        (if (fx= (at mem si) g2)
+          (copy-start-leaves mem (fx+ i 1) end st2 g2 nw nn)
+          (copy-start-leaves (put (put mem si g2) (fx+ nw nn) q) (fx+ i 1) end st2 g2 nw (fx+ nn 1))))))
+
+  ;; Fast assertion-free forward accepting walk: zero Tx allocation, zero st1/g1 stamps, direct op 0/1/2 handling,
+  ;; and cached start-state leaf copying at restart-mark.
+  (def- walk-plain ((code i64-vec) (ctab str) (mem !i32-vec) (i i64) (end i64) (st2 i64) (g2 i64)
+                    (sym-b i64) (nsym i64)) -> !i32-vec
+    (if (fx>= i end)
+      mem
+      (let ((leaf (at mem i)))
+        (if (fx= leaf (restart-mark))
+          (if (fx< sym-b 0)
+            mem
+            (let* ((fl (at mem 32))
+                   (nn (at mem 31))
+                   (nw (at mem 25))
+                   ((m0 !i32-vec) (put mem 32 (fxor fl (if (fx> nn 1) 20 16))))
+                   (e60 (at m0 60)))
+              (if (and (not (fx= e60 -3)) (not (dead-p e60)))
+                (let* ((id0 (fx/ (fx- (row-of e60) (at m0 29)) nsym))
+                       (io0 (fx+ (at m0 27) (fx* 2 id0)))
+                       (ko0 (fx+ (at m0 28) (at m0 io0)))
+                       (kn0 (at m0 (fx+ io0 1)))
+                       ((m1 !i32-vec) (copy-start-leaves m0 (fx+ ko0 1) (fx- (fx+ ko0 kn0) 1) st2 g2 nw nn)))
+                  (add-leaf m1 (restart-mark)))
+                (let ((stk (at m0 24)))
+                  (add-leaf (closure-plain code (put m0 stk 0) stk (fx+ stk 1) st2 g2) (restart-mark))))))
+          (let* ((o (fx* 3 leaf))
+                 (op (at code o)))
+            (cond
+              ((fx= op 0)
+               (if (fx= (at code (fx+ o 1)) sym-b)
+                 (let ((stk (at mem 24)))
+                   (walk-plain code ctab (closure-plain code (put mem stk (at code (fx+ o 2))) stk (fx+ stk 1) st2 g2)
+                               (fx+ i 1) end st2 g2 sym-b nsym))
+                 (walk-plain code ctab mem (fx+ i 1) end st2 g2 sym-b nsym)))
+              ((fx= op 1)
+               (if (and (fx>= sym-b 0) (fx= (byte ctab (fx+ (at code (fx+ o 1)) sym-b)) 1))
+                 (let ((stk (at mem 24)))
+                   (walk-plain code ctab (closure-plain code (put mem stk (at code (fx+ o 2))) stk (fx+ stk 1) st2 g2)
+                               (fx+ i 1) end st2 g2 sym-b nsym))
+                 (walk-plain code ctab mem (fx+ i 1) end st2 g2 sym-b nsym)))
+              (t (put mem 32 (fxor (at mem 32) 3)))))))))
+
   ;; Computes the transition of the state at row over symbol sym, records it in the table (unless the cache was
   ;; cleared meanwhile) and sets h-res to the entry.
   (def- step ((d Dfa) (mem !i32-vec) (row i64) (sym i64)) -> !i32-vec
@@ -621,9 +717,15 @@
            (clr (at m0 34))
            (pfon (fx= (at m0 35) 1))
            (acc (and (fx= (fxand hw 4) 0) (or (fx= (fxand hw 2) 0) (fx= sym (fx- nsym 1)))))
-           (tx (make-tx (if fwd (dfa-fcode d) (dfa-rcode d)) (if fwd (dfa-fctab d) (dfa-rctab d)) (dfa-rep d) sym
-                        (if fwd ctx sc) (if fwd sc ctx) nctx fwd acc (fx+ gen 1) (fx+ gen 2)))
-           ((m1 !i32-vec) (walk tx (put (put (put m0 20 (fx+ gen 2)) 31 1) 32 0) (fx+ ko 1) (fx+ ko kn)))
+           ((m1 !i32-vec)
+            (if (and (dfa-no-assert d) fwd acc)
+              (let ((st2 (at m0 23))
+                    (sym-b (if (fx< sym (fx- nsym 1)) (byte (dfa-rep d) sym) -1)))
+                (walk-plain (dfa-fcode d) (dfa-fctab d) (put (put (put m0 20 (fx+ gen 1)) 31 1) 32 0)
+                            (fx+ ko 1) (fx+ ko kn) st2 (fx+ gen 1) sym-b nsym))
+              (let ((tx (make-tx (if fwd (dfa-fcode d) (dfa-rcode d)) (if fwd (dfa-fctab d) (dfa-rctab d)) (dfa-rep d) sym
+                                 (if fwd ctx sc) (if fwd sc ctx) nctx fwd acc (fx+ gen 1) (fx+ gen 2))))
+                (walk tx (put (put (put m0 20 (fx+ gen 2)) 31 1) 32 0) (fx+ ko 1) (fx+ ko kn)))))
            (fl (at m1 32))
            (idle (and fwd pfon (fx= (fxand fl 20) 16)))
            ((m2 !i32-vec) (finish d m1 (next-hw hw nctx fl) fl idle))
@@ -681,6 +783,36 @@
               j
               (find-b1-b2 s (fx+ j 1) n b1 b2 d2)))))))
 
+  ;; Finds first occurrence of sub-lit at or after from where full-lit matches at j - mn (rare-pair prefix verify).
+  ;; After 8 rejected candidates, when sub-lit is full-lit[mn..], it searches full-lit itself (text where the
+  ;; statically rare bytes are common), which finds the same first match.
+  (def- find-lit-full ((s str) (sub-lit str) (full-lit str) (from i64) (n i64) (mn i64) (miss i64)) -> i64
+    (cond
+      ((fx>= from n) -1)
+      ((and (fx>= miss 8) (string-eq-at full-lit mn sub-lit))
+       (let ((p (string-find s full-lit (fx- from mn)))) (if (fx< p 0) -1 (fx+ p mn))))
+      (t
+       (let ((j (string-find s sub-lit from)))
+         (cond
+           ((fx< j 0) -1)
+           ((string-eq-at s (fx- j mn) full-lit) j)
+           (t (find-lit-full s sub-lit full-lit (fx+ j 1) n mn (fx+ miss 1))))))))
+
+  ;; Finds first occurrence of kind-3 required literal lit/b1 at or after from passing prefix-byte and follow-range checks.
+  (def dfa-find-kind3 ((s str) (lit str) (b1 i64) (pre str) (from i64) (n i64) (mn i64) (alo i64) (ahi i64)) -> i64
+    (if (fx>= from n) -1
+      (let* ((ll (len lit))
+             (j (if (fx>= ll 2) (string-find s lit from) (bytes-find-byte s from b1))))
+        (if (fx< j 0) -1
+          (let* ((l1 (if (fx>= ll 2) ll 1))
+                 (p2 (fx+ j l1)))
+            (cond
+              ((and (fx>= alo 0) (fx>= p2 n)) -1)
+              ((and (or (fx= mn 0) (fx= (len pre) 0) (and (fx> j 0) (fx= (byte pre (byte s (fx- j 1))) 1)))
+                    (or (fx< alo 0) (let ((b (byte s p2))) (and (fx>= b alo) (fx<= b ahi)))))
+               j)
+              (t (dfa-find-kind3 s lit b1 pre (fx+ j 1) n mn alo ahi))))))))
+
   ;; Walks backward from k down to pos while s[k - 1] belongs to the 256-byte prefix charset table pre.
   (def- back-prefix ((s str) (pre str) (k i64) (pos i64)) -> i64
     (if (and (fx> k pos) (fx= (byte pre (byte s (fx- k 1))) 1))
@@ -702,26 +834,40 @@
   (def- f-handoff ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (last i64) (cand i64)) -> !i32-vec
     (f-fast-plain s cls (put mem 87 (if (fx>= cand 0) cand -1)) pos n1 row last))
 
-  ;; Compact store-free forward leaf loop for dfa-find (early == 0): keeps last in a register, inlines accepting steps
-  ;; and in-window idle transitions, and tail-calls f-exit on dead (-7), tail (-6), miss (-1), or out-of-window entry.
+  ;; 4x-unrolled store-free self-tail-recursive forward leaf loop for dfa-find (early == 0, O(1) Wasm32 stack).
   (def- f-fast-plain ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (last i64)) -> !i32-vec
     (if (fx>= pos n1)
       (f-exit mem pos row last -6)
-      (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
+      (let ((e0 (at mem (fx+ row (byte cls (byte s pos))))))
         (cond
-          ((fx>= e 0) (f-fast-plain s cls mem (fx+ pos 1) n1 e last))
-          ((fx= e -1) (f-exit mem pos row last -1))
-          (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
-               (cond
-                 ((fx= fl 1) (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) pos))
-                 ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
-                  (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) last))
-                 ((fx= (fxand fl 2) 2)
-                  (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
-                 (t (f-exit mem pos row last e)))))))))
+          ((fx>= e0 0)
+           (if (fx<= (fx+ pos 4) n1)
+             (let ((e1 (at mem (fx+ e0 (byte cls (byte s (fx+ pos 1)))))))
+               (if (fx< e1 0)
+                 (f-fast-plain s cls mem (fx+ pos 1) n1 e0 last)
+                 (let ((e2 (at mem (fx+ e1 (byte cls (byte s (fx+ pos 2)))))))
+                   (if (fx< e2 0)
+                     (f-fast-plain s cls mem (fx+ pos 2) n1 e1 last)
+                     (let ((e3 (at mem (fx+ e2 (byte cls (byte s (fx+ pos 3)))))))
+                       (if (fx< e3 0)
+                         (f-fast-plain s cls mem (fx+ pos 3) n1 e2 last)
+                         (f-fast-plain s cls mem (fx+ pos 4) n1 e3 last)))))))
+             (f-fast-plain s cls mem (fx+ pos 1) n1 e0 last)))
+          ((fx= e0 -1) (f-exit mem pos row last -1))
+          (t
+           (let* ((v (fx- -2 e0)) (fl (fxand v 7)))
+             (cond
+               ((fx= fl 1) (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) pos))
+               ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
+                (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) last))
+               ((fx= (fxand fl 2) 2)
+                (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
+               (t (f-exit mem pos row last e0)))))))))
 
-  ;; Compact pre-accept idle/tracking loop (cand < 0 is idle, cand >= 0 is tracking; self-tail-recursive for Wasm32).
-  (def- f-fast-pre ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (cand i64) (fmask i64)) -> !i32-vec
+  ;; Compact pre-accept idle/tracking loop (cand < 0 is idle, cand >= 0 is tracking; preserves exact start across
+  ;; non-prefix occurrences of the first byte when full-lit is set; self-tail-recursive for Wasm32).
+  (def- f-fast-pre ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (cand i64) (fmask i64)
+                    (full str)) -> !i32-vec
     (if (fx>= pos n1)
       (f-exit-exact mem pos row -1 -1 -6)
       (let* ((c (byte cls (byte s pos)))
@@ -729,26 +875,27 @@
         (cond
           ((fx< cand 0)
            (cond
-             ((fx>= e 0) (f-fast-pre s cls mem (fx+ pos 1) n1 e pos fmask))
+             ((fx>= e 0) (f-fast-pre s cls mem (fx+ pos 1) n1 e pos fmask full))
              ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
              (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
                   (cond
                     ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
-                     (f-fast-pre s cls mem (fx+ pos 1) n1 (fxshr v 3) -1 fmask))
+                     (f-fast-pre s cls mem (fx+ pos 1) n1 (fxshr v 3) -1 fmask full))
                     ((fx= fl 1) (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) pos))
                     ((fx= (fxand fl 2) 2)
                      (f-exit-exact mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos -1) -1 -7))
                     (t (f-exit-exact mem pos row -1 -1 e)))))))
           ((fx>= e 0)
-           (if (fx> (fxand fmask (fxshl 1 c)) 0)
+           (if (and (fx> (fxand fmask (fxshl 1 c)) 0)
+                    (or (fx< (len full) 2) (string-eq-at s pos full)))
              (f-fast-plain s cls mem (fx+ pos 1) n1 e -1)
-             (f-fast-pre s cls mem (fx+ pos 1) n1 e cand fmask)))
+             (f-fast-pre s cls mem (fx+ pos 1) n1 e cand fmask full)))
           ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
           (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
                (cond
                  ((fx= fl 1) (f-handoff s cls mem (fx+ pos 1) n1 (fxshr v 3) pos cand))
                  ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
-                  (f-fast-pre s cls mem (fx+ pos 1) n1 (fxshr v 3) -1 fmask))
+                  (f-fast-pre s cls mem (fx+ pos 1) n1 (fxshr v 3) -1 fmask full))
                  ((fx= (fxand fl 2) 2)
                   (let ((acc (fx= (fxand fl 1) 1)))
                     (f-exit-exact mem (fx+ pos 1) row (if acc pos -1) cand -7)))
@@ -773,7 +920,10 @@
                  (let ((q0 (fx- cj mx))) (put mem 30 (if (fx> q0 pos) q0 pos)))
                  (let* ((lit (dfa-pf-lit d))
                         (b2 (dfa-pf-b2 d))
-                        (j (cond ((fx>= (len lit) 2) (string-find s lit need))
+                        (full (dfa-pf-full d))
+                        (j (cond ((and (fx>= (len lit) 2) (fx= mn mx) (fx>= (len full) 2))
+                                  (find-lit-full s lit full need n mn 0))
+                                 ((fx>= (len lit) 2) (string-find s lit need))
                                  ((fx>= b2 0) (find-b1-b2 s need n (dfa-pf-b1 d) b2 (dfa-pf-d2 d)))
                                  (t (bytes-find-byte s need (dfa-pf-b1 d))))))
                    (if (fx< j 0)
@@ -784,14 +934,15 @@
          (let ((cj (at mem 85)))
            (if (fx<= pos cj)
              (put mem 30 pos)
-             (let ((need (fx+ pos (dfa-pf-min d))))
+             (let* ((mn (dfa-pf-min d))
+                    (need (fx+ pos mn)))
                (if (fx>= need n)
                  (put mem 30 -1)
-                 (let* ((lit (dfa-pf-lit d))
-                        (j (if (fx>= (len lit) 2) (string-find s lit need) (bytes-find-byte s need (dfa-pf-b1 d)))))
+                 (let* ((pre (dfa-pf-pre d))
+                        (j (dfa-find-kind3 s (dfa-pf-lit d) (dfa-pf-b1 d) pre need n mn (dfa-pf-b2 d) (dfa-pf-d2 d))))
                    (if (fx< j 0)
                      (put mem 30 -1)
-                     (let ((k (back-prefix s (dfa-pf-pre d) j pos)))
+                     (let ((k (if (fx= (len pre) 0) pos (back-prefix s pre j pos))))
                        (put (put (put mem 85 j) 86 j) 30 k)))))))))
         (t (put mem 30 pos)))))
 
@@ -835,7 +986,7 @@
            (idle0 (at mem 88))
            ((m1 !i32-vec) (cond
                             ((and (fx< last0 0) (fx> fmask 0) (or (fx>= cand 0) (and (fx= cand -1) (fx= row idle0))))
-                             (f-fast-pre s cls mem pos n1 row cand fmask))
+                             (f-fast-pre s cls mem pos n1 row cand fmask (dfa-pf-full d)))
                             (t (f-fast-plain s cls mem pos n1 row last0))))
            (e (at m1 30)))
       (cond
@@ -1267,6 +1418,11 @@
                             ((fx= nc 2)
                              (put (put m0 (fx+ best 2) (op-dec-slot (at fcaps 0) st e))
                                   (fx+ best 3) (op-dec-slot (at fcaps 1) st e)))
+                            ((fx= nc 4)
+                             (let (((m0a !i32-vec) (put (put m0 (fx+ best 2) (op-dec-slot (at fcaps 0) st e))
+                                                        (fx+ best 3) (op-dec-slot (at fcaps 1) st e))))
+                               (put (put m0a (fx+ best 4) (op-dec-slot (at fcaps 2) st e))
+                                    (fx+ best 5) (op-dec-slot (at fcaps 3) st e))))
                             (t (op-init-slots fcaps m0 (fx+ best 2) st e 0 nc)))))
       (if (onepass-init-done op)
         (put m1 2 1)
