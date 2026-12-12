@@ -297,6 +297,20 @@
          (m5e (close "RB5 mass" (f64-vec-sum r5) 1.0 1.0e-12))
          (r0 (ok (k/chem-rosenbrock-euler l rob 300.0 (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) 1e-4 1.2 0)))
          (m0e (close "RB0 id" (lane r0 0) 1.0 1.0e-15))
+         ;; Subnormal-pivot regression: tiny rate / concentration scale must not poison 3x3 or 4x4 Rosenbrock LU with NaN.
+         (sub-m3 (isomers 3 (iv (1 0 0  0 1 0)) (iv (0 1 0  0 0 1)) (iv (0 0))
+                   (fv (1e-312 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                        1e-312 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                   (f64-vec-make 6 1.0)))
+         (sub-r3 (ok (k/chem-rosenbrock-euler l sub-m3 300.0 (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) 1e-312 1.0 2)))
+         (sub-e3 (close "RB3 subnormal mass" (f64-vec-sum sub-r3) 1.0 1.0e-12))
+         (sub-m4 (isomers 4 (iv (1 0 0 0  0 1 0 0  0 0 1 0)) (iv (0 1 0 0  0 0 1 0  0 0 0 1)) (iv (0 0 0))
+                   (fv (1e-312 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                        1e-312 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                        1e-312 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                   (f64-vec-make 12 1.0)))
+         (sub-r4 (ok (k/chem-rosenbrock-euler l sub-m4 300.0 (f64-vec-make 4 0.0) (fv (1.0 0.0 0.0 0.0)) 1e-312 1.0 2)))
+         (sub-e4 (close "RB4 subnormal mass" (f64-vec-sum sub-r4) 1.0 1.0e-12))
          (err-steps (match (k/chem-rosenbrock-euler l rob 300.0 (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) 1e-4 1.2 -1)
                       ((r/Err _) t) ((r/Ok _) (error "RB accepted steps=-1"))))
          (err-step (match (k/chem-rosenbrock-euler l rob 300.0 (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) -1e-4 1.2 10)
@@ -306,7 +320,7 @@
          (err-nan (match (k/chem-rosenbrock-euler l rob (f64/ 0.0 0.0) (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) 1e-4 1.2 10)
                     ((r/Err _) t) ((r/Ok _) (error "RB accepted NaN temp")))))
     (if (and err-steps err-step err-neg err-nan)
-      (cat "rb=" (str (vec m0e m3 m4 m5e)))
+      (cat "rb=" (str (vec m0e m3 m4 m5e sub-e3 sub-e4)))
       (error "RB error checks failed"))))
 
 ;; This entire numerical transcript is checked for parity on every target and heap mode.
