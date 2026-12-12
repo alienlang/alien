@@ -1,0 +1,40 @@
+{
+  "suite": "raster",
+  "rounds": 5,
+  "cpu": "24",
+  "load_before": "14.54 15.30 19.05",
+  "load_after": "15.46 15.48 19.09",
+  "toolchains": {
+    "c": "gcc 15.2.1 -O3 -march=native",
+    "go": "go 1.27.3",
+    "node": "node v24.19.0",
+    "python": "python 3.14.10 + numpy 2.5.5"
+  },
+  "checksums": {
+    "bezier_1024_500": "66d5606a2463",
+    "svg_shapes_only": "3d9b2e4ea3c4fd277a4409ac92ec0ce8898bf35fdc9d16c6ed4c539174792359",
+    "svg_with_ttf": "aa106ecaa10fed100979f93fa29325ee44687a1598528b198b965f9fde2f925c"
+  },
+  "median_ms": {
+    "bezier_1024_500_kernel": {
+      "alien": 88.8,
+      "c": 89.4,
+      "go": 133.1,
+      "node": 344.2,
+      "python_numpy_fills": 381.1
+    },
+    "bezier_1024_500_wall": {
+      "alien": 94.9,
+      "c": 109.7,
+      "go": 140.4,
+      "node": 386.7,
+      "python_numpy_fills": 470.5
+    },
+    "svg_shapes_only_kernel": {
+      "alien": 10.9
+    },
+    "svg_with_ttf_kernel": {
+      "alien": 19.7
+    }
+  }
+}
