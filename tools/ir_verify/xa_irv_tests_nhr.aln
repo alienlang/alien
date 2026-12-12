@@ -1003,7 +1003,8 @@
 
 ;; Tier-2 x86-64 raw-mv indirect tail-jump (T05) and copied gs:[0] TC mv-count/mv-roots write negatives.
 (def- xav-pol-neg-t2-rmv-cases () -> list
-  (list
+  (append
+    (list
     (list "t2-neg-x64-raw-mv-tail-op60" nil
       '(xa-air-mir-dump-v2 "m4b" nil
          (air-module "m"
@@ -1041,14 +1042,112 @@
          (("xfn_mv" 0 16 t ((0 "xfn_mv") (18 5) (1 5 4) (20 0) (12 4 16) (70 1 0) (3 1 240 0) (4 0 7) (1 4 5) (19 5) (21)) ()
            (ev 1 (tier2-v1 (sig (params val) (rets val val) (raw-mv))
                    (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
-      "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]")))
+      "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"))
+    (xav-pol-neg-bsx-fpx-cases)))
+
+;; Negative regressions for bsf/bsr+cmove call-clobber hygiene and MIR-level FMA3/F16C (215/216/225/226) guards.
+(def- xav-pol-neg-bsx-fpx-cases () -> list
+  (let ((cal (list "xfn_bsxc_h" 0 0 t '((0 "xfn_bsxc_h") (4 0 7) (21)))))
+    (list
+      (list "bsx-neg-clob-bsr-cmovne-rsi" nil
+        (xav-pol-fns-dump
+          (list (list "xfn_bsxc_n1" 0 0 t
+                  '((0 "xfn_bsxc_n1") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_bsxc_h")
+                    (4 7 24) (4 11 127) (139 6 7) (76 "ne" 6 11) (34 6 3) (1 7 0) (9 "rt_b_vec_ref")
+                    (1 4 5) (19 5) (21)))
+                cal))
+        "xfn_bsxc_n1@12: call-clobbered register passed in rsi to rt_b_vec_ref")
+      (list "bsx-neg-clob-bsr-dead-src" nil
+        (xav-pol-fns-dump
+          (list (list "xfn_bsxc_n2" 0 0 t
+                  '((0 "xfn_bsxc_n2") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_bsxc_h")
+                    (4 11 127) (139 6 2) (76 "e" 6 11) (34 6 3) (1 7 0) (9 "rt_b_vec_ref")
+                    (1 4 5) (19 5) (21)))
+                cal))
+        "xfn_bsxc_n2@11: call-clobbered register passed in rsi to rt_b_vec_ref")
+      (list "bsx-neg-clob-bsr-dead-cmov-src" nil
+        (xav-pol-fns-dump
+          (list (list "xfn_bsxc_n3" 0 0 t
+                  '((0 "xfn_bsxc_n3") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_bsxc_h")
+                    (4 7 24) (139 6 7) (76 "e" 6 1) (34 6 3) (1 7 0) (9 "rt_b_vec_ref")
+                    (1 4 5) (19 5) (21)))
+                cal))
+        "xfn_bsxc_n3@11: call-clobbered register passed in rsi to rt_b_vec_ref")
+      (list "bsx-neg-clob-bsr-self-src" nil
+        (xav-pol-fns-dump
+          (list (list "xfn_bsxc_n4" 0 0 t
+                  '((0 "xfn_bsxc_n4") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_bsxc_h")
+                    (4 11 127) (139 6 6) (76 "e" 6 11) (34 6 3) (1 7 0) (9 "rt_b_vec_ref")
+                    (1 4 5) (19 5) (21)))
+                cal))
+        "xfn_bsxc_n4@11: call-clobbered register passed in rsi to rt_b_vec_ref")
+      (list "fpx-neg-unguarded-f16c" nil
+        (xav-pol-dump "xfn_fpx_n1" 0 '((0 "xfn_fpx_n1") (225 0 0) (4 0 7) (21)))
+        "xfn_fpx_n1@1: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence")
+      (list "fpx-neg-unguarded-fma3" nil
+        (xav-pol-dump "xfn_fpx_n2" 0 '((0 "xfn_fpx_n2") (215 0 1 2) (4 0 7) (21)))
+        "xfn_fpx_n2@1: numeric SIMD opcode 215 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence")
+      (list "fpx-neg-wrong-flag-fma-for-f16c" nil
+        (xav-pol-dump "xfn_fpx_n3" 0
+          '((0 "xfn_fpx_n3") (16 1 "rt_has_avx2_fma") (28 1 1) (5 "e" 9201) (225 0 0) (0 9201) (4 0 7) (21)))
+        "xfn_fpx_n3@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence")
+      (list "fpx-neg-wrong-flag-f16c-for-fma" nil
+        (xav-pol-dump "xfn_fpx_n4" 0
+          '((0 "xfn_fpx_n4") (16 1 "rt_has_f16c") (28 1 1) (5 "e" 9202) (215 0 1 2) (0 9202) (4 0 7) (21)))
+        "xfn_fpx_n4@4: numeric SIMD opcode 215 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence")
+      (list "fpx-neg-inverted-branch-f16c" nil
+        (xav-pol-dump "xfn_fpx_n5" 0
+          '((0 "xfn_fpx_n5") (16 1 "rt_has_f16c") (28 1 1) (5 "ne" 9203) (225 0 0) (0 9203) (4 0 7) (21)))
+        "xfn_fpx_n5@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence")
+      (list "fpx-neg-clobbered-flags-f16c" nil
+        (xav-pol-dump "xfn_fpx_n6" 0
+          '((0 "xfn_fpx_n6") (16 1 "rt_has_f16c") (28 1 1) (11 2 1) (5 "e" 9204) (225 0 0) (0 9204) (4 0 7) (21)))
+        "xfn_fpx_n6@5: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence")
+      (list "fpx-neg-join-bypass-f16c" nil
+        (xav-pol-dump "xfn_fpx_n7" 0
+          '((0 "xfn_fpx_n7") (28 7 7) (5 "e" 9205) (16 1 "rt_has_f16c") (28 1 1) (5 "e" 9206)
+            (0 9205) (225 0 0) (0 9206) (4 0 7) (21)))
+        "xfn_fpx_n7@7: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence")
+      (list "fpx-neg-unreachable-f16c" nil
+        (xav-pol-dump "xfn_fpx_n8" 0 '((0 "xfn_fpx_n8") (4 0 7) (21) (0 9207) (225 0 0) (4 0 7) (21)))
+        "xfn_fpx_n8@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"))))
+
+;; Positive regressions for bsf/bsr+cmove call-clobber hygiene and MIR-level FMA3/F16C (215/216/225/226) guards.
+(def- xav-pol-pos-bsx-fpx-cases () -> list
+  (let ((cal (list "xfn_bsxc_hp" 0 0 t '((0 "xfn_bsxc_hp") (4 0 7) (21)))))
+    (list
+      (list "bsx-pos-clob-bsr-cmove-rsi-vec-ref" nil
+        (xav-pol-fns-dump
+          (list (list "xfn_bsxc_p1" 0 0 t
+                  '((0 "xfn_bsxc_p1") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_bsxc_hp")
+                    (4 7 24) (4 11 127) (139 6 7) (76 "e" 6 11) (34 6 3) (1 7 0) (9 "rt_b_vec_ref")
+                    (1 4 5) (19 5) (21)))
+                cal)))
+      (list "bsx-pos-clob-bsf-cmove-rsi-vec-ref" nil
+        (xav-pol-fns-dump
+          (list (list "xfn_bsxc_p2" 0 0 t
+                  '((0 "xfn_bsxc_p2") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_bsxc_hp")
+                    (4 7 24) (4 11 127) (78 6 7) (76 "e" 6 11) (34 6 3) (1 7 0) (9 "rt_b_vec_ref")
+                    (1 4 5) (19 5) (21)))
+                cal)))
+      (list "fpx-pos-f16c-widen-guarded-je" nil
+        (xav-pol-dump "xfn_fpx_p1" 0
+          '((0 "xfn_fpx_p1") (16 1 "rt_has_f16c") (28 1 1) (5 "e" 9101) (225 0 0) (0 9101) (4 0 7) (21))))
+      (list "fpx-pos-f16c-narrow-guarded-je" nil
+        (xav-pol-dump "xfn_fpx_p2" 0
+          '((0 "xfn_fpx_p2") (16 1 "rt_has_f16c") (28 1 1) (5 "e" 9102) (226 0 0 0) (0 9102) (4 0 7) (21))))
+      (list "fpx-pos-fma3-guarded-cmp0-jne" nil
+        (xav-pol-dump "xfn_fpx_p3" 0
+          '((0 "xfn_fpx_p3") (16 1 "rt_has_avx2_fma") (10 1 0) (5 "ne" 9103) (7 9104)
+            (0 9103) (215 0 1 2) (0 9104) (4 0 7) (21)))))))
 
 ;; Positive twins: a mir-nhr function compares its saved, fully written r12 in every cmp/test form, a GC function's
 ;; nursery compares keep the fast path, a trap while rbp still names the caller's frame (after `push rbp`) or after the
 ;; second prologue's push-i, a prologue path joining an epilogue path at `pop rbp`, and the compiler's trap frame
 ;; `push rbp; mov rbp, rsp; call trap`, whose return address fills `[rbp-8]` (over a planted word too), still verify.
 (def- xav-pol-pos-s1-nhr-fphdr-cases () -> list
-  (list
+  (append
+    (list
     (list "s1-pos-fphdr-leaf-trap-frame" t
       (xav-pol-dump "xfn_s1p34" 0
         '((0 "xfn_s1p34") (13 7 7) (5 "ne" 97) (1 0 7) (21) (0 97) (18 5) (1 5 4) (9 "rt_err_not_num") (75))))
@@ -1089,4 +1188,5 @@
                   (2 12 5 -16) (2 13 5 -24) (1 4 5) (19 5) (21)))
               (list "xfn_r387p2_leaf" 0 80 t
                 '((0 "xfn_r387p2_leaf") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
-                  (18 12) (4 12 16) (1 0 12) (19 12) (21))))))))
+                  (18 12) (4 12 16) (1 0 12) (19 12) (21)))))))
+    (xav-pol-pos-bsx-fpx-cases)))
