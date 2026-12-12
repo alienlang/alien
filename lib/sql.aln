@@ -44,6 +44,8 @@
 
   ;; Raises a SQL error out of the enclosing statement boundary (caught by the SQL execution entrypoints).
   (def- (fail a) ((msg str)) -> a (return-val (res/Err (cat "sql: " msg))))
+  ;; Narrows a catch-return result produced solely by sql's internal Ok/fail boundaries.
+  (def- (catch-res a b) ((v a)) -> b (get (map 0 v) 0))
   ;; Integer value from a fixnum.
   (def sql-int ((n i64)) -> SqlValue (SqlInt (make-int64 n)))
   ;; Real value (NaN becomes NULL, as SQLite never stores NaN).
@@ -484,17 +486,18 @@
 
   ;; Bulk-import typed rows into an existing table, preserving constraints and indexes atomically.
   (def sql-bulk-insert ((db SqlDb) (table-name str) (rows (list (vec SqlValue)))) -> (res/Result SqlDb str)
-    (catch-return
-      (match db
-        ((SqlDb sc snap mr md)
-         (match sc
-           ((Schema tabs ixs)
-            (let* ((key (string-downcase table-name))
-                   (tb (if (has tabs key) (get tabs key) (fail (cat "no such table: " table-name)))))
-              (if (fx> (fx+ (table-live tb) (len rows)) mr)
-                (fail "bulk insert would exceed max-rows limit")
-                (let ((tb2 (bulk-insert-rows null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of apply-col-aff tb rows)))
-                  (res/Ok (SqlDb (Schema (put tabs key tb2) ixs) snap mr md)))))))))))
+    (catch-res
+      (catch-return
+        (match db
+          ((SqlDb sc snap mr md)
+           (match sc
+             ((Schema tabs ixs)
+              (let* ((key (string-downcase table-name))
+                     (tb (if (has tabs key) (get tabs key) (fail (cat "no such table: " table-name)))))
+                (if (fx> (fx+ (table-live tb) (len rows)) mr)
+                  (fail "bulk insert would exceed max-rows limit")
+                  (let ((tb2 (bulk-insert-rows null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of apply-col-aff tb rows)))
+                    (res/Ok (SqlDb (Schema (put tabs key tb2) ixs) snap mr md))))))))))))
 
   ;; Cached lowercased column-name set of a table in O(1).
   (def- table-colset ((tb (Table SqlValue Int64))) -> (map str bool)
@@ -1938,7 +1941,7 @@
   ;; Executes a script atomically with positional parameters (?, ?N, $N): Ok with the new database and one result
   ;; per statement, or Err and no change at all.
   (def sql-exec-params ((db SqlDb) (sql str) (params (vec SqlValue))) -> (res/Result SqlRun str)
-    (catch-return (res/Ok (exec-stream sql 0 0 db params nil))))
+    (catch-res (catch-return (res/Ok (exec-stream sql 0 0 db params nil)))))
 
   ;; Executes a script atomically.
   (def sql-exec ((db SqlDb) (sql str)) -> (res/Result SqlRun str)
@@ -1973,7 +1976,7 @@
 
   ;; Catches one statement's lex, parse or execution error outside the recursive statement driver.
   (def- step-one-safe ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue))) -> (res/Result Step str)
-    (catch-return (res/Ok (step-one src pos mx db params))))
+    (catch-res (catch-return (res/Ok (step-one src pos mx db params)))))
 
   ;; Streams statements one at a time from byte offset pos; each is atomic and execution stops at the first error.
   (def- step-loop ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue)) (acc (list SqlResult))) -> SqlSteps

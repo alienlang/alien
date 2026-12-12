@@ -241,10 +241,10 @@
         ((fx>= p n) (values nil (json-node "unterminated JSON array") p rem))
         ((and (null acc) (fx= (byte s p) 93)) (values t (json-node (vec)) (fx+ p 1) rem))
         (t
-         (bind ((ok bool) (val v) (p1 i64) (r1 i64)) (parse-val s p n d max-d rem)
+         (bind ((ok bool) val (p1 i64) (r1 i64)) (parse-val s p n d max-d rem)
            (if (not ok)
-             (values nil val p1 r1)
-             (let ((p2 (skip-ws s p1 n)) (xs (cons val acc)))
+             (values nil (json-node val) p1 r1)
+             (let ((p2 (skip-ws s p1 n)) (xs (cons (json-node val) acc)))
                (cond
                  ((fx>= p2 n) (values nil (json-node "unterminated JSON array") p2 r1))
                  ((fx= (byte s p2) 44) (parse-arr s (fx+ p2 1) n d max-d r1 xs))
@@ -268,11 +268,11 @@
               (let ((p2 (skip-ws s p1 n)))
                 (if (or (fx>= p2 n) (not (fx= (byte s p2) 58)))
                   (values nil (json-node "expected ':' after JSON object key") p2 rem)
-                  (bind ((vok bool) (val v) (p3 i64) (r1 i64))
+                  (bind ((vok bool) val (p3 i64) (r1 i64))
                         (parse-val s (skip-ws s (fx+ p2 1) n) n d max-d rem)
                     (if (not vok)
-                      (values nil val p3 r1)
-                      (let ((p4 (skip-ws s p3 n)) (m1 (put acc k val)))
+                      (values nil (json-node val) p3 r1)
+                      (let ((p4 (skip-ws s p3 n)) (m1 (put acc k (json-node val))))
                         (cond
                           ((fx>= p4 n) (values nil (json-node "unterminated JSON object") p4 r1))
                           ((fx= (byte s p4) 44) (parse-obj s (fx+ p4 1) n d max-d r1 m1 nil))
@@ -305,8 +305,8 @@
            ((and (fx= b 110) (fx<= (fx+ i 4) n) (string-eq-at s i "null"))
             (values t (json-node 'json-null) (fx+ i 4) r1))
            ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
-            (bind ((ok bool) (nv v) (nx i64)) (parse-num s i n)
-              (values ok nv nx r1)))
+            (bind ((ok bool) nv (nx i64)) (parse-num s i n)
+              (values ok (json-node nv) nx r1)))
            (t (values nil (json-node "unexpected character in JSON input") i r1)))))))
 
   ;; Parse RFC 8259 JSON with nesting depth capped to cap (clamped 0..128), strict UTF-8, max length,
@@ -318,12 +318,12 @@
         ((fx> n (max-input-bytes)) (cons nil (json-node "JSON input exceeds max length")))
         ((not (valid-utf8-p s)) (cons nil (json-node "invalid UTF-8 in JSON input")))
         (t
-         (bind ((ok bool) (val v) (pos i64) (_rem i64))
+         (bind ((ok bool) val (pos i64) (_rem i64))
                (parse-val s (skip-ws s 0 n) n 0 max-d (max-nodes))
            (cond
-             ((not ok) (cons nil val))
+             ((not ok) (cons nil (json-node val)))
              ((not (fx= (skip-ws s pos n) n)) (cons nil (json-node "trailing characters after JSON value")))
-             (t (cons t val))))))))
+             (t (cons t (json-node val)))))))))
 
   ;; Alias for parse-capped matching lib/json.aln (parse-capped always rejects duplicate object keys).
   (def (parse-unique-capped v) ((s str) (cap i64)) -> (ParseResult v)
