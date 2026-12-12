@@ -237,81 +237,132 @@
   ;; Canonical printer (graphql-js 16 `print`), with an exact size pass before any allocation
   ;; ---------------------------------------------------------------------------
 
+  ;; Explicit work item shared by O(1)-stack value walkers/printers (prevents Wasm32 overflow at depth 512).
+  (data ValW
+    (WVVal (v ast/GVal) (pw bool))
+    (WVList (vs (list ast/GVal)) (k i64) (pw bool))
+    (WVArgs (as (list ast/GArg)) (k i64) (pw bool))
+    (WVClose (b i64)))
+
+  ;; Explicit work item shared by O(1)-stack selection-set walkers/printers (prevents Wasm32 overflow at depth 512).
+  (data SelW
+    (WSels (sels (list ast/GSel)) (lvl i64) (pw bool))
+    (WSelClose (lvl i64)))
+
+  ;; Self-tail-recursive line-break predicate over explicit ValW worklist (O(1) Wasm32 stack).
+  (def- val-nl-work ((stk (list ValW))) -> bool
+    (if (null stk)
+      nil
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WVVal v _)
+           (match v
+             ((ast/VStr val block)
+              (if (and block (bind (lead trail nls _tqs _u16) (bs-plan val nil) (or lead trail (fx> nls 0))))
+                t (val-nl-work rest)))
+             ((ast/VList items) (val-nl-work (if (null items) rest (cons (WVList items 0 nil) rest))))
+             ((ast/VObj fields) (val-nl-work (if (null fields) rest (cons (WVArgs fields 0 nil) rest))))
+             (_ (val-nl-work rest))))
+          ((WVList vs _ _)
+           (if (null vs) (val-nl-work rest)
+             (val-nl-work (cons (WVVal (car vs) nil) (if (null (cdr vs)) rest (cons (WVList (cdr vs) 0 nil) rest))))))
+          ((WVArgs as _ _)
+           (if (null as) (val-nl-work rest)
+             (val-nl-work (cons (WVVal (ast/garg-value (car as)) nil) (if (null (cdr as)) rest (cons (WVArgs (cdr as) 0 nil) rest))))))
+          ((WVClose _) (val-nl-work rest))))))
+
   ;; True when the printed value contains a line break (only block strings can).
   (def- val-nl? ((v ast/GVal)) -> bool
-    (match v
-      ((ast/VStr val block) (and block (bind (lead trail nls tqs u16) (bs-plan val nil) (or lead trail (fx> nls 0)))))
-      ((ast/VList items) (vals-nl? items))
-      ((ast/VObj fields) (args-nl? fields))
-      (_ nil)))
-
-  ;; True when any value of vs prints a line break.
-  (def- vals-nl? ((vs (list ast/GVal))) -> bool
-    (and (not (null vs)) (or (val-nl? (car vs)) (vals-nl? (cdr vs)))))
+    (val-nl-work (list (WVVal v nil))))
 
   ;; True when any argument value prints a line break.
   (def- args-nl? ((as (list ast/GArg))) -> bool
-    (and (not (null as)) (or (val-nl? (ast/garg-value (car as))) (args-nl? (cdr as)))))
+    (if (null as) nil (val-nl-work (list (WVArgs as 0 nil)))))
 
   ;; True when any directive argument prints a line break.
   (def- dirs-nl? ((ds (list ast/GDir))) -> bool
     (and (not (null ds)) (or (args-nl? (ast/gdir-args (car ds))) (dirs-nl? (cdr ds)))))
 
-  ;; UTF-16 length of a value printed at level 0 (the unit of the reference printer's 80-column rule).
-  (def- u16-val ((v ast/GVal)) -> i64
-    (match v
-      ((ast/VVar name) (fx+ 1 (len name)))
-      ((ast/VInt raw) (len raw))
-      ((ast/VFloat raw) (len raw))
-      ((ast/VStr val block)
-       (if block
-         (bind (lead trail nls tqs u16) (bs-plan val nil) (fx+ (fx+ 6 u16) (fx+ tqs (fx+ (b01 lead) (b01 trail)))))
-         (bind (b u) (ps-size val 0 (len val) 0 0) (fx+ 2 u))))
-      ((ast/VBool b) (if b 4 5))
-      ((ast/VNull) 4)
-      ((ast/VEnum name) (len name))
-      ((ast/VList items) (fx+ 2 (u16-vals items 0 0)))
-      ((ast/VObj fields) (fx+ 2 (u16-args fields 0 0)))))
-
-  ;; Sum of u16-val over vs plus ", " separators.
-  (def- u16-vals ((vs (list ast/GVal)) (k i64) (acc i64)) -> i64
-    (if (null vs) acc (u16-vals (cdr vs) (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) 2 0) (u16-val (car vs)))))))
-
-  ;; UTF-16 length of `name: value` items joined by ", ".
-  (def- u16-args ((as (list ast/GArg)) (k i64) (acc i64)) -> i64
-    (if (null as)
+  ;; Self-tail-recursive UTF-16 length measurement for values/arguments (O(1) Wasm32 stack).
+  (def- u16-val-work ((stk (list ValW)) (acc i64)) -> i64
+    (if (null stk)
       acc
-      (u16-args (cdr as) (fx+ k 1)
-        (fx+ acc (fx+ (if (fx> k 0) 2 0) (fx+ (fx+ 2 (len (ast/garg-name (car as)))) (u16-val (ast/garg-value (car as)))))))))
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WVVal v _)
+           (match v
+             ((ast/VVar name) (u16-val-work rest (fx+ acc (fx+ 1 (len name)))))
+             ((ast/VInt raw) (u16-val-work rest (fx+ acc (len raw))))
+             ((ast/VFloat raw) (u16-val-work rest (fx+ acc (len raw))))
+             ((ast/VStr val block)
+              (let ((sz (if block
+                          (bind (lead trail _nls tqs u16) (bs-plan val nil) (fx+ (fx+ 6 u16) (fx+ tqs (fx+ (b01 lead) (b01 trail)))))
+                          (bind (_b u) (ps-size val 0 (len val) 0 0) (fx+ 2 u)))))
+                (u16-val-work rest (fx+ acc sz))))
+             ((ast/VBool b) (u16-val-work rest (fx+ acc (if b 4 5))))
+             ((ast/VNull) (u16-val-work rest (fx+ acc 4)))
+             ((ast/VEnum name) (u16-val-work rest (fx+ acc (len name))))
+             ((ast/VList items) (u16-val-work (if (null items) rest (cons (WVList items 0 nil) rest)) (fx+ acc 2)))
+             ((ast/VObj fields) (u16-val-work (if (null fields) rest (cons (WVArgs fields 0 nil) rest)) (fx+ acc 2)))))
+          ((WVList vs k _)
+           (if (null vs) (u16-val-work rest acc)
+             (let ((s1 (if (null (cdr vs)) rest (cons (WVList (cdr vs) (fx+ k 1) nil) rest))))
+               (u16-val-work (cons (WVVal (car vs) nil) s1) (fx+ acc (if (fx> k 0) 2 0))))))
+          ((WVArgs as k _)
+           (if (null as) (u16-val-work rest acc)
+             (let* ((a (car as))
+                    (s1 (if (null (cdr as)) rest (cons (WVArgs (cdr as) (fx+ k 1) nil) rest))))
+               (u16-val-work (cons (WVVal (ast/garg-value a) nil) s1)
+                             (fx+ acc (fx+ (if (fx> k 0) 2 0) (fx+ 2 (len (ast/garg-name a)))))))))
+          ((WVClose _) (u16-val-work rest acc))))))
+
+  ;; UTF-16 length of `name: value` items joined by ", " in O(1) call stack.
+  (def- u16-args ((as (list ast/GArg)) (k i64) (acc i64)) -> i64
+    (if (null as) acc (u16-val-work (list (WVArgs as k nil)) acc)))
 
   ;; True when a field's single-line `alias: name(args)` exceeds 80 UTF-16 units.
   (def- field-wrap? ((alias str) (name str) (args (list ast/GArg))) -> bool
     (and (not (null args))
       (fx> (fx+ (fx+ (if (fx> (len alias) 0) (fx+ (len alias) 2) 0) (len name)) (fx+ 2 (u16-args args 0 0))) 80)))
 
-  ;; Printed bytes of value v at level lvl.
-  (def- m-val ((v ast/GVal) (lvl i64)) -> i64
-    (match v
-      ((ast/VVar name) (fx+ 1 (len name)))
-      ((ast/VInt raw) (len raw))
-      ((ast/VFloat raw) (len raw))
-      ((ast/VStr val block) (if block (m-block-str val nil lvl) (bind (b u) (ps-size val 0 (len val) 0 0) (fx+ 2 b))))
-      ((ast/VBool b) (if b 4 5))
-      ((ast/VNull) 4)
-      ((ast/VEnum name) (len name))
-      ((ast/VList items) (fx+ 2 (m-vals items lvl 0 0)))
-      ((ast/VObj fields) (fx+ 2 (m-args fields lvl 0 0)))))
-
-  ;; Printed bytes of vs joined by ", ".
-  (def- m-vals ((vs (list ast/GVal)) (lvl i64) (k i64) (acc i64)) -> i64
-    (if (null vs) acc (m-vals (cdr vs) lvl (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) 2 0) (m-val (car vs) lvl))))))
-
-  ;; Printed bytes of `name: value` items joined by sep-bytes separators.
-  (def- m-args ((as (list ast/GArg)) (lvl i64) (k i64) (acc i64)) -> i64
-    (if (null as)
+  ;; Self-tail-recursive byte-length measurement for values/arguments at level lvl (O(1) Wasm32 stack).
+  (def- m-val-work ((stk (list ValW)) (lvl i64) (acc i64)) -> i64
+    (if (null stk)
       acc
-      (m-args (cdr as) lvl (fx+ k 1)
-        (fx+ acc (fx+ (if (fx> k 0) 2 0) (fx+ (fx+ 2 (len (ast/garg-name (car as)))) (m-val (ast/garg-value (car as)) lvl)))))))
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WVVal v _)
+           (match v
+             ((ast/VVar name) (m-val-work rest lvl (fx+ acc (fx+ 1 (len name)))))
+             ((ast/VInt raw) (m-val-work rest lvl (fx+ acc (len raw))))
+             ((ast/VFloat raw) (m-val-work rest lvl (fx+ acc (len raw))))
+             ((ast/VStr val block)
+              (let ((sz (if block (m-block-str val nil lvl) (bind (b _u) (ps-size val 0 (len val) 0 0) (fx+ 2 b)))))
+                (m-val-work rest lvl (fx+ acc sz))))
+             ((ast/VBool b) (m-val-work rest lvl (fx+ acc (if b 4 5))))
+             ((ast/VNull) (m-val-work rest lvl (fx+ acc 4)))
+             ((ast/VEnum name) (m-val-work rest lvl (fx+ acc (len name))))
+             ((ast/VList items) (m-val-work (if (null items) rest (cons (WVList items 0 nil) rest)) lvl (fx+ acc 2)))
+             ((ast/VObj fields) (m-val-work (if (null fields) rest (cons (WVArgs fields 0 nil) rest)) lvl (fx+ acc 2)))))
+          ((WVList vs k _)
+           (if (null vs) (m-val-work rest lvl acc)
+             (let ((s1 (if (null (cdr vs)) rest (cons (WVList (cdr vs) (fx+ k 1) nil) rest))))
+               (m-val-work (cons (WVVal (car vs) nil) s1) lvl (fx+ acc (if (fx> k 0) 2 0))))))
+          ((WVArgs as k _)
+           (if (null as) (m-val-work rest lvl acc)
+             (let* ((a (car as))
+                    (s1 (if (null (cdr as)) rest (cons (WVArgs (cdr as) (fx+ k 1) nil) rest))))
+               (m-val-work (cons (WVVal (ast/garg-value a) nil) s1) lvl
+                           (fx+ acc (fx+ (if (fx> k 0) 2 0) (fx+ 2 (len (ast/garg-name a)))))))))
+          ((WVClose _) (m-val-work rest lvl acc))))))
+
+  ;; Printed bytes of value v at level lvl in O(1) call stack.
+  (def- m-val ((v ast/GVal) (lvl i64)) -> i64
+    (m-val-work (list (WVVal v nil)) lvl 0))
+
+  ;; Printed bytes of `name: value` items joined by ", " in O(1) call stack.
+  (def- m-args ((as (list ast/GArg)) (lvl i64) (k i64) (acc i64)) -> i64
+    (if (null as) acc (m-val-work (list (WVArgs as k nil)) lvl acc)))
 
   ;; Printed bytes of `name: value` items each on its own line at level lvl.
   (def- m-args-lines ((as (list ast/GArg)) (lvl i64) (acc i64)) -> i64
@@ -333,9 +384,15 @@
   (def- m-dirs-sp ((ds (list ast/GDir)) (lvl i64)) -> i64
     (if (null ds) 0 (fx+ 1 (m-dirs ds lvl 0 0))))
 
-  ;; Printed bytes of a type reference.
-  (def- m-type ((ty ast/GType)) -> i64
-    (match ty ((ast/TNamed name) (len name)) ((ast/TList of) (fx+ 2 (m-type of))) ((ast/TNonNull of) (fx+ 1 (m-type of)))))
+  ;; Self-tail-recursive printed byte length of a type reference.
+  (def- m-type-loop ((ty ast/GType) (acc i64)) -> i64
+    (match ty
+      ((ast/TNamed name) (fx+ acc (len name)))
+      ((ast/TList of) (m-type-loop of (fx+ acc 2)))
+      ((ast/TNonNull of) (m-type-loop of (fx+ acc 1)))))
+
+  ;; Printed bytes of a type reference in O(1) call stack.
+  (def- m-type ((ty ast/GType)) -> i64 (m-type-loop ty 0))
 
   ;; Printed bytes of a field's argument list (single-line or wrapped).
   (def- m-field-args ((alias str) (name str) (args (list ast/GArg)) (lvl i64)) -> i64
@@ -344,25 +401,40 @@
       ((field-wrap? alias name args) (fx+ (fx+ 2 (fx+ 1 (fx* 2 lvl))) (m-args-lines args (fx+ lvl 1) 0)))
       (t (fx+ 2 (m-args args lvl 0 0)))))
 
-  ;; Printed bytes of one selection at level lvl (fast-paths plain leaf fields).
-  (def- m-sel ((sel ast/GSel) (lvl i64)) -> i64
-    (match sel
-      ((ast/SField alias name args dirs sub)
-       (if (and (fx= (len alias) 0) (null args) (null dirs) (null sub))
-         (len name)
-         (fx+ (fx+ (fx+ (if (fx> (len alias) 0) (fx+ (len alias) 2) 0) (len name)) (if (null args) 0 (m-field-args alias name args lvl)))
-           (fx+ (if (null dirs) 0 (m-dirs-sp dirs lvl)) (if (null sub) 0 (fx+ 1 (m-selset sub lvl)))))))
-      ((ast/SSpread name dirs) (fx+ (fx+ 3 (len name)) (if (null dirs) 0 (m-dirs-sp dirs lvl))))
-      ((ast/SInline on dirs sub)
-       (fx+ (fx+ 3 (if (fx> (len on) 0) (fx+ 4 (len on)) 0)) (fx+ (if (null dirs) 0 (m-dirs-sp dirs lvl)) (fx+ 1 (m-selset sub lvl)))))))
+  ;; Self-tail-recursive selection-set byte measurer over explicit SelW stack (O(1) Wasm32 stack).
+  (def- m-sel-work ((stk (list SelW)) (acc i64)) -> i64
+    (if (null stk)
+      acc
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WSelClose _) (m-sel-work rest acc))
+          ((WSels sels lvl _)
+           (if (null sels)
+             (m-sel-work rest acc)
+             (let ((s1 (if (null (cdr sels)) rest (cons (WSels (cdr sels) lvl nil) rest)))
+                   (line-hdr (fx+ 1 (fx* 2 lvl))))
+               (match (car sels)
+                 ((ast/SField alias name args dirs sub)
+                  (if (and (fx= (len alias) 0) (null args) (null dirs) (null sub))
+                    (m-sel-work s1 (fx+ acc (fx+ line-hdr (len name))))
+                    (let ((a1 (fx+ acc (fx+ line-hdr
+                                         (fx+ (fx+ (if (fx> (len alias) 0) (fx+ (len alias) 2) 0) (len name))
+                                           (fx+ (if (null args) 0 (m-field-args alias name args lvl))
+                                             (if (null dirs) 0 (m-dirs-sp dirs lvl))))))))
+                      (if (null sub)
+                        (m-sel-work s1 a1)
+                        (m-sel-work (cons (WSels sub (fx+ lvl 1) nil) s1) (fx+ a1 (fx+ 4 (fx* 2 lvl))))))))
+                 ((ast/SSpread name dirs)
+                  (m-sel-work s1 (fx+ acc (fx+ line-hdr (fx+ (fx+ 3 (len name)) (if (null dirs) 0 (m-dirs-sp dirs lvl)))))))
+                 ((ast/SInline on dirs sub)
+                  (let ((a1 (fx+ acc (fx+ line-hdr
+                                       (fx+ (fx+ 3 (if (fx> (len on) 0) (fx+ 4 (len on)) 0))
+                                         (if (null dirs) 0 (m-dirs-sp dirs lvl)))))))
+                    (m-sel-work (cons (WSels sub (fx+ lvl 1) nil) s1) (fx+ a1 (fx+ 4 (fx* 2 lvl))))))))))))))
 
-  ;; Printed bytes of the selections of a block, each on its own line at level lvl.
-  (def- m-sels ((sels (list ast/GSel)) (lvl i64) (acc i64)) -> i64
-    (if (null sels) acc (m-sels (cdr sels) lvl (fx+ acc (fx+ (fx+ 1 (fx* 2 lvl)) (m-sel (car sels) lvl))))))
-
-  ;; Printed bytes of a `{ ... }` selection block opened at level lvl.
+  ;; Printed bytes of a `{ ... }` selection block opened at level lvl in O(1) call stack.
   (def- m-selset ((sels (list ast/GSel)) (lvl i64)) -> i64
-    (fx+ (fx+ 3 (fx* 2 lvl)) (m-sels sels (fx+ lvl 1) 0)))
+    (m-sel-work (list (WSels sels (fx+ lvl 1) nil)) (fx+ 3 (fx* 2 lvl))))
 
   ;; Printed bytes of a variable definition.
   (def- m-vardef ((v ast/GVarDef)) -> i64
@@ -498,39 +570,58 @@
       acc
       (m-defs (cdr ds) (fx+ k 1) (def-open? (car ds)) (fx+ acc (fx+ (if (fx> k 0) 2 0) (m-def (car ds) prev-open))))))
 
-  ;; Appends value v at level lvl.
-  (def- e-val ((v ast/GVal) (lvl i64) (out !strbuf)) -> !strbuf
-    (match v
-      ((ast/VVar name) (let* (((o !strbuf) (strbuf-push-byte! out 36))) (strbuf-push-str! o name)))
-      ((ast/VInt raw) (strbuf-push-str! out raw))
-      ((ast/VFloat raw) (strbuf-push-str! out raw))
-      ((ast/VStr val block) (if block (e-block-str val nil lvl out) (e-str val out)))
-      ((ast/VBool b) (strbuf-push-str! out (if b "true" "false")))
-      ((ast/VNull) (strbuf-push-str! out "null"))
-      ((ast/VEnum name) (strbuf-push-str! out name))
-      ((ast/VList items)
-       (let* (((o1 !strbuf) (strbuf-push-byte! out 91)) ((o2 !strbuf) (e-vals items lvl 0 o1)))
-         (strbuf-push-byte! o2 93)))
-      ((ast/VObj fields)
-       (let* (((o1 !strbuf) (strbuf-push-byte! out 123)) ((o2 !strbuf) (e-args fields lvl 0 o1)))
-         (strbuf-push-byte! o2 125)))))
-
-  ;; Appends vs joined by ", ".
-  (def- e-vals ((vs (list ast/GVal)) (lvl i64) (k i64) (out !strbuf)) -> !strbuf
-    (if (null vs)
+  ;; Self-tail-recursive canonical value/argument emitter over explicit ValW stack (O(1) Wasm32 stack).
+  (def- e-val-work ((stk (list ValW)) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (null stk)
       out
-      (e-vals (cdr vs) lvl (fx+ k 1) (e-val (car vs) lvl (if (fx> k 0) (strbuf-push-str! out ", ") out)))))
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WVClose b) (e-val-work rest lvl (strbuf-push-byte! out b)))
+          ((WVList vs k _)
+           (if (null vs) (e-val-work rest lvl out)
+             (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out ", ") out))
+                    (s1 (if (null (cdr vs)) rest (cons (WVList (cdr vs) (fx+ k 1) nil) rest))))
+               (e-val-work (cons (WVVal (car vs) nil) s1) lvl o1))))
+          ((WVArgs as k _)
+           (if (null as) (e-val-work rest lvl out)
+             (let* ((a (car as))
+                    ((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out ", ") out))
+                    ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 (ast/garg-name a)) ": "))
+                    (s1 (if (null (cdr as)) rest (cons (WVArgs (cdr as) (fx+ k 1) nil) rest))))
+               (e-val-work (cons (WVVal (ast/garg-value a) nil) s1) lvl o2))))
+          ((WVVal v _)
+           (match v
+             ((ast/VList items)
+              (let (((o1 !strbuf) (strbuf-push-byte! out 91)))
+                (if (null items) (e-val-work rest lvl (strbuf-push-byte! o1 93))
+                  (e-val-work (cons (WVList items 0 nil) (cons (WVClose 93) rest)) lvl o1))))
+             ((ast/VObj fields)
+              (let (((o1 !strbuf) (strbuf-push-byte! out 123)))
+                (if (null fields) (e-val-work rest lvl (strbuf-push-byte! o1 125))
+                  (e-val-work (cons (WVArgs fields 0 nil) (cons (WVClose 125) rest)) lvl o1))))
+             (_ (e-val-work rest lvl
+                  (match v
+                    ((ast/VVar name) (strbuf-push-str! (strbuf-push-byte! out 36) name))
+                    ((ast/VInt raw) (strbuf-push-str! out raw))
+                    ((ast/VFloat raw) (strbuf-push-str! out raw))
+                    ((ast/VStr val block) (if block (e-block-str val nil lvl out) (e-str val out)))
+                    ((ast/VBool b) (strbuf-push-str! out (if b "true" "false")))
+                    ((ast/VNull) (strbuf-push-str! out "null"))
+                    ((ast/VEnum name) (strbuf-push-str! out name))
+                    (_ out))))))))))
 
-  ;; Appends one `name: value` item.
+  ;; Appends value v at level lvl in O(1) call stack.
+  (def- e-val ((v ast/GVal) (lvl i64) (out !strbuf)) -> !strbuf
+    (e-val-work (list (WVVal v nil)) lvl out))
+
+  ;; Appends one `name: value` item in O(1) call stack.
   (def- e-arg ((a ast/GArg) (lvl i64) (out !strbuf)) -> !strbuf
     (let* (((o1 !strbuf) (strbuf-push-str! out (ast/garg-name a))) ((o2 !strbuf) (strbuf-push-str! o1 ": ")))
       (e-val (ast/garg-value a) lvl o2)))
 
-  ;; Appends `name: value` items joined by ", ".
+  ;; Appends `name: value` items joined by ", " in O(1) call stack.
   (def- e-args ((as (list ast/GArg)) (lvl i64) (k i64) (out !strbuf)) -> !strbuf
-    (if (null as)
-      out
-      (e-args (cdr as) lvl (fx+ k 1) (e-arg (car as) lvl (if (fx> k 0) (strbuf-push-str! out ", ") out)))))
+    (if (null as) out (e-val-work (list (WVArgs as k nil)) lvl out)))
 
   ;; Appends `name: value` items each on its own line at level lvl.
   (def- e-args-lines ((as (list ast/GArg)) (lvl i64) (out !strbuf)) -> !strbuf
@@ -554,12 +645,20 @@
   (def- e-dirs-sp ((ds (list ast/GDir)) (lvl i64) (out !strbuf)) -> !strbuf
     (if (null ds) out (e-dirs ds lvl 0 (strbuf-push-byte! out 32))))
 
-  ;; Appends a type reference.
-  (def- e-type ((ty ast/GType) (out !strbuf)) -> !strbuf
+  ;; Appends closing type suffix bytes (']' or '!') from close onto out.
+  (def- push-bytes ((bs (list i64)) (out !strbuf)) -> !strbuf
+    (if (null bs) out (push-bytes (cdr bs) (strbuf-push-byte! out (car bs)))))
+
+  ;; Self-tail-recursive type emitter collecting closing brackets/bangs on a heap list (O(1) Wasm32 stack).
+  (def- e-type-loop ((ty ast/GType) (close (list i64)) (out !strbuf)) -> !strbuf
     (match ty
-      ((ast/TNamed name) (strbuf-push-str! out name))
-      ((ast/TList of) (let* (((o1 !strbuf) (strbuf-push-byte! out 91)) ((o2 !strbuf) (e-type of o1))) (strbuf-push-byte! o2 93)))
-      ((ast/TNonNull of) (let* (((o1 !strbuf) (e-type of out))) (strbuf-push-byte! o1 33)))))
+      ((ast/TNamed name) (push-bytes close (strbuf-push-str! out name)))
+      ((ast/TList of) (e-type-loop of (cons 93 close) (strbuf-push-byte! out 91)))
+      ((ast/TNonNull of) (e-type-loop of (cons 33 close) out))))
+
+  ;; Appends a type reference in O(1) call stack.
+  (def- e-type ((ty ast/GType) (out !strbuf)) -> !strbuf
+    (e-type-loop ty nil out))
 
   ;; Appends a field's argument list, wrapped one per line past 80 UTF-16 units.
   (def- e-field-args ((alias str) (name str) (args (list ast/GArg)) (lvl i64) (out !strbuf)) -> !strbuf
@@ -572,38 +671,45 @@
       (t (let* (((o1 !strbuf) (strbuf-push-byte! out 40)) ((o2 !strbuf) (e-args args lvl 0 o1)))
            (strbuf-push-byte! o2 41)))))
 
-  ;; Appends one selection at level lvl (fast-paths plain leaf fields without alias/args/dirs/subsel).
-  (def- e-sel ((sel ast/GSel) (lvl i64) (out !strbuf)) -> !strbuf
-    (match sel
-      ((ast/SField alias name args dirs sub)
-       (if (and (fx= (len alias) 0) (null args) (null dirs) (null sub))
-         (strbuf-push-str! out name)
-         (let* (((o2 !strbuf) (strbuf-push-str! (if (fx> (len alias) 0)
-                                                  (strbuf-push-str! (strbuf-push-str! out alias) ": ")
-                                                  out)
-                                name))
-                ((o3 !strbuf) (if (null args) o2 (e-field-args alias name args lvl o2)))
-                ((o4 !strbuf) (if (null dirs) o3 (e-dirs-sp dirs lvl o3))))
-           (if (null sub) o4 (e-selset sub lvl (strbuf-push-byte! o4 32))))))
-      ((ast/SSpread name dirs)
-       (let* (((o1 !strbuf) (strbuf-push-str! out "...")) ((o2 !strbuf) (strbuf-push-str! o1 name)))
-         (if (null dirs) o2 (e-dirs-sp dirs lvl o2))))
-      ((ast/SInline on dirs sub)
-       (let* (((o1 !strbuf) (strbuf-push-str! out "..."))
-              ((o2 !strbuf) (if (fx> (len on) 0) (strbuf-push-str! (strbuf-push-str! o1 " on ") on) o1)))
-         (e-selset sub lvl (strbuf-push-byte! (if (null dirs) o2 (e-dirs-sp dirs lvl o2)) 32))))))
-
-  ;; Appends selections each on its own line at level lvl.
-  (def- e-sels ((sels (list ast/GSel)) (lvl i64) (out !strbuf)) -> !strbuf
-    (if (null sels)
+  ;; Self-tail-recursive canonical selection-set emitter over explicit SelW stack (O(1) Wasm32 stack).
+  (def- e-sel-work ((stk (list SelW)) (out !strbuf)) -> !strbuf
+    (if (null stk)
       out
-      (let* (((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (e-sel (car sels) lvl o1)))
-        (e-sels (cdr sels) lvl o2))))
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WSelClose lvl) (e-sel-work rest (strbuf-push-byte! (nl out lvl) 125)))
+          ((WSels sels lvl _)
+           (if (null sels)
+             (e-sel-work rest out)
+             (let* ((s1 (if (null (cdr sels)) rest (cons (WSels (cdr sels) lvl nil) rest)))
+                    ((o1 !strbuf) (nl out lvl)))
+               (match (car sels)
+                 ((ast/SField alias name args dirs sub)
+                  (if (and (fx= (len alias) 0) (null args) (null dirs) (null sub))
+                    (e-sel-work s1 (strbuf-push-str! o1 name))
+                    (let* (((o2 !strbuf) (strbuf-push-str! (if (fx> (len alias) 0)
+                                                             (strbuf-push-str! (strbuf-push-str! o1 alias) ": ")
+                                                             o1)
+                                           name))
+                           ((o3 !strbuf) (if (null args) o2 (e-field-args alias name args lvl o2)))
+                           ((o4 !strbuf) (if (null dirs) o3 (e-dirs-sp dirs lvl o3))))
+                      (if (null sub)
+                        (e-sel-work s1 o4)
+                        (e-sel-work (cons (WSels sub (fx+ lvl 1) nil) (cons (WSelClose lvl) s1))
+                                    (strbuf-push-byte! (strbuf-push-byte! o4 32) 123))))))
+                 ((ast/SSpread name dirs)
+                  (let (((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 "...") name)))
+                    (e-sel-work s1 (if (null dirs) o2 (e-dirs-sp dirs lvl o2)))))
+                 ((ast/SInline on dirs sub)
+                  (let* (((o2 !strbuf) (strbuf-push-str! o1 "..."))
+                         ((o3 !strbuf) (if (fx> (len on) 0) (strbuf-push-str! (strbuf-push-str! o2 " on ") on) o2))
+                         ((o4 !strbuf) (if (null dirs) o3 (e-dirs-sp dirs lvl o3))))
+                    (e-sel-work (cons (WSels sub (fx+ lvl 1) nil) (cons (WSelClose lvl) s1))
+                                (strbuf-push-byte! (strbuf-push-byte! o4 32) 123))))))))))))
 
-  ;; Appends a `{ ... }` selection block opened at level lvl.
+  ;; Appends a `{ ... }` selection block opened at level lvl in O(1) call stack.
   (def- e-selset ((sels (list ast/GSel)) (lvl i64) (out !strbuf)) -> !strbuf
-    (let* (((o1 !strbuf) (strbuf-push-byte! out 123)) ((o2 !strbuf) (e-sels sels (fx+ lvl 1) o1)) ((o3 !strbuf) (nl o2 lvl)))
-      (strbuf-push-byte! o3 125)))
+    (e-sel-work (list (WSels sels (fx+ lvl 1) nil) (WSelClose lvl)) (strbuf-push-byte! out 123)))
 
   ;; Appends one variable definition.
   (def- e-vardef ((v ast/GVarDef) (out !strbuf)) -> !strbuf
@@ -793,32 +899,52 @@
       ((ast/DInput _ _ _ dirs fields) (and (null fields) (dirs-word? dirs t)))
       ((ast/DDirective _ _ _ _ _) t)))
 
-  ;; Appends a compact value.
-  (def- c-val ((v ast/GVal) (pw bool) (out !strbuf)) -> !strbuf
-    (match v
-      ((ast/VVar name) (strbuf-push-str! (strbuf-push-byte! out 36) name))
-      ((ast/VInt raw) (c-word out pw raw))
-      ((ast/VFloat raw) (c-word out pw raw))
-      ((ast/VStr val block) (let* (((o !strbuf) (c-space out pw))) (if block (e-block-str val t 0 o) (e-str val o))))
-      ((ast/VBool b) (c-word out pw (if b "true" "false")))
-      ((ast/VNull) (c-word out pw "null"))
-      ((ast/VEnum name) (c-word out pw name))
-      ((ast/VList items)
-       (let* (((o1 !strbuf) (strbuf-push-byte! out 91)) ((o2 !strbuf) (c-vals items nil o1))) (strbuf-push-byte! o2 93)))
-      ((ast/VObj fields)
-       (let* (((o1 !strbuf) (strbuf-push-byte! out 123)) ((o2 !strbuf) (c-args fields nil o1))) (strbuf-push-byte! o2 125)))))
-
-  ;; Appends compact list items.
-  (def- c-vals ((vs (list ast/GVal)) (pw bool) (out !strbuf)) -> !strbuf
-    (if (null vs) out (c-vals (cdr vs) (val-word? (car vs)) (c-val (car vs) pw out))))
-
-  ;; Appends compact `name:value` items.
-  (def- c-args ((as (list ast/GArg)) (pw bool) (out !strbuf)) -> !strbuf
-    (if (null as)
+  ;; Self-tail-recursive compact value/argument emitter over explicit ValW stack (O(1) Wasm32 stack).
+  (def- c-val-work ((stk (list ValW)) (out !strbuf)) -> !strbuf
+    (if (null stk)
       out
-      (let* ((a (car as)) ((o1 !strbuf) (c-word out pw (ast/garg-name a))) ((o2 !strbuf) (strbuf-push-byte! o1 58))
-             ((o3 !strbuf) (c-val (ast/garg-value a) nil o2)))
-        (c-args (cdr as) (val-word? (ast/garg-value a)) o3))))
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WVClose b) (c-val-work rest (strbuf-push-byte! out b)))
+          ((WVList vs _ pw)
+           (if (null vs) (c-val-work rest out)
+             (let ((s1 (if (null (cdr vs)) rest (cons (WVList (cdr vs) 0 (val-word? (car vs))) rest))))
+               (c-val-work (cons (WVVal (car vs) pw) s1) out))))
+          ((WVArgs as _ pw)
+           (if (null as) (c-val-work rest out)
+             (let* ((a (car as))
+                    (av (ast/garg-value a))
+                    ((o1 !strbuf) (strbuf-push-byte! (c-word out pw (ast/garg-name a)) 58))
+                    (s1 (if (null (cdr as)) rest (cons (WVArgs (cdr as) 0 (val-word? av)) rest))))
+               (c-val-work (cons (WVVal av nil) s1) o1))))
+          ((WVVal v pw)
+           (match v
+             ((ast/VList items)
+              (let (((o1 !strbuf) (strbuf-push-byte! out 91)))
+                (if (null items) (c-val-work rest (strbuf-push-byte! o1 93))
+                  (c-val-work (cons (WVList items 0 nil) (cons (WVClose 93) rest)) o1))))
+             ((ast/VObj fields)
+              (let (((o1 !strbuf) (strbuf-push-byte! out 123)))
+                (if (null fields) (c-val-work rest (strbuf-push-byte! o1 125))
+                  (c-val-work (cons (WVArgs fields 0 nil) (cons (WVClose 125) rest)) o1))))
+             (_ (c-val-work rest
+                  (match v
+                    ((ast/VVar name) (strbuf-push-str! (strbuf-push-byte! out 36) name))
+                    ((ast/VInt raw) (c-word out pw raw))
+                    ((ast/VFloat raw) (c-word out pw raw))
+                    ((ast/VStr val block) (let (((o !strbuf) (c-space out pw))) (if block (e-block-str val t 0 o) (e-str val o))))
+                    ((ast/VBool b) (c-word out pw (if b "true" "false")))
+                    ((ast/VNull) (c-word out pw "null"))
+                    ((ast/VEnum name) (c-word out pw name))
+                    (_ out))))))))))
+
+  ;; Appends a compact value in O(1) call stack.
+  (def- c-val ((v ast/GVal) (pw bool) (out !strbuf)) -> !strbuf
+    (c-val-work (list (WVVal v pw)) out))
+
+  ;; Appends compact `name:value` items in O(1) call stack.
+  (def- c-args ((as (list ast/GArg)) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null as) out (c-val-work (list (WVArgs as 0 pw)) out)))
 
   ;; Appends a compact parenthesized argument list when non-empty.
   (def- c-paren-args ((as (list ast/GArg)) (out !strbuf)) -> !strbuf
@@ -833,38 +959,53 @@
              ((o3 !strbuf) (c-paren-args (ast/gdir-args (car ds)) o2)))
         (c-dirs (cdr ds) o3))))
 
-  ;; Appends a compact type.
-  (def- c-type ((ty ast/GType) (pw bool) (out !strbuf)) -> !strbuf
+  ;; Self-tail-recursive compact type emitter over explicit closing-byte list (O(1) Wasm32 stack).
+  (def- c-type-loop ((ty ast/GType) (pw bool) (close (list i64)) (out !strbuf)) -> !strbuf
     (match ty
-      ((ast/TNamed name) (c-word out pw name))
-      ((ast/TList of) (let* (((o1 !strbuf) (strbuf-push-byte! out 91)) ((o2 !strbuf) (c-type of nil o1))) (strbuf-push-byte! o2 93)))
-      ((ast/TNonNull of) (let* (((o1 !strbuf) (c-type of pw out))) (strbuf-push-byte! o1 33)))))
+      ((ast/TNamed name) (push-bytes close (c-word out pw name)))
+      ((ast/TList of) (c-type-loop of nil (cons 93 close) (strbuf-push-byte! out 91)))
+      ((ast/TNonNull of) (c-type-loop of pw (cons 33 close) out))))
 
-  ;; Appends one compact selection.
-  (def- c-sel ((sel ast/GSel) (pw bool) (out !strbuf)) -> !strbuf
-    (match sel
-      ((ast/SField alias name args dirs sub)
-       (let* (((o1 !strbuf) (if (fx> (len alias) 0)
-                              (strbuf-push-str! (strbuf-push-byte! (c-word out pw alias) 58) name)
-                              (c-word out pw name)))
-              ((o2 !strbuf) (c-paren-args args o1))
-              ((o3 !strbuf) (c-dirs dirs o2)))
-         (if (null sub) o3 (c-selset sub o3))))
-      ((ast/SSpread name dirs)
-       (let* (((o1 !strbuf) (c-space out pw)) ((o2 !strbuf) (strbuf-push-str! o1 "...")) ((o3 !strbuf) (strbuf-push-str! o2 name)))
-         (c-dirs dirs o3)))
-      ((ast/SInline on dirs sub)
-       (let* (((o1 !strbuf) (c-space out pw)) ((o2 !strbuf) (strbuf-push-str! o1 "..."))
-              ((o3 !strbuf) (if (fx> (len on) 0) (strbuf-push-str! (strbuf-push-str! o2 "on ") on) o2)))
-         (c-selset sub (c-dirs dirs o3))))))
+  ;; Appends a compact type in O(1) call stack.
+  (def- c-type ((ty ast/GType) (pw bool) (out !strbuf)) -> !strbuf
+    (c-type-loop ty pw nil out))
 
-  ;; Appends compact selections.
-  (def- c-sels ((sels (list ast/GSel)) (pw bool) (out !strbuf)) -> !strbuf
-    (if (null sels) out (c-sels (cdr sels) (sel-word? (car sels)) (c-sel (car sels) pw out))))
+  ;; Self-tail-recursive compact selection-set emitter over explicit SelW stack (O(1) Wasm32 stack).
+  (def- c-sel-work ((stk (list SelW)) (out !strbuf)) -> !strbuf
+    (if (null stk)
+      out
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WSelClose _) (c-sel-work rest (strbuf-push-byte! out 125)))
+          ((WSels sels _ pw)
+           (if (null sels)
+             (c-sel-work rest out)
+             (let* ((hd (car sels))
+                    (s1 (if (null (cdr sels)) rest (cons (WSels (cdr sels) 0 (sel-word? hd)) rest))))
+               (match hd
+                 ((ast/SField alias name args dirs sub)
+                  (let* (((o1 !strbuf) (if (fx> (len alias) 0)
+                                         (strbuf-push-str! (strbuf-push-byte! (c-word out pw alias) 58) name)
+                                         (c-word out pw name)))
+                         ((o2 !strbuf) (c-paren-args args o1))
+                         ((o3 !strbuf) (c-dirs dirs o2)))
+                    (if (null sub)
+                      (c-sel-work s1 o3)
+                      (c-sel-work (cons (WSels sub 0 nil) (cons (WSelClose 0) s1)) (strbuf-push-byte! o3 123)))))
+                 ((ast/SSpread name dirs)
+                  (let* (((o1 !strbuf) (c-space out pw))
+                         ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 "...") name)))
+                    (c-sel-work s1 (c-dirs dirs o2))))
+                 ((ast/SInline on dirs sub)
+                  (let* (((o1 !strbuf) (c-space out pw))
+                         ((o2 !strbuf) (strbuf-push-str! o1 "..."))
+                         ((o3 !strbuf) (if (fx> (len on) 0) (strbuf-push-str! (strbuf-push-str! o2 "on ") on) o2))
+                         ((o4 !strbuf) (c-dirs dirs o3)))
+                    (c-sel-work (cons (WSels sub 0 nil) (cons (WSelClose 0) s1)) (strbuf-push-byte! o4 123))))))))))))
 
-  ;; Appends a compact selection set.
+  ;; Appends a compact selection set in O(1) call stack.
   (def- c-selset ((sels (list ast/GSel)) (out !strbuf)) -> !strbuf
-    (let* (((o1 !strbuf) (strbuf-push-byte! out 123)) ((o2 !strbuf) (c-sels sels nil o1))) (strbuf-push-byte! o2 125)))
+    (c-sel-work (list (WSels sels 0 nil) (WSelClose 0)) (strbuf-push-byte! out 123)))
 
   ;; Appends a compact description (a word) when present.
   (def- c-desc ((d ast/GDesc) (pw bool) (out !strbuf)) -> !strbuf
@@ -995,29 +1136,42 @@
       out
       (let* (((o !strbuf) (c-def (car ds) pw prev-open out))) (c-defs (cdr ds) (def-word? (car ds)) (def-open? (car ds)) o))))
 
-  ;; Compact bytes of a value.
-  (def- k-val ((v ast/GVal) (pw bool)) -> i64
-    (match v
-      ((ast/VVar name) (fx+ 1 (len name)))
-      ((ast/VInt raw) (k-word pw raw))
-      ((ast/VFloat raw) (k-word pw raw))
-      ((ast/VStr val block) (fx+ (b01 pw) (k-str val block)))
-      ((ast/VBool b) (fx+ (b01 pw) (if b 4 5)))
-      ((ast/VNull) (fx+ (b01 pw) 4))
-      ((ast/VEnum name) (k-word pw name))
-      ((ast/VList items) (fx+ 2 (k-vals items nil 0)))
-      ((ast/VObj fields) (fx+ 2 (k-args fields nil 0)))))
-
-  ;; Compact bytes of list items.
-  (def- k-vals ((vs (list ast/GVal)) (pw bool) (acc i64)) -> i64
-    (if (null vs) acc (k-vals (cdr vs) (val-word? (car vs)) (fx+ acc (k-val (car vs) pw)))))
-
-  ;; Compact bytes of `name:value` items.
-  (def- k-args ((as (list ast/GArg)) (pw bool) (acc i64)) -> i64
-    (if (null as)
+  ;; Self-tail-recursive compact value/argument byte measurer over explicit ValW stack (O(1) Wasm32 stack).
+  (def- k-val-work ((stk (list ValW)) (acc i64)) -> i64
+    (if (null stk)
       acc
-      (let ((a (car as)))
-        (k-args (cdr as) (val-word? (ast/garg-value a)) (fx+ acc (fx+ (fx+ 1 (k-word pw (ast/garg-name a))) (k-val (ast/garg-value a) nil)))))))
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WVClose _) (k-val-work rest acc))
+          ((WVList vs _ pw)
+           (if (null vs) (k-val-work rest acc)
+             (let ((s1 (if (null (cdr vs)) rest (cons (WVList (cdr vs) 0 (val-word? (car vs))) rest))))
+               (k-val-work (cons (WVVal (car vs) pw) s1) acc))))
+          ((WVArgs as _ pw)
+           (if (null as) (k-val-work rest acc)
+             (let* ((a (car as))
+                    (av (ast/garg-value a))
+                    (s1 (if (null (cdr as)) rest (cons (WVArgs (cdr as) 0 (val-word? av)) rest))))
+               (k-val-work (cons (WVVal av nil) s1) (fx+ acc (fx+ 1 (k-word pw (ast/garg-name a))))))))
+          ((WVVal v pw)
+           (match v
+             ((ast/VVar name) (k-val-work rest (fx+ acc (fx+ 1 (len name)))))
+             ((ast/VInt raw) (k-val-work rest (fx+ acc (k-word pw raw))))
+             ((ast/VFloat raw) (k-val-work rest (fx+ acc (k-word pw raw))))
+             ((ast/VStr val block) (k-val-work rest (fx+ acc (fx+ (b01 pw) (k-str val block)))))
+             ((ast/VBool b) (k-val-work rest (fx+ acc (fx+ (b01 pw) (if b 4 5)))))
+             ((ast/VNull) (k-val-work rest (fx+ acc (fx+ (b01 pw) 4))))
+             ((ast/VEnum name) (k-val-work rest (fx+ acc (k-word pw name))))
+             ((ast/VList items) (k-val-work (if (null items) rest (cons (WVList items 0 nil) rest)) (fx+ acc 2)))
+             ((ast/VObj fields) (k-val-work (if (null fields) rest (cons (WVArgs fields 0 nil) rest)) (fx+ acc 2)))))))))
+
+  ;; Compact bytes of a value in O(1) call stack.
+  (def- k-val ((v ast/GVal) (pw bool)) -> i64
+    (k-val-work (list (WVVal v pw)) 0))
+
+  ;; Compact bytes of `name:value` items in O(1) call stack.
+  (def- k-args ((as (list ast/GArg)) (pw bool) (acc i64)) -> i64
+    (if (null as) acc (k-val-work (list (WVArgs as 0 pw)) acc)))
 
   ;; Compact bytes of an optional parenthesized argument list.
   (def- k-paren-args ((as (list ast/GArg))) -> i64
@@ -1027,27 +1181,46 @@
   (def- k-dirs ((ds (list ast/GDir)) (acc i64)) -> i64
     (if (null ds) acc (k-dirs (cdr ds) (fx+ acc (fx+ (fx+ 1 (len (ast/gdir-name (car ds)))) (k-paren-args (ast/gdir-args (car ds))))))))
 
-  ;; Compact bytes of a type.
-  (def- k-type ((ty ast/GType) (pw bool)) -> i64
-    (match ty ((ast/TNamed name) (k-word pw name)) ((ast/TList of) (fx+ 2 (k-type of nil))) ((ast/TNonNull of) (fx+ 1 (k-type of pw)))))
+  ;; Self-tail-recursive compact byte length of a type reference.
+  (def- k-type-loop ((ty ast/GType) (pw bool) (acc i64)) -> i64
+    (match ty
+      ((ast/TNamed name) (fx+ acc (k-word pw name)))
+      ((ast/TList of) (k-type-loop of nil (fx+ acc 2)))
+      ((ast/TNonNull of) (k-type-loop of pw (fx+ acc 1)))))
 
-  ;; Compact bytes of a selection.
-  (def- k-sel ((sel ast/GSel) (pw bool)) -> i64
-    (match sel
-      ((ast/SField alias name args dirs sub)
-       (fx+ (fx+ (if (fx> (len alias) 0) (fx+ (fx+ 1 (k-word pw alias)) (len name)) (k-word pw name)) (k-paren-args args))
-         (fx+ (k-dirs dirs 0) (if (null sub) 0 (k-selset sub)))))
-      ((ast/SSpread name dirs) (fx+ (fx+ (b01 pw) (fx+ 3 (len name))) (k-dirs dirs 0)))
-      ((ast/SInline on dirs sub)
-       (fx+ (fx+ (fx+ (b01 pw) 3) (if (fx> (len on) 0) (fx+ 3 (len on)) 0)) (fx+ (k-dirs dirs 0) (k-selset sub))))))
+  ;; Compact bytes of a type in O(1) call stack.
+  (def- k-type ((ty ast/GType) (pw bool)) -> i64 (k-type-loop ty pw 0))
 
-  ;; Compact bytes of selections.
-  (def- k-sels ((sels (list ast/GSel)) (pw bool) (acc i64)) -> i64
-    (if (null sels) acc (k-sels (cdr sels) (sel-word? (car sels)) (fx+ acc (k-sel (car sels) pw)))))
+  ;; Self-tail-recursive compact selection-set byte measurer over explicit SelW stack (O(1) Wasm32 stack).
+  (def- k-sel-work ((stk (list SelW)) (acc i64)) -> i64
+    (if (null stk)
+      acc
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((WSelClose _) (k-sel-work rest acc))
+          ((WSels sels _ pw)
+           (if (null sels)
+             (k-sel-work rest acc)
+             (let* ((hd (car sels))
+                    (s1 (if (null (cdr sels)) rest (cons (WSels (cdr sels) 0 (sel-word? hd)) rest))))
+               (match hd
+                 ((ast/SField alias name args dirs sub)
+                  (let ((a1 (fx+ acc (fx+ (fx+ (if (fx> (len alias) 0) (fx+ (fx+ 1 (k-word pw alias)) (len name)) (k-word pw name))
+                                               (k-paren-args args))
+                                          (k-dirs dirs 0)))))
+                    (if (null sub)
+                      (k-sel-work s1 a1)
+                      (k-sel-work (cons (WSels sub 0 nil) s1) (fx+ a1 2)))))
+                 ((ast/SSpread name dirs)
+                  (k-sel-work s1 (fx+ acc (fx+ (fx+ (b01 pw) (fx+ 3 (len name))) (k-dirs dirs 0)))))
+                 ((ast/SInline on dirs sub)
+                  (let ((a1 (fx+ acc (fx+ (fx+ (fx+ (b01 pw) 3) (if (fx> (len on) 0) (fx+ 3 (len on)) 0))
+                                          (k-dirs dirs 0)))))
+                    (k-sel-work (cons (WSels sub 0 nil) s1) (fx+ a1 2))))))))))))
 
-  ;; Compact bytes of a selection set.
+  ;; Compact bytes of a selection set in O(1) call stack.
   (def- k-selset ((sels (list ast/GSel))) -> i64
-    (fx+ 2 (k-sels sels nil 0)))
+    (k-sel-work (list (WSels sels 0 nil)) 2))
 
   ;; Compact bytes of an optional description.
   (def- k-desc ((d ast/GDesc) (pw bool)) -> i64
