@@ -424,9 +424,7 @@
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-i32-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid vpmovsxdq-ym operand in op 171")))
           ((215 216 225 226)
-           (or (xav-check-fpx-inst ins fn-name idx op alen)
-               (if (xav-bopts-fpx-p bopts) nil
-                 (cat fn-name "@" (str idx) ": numeric SIMD opcode requires byte-grounded CPU feature evidence"))))
+           (xav-check-fpx-inst ins fn-name idx op alen))
           ((217 218 219 220 221 222 223 224)
            (xav-check-fpx-inst ins fn-name idx op alen))
           ((172 174 175 176 212 213 249 250 251 252)
@@ -655,6 +653,217 @@
       (if (not (null e))
         e
         (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls strict-p bopts)))))
+
+;; True when `insts` contains any FMA3/F16C opcode (`215`, `216`, `225`, `226`) requiring CPU feature guard proof.
+(def- xav-amir-has-fpx-op-p ((insts list)) -> bool
+  (cond
+    ((null insts) nil)
+    ((let ((op (car (car insts)))) (or (fx= op 215) (fx= op 216) (fx= op 225) (fx= op 226))) t)
+    (t (xav-amir-has-fpx-op-p (cdr insts)))))
+
+;; Read GPR `r`'s 2-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`) from packed mask `rm`.
+(def- xav-fpx-rm-get ((rm i64) (r i64)) -> i64
+  (fxand (fxshr rm (fxshl r 1)) 3))
+
+;; Set GPR `r`'s 2-bit feature-flag tag in packed mask `rm` to `v` (`0..2`).
+(def- xav-fpx-rm-set ((rm i64) (r i64) (v i64)) -> i64
+  (let ((sh (fxshl r 1)))
+    (fxor (fxand rm (fxxor (fxshl 3 sh) 4294967295)) (fxshl v sh))))
+
+;; Clear every GPR in `wmask` from packed 32-bit feature-flag register map `rm`.
+(def- xav-fpx-rm-clr-mask ((rm i64) (wmask i64) (r i64)) -> i64
+  (cond
+    ((or (fx= rm 0) (fx= wmask 0) (fx>= r 16)) rm)
+    ((fx= (fxand wmask 1) 0) (xav-fpx-rm-clr-mask rm (fxshr wmask 1) (fx+ r 1)))
+    (t (xav-fpx-rm-clr-mask (xav-fpx-rm-set rm r 0) (fxshr wmask 1) (fx+ r 1)))))
+
+;; Pointwise intersection of two packed feature-flag register maps `ra` and `rb`.
+(def- xav-fpx-rm-meet ((ra i64) (rb i64) (r i64) (acc i64)) -> i64
+  (cond
+    ((or (fx= ra 0) (fx= rb 0) (fx>= r 16)) acc)
+    (t (let ((va (xav-fpx-rm-get ra r)) (vb (xav-fpx-rm-get rb r)))
+         (xav-fpx-rm-meet ra rb (fx+ r 1) (if (and (fx> va 0) (fx= va vb)) (xav-fpx-rm-set acc r va) acc))))))
+
+;; Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
+(def- xav-fpx-sm-meet ((a map) (b map) (ks list) (acc map)) -> map
+  (if (null ks)
+    acc
+    (let* ((k (car ks)) (va (get a k)) (vb (get b k)))
+      (xav-fpx-sm-meet a b (cdr ks) (if (and (not (null va)) (equal va vb)) (put acc k va) acc)))))
+
+;; Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
+(def- xav-fpx-sm-kill ((sm map) (ks list) (wdisp i64) (acc map)) -> map
+  (if (null ks)
+    acc
+    (let ((d (car ks)))
+      (xav-fpx-sm-kill sm (cdr ks) wdisp
+        (if (and (fx< d (fx+ wdisp 8)) (fx> (fx+ d 8) wdisp)) acc (put acc d (get sm d)))))))
+
+;; True when MIR opcode `op` never modifies EFLAGS on x86-64.
+(def- xav-fpx-keep-flags-p ((op i64)) -> bool
+  (case op ((0 1 2 3 4 5 6 7 14 15 16 17 18 19 79 80 142) t) (else nil)))
+
+;; True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
+(def- xav-fpx-keep-sm-p ((op i64)) -> bool
+  (case op
+    ((0 1 2 4 5 6 7 10 11 12 13 14 15 16 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 76 79 80
+      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 163 215 216 217 218 219 220 221 222 223 224 225 226) t)
+    (else nil)))
+
+;; Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
+(def- xav-amir-fpx-step ((st vec) (ins list)) -> vec
+  (let ((op (car ins)) (gm (at st 0)) (rm (at st 1)) (sm (at st 2)) (cc (at st 3)))
+    (case op
+      (0 st)
+      (16
+       (let* ((d (xav-i1 ins)) (lbl (xav-i2 ins))
+              (fid (cond ((equal lbl "rt_has_avx2_fma") 1) ((equal lbl "rt_has_f16c") 2) (t 0)))
+              (sm1 (if (or (fx= d 4) (fx= d 5)) (map) sm)))
+         (vec gm (xav-fpx-rm-set rm d fid) sm1 cc)))
+      (1
+       (let* ((d (xav-i1 ins)) (s (xav-i2 ins))
+              (sm1 (if (or (fx= d 4) (fx= d 5)) (map) sm)))
+         (vec gm (xav-fpx-rm-set rm d (xav-fpx-rm-get rm s)) sm1 cc)))
+      (3
+       (let ((b (xav-i1 ins)) (disp (xav-i2 ins)) (s (xav-i3 ins)))
+         (if (and (fx= b 5) (fixnump disp))
+           (let* ((v (xav-fpx-rm-get rm s))
+                  (sm0 (if (fx= (map-len sm) 0) sm (xav-fpx-sm-kill sm (map-keys sm) disp (map)))))
+             (vec gm rm (if (fx> v 0) (put sm0 disp v) sm0) cc))
+           (vec gm rm (map) cc))))
+      (2
+       (let* ((d (xav-i1 ins)) (b (xav-i2 ins)) (disp (xav-i3 ins))
+              (v (if (and (fx= b 5) (fixnump disp)) (get-or sm disp 0) 0))
+              (sm1 (if (or (fx= d 4) (fx= d 5)) (map) sm)))
+         (vec gm (xav-fpx-rm-set rm d v) sm1 cc)))
+      (28
+       (let ((r1 (xav-i1 ins)) (r2 (xav-i2 ins)))
+         (vec gm rm sm (if (equal r1 r2) (xav-fpx-rm-get rm r1) 0))))
+      (10
+       (vec gm rm sm (if (equal (xav-i2 ins) 0) (xav-fpx-rm-get rm (xav-i1 ins)) 0)))
+      ((9 59) (vec gm 0 (map) 0))
+      (else
+       (bind (_rm wmask _xr _xw) (xav-amir-rw-masks ins)
+         (let ((rm1 (xav-fpx-rm-clr-mask rm wmask 0))
+               (sm1 (if (and (fx= (fxand wmask 48) 0) (xav-fpx-keep-sm-p op)) sm (map)))
+               (cc1 (if (xav-fpx-keep-flags-p op) cc 0)))
+           (vec gm rm1 sm1 cc1)))))))
+
+;; Meet two MIR feature-guard states `#(gm rm sm cc)` and propagate to instruction index `dst`.
+(def- xav-amir-fpx-prop ((dst i64) (st vec) (states vec) (wl list)) -> (pair vec list)
+  (if (or (fx< dst 0) (fx>= dst (vec-len states)))
+    (cons states wl)
+    (let ((cur (at states dst)))
+      (if (null cur)
+        (cons (vec-set states dst st) (cons dst wl))
+        (let* ((gm (fxand (at cur 0) (at st 0)))
+               (rm (xav-fpx-rm-meet (at cur 1) (at st 1) 0 0))
+               (sm (if (or (fx= (map-len (at cur 2)) 0) (fx= (map-len (at st 2)) 0))
+                     (map) (xav-fpx-sm-meet (at cur 2) (at st 2) (map-keys (at cur 2)) (map))))
+               (cc (if (fx= (at cur 3) (at st 3)) (at cur 3) 0))
+               (jn (vec gm rm sm cc)))
+          (if (equal jn cur) (cons states wl) (cons (vec-set states dst jn) (cons dst wl))))))))
+
+;; Propagate `st` to every target index in `tgts`, returning `(states1 . wl1)`.
+(def- xav-amir-fpx-prop-list ((tgts list) (st vec) (states vec) (wl list)) -> (pair vec list)
+  (if (null tgts)
+    (cons states wl)
+    (let ((r (xav-amir-fpx-prop (car tgts) st states wl)))
+      (xav-amir-fpx-prop-list (cdr tgts) st (car r) (cdr r)))))
+
+;; Collect instruction indices of all jump-table targets listed in `jtbls`.
+(def- xav-amir-fpx-jtbl-idxs (jtbls (l2i map) (acc list)) -> list
+  (if (not (pairp jtbls))
+    acc
+    (let ((jt (car jtbls)))
+      (xav-amir-fpx-jtbl-idxs (cdr jtbls) l2i
+        (if (pairp jt) (xav-amir-fpx-jtbl-lbls (cdr jt) l2i acc) acc)))))
+
+;; Append resolved local indices for one jump table's target label list `lbls`.
+(def- xav-amir-fpx-jtbl-lbls (lbls (l2i map) (acc list)) -> list
+  (if (not (pairp lbls))
+    acc
+    (let ((k (xav-lbl-key (car lbls))))
+      (xav-amir-fpx-jtbl-lbls (cdr lbls) l2i (if (has l2i k) (cons (get l2i k) acc) acc)))))
+
+;; Build label->index map `l2i` over instruction vector `iv[i..n)`.
+(def- xav-amir-fpx-index-lbls ((iv vec) (i i64) (n i64) (l2i map)) -> map
+  (if (fx>= i n)
+    l2i
+    (let ((ins (at iv i)))
+      (xav-amir-fpx-index-lbls iv (fx+ i 1) n
+        (if (fx= (car ins) 0) (put l2i (xav-lbl-key (xav-i1 ins)) i) l2i)))))
+
+;; Collect local label indices whose address is taken via `(15 r lbl)` (conservative extra entries, e.g. catch handlers).
+(def- xav-amir-fpx-extra-entries ((iv vec) (i i64) (n i64) (l2i map) (acc list)) -> list
+  (if (fx>= i n)
+    acc
+    (let ((ins (at iv i)))
+      (if (fx= (car ins) 15)
+        (let ((k (xav-lbl-key (xav-i2 ins))))
+          (xav-amir-fpx-extra-entries iv (fx+ i 1) n l2i (if (has l2i k) (cons (get l2i k) acc) acc)))
+        (xav-amir-fpx-extra-entries iv (fx+ i 1) n l2i acc)))))
+
+;; Fixed-point forward MUST-analysis computing proven CPU-feature guard masks `(rt_has_avx2_fma=1, rt_has_f16c=2)`.
+(def- xav-amir-fpx-wl ((wl list) (iv vec) (n i64) (l2i map) (jt-idxs list) (states vec)) -> vec
+  (if (null wl)
+    states
+    (let* ((i (car wl)) (rem (cdr wl)) (st (at states i)) (ins (at iv i)) (op (car ins))
+           (st1 (xav-amir-fpx-step st ins))
+           (cc0 (at st 3)))
+      (cond
+        ((fx= op 21) (xav-amir-fpx-wl rem iv n l2i jt-idxs states))
+        ((fx= op 7)
+         (let* ((k (xav-lbl-key (xav-i1 ins)))
+                (r (if (has l2i k) (xav-amir-fpx-prop (get l2i k) st1 states rem) (cons states rem))))
+           (xav-amir-fpx-wl (cdr r) iv n l2i jt-idxs (car r))))
+        ((or (fx= op 8) (fx= op 60))
+         (let ((r (xav-amir-fpx-prop-list jt-idxs st1 states rem)))
+           (xav-amir-fpx-wl (cdr r) iv n l2i jt-idxs (car r))))
+        ((or (fx= op 5) (fx= op 6))
+         (let* ((ccs (xav-i1 ins)) (k (xav-lbl-key (xav-i2 ins)))
+                (st-t (if (and (equal ccs "ne") (fx> cc0 0)) (vec (fxor (at st1 0) cc0) (at st1 1) (at st1 2) 0) st1))
+                (st-f (if (and (equal ccs "e") (fx> cc0 0)) (vec (fxor (at st1 0) cc0) (at st1 1) (at st1 2) 0) st1))
+                (r1 (xav-amir-fpx-prop (fx+ i 1) st-f states rem))
+                (r2 (if (has l2i k) (xav-amir-fpx-prop (get l2i k) st-t (car r1) (cdr r1)) r1)))
+           (xav-amir-fpx-wl (cdr r2) iv n l2i jt-idxs (car r2))))
+        ((and (fx= op 9) (xav-trap-label-p (xav-i1 ins)))
+         (xav-amir-fpx-wl rem iv n l2i jt-idxs states))
+        (t
+         (let ((r (xav-amir-fpx-prop (fx+ i 1) st1 states rem)))
+           (xav-amir-fpx-wl (cdr r) iv n l2i jt-idxs (car r))))))))
+
+;; Scan `iv[i..n)` verifying that every `215/216` (FMA3) and `225/226` (F16C) instruction is dominated by its flag guard.
+(def- xav-amir-fpx-check-sites ((iv vec) (states vec) (i i64) (n i64) (fn-name str)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let* ((op (car (at iv i)))
+           (need (cond ((or (fx= op 215) (fx= op 216)) 1) ((or (fx= op 225) (fx= op 226)) 2) (t 0))))
+      (if (fx= need 0)
+        (xav-amir-fpx-check-sites iv states (fx+ i 1) n fn-name)
+        (let* ((st (at states i)) (gm (if (null st) 0 (at st 0))))
+          (if (not (fx= (fxand gm need) 0))
+            (xav-amir-fpx-check-sites iv states (fx+ i 1) n fn-name)
+            (cat fn-name "@" (str i) ": numeric SIMD opcode " (str op) " requires proven "
+                 (if (fx= need 1) "rt_has_avx2_fma" "rt_has_f16c")
+                 " guard or byte-grounded CPU feature evidence")))))))
+
+;; Fill vector `v` from list `xs` starting at index `i`.
+(def- xav-amir-fpx-l2v ((xs list) (v (!vec any)) (i i64)) -> vec
+  (if (null xs) v (xav-amir-fpx-l2v (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+;; Verify MIR-level CPU feature guards for FMA3 (`215`/`216`) and F16C (`225`/`226`) ops when `--image` is not active.
+(def xav-amir-fpx-guard-err ((insts list) (fn-name str) jtbls) -> (? str)
+  (if (not (xav-amir-has-fpx-op-p insts))
+    nil
+    (let* ((n (xav-list-len insts))
+           (iv (xav-amir-fpx-l2v insts (vec-make n nil) 0))
+           (l2i (xav-amir-fpx-index-lbls iv 0 n (map)))
+           (jt-idxs (xav-amir-fpx-jtbl-idxs jtbls l2i nil))
+           (seeds (cons 0 (xav-amir-fpx-extra-entries iv 0 n l2i nil)))
+           (r0 (xav-amir-fpx-prop-list seeds (vec 0 0 (map) 0) (vec-make n nil) nil))
+           (states (xav-amir-fpx-wl (cdr r0) iv n l2i jt-idxs (car r0))))
+      (xav-amir-fpx-check-sites iv states 0 n fn-name))))
 
 ;; RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
 ;; (avoiding a second dispatch into xav-inst-rw-masks on ~90% of instructions).
@@ -2447,6 +2656,13 @@
                   (if (fx= (fxand m0 (xav-bit (nth 2 ins))) 0)
                     (fxand m0 (fxand (fxxor b 65535) 65535))
                     (fxor m0 b))))
+               ((xav-amir-bsx-cmove-p ins prev-ins)
+                (let ((b (xav-bit (nth 2 ins)))
+                      (s (nth 2 prev-ins))
+                      (treg (nth 3 ins)))
+                  (if (fx= (fxand m0 (fxor (xav-bit s) (xav-bit treg))) 0)
+                    (fxand m0 (fxand (fxxor b 65535) 65535))
+                    (fxor m0 b))))
                ((fx= op 76)
                 (let ((d (nth 2 ins)) (s (nth 3 ins)))
                   (if (or (not (fx= (fxand m0 (xav-bit d)) 0)) (not (fx= (fxand m0 (xav-bit s)) 0)))
@@ -2519,6 +2735,14 @@
        (let ((b (xav-bit (nth 1 ins)))
              (e1 (fxand e0 notw)))
          (values (if (fx= (fxand e0 (xav-bit (nth 2 ins))) 0) e1 (fxor e1 b)) 0)))
+      ((xav-amir-bsx-cmove-p ins prev-ins)
+       (let* ((b (xav-bit (nth 2 ins)))
+              (s (nth 2 prev-ins))
+              (treg (nth 3 ins))
+              (e1 (fxand e0 notw))
+              (s-e (not (fx= (fxand e0 (xav-bit s)) 0)))
+              (t-e (not (fx= (fxand e0 (xav-bit treg)) 0))))
+         (values (if t-e (fxor e1 b) e1) (if s-e b 0))))
       ((fx= op 76)
        (let ((b (xav-bit (nth 2 ins))))
          (values (if (fx= (fxand e0 (fxor b (xav-bit (nth 3 ins)))) 0) e0 (fxor e0 b)) 0)))
