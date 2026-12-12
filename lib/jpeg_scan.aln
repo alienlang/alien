@@ -209,15 +209,15 @@
 
   ;; Typed 4-value wrapper over jrefill-fast for --strict-types mvlet checking (refills when bc < need and mk == 0).
   (def- jrefill-lt ((data str) (end i64) (pos i64) (bb i64) (bc i64) (mk i64) (need i64)) -> (values i64 i64 i64 i64)
-    (jrefill-lt data end pos bb bc mk need))
+    (if (and (fx< bc need) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk)))
 
   ;; Typed 5-value wrapper over jrefill-work for --strict-types mvlet checking (refills when bc < need and mk == 0).
   (def- jrefill-work-lt ((data str) (end i64) (pos i64) (bb i64) (bc i64) (mk i64) (rw i64) (need i64)) -> (values i64 i64 i64 i64 i64)
-    (jrefill-work-lt data end pos bb bc mk rw need))
+    (if (and (fx< bc need) (fx= mk 0)) (jrefill-work data end pos bb bc rw) (values pos bb bc mk rw)))
 
   ;; Typed 4-value wrapper over jrefill-fast when mk == 0 regardless of bc.
   (def- jrefill-nomk ((data str) (end i64) (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64)
-    (jrefill-nomk data end pos bb bc mk))
+    (if (fx= mk 0) (jrefill-fast data end pos bb bc) (values pos bb bc mk)))
 
   ;; Stores register bit-reader state (pos, masked bb, bc, mk) and error code err into st[0..3, 5].
   (def- save-bits-err ((st !i64-vec) (pos i64) (bb i64) (bc i64) (mk i64) (err i64)) -> !i64-vec
