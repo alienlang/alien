@@ -24,6 +24,8 @@
           json-canonical-key json-type-name json-floor-int)
   (import result :as res)
   (import jsonpath :as jp)
+  (import jsonpath_text :as jtxt)
+  (import jsonpath_lex :as jlex)
 
   ;; ---------------------------------------------------------------------------
   ;; Error prefixes
@@ -105,15 +107,199 @@
   (def json-patch-apply ((doc jp/JVal) (patch jp/JVal)) -> (res/Result jp/JVal str)
     (json-patch-apply-opts doc patch (default-patch-opts)))
 
-  ;; Applies a patch document atomically under explicit caps.
+  ;; Applies a patch document atomically under explicit caps, using a zero-intermediate-list fast path for clean
+  ;; add/remove/replace patches without ~ escapes and falling back to jsonpath for move/copy/test, escapes, deep paths or errors.
   (def json-patch-apply-opts ((doc jp/JVal) (patch jp/JVal) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
+    (match patch
+      ((jp/JArr xs)
+       (let ((n (len xs)))
+         (cond
+           ((fx= n 0) (res/Ok doc))
+           ((and (fx<= n 256) (fast-ops-ok? xs 0 n))
+            (let* ((mn (jlex/clamp-opt (jp/jpatchopts-max-nodes opts) 10000000))
+                   (md (jlex/clamp-opt (jp/jpatchopts-max-depth opts) 1000000))
+                   (ms (jlex/clamp-opt (jp/jpatchopts-max-steps opts) 1000000000)))
+              (bind ((res-doc jp/JVal) (ok bool)) (fast-apply-loop doc xs 0 n mn md ms)
+                (if ok (res/Ok res-doc) (slow-patch-apply doc patch opts)))))
+           (t (slow-patch-apply doc patch opts)))))
+      (_ (slow-patch-apply doc patch opts))))
+
+  ;; Full jsonpath fallback guaranteeing exact error messages, move/copy/test, escapes and deep O(1)-stack safety.
+  (def- slow-patch-apply ((doc jp/JVal) (patch jp/JVal) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
     (match (jp/jpatch-from-jval patch)
       ((res/Err e) (res/Err (rebrand e)))
       ((res/Ok ops) (rb (jp/jpatch-apply-opts doc ops opts)))))
 
-  ;; Applies typed operations atomically under explicit caps. Uses a zero-zipper direct-slice fast path for
-  ;; unescaped PAdd/PReplace/PRemove operations within depth <= 24, delegating all other cases and any error to
-  ;; jp/jpatch-apply-opts so error messages, caps and RFC 6902 edge cases stay 100% identical.
+  ;; True when every op in xs[i..n) is a well-formed add/remove/replace with a ~-free pointer of depth <= 48.
+  (def- fast-ops-ok? ((xs (vec jp/JVal)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (match (at xs i)
+        ((jp/JObj m)
+         (let ((opv (member-of m "op"))
+               (pv (member-of m "path")))
+           (if (or (null opv) (null pv))
+             nil
+             (let ((mode (match opv
+                           ((jp/JStr s)
+                            (cond ((equal s "add") 0) ((equal s "remove") 1) ((equal s "replace") 2) (t -1)))
+                           (_ -1))))
+               (if (or (fx< mode 0) (and (not (fx= mode 1)) (null (member-of m "value"))))
+                 nil
+                 (match pv
+                   ((jp/JStr p)
+                    (let ((pn (len p)))
+                      (if (and (or (fx= pn 0) (fx= (byte p 0) 47))
+                               (fx< (bytes-find-byte p 0 126) 0))
+                        (fast-ops-ok? xs (fx+ i 1) n)
+                        nil)))
+                   (_ nil)))))))
+        (_ nil))))
+
+  ;; Counts '/' bytes in p starting at pos (capped at 49 so depth > 48 bails immediately).
+  (def- count-slashes ((p str) (pos i64) (cnt i64)) -> i64
+    (if (fx> cnt 48)
+      cnt
+      (let ((k (bytes-find-byte p pos 47)))
+        (if (fx< k 0) cnt (count-slashes p (fx+ k 1) (fx+ cnt 1))))))
+
+  ;; Non-capturing map-fold predicate returning t iff every map value is a scalar (no JArr/JObj).
+  (def- flat-val-step ((ok bool) (_k str) (v jp/JVal)) -> bool
+    (and ok (match v ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t))))
+
+  ;; True when every element of xs[i..n) is a scalar.
+  (def- flat-arr? ((xs (vec jp/JVal)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((match (at xs i) ((jp/JArr _) t) ((jp/JObj _) t) (_ nil)) nil)
+      (t (flat-arr? xs (fx+ i 1) n))))
+
+  ;; Fast node/depth/step budget check for scalars and flat depth-1 containers: (values nodes1 steps1 ok).
+  (def- fast-size-check ((v jp/JVal) (d i64) (nodes i64) (md i64) (steps i64)) -> (values i64 i64 bool)
+    (let ((droom (fx- md d))
+          (room (if (fx< nodes steps) nodes steps)))
+      (if (fx< droom 0)
+        (values nodes steps nil)
+        (match v
+          ((jp/JArr xs)
+           (let ((sz (fx+ 1 (len xs))))
+             (if (or (fx< droom 1) (fx> sz room) (not (flat-arr? xs 0 (len xs))))
+               (values nodes steps nil)
+               (values (fx- nodes sz) (fx- steps sz) t))))
+          ((jp/JObj m)
+           (let ((sz (fx+ 1 (len m))))
+             (if (or (fx< droom 1) (fx> sz room) (not (map-fold flat-val-step t m)))
+               (values nodes steps nil)
+               (values (fx- nodes sz) (fx- steps sz) t))))
+          (_
+           (if (fx< room 1)
+             (values nodes steps nil)
+             (values (fx- nodes 1) (fx- steps 1) t)))))))
+
+  ;; Copies src[lo..hi) into affine dst starting at dst-off.
+  (def- fast-vec-blit ((src (vec jp/JVal)) (lo i64) (hi i64) (dst (!vec jp/JVal)) (dst-off i64)) -> (!vec jp/JVal)
+    (if (fx>= lo hi) dst (fast-vec-blit src (fx+ lo 1) hi (put dst dst-off (at src lo)) (fx+ dst-off 1))))
+
+  ;; Inserts val at index i of xs in one affine vector allocation.
+  (def- fast-vec-ins ((xs (vec jp/JVal)) (i i64) (val jp/JVal)) -> (vec jp/JVal)
+    (let* ((n (len xs))
+           ((d0 (!vec jp/JVal)) (vec-make (fx+ n 1) val))
+           ((d1 (!vec jp/JVal)) (fast-vec-blit xs 0 i d0 0))
+           ((d2 (!vec jp/JVal)) (fast-vec-blit xs i n d1 (fx+ i 1))))
+      d2))
+
+  ;; Removes element at index i of xs in one affine vector allocation.
+  (def- fast-vec-rem ((xs (vec jp/JVal)) (i i64)) -> (vec jp/JVal)
+    (let ((n (len xs)))
+      (if (fx<= n 1)
+        (vec)
+        (let* (((d0 (!vec jp/JVal)) (vec-make (fx- n 1) (at xs 0)))
+               ((d1 (!vec jp/JVal)) (fast-vec-blit xs 0 i d0 0))
+               ((d2 (!vec jp/JVal)) (fast-vec-blit xs (fx+ i 1) n d1 i)))
+          d2))))
+
+  ;; Direct byte-scanned ~-free pointer edit (depth <= 48, zero token-list/Frame/index-string allocs): (values new-v cost ok).
+  (def- fast-ptr-edit ((v jp/JVal) (p str) (pos i64) (pn i64) (mode i64) (val jp/JVal)) -> (values jp/JVal i64 bool)
+    (let ((sl (bytes-find-byte p pos 47)))
+      (if (fx< sl 0)
+        (match v
+          ((jp/JObj m)
+           (let ((tok (sub p pos pn)))
+             (cond
+               ((fx= mode 0) (values (jp/JObj (put m tok val)) 1 t))
+               ((not (has m tok)) (values v 0 nil))
+               ((fx= mode 1) (values (jp/JObj (del m tok)) 1 t))
+               (t (values (jp/JObj (put m tok val)) 1 t)))))
+          ((jp/JArr xs)
+           (let* ((n (len xs))
+                  (idx (jtxt/arr-index-span p pos pn n (fx= mode 0))))
+             (cond
+               ((fx< idx 0) (values v 0 nil))
+               ((fx= mode 0) (values (jp/JArr (fast-vec-ins xs idx val)) (fx+ 1 n) t))
+               ((fx= mode 1) (values (jp/JArr (fast-vec-rem xs idx)) (fx+ 1 n) t))
+               (t (values (jp/JArr (put xs idx val)) (fx+ 1 n) t)))))
+          (_ (values v 0 nil)))
+        (match v
+          ((jp/JObj m)
+           (let* ((tok (sub p pos sl))
+                  (c (member-of m tok)))
+             (if (null c)
+               (values v 0 nil)
+               (bind ((nc jp/JVal) (cost i64) (ok bool)) (fast-ptr-edit c p (fx+ sl 1) pn mode val)
+                 (if ok (values (jp/JObj (put m tok nc)) (fx+ cost 1) t) (values v 0 nil))))))
+          ((jp/JArr xs)
+           (let* ((n (len xs))
+                  (idx (jtxt/arr-index-span p pos sl n nil)))
+             (if (fx< idx 0)
+               (values v 0 nil)
+               (bind ((nc jp/JVal) (cost i64) (ok bool)) (fast-ptr-edit (at xs idx) p (fx+ sl 1) pn mode val)
+                 (if ok (values (jp/JArr (put xs idx nc)) (fx+ cost (fx+ 1 n)) t) (values v 0 nil))))))
+          (_ (values v 0 nil))))))
+
+  ;; Applies pre-validated ~-free add/remove/replace ops xs[i..n) directly with unboxed budget registers.
+  (def- fast-apply-loop ((doc jp/JVal) (xs (vec jp/JVal)) (i i64) (n i64) (nodes i64) (md i64) (steps i64)) -> (values jp/JVal bool)
+    (if (fx>= i n)
+      (values doc t)
+      (match (at xs i)
+        ((jp/JObj m)
+          (let* ((mode
+                   (match (get m "op")
+                     ((jp/JStr s)
+                       (cond
+                         ((fx= (byte s 0) 97) 0)
+                         ((fx= (byte s 2) 109) 1)
+                         (t 2)))
+                     (_ -1)))
+                 (p (match (get m "path") ((jp/JStr s) s) (_ "")))
+                 (pn (len p))
+                 (depth (if (fx= pn 0) 0 (count-slashes p 0 0))))
+            (cond
+              ((fx> depth 48) (values doc nil))
+              ((fx= mode 1)
+               (if (fx= pn 0)
+                 (values doc nil)
+                 (bind ((nd jp/JVal) (cost i64) (ok bool)) (fast-ptr-edit doc p 1 pn 1 (jp/JNull))
+                   (if (or (not ok) (fx> (fx+ cost 1) steps))
+                     (values doc nil)
+                     (fast-apply-loop nd xs (fx+ i 1) n nodes md (fx- steps (fx+ cost 1)))))))
+              (t
+               (let ((val (get m "value")))
+                 (bind ((nodes1 i64) (steps1 i64) (ok1 bool))
+                   (fast-size-check val depth nodes md steps)
+                   (cond
+                     ((not ok1) (values doc nil))
+                     ((fx= pn 0)
+                      (if (fx< steps1 1)
+                        (values doc nil)
+                        (fast-apply-loop val xs (fx+ i 1) n nodes1 md (fx- steps1 1))))
+                     (t
+                      (bind ((nd jp/JVal) (cost i64) (ok2 bool)) (fast-ptr-edit doc p 1 pn mode val)
+                        (if (or (not ok2) (fx> (fx+ cost 1) steps1))
+                          (values doc nil)
+                          (fast-apply-loop nd xs (fx+ i 1) n nodes1 md (fx- steps1 (fx+ cost 1)))))))))))))
+        (_ (values doc nil)))))
+
+  ;; Applies typed operations atomically under explicit caps.
   (def json-patch-apply-ops ((doc jp/JVal) (ops (list jp/JPatchOp)) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
     (let ((mn (jp/jpatchopts-max-nodes opts))
           (md (jp/jpatchopts-max-depth opts))
@@ -301,12 +487,31 @@
   (def json-diff-ops ((a jp/JVal) (b jp/JVal)) -> (res/Result (list jp/JPatchOp) str)
     (res/Ok (reverse (sdiff a b nil 0 0 nil))))
 
+  ;; Encodes a newest-first op list directly into a JArr vector in forward order (zero reverse list allocation).
+  (def- ops-rev-to-jval ((ops (list jp/JPatchOp))) -> jp/JVal
+    (let ((n (length ops)))
+      (if (fx= n 0)
+        (jp/JArr (vec))
+        (jp/JArr (ops-rev-fill ops (fx- n 1) (vec-make n (jp/JNull)) (jp/JStr "add") (jp/JStr "remove") (jp/JStr "replace"))))))
+
+  ;; Writes newest-first ops into affine dst[i..0] reusing shared op-name JStr constants.
+  (def- ops-rev-fill ((ops (list jp/JPatchOp)) (i i64) (dst (!vec jp/JVal))
+                      (ja jp/JVal) (jr jp/JVal) (jp0 jp/JVal)) -> (vec jp/JVal)
+    (if (null ops)
+      (let ((done dst)) done)
+      (let ((obj (jp/JObj (match (car ops)
+                            ((jp/PAdd p v) (map "op" ja "path" (jp/JStr p) "value" v))
+                            ((jp/PRemove p) (map "op" jr "path" (jp/JStr p)))
+                            ((jp/PReplace p v) (map "op" jp0 "path" (jp/JStr p) "value" v))
+                            ((jp/PMove f p) (map "op" (jp/JStr "move") "from" (jp/JStr f) "path" (jp/JStr p)))
+                            ((jp/PCopy f p) (map "op" (jp/JStr "copy") "from" (jp/JStr f) "path" (jp/JStr p)))
+                            ((jp/PTest p v) (map "op" (jp/JStr "test") "path" (jp/JStr p) "value" v))))))
+        (ops-rev-fill (cdr ops) (fx- i 1) (put dst i obj) ja jr jp0))))
+
   ;; Computes the patch document turning a into b in time linear in their sizes; applying it to a reproduces b
   ;; exactly (integer versus float and the sign of zero included).
   (def json-diff ((a jp/JVal) (b jp/JVal)) -> (res/Result jp/JVal str)
-    (match (json-diff-ops a b)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ops) (res/Ok (jp/jpatch-to-jval ops)))))
+    (res/Ok (ops-rev-to-jval (sdiff a b nil 0 0 nil))))
 
   ;; Typed operations of a minimal edit script: a longest-common-subsequence diff of arrays with moves for renamed or
   ;; relocated values (jsonpath's diff; more work than json-diff-ops, shorter patches for reordered arrays).
@@ -337,7 +542,10 @@
     (DfArr (xa (vec jp/JVal)) (xb (vec jp/JVal)) (p i64) (i i64) (m i64) (ma i64) (mb i64)
            (toks (list str)) (plen i64) (depth i64)))
 
-  ;; Diffs a into b directly for depth <= 16 (zero DiffFrame allocations), delegating deeper nesting to sdiff-loop.
+  ;; One changed or nested object entry collected by map-fold during sdiff-obj-fold.
+  (struct ObjCh (add bool) (k str) (av jp/JVal) (bv jp/JVal))
+
+  ;; Diffs a into b directly for depth <= 16 (zero DiffFrame allocations, Wasm32 stack safe), delegating deeper to sdiff-loop.
   (def- sdiff-direct ((a jp/JVal) (b jp/JVal) (toks (list str)) (plen i64) (depth i64)
                       (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
     (if (fx> depth 16)
@@ -346,8 +554,10 @@
         ((jp/JObj ma)
          (match b
            ((jp/JObj mb)
-            (if (eq ma mb) acc
-              (sdiff-obj-direct ma mb b (map-keys mb) toks plen depth 0 acc acc)))
+            (cond
+              ((eq ma mb) acc)
+              ((fx<= (len mb) 64) (sdiff-obj-fold ma mb b toks plen depth acc))
+              (t (sdiff-obj-direct ma mb b (map-keys mb) toks plen depth 0 acc acc))))
            (_ (cons (jp/PReplace (ptr-of toks) b) acc))))
         ((jp/JArr xa)
          (match b
@@ -356,12 +566,101 @@
               ((eq xa xb) acc)
               ((fx> (fx+ plen 24) (ptr-cap)) (replace-op a b toks acc))
               (t (let* ((na (len xa)) (nb (len xb)) (lo (if (fx< na nb) na nb))
-                        (p (prefix xa xb 0 lo)) (sf (suffix xa xb 0 (fx- lo p) na nb))
+                        (p (with-arena (prefix xa xb 0 lo))) (sf (with-arena (suffix xa xb 0 (fx- lo p) na nb)))
                         (ma (fx- (fx- na p) sf)) (mb (fx- (fx- nb p) sf))
                         (m (if (fx< ma mb) ma mb)))
                    (sdiff-arr-direct xa xb p 0 m ma mb toks plen depth acc)))))
            (_ (cons (jp/PReplace (ptr-of toks) b) acc))))
         (_ (replace-op a b toks acc)))))
+
+  ;; Inserts ObjCh x into key-sorted list ys (ascending bytewise key order).
+  (def- ins-objch ((x ObjCh) (ys (list ObjCh))) -> (list ObjCh)
+    (cond
+      ((null ys) (list x))
+      ((fx<= (jtxt/str-cmp (objch-k x) (objch-k (car ys))) 0) (cons x ys))
+      (t (cons (car ys) (ins-objch x (cdr ys))))))
+
+  ;; Sorts a small list of ObjCh items (<= 64) by key ascending.
+  (def- sort-objch ((xs (list ObjCh)) (acc (list ObjCh))) -> (list ObjCh)
+    (if (null xs) acc (sort-objch (cdr xs) (ins-objch (car xs) acc))))
+
+  ;; Inserts string x into ascending bytewise-sorted list ys.
+  (def- ins-str ((x str) (ys (list str))) -> (list str)
+    (cond
+      ((null ys) (list x))
+      ((fx<= (jtxt/str-cmp x (car ys)) 0) (cons x ys))
+      (t (cons (car ys) (ins-str x (cdr ys))))))
+
+  ;; Sorts a small list of strings (<= 64) ascending.
+  (def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (sort-strs (cdr xs) (ins-str (car xs) acc))))
+
+  ;; Applies sorted ObjCh entries, counting added keys (returns (values ops n-add ok)).
+  (def- apply-obj-chs ((chs (list ObjCh)) (toks (list str)) (plen i64) (depth i64)
+                       (nadd i64) (acc (list jp/JPatchOp))) -> (values (list jp/JPatchOp) i64 bool)
+    (if (null chs)
+      (values acc nadd t)
+      (let* ((c (car chs))
+             (k (objch-k c))
+             (kl (fx+ plen (fx+ 1 (esc-len k)))))
+        (cond
+          ((fx> kl (ptr-cap)) (values acc nadd nil))
+          ((objch-add c)
+           (apply-obj-chs (cdr chs) toks plen depth (fx+ nadd 1) (cons (jp/PAdd (ptr-of (cons k toks)) (objch-bv c)) acc)))
+          (t
+           (let ((acc1 (sdiff-direct (objch-av c) (objch-bv c) (cons k toks) kl (fx+ depth 1) acc)))
+             (apply-obj-chs (cdr chs) toks plen depth nadd acc1)))))))
+
+  ;; Emits PRemove ops for sorted removed keys rks: (values ops fits).
+  (def- emit-removed ((rks (list str)) (toks (list str)) (plen i64) (acc (list jp/JPatchOp)))
+                     -> (values (list jp/JPatchOp) bool)
+    (cond
+      ((null rks) (values acc t))
+      ((fx> (fx+ plen (fx+ 1 (esc-len (car rks)))) (ptr-cap)) (values acc nil))
+      (t (emit-removed (cdr rks) toks plen (cons (jp/PRemove (ptr-of (cons (car rks) toks))) acc)))))
+
+  ;; Zero-sort map-fold object diff for objects with <= 64 keys: skips unchanged scalars with zero map-keys/sort/double-get.
+  (def- sdiff-obj-fold ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal)
+                        (toks (list str)) (plen i64) (depth i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (let* ((maxk (fx- (ptr-cap) (fx+ plen 1)))
+           (chs0 (map-fold
+                   (lambda ((cs (list ObjCh)) (k str) (bv jp/JVal)) -> (list ObjCh)
+                     (let ((av (member-of ma k)))
+                       (cond
+                         ((null av) (cons (make-objch t k bv bv) cs))
+                         ((and (fx<= (fxshl (len k) 1) maxk)
+                               (match av
+                                 ((jp/JStr x) (match bv ((jp/JStr y) (or (eq x y) (equal x y))) (_ nil)))
+                                 ((jp/JInt x) (match bv ((jp/JInt y) (fx= x y)) (_ nil)))
+                                 ((jp/JFloat x)
+                                  (match bv
+                                    ((jp/JFloat y)
+                                     (and (f64= x y) (or (not (f64= x 0.0)) (eq (f64< (f64/ 1.0 x) 0.0) (f64< (f64/ 1.0 y) 0.0)))))
+                                    (_ nil)))
+                                 ((jp/JBool x) (match bv ((jp/JBool y) (eq x y)) (_ nil)))
+                                 ((jp/JNull) (match bv ((jp/JNull) t) (_ nil)))
+                                 (_ nil)))
+                          cs)
+                         (t (cons (make-objch nil k av bv) cs)))))
+                   nil mb)))
+      (if (and (null chs0) (fx= (len ma) (len mb)))
+        acc
+        (let ((chs (if (and (pairp chs0) (pairp (cdr chs0))) (sort-objch chs0 nil) chs0)))
+          (bind ((acc1 (list jp/JPatchOp)) (nadd i64) (ok bool)) (apply-obj-chs chs toks plen depth 0 acc)
+            (cond
+              ((not ok) (cons (jp/PReplace (ptr-of toks) b) acc))
+              ((fx= (fx+ (len ma) nadd) (len mb)) acc1)
+              ((fx<= (len ma) 64)
+               (let* ((rks0 (map-fold
+                              (lambda ((rs (list str)) (k str) (_v jp/JVal)) -> (list str)
+                                (if (null (member-of mb k)) (cons k rs) rs))
+                              nil ma))
+                      (rks (if (and (pairp rks0) (pairp (cdr rks0))) (sort-strs rks0 nil) rks0)))
+                 (bind ((acc2 (list jp/JPatchOp)) (ok2 bool)) (emit-removed rks toks plen acc1)
+                   (if ok2 acc2 (cons (jp/PReplace (ptr-of toks) b) acc)))))
+              (t
+               (bind ((acc3 (list jp/JPatchOp)) (ok2 bool)) (removed mb (map-keys ma) toks plen acc1)
+                 (if ok2 acc3 (cons (jp/PReplace (ptr-of toks) b) acc))))))))))
 
   ;; Fast scalar identity check for common unchanged object/array members before allocating pointer tokens.
   (def- scalar-ident? ((a jp/JVal) (b jp/JVal)) -> bool
@@ -508,13 +807,26 @@
          (_ nil)))
       (_ (jp/jval-identical? a b))))
 
-  ;; Zero-alloc memberwise ident? using map-fold (no map-keys list allocation or sort).
+  ;; Zero-alloc memberwise ident? using map-fold with inlined scalar checks (avoids ident-at? call per scalar member).
   (def- obj-ident-fold? ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (depth i64)) -> bool
     (map-fold
       (lambda ((ok bool) (k str) (v jp/JVal)) -> bool
-        (and ok
-             (let ((y (member-of mb k)))
-               (and (not (null y)) (ident-at? v y depth)))))
+        (if (not ok)
+          nil
+          (let ((y (member-of mb k)))
+            (if (null y)
+              nil
+              (match v
+                ((jp/JStr x) (match y ((jp/JStr sy) (or (eq x sy) (equal x sy))) (_ nil)))
+                ((jp/JInt x) (match y ((jp/JInt iy) (fx= x iy)) (_ nil)))
+                ((jp/JFloat x)
+                 (match y
+                   ((jp/JFloat fy)
+                    (and (f64= x fy) (or (not (f64= x 0.0)) (eq (f64< (f64/ 1.0 x) 0.0) (f64< (f64/ 1.0 fy) 0.0)))))
+                   (_ nil)))
+                ((jp/JBool x) (match y ((jp/JBool by) (eq x by)) (_ nil)))
+                ((jp/JNull) (match y ((jp/JNull) t) (_ nil)))
+                (_ (ident-at? v y depth)))))))
       t ma))
 
   ;; Elementwise ident? from i.
@@ -565,18 +877,30 @@
       acc
       (esc-count tok (fx+ i 1) n (fx+ acc (if (or (fx= (byte tok i) 126) (fx= (byte tok i) 47)) 2 1)))))
 
-  ;; The RFC 6901 pointer of tokens toks (innermost first), with single-token fast path avoiding list reverse/strbuf.
-  (def- ptr-of ((toks (list str))) -> str
-    (cond
-      ((null toks) "")
-      ((null (cdr toks))
-       (let ((k (car toks)))
-         (if (and (fx< (bytes-find-byte k 0 126) 0) (fx< (bytes-find-byte k 0 47) 0))
-           (cat "/" k)
-           (strbuf-to-str (esc-push k 0 (len k) (strbuf-push-byte! (strbuf-new (fx+ (len k) 4)) 47))))))
-      (t (strbuf-to-str (ptr-loop (reverse toks) (strbuf-new 32))))))
+  ;; True when a reference token needs no RFC 6901 escaping (no '~' or '/').
+  (def- tok-plain? ((k str)) -> bool
+    (and (fx< (bytes-find-byte k 0 126) 0) (fx< (bytes-find-byte k 0 47) 0)))
 
-  ;; Appends "/" and each escaped token, bulk-copying tokens free of "~" and "/".
+  ;; The RFC 6901 pointer of tokens toks (innermost first), fast-pathing plain 1..3-token pointers without reverse/strbuf.
+  (def- ptr-of ((toks (list str))) -> str
+    (if (null toks)
+      ""
+      (let ((t1 (car toks)) (r1 (cdr toks)))
+        (cond
+          ((null r1) (if (tok-plain? t1) (cat "/" t1) (strbuf-to-str (ptr-loop toks (strbuf-new 32)))))
+          ((null (cdr r1))
+           (let ((t0 (car r1)))
+             (if (and (tok-plain? t0) (tok-plain? t1))
+               (cat "/" t0 "/" t1)
+               (strbuf-to-str (ptr-loop (reverse toks) (strbuf-new 32))))))
+          ((null (cddr r1))
+           (let ((t0 (cadr r1)) (tm (car r1)))
+             (if (and (tok-plain? t0) (tok-plain? tm) (tok-plain? t1))
+               (cat "/" t0 "/" tm "/" t1)
+               (strbuf-to-str (ptr-loop (reverse toks) (strbuf-new 32))))))
+          (t (strbuf-to-str (ptr-loop (reverse toks) (strbuf-new 32))))))))
+
+  ;; Appends "/" and each escaped token.
   (def- ptr-loop ((ts (list str)) (out !strbuf)) -> !strbuf
     (if (null ts) out
       (let ((k (car ts)))
@@ -721,8 +1045,9 @@
       (_ (jp/jval-equal? a b))))
 
   ;; Exact equality: like json-equal? but an integer never equals a float and 0.0 differs from -0.0.
+  ;; Runs inside a short-lived arena so temporary map-fold closures add zero GC pressure.
   (def json-identical? ((a jp/JVal) (b jp/JVal)) -> bool
-    (ident? a b))
+    (with-arena (ident-at? a b 0)))
 
   ;; True for JInt, JBig and JFloat.
   (def json-number? ((v jp/JVal)) -> bool
