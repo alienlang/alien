@@ -367,11 +367,14 @@
              (let ((hit (get local-m sname)))
                (if (null hit)
                  (error (cat "xa-obj-coff-emit: undefined local symbol: " sname))
-                 (let* ((sidx (car hit))
-                        (inl (xa-obj-coff-chk-rel32 (+ (cdr hit) addend) sname))
-                        (pm1 (xa-obj-coff-patch-u32 patch-m off inl)))
-                   (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
-                     (cons (list off sidx rtype) acc))))))))))))
+                 (let ((sidx (car hit))
+                       (want (xa-obj-coff-sec-sym-idx skind)))
+                   (if (not (fx= sidx want))
+                     (error (cat "xa-obj-coff-emit: section mismatch for local symbol: " sname))
+                     (let* ((inl (xa-obj-coff-chk-rel32 (+ (cdr hit) addend) sname))
+                            (pm1 (xa-obj-coff-patch-u32 patch-m off inl)))
+                       (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
+                         (cons (list off sidx rtype) acc))))))))))))))
 
 ;; Resolve .data 64-bit relocations into (relocs . patch-map) for inline COFF ADDR64 patching.
 (def xa-obj-coff-proc-drelocs (drelocs data-sz local-m ext-m patch-m acc)
@@ -396,11 +399,14 @@
          (let ((hit (get local-m sname)))
            (if (null hit)
              (error (cat "xa-obj-coff-emit: undefined local .data symbol: " sname))
-             (let* ((sidx (car hit))
-                    (inl (+ (cdr hit) addend))
-                    (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
-               (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
-                 (cons (list off sidx 1) acc))))))))))
+             (let ((sidx (car hit))
+                   (want (xa-obj-coff-sec-sym-idx skind)))
+               (if (not (fx= sidx want))
+                 (error (cat "xa-obj-coff-emit: section mismatch for local .data symbol: " sname))
+                 (let* ((inl (+ (cdr hit) addend))
+                        (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
+                   (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
+                     (cons (list off sidx 1) acc))))))))))))
 
 ;; Emit a COFF relocation table (prepending NRELOC_OVFL sentinel when count >= 65535).
 (def xa-obj-coff-push-relocs-loop (rels acc)

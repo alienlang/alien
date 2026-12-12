@@ -433,8 +433,10 @@
     (bind (hk1 may1) (xal-iface-header-key "(newtype UserId i64)\n" "0123456789abcdef")
       (bind (hk2 may2) (xal-iface-header-key "(newtype UserId f64)\n" "fedcba9876543210")
         (cond
-          ((not (equal (xal-sig-scanner-ver) "xsg8-scan-v9"))
-           "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9")
+          ((not (equal (xal-sig-scanner-ver) "xsg8-scan-v10"))
+           "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10")
+          ((not (fx= (map-get-or (at (xal-scan-sigs "(def f-rec ((r (!record (:x i64)))) -> i64 1)") 8) "f-rec" 0) 1))
+           "Self-test failed: xal-scan-sigs missed !record uniqueness bit")
           ((not (and (xal-xif-valid-meta-p "(__xa_xif_feat \"t21\")")
                      (null (xal-xif-meta-dup-key "(__xa_xif_feat \"t21\")"))))
            "Self-test failed: t21a feature marker validation or dup key")
