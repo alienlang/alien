@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6315,10 +6315,32 @@ func xaAirR1VdbBlks(blocks []any, b int64, nb int64, m any) any {
 	}
 }
 
-// Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-// and all uses of `ex1`/`ex2` outside `B2`/`B3` lie strictly in blocks dominated by `B3`).
+// True when no predecessor in `ps` lies inside `dom-m` (rejects backedges from `b3`'s dominated subtree into `b2`/`b3`).
 // local
-func xaAirR1L2Find(blocks []any, b int64, nb int64, blkidx any, idom any, lenM any, vdb any) any {
+func xaAirR1L2NoBackP(ps any, domM any) any {
+	if (ps == nil) {
+		return true
+	} else if alHas(domM, alHead(ps)) {
+		return nil
+	} else {
+		return xaAirR1L2NoBackP(alTail(ps), domM)
+	}
+}
+
+// True when block `blk` is neither a loop header, exception handler, nor abnormal instruction-edge target.
+// local
+func xaAirR1L2PlainBlkP(blk any, instTgts any) any {
+	return ((!(blk == nil)) &&
+		(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "loop-header")))) &&
+		(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+		(!(alHas(instTgts, alStr(xaAirBlkName(blk))))))
+}
+
+// Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
+// neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
+// `B2`/`B3` lie strictly in blocks dominated by `B3`).
+// local
+func xaAirR1L2Find(blocks []any, b int64, nb int64, blkidx any, idom any, predsM any, instTgts any, lenM any, vdb any) any {
 	if (b >= nb) {
 		return nil
 	} else {
@@ -6330,7 +6352,7 @@ func xaAirR1L2Find(blocks []any, b int64, nb int64, blkidx any, idom any, lenM a
 			(tm == nil) ||
 			(!(alEqual(alStr(xaAirTermOp(tm)), "br"))) ||
 			alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold"))) {
-			return xaAirR1L2Find(blocks, alWrap((b + 1)), nb, blkidx, idom, lenM, vdb)
+			return xaAirR1L2Find(blocks, alWrap((b + 1)), nb, blkidx, idom, predsM, instTgts, lenM, vdb)
 		} else {
 			last := alVecRef(insts, alWrap((n - 1)))
 			ld := xaAirInstDsts(last)
@@ -6354,7 +6376,8 @@ func xaAirR1L2Find(blocks []any, b int64, nb int64, blkidx any, idom any, lenM a
 			x := func() any { if alTruthy(ok1) { return xaAirVOpArg1(nth(0, la)) }; return nil }()
 			ln := func() any { if alTruthy(ok1) { return xaAirVOpArg1(nth(1, la)) }; return nil }()
 			b2id := func() any { if alTruthy(ok1) { return alGet(blkidx, xaAirVOpArg1(nth(1, tas))) }; return nil }()
-			m2 := func() any { if ((!(b2id == nil)) && (!(b2id == b)) && alTruthy(xaAirR1DomP(b, b2id, idom, nb))) { return xaAirR1L2MatchB2(alVecRef(blocks, b2id), x, ln) }; return nil }()
+			b2 := func() any { if ((!(b2id == nil)) && (!(b2id == b)) && alTruthy(xaAirR1DomP(b, b2id, idom, nb))) { return alVecRef(blocks, b2id) }; return nil }()
+			m2 := func() any { if alTruthy(xaAirR1L2PlainBlkP(b2, instTgts)) { return xaAirR1L2MatchB2(b2, x, ln) }; return nil }()
 			b3id := func() any { if (m2 == nil) { return nil }; return alGet(blkidx, nth(5, m2)) }()
 			b3 := func() any {
 				if ((!(b3id == nil)) &&
@@ -6366,10 +6389,9 @@ func xaAirR1L2Find(blocks []any, b int64, nb int64, blkidx any, idom any, lenM a
 					return nil
 				}
 			}()
-			b3ps := func() any { if (b3 == nil) { return nil }; return xaAirBlkParams(b3) }()
+			b3ps := func() any { if alTruthy(xaAirR1L2PlainBlkP(b3, instTgts)) { return xaAirBlkParams(b3) }; return nil }()
 			m3 := func() any {
-				if ((!(b3 == nil)) &&
-					(xaListLen(b3ps) == 1) &&
+				if ((xaListLen(b3ps) == 1) &&
 					alEqual(alStr(xaAirVDstType(alHead(b3ps))), "i64") &&
 					(alLen(xaAirBlkInsts(b3)) >= 2)) {
 					return xaAirR1L2MatchB3(xaAirBlkInsts(b3), xaAirVDstName(alHead(b3ps)))
@@ -6378,7 +6400,7 @@ func xaAirR1L2Find(blocks []any, b int64, nb int64, blkidx any, idom any, lenM a
 				}
 			}()
 			if (m3 == nil) {
-				return xaAirR1L2Find(blocks, alWrap((b + 1)), nb, blkidx, idom, lenM, vdb)
+				return xaAirR1L2Find(blocks, alWrap((b + 1)), nb, blkidx, idom, predsM, instTgts, lenM, vdb)
 			} else {
 				ml1 := nth(1, m2)
 				k := nth(2, m2)
@@ -6410,67 +6432,77 @@ func xaAirR1L2Find(blocks []any, b int64, nb int64, blkidx any, idom any, lenM a
 													xaAirR1DomP(mdb, b, idom, nb),
 													func() any {
 														return alAnd(
-															((s1 == 1) || (s1 == 2) || (s1 == 4) || (s1 == 8)),
+															xaAirR1L2NoBackP(alGet(predsM, b2id), b3dom),
 															func() any {
 																return alAnd(
-																	(d1 >= 0),
+																	xaAirR1L2NoBackP(alGet(predsM, b3id), b3dom),
 																	func() any {
 																		return alAnd(
-																			(d2 <= 255),
+																			((s1 == 1) || (s1 == 2) || (s1 == 4) || (s1 == 8)),
 																			func() any {
 																				return alAnd(
-																					(!(alTruthy(xaAirSbbBrefUsesAnyP(
-																						xaAirVOpArg2(nth(2, tas)),
-																						alPut(map[any]any{}, xaAirVDstName(alHead(ld)), true),
-																					)))),
+																					(d1 >= 0),
 																					func() any {
 																						return alAnd(
-																							(!(alTruthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(nth(6, m2)), alPut(map[any]any{}, ex1, true))))),
+																							(d2 <= 255),
 																							func() any {
 																								return alAnd(
-																									xaAirSbbNoEscapeP(
-																										blocks,
-																										0,
-																										nb,
-																										alPut(map[any]any{}, b, true),
+																									(!(alTruthy(xaAirSbbBrefUsesAnyP(
+																										xaAirVOpArg2(nth(2, tas)),
 																										alPut(map[any]any{}, xaAirVDstName(alHead(ld)), true),
-																									),
+																									)))),
 																									func() any {
 																										return alAnd(
-																											xaAirSbbNoEscapeP(
-																												blocks,
-																												0,
-																												nb,
-																												alPut(map[any]any{}, b2id, true),
-																												alPut(alPut(alPut(map[any]any{}, nth(0, m2), true), nth(4, ml1), true), nth(4, m2), true),
-																											),
+																											(!(alTruthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(nth(6, m2)), alPut(map[any]any{}, ex1, true))))),
 																											func() any {
 																												return alAnd(
-																													xaAirSbbNoEscapeP(blocks, 0, nb, b2f2, alPut(map[any]any{}, nth(3, m2), true)),
+																													xaAirSbbNoEscapeP(
+																														blocks,
+																														0,
+																														nb,
+																														alPut(map[any]any{}, b, true),
+																														alPut(map[any]any{}, xaAirVDstName(alHead(ld)), true),
+																													),
 																													func() any {
 																														return alAnd(
 																															xaAirSbbNoEscapeP(
 																																blocks,
 																																0,
 																																nb,
-																																alPut(map[any]any{}, b3id, true),
-																																alPut(alPut(map[any]any{}, p2nm, true), nth(4, m3), true),
+																																alPut(map[any]any{}, b2id, true),
+																																alPut(alPut(alPut(map[any]any{}, nth(0, m2), true), nth(4, ml1), true), nth(4, m2), true),
 																															),
 																															func() any {
 																																return alAnd(
-																																	xaAirSbbNoEscapeP(blocks, 0, nb, b3dom, alPut(alPut(map[any]any{}, ex1, true), ex2, true)),
+																																	xaAirSbbNoEscapeP(blocks, 0, nb, b2f2, alPut(map[any]any{}, nth(3, m2), true)),
 																																	func() any {
-																																		return ((!(alTruthy(xaAirSbbInstsUsesAnyP(
-																																				b3tail,
+																																		return alAnd(
+																																			xaAirSbbNoEscapeP(
+																																				blocks,
 																																				0,
-																																				alLen(b3tail),
+																																				nb,
+																																				alPut(map[any]any{}, b3id, true),
 																																				alPut(alPut(map[any]any{}, p2nm, true), nth(4, m3), true),
-																																			)))) &&
-																																			((xaAirBlkTerm(b3) == nil) ||
-																																				(!(alTruthy(xaAirSbbOpsUsesAnyP(
-																																					xaAirTermArgs(xaAirBlkTerm(b3)),
-																																					alPut(alPut(map[any]any{}, p2nm, true), nth(4, m3), true),
-																																				))))))
+																																			),
+																																			func() any {
+																																				return alAnd(
+																																					xaAirSbbNoEscapeP(blocks, 0, nb, b3dom, alPut(alPut(map[any]any{}, ex1, true), ex2, true)),
+																																					func() any {
+																																						return ((!(alTruthy(xaAirSbbInstsUsesAnyP(
+																																								b3tail,
+																																								0,
+																																								alLen(b3tail),
+																																								alPut(alPut(map[any]any{}, p2nm, true), nth(4, m3), true),
+																																							)))) &&
+																																							((xaAirBlkTerm(b3) == nil) ||
+																																								(!(alTruthy(xaAirSbbOpsUsesAnyP(
+																																									xaAirTermArgs(xaAirBlkTerm(b3)),
+																																									alPut(alPut(map[any]any{}, p2nm, true), nth(4, m3), true),
+																																								))))))
+																																					},
+																																				)
+																																			},
+																																		)
 																																	},
 																																)
 																															},
@@ -6504,7 +6536,7 @@ func xaAirR1L2Find(blocks []any, b int64, nb int64, blkidx any, idom any, lenM a
 				if alTruthy(noEsc) {
 					return []any{b, b2id, b3id, x, ln, m2, m3, b3dom}
 				} else {
-					return xaAirR1L2Find(blocks, alWrap((b + 1)), nb, blkidx, idom, lenM, vdb)
+					return xaAirR1L2Find(blocks, alWrap((b + 1)), nb, blkidx, idom, predsM, instTgts, lenM, vdb)
 				}
 			}
 		}
@@ -6763,7 +6795,7 @@ func xaAirR1L2Apply(fn any, blocks []any, nb int64, blkidx any, vt any, lenM any
 		if (o3 == 0) {
 			return sl
 		} else {
-			return xaAirR1PrependVec([]any{alVecRef(i3, 0)}, sl, 0, alLen(sl), []any{alVecRef(i3, 0)})
+			return xaAirR1PrependVec([]any{alVecRef(i3, 0)}, sl, 0, alLen(sl), nil)
 		}
 	}()
 	bj := xaAirR1L2SubstBlk(
@@ -6915,9 +6947,11 @@ func xaAirR1L2Loop(fn any, rounds int64) any {
 			return fn
 		} else {
 			pri := xaAirOptBlksPri(blocks, blkidx)
+			predsM := nth(0, pri)
 			idom := nth(2, pri)
+			instTgts := xaAirDbpInstTgtsBlks(blocks, 0, nb, map[any]any{})
 			vdb := xaAirR1VdbBlks(blocks, 0, nb, map[any]any{})
-			hit := xaAirR1L2Find(blocks, 0, nb, blkidx, idom, lenM, vdb)
+			hit := xaAirR1L2Find(blocks, 0, nb, blkidx, idom, predsM, instTgts, lenM, vdb)
 			if (hit == nil) {
 				return fn
 			} else {

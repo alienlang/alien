@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5017,10 +5017,38 @@ fn xa_air_r1_vdb_blks(blocks: Vec<Val>, b: i64, nb: i64, m: Val) -> Val {
     }
 }
 
-/// Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-/// and all uses of `ex1`/`ex2` outside `B2`/`B3` lie strictly in blocks dominated by `B3`).
+/// True when no predecessor in `ps` lies inside `dom-m` (rejects backedges from `b3`'s dominated subtree into `b2`/`b3`).
 // local
-fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, len_m: Val, vdb: Val) -> Val {
+fn xa_air_r1_l2_no_back_p(ps: Val, dom_m: Val) -> Val {
+    if ps.is_none() {
+        true
+    } else if dom_m.contains_key(head(ps)) {
+        None
+    } else {
+        xa_air_r1_l2_no_back_p(tail(ps), dom_m)
+    }
+}
+
+/// True when block `blk` is neither a loop header, exception handler, nor abnormal instruction-edge target.
+// local
+fn xa_air_r1_l2_plain_blk_p(blk: Val, inst_tgts: Val) -> Val {
+    (
+        (!blk.is_none()) &&
+        (
+            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "loop-header"))))) &&
+            (
+                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))))) &&
+                (!inst_tgts.contains_key(xa_air_blk_name(blk).to_string()))
+            )
+        )
+    )
+}
+
+/// Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
+/// neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
+/// `B2`/`B3` lie strictly in blocks dominated by `B3`).
+// local
+fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, preds_m: Val, inst_tgts: Val, len_m: Val, vdb: Val) -> Val {
     if (b >= nb) {
         None
     } else {
@@ -5032,7 +5060,7 @@ fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, 
             tm.is_none() ||
             (!(xa_air_term_op(tm).to_string() == "br")) ||
             al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold")))) {
-            xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, len_m, vdb)
+            xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, preds_m, inst_tgts, len_m, vdb)
         } else {
             let last = al_vec_ref(insts, al_wrap((n - 1)));
             let ld = xa_air_inst_dsts(last);
@@ -5084,8 +5112,13 @@ fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, 
             let x = (if al_truthy(&(ok1)) { xa_air_v_op_arg1(nth(0, la)) } else { None });
             let ln = (if al_truthy(&(ok1)) { xa_air_v_op_arg1(nth(1, la)) } else { None });
             let b2id = (if al_truthy(&(ok1)) { blkidx.get(xa_air_v_op_arg1(nth(1, tas))) } else { None });
-            let m2 = if ((!b2id.is_none()) && (!(b2id == b)) && al_truthy(&(xa_air_r1_dom_p(b, b2id, idom, nb)))) {
-                xa_air_r1_l2_match_b2(al_vec_ref(blocks, b2id), x, ln)
+            let b2 = if ((!b2id.is_none()) && (!(b2id == b)) && al_truthy(&(xa_air_r1_dom_p(b, b2id, idom, nb)))) {
+                al_vec_ref(blocks, b2id)
+            } else {
+                None
+            };
+            let m2 = if al_truthy(&(xa_air_r1_l2_plain_blk_p(b2, inst_tgts))) {
+                xa_air_r1_l2_match_b2(b2, x, ln)
             } else {
                 None
             };
@@ -5098,9 +5131,12 @@ fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, 
             } else {
                 None
             };
-            let b3ps = (if b3.is_none() { None } else { xa_air_blk_params(b3) });
-            let m3 = if ((!b3.is_none()) &&
-                    (xa_list_len(b3ps) == 1) &&
+            let b3ps = if al_truthy(&(xa_air_r1_l2_plain_blk_p(b3, inst_tgts))) {
+                xa_air_blk_params(b3)
+            } else {
+                None
+            };
+            let m3 = if ((xa_list_len(b3ps) == 1) &&
                     (xa_air_v_dst_type(head(b3ps)).to_string() == "i64") &&
                     (xa_air_blk_insts(b3).len() >= 2)) {
                 xa_air_r1_l2_match_b3(xa_air_blk_insts(b3), xa_air_v_dst_name(head(b3ps)))
@@ -5108,7 +5144,7 @@ fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, 
                 None
             };
             if m3.is_none() {
-                xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, len_m, vdb)
+                xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, preds_m, inst_tgts, len_m, vdb)
             } else {
                 let ml1 = nth(1, m2);
                 let k = nth(2, m2);
@@ -5133,52 +5169,60 @@ fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, 
                         if (d1 == nth(3, m3)) {
                             if (!mdb.is_none()) {
                                 if al_truthy(&(xa_air_r1_dom_p(mdb, b, idom, nb))) {
-                                    if ((s1 == 1) || (s1 == 2) || (s1 == 4) || (s1 == 8)) {
-                                        if (d1 >= 0) {
-                                            if (d2 <= 255) {
-                                                if (!(al_truthy(&(xa_air_sbb_bref_uses_any_p(
-                                                        xa_air_v_op_arg2(nth(2, tas)),
-                                                        map_put(HashMap::new(), xa_air_v_dst_name(head(ld)), true)
-                                                    ))))) {
-                                                    if (!(al_truthy(&(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(nth(6, m2)), map_put(HashMap::new(), ex1, true)))))) {
-                                                        if al_truthy(&(xa_air_sbb_no_escape_p(
-                                                                blocks,
-                                                                0,
-                                                                nb,
-                                                                map_put(HashMap::new(), b, true),
+                                    if al_truthy(&(xa_air_r1_l2_no_back_p(preds_m.get(b2id), b3dom))) {
+                                        if al_truthy(&(xa_air_r1_l2_no_back_p(preds_m.get(b3id), b3dom))) {
+                                            if ((s1 == 1) || (s1 == 2) || (s1 == 4) || (s1 == 8)) {
+                                                if (d1 >= 0) {
+                                                    if (d2 <= 255) {
+                                                        if (!(al_truthy(&(xa_air_sbb_bref_uses_any_p(
+                                                                xa_air_v_op_arg2(nth(2, tas)),
                                                                 map_put(HashMap::new(), xa_air_v_dst_name(head(ld)), true)
-                                                            ))) {
-                                                            if al_truthy(&(xa_air_sbb_no_escape_p(
-                                                                    blocks,
-                                                                    0,
-                                                                    nb,
-                                                                    map_put(HashMap::new(), b2id, true),
-                                                                    map_put(map_put(map_put(HashMap::new(), nth(0, m2), true), nth(4, ml1), true), nth(4, m2), true)
-                                                                ))) {
-                                                                if al_truthy(&(xa_air_sbb_no_escape_p(blocks, 0, nb, b2f2, map_put(HashMap::new(), nth(3, m2), true)))) {
+                                                            ))))) {
+                                                            if (!(al_truthy(&(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(nth(6, m2)), map_put(HashMap::new(), ex1, true)))))) {
+                                                                if al_truthy(&(xa_air_sbb_no_escape_p(
+                                                                        blocks,
+                                                                        0,
+                                                                        nb,
+                                                                        map_put(HashMap::new(), b, true),
+                                                                        map_put(HashMap::new(), xa_air_v_dst_name(head(ld)), true)
+                                                                    ))) {
                                                                     if al_truthy(&(xa_air_sbb_no_escape_p(
                                                                             blocks,
                                                                             0,
                                                                             nb,
-                                                                            map_put(HashMap::new(), b3id, true),
-                                                                            map_put(map_put(HashMap::new(), p2nm, true), nth(4, m3), true)
+                                                                            map_put(HashMap::new(), b2id, true),
+                                                                            map_put(map_put(map_put(HashMap::new(), nth(0, m2), true), nth(4, ml1), true), nth(4, m2), true)
                                                                         ))) {
-                                                                        if al_truthy(&(xa_air_sbb_no_escape_p(blocks, 0, nb, b3dom, map_put(map_put(HashMap::new(), ex1, true), ex2, true)))) {
-                                                                            (
-                                                                                (!(al_truthy(&(xa_air_sbb_insts_uses_any_p(
-                                                                                    b3tail,
+                                                                        if al_truthy(&(xa_air_sbb_no_escape_p(blocks, 0, nb, b2f2, map_put(HashMap::new(), nth(3, m2), true)))) {
+                                                                            if al_truthy(&(xa_air_sbb_no_escape_p(
+                                                                                    blocks,
                                                                                     0,
-                                                                                    b3tail.len(),
+                                                                                    nb,
+                                                                                    map_put(HashMap::new(), b3id, true),
                                                                                     map_put(map_put(HashMap::new(), p2nm, true), nth(4, m3), true)
-                                                                                ))))) &&
-                                                                                (
-                                                                                    xa_air_blk_term(b3).is_none() ||
-                                                                                    (!(al_truthy(&(xa_air_sbb_ops_uses_any_p(
-                                                                                        xa_air_term_args(xa_air_blk_term(b3)),
-                                                                                        map_put(map_put(HashMap::new(), p2nm, true), nth(4, m3), true)
-                                                                                    )))))
-                                                                                )
-                                                                            )
+                                                                                ))) {
+                                                                                if al_truthy(&(xa_air_sbb_no_escape_p(blocks, 0, nb, b3dom, map_put(map_put(HashMap::new(), ex1, true), ex2, true)))) {
+                                                                                    (
+                                                                                        (!(al_truthy(&(xa_air_sbb_insts_uses_any_p(
+                                                                                            b3tail,
+                                                                                            0,
+                                                                                            b3tail.len(),
+                                                                                            map_put(map_put(HashMap::new(), p2nm, true), nth(4, m3), true)
+                                                                                        ))))) &&
+                                                                                        (
+                                                                                            xa_air_blk_term(b3).is_none() ||
+                                                                                            (!(al_truthy(&(xa_air_sbb_ops_uses_any_p(
+                                                                                                xa_air_term_args(xa_air_blk_term(b3)),
+                                                                                                map_put(map_put(HashMap::new(), p2nm, true), nth(4, m3), true)
+                                                                                            )))))
+                                                                                        )
+                                                                                    )
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
                                                                         } else {
                                                                             None
                                                                         }
@@ -5227,7 +5271,7 @@ fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, 
                 if al_truthy(&(no_esc)) {
                     vec![b, b2id, b3id, x, ln, m2, m3, b3dom]
                 } else {
-                    xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, len_m, vdb)
+                    xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, preds_m, inst_tgts, len_m, vdb)
                 }
             }
         }
@@ -5509,7 +5553,7 @@ fn xa_air_r1_l2_apply(fn_: Val, blocks: Vec<Val>, nb: i64, blkidx: Val, vt: Val,
         if (o3 == 0) {
             sl
         } else {
-            xa_air_r1_prepend_vec(vec![i3[0]], sl, 0, sl.len(), vec![i3[0]])
+            xa_air_r1_prepend_vec(vec![i3[0]], sl, 0, sl.len(), None)
         }
     };
     let bj = xa_air_r1_l2_subst_blk(xa_air_mk_blk(
@@ -5618,9 +5662,11 @@ fn xa_air_r1_l2_loop(fn_: Val, rounds: i64) -> Val {
             fn_
         } else {
             let pri = xa_air_opt_blks_pri(blocks, blkidx);
+            let preds_m = nth(0, pri);
             let idom = nth(2, pri);
+            let inst_tgts = xa_air_dbp_inst_tgts_blks(blocks, 0, nb, HashMap::new());
             let vdb = xa_air_r1_vdb_blks(blocks, 0, nb, HashMap::new());
-            let hit = xa_air_r1_l2_find(blocks, 0, nb, blkidx, idom, len_m, vdb);
+            let hit = xa_air_r1_l2_find(blocks, 0, nb, blkidx, idom, preds_m, inst_tgts, len_m, vdb);
             if hit.is_none() {
                 fn_
             } else {
