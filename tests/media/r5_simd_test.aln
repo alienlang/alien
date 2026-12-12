@@ -1056,7 +1056,23 @@
         (chk (fx= (u8-vec-u32-at r19 248) 0) "flt19 neg nblks rejected"))
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 2 d4k 0 d4k 16 d4k 0 24)) "flt20 m2 bad blk")
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 3 d4k 0 d4k 16 d4k 0 24)) "flt20 m3 bad blk")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 20 4 d4k 0 d4k 16 d4k 0 0)) "flt20 bad mode"))
+      (chk-err (lambda () (u8-vec-png-unfilter-row 20 8 d4k 0 d4k 16 d4k 0 0)) "flt20 bad mode")
+      ;; Wave 21 regressions: flt=10/11 bpp=11 direct strip, flt=19 mode=3/4 wrap-free DC + scatter, flt=20 mode=5/6/7 bounds.
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 11 d4k 0 s4k (fxor 0 (fxor (fxshl 17 8) (fxshl 32 24))) s4k 16 32)) "flt10 b11 r1>16")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 11 11 (u8-vec-make 512 0) 32 s4k 0 s4k 96 32)) "flt11 b11 short dst")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 19 4 d4k 0 s4k 0 s4k 0 33)) "flt19 m4 dst OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 20 5 d4k 0 s4k 16 d4k (fxor 0 (fxshl 1 4)) 2)) "flt20 m5 dn>mbw")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 20 7 d4k 1 s4k 1025 s4k 1 0)) "flt20 m7 mbw>1024")
+      ;; flt=19 mode=4 scatter store + OR-refine exact check!
+      (let* (((src4 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 16 0) 0 42) 2 100))
+             ((dst4 !u8-vec) (u8-vec-png-unfilter-row 19 4 (u8-vec-make 256 0) 0 src4 0 src4 0 2))
+             ((src4b !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 16 0) 0 1) 2 0))
+             (dst4b (u8-vec-png-unfilter-row 19 4 dst4 0 src4b 0 src4b 1 2)))
+        (chk (and (fx= (u8-vec-u16-at dst4b 0) 43) (fx= (u8-vec-u16-at dst4b 128) 100)) "flt19 m4 scatter/refine"))
+      ;; w=16 direct-strip flt=10 bpp=11 fallback parity (cnt16 < 16 must return 0 -> exact SW, never enter 8px cpack path!).
+      (let* ((cs16 (u8-vec-make 384 128))
+             (o16 (u8-vec-png-unfilter-row 10 11 (u8-vec-make 768 0) 0 cs16 (fxor 0 (fxor (fxshl 16 8) (fxshl 16 24))) cs16 8 16)))
+        (chk (and (fx= (u8-vec-ref o16 0) 128) (fx= (u8-vec-ref o16 6) 128) (fx= (u8-vec-ref o16 767) 128)) "flt10 b11 w=16 parity")))
     (sha256 (cat (u8->str p7-64s) (u8->str p8-u8) (str u12) c1 c2 c3 c4 c5 c6 c7))))
 
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + GC clone stress and returns deterministic hex digest.

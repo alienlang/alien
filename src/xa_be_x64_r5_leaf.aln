@@ -140,6 +140,54 @@
          (a8 (xa-r5x-vex a7 1 0 1 3 235 3 15 -1)))
     (xa-asm a8 (vmovdqu-my 6 0 3) (add-ri 6 32) (label lbl-d))))
 
+;; Emit 8-pair (16-pixel) fancy h2v2 (9:3:3:1) chroma upsample from [b0-1..b0+8] & [b1-1..b1+8] into 16x i16 in `ymm dst`.
+;; Uses only xmm3..xmm7 as scratch so ymm1 (Cb) stays intact while upsampling ymm2 (Cr).
+(def- xa-r5x-up420-16 (acc dst b0 b1)
+  (let* (;; Load 3x 8 bytes -> 8x u16 in xmm3 (prev), xmm4 (cur), xmm5 (next) for both b0 and b1.
+         ;; s_prev = 3*c0[-1..6] + c1[-1..6] -> xmm3; s_cur -> xmm4; s_next -> xmm5!
+         (a0 (xa-r5x-vmem (xa-r5x-vmem acc 2 0 1 48 3 b0 -1) 2 0 1 48 6 b1 -1))
+         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a0 1 0 0 3 253 7 3 -1) 1 0 0 7 253 7 3 -1) 1 0 0 7 253 3 6 -1))
+         (a2 (xa-r5x-vmem (xa-r5x-vmem a1 2 0 1 48 4 b0 0) 2 0 1 48 6 b1 0))
+         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a2 1 0 0 4 253 7 4 -1) 1 0 0 7 253 7 4 -1) 1 0 0 7 253 4 6 -1))
+         (a4 (xa-r5x-vmem (xa-r5x-vmem a3 2 0 1 48 5 b0 1) 2 0 1 48 6 b1 1))
+         (a5 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4 1 0 0 5 253 7 5 -1) 1 0 0 7 253 7 5 -1) 1 0 0 7 253 5 6 -1))
+         ;; 3*s_cur in xmm6; ev = (3*s_cur + s_prev + 8) >> 4 -> xmm7; od = (3*s_cur + s_next + 7) >> 4 -> xmm6.
+         (a6 (xa-r5x-vex (xa-r5x-vex a5 1 0 0 4 253 6 4 -1) 1 0 0 6 253 6 4 -1))
+         (a7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex a6 1 0 0 6 253 7 3 -1)
+               1 0 2 111 4 4 0) 1 0 0 7 253 7 4 -1) 1 0 0 7 113 2 7 4))
+         (a8 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex a7 1 0 0 6 253 6 5 -1)
+               1 0 2 111 4 4 16) 1 0 0 6 253 6 4 -1) 1 0 0 6 113 2 6 4)))
+    ;; Interleave ev/od -> xmm3 (px 0..7), xmm4 (px 8..15) -> vinserti128 ymm dst, ymm3, xmm4, 1!
+    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a8 1 0 0 7 97 3 6 -1) 1 0 0 7 105 4 6 -1) 3 0 1 3 56 dst 4 1)))
+
+;; Emit 16-pixel 16-bit AVX2 IJG YCbCr->RGB24 body (ymm0=Y u16[16], ymm1=Cb u16[16], ymm2=Cr u16[16], rsi=dp; advances rsi+=48).
+;; Constants: ymm8=128 (i16), ymm9=16384 (i32), ymm10=13173 (i16), ymm11=25297 (i16), ymm12=(-11277,-23401) (i16 pairs),
+;; ymm13=rg0, ymm14=b0, [rsp+64]=rg1(32B), [rsp+96]=b1(32B). Exact bit-for-bit IJG parity!
+(def- xa-r5x-ijg-ycc16-rgb24 (acc)
+  (let* (;; dCb = Cb - 128, dCr = Cr - 128 (16x i16).
+         (a0 (xa-r5x-vex (xa-r5x-vex acc 1 0 1 1 249 1 8 -1) 1 0 1 2 249 2 8 -1))
+         ;; R (16x i16) = Y + dCr + vpmulhrsw(dCr, 13173) -> ymm3.
+         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a0 2 0 1 2 11 3 10 -1) 1 0 1 3 253 3 2 -1) 1 0 1 3 253 3 0 -1))
+         ;; B (16x i16) = Y + dCb + vpmulhrsw(dCb, 25297) -> ymm5.
+         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1 2 0 1 1 11 5 11 -1) 1 0 1 5 253 5 1 -1) 1 0 1 5 253 5 0 -1))
+         ;; G (16x i16): interleave (dCb,dCr) lo/hi -> vpmaddwd(-11277,-23401) + 16384 >> 15 -> vpackssdw -> + Y -> ymm4!
+         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a2
+               1 0 1 1 97 6 2 -1) 1 0 1 1 105 7 2 -1) 1 0 1 6 245 6 12 -1) 1 0 1 7 245 7 12 -1))
+         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
+               1 0 1 6 254 6 9 -1) 1 0 1 7 254 7 9 -1) 1 0 1 6 114 4 6 15) 1 0 1 7 114 4 7 15)
+               1 0 1 6 107 4 7 -1) 1 0 1 4 253 4 0 -1))
+         ;; Pack R/G -> ymm3 ([R0..7,G0..7 | R8..15,G8..15]), B -> ymm5 ([B0..7,B0..7 | B8..15,B8..15]) with auto [0,255] clamp!
+         (a5 (xa-r5x-vex (xa-r5x-vex a4 1 0 1 3 103 3 4 -1) 1 0 1 5 103 5 5 -1))
+         ;; 256-bit vpshufb RGB24 interleave: ymm6=[bytes 0..15 | bytes 24..39], ymm3=[bytes 16..23 | bytes 40..47]!
+         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5 2 0 1 3 0 6 13 -1) 2 0 1 5 0 7 14 -1) 1 0 1 6 235 6 7 -1))
+         (a7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm a6 (vmovdqu-ym 4 4 64) (vmovdqu-ym 7 4 96))
+               2 0 1 3 0 3 4 -1) 2 0 1 5 0 5 7 -1) 1 0 1 3 235 3 5 -1))
+         ;; Store 48 bytes: [rsi+0..15]=xmm6, [rsi+16..23]=xmm3, [rsi+24..39]=hi(ymm6), [rsi+40..47]=hi(ymm3)!
+         (a8 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a7
+               1 0 2 127 6 6 0) 1 0 1 214 3 6 16) 3 0 1 0 57 6 4 1) 1 0 2 127 4 6 24)
+               3 0 1 0 57 3 7 1) 1 0 1 214 7 6 40)))
+    (xa-asm a8 (add-ri 6 48))))
+
 ;; Emit 4-pair fancy h2v2 (9:3:3:1) chroma upsample from [b0-1] and [b1-1] into 8x i32 in `ymm dst`.
 ;; Uses only xmm3..xmm7 as scratch so ymm1 (Cb) stays intact while upsampling ymm2 (Cr).
 (def- xa-r5x-up420-8 (acc dst b0 b1)
@@ -198,11 +246,62 @@
                (cmp-ri 7 9) (jcc "ne" "Lr5c_ycc_chk")
                (cmp-ri 9 5) (jcc "e" "Lr5c_vp8_yuv")
                (label "Lr5c_ycc_chk")
-               (cmp-ri 9 3) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 4) (jcc "ne" 28)
+               (cmp-ri 9 3) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 4) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 11) (jcc "ne" 28)
                (label "Lr5c_ycc_ok")
-               (push 3) (push 12) (push 13) (push 14) (sub-ri 4 72)))
+               (push 3) (push 12) (push 13) (push 14) (sub-ri 4 136)
+               ;; Save raw fbm (r11<<8) at [rsp+128] for bpp=11 direct-strip cw/dmode decode.
+               (mov-rr 0 11) (shl-ri 0 8) (mov-mr 4 128 0)))
+         ;; Fast 16-pixel-per-iter 16-bit AVX2 path for flt 10 bpp=3 (packed cpack) or bpp=11 (direct strip: fbm>>12=dmode, fbm>>16=cw).
+         (c0b (xa-asm c0
+                (cmp-ri 7 10) (jcc "ne" "Lr5c_8px_init")
+                (cmp-ri 9 3) (jcc "e" "Lr5c_16_ok")
+                (cmp-ri 9 11) (jcc "ne" "Lr5c_8px_init")
+                (label "Lr5c_16_ok")
+                ;; cw = (rb+1)>>1; cnt16 = min(((cw-2)&~7)*2, (rb-4)&~15); fallback to 8px if cnt16 < 16!
+                (mov-rr 3 8) (add-ri 3 1) (shr-ri 3 1)
+                (mov-rr 11 3) (sub-ri 11 2) (cmp-ri 11 8) (jcc "l" "Lr5c_8px_init")
+                (and-ri 11 -8) (shl-ri 11 1)
+                (mov-rr 0 8) (sub-ri 0 4) (cmp-ri 0 16) (jcc "l" "Lr5c_8px_init")
+                (and-ri 0 -16) (cmp-rr 0 11) (cmovcc "l" 11 0) (mov-rr 14 11)))
+         ;; Materialize 16-bit constants: ymm8=128(i16), ymm9=16384(i32), ymm10=13173(i16), ymm11=25297(i16),
+         ;; ymm12=(-11277,-23401), ymm13=rg0, ymm14=b0, [rsp+0]=8(i16), [rsp+16]=7(i16), [rsp+64]=rg1(32B), [rsp+96]=b1(32B).
+         (c0c (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32
+                (xa-r5x-st32s (xa-r5x-st32s c0b 0 0 '(524296 524296 524296 524296))
+                  0 16 '(458759 458759 458759 458759))
+                8 0 (xa-r5x-p16 128 128)) 9 0 16384) 10 0 (xa-r5x-p16 13173 13173)) 11 0 (xa-r5x-p16 25297 25297)) 12 0 (xa-r5x-p16 -11277 -23401)))
+         (c0d (xa-r5x-vex (xa-r5x-vmem (xa-r5x-st32s c0c 0 32 '(25167872 167936009 -2146761856 92277764))
+                1 0 2 111 13 4 32) 3 0 1 13 56 13 13 1))
+         (c0e (xa-r5x-vex (xa-r5x-vmem (xa-r5x-st32s c0d 0 32 '(-2147450752 -2139094656 58753026 -2147188608))
+                1 0 2 111 14 4 32) 3 0 1 14 56 14 14 1))
+         (c0f (xa-asm (xa-r5x-vex (xa-r5x-vmem (xa-r5x-st32s c0e 0 64 '(235307021 -2146498688 -2139062144 -2139062144))
+                1 0 2 111 0 4 64) 3 0 1 0 56 0 0 1) (vmovdqu-my 4 64 0)))
+         (c0g (xa-asm (xa-r5x-vex (xa-r5x-vmem (xa-r5x-st32s c0f 0 96 '(-2139093632 125861894 -2139062144 -2139062144))
+                1 0 2 111 0 4 96) 3 0 1 0 56 0 0 1) (vmovdqu-my 4 96 0)
+                (add-ri 2 2) (add-ri 6 6) (add-ri 1 1)
+                (cmp-ri 9 11) (jcc "e" "Lr5c_16_dir")
+                (mov-rr 10 1) (add-rr 10 3)
+                (mov-rr 12 10) (add-rr 12 3) (mov-rr 13 12) (add-rr 13 3)
+                (jmp "Lr5c_420_16lp")
+                ;; Direct-strip mode (bpp=11): r1=cb0+1, r0=fbm_raw in [rsp+128]; cw_st = r0>>16, dmode = (r0>>12)&3 (0:0, 1:+cw, 2:-cw).
+                (label "Lr5c_16_dir")
+                (mov-rm 0 4 128) (mov-rr 3 0) (shr-ri 3 16)
+                (mov-rr 12 3) (shl-ri 12 3) (add-rr 12 1)
+                (shr-ri 0 12) (and-ri 0 3)
+                (mov-rr 10 1) (mov-rr 13 12)
+                (cmp-ri 0 1) (jcc "ne" "Lr5c_16_dm2") (add-rr 10 3) (add-rr 13 3) (jmp "Lr5c_420_16lp")
+                (label "Lr5c_16_dm2")
+                (cmp-ri 0 2) (jcc "ne" "Lr5c_420_16lp") (sub-rr 10 3) (sub-rr 13 3)
+                (label "Lr5c_420_16lp")))
+         ;; Upsample 8 Cb pairs -> ymm1 (16 i16), 8 Cr pairs -> ymm2 (16 i16), load 16 Y -> ymm0 (16 i16), convert+store 48B!
+         (c0h (xa-asm (xa-r5x-ijg-ycc16-rgb24
+                        (xa-r5x-vmem (xa-r5x-up420-16 (xa-r5x-up420-16 c0g 1 1 10) 2 12 13) 2 1 1 48 0 2 0))
+                (add-ri 2 16) (add-ri 1 8) (add-ri 10 8) (add-ri 12 8) (add-ri 13 8)
+                (sub-ri 11 16) (jcc "ne" "Lr5c_420_16lp")
+                (mov-rr 0 14) (jmp "Lr5c_done")
+                (label "Lr5c_8px_init")
+                (cmp-ri 9 11) (jcc "e" "Lr5c_zero")))
          (c1 (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32
-               (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32 c0
+               (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32 c0h
                  8 0 128) 9 0 32768) 10 0 91881) 11 0 -22554)
                12 0 -46802) 13 0 116130) 14 0 255))
          ;; Materialize ymm15: 0xFF000000 for bpp=4, or RGB24 compact vpshufb mask for bpp=3.
@@ -243,51 +342,67 @@
          (c9 (xa-asm c8 (add-ri 2 8) (add-ri 1 4) (add-ri 10 4) (add-ri 12 4) (add-ri 13 4)
                (sub-ri 11 8) (jcc "ne" "Lr5c_420_lp") (mov-rr 0 14) (jmp "Lr5c_done")
                (label "Lr5c_zero") (xor-rr 0 0)
-               (label "Lr5c_done") (vzeroupper) (add-ri 4 72) (pop 14) (pop 13) (pop 12) (pop 3) (jmp 29))))
+               (label "Lr5c_done") (vzeroupper) (add-ri 4 136) (pop 14) (pop 13) (pop 12) (pop 3) (jmp 29))))
     c9))
 
-;; Emit 8-pixel RGB24 -> (Y in [ydst], Cb in ymm6, Cr in ymm7) using constants ymm8..15 and masks [rsp+0..95].
+;; Emit 8-pixel RGB24 -> (Y in [ydst], Cb in ymm6, Cr in ymm7) using 4x 16-bit AVX2 vpmaddwd (2x faster than 8x vpmulld!).
+;; Constants: ymm8=(19595,5703), ymm9=(7471,32767), ymm10=(-11059,-21709), ymm11=(-27439,-5329),
+;; ymm12=32768, ymm13=8421375; masks [rsp+0..95].
 (def- xa-r5x-rgb8-to-ycc (acc src ydst)
-  (let* (;; Load 24B RGB: xmm0=[src+0..15], xmm1=[src+16..23]; deinterleave R/G/B -> ymm3/ymm4/ymm5 (8x i32).
+  (let* (;; Load 24B RGB: xmm0=[src+0..15], xmm1=[src+16..23]; deinterleave R/G/B -> xmm3/xmm4/xmm5 (8x i16 via vpmovzxbw!).
          (a0 (xa-r5x-vmem (xa-r5x-vmem acc 1 0 2 111 0 src 0) 1 0 2 126 1 src 16))
          (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a0
                1 0 2 111 2 4 0) 2 0 0 0 0 3 2 -1) 1 0 2 111 2 4 16) 2 0 0 1 0 4 2 -1)
-               1 0 0 3 235 3 4 -1) 2 0 1 0 49 3 3 -1))
+               1 0 0 3 235 3 4 -1) 2 0 0 0 48 3 3 -1))
          (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a1
                1 0 2 111 2 4 32) 2 0 0 0 0 4 2 -1) 1 0 2 111 2 4 48) 2 0 0 1 0 5 2 -1)
-               1 0 0 4 235 4 5 -1) 2 0 1 0 49 4 4 -1))
+               1 0 0 4 235 4 5 -1) 2 0 0 0 48 4 4 -1))
          (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a2
                1 0 2 111 2 4 64) 2 0 0 0 0 5 2 -1) 1 0 2 111 2 4 80) 2 0 0 1 0 6 2 -1)
-               1 0 0 5 235 5 6 -1) 2 0 1 0 49 5 5 -1))
-         ;; Y = (19595*R + 38470*G + 7471*B + 32768) >> 16 -> pack 8 u8 -> vmovq [ydst].
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
-               2 0 1 3 64 0 8 -1) 2 0 1 4 64 1 9 -1) 2 0 1 5 64 2 10 -1)
-               1 0 1 0 254 0 1 -1) 1 0 1 0 254 0 2 -1) 1 0 1 0 254 0 11 -1) 1 0 1 0 114 2 0 16))
+               1 0 0 5 235 5 6 -1) 2 0 0 0 48 5 5 -1))
+         ;; Interleave 8x i16 pairs into 256-bit ymm: ymm14=(R,G), ymm15=(B,G), ymm2=(G,B)!
+         (ap (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 a3 14 3 4 0) 15 5 4 0) 2 4 5 0))
+         ;; Y = (vpmaddwd(RG, (19595,5703)) + vpmaddwd(BG, (7471,32767)) + 32768) >> 16 -> pack 8 u8 -> vmovq [ydst]!
+         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex ap
+               1 0 1 14 245 0 8 -1) 1 0 1 15 245 1 9 -1)
+               1 0 1 0 254 0 1 -1) 1 0 1 0 254 0 12 -1) 1 0 1 0 114 2 0 16))
          (a5 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4
                2 0 1 0 43 0 0 -1) 3 1 1 0 0 0 0 216) 1 0 0 0 103 0 0 -1) 1 0 1 214 0 ydst 0))
-         ;; Cb = (-11059*R - 21709*G + (B<<15) + 8421375) >> 16 -> ymm6.
-         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5
-               2 0 1 3 64 6 12 -1) 2 0 1 4 64 1 13 -1) 1 0 1 2 114 6 5 15)
-               1 0 1 6 254 6 1 -1) 1 0 1 6 254 6 2 -1) 1 0 1 6 254 6 14 -1) 1 0 1 6 114 2 6 16))
-         ;; Cr = ((R<<15) - 27439*G - 5329*B + 8421375) >> 16 -> ymm7 (uses ymm15=-27439, [rsp+176]=-5329).
-         (a7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-asm a6 (vmovdqu-ym 2 4 176))
-               1 0 1 7 114 6 3 15) 2 0 1 4 64 1 15 -1) 2 0 1 5 64 2 2 -1)
-               1 0 1 7 254 7 1 -1) 1 0 1 7 254 7 2 -1) 1 0 1 7 254 7 14 -1) 1 0 1 7 114 2 7 16)))
+         ;; Cb = (vpmaddwd(RG, (-11059,-21709)) + (B<<15) + 8421375) >> 16 -> ymm6 (1 vpmaddwd!).
+         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5
+               1 0 1 14 245 6 10 -1) 2 0 1 0 51 1 5 -1) 1 0 1 1 114 6 1 15)
+               1 0 1 6 254 6 1 -1) 1 0 1 6 254 6 13 -1) 1 0 1 6 114 2 6 16))
+         ;; Cr = (vpmaddwd(GB, (-27439,-5329)) + (R<<15) + 8421375) >> 16 -> ymm7 (1 vpmaddwd!).
+         (a7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a6
+               1 0 1 2 245 7 11 -1) 2 0 1 0 51 1 3 -1) 1 0 1 1 114 6 1 15)
+               1 0 1 7 254 7 1 -1) 1 0 1 7 254 7 13 -1) 1 0 1 7 114 2 7 16)))
     a7))
 
 ;; Emit fused AVX2 flt 11 (RGB24 pair -> Y0, Y1, h2v2 Cb, h2v2 Cr with IJG +1/+2 bias).
 (def- xa-r5x-color-rgb420-onto (acc)
   (let* ((a0 (xa-asm acc (label "Lr5c_rgb420")
                (mov-rr 0 11) (and-ri 0 15) (cmp-ri 0 2) (jcc "ne" 28)
-               (cmp-ri 9 3) (jcc "ne" 28)
+               (cmp-ri 9 3) (jcc "e" "Lr5c_rgb420_ok")
+               (cmp-ri 9 11) (jcc "ne" 28)
+               (label "Lr5c_rgb420_ok")
                (cmp-ri 8 8) (jcc "b" 28)
                (push 3) (push 12) (push 13) (push 14) (sub-ri 4 216)
-               ;; Masks [rsp+0..95] + [1,2,1,2] bias [rsp+96..111]; ymm8..15 constants + [rsp+176]=-5329.
-               (mov-rr 14 8) (and-ri 14 -8) (mov-rr 11 14)
+               (mov-rr 14 8) (and-ri 14 -8)
+               (cmp-ri 9 11) (jcc "e" "Lr5c_rgb420_dir")
+               (mov-rr 11 14)
                (mov-rr 10 6) (add-rr 10 8)
                (mov-rr 12 10) (add-rr 12 8)
-               (mov-rr 0 8) (shr-ri 0 1) (mov-rr 13 12) (add-rr 13 0)))
+               (mov-rr 0 8) (shr-ri 0 1) (mov-rr 13 12) (add-rr 13 0)
+               (jmp "Lr5c_rgb420_c")
+               (label "Lr5c_rgb420_dir")
+               (mov-rr 3 11) (shr-ri 3 8)
+               (mov-rr 0 11) (shr-ri 0 4) (and-ri 0 7)
+               (mov-rr 10 6) (add-rr 10 3)
+               (mov-ri 12 16) (sub-rr 12 0) (sub-rr 12 0) (imul-rr 12 3) (add-rr 12 6)
+               (mov-rr 13 3) (shr-ri 13 1) (imul-rr 13 0) (add-rr 12 13)
+               (mov-rr 13 3) (shl-ri 13 2) (add-rr 13 12)
+               (mov-rr 11 14)
+               (label "Lr5c_rgb420_c")))
          (a1 (xa-r5x-st32s (xa-r5x-st32s (xa-r5x-st32s (xa-r5x-st32s (xa-r5x-st32s (xa-r5x-st32s
                (xa-r5x-st32s a0
                  0 0  '(151388928 2155876108 2155905152 2155905152))
@@ -298,10 +413,11 @@
                  0 80 '(2155905152 117703040 2155905152 2155905152))
                  0 96 '(1 2 1 2)))
          (a2 (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32
-               (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32 (xa-r5x-vsplat32 a1
-                 8 0 19595) 9 0 38470) 10 0 7471) 11 0 32768)
-               12 0 -11059) 13 0 -21709) 14 0 8421375) 15 0 -27439))
-         (a3 (xa-asm (xa-r5x-vsplat32 a2 2 0 -5329) (vmovdqu-my 4 176 2) (label "Lr5c_rgb420_lp")))
+               (xa-r5x-vsplat32 (xa-r5x-vsplat32 a1
+                 8 0 (xa-r5x-p16 19595 5703)) 9 0 (xa-r5x-p16 7471 32767))
+                 10 0 (xa-r5x-p16 -11059 -21709)) 11 0 (xa-r5x-p16 -27439 -5329))
+                 12 0 32768) 13 0 8421375))
+         (a3 (xa-asm a2 (label "Lr5c_rgb420_lp")))
          ;; Row 0 -> Y0 at [rsi], save Cb0=[rsp+112], Cr0=[rsp+144]; Row 1 -> Y1 at [r10], Cb1=ymm6, Cr1=ymm7.
          (a4 (xa-asm (xa-r5x-rgb8-to-ycc a3 2 6) (vmovdqu-my 4 112 6) (vmovdqu-my 4 144 7)))
          (a5 (xa-asm (xa-r5x-rgb8-to-ycc a4 1 10) (vmovdqu-ym 0 4 112) (vmovdqu-ym 1 4 144)))
@@ -717,18 +833,69 @@
                (mov-ri 0 1) (jmp 29))))
     a4))
 
+;; Emit 15-diagonal pure-VEX in-register 8x8 i16 Zigzag from xmm0..xmm7 (rows 0..7) -> [rsp+0..127]
+;; AND builds the exact 64-bit zigzag nonzero bitmask directly into r5(rbp) IN REGISTERS (ZERO [rsp] readback = ZERO store-forwarding stall!).
+;; Expects rev16 vpshufb mask [14,15,12,13,...,0,1] at [rsp+rev-off] (16B). Clobbers xmm0..xmm15, rax(0), rcx(1), rdx(2), r5(rbp).
+(def- xa-r5x-zz16-store (acc rev-off)
+  (let* ((a0 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
+               3 0 0 1 15 1 1 14) 3 0 0 2 15 2 2 12) 3 0 0 3 15 3 3 10)
+               3 0 0 4 15 4 4 8) 3 0 0 5 15 5 5 6) 3 0 0 6 15 6 6 4) 3 0 0 7 15 7 7 2))
+         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+               (xa-r5x-vmem (xa-r5x-tr8x8-reg a0) 1 0 2 111 15 4 rev-off)
+               2 0 0 0 0 0 15 -1) 2 0 0 4 0 4 15 -1) 2 0 0 8 0 8 15 -1) 2 0 0 10 0 10 15 -1))
+         ;; Build 64-bit zigzag nonzero mask directly into r5(rbp) from diag0..7 (xmm 0,2,4,6,8,9,10,11) BEFORE storing!
+         ;; 4 pairs: p01=(m1<<8)|m0, p23=(m3<<8)|m2, p45=(m5<<8)|m4, p67=(m7<<8)|m6. Zero [rsp] load!
+         (m0 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
+               1 0 0 15 239 15 15 -1) 1 0 0 0 117 12 15 -1) 1 0 0 2 117 13 15 -1)
+               1 0 0 12 99 12 13 -1) 1 0 0 0 215 0 12 -1)
+               (xor-ri 0 65535)
+               (mov-rr 5 0) (shr-ri 5 7) (and-ri 5 7)
+               (mov-rr 2 0) (and-ri 2 127) (shl-ri 2 36) (or-rr 5 2)
+               (shr-ri 0 10) (shl-ri 0 43) (or-rr 5 0)))
+         (m1 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex m0
+               1 0 0 4 117 12 15 -1) 1 0 0 6 117 13 15 -1)
+               1 0 0 12 99 12 13 -1) 1 0 0 0 215 0 12 -1)
+               (xor-ri 0 65535)
+               (mov-rr 2 0) (shr-ri 2 5) (and-ri 2 127) (shl-ri 2 3) (or-rr 5 2)
+               (mov-rr 2 0) (and-ri 2 31) (shl-ri 2 49) (or-rr 5 2)
+               (shr-ri 0 12) (shl-ri 0 54) (or-rr 5 0)))
+         (m2 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex m1
+               1 0 0 8 117 12 15 -1) 1 0 0 9 117 13 15 -1)
+               1 0 0 12 99 12 13 -1) 1 0 0 0 215 0 12 -1)
+               (xor-ri 0 65535)
+               (mov-rr 2 0) (shr-ri 2 3) (and-ri 2 2047) (shl-ri 2 10) (or-rr 5 2)
+               (mov-rr 2 0) (and-ri 2 7) (shl-ri 2 58) (or-rr 5 2)
+               (shr-ri 0 14) (shl-ri 0 61) (or-rr 5 0)))
+         (m3 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex m2
+               1 0 0 10 117 12 15 -1) 1 0 0 11 117 13 15 -1)
+               1 0 0 12 99 12 13 -1) 1 0 0 0 215 0 12 -1)
+               (xor-ri 0 65535)
+               (mov-rr 2 0) (shr-ri 2 1) (shl-ri 2 21) (or-rr 5 2)
+               (and-ri 0 1) (shl-ri 0 63) (or-rr 5 0)))
+         ;; Store 15 diagonals in strict ascending zigzag order to [rsp+0..127] (max byte written = 127!).
+         (a2 (xa-asm (xa-r5x-vex (xa-r5x-vex m3 1 0 0 12 115 3 0 14) 1 0 0 0 126 12 0 -1)
+               (mov-mr16 4 0 0)))
+         (a3 (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a2
+               1 0 1 126 2 4 2) 1 0 0 12 115 3 4 10) 1 0 1 214 12 4 6) 1 0 1 214 6 4 12))
+         (a4 (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vex a3
+               1 0 0 12 115 3 8 6) 1 0 2 127 12 4 20) 1 0 2 127 9 4 30)
+               1 0 0 12 115 3 10 2) 1 0 2 127 12 4 42) 1 0 2 127 11 4 56))
+         (a5 (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a4
+               1 0 2 127 0 4 72) 1 0 0 12 115 3 2 4) 1 0 2 127 12 4 86)
+               1 0 2 127 4 4 98) 1 0 0 12 115 3 6 8) 1 0 1 214 12 4 108) 1 0 1 214 8 4 116)))
+    (xa-asm (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex a5 1 0 0 12 115 3 9 12) 1 0 1 126 12 4 122)
+              1 0 0 0 126 10 0 -1)
+      (mov-mr16 4 126 0))))
+
 ;; Emit inline 32-bit JPEG SWAR flush (if bc=r13 >= 32, flush 32 bits from bb=r12 to r14 with branchless 0xFF check).
-;; Clobbers rax(0), rcx(1), rdx(2), rsi(6), r11(11).
+;; Zero r12 masking needed: bits above bc in r12 are shifted past bit 31 by `shr cl` + ignored by 32-bit bswap32/mov-mr32!
 (def- xa-r5x-jpeg-flush32 (acc lbl-skip lbl-ff lbl-fflp lbl-ffnz)
   (xa-asm acc
     (cmp-ri 13 32) (jcc "b" lbl-skip)
     (sub-ri 13 32)
     (mov-rr 0 12) (mov-rr 1 13) (shr-rcl 0)
     (shl-ri 0 32) (shr-ri 0 32)
-    (mov-ri 11 1) (shl-rcl 11) (sub-ri 11 1) (and-rr 12 11)
-    ;; SWAR 0xFF detection: inv = ~w & 0xFFFFFFFF; ((inv - 0x01010101) & w & 0x80808080) == 0 => no 0xFF byte!
-    (mov-rr 6 0) (mov-ri 11 -1) (shl-ri 11 32) (shr-ri 11 32) (xor-rr 6 11)
-    (sub-ri 6 16843009) (and-rr 6 0) (and-ri 6 -2139062144)
+    (mov-rr 6 0) (xor-ri 6 -1) (sub-ri 6 16843009) (and-rr 6 0) (and-ri 6 -2139062144)
     (cmp-ri 6 0) (jcc "ne" lbl-ff)
     (bswap32 0) (mov-mr32 14 0 0) (add-ri 14 4) (jmp lbl-skip)
     (label lbl-ff)
@@ -781,6 +948,33 @@
       (sub-rr 14 5) (mov-mr32 5 0 14) (mov-mr 5 12 12) (mov-mr32 5 20 13) (mov-mr32 5 56 9)
       (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5)
       (mov-ri 0 1) (jmp 29))))
+
+;; Pure-VEX 128-bit AVX2 8x8 i16 transpose IN REGISTERS: xmm0..7 -> transposed rows in xmm0,2,4,6,8,9,10,11 (zero stack!).
+(def- xa-r5x-tr8x8-reg (acc)
+  (let* ((a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
+                 1 0 0 0 105 8 1 -1) 1 0 0 0 97 0 1 -1) 1 0 0 2 105 9 3 -1) 1 0 0 2 97 2 3 -1)
+               1 0 0 4 105 10 5 -1) 1 0 0 4 97 4 5 -1) 1 0 0 6 105 11 7 -1) 1 0 0 6 97 6 7 -1))
+         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
+                 1 0 0 0 98 1 2 -1) 1 0 0 0 106 3 2 -1) 1 0 0 8 98 5 9 -1) 1 0 0 8 106 7 9 -1)
+               1 0 0 4 98 12 6 -1) 1 0 0 4 106 13 6 -1) 1 0 0 10 98 14 11 -1) 1 0 0 10 106 15 11 -1)))
+    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+      (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a2
+        1 0 0 1 108 0 12 -1) 1 0 0 1 109 2 12 -1) 1 0 0 3 108 4 13 -1) 1 0 0 3 109 6 13 -1)
+      1 0 0 5 108 8 14 -1) 1 0 0 5 109 9 14 -1) 1 0 0 7 108 10 15 -1) 1 0 0 7 109 11 15 -1)))
+
+;; Pack 8x i32 in ymm `src` into 8x i16 in low 128b of ymm `dst` (`vpackssdw` + `vpermq 0xD8`, zero stack!).
+(def- xa-r5x-pack1-i16 (acc dst src)
+  (xa-r5x-vex (xa-r5x-vex acc 1 0 1 src 107 dst src -1) 3 1 1 0 0 dst dst 216))
+
+;; Pack 8x i32 in ymm `src` -> i16 + 128 (in xmm `c128`) -> u8 in low 64b of xmm `dst`, and store `vmovq [base + disp], dst`.
+(def- xa-r5x-idct-store-row (acc src c128 base)
+  (xa-r5x-vmem
+    (xa-r5x-vex
+      (xa-r5x-vex (xa-r5x-pack1-i16 acc src src) 1 0 0 src 253 src c128 -1)
+      1 0 0 src 103 src src -1)
+    1 0 1 214 src base 0))
 
 ;; Pure-VEX 128-bit AVX2 8x8 i16 transpose [rsp + src-off] -> [rsp + dst-off] (zero legacy SSE2 transitions).
 (def- xa-r5x-tr8x8-i16-vex (acc src-off dst-off)
@@ -923,56 +1117,97 @@
       (vmovdqu-my 4 (+ out-off 224) 4) (vmovdqu-my 4 (+ out-off 160) 5)
       (vmovdqu-my 4 (+ out-off 96) 6) (vmovdqu-my 4 (+ out-off 32) 7))))
 
-;; Emit 16-wide 2-op vpmulhuw quantization for chunk c (0..3): outputs quantized i16[16] to [rsp+128+c*32] and eq0 mask in dreg.
-(def- xa-r5x-q16-chunk (acc c dreg)
-  (let* ((so (+ 128 (* c 64)))
-         (qo (* c 32))
-         (a0 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm acc (vmovdqu-ym 0 4 so) (vmovdqu-ym 1 4 (+ so 32)))
-               1 0 1 0 107 0 1 -1) 3 1 1 0 0 0 0 216) 2 0 1 0 29 2 0 -1))
-         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm a0 (vmovdqu-ym 3 8 qo))
-               1 0 1 2 253 2 3 -1) 1 0 1 2 113 2 2 3) 1 0 1 2 113 6 2 2))
-         (a2 (xa-r5x-vex (xa-asm (xa-r5x-vex (xa-asm a1 (vmovdqu-ym 3 8 (+ qo 128)))
-               1 0 1 2 228 2 3 -1) (vmovdqu-ym 3 8 (+ qo 256)))
-               1 0 1 2 228 2 3 -1)))
-    (xa-r5x-vex (xa-asm (xa-r5x-vex a2 2 0 1 2 9 2 0 -1) (vmovdqu-my 4 (+ 128 qo) 2)) 1 0 1 2 117 dreg 7 -1)))
+;; Emit IN-REGISTER 1D AVX2 FDCT core from transposed xmm0,2,4,6,8,9,10,11 (zero stack loads/stores!).
+;; Outputs 8x i32 rows in ymm0(r0), ymm7(r1), ymm2(r2), ymm6(r3), ymm1(r4), ymm5(r5), ymm3(r6), ymm4(r7).
+(def- xa-r5x-fdct-1d-reg (acc p2 cbase)
+  (let* ((sh (if p2 15 11))
+         (boff (+ cbase (if p2 52 48)))
+         ;; s0=0+11(12), s1=2+10(13), s2=4+9(14), s3=6+8(15); d0=0-11(0), d1=2-10(2), d2=4-9(4), d3=6-8(6).
+         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
+                 1 0 0 0 253 12 11 -1) 1 0 0 2 253 13 10 -1) 1 0 0 4 253 14 9 -1) 1 0 0 6 253 15 8 -1)
+               1 0 0 0 249 0 11 -1) 1 0 0 2 249 2 10 -1) 1 0 0 4 249 4 9 -1) 1 0 0 6 249 6 8 -1))
+         ;; t0=12+15(8), t1=12-15(9), t2=13+14(10), t3=13-14(11).
+         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
+               1 0 0 12 253 8 15 -1) 1 0 0 12 249 9 15 -1) 1 0 0 13 253 10 14 -1) 1 0 0 13 249 11 14 -1))
+         (a3 (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 a2 8 8 10 15) 9 11 9 15) 10 6 4 15) 11 2 0 15))
+         (a4 (xa-r5x-vex (xa-r5x-vbcast-rsp a3 0 cbase) 1 0 1 8 245 0 0 -1))
+         (a5 (xa-r5x-vex (xa-r5x-vbcast-rsp a4 1 (+ cbase 4)) 1 0 1 8 245 1 1 -1))
+         (a6 (if p2
+               (let ((b0 (xa-r5x-vbcast-rsp a5 12 (+ cbase 56))))
+                 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex b0 1 0 1 0 254 0 12 -1) 1 0 1 1 254 1 12 -1)
+                   1 0 1 0 114 4 0 2) 1 0 1 1 114 4 1 2))
+               (xa-r5x-vex (xa-r5x-vex a5 1 0 1 0 114 6 0 2) 1 0 1 1 114 6 1 2)))
+         (a7 (xa-r5x-vbcast-rsp a6 12 boff))
+         (a8 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vbcast-rsp a7 2 (+ cbase 8))
+               1 0 1 9 245 2 2 -1) 1 0 1 2 254 2 12 -1) 1 0 1 2 114 4 2 sh))
+         (a9 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vbcast-rsp a8 3 (+ cbase 12))
+               1 0 1 9 245 3 3 -1) 1 0 1 3 254 3 12 -1) 1 0 1 3 114 4 3 sh))
+         (a11 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vdot8-rsp a9 4 10 (+ cbase 16) 11 (+ cbase 20))
+                1 0 1 4 254 4 12 -1) 1 0 1 4 114 4 4 sh))
+         (a12 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vdot8-rsp a11 5 10 (+ cbase 24) 11 (+ cbase 28))
+                1 0 1 5 254 5 12 -1) 1 0 1 5 114 4 5 sh))
+         (a13 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vdot8-rsp a12 6 10 (+ cbase 32) 11 (+ cbase 36))
+                1 0 1 6 254 6 12 -1) 1 0 1 6 114 4 6 sh)))
+    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vdot8-rsp a13 7 10 (+ cbase 40) 11 (+ cbase 44))
+      1 0 1 7 254 7 12 -1) 1 0 1 7 114 4 7 sh)))
 
-;; Emit pure-VEX AVX2 8x8 load + 2D FDCT + unrolled 4x16-wide vpmulhuw quantize (zero store-forward stalls!).
+;; Quantize 2 i32 rows (ra, rb) directly in registers via 2-op vpmulhuw -> packed signed i16[16] in ymm `dreg` (ZERO stack!).
+(def- xa-r5x-q16-reg (acc ra rb c dreg)
+  (let* ((qo (* c 32))
+         (a0 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
+               1 0 1 ra 107 12 rb -1) 3 1 1 0 0 12 12 216) 2 0 1 0 29 13 12 -1))
+         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm a0 (vmovdqu-ym 14 8 qo))
+               1 0 1 13 253 13 14 -1) 1 0 1 13 113 2 13 3) 1 0 1 13 113 6 13 2))
+         (a2 (xa-r5x-vex (xa-asm (xa-r5x-vex (xa-asm a1 (vmovdqu-ym 14 8 (+ qo 128)))
+               1 0 1 13 228 13 14 -1) (vmovdqu-ym 14 8 (+ qo 256)))
+               1 0 1 13 228 13 14 -1)))
+    (xa-r5x-vex a2 2 0 1 13 9 dreg 12 -1)))
+
+;; Load 1 row of 8 u8 from [r2] -> i16 - 128 (in xmm14) into xmm `dst` (`xmm15` = 0), advance r2 += r1.
+(def- xa-r5x-ld-u8-row (acc dst)
+  (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem acc 1 0 2 126 dst 2 0) 1 0 0 dst 96 dst 15 -1) 1 0 0 dst 249 dst 14 -1)
+    (add-rr 2 1)))
+
+;; Emit ZERO-LOOP IN-REGISTER 8x8 load + 2D FDCT + 4x16-wide vpmulhuw quantize + 15-diag AVX2 Zigzag + 64-bit rbp mask!
 (def- xa-r5x-jpeg-enc-fdct-q (acc)
-  (let* ((a0 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm acc
-               (xor-rr 9 9) (mov-rr 10 4) (mov-ri 0 8388736))
-               1 0 0 0 110 6 0 -1) 1 0 0 0 112 6 6 0) 1 0 0 7 239 7 7 -1))
-         (a1 (xa-asm (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-asm a0 (label "Lr5j_ld_lp"))
-               1 0 2 126 0 2 0) 1 0 0 0 96 0 7 -1) 1 0 0 0 249 0 6 -1) 1 0 2 127 0 10 0)
-               (add-rr 2 1) (add-ri 10 16) (add-ri 9 1) (cmp-ri 9 8) (jcc "b" "Lr5j_ld_lp")))
-         (a2 (xa-r5x-fdct-8col-avx-fast
-               (xa-r5x-tr8x8-i16-vex
-                 (xa-r5x-pack-i32-i16-vex
-                   (xa-r5x-fdct-8col-avx-fast (xa-r5x-tr8x8-i16-vex a1 0 0) 0 128 nil 512)
-                   128 0 0)
-                 0 0)
-               0 128 t 512))
-         ;; Unrolled 4x16-wide vpmulhuw: store ALL 64 i16s to [rsp+128..255] FIRST, then build full 64-bit natural nz_mask in r0!
-         (a3 (xa-r5x-q16-chunk (xa-r5x-q16-chunk (xa-r5x-q16-chunk (xa-r5x-q16-chunk
-               (xa-r5x-vex a2 1 0 1 7 239 7 7 -1) 0 8) 1 9) 2 10) 3 11))
-         ;; Combine 4 eq0 masks (ymm8..11) -> 2 vpacksswb + 2 vpermq + 2 vpmovmskb -> single 64-bit natural nz_mask in rax!
-         (a4 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3 1 0 1 8 99 8 9 -1) 3 1 1 0 0 8 8 216) 1 0 1 0 215 0 8 -1)
-               (xor-ri 0 -1) (shl-ri 0 32) (shr-ri 0 32)))
-         (a5 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4 1 0 1 10 99 10 11 -1) 3 1 1 0 0 10 10 216) 1 0 1 0 215 2 10 -1)
-               (xor-ri 2 -1) (shl-ri 2 32) (or-rr 0 2)
-               (xor-rr 5 5) (cmp-ri 0 0) (jcc "e" "Lr5j_q_done")
-               (label "Lr5j_q_bit")))
-         ;; Single bsf loop over full 64-bit natural nz_mask in rax (all 4 vmovdqu stores already drained!).
-         (a6 (xa-asm (xa-r5x-raw a5 '(72 15 188 208))
-               (mov-rr 11 0) (sub-ri 11 1) (and-rr 0 11)
-               (mov-rr 11 2) (shl-ri 11 1) (add-rr 11 4) (add-ri 11 128)))
-         (a7 (xa-asm (xa-r5x-raw a6 '(73 15 191 11))
-               (mov-rr 6 1) (add-ri 6 2047) (cmp-ri 6 4094) (jcc "a" "Lr5j_enc_err")
-               (mov-rr 11 2) (add-rr 11 15) (movzx-rm8 2 11 1600)
-               (mov-rr 11 2) (shl-ri 11 1) (add-rr 11 4) (mov-mr16 11 0 1)))
-         (a8 (xa-asm (xa-r5x-raw a7 '(72 15 171 213))
-               (cmp-ri 0 0) (jcc "ne" "Lr5j_q_bit")
-               (label "Lr5j_q_done"))))
-    a8))
+  (let* ((a0 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm acc (mov-ri 0 8388736))
+               1 0 0 0 110 14 0 -1) 1 0 0 0 112 14 14 0) 1 0 0 15 239 15 15 -1))
+         (a1 (xa-r5x-ld-u8-row (xa-r5x-ld-u8-row (xa-r5x-ld-u8-row (xa-r5x-ld-u8-row
+               (xa-r5x-ld-u8-row (xa-r5x-ld-u8-row (xa-r5x-ld-u8-row (xa-r5x-ld-u8-row a0 0) 1) 2) 3) 4) 5) 6) 7))
+         (a2 (xa-r5x-fdct-1d-reg (xa-r5x-tr8x8-reg a1) nil 512))
+         (a2p (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+                (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16
+                  (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 a2
+                    0 0) 12 7) 13 2) 14 6) 15 1) 5 5) 6 3) 7 4)
+                1 0 0 0 111 1 12 -1) 1 0 0 0 111 2 13 -1) 1 0 0 0 111 3 14 -1) 1 0 0 0 111 4 15 -1))
+         ;; Pass 2 FDCT -> quantize directly into ymm8..ymm11 (16 i16 each = rows 0..7)!
+         (a3 (xa-r5x-fdct-1d-reg (xa-r5x-tr8x8-reg a2p) t 512))
+         (a3q (xa-r5x-q16-reg (xa-r5x-q16-reg (xa-r5x-q16-reg (xa-r5x-q16-reg a3 0 7 0 8) 2 6 1 9) 1 5 2 10) 3 4 3 11))
+         ;; Vectorized |dc| <= 2047 AND |ac| <= 1023 across ALL 64 coeffs (`and-ri 0 -4` ignores DC lane 0 in AC check!).
+         (a4 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vbcast-rsp
+                 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3q
+                   2 0 1 0 29 0 8 -1) 2 0 1 0 29 2 9 -1)
+                   2 0 1 0 29 1 10 -1) 1 0 1 2 238 2 1 -1)
+                   2 0 1 0 29 1 11 -1) 1 0 1 2 238 2 1 -1)
+                   1 0 1 0 238 3 2 -1)
+                 1 592) 1 0 1 3 101 3 1 -1) 1 0 1 0 215 0 3 -1)
+               (cmp-ri 0 0) (jcc "ne" "Lr5j_enc_err")))
+         ;; AC check: max(|y9..y11|) <= 1023 (all 16 lanes) AND |y8|[1..15] <= 1023 (`and-ri 0 -4` skips lane 0 = DC!).
+         (a4b (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vbcast-rsp a4 1 596) 1 0 1 2 101 2 1 -1) 1 0 1 0 215 0 2 -1)
+                (cmp-ri 0 0) (jcc "ne" "Lr5j_enc_err")))
+         (a4c (xa-asm (xa-r5x-vex (xa-r5x-vex a4b 1 0 1 0 101 0 1 -1) 1 0 1 0 215 0 0 -1)
+                (and-ri 0 -4) (cmp-ri 0 0) (jcc "ne" "Lr5j_enc_err")))
+         ;; Unpack rows 0..7 from ymm8..ymm11 -> xmm0..xmm7 and run 15-diagonal in-register AVX2 Zigzag -> [rsp+0..127] + r5(rbp)!
+         (a5 (xa-r5x-zz16-store
+               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+                 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4c
+                   1 0 0 0 111 0 8 -1) 3 0 1 0 57 8 1 1)
+                   1 0 0 0 111 2 9 -1) 3 0 1 0 57 9 3 1)
+                 1 0 0 0 111 4 10 -1) 3 0 1 0 57 10 5 1)
+                 1 0 0 0 111 6 11 -1) 3 0 1 0 57 11 7 1)
+               576)))
+    a5))
 
 ;; Emit Pass-1 Opt-Huffman u32 tokens + histogram increments (mode 4=Gray8, 5=Y420) with branchless sign-magnitude.
 (def- xa-r5x-jpeg-enc-tok-blk (acc)
@@ -1072,7 +1307,6 @@
                 ;; Load s16 nonzero AC coeff from [rsp + 2 + r8*2] into rax via movswq (%r11), %rax (`49 0F BF 03`).
                 (mov-rr 11 8) (shl-ri 11 1) (add-ri 11 2) (add-rr 11 4)))
          (a2c (xa-asm (xa-r5x-raw a2b '(73 15 191 3))
-                (cmp-ri 0 -1023) (jcc "l" "Lr5j_enc_err") (cmp-ri 0 1023) (jcc "g" "Lr5j_enc_err")
                 (label "Lr5j_zrl_lp")
                 (cmp-ri 9 16) (jcc "b" "Lr5j_ac_sym")
                 (sub-ri 9 16)
@@ -1086,7 +1320,9 @@
                (label "Lr5j_ac_sym")
                (mov-rr 6 0) (sar-ri 6 63) (mov-rr 2 0) (xor-rr 2 6) (sub-rr 2 6)
                (bsr-rr 1 2) (add-ri 1 1)
-               (mov-rr 2 0) (add-rr 2 6) (mov-ri 11 1) (shl-rcl 11) (sub-ri 11 1) (and-rr 2 11)
+               ;; Load (1<<nbits)-1 from [rsp+600+nbits*2] (1 L1 load vs 5-cycle mov 1; shl cl; sub 1!).
+               (mov-rr 11 1) (shl-ri 11 1) (add-rr 11 4) (movzx-rm16 11 11 600)
+               (mov-rr 2 0) (add-rr 2 6) (and-rr 2 11)
                (mov-rr 11 9) (shl-ri 11 4) (or-rr 11 1) (add-rr 11 10)
                (shl-ri 11 2) (add-rr 11 15) (mov-rm32 0 11 2048)
                (mov-rr 6 0) (shr-ri 6 16) (and-ri 0 65535)
@@ -1109,13 +1345,16 @@
 (def- xa-r5x-jpeg-enc-row-onto (acc)
   (let* ((a0 (xa-r5x-st32s (xa-asm acc
                (label "Lr5j_enc_row")
-               (push 5) (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 576)
+               (push 5) (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 640)
                (mov-mr 4 384 6) (mov-mr 4 392 2) (shr-ri 11 8) (mov-mr 4 400 11)
                (mov-mr 4 408 8) (mov-mr 4 416 9) (mov-rr 15 1))
                0 512 (list (xa-r5x-p16 1 1) (xa-r5x-p16 1 -1) (xa-r5x-p16 4433 10703) (xa-r5x-p16 -10704 4433)
                            (xa-r5x-p16 -11363 9633) (xa-r5x-p16 -6436 2260) (xa-r5x-p16 9633 2261) (xa-r5x-p16 -11362 6437)
                            (xa-r5x-p16 -6436 -11362) (xa-r5x-p16 -2259 9633) (xa-r5x-p16 2260 6437) (xa-r5x-p16 9633 11363)
-                           1024 16384 2)))
+                           1024 16384 2 0
+                           ;; [rsp+576..591]: rev16; [rsp+592]: 2047|2047; [rsp+596]: 1023|1023; [rsp+600..623]: (1<<k)-1 LUT.
+                           218894094 151522058 84150022 16777986 134154239 67044351
+                           65536 458755 2031631 8323135 33489151 134153215)))
          (a0b (xa-asm a0
                (mov-rm32 14 6 0) (add-rr 14 6)
                ;; Reserve 3072B/MCU for fast bitstream (mode 0/1) or 1600B/MCU for opt tokens (mode 4/5).
@@ -1181,7 +1420,7 @@
       (mov-rm 0 4 480) (add-ri 0 2048) (mov-mr32 6 36 0)
       (mov-rm 0 4 432) (mov-mr32 6 56 0)
       (vzeroupper)
-      (add-ri 4 576) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5)
+      (add-ri 4 640) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5)
       (mov-ri 0 1) (jmp 29))))
 
 ;; Emit pure-VEX 8-column AVX2 IDCT 1D core loading constants via 1-cycle vpbroadcastd [rsp+cbase] (zero cross-domain stalls).
@@ -1223,6 +1462,82 @@
     (xa-asm a15
       (vmovdqu-my 4 (+ out-off 64) 0) (vmovdqu-my 4 (+ out-off 160) 1)
       (vmovdqu-my 4 (+ out-off 96) 2) (vmovdqu-my 4 (+ out-off 128) 3))))
+
+;; Emit IN-REGISTER 1D AVX2 IDCT core from 8 xmm inputs (i0..i7) -> packed i16 output rows in xmm0..xmm7 (zero stack!).
+(def- xa-r5x-idct-1d-i16 (acc p2 cbase i0 i1 i2 i3 i4 i5 i6 i7)
+  (let* ((shift (if p2 18 11))
+         (boff (+ cbase (if p2 52 48)))
+         ;; Conflict-free vpair8: move inputs into ymm0..3 pairs (0=(i0,i4), 1=(i2,i6), 2=(i7,i5), 3=(i3,i1)).
+         (a1 (if (= i1 1)
+               ;; Natural input order xmm0..7: pair (3,1)->12, (7,5)->13, (2,6)->14, (0,4)->0; move 14->1, 13->2, 12->3!
+               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+                 (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 acc 12 i3 i1 15) 13 i7 i5 15) 14 i2 i6 15) 0 i0 i4 15)
+                 1 0 1 0 111 1 14 -1) 1 0 1 0 111 2 13 -1) 1 0 1 0 111 3 12 -1)
+               ;; Transposed input order xmm0,2,4,6,8,9,10,11: directly conflict-free!
+               (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 acc 3 i3 i1 15) 2 i7 i5 15) 1 i2 i6 15) 0 i0 i4 15)))
+         (a2 (xa-r5x-vex (xa-r5x-vbcast-rsp a1 4 cbase) 1 0 1 0 245 4 4 -1))
+         (a3 (xa-r5x-vex (xa-r5x-vbcast-rsp a2 5 (+ cbase 4)) 1 0 1 0 245 5 5 -1))
+         (a4 (xa-r5x-vex (xa-r5x-vbcast-rsp a3 6 (+ cbase 8)) 1 0 1 1 245 6 6 -1))
+         (a5 (xa-r5x-vex (xa-r5x-vbcast-rsp a4 7 (+ cbase 12)) 1 0 1 1 245 7 7 -1))
+         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5 1 0 1 4 254 8 7 -1)
+               1 0 1 4 250 9 7 -1) 1 0 1 5 254 10 6 -1) 1 0 1 5 250 11 6 -1))
+         (a7 (xa-r5x-vdot8-rsp a6 4 2 (+ cbase 16) 3 (+ cbase 20)))
+         (a8 (xa-r5x-vdot8-rsp a7 5 2 (+ cbase 24) 3 (+ cbase 28)))
+         (a9 (xa-r5x-vdot8-rsp a8 6 2 (+ cbase 32) 3 (+ cbase 36)))
+         (a10 (xa-r5x-vdot8-rsp a9 7 2 (+ cbase 40) 3 (+ cbase 44)))
+         (a11 (xa-r5x-vbcast-rsp a10 12 boff))
+         (a12 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a11 1 0 1 8 254 8 12 -1)
+                1 0 1 9 254 9 12 -1) 1 0 1 10 254 10 12 -1) 1 0 1 11 254 11 12 -1))
+         (a13 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+                (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a12
+                  1 0 1 8 254 0 7 -1) 1 0 1 8 250 1 7 -1) 1 0 1 10 254 2 6 -1) 1 0 1 10 250 3 6 -1)
+                1 0 1 0 114 4 0 shift) 1 0 1 1 114 4 1 shift) 1 0 1 2 114 4 2 shift) 1 0 1 3 114 4 3 shift))
+         (c0 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 a13 12 0) 13 2) 14 3) 15 1))
+         (c1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex c0
+                 1 0 1 11 254 0 5 -1) 1 0 1 11 250 1 5 -1) 1 0 1 9 254 2 4 -1) 1 0 1 9 250 3 4 -1)
+               1 0 1 0 114 4 0 shift) 1 0 1 1 114 4 1 shift) 1 0 1 2 114 4 2 shift) 1 0 1 3 114 4 3 shift))
+         (c2 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 c1 5 1) 4 3) 3 2) 2 0)))
+    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex c2
+      1 0 0 0 111 0 12 -1) 1 0 0 0 111 1 13 -1) 1 0 0 0 111 6 14 -1) 1 0 0 0 111 7 15 -1)))
+
+;; Emit +128, vpackuswb, vmovq [base], xmm_src and advance base += st_reg.
+(def- xa-r5x-idct-st-u8 (acc src c128 base st-reg advance)
+  (let ((a0 (xa-r5x-vmem
+              (xa-r5x-vex (xa-r5x-vex acc 1 0 0 src 253 src c128 -1) 1 0 0 src 103 src src -1)
+              1 0 1 214 src base 0)))
+    (if advance (xa-asm a0 (add-rr base st-reg)) a0)))
+
+;; Emit complete ZERO-INTERMEDIATE-STACK BIT-EXACT IJG 2D AVX2 IDCT directly from xmm0..xmm7!
+(def- xa-r5x-idct-2d-inreg-regs (acc cbase dst-reg st-reg)
+  (let* ((a1 (xa-r5x-tr8x8-reg
+               (xa-r5x-idct-1d-i16
+                 (xa-r5x-tr8x8-reg (xa-r5x-idct-1d-i16 acc nil cbase 0 1 2 3 4 5 6 7))
+                 t cbase 0 2 4 6 8 9 10 11)))
+         (a2 (xa-r5x-vex (xa-r5x-vex (xa-asm a1 (mov-ri 0 8388736)) 1 0 0 0 110 12 0 -1) 1 0 0 0 112 12 12 0)))
+    (xa-r5x-idct-st-u8
+      (xa-r5x-idct-st-u8
+        (xa-r5x-idct-st-u8
+          (xa-r5x-idct-st-u8
+            (xa-r5x-idct-st-u8
+              (xa-r5x-idct-st-u8
+                (xa-r5x-idct-st-u8
+                  (xa-r5x-idct-st-u8 a2 0 12 dst-reg st-reg t)
+                  2 12 dst-reg st-reg t)
+                4 12 dst-reg st-reg t)
+              6 12 dst-reg st-reg t)
+            8 12 dst-reg st-reg t)
+          9 12 dst-reg st-reg t)
+        10 12 dst-reg st-reg t)
+      11 12 dst-reg st-reg nil)))
+
+;; Emit complete ZERO-INTERMEDIATE-STACK BIT-EXACT IJG 2D AVX2 IDCT loading [rsp+0..127] -> xmm0..xmm7!
+(def- xa-r5x-idct-2d-inreg (acc cbase dst-reg st-reg)
+  (let ((a0 (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem
+              (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem acc
+                1 0 2 111 0 4 0) 1 0 2 111 1 4 16) 1 0 2 111 2 4 32) 1 0 2 111 3 4 48)
+              1 0 2 111 4 4 64) 1 0 2 111 5 4 80) 1 0 2 111 6 4 96) 1 0 2 111 7 4 112)))
+    (xa-r5x-idct-2d-inreg-regs a0 cbase dst-reg st-reg)))
 
 ;; Emit pure-VEX 8-column AVX2 IDCT 1D core (NO vzeroupper; caller executes vzeroupper once at end of block/row).
 (def- xa-r5x-idct-8col-avx-novzu (acc in-off out-off bias shift)
@@ -1474,21 +1789,9 @@
                ;; Full pure-VEX AVX2 8x8 IDCT: first check c0 in [-1024, 1023] (AC coeffs already checked!).
                (label "Lr5j_di_full")
                (mov-rm 0 4 568) (cmp-ri 0 -1024) (jcc "l" "Lr5j_dec_rb") (cmp-ri 0 1023) (jcc "g" "Lr5j_dec_rb")))
-         (a3 (xa-r5x-tr8x8-i16-vex
-               (xa-r5x-pack-i32-i16-vex
-                 (xa-r5x-idct-8col-avx-fast
-                   (xa-r5x-tr8x8-i16-vex
-                     (xa-r5x-pack-i32-i16-vex (xa-r5x-idct-8col-avx-fast a2 0 128 nil 576) 128 0 0)
-                     0 0)
-                   0 128 t 576)
-                 128 0 0)
-               0 0))
-         ;; VEX add +128, vpackuswb, vmovq [dst + r*stride], xmm0 (zero legacy SSE2!).
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-asm a3 (mov-ri 0 8388736) (mov-rm 7 4 528) (mov-rm 6 4 536)
-               (mov-rr 9 4) (mov-ri 8 8)) 1 0 0 0 110 5 0 -1) 1 0 0 0 112 5 5 0))
-         (a5 (xa-asm (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-asm a4 (label "Lr5j_di_st"))
-               1 0 2 111 0 9 0) 1 0 0 0 253 0 5 -1) 1 0 0 0 103 0 0 -1) 1 0 1 214 0 7 0)
-               (add-rr 7 6) (add-ri 9 16) (sub-ri 8 1) (jcc "ne" "Lr5j_di_st")
+         ;; Complete zero-intermediate-stack IN-REGISTER 2D AVX2 IDCT directly into [dst(r7) + r*stride(r6)]!
+         (a3 (xa-r5x-idct-2d-inreg (xa-asm a2 (mov-rm 7 4 528) (mov-rm 6 4 536)) 576 7 6))
+         (a5 (xa-asm a3
                (label "Lr5j_db_next")
                (mov-rm 7 4 440) (add-ri 7 1) (mov-mr 4 440 7) (cmp-ri 7 6) (jcc "b" "Lr5j_db_lp")
                (mov-rm 0 4 432) (add-ri 0 1) (mov-mr 4 432 0) (jmp "Lr5j_dm_lp")
@@ -1514,7 +1817,28 @@
                (mov-ri 0 1) (jmp 29))))
     a5))
 
-;; Emit flt 15 bpp=8 (Batched Progressive Strip Dequant + Pure-VEX AVX2 IDCT directly into 8-bit strip plane).
+;; Emit 15-diagonal pure-VEX in-register 8x8 i16 INVERSE Zigzag: loads dq_zz[0..63] from [rsp+base .. base+127]
+;; (requires 16B readable padding before base and after base+127) -> natural 8x8 rows in xmm0..xmm7!
+;; Zero scalar scatter loop, zero [rsp+0..127] writes, zero store-forwarding stall!
+(def- xa-r5x-izz16-load (acc base rev-off)
+  (let* (;; Load 7 diagonal pairs via unaligned 16B vmovdqu + vpalignr -> diag0..7 in xmm0..xmm7!
+         (a0 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem acc 1 0 2 111 0 4 base) 1 0 2 111 8 4 (+ base 70)) 3 0 0 0 15 0 8 2))
+         (a1 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a0 1 0 2 111 1 4 (+ base 86)) 1 0 2 111 8 4 (- base 10)) 3 0 0 1 15 1 8 12))
+         (a2 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a1 1 0 2 111 2 4 (+ base 6)) 1 0 2 111 8 4 (+ base 92)) 3 0 0 2 15 2 8 6))
+         (a3 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a2 1 0 2 111 3 4 (+ base 108)) 1 0 2 111 8 4 (+ base 4)) 3 0 0 3 15 3 8 8))
+         (a4 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a3 1 0 2 111 4 4 (+ base 20)) 1 0 2 111 8 4 (+ base 106)) 3 0 0 4 15 4 8 10))
+         (a5 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a4 1 0 2 111 5 4 (+ base 122)) 1 0 2 111 8 4 (+ base 26)) 3 0 0 5 15 5 8 4))
+         (a6 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a5 1 0 2 111 6 4 (+ base 42)) 1 0 2 111 8 4 (+ base 112)) 3 0 0 6 15 6 8 14) 1 0 2 111 7 4 (+ base 56)))
+         ;; Reverse even diagonals (0, 2, 4, 6) via rev16 in xmm15 -> transpose -> rows 0..7 in xmm 0,2,4,6,8,9,10,11!
+         (a7 (xa-r5x-tr8x8-reg
+               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem a6 1 0 2 111 15 4 rev-off)
+                 2 0 0 0 0 0 15 -1) 2 0 0 2 0 2 15 -1) 2 0 0 4 0 4 15 -1) 2 0 0 6 0 6 15 -1))))
+    ;; Cyclic LEFT-rotate row r (r=1..7) by r words (`vpalignr x_r, x_r, x_r, 2*r`) into xmm0..xmm7!
+    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a7
+      3 0 0 2 15 1 2 2) 3 0 0 4 15 2 4 4) 3 0 0 6 15 3 6 6)
+      3 0 0 8 15 4 8 8) 3 0 0 9 15 5 9 10) 3 0 0 10 15 6 10 12) 3 0 0 11 15 7 11 14)))
+
+;; Emit flt 15 bpp=8 (Batched Progressive Strip Dequant + 15-diag In-Reg Inverse Zigzag + Pure-VEX AVX2 IDCT).
 ;; Entry: r11=bw, rsi=dp(strip u8), rdx=rp(coef u8 at by0), rcx=pp(qzz: [0..127]=s16 q[64], [128..191]=u8 zz[64]), r8=nblk_rows.
 (def- xa-r5x-jpeg-prog-idct-onto (acc)
   (let* ((a0 (xa-r5x-st32s (xa-asm acc
@@ -1523,7 +1847,8 @@
                (mov-mr 4 384 6) (mov-mr 4 392 2) (mov-rr 15 1)
                (mov-mr 4 400 11) (mov-mr 4 408 8)
                (shl-ri 11 3) (mov-mr 4 416 11))
-               0 576 (list (xa-r5x-p16 8192 8192) (xa-r5x-p16 8192 -8192) (xa-r5x-p16 4433 -10704) (xa-r5x-p16 10703 4433)
+               0 544 (list 218894094 151522058 84150022 16777986 0 0 0 0
+                           (xa-r5x-p16 8192 8192) (xa-r5x-p16 8192 -8192) (xa-r5x-p16 4433 -10704) (xa-r5x-p16 10703 4433)
                            (xa-r5x-p16 -11363 9633) (xa-r5x-p16 -6436 2260) (xa-r5x-p16 9633 2261) (xa-r5x-p16 -11362 6437)
                            (xa-r5x-p16 -6436 -11362) (xa-r5x-p16 -2259 9633) (xa-r5x-p16 2260 6437) (xa-r5x-p16 9633 11363)
                            1024 131072)))
@@ -1563,46 +1888,14 @@
                (label "Lr5jpi_dclp")
                (mov-mr 14 0 0) (add-rr 14 6) (sub-ri 9 1) (jcc "ne" "Lr5jpi_dclp")
                (jmp "Lr5jpi_bx_nx")
-               ;; Full dequant + pure-VEX AVX2 8x8 IDCT: zero [rsp+0..127], multiply 64 coeffs by q[0..63] via 4x vpmullw, scatter nonzeros!
+               ;; Full dequant + 15-diagonal in-register inverse zigzag + pure-VEX AVX2 2D IDCT (ZERO scalar scatter, ZERO stall!).
                (label "Lr5jpi_full")
-               (vmovdqu-my 4 0 5) (vmovdqu-my 4 32 5) (vmovdqu-my 4 64 5) (vmovdqu-my 4 96 5)
-               ;; Multiply 4x16 i16 coeffs by q[0..63] in AVX2 (`vpmullw` = 66 0F D5 = 213) and store to [rsp+128..255]!
                (vmovdqu-ym 4 15 0) (vmovdqu-ym 5 15 32) (vmovdqu-ym 6 15 64) (vmovdqu-ym 7 15 96)))
          (a6 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5
                1 0 1 0 213 0 4 -1) 1 0 1 1 213 1 5 -1) 1 0 1 2 213 2 6 -1) 1 0 1 3 213 3 7 -1)
-               (vmovdqu-my 4 128 0) (vmovdqu-my 4 160 1) (vmovdqu-my 4 192 2) (vmovdqu-my 4 224 3)
-               ;; Build 64-bit nonzero mask and scatter only nonzero dequantized i16s to [rsp + zz[k]*2]!
-               (vpxor-yyy 7 7 7)))
-         (a7 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a6
-               1 0 1 0 117 8 7 -1) 1 0 1 1 117 9 7 -1) 1 0 1 2 117 10 7 -1) 1 0 1 3 117 11 7 -1)))
-         (a8 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a7 1 0 1 8 99 8 9 -1) 3 1 1 0 0 8 8 216) 1 0 1 0 215 0 8 -1)
-               (xor-ri 0 -1) (shl-ri 0 32) (shr-ri 0 32)))
-         (a9 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a8 1 0 1 10 99 10 11 -1) 3 1 1 0 0 10 10 216) 1 0 1 0 215 2 10 -1)
-               (xor-ri 2 -1) (shl-ri 2 32) (or-rr 0 2)
-               (cmp-ri 0 0) (jcc "e" "Lr5jpi_sc_dn")
-               (label "Lr5jpi_sc_lp")))
-         (a10 (xa-asm (xa-r5x-raw a9 '(72 15 188 208))
-                (mov-rr 11 0) (sub-ri 11 1) (and-rr 0 11)
-                (mov-rr 11 2) (shl-ri 11 1) (add-rr 11 4) (add-ri 11 128)))
-         (a11 (xa-asm (xa-r5x-raw a10 '(73 15 191 11))
-                (mov-rr 11 2) (add-rr 11 15) (movzx-rm8 2 11 128)
-                (shl-ri 2 1) (add-rr 2 4) (mov-mr16 2 0 1)
-                (cmp-ri 0 0) (jcc "ne" "Lr5jpi_sc_lp")
-                (label "Lr5jpi_sc_dn")))
-         (a12 (xa-r5x-tr8x8-i16-vex
-                (xa-r5x-pack-i32-i16-vex
-                  (xa-r5x-idct-8col-avx-fast
-                    (xa-r5x-tr8x8-i16-vex
-                      (xa-r5x-pack-i32-i16-vex (xa-r5x-idct-8col-avx-fast a11 0 128 nil 576) 128 0 0)
-                      0 0)
-                    0 128 t 576)
-                  128 0 0)
-                0 0))
-         (a13 (xa-r5x-vex (xa-r5x-vex (xa-asm a12 (mov-ri 0 8388736) (mov-rm 6 4 416) (mov-rr 9 4) (mov-ri 8 8))
-                1 0 0 0 110 5 0 -1) 1 0 0 0 112 5 5 0))
-         (a14 (xa-asm (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-asm a13 (label "Lr5jpi_st"))
-                1 0 2 111 0 9 0) 1 0 0 0 253 0 5 -1) 1 0 0 0 103 0 0 -1) 1 0 1 214 0 14 0)
-                (add-rr 14 6) (add-ri 9 16) (sub-ri 8 1) (jcc "ne" "Lr5jpi_st")
+               (vmovdqu-my 4 128 0) (vmovdqu-my 4 160 1) (vmovdqu-my 4 192 2) (vmovdqu-my 4 224 3)))
+         ;; In-register 15-diagonal inverse zigzag -> xmm0..xmm7 -> zero-stack 2D AVX2 IDCT directly into [r14 + r*stride(r6)]!
+         (a14 (xa-asm (xa-r5x-idct-2d-inreg-regs (xa-asm (xa-r5x-izz16-load a6 128 544) (mov-rm 6 4 416)) 576 14 6)
                 (label "Lr5jpi_bx_nx") (add-ri 13 1) (jmp "Lr5jpi_bx")
                 (label "Lr5jpi_by_nx") (add-ri 12 1) (jmp "Lr5jpi_by")
                 (label "Lr5jpi_done")
@@ -1624,6 +1917,7 @@
                (cmp-ri 9 6) (jcc "e" "Lr5j_prog_ac")
                (cmp-ri 9 7) (jcc "e" "Lr5j_prog_ac")
                (cmp-ri 9 8) (jcc "e" "Lr5j_prog_idct")
+               (cmp-ri 9 9) (jcc "e" "Lr5j_prog_dc")
                (cmp-ri 9 2) (jcc "e" "Lr5j_dec_row") (jmp "Lr5j_enc_row")
                (label "Lr5p_nf15")
                (cmp-ri 7 7) (jcc "e" "Lr5p_pal8_rgb")
@@ -1652,7 +1946,8 @@
                (cmp-ri 9 2) (jcc "e" 25) (cmp-ri 9 4) (jcc "e" 7)
                (mov-rr 0 11) (and-ri 0 16) (cmp-ri 0 0) (jcc "e" 28) (jmp 5)))
          (a1 (xa-r5x-jpeg-prog-idct-onto
-               (xa-r5x-jpeg-prog-ac-onto
+               (xa-r5x-jpeg-prog-dc-onto
+                 (xa-r5x-jpeg-prog-ac-onto
                  (xa-r5x-vp8l-dec-onto
                    (xa-r5x-jpeg-dec-row-onto
                      (xa-r5x-jpeg-enc-row-onto
@@ -1664,7 +1959,7 @@
                                  (xa-r5x-png-bpp12-onto
                                    (xa-r5x-png-paeth-onto
                                      (xa-r5x-png-sub-avg-onto
-                                       (xa-r5x-png-up-onto a0))))))))))))))))
+                                       (xa-r5x-png-up-onto a0)))))))))))))))))
     (reverse (xa-asm a1 (label 28) (xor-rr 0 0) (label 29) (ret)))))
 
 ;; ---------------------------------------------------------------------------
@@ -2364,11 +2659,22 @@
 ;; [rsp+64]=saved_cnt, [rsp+72]=saved_dp, [rsp+80]=nonhev_any.
 (def- xa-r5x-vp8-lpf-ir ()
   (let* ((a0 (xa-asm nil (label "rt_r5_vp8_lpf_hw")
-               ;; Bit 16 set => Wave 20 VP8 MB token bool-decode (bit 17=0) or 4x4 IDCT add (bit 17=1); r11 = rdi >> 18.
+               ;; Bit 16 set => VP8 R5 leaves:
+               ;;   bit17=1,bit18=1 => Lr5v_vp8_row_recon (r11 = rdi >> 19);
+               ;;   bit17=1,bit18=0 => Lr5v_vp8_idct (r11 = rdi >> 19);
+               ;;   bit17=0,bit18=1 => Lr5v_vp8_row_res (r11 = rdi >> 19);
+               ;;   bit17=0,bit18=0 => Lr5v_vp8_res (r11 = rdi >> 18).
                (mov-rr 0 7) (and-ri 0 65536) (cmp-ri 0 0) (jcc "e" "Lr5v_lpf_go")
-               (mov-rr 11 7) (shr-ri 11 18)
-               (mov-rr 0 7) (and-ri 0 131072) (cmp-ri 0 0) (jcc "ne" "Lr5v_vp8_idct")
-               (jmp "Lr5v_vp8_res")
+               (mov-rr 0 7) (and-ri 0 131072) (cmp-ri 0 0) (jcc "e" "Lr5v_dis_res")
+               (mov-rr 0 7) (and-ri 0 262144) (cmp-ri 0 0) (jcc "e" "Lr5v_dis_idct")
+               (mov-rr 11 7) (shr-ri 11 19) (jmp "Lr5v_vp8_row_recon")
+               (label "Lr5v_dis_idct")
+               (mov-rr 11 7) (shr-ri 11 19) (jmp "Lr5v_vp8_idct")
+               (label "Lr5v_dis_res")
+               (mov-rr 0 7) (and-ri 0 262144) (cmp-ri 0 0) (jcc "e" "Lr5v_dis_one")
+               (mov-rr 11 7) (shr-ri 11 19) (jmp "Lr5v_vp8_row_res")
+               (label "Lr5v_dis_one")
+               (mov-rr 11 7) (shr-ri 11 18) (jmp "Lr5v_vp8_res")
                (label "Lr5v_lpf_go") (sub-ri 4 104)
                (mov-rr 10 7) (shr-ri 10 4) (and-ri 10 255) (mov-mr 4 64 10)
                (mov-rr 8 1) (shr-ri 8 16) (and-ri 8 255) (shl-ri 8 1) (add-ri 8 1)
@@ -2425,9 +2731,11 @@
          (a9 (xa-asm a8 (label 15)
                (mov-rm 0 4 72) (sub-ri 0 1) (mov-mr 4 72 0) (jcc "e" 29)
                (mov-rr 0 2) (shl-ri 0 3) (add-rr 6 0) (jmp 11))))
-    (reverse (xa-r5x-vp8-idct-onto
-               (xa-r5x-vp8-res-onto
-                 (xa-asm a9 (label 29) (mov-rm 0 4 64) (add-ri 4 104) (ret)))))))
+    (reverse (xa-r5x-vp8-row-recon-onto
+               (xa-r5x-vp8-row-res-onto
+                 (xa-r5x-vp8-idct-onto
+                   (xa-r5x-vp8-res-onto
+                     (xa-asm a9 (label 29) (mov-rm 0 4 64) (add-ri 4 104) (ret)))))))))
 
 ;; Store 8 transposed V-chunk rows from xmm0..xmm7 to [rcx] in MB mode (6B p2..q2 at -3..+2).
 (def- xa-r5x-lpf-vstore-mb (acc r)
