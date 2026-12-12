@@ -379,6 +379,8 @@
                                rjs node bun want "wasm32 -O2 --wasm-embedded"))
          (fw5 (check-wasm-mode alien src (join-path work "w_gc64k.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact" "--gc-size" "65536")
                                rjs node bun want "wasm32 -O2 compact GC64K"))
+         (fw6 (check-wasm-mode alien src (join-path work "w_nosimd.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact" "--wasm-no-simd")
+                               rjs node bun want "wasm32 -O2 compact --wasm-no-simd"))
          (fo1 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-no-tail-call") nil "notc_mutual"))
          (fo2 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-embedded") nil "emb_mutual"))
          (fo3 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-no-tail-call") t "notc_clo"))
@@ -414,7 +416,7 @@
          (f-irv (ck (fx= (vec-ref ir-v 0) 0)
                     "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)"
                     (cat (vec-ref ir-v 1) (vec-ref ir-v 2)))))
-    (fx+ f-ut (fx+ f-ux (fx+ f-uw (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ fo1 (fx+ fo2 (fx+ fo3 (fx+ fb1 (fx+ fb2 (fx+ f-uc (fx+ f-a64 f-irv)))))))))))))))))))
+    (fx+ f-ut (fx+ f-ux (fx+ f-uw (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ fw6 (fx+ fo1 (fx+ fo2 (fx+ fo3 (fx+ fb1 (fx+ fb2 (fx+ f-uc (fx+ f-a64 f-irv))))))))))))))))))))
 
 ;; Entrypoint creating an isolated workspace and running all Wasm32 + AArch64 codegen regression checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
