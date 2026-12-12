@@ -3889,13 +3889,13 @@ xa_air_opt_r496_selftest() ->
             end;
         false -> nil
     end,
-    xa_air_opt_licm_st_fails(
-        [
-            xa_air_opt_licm_st_check(DpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-            xa_air_opt_licm_st_check(PwOk, "r496-pwf-chain-lenof-fact-subst")
-        ],
-        nil
-    ).
+    (xa_air_opt_licm_st_fails(
+    [
+        xa_air_opt_licm_st_check(DpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+        xa_air_opt_licm_st_check(PwOk, "r496-pwf-chain-lenof-fact-subst")
+    ],
+    nil
+) ++ xa_air_opt_l_c3_selftest()).
 
 %% Alien semantics helpers
 

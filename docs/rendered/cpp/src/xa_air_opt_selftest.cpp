@@ -4209,12 +4209,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
-  return xa_air_opt_licm_st_fails(
+  return al_append(xa_air_opt_licm_st_fails(
     al_list(
       xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
       xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
     ),
     nullptr
-  );
+  ), xa_air_opt_l_c3_selftest());
 }
 

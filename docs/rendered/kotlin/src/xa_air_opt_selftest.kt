@@ -2748,12 +2748,15 @@ fun xaAirOptR496Selftest(): Any? {
         xaAirOptR496InstLenofOkP(listOf(p1Blk), 0L, 1L, xaAirFnValtbl(fPw), "vj1") != null &&
         vrPw != null &&
         vrPw.first != null)
-    return xaAirOptLicmStFails(
-        listOf(
-            xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-            xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
+    return append(
+        xaAirOptLicmStFails(
+            listOf(
+                xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+                xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
+            ),
+            null
         ),
-        null
+        xaAirOptLC3Selftest()
     )
 }
 
