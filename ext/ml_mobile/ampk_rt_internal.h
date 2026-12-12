@@ -338,5 +338,8 @@ void ampk_test_set_cgroup_hook(ampk_avail_hook_fn fn, void *ctx);
 uint32_t ampk_test_model_stack_bytes(const ampk_model *m);
 uint64_t ampk_test_model_kv_hash(const ampk_model *m);
 void ampk_test_ledger_totals(uint64_t *out_reserved, uint64_t *out_reserved_cg);
+#if defined(__linux__)
+int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap);
+#endif
 
 #endif /* AMPK_RT_INTERNAL_H */
