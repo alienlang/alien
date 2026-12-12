@@ -4038,7 +4038,9 @@ fn xa_air_opt_lv_fmm2_s2(la: Val, pn: Val, lp: Val, iv: Val, fx: Val) -> Val {
 // local
 fn xa_air_opt_lv_find_fmm2_all(hps: Val, k: i64, step2_p: Val, cmap: Val, lp: Val, iv: Val, fx: Val, ety: Val, items: Val, cidxs: Val) -> Val {
     if hps.is_none() {
-        if (pairp(items) && (xa_list_len(items) <= 4)) {
+        if (pairp(items) &&
+            (xa_list_len(items) <= 4) &&
+            al_truthy(&(xa_air_opt_lv_fmm_cidxs_ok_p(cidxs, items)))) {
             vec![
                 ety,
                 reverse(items),
@@ -4054,7 +4056,8 @@ fn xa_air_opt_lv_find_fmm2_all(hps: Val, k: i64, step2_p: Val, cmap: Val, lp: Va
         let la = nth(k, lp[6]);
         if ((k == iv[0]) || (la == vec![sym("var"), pn])) {
             xa_air_opt_lv_find_fmm2_all(tail(hps), al_wrap((k + 1)), step2_p, cmap, lp, iv, fx, ety, items, cidxs)
-        } else if (cmap.contains_key(k) && al_truthy(&(xa_air_opt_lv_fr_cache_la_ok_p(la, pn, fx)))) {
+        } else if (cmap.contains_key(k) &&
+            al_truthy(&(xa_air_opt_lv_fmm_cache_la_ok_p(la, pn, cmap.get(k), lp, fx)))) {
             xa_air_opt_lv_find_fmm2_all(tail(hps), al_wrap((k + 1)), step2_p, cmap, lp, iv, fx, ety, items, cons(cons(k, cmap.get(k)), cidxs))
         } else if (!(nth(1, p) == "f64")) {
             None
@@ -5862,37 +5865,14 @@ pub fn xa_air_opt_lv_fr_scan(wl: Val, lds: Val, scs: Val, has_ld: Val, nops: i64
     }
 }
 
-/// True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+/// True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses).
 pub fn xa_air_opt_lv_fr_cache_la_ok_p(la: Val, cnm: Val, fx: Val) -> Val {
-    let op = xa_air_opt_loop_def_op(la, fx);
-    let as_ = xa_air_opt_loop_def_args(la, fx);
-    let cv = vec![sym("var"), cnm];
+    let blocks = fx[0];
     (
-        (la == cv) ||
+        (xa_air_opt_loop_def_op(la, fx) == "h.const") &&
         (
-            ((op == "h.const") && (as_ == vec![vec![sym("imm-nil")]])) ||
-            (
-                (op == "l.select") &&
-                (
-                    (xa_list_len(as_) == 3) &&
-                    (
-                        (
-                            (nth(2, as_) == cv) &&
-                            (
-                                (xa_air_opt_loop_def_op(nth(1, as_), fx) == "h.const") &&
-                                (xa_air_opt_loop_def_args(nth(1, as_), fx) == vec![vec![sym("imm-nil")]])
-                            )
-                        ) ||
-                        (
-                            (nth(1, as_) == cv) &&
-                            (
-                                (xa_air_opt_loop_def_op(nth(2, as_), fx) == "h.const") &&
-                                (xa_air_opt_loop_def_args(nth(2, as_), fx) == vec![vec![sym("imm-nil")]])
-                            )
-                        )
-                    )
-                )
-            )
+            (xa_air_opt_loop_def_args(la, fx) == vec![vec![sym("imm-nil")]]) &&
+            (xa_air_opt_lv_var_uses(blocks, 0, blocks.len(), vec![sym("var"), cnm], 0) == 2)
         )
     )
 }

@@ -7086,7 +7086,18 @@ func xaAirOptLvUnbox1aParam(fn any, fx any, lp any, hps any, k int64) any {
 		rbOk := alOr(
 			(rb < 0),
 			func() any {
-				return xaAirOptLicmTagP(xaAirBlkAttrs(alVecRef(blocks, alVecRef(lp, 0))), "lv-bce-fh")
+				return alAnd(
+					xaAirOptLicmTagP(xaAirBlkAttrs(alVecRef(blocks, alVecRef(lp, 0))), "lv-bce-fh"),
+					func() any {
+						return xaAirOptLvClosedOrTrapP(
+							alVecRef(lp, 2),
+							alVecRef(lp, 0),
+							alVecRef(lp, 1),
+							blocks,
+							alVecRef(fx, 1),
+						)
+					},
+				)
 			},
 		)
 		ok := alAnd(
@@ -7192,21 +7203,21 @@ func xaAirOptLvUnbox1aBlks(blocks any, b int64, nb int64, info any, acc any) any
 	}
 }
 
-// Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`.
+// Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`.
 // local
-func xaAirOptLv1bSelCnt(blocks any, b int64, nb int64, rnm any, cset any, lset any, cnt int64) any {
+func xaAirOptLv1bSelCnt(blocks any, b int64, nb int64, rnm any, fv any, lset any, fx any, cnt int64) any {
 	if (b >= nb) {
 		return cnt
 	} else {
 		iv := xaAirBlkInsts(alVecRef(blocks, b))
-		c1 := xaAirOptLv1bSelI(iv, 0, alLen(iv), rnm, cset, lset, cnt)
-		return xaAirOptLv1bSelCnt(blocks, alWrap((b + 1)), nb, rnm, cset, lset, c1)
+		c1 := xaAirOptLv1bSelI(iv, 0, alLen(iv), rnm, fv, lset, fx, cnt)
+		return xaAirOptLv1bSelCnt(blocks, alWrap((b + 1)), nb, rnm, fv, lset, fx, c1)
 	}
 }
 
-// Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`.
+// Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg.
 // local
-func xaAirOptLv1bSelI(iv any, i int64, n int64, rnm any, cset any, lset any, cnt int64) any {
+func xaAirOptLv1bSelI(iv any, i int64, n int64, rnm any, fv any, lset any, fx any, cnt int64) any {
 	if (i >= n) {
 		return cnt
 	} else {
@@ -7214,45 +7225,26 @@ func xaAirOptLv1bSelI(iv any, i int64, n int64, rnm any, cset any, lset any, cnt
 		ds := xaAirInstDsts(ins)
 		as := xaAirInstArgs(ins)
 		dn := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return nth(0, alHead(ds)) }; return nil }()
+		ent := func() any {
+			if ((!(dn == nil)) &&
+				alHas(lset, dn) &&
+				alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.select") &&
+				(xaListLen(as) == 3)) {
+				return alGet(lset, dn)
+			} else {
+				return nil
+			}
+		}()
+		rt := (pairp(ent) &&
+			alEqual(nth(1, as), []any{alSym("var"), rnm}) &&
+			alEqual(nth(2, as), []any{alSym("var"), nth(0, ent)}))
+		rf := (pairp(ent) &&
+			alEqual(nth(2, as), []any{alSym("var"), rnm}) &&
+			alEqual(nth(1, as), []any{alSym("var"), nth(0, ent)}))
 		hit := alAnd(
-			(!(dn == nil)),
+			alOr(rt, func() any { return rf }),
 			func() any {
-				return alAnd(
-					alHas(lset, dn),
-					func() any {
-						return alAnd(
-							alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.select"),
-							func() any {
-								return alAnd(
-									(xaListLen(as) == 3),
-									func() any {
-										return alAnd(
-											(!(alEqual(nth(1, as), nth(2, as)))),
-											func() any {
-												return alOr(
-													alAnd(
-														alEqual(nth(1, as), []any{alSym("var"), rnm}),
-														func() any {
-															return alAnd(xaAirOptLicmVarP(nth(2, as)), func() any { return alHas(cset, nth(1, nth(2, as))) })
-														},
-													),
-													func() any {
-														return alAnd(
-															alEqual(nth(2, as), []any{alSym("var"), rnm}),
-															func() any {
-																return alAnd(xaAirOptLicmVarP(nth(1, as)), func() any { return alHas(cset, nth(1, nth(1, as))) })
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
+				return xaAirOptLvCacheSelMatchP(nth(0, as), rt, fv, nth(1, ent), nth(2, ent), fx)
 			},
 		)
 		return xaAirOptLv1bSelI(
@@ -7260,39 +7252,49 @@ func xaAirOptLv1bSelI(iv any, i int64, n int64, rnm any, cset any, lset any, cnt
 			alWrap((i + 1)),
 			n,
 			rnm,
-			cset,
+			fv,
 			lset,
+			fx,
 			func() any { if alTruthy(hit) { return alWrap((cnt + 1)) }; return cnt }(),
 		)
 	}
 }
 
-// Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use).
+// Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses.
 // local
-func xaAirOptLv1bSets(cks any, hps any, lp any, blocks any, nb any, cset any, lset any) any {
+func xaAirOptLv1bSets(cks any, cm any, hps any, lp any, blocks any, nb any, lset any) any {
 	if (cks == nil) {
-		return alCons(cset, lset)
+		return lset
 	} else {
 		ci := alHead(cks)
 		cnm := nth(0, nth(ci, hps))
+		ui := alGet(cm, ci)
 		la := nth(ci, alVecRef(lp, 6))
 		lnm := func() any { if alTruthy(xaAirOptLicmVarP(la)) { return nth(1, la) }; return nil }()
-		l1 := func() any { if ((!(lnm == nil)) && (xaAirOptLvVarUses(blocks, 0, nb, la, 0) == 1)) { return alPut(lset, lnm, true) }; return lset }()
-		return xaAirOptLv1bSets(alTail(cks), hps, lp, blocks, nb, alPut(cset, cnm, true), l1)
+		l1 := func() any {
+			if ((!(lnm == nil)) &&
+				(xaAirOptLvVarUses(blocks, 0, nb, la, 0) == 1) &&
+				(xaAirOptLvVarUses(blocks, 0, nb, []any{alSym("var"), cnm}, 0) == 3)) {
+				return alPut(lset, lnm, []any{cnm, nth(0, nth(ui, hps)), nth(ui, alVecRef(lp, 6))})
+			} else {
+				return lset
+			}
+		}()
+		return xaAirOptLv1bSets(alTail(cks), cm, hps, lp, blocks, nb, l1)
 	}
 }
 
 // Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil.
 // local
-func xaAirOptLvUnbox1bBids(bids any, fn any, fx any, lp any, cset any, lset any) any {
+func xaAirOptLvUnbox1bBids(bids any, fn any, fx any, lp any, lset any) any {
 	if (bids == nil) {
 		return nil
 	} else {
 		bid := alHead(bids)
 		blk := alVecRef(alVecRef(fx, 0), bid)
-		hit := xaAirOptLvUnbox1bScan(xaAirBlkInsts(blk), 0, alLen(xaAirBlkInsts(blk)), lp, fx, cset, lset)
+		hit := xaAirOptLvUnbox1bScan(xaAirBlkInsts(blk), 0, alLen(xaAirBlkInsts(blk)), lp, fx, lset)
 		if (hit == nil) {
-			return xaAirOptLvUnbox1bBids(alTail(bids), fn, fx, lp, cset, lset)
+			return xaAirOptLvUnbox1bBids(alTail(bids), fn, fx, lp, lset)
 		} else {
 			pnm := nth(0, hit)
 			rnm := nth(1, hit)
@@ -7312,9 +7314,9 @@ func xaAirOptLvUnbox1bBids(bids any, fn any, fx any, lp any, cset any, lset any)
 	}
 }
 
-// Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil.
+// Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil.
 // local
-func xaAirOptLvUnbox1bScan(iv any, i int64, n int64, lp any, fx any, cset any, lset any) any {
+func xaAirOptLvUnbox1bScan(iv any, i int64, n int64, lp any, fx any, lset any) any {
 	if (i >= n) {
 		return nil
 	} else {
@@ -7325,13 +7327,13 @@ func xaAirOptLvUnbox1bScan(iv any, i int64, n int64, lp any, fx any, cset any, l
 		blocks := alVecRef(fx, 0)
 		nb := alLen(blocks)
 		tu := func() any { if (bt == nil) { return 0 }; return xaAirOptLvVarUses(blocks, 0, nb, []any{alSym("var"), rnm}, 0) }()
-		su := func() any { if (tu > 0) { return xaAirOptLv1bSelCnt(blocks, 0, nb, rnm, cset, lset, 0) }; return -1 }()
+		su := func() any { if (tu == 1) { return xaAirOptLv1bSelCnt(blocks, 0, nb, rnm, nth(1, bt), lset, fx, 0) }; return -1 }()
 		if ((tu == 1) &&
 			(tu == su) &&
 			alTruthy(xaAirOptLvFactsCleanP(blocks, 0, nb, alPut(alPut(map[any]any{}, nth(0, bt), true), rnm, true)))) {
 			return []any{nth(0, bt), rnm}
 		} else {
-			return xaAirOptLvUnbox1bScan(iv, alWrap((i + 1)), n, lp, fx, cset, lset)
+			return xaAirOptLvUnbox1bScan(iv, alWrap((i + 1)), n, lp, fx, lset)
 		}
 	}
 }
@@ -7382,22 +7384,22 @@ func xaAirOptLvUnboxHdrs(hdrs any, fn any, fx any) any {
 			return r1
 		} else {
 			cm := func() any { if (lp == nil) { return map[any]any{} }; return xaAirOptLvMvCacheMap(lp, iv, fx) }()
-			cs := func() any {
+			lset := func() any {
 				if (alLen(cm) == 0) {
 					return nil
 				} else {
 					return xaAirOptLv1bSets(
 						mapKeys(cm),
+						cm,
 						hps,
 						lp,
 						alVecRef(fx, 0),
 						alLen(alVecRef(fx, 0)),
 						map[any]any{},
-						map[any]any{},
 					)
 				}
 			}()
-			r2 := func() any { if (cs == nil) { return nil }; return xaAirOptLvUnbox1bBids(alVecRef(lp, 2), fn, fx, lp, alHead(cs), alTail(cs)) }()
+			r2 := func() any { if ((lset == nil) || (alLen(lset) == 0)) { return nil }; return xaAirOptLvUnbox1bBids(alVecRef(lp, 2), fn, fx, lp, lset) }()
 			if (!(r2 == nil)) {
 				return r2
 			} else {

@@ -7237,7 +7237,11 @@ xa_air_opt_lv_unbox_1a_param(Fn, Fx, Lp, Hps, K) ->
             RbOk = case (Rb < 0) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_at(Blocks, al_at(Lp, 0))), "lv-bce-fh")
+                    case al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_at(Blocks, al_at(Lp, 0))), "lv-bce-fh")) of
+                        true ->
+                            xa_air_opt_lv_closed_or_trap_p(al_at(Lp, 2), al_at(Lp, 0), al_at(Lp, 1), Blocks, al_at(Fx, 1));
+                        false -> nil
+                    end
             end,
             Ok = case (not (Lds =:= nil orelse Lds =:= [])) of
                 true ->
@@ -7335,22 +7339,22 @@ xa_air_opt_lv_unbox_1a_blks(Blocks, B, Nb, Info, Acc) ->
             )
     end.
 
-%% Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`.
+%% Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`.
 % local
-% -spec xa_air_opt_lv_1b_sel_cnt(any(), integer(), integer(), any(), any(), any(), integer()) -> any().
-xa_air_opt_lv_1b_sel_cnt(Blocks, B, Nb, Rnm, Cset, Lset, Cnt) ->
+% -spec xa_air_opt_lv_1b_sel_cnt(any(), integer(), integer(), any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_lv_1b_sel_cnt(Blocks, B, Nb, Rnm, Fv, Lset, Fx, Cnt) ->
     case (B >= Nb) of
         true -> Cnt;
         false ->
             Iv = xa_air_blk_insts(al_at(Blocks, B)),
-            C1 = xa_air_opt_lv_1b_sel_i(Iv, 0, al_len(Iv), Rnm, Cset, Lset, Cnt),
-            xa_air_opt_lv_1b_sel_cnt(Blocks, al_wrap((B + 1)), Nb, Rnm, Cset, Lset, C1)
+            C1 = xa_air_opt_lv_1b_sel_i(Iv, 0, al_len(Iv), Rnm, Fv, Lset, Fx, Cnt),
+            xa_air_opt_lv_1b_sel_cnt(Blocks, al_wrap((B + 1)), Nb, Rnm, Fv, Lset, Fx, C1)
     end.
 
-%% Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`.
+%% Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg.
 % local
-% -spec xa_air_opt_lv_1b_sel_i(any(), integer(), integer(), any(), any(), any(), integer()) -> any().
-xa_air_opt_lv_1b_sel_i(Iv, I, N, Rnm, Cset, Lset, Cnt) ->
+% -spec xa_air_opt_lv_1b_sel_i(any(), integer(), integer(), any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_lv_1b_sel_i(Iv, I, N, Rnm, Fv, Lset, Fx, Cnt) ->
     case (I >= N) of
         true -> Cnt;
         false ->
@@ -7361,45 +7365,22 @@ xa_air_opt_lv_1b_sel_i(Iv, I, N, Rnm, Cset, Lset, Cnt) ->
                 true -> al_nth(0, al_car(Ds));
                 false -> nil
             end,
-            Hit = case (not (Dn =:= nil orelse Dn =:= [])) of
+            Ent = case ((not (Dn =:= nil orelse Dn =:= [])) andalso
+                maps:is_key(Dn, Lset) andalso
+                (xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) =:= "l.select") andalso
+                (xa_list_len(As) =:= 3)) of
+                true -> maps:get(Dn, Lset, nil);
+                false -> nil
+            end,
+            Rt = ((is_list(Ent) andalso Ent =/= []) andalso
+                (al_nth(1, As) =:= [var, Rnm]) andalso
+                (al_nth(2, As) =:= [var, al_nth(0, Ent)])),
+            Rf = ((is_list(Ent) andalso Ent =/= []) andalso
+                (al_nth(2, As) =:= [var, Rnm]) andalso
+                (al_nth(1, As) =:= [var, al_nth(0, Ent)])),
+            Hit = case (al_truthy(Rt) orelse al_truthy(Rf)) of
                 true ->
-                    case maps:is_key(Dn, Lset) of
-                        true ->
-                            case (xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) =:= "l.select") of
-                                true ->
-                                    case (xa_list_len(As) =:= 3) of
-                                        true ->
-                                            case (not (al_nth(1, As) =:= al_nth(2, As))) of
-                                                true ->
-                                                    case case (al_nth(1, As) =:= [var, Rnm]) of
-                                                        true ->
-                                                            case al_truthy(xa_air_opt_licm_var_p(al_nth(2, As))) of
-                                                                true ->
-                                                                    maps:is_key(al_nth(1, al_nth(2, As)), Cset);
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end of
-                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                        _ ->
-                                                            case (al_nth(2, As) =:= [var, Rnm]) of
-                                                                true ->
-                                                                    case al_truthy(xa_air_opt_licm_var_p(al_nth(1, As))) of
-                                                                        true ->
-                                                                            maps:is_key(al_nth(1, al_nth(1, As)), Cset);
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
+                    xa_air_opt_lv_cache_sel_match_p(al_nth(0, As), Rt, Fv, al_nth(1, Ent), al_nth(2, Ent), Fx);
                 false -> nil
             end,
             xa_air_opt_lv_1b_sel_i(
@@ -7407,8 +7388,9 @@ xa_air_opt_lv_1b_sel_i(Iv, I, N, Rnm, Cset, Lset, Cnt) ->
                 al_wrap((I + 1)),
                 N,
                 Rnm,
-                Cset,
+                Fv,
                 Lset,
+                Fx,
                 case al_truthy(Hit) of
                     true -> al_wrap((Cnt + 1));
                     false -> Cnt
@@ -7416,46 +7398,40 @@ xa_air_opt_lv_1b_sel_i(Iv, I, N, Rnm, Cset, Lset, Cnt) ->
             )
     end.
 
-%% Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use).
+%% Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses.
 % local
-xa_air_opt_lv_1b_sets(Cks, Hps, Lp, Blocks, Nb, Cset, Lset) ->
+xa_air_opt_lv_1b_sets(Cks, Cm, Hps, Lp, Blocks, Nb, Lset) ->
     case (Cks =:= nil orelse Cks =:= []) of
-        true -> al_cons(Cset, Lset);
+        true -> Lset;
         false ->
             Ci = al_car(Cks),
             Cnm = al_nth(0, al_nth(Ci, Hps)),
+            Ui = maps:get(Ci, Cm, nil),
             La = al_nth(Ci, al_at(Lp, 6)),
             Lnm = case al_truthy(xa_air_opt_licm_var_p(La)) of
                 true -> al_nth(1, La);
                 false -> nil
             end,
             L1 = case ((not (Lnm =:= nil orelse Lnm =:= [])) andalso
-                (xa_air_opt_lv_var_uses(Blocks, 0, Nb, La, 0) =:= 1)) of
-                true -> al_put(Lset, Lnm, true);
+                (xa_air_opt_lv_var_uses(Blocks, 0, Nb, La, 0) =:= 1) andalso
+                (xa_air_opt_lv_var_uses(Blocks, 0, Nb, [var, Cnm], 0) =:= 3)) of
+                true -> al_put(Lset, Lnm, [Cnm, al_nth(0, al_nth(Ui, Hps)), al_nth(Ui, al_at(Lp, 6))]);
                 false -> Lset
             end,
-            xa_air_opt_lv_1b_sets(al_cdr(Cks), Hps, Lp, Blocks, Nb, al_put(Cset, Cnm, true), L1)
+            xa_air_opt_lv_1b_sets(al_cdr(Cks), Cm, Hps, Lp, Blocks, Nb, L1)
     end.
 
 %% Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil.
 % local
-xa_air_opt_lv_unbox_1b_bids(Bids, Fn, Fx, Lp, Cset, Lset) ->
+xa_air_opt_lv_unbox_1b_bids(Bids, Fn, Fx, Lp, Lset) ->
     case (Bids =:= nil orelse Bids =:= []) of
         true -> nil;
         false ->
             Bid = al_car(Bids),
             Blk = al_at(al_at(Fx, 0), Bid),
-            Hit = xa_air_opt_lv_unbox_1b_scan(
-                xa_air_blk_insts(Blk),
-                0,
-                al_len(xa_air_blk_insts(Blk)),
-                Lp,
-                Fx,
-                Cset,
-                Lset
-            ),
+            Hit = xa_air_opt_lv_unbox_1b_scan(xa_air_blk_insts(Blk), 0, al_len(xa_air_blk_insts(Blk)), Lp, Fx, Lset),
             case (Hit =:= nil orelse Hit =:= []) of
-                true -> xa_air_opt_lv_unbox_1b_bids(al_cdr(Bids), Fn, Fx, Lp, Cset, Lset);
+                true -> xa_air_opt_lv_unbox_1b_bids(al_cdr(Bids), Fn, Fx, Lp, Lset);
                 false ->
                     Pnm = al_nth(0, Hit),
                     Rnm = al_nth(1, Hit),
@@ -7473,10 +7449,10 @@ xa_air_opt_lv_unbox_1b_bids(Bids, Fn, Fx, Lp, Cset, Lset) ->
             end
     end.
 
-%% Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil.
+%% Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil.
 % local
-% -spec xa_air_opt_lv_unbox_1b_scan(any(), integer(), integer(), any(), any(), any(), any()) -> any().
-xa_air_opt_lv_unbox_1b_scan(Iv, I, N, Lp, Fx, Cset, Lset) ->
+% -spec xa_air_opt_lv_unbox_1b_scan(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_opt_lv_unbox_1b_scan(Iv, I, N, Lp, Fx, Lset) ->
     case (I >= N) of
         true -> nil;
         false ->
@@ -7498,15 +7474,15 @@ xa_air_opt_lv_unbox_1b_scan(Iv, I, N, Lp, Fx, Cset, Lset) ->
                 true -> 0;
                 false -> xa_air_opt_lv_var_uses(Blocks, 0, Nb, [var, Rnm], 0)
             end,
-            Su = case (Tu > 0) of
-                true -> xa_air_opt_lv_1b_sel_cnt(Blocks, 0, Nb, Rnm, Cset, Lset, 0);
+            Su = case (Tu =:= 1) of
+                true -> xa_air_opt_lv_1b_sel_cnt(Blocks, 0, Nb, Rnm, al_nth(1, Bt), Lset, Fx, 0);
                 false -> -1
             end,
             case ((Tu =:= 1) andalso
                 (Tu =:= Su) andalso
                 al_truthy(xa_air_opt_lv_facts_clean_p(Blocks, 0, Nb, al_put(al_put(#{}, al_nth(0, Bt), true), Rnm, true)))) of
                 true -> [al_nth(0, Bt), Rnm];
-                false -> xa_air_opt_lv_unbox_1b_scan(Iv, al_wrap((I + 1)), N, Lp, Fx, Cset, Lset)
+                false -> xa_air_opt_lv_unbox_1b_scan(Iv, al_wrap((I + 1)), N, Lp, Fx, Lset)
             end
     end.
 
@@ -7577,13 +7553,13 @@ xa_air_opt_lv_unbox_hdrs(Hdrs, Fn, Fx) ->
                         true -> #{};
                         false -> xa_air_opt_lv_mv_cache_map(Lp, Iv, Fx)
                     end,
-                    Cs = case (al_len(Cm) =:= 0) of
+                    Lset = case (al_len(Cm) =:= 0) of
                         true -> nil;
-                        false -> xa_air_opt_lv_1b_sets(maps:keys(Cm), Hps, Lp, al_at(Fx, 0), al_len(al_at(Fx, 0)), #{}, #{})
+                        false -> xa_air_opt_lv_1b_sets(maps:keys(Cm), Cm, Hps, Lp, al_at(Fx, 0), al_len(al_at(Fx, 0)), #{})
                     end,
-                    R2 = case (Cs =:= nil orelse Cs =:= []) of
+                    R2 = case ((Lset =:= nil orelse Lset =:= []) orelse (al_len(Lset) =:= 0)) of
                         true -> nil;
-                        false -> xa_air_opt_lv_unbox_1b_bids(al_at(Lp, 2), Fn, Fx, Lp, al_car(Cs), al_cdr(Cs))
+                        false -> xa_air_opt_lv_unbox_1b_bids(al_at(Lp, 2), Fn, Fx, Lp, Lset)
                     end,
                     case (not (R2 =:= nil orelse R2 =:= [])) of
                         true -> R2;

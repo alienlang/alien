@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 222 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -565,6 +565,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_lv_st_mbce_ok();
 [[nodiscard]] AlVal xa_air_opt_lv_fr_emit_op(auto nd, auto off, auto lmap, auto smap, auto vty, auto ms, auto fx);
 [[nodiscard]] AlVal xa_air_opt_lv_fr_mk_exit(auto ve_nm, auto lp, auto mode, auto specs, auto cidxs, auto vty, auto fx, auto taken);
+[[nodiscard]] AlVal xa_air_opt_lv_fmm_has_uidx_p(int64_t uidx, auto items);
+[[nodiscard]] AlVal xa_air_opt_lv_st_cache_ok();
 
 /// Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 /// its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -6780,7 +6782,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           "lv-mw2-slp"
         ),
         xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_mw2"), "lv-mw2-unforce"),
-        xa_air_opt_licm_st_check(xa_air_opt_lv_st_mbce_ok(), "lv-mbce-merged-latch-ovf-tramp")
+        xa_air_opt_licm_st_check(xa_air_opt_lv_st_mbce_ok(), "lv-mbce-merged-latch-ovf-tramp"),
+        xa_air_opt_licm_st_check(xa_air_opt_lv_st_cache_ok(), "lv-cache-cond-soundness")
       ),
       xa_air_opt_bw_selftest()
     );
@@ -8310,5 +8313,129 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   }
+}
+
+/// True when a cache `l.select` with condition `cond-op` and new/nil on true arm iff `arm-t` matches `ula` of `unm`.
+[[nodiscard]] AlVal xa_air_opt_lv_cache_sel_match_p(auto cond_op, auto arm_t, auto fv_or_nil, auto unm, auto ula, auto fx) {
+  const auto uop = xa_air_opt_loop_def_op(ula, fx);
+  const auto uas = xa_air_opt_loop_def_args(ula, fx);
+  const auto uv = al_list(al_sym("var"), unm);
+  if (al_equal(uop, "l.select") &&
+    (xa_list_len(uas) == int64_t{3}) &&
+    al_equal(al_nth(int64_t{0}, uas), cond_op)) {
+    if (al_truthy(arm_t)) {
+      return (al_equal(al_nth(int64_t{2}, uas), uv) &&
+        (al_is_null(fv_or_nil) || al_equal(al_nth(int64_t{1}, uas), fv_or_nil)));
+    } else {
+      return (al_equal(al_nth(int64_t{1}, uas), uv) &&
+        (al_is_null(fv_or_nil) || al_equal(al_nth(int64_t{2}, uas), fv_or_nil)));
+    }
+  } else if ((al_equal(uop, "l.fmin") || al_equal(uop, "l.fmax")) &&
+    (xa_list_len(uas) == int64_t{2}) &&
+    al_equal(al_nth(int64_t{1}, uas), uv) &&
+    (al_is_null(fv_or_nil) || al_equal(al_nth(int64_t{0}, uas), fv_or_nil)) &&
+    al_equal(xa_air_opt_loop_def_op(cond_op, fx), "l.fcmp")) {
+    const auto fa = xa_air_opt_loop_def_args(cond_op, fx);
+    const auto cc = [&]() -> AlVal {
+      if ((xa_list_len(fa) == int64_t{3}) &&
+        al_is_pair(al_nth(int64_t{0}, fa)) &&
+        al_eq(al_head(al_nth(int64_t{0}, fa)), al_sym("imm-sym"))) {
+        return al_str(al_nth(int64_t{1}, al_nth(int64_t{0}, fa)));
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto vop = (al_equal(uop, "l.fmin") ? "v.min" : "v.max");
+    return ((al_equal(cc, "olt") || al_equal(cc, "ogt")) &&
+      al_equal(xa_air_opt_lv_mm_dir(
+        cc,
+        al_nth(int64_t{1}, fa),
+        al_nth(int64_t{2}, fa),
+        al_nth(int64_t{0}, uas),
+        uv,
+        arm_t
+      ), al_cons(vop, nullptr)));
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when `la` resets cache `cnm` (3 total uses) to `nil` on the exact min/max update condition of `uidx`.
+[[nodiscard]] AlVal xa_air_opt_lv_fmm_cache_la_ok_p(auto la, auto cnm, int64_t uidx, auto lp, auto fx) {
+  const auto blocks = al_at_c<0>(fx);
+  const auto hps = xa_air_blk_params(al_vec_ref(blocks, al_at_c<0>(lp)));
+  const auto as = al_if(al_equal(xa_air_opt_loop_def_op(la, fx), "l.select"), [&]() { return xa_air_opt_loop_def_args(la, fx); }, [&]() { return nullptr; });
+  const auto cv = al_list(al_sym("var"), cnm);
+  const auto nl_t = ((xa_list_len(as) == int64_t{3}) &&
+    al_equal(al_nth(int64_t{2}, as), cv) &&
+    al_equal(xa_air_opt_loop_def_op(al_nth(int64_t{1}, as), fx), "h.const") &&
+    al_equal(xa_air_opt_loop_def_args(al_nth(int64_t{1}, as), fx), al_list(al_list(al_sym("imm-nil")))));
+  const auto nl_f = ((xa_list_len(as) == int64_t{3}) &&
+    al_equal(al_nth(int64_t{1}, as), cv) &&
+    al_equal(xa_air_opt_loop_def_op(al_nth(int64_t{2}, as), fx), "h.const") &&
+    al_equal(xa_air_opt_loop_def_args(al_nth(int64_t{2}, as), fx), al_list(al_list(al_sym("imm-nil")))));
+  return al_and(
+    al_or(nl_t, [&]() -> AlVal { return nl_f; }),
+    [&]() -> AlVal {
+      return al_and(
+        (xa_air_opt_lv_var_uses(blocks, int64_t{0}, al_len(blocks), cv, int64_t{0}) == int64_t{3}),
+        [&]() -> AlVal {
+          return xa_air_opt_lv_cache_sel_match_p(
+            al_nth(int64_t{0}, as),
+            nl_t,
+            nullptr,
+            al_nth(int64_t{0}, al_nth(uidx, hps)),
+            al_nth(uidx, al_at_c<6>(lp)),
+            fx
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True when every `(cidx . uidx)` pair in `cidxs` targets a matched accumulator `uidx` in `items`.
+[[nodiscard]] AlVal xa_air_opt_lv_fmm_cidxs_ok_p(auto cidxs, auto items) {
+  return al_or(
+    al_is_null(cidxs),
+    [&]() -> AlVal {
+      return al_and(
+        xa_air_opt_lv_fmm_has_uidx_p(al_tail(al_head(cidxs)), items),
+        [&]() -> AlVal {
+          return xa_air_opt_lv_fmm_cidxs_ok_p(al_tail(cidxs), items);
+        }
+      );
+    }
+  );
+}
+
+/// True when accumulator index `uidx` appears in Family 5 `items`.
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_fmm_has_uidx_p(int64_t uidx, auto items) {
+  return al_and(
+    al_is_pair(items),
+    [&]() -> AlVal {
+      return al_or(
+        (al_nth(int64_t{2}, al_head(items)) == uidx),
+        [&]() -> AlVal {
+          return xa_air_opt_lv_fmm_has_uidx_p(uidx, al_tail(items));
+        }
+      );
+    }
+  );
+}
+
+/// Regression pin: mismatched nullable-val `l.select` updates must not be dropped by Pattern 1B or vectorized by Mode B / Family 5.
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_st_cache_ok() {
+  const auto ex = "(block ex () (= (cb i64) (l.val.bits c)) (= (zn b1) (l.eq cb (i 7))) (br zn bx rt))(block bx () (= (bp ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) bp (i 8) u) (= (bt val) (l.tag bp (i 5))) (ret bt))(block rt () (ret c)))\n";
+  const auto src = al_cat("(air-module lv_cc (attrs privileged)\n", "  (func c1a ((v val ((kind f64-vec))) (n i64)) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((v val ((kind f64-vec))) (n i64)) (= (u0 f64) (l.bitcast (type f64) (i 0))) (= (c0 val) (h.const nil)) (jump h (i 0) u0 c0)) (block h ((i i64) (u f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) v i (i 8) (i 11))) (= (k1 f64) (l.bitcast (type f64) (i 4636737291354636288))) (= (xp f64) (l.fadd x k1)) (= (p ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) p (i 8) xp) (= (bx val) (l.tag p (i 5))) (= (z0 f64) (l.bitcast (type f64) (i 0))) (= (ng b1) (l.fcmp (sym olt) x z0)) (= (c1 val) (l.select ng bx c)) (= (u1 f64) (l.fadd u x)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 c1)) ", ex, "  (func c1b ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) (= (u0 f64) (l.load (type f64) a0 (i 3))) (= (w0 f64) (l.bitcast (type f64) (i 0))) (jump h (i 0) u0 w0 a0)) (block h ((i i64) (u f64) (w f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) a i (i 8) (i 11))) (= (y f64) (l.loadx (type f64) b i (i 8) (i 11))) (= (xy f64) (l.fmul x y)) (= (xx f64) (l.fmul x x)) (= (yy f64) (l.fmul y y)) (= (df f64) (l.fsub xx yy)) (= (u1 f64) (l.fadd u xy)) (= (w1 f64) (l.fadd w df)) (= (km f64) (l.bitcast (type f64) (i -4571364728013586432))) (= (cd b1) (l.fcmp (sym olt) x km)) (= (nl val) (h.const nil)) (= (c1 val) (l.select cd nl c)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 w1 c1)) ", ex, "  (func c1c ((v val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((v val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) (= (u0 f64) (l.load (type f64) a0 (i 3))) (jump h (i 0) u0 a0)) (block h ((i i64) (u f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) v i (i 8) (i 11))) (= (u1 f64) (l.fmin x u)) (= (km f64) (l.bitcast (type f64) (i -4571364728013586432))) (= (cd b1) (l.fcmp (sym olt) x km)) (= (nl val) (h.const nil)) (= (c1 val) (l.select cd nl c)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 c1)) ", ex, ")\n");
+  const auto pr = xa_air_parse_str(src);
+  const auto m = al_if(al_truthy(xa_air_err_p(pr)), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_mod(al_tail(pr)); });
+  return ((!al_is_null(m)) &&
+    (!(al_is_null(al_head(xa_air_verify_mod_opts(m, true))))) &&
+    (xa_air_opt_loop_st_n(m, "c1a", "l.alloc") >= int64_t{2}) &&
+    (xa_air_opt_loop_st_n(m, "c1b", "v.load") == int64_t{0}) &&
+    (xa_air_opt_loop_st_n(m, "c1c", "v.min") == int64_t{0}));
 }
 

@@ -6400,7 +6400,9 @@ private fun xaAirOptLvUnbox1aParam(fn: Any?, fx: Any?, lp: Any?, hps: Any?, k: L
         val bt = if (ok0 != null) xaAirOptLvBoxTriple(rnm, lp, fx) else null
         val lds = if (bt == null) null else xaAirOptLvF64Lds(blocks, 0L, nb, bp, emptyMap())
         val rb = if (lds == null) -2L else xaAirOptLvUnboxFindRet(blocks, 0L, nb, lp[1], bp, -1L)
-        val rbOk = (rb < 0L || (xaAirOptLicmTagP(xaAirBlkAttrs(blocks[lp[0].toInt()]), "lv-bce-fh")) != null)
+        val rbOk = (rb < 0L ||
+            ((xaAirOptLicmTagP(xaAirBlkAttrs(blocks[lp[0].toInt()]), "lv-bce-fh")) != null &&
+                (xaAirOptLvClosedOrTrapP(lp[2], lp[0], lp[1], blocks, fx[1])) != null))
         val ok = (lds != null &&
             lds.size > 0L &&
             !(rb == -2L) &&
@@ -6478,19 +6480,19 @@ private fun xaAirOptLvUnbox1aBlks(blocks: Any?, b: Long, nb: Long, info: Any?, a
     }
 }
 
-// Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`.
-private fun xaAirOptLv1bSelCnt(blocks: Any?, b: Long, nb: Long, rnm: Any?, cset: Any?, lset: Any?, cnt: Long): Any? {
+// Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`.
+private fun xaAirOptLv1bSelCnt(blocks: Any?, b: Long, nb: Long, rnm: Any?, fv: Any?, lset: Any?, fx: Any?, cnt: Long): Any? {
     if (b >= nb) {
         return cnt
     } else {
         val iv = xaAirBlkInsts(blocks[b.toInt()])
-        val c1 = xaAirOptLv1bSelI(iv, 0L, iv.size, rnm, cset, lset, cnt)
-        return xaAirOptLv1bSelCnt(blocks, b + 1L, nb, rnm, cset, lset, c1)
+        val c1 = xaAirOptLv1bSelI(iv, 0L, iv.size, rnm, fv, lset, fx, cnt)
+        return xaAirOptLv1bSelCnt(blocks, b + 1L, nb, rnm, fv, lset, fx, c1)
     }
 }
 
-// Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`.
-private fun xaAirOptLv1bSelI(iv: Any?, i: Long, n: Long, rnm: Any?, cset: Any?, lset: Any?, cnt: Long): Any? {
+// Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg.
+private fun xaAirOptLv1bSelI(iv: Any?, i: Long, n: Long, rnm: Any?, fv: Any?, lset: Any?, fx: Any?, cnt: Long): Any? {
     if (i >= n) {
         return cnt
     } else {
@@ -6498,45 +6500,61 @@ private fun xaAirOptLv1bSelI(iv: Any?, i: Long, n: Long, rnm: Any?, cset: Any?, 
         val ds = xaAirInstDsts(ins)
         val `as` = xaAirInstArgs(ins)
         val dn = if (pairp(ds) && ds.second == null) nth(0L, ds.first) else null
-        val hit = (dn != null &&
-            lset.containsKey(dn) &&
-            xaAirOptLicmOpstr(xaAirInstOp(ins)) == "l.select" &&
-            xaListLen(`as`) == 3L &&
-            !(nth(1L, `as`) == nth(2L, `as`)) &&
-            ((nth(1L, `as`) == listOf("var", rnm) &&
-                    (xaAirOptLicmVarP(nth(2L, `as`))) != null &&
-                    cset.containsKey(nth(1L, nth(2L, `as`)))) ||
-                (nth(2L, `as`) == listOf("var", rnm) &&
-                    (xaAirOptLicmVarP(nth(1L, `as`))) != null &&
-                    cset.containsKey(nth(1L, nth(1L, `as`))))))
-        return xaAirOptLv1bSelI(iv, i + 1L, n, rnm, cset, lset, if (hit != null) cnt + 1L else cnt)
+        val ent = run {
+            if (dn != null &&
+                lset.containsKey(dn) &&
+                xaAirOptLicmOpstr(xaAirInstOp(ins)) == "l.select" &&
+                xaListLen(`as`) == 3L) {
+                lset[dn]
+            } else {
+                null
+            }
+        }
+        val rt = (pairp(ent) &&
+            nth(1L, `as`) == listOf("var", rnm) &&
+            nth(2L, `as`) == listOf("var", nth(0L, ent)))
+        val rf = (pairp(ent) &&
+            nth(2L, `as`) == listOf("var", rnm) &&
+            nth(1L, `as`) == listOf("var", nth(0L, ent)))
+        val hit = ((rt != null || rf != null) &&
+            (xaAirOptLvCacheSelMatchP(nth(0L, `as`), rt, fv, nth(1L, ent), nth(2L, ent), fx)) != null)
+        return xaAirOptLv1bSelI(iv, i + 1L, n, rnm, fv, lset, fx, if (hit != null) cnt + 1L else cnt)
     }
 }
 
-// Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use).
-private fun xaAirOptLv1bSets(cks: Any?, hps: Any?, lp: Any?, blocks: Any?, nb: Any?, cset: Any?, lset: Any?): Any? {
+// Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses.
+private fun xaAirOptLv1bSets(cks: Any?, cm: Any?, hps: Any?, lp: Any?, blocks: Any?, nb: Any?, lset: Any?): Any? {
     if (cks == null) {
-        return Pair(cset, lset)
+        return lset
     } else {
         val ci = cks.first
         val cnm = nth(0L, nth(ci, hps))
+        val ui = cm[ci]
         val la = nth(ci, lp[6])
         val lnm = if (xaAirOptLicmVarP(la) != null) nth(1L, la) else null
-        val l1 = if (lnm != null && xaAirOptLvVarUses(blocks, 0L, nb, la, 0L) == 1L) (lset + (lnm to true)) else lset
-        return xaAirOptLv1bSets(cks.second, hps, lp, blocks, nb, (cset + (cnm to true)), l1)
+        val l1 = run {
+            if (lnm != null &&
+                xaAirOptLvVarUses(blocks, 0L, nb, la, 0L) == 1L &&
+                xaAirOptLvVarUses(blocks, 0L, nb, listOf("var", cnm), 0L) == 3L) {
+                (lset + (lnm to listOf(cnm, nth(0L, nth(ui, hps)), nth(ui, lp[6]))))
+            } else {
+                lset
+            }
+        }
+        return xaAirOptLv1bSets(cks.second, cm, hps, lp, blocks, nb, l1)
     }
 }
 
 // Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil.
-private fun xaAirOptLvUnbox1bBids(bids: Any?, fn: Any?, fx: Any?, lp: Any?, cset: Any?, lset: Any?): Any? {
+private fun xaAirOptLvUnbox1bBids(bids: Any?, fn: Any?, fx: Any?, lp: Any?, lset: Any?): Any? {
     if (bids == null) {
         return null
     } else {
         val bid = bids.first
         val blk = fx[0][bid.toInt()]
-        val hit = xaAirOptLvUnbox1bScan(xaAirBlkInsts(blk), 0L, xaAirBlkInsts(blk).size, lp, fx, cset, lset)
+        val hit = xaAirOptLvUnbox1bScan(xaAirBlkInsts(blk), 0L, xaAirBlkInsts(blk).size, lp, fx, lset)
         if (hit == null) {
-            return xaAirOptLvUnbox1bBids(bids.second, fn, fx, lp, cset, lset)
+            return xaAirOptLvUnbox1bBids(bids.second, fn, fx, lp, lset)
         } else {
             val pnm = nth(0L, hit)
             val rnm = nth(1L, hit)
@@ -6556,8 +6574,8 @@ private fun xaAirOptLvUnbox1bBids(bids: Any?, fn: Any?, fx: Any?, lp: Any?, cset
     }
 }
 
-// Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil.
-private fun xaAirOptLvUnbox1bScan(iv: Any?, i: Long, n: Long, lp: Any?, fx: Any?, cset: Any?, lset: Any?): Any? {
+// Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil.
+private fun xaAirOptLvUnbox1bScan(iv: Any?, i: Long, n: Long, lp: Any?, fx: Any?, lset: Any?): Any? {
     if (i >= n) {
         return null
     } else {
@@ -6568,13 +6586,13 @@ private fun xaAirOptLvUnbox1bScan(iv: Any?, i: Long, n: Long, lp: Any?, fx: Any?
         val blocks = fx[0]
         val nb = blocks.size
         val tu = if (bt == null) 0L else xaAirOptLvVarUses(blocks, 0L, nb, listOf("var", rnm), 0L)
-        val su = if (tu > 0L) xaAirOptLv1bSelCnt(blocks, 0L, nb, rnm, cset, lset, 0L) else -1L
+        val su = if (tu == 1L) xaAirOptLv1bSelCnt(blocks, 0L, nb, rnm, nth(1L, bt), lset, fx, 0L) else -1L
         if (tu == 1L &&
             tu == su &&
             (xaAirOptLvFactsCleanP(blocks, 0L, nb, ((emptyMap() + (nth(0L, bt) to true)) + (rnm to true)))) != null) {
             return listOf(nth(0L, bt), rnm)
         } else {
-            return xaAirOptLvUnbox1bScan(iv, i + 1L, n, lp, fx, cset, lset)
+            return xaAirOptLvUnbox1bScan(iv, i + 1L, n, lp, fx, lset)
         }
     }
 }
@@ -6622,8 +6640,8 @@ private fun xaAirOptLvUnboxHdrs(hdrs: Any?, fn: Any?, fx: Any?): Any? {
             return r1
         } else {
             val cm = if (lp == null) emptyMap() else xaAirOptLvMvCacheMap(lp, iv, fx)
-            val cs = if (cm.size == 0L) null else xaAirOptLv1bSets(mapKeys(cm), hps, lp, fx[0], fx[0].size, emptyMap(), emptyMap())
-            val r2 = if (cs == null) null else xaAirOptLvUnbox1bBids(lp[2], fn, fx, lp, cs.first, cs.second)
+            val lset = if (cm.size == 0L) null else xaAirOptLv1bSets(mapKeys(cm), cm, hps, lp, fx[0], fx[0].size, emptyMap())
+            val r2 = if (lset == null || lset.size == 0L) null else xaAirOptLvUnbox1bBids(lp[2], fn, fx, lp, lset)
             if (r2 != null) {
                 return r2
             } else {
