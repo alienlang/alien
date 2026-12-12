@@ -3364,7 +3364,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                                                                 al_is_pair(i7),
                                                                 [&]() -> AlVal {
                                                                   return al_and(
-                                                                    ((al_head(i7) == int64_t{5}) || (al_head(i7) == int64_t{6}) || (al_head(i7) == int64_t{76})),
+                                                                    (al_head(i7) == int64_t{76}),
                                                                     [&]() -> AlVal {
                                                                       return al_and(
                                                                         (al_equal(al_nth(int64_t{1}, i7), "e") ||
@@ -6372,6 +6372,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     const auto k = [&]() -> AlVal {
       if (al_equal(op, "l.add") &&
         al_is_pair(dsts) &&
+        al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "i64") &&
         al_is_pair(args) &&
         al_is_pair(al_tail(args)) &&
         al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})) &&
@@ -6412,14 +6413,15 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
+/// Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
 // local
-[[nodiscard]] AlVal xa_fs_hl_pick_n(auto ks, auto cnt_m, auto pre_m, auto valtbl, auto rem, auto id, auto km, auto ins_acc) {
+[[nodiscard]] AlVal xa_fs_hl_pick_n(auto ks, auto cnt_m, auto pre_m, auto valtbl, auto rem, auto id, auto km, auto pkm, auto ins_acc) {
   if (rem <= int64_t{0}) {
-    return al_list(km, al_reverse(ins_acc), id);
+    return al_list(km, pkm, al_reverse(ins_acc), id);
   } else {
     const auto bk = xa_fs_hl_pick_best(ks, cnt_m, km, nullptr, int64_t{0});
     if (al_is_null(bk)) {
-      return al_list(km, al_reverse(ins_acc), id);
+      return al_list(km, pkm, al_reverse(ins_acc), id);
     } else if (al_has(pre_m, bk)) {
       return xa_fs_hl_pick_n(
         ks,
@@ -6429,6 +6431,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         al_fx_sub(rem, int64_t{1}),
         id,
         al_put(km, bk, al_get(pre_m, bk)),
+        pkm,
         ins_acc
       );
     } else {
@@ -6450,6 +6453,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         al_fx_sub(rem, int64_t{1}),
         al_tail(fr),
         al_put(km, bk, vn),
+        al_put(pkm, bk, vn),
         al_cons(mi, ins_acc)
       );
     }
@@ -6587,14 +6591,18 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       );
     } else {
       const auto cr = xa_fs_hl_count_blks(bids, bm, is_x64, AlMap{}, nullptr);
-      const auto e0 = al_get(bm, int64_t{0});
-      const auto pm0 = xa_fs_hl_pre_defs(e0, int64_t{0}, al_len(e0), AlMap{});
       const auto pre_m = [&]() -> AlVal {
-        if (al_is_int(pre) && (!(pre == int64_t{0}))) {
-          const auto pv0 = al_get(bm, pre);
-          return xa_fs_hl_pre_defs(pv0, int64_t{0}, al_len(pv0), pm0);
+        if (al_eq(pre, al_sym("entry"))) {
+          return AlMap{};
         } else {
-          return pm0;
+          const auto e0 = al_get(bm, int64_t{0});
+          const auto pm0 = xa_fs_hl_pre_defs(e0, int64_t{0}, al_len(e0), AlMap{});
+          if (al_is_int(pre) && (!(pre == int64_t{0}))) {
+            const auto pv0 = al_get(bm, pre);
+            return xa_fs_hl_pre_defs(pv0, int64_t{0}, al_len(pv0), pm0);
+          } else {
+            return pm0;
+          }
         }
       }();
       const auto pr = xa_fs_hl_pick_n(
@@ -6605,10 +6613,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         int64_t{4},
         id,
         AlMap{},
+        AlMap{},
         nullptr
       );
       const auto km = al_nth(int64_t{0}, pr);
-      const auto pins = al_nth(int64_t{1}, pr);
+      const auto pkm = al_nth(int64_t{1}, pr);
+      const auto pins = al_nth(int64_t{2}, pr);
+      const auto nid = al_nth(int64_t{3}, pr);
       if (al_len(km) == int64_t{0}) {
         return xa_fs_hl_loops(
           al_tail(hdrs),
@@ -6621,7 +6632,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
           valtbl,
           bm,
           entry_ins,
-          al_nth(int64_t{2}, pr),
+          nid,
           is_x64,
           chg
         );
@@ -6639,7 +6650,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
             valtbl,
             bm1,
             entry_ins,
-            al_nth(int64_t{2}, pr),
+            nid,
             is_x64,
             true
           );
@@ -6655,13 +6666,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
             valtbl,
             bm1,
             xa_append_fast(entry_ins, pins),
-            al_nth(int64_t{2}, pr),
+            nid,
             is_x64,
             true
           );
         } else {
           const auto pv = al_get(bm1, pre);
-          const auto pv_rw = xa_fs_hl_rw_insts(pv, int64_t{0}, al_len(pv), is_x64, km, nullptr, nullptr);
+          const auto pv_rw = xa_fs_hl_rw_insts(pv, int64_t{0}, al_len(pv), is_x64, pkm, nullptr, nullptr);
           const auto pv2 = al_if(al_is_null(pv_rw), [&]() { return pv; }, [&]() { return pv_rw; });
           const auto npv = xa_fs_hl_vec_prepend(pins, pv2, int64_t{0}, al_len(pv2), nullptr);
           return xa_fs_hl_loops(
@@ -6675,7 +6686,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
             valtbl,
             al_put(bm1, pre, npv),
             entry_ins,
-            al_nth(int64_t{2}, pr),
+            nid,
             is_x64,
             true
           );
@@ -6707,11 +6718,23 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+/// Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
 // local
 [[nodiscard]] AlVal xa_fs_hl_scan_const_blks(auto bm, auto b, auto nb, auto is_x64, auto idom, auto rn, auto lca_m, auto cnt_m, auto ks) {
   if (b >= nb) {
     return al_list(lca_m, cnt_m, ks);
+  } else if (!(al_has(rn, b))) {
+    return xa_fs_hl_scan_const_blks(
+      bm,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      is_x64,
+      idom,
+      rn,
+      lca_m,
+      cnt_m,
+      ks
+    );
   } else {
     const auto iv = al_get(bm, b);
     const auto cm = al_head(xa_fs_hl_count_insts(iv, int64_t{0}, al_len(iv), is_x64, AlMap{}, nullptr));
@@ -6819,6 +6842,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     const auto k = [&]() -> AlVal {
       if (al_equal(op, "l.add") &&
         al_is_pair(dsts) &&
+        al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "i64") &&
         al_is_pair(args) &&
         al_is_pair(al_tail(args)) &&
         al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})) &&

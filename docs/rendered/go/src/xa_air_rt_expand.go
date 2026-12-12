@@ -3631,10 +3631,14 @@ func xaAirRtSUnrollBodyOkP(wl any, v any, lim int64) any {
 						alSym("load-u16"),
 						alSym("load-u32"),
 						alSym("load-u64"),
-						alSym("put-u8!"),
+						alSym("put!"),
 						alSym("put-u16!"),
 						alSym("put-u32!"),
 						alSym("put-u64!"),
+						alSym("atomic-load-acq-u64"),
+						alSym("atomic-store-rel-u64!"),
+						alSym("atomic-xadd-u64!"),
+						alSym("atomic-cas-u64!"),
 					},
 				)) &&
 				pairp(alTail(f)) &&
@@ -3665,10 +3669,14 @@ func xaAirRtSSubstKeepN(hd any) any {
 			alSym("load-u16"),
 			alSym("load-u32"),
 			alSym("load-u64"),
-			alSym("put-u8!"),
+			alSym("put!"),
 			alSym("put-u16!"),
 			alSym("put-u32!"),
 			alSym("put-u64!"),
+			alSym("atomic-load-acq-u64"),
+			alSym("atomic-store-rel-u64!"),
+			alSym("atomic-xadd-u64!"),
+			alSym("atomic-cas-u64!"),
 		},
 	)) {
 		return 2
@@ -3707,7 +3715,7 @@ func xaAirRtSPushTaggedRev(rxs any, rest any) any {
 	}
 }
 
-// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 // local
 func xaAirRtSPushBinds(binds any, rest any) any {
 	return xaAirRtSPushBindsRev(reverse(binds), alCons(alCons(alSym("up"), xaListLen(binds)), rest))
@@ -3722,7 +3730,18 @@ func xaAirRtSPushBindsRev(rbs any, rest any) any {
 		b := alHead(rbs)
 		return xaAirRtSPushBindsRev(
 			alTail(rbs),
-			func() any { if (pairp(b) && pairp(alTail(b))) { return xaAirRtSPushForm(b, 1, alCons(alCons(alSym("up"), xaListLen(b)), rest)) }; return alCons(alCons(alSym("lit"), b), rest) }(),
+			func() any {
+				if (pairp(b) && pairp(alTail(b))) {
+					n := xaListLen(b)
+					return xaAirRtSPushForm(
+						b,
+						func() any { if (n >= 3) { return 2 }; return 1 }(),
+						alCons(alCons(alSym("up"), n), rest),
+					)
+				} else {
+					return alCons(alCons(alSym("lit"), b), rest)
+				}
+			}(),
 		)
 	}
 }

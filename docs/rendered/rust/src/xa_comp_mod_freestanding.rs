@@ -2139,7 +2139,7 @@ fn xa_fs_x64_peep_mul10(xs: Val, acc: Val) -> Val {
                                                             if (nth(1, i6) == r) {
                                                                 if (!(nth(2, i6) == r)) {
                                                                     if pairp(i7) {
-                                                                        if ((head(i7) == 5) || (head(i7) == 6) || (head(i7) == 76)) {
+                                                                        if (head(i7) == 76) {
                                                                             if ((nth(1, i7) == "e") || (nth(1, i7) == "ne") || (nth(1, i7) == "z") || (nth(1, i7) == "nz")) {
                                                                                 xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail7)))
                                                                             } else {
@@ -4643,6 +4643,7 @@ fn xa_fs_hl_pre_defs(iv: Val, i: Val, n: Val, m: Val) -> Val {
         let args = xa_air_inst_args(ins);
         let k = if ((op == "l.add") &&
                 pairp(dsts) &&
+                (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
                 pairp(args) &&
                 pairp(tail(args)) &&
                 (nth(1, args) == vec![sym("imm-i"), 0]) &&
@@ -4677,16 +4678,17 @@ fn xa_fs_hl_pick_best(ks: Val, cnt_m: Val, taken: Val, best_k: Val, best_w: Val)
 }
 
 /// Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
+/// Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
 // local
-fn xa_fs_hl_pick_n(ks: Val, cnt_m: Val, pre_m: Val, valtbl: Val, rem: Val, id: Val, km: Val, ins_acc: Val) -> Val {
+fn xa_fs_hl_pick_n(ks: Val, cnt_m: Val, pre_m: Val, valtbl: Val, rem: Val, id: Val, km: Val, pkm: Val, ins_acc: Val) -> Val {
     if (rem <= 0) {
-        vec![km, reverse(ins_acc), id]
+        vec![km, pkm, reverse(ins_acc), id]
     } else {
         let bk = xa_fs_hl_pick_best(ks, cnt_m, km, None, 0);
         if bk.is_none() {
-            vec![km, reverse(ins_acc), id]
+            vec![km, pkm, reverse(ins_acc), id]
         } else if pre_m.contains_key(bk) {
-            xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), id, map_put(km, bk, pre_m.get(bk)), ins_acc)
+            xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), id, map_put(km, bk, pre_m.get(bk)), pkm, ins_acc)
         } else {
             let fr = xa_air_opt_fresh_var("_fshk_", id, valtbl);
             let vn = head(fr);
@@ -4698,7 +4700,7 @@ fn xa_fs_hl_pick_n(ks: Val, cnt_m: Val, pre_m: Val, valtbl: Val, rem: Val, id: V
                 None,
                 None
             );
-            xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), tail(fr), map_put(km, bk, vn), cons(mi, ins_acc))
+            xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), tail(fr), map_put(km, bk, vn), map_put(pkm, bk, vn), cons(mi, ins_acc))
         }
     }
 }
@@ -4785,33 +4787,39 @@ fn xa_fs_hl_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, blocks: V
             xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, is_x64, chg)
         } else {
             let cr = xa_fs_hl_count_blks(bids, bm, is_x64, HashMap::new(), None);
-            let e0 = bm.get(0);
-            let pm0 = xa_fs_hl_pre_defs(e0, 0, e0.len(), HashMap::new());
-            let pre_m = if (numberp(pre) && (!(pre == 0))) {
-                {
-                    let pv0 = bm.get(pre);
-                    xa_fs_hl_pre_defs(pv0, 0, pv0.len(), pm0)
-                }
+            let pre_m = if al_eq(pre, sym("entry")) {
+                HashMap::new()
             } else {
-                pm0
+                {
+                    let e0 = bm.get(0);
+                    let pm0 = xa_fs_hl_pre_defs(e0, 0, e0.len(), HashMap::new());
+                    if (numberp(pre) && (!(pre == 0))) {
+                        let pv0 = bm.get(pre);
+                        xa_fs_hl_pre_defs(pv0, 0, pv0.len(), pm0)
+                    } else {
+                        pm0
+                    }
+                }
             };
-            let pr = xa_fs_hl_pick_n(tail(cr), head(cr), pre_m, valtbl, 4, id, HashMap::new(), None);
+            let pr = xa_fs_hl_pick_n(tail(cr), head(cr), pre_m, valtbl, 4, id, HashMap::new(), HashMap::new(), None);
             let km = nth(0, pr);
-            let pins = nth(1, pr);
+            let pkm = nth(1, pr);
+            let pins = nth(2, pr);
+            let nid = nth(3, pr);
             if (km.len() == 0) {
-                xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nth(2, pr), is_x64, chg)
+                xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nid, is_x64, chg)
             } else {
                 let bm1 = xa_fs_hl_rw_blks(bids, bm, is_x64, km);
                 if pins.is_none() {
-                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, entry_ins, nth(2, pr), is_x64, true)
+                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, entry_ins, nid, is_x64, true)
                 } else if al_eq(pre, sym("entry")) {
-                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nth(2, pr), is_x64, true)
+                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nid, is_x64, true)
                 } else {
                     let pv = bm1.get(pre);
-                    let pv_rw = xa_fs_hl_rw_insts(pv, 0, pv.len(), is_x64, km, None, None);
+                    let pv_rw = xa_fs_hl_rw_insts(pv, 0, pv.len(), is_x64, pkm, None, None);
                     let pv2 = (if pv_rw.is_none() { pv } else { pv_rw });
                     let npv = xa_fs_hl_vec_prepend(pins, pv2, 0, pv2.len(), None);
-                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nth(2, pr), is_x64, true)
+                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nid, is_x64, true)
                 }
             }
         }
@@ -4840,11 +4848,13 @@ fn xa_fs_hl_lca(a: Val, b: Val, idom: Val, rn: Val) -> Val {
     }
 }
 
-/// Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+/// Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
 // local
 fn xa_fs_hl_scan_const_blks(bm: Val, b: Val, nb: Val, is_x64: Val, idom: Val, rn: Val, lca_m: Val, cnt_m: Val, ks: Val) -> Val {
     if (b >= nb) {
         vec![lca_m, cnt_m, ks]
+    } else if (!rn.contains_key(b)) {
+        xa_fs_hl_scan_const_blks(bm, al_wrap((b + 1)), nb, is_x64, idom, rn, lca_m, cnt_m, ks)
     } else {
         let iv = bm.get(b);
         let cm = head(xa_fs_hl_count_insts(iv, 0, iv.len(), is_x64, HashMap::new(), None));
@@ -4908,6 +4918,7 @@ fn xa_fs_hl_drop_dups(iv: Val, i: Val, n: Val, km: Val, acc: Val, subst: Val) ->
         let args = xa_air_inst_args(ins);
         let k = if ((op == "l.add") &&
                 pairp(dsts) &&
+                (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
                 pairp(args) &&
                 pairp(tail(args)) &&
                 (nth(1, args) == vec![sym("imm-i"), 0]) &&
