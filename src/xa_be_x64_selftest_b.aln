@@ -2349,7 +2349,27 @@
                   (xa-be-x64-ir-has-exact-op-p out-esc (list 2 1 5 -96))
                   (xa-be-x64-ir-has-exact-op-p out-def (list 3 5 -96 1))
                   (xa-be-x64-ir-has-exact-op-p out-def (list 2 1 5 -96)))))
-    (if ok t (error "x64 noop-tmpsave selftest failed"))))
+    (if (and ok (xa-be-x64-lv-setcc-ztest-selftest)) t (error "x64 noop-tmpsave selftest failed"))))
+
+;; Verify `xa-be-x64-lv-rw-setcc` skips non-invertible parity `setp`+`cmove` without crashing and
+;; `xa-be-x64-lv-ztest-scan` preserves `test r, r; je L` when target `L` reads RFLAGS.
+(def xa-be-x64-lv-setcc-ztest-selftest ()
+  (let* ((ir-setp (list '(0 "xfn_setp_cmove") '(140 "p" 8) '(141 8) '(28 8 8) '(76 "e" 0 1) '(21)))
+         (out-setp (xa-be-x64-liveness-opt ir-setp))
+         (ir-zfl (list '(0 "xfn_ztest_fl") '(4 8 0) '(11 0 1) '(28 8 8) '(5 "e" 10)
+                   '(4 0 99) '(21) '(0 10) '(76 "e" 0 1) '(21)))
+         (out-zfl (xa-be-x64-liveness-opt ir-zfl))
+         (ir-zok (list '(0 "xfn_ztest_ok") '(4 8 0) '(11 0 1) '(28 8 8) '(5 "e" 10)
+                   '(4 0 99) '(21) '(0 10) '(4 0 7) '(21)))
+         (out-zok (xa-be-x64-liveness-opt ir-zok)))
+    (if (and (xa-be-x64-ir-has-exact-op-p out-setp '(140 "p" 8))
+             (xa-be-x64-ir-has-exact-op-p out-setp '(76 "e" 0 1))
+             (xa-be-x64-ir-has-exact-op-p out-zfl '(28 8 8))
+             (xa-be-x64-ir-has-exact-op-p out-zfl '(5 "e" 10))
+             (not (xa-be-x64-ir-has-exact-op-p out-zok '(28 8 8)))
+             (xa-be-x64-ir-has-exact-op-p out-zok '(7 10)))
+      t
+      (error "x64 lv setcc-parity / ztest live-flags selftest failed"))))
 
 ;; Verify `xa-be-x64-avx-exit-live` steps to the exact first backedge in a multi-backedge block and fails closed on mismatch.
 (def xa-be-x64-avx-exit-live-selftest ()
