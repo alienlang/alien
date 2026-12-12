@@ -78,11 +78,19 @@
     ((pairp x) (cat "(" (string-join (fmt-sexp-list x nil) " ") ")"))
     (t (str x))))
 
-;; Maps fmt-sexp over a proper list in order.
+;; Maps fmt-sexp over a list (proper or dotted) in order.
 (def- fmt-sexp-list (xs acc) -> (list str)
-  (if (null xs)
-    (reverse acc)
-    (fmt-sexp-list (cdr xs) (cons (fmt-sexp (car xs)) acc))))
+  (cond
+    ((null xs) (reverse acc))
+    ((pairp xs) (fmt-sexp-list (cdr xs) (cons (fmt-sexp (car xs)) acc)))
+    (t (reverse (cons (fmt-sexp xs) (cons "." acc))))))
+
+;; Tail-recursively returns the length of a proper list, or -1 if xs is improper/dotted.
+(def- proper-list-len (xs (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((pairp xs) (proper-list-len (cdr xs) (fx+ acc 1)))
+    (t -1)))
 
 ;;; --- One-Reader Character Scanner (the shared reader's token rules, as in Phase 0's xat-sl-*) ---
 
@@ -338,7 +346,7 @@
 
 ;; Validates a manifest (scope "name") key and returns (ok . (scope . name)) or (err . msg).
 (def- parse-manifest-key (k)
-  (if (or (not (pairp k)) (not (fx= (length k) 2))
+  (if (or (not (fx= (proper-list-len k 0) 2))
           (not (valid-scope-p (car k))) (not (stringp (nth 1 k))))
     (cons 'err (cat "invalid manifest key (expected (scope \"name\")): " (fmt-sexp k)))
     (cons 'ok (cons (car k) (nth 1 k)))))
@@ -346,40 +354,45 @@
 ;; Parses manifest rule entries into #(assigns-map slice-rules), with targets resolved inside workspace ws, returning
 ;; (ok . res) or (err . msg).
 (def- parse-rules-loop ((ws str) xs amap slices-rev)
-  (if (null xs)
-    (cons 'ok (vec amap (reverse slices-rev)))
-    (let* ((r (car xs))
-           (shape (and (pairp r) (fx= (length r) 3) (stringp (nth 2 r))
-                       (or (eq (car r) 'assign) (eq (car r) 'slice-until))))
-           (kr (if shape (parse-manifest-key (nth 1 r)) (cons 'err (cat "invalid manifest rule: " (fmt-sexp r)))))
-           (tr (if (eq (car kr) 'ok) (ws-rel ws (nth 2 r)) kr))
-           (dk (if (eq (car tr) 'ok) (def-key (car (cdr kr)) (cdr (cdr kr))) "")))
-      (cond
-        ((not (eq (car tr) 'ok)) tr)
-        ((eq (car r) 'slice-until) (parse-rules-loop ws (cdr xs) amap (cons (vec dk (nth 1 r) (cdr tr)) slices-rev)))
-        ((has amap dk) (cons 'err (cat "duplicate assign rule for " (fmt-sexp (nth 1 r)))))
-        (t (parse-rules-loop ws (cdr xs) (put amap dk (cdr tr)) slices-rev))))))
+  (cond
+    ((null xs) (cons 'ok (vec amap (reverse slices-rev))))
+    ((not (pairp xs)) (cons 'err (cat "improper manifest rule list: " (fmt-sexp xs))))
+    (t
+     (let* ((r (car xs))
+            (shape (and (fx= (proper-list-len r 0) 3) (stringp (nth 2 r))
+                        (or (eq (car r) 'assign) (eq (car r) 'slice-until))))
+            (kr (if shape (parse-manifest-key (nth 1 r)) (cons 'err (cat "invalid manifest rule: " (fmt-sexp r)))))
+            (tr (if (eq (car kr) 'ok) (ws-rel ws (nth 2 r)) kr))
+            (dk (if (eq (car tr) 'ok) (def-key (car (cdr kr)) (cdr (cdr kr))) "")))
+       (cond
+         ((not (eq (car tr) 'ok)) tr)
+         ((eq (car r) 'slice-until) (parse-rules-loop ws (cdr xs) amap (cons (vec dk (nth 1 r) (cdr tr)) slices-rev)))
+         ((has amap dk) (cons 'err (cat "duplicate assign rule for " (fmt-sexp (nth 1 r)))))
+         (t (parse-rules-loop ws (cdr xs) (put amap dk (cdr tr)) slices-rev)))))))
 
 ;; Parses top-level clauses of (split-manifest ...) into #(source default amap slices), with every path resolved
 ;; inside workspace ws.
 (def- parse-manifest-clauses ((ws str) xs src-p def-p amap slices)
-  (if (null xs)
-    (if (null src-p)
-      (cons 'err "manifest missing required (source \"...\") clause")
-      (cons 'ok (vec src-p (if (null def-p) src-p def-p) amap slices)))
-    (let* ((c (car xs))
-           (pc (and (pairp c) (fx= (length c) 2) (stringp (nth 1 c)) (or (eq (car c) 'source) (eq (car c) 'default))))
-           (pr (if pc (ws-rel ws (nth 1 c)) nil)))
-      (cond
-        ((and pc (not (eq (car pr) 'ok))) pr)
-        ((and pc (eq (car c) 'source)) (parse-manifest-clauses ws (cdr xs) (cdr pr) def-p amap slices))
-        (pc (parse-manifest-clauses ws (cdr xs) src-p (cdr pr) amap slices))
-        ((and (pairp c) (eq (car c) 'rules))
-         (let ((rr (parse-rules-loop ws (cdr c) amap (reverse slices))))
-           (if (not (eq (car rr) 'ok))
-             rr
-             (parse-manifest-clauses ws (cdr xs) src-p def-p (at (cdr rr) 0) (at (cdr rr) 1)))))
-        (t (cons 'err (cat "unknown manifest clause: " (fmt-sexp c))))))))
+  (cond
+    ((null xs)
+     (if (null src-p)
+       (cons 'err "manifest missing required (source \"...\") clause")
+       (cons 'ok (vec src-p (if (null def-p) src-p def-p) amap slices))))
+    ((not (pairp xs)) (cons 'err (cat "improper manifest clause list: " (fmt-sexp xs))))
+    (t
+     (let* ((c (car xs))
+            (pc (and (fx= (proper-list-len c 0) 2) (stringp (nth 1 c)) (or (eq (car c) 'source) (eq (car c) 'default))))
+            (pr (if pc (ws-rel ws (nth 1 c)) nil)))
+       (cond
+         ((and pc (not (eq (car pr) 'ok))) pr)
+         ((and pc (eq (car c) 'source)) (parse-manifest-clauses ws (cdr xs) (cdr pr) def-p amap slices))
+         (pc (parse-manifest-clauses ws (cdr xs) src-p (cdr pr) amap slices))
+         ((and (pairp c) (eq (car c) 'rules))
+          (let ((rr (parse-rules-loop ws (cdr c) amap (reverse slices))))
+            (if (not (eq (car rr) 'ok))
+              rr
+              (parse-manifest-clauses ws (cdr xs) src-p def-p (at (cdr rr) 0) (at (cdr rr) 1)))))
+         (t (cons 'err (cat "unknown manifest clause: " (fmt-sexp c)))))))))
 
 ;; Loads and validates a split-manifest s-expression file, resolving its paths inside workspace ws.
 (def- load-manifest ((ws str) (mpath str)) (!fs-ro !try)
@@ -1368,11 +1381,35 @@
           (leaked "symlink-ancestor: file written outside workspace")
           (t nil))))))
 
+;; Regression: dotted pairs in malformed manifests fail cleanly without Expected-pair crashes.
+(def- self-test-dotted-manifest () -> (? str) (!io !fs !exec !try)
+  (let ((d (sh/mktemp-dir "alien-split-dot")))
+    (if (null d)
+      "dotted-manifest: mktemp failed"
+      (let* ((m1 (sh/path-join d "m1.sexp"))
+             (m2 (sh/path-join d "m2.sexp"))
+             (m3 (sh/path-join d "m3.sexp"))
+             (_w1 (write-file m1 "(split-manifest (bad \"a\" . \"b\"))\n"))
+             (_w2 (write-file m2 "(split-manifest (source \"a.aln\" . \"b.aln\"))\n"))
+             (_w3 (write-file m3 "(split-manifest (source \"a.aln\") . bad)\n"))
+             (r1 (load-manifest d m1))
+             (r2 (load-manifest d m2))
+             (r3 (load-manifest d m3)))
+        (sh/rm-rf d)
+        (cond
+          ((not (and (eq (car r1) 'err) (s/contains (cdr r1) "(bad \"a\" . \"b\")")))
+           "dotted-manifest: unknown dotted clause did not format cleanly")
+          ((not (eq (car r2) 'err))
+           "dotted-manifest: dotted source clause was accepted")
+          ((not (eq (car r3) 'err))
+           "dotted-manifest: dotted top-level clause list was accepted")
+          (t nil))))))
+
 ;; Runs every self-test case and prints one PASS or FAIL line, returning the process exit code.
 (def- run-self-test () -> i64 (!io !fs !exec !try)
   (let ((err (first-err (list (self-test-roundtrip) (self-test-fuzz 0) (self-test-reader) (self-test-impl-scope)
                               (self-test-same-line) (self-test-nesting) (self-test-paths)
-                              (self-test-symlink-ancestor)))))
+                              (self-test-symlink-ancestor) (self-test-dotted-manifest)))))
     (if (null err)
       (progn
         (print (cat "[PASS] split-file.aln --self-test passed (lossless round-trip, ranges, --source-file, perms, "

@@ -111,7 +111,7 @@
              pfx
              (xao-out-symlink-hit-loop p (fx+ i 1) n))))))))
 
-;; Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+;; Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs).
 (def- xao-validate-out-path ((flag str) out-path) (!fs-ro !try)
   (cond
     ((null out-path) nil)
@@ -123,11 +123,15 @@
        (cond
          ((not (null shit))
           (cat "Security error: refusing symlinked " flag " path: " shit))
-         ((let* ((sr (xa-try (lambda () (sys-stat out-path))))
+         (t
+          (let* ((sr (xa-try (lambda () (sys-stat out-path))))
                  (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
-            (and (not (null st)) (nth 3 st)))
-          (cat flag " path is a directory: " out-path))
-         (t nil))))))
+            (cond
+              ((null st) nil)
+              ((nth 3 st) (cat flag " path is a directory: " out-path))
+              ((and (not (fx= (fxand (nth 2 st) 61440) 32768)) (not (equal out-path "/dev/null")))
+               (cat flag " path is not a regular file: " out-path))
+              (t nil)))))))))
 
 ;; Safely write `text` to `out-path` under `xa-try`, returning nil on success or an error message string.
 (def- xao-safe-write-file ((out-path str) (text str)) (!fs !try)
