@@ -127,11 +127,31 @@
                  (let ((a (f64-vec-ref im 0)))
                    (f64< (f64* (f64- a 3.0) (f64- a 3.0)) 1.0e-24))))))))
 
-;; Reports all seven independent outcomes even when running on the pre-fix implementation.
+;; Fills an ascending frequency grid for O(1)-stack Wasm32 SRS regression testing.
+(def- fill-srs-f ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-srs-f (f64-vec-set v i (f64+ 10.0 (f64* 0.1 (f64 i)))) (fx+ i 1) n)))
+
+;; Verifies subnormal-column Hessenberg/Francis QR eigensolve and O(1)-stack 6000-bin SRS sweep.
+(def- subnormal-eig-and-srs? ((l v/VibLimits)) -> bool
+  (let* (((m3 !f64-vec) (f64-vec-from-list (list 0.0 0.0 0.0 1.0e-310 0.0 1.0 1.0e-310 -1.0 0.0)))
+         (eig-ok (match (o/vib-eig-imag m3 3)
+                   ((r/Err _) nil)
+                   ((r/Ok im)
+                    (and (fx= (len im) 1)
+                         (let ((a (f64-vec-ref im 0)))
+                           (f64< (f64* (f64- a 1.0) (f64- a 1.0)) 1.0e-24))))))
+         (a (fv 0.0 1.0 0.5 0.0 -0.5))
+         (fr (fill-srs-f (f64-vec-make 6000 0.0) 0 6000))
+         (srs-ok (match (f/vib-srs-smallwood a 0.001 fr 0.05 l)
+                   ((r/Err _) nil)
+                   ((r/Ok out) (and (fx= (len out) 18000) (f64> (f64-vec-ref out 0) 0.0))))))
+    (and eig-ok srs-ok)))
+
+;; Reports all eight independent outcomes even when running on the pre-fix implementation.
 (def main () -> str
   (let* ((l (v/vib-default-limits)) (m (modal-scales? l)) (c (free-free? l)) (u (singular? l))
          (b (r/err-p (f/vib-half-power-damping 0.99 1.0 1.72))) (iso (isotropic? l)) (np (nan-pivot? l))
-         (se (sweep-and-eig? l)))
+         (se (sweep-and-eig? l)) (sub (subnormal-eig-and-srs? l)))
     (cat "VIB_REVIEW modal=" (str m) " free-free=" (str c) " singular=" (str u) " bandwidth=" (str b)
-      " isotropic=" (str iso) " nan-pivot=" (str np) " sweep-eig=" (str se)
-      (if (and m c u b iso np se) " ALL_TESTS_PASSED" " REGRESSION"))))
+      " isotropic=" (str iso) " nan-pivot=" (str np) " sweep-eig=" (str se) " subnormal-srs=" (str sub)
+      (if (and m c u b iso np se sub) " ALL_TESTS_PASSED" " REGRESSION"))))
