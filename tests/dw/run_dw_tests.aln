@@ -3965,7 +3965,8 @@
          ;;    UNION ALL of aggregate CTE preserves DwValI32, and multi-row :distinct reduces duplicates 2 -> 1!
          (cfg-s1 (dw.schema/make-dwexecconfig 2097152 268435456 1 1000000 0 t nil 1))
          (q-lj-step "(with ((j (query :from co :join ((left co :on (= co.c_nat co.c_nat))) :select (o_ok)))) (query :from j :select (o_ok)))")
-         (lj-step-ok (match (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s1 tabs q-lj-step) ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil)))
+         (lj-step-ok (and (match (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s1 tabs q-lj-step) ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil))
+                          (match (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s1 tabs q-lj-step) ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil))))
          (q-agg-lim "(with ((lig (query :from li :group (qty) :select ((as (sum ep) s)) :limit 1))) (query :from lig :select (s)))")
          (al-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5c q-agg-lim))
          (al-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5c q-agg-lim))
@@ -3975,11 +3976,53 @@
          (q-dist2 "(query :from li :select (sd) :where (= sd 800) :distinct t)")
          (d2-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q-dist2))
          (d2-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q-dist2))
-         ;; 5) R7 Codex H1/H2/M1/M2 + Opus M1: LEFT JOIN agg CTE max-steps=1 -> DwErrStepLimit, cap0=257 LIMIT-1 agg CTE -> 0.0,
-         ;;    plain top-level GROUP BY cancellation -> 0.0, DISTINCT(UNION ALL) & nested WITH preserve DwValI32 at T=1 == T=8!
+         ;; 5) R7+R8 regressions: dup-key 3x3 LEFT JOIN ms=6, 1x5 LEFT JOIN COUNT(right) ms=2, unique INNER & SEMI ms=1,
+         ;;    grouped Top-N cancellation, hash-collision 3-chunk LIMIT 1, cap0=257, plain GROUP BY, DISTINCT(UNION ALL) & nested WITH!
+         (sc-k (match (dw.schema/dw-make-schema "k" (dw.schema/dw-pvec-from-list (list (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "k" (dw.schema/DwI32) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-k"))))
+         (mk-k (lambda ((n i64)) -> dw.column/DwTable
+                 (dw.column/dw-table-from-stripes sc-k (pvec-push (pvec-empty)
+                   (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-k
+                     (pvec-push (pvec-empty) (dw.column/make-dwchunk n (dw.schema/dw-pvec-from-list
+                       (list (dw.column/ChunkI64 (i64-vec-make n 1) nil) (dw.column/ChunkI32 (i32-vec-make n 5) nil))))) 0)))))
+         (tabs-k (map-put (map-put (map-put tabs "k3" (funcall mk-k 3)) "k1" (funcall mk-k 1)) "k5" (funcall mk-k 5)))
+         (cfg-s6 (dw.schema/make-dwexecconfig 2097152 268435456 6 1000000 0 t nil 1))
+         (cfg-s2 (dw.schema/make-dwexecconfig 2097152 268435456 2 1000000 0 t nil 1))
+         (q-dup33 "(query :from k3 :join ((left k3 :on (= k3.k k3.k))) :select (k))")
+         (q-lj15 "(query :from k1 :join ((left k5 :on (= k1.id k5.id))) :group (id) :select ((as (count k5.k) c)))")
+         (q-in1 "(query :from co :join ((inner co :on (= co.o_ok co.o_ok))) :select (o_ok))")
+         (q-semi1 "(query :from co :join ((semi co :on (= co.o_ok co.o_ok))) :select (o_ok))")
+         (step-err-p (lambda ((r (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))) -> bool
+                       (match r ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil))))
+         (r8-step-ok (and (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s6 tabs-k q-dup33))
+                          (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s6 tabs-k q-dup33))
+                          (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s2 tabs-k q-lj15))
+                          (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s2 tabs-k q-lj15))
+                          (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s1 tabs q-in1))
+                          (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s1 tabs q-in1))
+                          (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s1 tabs q-semi1))
+                          (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s1 tabs q-semi1))))
          (q-lj-agg-step "(with ((j (query :from co :join ((left co :on (= co.o_ok co.o_ok))) :group (o_ok) :select ((as (count o_ok) c))))) (query :from j :select (o_ok c)))")
-         (lj-agg-step-ok (and (match (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s1 tabs q-lj-agg-step) ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil))
-                              (match (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s1 tabs q-lj-agg-step) ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil))))
+         (lj-agg-step-ok (and (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s1 tabs q-lj-agg-step))
+                              (funcall step-err-p (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s1 tabs q-lj-agg-step))))
+         ;; R8 M2: Grouped Top-N cancellation T=1 == T=8 == 0.0
+         (q-grp-topn "(query :from li :group (qty) :select ((as (sum ep) s)) :order ((desc s)) :limit 1)")
+         (gt-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5c q-grp-topn))
+         (gt-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5c q-grp-topn))
+         ;; R8 M3: Hash-mode 3-chunk [A],[B],[A] GROUP BY ts COUNT(*) LIMIT 1 -> identical slot/row at T=1 & T=8!
+         (sc-ts (match (dw.schema/dw-make-schema "ts" (dw.schema/dw-pvec-from-list (list (dw.schema/make-dwcoldef "t" (dw.schema/DwI64) nil))) (pvec-empty)) ((result/Ok x) x) ((result/Err _) (error "sc-ts"))))
+         (mk-ts (lambda ((v i64)) -> dw.column/DwStripe
+                  (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-ts
+                    (pvec-push (pvec-empty) (dw.column/make-dwchunk 1 (pvec-push (pvec-empty) (dw.column/ChunkI64 (i64-vec-make 1 v) nil)))) 0)))
+         ;; Large span (>524288) forces hash mode (mode=1, cap0=1024); 3 chunks [A],[B],[A] test single-pass hash merge parity!
+         (tbl-ts (dw.column/dw-table-from-stripes sc-ts (dw.schema/dw-pvec-from-list (list (funcall mk-ts 10000000) (funcall mk-ts 20000000) (funcall mk-ts 10000000)))))
+         (tabs-ts (map-put tabs "ts" tbl-ts))
+         (hts-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-ts "(query :from ts :group (t) :select ((count *)) :limit 1)"))
+         (hts-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-ts "(query :from ts :group (t) :select ((count *)) :limit 1)"))
+         ;; R8 L1: explicit PlanDistinct(PlanSetOp(SetUnionAll ...)) AST (Codex R7 M1!) preserving DwValI32 10 at T=1 == T=8!
+         (ua-bnd (match (dw.aql/dw-aql-parse-plan tabs q-agg-ua) ((result/Ok b) (dw.aql/dwaqlbound-plan b)) ((result/Err _) (error "ua-bnd"))))
+         (dist-ua-pl (dw.plan/PlanDistinct ua-bnd))
+         (duae-1 (dw.aql_exec_par/dw-par-eval-plan 1 cfg tabs dist-ua-pl))
+         (duae-8 (dw.aql_exec_par/dw-par-eval-plan 8 cfg tabs dist-ua-pl))
          (st-266 (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-li
                    (pvec-push (pvec-empty)
                      (dw.column/make-dwchunk 1 (dw.schema/dw-pvec-from-list
@@ -3998,7 +4041,12 @@
          (q-nested-with "(with ((outer (with ((lig (query :from li :group (qty) :select ((as (sum ep) s))))) (query :from lig :select (qty))))) (query :from outer :select (qty) :order ((asc qty)) :limit 1))")
          (nw-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q-nested-with))
          (nw-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q-nested-with))
-         (r7-ok (and lj-agg-step-ok
+         (r7-ok (and lj-agg-step-ok r8-step-ok
+                     (equal gt-1 gt-8)
+                     (match gt-1 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 0.0)) (_ nil))) (_ nil))
+                     (result/ok-p hts-1) (equal hts-1 hts-8)
+                     (equal duae-1 duae-8)
+                     (match duae-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValI32 v) (fx= v 10)) (_ nil))) (_ nil))
                      (equal al257-1 al257-8)
                      (match al257-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 0.0)) (_ nil))) (_ nil))
                      (equal pg-1 pg-8)

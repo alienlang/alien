@@ -29,7 +29,7 @@
     ;; 4. Fused multi-way join+filter+agg
     dw-fj-mp-aggs-ok-p dw-fj-mp-slice dw-fj-finalize-direct2
     ;; 5. Fused 2-key hash join + optional unique-key join + agg
-    Dw2KeyHT dw-fj-build-2k-ht dw-fj-2k-slice
+    Dw2KeyHT dw2keyht-next dw2keyht-nrows dw-fj-build-2k-ht dw-fj-2k-slice
     ;; 6. Single-use probe-CTE inlining & shared pure helpers
     dw-fj-inline-probe-cte
     dw-fj-list->pvec-grps dw-fj-merge-band-u8 dw-fj-merge-band-aggs
