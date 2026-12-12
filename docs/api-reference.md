@@ -2968,7 +2968,7 @@ Pure, resumable O(1)-memory RFC 1951 DEFLATE inflater (`--caps none --strict-typ
   - **Signature:** `(inflate-stream-new max-out max-work max-empty)`
   - **Cap:** `pure`
   - **Description:** Create an affine streaming inflater enforcing cumulative output, unified work, and zero-output block limits.
-- **[`inflate-stream-step!`](../lib/inflate_stream.aln#L672):**
+- **[`inflate-stream-step!`](../lib/inflate_stream.aln#L718):**
   - **Signature:** `(inflate-stream-step! s input off max-chunk)`
   - **Cap:** `pure`
   - **Description:** Consume `s` and advance decoding from `input[off..]` up to `max-chunk` (`<= 65536`) output bytes, returning the updated handle.
