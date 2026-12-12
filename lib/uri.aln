@@ -1441,11 +1441,17 @@
           (let* ((base (fx- 36 threshold)) (x (fx- q threshold)) (d (fx+ threshold (fxmod x base))))
             (puny-digits (fx/ x base) bias (fx+ k 36)
               (strbuf-push-byte! out (if (fx< d 26) (fx+ d 97) (fx+ d 22)))))))))
-  ;; Visit all occurrences of the current scalar in source order, then tail-call puny-emit for the next scalar.
+  ;; Unified self-tail-recursive Punycode encoder loop (idx < 0 selects next scalar, idx >= 0 scans matches; O(1) Wasm32 stack).
   (def- puny-matches ((cps i64-vec) (idx i64) (count i64) (n i64) (h i64) (b i64) (delta i64) (bias i64)
                       (out !strbuf)) -> !strbuf
-    (cond ((fx> delta 2147483647) (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 2)))
-          ((fx= idx count) (puny-emit cps count (fx+ n 1) h b (fx+ delta 1) bias out))
+    (cond ((fx< idx 0)
+           (if (fx= h count) out
+             (let* ((m (puny-min cps 0 count n 1114112)) (gap (fx- m n)))
+               (if (or (fx> delta 2147483647) (fx> gap (fx/ (fx- 2147483647 delta) (fx+ h 1))))
+                 (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 1))
+                 (puny-matches cps 0 count m h b (fx+ delta (fx* gap (fx+ h 1))) bias out)))))
+          ((fx> delta 2147483647) (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 2)))
+          ((fx= idx count) (puny-matches cps -1 count (fx+ n 1) h b (fx+ delta 1) bias out))
           (t (let ((v (i64-vec-ref cps idx)))
                (cond ((fx< v n) (puny-matches cps (fx+ idx 1) count n h b (fx+ delta 1) bias out))
                      ((fx> v n) (puny-matches cps (fx+ idx 1) count n h b delta bias out))
@@ -1455,13 +1461,9 @@
                             (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 2))
                             (puny-matches cps (fx+ idx 1) count n (fx+ h 1) b 0
                               (puny-bias delta (fx+ h 1) (fx= h b)) out)))))))))
-  ;; Process scalars in ascending order, checking multiplication before adding a code-point gap.
+  ;; Process scalars in ascending order via the O(1)-stack puny-matches loop.
   (def- puny-emit ((cps i64-vec) (count i64) (n i64) (h i64) (b i64) (delta i64) (bias i64) (out !strbuf)) -> !strbuf
-    (if (fx= h count) out
-      (let* ((m (puny-min cps 0 count n 1114112)) (gap (fx- m n)))
-        (if (or (fx> delta 2147483647) (fx> gap (fx/ (fx- 2147483647 delta) (fx+ h 1))))
-          (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 1))
-          (puny-matches cps 0 count m h b (fx+ delta (fx* gap (fx+ h 1))) bias out)))))
+    (puny-matches cps -1 count n h b delta bias out))
   ;; Raw RFC 3492 Bootstring, with one-label bounds and no nameprep or case mapping.
   (def (punycode-encode a) ((raw a)) -> (res/Result str str)
     (let ((s (erase-any! raw)))

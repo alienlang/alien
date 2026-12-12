@@ -251,11 +251,9 @@
       ((fx<= (car xs) (car (cdr xs))) (int-list-sorted-p (cdr xs)))
       (t nil)))
 
-  ;; Splits a fixnum list into two alternating halves for O(K log K) merge sort without lib/str dependency.
-  (def- split-i64s ((xs (list i64)) (a (list i64)) (b (list i64))) -> (values (list i64) (list i64))
-    (if (null xs)
-      (values a b)
-      (split-i64s (cdr xs) b (cons (car xs) a))))
+  ;; Wraps each fixnum element in a singleton run for O(1)-stack bottom-up merge sort.
+  (def- msort-i64-init ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null xs) acc (msort-i64-init (cdr xs) (cons (list (car xs)) acc))))
 
   ;; Merges two ascending fixnum lists tail-recursively into rev-acc.
   (def- merge-i64s-rev ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
@@ -265,12 +263,25 @@
       ((fx<= (car a) (car b)) (merge-i64s-rev (cdr a) b (cons (car a) acc)))
       (t (merge-i64s-rev a (cdr b) (cons (car b) acc)))))
 
-  ;; O(K log K) merge sort on fixnum lists.
+  ;; Performs one pairwise merge pass over sorted fixnum runs in O(1) stack.
+  (def- msort-i64-pass ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (msort-i64-pass (cdr (cdr runs)) (cons (merge-i64s-rev (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Repeatedly merges fixnum runs until one sorted list remains (strictly self-tail-recursive).
+  (def- msort-i64-all ((runs (list (list i64)))) -> (list i64)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (msort-i64-all (msort-i64-pass runs nil)))))
+
+  ;; O(K log K) bottom-up merge sort on fixnum lists with O(1) Wasm32 stack.
   (def- sort-i64s ((xs (list i64))) -> (list i64)
     (if (or (null xs) (null (cdr xs)))
       xs
-      (bind ((a (list i64)) (b (list i64))) (split-i64s xs nil nil)
-        (merge-i64s-rev (sort-i64s a) (sort-i64s b) nil))))
+      (msort-i64-all (msort-i64-init xs nil))))
 
   ;; Returns a list of integer keys sorted in ascending numeric order: O(K) zero-alloc when already sorted.
   (def- sort-int-keys ((xs (list i64))) -> (list i64)
@@ -1048,20 +1059,18 @@
                       (if (or (fx< fend 0) (and (fx< fend end) (let ((e (byte s fend))) (or (fx= e 101) (fx= e 69))))) -1 fend))))
                  (t q)))))))))
 
-  ;; Skips one array's elements at container depth d, returning index past ']' or -1.
-  (def- oa-skip-arr ((s str) (i i64) (end i64) (d i64)) -> i64
-    (let ((p (oa-skip-val s (skip-ws s i end) end d)))
-      (if (fx< p 0)
-        -1
-        (let ((q (skip-ws s p end)))
-          (cond
-            ((fx>= q end) -1)
-            ((fx= (byte s q) 93) (fx+ q 1))
-            ((fx= (byte s q) 44) (oa-skip-arr s (fx+ q 1) end d))
-            (t -1))))))
+  ;; Scans one RFC 8259 scalar token (string, number, true, false, null) at s[i..end), returning next index or -1.
+  (def- oa-skip-scalar ((s str) (i i64) (end i64)) -> i64
+    (case (byte s i)
+      (34 (bind ((nx i64) (_e bool)) (oa-scan-str s (fx+ i 1) end nil) nx))
+      ((45 48 49 50 51 52 53 54 55 56 57) (oa-scan-num s i end))
+      (116 (if (and (fx<= (fx+ i 4) end) (fx= (bytes-u32-at s i) 1702195828)) (fx+ i 4) -1))
+      (102 (if (and (fx<= (fx+ i 5) end) (fx= (bytes-u32-at s i) 1936482662) (fx= (byte s (fx+ i 4)) 101)) (fx+ i 5) -1))
+      (110 (if (and (fx<= (fx+ i 4) end) (fx= (bytes-u32-at s i) 1819047278)) (fx+ i 4) -1))
+      (else -1)))
 
-  ;; Skips one object's members at container depth d, returning index past '}' or -1.
-  (def- oa-skip-obj ((s str) (i i64) (end i64) (d i64)) -> i64
+  ;; Scans one object key string plus ':' starting at s[i..end), returning value start index or -1.
+  (def- oa-skip-obj-key ((s str) (i i64) (end i64)) -> i64
     (let ((k0 (skip-ws s i end)))
       (if (or (fx>= k0 end) (not (fx= (byte s k0) 34)))
         -1
@@ -1071,33 +1080,55 @@
             (let ((cp (skip-ws s kn end)))
               (if (or (fx>= cp end) (not (fx= (byte s cp) 58)))
                 -1
-                (let ((vn (oa-skip-val s (skip-ws s (fx+ cp 1) end) end d)))
-                  (if (fx< vn 0)
-                    -1
-                    (let ((q (skip-ws s vn end)))
-                      (cond
-                        ((fx>= q end) -1)
-                        ((fx= (byte s q) 125) (fx+ q 1))
-                        ((fx= (byte s q) 44) (oa-skip-obj s (fx+ q 1) end d))
-                        (t -1))))))))))))
+                (skip-ws s (fx+ cp 1) end))))))))
 
-  ;; Strictly validates and skips one RFC 8259 value in s[i..end) at depth d, returning next index or -1 to fall back.
+  ;; Strictly self-tail-recursive explicit-stack RFC 8259 value skipper (O(1) Wasm32 stack under --wasm-no-tail-call).
+  ;; mode: 0 = expect value, 1 = after value (check separator/close on stack), 2 = expect object key+':'.
+  ;; stack entries: 0 = array container, 1 = object container.
+  (def- oa-skip-loop ((s str) (i i64) (end i64) (mode i64) (stack (list i64)) (d i64)) -> i64
+    (cond
+      ((fx= mode 0)
+       (if (fx>= i end)
+         -1
+         (let ((b (byte s i)))
+           (cond
+             ((fx= b 91)
+              (if (fx>= d 128) -1
+                (let ((p1 (skip-ws s (fx+ i 1) end)))
+                  (if (and (fx< p1 end) (fx= (byte s p1) 93))
+                    (oa-skip-loop s (fx+ p1 1) end 1 stack d)
+                    (oa-skip-loop s p1 end 0 (cons 0 stack) (fx+ d 1))))))
+             ((fx= b 123)
+              (if (fx>= d 128) -1
+                (let ((p1 (skip-ws s (fx+ i 1) end)))
+                  (if (and (fx< p1 end) (fx= (byte s p1) 125))
+                    (oa-skip-loop s (fx+ p1 1) end 1 stack d)
+                    (oa-skip-loop s p1 end 2 (cons 1 stack) (fx+ d 1))))))
+             (t
+              (let ((nx (oa-skip-scalar s i end)))
+                (if (fx< nx 0) -1 (oa-skip-loop s nx end 1 stack d))))))))
+      ((fx= mode 2)
+       (let ((vp (oa-skip-obj-key s i end)))
+         (if (fx< vp 0) -1 (oa-skip-loop s vp end 0 stack d))))
+      ((null stack) i)
+      (t
+       (let ((q (skip-ws s i end)))
+         (if (fx>= q end)
+           -1
+           (let ((b (byte s q)))
+             (cond
+               ((fx= (car stack) 0)
+                (cond
+                  ((fx= b 93) (oa-skip-loop s (fx+ q 1) end 1 (cdr stack) (fx- d 1)))
+                  ((fx= b 44) (oa-skip-loop s (skip-ws s (fx+ q 1) end) end 0 stack d))
+                  (t -1)))
+               ((fx= b 125) (oa-skip-loop s (fx+ q 1) end 1 (cdr stack) (fx- d 1)))
+               ((fx= b 44) (oa-skip-loop s (fx+ q 1) end 2 stack d))
+               (t -1))))))))
+
+  ;; Strictly validates and skips one RFC 8259 value in s[i..end) at depth d in O(1) stack, returning next index or -1.
   (def- oa-skip-val ((s str) (i i64) (end i64) (d i64)) -> i64
-    (if (fx>= i end)
-      -1
-      (case (byte s i)
-        (34 (bind ((nx i64) (_e bool)) (oa-scan-str s (fx+ i 1) end nil) nx))
-        ((45 48 49 50 51 52 53 54 55 56 57) (oa-scan-num s i end))
-        (116 (if (and (fx<= (fx+ i 4) end) (fx= (bytes-u32-at s i) 1702195828)) (fx+ i 4) -1))
-        (102 (if (and (fx<= (fx+ i 5) end) (fx= (bytes-u32-at s i) 1936482662) (fx= (byte s (fx+ i 4)) 101)) (fx+ i 5) -1))
-        (110 (if (and (fx<= (fx+ i 4) end) (fx= (bytes-u32-at s i) 1819047278)) (fx+ i 4) -1))
-        (91 (if (fx>= d 128) -1
-              (let ((p1 (skip-ws s (fx+ i 1) end)))
-                (if (and (fx< p1 end) (fx= (byte s p1) 93)) (fx+ p1 1) (oa-skip-arr s p1 end (fx+ d 1))))))
-        (123 (if (fx>= d 128) -1
-               (let ((p1 (skip-ws s (fx+ i 1) end)))
-                 (if (and (fx< p1 end) (fx= (byte s p1) 125)) (fx+ p1 1) (oa-skip-obj s p1 end (fx+ d 1))))))
-        (else -1))))
+    (oa-skip-loop s i end 0 nil d))
 
   ;; Advances past ',' (returns next-pos >= 0) or '}' (returns -2 - next-pos <= -2) after one object member, or -1 on error.
   (def- oa-after-member ((s str) (pos i64) (end i64)) -> i64

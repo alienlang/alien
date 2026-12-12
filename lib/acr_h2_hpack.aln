@@ -210,11 +210,16 @@
              ((and ack (not (fx= plen 0))) (cons 6 "SETTINGS ACK must have zero length"))
              ((not (fx= (fxmod plen 6) 0)) (cons 6 "SETTINGS length must be a multiple of 6"))
              (t nil))))
-        ;; PUSH_PROMISE (0x5)
+        ;; PUSH_PROMISE (0x5): non-zero stream, 4-byte promised ID (+ 1-byte pad len if PADDED), pad fits payload
         ((fx= ftype 5)
-         (if (fx= sid 0)
-           (cons 1 "PUSH_PROMISE frame on stream 0")
-           nil))
+         (let* ((padded (not (fx= (fxand flags 8) 0)))
+                (hdr (if padded 5 4)))
+           (cond
+             ((fx= sid 0) (cons 1 "PUSH_PROMISE frame on stream 0"))
+             ((fx< plen hdr) (cons 6 "PUSH_PROMISE frame too short"))
+             ((and padded (fx> (fx+ hdr (byte payload 0)) plen))
+              (cons 1 "PUSH_PROMISE padding exceeds payload"))
+             (t nil))))
         ;; PING (0x6)
         ((fx= ftype 6)
          (cond
@@ -365,16 +370,18 @@
               ((fx= (fxand b 128) 0) (HpIntOk nacc (fx+ pos 1)))
               (t (hpack-int-dec-loop s (fx+ pos 1) end nacc (fx+ shift 7)))))))))
 
-  ;; Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos.
+  ;; Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s).
   (def hpack-int-decode ((s str) (pos i64) (n i64)) -> HpIntRes
     (let ((end (len s)))
-      (if (fx>= pos end)
-        (HpIntErr "empty input for HPACK integer")
-        (let* ((max-p (fx- (fxshl 1 n) 1))
-               (val (fxand (byte s pos) max-p)))
-          (if (fx< val max-p)
-            (HpIntOk val (fx+ pos 1))
-            (hpack-int-dec-loop s (fx+ pos 1) end val 0))))))
+      (cond
+        ((or (fx< pos 0) (fx>= pos end)) (HpIntErr "empty input for HPACK integer"))
+        ((or (fx< n 1) (fx> n 8)) (HpIntErr "invalid HPACK integer prefix bits"))
+        (t
+         (let* ((max-p (fx- (fxshl 1 n) 1))
+                (val (fxand (byte s pos) max-p)))
+           (if (fx< val max-p)
+             (HpIntOk val (fx+ pos 1))
+             (hpack-int-dec-loop s (fx+ pos 1) end val 0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. RFC 7541 Appendix B Canonical Huffman Codec
@@ -603,10 +610,11 @@
              (esz (hpack-entry-size (car last-e) (cdr last-e))))
         (hpack-evict rest (fx- sz esz) target-max))))
 
-  ;; Update the HPACK context's active max dynamic table size, evicting entries as needed.
+  ;; Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
   (def acr-h2-hpack-set-max-size ((ctx HpackCtx) (new-max i64)) -> HpackCtx
-    (let ((ev (hpack-evict (hpackctx-entries ctx) (hpackctx-size ctx) new-max)))
-      (make-hpackctx (car ev) (cdr ev) new-max (hpackctx-proto-max-size ctx) (hpackctx-huff ctx)
+    (let* ((nm (if (fx< new-max 0) 0 new-max))
+           (ev (hpack-evict (hpackctx-entries ctx) (hpackctx-size ctx) nm)))
+      (make-hpackctx (car ev) (cdr ev) nm (hpackctx-proto-max-size ctx) (hpackctx-huff ctx)
         (hpackctx-pending-upd ctx) (hpackctx-static-names ctx))))
 
   ;; Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context; a shrink evicts entries and

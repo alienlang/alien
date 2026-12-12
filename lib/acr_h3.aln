@@ -556,13 +556,16 @@
     (parsed-response (message-loop wire 0 (ignorable-frame-limit) 0 t (lambda ((blk str)) (cons (funcall decode blk) nil))
                        nil 0 (strbuf-new 0) nil) head))
 
-  ;; Drop pseudo-headers, content-length and connection-specific fields from application headers so
-  ;; the library-generated message stays well formed.
+  ;; Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+  ;; the library-generated message stays well formed and immune to header injection.
   (def- user-headers ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null hs) (reverse acc)
-      (let ((n (car (car hs))))
+      (let ((n (car (car hs)))
+            (v (cdr (car hs))))
         (user-headers (cdr hs)
-          (if (or (pseudo-p n) (equal n "content-length") (equal n "te") (conn-specific n (cdr (car hs)))) acc (cons (car hs) acc))))))
+          (if (or (pseudo-p n) (not (name-ok n)) (has-ctl v)
+                  (equal n "content-length") (equal n "te") (conn-specific n v))
+            acc (cons (car hs) acc))))))
 
   ;; Response header fields for r. A HEAD response sends no content (RFC 9110 8.6): a strict decimal content-length
   ;; supplied by the handler is the GET length it reports; without one the body length is used when a body was
