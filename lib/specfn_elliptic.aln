@@ -28,6 +28,10 @@
   (def- finite-result ((x f64)) -> (r/Result f64 str)
     (if (finite? x) (r/Ok x) (r/Err "non-finite numerical result")))
 
+  ;; Branchless |x| via single-instruction maxsd (0 branches, 0 movq GPR-XMM stalls; NaN stays NaN).
+  (defmacro abs-m (x)
+    `(let* ((x# ,x) (nx# (f64- 0.0 x#))) (if (f64> x# nx#) x# nx#)))
+
   ;; Expands ascending polynomial coefficients into a left-nested typed Horner chain (1 live accumulator, zero spills).
   ;; The accumulator leads each product (acc x = x acc), so its dying register takes the product without a copy.
   (defmacro horner (x &rest cs)
@@ -41,21 +45,20 @@
            (f (f64+ -0.1 (f64- (f64/ e2 24.0) (f64* 0.06818181818181818 e3)))))
       (f64/ (f64+ 1.0 (f64+ (f64* f e2) (f64/ e3 14.0))) (f64sqrt a))))
 
-  ;; Duplicates RF to bring the arguments together before using the local expansion. Branches directly on the
-  ;; division-free 6e-4 screen without materializing a boxed boolean, keeping the loop frameless and spill-free.
+  ;; Duplicates RF to bring the arguments together before using the local expansion. Uses portable fabs/fmax screen
+  ;; and * (1/3) during duplication (exact / 3.0 at the final Taylor step) keeping the loop frameless and spill-free.
   (def- rf-dup ((x f64) (y f64) (z f64) (left i64)) -> f64
-    (let* ((a (f64/ (f64+ (f64+ x y) z) 3.0)) (nx (f64- a x)) (ny (f64- a y)) (nz (f64- a z))
-           (c (f64* 0.0006 a)) (mc (f64- 0.0 c)))
-      (if (and (f64> a 1e-300)
-               (or (f64> nx c) (f64< nx mc) (f64> ny c) (f64< ny mc) (f64> nz c) (f64< nz mc)))
+    (let* ((sum3 (f64+ (f64+ x y) z)) (a (f64* 0.3333333333333333 sum3))
+           (nx (f64- a x)) (ny (f64- a y)) (nz (f64- a z))
+           (mx (fmax (fabs nx) (fmax (fabs ny) (fabs nz)))))
+      (if (and (f64> a 1e-300) (f64> mx (f64* 0.0006 a)))
         (if (fx= left 0) (invalid)
           (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z)) (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz))))
             (rf-dup (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 (f64+ z l)) (fx- left 1))))
-        (let ((dx (f64/ nx a)) (dy (f64/ ny a)) (dz (f64/ nz a)))
+        (let* ((ae (f64/ sum3 3.0)) (dx (f64/ (f64- ae x) ae)) (dy (f64/ (f64- ae y) ae)) (dz (f64/ (f64- ae z) ae)))
           (cond
-            ((and (f64< dx 0.0005) (f64> dx -0.0005) (f64< dy 0.0005) (f64> dy -0.0005)
-                  (f64< dz 0.0005) (f64> dz -0.0005))
-             (rf-correction dx dy dz a))
+            ((f64< (fmax (fabs dx) (fmax (fabs dy) (fabs dz))) 0.0005)
+             (rf-correction dx dy dz ae))
             ((fx= left 0) (invalid))
             (t (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z))
                       (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz))))
@@ -120,27 +123,30 @@
                     (f64* lo (f64/ (f64* mid hi) pl)))))
       (f64/ (f64* fac (rc-roots a (f64sqrt p))) pl)))
 
-  ;; Dedicated 6-parameter frameless Carlson RD duplication loop (p = z invariant, zero calls and zero stack spills).
+  ;; Dedicated 6-parameter frameless Carlson RD duplication loop (portable fabs/fmax screen, single divsd in normal range).
   (def- rd-dup ((x f64) (y f64) (z f64) (fac f64) (sum f64) (left i64)) -> f64
     (let* ((a (f64* 0.2 (f64+ (f64+ (f64+ x y) z) (f64* 2.0 z))))
-           (nx (f64- a x)) (ny (f64- a y)) (nz (f64- a z)) (c (f64* 0.0006 a)) (mc (f64- 0.0 c)))
-      (if (and (f64> a 1e-300)
-               (or (f64> nx c) (f64< nx mc) (f64> ny c) (f64< ny mc) (f64> nz c) (f64< nz mc)))
+           (nx (f64- a x)) (ny (f64- a y)) (nz (f64- a z))
+           (mx (fmax (fabs nx) (fmax (fabs ny) (fabs nz)))))
+      (if (and (f64> a 1e-300) (f64> mx (f64* 0.0006 a)))
         (if (fx= left 0) (invalid)
           (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z))
-                 (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz))) (zl (f64+ z l)))
+                 (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz))) (zl (f64+ z l))
+                 (inc (if (and (f64> sz 1e-140) (f64< sz 1e140) (f64> zl 1e-140) (f64< zl 1e140))
+                        (f64/ fac (f64* sz zl)) (f64/ (f64/ fac sz) zl))))
             (rd-dup (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 zl)
-              (f64* 0.25 fac) (f64+ sum (f64/ (f64/ fac sz) zl)) (fx- left 1))))
+              (f64* 0.25 fac) (f64+ sum inc) (fx- left 1))))
         (let ((dx (f64/ nx a)) (dy (f64/ ny a)) (dz (f64/ nz a)))
           (cond
-            ((and (f64< dx 0.0005) (f64> dx -0.0005) (f64< dy 0.0005) (f64> dy -0.0005)
-                  (f64< dz 0.0005) (f64> dz -0.0005))
+            ((f64< (fmax (fabs dx) (fmax (fabs dy) (fabs dz))) 0.0005)
              (rj-final dx dy dz dz a fac sum))
             ((fx= left 0) (invalid))
             (t (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z))
-                      (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz))) (zl (f64+ z l)))
+                      (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz))) (zl (f64+ z l))
+                      (inc (if (and (f64> sz 1e-140) (f64< sz 1e140) (f64> zl 1e-140) (f64< zl 1e140))
+                             (f64/ fac (f64* sz zl)) (f64/ (f64/ fac sz) zl))))
                  (rd-dup (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 zl)
-                   (f64* 0.25 fac) (f64+ sum (f64/ (f64/ fac sz) zl)) (fx- left 1)))))))))
+                   (f64* 0.25 fac) (f64+ sum inc) (fx- left 1)))))))))
 
   ;; Evaluates one Carlson RJ RC increment delta for step (sx, sy, sz, p, pl, fac).
   (def- rj-delta ((sx f64) (sy f64) (sz f64) (p f64) (pl f64) (fac f64)) -> f64
@@ -195,7 +201,7 @@
   (def- min-positive ((a f64) (b f64)) -> f64
     (cond ((f64= a 0.0) b) ((f64= b 0.0) a) (t (fmin a b))))
 
-  ;; Local raw-f64 mirror of stats_num/pow2-exp-loop to avoid cross-module f64 boxing.
+  ;; Local raw-f64 mirror of stats_num/pow2-exp-loop to avoid cross-module f64 boxing (portable emit_arms subset).
   (def- pow2-exp-loop ((s f64) (e i64)) -> i64
     (cond
       ((not (f64< s 4294967296.0)) (pow2-exp-loop (f64* s 2.3283064365386963e-10) (fx+ e 32)))
@@ -204,11 +210,11 @@
       ((f64< s 1.0) (pow2-exp-loop (f64* s 2.0) (fx- e 1)))
       (t e)))
 
-  ;; Local raw-f64 mirror of stats_num/pow2-exp.
+  ;; Local raw-f64 mirror of stats_num/pow2-exp (portable emit_arms subset).
   (def- pow2-exp ((s f64)) -> i64
     (if (and (finite? s) (not (f64< s 2.2250738585072014e-308))) (pow2-exp-loop s 0) 0))
 
-  ;; Local raw-f64 mirror of stats_num/scale2-loop to avoid cross-module f64 boxing.
+  ;; Local raw-f64 mirror of stats_num/scale2-loop to avoid cross-module f64 boxing (portable emit_arms subset).
   (def- scale2-loop ((v f64) (d i64)) -> f64
     (cond
       ((fx> d 32) (scale2-loop (f64* v 4294967296.0) (fx- d 32)))
@@ -217,7 +223,7 @@
       ((fx< d 0) (scale2-loop (f64* v 0.5) (fx+ d 1)))
       (t v)))
 
-  ;; Local raw-f64 mirror of stats_num/scale2 with an exact d=0 fast path.
+  ;; Local raw-f64 mirror of stats_num/scale2 with an exact d=0 fast path (portable emit_arms subset).
   (def- scale2 ((v f64) (d i64)) -> f64
     (if (fx= d 0) v (scale2-loop v (if (fx> d 2200) 2200 (if (fx< d -2200) -2200 d)))))
 
@@ -545,15 +551,15 @@
       ((f64< (m/cos ph) 0.0) -1.0)
       (t 1.0)))
 
-  ;; Zero-boxing in-place Landen AGM unwind writing (sin(phi), cos(phi), phi) directly into out[0..2].
-  (def- jacobi-phase-into ((u f64) (a f64) (b f64) (pow2 f64) (left i64) (out !f64-vec)) -> !f64-vec
+  ;; Zero-boxing in-place Landen AGM unwind writing (sin(phi), cos(phi), phi) directly into out[0..2] (out at param 0, single 1/aa).
+  (def- jacobi-phase-into ((out !f64-vec) (u f64) (a f64) (b f64) (pow2 f64) (left i64)) -> !f64-vec
     (let* ((aa (f64* 0.5 (f64+ a b))) (c (f64* 0.5 (f64- a b))))
-      (if (or (fx= left 0) (f64< (fabs c) (f64* 1e-16 aa)))
+      (if (or (fx= left 0) (f64< (abs-m c) (f64* 1e-16 aa)))
         (let ((phi (f64* (f64* pow2 u) aa)))
           (f64-vec-set (f64-vec-set (f64-vec-set out 0 (m/sin phi)) 1 (m/cos phi)) 2 phi))
-        (let* (((o1 !f64-vec) (jacobi-phase-into u aa (f64sqrt (f64* a b)) (f64* 2.0 pow2) (fx- left 1) out))
+        (let* (((o1 !f64-vec) (jacobi-phase-into out u aa (f64sqrt (f64* a b)) (f64* 2.0 pow2) (fx- left 1)))
                (s (f64-vec-ref o1 0)) (co (f64-vec-ref o1 1)) (phi (f64-vec-ref o1 2))
-               (k (f64/ c aa)) (h (f64* (f64/ a aa) (f64/ b aa)))
+               (iaa (f64/ 1.0 aa)) (k (f64* c iaa)) (h (f64* (f64* a iaa) (f64* b iaa)))
                (ks (f64* k s)) (kc (f64* k co)) (cv (f64sqrt (f64+ h (f64* kc kc))))
                (ph (f64* 0.5 (f64+ phi (g/geo-atan2 ks cv))))
                (cos2 (f64- (f64* co cv) (f64* ks s)))
@@ -573,7 +579,7 @@
          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 s) 1 d) 2 d) 3 (g/geo-atan2 s d))))
       (t (let* ((d0 (f64sqrt (f64- 1.0 p))) (neg (f64< p 0.0)) (b (if neg (f64/ 1.0 d0) d0))
                 (arg (if neg (f64* u d0) u))
-                ((o1 !f64-vec) (jacobi-phase-into arg 1.0 b 1.0 32 out))
+                ((o1 !f64-vec) (jacobi-phase-into out arg 1.0 b 1.0 32))
                 (s (f64-vec-ref o1 0)) (c (f64-vec-ref o1 1)) (phi (f64-vec-ref o1 2))
                 (sb (f64* b s)) (d (f64sqrt (f64+ (f64* c c) (f64* sb sb)))))
            (if neg
