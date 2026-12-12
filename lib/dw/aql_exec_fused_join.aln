@@ -1366,8 +1366,10 @@
                  (_ nil)))))))
       (let* ((bi (mp-find-build roffs ci 0 (pvec-len builds)))
              (b (pvec-ref builds bi)) (rci (fx- ci (i64-vec-ref roffs bi))))
-        (if (not (sj/dw-semi-int-key-p (sj/dwmpbuild-sc b) rci)) nil
-          (colchunk-range (pvec-ref (sj/dwmpbuild-rcols b) rci) (sj/dwmpbuild-nrows b))))))
+        (cond
+          ((not (sj/dw-semi-int-key-p (sj/dwmpbuild-sc b) rci)) nil)
+          ((fx<= (sj/dwmpbuild-nrows b) 0) (vec 0 1 nil))
+          (t (colchunk-range (pvec-ref (sj/dwmpbuild-rcols b) rci) (sj/dwmpbuild-nrows b)))))))
 
   (def- rowid-gcols-lp ((ln i64) (lk i64) (rk i64) (rsc s/DwSchema) (gcs (pvec i64)) (i i64) (n i64)
                         (saw-rk bool) (acc (pvec i64))) -> (? (pvec i64))
