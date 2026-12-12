@@ -2,7 +2,7 @@
 
 (module webp_pixels
   (export Pixels pixels-data pixels-next decode-pixels decode-pixels-lim decode-pixels-owned
-          decode-pixels-owned-budget
+          decode-pixels-owned-budget decode-pixels-u8-r5
           code-err-msg ceil-shift pack-argb red green blue alpha
           add-components subtract-components signed32-pixel)
   (import result :as res)
@@ -1131,4 +1131,374 @@
 
   ;; Reads an image without transforms under legacy 8,388,608-pixel default limit.
   (def decode-pixels ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (limit i64)) -> (res/Result Pixels str)
-    (decode-pixels-lim in p w height main limit 8388608)))
+    (decode-pixels-lim in p w height main limit 8388608))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 20: R5 flt=17 zero-copy !u8-vec pixel-stream decoder (grb / g-only / rgba)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes 64-bit little-endian value v into affine !u8-vec dst at byte offset off.
+  (def- put-i64-u8! ((dst !u8-vec) (off i64) (v i64)) -> !u8-vec
+    (let (((d1 !u8-vec) (u8-vec-set-u32 dst off (fxand v 4294967295))))
+      (u8-vec-set-u32 d1 (fx+ off 4) (fxand (fxshr v 32) 4294967295))))
+
+  ;; Reads signed 64-bit little-endian value from borrowed &u8-vec v at byte offset off.
+  (def- get-i64-u8 ((v &u8-vec) (off i64)) -> i64
+    (fxor (u8-vec-u32-at v off) (fxshl (u8-vec-u32-at v (fx+ off 4)) 32)))
+
+  ;; Counts total secondary i32 entries across a single Huff table (0 when single >= 0 or len <= 1024).
+  (def- huff-sec-len ((one i64) (tab i32-vec)) -> i64
+    (if (or (fx>= one 0) (fx<= (i32-vec-len tab) 1024)) 0 (fx- (i32-vec-len tab) 1024)))
+
+  ;; Counts total secondary i32 entries across all FlatGroups gs[i..cnt).
+  (def- total-sec-len ((gs (vec FlatGroup)) (i i64) (cnt i64) (acc i64)) -> i64
+    (if (fx>= i cnt)
+      acc
+      (let* ((fg (at gs i)) (k (flatgroup-kind fg))
+             (g0 (huff-sec-len (flatgroup-g-one fg) (flatgroup-g-tab fg)))
+             (d0 (huff-sec-len (flatgroup-d-one fg) (flatgroup-d-tab fg)))
+             (r0 (if (fx= k 2) 0 (huff-sec-len (flatgroup-r-one fg) (flatgroup-r-tab fg))))
+             (b0 (if (fx= k 2) 0 (huff-sec-len (flatgroup-b-one fg) (flatgroup-b-tab fg))))
+             (a0 (if (fx= k 3) (huff-sec-len (flatgroup-a-one fg) (flatgroup-a-tab fg)) 0)))
+        (total-sec-len gs (fx+ i 1) cnt (fx+ acc (fx+ (fx+ g0 d0) (fx+ r0 (fx+ b0 a0))))))))
+
+  ;; Packs one secondary link for primary slot e (nb==0): is-b=nil -> (idx<<8)|(sb<<4)|15, is-b=t -> (idx<<12)|3840|sb.
+  (def- pack-sec-link ((e i64) (pbase i64) (is-b bool)) -> i64
+    (let* ((sb (fxand (fxshr e 4) 15))
+           (so (fxshr e 8))
+           (idx (fx+ pbase (fx- so 1024))))
+      (cond
+        ((or (fx< sb 1) (fx> sb 5) (fx< so 1024) (fx>= idx 65536)) 0)
+        (is-b (fxor (fxshl idx 12) (fxor 3840 sb)))
+        (t (fxor (fxshl idx 8) (fxor (fxshl sb 4) 15))))))
+
+  ;; Copies secondary tail tab[1024..tlen) into sec_pool at byte (sec-off + pbase*4) in channel format ch (0..4).
+  ;; ch: 0=m0_G, 1=m12_G/D, 2=R, 3=B/BA (with a-hi), 4=A.
+  (def- fill-sec-pool! ((tab i32-vec) (tlen i64) (j i64) (ch i64) (a-hi i64)
+                        (sec-byte i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= j tlen)
+      out
+      (let* ((e2 (i32-vec-ref tab j)) (sl (fxand e2 15))
+             (v (if (fx= sl 0)
+                  0
+                  (let ((tot (fx+ 10 sl)) (sym (fxshr e2 4)))
+                    (cond
+                      ((fx= ch 0) (if (fx>= sym 256) (fxor 2147483648 (fxor (fxshl sym 4) tot)) (fxor (fxshl sym 8) tot)))
+                      ((fx= ch 1) (fxor (fxshl sym 4) tot))
+                      ((fx= ch 2) (fxor (fxshl sym 16) tot))
+                      ((fx= ch 3) (fxand (fxor a-hi (fxor (fxshl tot 8) sym)) 4294967295))
+                      (t (fxand (fxor (fxshl sym 24) tot) 4294967295)))))))
+        (fill-sec-pool! tab tlen (fx+ j 1) ch a-hi (fx+ sec-byte 4) (u8-vec-set-u32 out sec-byte v)))))
+
+  ;; Fills 10-bit G or D (1024 entries) with inline secondary links pointing to pbase.
+  (def- fill-vt-gd10! ((one i64) (mask i64) (tab i32-vec) (pbase i64) (base i64) (k i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= k 1024)
+      out
+      (let ((v (if (fx>= one 0)
+                 (fxor 65536 (fxshl one 4))
+                 (let* ((e (i32-vec-ref tab (fxand k mask))) (ln (fxand e 15)))
+                   (if (fx= ln 0) (pack-sec-link e pbase nil) e)))))
+        (fill-vt-gd10! one mask tab pbase base (fx+ k 1) (u8-vec-set-u32 out (fx+ base (fxshl k 2)) (fxand v 4294967295))))))
+
+  ;; Fills 10-bit fused G+R (1024 entries) for mode 0 with inline secondary links for G.
+  (def- fill-vt-gr10! ((gt i32-vec) (gm i64) (rt i32-vec) (rm i64) (gpbase i64) (base i64) (k i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= k 1024)
+      out
+      (let* ((e (i32-vec-ref gt (fxand k gm))) (ln (fxand e 15))
+             (v (if (fx= ln 0)
+                  (pack-sec-link e gpbase nil)
+                  (let ((sym (fxshr e 4)))
+                    (if (fx>= sym 256)
+                      (fxor 2147483648 e)
+                      (let* ((re (i32-vec-ref rt (fxand (fxshr k ln) rm)))
+                             (rn (fxand re 15))
+                             (tot (fx+ ln rn)))
+                        (if (and (fx> rn 0) (fx<= tot 10))
+                          (fxor 16777216 (fxor (fxshl (fxshr re 4) 16) (fxor (fxshl sym 8) tot)))
+                          (fxor (fxshl sym 8) ln))))))))
+        (fill-vt-gr10! gt gm rt rm gpbase base (fx+ k 1) (u8-vec-set-u32 out (fx+ base (fxshl k 2)) v)))))
+
+  ;; Fills 10-bit R (1024 entries) with inline secondary links.
+  (def- fill-vt-r10! ((one i64) (mask i64) (tab i32-vec) (pbase i64) (base i64) (k i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= k 1024)
+      out
+      (let ((v (if (fx>= one 0)
+                 (fxor 16777216 (fxshl one 16))
+                 (let* ((e (i32-vec-ref tab (fxand k mask))) (ln (fxand e 15)))
+                   (if (fx= ln 0) (pack-sec-link e pbase nil) (fxor (fxshl (fxshr e 4) 16) ln))))))
+        (fill-vt-r10! one mask tab pbase base (fx+ k 1) (u8-vec-set-u32 out (fx+ base (fxshl k 2)) v)))))
+
+  ;; Fills 10-bit B or B+const_A (1024 entries) with inline secondary links.
+  (def- fill-vt-b10! ((one i64) (mask i64) (tab i32-vec) (a-hi i64) (pbase i64) (base i64) (k i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= k 1024)
+      out
+      (let ((v (if (fx>= one 0)
+                 (fxand (fxor a-hi (fxor 16777216 one)) 4294967295)
+                 (let* ((e (i32-vec-ref tab (fxand k mask))) (ln (fxand e 15)))
+                   (if (fx= ln 0) (pack-sec-link e pbase t) (fxand (fxor a-hi (fxor (fxshl ln 8) (fxshr e 4))) 4294967295))))))
+        (fill-vt-b10! one mask tab a-hi pbase base (fx+ k 1) (u8-vec-set-u32 out (fx+ base (fxshl k 2)) v)))))
+
+  ;; Fills 10-bit A (1024 entries) with inline secondary links.
+  (def- fill-vt-a10! ((one i64) (mask i64) (tab i32-vec) (pbase i64) (base i64) (k i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= k 1024)
+      out
+      (let ((v (if (fx>= one 0)
+                 (fxand (fxor 65536 (fxshl one 24)) 4294967295)
+                 (let* ((e (i32-vec-ref tab (fxand k mask))) (ln (fxand e 15)))
+                   (if (fx= ln 0) (pack-sec-link e pbase nil) (fxand (fxor (fxshl (fxshr e 4) 24) ln) 4294967295))))))
+        (fill-vt-a10! one mask tab pbase base (fx+ k 1) (u8-vec-set-u32 out (fx+ base (fxshl k 2)) v)))))
+
+  ;; Copies pre-extracted group IDs from meta i32-vec into flat u8-vec at byte offset meta-off.
+  (def- copy-meta-gids! ((meta i32-vec) (i i64) (n i64) (meta-off i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let ((gid (fxand (fxshr (i32-vec-ref meta i) 8) 65535)))
+        (copy-meta-gids! meta (fx+ i 1) n meta-off (u8-vec-set-u32 out (fx+ meta-off (fxshl i 2)) gid)))))
+
+  ;; Appends secondary tail of Huff table tab (if len>1024 and one<0) into out at sec-off + pcur*4.
+  (def- emit-sec-if! ((one i64) (tab i32-vec) (ch i64) (a-hi i64) (sec-off i64) (pcur i64) (out !u8-vec)) -> !u8-vec
+    (let ((sl (huff-sec-len one tab)))
+      (if (fx= sl 0) out (fill-sec-pool! tab (i32-vec-len tab) 1024 ch a-hi (fx+ sec-off (fxshl pcur 2)) out))))
+
+  ;; Populates descriptor + 20480-byte 10-bit vtab + secondary pool slices for gs[i..cnt).
+  (def- fill-all-vtabs! ((gs (vec FlatGroup)) (i i64) (cnt i64) (vtabs-off i64) (sec-off i64) (pcur i64)
+                         (out !u8-vec)) -> !u8-vec
+    (if (fx>= i cnt)
+      out
+      (let* ((fg (at gs i)) (kind (flatgroup-kind fg))
+             (mode (cond ((fx= kind 1) 0) ((fx= kind 2) 1) (t 2)))
+             (cpx (fxand (flatgroup-const-px fg) 4294967295))
+             (doff (fx+ 128 (fxshl i 3))) (base (fx+ vtabs-off (fx* i 20480)))
+             (go (flatgroup-g-one fg)) (gt (flatgroup-g-tab fg)) (gsz (huff-sec-len go gt))
+             (ro (flatgroup-r-one fg)) (rt (flatgroup-r-tab fg)) (rsz (if (fx= mode 1) 0 (huff-sec-len ro rt)))
+             (bo (flatgroup-b-one fg)) (bt (flatgroup-b-tab fg)) (bsz (if (fx= mode 1) 0 (huff-sec-len bo bt)))
+             (ao (flatgroup-a-one fg)) (at0 (flatgroup-a-tab fg)) (asz (if (fx= mode 2) (huff-sec-len ao at0) 0))
+             (do0 (flatgroup-d-one fg)) (dt (flatgroup-d-tab fg)) (dsz (huff-sec-len do0 dt))
+             (pg pcur) (pr (fx+ pg gsz)) (pb (fx+ pr rsz)) (pa (fx+ pb bsz)) (pd (fx+ pa asz)) (pn (fx+ pd dsz))
+             ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 out doff mode) (fx+ doff 4) cpx))
+             ((o2 !u8-vec)
+              (cond
+                ((fx= mode 0)
+                 (let* (((oa !u8-vec) (fill-vt-gr10! gt (flatgroup-g-mask fg) rt (flatgroup-r-mask fg) pg base 0 o1))
+                        ((ob !u8-vec) (emit-sec-if! go gt 0 0 sec-off pg oa))
+                        ((oc !u8-vec) (fill-vt-r10! -1 (flatgroup-r-mask fg) rt pr (fx+ base 4096) 0 ob))
+                        ((od !u8-vec) (emit-sec-if! ro rt 2 0 sec-off pr oc))
+                        ((oe !u8-vec) (fill-vt-b10! -1 (flatgroup-b-mask fg) bt cpx pb (fx+ base 8192) 0 od)))
+                   (emit-sec-if! bo bt 3 cpx sec-off pb oe)))
+                ((fx= mode 1)
+                 (emit-sec-if! go gt 1 0 sec-off pg (fill-vt-gd10! go (flatgroup-g-mask fg) gt pg base 0 o1)))
+                (t
+                 (let* (((oa !u8-vec) (fill-vt-gd10! go (flatgroup-g-mask fg) gt pg base 0 o1))
+                        ((ob !u8-vec) (emit-sec-if! go gt 1 0 sec-off pg oa))
+                        ((oc !u8-vec) (fill-vt-r10! ro (flatgroup-r-mask fg) rt pr (fx+ base 4096) 0 ob))
+                        ((od !u8-vec) (emit-sec-if! ro rt 2 0 sec-off pr oc))
+                        ((oe !u8-vec) (fill-vt-b10! bo (flatgroup-b-mask fg) bt 0 pb (fx+ base 8192) 0 od))
+                        ((of !u8-vec) (emit-sec-if! bo bt 3 0 sec-off pb oe))
+                        ((og !u8-vec) (fill-vt-a10! ao (flatgroup-a-mask fg) at0 pa (fx+ base 12288) 0 of)))
+                   (emit-sec-if! ao at0 4 0 sec-off pa og)))))
+             ((o3 !u8-vec) (fill-vt-gd10! do0 (flatgroup-d-mask fg) dt pd (fx+ base 16384) 0 o2))
+             ((o4 !u8-vec) (emit-sec-if! do0 dt 1 0 sec-off pd o3)))
+        (fill-all-vtabs! gs (fx+ i 1) cnt vtabs-off sec-off pn o4))))
+
+  ;; Builds single flat all_vtabs u8-vec: [dmap(120)|cnt(4)|moff(4)|descs(cnt*8)|meta(mlen*4)|vtabs(cnt*20480)|sec_pool].
+  (def- build-all-vtabs ((gs (vec FlatGroup)) (meta i32-vec) (dmap str) (cnt i64) (mlen i64)) -> u8-vec
+    (let* ((moff (fx+ 128 (fxshl cnt 3)))
+           (voff (fx+ moff (fxshl mlen 2)))
+           (soff (fx+ voff (fx* cnt 20480)))
+           (slen (total-sec-len gs 0 cnt 0))
+           ((u0 !u8-vec) (u8-vec-make (fx+ soff (fxshl slen 2)) 0))
+           ((u1 !u8-vec) (u8-vec-copy-str u0 0 dmap))
+           ((u2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 u1 120 cnt) 124 moff))
+           ((u3 !u8-vec) (if (fx> mlen 0) (copy-meta-gids! meta 0 mlen moff u2) u2)))
+      (fill-all-vtabs! gs 0 cnt voff soff 0 u3)))
+
+  ;; Copies mlen pixels in u8-vec buf from (i - dist)*4 to i*4 (with optional color-cache update at buf[n*4..]).
+  (def- copy-match-u8! ((buf !u8-vec) (i i64) (end i64) (dist i64) (n i64) (cb i64)) -> !u8-vec
+    (if (fx>= i end)
+      buf
+      (let* ((v (u8-vec-u32-at buf (fxshl (fx- i dist) 2)))
+             ((b1 !u8-vec) (u8-vec-set-u32 buf (fxshl i 2) v))
+             ((b2 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 b1 (fxshl (fx+ n (hash-inl v cb)) 2) v) b1)))
+        (copy-match-u8! b2 (fx+ i 1) end dist n cb))))
+
+  ;; Decodes one secondary-miss pixel or match at (p, i) directly into !u8-vec buf; stores (next_p, next_i, st) at st_off.
+  (def- r5-sec-one-u8! ((m Model) (fg FlatGroup) (p i64) (i i64) (st-off i64) (buf !u8-vec)) -> !u8-vec
+    (let* ((in (model-in m)) (n (model-count m)) (cb (model-cache-bits m))
+           (s (tail-read-sym in p (flatgroup-g-one fg) (flatgroup-g-mask fg) (flatgroup-g-tab fg)))
+           (sym0 (fxand s 4095)) (q (fxshr s 12)))
+      (cond
+        ((fx< s 0) (put-i64-u8! buf (fx+ st-off 72) -7))
+        ((fx< sym0 256)
+         (let* ((r (tail-read-sym in q (flatgroup-r-one fg) (flatgroup-r-mask fg) (flatgroup-r-tab fg)))
+                (b (if (fx< r 0) -1 (tail-read-sym in (fxshr r 12) (flatgroup-b-one fg) (flatgroup-b-mask fg) (flatgroup-b-tab fg))))
+                (a (if (fx< b 0) -1 (tail-read-sym in (fxshr b 12) (flatgroup-a-one fg) (flatgroup-a-mask fg) (flatgroup-a-tab fg)))))
+           (if (fx< a 0)
+             (put-i64-u8! buf (fx+ st-off 72) -8)
+             (let* ((v (pack-argb (fxand a 255) (fxand r 255) sym0 (fxand b 255)))
+                    ((b1 !u8-vec) (u8-vec-set-u32 buf (fxshl i 2) v))
+                    ((b2 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 b1 (fxshl (fx+ n (hash-inl v cb)) 2) v) b1))
+                    ((b3 !u8-vec) (put-i64-u8! b2 st-off (fxshr a 12)))
+                    ((b4 !u8-vec) (put-i64-u8! b3 (fx+ st-off 8) (fx+ i 1))))
+               (put-i64-u8! b4 (fx+ st-off 72) 1)))))
+        ((fx< sym0 280)
+         (let* ((length0 (prefix in q (fx- sym0 256)))
+                (ds (if (fx< length0 0) -1
+                      (tail-read-sym in (fxshr length0 21) (flatgroup-d-one fg) (flatgroup-d-mask fg) (flatgroup-d-tab fg))))
+                (val (if (fx< ds 0) -1 (prefix in (fxshr ds 12) (fxand ds 4095)))))
+           (if (fx< val 0)
+             (put-i64-u8! buf (fx+ st-off 72) -9)
+             (let* ((mlen (fxand length0 2097151))
+                    (dist (distance (model-dmap m) (fxand val 2097151) (model-width m))))
+               (if (or (fx> dist i) (fx> mlen (fx- n i)))
+                 (put-i64-u8! buf (fx+ st-off 72) -10)
+                 (let* (((b1 !u8-vec) (copy-match-u8! buf i (fx+ i mlen) dist n cb))
+                        ((b2 !u8-vec) (put-i64-u8! b1 st-off (fxshr val 21)))
+                        ((b3 !u8-vec) (put-i64-u8! b2 (fx+ st-off 8) (fx+ i mlen))))
+                   (put-i64-u8! b3 (fx+ st-off 72) 1)))))))
+        (t
+         (let* ((idx (fx- sym0 280))
+                (v (u8-vec-u32-at buf (fxshl (fx+ n idx) 2)))
+                ((b1 !u8-vec) (u8-vec-set-u32 buf (fxshl i 2) v))
+                ((b2 !u8-vec) (u8-vec-set-u32 b1 (fxshl (fx+ n (hash-inl v cb)) 2) v))
+                ((b3 !u8-vec) (put-i64-u8! b2 st-off q))
+                ((b4 !u8-vec) (put-i64-u8! b3 (fx+ st-off 8) (fx+ i 1))))
+           (put-i64-u8! b4 (fx+ st-off 72) 1))))))
+
+  ;; Exact checked tail decoder on !u8-vec for final <= 16 bytes of VP8L bitstream.
+  (def- tail-loop-u8 ((m Model) (p i64) (i i64) (x i64) (y i64) (st-off i64) (buf !u8-vec)) -> !u8-vec
+    (let ((n (model-count m)))
+      (if (fx= i n)
+        (put-i64-u8! (put-i64-u8! buf st-off p) (fx+ st-off 72) 1)
+        (let* ((w (model-width m))
+               (cx (if (fx= x w) 0 x))
+               (cy (if (fx= x w) (fx+ y 1) y))
+               (fg (group-at-xy m cx cy))
+               ((b1 !u8-vec) (r5-sec-one-u8! m fg p i st-off buf))
+               (st (get-i64-u8 b1 (fx+ st-off 72))))
+          (if (fx< st 0)
+            b1
+            (let* ((p1 (get-i64-u8 b1 st-off))
+                   (i1 (get-i64-u8 b1 (fx+ st-off 8)))
+                   (x1 (fx+ cx (fx- i1 i))))
+              (if (fx< x1 w)
+                (tail-loop-u8 m p1 i1 x1 cy st-off b1)
+                (let* ((dy (fx/ x1 w)) (nx (fx- x1 (fx* dy w))))
+                  (tail-loop-u8 m p1 i1 nx (fx+ cy dy) st-off b1)))))))))
+
+  ;; Whole-image R5 flt=17 driver over !u8-vec: only returns to Alien on rare secondary miss or final <=16B tail!
+  (def- dispatch-tile-u8 ((m Model) (all-vt u8-vec) (voff i64) (send i64) (st-off i64)
+                          (p i64) (i i64) (x i64) (y i64) (buf !u8-vec)) -> !u8-vec
+    (let ((n (model-count m))
+          (safe-bits (fxshl (fx- send 16) 3)))
+      (cond
+        ((fx= i n) (put-i64-u8! (put-i64-u8! buf st-off p) (fx+ st-off 72) 1))
+        ((fx> p safe-bits) (tail-loop-u8 m p i x y st-off buf))
+        (t
+         (let* (((b1 !u8-vec) (put-i64-u8! buf st-off p))
+                ((b2 !u8-vec) (put-i64-u8! b1 (fx+ st-off 8) i))
+                ((b3 !u8-vec) (put-i64-u8! b2 (fx+ st-off 16) x))
+                ((b4 !u8-vec) (put-i64-u8! b3 (fx+ st-off 24) y))
+                ((b5 !u8-vec) (u8-vec-png-unfilter-row 17 0 b4 st-off (model-s m) send all-vt voff 0))
+                (st (get-i64-u8 b5 (fx+ st-off 72))))
+           (cond
+             ((or (fx= st 0) (fx< st 0)) b5)
+             ((fx= st 2)
+              (let* ((p1 (get-i64-u8 b5 st-off)) (i1 (get-i64-u8 b5 (fx+ st-off 8)))
+                     (x1 (get-i64-u8 b5 (fx+ st-off 16))) (y1 (get-i64-u8 b5 (fx+ st-off 24)))
+                     (fg (group-at-xy m x1 y1))
+                     ((b6 !u8-vec) (r5-sec-one-u8! m fg p1 i1 st-off b5))
+                     (st2 (get-i64-u8 b6 (fx+ st-off 72))))
+                (if (fx< st2 0)
+                  b6
+                  (let* ((p2 (get-i64-u8 b6 st-off)) (i2 (get-i64-u8 b6 (fx+ st-off 8)))
+                         (w (model-width m)) (x2 (fx+ x1 (fx- i2 i1))))
+                    (if (fx< x2 w)
+                      (dispatch-tile-u8 m all-vt voff send st-off p2 i2 x2 y1 b6)
+                      (let* ((dy (fx/ x2 w)) (nx (fx- x2 (fx* dy w))))
+                        (dispatch-tile-u8 m all-vt voff send st-off p2 i2 nx (fx+ y1 dy) b6)))))))
+             (t
+              (let* ((p1 (get-i64-u8 b5 st-off)) (i1 (get-i64-u8 b5 (fx+ st-off 8)))
+                     (x1 (get-i64-u8 b5 (fx+ st-off 16))) (y1 (get-i64-u8 b5 (fx+ st-off 24))))
+                (if (fx= i1 n)
+                  b5
+                  (tail-loop-u8 m p1 i1 x1 y1 st-off b5))))))))))
+
+  ;; Encodes a 1-byte error/fallback sentinel !u8-vec (0 = HW unavailable fallback, 1..22 = -code VP8L error).
+  (def- err-u8-sentinel ((code i64)) -> !u8-vec
+    (u8-vec-make 1 (if (fx< code 0) (fx- 0 code) 0)))
+
+  ;; Decodes main VP8L image directly into affine !u8-vec via whole-image R5 flt=17 leaf.
+  ;; Returns length-1 sentinel on error/fallback (byte 0 == 0 => HW unavailable; byte 0 == k => VP8L error -k).
+  (def decode-pixels-u8-r5 ((in h/BitInput) (p i64) (w i64) (height i64)
+                            (limit i64) (max-pixels i64) (rem-lut i64)) -> !u8-vec
+    (let* ((end (h/bitinput-end in))
+           (send (fxshr end 3))
+           (n (fx* w height)))
+      (if (or (fx< n 16384) (fx< send 32) (fx> send 134217728)
+              (fx< rem-lut 0) (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0)
+              (fx> max-pixels 16777216) (fx> w (fx/ max-pixels height))
+              (fx> end 2147483647) (fx< p 0) (fx> p end) (fx> rem-lut 8388608))
+        (err-u8-sentinel 0)
+        (let ((flag (h/read-bits in p 1)) (q (fx+ p 1)))
+          (if (fx< flag 0)
+            (err-u8-sentinel -1)
+            (let* ((cache (if (fx= flag 0) 0 (h/read-bits in q 4)))
+                   (q1 (if (fx= flag 0) q (fx+ q 4))))
+              (if (and (not (fx= flag 0)) (or (fx< cache 1) (fx> cache 11)))
+                (err-u8-sentinel -2)
+                (let ((mflag (h/read-bits in q1 1)) (q2 (fx+ q1 1)))
+                  (if (fx< mflag 0)
+                    (err-u8-sentinel -3)
+                    (let* ((meta-res
+                            (if (fx= mflag 0)
+                              (res/Ok (vec 0 (i32-vec-make 0 0) 1 q2 rem-lut 0))
+                              (let ((sh (h/read-bits in q2 3)))
+                                (if (fx< sh 0)
+                                  (res/Err -4)
+                                  (let* ((bits (fx+ sh 2)) (ew (ceil-shift w bits)) (eh (ceil-shift height bits))
+                                         (epix (decode-pixels-owned in (fx+ q2 3) ew eh nil limit max-pixels rem-lut))
+                                         (elen (i32-vec-len epix))
+                                         (est (i32-vec-ref epix (fx- elen 3)))
+                                         (enext (i32-vec-ref epix (fx- elen 2)))
+                                         (erem (i32-vec-ref epix (fx- elen 1))))
+                                    (if (fx< est 0)
+                                      (res/Err est)
+                                      (res/Ok (vec bits epix (fx+ 1 (max-id epix 0 (fx* ew eh) 0))
+                                                   enext erem (fx* ew eh))))))))))
+                      (match meta-res
+                        ((res/Err ec) (err-u8-sentinel ec))
+                        ((res/Ok mv)
+                         (let* ((bits (at mv 0)) (meta (at mv 1)) (count (at mv 2))
+                                (gp (at mv 3)) (rl (at mv 4)) (mlen (at mv 5))
+                                (cache-size (if (fx= cache 0) 0 (fxshl 1 cache))))
+                           (cond
+                             ((or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in gp)))
+                              (err-u8-sentinel -5))
+                             ((fx> count 512) (err-u8-sentinel 0))
+                             (t
+                              ;; Pass with-grb = nil (zero duplicate 16 KiB grb allocation!).
+                              (match (read-groups-budget in gp count (fx+ 280 cache-size) rl 1125899906842624 nil nil)
+                                ((res/Err e) (err-u8-sentinel (err-msg-code e)))
+                                ((res/Ok grw)
+                                 (let* ((gr (car grw))
+                                        (dmap (distance-map))
+                                        (gs (groupsres-groups gr))
+                                        (all-vt (build-all-vtabs gs meta dmap count mlen))
+                                        (voff (fx+ (fx+ 128 (fxshl count 3)) (fxshl mlen 2)))
+                                        (tbase (fx+ n cache-size))
+                                        (st-off (fxshl tbase 2))
+                                        (stride (ceil-shift w bits))
+                                        (m (make-model in (h/bitinput-data in) (fx- end 128) w n tbase bits
+                                                       stride meta gs cache dmap (groupsres-rem gr)))
+                                        ((b0 !u8-vec) (u8-vec-make (fx+ st-off 80) 0))
+                                        ((b1 !u8-vec) (put-i64-u8! b0 (fx+ st-off 32) n))
+                                        ((b2 !u8-vec) (put-i64-u8! b1 (fx+ st-off 40) cache))
+                                        ((b3 !u8-vec) (put-i64-u8! b2 (fx+ st-off 48) w))
+                                        ((b4 !u8-vec) (put-i64-u8! b3 (fx+ st-off 56) bits))
+                                        ((b5 !u8-vec) (put-i64-u8! b4 (fx+ st-off 64) stride))
+                                        ((bf !u8-vec) (dispatch-tile-u8 m all-vt voff send st-off (groupsres-next gr) 0 0 0 b5))
+                                        (st (get-i64-u8 bf (fx+ st-off 72))))
+                                   (cond
+                                     ((fx= st 0) (err-u8-sentinel 0))
+                                     ((fx< st 0) (err-u8-sentinel st))
+                                     (t bf)))))))))))))))))))))
