@@ -798,17 +798,106 @@
          (test-fast-get-h11-hm0 p)
          (srv/web-server-stop server))))))
 
+;; Pin FastRootRoute shape-1 (/<lit>/:p0) and shape-2 (/<lit>/:p0/<lit1>/:p1) edge cases:
+;; valid matches, non-i64/19-digit rejection, dot segments, extra segments, colliding first bytes, and 405 Allow.
+(def- test-fast-root-routes () -> bool
+  (let* ((r (match (wr/router-build
+                     (list (wr/make-routespec "GET" "/accounts/:id<i64>/posts/:slug<str>" 1)
+                           (wr/make-routespec "GET" "/kv/:id<i64>" 2)
+                           (wr/make-routespec "POST" "/kv/:id<i64>" 3)))
+              ((res/Ok x) x) ((res/Err e) (error (str e)))))
+         (rc (match (wr/router-build
+                      (list (wr/make-routespec "GET" "/accounts/:id<i64>" 10)
+                            (wr/make-routespec "GET" "/albums/:id<str>" 11)))
+               ((res/Ok x) x) ((res/Err e) (error (str e))))))
+    (check "fast-root shape2 hit"
+      (match (wr/router-match-with-head r "GET" "/accounts/42/posts/hello-world")
+        ((wr/RouteHit m) (and (fx= (wr/routematch-id m) 1)
+                              (equal (cdr (at (wr/routematch-params m) 0)) "42")
+                              (equal (cdr (at (wr/routematch-params m) 1)) "hello-world")))
+        (_ nil)))
+    (check "fast-root shape1 hit"
+      (match (wr/router-match-with-head r "GET" "/kv/9876")
+        ((wr/RouteHit m) (and (fx= (wr/routematch-id m) 2)
+                              (equal (cdr (at (wr/routematch-params m) 0)) "9876")))
+        (_ nil)))
+    (check "fast-root shape2 non-i64 -> 404"
+      (match (wr/router-match-with-head r "GET" "/accounts/abc/posts/x") ((wr/RouteNotFound) t) (_ nil)))
+    (check "fast-root shape2 dot -> 404"
+      (and (match (wr/router-match-with-head r "GET" "/accounts/42/posts/.") ((wr/RouteNotFound) t) (_ nil))
+           (match (wr/router-match-with-head r "GET" "/accounts/42/posts/..") ((wr/RouteNotFound) t) (_ nil))))
+    (check "fast-root shape2 extra seg -> 404"
+      (match (wr/router-match-with-head r "GET" "/accounts/42/posts/a/b") ((wr/RouteNotFound) t) (_ nil)))
+    (check "fast-root shape1 19-digit -> 404"
+      (match (wr/router-match-with-head r "GET" "/kv/1234567890123456789") ((wr/RouteNotFound) t) (_ nil)))
+    (check "fast-root 405 allow"
+      (match (wr/router-match-with-head r "DELETE" "/kv/7")
+        ((wr/RouteMethodNotAllowed a) (and (fx>= (string-find a "GET" 0) 0) (fx>= (string-find a "POST" 0) 0)))
+        (_ nil)))
+    (check "fast-root colliding first byte fallback"
+      (and (match (wr/router-match-with-head rc "GET" "/accounts/5") ((wr/RouteHit m) (fx= (wr/routematch-id m) 10)) (_ nil))
+           (match (wr/router-match-with-head rc "GET" "/albums/pic") ((wr/RouteHit m) (fx= (wr/routematch-id m) 11)) (_ nil))))
+    (let ((rdot (match (wr/router-build
+                         (list (wr/make-routespec "GET" "/./:id<i64>" 20)
+                               (wr/make-routespec "GET" "/accounts/:id<i64>/../:slug<str>" 21)))
+                  ((res/Ok x) x) ((res/Err e) (error (str e))))))
+      (check "fast-root rejects static dot literals"
+        (and (match (wr/router-match-with-head rdot "GET" "/./7") ((wr/RouteNotFound) t) (_ nil))
+             (match (wr/router-match-with-head rdot "GET" "/accounts/7/../post") ((wr/RouteNotFound) t) (_ nil)))))
+    (let ((qreq (wt/make-webreq (wt/ProtoH1) "GET" "/" "a=b=c&x=1" "" nil #() (wt/ReqEmpty) "" "" 0 ""))
+          (qreq2 (wt/make-webreq (wt/ProtoH1) "GET" "/" "a&b=c" "" nil #() (wt/ReqEmpty) "" "" 0 "")))
+      (check "req-query-get delimiter keys stay nil"
+        (and (null (wt/req-query-get qreq "a=b"))
+             (equal (wt/req-query-get qreq "a") "b=c")
+             (null (wt/req-query-get qreq2 "a&b")))))))
+
+;; Pin conn-loop-exact (small + medium 128..4095B replies) and exact max-ka close boundary for both fast loops.
+(def- test-conn-loop-exact-and-max-ka () -> bool (!io !fs-ro !actors)
+  (let* ((plain-hs (list (cons "content-type" "text/plain; charset=utf-8")))
+         (med-body (sub (doubled "0123456789abcdef" 6) 0 400))
+         (opts-exact (srv/make-webserveropts 1 3 5000 5000 5000 65536 (wt/default-socket-budget) (map)))
+         (opts-dyn (srv/make-webserveropts 1 7 5000 5000 5000 65536 (wt/default-socket-budget) (map)))
+         (h (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+              (if (equal (wt/webreq-path req) "/med")
+                (wt/make-webresp 200 plain-hs nil (wt/RespBytes med-body) nil)
+                (wt/make-webresp 200 plain-hs nil (wt/RespBytes (wt/webreq-path req)) nil)))))
+    (match (srv/web-server-start-opts 0 h opts-exact)
+      ((res/Err e) (error e))
+      ((res/Ok s1)
+       (let* ((p (srv/web-server-port s1))
+              (fd (connect p)))
+         (send-wire fd (ka-get "/med" "localhost"))
+         (expect-wire fd (response 200 med-body t nil) "exact-loop med req 1")
+         (send-wire fd (ka-get "/med" "localhost"))
+         (expect-wire fd (response 200 med-body t nil) "exact-loop med req 2")
+         (send-wire fd (ka-get "/med" "localhost"))
+         (expect-wire fd (response 200 med-body nil nil) "exact-loop max-ka=3 closes on req 3")
+         (expect-closed fd)
+         (srv/web-server-stop s1))))
+    (match (srv/web-server-start-opts 0 h opts-dyn)
+      ((res/Err e) (error e))
+      ((res/Ok s2)
+       (let* ((p (srv/web-server-port s2))
+              (fd (connect p)))
+         (ka-seq-loop fd (list "/d1" "/d2" "/d3" "/d4" "/d5" "/d6"))
+         (send-wire fd "GET /d7 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+         (expect-wire fd (response 200 "/d7" nil nil) "hm0-loop max-ka=7 closes on req 7")
+         (expect-closed fd)
+         (srv/web-server-stop s2))))))
+
 ;; Run both transports through the same loopback regression gate.
 (def main () -> i64 (!io !fs-ro !actors)
   (test-parse-fast-paths)
   (test-router-canonical)
   (test-router-static-leaf-param)
+  (test-fast-root-routes)
   (test-http)
   (test-http-hdr-cache)
   (test-http-bad-status)
   (test-http-stream-host)
   (test-http-reuse)
   (test-http-v2-perf-paths)
+  (test-conn-loop-exact-and-max-ka)
   (test-alnr)
   (print "PASS: HTTP/1.1 and ALNR buffered pipelines")
   0)
