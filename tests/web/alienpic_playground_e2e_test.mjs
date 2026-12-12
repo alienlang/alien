@@ -411,6 +411,23 @@ assert.equal(engine2.setBackendSrc('(def loop0 () (loop0)) (route "GET" "/api/ta
 const tailRecResp = await engine2.request({ method: "GET", path: "/api/tail-rec" });
 assert(tailRecResp.status >= 400, "Zero-arg tail recursion in backend.aln must hit depth limit");
 assert(tailRecResp.body.includes("depth limit"), `Expected depth limit on tail recursion, got: ${tailRecResp.body}`);
+// Mutual recursion through nested (let ...) and (cond ...) must also increment depth (never bypass depth <= 64 under --wasm-no-tail-call).
+let deepLet = "42";
+let deepCond = "42";
+for (let i = 0; i < 80; i++) {
+  deepLet = `(let ((x 1)) ${deepLet})`;
+  deepCond = `(cond (t ${deepCond}))`;
+}
+assert.equal(engine2.setBackendSrc(`(route "GET" "/api/deep-let" ${deepLet}) (route "GET" "/api/deep-cond" ${deepCond}) (route "GET" "/api/mul-ovf" (* 1000000000000 1000000000000)) (route "GET" "/api/neg-ovf" (- -1152921504606846976))`).ok, true);
+const deepLetResp = await engine2.request({ method: "GET", path: "/api/deep-let" });
+assert(deepLetResp.status >= 400 && deepLetResp.body.includes("depth limit"), `Expected depth limit on nested let, got: ${deepLetResp.body}`);
+const deepCondResp = await engine2.request({ method: "GET", path: "/api/deep-cond" });
+assert(deepCondResp.status >= 400 && deepCondResp.body.includes("depth limit"), `Expected depth limit on nested cond, got: ${deepCondResp.body}`);
+// 61-bit i64 arithmetic overflow must return a clean error instead of trapping the Wasm32 module.
+const mulOvfResp = await engine2.request({ method: "GET", path: "/api/mul-ovf" });
+assert(mulOvfResp.status >= 400 && mulOvfResp.body.includes("integer overflow"), `Expected integer overflow error on mul, got: ${mulOvfResp.body}`);
+const negOvfResp = await engine2.request({ method: "GET", path: "/api/neg-ovf" });
+assert(negOvfResp.status >= 400 && negOvfResp.body.includes("integer overflow"), `Expected integer overflow error on unary neg, got: ${negOvfResp.body}`);
 engine2.setBackendSrc(savedBackend);
 
 const delRes = JSON.parse((await engine2.request({
