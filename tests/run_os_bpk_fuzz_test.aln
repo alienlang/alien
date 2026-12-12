@@ -407,6 +407,11 @@
              (ok2 (cli-expect-rc to-bin pkg-bin (list "build" "--spec" f-spec "--out" (sh/path-join td "b.bin")) 1 "build-bad-spec" ok2))
              (ok2 (cli-expect-rc to-bin pkg-bin (list "release" "--spec" f-spec "--out" (sh/path-join td "rel.bin")) 1 "release-bad-spec" ok2))
              (ok2 (cli-expect-rc to-bin pkg-bin (list "board-qual" "--spec" f-spec) 1 "board-qual-bad-spec" ok2))
+             (ok2 (cli-expect-rc to-bin pkg-bin (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,-0,1"
+                                               "--pin" "zero" "--key" "demo:1" "--key" "demo:2" "--key" "demo:3"
+                                               "--key" "demo:4" "--out" (sh/path-join td "neg0.aost1"))
+                                 1 "anchors-neg-zero-thr" ok2))
+             (ok2 (cli-expect-rc to-bin pkg-bin (list "inspect" "--partition-size" "-0" f-aost) 2 "inspect-neg-zero-part" ok2))
              ;; Non-blocking FIFO refusal tests: BOTH direct fd-open 384 (NONBLOCK|REGONLY -> -22/-EINVAL, bypassing
              ;; sys-stat) AND live build/alien-pkg inspect must refuse a FIFO immediately without blocking!
              (ok2 (if (null mkf-bin) ok2
@@ -417,7 +422,7 @@
                                      (cat "direct fd-open NONBLOCK|REGONLY on FIFO: expected -22, got " (str fd-reg)) ok2)))
                       (cli-expect-rc to-bin pkg-bin (list "inspect" f-fifo) 1 "inspect-fifo-nonblock" okf))))
              (_rm (sh/rm-rf td)))
-        (cons ok2 (if (null mkf-bin) 64 65))))))
+        (cons ok2 (if (null mkf-bin) 66 67))))))
 
 ;; Build all 12 canonical golden fixtures + field-directed overflow vectors and fuzz every decoder + C11 differential parity + CLI fuzzer.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

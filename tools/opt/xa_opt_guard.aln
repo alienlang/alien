@@ -109,7 +109,9 @@
         ((equal a "--self-test")
          (xao-parse-args-loop rest (put opts "self-test" t)))
         ((equal a "--")
-         (cons t opts))
+         (if (null rest)
+           (cons t opts)
+           (cons nil (cat "unexpected argument after --: " (car rest)))))
         (t
          (cons nil (cat "unknown argument: " a)))))))
 
