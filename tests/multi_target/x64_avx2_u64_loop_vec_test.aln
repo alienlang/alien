@@ -804,6 +804,63 @@
                   "IR-unit: lf-count-refs counts lea-rip (15), mov-rrip (16), and quad-label (47) targets"
                   (cat (at ref-rip 1) (cat "/" (at ref-q 1))))))))
 
+;; Regression pins for rotated Mode-4 `(51)` header NOPs and non-clobbering preheader moves before `(0 lh)`.
+(def- check-lf-rot-and-pre ((alien str) (comp str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((body-nop (cat "((5 \"l\" 84) (10 6 6016) (36 2 3) (1 2 6) (37 0 1) (27 0 2) (11 6 256) "
+                        "(37 2 1) (187 2 3 7 14) (36 7 3) (37 0 1) (27 0 2) (14 7 6 192) "
+                        "(37 2 1) (187 2 3 7 14) (36 7 3) (37 0 1) (27 0 2) (14 7 6 128) "
+                        "(37 2 1) (187 2 3 7 14) (36 7 3) (37 0 1) (27 0 2) (14 7 6 64) "
+                        "(37 2 1) (187 2 3 2 14) (51))"))
+         (pre-ok "((5 \"ge\" 79) (10 6 6016) (1 7 0) (36 2 3) (1 2 6))")
+         (pre-bad-idx "((5 \"ge\" 79) (10 6 6016) (1 2 7) (36 2 3) (1 2 6))")
+         (pre-bad-cnt "((5 \"ge\" 79) (10 6 6016) (1 6 7) (36 2 3) (1 2 6))")
+         (r-ok (sh/exec-cmd (list comp "--call" "xa-be-x64-lf-analyze" "--args" (cat "(" (cat body-nop (cat " " (cat pre-ok " 0 1 1)"))))) ""))
+         (r-bi (sh/exec-cmd (list comp "--call" "xa-be-x64-lf-analyze" "--args" (cat "(" (cat body-nop (cat " " (cat pre-bad-idx " 0 1 1)"))))) ""))
+         (r-bc (sh/exec-cmd (list comp "--call" "xa-be-x64-lf-analyze" "--args" (cat "(" (cat body-nop (cat " " (cat pre-bad-cnt " 0 1 1)"))))) ""))
+         (src (join-path dir "rot_m4.aln")) (b1 (join-path dir "rm4_o1")) (b2 (join-path dir "rm4_o2"))
+         (gold "(7014851248569247264 18247993894763439778 15178525279636745714)")
+         (w (write-file src
+              (cat "(def- mk-buf ((i i64) (n i64) (acc (list str))) -> str\n"
+                   "  (if (fx>= i n) (apply cat (reverse acc)) (mk-buf (fx+ i 1) n (cons (bytes-byte (fxand (fx+ (fx* i 131) 17) 255)) acc))))\n"
+                   "(def- mm-rot ((s str) (i i64) (lim i64) (h int)) -> int\n"
+                   "  (if (fx>= i lim) h\n"
+                   "    (let* ((m 14313749767032793493) (k0 (u64* (bytes-u64-at s i) m)) (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m)))\n"
+                   "      (mm-rot s (fx+ i 8) lim (u64* (u64-xor h k1) m)))))\n"
+                   "(def- sw ((big str) (n i64) (nmax i64) (acc int)) -> int\n"
+                   "  (if (fx> n nmax) acc\n"
+                   "    (let* ((b (sub big 0 n)) (h1 (mm-rot b 0 n (u64 16909060)))\n"
+                   "           (h2 (if (fx>= n 8) (mm-rot b 8 n (u64 16909060)) (u64 0)))\n"
+                   "           (h3 (if (fx>= n 16) (mm-rot b 16 n (u64 16909060)) (u64 0)))\n"
+                   "           (h4 (if (fx>= n 24) (mm-rot b 24 n (u64 16909060)) (u64 0))))\n"
+                   "      (sw big (fx+ n 8) nmax (u64-xor acc (u64-xor h1 (u64-xor h2 (u64-xor h3 h4))))))))\n"
+                   "(def xa-cli-main () -> i64 !io\n"
+                   "  (let ((big (mk-buf 0 400 nil)))\n"
+                   "    (print (list (sw big 0 384 (u64 0)) (mm-rot big 0 384 (u64 1)) (mm-rot big 8 384 (u64 2)))) 0))\n")))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" src "--bin" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1)) (cons nil "no b1")))
+         (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2)) (cons nil "no b2")))
+         (r2n (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX2=1" b2)) (cons nil "no b2")))
+         (r2g (if (fx= (at c2 0) 0) (run-cmd (list b2 "--gc-size" "65536")) (cons nil "no b2")))
+         (od (sh/which "objdump"))
+         (fns (if (and (fx= (at c2 0) 0) (stringp od) (fx> (len od) 0)) (split-objdump-fns (at (sh/exec-cmd (list od "-d" b2) "") 1)) nil))
+         (mr (fn-chunk fns "mm-rot"))
+         (ok-mr (and (s/contains mr "vmovdqu 0xe(") (s/contains mr "vmovdqu 0x2e(") (s/contains mr "vmovdqu 0x4e(")
+                     (s/contains mr "add    $0x200,") (s/contains mr "sub    $0x100,") (s/contains mr "vzeroupper")))
+         (ir (if (sh/exec-p irv) (sh/exec-cmd (list irv "--file" src) "") (list 0 "" ""))))
+    (fx+ (ck (and (fx= (at r-ok 0) 0) (s/starts-with (s/trim (at r-ok 1)) "(jl-i 6 6016 2 256 3 14 ")
+                  (fx= (at r-bi 0) 0) (equal (s/trim (at r-bi 1)) "nil")
+                  (fx= (at r-bc 0) 0) (equal (s/trim (at r-bc 1)) "nil"))
+             "IR-unit: lf-analyze skips leading (51) NOP + unrelated preheader movs, rejects idx-r/cnt clobbers"
+             (cat (s/trim (at r-ok 1)) (cat "/" (cat (s/trim (at r-bi 1)) (cat "/" (s/trim (at r-bc 1)))))))
+         (fx+ (ck (and (car r1) (equal (cdr r1) gold) (car r2) (equal (cdr r2) gold)
+                       (car r2n) (equal (cdr r2n) gold) (car r2g) (equal (cdr r2g) gold) (fx= (at ir 0) 0))
+                  "x86-64 rotated Mode 4 pipe64 (leading NOP header): -O2 AVX2 == NO_AVX2 == GC64K == -O1 == golden + ir-verify"
+                  (cat (cdr r1) (cat " / " (cdr r2))))
+              (if (null fns) (progn (print "[SKIP] rotated Mode 4 disassembly: objdump not found") 0)
+                (ck ok-mr "x86-64 rotated Mode 4 pipe64 disassembly fired (vmovdqu 0xe/0x2e/0x4e, add $0x200, sub $0x100, vzeroupper)"
+                    (if ok-mr "ok" "MISS")))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -856,7 +913,8 @@
            (f3 (fx+ f2 (fx+ (check-ir-units comp) (check-ir-units-ext comp))))
            (f4 (fx+ f3 (check-multi-target alien comp irv src-p dir out1)))
            (f5 (fx+ f4 (check-nv1-pins alien comp dir)))
-           (f6 (fx+ f5 (fx+ (fx+ (check-pipe-pins alien comp dir) (check-pair-dyn-live alien comp dir)) (check-lr-escapes comp)))))
+           (f6 (fx+ f5 (fx+ (fx+ (check-pipe-pins alien comp dir) (check-pair-dyn-live alien comp dir))
+                            (fx+ (check-lr-escapes comp) (check-lf-rot-and-pre alien comp irv dir))))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f6 0)
         (progn (print "[OK] x64_avx2_u64_loop_vec_test: ALL PASSED") 0)
