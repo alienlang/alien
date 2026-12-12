@@ -1868,7 +1868,7 @@ def xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, div_ok):
     am = dk[2]
     pval = iv[2]
     c = iv[5]
-    b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(dk[3]), fx)
+    b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(dk[3]), fx)
     ml = xa_air_opt_loop_mat(iv[4], lp, fx, am, tail(b0), 0)
     mt = (3 if (xa_list_len(cks) >= 4) else (2 if al_truthy(xa_air_opt_loop_low_mt_p(cks, wf, lp, iv, fx)) else 8))
     le = (None if (ml is None) else xa_air_opt_loop_leff(iv, head(ml), [None, None, tail(ml)], fx, None))
@@ -1891,11 +1891,27 @@ def xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, div_ok):
             if (head(dv) is None)
             else xa_air_opt_loop_good("l.eq", head(dv), [sym("imm-i"), 0], tail(dv), fx)
         )
-        lm1 = xa_air_opt_loop_semit(s3, "lv_lm1", "i64", "l.sub", [lim, [sym("imm-i"), 1]], fx)
-        p2 = (al_bool((c > 1)) and al_bool(al_num_eq((c & al_wrap((c - 1))), 0)))
+        t0_s8 = (
+            (al_bool(al_num_eq(c, 8)) and (al_equal(iv[4], "lt") and al_equal(head(b0), [sym("imm-i"), 0])))
+            if al_truthy(pval)
+            else None
+        )
+        lm1 = (
+            None
+            if al_truthy(t0_s8)
+            else xa_air_opt_loop_semit(s3, "lv_lm1", "i64", "l.sub", [lim, [sym("imm-i"), 1]], fx)
+        )
+        p2 = (
+            al_bool((not al_truthy(t0_s8))) and
+            (al_bool((c > 1)) and al_bool(al_num_eq((c & al_wrap((c - 1))), 0)))
+        )
         np2 = (
-            (al_bool((not al_truthy(p2))) and al_bool((c > (8 if al_truthy(pval) else 1))))
-            if al_truthy(div_ok)
+            (
+                (al_bool((not al_truthy(p2))) and al_bool((c > (8 if al_truthy(pval) else 1))))
+                if al_truthy(div_ok)
+                else None
+            )
+            if (not al_truthy(t0_s8))
             else None
         )
         rd = (
@@ -1904,7 +1920,7 @@ def xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, div_ok):
             else lm1
         )
         rm = (xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.and", [head(rd), [sym("imm-i"), al_wrap((c - 1))]], fx) if al_truthy(p2) else (xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.urem", [head(rd), [sym("imm-i"), c]], fx) if al_truthy(np2) else rd))
-        xhi = (xa_air_opt_loop_semit(tail(rm), "lv_xh", "i64", "l.sub", [head(lm1), head(rm)], fx) if (al_truthy(p2) or al_truthy(np2)) else (xa_air_opt_loop_semit(tail(lm1), "lv_xh", "i64", "l.and", [head(lm1), [sym("imm-i"), -8]], fx) if al_truthy(pval) else lm1))
+        xhi = (xa_air_opt_loop_semit(s3, "lv_xh", "i64", "l.sub", [lim, [sym("imm-i"), 8]], fx) if al_truthy(t0_s8) else (xa_air_opt_loop_semit(tail(rm), "lv_xh", "i64", "l.sub", [head(lm1), head(rm)], fx) if (al_truthy(p2) or al_truthy(np2)) else (xa_air_opt_loop_semit(tail(lm1), "lv_xh", "i64", "l.and", [head(lm1), [sym("imm-i"), -8]], fx) if al_truthy(pval) else lm1)))
         ulo = (
             xa_air_opt_loop_semit(tail(xhi), "lv_ul", "i64", "l.sar", [head(b0), [sym("imm-i"), 3]], fx)
             if al_truthy(pval)
@@ -3350,7 +3366,7 @@ def xa_air_opt_loop_lsr(fn, fx, lp, iv):
         return None
     else:
         dk = xa_air_opt_loop_disp(lp, fx, {})
-        b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(dk[3]), fx)
+        b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(dk[3]), fx)
         ir = xa_air_opt_loop_sr_inits(cands, head(b0), lp, iv, fx, dk[2], tail(b0), None)
         return xa_air_opt_loop_lsr_apply(fn, fx, lp, cands, dk, ir)
 

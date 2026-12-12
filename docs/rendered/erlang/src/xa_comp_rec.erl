@@ -3200,11 +3200,15 @@ xa_air_ptw_xfer_insts(Insts, I, N, St, Cands, RoFns, Retp) ->
                                 xa_air_ptw_xfer_insts(Insts, al_wrap((I + 1)), N, St1_1, Cands, RoFns, Retp)
                         end;
                         false -> case maps:is_key(Cn, RoFns) of
-                            true -> St1_2 = case (Dst =:= nil orelse Dst =:= []) of
-                                true -> St;
-                                false -> xa_air_pwf_kill(St, Dst)
-                            end,
-                            xa_air_ptw_xfer_insts(Insts, al_wrap((I + 1)), N, St1_2, Cands, RoFns, Retp);
+                            true -> xa_air_ptw_xfer_insts(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St),
+                                Cands,
+                                RoFns,
+                                Retp
+                            );
                             false -> al_cons(nil, St)
                         end
                     end;
@@ -3218,11 +3222,11 @@ xa_air_ptw_xfer_insts(Insts, I, N, St, Cands, RoFns, Retp) ->
                         case (not al_truthy(Ok)) of
                             true -> al_cons(nil, St);
                             false ->
-                                St1_3 = case (Dst =:= nil orelse Dst =:= []) of
+                                St1_2 = case (Dst =:= nil orelse Dst =:= []) of
                                     true -> St;
                                     false -> al_put(St, Dst, Fk)
                                 end,
-                                xa_air_ptw_xfer_insts(Insts, al_wrap((I + 1)), N, St1_3, Cands, RoFns, Retp)
+                                xa_air_ptw_xfer_insts(Insts, al_wrap((I + 1)), N, St1_2, Cands, RoFns, Retp)
                         end;
                         false -> xa_air_ptw_xfer_insts(
                             Insts,
@@ -5064,8 +5068,21 @@ xa_air_opt_l_pwf_reopt(Fn) ->
         true ->
             F0 = xa_air_opt_l_fn_core(xa_air_opt_br_select_fn(Fn)),
             F1 = xa_air_opt_licm_fn(F0),
-            F2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(F1)),
-            xa_air_opt_l_o2_post(xa_air_opt_br_select_fn(F2));
+            F1b = case (F1 =:= F0) of
+                true -> F1;
+                false -> xa_air_opt_licm_fn(xa_air_opt_l_fn_core(F1))
+            end,
+            F2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(F1b)),
+            F3 = xa_air_opt_br_select_fn(F2),
+            F4a = case ((F2 =:= F1b) andalso (F3 =:= F2)) of
+                true -> F3;
+                false -> xa_air_opt_l_fn_core(F3)
+            end,
+            F4 = case (F4a =:= F3) of
+                true -> F3;
+                false -> xa_air_opt_licm_fn(xa_air_opt_l_fn_core(F4a))
+            end,
+            xa_air_opt_l_o2_post(F4);
         false -> Fn
     end.
 
@@ -5216,7 +5233,7 @@ xa_air_opt_loop_short_trip_p(Lim, Iv, Fx, C, Mt) ->
 %% Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 xa_air_ptw_mod_pass(Fns, ModData) ->
     AllNames = xa_air_ptw_all_names(Fns, #{}),
-    RoFns = xa_air_pwf_ro_fns(Fns, #{}),
+    RoFns = xa_air_ptw_collect_leafs(Fns, xa_air_pwf_ro_fns(Fns, #{})),
     C0 = xa_air_ptw_collect(Fns, AllNames, #{}),
     case (al_len(C0) =:= 0) of
         true -> Fns;

@@ -912,7 +912,7 @@
          (ndata (xa-norm-insts data-insts))
          (cp1 (xa-obj-x64-pass1 ncode 0 (map) nil))
          (text-sz0 (nth 0 cp1))
-         (rt-pad (xa-align16-pad text-sz0))
+         (rt-pad (xa-align32-pad text-sz0))
          (rt-base (fx+ text-sz0 rt-pad))
          (text-sz (fx+ rt-base rt-pos))
          (shifted (xa-obj-x64-shift-sdefs (reverse rt-sdefs) rt-base (nth 1 cp1) nil))

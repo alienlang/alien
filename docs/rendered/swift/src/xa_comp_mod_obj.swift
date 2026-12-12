@@ -1441,7 +1441,7 @@ private func xaObjX64EmitBundleWithTmpl(_ codeInsts: Any?, _ dataInsts: Any?, _ 
     let ndata = xaNormInsts(dataInsts)
     let cp1 = xaObjX64Pass1(ncode, 0, [:], nil)
     let textSz0 = nth(0, cp1)
-    let rtPad = xaAlign16Pad(textSz0)
+    let rtPad = xaAlign32Pad(textSz0)
     let rtBase = textSz0 + rtPad
     let textSz = rtBase + rtPos
     let shifted = xaObjX64ShiftSdefs(reverse(rtSdefs), rtBase, nth(1, cp1), nil)

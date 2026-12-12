@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4353,13 +4353,29 @@ function xaAirOptLCbrSingleUsesP(names, usesM) {
   );
 }
 
+/** True when an AIR fact list proves a static vector lookup-table kind (`vec` or packed typed vector). */
+// local
+function xaAirOptLicmVecKindP(facts) {
+  if ((facts === null)) {
+    return null;
+  } else if ((pairp(head(facts)) &&
+    al_equal(head(head(facts)), "kind") &&
+    pairp(tail(head(facts))) &&
+    al_equal(nth(1n, head(facts)), "vec"))) {
+    return true;
+  } else {
+    return xaAirOptLicmVecKindP(tail(facts));
+  }
+}
+
 /**
- * True for a static data-section string constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
+ * True for a static data-section string or vector LUT constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
  * never matches boxed `f64` data constants so branchless `fabs` and cold-path box-sinking patterns stay intact.
  */
 function xaAirOptLicmDconstP(ins) {
   const dsts = xaAirInstDsts(ins);
   const args = xaAirInstArgs(ins);
+  const facts = xaAirInstFacts(ins);
   return (
     pairp(dsts)
       ? (
@@ -4372,7 +4388,10 @@ function xaAirOptLicmDconstP(ins) {
                     (tail(args) === null)
                       ? (
                         al_eq(xaAirVOpTag(head(args)), sym("imm-data"))
-                          ? xaAirOptLicmStrKindP(xaAirInstFacts(ins))
+                          ? al_or(
+                            xaAirOptLicmStrKindP(facts),
+                            () => al_or(xaAirOptLicmVecKindP(facts), () => xaAirOptLicmPvecKindP(facts))
+                          )
                           : null
                       )
                       : null

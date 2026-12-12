@@ -329,7 +329,7 @@ xa_acr_c_par_compile_user_chunk(Task) ->
     Sdefs = al_nth(2, Res),
     ChunkMf = al_nth(3, Res),
     Cpos0 = al_car(Csst),
-    Cpad = xa_align16_pad(Cpos0),
+    Cpad = xa_align32_pad(Cpos0),
     Cpos = al_wrap((Cpos0 + Cpad)),
     Cacc = xa_acr_c_norm_cacc_strs(xa_push_nops(Cpad, al_nth(2, Csst)), nil),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
@@ -383,7 +383,7 @@ xa_acr_c_compile_user_fns(Funcs, ModData, FnLblMap, DataMap, Cmod, O2P, PreemptP
             ResVec = pmap_vec(fun xa_acr_c_par_compile_user_chunk/1, Tasks),
             Mf1 = xa_acr_c_fold_chunk_mf(ResVec, 0, al_len(ResVec), Mf),
             Pos0 = al_car(Sst),
-            Pad0 = xa_align16_pad(Pos0),
+            Pad0 = xa_align32_pad(Pos0),
             Pos0a = al_wrap((Pos0 + Pad0)),
             Acc0a = xa_push_nops(Pad0, al_nth(2, Sst)),
             Merged = xa_par_merge_chunks_opts(
@@ -436,7 +436,7 @@ xa_acr_c_compile_opt_fns(OptFns, OptData, MergedLbls, OptDm, Cmod0d, Sst2) ->
             Tasks = xa_air_split_chunks_rr(OptFns, Nworkers, Id0, 10000000, Cmodw, MergedLbls, OptDm, nil, nil),
             ResVec = pmap_vec('xa-air-par-compile-chunk', Tasks),
             Pos0 = al_car(Sst2),
-            Pad0 = xa_align16_pad(Pos0),
+            Pad0 = xa_align32_pad(Pos0),
             Pos0a = al_wrap((Pos0 + Pad0)),
             Acc0a = xa_push_nops(Pad0, al_nth(2, Sst2)),
             xa_par_merge_chunks_opts(
