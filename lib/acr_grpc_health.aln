@@ -190,6 +190,11 @@
     (serving-status i64)
     (message str))
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
   ;; Monotonic token counter loop; exits when the registry actor stops or HTokStop arrives.
   (def- htok-loop ((seq i64) (hp (pid HealthCmd))) -> sym !actors
     (recv-match
@@ -199,13 +204,50 @@
       ((HTokStop) 'stopped)
       ((list 'down p _) :when (equal p hp) 'stopped)))
 
-  ;; Allocate the next monotonic correlation token for health registry h, or -1 if stopped.
+  ;; Wait up to rem-ms for an HTokVal reply, checking tok-gen liveness on short slices so a stopped registry never stalls.
+  (def- await-htok ((tg (pid HTokCmd)) (slice i64) (rem i64)) -> i64 !actors
+    (let* ((w (if (fx< rem slice) rem slice))
+           (got (recv-match ((HTokVal t0) t0) ((:after w) -1))))
+      (cond
+        ((fx>= got 0) got)
+        ((fx<= (fx- rem w) 0) -1)
+        ((__acr_rt_pid_alive tg) (await-htok tg (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
+        (t (recv-match ((HTokVal t0) t0) ((:after 0) -1))))))
+
+  ;; Allocate the next monotonic correlation token for health registry h, or -1 immediately if stopped.
   (def- next-health-tok ((h GrpcHealth)) -> i64 !actors
-    (let (((me (pid HTokReply)) (self)))
-      (send (grpchealth-tok-gen h) (HTokNext me))
-      (recv-match
-        ((HTokVal t0) t0)
-        ((:after 2000) -1))))
+    (let ((tg (grpchealth-tok-gen h)))
+      (if (not (__acr_rt_pid_alive tg))
+        -1
+        (let (((me (pid HTokReply)) (self)))
+          (send tg (HTokNext me))
+          (await-htok tg 25 2000)))))
+
+  ;; Wait up to rem-ms for HealthAck(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+  (def- await-health-ack ((hp (pid HealthCmd)) (tok i64) (slice i64) (rem i64)) -> bool !actors
+    (let* ((w (if (fx< rem slice) rem slice))
+           (got (recv-match
+                  ((HealthAck t0 ok) :when (fx= t0 tok) (cons t ok))
+                  ((:after w) (cons nil nil)))))
+      (cond
+        ((car got) (cdr got))
+        ((fx<= (fx- rem w) 0) nil)
+        ((__acr_rt_pid_alive hp) (await-health-ack hp tok (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
+        (t (recv-match ((HealthAck t0 ok) :when (fx= t0 tok) ok) ((:after 0) nil))))))
+
+  ;; Wait up to rem-ms for HealthVal(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+  (def- await-health-val ((hp (pid HealthCmd)) (tok i64) (slice i64) (rem i64)) -> HealthLookupRes !actors
+    (let* ((w (if (fx< rem slice) rem slice))
+           (got (recv-match
+                  ((HealthVal t0 found st) :when (fx= t0 tok) (cons t (if found (HealthFound st) (HealthNotFound))))
+                  ((:after w) (cons nil (HealthUnavailable))))))
+      (cond
+        ((car got) (cdr got))
+        ((fx<= (fx- rem w) 0) (HealthUnavailable))
+        ((__acr_rt_pid_alive hp) (await-health-val hp tok (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
+        (t (recv-match
+             ((HealthVal t0 found st) :when (fx= t0 tok) (if found (HealthFound st) (HealthNotFound)))
+             ((:after 0) (HealthUnavailable)))))))
 
   ;; Registry actor loop owning the service -> ServingStatus map.
   (def- health-actor-loop ((tab (map str i64))) -> sym !actors
@@ -233,40 +275,42 @@
 
   ;; Set the serving status for service ("" for overall server health); returns t on acknowledgement.
   (def grpc-health-set ((h GrpcHealth) (service str) (status i64)) -> bool !actors
-    (let (((me (pid HealthReply)) (self))
-          (tok (next-health-tok h)))
-      (if (fx< tok 0)
+    (let ((hp (grpchealth-pid h)))
+      (if (not (__acr_rt_pid_alive hp))
         nil
-        (progn
-          (send (grpchealth-pid h) (HealthSet tok service status me))
-          (recv-match
-            ((HealthAck t0 ok) :when (fx= t0 tok) ok)
-            ((:after 5000) nil))))))
+        (let (((me (pid HealthReply)) (self))
+              (tok (next-health-tok h)))
+          (if (fx< tok 0)
+            nil
+            (progn
+              (send hp (HealthSet tok service status me))
+              (await-health-ack hp tok 25 5000)))))))
 
   ;; Remove service from the health registry (subsequent checks report unknown service).
   (def grpc-health-del ((h GrpcHealth) (service str)) -> bool !actors
-    (let (((me (pid HealthReply)) (self))
-          (tok (next-health-tok h)))
-      (if (fx< tok 0)
+    (let ((hp (grpchealth-pid h)))
+      (if (not (__acr_rt_pid_alive hp))
         nil
-        (progn
-          (send (grpchealth-pid h) (HealthDel tok service me))
-          (recv-match
-            ((HealthAck t0 ok) :when (fx= t0 tok) ok)
-            ((:after 5000) nil))))))
+        (let (((me (pid HealthReply)) (self))
+              (tok (next-health-tok h)))
+          (if (fx< tok 0)
+            nil
+            (progn
+              (send hp (HealthDel tok service me))
+              (await-health-ack hp tok 25 5000)))))))
 
   ;; Look up service status with correlation token, distinguishing absent from timeout/unavailable.
   (def- health-lookup ((h GrpcHealth) (service str)) -> HealthLookupRes !actors
-    (let (((me (pid HealthReply)) (self))
-          (tok (next-health-tok h)))
-      (if (fx< tok 0)
+    (let ((hp (grpchealth-pid h)))
+      (if (not (__acr_rt_pid_alive hp))
         (HealthUnavailable)
-        (progn
-          (send (grpchealth-pid h) (HealthLookup tok service me))
-          (recv-match
-            ((HealthVal t0 found st) :when (fx= t0 tok)
-             (if found (HealthFound st) (HealthNotFound)))
-            ((:after 5000) (HealthUnavailable)))))))
+        (let (((me (pid HealthReply)) (self))
+              (tok (next-health-tok h)))
+          (if (fx< tok 0)
+            (HealthUnavailable)
+            (progn
+              (send hp (HealthLookup tok service me))
+              (await-health-val hp tok 25 5000)))))))
 
   ;; Query the current ServingStatus for service (returns SERVICE_UNKNOWN if absent, UNKNOWN if unavailable).
   (def grpc-health-get ((h GrpcHealth) (service str)) -> i64 !actors
@@ -275,15 +319,25 @@
       ((HealthNotFound) 3)
       ((HealthUnavailable) 0)))
 
-  ;; Stop the health registry actor cleanly.
+  ;; Stop the token generator actor synchronously if still alive, consuming its DOWN notice.
+  (def- stop-htok ((tg (pid HTokCmd))) -> bool !actors
+    (if (not (__acr_rt_pid_alive tg))
+      t
+      (progn
+        (monitor tg)
+        (send tg (HTokStop))
+        (recv-match ((list 'down p _) :when (equal p tg) t) ((:after 2000) nil)))))
+
+  ;; Stop the health registry actor cleanly and idempotently, consuming all DOWN notices with zero stale mail.
   (def grpc-health-stop ((h GrpcHealth)) -> bool !actors
     (let (((me (pid HealthReply)) (self))
           (hp (grpchealth-pid h))
-          (tok (next-health-tok h)))
-      (monitor hp)
-      (if (fx< tok 0)
-        t
-        (progn
+          (tg (grpchealth-tok-gen h)))
+      (if (not (__acr_rt_pid_alive hp))
+        (progn (stop-htok tg) t)
+        (let* ((tok0 (next-health-tok h))
+               (tok (if (fx< tok0 0) 0 tok0)))
+          (monitor hp)
           (send hp (HealthStop tok me))
           (let ((ok (recv-match
                       ((HealthAck t0 ok0) :when (fx= t0 tok)
@@ -291,7 +345,7 @@
                        ok0)
                       ((list 'down p _) :when (equal p hp) t)
                       ((:after 5000) nil))))
-            (send (grpchealth-tok-gen h) (HTokStop))
+            (stop-htok tg)
             ok)))))
 
   ;; ---------------------------------------------------------------------------

@@ -1778,13 +1778,17 @@
   (def- alive-all ((id i64) (n i64) (acc (map i64 bool))) -> (map i64 bool)
     (if (fx>= id n) acc (alive-all (fx+ id 1) n (put acc id t))))
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors (let ((_s (self))) (if (eq p _s) t (pidp p))))
+
   ;; Use a process-local reference on ACR; stock retains the router allocation protocol.
   (def- new-ref ((cluster RaftCluster)) -> i64 !actors
     (let ((r (ref/acr-make-ref)))
       (if (not (null r)) r
-        (progn
-          (send (raftcluster-router cluster) (RouterNewRef (self)))
-          (recv-match ((RaftRefReply fallback) fallback) ((:after 2000) -1))))))
+        (let ((rt (raftcluster-router cluster)))
+          (if (not (__acr_rt_pid_alive rt)) -1
+            (progn (send rt (RouterNewRef (self)))
+              (recv-match ((RaftRefReply fallback) fallback) ((:after 2000) -1))))))))
 
   ;; Discard queued replies to older (timed-out) requests so they never answer a later call.
   (def- drain-stale ((ref i64)) -> bool !actors
@@ -1793,66 +1797,54 @@
       ((cons 'raft-write-ok r) :when (and (fixnump r) (fx< r ref)) (drain-stale ref))
       ((:after 0) t)))
 
-  ;; Wait at most timeout-ms for the reply carrying exactly ref; nil on timeout.
-  (def- await-reply ((ref i64) (timeout-ms i64)) -> (? RaftResult) !actors
-    (let ((ms (if (fx> timeout-ms 0) timeout-ms 0)))
-      (recv-match
-        ((cons 'raft-write-ok r) :when (and (fixnump r) (fx= r ref)) (ResBool t))
-        ((RaftReply r res) :when (fx= r ref) res)
-        ((:after ms) nil))))
+  ;; Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors).
+  (def- await-reply ((router (pid RaftRouterMsg)) (ref i64) (slice i64) (rem i64)) -> (? RaftResult) !actors
+    (let* ((w (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
+           (got (recv-match
+                  ((cons 'raft-write-ok r) :when (and (fixnump r) (fx= r ref)) (ResBool t))
+                  ((RaftReply r res) :when (fx= r ref) res)
+                  ((:after w) nil))))
+      (cond
+        ((not (null got)) got)
+        ((fx<= (fx- rem w) 0) nil)
+        ((__acr_rt_pid_alive router) (await-reply router ref (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
+        (t (recv-match
+             ((cons 'raft-write-ok r) :when (and (fixnump r) (fx= r ref)) (ResBool t))
+             ((RaftReply r res) :when (fx= r ref) res)
+             ((:after 0) nil))))))
 
-  ;; Send one correlated control request to the router and await its typed result.
-  (def- router-call ((cluster RaftCluster) (ref i64) (msg RaftRouterMsg)
-                     (timeout-ms i64)) -> (? RaftResult) !actors
-    (if (fx< ref 0)
-      nil
-      (progn
-        (drain-stale ref)
-        (send (raftcluster-router cluster) msg)
-        (await-reply ref timeout-ms))))
+  ;; Send one correlated control request to the router and await its typed result; fast-fails if router is dead.
+  (def- router-call ((cluster RaftCluster) (ref i64) (msg RaftRouterMsg) (timeout-ms i64)) -> (? RaftResult) !actors
+    (let ((rt (raftcluster-router cluster)))
+      (if (or (fx< ref 0) (not (__acr_rt_pid_alive rt))) nil
+        (progn (drain-stale ref) (send rt msg) (await-reply rt ref 25 (if (fx> timeout-ms 0) timeout-ms 0))))))
 
   ;; Sleep for ms milliseconds without consuming any mailbox message.
-  (def- sleep-ms ((ms i64)) -> bool !actors
-    (recv-match
-      ((:after ms) t)))
+  (def- sleep-ms ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
 
-  ;; Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
-  ;; remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
-  (def- client-call ((cluster RaftCluster) (target i64) (req RaftClientReq)
-                     (budget i64)) -> (? RaftResult) !actors
-    (let ((ref (new-ref cluster)))
-      (if (fx< ref 0)
-        nil
-        (progn
-          (drain-stale ref)
-          (send (raftcluster-router cluster) (RouterClient (self) ref target req))
-          (let ((res (await-reply ref budget)))
-            (cond
-              ((null res) nil)
-              ((and (fx> budget 20)
-                    (match res
-                      ((ResNotLeader _) (fx< target 0))
-                      ((ResNotReady) t)
-                      (_ nil)))
-               (sleep-ms 15)
-               (client-call cluster target req (fx- budget 20)))
-              (t res)))))))
+  ;; Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; fast-fails if router died.
+  (def- client-call ((cluster RaftCluster) (target i64) (req RaftClientReq) (budget i64)) -> (? RaftResult) !actors
+    (let ((rt (raftcluster-router cluster)))
+      (if (not (__acr_rt_pid_alive rt)) nil
+        (let ((ref (new-ref cluster)))
+          (if (fx< ref 0) nil
+            (progn
+              (drain-stale ref)
+              (send rt (RouterClient (self) ref target req))
+              (let ((res (await-reply rt ref 25 (if (fx> budget 0) budget 0))))
+                (cond
+                  ((null res) nil)
+                  ((and (fx> budget 20)
+                        (match res ((ResNotLeader _) (fx< target 0)) ((ResNotReady) t) (_ nil)))
+                   (sleep-ms 15)
+                   (client-call cluster target req (fx- budget 20)))
+                  (t res)))))))))
 
   ;; Extract a boolean outcome; any other result or a timeout is nil (not acknowledged).
-  (def- result-bool ((res (? RaftResult))) -> bool
-    (if (null res)
-      nil
-      (match res
-        ((ResBool ok) ok)
-        (_ nil))))
+  (def- result-bool ((res (? RaftResult))) -> bool (if (null res) nil (match res ((ResBool ok) ok) (_ nil))))
 
   ;; Extract a read value; redirects, timeouts and other results are nil.
-  (def- result-val ((res (? RaftResult))) -> (? str)
-    (if (null res)
-      nil
-      (match res
-        ((ResVal v) v)
-        (_ nil))))
+  (def- result-val ((res (? RaftResult))) -> (? str) (if (null res) nil (match res ((ResVal v) v) (_ nil))))
 
   ;; Start n autonomous replicas plus the router (in-memory) and wait (up to 3 s) for an elected leader.
   (def raft-cluster-start ((n i64)) -> RaftCluster !actors
@@ -1882,14 +1874,12 @@
 
   ;; Add voter node-id via Raft §6 single-server dynamic membership change (spawning node-id if needed).
   (def raft-add-voter ((cluster RaftCluster) (node-id i64) (timeout-ms i64)) -> bool !actors
-    (if (not (result-bool (rcall cluster RouterSpawnNode node-id)))
-      nil
+    (if (not (result-bool (rcall cluster RouterSpawnNode node-id))) nil
       (result-bool (client-call cluster -1 (ClientWrite (vec 'cfg-add (str node-id) "" "")) timeout-ms))))
 
   ;; Submit an AddVoter config change directly to target-id (rejects overlapping uncommitted config changes).
   (def raft-add-voter-on ((cluster RaftCluster) (target-id i64) (node-id i64) (timeout-ms i64)) -> bool !actors
-    (if (not (result-bool (rcall cluster RouterSpawnNode node-id)))
-      nil
+    (if (not (result-bool (rcall cluster RouterSpawnNode node-id))) nil
       (result-bool (client-call cluster target-id (ClientWrite (vec 'cfg-add (str node-id) "" "")) timeout-ms))))
 
   ;; Remove voter node-id via Raft §6 single-server dynamic membership change (leader steps down on self-removal).
@@ -1913,8 +1903,7 @@
     (result-bool (client-call cluster -1 (ClientWrite (vec 'put key val "")) timeout-ms)))
 
   ;; Put submitted directly to one replica (fails on followers, stale or minority leaders).
-  (def raft-kv-put-on ((cluster RaftCluster) (node-id i64) (key str) (val str)
-                       (timeout-ms i64)) -> bool !actors
+  (def raft-kv-put-on ((cluster RaftCluster) (node-id i64) (key str) (val str) (timeout-ms i64)) -> bool !actors
     (result-bool (client-call cluster node-id (ClientWrite (vec 'put key val "")) timeout-ms)))
 
   ;; Linearizable ReadIndex get via the discovered leader (nil when absent or unavailable).
@@ -1922,8 +1911,7 @@
     (result-val (client-call cluster -1 (ClientRead key) timeout-ms)))
 
   ;; ReadIndex get on one replica (nil on followers, partitioned or not-yet-ready leaders).
-  (def raft-kv-get-on ((cluster RaftCluster) (node-id i64) (key str)
-                       (timeout-ms i64)) -> (? str) !actors
+  (def raft-kv-get-on ((cluster RaftCluster) (node-id i64) (key str) (timeout-ms i64)) -> (? str) !actors
     (result-val (client-call cluster node-id (ClientRead key) timeout-ms)))
 
   ;; Replicated delete via the discovered leader.
@@ -1931,41 +1919,32 @@
     (result-bool (client-call cluster -1 (ClientWrite (vec 'del key "" "")) timeout-ms)))
 
   ;; Replicated delete submitted directly to one replica.
-  (def raft-kv-del-on ((cluster RaftCluster) (node-id i64) (key str)
-                       (timeout-ms i64)) -> bool !actors
+  (def raft-kv-del-on ((cluster RaftCluster) (node-id i64) (key str) (timeout-ms i64)) -> bool !actors
     (result-bool (client-call cluster node-id (ClientWrite (vec 'del key "" "")) timeout-ms)))
 
   ;; Atomic compare-and-set through the replicated log (t only when committed and matched).
-  (def raft-kv-cas ((cluster RaftCluster) (key str) (expected str) (new-val str)
-                    (timeout-ms i64)) -> bool !actors
+  (def raft-kv-cas ((cluster RaftCluster) (key str) (expected str) (new-val str) (timeout-ms i64)) -> bool !actors
     (result-bool (client-call cluster -1 (ClientWrite (vec 'cas key expected new-val)) timeout-ms)))
 
   ;; Atomic compare-and-set submitted directly to one replica.
-  (def raft-kv-cas-on ((cluster RaftCluster) (node-id i64) (key str) (expected str)
-                       (new-val str) (timeout-ms i64)) -> bool !actors
-    (result-bool
-      (client-call cluster node-id (ClientWrite (vec 'cas key expected new-val)) timeout-ms)))
+  (def raft-kv-cas-on ((cluster RaftCluster) (node-id i64) (key str) (expected str) (new-val str) (timeout-ms i64)) -> bool !actors
+    (result-bool (client-call cluster node-id (ClientWrite (vec 'cas key expected new-val)) timeout-ms)))
 
   ;; Split the transport into group-a, group-b, and a third group of all unlisted nodes.
-  (def raft-partition ((cluster RaftCluster) (group-a (list i64))
-                       (group-b (list i64))) -> bool !actors
+  (def raft-partition ((cluster RaftCluster) (group-a (list i64)) (group-b (list i64))) -> bool !actors
     (result-bool (rcall cluster RouterPartition group-a group-b)))
 
   ;; Restore full transport connectivity.
-  (def raft-heal ((cluster RaftCluster)) -> bool !actors
-    (result-bool (rcall cluster RouterHeal)))
+  (def raft-heal ((cluster RaftCluster)) -> bool !actors (result-bool (rcall cluster RouterHeal)))
 
   ;; Crash one replica: it stops participating but keeps persistent state for restart.
-  (def raft-kill-node ((cluster RaftCluster) (id i64)) -> bool !actors
-    (result-bool (rcall cluster RouterAlive id nil)))
+  (def raft-kill-node ((cluster RaftCluster) (id i64)) -> bool !actors (result-bool (rcall cluster RouterAlive id nil)))
 
   ;; Restart one replica; it catches up from AppendEntries or an InstallSnapshot.
-  (def raft-restart-node ((cluster RaftCluster) (id i64)) -> bool !actors
-    (result-bool (rcall cluster RouterAlive id t)))
+  (def raft-restart-node ((cluster RaftCluster) (id i64)) -> bool !actors (result-bool (rcall cluster RouterAlive id t)))
 
   ;; Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off).
-  (def raft-set-chaos ((cluster RaftCluster) (drop-every i64) (dup-every i64)
-                       (reorder-every i64)) -> bool !actors
+  (def raft-set-chaos ((cluster RaftCluster) (drop-every i64) (dup-every i64) (reorder-every i64)) -> bool !actors
     (result-bool (rcall cluster RouterChaos drop-every dup-every reorder-every)))
 
   ;; Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout.
@@ -1976,23 +1955,35 @@
   (def raft-leader ((cluster RaftCluster)) -> i64 !actors
     (rcall-as cluster RouterLeader () -1 (ResLeader id) id))
 
-  ;; Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
+  ;; Poll for a majority-backed leader for up to timeout-ms, returning -1 immediately if the router stopped.
   (def raft-await-leader ((cluster RaftCluster) (timeout-ms i64)) -> i64 !actors
-    (let ((lid (raft-leader cluster)))
-      (if (or (fx>= lid 0) (fx<= timeout-ms 0))
-        lid
-        (progn
-          (sleep-ms 10)
-          (raft-await-leader cluster (fx- timeout-ms 10))))))
+    (if (not (__acr_rt_pid_alive (raftcluster-router cluster)))
+      -1
+      (let ((lid (raft-leader cluster)))
+        (if (or (fx>= lid 0) (fx<= timeout-ms 0) (not (__acr_rt_pid_alive (raftcluster-router cluster))))
+          lid
+          (progn (sleep-ms 10) (raft-await-leader cluster (fx- timeout-ms 10)))))))
 
   ;; Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil.
   (def raft-node-state ((cluster RaftCluster) (id i64)) -> (? RaftNodeState) !actors
     (rcall-as cluster RouterInspect (id) nil (ResState st) st))
 
   ;; Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot.
-  (def raft-snapshot ((cluster RaftCluster)) -> bool !actors
-    (result-bool (rcall cluster RouterSnapshot)))
+  (def raft-snapshot ((cluster RaftCluster)) -> bool !actors (result-bool (rcall cluster RouterSnapshot)))
 
-  ;; Stop the router and every replica actor.
+  ;; Stop the router and every replica actor, consuming router's DOWN notice so follow-up calls see it dead at once.
   (def raft-cluster-stop ((cluster RaftCluster)) -> bool !actors
-    (result-bool (rcall cluster RouterStop))))
+    (let ((rt (raftcluster-router cluster)))
+      (if (not (__acr_rt_pid_alive rt)) nil
+        (let ((ref (new-ref cluster)))
+          (if (fx< ref 0) nil
+            (progn
+              (drain-stale ref)
+              (monitor rt)
+              (send rt (RouterStop (self) ref))
+              (recv-match
+                ((RaftReply r res) :when (fx= r ref)
+                 (recv-match ((list 'down p _) :when (equal p rt) t) ((:after 2000) nil))
+                 (result-bool res))
+                ((list 'down p _) :when (equal p rt) nil)
+                ((:after 2000) nil)))))))))
