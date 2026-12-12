@@ -3337,17 +3337,18 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-[[nodiscard]] AlVal xa_dwl_param_loc_rels(auto rs, auto pos, auto rel1, auto ptr_p, auto acc) {
+[[nodiscard]] AlVal xa_dwl_param_loc_rels(auto rs, auto pos, auto rel1, auto a64, auto ptr_p, auto acc) {
   if (al_is_null(rs) || al_is_null(rel1)) {
     return acc;
   } else {
     const auto r = al_head(rs);
-    const auto e = xa_dwl_home_expr(al_nth(int64_t{2}, r), true, ptr_p);
+    const auto e = xa_dwl_home_expr(al_nth(int64_t{2}, r), a64, ptr_p);
     const auto esz = al_fx_add(int64_t{18}, al_len(e));
     return xa_dwl_param_loc_rels(
       al_tail(rs),
       al_fx_add(pos, esz),
       rel1,
+      a64,
       ptr_p,
       al_cons(al_cons(al_fx_add(pos, int64_t{8}), rel1), al_cons(al_cons(pos, rel1), acc))
     );
@@ -3407,7 +3408,7 @@ inline std::string al_string_downcase(std::string s) {
     } else {
       const auto ptr_p = xa_dwl_ptr_type_p(tk);
       const auto ll = xa_dwl_loclist(rs, base, nullptr, a64, ptr_p);
-      const auto pr = xa_dwl_param_loc_rels(rs, pos, rel1, ptr_p, rels);
+      const auto pr = xa_dwl_param_loc_rels(rs, pos, rel1, a64, ptr_p, rels);
       return xa_dwl_fn_params_rel(
         al_tail(names),
         pt1,

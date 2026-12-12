@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 100 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 101 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1449,16 +1449,31 @@ function xaDwsMerge(xs, m, acc) {
   }
 }
 
+/** Split leading `(51)`/`(191)` alignment ops off `insts`, returning `(rev-lead . rest)`. */
+function xaDwsSplitAlignPrefix(insts, acc) {
+  if ((pairp(insts) &&
+    pairp(head(insts)) &&
+    (al_equal(head(insts), [51n]) || al_equal(head(insts), [191n])))) {
+    return xaDwsSplitAlignPrefix(tail(insts), cons(head(insts), acc));
+  } else {
+    return cons(acc, insts);
+  }
+}
+
 /** The `-O2` (`o2` true) or `-O1` production peephole of marked IR `insts`, statement labels kept in place. */
 function xaDwsPeep(insts, o2) {
-  const sp = xaDwsSplit(tail(tail(insts)), null, null, new Map());
-  const plain = cons(head(insts), head(sp));
+  const ap = xaDwsSplitAlignPrefix(insts, null);
+  const lead = head(ap);
+  const body = tail(ap);
+  const sp = xaDwsSplit(tail(tail(body)), null, null, new Map());
+  const plain = cons(head(body), head(sp));
   const res = (al_truthy(o2) ? xaPeepholeO2(plain) : xaPeephole(plain));
-  if (pairp(res)) {
-    return cons(head(res), cons(head(tail(insts)), xaDwsMerge(tail(res), tail(sp), null)));
-  } else {
-    return res;
-  }
+  const out = (
+    pairp(res)
+      ? cons(head(res), cons(head(tail(body)), xaDwsMerge(tail(res), tail(sp), null)))
+      : res
+  );
+  return xaRevPrepend(lead, out);
 }
 
 /**

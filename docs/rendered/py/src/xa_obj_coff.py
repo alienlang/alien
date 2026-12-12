@@ -466,9 +466,13 @@ def xa_obj_coff_proc_trelocs(trelocs, text_sz, local_m, ext_m, patch_m, acc):
                     raise RuntimeError(("xa-obj-coff-emit: undefined local symbol: " + sname))
                 else:
                     sidx = head(hit)
-                    inl = xa_obj_coff_chk_rel32((tail(hit) + addend), sname)
-                    pm1 = xa_obj_coff_patch_u32(patch_m, off, inl)
-                    return xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons([off, sidx, rtype], acc))
+                    want = xa_obj_coff_sec_sym_idx(skind)
+                    if (not al_num_eq(sidx, want)):
+                        raise RuntimeError(("xa-obj-coff-emit: section mismatch for local symbol: " + sname))
+                    else:
+                        inl = xa_obj_coff_chk_rel32((tail(hit) + addend), sname)
+                        pm1 = xa_obj_coff_patch_u32(patch_m, off, inl)
+                        return xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons([off, sidx, rtype], acc))
 
 # Resolve .data 64-bit relocations into (relocs . patch-map) for inline COFF ADDR64 patching.
 def xa_obj_coff_proc_drelocs(drelocs, data_sz, local_m, ext_m, patch_m, acc):
@@ -495,9 +499,13 @@ def xa_obj_coff_proc_drelocs(drelocs, data_sz, local_m, ext_m, patch_m, acc):
                 raise RuntimeError(("xa-obj-coff-emit: undefined local .data symbol: " + sname))
             else:
                 sidx = head(hit)
-                inl = (tail(hit) + addend)
-                pm1 = xa_obj_coff_patch_u64(patch_m, off, inl)
-                return xa_obj_coff_proc_drelocs(tail(drelocs), data_sz, local_m, ext_m, pm1, cons([off, sidx, 1], acc))
+                want = xa_obj_coff_sec_sym_idx(skind)
+                if (not al_num_eq(sidx, want)):
+                    raise RuntimeError(("xa-obj-coff-emit: section mismatch for local .data symbol: " + sname))
+                else:
+                    inl = (tail(hit) + addend)
+                    pm1 = xa_obj_coff_patch_u64(patch_m, off, inl)
+                    return xa_obj_coff_proc_drelocs(tail(drelocs), data_sz, local_m, ext_m, pm1, cons([off, sidx, 1], acc))
 
 # Emit a COFF relocation table (prepending NRELOC_OVFL sentinel when count >= 65535).
 def xa_obj_coff_push_relocs_loop(rels, acc):

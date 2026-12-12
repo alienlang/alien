@@ -1788,7 +1788,7 @@ xa_air_ra_bridge_build_uses_raw(RawArgs, RawIdx, Vmap, VrepM, Opstr, Target, Cal
                                 true -> [fixed, CloReg];
                                 false -> case al_truthy(CallP) of
                                     true -> case (Rk =:= fp) of
-                                        true -> case (Fidx < 8) of
+                                        true -> case ((Fidx < 8) andalso (Fidx < xa_list_len(Tfp))) of
                                             true -> [fixed, al_nth(Fidx, Tfp)];
                                             false -> fp
                                         end;
@@ -1869,7 +1869,7 @@ xa_air_ra_bridge_build_defs(Dvids, Idx, VrepM, Opstr, Target, CallP, RetP, Tied0
                         true -> [tied, 0];
                         false -> case (al_truthy(CallP) orelse al_truthy(RetP)) of
                             true -> case (Rk =:= fp) of
-                                true -> case (Fidx < 8) of
+                                true -> case ((Fidx < 8) andalso (Fidx < xa_list_len(Tfp))) of
                                     true -> [fixed, al_nth(Fidx, Tfp)];
                                     false -> fp
                                 end;
@@ -2254,8 +2254,16 @@ xa_air_ra_bridge_catch_step_insts(Insts, I, N, Bmap, Cstk, AbnAcc, HtargetsAcc, 
                         HtargetsAcc,
                         nil
                     );
-                    false -> CallP = xa_air_v_any_call_op_p(Opstr),
-                    case (al_truthy(CallP) andalso (is_list(Cstk) andalso Cstk =/= [])) of
+                    false -> ThrowP = case xa_air_v_any_call_op_p(Opstr) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case xa_air_ra_bridge_is_h_gc_op_p(Opstr) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    ((Opstr =:= "h.arena.enter") orelse (Opstr =:= "h.arena.exit"))
+                            end
+                    end,
+                    case (al_truthy(ThrowP) andalso (is_list(Cstk) andalso Cstk =/= [])) of
                         true ->
                             case al_truthy(PushedFull) of
                                 true -> xa_air_ra_bridge_catch_step_insts(Insts, al_wrap((I + 1)), N, Bmap, Cstk, AbnAcc, HtargetsAcc, true);
@@ -2352,7 +2360,8 @@ xa_air_ra_bridge_catch_wl(Q, Vis, Blocks, Bmap, CstkIn, AbnEdgesM) ->
             Stk1 = al_nth(0, Sr),
             Abn0 = al_nth(1, Sr),
             Htargets = al_nth(2, Sr),
-            Abn2 = case ((is_list(Stk1) andalso Stk1 =/= []) andalso (TmOp =:= "h.catch-ret")) of
+            Abn2 = case ((is_list(Stk1) andalso Stk1 =/= []) andalso
+                ((TmOp =:= "h.catch-ret") orelse (TmOp =:= "trap"))) of
                 true -> xa_append_fast(Stk1, Abn0);
                 false -> Abn0
             end,

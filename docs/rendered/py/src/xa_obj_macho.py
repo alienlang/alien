@@ -837,9 +837,12 @@ def xa_macho_build_exts(exts, idx, glob_seen, ext_map, syms_acc):
         else:
             return xa_macho_build_exts(tail(exts), al_wrap((idx + 1)), glob_seen, map_put(ext_map, nm, idx), cons([mname, 1, 0, 0, 0], syms_acc))
 
-# Pack the second 32-bit word of a Mach-O relocation_info entry.
+# Pack the second 32-bit word of a Mach-O relocation_info entry, failing closed on 24-bit symbol/addend overflow.
 def xa_macho_reloc_word1(symnum, pcrel, rlen, ext, rtype):
-    return ((symnum & 16777215) | (al_wrap(((pcrel & 1) << 24)) | (al_wrap(((rlen & 3) << 25)) | (al_wrap(((ext & 1) << 27)) | al_wrap(((rtype & 15) << 28))))))
+    if ((symnum < 0) or (symnum > 16777215)):
+        raise RuntimeError(("xa-obj-macho-emit: relocation symbol/addend out of 24-bit range: " + str(symnum)))
+    else:
+        return ((symnum & 16777215) | (al_wrap(((pcrel & 1) << 24)) | (al_wrap(((rlen & 3) << 25)) | (al_wrap(((ext & 1) << 27)) | al_wrap(((rtype & 15) << 28))))))
 
 # Validate that a signed addend fits in ARM64_RELOC_ADDEND's 24-bit signed field [-8388608, 8388607].
 def xa_macho_chk_addend24(addend, sym_name):
