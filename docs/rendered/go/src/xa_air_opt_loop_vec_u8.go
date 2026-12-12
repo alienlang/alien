@@ -1032,7 +1032,7 @@ func xaAirOptLIdxFoldStorex(ins any, args any, addM any) any {
 
 // Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
 // local
-func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, sar3M any, bsarM any, acc any, chg any) any {
+func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, sar3M any, bsarM any, safeM any, acc any, chg any) any {
 	if (i >= n) {
 		return alCons(func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(), chg)
 	} else {
@@ -1052,7 +1052,7 @@ func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, sar3
 				return nil
 			}
 		}()
-		sr := func() any { if ((rw0 == nil) && (alLen(sar3M) > 0) && (alEqual(op, "l.loadx") || alEqual(op, "l.storex"))) { return xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM) }; return alCons(nil, bsarM) }()
+		sr := func() any { if ((rw0 == nil) && (alLen(sar3M) > 0) && (alEqual(op, "l.loadx") || alEqual(op, "l.storex"))) { return xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM, safeM, valtbl) }; return alCons(nil, bsarM) }()
 		rw := func() any { if (rw0 == nil) { return alHead(sr) }; return rw0 }()
 		bsar1 := alTail(sr)
 		ins1 := func() any { if (rw == nil) { return ins }; return rw }()
@@ -1126,8 +1126,9 @@ func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, sar3
 				return sar3M
 			}
 		}()
+		nsafe := xaAirOptLIdxSafeTrack(op, args, dsts, safeM, valtbl)
 		nbsar := func() any { if alTruthy(isBar) { return map[any]any{} }; return bsar1 }()
-		return xaAirOptLIdxInsts(insts, alWrap((i + 1)), n, valtbl, nadd, nsar3, nbsar, nacc, chg1)
+		return xaAirOptLIdxInsts(insts, alWrap((i + 1)), n, valtbl, nadd, nsar3, nbsar, nsafe, nacc, chg1)
 	}
 }
 
@@ -1144,6 +1145,7 @@ func xaAirOptLIdxBlks(blocks []any, b int64, nb int64, valtbl any, acc any, chg 
 			0,
 			alLen(insts),
 			valtbl,
+			map[any]any{},
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},
