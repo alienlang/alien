@@ -2038,6 +2038,18 @@
              (xao-st-test-t18b laws)
              (xao-st-test-t21 laws)
              (xao-st-test-t21a laws)
+             (let* ((sym-tgt (cat tmp-dir "/opt_sym_tgt.txt"))
+                    (sym-out (cat tmp-dir "/opt_sym.out"))
+                    (_w (write-file sym-tgt "KEEP"))
+                    (_l (sys-exec (list "/bin/ln" "-s" sym-tgt sym-out) ""))
+                    (e-sym (xao-validate-out-path "--out" sym-out))
+                    (e-dir (xao-validate-out-path "--out" tmp-dir))
+                    (e-ok (xao-validate-out-path "--out" (cat tmp-dir "/opt_ok.aln")))
+                    (out-ok (and (not (null e-sym)) (not (null e-dir)) (null e-ok)
+                                 (equal (read-file sym-tgt) "KEEP"))))
+               (progn
+                 (print (cat "  [" (if out-ok "PASS" "FAIL") "] cli-out-symlink-and-dir-guard"))
+                 out-ok))
              (xao-st-finish-lean-chain chain certs)))
          (ms (xao-format-ms (- (sys-time-ns) t0))))
     (progn

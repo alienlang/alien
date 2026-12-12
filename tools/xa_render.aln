@@ -116,15 +116,82 @@
     " lines=" (str lines)
     " ms=" (str ms)))
 
+;; Return true when `p` contains ASCII control bytes (NUL, LF, CR, etc.) unsafe in file paths.
+(def- xar-path-bad-ctrl-p ((p str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((c (at p i))) (or (fx< c 32) (fx= c 127))) t)
+    (t (xar-path-bad-ctrl-p p (fx+ i 1) n))))
+
+;; Strip trailing slashes from a path while preserving `"/"`.
+(def- xar-strip-slashes ((p str) (n i64)) -> str
+  (if (and (fx> n 1) (fx= (at p (fx- n 1)) 47))
+    (xar-strip-slashes p (fx- n 1))
+    (sub p 0 n)))
+
+;; Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+(def- xar-out-symlink-hit-loop ((p str) (i i64) (n i64)) (!fs-ro !try)
+  (cond
+    ((fx> i n) nil)
+    ((and (fx< i n) (not (fx= (at p i) 47)))
+     (xar-out-symlink-hit-loop p (fx+ i 1) n))
+    (t
+     (let ((pfx (sub p 0 i)))
+       (if (or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
+         (xar-out-symlink-hit-loop p (fx+ i 1) n)
+         (let* ((lr (xa-try (lambda () (sys-lstat pfx))))
+                (st (if (and (vecp lr) (eq (at lr 0) 'ok)) (at lr 1) nil)))
+           (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+             pfx
+             (xar-out-symlink-hit-loop p (fx+ i 1) n))))))))
+
+;; Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+(def- xar-same-file-p ((a str) (b str)) -> bool (!fs-ro !exec !try)
+  (let* ((ra (xa-try (lambda () (sys-stat a))))
+         (rb (xa-try (lambda () (sys-stat b))))
+         (sa (if (and (vecp ra) (eq (at ra 0) 'ok)) (at ra 1) nil))
+         (sb (if (and (vecp rb) (eq (at rb 0) 'ok)) (at rb 1) nil)))
+    (cond
+      ((or (null sa) (null sb)) nil)
+      ((or (not (equal (nth 0 sa) (nth 0 sb)))
+           (not (equal (nth 1 sa) (nth 1 sb)))
+           (not (fx= (nth 2 sa) (nth 2 sb))))
+       nil)
+      ((equal a b) t)
+      (t (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" a b) "")) 0)))))
+
+;; Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+(def- xar-validate-out-path (out-path (in-path str)) (!fs-ro !exec !try)
+  (cond
+    ((null out-path) nil)
+    ((or (fx= (len out-path) 0) (xar-path-bad-ctrl-p out-path 0 (len out-path)))
+     (cat "invalid --out path: " out-path))
+    (t
+     (let* ((p (xar-strip-slashes out-path (len out-path)))
+            (shit (xar-out-symlink-hit-loop p (if (and (fx> (len p) 0) (fx= (at p 0) 47)) 1 0) (len p))))
+       (cond
+         ((not (null shit))
+          (cat "Security error: refusing symlinked --out path: " shit))
+         ((xar-same-file-p out-path in-path)
+          (cat "refusing to overwrite input file: " out-path))
+         ((let* ((sr (xa-try (lambda () (sys-stat out-path))))
+                 (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
+            (and (not (null st)) (nth 3 st)))
+          (cat "--out path is a directory: " out-path))
+         (t nil))))))
+
 ;; Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 ;; catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
-(def xar-run-render-file ((opts map)) -> i64 (!io !fs !try)
-  (let ((in-path (get opts "file")))
+(def xar-run-render-file ((opts map)) -> i64 (!io !fs !exec !try)
+  (let ((in-path (get opts "file"))
+        (out-path (get opts "out")))
     (cond
       ((null in-path)
        (xar-err "missing --file <in.aln> or <in.aln> (use --help for usage)"))
       ((not (xar-regular-file-p in-path))
        (xar-err (cat "input file not found: " in-path)))
+      ((not (null (xar-validate-out-path out-path in-path)))
+       (xar-err (xar-validate-out-path out-path in-path)))
       (t
        (let* ((t0 (sys-time-ns))
               (rd (xa-try (lambda () (read-file in-path)))))
