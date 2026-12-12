@@ -1006,6 +1006,7 @@
 (def- wd-strict-adt-f64-src () -> str
   (cat
     "(data Foo (Bar (x i64) (s str)) (Baz (y i64)))\n"
+    "(def- as-is ((x (or i64 str))) -> (or i64 str) x)\n"
     "(def- check-vec ((v (vec (or i64 str)))) -> f64\n"
     "  (if (eq (at v 0) 648104) (f64 (at v 1)) 0.0))\n"
     "(def check-ivec ((v (vec i64))) -> f64 (f64 (vec-ref v 0)))\n"
@@ -1013,13 +1014,14 @@
     "  (match f ((Bar x s) (f64+ (f64 x) (f64 s))) ((Baz y) (f64 y))))\n"
     "(def xa-cli-main () -> i64 !io\n"
     "  (let* ((a (Bar 10 \"3.25\"))\n"
-    "         (v (vec (at a 0) \"3.25\"))\n"
+    "         (v (vec (as-is (at a 0)) (as-is \"3.25\")))\n"
     "         (m (put (map) 'k (vec \"3.14\")))\n"
+    "         (ma (put (map) 'a (list (vec \"4.25\"))))\n"
     "         (xs (list (vec 1) (vec \"2.5\")))\n"
     "         (fs (list a (vec (at a 0) \"1.5\" \"0.25\"))))\n"
     "    (print \"vec=\" (check-vec v) \"adt=\" (check-adt a)\n"
     "           \"map=\" (check-ivec (get m 'k)) \"lst=\" (check-ivec (nth 1 xs))\n"
-    "           \"app=\" (apply check-ivec (list (vec \"4.25\"))) \"fadt=\" (check-adt (nth 1 fs))))\n"
+    "           \"app=\" (apply check-ivec (get ma 'a)) \"fadt=\" (check-adt (nth 1 fs))))\n"
     "  0)\n"))
 
 ;; Verify Wasm32 no-BigInt f32/f64 overrides, `--strict-types` ADT-tag `spec-f64` safety, and dead-result v.sdot.

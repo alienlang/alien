@@ -1047,7 +1047,7 @@
               ((xa-str-in hn "assoc" "member")
                (xa-gtyp-upd-keep-neg hn arg_vals (cons (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)) dyn1) state))
               (t
-               (cons (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)) dyn1)))))))))
+               (cons (xa-gtyp-bi-ret-type hn argc) dyn1)))))))))
 
 ;; Builds `(arm-progn . refined-arm-env)` work items for every `case` clause using `xa-gtyp-case-arm-env`.
 (def xa-gtyp-push-case-items (scrut cls env state dyn acc)
