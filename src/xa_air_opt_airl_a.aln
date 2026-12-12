@@ -1965,8 +1965,8 @@
               (eq (xa-air-v-op-tag (nth 0 args)) 'var) (equal (xa-air-v-op-arg1 (nth 0 args)) iv-bits)
               (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i) (= (xa-air-v-op-arg1 (nth 1 args)) 3))
          (xa-air-uiv-chk-insts insts (fx+ i 1) n iv iv-bits back-var valtbl blks step-op sub8-m cmps (cons d0 sars)))
-        ;; Allowed use 4: `add_next = l.add(iv-bits, step_bits)` where `back-var = l.fix.word(add_next)`
-        ((and one (equal op "l.add") (null step-op) (pairp args) (pairp (cdr args))
+        ;; Allowed use 4: `add_next = l.add/l.sub(iv-bits, step_bits)` where `back-var = l.fix.word(add_next)`
+        ((and one (or (equal op "l.add") (equal op "l.sub")) (null step-op) (pairp args) (pairp (cdr args))
               (eq (xa-air-v-op-tag (nth 0 args)) 'var) (equal (xa-air-v-op-arg1 (nth 0 args)) iv-bits)
               (xa-air-uiv-fix-bits-p (nth 1 args) valtbl blks)
               (let ((bsite (xa-air-opt-licm-site back-var valtbl blks)))
@@ -2051,14 +2051,16 @@
      (xa-air-opt-kb-param-rng (xa-air-v-val-facts (xa-air-v-op-arg1 (cdr src)) valtbl)))
     (t nil)))
 
-;; Prove zero 61-bit wraparound for both `iv - 1` and `iv + step` using header param range and `step-src` range.
+;; Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
 (def- xa-air-uiv-nowrap-p (iv-fs step-src valtbl)
   (let ((ir (xa-air-opt-kb-param-rng iv-fs))
         (sr (xa-air-uiv-src-rng step-src valtbl)))
     (and (pairp ir) (pairp sr)
          (>= (- (car ir) 1) -576460752303423488)
          (>= (+ (car ir) (car sr)) -576460752303423488)
-         (<= (+ (cdr ir) (cdr sr)) 576460752303423487))))
+         (<= (+ (cdr ir) (cdr sr)) 576460752303423487)
+         (>= (- (car ir) (cdr sr)) -576460752303423488)
+         (<= (- (cdr ir) (car sr)) 576460752303423487))))
 
 ;; True when `opnd` is loop-invariant wrt loop header `hbid` (defined in `pre-bid` or an immediate, or `l.val.bits` of a
 ;; loop-invariant block param passed unchanged on the back-edge!).
@@ -2119,10 +2121,12 @@
         ((and one (or (equal d0 iv-bits) (equal d0 back-var) (xa-air-h2l-bce-mem-p d0 sub8-m)))
          (xa-air-uiv-rw-insts insts (fx+ i 1) n iv-bits iv-u add-var step-u back-var sub8-m sar-m cmp-m acc))
         ((and one (equal d0 add-var))
-         (let ((nins (xa-air-mk-inst dsts "l.add" (list (list 'var iv-u) step-u) nil (xa-air-inst-src ins) nil)))
+         (let ((nins (xa-air-mk-inst dsts (xa-air-inst-op ins) (list (list 'var iv-u) step-u) nil (xa-air-inst-src ins) nil)))
            (xa-air-uiv-rw-insts insts (fx+ i 1) n iv-bits iv-u add-var step-u back-var sub8-m sar-m cmp-m (cons nins acc))))
         ((and one (not (null (get sar-m d0))))
-         (let ((nins (xa-air-mk-inst dsts "l.sub" (list (list 'var iv-u) (list 'imm-i 1)) nil (xa-air-inst-src ins) nil)))
+         (let ((nins (if (eq (get sar-m d0) 'id)
+                       (xa-air-mk-inst dsts "l.or" (list (list 'var iv-u) (list 'imm-i 0)) nil (xa-air-inst-src ins) nil)
+                       (xa-air-mk-inst dsts "l.sub" (list (list 'var iv-u) (list 'imm-i 1)) nil (xa-air-inst-src ins) nil))))
            (xa-air-uiv-rw-insts insts (fx+ i 1) n iv-bits iv-u add-var step-u back-var sub8-m sar-m cmp-m (cons nins acc))))
         ((and one (not (null (get cmp-m d0))))
          (let ((nins (xa-air-mk-inst dsts (xa-air-inst-op ins) (list (list 'var iv-u) (get cmp-m d0)) nil (xa-air-inst-src ins) nil)))
@@ -2182,6 +2186,10 @@
 (def- xa-air-uiv-no-fact-refs-p (vs fm)
   (cond ((null vs) t) ((has fm (car vs)) nil) (t (xa-air-uiv-no-fact-refs-p (cdr vs) fm))))
 
+;; Insert bare `(l.sar iv-bits 3)` dsts into `sar-m` mapped to `'id`.
+(def- xa-air-uiv-add-id-sars (sars m)
+  (if (null sars) m (xa-air-uiv-add-id-sars (cdr sars) (put m (car sars) 'id))))
+
 ;; Attempt to unbox one tagged-fixnum IV parameter of a single-preheader loop header `hbid` in `fn`.
 (def- xa-air-uiv-try-param (fn blks hbid pre-bid (pos i64) valtbl)
   (let* ((hblk (vec-ref blks hbid)) (hname (str (xa-air-blk-name hblk)))
@@ -2204,11 +2212,12 @@
             (if (null ur) nil
               (let* ((add-var (car (nth 0 ur))) (step-op (cdr (nth 0 ur)))
                      (sub8-m (nth 1 ur)) (cmps (nth 2 ur)) (sars (nth 3 ur))
-                     (sar-m (xa-air-uiv-check-sub8s blks 0 (vec-len blks) sub8-m (map)))
+                     (sar-m0 (xa-air-uiv-check-sub8s blks 0 (vec-len blks) sub8-m (map)))
+                     (sar-m (if (null sar-m0) nil (xa-air-uiv-add-id-sars sars sar-m0)))
                      (step-src (xa-air-uiv-inv-src step-op pre-bid hbid blks valtbl))
                      (lim-r (xa-air-uiv-build-cmps cmps pre-bid hbid blks valtbl nil))
                      (frefs (xa-air-uiv-fact-refs fn blks 0 (vec-len blks) (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map)))))
-                (if (or (null sar-m) (not (null sars)) (null step-src) (null lim-r)
+                (if (or (null sar-m) (null step-src) (null lim-r)
                         (not (xa-air-uiv-nowrap-p iv-fs step-src valtbl))
                         (not (xa-air-uiv-no-fact-refs-p (cons iv (cons iv-bits (cons add-var (cons back-var sub8-m)))) frefs))
                         (not (xa-air-uiv-fresh-names-p iv (cdr lim-r) valtbl))

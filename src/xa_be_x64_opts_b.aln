@@ -1276,6 +1276,223 @@
                          (cons (list 5 cc slbl) pfx-acc) st2)))))))))
         (t (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod (cons ins pfx-acc) stubs-acc))))))
 
+;; Pure-read entry loop shrink-wrapping (`xa-be-x64-sw-readloop-ret`): clones a small caller-saved read-only entry loop
+;; (like `List` `tail-tak`'s `is-shorter-than`) before `pre-pro` + `pro` so early-return calls execute 100% framelessly
+;; while preserving the original framed loop for self-tail-recursion.
+(def- xa-be-x64-sw-rl-peel-cs (xs cs-m sunk forbid-wm)
+  (if (null xs)
+    (list cs-m (reverse sunk) forbid-wm xs)
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and (fx= op 1) (xa-be-x64-sw-cs-reg-p (nth 1 ins)) (xa-be-x64-sw-caller-src-p (nth 2 ins))
+               (not (has cs-m (nth 1 ins))) (fx= (fxand forbid-wm (fxshl 1 (nth 2 ins))) 0))
+        (xa-be-x64-sw-rl-peel-cs (cdr xs) (put cs-m (nth 1 ins) (nth 2 ins)) (cons ins sunk)
+          (fxor forbid-wm (fxshl 1 (nth 2 ins))))
+        (list cs-m (reverse sunk) forbid-wm xs)))))
+
+;; Scan up to `left` pure read-only instructions after `cs-m` copies until `(7 L_ret)` immediately followed by `(0 L_slow)`.
+;; Returns `(list body-fwd in-lbls-map ret-lbl slow-lbl tail-from-slow)` or nil.
+(def- xa-be-x64-sw-rl-scan (xs cs-m forbid-wm left in-lbls acc)
+  (if (or (null xs) (fx<= left 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 7) (pairp (cdr xs)) (fx= (car (cadr xs)) 0)
+              (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (xa-be-x64-peep-local-lbl-p (nth 1 (cadr xs))))
+         (list (reverse (cons ins acc)) in-lbls (nth 1 ins) (nth 1 (cadr xs)) (cdr xs)))
+        ((fx= op 0)
+         (if (not (xa-be-x64-peep-local-lbl-p (nth 1 ins))) nil
+           (xa-be-x64-sw-rl-scan (cdr xs) cs-m forbid-wm (fx- left 1) (put in-lbls (nth 1 ins) t) (cons ins acc))))
+        ((or (fx= op 51) (fx= op 5) (fx= op 7))
+         (if (and (not (fx= op 51)) (not (xa-be-x64-peep-local-lbl-p (if (fx= op 5) (nth 2 ins) (nth 1 ins)))))
+           nil
+           (xa-be-x64-sw-rl-scan (cdr xs) cs-m forbid-wm (fx- left 1) in-lbls (cons ins acc))))
+        (t
+         (let ((pi (xa-be-x64-sw-pure-info ins nil)))
+           (if (and (not (null pi))
+                    (fx= (fxand (car pi) 48) 0)
+                    (fx= (fxand (cdr pi) forbid-wm) 0)
+                    (xa-be-x64-sw-cs-reads-ok-p (car pi) cs-m))
+             (let ((rw (xa-be-x64-rcs-subst-ins ins cs-m)))
+               (xa-be-x64-sw-rl-scan (cdr xs) cs-m forbid-wm (fx- left 1) in-lbls
+                 (if (eq rw 'drop) acc (cons rw acc))))
+             nil)))))))
+
+;; Validate branch/jump targets in `body` (every target in `in-lbls`, `ret-lbl`, or `slow-lbl`; at least 1 back-edge).
+(def- xa-be-x64-sw-rl-tgts-ok (xs in-lbls ret-lbl slow-lbl seen-lbls has-back)
+  (if (null xs)
+    has-back
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((fx= op 0) (xa-be-x64-sw-rl-tgts-ok (cdr xs) in-lbls ret-lbl slow-lbl (put seen-lbls (nth 1 ins) t) has-back))
+        ((or (fx= op 5) (fx= op 7))
+         (let ((tgt (if (fx= op 5) (nth 2 ins) (nth 1 ins))))
+           (cond
+             ((has in-lbls tgt)
+              (xa-be-x64-sw-rl-tgts-ok (cdr xs) in-lbls ret-lbl slow-lbl seen-lbls (or has-back (has seen-lbls tgt))))
+             ((or (equal tgt ret-lbl) (equal tgt slow-lbl))
+              (xa-be-x64-sw-rl-tgts-ok (cdr xs) in-lbls ret-lbl slow-lbl seen-lbls has-back))
+             (t nil))))
+        (t (xa-be-x64-sw-rl-tgts-ok (cdr xs) in-lbls ret-lbl slow-lbl seen-lbls has-back))))))
+
+;; Allocate fresh `.Lswl_` clone labels for all labels in `ks`.
+(def- xa-be-x64-sw-rl-fresh-lbls (ks m cmod)
+  (if (null ks)
+    (cons m cmod)
+    (let ((lp (xa-cmod-label ".Lswl_" cmod)))
+      (xa-be-x64-sw-rl-fresh-lbls (cdr ks) (put m (car ks) (car lp)) (cdr lp)))))
+
+;; Rename labels in cloned loop body (`in-lbls -> lmap`, `ret-lbl -> rlbl`, `slow-lbl -> slbl`).
+(def- xa-be-x64-sw-rl-ren (xs lmap ret-lbl rlbl slow-lbl slbl acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins))
+           (ni (cond
+                 ((fx= op 0) (list 0 (get lmap (nth 1 ins))))
+                 ((fx= op 5)
+                  (let ((t0 (nth 2 ins)))
+                    (list 5 (nth 1 ins)
+                      (cond ((has lmap t0) (get lmap t0)) ((equal t0 ret-lbl) rlbl) (t slbl)))))
+                 ((fx= op 7)
+                  (let ((t0 (nth 1 ins)))
+                    (list 7 (cond ((has lmap t0) (get lmap t0)) ((equal t0 ret-lbl) rlbl) (t slbl)))))
+                 (t ins))))
+      (xa-be-x64-sw-rl-ren (cdr xs) lmap ret-lbl rlbl slow-lbl slbl (cons ni acc)))))
+
+;; True when `xs` (a cold trap block tail) consists solely of 1..2 0-arg `rt_err_*`/`rt_prim_*` calls ending in `pause` (75).
+(def- xa-be-x64-sw-cold-err-trap-p (xs calls)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 75) (fx>= calls 1)) t)
+        ((and (fx= op 9) (fx< calls 2) (stringp (nth 1 ins))
+              (or (string-eq-at (nth 1 ins) 0 "rt_err_") (string-eq-at (nth 1 ins) 0 "rt_prim_")))
+         (xa-be-x64-sw-cold-err-trap-p (cdr xs) (fx+ calls 1)))
+        (t nil)))))
+
+;; Pure-read entry loop shrink-wrapping: keeps `pre-pro` (entry labels + `%gs:0x1f8` stack guard) strictly BEFORE
+;; the cloned frameless loop so stack checks always execute before any load, while hoisting `pro` (frame setup +
+;; callee-saved spills) off early-returning leaf calls.
+(def- xa-be-x64-sw-readloop-ret (ir pre-pro pro rest fr spill-m cmod)
+  (if (or (null cmod) (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod)))
+    (cons ir cmod)
+    (let* ((forbid0 (fxor 61496 spill-m))
+           (pr (xa-be-x64-sw-rl-peel-cs rest (map) nil forbid0))
+           (cs-m (nth 0 pr)) (sunk (nth 1 pr)) (forbid1 (nth 2 pr)) (after-cs (nth 3 pr)))
+      (if (fx= (map-len cs-m) 0)
+        (cons ir cmod)
+        (let ((sc (xa-be-x64-sw-rl-scan after-cs cs-m forbid1 24 (map) nil)))
+          (if (null sc)
+            (cons ir cmod)
+            (let* ((body (nth 0 sc)) (in-lbls (nth 1 sc)) (ret-lbl (nth 2 sc))
+                   (slow-lbl (nth 3 sc)) (tail-slow (nth 4 sc)))
+              (if (or (has in-lbls ret-lbl) (has in-lbls slow-lbl) (equal ret-lbl slow-lbl)
+                      (not (xa-be-x64-sw-rl-tgts-ok body in-lbls ret-lbl slow-lbl (map) nil))
+                      (not (xa-be-x64-peep-flags-dead-next-p (cdr tail-slow) nil 16)))
+                (cons ir cmod)
+                (let* ((cand-m (put (map) ret-lbl t))
+                       (ex (xa-be-x64-sw-collect-exits rest rest cand-m nil nil nil (map)))
+                       (spec (get ex ret-lbl))
+                       (built (if (and (not (null spec)) (eq (car spec) 'direct))
+                                (xa-be-x64-sw-build-stub spec cs-m forbid1 sunk nil) nil)))
+                  (if (or (null built) (not (fx= (car (nth 2 built)) 21)))
+                    (cons ir cmod)
+                    (let* ((fl (xa-be-x64-sw-rl-fresh-lbls (map-keys in-lbls) (map) cmod))
+                           (lpr (xa-cmod-label ".Lswr_" (cdr fl))) (rlbl (car lpr))
+                           (lps (xa-cmod-label ".Lsws_" (cdr lpr))) (slbl (car lps)) (cmod2 (cdr lps))
+                           (cloned (xa-be-x64-sw-rl-ren body (car fl) ret-lbl rlbl slow-lbl slbl nil))
+                           (rstub (cons (list 0 rlbl) (xa-append-fast (nth 1 built) (list (nth 2 built)))))
+                           (slow-ent (cons (list 0 slbl)
+                                       (xa-append-fast pro (xa-append-fast sunk (list (list 7 slow-lbl))))))
+                           (ir1 (xa-append-fast pre-pro
+                                  (xa-append-fast cloned (xa-append-fast rstub (xa-append-fast slow-ent after-cs))))))
+                      (cons ir1 cmod2))))))))))))
+
+;; Collect branch target labels from `xs` (up to `left` insts) into `m`.
+(def- xa-be-x64-sw-sr-cands (xs left m)
+  (if (or (null xs) (fx<= left 0))
+    m
+    (let* ((ins (car xs)) (op (car ins)))
+      (xa-be-x64-sw-sr-cands (cdr xs) (fx- left 1)
+        (if (and (fx= op 5) (xa-be-x64-peep-local-lbl-p (nth 2 ins))) (put m (nth 2 ins) t) m)))))
+
+;; Scan `xs` trying each `(5 cc L_ret)` whose `L_ret` is in `ex` as `'direct`. Cold error-trap branches `(5 cc L_trap)`
+;; are allowed ONLY strictly BEFORE any `mov-mr32` store (`not seen-st`), so no observable store precedes any trap.
+(def- xa-be-x64-sw-sr-find (xs forbid-wm ex ref-m tails seen-st left acc)
+  (if (or (null xs) (fx<= left 0))
+    nil
+    (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has ref-m (nth 1 ins))))
+         (xa-be-x64-sw-sr-find r1 forbid-wm ex ref-m tails seen-st (fx- left 1) acc))
+        ((fx= op 5)
+         (let* ((tgt (nth 2 ins)) (sp (get ex tgt)))
+           (cond
+             ((and (pairp sp) (eq (car sp) 'direct)
+                   (xa-be-x64-peep-flags-dead-next-p r1 nil 16))
+              (list (reverse acc) (nth 1 ins) tgt sp r1))
+             ((and (not seen-st) (xa-be-x64-peep-local-lbl-p tgt) (has tails tgt)
+                   (xa-be-x64-sw-cold-err-trap-p (get tails tgt) 0))
+              (xa-be-x64-sw-sr-find r1 forbid-wm ex ref-m tails seen-st (fx- left 1) (cons (list 'sw-tr (nth 1 ins) tgt) acc)))
+             (t nil))))
+        ((and (fx= op 136) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+              (fx= (fxand (fxshl 1 (nth 1 ins)) 61496) 0) (fx= (fxand (fxshl 1 (nth 3 ins)) 61496) 0))
+         (xa-be-x64-sw-sr-find r1 forbid-wm ex ref-m tails t (fx- left 1) (cons ins acc)))
+        (t
+         (let ((pi (xa-be-x64-sw-pure-info ins nil)))
+           (if (and (not (null pi)) (fx= (fxand (car pi) 61496) 0) (fx= (fxand (cdr pi) forbid-wm) 0))
+             (xa-be-x64-sw-sr-find r1 forbid-wm ex ref-m tails seen-st (fx- left 1) (cons ins acc))
+             nil)))))))
+
+;; Rewrite `'sw-tr` cold error-trap branches in hoisted prefix to fresh `.Lswt_` stubs running `pro + (7 L_trap)`.
+(def- xa-be-x64-sw-sr-rw-traps (xs pro cmod pfx-acc st-acc)
+  (if (null xs)
+    (list (reverse pfx-acc) st-acc cmod)
+    (let ((ins (car xs)))
+      (if (eq (car ins) 'sw-tr)
+        (let* ((lp (xa-cmod-label ".Lswt_" cmod)) (tlbl (car lp)) (cmod1 (cdr lp))
+               (stub (cons (list 0 tlbl) (xa-append-fast pro (list (list 7 (nth 2 ins)))))))
+          (xa-be-x64-sw-sr-rw-traps (cdr xs) pro cmod1
+            (cons (list 5 (nth 1 ins) tlbl) pfx-acc) (xa-append-fast st-acc stub)))
+        (xa-be-x64-sw-sr-rw-traps (cdr xs) pro cmod (cons ins pfx-acc) st-acc)))))
+
+;; Store-prefix early-return shrink-wrapping: keeps `pre-pro` (entry labels + `%gs:0x1f8` stack guard) strictly BEFORE
+;; `pfx` so no memory access or store ever executes ahead of stack checking, and allows no trap after a store.
+(def- xa-be-x64-sw-store-ret (ir pre-pro pro rest fr spill-m cmod)
+  (if (or (null cmod) (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod)))
+    (cons ir cmod)
+    (let* ((forbid (fxor 61496 spill-m))
+           (cands (xa-be-x64-sw-sr-cands rest 16 (map))))
+      (if (fx= (map-len cands) 0)
+        (cons ir cmod)
+        (let* ((ref-m (xa-be-x64-collect-ref-lbls rest (map)))
+               (tails (xa-be-x64-sw-local-tails rest (map)))
+               (ex (xa-be-x64-sw-collect-exits rest rest cands nil nil nil (map)))
+               (hit (xa-be-x64-sw-sr-find rest forbid ex ref-m tails nil 16 nil)))
+          (if (null hit)
+            (cons ir cmod)
+            (let ((built (xa-be-x64-sw-build-stub (nth 3 hit) (map) forbid nil nil)))
+              (if (or (null built) (not (fx= (car (nth 2 built)) 21)))
+                (cons ir cmod)
+                (let* ((rw (xa-be-x64-sw-sr-rw-traps (nth 0 hit) pro cmod nil nil))
+                       (lps (xa-cmod-label ".Lsws_" (nth 2 rw))) (slbl (car lps)) (cmod2 (cdr lps))
+                       (inv-cc (xa-be-x64-invert-cc (nth 1 hit)))
+                       (rfall (xa-append-fast (nth 1 built) (list (nth 2 built))))
+                       (pfx (xa-append-fast (nth 0 rw) (cons (list 5 inv-cc slbl) rfall)))
+                       (tail (cons (list 0 slbl) (xa-append-fast pro (xa-append-fast (nth 4 hit) (nth 1 rw)))))
+                       (ir1 (xa-append-fast pre-pro (xa-append-fast pfx tail))))
+                  (cons ir1 cmod2))))))))))
+
+;; Fallback shrink-wrap: try fallthrough early-return, then store-prefix early-return, then pure-read entry loop shrink-wrapping.
+(def- xa-be-x64-sw-fallback (ir pre-pro pro rest fr spill-m cmod)
+  (let ((r1 (xa-be-x64-sw-fallthrough-ret ir pre-pro pro rest fr spill-m cmod)))
+    (if (not (eq (car r1) ir))
+      r1
+      (let ((r2 (xa-be-x64-sw-store-ret ir pre-pro pro rest fr spill-m cmod)))
+        (if (not (eq (car r2) ir))
+          r2
+          (xa-be-x64-sw-readloop-ret ir pre-pro pro rest fr spill-m cmod))))))
+
 ;; Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
 ;; straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
 ;; single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
@@ -1297,7 +1514,7 @@
                  (forbid-wm (fxor 61496 spill-m))
                  (cand-m (xa-be-x64-sw-prefix-cands rest (map) forbid-wm 0 nil)))
             (if (or (null cand-m) (and (not (null cmod)) (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod))))
-              (xa-be-x64-sw-fallthrough-ret ir pre-pro pro rest fr spill-m cmod)
+              (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod)
               (let* ((allow-et (and noguard-p (stringp fn-lbl) (fx>= (len fn-lbl) 3)
                                     (fx= (char-code-at fn-lbl 0) 114)
                                     (fx= (char-code-at fn-lbl 1) 116)
@@ -1305,10 +1522,10 @@
                      (allow-split (fx<= (xa-list-len pro) 16))
                      (clean-exits (xa-be-x64-sw-collect-exits rest rest cand-m allow-et allow-split nil (map))))
                 (if (fx= (map-len clean-exits) 0)
-                  (xa-be-x64-sw-fallthrough-ret ir pre-pro pro rest fr spill-m cmod)
+                  (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod)
                   (let ((cut (xa-be-x64-sw-scan-prefix rest clean-exits (map) nil forbid-wm 0 allow-et nil nil)))
                     (if (null cut)
-                      (xa-be-x64-sw-fallthrough-ret ir pre-pro pro rest fr spill-m cmod)
+                      (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod)
                       (let* ((rem (nth 1 cut))
                              (sunk-movs (nth 2 cut))
                              (rw (xa-be-x64-sw-rewrite-pfx (reverse (nth 0 cut)) pro rem air-l-fn fr spill-m sv-m use-cnt-m (map) (map) cmod nil nil))
