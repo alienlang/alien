@@ -232,7 +232,7 @@
   ;; Deterministic canonical length-delimited dual 32-bit FNV-1a request signature (primes < 2^28 -> product < 2^60, zero 61-bit overflow!).
   (def- fnv-step ((s str) (i i64) (n i64) (h i64) (prime i64)) -> i64
     (if (fx>= i n) h
-      (fnv-step s (fx+ i 1) n (fxand (fx* (fxand (fxor h (byte s i)) 4294967295) prime) 4294967295) prime)))
+      (fnv-step s (fx+ i 1) n (fxand (fx* (fxand (fxxor h (byte s i)) 4294967295) prime) 4294967295) prime)))
 
   (def v15-fetch-req-sig ((meth str) (url str) (hdrs (list (pair str str))) (body str) (mode str)) -> str
     (let* ((hs (enc-hdrs-go hdrs (strbuf-new 64)))
