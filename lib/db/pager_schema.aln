@@ -1216,7 +1216,8 @@
       (st-row st h pk)
       (let* ((k (il/inl-head-count h))
              (ok (il/inl-head-ok-p h))
-             (bs (if ok (buf-bytes st i0 i1 (rkey pk (il/inl-head-base h)) (fx- k 1) (il/inl-push-head (strbuf-new 72) h)) ""))
+             (bs (if ok (buf-bytes st i0 i1 (rkey pk (il/inl-head-base h)) (fx- k 1)
+                                   (il/inl-push-head (strbuf-new (fx+ 6 (fx* 7 (fx- k 1)))) h)) ""))
              (vs (if (fx> (len bs) 0) (il/inl-decode-bytes bs k (rd st (ux types)) (rd st (ux ncols))) nil)))
         (if (null vs) nil (dbt/make-dbrow pk vs)))))
 
@@ -1355,7 +1356,7 @@
                 (ps (prefixes rows c (i64-vec-make n 0) 0 n))
                 (m (nonneg-count ps 0 n 0))
                 (ks (ikeys rows ps s (i64-vec-make m 0) 0 n 0))
-                (vs (ivals ps heads (i64-vec-make m 0) 0 n 0)))
+                (vs (if (fx= m n) heads (ivals ps heads (i64-vec-make m 0) 0 n 0))))
            (idx-fresh (pg/pager-put-batch st ks vs) rows heads (fx+ s 1)))))))
 
   ;; Primary keys of rows[i..n) stored at out[i..).
