@@ -258,7 +258,7 @@
          (values (fx+ e 1) (xa-std-join-rev acc2))
          (xa-std-unclosed-token term)))
       ((fx= (char-code-at s e) term) (values (fx+ e 1) (xa-std-join-rev acc2)))
-      (t (xa-std-scan-str-esc s e n acc2 term)))))
+      (t (xa-std-scan-str s (fx+ e 2) n (cons (xa-std-unesc (string-ref s (fx+ e 1))) acc2) term)))))
 
 (defun xa-std-scan-str-esc (s idx n acc term)
   (xa-std-scan-str s (fx+ idx 2) n (cons (xa-std-unesc (string-ref s (fx+ idx 1))) acc) term))
@@ -289,7 +289,10 @@
       ((fx>= end n) (xa-std-unclosed-token term))
       ((fx= (char-code-at s end) term) (values (fx+ end 1) (sub s idx end)))
       ((fx>= (fx+ end 1) n) (xa-std-unclosed-token term))
-      (t (xa-std-scan-str-esc s end n (if (fx> end idx) (list (sub s idx end)) nil) term)))))
+      (t
+       (xa-std-scan-str s (fx+ end 2) n
+         (cons (xa-std-unesc (string-ref s (fx+ end 1))) (if (fx> end idx) (list (sub s idx end)) nil))
+         term)))))
 
 (defun xa-std-tok-str (s idx n) (xa-std-read-delimited s idx n 34))
 
@@ -418,7 +421,9 @@
   (mv-let (nidx sv) (xa-std-read-delimited s idx n cc)
     (if (null nidx)
       (vec 'err sv)
-      (xa-std-attach (if (fx= cc 124) (sym sv) sv) s nidx n items pfx kind parents))))
+      (let* ((val (if (fx= cc 124) (sym sv) sv))
+             (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+        (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
 
 (defun xa-std-parse-rparen (s idx n items pfx kind parents)
   (cond
@@ -429,8 +434,10 @@
     (t
      (let* ((val (xa-std-close-frame kind items))
             (parent (car parents))
-            (head (car parent)))
-       (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
+            (head (car parent))
+            (ppfx (cdr parent))
+            (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+       (xa-std-parse-loop s idx n (cons v (cdr head)) nil (car head) (cdr parents))))))
 
 (defun xa-std-parse-loop (s idx n items pfx kind parents)
   (let ((idx (bytes-skip-ws s idx)))
