@@ -1208,7 +1208,7 @@
 ;; Externally pinned canonical SHA-256 of bench/verify/os/flash_journal_d2_manifest.json
 ;; (derived mechanically from complete transitive import closure + docs normative body + Lean + tools).
 (def- D2-MANIFEST-PINNED-SHA256 () -> str
-  "d1cfbe0fd2a4a31f98d50b64951303197782e5ee55648d19dcc6aba0f1d62ee2")
+  "08c57993d8e6f0cf16041a23b411ef1fbca07f6f6846714d0ecf5849099203d3")
 
 ;; Exercise all Approved v4.13 runtime guards: disjoint SiliconQualAuth vs SimFlashAuth, floor-scoped
 ;; two-phase revocation_update_fence + single nv_revocation_owner + registration inheritance + doorbell
