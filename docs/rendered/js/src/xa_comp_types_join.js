@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -52,6 +52,18 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** Joins opaque `"__unk__"` with `other`, preserving closed union only when `other` carries a negative effect obligation or typed pid. */
+function xaGtypJoinUnk(d1, d2, subst) {
+  if ((al_truthy(xaGtypEffClaimNegP(d1, subst)) ||
+    al_truthy(xaGtypEffClaimNegP(d2, subst)) ||
+    al_truthy(xaGtypTypeHasTypedPidP(d1, subst)) ||
+    al_truthy(xaGtypTypeHasTypedPidP(d2, subst)))) {
+    return xaGtypMkOrIn([d1, d2], subst);
+  } else {
+    return "__unk__";
+  }
+}
+
 /**
  * Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
  * preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
@@ -69,6 +81,8 @@ function xaGtypJoinEval(t1, t2, kstk, dyn, n, strictP) {
     return xaGtypJoinCont(d2, kstk, dyn, n1, strictP);
   } else if (al_equal(d2, "__err__")) {
     return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
+  } else if ((al_equal(d1, "__unk__") || al_equal(d2, "__unk__"))) {
+    return xaGtypJoinCont(xaGtypJoinUnk(d1, d2, subst), kstk, dyn, n1, strictP);
   } else if ((((d1 === null) || al_truthy(xaGtypEaP(d1))) && pairp(d2) && al_equal(head(d2), "eff"))) {
     return xaGtypJoinCont(d2, kstk, dyn, n1, strictP);
   } else if ((((d2 === null) || al_truthy(xaGtypEaP(d2))) && pairp(d1) && al_equal(head(d1), "eff"))) {
@@ -1014,10 +1028,17 @@ function xaGtypNarrowStructType(base, cur, truth, strict, boxed, subst, st0) {
       } else {
         return null;
       }
-    } else if (al_truthy(xaGtypNomClaimP(("struct:" + base), subst))) {
+    } else if ((al_truthy(xaGtypNomClaimP(("struct:" + base), subst)) ||
+      al_truthy(xaGtypNomNegclaimP(("struct:" + base), subst)))) {
+      return null;
+    } else if ((al_truthy(boxed) &&
+      (!(strict === null)) &&
+      al_truthy(xaGtypSubstStrictP(subst)) &&
+      (!(al_equal(inner, "__err__"))))) {
       return null;
     } else if (((strict === null) ||
       (inner === null) ||
+      ((boxed === null) && al_equal(inner, "__unk__")) ||
       al_equal(inner, "vec") ||
       al_equal(inner, "__err__") ||
       (pairp(inner) && (al_equal(head(inner), "uv") || al_equal(head(inner), "u"))))) {
@@ -1032,7 +1053,7 @@ function xaGtypNarrowStructType(base, cur, truth, strict, boxed, subst, st0) {
   }
 }
 
-/** Reports whether `inner` is unknown (`any`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing. */
+/** Reports whether `inner` is unknown (`any`/`__unk__`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing. */
 function xaGtypNarrowScalarOkP(inner, target) {
   return (
     al_bool((inner === null)) ||
@@ -1040,7 +1061,10 @@ function xaGtypNarrowScalarOkP(inner, target) {
       al_equal(inner, target) ||
       (
         al_equal(inner, "__err__") ||
-        (pairp(inner) && (al_equal(head(inner), "uv") || al_equal(head(inner), "u")))
+        (
+          al_equal(inner, "__unk__") ||
+          (pairp(inner) && (al_equal(head(inner), "uv") || al_equal(head(inner), "u")))
+        )
       )
     )
   );
@@ -1178,7 +1202,7 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
         (al_equal(bn, "f64p") && al_equal(inner, "f64")) ||
         (al_equal(bn, "numberp") && (al_equal(inner, "i64") || al_equal(inner, "int"))) ||
         (al_equal(bn, "integerp") && (al_equal(inner, "i64") || al_equal(inner, "int"))) ||
-        (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
+        (al_equal(bn, "symbolp") && (al_equal(inner, "sym") || al_truthy(xaSymLitP(inner)))) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
         (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
         (al_equal(bn, "ext-bytes-p") && al_equal(inner, "ext-bytes")) ||
@@ -1214,6 +1238,7 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
             (pairp(inner) && al_equal(head(inner), "h") && al_equal(nth(1n, inner), "vec")) ||
             (pairp(inner) &&
               al_equal(head(inner), "g") &&
+              (!(al_truthy(xaGtrecNameP(nth(1n, inner))))) &&
               (!(al_truthy(xaStrIn(nth(1n, inner), "list", "pair", "map", "pvec", "future", "pid")))))))))) {
       return cons(true, "nil");
     } else {
@@ -1240,6 +1265,8 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
   } else if (al_equal(bn, "numberp")) {
     if (al_truthy(xaStrIn(inner, "i64", "int", "num", "f64"))) {
       return cons(true, inner);
+    } else if (al_equal(inner, "__unk__")) {
+      return cons(true, "int");
     } else {
       return null;
     }
@@ -1263,6 +1290,8 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
   } else if (al_equal(bn, "symbolp")) {
     if ((al_equal(inner, "bool") || al_equal(inner, "nil"))) {
       return null;
+    } else if (al_truthy(xaSymLitP(inner))) {
+      return cons(true, inner);
     } else if (al_truthy(xaGtypNarrowScalarOkP(inner, "sym"))) {
       return cons(true, "sym");
     } else {
@@ -1287,7 +1316,9 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
       return cons(true, "__err__");
     }
   } else if (al_equal(bn, "pidp")) {
-    if ((pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pid"))) {
+    if (al_equal(inner, "__unk__")) {
+      return cons(true, "__unk__");
+    } else if ((pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pid"))) {
       return cons(true, inner);
     } else if (al_truthy(xaGtypNarrowScalarOkP(inner, "pid"))) {
       return cons(true, "pid");
@@ -1325,7 +1356,9 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
       return cons(true, "__err__");
     }
   } else if (al_equal(bn, "pvecp")) {
-    if ((al_equal(inner, "pvec") ||
+    if (al_equal(inner, "__unk__")) {
+      return cons(true, ["g", "pvec", ["__unk__"]]);
+    } else if ((al_equal(inner, "pvec") ||
       (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pvec")))) {
       return cons(true, inner);
     } else if ((inner0 === null)) {
@@ -1334,7 +1367,9 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
       return cons(true, "pvec");
     }
   } else if (al_equal(bn, "mapp")) {
-    if ((al_equal(inner, "map") ||
+    if (al_equal(inner, "__unk__")) {
+      return cons(true, ["g", "map", ["__unk__", "__unk__"]]);
+    } else if ((al_equal(inner, "map") ||
       al_truthy(xaGtrecTermP(inner)) ||
       (pairp(inner) &&
         (al_equal(head(inner), "g") || al_equal(head(inner), "m")) &&
@@ -1346,7 +1381,9 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
       return cons(true, "map");
     }
   } else if (al_equal(bn, "pairp")) {
-    if ((al_equal(inner, "pair") ||
+    if (al_equal(inner, "__unk__")) {
+      return cons(true, ["g", "pair", ["__unk__", "__unk__"]]);
+    } else if ((al_equal(inner, "pair") ||
       al_equal(inner, "list") ||
       (pairp(inner) &&
         (al_equal(head(inner), "g") || al_equal(head(inner), "h")) &&
@@ -1358,7 +1395,9 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
       return cons(true, "pair");
     }
   } else if (al_equal(bn, "functionp")) {
-    if ((al_equal(inner, "fn") || (pairp(inner) && al_equal(head(inner), "fn")))) {
+    if (al_equal(inner, "__unk__")) {
+      return cons(true, "__unk__");
+    } else if ((al_equal(inner, "fn") || (pairp(inner) && al_equal(head(inner), "fn")))) {
       return cons(true, inner);
     } else if ((inner0 === null)) {
       return null;
@@ -1366,7 +1405,9 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
       return cons(true, "fn");
     }
   } else if (al_equal(bn, "futurep")) {
-    if ((al_equal(inner, "future") ||
+    if (al_equal(inner, "__unk__")) {
+      return cons(true, ["g", "future", ["__unk__"]]);
+    } else if ((al_equal(inner, "future") ||
       (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "future")))) {
       return cons(true, inner);
     } else if ((inner0 === null)) {
@@ -1375,12 +1416,15 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
       return cons(true, "future");
     }
   } else if ((al_equal(bn, "vecp") || al_equal(bn, "__xa_plain_vec_p"))) {
-    if ((al_equal(inner, "vec") ||
+    if (al_equal(inner, "__unk__")) {
+      return cons(true, ["g", "vec", ["__unk__"]]);
+    } else if ((al_equal(inner, "vec") ||
       al_equal(inner, "pvec") ||
       (stringp(inner) && al_truthy(xaTypIsStructP(inner))) ||
       (pairp(inner) && al_equal(head(inner), "h") && al_equal(nth(1n, inner), "vec")) ||
       (pairp(inner) &&
         al_equal(head(inner), "g") &&
+        (!(al_truthy(xaGtrecNameP(nth(1n, inner))))) &&
         (!(al_truthy(xaStrIn(nth(1n, inner), "list", "pair", "map", "future", "pid"))))))) {
       return cons(true, inner);
     } else if ((inner0 === null)) {

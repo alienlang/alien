@@ -1624,7 +1624,9 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
         let r = (if al_truthy(&(strict_pid)) { {
             let ap = xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn_);
             if al_truthy(&(nth(3, ap))) {
-                xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                let r0 = xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap));
+                let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, tail(r0));
+                cons(head(r0), dyn1)
             } else {
                 let tl = xa_gtyp_deref(tail(xa_gtyp_split_last(tail(arg_vals), None)), head(dyn_));
                 let _rt = if (al_truthy(&(sp)) && pairp(tl) && (head(tl) == "tp")) {
@@ -1638,7 +1640,9 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
         } } else { (if al_truthy(&(has_vn)) { xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn_) } else { (if al_truthy(&(strict_mono)) { {
             let ap = xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn_);
             if al_truthy(&(nth(3, ap))) {
-                xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                let r0 = xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap));
+                let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, tail(r0));
+                cons(head(r0), dyn1)
             } else {
                 let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
                 xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)

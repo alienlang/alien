@@ -997,7 +997,12 @@ def xa_gtyp_chk_else_arm(hd, args, expr, env, exp, rem, state, dyn):
         elif (al_equal(hn, "__xa_contract_fail") or al_equal(hn, "__xa_b_error")):
             return cons(rem, tail(xa_gtyp_eval(expr, env, None, state, dyn)))
         elif al_equal(hn, "__xa_uniq"):
-            if (pairp(tail(args)) and pairp(tail(tail(args)))):
+            mspec = xa_mty_marker_spec(args)
+            if (pairp(mspec) and al_equal(str(head(mspec)), "__xa_mexh") and pairp(tail(args))):
+                r = xa_mty_sync(nth(1, mspec), env, state, dyn)
+                _a = xa_mty_analyze(head(r), nth(2, mspec), nth(3, mspec), xa_mty_cx(state, tail(r)))
+                return cons(cons([nth(1, args), env, exp], rem), tail(r))
+            elif (pairp(tail(args)) and pairp(tail(tail(args)))):
                 return cons(rem, xa_gtyp_chk_ret(expr, env, exp, state, dyn))
             else:
                 return cons((cons([nth(1, args), env, exp], rem) if pairp(tail(args)) else rem), dyn)
