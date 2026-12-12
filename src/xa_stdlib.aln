@@ -360,20 +360,18 @@
 ;; Scans a delimited string (34) or |symbol| (124) into (values next-idx text), or (values nil msg) if unterminated.
 (def xa-std-scan-str ((s str) (idx i64) (n i64) (acc list) (term i64)) -> (values (? i64) str)
   (let* ((e (xa-std-scan-run s idx n term))
-         (acc2 (if (> e idx) (cons (sub s idx e) acc) acc)))
+         (acc2 (if (fx> e idx) (cons (sub s idx e) acc) acc)))
     (cond
-      ((>= (+ e 1) n)
-       (if (and (< e n) (equal (char-code-at s e) term))
-         (values (+ e 1) (xa-std-join-rev acc2))
-         (values nil (if (equal term 34) "Unterminated string literal" "Unterminated |symbol|"))))
-      ((equal (char-code-at s e) term) (values (+ e 1) (xa-std-join-rev acc2)))
-      (t (xa-std-scan-str-esc s e n acc2 term)))))
+      ((fx>= (fx+ e 1) n)
+       (if (and (fx< e n) (fx= (char-code-at s e) term))
+         (values (fx+ e 1) (xa-std-join-rev acc2))
+         (xa-std-unclosed-token term)))
+      ((fx= (char-code-at s e) term) (values (fx+ e 1) (xa-std-join-rev acc2)))
+      (t (xa-std-scan-str s (fx+ e 2) n (cons (xa-std-unesc (string-ref s (fx+ e 1))) acc2) term)))))
 
-;; Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+;; Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 (def xa-std-scan-str-esc ((s str) (idx i64) (n i64) (acc list) (term i64)) -> (values (? i64) str)
-  (let* ((nxtch (string-ref s (+ idx 1)))
-         (rep (xa-std-unesc nxtch)))
-    (xa-std-scan-str s (+ idx 2) n (cons rep acc) term)))
+  (xa-std-scan-str s (fx+ idx 2) n (cons (xa-std-unesc (string-ref s (fx+ idx 1))) acc) term))
 
 ;; Slices one delimited token with no temporary chunk list on the common unescaped path.
 (def xa-std-read-delimited ((s str) (idx i64) (n i64) (term i64)) -> (values (? i64) str)
@@ -382,7 +380,10 @@
       ((fx>= end n) (xa-std-unclosed-token term))
       ((fx= (char-code-at s end) term) (values (fx+ end 1) (sub s idx end)))
       ((fx>= (fx+ end 1) n) (xa-std-unclosed-token term))
-      (t (xa-std-scan-str-esc s end n (if (fx> end idx) (list (sub s idx end)) nil) term)))))
+      (t
+       (xa-std-scan-str s (fx+ end 2) n
+         (cons (xa-std-unesc (string-ref s (fx+ end 1))) (if (fx> end idx) (list (sub s idx end)) nil))
+         term)))))
 
 ;; Reads one string token, preserving its case and bytes.
 (def xa-std-tok-str ((s str) (idx i64) (n i64)) -> (values (? i64) str)
@@ -584,15 +585,19 @@
     (t
      (let* ((val (xa-std-close-frame kind items))
             (parent (car parents))
-            (head (car parent)))
-       (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
+            (head (car parent))
+            (ppfx (cdr parent))
+            (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+       (xa-std-parse-loop s idx n (cons v (cdr head)) nil (car head) (cdr parents))))))
 
 ;; Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 (def xa-std-parse-delimited ((s str) (idx i64) (n i64) items pfx (kind i64) parents (cc i64)) -> (tuple sym any)
   (bind ((nidx (? i64)) (sv str)) (xa-std-read-delimited s idx n cc)
     (if (null nidx)
       (vec 'err sv)
-      (xa-std-attach (if (fx= cc 124) (sym sv) sv) s nidx n items pfx kind parents))))
+      (let* ((val (if (fx= cc 124) (sym sv) sv))
+             (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+        (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
 
 ;; Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
 ;; Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
