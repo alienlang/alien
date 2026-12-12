@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 263 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3188,88 +3188,6 @@ function xaAirOptLoopFoldIvSar(cblks, fh, iv, fn, fx, rids, bmap, taken) {
         return cblks;
       }
     }
-  }
-}
-
-/**
- * Rewrite the cloned `l.eq`/`l.ne` loop guard `cn` in `gbn` to `l.uge`/`l.ult` (with IV `xn` on the left) once the
- * fast-clone dispatch proved `0 <= b0 < lim`, `lim + c > lim`, and `(lim - b0) & (c - 1) = 0` (exact landing):
- * bit-exact on every iteration and exposes `0 <=u iv <u lim` directly to AIR-L and MIR verifiers.
- */
-// local
-/** @param {bigint} i @param {bigint} n */
-function xaAirOptLoopEq2uInsts(insts, i, n, cn, xn, eop, nop, acc) {
-  if ((i >= n)) {
-    return xaAirListToVec(reverse(acc));
-  } else {
-    const ins = al_vec_ref(insts, i);
-    const ds = xaAirInstDsts(ins);
-    const d0 = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstName(head(ds)) : null);
-    const op = (al_equal(d0, cn) ? xaAirOptLicmOpstr(xaAirInstOp(ins)) : null);
-    const as = (al_equal(op, eop) ? xaAirInstArgs(ins) : null);
-    const nins = (((xaListLen(as) === 2n) &&
-      al_truthy(xaAirOptLicmVarP(nth(0n, as))) &&
-      al_equal(nth(1n, nth(0n, as)), xn)) ? xaAirMkInst(ds, nop, as, xaAirInstFacts(ins), xaAirInstSrc(ins), null) : (((xaListLen(as) === 2n) &&
-      al_truthy(xaAirOptLicmVarP(nth(1n, as))) &&
-      al_equal(nth(1n, nth(1n, as)), xn)) ? xaAirMkInst(ds, nop, [nth(1n, as), nth(0n, as)], xaAirInstFacts(ins), xaAirInstSrc(ins), null) : ins));
-    return xaAirOptLoopEq2uInsts(insts, al_wrap((i + 1n)), n, cn, xn, eop, nop, cons(nins, acc));
-  }
-}
-
-// local
-function xaAirOptLoopEq2uBlks(blks, gbn, cn, xn, eop, nop, acc) {
-  if ((blks === null)) {
-    return reverse(acc);
-  } else {
-    const b = head(blks);
-    const b1 = (
-      al_equal(xaAirBlkName(b), gbn)
-        ? (() => {
-          const is = xaAirBlkInsts(b);
-          return xaAirMkBlk(
-            xaAirBlkId(b),
-            xaAirBlkName(b),
-            xaAirBlkParams(b),
-            xaAirOptLoopEq2uInsts(is, 0n, al_len(is), cn, xn, eop, nop, null),
-            xaAirBlkTerm(b),
-            xaAirBlkAttrs(b)
-          );
-        })()
-        : b
-    );
-    return xaAirOptLoopEq2uBlks(tail(blks), gbn, cn, xn, eop, nop, cons(b1, acc));
-  }
-}
-
-// local
-function xaAirOptLoopEqToU(cblks, lp, iv, dk, fx, blocks, bmap, vmap) {
-  const gbn = (
-    (al_truthy(al_vec_ref(iv, 15n)) &&
-      (al_vec_ref(iv, 13n) === null) &&
-      (al_vec_ref(iv, 14n) === 0n))
-      ? (bmap.get(xaAirBlkName(al_vec_ref(blocks, al_vec_ref(iv, 12n)))) ?? null)
-      : null
-  );
-  const cv = ((gbn === null) ? null : (vmap.get(al_vec_ref(iv, 10n)) ?? null));
-  const cn = (al_truthy(xaAirOptLicmVarP(cv)) ? nth(1n, cv) : null);
-  const x = al_vec_ref(iv, 3n);
-  const xn = (
-    ((!(cn === null)) && al_truthy(xaAirOptLicmVarP(x)))
-      ? (() => {
-        const rx = (vmap.get(nth(1n, x)) ?? null);
-        if (al_truthy(xaAirOptLicmVarP(rx))) {
-          return nth(1n, rx);
-        } else {
-          return nth(1n, x);
-        }
-      })()
-      : null
-  );
-  if ((xn === null)) {
-    return cblks;
-  } else {
-    const inv = al_vec_ref(iv, 11n);
-    return xaAirOptLoopEq2uBlks(cblks, gbn, cn, xn, (al_truthy(inv) ? "l.eq" : "l.ne"), (al_truthy(inv) ? "l.uge" : "l.ult"), null);
   }
 }
 
