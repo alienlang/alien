@@ -15,6 +15,7 @@ In most frameworks, privacy rules are scattered across serializers, controller g
 In Alien, you declare **one `PrivacyPolicy` per table** in `lib/privacy/policy.aln` (`--caps none --strict-types`, `wasm32-web` clean):
 
 ```lisp
+(import result :as res)
 (import privacy.policy :as pol)
 
 (def photo-policy () -> pol/PrivacyPolicy

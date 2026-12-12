@@ -134,8 +134,19 @@ export class ApiClient {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
+  private encodePathParam(value: unknown): string {
+    const s = String(value);
+    if (s === "." || s === "..") {
+      throw new Error("Invalid path parameter segment");
+    }
+    return encodeURIComponent(s);
+  }
+
   private async requestWithHeaders<T>(method: string, path: string, query: URLSearchParams,
                                       headers: Record<string, string>, body: unknown, expected: string): Promise<ApiResponse<T>> {
+    if (/(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(path)) {
+      throw new Error("Invalid dot segment in request path");
+    }
     const qs = query.toString();
     const init: RequestInit = { method, headers };
     if (body !== undefined) {
@@ -267,7 +278,7 @@ export class ApiClient {
     if (this.opts.token !== undefined) {
       headers["authorization"] = "Bearer " + this.opts.token;
     }
-    return this.request<doc>("GET", "/api/v1/docs/" + encodeURIComponent(String(params["id"])), query, headers, undefined, "json");
+    return this.request<doc>("GET", "/api/v1/docs/" + this.encodePathParam(params["id"]), query, headers, undefined, "json");
   }
 
   /** GET /api/v1/docs/{id}: Get tenant document with strong ETag (with response status, ETag, and headers) */
@@ -277,7 +288,7 @@ export class ApiClient {
     if (this.opts.token !== undefined) {
       headers["authorization"] = "Bearer " + this.opts.token;
     }
-    return this.requestWithHeaders<doc>("GET", "/api/v1/docs/" + encodeURIComponent(String(params["id"])), query, headers, undefined, "json");
+    return this.requestWithHeaders<doc>("GET", "/api/v1/docs/" + this.encodePathParam(params["id"]), query, headers, undefined, "json");
   }
 
   /** PUT /api/v1/docs/{id}: Optimistically update document with If-Match */
@@ -290,7 +301,7 @@ export class ApiClient {
     if (this.opts.token !== undefined) {
       headers["authorization"] = "Bearer " + this.opts.token;
     }
-    return this.request<doc>("PUT", "/api/v1/docs/" + encodeURIComponent(String(params["id"])), query, headers, body, "json");
+    return this.request<doc>("PUT", "/api/v1/docs/" + this.encodePathParam(params["id"]), query, headers, body, "json");
   }
 
   /** PUT /api/v1/docs/{id}: Optimistically update document with If-Match (with response status, ETag, and headers) */
@@ -303,6 +314,6 @@ export class ApiClient {
     if (this.opts.token !== undefined) {
       headers["authorization"] = "Bearer " + this.opts.token;
     }
-    return this.requestWithHeaders<doc>("PUT", "/api/v1/docs/" + encodeURIComponent(String(params["id"])), query, headers, body, "json");
+    return this.requestWithHeaders<doc>("PUT", "/api/v1/docs/" + this.encodePathParam(params["id"]), query, headers, body, "json");
   }
 }
