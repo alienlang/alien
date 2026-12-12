@@ -636,6 +636,56 @@
         (check "chunked-tls >max-body 413" (eq (car r7) 'too-large))
         t))))
 
+;; Writes each byte chunk of a response with a brief pause to exercise split-CRLF header/chunk gather loops.
+(def- trickle-chunks-write ((fd i64) (chunks (list str))) -> bool (!io !actors)
+  (if (null chunks)
+    t
+    (progn
+      (net/acr-tcp-write-opt fd (car chunks) 1000)
+      (recv-match ((:after 5) t))
+      (trickle-chunks-write fd (cdr chunks)))))
+
+;; Serve one chunked response whose header "\r\n\r\n" and chunk-size "\r\n" are split across socket reads.
+(def- trickle-split-crlf-server ((lfd i64) (parent (pid sym))) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 2000)))
+    (if (null fd)
+      nil
+      (let ((_req (net/acr-tcp-read-opt fd 4096 1000)))
+        (trickle-chunks-write fd
+          (list "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "X-Split: ok\r"
+                "\n\r"
+                "\n5\r"
+                "\nhello\r"
+                "\n0\r"
+                "\nX-Tr: v\r"
+                "\n\r"
+                "\n"))
+        (net/acr-tcp-close fd)))
+    (send parent 'trickle-done)
+    t))
+
+;; Verify linear chunk-gather in read-header-range and read-line-crlf across split CRLF boundaries.
+(def- test-trickle-split-crlf () -> bool (!io !actors !dyn)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (error "t_hunt2b_http_te_token FAIL: trickle listen")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn trickle-split-crlf-server (list lfd (self))))
+             (resp (http/acr-http-request "127.0.0.1" port "GET" "/trickle" (map) "" 5000))
+             (_done (recv-match ('trickle-done t) ((:after 5000) nil))))
+        (net/acr-tcp-close lfd)
+        (check "trickle split-CRLF response parsed" (not (null resp)))
+        (if (null resp)
+          nil
+          (progn
+            (check "trickle split-CRLF status 200" (fx= (get resp ':status) 200))
+            (check "trickle split-CRLF header preserved" (equal (get (get resp ':headers) "x-split") "ok"))
+            (check "trickle split-CRLF chunked body preserved" (equal (get resp ':body) "hello"))))
+        t))))
+
 ;; Run malformed Transfer-Encoding response rejection, RFC 9112 Section 6.1 HTTP/1.0 regressions,
 ;; R63 strict client/parser regressions over TCP and TLS, and chunked amplification bounds.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
@@ -649,5 +699,6 @@
   (test-r63-client-tls)
   (test-chunked-amplification-caps)
   (test-chunked-caps-tls)
+  (test-trickle-split-crlf)
   (print "PASS t_hunt2b_http_te_token")
   0)

@@ -1073,6 +1073,34 @@
            (and (fx= (len data) 1500) (fx= tot 1500) (fx= cnt 1500)))
           (_ nil))))))
 
+;; Tests strict RFC 3986 section 3.2.2 IP-literal validation in Host headers (IPv6, RFC 6874 ZoneID, IPvFuture).
+(def- t-ip-literal-host ((f Tally)) -> Tally
+  (let ((ok-host (lambda ((h str)) -> bool
+                   (match (http/http-parse-request-head (cat "GET / HTTP/1.1\r\nHost: " h "\r\n\r\n"))
+                     ((res/Ok _) t)
+                     ((res/Err _) nil)))))
+    (->> f
+      (ck "ip-literal: rejects [not-an-ip]" (not (funcall ok-host "[not-an-ip]")))
+      (ck "ip-literal: rejects double :: [::1::2]" (not (funcall ok-host "[::1::2]")))
+      (ck "ip-literal: rejects 7-group IPv6 without ::" (not (funcall ok-host "[1:2:3:4:5:6:7]")))
+      (ck "ip-literal: rejects 9-group IPv6" (not (funcall ok-host "[1:2:3:4:5:6:7:8:9]")))
+      (ck "ip-literal: rejects 8-group IPv6 with ::" (not (funcall ok-host "[1:2:3:4:5:6:7::8]")))
+      (ck "ip-literal: rejects >4 hex digits" (not (funcall ok-host "[12345::1]")))
+      (ck "ip-literal: rejects bad embedded IPv4 octet" (not (funcall ok-host "[::ffff:999.0.0.1]")))
+      (ck "ip-literal: rejects leading-zero embedded IPv4" (not (funcall ok-host "[::ffff:01.2.3.4]")))
+      (ck "ip-literal: rejects malformed IPvFuture [v.1]" (not (funcall ok-host "[v.1]")))
+      (ck "ip-literal: rejects empty IPvFuture tail [v1.]" (not (funcall ok-host "[v1.]")))
+      (ck "ip-literal: rejects bad zone escape [fe80::1%20eth0]" (not (funcall ok-host "[fe80::1%20eth0]")))
+      (ck "ip-literal: rejects empty zone id [fe80::1%25]" (not (funcall ok-host "[fe80::1%25]")))
+      (ck "ip-literal: rejects sub-delim garbage [foo!$&'()*+,;=]" (not (funcall ok-host "[foo!$&'()*+,;=]")))
+      (ck "ip-literal: accepts [::]" (funcall ok-host "[::]"))
+      (ck "ip-literal: accepts [::1]:443" (funcall ok-host "[::1]:443"))
+      (ck "ip-literal: accepts [2001:db8::1]" (funcall ok-host "[2001:db8::1]"))
+      (ck "ip-literal: accepts [::ffff:192.0.2.128]" (funcall ok-host "[::ffff:192.0.2.128]"))
+      (ck "ip-literal: accepts [fe80::1%25eth0]" (funcall ok-host "[fe80::1%25eth0]"))
+      (ck "ip-literal: accepts IPvFuture [v1.a,b]" (funcall ok-host "[v1.a,b]"))
+      (ck "ip-literal: accepts IPvFuture [V1a.foo:bar]:8080" (funcall ok-host "[V1a.foo:bar]:8080")))))
+
 ;; Formats failure labels separated by newlines for readable test output.
 (def- join-fails ((xs (list str))) -> str
   (cond
@@ -1091,7 +1119,8 @@
               (t-caps-and-clamping)
               (t-audit-regressions)
               (t-r59-regressions)
-              (t-stack-safety))))
+              (t-stack-safety)
+              (t-ip-literal-host))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "http1_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

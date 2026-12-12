@@ -448,6 +448,7 @@
          (let ((st (h2parsedheaders-status ph)))
            (cond
              ((fx< st 100) (ph-fail ph "missing or invalid :status"))
+             ((fx= st 101) (ph-fail ph ":status 101 is not allowed in HTTP/2"))
              ((and (fx>= (h2parsedheaders-clen ph) 0) (or (fx< st 200) (fx= st 204)))
               (ph-fail ph "content-length forbidden on 1xx/204 response"))
              (t ph))))
