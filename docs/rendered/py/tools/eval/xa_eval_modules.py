@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 212 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 211 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2059,28 +2059,9 @@ def xae_rev_onto(acc, tail_2):
     else:
         return tail_2
 
-# Auto-promotes bare-symbol field specs naming a 0-arity module/imported/outer type, in-scope value generic
-# type parameter, or nullary builtin value type to `(<low> <Type>)` before module qualification, preserving
-# improper tails verbatim so malformed field lists stay rejected.
-def xae_mod_promote_fields(fields, typs, tpset, acc):
-    if (fields is None):
-        return reverse(acc)
-    elif (not pairp(fields)):
-        return xae_rev_onto(acc, fields)
-    else:
-        sp = head(fields)
-        bare = (symbolp(sp) and (al_bool((not (sp is None))) and al_bool((not al_eq(sp, True)))))
-        if (bare is None):
-            return xae_mod_promote_fields(tail(fields), typs, tpset, cons(sp, acc))
-        else:
-            fnm = string_downcase(str(sp))
-            ar = typs.get(fnm)
-            prom = (al_bool(al_num_eq(ar, 0)) if numberp(ar) else (True if ((fnm in tpset) and (al_len(fnm) > 0) and (not al_num_eq(al_at(fnm, 0), 33))) else xae_promotable_builtin_p(sp)))
-            return xae_mod_promote_fields(tail(fields), typs, tpset, cons(([string_to_symbol(fnm), sp] if al_truthy(prom) else sp), acc))
-
-# Rewrites ADT variant constructors and field types, auto-promoting bare 0-arity type fields before qualifying
-# variant names and field types, and keeping malformed variants and improper tails verbatim.
-def xae_mod_rw_data_vars(vars, curmod, typs, tpset, env, acc):
+# Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+# malformed variants and an improper variant tail verbatim for the expanded `data` validator.
+def xae_mod_rw_data_vars(vars, curmod, tpset, env, acc):
     if (vars is None):
         return reverse(acc)
     elif (not pairp(vars)):
@@ -2090,15 +2071,14 @@ def xae_mod_rw_data_vars(vars, curmod, typs, tpset, env, acc):
         if symbolp(v):
             vn = string_downcase(str(v))
             nv = (v if (curmod is None) else string_to_symbol((curmod + "/" + vn)))
-            return xae_mod_rw_data_vars(tail(vars), curmod, typs, tpset, env, cons(nv, acc))
+            return xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(nv, acc))
         elif pairp(v):
             vn = string_downcase(str(head(v)))
             nv = (head(v) if (curmod is None) else string_to_symbol((curmod + "/" + vn)))
-            fspecs = xae_mod_promote_fields(tail(v), typs, tpset, None)
-            rfs = xae_mod_rw_struct_fields(fspecs, tpset, env, None)
-            return xae_mod_rw_data_vars(tail(vars), curmod, typs, tpset, env, cons(cons(nv, rfs), acc))
+            rfs = xae_mod_rw_struct_fields(tail(v), tpset, env, None)
+            return xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc))
         else:
-            return xae_mod_rw_data_vars(tail(vars), curmod, typs, tpset, env, cons(v, acc))
+            return xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(v, acc))
 
 # Qualifies a bare or generic struct/data header type name with the enclosing module prefix.
 def xae_mod_rw_top_hdr(hdr, curmod):
@@ -2507,8 +2487,7 @@ def xae_mod_rw_top_list_u(outer_types, forms, env, stk, acc):
                 _pchk = (True if al_truthy(xae_proper_list_p(f)) else xae_raise("Struct error: malformed struct form"))
                 tpset = xae_tparam_set(al_at(hinfo, 2), {})
                 typs = map_merge(outer_types, xae_mod_all_types_map(env))
-                fields0 = xae_mod_raw_struct_fields(tail(tail(f)), tpset, typs)
-                fields = xae_mod_promote_fields(fields0, typs, tpset, None)
+                fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, typs)
                 qname = (al_at(hinfo, 0) if (curmod is None) else (curmod + "/" + al_at(hinfo, 0)))
                 _fchk = xae_validate_fields(fields, "Struct error", qname, {})
                 nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod)
@@ -2517,9 +2496,8 @@ def xae_mod_rw_top_list_u(outer_types, forms, env, stk, acc):
             elif al_equal(hn, "data"):
                 hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
                 tpset = xae_tparam_set(al_at(hinfo, 2), {})
-                typs = map_merge(outer_types, xae_mod_all_types_map(env))
                 nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod)
-                nvs = xae_mod_rw_data_vars(tail(tail(f)), curmod, typs, tpset, env, None)
+                nvs = xae_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None)
                 return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             elif al_equal(hn, "type"):
                 if (not al_num_eq(xae_proper_list_len_loop(f, 0), 3)):

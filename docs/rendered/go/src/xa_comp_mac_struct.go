@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 102 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1825,77 +1825,6 @@ func xaMacValidateFields(fields any, pfx any, ctx any, seen any) any {
 	}
 }
 
-// Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
-// excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
-func xaMacPromotableBuiltinP(s any) any {
-	return alAnd(
-		alOr(xaBuiltinTypeNameP(s), func() any { return xaNumericTypeNameP(s) }),
-		func() any {
-			return (xaStrIn(
-				s,
-				"type",
-				"module",
-				"import",
-				"struct",
-				"data",
-				"values",
-				"_",
-				"t",
-				"nil",
-				"?",
-				"tuple",
-				"or",
-				"record",
-				"dyn",
-			) == nil)
-		},
-	)
-}
-
-// Opus-R479 / Neon-R479b: Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type
-// (newtype, struct, data, or type alias), an in-scope value generic type parameter, or a nullary builtin value
-// type to the equivalent `(name type)` spec with the lowercase type as the field name. A bare-symbol spec in
-// `(struct Box (OrderId))`, `(data MyBox (B OrderId))` or `(data (Box a) (B a))` otherwise reads as the FIELD
-// NAME with NO type annotation, so the generated constructor's parameter `(def mkbox (OrderId) ...)` accepts
-// ANY value and a later read casts into `OrderId` under gradual typing - a silent newtype forgery
-// (`(take (B 42))` of the sort R434 sealed for `apply`). Form-head keywords, compound-only type constructors,
-// parameterized (arity > 0) declared types, and non-type names keep their untyped field meaning, and improper
-// field-list tails are preserved verbatim so `xa-mac-validate-fields` still rejects malformed dotted lists.
-func xaMacRewriteFieldsTypePromote(fields any, stbl any, tpset any, acc any) any {
-	if (fields == nil) {
-		return reverse(acc)
-	} else if (!pairp(fields)) {
-		return xaRevPrepend(acc, fields)
-	} else {
-		sp := alHead(fields)
-		bare := (symbolp(sp) && (!(sp == nil)) && (!(alEq(sp, true))))
-		if (bare == nil) {
-			return xaMacRewriteFieldsTypePromote(alTail(fields), stbl, tpset, alCons(sp, acc))
-		} else {
-			fnm := stringDowncase(alStr(sp))
-			td := xaAvlGet(alCat("__typ_decl:", fnm), stbl)
-			nt := func() any { if (td == nil) { return xaAvlGet(alCat(" ?ntmeta:", fnm), stbl) }; return nil }()
-			prom := func() any {
-				if (!(td == nil)) {
-					return alEqual(nth(1, alTail(td)), 0)
-				} else if (!(nt == nil)) {
-					return alEqual(nth(1, alTail(nt)), 0)
-				} else if ((!(xaSbHasP(fnm, tpset) == nil)) && (alLen(fnm) > 0) && (!(alEqual(alAt(fnm, 0), 33)))) {
-					return true
-				} else {
-					return xaMacPromotableBuiltinP(fnm)
-				}
-			}()
-			return xaMacRewriteFieldsTypePromote(
-				alTail(fields),
-				stbl,
-				tpset,
-				alCons(func() any { if alTruthy(prom) { return []any{alSym(fnm), sp} }; return sp }(), acc),
-			)
-		}
-	}
-}
-
 // Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 func xaMacDataBuildVmetaIn(tname any, vars any, base any, idx any, acc any, racc any, stbl any, tpset any) any {
 	if (vars == nil) {
@@ -1913,8 +1842,7 @@ func xaMacDataBuildVmetaIn(tname any, vars any, base any, idx any, acc any, racc
 			if alTruthy(xaStrIn(vname, "nil", "t", "_", "record", ":")) {
 				panic(alCat("Data error: reserved variant name ", vname))
 			} else {
-				fspecs0 := func() any { if pairp(v) { return alTail(v) }; return nil }()
-				fspecs := xaMacRewriteFieldsTypePromote(fspecs0, stbl, tpset, nil)
+				fspecs := func() any { if pairp(v) { return alTail(v) }; return nil }()
 				_fchk := xaMacValidateFields(fspecs, "Data error", alCat(tname, alCat("/", vname)), nil)
 				fnames := xaMacStructFnames(fspecs, nil)
 				ftypes := xaMacStructFtypesIn(fspecs, stbl, tpset, nil)
@@ -2137,8 +2065,7 @@ func xaMacCollectBodies(forms any, stbl any) any {
 				ntparams := nth(1, hinfo)
 				tparams := nth(2, hinfo)
 				tpset := xaStrListToAvl(tparams, nil)
-				fields0 := xaMacStructFieldsInWith(f, stbl, tpset)
-				fields := xaMacRewriteFieldsTypePromote(fields0, stbl, tpset, nil)
+				fields := xaMacStructFieldsInWith(f, stbl, tpset)
 				_fchk := xaMacValidateFields(fields, "Struct error", nstr, nil)
 				ftypes := xaMacStructFtypesIn(fields, stbl, tpset, nil)
 				isf64raw := alAnd(alEqual(ntparams, 0), func() any { return xaTypAllF64FieldsP(ftypes) })
@@ -2361,8 +2288,7 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 	tparams := nth(2, hinfo)
 	tpsyms := func() any { if pairp(hdr) { return alTail(hdr) }; return nil }()
 	tpset := xaStrListToAvl(tparams, nil)
-	fields0 := xaMacStructFieldsInWith(form, stbl, tpset)
-	fields := xaMacRewriteFieldsTypePromote(fields0, stbl, tpset, nil)
+	fields := xaMacStructFieldsInWith(form, stbl, tpset)
 	tag := alSym(alCat("__struct_", nstr))
 	nf := xaListLen(fields)
 	fnames := xaMacStructFnames(fields, nil)
@@ -2494,8 +2420,7 @@ func xaMacDataExpandVars(vars any, tsym any, tpsyms any, base any, idx any, tpse
 	} else {
 		v := alHead(vars)
 		vname := func() any { if symbolp(v) { return stringDowncase(alStr(v)) }; return stringDowncase(alStr(alHead(v))) }()
-		fspecs0 := func() any { if symbolp(v) { return nil }; return alTail(v) }()
-		fspecs := xaMacRewriteFieldsTypePromote(fspecs0, stbl, tpset, nil)
+		fspecs := func() any { if symbolp(v) { return nil }; return alTail(v) }()
 		tagk := (base + idx)
 		m := xaListLen(fspecs)
 		fnames := xaMacStructFnames(fspecs, nil)

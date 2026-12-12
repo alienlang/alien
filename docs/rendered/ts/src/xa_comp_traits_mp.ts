@@ -2727,18 +2727,15 @@ export function xaTrmpRwGeneric(hn: unknown, args: unknown, tys: unknown, tps: u
   if (al_truthy(xaTrAbsP(tps))) {
     const _en = xaTrChkEntail(cps, tyargs, tps, ctx, hn);
     const _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn);
-    const econs = xaNthSafe(14n, g);
-    const esig = ((econs === null) ? null : xaTrefGenSigma(econs, benv, tps, ctx, null));
-    const rty1 = (((rty === null) || (esig === null)) ? rty : xaTrefSubst(rty, esig));
     const call = xaTrefWrapCharge(xaTrefGenCharge(g, benv, tps, ctx), cons(stringToSymbol(xaTrChkName(hn)), args));
     const needTy = (
-      al_truthy(rty1)
+      al_truthy(rty)
         ? (
           al_truthy(nth(3n, g))
             ? (
-              (!(pairp(rty1) && symbolp(head(rty1)) && al_equal(stringDowncase(al_str(head(rty1))), "values")))
+              (!(pairp(rty) && symbolp(head(rty)) && al_equal(stringDowncase(al_str(head(rty))), "values")))
                 ? (
-                  al_truthy(xaTrmpSkolemsBoundP([rty1], tps))
+                  al_truthy(xaTrmpSkolemsBoundP([rty], tps))
                     ? al_or(
                       xaTratHasProjP(nth(4n, g), ctx),
                       () => al_bool((!(xaTrmpRetOnlySet(nth(10n, g), xaTrmpPtys(ps, null), ctx, null) === null)))
@@ -2751,22 +2748,14 @@ export function xaTrmpRwGeneric(hn: unknown, args: unknown, tys: unknown, tps: u
         )
         : null
     );
-    return [(al_truthy(needTy) ? [sym("__xa_uniq"), null, call, [sym("quote"), rty1]] : call), rty1, st];
+    return [(al_truthy(needTy) ? [sym("__xa_uniq"), null, call, [sym("quote"), rty]] : call), rty, st];
   } else {
     const idents = xaTrCpIdents(tyargs, cps, hn, null);
     const _im = xaTrChkImpls(cps, tyargs, ctx);
     const _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn);
-    const effenv = xaTrefSpecEffenv(
-      xaNthSafe(14n, g),
-      xaTrefBangNames(nth(11n, g), null),
-      xaTrmpSpecEnv(tyenv, ctx),
-      hn,
-      ctx
-    );
-    const rty1 = (((rty === null) || (effenv === null)) ? rty : xaTrefSubst(rty, effenv));
     const spec = xaTrSpecName(hn, xaTrCpComps(tyargs, cps, hn, null));
     const st1 = xaTrEnqueue(hn, spec, idents, tyargs, null, xaTrxuGenOwner(hn, ctx), st);
-    return [cons(stringToSymbol(spec), args), rty1, st1];
+    return [cons(stringToSymbol(spec), args), rty, st1];
   }
 }
 

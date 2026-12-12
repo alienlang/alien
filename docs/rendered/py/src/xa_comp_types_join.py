@@ -244,8 +244,8 @@ def xa_gtyp_join_strs(d1, d2):
     elif ((al_equal(s1, "pair") and al_equal(s2, "list")) or
         (al_equal(s2, "pair") and al_equal(s1, "list"))):
         return "list"
-    elif ((al_equal(s1, "vec") and al_truthy(xa_typ_is_struct_p(s2)) and (xa_trdyn_cty_name(s2) is None)) or
-        (al_equal(s2, "vec") and al_truthy(xa_typ_is_struct_p(s1)) and (xa_trdyn_cty_name(s1) is None))):
+    elif ((al_equal(s1, "vec") and al_truthy(xa_typ_is_struct_p(s2))) or
+        (al_equal(s2, "vec") and al_truthy(xa_typ_is_struct_p(s1)))):
         return "vec"
     else:
         return None

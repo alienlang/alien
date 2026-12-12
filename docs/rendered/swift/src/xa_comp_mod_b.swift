@@ -2782,12 +2782,12 @@ private func xaUmacDeclCandP(_ s: Any?, _ n: Int64) -> Bool {
     }
 }
 
-/// Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
-private func xaUmacPsSym(_ x: Any?, _ fl: Int64) -> Int64 {
+/// Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
+private func xaUmacPsSym(_ x: Any?, _ inQ: Any?, _ fl: Int64) -> Int64 {
     let s = String(x)
     let n = Int64(s.count)
     if (n >= 2 && s[0] == 95 && s[1] == 95) {
-        let fl1 = fl | 2
+        let fl1 = (inQ != nil ? fl : fl | 2)
         if (n >= 7 &&
             s[4] == 95 &&
             ({
@@ -2805,19 +2805,23 @@ private func xaUmacPsSym(_ x: Any?, _ fl: Int64) -> Int64 {
 }
 
 /// Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
-/// (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
-/// heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
-private func xaUmacPsWalk(_ x: Any?, _ isHd: Any?, _ stk: Any?, _ fl: Int64) -> Int64 {
+/// (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+/// `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+/// atoms from masking subsequent elements.
+private func xaUmacPsWalk(_ x: Any?, _ inQ: Any?, _ isHd: Any?, _ stk: Any?, _ fl: Int64) -> Int64 {
     if pairp(x) {
         let hd = x.0
         let tl = x.1
-        if pairp(hd) {
+        if (isHd != nil && !(inQ != nil) && hd == "quote") {
+            return xaUmacPsWalk(tl, true, nil, stk, fl)
+        } else if pairp(hd) {
             let hd0 = hd.0
+            let isQ = (!(inQ != nil) && hd0 == "quote")
             let fl1 = ({
-                if (symbolp(hd0) && hd0 != nil) {
+                if (!(inQ != nil) && !(isQ != nil) && symbolp(hd0) && hd0 != nil) {
                     let s = String(hd0)
                     let n = Int64(s.count)
-                    let fl0 = xaUmacPsSym(hd0, fl)
+                    let fl0 = xaUmacPsSym(hd0, nil, fl)
                     if xaUmacDeclCandP(s, n) {
                         return fl0 | 4
                     } else {
@@ -2827,39 +2831,44 @@ private func xaUmacPsWalk(_ x: Any?, _ isHd: Any?, _ stk: Any?, _ fl: Int64) -> 
                     return fl
                 }
             }())
-            return xaUmacPsWalk(
-                (symbolp(hd0) ? hd.1 : hd),
-                !symbolp(hd0),
-                (tl == nil ? stk : ((tl, nil), stk)),
-                fl1
-            )
+            if isQ != nil {
+                return xaUmacPsWalk(hd.1, true, nil, (tl == nil ? stk : ([tl, nil, nil], stk)), fl1)
+            } else {
+                return xaUmacPsWalk(
+                    ((!(inQ != nil) && symbolp(hd0)) ? hd.1 : hd),
+                    inQ,
+                    !(!(inQ != nil) && symbolp(hd0)),
+                    (tl == nil ? stk : ([tl, inQ, nil], stk)),
+                    fl1
+                )
+            }
         } else if (symbolp(hd) && hd != nil) {
-            let fl0 = xaUmacPsSym(hd, fl)
-            let fl1 = ((isHd != nil && xaUmacDeclCandP(String(hd), Int64(String(hd).count))) ? fl0 | 4 : fl0)
-            return xaUmacPsWalk(tl, nil, stk, fl1)
+            let fl0 = xaUmacPsSym(hd, inQ, fl)
+            let fl1 = ((isHd != nil && !(inQ != nil) && xaUmacDeclCandP(String(hd), Int64(String(hd).count))) ? fl0 | 4 : fl0)
+            return xaUmacPsWalk(tl, inQ, nil, stk, fl1)
         } else if vecp(hd) {
-            return xaUmacPsWalk(tl, nil, xaUmacPushVecQ(hd, 0, Int64(hd.count), stk), fl | 1)
+            return xaUmacPsWalk(tl, inQ, nil, xaUmacPushVecQ(hd, 0, Int64(hd.count), inQ, stk), fl | 1)
         } else if f64p(hd) {
-            return xaUmacPsWalk(tl, nil, stk, fl | 1)
+            return xaUmacPsWalk(tl, inQ, nil, stk, fl | 1)
         } else {
-            return xaUmacPsWalk(tl, nil, stk, fl)
+            return xaUmacPsWalk(tl, inQ, nil, stk, fl)
         }
     } else if (symbolp(x) && x != nil) {
-        let fl1 = xaUmacPsSym(x, fl)
+        let fl1 = xaUmacPsSym(x, inQ, fl)
         if stk == nil {
             return fl1
         } else {
             let it = stk.0
-            return xaUmacPsWalk(it.0, it.1, stk.1, fl1)
+            return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), stk.1, fl1)
         }
     } else if vecp(x) {
-        let s1 = xaUmacPushVecQ(x, 0, Int64(x.count), stk)
+        let s1 = xaUmacPushVecQ(x, 0, Int64(x.count), inQ, stk)
         let fl1 = fl | 1
         if s1 == nil {
             return fl1
         } else {
             let it = s1.0
-            return xaUmacPsWalk(it.0, it.1, s1.1, fl1)
+            return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), s1.1, fl1)
         }
     } else if f64p(x) {
         let fl1 = fl | 1
@@ -2867,29 +2876,29 @@ private func xaUmacPsWalk(_ x: Any?, _ isHd: Any?, _ stk: Any?, _ fl: Int64) -> 
             return fl1
         } else {
             let it = stk.0
-            return xaUmacPsWalk(it.0, it.1, stk.1, fl1)
+            return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), stk.1, fl1)
         }
     } else if stk == nil {
         return fl
     } else {
         let it = stk.0
-        return xaUmacPsWalk(it.0, it.1, stk.1, fl)
+        return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), stk.1, fl)
     }
 }
 
-/// Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`.
-private func xaUmacPushVecQ(_ v: Any?, _ i: Int64, _ n: Int64, _ stk: Any?) -> Any? {
+/// Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
+private func xaUmacPushVecQ(_ v: Any?, _ i: Int64, _ n: Int64, _ inQ: Any?, _ stk: Any?) -> Any? {
     if i >= n {
         return stk
     } else {
-        return xaUmacPushVecQ(v, i + 1, n, ((v[i], true), stk))
+        return xaUmacPushVecQ(v, i + 1, n, inQ, ([v[i], inQ, true], stk))
     }
 }
 
 /// Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
 private func xaUmacPrescanTopStk(_ forms: Any?, _ inMod: Any?, _ stk: Any?, _ fl: Int64) -> Int64 {
     if !pairp(forms) {
-        let fl1 = (forms == nil ? fl : xaUmacPsWalk(forms, true, nil, fl))
+        let fl1 = (forms == nil ? fl : xaUmacPsWalk(forms, nil, true, nil, fl))
         if stk == nil {
             return fl1
         } else {
@@ -2902,8 +2911,10 @@ private func xaUmacPrescanTopStk(_ forms: Any?, _ inMod: Any?, _ stk: Any?, _ fl
             let hd = f.0
             let s = String(hd)
             let n = Int64(s.count)
-            let fl0 = xaUmacPsSym(hd, fl)
-            if (n == 6 &&
+            let fl0 = xaUmacPsSym(hd, nil, fl)
+            if hd == "quote" {
+                return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, true, nil, nil, fl0))
+            } else if (n == 6 &&
                 ({
                     let c0 = s[0]
                     return (c0 == 109 || c0 == 77)
@@ -2911,9 +2922,9 @@ private func xaUmacPrescanTopStk(_ forms: Any?, _ inMod: Any?, _ stk: Any?, _ fl
                 stringDowncase(s) == "module") {
                 let fl1 = (inMod != nil ? fl0 | 12 : fl0 | 8)
                 if (!(inMod != nil) && pairp(f.1)) {
-                    return xaUmacPrescanTopStk(f.1.1, true, ((rem, nil), stk), xaUmacPsWalk(f.1.0, true, nil, fl1))
+                    return xaUmacPrescanTopStk(f.1.1, true, ((rem, nil), stk), xaUmacPsWalk(f.1.0, nil, true, nil, fl1))
                 } else {
-                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, nil, nil, fl1))
+                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, nil, nil, nil, fl1))
                 }
             } else if (n == 6 &&
                 ({
@@ -2921,16 +2932,16 @@ private func xaUmacPrescanTopStk(_ forms: Any?, _ inMod: Any?, _ stk: Any?, _ fl
                     return (c0 == 105 || c0 == 73)
                 }()) &&
                 stringDowncase(s) == "import") {
-                return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, nil, nil, fl0 | 8))
+                return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, nil, nil, nil, fl0 | 8))
             } else if xaUmacDeclCandP(s, n) {
                 let low = stringDowncase(s)
                 let fl1 = (xaNtHeadAnyP(low) != nil ? fl0 | 16 : fl0)
-                return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, nil, nil, fl1))
+                return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, nil, nil, nil, fl1))
             } else {
-                return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, nil, nil, fl0))
+                return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.1, nil, nil, nil, fl0))
             }
         } else {
-            return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, true, nil, fl))
+            return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, nil, true, nil, fl))
         }
     }
 }

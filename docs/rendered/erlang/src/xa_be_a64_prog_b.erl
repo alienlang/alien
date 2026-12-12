@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 156 fns, 0 structs | 9 effectful]
+% [Alien pure view (erlang) | 170 fns, 0 structs | 9 effectful]
 -module(alien_mod).
--export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_elf_eval/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err_opt/9, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_2/4, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_fpr_ok_p/1, xa_be_a64_leaf_fread_p/2, xa_be_a64_leaf_freads_p/3, xa_be_a64_leaf_ftransfer/9, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone_fp/7, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_clone_try/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_a64_media_leaf_ir/2]).
+-export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_elf_eval/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err_opt/9, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_2/4, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_fpr_ok_p/1, xa_be_a64_leaf_fread_p/2, xa_be_a64_leaf_freads_p/3, xa_be_a64_leaf_ftransfer/9, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone_fp/7, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out/7, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers_opt/2, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
 
 %% Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 xa_be_a64_trampoline_ir() ->
@@ -3755,8 +3755,9 @@ xa_be_a64_leaf_index(Funcs, Irs, Idx) ->
             )
     end.
 
-%% Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx, or nil.
-xa_be_a64_leaf_clone_try(D, Flbl, Idx) ->
+%% Keep the ordinary trampoline unless both independent proofs pass. Only
+%% --lib object callers supply an index; static callbacks never use this path.
+xa_be_a64_leaf_tramp(D, Flbl, Idx, General) ->
     Hit = case (Idx =:= nil orelse Idx =:= []) of
         true -> nil;
         false -> maps:get(Flbl, Idx, nil)
@@ -3771,14 +3772,18 @@ xa_be_a64_leaf_clone_try(D, Flbl, Idx) ->
     end,
     OkHdr = case (is_list(Hit) andalso Hit =/= []) of
         true ->
-            case al_truthy(xa_be_a64_leaf_sig_ok_p(Ps, Rt, 0)) of
+            case (al_car(General) =:= [lbl, CSym]) of
                 true ->
-                    (string:lowercase(al_str(xa_air_fn_name(al_car(Hit)))) =:= string:lowercase(al_str(xa_ffi_exp_alien_fn(D))));
+                    case al_truthy(xa_be_a64_leaf_sig_ok_p(Ps, Rt, 0)) of
+                        true ->
+                            (string:lowercase(al_str(xa_air_fn_name(al_car(Hit)))) =:= string:lowercase(al_str(xa_ffi_exp_alien_fn(D))));
+                        false -> nil
+                    end;
                 false -> nil
             end;
         false -> nil
     end,
-    case (not al_truthy(OkHdr)) of
+    Clone = case (not al_truthy(OkHdr)) of
         true -> nil;
         false -> case al_truthy(HasF64) of
             true -> Lfn = xa_be_leaf_unbox_air(al_car(Hit), Ps, Rt),
@@ -3798,18 +3803,10 @@ xa_be_a64_leaf_clone_try(D, Flbl, Idx) ->
                 false -> nil
             end
         end
-    end.
-
-%% Keep the ordinary trampoline unless both independent proofs pass.
-xa_be_a64_leaf_tramp(D, Flbl, Idx, General) ->
-    Clone = case ((is_list(General) andalso General =/= []) andalso
-        (al_car(General) =:= [lbl, xa_ffi_exp_c_sym(D)])) of
-        true -> xa_be_a64_leaf_clone_try(D, Flbl, Idx);
-        false -> nil
     end,
     case (Clone =:= nil orelse Clone =:= []) of
         true -> General;
-        false -> xa_be_a64_leaf_entry(xa_ffi_exp_c_sym(D), xa_ffi_exp_params(D), Clone, General)
+        false -> xa_be_a64_leaf_entry(CSym, Ps, Clone, General)
     end.
 
 %% Common entry shape for MIR mutation cases, with a genuinely dead failure block.
@@ -4038,6 +4035,410 @@ xa_be_a64_leaf_selftest() ->
         0
     ),
     ("OK " ++ al_str(al_wrap((Nm + Na)))).
+
+%% Emit an AArch64 C-ABI entry trampoline using target-default LSE (Darwin/iOS-sim on, else LL/SC).
+xa_be_a64_emit_c_tramp_core(CSym, AlienFn, Params, RetTy, LibP, TgtDesc) ->
+    LseP = ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso
+        ((xa_tgt_os(TgtDesc) =:= "darwin") orelse (xa_tgt_os(TgtDesc) =:= "ios-sim"))),
+    xa_be_a64_emit_c_tramp_core_lse(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP).
+
+%% Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR label, LSE toggle, and outlining toggle.
+xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, LibP, LseP, OutP) ->
+    CSym = xa_ffi_exp_c_sym(ExportDecl),
+    AlienFn = case is_list(AlienFnLbl) of
+        true -> AlienFnLbl;
+        false -> al_str(xa_ffi_exp_alien_fn(ExportDecl))
+    end,
+    Params = xa_ffi_exp_params(ExportDecl),
+    RetTy = xa_ffi_exp_ret(ExportDecl),
+    OnErr = xa_ffi_exp_on_error(ExportDecl),
+    xa_be_a64_emit_c_tramp_core_lse_err_opt(
+        CSym,
+        AlienFn,
+        Params,
+        RetTy,
+        LibP,
+        TgtDesc,
+        LseP,
+        OnErr,
+        OutP
+    ).
+
+%% Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
+xa_be_a64_emit_export_c_tramp_lbl_opts_lse(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, LibP, LseP) ->
+    xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(
+        ExportDecl,
+        LibPfx,
+        TgtDesc,
+        AlienFnLbl,
+        LibP,
+        LseP,
+        nil
+    ).
+
+%% Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
+xa_be_a64_emit_export_c_tramp_lbl_opts(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, LibP) ->
+    LseP = ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso
+        ((xa_tgt_os(TgtDesc) =:= "darwin") orelse (xa_tgt_os(TgtDesc) =:= "ios-sim"))),
+    xa_be_a64_emit_export_c_tramp_lbl_opts_lse(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, LibP, LseP).
+
+%% Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl (defaults to --lib mode).
+xa_be_a64_emit_export_c_tramp_lbl(ExportDecl, LibPfx, TgtDesc, AlienFnLbl) ->
+    xa_be_a64_emit_export_c_tramp_lbl_opts(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, true).
+
+%% Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors.
+xa_be_a64_emit_callback_tramps_loop(Cbs, LibP, TgtDesc, FnLblMap, LseP, Acc) ->
+    case (Cbs =:= nil orelse Cbs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Cb = al_car(Cbs),
+            CbLbl = al_nth(0, Cb),
+            Afn = al_nth(1, Cb),
+            Params = al_nth(2, Cb),
+            RetTy = al_nth(3, Cb),
+            K = string:lowercase(al_str(Afn)),
+            Hit = case (FnLblMap =:= nil orelse FnLblMap =:= []) of
+                true -> nil;
+                false -> xa_sb_get(K, FnLblMap)
+            end,
+            Flbl = case (Hit =:= nil orelse Hit =:= []) of
+                true -> xa_be_a64_fn_lbl(K, FnLblMap);
+                false -> al_car(al_cdr(Hit))
+            end,
+            Tir = xa_be_a64_emit_c_tramp_core_lse(CbLbl, Flbl, Params, RetTy, LibP, TgtDesc, LseP),
+            xa_be_a64_emit_callback_tramps_loop(
+                al_cdr(Cbs),
+                LibP,
+                TgtDesc,
+                FnLblMap,
+                LseP,
+                xa_rev_prepend(Tir, Acc)
+            )
+    end.
+
+%% Emit AArch64 static internal-linkage C-ABI callback trampolines with explicit LSE toggle.
+xa_be_a64_emit_callback_tramps_lse(Cbs, LibP, TgtDesc, FnLblMap, LseP) ->
+    xa_be_a64_emit_callback_tramps_loop(Cbs, LibP, TgtDesc, FnLblMap, LseP, nil).
+
+%% Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors.
+xa_be_a64_emit_callback_tramps(Cbs, LibP, TgtDesc, FnLblMap) ->
+    LseP = ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso
+        ((xa_tgt_os(TgtDesc) =:= "darwin") orelse (xa_tgt_os(TgtDesc) =:= "ios-sim"))),
+    xa_be_a64_emit_callback_tramps_loop(Cbs, LibP, TgtDesc, FnLblMap, LseP, nil).
+
+%% Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly.
+xa_be_a64_emit_export_c_tramp(ExportDecl, LibPfx, TgtDesc) ->
+    xa_be_a64_emit_export_c_tramp_lbl(
+        ExportDecl,
+        LibPfx,
+        TgtDesc,
+        al_str(xa_ffi_exp_alien_fn(ExportDecl))
+    ).
+
+%% Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+xa_be_a64_emit_lib_lifecycle_wrappers_opt(LibPfx, EbP) ->
+    Pfx = case is_list(LibPfx) of
+        true -> LibPfx;
+        false -> ""
+    end,
+    SavedRegs = xa_append_fast([al_cons(29, 32), al_cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, nil)),
+    FrameSz = 128,
+    A0 = [[lbl, "rt_lib_run_init_on_tc"]],
+    A1 = begin
+        _Th1 = A0,
+        _Th2 = xa_be_a64_emit_add_off_onto(31, 31, al_wrap((0 - FrameSz)), 17, _Th1),
+        _Th3 = xa_be_a64_tramp_save_regs(x, SavedRegs, _Th2),
+        _Th4 = al_cons(['mov-rr', 28, 0], _Th3),
+        _Th5 = xa_be_a64_emit_load_off_onto(x, 27, 28, 70016, 17, _Th4),
+        _Th6 = xa_be_a64_emit_load_off_onto(x, 26, 28, 70024, 17, _Th5),
+        _Th7 = al_cons([movz, 19, 7, 0], _Th6),
+        _Th8 = al_cons([movz, 20, 7, 0], _Th7),
+        _Th9 = al_cons([movz, 21, 7, 0], _Th8),
+        _Th10 = al_cons([movz, 22, 7, 0], _Th9),
+        _Th11 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, _Th10),
+        _Th12 = al_cons(['str-x', 31, 29, 0], _Th11),
+        _Th13 = al_cons(['stur-x', 31, 29, -8], _Th12),
+        _Th14 = xa_be_a64_emit_store_off_onto(x, 29, 28, 344, 17, _Th13),
+        _Th15 = al_cons(['add-i', 16, 31, 0], _Th14),
+        _Th16 = xa_be_a64_emit_store_off_onto(x, 16, 28, 352, 17, _Th15),
+        _Th17 = al_cons(['adr-lbl', 16, ".Lrt_a64_init_catch"], _Th16),
+        _Th18 = xa_be_a64_emit_store_off_onto(x, 16, 28, 360, 17, _Th17),
+        _Th19 = al_cons([movz, 16, 3, 0], _Th18),
+        _Th20 = xa_be_a64_emit_store_off_onto(x, 16, 28, 320, 17, _Th19),
+        _Th21 = al_cons([bl, "rt_lib_init_globals_on_tc"], _Th20),
+        _Th22 = xa_be_a64_emit_store_off_onto(x, 27, 28, 70016, 17, _Th21),
+        _Th23 = xa_be_a64_emit_store_off_onto(x, 26, 28, 70024, 17, _Th22),
+        _Th24 = al_cons([movz, 0, 0, 0], _Th23),
+        _Th25 = al_cons([b, ".Lrt_a64_init_done"], _Th24),
+        _Th26 = al_cons([lbl, ".Lrt_a64_init_catch"], _Th25),
+        _Th27 = al_cons([movz, 19, 7, 0], _Th26),
+        _Th28 = al_cons([movz, 20, 7, 0], _Th27),
+        _Th29 = al_cons([movz, 21, 7, 0], _Th28),
+        _Th30 = al_cons([movz, 22, 7, 0], _Th29),
+        _Th31 = xa_be_a64_emit_load_off_onto(x, 29, 28, 344, 17, _Th30),
+        _Th32 = xa_be_a64_emit_load_off_onto(x, 16, 28, 352, 17, _Th31),
+        _Th33 = al_cons(['add-i', 31, 16, 0], _Th32),
+        _Th34 = al_cons([bl, "rt_ffi_set_last_err_val"], _Th33),
+        _Th35 = al_cons([movz, 0, 0, 0], _Th34),
+        _Th36 = al_cons([bl, "rt_ffi_cleanup_unwind"], _Th35),
+        _Th37 = xa_be_a64_emit_store_off_onto(x, 27, 28, 70016, 17, _Th36),
+        _Th38 = xa_be_a64_emit_store_off_onto(x, 26, 28, 70024, 17, _Th37),
+        _Th39 = al_cons([movn, 0, 0, 0], _Th38),
+        _Th40 = al_cons([lbl, ".Lrt_a64_init_done"], _Th39),
+        _Th41 = xa_be_a64_tramp_load_regs(x, SavedRegs, _Th40),
+        _Th42 = xa_be_a64_emit_add_off_onto(31, 31, FrameSz, 17, _Th41),
+        al_cons([ret], _Th42)
+    end,
+    xa_append_fast(
+        [
+            [lbl, (Pfx ++ "alien_abi_version")],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, (Pfx ++ "alien_lib_init")],
+            [b, "rt_lib_init"],
+            [lbl, (Pfx ++ "alien_lib_thread_detach")],
+            [b, "rt_lib_thread_detach"],
+            [lbl, (Pfx ++ "alien_lib_shutdown")],
+            [b, "rt_lib_shutdown"],
+            [lbl, (Pfx ++ "alien_last_error")],
+            [b, "rt_lib_last_error"]
+        ],
+        xa_append_fast(
+            case al_truthy(EbP) of
+                true ->
+                    [
+                        [lbl, (Pfx ++ "alien_ext_bytes_registry_init")],
+                        [b, "rt_lib_ext_bytes_registry_init"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_bind_registry")],
+                        [b, "rt_lib_ext_bytes_bind_registry"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_disable_host_reg")],
+                        [b, "rt_lib_ext_bytes_disable_host_reg"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_set_va_cap")],
+                        [b, "rt_lib_ext_bytes_set_va_cap"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_va_reserve")],
+                        [b, "rt_lib_ext_bytes_va_reserve"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_va_release")],
+                        [b, "rt_lib_ext_bytes_va_release"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_va_quarantine_raw")],
+                        [b, "rt_lib_ext_bytes_va_quarantine_raw"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_register")],
+                        [b, "rt_lib_ext_bytes_register"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_pin")],
+                        [b, "rt_lib_ext_bytes_pin"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_unpin")],
+                        [b, "rt_lib_ext_bytes_unpin"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_revoke")],
+                        [b, "rt_lib_ext_bytes_revoke"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_force_revoke_tag")],
+                        [b, "rt_lib_ext_bytes_force_revoke_tag"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_force_revoke_thread")],
+                        [b, "rt_lib_ext_bytes_force_revoke_thread"]
+                    ];
+                false -> nil
+            end,
+            lists:reverse(A1)
+        )
+    ).
+
+%% Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+xa_be_a64_emit_lib_lifecycle_wrappers(LibPfx) ->
+    xa_be_a64_emit_lib_lifecycle_wrappers_opt(LibPfx, true).
+
+%% Emit the C-ABI `rt_thr_pthread_start(desc)` start routine for Linux --lib/.o runtime threads created with
+%% pthread_create: desc is the {entry, arg, tc, 0} block from rt_pal_spawn_thread. Saves x19..x30 and d8..d15, installs
+%% x28 = tc (TPIDR_EL0 stays glibc's thread pointer), loads hp/hl, defaults the stack guard, scrubs the root registers,
+%% runs entry(arg) with x29 = 0, restores, and returns NULL so the thread exits through glibc and stays joinable.
+xa_be_a64_emit_pthread_start_tramp() ->
+    Gprs = xa_append_fast([al_cons(29, 0), al_cons(30, 8)], xa_be_a64_tramp_reg_pairs(19, 28, 16, nil)),
+    Fprs = xa_be_a64_tramp_reg_pairs(8, 15, 96, nil),
+    A0 = [[lbl, "rt_thr_pthread_start"]],
+    A1 = begin
+        _Th1 = A0,
+        _Th2 = xa_be_a64_emit_add_off_onto(31, 31, -176, 17, _Th1),
+        _Th3 = xa_be_a64_tramp_save_regs(x, Gprs, _Th2),
+        _Th4 = xa_be_a64_tramp_save_regs(d, Fprs, _Th3),
+        _Th5 = al_cons(['str-x', 0, 31, 160], _Th4),
+        _Th6 = al_cons(['ldr-x', 28, 0, 16], _Th5),
+        _Th7 = al_cons(['str-x', 28, 28, 0], _Th6),
+        _Th8 = al_cons(['ldr-x', 27, 28, 16], _Th7),
+        _Th9 = al_cons(['ldr-x', 26, 28, 24], _Th8),
+        _Th10 = al_cons(['ldr-x', 16, 28, 504], _Th9),
+        _Th11 = al_cons(['cmp-i', 16, 0], _Th10),
+        _Th12 = al_cons([bcond, "ne", ".La_thr_start_sg_ok"], _Th11),
+        _Th13 = al_cons(['sub-i12', 16, 31, 64], _Th12),
+        _Th14 = al_cons(['str-x', 16, 28, 504], _Th13),
+        _Th15 = al_cons([lbl, ".La_thr_start_sg_ok"], _Th14),
+        _Th16 = al_cons(['ldr-x', 9, 0, 0], _Th15),
+        _Th17 = al_cons(['ldr-x', 0, 0, 8], _Th16),
+        _Th18 = al_cons([movz, 29, 0, 0], _Th17),
+        _Th19 = al_cons([movz, 19, 7, 0], _Th18),
+        _Th20 = al_cons([movz, 20, 7, 0], _Th19),
+        _Th21 = al_cons([movz, 21, 7, 0], _Th20),
+        _Th22 = al_cons([movz, 22, 7, 0], _Th21),
+        _Th23 = al_cons([blr, 9], _Th22),
+        _Th24 = xa_be_a64_tramp_load_regs(d, Fprs, _Th23),
+        _Th25 = xa_be_a64_tramp_load_regs(x, Gprs, _Th24),
+        _Th26 = xa_be_a64_emit_add_off_onto(31, 31, 176, 17, _Th25),
+        _Th27 = al_cons([movz, 0, 0, 0], _Th26),
+        al_cons([ret], _Th27)
+    end,
+    lists:reverse(A1).
+
+%% Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
+xa_be_a64_emit_darwin_main_sized(EntryFnLbl, TgtDesc, NurseryBytes) ->
+    _Chk = case ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso al_truthy(xa_tgt_darwin_p(TgtDesc))) of
+        true -> true;
+        false -> error("xa-be-a64-emit-darwin-main requires aarch64-apple-darwin target")
+    end,
+    SavedRegs = xa_append_fast([al_cons(29, 32), al_cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, nil)),
+    FrameSz = 128,
+    FailLbl = ".Ldarwin_main_fail",
+    DoneLbl = ".Ldarwin_main_done",
+    A0 = [[lbl, "main"]],
+    A1 = begin
+        _Th1 = A0,
+        _Th2 = xa_be_a64_emit_add_off_onto(31, 31, al_wrap((0 - FrameSz)), 17, _Th1),
+        _Th3 = xa_be_a64_tramp_save_regs(x, SavedRegs, _Th2),
+        _Th4 = al_cons(['mov-rr', 19, 0], _Th3),
+        al_cons(['mov-rr', 20, 1], _Th4)
+    end,
+    A2 = begin
+        _Th1_1 = A1,
+        _Th2_1 = al_cons([bl, "rt_pal_futex_table_init"], _Th1_1),
+        _Th3_1 = al_cons(['cmp-i', 0, 0], _Th2_1),
+        al_cons([bcond, "lt", FailLbl], _Th3_1)
+    end,
+    A3 = begin
+        _Th1_2 = A2,
+        _Th2_2 = al_cons([movz, 0, 0, 0], _Th1_2),
+        _Th3_2 = xa_be_a64_emit_imm64_onto(1, 131072, _Th2_2),
+        _Th4_1 = al_cons([movz, 2, 3, 0], _Th3_2),
+        _Th5 = al_cons([movz, 3, 4098, 0], _Th4_1),
+        _Th6 = al_cons([movn, 4, 0, 0], _Th5),
+        _Th7 = al_cons([movz, 5, 0, 0], _Th6),
+        _Th8 = al_cons([bl, "mmap"], _Th7),
+        _Th9 = al_cons(['cmn-i', 0, 1], _Th8),
+        _Th10 = al_cons([bcond, "eq", FailLbl], _Th9),
+        _Th11 = al_cons(['mov-rr', 28, 0], _Th10),
+        al_cons(['str-x', 28, 28, 0], _Th11)
+    end,
+    A4 = begin
+        _Th1_3 = A3,
+        _Th2_3 = al_cons([bl, "pthread_self"], _Th1_3),
+        _Th3_3 = al_cons(['mov-rr', 21, 0], _Th2_3),
+        _Th4_2 = al_cons(['mov-rr', 0, 21], _Th3_3),
+        _Th5_1 = al_cons([bl, "pthread_get_stackaddr_np"], _Th4_2),
+        _Th6_1 = al_cons(['mov-rr', 22, 0], _Th5_1),
+        _Th7_1 = al_cons(['mov-rr', 0, 21], _Th6_1),
+        _Th8_1 = al_cons([bl, "pthread_get_stacksize_np"], _Th7_1),
+        _Th9_1 = al_cons(['sub-r', 22, 22, 0], _Th8_1),
+        _Th10_1 = xa_be_a64_emit_add_off_onto(22, 22, 65536, 17, _Th9_1),
+        xa_be_a64_emit_store_off_onto(x, 22, 28, 504, 17, _Th10_1)
+    end,
+    A5 = begin
+        _Th1_4 = A4,
+        _Th2_4 = al_cons(['mov-rr', 0, 19], _Th1_4),
+        _Th3_4 = al_cons(['mov-rr', 1, 20], _Th2_4),
+        _Th4_3 = xa_be_a64_emit_imm64_onto(2, NurseryBytes, _Th3_4),
+        _Th5_2 = al_cons([bl, "rt_init_main_tc"], _Th4_3),
+        _Th6_2 = xa_be_a64_emit_load_off_onto(x, 27, 28, 70016, 17, _Th5_2),
+        _Th7_2 = xa_be_a64_emit_load_off_onto(x, 26, 28, 70024, 17, _Th6_2),
+        _Th8_2 = al_cons([movz, 19, 7, 0], _Th7_2),
+        _Th9_2 = al_cons([movz, 20, 7, 0], _Th8_2),
+        _Th10_2 = al_cons([movz, 21, 7, 0], _Th9_2),
+        _Th11_1 = al_cons([movz, 22, 7, 0], _Th10_2),
+        _Th12 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, _Th11_1),
+        _Th13 = al_cons(['str-x', 31, 29, 0], _Th12),
+        _Th14 = al_cons(['stur-x', 31, 29, -8], _Th13),
+        _Th15 = al_cons([bl, "rt_sigaction_ign_pipe"], _Th14),
+        _Th16 = al_cons([bl, "xa_init_program"], _Th15),
+        al_cons([bl, "rt_freeze_const_globals"], _Th16)
+    end,
+    A5b = case (is_list(EntryFnLbl) andalso (al_len(EntryFnLbl) > 0)) of
+        true -> al_cons([bl, EntryFnLbl], A5);
+        false -> al_cons([movz, 0, 0, 0], A5)
+    end,
+    A5c = begin
+        _Th1_5 = A5b,
+        _Th2_5 = al_cons(['tst-bm', 0, 0, 2], _Th1_5),
+        _Th3_5 = al_cons([sbfm, 16, 0, 3, 63], _Th2_5),
+        _Th4_4 = al_cons([movz, 17, 0, 0], _Th3_5),
+        _Th5_3 = al_cons([csel, 0, 16, 17, "eq"], _Th4_4),
+        al_cons([b, DoneLbl], _Th5_3)
+    end,
+    A6 = begin
+        _Th1_6 = A5c,
+        _Th2_6 = al_cons([lbl, FailLbl], _Th1_6),
+        _Th3_6 = al_cons([movz, 0, 1, 0], _Th2_6),
+        _Th4_5 = al_cons([lbl, DoneLbl], _Th3_6),
+        _Th5_4 = xa_be_a64_tramp_load_regs(x, SavedRegs, _Th4_5),
+        _Th6_3 = xa_be_a64_emit_add_off_onto(31, 31, FrameSz, 17, _Th5_4),
+        al_cons([ret], _Th6_3)
+    end,
+    lists:reverse(A6).
+
+%% Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
+xa_be_a64_emit_darwin_main(EntryFnLbl, TgtDesc) ->
+    xa_be_a64_emit_darwin_main_sized(EntryFnLbl, TgtDesc, 4194304).
+
+%% Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
+xa_be_a64_emit_linux_c_main(EntryFnLbl, NurseryBytes) ->
+    SavedRegs = xa_append_fast([al_cons(29, 32), al_cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, nil)),
+    FrameSz = 128,
+    FailLbl = ".La64_cmain_fail",
+    DoneLbl = ".La64_cmain_done",
+    A0 = [[lbl, "main"]],
+    A1 = begin
+        _Th1 = A0,
+        _Th2 = xa_be_a64_emit_add_off_onto(31, 31, al_wrap((0 - FrameSz)), 17, _Th1),
+        _Th3 = xa_be_a64_tramp_save_regs(x, SavedRegs, _Th2),
+        _Th4 = al_cons(['mov-rr', 19, 0], _Th3),
+        _Th5 = al_cons(['mov-rr', 20, 1], _Th4),
+        _Th6 = al_cons(['mov-rr', 0, 2], _Th5),
+        _Th7 = al_cons([bl, "a64_detect_cpu_features"], _Th6),
+        _Th8 = xa_be_a64_emit_imm64_onto(0, 131072, _Th7),
+        _Th9 = al_cons([bl, "rt_pal_mmap_anon_raw"], _Th8),
+        _Th10 = al_cons(['cmp-i', 0, 0], _Th9),
+        _Th11 = al_cons([bcond, "le", FailLbl], _Th10),
+        _Th12 = al_cons(['mov-rr', 28, 0], _Th11),
+        _Th13 = al_cons(['str-x', 28, 28, 0], _Th12),
+        _Th14 = al_cons([bl, "rt_pal_stack_limit_raw"], _Th13),
+        _Th15 = xa_be_a64_emit_store_off_onto(x, 0, 28, 504, 17, _Th14),
+        _Th16 = al_cons(['mov-rr', 0, 19], _Th15),
+        _Th17 = al_cons(['mov-rr', 1, 20], _Th16),
+        _Th18 = xa_be_a64_emit_imm64_onto(2, NurseryBytes, _Th17),
+        _Th19 = al_cons([bl, "rt_init_main_tc"], _Th18),
+        _Th20 = xa_be_a64_emit_load_off_onto(x, 27, 28, 70016, 17, _Th19),
+        _Th21 = xa_be_a64_emit_load_off_onto(x, 26, 28, 70024, 17, _Th20),
+        _Th22 = al_cons([movz, 19, 7, 0], _Th21),
+        _Th23 = al_cons([movz, 20, 7, 0], _Th22),
+        _Th24 = al_cons([movz, 21, 7, 0], _Th23),
+        _Th25 = al_cons([movz, 22, 7, 0], _Th24),
+        _Th26 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, _Th25),
+        _Th27 = al_cons(['str-x', 31, 29, 0], _Th26),
+        _Th28 = al_cons(['stur-x', 31, 29, -8], _Th27),
+        _Th29 = al_cons([bl, "xa_init_program"], _Th28),
+        al_cons([bl, "rt_freeze_const_globals"], _Th29)
+    end,
+    A2 = case (is_list(EntryFnLbl) andalso (al_len(EntryFnLbl) > 0)) of
+        true -> al_cons([bl, EntryFnLbl], A1);
+        false -> al_cons([movz, 0, 0, 0], A1)
+    end,
+    A3 = begin
+        _Th1_1 = A2,
+        _Th2_1 = al_cons(['tst-bm', 0, 0, 2], _Th1_1),
+        _Th3_1 = al_cons([sbfm, 16, 0, 3, 63], _Th2_1),
+        _Th4_1 = al_cons([movz, 17, 0, 0], _Th3_1),
+        _Th5_1 = al_cons([csel, 0, 16, 17, "eq"], _Th4_1),
+        _Th6_1 = al_cons([b, DoneLbl], _Th5_1),
+        _Th7_1 = al_cons([lbl, FailLbl], _Th6_1),
+        _Th8_1 = al_cons([movz, 0, 1, 0], _Th7_1),
+        _Th9_1 = al_cons([lbl, DoneLbl], _Th8_1),
+        _Th10_1 = xa_be_a64_tramp_load_regs(x, SavedRegs, _Th9_1),
+        _Th11_1 = xa_be_a64_emit_add_off_onto(31, 31, FrameSz, 17, _Th10_1),
+        al_cons([ret], _Th11_1)
+    end,
+    lists:reverse(A3).
 
 %% Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.
 % local

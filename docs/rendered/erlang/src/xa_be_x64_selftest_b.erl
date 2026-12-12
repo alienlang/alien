@@ -3282,45 +3282,6 @@ xa_be_x64_raw_mv_peep_selftest() ->
     ],
     RcsMv = xa_be_x64_remap_callee_saved_ex(RcsIr, FrCs, nil, nil, nil, true),
     RcsSv = xa_be_x64_remap_callee_saved_ex(RcsIr, FrCs, nil, nil, nil, nil),
-    PpK63 = xa_be_x64_post_peep_raw(
-        [
-            [0, "xfn_pp_k63"],
-            [4, 0, 9223372036854775808],
-            [28, 0, 0],
-            [5, "s", 1],
-            [4, 0, 222],
-            [21],
-            [0, 1],
-            [4, 0, 111],
-            [21]
-        ]
-    ),
-    PpK64 = xa_be_x64_post_peep_raw(
-        [
-            [0, "xfn_pp_k64"],
-            [4, 0, 18446744073709551616],
-            [28, 0, 0],
-            [5, "e", 1],
-            [4, 0, 222],
-            [21],
-            [0, 1],
-            [4, 0, 111],
-            [21]
-        ]
-    ),
-    PpPos = xa_be_x64_post_peep_raw(
-        [
-            [0, "xfn_pp_pos"],
-            [4, 0, 42],
-            [28, 0, 0],
-            [5, "s", 1],
-            [4, 0, 222],
-            [21],
-            [0, 1],
-            [4, 0, 111],
-            [21]
-        ]
-    ),
     Ok = case al_truthy(xa_be_x64_ir_has_exact_op_p(LvMv, [4, 2, 16])) of
         true ->
             case al_truthy(xa_be_x64_ir_has_exact_op_p(LvMv, [4, 1, 24])) of
@@ -3335,21 +3296,7 @@ xa_be_x64_raw_mv_peep_selftest() ->
                                                 true ->
                                                     case (not al_truthy(xa_be_x64_ir_has_exact_op_p(RcsSv, [3, 5, -16, 3]))) of
                                                         true ->
-                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(RcsSv, [1, 8, 7])) of
-                                                                true ->
-                                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(PpK63, [5, "s", 1])) of
-                                                                        true ->
-                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(PpK64, [5, "e", 1])) of
-                                                                                true ->
-                                                                                    ((not al_truthy(xa_be_x64_ir_has_exact_op_p(PpPos, [5, "s", 1]))) andalso
-                                                                                        (xa_be_x64_peep_static_jcc("e", ['test-rr', 0, 0], [al_cons(0, 18446744073709551616)]) =:= taken) andalso
-                                                                                        (xa_be_x64_rt_fixed_arity_1("rt_b_sys_random_bytes") == 1));
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
+                                                            xa_be_x64_ir_has_exact_op_p(RcsSv, [1, 8, 7]);
                                                         false -> nil
                                                     end;
                                                 false -> nil

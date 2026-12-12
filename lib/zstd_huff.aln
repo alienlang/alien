@@ -91,23 +91,18 @@
                  (tail-loop s end floor (fx- cur width) depth tab (fx- left 1)
                             (strbuf-push-byte! out (fxshr entry 4))))))))
 
-  ;; Consumes a 56-bit reverse reservoir, refilling inline when fewer than depth bits remain (O(1) Wasm stack).
+  ;; Consumes a 56-bit reverse reservoir, refilling only when fewer than depth bits remain.
   (def- res-loop ((s str) (end i64) (floor i64) (base i64) (word i64) (avail i64) (depth i64) (mask i64)
                   (tab i32-vec) (left i64) (out !strbuf)) -> !strbuf
     (cond ((fx= left 0) (if (fx= (fx+ base avail) floor) out (strbuf-new 0)))
-          ((fx< avail depth)
-           (let* ((cur (fx+ base avail))
-                  (p (fx- (fxshr (fx+ cur 7) 3) 7))
-                  (nbase (fxshl p 3)))
-             (if (fx< nbase floor) (tail-loop s end floor cur depth tab left out)
-               (res-loop s end floor nbase (bytes-u56-at s p) (fx- cur nbase) depth mask tab left out))))
+          ((fx< avail depth) (res-refill s end floor (fx+ base avail) depth mask tab left out))
           (t (let* ((entry (i32-vec-ref tab (fxand (fxshr word (fx- avail depth)) mask)))
                     (width (fxand entry 15)))
                (if (fx= width 0) (strbuf-new 0)
                  (res-loop s end floor base word (fx- avail width) depth mask tab (fx- left 1)
                            (strbuf-push-byte! out (fxshr entry 4))))))))
 
-  ;; Entry wrapper: refills up to seven bytes without crossing floor, falling back to tail-loop near byte 0.
+  ;; Refills up to seven bytes without crossing floor, falling back to tail-loop near byte 0 of the stream.
   (def- res-refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (mask i64) (tab i32-vec)
                     (left i64) (out !strbuf)) -> !strbuf
     (let* ((p (fx- (fxshr (fx+ cur 7) 3) 7)) (base (fxshl p 3)))
@@ -168,23 +163,18 @@
                  (u8-tail-loop s end floor (fx- cur width) depth tab (fx- left 1) (fx+ pos 1)
                                (u8-vec-set out pos (fxshr entry 4))))))))
 
-  ;; Consumes a 56-bit reverse reservoir writing directly into out !u8-vec at pos, refilling inline (O(1) Wasm stack).
+  ;; Consumes a 56-bit reverse reservoir writing directly into out !u8-vec at pos.
   (def- u8-res-loop ((s str) (end i64) (floor i64) (base i64) (word i64) (avail i64) (depth i64) (mask i64)
                      (tab i32-vec) (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
     (cond ((fx= left 0) (if (fx= (fx+ base avail) floor) out (u8-vec-make 0 0)))
-          ((fx< avail depth)
-           (let* ((cur (fx+ base avail))
-                  (p (fx- (fxshr (fx+ cur 7) 3) 7))
-                  (nbase (fxshl p 3)))
-             (if (fx< nbase floor) (u8-tail-loop s end floor cur depth tab left pos out)
-               (u8-res-loop s end floor nbase (bytes-u56-at s p) (fx- cur nbase) depth mask tab left pos out))))
+          ((fx< avail depth) (u8-res-refill s end floor (fx+ base avail) depth mask tab left pos out))
           (t (let* ((entry (i32-vec-ref tab (fxand (fxshr word (fx- avail depth)) mask)))
                     (width (fxand entry 15)))
                (if (fx= width 0) (u8-vec-make 0 0)
                  (u8-res-loop s end floor base word (fx- avail width) depth mask tab (fx- left 1) (fx+ pos 1)
                               (u8-vec-set out pos (fxshr entry 4))))))))
 
-  ;; Entry wrapper: refills up to seven bytes without crossing floor, writing directly into out !u8-vec at pos.
+  ;; Refills up to seven bytes without crossing floor, writing directly into out !u8-vec at pos.
   (def- u8-res-refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (mask i64) (tab i32-vec)
                        (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
     (if (fx= left 0) (if (fx= cur floor) out (u8-vec-make 0 0))
@@ -297,16 +287,11 @@
                        (fxor sym (fxshl aw 16)))))
         (pair-table tab depth (fx+ key 1) mask (i32-vec-set steps key entry)))))
 
-  ;; Consumes 1 or 2 symbols per lookup from a 56-bit reservoir, refilling inline (O(1) Wasm stack).
+  ;; Consumes 1 or 2 symbols per lookup from a 56-bit reservoir, writing directly into out.
   (def- pair-loop ((s str) (end i64) (floor i64) (base i64) (word i64) (avail i64) (depth i64) (mask i64)
                    (tab i32-vec) (steps i32-vec) (left i64) (out !strbuf)) -> !strbuf
     (cond ((fx< left 2) (res-refill s end floor (fx+ base avail) depth mask tab left out))
-          ((fx< avail depth)
-           (let* ((cur (fx+ base avail))
-                  (p (fx- (fxshr (fx+ cur 7) 3) 7))
-                  (nbase (fxshl p 3)))
-             (if (fx< nbase floor) (res-refill s end floor cur depth mask tab left out)
-               (pair-loop s end floor nbase (bytes-u56-at s p) (fx- cur nbase) depth mask tab steps left out))))
+          ((fx< avail depth) (pair-refill s end floor (fx+ base avail) depth mask tab steps left out))
           (t (let* ((step (i32-vec-ref steps (fxand (fxshr word (fx- avail depth)) mask)))
                     (info (fxshr step 16)) (width (fxand info 15)))
                (cond ((fx= width 0) (strbuf-new 0))
@@ -316,7 +301,7 @@
                      (t (pair-loop s end floor base word (fx- avail width) depth mask tab steps (fx- left 1)
                                    (strbuf-push-byte! out (fxand step 255)))))))))
 
-  ;; Entry wrapper: preserves the scalar tail when fewer than seven bytes remain in this stream.
+  ;; Preserves the scalar tail when fewer than seven bytes remain in this stream.
   (def- pair-refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (mask i64) (tab i32-vec)
                      (steps i32-vec) (left i64) (out !strbuf)) -> !strbuf
     (let* ((p (fx- (fxshr (fx+ cur 7) 3) 7)) (base (fxshl p 3)))

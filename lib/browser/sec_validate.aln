@@ -93,7 +93,7 @@
 
   ;; Resolve a declared origin list into deduplicated concrete canonical origin strings.
   (def resolve-origin-list ((xs (list str)) (final-origin str) (pol u/UrlPolicy)) -> (res/Result (list str) str)
-    (if (fx> (len xs) 16)
+    (if (> (len xs) 16)
       (res/Err "ERR_LIMIT: origin allowlist exceeds 16 entries")
       (resolve-origin-list-go xs final-origin pol nil)))
 
@@ -114,44 +114,44 @@
   ;; Strict SVG attribute/style scanner: rejects <script, <foreignobject, on* handlers, &# entity obfuscation,
   ;; url(/import in styles, and requires EVERY href/xlink:href/src value to begin with '#' (internal fragment only).
   (def- svg-skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9) (fx= (byte s i) 10) (fx= (byte s i) 12) (fx= (byte s i) 13)))
-      (svg-skip-ws s (fx+ i 1) n)
+    (if (and (< i n) (or (= (byte s i) 32) (= (byte s i) 9) (= (byte s i) 10) (= (byte s i) 12) (= (byte s i) 13)))
+      (svg-skip-ws s (+ i 1) n)
       i))
 
   (def- svg-attr-val-is-hash-only? ((lo str) (after-eq i64) (n i64)) -> bool
     (let ((i (svg-skip-ws lo after-eq n)))
       (cond
-        ((fx>= i n) nil)
-        ((or (fx= (byte lo i) 34) (fx= (byte lo i) 39))
-         (let ((j (svg-skip-ws lo (fx+ i 1) n)))
-           (and (fx< j n) (fx= (byte lo j) 35))))
-        (t (fx= (byte lo i) 35)))))
+        ((>= i n) nil)
+        ((or (= (byte lo i) 34) (= (byte lo i) 39))
+         (let ((j (svg-skip-ws lo (+ i 1) n)))
+           (and (< j n) (= (byte lo j) 35))))
+        (t (= (byte lo i) 35)))))
 
   (def- svg-scan-hrefs? ((lo str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
+    (if (>= i n)
       nil
-      (let* ((is-href (and (fx<= (fx+ i 4) n) (equal (sub lo i (fx+ i 4)) "href")))
-             (is-src (and (fx<= (fx+ i 3) n) (equal (sub lo i (fx+ i 3)) "src")))
-             (prev-ok (or (fx= i 0)
-                          (let ((pb (byte lo (fx- i 1))))
-                            (or (fx= pb 32) (fx= pb 9) (fx= pb 10) (fx= pb 12) (fx= pb 13) (fx= pb 58) (fx= pb 34) (fx= pb 39) (fx= pb 47))))))
+      (let* ((is-href (and (<= (+ i 4) n) (equal (sub lo i (+ i 4)) "href")))
+             (is-src (and (<= (+ i 3) n) (equal (sub lo i (+ i 3)) "src")))
+             (prev-ok (or (= i 0)
+                          (let ((pb (byte lo (- i 1))))
+                            (or (= pb 32) (= pb 9) (= pb 10) (= pb 12) (= pb 13) (= pb 58) (= pb 34) (= pb 39) (= pb 47))))))
         (cond
           ((and prev-ok is-href)
-           (let ((eqi (svg-skip-ws lo (fx+ i 4) n)))
-             (if (and (fx< eqi n) (fx= (byte lo eqi) 61))
-               (if (svg-attr-val-is-hash-only? lo (fx+ eqi 1) n)
-                 (svg-scan-hrefs? lo (fx+ eqi 1) n)
+           (let ((eqi (svg-skip-ws lo (+ i 4) n)))
+             (if (and (< eqi n) (= (byte lo eqi) 61))
+               (if (svg-attr-val-is-hash-only? lo (+ eqi 1) n)
+                 (svg-scan-hrefs? lo (+ eqi 1) n)
                  t)
-               (svg-scan-hrefs? lo (fx+ i 4) n))))
+               (svg-scan-hrefs? lo (+ i 4) n))))
           ((and prev-ok is-src)
-           (let ((eqi (svg-skip-ws lo (fx+ i 3) n)))
-             (if (and (fx< eqi n) (fx= (byte lo eqi) 61))
+           (let ((eqi (svg-skip-ws lo (+ i 3) n)))
+             (if (and (< eqi n) (= (byte lo eqi) 61))
                t
-               (svg-scan-hrefs? lo (fx+ i 3) n))))
-          ((and prev-ok (fx<= (fx+ i 3) n) (equal (sub lo i (fx+ i 2)) "on")
-                (let ((c2 (byte lo (fx+ i 2)))) (and (fx>= c2 97) (fx<= c2 122))))
+               (svg-scan-hrefs? lo (+ i 3) n))))
+          ((and prev-ok (<= (+ i 3) n) (equal (sub lo i (+ i 2)) "on")
+                (let ((c2 (byte lo (+ i 2)))) (and (>= c2 97) (<= c2 122))))
            t)
-          (t (svg-scan-hrefs? lo (fx+ i 1) n))))))
+          (t (svg-scan-hrefs? lo (+ i 1) n))))))
 
   ;; Normative inline SVG external-reference & active-content detector (H2 fix).
   (def svg-has-external-ref? ((svg-bytes str)) -> bool
@@ -207,7 +207,7 @@
   (def- has-error-finding? ((fs (list lim/SecFinding))) -> bool
     (cond
       ((null fs) nil)
-      ((fx>= (lim/secfinding-severity (car fs)) (lim/SEV-ERROR)) t)
+      ((>= (lim/secfinding-severity (car fs)) (lim/SEV-ERROR)) t)
       (t (has-error-finding? (cdr fs)))))
 
   ;; Prepend a structured SecFinding.
@@ -224,18 +224,18 @@
              (cm (ast/embedpolicy-cap-mask ep))
              (cq (ast/embedpolicy-storage-quota ep)))
         (cond
-          ((not (fx= (fxand cm (fxxor pm -1)) 0))
+          ((not (= (fxand cm (fxxor pm -1)) 0))
            (audit-embed-policies (cdr eps) parent rem-quota pol depth max-depth
              (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" "embed cap_mask widens parent cap_mask" fs)))
-          ((not (fx= (fxand cm (lim/CAP-PRIV-MASK)) 0))
+          ((not (= (fxand cm (lim/CAP-PRIV-MASK)) 0))
            (audit-embed-policies (cdr eps) parent rem-quota pol depth max-depth
              (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" "embed requests forbidden privileged capabilities" fs)))
-          ((or (fx< cq 0) (fx> cq 67108864) (fx< rem-quota 0) (fx> rem-quota 67108864))
+          ((or (< cq 0) (> cq 67108864) (< rem-quota 0) (> rem-quota 67108864))
            (audit-embed-policies (cdr eps) parent rem-quota pol depth max-depth
              (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" "invalid negative or oversized embed storage quota" fs)))
           (t
            (let ((nxt-q (vs/sec-embed-quota-split rem-quota cq depth max-depth)))
-             (if (fx< nxt-q 0)
+             (if (< nxt-q 0)
                (audit-embed-policies (cdr eps) parent rem-quota pol depth max-depth
                  (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" "embed exceeds sibling quota or max_embed_depth" fs))
                (let* ((fs1 (match (resolve-origin-list (ast/embedpolicy-net-origins ep) (resolvedpolicy-origin parent) pol)
@@ -375,24 +375,24 @@
            (cm (ast/capmanifest-cap-mask caps))
            (sq (ast/capmanifest-storage-quota caps))
            (orig-s (u/origin-to-str final-origin))
-           (fs0 (if (not (fx= (fxand cm (fxxor (lim/CAP-ALL-VALID) -1)) 0))
+           (fs0 (if (not (= (fxand cm (fxxor (lim/CAP-ALL-VALID) -1)) 0))
                   (push-finding (lim/SEV-CRITICAL) "ERR_CAP_UNKNOWN" "unknown bits in cap_mask" nil)
                   nil))
-           (fs1 (if (not (fx= (fxand cm (fxxor (auditpolicy-max-allowed-caps apol) -1)) 0))
+           (fs1 (if (not (= (fxand cm (fxxor (auditpolicy-max-allowed-caps apol) -1)) 0))
                   (push-finding (lim/SEV-CRITICAL) "ERR_CAP_DENIED" "cap_mask exceeds policy ceiling" fs0)
                   fs0))
            ;; CRITICAL C3 FIX: verify cap_mask bits strictly cover declared origin lists and storage_quota!
            (fs1b (cond
-                   ((and (has-non-so? (ast/capmanifest-net-origins caps)) (fx= (fxand cm (lim/CAP-NET-ALLOWLIST)) 0))
+                   ((and (has-non-so? (ast/capmanifest-net-origins caps)) (= (fxand cm (lim/CAP-NET-ALLOWLIST)) 0))
                     (push-finding (lim/SEV-CRITICAL) "ERR_CAP_MISMATCH" "net_origins declared without CAP_NET_ALLOWLIST" fs1))
-                   ((and (not (null (ast/capmanifest-img-origins caps))) (fx= (fxand cm (lim/CAP-IMG-ALLOWLIST)) 0))
+                   ((and (not (null (ast/capmanifest-img-origins caps))) (= (fxand cm (lim/CAP-IMG-ALLOWLIST)) 0))
                     (push-finding (lim/SEV-CRITICAL) "ERR_CAP_MISMATCH" "img_origins declared without CAP_IMG_ALLOWLIST" fs1))
-                   ((and (not (null (ast/capmanifest-embed-origins caps))) (fx= (fxand cm (lim/CAP-EMBED)) 0))
+                   ((and (not (null (ast/capmanifest-embed-origins caps))) (= (fxand cm (lim/CAP-EMBED)) 0))
                     (push-finding (lim/SEV-CRITICAL) "ERR_CAP_MISMATCH" "embed_origins declared without CAP_EMBED" fs1))
-                   ((or (fx< sq 0) (fx> sq 67108864) (and (fx> sq 0) (fx= (fxand cm (lim/CAP-STORAGE)) 0)))
+                   ((or (< sq 0) (> sq 67108864) (and (> sq 0) (= (fxand cm (lim/CAP-STORAGE)) 0)))
                     (push-finding (lim/SEV-CRITICAL) "ERR_CAP_MISMATCH" "invalid storage_quota or missing CAP_STORAGE" fs1))
                    (t fs1)))
-           (net-raw (if (not (fx= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0))
+           (net-raw (if (not (= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0))
                       (cons ":same-origin" (ast/capmanifest-net-origins caps))
                       (ast/capmanifest-net-origins caps)))
            (net-res (resolve-origin-list net-raw orig-s upol))
@@ -406,11 +406,11 @@
            (emb-o (match emb-res ((res/Ok xs) xs) ((res/Err _) nil)))
            (res-pol (make-resolvedpolicy orig-s cm sq net-o img-o emb-o))
            (eps (ast/capmanifest-embed-policies caps))
-           (fs5 (audit-embed-policies eps res-pol (if (fx< sq 0) 0 sq) upol 0
+           (fs5 (audit-embed-policies eps res-pol (if (< sq 0) 0 sq) upol 0
                                       (lim/browserlimits-max-embed-depth lims) fs4))
            (actn (ast/amldoc-actn doc))
            (has-code (if (null actn) 0 1))
-           (allow-eff (not (fx= cm 0)))
+           (allow-eff (not (= cm 0)))
            (fs6 (if (null actn)
                   fs5
                   (match (vm/aml-vm-verify actn allow-eff)
@@ -421,17 +421,17 @@
                              (lim/browserlimits-max-embeds lims) (len eps) 1 0 0 nil fs6))
            (fs7 (walkres-findings walk))
            (has-subres (if (walkres-has-subres walk) 1 0))
-           (has-priv (if (not (fx= (fxand cm (lim/CAP-PRIV-MASK)) 0)) 1 0))
+           (has-priv (if (not (= (fxand cm (lim/CAP-PRIV-MASK)) 0)) 1 0))
            (cm-clamped (fxand cm (lim/CAP-ALL-VALID)))
            (tier (vs/sec-tier-classify cm-clamped has-code has-subres has-priv))
-           (fs8 (if (and (fx= has-priv 1) (not (auditpolicy-allow-privileged apol)))
+           (fs8 (if (and (= has-priv 1) (not (auditpolicy-allow-privileged apol)))
                   (push-finding (lim/SEV-CRITICAL) "ERR_PRIV_DENIED" "privileged capabilities disabled" fs7)
                   fs7))
            (decl (ast/amldoc-declared-tier doc))
-           (fs9 (if (and (fx>= decl 0) (not (fx= decl tier)))
+           (fs9 (if (and (>= decl 0) (not (= decl tier)))
                   (push-finding (lim/SEV-CRITICAL) "ERR_TIER_MISMATCH"
-                               (cat "declared_risk_tier=" (lim/lim-i64->str decl) " != computed=" (lim/lim-i64->str tier)) fs8)
+                               (cat "declared_risk_tier=" (str decl) " != computed=" (str tier)) fs8)
                   fs8))
-           (no-auto (and (fx= cm-clamped 0) (fx= has-subres 0) (fx= has-priv 0)))
+           (no-auto (and (= cm-clamped 0) (= has-subres 0) (= has-priv 0)))
            (ok (not (has-error-finding? fs9))))
       (make-secreport ok tier cm-clamped no-auto res-pol (reverse fs9)))))

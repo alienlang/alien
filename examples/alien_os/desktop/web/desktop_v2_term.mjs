@@ -3,11 +3,8 @@
 //
 // Zero external dependencies; zero DOM HTML sinks (createElement/textContent only).
 
-import { copyPrivateBytes, sha256Hex } from './desktop_store_bridge.mjs';
-
 const TERM_I64_MAX = 1152921504606846975n; // 2^60 - 1 (exact Alien fixnum range)
 const TERM_I64_MIN = -1152921504606846976n; // -2^60
-const MAX_TERM_WASM_BYTES = 2097152; // 2 MiB hard cap on fetched alien_term.wasm
 export const TERM_WATCHDOG_MS = 250;
 export const TERM_RESTART_LIMIT = 3;
 export const TERM_RESTART_WINDOW_MS = 60000;
@@ -85,7 +82,7 @@ export function evalTermSexp(src, deadlineMs = Infinity) {
     }
     if (op === 'let') {
       if (node.length !== 3 || !Array.isArray(node[1])) throw new Error('ERR_EVAL: let syntax');
-      const nextEnv = Object.assign(Object.create(null), env);
+      const nextEnv = { ...env };
       for (const b of node[1]) {
         if (!Array.isArray(b) || b.length !== 2 || !b[0] || !('sym' in b[0])) throw new Error('ERR_EVAL: let binding');
         nextEnv[b[0].sym] = ev(b[1], env, depth + 1);
@@ -154,10 +151,10 @@ export async function loadTermWasmBytes(shell, opts = {}) {
   const url = opts.termWasmUrl || './alien_term.wasm';
   const resp = await fetchFn(url);
   if (!resp || !resp.ok) return null;
-  const bytes = copyPrivateBytes(new Uint8Array(await resp.arrayBuffer()), MAX_TERM_WASM_BYTES);
+  const bytes = new Uint8Array((await resp.arrayBuffer()).slice(0));
   const pin = opts.expectedTermSha256 || shell.shim?.manifest?.workers?.alien_term?.cid;
-  if (pin) {
-    const dg = await sha256Hex(bytes);
+  if (pin && typeof crypto?.subtle?.digest === 'function') {
+    const dg = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
     if (dg !== pin) throw new Error('ERR_CORRUPT: alien_term.wasm sha256 mismatch');
   }
   shell._termWasmBytes = bytes;
@@ -198,7 +195,6 @@ export async function evalTermIsolatedAsync(shell, expr, opts = {}) {
       self.postMessage(txt.startsWith('ERR_') ? { ok: false, err: txt } : { ok: true, val: txt });
     } catch (err) { self.postMessage({ ok: false, err: 'ERR_TRAP: ' + String(err?.message || err) }); } };`;
     const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-    if (shell._termWorker) { try { shell._termWorker.terminate(); } catch (_) {} shell._termWorker = null; }
     const w = new WorkerCtor(url);
     shell._termWorker = w;
     return await new Promise((resolve) => {
@@ -243,19 +239,13 @@ export async function evalTermIsolatedAsync(shell, expr, opts = {}) {
 
 // Async AlienTerm (dom=4) command runner: routes eval <expr> through compiled alien_term.wasm (64-page Worker + 250 ms watchdog).
 export async function runTermCommandAsync(shell, rawCmd, opts = {}) {
-  const termLive = () => Boolean(shell.shim && !shell.shim.locked && !shell.shim.halted && !shell.shim.framedRo && shell.shim.appWindows?.has('alien-term'));
-  if (!termLive()) {
+  if (!shell.shim || shell.shim.locked || shell.shim.halted || shell.shim.framedRo || !shell.shim.appWindows?.has('alien-term')) {
     const msg = 'ERR_STATE: AlienTerm (dom=4) requires an open window in an unlocked session';
     return { ok: false, code: 'ERR_STATE', out: msg, output: [msg] };
   }
   const cmd = String(rawCmd || '').trim();
   if (!cmd.startsWith('eval ')) return runTermCommand(shell, rawCmd, opts);
-  const epoch = shell._termEpoch || 0;
   const ev = await evalTermIsolatedAsync(shell, cmd.slice(5).trim(), opts);
-  if (!termLive() || (shell._termEpoch || 0) !== epoch) {
-    const msg = 'ERR_STATE: AlienTerm (dom=4) fenced while eval was in flight';
-    return { ok: false, code: 'ERR_STATE', out: msg, output: [msg] };
-  }
   const out = [ev.out];
   shell._termLines.push(`> ${cmd.slice(0, 64)}`, ...out);
   if (shell._termLines.length > 64) shell._termLines = shell._termLines.slice(-64);

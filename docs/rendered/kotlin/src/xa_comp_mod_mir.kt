@@ -266,7 +266,7 @@ fun xaAirParCompileChunk(task: Any?): Any? {
     val csst = nth(1L, res)
     val sdefs = nth(2L, res)
     val cpos0 = csst.first
-    val cpad = xaAlign32Pad(cpos0)
+    val cpad = xaAlign16Pad(cpos0)
     val cpos = cpos0 + cpad
     val cacc = xaPushNops(cpad, nth(2L, csst))
     val packed = xaParPackCacc(cacc, 0L, null, null)
@@ -343,7 +343,7 @@ fun xaAirParCompileFns(funcs: Any?, modData: Any?, labels: Any?, dataMap: Any?, 
         val tasks = xaAirSplitChunksRr(funcs, nworkers, id0, 10000000L, cmodw, fnLblMap, dataMap, fastRaP, facts)
         val resVec = pmapVec(xaAirParCompileChunk, tasks)
         val pos0 = sst0.first
-        val pad0 = xaAlign32Pad(pos0)
+        val pad0 = xaAlign16Pad(pos0)
         val pos0a = pos0 + pad0
         val acc0a = xaPushNops(pad0, nth(2L, sst0))
         return xaParMergeChunksOpts(
@@ -512,7 +512,7 @@ fun xaAirParRtLowerCompileChunk(task: Any?): Any? {
     val mf = nth(0L, res)
     val csst = nth(1L, res)
     val cpos0 = csst.first
-    val cpad = xaAlign32Pad(cpos0)
+    val cpad = xaAlign16Pad(cpos0)
     val cpos = cpos0 + cpad
     val cacc = xaPushNops(cpad, nth(2L, csst))
     val packed = xaParPackCacc(cacc, 0L, null, null)
@@ -1038,7 +1038,7 @@ private fun xaCompTmplLinkDirect(index: Any?, start: Any?, curId: Any?, mod: Any
     val pad = run {
         when {
             kind == 65L -> {
-                xaAlign32Pad(pos)
+                xaAlign16Pad(pos)
             }
             kind == 85L -> {
                 0L
@@ -1139,7 +1139,7 @@ private fun xaCompRtStreamBuckets(bmap: Any?, k: Any?, nworkers: Any?, id0: Any?
         )
         val mf = nth(0L, r)
         val pos1 = nth(1L, r)
-        val cpad = xaAlign32Pad(pos1)
+        val cpad = xaAlign16Pad(pos1)
         val pos2 = pos1 + cpad
         val acc2 = xaPushNops(cpad, nth(2L, r))
         val csyms = xaCmodXcmsymord(mf)
@@ -1286,7 +1286,7 @@ fun xaCompTmplLinkFast(index: Any?, start: Any?, curId: Any?, mod: Any?, pos: An
     val pad = run {
         when {
             kind == 65L -> {
-                xaAlign32Pad(pos)
+                xaAlign16Pad(pos)
             }
             kind == 85L -> {
                 0L
@@ -1426,7 +1426,7 @@ fun xaCompRtParTmplChunk(task: Any?): Any? {
     val mf = nth(0L, res)
     val csst = nth(1L, res)
     val cpos0 = csst.first
-    val cpad = xaAlign32Pad(cpos0)
+    val cpad = xaAlign16Pad(cpos0)
     val cpos = cpos0 + cpad
     val cacc = xaPushNops(cpad, nth(2L, csst))
     val packed = xaParPackCacc(cacc, 0L, null, null)
@@ -2115,7 +2115,7 @@ fun xaAirParLowerCompileRt(rforms: Any?, targetS: Any?, sigs: Any?, bcloTbl: Any
             val tmpl1 = xaCompTmplMaterializePieces(tmpl, starts)
             val bmap = xaAirRrDealLoop(starts, 0L, nworkers, emptyMap())
             val pos0 = sst0.first
-            val pad0 = xaAlign32Pad(pos0)
+            val pad0 = xaAlign16Pad(pos0)
             val pos0a = pos0 + pad0
             val acc0a = xaPushNops(pad0, nth(2L, sst0))
             val cmodEmpty = xaCmodUpd(
@@ -2172,7 +2172,7 @@ fun xaAirParLowerCompileRt(rforms: Any?, targetS: Any?, sigs: Any?, bcloTbl: Any
             )
             val resVec = if (nworkers == 1L) listOf(xaAirParRtLowerCompileChunk(tasks[0])) else pmapVec(xaAirParRtLowerCompileChunk, tasks)
             val pos0 = sst0.first
-            val pad0 = xaAlign32Pad(pos0)
+            val pad0 = xaAlign16Pad(pos0)
             val pos0a = pos0 + pad0
             val acc0a = xaPushNops(pad0, nth(2L, sst0))
             val mpr = xaParMergeChunksOpts(
@@ -2421,7 +2421,7 @@ fun xaAirMergeChunkCmod(cres: Any?, mod: Any?): Any? {
 // Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 fun xaAirAppendChunkCode(cres: Any?, vbase: Any?, sst: Any?): Any? {
     val pos0 = sst.first
-    val pad0 = xaAlign32Pad(pos0)
+    val pad0 = xaAlign16Pad(pos0)
     val pos0a = pos0 + pad0
     val acc0a = xaPushNops(pad0, nth(2L, sst))
     val cpos = nth(0L, cres)

@@ -2952,36 +2952,35 @@ function xaAirH2lEmitF64ToInt(rtn, xOp, kf, dst, st) {
 
 /**
  * Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
- * conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
- * delegating to unboxed lowering when `elidebox` hits.
+ * conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
  */
 function xaAirH2lEmitF64Num(numOp, dst, facts, attrs, st) {
-  if (((!(dst === null)) && al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st))))) {
-    return xaAirH2lEmitF64DynUnboxedEx(numOp, dst, true, st);
+  const src = xaAirH2lStSrc(st);
+  const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [numOp], st);
+  const w = head(wr);
+  const tgr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7n]], tail(wr));
+  const ifr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0n]], tail(tgr));
+  const brf = xaAirH2lFreshBlk(tail(ifr));
+  const fblk = head(brf);
+  const brs = xaAirH2lFreshBlk(tail(brf));
+  const sblk = head(brs);
+  const brj = xaAirH2lFreshBlk(tail(brs));
+  const jblk = head(brj);
+  const fvr = xaAirH2lFreshVal(tail(brj));
+  const f_res = head(fvr);
+  const st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(ifr), fblk, null, sblk, null, src), tail(fvr));
+  const st2 = xaAirH2lOpenBlk(fblk, null, null, st1);
+  const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), w], [sym("imm-i"), 3n]], st2);
+  const cvr = xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", [[sym("var"), head(sr)]], tail(sr));
+  const st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cvr)], src), tail(cvr));
+  const st4 = xaAirH2lOpenBlk(sblk, null, ["cold"], st3);
+  const uvr = xaAirH2lEmitFresh("f64", "call.rt", [[sym("imm-sym"), "rt_f64_unbox"], numOp], st4);
+  const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(uvr)], src), tail(uvr));
+  const st6 = xaAirH2lOpenBlk(jblk, [[f_res, "f64", null]], null, st5);
+  if (((!(dst === null)) && al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st6))))) {
+    return xaAirH2lStSetF64map(st6, xaSbPut(dst, f_res, xaAirH2lStF64map(st6)));
   } else {
-    const src = xaAirH2lStSrc(st);
-    const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [numOp], st);
-    const w = head(wr);
-    const tgr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7n]], tail(wr));
-    const ifr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0n]], tail(tgr));
-    const brf = xaAirH2lFreshBlk(tail(ifr));
-    const fblk = head(brf);
-    const brs = xaAirH2lFreshBlk(tail(brf));
-    const sblk = head(brs);
-    const brj = xaAirH2lFreshBlk(tail(brs));
-    const jblk = head(brj);
-    const rvr = ((dst === null) ? xaAirH2lFreshVal(tail(brj)) : cons(dst, tail(brj)));
-    const r_dst = head(rvr);
-    const st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(ifr), fblk, null, sblk, null, src), tail(rvr));
-    const st2 = xaAirH2lOpenBlk(fblk, null, null, st1);
-    const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), w], [sym("imm-i"), 3n]], st2);
-    const cvr = xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", [[sym("var"), head(sr)]], tail(sr));
-    const bxr = xaAirH2lBoxF64To(head(cvr), null, null, null, tail(cvr));
-    const st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(bxr)], src), tail(bxr));
-    const st4 = xaAirH2lOpenBlk(sblk, null, ["cold"], st3);
-    const cr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_b_f64_i64"], numOp], st4);
-    const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cr)], src), tail(cr));
-    return xaAirH2lOpenBlk(jblk, [[r_dst, "val", null]], null, st5);
+    return tail(xaAirH2lBoxF64To(f_res, dst, facts, attrs, st6));
   }
 }
 
@@ -4456,26 +4455,8 @@ function xaAirH2lLowerRtNumber(ins, dsts, origArgs, args, facts, src, attrs, val
     if (al_truthy(kfix1)) {
       return xaAirH2lEmitF64FromFix(nth(1n, args), bConst, dst, facts, attrs, st0);
     } else if (al_truthy(kf64)) {
-      const a1 = nth(1n, args);
-      const elideD = ((!(dst === null)) ? xaSbHasP(dst, xaAirH2lStElidebox(st0)) : null);
-      const isVar = al_eq(xaAirVOpTag(a1), sym("var"));
-      const elideS = (al_truthy(isVar) ? xaSbHasP(xaAirVOpArg1(a1), xaAirH2lStElidebox(st0)) : null);
-      if ((dst === null)) {
-        return st0;
-      } else if ((al_truthy(isVar) && (!al_truthy(elideD)) && (!al_truthy(elideS)))) {
-        const brj = xaAirH2lFreshBlk(st0);
-        const jblk = head(brj);
-        const st1 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [xaAirVOpArg1(a1)], src), tail(brj));
-        const st2 = xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st1);
-        if ((uvf === null)) {
-          return st2;
-        } else {
-          return xaAirH2lStSetF64map(st2, xaSbPut(dst, uvf, xaAirH2lStF64map(st2)));
-        }
-      } else {
-        const fr = xaAirH2lUnboxF64Chk(a1, true, null, src, st0);
-        return tail(xaAirH2lBoxF64To(head(fr), dst, facts, attrs, tail(fr)));
-      }
+      const fr = xaAirH2lUnboxF64Chk(nth(1n, args), true, null, src, st0);
+      return tail(xaAirH2lBoxF64To(head(fr), dst, facts, attrs, tail(fr)));
     } else if (((!(dst === null)) && al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st0))))) {
       return xaAirH2lEmitF64DynUnboxedEx(nth(1n, args), dst, numP, st0);
     } else if (al_truthy(numP)) {

@@ -297,7 +297,7 @@
                           (scale-floor-q16 rbr f) (scale-floor-q16 rbl f))))
 
   (def- in-corner-q16? ((dx i64) (dy i64) (r i64)) -> bool
-    (let ((lim (fxshl 8192 16)))
+    (let ((lim (fxshl 2560 16)))
       (if (or (fx< dx 0) (fx< dy 0) (fx<= r 0) (fx> r lim) (fx> dx r) (fx> dy r))
         nil
         (fx<= (fx+ (fx* dx dx) (fx* dy dy)) (fx* r r)))))

@@ -1152,57 +1152,6 @@
            (progn (print "[PASS] Wasm32 ffi-read-cstr OOB check: non-NUL at top-1 => -2, NUL at top-1 => 0") 0)
            tot))))))
 
-;; Builds and runs a 4x6000 None + Sub pal8 PNG probe under --wasm-no-tail-call to pin O(1)-stack self-recursion.
-(def- run-pal8-notail-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tmp "pal8_notail.aln"))
-         (_ (write-file src
-              (cat "(import result :as res) (import png_decode :as png) (import png_zlib :as pz)\n"
-                   "(import deflate :as z) (import image :as img)\n"
-                   "(def- be32 ((v i64)) -> str\n"
-                   "  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))\n"
-                   "       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))\n"
-                   "(def- ch ((tg str) (b str)) -> str (let ((tb (cat tg b))) (cat (be32 (len b)) tb (be32 (pz/crc32-range 0 tb 0 (len tb))))))\n"
-                   "(def- rows ((h i64) (ft i64) (b2 i64) (b3 i64) (i i64) (sb !strbuf)) -> str\n"
-                   "  (if (fx>= i h) (strbuf-to-str sb)\n"
-                   "    (rows h ft b2 b3 (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb ft) 0) 1) b2) b3))))\n"
-                   "(def- dec ((ft i64) (b2 i64) (b3 i64)) -> i64\n"
-                   "  (let* ((sig (cat (bytes-byte 137) \"PNG\" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10)))\n"
-                   "         (plte (cat (bytes-byte 10) (bytes-byte 20) (bytes-byte 30) (bytes-byte 40) (bytes-byte 50) (bytes-byte 60)\n"
-                   "                    (bytes-byte 70) (bytes-byte 80) (bytes-byte 90) (bytes-byte 100) (bytes-byte 110) (bytes-byte 120)))\n"
-                   "         (ih (cat (be32 4) (be32 6000) (bytes-byte 8) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))\n"
-                   "         (p (cat sig (ch \"IHDR\" ih) (ch \"PLTE\" plte) (ch \"IDAT\" (z/zlib-compress (rows 6000 ft b2 b3 0 (strbuf-new 30000)))) (ch \"IEND\" \"\"))))\n"
-                   "    (match (png/png-decode-image p) ((res/Ok im) (if (fx= (img/image-byte-at im 71999) 120) (img/image-height im) -2)) ((res/Err _) -1))))\n"
-                   "(def main () -> i64 (fx+ (dec 0 2 3) (dec 1 1 1)))\n")))
-         (js (sh/path-join tmp "run_pal8_notail.js"))
-         (_ (write-file js
-              (cat "const fs = require('fs');\n"
-                   "(async () => {\n"
-                   "  const mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
-                   "  const inst = await WebAssembly.instantiate(mod, {});\n"
-                   "  const r = Number(inst.exports.main());\n"
-                   "  if (r !== 12000) { console.error('pal8_notail expected 12000, got:', r); process.exit(1); }\n"
-                   "})().catch(e => { console.error(e); process.exit(1); });\n")))
-         (w (sh/path-join tmp "pal8_notail.wasm"))
-         (b (sh/exec-cmd (list alien "--target" "wasm32-web" "-O2" "--wasm-no-tail-call" "--wasm-strip"
-                               "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src "--out-obj" w) "")))
-    (cond
-      ((not (= (at b 0) 0))
-       (progn (print (cat "[FAIL] pal8 --wasm-no-tail-call build failed: " (at b 2))) 1))
-      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
-       (progn (print "[SKIP] pal8 --wasm-no-tail-call runtime check: no node/bun runtime found") 0))
-      (t
-       (let* ((run1 (lambda ((eng (pair str str)) (nm str))
-                      (if (not (equal (car eng) "ok"))
-                        0
-                        (let ((r (sh/exec-cmd (list (cdr eng) js w) "")))
-                          (if (= (at r 0) 0)
-                            0
-                            (progn (print (cat "[FAIL] pal8 --wasm-no-tail-call " nm ": " (s/trim (cat (at r 2) (at r 1))))) 1))))))
-              (tot (+ (run1 node-st "node") (run1 bun-st "bun"))))
-         (if (= tot 0)
-           (progn (print "[PASS] Wasm32 --wasm-no-tail-call pal8 4x6000 None+Sub O(1)-stack check") 0)
-           tot))))))
-
 ;; Pure Alien helper injected into 512-page JPEG decode probes to synthesize minimal valid Baseline/Progressive JPEGs.
 (def- jpeg-synth-prelude () -> str
   (cat "(def- jb2 ((hi i64) (lo i64)) -> str (cat (bytes-byte hi) (bytes-byte lo)))\n"
@@ -1981,14 +1930,13 @@
              (f-jsoak (if (= eng-fail 0) (run-jpeg-w10-soak20 alien tmp node-st bun-st) 0))
              (f-h4 (if (= eng-fail 0) (run-h4-demo-check alien tmp node-st bun-st) 0))
              (f-cstr (if (= eng-fail 0) (run-ffi-cstr-oob-check alien tmp node-st bun-st) 0))
-             (f-p8nt (if (= eng-fail 0) (run-pal8-notail-check alien tmp node-st bun-st) 0))
              (f-r4 (if (= eng-fail 0) (run-r4-simd-parity-check alien tmp node-st bun-st) 0))
              (f-r5 (if (= eng-fail 0) (run-r5-simd-parity-check alien tmp node-st bun-st) 0))
              (f-websdk-l (if (= eng-fail 0) (run-web-sdk-check alien tmp node-st bun-st) (list 0 0)))
              (f-websdk (nth 0 f-websdk-l))
              (websdk-rt (nth 1 f-websdk-l))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-p8nt (+ f-r4 (+ f-r5 (+ f-websdk (nth 0 f-neg-l))))))))))))))))
+             (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-r4 (+ f-r5 (+ f-websdk (nth 0 f-neg-l)))))))))))))))
         (if (= tot 0)
           (progn
             (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk="

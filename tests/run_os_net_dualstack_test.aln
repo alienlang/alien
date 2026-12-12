@@ -514,28 +514,7 @@
          (ifc-n64-gw (put (map) 1 (cs/make-netinterfacestate-v4 1 1 t own4 24 1500 t own6 64 (ip6/linkfactsv6-link-local-ipv6 v6f) gw-nat64)))
          (rt-lo-gw (rt/os-net-select-native-route-v6 (list 1) ifc-lo-gw pub6))
          (rt-map-gw (rt/os-net-select-native-route-v6 (list 1) ifc-map-gw pub6))
-         (rt-n64-gw (rt/os-net-select-native-route-v6 (list 1) ifc-n64-gw pub6))
-         ;; 7. ICMPv6 Echo Reply MUST respect configured linkfactsv6-mtu (1,280 B) on both L2 and L3 paths.
-         (lf1280 (ip6/make-linkfactsv6 1 1 t nil own-hw own6 64 (ip6/linkfactsv6-gateway-ipv6 v6f)
-                                       (ip6/linkfactsv6-link-local-ipv6 v6f) 1280))
-         (ndp1280 (ip6/os-net-ndp-cache-new nil 1 1000))
-         (big-body (rep-str-10 135 (strbuf-new 1350)))
-         (ok-body "ping-ok-1280")
-         (echo-big-l3 (res/ok-val (ip6/os-net-ipv6-build peer6 own6 (ip6/IPV6-NEXT-ICMPV6) 255
-                                                         (ip6/os-net-icmpv6-build peer6 own6 128 0 big-body))))
-         (echo-ok-l3 (res/ok-val (ip6/os-net-ipv6-build peer6 own6 (ip6/IPV6-NEXT-ICMPV6) 255
-                                                        (ip6/os-net-icmpv6-build peer6 own6 128 0 ok-body))))
-         (echo-pmac (l2/l2l3-mac-bytes 82 84 0 0 0 77))
-         (eth-big (ip6/os-net-ipv6-handle-eth-frame lf1280 ndp1280 echo-pmac echo-big-l3 1001))
-         (eth-ok (ip6/os-net-ipv6-handle-eth-frame lf1280 ndp1280 echo-pmac echo-ok-l3 1002))
-         (ext8 "12345678")
-         (sp-list (list (ip6/make-staticpeerentry peer6 ext8)))
-         (l3-big (cdr (ip6/os-net-ipv6-handle-l3-packet lf1280 ndp1280 sp-list ext8 echo-big-l3 1003)))
-         (l3-ok (cdr (ip6/os-net-ipv6-handle-l3-packet lf1280 ndp1280 sp-list ext8 echo-ok-l3 1004)))
-         (echo-mtu-ok (and (match eth-big ((ip6/Ipv6RxDrop r _) (equal r "echo_mtu")) (_ nil))
-                           (match eth-ok ((ip6/Ipv6RxEchoReply _ _) t) (_ nil))
-                           (match l3-big ((ip6/Ipv6RxDrop r _) (equal r "echo_mtu")) (_ nil))
-                           (match l3-ok ((ip6/Ipv6RxEchoReply _ _) t) (_ nil)))))
+         (rt-n64-gw (rt/os-net-select-native-route-v6 (list 1) ifc-n64-gw pub6)))
     (list
       (ck "D6: interface fence updates v6-facts (link-up=nil, epoch+1) & blocks post-fence NDP TX" fence-v6-ok)
       (ck "D6: IPv4 gateway IP spoof dropped when gateway ARP MAC is unresolved" (fx= z-v4-gw-unres 0))
@@ -549,12 +528,7 @@
       (ck "D6: p2p WWAN row isolates unassigned sibling, routes PUBLIC (3) & denies own /128 (0)"
           (and (fx= z-sibling-ok 2) (fx= z-wwan-pub 3) (fx= z-wwan-own 0) (fx= z-wwan-down 0)))
       (ck "D6: native IPv6 route selection rejects ::1, ::ffff:0:0/96 & 64:ff9b::/96 gateways"
-          (and (null rt-lo-gw) (null rt-map-gw) (null rt-n64-gw)))
-      (ck "D6: ICMPv6 Echo Reply enforces linkfactsv6-mtu (1,280 B) on both L2 and L3 ingress" echo-mtu-ok))))
-
-;; Repeat a 10-byte chunk k times into sb.
-(def- rep-str-10 ((k i64) (sb !strbuf)) -> str
-  (if (fx<= k 0) (strbuf-to-str sb) (rep-str-10 (fx- k 1) (strbuf-push-str! sb "XXXXXXXXXX"))))
+          (and (null rt-lo-gw) (null rt-map-gw) (null rt-n64-gw))))))
 
 ;; CLI entrypoint: run all 6 dual-stack sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 !io

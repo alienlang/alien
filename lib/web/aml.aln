@@ -12,7 +12,6 @@
   (import result :as res)
   (import web.types :as wt)
   (import web.html :as html)
-  (import web.http_cond :as hc)
   (import browser.sec_url :as u)
   (import browser.aml_ast :as ast)
   (import browser.aml_parse :as ap)
@@ -97,40 +96,29 @@
         ((and (>= n 2) (equal (sub s 0 2) "0.")) (parse-q-frac s 2 n 100 0))
         (t -1))))
 
-  ;; Extract quality weight (0..1000, default 1000, -1 if malformed/ambiguous) across all media-range parameters.
-  ;; Scans every parameter so duplicate q= values cannot bypass an explicit q=0 rejection.
-  (def- params-q-loop ((ps (list str)) (seen-q i64)) -> i64
+  ;; Extract quality weight (0..1000, default 1000, -1 if malformed) from media-range parameters.
+  (def- params-q-loop ((ps (list str))) -> i64
     (if (null ps)
-      (if (< seen-q 0) 1000 seen-q)
+      1000
       (let* ((p (trim-ows (car ps)))
              (n (len p)))
         (if (and (>= n 2) (or (= (byte p 0) 113) (= (byte p 0) 81)) (= (byte p 1) 61))
-          (let ((qv (parse-qval (trim-ows (sub p 2 n)))))
-            (cond
-              ((< qv 0) -1)
-              ((>= seen-q 0) (if (or (= seen-q 0) (= qv 0)) 0 -1))
-              (t (params-q-loop (cdr ps) qv))))
-          (params-q-loop (cdr ps) seen-q)))))
+          (parse-qval (trim-ows (sub p 2 n)))
+          (params-q-loop (cdr ps))))))
 
-  ;; Parse exact quality weight (-1 unseen, -2 explicitly rejected via q=0, 1..1000 positive) for an exact media type
-  ;; across Accept items. Wildcards (*/* and application/*) NEVER match AML media types.
+  ;; Parse exact quality weight (0..1000; 0 means explicitly unacceptable / absent) for an exact media type
+  ;; across all Accept header values. Wildcards (*/* and application/*) NEVER match AML media types!
   (def- scan-accept-items ((items (list str)) (target-lo str) (best i64)) -> i64
     (if (null items)
       best
       (let* ((parts (split-ch-go (car items) 0 0 (len (car items)) 59 nil))
              (mtype (bytes-ascii-downcase (trim-ows (if (null parts) "" (car parts)))))
-             (q (if (null parts) -1 (params-q-loop (cdr parts) -1))))
+             (q (if (null parts) -1 (params-q-loop (cdr parts)))))
         (if (and (equal mtype target-lo) (>= q 0))
-          ;; Explicit q=0 latches rejection (-2) regardless of item order; highest valid q wins otherwise.
-          (let ((next-best
-                  (cond
-                    ((or (= q 0) (= best -2)) -2)
-                    ((> q best) q)
-                    (t best))))
-            (scan-accept-items (cdr items) target-lo next-best))
+          ;; Explicit q=0 overrides or stays 0; highest valid q wins for duplicate exact entries.
+          (scan-accept-items (cdr items) target-lo (if (= q 0) 0 (if (> q best) q best)))
           (scan-accept-items (cdr items) target-lo best)))))
 
-  ;; Fold exact quality weight across all request Accept header lines preserving latched q=0 rejections.
   (def- scan-accept-hdrs ((hs (list str)) (target-lo str) (best i64)) -> i64
     (if (null hs)
       best
@@ -141,12 +129,9 @@
   ;; Return exact RFC 9110 quality weight (0..1000) for `exact-mime` across all request Accept headers.
   (def accept-parse-q ((req wt/WebReq) (exact-mime str)) -> i64
     (let ((hs (wt/req-headers-all req "accept")))
-      (if (null hs)
-        0
-        (let ((r (scan-accept-hdrs hs (bytes-ascii-downcase exact-mime) -1)))
-          (if (< r 0) 0 r)))))
+      (if (null hs) 0 (scan-accept-hdrs hs (bytes-ascii-downcase exact-mime) 0))))
 
-  ;; RFC 9110 §12.5.1 dual-serve content negotiation with unconditional `Vary: Accept` merged into existing Vary tokens.
+  ;; RFC 9110 §12.5.1 dual-serve content negotiation with unconditional `Vary: Accept`.
   ;; Selects .amlb or .aml ONLY on exact media-type match with q > 0; wildcards (*/*) ALWAYS fall back to SafeHtml!
   (def web-negotiate-aml ((req wt/WebReq) (status i64) (headers (list (pair str str)))
                           (aml-doc SafeAml) (html-fallback html/SafeHtml)) -> wt/WebResp
@@ -157,8 +142,4 @@
                ((and (> q-bin 0) (>= q-bin q-sexp)) (resp-aml-bin status headers aml-doc))
                ((> q-sexp 0) (resp-aml-text status headers aml-doc))
                (t (wt/resp-html-safe status headers html-fallback)))))
-      (wt/make-webresp (wt/webresp-status base-resp)
-        (hc/vary-merge (wt/webresp-headers base-resp) (list "Accept"))
-        (wt/webresp-trailers base-resp)
-        (wt/webresp-body base-resp)
-        (wt/webresp-raw-html-unsafe base-resp)))))
+      (wt/resp-with-header base-resp "vary" "Accept"))))

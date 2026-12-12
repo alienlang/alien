@@ -1,7 +1,6 @@
 ;;; lib/touch/aot_arm64.aln -- Direct MIR-Mob to freestanding AArch64
-;;; relocatable object emitter (Mach-O arm64-apple-ios17.0,
-;;; arm64-apple-ios17.0-simulator, and ELF64 aarch64-linux-android29)
-;;; implementing docs/TOUCH-WAVE3.md §B.
+;;; relocatable object emitter (Mach-O arm64-apple-ios17.0 and ELF64
+;;; aarch64-linux-android29) implementing docs/TOUCH-WAVE3.md §B.
 ;;;
 ;;; Milestone 1 scope: byte-exact §B.5 Mach-O and ELF64 object writers for a
 ;;; trivial empty-body MIR module (vtable + schema descriptor + surface
@@ -19,68 +18,51 @@
   (import touch.aot_arm64_mir :as mir)
   (import touch.aot_arm64_emit :as em)
   (import result :as res)
-  (export AotArm64Target TgtIosArm64 TgtIosSimArm64 TgtAndroidArm64 target-eq?
+  (export AotArm64Target TgtIosArm64 TgtAndroidArm64 target-eq?
           AotArm64Result AotArm64Ok AotArm64Err
           aot-arm64-ok? aot-arm64-err? aot-arm64-ok-bytes
           aot-arm64-err-code aot-arm64-err-msg
-          AM-ARM64-PROFILE-LEGACY-V1 AM-ARM64-PROFILE-WAVE3-V1 AM-ARM64-PROFILE-UI-V1
+          AM-ARM64-PROFILE-LEGACY-V1 AM-ARM64-PROFILE-WAVE3-V1
           aot-arm64-emit-obj aot-arm64-compile-src
-          target-triple target-is-ios? target-is-ios-sim? target-is-macho? target-is-android?)
+          target-triple target-is-ios? target-is-android?)
 
   ;; ---------------------------------------------------------------------------
   ;; Public target + result ADTs
   ;; ---------------------------------------------------------------------------
 
-  ;; Supported ARM64 relocatable object targets (§B.5 table + iOS Simulator arm64).
+  ;; Supported ARM64 relocatable object targets (§B.5 table).
   (data AotArm64Target
     (TgtIosArm64)
-    (TgtIosSimArm64)
     (TgtAndroidArm64))
 
   ;; Structural equality between target tags.
   (def target-eq? ((a AotArm64Target) (b AotArm64Target)) -> bool
     (cond
       ((and (target-is-ios? a) (target-is-ios? b)) t)
-      ((and (target-is-ios-sim? a) (target-is-ios-sim? b)) t)
       ((and (target-is-android? a) (target-is-android? b)) t)
       (t nil)))
 
-  ;; True iff tg is the iOS device Mach-O target (PLATFORM_IOS = 2).
+  ;; True iff tg is the iOS Mach-O target.
   (def target-is-ios? ((tg AotArm64Target)) -> bool
     (match tg
       ((TgtIosArm64) t)
-      ((TgtIosSimArm64) nil)
       ((TgtAndroidArm64) nil)))
-
-  ;; True iff tg is the iOS Simulator arm64 Mach-O target (PLATFORM_IOSSIMULATOR = 7).
-  (def target-is-ios-sim? ((tg AotArm64Target)) -> bool
-    (match tg
-      ((TgtIosSimArm64) t)
-      ((TgtIosArm64) nil)
-      ((TgtAndroidArm64) nil)))
-
-  ;; True iff tg emits a Mach-O arm64 object (iOS device or iOS Simulator).
-  (def target-is-macho? ((tg AotArm64Target)) -> bool
-    (or (target-is-ios? tg) (target-is-ios-sim? tg)))
 
   ;; True iff tg is the Android ELF64 target.
   (def target-is-android? ((tg AotArm64Target)) -> bool
     (match tg
       ((TgtAndroidArm64) t)
-      ((TgtIosArm64) nil)
-      ((TgtIosSimArm64) nil)))
+      ((TgtIosArm64) nil)))
 
   ;; Canonical §B.5 target triple string for descriptor emission.
   (def target-triple ((t AotArm64Target)) -> str
     (match t
       ((TgtIosArm64) "arm64-apple-ios17.0")
-      ((TgtIosSimArm64) "arm64-apple-ios17.0-simulator")
       ((TgtAndroidArm64) "aarch64-linux-android29")))
 
-  ;; Immutable per-module surface profile companion (§A.2 / §B.2.1 / AM_PROFILE_UI_V1).
+  ;; Immutable per-module surface profile companion (§A.2 / §B.2.1).
   (def AM-ARM64-PROFILE-LEGACY-V1 () -> i64 0)
   (def AM-ARM64-PROFILE-WAVE3-V1 () -> i64 1)
-  (def AM-ARM64-PROFILE-UI-V1 () -> i64 2)
 
   ;; Outcome of a direct ARM64 lowering attempt. Bytes are the exact
   ;; relocatable object image ready for atomic rename onto the destination.
@@ -482,7 +464,6 @@
   (def- lc-symtab () -> i64 2)
   (def- lc-dysymtab () -> i64 11)
   (def- platform-ios () -> i64 2)
-  (def- platform-ios-sim () -> i64 7)  ; PLATFORM_IOSSIMULATOR
   (def- minos-ios-17-0 () -> i64 1114112)  ; 0x00110000
   (def- s-attr-pure-instructions () -> i64 2147483648)  ; 0x80000000
   (def- s-attr-some-instructions () -> i64 1024)       ; 0x00000400
@@ -530,11 +511,11 @@
   (def- macho-header ((ncmds i64) (sizeof-cmds i64)) -> str
     (macho-header-flags ncmds sizeof-cmds (macho-flag-subsections)))
 
-  ;; Emit the LC_BUILD_VERSION command (cmdsize=24, ntools=0; platform=2 iOS, 7 iOS Simulator).
-  (def- macho-lc-build-version ((platform i64)) -> str
+  ;; Emit the LC_BUILD_VERSION command (cmdsize=24, ntools=0).
+  (def- macho-lc-build-version () -> str
     (cat (le32 (lc-build-version))
          (le32 24)
-         (le32 platform)
+         (le32 (platform-ios))
          (le32 (minos-ios-17-0))
          (le32 0)                                ; sdk = 0 per §B.5
          (le32 0)))                              ; ntools = 0
@@ -731,7 +712,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Produce the final Mach-O byte image for the trivial-module milestone.
-  (def- emit-macho ((m fe/MirMod) (sym-prefix str) (profile i64) (platform i64)) -> AotArm64Result
+  (def- emit-macho ((m fe/MirMod) (sym-prefix str) (profile i64)) -> AotArm64Result
     (let* ((desc (fe/mirmod-schema-desc m))
            (desc-len (len desc))
            (cap-mask (fe/mirmod-cap-mask m))
@@ -803,7 +784,7 @@
                   (le32 3)                               ; nsects = 3
                   (le32 0)))                             ; flags
            (lc-segment (cat seg-fixed (cat sec-text (cat sec-const sec-datac))))
-           (lc-bv (macho-lc-build-version platform))
+           (lc-bv (macho-lc-build-version))
            (lc-st (macho-lc-symtab symoff nsyms stroff strsz))
            (lc-dst (macho-lc-dysymtab nlocal nextdef nundef))
            (mh (macho-header 4 lc-size))
@@ -1201,10 +1182,9 @@
        (AotArm64Err (p/AM-ERR-INVALID)
                     "aot_arm64: sym-prefix must be a non-empty C identifier"))
       ((and (not (= profile (AM-ARM64-PROFILE-LEGACY-V1)))
-            (not (= profile (AM-ARM64-PROFILE-WAVE3-V1)))
-            (not (= profile (AM-ARM64-PROFILE-UI-V1))))
+            (not (= profile (AM-ARM64-PROFILE-WAVE3-V1))))
        (AotArm64Err (p/AM-ERR-INVALID)
-                    "aot_arm64: profile must be 0 (legacy-v1), 1 (wave3-v1), or 2 (ui-v1)"))
+                    "aot_arm64: profile must be 0 (legacy-v1) or 1 (wave3-v1)"))
       (t (emit-obj-after-check m sym-prefix target profile))))
 
   ;; ---------------------------------------------------------------------------
@@ -1282,7 +1262,7 @@
 
   ;; Emit Mach-O arm64 object for any CompiledModule.
   (def- emit-macho-full ((m fe/MirMod) (cm em/CompiledModule)
-                         (sym-prefix str) (profile i64) (platform i64)) -> AotArm64Result
+                         (sym-prefix str) (profile i64)) -> AotArm64Result
     (let* ((desc (fe/mirmod-schema-desc m))
            (desc-len (len desc))
            (cap-mask (fe/mirmod-cap-mask m))
@@ -1378,7 +1358,7 @@
            (image (bytes-concat
                     (list (macho-header-flags 4 lc-size 0)
                           lc-segment
-                          (macho-lc-build-version platform)
+                          (macho-lc-build-version)
                           (macho-lc-symtab symoff nsyms stroff strsz)
                           (macho-lc-dysymtab nlocal nextdef nundef)
                           (zeros (align-pad file-off-cmds-end 16))
@@ -1554,17 +1534,16 @@
     (match (validate-mir-mod m)
       ((res/Err msg) (AotArm64Err (p/AM-ERR-VERIFY) msg))
       ((res/Ok _)
-       (let ((macho-plat (if (target-is-ios-sim? target) (platform-ios-sim) (platform-ios))))
-         (if (mir/mir-is-trivial? m)
-           (if (target-is-macho? target)
-             (emit-macho m sym-prefix profile macho-plat)
-             (emit-elf m sym-prefix profile))
-           (match (mir/compile-mir-to-arm64 m)
-             ((res/Err ep) (AotArm64Err (car ep) (cdr ep)))
-             ((res/Ok cm)
-              (if (target-is-macho? target)
-                (emit-macho-full m cm sym-prefix profile macho-plat)
-                (emit-elf-full m cm sym-prefix profile)))))))))
+       (if (mir/mir-is-trivial? m)
+         (if (target-is-ios? target)
+           (emit-macho m sym-prefix profile)
+           (emit-elf m sym-prefix profile))
+         (match (mir/compile-mir-to-arm64 m)
+           ((res/Err ep) (AotArm64Err (car ep) (cdr ep)))
+           ((res/Ok cm)
+            (if (target-is-ios? target)
+              (emit-macho-full m cm sym-prefix profile)
+              (emit-elf-full m cm sym-prefix profile))))))))
 
   ;; Compile source through fe.aln, then emit the relocatable object.
   (def aot-arm64-compile-src ((src str) (sym-prefix str)

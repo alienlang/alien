@@ -892,7 +892,7 @@ pub fn xa_dwc_step_frame(st: Val, pk: Val, a64: Val) -> Val {
             xa_dwc_st((if (sp < 0) { -1 } else { al_wrap((sp + a)) }), fp, sv)
         }
         4 => {
-            xa_dwc_st((if ((sp < 0) || (sp < a)) { -1 } else { al_wrap((sp - a)) }), fp, sv)
+            xa_dwc_st((if (sp < a) { -1 } else { al_wrap((sp - a)) }), fp, sv)
         }
         5 => {
             xa_dwc_st(sp, sp, lost)

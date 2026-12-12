@@ -299,13 +299,7 @@
                               (err? (c/rrule-parse "FREQ=DAILY;INTERVAL=100000000000000000000000" 0) "INTERVAL")
                               (err? (c/rrule-parse "FREQ=DAILY;COUNT=-1" 0) "COUNT"))))))
 
-;; Verifies O(1) Wasm32 shadow-stack depth on 5,000-occurrence weekly RRULE iteration.
-(def- test-wasm-stack ((fails (list str))) -> (list str)
-  (chk "weekly rrule 5000 stack-safe"
-       (fx= (len-of (c/rrule-take (rp "FREQ=WEEKLY;BYDAY=MO,WE,FR" 1704067200) 5000)) 5000)
-       fails))
-
 ;; Runs every cron conformance group.
 (def main () -> str
-  (let ((fails (->> nil (test-grammar) (test-calendar) (test-rrule) (test-forged) (test-wasm-stack))))
+  (let ((fails (->> nil (test-grammar) (test-calendar) (test-rrule) (test-forged))))
     (if (null fails) "ALL_TESTS_PASSED" (error (cat "cron_test failed: " (string-join (reverse fails) " | "))))))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 93 fns, 7 structs | 15 effectful]
+# [Alien pure view (python) | 92 fns, 7 structs | 14 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -12,10 +12,6 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
-def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
-    if a is b: return True
-    if (a is None or a is False) and (b is None or b is False): return True
-    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
@@ -46,8 +42,6 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-err-fields, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
 
 import acr_net as net
-
-import acr_ref as ref
 
 import result
 
@@ -852,29 +846,24 @@ def acr_pg__decode_pg_counted(blen, buf, bstart, bend, label, dec_fn, ctor):
         ]
     ]
 
-# Emit a synchronous connection-actor RPC: fast-fail if dead, drain stale replies, send req, await matching ref.
+# Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
 # macro
-def acr_pg__pg_conn_rpc(conn, req_ctor, req_args, reply_ctor, dead_val, timeout_val):
+def acr_pg__pg_conn_rpc(conn, req_ctor, req_args, reply_ctor, timeout_val):
     return [
-        sym("let"),
-        [[sym("actor"), [sym("pgconn-actor"), conn]]],
+        sym("progn"),
+        [sym("drain-pg-replies")],
         [
-            sym("if"),
-            [sym("not"), [sym("__acr_rt_pid_alive"), sym("actor")]],
-            dead_val,
+            sym("let"),
             [
-                sym("progn"),
-                [sym("drain-pg-replies")],
-                [
-                    sym("let"),
-                    [[sym("ref"), [sym("fresh-ref")]], [sym("wait"), [sym("reply-wait-ms"), conn]]],
-                    [sym("send"), sym("actor"), cons(req_ctor, cons([sym("self")], cons(sym("ref"), req_args)))],
-                    [
-                        sym("recv-match"),
-                        [[reply_ctor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
-                        [[sym(":after"), sym("wait")], timeout_val]
-                    ]
-                ]
+                [sym("actor"), [sym("pgconn-actor"), conn]],
+                [sym("ref"), [sym("fresh-ref")]],
+                [sym("wait"), [sym("reply-wait-ms"), conn]]
+            ],
+            [sym("send"), sym("actor"), cons(req_ctor, cons([sym("self")], cons(sym("ref"), req_args)))],
+            [
+                sym("recv-match"),
+                [[reply_ctor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
+                [[sym(":after"), sym("wait")], timeout_val]
             ]
         ]
     ]
@@ -1086,25 +1075,12 @@ def acr_pg__pg_error_message(fields: list[tuple[int, str]]) -> str:
     msg = acr_pg__find_err_field(fields, 77)
     return (("ERROR" if (sev is None) else sev) + ("" if (sqlstate is None) else (" [" + sqlstate + "]")) + ": " + ("unknown Postgres error" if (msg is None) else msg))
 
-# Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+# Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+# before each request, so a late reply to a timed-out request can never match a later one.
 # local
-# !caps: !actors
-def acr_pg____acr_rt_pid_alive[M](p: Pid[M]) -> bool:
-    _s = self()
-    if al_eq(p, _s):
-        return True
-    else:
-        return pidp(p)
-
-# Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
-# local
-# !caps: (!io !actors)
+# !caps: !io
 def acr_pg__fresh_ref() -> int:
-    r = ref.acr_make_ref()
-    if (r is None):
-        return sys_time_ns()
-    else:
-        return r
+    return sys_time_ns()
 
 # Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
 # local
@@ -1373,39 +1349,39 @@ def acr_pg__pg_query_loop(fd: int, cur: tuple[str, int], deadline: int, cols: li
 def acr_pg__pg_conn_loop(fd: int, buf: str, timeout_ms: int, closed: bool) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrPg__PgReqQuery(reply, ref_2, sql):
+        case AcrPg__PgReqQuery(reply, ref, sql):
             if al_truthy(closed):
-                send(reply, AcrPg__PgQueryReply(ref_2, err("io: Postgres connection closed")))
+                send(reply, AcrPg__PgQueryReply(ref, err("io: Postgres connection closed")))
                 return acr_pg__pg_conn_loop(fd, buf, timeout_ms, True)
             else:
                 __xar_m = acr_pg__pg_encode_query(sql)
                 if False:
-                    send(reply, AcrPg__PgQueryReply(ref_2, err(e)))
+                    send(reply, AcrPg__PgQueryReply(ref, err(e)))
                     return acr_pg__pg_conn_loop(fd, buf, timeout_ms, None)
                 elif False:
                     deadline = acr_pg__deadline_after(timeout_ms)
                     if (not al_truthy(acr_pg__tcp_write_all(fd, wbytes, deadline))):
                         net.acr_tcp_close(fd)
-                        send(reply, AcrPg__PgQueryReply(ref_2, err("io: failed writing Query message")))
+                        send(reply, AcrPg__PgQueryReply(ref, err("io: failed writing Query message")))
                         return acr_pg__pg_conn_loop(fd, "", timeout_ms, True)
                     else:
                         __xar_m_2 = acr_pg__pg_query_loop(fd, cons(buf, 0), deadline, None, None, 0, None, 0, 0, "", None, 0, None)
                         if False:
-                            send(reply, AcrPg__PgQueryReply(ref_2, head(p)))
+                            send(reply, AcrPg__PgQueryReply(ref, head(p)))
                             return acr_pg__pg_conn_loop(fd, acr_pg__cur_rest(tail(p)), timeout_ms, None)
                         elif False:
                             net.acr_tcp_close(fd)
-                            send(reply, AcrPg__PgQueryReply(ref_2, err(e)))
+                            send(reply, AcrPg__PgQueryReply(ref, err(e)))
                             return acr_pg__pg_conn_loop(fd, "", timeout_ms, True)
                         else:
                             return None
                 else:
                     return None
-        case AcrPg__PgReqClose(reply, ref_2):
+        case AcrPg__PgReqClose(reply, ref):
             if (not al_truthy(closed)):
                 acr_pg__tcp_write_all(fd, acr_pg__pg_encode_terminate(), acr_pg__deadline_after(timeout_ms))
                 net.acr_tcp_close(fd)
-            send(reply, AcrPg__PgCloseReply(ref_2, True))
+            send(reply, AcrPg__PgCloseReply(ref, True))
             return sym("closed")
 
 # Return t iff res is an Err.
@@ -1500,37 +1476,10 @@ def acr_pg__pg_query(conn: AcrPg__PgConn, sql: str) -> Result[AcrPg__PgQueryResu
     elif (al_len(sql) > 16777211):
         return err("limit: Postgres message body exceeds 16 MiB")
     else:
-        return acr_pg__pg_conn_rpc(conn, acr_pg__pgreqquery, sql(), acr_pg__pgqueryreply, err("io: Postgres connection closed"), err("io: pg-query actor reply timeout"))
+        return acr_pg__pg_conn_rpc(conn, acr_pg__pgreqquery, sql(), acr_pg__pgqueryreply, err("io: pg-query actor reply timeout"))
 
-# Send PostgreSQL Terminate ('X'), close the TCP socket, stop the connection actor, and consume
-# its DOWN so subsequent operations observe the closed actor immediately with zero stale mail.
+# Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
 # !caps: (!io !actors)
 def acr_pg__pg_close(conn: AcrPg__PgConn) -> bool:
-    actor = acr_pg__pgconn_actor(conn)
-    if (not al_truthy(acr_pg____acr_rt_pid_alive(actor))):
-        return None
-    else:
-        acr_pg__drain_pg_replies()
-        ref_2 = acr_pg__fresh_ref()
-        wait = acr_pg__reply_wait_ms(conn)
-        monitor(actor)
-        send(actor, AcrPg__PgReqClose(self(), ref_2))
-        __xar_msg = recv_timeout(wait)  # recv-match
-        if __xar_msg is None:
-            return None
-        else:
-            __xar_m = __xar_msg[1]
-            match __xar_m:
-                case AcrPg__PgCloseReply(r, ok) if al_num_eq(r, ref_2):
-                    __xar_msg_2 = recv_timeout(2000)  # recv-match
-                    if __xar_msg_2 is None:
-                        None
-                    else:
-                        __xar_m_2 = __xar_msg_2[1]
-                        match __xar_m_2:
-                            case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, actor)):
-                                True
-                    return ok
-                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, actor)):
-                    return None
+    return acr_pg__pg_conn_rpc(conn, acr_pg__pgreqclose, None, acr_pg__pgclosereply, None)
 

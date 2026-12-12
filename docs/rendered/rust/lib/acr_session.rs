@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 40 fns, 13 structs | 30 effectful]
-// effects: spawn=5
+// [Alien pure view (rust) | 36 fns, 13 structs | 26 effectful]
+// effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -71,84 +71,15 @@ pub mod acr_session {
 
     /// The two wire types are fixed together so data receives infer the payload
     /// from the endpoint, not from an unrelated caller-chosen return annotation.
-    /// gate is an endpoint-local sentinel actor retired synchronously the instant
-    /// this endpoint consumes its peer's terminal DOWN, cleanly separating an
-    /// already-consumed DOWN from one still in flight in rt_acr_reap_actor.
     pub struct SessionPeer<Incoming, Outgoing> {
         pub local: Pid<SessionWire<Incoming>>,
         pub remote: Pid<SessionWire<Outgoing>>,
         pub remote_id: Pid<Symbol>,
         pub capacity: i64,
-        pub gate: Pid<Symbol>,
     }
 
-    pub fn make_sessionpeer<Incoming, Outgoing>(local: Pid<SessionWire<Incoming>>, remote: Pid<SessionWire<Outgoing>>, remote_id: Pid<Symbol>, capacity: i64, gate: Pid<Symbol>) -> SessionPeer<Incoming, Outgoing> {
-        SessionPeer { local, remote, remote_id, capacity, gate }
-    }
-
-    /// Endpoint-local sentinel actor: exits on 'close (when its owning endpoint consumes
-    /// peer DOWN) or when its owner exits, leaving zero leaked actors or stale mail.
-    // local
-    // !caps: !actors
-    fn session_gate_loop(owner: Pid<Symbol>) -> bool {
-        let __xar_msg = recv(); // recv-match
-        if (__xar_msg == sym("close")) {
-            true
-        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-            (|from| (from == owner))(head(tail(__xar_msg)))) {
-            let from = head(tail(__xar_msg));
-            true
-        } else {
-            None
-        }
-    }
-
-    /// Spawn a sentinel gate actor bound to owner's lifetime.
-    // local
-    // !caps: !actors
-    fn session_spawn_gate(owner: Pid<Symbol>) -> Pid<Symbol> {
-        spawn(
-            (|| {
-                monitor(owner);
-                session_gate_loop(owner)
-            }),
-            None
-        )
-    }
-
-    /// Discard any unread mail in an exiting worker's private mailbox before retiring its gate
-    /// so ALIEN_ACR_MAX_MBOX=4 always has headroom for the gate's DOWN notice.
-    // local
-    // !caps: !actors
-    fn session_drain_all() -> bool {
-        let __xar_msg = recv_timeout(0); // recv-match
-        match __xar_msg {
-            None => {
-                true
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    _ => {
-                        session_drain_all()
-                    }
-                }
-            }
-        }
-    }
-
-    /// Synchronously retire gate and consume its DOWN so (__acr_rt_pid_alive gate) is guaranteed
-    /// nil before returning and zero stale notices or live-actor slots remain.
-    // local
-    // !caps: !actors
-    fn session_retire_gate(gate: Pid<Symbol>) -> bool {
-        if (!al_truthy(&(__acr_rt_pid_alive(gate)))) {
-            true
-        } else {
-            monitor(gate);
-            send(gate, sym("close"));
-            await_down(gate);
-            true
-        }
+    pub fn make_sessionpeer<Incoming, Outgoing>(local: Pid<SessionWire<Incoming>>, remote: Pid<SessionWire<Outgoing>>, remote_id: Pid<Symbol>, capacity: i64) -> SessionPeer<Incoming, Outgoing> {
+        SessionPeer { local, remote, remote_id, capacity }
     }
 
     /// Start a local typed worker with an explicit per-lane credit window.
@@ -160,17 +91,12 @@ pub mod acr_session {
         } else {
             let owner_id: Pid<Symbol> = self_();
             let owner: Pid<SessionWire<Incoming>> = self_();
-            let owner_gate = session_spawn_gate(owner_id);
             let raw_peer = spawn(
                 (|| {
                     monitor(owner);
                     let local: Pid<SessionWire<Outgoing>> = self_();
-                    let local_id: Pid<Symbol> = self_();
-                    let peer_gate = session_spawn_gate(local_id);
                     send(local, acr_session::SessionWire::SessionAck(owner_id, capacity));
-                    worker(make_sessionpeer(local, owner, owner_id, capacity, peer_gate));
-                    session_drain_all();
-                    session_retire_gate(peer_gate)
+                    worker(make_sessionpeer(local, owner, owner_id, capacity))
                 }),
                 None
             );
@@ -178,7 +104,7 @@ pub mod acr_session {
             let peer: Pid<SessionWire<Outgoing>> = raw_peer;
             monitor(peer);
             send(owner, acr_session::SessionWire::SessionAck(peer_id, capacity));
-            make_sessionpeer(owner, peer, peer_id, capacity, owner_gate)
+            make_sessionpeer(owner, peer, peer_id, capacity)
         }
     }
 
@@ -314,14 +240,13 @@ pub mod acr_session {
     }
 
     /// Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
-    /// immediately if this endpoint's gate is already retired (peer DOWN already consumed).
+    /// immediately if the peer is already dead with its DOWN previously consumed.
     // local
     // !caps: !actors
     fn session_spend<A, B>(endpoint: SessionPeer<A, B>) -> bool {
         let owner = sessionpeer_local(endpoint);
         let peer = sessionpeer_remote(endpoint);
-        let gate = sessionpeer_gate(endpoint);
-        if ((!(self_() == owner)) || (!al_truthy(&(__acr_rt_pid_alive(gate))))) {
+        if (!(self_() == owner)) {
             None
         } else {
             let dead = {
@@ -353,30 +278,72 @@ pub mod acr_session {
             if al_truthy(&(dead)) {
                 None
             } else {
-                let __xar_msg = recv(); // recv-match
-                if (matches!(__xar_msg, acr_session::SessionWire::SessionAck(..)) &&
-                    (|from, count| (from == peer))(__xar_msg.from, __xar_msg.count)) {
-                    let from = __xar_msg.from;
-                    let count = __xar_msg.count;
-                    if (count > 1) {
-                        send(owner, acr_session::SessionWire::SessionAck(from, al_wrap((count - 1))));
+                let fast = {
+                    let __xar_msg = recv_timeout(0); // recv-match
+                    match __xar_msg {
+                        None => {
+                            sym("none")
+                        }
+                        Some(__xar_m) => {
+                            if (matches!(__xar_m, acr_session::SessionWire::SessionAck(..)) &&
+                                (|from, count| (from == peer))(__xar_m.from, __xar_m.count)) {
+                                let from = __xar_m.from;
+                                let count = __xar_m.count;
+                                if (count > 1) {
+                                    send(owner, acr_session::SessionWire::SessionAck(from, al_wrap((count - 1))));
+                                }
+                                sym("ok")
+                            } else if (matches!(__xar_m, acr_session::SessionWire::SessionPeerDown(..)) &&
+                                (|from, reason| (from == peer))(__xar_m.from, __xar_m.reason)) {
+                                let from = __xar_m.from;
+                                let reason = __xar_m.reason;
+                                send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                                sym("dead")
+                            } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                                (|from, reason| (from == peer))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                                let from = head(tail(__xar_m));
+                                let reason = head(tail(tail(__xar_m)));
+                                session_drain_acks(peer);
+                                send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                                sym("dead")
+                            } else {
+                                None
+                            }
+                        }
                     }
+                };
+                if al_eq(fast, sym("ok")) {
                     true
-                } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
-                    (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
-                    let from = __xar_msg.from;
-                    let reason = __xar_msg.reason;
-                    send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                } else if al_eq(fast, sym("dead")) {
                     None
-                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                    (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
-                    let from = head(tail(__xar_msg));
-                    let reason = head(tail(tail(__xar_msg)));
-                    session_drain_acks(peer);
-                    send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                } else if (!al_truthy(&(__acr_rt_pid_alive(peer)))) {
                     None
                 } else {
-                    None
+                    let __xar_msg = recv(); // recv-match
+                    if (matches!(__xar_msg, acr_session::SessionWire::SessionAck(..)) &&
+                        (|from, count| (from == peer))(__xar_msg.from, __xar_msg.count)) {
+                        let from = __xar_msg.from;
+                        let count = __xar_msg.count;
+                        if (count > 1) {
+                            send(owner, acr_session::SessionWire::SessionAck(from, al_wrap((count - 1))));
+                        }
+                        true
+                    } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
+                        (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
+                        let from = __xar_msg.from;
+                        let reason = __xar_msg.reason;
+                        send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                        None
+                    } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                        (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                        let from = head(tail(__xar_msg));
+                        let reason = head(tail(tail(__xar_msg)));
+                        session_drain_acks(peer);
+                        send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                        None
+                    } else {
+                        None
+                    }
                 }
             }
         }
@@ -401,40 +368,78 @@ pub mod acr_session {
         let peer = sessionpeer_remote(endpoint);
         let peer_id = sessionpeer_remote_id(endpoint);
         let cap = sessionpeer_capacity(endpoint);
-        let gate = sessionpeer_gate(endpoint);
         if (!(self_() == owner)) {
             make_sessionclosed(sym("not-owner"))
-        } else if (!al_truthy(&(__acr_rt_pid_alive(gate)))) {
-            make_sessionclosed(sym("closed"))
         } else {
-            let __xar_msg = recv(); // recv-match
-            if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
-                (|from, value| (from == peer))(__xar_msg.from, __xar_msg.value)) {
-                let from = __xar_msg.from;
-                let value = __xar_msg.value;
-                session_return_credit(owner, peer, peer_id, cap);
-                make_sessionreply(value)
-            } else if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
-                (|from| (from == peer))(__xar_msg.from)) {
-                let from = __xar_msg.from;
-                session_return_credit(owner, peer, peer_id, cap);
-                make_sessionclosed(sym("protocol"))
-            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
-                (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
-                let from = __xar_msg.from;
-                let reason = __xar_msg.reason;
+            let queued = {
+                let __xar_msg = recv_timeout(0); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        if (matches!(__xar_m, acr_session::SessionWire::SessionData(..)) &&
+                            (|from, value| (from == peer))(__xar_m.from, __xar_m.value)) {
+                            let from = __xar_m.from;
+                            let value = __xar_m.value;
+                            session_return_credit(owner, peer, peer_id, cap);
+                            make_sessionreply(value)
+                        } else if (matches!(__xar_m, acr_session::SessionWire::Select(..)) &&
+                            (|from| (from == peer))(__xar_m.from)) {
+                            let from = __xar_m.from;
+                            session_return_credit(owner, peer, peer_id, cap);
+                            make_sessionclosed(sym("protocol"))
+                        } else if (matches!(__xar_m, acr_session::SessionWire::SessionPeerDown(..)) &&
+                            (|from, reason| (from == peer))(__xar_m.from, __xar_m.reason)) {
+                            let from = __xar_m.from;
+                            let reason = __xar_m.reason;
+                            session_drain_acks(peer);
+                            make_sessionclosed(reason)
+                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|from, reason| (from == peer))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                            let from = head(tail(__xar_m));
+                            let reason = head(tail(tail(__xar_m)));
+                            session_drain_acks(peer);
+                            make_sessionclosed(reason)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            if (!queued.is_none()) {
+                queued
+            } else if (!al_truthy(&(__acr_rt_pid_alive(peer)))) {
                 session_drain_acks(peer);
-                session_retire_gate(gate);
-                make_sessionclosed(reason)
-            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
-                let from = head(tail(__xar_msg));
-                let reason = head(tail(tail(__xar_msg)));
-                session_drain_acks(peer);
-                session_retire_gate(gate);
-                make_sessionclosed(reason)
+                make_sessionclosed(sym("closed"))
             } else {
-                None
+                let __xar_msg = recv(); // recv-match
+                if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
+                    (|from, value| (from == peer))(__xar_msg.from, __xar_msg.value)) {
+                    let from = __xar_msg.from;
+                    let value = __xar_msg.value;
+                    session_return_credit(owner, peer, peer_id, cap);
+                    make_sessionreply(value)
+                } else if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
+                    (|from| (from == peer))(__xar_msg.from)) {
+                    let from = __xar_msg.from;
+                    session_return_credit(owner, peer, peer_id, cap);
+                    make_sessionclosed(sym("protocol"))
+                } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
+                    (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
+                    let from = __xar_msg.from;
+                    let reason = __xar_msg.reason;
+                    session_drain_acks(peer);
+                    make_sessionclosed(reason)
+                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                    (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                    let from = head(tail(__xar_msg));
+                    let reason = head(tail(tail(__xar_msg)));
+                    session_drain_acks(peer);
+                    make_sessionclosed(reason)
+                } else {
+                    None
+                }
             }
         }
     }
@@ -457,90 +462,184 @@ pub mod acr_session {
         let peer = sessionpeer_remote(endpoint);
         let peer_id = sessionpeer_remote_id(endpoint);
         let cap = sessionpeer_capacity(endpoint);
-        let gate = sessionpeer_gate(endpoint);
         if (!(self_() == owner)) {
             make_sessionclosed(sym("not-owner"))
-        } else if (!al_truthy(&(__acr_rt_pid_alive(gate)))) {
+        } else {
+            let queued = {
+                let __xar_msg = recv_timeout(0); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        if (matches!(__xar_m, acr_session::SessionWire::Select(..)) &&
+                            (|from, right| (from == peer))(__xar_m.from, __xar_m.right)) {
+                            let from = __xar_m.from;
+                            let right = __xar_m.right;
+                            session_return_credit(owner, peer, peer_id, cap);
+                            make_offer(right)
+                        } else if (matches!(__xar_m, acr_session::SessionWire::SessionData(..)) &&
+                            (|from| (from == peer))(__xar_m.from)) {
+                            let from = __xar_m.from;
+                            session_return_credit(owner, peer, peer_id, cap);
+                            make_sessionclosed(sym("protocol"))
+                        } else if (matches!(__xar_m, acr_session::SessionWire::SessionPeerDown(..)) &&
+                            (|from, reason| (from == peer))(__xar_m.from, __xar_m.reason)) {
+                            let from = __xar_m.from;
+                            let reason = __xar_m.reason;
+                            session_drain_acks(peer);
+                            make_sessionclosed(reason)
+                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|from, reason| (from == peer))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                            let from = head(tail(__xar_m));
+                            let reason = head(tail(tail(__xar_m)));
+                            session_drain_acks(peer);
+                            make_sessionclosed(reason)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            if (!queued.is_none()) {
+                queued
+            } else if (!al_truthy(&(__acr_rt_pid_alive(peer)))) {
+                session_drain_acks(peer);
+                make_sessionclosed(sym("closed"))
+            } else {
+                let __xar_msg = recv(); // recv-match
+                if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
+                    (|from, right| (from == peer))(__xar_msg.from, __xar_msg.right)) {
+                    let from = __xar_msg.from;
+                    let right = __xar_msg.right;
+                    session_return_credit(owner, peer, peer_id, cap);
+                    make_offer(right)
+                } else if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
+                    (|from| (from == peer))(__xar_msg.from)) {
+                    let from = __xar_msg.from;
+                    session_return_credit(owner, peer, peer_id, cap);
+                    make_sessionclosed(sym("protocol"))
+                } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
+                    (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
+                    let from = __xar_msg.from;
+                    let reason = __xar_msg.reason;
+                    session_drain_acks(peer);
+                    make_sessionclosed(reason)
+                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                    (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                    let from = head(tail(__xar_msg));
+                    let reason = head(tail(tail(__xar_msg)));
+                    session_drain_acks(peer);
+                    make_sessionclosed(reason)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+    /// SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
+    // local
+    // !caps: !actors
+    fn session_join_peer<M>(peer: Pid<M>) -> AlienVal<(bool, SessionClosed)> {
+        let step = {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    sym("empty")
+                }
+                Some(__xar_m) => {
+                    if (matches!(__xar_m, acr_session::SessionWire::SessionPeerDown(..)) &&
+                        (|from, reason| (from == peer))(__xar_m.from, __xar_m.reason)) {
+                        let from = __xar_m.from;
+                        let reason = __xar_m.reason;
+                        session_drain_acks(peer);
+                        if al_eq(reason, sym("normal")) {
+                            true
+                        } else {
+                            make_sessionclosed(reason)
+                        }
+                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|from, reason| (from == peer))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                        let from = head(tail(__xar_m));
+                        let reason = head(tail(tail(__xar_m)));
+                        session_drain_acks(peer);
+                        if al_eq(reason, sym("normal")) {
+                            true
+                        } else {
+                            make_sessionclosed(reason)
+                        }
+                    } else if (matches!(__xar_m, acr_session::SessionWire::SessionAck(..)) &&
+                        (|from| (from == peer))(__xar_m.from)) {
+                        let from = __xar_m.from;
+                        sym("more")
+                    } else if (matches!(__xar_m, acr_session::SessionWire::SessionPending(..)) &&
+                        (|from| (from == peer))(__xar_m.from)) {
+                        let from = __xar_m.from;
+                        sym("more")
+                    } else if (matches!(__xar_m, acr_session::SessionWire::SessionData(..)) &&
+                        (|from| (from == peer))(__xar_m.from)) {
+                        let from = __xar_m.from;
+                        sym("more")
+                    } else if (matches!(__xar_m, acr_session::SessionWire::Select(..)) &&
+                        (|from| (from == peer))(__xar_m.from)) {
+                        let from = __xar_m.from;
+                        sym("more")
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if al_eq(step, sym("more")) {
+            session_join_peer(peer)
+        } else if (!(al_eq(step, sym("empty")))) {
+            step
+        } else if (!al_truthy(&(__acr_rt_pid_alive(peer)))) {
+            session_drain_acks(peer);
             make_sessionclosed(sym("closed"))
         } else {
             let __xar_msg = recv(); // recv-match
-            if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
-                (|from, right| (from == peer))(__xar_msg.from, __xar_msg.right)) {
-                let from = __xar_msg.from;
-                let right = __xar_msg.right;
-                session_return_credit(owner, peer, peer_id, cap);
-                make_offer(right)
-            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
-                (|from| (from == peer))(__xar_msg.from)) {
-                let from = __xar_msg.from;
-                session_return_credit(owner, peer, peer_id, cap);
-                make_sessionclosed(sym("protocol"))
-            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
+            if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
                 (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
                 let from = __xar_msg.from;
                 let reason = __xar_msg.reason;
                 session_drain_acks(peer);
-                session_retire_gate(gate);
-                make_sessionclosed(reason)
+                if al_eq(reason, sym("normal")) {
+                    true
+                } else {
+                    make_sessionclosed(reason)
+                }
             } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
                 (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
                 let from = head(tail(__xar_msg));
                 let reason = head(tail(tail(__xar_msg)));
                 session_drain_acks(peer);
-                session_retire_gate(gate);
-                make_sessionclosed(reason)
+                if al_eq(reason, sym("normal")) {
+                    true
+                } else {
+                    make_sessionclosed(reason)
+                }
+            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionAck(..)) &&
+                (|from| (from == peer))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                session_join_peer(peer)
+            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPending(..)) &&
+                (|from| (from == peer))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                session_join_peer(peer)
+            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
+                (|from| (from == peer))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                session_join_peer(peer)
+            } else if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
+                (|from| (from == peer))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                session_join_peer(peer)
             } else {
                 None
             }
-        }
-    }
-
-    /// Drain remaining peer frames and credits until the peer's terminal DOWN arrives,
-    /// then retire the endpoint gate so subsequent calls return SessionClosed 'closed immediately.
-    // local
-    // !caps: !actors
-    fn session_join_peer<M>(peer: Pid<M>, gate: Pid<Symbol>) -> AlienVal<(bool, SessionClosed)> {
-        let __xar_msg = recv(); // recv-match
-        if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
-            (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
-            let from = __xar_msg.from;
-            let reason = __xar_msg.reason;
-            session_drain_acks(peer);
-            session_retire_gate(gate);
-            if al_eq(reason, sym("normal")) {
-                true
-            } else {
-                make_sessionclosed(reason)
-            }
-        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-            (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
-            let from = head(tail(__xar_msg));
-            let reason = head(tail(tail(__xar_msg)));
-            session_drain_acks(peer);
-            session_retire_gate(gate);
-            if al_eq(reason, sym("normal")) {
-                true
-            } else {
-                make_sessionclosed(reason)
-            }
-        } else if (matches!(__xar_msg, acr_session::SessionWire::SessionAck(..)) &&
-            (|from| (from == peer))(__xar_msg.from)) {
-            let from = __xar_msg.from;
-            session_join_peer(peer, gate)
-        } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPending(..)) &&
-            (|from| (from == peer))(__xar_msg.from)) {
-            let from = __xar_msg.from;
-            session_join_peer(peer, gate)
-        } else if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
-            (|from| (from == peer))(__xar_msg.from)) {
-            let from = __xar_msg.from;
-            session_join_peer(peer, gate)
-        } else if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
-            (|from| (from == peer))(__xar_msg.from)) {
-            let from = __xar_msg.from;
-            session_join_peer(peer, gate)
-        } else {
-            None
         }
     }
 
@@ -549,13 +648,10 @@ pub mod acr_session {
     // !caps: !actors
     pub fn session_close<A, B>(endpoint: SessionPeer<A, B>) -> AlienVal<(bool, SessionClosed)> {
         let peer = sessionpeer_remote(endpoint);
-        let gate = sessionpeer_gate(endpoint);
         if (!(self_() == sessionpeer_local(endpoint))) {
             make_sessionclosed(sym("not-owner"))
-        } else if (!al_truthy(&(__acr_rt_pid_alive(gate)))) {
-            make_sessionclosed(sym("closed"))
         } else {
-            session_join_peer(peer, gate)
+            session_join_peer(peer)
         }
     }
 

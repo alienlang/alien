@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 111 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 108 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -252,12 +252,10 @@ function xaObjCoffEncodeUop(op, useFpP, slotsRev) {
     }
   } else if (al_eq(kind, sym("alloc"))) {
     const sz = nth(2n, op);
-    if ((!(numberp(sz) && (!f64p(sz)) && (sz > 0n) && (sz <= 4294967288n) && ((sz & 7n) === 0n)))) {
-      throw new Error(("xa-obj-coff-emit: invalid Win64 unwind alloc size: " + al_str(sz)));
-    } else if (((sz >= 8n) && (sz <= 128n))) {
+    if (((sz >= 8n) && (sz <= 128n) && ((sz & 7n) === 0n))) {
       const info = al_wrap(((sz >> 3n) - 1n));
       return cons((off | al_wrap(((2n | al_wrap((info << 4n))) << 8n))), slotsRev);
-    } else if ((sz <= 524280n)) {
+    } else if (((sz > 128n) && (sz <= 524280n) && ((sz & 7n) === 0n))) {
       const s0 = (off | al_wrap((1n << 8n)));
       const s1 = (sz >> 3n);
       return cons(s1, cons(s0, slotsRev));
@@ -270,23 +268,15 @@ function xaObjCoffEncodeUop(op, useFpP, slotsRev) {
   } else if (al_eq(kind, sym("save-xmm128"))) {
     const xmm = (nth(2n, op) & 15n);
     const disp = nth(3n, op);
-    if ((!(numberp(disp) &&
-      (!f64p(disp)) &&
-      (disp >= 0n) &&
-      (disp <= 4294967280n) &&
-      ((disp & 15n) === 0n)))) {
-      throw new Error(("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: " + al_str(disp)));
+    const scaled = (disp >> 4n);
+    if ((scaled <= 65535n)) {
+      const s0 = (off | al_wrap(((8n | al_wrap((xmm << 4n))) << 8n)));
+      return cons(scaled, cons(s0, slotsRev));
     } else {
-      const scaled = (disp >> 4n);
-      if ((scaled <= 65535n)) {
-        const s0 = (off | al_wrap(((8n | al_wrap((xmm << 4n))) << 8n)));
-        return cons(scaled, cons(s0, slotsRev));
-      } else {
-        const s0 = (off | al_wrap(((9n | al_wrap((xmm << 4n))) << 8n)));
-        const s1 = (disp & 65535n);
-        const s2 = ((disp >> 16n) & 65535n);
-        return cons(s2, cons(s1, cons(s0, slotsRev)));
-      }
+      const s0 = (off | al_wrap(((9n | al_wrap((xmm << 4n))) << 8n)));
+      const s1 = (disp & 65535n);
+      const s2 = ((disp >> 16n) & 65535n);
+      return cons(s2, cons(s1, cons(s0, slotsRev)));
     }
   } else {
     return slotsRev;
@@ -494,16 +484,6 @@ function xaObjCoffEmitExtSyms(exts, idx, extM, strRev, strOff, acc) {
   }
 }
 
-/** Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow. */
-// local
-function xaObjCoffChkRel32(val, sname) {
-  if ((numberp(val) && (!f64p(val)) && (val >= -2147483648n) && (val <= 2147483647n))) {
-    return val;
-  } else {
-    throw new Error(("xa-obj-coff-emit: 32-bit relocation addend out of range for " + (al_str(sname) + (": " + al_str(val)))));
-  }
-}
-
 /** Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching. */
 function xaObjCoffProcTrelocs(trelocs, textSz, localM, extM, patchM, acc) {
   if ((trelocs === null)) {
@@ -528,8 +508,7 @@ function xaObjCoffProcTrelocs(trelocs, textSz, localM, extM, patchM, acc) {
         if ((sidx === null)) {
           throw new Error(("xa-obj-coff-emit: undefined external symbol: " + sname));
         } else {
-          const a32 = xaObjCoffChkRel32(addend, sname);
-          const pm1 = ((!(a32 === 0n)) ? xaObjCoffPatchU32(patchM, off, a32) : patchM);
+          const pm1 = ((!(addend === 0n)) ? xaObjCoffPatchU32(patchM, off, addend) : patchM);
           return xaObjCoffProcTrelocs(tail(trelocs), textSz, localM, extM, pm1, cons([off, sidx, rtype], acc));
         }
       } else {
@@ -538,7 +517,7 @@ function xaObjCoffProcTrelocs(trelocs, textSz, localM, extM, patchM, acc) {
           throw new Error(("xa-obj-coff-emit: undefined local symbol: " + sname));
         } else {
           const sidx = head(hit);
-          const inl = xaObjCoffChkRel32((tail(hit) + addend), sname);
+          const inl = (tail(hit) + addend);
           const pm1 = xaObjCoffPatchU32(patchM, off, inl);
           return xaObjCoffProcTrelocs(tail(trelocs), textSz, localM, extM, pm1, cons([off, sidx, rtype], acc));
         }
@@ -2396,61 +2375,11 @@ function xaBeX64LeafChkLoopTd(params, pos, gi, win64P, useBias, acc) {
   }
 }
 
-/** Count total non-f64 (GPR) parameters in `params`. */
-// local
-function xaBeX64LeafCntGpr(params, n) {
-  if ((params === null)) {
-    return n;
-  } else {
-    return xaBeX64LeafCntGpr(tail(params), (al_equal(xaBeX64ParamFty(head(params)), "f64") ? n : al_wrap((n + 1n))));
-  }
-}
-
-/**
- * Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
- * (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
- */
-// local
-function xaBeX64LeafChkI64OrLoop(params, gi, seenI64, acc) {
-  if ((params === null)) {
-    if (al_truthy(seenI64)) {
-      return cons([25n, 11n, 0n], cons([35n, 0n, 61n], acc));
-    } else {
-      return acc;
-    }
-  } else {
-    const fty = xaBeX64ParamFty(head(params));
-    if (al_equal(fty, "f64")) {
-      return xaBeX64LeafChkI64OrLoop(tail(params), gi, seenI64, acc);
-    } else {
-      const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
-      if ((al_equal(fty, "i64") || al_equal(fty, "int"))) {
-        const a1 = (
-          al_truthy(seenI64)
-            ? cons([25n, 0n, 9n], cons([148n, 9n, reg, 10n, 0n, 0n], acc))
-            : cons([148n, 0n, reg, 10n, 0n, 0n], acc)
-        );
-        return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), true, a1);
-      } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
-        const a1 = cons([25n, 11n, 9n], cons([35n, 9n, 60n], cons([1n, 9n, reg], acc)));
-        return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), seenI64, a1);
-      } else {
-        return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), seenI64, acc);
-      }
-    }
-  }
-}
-
 /** Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`. */
 function xaBeX64LeafChkArgsTd(params, win64P, acc) {
-  const ni64 = xaBeX64LeafCntI64(params, 0n);
-  const useBias = al_bool((ni64 >= 2n));
+  const useBias = al_bool((xaBeX64LeafCntI64(params, 0n) >= 2n));
   const a0 = (al_truthy(useBias) ? cons([4n, 10n, 1152921504606846976n], acc) : acc);
-  if ((al_truthy(useBias) && (!al_truthy(win64P)) && (xaBeX64LeafCntGpr(params, 0n) <= 5n))) {
-    return xaBeX64LeafChkI64OrLoop(params, 0n, null, a0);
-  } else {
-    return xaBeX64LeafChkLoopTd(params, 0n, 0n, win64P, useBias, a0);
-  }
+  return xaBeX64LeafChkLoopTd(params, 0n, 0n, win64P, useBias, a0);
 }
 
 /**

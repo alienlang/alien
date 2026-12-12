@@ -3631,40 +3631,6 @@ func xaBeA64PeepRunR6G4(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 			(d < 31) &&
 			(rn < 31) &&
 			pairp(r1) &&
-			alEq(alHead(alHead(r1)), alSym("and-bm")) &&
-			alEqual(nth(1, alHead(r1)), d) &&
-			alEqual(nth(2, alHead(r1)), d) &&
-			alTruthy(func() any {
-				ir1 := nth(3, alHead(r1))
-				lo := func() any { if (ir1 == 0) { return 0 }; return alWrap((64 - ir1)) }()
-				hi := alWrap((lo + nth(4, alHead(r1))))
-				return ((lo <= lslK) && (hi < 63))
-			}())) {
-			ir1 := nth(3, alHead(r1))
-			lo := func() any { if (ir1 == 0) { return 0 }; return alWrap((64 - ir1)) }()
-			hi := alWrap((lo + nth(4, alHead(r1))))
-			repl := func() any { if (hi < lslK) { return []any{alSym("movz"), d, 0, 0} }; return []any{alSym("ubfm"), d, rn, immr, alWrap((hi - lslK))} }()
-			return xaBeA64PeepRunR6(
-				alCons(repl, alTail(r1)),
-				cfg,
-				safeSlotMin,
-				fpdEnv,
-				fpd1,
-				copyM,
-				andM,
-				slotM,
-				qslotM,
-				extM,
-				kt,
-				cmpSig,
-				mvclrP,
-				edgeM,
-				acc,
-			)
-		} else if (alTruthy(isLsl) &&
-			(d < 31) &&
-			(rn < 31) &&
-			pairp(r1) &&
 			(alEq(alHead(alHead(r1)), alSym("sbfm")) || alEq(alHead(alHead(r1)), alSym("ubfm"))) &&
 			alEqual(nth(1, alHead(r1)), d) &&
 			alEqual(nth(2, alHead(r1)), d) &&
@@ -7529,10 +7495,9 @@ func xaBeA64TrampRestTcX9(specs any, acc any) any {
 // Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
 func xaBeA64TrampSharedHelpers() any {
 	specs := xaBeA64TrampTcSpecs()
-	__th_1 := xaBeA64TrampSaveTcX9(specs, []any{[]any{alSym("lbl"), "__xa_a64_tramp_tc_save"}})
-	__th_2 := alCons([]any{alSym("lbl"), "__xa_a64_tramp_tc_rest"}, __th_1)
-	__th_3 := xaBeA64TrampRestTcX9(specs, __th_2)
-	return reverse(__th_3)
+	a1 := xaBeA64TrampSaveTcX9(specs, []any{[]any{alSym("lbl"), "__xa_a64_tramp_tc_save"}})
+	a2 := xaBeA64TrampRestTcX9(specs, alCons([]any{alSym("lbl"), "__xa_a64_tramp_tc_rest"}, a1))
+	return reverse(a2)
 }
 
 // Emit inline or outlined AArch64 15-slot TC save onto `acc`.

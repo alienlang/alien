@@ -142,7 +142,6 @@ struct ampk_model {
     const ampk_tier *tier;
     void *pool;
     ampk_par_run_fn par_run;
-    ampk_par_run_fn par_run_dyn;
     void (*record_sp)(void *pool, uint32_t tid, uintptr_t leaf_addr);
     /* Program slices for STEP, AUDIO_ENCODE, VAD_STEP; Whisper encoder state & META inventory. */
     uint32_t step_first_op;
@@ -258,9 +257,7 @@ void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen);
 void ampk_dot_f16_f32_mt(const uint8_t *w_f16, const float *const *x_ptrs, size_t m, size_t n, float *out);
 void ampk_dot_f16_f32_4x3(const uint8_t *w_base, size_t w_stride, const float *const x_ptrs[3], size_t n, float out[12]);
 void ampk_dot_f32_mt(const float *w, const float *const *x_ptrs, size_t m, size_t n, float *out);
-void ampk_dot_f32_4x4(const float *const w_ptrs[4], const float *const x_ptrs[4], size_t n, float out[16]);
 int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx);
-int ampk_run_par_dyn(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx);
 int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt);
 int ampk_op_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
                  uint32_t dim, float eps, uint32_t n);
@@ -326,7 +323,6 @@ int ampk_sample_core(const float *logits, uint32_t vocab, const uint8_t *mask,
 size_t ampk_pool_struct_bytes(uint32_t eff_threads);
 int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disable_pinning, uint32_t *out_stack_used);
 int ampk_pool_run(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx);
-int ampk_pool_run_dyn(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx);
 void ampk_pool_destroy(void *pool);
 void ampk_pool_record_sp(void *pool, uint32_t tid, uintptr_t leaf_addr);
 uint32_t ampk_pool_max_stack_used(const void *pool);

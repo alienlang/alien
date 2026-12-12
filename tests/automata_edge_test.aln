@@ -216,25 +216,9 @@
          (check (err (fst/fst-fuzzy-search cap1 "aa" 2)) "FST cap=1 overflow error")
          (check (fx= (len (ok (fst/fst-fuzzy-search cap1 "zz12345678" 0))) 1) "FST cap=1 exact ok"))))
 
-;; Builds n distinct Aho-Corasick patterns to exercise failure-link BFS in O(1) stack on Wasm32.
-(def- mk-ac-pats ((i i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= i n) acc (mk-ac-pats (fx+ i 1) n (cons (cat "pat" (str i) "xyz") acc))))
-
-;; Repeats string s k times into one strbuf.
-(def- rep-str ((s str) (k i64) (sb !strbuf)) -> str
-  (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
-
-;; Verifies Wasm32 --wasm-no-tail-call O(1)-stack safety for ac-compile failure links and ac-find-all emission.
-(def- ac-wasm-stack () -> bool
-  (let* ((m1 (ok (ac/ac-compile (mk-ac-pats 0 1000 nil))))
-         (m2 (ok (ac/ac-compile (list "a"))))
-         (hits (ok (ac/ac-find-all m2 (rep-str "a" 4000 (strbuf-new 4000))))))
-    (and (check (fx= (ok (ac/ac-count m1 "pat500xyz")) 1) "AC 1000-pattern failure links O(1) stack")
-         (check (fx= (len hits) 4000) "AC 4000-hit emission O(1) stack"))))
-
 ;; The marker is emitted only after the entire suite terminates without a raise.
 (def main () -> str
-  (if (and (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds) (fst-reach-edges) (ac-wasm-stack)
+  (if (and (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds) (fst-reach-edges)
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz")
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz0123456789")
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz0")

@@ -29,7 +29,6 @@
           v18-ws-encode-client-frame
           v18-ws-decode-server-frame-ex
           v18-ws-decode-server-frame
-          v18-ws-reassemble-frame
           v18-http-dechunk
           v18-sse-validate-http-resp
           v18-sse-parse-chunk
@@ -58,7 +57,7 @@
   (struct SseEventV18 (id str) (event str) (data str) (retry-ms i64))
   (struct WsConnV18
     (tls tls/TLSConnection) (origin str) (host str) (closed bool)
-    (rx-bytes i64) (rx-buf str) (frag-op i64) (frag-buf str))
+    (rx-bytes i64) (rx-buf str))
 
   (def- has-ctl? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
@@ -227,8 +226,6 @@
                   (res/Err "ERR_PROTO: WebSocket server did not return delimited HTTP/1.1 101"))
                  ((or (has hdrs "transfer-encoding") (has hdrs "content-length"))
                   (res/Err "ERR_PROTO: forbidden body framing header on HTTP 101 response"))
-                 ((or (has hdrs "sec-websocket-protocol") (has hdrs "sec-websocket-extensions"))
-                  (res/Err "ERR_PROTO: unrequested Sec-WebSocket-Protocol/Extensions rejected (RFC 6455 §4.1)"))
                  ((not (equal upg "websocket"))
                   (res/Err "ERR_PROTO: missing or invalid Upgrade: websocket header"))
                  ((not (wsw/header-has-token-ci con "upgrade"))
@@ -258,17 +255,13 @@
              (mk (cond ((fx= r 0) m0) ((fx= r 1) m1) ((fx= r 2) m2) (t m3))))
         (mask-bytes-go s (fx+ i 1) n m0 m1 m2 m3 (strbuf-push-byte! sb (fxxor (byte s i) mk))))))
 
-  ;; Encode an RFC 6455 masked client frame (valid opcodes, non-zero mask, Close/UTF-8 checks, control <= 125 B,
-  ;; data <= 65536 B; uses exact 64-bit extended length when `n == 65536` so 16-bit field never wraps to 0).
+  ;; Encode an RFC 6455 masked client frame (valid opcodes, Close/UTF-8 checks, control <= 125 B, data <= 65536 B;
+  ;; uses exact 64-bit extended length when `n == 65536` so 16-bit field never wraps to 0).
   (def v18-ws-encode-client-frame ((opcode i64) (payload str) (m0 i64) (m1 i64) (m2 i64) (m3 i64)) -> (res/Result str str)
     (let ((n (len payload))
-          (b0 (fxand m0 255)) (b1 (fxand m1 255)) (b2 (fxand m2 255)) (b3 (fxand m3 255))
           (perr (ws-payload-err t opcode payload)))
       (cond
         ((not (wsw/ws-valid-opcode-p opcode)) (res/Err "ERR_INVAL: reserved or invalid WS opcode"))
-        ((fx= opcode 0) (res/Err "ERR_INVAL: standalone continuation opcode 0 rejected"))
-        ((and (fx= b0 0) (fx= b1 0) (fx= b2 0) (fx= b3 0))
-         (res/Err "ERR_INVAL: all-zero WS client mask rejected"))
         ((and (fx>= opcode 8) (fx> n 125)) (res/Err "ERR_PROTO: WS control frame payload exceeds 125 B"))
         ((not (null perr)) (res/Err perr))
         ((not (ws-gate-ok? t t t t t t n 0 0))
@@ -290,8 +283,8 @@
                            ((e !strbuf) (strbuf-push-byte! d (fxand (fxshr n 8) 255))))
                       (strbuf-push-byte! e (fxand n 255))))))
                 ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb1
-                                 b0) b1) b2) b3)))
-           (res/Ok (mask-bytes-go payload 0 n b0 b1 b2 b3 sb2)))))))
+                                 (fxand m0 255)) (fxand m1 255)) (fxand m2 255)) (fxand m3 255))))
+           (res/Ok (mask-bytes-go payload 0 n (fxand m0 255) (fxand m1 255) (fxand m2 255) (fxand m3 255) sb2)))))))
 
   ;; Finalize one decoded server WS frame after validating Close/UTF-8 payload rules.
   (def- ws-finish-frame ((wire str) (fin bool) (op i64) (start i64) (plen i64) (n i64)) -> (res/Result (pair WsFrameV18 str) str)
@@ -302,8 +295,9 @@
         (res/Err perr)
         (res/Ok (cons (make-wsframev18 fin op pay) (sub wire end n))))))
 
-  ;; Raw RFC 6455 frame decoder preserving FIN/opcode for stateful stream reassembly.
-  (def- ws-decode-raw-frame-ex ((wire str)) -> (res/Result (pair WsFrameV18 str) str)
+  ;; Stream-safe RFC 6455 server frame decoder returning `(pair WsFrameV18 unconsumed-trailing-bytes)`.
+  ;; Enforces minimal length encoding, Close status/UTF-8, and Text UTF-8 validation.
+  (def v18-ws-decode-server-frame-ex ((wire str)) -> (res/Result (pair WsFrameV18 str) str)
     (let ((n (len wire)))
       (if (fx< n 2)
         (res/Err "ERR_INVAL: truncated WS frame")
@@ -354,56 +348,6 @@
                      (res/Err "ERR_QUOTA: WS frame exceeds 64 KiB cap"))
                     ((fx< n (fx+ 10 plen)) (res/Err "ERR_INVAL: truncated WS payload"))
                     (t (ws-finish-frame wire fin op 10 plen n))))))))))))
-
-  ;; Stateful RFC 6455 fragment reassembler: rejects orphan continuations (op=0 without active fragment)
-  ;; and nested data openers (op=1/2 while fragmented), allows interleaved control frames, enforces 64 KiB
-  ;; reassembled cap, and validates complete UTF-8 on final text fragment.
-  ;; Returns `(tuple frame-or-nil next-frag-op next-frag-buf trailing-wire)`.
-  (def v18-ws-reassemble-frame ((frag-op i64) (frag-buf str) (wire str)) -> (res/Result (tuple (? WsFrameV18) i64 str str) str)
-    (match (ws-decode-raw-frame-ex wire)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr)
-        (let* ((fr (car pr))
-               (tail (cdr pr))
-               (fin (wsframev18-fin fr))
-               (op (wsframev18-opcode fr))
-               (pay (wsframev18-payload fr)))
-          (cond
-            ;; Interleaved control frame (already validated FIN=1, <= 125 B): preserves fragment state.
-            ((fx>= op 8) (res/Ok (vec fr frag-op frag-buf tail)))
-            ;; Continuation frame: requires active fragmented message.
-            ((fx= op 0)
-             (if (fx= frag-op 0)
-               (res/Err "ERR_PROTO: orphan WS continuation frame without opener")
-               (let ((tot (fx+ (len frag-buf) (len pay))))
-                 (if (fx> tot (V18-WS-MAX-FRAME-BYTES))
-                   (res/Err "ERR_QUOTA: reassembled WS message exceeds 64 KiB cap")
-                   (let ((nbuf (cat frag-buf pay)))
-                     (cond
-                       ((not fin) (res/Ok (vec nil frag-op nbuf tail)))
-                       ((and (fx= frag-op 1) (not (wsw/ws-valid-utf8-p nbuf)))
-                        (res/Err "ERR_PROTO: invalid UTF-8 in fragmented WS Text message"))
-                       (t
-                        (res/Ok (vec (make-wsframev18 t frag-op nbuf) 0 "" tail)))))))))
-            ;; Data opener (op=1/2): forbidden while another fragmented message is active.
-            ((not (fx= frag-op 0))
-             (res/Err "ERR_PROTO: nested WS data frame while fragmented message active"))
-            (fin (res/Ok (vec fr 0 "" tail)))
-            (t (res/Ok (vec nil op pay tail))))))))
-
-  ;; Stream-safe RFC 6455 standalone server frame decoder (rejects orphan continuations and unreassembled non-FIN text).
-  (def v18-ws-decode-server-frame-ex ((wire str)) -> (res/Result (pair WsFrameV18 str) str)
-    (match (ws-decode-raw-frame-ex wire)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr)
-       (let ((fr (car pr)))
-         (cond
-           ((fx= (wsframev18-opcode fr) 0)
-            (res/Err "ERR_PROTO: orphan WS continuation frame rejected"))
-           ((and (fx= (wsframev18-opcode fr) 1) (not (wsframev18-fin fr))
-                 (not (wsw/ws-valid-utf8-p (wsframev18-payload fr))))
-            (res/Err "ERR_PROTO: invalid UTF-8 in non-final WS Text frame"))
-           (t (res/Ok pr)))))))
 
   (def v18-ws-decode-server-frame ((wire str)) -> (res/Result WsFrameV18 str)
     (match (v18-ws-decode-server-frame-ex wire)
@@ -562,11 +506,9 @@
            (parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
            -1)))))
 
-  ;; Parse WHATWG SSE lines (LF, CRLF, or bare CR) in O(n) via `!strbuf`, preserving `Last-Event-ID` across
-  ;; events per WHATWG SSE §9.2.6, tracking `has-data` (`data\ndata: x` -> `"\nx"`), stripping leading UTF-8 BOM,
-  ;; and ignoring `id:` values containing NUL.
-  (def- sse-lines-go ((s str) (i i64) (n i64) (eid str) (ev str) (dsb !strbuf) (has-data bool)
-                      (ret i64) (ovf bool) (acc (list SseEventV18))) -> (list SseEventV18)
+  ;; Parse WHATWG SSE lines (LF, CRLF, or bare CR), ignoring `id:` values containing NUL per WHATWG SSE section 9.2.6.
+  (def- sse-lines-go ((s str) (i i64) (n i64) (eid str) (ev str) (dat str) (ret i64) (ovf bool)
+                      (acc (list SseEventV18))) -> (list SseEventV18)
     (if (or (fx>= i n) (fx>= (len acc) (V18-SSE-MAX-EVENTS)))
       (reverse acc)
       (let* ((br (sse-next-line s i n))
@@ -575,13 +517,12 @@
              (ln (sub s i e)))
         (cond
           ((fx= (len ln) 0)
-           (let ((dlen (strbuf-len dsb)))
-             (if (and (not ovf) has-data
-                      (fx<= (fx+ (len eid) (fx+ (len ev) dlen)) (V18-SSE-MAX-EVENT-BYTES)))
-               (sse-lines-go s ni n eid "" (strbuf-new 64) nil -1 nil
-                 (cons (make-sseeventv18 eid (if (fx= (len ev) 0) "message" ev) (strbuf-to-str dsb) ret) acc))
-               (sse-lines-go s ni n eid "" (strbuf-new 64) nil -1 nil acc))))
-          ((fx= (byte ln 0) 58) (sse-lines-go s ni n eid ev dsb has-data ret ovf acc))
+           (if (and (not ovf) (fx> (len dat) 0)
+                    (fx<= (fx+ (len eid) (fx+ (len ev) (len dat))) (V18-SSE-MAX-EVENT-BYTES)))
+             (sse-lines-go s ni n "" "" "" -1 nil
+               (cons (make-sseeventv18 eid (if (fx= (len ev) 0) "message" ev) dat ret) acc))
+             (sse-lines-go s ni n "" "" "" -1 nil acc)))
+          ((fx= (byte ln 0) 58) (sse-lines-go s ni n eid ev dat ret ovf acc))
           (t
            (let* ((col (bytes-find-byte ln 0 58))
                   (fld (if (fx< col 0) ln (sub ln 0 col)))
@@ -589,39 +530,30 @@
                   (val (if (and (fx> (len val0) 0) (fx= (byte val0 0) 32)) (sub val0 1 (len val0)) val0)))
              (cond
                ((equal fld "data")
-                (let* ((add-n (fx+ (len val) (if has-data 1 0)))
-                       (new-len (fx+ (strbuf-len dsb) add-n)))
-                  (if (or ovf (fx> (fx+ (len eid) (fx+ (len ev) new-len)) (V18-SSE-MAX-EVENT-BYTES)))
-                    (sse-lines-go s ni n eid ev (strbuf-new 16) nil ret t acc)
-                    (let* (((b1 !strbuf) (if has-data (strbuf-push-byte! dsb 10) dsb))
-                           ((b2 !strbuf) (strbuf-push-str! b1 val)))
-                      (sse-lines-go s ni n eid ev b2 t ret nil acc)))))
+                (let ((nd (if (fx= (len dat) 0) val (cat dat "\n" val))))
+                  (if (or ovf (fx> (fx+ (len eid) (fx+ (len ev) (len nd))) (V18-SSE-MAX-EVENT-BYTES)))
+                    (sse-lines-go s ni n eid ev "" ret t acc)
+                    (sse-lines-go s ni n eid ev nd ret nil acc))))
                ((equal fld "event")
                 (if (or ovf (fx> (len val) 256))
-                  (sse-lines-go s ni n eid ev dsb has-data ret t acc)
-                  (sse-lines-go s ni n eid val dsb has-data ret nil acc)))
+                  (sse-lines-go s ni n eid ev dat ret t acc)
+                  (sse-lines-go s ni n eid val dat ret nil acc)))
                ((equal fld "id")
                 (cond
                   ((fx>= (bytes-find-byte val 0 0) 0)
-                   (sse-lines-go s ni n eid ev dsb has-data ret ovf acc))
+                   (sse-lines-go s ni n eid ev dat ret ovf acc))
                   ((or ovf (fx> (len val) 256))
-                   (sse-lines-go s ni n eid ev dsb has-data ret t acc))
-                  (t (sse-lines-go s ni n val ev dsb has-data ret nil acc))))
+                   (sse-lines-go s ni n eid ev dat ret t acc))
+                  (t (sse-lines-go s ni n val ev dat ret nil acc))))
                ((equal fld "retry")
                 (let ((rv (parse-uint val 0 (len val) 0)))
-                  (sse-lines-go s ni n eid ev dsb has-data (if (fx>= rv 0) rv ret) ovf acc)))
-               (t (sse-lines-go s ni n eid ev dsb has-data ret ovf acc)))))))))
+                  (sse-lines-go s ni n eid ev dat (if (fx>= rv 0) rv ret) ovf acc)))
+               (t (sse-lines-go s ni n eid ev dat ret ovf acc)))))))))
 
   (def v18-sse-parse-chunk ((body str)) -> (list SseEventV18)
-    (let* ((n (len body))
-           (st (if (and (fx>= n 3) (fx= (byte body 0) 239) (fx= (byte body 1) 187) (fx= (byte body 2) 191)) 3 0)))
-      (sse-lines-go body st n "" "" (strbuf-new 64) nil -1 nil nil)))
+    (sse-lines-go body 0 (len body) "" "" "" -1 nil nil))
 
-  ;; --- DNS-Rebind IP Pinning & Absolute-Deadline `'eof`-Safe `acr_tls` Transport ---
-
-  (def- deadline-rem-ms ((deadline-ns i64)) -> i64 !io
-    (let ((rem (fx/ (fx- deadline-ns (anet/acr-monotonic-ns)) 1000000)))
-      (if (fx< rem 0) 0 rem)))
+  ;; --- DNS-Rebind IP Pinning & Multi-Record `'eof`-Safe `acr_tls` Transport ---
 
   (def- validate-all-ips-go ((ips (list str)) (port i64) (pol u/UrlPolicy) (first-ip str)) -> (res/Result str str)
     (if (null ips)
@@ -644,60 +576,41 @@
   (struct TlsReadRes (kind i64) (tc tls/TLSConnection) (data str))
 
   (def- tls-read-step! ((tc tls/TLSConnection) (timeout-ms i64)) -> TlsReadRes !io
-    (if (fx<= timeout-ms 0)
-      (make-tlsreadres -1 tc "")
-      (let ((rd (tls/acr-tls-read tc timeout-ms)))
-        (cond
-          ((null rd) (make-tlsreadres -1 tc ""))
-          ((stringp (cdr rd)) (make-tlsreadres 1 (car rd) (cdr rd)))
-          ;; Clean `'eof` (`close_notify`): preserve successor handle `(car rd)` at epoch `e+1` so close-scrub succeeds!
-          (t (make-tlsreadres 0 (car rd) ""))))))
+    (let ((rd (tls/acr-tls-read tc timeout-ms)))
+      (cond
+        ((null rd) (make-tlsreadres -1 tc ""))
+        ((stringp (cdr rd)) (make-tlsreadres 1 (car rd) (cdr rd)))
+        ;; Clean `'eof` (`close_notify`): preserve successor handle `(car rd)` at epoch `e+1` so close-scrub succeeds!
+        (t (make-tlsreadres 0 (car rd) "")))))
 
-  ;; Assemble split TLS records until `\r\n\r\n` arrives under an absolute monotonic deadline (bounded <= 16 reads, <= 64 KiB).
-  (def- read-http-head-go! ((tc tls/TLSConnection) (acc str) (reads i64) (deadline-ns i64))
+  ;; Assemble split TLS records until `\r\n\r\n` arrives (bounded <= 16 reads, <= 64 KiB; preserves live epoch handle on EOF).
+  (def- read-http-head-go! ((tc tls/TLSConnection) (acc str) (reads i64) (timeout-ms i64))
       -> (res/Result (pair tls/TLSConnection str) (pair tls/TLSConnection str)) !io
     (cond
       ((fx>= (string-find acc "\r\n\r\n" 0) 0) (res/Ok (cons tc acc)))
       ((or (fx>= reads 16) (fx>= (len acc) 65536)) (res/Err (cons tc "ERR_PROTO: HTTP headers exceed 64 KiB or 16 TLS records")))
       (t
-       (let ((rem (deadline-rem-ms deadline-ns)))
-         (if (fx<= rem 0)
-           (res/Err (cons tc "ERR_TIMEOUT: absolute deadline expired reading HTTP headers"))
-           (let ((r (tls-read-step! tc rem)))
-             (if (fx= (tlsreadres-kind r) 1)
-               (read-http-head-go! (tlsreadres-tc r) (cat acc (tlsreadres-data r)) (fx+ reads 1) deadline-ns)
-               (res/Err (cons (tlsreadres-tc r) "ERR_NET: TLS EOF or timeout before HTTP header end")))))))))
+       (let ((r (tls-read-step! tc timeout-ms)))
+         (if (fx= (tlsreadres-kind r) 1)
+           (read-http-head-go! (tlsreadres-tc r) (cat acc (tlsreadres-data r)) (fx+ reads 1) timeout-ms)
+           (res/Err (cons (tlsreadres-tc r) "ERR_NET: TLS EOF or timeout before HTTP header end")))))))
 
-  ;; Read remaining SSE HTTP body across multiple TLS records under an absolute monotonic deadline (<= 64 reads, <= 512 KiB).
-  (def- read-http-all-go! ((tc tls/TLSConnection) (acc str) (reads i64) (deadline-ns i64))
+  ;; Read remaining SSE HTTP body across multiple TLS records until clean `'eof` (returning live successor handle) or cap.
+  (def- read-http-all-go! ((tc tls/TLSConnection) (acc str) (reads i64) (timeout-ms i64))
       -> (pair tls/TLSConnection str) !io
     (if (or (fx>= reads 64) (fx>= (len acc) 524288))
       (cons tc acc)
-      (let ((rem (deadline-rem-ms deadline-ns)))
-        (if (fx<= rem 0)
-          (cons tc acc)
-          (let ((r (tls-read-step! tc rem)))
-            (if (fx= (tlsreadres-kind r) 1)
-              (read-http-all-go! (tlsreadres-tc r) (cat acc (tlsreadres-data r)) (fx+ reads 1) deadline-ns)
-              (cons (tlsreadres-tc r) acc)))))))
+      (let ((r (tls-read-step! tc timeout-ms)))
+        (if (fx= (tlsreadres-kind r) 1)
+          (read-http-all-go! (tlsreadres-tc r) (cat acc (tlsreadres-data r)) (fx+ reads 1) timeout-ms)
+          (cons (tlsreadres-tc r) acc)))))
 
   ;; Close and zeroize TLS session key material via `acr_tls/acr-tls-close-scrub` on every exit path.
   (def v18-ws-close-scrub! ((c WsConnV18)) -> WsConnV18 !io
     (if (wsconnv18-closed c)
       c
       (let ((tc (tls/acr-tls-close-scrub (wsconnv18-tls c))))
-        (make-wsconnv18 tc (wsconnv18-origin c) (wsconnv18-host c) t (wsconnv18-rx-bytes c) "" 0 ""))))
-
-  ;; Draw 4 fresh non-zero OS CSPRNG mask bytes via builtin `sys-random-bytes` (`!fs-ro`, fail-closed on RNG failure).
-  (def- csprng-ws-mask4 ((tries i64)) -> (res/Result (vec i64) str) !fs-ro
-    (let ((rb (sys-random-bytes 4)))
-      (if (not (fx= (len rb) 4))
-        (res/Err "ERR_RNG: OS CSPRNG returned short WS mask")
-        (let ((m0 (byte rb 0)) (m1 (byte rb 1)) (m2 (byte rb 2)) (m3 (byte rb 3)))
-          (cond
-            ((not (and (fx= m0 0) (fx= m1 0) (fx= m2 0) (fx= m3 0))) (res/Ok (vec m0 m1 m2 m3)))
-            ((fx< tries 8) (csprng-ws-mask4 (fx+ tries 1)))
-            (t (res/Err "ERR_RNG: OS CSPRNG failed to produce non-zero 4-byte WS mask")))))))
+        (make-wsconnv18 tc (wsconnv18-origin c) (wsconnv18-host c) t (wsconnv18-rx-bytes c) ""))))
 
   ;; Connect an IP-pinned native `wss://` session over `acr_tls/acr-tls-connect-ca` (handles split upgrade headers).
   (def v18-ws-connect! ((raw-url str) (page-origin str) (ca-pem-or-path str) (ws-key-b64 str)
@@ -711,8 +624,7 @@
           (let* ((orig (u/safeurl-origin su))
                  (host (u/origin-host orig))
                  (port (u/origin-port orig))
-                 (tmo (if (fx< timeout-ms 100) 5000 timeout-ms))
-                 (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000))))
+                 (tmo (if (fx< timeout-ms 100) 5000 timeout-ms)))
             (match (resolve-and-pin host port tmo)
               ((res/Err e) (res/Err e))
               ((res/Ok pinned-ip)
@@ -722,14 +634,14 @@
                    (let ((wc (tls/acr-tls-write mc req)))
                      (if (null wc)
                        (progn (tls/acr-tls-close-scrub mc) (res/Err "ERR_NET: wss upgrade write failed"))
-                       (match (read-http-head-go! wc "" 0 deadline-ns)
+                       (match (read-http-head-go! wc "" 0 tmo)
                          ((res/Err ep) (progn (tls/acr-tls-close-scrub (car ep)) (res/Err (cdr ep))))
                          ((res/Ok hp)
                           (let ((c1 (car hp)) (resp (cdr hp)))
                             (match (v18-ws-validate-upgrade-resp resp ws-key-b64)
                               ((res/Err e) (progn (tls/acr-tls-close-scrub c1) (res/Err e)))
                               ((res/Ok tail-buf)
-                               (res/Ok (make-wsconnv18 c1 page-origin host nil 0 tail-buf 0 "")))))))))))))))))))
+                               (res/Ok (make-wsconnv18 c1 page-origin host nil 0 tail-buf)))))))))))))))))))
 
   ;; Send one masked UTF-8 text frame; returns closed conn on transport failure (no double-close).
   (def v18-ws-send-text! ((c WsConnV18) (txt str) (m0 i64) (m1 i64) (m2 i64) (m3 i64))
@@ -743,73 +655,58 @@
            (if (null wc)
              (res/Err (cons (v18-ws-close-scrub! c) "ERR_NET: wss frame write failed"))
              (res/Ok (make-wsconnv18 wc (wsconnv18-origin c) (wsconnv18-host c) nil
-                       (wsconnv18-rx-bytes c) (wsconnv18-rx-buf c)
-                       (wsconnv18-frag-op c) (wsconnv18-frag-buf c)))))))))
+                       (wsconnv18-rx-bytes c) (wsconnv18-rx-buf c)))))))))
 
   (def- is-truncated-err? ((e str)) -> bool
     (and (fx>= (len e) 20) (equal (sub e 0 20) "ERR_INVAL: truncated")))
 
-  ;; Multi-record & multi-fragment WS frame assembly under an absolute monotonic deadline (up to 16 TLS records / 131 KiB).
-  (def- ws-recv-loop! ((tc tls/TLSConnection) (orig str) (host str) (rx-b i64) (buf str)
-                       (fop i64) (fbuf str) (reads i64) (deadline-ns i64))
+  ;; Multi-record WS frame assembly (up to 16 TLS records / 131 KiB buffer so split 64 KiB frames succeed;
+  ;; protocol/quota errors fail & scrub immediately without blocking for another read).
+  (def- ws-recv-loop! ((tc tls/TLSConnection) (orig str) (host str) (rx-b i64) (buf str) (reads i64) (tmo i64))
       -> (res/Result (pair WsFrameV18 WsConnV18) (pair WsConnV18 str)) !io
-    (match (v18-ws-reassemble-frame fop fbuf buf)
-      ((res/Ok tup)
-       (let ((mfr (at tup 0)) (nfop (at tup 1)) (nfbuf (at tup 2)) (ntail (at tup 3)))
-         (if (not (null mfr))
-           (res/Ok (cons mfr (make-wsconnv18 tc orig host nil rx-b ntail nfop nfbuf)))
-           (ws-recv-loop! tc orig host rx-b ntail nfop nfbuf reads deadline-ns))))
+    (match (v18-ws-decode-server-frame-ex buf)
+      ((res/Ok pr)
+       (res/Ok (cons (car pr) (make-wsconnv18 tc orig host nil rx-b (cdr pr)))))
       ((res/Err e)
        (if (or (not (is-truncated-err? e)) (fx>= reads 16) (fx>= (len buf) 131072))
-         (res/Err (cons (make-wsconnv18 (tls/acr-tls-close-scrub tc) orig host t rx-b "" 0 "") e))
-         (let ((rem (deadline-rem-ms deadline-ns)))
-           (if (fx<= rem 0)
-             (res/Err (cons (make-wsconnv18 (tls/acr-tls-close-scrub tc) orig host t rx-b "" 0 "")
-                            "ERR_TIMEOUT: wss absolute read deadline expired"))
-             (let ((r (tls-read-step! tc rem)))
-               (if (not (fx= (tlsreadres-kind r) 1))
-                 (res/Err (cons (make-wsconnv18 (tls/acr-tls-close-scrub (tlsreadres-tc r)) orig host t rx-b "" 0 "")
-                                "ERR_NET: wss TLS EOF or timeout"))
-                 (ws-recv-loop! (tlsreadres-tc r) orig host (fx+ rx-b (len (tlsreadres-data r)))
-                   (cat buf (tlsreadres-data r)) fop fbuf (fx+ reads 1) deadline-ns)))))))))
+         (res/Err (cons (make-wsconnv18 (tls/acr-tls-close-scrub tc) orig host t rx-b "") e))
+         (let ((r (tls-read-step! tc tmo)))
+           (if (not (fx= (tlsreadres-kind r) 1))
+             (res/Err (cons (make-wsconnv18 (tls/acr-tls-close-scrub (tlsreadres-tc r)) orig host t rx-b "")
+                            "ERR_NET: wss TLS EOF or timeout"))
+             (ws-recv-loop! (tlsreadres-tc r) orig host (fx+ rx-b (len (tlsreadres-data r)))
+               (cat buf (tlsreadres-data r)) (fx+ reads 1) tmo)))))))
 
-  ;; Receive one server frame across arbitrary TLS record & RFC 6455 fragment boundaries (absolute deadline).
+  ;; Receive one server frame across arbitrary TLS record boundaries (returning scrubbed closed conn on error).
   (def v18-ws-recv! ((c WsConnV18) (timeout-ms i64))
       -> (res/Result (pair WsFrameV18 WsConnV18) (pair WsConnV18 str)) !io
     (if (wsconnv18-closed c)
       (res/Err (cons c "ERR_CLOSED: WebSocket already closed"))
-      (let* ((tmo (if (fx< timeout-ms 50) 2000 timeout-ms))
-             (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000))))
-        (ws-recv-loop! (wsconnv18-tls c) (wsconnv18-origin c) (wsconnv18-host c)
-          (wsconnv18-rx-bytes c) (wsconnv18-rx-buf c) (wsconnv18-frag-op c) (wsconnv18-frag-buf c)
-          0 deadline-ns))))
+      (ws-recv-loop! (wsconnv18-tls c) (wsconnv18-origin c) (wsconnv18-host c)
+        (wsconnv18-rx-bytes c) (wsconnv18-rx-buf c) 0 (if (fx< timeout-ms 50) 2000 timeout-ms))))
 
-  ;; Complete single-message dual-scrubbed `wss://` exchange (connect -> CSPRNG-masked send -> recv -> close-scrub).
-  ;; Always draws fresh OS CSPRNG mask bytes (never trusts caller mask predictability/zeros).
+  ;; Complete single-message dual-scrubbed `wss://` exchange (connect -> send -> recv -> close-scrub).
   (def v18-ws-exchange-once! ((raw-url str) (page-origin str) (ws-key-b64 str) (ca-pem-or-path str)
-                              (payload str) (_m0 i64) (_m1 i64) (_m2 i64) (_m3 i64)
+                              (payload str) (m0 i64) (m1 i64) (m2 i64) (m3 i64)
                               (active-conns i64) (timeout-ms i64))
       -> (res/Result WsFrameV18 str) (!io !fs-ro !try)
-    (match (v18-ws-connect! raw-url page-origin ca-pem-or-path ws-key-b64 active-conns timeout-ms)
+    (match (v18-ws-connect! raw-url page-origin ws-key-b64 ca-pem-or-path active-conns timeout-ms)
       ((res/Err e) (res/Err e))
       ((res/Ok c0)
-       (match (csprng-ws-mask4 0)
-         ((res/Err re) (progn (v18-ws-close-scrub! c0) (res/Err re)))
-         ((res/Ok mk)
-          (match (v18-ws-send-text! c0 payload (at mk 0) (at mk 1) (at mk 2) (at mk 3))
+       (match (v18-ws-send-text! c0 payload m0 m1 m2 m3)
+         ((res/Err ep)
+          (let ((_ (if (wsconnv18-closed (car ep)) (car ep) (v18-ws-close-scrub! (car ep)))))
+            (res/Err (cdr ep))))
+         ((res/Ok c1)
+          (match (v18-ws-recv! c1 timeout-ms)
             ((res/Err ep)
              (let ((_ (if (wsconnv18-closed (car ep)) (car ep) (v18-ws-close-scrub! (car ep)))))
                (res/Err (cdr ep))))
-            ((res/Ok c1)
-             (match (v18-ws-recv! c1 timeout-ms)
-               ((res/Err ep)
-                (let ((_ (if (wsconnv18-closed (car ep)) (car ep) (v18-ws-close-scrub! (car ep)))))
-                  (res/Err (cdr ep))))
-               ((res/Ok pr)
-                (let ((_ (v18-ws-close-scrub! (cdr pr))))
-                  (res/Ok (car pr))))))))))))
+            ((res/Ok pr)
+             (let ((_ (v18-ws-close-scrub! (cdr pr))))
+               (res/Ok (car pr))))))))))
 
-  ;; Bounded multi-record IP-pinned HTTPS SSE fetch (HTTP 200 + CORS + chunked decoding + absolute deadline + dual scrub).
+  ;; Bounded multi-record IP-pinned HTTPS SSE fetch (HTTP 200 + CORS + chunked decoding + dual scrub).
   (def v18-sse-fetch-once! ((raw-url str) (page-origin str) (ca-pem-or-path str)
                             (active-conns i64) (timeout-ms i64)) -> (res/Result (list SseEventV18) str) (!io !fs-ro !try)
     (match (v18-sse-validate-url raw-url page-origin active-conns)
@@ -823,7 +720,6 @@
                  (host (u/origin-host orig))
                  (port (u/origin-port orig))
                  (tmo (if (fx< timeout-ms 100) 5000 timeout-ms))
-                 (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000)))
                  (host-hdr (if (fx= port 443) host (cat host ":" (str port))))
                  (path (extract-path su))
                  (req (cat "GET " path " HTTP/1.1\r\nHost: " host-hdr "\r\nOrigin: " corig
@@ -837,10 +733,10 @@
                    (let ((wc (tls/acr-tls-write mc req)))
                      (if (null wc)
                        (progn (tls/acr-tls-close-scrub mc) (res/Err "ERR_NET: SSE request write failed"))
-                       (match (read-http-head-go! wc "" 0 deadline-ns)
+                       (match (read-http-head-go! wc "" 0 tmo)
                          ((res/Err ep) (progn (tls/acr-tls-close-scrub (car ep)) (res/Err (cdr ep))))
                          ((res/Ok hp)
-                          (let* ((full (read-http-all-go! (car hp) (cdr hp) 0 deadline-ns))
+                          (let* ((full (read-http-all-go! (car hp) (cdr hp) 0 tmo))
                                  (_ (tls/acr-tls-close-scrub (car full))))
                             (match (v18-sse-validate-http-resp (cdr full) tgt-orig corig)
                               ((res/Err e) (res/Err e))

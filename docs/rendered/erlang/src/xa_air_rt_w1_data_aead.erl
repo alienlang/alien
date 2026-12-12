@@ -1227,12 +1227,10 @@ xa_air_rt_w1d_aead_aes_dispatch() ->
                         ['!=', ['and', fl, 2], 0],
                         [
                             'let',
-                            [[ctx, ptr, [alloca, 40]]],
+                            [[ctx, ptr, [alloca, 24]]],
                             [store, i64, ctx, 0, kp],
                             [store, i64, ctx, 8, bp],
                             [store, i64, ctx, 16, op],
-                            [store, i64, ctx, 24, 0],
-                            [store, i64, ctx, 32, 0],
                             ['let', [[rc, i64, [call, "rt_aead_aes128_ecb_hw", ['ptr->i64', ctx]]]], ['set!', rc, rc]]
                         ],
                         [

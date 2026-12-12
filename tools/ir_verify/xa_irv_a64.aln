@@ -456,7 +456,8 @@
      (if (has local-lbls lbl) "" (cat fn-name "@" (str idx) ": adr-lbl references undefined local label: " lbl)))
     ((or (xav-amir-rt-reserved-lbl-p lbl) (xav-amir-rt-tramp-code-lbl-p lbl))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of runtime or trampoline label: " lbl))
-    ((and (xav-str-starts-with-p lbl "rt_") (not (xav-a64-clo-lbl-p lbl))
+    ((and (xav-str-starts-with-p lbl "rt_") (not (xav-str-starts-with-p lbl "rt_clo_"))
+          (not (xav-str-starts-with-p lbl "rt_acr_clo_"))
           (or (not (xav-amir-rt-callable-p lbl)) (fx> (xav-amir-vec-scratch-size lbl) 0)))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of runtime data or internal label: " lbl))
     ((and strict-p (not (xav-amir-clo-strict-unpriv-p lbl)))
@@ -1540,16 +1541,11 @@
 
 ;;; ---- A4b: Closure Provenance (Eligibility, Stack/TC Word Tracking & Indirect-Transfer Sinks) ----
 
-;; True when `lbl` names a static closure object (`rt_clo_*` excluding code routines `rt_clo_name` and
-;; `rt_clo_name_in_table`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an object prefix, xav-sclo-lbl-p),
-;; whose tagged address `+ 4` is a real closure value.
+;; True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
+;; object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
 (def- xav-a64-clo-lbl-p (lbl) -> bool
   (and (stringp lbl)
-       (or (and (xav-str-starts-with-p lbl "rt_clo_")
-                (not (equal lbl "rt_clo_name"))
-                (not (equal lbl "rt_clo_name_in_table")))
-           (xav-str-starts-with-p lbl "rt_acr_clo_")
-           (xav-sclo-lbl-p lbl))))
+       (or (xav-str-starts-with-p lbl "rt_clo_") (xav-str-starts-with-p lbl "rt_acr_clo_") (xav-sclo-lbl-p lbl))))
 
 ;; Return how runtime routine `lbl` receives the closure it calls after only a tag check (so a forged tag-4 word reaches
 ;; an arbitrary code address, exactly like an inline `blr`): 1 in x0 (`rt_call_clo*`), 2 as `argv[0]` of the variadic

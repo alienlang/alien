@@ -564,80 +564,22 @@ private fun xaAcrReactorTcpUpbPinnedRoutines(): Any? {
                                             listOf("==", listOf("load", "i64", listOf("i64->ptr", "e"), 24L), 0L)
                                         ),
                                         listOf(
-                                            "let",
-                                            listOf(
-                                                listOf(
-                                                    "q_empty",
-                                                    "i64",
-                                                    listOf(
-                                                        "if",
-                                                        listOf(
-                                                            "and",
-                                                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "cw"), 8L), 0L),
-                                                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "cw"), 80L), 0L)
-                                                        ),
-                                                        1L,
-                                                        0L
-                                                    )
-                                                ),
-                                                listOf("pend", "i64", listOf("call", "rt_acr_uring_pending", "r"))
-                                            ),
+                                            "progn",
                                             listOf(
                                                 "if",
-                                                listOf("!=", "pend", 0L),
-                                                listOf("call-void", "rt_acr_uring_submit_wait", "r", "pend", 0L),
                                                 listOf(
-                                                    "if",
-                                                    listOf(
-                                                        "and",
-                                                        listOf("!=", "q_empty", 0L),
-                                                        listOf("==", listOf("call", "rt_acr_uring_cq_ready", "r"), 0L),
-                                                        listOf("!=", listOf("call", "rt_acr_uring_needs_enter", "r"), 0L)
-                                                    ),
-                                                    listOf("call-void", "rt_acr_uring_wait", "r", 0L)
-                                                )
+                                                    "and",
+                                                    listOf("==", listOf("call", "rt_acr_uring_cq_ready", "r"), 0L),
+                                                    listOf("!=", listOf("call", "rt_acr_uring_needs_enter", "r"), 0L)
+                                                ),
+                                                listOf("call-void", "rt_acr_uring_wait", "r", 0L)
                                             ),
                                             listOf(
                                                 "if",
                                                 listOf(
                                                     "and",
                                                     listOf("!=", listOf("call", "rt_acr_uring_cq_ready", "r"), 0L),
-                                                    listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "r"), 216L), 0L),
-                                                    listOf(
-                                                        "or",
-                                                        listOf("!=", "q_empty", 0L),
-                                                        listOf(
-                                                            ">=",
-                                                            listOf(
-                                                                "and",
-                                                                listOf(
-                                                                    "-",
-                                                                    listOf(
-                                                                        "zext",
-                                                                        "i64",
-                                                                        listOf(
-                                                                            "load-acq",
-                                                                            "i32",
-                                                                            listOf("i64->ptr", listOf("load", "i64", listOf("i64->ptr", "r"), 104L)),
-                                                                            0L
-                                                                        )
-                                                                    ),
-                                                                    listOf(
-                                                                        "zext",
-                                                                        "i64",
-                                                                        listOf(
-                                                                            "load",
-                                                                            "i32",
-                                                                            listOf("i64->ptr", listOf("load", "i64", listOf("i64->ptr", "r"), 96L)),
-                                                                            0L
-                                                                        )
-                                                                    )
-                                                                ),
-                                                                4294967295L
-                                                            ),
-                                                            16L
-                                                        )
-                                                    )
+                                                    listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "r"), 216L), 0L)
                                                 ),
                                                 listOf("set!", "wk", listOf("call", "rt_acr_uring_harvest_locked", "sb", "r", 0L))
                                             )
@@ -815,7 +757,7 @@ private fun xaAcrReactorTcpUpbPinnedRoutines(): Any? {
                                             listOf("!=", "wk", 0L),
                                             listOf("call", "rt_acr_wake_batch_on_worker", "cw", "wk", 0L)
                                         ),
-                                        xaAcrLinksIoFastHandoffForm(63L),
+                                        listOf("call-void", "rt_acr_park_wait_io", "act"),
                                         listOf(
                                             "while",
                                             listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 56L), 0L),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 152 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 150 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1296,8 +1296,6 @@ function xaBeWasmMediaLeafKnownP(nm) {
 function xaBeWasmMediaLeafRec(nm, ns) {
   if (al_equal(nm, "rt_media_hw_probe")) {
     return [nm, [126n], [126n], null, xaObjWasmI64Const((al_truthy(ns) ? 0n : 1n), null)];
-  } else if (al_equal(nm, "rt_w1x_fill64")) {
-    return xaBeWasmFill64Rec(ns);
   } else if ((stringp(nm) &&
     (al_len(nm) >= 6n) &&
     (al_truthy(stringEqAt(nm, 0n, "rt_r4_")) || al_truthy(stringEqAt(nm, 0n, "rt_r5_"))) &&
@@ -2899,104 +2897,9 @@ function xaBeWasmGdAdtHiOkP(b14, tv, hi_w, ok, err, bmap, uc) {
   }
 }
 
-/** Verify `b_a13 -> {b12, bge} -> b14 -> {b15, blt}` tail of ADT slow BigInt range check (`cse-ct` = 1-inst `ct0` vs 2-inst `l.eq ta 0`). */
-// local
-function xaBeWasmGdAdtA13OkP(b_a13, cseCt, tv, tb, ta, ct0, lo_w, hi_w, ok, err, bmap, uc) {
-  const ni = ((b_a13 === null) ? -1n : xaAirVNinsts(xaAirBlkInsts(b_a13)));
-  if (((b_a13 === null) ||
-    pairp(xaAirBlkParams(b_a13)) ||
-    al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b_a13), "handler")) ||
-    (!(ni === (al_truthy(cseCt) ? 1n : 2n))))) {
-    return null;
-  } else {
-    const is = xaAirBlkInsts(b_a13);
-    const k0 = xaAirVInstAt(is, 0n);
-    const v19 = xaBeWasmGdDst(k0);
-    const ka0 = xaAirInstArgs(k0);
-    const tm3 = xaAirBlkTerm(b_a13);
-    const t3a = (((!(tm3 === null)) && al_equal(al_str(xaAirTermOp(tm3)), "br")) ? xaAirTermArgs(tm3) : null);
-    const bcOk = (
-      al_truthy(cseCt)
-        ? (
-          al_bool((xaListLen(t3a) === 3n)) &&
-          (al_eq(xaAirVOpTag(nth(0n, t3a)), sym("var")) && al_equal(xaAirVOpArg1(nth(0n, t3a)), ct0))
-        )
-        : (() => {
-          const k1 = xaAirVInstAt(is, 1n);
-          const ck = xaBeWasmGdDst(k1);
-          const ka1 = xaAirInstArgs(k1);
-          return (
-            al_truthy(ck)
-              ? (
-                al_equal((uc.get(ck) ?? null), 1n) &&
-                (
-                  al_equal(al_str(xaAirInstOp(k1)), "l.eq") &&
-                  (
-                    al_bool((xaListLen(ka1) === 2n)) &&
-                    (
-                      al_eq(xaAirVOpTag(nth(0n, ka1)), sym("var")) &&
-                      (
-                        al_equal(xaAirVOpArg1(nth(0n, ka1)), ta) &&
-                        (
-                          al_eq(xaAirVOpTag(nth(1n, ka1)), sym("imm-i")) &&
-                          (
-                            al_equal(xaAirVOpArg1(nth(1n, ka1)), 0n) &&
-                            (
-                              al_bool((xaListLen(t3a) === 3n)) &&
-                              (al_eq(xaAirVOpTag(nth(0n, t3a)), sym("var")) && al_equal(xaAirVOpArg1(nth(0n, t3a)), ck))
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-              : null
-          );
-        })()
-    );
-    if ((al_truthy(bcOk) &&
-      al_truthy(v19) &&
-      al_equal((uc.get(v19) ?? null), 1n) &&
-      al_equal(al_str(xaAirInstOp(k0)), "h.const") &&
-      (xaListLen(ka0) === 1n) &&
-      al_eq(xaAirVOpTag(head(ka0)), sym("imm-i")) &&
-      al_equal(xaAirVOpArg1(head(ka0)), (lo_w >> 3n)) &&
-      (nth(2n, nth(1n, t3a)) === null) &&
-      (nth(2n, nth(2n, t3a)) === null))) {
-      const b12 = (bmap.get(nth(1n, nth(1n, t3a))) ?? null);
-      const bge = (bmap.get(nth(1n, nth(2n, t3a))) ?? null);
-      const t12 = (
-        ((!(b12 === null)) &&
-          (!(xaAirBlkTerm(b12) === null)) &&
-          al_equal(al_str(xaAirTermOp(xaAirBlkTerm(b12))), "br"))
-          ? xaAirTermArgs(xaAirBlkTerm(b12))
-          : null
-      );
-      const b14Nm = ((xaListLen(t12) === 3n) ? nth(1n, nth(1n, t12)) : null);
-      return (
-        (!(b14Nm === null))
-          ? (
-            al_truthy(xaBeWasmGdAdtCmpBrP(b12, "l.ge", tb, lo_w, b14Nm, err, uc))
-              ? (
-                al_truthy(xaBeWasmGdAdtRtBrP(bge, "rt_b_ge", tv, v19, b14Nm, err, uc))
-                  ? xaBeWasmGdAdtHiOkP((bmap.get(b14Nm) ?? null), tv, hi_w, ok, err, bmap, uc)
-                  : null
-              )
-              : null
-          )
-          : null
-      );
-    } else {
-      return null;
-    }
-  }
-}
-
 /**
  * Verify every block, operand, truth conversion, and use-count in the ADT slow BigInt range check
- * (`b_big -> [b_j ->] b_a13 -> {b12, bge} -> b14 -> {b15, blt}`) across both CSE'd `ct0` and block-local `b1` shapes.
+ * (`b_big -> b_j -> b_a13 -> {b12, bge} -> b14 -> {b15, blt}`) so tag-6 BigInts are provably rejected.
  */
 function xaBeWasmGdAdtSlowOkP(b_big, b_j, bj_nm, tv, tb, ta, ct0, lo_w, hi_w, ok, err, bmap, uc) {
   if (((b_big === null) ||
@@ -3004,127 +2907,142 @@ function xaBeWasmGdAdtSlowOkP(b_big, b_j, bj_nm, tv, tb, ta, ct0, lo_w, hi_w, ok
     pairp(xaAirBlkParams(b_big)) ||
     al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b_big), "handler")) ||
     al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b_j), "handler")) ||
-    (!(xaAirVNinsts(xaAirBlkInsts(b_big)) === 1n)))) {
+    (!(xaAirVNinsts(xaAirBlkInsts(b_big)) === 1n)) ||
+    (!(xaListLen(xaAirBlkParams(b_j)) === 1n)) ||
+    (!(xaAirVNinsts(xaAirBlkInsts(b_j)) === 0n)))) {
     return null;
   } else {
-    const cseCt = al_equal((uc.get(ct0) ?? null), 4n);
     const j0 = xaAirVInstAt(xaAirBlkInsts(b_big), 0n);
     const j0d = xaBeWasmGdDst(j0);
     const ja0 = xaAirInstArgs(j0);
+    const jp = head(head(xaAirBlkParams(b_j)));
     const tm1 = xaAirBlkTerm(b_big);
-    const tm1Op = ((tm1 === null) ? "" : al_str(xaAirTermOp(tm1)));
-    const t1a = ((tm1 === null) ? null : xaAirTermArgs(tm1));
     const tm2 = xaAirBlkTerm(b_j);
     const t2a = (((!(tm2 === null)) && al_equal(al_str(xaAirTermOp(tm2)), "br")) ? xaAirTermArgs(tm2) : null);
-    const bjp = xaAirBlkParams(b_j);
-    const bjni = xaAirVNinsts(xaAirBlkInsts(b_j));
-    const jRes = (al_truthy(cseCt) ? (
-      ((xaListLen(bjp) === 1n) &&
-        (bjni === 0n) &&
-        al_equal((uc.get(head(head(bjp))) ?? null), 1n) &&
-        (xaListLen(t2a) === 3n) &&
-        al_eq(xaAirVOpTag(nth(0n, t2a)), sym("var")) &&
-        al_equal(xaAirVOpArg1(nth(0n, t2a)), head(head(bjp))) &&
-        (nth(2n, nth(1n, t2a)) === null) &&
-        al_equal(nth(1n, nth(2n, t2a)), err) &&
-        (nth(2n, nth(2n, t2a)) === null))
-        ? cons(nth(1n, nth(1n, t2a)), 2n)
-        : null
-    ) : (((bjp === null) && (bjni === 1n)) ? (() => {
-      const m1 = xaBeWasmDmEqBr(b_j, ta, 0n, uc);
-      if (((!(m1 === null)) && al_equal(nth(2n, m1), xaAirBlkName(b_big)))) {
-        return cons(nth(1n, m1), 4n);
-      } else {
-        return null;
-      }
-    })() : (((bjp === null) && (bjni === 2n)) ? cons(bj_nm, 3n) : null)));
-    const a13Nm = ((jRes === null) ? null : head(jRes));
+    const tm2Ok = (
+      al_equal((uc.get(jp) ?? null), 1n) &&
+      (
+        al_bool((xaListLen(t2a) === 3n)) &&
+        (
+          al_eq(xaAirVOpTag(nth(0n, t2a)), sym("var")) &&
+          (
+            al_equal(xaAirVOpArg1(nth(0n, t2a)), jp) &&
+            (
+              al_bool((nth(2n, nth(1n, t2a)) === null)) &&
+              (al_equal(nth(1n, nth(2n, t2a)), err) && al_bool((nth(2n, nth(2n, t2a)) === null)))
+            )
+          )
+        )
+      )
+    );
+    const a13Nm = (al_truthy(tm2Ok) ? nth(1n, nth(1n, t2a)) : null);
+    const tm1Op = ((tm1 === null) ? "" : al_str(xaAirTermOp(tm1)));
+    const t1a = ((tm1 === null) ? null : xaAirTermArgs(tm1));
     const tm1Ok = (
-      (!(jRes === null))
+      al_truthy(j0d)
         ? (
-          al_equal((uc.get(ta) ?? null), tail(jRes))
-            ? (
-              al_truthy(j0d)
-                ? (
-                  al_equal((uc.get(j0d) ?? null), 1n)
-                    ? (
-                      al_equal(al_str(xaAirInstOp(j0)), "l.eq")
-                        ? (
-                          (xaListLen(ja0) === 2n)
-                            ? (
-                              al_eq(xaAirVOpTag(nth(0n, ja0)), sym("var"))
-                                ? (
-                                  al_equal(xaAirVOpArg1(nth(0n, ja0)), ta)
-                                    ? (
-                                      al_eq(xaAirVOpTag(nth(1n, ja0)), sym("imm-i"))
-                                        ? (
-                                          al_equal(xaAirVOpArg1(nth(1n, ja0)), 6n)
-                                            ? al_or(
-                                              (
-                                                al_truthy(cseCt)
-                                                  ? (
-                                                    al_equal(tm1Op, "jump") &&
-                                                    (
-                                                      al_bool((xaListLen(t1a) === 1n)) &&
-                                                      (
-                                                        al_eq(head(head(t1a)), sym("blk-ref")) &&
-                                                        (
-                                                          al_equal(nth(1n, head(t1a)), bj_nm) &&
-                                                          (
-                                                            al_bool((xaListLen(nth(2n, head(t1a))) === 1n)) &&
-                                                            (
-                                                              al_eq(xaAirVOpTag(head(nth(2n, head(t1a)))), sym("var")) &&
-                                                              al_equal(xaAirVOpArg1(head(nth(2n, head(t1a)))), j0d)
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                  : null
-                                              ),
-                                              () => (
-                                                al_equal(tm1Op, "br") &&
-                                                (
-                                                  al_bool((xaListLen(t1a) === 3n)) &&
-                                                  (
-                                                    al_eq(xaAirVOpTag(nth(0n, t1a)), sym("var")) &&
-                                                    (
-                                                      al_equal(xaAirVOpArg1(nth(0n, t1a)), j0d) &&
-                                                      (
-                                                        al_equal(nth(1n, nth(1n, t1a)), a13Nm) &&
-                                                        (
-                                                          al_bool((nth(2n, nth(1n, t1a)) === null)) &&
-                                                          (al_equal(nth(1n, nth(2n, t1a)), err) && al_bool((nth(2n, nth(2n, t1a)) === null)))
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                            : null
-                                        )
-                                        : null
-                                    )
-                                    : null
-                                )
-                                : null
-                            )
-                            : null
-                        )
-                        : null
+          al_equal((uc.get(j0d) ?? null), 1n) &&
+          (
+            (
+              al_equal(tm1Op, "jump") &&
+              (
+                al_bool((xaListLen(t1a) === 1n)) &&
+                (
+                  al_eq(head(head(t1a)), sym("blk-ref")) &&
+                  (
+                    al_equal(nth(1n, head(t1a)), bj_nm) &&
+                    (
+                      al_bool((xaListLen(nth(2n, head(t1a))) === 1n)) &&
+                      (
+                        al_eq(xaAirVOpTag(head(nth(2n, head(t1a)))), sym("var")) &&
+                        al_equal(xaAirVOpArg1(head(nth(2n, head(t1a)))), j0d)
+                      )
                     )
+                  )
+                )
+              )
+            ) ||
+            (
+              al_equal(tm1Op, "br") &&
+              (
+                al_bool((xaListLen(t1a) === 3n)) &&
+                (
+                  al_eq(xaAirVOpTag(nth(0n, t1a)), sym("var")) &&
+                  (
+                    al_equal(xaAirVOpArg1(nth(0n, t1a)), j0d) &&
+                    (
+                      al_equal(nth(1n, nth(1n, t1a)), a13Nm) &&
+                      (
+                        al_bool((nth(2n, nth(1n, t1a)) === null)) &&
+                        (al_equal(nth(1n, nth(2n, t1a)), err) && al_bool((nth(2n, nth(2n, t1a)) === null)))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+        : null
+    );
+    const b_a13 = (
+      (al_truthy(tm1Ok) &&
+        al_truthy(tm2Ok) &&
+        al_equal(al_str(xaAirInstOp(j0)), "l.eq") &&
+        (xaListLen(ja0) === 2n) &&
+        al_eq(xaAirVOpTag(nth(0n, ja0)), sym("var")) &&
+        al_equal(xaAirVOpArg1(nth(0n, ja0)), ta) &&
+        al_eq(xaAirVOpTag(nth(1n, ja0)), sym("imm-i")) &&
+        al_equal(xaAirVOpArg1(nth(1n, ja0)), 6n))
+        ? (bmap.get(a13Nm) ?? null)
+        : null
+    );
+    if (((!(b_a13 === null)) &&
+      (xaAirBlkParams(b_a13) === null) &&
+      (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b_a13), "handler")))) &&
+      (xaAirVNinsts(xaAirBlkInsts(b_a13)) === 1n))) {
+      const k0 = xaAirVInstAt(xaAirBlkInsts(b_a13), 0n);
+      const v19 = xaBeWasmGdDst(k0);
+      const ka0 = xaAirInstArgs(k0);
+      const tm3 = xaAirBlkTerm(b_a13);
+      const t3a = (((!(tm3 === null)) && al_equal(al_str(xaAirTermOp(tm3)), "br")) ? xaAirTermArgs(tm3) : null);
+      if ((al_truthy(v19) &&
+        al_equal((uc.get(v19) ?? null), 1n) &&
+        al_equal(al_str(xaAirInstOp(k0)), "h.const") &&
+        (xaListLen(ka0) === 1n) &&
+        al_eq(xaAirVOpTag(head(ka0)), sym("imm-i")) &&
+        al_equal(xaAirVOpArg1(head(ka0)), (lo_w >> 3n)) &&
+        (xaListLen(t3a) === 3n) &&
+        al_eq(xaAirVOpTag(nth(0n, t3a)), sym("var")) &&
+        al_equal(xaAirVOpArg1(nth(0n, t3a)), ct0) &&
+        (nth(2n, nth(1n, t3a)) === null) &&
+        (nth(2n, nth(2n, t3a)) === null))) {
+        const b12 = (bmap.get(nth(1n, nth(1n, t3a))) ?? null);
+        const bge = (bmap.get(nth(1n, nth(2n, t3a))) ?? null);
+        const t12 = (
+          ((!(b12 === null)) &&
+            (!(xaAirBlkTerm(b12) === null)) &&
+            al_equal(al_str(xaAirTermOp(xaAirBlkTerm(b12))), "br"))
+            ? xaAirTermArgs(xaAirBlkTerm(b12))
+            : null
+        );
+        const b14Nm = ((xaListLen(t12) === 3n) ? nth(1n, nth(1n, t12)) : null);
+        return (
+          (!(b14Nm === null))
+            ? (
+              al_truthy(xaBeWasmGdAdtCmpBrP(b12, "l.ge", tb, lo_w, b14Nm, err, uc))
+                ? (
+                  al_truthy(xaBeWasmGdAdtRtBrP(bge, "rt_b_ge", tv, v19, b14Nm, err, uc))
+                    ? xaBeWasmGdAdtHiOkP((bmap.get(b14Nm) ?? null), tv, hi_w, ok, err, bmap, uc)
                     : null
                 )
                 : null
             )
             : null
-        )
-        : null
-    );
-    if (al_truthy(tm1Ok)) {
-      return xaBeWasmGdAdtA13OkP((bmap.get(a13Nm) ?? null), cseCt, tv, tb, ta, ct0, lo_w, hi_w, ok, err, bmap, uc);
+        );
+      } else {
+        return null;
+      }
     } else {
       return null;
     }
@@ -4825,18 +4743,6 @@ function xaBeWasmDmMatchTag5Vec(v, bsubNm, bcNm, bmap, uc, icm) {
   }
 }
 
-/** Prefix length before `cn`: drops a trailing single-use `(= (cn b1) (l.eq sv 104))` left by AIR-L local-b1 GVN. */
-// local
-function xaBeWasmDmTrimCn(insts, ni, cn, uc) {
-  if (((ni >= 1n) &&
-    al_equal(xaBeWasmGdDst(xaAirVInstAt(insts, al_wrap((ni - 1n)))), cn) &&
-    al_equal((uc.get(cn) ?? null), 1n))) {
-    return al_wrap((ni - 1n));
-  } else {
-    return ni;
-  }
-}
-
 /** Construct rewritten block ending with `(= (rv val) (call.rt (sym rnm) args...))` and `(jump (blk-ref j (rv . extra)))`. */
 // local
 function xaBeWasmDmMkBlk(b, p0, rv, rnm, args, j, ex, tsrc) {
@@ -4929,7 +4835,7 @@ function xaBeWasmDmPass1(blks, bi, nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm
       })()))) {
       const k = (icm.get(xaAirVOpArg1(nth(1n, nth(1n, rtj)))) ?? null);
       return xaBeWasmDmPass1(blks, al_wrap((bi + 1n)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, mapPut(vt, rv, [rv, "val", null]), nid1, cons(
-        xaBeWasmDmMkBlk(b, xaBeWasmGdPrefixRev(insts, 0n, xaBeWasmDmTrimCn(insts, ni, cn, uc), null), rv, ((k === 1n) ? "rt_wasm_vref1" : "rt_b_vec_ref"), ((k === 1n) ? [head(nth(1n, rtj))] : nth(1n, rtj)), nth(2n, lj1), null, tsrc),
+        xaBeWasmDmMkBlk(b, xaBeWasmGdPrefixRev(insts, 0n, ni, null), rv, ((k === 1n) ? "rt_wasm_vref1" : "rt_b_vec_ref"), ((k === 1n) ? [head(nth(1n, rtj))] : nth(1n, rtj)), nth(2n, lj1), null, tsrc),
         acc
       ));
     } else if (((!(lj1 === null)) &&
@@ -4940,7 +4846,7 @@ function xaBeWasmDmPass1(blks, bi, nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm
       al_equal(nth(1n, lj1), 11n) &&
       al_equal(nth(1n, lj2), 3n))) {
       return xaBeWasmDmPass1(blks, al_wrap((bi + 1n)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, mapPut(vt, rv, [rv, "val", null]), nid1, cons(
-        xaBeWasmDmMkBlk(b, xaBeWasmGdPrefixRev(insts, 0n, xaBeWasmDmTrimCn(insts, ni, cn, uc), null), rv, "rt_wasm_vref0", [[sym("var"), nth(0n, lj1)]], nth(2n, lj1), null, tsrc),
+        xaBeWasmDmMkBlk(b, xaBeWasmGdPrefixRev(insts, 0n, ni, null), rv, "rt_wasm_vref0", [[sym("var"), nth(0n, lj1)]], nth(2n, lj1), null, tsrc),
         acc
       ));
     } else {
@@ -5737,15 +5643,16 @@ function xaBeWasmEdgeSeq(eargs, params, fx_2, mc, acc) {
   }
 }
 
-/** Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles. */
+/** Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy. */
 function xaBeWasmEdgeCopyOpt(eargs, params, fx_2, mc, acc) {
   if (((params === null) && (eargs === null))) {
     return cons(acc, mc);
-  } else if ((!(xaListLen(eargs) === xaListLen(params)))) {
+  } else if (((xaListLen(eargs) === xaListLen(params)) &&
+    (!(al_truthy(xaBeWasmEdgeUsesAnyP(eargs, xaBeWasmEdgePset(params, new Map()), fx_2)))))) {
+    return xaBeWasmEdgeSeq(eargs, params, fx_2, mc, acc);
+  } else {
     const r = xaBeWasmEdgePush(eargs, params, fx_2, mc, acc);
     return cons(xaBeWasmEdgePop(reverse(params), fx_2, head(r)), tail(r));
-  } else {
-    return xaBeWasmEdgeCopyTopo(eargs, params, fx_2, mc, acc);
   }
 }
 

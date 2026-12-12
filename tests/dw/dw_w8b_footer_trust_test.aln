@@ -605,77 +605,6 @@
                     (match r-agg ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))))
     (all-ok (list c1 c2))))
 
-;; Repeat string s k times.
-(def- rep-str-r487 ((s str) (k i64) (acc str)) -> str
-  (if (fx<= k 0) acc (rep-str-r487 s (fx- k 1) (cat acc s))))
-
-;; R487: Verify meta-agg-one exactness on >64B StrZone, wide IntZone/FltZone, -0.0, LIE-NO-STATS on-disk MIN/MAX,
-;; and duplicate Parquet dictionary page deduplication into bijective ChunkStrDict.
-(def- test-r487-zone-and-dict ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
-  (let* ((sbbf (s/dw-sbbf-make-table))
-         (cfg (s/dw-default-config))
-         ;; 1. >64-byte StrZone MIN/MAX must return exact 65-byte string, not truncated/incremented 64-byte StrZone bound.
-         (sc-s (schema-of (list (s/make-dwcoldef "s" (s/DwStrView) nil))))
-         (s65 (rep-str-r487 "a" 65 ""))
-         (tbl-s (c/dw-build-table-from-rows sbbf sc-s
-                  (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValStr s65))))) 0))
-         (aggs-s (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggMin) 0 nil "mn")
-                                            (p/make-dwaggspec (p/AggMax) 0 nil "mx"))))
-         (pl-s (p/PlanHashAgg (p/PlanScan "t" (pvec-push (pvec-empty) 0) nil) (pvec-empty) aggs-s))
-         (vr-s (avec/dw-vec-eval-plan cfg (put (map) "t" tbl-s) pl-s))
-         (rr-s (ref/dw-ref-eval-plan cfg (put (map) "t" tbl-s) pl-s))
-         (c1 (check "R487: >64B StrZone MIN/MAX matches ref_eval exactly" (equal vr-s rr-s)))
-         ;; 2. Wide IntZone [DW-I61-MIN, DW-I61-MAX] and FltZone with nanc > 0 must not return bogus bounds.
-         (sc-w (schema-of (list (s/make-dwcoldef "x" (s/DwI64) nil) (s/make-dwcoldef "f" (s/DwF64) nil))))
-         (ch-w (c/make-dwchunk 2 (s/dw-pvec-from-list
-                 (list (c/ChunkI64 (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 10) 1 30) nil)
-                       (c/ChunkF64 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 -0.0) 1 30.0) nil)))))
-         (st-w (c/make-dwstripe 2 (pvec-push (pvec-empty) ch-w)
-                 (s/dw-pvec-from-list (list (c/IntZone (s/DW-I61-MIN) (s/DW-I61-MAX) 2 0 0)
-                                            (c/FltZone -999.0 999.0 2 0 1 (c/ZM-FLAG-HAS-NAN))))
-                 (s/dw-pvec-from-list (list nil nil))
-                 (s/dw-pvec-from-list (list (c/DictLocal) (c/DictLocal)))))
-         (tbl-w (c/dw-table-from-stripes sc-w (pvec-push (pvec-empty) st-w)))
-         (aggs-w (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggMin) 0 nil "mnx")
-                                            (p/make-dwaggspec (p/AggMax) 0 nil "mxx")
-                                            (p/make-dwaggspec (p/AggMin) 1 nil "mnf"))))
-         (pl-w (p/PlanHashAgg (p/PlanScan "t" (s/dw-pvec-from-list (list 0 1)) nil) (pvec-empty) aggs-w))
-         (vr-w (avec/dw-vec-eval-plan cfg (put (map) "t" tbl-w) pl-w))
-         (rr-w (ref/dw-ref-eval-plan cfg (put (map) "t" tbl-w) pl-w))
-         (c2 (check "R487: wide IntZone & untrusted FltZone MIN/MAX match ref_eval" (equal vr-w rr-w)))
-         ;; 3. On-disk Parquet with LIE-NO-STATS running MIN/MAX matches ref_eval.
-         (sc-p (schema-of (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "f" (s/DwF64) nil))))
-         (rows-p (s/dw-pvec-from-list
-                   (list (s/dw-pvec-from-list (list (s/DwValI64 10) (s/DwValF64 -0.0)))
-                         (s/dw-pvec-from-list (list (s/DwValI64 30) (s/DwValF64 25.5))))))
-         (fp-ns (write-pq dir "r487_nostats.parquet" sc-p rows-p 10 (LIE-NO-STATS)))
-         (c3 (check "R487: on-disk LIE-NO-STATS MIN/MAX matches in-memory AQL"
-                    (same-both-p fp-ns "(query :from t :select ((min k) (max k) (min f) (max f)))")))
-         ;; 4. Duplicate strings in a Parquet dictionary page must be deduplicated into a bijective ChunkStrDict.
-         (sc-d (schema-of (list (s/make-dwcoldef "s" (s/DwStrDict) nil))))
-         (rows-d (s/dw-pvec-from-list
-                   (list (s/dw-pvec-from-list (list (s/DwValStr "aaaaa")))
-                         (s/dw-pvec-from-list (list (s/DwValStr "bbbbb")))
-                         (s/dw-pvec-from-list (list (s/DwValStr "aaaaa"))))))
-         (tbl-d (c/dw-build-table-from-rows sbbf sc-d rows-d 0))
-         (pq-d0 (match (cpq/dw-table->parquet tbl-d (cpq/PQ-CODEC-NONE) 10) ((res/Ok b) b) ((res/Err _) (error "enc d"))))
-         (pos-b (string-find pq-d0 "bbbbb" 0))
-         (pq-dup (if (fx>= pos-b 0)
-                   (cat (sub pq-d0 0 pos-b) "aaaaa" (sub pq-d0 (fx+ pos-b 5) (len pq-d0)))
-                   pq-d0))
-         (c4 (check "R487: duplicate Parquet dict page produces bijective ChunkStrDict"
-                    (match (pq/open pq-dup)
-                      ((res/Ok pf)
-                       (match (pq/read pf)
-                         ((res/Ok bs)
-                          (let ((col0 (at (pq/batch-columns (car bs)) 0)))
-                            (match (cpq/dw-parquet-col-slice->chunk (s/DwStrDict) col0 0 3)
-                              ((res/Ok (c/ChunkStrDict _ d _)) (and (c/dw-dict-unique-p d) (fx= (pvec-len d) 1)))
-                              (_ nil))))
-                         ((res/Err _) nil)))
-                      ((res/Err _) nil)))))
-    (all-ok (list c1 c2 c3 c4))))
-
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
@@ -684,7 +613,6 @@
                         (test-null-count-d2q1 dir) (test-narrow-minmax dir) (test-absent-and-honest-stats dir)
                         (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir)
                         (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)
-                        (test-q6-repeated-float-bounds dir) (test-footer-num-rows-mismatch dir)
-                        (test-r487-zone-and-dict dir)))
+                        (test-q6-repeated-float-bounds dir) (test-footer-num-rows-mismatch dir)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))

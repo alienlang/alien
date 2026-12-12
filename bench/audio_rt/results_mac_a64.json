@@ -45,8 +45,7 @@
       "minos": "17.0",
       "sdk": "27.1",
       "simctl_spawn": "PASS",
-      "mobile_safari_audio_studio_12mod": "PASS (iPhone 18 Pro iOS 27.0 portrait capture, HTTP 200 all assets + studio_manifest.json, zero horizontal overflow)",
-      "mobile_safari_audio_studio_19mod": "PASS (iPhone 17 Pro iOS 26.2 portrait capture, 19 worklets + 228.7 KB opus_audition.wasm + 54.9 KB audio_export.wasm, HTTP 200, zero horizontal overflow)"
+      "mobile_safari_audio_studio_12mod": "PASS (iPhone 18 Pro iOS 27.0 portrait capture, HTTP 200 all assets + studio_manifest.json, zero horizontal overflow)"
     },
     "android_api29_ndk_r27c_link": {
       "status": "PASS",
@@ -58,7 +57,7 @@
       "pt_load_align": "0x4000",
       "apk_uncompressed_16k_offset": 16384,
       "oboe_1_9_3_header_check": "PASS",
-      "live_emulator_run": "PASS_ON_PHYSICAL_ANDROID16_AARCH64_SM_S911U1_20_OF_20_0ULP"
+      "live_emulator_run": "PASS_ON_PHYSICAL_ANDROID16_AARCH64_SM_S721U1"
     },
     "linux_x86_64_sanitizers": {
       "rt_interpose": "PASS",
@@ -69,113 +68,26 @@
     },
     "android_physical_aarch64_run": {
       "status": "PASS",
-      "device_model": "SM-S911U1",
+      "device_model": "SM-S721U1",
       "manufacturer": "samsung",
-      "soc": "SM8550 (Snapdragon 8 Gen 2)",
+      "soc": "s5e9945 (Exynos 2400e)",
       "android_release": "16",
       "sdk": 36,
       "abi": "arm64-v8a",
-      "kernel": "5.15.178-android13 aarch64",
-      "pt_load_align": "0x4000",
-      "kernels_verified": 20,
-      "parity_vs_c11": "BIT_EXACT_0ULP_ALL_20_KERNELS",
+      "kernel": "6.1.138-android14-11 aarch64",
+      "binary_bytes": 251664,
+      "kernels_verified": 7,
+      "parity_vs_sched": "BIT_EXACT_0ULP",
+      "hostile_fpcr_fpsr": "PASS",
       "libaaudio_present": true,
-      "timings_a64_direct_us": {
-        "W1_biquad8": 2.39,
-        "W2_svf16": 1.38,
-        "W3_synth64": 39.85,
-        "W5_freeverb": 4.02,
-        "W6_comp_lim": 10.69,
-        "W7_rnn_vad_48k": 26.37,
-        "W8b_neural_ns": 71.41,
-        "W9_aec_16k": 15.19,
-        "fm4_synth": 56.81,
-        "zdf_ladder": 27.39,
-        "wt_synth": 17.21,
-        "granular": 9.04,
-        "tape_sat": 8.58,
-        "shimmer_delay": 7.35,
-        "opus_celt_imdct_960": 8.51,
-        "opus_celt_mdct_960": 9.03,
-        "opus_pitch_xcorr": 1.2,
-        "opus_silk_resamp_8k": 3.62,
-        "opus_silk_resamp_12k": 4.19,
-        "opus_silk_resamp_16k": 4.85
-      },
-      "timings_c11_us": {
-        "W1_biquad8": 2.66,
-        "W2_svf16": 1.68,
-        "W3_synth64": 49.68,
-        "W5_freeverb": 3.3,
-        "W6_comp_lim": 11.93,
-        "W7_rnn_vad_48k": 12.25,
-        "W8b_neural_ns": 44.24,
-        "W9_aec_16k": 10.26,
-        "opus_celt_imdct_960": 3.54,
-        "opus_celt_mdct_960": 4.73,
-        "opus_pitch_xcorr": 0.68,
-        "opus_silk_resamp_8k": 1.39,
-        "opus_silk_resamp_12k": 1.46,
-        "opus_silk_resamp_16k": 1.49,
-        "xiph_rnnoise_c": 46.39
-      }
-    },
-    "android_physical_s25_aarch64_run": {
-      "status": "PASS",
-      "device_model": "SM-S931U1",
-      "manufacturer": "samsung",
-      "soc": "SM8750 (Snapdragon 8 Elite, sun)",
-      "android_release": "17",
-      "sdk": 37,
-      "abi": "arm64-v8a",
-      "kernel": "6.6.127-android15 aarch64",
-      "pt_load_align": "0x4000",
-      "kernels_verified": 20,
-      "parity_vs_c11": "BIT_EXACT_0ULP_ALL_20_KERNELS_MATCHING_M4_AND_X64",
-      "direct_neon_wins_vs_c11": "14/20 (including 6/6 Opus DSP, W1/W2/W3/W5, fm4_synth, zdf_ladder, granular, shimmer_delay)",
-      "timings_a64_direct_us": {
-        "W1_biquad8": 1.6,
-        "W2_svf16": 1.07,
-        "W3_synth64": 16.42,
-        "W5_freeverb": 2.04,
-        "W6_comp_lim": 4.04,
-        "W7_rnn_vad_48k": 14.95,
-        "W8b_neural_ns": 42.4,
-        "W9_aec_16k": 4.59,
-        "fm4_synth": 18.91,
-        "wt_synth": 6.12,
-        "granular": 3.55,
-        "zdf_ladder": 12.12,
-        "tape_sat": 4.05,
-        "shimmer_delay": 2.52,
-        "opus_celt_imdct_960": 1.68,
-        "opus_celt_mdct_960": 2.11,
-        "opus_pitch_xcorr": 0.8,
-        "opus_silk_resamp_8k": 0.49,
-        "opus_silk_resamp_12k": 0.48,
-        "opus_silk_resamp_16k": 0.5
-      },
-      "timings_c11_us": {
-        "W1_biquad8": 1.76,
-        "W2_svf16": 1.33,
-        "W3_synth64": 30.93,
-        "W5_freeverb": 2.69,
-        "W6_comp_lim": 2.55,
-        "W7_rnn_vad_48k": 9.45,
-        "W8b_neural_ns": 36.97,
-        "W9_aec_16k": 3.15,
-        "fm4_synth": 19.65,
-        "wt_synth": 5.23,
-        "granular": 3.92,
-        "zdf_ladder": 14.78,
-        "tape_sat": 3.18,
-        "shimmer_delay": 2.6,
-        "opus_celt_imdct_960": 2.74,
-        "opus_celt_mdct_960": 3.19,
-        "opus_pitch_xcorr": 1.16,
-        "opus_silk_resamp_8k": 1.09,
-        "opus_silk_resamp_12k": 1.11,
-        "opus_silk_resamp_16k": 1.14
+      "timings_us": {
+        "W1_biquad8": 7.51,
+        "W2_svf16": 4.46,
+        "W3_synth64": 86.19,
+        "W5_freeverb": 4.43,
+        "W6_comp_lim": 12.12,
+        "W7_rnn_vad_48k": 41.43,
+        "W9_aec_16k": 13.25
       }
     }
   },
@@ -185,7 +97,7 @@
     "W3_synth64_macho": 14528,
     "W5_freeverb_macho": 11056,
     "W6_comp_lim_macho": 10688,
-    "W7_rnn_vad_48k_macho": 73784,
+    "W7_rnn_vad_48k_macho": 59896,
     "W9_aec_16k_macho": 86456,
     "binaural_hrtf_48k_macho": 35400,
     "pitch_shift_s_48k_macho": 50208,
@@ -409,10 +321,10 @@
         "id": "W7_rnn_vad_48k",
         "sr": 48000,
         "frames": 480,
-        "us_median": 19.07,
+        "us_median": 29.375,
         "budget_us": 10000.0,
-        "rtf": 524.4,
-        "macho_bytes": 73784
+        "rtf": 340.4,
+        "macho_bytes": 59896
       },
       {
         "id": "binaural_hrtf_48k",
@@ -758,100 +670,12 @@
       "macho_bytes": 166648
     },
     "synth_fx_p3_128fr_us_median": {
-      "fm4_synth": {
-        "a64_direct_neon": 22.94,
-        "c11": 17.87,
-        "macho_bytes": 21240
-      },
-      "wt_synth": {
-        "a64_direct_neon": 7.44,
-        "c11": 5.09,
-        "macho_bytes": 10776
-      },
-      "granular": {
-        "a64_direct_neon": 4.24,
-        "c11": 4.1,
-        "macho_bytes": 12920
-      },
-      "zdf_ladder": {
-        "a64_direct_neon": 16.13,
-        "c11": 17.41,
-        "macho_bytes": 12960
-      },
-      "tape_sat": {
-        "a64_direct_neon": 4.65,
-        "c11": 3.24,
-        "macho_bytes": 14744
-      },
-      "shimmer_delay": {
-        "a64_direct_neon": 3.66,
-        "c11": 4.06,
-        "macho_bytes": 12792
-      }
-    },
-    "m6_20kernel_0ulp_snapshot_us": {
-      "lc_build_version_minos": "11.0",
-      "parity_all_20_kernels_fnv64": "BIT_EXACT_0ULP_MATCH_VS_C11_AND_ANDROID17_AND_X64",
-      "w1_biquad8": {
-        "a64_direct_neon": 1.77,
-        "c11": 1.98
-      },
-      "w2_svf16": {
-        "a64_direct_neon": 1.21,
-        "c11": 1.33
-      },
-      "w3_synth64": {
-        "a64_direct_neon": 23.22,
-        "c11": 31.43
-      },
-      "w7_rnn_vad_48k": {
-        "a64_direct_neon": 20.1,
-        "c11": 8.26
-      },
-      "w8b_neural_ns": {
-        "a64_direct_neon": 51.8,
-        "c11": 38.56
-      },
-      "w9_aec_16k": {
-        "a64_direct_neon": 5.53,
-        "c11": 3.46
-      },
-      "fm4_synth": {
-        "a64_direct_neon": 22.94,
-        "c11": 17.87
-      },
-      "zdf_ladder": {
-        "a64_direct_neon": 16.13,
-        "c11": 17.41
-      },
-      "shimmer_delay": {
-        "a64_direct_neon": 3.66,
-        "c11": 4.06
-      },
-      "opus_celt_imdct_960": {
-        "a64_direct_neon": 1.71,
-        "c11": 2.44
-      },
-      "opus_celt_mdct_960": {
-        "a64_direct_neon": 2.4,
-        "c11": 3.05
-      },
-      "opus_pitch_xcorr": {
-        "a64_direct_neon": 0.93,
-        "c11": 1.26
-      },
-      "opus_silk_resamp_8k": {
-        "a64_direct_neon": 0.44,
-        "c11": 0.83
-      },
-      "opus_silk_resamp_12k": {
-        "a64_direct_neon": 0.67,
-        "c11": 1.0
-      },
-      "opus_silk_resamp_16k": {
-        "a64_direct_neon": 0.56,
-        "c11": 0.94
-      }
+      "fm4_synth":     { "a64_direct_neon": 54.0, "c11": 23.0, "macho_bytes": 21240 },
+      "wt_synth":      { "a64_direct_neon": 8.0,  "c11": 5.0,  "macho_bytes": 10776 },
+      "granular":      { "a64_direct_neon": 3.0,  "c11": 3.0,  "macho_bytes": 12920 },
+      "zdf_ladder":    { "a64_direct_neon": 12.0, "c11": 6.0,  "macho_bytes": 12960 },
+      "tape_sat":      { "a64_direct_neon": 4.0,  "c11": 2.0,  "macho_bytes": 14744 },
+      "shimmer_delay": { "a64_direct_neon": 2.0,  "c11": 1.0,  "macho_bytes": 12792 }
     }
   }
 }

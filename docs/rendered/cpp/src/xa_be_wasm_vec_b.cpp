@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 138 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 137 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -794,8 +794,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           } else {
             return al_cons(int64_t{131}, xa_obj_wasm_i64_const(zm, al_head(r0)));
           }
-        } else if (al_equal(op, "l.sar") && (!al_is_null(zm))) {
-          return xa_be_wasm_wrap(dt, al_head(r0));
         } else {
           return al_head(r0);
         }
@@ -978,10 +976,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   return al_list(
     al_list("__wasm_pro_nat", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
     al_list("__wasm_pro_nat_ng", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
-    al_list("__wasm_epi_ssp", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
-    al_list("__wasm_pro_ssp384", nullptr, nullptr, nullptr, nullptr),
-    al_list("__wasm_pro_ssp384_ng", nullptr, nullptr, nullptr, nullptr),
-    al_list("__wasm_epi_ssp384", nullptr, nullptr, nullptr, nullptr),
     al_list(
       "__wasm_ld32",
       al_list("i64"),
@@ -1189,13 +1183,13 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
+/// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
 // local
 [[nodiscard]] AlVal xa_be_wasm_pro_nat_body(auto ng, auto mc) {
-  const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo_mc(mc); }, [&]() { return xa_be_wasm_shadow_soft_mc(mc); });
+  const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo(); }, [&]() { return xa_be_wasm_shadow_soft(); });
   const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
   return al_list(
-    al_list(int64_t{126}),
+    al_list(int64_t{126}, int64_t{127}),
     xa_be_wasm_asm(
       nullptr,
       gget(xa_be_wasm_g_ssp()),
@@ -1206,29 +1200,22 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       i64(lim),
       op(int64_t{83}),
       trap_if(err, mc),
-      lget(int64_t{1}),
-      gset(xa_be_wasm_g_ssp())
-    )
-  );
-}
-
-/// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
-// local
-[[nodiscard]] AlVal xa_be_wasm_pro_ssp384_body(auto ng, auto mc) {
-  const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo_mc(mc); }, [&]() { return xa_be_wasm_shadow_soft_mc(mc); });
-  const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
-  return al_list(
-    al_list(int64_t{126}),
-    xa_be_wasm_asm(
-      nullptr,
       gget(xa_be_wasm_g_ssp()),
-      i64(int64_t{384}),
-      op(int64_t{125}),
-      ltee(int64_t{0}),
-      i64(lim),
-      op(int64_t{83}),
-      trap_if(err, mc),
-      lget(int64_t{0}),
+      op(int64_t{167}),
+      i32(int64_t{16}),
+      op(int64_t{107}),
+      ltee(int64_t{2}),
+      gget(xa_be_wasm_g_fp()),
+      mem(int64_t{55}, int64_t{3}, int64_t{8}),
+      lget(int64_t{2}),
+      i64(int64_t{0}),
+      mem(int64_t{55}, int64_t{3}, int64_t{0}),
+      lget(int64_t{2}),
+      i32(int64_t{8}),
+      op(int64_t{106}),
+      op(int64_t{173}),
+      gset(xa_be_wasm_g_fp()),
+      lget(int64_t{1}),
       gset(xa_be_wasm_g_ssp())
     )
   );
@@ -1269,29 +1256,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     "__wasm_w11"(xa_be_wasm_wslot_body(int64_t{11})),
     "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(nullptr, mc)),
     "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(true, mc)),
-    "__wasm_epi_ssp"(al_list(
-      nullptr,
-      xa_be_wasm_asm(
-        nullptr,
-        gget(xa_be_wasm_g_ssp()),
-        lget(int64_t{0}),
-        op(int64_t{173}),
-        op(int64_t{124}),
-        gset(xa_be_wasm_g_ssp())
-      )
-    )),
-    "__wasm_pro_ssp384"(xa_be_wasm_pro_ssp384_body(nullptr, mc)),
-    "__wasm_pro_ssp384_ng"(xa_be_wasm_pro_ssp384_body(true, mc)),
-    "__wasm_epi_ssp384"(al_list(
-      nullptr,
-      xa_be_wasm_asm(
-        nullptr,
-        gget(xa_be_wasm_g_ssp()),
-        i64(int64_t{384}),
-        op(int64_t{124}),
-        gset(xa_be_wasm_g_ssp())
-      )
-    )),
     "__wasm_ld32"(al_list(
       nullptr,
       xa_be_wasm_asm(
@@ -2853,40 +2817,20 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           al_is_null(xa_air_blk_params(b120)) &&
           (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b120), "handler")))) &&
           (xa_air_v_ninsts(xa_air_blk_insts(b120)) == int64_t{1}) &&
-          (!al_is_null(xa_air_blk_term(b120)))) {
+          al_equal(al_str(xa_air_term_op(xa_air_blk_term(b120))), "br")) {
           const auto j0 = xa_air_v_inst_at(xa_air_blk_insts(b120), int64_t{0});
           const auto c2 = xa_be_wasm_gd_dst(j0);
           const auto ja = xa_air_inst_args(j0);
-          const auto jtm = xa_air_blk_term(b120);
-          const auto jop = al_str(xa_air_term_op(jtm));
-          const auto jta = xa_air_term_args(jtm);
-          const auto eq120 = al_and(
-            c2,
-            [&]() -> AlVal {
-              return (al_equal(al_str(xa_air_inst_op(j0)), "l.eq") &&
-                (xa_list_len(ja) == int64_t{2}) &&
-                al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, ja)), al_sym("var")) &&
-                al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ja)), sv) &&
-                al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ja)), al_sym("imm-i")) &&
-                al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, ja)), int64_t{120}));
-            }
-          );
-          const auto jmp_err = al_and(
-            eq120,
-            [&]() -> AlVal {
-              return (al_equal(svu, int64_t{2}) &&
-                al_is_null(al_get(uc, c2)) &&
-                al_equal(jop, "jump") &&
-                (xa_list_len(jta) == int64_t{1}) &&
-                al_eq(al_head(al_head(jta)), al_sym("blk-ref")) &&
-                al_equal(al_nth(int64_t{1}, al_head(jta)), err) &&
-                al_is_null(al_nth(int64_t{2}, al_head(jta))));
-            }
-          );
+          const auto jta = xa_air_term_args(xa_air_blk_term(b120));
           const auto f2 = [&]() -> AlVal {
-            if (al_truthy(eq120) &&
+            if (al_truthy(c2) &&
               al_equal(al_get(uc, c2), int64_t{1}) &&
-              al_equal(jop, "br") &&
+              al_equal(al_str(xa_air_inst_op(j0)), "l.eq") &&
+              (xa_list_len(ja) == int64_t{2}) &&
+              al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, ja)), al_sym("var")) &&
+              al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ja)), sv) &&
+              al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ja)), al_sym("imm-i")) &&
+              al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, ja)), int64_t{120}) &&
               (xa_list_len(jta) == int64_t{3}) &&
               al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, jta)), al_sym("var")) &&
               al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, jta)), c2) &&
@@ -2898,9 +2842,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
               return nullptr;
             }
           }();
-          if (al_truthy(jmp_err)) {
-            return ok_nm;
-          } else if (al_is_null(f2)) {
+          if (al_is_null(f2)) {
             return nullptr;
           } else if (al_equal(svu, int64_t{2})) {
             if (al_equal(f2, err) || al_truthy(xa_be_wasm_gd_jump_only_p(al_get(bmap, f2), err))) {
@@ -3117,7 +3059,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 }
 
 /// Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-/// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
+/// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
 // local
 [[nodiscard]] AlVal xa_be_wasm_gd_match_adt(auto b_len, auto v, auto err, auto bmap, auto uc) {
   const auto ni = [&]() -> AlVal {
@@ -3155,7 +3097,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           al_is_null(al_nth(int64_t{2}, al_nth(int64_t{2}, ta))));
       }
     );
-    const auto lv_u = al_if(al_truthy(lv), [&]() { return al_get(uc, lv); }, [&]() { return int64_t{0}; });
     const auto lfx_res = [&]() -> AlVal {
       if (!al_truthy(len_ok)) {
         return nullptr;
@@ -3179,18 +3120,14 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           (xa_list_len(a2) == int64_t{2}) &&
           al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, a2)), al_sym("var")) &&
           al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, a2)), al_sym("imm-i")) &&
-          al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ta)), cl)) {
-          if (al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, a2)), lfx) &&
-            al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a2)), int64_t{8}) &&
-            (lv_u >= int64_t{1})) {
-            return al_cons(lfx, al_if((lv_u > int64_t{1}), [&]() { return lv; }, [&]() { return nullptr; }));
-          } else if (al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, a2)), lv) &&
-            al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a2)), int64_t{1}) &&
-            (lv_u >= int64_t{2})) {
-            return al_cons(lfx, al_if((lv_u > int64_t{2}), [&]() { return lv; }, [&]() { return nullptr; }));
-          } else {
-            return nullptr;
-          }
+          al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ta)), cl) &&
+          ((al_equal(al_get(uc, lv), int64_t{1}) &&
+              al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, a2)), lfx) &&
+              al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a2)), int64_t{8})) ||
+            (al_equal(al_get(uc, lv), int64_t{2}) &&
+              al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, a2)), lv) &&
+              al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a2)), int64_t{1})))) {
+          return al_cons(true, lfx);
         } else {
           return nullptr;
         }
@@ -3199,7 +3136,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         const auto cl = xa_be_wasm_gd_dst(i1);
         const auto a1 = xa_air_inst_args(i1);
         if (al_truthy(cl) &&
-          (lv_u >= int64_t{1}) &&
+          al_equal(al_get(uc, lv), int64_t{1}) &&
           al_equal(al_get(uc, cl), int64_t{1}) &&
           al_equal(al_str(xa_air_inst_op(i1)), "l.ge") &&
           (xa_list_len(a1) == int64_t{2}) &&
@@ -3208,15 +3145,14 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, a1)), al_sym("imm-i")) &&
           al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a1)), int64_t{1}) &&
           al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ta)), cl)) {
-          return al_cons(nullptr, al_if((lv_u > int64_t{1}), [&]() { return lv; }, [&]() { return nullptr; }));
+          return al_cons(true, nullptr);
         } else {
           return nullptr;
         }
       }
     }();
     if (!al_is_null(lfx_res)) {
-      const auto lfx = al_head(lfx_res);
-      const auto live_lv = al_tail(lfx_res);
+      const auto lfx = al_tail(lfx_res);
       const auto bt0 = al_get(bmap, al_nth(int64_t{1}, al_nth(int64_t{1}, ta)));
       if ((!al_is_null(bt0)) &&
         al_is_null(xa_air_blk_params(bt0)) &&
@@ -3233,8 +3169,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         const auto tb = xa_be_wasm_gd_dst(t1);
         const auto ta_v = xa_be_wasm_gd_dst(t2);
         const auto ct0 = xa_be_wasm_gd_dst(t3);
-        const auto cse_ct = al_and(ct0, [&]() -> AlVal { return al_equal(al_get(uc, ct0), int64_t{4}); });
-        const auto lb1_ct = al_and(ct0, [&]() -> AlVal { return al_equal(al_get(uc, ct0), int64_t{1}); });
         const auto blo = [&]() -> AlVal {
           if (al_truthy(tv) &&
             al_truthy(tb) &&
@@ -3242,9 +3176,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
             al_truthy(ct0) &&
             al_equal(al_get(uc, tv), int64_t{4}) &&
             al_equal(al_get(uc, tb), int64_t{4}) &&
-            ((al_truthy(cse_ct) && al_equal(al_get(uc, ta_v), int64_t{2})) ||
-              (al_truthy(lb1_ct) &&
-                (al_equal(al_get(uc, ta_v), int64_t{3}) || al_equal(al_get(uc, ta_v), int64_t{4})))) &&
+            al_equal(al_get(uc, ta_v), int64_t{2}) &&
+            al_equal(al_get(uc, ct0), int64_t{4}) &&
             al_equal(al_str(xa_air_inst_op(t0)), "l.load") &&
             al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, xa_air_inst_args(t0))), "val") &&
             al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, xa_air_inst_args(t0))), al_sym("var")) &&
@@ -3293,15 +3226,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
               (xa_list_len(lota) == int64_t{3}) &&
               al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, lota)), clo) &&
               al_is_null(al_nth(int64_t{2}, al_nth(int64_t{1}, lota))) &&
-              al_truthy([&]() -> AlVal {
-                if (al_truthy(cse_ct)) {
-                  return ((xa_list_len(lo_fa) == int64_t{1}) &&
-                    al_eq(xa_air_v_op_tag(al_head(lo_fa)), al_sym("var")) &&
-                    al_equal(xa_air_v_op_arg1(al_head(lo_fa)), ct0));
-                } else {
-                  return al_is_null(lo_fa);
-                }
-              }())) {
+              (xa_list_len(lo_fa) == int64_t{1}) &&
+              al_eq(xa_air_v_op_tag(al_head(lo_fa)), al_sym("var")) &&
+              al_equal(xa_air_v_op_arg1(al_head(lo_fa)), ct0)) {
               return al_get(bmap, al_nth(int64_t{1}, al_nth(int64_t{1}, lota)));
             } else {
               return nullptr;
@@ -3333,15 +3260,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
               al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, hita)), chi) &&
               al_is_null(al_nth(int64_t{2}, al_nth(int64_t{1}, hita))) &&
               al_equal(bj_nm, al_nth(int64_t{1}, al_nth(int64_t{2}, lota))) &&
-              al_truthy([&]() -> AlVal {
-                if (al_truthy(cse_ct)) {
-                  return ((xa_list_len(hi_fa) == int64_t{1}) &&
-                    al_eq(xa_air_v_op_tag(al_head(hi_fa)), al_sym("var")) &&
-                    al_equal(xa_air_v_op_arg1(al_head(hi_fa)), ct0));
-                } else {
-                  return al_is_null(hi_fa);
-                }
-              }()) &&
+              (xa_list_len(hi_fa) == int64_t{1}) &&
+              al_eq(xa_air_v_op_tag(al_head(hi_fa)), al_sym("var")) &&
+              al_equal(xa_air_v_op_arg1(al_head(hi_fa)), ct0) &&
               al_truthy(xa_be_wasm_gd_adt_slow_ok_p(
                 al_get(bmap, al_nth(int64_t{1}, al_nth(int64_t{2}, tta))),
                 al_get(bmap, bj_nm),
@@ -3357,7 +3278,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
                 bmap,
                 uc
               ))) {
-              return al_list(lfx, lo_w, hi_w, ok, live_lv);
+              return al_list(lfx, lo_w, hi_w, ok);
             } else {
               return nullptr;
             }
@@ -3746,7 +3667,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         );
       } else if (!al_is_null(adt_m)) {
         const auto lfx0 = al_nth(int64_t{0}, adt_m);
-        const auto live_lv = al_nth(int64_t{4}, adt_m);
         const auto fr = al_if(al_is_null(lfx0), [&]() { return xa_be_wasm_gd_fresh("__wgd_", vt, uc, nid); }, [&]() { return al_cons(lfx0, nid); });
         const auto dvar = al_head(fr);
         const auto vt1 = al_if(al_is_null(lfx0), [&]() { return al_put(vt, dvar, al_list(dvar, "i64", nullptr)); }, [&]() { return vt; });
@@ -3773,24 +3693,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           tsrc,
           nullptr
         ), p0);
-        const auto p2 = [&]() -> AlVal {
-          if (al_is_null(live_lv)) {
-            return p1;
-          } else {
-            return al_cons(xa_air_mk_inst(
-              al_list(al_list(live_lv, "i64")),
-              "l.load",
-              al_list(
-                al_list(al_sym("imm-type"), "i64"),
-                al_list(al_sym("var"), v),
-                al_list(al_sym("imm-i"), int64_t{3})
-              ),
-              nullptr,
-              tsrc,
-              nullptr
-            ), p1);
-          }
-        }();
         return xa_be_wasm_gd_outline_blks(
           blks,
           al_fx_add(bi, int64_t{1}),
@@ -3804,7 +3706,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
             xa_air_blk_id(b),
             bn,
             xa_air_blk_params(b),
-            xa_air_list_to_vec(al_reverse(p2)),
+            xa_air_list_to_vec(al_reverse(p1)),
             xa_air_mk_term(
               "jump",
               al_list(al_list(al_sym("blk-ref"), al_nth(int64_t{3}, adt_m), nullptr)),
@@ -6427,14 +6329,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       }
     }
   }();
-  const auto fn_res = [&]() -> AlVal {
-    const auto info = al_if((al_is_null(mc) || al_is_null(al_get(mc, "fns"))), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info(xa_air_fn_name(f), mc); });
-    if (al_is_null(info)) {
-      return xa_be_wasm_res_vts(xa_air_fn_rets(f));
-    } else {
-      return xa_be_wasm_info_rvts(info);
-    }
-  }();
   const auto scan = [&]() -> AlVal {
     if (avail_bytes <= int64_t{0}) {
       return nullptr;
@@ -6443,7 +6337,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         blks,
         int64_t{0},
         nb,
-        fn_res,
         mc,
         int64_t{0},
         int64_t{0},
@@ -6527,14 +6420,14 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   return xa_be_wasm_v_shadow_fns_mc(fns, max_slots, int64_t{0}, nullptr);
 }
 
-/// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190; MCU 1,534).
+/// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
 [[nodiscard]] AlVal xa_be_wasm_v_max_slots(auto mc) {
-  return al_fx_sub(al_shr(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft_mc(mc)), int64_t{4}), int64_t{2});
+  return al_fx_sub(al_shr(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft()), int64_t{4}), int64_t{2});
 }
 
 /// Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`).
 [[nodiscard]] AlVal xa_be_wasm_v_avail_bytes(auto mc) {
-  return al_fx_sub(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft_mc(mc)), int64_t{16384});
+  return al_fx_sub(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft()), int64_t{16384});
 }
 
 /// Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +

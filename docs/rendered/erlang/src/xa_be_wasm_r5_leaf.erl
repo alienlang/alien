@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 57 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_r5_media_leaf_rec/1, xa_be_wasm_fn_has_f64_loadx_p/3, xa_be_wasm_f64x2_match_dist/6, xa_be_wasm_emit_f64x2_dist_preloop/4, xa_be_wasm_fill64_rec/1, xa_be_wasm_bulk_rt_overrides/0]).
+-export([xa_be_wasm_r5_media_leaf_rec/1, xa_be_wasm_fn_has_f64_loadx_p/3, xa_be_wasm_f64x2_match_dist/6, xa_be_wasm_emit_f64x2_dist_preloop/4]).
 
 %% Emit a 0xFD-prefixed SIMD128 memory instruction with (align, offset) memarg.
 % local
@@ -2753,7 +2753,7 @@ xa_be_wasm_fn_has_f64_loadx_p(Blks, Bi, Nb) ->
             end
     end.
 
-%% True when block named `bnm` in `blks[0..nb)` is a 0-param, 0-inst block returning `(var iv-nm)` directly.
+%% True when block named `bnm` in `blks[0..nb)` is a 0-inst block returning `(var iv-nm)` directly.
 % local
 xa_be_wasm_f64x2_ret_iv_blk_p(Blks, I, Nb, Bnm, IvNm) ->
     case (I >= Nb) of
@@ -2763,8 +2763,7 @@ xa_be_wasm_f64x2_ret_iv_blk_p(Blks, I, Nb, Bnm, IvNm) ->
             case (al_str(xa_air_blk_name(B)) =:= Bnm) of
                 true ->
                     Tm = xa_air_blk_term(B),
-                    (al_null(xa_air_blk_params(B)) andalso
-                        (xa_air_v_ninsts(xa_air_blk_insts(B)) =:= 0) andalso
+                    ((xa_air_v_ninsts(xa_air_blk_insts(B)) =:= 0) andalso
                         (not (Tm =:= nil orelse Tm =:= [])) andalso
                         (al_str(xa_air_term_op(Tm)) =:= "ret") andalso
                         (xa_list_len(xa_air_term_args(Tm)) =:= 1) andalso
@@ -2776,7 +2775,7 @@ xa_be_wasm_f64x2_ret_iv_blk_p(Blks, I, Nb, Bnm, IvNm) ->
 
 %% True when `ins` matches `(= (d f64) (l.loadx (type f64) base iv (i 1) (i off)))` with `iv` matching `iv-nm` and `base` in `bm`.
 % local
-xa_be_wasm_f64x2_ld_p(Ins, IvNm, Bm, Tiv32) ->
+xa_be_wasm_f64x2_ld_p(Ins, IvNm, Bm) ->
     Op = al_str(xa_air_inst_op(Ins)),
     As = xa_air_inst_args(Ins),
     Ds = xa_air_inst_dsts(Ins),
@@ -2790,13 +2789,11 @@ xa_be_wasm_f64x2_ld_p(Ins, IvNm, Bm, Tiv32) ->
         (xa_air_v_op_tag(al_nth(3, As)) =:= 'imm-i') andalso
         (xa_air_v_op_arg1(al_nth(3, As)) =:= 1) andalso
         (xa_air_v_op_tag(al_nth(4, As)) =:= 'imm-i') andalso
-        (xa_air_v_op_arg1(al_nth(4, As)) >= 0) andalso
-        (xa_air_v_op_arg1(al_nth(4, As)) =< 4294967295)) of
+        (xa_air_v_op_arg1(al_nth(4, As)) >= 0)) of
         true ->
             Bnm = al_str(xa_air_v_op_arg1(al_nth(1, As))),
             Bloc = maps:get(Bnm, Bm, nil),
-            case ((Bloc =:= nil orelse Bloc =:= []) orelse
-                ((not (Tiv32 =:= nil orelse Tiv32 =:= [])) andalso (Bloc =:= Tiv32))) of
+            case (Bloc =:= nil orelse Bloc =:= []) of
                 true -> nil;
                 false -> [al_str(xa_air_v_dst_name(al_car(Ds))), Bloc, xa_air_v_op_arg1(al_nth(4, As))]
             end;
@@ -2919,14 +2916,9 @@ xa_be_wasm_f64x2_match_dist(Blks, Bi, Le, IvSym, Bm, Fx) ->
                 (not (N1 =:= 8)) orelse
                 (N2 < 1) orelse
                 (N2 > 2) orelse
-                (not al_null(xa_air_blk_params(B1))) orelse
-                (not al_null(xa_air_blk_params(B2))) orelse
                 (not (al_str(xa_air_term_op(T0)) =:= "br")) orelse
-                (not (xa_list_len(xa_air_term_args(T0)) =:= 3)) orelse
                 (not (al_str(xa_air_term_op(T1)) =:= "br")) orelse
-                (not (xa_list_len(xa_air_term_args(T1)) =:= 3)) orelse
-                (not (al_str(xa_air_term_op(T2)) =:= "jump")) orelse
-                (not (xa_list_len(xa_air_term_args(T2)) =:= 1))) of
+                (not (al_str(xa_air_term_op(T2)) =:= "jump"))) of
                 true -> nil;
                 false ->
                     In00 = xa_air_v_inst_at(I0, 0),
@@ -2939,49 +2931,38 @@ xa_be_wasm_f64x2_match_dist(Blks, Bi, Le, IvSym, Bm, Fx) ->
                     end,
                     In0c = xa_air_v_inst_at(I0, al_wrap((N0 - 1))),
                     EndR = case (N0 =:= 3) of
-                        true -> In01 = xa_air_v_inst_at(I0, 1),
-                        Eok = (al_str(xa_air_inst_op(In01)) =:= "l.val.bits"),
-                        Enm = case al_truthy(Eok) of
-                            true -> al_str(xa_air_v_dst_name(al_car(xa_air_inst_dsts(In01))));
-                            false -> ""
-                        end,
-                        case (al_truthy(Eok) andalso
-                            (al_str(xa_air_inst_op(In0c)) =:= "l.lt") andalso
-                            (xa_air_v_op_tag(al_nth(0, xa_air_inst_args(In0c))) =:= var) andalso
-                            (al_str(xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(In0c)))) =:= IvbNm) andalso
-                            (xa_air_v_op_tag(al_nth(1, xa_air_inst_args(In0c))) =:= var) andalso
-                            (al_str(xa_air_v_op_arg1(al_nth(1, xa_air_inst_args(In0c)))) =:= Enm)) of
-                            true -> al_nth(0, xa_air_inst_args(In01));
-                            false -> nil
-                        end;
-                        false -> case ((al_str(xa_air_inst_op(In0c)) =:= "l.lt") andalso
-                            (xa_air_v_op_tag(al_nth(0, xa_air_inst_args(In0c))) =:= var) andalso
-                            (al_str(xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(In0c)))) =:= IvbNm) andalso
-                            (xa_air_v_op_tag(al_nth(1, xa_air_inst_args(In0c))) =:= 'imm-i')) of
-                            true -> al_nth(1, xa_air_inst_args(In0c));
-                            false -> nil
-                        end
-                    end,
-                    C0Dst = case (al_truthy(IvbOk) andalso al_pairp(xa_air_inst_dsts(In0c))) of
-                        true -> al_str(xa_air_v_dst_name(al_car(xa_air_inst_dsts(In0c))));
-                        false -> ""
-                    end,
-                    T0Cond = al_nth(0, xa_air_term_args(T0)),
-                    Cmp0Ok = case al_truthy(IvbOk) of
                         true ->
-                            ((not (EndR =:= nil orelse EndR =:= [])) andalso
-                                (xa_air_v_op_tag(T0Cond) =:= var) andalso
-                                (al_str(xa_air_v_op_arg1(T0Cond)) =:= C0Dst) andalso
-                                al_null(xa_air_v_op_arg2(al_nth(1, xa_air_term_args(T0)))));
-                        false -> nil
+                            In01 = xa_air_v_inst_at(I0, 1),
+                            Eok = (al_str(xa_air_inst_op(In01)) =:= "l.val.bits"),
+                            Enm = case al_truthy(Eok) of
+                                true -> al_str(xa_air_v_dst_name(al_car(xa_air_inst_dsts(In01))));
+                                false -> ""
+                            end,
+                            case (al_truthy(Eok) andalso
+                                (al_str(xa_air_inst_op(In0c)) =:= "l.lt") andalso
+                                (xa_air_v_op_tag(al_nth(0, xa_air_inst_args(In0c))) =:= var) andalso
+                                (al_str(xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(In0c)))) =:= IvbNm) andalso
+                                (xa_air_v_op_tag(al_nth(1, xa_air_inst_args(In0c))) =:= var) andalso
+                                (al_str(xa_air_v_op_arg1(al_nth(1, xa_air_inst_args(In0c)))) =:= Enm)) of
+                                true -> al_nth(0, xa_air_inst_args(In01));
+                                false -> nil
+                            end;
+                        false ->
+                            case ((al_str(xa_air_inst_op(In0c)) =:= "l.lt") andalso
+                                (xa_air_v_op_tag(al_nth(0, xa_air_inst_args(In0c))) =:= var) andalso
+                                (al_str(xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(In0c)))) =:= IvbNm) andalso
+                                (xa_air_v_op_tag(al_nth(1, xa_air_inst_args(In0c))) =:= 'imm-i')) of
+                                true -> al_nth(1, xa_air_inst_args(In0c));
+                                false -> nil
+                            end
                     end,
+                    Cmp0Ok = case al_truthy(IvbOk) of true -> (not (EndR =:= nil orelse EndR =:= [])); false -> nil end,
                     EndOp = EndR,
                     B0Thn = al_str(xa_air_v_op_arg1(al_nth(1, xa_air_term_args(T0)))),
                     B1Els = al_str(xa_air_v_op_arg1(al_nth(2, xa_air_term_args(T1)))),
                     B2Tgt = al_str(xa_air_v_op_arg1(al_nth(0, xa_air_term_args(T2)))),
-                    Tiv32 = maps:get("tiv32", Fx, nil),
                     Ld0 = case al_truthy(Cmp0Ok) of
-                        true -> xa_be_wasm_f64x2_ld_p(xa_air_v_inst_at(I1, 0), IvbNm, Bm, Tiv32);
+                        true -> xa_be_wasm_f64x2_ld_p(xa_air_v_inst_at(I1, 0), IvbNm, Bm);
                         false -> nil
                     end,
                     Sub0 = case (Ld0 =:= nil orelse Ld0 =:= []) of
@@ -2990,7 +2971,7 @@ xa_be_wasm_f64x2_match_dist(Blks, Bi, Le, IvSym, Bm, Fx) ->
                     end,
                     Ld1 = case (Sub0 =:= nil orelse Sub0 =:= []) of
                         true -> nil;
-                        false -> xa_be_wasm_f64x2_ld_p(xa_air_v_inst_at(I1, 2), IvbNm, Bm, Tiv32)
+                        false -> xa_be_wasm_f64x2_ld_p(xa_air_v_inst_at(I1, 2), IvbNm, Bm)
                     end,
                     Sub1 = case (Ld1 =:= nil orelse Ld1 =:= []) of
                         true -> nil;
@@ -3016,19 +2997,14 @@ xa_be_wasm_f64x2_match_dist(Blks, Bi, Le, IvSym, Bm, Fx) ->
                         true -> al_str(xa_air_v_dst_name(al_car(xa_air_inst_dsts(In16))));
                         false -> ""
                     end,
-                    T1Cond = al_nth(0, xa_air_term_args(T1)),
                     FcmpOk = case al_truthy(AddOk) of
                         true ->
                             ((al_str(xa_air_inst_op(In17)) =:= "l.fcmp") andalso
-                                al_pairp(xa_air_inst_dsts(In17)) andalso
                                 (xa_list_len(xa_air_inst_args(In17)) =:= 3) andalso
                                 (al_str(xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(In17)))) =:= "olt") andalso
                                 (xa_air_v_op_tag(al_nth(1, xa_air_inst_args(In17))) =:= var) andalso
                                 (al_str(xa_air_v_op_arg1(al_nth(1, xa_air_inst_args(In17)))) =:= SumNm) andalso
-                                (xa_air_v_op_tag(al_nth(2, xa_air_inst_args(In17))) =:= var) andalso
-                                (xa_air_v_op_tag(T1Cond) =:= var) andalso
-                                (al_str(xa_air_v_op_arg1(T1Cond)) =:= al_str(xa_air_v_dst_name(al_car(xa_air_inst_dsts(In17))))) andalso
-                                al_null(xa_air_v_op_arg2(al_nth(2, xa_air_term_args(T1)))));
+                                (xa_air_v_op_tag(al_nth(2, xa_air_inst_args(In17))) =:= var));
                         false -> nil
                     end,
                     In20 = xa_air_v_inst_at(I2, 0),
@@ -3077,15 +3053,7 @@ xa_be_wasm_f64x2_match_dist(Blks, Bi, Le, IvSym, Bm, Fx) ->
                             HitNm = al_str(xa_air_v_op_arg1(al_nth(1, xa_air_term_args(T1)))),
                             DirRet = case (not al_truthy(maps:get("framed", Fx, nil))) of
                                 true ->
-                                    case (maps:get("res", Fx, nil) =:= [126]) of
-                                        true ->
-                                            case al_null(xa_air_v_op_arg2(al_nth(1, xa_air_term_args(T1)))) of
-                                                true ->
-                                                    xa_be_wasm_f64x2_ret_iv_blk_p(Blks, 0, maps:get("nb", Fx, nil), HitNm, IvNm);
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
+                                    xa_be_wasm_f64x2_ret_iv_blk_p(Blks, 0, maps:get("nb", Fx, nil), HitNm, IvNm);
                                 false -> nil
                             end,
                             [
@@ -3107,34 +3075,56 @@ xa_be_wasm_f64x2_match_dist(Blks, Bi, Le, IvSym, Bm, Fx) ->
 %% Emit `f64x2.lt(dx*dx + dy*dy, tv2)` for two contiguous f64 lanes at `bx+tiv+off` / `by+tiv+off` using `tmp`.
 % local
 xa_be_wasm_f64x2_pair_lt(Bx, By, Tiv, Off, Tv0, Tv1, Tv2, Tmp, Acc) ->
-    _Th1 = Acc,
-    _Th2 = xa_obj_wasm_local_get(Bx, _Th1),
-    _Th3 = xa_obj_wasm_local_get(Tiv, _Th2),
-    _Th4 = xa_obj_wasm_op(106, _Th3),
-    _Th5 = xa_obj_wasm_simd(0, _Th4),
-    _Th6 = xa_obj_wasm_uleb(3, _Th5),
-    _Th7 = xa_obj_wasm_uleb(Off, _Th6),
-    _Th8 = xa_obj_wasm_local_get(Tv0, _Th7),
-    _Th9 = xa_obj_wasm_simd(241, _Th8),
-    _Th10 = xa_obj_wasm_local_tee(Tmp, _Th9),
-    _Th11 = xa_obj_wasm_local_get(Tmp, _Th10),
-    _Th12 = xa_obj_wasm_simd(242, _Th11),
-    _Th13 = xa_obj_wasm_local_get(By, _Th12),
-    _Th14 = xa_obj_wasm_local_get(Tiv, _Th13),
-    _Th15 = xa_obj_wasm_op(106, _Th14),
-    _Th16 = xa_obj_wasm_simd(0, _Th15),
-    _Th17 = xa_obj_wasm_uleb(3, _Th16),
-    _Th18 = xa_obj_wasm_uleb(Off, _Th17),
-    _Th19 = xa_obj_wasm_local_get(Tv1, _Th18),
-    _Th20 = xa_obj_wasm_simd(241, _Th19),
-    _Th21 = xa_obj_wasm_local_tee(Tmp, _Th20),
-    _Th22 = xa_obj_wasm_local_get(Tmp, _Th21),
-    _Th23 = xa_obj_wasm_simd(242, _Th22),
-    _Th24 = xa_obj_wasm_simd(240, _Th23),
-    _Th25 = xa_obj_wasm_local_get(Tv2, _Th24),
-    xa_obj_wasm_simd(73, _Th25).
+    A1 = xa_obj_wasm_simd(
+        242,
+        xa_obj_wasm_local_get(
+            Tmp,
+            xa_obj_wasm_local_tee(
+                Tmp,
+                xa_obj_wasm_simd(
+                    241,
+                    xa_obj_wasm_local_get(
+                        Tv0,
+                        xa_obj_wasm_uleb(
+                            Off,
+                            xa_obj_wasm_uleb(
+                                3,
+                                xa_obj_wasm_simd(0, xa_obj_wasm_op(106, xa_obj_wasm_local_get(Tiv, xa_obj_wasm_local_get(Bx, Acc))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    ),
+    A2 = xa_obj_wasm_simd(
+        240,
+        xa_obj_wasm_simd(
+            242,
+            xa_obj_wasm_local_get(
+                Tmp,
+                xa_obj_wasm_local_tee(
+                    Tmp,
+                    xa_obj_wasm_simd(
+                        241,
+                        xa_obj_wasm_local_get(
+                            Tv1,
+                            xa_obj_wasm_uleb(
+                                Off,
+                                xa_obj_wasm_uleb(
+                                    3,
+                                    xa_obj_wasm_simd(0, xa_obj_wasm_op(106, xa_obj_wasm_local_get(Tiv, xa_obj_wasm_local_get(By, A1))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    ),
+    xa_obj_wasm_simd(73, xa_obj_wasm_local_get(Tv2, A2)).
 
-%% Emit exact hit-offset exit: `hit = tiv + (((tmsk & 1) == 0) << 3)` -> set `$mvn = 1` + `return`, or `br br-depth`.
+%% Emit exact hit-offset exit: `hit = tiv + (((tmsk & 1) == 0) << 3)` -> `return` or `br br-depth`.
 % local
 xa_be_wasm_f64x2_hit_exit(Tiv, Tmsk, DirRet, BrDepth, Acc) ->
     Ah = xa_obj_wasm_op(
@@ -3154,11 +3144,7 @@ xa_be_wasm_f64x2_hit_exit(Tiv, Tmsk, DirRet, BrDepth, Acc) ->
         )
     ),
     case al_truthy(DirRet) of
-        true ->
-            xa_obj_wasm_op(
-                15,
-                xa_obj_wasm_global_set(xa_be_wasm_g_mvn(), xa_obj_wasm_i32_const(1, xa_obj_wasm_op(173, Ah)))
-            );
+        true -> xa_obj_wasm_op(15, xa_obj_wasm_op(173, Ah));
         false -> xa_obj_wasm_br(BrDepth, xa_obj_wasm_local_set(Tiv, Ah))
     end.
 
@@ -3238,383 +3224,6 @@ xa_be_wasm_emit_f64x2_dist_preloop(M, Fx, Mc, Acc) ->
     ),
     A11 = xa_obj_wasm_end(xa_obj_wasm_end(xa_obj_wasm_local_set(IvLoc, xa_obj_wasm_op(173, xa_obj_wasm_local_get(Tiv, A10))))),
     al_cons(A11, al_cdr(RTh)).
-
-%% Emit SIMD128 (when `not ns`) or scalar 4x-unrolled unchecked 64-bit word fill loop for `rt_w1x_fill64`.
-%% Params: 0=dp, 1=nw, 2=w64, 3=res; Locals: 6=p32 (i32), 7=cnt32 (i32), 8=v (v128 when `not ns`).
-% local
-xa_be_wasm_fill64_loop(Ns, Acc) ->
-    case al_truthy(Ns) of
-        true ->
-            xa_be_wasm_asm(
-                Acc,
-                lget(7),
-                i32(4),
-                op(79),
-                nil,
-                xa_obj_wasm_loop(64),
-                lget(6),
-                lget(2),
-                mem(55, 3, 0),
-                lget(6),
-                lget(2),
-                mem(55, 3, 8),
-                lget(6),
-                lget(2),
-                mem(55, 3, 16),
-                lget(6),
-                lget(2),
-                mem(55, 3, 24),
-                lget(6),
-                i32(32),
-                op(106),
-                lset(6),
-                lget(7),
-                i32(4),
-                op(107),
-                ltee(7),
-                i32(4),
-                op(79),
-                xa_obj_wasm_br_if(0),
-                end_(),
-                end_(),
-                lget(7),
-                nil,
-                xa_obj_wasm_loop(64),
-                lget(6),
-                lget(2),
-                mem(55, 3, 0),
-                lget(6),
-                i32(8),
-                op(106),
-                lset(6),
-                lget(7),
-                i32(1),
-                op(107),
-                ltee(7),
-                xa_obj_wasm_br_if(0),
-                end_(),
-                end_()
-            );
-        false ->
-            xa_be_wasm_asm(
-                Acc,
-                lget(2),
-                xa_obj_wasm_simd(18),
-                lset(8),
-                lget(7),
-                i32(4),
-                op(79),
-                nil,
-                xa_obj_wasm_loop(64),
-                lget(6),
-                lget(8),
-                xa_r5w_vmem(11, 3, 0),
-                lget(6),
-                lget(8),
-                xa_r5w_vmem(11, 3, 16),
-                lget(6),
-                i32(32),
-                op(106),
-                lset(6),
-                lget(7),
-                i32(4),
-                op(107),
-                ltee(7),
-                i32(4),
-                op(79),
-                xa_obj_wasm_br_if(0),
-                end_(),
-                end_(),
-                lget(7),
-                i32(2),
-                op(79),
-                nil,
-                lget(6),
-                lget(8),
-                xa_r5w_vmem(11, 3, 0),
-                lget(6),
-                i32(16),
-                op(106),
-                lset(6),
-                lget(7),
-                i32(2),
-                op(107),
-                lset(7),
-                end_(),
-                lget(7),
-                nil,
-                lget(6),
-                lget(2),
-                mem(55, 3, 0),
-                end_()
-            )
-    end.
-
-%% Native Wasm32 bulk-memory leaf for `rt_w1x_fill64`: single bounds check, `memory.fill` for 0/-1, and unchecked
-%% SIMD128 (or scalar under `--wasm-no-simd`) stores for arbitrary 64-bit words.
-xa_be_wasm_fill64_rec(Ns) ->
-    Body = xa_be_wasm_asm(
-        nil,
-        lget(1),
-        i64(0),
-        op(87),
-        nil,
-        i32(1),
-        gset(xa_be_wasm_g_mvn()),
-        lget(3),
-        op(15),
-        end_(),
-        lget(1),
-        i64(536870911),
-        op(86),
-        xa_be_wasm_oob_br(),
-        lget(1),
-        i64(3),
-        op(134),
-        ltee(4),
-        gget(xa_be_wasm_g_memlim()),
-        ltee(5),
-        op(86),
-        xa_be_wasm_oob_br(),
-        lget(0),
-        i64(4096),
-        op(125),
-        lget(5),
-        lget(4),
-        op(125),
-        op(86),
-        xa_be_wasm_oob_br(),
-        lget(2),
-        op(80),
-        lget(2),
-        i64(-1),
-        op(81),
-        op(114),
-        nil,
-        lget(0),
-        op(167),
-        lget(2),
-        op(167),
-        lget(4),
-        op(167),
-        mfill(),
-        i32(1),
-        gset(xa_be_wasm_g_mvn()),
-        lget(3),
-        op(15),
-        end_(),
-        lget(0),
-        op(167),
-        lset(6),
-        lget(1),
-        op(167),
-        lset(7),
-        xa_be_wasm_fill64_loop(Ns),
-        i32(1),
-        gset(xa_be_wasm_g_mvn()),
-        lget(3)
-    ),
-    [
-        "rt_w1x_fill64",
-        [126, 126, 126, 126],
-        [126],
-        case al_truthy(Ns) of
-            true -> [126, 126, 127, 127];
-            false -> [126, 126, 127, 127, 123]
-        end,
-        Body
-    ].
-
-%% Bulk-memory Wasm32 overrides for strbuf/string/GC copy routines (replaces per-16B `__wasm_chk16` SIMD copy ladders
-%% with single hardware `memory.copy` ops; compatible with default, `--wasm-compact`, and `--wasm-embedded`).
-xa_be_wasm_bulk_rt_overrides() ->
-    [
-        [
-            routine,
-            "rt_w1d_strbuf_reserve",
-            [[sb, val], [extra, i64], [unique, i64]],
-            '->',
-            [val, i64],
-            [attrs, noguard],
-            [
-                'let',
-                [[w, i64, ['val->i64', sb]]],
-                [
-                    'if',
-                    ['or', ['!=', ['and', w, 7], 5], ['!=', ['and', [load, i64, ['i64->ptr', w], -5], 248], 208]],
-                    [progn, [call, "rt_w1d_strbuf_err", sb], [ret, [nil], 0]]
-                ]
-            ],
-            [
-                'let*',
-                [
-                    [p, ptr, ['i64->ptr', ['val->i64', sb]]],
-                    [n, i64, [load, i64, p, 3]],
-                    [cap, i64, [load, i64, p, 11]],
-                    [need, i64, ['+', n, extra]]
-                ],
-                ['if', ['u>', need, 268435456], [progn, ['call-void', "rt_prim_oob"], [ret, [nil], 0]]],
-                ['if', ['==', extra, 0], [ret, sb, n]],
-                [
-                    'if',
-                    ['and', ['!=', unique, 0], ['<=', need, cap], ['!=', [call, "rt_w1d_strbuf_writable", sb], 0]],
-                    [ret, sb, n]
-                ],
-                [
-                    'let',
-                    [[next, i64, cap]],
-                    [
-                        while,
-                        ['<', next, need],
-                        ['set!', next, ['if', ['>', next, 134217728], 268435456, [shl, next, 1]]]
-                    ],
-                    [
-                        'let',
-                        [[out, val, [call, "rt_w1d_strbuf_alloc", next, n]]],
-                        [
-                            'if',
-                            ['>', n, 0],
-                            [memcpy, ['i64->ptr', ['+', ['val->i64', out], 19]], ['i64->ptr', ['+', ['val->i64', sb], 19]], n]
-                        ],
-                        [ret, out, n]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1d_strbuf_copy_long",
-            [[sb, val], [src_i, i64], [dst_i, i64], [count, i64], [new_n, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [memcpy, ['i64->ptr', dst_i], ['i64->ptr', src_i], count],
-            [store, i64, ['i64->ptr', ['val->i64', sb]], 3, new_n],
-            [ret, sb]
-        ],
-        [
-            routine,
-            "rt_w1d_strbuf_to_str_slow",
-            [[sb, val], [n, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            ['if', ['==', n, 0], [ret, [data, "rt_d_empty"]]],
-            [
-                'let',
-                [[out, val, [call, "rt_str_alloc_any", n]]],
-                [memcpy, ['i64->ptr', ['+', ['val->i64', out], 14]], ['i64->ptr', ['+', ['val->i64', sb], 19]], n],
-                [ret, out]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1d_str_fill_long",
-            [[dst, i64], [src_i, i64], [n, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [memcpy, ['i64->ptr', ['+', dst, 16]], ['i64->ptr', src_i], n],
-            [ret, ['i64->val', ['or', dst, 2]]]
-        ],
-        [
-            routine,
-            "rt_w1s_gc_copy_2gen",
-            [[v, i64], [ns, i64], [ne, i64], [os, i64], [oe, i64], [to_slot, i64], [is_maj, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [
-                'let',
-                [[tg, i64, ['and', v, 7]]],
-                ['if', ['u>=', ['-', tg, 1], 6], [ret, v]],
-                [
-                    'let*',
-                    [
-                        [obj, i64, ['-', v, tg]],
-                        [nsz, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]],
-                        [osz, i64, ['if', ['and', ['!=', is_maj, 0], ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]]
-                    ],
-                    [
-                        'if',
-                        ['not', ['or', ['u<', ['-', obj, os], osz], ['u<', ['-', obj, ns], nsz]]],
-                        [
-                            progn,
-                            [
-                                'if',
-                                ['and', ['or', ['==', tg, 2], ['==', tg, 5]], ['or', ['!=', is_maj, 0], ['==', os, 0]]],
-                                [
-                                    'if',
-                                    ['!=', [load, i64, ['i64->ptr', ['+', ['tc-load', base], 69648]], 0], 0],
-                                    [
-                                        'let',
-                                        [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
-                                        [
-                                            'if',
-                                            ['or', ['!=', ['and', hdr, 4], 0], ['==', ['and', hdr, 248], 144]],
-                                            ['call-void', "rt_w1s_sbin_mark", ['-', obj, 16]]
-                                        ]
-                                    ]
-                                ]
-                            ],
-                            [ret, v]
-                        ]
-                    ],
-                    [
-                        'let',
-                        [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
-                        ['if', ['!=', ['and', hdr, 1], 0], [ret, ['or', ['-', hdr, 1], tg]]],
-                        [
-                            'let',
-                            [[totb, i64, [shr, hdr, 8]]],
-                            [
-                                'if',
-                                ['and', ['!=', is_maj, 0], ['u>=', totb, 262144]],
-                                [
-                                    'let',
-                                    [[lv, i64, [call, "rt_w1s_los_try_promote", obj, hdr, tg, 1]]],
-                                    ['if', ['!=', lv, 0], [ret, lv]]
-                                ]
-                            ],
-                            [
-                                'let*',
-                                [
-                                    [dst, i64, [load, i64, ['i64->ptr', to_slot], 0]],
-                                    [op, ptr, ['i64->ptr', obj]],
-                                    [dp, ptr, ['i64->ptr', dst]]
-                                ],
-                                [store, i64, ['i64->ptr', to_slot], 0, ['+', dst, totb]],
-                                [store, i64, dp, 0, hdr],
-                                [
-                                    'if',
-                                    ['==', totb, 24],
-                                    [progn, [store, i64, dp, 8, [load, i64, op, 8]], [store, i64, dp, 16, [load, i64, op, 16]]],
-                                    [
-                                        'if',
-                                        ['==', totb, 16],
-                                        [store, i64, dp, 8, [load, i64, op, 8]],
-                                        [
-                                            'if',
-                                            ['==', totb, 32],
-                                            [
-                                                progn,
-                                                [store, i64, dp, 8, [load, i64, op, 8]],
-                                                [store, i64, dp, 16, [load, i64, op, 16]],
-                                                [store, i64, dp, 24, [load, i64, op, 24]]
-                                            ],
-                                            [memcpy, ['i64->ptr', ['+', dst, 8]], ['i64->ptr', ['+', obj, 8]], ['-', totb, 8]]
-                                        ]
-                                    ]
-                                ],
-                                [store, i64, op, 0, ['or', dst, 1]],
-                                [ret, ['or', dst, tg]]
-                            ]
-                        ]
-                    ]
-                ]
-            ]
-        ]
-    ].
 
 %% Alien semantics helpers
 

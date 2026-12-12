@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 254 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 255 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -810,18 +810,14 @@ def xa_air_ra_lx_fits_class_p(occ, rs, s, cls):
     else:
         return xa_air_ra_lx_fits_class_p(tail(occ), rs, s, cls)
 
-# True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-# safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+# True when pure copy `iv` may take its source's register (occupancy `occ`): it is live across no call, safepoint or
+# clobber (so no save plan or scrub ever sees two co-located copies) and conflicts only with members of its copy class.
 def xa_air_ra_lx_copy_fits_p(occ, iv, rs, s):
     r = xa_air_ra_iv_croot(iv)
     return (
         (
-            (
-                xa_air_ra_lx_fits_class_p(occ, rs, s, r)
-                if (not al_eq(xa_air_ra_iv_xp(iv), sym("csp")))
-                else None
-            )
-            if (iv[4] is None)
+            xa_air_ra_lx_fits_class_p(occ, rs, s, r)
+            if (not al_truthy(xa_air_ra_iv_crosses_any_p(iv)))
             else None
         )
         if (not (r is None))
@@ -930,36 +926,9 @@ def xa_air_ra_alloc_slot(act_heap, free_heap, next_idx, s, e):
         act2 = xa_air_ra_heap_push(act1, e, next_idx)
         return [next_idx, act2, free1, al_wrap((next_idx + 1))]
 
-# Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-# (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
-# local
-def xa_air_ra_spill_cc_key(iv, allow_gc_p):
-    rk = xa_air_ra_rep_kind(iv[1])
-    if (al_eq(rk, sym("simd")) or (al_len(iv) < 6)):
-        return None
-    elif (al_truthy(iv[4]) or al_eq(xa_air_ra_iv_xp(iv), sym("csp"))):
-        return None
-    else:
-        return cons(
-            xa_air_ra_iv_class(iv),
-            (sym("gc") if (al_truthy(allow_gc_p) and al_eq(rk, sym("val"))) else sym("raw"))
-        )
-
-# Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
-# local
-def xa_air_ra_spill_cc_ends(ivs, allow_gc_p, acc):
-    if (ivs is None):
-        return acc
-    else:
-        iv = head(ivs)
-        k = xa_air_ra_spill_cc_key(iv, allow_gc_p)
-        e = iv[3]
-        cur = (None if (k is None) else acc.get(k))
-        return xa_air_ra_spill_cc_ends(tail(ivs), allow_gc_p, (map_put(acc, k, e) if ((not (k is None)) and ((cur is None) or (e > cur))) else acc))
-
-# Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
-# across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
-def xa_air_ra_pack_spill_slots(ivs, allow_gc_p, locs, ga, gf, gn, ra, rf, rn, sizes, cends, cslots):
+# Pack spill homes by closed intervals, never reusing a slot at a touching boundary. Keep traced and raw homes separate.
+# Doing this after all evictions gives every spill the same reuse opportunities, regardless of discovery order.
+def xa_air_ra_pack_spill_slots(ivs, allow_gc_p, locs, ga, gf, gn, ra, rf, rn, sizes):
     if (ivs is None):
         return [locs, gn, rn, sizes]
     else:
@@ -967,22 +936,14 @@ def xa_air_ra_pack_spill_slots(ivs, allow_gc_p, locs, ga, gf, gn, ra, rf, rn, si
         vid = iv[0]
         rk = xa_air_ra_rep_kind(iv[1])
         s = iv[2]
-        ck = xa_air_ra_spill_cc_key(iv, allow_gc_p)
-        hit = (None if (ck is None) else cslots.get(ck))
-        if (not (hit is None)):
-            return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, hit), ga, gf, gn, ra, rf, rn, sizes, cends, cslots)
+        e = iv[3]
+        if (al_truthy(allow_gc_p) and al_eq(rk, sym("val"))):
+            a = xa_air_ra_alloc_slot(ga, gf, gn, s, e)
+            return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, [sym("gc-slot"), head(a)]), nth(1, a), nth(2, a), nth(3, a), ra, rf, rn, sizes)
         else:
-            e0 = iv[3]
-            e = (cends.get(ck) if ((not (ck is None)) and (ck in cends)) else e0)
-            if (al_truthy(allow_gc_p) and al_eq(rk, sym("val"))):
-                a = xa_air_ra_alloc_slot(ga, gf, gn, s, e)
-                loc = [sym("gc-slot"), head(a)]
-                return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), nth(1, a), nth(2, a), nth(3, a), ra, rf, rn, sizes, cends, (cslots if (ck is None) else map_put(cslots, ck, loc)))
-            else:
-                a = xa_air_ra_alloc_slot(ra, rf, rn, s, e)
-                slot = head(a)
-                loc = [sym("raw-slot"), slot]
-                return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), ga, gf, gn, nth(1, a), nth(2, a), nth(3, a), (map_put(sizes, slot, 16) if al_eq(rk, sym("simd")) else sizes), cends, (cslots if (ck is None) else map_put(cslots, ck, loc)))
+            a = xa_air_ra_alloc_slot(ra, rf, rn, s, e)
+            slot = head(a)
+            return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, [sym("raw-slot"), slot]), ga, gf, gn, nth(1, a), nth(2, a), nth(3, a), (map_put(sizes, slot, 16) if al_eq(rk, sym("simd")) else sizes))
 
 # Build the final spill map only after register choices are fixed; keep the no-spill path allocation-free.
 def xa_air_ra_lx_spill_homes(st, allow_gc_p):
@@ -991,9 +952,7 @@ def xa_air_ra_lx_spill_homes(st, allow_gc_p):
     if (spills is None):
         return [locs, 0, 0, {}]
     else:
-        sorted = xa_air_ra_sort(spills, sym("iv-start"))
-        cends = xa_air_ra_spill_cc_ends(sorted, allow_gc_p, {})
-        return xa_air_ra_pack_spill_slots(sorted, allow_gc_p, locs, None, None, 0, None, None, 0, {}, cends, {})
+        return xa_air_ra_pack_spill_slots(xa_air_ra_sort(spills, sym("iv-start")), allow_gc_p, locs, None, None, 0, None, None, 0, {})
 
 # Adds `delta` to `vid`'s accumulated spill weight in `wm`.
 def xa_air_ra_w_add(vid, delta, wm):
@@ -1273,11 +1232,41 @@ def xa_air_ra_lx_reloc_find(iv, rs, s, cm, cands, cx, active, pm, used: int):
         else:
             return xa_air_ra_lx_reloc_find(iv, rs, s, cm, tail(cands), cx, active, pm, used)
 
-# Spill-density eviction heuristic: among unclobbered candidate registers whose conflicting occupants are worth
-# evicting, picks the lowest occupant density (farthest end on ties), or -1 when none qualifies. Uses a zero-alloc
-# fast path for lone conflicts (xa-air-ra-evict-one-w) and falls back to multi-occupant eviction (xa-air-ra-evict-many)
-# when lifetime holes stack multiple cheap occupants in one register.
-def xa_air_ra_lx_find_evict(cands, active, rs, s, cm, hot_end, iv_len, iv_d, iv_w, weight_m, best, best_w, best_end):
+# Smoothed spill density `w * 1024 / (16 + max(0, e - s))` of a spill cost `w` (operand weights 1 in a cold block,
+# else 10^(min(depth, 4) + 1), xa-air-ra-w-blk-bw) over the positions [s, e]: the cost per register-time unit.
+def xa_air_ra_density(w: int, s: int, e: int) -> int:
+    if (w <= 0):
+        return 0
+    else:
+        return al_wrap((al_wrap((w * 1024)) // (al_wrap((16 + al_wrap((e - s)))) if (e > s) else 16)))
+
+# Spill density of interval `iv` (spill cost `w`) over its whole span.
+def xa_air_ra_iv_density(iv, w: int) -> int:
+    return xa_air_ra_density(w, iv[2], iv[3])
+
+# Density of the sole conflict `ent` (for ranking) when spilling it is worthwhile for the interval being allocated
+# (start `s`, end `e`, density `iv-d`, spill cost `iv-w`), or -1 when `ent` is nil, 'many or too valuable. The occupant's
+# whole spill cost counts against the register time it frees from `s` on (its past is no gain): that density must be
+# no higher (strictly lower when it ends first). Its cost may exceed the interval's at most twice over: eviction pays
+# off only while other values fill the freed time, and the cap stops a short temporary from spilling a value used all
+# over a dispatch or a loop.
+def xa_air_ra_evict_one_w(ent, s, e, iv_d, iv_w, weight_m):
+    if (not pairp(ent)):
+        return -1
+    else:
+        other = tail(tail(ent))
+        w = xa_air_ra_iv_weight(other[0], weight_m)
+        ow = xa_air_ra_density(w, s, head(ent))
+        if ((((head(ent) > e) and (ow <= iv_d)) or (al_wrap((ow * 2)) < iv_d)) and
+            (w <= al_wrap((iv_w * 2)))):
+            return ow
+        else:
+            return -1
+
+# Spill-density eviction heuristic: among unclobbered candidate registers where the interval conflicts with exactly one
+# occupant worth evicting (xa-air-ra-evict-one-w), the lowest occupant density (farthest end on ties); -1 when none
+# qualifies.
+def xa_air_ra_lx_find_evict(cands, active, rs, s, cm, e, iv_d, iv_w, weight_m, best, best_w, best_end):
     if (cands is None):
         return best
     else:
@@ -1287,28 +1276,12 @@ def xa_air_ra_lx_find_evict(cands, active, rs, s, cm, hot_end, iv_len, iv_d, iv_
             if al_num_eq((cm & al_wrap((1 << (i & 63)))), 0)
             else None
         )
-        ow = (xa_air_ra_evict_one_w(ent, s, hot_end, iv_len, iv_d, iv_w, weight_m) if pairp(ent) else -1)
+        ow = xa_air_ra_evict_one_w(ent, s, e, iv_d, iv_w, weight_m)
         if ((ow >= 0) and
             ((best < 0) or (ow < best_w) or (al_num_eq(ow, best_w) and (head(ent) > best_end)))):
-            return xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, hot_end, iv_len, iv_d, iv_w, weight_m, i, ow, head(ent))
+            return xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_d, iv_w, weight_m, i, ow, head(ent))
         else:
-            return xa_air_ra_lx_find_evict_rest(
-                ent,
-                i,
-                cands,
-                active,
-                rs,
-                s,
-                cm,
-                hot_end,
-                iv_len,
-                iv_d,
-                iv_w,
-                weight_m,
-                best,
-                best_w,
-                best_end
-            )
+            return xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_d, iv_w, weight_m, best, best_w, best_end)
 
 # Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees.
 def xa_air_ra_vid_rep(vregs, vid):
@@ -1399,7 +1372,7 @@ def xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, masks_p
             else xa_air_ra_lx_soft_vec(0, al_len(names), names, soft_m, None)
         ),
         rp,
-        ({} if al_truthy(allow_raw_root_p) else xa_air_ra_lx_raw_copied(ivs, {}))
+        xa_air_ra_lx_raw_copied(ivs, {})
     ]
 
 # Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
@@ -1727,7 +1700,7 @@ def xa_air_ra_lx_move_u(iv, rs, q: int, ent, r: int, rest_ivs, cx, loc_map, acti
     a2 = vec_set(a1, r, cons(ent, al_vec_ref(a1, r)))
     return xa_air_ra_lx_assign_u(iv, rs, q, al_vec_ref(names, q), rest_ivs, cx, map_put(loc_map, v[0], al_vec_ref(names, r)), a2, spills, wst, (used | al_wrap((1 << (r & 63)))), pm)
 
-# Evicts all conflicting occupants of `ev` (or spills `iv`), then resumes `ls-loop-u`.
+# Evicts conflicting occupant of `ev` (or spills `iv`), then resumes `ls-loop-u`.
 # local
 def xa_air_ra_lx_evict_u(iv, rs, ev: int, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
     if (ev < 0):
@@ -1735,15 +1708,17 @@ def xa_air_ra_lx_evict_u(iv, rs, ev: int, rest_ivs, cx, loc_map, active, spills,
     else:
         s = iv[2]
         occ = al_vec_ref(active, ev)
-        confs = xa_air_ra_lx_conflicts(occ, rs, s, None)
+        ent = xa_air_ra_lx_conflict(occ, rs, s, None)
         nm = al_vec_ref(cx[4], ev)
-        if (confs is None):
+        if (ent is None):
             return xa_air_ra_lx_assign_u(iv, rs, ev, nm, rest_ivs, cx, loc_map, active, spills, wst, used, pm)
+        elif al_eq(ent, sym("many")):
+            return xa_air_ra_ls_loop_u(rest_ivs, cx, loc_map, active, cons(iv, spills), wst, used, pm)
         else:
-            dr = xa_air_ra_lx_evict_drop(confs, loc_map, occ, spills)
-            return xa_air_ra_lx_assign_u(iv, rs, ev, nm, rest_ivs, cx, dr[0], vec_set(active, ev, dr[1]), dr[2], wst, used, pm)
+            other = tail(tail(ent))
+            return xa_air_ra_lx_assign_u(iv, rs, ev, nm, rest_ivs, cx, map_del(loc_map, other[0]), vec_set(active, ev, xa_air_ra_occ_drop(occ, ent, None)), cons(other, spills), wst, used, pm)
 
-# Unboxed linear-scan step: honors fixed hints (with zero-save relocation), ties, edge-copy partners, free regs, relocation, and eviction.
+# Unboxed linear-scan step: honors fixed hints, ties, edge-copy partners, free regs, relocation, and eviction.
 # local
 def xa_air_ra_lx_step_live_u(iv, s: int, cands, cmask, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
     rs = xa_air_ra_iv_ranges(iv)
@@ -1755,101 +1730,52 @@ def xa_air_ra_lx_step_live_u(iv, s: int, cands, cmask, rest_ivs, cx, loc_map, ac
     elif al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, fi), rs, s)):
         return xa_air_ra_lx_assign_u(iv, rs, fi, al_vec_ref(names, fi), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
     else:
-        frl = xa_air_ra_lx_reloc_fixed(fi, rs, s, cx, active, pm, used)
-        if (not (frl is None)):
-            return xa_air_ra_lx_move_u(iv, rs, nth(0, frl), nth(1, frl), nth(2, frl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
+        alt = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0])
+        rl = (None if (alt >= 0) else xa_air_ra_lx_reloc_find(iv, rs, s, cm, cands, cx, active, pm, used))
+        if (alt >= 0):
+            return xa_air_ra_lx_assign_u(iv, rs, alt, al_vec_ref(names, alt), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
+        elif (not (rl is None)):
+            return xa_air_ra_lx_move_u(iv, rs, nth(0, rl), nth(1, rl), nth(2, rl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
         else:
-            alt = xa_air_ra_lx_pick_free_cs_u(cands, active, rs, s, cm, cx, used, iv[0])
-            rl = (None if (alt >= 0) else xa_air_ra_lx_reloc_find(iv, rs, s, cm, cands, cx, active, pm, used))
-            if (alt >= 0):
-                return xa_air_ra_lx_assign_u(iv, rs, alt, al_vec_ref(names, alt), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
-            elif (not (rl is None)):
-                return xa_air_ra_lx_move_u(iv, rs, nth(0, rl), nth(1, rl), nth(2, rl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
-            else:
-                wm = (
-                    xa_air_ra_compute_weights(wst[1], wst[2], (wst[3] if (al_len(wst) > 3) else None))
-                    if vecp(wst)
-                    else wst
-                )
-                iv_w = xa_air_ra_iv_weight(iv[0], wm)
-                he = (cx[18] if (al_len(cx) > 18) else -1)
-                iv_len = xa_air_ra_ranges_len_hot(rs, s, he)
-                iv_d = xa_air_ra_density_len(iv_w, iv_len)
-                fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None)
-                fok = (al_bool((xa_air_ra_evict_one_w(fconf, s, he, iv_len, iv_d, iv_w, wm) >= 0)) if pairp(fconf) else (al_bool((not (xa_air_ra_evict_many(al_vec_ref(active, fi), rs, s, he, iv_d, iv_w, wm) is None))) if al_eq(fconf, sym("many")) else None))
-                ev = (
-                    fi
-                    if al_truthy(fok)
-                    else xa_air_ra_lx_find_evict(cands, active, rs, s, cm, he, iv_len, iv_d, iv_w, wm, -1, 0, -1)
-                )
-                return xa_air_ra_lx_evict_u(iv, rs, ev, rest_ivs, cx, loc_map, active, spills, wm, used, pm)
+            wm = (
+                xa_air_ra_compute_weights(wst[1], wst[2], (wst[3] if (al_len(wst) > 3) else None))
+                if vecp(wst)
+                else wst
+            )
+            e = iv[3]
+            iv_w = xa_air_ra_iv_weight(iv[0], wm)
+            iv_d = xa_air_ra_iv_density(iv, iv_w)
+            fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None)
+            ev = (
+                fi
+                if (xa_air_ra_evict_one_w(fconf, s, e, iv_d, iv_w, wm) >= 0)
+                else xa_air_ra_lx_find_evict(cands, active, rs, s, cm, e, iv_d, iv_w, wm, -1, 0, -1)
+            )
+            return xa_air_ra_lx_evict_u(iv, rs, ev, rest_ivs, cx, loc_map, active, spills, wm, used, pm)
 
-# Unboxed hint tiers: priority partner, primary vs commutative tie (preferring a matching partner), then fallback.
+# Unboxed hint tiers: primary tied register, secondary tie, then partner/entry/free/evict.
 # local
 def xa_air_ra_lx_step_hints_u(iv, s: int, rs, cm, cands, cmask, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
     names = cx[4]
     idx_m = cx[5]
+    tied = iv[7]
+    tloc = (None if (tied is None) else loc_map.get(tied))
     pf = xa_air_ra_lx_partner_pre(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx)
-    if (pf >= 0):
-        return xa_air_ra_lx_assign_u(iv, rs, pf, al_vec_ref(names, pf), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
+    ti = (xa_air_ra_lx_cand_idx(tloc, idx_m, cmask) if ((pf < 0) and stringp(tloc)) else -1)
+    if ((ti >= 0) and
+        al_num_eq((cm & al_wrap((1 << (ti & 63)))), 0) and
+        al_truthy((
+            lambda tocc:
+                al_or(xa_air_ra_lx_fits_p(tocc, rs, s), lambda: xa_air_ra_lx_copy_fits_p(tocc, iv, rs, s))
+        )(al_vec_ref(active, ti)))):
+        return xa_air_ra_lx_assign_u(iv, rs, ti, al_vec_ref(names, ti), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
     else:
-        tied = iv[7]
-        tloc = (None if (tied is None) else loc_map.get(tied))
-        ti = (xa_air_ra_lx_cand_idx(tloc, idx_m, cmask) if stringp(tloc) else -1)
-        ti_ok = (
-            (
-                (
-                    lambda tocc:
-                        al_or(xa_air_ra_lx_fits_p(tocc, rs, s), lambda: xa_air_ra_lx_copy_fits_p(tocc, iv, rs, s))
-                )(al_vec_ref(active, ti))
-                if al_num_eq((cm & al_wrap((1 << (ti & 63)))), 0)
-                else None
-            )
-            if (ti >= 0)
-            else None
-        )
-        t2 = xa_air_ra_iv_tied2(iv)
+        t2 = (None if (pf >= 0) else xa_air_ra_iv_tied2(iv))
         t2loc = (None if (t2 is None) else loc_map.get(t2))
         t2i = (xa_air_ra_lx_cand_idx(t2loc, idx_m, cmask) if stringp(t2loc) else -1)
-        t2_ok = (
-            (
-                (
-                    (
-                        lambda t2occ:
-                            al_or(xa_air_ra_lx_fits_p(t2occ, rs, s), lambda: xa_air_ra_lx_copy_fits_p(t2occ, iv, rs, s))
-                    )(al_vec_ref(active, t2i))
-                    if al_num_eq((cm & al_wrap((1 << (t2i & 63)))), 0)
-                    else None
-                )
-                if (not al_num_eq(t2i, ti))
-                else None
-            )
-            if (t2i >= 0)
-            else None
-        )
-        if (al_truthy(ti_ok) and al_truthy(t2_ok)):
-            has_link = (
-                al_bool((not (xa_air_ra_iv_ein(iv) is None))) or
-                (
-                    al_bool((not (xa_air_ra_iv_eout(iv) is None))) or
-                    (al_bool((al_len(cx) > 16)) and al_bool((not (cx[16].get(iv[0]) is None))))
-                )
-            )
-            pp0 = (
-                xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx)
-                if al_truthy(has_link)
-                else -1
-            )
-            pp = (
-                pp0
-                if ((not al_truthy(has_link)) or (pp0 >= 0))
-                else xa_air_ra_lx_chain_partner(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx)
-            )
-            pick = (t2i if al_num_eq(pp, t2i) else ti)
-            return xa_air_ra_lx_assign_u(iv, rs, pick, al_vec_ref(names, pick), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
-        elif al_truthy(ti_ok):
-            return xa_air_ra_lx_assign_u(iv, rs, ti, al_vec_ref(names, ti), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
-        elif al_truthy(t2_ok):
+        if ((t2i >= 0) and
+            al_num_eq((cm & al_wrap((1 << (t2i & 63)))), 0) and
+            al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, t2i), rs, s))):
             return xa_air_ra_lx_assign_u(iv, rs, t2i, al_vec_ref(names, t2i), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
         else:
             return xa_air_ra_lx_step_rest_u(iv, s, rs, cm, cands, cmask, rest_ivs, cx, loc_map, active, spills, wst, used, pm)
@@ -1883,9 +1809,7 @@ def xa_air_ra_lx_step_rest_u(iv, s: int, rs, cm, cands, cmask, rest_ivs, cx, loc
                     else wst
                 )
                 iv_w = xa_air_ra_iv_weight(iv[0], wm)
-                he = (cx[18] if (al_len(cx) > 18) else -1)
-                iv_len = xa_air_ra_ranges_len_hot(rs, s, he)
-                ev = xa_air_ra_lx_find_evict(cands, active, rs, s, cm, he, iv_len, xa_air_ra_density_len(iv_w, iv_len), iv_w, wm, -1, 0, -1)
+                ev = xa_air_ra_lx_find_evict(cands, active, rs, s, cm, iv[3], xa_air_ra_iv_density(iv, iv_w), iv_w, wm, -1, 0, -1)
                 return xa_air_ra_lx_evict_u(iv, rs, ev, rest_ivs, cx, loc_map, active, spills, wm, used, pm)
 
 # Unboxed linear-scan driver across `sorted-ivs` (zero per-vreg `st` boxing allocations).
@@ -1913,22 +1837,19 @@ def xa_air_ra_ls_loop_u(sorted_ivs, cx, loc_map, active, spills, wst, used: int,
         elif (s < 0):
             return xa_air_ra_lx_assign_u(iv, None, head(cands), al_vec_ref(cx[4], head(cands)), rest, cx, loc_map, active, spills, wst, used, pm)
         elif al_truthy(hot):
-            rfree = xa_air_ra_lx_free_pass(cx[6][0], active, xa_air_ra_iv_ranges(iv), s, xa_air_ra_lx_clob_mask(iv, cx), None, -1)
-            hmask = (pmask[0] if (rfree >= 0) else pmask[1])
-            return xa_air_ra_lx_step_live_u(iv, s, cands, hmask, rest, cx, loc_map, active, spills, wst, used, pm)
+            return xa_air_ra_lx_step_live_u(iv, s, cands, pmask[0], rest, cx, loc_map, active, spills, wst, used, pm)
         elif (al_truthy(val_p) and (xa_air_ra_iv_class(iv) in cx[13])):
             return xa_air_ra_lx_step_live_u(iv, s, cands, xa_air_ra_bm_andnot(pmask[1], pmask[0]), rest, cx, loc_map, active, spills, wst, used, pm)
         else:
             return xa_air_ra_lx_step_live_u(iv, s, cands, al_vec_ref(pmask, code), rest, cx, loc_map, active, spills, wst, used, pm)
 
-# Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, ordering equal-start
-# partnered block params first and refilling any earlier-spilled intervals whose blocking occupant was later evicted.
+# Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+# earlier-spilled intervals whose blocking occupant was later evicted.
 # local
 def xa_air_ra_ls_run(sorted_ivs, cx, target, wst):
     n = al_len(xa_air_ra_tgt_reg_names(target))
-    ord_ivs = xa_air_ra_prio_same_start(sorted_ivs, None)
-    st = xa_air_ra_ls_loop_u(ord_ivs, cx, {}, xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)), None, wst, 0, ([-1] * n))
-    return xa_air_ra_lx_refill_spills(ord_ivs, cx, st)
+    st = xa_air_ra_ls_loop_u(sorted_ivs, cx, {}, xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)), None, wst, 0, ([-1] * n))
+    return xa_air_ra_lx_refill_spills(sorted_ivs, cx, st)
 
 # Drives the linear-scan allocator across all intervals sorted by start position.
 def xa_air_ra_ls_loop(sorted_ivs, cx, st):
@@ -3204,7 +3125,6 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
                 target,
                 order,
                 mfn[3],
-                xa_air_ra_ivinfo_blk_spans(ivinfo),
                 al_len(mfn[2]),
                 sorted_ivs
             ), target, [sym("lazy"), order, mfn[3], mfn[2]])
@@ -3273,10 +3193,7 @@ def xa_air_ra_remat_scan_insts(insts, i: int, n: int, tname, defs, bad):
                 if al_equal(op, "h.const")
                 else None
             ),
-            lambda: al_or(
-                xa_air_ra_remat_f64_p(op, dsts, args, tname),
-                lambda: xa_air_ra_remat_i64_p(op, dsts, args, tname)
-            )
+            lambda: xa_air_ra_remat_f64_p(op, dsts, args, tname)
         )
         dn = (nth(0, head(dsts)) if al_truthy(cand) else None)
         return xa_air_ra_remat_scan_insts(insts, al_wrap((i + 1)), n, tname, (map_put(defs, dn, ins) if (al_truthy(cand) and (not (dn in defs))) else defs), (map_put(bad1, dn, True) if (al_truthy(cand) and (dn in defs)) else bad1))
@@ -3482,46 +3399,13 @@ def xa_air_ra_remat_fn(air_fn, mfn, ra_res, target):
         blocks = xa_air_fn_blocks(air_fn)
         nb = al_len(blocks)
         sc = xa_air_ra_remat_scan_blks(blocks, 0, nb, xa_air_ra_tgt_name(target), {}, {})
-        split0 = (
+        split = (
             {}
             if al_num_eq(al_len(nth(0, sc)), 0)
             else xa_air_ra_remat_spilled(vregs, 0, al_len(vregs), loc_map, nth(0, sc), nth(1, sc), {})
         )
-        split = (
-            split0
-            if al_num_eq(al_len(split0), 0)
-            else xa_air_ra_remat_filter_i64(blocks, nb, nth(0, sc), split0)
-        )
-        ns = al_len(split)
-        nv = al_len(vregs)
-        cap_ok = (
-            (
-                True
-                if (nv <= al_wrap((xa_air_ra_remat_vregs_per_slot() * ns)))
-                else (
-                    (
-                        (
-                            lambda bi0:
-                                (
-                                    lambda bmap:
-                                        xa_air_opt_licm_has_retreat_p(blocks, 0, nb, bmap)
-                                )((
-                                        bi0
-                                        if (mapp(bi0) and al_num_eq(al_len(bi0), nb))
-                                        else xa_air_ra_bridge_blk_map_loop(blocks, 0, nb, {})
-                                    ))
-                        )(xa_air_fn_blkidx(air_fn))
-                        if (nv <= al_wrap((256 * ns)))
-                        else None
-                    )
-                    if (nv <= 520)
-                    else None
-                )
-            )
-            if (ns > 0)
-            else None
-        )
-        if (not al_truthy(cap_ok)):
+        if (al_num_eq(al_len(split), 0) or
+            (al_len(vregs) > al_wrap((xa_air_ra_remat_vregs_per_slot() * al_len(split))))):
             return None
         else:
             return xa_air_opt_rebuild_fn(
@@ -3535,18 +3419,12 @@ def xa_air_ra_remat_fn(air_fn, mfn, ra_res, target):
 def xa_air_ra_remat_vregs_per_slot() -> int:
     return 48
 
-# True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
+# True when some `val` or `f64` vreg was given a stack slot (the only kinds a rematerializable constant can be).
 def xa_air_ra_remat_any_val_slot_p(vregs, i: int, n: int, loc_map):
     if (i >= n):
         return None
-    elif al_truthy((
-        lambda rep:
-            (
-                xa_air_ra_any_slot_p(loc_map.get((al_vec_ref(vregs, i))[0]))
-                if (al_equal(rep, "val") or al_equal(rep, "f64") or al_equal(rep, "i64"))
-                else None
-            )
-    )((al_vec_ref(vregs, i))[2])):
+    elif ((al_equal((al_vec_ref(vregs, i))[2], "val") or al_equal((al_vec_ref(vregs, i))[2], "f64")) and
+        al_truthy(xa_air_ra_any_slot_p(loc_map.get((al_vec_ref(vregs, i))[0])))):
         return True
     else:
         return xa_air_ra_remat_any_val_slot_p(vregs, al_wrap((i + 1)), n, loc_map)

@@ -732,6 +732,7 @@ func xaBeX64RtFixedArityBHi(_ rtName: Any?, _ c5: Any?) -> Any? {
     case 114:
         if (rtName == "rt_b_reverse" ||
             rtName == "rt_b_read_file" ||
+            rtName == "rt_b_sys_random_bytes" ||
             rtName == "rt_b_recv_timeout" ||
             rtName == "rt_b_recv_deadline" ||
             rtName == "rt_b_recv_mbox_raw" ||
@@ -761,7 +762,6 @@ func xaBeX64RtFixedArityBHi(_ rtName: Any?, _ c5: Any?) -> Any? {
             rtName == "rt_b_sys_mkdir" ||
             rtName == "rt_b_sys_unlink" ||
             rtName == "rt_b_sys_readdir" ||
-            rtName == "rt_b_sys_random_bytes" ||
             rtName == "rt_b_slice_to_string" ||
             rtName == "rt_b_slice_to_symbol" ||
             rtName == "rt_b_shm_ring_attach" ||
@@ -3996,8 +3996,7 @@ private func xaBeX64MirBlocksLoop(_ blocks: Any?, _ i: Any?, _ n: Any?, _ bmap: 
         let insts = xaAirBlkInsts(blk)
         let ni = xaAirVNinsts(insts)
         let coldSeed = cspOff | ({
-            if (pairp(battrs) &&
-                (xaAirVHasAttrP(battrs, "cold") != nil || xaAirVHasAttrP(battrs, "pwf-cold") != nil)) {
+            if (pairp(battrs) && xaAirVHasAttrP(battrs, "cold") != nil) {
                 return 1024
             } else if i == 0 {
                 return 2048

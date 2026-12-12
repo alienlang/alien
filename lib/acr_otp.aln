@@ -108,12 +108,6 @@
       ((GenStopped _) (gen-flush-stale))
       ((:after 0) t)))
 
-  ;; Consume a one-shot proxy's terminal DOWN so completed calls leave zero stale mail.
-  (def- (otp-await-down m) ((p (pid m))) -> bool !actors
-    (recv-match
-      ((list 'down from _) :when (equal from p) t)
-      ((:after 1000) nil)))
-
   ;; Wait in a call proxy for the reply, the server's exit (link or remote monitor), or the timeout.
   (def- (gen-proxy-wait q r k) ((srv (pid (GenMsg q r k))) (ref i64) (mref i64)
                                 (timeout-ms i64)) -> (? (pair bool r)) (!io !actors)
@@ -122,68 +116,43 @@
       ((list 'exit p _) :when (equal p srv) nil)
       ((list ':DOWN mr _ _) :when (and (fx> mref 0) (equal mr mref)) nil)))
 
-  ;; One-shot call proxy: sends the request before linking srv (so a send failure such as full
-  ;; mailbox or unserializable payload can never propagate an abnormal exit signal into srv),
-  ;; then watches srv through a removable link (or cancellable remote monitor) and forwards one outcome.
+  ;; One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
+  ;; forwards exactly one outcome to the caller, and exits so late replies are dropped with it.
   (def- (gen-call-proxy q r k) ((srv (pid (GenMsg q r k))) (req q) (ref i64)
                                 (caller (pid (GenReply r))) (timeout-ms i64)) -> sym (!io !actors)
     (sup/trap-exit t)
-    (let (((me (pid (GenReply r))) (self)))
-      (if (not (__acr_rt_pid_alive srv))
+    (sup/link srv)
+    (let* (((me (pid (GenReply r))) (self))
+           ;; 0 = linked local server, positive = remote monitor ref, -1 = local server already gone.
+           (mref (recv-match
+                   ((list 'exit p why) :when (and (equal p srv) (eq why 'noproc))
+                    (let ((m (monitor srv)))
+                      (if (numberp m) (fx+ m 0) -1)))
+                   ((:after 0) 0))))
+      (if (fx< mref 0)
         (progn
           (send caller (GenCallFailed ref))
           'noproc)
         (progn
           (send srv (GenCall ref me req))
-          (sup/link srv)
-          (let ((early (recv-match
-                         ((GenCallReply r2 reply) :when (fx= r2 ref) (cons t reply))
-                         ((:after 0) nil))))
-            (if (not (null early))
-              (progn
-                (sup/unlink srv)
-                (send caller (GenCallReply ref (cdr early)))
-                'done)
-              (let ((mref (recv-match
-                            ((list 'exit p why) :when (and (equal p srv) (eq why 'noproc))
-                             (let ((m (monitor srv)))
-                               (if (numberp m) (fx+ m 0) -1)))
-                            ((:after 0) 0))))
-                (if (fx< mref 0)
-                  (let ((late (recv-match
-                                ((GenCallReply r2 reply) :when (fx= r2 ref) (cons t reply))
-                                ((:after 0) nil))))
-                    (if (null late)
-                      (send caller (GenCallFailed ref))
-                      (send caller (GenCallReply ref (cdr late))))
-                    'noproc)
-                  (let ((got (gen-proxy-wait srv ref mref timeout-ms)))
-                    (if (fx> mref 0) (otp-demonitor mref) (sup/unlink srv))
-                    (if (null got)
-                      (send caller (GenCallFailed ref))
-                      (send caller (GenCallReply ref (cdr got))))
-                    'done)))))))))
+          (let ((got (gen-proxy-wait srv ref mref timeout-ms)))
+            (if (fx> mref 0) (otp-demonitor mref) (sup/unlink srv))
+            (if (null got)
+              (send caller (GenCallFailed ref))
+              (send caller (GenCallReply ref (cdr got))))
+            'done)))))
 
-  ;; Synchronous call with crash fast-fail and timeout; a monitored one-shot proxy keeps the server's
-  ;; monitor list bounded, absorbs late replies, and fast-fails if sending the request fails.
+  ;; Synchronous call with crash fast-fail and timeout; a one-shot proxy keeps the server's monitor
+  ;; list bounded (no per-call monitor) and absorbs replies that arrive after the timeout.
   (def (gen-call q r k) ((srv (pid (GenMsg q r k))) (req q) (timeout-ms i64)) -> (? r) (!io !actors)
-    (if (not (__acr_rt_pid_alive srv))
-      nil
-      (progn
-        (gen-flush-stale)
-        (let* (((me (pid (GenReply r))) (self))
-               (ref (otp-fresh-ref))
-               (tms (if (fx< timeout-ms 0) -1 (otp-clamp-ms timeout-ms)))
-               (proxy (spawn (lambda () (gen-call-proxy srv req ref me tms)) nil)))
-          (monitor proxy)
-          (recv-match-opt tms (fx+ tms 2000) nil
-            ((GenCallReply r2 reply) :when (fx= r2 ref)
-             (otp-await-down proxy)
-             reply)
-            ((GenCallFailed r2) :when (fx= r2 ref)
-             (otp-await-down proxy)
-             nil)
-            ((list 'down p _) :when (equal p proxy) nil))))))
+    (gen-flush-stale)
+    (let* (((me (pid (GenReply r))) (self))
+           (ref (otp-fresh-ref))
+           (tms (if (fx< timeout-ms 0) -1 (otp-clamp-ms timeout-ms)))
+           (_p (spawn (lambda () (gen-call-proxy srv req ref me tms)) nil)))
+      (recv-match-opt tms (fx+ tms 2000) nil
+        ((GenCallReply r2 reply) :when (fx= r2 ref) reply)
+        ((GenCallFailed r2) :when (fx= r2 ref) nil))))
 
   ;; Asynchronous fire-and-forget cast to a gen-server.
   (def (gen-cast q r k) ((srv (pid (GenMsg q r k))) (msg k)) -> bool !actors
@@ -229,8 +198,7 @@
     (DynSupStartChild (ref i64) (reply-to (pid (DynSupReply m))) (id sym))
     (DynSupTermChild (ref i64) (reply-to (pid (DynSupReply m))) (id sym))
     (DynSupWhichChildren (ref i64) (reply-to (pid (DynSupReply m))))
-    (DynSupStop (ref i64) (reply-to (pid (DynSupReply m))))
-    (DynSupChildLinked (cpid (pid m))))
+    (DynSupStop (ref i64) (reply-to (pid (DynSupReply m)))))
 
   ;; Supervisor bookkeeping: live children by id, children whose kill was not yet confirmed, and
   ;; the restart timestamps inside the sliding intensity window.
@@ -248,20 +216,15 @@
       ((fx<= (fx- now (car ts)) window-ns) (dsup-prune-ts (cdr ts) now window-ns (cons (car ts) acc)))
       (t (dsup-prune-ts (cdr ts) now window-ns acc))))
 
-  ;; Spawn a child that links itself to the supervisor and confirms the link before running its body,
-  ;; preventing both spurious noproc reports on fast normal exit and unlinked ghost children if killed
-  ;; immediately after dyn-sup-start-child returns.
+  ;; Spawn a child that links itself to the supervisor before running its body, so a fast
+  ;; normal exit can never race the link into a spurious noproc crash report.
   (def- (dsup-spawn-child m r !ef) ((sup-self (pid (DynSupCmd m))) (body (fn (sym) r !ef))
                                     (cid sym)) -> (pid m) (!actors !ef)
     (let (((c (pid m)) (spawn (lambda ()
                                 (sup/link sup-self)
-                                (let (((me (pid m)) (self)))
-                                  (send sup-self (DynSupChildLinked me)))
                                 (funcall body cid))
                          nil)))
-      (recv-match
-        ((DynSupChildLinked p) :when (equal p c) c)
-        ((:after 5000) c))))
+      c))
 
   ;; Await 'down for every pid in the map until the shared deadline; returns the pids still alive.
   (def- (dsup-await-downs m) ((waiting (map (pid m) bool)) (deadline-ns i64)) -> (map (pid m) bool) (!io !actors)
@@ -714,46 +677,28 @@
       ((list 'exit p _) :when (equal p pool) (TpError ref))
       ((list ':DOWN mr _ _) :when (and (fx> mref 0) (equal mr mref)) (TpError ref))))
 
-  ;; One-shot submit proxy: sends TpSubmit before linking pool (so a send failure cannot propagate an
-  ;; abnormal exit into pool), then watches pool via a removable link or remote monitor.
+  ;; One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
+  ;; crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
   (def- (tp-submit-proxy a r) ((pool (pid (TaskPoolCmd a r))) (arg a) (ref i64) (dl i64)
                                (caller (pid (TaskPoolReply r))) (timeout-ms i64)) -> sym (!io !actors)
     (sup/trap-exit t)
-    (let (((me (pid (TaskPoolReply r))) (self)))
-      (if (not (__acr_rt_pid_alive pool))
+    (sup/link pool)
+    (let* (((me (pid (TaskPoolReply r))) (self))
+           (mref (recv-match
+                   ((list 'exit p why) :when (and (equal p pool) (eq why 'noproc))
+                    (let ((m (monitor pool)))
+                      (if (numberp m) (fx+ m 0) -1)))
+                   ((:after 0) 0))))
+      (if (fx< mref 0)
         (progn
           (send caller (TpError ref))
           'noproc)
         (progn
           (send pool (TpSubmit ref me arg dl))
-          (sup/link pool)
-          (let ((early (recv-match
-                         ((TpResult r2 result) :when (fx= r2 ref) (TpResult ref result))
-                         ((TpError r2) :when (fx= r2 ref) (TpError ref))
-                         ((TpFull r2) :when (fx= r2 ref) (TpFull ref))
-                         ((:after 0) nil))))
-            (if (not (null early))
-              (progn
-                (sup/unlink pool)
-                (send caller early)
-                'done)
-              (let ((mref (recv-match
-                            ((list 'exit p why) :when (and (equal p pool) (eq why 'noproc))
-                             (let ((m (monitor pool)))
-                               (if (numberp m) (fx+ m 0) -1)))
-                            ((:after 0) 0))))
-                (if (fx< mref 0)
-                  (let ((late (recv-match
-                                ((TpResult r2 result) :when (fx= r2 ref) (TpResult ref result))
-                                ((TpError r2) :when (fx= r2 ref) (TpError ref))
-                                ((TpFull r2) :when (fx= r2 ref) (TpFull ref))
-                                ((:after 0) (TpError ref)))))
-                    (send caller late)
-                    'noproc)
-                  (let ((rep (tp-proxy-wait pool ref mref timeout-ms)))
-                    (if (fx> mref 0) (otp-demonitor mref) (sup/unlink pool))
-                    (send caller rep)
-                    'done)))))))))
+          (let ((rep (tp-proxy-wait pool ref mref timeout-ms)))
+            (if (fx> mref 0) (otp-demonitor mref) (sup/unlink pool))
+            (send caller rep)
+            'done)))))
 
   ;; Submit a serializable argument and block until result, worker/pool crash, full queue, or timeout
   ;; (nil for all failures); a task still queued at its deadline is dropped unexecuted.
@@ -768,19 +713,11 @@
                (ref (otp-fresh-ref))
                (tms (if (fx< timeout-ms 0) -1 (otp-clamp-ms timeout-ms)))
                (dl (if (fx< tms 0) 0 (fx+ (sys-time-ns) (fx* tms 1000000))))
-               (proxy (spawn (lambda () (tp-submit-proxy pool arg ref dl me tms)) nil)))
-          (monitor proxy)
+               (_p (spawn (lambda () (tp-submit-proxy pool arg ref dl me tms)) nil)))
           (recv-match-opt tms (fx+ tms 2000) nil
-            ((TpResult r2 result) :when (fx= r2 ref)
-             (otp-await-down proxy)
-             result)
-            ((TpError r2) :when (fx= r2 ref)
-             (otp-await-down proxy)
-             nil)
-            ((TpFull r2) :when (fx= r2 ref)
-             (otp-await-down proxy)
-             nil)
-            ((list 'down p _) :when (equal p proxy) nil))))))
+            ((TpResult r2 result) :when (fx= r2 ref) result)
+            ((TpError r2) :when (fx= r2 ref) nil)
+            ((TpFull r2) :when (fx= r2 ref) nil))))))
 
   ;; Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
   (def (task-pool-stop a r) ((pool (pid (TaskPoolCmd a r)))) -> bool !actors

@@ -388,75 +388,73 @@ fn xav_a64_csp_arg_ren(as_: Val, ps: Vec<Val>, acc: Vec<Val>, ax: Vec<Val>, uniq
     if ((!pairp(as_)) || ps.is_none()) {
         acc
     } else {
-        xav_a64_csp_arg_ren(tail(as_), tail(ps), (if symbolp(head(as_)) { {
-            let al = al_at(ax, 3);
-            let fa = xav_a64_csp_root(al, head(as_).to_string(), 16);
-            let tp = xav_a64_csp_root(al, head(head(ps)), 16);
-            let sl = al_map_get_or(al_at(ax, 6), head(head(ps)), -1);
-            let kw = al_map_get_or(al_at(ax, 9), fa, None);
-            let acc0 = if al_truthy(&(fixnump(kw))) {
-                cons(cons(cons(sym("k"), kw), cons(sym("w"), tp)), acc)
-            } else {
-                acc
-            };
-            if ((!(sl == -1)) && (al_at(ax, 8)).contains_key(tp)) {
-                let a1 = cons(
-                    cons(sl, cons(cons(sym("c"), al_at(ax, 8)), cons(sym("w"), tp))),
-                    cons(
+        xav_a64_csp_arg_ren(tail(as_), tail(ps), if symbolp(head(as_)) {
+            {
+                let al = al_at(ax, 3);
+                let fa = xav_a64_csp_root(al, head(as_).to_string(), 16);
+                let tp = xav_a64_csp_root(al, head(head(ps)), 16);
+                let sl = al_map_get_or(al_at(ax, 6), head(head(ps)), -1);
+                let kw = al_map_get_or(al_at(ax, 9), fa, None);
+                let acc0 = if al_truthy(&(fixnump(kw))) {
+                    cons(cons(cons(sym("k"), kw), cons(sym("w"), tp)), acc)
+                } else {
+                    acc
+                };
+                if ((!(sl == -1)) && (al_at(ax, 8)).contains_key(tp)) {
+                    let a1 = cons(
+                        cons(sl, cons(cons(sym("c"), al_at(ax, 8)), cons(sym("w"), tp))),
+                        cons(
+                            cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
+                            cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
+                        )
+                    );
+                    if al_truthy(&(uniq)) {
+                        cons(
+                            cons(cons(sym("v"), fa), cons(sym("v"), tp)),
+                            cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
+                        )
+                    } else {
+                        a1
+                    }
+                } else if (!(sl == -1)) {
+                    let a1 = cons(
                         cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
                         cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
-                    )
-                );
-                if al_truthy(&(uniq)) {
+                    );
+                    if al_truthy(&(uniq)) {
+                        cons(
+                            cons(cons(sym("v"), fa), cons(sym("v"), tp)),
+                            cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
+                        )
+                    } else {
+                        a1
+                    }
+                } else {
                     cons(
                         cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-                        cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
+                        cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), acc0)
                     )
-                } else {
-                    a1
                 }
-            } else if (!(sl == -1)) {
-                let a1 = cons(
-                    cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
-                    cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
-                );
-                if al_truthy(&(uniq)) {
-                    cons(
-                        cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-                        cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
-                    )
-                } else {
-                    a1
-                }
-            } else {
-                cons(
-                    cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-                    cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), acc0)
-                )
             }
-        } } else { (if (pairp(head(as_)) &&
-            al_eq(head(head(as_)), sym("i")) &&
-            pairp(tail(head(as_))) &&
-            al_truthy(&(fixnump(head(tail(head(as_))))))) { {
-            let al = al_at(ax, 3);
-            let pty = tail(head(ps));
-            let n = head(tail(head(as_)));
-            let kw = (if (pty == "val") { {
-                let s = al_wrap((n << 3));
-                if ((s >> 3) == n) {
-                    s
-                } else {
-                    None
+        } else {
+            if (pairp(head(as_)) &&
+                    al_eq(head(head(as_)), sym("i")) &&
+                    pairp(tail(head(as_))) &&
+                    al_truthy(&(fixnump(head(tail(head(as_))))))) {
+                {
+                    let al = al_at(ax, 3);
+                    let tp = xav_a64_csp_root(al, head(head(ps)), 16);
+                    let sl = al_map_get_or(al_at(ax, 6), head(head(ps)), -1);
+                    if (!(sl == -1)) {
+                        cons(cons(sl, cons(cons(sym("k"), head(tail(head(as_)))), cons(sym("v"), tp))), acc)
+                    } else {
+                        acc
+                    }
                 }
-            } } else { (if al_truthy(&(member(pty, vec!["i64", "i32", "i16", "i8", "b1"]))) { n } else { None }) });
-            let tp = xav_a64_csp_root(al, head(head(ps)), 16);
-            let sl = al_map_get_or(al_at(ax, 6), head(head(ps)), -1);
-            if ((!(sl == -1)) && al_truthy(&(fixnump(kw)))) {
-                cons(cons(sl, cons(cons(sym("k"), kw), cons(sym("v"), tp))), acc)
             } else {
                 acc
             }
-        } } else { acc }) }), ax, uniq)
+        }, ax, uniq)
     }
 }
 

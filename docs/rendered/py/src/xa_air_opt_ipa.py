@@ -3431,14 +3431,13 @@ def xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m, srng):
         al_eq(xa_air_v_op_tag(head(tail(args))), sym("var")) and
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i"))):
         v = xa_air_v_op_arg1(head(tail(args)))
-        rv = xa_air_opt_dp_ref_get(v, ptr_m)
         off = xa_air_v_op_arg1(nth(2, args))
         if (not al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(v, valtbl), "val"))):
             return None
         elif al_equal(off, -5):
-            return cons(map_put(ptr_m, ("hdr:" + d0), rv), srng)
+            return cons(map_put(ptr_m, ("hdr:" + d0), v), srng)
         elif (al_equal(off, 3) and
-            (((al_len(ptr_m) > 0) and ((("s104:" + v) in ptr_m) or (("s104:" + rv) in ptr_m))) or
+            (((al_len(ptr_m) > 0) and (("s104:" + v) in ptr_m)) or
                 al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))):
             return cons(ptr_m, map_put(srng, d0, cons(0, 1152921504606846975)))
         elif (al_equal(off, 6) and al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))):
@@ -3467,7 +3466,7 @@ def xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m, srng):
     else:
         return None
 
-# Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
+# Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
 def xa_air_opt_dp_sub104_edge(cinfo, ptr_m):
     if (al_num_eq(al_len(ptr_m), 0) or (not pairp(cinfo))):
         return ptr_m
@@ -3476,11 +3475,7 @@ def xa_air_opt_dp_sub104_edge(cinfo, ptr_m):
         b = nth(2, cinfo)
         ta = xa_air_v_op_tag(a)
         tb = xa_air_v_op_tag(b)
-        sn = (xa_air_v_op_arg1(a) if (al_eq(ta, sym("var")) and
-            al_eq(tb, sym("imm-i")) and
-            al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(b)))) else (xa_air_v_op_arg1(b) if (al_eq(tb, sym("var")) and
-            al_eq(ta, sym("imm-i")) and
-            al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(a)))) else None))
+        sn = (xa_air_v_op_arg1(a) if (al_eq(ta, sym("var")) and al_eq(tb, sym("imm-i")) and al_equal(xa_air_v_op_arg1(b), 104)) else (xa_air_v_op_arg1(b) if (al_eq(tb, sym("var")) and al_eq(ta, sym("imm-i")) and al_equal(xa_air_v_op_arg1(a), 104)) else None))
         v = (None if (sn is None) else ptr_m.get(("sub:" + sn)))
         if (v is None):
             return ptr_m
@@ -3558,6 +3553,7 @@ def xa_be_x64_ovf_collect_defs(xs, defs):
         return xa_be_x64_ovf_collect_defs(tail(xs), (map_put(defs, nth(1, ins), True) if al_num_eq(head(ins), 0) else defs))
 
 # True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
+# local
 def xa_be_x64_r11_ext_clobber_p(tgt, defs):
     return (
         stringp(tgt) and
@@ -4075,7 +4071,7 @@ def xa_be_x64_tc_ovf_find_slots(xs, ref_lbls, wr_cnt, bad_slot, reg_m, slot_m):
 
 # Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 # local
-def xa_be_x64_tc_ovf_rewrite(xs, slot_m, lbl_m, defs, acc):
+def xa_be_x64_tc_ovf_rewrite(xs, slot_m, defs, acc):
     if (xs is None):
         return reverse(acc)
     else:
@@ -4096,15 +4092,14 @@ def xa_be_x64_tc_ovf_rewrite(xs, slot_m, lbl_m, defs, acc):
                         )
                     )
             )(head(r1))) and
-            (al_truthy(xa_be_x64_r11_dead_at_p(tail(r1), defs)) or
-                al_truthy(xa_be_x64_r11_dead_cfg_p(tail(r1), lbl_m, defs)))):
-            return xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, lbl_m, defs, acc)
+            al_truthy(xa_be_x64_r11_dead_at_p(tail(r1), defs))):
+            return xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, defs, acc)
         elif (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5) and (nth(2, ins) in slot_m)):
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, acc)
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, acc)
         elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and (nth(3, ins) in slot_m)):
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, cons([70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons([70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
         else:
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, cons(ins, acc))
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(ins, acc))
 
 # Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70).
 def xa_be_x64_tc_ovf_leaf_fwd(ir):
@@ -4124,7 +4119,7 @@ def xa_be_x64_tc_ovf_leaf_fwd(ir):
                 if al_num_eq(al_len(slot_m), 0):
                     return ir
                 else:
-                    return xa_be_x64_tc_ovf_rewrite(ir, slot_m, xa_be_x64_tc_ovf_lbl_tails(ir), defs, None)
+                    return xa_be_x64_tc_ovf_rewrite(ir, slot_m, defs, None)
 
 # Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`).
 # local

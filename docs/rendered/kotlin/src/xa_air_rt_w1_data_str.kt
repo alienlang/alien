@@ -6921,7 +6921,7 @@ private fun xaAirRtW1dU82dB(): Any? {
                                     "i64",
                                     listOf("i64->ptr", "obj"),
                                     0L,
-                                    listOf("or", listOf("shl", "total", 8L), 248L)
+                                    listOf("and", listOf("load", "i64", listOf("i64->ptr", "src"), 0L), -5L)
                                 )
                             )
                         )
@@ -7161,7 +7161,7 @@ private fun xaAirRtW1dU82dB(): Any? {
                                     "i64",
                                     listOf("i64->ptr", "obj"),
                                     0L,
-                                    listOf("or", listOf("shl", "total", 8L), 248L)
+                                    listOf("and", listOf("load", "i64", listOf("i64->ptr", "src"), 0L), -5L)
                                 )
                             )
                         )

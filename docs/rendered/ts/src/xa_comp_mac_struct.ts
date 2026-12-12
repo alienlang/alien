@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,7 +6,6 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
-const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -1752,65 +1751,6 @@ export function xaMacValidateFields(fields: unknown, pfx: unknown, ctx: unknown,
   }
 }
 
-/**
- * Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
- * excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
- */
-export function xaMacPromotableBuiltinP(s: unknown): unknown {
-  return (
-    al_truthy(al_or(xaBuiltinTypeNameP(s), () => xaNumericTypeNameP(s)))
-      ? al_bool((xaStrIn(
-        s,
-        "type",
-        "module",
-        "import",
-        "struct",
-        "data",
-        "values",
-        "_",
-        "t",
-        "nil",
-        "?",
-        "tuple",
-        "or",
-        "record",
-        "dyn"
-      ) === null))
-      : null
-  );
-}
-
-/**
- * Opus-R479 / Neon-R479b: Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type
- * (newtype, struct, data, or type alias), an in-scope value generic type parameter, or a nullary builtin value
- * type to the equivalent `(name type)` spec with the lowercase type as the field name. A bare-symbol spec in
- * `(struct Box (OrderId))`, `(data MyBox (B OrderId))` or `(data (Box a) (B a))` otherwise reads as the FIELD
- * NAME with NO type annotation, so the generated constructor's parameter `(def mkbox (OrderId) ...)` accepts
- * ANY value and a later read casts into `OrderId` under gradual typing - a silent newtype forgery
- * (`(take (B 42))` of the sort R434 sealed for `apply`). Form-head keywords, compound-only type constructors,
- * parameterized (arity > 0) declared types, and non-type names keep their untyped field meaning, and improper
- * field-list tails are preserved verbatim so `xa-mac-validate-fields` still rejects malformed dotted lists.
- */
-export function xaMacRewriteFieldsTypePromote(fields: unknown, stbl: unknown, tpset: unknown, acc: unknown): unknown {
-  if ((fields === null)) {
-    return reverse(acc);
-  } else if ((!pairp(fields))) {
-    return xaRevPrepend(acc, fields);
-  } else {
-    const sp = head(fields);
-    const bare = (symbolp(sp) && (al_bool((!(sp === null))) && al_bool((!(al_eq(sp, true))))));
-    if ((bare === null)) {
-      return xaMacRewriteFieldsTypePromote(tail(fields), stbl, tpset, cons(sp, acc));
-    } else {
-      const fnm = stringDowncase(al_str(sp));
-      const td = xaAvlGet(("__typ_decl:" + fnm), stbl);
-      const nt = ((td === null) ? xaAvlGet((" ?ntmeta:" + fnm), stbl) : null);
-      const prom = ((!(td === null)) ? al_equal(nth(1n, tail(td)), 0n) : ((!(nt === null)) ? al_equal(nth(1n, tail(nt)), 0n) : (((!(xaSbHasP(fnm, tpset) === null)) && (al_len(fnm) > 0n) && (!(al_equal(al_at(fnm, 0n), 33n)))) ? true : xaMacPromotableBuiltinP(fnm))));
-      return xaMacRewriteFieldsTypePromote(tail(fields), stbl, tpset, cons((al_truthy(prom) ? [stringToSymbol(fnm), sp] : sp), acc));
-    }
-  }
-}
-
 /** Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata. */
 export function xaMacDataBuildVmetaIn(tname: unknown, vars: unknown, base: unknown, idx: unknown, acc: unknown, racc: unknown, stbl: unknown, tpset: unknown): unknown {
   if ((vars === null)) {
@@ -1828,8 +1768,7 @@ export function xaMacDataBuildVmetaIn(tname: unknown, vars: unknown, base: unkno
       if (al_truthy(xaStrIn(vname, "nil", "t", "_", "record", ":"))) {
         throw new Error(("Data error: reserved variant name " + vname));
       } else {
-        const fspecs0 = (pairp(v) ? tail(v) : null);
-        const fspecs = xaMacRewriteFieldsTypePromote(fspecs0, stbl, tpset, null);
+        const fspecs = (pairp(v) ? tail(v) : null);
         const _fchk = xaMacValidateFields(fspecs, "Data error", (tname + ("/" + vname)), null);
         const fnames = xaMacStructFnames(fspecs, null);
         const ftypes = xaMacStructFtypesIn(fspecs, stbl, tpset, null);
@@ -2039,8 +1978,7 @@ export function xaMacCollectBodies(forms: unknown, stbl: unknown): unknown {
         const ntparams = nth(1n, hinfo);
         const tparams = nth(2n, hinfo);
         const tpset = xaStrListToAvl(tparams, null);
-        const fields0 = xaMacStructFieldsInWith(f, stbl, tpset);
-        const fields = xaMacRewriteFieldsTypePromote(fields0, stbl, tpset, null);
+        const fields = xaMacStructFieldsInWith(f, stbl, tpset);
         const _fchk = xaMacValidateFields(fields, "Struct error", nstr, null);
         const ftypes = xaMacStructFtypesIn(fields, stbl, tpset, null);
         const isf64raw = (al_equal(ntparams, 0n) ? xaTypAllF64FieldsP(ftypes) : null);
@@ -2225,8 +2163,7 @@ export function xaMacExpandDefstruct(form: unknown, stbl: unknown, acc: unknown)
   const tparams = nth(2n, hinfo);
   const tpsyms = (pairp(hdr) ? tail(hdr) : null);
   const tpset = xaStrListToAvl(tparams, null);
-  const fields0 = xaMacStructFieldsInWith(form, stbl, tpset);
-  const fields = xaMacRewriteFieldsTypePromote(fields0, stbl, tpset, null);
+  const fields = xaMacStructFieldsInWith(form, stbl, tpset);
   const tag = stringToSymbol(("__struct_" + nstr));
   const nf = xaListLen(fields);
   const fnames = xaMacStructFnames(fields, null);
@@ -2312,8 +2249,7 @@ export function xaMacDataExpandVars(vars: unknown, tsym: unknown, tpsyms: unknow
   } else {
     const v = head(vars);
     const vname = (symbolp(v) ? stringDowncase(al_str(v)) : stringDowncase(al_str(head(v))));
-    const fspecs0 = (symbolp(v) ? null : tail(v));
-    const fspecs = xaMacRewriteFieldsTypePromote(fspecs0, stbl, tpset, null);
+    const fspecs = (symbolp(v) ? null : tail(v));
     const tagk = (base + idx);
     const m = xaListLen(fspecs);
     const fnames = xaMacStructFnames(fspecs, null);

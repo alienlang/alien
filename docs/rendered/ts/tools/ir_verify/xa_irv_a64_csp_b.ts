@@ -448,71 +448,69 @@ function xavA64CspArgRen(as: unknown, ps: readonly unknown[], acc: readonly unkn
   if (((!pairp(as)) || (ps === null))) {
     return acc;
   } else {
-    return xavA64CspArgRen(tail(as), tail(ps), (symbolp(head(as)) ? (() => {
-      const al = al_at(ax, 3n);
-      const fa = xavA64CspRoot(al, al_str(head(as)), 16n);
-      const tp = xavA64CspRoot(al, head(head(ps)), 16n);
-      const sl = al_map_get_or(al_at(ax, 6n), head(head(ps)), -1n);
-      const kw = al_map_get_or(al_at(ax, 9n), fa, null);
-      const acc0 = (al_truthy(fixnump(kw)) ? cons(cons(cons(sym("k"), kw), cons(sym("w"), tp)), acc) : acc);
-      if (((!(sl === -1n)) && (al_at(ax, 8n)).has(tp))) {
-        const a1 = cons(
-          cons(sl, cons(cons(sym("c"), al_at(ax, 8n)), cons(sym("w"), tp))),
-          cons(
-            cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
-            cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
-          )
-        );
-        if (al_truthy(uniq)) {
-          return cons(
-            cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-            cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
-          );
-        } else {
-          return a1;
-        }
-      } else if ((!(sl === -1n))) {
-        const a1 = cons(
-          cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
-          cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
-        );
-        if (al_truthy(uniq)) {
-          return cons(
-            cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-            cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
-          );
-        } else {
-          return a1;
-        }
-      } else {
-        return cons(
-          cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-          cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), acc0)
-        );
-      }
-    })() : ((pairp(head(as)) &&
-      al_eq(head(head(as)), sym("i")) &&
-      pairp(tail(head(as))) &&
-      al_truthy(fixnump(head(tail(head(as)))))) ? (() => {
-      const al = al_at(ax, 3n);
-      const pty = tail(head(ps));
-      const n = head(tail(head(as)));
-      const kw = (al_equal(pty, "val") ? (() => {
-        const s = al_wrap((n << 3n));
-        if (((s >> 3n) === n)) {
-          return s;
-        } else {
-          return null;
-        }
-      })() : (al_truthy(member(pty, ["i64", "i32", "i16", "i8", "b1"])) ? n : null));
-      const tp = xavA64CspRoot(al, head(head(ps)), 16n);
-      const sl = al_map_get_or(al_at(ax, 6n), head(head(ps)), -1n);
-      if (((!(sl === -1n)) && al_truthy(fixnump(kw)))) {
-        return cons(cons(sl, cons(cons(sym("k"), kw), cons(sym("v"), tp))), acc);
-      } else {
-        return acc;
-      }
-    })() : acc)), ax, uniq);
+    return xavA64CspArgRen(tail(as), tail(ps), (
+      symbolp(head(as))
+        ? (() => {
+          const al = al_at(ax, 3n);
+          const fa = xavA64CspRoot(al, al_str(head(as)), 16n);
+          const tp = xavA64CspRoot(al, head(head(ps)), 16n);
+          const sl = al_map_get_or(al_at(ax, 6n), head(head(ps)), -1n);
+          const kw = al_map_get_or(al_at(ax, 9n), fa, null);
+          const acc0 = (al_truthy(fixnump(kw)) ? cons(cons(cons(sym("k"), kw), cons(sym("w"), tp)), acc) : acc);
+          if (((!(sl === -1n)) && (al_at(ax, 8n)).has(tp))) {
+            const a1 = cons(
+              cons(sl, cons(cons(sym("c"), al_at(ax, 8n)), cons(sym("w"), tp))),
+              cons(
+                cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
+                cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
+              )
+            );
+            if (al_truthy(uniq)) {
+              return cons(
+                cons(cons(sym("v"), fa), cons(sym("v"), tp)),
+                cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
+              );
+            } else {
+              return a1;
+            }
+          } else if ((!(sl === -1n))) {
+            const a1 = cons(
+              cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
+              cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
+            );
+            if (al_truthy(uniq)) {
+              return cons(
+                cons(cons(sym("v"), fa), cons(sym("v"), tp)),
+                cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
+              );
+            } else {
+              return a1;
+            }
+          } else {
+            return cons(
+              cons(cons(sym("v"), fa), cons(sym("v"), tp)),
+              cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), acc0)
+            );
+          }
+        })()
+        : (
+          (pairp(head(as)) &&
+            al_eq(head(head(as)), sym("i")) &&
+            pairp(tail(head(as))) &&
+            al_truthy(fixnump(head(tail(head(as))))))
+            ? (() => {
+              const al = al_at(ax, 3n);
+              const tp = xavA64CspRoot(al, head(head(ps)), 16n);
+              const sl = al_map_get_or(al_at(ax, 6n), head(head(ps)), -1n);
+              if ((!(sl === -1n))) {
+                return cons(cons(sl, cons(cons(sym("k"), head(tail(head(as)))), cons(sym("v"), tp))), acc);
+              } else {
+                return acc;
+              }
+            })()
+            : acc
+        )
+    ), ax, uniq);
   }
 }
 

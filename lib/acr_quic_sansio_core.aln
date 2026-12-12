@@ -40,7 +40,7 @@
     ;; Cached per-epoch 1-RTT SecretSlot packet-protection keys (zero per-packet HKDF, 100% AES-GCM cache hits)
     Qso1RttKeys qso1rttkeys-tx-epoch qso1rttkeys-rx-epoch qso1rttkeys-wiped
     qso-epoch-keys-open qso-epoch-keys-live-p qso-epoch-seal-1rtt qso-epoch-open-1rtt
-    qso-epoch-seal-1rtt-into qso-epoch-open-1rtt-into qso-epoch-open-1rtt-into! qso-epoch-hp-mask qso-epoch-hp-mask! qso-epoch-keys-wipe!
+    qso-epoch-seal-1rtt-into qso-epoch-open-1rtt-into qso-epoch-open-1rtt-into! qso-epoch-hp-mask qso-epoch-keys-wipe!
     ;; Deterministic RFC 9001 server peer fixture for zero-I/O end-to-end & KeyUpdate tests
     QsoSrvFlight make-qsosrvflight qsosrvflight-sh qsosrvflight-hs-flight
     qsosrvflight-init-slot qsosrvflight-hs-slot qsosrvflight-app-slot
@@ -366,14 +366,6 @@
       (if (or (qso1rttkeys-wiped k) (fx<= hps 0) (not (secret-slot-live-p hps)) (not (fx= (len sample16) 16)))
         (r/Err "ERR_STATE")
         (r/Ok (sub (secret-slot-aes128-ecb hps sample16) 0 5)))))
-
-  ;; Fast non-Result 5-byte 1-RTT AES-128-ECB header protection mask (fails closed via error on wiped/invalid key).
-  ;; secret-slot-aes128-ecb validates handle generation and sample length atomically.
-  (def qso-epoch-hp-mask! ((k Qso1RttKeys) (tx-p bool) (sample16 str)) -> str
-    (let ((hps (if tx-p (qso1rttkeys-tx-hp-sl k) (qso1rttkeys-rx-hp-sl k))))
-      (if (or (qso1rttkeys-wiped k) (fx<= hps 0))
-        (error "qso: wiped or invalid 1-RTT HP key")
-        (sub (secret-slot-aes128-ecb hps sample16) 0 5))))
 
   ;; Deterministically wipe all four SecretSlots in Qso1RttKeys k.
   (def qso-epoch-keys-wipe! ((k Qso1RttKeys)) -> Qso1RttKeys

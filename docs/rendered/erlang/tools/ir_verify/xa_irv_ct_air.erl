@@ -3528,18 +3528,13 @@ xct_eval_shift(C, Op, Dst, Args) ->
     case (not al_truthy(xct_all_p([A, Cnt]))) of
         true -> C;
         false -> case (K =:= nil orelse K =:= []) of
-            true -> R0 = xct_data([A, Cnt]),
-            R = case ((Op =:= "l.sar") andalso al_truthy(xct_fx(A))) of
-                true -> al_put(R0, 4, true);
-                false -> R0
-            end,
-            xct_def(
+            true -> xct_def(
                 case al_truthy(xct_s(Cnt)) of
                     true -> xct_viol(C, (xct_where(C) ++ ": secret variable shift count in " ++ Op));
                     false -> C
                 end,
                 Dst,
-                R
+                xct_data([A, Cnt])
             );
             false -> case (Op =:= "l.shl") of
                 true -> C1 = case al_truthy(xct_fx(A)) of

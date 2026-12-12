@@ -516,7 +516,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
         end
     end.
 
-%% Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `28` arms, split out to
+%% Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
 %% respect the function size cap; it also holds the original fallback.
 % local
 xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
@@ -535,6 +535,7 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             false -> case ((RtName =:= "rt_b_bytes_i64_at") orelse
                 (RtName =:= "rt_b_bytes_u32_at") orelse
                 (RtName =:= "rt_b_bytes_u64_at") orelse
+                (RtName =:= "rt_b_bytes_find_non_ascii") orelse
                 (RtName =:= "rt_b_char_code_at") orelse
                 (RtName =:= "rt_b_f32_vec_make") orelse
                 (RtName =:= "rt_b_i32_vec_make") orelse
@@ -652,10 +653,6 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             false -> -1
         end;
         24 -> case (RtName =:= "rt_arena_unwind_to_depth") of
-            true -> 2;
-            false -> -1
-        end;
-        25 -> case (RtName =:= "rt_b_bytes_find_non_ascii") of
             true -> 2;
             false -> -1
         end;

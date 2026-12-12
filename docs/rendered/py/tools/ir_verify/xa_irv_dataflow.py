@@ -1612,12 +1612,10 @@ def xav_rt_nonfx_ret_p(tgt):
 def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp: int, framed: bool, nslots: int, vk: int, rslots: XaiRslotsMap, r10_alloc: bool, nfx: int, code_lbls: XaiStrSet, fpm: XaiFpMap):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
+    if al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
         d = xav_i1(ins)
         return (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
-    elif al_equal(__xar_case_k, 53):
-        return (xav_vk_set(xav_vk_set(xav_vk_set(vk, 0, 2), 1, 2), 11, 2), rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(nfx, 0), 1), 11))
-    elif al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 229):
+    elif al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 229):
         return (xav_vk_set(vk, 0, 2), rslots, xav_nfx_clr(nfx, 0))
     elif al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
         dst = xav_i1(ins)
@@ -1706,12 +1704,8 @@ def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp:
             if al_truthy(is_static_tag)
             else (
                 True
-                if (al_num_eq(base, 12) and numberp(disp) and (disp >= 1) and (disp <= 6))
-                else (
-                    (((r10_alloc if (disp <= 6) else None) if (disp >= 1) else None) if numberp(disp) else None)
-                    if al_num_eq(base, 10)
-                    else None
-                )
+                if (al_num_eq(base, 12) and (not al_num_eq(lo, 0)))
+                else ((r10_alloc if (not al_num_eq(lo, 0)) else None) if al_num_eq(base, 10) else None)
             )
         )
         k = (1 if al_truthy(is_ptr_tag) else (2 if (al_num_eq(base, 12) and al_num_eq(lo, 0)) else (2 if al_num_eq(bk, 2) else (2 if (not al_num_eq(lo, 0)) else (2 if (al_truthy(bnfx) and (not al_num_eq(disp, 0))) else (1 if al_num_eq(bk, 1) else 3))))))
@@ -1982,10 +1976,6 @@ def xav_update_vkind_alu(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, 
         d = nth(2, ins)
         s = nth(3, ins)
         return (xav_vk_set(vk, d, xav_vk_join1(xav_vk_get(vk, d), xav_vk_get(vk, s))), rslots, xav_nfx_put(nfx, d, al_or(xav_nfx_p(nfx, d), lambda: xav_nfx_p(nfx, s))))
-    elif al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55):
-        return (xav_vk_set(xav_vk_set(xav_vk_set(vk, 1, 2), 6, 2), 7, 2), rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(nfx, 1), 6), 7))
-    elif al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
-        return (xav_vk_set(xav_vk_set(vk, 1, 2), 7, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 1), 7))
     elif al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64):
         r = nth(1, ins)
         k = (
@@ -1996,7 +1986,7 @@ def xav_update_vkind_alu(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, 
                 al_truthy(xav_nfx_p(nfx, r)))
             else 3
         )
-        return (xav_vk_set(xav_vk_set(vk, 0, k), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
+        return (xav_vk_set(xav_vk_set(vk, 0, k), 2, k), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
     elif al_equal(__xar_case_k, 104):
         return (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
     elif al_equal(__xar_case_k, 103):

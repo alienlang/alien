@@ -2833,7 +2833,7 @@ def xae_t12_hy_chk_vars(vs, smap, tpset, ctx: str):
     if (not pairp(vs)):
         return True
     elif pairp(head(vs)):
-        xae_t12_hy_chk_fields(xae_rewrite_fields_type_promote(tail(head(vs)), smap, tpset, None), smap, tpset, ctx)
+        xae_t12_hy_chk_fields(tail(head(vs)), smap, tpset, ctx)
         return xae_t12_hy_chk_vars(tail(vs), smap, tpset, ctx)
     else:
         return xae_t12_hy_chk_vars(tail(vs), smap, tpset, ctx)
@@ -3467,7 +3467,7 @@ def xae_t12_sc_push_vars(vs, env, stk, smap):
     if (not pairp(vs)):
         return stk
     elif pairp(head(vs)):
-        return xae_t12_sc_push_vars(tail(vs), env, xae_t12_sc_push_fields(xae_rewrite_fields_type_promote(tail(head(vs)), smap, tail(env), None), env, stk, smap), smap)
+        return xae_t12_sc_push_vars(tail(vs), env, xae_t12_sc_push_fields(tail(head(vs)), env, stk, smap), smap)
     else:
         return xae_t12_sc_push_vars(tail(vs), env, stk, smap)
 
@@ -3582,7 +3582,7 @@ def xae_t12_sc_chk_variants(vs, smap, tps):
     if (not pairp(vs)):
         return True
     elif pairp(head(vs)):
-        xae_t12_sc_chk_fields(xae_rewrite_fields_type_promote(tail(head(vs)), smap, tps, None), smap, tps)
+        xae_t12_sc_chk_fields(tail(head(vs)), smap, tps)
         return xae_t12_sc_chk_variants(tail(vs), smap, tps)
     else:
         return xae_t12_sc_chk_variants(tail(vs), smap, tps)

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 66 fns, 14 structs | 53 effectful]
+// [Alien pure view (cpp) | 65 fns, 14 structs | 52 effectful]
 // effects: spawn=8
 
 #include <any>
@@ -647,12 +647,7 @@ struct DynSupStop {
 };
 
 template <typename M = AlVal>
-struct DynSupChildLinked {
-  AlPid<M> cpid;
-};
-
-template <typename M = AlVal>
-using DynSupCmd = std::variant<DynSupStartChild<M>, DynSupTermChild<M>, DynSupWhichChildren<M>, DynSupStop<M>, DynSupChildLinked<M>>;
+using DynSupCmd = std::variant<DynSupStartChild<M>, DynSupTermChild<M>, DynSupWhichChildren<M>, DynSupStop<M>>;
 
 /// Supervisor bookkeeping: live children by id, children whose kill was not yet confirmed, and
 /// the restart timestamps inside the sliding intensity window.
@@ -952,29 +947,6 @@ template <typename R = AlVal>
   }
 }
 
-/// Consume a one-shot proxy's terminal DOWN so completed calls leave zero stale mail.
-// local
-// effects: !actors
-template <typename M = AlVal>
-[[nodiscard]] bool otp_await_down(AlPid<M> p) {
-  const auto xar_msg = al_recv_timeout(int64_t{1000}); // recv-match
-  if (al_is_null(xar_msg)) {
-    return false;
-  } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (al_is_pair(xar_m) &&
-      al_eq(al_head(xar_m), al_sym("down")) &&
-      (al_is_pair(al_tail(xar_m)) &&
-        (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
-      const auto from = al_head(al_tail(xar_m));
-      if (al_equal(from, p)) {
-        return true;
-      }
-    }
-    return false;
-  }
-}
-
 /// Wait in a call proxy for the reply, the server's exit (link or remote monitor), or the timeout.
 // local
 // effects: (!io !actors)
@@ -990,132 +962,78 @@ template <typename Q = AlVal, typename R = AlVal, typename K = AlVal>
   );
 }
 
-/// One-shot call proxy: sends the request before linking srv (so a send failure such as full
-/// mailbox or unserializable payload can never propagate an abnormal exit signal into srv),
-/// then watches srv through a removable link (or cancellable remote monitor) and forwards one outcome.
+/// One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
+/// forwards exactly one outcome to the caller, and exits so late replies are dropped with it.
 // local
 // effects: (!io !actors)
 template <typename Q = AlVal, typename R = AlVal, typename K = AlVal>
 [[nodiscard]] AlSym gen_call_proxy(AlPid<GenMsg<Q, R, K>> srv, Q req, int64_t ref, AlPid<GenReply<R>> caller, int64_t timeout_ms) {
   (void)(sup::trap_exit(true));
+  (void)(sup::link(srv));
   const AlPid<GenReply<R>> me = al_self();
-  if (!_x_acr_rt_pid_alive(srv)) {
+  const auto mref = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return int64_t{0};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("exit")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        const auto why = al_head(al_tail(al_tail(xar_m)));
+        if (al_equal(p, srv) && al_eq(why, al_sym("noproc"))) {
+          const auto m = al_monitor(srv);
+          if (al_is_int(m)) {
+            return al_fx_add(m, int64_t{0});
+          } else {
+            return int64_t{-1};
+          }
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (mref < int64_t{0}) {
     (void)(al_send(caller, GenCallFailed{ref}));
     return al_sym("noproc");
   } else {
     (void)(al_send(srv, GenCall{ref, me, req}));
-    (void)(sup::link(srv));
-    const auto early = [&]() -> AlVal {
-      const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
-      if (al_is_null(xar_msg)) {
-        return nullptr;
-      } else {
-        const auto xar_m = al_at_c<1>(xar_msg);
-        if (const auto* xar_v = al_get_if<GenCallReply>(xar_m)) {
-          const auto r2 = xar_v->ref;
-          const auto reply = xar_v->val;
-          if (r2 == ref) {
-            return al_cons(true, reply);
-          }
-        }
-        return nullptr;
-      }
-    }();
-    if (!al_is_null(early)) {
-      (void)(sup::unlink(srv));
-      (void)(al_send(caller, GenCallReply{ref, al_tail(early)}));
-      return al_sym("done");
+    const auto got = gen_proxy_wait(srv, ref, mref, timeout_ms);
+    if (mref > int64_t{0}) {
+      (void)(otp_demonitor(mref));
     } else {
-      const auto mref = [&]() -> AlVal {
-        const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
-        if (al_is_null(xar_msg)) {
-          return int64_t{0};
-        } else {
-          const auto xar_m = al_at_c<1>(xar_msg);
-          if (al_is_pair(xar_m) &&
-            al_eq(al_head(xar_m), al_sym("exit")) &&
-            (al_is_pair(al_tail(xar_m)) &&
-              (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
-            const auto p = al_head(al_tail(xar_m));
-            const auto why = al_head(al_tail(al_tail(xar_m)));
-            if (al_equal(p, srv) && al_eq(why, al_sym("noproc"))) {
-              const auto m = al_monitor(srv);
-              if (al_is_int(m)) {
-                return al_fx_add(m, int64_t{0});
-              } else {
-                return int64_t{-1};
-              }
-            }
-          }
-          return nullptr;
-        }
-      }();
-      if (mref < int64_t{0}) {
-        const auto late = [&]() -> AlVal {
-          const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
-          if (al_is_null(xar_msg)) {
-            return nullptr;
-          } else {
-            const auto xar_m = al_at_c<1>(xar_msg);
-            if (const auto* xar_v = al_get_if<GenCallReply>(xar_m)) {
-              const auto r2 = xar_v->ref;
-              const auto reply = xar_v->val;
-              if (r2 == ref) {
-                return al_cons(true, reply);
-              }
-            }
-            return nullptr;
-          }
-        }();
-        if (al_is_null(late)) {
-          (void)(al_send(caller, GenCallFailed{ref}));
-        } else {
-          (void)(al_send(caller, GenCallReply{ref, al_tail(late)}));
-        }
-        return al_sym("noproc");
-      } else {
-        const auto got = gen_proxy_wait(srv, ref, mref, timeout_ms);
-        if (mref > int64_t{0}) {
-          (void)(otp_demonitor(mref));
-        } else {
-          (void)(sup::unlink(srv));
-        }
-        if (al_is_null(got)) {
-          (void)(al_send(caller, GenCallFailed{ref}));
-        } else {
-          (void)(al_send(caller, GenCallReply{ref, al_tail(got)}));
-        }
-        return al_sym("done");
-      }
+      (void)(sup::unlink(srv));
     }
+    if (al_is_null(got)) {
+      (void)(al_send(caller, GenCallFailed{ref}));
+    } else {
+      (void)(al_send(caller, GenCallReply{ref, al_tail(got)}));
+    }
+    return al_sym("done");
   }
 }
 
-/// Synchronous call with crash fast-fail and timeout; a monitored one-shot proxy keeps the server's
-/// monitor list bounded, absorbs late replies, and fast-fails if sending the request fails.
+/// Synchronous call with crash fast-fail and timeout; a one-shot proxy keeps the server's monitor
+/// list bounded (no per-call monitor) and absorbs replies that arrive after the timeout.
 // effects: (!io !actors)
 template <typename Q = AlVal, typename R = AlVal, typename K = AlVal>
 [[nodiscard]] std::optional<R> gen_call(AlPid<GenMsg<Q, R, K>> srv, Q req, int64_t timeout_ms) {
-  if (!_x_acr_rt_pid_alive(srv)) {
-    return std::nullopt;
-  } else {
-    (void)(gen_flush_stale());
-    const AlPid<GenReply<R>> me = al_self();
-    const auto ref_2 = otp_fresh_ref();
-    const auto tms = al_if((timeout_ms < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return otp_clamp_ms(timeout_ms); });
-    const auto proxy = al_spawn([=]() -> AlVal {
-      return gen_call_proxy(srv, req, ref_2, me, tms);
-    }, nullptr);
-    (void)(al_monitor(proxy));
-    return recv_match_opt(
-      tms,
-      al_fx_add(tms, int64_t{2000}),
-      nullptr,
-      (GenCallReply{r2, reply})(al_sym(":when"), (r2 == ref_2), otp_await_down(proxy), reply),
-      GenCallFailed{r2}(al_sym(":when"), (r2 == ref_2), otp_await_down(proxy), nullptr),
-      (al_list(al_sym("down"), p, _))(al_sym(":when"), al_equal(p, proxy), nullptr)
-    );
-  }
+  (void)(gen_flush_stale());
+  const AlPid<GenReply<R>> me = al_self();
+  const auto ref_2 = otp_fresh_ref();
+  const auto tms = al_if((timeout_ms < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return otp_clamp_ms(timeout_ms); });
+  [[maybe_unused]] const auto _p_2 = al_spawn([=]() -> AlVal {
+    return gen_call_proxy(srv, req, ref_2, me, tms);
+  }, nullptr);
+  return recv_match_opt(
+    tms,
+    al_fx_add(tms, int64_t{2000}),
+    nullptr,
+    (GenCallReply{r2, reply})(al_sym(":when"), (r2 == ref_2), reply),
+    GenCallFailed{r2}(al_sym(":when"), (r2 == ref_2), nullptr)
+  );
 }
 
 /// Asynchronous fire-and-forget cast to a gen-server.
@@ -1210,34 +1128,17 @@ template <typename Q = AlVal, typename R = AlVal, typename K = AlVal>
   }
 }
 
-/// Spawn a child that links itself to the supervisor and confirms the link before running its body,
-/// preventing both spurious noproc reports on fast normal exit and unlinked ghost children if killed
-/// immediately after dyn-sup-start-child returns.
+/// Spawn a child that links itself to the supervisor before running its body, so a fast
+/// normal exit can never race the link into a spurious noproc crash report.
 // local
 // effects: (!actors !ef)
 template <typename M = AlVal, typename R = AlVal>
 [[nodiscard]] AlPid<M> dsup_spawn_child(AlPid<DynSupCmd<M>> sup_self, std::type_identity_t<std::function<R(AlSym)>> body, AlSym cid) {
   const AlPid<M> c = al_spawn([=]() -> AlVal {
     (void)(sup::link(sup_self));
-    {
-      const AlPid<M> me = al_self();
-      (void)(al_send(sup_self, DynSupChildLinked{me}));
-    }
     return body(cid);
   }, nullptr);
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
-    return c;
-  } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<DynSupChildLinked>(xar_m)) {
-      const auto p = xar_v->cpid;
-      if (al_equal(p, c)) {
-        return c;
-      }
-    }
-    return {};
-  }
+  return c;
 }
 
 /// Await 'down for every pid in the map until the shared deadline; returns the pids still alive.
@@ -2004,119 +1905,52 @@ template <typename A = AlVal, typename R = AlVal>
   );
 }
 
-/// One-shot submit proxy: sends TpSubmit before linking pool (so a send failure cannot propagate an
-/// abnormal exit into pool), then watches pool via a removable link or remote monitor.
+/// One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
+/// crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
 // local
 // effects: (!io !actors)
 template <typename A = AlVal, typename R = AlVal>
 [[nodiscard]] AlSym tp_submit_proxy(AlPid<TaskPoolCmd<A, R>> pool, A arg, int64_t ref, int64_t dl, AlPid<TaskPoolReply<R>> caller, int64_t timeout_ms) {
   (void)(sup::trap_exit(true));
+  (void)(sup::link(pool));
   const AlPid<TaskPoolReply<R>> me = al_self();
-  if (!_x_acr_rt_pid_alive(pool)) {
+  const auto mref = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return int64_t{0};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("exit")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        const auto why = al_head(al_tail(al_tail(xar_m)));
+        if (al_equal(p, pool) && al_eq(why, al_sym("noproc"))) {
+          const auto m = al_monitor(pool);
+          if (al_is_int(m)) {
+            return al_fx_add(m, int64_t{0});
+          } else {
+            return int64_t{-1};
+          }
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (mref < int64_t{0}) {
     (void)(al_send(caller, TpError{ref}));
     return al_sym("noproc");
   } else {
     (void)(al_send(pool, TpSubmit{ref, me, arg, dl}));
-    (void)(sup::link(pool));
-    const auto early = [&]() -> AlVal {
-      const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
-      if (al_is_null(xar_msg)) {
-        return nullptr;
-      } else {
-        const auto xar_m = al_at_c<1>(xar_msg);
-        if (const auto* xar_v = al_get_if<TpResult>(xar_m)) {
-          const auto r2 = xar_v->ref;
-          const auto result = xar_v->val;
-          if (r2 == ref) {
-            return TpResult{ref, result};
-          }
-        }
-        if (const auto* xar_v = al_get_if<TpError>(xar_m)) {
-          const auto r2 = xar_v->ref;
-          if (r2 == ref) {
-            return TpError{ref};
-          }
-        }
-        if (const auto* xar_v = al_get_if<TpFull>(xar_m)) {
-          const auto r2 = xar_v->ref;
-          if (r2 == ref) {
-            return TpFull{ref};
-          }
-        }
-        return nullptr;
-      }
-    }();
-    if (!al_is_null(early)) {
-      (void)(sup::unlink(pool));
-      (void)(al_send(caller, early));
-      return al_sym("done");
+    const auto rep = tp_proxy_wait(pool, ref, mref, timeout_ms);
+    if (mref > int64_t{0}) {
+      (void)(otp_demonitor(mref));
     } else {
-      const auto mref = [&]() -> AlVal {
-        const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
-        if (al_is_null(xar_msg)) {
-          return int64_t{0};
-        } else {
-          const auto xar_m = al_at_c<1>(xar_msg);
-          if (al_is_pair(xar_m) &&
-            al_eq(al_head(xar_m), al_sym("exit")) &&
-            (al_is_pair(al_tail(xar_m)) &&
-              (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
-            const auto p = al_head(al_tail(xar_m));
-            const auto why = al_head(al_tail(al_tail(xar_m)));
-            if (al_equal(p, pool) && al_eq(why, al_sym("noproc"))) {
-              const auto m = al_monitor(pool);
-              if (al_is_int(m)) {
-                return al_fx_add(m, int64_t{0});
-              } else {
-                return int64_t{-1};
-              }
-            }
-          }
-          return nullptr;
-        }
-      }();
-      if (mref < int64_t{0}) {
-        const auto late = [&]() -> AlVal {
-          const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
-          if (al_is_null(xar_msg)) {
-            return TpError{ref};
-          } else {
-            const auto xar_m = al_at_c<1>(xar_msg);
-            if (const auto* xar_v = al_get_if<TpResult>(xar_m)) {
-              const auto r2 = xar_v->ref;
-              const auto result = xar_v->val;
-              if (r2 == ref) {
-                return TpResult{ref, result};
-              }
-            }
-            if (const auto* xar_v = al_get_if<TpError>(xar_m)) {
-              const auto r2 = xar_v->ref;
-              if (r2 == ref) {
-                return TpError{ref};
-              }
-            }
-            if (const auto* xar_v = al_get_if<TpFull>(xar_m)) {
-              const auto r2 = xar_v->ref;
-              if (r2 == ref) {
-                return TpFull{ref};
-              }
-            }
-            return nullptr;
-          }
-        }();
-        (void)(al_send(caller, late));
-        return al_sym("noproc");
-      } else {
-        const auto rep = tp_proxy_wait(pool, ref, mref, timeout_ms);
-        if (mref > int64_t{0}) {
-          (void)(otp_demonitor(mref));
-        } else {
-          (void)(sup::unlink(pool));
-        }
-        (void)(al_send(caller, rep));
-        return al_sym("done");
-      }
+      (void)(sup::unlink(pool));
     }
+    (void)(al_send(caller, rep));
+    return al_sym("done");
   }
 }
 
@@ -2133,18 +1967,16 @@ template <typename A = AlVal, typename R = AlVal>
     const auto ref_2 = otp_fresh_ref();
     const auto tms = al_if((timeout_ms < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return otp_clamp_ms(timeout_ms); });
     const auto dl = al_if((tms < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(al_sys_time_ns(), al_fx_mul(tms, int64_t{1000000})); });
-    const auto proxy = al_spawn([=]() -> AlVal {
+    [[maybe_unused]] const auto _p_2 = al_spawn([=]() -> AlVal {
       return tp_submit_proxy(pool, arg, ref_2, dl, me, tms);
     }, nullptr);
-    (void)(al_monitor(proxy));
     return recv_match_opt(
       tms,
       al_fx_add(tms, int64_t{2000}),
       nullptr,
-      (TpResult{r2, result})(al_sym(":when"), (r2 == ref_2), otp_await_down(proxy), result),
-      TpError{r2}(al_sym(":when"), (r2 == ref_2), otp_await_down(proxy), nullptr),
-      TpFull{r2}(al_sym(":when"), (r2 == ref_2), otp_await_down(proxy), nullptr),
-      (al_list(al_sym("down"), p, _))(al_sym(":when"), al_equal(p, proxy), nullptr)
+      (TpResult{r2, result})(al_sym(":when"), (r2 == ref_2), result),
+      TpError{r2}(al_sym(":when"), (r2 == ref_2), nullptr),
+      TpFull{r2}(al_sym(":when"), (r2 == ref_2), nullptr)
     );
   }
 }

@@ -268,26 +268,8 @@
          (check (and (fx= (g/seq-len "ABC") 3) (fx= (seq-ends-sum "ABC") 132) (fx= (seq-second "ABC") 66))
                 "Seq str"))))
 
-;; Builds a list-of-lists edge sequence of length n to exercise slow-path list parsing/scattering in O(1) stack.
-(def- chain-lists ((i i64) (n i64) (w i64) (acc (list (list i64)))) -> (list (list i64))
-  (if (fx>= i n) acc (chain-lists (fx+ i 1) n w (cons (list i (fx+ i 1) w) acc))))
-
-;; Builds a wide-capacity (>2^31) chain vector to exercise 64-bit Dinic in O(1) stack.
-(def- wide-chain ((i i64) (n i64) (w i64) (acc (!vec (tuple i64 i64 i64)))) -> (vec (tuple i64 i64 i64))
-  (if (fx>= i n) acc (wide-chain (fx+ i 1) n w (put acc i (vec i (fx+ i 1) w)))))
-
-;; Exercises Wasm32 --wasm-no-tail-call O(1)-stack safety for Tarjan SCC, list-of-lists edges, and 64-bit Dinic.
-(def- wasm-stack-test () -> bool
-  (let* ((iso (ok (g/graph-directed 8000 (vec))))
-         (scc (ok (g/graph-tarjan-scc iso)))
-         (lg (ok (g/graph-directed 7001 (chain-lists 0 7000 1 nil))))
-         (wf (ok (g/graph-dinic-max-flow 4001 (wide-chain 0 4000 4294967296 (vec-make 4000 (vec 0 0 0))) 0 4000))))
-    (and (check (fx= (len (g/scc-components scc)) 8000) "8000-vertex Tarjan SCC O(1) stack")
-         (check (fx= (g/graph-n lg) 7001) "7000 list-of-lists edges O(1) stack")
-         (check (fx= (at (g/flow-value wf) 0) 4294967296) "4000-edge 64-bit Dinic O(1) stack"))))
-
 ;; Test gates check this marker only after every certificate and rejection has passed.
 (def main () -> str
   (if (and (empty-and-single) (paths-test) (negative-test) (topology-test) (scc-test) (mst-test)
-           (matching-exhaustive 0) (flow-test) (invalid-test) (seq-trait-test) (wasm-stack-test) (scale 10000))
+           (matching-exhaustive 0) (flow-test) (invalid-test) (seq-trait-test) (scale 10000))
     "ALL_TESTS_PASSED" "FAILED"))

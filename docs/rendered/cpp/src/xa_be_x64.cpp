@@ -1457,6 +1457,7 @@ template <typename Tk = AlVal, typename Tv = AlVal>
       {
         if (al_equal(rt_name, "rt_b_reverse") ||
           al_equal(rt_name, "rt_b_read_file") ||
+          al_equal(rt_name, "rt_b_sys_random_bytes") ||
           al_equal(rt_name, "rt_b_recv_timeout") ||
           al_equal(rt_name, "rt_b_recv_deadline") ||
           al_equal(rt_name, "rt_b_recv_mbox_raw") ||
@@ -1490,7 +1491,6 @@ template <typename Tk = AlVal, typename Tv = AlVal>
           al_equal(rt_name, "rt_b_sys_mkdir") ||
           al_equal(rt_name, "rt_b_sys_unlink") ||
           al_equal(rt_name, "rt_b_sys_readdir") ||
-          al_equal(rt_name, "rt_b_sys_random_bytes") ||
           al_equal(rt_name, "rt_b_slice_to_string") ||
           al_equal(rt_name, "rt_b_slice_to_symbol") ||
           al_equal(rt_name, "rt_b_shm_ring_attach") ||
@@ -5448,9 +5448,7 @@ template <typename A = AlVal>
     const auto insts = xa_air_blk_insts(blk);
     const auto ni = xa_air_v_ninsts(insts);
     const auto cold_seed = (csp_off | [&]() -> AlVal {
-      if (al_is_pair(battrs) &&
-        (al_truthy(xa_air_v_has_attr_p(battrs, "cold")) ||
-          al_truthy(xa_air_v_has_attr_p(battrs, "pwf-cold")))) {
+      if (al_is_pair(battrs) && al_truthy(xa_air_v_has_attr_p(battrs, "cold"))) {
         return int64_t{1024};
       } else if (i == int64_t{0}) {
         return int64_t{2048};

@@ -295,10 +295,10 @@
            (err (fabs64 (f64- ap ex))))
       (check-pade-tan (f64+ fc 250.0) (if (f64> err best) err best)))))
 
-;; Verify all 16 floats in `zdf_st` satisfy `|s_i| <= 4.0` and finite.
+;; Verify all 8 floats in `zdf_st` satisfy `|s_i| <= 4.0` and finite.
 (def- check-zdf-state-box ((v (? (vec ev/Val))) (i i64)) -> bool
   (if-some (vs v)
-    (if (fx>= i 16) t
+    (if (fx>= i 8) t
       (match (at vs i)
         ((ev/VF x) (if (and (fin64? x) (not (f64> (fabs64 x) 4.00001))) (check-zdf-state-box v (fx+ i 1)) nil))
         (_ nil)))

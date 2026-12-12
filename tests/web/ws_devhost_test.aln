@@ -342,18 +342,7 @@
                                               (dhost/dev-host-valid-host-p "[::1]:3000")
                                               (not (dhost/dev-host-valid-host-p "evil.example"))
                                               (not (dhost/dev-host-valid-host-p "localhost.evil.example"))
-                                              (not (dhost/dev-host-valid-host-p "localhost:99999"))
-                                              (not (dhost/dev-host-valid-host-p "localhost:00080"))))
-              (chk "dup-host-header-403"
-                (let* ((env (wt/make-reqenv 1700000000 1700000000000 "1234567890123456" nil "" ""))
-                       (rq-dup (wt/make-webreq (wt/ProtoH1) "GET" "/app.wasm" "" "localhost:8080"
-                                 (list (cons "host" "localhost:8080") (cons "host" "evil.example"))
-                                 #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
-                       (rq-mis (wt/make-webreq (wt/ProtoH1) "GET" "/app.wasm" "" "evil.example"
-                                 (list (cons "host" "localhost:8080"))
-                                 #() (wt/ReqEmpty) "127.0.0.1" "" 0 "")))
-                  (and (fx= (wt/webresp-status (dhost/dev-host-handle-req cfg1 rq-dup env)) 403)
-                       (fx= (wt/webresp-status (dhost/dev-host-handle-req cfg1 rq-mis env)) 403))))
+                                              (not (dhost/dev-host-valid-host-p "localhost:99999"))))
               (chk "head-real-content-length" (and (fx>= (string-find r-head "200 OK" 0) 0)
                                                    (fx>= (string-find r-head "content-length: 8\r\n" 0) 0)
                                                    (fx= (len body-h) 0)

@@ -2119,8 +2119,7 @@ func xavCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ localL
                             xavStrEndsWithP(lbl, "_body") ||
                             xavStrEndsWithP(lbl, "_ret") ||
                             xavIsTgSublabelP(lbl)) &&
-                        !(lbl == fnName ||
-                            lbl == fnName + "$u" ||
+                        !(lbl == fnName + "$u" ||
                             lbl == fnName + "_body" ||
                             lbl == fnName + "_ret" ||
                             xavStrStartsWithP(lbl, fnName + "_tg"))) {

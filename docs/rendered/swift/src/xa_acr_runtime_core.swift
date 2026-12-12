@@ -4267,16 +4267,12 @@ private func xaAcrRtCoreRunqueuePop() -> Any? {
                                 "or",
                                 ["==", "stc", 0],
                                 [
-                                    "and",
-                                    [
-                                        "<=",
-                                        ["load-acq", "i64", ["i64->ptr", ["+", "stc", 128064]], 0],
-                                        ["load-acq", "i64", ["i64->ptr", ["+", "stc", 127936]], 0]
-                                    ],
-                                    ["==", ["load-acq", "i64", ["i64->ptr", ["+", "stc", 130304]], 0], 0]
+                                    "<=",
+                                    ["load-acq", "i64", ["i64->ptr", ["+", "stc", 128064]], 0],
+                                    ["load-acq", "i64", ["i64->ptr", ["+", "stc", 127936]], 0]
                                 ]
                             ],
-                            ["xadd", "i64", ["i64->ptr", "w"], 160, 1]
+                            ["store-rel", "i64", ["i64->ptr", "w"], 160, ["+", ["load", "i64", ["i64->ptr", "w"], 160], 1]]
                         ]
                     ]
                 ]
@@ -4413,30 +4409,11 @@ private func xaAcrRtCorePeerWake() -> Any? {
             ],
             [
                 "let",
-                [["cl_q", "i64", 0], ["stc_q", "i64", ["load-acq", "i64", ["i64->ptr", "skip_w"], 48]]],
+                [["cl_q", "i64", 0]],
                 xaAcrClLenSetForm("skip_w", "cl_q"),
                 [
                     "let",
-                    [
-                        [
-                            "ql",
-                            "i64",
-                            [
-                                "+",
-                                ["+", ["load-acq", "i64", ["i64->ptr", "skip_w"], 152], "cl_q"],
-                                [
-                                    "if",
-                                    [
-                                        "and",
-                                        ["!=", "stc_q", 0],
-                                        ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "stc_q", 130304]], 0], 0]
-                                    ],
-                                    1,
-                                    0
-                                ]
-                            ]
-                        ]
-                    ],
+                    [["ql", "i64", ["+", ["load-acq", "i64", ["i64->ptr", "skip_w"], 152], "cl_q"]]],
                     ["if", ["<=", "ql", 0], ["ret"]],
                     [
                         "if",
@@ -4478,11 +4455,7 @@ private func xaAcrRtCorePeerWake() -> Any? {
                     ["fence"],
                     [
                         "if",
-                        [
-                            "and",
-                            ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_nappers"]], 0], 0],
-                            ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0]
-                        ],
+                        ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
                         ["tailcall", "rt_acr_signal_sleeping_peer", "w"]
                     ],
                     ["if", ["<=", "ql", 1], ["ret"]],
@@ -4530,15 +4503,7 @@ private func xaAcrRtCorePeerWake() -> Any? {
                         [["peer", "i64", ["+", "warr", ["*", "k", 192]]]],
                         [
                             "if",
-                            [
-                                "and",
-                                ["!=", "peer", "w"],
-                                [
-                                    "or",
-                                    ["!=", ["load-acq", "i64", ["i64->ptr", "peer"], 80], 0],
-                                    ["!=", ["load-acq", "i64", ["i64->ptr", "peer"], 152], 0]
-                                ]
-                            ],
+                            ["and", ["!=", "peer", "w"], ["!=", ["load-acq", "i64", ["i64->ptr", "peer"], 80], 0]],
                             ["ret", 1]
                         ]
                     ],
@@ -4665,21 +4630,7 @@ private func xaAcrRtCoreSteal() -> Any? {
                                     ]
                                 ],
                                 ["v_cl", "i64", ["if", [">", "v_cl0", 0], "v_cl0", 0]],
-                                [
-                                    "v_inb",
-                                    "i64",
-                                    [
-                                        "if",
-                                        [
-                                            "and",
-                                            ["!=", "v_stc", 0],
-                                            ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "v_stc", 130304]], 0], 0]
-                                        ],
-                                        1,
-                                        0
-                                    ]
-                                ],
-                                ["vlen", "i64", ["+", ["+", "v_cl", "v_inb"], ["load-acq", "i64", ["i64->ptr", "victim"], 152]]],
+                                ["vlen", "i64", ["+", "v_cl", ["load-acq", "i64", ["i64->ptr", "victim"], 152]]],
                                 ["vrn_h", "i64", ["if", [">", "vlen", 0], 0, ["load-acq", "i64", ["i64->ptr", "victim"], 80]]],
                                 ["snap", "i64", ["+", ["+", "stc", 114688], ["shl", ["and", "vid", 255], 4]]],
                                 ["go", "i64", ["if", [">=", "vlen", 256], 1, 0]]
@@ -4737,15 +4688,6 @@ private func xaAcrRtCoreSteal() -> Any? {
                                 "if",
                                 ["and", ["!=", "go", 0], [">", "v_cl", 0], ["!=", "v_stc", 0]],
                                 xaAcrClStealVictimForm("w", "wid", "victim", "v_stc", "v_cl", "snap")
-                            ],
-                            [
-                                "if",
-                                ["and", ["!=", "go", 0], ["!=", "v_inb", 0], ["!=", "v_stc", 0]],
-                                [
-                                    "let",
-                                    [["isa", "i64", ["call", "rt_acr_inbox_steal", "w", "wid", "victim", "v_stc", "snap"]]],
-                                    ["if", ["!=", "isa", 0], ["ret", "isa"]]
-                                ]
                             ],
                             [
                                 "if",
@@ -5003,41 +4945,26 @@ private func xaAcrRtCoreIoWake() -> Any? {
                     ],
                     ["if", ["or", ["<", "wid", 0], [">=", "wid", "nsh"]], ["ret", 0]],
                     [
-                        "let",
-                        [["sh", "i64", ["+", "shs", ["shl", "wid", 7]]]],
-                        ["if", [">", ["load-acq", "i64", ["i64->ptr", "sh"], 32], 0], ["ret", 1]],
-                        ["if", ["==", ["load-acq", "i64", ["i64->ptr", "sh"], 48], 0], ["ret", 0]],
+                        "let*",
                         [
-                            "if",
-                            ["!=", ["xchg", "i64", ["i64->ptr", "sh"], 0, 1], 0],
-                            ["call-void", "rt_spin_lock", "sh"]
+                            ["sh", "i64", ["+", "shs", ["shl", "wid", 7]]],
+                            ["r", "i64", ["load-acq", "i64", ["i64->ptr", "sh"], 48]]
                         ],
+                        ["if", [">", ["load-acq", "i64", ["i64->ptr", "sh"], 32], 0], ["ret", 1]],
+                        ["if", ["==", "r", 0], ["ret", 0]],
                         [
-                            "let*",
+                            "ret",
                             [
-                                ["r", "i64", ["load", "i64", ["i64->ptr", "sh"], 48]],
+                                "if",
                                 [
-                                    "act",
-                                    "i64",
-                                    [
-                                        "if",
-                                        [
-                                            "and",
-                                            ["!=", "r", 0],
-                                            [
-                                                "or",
-                                                ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 232], 0],
-                                                ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 392], 0],
-                                                ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 216], 0]
-                                            ]
-                                        ],
-                                        1,
-                                        0
-                                    ]
-                                ]
-                            ],
-                            ["store-rel", "i64", ["i64->ptr", "sh"], 0, 0],
-                            ["ret", "act"]
+                                    "or",
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 232], 0],
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 392], 0],
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 216], 0]
+                                ],
+                                1,
+                                0
+                            ]
                         ]
                     ]
                 ]
@@ -5459,7 +5386,13 @@ private func xaAcrRtCoreCapPool() -> Any? {
                             "progn",
                             ["store", "i64", ["i64->ptr", "fp"], 0, ["load", "i64", ["i64->ptr", "hd"], 0]],
                             ["store", "i64", ["i64->ptr", "cp"], 0, ["-", ["load", "i64", ["i64->ptr", "cp"], 0], 1]],
-                            ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0, 1],
+                            [
+                                "store-rel",
+                                "i64",
+                                ["i64->ptr", ["sym-addr", "acr_cap_act"]],
+                                0,
+                                ["+", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0], 1]
+                            ],
                             ["call-void", "rt_spin_unlock", "lk"],
                             ["ret", "hd"]
                         ]
@@ -5516,7 +5449,6 @@ private func xaAcrRtCoreCapPool() -> Any? {
                                             ["store", "i64", ["i64->ptr", "base"], 0, ["load", "i64", ["i64->ptr", "mslot"], 0]],
                                             ["store", "i64", ["i64->ptr", "mslot"], 0, "base"],
                                             ["store", "i64", ["i64->ptr", "mslot"], 8, ["+", "cnt", 1]],
-                                            ["if", ["==", "cnt", 4], ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0, 1]],
                                             ["ret"]
                                         ]
                                     ]
@@ -5545,7 +5477,13 @@ private func xaAcrRtCoreCapPool() -> Any? {
                                         ["store", "i64", ["i64->ptr", "base"], 0, ["load", "i64", ["i64->ptr", "fp"], 0]],
                                         ["store", "i64", ["i64->ptr", "fp"], 0, "base"],
                                         ["store", "i64", ["i64->ptr", "cp"], 0, ["+", "gcnt", 1]],
-                                        ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0, 1],
+                                        [
+                                            "store-rel",
+                                            "i64",
+                                            ["i64->ptr", ["sym-addr", "acr_cap_act"]],
+                                            0,
+                                            ["+", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0], 1]
+                                        ],
                                         ["call-void", "rt_spin_unlock", "lk"],
                                         ["ret"]
                                     ]
@@ -5584,7 +5522,7 @@ private func xaAcrRtCoreCapPool() -> Any? {
                         ["<=", ["load", "i64", ["i64->ptr", "mslot"], 8], "keep"],
                         ["<=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_cap_cnt"]], 0], "keep"]
                     ],
-                    ["ret"]
+                    ["progn", ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_trim_ns"]], 0, 0], ["ret"]]
                 ],
                 ["if", ["and", [">", "keep", 0], ["==", ["call", "rt_acr_cap_trim_ready"], 0]], ["ret"]],
                 [
@@ -5664,6 +5602,16 @@ private func xaAcrRtCoreCapPool() -> Any? {
                                 ]
                             ]
                         ]
+                    ],
+                    [
+                        "if",
+                        [
+                            "and",
+                            [">", "keep", 0],
+                            ["<=", ["load-acq", "i64", ["i64->ptr", "cp"], 0], "keep"],
+                            ["<=", ["load", "i64", ["i64->ptr", "mslot"], 8], "keep"]
+                        ],
+                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_trim_ns"]], 0, 0]
                     ]
                 ],
                 ["ret"]

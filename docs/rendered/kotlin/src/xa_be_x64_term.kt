@@ -3780,9 +3780,7 @@ private fun xaBeX64NegErrStubP(blk: Any?): Any? {
 // True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub.
 private fun xaBeX64BaseColdP(bid: Any?, blk: Any?, bjoinM: Any?): Any? {
     return (!(bid == 0L) &&
-        ((pairp(xaAirBlkAttrs(blk)) &&
-                (xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != null ||
-                    xaAirVHasAttrP(xaAirBlkAttrs(blk), "pwf-cold") != null)) ||
+        ((pairp(xaAirBlkAttrs(blk)) && xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != null) ||
             (bjoinM != null && bjoinM.containsKey(xaAirBlkName(blk))) ||
             xaBeX64NegErrStubP(blk) != null))
 }

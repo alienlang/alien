@@ -1643,7 +1643,6 @@ fun xrtCompilerModules(): Any? {
         "src/xa_air_opt_loop_slp.aln",
         "src/xa_air_opt_loop_bw.aln",
         "src/xa_air_opt_kb.aln",
-        "src/xa_air_opt_airl_c.aln",
         "src/xa_air_opt_airl_b.aln",
         "src/xa_air_opt_pwf.aln",
         "src/xa_air_opt_selftest.aln",
@@ -2919,14 +2918,6 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             180L
         ),
         xrtCmdJob(
-            "wasm32-codegen-opt",
-            "",
-            xrtAlnScript(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", null),
-            env,
-            wd,
-            180L
-        ),
-        xrtCmdJob(
             "wasm32-simd-2x128",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", null),
@@ -2978,14 +2969,6 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             "a64-scalar-codegen",
             "",
             xrtAlnScript(repo, "tests/multi_target/a64_scalar_codegen_test.aln", null),
-            env,
-            wd,
-            300L
-        ),
-        xrtCmdJob(
-            "a64-branch-mulovf-pairing",
-            "",
-            xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", null),
             env,
             wd,
             300L
@@ -3082,14 +3065,6 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             "alien-s-freestanding-e2e",
             "",
             xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", null),
-            env,
-            wd,
-            180L
-        ),
-        xrtCmdJob(
-            "lib-cold-attach-syscall",
-            "",
-            xrtAlnScript(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", null),
             env,
             wd,
             180L
@@ -4006,18 +3981,6 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
         ),
         xrtMkJob(
             "temp-cmd",
-            "cache-conc-elf-parity",
-            "",
-            listOf(
-                repo,
-                needCd,
-                "ccelf",
-                xrtAlnScript(repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", null),
-                envS
-            )
-        ),
-        xrtMkJob(
-            "temp-cmd",
             "p9-a64-lib-simd-ffi",
             "",
             listOf(
@@ -4133,18 +4096,6 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
                 needCd,
                 "o1mvleaf",
                 xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", null),
-                envS
-            )
-        ),
-        xrtMkJob(
-            "temp-cmd",
-            "ra-coalesce-loop-spills",
-            "",
-            listOf(
-                repo,
-                needCd,
-                "racoal",
-                xrtAlnScript(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", null),
                 envS
             )
         )

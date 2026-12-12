@@ -8,9 +8,9 @@
 (module audio_rt.emit_x64_ops
   (export
     SCR-G0 SCR-G1 SCR-G2 SCR-V0 SCR-V1 PIN-ABS32 PIN-SPAN32
-    MemSrc MSNone MSRip MSDisp MSSib
+    MemSrc MSNone MSRip MSDisp
     emit-safe-f32 emit-safe-f32-w emit-fbin emit-fbin-w emit-fbin-mem emit-fbin-mem-w
-    emit-fma emit-fma-w emit-fma-mem emit-fma-mem-w emit-fma-mem-tri emit-fnma-w emit-fnma-mem-w emit-fun emit-fun-w
+    emit-fma emit-fma-w emit-fma-mem emit-fma-mem-w emit-fun emit-fun-w
     emit-guard emit-guard-w emit-guard-zero emit-guard-zero-w emit-guard-mem emit-guard-mem-w
     emit-fcmp emit-fcmp-w emit-fcmp-xmm emit-fcmp-xmm-w emit-fcmp-mem emit-fcmp-mem-w
     emit-ibin emit-iun emit-icmp
@@ -20,26 +20,18 @@
     emit-splat emit-splat-w emit-extract emit-insert emit-hadd
     stmts-eval-depth const-zero-p const-finite-nz-p expr-non-nan-p expr-in-i32-range-p
     nn-update-var icmp-to-cc
-    stmts-collect-twos stmts-collect-nn step-outs-non-nan zero-guard-f32-p expr-has-div-p
-    emit-mov-f32 emit-mov-f64 emit-v4-const-w emit-v4-const emit-pin-vconsts-for emit-bcast-ymm-regs
-    pow2-sh iexpr-g0-safe-p emit-iadd32 expr-ty simple-leaf-p ivar-reg
-    ix-nonneg-p peel-ix-rec emit-clamp-gpr
-    reserved-ib-name-p iexpr-bounds expr-i32-bounds stmts-collect-ib loop-exit-ib simplify-iexpr iexpr-key ix-peel-const match-pack4-load collect-for-cse
-    const-icmp-val stmts-has-for-p build-reg-info prune-ixc peel-sib-scale stmts-uses-xvar-p
-    stmts-mutated-vars drop-vars-from-cse
-    ty-slot-bytes ty-vmov-kind emit-load-memsrc-w delay-after-c-p sched-free emit-hoist-kconsts filter-evict-regs)
+    stmts-collect-twos stmts-collect-nn step-outs-non-nan zero-guard-f32-p expr-has-div-p)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.x64_enc :as enc)
   (import audio_rt.x64_regalloc :as ra)
 
-  ;; Memory operand source for direct VEX memory-folding (`[rip + sym]`, `[base + disp]`, or `[base + idx*sc + disp]`).
+  ;; Memory operand source for direct VEX memory-folding (`[rip + sym]` or `[base + disp]`).
   (data MemSrc
     (MSNone)
     (MSRip (sym str))
-    (MSDisp (base i64) (disp i64))
-    (MSSib (base i64) (idx i64) (sc i64) (disp i64)))
+    (MSDisp (base i64) (disp i64)))
 
   ;; Leaf GPR scratch registers (`RAX=0, RCX=1, RDX=2`).
   (def SCR-G0 () -> i64 0)
@@ -128,7 +120,6 @@
       (match m
         ((MSRip sym) (enc/x-vfp-rip b pp opc dst s1 sym))
         ((MSDisp base disp) (enc/x-vfp-rm b pp opc dst s1 base disp))
-        ((MSSib base idx sc disp) (enc/x-vfp-rsib b pp opc dst s1 base idx sc disp))
         (_ b))))
 
   ;; Emit float binary op with memory operand and optional 256-bit YMM (`wide-p=t` on `TF32x4`).
@@ -140,7 +131,6 @@
         (match m
           ((MSRip sym) (enc/x-vfp256-rip b 0 opc dst s1 sym))
           ((MSDisp base disp) (enc/x-vfp256-rm b 0 opc dst s1 base disp))
-          ((MSSib base idx sc disp) (enc/x-vfp256-rsib b 0 opc dst s1 base idx sc disp))
           (_ b)))
       (emit-fbin-mem b op ty dst s1 m)))
 
@@ -174,31 +164,6 @@
            (enc/x-vmov256-rr (enc/x-vfma256-rr (enc/x-vmov256-rr b t1 rc) 184 t1 ra rb) dst t1))))
       (emit-fma b ty dst ra rb rc)))
 
-  ;; Emit VEX FMA/FNMA with one memory operand when two register operands `r1`, `r2` are already evaluated.
-  ;; `is-c-mem`: `t` -> `r1 * r2 + m` (`213`, swapping `r1`/`r2` only when `comm-p`); `nil` -> `r1 * m + r2` (`231`/`132`).
-  (def emit-fma-mem-tri ((b enc/X64Buf) (ty ir/Ty) (neg-p bool) (wp bool) (is-c-mem bool) (comm-p bool)
-                         (dst i64) (r1 i64) (r2 i64) (m MemSrc)) -> enc/X64Buf
-    (let* ((w (and wp (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))))
-           (mv
-             (lambda ((bx enc/X64Buf) (d i64) (s i64)) -> enc/X64Buf
-               (cond
-                 ((fx= d s) bx)
-                 (w (enc/x-vmov256-rr bx d s))
-                 (t (enc/x-vmov-rr bx d s)))))
-           (em (lambda ((bx enc/X64Buf) (kd i64) (d i64) (s1 i64)) -> enc/X64Buf
-                 (if neg-p (emit-fnma-mem-w bx ty kd d s1 m wp) (emit-fma-mem-w bx ty kd d s1 m wp)))))
-      (cond
-        (is-c-mem
-         (cond
-           ((and (fx= dst r1) (not (fx= dst r2))) (funcall em b 213 dst r2))
-           ((and comm-p (fx= dst r2) (not (fx= dst r1))) (funcall em b 213 dst r1))
-           ((not (fx= dst r2)) (funcall em (funcall mv b dst r1) 213 dst r2))
-           (t (let ((t1 (SCR-V1))) (funcall mv (funcall em (funcall mv b t1 r1) 213 t1 r2) dst t1)))))
-        ((and (fx= dst r2) (not (fx= dst r1))) (funcall em b 231 dst r1))
-        ((and (fx= dst r1) (not (fx= dst r2))) (funcall em b 132 dst r2))
-        ((not (fx= dst r1)) (funcall em (funcall mv b dst r2) 231 dst r1))
-        (t (let ((t1 (SCR-V1))) (funcall mv (funcall em (funcall mv b t1 r2) 231 t1 r1) dst t1))))))
-
   ;; Emit FMA3 with direct memory `rm` operand (`kind` in `{132, 213, 231}`).
   (def emit-fma-mem ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
     (let* ((is-s (equal ty (ir/TF32)))
@@ -208,7 +173,6 @@
       (match m
         ((MSRip sym) (enc/x-vfma-rip b opc dst s1 sym))
         ((MSDisp base disp) (enc/x-vfma-rm b opc dst s1 base disp))
-        ((MSSib base idx sc disp) (enc/x-vfma-rsib b opc dst s1 base idx sc disp))
         (_ b))))
 
   ;; Emit FMA3 memory operand with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
@@ -218,54 +182,8 @@
         (match m
           ((MSRip sym) (enc/x-vfma256-rip b opc dst s1 sym))
           ((MSDisp base disp) (enc/x-vfma256-rm b opc dst s1 base disp))
-          ((MSSib base idx sc disp) (enc/x-vfma256-rsib b opc dst s1 base idx sc disp))
           (_ b)))
       (emit-fma-mem b ty kind dst s1 m)))
-
-  ;; Emit hardware negated FMA3 `-(ra * rb) + rc -> dst` (`vfnmadd{132,213,231}{ps,ss}`, optional 256-bit YMM).
-  (def emit-fnma-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (cond
-        ((and (fx= dst rc) (not (fx= dst ra)) (not (fx= dst rb))) (enc/x-vfma256-rr b 188 dst ra rb))
-        ((and (fx= dst ra) (not (fx= dst rb)) (not (fx= dst rc))) (enc/x-vfma256-rr b 156 dst rc rb))
-        ((and (fx= dst rb) (not (fx= dst ra)) (not (fx= dst rc))) (enc/x-vfma256-rr b 172 dst ra rc))
-        ((and (not (fx= dst ra)) (not (fx= dst rb)))
-         (enc/x-vfma256-rr (enc/x-vmov256-rr b dst rc) 188 dst ra rb))
-        (t
-         (let ((t1 (SCR-V1)))
-           (enc/x-vmov256-rr (enc/x-vfma256-rr (enc/x-vmov256-rr b t1 rc) 188 t1 ra rb) dst t1))))
-      (let ((is-s (equal ty (ir/TF32))))
-        (cond
-          ((and (fx= dst rc) (not (fx= dst ra)) (not (fx= dst rb)))
-           (enc/x-vfma-rr b (if is-s 189 188) dst ra rb))
-          ((and (fx= dst ra) (not (fx= dst rb)) (not (fx= dst rc)))
-           (enc/x-vfma-rr b (if is-s 157 156) dst rc rb))
-          ((and (fx= dst rb) (not (fx= dst ra)) (not (fx= dst rc)))
-           (enc/x-vfma-rr b (if is-s 173 172) dst ra rc))
-          ((and (not (fx= dst ra)) (not (fx= dst rb)))
-           (enc/x-vfma-rr (enc/x-vmov-rr b dst rc) (if is-s 189 188) dst ra rb))
-          (t
-           (let ((t1 (SCR-V1)))
-             (enc/x-vmov-rr (enc/x-vfma-rr (enc/x-vmov-rr b t1 rc) (if is-s 189 188) t1 ra rb) dst t1)))))))
-
-  ;; Emit hardware negated FMA3 with memory operand (`kind` in `{132, 213, 231}`, optional 256-bit YMM).
-  (def emit-fnma-mem-w ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((opc (cond ((fx= kind 132) 156) ((fx= kind 213) 172) (t 188))))
-        (match m
-          ((MSRip sym) (enc/x-vfma256-rip b opc dst s1 sym))
-          ((MSDisp base disp) (enc/x-vfma256-rm b opc dst s1 base disp))
-          ((MSSib base idx sc disp) (enc/x-vfma256-rsib b opc dst s1 base idx sc disp))
-          (_ b)))
-      (let* ((is-s (equal ty (ir/TF32)))
-             (opc (cond ((fx= kind 132) (if is-s 157 156))
-                        ((fx= kind 213) (if is-s 173 172))
-                        (t (if is-s 189 188)))))
-        (match m
-          ((MSRip sym) (enc/x-vfma-rip b opc dst s1 sym))
-          ((MSDisp base disp) (enc/x-vfma-rm b opc dst s1 base disp))
-          ((MSSib base idx sc disp) (enc/x-vfma-rsib b opc dst s1 base idx sc disp))
-          (_ b)))))
 
   ;; Emit float unary op `op` (`ra` -> `dst`).
   (def emit-fun ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
@@ -339,14 +257,24 @@
         (enc/x-vblendv256-rr b3 nil dst ra rb t0))
       (emit-guard b ty dst ra rb)))
 
-  ;; Emit fast branchless `XGuard ty a +0.0`: 3-insn XMM `vpand`/`vpcmpeq`/`vpandn` for `TF32`/`TF32x4`/`TF64`/`TF64x2`.
+  ;; Emit fast `XGuard ty a +0.0`: off-critical-path integer-ALU check for scalar `TF32` (zero `.rodata` loads,
+  ;; 0c FP critical-path latency on finite audio) or 3-insn SIMD `vpand`/`vpcmpeq`/`vpandn` for vectors/`TF64`.
   (def emit-guard-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> enc/X64Buf
-    (let* ((t0 (SCR-V0))
-           (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
-           (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
-           (b1 (enc/x-vint-rip b 1 219 t0 ra sym))
-           (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
-      (enc/x-vint-rr b2 1 223 dst t0 ra)))
+    (if (equal ty (ir/TF32))
+      (let* ((g0 (SCR-G0))
+             (b0 (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
+             (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+             (b2 (enc/x-vmovd-rx b1 g0 ra))
+             (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))                 ;; and eax, 0x7F800000
+             (b4 (enc/x-jcc (enc/x-alu-ri b3 7 0 g0 2139095040) (enc/CC-NE) l-ok)) ;; cmp eax, 0x7F800000; jne ok
+             (b5 (enc/x-vfp-rr b4 0 87 dst dst dst)))                 ;; vxorps dst, dst, dst
+        (enc/buf-def-lbl b5 l-ok))
+      (let* ((t0 (SCR-V0))
+             (is32 (equal ty (ir/TF32x4)))
+             (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
+             (b1 (enc/x-vint-rip b 1 219 t0 ra sym))
+             (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
+        (enc/x-vint-rr b2 1 223 dst t0 ra))))
 
   ;; Emit fast `XGuard ty a +0.0` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-guard-zero-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (wide-p bool)) -> enc/X64Buf
@@ -367,7 +295,6 @@
       (match mr
         ((MSRip rsym) (enc/x-vblendv-rip b2 (not is32) dst ra rsym t0))
         ((MSDisp base disp) (enc/x-vblendv-rm b2 (not is32) dst ra base disp t0))
-        ((MSSib base idx sc disp) (enc/x-vblendv-rsib b2 (not is32) dst ra base idx sc disp t0))
         (_ b2))))
 
   ;; Emit `XGuard ty a [mem(r)]` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
@@ -379,7 +306,6 @@
         (match mr
           ((MSRip rsym) (enc/x-vblendv256-rip b2 nil dst ra rsym t0))
           ((MSDisp base disp) (enc/x-vblendv256-rm b2 nil dst ra base disp t0))
-          ((MSSib base idx sc disp) (enc/x-vblendv256-rsib b2 nil dst ra base idx sc disp t0))
           (_ b2)))
       (emit-guard-mem b ty dst ra mr)))
 
@@ -403,7 +329,6 @@
                      (match m
                        ((MSRip sym) (enc/x-vcmp-rip buf pp vd ra sym pred))
                        ((MSDisp base disp) (enc/x-vcmp-rm buf pp vd ra base disp pred))
-                       ((MSSib base idx sc disp) (enc/x-vcmp-rsib buf pp vd ra base idx sc disp pred))
                        (_ buf)))))
       (if (or xmm-only (ir/ty-vector-p ty))
         (funcall emit-v b dst)
@@ -419,7 +344,6 @@
         (match m
           ((MSRip sym) (enc/x-vcmp256-rip b 0 dst ra sym pred))
           ((MSDisp base disp) (enc/x-vcmp256-rm b 0 dst ra base disp pred))
-          ((MSSib base idx sc disp) (enc/x-vcmp256-rsib b 0 dst ra base idx sc disp pred))
           (_ b)))
       (emit-fcmp-mem b op ty dst ra m xmm-only)))
 
@@ -499,7 +423,6 @@
   (def- emit-gpr-bin ((b enc/X64Buf) (alu i64) (w i64) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
     (cond
       ((fx= dst ra) (enc/x-alu-rr b alu w dst rb))
-      ((and (fx= dst rb) (not (fx= alu 5))) (enc/x-alu-rr b alu w dst ra))
       ((fx= dst rb)
        (let ((g0 (SCR-G0)))
          (enc/x-mov-rr (enc/x-alu-rr (enc/x-mov-rr b w g0 ra) alu w g0 rb) w dst g0)))
@@ -635,7 +558,6 @@
       (match m-a
         ((MSRip sym) (enc/x-vblendv-rip b is-pd dst rb sym rm))
         ((MSDisp base disp) (enc/x-vblendv-rm b is-pd dst rb base disp rm))
-        ((MSSib base idx sc disp) (enc/x-vblendv-rsib b is-pd dst rb base idx sc disp rm))
         (_ b))))
 
   ;; Emit `XSelect` with memory true-branch and optional 256-bit YMM (`wide-p=t` on `TF32x4`/`TMask4`).
@@ -644,7 +566,6 @@
       (match m-a
         ((MSRip sym) (enc/x-vblendv256-rip b nil dst rb sym rm))
         ((MSDisp base disp) (enc/x-vblendv256-rm b nil dst rb base disp rm))
-        ((MSSib base idx sc disp) (enc/x-vblendv256-rsib b nil dst rb base idx sc disp rm))
         (_ b))
       (emit-select-mem b ty dst rm m-a rb)))
 
@@ -766,13 +687,9 @@
     (let ((g0 (SCR-G0)))
       (match ty
         ((ir/TF32x4)
-         (cond
-           ((fx>= lane 4)
-            (let ((b1 (enc/x-vextractf128-rr b dst ra 1))
-                  (l (fx- lane 4)))
-              (if (fx= l 0) b1 (enc/x-vpermilps b1 dst dst l))))
-           ((fx= lane 0) (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
-           (t (enc/x-vpermilps b dst ra lane))))
+         (if (fx= lane 0)
+           (if (fx= dst ra) b (enc/x-vmov-rr b dst ra))
+           (enc/x-vpermilps b dst ra lane)))
         ((ir/TF64x2)
          (if (fx= lane 0)
            (if (fx= dst ra) b (enc/x-vmov-rr b dst ra))
@@ -787,10 +704,7 @@
   ;; Emit `XInsert ty lane` with base vector `ra` and scalar lane `rb` -> `dst`.
   (def emit-insert ((b enc/X64Buf) (ty ir/Ty) (lane i64) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
     (match ty
-      ((ir/TF32x4)
-       (if (fx= lane 4)
-         (enc/x-vinsertf128-rr b dst ra rb 1)
-         (enc/x-vinsertps b dst ra rb (fxshl lane 4))))
+      ((ir/TF32x4) (enc/x-vinsertps b dst ra rb (fxshl lane 4)))
       ((ir/TF64x2)
        (if (fx= lane 0) (enc/x-vshufpd b dst rb ra 2) (enc/x-vunpcklpd b dst ra rb)))
       ((ir/TI32x4) (enc/x-vpinsrd b dst ra rb lane))
@@ -926,10 +840,6 @@
   ;; True when IEEE-754 f32 bit pattern `bits` is finite and within `[-2^14, +2^14]` (`|x| < 16384`).
   (def- f32-safe-s14-p ((bits i64)) -> bool (fx< (fxand (fxshr bits 23) 255) 141))
 
-  ;; True when `ty` is `TF32` or `TF32x4` (both use IEEE-754 binary32 lanes).
-  (def- f32-or-v4-ty-p ((ty ir/Ty)) -> bool
-    (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
-
   ;; Sound static check: true only when `e` is guaranteed never to produce a NaN lane.
   (def expr-non-nan-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (match e
@@ -940,16 +850,11 @@
       ((ir/XFUn op _ a)
        (match op ((ir/FFlush) (expr-non-nan-p nn a)) ((ir/FAbs) (expr-non-nan-p nn a))
                  ((ir/FNeg) (expr-non-nan-p nn a)) (_ nil)))
-      ((ir/XFBin op ty a b)
+      ((ir/XFBin op _ a b)
        (match op
          ((ir/FPmin) (and (expr-non-nan-p nn a) (expr-non-nan-p nn b)))
          ((ir/FPmax) (and (expr-non-nan-p nn a) (expr-non-nan-p nn b)))
-         ((ir/FAdd) (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn b)))
-         ((ir/FSub) (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn b)))
-         ((ir/FMul) (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn b)))
          (_ nil)))
-      ((ir/XFma ty a b c)
-       (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn b) (expr-in-i32-range-p nn c)))
       ((ir/XSelect ty m a b)
        (let ((is-dn (and (ir/ty-float-p ty)
                          (match m
@@ -958,46 +863,25 @@
          (if is-dn (expr-non-nan-p nn b) (and (expr-non-nan-p nn a) (expr-non-nan-p nn b)))))
       ((ir/XSplat _ a) (expr-non-nan-p nn a))
       ((ir/XExtract _ _ a) (expr-non-nan-p nn a))
-      ((ir/XInsert _ _ a v) (and (expr-non-nan-p nn a) (expr-non-nan-p nn v)))
       ((ir/XCvt op _ _ _) (or (equal op (ir/CvtS)) (equal op (ir/CvtU))))
       (_ nil)))
 
-  ;; True when `e` is `FPmax(inner, lo)` or `FPmax(lo, inner)` with non-NaN `inner` and `lo` satisfying `pred`.
-  (def- clamp-inner-p ((nn (map str bool)) (want ir/FBin) (ty ir/Ty) (e ir/Expr)
-                       (pred (fn (ir/Expr) bool))) -> bool
-    (match e
-      ((ir/XFBin op ty2 x y)
-       (and (equal op want) (equal ty2 ty)
-            (or (and (expr-non-nan-p nn x) (funcall pred y))
-                (and (expr-non-nan-p nn y) (funcall pred x)))))
-      (_ nil)))
-
-  ;; True when `e` is finite and strictly inside `[-2^12, +2^12]` (supports `TF32` and `TF32x4` lanes).
+  ;; True when `e` is finite and strictly inside `[-2^12, +2^12]`.
   (def- expr-in-s12-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (match e
       ((ir/XF32 bits) (f32-safe-s12-p bits))
       ((ir/XVar nm) (or (map-get nn (cat "__s12_" nm)) nil))
-      ((ir/XSplat ty a) (and (f32-or-v4-ty-p ty) (expr-in-s12-p nn a)))
-      ((ir/XExtract _ _ a) (expr-in-s12-p nn a))
-      ((ir/XInsert ty _ a v) (and (f32-or-v4-ty-p ty) (expr-in-s12-p nn a) (expr-in-s12-p nn v)))
-      ((ir/XFUn op ty a)
-       (and (f32-or-v4-ty-p ty) (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
+      ((ir/XFUn op (ir/TF32) a)
+       (and (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
             (expr-in-s12-p nn a)))
-      ((ir/XGuard ty a r) (and (f32-or-v4-ty-p ty) (expr-in-s12-p nn a) (expr-in-s12-p nn r)))
-      ((ir/XSelect ty _ a b) (and (f32-or-v4-ty-p ty) (expr-in-s12-p nn a) (expr-in-s12-p nn b)))
-      ((ir/XFBin (ir/FPmin) ty a b)
-       (and (f32-or-v4-ty-p ty)
-            (let ((p (lambda ((z ir/Expr)) -> bool (expr-in-s12-p nn z))))
-              (or (and (expr-in-s12-p nn b) (clamp-inner-p nn (ir/FPmax) ty a p))
-                  (and (expr-in-s12-p nn a) (clamp-inner-p nn (ir/FPmax) ty b p))))))
-      ((ir/XFBin (ir/FPmax) ty a b)
-       (and (f32-or-v4-ty-p ty)
-            (let ((p (lambda ((z ir/Expr)) -> bool (expr-in-s12-p nn z))))
-              (or (and (expr-in-s12-p nn b) (clamp-inner-p nn (ir/FPmin) ty a p))
-                  (and (expr-in-s12-p nn a) (clamp-inner-p nn (ir/FPmin) ty b p))))))
+      ((ir/XSelect (ir/TF32) _ a b) (and (expr-in-s12-p nn a) (expr-in-s12-p nn b)))
+      ((ir/XFBin (ir/FPmin) (ir/TF32) (ir/XFBin (ir/FPmax) (ir/TF32) inner (ir/XF32 lo)) (ir/XF32 hi))
+       (and (expr-non-nan-p nn inner) (f32-safe-s12-p lo) (f32-safe-s12-p hi)))
+      ((ir/XFBin (ir/FPmax) (ir/TF32) (ir/XFBin (ir/FPmin) (ir/TF32) inner (ir/XF32 hi)) (ir/XF32 lo))
+       (and (expr-non-nan-p nn inner) (f32-safe-s12-p lo) (f32-safe-s12-p hi)))
       (_ nil)))
 
-  ;; True when `e` is finite and strictly inside `[-2^14, +2^14]` (incl. up to 3-term `s12` sums, `TF32`/`TF32x4`).
+  ;; True when `e` is finite and strictly inside `[-2^14, +2^14]` (incl. up to 3-term `s12` sums).
   (def- expr-in-s14-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (cond
       ((expr-in-s12-p nn e) t)
@@ -1005,40 +889,38 @@
        (match e
          ((ir/XF32 bits) (f32-safe-s14-p bits))
          ((ir/XVar nm) (or (map-get nn (cat "__s14_" nm)) nil))
-         ((ir/XSplat ty a) (and (f32-or-v4-ty-p ty) (expr-in-s14-p nn a)))
-         ((ir/XExtract _ _ a) (expr-in-s14-p nn a))
-         ((ir/XInsert ty _ a v) (and (f32-or-v4-ty-p ty) (expr-in-s14-p nn a) (expr-in-s14-p nn v)))
-         ((ir/XFUn op ty a)
-          (and (f32-or-v4-ty-p ty) (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
+         ((ir/XFUn op (ir/TF32) a)
+          (and (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
                (expr-in-s14-p nn a)))
-         ((ir/XSelect ty _ a b) (and (f32-or-v4-ty-p ty) (expr-in-s14-p nn a) (expr-in-s14-p nn b)))
-         ((ir/XFBin op ty a b)
-           (cond
-             ((not (f32-or-v4-ty-p ty)) nil)
-             ((or (equal op (ir/FAdd)) (equal op (ir/FSub)))
-              (or (and (expr-in-s12-p nn a) (expr-in-s12-p nn b))
-                  (and (expr-in-s12-p nn b)
-                       (match a ((ir/XFBin op2 ty2 x y)
-                                 (and (equal ty2 ty) (or (equal op2 (ir/FAdd)) (equal op2 (ir/FSub)))
-                                      (expr-in-s12-p nn x) (expr-in-s12-p nn y)))
-                         (_ nil)))
-                  (and (expr-in-s12-p nn a)
-                       (match b ((ir/XFBin op2 ty2 x y)
-                                 (and (equal ty2 ty) (or (equal op2 (ir/FAdd)) (equal op2 (ir/FSub)))
-                                      (expr-in-s12-p nn x) (expr-in-s12-p nn y)))
-                         (_ nil)))))
-             ((equal op (ir/FPmin))
-              (let ((p (lambda ((z ir/Expr)) -> bool (expr-in-s14-p nn z))))
-                (or (and (expr-in-s14-p nn b) (clamp-inner-p nn (ir/FPmax) ty a p))
-                    (and (expr-in-s14-p nn a) (clamp-inner-p nn (ir/FPmax) ty b p)))))
-             ((equal op (ir/FPmax))
-              (let ((p (lambda ((z ir/Expr)) -> bool (expr-in-s14-p nn z))))
-                (or (and (expr-in-s14-p nn b) (clamp-inner-p nn (ir/FPmin) ty a p))
-                    (and (expr-in-s14-p nn a) (clamp-inner-p nn (ir/FPmin) ty b p)))))
-             (t nil)))
+         ((ir/XSelect (ir/TF32) _ a b) (and (expr-in-s14-p nn a) (expr-in-s14-p nn b)))
+         ((ir/XFBin op (ir/TF32) a b)
+          (cond
+            ((or (equal op (ir/FAdd)) (equal op (ir/FSub)))
+             (or (and (expr-in-s12-p nn a) (expr-in-s12-p nn b))
+                 (and (expr-in-s12-p nn b)
+                      (match a ((ir/XFBin op2 (ir/TF32) x y)
+                                (and (or (equal op2 (ir/FAdd)) (equal op2 (ir/FSub)))
+                                     (expr-in-s12-p nn x) (expr-in-s12-p nn y)))
+                        (_ nil)))
+                 (and (expr-in-s12-p nn a)
+                      (match b ((ir/XFBin op2 (ir/TF32) x y)
+                                (and (or (equal op2 (ir/FAdd)) (equal op2 (ir/FSub)))
+                                     (expr-in-s12-p nn x) (expr-in-s12-p nn y)))
+                        (_ nil)))))
+            ((equal op (ir/FPmin))
+             (match a
+               ((ir/XFBin (ir/FPmax) (ir/TF32) inner (ir/XF32 lo))
+                (match b ((ir/XF32 hi) (and (expr-non-nan-p nn inner) (f32-safe-s14-p lo) (f32-safe-s14-p hi))) (_ nil)))
+               (_ nil)))
+            ((equal op (ir/FPmax))
+             (match a
+               ((ir/XFBin (ir/FPmin) (ir/TF32) inner (ir/XF32 hi))
+                (match b ((ir/XF32 lo) (and (expr-non-nan-p nn inner) (f32-safe-s14-p lo) (f32-safe-s14-p hi))) (_ nil)))
+               (_ nil)))
+            (t nil)))
          (_ nil)))))
 
-  ;; True when `e` is finite and guaranteed strictly inside `[-2^30, +2^30]` (safe for single `vcvttss2si` / `XGuard` elision).
+  ;; True when `e` is finite and guaranteed strictly inside `[-2^30, +2^30]` (safe for single `vcvttss2si`).
   (def expr-in-i32-range-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (cond
       ((expr-in-s14-p nn e) t)
@@ -1046,29 +928,25 @@
        (match e
          ((ir/XF32 bits) (f32-safe-i32-p bits))
          ((ir/XVar nm) (or (map-get nn (cat "__i32_" nm)) nil))
-         ((ir/XSplat ty a) (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a)))
-         ((ir/XExtract _ _ a) (expr-in-i32-range-p nn a))
-         ((ir/XInsert ty _ a v) (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn v)))
-         ((ir/XFUn op ty a)
-          (and (f32-or-v4-ty-p ty) (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
+         ((ir/XFUn op (ir/TF32) a)
+          (and (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
                (expr-in-i32-range-p nn a)))
-         ((ir/XSelect ty _ a b) (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn b)))
-         ((ir/XFma ty a b c)
-          (and (f32-or-v4-ty-p ty) (expr-in-s14-p nn a) (expr-in-s14-p nn b) (expr-in-s14-p nn c)))
-         ((ir/XFBin op ty a b)
-           (cond
-             ((not (f32-or-v4-ty-p ty)) nil)
-             ((or (equal op (ir/FAdd)) (equal op (ir/FSub)) (equal op (ir/FMul)))
-              (and (expr-in-s14-p nn a) (expr-in-s14-p nn b)))
-             ((equal op (ir/FPmin))
-              (let ((p (lambda ((z ir/Expr)) -> bool (expr-in-i32-range-p nn z))))
-                (or (and (expr-in-i32-range-p nn b) (clamp-inner-p nn (ir/FPmax) ty a p))
-                    (and (expr-in-i32-range-p nn a) (clamp-inner-p nn (ir/FPmax) ty b p)))))
-             ((equal op (ir/FPmax))
-              (let ((p (lambda ((z ir/Expr)) -> bool (expr-in-i32-range-p nn z))))
-                (or (and (expr-in-i32-range-p nn b) (clamp-inner-p nn (ir/FPmin) ty a p))
-                    (and (expr-in-i32-range-p nn a) (clamp-inner-p nn (ir/FPmin) ty b p)))))
-             (t nil)))
+         ((ir/XSelect (ir/TF32) _ a b) (and (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn b)))
+         ((ir/XFBin op (ir/TF32) a b)
+          (cond
+            ((or (equal op (ir/FAdd)) (equal op (ir/FSub)) (equal op (ir/FMul)))
+             (and (expr-in-s14-p nn a) (expr-in-s14-p nn b)))
+            ((equal op (ir/FPmin))
+             (match a
+               ((ir/XFBin (ir/FPmax) (ir/TF32) inner (ir/XF32 lo))
+                (match b ((ir/XF32 hi) (and (expr-non-nan-p nn inner) (f32-safe-i32-p lo) (f32-safe-i32-p hi))) (_ nil)))
+               (_ nil)))
+            ((equal op (ir/FPmax))
+             (match a
+               ((ir/XFBin (ir/FPmin) (ir/TF32) inner (ir/XF32 hi))
+                (match b ((ir/XF32 lo) (and (expr-non-nan-p nn inner) (f32-safe-i32-p lo) (f32-safe-i32-p hi))) (_ nil)))
+               (_ nil)))
+            (t nil)))
          (_ nil)))))
 
   ;; Update non-NaN, s12-range, s14-range, and i32-range facts for binding `nm = e`.
@@ -1108,9 +986,9 @@
     (if (null ss) (cons nn outs)
       (match (car ss)
         ((ir/SLet nm _ e)
-         (scan-non-nan-stmts (cdr ss) (nn-update-var nn nm e) outs))
+         (scan-non-nan-stmts (cdr ss) (if (expr-non-nan-p nn e) (map-put nn nm t) (map-del nn nm)) outs))
         ((ir/SSet nm e)
-         (scan-non-nan-stmts (cdr ss) (nn-update-var nn nm e) outs))
+         (scan-non-nan-stmts (cdr ss) (if (expr-non-nan-p nn e) (map-put nn nm t) (map-del nn nm)) outs))
         ((ir/SOut pt e)
          (let* ((prev (map-get outs pt))
                 (ok (and (expr-non-nan-p nn e) (if (null prev) t prev))))
@@ -1153,843 +1031,4 @@
       ((ir/XFma _ a b c) (or (expr-has-div-p a) (expr-has-div-p b) (expr-has-div-p c)))
       ((ir/XGuard _ a r) (or (expr-has-div-p a) (expr-has-div-p r)))
       ((ir/XSelect _ _ a b) (or (expr-has-div-p a) (expr-has-div-p b)))
-      (_ nil)))
-
-  ;; Emit load of 32-bit float constant `bits` into `xmm` (zero-latency `vxorps` for `+0.0f`, 1-insn RIP load otherwise).
-  (def emit-mov-f32 ((b enc/X64Buf) (xmm i64) (bits i64)) -> enc/X64Buf
-    (let ((u (fxand bits 4294967295)))
-      (if (fx= u 0)
-        (enc/x-vfp-rr b 0 87 xmm xmm xmm)
-        (enc/x-vmov-rip b 4 xmm (enc/f32-const-sym u)))))
-
-  ;; Emit load of 64-bit float constant `v` into `xmm` (`vxorpd` for `+0.0`, 1-insn RIP load otherwise).
-  (def emit-mov-f64 ((b enc/X64Buf) (xmm i64) (v f64)) -> enc/X64Buf
-    (let* ((pr (enc/u64-halves (fe/f64-bits-u v)))
-           (lo (car pr)) (hi (cdr pr)))
-      (if (and (fx= lo 0) (fx= hi 0))
-        (enc/x-vfp-rr b 1 87 xmm xmm xmm)
-        (enc/x-vmov-rip b 8 xmm (enc/f64-const-sym v)))))
-
-  ;; Emit load of `TF32x4` splat constant `bits` into `xmm`/`ymm` (`wide-p=t` emits 256-bit `ymm`).
-  (def emit-v4-const-w ((b enc/X64Buf) (xmm i64) (bits i64) (wide-p bool)) -> enc/X64Buf
-    (let ((u (fxand bits 4294967295)))
-      (cond
-        ((and wide-p (fx= u 0)) (enc/x-vfp256-rr b 0 87 xmm xmm xmm))
-        (wide-p (enc/x-vmov256-rip b 17 xmm (enc/f32-const-sym u)))
-        ((fx= u 0) (enc/x-vfp-rr b 0 87 xmm xmm xmm))
-        (t (enc/x-vmov-rip b 17 xmm (enc/f32-const-sym u))))))
-
-  ;; Emit load of 128-bit `TF32x4` splat constant `bits` into `xmm`.
-  (def emit-v4-const ((b enc/X64Buf) (xmm i64) (bits i64)) -> enc/X64Buf
-    (emit-v4-const-w b xmm bits nil))
-
-  ;; Allocate free XMM registers from `lp` within `vcap` for each bit pattern in `bs` and emit loads.
-  (def- pin-vconsts-list ((b enc/X64Buf) (lp ra/LocPool) (vcap i64) (bs (list i64)) (vc (map i64 i64)))
-      -> (pair enc/X64Buf (pair ra/LocPool (map i64 i64)))
-    (if (null bs) (cons b (cons lp vc))
-      (let* ((u (car bs))
-             (ap (ra/lp-alloc-cap lp (ir/TF32x4) vcap))
-             (sl (car ap)) (lp1 (cdr ap)))
-        (if (ra/LocSlot-is-reg sl)
-          (let ((r (ra/LocSlot-idx sl)))
-            (pin-vconsts-list (emit-v4-const b r u) lp1 vcap (cdr bs) (map-put vc u r)))
-          (cons b (cons lp vc))))))
-
-  ;; Pin up to `spare = free_vregs - peak_v` hottest `TF32x4` splat constants of `ss` into free XMM regs.
-  (def emit-pin-vconsts-for ((b enc/X64Buf) (lp ra/LocPool) (vc (map i64 i64)) (ss (list ir/Stmt))
-                             (min-score i64)) -> (pair enc/X64Buf (pair ra/LocPool (map i64 i64)))
-    (let* ((pk (car (ra/stmts-peak-regs ss)))
-           (spare (fx- (ra/lp-free-vregs lp) pk))
-           (cap (if (fx> spare 4) 4 spare)))
-      (if (fx<= cap 0) (cons b (cons lp vc))
-        (pin-vconsts-list b lp 10 (ra/collect-v4-consts ss vc cap min-score) vc))))
-
-  ;; Broadcast 128-bit splat XMM regs `rs` into upper 128-bit YMM lanes (`vinsertf128 ymm_r, ymm_r, xmm_r, 1`).
-  (def emit-bcast-ymm-regs ((b enc/X64Buf) (rs (list i64))) -> enc/X64Buf
-    (if (null rs) b
-      (let ((r (car rs)))
-        (emit-bcast-ymm-regs (enc/x-vinsertf128-rr b r r r 1) (cdr rs)))))
-
-  ;; Return `k > 0` if `c == 2^k` (`c in 2..65536`), else `0`.
-  (def pow2-sh ((c i64) (sh i64)) -> i64
-    (cond
-      ((or (fx<= c 1) (fx> sh 16)) 0)
-      ((fx= c (fxshl 1 sh)) sh)
-      (t (pow2-sh c (fx+ sh 1)))))
-
-  ;; True when `ix` evaluates cleanly into `dst` (`EV-G1`) without touching `EV-G0`.
-  (def iexpr-g0-safe-p ((env (map str ra/LocSlot)) (ix ir/IExpr)) -> bool
-    (match ix
-      ((ir/IConst _) t)
-      ((ir/IVar _) t)
-      ((ir/IMulc _ a) (iexpr-g0-safe-p env a))
-      ((ir/IMask _ a) (iexpr-g0-safe-p env a))
-      ((ir/IAdd a (ir/IConst _)) (iexpr-g0-safe-p env a))
-      ((ir/IAdd (ir/IConst _) b) (iexpr-g0-safe-p env b))
-      (_ nil)))
-
-  ;; Emit 32-bit `dst = ra + rb` avoiding scratch-reg round-trips when `dst == ra` or `dst == rb`.
-  (def emit-iadd32 ((b enc/X64Buf) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
-    (cond
-      ((fx= dst ra) (enc/x-alu-rr b 0 0 dst rb))
-      ((fx= dst rb) (enc/x-alu-rr b 0 0 dst ra))
-      (t (emit-ibin b (ir/IAddW) (ir/TI32) dst ra rb))))
-
-  ;; Return GPR number if `ix` is `(IVar nm)` bound to a register slot, else `-1`.
-  (def ivar-reg ((env (map str ra/LocSlot)) (ix ir/IExpr)) -> i64
-    (match ix
-      ((ir/IVar nm)
-       (if-some (sl (map-get env nm))
-         (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
-         -1))
-      (_ -1)))
-
-  ;; Infer result type of `e` for spill sizing.
-  (def expr-ty ((env (map str ra/LocSlot)) (e ir/Expr)) -> ir/Ty
-    (match e
-      ((ir/XF32 _) (ir/TF32)) ((ir/XF64 _) (ir/TF64)) ((ir/XInt ty _) ty)
-      ((ir/XVar nm) (if-some (sl (map-get env nm)) (ra/LocSlot-ty sl) (ir/TF32)))
-      ((ir/XLoad ty _ _) ty) ((ir/XIdx _) (ir/TI32))
-      ((ir/XFBin _ ty _ _) ty) ((ir/XFUn _ ty _) ty) ((ir/XFma ty _ _ _) ty)
-      ((ir/XFCmp _ ty _ _) (match ty ((ir/TF32x4) (ir/TMask4)) ((ir/TF64x2) (ir/TMask2)) (_ (ir/TMask))))
-      ((ir/XIBin op ty _ _) (match op ((ir/IMul64S) (ir/TI64)) ((ir/IMul64U) (ir/TI64)) (_ ty)))
-      ((ir/XIUn _ ty _) ty) ((ir/XICmp _ _ _ _) (ir/TMask))
-      ((ir/XSelect ty _ _ _) ty) ((ir/XGuard ty _ _) ty) ((ir/XCvt _ _ to _) to)
-      ((ir/XSplat ty _) ty) ((ir/XExtract ty _ _) (ir/ty-scalar ty)) ((ir/XInsert ty _ _ _) ty)
-      ((ir/XHadd ty _) (ir/ty-scalar ty))
-      ((ir/XIn _) (ir/TF32)) ((ir/XBlockIn _ _) (ir/TF32)) ((ir/XDelayRead _ _) (ir/TF32))))
-
-  ;; True when evaluating `e` directly into `dst` never clobbers eval temps (`XMM0/XMM1`, `RSI/RDI`).
-  (def simple-leaf-p ((env (map str ra/LocSlot)) (e ir/Expr)) -> bool
-    (match e
-      ((ir/XF32 _) t)
-      ((ir/XF64 _) t)
-      ((ir/XInt _ _) t)
-      ((ir/XVar _) t)
-      ((ir/XIdx (ir/IConst _)) t)
-      ((ir/XIdx (ir/IVar _)) t)
-      ((ir/XIn _) t)
-      ((ir/XSplat ty (ir/XF32 _)) (equal ty (ir/TF32x4)))
-      ((ir/XLoad _ _ ix)
-       (match ix
-         ((ir/IConst _) t)
-         ((ir/IVar _) (fx>= (ivar-reg env ix) 0))
-         (_ nil)))
-      (_ nil)))
-
-  ;; True when `ix` is provably non-negative as a signed 32-bit value (so zero-extended 32-bit eval needs no `movsxd`).
-  (def ix-nonneg-p ((u32s (map str bool)) (ix ir/IExpr)) -> bool
-    (match ix
-      ((ir/IConst c) (and (fx>= c 0) (fx<= c 2147483647)))
-      ((ir/IVar vn) (or (map-get u32s vn) nil))
-      ((ir/IMulc c a) (and (fx>= c 0) (ix-nonneg-p u32s a)))
-      ((ir/IAdd a b) (and (ix-nonneg-p u32s a) (ix-nonneg-p u32s b)))
-      ((ir/IMask k _) (fx<= k 31))
-      ((ir/IClamp lo hi _) (and (fx>= lo 0) (fx>= hi 0)))
-      (_ nil)))
-
-  ;; Peel non-negative constant element addend from `ix`.
-  (def peel-ix-rec ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
-    (match ix
-      ((ir/IConst c) (if (fx>= c 0) (cons nil c) (cons ix 0)))
-      ((ir/IAdd a b)
-       (let* ((pa (peel-ix-rec a)) (pb (peel-ix-rec b)) (s (fx+ (cdr pa) (cdr pb))))
-         (if-some (ba (car pa))
-           (if-some (bb (car pb)) (cons (ir/IAdd ba bb) s) (cons ba s))
-           (if-some (bb (car pb)) (cons bb s) (cons nil s)))))
-      (_ (cons ix 0))))
-
-  ;; Emit signed 32-bit `dst = clamp(ra, lo, hi)` using `SCR-G0`/`SCR-G1`.
-  (def emit-clamp-gpr ((b enc/X64Buf) (dst i64) (ra i64) (lo i64) (hi i64)) -> enc/X64Buf
-    (let* ((g0 (SCR-G0)) (g1 (SCR-G1))
-           (b1a (enc/x-mov-rr b 0 g0 ra))
-           (b2 (if (fx= lo 0) (enc/x-alu-rr b1a 6 0 g1 g1) (enc/x-mov-ri32 b1a 0 g1 lo)))
-           (b3 (enc/x-cmovcc (enc/x-alu-rr b2 7 0 g0 g1) (enc/CC-L) 0 g0 g1))
-           (b4 (if (fx= hi 0) (enc/x-alu-rr b3 6 0 g1 g1) (enc/x-mov-ri32 b3 0 g1 hi)))
-           (b5 (enc/x-cmovcc (enc/x-alu-rr b4 7 0 g0 g1) (enc/CC-G) 0 g0 g1)))
-      (enc/x-mov-rr b5 0 dst g0)))
-
-  ;; ---- Static `IExpr` Interval Bounds, `IClamp` Elimination, `pack4` & Loop-Local CSE ----
-
-  ;; True when exact integer `v` fits inside signed 32-bit `[-2^31, 2^31 - 1]` with no wraparound.
-  (def- fits-i32-p ((v int)) -> bool (and (>= v -2147483648) (<= v 2147483647)))
-
-  ;; True when variable name `nm` uses the `"__"` prefix reserved for internal `ib` metadata keys.
-  (def reserved-ib-name-p ((nm str)) -> bool
-    (and (fx>= (len nm) 2) (equal (sub nm 0 2) "__")))
-
-  ;; Compute exact overflow-free signed 32-bit `[lo, hi]` bounds for `IExpr` `ix`, or `nil` if unbounded/wrapping.
-  (def iexpr-bounds ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> (? (pair i64 i64))
-    (match ix
-      ((ir/IConst c) (if (fits-i32-p c) (cons c c) nil))
-      ((ir/IVar nm) (if (reserved-ib-name-p nm) nil (map-get ib nm)))
-      ((ir/IAdd a b)
-       (let ((sum-hit
-               (match a
-                 ((ir/IVar na)
-                  (match b
-                    ((ir/IVar nb)
-                     (if (or (reserved-ib-name-p na) (reserved-ib-name-p nb)) nil
-                       (or (map-get ib (cat "__sum_" na "+" nb)) (map-get ib (cat "__sum_" nb "+" na)))))
-                    (_ nil)))
-                 (_ nil))))
-         (if (not (null sum-hit)) sum-hit
-           (if-some (pa (iexpr-bounds ib a))
-             (if-some (pb (iexpr-bounds ib b))
-               (let ((lo (+ (car pa) (car pb))) (hi (+ (cdr pa) (cdr pb))))
-                 (if (and (fits-i32-p lo) (fits-i32-p hi))
-                   (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))
-                   nil))
-               nil)
-             nil))))
-      ((ir/IMulc c a)
-       (if-some (pa (iexpr-bounds ib a))
-         (let* ((p0 (* c (car pa))) (p1 (* c (cdr pa)))
-                (lo (if (< p0 p1) p0 p1)) (hi (if (> p0 p1) p0 p1)))
-           (if (and (fits-i32-p lo) (fits-i32-p hi))
-             (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))
-             nil))
-         nil))
-      ((ir/IMask k _) (if (and (fx>= k 0) (fx<= k 30)) (cons 0 (fx- (fxshl 1 k) 1)) nil))
-      ((ir/IClamp lo hi a)
-       (if (fx> lo hi) nil
-         (if-some (pa (iexpr-bounds ib a))
-           (let ((l1 (if (fx> (car pa) lo) (car pa) lo))
-                 (h1 (if (fx< (cdr pa) hi) (cdr pa) hi)))
-             (if (fx<= l1 h1) (cons l1 h1) (cons lo hi)))
-           (cons lo hi))))))
-
-  ;; Match `clamp-lo` (`max(inner, lo)`) returning `(inner . lo)`, or `nil`.
-  (def- match-i32-max-k ((e ir/Expr)) -> (? (pair ir/Expr i64))
-    (match e
-      ((ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) (ir/XInt (ir/TI32) k2) x2)
-       (if (and (fixnump k) (fixnump k2) (fx= k k2) (equal x1 x2)) (cons x1 k) nil))
-      ((ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) x2 (ir/XInt (ir/TI32) k2))
-       (if (and (fixnump k) (fixnump k2) (fx= k k2) (equal x1 x2)) (cons x1 k) nil))
-      (_ nil)))
-
-  ;; Match `clamp-hi` (`min(inner, hi)`) returning `(inner . hi)`, or `nil`.
-  (def- match-i32-min-k ((e ir/Expr)) -> (? (pair ir/Expr i64))
-    (match e
-      ((ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) (ir/XInt (ir/TI32) k2) x2)
-       (if (and (fixnump k) (fixnump k2) (fx= k k2) (equal x1 x2)) (cons x1 k) nil))
-      ((ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) x2 (ir/XInt (ir/TI32) k2))
-       (if (and (fixnump k) (fixnump k2) (fx= k k2) (equal x1 x2)) (cons x1 k) nil))
-      (_ nil)))
-
-  ;; Compute sound signed 32-bit `[lo, hi]` interval bounds for `TI32` `Expr`, or `nil`.
-  (def expr-i32-bounds ((ib (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair i64 i64))
-    (match e
-      ((ir/XInt (ir/TI32) k) (if (and (fixnump k) (fits-i32-p k)) (cons k k) nil))
-      ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (map-get ib nm)))
-      ((ir/XIdx ix) (iexpr-bounds ib ix))
-      ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar nm))
-       (if (reserved-ib-name-p nm) nil (map-get ib (cat "__fb_" nm))))
-      ((ir/XIBin (ir/IAnd) (ir/TI32) a b)
-       (match b
-         ((ir/XInt (ir/TI32) m) (if (and (fixnump m) (fx>= m 0) (fx<= m 1073741823)) (cons 0 m) nil))
-         (_ (match a
-              ((ir/XInt (ir/TI32) m) (if (and (fixnump m) (fx>= m 0) (fx<= m 1073741823)) (cons 0 m) nil))
-              (_ nil)))))
-      ((ir/XIBin (ir/IAddW) (ir/TI32) a b)
-       (if-some (pa (expr-i32-bounds ib a))
-         (if-some (pb (expr-i32-bounds ib b))
-           (let ((lo (+ (car pa) (car pb))) (hi (+ (cdr pa) (cdr pb))))
-             (if (and (fits-i32-p lo) (fits-i32-p hi))
-               (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0)) nil)) nil) nil))
-      ((ir/XIBin (ir/ISubW) (ir/TI32) a b)
-       (if-some (pa (expr-i32-bounds ib a))
-         (if-some (pb (expr-i32-bounds ib b))
-           (let ((lo (- (car pa) (cdr pb))) (hi (- (cdr pa) (car pb))))
-             (if (and (fits-i32-p lo) (fits-i32-p hi))
-               (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0)) nil)) nil) nil))
-      ((ir/XSelect (ir/TI32) _ a b)
-        (cond
-          ((if-some (mh (match-i32-min-k e))
-             (if-some (ml (match-i32-max-k (car mh)))
-               (fx<= (cdr ml) (cdr mh))
-               nil)
-             nil)
-           (let* ((mh (or (match-i32-min-k e) (cons e 0)))
-                  (ml (or (match-i32-max-k (car mh)) (cons e 0))))
-             (cons (cdr ml) (cdr mh))))
-          ((if-some (ml (match-i32-max-k e))
-             (if-some (mh (match-i32-min-k (car ml)))
-               (fx<= (cdr ml) (cdr mh))
-               nil)
-             nil)
-           (let* ((ml (or (match-i32-max-k e) (cons e 0)))
-                  (mh (or (match-i32-min-k (car ml)) (cons e 0))))
-             (cons (cdr ml) (cdr mh))))
-          (t
-           (if-some (pa (expr-i32-bounds ib a))
-             (if-some (pb (expr-i32-bounds ib b))
-               (cons (if (fx< (car pa) (car pb)) (car pa) (car pb))
-                     (if (fx> (cdr pa) (cdr pb)) (cdr pa) (cdr pb)))
-               nil) nil))))
-      (_ nil)))
-
-  ;; Collect immutable `TI32` interval bounds across hoisted statement list `ss`.
-  (def stmts-collect-ib ((ss (list ir/Stmt)) (ib (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-    (if (null ss)
-      ib
-      (let ((ib1
-              (match (car ss)
-                ((ir/SLet nm (ir/TI32) e)
-                  (if (reserved-ib-name-p nm) ib
-                    (if-some (bd (expr-i32-bounds ib e))
-                      (map-put ib nm bd)
-                      (map-del ib nm))))
-                ((ir/SSet nm _) (if (reserved-ib-name-p nm) ib (map-del ib nm)))
-                (_ ib))))
-        (stmts-collect-ib (cdr ss) ib1))))
-
-  ;; Extract variable name from `XVar nm` or `XIdx (IVar nm)`, or `nil`.
-  (def- match-i32-var ((e ir/Expr)) -> (? str)
-    (match e ((ir/XVar nm) nm) ((ir/XIdx (ir/IVar nm)) nm) (_ nil)))
-
-  ;; Extract peer variable `kv != vn` when `a + b` is `(vn, kv)` or `(kv, vn)`, or `nil`.
-  (def- match-add-peer ((vn str) (a ir/Expr) (b ir/Expr)) -> (? str)
-    (if-some (va (match-i32-var a))
-      (if-some (vb (match-i32-var b))
-        (cond ((and (equal va vn) (not (equal vb vn))) vb)
-              ((and (equal vb vn) (not (equal va vn))) va)
-              (t nil))
-        nil)
-      nil))
-
-  ;; Derive `vn + kv` sum bound `[0, hi]` from negated `SLoopExit` exit test when `kv >= 0`, unmutated, and overflow-free.
-  (def loop-exit-ib ((ib (map str (pair i64 i64))) (vn str) (n i64) (test ir/Expr)
-                     (body (list ir/Stmt))) -> (map str (pair i64 i64))
-    (let* ((vmax (if (fx> n 0) (fx- n 1) 0))
-           (ib1 (if (reserved-ib-name-p vn) ib (map-put ib vn (cons 0 vmax))))
-           (add-sum
-             (lambda ((kv str) (hi i64) (no-ovf bool)) -> (map str (pair i64 i64))
-               (if (and no-ovf (fx>= hi 0) (fx<= hi 1073741822)
-                        (not (equal kv vn)) (not (reserved-ib-name-p vn)) (not (reserved-ib-name-p kv))
-                        (not (ra/stmts-mutates-var-p body vn)) (not (ra/stmts-mutates-var-p body kv)))
-                 (map-put ib1 (cat "__sum_" vn "+" kv) (cons 0 hi))
-                 ib1))))
-      (match test
-        ;; Exit when `lim - kv <= vn` -> body has `vn < lim - kv` => `vn + kv <= lim - 1`.
-        ((ir/XICmp (ir/ILeS) (ir/TI32) (ir/XIBin (ir/ISubW) (ir/TI32) (ir/XInt (ir/TI32) lim) ek) ev)
-         (if-some (kv (if (equal (or (match-i32-var ev) "") vn) (match-i32-var ek) nil))
-           (if-some (bk (if (reserved-ib-name-p kv) nil (map-get ib kv)))
-             (funcall add-sum kv (if (fixnump lim) (fx- lim 1) -1)
-                      (and (fixnump lim) (fx> lim 0) (fx<= lim 1073741823)
-                           (fx>= (car bk) 0) (fits-i32-p (- lim (cdr bk)))))
-             ib1)
-           ib1))
-        ;; Exit when `lim <= vn + kv` -> body has `vn + kv < lim` => `vn + kv <= lim - 1`.
-        ((ir/XICmp (ir/ILeS) (ir/TI32) (ir/XInt (ir/TI32) lim) (ir/XIBin (ir/IAddW) (ir/TI32) a b))
-         (if-some (kv (match-add-peer vn a b))
-           (if-some (bk (if (reserved-ib-name-p kv) nil (map-get ib kv)))
-             (funcall add-sum kv (if (fixnump lim) (fx- lim 1) -1)
-                      (and (fixnump lim) (fx> lim 0) (fx<= lim 1073741823)
-                           (fx>= (car bk) 0) (fits-i32-p (+ vmax (cdr bk)))))
-             ib1)
-           ib1))
-        ;; Exit when `lim1 < vn + kv` -> body has `vn + kv <= lim1`.
-        ((ir/XICmp (ir/ILtS) (ir/TI32) (ir/XInt (ir/TI32) lim1) (ir/XIBin (ir/IAddW) (ir/TI32) a b))
-         (if-some (kv (match-add-peer vn a b))
-           (if-some (bk (if (reserved-ib-name-p kv) nil (map-get ib kv)))
-             (funcall add-sum kv (if (fixnump lim1) lim1 -1)
-                      (and (fixnump lim1) (fx>= lim1 0) (fx<= lim1 1073741822)
-                           (fx>= (car bk) 0) (fits-i32-p (+ vmax (cdr bk)))))
-             ib1)
-           ib1))
-        (_ ib1))))
-
-  ;; True when `ss` contains any `SFor` (direct or inside `SIf`), used to reserve GPRs for inner loop counters & CSE.
-  (def stmts-has-for-p ((ss (list ir/Stmt))) -> bool
-    (if (null ss) nil
-      (or (match (car ss)
-            ((ir/SFor _ n _) (fx> n 1))
-            ((ir/SLoopExit _ _ _ _) t)
-            ((ir/SIf _ th el) (or (stmts-has-for-p th) (stmts-has-for-p el)))
-            (_ nil))
-          (stmts-has-for-p (cdr ss)))))
-
-  ;; Simplify `IExpr` by folding constant arithmetic, constant `IVar` bounds (`lo == hi`), and in-bounds `IClamp`.
-  (def simplify-iexpr ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> ir/IExpr
-    (match ix
-      ((ir/IVar nm)
-       (if (reserved-ib-name-p nm) ix
-         (if-some (ba (map-get ib nm))
-           (if (fx= (car ba) (cdr ba)) (ir/IConst (car ba)) ix)
-           ix)))
-      ((ir/IClamp lo hi a)
-       (let ((a1 (simplify-iexpr ib a)))
-         (if-some (ba (iexpr-bounds ib a1))
-           (if (and (fx>= (car ba) lo) (fx<= (cdr ba) hi)) a1 (ir/IClamp lo hi a1))
-           (ir/IClamp lo hi a1))))
-      ((ir/IAdd a b)
-       (let ((a1 (simplify-iexpr ib a)) (b1 (simplify-iexpr ib b)))
-         (match a1
-           ((ir/IConst ca)
-            (match b1
-              ((ir/IConst cb) (if (fits-i32-p (+ ca cb)) (ir/IConst (fx+ ca cb)) (ir/IAdd a1 b1)))
-              ((ir/IAdd (ir/IConst c2) r)
-               (if (fits-i32-p (+ ca c2))
-                 (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
-                 (ir/IAdd a1 b1)))
-              ((ir/IAdd r (ir/IConst c2))
-               (if (fits-i32-p (+ ca c2))
-                 (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (if (fx= ca 0) b1 (ir/IAdd a1 b1)))))
-           ((ir/IAdd (ir/IConst c2) r)
-            (match b1
-              ((ir/IConst cb)
-               (if (fits-i32-p (+ c2 cb))
-                 (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (ir/IAdd a1 b1))))
-           ((ir/IAdd r (ir/IConst c2))
-            (match b1
-              ((ir/IConst cb)
-               (if (fits-i32-p (+ c2 cb))
-                 (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (ir/IAdd a1 b1))))
-           (_ (match b1 ((ir/IConst cb) (if (fx= cb 0) a1 (ir/IAdd a1 b1))) (_ (ir/IAdd a1 b1)))))))
-      ((ir/IMulc c a)
-       (let ((a1 (simplify-iexpr ib a)))
-         (match a1
-           ((ir/IConst ca) (if (fits-i32-p (* c ca)) (ir/IConst (fx* c ca)) (ir/IMulc c a1)))
-           (_ (if (fx= c 1) a1 (ir/IMulc c a1))))))
-      ((ir/IMask k a) (ir/IMask k (simplify-iexpr ib a)))
-      (_ ix)))
-
-  ;; Canonical structural string key for `IExpr` CSE lookup.
-  (def iexpr-key ((ix ir/IExpr)) -> str
-    (match ix
-      ((ir/IConst c) (cat "#" (str c)))
-      ((ir/IVar nm) (cat "$" nm))
-      ((ir/IAdd a b) (cat "(+" (iexpr-key a) "," (iexpr-key b) ")"))
-      ((ir/IMulc c a) (cat "(*" (str c) "," (iexpr-key a) ")"))
-      ((ir/IMask k a) (cat "(&" (str k) "," (iexpr-key a) ")"))
-      ((ir/IClamp lo hi a) (cat "([" (str lo) ":" (str hi) "]" (iexpr-key a) ")"))))
-
-  ;; Peel constant element offset from `ix` when safe (including `c - k*i` when `0 <= c < rcount`).
-  (def- peel-add-const ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
-    (match ix
-      ((ir/IConst c) (cons nil c))
-      ((ir/IAdd a b)
-       (let* ((pa (peel-add-const a)) (pb (peel-add-const b))
-              (s (+ (cdr pa) (cdr pb))))
-         (if (not (fits-i32-p s))
-           (cons ix 0)
-           (let ((s64 (if (fixnump s) s 0)))
-             (if-some (ba (car pa))
-               (if-some (bb (car pb)) (cons (ir/IAdd ba bb) s64) (cons ba s64))
-               (if-some (bb (car pb)) (cons bb s64) (cons nil s64)))))))
-      (_ (cons ix 0))))
-
-  ;; Peel constant element offset `c` out of simplified `ix` while ensuring `0 <= c <= rcount - acc-elems`
-  ;; (so `[rbx + idx*eb + slab_off + c*eb]` stays strictly inside the owning region for `x64_audit`!).
-  (def ix-peel-const ((ix ir/IExpr) (rcount i64) (acc-elems i64)) -> (pair (? ir/IExpr) i64)
-    (let* ((pr (peel-add-const ix))
-           (c (cdr pr)))
-      (if (and (fx>= c 0) (fx<= (fx+ c acc-elems) rcount))
-        pr
-        (cons ix 0))))
-
-  ;; Match contiguous 4-float `XInsert` chain loading `rn[ix0..ix0+3]` -> `(rn . ix0)`, or `nil`.
-  (def match-pack4-load ((ib (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair str ir/IExpr))
-    (match e
-      ((ir/XInsert (ir/TF32x4) 3
-         (ir/XInsert (ir/TF32x4) 2
-           (ir/XInsert (ir/TF32x4) 1
-             (ir/XInsert (ir/TF32x4) 0 _ (ir/XLoad (ir/TF32) r0 i0))
-             (ir/XLoad (ir/TF32) r1 i1))
-           (ir/XLoad (ir/TF32) r2 i2))
-         (ir/XLoad (ir/TF32) r3 i3))
-       (if (and (equal r0 r1) (equal r0 r2) (equal r0 r3))
-         (let* ((s0 (simplify-iexpr ib i0))
-                (s1 (simplify-iexpr ib i1))
-                (s2 (simplify-iexpr ib i2))
-                (s3 (simplify-iexpr ib i3))
-                (p0 (peel-add-const s0)) (p1 (peel-add-const s1))
-                (p2 (peel-add-const s2)) (p3 (peel-add-const s3)))
-           (if (and (equal (car p0) (car p1)) (equal (car p0) (car p2)) (equal (car p0) (car p3))
-                    (fx= (cdr p1) (fx+ (cdr p0) 1))
-                    (fx= (cdr p2) (fx+ (cdr p0) 2))
-                    (fx= (cdr p3) (fx+ (cdr p0) 3)))
-             (cons r0 s0)
-             nil))
-         nil))
-      (_ nil)))
-
-  ;; True when `ix` references only variables in `avail` (immutable loop counters or outer locals).
-  (def- ix-vars-ok-p ((ix ir/IExpr) (avail (map str bool))) -> bool
-    (match ix
-      ((ir/IConst _) t)
-      ((ir/IVar nm) (or (map-get avail nm) nil))
-      ((ir/IAdd a b) (and (ix-vars-ok-p a avail) (ix-vars-ok-p b avail)))
-      ((ir/IMulc _ a) (ix-vars-ok-p a avail))
-      ((ir/IMask _ a) (ix-vars-ok-p a avail))
-      ((ir/IClamp _ _ a) (ix-vars-ok-p a avail))))
-
-  ;; True when `ix` is worth caching in a spare GPR (not a bare `IVar` or `IConst`).
-  (def- ix-nontrivial-p ((ix ir/IExpr)) -> bool
-    (match ix ((ir/IConst _) nil) ((ir/IVar _) nil) (_ t)))
-
-  ;; Constant-fold `(XICmp op (TI32|TI64) (XInt _ a) (XInt _ b))` -> `1` (true), `0` (false), or `-1` (dynamic).
-  (def const-icmp-val ((e ir/Expr)) -> i64
-    (match e
-      ((ir/XICmp op ty (ir/XInt _ a) (ir/XInt _ b))
-        (if (and (or (equal ty (ir/TI32)) (equal ty (ir/TI64))) (fixnump a) (fixnump b))
-          (let ((ua (if (equal ty (ir/TI32)) (fxand a 4294967295) a))
-                (ub (if (equal ty (ir/TI32)) (fxand b 4294967295) b))
-                (sa
-                  (cond
-                    ((and (equal ty (ir/TI32)) (fx>= (fxand a 4294967295) 2147483648))
-                     (fx- (fxand a 4294967295) 4294967296))
-                    ((equal ty (ir/TI32)) (fxand a 4294967295))
-                    (t a)))
-                (sb
-                  (cond
-                    ((and (equal ty (ir/TI32)) (fx>= (fxand b 4294967295) 2147483648))
-                     (fx- (fxand b 4294967295) 4294967296))
-                    ((equal ty (ir/TI32)) (fxand b 4294967295))
-                    (t b))))
-            (if (match op
-                  ((ir/IEqI) (fx= ua ub))
-                  ((ir/ILtS) (fx< sa sb))
-                  ((ir/ILeS) (fx<= sa sb))
-                  ((ir/ILtU)
-                    (cond
-                      ((equal ty (ir/TI32)) (fx< ua ub))
-                      ((fx< (fxxor a b) 0) (fx>= a 0))
-                      (t (fx< a b))))
-                  ((ir/ILeU)
-                    (cond
-                      ((equal ty (ir/TI32)) (fx<= ua ub))
-                      ((fx< (fxxor a b) 0) (fx>= a 0))
-                      (t (fx<= a b)))))
-              1
-              0))
-          -1))
-      (_ -1)))
-
-  ;; Record one nontrivial `avail`-only `IExpr` candidate `x` into `(ic . ie)`.
-  (def- record-one-ix ((x ir/IExpr) (avail (map str bool)) (ic (map str i64)) (ie (map str ir/IExpr)))
-      -> (pair (map str i64) (map str ir/IExpr))
-    (if (and (ix-nontrivial-p x) (ix-vars-ok-p x avail))
-      (let ((k (iexpr-key x)))
-        (cons (map-put ic k (fx+ (or (map-get ic k) 0) 1)) (map-put ie k x)))
-      (cons ic ie)))
-
-  ;; Record a single memory-access index `(rn, ix)` (plus `IAdd` sub-terms when `base` uses inner locals)
-  ;; into `(kconst-counts . (ix-counts . ix-exprs))`.
-  (def- record-mem-ix ((rn str) (ix ir/IExpr) (is-const bool) (rcount i64) (acc-elems i64)
-                       (ib (map str (pair i64 i64))) (avail (map str bool)) (kreg-seen (map str i64))
-                       (st (pair (map str i64) (pair (map str i64) (map str ir/IExpr))))) -> (pair (map str i64) (pair (map str i64) (map str ir/IExpr)))
-    (let* ((kc (car st))
-           (ic (car (cdr st)))
-           (ie (cdr (cdr st)))
-           (s (simplify-iexpr ib ix))
-           (pr (ix-peel-const s rcount acc-elems))
-           (base (car pr))
-           (kc1 (if (and is-const (null (map-get kreg-seen rn)))
-                  (map-put kc rn (fx+ (or (map-get kc rn) 0) (if (null base) 2 3)))
-                  kc)))
-      (cond
-        ((null base) (cons kc1 (cons ic ie)))
-        ((and (ix-nontrivial-p base) (ix-vars-ok-p base avail))
-         (cons kc1 (record-one-ix base avail ic ie)))
-        (t
-         (match base
-           ((ir/IAdd a b)
-            (let* ((r1 (record-one-ix a avail ic ie))
-                   (r2 (record-one-ix b avail (car r1) (cdr r1))))
-              (cons kc1 r2)))
-           (_ (cons kc1 (cons ic ie))))))))
-
-  ;; Scan expression `e` for `KConst` accesses and repeated dynamic `IExpr`s.
-  (def- scan-cse-expr ((e ir/Expr) (k-map (map str (pair bool i64))) (ib (map str (pair i64 i64)))
-                       (avail (map str bool)) (kreg-seen (map str i64))
-                       (st (pair (map str i64) (pair (map str i64) (map str ir/IExpr)))))
-      -> (pair (map str i64) (pair (map str i64) (map str ir/IExpr)))
-    (match e
-      ((ir/XLoad ty rn ix)
-       (if-some (info (map-get k-map rn))
-         (record-mem-ix rn ix (car info) (cdr info) (if (ir/ty-vector-p ty) 4 1) ib avail kreg-seen st)
-         st))
-      ((ir/XFBin _ _ a b) (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XFUn _ _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XFma _ a b c)
-       (scan-cse-expr c k-map ib avail kreg-seen
-         (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st))))
-      ((ir/XFCmp _ _ a b) (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XIBin _ _ a b) (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XIUn _ _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XICmp _ _ a b) (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XSelect _ m a b)
-       (scan-cse-expr b k-map ib avail kreg-seen
-         (scan-cse-expr a k-map ib avail kreg-seen (scan-cse-expr m k-map ib avail kreg-seen st))))
-      ((ir/XGuard _ a r) (scan-cse-expr r k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XCvt _ _ _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XSplat _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XExtract _ _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XInsert _ _ a v) (scan-cse-expr v k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XHadd _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      (_ st)))
-
-  ;; Scan straight-line statements of an `SFor` body (staying at current loop depth) for CSE & `KConst` candidates.
-  (def- scan-cse-stmts ((ss (list ir/Stmt)) (k-map (map str (pair bool i64))) (ib (map str (pair i64 i64)))
-                        (avail (map str bool)) (kreg-seen (map str i64))
-                        (st (pair (map str i64) (pair (map str i64) (map str ir/IExpr)))))
-      -> (pair (map str i64) (pair (map str i64) (map str ir/IExpr)))
-    (if (null ss) st
-      (let ((st1
-              (match (car ss)
-                ((ir/SLet _ _ e) (scan-cse-expr e k-map ib avail kreg-seen st))
-                ((ir/SSet _ e) (scan-cse-expr e k-map ib avail kreg-seen st))
-                ((ir/SStore ty rn ix v)
-                 (let ((s0 (scan-cse-expr v k-map ib avail kreg-seen st)))
-                   (if-some (info (map-get k-map rn))
-                     (record-mem-ix rn ix (car info) (cdr info) (if (ir/ty-vector-p ty) 4 1) ib avail kreg-seen s0)
-                     s0)))
-                ((ir/SOut _ e) (scan-cse-expr e k-map ib avail kreg-seen st))
-                ((ir/SIf c th el)
-                 (let ((s0 (scan-cse-expr c k-map ib avail kreg-seen st)))
-                   (scan-cse-stmts el k-map ib (map) kreg-seen (scan-cse-stmts th k-map ib (map) kreg-seen s0))))
-                ((ir/SFor _ _ body) (scan-cse-stmts body k-map ib (map) kreg-seen st))
-                ((ir/SLoopExit _ _ _ body) (scan-cse-stmts body k-map ib (map) kreg-seen st))
-                (_ st))))
-        (scan-cse-stmts (cdr ss) k-map ib avail kreg-seen st1))))
-
-  ;; Pick highest-scoring `(key . score)` entry from `keys` in `m` with `score >= min-s` and not in `excl`.
-  (def- best-key ((ks (list str)) (m (map str i64)) (excl (list str)) (min-s i64) (bk str) (bs i64)) -> (pair str i64)
-    (if (null ks) (cons bk bs)
-      (let* ((k (car ks)) (sc (or (map-get m k) 0)))
-        (if (and (null (member k excl)) (fx>= sc min-s) (fx> sc bs))
-          (best-key (cdr ks) m excl min-s k sc)
-          (best-key (cdr ks) m excl min-s bk bs)))))
-
-  ;; Extract keys from `(list (pair str ir/IExpr))`.
-  (def- map-car-str ((xs (list (pair str ir/IExpr))) (acc (list str))) -> (list str)
-    (if (null xs) acc (map-car-str (cdr xs) (cons (car (car xs)) acc))))
-
-  ;; Greedily pick up to `cap` highest-value `(hoist-kconsts . cache-iexprs)` for an `SFor` body.
-  (def- pick-cse-loop ((cap i64) (kc (map str i64)) (ic (map str i64)) (ie (map str ir/IExpr))
-                       (k-acc (list str)) (i-acc (list (pair str ir/IExpr))))
-      -> (pair (list str) (list (pair str ir/IExpr)))
-    (if (fx<= cap 0)
-      (cons (reverse k-acc) (reverse i-acc))
-      (let* ((bk (best-key (map-keys kc) kc k-acc 4 "" 0))
-             (bi (best-key (map-keys ic) ic (map-car-str i-acc nil) 2 "" 0))
-             (ks (cdr bk))
-             (is (fx* (cdr bi) 3)))
-        (cond
-          ((and (fx<= ks 0) (fx<= is 0)) (cons (reverse k-acc) (reverse i-acc)))
-          ((fx>= is ks)
-           (if-some (ix (map-get ie (car bi)))
-             (pick-cse-loop (fx- cap 1) kc ic ie k-acc (cons (cons (car bi) ix) i-acc))
-             (cons (reverse k-acc) (reverse i-acc))))
-          (t (pick-cse-loop (fx- cap 1) kc ic ie (cons (car bk) k-acc) i-acc))))))
-
-  ;; Record first-appearance order of `KConst` names in `body` so hoisting never swaps `uniq-order` in `x64_audit`.
-  (def- scan-korder-expr ((e ir/Expr) (k-map (map str (pair bool i64))) (acc (list str))) -> (list str)
-    (match e
-      ((ir/XLoad _ rn _)
-       (if-some (info (map-get k-map rn))
-         (if (and (car info) (null (member rn acc))) (cons rn acc) acc)
-         acc))
-      ((ir/XFBin _ _ a b) (scan-korder-expr b k-map (scan-korder-expr a k-map acc)))
-      ((ir/XFUn _ _ a) (scan-korder-expr a k-map acc))
-      ((ir/XFma _ a b c) (scan-korder-expr c k-map (scan-korder-expr b k-map (scan-korder-expr a k-map acc))))
-      ((ir/XFCmp _ _ a b) (scan-korder-expr b k-map (scan-korder-expr a k-map acc)))
-      ((ir/XIBin _ _ a b) (scan-korder-expr b k-map (scan-korder-expr a k-map acc)))
-      ((ir/XIUn _ _ a) (scan-korder-expr a k-map acc))
-      ((ir/XICmp _ _ a b) (scan-korder-expr b k-map (scan-korder-expr a k-map acc)))
-      ((ir/XSelect _ m a b) (scan-korder-expr b k-map (scan-korder-expr a k-map (scan-korder-expr m k-map acc))))
-      ((ir/XGuard _ a r) (scan-korder-expr r k-map (scan-korder-expr a k-map acc)))
-      ((ir/XCvt _ _ _ a) (scan-korder-expr a k-map acc))
-      ((ir/XSplat _ a) (scan-korder-expr a k-map acc))
-      ((ir/XExtract _ _ a) (scan-korder-expr a k-map acc))
-      ((ir/XInsert _ _ a v) (scan-korder-expr v k-map (scan-korder-expr a k-map acc)))
-      ((ir/XHadd _ a) (scan-korder-expr a k-map acc))
-      (_ acc)))
-
-  ;; Scan statements for first-appearance order of `KConst` names.
-  (def- scan-korder-stmts ((ss (list ir/Stmt)) (k-map (map str (pair bool i64))) (acc (list str))) -> (list str)
-    (if (null ss) acc
-      (let ((a1 (match (car ss)
-                  ((ir/SLet _ _ e) (scan-korder-expr e k-map acc))
-                  ((ir/SSet _ e) (scan-korder-expr e k-map acc))
-                  ((ir/SStore _ _ _ v) (scan-korder-expr v k-map acc))
-                  ((ir/SOut _ e) (scan-korder-expr e k-map acc))
-                  ((ir/SIf c th el) (scan-korder-stmts el k-map (scan-korder-stmts th k-map (scan-korder-expr c k-map acc))))
-                  ((ir/SFor _ _ body) (scan-korder-stmts body k-map acc))
-                  ((ir/SLoopExit _ _ _ body) (scan-korder-stmts body k-map acc))
-                  (_ acc))))
-        (scan-korder-stmts (cdr ss) k-map a1))))
-
-  ;; Keep only the leading prefix of `kord` whose members are in `picked` (preserves exact `uniq-order`!).
-  (def- prefix-in-picked ((kord (list str)) (picked (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null kord) (reverse acc))
-      ((not (null (member (car kord) picked))) (prefix-in-picked (cdr kord) picked (cons (car kord) acc)))
-      (t (reverse acc))))
-
-  ;; Build `region-name -> (is-const . count)` map for loop-local CSE/hoisting.
-  (def build-reg-info ((rs (list ir/Region)) (acc (map str (pair bool i64)))) -> (map str (pair bool i64))
-    (if (null rs) acc
-      (let ((r (car rs)))
-        (build-reg-info (cdr rs) (map-put acc (ir/region-name r) (cons (ir/rkind-const-p (ir/region-kind r)) (ir/region-count r)))))))
-
-  ;; Drop any `ix-cache` entries whose canonical key mentions variable `needle` (shadowing hygiene).
-  (def prune-ixc ((ks (list str)) (ixc (map str i64)) (needle str) (acc (map str i64))) -> (map str i64)
-    (if (null ks) acc
-      (let ((k (car ks)))
-        (if (fx>= (string-find k needle 0) 0)
-          (prune-ixc (cdr ks) ixc needle acc)
-          (if-some (v (map-get ixc k))
-            (prune-ixc (cdr ks) ixc needle (map-put acc k v))
-            (prune-ixc (cdr ks) ixc needle acc))))))
-
-  ;; Peel SIB scale multiplier from `IMulc k (IVar vn)` when `k * eb` fits in `{2, 4, 8}`, returning `(ix . scale)`.
-  (def peel-sib-scale ((ix ir/IExpr) (eb i64)) -> (pair ir/IExpr i64)
-    (match ix
-      ((ir/IMulc k (ir/IVar vn))
-       (let ((sc (fx* k eb)))
-         (if (or (fx= sc 2) (fx= sc 4) (fx= sc 8))
-           (cons (ir/IVar vn) sc)
-           (cons ix eb))))
-      (_ (cons ix eb))))
-
-  ;; Plan up to `cap` spare-GPR assignments `(kconst-rns . iexpr-cse-pairs)` for an `SFor` body.
-  (def collect-for-cse ((body (list ir/Stmt)) (k-map (map str (pair bool i64)))
-                        (ib (map str (pair i64 i64))) (avail (map str bool))
-                        (kreg-seen (map str i64)) (cap i64))
-      -> (pair (list str) (list (pair str ir/IExpr)))
-    (if (fx<= cap 0)
-      (cons nil nil)
-      (let* ((st (scan-cse-stmts body k-map ib avail kreg-seen (cons (map) (cons (map) (map)))))
-             (pk (pick-cse-loop cap (car st) (car (cdr st)) (cdr (cdr st)) nil nil))
-             (kord (reverse (scan-korder-stmts body k-map nil)))
-             (ks1 (prefix-in-picked kord (car pk) nil)))
-        (cons ks1 (cdr pk)))))
-
-  ;; Byte size of a value of type `ty` in memory (`4`, `8`, or `16`).
-  (def ty-slot-bytes ((ty ir/Ty)) -> i64
-    (if (ir/ty-vector-p ty) 16
-      (match ty ((ir/TF64) 8) ((ir/TI64) 8) ((ir/TMask) 8) (_ 4))))
-
-  ;; `vmov` kind code (`4=vmovss, 8=vmovsd, 16=vmovups, 17=vmovaps`) for `ty` in aligned stack vs unaligned slab.
-  (def ty-vmov-kind ((ty ir/Ty) (aligned-p bool)) -> i64
-    (cond
-      ((ir/ty-vector-p ty) (if aligned-p 17 16))
-      ((equal ty (ir/TF64)) 8)
-      (t 4)))
-
-  ;; Load memory source `m` of type `ty` into `dst` (`wide-p=t` emits 256-bit YMM loads).
-  (def emit-load-memsrc-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (m MemSrc) (wide-p bool)) -> enc/X64Buf
-    (match m
-      ((MSRip sym) (if wide-p (enc/x-vmov256-rip b 17 dst sym) (enc/x-vmov-rip b (ty-vmov-kind ty t) dst sym)))
-      ((MSDisp base disp)
-       (if wide-p (enc/x-vmov256-rm b 16 dst base disp) (enc/x-vmov-rm b (ty-vmov-kind ty (fx= base (enc/RSP))) dst base disp)))
-      ((MSSib base idx sc disp)
-       (if wide-p (enc/x-vmov256-rsib b 16 dst base idx sc disp) (enc/x-vmov-rsib b (ty-vmov-kind ty nil) dst base idx sc disp)))
-      (_ b)))
-
-  ;; True when `e` can be loaded cleanly AFTER `c` (preserving `XMM2`/`RAX`) without spilling.
-  (def delay-after-c-p ((env (map str ra/LocSlot)) (e ir/Expr) (c-in-xmm bool)) -> bool
-    (match e
-      ((ir/XVar _) t)
-      (_ (and c-in-xmm (simple-leaf-p env e)))))
-
-  ;; Schedule `sl` to be freed after statement index `lu` in pending-free map `pf`.
-  (def sched-free ((pf (map i64 (list ra/LocSlot))) (lu i64) (sl ra/LocSlot)) -> (map i64 (list ra/LocSlot))
-    (map-put pf lu (cons sl (or (map-get pf lu) nil))))
-
-  ;; Hoist `KConst` base pointers into spare GPRs before a loop header.
-  (def emit-hoist-kconsts ((b enc/X64Buf) (lp ra/LocPool) (gcap i64) (rns (list str)) (kregs (map str i64)))
-      -> (pair enc/X64Buf (pair ra/LocPool (map str i64)))
-    (if (null rns) (cons b (cons lp kregs))
-      (let* ((rn (car rns))
-             (ap (ra/lp-alloc-caps lp (ir/TI64) 0 gcap)) (sl (car ap)) (lp1 (cdr ap)))
-        (if (ra/LocSlot-is-reg sl)
-          (let ((rg (ra/LocSlot-idx sl)))
-            (emit-hoist-kconsts (enc/x-lea-rip b rg (cat "Lconst_" rn)) lp1 gcap (cdr rns) (map-put kregs rn rg)))
-          (cons b (cons lp kregs))))))
-
-  ;; True when register `r` is bound in `m` (protects hoisted `KConst`, cached `IExpr`, and promoted delay GPRs).
-  (def- map-has-reg-p ((ks (list str)) (m (map str i64)) (r i64)) -> bool
-    (cond
-      ((null ks) nil)
-      ((fx= (or (map-get m (car ks)) -1) r) t)
-      (t (map-has-reg-p (cdr ks) m r))))
-
-  ;; True when `e` references `vn` as a value expression (`XVar vn`, ignoring `IExpr` index uses).
-  (def- expr-uses-xvar-p ((e ir/Expr) (vn str)) -> bool
-    (match e
-      ((ir/XVar nm) (equal nm vn))
-      ((ir/XFBin _ _ a b) (or (expr-uses-xvar-p a vn) (expr-uses-xvar-p b vn)))
-      ((ir/XFUn _ _ a) (expr-uses-xvar-p a vn))
-      ((ir/XFma _ a b c) (or (expr-uses-xvar-p a vn) (expr-uses-xvar-p b vn) (expr-uses-xvar-p c vn)))
-      ((ir/XFCmp _ _ a b) (or (expr-uses-xvar-p a vn) (expr-uses-xvar-p b vn)))
-      ((ir/XIBin _ _ a b) (or (expr-uses-xvar-p a vn) (expr-uses-xvar-p b vn)))
-      ((ir/XIUn _ _ a) (expr-uses-xvar-p a vn))
-      ((ir/XICmp _ _ a b) (or (expr-uses-xvar-p a vn) (expr-uses-xvar-p b vn)))
-      ((ir/XSelect _ m a b) (or (expr-uses-xvar-p m vn) (expr-uses-xvar-p a vn) (expr-uses-xvar-p b vn)))
-      ((ir/XGuard _ a r) (or (expr-uses-xvar-p a vn) (expr-uses-xvar-p r vn)))
-      ((ir/XCvt _ _ _ a) (expr-uses-xvar-p a vn))
-      ((ir/XSplat _ a) (expr-uses-xvar-p a vn))
-      ((ir/XExtract _ _ a) (expr-uses-xvar-p a vn))
-      ((ir/XInsert _ _ a v) (or (expr-uses-xvar-p a vn) (expr-uses-xvar-p v vn)))
-      ((ir/XHadd _ a) (expr-uses-xvar-p a vn))
-      ((ir/XDelayRead _ d) (expr-uses-xvar-p d vn))
-      (_ nil)))
-
-  ;; True when statement list `ss` references `vn` as a non-shadowed `XVar` value.
-  (def stmts-uses-xvar-p ((ss (list ir/Stmt)) (vn str)) -> bool
-    (if (null ss) nil
-      (let ((st (car ss)))
-        (match st
-          ((ir/SLet nm _ e) (or (expr-uses-xvar-p e vn) (if (equal nm vn) nil (stmts-uses-xvar-p (cdr ss) vn))))
-          ((ir/SSet _ e) (or (expr-uses-xvar-p e vn) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SStore _ _ _ v) (or (expr-uses-xvar-p v vn) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SOut _ e) (or (expr-uses-xvar-p e vn) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SDelayWrite _ v) (or (expr-uses-xvar-p v vn) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SIf c th el)
-           (or (expr-uses-xvar-p c vn) (stmts-uses-xvar-p th vn) (stmts-uses-xvar-p el vn) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SFor lv _ body) (or (if (equal lv vn) nil (stmts-uses-xvar-p body vn)) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SLoopExit lv _ test body)
-           (or (if (equal lv vn) nil (or (expr-uses-xvar-p test vn) (stmts-uses-xvar-p body vn))) (stmts-uses-xvar-p (cdr ss) vn)))
-          (_ (stmts-uses-xvar-p (cdr ss) vn))))))
-
-  ;; Collect every variable name targeted by `SSet` anywhere in `ss` (including nested `SIf`/`SFor`/`SLoopExit`).
-  (def stmts-mutated-vars ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
-    (if (null ss) acc
-      (let ((a1 (match (car ss)
-                  ((ir/SSet nm _) (if (null (member nm acc)) (cons nm acc) acc))
-                  ((ir/SIf _ th el) (stmts-mutated-vars el (stmts-mutated-vars th acc)))
-                  ((ir/SFor _ _ body) (stmts-mutated-vars body acc))
-                  ((ir/SLoopExit _ _ _ body) (stmts-mutated-vars body acc))
-                  (_ acc))))
-        (stmts-mutated-vars (cdr ss) a1))))
-
-  ;; Drop all names in `vs` from `(u32 . (ib . ixc))` so reassigned variables never keep stale bounds or cached GPRs.
-  (def drop-vars-from-cse ((vs (list str)) (u32 (map str bool)) (ib (map str (pair i64 i64))) (ixc (map str i64)))
-      -> (pair (map str bool) (pair (map str (pair i64 i64)) (map str i64)))
-    (if (null vs) (cons u32 (cons ib ixc))
-      (let* ((nm (car vs))
-             (ib1 (if (reserved-ib-name-p nm) ib (map-del (map-del ib nm) (cat "__fb_" nm)))))
-        (drop-vars-from-cse (cdr vs) (map-del u32 nm) ib1
-                            (prune-ixc (map-keys ixc) ixc (cat "$" nm) (map))))))
-
-  ;; Drop any eviction candidates whose physical GPR is currently owned by `kregs`, `ixc`, or `dregs`, taking up to `limit`.
-  (def filter-evict-regs ((evs (list (pair str ra/LocSlot)))
-                          (kregs (map str i64)) (ixc (map str i64)) (dregs (map str i64))
-                          (limit i64) (acc (list (pair str ra/LocSlot)))) -> (list (pair str ra/LocSlot))
-    (if (or (null evs) (fx<= limit 0)) (reverse acc)
-      (let ((r (ra/LocSlot-idx (cdr (car evs)))))
-        (if (or (map-has-reg-p (map-keys kregs) kregs r)
-                (map-has-reg-p (map-keys ixc) ixc r)
-                (map-has-reg-p (map-keys dregs) dregs r))
-          (filter-evict-regs (cdr evs) kregs ixc dregs limit acc)
-          (filter-evict-regs (cdr evs) kregs ixc dregs (fx- limit 1) (cons (car evs) acc)))))))
+      (_ nil))))

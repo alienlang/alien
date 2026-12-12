@@ -1307,29 +1307,6 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
     }
 }
 
-/* Bounded chunk depth for pipelined pure one-shot / multimem replays: 32 replays amortize host
- * stream-wait latency to ~0.3 us/iter on microsecond AllReduce graphs while capping queued work
- * well inside the 10 s drain timeout even on heavy multi-millisecond TP4 decode graphs. */
-#define RT_DG_OS_BATCH_CHUNK 32
-
-/* Pure one-shot / multimem single-group graphs carry zero CUevent replay marks and clock every
- * collective (plus the final barrier) from the channel's monotonic host progress words and error
- * word. Pipelining up to RT_DG_OS_BATCH_CHUNK launches per bounded rt_dist_graph_wait keeps full
- * per-collective hang detection, bounded abort drain, and microsecond kernel abort while removing
- * per-replay host synchronization bubbles. ALIEN_ML_DIST_ONESHOT_BATCH_WAIT=0 restores per-iteration waits. */
-static bool rt_dg_can_batch_os(const RtDistGraph *dg, int gid, int repeat) {
-    if (repeat <= 1 || gid <= 0 || gid >= RT_MAX_CGRAPHS || !dg) return false;
-    if (dg->n == 0 || g_os_gcolls[gid] != dg->n) return false;
-    if (dg->sparse_any || dg->sparse_tail || dg->fin_commit || rt_dg_needs_commit(dg)) return false;
-    if (rt_os_marks_env()) return false;
-    const char *env = getenv("ALIEN_ML_DIST_ONESHOT_BATCH_WAIT");
-    if (env && strcmp(env, "0") == 0) return false;
-    for (uint32_t i = 0; i < dg->n; ++i) {
-        if (dg->marks[2u * i] != NULL || dg->marks[2u * i + 1u] != NULL) return false;
-    }
-    return rt_dg_os_mask(dg, gid) != 0u;
-}
-
 /* CGRAPH_RUN hook for graphs with collectives: one verified exchange on the verification group, then launch(es) +
  * bounded waits. `local_code` non-empty = this rank already failed a local pre-check: it joins poisoned. */
 static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, const char *local_code,
@@ -1386,26 +1363,18 @@ static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, co
     bool use_ev = profile && st->cu.has_batch_events && st->cu.cuEventRecord && st->cu.cuEventElapsedTime &&
                   st->cu.cuEventRecord(st->cu.ev_start, st->cu.stream) == CUDA_SUCCESS;
     CUresult er = (CUresult)RT_CUDA_ERROR_NOT_READY;
-    const bool batch_os = rt_dg_can_batch_os(dg, gid, repeat);
-    const int os_chunk = batch_os ? RT_DG_OS_BATCH_CHUNK : 1;
-    for (int it = 0; it < repeat; ) {
-        int chunk_end = it + os_chunk;
-        if (chunk_end > repeat) chunk_end = repeat;
-        for (int j = it; j < chunk_end; ++j) {
-            CUresult r = st->cu.cuGraphLaunch(st->cgraphs[gid].exec, st->cu.stream);
-            if (r != CUDA_SUCCESS) {
-                /* The peers launched after the verified header and will wait for this rank: abort. */
-                if (batch_os && j > it) (void)rt_dg_os_abort(st, rt_dg_os_mask(dg, gid), true);
-                rt_dg_abort_replay(st, dg, first);
-                if (!st->poisoned && rt_cuda_sync(st) != CUDA_SUCCESS) st->poisoned = true;
-                RT_DG_FAIL(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA",
-                           "cuGraphLaunch failed (%d) after the verified replay header; communicator aborted", r);
-            }
-            st->cuda_launches++;
-            if (use_ev && j == repeat - 1) er = st->cu.cuEventRecord(st->cu.ev_stop, st->cu.stream);
+    for (int it = 0; it < repeat; ++it) {
+        CUresult r = st->cu.cuGraphLaunch(st->cgraphs[gid].exec, st->cu.stream);
+        if (r != CUDA_SUCCESS) {
+            /* The peers launched after the verified header and will wait for this rank: abort. */
+            rt_dg_abort_replay(st, dg, first);
+            if (!st->poisoned && rt_cuda_sync(st) != CUDA_SUCCESS) st->poisoned = true;
+            RT_DG_FAIL(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA",
+                       "cuGraphLaunch failed (%d) after the verified replay header; communicator aborted", r);
         }
+        st->cuda_launches++;
+        if (use_ev && it == repeat - 1) er = st->cu.cuEventRecord(st->cu.ev_stop, st->cu.stream);
         if (!rt_dist_graph_wait(st, gid, it, errcode, errbuf, errsz)) return false;
-        it = chunk_end;
     }
     if (rt_dg_needs_commit(dg) || dg->fin_commit) {
         /* C4: multi-group commit (see rt_dg_needs_commit), or the final step of a single-group graph with one-sided /

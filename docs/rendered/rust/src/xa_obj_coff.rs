@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 108 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -213,12 +213,10 @@ pub fn xa_obj_coff_encode_uop(op: Val, use_fp_p: Val, slots_rev: Val) -> Val {
         }
     } else if al_eq(kind, sym("alloc")) {
         let sz = nth(2, op);
-        if (!(numberp(sz) && (!f64p(sz)) && (sz > 0) && (sz <= 4294967288) && ((sz & 7) == 0))) {
-            panic!("{}", concat("xa-obj-coff-emit: invalid Win64 unwind alloc size: ", sz.to_string()));
-        } else if ((sz >= 8) && (sz <= 128)) {
+        if ((sz >= 8) && (sz <= 128) && ((sz & 7) == 0)) {
             let info = al_wrap(((sz >> 3) - 1));
             cons((off | al_wrap(((2 | al_wrap((info << 4))) << 8))), slots_rev)
-        } else if (sz <= 524280) {
+        } else if ((sz > 128) && (sz <= 524280) && ((sz & 7) == 0)) {
             let s0 = (off | al_wrap((1 << 8)));
             let s1 = (sz >> 3);
             cons(s1, cons(s0, slots_rev))
@@ -231,19 +229,15 @@ pub fn xa_obj_coff_encode_uop(op: Val, use_fp_p: Val, slots_rev: Val) -> Val {
     } else if al_eq(kind, sym("save-xmm128")) {
         let xmm = (nth(2, op) & 15);
         let disp = nth(3, op);
-        if (!(numberp(disp) && (!f64p(disp)) && (disp >= 0) && (disp <= 4294967280) && ((disp & 15) == 0))) {
-            panic!("{}", concat("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: ", disp.to_string()));
+        let scaled = (disp >> 4);
+        if (scaled <= 65535) {
+            let s0 = (off | al_wrap(((8 | al_wrap((xmm << 4))) << 8)));
+            cons(scaled, cons(s0, slots_rev))
         } else {
-            let scaled = (disp >> 4);
-            if (scaled <= 65535) {
-                let s0 = (off | al_wrap(((8 | al_wrap((xmm << 4))) << 8)));
-                cons(scaled, cons(s0, slots_rev))
-            } else {
-                let s0 = (off | al_wrap(((9 | al_wrap((xmm << 4))) << 8)));
-                let s1 = (disp & 65535);
-                let s2 = ((disp >> 16) & 65535);
-                cons(s2, cons(s1, cons(s0, slots_rev)))
-            }
+            let s0 = (off | al_wrap(((9 | al_wrap((xmm << 4))) << 8)));
+            let s1 = (disp & 65535);
+            let s2 = ((disp >> 16) & 65535);
+            cons(s2, cons(s1, cons(s0, slots_rev)))
         }
     } else {
         slots_rev
@@ -447,16 +441,6 @@ pub fn xa_obj_coff_emit_ext_syms(exts: Val, idx: Val, ext_m: Val, str_rev: Val, 
     }
 }
 
-/// Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
-// local
-fn xa_obj_coff_chk_rel32(val: Val, sname: Val) -> Val {
-    if (numberp(val) && (!f64p(val)) && (val >= -2147483648) && (val <= 2147483647)) {
-        val
-    } else {
-        panic!("{}", concat("xa-obj-coff-emit: 32-bit relocation addend out of range for ", concat(sname.to_string(), concat(": ", val.to_string()))));
-    }
-}
-
 /// Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
 pub fn xa_obj_coff_proc_trelocs(trelocs: Val, text_sz: Val, local_m: Val, ext_m: Val, patch_m: Val, acc: Val) -> Val {
     if trelocs.is_none() {
@@ -481,8 +465,7 @@ pub fn xa_obj_coff_proc_trelocs(trelocs: Val, text_sz: Val, local_m: Val, ext_m:
                 if sidx.is_none() {
                     panic!("{}", concat("xa-obj-coff-emit: undefined external symbol: ", sname));
                 } else {
-                    let a32 = xa_obj_coff_chk_rel32(addend, sname);
-                    let pm1 = (if (!(a32 == 0)) { xa_obj_coff_patch_u32(patch_m, off, a32) } else { patch_m });
+                    let pm1 = (if (!(addend == 0)) { xa_obj_coff_patch_u32(patch_m, off, addend) } else { patch_m });
                     xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons(vec![off, sidx, rtype], acc))
                 }
             } else {
@@ -491,7 +474,7 @@ pub fn xa_obj_coff_proc_trelocs(trelocs: Val, text_sz: Val, local_m: Val, ext_m:
                     panic!("{}", concat("xa-obj-coff-emit: undefined local symbol: ", sname));
                 } else {
                     let sidx = head(hit);
-                    let inl = xa_obj_coff_chk_rel32((tail(hit) + addend), sname);
+                    let inl = (tail(hit) + addend);
                     let pm1 = xa_obj_coff_patch_u32(patch_m, off, inl);
                     xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons(vec![off, sidx, rtype], acc))
                 }
@@ -2404,59 +2387,11 @@ pub fn xa_be_x64_leaf_chk_loop_td(params: Val, pos: Val, gi: Val, win64_p: Val, 
     }
 }
 
-/// Count total non-f64 (GPR) parameters in `params`.
-// local
-fn xa_be_x64_leaf_cnt_gpr(params: Val, n: Val) -> Val {
-    if params.is_none() {
-        n
-    } else {
-        xa_be_x64_leaf_cnt_gpr(tail(params), (if (xa_be_x64_param_fty(head(params)) == "f64") { n } else { al_wrap((n + 1)) }))
-    }
-}
-
-/// Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
-/// (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
-// local
-fn xa_be_x64_leaf_chk_i64_or_loop(params: Val, gi: Val, seen_i64: Val, acc: Val) -> Val {
-    if params.is_none() {
-        if al_truthy(&(seen_i64)) {
-            cons(vec![25, 11, 0], cons(vec![35, 0, 61], acc))
-        } else {
-            acc
-        }
-    } else {
-        let fty = xa_be_x64_param_fty(head(params));
-        if (fty == "f64") {
-            xa_be_x64_leaf_chk_i64_or_loop(tail(params), gi, seen_i64, acc)
-        } else {
-            let reg = nth(gi, vec![7, 6, 2, 1, 8, 9]);
-            if ((fty == "i64") || (fty == "int")) {
-                let a1 = if al_truthy(&(seen_i64)) {
-                    cons(vec![25, 0, 9], cons(vec![148, 9, reg, 10, 0, 0], acc))
-                } else {
-                    cons(vec![148, 0, reg, 10, 0, 0], acc)
-                };
-                xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), true, a1)
-            } else if ((fty == "u64") || (fty == "c-ptr")) {
-                let a1 = cons(vec![25, 11, 9], cons(vec![35, 9, 60], cons(vec![1, 9, reg], acc)));
-                xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, a1)
-            } else {
-                xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, acc)
-            }
-        }
-    }
-}
-
 /// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 pub fn xa_be_x64_leaf_chk_args_td(params: Val, win64_p: Val, acc: Val) -> Val {
-    let ni64 = xa_be_x64_leaf_cnt_i64(params, 0);
-    let use_bias = (ni64 >= 2);
+    let use_bias = (xa_be_x64_leaf_cnt_i64(params, 0) >= 2);
     let a0 = (if al_truthy(&(use_bias)) { cons(vec![4, 10, 1152921504606846976], acc) } else { acc });
-    if (al_truthy(&(use_bias)) && (!al_truthy(&(win64_p))) && (xa_be_x64_leaf_cnt_gpr(params, 0) <= 5)) {
-        xa_be_x64_leaf_chk_i64_or_loop(params, 0, None, a0)
-    } else {
-        xa_be_x64_leaf_chk_loop_td(params, 0, 0, win64_p, use_bias, a0)
-    }
+    xa_be_x64_leaf_chk_loop_td(params, 0, 0, win64_p, use_bias, a0)
 }
 
 /// Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so

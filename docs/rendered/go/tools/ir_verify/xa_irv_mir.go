@@ -3382,7 +3382,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 		dst := xavI1(ins)
 		base := xavI2(ins)
 		disp := xavI3(ins)
-		if ((!((amask & xavBitm(base)) == 0)) && numberp(disp) && (disp >= 1) && (disp <= 6)) {
+		if ((!((amask & xavBitm(base)) == 0)) && (!((disp & 7) == 0))) {
 			return alValues(xavVkSet(vk, dst, 1), rslots, xavNfxSet(nfx, dst))
 		} else if ((disp == -8) &&
 			(!(prevIns == nil)) &&
@@ -3569,28 +3569,6 @@ func xavAmirUpdateVkindB(ins []any, prevIns any, prevVk int64, prevAux int64, pr
 			}
 		} else {
 			return alValues(vk, rslots, nfx)
-		}
-	case 63, 64:
-		r := xavI1(ins)
-		if (alTruthy(xavAmirAdrRegP(0, amask, aux, fpm, cd)) ||
-			alTruthy(xavAmirAdrRegP(r, amask, aux, fpm, cd))) {
-			return alValues(xavVkSet(xavVkSet(vk, 0, 2), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
-		} else {
-			return xavUpdateVkind(
-				ins,
-				prevIns,
-				prevVk,
-				prevNfx,
-				rsp,
-				framed,
-				nslots,
-				vk,
-				rslots,
-				nil,
-				nfx,
-				codeLbls,
-				fpm,
-			)
 		}
 	default:
 		return xavUpdateVkind(
