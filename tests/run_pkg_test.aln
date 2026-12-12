@@ -5676,7 +5676,8 @@
 (def- run-bayes-nuts ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-catalog-count repo-dir)
-    (scicomp-compiles repo-dir alien tmp-dir (list "bayes_core" "bayes_diagnostics" "bayes_nuts" "bayes_advi" "bayes_smc"))
+    (scicomp-compiles repo-dir alien tmp-dir
+      (list "bayes_limits" "bayes_core" "bayes_diagnostics" "bayes_nuts" "bayes_advi" "bayes_smc"))
     (transcript-parity repo-dir alien tmp-dir "bayes_nuts" "tests/bayes_nuts_test.aln")
     (run-modes repo-dir alien "bayes_nuts R79 Stan metric windows and tied/odd-length tail ESS"
       "tests/bayes_nuts_r79_regress_test.aln" (list "--strict-types" "--caps" "none")
