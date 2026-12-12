@@ -227,16 +227,20 @@
          ;; Real IPv6 loopback TCP connect test via acr-tcp6-listen-opt + os-net-tcp6-connect
          (tcp6-ok
            (let ((lp (anet/acr-tcp6-listen-opt 0)))
-             (if (null lp)
-               t
-               (let* ((lfd (car lp))
-                      (port (cdr lp))
-                      (c-res (tlsh/os-net-tcp6-connect "::1" port 1000))
-                      (_cl (anet/acr-tcp-close lfd)))
-                 (match c-res
-                   ((res/Ok h)
-                    (let ((_ch (tlsh/os-net-tcp-close h))) t))
-                   ((res/Err _e) nil)))))))
+             (cond
+               ((null lp)
+                (progn (print "[SKIP] 1. host IPv6 TCP connect: ::1 listen unavailable") t))
+               ((and (fx= (car lp) 0) (fx= (cdr lp) 0))
+                (progn (print "[SKIP] 1. host IPv6 TCP connect: ACR reactor unavailable (compile with --acr)") t))
+               (t
+                (let* ((lfd (car lp))
+                       (port (cdr lp))
+                       (c-res (tlsh/os-net-tcp6-connect "::1" port 1000))
+                       (_cl (anet/acr-tcp-close lfd)))
+                  (match c-res
+                    ((res/Ok h)
+                     (let ((_ch (tlsh/os-net-tcp-close h))) t))
+                    ((res/Err _e) nil))))))))
     (run-section "1. IPv6 AAAA DNS, Effective-Zone & TCP6/TLS6"
       (list
         ;; BACKEND-HOST (is-native = nil)
@@ -490,48 +494,51 @@
          (cert-der (car cert-pair))
          (priv-key (cdr cert-pair))
          (lp (anet/acr-tcp-listen-opt 0)))
-    (if (null lp)
-      nil
-      (let* ((lfd (car lp))
-             (port (cdr lp))
-             (srv (spawn duplex-echo-server (list lfd cert-der priv-key)))
-             (pin (tlsh/tlssessionfacts-leaf-pin
-                    (tlsh/os-net-tls-verify-peer-der cert-der "127.0.0.1" 3 0 nil "" nil)))
-             (seed (repeat-byte 7 32))
-             (c-res (tlsh/os-net-tls-connect-duplex 2 "127.0.0.1" port "127.0.0.1" 3 0 "" (list pin) 3000 seed)))
-        (match c-res
-          ((res/Err _e)
-           (let ((_cl (anet/acr-tcp-close lfd))) nil))
-          ((res/Ok h)
-           (match (tlsh/os-net-tls-handoff-duplex h 2 "")
-             ((res/Err _e)
-              (let ((_cl (anet/acr-tcp-close lfd))) nil))
-             ((res/Ok pair)
-              (let* ((tx0 (tlsh/duplextlslanepair-tx-conn pair))
-                     (rx0 (tlsh/duplextlslanepair-rx-conn pair))
-                     (consumed (tlsh/duplextlslanepair-consumed-handle pair))
-                     ;; Consumed handle is closed=t and rejects re-handoff ERR_STATE
-                     (re-consumed-err (err-eq-p (tlsh/os-net-tls-handoff-duplex consumed 2 "") "ERR_STATE"))
-                     ;; Stale original handle rejects re-handoff WITHOUT wiping live tx0/rx0 SecretSlots!
-                     (re-stale-err (err-eq-p (tlsh/os-net-tls-handoff-duplex h 2 "") "ERR_NET_RESET"))
-                     ;; Exercise TX immediately after stale re-handoff (proves SecretSlots stayed live!)
-                     (tx1 (atls/acr-tls-write tx0 "ping"))
-                     ;; Exercise RX immediately after handoff via acr-tls-read-duplex (lane 2)
-                     (rx-res (if (null tx1) nil (atls/acr-tls-read-duplex rx0 3000 (lambda () t))))
-                     (got-echo (and (not (null rx-res)) (equal (cdr rx-res) "ping")))
-                     ;; Run TX KeyUpdate right before real joined retirement (pass actual tx-aborted!)
-                     (ku (if (null tx1) nil (atls/acr-tls-key-update tx1 nil)))
-                     (tx-aborted (null ku))
-                     (tx2 (if (null ku) (if (null tx1) tx0 tx1) ku))
-                     (rx1 (if (null rx-res) rx0 (car rx-res)))
-                     (ret (tlsh/os-net-tls-duplex-retire-both tx2 rx1 tx-aborted nil))
-                     ;; Confirm fd is actually closed: subsequent close & write both return nil
-                     (fd-really-closed (and (not (atls/acr-tls-close tx2))
-                                            (null (atls/acr-tls-write tx2 "x"))))
-                     (_cl (anet/acr-tcp-close lfd)))
-                (and re-consumed-err re-stale-err got-echo fd-really-closed
-                     (tlsh/duplextlsretireresult-both-scrubbed ret)
-                     (tlsh/duplextlsretireresult-fd-closed-once ret)))))))))))
+    (cond
+      ((null lp) nil)
+      ((and (fx= (car lp) 0) (fx= (cdr lp) 0))
+       (progn (print "[SKIP] 3. real slot-backed acr-tls-handoff-duplex: ACR reactor unavailable (compile with --acr)") t))
+      (t
+       (let* ((lfd (car lp))
+              (port (cdr lp))
+              (srv (spawn duplex-echo-server (list lfd cert-der priv-key)))
+              (pin (tlsh/tlssessionfacts-leaf-pin
+                     (tlsh/os-net-tls-verify-peer-der cert-der "127.0.0.1" 3 0 nil "" nil)))
+              (seed (repeat-byte 7 32))
+              (c-res (tlsh/os-net-tls-connect-duplex 2 "127.0.0.1" port "127.0.0.1" 3 0 "" (list pin) 3000 seed)))
+         (match c-res
+           ((res/Err _e)
+            (let ((_cl (anet/acr-tcp-close lfd))) nil))
+           ((res/Ok h)
+            (match (tlsh/os-net-tls-handoff-duplex h 2 "")
+              ((res/Err _e)
+               (let ((_cl (anet/acr-tcp-close lfd))) nil))
+              ((res/Ok pair)
+               (let* ((tx0 (tlsh/duplextlslanepair-tx-conn pair))
+                      (rx0 (tlsh/duplextlslanepair-rx-conn pair))
+                      (consumed (tlsh/duplextlslanepair-consumed-handle pair))
+                      ;; Consumed handle is closed=t and rejects re-handoff ERR_STATE
+                      (re-consumed-err (err-eq-p (tlsh/os-net-tls-handoff-duplex consumed 2 "") "ERR_STATE"))
+                      ;; Stale original handle rejects re-handoff WITHOUT wiping live tx0/rx0 SecretSlots!
+                      (re-stale-err (err-eq-p (tlsh/os-net-tls-handoff-duplex h 2 "") "ERR_NET_RESET"))
+                      ;; Exercise TX immediately after stale re-handoff (proves SecretSlots stayed live!)
+                      (tx1 (atls/acr-tls-write tx0 "ping"))
+                      ;; Exercise RX immediately after handoff via acr-tls-read-duplex (lane 2)
+                      (rx-res (if (null tx1) nil (atls/acr-tls-read-duplex rx0 3000 (lambda () t))))
+                      (got-echo (and (not (null rx-res)) (equal (cdr rx-res) "ping")))
+                      ;; Run TX KeyUpdate right before real joined retirement (pass actual tx-aborted!)
+                      (ku (if (null tx1) nil (atls/acr-tls-key-update tx1 nil)))
+                      (tx-aborted (null ku))
+                      (tx2 (if (null ku) (if (null tx1) tx0 tx1) ku))
+                      (rx1 (if (null rx-res) rx0 (car rx-res)))
+                      (ret (tlsh/os-net-tls-duplex-retire-both tx2 rx1 tx-aborted nil))
+                      ;; Confirm fd is actually closed: subsequent close & write both return nil
+                      (fd-really-closed (and (not (atls/acr-tls-close tx2))
+                                             (null (atls/acr-tls-write tx2 "x"))))
+                      (_cl (anet/acr-tcp-close lfd)))
+                 (and re-consumed-err re-stale-err got-echo fd-really-closed
+                      (tlsh/duplextlsretireresult-both-scrubbed ret)
+                      (tlsh/duplextlsretireresult-fd-closed-once ret))))))))))))
 
 ;; Test Section 3: Duplex TLS, WS/ALNR codecs, Close boundary quotas, set-and-wake & abort.
 (def- test-duplex-ws-alnr () -> i64 (!io !actors !fs-ro !try)
@@ -1089,6 +1096,10 @@
 (def- rep-str ((s str) (n i64)) -> str
   (rep-str-loop (strbuf-new (fx* (len s) n)) s n))
 
+;; Build a list of n short chunk strings in O(1) stack for net-append-chunk regression testing.
+(def- build-chunks-loop ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (build-chunks-loop (fx- n 1) (cons "a" acc))))
+
 ;; Section 5d: Protocol hardening regressions for WS 101 smuggling, KeyUpdate on Pong & outbound codec.
 (def- test-hardening-ws () -> i64 !io
   (let* ((ws-key "dGhlIHNhbXBsZSBub25jZQ==")
@@ -1112,7 +1123,8 @@
                           (and (fx= (ws/wsduplexsession-tx-key-updates s1) 1)
                                (fx= (ws/wsduplexsession-tx-gen s1) 2)
                                (not (ws/wsduplexsession-tx-update-owed s1)))))
-                       ((res/Err _) nil))))
+                       ((res/Err _) nil)))
+         (chunks-4k (cs/net-append-chunk (build-chunks-loop 4000 nil) "z")))
     (run-section "5d. Protocol Hardening Regressions (WS 101, Pong KeyUpdate & Outbound Codec)"
       (list
         (ck "WS-101-DUP-HDR: duplicate Sec-WebSocket-Accept & duplicate Upgrade rejected ERR_NET_PROTO"
@@ -1133,7 +1145,9 @@
             (match (wsc/os-net-ws-decoder-feed (wsc/os-net-ws-decoder-new 65536)
                      (rep-str (cat (bytes-byte 137) (bytes-byte 0)) 3000))
               ((res/Ok st) (fx= (len (wsc/wsdecodestep-events st)) 3000))
-              ((res/Err _) nil)))))))
+              ((res/Err _) nil)))
+        (ck "NET-APPEND-CHUNK-4000: 4000-chunk FIFO append runs in O(1) stack"
+            (and (fx= (length chunks-4k) 4001) (equal (car (reverse chunks-4k)) "z")))))))
 
 ;; Entrypoint running all Wave 2 adversarial test sections.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)

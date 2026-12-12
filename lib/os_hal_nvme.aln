@@ -1164,25 +1164,26 @@
       (or issued (nvmependingwrite-issued w)) (nvmependingwrite-fua w) (nvmependingwrite-erase-blk w)
       (nvmependingwrite-erase-seg w) (nvmependingwrite-erase-is-ff w)))
   ;; Convert every in-flight pending write to WR-LOST when a generation ends so DMA remains non-drained until
-  ;; queue delete or controller reset RDY=0 retires it via nvme-fs-retire-queue-writes.
-  (def- fail-inflight-writes ((ws (list NvmePendingWrite))) -> (list NvmePendingWrite)
-    (if (null ws) nil
+  ;; queue delete or controller reset RDY=0 retires it via nvme-fs-retire-queue-writes (O(1) stack).
+  (def- fail-inflight-writes ((ws (list NvmePendingWrite)) (acc (list NvmePendingWrite))) -> (list NvmePendingWrite)
+    (if (null ws) (reverse acc)
       (let ((w (car ws)))
-        (cons (if (fx= (nvmependingwrite-status w) (WR-INFLIGHT)) (pw-with-status w (WR-LOST) t) w)
-              (fail-inflight-writes (cdr ws))))))
+        (fail-inflight-writes (cdr ws)
+          (cons (if (fx= (nvmependingwrite-status w) (WR-INFLIGHT)) (pw-with-status w (WR-LOST) t) w) acc)))))
   ;; Keep only unretired (WR-INFLIGHT / WR-LOST) writes across reattach so old-generation DMA cannot be overlapped.
-  (def- keep-unretired-writes ((ws (list NvmePendingWrite))) -> (list NvmePendingWrite)
-    (if (null ws) nil
-      (let ((w (car ws)) (rest (keep-unretired-writes (cdr ws))))
-        (if (or (fx= (nvmependingwrite-status w) (WR-INFLIGHT)) (fx= (nvmependingwrite-status w) (WR-LOST)))
-          (cons w rest) rest))))
+  (def- keep-unretired-writes ((ws (list NvmePendingWrite)) (acc (list NvmePendingWrite))) -> (list NvmePendingWrite)
+    (if (null ws) (reverse acc)
+      (let ((w (car ws)))
+        (keep-unretired-writes (cdr ws)
+          (if (or (fx= (nvmependingwrite-status w) (WR-INFLIGHT)) (fx= (nvmependingwrite-status w) (WR-LOST)))
+            (cons w acc) acc)))))
   ;; End the active attachment generation (group reset or quarantine): ends writable mount, invalidates all
   ;; live queue incarnations while preserving unretired-qids, clears erases/flushes/ready-blks, marks WR-LOST.
   (def nvme-fs-end-generation ((st NvmeFsState)) -> NvmeFsState
     (fs-with-queues
       (fs-upd st (nvmefsstate-erase-seq st) (nvmefsstate-mounted-ro st) nil (nvmefsstate-held-mtok st)
         (nvmefsstate-rw-gen st) t (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st)
-        (fail-inflight-writes (nvmefsstate-pending st)) (map) (nvmefsstate-completed-erases st) (map)
+        (fail-inflight-writes (nvmefsstate-pending st) nil) (map) (nvmefsstate-completed-erases st) (map)
         (nvmefsstate-flush-seq st) (res/None))
       (nvmefsstate-next-q-inst st) (map) (nvmefsstate-unretired-qids st)))
   ;; Reattach after recovery with a strictly newer attachment generation and fresh 128-bit incarnation,
@@ -1195,7 +1196,7 @@
         (if bad (nvmefsstate-attach-gen st) new-gen)
         (if bad (nvmefsstate-inc-lo st) new-inc-lo) (if bad (nvmefsstate-inc-hi st) new-inc-hi)
         0 nil nil (nvmefsstate-held-mtok st) 0 bad (nvmefsstate-media-retains-erased st)
-        (nvmefsstate-write-seq st) (keep-unretired-writes (nvmefsstate-pending st)) (map) nil (map)
+        (nvmefsstate-write-seq st) (keep-unretired-writes (nvmefsstate-pending st) nil) (map) nil (map)
         (nvmefsstate-flush-seq st) (res/None) (nvmefsstate-next-q-inst st) (map)
         (nvmefsstate-unretired-qids st))))
   ;; Compute erase block index of ns-lba within the partition (-1 if out of bounds).
@@ -1250,19 +1251,18 @@
                                             (nvmefsstate-erasing st)) q spos)))
                    (make-nvmefsiores st2 q2 (hc/hal-ok (ht/DvInt nseq) 0) sqe
                      (vec nseq fblk lblk cid spos) nil)))))))))))
-  ;; Update one pending write matching seq only if currently WR-INFLIGHT on agen (terminal states immutable).
-  (def- update-pending ((ws (list NvmePendingWrite)) (seq i64) (agen i64) (new-st i64) (issued bool))
-      -> (list NvmePendingWrite)
-    (if (null ws) nil
+  ;; Update one pending write matching seq only if currently WR-INFLIGHT on agen (terminal states immutable, O(1) stack).
+  (def- update-pending ((ws (list NvmePendingWrite)) (seq i64) (agen i64) (new-st i64) (issued bool) (acc (list NvmePendingWrite))) -> (list NvmePendingWrite)
+    (if (null ws) (reverse acc)
       (let ((w (car ws)))
-        (cons (if (and (fx= (nvmependingwrite-seq w) seq) (fx= (nvmependingwrite-attach-gen w) agen)
-                       (fx= (nvmependingwrite-status w) (WR-INFLIGHT)))
-                (pw-with-status w new-st issued) w)
-              (update-pending (cdr ws) seq agen new-st issued)))))
+        (update-pending (cdr ws) seq agen new-st issued
+          (cons (if (and (fx= (nvmependingwrite-seq w) seq) (fx= (nvmependingwrite-attach-gen w) agen)
+                         (fx= (nvmependingwrite-status w) (WR-INFLIGHT)))
+                  (pw-with-status w new-st issued) w) acc)))))
   ;; Mark an in-flight write seq as having crossed the sticky Root 23 issued milestone (terminal states unchanged).
   (def nvme-fs-mark-write-issued ((st NvmeFsState) (seq i64)) -> NvmeFsState
     (if (nvmefsstate-gen-ended st) st
-      (fs-with-pe st (update-pending (nvmefsstate-pending st) seq (nvmefsstate-attach-gen st) (WR-INFLIGHT) t)
+      (fs-with-pe st (update-pending (nvmefsstate-pending st) seq (nvmefsstate-attach-gen st) (WR-INFLIGHT) t nil)
         (nvmefsstate-erasing st) (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st))))
   ;; Find pending write by seq.
   (def- find-pending ((ws (list NvmePendingWrite)) (seq i64)) -> (res/Option NvmePendingWrite)
@@ -1322,18 +1322,18 @@
                             (if lost-or-timeout "ERR_DEV_TIMEOUT" "ERR_DEV_FAULT") (ht/DvNone) 0))
                      (wst (cond ((fx= r23 0) (WR-OK)) ((fx= r23 1) (WR-CLEAN-ERR))
                                 (lost-or-timeout (WR-LOST)) (t (WR-INDETERMINATE))))
-                     (ws2 (update-pending (nvmefsstate-pending st) seq expected-gen wst (fx= started 1)))
+                     (ws2 (update-pending (nvmefsstate-pending st) seq expected-gen wst (fx= started 1) nil))
                      (er2 (advance-erase-on-write (nvmefsstate-erasing st) ws2 pw wst
                             (nvmequal-has-vwc (nvmefsstate-qual st))))
                      (st2 (fs-with-pe st ws2 er2 (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st))))
                 (make-nvmefsres st2 out (vec seq wst) nil)))))))))
-  ;; Retire all in-flight or lost writes on qid (after Delete SQ+CQ or controller reset RDY=0).
-  (def- retire-q-loop ((ws (list NvmePendingWrite)) (qid i64)) -> (list NvmePendingWrite)
-    (if (null ws) nil
+  ;; Retire all in-flight or lost writes on qid (after Delete SQ+CQ or controller reset RDY=0, O(1) stack).
+  (def- retire-q-loop ((ws (list NvmePendingWrite)) (qid i64) (acc (list NvmePendingWrite))) -> (list NvmePendingWrite)
+    (if (null ws) (reverse acc)
       (let* ((w (car ws)) (wst (nvmependingwrite-status w))
              (hit (and (or (fx= qid -1) (fx= (nvmependingwrite-qid w) qid))
                        (or (fx= wst (WR-INFLIGHT)) (fx= wst (WR-LOST))))))
-        (cons (if hit (pw-with-status w (WR-RETIRED) t) w) (retire-q-loop (cdr ws) qid)))))
+        (retire-q-loop (cdr ws) qid (cons (if hit (pw-with-status w (WR-RETIRED) t) w) acc)))))
   ;; Reap any ERASE-PH-ABORTED entries whose blocks are now fully drained in ws.
   (def- reap-aborted-loop ((ks (list i64)) (er (map i64 NvmeEraseTx)) (ws (list NvmePendingWrite)))
       -> (map i64 NvmeEraseTx)
@@ -1345,7 +1345,7 @@
   ;; Retire pending/lost writes on qid (qid = -1 for controller reset RDY=0 across all queues) and reap
   ;; any aborted erase blocks that are now fully drained.
   (def nvme-fs-retire-queue-writes ((st NvmeFsState) (qid i64)) -> NvmeFsState
-    (let* ((ws2 (retire-q-loop (nvmefsstate-pending st) qid))
+    (let* ((ws2 (retire-q-loop (nvmefsstate-pending st) qid nil))
            (er2 (reap-aborted-loop (map-keys (nvmefsstate-erasing st)) (nvmefsstate-erasing st) ws2)))
       (fs-with-pe st ws2 er2 (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st))))
   ;; True iff no write overlapping blk-idx is still in-flight (WR-INFLIGHT) or lost/timed-out (WR-LOST).
@@ -1605,17 +1605,17 @@
         (if (and (fx= (nvmependingwrite-attach-gen w) agen) (fx<= (nvmependingwrite-seq w) frontier)
                  (fx= (nvmependingwrite-status w) (WR-INFLIGHT)))
           t (any-covered-inflight-p (cdr ws) frontier agen)))))
-  ;; Collect DevOutcomes for covered writes (seq <= frontier on attach-gen) to pass to hal-flush-compose.
-  (def- covered-write-outcomes ((ws (list NvmePendingWrite)) (frontier i64) (agen i64)) -> (list ht/DevOutcome)
-    (if (null ws) nil
-      (let ((w (car ws)) (rest (covered-write-outcomes (cdr ws) frontier agen)))
+  ;; Collect DevOutcomes for covered writes (seq <= frontier on attach-gen) for hal-flush-compose (O(1) stack).
+  (def- covered-write-outcomes ((ws (list NvmePendingWrite)) (frontier i64) (agen i64) (acc (list ht/DevOutcome))) -> (list ht/DevOutcome)
+    (if (null ws) (reverse acc)
+      (let ((w (car ws)))
         (if (or (fx> (nvmependingwrite-seq w) frontier) (not (fx= (nvmependingwrite-attach-gen w) agen)))
-          rest
+          (covered-write-outcomes (cdr ws) frontier agen acc)
           (let ((st (nvmependingwrite-status w)))
-            (cons (cond ((fx= st (WR-OK)) (hc/hal-ok (ht/DvNone) 0))
-                        ((fx= st (WR-CLEAN-ERR)) (hc/hal-err 1 "ERR_ARG" 0))
-                        (t (hc/hal-err 3 "ERR_DEV_FAULT" 0)))
-                  rest))))))
+            (covered-write-outcomes (cdr ws) frontier agen
+              (cons (cond ((fx= st (WR-OK)) (hc/hal-ok (ht/DvNone) 0))
+                          ((fx= st (WR-CLEAN-ERR)) (hc/hal-err 1 "ERR_ARG" 0))
+                          (t (hc/hal-err 3 "ERR_DEV_FAULT" 0))) acc)))))))
   ;; Advance any active erase tx whose pass segments are all done and covered by durable flush frontier.
   (def- advance-erases-on-flush ((ks (list i64)) (er (map i64 NvmeEraseTx)) (frontier i64))
       -> (map i64 NvmeEraseTx)
@@ -1642,7 +1642,7 @@
         ((any-covered-inflight-p (nvmefsstate-pending st) frontier agen)
          (make-nvmefsiores st q (hc/hal-ok (ht/DvNone) 0) "" (vec 0) t))
         (t
-         (let* ((cov (covered-write-outcomes (nvmefsstate-pending st) frontier agen))
+         (let* ((cov (covered-write-outcomes (nvmefsstate-pending st) frontier agen nil))
                 (cmd-free (or (not (nvmequal-has-vwc (nvmefsstate-qual st))) (null cov))))
            (if cmd-free
              (let* ((rep (hc/hal-flush-compose cov nil t 0))
@@ -1688,7 +1688,7 @@
                (let* ((fl-ok (and (fx= proof-ok 1) (not lost-or-timeout)))
                       (r23 (acc/os-flash-outcome 4 1 (if fl-ok 1 0) 0 0 0 (if lost-or-timeout 1 0)))
                       (fr (nvmeactiveflush-frontier af))
-                      (cov (covered-write-outcomes (nvmefsstate-pending st) fr expected-gen))
+                      (cov (covered-write-outcomes (nvmefsstate-pending st) fr expected-gen nil))
                       (rep (hc/hal-flush-compose cov nil nil r23))
                       (er2 (if (fx= (ht/dev-outcome-tag (hc/flushreport-final rep)) 0)
                              (advance-erases-on-flush (map-keys (nvmefsstate-erasing st))
