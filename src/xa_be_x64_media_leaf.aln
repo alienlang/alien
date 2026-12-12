@@ -1700,24 +1700,17 @@
                (label "Lr5vi_dclp")
                (mov-rm32 0 6 0) (movq-xr 0 0)))
          ;; punpcklbw xmm0, xmm2 (`66 0F 60 C2`), paddsw xmm0, xmm1 (`66 0F ED C1`), packuswb xmm0, xmm0 (`66 0F 67 C0`).
-         (a2 (xa-asm (xa-r4x-raw a1 '(102 15 96 194 102 15 237 193 102 15 103 192))
-               (movq-rx 0 0) (mov-mr32 6 0 0) (add-rr 6 15) (sub-ri 9 1) (jcc "ne" "Lr5vi_dclp")
-               (add-ri 4 64) (ret)
-               ;; Fast 100% SSE2 pmulhw 4x4 VP8 IDCT when max(|c|) <= 2047 (mathematically zero i16 overflow!).
-               (label "Lr5vi_full")
-               (movdqu-xm 0 10 0) (movdqu-xm 2 10 16)
-               ;; Check all 16 coeffs satisfy -2047 <= c <= 2047: add 2047 -> unsigned <= 4094 (or check pmaxsw/pminsw)!
-               (movdqa-xx 4 0) (movdqa-xx 5 0)))
          ;; pmaxsw 4, 2 (66 0F EE E2); pminsw 5, 2 (66 0F EA EA); splat 2047 (0x07FF07FF) in xmm6, -2047 (0xF801F801) in xmm7!
          ;; pcmpgtw 4, 6 (66 0F 65 E6); pcmpgtw 7, 5 (66 0F 65 FD); por 4, 7 (66 0F EB E7); pmovmskb eax, xmm4 (66 0F D7 C4)!
          (a2s (xa-asm (xa-r4x-raw a1 '(102 15 96 194 102 15 237 193 102 15 103 192))
                 (movq-rx 0 0) (mov-mr32 6 0 0) (add-rr 6 15) (sub-ri 9 1) (jcc "ne" "Lr5vi_dclp")
                 (add-ri 4 64) (ret)
+                ;; Fast 100% SSE2 pmulhw 4x4 VP8 IDCT when max(|c|) <= 2047 (mathematically zero i16 overflow!).
                 (label "Lr5vi_full")
                 (movdqu-xm 0 10 0) (movdqu-xm 2 10 16)
                 (movdqa-xx 4 0) (movdqa-xx 5 0)
                 (mov-ri 0 134154239) (movq-xr 6 0) (pshufd-xxi 6 6 0)
-                (mov-ri 0 -134154239) (movq-xr 7 0) (pshufd-xxi 7 7 0)))
+                (mov-ri 0 -134088703) (movq-xr 7 0) (pshufd-xxi 7 7 0)))
          (a2t (xa-asm (xa-r4x-raw a2s '(102 15 238 226 102 15 234 234 102 15 101 230 102 15 101 253 102 15 235 231 102 15 215 196))
                 (cmp-ri 0 0) (jcc "ne" "Lr5vi_fulla")
                 ;; Split 4 rows into low 64b of xmm0..3: x0=c[0..3], x1=c[4..7], x2=c[8..11], x3=c[12..15].
@@ -1818,13 +1811,14 @@
                (mov-rr 2 6) (mov-ri 11 20091) (imul-rr 2 11) (sar-ri 2 16) (add-rr 2 6) (sub-rr 14 2)
                (mov-rr 0 1) (imul-rr 0 11) (sar-ri 0 16) (add-rr 0 1)
                (mov-rr 2 6) (mov-ri 11 35468) (imul-rr 2 11) (sar-ri 2 16) (add-rr 0 2)
-               ;; Pack 4 signed 16-bit deltas d0=(a+d)>>3, d1=(b+c)>>3, d2=(b-c)>>3, d3=(a-d)>>3 into xmm1!
-               (mov-rr 1 12) (add-rr 1 0) (sar-ri 1 3) (and-ri 1 65535)
-               (mov-rr 2 13) (add-rr 2 14) (sar-ri 2 3) (and-ri 2 65535) (shl-ri 2 16) (or-rr 1 2)
-               (mov-rr 2 13) (sub-rr 2 14) (sar-ri 2 3) (and-ri 2 65535) (shl-ri 2 32) (or-rr 1 2)
-               (mov-rr 2 12) (sub-rr 2 0) (sar-ri 2 3) (and-ri 2 65535) (shl-ri 2 48) (or-rr 1 2)
-               (movq-xr 1 1) (mov-rm32 0 3 0) (movq-xr 0 0)))
-         (a7 (xa-asm (xa-r4x-raw a6 '(102 15 96 194 102 15 237 193 102 15 103 192))
+               ;; Saturate 4 signed i32 deltas d0=(a+d)>>3..d3=(a-d)>>3 to i16 via SSE2 packssdw (zero wraparound!).
+               (mov-rr 1 12) (add-rr 1 0) (sar-ri 1 3) (mov-mr32 4 0 1)
+               (mov-rr 1 13) (add-rr 1 14) (sar-ri 1 3) (mov-mr32 4 4 1)
+               (mov-rr 1 13) (sub-rr 1 14) (sar-ri 1 3) (mov-mr32 4 8 1)
+               (mov-rr 1 12) (sub-rr 1 0) (sar-ri 1 3) (mov-mr32 4 12 1)
+               (movdqu-xm 1 4 0) (mov-rm32 0 3 0) (movq-xr 0 0)))
+         ;; packssdw xmm1, xmm1 (`66 0F 6B C9`), punpcklbw xmm0, xmm2, paddsw xmm0, xmm1, packuswb xmm0, xmm0.
+         (a7 (xa-asm (xa-r4x-raw a6 '(102 15 107 201 102 15 96 194 102 15 237 193 102 15 103 192))
                (movq-rx 0 0) (mov-mr32 3 0 0)
                (add-rr 3 15) (add-ri 9 1) (jmp "Lr5vi_h")
                (label "Lr5vi_sret") (add-ri 4 64) (ret))))
@@ -2116,7 +2110,7 @@
                (mov-rr 1 0) (and-ri 1 31) (cmp-rr 1 13) (jcc "a" "Lr5jpd_rb")
                (mov-rr 6 0) (and-ri 6 32) (cmp-ri 6 0) (jcc "e" "Lr5jpd_unf")
                (sub-rr 13 1) (shr-ri 0 10) (sub-ri 0 2048) (jmp "Lr5jpd_have")
-               ;; Slow 1..16-bit fallback using [r15 + r9 + (len-1)*32].
+               ;; Slow 1..16-bit fallback using pack-jh-slow! 512B layout [maxcode(64B s32)|valoff(64B s32)|huffval(256B)].
                (label "Lr5jpd_sl")
                (mov-ri 8 1)
                (label "Lr5jpd_sllp")
@@ -2124,12 +2118,12 @@
                (cmp-rr 8 13) (jcc "a" "Lr5jpd_rb")
                (mov-rr 1 13) (sub-rr 1 8) (mov-rr 0 12) (shr-rcl 0)
                (mov-rr 1 8) (mov-ri 11 1) (shl-rcl 11) (sub-ri 11 1) (and-rr 0 11)
-               (mov-rr 11 8) (sub-ri 11 1) (shl-ri 11 5) (add-rr 11 9) (add-rr 11 15)
-               (mov-rm 6 11 0) (cmp-rr 0 6) (jcc "g" "Lr5jpd_slnx")
-               (mov-rm 2 11 8) (sub-rr 0 2) (mov-rm 2 11 16) (add-rr 0 2)
-               (cmp-ri 0 255) (jcc "a" "Lr5jpd_rb")
+               (mov-rr 11 8) (sub-ri 11 1) (shl-ri 11 2) (add-rr 11 9) (add-rr 11 15)
+               (mov-rm32 6 11 0) (movsx-rr 32 6 6) (cmp-rr 0 6) (jcc "ge" "Lr5jpd_slnx")
+               (mov-rm32 2 11 64) (movsx-rr 32 2 2) (add-rr 0 2)
+               (cmp-ri 0 0) (jcc "l" "Lr5jpd_rb") (cmp-ri 0 255) (jcc "a" "Lr5jpd_rb")
                (sub-rr 13 8)
-               (add-rr 0 15) (add-rr 0 9) (movzx-rm8 0 0 256) (jmp "Lr5jpd_sym")
+               (add-rr 0 15) (add-rr 0 9) (movzx-rm8 0 0 128) (jmp "Lr5jpd_sym")
                (label "Lr5jpd_slnx") (add-ri 8 1) (jmp "Lr5jpd_sllp")
                (label "Lr5jpd_unf") (sub-rr 13 1) (shr-ri 0 6)
                (label "Lr5jpd_sym")
