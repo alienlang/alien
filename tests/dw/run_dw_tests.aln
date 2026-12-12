@@ -3654,7 +3654,7 @@
             (cfg (dw.schema/dw-default-config))
             (q (lambda ((a str)) -> bool (w7-check-aql-parity cfg tabs a))))
        (check "w10-par-fast-paths"
-              (and (w10-prefix-ok) (w10-q4-ok)
+              (and (w10-prefix-ok) (w10-q4-ok) (w10-q5-q6-ok)
                    (q "(query :from h7 :group (uid) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
                    (q "(query :from h7 :group (reg) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
                    (q "(query :from h7 :group (uid) :select ((as (count *) c)) :order ((asc c)) :limit 10 :offset 3)")
@@ -3733,6 +3733,71 @@
               (fx= (i64-vec-ref (car p) 2) 0)
               (fx= (i64-vec-ref (car z) 1) 0) (fx= (i64-vec-ref (car z) 3) 0) (f64= (f64-vec-ref (cdr z) 1) 0.0))))
       (_ nil))))
+
+;; Zero-SelVec Q6 (dw-fast-q6-mul2-slice) & 2-build cross-eq Q5 (dw-par-mp2-eq-m1m) T=1 == T=8 parity regressions.
+(def- w10-q5-q6-ok () -> bool (!actors)
+  (let* ((sc-li (match (dw.schema/dw-make-schema "li"
+                         (dw.schema/dw-pvec-from-list
+                           (list (dw.schema/make-dwcoldef "ok" (dw.schema/DwI64) nil)
+                                 (dw.schema/make-dwcoldef "sk" (dw.schema/DwI64) nil)
+                                 (dw.schema/make-dwcoldef "sd" (dw.schema/DwDate32) nil)
+                                 (dw.schema/make-dwcoldef "qty" (dw.schema/DwI32) nil)
+                                 (dw.schema/make-dwcoldef "ep" (dw.schema/DwF64) nil)
+                                 (dw.schema/make-dwcoldef "disc" (dw.schema/DwF64) nil)))
+                         (pvec-empty))
+                  ((result/Ok x) x) ((result/Err _) (error "sc-li"))))
+         (sc-co (match (dw.schema/dw-make-schema "co"
+                         (dw.schema/dw-pvec-from-list
+                           (list (dw.schema/make-dwcoldef "o_ok" (dw.schema/DwI64) nil)
+                                 (dw.schema/make-dwcoldef "c_nat" (dw.schema/DwI32) nil)))
+                         (pvec-empty))
+                  ((result/Ok x) x) ((result/Err _) (error "sc-co"))))
+         (sc-s2 (match (dw.schema/dw-make-schema "s2"
+                         (dw.schema/dw-pvec-from-list
+                           (list (dw.schema/make-dwcoldef "s_sk" (dw.schema/DwI64) nil)
+                                 (dw.schema/make-dwcoldef "s_nat" (dw.schema/DwI32) nil)))
+                         (pvec-empty))
+                  ((result/Ok x) x) ((result/Err _) (error "sc-s2"))))
+         (mk-li (lambda ((b i64)) -> dw.column/DwStripe
+                  (let* ((ok (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 (fx+ b 1)) 1 (fx+ b 2)) 2 (fx+ b 3)) 3 (fx+ b 4)))
+                         (sk (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 10) 1 20) 2 10) 3 30))
+                         (sd (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 0 800) 1 900) 2 1200) 3 850))
+                         (qt (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 0 10) 1 30) 2 10) 3 20))
+                         (ep (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 100.0) 1 200.0) 2 300.0) 3 400.0))
+                         (ds (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 0.06) 1 0.06) 2 0.06) 3 0.09))
+                         (ch (dw.column/make-dwchunk 4
+                               (dw.schema/dw-pvec-from-list
+                                 (list (dw.column/ChunkI64 ok nil) (dw.column/ChunkI64 sk nil)
+                                       (dw.column/ChunkI32 sd nil) (dw.column/ChunkI32 qt nil)
+                                       (dw.column/ChunkF64 ep nil) (dw.column/ChunkF64 ds nil))))))
+                    (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-li (pvec-push (pvec-empty) ch) 0))))
+         (tbl-li (dw.column/dw-table-from-stripes sc-li (pvec-push (pvec-push (pvec-empty) (mk-li 0)) (mk-li 10))))
+         (co-ch (dw.column/make-dwchunk 3
+                  (dw.schema/dw-pvec-from-list
+                    (list (dw.column/ChunkI64 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 1) 1 2) 2 11) nil)
+                          (dw.column/ChunkI32 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 5) 1 7) 2 5) nil)))))
+         (tbl-co (dw.column/dw-table-from-stripes sc-co (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-co (pvec-push (pvec-empty) co-ch) 0))))
+         (s2-ch (dw.column/make-dwchunk 2
+                  (dw.schema/dw-pvec-from-list
+                    (list (dw.column/ChunkI64 (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 10) 1 20) nil)
+                          (dw.column/ChunkI32 (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 5) 1 9) nil)))))
+         (tbl-s2 (dw.column/dw-table-from-stripes sc-s2 (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-s2 (pvec-push (pvec-empty) s2-ch) 0))))
+         (tabs (map-put (map-put (map-put (make-map) "li" tbl-li) "co" tbl-co) "s2" tbl-s2))
+         (cfg (dw.schema/dw-default-config))
+         (q6 "(query :from li :where (and (>= sd 730) (< sd 1095) (>= disc 0.05) (<= disc 0.07) (< qty 24)) :select ((as (sum (* ep disc)) rev)))")
+         (q6e "(query :from li :where (and (>= sd 2000) (< sd 2100) (>= disc 0.05) (<= disc 0.07) (< qty 24)) :select ((as (sum (* ep disc)) rev)))")
+         (q5 "(query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :group (s_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)) :order ((desc rev)))")
+         (r6-1 (dw.aql_exec_par/dw-par-eval-aql 1 cfg tabs q6))
+         (r6-8 (dw.aql_exec_par/dw-par-eval-aql 8 cfg tabs q6))
+         (r6e-1 (dw.aql_exec_par/dw-par-eval-aql 1 cfg tabs q6e))
+         (r6e-8 (dw.aql_exec_par/dw-par-eval-aql 8 cfg tabs q6e))
+         (r5-1 (dw.aql_exec_par/dw-par-eval-aql 1 cfg tabs q5))
+         (r5-8 (dw.aql_exec_par/dw-par-eval-aql 8 cfg tabs q5)))
+    (and (equal r6-1 r6-8)
+         (equal r6e-1 r6e-8)
+         (equal r5-1 r5-8)
+         (match r6-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 12.0)) (_ nil))) (_ nil))
+         (match r5-8 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 188.0)) (_ nil))) (_ nil)))))
 
 ;; Run the M1a through Wave 10 verification suites.
 ;; ---------------------------------------------------------------------------
