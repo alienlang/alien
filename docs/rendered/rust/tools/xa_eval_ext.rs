@@ -85,7 +85,7 @@ pub fn xae_print_result(val: Val, raw_flag: Val) -> Val {
     }
 }
 
-/// Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
+/// Loads and evaluates a regular source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_cli_eval_file(path: Val, call_fn: Val, args_str: Val, raw_flag: Val, contracts: bool) -> Val {
     let st_r = xa_try(
@@ -93,58 +93,63 @@ pub fn xae_cli_eval_file(path: Val, call_fn: Val, args_str: Val, raw_flag: Val, 
             sys_stat(path)
         })
     );
-    let st = (if (vecp(st_r) && al_eq(al_at(st_r, 0), sym("ok"))) { al_at(st_r, 1) } else { None });
-    if st.is_none() {
-        print("Error: file not found:", path);
-        1
-    } else if al_truthy(&(nth(3, st))) {
+    if (!(vecp(st_r) && al_eq(al_at(st_r, 0), sym("ok")))) {
         print("Error: cannot read file:", path);
         1
     } else {
-        let rd = xa_try(
-            (|| {
-                read_file(path)
-            })
-        );
-        if (!(vecp(rd) && al_eq(al_at(rd, 0), sym("ok")))) {
+        let st = al_at(st_r, 1);
+        if st.is_none() {
+            print("Error: file not found:", path);
+            1
+        } else if (al_truthy(&(nth(3, st))) || (!((nth(2, st) & 61440) == 32768))) {
             print("Error: cannot read file:", path);
             1
         } else {
-            let src = al_at(rd, 1);
-            let env = map_put((if al_truthy(&(contracts)) { xae_make_env_ct() } else { xae_make_env() }), 17, sym("check-maps"));
-            let (load_ok, load_val, env1) = xae_try_run_ex(src, env);
-            if (!al_truthy(&(load_ok))) {
-                print("LispError:", load_val);
+            let rd = xa_try(
+                (|| {
+                    read_file(path)
+                })
+            );
+            if (!(vecp(rd) && al_eq(al_at(rd, 0), sym("ok")))) {
+                print("Error: cannot read file:", path);
                 1
-            } else if call_fn.is_none() {
-                xae_print_result(load_val, raw_flag);
-                0
-            } else if xae_genv_bindings(env1).contains_key(sym("xa-cli-main")) {
-                let call_r = xae_try_call(env1, "xa-cli-main", None);
-                if (!al_truthy(&(head(call_r)))) {
-                    print("LispError:", tail(call_r));
-                    1
-                } else {
-                    let v = tail(call_r);
-                    if (numberp(v) && (v >= -1152921504606846976) && (v <= 1152921504606846975)) {
-                        (v & 255)
-                    } else {
-                        0
-                    }
-                }
             } else {
-                let parsed_a = (if args_str.is_none() { cons(true, None) } else { xae_try_parse_args(args_str) });
-                if (!al_truthy(&(head(parsed_a)))) {
-                    print("LispError:", tail(parsed_a));
+                let src = al_at(rd, 1);
+                let env = map_put((if al_truthy(&(contracts)) { xae_make_env_ct() } else { xae_make_env() }), 17, sym("check-maps"));
+                let (load_ok, load_val, env1) = xae_try_run_ex(src, env);
+                if (!al_truthy(&(load_ok))) {
+                    print("LispError:", load_val);
                     1
-                } else {
-                    let call_r = xae_try_call(env1, call_fn, tail(parsed_a));
+                } else if call_fn.is_none() {
+                    xae_print_result(load_val, raw_flag);
+                    0
+                } else if xae_genv_bindings(env1).contains_key(sym("xa-cli-main")) {
+                    let call_r = xae_try_call(env1, "xa-cli-main", None);
                     if (!al_truthy(&(head(call_r)))) {
                         print("LispError:", tail(call_r));
                         1
                     } else {
-                        xae_print_result(tail(call_r), raw_flag);
-                        0
+                        let v = tail(call_r);
+                        if al_truthy(&(fixnump(v))) {
+                            (v & 255)
+                        } else {
+                            0
+                        }
+                    }
+                } else {
+                    let parsed_a = (if args_str.is_none() { cons(true, None) } else { xae_try_parse_args(args_str) });
+                    if (!al_truthy(&(head(parsed_a)))) {
+                        print("LispError:", tail(parsed_a));
+                        1
+                    } else {
+                        let call_r = xae_try_call(env1, call_fn, tail(parsed_a));
+                        if (!al_truthy(&(head(call_r)))) {
+                            print("LispError:", tail(call_r));
+                            1
+                        } else {
+                            xae_print_result(tail(call_r), raw_flag);
+                            0
+                        }
                     }
                 }
             }

@@ -430,7 +430,7 @@ def xav_file_imports_p(lp: str) -> bool:
 
 # Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 # binary, like every other default helper of this tool).
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xav_sibling_cli(comp: str) -> str | None:
     i = xav_last_slash(comp, al_wrap((al_len(comp) - 1)))
     p1 = ((al_sub(comp, 0, i) + "/alien") if (i > 0) else ("/alien" if al_num_eq(i, 0) else ""))
@@ -444,7 +444,7 @@ def xav_sibling_cli(comp: str) -> str | None:
 
 # Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 # repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xav_lib_dir(cfg: XaiCfgMap) -> str | None:
     if (not (cfg.get("lib-dir") is None)):
         return cfg.get("lib-dir")
@@ -452,7 +452,8 @@ def xav_lib_dir(cfg: XaiCfgMap) -> str | None:
         sd = xav_self_dir()
         i = (-1 if (sd is None) else xav_last_slash(sd, al_wrap((al_len(sd) - 1))))
         p = ((al_sub(sd, 0, i) + "/lib") if (i > 0) else "")
-        st = (sys_stat(p) if (al_len(p) > 0) else None)
+        sr = (xa_try((lambda : sys_stat(p))) if (al_len(p) > 0) else None)
+        st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
         if ((not (st is None)) and al_truthy(nth(3, st))):
             return p
         else:
@@ -628,24 +629,28 @@ def xav_ct_add_annots(cfg: XaiCfgMap) -> tuple[bool, Any]:
     elif ((f is None) or (not al_truthy(xav_file_exists_p(f)))):
         return cons(None, "--ct-check-all requires an existing --file <aln>")
     else:
-        specs, decl, orph = xav_ct_annots(xav_split_lines(read_file(f)), 0, 0, "", None, None, None, 0)
-        if (orph < 0):
-            return cons(
-                None,
-                ("--ct-check-all: " + f + ":" + str(al_wrap((0 - orph))) + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
-            )
-        elif (orph > 0):
-            return cons(
-                None,
-                ("--ct-check-all: " + f + ":" + str(orph) + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
-            )
-        elif (specs is None):
-            return cons(None, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " + f))
+        rf = xa_try((lambda : read_file(f)))
+        if (not (vecp(rf) and al_eq(al_at(rf, 0), sym("ok")))):
+            return cons(None, ("--ct-check-all: cannot read " + f + ": " + str((al_at(rf, 1) if vecp(rf) else rf))))
         else:
-            return cons(
-                True,
-                map_put(map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), specs)), "ct-declass", xav_append_fast(decl, cfg.get("ct-declass")))
-            )
+            specs, decl, orph = xav_ct_annots(xav_split_lines(al_at(rf, 1)), 0, 0, "", None, None, None, 0)
+            if (orph < 0):
+                return cons(
+                    None,
+                    ("--ct-check-all: " + f + ":" + str(al_wrap((0 - orph))) + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
+                )
+            elif (orph > 0):
+                return cons(
+                    None,
+                    ("--ct-check-all: " + f + ":" + str(orph) + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
+                )
+            elif (specs is None):
+                return cons(None, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " + f))
+            else:
+                return cons(
+                    True,
+                    map_put(map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), specs)), "ct-declass", xav_append_fast(decl, cfg.get("ct-declass")))
+                )
 
 # Final CI verdict line over all reports: "CT-CHECK SUMMARY PASS|FAIL: ..." naming the ISA, -O levels and CT levels.
 # local
@@ -722,6 +727,10 @@ def xav_run_elf_mir_mode(cfg: XaiCfgMap, t0) -> int:
         al_truthy(cfg.get("ct-specs")) or
         al_truthy(cfg.get("ct-all"))):
         return xav_err("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
+    elif (not al_truthy(xav_file_exists_p(elf))):
+        return xav_err(("ELF file not found: " + elf))
+    elif (not al_truthy(xav_file_exists_p(mir))):
+        return xav_err(("MIR dump not found: " + mir))
     elif (not al_truthy(xav_executable_p(comp))):
         return xav_err(("encoder compiler not executable: " + comp))
     else:
@@ -736,16 +745,21 @@ def xav_run_elf_mir_mode(cfg: XaiCfgMap, t0) -> int:
 # (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
 # `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
 # local
-# !caps: (!io !fs-ro !exec)
+# !caps: (!io !fs-ro !exec !try)
 def xav_run_x64_edge_table_mode(cfg: XaiCfgMap, t0) -> int:
     rows = xav_x64_lower_edges()
     err0 = xav_x64_lower_edges_err(rows)
     img = cfg.get("image")
     uerr = (xav_fpre_decoder_unit_tests() if (al_equal(err0, "") and (img is None)) else "")
-    lay = (
+    img_rf = (
         None
         if ((img is None) or (not al_truthy(xav_file_exists_p(img))))
-        else xav_elf_image_layout(read_file(img))
+        else xa_try((lambda : read_file(img)))
+    )
+    lay = (
+        xav_elf_image_layout(al_at(img_rf, 1))
+        if (vecp(img_rf) and al_eq(al_at(img_rf, 0), sym("ok")))
+        else None
     )
     err = (err0 if (not al_equal(err0, "")) else (uerr if (not al_equal(uerr, "")) else (("unsupported linked image layout: " + img) if ((not (img is None)) and ((lay is None) or al_num_eq(al_at(lay, 0), 0))) else "")))
     print(

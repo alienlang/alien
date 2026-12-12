@@ -2875,23 +2875,33 @@ export function xclRunSyms(s: string, arch: string, syms: unknown, names: unknow
 }
 
 /** --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success. */
-/** @caps (!io !fs-ro) */
+/** @caps (!io !fs-ro !try) */
 export function xclRunElf(path: string, want: unknown): boolean {
-  const s = readFile(path);
-  const pe = xclElf(s);
-  if (stringp(pe)) {
-    print(("CT-LEAF FAIL " + path + ": " + pe));
+  const rf = xaTry(
+    ((): string => {
+      return readFile(path);
+    })
+  );
+  if ((!(vecp(rf) && al_eq(al_at(rf, 0n), sym("ok"))))) {
+    print(("CT-LEAF FAIL " + path + ": read error: " + al_str((vecp(rf) ? al_at(rf, 1n) : rf))));
     return null;
   } else {
-    const arch = al_at(pe, 0n);
-    const syms = al_at(pe, 1n);
-    const r = (
-      (want === null)
-        ? xclRunSyms(s, arch, syms, xclKnownLeaves(arch), null, true, 0n)
-        : xclRunSyms(s, arch, syms, want, true, true, 0n)
-    );
-    print(("CT-LEAF SUMMARY " + arch + " " + path + ": " + al_str(r[1]) + " leaves audited, " + (al_truthy(r[0]) ? "all pass" : "FAIL")));
-    return (al_truthy(r[0]) ? al_bool((r[1] > 0n)) : null);
+    const s = al_at(rf, 1n);
+    const pe = xclElf(s);
+    if (stringp(pe)) {
+      print(("CT-LEAF FAIL " + path + ": " + pe));
+      return null;
+    } else {
+      const arch = al_at(pe, 0n);
+      const syms = al_at(pe, 1n);
+      const r = (
+        (want === null)
+          ? xclRunSyms(s, arch, syms, xclKnownLeaves(arch), null, true, 0n)
+          : xclRunSyms(s, arch, syms, want, true, true, 0n)
+      );
+      print(("CT-LEAF SUMMARY " + arch + " " + path + ": " + al_str(r[1]) + " leaves audited, " + (al_truthy(r[0]) ? "all pass" : "FAIL")));
+      return (al_truthy(r[0]) ? al_bool((r[1] > 0n)) : null);
+    }
   }
 }
 

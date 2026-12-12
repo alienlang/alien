@@ -8,6 +8,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -90,56 +91,60 @@ def xae_print_result(val, raw_flag):
     else:
         return print(xae_format_sexp(val))
 
-# Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
+# Loads and evaluates a regular source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_cli_eval_file(path, call_fn, args_str, raw_flag, contracts: bool):
     st_r = xa_try((lambda : sys_stat(path)))
-    st = (al_at(st_r, 1) if (vecp(st_r) and al_eq(al_at(st_r, 0), sym("ok"))) else None)
-    if (st is None):
-        print("Error: file not found:", path)
-        return 1
-    elif al_truthy(nth(3, st)):
+    if (not (vecp(st_r) and al_eq(al_at(st_r, 0), sym("ok")))):
         print("Error: cannot read file:", path)
         return 1
     else:
-        rd = xa_try((lambda : read_file(path)))
-        if (not (vecp(rd) and al_eq(al_at(rd, 0), sym("ok")))):
+        st = al_at(st_r, 1)
+        if (st is None):
+            print("Error: file not found:", path)
+            return 1
+        elif (al_truthy(nth(3, st)) or (not al_num_eq((nth(2, st) & 61440), 32768))):
             print("Error: cannot read file:", path)
             return 1
         else:
-            src = al_at(rd, 1)
-            env = map_put((xae_make_env_ct() if al_truthy(contracts) else xae_make_env()), 17, sym("check-maps"))
-            load_ok, load_val, env1 = xae_try_run_ex(src, env)
-            if (not al_truthy(load_ok)):
-                print("LispError:", load_val)
+            rd = xa_try((lambda : read_file(path)))
+            if (not (vecp(rd) and al_eq(al_at(rd, 0), sym("ok")))):
+                print("Error: cannot read file:", path)
                 return 1
-            elif (call_fn is None):
-                xae_print_result(load_val, raw_flag)
-                return 0
-            elif (sym("xa-cli-main") in xae_genv_bindings(env1)):
-                call_r = xae_try_call(env1, "xa-cli-main", None)
-                if (not al_truthy(head(call_r))):
-                    print("LispError:", tail(call_r))
-                    return 1
-                else:
-                    v = tail(call_r)
-                    if (numberp(v) and (v >= -1152921504606846976) and (v <= 1152921504606846975)):
-                        return (v & 255)
-                    else:
-                        return 0
             else:
-                parsed_a = (cons(True, None) if (args_str is None) else xae_try_parse_args(args_str))
-                if (not al_truthy(head(parsed_a))):
-                    print("LispError:", tail(parsed_a))
+                src = al_at(rd, 1)
+                env = map_put((xae_make_env_ct() if al_truthy(contracts) else xae_make_env()), 17, sym("check-maps"))
+                load_ok, load_val, env1 = xae_try_run_ex(src, env)
+                if (not al_truthy(load_ok)):
+                    print("LispError:", load_val)
                     return 1
-                else:
-                    call_r = xae_try_call(env1, call_fn, tail(parsed_a))
+                elif (call_fn is None):
+                    xae_print_result(load_val, raw_flag)
+                    return 0
+                elif (sym("xa-cli-main") in xae_genv_bindings(env1)):
+                    call_r = xae_try_call(env1, "xa-cli-main", None)
                     if (not al_truthy(head(call_r))):
                         print("LispError:", tail(call_r))
                         return 1
                     else:
-                        xae_print_result(tail(call_r), raw_flag)
-                        return 0
+                        v = tail(call_r)
+                        if al_truthy(fixnump(v)):
+                            return (v & 255)
+                        else:
+                            return 0
+                else:
+                    parsed_a = (cons(True, None) if (args_str is None) else xae_try_parse_args(args_str))
+                    if (not al_truthy(head(parsed_a))):
+                        print("LispError:", tail(parsed_a))
+                        return 1
+                    else:
+                        call_r = xae_try_call(env1, call_fn, tail(parsed_a))
+                        if (not al_truthy(head(call_r))):
+                            print("LispError:", tail(call_r))
+                            return 1
+                        else:
+                            xae_print_result(tail(call_r), raw_flag)
+                            return 0
 
 # Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code.
 # !caps: (!io !fs !net !exec !actors !jit !try)

@@ -534,33 +534,43 @@ func xaBeWasmBrArm(_ bref: Any?, _ bi: Any?, _ d: Any?, _ fx: Any?, _ mc: Any?, 
     }
 }
 
-/// Emit a top-level conditional terminator, folding negated treed comparisons directly into inverted opcodes.
+/// Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity.
 func xaBeWasmEmitBr(_ args: Any?, _ bi: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     let c0 = nth(0, args)
     let bt = nth(1, args)
     let bf = nth(2, args)
-    let tf = xaBeWasmFallP(bt, bi, fx)
-    let ff = xaBeWasmFallP(bf, bi, fx)
-    if (xaBeWasmBrifP(bt, bi, fx)) != nil {
-        let r0 = xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
-        return xaBeWasmEdge(bf, bi, 0, fx, r0.1, xaBeWasmBrif(bt, bi, 0, fx, r0.0))
-    } else if (xaBeWasmBrifP(bf, bi, fx)) != nil {
-        let r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
-        return xaBeWasmEdge(bt, bi, 0, fx, r0.1, xaBeWasmBrif(bf, bi, 0, fx, r0.0))
-    } else if (ff != nil && xaAirVOpArg2(bf) == nil) {
-        let r0 = xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
-        let r1 = xaBeWasmBrArm(bt, bi, 1, fx, r0.1, xaObjWasmIf(64, r0.0))
-        return (xaObjWasmEnd(r1.0), r1.1)
-    } else if (tf != nil && xaAirVOpArg2(bt) == nil) {
-        let r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
-        let r1 = xaBeWasmBrArm(bf, bi, 1, fx, r0.1, xaObjWasmIf(64, r0.0))
-        return (xaObjWasmEnd(r1.0), r1.1)
+    let sel = xaBeWasmEmitBrSelect(c0, bt, bf, bi, fx, mc, acc)
+    if sel != nil {
+        return sel
     } else {
-        let r0 = xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
-        let r1 = xaBeWasmBrArm(bt, bi, 1, fx, r0.1, xaObjWasmIf(64, r0.0))
-        let r2 = xaBeWasmBrArm(bf, bi, 1, fx, r1.1, xaObjWasmElse(r1.0))
-        let a1 = xaObjWasmEnd(r2.0)
-        return (((tf != nil || ff != nil) ? a1 : xaObjWasmUnreachable(a1)), r2.1)
+        let tf = xaBeWasmFallP(bt, bi, fx)
+        let ff = xaBeWasmFallP(bf, bi, fx)
+        let btBi = xaBeWasmBrifP(bt, bi, fx)
+        let bfBi = xaBeWasmBrifP(bf, bi, fx)
+        if (btBi != nil && bfBi != nil && (xaBeWasmBrPreferInvP(c0, fx)) != nil) {
+            let r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+            return xaBeWasmEdge(bt, bi, 0, fx, r0.1, xaBeWasmBrif(bf, bi, 0, fx, r0.0))
+        } else if btBi != nil {
+            let r0 = xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
+            return xaBeWasmEdge(bf, bi, 0, fx, r0.1, xaBeWasmBrif(bt, bi, 0, fx, r0.0))
+        } else if bfBi != nil {
+            let r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+            return xaBeWasmEdge(bt, bi, 0, fx, r0.1, xaBeWasmBrif(bf, bi, 0, fx, r0.0))
+        } else if (ff != nil && xaAirVOpArg2(bf) == nil) {
+            let r0 = xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
+            let r1 = xaBeWasmBrArm(bt, bi, 1, fx, r0.1, xaObjWasmIf(64, r0.0))
+            return (xaObjWasmEnd(r1.0), r1.1)
+        } else if (tf != nil && xaAirVOpArg2(bt) == nil) {
+            let r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+            let r1 = xaBeWasmBrArm(bf, bi, 1, fx, r0.1, xaObjWasmIf(64, r0.0))
+            return (xaObjWasmEnd(r1.0), r1.1)
+        } else {
+            let r0 = xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
+            let r1 = xaBeWasmBrArm(bt, bi, 1, fx, r0.1, xaObjWasmIf(64, r0.0))
+            let r2 = xaBeWasmBrArm(bf, bi, 1, fx, r1.1, xaObjWasmElse(r1.0))
+            let a1 = xaObjWasmEnd(r2.0)
+            return (((tf != nil || ff != nil) ? a1 : xaObjWasmUnreachable(a1)), r2.1)
+        }
     }
 }
 
@@ -3873,7 +3883,7 @@ func xaBeWasmEdgeCopyTopo(_ eargs: Any?, _ params: Any?, _ fx: Any?, _ mc: Any?,
 }
 
 /// True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects.
-private func xaBeWasmInlifAllSkippedP(_ insts: Any?, _ i: Any?, _ n: Any?, _ fx: Any?) -> Any? {
+func xaBeWasmInlifAllSkippedP(_ insts: Any?, _ i: Any?, _ n: Any?, _ fx: Any?) -> Any? {
     if i >= n {
         return true
     } else {

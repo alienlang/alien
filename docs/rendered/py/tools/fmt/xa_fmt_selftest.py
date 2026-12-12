@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 50 fns, 0 structs | 46 effectful]
-# effects: sys-exec=21
+# effects: sys-exec=24
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2020,13 +2020,71 @@ def xaf_st_splice_literals():
             ))
     )
 
-# Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+# Regression: directory/missing/FIFO/ELOOP/EACCES file reads fail cleanly without hanging or throwing a backtrace,
 # and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
 # local
-# !caps: (!io !fs-ro !try)
+# !caps: (!io !fs !exec !try)
 def xaf_st_io_errors():
     ok_dir, msg_dir = xaf_read_source_safe("/tmp")
     ok_miss, msg_miss = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln")
+    td_ex = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; umask 077; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_io_st.XXXXXX\") && printf %s \"$d\""
+        ],
+        ""
+    )
+    td = (nth(1, td_ex) if al_num_eq(nth(0, td_ex), 0) else "")
+    fifo_p = (td + "/p.fifo")
+    loop_a = (td + "/loop_a")
+    loop_b = (td + "/loop_b")
+    nr_p = (td + "/no_read.aln")
+    _s1 = (
+        sys_exec(
+            [
+                "/bin/sh",
+                "-c",
+                "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\" && printf '(def f () 1)\\n' > \"$4\" && chmod 000 \"$4\"",
+                "_",
+                fifo_p,
+                loop_a,
+                loop_b,
+                nr_p
+            ],
+            ""
+        )
+        if (al_len(td) > 0)
+        else [1, "", ""]
+    )
+    io_hard_ok = (
+        None
+        if al_num_eq(al_len(td), 0)
+        else (
+            lambda ok_fifo, msg_fifo:
+                (
+                    lambda ok_loop, msg_loop:
+                        (
+                            lambda ok_nr, _msg_nr:
+                                (
+                                    al_bool((ok_fifo is None)) and
+                                    (
+                                        al_bool((string_find(msg_fifo, "not a regular file", 0) >= 0)) and
+                                        (
+                                            al_bool((ok_loop is None)) and
+                                            (al_bool((string_find(msg_loop, "cannot stat", 0) >= 0)) and al_bool((ok_nr is None)))
+                                        )
+                                    )
+                                )
+                        )(*(xaf_read_source_safe(nr_p)))
+                )(*(xaf_read_source_safe(loop_a)))
+        )(*(xaf_read_source_safe(fifo_p)))
+    )
+    _cl = (
+        sys_exec(["/bin/sh", "-c", "chmod 644 \"$1\" 2>/dev/null; rm -rf -- \"$2\"", "_", nr_p, td], "")
+        if (al_len(td) > 0)
+        else None
+    )
     sp120k = xaf_st_repeat(12000, "          ", None)
     src_sp = ("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" + sp120k + "b))))\n")
     src_crlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n"
@@ -2040,16 +2098,20 @@ def xaf_st_io_errors():
                         (
                             (
                                 (
-                                    al_bool((string_find(fmt_cr, "(list\r\n\r\n", 0) >= 0)) and
-                                    al_bool((string_find(fmt_cr, " \r\n", 0) < 0))
+                                    (
+                                        al_bool((string_find(fmt_cr, "(list\r\n\r\n", 0) >= 0)) and
+                                        al_bool((string_find(fmt_cr, " \r\n", 0) < 0))
+                                    )
+                                    if al_truthy(ok_cr)
+                                    else None
                                 )
-                                if al_truthy(ok_cr)
+                                if (string_find(fmt_sp, "(let* ((a 1)", 0) >= 0)
                                 else None
                             )
-                            if (string_find(fmt_sp, "(let* ((a 1)", 0) >= 0)
+                            if al_truthy(ok_f)
                             else None
                         )
-                        if al_truthy(ok_f)
+                        if al_truthy(io_hard_ok)
                         else None
                     )
                     if (string_find(msg_miss, "not found", 0) >= 0)

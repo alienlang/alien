@@ -837,12 +837,15 @@ private fun xavAmirAdrCdStep(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, cd: 
             val s = xavI3(ins)
             val db = xavBitm(d)
             val sb = xavBitm(s)
+            val bsxP = xavAmirBsxCmoveP(ins, prevIns)
+            val a0 = if (bsxP != null) xavI2(prevIns) else d
+            val a0b = xavBitm(a0)
             val amask = st[3]
             val aux = st[8]
             val fpm = st[10]
             val clr = (db shl 21L) or (db shl 37L)
-            val setA = if (xavAmirAdrRegP(d, amask, aux, fpm, cd) || xavAmirAdrRegP(s, amask, aux, fpm, cd)) db shl 21L else 0L
-            val setP = if ((xavCdPtr60(cd) and (db or sb)) == 0L) 0L else db shl 37L
+            val setA = if (xavAmirAdrRegP(a0, amask, aux, fpm, cd) || xavAmirAdrRegP(s, amask, aux, fpm, cd)) db shl 21L else 0L
+            val setP = if ((xavCdPtr60(cd) and (a0b or sb)) == 0L) 0L else db shl 37L
             return (if ((cd and clr) == 0L) cd else cd and (clr xor -1L)) or (setA or setP)
         }
         40L, 42L, 44L, 120L, 187L, 246L, 247L -> {

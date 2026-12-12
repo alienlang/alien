@@ -235,24 +235,30 @@ fun xaBeWasmPushCmp(op: Any?, args: Any?, invertP: Any?, fx: Any?, mc: Any?, acc
     }
 }
 
-// Push a branch condition (optionally inverted), folding negated treed comparisons directly into inverted opcodes.
+// Push a branch condition (optionally inverted), folding negated treed comparisons and `l.not` directly.
 fun xaBeWasmPushBrCond(condOp: Any?, invertP: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val tr = if (xaAirVOpTag(condOp) == "var") xaBeWasmTreeOf(xaAirVOpArg1(condOp), fx) else null
     val top = if (tr == null) "" else xaAirInstOp(tr).toString()
-    if (top == "l.eq" ||
-        top == "l.ne" ||
-        top == "l.lt" ||
-        top == "l.le" ||
-        top == "l.gt" ||
-        top == "l.ge" ||
-        top == "l.ult" ||
-        top == "l.ule" ||
-        top == "l.ugt" ||
-        top == "l.uge") {
-        return xaBeWasmPushCmp(top, xaAirInstArgs(tr), invertP, fx, mc, acc)
-    } else {
-        val r = xaBeWasmOp(condOp, 127L, null, fx, mc, acc)
-        return Pair(if (invertP != null) Pair(69L, r.first) else r.first, r.second)
+    when {
+        (top == "l.not" && xaBeWasmTyname(xaAirVDstType(xaAirInstDsts(tr).first)) == "b1") -> {
+            return xaBeWasmPushBrCond(xaAirInstArgs(tr).first, !(invertP != null), fx, mc, acc)
+        }
+        (top == "l.eq" ||
+            top == "l.ne" ||
+            top == "l.lt" ||
+            top == "l.le" ||
+            top == "l.gt" ||
+            top == "l.ge" ||
+            top == "l.ult" ||
+            top == "l.ule" ||
+            top == "l.ugt" ||
+            top == "l.uge") -> {
+            return xaBeWasmPushCmp(top, xaAirInstArgs(tr), invertP, fx, mc, acc)
+        }
+        else -> {
+            val r = xaBeWasmOp(condOp, 127L, null, fx, mc, acc)
+            return Pair(if (invertP != null) Pair(69L, r.first) else r.first, r.second)
+        }
     }
 }
 
@@ -600,7 +606,13 @@ fun xaBeWasmDietStubSpecs(): Any? {
         listOf("__wasm_w12", listOf("i64"), null, listOf(126L), null),
         listOf("__wasm_w13", listOf("i64"), null, listOf(126L), null),
         listOf("__wasm_w14", listOf("i64"), null, listOf(126L), null),
-        listOf("__wasm_w15", listOf("i64"), null, listOf(126L), null)
+        listOf("__wasm_w15", listOf("i64"), null, listOf(126L), null),
+        listOf("__wasm_r01", null, listOf("i64", "i64"), null, listOf(126L, 126L)),
+        listOf("__wasm_r012", null, listOf("i64", "i64", "i64"), null, listOf(126L, 126L, 126L)),
+        listOf("__wasm_r23", null, listOf("i64", "i64"), null, listOf(126L, 126L)),
+        listOf("__wasm_w01", listOf("i64", "i64"), null, listOf(126L, 126L), null),
+        listOf("__wasm_w012", listOf("i64", "i64", "i64"), null, listOf(126L, 126L, 126L), null),
+        listOf("__wasm_w23", listOf("i64", "i64"), null, listOf(126L, 126L), null)
     )
 }
 
@@ -704,6 +716,12 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
         "__wasm_w13"(xaBeWasmWslotBody(13L)),
         "__wasm_w14"(xaBeWasmWslotBody(14L)),
         "__wasm_w15"(xaBeWasmWslotBody(15L)),
+        "__wasm_r01"(xaBeWasmRslot2Body(0L, 1L)),
+        "__wasm_r012"(xaBeWasmRslot3Body(0L, 1L, 2L)),
+        "__wasm_r23"(xaBeWasmRslot2Body(2L, 3L)),
+        "__wasm_w01"(xaBeWasmWslot2Body(0L, 1L)),
+        "__wasm_w012"(xaBeWasmWslot3Body(0L, 1L, 2L)),
+        "__wasm_w23"(xaBeWasmWslot2Body(2L, 3L)),
         "__wasm_pro_nat"(xaBeWasmProNatBody(null, mc)),
         "__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
         "__wasm_epi_ssp"(
@@ -827,7 +845,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
         ),
         "__wasm_memcpy"(
             listOf(
-                listOf(127L, 127L),
+                listOf(126L),
                 xaBeWasmAsm(
                     null,
                     lget(2L),
@@ -838,30 +856,25 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     gget(xaBeWasmGMemlim()),
                     op(86L),
                     trapIf("rt_wasm_oob_trap", mc),
-                    lget(0L),
-                    callFn("__wasm_chk1", mc),
-                    lset(3L),
+                    gget(xaBeWasmGMemlim()),
+                    lget(2L),
+                    op(125L),
+                    ltee(3L),
                     lget(0L),
                     i64(4096L),
                     op(125L),
-                    lget(2L),
-                    op(124L),
-                    gget(xaBeWasmGMemlim()),
-                    op(86L),
+                    op(84L),
                     trapIf("rt_wasm_oob_trap", mc),
-                    lget(1L),
-                    callFn("__wasm_chk1", mc),
-                    lset(4L),
                     lget(1L),
                     i64(4096L),
                     op(125L),
-                    lget(2L),
-                    op(124L),
-                    gget(xaBeWasmGMemlim()),
-                    op(86L),
-                    trapIf("rt_wasm_oob_trap", mc),
                     lget(3L),
-                    lget(4L),
+                    op(86L),
+                    trapIf("rt_wasm_oob_trap", mc),
+                    lget(0L),
+                    op(167L),
+                    lget(1L),
+                    op(167L),
                     lget(2L),
                     op(167L),
                     mcopy(),
@@ -871,7 +884,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
         ),
         "__wasm_memset"(
             listOf(
-                listOf(127L),
+                null,
                 xaBeWasmAsm(
                     null,
                     lget(2L),
@@ -883,17 +896,15 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     op(86L),
                     trapIf("rt_wasm_oob_trap", mc),
                     lget(0L),
-                    callFn("__wasm_chk1", mc),
-                    lset(3L),
-                    lget(0L),
                     i64(4096L),
                     op(125L),
-                    lget(2L),
-                    op(124L),
                     gget(xaBeWasmGMemlim()),
+                    lget(2L),
+                    op(125L),
                     op(86L),
                     trapIf("rt_wasm_oob_trap", mc),
-                    lget(3L),
+                    lget(0L),
+                    op(167L),
                     lget(1L),
                     lget(2L),
                     op(167L),

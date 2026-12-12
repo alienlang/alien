@@ -232,19 +232,30 @@ export function xafPathJoin(dir: string, name: string): string {
   }
 }
 
-/** Check whether a path exists on disk via sys-stat. */
-/** @caps !fs-ro */
+/** Check whether a path exists as a regular file via guarded sys-stat (failing closed on EACCES/ELOOP). */
+/** @caps (!fs-ro !try) */
 export function xafFileExistsP(path: string): boolean {
-  return al_bool((!(sysStat(path) === null)));
+  const sr = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
+  return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 32768n)));
 }
 
-/** Check that a path is a non-directory entry with at least one execute mode bit set. */
-/** @caps !fs-ro */
+/** Check that a path is a regular file (S_IFREG) with at least one execute mode bit set, failing closed on stat errors. */
+/** @caps (!fs-ro !try) */
 export function xafExecutableP(path: string): boolean {
-  const st = sysStat(path);
+  const sr = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
   return (
     al_bool((!(st === null))) &&
-    (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n))))
+    (al_bool(((nth(2n, st) & 61440n) === 32768n)) && al_bool((!((nth(2n, st) & 73n) === 0n))))
   );
 }
 
@@ -1282,7 +1293,7 @@ export function xafCuratedCases(): XafzCuratedList {
 }
 
 /** Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH. */
-/** @caps (!fs-ro !exec) */
+/** @caps (!fs-ro !exec !try) */
 export function xafResolveLean(explicit: string | null): string | null {
   if ((!(explicit === null))) {
     if (al_truthy(xafExecutableP(explicit))) {
@@ -1570,7 +1581,7 @@ function xafCompileLeanPrelude(leanBin: string, td: string): boolean {
 
 /** Extract one fuzz case to Lean 4 via alien-lean into td/<case-id>.lean, verifying a non-empty file was written. */
 // local
-/** @caps (!fs !exec) */
+/** @caps (!fs !exec !try) */
 function xafLeanExtractCase(leanTool: string, td: string, caseId: string, lp: string): string | null {
   if ((!al_truthy(xafExecutableP(leanTool)))) {
     return (caseId + " Lean oracle requested but alien-lean unavailable");
@@ -1960,7 +1971,7 @@ export function xafVerifyIrCase(cfg: XafzCfg, caseId: string, lp: string): strin
 }
 
 /** Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts. */
-/** @caps (!fs !exec) */
+/** @caps (!fs !exec !try) */
 export function xafVerifyAirEvalCase(cfg: XafzCfg, td: string, caseId: string, lp: string, expected: string): string | null {
   const comp = (cfg.get("compiler") ?? null);
   const airBin = (cfg.get("air-eval") ?? null);
@@ -2086,7 +2097,7 @@ function xafMBuildRun3(cfg: XafzCfg, td: string, caseId: string, lp: string, cO1
  * first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
  */
 // local
-/** @caps (!fs-ro !exec) */
+/** @caps (!fs-ro !exec !try) */
 function xafMOptEvalCheck(cfg: XafzCfg, td: string, caseId: string, lp: string, cO2: string, want: string, optPfx: string, evalPfx: string): string | null {
   const comp = (cfg.get("compiler") ?? null);
   const evalBin = (cfg.get("eval") ?? null);
@@ -2135,7 +2146,7 @@ function xafMOptEvalCheck(cfg: XafzCfg, td: string, caseId: string, lp: string, 
 
 /** Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips). */
 // local
-/** @caps (!fs !exec) */
+/** @caps (!fs !exec !try) */
 function xafVerifyAdvCaseEx(cfg: XafzCfg, td: string, caseId: string, lp: string, src: string): [string | null, bigint] {
   const expRes = xafAdvExpectedOutput(src);
   if ((head(expRes) === null)) {
@@ -2164,7 +2175,7 @@ function xafVerifyAdvCaseEx(cfg: XafzCfg, td: string, caseId: string, lp: string
 }
 
 /** Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t). */
-/** @caps (!fs !exec) */
+/** @caps (!fs !exec !try) */
 export function xafVerifyAdvCase(cfg: XafzCfg, td: string, caseId: string, lp: string, src: string): string | null {
   const [err, _sk]: [string | null, bigint] = xafVerifyAdvCaseEx(cfg, td, caseId, lp, src);
   return err;

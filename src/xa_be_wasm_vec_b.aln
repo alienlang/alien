@@ -94,15 +94,18 @@
                      ("l.ge" 78) ("l.ult" 73) ("l.ule" 77) ("l.ugt" 75) (else 79))))
          (cons (cons (if (fx= vt 127) o32 o64) (car r)) (cdr r)))))))
 
-;; Push a branch condition (optionally inverted), folding negated treed comparisons directly into inverted opcodes.
+;; Push a branch condition (optionally inverted), folding negated treed comparisons and `l.not` directly.
 (def xa-be-wasm-push-br-cond (cond-op invert-p fx mc acc)
   (let* ((tr (if (eq (xa-air-v-op-tag cond-op) 'var) (xa-be-wasm-tree-of (xa-air-v-op-arg1 cond-op) fx) nil))
          (top (if (null tr) "" (str (xa-air-inst-op tr)))))
-    (if (or (equal top "l.eq") (equal top "l.ne") (equal top "l.lt") (equal top "l.le") (equal top "l.gt")
-            (equal top "l.ge") (equal top "l.ult") (equal top "l.ule") (equal top "l.ugt") (equal top "l.uge"))
-      (xa-be-wasm-push-cmp top (xa-air-inst-args tr) invert-p fx mc acc)
-      (let ((r (xa-be-wasm-op cond-op 127 nil fx mc acc)))
-        (cons (if invert-p (cons 69 (car r)) (car r)) (cdr r))))))
+    (cond
+      ((and (equal top "l.not") (equal (xa-be-wasm-tyname (xa-air-v-dst-type (car (xa-air-inst-dsts tr)))) "b1"))
+       (xa-be-wasm-push-br-cond (car (xa-air-inst-args tr)) (not invert-p) fx mc acc))
+      ((or (equal top "l.eq") (equal top "l.ne") (equal top "l.lt") (equal top "l.le") (equal top "l.gt")
+           (equal top "l.ge") (equal top "l.ult") (equal top "l.ule") (equal top "l.ugt") (equal top "l.uge"))
+       (xa-be-wasm-push-cmp top (xa-air-inst-args tr) invert-p fx mc acc))
+      (t (let ((r (xa-be-wasm-op cond-op 127 nil fx mc acc)))
+           (cons (if invert-p (cons 69 (car r)) (car r)) (cdr r)))))))
 
 ;; Emit a treed single-use pure instruction inline onto the Wasm stack, converted to valtype `want`.
 (def xa-be-wasm-emit-tree (ins want fx mc acc)
@@ -273,7 +276,13 @@
     (list "__wasm_w12" (list "i64") nil (list 126) nil)
     (list "__wasm_w13" (list "i64") nil (list 126) nil)
     (list "__wasm_w14" (list "i64") nil (list 126) nil)
-    (list "__wasm_w15" (list "i64") nil (list 126) nil)))
+    (list "__wasm_w15" (list "i64") nil (list 126) nil)
+    (list "__wasm_r01" nil (list "i64" "i64") nil (list 126 126))
+    (list "__wasm_r012" nil (list "i64" "i64" "i64") nil (list 126 126 126))
+    (list "__wasm_r23" nil (list "i64" "i64") nil (list 126 126))
+    (list "__wasm_w01" (list "i64" "i64") nil (list 126 126) nil)
+    (list "__wasm_w012" (list "i64" "i64" "i64") nil (list 126 126 126) nil)
+    (list "__wasm_w23" (list "i64" "i64") nil (list 126 126) nil)))
 
 ;; Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.
 (def- xa-be-wasm-rslot-body (k)
@@ -330,6 +339,10 @@
     ("__wasm_w10" (xa-be-wasm-wslot-body 10)) ("__wasm_w11" (xa-be-wasm-wslot-body 11))
     ("__wasm_w12" (xa-be-wasm-wslot-body 12)) ("__wasm_w13" (xa-be-wasm-wslot-body 13))
     ("__wasm_w14" (xa-be-wasm-wslot-body 14)) ("__wasm_w15" (xa-be-wasm-wslot-body 15))
+    ("__wasm_r01" (xa-be-wasm-rslot2-body 0 1)) ("__wasm_r012" (xa-be-wasm-rslot3-body 0 1 2))
+    ("__wasm_r23" (xa-be-wasm-rslot2-body 2 3))
+    ("__wasm_w01" (xa-be-wasm-wslot2-body 0 1)) ("__wasm_w012" (xa-be-wasm-wslot3-body 0 1 2))
+    ("__wasm_w23" (xa-be-wasm-wslot2-body 2 3))
     ("__wasm_pro_nat" (xa-be-wasm-pro-nat-body nil mc))
     ("__wasm_pro_nat_ng" (xa-be-wasm-pro-nat-body t mc))
     ("__wasm_epi_ssp"
@@ -389,23 +402,21 @@
                  (if 126) (lget 0) (op 176)
                  (else) (i64 -9223372036854775808) (end))))
     ("__wasm_memcpy"
-     (list (list 127 127)
+     (list (list 126)
        (xa-be-wasm-asm nil
          (lget 2) (i64 0) (op 85) (if 64)
          (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
-         (lget 0) (call-fn "__wasm_chk1" mc) (lset 3)
-         (lget 0) (i64 4096) (op 125) (lget 2) (op 124) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
-         (lget 1) (call-fn "__wasm_chk1" mc) (lset 4)
-         (lget 1) (i64 4096) (op 125) (lget 2) (op 124) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
-         (lget 3) (lget 4) (lget 2) (op 167) (mcopy) (end))))
+         (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (ltee 3)
+         (lget 0) (i64 4096) (op 125) (op 84) (trap-if "rt_wasm_oob_trap" mc)
+         (lget 1) (i64 4096) (op 125) (lget 3) (op 86) (trap-if "rt_wasm_oob_trap" mc)
+         (lget 0) (op 167) (lget 1) (op 167) (lget 2) (op 167) (mcopy) (end))))
     ("__wasm_memset"
-     (list (list 127)
+     (list nil
        (xa-be-wasm-asm nil
          (lget 2) (i64 0) (op 85) (if 64)
          (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
-         (lget 0) (call-fn "__wasm_chk1" mc) (lset 3)
-         (lget 0) (i64 4096) (op 125) (lget 2) (op 124) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
-         (lget 3) (lget 1) (lget 2) (op 167) (mfill) (end))))
+         (lget 0) (i64 4096) (op 125) (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (op 86) (trap-if "rt_wasm_oob_trap" mc)
+         (lget 0) (op 167) (lget 1) (lget 2) (op 167) (mfill) (end))))
     ("__wasm_chk32"
      (list nil (xa-be-wasm-asm nil (lget 0) (i64 4096) (op 125)
        (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if "rt_wasm_oob_trap" mc) (lget 0) (op 167))))

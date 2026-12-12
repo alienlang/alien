@@ -227,7 +227,7 @@ pub fn xa_be_wasm_push_cmp(op: Val, args: Val, invert_p: Val, fx: Val, mc: Val, 
     }
 }
 
-/// Push a branch condition (optionally inverted), folding negated treed comparisons directly into inverted opcodes.
+/// Push a branch condition (optionally inverted), folding negated treed comparisons and `l.not` directly.
 pub fn xa_be_wasm_push_br_cond(cond_op: Val, invert_p: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let tr = if al_eq(xa_air_v_op_tag(cond_op), sym("var")) {
         xa_be_wasm_tree_of(xa_air_v_op_arg1(cond_op), fx)
@@ -235,7 +235,9 @@ pub fn xa_be_wasm_push_br_cond(cond_op: Val, invert_p: Val, fx: Val, mc: Val, ac
         None
     };
     let top = (if tr.is_none() { "" } else { xa_air_inst_op(tr).to_string() });
-    if ((top == "l.eq") ||
+    if ((top == "l.not") && (xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(tr)))) == "b1")) {
+        xa_be_wasm_push_br_cond(head(xa_air_inst_args(tr)), (!al_truthy(&(invert_p))), fx, mc, acc)
+    } else if ((top == "l.eq") ||
         (top == "l.ne") ||
         (top == "l.lt") ||
         (top == "l.le") ||
@@ -509,7 +511,13 @@ pub fn xa_be_wasm_diet_stub_specs() -> Val {
         vec!["__wasm_w12", vec!["i64"], None, vec![126], None],
         vec!["__wasm_w13", vec!["i64"], None, vec![126], None],
         vec!["__wasm_w14", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w15", vec!["i64"], None, vec![126], None]
+        vec!["__wasm_w15", vec!["i64"], None, vec![126], None],
+        vec!["__wasm_r01", None, vec!["i64", "i64"], None, vec![126, 126]],
+        vec!["__wasm_r012", None, vec!["i64", "i64", "i64"], None, vec![126, 126, 126]],
+        vec!["__wasm_r23", None, vec!["i64", "i64"], None, vec![126, 126]],
+        vec!["__wasm_w01", vec!["i64", "i64"], None, vec![126, 126], None],
+        vec!["__wasm_w012", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
+        vec!["__wasm_w23", vec!["i64", "i64"], None, vec![126, 126], None]
     ]
 }
 
@@ -625,6 +633,12 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
         "__wasm_w13"(xa_be_wasm_wslot_body(13)),
         "__wasm_w14"(xa_be_wasm_wslot_body(14)),
         "__wasm_w15"(xa_be_wasm_wslot_body(15)),
+        "__wasm_r01"(xa_be_wasm_rslot2_body(0, 1)),
+        "__wasm_r012"(xa_be_wasm_rslot3_body(0, 1, 2)),
+        "__wasm_r23"(xa_be_wasm_rslot2_body(2, 3)),
+        "__wasm_w01"(xa_be_wasm_wslot2_body(0, 1)),
+        "__wasm_w012"(xa_be_wasm_wslot3_body(0, 1, 2)),
+        "__wasm_w23"(xa_be_wasm_wslot2_body(2, 3)),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(true, mc)),
         "__wasm_epi_ssp"(
@@ -753,7 +767,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
         ),
         "__wasm_memcpy"(
             vec![
-                vec![127, 127],
+                vec![126],
                 xa_be_wasm_asm(
                     None,
                     lget(2),
@@ -764,30 +778,25 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     gget(xa_be_wasm_g_memlim()),
                     op(86),
                     trap_if("rt_wasm_oob_trap", mc),
-                    lget(0),
-                    call_fn("__wasm_chk1", mc),
-                    lset(3),
+                    gget(xa_be_wasm_g_memlim()),
+                    lget(2),
+                    op(125),
+                    ltee(3),
                     lget(0),
                     i64(4096),
                     op(125),
-                    lget(2),
-                    op(124),
-                    gget(xa_be_wasm_g_memlim()),
-                    op(86),
+                    op(84),
                     trap_if("rt_wasm_oob_trap", mc),
-                    lget(1),
-                    call_fn("__wasm_chk1", mc),
-                    lset(4),
                     lget(1),
                     i64(4096),
                     op(125),
-                    lget(2),
-                    op(124),
-                    gget(xa_be_wasm_g_memlim()),
-                    op(86),
-                    trap_if("rt_wasm_oob_trap", mc),
                     lget(3),
-                    lget(4),
+                    op(86),
+                    trap_if("rt_wasm_oob_trap", mc),
+                    lget(0),
+                    op(167),
+                    lget(1),
+                    op(167),
                     lget(2),
                     op(167),
                     mcopy(),
@@ -797,7 +806,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
         ),
         "__wasm_memset"(
             vec![
-                vec![127],
+                None,
                 xa_be_wasm_asm(
                     None,
                     lget(2),
@@ -809,17 +818,15 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     op(86),
                     trap_if("rt_wasm_oob_trap", mc),
                     lget(0),
-                    call_fn("__wasm_chk1", mc),
-                    lset(3),
-                    lget(0),
                     i64(4096),
                     op(125),
-                    lget(2),
-                    op(124),
                     gget(xa_be_wasm_g_memlim()),
+                    lget(2),
+                    op(125),
                     op(86),
                     trap_if("rt_wasm_oob_trap", mc),
-                    lget(3),
+                    lget(0),
+                    op(167),
                     lget(1),
                     lget(2),
                     op(167),

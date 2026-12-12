@@ -223,7 +223,7 @@ func alNarrow[T any](x any) T {
 
 // Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 // local
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xalStCpus() int64 {
 	if (!alTruthy(xalExecutableP("/usr/bin/nproc"))) {
 		return 1

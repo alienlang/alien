@@ -2452,7 +2452,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
 // local
-// effects: (!fs !exec)
+// effects: (!fs !exec !try)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_run_check_enc_vs_gas_quiet(std::string comp, std::string td) {
   const auto objdump = xav_resolve_tool("objdump");
   const auto gas = xav_resolve_tool("as");
@@ -2599,7 +2599,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 }
 
 /// Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
-// effects: (!fs !exec)
+// effects: (!fs !exec !try)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_run_check_encoder_quiet(std::string comp, std::string td) {
   const auto [ok, msg] = xav_check_compact_encoding(comp, td);
   if (al_is_null(ok)) {
@@ -2625,7 +2625,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 }
 
 /// Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
-// effects: (!io !fs !exec)
+// effects: (!io !fs !exec !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xav_run_check_encoder(std::string comp, std::string td) {
   const auto [ok, msg, skip_msg] = xav_run_check_encoder_quiet(comp, td);
   if (!al_is_null(skip_msg)) {

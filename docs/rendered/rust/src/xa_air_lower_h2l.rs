@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4775,6 +4775,29 @@ fn xa_air_r2_refine_edge(pblk: Val, bname: Val, len_m: Val, def_m: Val, st: Val)
                     st
                 } else if (al_truthy(&(is_t)) && (cop == "l.ult") && al_eq(xa_air_v_op_tag(nth(0, cas)), sym("var"))) {
                     xa_air_r2_add_ult(xa_air_v_op_arg1(nth(0, cas)), nth(1, cas), len_m, def_m, rm, um, wm)
+                } else if (al_truthy(&(is_f)) && (cop == "l.ult") && al_eq(xa_air_v_op_tag(nth(0, cas)), sym("var"))) {
+                    let vx = xa_air_v_op_arg1(nth(0, cas));
+                    let lim = nth(1, cas);
+                    let ivx = rm.get(vx);
+                    let lk = xa_air_r2_ult_key(lim, len_m);
+                    if ((!lk.is_none()) && (!ivx.is_none()) && (!head(ivx).is_none()) && (head(ivx) >= 0)) {
+                        let um1 = map_put(um, concat("ge:", concat(vx, concat(":", lk))), true);
+                        let rm1 = if al_eq(xa_air_v_op_tag(lim), sym("imm-i")) {
+                            {
+                                let ni = xa_air_r2_iv_inter(ivx, cons(xa_air_v_op_arg1(lim), None));
+                                if ni.is_none() {
+                                    rm
+                                } else {
+                                    map_put(rm, vx, ni)
+                                }
+                            }
+                        } else {
+                            rm
+                        };
+                        vec![rm1, um1, wm]
+                    } else {
+                        st
+                    }
                 } else if (al_eq(xa_air_v_op_tag(nth(0, cas)), sym("var")) &&
                     al_eq(xa_air_v_op_tag(nth(1, cas)), sym("imm-i")) &&
                     al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, cas))))) &&
@@ -4820,12 +4843,49 @@ fn xa_air_r2_eval_cmp(op: Val, as_: Val, rm: Val, um: Val, wm: Val, len_m: Val, 
                 if um.contains_key(concat(vx, ":", lk)) {
                     1
                 } else {
-                    let bo = xa_air_r2_base_off(vx, def_m);
-                    let w = wm.get(concat(head(bo), ":", lk));
-                    if ((!w.is_none()) && (head(w) == 0) && (tail(bo) >= 0) && (tail(bo) <= tail(w))) {
-                        1
+                    let ai = def_m.get(vx);
+                    let ge_false = if (!ai.is_none()) {
+                        if (xa_air_inst_op(ai).to_string() == "l.add") {
+                            if (xa_list_len(xa_air_inst_args(ai)) == 2) {
+                                {
+                                    let x0 = nth(0, xa_air_inst_args(ai));
+                                    let x1 = nth(1, xa_air_inst_args(ai));
+                                    (
+                                        (
+                                            (x1 == b) &&
+                                            (
+                                                al_eq(xa_air_v_op_tag(x0), sym("var")) &&
+                                                um.contains_key(concat("ge:", concat(xa_air_v_op_arg1(x0), concat(":", lk))))
+                                            )
+                                        ) ||
+                                        (
+                                            (x0 == b) &&
+                                            (
+                                                al_eq(xa_air_v_op_tag(x1), sym("var")) &&
+                                                um.contains_key(concat("ge:", concat(xa_air_v_op_arg1(x1), concat(":", lk))))
+                                            )
+                                        )
+                                    )
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     } else {
-                        -1
+                        None
+                    };
+                    if al_truthy(&(ge_false)) {
+                        0
+                    } else {
+                        let bo = xa_air_r2_base_off(vx, def_m);
+                        let w = wm.get(concat(head(bo), ":", lk));
+                        if ((!w.is_none()) && (head(w) == 0) && (tail(bo) >= 0) && (tail(bo) <= tail(w))) {
+                            1
+                        } else {
+                            -1
+                        }
                     }
                 }
             } else {
@@ -5216,143 +5276,6 @@ fn xa_air_r2_ch_apply(blocks: Vec<Val>, b: i64, nb: i64, edits: Val, app_m: Val,
             )
         };
         xa_air_r2_ch_apply(blocks, al_wrap((b + 1)), nb, edits, app_m, cons(b1, acc))
-    }
-}
-
-/// SLP load-pairing helpers: non-trapping allowlist (register-only pure ops + same-base `f64` loads proven in-bounds via `(len-is L)`).
-pub fn xa_air_r2v_f64_lim_scan(fs: Val, ln: i64, has_k: Val) -> i64 {
-    if fs.is_none() {
-        if (al_truthy(&(has_k)) && (ln > 0)) {
-            al_wrap((11 + al_wrap((8 * ln))))
-        } else {
-            -1
-        }
-    } else {
-        let f = head(fs);
-        if (pairp(f) &&
-            (head(f).to_string() == "len-is") &&
-            pairp(tail(f)) &&
-            numberp(head(tail(f))) &&
-            al_truthy(&(xa_air_s3_fixnum_p(head(tail(f)))))) {
-            xa_air_r2v_f64_lim_scan(tail(fs), head(tail(f)), has_k)
-        } else if (pairp(f) &&
-            (head(f).to_string() == "kind") &&
-            pairp(tail(f)) &&
-            (head(tail(f)).to_string() == "f64-vec")) {
-            xa_air_r2v_f64_lim_scan(tail(fs), ln, true)
-        } else {
-            xa_air_r2v_f64_lim_scan(tail(fs), ln, has_k)
-        }
-    }
-}
-
-// local
-fn xa_air_r2v_no_store_p(insts: Vec<Val>, i: i64, end: i64, base: Val, blim: i64) -> Val {
-    if (i >= end) {
-        true
-    } else {
-        let ins = al_vec_ref(insts, i);
-        let op = xa_air_inst_op(ins).to_string();
-        let as_ = xa_air_inst_args(ins);
-        let ok = al_or(
-            xa_air_r2v_ro_pure_p(op),
-            || if (blim > 0) {
-                if (op == "l.load") {
-                    if (xa_list_len(as_) == 3) {
-                        if al_eq(xa_air_v_op_tag(nth(0, as_)), sym("imm-type")) {
-                            if ((xa_air_v_op_arg1(nth(0, as_))).to_string() == "f64") {
-                                if al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) {
-                                    if (xa_air_v_op_arg1(nth(1, as_)) == base) {
-                                        if al_eq(xa_air_v_op_tag(nth(2, as_)), sym("imm-i")) {
-                                            if al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(2, as_))))) {
-                                                (
-                                                    (xa_air_v_op_arg1(nth(2, as_)) >= 11) &&
-                                                    (al_wrap((xa_air_v_op_arg1(nth(2, as_)) + 8)) <= blim)
-                                                )
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        );
-        if al_truthy(&(ok)) {
-            xa_air_r2v_no_store_p(insts, al_wrap((i + 1)), end, base, blim)
-        } else {
-            None
-        }
-    }
-}
-
-pub fn xa_air_r2v_build_ld_maps(ks: Val, want_ld: Val, pos_m: Val, insts: Val, vt: Val, p0_m: Val, p1_m: Val) -> Val {
-    if ks.is_none() {
-        cons(p0_m, p1_m)
-    } else {
-        let pr = want_ld.get(head(ks));
-        let p0 = head(pr);
-        let p1 = tail(pr);
-        let i0 = pos_m.get(p0);
-        let i1 = pos_m.get(p1);
-        let a0 = (if i0.is_none() { None } else { xa_air_inst_args(al_vec_ref(insts, i0)) });
-        let base = (if a0.is_none() { "" } else { xa_air_v_op_arg1(nth(1, a0)) });
-        let d0 = (if a0.is_none() { -1 } else { xa_air_v_op_arg1(nth(2, a0)) });
-        let blim0 = if a0.is_none() {
-            -1
-        } else {
-            xa_air_r2v_f64_lim_scan(xa_air_v_val_facts(base, vt), -1, None)
-        };
-        let blim = (if ((blim0 > 0) && (d0 >= 11) && (al_wrap((d0 + 16)) <= blim0)) { blim0 } else { -1 });
-        let ok = if (!i0.is_none()) {
-            if (!i1.is_none()) {
-                if (i0 < i1) {
-                    if (!p0_m.contains_key(p0)) {
-                        if (!p1_m.contains_key(p0)) {
-                            if (!p0_m.contains_key(p1)) {
-                                if (!p1_m.contains_key(p1)) {
-                                    xa_air_r2v_no_store_p(insts, al_wrap((i0 + 1)), i1, base, blim)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        xa_air_r2v_build_ld_maps(tail(ks), want_ld, pos_m, insts, vt, (if al_truthy(&(ok)) { map_put(p0_m, p0, p1) } else { p0_m }), (if al_truthy(&(ok)) { map_put(p1_m, p1, true) } else { p1_m }))
     }
 }
 

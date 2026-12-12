@@ -1,5 +1,5 @@
 // [Alien pure view (cpp) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=5
+// effects: sys-exec=6
 
 #include <any>
 #include <cstddef>
@@ -934,7 +934,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 
 /// Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess.
 // local
-// effects: (!io !fs !exec)
+// effects: (!io !fs !exec !try)
 [[nodiscard]] bool xal_as_st_cli_check(std::string as_dir, std::string src) {
   const auto src_path = al_cat(as_dir, "/cli_check.aln");
   const auto out_path = al_cat(as_dir, "/cli_check.lean");
@@ -1038,6 +1038,28 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     (!(al_truthy(xal_str_contains_p(al_nth(int64_t{2}, ex_dir), "Backtrace")))));
   const auto ex_dd = xal_as_exec_self(std::vector<std::string>{"--file", pure_p, "--", "--bogus"});
   const auto dd_ok = (!(al_nth(int64_t{0}, ex_dd) == int64_t{0}));
+  const auto fifo_p = al_cat(as_dir, "/in.fifo");
+  const auto loop_a = al_cat(as_dir, "/eloop_a");
+  const auto loop_b = al_cat(as_dir, "/eloop_b");
+  [[maybe_unused]] const auto _mkfe = al_sys_exec(al_list(
+    "/bin/sh",
+    "-c",
+    "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"",
+    "_",
+    fifo_p,
+    loop_a,
+    loop_b
+  ), "");
+  const auto ex_fifo = xal_as_exec_self(std::vector<std::string>{"--file", fifo_p});
+  const auto ex_loop = xal_as_exec_self(std::vector<std::string>{"--file", loop_a});
+  const auto fe_ok = ((!(al_nth(int64_t{0}, ex_fifo) == int64_t{0})) &&
+    (!(al_truthy(xal_str_contains_p(al_nth(int64_t{2}, ex_fifo), "Backtrace")))) &&
+    (!(al_nth(int64_t{0}, ex_loop) == int64_t{0})) &&
+    (!(al_truthy(xal_str_contains_p(al_nth(int64_t{2}, ex_loop), "Backtrace")))) &&
+    (!al_truthy(xal_regular_file_p(fifo_p))) &&
+    (!al_truthy(xal_regular_file_p(loop_a))) &&
+    (!al_truthy(xal_executable_p(fifo_p))) &&
+    (!al_truthy(xal_executable_p(loop_a))));
   const auto ok = al_and(
     gen_ok,
     [&]() -> AlVal {
@@ -1074,7 +1096,12 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
                                               return al_and(
                                                 nr_ok,
                                                 [&]() -> AlVal {
-                                                  return al_and(jb_ok, [&]() -> AlVal { return al_and(dir_ok, [&]() -> AlVal { return dd_ok; }); });
+                                                  return al_and(
+                                                    jb_ok,
+                                                    [&]() -> AlVal {
+                                                      return al_and(dir_ok, [&]() -> AlVal { return al_and(dd_ok, [&]() -> AlVal { return fe_ok; }); });
+                                                    }
+                                                  );
                                                 }
                                               );
                                             }

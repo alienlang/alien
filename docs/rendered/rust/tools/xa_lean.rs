@@ -19,7 +19,7 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 // local
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 fn xal_st_cpus() -> i64 {
     if (!al_truthy(&(xal_executable_p("/usr/bin/nproc")))) {
         1

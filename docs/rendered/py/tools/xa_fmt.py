@@ -73,21 +73,26 @@ def xaf_write_atomic(path: str, out: str) -> bool:
     else:
         raise RuntimeError(("alien-fmt write error for " + path + ": " + xaf_trim_right(nth(2, ex))))
 
-# Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+# Safely read a regular file under `xa-try`, rejecting stat errors, directories, FIFOs, and non-regular files.
 # !caps: (!fs-ro !try)
 def xaf_read_source_safe(path: str):
     st_r = xa_try((lambda : sys_stat(path)))
-    st = (al_at(st_r, 1) if (vecp(st_r) and al_eq(al_at(st_r, 0), sym("ok"))) else None)
-    if (st is None):
-        return (None, ("cannot read " + path + ": file not found"))
-    elif al_truthy(nth(3, st)):
-        return (None, ("cannot read " + path + ": is a directory"))
+    if (not (vecp(st_r) and al_eq(al_at(st_r, 0), sym("ok")))):
+        return (None, ("cannot stat " + path + ": " + str((al_at(st_r, 1) if vecp(st_r) else st_r))))
     else:
-        rd = xa_try((lambda : read_file(path)))
-        if (vecp(rd) and al_eq(al_at(rd, 0), sym("ok"))):
-            return (True, al_at(rd, 1))
+        st = al_at(st_r, 1)
+        if (st is None):
+            return (None, ("cannot read " + path + ": file not found"))
+        elif al_truthy(nth(3, st)):
+            return (None, ("cannot read " + path + ": is a directory"))
+        elif (not al_num_eq((nth(2, st) & 61440), 32768)):
+            return (None, ("cannot read " + path + ": not a regular file"))
         else:
-            return (None, ("cannot read " + path + ": " + str((al_at(rd, 1) if vecp(rd) else rd))))
+            rd = xa_try((lambda : read_file(path)))
+            if (vecp(rd) and al_eq(al_at(rd, 0), sym("ok"))):
+                return (True, al_at(rd, 1))
+            else:
+                return (None, ("cannot read " + path + ": " + str((al_at(rd, 1) if vecp(rd) else rd))))
 
 # Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
 # !caps: (!io !fs !exec !try)

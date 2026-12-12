@@ -2934,19 +2934,25 @@ func xclRunSyms(_ s: String, _ arch: String, _ syms: Any?, _ names: Any?, _ req:
 }
 
 /// --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 func xclRunElf(_ path: String, _ want: Any?) -> Bool {
-    let s = readFile(path)
-    let pe = xclElf(s)
-    if stringp(pe) {
-        print("CT-LEAF FAIL " + path + ": " + pe)
+    let rf = xaTry({ () -> String in readFile(path) })
+    if !(vecp(rf) && rf[0] == "ok") {
+        print("CT-LEAF FAIL " + path + ": read error: " + String((vecp(rf) ? rf[1] : rf)))
         return nil
     } else {
-        let arch = pe[0]
-        let syms = pe[1]
-        let r = (want == nil ? xclRunSyms(s, arch, syms, xclKnownLeaves(arch), nil, true, 0) : xclRunSyms(s, arch, syms, want, true, true, 0))
-        print("CT-LEAF SUMMARY " + arch + " " + path + ": " + String(r.1) + " leaves audited, " + ((r.0 != nil ? "all pass" : "FAIL")))
-        return (r.0 != nil && r.1 > 0)
+        let s = rf[1]
+        let pe = xclElf(s)
+        if stringp(pe) {
+            print("CT-LEAF FAIL " + path + ": " + pe)
+            return nil
+        } else {
+            let arch = pe[0]
+            let syms = pe[1]
+            let r = (want == nil ? xclRunSyms(s, arch, syms, xclKnownLeaves(arch), nil, true, 0) : xclRunSyms(s, arch, syms, want, true, true, 0))
+            print("CT-LEAF SUMMARY " + arch + " " + path + ": " + String(r.1) + " leaves audited, " + ((r.0 != nil ? "all pass" : "FAIL")))
+            return (r.0 != nil && r.1 > 0)
+        }
     }
 }
 

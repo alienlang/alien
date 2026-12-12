@@ -509,22 +509,28 @@ def xav_path_join(dir: str, name: str) -> str:
     else:
         return (dir + "/" + name)
 
-# Return true if a filesystem path exists according to sys-stat.
-# !caps: !fs-ro
+# Return true if path exists and is a regular file (S_IFREG) under guarded sys-stat (failing closed on EACCES/ELOOP/FIFO).
+# !caps: (!fs-ro !try)
 def xav_file_exists_p(path: str) -> bool:
-    return al_bool((not (sys_stat(path) is None)))
+    sr = xa_try((lambda : sys_stat(path)))
+    st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
+    return (al_bool((not (st is None))) and al_bool(al_num_eq((nth(2, st) & 61440), 32768)))
 
-# Return true if path is an existing non-directory file with any execute bit set.
-# !caps: !fs-ro
+# Return true if path is an existing regular file (S_IFREG) with any execute bit set, failing closed on stat errors.
+# !caps: (!fs-ro !try)
 def xav_executable_p(path: str) -> bool:
-    st = sys_stat(path)
+    sr = xa_try((lambda : sys_stat(path)))
+    st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
     return (
         al_bool((not (st is None))) and
-        (al_bool((not al_truthy(nth(3, st)))) and al_bool((not al_num_eq((nth(2, st) & 73), 0))))
+        (
+            al_bool(al_num_eq((nth(2, st) & 61440), 32768)) and
+            al_bool((not al_num_eq((nth(2, st) & 73), 0)))
+        )
     )
 
 # Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xav_resolve_tool(name: str) -> str | None:
     if al_truthy(xav_executable_p(("/usr/bin/" + name))):
         return ("/usr/bin/" + name)

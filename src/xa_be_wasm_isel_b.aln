@@ -350,31 +350,38 @@
     (xa-be-wasm-edge-copy bref (fx+ bi 1) fx mc acc)
     (xa-be-wasm-edge bref bi d fx mc acc)))
 
-;; Emit a top-level conditional terminator, folding negated treed comparisons directly into inverted opcodes.
+;; Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity.
 (def xa-be-wasm-emit-br (args bi fx mc acc)
   (let* ((c0 (nth 0 args)) (bt (nth 1 args)) (bf (nth 2 args))
-         (tf (xa-be-wasm-fall-p bt bi fx)) (ff (xa-be-wasm-fall-p bf bi fx)))
-    (cond
-      ((xa-be-wasm-brif-p bt bi fx)
-       (let ((r0 (xa-be-wasm-push-br-cond c0 nil fx mc acc)))
-         (xa-be-wasm-edge bf bi 0 fx (cdr r0) (xa-be-wasm-brif bt bi 0 fx (car r0)))))
-      ((xa-be-wasm-brif-p bf bi fx)
-       (let ((r0 (xa-be-wasm-push-br-cond c0 t fx mc acc)))
-         (xa-be-wasm-edge bt bi 0 fx (cdr r0) (xa-be-wasm-brif bf bi 0 fx (car r0)))))
-      ((and ff (null (xa-air-v-op-arg2 bf)))
-       (let* ((r0 (xa-be-wasm-push-br-cond c0 nil fx mc acc))
-              (r1 (xa-be-wasm-br-arm bt bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0)))))
-         (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
-      ((and tf (null (xa-air-v-op-arg2 bt)))
-       (let* ((r0 (xa-be-wasm-push-br-cond c0 t fx mc acc))
-              (r1 (xa-be-wasm-br-arm bf bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0)))))
-         (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
-      (t
-       (let* ((r0 (xa-be-wasm-push-br-cond c0 nil fx mc acc))
-              (r1 (xa-be-wasm-br-arm bt bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0))))
-              (r2 (xa-be-wasm-br-arm bf bi 1 fx (cdr r1) (xa-obj-wasm-else (car r1))))
-              (a1 (xa-obj-wasm-end (car r2))))
-         (cons (if (or tf ff) a1 (xa-obj-wasm-unreachable a1)) (cdr r2)))))))
+         (sel (xa-be-wasm-emit-br-select c0 bt bf bi fx mc acc)))
+    (if (not (null sel))
+      sel
+      (let* ((tf (xa-be-wasm-fall-p bt bi fx)) (ff (xa-be-wasm-fall-p bf bi fx))
+             (bt-bi (xa-be-wasm-brif-p bt bi fx)) (bf-bi (xa-be-wasm-brif-p bf bi fx)))
+        (cond
+          ((and bt-bi bf-bi (xa-be-wasm-br-prefer-inv-p c0 fx))
+           (let ((r0 (xa-be-wasm-push-br-cond c0 t fx mc acc)))
+             (xa-be-wasm-edge bt bi 0 fx (cdr r0) (xa-be-wasm-brif bf bi 0 fx (car r0)))))
+          (bt-bi
+           (let ((r0 (xa-be-wasm-push-br-cond c0 nil fx mc acc)))
+             (xa-be-wasm-edge bf bi 0 fx (cdr r0) (xa-be-wasm-brif bt bi 0 fx (car r0)))))
+          (bf-bi
+           (let ((r0 (xa-be-wasm-push-br-cond c0 t fx mc acc)))
+             (xa-be-wasm-edge bt bi 0 fx (cdr r0) (xa-be-wasm-brif bf bi 0 fx (car r0)))))
+          ((and ff (null (xa-air-v-op-arg2 bf)))
+           (let* ((r0 (xa-be-wasm-push-br-cond c0 nil fx mc acc))
+                  (r1 (xa-be-wasm-br-arm bt bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0)))))
+             (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
+          ((and tf (null (xa-air-v-op-arg2 bt)))
+           (let* ((r0 (xa-be-wasm-push-br-cond c0 t fx mc acc))
+                  (r1 (xa-be-wasm-br-arm bf bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0)))))
+             (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
+          (t
+           (let* ((r0 (xa-be-wasm-push-br-cond c0 nil fx mc acc))
+                  (r1 (xa-be-wasm-br-arm bt bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0))))
+                  (r2 (xa-be-wasm-br-arm bf bi 1 fx (cdr r1) (xa-obj-wasm-else (car r1))))
+                  (a1 (xa-obj-wasm-end (car r2))))
+             (cons (if (or tf ff) a1 (xa-obj-wasm-unreachable a1)) (cdr r2)))))))))
 
 ;; Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return.
 (def xa-be-wasm-emit-ret (vals fx mc acc)
@@ -2446,7 +2453,7 @@
   (xa-be-wasm-topo-loop (xa-be-wasm-topo-filter eargs params nil) fx mc acc))
 
 ;; True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects.
-(def- xa-be-wasm-inlif-all-skipped-p (insts i n fx)
+(def xa-be-wasm-inlif-all-skipped-p (insts i n fx)
   (if (fx>= i n)
     t
     (let* ((ins (xa-air-v-inst-at insts i))

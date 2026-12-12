@@ -936,17 +936,20 @@ function xavAmirAdrCdStep(ins: readonly unknown[], prevIns: unknown, st: XaiAmir
       const s = xavI3(ins);
       const db = xavBitm(d);
       const sb = xavBitm(s);
+      const bsxP = xavAmirBsxCmoveP(ins, prevIns);
+      const a0 = (al_truthy(bsxP) ? xavI2(prevIns) : d);
+      const a0b = xavBitm(a0);
       const amask = al_at(st, 3n);
       const aux = al_at(st, 8n);
       const fpm = al_at(st, 10n);
       const clr = (al_wrap((db << 21n)) | al_wrap((db << 37n)));
       const setA = (
-        (al_truthy(xavAmirAdrRegP(d, amask, aux, fpm, cd)) ||
+        (al_truthy(xavAmirAdrRegP(a0, amask, aux, fpm, cd)) ||
           al_truthy(xavAmirAdrRegP(s, amask, aux, fpm, cd)))
           ? al_wrap((db << 21n))
           : 0n
       );
-      const setP = (((xavCdPtr60(cd) & (db | sb)) === 0n) ? 0n : al_wrap((db << 37n)));
+      const setP = (((xavCdPtr60(cd) & (a0b | sb)) === 0n) ? 0n : al_wrap((db << 37n)));
       return ((((cd & clr) === 0n) ? cd : (cd & (clr ^ -1n))) | (setA | setP));
     }
     case 40n:

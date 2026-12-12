@@ -519,8 +519,13 @@ fn xa_be_wasm_scfg_need_lbls(blks1: Val, succs1: Val, inlif: Val, i: Val, nr: Va
             al_wrap((i + 2))
         };
         let il = inlif.get(i);
-        let skip_j = (if il.is_none() { None } else { nth(1, il) });
-        xa_be_wasm_scfg_need_lbls(blks1, succs1, inlif, al_wrap((i + 1)), nr, xa_be_wasm_scfg_mark_vs(succs1.get(i), min_j, skip_j, m))
+        let is2 = ((!il.is_none()) && pairp(tail(tail(tail(tail(il))))));
+        let m1 = if al_truthy(&(is2)) {
+            m
+        } else {
+            xa_be_wasm_scfg_mark_vs(succs1.get(i), min_j, (if il.is_none() { None } else { nth(1, il) }), m)
+        };
+        xa_be_wasm_scfg_need_lbls(blks1, succs1, inlif, (if al_truthy(&(is2)) { al_wrap((i + 3)) } else { al_wrap((i + 1)) }), nr, m1)
     }
 }
 
@@ -607,7 +612,12 @@ fn xa_be_wasm_scfg_inlif_scan(blks1: Val, bidx1: Val, preds1: Val, lend: Val, en
             None
         };
         if (!al_truthy(&(ok0))) {
-            xa_be_wasm_scfg_inlif_scan(blks1, bidx1, preds1, lend, ends, al_wrap((i + 1)), nr, inlif, skip)
+            let il2 = xa_be_wasm_scfg_inlif2_try(blks1, bidx1, preds1, lend, ends, bi, nr);
+            if (!il2.is_none()) {
+                xa_be_wasm_scfg_inlif_scan(blks1, bidx1, preds1, lend, ends, al_wrap((i + 3)), nr, map_put(inlif, bi, il2), map_put(map_put(skip, al_wrap((bi + 1)), true), al_wrap((bi + 2)), true))
+            } else {
+                xa_be_wasm_scfg_inlif_scan(blks1, bidx1, preds1, lend, ends, al_wrap((i + 1)), nr, inlif, skip)
+            }
         } else {
             let args = xa_air_term_args(tm);
             let bt = nth(1, args);
@@ -667,35 +677,39 @@ fn xa_be_wasm_scfg_emit_mid_term(tm: Val, mid: Val, join: Val, fx: Val, mc: Val,
     }
 }
 
-/// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
+/// Emit block `bi` together with its inlined 1-arm or 2-arm diamond (`select` when pure 1-param, else `if 64`).
 pub fn xa_be_wasm_scfg_emit_inlif(blks: Val, bi: Val, il: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    let mid = nth(0, il);
-    let join = nth(1, il);
-    let ej = nth(2, il);
-    let inv_p = nth(3, il);
-    let b0 = xa_air_v_blk_at(blks, bi);
-    let i0 = xa_air_blk_insts(b0);
-    let r0 = xa_be_wasm_emit_insts(i0, 0, xa_air_v_ninsts(i0), bi, fx, mc, acc);
-    let bm = xa_air_v_blk_at(blks, mid);
-    let c0 = nth(0, xa_air_term_args(xa_air_blk_term(b0)));
-    let sel = xa_be_wasm_scfg_try_select(bm, join, ej, c0, inv_p, fx, tail(r0), head(r0));
-    if (!sel.is_none()) {
-        sel
+    if pairp(tail(tail(tail(tail(il))))) {
+        xa_be_wasm_scfg_emit_inlif2(blks, bi, il, fx, mc, acc)
     } else {
-        let r1 = xa_be_wasm_edge_copy(ej, join, fx, tail(r0), head(r0));
-        let r2 = xa_be_wasm_push_br_cond(c0, inv_p, fx, tail(r1), head(r1));
-        let im = xa_air_blk_insts(bm);
-        let r3 = xa_be_wasm_emit_insts(
-            im,
-            0,
-            xa_air_v_ninsts(im),
-            mid,
-            map_put(fx, "cur-bi", mid),
-            tail(r2),
-            xa_obj_wasm_if(64, head(r2))
-        );
-        let r4 = xa_be_wasm_scfg_emit_mid_term(xa_air_blk_term(bm), mid, join, map_put(fx, "cur-bi", mid), tail(r3), head(r3));
-        cons(xa_obj_wasm_end(head(r4)), tail(r4))
+        let mid = nth(0, il);
+        let join = nth(1, il);
+        let ej = nth(2, il);
+        let inv_p = nth(3, il);
+        let b0 = xa_air_v_blk_at(blks, bi);
+        let i0 = xa_air_blk_insts(b0);
+        let r0 = xa_be_wasm_emit_insts(i0, 0, xa_air_v_ninsts(i0), bi, fx, mc, acc);
+        let bm = xa_air_v_blk_at(blks, mid);
+        let c0 = nth(0, xa_air_term_args(xa_air_blk_term(b0)));
+        let sel = xa_be_wasm_scfg_try_select(bm, join, ej, c0, inv_p, fx, tail(r0), head(r0));
+        if (!sel.is_none()) {
+            sel
+        } else {
+            let r1 = xa_be_wasm_edge_copy(ej, join, fx, tail(r0), head(r0));
+            let r2 = xa_be_wasm_push_br_cond(c0, inv_p, fx, tail(r1), head(r1));
+            let im = xa_air_blk_insts(bm);
+            let r3 = xa_be_wasm_emit_insts(
+                im,
+                0,
+                xa_air_v_ninsts(im),
+                mid,
+                map_put(fx, "cur-bi", mid),
+                tail(r2),
+                xa_obj_wasm_if(64, head(r2))
+            );
+            let r4 = xa_be_wasm_scfg_emit_mid_term(xa_air_blk_term(bm), mid, join, map_put(fx, "cur-bi", mid), tail(r3), head(r3));
+            cons(xa_obj_wasm_end(head(r4)), tail(r4))
+        }
     }
 }
 
@@ -4050,6 +4064,8 @@ fn xa_be_wasm_p6_peep_dedup_selftest() -> Val {
         panic!("{}", concat("p6 dedup M2 collapsed mutable data: ", format_sexp(al)));
     } else if (!((al.get("xstr_2") == "xstr_1") && (al.get("xbw_df64_1") == "xbw_df64_0"))) {
         panic!("{}", concat("p6 dedup M2 missed immutable dedup: ", format_sexp(al)));
+    } else if (!al_truthy(&(xa_be_wasm_wave2_selftest()))) {
+        panic!("{}", "wasm wave2 selftest failed");
     } else {
         true
     }
@@ -4617,7 +4633,7 @@ fn xa_be_wasm_peep_bytes(xs: Val, prev_op: Val, cstk: Val, acc: Val) -> Val {
             } else {
                 xa_be_wasm_peep_i64_const(rest, acc)
             }
-        } } else { (if ((op == 172) || (op == 173)) { {
+        } } else { (if (op == 167) { xa_be_wasm_peep_wrap_ext(rest, acc) } else { (if ((op == 172) || (op == 173)) { {
             let m0 = xa_be_wasm_peep_ext_z(rest, acc);
             if (!m0.is_none()) {
                 vec![head(m0), head(tail(m0)), tail(tail(m0))]
@@ -4652,7 +4668,7 @@ fn xa_be_wasm_peep_bytes(xs: Val, prev_op: Val, cstk: Val, acc: Val) -> Val {
                     xa_be_wasm_peep_eqz_if(rest, acc)
                 }
             }
-        } } else { None }) }) }) }) }) }) }) }) }) }) }) });
+        } } else { None }) }) }) }) }) }) }) }) }) }) }) }) });
         if (!m.is_none()) {
             xa_be_wasm_peep_bytes(nth(0, m), nth(1, m), cstk, nth(2, m))
         } else if al_truthy(&(xa_be_wasm_peep_pure_push_p(op))) {
@@ -4678,11 +4694,11 @@ fn xa_be_wasm_peep_bytes(xs: Val, prev_op: Val, cstk: Val, acc: Val) -> Val {
     }
 }
 
-/// Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
+/// Run sound post-lowering bytecode peepholes, common-suffix hoisting, and dead-void-block stripping on a resolved Wasm body.
 pub fn xa_be_wasm_peep_opt(body: Val, np: Val) -> Val {
     let b0 = xa_be_wasm_peep_copy_fwd(body, np);
     let cnt = xa_be_wasm_peep_count(b0, HashMap::new(), HashMap::new(), HashMap::new());
-    let b1 = xa_be_wasm_peep_dead_rw(b0, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), None);
+    let b1 = xa_be_wasm_hoist_blk_suf(xa_be_wasm_peep_dead_rw(b0, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), None));
     let b2 = xa_be_wasm_peep_bytes(b1, None, None, None);
     xa_be_wasm_peep_dead_blocks(b2)
 }
@@ -5052,7 +5068,7 @@ fn xa_be_wasm_finish_one(r: Val, tidx: Val, amap: Val, thunks: Val, trap_fn: Val
     let cp = xa_be_wasm_color_locals_map(head(rw), np, nth(1, r), nth(3, r));
     let crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(head(cp)), np, stub_m);
     let cmap = tail(cp);
-    let lr = xa_obj_wasm_pp_relocal(crev, np, nth(3, r));
+    let lr = xa_be_wasm_relocal_freq(crev, np, nth(3, r));
     let nspec = (if pairp(tail(tail(tail(tail(tail(r)))))) { nth(5, r) } else { None });
     let crev2 = if nspec.is_none() {
         crev

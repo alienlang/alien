@@ -45,29 +45,37 @@ xaf_write_atomic(Path, Out) ->
         false -> error(("alien-fmt write error for " ++ Path ++ ": " ++ xaf_trim_right(al_nth(2, Ex))))
     end.
 
-%% Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+%% Safely read a regular file under `xa-try`, rejecting stat errors, directories, FIFOs, and non-regular files.
 % !caps: (!fs-ro !try)
 % -spec xaf_read_source_safe(string()) -> any().
 xaf_read_source_safe(Path) ->
     StR = al_try(fun() -> sys_stat(Path) end),
-    St = case ((is_tuple(StR) andalso element(1, StR) =:= al_vec) andalso (al_at(StR, 0) =:= ok)) of
-        true -> al_at(StR, 1);
-        false -> nil
-    end,
-    case (St =:= nil orelse St =:= []) of
-        true -> {values, nil, ("cannot read " ++ Path ++ ": file not found")};
-        false -> case al_truthy(al_nth(3, St)) of
-            true -> {values, nil, ("cannot read " ++ Path ++ ": is a directory")};
-            false -> Rd = al_try(fun() -> read_file(Path) end),
-            case ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok)) of
-                true -> {values, true, al_at(Rd, 1)};
-                false ->
-                    {values, nil, ("cannot read " ++ Path ++ ": " ++ al_str(case (is_tuple(Rd) andalso element(1, Rd) =:= al_vec) of
+    case (not ((is_tuple(StR) andalso element(1, StR) =:= al_vec) andalso (al_at(StR, 0) =:= ok))) of
+        true ->
+            {values, nil, ("cannot stat " ++ Path ++ ": " ++ al_str(case (is_tuple(StR) andalso element(1, StR) =:= al_vec) of
+    true -> al_at(StR, 1);
+    false -> StR
+end))};
+        false ->
+            St = al_at(StR, 1),
+            case (St =:= nil orelse St =:= []) of
+                true -> {values, nil, ("cannot read " ++ Path ++ ": file not found")};
+                false -> case al_truthy(al_nth(3, St)) of
+                    true -> {values, nil, ("cannot read " ++ Path ++ ": is a directory")};
+                    false -> case (not ((al_nth(2, St) band 61440) =:= 32768)) of
+                        true -> {values, nil, ("cannot read " ++ Path ++ ": not a regular file")};
+                        false -> Rd = al_try(fun() -> read_file(Path) end),
+                        case ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok)) of
+                            true -> {values, true, al_at(Rd, 1)};
+                            false ->
+                                {values, nil, ("cannot read " ++ Path ++ ": " ++ al_str(case (is_tuple(Rd) andalso element(1, Rd) =:= al_vec) of
     true -> al_at(Rd, 1);
     false -> Rd
 end))}
+                        end
+                    end
+                end
             end
-        end
     end.
 
 %% Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.

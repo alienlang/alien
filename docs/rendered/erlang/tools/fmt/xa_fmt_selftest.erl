@@ -1,5 +1,5 @@
 % [Alien pure view (erlang) | 50 fns, 0 structs | 46 effectful]
-% effects: sys-exec=21
+% effects: sys-exec=24
 -module(alien_mod).
 -export([xaf_check_comments_preserved/2, xaf_st_case/4, xaf_st_cmt_ok/3, xaf_st_parse_err/3, xaf_run_fold_self_tests/0, xaf_st_count_substr/4, xaf_st_disc_roundtrip/6, xaf_run_discover_self_tests/0, xaf_run_audit_regression_tests/0, xaf_st_atomic_guards/0, xaf_st_shebang_eof_stdout/0, xaf_run_wave2_typing_self_tests/0, xaf_run_n08_n09_self_tests/0, xaf_run_wave_t7_self_tests/0, xaf_run_wave_t9a_self_tests/0, xaf_run_wave_t9b_self_tests/0, xaf_run_wave_t9c_self_tests/0, xaf_run_wave_t11_self_tests/0, xaf_st_t11_types/0, xaf_st_t11_supertraits/0, xaf_st_t11_param_impls/0, xaf_st_t11_headers/0, xaf_st_t11_idempotence/0, xaf_st_t11_impl_members/0, xaf_run_wave_t12_self_tests/0, xaf_run_self_test/0]).
 
@@ -2712,13 +2712,62 @@ xaf_st_splice_literals() ->
         end
     ).
 
-%% Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+%% Regression: directory/missing/FIFO/ELOOP/EACCES file reads fail cleanly without hanging or throwing a backtrace,
 %% and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
 % local
-% !caps: (!io !fs-ro !try)
+% !caps: (!io !fs !exec !try)
 xaf_st_io_errors() ->
     {values, OkDir, MsgDir} = xaf_read_source_safe("/tmp"),
     {values, OkMiss, MsgMiss} = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln"),
+    TdEx = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; umask 077; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_io_st.XXXXXX\") && printf %s \"$d\""
+        ],
+        ""
+    ),
+    Td = case (al_nth(0, TdEx) =:= 0) of
+        true -> al_nth(1, TdEx);
+        false -> ""
+    end,
+    FifoP = (Td ++ "/p.fifo"),
+    LoopA = (Td ++ "/loop_a"),
+    LoopB = (Td ++ "/loop_b"),
+    NrP = (Td ++ "/no_read.aln"),
+    _S1 = case (al_len(Td) > 0) of
+        true ->
+            sys_exec(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\" && printf '(def f () 1)\\n' > \"$4\" && chmod 000 \"$4\"",
+                    "_",
+                    FifoP,
+                    LoopA,
+                    LoopB,
+                    NrP
+                ],
+                ""
+            );
+        false -> [1, "", ""]
+    end,
+    IoHardOk = case (al_len(Td) =:= 0) of
+        true -> nil;
+        false ->
+            {values, OkFifo, MsgFifo} = xaf_read_source_safe(FifoP),
+            {values, OkLoop, MsgLoop} = xaf_read_source_safe(LoopA),
+            {values, OkNr, _MsgNr} = xaf_read_source_safe(NrP),
+            ((OkFifo =:= nil orelse OkFifo =:= []) andalso
+                (string_find(MsgFifo, "not a regular file", 0) >= 0) andalso
+                (OkLoop =:= nil orelse OkLoop =:= []) andalso
+                (string_find(MsgLoop, "cannot stat", 0) >= 0) andalso
+                (OkNr =:= nil orelse OkNr =:= []))
+    end,
+    _Cl = case (al_len(Td) > 0) of
+        true -> sys_exec(["/bin/sh", "-c", "chmod 644 \"$1\" 2>/dev/null; rm -rf -- \"$2\"", "_", NrP, Td], "");
+        false -> nil
+    end,
     Sp120k = xaf_st_repeat(12000, "          ", nil),
     SrcSp = ("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" ++ Sp120k ++ "b))))\n"),
     SrcCrlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n",
@@ -2732,13 +2781,17 @@ xaf_st_io_errors() ->
                         true ->
                             case (string_find(MsgMiss, "not found", 0) >= 0) of
                                 true ->
-                                    case al_truthy(OkF) of
+                                    case al_truthy(IoHardOk) of
                                         true ->
-                                            case (string_find(FmtSp, "(let* ((a 1)", 0) >= 0) of
+                                            case al_truthy(OkF) of
                                                 true ->
-                                                    case al_truthy(OkCr) of
+                                                    case (string_find(FmtSp, "(let* ((a 1)", 0) >= 0) of
                                                         true ->
-                                                            ((string_find(FmtCr, "(list\r\n\r\n", 0) >= 0) andalso (string_find(FmtCr, " \r\n", 0) < 0));
+                                                            case al_truthy(OkCr) of
+                                                                true ->
+                                                                    ((string_find(FmtCr, "(list\r\n\r\n", 0) >= 0) andalso (string_find(FmtCr, " \r\n", 0) < 0));
+                                                                false -> nil
+                                                            end;
                                                         false -> nil
                                                     end;
                                                 false -> nil

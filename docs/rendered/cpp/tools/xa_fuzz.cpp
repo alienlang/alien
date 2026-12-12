@@ -794,18 +794,25 @@ using XafzBytePred = std::function<bool(int64_t)>;
   }
 }
 
-/// Check whether a path exists on disk via sys-stat.
-// effects: !fs-ro
+/// Check whether a path exists as a regular file via guarded sys-stat (failing closed on EACCES/ELOOP).
+// effects: (!fs-ro !try)
 [[nodiscard]] bool xaf_file_exists_p(std::string path) {
-  return (!al_is_null(al_sys_stat(path)));
+  const auto sr = al_try([=]() -> AlVal {
+    return al_sys_stat(path);
+  });
+  const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
+  return ((!al_is_null(st)) && ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}));
 }
 
-/// Check that a path is a non-directory entry with at least one execute mode bit set.
-// effects: !fs-ro
+/// Check that a path is a regular file (S_IFREG) with at least one execute mode bit set, failing closed on stat errors.
+// effects: (!fs-ro !try)
 [[nodiscard]] bool xaf_executable_p(std::string path) {
-  const auto st = al_sys_stat(path);
+  const auto sr = al_try([=]() -> AlVal {
+    return al_sys_stat(path);
+  });
+  const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
   return ((!al_is_null(st)) &&
-    (!(al_truthy(al_nth(int64_t{3}, st)))) &&
+    ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}) &&
     (!((al_nth(int64_t{2}, st) & int64_t{73}) == int64_t{0})));
 }
 
@@ -1848,7 +1855,7 @@ template <typename A = AlVal>
 }
 
 /// Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::optional<std::string> xaf_resolve_lean(std::optional<std::string> explicit_) {
   if (!al_is_null(explicit_)) {
     if (xaf_executable_p((*explicit_))) {
@@ -2138,7 +2145,7 @@ template <typename A = AlVal>
 
 /// Extract one fuzz case to Lean 4 via alien-lean into td/<case-id>.lean, verifying a non-empty file was written.
 // local
-// effects: (!fs !exec)
+// effects: (!fs !exec !try)
 [[nodiscard]] std::optional<std::string> xaf_lean_extract_case(std::string lean_tool, std::string td, std::string case_id, std::string lp) {
   if (!xaf_executable_p(lean_tool)) {
     return al_cat(case_id, " Lean oracle requested but alien-lean unavailable");
@@ -2469,7 +2476,7 @@ template <typename A = AlVal>
 }
 
 /// Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
-// effects: (!fs !exec)
+// effects: (!fs !exec !try)
 [[nodiscard]] std::optional<std::string> xaf_verify_air_eval_case(XafzCfg cfg, std::string td, std::string case_id, std::string lp, std::string expected) {
   const auto comp = al_get(cfg, "compiler");
   const auto air_bin = al_get(cfg, "air-eval");
@@ -2615,7 +2622,7 @@ template <typename A = AlVal>
 /// Cross-check a case against WANT through alien-opt + -O2 (C-O2) and then alien-eval, returning nil or the
 /// first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
 // local
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::optional<std::string> xaf_m_opt_eval_check(XafzCfg cfg, std::string td, std::string case_id, std::string lp, std::string c_o2, std::string want, std::string opt_pfx, std::string eval_pfx) {
   const auto comp = al_get(cfg, "compiler");
   const auto eval_bin = al_get(cfg, "eval");
@@ -2673,7 +2680,7 @@ template <typename A = AlVal>
 
 /// Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips).
 // local
-// effects: (!fs !exec)
+// effects: (!fs !exec !try)
 [[nodiscard]] std::tuple<std::optional<std::string>, int64_t> xaf_verify_adv_case_ex(XafzCfg cfg, std::string td, std::string case_id, std::string lp, std::string src) {
   const auto exp_res = xaf_adv_expected_output(src);
   if (al_is_null(al_head(exp_res))) {
@@ -2711,7 +2718,7 @@ template <typename A = AlVal>
 }
 
 /// Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
-// effects: (!fs !exec)
+// effects: (!fs !exec !try)
 [[nodiscard]] std::optional<std::string> xaf_verify_adv_case(XafzCfg cfg, std::string td, std::string case_id, std::string lp, std::string src) {
   const auto [err, _sk] = xaf_verify_adv_case_ex(cfg, td, case_id, lp, src);
   return err;
