@@ -1341,14 +1341,38 @@
 (def- xa-air-opt-loop-low-mt-p (cks wf lp iv fx)
   (and (null wf) (xa-air-opt-loop-has-clen-p cks)))
 
+;; Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
+;; exact strided BCE works on every function regardless of whether its effect set carries `div`.
+(def- xa-air-opt-loop-semit-urem (st rd (c i64) fx)
+  (let* ((lp (xa-air-opt-ceil-log2-pair c 2 1))
+         (l (car lp))
+         (p-l (cdr lp))
+         (s (fx- l 1))
+         (p-s (/ p-l 2))
+         (w64 18446744073709551616)
+         (p64s (* w64 p-s))
+         (r2 (- c (mod p64s c)))
+         (nworst (- (- w64 1) (mod w64 c)))
+         (q (if (< (* nworst r2) p64s)
+              (let ((t1 (xa-air-opt-loop-semit st "lv_um" "i64" "l.umulh" (list rd (list 'imm-i (+ (/ p64s c) 1))) fx)))
+                (xa-air-opt-loop-semit (cdr t1) "lv_uq" "i64" "l.shr" (list (car t1) (list 'imm-i s)) fx))
+              (let* ((m1 (+ (/ (* w64 (- p-l c)) c) 1))
+                     (t1 (xa-air-opt-loop-semit st "lv_um" "i64" "l.umulh" (list rd (list 'imm-i m1)) fx))
+                     (t2 (xa-air-opt-loop-semit (cdr t1) "lv_ud" "i64" "l.sub" (list rd (car t1)) fx))
+                     (t3 (xa-air-opt-loop-semit (cdr t2) "lv_uh" "i64" "l.shr" (list (car t2) (list 'imm-i 1)) fx))
+                     (t4 (xa-air-opt-loop-semit (cdr t3) "lv_ua" "i64" "l.add" (list (car t1) (car t3)) fx)))
+                (xa-air-opt-loop-semit (cdr t4) "lv_uq" "i64" "l.shr" (list (car t4) (list 'imm-i s)) fx))))
+         (qd (xa-air-opt-loop-semit (cdr q) "lv_qd" "i64" "l.mul" (list (car q) (list 'imm-i c)) fx)))
+    (xa-air-opt-loop-semit (cdr qd) "lv_rm" "i64" "l.sub" (list rd (car qd)) fx)))
+
 ;; BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
 ;; `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) mod c)` for any
-;; constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `trap-ok`),
+;; constant positive stride c (power-of-two via bitmask, non-power-of-two via pure Granlund-Montgomery `l.umulh`),
 ;; else `L' - 1` (tagged: & -8). `ok` conjoins `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne`
 ;; guard, every group test (xa-air-opt-loop-gcond) free of signed overflow, and the writable plan's probes (`wf`).
 ;; Returns nil when a term cannot be materialized.
 (def xa-air-opt-loop-bce-cond (cks fcks wf lp iv fx dk)
-  (xa-air-opt-loop-bce-cond-ex cks fcks wf lp iv fx dk nil))
+  (xa-air-opt-loop-bce-cond-ex cks fcks wf lp iv fx dk t))
 
 (def xa-air-opt-loop-bce-cond-ex (cks fcks wf lp iv fx dk trap-ok)
   (let* ((am (vec-ref dk 2))
@@ -1380,11 +1404,11 @@
                          (equal (car b0) (list 'imm-i 0)) lim-t0))
              (lm1 (if t0-s8 nil (xa-air-opt-loop-semit s3 "lv_lm1" "i64" "l.sub" (list lim (list 'imm-i 1)) fx)))
              (p2 (and (not t0-s8) (fx> c 1) (fx= (fxand c (fx- c 1)) 0)))
-             (np2 (and (not t0-s8) trap-ok (not p2) (fx> c (if pval 8 1))))
+             (np2 (and (not t0-s8) (not p2) (fx> c (if pval 8 1))))
              (rd (if (or p2 np2) (xa-air-opt-loop-semit (cdr lm1) "lv_rd" "i64" "l.sub" (list (car lm1) (car b0)) fx) lm1))
              (rm (cond
                    (p2 (xa-air-opt-loop-semit (cdr rd) "lv_rm" "i64" "l.and" (list (car rd) (list 'imm-i (fx- c 1))) fx))
-                   (np2 (xa-air-opt-loop-semit (cdr rd) "lv_rm" "i64" "l.urem" (list (car rd) (list 'imm-i c)) fx))
+                   (np2 (xa-air-opt-loop-semit-urem (cdr rd) (car rd) c fx))
                    (t rd)))
              (xhi (cond
                     (t0-s8 (xa-air-opt-loop-semit s3 "lv_xh" "i64" "l.sub" (list lim (list 'imm-i 8)) fx))
@@ -1698,9 +1722,7 @@
           nil
           (let* ((wf (xa-air-opt-loop-wf-plan fx lp iv cks fcks))
                  (dk (xa-air-opt-loop-disp lp fx (cdr lc)))
-                 (eff (xa-air-fn-effects fn))
-                 (trap-ok (and (numberp eff) (not (fx= (fxand eff 32) 0))))
-                 (cr (xa-air-opt-loop-bce-cond-ex cks fcks wf lp iv fx dk trap-ok)))
+                 (cr (xa-air-opt-loop-bce-cond-ex cks fcks wf lp iv fx dk t)))
             (if (null cr)
               nil
               (xa-air-opt-loop-bce-apply fn fx lp iv cks fcks (car lc) dk cr (cdr rg) wf))))))))
@@ -1853,7 +1875,7 @@
         (t (xa-air-opt-loop-find-blk (cdr blks) nm))))
 
 ;; Locate the first `(= (dst i64) (l.val.bits ivp))` destination name in `insts[i..n)`, else nil.
-(def- xa-air-opt-loop-find-ivx ((insts vec) (i i64) (n i64) ivp)
+(def xa-air-opt-loop-find-ivx ((insts vec) (i i64) (n i64) ivp)
   (if (fx>= i n) nil
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
       (if (and (equal (str (xa-air-inst-op ins)) "l.val.bits") (pairp ds) (null (cdr ds))
@@ -1889,6 +1911,16 @@
               (xa-air-opt-loop-iv-sar-ins-hdr (car rw) fh ivx sar0 nil)
               cblks)))))))
 
+;; Stamp `"lv-bce-fh"` on BCE fast-clone header `fh` (whose dispatch proved `lim + c > lim` and `B0 < lim`).
+(def- xa-air-opt-loop-tag-bce-fh (blks fh acc)
+  (if (null blks) (reverse acc)
+    (let* ((b (car blks))
+           (b1 (if (equal (xa-air-blk-name b) fh)
+                 (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                   (xa-air-blk-insts b) (xa-air-blk-term b) (cons "lv-bce-fh" (xa-air-blk-attrs b)))
+                 b)))
+      (xa-air-opt-loop-tag-bce-fh (cdr blks) fh (cons b1 acc)))))
+
 ;; Emit dispatch blocks + fast clone for one BCE'd loop.
 (def xa-air-opt-loop-bce-apply (fn fx lp iv cks fcks rm dk cr rids wf)
   (let* ((blocks (vec-ref fx 0))
@@ -1903,7 +1935,7 @@
          (cb3a (if (null wf)
                  cb2
                  (xa-air-opt-loop-mark-fh (xa-air-opt-loop-wf-force (nth 0 wf) cb2 blocks bmap (nth 3 wf)) fh)))
-         (cb3 (xa-air-opt-loop-fold-iv-sar cb3a fh iv fn fx rids bmap (vec-ref cl 3)))
+         (cb3 (xa-air-opt-loop-tag-bce-fh (xa-air-opt-loop-fold-iv-sar cb3a fh iv fn fx rids bmap (vec-ref cl 3)) fh nil))
          (dps (xa-air-opt-loop-param-vars (vec-ref dk 1) nil))
          (sp (xa-air-opt-loop-split (reverse (vec-ref ms 0)) (vec-ref cr 2) nil))
          (tn (xa-air-opt-loop-fresh-blk (vec-ref dk 0) "_t" 0 (vec-ref fx 1) (vec-ref cl 3)))

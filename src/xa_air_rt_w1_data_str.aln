@@ -2357,7 +2357,7 @@
     ;; Depth-0 / sandbox-2 fallback for rt_w1d_strbuf_alloc when the nursery bump misses or zeroing is needed.
     (routine "rt_w1d_strbuf_alloc_slow" ((cap i64) (n i64) (size i64)) -> (val)
       (attrs noguard)
-      (let* ((p i64 (call "rt_alloc" size))
+      (let* ((p i64 (call "rt_w1s_pfree_large_alloc" size))
              (pp ptr (i64->ptr p)))
         (store i64 pp 0 (or (shl size 8) 208))
         (store i64 pp 8 n)
