@@ -198,7 +198,7 @@ private func xaoOutSymlinkHitLoop(_ p: String, _ i: Int64, _ n: Int64) -> Any? {
     }
 }
 
-/// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+/// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs).
 // !caps: (!fs-ro !try)
 private func xaoValidateOutPath(_ flag: String, _ outPath: Any?) -> Any? {
     if outPath == nil {
@@ -210,14 +210,18 @@ private func xaoValidateOutPath(_ flag: String, _ outPath: Any?) -> Any? {
         let shit = xaoOutSymlinkHitLoop(p, ((Int64(p.count) > 0 && p[0] == 47) ? 1 : 0), Int64(p.count))
         if shit != nil {
             return "Security error: refusing symlinked " + flag + " path: " + shit
-        } else if ({
+        } else {
             let sr = xaTry({ sysStat(outPath) })
             let st = ((vecp(sr) && sr[0] == "ok") ? sr[1] : nil)
-            return (st != nil && (nth(3, st)) != nil)
-        }()) != nil {
-            return flag + " path is a directory: " + outPath
-        } else {
-            return nil
+            if st == nil {
+                return nil
+            } else if (nth(3, st)) != nil {
+                return flag + " path is a directory: " + outPath
+            } else if (!((nth(2, st) & 61440) == 32768) && !(outPath == "/dev/null")) {
+                return flag + " path is not a regular file: " + outPath
+            } else {
+                return nil
+            }
         }
     }
 }

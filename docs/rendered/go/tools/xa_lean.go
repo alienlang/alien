@@ -989,7 +989,7 @@ func xalAliasesAnyP(outPath string, inputs any) bool {
 	}
 }
 
-// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+// Validate `--out` against control bytes, symlinks, input aliasing, directories, and non-regular files (e.g. FIFOs); return error string or nil.
 // local
 // !caps: (!fs-ro !exec !try)
 func xalValidateOutPath(outPath any, inputs any) any {
@@ -1008,18 +1008,22 @@ func xalValidateOutPath(outPath any, inputs any) any {
 			return alCat("Security error: refusing symlinked --out path: ", shit)
 		} else if alTruthy(xalAliasesAnyP(outPath, inputs)) {
 			return alCat("refusing to overwrite input file: ", outPath)
-		} else if alTruthy(func() any {
+		} else {
 			sr := xaTry(
 				func() any {
 					return sysStat(outPath)
 				},
 			)
 			st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
-			return alAnd((!(st == nil)), func() any { return nth(3, st) })
-		}()) {
-			return alCat("--out path is a directory: ", outPath)
-		} else {
-			return nil
+			if (st == nil) {
+				return nil
+			} else if alTruthy(nth(3, st)) {
+				return alCat("--out path is a directory: ", outPath)
+			} else if ((!((nth(2, st) & 61440) == 32768)) && (!(alEqual(outPath, "/dev/null")))) {
+				return alCat("--out path is not a regular file: ", outPath)
+			} else {
+				return nil
+			}
 		}
 	}
 }

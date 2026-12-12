@@ -3456,10 +3456,45 @@ xar_st_render_malformed() ->
     Cf2 = [def, al_sym("x)y;1"), nil, al_sym("123")],
     Cr1 = al_try_parse_lisp(xar_fmt_compact_flat(Cf1)),
     Cr2 = al_try_parse_lisp(xar_fmt_compact_flat(Cf2)),
-    CmpOk = ((al_at(Cr1, 0) =:= ok) andalso
-        (al_car(al_at(Cr1, 1)) =:= Cf1) andalso
-        (al_at(Cr2, 0) =:= ok) andalso
-        (al_car(al_at(Cr2, 1)) =:= Cf2)),
+    DpAst = xar_compact_params_list_ctx([a | al_cons(b, c)], #{}, #{}, nil, nil),
+    DpOk = ((is_list(DpAst) andalso DpAst =/= []) andalso
+        (al_car(DpAst) =:= a) andalso
+        al_pairp(al_cdr(DpAst)) andalso
+        (al_car(al_cdr(DpAst)) =:= b) andalso
+        (al_cdr(al_cdr(DpAst)) =:= c)),
+    ShSrc = ("(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n" ++ "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n" ++ "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n" ++ "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n"),
+    ShForms = al_cdr(xar_parse_lisp(ShSrc)),
+    ShOut = xar_compact_src_rewrite(ShSrc, ShForms),
+    ShOk = case al_truthy(xar_str_contains_p(ShOut, "(if-some (string-append x)")) of
+        true ->
+            case al_truthy(xar_str_contains_p(ShOut, "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))")) of
+                true ->
+                    case al_truthy(xar_str_contains_p(ShOut, "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))")) of
+                        true ->
+                            xar_str_contains_p(ShOut, "((record (:cat)) (string-append cat \"!\"))");
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    CmpOk = case (al_at(Cr1, 0) =:= ok) of
+        true ->
+            case (al_car(al_at(Cr1, 1)) =:= Cf1) of
+                true ->
+                    case (al_at(Cr2, 0) =:= ok) of
+                        true ->
+                            case (al_car(al_at(Cr2, 1)) =:= Cf2) of
+                                true ->
+                                    case al_truthy(DpOk) of true -> ShOk; false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     Ok = case (al_len(Fail) =:= 0) of true -> CmpOk; false -> nil end,
     xar_st_report(
         "render-malformed",
@@ -3572,6 +3607,9 @@ al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}
     catch _:Reason -> {al_vec, [err, Reason]}
     end.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

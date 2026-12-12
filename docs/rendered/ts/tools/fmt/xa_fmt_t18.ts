@@ -589,8 +589,10 @@ export function xafT18EmitBindForm(src: unknown, nd: unknown, hdS: unknown, hn: 
     const restS = xafEmitLinesLoop(src, tail(tail(args)), al_wrap((col + 2n)), null);
     if (((xafItemTriv(pIt) === null) &&
       (xafItemTriv(eIt) === null) &&
+      (al_len(xafItemEol(pIt)) === 0n) &&
       (!al_truthy(xafHasNl(pS))) &&
       (!al_truthy(xafHasNl(eS))) &&
+      (!al_truthy(xafHasTrailingLineCmt(pS))) &&
       (al_wrap((eCol + al_len(eS))) <= 80n))) {
       return xafEmitClose(("(" + hdS + " " + pS + " " + eS + "\n" + restS), trail, al_wrap((col + 2n)));
     } else if (((xafItemTriv(pIt) === null) &&
@@ -1071,6 +1073,11 @@ function xafStT18FormsAndDiscovery(): unknown {
       "t18-fold-record-pun-shadows-import-blocked",
       ("(module foo (export bar) (def bar () -> i64 999))\n" + "(import foo)\n" + "(defmacro match-bar (x b)\n" + "  `(match ,x\n" + "     ((record (:bar)) ,b)))\n" + "(def main (r)\n" + "  (match r\n" + "    ((record (:bar)) (+ bar 1))))\n"),
       [true, true, true, true, true, null]
+    ),
+    xafStCmtOk(
+      "t18-if-when-match-pattern-eol-comment-preserved",
+      ("(def f1 ((v any)) -> i64\n" + "  (if-match (Some x) ; pattern comment\n" + "    v\n" + "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n" + "    0))\n" + "(def f2 ((v any)) -> i64\n" + "  (when-match (Some x) ; pattern comment\n" + "    v\n" + "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n" + "    99))\n"),
+      all
     ),
     xafStT18Bool("t18-disc-alpha-default-uses-outer-binder", (() => {
       const [_ok, its, _tr] = xafParseCst("(let ((a 1)) (match v ((record (:a) (:b :opt b (+ a 1))) (+ a b))))");

@@ -182,7 +182,7 @@ private func xarSameFileP(_ a: String, _ b: String) -> Bool {
     }
 }
 
-/// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+/// Validate `--out` against control bytes, symlinks, input aliasing, directories, and non-regular files (e.g. FIFOs); return error string or nil.
 // !caps: (!fs-ro !exec !try)
 private func xarValidateOutPath(_ outPath: Any?, _ inPath: String) -> Any? {
     if outPath == nil {
@@ -196,14 +196,18 @@ private func xarValidateOutPath(_ outPath: Any?, _ inPath: String) -> Any? {
             return "Security error: refusing symlinked --out path: " + shit
         } else if xarSameFileP(outPath, inPath) {
             return "refusing to overwrite input file: " + outPath
-        } else if ({
+        } else {
             let sr = xaTry({ sysStat(outPath) })
             let st = ((vecp(sr) && sr[0] == "ok") ? sr[1] : nil)
-            return (st != nil && (nth(3, st)) != nil)
-        }()) != nil {
-            return "--out path is a directory: " + outPath
-        } else {
-            return nil
+            if st == nil {
+                return nil
+            } else if (nth(3, st)) != nil {
+                return "--out path is a directory: " + outPath
+            } else if (!((nth(2, st) & 61440) == 32768) && !(outPath == "/dev/null")) {
+                return "--out path is not a regular file: " + outPath
+            } else {
+                return nil
+            }
         }
     }
 }

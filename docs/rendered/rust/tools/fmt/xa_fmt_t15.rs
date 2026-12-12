@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 24 fns, 0 structs | 4 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -369,10 +371,16 @@ pub fn xaf_t15_emit_where_hdr(src: Val, nd: Val, col: Val) -> Val {
         } else {
             let wcol = al_wrap((col + 2));
             let wtr = xaf_emit_triv(xaf_item_triv(w_it), wcol, None);
-            let ccol = al_wrap((wcol + al_wrap((w_s.len() + 1))));
-            let c0_s = xaf_t18b_emit_trait_hdr_item(src, c0, ccol);
-            let rest_s = xaf_t15_emit_where_ctrs(src, tail(ctrs), ccol, None);
-            xaf_emit_close(concat("(", pre_s, "\n", wtr, xaf_spaces(wcol), w_s, " ", c0_s, rest_s), trail, ccol)
+            if ((xaf_item_eol(w_it).len() > 0) || (!xaf_item_triv(c0).is_none())) {
+                let ccol = al_wrap((wcol + 2));
+                let all_s = xaf_t15_emit_where_ctrs(src, ctrs, ccol, None);
+                xaf_emit_close(concat("(", pre_s, "\n", wtr, xaf_spaces(wcol), w_s, all_s), trail, ccol)
+            } else {
+                let ccol = al_wrap((wcol + al_wrap((w_s.len() + 1))));
+                let c0_s = xaf_t18b_emit_trait_hdr_item(src, c0, ccol);
+                let rest_s = xaf_t15_emit_where_ctrs(src, tail(ctrs), ccol, None);
+                xaf_emit_close(concat("(", pre_s, "\n", wtr, xaf_spaces(wcol), w_s, " ", c0_s, rest_s), trail, ccol)
+            }
         }
     }
 }
@@ -467,6 +475,11 @@ fn xaf_st_t15_records() -> Val {
         xaf_st_cmt_ok(
             "t15-records-and-where-comments-preserved",
             concat(";; Config record\n", "(type Cfg (record (:host str) ; hostname\n", "                  (:timeout :opt i64) ; ms\n", "                  &open r))\n", "(def (f a b :where (Convert a b)) ((x a)) -> b ; return-only\n", "  (let ((y (convert x))) (let ((z y)) z)))\n"),
+            all
+        ),
+        xaf_st_cmt_ok(
+            "t15-where-eol-and-c0-leading-comments-preserved",
+            concat("(def (load-a s :where ; where eol\n", "  (Store s\n", "    (!io !fs))\n", "  (Show s)) ((x s)) -> str\n", "  (store-get x))\n", "(def (load-b s :where\n", "  ; c0 leading\n", "  (Show s)\n", "  (Store s\n", "    (!io !fs))) ((x s)) -> str\n", "  (store-get x))\n"),
             all
         ),
         {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 102 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -109,7 +109,7 @@ def xar_compact_params_list_ctx(ps, bound, stbl, mod_ctx, acc):
         else:
             return xar_compact_params_list_ctx(tail(ps), bound, stbl, mod_ctx, cons(head(ps), acc))
     else:
-        return reverse(xar_rev_append(acc, ps))
+        return xar_rev_append(acc, ps)
 
 # Add all destructured binder variables of an `mv-let`/`bind` form to the compact rewriter's shadow
 # set.
@@ -132,6 +132,29 @@ def xar_compact_pat_bind_list(pats, bound):
     else:
         return xar_compact_pat_bind(pats, bound)
 
+# Record bindings introduced by `(record (:k) (:k pat) (:k :default e) &open rest)` field specs.
+# local
+def xar_compact_rec_pat_bind(fs, bound):
+    if (not pairp(fs)):
+        return bound
+    else:
+        f = head(fs)
+        return xar_compact_rec_pat_bind(tail(fs), ((
+            lambda ks:
+                (
+                    lambda is_kw:
+                        (
+                            lambda tail_2:
+                                (map_put(bound, string_downcase(al_sub(ks, 1, al_len(ks))), True) if (al_truthy(is_kw) and
+                                    ((tail_2 is None) or
+                                        (pairp(tail_2) and
+                                            symbolp(head(tail_2)) and
+                                            (not (head(tail_2) is None)) and
+                                            al_equal(string_downcase(str(head(tail_2))), ":default")))) else (xar_compact_pat_bind(head(tail_2), bound) if pairp(tail_2) else bound))
+                        )(tail(f))
+                )((al_bool((al_len(ks) > 1)) and al_bool(al_num_eq(al_at(ks, 0), 58))))
+        )(str(head(f))) if (pairp(f) and symbolp(head(f)) and (not (head(f) is None))) else (xar_compact_pat_bind(f, bound) if (symbolp(f) and (not (f is None)) and (not al_equal(string_downcase(str(f)), "&open"))) else bound)))
+
 # Record variable symbols bound by a `match` pattern (skipping literals, quotes, `_`, `nil`, `t`) so
 # body rewrites respect shadowing.
 def xar_compact_pat_bind(pat, bound):
@@ -148,6 +171,8 @@ def xar_compact_pat_bind(pat, bound):
     elif (symbolp(head(pat)) and
         (al_eq(head(pat), sym("quote")) or al_eq(head(pat), sym("__xa_vec_lit")))):
         return bound
+    elif (symbolp(head(pat)) and al_eq(head(pat), sym("record"))):
+        return xar_compact_rec_pat_bind(tail(pat), bound)
     elif symbolp(head(pat)):
         return xar_compact_pat_bind_list(tail(pat), bound)
     else:
@@ -389,6 +414,56 @@ def xar_compact_expr_ctx(expr, bound, stbl, mod_ctx):
                 )
             elif (al_equal(hn, "recv-match") and pairp(args)):
                 return cons(sym("recv-match"), xar_compact_recv_clauses_ctx(args, bound, stbl, mod_ctx, None))
+            elif ((al_equal(hn, "if-some") or al_equal(hn, "when-some")) and
+                pairp(args) and
+                pairp(head(args)) and
+                pairp(tail(head(args)))):
+                bnd = head(args)
+                lhs = head(bnd)
+                rhs2 = xar_compact_expr_ctx(head(tail(bnd)), bound, stbl, mod_ctx)
+                nbnd = cons(lhs, cons(rhs2, tail(tail(bnd))))
+                bound2 = xar_compact_bind_lhs(lhs, bound)
+                rest = tail(args)
+                if (al_equal(hn, "if-some") and pairp(rest) and pairp(tail(rest))):
+                    return cons(
+                        hd,
+                        cons(
+                            nbnd,
+                            cons(
+                                xar_compact_expr_ctx(head(rest), bound2, stbl, mod_ctx),
+                                cons(
+                                    xar_compact_expr_ctx(head(tail(rest)), bound, stbl, mod_ctx),
+                                    xar_compact_expr_list_ctx(tail(tail(rest)), bound, stbl, mod_ctx, None)
+                                )
+                            )
+                        )
+                    )
+                else:
+                    return cons(hd, cons(nbnd, xar_compact_expr_list_ctx(rest, bound2, stbl, mod_ctx, None)))
+            elif ((al_equal(hn, "if-match") or al_equal(hn, "when-match")) and pairp(args) and pairp(tail(args))):
+                pat = head(args)
+                scrut2 = xar_compact_expr_ctx(head(tail(args)), bound, stbl, mod_ctx)
+                bound2 = xar_compact_pat_bind(pat, bound)
+                rest = tail(tail(args))
+                if (al_equal(hn, "if-match") and pairp(rest) and pairp(tail(rest))):
+                    return cons(
+                        hd,
+                        cons(
+                            pat,
+                            cons(
+                                scrut2,
+                                cons(
+                                    xar_compact_expr_ctx(head(rest), bound2, stbl, mod_ctx),
+                                    cons(
+                                        xar_compact_expr_ctx(head(tail(rest)), bound, stbl, mod_ctx),
+                                        xar_compact_expr_list_ctx(tail(tail(rest)), bound, stbl, mod_ctx, None)
+                                    )
+                                )
+                            )
+                        )
+                    )
+                else:
+                    return cons(hd, cons(pat, cons(scrut2, xar_compact_expr_list_ctx(rest, bound2, stbl, mod_ctx, None))))
             elif (al_equal(hn, "pack-dyn") and pairp(args) and pairp(tail(args))):
                 return cons(hd, cons(head(args), xar_compact_expr_list_ctx(tail(args), bound, stbl, mod_ctx, None)))
             elif al_truthy(xar_str_eq2(hn, "with-arena", "->>")):
@@ -1254,19 +1329,24 @@ def xar_cs_close_frame(stk):
             if (al_eq(pk, sym("expr")) and
                 (al_at(par, 1) >= 1) and
                 (al_at(par, 5) is None) and
-                (not al_truthy(xar_cs_m_sym_in(fk, params, param_pair, bnd, bnds, bnds_star, pat)))):
+                (not al_truthy(xar_cs_m_sym_in(fk, params, param_pair, bnd, bnds, bnds_star, pat, rec_field, rec_def)))):
                 return rem
             else:
-                fextra = al_at(fr, 4)
+                fextra0 = al_at(fr, 4)
+                fextra = (
+                    map_put(fextra0, al_at(fr, 5), True)
+                    if (al_eq(fk, sym("rec-field")) and stringp(al_at(fr, 5)))
+                    else fextra0
+                )
                 pidx = al_wrap((al_at(par, 1) + 1))
                 pq = al_at(par, 2)
                 pbound = al_at(par, 3)
                 pextra = al_at(par, 4)
-                pctx = (None if al_eq(al_at(par, 5), sym("ret-ty")) else al_at(par, 5))
+                pctx = (None if al_eq(al_at(par, 5), sym("ret-ty")) else (None if (al_eq(pk, sym("rec-field")) and al_eq(fk, sym("pat"))) else al_at(par, 5)))
                 pqq = al_at(par, 6)
                 nb = (fextra if (al_eq(fk, sym("params")) and (not al_eq(pk, sym("bind")))) else (fextra if (al_eq(fk, sym("bnd")) and al_eq(pk, sym("bnds-star"))) else (fextra if (al_truthy(xar_cs_m_sym_in(fk, bnds, bnds_star)) and
                     al_truthy(xar_cs_m_sym_in(pk, let, par_let, let_star_))) else (fextra if (al_eq(fk, sym("pat")) and al_eq(pk, sym("match-cl"))) else pbound))))
-                ne = (fextra if (al_eq(fk, sym("params")) and al_eq(pk, sym("bind"))) else (fextra if (al_eq(fk, sym("param-pair")) and al_truthy(xar_cs_m_sym_in(pk, params, bnd))) else (fextra if (al_eq(fk, sym("bnd")) and al_truthy(xar_cs_m_sym_in(pk, bnds, bnds_star))) else (fextra if (al_eq(fk, sym("pat")) and al_eq(pk, sym("pat"))) else pextra))))
+                ne = (fextra if (al_eq(fk, sym("params")) and al_eq(pk, sym("bind"))) else (fextra if (al_eq(fk, sym("param-pair")) and al_truthy(xar_cs_m_sym_in(pk, params, bnd))) else (fextra if (al_eq(fk, sym("bnd")) and al_truthy(xar_cs_m_sym_in(pk, bnds, bnds_star, if_some, when_some))) else (fextra if (al_eq(fk, sym("pat")) and al_truthy(xar_cs_m_sym_in(pk, pat, rec_field, if_match, when_match))) else (fextra if ((al_eq(fk, sym("rec-field")) or al_eq(fk, sym("rec-def"))) and al_eq(pk, sym("pat"))) else pextra)))))
                 return cons([pk, pidx, pq, nb, ne, pctx, pqq], tail(rem))
 
 # Push a context-typed frame (`expr`, `params`, `bnds`, `pat`, `raw`, etc.) on `(` to track lexical
@@ -1285,16 +1365,65 @@ def xar_cs_push_open(stk, pending):
         fctx = al_at(fr, 5)
         fqq = al_at(fr, 6)
         nfq, nqq = xar_cs_apply_pending(pending, fq, fqq)
-        child = ([sym("raw"), 0, 1, fbound, None, None, 0] if ((not (pending is None)) and (nfq > 0)) else ([sym("param-pair"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and al_eq(fk, sym("params"))) else ([sym("bnd"), 0, 0, fbound, fextra, None, 0] if ((pending is None) and (al_eq(fk, sym("bnds")) or al_eq(fk, sym("bnds-star")))) else ([sym("param-pair"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and al_eq(fk, sym("bnd")) and al_num_eq(fidx, 0)) else ([sym("pat"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and
+        child = ([sym("raw"), 0, 1, fbound, None, None, 0] if ((not (pending is None)) and (nfq > 0)) else ([sym("param-pair"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and al_eq(fk, sym("params"))) else ([sym("bnd"), 0, 0, fbound, fextra, None, 0] if ((pending is None) and (al_eq(fk, sym("bnds")) or al_eq(fk, sym("bnds-star")))) else ([sym("param-pair"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and al_eq(fk, sym("bnd")) and al_num_eq(fidx, 0)) else ([sym("rec-field"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and al_eq(fk, sym("pat")) and al_eq(fctx, sym("rec-pat")) and (fidx >= 1)) else ([sym("pat"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and al_eq(fk, sym("rec-field")) and al_num_eq(fidx, 1)) else ([sym("pat"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and
             al_eq(fk, sym("pat")) and
             (not al_eq(fctx, sym("no-bind"))) and
             (fidx >= 1)) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (nfq > 0) else ([sym("expr"), 0, 0, fbound, None, None, nqq] if (nqq > 0) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (al_eq(fk, sym("defun")) and al_num_eq(fidx, 1)) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (al_eq(fk, sym("pack-dyn")) and al_num_eq(fidx, 1)) else ([sym("params"), 0, 1, fbound, fbound, None, 0] if ((al_eq(fk, sym("defun")) and al_num_eq(fidx, 2)) or
             (al_eq(fk, sym("lambda")) and al_num_eq(fidx, 1)) or
-            (al_eq(fk, sym("bind")) and al_num_eq(fidx, 1))) else ([sym("raw"), 0, 1, fbound, None, None, 0] if ((al_eq(fk, sym("defun")) or al_eq(fk, sym("lambda"))) and al_eq(fctx, sym("ret-ty"))) else ([sym("bnds"), 0, 1, fbound, fbound, None, 0] if ((al_eq(fk, sym("let")) or al_eq(fk, sym("par-let"))) and al_num_eq(fidx, 1)) else ([sym("bnds-star"), 0, 1, fbound, fbound, None, 0] if (al_eq(fk, sym("let*")) and al_num_eq(fidx, 1)) else ([sym("case-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("case")) and (fidx >= 2)) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (al_eq(fk, sym("case-cl")) and al_num_eq(fidx, 0)) else ([sym("match-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("match")) and (fidx >= 2)) else ([sym("match-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("recv-match")) and (fidx >= 1)) else ([sym("pat"), 0, 1, fbound, fbound, None, 0] if (al_eq(fk, sym("match-cl")) and al_num_eq(fidx, 0)) else (
+            (al_eq(fk, sym("bind")) and al_num_eq(fidx, 1))) else ([sym("raw"), 0, 1, fbound, None, None, 0] if ((al_eq(fk, sym("defun")) or al_eq(fk, sym("lambda"))) and al_eq(fctx, sym("ret-ty"))) else ([sym("bnds"), 0, 1, fbound, fbound, None, 0] if ((al_eq(fk, sym("let")) or al_eq(fk, sym("par-let"))) and al_num_eq(fidx, 1)) else ([sym("bnds-star"), 0, 1, fbound, fbound, None, 0] if (al_eq(fk, sym("let*")) and al_num_eq(fidx, 1)) else ([sym("bnd"), 0, 0, fbound, fbound, None, 0] if ((al_eq(fk, sym("if-some")) or al_eq(fk, sym("when-some"))) and al_num_eq(fidx, 1)) else ([sym("pat"), 0, 1, fbound, fbound, None, 0] if ((al_eq(fk, sym("if-match")) or al_eq(fk, sym("when-match"))) and al_num_eq(fidx, 1)) else ([sym("case-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("case")) and (fidx >= 2)) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (al_eq(fk, sym("case-cl")) and al_num_eq(fidx, 0)) else ([sym("match-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("match")) and (fidx >= 2)) else ([sym("match-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("recv-match")) and (fidx >= 1)) else ([sym("pat"), 0, 1, fbound, fbound, None, 0] if (al_eq(fk, sym("match-cl")) and al_num_eq(fidx, 0)) else (
             lambda ebound:
                 [sym("expr"), 0, 0, ebound, None, None, 0]
-        )((fextra if (al_eq(fk, sym("bind")) and (fidx >= 3)) else fbound))))))))))))))))))))
+        )((
+                fextra
+                if ((al_eq(fk, sym("bind")) and (fidx >= 3)) or
+                    (al_eq(fk, sym("if-some")) and al_num_eq(fidx, 2)) or
+                    (al_eq(fk, sym("when-some")) and (fidx >= 2)) or
+                    (al_eq(fk, sym("if-match")) and al_num_eq(fidx, 3)) or
+                    (al_eq(fk, sym("when-match")) and (fidx >= 3)))
+                else fbound
+            ))))))))))))))))))))))))
         return cons(child, stk)
+
+# Update a `pat` or `rec-field` frame on one raw atom token (handling `:default` and record field puns).
+# local
+def xar_cs_step_pat_frame(src, i, end, fr):
+    fk = al_at(fr, 0)
+    fidx = al_at(fr, 1)
+    fq = al_at(fr, 2)
+    fbound = al_at(fr, 3)
+    fextra = al_at(fr, 4)
+    fctx = al_at(fr, 5)
+    fqq = al_at(fr, 6)
+    if al_eq(fk, sym("rec-field")):
+        if al_num_eq(fidx, 0):
+            hn = xar_cs_decode_sym(src, i, end)
+            pun = (
+                al_sub(hn, 1, al_len(hn))
+                if ((al_len(hn) > 1) and al_num_eq(al_at(hn, 0), 58) and (not al_equal(hn, ":default")))
+                else None
+            )
+            return [fk, 1, fq, fbound, fextra, pun, fqq]
+        elif (al_num_eq(fidx, 1) and al_equal(xar_cs_decode_sym(src, i, end), ":default")):
+            return [sym("rec-def"), 2, 0, fbound, (map_put(fextra, fctx, True) if stringp(fctx) else fextra), None, 0]
+        elif al_num_eq(fidx, 1):
+            nm = xar_cs_bindable_sym(src, i, end)
+            return [fk, 2, fq, fbound, (fextra if (nm is None) else map_put(fextra, nm, True)), None, fqq]
+        elif (al_num_eq(fidx, 2) and al_equal(xar_cs_decode_sym(src, i, end), ":default")):
+            return [sym("rec-def"), 3, 0, fbound, fextra, None, 0]
+        else:
+            return xar_cs_bump(fr)
+    elif al_num_eq(fidx, 0):
+        hn = xar_cs_decode_sym(src, i, end)
+        nctx = (sym("no-bind") if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, ":after")) else (sym("rec-pat") if al_equal(hn, "record") else fctx))
+        return [fk, 1, fq, fbound, fextra, nctx, fqq]
+    elif (not al_eq(fctx, sym("no-bind"))):
+        nm = xar_cs_bindable_sym(src, i, end)
+        if ((nm is None) or (al_eq(fctx, sym("rec-pat")) and al_equal(nm, "&open"))):
+            return xar_cs_bump(fr)
+        else:
+            return [fk, al_wrap((fidx + 1)), fq, fbound, map_put(fextra, nm, True), fctx, fqq]
+    else:
+        return xar_cs_bump(fr)
 
 # Flush the unmodified raw-source slice up to the current token and append its canonical replacement.
 def xar_cs_emit(src, span_start, i, rep, out):
@@ -1341,23 +1470,8 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
                         nextra = map_put(fextra, nm, True)
                         nbound = (nextra if al_eq(fk, sym("bnds-star")) else fbound)
                         return (cons([fk, al_wrap((fidx + 1)), fq, nbound, nextra, fctx, fqq], rem), span_start, out)
-                elif al_eq(fk, sym("pat")):
-                    if al_num_eq(fidx, 0):
-                        hn = xar_cs_decode_sym(src, i, end)
-                        nctx = (
-                            sym("no-bind")
-                            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, ":after"))
-                            else fctx
-                        )
-                        return (cons([fk, 1, fq, fbound, fextra, nctx, fqq], rem), span_start, out)
-                    elif (not al_eq(fctx, sym("no-bind"))):
-                        nm = xar_cs_bindable_sym(src, i, end)
-                        if (nm is None):
-                            return (cons(xar_cs_bump(fr), rem), span_start, out)
-                        else:
-                            return (cons([fk, al_wrap((fidx + 1)), fq, fbound, map_put(fextra, nm, True), fctx, fqq], rem), span_start, out)
-                    else:
-                        return (cons(xar_cs_bump(fr), rem), span_start, out)
+                elif (al_eq(fk, sym("pat")) or al_eq(fk, sym("rec-field"))):
+                    return (cons(xar_cs_step_pat_frame(src, i, end, fr), rem), span_start, out)
                 else:
                     return (cons(xar_cs_bump(fr), rem), span_start, out)
             elif (aqq > 0):
@@ -1377,6 +1491,12 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
                     return (cons(xar_cs_bump(fr), rem), span_start, out)
                 else:
                     return (cons([fk, 1, 0, fbound, map_put(fextra, nm, True), fctx, 0], rem), span_start, out)
+            elif ((al_eq(fk, sym("if-match")) or al_eq(fk, sym("when-match"))) and al_num_eq(fidx, 1)):
+                nm = xar_cs_bindable_sym(src, i, end)
+                if (nm is None):
+                    return (cons(xar_cs_bump(fr), rem), span_start, out)
+                else:
+                    return (cons([fk, 2, 0, fbound, map_put(fextra, nm, True), fctx, 0], rem), span_start, out)
             elif (al_eq(fk, sym("match-cl")) and al_num_eq(fidx, 0)):
                 nm = xar_cs_bindable_sym(src, i, end)
                 if (nm is None):
@@ -1429,6 +1549,10 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
                     "let*",
                     "mv-let",
                     "bind",
+                    "if-some",
+                    "when-some",
+                    "if-match",
+                    "when-match",
                     "case",
                     "match",
                     "recv-match",
@@ -1445,6 +1569,10 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
                         "par-let"([sym("par-let"), 1, 0, fbound, fextra, None, 0]),
                         "let*"([sym("let*"), 1, 0, fbound, fextra, None, 0]),
                         "mv-let"("bind")([sym("bind"), 1, 0, fbound, fbound, None, 0]),
+                        "if-some"([sym("if-some"), 1, 0, fbound, fbound, None, 0]),
+                        "when-some"([sym("when-some"), 1, 0, fbound, fbound, None, 0]),
+                        "if-match"([sym("if-match"), 1, 0, fbound, fbound, None, 0]),
+                        "when-match"([sym("when-match"), 1, 0, fbound, fbound, None, 0]),
                         "case"([sym("case"), 1, 0, fbound, fextra, None, 0]),
                         "match"([sym("match"), 1, 0, fbound, fextra, None, 0]),
                         "recv-match"([sym("recv-match"), 1, 0, fbound, fextra, None, 0]),

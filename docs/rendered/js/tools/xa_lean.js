@@ -840,7 +840,7 @@ function xalAliasesAnyP(outPath, inputs) {
   }
 }
 
-/** Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil. */
+/** Validate `--out` against control bytes, symlinks, input aliasing, directories, and non-regular files (e.g. FIFOs); return error string or nil. */
 // local
 /** @caps (!fs-ro !exec !try) */
 function xalValidateOutPath(outPath, inputs) {
@@ -855,18 +855,22 @@ function xalValidateOutPath(outPath, inputs) {
       return ("Security error: refusing symlinked --out path: " + shit);
     } else if (al_truthy(xalAliasesAnyP(outPath, inputs))) {
       return ("refusing to overwrite input file: " + outPath);
-    } else if (al_truthy((() => {
+    } else {
       const sr = xaTry(
         (() => {
           return sysStat(outPath);
         })
       );
       const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
-      return ((!(st === null)) ? nth(3n, st) : null);
-    })())) {
-      return ("--out path is a directory: " + outPath);
-    } else {
-      return null;
+      if ((st === null)) {
+        return null;
+      } else if (al_truthy(nth(3n, st))) {
+        return ("--out path is a directory: " + outPath);
+      } else if (((!((nth(2n, st) & 61440n) === 32768n)) && (!(al_equal(outPath, "/dev/null"))))) {
+        return ("--out path is not a regular file: " + outPath);
+      } else {
+        return null;
+      }
     }
   }
 }

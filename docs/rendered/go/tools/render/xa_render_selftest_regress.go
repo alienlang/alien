@@ -3909,10 +3909,58 @@ func xarStRenderMalformed() any {
 	cf2 := []any{alSym("def"), alSym("x)y;1"), nil, alSym("123")}
 	cr1 := tryParseLisp(xarFmtCompactFlat(cf1))
 	cr2 := tryParseLisp(xarFmtCompactFlat(cf2))
-	cmpOk := (alEq(alAt(cr1, 0), alSym("ok")) &&
-		alEqual(alHead(alAt(cr1, 1)), cf1) &&
-		alEq(alAt(cr2, 0), alSym("ok")) &&
-		alEqual(alHead(alAt(cr2, 1)), cf2))
+	dpAst := xarCompactParamsListCtx(
+		alCons(alSym("a"), alCons(alSym("b"), alSym("c"))),
+		map[any]any{},
+		map[any]any{},
+		nil,
+		nil,
+	)
+	dpOk := (pairp(dpAst) &&
+		alEq(alHead(dpAst), alSym("a")) &&
+		pairp(alTail(dpAst)) &&
+		alEq(alHead(alTail(dpAst)), alSym("b")) &&
+		alEq(alTail(alTail(dpAst)), alSym("c")))
+	shSrc := alCat("(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n", "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n", "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n", "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n")
+	shForms := alTail(xarParseLisp(shSrc))
+	shOut := xarCompactSrcRewrite(shSrc, shForms)
+	shOk := alAnd(
+		xarStrContainsP(shOut, "(if-some (string-append x)"),
+		func() any {
+			return alAnd(
+				xarStrContainsP(shOut, "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))"),
+				func() any {
+					return alAnd(
+						xarStrContainsP(shOut, "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))"),
+						func() any {
+							return xarStrContainsP(shOut, "((record (:cat)) (string-append cat \"!\"))")
+						},
+					)
+				},
+			)
+		},
+	)
+	cmpOk := alAnd(
+		alEq(alAt(cr1, 0), alSym("ok")),
+		func() any {
+			return alAnd(
+				alEqual(alHead(alAt(cr1, 1)), cf1),
+				func() any {
+					return alAnd(
+						alEq(alAt(cr2, 0), alSym("ok")),
+						func() any {
+							return alAnd(
+								alEqual(alHead(alAt(cr2, 1)), cf2),
+								func() any {
+									return alAnd(dpOk, func() any { return shOk })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	ok := alAnd((alLen(fail) == 0), func() any { return cmpOk })
 	return xarStReport(
 		"render-malformed",
