@@ -359,6 +359,108 @@
       (fx+ (run-runtime "Node host staging" node-bin "host" src wasm)
            (run-runtime "Bun host staging" bun-bin "host" src wasm)))))
 
+;; Pure Wasm32 source verifying O(1) call stack under --wasm-no-tail-call on deep WAL/PITR/vector loops.
+(def- no-tail-call-src () -> str
+  (cat "(import result :as res)\n"
+       "(import db.types :as dbt)\n"
+       "(import db.store :as st)\n"
+       "(import db.wal :as wal)\n"
+       "(import db.pitr :as pitr)\n"
+       "(import db.vector :as v)\n"
+       ";; Build a schema + empty snapshot for WAL and PITR deep-replay tests.\n"
+       "(def- mk-base () -> st/DbSnap\n"
+       "  (let* ((s0 (st/db-empty-snap \"wasm-ntc-db-0001\"))\n"
+       "         (sc (dbt/make-tableschema 1 \"t\" 1 \"id\" (list (dbt/make-coldef \"id\" 'i64 nil \"\")\n"
+       "                                                      (dbt/make-coldef \"v\" 'i64 nil \"\")) nil 'local)))\n"
+       "    (match (st/db-create-table s0 sc) ((res/Ok s1) s1) ((res/Err _) s0))))\n"
+       ";; Build n single-op WAL frames concatenated after a valid WAL header.\n"
+       "(def- mk-wal-frames ((snap st/DbSnap) (i i64) (n i64) (sb !strbuf)) -> str\n"
+       "  (if (fx> i n)\n"
+       "    (strbuf-to-str sb)\n"
+       "    (let ((op (st/TxnPut 1 i (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fx* i 3)))))))\n"
+       "      (match (wal/wal-encode-txn snap i i (list op))\n"
+       "        ((res/Ok bs) (mk-wal-frames snap (fx+ i 1) n (strbuf-push-str! sb bs)))\n"
+       "        ((res/Err _) (strbuf-to-str sb))))))\n"
+       ";; Replay 3000 WAL frames under --wasm-no-tail-call (O(1) stack; previously stack-overflowed V8).\n"
+       "(def wal-deep-check () -> i64\n"
+       "  (let ((base (mk-base)))\n"
+       "    (match (wal/wal-header-encode \"wasm-ntc-db-0001\" 1)\n"
+       "      ((res/Err _) -1)\n"
+       "      ((res/Ok hdr)\n"
+       "       (let ((wbs (mk-wal-frames base 1 3000 (strbuf-push-str! (strbuf-new 262144) hdr))))\n"
+       "         (match (wal/wal-replay base 1 wbs)\n"
+       "           ((res/Err _) -2)\n"
+       "           ((res/Ok rec) (st/db-snap-count (wal/walrecovery-snap rec) 1))))))))\n"
+       "(export-c \"wal_deep_check\" wal-deep-check () -> i64)\n"
+       ";; Build n committed APWR transaction records for deep PITR WAL-tail replay.\n"
+       "(def- mk-pitr-txns ((snap st/DbSnap) (i i64) (n i64) (acc (list pitr/PitrTxnRecord)))\n"
+       "    -> (list pitr/PitrTxnRecord)\n"
+       "  (if (fx> i n)\n"
+       "    (reverse acc)\n"
+       "    (let* ((row (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fx+ i 10)))))\n"
+       "           (ops (list (st/TxnPut 1 i row))))\n"
+       "      (match (pitr/pitr-make-txn-record snap (fx* i 100) ops)\n"
+       "        ((res/Err _) (reverse acc))\n"
+       "        ((res/Ok rec)\n"
+       "         (match (st/db-exec-txn (st/make-dbengine snap nil 0 (map) 1 nil 0)\n"
+       "                  (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)\n"
+       "                    (match (st/db-txn-put tx 1 row)\n"
+       "                      ((res/Err e) (res/Err e))\n"
+       "                      ((res/Ok tx2) (res/Ok (cons tx2 t))))))\n"
+       "           ((res/Err _) (reverse acc))\n"
+       "           ((res/Ok tup) (mk-pitr-txns (st/dbengine-snap (at tup 0)) (fx+ i 1) n (cons rec acc)))))))))\n"
+       ";; Replay 2000 APWR records under --wasm-no-tail-call (O(1) stack; previously stack-overflowed V8).\n"
+       "(def pitr-deep-check () -> i64\n"
+       "  (let* ((base (mk-base))\n"
+       "         (txns (mk-pitr-txns base 1 2000 nil)))\n"
+       "    (match (pitr/pitr-encode-wal-seg \"wasm-ntc-db-0001\" 1 1 txns)\n"
+       "      ((res/Err _) -1)\n"
+       "      ((res/Ok pr)\n"
+       "       (match (pitr/pitr-replay-wal-tail base (cdr pr) (pitr/PitrTargetLatest))\n"
+       "         ((res/Err _) -2)\n"
+       "         ((res/Ok s1) (st/db-snap-count s1 1)))))))\n"
+       "(export-c \"pitr_deep_check\" pitr-deep-check () -> i64)\n"
+       ";; Run flat-vec-search-batch over 2048 queries (32 blocks) under --wasm-no-tail-call.\n"
+       "(def- mk-qvec ((i i64) (n i64) (q f32-vec) (out (!vec f32-vec))) -> (vec f32-vec)\n"
+       "  (if (fx>= i n) out (mk-qvec (fx+ i 1) n q (vec-set out i q))))\n"
+       "(def vec-deep-check () -> i64\n"
+       "  (let* ((v0 (f32-vec-make 4 1.0))\n"
+       "         (ix (v/flat-vec-insert (v/flat-vec-insert (v/flat-vec-new (v/VecDistL2) 4) 7 v0) 9 (f32-vec-make 4 2.0)))\n"
+       "         (qs (mk-qvec 0 2048 v0 (vec-make 2048 v0)))\n"
+       "         (res (v/flat-vec-search-batch ix qs 1)))\n"
+       "    (if (and (fx= (i64-vec-len res) 2048) (fx= (i64-vec-ref res 2047) 7)) 2048 -1)))\n"
+       "(export-c \"vec_deep_check\" vec-deep-check () -> i64)\n"))
+
+;; JS verifier for the --wasm-no-tail-call deep-iteration stack-safety module.
+(def- no-tail-call-js-src () -> str
+  (cat
+    "import { readFileSync } from 'node:fs';\n"
+    "import assert from 'node:assert/strict';\n"
+    "const wasmPath = process.argv[2];\n"
+    "const mod = new WebAssembly.Module(readFileSync(wasmPath));\n"
+    "const { exports: e } = new WebAssembly.Instance(mod, {});\n"
+    "assert.equal(e.wal_deep_check(), 3000n);\n"
+    "assert.equal(e.pitr_deep_check(), 2000n);\n"
+    "assert.equal(e.vec_deep_check(), 2048n);\n"
+    "console.log('WASM32_VERIFY_OK no_tail_call_deep_stack');\n"))
+
+;; Compile and run the --wasm-no-tail-call deep-iteration stack-safety test on Node and Bun.
+(def- run-no-tail-call-stack-check ((dir str) (node-bin str) (bun-bin str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/ntc_stack.aln"))
+         (js (cat dir "/verify_ntc.js"))
+         (wasm (cat dir "/ntc_stack.wasm"))
+         (_w1 (write-file src (no-tail-call-src)))
+         (_w2 (write-file js (no-tail-call-js-src)))
+         (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--wasm-no-tail-call" "--caps" "none"
+                             "--strict-types" "-O2" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                             "--wasm-min-pages" "32" "--wasm-max-pages" "1024"
+                             "--lib-dir" "lib" "--file" src
+                             "--out-obj" wasm) "")))
+    (if (not (fx= (at bc 0) 0))
+      (progn (print (cat "[FAIL] no-tail-call stack compile: " (at bc 1) " " (at bc 2))) 1)
+      (fx+ (run-runtime "Node no-tail-call stack" node-bin "ntc" js wasm)
+           (run-runtime "Bun no-tail-call stack" bun-bin "ntc" js wasm)))))
+
 ;; Run all Wasm regressions in one disposable directory.
 (def- run-profiles ((node-bin str) (bun-bin str)) -> i64 (!io !fs !exec)
   (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alndb_w10_wasm_XXXXXX") ""))
@@ -370,8 +472,9 @@
              (full (run-profile tdir "embed_wasm" js-path node-bin bun-bin))
              (lite (run-profile tdir "embed_lite_wasm" js-path node-bin bun-bin))
              (host (run-host-staging tdir node-bin bun-bin))
+             (ntc (run-no-tail-call-stack-check tdir node-bin bun-bin))
              (rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
-        (if (and (fx= full 0) (fx= lite 0) (fx= host 0) (fx= (at rm 0) 0))
+        (if (and (fx= full 0) (fx= lite 0) (fx= host 0) (fx= ntc 0) (fx= (at rm 0) 0))
           (progn (print "W10_WASM32_TEST_OK") 0)
           1)))))
 
