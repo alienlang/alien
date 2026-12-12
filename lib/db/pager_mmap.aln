@@ -343,16 +343,14 @@
            (t (mrun st ev p (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v) mask)))))))
 
   ;; Scan resident leaf frame p from entry i (n entries from word eb) without allocating any temporary vector.
-  (def- mwalk-res ((st !i64-vec) (h i64) (np i64) (p i64) (i i64) (n i64) (eb i64) (hi i64) (limit i64) (hops i64)
-                   (mask i64)) -> !i64-vec (!fs-ro)
+  (def- mwalk-res-one ((st !i64-vec) (p i64) (i i64) (n i64) (eb i64) (hi i64) (limit i64) (mask i64)) -> !i64-vec
     (let* ((cnt (rd st (pg/pager-ix-scan-n)))
            (sum (rd st (pg/pager-ix-val)))
            (want (if (not (fx= mask 0)) (fx- n i) (fx- limit cnt)))
            (take (if (fx< (fx- n i) want) (fx- n i) want))
            (e0 (fx+ p (fx+ eb (fx* i 2))))
-           (end (fx+ e0 (fx* take 2)))
-           ((s1 !i64-vec) (mrun-res st e0 end hi limit cnt sum mask)))
-      (if (not (fx= (rd s1 (mx serv)) 2)) s1 (mnext s1 h np p hi limit hops mask))))
+           (end (fx+ e0 (fx* take 2))))
+      (mrun-res st e0 end hi limit cnt sum mask)))
 
   ;; Visit resident frame words e .. end-1 while key <= hi and fewer than limit rows were taken.
   (def- mrun-res ((st !i64-vec) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64) (mask i64)) -> !i64-vec
@@ -370,12 +368,45 @@
               (mrun-res (wr (wr st o k) (fx+ o 1) v) (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v) mask)))
            (t (mrun-res st (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v) mask)))))))
 
-  ;; Scan leaf ref p from entry i (n entries from word eb), then follow right siblings (at most hops more leaves):
-  ;; resident leaves take mwalk-res (zero allocation); mapped leaves copy in bulk reads of at most chunk entries.
+  ;; Resolve the right sibling of leaf ref p for mwalk into registers ref/n/eb (ref = NONE when scan completes or falls back).
+  (def- mnext-step ((st !i64-vec) (h i64) (np i64) (p i64) (limit i64) (hops i64)) -> !i64-vec (!fs-ro)
+    (let ((right (pw st h p 6)))
+      (cond
+        ((fx>= (rd st (pg/pager-ix-scan-n)) limit) (wr (wr st (mx serv) 1) (mx ref) (NONE)))
+        ((fx= right 0) (wr (wr st (mx serv) 1) (mx ref) (NONE)))
+        ((fx<= hops 0) (wr (wr st (mx serv) 0) (mx ref) (NONE)))
+        (t
+         (let* (((s1 !i64-vec) (page-ref st np right))
+                (q (rd s1 (mx ref))))
+           (cond
+             ((fx= q (NONE)) (wr s1 (mx serv) 0))
+             ((fx>= q 0)
+              (let* ((w0 (rd s1 q)) (n (rd s1 (fx+ q 3))) (w4 (rd s1 (fx+ q 4)))
+                     (eb (fx+ 8 (fx* (fxand (fxshr w4 32) 65535) 2))))
+                (if (not (fx= (fxshr w0 32) 2))
+                  (wr (wr s1 (mx serv) 0) (mx ref) (NONE))
+                  (wr (wr s1 (mx n) n) (mx eb) eb))))
+             (t
+              (let* ((hv (fd-mmap-read-i64-vec h (fx- 0 (fx+ q 1)) 5))
+                     (w0 (fxw (i64-vec-ref hv 0))) (n (fxw (i64-vec-ref hv 3))) (w4 (fxw (i64-vec-ref hv 4)))
+                     (eb (fx+ 8 (fx* (fxand (fxshr w4 32) 65535) 2))))
+                (if (or (not (fx= (fxshr w0 32) 2)) (not (hdr-ok-p w0 n w4)))
+                  (wr (wr s1 (mx serv) 0) (mx ref) (NONE))
+                  (wr (wr s1 (mx n) n) (mx eb) eb))))))))))
+
+  ;; Self-tail-recursive leaf-chain range scan over resident and mapped leaves (O(1) Wasm32 call stack).
   (def- mwalk ((st !i64-vec) (h i64) (np i64) (p i64) (i i64) (n i64) (eb i64) (hi i64) (limit i64) (hops i64)
                (chunk i64) (mask i64)) -> !i64-vec (!fs-ro)
     (if (fx>= p 0)
-      (mwalk-res st h np p i n eb hi limit hops mask)
+      (let (((s1 !i64-vec) (mwalk-res-one st p i n eb hi limit mask)))
+        (if (not (fx= (rd s1 (mx serv)) 2)) s1
+          (let* (((s2 !i64-vec) (mnext-step s1 h np p limit hops))
+                 (q (rd s2 (mx ref)))
+                 (qn (rd s2 (mx n)))
+                 (qeb (rd s2 (mx eb))))
+            (if (fx= q (NONE)) s2
+              (mwalk s2 h np q 0 qn qeb hi limit (fx- hops 1)
+                     (if (not (fx= mask 0)) 256 16) mask)))))
       (let* ((cnt (rd st (pg/pager-ix-scan-n)))
              (sum (rd st (pg/pager-ix-val))) (want (if (not (fx= mask 0)) (fx- n i) (fx- limit cnt)))
              (t0 (if (fx< (fx- n i) want) (fx- n i) want))
@@ -389,34 +420,14 @@
           ((not (fx= (rd s1 (mx serv)) 2)) s1)
           ((fx< (fx+ i take) n)
            (mwalk s1 h np p (fx+ i take) n eb hi limit hops (if (fx< chunk 256) (fx* chunk 2) 256) mask))
-          (t (mnext s1 h np p hi limit hops mask))))))
-
-  ;; Move an exhausted scan to the right sibling of leaf ref p (complete at the last leaf; serv = 0 for a sibling that
-  ;; is neither resident nor mapped, is not a leaf, has a bad header, or past the hop budget).
-  (def- mnext ((st !i64-vec) (h i64) (np i64) (p i64) (hi i64) (limit i64) (hops i64) (mask i64)) -> !i64-vec (!fs-ro)
-    (let ((right (pw st h p 6)))
-      (cond
-        ((fx>= (rd st (pg/pager-ix-scan-n)) limit) (wr st (mx serv) 1))
-        ((fx= right 0) (wr st (mx serv) 1))
-        ((fx<= hops 0) (wr st (mx serv) 0))
-        (t
-         (let* (((s1 !i64-vec) (page-ref st np right))
-                (q (rd s1 (mx ref))))
-           (cond
-             ((fx= q (NONE)) (wr s1 (mx serv) 0))
-             ((fx>= q 0)
-              (let* ((w0 (rd s1 q)) (n (rd s1 (fx+ q 3))) (w4 (rd s1 (fx+ q 4)))
-                     (eb (fx+ 8 (fx* (fxand (fxshr w4 32) 65535) 2))))
-                (if (not (fx= (fxshr w0 32) 2))
-                  (wr s1 (mx serv) 0)
-                  (mwalk-res s1 h np q 0 n eb hi limit (fx- hops 1) mask))))
-             (t
-              (let* ((hv (fd-mmap-read-i64-vec h (fx- 0 (fx+ q 1)) 5))
-                     (w0 (fxw (i64-vec-ref hv 0))) (n (fxw (i64-vec-ref hv 3))) (w4 (fxw (i64-vec-ref hv 4)))
-                     (eb (fx+ 8 (fx* (fxand (fxshr w4 32) 65535) 2))))
-                (if (or (not (fx= (fxshr w0 32) 2)) (not (hdr-ok-p w0 n w4)))
-                  (wr s1 (mx serv) 0)
-                  (mwalk s1 h np q 0 n eb hi limit (fx- hops 1) (if (not (fx= mask 0)) 256 16) mask))))))))))
+          (t
+           (let* (((s2 !i64-vec) (mnext-step s1 h np p limit hops))
+                  (q (rd s2 (mx ref)))
+                  (qn (rd s2 (mx n)))
+                  (qeb (rd s2 (mx eb))))
+             (if (fx= q (NONE)) s2
+               (mwalk s2 h np q 0 qn qeb hi limit (fx- hops 1)
+                      (if (not (fx= mask 0)) 256 16) mask))))))))
 
   ;; pager-scan-range through the mapping: the same scan-n register, value sum in val and first pager-scan-max (key,
   ;; value) pairs; serv = 1 when the mapping served it, else the pool path pg/pager-scan-range redid the whole scan.

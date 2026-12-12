@@ -152,6 +152,10 @@
     (cols (vec str))
     (rows (list (vec dbt/DbVal))))
 
+  ;; True iff v is NULL or IEEE-754 NaN (Kleene 3-valued UNKNOWN; never joins or matches ordinary comparisons).
+  (def- unknown-val-p ((v dbt/DbVal)) -> bool
+    (match v ((dbt/DbNull) t) ((dbt/DbReal r) (not (f64= r r))) (_ nil)))
+
   ;; Canonical comparable string key for a DbVal (reusing `dbt/dbval-key-str` for zero duplicate logic).
   (def- dbval-key ((v dbt/DbVal)) -> str (dbt/dbval-key-str v))
 
@@ -163,19 +167,18 @@
       ((fx< i (fx+ na nb)) (concat-vals-loop a b (fx+ i 1) na nb (vec-set out i (vec-ref b (fx- i na)))))
       (t out)))
 
-  ;; Build hash map from right-table join key string -> list of right row tuples (tail-rec).
+  ;; Build hash map from right-table join key string -> list of right row tuples (NULL and NaN keys never match).
   (def- build-right-hash ((rs (list (vec dbt/DbVal))) (rcol i64)
                           (hm (map str (list (vec dbt/DbVal))))) -> (map str (list (vec dbt/DbVal)))
     (if (null rs)
       hm
       (let* ((r (car rs))
              (kv (vec-ref r rcol)))
-        (match kv
-          ((dbt/DbNull) (build-right-hash (cdr rs) rcol hm))
-          (_
-           (let* ((k (dbval-key kv))
-                  (prev (get-or hm k nil)))
-             (build-right-hash (cdr rs) rcol (put hm k (cons r prev)))))))))
+        (if (unknown-val-p kv)
+          (build-right-hash (cdr rs) rcol hm)
+          (let* ((k (dbval-key kv))
+                 (prev (get-or hm k nil)))
+            (build-right-hash (cdr rs) rcol (put hm k (cons r prev))))))))
 
   ;; Emit joined rows pairing one left row `lv` against all matching right rows `ms` under `max-rows` cap (tail-rec).
   (def- emit-join-matches ((lv (vec dbt/DbVal)) (ms (list (vec dbt/DbVal))) (max-rows i64)
@@ -190,22 +193,21 @@
               (jv (concat-vals-loop lv rv 0 na nb (vec-make (fx+ na nb) (dbt/DbNull)))))
          (emit-join-matches lv (cdr ms) max-rows (fx+ cnt 1) (cons jv acc))))))
 
-  ;; Probe left rows against right hash table to produce equi-joined rows (tail-rec).
+  ;; Probe left rows against right hash table to produce equi-joined rows (NULL and NaN keys never match).
   (def- probe-left-join ((ls (list (vec dbt/DbVal))) (lcol i64) (hm (map str (list (vec dbt/DbVal))))
                          (max-rows i64) (cnt i64) (acc (list (vec dbt/DbVal)))) -> (res/Result (list (vec dbt/DbVal)) SqlErr)
     (if (null ls)
       (res/Ok (reverse acc))
       (let* ((lv (car ls))
              (kv (vec-ref lv lcol)))
-        (match kv
-          ((dbt/DbNull) (probe-left-join (cdr ls) lcol hm max-rows cnt acc))
-          (_
-           (let ((ms (get-or hm (dbval-key kv) nil)))
-             (if (null ms)
-               (probe-left-join (cdr ls) lcol hm max-rows cnt acc)
-               (match (emit-join-matches lv (reverse ms) max-rows cnt acc)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok pr) (probe-left-join (cdr ls) lcol hm max-rows (car pr) (cdr pr)))))))))))
+        (if (unknown-val-p kv)
+          (probe-left-join (cdr ls) lcol hm max-rows cnt acc)
+          (let ((ms (get-or hm (dbval-key kv) nil)))
+            (if (null ms)
+              (probe-left-join (cdr ls) lcol hm max-rows cnt acc)
+              (match (emit-join-matches lv (reverse ms) max-rows cnt acc)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr) (probe-left-join (cdr ls) lcol hm max-rows (car pr) (cdr pr))))))))))
 
   ;; Extract `(vec DbVal)` list from a `qr/QryResult` (tail-rec).
   (def- qry-rows-to-vecs ((rs (list dbt/DbRow)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
@@ -344,11 +346,14 @@
     (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
         (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 46) (fx= c 45)))
 
-  ;; Scan quoted string literal `'...'` starting after opening quote at `i` (tail-rec).
+  ;; Scan quoted string literal `'...'` starting after opening quote at `i`, supporting SQL `''` escapes (tail-rec).
   (def- scan-qstr ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair (? str) i64)
     (cond
       ((fx>= i n) (cons nil i))
-      ((fx= (byte s i) 39) (cons (strbuf-to-str sb) (fx+ i 1)))
+      ((fx= (byte s i) 39)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
+         (scan-qstr s (fx+ i 2) n (strbuf-push-byte! sb 39))
+         (cons (strbuf-to-str sb) (fx+ i 1))))
       (t (scan-qstr s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
 
   ;; Scan identifier/number run from `i` while `ident-ch-p` holds (tail-rec).
@@ -430,40 +435,50 @@
                (neg (parse-i64-tok s (fx+ i 1) n t (fx- (fx* acc 10) d) t))
                (t (parse-i64-tok s (fx+ i 1) n nil (fx+ (fx* acc 10) d) t)))))))))
 
-  ;; Parse SQL literal token (`'text'`, `NULL`, `TRUE`, `FALSE`, or integer) into `DbVal`.
+  ;; True iff s[i..n) is a strict decimal float literal (`[-]<digits>.<digits>`) with at least one digit on each side.
+  (def- dec-real-tok-p ((s str) (i i64) (n i64) (saw-dot bool) (pre i64) (post i64)) -> bool
+    (cond
+      ((fx>= i n) (and saw-dot (fx> pre 0) (fx> post 0)))
+      ((and (fx= i 0) (fx= (byte s 0) 45)) (dec-real-tok-p s 1 n nil 0 0))
+      ((fx= (byte s i) 46) (if saw-dot nil (dec-real-tok-p s (fx+ i 1) n t pre post)))
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+       (dec-real-tok-p s (fx+ i 1) n saw-dot (if saw-dot pre (fx+ pre 1)) (if saw-dot (fx+ post 1) post)))
+      (t nil)))
+
+  ;; Parse SQL literal token (`'text'`, `NULL`, `TRUE`, `FALSE`, finite decimal real, or i61 integer) into `DbVal`.
   (def- parse-sql-lit ((tok str)) -> (res/Result dbt/DbVal SqlErr)
     (cond
       ((and (fx> (len tok) 0) (fx= (byte tok 0) 39)) (res/Ok (dbt/DbText (sub tok 1 (len tok)))))
       ((equal (up tok) "NULL") (res/Ok (dbt/DbNull)))
       ((equal (up tok) "TRUE") (res/Ok (dbt/DbBool t)))
       ((equal (up tok) "FALSE") (res/Ok (dbt/DbBool nil)))
+      ((dec-real-tok-p tok 0 (len tok) nil 0 0)
+       (let ((rv (f64 tok)))
+         (if (and (f64= rv rv) (f64= (f64- rv rv) 0.0))
+           (res/Ok (dbt/DbReal (if (f64= rv 0.0) 0.0 rv)))
+           (res/Err (SqlBadExpr)))))
       (t
        (let ((iv (parse-i64-tok tok 0 (len tok) nil 0 nil)))
          (if (null iv) (res/Err (SqlBadExpr)) (res/Ok (dbt/DbInt iv)))))))
 
-  ;; Evaluate single WHERE comparison `(col-idx, op, lit)` against row `rv` with SQL 3-valued NULL semantics:
-  ;; ordinary comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`) evaluate to false/UNKNOWN whenever either operand is NULL;
+  ;; Evaluate single WHERE comparison `(col-idx, op, lit)` against row `rv` with Kleene 3-valued NULL/NaN semantics:
+  ;; ordinary comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`) evaluate to false/UNKNOWN whenever either operand is NULL or NaN;
   ;; `IS_NULL` / `IS_NOT_NULL` test NULL membership explicitly.
   (def- eval-where-cmp ((rv (vec dbt/DbVal)) (cidx i64) (op str) (lit dbt/DbVal)) -> bool
     (let ((v (vec-ref rv cidx)))
       (cond
         ((equal op "IS_NULL") (match v ((dbt/DbNull) t) (_ nil)))
         ((equal op "IS_NOT_NULL") (match v ((dbt/DbNull) nil) (_ t)))
+        ((or (unknown-val-p v) (unknown-val-p lit)) nil)
         (t
-         (match v
-           ((dbt/DbNull) nil)
-           (_
-            (match lit
-              ((dbt/DbNull) nil)
-              (_
-               (cond
-                 ((equal op "=") (fx= (cmp-dbval v lit) 0))
-                 ((or (equal op "!=") (equal op "<>")) (not (fx= (cmp-dbval v lit) 0)))
-                 ((equal op "<") (fx< (cmp-dbval v lit) 0))
-                 ((equal op "<=") (fx<= (cmp-dbval v lit) 0))
-                 ((equal op ">") (fx> (cmp-dbval v lit) 0))
-                 ((equal op ">=") (fx>= (cmp-dbval v lit) 0))
-                 (t nil))))))))))
+         (cond
+           ((equal op "=") (fx= (cmp-dbval v lit) 0))
+           ((or (equal op "!=") (equal op "<>")) (not (fx= (cmp-dbval v lit) 0)))
+           ((equal op "<") (fx< (cmp-dbval v lit) 0))
+           ((equal op "<=") (fx<= (cmp-dbval v lit) 0))
+           ((equal op ">") (fx> (cmp-dbval v lit) 0))
+           ((equal op ">=") (fx>= (cmp-dbval v lit) 0))
+           (t nil))))))
 
   ;; Filter rows by conjunctive WHERE predicates `((cidx . (op . lit)) ...)` (tail-rec).
   (def- row-matches-preds ((rv (vec dbt/DbVal)) (ps (list (pair i64 (pair str dbt/DbVal))))) -> bool
@@ -782,8 +797,11 @@
                               (let* ((ts2 (get tbls tid2))
                                      (c2 (table-col-names (dbt/tableschema-cols (val/mobiletable-schema (en/tablesnap-table ts2)))
                                                           (cat t2-name ".") nil))
-                                     (li (find-col-idx c1 lc-nm 0))
-                                     (ri (find-col-idx c2 rc-nm 0)))
+                                     (li0 (find-col-idx c1 lc-nm 0))
+                                     (ri0 (find-col-idx c2 rc-nm 0))
+                                     (swapped (or (fx< li0 0) (fx< ri0 0)))
+                                     (li (if swapped (find-col-idx c1 rc-nm 0) li0))
+                                     (ri (if swapped (find-col-idx c2 lc-nm 0) ri0)))
                                 (if (or (fx< li 0) (fx< ri 0))
                                   (res/Err (SqlUnknownCol))
                                   (match (join-tables-equi snap tid1 li tid2 ri max-rows)

@@ -919,92 +919,74 @@
         (scatter-part-chunks tbl seed shift mask pcs (fx+ ci 1) nc f-fan buf-rows parts1))))
 
   ;; Inner linear-probe loop tail-calling back into ht-insert-chunk (ZERO tuple alloc per row!).
-  (def- ht-probe-loop ((tbl i64-vec) (seed i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
-                       (k i64) (v f64) (slot i64) (mask i64) (probes i64) (max-load i64)
-                       (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
-                       -> (tuple i64-vec i64-vec f64-vec u8-vec i64 bool)
-    (if (fx>= probes 16)
-      (vec keys cnts sums used n-used nil)
-      (let ((u (u8-vec-ref used slot)))
-        (cond
-          ((fx= u 0)
-           (if (fx>= n-used max-load)
-             (vec keys cnts sums used n-used nil)
-             (let* (((k1 !i64-vec) (i64-vec-set keys slot k))
-                    ((c1 !i64-vec) (i64-vec-set cnts slot 1))
-                    ((s1 !f64-vec) (f64-vec-set sums slot v))
-                    ((u1 !u8-vec) (u8-vec-set used slot 1)))
-               (ht-insert-chunk tbl seed ks vs (fx+ i 1) n mask max-load k1 c1 s1 u1 (fx+ n-used 1)))))
-          ((fx= (i64-vec-ref keys slot) k)
-           (let* (((c1 !i64-vec) (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1)))
-                  ((s1 !f64-vec) (f64-vec-set sums slot (f64+ (f64-vec-ref sums slot) v))))
-             (ht-insert-chunk tbl seed ks vs (fx+ i 1) n mask max-load keys c1 s1 used n-used)))
-          (t
-           (ht-probe-loop tbl seed ks vs i n k v (fxand (fx+ slot 1) mask) mask (fx+ probes 1) max-load
-                          keys cnts sums used n-used))))))
+  ;; Bounded linear probe on borrowed (keys, used) for k or empty slot; returns slot or -1 after max-probes.
+  (def- ht-find-slot ((keys &i64-vec) (used &u8-vec) (k i64) (slot i64) (mask i64) (probes i64) (max-p i64)) -> i64
+    (cond
+      ((fx>= probes max-p) -1)
+      ((or (fx= (u8-vec-ref used slot) 0) (fx= (i64-vec-ref keys slot) k)) slot)
+      (t (ht-find-slot keys used k (fxand (fx+ slot 1) mask) mask (fx+ probes 1) max-p))))
 
-  ;; Insert all rows [i..n) of one PartChunk into flat hash table (zero alloc inner loop!).
+  ;; Insert all rows [i..n) of one PartChunk into flat hash table (strictly self-tail, O(1) Wasm32 stack).
   (def- ht-insert-chunk ((tbl i64-vec) (seed i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
                          (mask i64) (max-load i64)
                          (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
                          -> (tuple i64-vec i64-vec f64-vec u8-vec i64 bool)
     (if (fx>= i n)
       (vec keys cnts sums used n-used t)
-      (let* ((k (i64-vec-ref ks i))
-             (h (s/dw-query-hash-i64 tbl seed k)))
-        (ht-probe-loop tbl seed ks vs i n k (f64-vec-ref vs i) (fxand h mask) mask 0 max-load
-                       keys cnts sums used n-used))))
-
-  ;; Insert all PartChunks [ci..nc) across (ci, i) into one flat hash table (zero tuple round-trips!).
-  (def- ht-probe-all ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (ci i64) (nc i64)
-                      (ks i64-vec) (vs f64-vec) (i i64) (n i64)
-                      (k i64) (v f64) (slot i64) (mask i64) (probes i64) (max-load i64)
-                      (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
-                      -> (tuple i64-vec f64-vec u8-vec bool)
-    (if (fx>= probes 16)
-      (vec keys sums used nil)
-      (let ((u (u8-vec-ref used slot)))
+      (let* ((k (i64-vec-ref ks i)) (v (f64-vec-ref vs i))
+             (h (s/dw-query-hash-i64 tbl seed k))
+             (slot (ht-find-slot keys used k (fxand h mask) mask 0 16)))
         (cond
-          ((fx= u 0)
+          ((fx< slot 0) (vec keys cnts sums used n-used nil))
+          ((fx= (u8-vec-ref used slot) 0)
            (if (fx>= n-used max-load)
-             (vec keys sums used nil)
-             (let* (((k1 !i64-vec) (i64-vec-set keys slot k))
-                    ((c1 !i64-vec) (i64-vec-set cnts slot 1))
-                    ((s1 !f64-vec) (f64-vec-set sums slot v))
-                    ((u1 !u8-vec) (u8-vec-set used slot 1)))
-               (ht-insert-all-row tbl seed shift pcs ci nc ks vs (fx+ i 1) n mask max-load k1 c1 s1 u1 (fx+ n-used 1)))))
-          ((fx= (i64-vec-ref keys slot) k)
-           (let* (((c1 !i64-vec) (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1)))
-                  ((s1 !f64-vec) (f64-vec-set sums slot (f64+ (f64-vec-ref sums slot) v))))
-             (ht-insert-all-row tbl seed shift pcs ci nc ks vs (fx+ i 1) n mask max-load keys c1 s1 used n-used)))
+             (vec keys cnts sums used n-used nil)
+             (ht-insert-chunk tbl seed ks vs (fx+ i 1) n mask max-load
+                              (i64-vec-set keys slot k) (i64-vec-set cnts slot 1)
+                              (f64-vec-set sums slot v) (u8-vec-set used slot 1) (fx+ n-used 1))))
           (t
-           (ht-probe-all tbl seed shift pcs ci nc ks vs i n k v (fxand (fx+ slot 1) mask) mask (fx+ probes 1) max-load
-                         keys cnts sums used n-used))))))
+           (ht-insert-chunk tbl seed ks vs (fx+ i 1) n mask max-load keys
+                            (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1))
+                            (f64-vec-set sums slot (f64+ (f64-vec-ref sums slot) v))
+                            used n-used))))))
 
-  ;; Advance row index i inside PartChunk ci, using disjoint hash bits (fxshr h shift) so leaf slots
-  ;; NEVER collide with the already-partitioned low radix bits!
-  (def- ht-insert-all-row ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (ci i64) (nc i64)
-                           (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64) (max-load i64)
-                           (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
-                           -> (tuple i64-vec f64-vec u8-vec bool)
-    (if (fx>= i n)
-      (ht-insert-all tbl seed shift pcs (fx+ ci 1) nc mask max-load keys cnts sums used n-used)
-      (let* ((k (i64-vec-ref ks i))
-             (h (s/dw-query-hash-i64 tbl seed k)))
-        (ht-probe-all tbl seed shift pcs ci nc ks vs i n k (f64-vec-ref vs i)
-                      (fxand (fxshr h shift) mask) mask 0 max-load keys cnts sums used n-used))))
+  ;; Insert all PartChunks [ci..nc) into one flat hash table (strictly self-tail, O(1) Wasm32 stack).
+  (def- ht-insert-all-lp ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (ci i64) (nc i64)
+                          (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64) (max-load i64)
+                          (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
+                          -> (tuple i64-vec f64-vec u8-vec bool)
+    (cond
+      ((fx>= i n)
+       (if (fx>= ci nc)
+         (vec keys sums used t)
+         (let* ((pc (pvec-ref pcs ci)) (cks (partchunk-keys pc)) (cvs (partchunk-vals pc)))
+           (ht-insert-all-lp tbl seed shift pcs (fx+ ci 1) nc cks cvs 0 (i64-vec-len cks)
+                             mask max-load keys cnts sums used n-used))))
+      (t
+       (let* ((k (i64-vec-ref ks i)) (v (f64-vec-ref vs i))
+              (h (s/dw-query-hash-i64 tbl seed k))
+              (slot (ht-find-slot keys used k (fxand (fxshr h shift) mask) mask 0 16)))
+         (cond
+           ((fx< slot 0) (vec keys sums used nil))
+           ((fx= (u8-vec-ref used slot) 0)
+            (if (fx>= n-used max-load)
+              (vec keys sums used nil)
+              (ht-insert-all-lp tbl seed shift pcs ci nc ks vs (fx+ i 1) n mask max-load
+                                (i64-vec-set keys slot k) (i64-vec-set cnts slot 1)
+                                (f64-vec-set sums slot v) (u8-vec-set used slot 1) (fx+ n-used 1))))
+           (t
+            (ht-insert-all-lp tbl seed shift pcs ci nc ks vs (fx+ i 1) n mask max-load keys
+                              (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1))
+                              (f64-vec-set sums slot (f64+ (f64-vec-ref sums slot) v))
+                              used n-used)))))))
 
-  ;; Insert all PartChunks [ci..nc) into one flat hash table keeping affine handles live across chunks!
+  ;; Entry wrapper inserting all PartChunks [ci..nc) into one flat hash table (O(1) Wasm32 stack).
   (def- ht-insert-all ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (ci i64) (nc i64)
                        (mask i64) (max-load i64)
                        (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
                        -> (tuple i64-vec f64-vec u8-vec bool)
-    (if (fx>= ci nc)
-      (vec keys sums used t)
-      (let* ((pc (pvec-ref pcs ci))
-             (ks (partchunk-keys pc))
-             (vs (partchunk-vals pc)))
-        (ht-insert-all-row tbl seed shift pcs ci nc ks vs 0 (i64-vec-len ks) mask max-load keys cnts sums used n-used))))
+    (ht-insert-all-lp tbl seed shift pcs ci nc (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
+                      mask max-load keys cnts sums used n-used))
 
   ;; Extract occupied (key, sum) entries from flat hash table into list of (key . sum) pairs.
   (def- ht-drain-loop ((keys i64-vec) (sums f64-vec) (used u8-vec) (i i64) (n i64)
@@ -1275,77 +1257,62 @@
     (max-load i64))
 
   ;; Collision-only tail helper (only entered on ~8% of rows after 2 inline probes miss!).
-  (def- q3-ht-collide ((ctx Q3Ctx) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (k i64) (v f64)
-                       (slot i64) (mask i64) (probes i64)
-                       (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
-                       -> (tuple i64-vec f64-vec u8-vec bool)
-    (if (fx> probes mask)
-      (vec keys sums used nil)
-      (let ((u (u8-vec-ref used slot)))
-        (cond
-          ((fx= u 0)
-           (if (fx>= n-used (q3ctx-max-load ctx))
-             (vec keys sums used nil)
-             (let* (((k1 !i64-vec) (i64-vec-set keys slot k))
-                    ((s1 !f64-vec) (f64-vec-set sums slot v))
-                    ((u1 !u8-vec) (u8-vec-set used slot 1)))
-               (q3-ht-row ctx ks vs (fx+ i 1) n mask k1 s1 u1 (fx+ n-used 1)))))
-          ((fx= (i64-vec-ref keys slot) k)
-           (let (((s1 !f64-vec) (f64-vec-set sums slot (f64+ (f64-vec-ref sums slot) v))))
-             (q3-ht-row ctx ks vs (fx+ i 1) n mask keys s1 used n-used)))
-          (t
-           (q3-ht-collide ctx ks vs i n k v (fxand (fx+ slot 1) mask) mask (fx+ probes 1) keys sums used n-used))))))
-
-  ;; Single-pass direct flat HT self-tail-recursive loop (inlines probe 0 & probe 1 -> ~92% stay in loop-header!).
-  (def- q3-ht-row ((ctx Q3Ctx) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64)
-                   (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
-                   -> (tuple i64-vec f64-vec u8-vec bool)
+  ;; Single-pass direct flat HT self-tail-recursive loop across all PartChunks [ci..nc) (inlines probe 0 & 1; O(1) stack).
+  (def- q3-ht-loop ((seed i64) (pcs (pvec PartChunk)) (ci i64) (nc i64) (max-load i64)
+                    (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64)
+                    (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
+                    -> (tuple i64-vec f64-vec u8-vec bool)
     (if (fx>= i n)
-      (q3-ht-chunks (q3ctx-seed ctx) (q3ctx-pcs ctx) (fx+ (q3ctx-ci ctx) 1) (q3ctx-nc ctx)
-                    mask (q3ctx-max-load ctx) keys sums used n-used)
+      (if (fx>= ci nc)
+        (vec keys sums used t)
+        (let* ((pc (pvec-ref pcs ci)) (cks (partchunk-keys pc)) (cvs (partchunk-vals pc)))
+          (q3-ht-loop seed pcs (fx+ ci 1) nc max-load cks cvs 0 (i64-vec-len cks) mask keys sums used n-used)))
       (let* ((k (i64-vec-ref ks i))
-             (s0 (fxand (s/dw-fast-hash-i64 (q3ctx-seed ctx) k) mask))
+             (s0 (fxand (s/dw-fast-hash-i64 seed k) mask))
              (u0 (u8-vec-ref used s0)))
         (cond
           ((and (fx= u0 1) (fx= (i64-vec-ref keys s0) k))
-           (let (((s1 !f64-vec) (f64-vec-set sums s0 (f64+ (f64-vec-ref sums s0) (f64-vec-ref vs i)))))
-             (q3-ht-row ctx ks vs (fx+ i 1) n mask keys s1 used n-used)))
+           (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
+                       (f64-vec-set sums s0 (f64+ (f64-vec-ref sums s0) (f64-vec-ref vs i))) used n-used))
           ((fx= u0 0)
-           (if (fx>= n-used (q3ctx-max-load ctx))
+           (if (fx>= n-used max-load)
              (vec keys sums used nil)
-             (let* (((k1 !i64-vec) (i64-vec-set keys s0 k))
-                    ((s1 !f64-vec) (f64-vec-set sums s0 (f64-vec-ref vs i)))
-                    ((u1 !u8-vec) (u8-vec-set used s0 1)))
-               (q3-ht-row ctx ks vs (fx+ i 1) n mask k1 s1 u1 (fx+ n-used 1)))))
+             (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
+                         (i64-vec-set keys s0 k) (f64-vec-set sums s0 (f64-vec-ref vs i))
+                         (u8-vec-set used s0 1) (fx+ n-used 1))))
           (t
            (let* ((sp1 (fxand (fx+ s0 1) mask))
                   (u1 (u8-vec-ref used sp1)))
              (cond
                ((and (fx= u1 1) (fx= (i64-vec-ref keys sp1) k))
-                (let (((s1 !f64-vec) (f64-vec-set sums sp1 (f64+ (f64-vec-ref sums sp1) (f64-vec-ref vs i)))))
-                  (q3-ht-row ctx ks vs (fx+ i 1) n mask keys s1 used n-used)))
+                (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
+                            (f64-vec-set sums sp1 (f64+ (f64-vec-ref sums sp1) (f64-vec-ref vs i))) used n-used))
                ((fx= u1 0)
-                (if (fx>= n-used (q3ctx-max-load ctx))
+                (if (fx>= n-used max-load)
                   (vec keys sums used nil)
-                  (let* (((k1 !i64-vec) (i64-vec-set keys sp1 k))
-                         ((s1 !f64-vec) (f64-vec-set sums sp1 (f64-vec-ref vs i)))
-                         ((uu !u8-vec) (u8-vec-set used sp1 1)))
-                    (q3-ht-row ctx ks vs (fx+ i 1) n mask k1 s1 uu (fx+ n-used 1)))))
+                  (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
+                              (i64-vec-set keys sp1 k) (f64-vec-set sums sp1 (f64-vec-ref vs i))
+                              (u8-vec-set used sp1 1) (fx+ n-used 1))))
                (t
-                (q3-ht-collide ctx ks vs i n k (f64-vec-ref vs i) (fxand (fx+ sp1 1) mask) mask 2
-                               keys sums used n-used)))))))))
+                (let ((sl (ht-find-slot keys used k (fxand (fx+ sp1 1) mask) mask 2 (fx+ mask 1))))
+                  (cond
+                    ((fx< sl 0) (vec keys sums used nil))
+                    ((fx= (u8-vec-ref used sl) 0)
+                     (if (fx>= n-used max-load)
+                       (vec keys sums used nil)
+                       (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
+                                   (i64-vec-set keys sl k) (f64-vec-set sums sl (f64-vec-ref vs i))
+                                   (u8-vec-set used sl 1) (fx+ n-used 1))))
+                    (t
+                     (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
+                                 (f64-vec-set sums sl (f64+ (f64-vec-ref sums sl) (f64-vec-ref vs i)))
+                                 used n-used))))))))))))
 
-  ;; Single-pass direct flat HT chunk driver across PartChunks [ci..nc).
+  ;; Single-pass direct flat HT chunk driver across PartChunks [ci..nc) (strictly self-tail, O(1) Wasm32 stack).
   (def- q3-ht-chunks ((seed i64) (pcs (pvec PartChunk)) (ci i64) (nc i64) (mask i64) (max-load i64)
                       (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
                       -> (tuple i64-vec f64-vec u8-vec bool)
-    (if (fx>= ci nc)
-      (vec keys sums used t)
-      (let* ((pc (pvec-ref pcs ci))
-             (ks (partchunk-keys pc))
-             (vs (partchunk-vals pc))
-             (ctx (make-q3ctx pcs ci nc seed max-load)))
-        (q3-ht-row ctx ks vs 0 (i64-vec-len ks) mask keys sums used n-used))))
+    (q3-ht-loop seed pcs ci nc max-load (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0 mask keys sums used n-used))
 
   ;; Choose direct flat HT power-of-2 slot count <= 131072 fitting within budget (24 B/slot), else 0.
   (def- q3-direct-slots ((tot i64) (budget i64) (cur i64)) -> i64
