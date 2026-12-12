@@ -180,7 +180,9 @@ static bool dw_decode_bits(uint8_t *dst, size_t count, unsigned width, const uin
 static bool dw_decode_column(uint8_t *dst, size_t count, unsigned width, unsigned tag,
                              bool is_float, const uint8_t *p, size_t n) {
     if (tag == RT_DW_RAW) {
-        if (count > SIZE_MAX / width || n != count * width) return false;
+        if (width == 0u || count > SIZE_MAX / width || n != count * width) return false;
+        if (n == 0u) return true;
+        if (!dst || !p) return false;
         if (dw_little_endian()) memcpy(dst, p, n);
         else for (size_t i = 0; i < count; ++i) dw_store(dst + i * width, width, dw_le(p + i * width, width));
         return true;

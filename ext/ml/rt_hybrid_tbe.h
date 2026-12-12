@@ -428,7 +428,10 @@ static void ht_dense_invalidate(RtState *st) {
 static bool ht_indices_grow(RtCudaStreamsState *ss, HtState *hs, size_t bytes, HtError e) {
     if (bytes <= hs->index_bytes) return true;
     size_t cap = 4096;
-    while (cap < bytes) cap *= 2;
+    while (cap < bytes) {
+        if (cap > SIZE_MAX / 2u) { cap = bytes; break; }
+        cap *= 2u;
+    }
     void *host = NULL;
     CUresult r = ss->cuMemHostAlloc(&host, cap, 0);
     if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid pinned indices allocation", r);
