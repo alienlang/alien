@@ -437,7 +437,7 @@ func xaBeA64InitQval(_ qv: Any?, _ nextSlot: Any?, _ maxSlot: Any?, _ cmod: Any?
                     return (["bl", "rt_b_vec"], __th_3)
                 }())
             ]
-        } else if !((xaInitQvecStagedP(nextSlot, n)) != nil) {
+        } else if !(xaInitQvecStagedP(nextSlot, n) != nil) {
             return xaBeA64InitQvecHeap(elems, n, nextSlot, maxSlot, cmod, acc)
         } else {
             let subSlot = nextSlot + n
@@ -621,7 +621,7 @@ func xaBeA64ShakeFnRefsInst(_ ins: Any?, _ acc: Any?) -> Any? {
     } else if op == "l.sym.addr" {
         return (String(xaAirVOpArg1(nth(0, args))), acc)
     } else if op == "h.clo.new" {
-        let acc1 = (xaListLen(args) > 1 ? ("rt_alloc_clo", acc) : acc)
+        let acc1 = (xaListLen(args) > 1 ? ("rt_alloc_clo", ("rt_rem_slot", acc)) : acc)
         return xaBeA64ShakeAddCloRef(xaAirVCalleeName(args), acc1)
     } else if op == "h.const" {
         if (pairp(args) && xaAirVOpTag(args.0) == "imm-sym") {
@@ -875,7 +875,7 @@ private func xaBeA64CustomCliRoots(_ roots: Any?, _ generic: Any?, _ acc: Any?) 
         return xaBeA64CustomCliRoots(
             roots.1,
             generic,
-            ((xaBeA64InListP(root, generic)) != nil ? acc : (root, acc))
+            (xaBeA64InListP(root, generic) != nil ? acc : (root, acc))
         )
     }
 }
@@ -934,8 +934,8 @@ private func xaBeA64ExtraRootsOpts(_ cmod0c: Any?, _ bcloFlbls: Any?, _ usesJitP
 
 /// Build compact AArch64 ELF shaker roots plus exact user+init+bclo list `u-all`, returning `(roots . u-all)`.
 private func xaBeA64ExtraRootsCompact(_ cmod0c: Any?, _ uRefs: Any?, _ bcloRefs0: Any?, _ bcloFlbls: Any?, _ usesJitP: Any?, _ cliMainP: Any?) -> Any? {
-    let ddP = ((xaAirRtInListP("rt_b_cli_args", uRefs)) != nil ||
-        (xaAirRtInListP("rt_clo_cli_args", bcloRefs0)) != nil)
+    let ddP = (xaAirRtInListP("rt_b_cli_args", uRefs) != nil ||
+        xaAirRtInListP("rt_clo_cli_args", bcloRefs0) != nil)
     let initQ = xaAirRtScanQuosRoots(
         xaCmodXcmquos(cmod0c),
         nil,
@@ -954,7 +954,7 @@ private func xaBeA64UnusedJitCliStubsLive(_ rtMod: Any?, _ refM: Any?) -> Any? {
     let fns = xaAirModFuncs(rtMod)
     let s0 = ({
         if ((xaAirRtFindFn(fns, "rt_sandbox_worker_main")) == nil &&
-            (refM == nil || (xaSbHasP("rt_sandbox_worker_main", refM)) != nil)) {
+            (refM == nil || xaSbHasP("rt_sandbox_worker_main", refM) != nil)) {
             return [["lbl", "rt_sandbox_worker_main"], ["movz", 0, 1, 0], ["movz", 8, 94, 0], ["svc", 0]]
         } else {
             return nil
@@ -963,7 +963,7 @@ private func xaBeA64UnusedJitCliStubsLive(_ rtMod: Any?, _ refM: Any?) -> Any? {
     let s1 = ({
         if ((xaAirRtFindFn(fns, "rt_w2s_jit_cli_exec")) == nil &&
             (xaAirRtFindFn(fns, "rt_aot_jit_cli_exec")) == nil &&
-            (refM == nil || (xaSbHasP("rt_w2s_jit_cli_exec", refM)) != nil)) {
+            (refM == nil || xaSbHasP("rt_w2s_jit_cli_exec", refM) != nil)) {
             return (["lbl", "rt_w2s_jit_cli_exec"], (["movz", 0, 1, 0], (["movz", 8, 94, 0], (["svc", 0], s0))))
         } else {
             return s0
@@ -971,7 +971,7 @@ private func xaBeA64UnusedJitCliStubsLive(_ rtMod: Any?, _ refM: Any?) -> Any? {
     }())
     let s2 = ({
         if ((xaAirRtFindFn(fns, "rt_w2s_jit_cli_cleanup")) == nil &&
-            (refM == nil || (xaSbHasP("rt_w2s_jit_cli_cleanup", refM)) != nil)) {
+            (refM == nil || xaSbHasP("rt_w2s_jit_cli_cleanup", refM) != nil)) {
             return (["lbl", "rt_w2s_jit_cli_cleanup"], (["ret"], s1))
         } else {
             return s1
@@ -1021,7 +1021,7 @@ private func xaBeA64CollectUdataLbls(_ udata: Any?, _ m: Any?) -> Any? {
 
 /// True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
 private func xaBeA64RtDataKeepLblP(_ nm: Any?, _ liveLbls: Any?) -> Any? {
-    return ((xaSbHasP(nm, liveLbls)) != nil ||
+    return (xaSbHasP(nm, liveLbls) != nil ||
         xaRtBssBufferP(nm) != nil ||
         nm == "rt_jit_symtab" ||
         (Int64(nm.count) >= 7 && sub(nm, 0, 7) == "rt_clo_"))
@@ -1070,7 +1070,7 @@ private func xaBeA64ShakeRtDataLoop(_ xs: Any?, _ liveLbls: Any?, _ pin: Any?, _
                 return xaBeA64ShakeRtDataLoop(xs.1, liveLbls, "roots", true, nil, (it, accA))
             } else if nm == "rt_cli_argc" {
                 return xaBeA64ShakeRtDataLoop(xs.1, liveLbls, "semi", true, nil, (it, accA))
-            } else if (xaBeA64RtDataKeepLblP(nm, liveLbls)) != nil {
+            } else if xaBeA64RtDataKeepLblP(nm, liveLbls) != nil {
                 return xaBeA64ShakeRtDataLoop(xs.1, liveLbls, nil, true, nil, (it, accA))
             } else {
                 return xaBeA64ShakeRtDataLoop(xs.1, liveLbls, nil, nil, nil, acc)
@@ -1101,10 +1101,10 @@ private func xaBeA64StandaloneJitStubsLive(_ alts: Any?, _ fns: Any?, _ refM: An
         let edge = alts.0
         let orig = edge.0
         let alt = edge.1
-        let emitP = (!((xaSbHasP(orig, seen)) != nil) &&
-            (refM == nil || (xaSbHasP(orig, refM)) != nil) &&
-            (xaAirRtFindFn(fns, alt)) != nil &&
-            !((xaAirRtFindFn(fns, orig)) != nil))
+        let emitP = (!(xaSbHasP(orig, seen) != nil) &&
+            (refM == nil || xaSbHasP(orig, refM) != nil) &&
+            xaAirRtFindFn(fns, alt) != nil &&
+            !(xaAirRtFindFn(fns, orig) != nil))
         let next = (emitP != nil ? (["lbl", orig], (["b", alt], acc)) : acc)
         let seen1 = (emitP != nil ? xaSbPut(orig, true, seen) : seen)
         return xaBeA64StandaloneJitStubsLive(alts.1, fns, refM, seen1, next)
@@ -1142,10 +1142,10 @@ private func xaBeA64StandaloneJitStubsLiveM(_ alts: Any?, _ namesM: Any?, _ refM
         let edge = alts.0
         let orig = edge.0
         let alt = edge.1
-        let emitP = (!((xaSbHasP(orig, seen)) != nil) &&
-            (refM == nil || (xaSbHasP(orig, refM)) != nil) &&
-            (xaSbHasP(alt, namesM)) != nil &&
-            !((xaSbHasP(orig, namesM)) != nil))
+        let emitP = (!(xaSbHasP(orig, seen) != nil) &&
+            (refM == nil || xaSbHasP(orig, refM) != nil) &&
+            xaSbHasP(alt, namesM) != nil &&
+            !(xaSbHasP(orig, namesM) != nil))
         let next = (emitP != nil ? (["lbl", orig], (["b", alt], acc)) : acc)
         let seen1 = (emitP != nil ? xaSbPut(orig, true, seen) : seen)
         return xaBeA64StandaloneJitStubsLiveM(alts.1, namesM, refM, seen1, next)
@@ -1155,25 +1155,25 @@ private func xaBeA64StandaloneJitStubsLiveM(_ alts: Any?, _ namesM: Any?, _ refM
 /// Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`, filtered by `ref-m`.
 private func xaBeA64UnusedJitCliStubsLiveM(_ namesM: Any?, _ refM: Any?) -> Any? {
     let s0 = ({
-        if (!((xaSbHasP("rt_sandbox_worker_main", namesM)) != nil) &&
-            (refM == nil || (xaSbHasP("rt_sandbox_worker_main", refM)) != nil)) {
+        if (!(xaSbHasP("rt_sandbox_worker_main", namesM) != nil) &&
+            (refM == nil || xaSbHasP("rt_sandbox_worker_main", refM) != nil)) {
             return [["lbl", "rt_sandbox_worker_main"], ["movz", 0, 1, 0], ["movz", 8, 94, 0], ["svc", 0]]
         } else {
             return nil
         }
     }())
     let s1 = ({
-        if (!((xaSbHasP("rt_w2s_jit_cli_exec", namesM)) != nil) &&
-            !((xaSbHasP("rt_aot_jit_cli_exec", namesM)) != nil) &&
-            (refM == nil || (xaSbHasP("rt_w2s_jit_cli_exec", refM)) != nil)) {
+        if (!(xaSbHasP("rt_w2s_jit_cli_exec", namesM) != nil) &&
+            !(xaSbHasP("rt_aot_jit_cli_exec", namesM) != nil) &&
+            (refM == nil || xaSbHasP("rt_w2s_jit_cli_exec", refM) != nil)) {
             return (["lbl", "rt_w2s_jit_cli_exec"], (["movz", 0, 1, 0], (["movz", 8, 94, 0], (["svc", 0], s0))))
         } else {
             return s0
         }
     }())
     let s2 = ({
-        if (!((xaSbHasP("rt_w2s_jit_cli_cleanup", namesM)) != nil) &&
-            (refM == nil || (xaSbHasP("rt_w2s_jit_cli_cleanup", refM)) != nil)) {
+        if (!(xaSbHasP("rt_w2s_jit_cli_cleanup", namesM) != nil) &&
+            (refM == nil || xaSbHasP("rt_w2s_jit_cli_cleanup", refM) != nil)) {
             return (["lbl", "rt_w2s_jit_cli_cleanup"], (["ret"], s1))
         } else {
             return s1
@@ -1188,7 +1188,7 @@ private func xaBeA64BcloFilter(_ ks: Any?, _ bcloTbl: Any?, _ acc: Any?) -> Any?
     if ks == nil {
         return acc
     } else {
-        return xaBeA64BcloFilter(ks.1, bcloTbl, ((xaSbHasP(ks.0, bcloTbl)) != nil ? (ks.0, acc) : acc))
+        return xaBeA64BcloFilter(ks.1, bcloTbl, (xaSbHasP(ks.0, bcloTbl) != nil ? (ks.0, acc) : acc))
     }
 }
 
@@ -1251,30 +1251,30 @@ func xaBeA64FinishElfFromUserOpts(_ uChunks: Any?, _ topChunks: Any?, _ cmod0c: 
         }
     }())
     let rtRefs = (usesJitP != nil ? nil : xaBeA64AddBcloFlbls(bcloRefsF, bcloTbl, rtRefs0))
-    let shaniP = (usesJitP != nil || (xaSbHasP("rt_sha256_blocks_shani", rtRefs)) != nil)
-    let crc32cP = (usesJitP != nil || (xaSbHasP("rt_crc32c_hw", rtRefs)) != nil)
+    let shaniP = (usesJitP != nil || xaSbHasP("rt_sha256_blocks_shani", rtRefs) != nil)
+    let crc32cP = (usesJitP != nil || xaSbHasP("rt_crc32c_hw", rtRefs) != nil)
     let gcP = (usesJitP != nil ||
-        (xaSbHasP("rt_gc_entry", rtRefs)) != nil ||
+        xaSbHasP("rt_gc_entry", rtRefs) != nil ||
         (rawP != nil ? xaSbHasP("rt_gc_run", rtNamesM) : (xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_gc_run")) != nil) != nil)
     let tryP = (usesJitP != nil ||
-        (xaSbHasP("rt_b_xa_try", rtRefs)) != nil ||
-        (xaSbHasP("rt_try_catch", rtRefs)) != nil)
+        xaSbHasP("rt_b_xa_try", rtRefs) != nil ||
+        xaSbHasP("rt_try_catch", rtRefs) != nil)
     let catchP = (!(tryP != nil) &&
-        ((xaSbHasP("rt_catch_barrier", rtRefs)) != nil ||
-            (xaSbHasP("rt_unwind_return", rtRefs)) != nil ||
-            (xaSbHasP("rt_bad_ret", rtRefs)) != nil))
-    let cloneP = (usesJitP != nil || (xaSbHasP("rt_clone_thread", rtRefs)) != nil)
+        (xaSbHasP("rt_catch_barrier", rtRefs) != nil ||
+            xaSbHasP("rt_unwind_return", rtRefs) != nil ||
+            xaSbHasP("rt_bad_ret", rtRefs) != nil))
+    let cloneP = (usesJitP != nil || xaSbHasP("rt_clone_thread", rtRefs) != nil)
     let sbljP = (usesJitP != nil ||
         tryP != nil ||
-        (xaSbHasP("rt_sb_longjmp", rtRefs)) != nil ||
-        (xaSbHasP("rt_jit_invoke_tramp", rtRefs)) != nil)
+        xaSbHasP("rt_sb_longjmp", rtRefs) != nil ||
+        xaSbHasP("rt_jit_invoke_tramp", rtRefs) != nil)
     let tguardP = (usesJitP != nil ||
-        (xaSbHasP("rt_tail_guard", rtRefs)) != nil ||
-        (xaSbHasP("rt_tail_guard_chk", rtRefs)) != nil)
-    let cvecP = (usesJitP != nil || (xaSbHasP("rt_call_clo_vec", rtRefs)) != nil)
+        xaSbHasP("rt_tail_guard", rtRefs) != nil ||
+        xaSbHasP("rt_tail_guard_chk", rtRefs) != nil)
+    let cvecP = (usesJitP != nil || xaSbHasP("rt_call_clo_vec", rtRefs) != nil)
     let ddP = (usesJitP != nil ||
         (rawP != nil ? xaSbHasP("rt_b_cli_args", rtNamesM) : (xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_b_cli_args")) != nil) != nil ||
-        (xaAirRtInListP("rt_clo_cli_args", bcloRefsF)) != nil)
+        xaAirRtInListP("rt_clo_cli_args", bcloRefsF) != nil)
     let trampOnly = xaBeA64TrampolineIrShakenExt(
         cliMainP,
         ddP,
@@ -1319,7 +1319,7 @@ func xaBeA64FinishElfFromUserOpts(_ uChunks: Any?, _ topChunks: Any?, _ cmod0c: 
     let codeChunks = (pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, (initChunk, topChunks))))
     let liveLbls = (usesJitP != nil ? nil : xaBeA64CollectChunksRelLbls([pfxChunk, initChunk], rtRefs))
     let rtData = xaBeA64RtDataShaken(bcloRefsF, jitSyms, liveLbls)
-    let jitNoteP = (usesJitP != nil && (xaStrInListP("xa-jit-compile", xaExportNamesFor(modf))) != nil)
+    let jitNoteP = (usesJitP != nil && xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) != nil)
     return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP)
 }
 
@@ -1376,8 +1376,8 @@ private func xaBeA64ElfRtPlanExt(_ usesJitP: Any?, _ refs: Any?, _ uAll: Any?, _
         let linkMode = ("compact", alts)
         let raw = xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, linkMode, nil)
         let names = xaAirRtRformNamesMap(nth(1, raw), [:])
-        if ((xaSbHasP("rt_b_xa_jit_sandbox_isolated", names)) != nil &&
-            !((xaSbHasP("rt_sandbox_worker_main", names)) != nil)) {
+        if (xaSbHasP("rt_b_xa_jit_sandbox_isolated", names) != nil &&
+            !(xaSbHasP("rt_sandbox_worker_main", names) != nil)) {
             return xaAirRtShakenRawFromRefsOpts(
                 "aarch64",
                 refs,
@@ -2720,9 +2720,9 @@ func xaBeA64LeafSigOk2(_ params: Any?, _ retTy: Any?, _ ng: Any?, _ nf: Any?) ->
     } else {
         let fty = xaBeX64ParamFty(params.0)
         if fty == "f64" {
-            return (nf < 8 && (xaBeA64LeafSigOk2(params.1, retTy, ng, nf + 1)) != nil)
+            return (nf < 8 && xaBeA64LeafSigOk2(params.1, retTy, ng, nf + 1) != nil)
         } else if (xaBeX64LeafIntFtyP(fty) != nil || fty == "bool") {
-            return (ng < 8 && (xaBeA64LeafSigOk2(params.1, retTy, ng + 1, nf)) != nil)
+            return (ng < 8 && xaBeA64LeafSigOk2(params.1, retTy, ng + 1, nf) != nil)
         } else {
             return nil
         }
@@ -2737,7 +2737,7 @@ func xaBeA64LeafSigOkP(_ params: Any?, _ retTy: Any?, _ n: Any?) -> Any? {
 /// Share the architecture-independent AIR-L proof with x64: strict val/SSA
 /// shape, scalar allowlist, unique blocks and a greatest fixpoint for fixnum returns.
 func xaBeA64LeafAirOkP(_ fn: Any?, _ params: Any?, _ retTy: Any?) -> Any? {
-    return ((xaBeA64LeafSigOkP(params, retTy, 0)) != nil && (xaBeX64LeafAirOkP(fn, params, retTy)) != nil)
+    return (xaBeA64LeafSigOkP(params, retTy, 0) != nil && xaBeX64LeafAirOkP(fn, params, retTy) != nil)
 }
 
 /// Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params).
@@ -2778,7 +2778,7 @@ func xaBeA64LeafStripHead(_ xs: Any?, _ fixr: Any?, _ acc: Any?) -> Any? {
     let next = nth(1, xs)
     if (op == "tst-bm" &&
         ins == ["tst-bm", r, 0, 2] &&
-        (xaBeA64InListP(r, fixr)) != nil &&
+        xaBeA64InListP(r, fixr) != nil &&
         next.0 == "bcond" &&
         nth(1, next) == "ne") {
         return xaBeA64LeafStripHead(xs.1.1, fixr, acc)
@@ -2786,7 +2786,7 @@ func xaBeA64LeafStripHead(_ xs: Any?, _ fixr: Any?, _ acc: Any?) -> Any? {
         let new = xaBeX64LeafDropReg(r, fixr, nil)
         return xaBeA64LeafStripHead(
             xs.1,
-            ((xaBeA64InListP(nth(2, ins), fixr)) != nil ? (r, new) : new),
+            (xaBeA64InListP(nth(2, ins), fixr) != nil ? (r, new) : new),
             (ins, acc)
         )
     } else {
@@ -2822,7 +2822,7 @@ func xaBeA64LeafLabels(_ xs: Any?, _ i: Any?, _ lm: Any?, _ spellings: Any?) -> 
 func xaBeA64LeafCcMask(_ cc: Any?) -> Any? {
     if (cc == "eq" || cc == "ne") {
         return 4194304
-    } else if (xaBeA64InListP(cc, ["cs", "hs", "cc", "lo"])) != nil {
+    } else if xaBeA64InListP(cc, ["cs", "hs", "cc", "lo"]) != nil {
         return 2097152
     } else if (cc == "mi" || cc == "pl") {
         return 8388608
@@ -2848,8 +2848,8 @@ func xaBeA64LeafReadP(_ r: Any?, _ defs: Any?, _ zrP: Any?) -> Any? {
 /// Check the read operands of a whitelist entry, each identified by MIR position.
 func xaBeA64LeafReadsP(_ ins: Any?, _ positions: Any?, _ defs: Any?, _ zrP: Any?) -> Any? {
     return (positions == nil ||
-        ((xaBeA64LeafReadP(nth(positions.0, ins), defs, zrP)) != nil &&
-            (xaBeA64LeafReadsP(ins, positions.1, defs, zrP)) != nil))
+        (xaBeA64LeafReadP(nth(positions.0, ins), defs, zrP) != nil &&
+            xaBeA64LeafReadsP(ins, positions.1, defs, zrP) != nil))
 }
 
 /// Check one opcode's exact shape and operand positions, and generate its
@@ -2861,7 +2861,7 @@ func xaBeA64LeafTransfer(_ ins: Any?, _ defs: Any?, _ arity: Any?, _ reads: Any?
         (!(writeP != nil) || (numberp(dst) && dst >= 0 && dst <= 17)) &&
         cc >= 0 &&
         (cc & defs) == cc &&
-        (xaBeA64LeafReadsP(ins, reads, defs, zrP)) != nil) {
+        xaBeA64LeafReadsP(ins, reads, defs, zrP) != nil) {
         return defs | (flagsDef + ((writeP != nil ? 1 << dst : 0)))
     } else {
         return "fail"
@@ -2882,7 +2882,7 @@ func xaBeA64LeafFreadP(_ r: Any?, _ defs: Any?) -> Any? {
 func xaBeA64LeafFreadsP(_ ins: Any?, _ positions: Any?, _ defs: Any?) -> Any? {
     if positions == nil {
         return true
-    } else if (xaBeA64LeafFreadP(nth(positions.0, ins), defs)) != nil {
+    } else if xaBeA64LeafFreadP(nth(positions.0, ins), defs) != nil {
         return xaBeA64LeafFreadsP(ins, positions.1, defs)
     } else {
         return nil
@@ -2915,8 +2915,8 @@ func xaBeA64LeafFtransfer(_ ins: Any?, _ defs: Any?, _ arity: Any?, _ greads: An
         wOk != nil &&
         cc >= 0 &&
         (cc & defs) == cc &&
-        (xaBeA64LeafReadsP(ins, greads, defs, zrP)) != nil &&
-        (xaBeA64LeafFreadsP(ins, freads, defs)) != nil) {
+        xaBeA64LeafReadsP(ins, greads, defs, zrP) != nil &&
+        xaBeA64LeafFreadsP(ins, freads, defs) != nil) {
         return defs | (flagsDef + wBit)
     } else {
         return "fail"
@@ -2964,7 +2964,7 @@ func xaBeA64LeafMins(_ ins: Any?, _ defs: Any?) -> Any? {
         return xaBeA64LeafTransfer(
             ins,
             defs,
-            ((xaBeA64InListP(ins.0, ["tst-bm", "tst-bm0"])) != nil ? 4 : 3),
+            (xaBeA64InListP(ins.0, ["tst-bm", "tst-bm0"]) != nil ? 4 : 3),
             [1],
             nil,
             nil,
@@ -3101,7 +3101,7 @@ func xaBeA64LeafEmit(_ code: Any?, _ i: Any?, _ labels: Any?, _ seen: Any?, _ pf
                 return (["lbl", xaBeA64LeafLabel(pfx, i)], acc)
             } else if op == "b" {
                 return (["b", l], acc)
-            } else if (xaBeA64InListP(op, ["bcond", "bcond-far", "cbz", "cbnz", "cbz-far", "cbnz-far"])) != nil {
+            } else if xaBeA64InListP(op, ["bcond", "bcond-far", "cbz", "cbnz", "cbz-far", "cbnz-far"]) != nil {
                 return ([
                     ({
                         switch op {
@@ -3119,12 +3119,7 @@ func xaBeA64LeafEmit(_ code: Any?, _ i: Any?, _ labels: Any?, _ seen: Any?, _ pf
                     l
                 ], acc)
             } else if pos != nil {
-                return ([
-                    ((xaBeA64InListP(op, ["tbz", "tbz-far"])) != nil ? "tbz" : "tbnz"),
-                    nth(1, ins),
-                    nth(2, ins),
-                    l
-                ], acc)
+                return ([(xaBeA64InListP(op, ["tbz", "tbz-far"]) != nil ? "tbz" : "tbnz"), nth(1, ins), nth(2, ins), l], acc)
             } else if op == "ret" {
                 return (ins, ({
                     if (retTy == "i64" || retTy == "int") {
@@ -3164,7 +3159,7 @@ func xaBeA64LeafStripDbg(_ xs: Any?, _ acc: Any?) -> Any? {
     } else if (pairp(xs.0) &&
         xs.0.0 == "lbl" &&
         stringp(nth(1, xs.0)) &&
-        (xaDwPrefixP(nth(1, xs.0), "xdbg_")) != nil) {
+        xaDwPrefixP(nth(1, xs.0), "xdbg_") != nil) {
         return xaBeA64LeafStripDbg(xs.1, acc)
     } else {
         return xaBeA64LeafStripDbg(xs.1, (xs.0, acc))
@@ -3303,7 +3298,7 @@ func xaBeA64LeafCloneTry(_ d: Any?, _ flbl: Any?, _ idx: Any?) -> Any? {
     let rt = String(xaFfiExpRet(d))
     let hasF64 = (rt == "f64" || xaBeLeafHasF64P(ps) != nil)
     let okHdr = (pairp(hit) &&
-        (xaBeA64LeafSigOkP(ps, rt, 0)) != nil &&
+        xaBeA64LeafSigOkP(ps, rt, 0) != nil &&
         stringDowncase(String(xaAirFnName(hit.0))) == stringDowncase(String(xaFfiExpAlienFn(d))))
     if !(okHdr != nil) {
         return nil
@@ -3314,7 +3309,7 @@ func xaBeA64LeafCloneTry(_ d: Any?, _ flbl: Any?, _ idx: Any?) -> Any? {
         } else {
             return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt)
         }
-    } else if (xaBeX64LeafAirOkP(hit.0, ps, rt)) != nil {
+    } else if xaBeX64LeafAirOkP(hit.0, ps, rt) != nil {
         return xaBeA64LeafClone(hit.1, flbl, cSym, xaBeA64LeafFixRegs(ps, 0, nil), xaListLen(ps), rt)
     } else {
         return nil

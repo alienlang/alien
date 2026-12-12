@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 174 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4203,5 +4203,83 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
+}
+
+/// True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+[[nodiscard]] bool xa_air_v_fcmp_pred_ok_p(auto pred) {
+  const auto p = al_string_downcase(al_str(pred));
+  return (al_equal(p, "eq") ||
+    al_equal(p, "ne") ||
+    al_equal(p, "lt") ||
+    al_equal(p, "le") ||
+    al_equal(p, "gt") ||
+    al_equal(p, "ge") ||
+    al_equal(p, "oeq") ||
+    al_equal(p, "one") ||
+    al_equal(p, "olt") ||
+    al_equal(p, "ole") ||
+    al_equal(p, "ogt") ||
+    al_equal(p, "oge") ||
+    al_equal(p, "ueq") ||
+    al_equal(p, "une") ||
+    al_equal(p, "ult") ||
+    al_equal(p, "ule") ||
+    al_equal(p, "ugt") ||
+    al_equal(p, "uge") ||
+    al_equal(p, "ord") ||
+    al_equal(p, "uno") ||
+    al_equal(p, "==") ||
+    al_equal(p, "!=") ||
+    al_equal(p, "<") ||
+    al_equal(p, "<=") ||
+    al_equal(p, ">") ||
+    al_equal(p, ">="));
+}
+
+/// Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
+[[nodiscard]] AlVal xa_air_v_check_idx_tail(auto rem, auto has_val_p, auto valtbl, auto fn_name, auto blk_name, auto src, auto opstr, auto errs) {
+  const auto nrem = xa_list_len(rem);
+  const auto has_sc = (nrem >= (al_truthy(has_val_p) ? int64_t{4} : int64_t{3}));
+  const auto has_off = (nrem >= (al_truthy(has_val_p) ? int64_t{5} : int64_t{4}));
+  const auto sty = al_if(al_truthy(has_sc), [&]() { return xa_air_v_op_type(al_nth(int64_t{2}, rem), valtbl); }, [&]() { return nullptr; });
+  const auto oty = al_if(al_truthy(has_off), [&]() { return xa_air_v_op_type(al_nth(int64_t{3}, rem), valtbl); }, [&]() { return nullptr; });
+  const auto e1 = al_if(((!al_truthy(has_sc)) || ((!al_is_null(sty)) && al_truthy(xa_air_v_type_is_p(sty, "i64")))), [&]() { return errs; }, [&]() { return xa_air_v_push_err(errs, fn_name, blk_name, src, al_cat(opstr, " scale must be i64")); });
+  if ((!al_truthy(has_off)) || ((!al_is_null(oty)) && al_truthy(xa_air_v_type_is_p(oty, "i64")))) {
+    return e1;
+  } else {
+    return xa_air_v_push_err(e1, fn_name, blk_name, src, al_cat(opstr, " offset must be i64"));
+  }
+}
+
+/// Reject writes or atomic RMWs targeting static read-only `(data ...)` in unprivileged AIR modules.
+[[nodiscard]] AlVal xa_air_v_check_mut_base(auto base_op, auto priv_p, auto fn_name, auto blk_name, auto src, auto opstr, auto errs) {
+  if (al_is_null(priv_p) && al_eq(xa_air_v_op_tag(base_op), al_sym("imm-data"))) {
+    return xa_air_v_push_err(
+      errs,
+      fn_name,
+      blk_name,
+      src,
+      al_cat(opstr, " illegal on immutable static data base")
+    );
+  } else {
+    return errs;
+  }
+}
+
+/// Check typing of `l.fcmp` (valid IEEE-754 predicate, 1 b1 dst, matching float operands).
+[[nodiscard]] AlVal xa_air_v_check_fcmp(auto args, auto ndsts, auto d0ty, auto valtbl, auto fn_name, auto blk_name, auto src, auto errs) {
+  const auto has_p = (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")));
+  const auto rem = al_if(al_truthy(has_p), [&]() { return al_tail(args); }, [&]() { return args; });
+  const auto a0ty = al_if(al_is_pair(rem), [&]() { return xa_air_v_op_type(al_nth(int64_t{0}, rem), valtbl); }, [&]() { return nullptr; });
+  const auto a1ty = al_if((al_is_pair(rem) && al_is_pair(al_tail(rem))), [&]() { return xa_air_v_op_type(al_nth(int64_t{1}, rem), valtbl); }, [&]() { return nullptr; });
+  const auto e0 = al_if(((!al_truthy(has_p)) || xa_air_v_fcmp_pred_ok_p(xa_air_v_op_arg1(al_head(args)))), [&]() { return errs; }, [&]() { return xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fcmp unknown predicate"); });
+  const auto e1 = al_if(((ndsts == int64_t{1}) && al_truthy(xa_air_v_type_is_p(d0ty, "b1"))), [&]() { return e0; }, [&]() { return xa_air_v_push_err(e0, fn_name, blk_name, src, "l.fcmp must produce 1 b1 dst"); });
+  if (al_truthy(xa_air_v_float_type_p(a0ty)) &&
+    al_truthy(xa_air_v_float_type_p(a1ty)) &&
+    al_truthy(xa_air_type_eq_p(a0ty, a1ty))) {
+    return e1;
+  } else {
+    return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.fcmp expects matching float operands");
+  }
 }
 

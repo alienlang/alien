@@ -4403,10 +4403,16 @@ function xaWordU64EmitUdiv(lop, oa, ob, dst, st) {
     return xaWordU64BoxTo(head(rr), dst, null, null, tail(rr));
   } else {
     const src = xaAirH2lStSrc(st);
-    const brt = xaAirH2lEnsureTypeTrapBlk("div0", src, st);
-    const st1 = xaAirH2lWordGuard("l.ne", [ob, [sym("imm-i"), 0n]], head(brt), src, tail(brt));
-    const st2 = xaAirH2lFinishLocalTrapBlk("div0", head(brt), src, st1);
-    const rr = xaAirH2lEmitFresh("i64", lop, [oa, ob], st2);
+    const nz = xaAirH2lEmitFresh("b1", "l.ne", [ob, [sym("imm-i"), 0n]], st);
+    const bro = xaAirH2lFreshBlk(tail(nz));
+    const brt = xaAirH2lEnsureTypeTrapBlk("div0", src, tail(bro));
+    const st1 = (() => {
+      const __th_1 = tail(brt);
+      const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(nz), head(bro), null, head(brt), null, src), __th_1);
+      const __th_3 = xaAirH2lFinishLocalTrapBlk("div0", head(brt), src, __th_2);
+      return xaAirH2lOpenBlk(head(bro), null, null, __th_3);
+    })();
+    const rr = xaAirH2lEmitFresh("i64", lop, [oa, ob], st1);
     return xaWordU64BoxTo(head(rr), dst, null, null, tail(rr));
   }
 }

@@ -7594,7 +7594,10 @@ def xa_be_wasm_root_insts(insts, i, n, dm, acc):
             "rt_alloc_slow",
             cons("rt_alloc", cons("rt_gc_run", cons("rt_wasm_alloc_fill", cons("rt_rem_slot", a0))))
         ) if al_equal(op, "l.alloc.fill") else (cons("rt_rem_slot", a0) if al_equal(op, "l.store.wb") else ((
-            cons("rt_alloc_clo", cons("rt_alloc_slow", cons("rt_gc_run", cons("rt_err_arity_clo", a0))))
+            cons(
+                "rt_alloc_clo",
+                cons("rt_rem_slot", cons("rt_alloc_slow", cons("rt_gc_run", cons("rt_err_arity_clo", a0))))
+            )
             if (xa_list_len(args) > 1)
             else cons("rt_err_arity_clo", a0)
         ) if al_equal(op, "h.clo.new") else (cons("rt_err_notfn", cons("rt_err_arity_clo", a0)) if (al_equal(op, "call.clo") or al_equal(op, "h.mv.call")) else (cons("rt_div_zero", a0) if (al_equal(op, "l.sdiv") or

@@ -3372,7 +3372,7 @@ pub fn xa_word_u64_peel_clean_insts(insts: Val, i: Val, n: Val) -> Val {
             (op == "h.catch.enter") ||
             (op == "h.catch.exit") ||
             (op == "h.case") ||
-            (!((xa_air_v_get_attr(xa_air_inst_attrs(ins), "wproof")).is_none())) ||
+            (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "wproof")).is_none()) ||
             ((xa_air_h2l_mark_inst_blkrefs(args, HashMap::new())).len() > 0)) {
             None
         } else {
@@ -3454,7 +3454,7 @@ pub fn xa_word_u64_peel_param_ok(edges: Val, j: Val, pnm: Val, valtbl: Val, bloc
         let tg = xa_air_v_op_tag(a);
         if a.is_none() {
             None
-        } else if (!((xa_word_u64_const_canon(a, valtbl, blocks, dkmap)).is_none())) {
+        } else if (!(xa_word_u64_const_canon(a, valtbl, blocks, dkmap)).is_none()) {
             xa_word_u64_peel_param_ok(tail(edges), j, pnm, valtbl, blocks, dkmap, saw_prod)
         } else if (al_eq(tg, sym("var")) && (xa_air_v_op_arg1(a) == pnm)) {
             xa_word_u64_peel_param_ok(tail(edges), j, pnm, valtbl, blocks, dkmap, saw_prod)
@@ -3898,7 +3898,7 @@ pub fn xa_word_u64_cons_kind(op: Val, args: Val, dsts: Val, attrs: Val, valtbl: 
     } else {
         let cn = xa_air_v_op_arg1(head(args)).to_string();
         let n = xa_list_len(args);
-        let has_d = (pairp(dsts) && (tail(dsts).is_none() && (!((nth(0, head(dsts))).is_none()))));
+        let has_d = (pairp(dsts) && (tail(dsts).is_none() && (!(nth(0, head(dsts))).is_none())));
         if (al_truthy(&(has_d)) &&
             al_truthy(&(xa_word_u64_rt1_p(cn))) &&
             (n == 2) &&
@@ -4841,10 +4841,16 @@ pub fn xa_word_u64_emit_udiv(lop: Val, oa: Val, ob: Val, dst: Val, st: Val) -> V
         xa_word_u64_box_to(head(rr), dst, None, None, tail(rr))
     } else {
         let src = xa_air_h2l_st_src(st);
-        let brt = xa_air_h2l_ensure_type_trap_blk("div0", src, st);
-        let st1 = xa_air_h2l_word_guard("l.ne", vec![ob, vec![sym("imm-i"), 0]], head(brt), src, tail(brt));
-        let st2 = xa_air_h2l_finish_local_trap_blk("div0", head(brt), src, st1);
-        let rr = xa_air_h2l_emit_fresh("i64", lop, vec![oa, ob], st2);
+        let nz = xa_air_h2l_emit_fresh("b1", "l.ne", vec![ob, vec![sym("imm-i"), 0]], st);
+        let bro = xa_air_h2l_fresh_blk(tail(nz));
+        let brt = xa_air_h2l_ensure_type_trap_blk("div0", src, tail(bro));
+        let st1 = {
+            let __th_1 = tail(brt);
+            let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(nz), head(bro), None, head(brt), None, src), __th_1);
+            let __th_3 = xa_air_h2l_finish_local_trap_blk("div0", head(brt), src, __th_2);
+            xa_air_h2l_open_blk(head(bro), None, None, __th_3)
+        };
+        let rr = xa_air_h2l_emit_fresh("i64", lop, vec![oa, ob], st1);
         xa_word_u64_box_to(head(rr), dst, None, None, tail(rr))
     }
 }

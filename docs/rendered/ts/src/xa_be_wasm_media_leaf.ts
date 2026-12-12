@@ -6697,7 +6697,7 @@ function xaBeWasmVlhCommit(cks: unknown, cands: unknown, ivSym: unknown, limOp: 
     const e = (cands.get(head(cks)) ?? null);
     const lo = nth(3n, e);
     const hi = nth(4n, e);
-    if (((hi > lo) && ((hi - lo) <= 4096n))) {
+    if (((hi > lo) && ((hi - lo) <= 4096n) && (lo >= -2147483648n) && (hi <= 2147483647n))) {
       return xaBeWasmVlhCommit(tail(cks), cands, ivSym, limOp, step, inclP, xaBeWasmVlhAddKeys(nth(5n, e), skip), cons([nth(0n, e), ivSym, limOp, nth(1n, e), nth(2n, e), step, lo, hi, inclP], specs));
     } else {
       return xaBeWasmVlhCommit(tail(cks), cands, ivSym, limOp, step, inclP, skip, specs);

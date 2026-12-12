@@ -5068,10 +5068,16 @@ xa_word_u64_emit_udiv(Lop, Oa, Ob, Dst, St) ->
             xa_word_u64_box_to(al_car(Rr), Dst, nil, nil, al_cdr(Rr));
         false ->
             Src = xa_air_h2l_st_src(St),
-            Brt = xa_air_h2l_ensure_type_trap_blk("div0", Src, St),
-            St1 = xa_air_h2l_word_guard("l.ne", [Ob, ['imm-i', 0]], al_car(Brt), Src, al_cdr(Brt)),
-            St2 = xa_air_h2l_finish_local_trap_blk("div0", al_car(Brt), Src, St1),
-            Rr_1 = xa_air_h2l_emit_fresh("i64", Lop, [Oa, Ob], St2),
+            Nz = xa_air_h2l_emit_fresh("b1", "l.ne", [Ob, ['imm-i', 0]], St),
+            Bro = xa_air_h2l_fresh_blk(al_cdr(Nz)),
+            Brt = xa_air_h2l_ensure_type_trap_blk("div0", Src, al_cdr(Bro)),
+            St1 = begin
+                _Th1 = al_cdr(Brt),
+                _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Nz), al_car(Bro), nil, al_car(Brt), nil, Src), _Th1),
+                _Th3 = xa_air_h2l_finish_local_trap_blk("div0", al_car(Brt), Src, _Th2),
+                xa_air_h2l_open_blk(al_car(Bro), nil, nil, _Th3)
+            end,
+            Rr_1 = xa_air_h2l_emit_fresh("i64", Lop, [Oa, Ob], St1),
             xa_word_u64_box_to(al_car(Rr_1), Dst, nil, nil, al_cdr(Rr_1))
     end.
 

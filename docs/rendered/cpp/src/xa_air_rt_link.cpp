@@ -1895,7 +1895,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }(), acc);
   } else if (al_equal(op, "h.clo.new")) {
-    const auto acc1 = al_if((xa_list_len(args) > int64_t{1}), [&]() { return al_cons("rt_alloc_clo", acc); }, [&]() { return acc; });
+    const auto acc1 = al_if((xa_list_len(args) > int64_t{1}), [&]() { return al_cons("rt_alloc_clo", al_cons("rt_rem_slot", acc)); }, [&]() { return acc; });
     return xa_air_rt_shake_add_clo_ref(xa_air_v_callee_name(args), acc1);
   } else if (al_equal(op, "h.const") || al_equal(op, "l.const")) {
     if (al_is_pair(args)) {

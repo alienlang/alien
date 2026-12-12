@@ -1865,11 +1865,20 @@ export function xaAirVCheckInstTypingMem(inst: unknown, valtbl: unknown, blocks:
         ? e2
         : xaAirVPushErr(e2, fnName, blkName, src, "l.loadx base must be val or ptr")
     );
-    if (((!(ity === null)) && al_truthy(xaAirVTypeIsP(ity, "i64")))) {
-      return e3;
-    } else {
-      return xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64");
-    }
+    return xaAirVCheckIdxTail(
+      rem,
+      null,
+      valtbl,
+      fnName,
+      blkName,
+      src,
+      "l.loadx",
+      (
+        ((!(ity === null)) && al_truthy(xaAirVTypeIsP(ity, "i64")))
+          ? e3
+          : xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64")
+      )
+    );
   } else if ((al_equal(opstr, "l.store") ||
     al_equal(opstr, "l.store.vol") ||
     al_equal(opstr, "l.store.rel") ||
@@ -1877,7 +1886,8 @@ export function xaAirVCheckInstTypingMem(inst: unknown, valtbl: unknown, blocks:
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : null);
     const rem = (al_truthy(hasTy) ? tail(args) : args);
-    const bty = (pairp(rem) ? xaAirVOpType(head(rem), valtbl) : null);
+    const bop = (pairp(rem) ? head(rem) : null);
+    const bty = (pairp(rem) ? xaAirVOpType(bop, valtbl) : null);
     const oty = ((pairp(rem) && pairp(tail(rem))) ? xaAirVOpType(nth(1n, rem), valtbl) : null);
     const vop = ((pairp(rem) && pairp(tail(tail(rem)))) ? nth(2n, rem) : null);
     const vty = xaAirVOpType(vop, valtbl);
@@ -1897,10 +1907,18 @@ export function xaAirVCheckInstTypingMem(inst: unknown, valtbl: unknown, blocks:
         ? e2
         : xaAirVPushErr(e2, fnName, blkName, src, (opstr + " offset must be i64"))
     );
-    const e4 = (
-      ((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))
-        ? e3
-        : xaAirVPushErr(e3, fnName, blkName, src, (opstr + " stored value mismatches imm-type"))
+    const e4 = xaAirVCheckMutBase(
+      bop,
+      privP,
+      fnName,
+      blkName,
+      src,
+      opstr,
+      (
+        ((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))
+          ? e3
+          : xaAirVPushErr(e3, fnName, blkName, src, (opstr + " stored value mismatches imm-type"))
+      )
     );
     if ((al_truthy(xaAirVTypeIsP(mty, "val")) && (!(al_truthy(xaAirVOpIsValP(vop, valtbl, dataMap)))))) {
       return xaAirVPushErr(e4, fnName, blkName, src, (opstr + " val store requires tagged val operand"));
@@ -1911,7 +1929,8 @@ export function xaAirVCheckInstTypingMem(inst: unknown, valtbl: unknown, blocks:
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : null);
     const rem = (al_truthy(hasTy) ? tail(args) : args);
-    const bty = (pairp(rem) ? xaAirVOpType(head(rem), valtbl) : null);
+    const bop = (pairp(rem) ? head(rem) : null);
+    const bty = (pairp(rem) ? xaAirVOpType(bop, valtbl) : null);
     const ity = ((pairp(rem) && pairp(tail(rem))) ? xaAirVOpType(nth(1n, rem), valtbl) : null);
     const vop = (pairp(rem) ? head(reverse(rem)) : null);
     const vty = xaAirVOpType(vop, valtbl);
@@ -1922,15 +1941,32 @@ export function xaAirVCheckInstTypingMem(inst: unknown, valtbl: unknown, blocks:
         ? e1
         : xaAirVPushErr(e1, fnName, blkName, src, "l.storex base must be val or ptr")
     );
-    const e3 = (
-      ((!(ity === null)) && al_truthy(xaAirVTypeIsP(ity, "i64")))
-        ? e2
-        : xaAirVPushErr(e2, fnName, blkName, src, "l.storex index must be i64")
+    const e3 = xaAirVCheckIdxTail(
+      rem,
+      true,
+      valtbl,
+      fnName,
+      blkName,
+      src,
+      "l.storex",
+      (
+        ((!(ity === null)) && al_truthy(xaAirVTypeIsP(ity, "i64")))
+          ? e2
+          : xaAirVPushErr(e2, fnName, blkName, src, "l.storex index must be i64")
+      )
     );
-    const e4 = (
-      ((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))
-        ? e3
-        : xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type")
+    const e4 = xaAirVCheckMutBase(
+      bop,
+      privP,
+      fnName,
+      blkName,
+      src,
+      "l.storex",
+      (
+        ((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))
+          ? e3
+          : xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type")
+      )
     );
     if ((al_truthy(xaAirVTypeIsP(mty, "val")) && (!(al_truthy(xaAirVOpIsValP(vop, valtbl, dataMap)))))) {
       return xaAirVPushErr(e4, fnName, blkName, src, "l.storex val store requires tagged val operand");
@@ -2402,21 +2438,7 @@ export function xaAirVCheckInstTypingCmp(inst: unknown, valtbl: unknown, blocks:
     );
     return xaAirVCheckAllArgsIntOrPtr(args, valtbl, fnName, blkName, src, opstr, e1);
   } else if (al_equal(opstr, "l.fcmp")) {
-    const rem = ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))) ? tail(args) : args);
-    const a0ty = (pairp(rem) ? xaAirVOpType(nth(0n, rem), valtbl) : null);
-    const a1ty = ((pairp(rem) && pairp(tail(rem))) ? xaAirVOpType(nth(1n, rem), valtbl) : null);
-    const e1 = (
-      ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "b1")))
-        ? errs
-        : xaAirVPushErr(errs, fnName, blkName, src, "l.fcmp must produce 1 b1 dst")
-    );
-    if ((al_truthy(xaAirVFloatTypeP(a0ty)) &&
-      al_truthy(xaAirVFloatTypeP(a1ty)) &&
-      al_truthy(xaAirTypeEqP(a0ty, a1ty)))) {
-      return e1;
-    } else {
-      return xaAirVPushErr(e1, fnName, blkName, src, "l.fcmp expects matching float operands");
-    }
+    return xaAirVCheckFcmp(args, ndsts, d0ty, valtbl, fnName, blkName, src, errs);
   } else if (al_equal(opstr, "l.select")) {
     const cty = (pairp(args) ? xaAirVOpType(nth(0n, args), valtbl) : null);
     const t1 = ((pairp(args) && pairp(tail(args))) ? xaAirVOpType(nth(1n, args), valtbl) : null);
@@ -2508,14 +2530,15 @@ export function xaAirVCheckInstTypingCmp(inst: unknown, valtbl: unknown, blocks:
         ? e2
         : xaAirVPushErr(e2, fnName, blkName, src, "l.cas offset must be i64")
     );
+    const e3b = xaAirVCheckMutBase((pairp(rem) ? nth(0n, rem) : null), privP, fnName, blkName, src, "l.cas", e3);
     if (((!(mty === null)) &&
       (!(oldty === null)) &&
       (!(newty === null)) &&
       al_truthy(xaAirTypeEqP(oldty, mty)) &&
       al_truthy(xaAirTypeEqP(newty, mty)))) {
-      return e3;
+      return e3b;
     } else {
-      return xaAirVPushErr(e3, fnName, blkName, src, "l.cas old/new types must match imm-type");
+      return xaAirVPushErr(e3b, fnName, blkName, src, "l.cas old/new types must match imm-type");
     }
   } else if ((al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd"))) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
@@ -2540,10 +2563,11 @@ export function xaAirVCheckInstTypingCmp(inst: unknown, valtbl: unknown, blocks:
         ? e2
         : xaAirVPushErr(e2, fnName, blkName, src, (opstr + " offset must be i64"))
     );
+    const e3b = xaAirVCheckMutBase((pairp(rem) ? nth(0n, rem) : null), privP, fnName, blkName, src, opstr, e3);
     if (((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))) {
-      return e3;
+      return e3b;
     } else {
-      return xaAirVPushErr(e3, fnName, blkName, src, (opstr + " value must match imm-type"));
+      return xaAirVPushErr(e3b, fnName, blkName, src, (opstr + " value must match imm-type"));
     }
   } else {
     return errs;
@@ -2970,10 +2994,11 @@ export function xaAirVCheckInstTypingVecA(inst: unknown, valtbl: unknown, blocks
         ? e2
         : xaAirVPushErr(e2, fnName, blkName, src, "v.store offset must be i64")
     );
+    const e3b = xaAirVCheckMutBase((pairp(rem) ? nth(0n, rem) : null), privP, fnName, blkName, src, "v.store", e3);
     if ((al_truthy(xaAirVVecTypeP(vty)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))) {
-      return e3;
+      return e3b;
     } else {
-      return xaAirVPushErr(e3, fnName, blkName, src, "v.store value must be vec matching imm-type");
+      return xaAirVPushErr(e3b, fnName, blkName, src, "v.store value must be vec matching imm-type");
     }
   } else if ((al_equal(opstr, "v.add") ||
     al_equal(opstr, "v.sub") ||

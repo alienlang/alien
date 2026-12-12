@@ -2490,7 +2490,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Memory loads, stores, and write-barrier stores.
-[[nodiscard]] AlVal xa_air_v_check_inst_typing_mem(auto inst, auto valtbl, auto blocks, auto data_map, [[maybe_unused]] auto fn_map, [[maybe_unused]] auto priv_p, auto fn_name, auto blk_name, auto errs) {
+[[nodiscard]] AlVal xa_air_v_check_inst_typing_mem(auto inst, auto valtbl, auto blocks, auto data_map, [[maybe_unused]] auto fn_map, auto priv_p, auto fn_name, auto blk_name, auto errs) {
   const auto opstr = al_str(xa_air_inst_op(inst));
   const auto args = xa_air_inst_args(inst);
   const auto dsts = xa_air_inst_dsts(inst);
@@ -2566,11 +2566,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.loadx base must be val or ptr");
       }
     }();
-    if ((!al_is_null(ity)) && al_truthy(xa_air_v_type_is_p(ity, "i64"))) {
-      return e3;
-    } else {
-      return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64");
-    }
+    return xa_air_v_check_idx_tail(
+      rem,
+      nullptr,
+      valtbl,
+      fn_name,
+      blk_name,
+      src,
+      "l.loadx",
+      al_if(((!al_is_null(ity)) && al_truthy(xa_air_v_type_is_p(ity, "i64"))), [&]() { return e3; }, [&]() { return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64"); })
+    );
   } else if (al_equal(opstr, "l.store") ||
     al_equal(opstr, "l.store.vol") ||
     al_equal(opstr, "l.store.rel") ||
@@ -2578,7 +2583,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto has_ty = (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-type")));
     const auto mty = al_if(al_truthy(has_ty), [&]() { return xa_air_v_op_arg1(al_head(args)); }, [&]() { return nullptr; });
     const auto rem = al_if(al_truthy(has_ty), [&]() { return al_tail(args); }, [&]() { return args; });
-    const auto bty = al_if(al_is_pair(rem), [&]() { return xa_air_v_op_type(al_head(rem), valtbl); }, [&]() { return nullptr; });
+    const auto bop = al_if(al_is_pair(rem), [&]() { return al_head(rem); }, [&]() { return nullptr; });
+    const auto bty = al_if(al_is_pair(rem), [&]() { return xa_air_v_op_type(bop, valtbl); }, [&]() { return nullptr; });
     const auto oty = al_if((al_is_pair(rem) && al_is_pair(al_tail(rem))), [&]() { return xa_air_v_op_type(al_nth(int64_t{1}, rem), valtbl); }, [&]() { return nullptr; });
     const auto vop = al_if((al_is_pair(rem) && al_is_pair(al_tail(al_tail(rem)))), [&]() { return al_nth(int64_t{2}, rem); }, [&]() { return nullptr; });
     const auto vty = xa_air_v_op_type(vop, valtbl);
@@ -2592,19 +2598,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto e3 = al_if(((!al_is_null(oty)) && al_truthy(xa_air_v_type_is_p(oty, "i64"))), [&]() { return e2; }, [&]() { return xa_air_v_push_err(e2, fn_name, blk_name, src, al_cat(opstr, " offset must be i64")); });
-    const auto e4 = [&]() -> AlVal {
-      if ((!al_is_null(vty)) && (al_is_null(mty) || al_truthy(xa_air_type_eq_p(vty, mty)))) {
-        return e3;
-      } else {
-        return xa_air_v_push_err(
-          e3,
-          fn_name,
-          blk_name,
-          src,
-          al_cat(opstr, " stored value mismatches imm-type")
-        );
-      }
-    }();
+    const auto e4 = xa_air_v_check_mut_base(
+      bop,
+      priv_p,
+      fn_name,
+      blk_name,
+      src,
+      opstr,
+      [&]() -> AlVal {
+        if ((!al_is_null(vty)) && (al_is_null(mty) || al_truthy(xa_air_type_eq_p(vty, mty)))) {
+          return e3;
+        } else {
+          return xa_air_v_push_err(
+            e3,
+            fn_name,
+            blk_name,
+            src,
+            al_cat(opstr, " stored value mismatches imm-type")
+          );
+        }
+      }()
+    );
     if (al_truthy(xa_air_v_type_is_p(mty, "val")) &&
       (!(al_truthy(xa_air_v_op_is_val_p(vop, valtbl, data_map))))) {
       return xa_air_v_push_err(
@@ -2621,7 +2635,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto has_ty = (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-type")));
     const auto mty = al_if(al_truthy(has_ty), [&]() { return xa_air_v_op_arg1(al_head(args)); }, [&]() { return nullptr; });
     const auto rem = al_if(al_truthy(has_ty), [&]() { return al_tail(args); }, [&]() { return args; });
-    const auto bty = al_if(al_is_pair(rem), [&]() { return xa_air_v_op_type(al_head(rem), valtbl); }, [&]() { return nullptr; });
+    const auto bop = al_if(al_is_pair(rem), [&]() { return al_head(rem); }, [&]() { return nullptr; });
+    const auto bty = al_if(al_is_pair(rem), [&]() { return xa_air_v_op_type(bop, valtbl); }, [&]() { return nullptr; });
     const auto ity = al_if((al_is_pair(rem) && al_is_pair(al_tail(rem))), [&]() { return xa_air_v_op_type(al_nth(int64_t{1}, rem), valtbl); }, [&]() { return nullptr; });
     const auto vop = al_if(al_is_pair(rem), [&]() { return al_head(al_reverse(rem)); }, [&]() { return nullptr; });
     const auto vty = xa_air_v_op_type(vop, valtbl);
@@ -2634,20 +2649,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.storex base must be val or ptr");
       }
     }();
-    const auto e3 = al_if(((!al_is_null(ity)) && al_truthy(xa_air_v_type_is_p(ity, "i64"))), [&]() { return e2; }, [&]() { return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.storex index must be i64"); });
-    const auto e4 = [&]() -> AlVal {
-      if ((!al_is_null(vty)) && (al_is_null(mty) || al_truthy(xa_air_type_eq_p(vty, mty)))) {
-        return e3;
-      } else {
-        return xa_air_v_push_err(
-          e3,
-          fn_name,
-          blk_name,
-          src,
-          "l.storex stored value mismatches imm-type"
-        );
-      }
-    }();
+    const auto e3 = xa_air_v_check_idx_tail(
+      rem,
+      true,
+      valtbl,
+      fn_name,
+      blk_name,
+      src,
+      "l.storex",
+      al_if(((!al_is_null(ity)) && al_truthy(xa_air_v_type_is_p(ity, "i64"))), [&]() { return e2; }, [&]() { return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.storex index must be i64"); })
+    );
+    const auto e4 = xa_air_v_check_mut_base(
+      bop,
+      priv_p,
+      fn_name,
+      blk_name,
+      src,
+      "l.storex",
+      [&]() -> AlVal {
+        if ((!al_is_null(vty)) && (al_is_null(mty) || al_truthy(xa_air_type_eq_p(vty, mty)))) {
+          return e3;
+        } else {
+          return xa_air_v_push_err(
+            e3,
+            fn_name,
+            blk_name,
+            src,
+            "l.storex stored value mismatches imm-type"
+          );
+        }
+      }()
+    );
     if (al_truthy(xa_air_v_type_is_p(mty, "val")) &&
       (!(al_truthy(xa_air_v_op_is_val_p(vop, valtbl, data_map))))) {
       return xa_air_v_push_err(
@@ -3056,7 +3088,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Comparisons, float arithmetic, conversions, and atomic compare-exchange ops.
-[[nodiscard]] AlVal xa_air_v_check_inst_typing_cmp(auto inst, auto valtbl, [[maybe_unused]] auto blocks, [[maybe_unused]] auto data_map, [[maybe_unused]] auto fn_map, [[maybe_unused]] auto priv_p, auto fn_name, auto blk_name, auto errs) {
+[[nodiscard]] AlVal xa_air_v_check_inst_typing_cmp(auto inst, auto valtbl, [[maybe_unused]] auto blocks, [[maybe_unused]] auto data_map, [[maybe_unused]] auto fn_map, auto priv_p, auto fn_name, auto blk_name, auto errs) {
   const auto opstr = al_str(xa_air_inst_op(inst));
   const auto args = xa_air_inst_args(inst);
   const auto dsts = xa_air_inst_dsts(inst);
@@ -3076,17 +3108,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto e1 = al_if(((ndsts == int64_t{1}) && al_truthy(xa_air_v_type_is_p(d0ty, "b1"))), [&]() { return errs; }, [&]() { return xa_air_v_push_err(errs, fn_name, blk_name, src, al_cat(opstr, " must produce 1 b1 dst")); });
     return xa_air_v_check_all_args_int_or_ptr(args, valtbl, fn_name, blk_name, src, opstr, e1);
   } else if (al_equal(opstr, "l.fcmp")) {
-    const auto rem = al_if((al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym"))), [&]() { return al_tail(args); }, [&]() { return args; });
-    const auto a0ty = al_if(al_is_pair(rem), [&]() { return xa_air_v_op_type(al_nth(int64_t{0}, rem), valtbl); }, [&]() { return nullptr; });
-    const auto a1ty = al_if((al_is_pair(rem) && al_is_pair(al_tail(rem))), [&]() { return xa_air_v_op_type(al_nth(int64_t{1}, rem), valtbl); }, [&]() { return nullptr; });
-    const auto e1 = al_if(((ndsts == int64_t{1}) && al_truthy(xa_air_v_type_is_p(d0ty, "b1"))), [&]() { return errs; }, [&]() { return xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fcmp must produce 1 b1 dst"); });
-    if (al_truthy(xa_air_v_float_type_p(a0ty)) &&
-      al_truthy(xa_air_v_float_type_p(a1ty)) &&
-      al_truthy(xa_air_type_eq_p(a0ty, a1ty))) {
-      return e1;
-    } else {
-      return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.fcmp expects matching float operands");
-    }
+    return xa_air_v_check_fcmp(args, ndsts, d0ty, valtbl, fn_name, blk_name, src, errs);
   } else if (al_equal(opstr, "l.select")) {
     const auto cty = al_if(al_is_pair(args), [&]() { return xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl); }, [&]() { return nullptr; });
     const auto t1 = al_if((al_is_pair(args) && al_is_pair(al_tail(args))), [&]() { return xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl); }, [&]() { return nullptr; });
@@ -3168,14 +3190,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto e3 = al_if(((!al_is_null(oty)) && al_truthy(xa_air_v_type_is_p(oty, "i64"))), [&]() { return e2; }, [&]() { return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.cas offset must be i64"); });
+    const auto e3b = xa_air_v_check_mut_base(
+      al_if(al_is_pair(rem), [&]() { return al_nth(int64_t{0}, rem); }, [&]() { return nullptr; }),
+      priv_p,
+      fn_name,
+      blk_name,
+      src,
+      "l.cas",
+      e3
+    );
     if ((!al_is_null(mty)) &&
       (!al_is_null(oldty)) &&
       (!al_is_null(newty)) &&
       al_truthy(xa_air_type_eq_p(oldty, mty)) &&
       al_truthy(xa_air_type_eq_p(newty, mty))) {
-      return e3;
+      return e3b;
     } else {
-      return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.cas old/new types must match imm-type");
+      return xa_air_v_push_err(
+        e3b,
+        fn_name,
+        blk_name,
+        src,
+        "l.cas old/new types must match imm-type"
+      );
     }
   } else if (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")) {
     const auto has_ty = (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-type")));
@@ -3206,11 +3243,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto e3 = al_if(((!al_is_null(oty)) && al_truthy(xa_air_v_type_is_p(oty, "i64"))), [&]() { return e2; }, [&]() { return xa_air_v_push_err(e2, fn_name, blk_name, src, al_cat(opstr, " offset must be i64")); });
+    const auto e3b = xa_air_v_check_mut_base(
+      al_if(al_is_pair(rem), [&]() { return al_nth(int64_t{0}, rem); }, [&]() { return nullptr; }),
+      priv_p,
+      fn_name,
+      blk_name,
+      src,
+      opstr,
+      e3
+    );
     if ((!al_is_null(vty)) && (al_is_null(mty) || al_truthy(xa_air_type_eq_p(vty, mty)))) {
-      return e3;
+      return e3b;
     } else {
       return xa_air_v_push_err(
-        e3,
+        e3b,
         fn_name,
         blk_name,
         src,
@@ -3501,7 +3547,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// SIMD loads, stores, arithmetic, broadcast, and widen ops.
-[[nodiscard]] AlVal xa_air_v_check_inst_typing_vec_a(auto inst, auto valtbl, [[maybe_unused]] auto blocks, [[maybe_unused]] auto data_map, [[maybe_unused]] auto fn_map, [[maybe_unused]] auto priv_p, auto fn_name, auto blk_name, auto errs) {
+[[nodiscard]] AlVal xa_air_v_check_inst_typing_vec_a(auto inst, auto valtbl, [[maybe_unused]] auto blocks, [[maybe_unused]] auto data_map, [[maybe_unused]] auto fn_map, auto priv_p, auto fn_name, auto blk_name, auto errs) {
   const auto opstr = al_str(xa_air_inst_op(inst));
   const auto args = xa_air_inst_args(inst);
   const auto dsts = xa_air_inst_dsts(inst);
@@ -3546,12 +3592,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto e3 = al_if(((!al_is_null(oty)) && al_truthy(xa_air_v_type_is_p(oty, "i64"))), [&]() { return e2; }, [&]() { return xa_air_v_push_err(e2, fn_name, blk_name, src, "v.store offset must be i64"); });
+    const auto e3b = xa_air_v_check_mut_base(
+      al_if(al_is_pair(rem), [&]() { return al_nth(int64_t{0}, rem); }, [&]() { return nullptr; }),
+      priv_p,
+      fn_name,
+      blk_name,
+      src,
+      "v.store",
+      e3
+    );
     if (al_truthy(xa_air_v_vec_type_p(vty)) &&
       (al_is_null(mty) || al_truthy(xa_air_type_eq_p(vty, mty)))) {
-      return e3;
+      return e3b;
     } else {
       return xa_air_v_push_err(
-        e3,
+        e3b,
         fn_name,
         blk_name,
         src,

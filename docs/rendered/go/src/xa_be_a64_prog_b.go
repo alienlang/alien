@@ -850,7 +850,7 @@ func xaBeA64ShakeFnRefsInst(ins any, acc any) any {
 	} else if alEqual(op, "l.sym.addr") {
 		return alCons(alStr(xaAirVOpArg1(nth(0, args))), acc)
 	} else if alEqual(op, "h.clo.new") {
-		acc1 := func() any { if (xaListLen(args) > 1) { return alCons("rt_alloc_clo", acc) }; return acc }()
+		acc1 := func() any { if (xaListLen(args) > 1) { return alCons("rt_alloc_clo", alCons("rt_rem_slot", acc)) }; return acc }()
 		return xaBeA64ShakeAddCloRef(xaAirVCalleeName(args), acc1)
 	} else if alEqual(op, "h.const") {
 		if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
