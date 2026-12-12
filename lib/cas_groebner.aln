@@ -555,17 +555,8 @@
   (def- unit-basis ((g Ring) (lead Mono)) -> (r/Result (vec MPoly) str)
     (r/Ok (vec (publish g (list (cons lead (q/rat-one)))))))
 
-  ;; Installs an irreducible remainder and reserves its entire batch of pair slots first.
-  (def- install ((g Ring) (bs (vec Entry)) (qs (list Job)) (done (!map i64 bool)) (bits !i64-vec) (slots i64)
-                 (ts Terms) (sugar i64) (fuel i64)) -> (r/Result (vec MPoly) str)
-    (let* ((k (fx- (ring-vars g) 1)) (j (len bs)) (m (car (car ts))))
-      (cond ((fx= (md m k 0) 0) (unit-basis g m))
-            ((or (fx>= j (ring-cap g)) (fx> j slots)) (r/Err "cas: basis row or critical pair limit"))
-            (t (ok-let ((prim (primitive ts g)))
-                 (let ((next (append-entry bs (make-entry prim sugar))))
-                   (buchberger next (schedule next 0 j qs k) done bits g (fx- slots j) fuel)))))))
-
-  ;; Consumes one sugar-prioritized pair using an O(1) bitset for indices < 60 and affine !map above 60.
+  ;; Consumes one sugar-prioritized pair using an O(1) bitset for indices < 60 and affine !map above 60
+  ;; (strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- buchberger ((bs (vec Entry)) (qs (list Job)) (done (!map i64 bool)) (bits !i64-vec) (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
     (cond ((null qs) (reduced (minimal bs (fx- (len bs) 1) (fx- (ring-vars g) 1) nil) 0 g fuel nil))
           ((fx= fuel 0) (r/Err "cas: critical pair step limit"))
@@ -580,8 +571,14 @@
                  (ok-let ((s (spoly x y (job-lcm j) g k))
                           (d (divide s bs -1 g (vec) nil (ring-cap g) (job-sugar j) left)))
                    (let ((rem (division-remainder d)) (fuel2 (division-fuel d)))
-                     (if (null rem) (buchberger bs (cdr qs) next bits1 g slots fuel2)
-                       (install g bs (cdr qs) next bits1 slots rem (division-sugar d) fuel2)))))))))
+                     (if (null rem)
+                       (buchberger bs (cdr qs) next bits1 g slots fuel2)
+                       (let ((nb (len bs)) (m (car (car rem))))
+                         (cond ((fx= (md m k 0) 0) (unit-basis g m))
+                               ((or (fx>= nb (ring-cap g)) (fx> nb slots)) (r/Err "cas: basis row or critical pair limit"))
+                               (t (ok-let ((prim (primitive rem g)))
+                                    (let ((bs1 (append-entry bs (make-entry prim (division-sugar d)))))
+                                      (buchberger bs1 (schedule bs1 0 nb (cdr qs) k) next bits1 g (fx- slots nb) fuel2))))))))))))))
 
   ;; Prepares the initial primitive rows and schedules their pairs in insertion order.
   (def- seed ((src (vec Entry)) (i i64) (bs (vec Entry)) (qs (list Job)) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
@@ -839,16 +836,8 @@
                  (row (unpack-monic rem (cdr (car rem)) (ring-vars g) (ring-lex g) g nil)))
           (p-reduced bs (fx+ i 1) g (pdiv-fuel d) (insert-poly (publish g row) acc g nil))))))
 
-  ;; Installs one packed irreducible remainder.
-  (def- p-install ((g Ring) (bs (vec PEntry)) (qs (list PJob)) (done (!map i64 bool)) (bits !i64-vec) (slots i64)
-                   (ts PTerms) (sugar i64) (fuel i64)) -> (r/Result (vec MPoly) str)
-    (let* ((j (len bs)) (m (car (car ts))))
-      (cond ((fx= m 0) (unit-basis g (unpack-mono 0 (ring-vars g) (ring-lex g))))
-            ((or (fx>= j (ring-cap g)) (fx> j slots)) (r/Err "cas: basis row or critical pair limit"))
-            (t (let ((next (p-append bs (make-pentry (p-prim ts) sugar))))
-                 (p-buchberger next (p-schedule next 0 j qs) done bits g (fx- slots j) fuel))))))
-
-  ;; Packed-monomial integer Buchberger loop with O(1) bitset and SWAR divisibility.
+  ;; Packed-monomial integer Buchberger loop with O(1) bitset and SWAR divisibility
+  ;; (strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- p-buchberger ((bs (vec PEntry)) (qs (list PJob)) (done (!map i64 bool)) (bits !i64-vec)
                       (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
     (cond ((null qs) (p-reduced (p-minimal bs (fx- (len bs) 1) nil) 0 g fuel nil))
@@ -865,8 +854,13 @@
                  (ok-let ((s (p-spoly x y l g))
                           (d (p-divide s bs -1 g nil (ring-cap g) (pjob-sugar j) left)))
                    (let ((rem (pdiv-rem d)) (fuel2 (pdiv-fuel d)))
-                     (if (null rem) (p-buchberger bs (cdr qs) next bits1 g slots fuel2)
-                       (p-install g bs (cdr qs) next bits1 slots rem (pdiv-sugar d) fuel2)))))))))
+                     (if (null rem)
+                       (p-buchberger bs (cdr qs) next bits1 g slots fuel2)
+                       (let ((nb (len bs)) (m (car (car rem))))
+                         (cond ((fx= m 0) (unit-basis g (unpack-mono 0 (ring-vars g) (ring-lex g))))
+                               ((or (fx>= nb (ring-cap g)) (fx> nb slots)) (r/Err "cas: basis row or critical pair limit"))
+                               (t (let ((bs1 (p-append bs (make-pentry (p-prim rem) (pdiv-sugar d)))))
+                                    (p-buchberger bs1 (p-schedule bs1 0 nb (cdr qs)) next bits1 g (fx- slots nb) fuel2)))))))))))))
 
   ;; Seeds the packed integer Buchberger engine from validated generators.
   (def- p-seed ((src (vec Entry)) (i i64) (bs (vec PEntry)) (qs (list PJob)) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
