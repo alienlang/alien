@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 241 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7058,6 +7058,48 @@ template <typename C> inline auto al_reverse(const C& xs) {
         }
       }
     }
+  }
+}
+
+/// Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+[[nodiscard]] AlVal xa_air_ra_lx_recoal_only(auto sorted_ivs, auto cx, auto st) {
+  const auto n = al_len(al_at_c<4>(cx));
+  const auto occ = xa_air_ra_lx_refill_occ(
+    sorted_ivs,
+    al_at_c<0>(st),
+    al_at_c<5>(cx),
+    xa_air_list_to_vec(xa_air_ra_lx_nils(n, nullptr))
+  );
+  const auto lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, al_at_c<0>(st), occ, al_at_c<4>(st));
+  return std::vector<AlVal>{
+    lm1,
+    al_at_c<1>(st),
+    al_at_c<2>(st),
+    al_at_c<3>(st),
+    al_at_c<4>(st),
+    al_at_c<5>(st),
+  };
+}
+
+/// Splits weight-sorted refill pairs into the first `k` (refill attempts) and the rest, returned as `(first . rest)`.
+[[nodiscard]] AlVal xa_air_ra_lx_refill_split(auto pairs, int64_t k, auto acc) {
+  if (al_is_null(pairs) || (k <= int64_t{0})) {
+    return al_cons(al_reverse(acc), pairs);
+  } else {
+    return xa_air_ra_lx_refill_split(
+      al_tail(pairs),
+      al_fx_sub(k, int64_t{1}),
+      al_cons(al_head(pairs), acc)
+    );
+  }
+}
+
+/// Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
+[[nodiscard]] AlVal xa_air_ra_lx_refill_rest(auto pairs, auto rem) {
+  if (al_is_null(pairs)) {
+    return rem;
+  } else {
+    return xa_air_ra_lx_refill_rest(al_tail(pairs), al_cons(al_tail(al_head(pairs)), rem));
   }
 }
 

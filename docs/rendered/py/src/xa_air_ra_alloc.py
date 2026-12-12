@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 254 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 256 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1146,7 +1146,6 @@ def xa_air_ra_wv_insts(minsts, i, n, bw, wm: list[int]) -> list[int]:
         return xa_air_ra_wv_insts(minsts, al_wrap((i + 1)), n, bw, xa_air_ra_wv_opnds(mi[2], bw, xa_air_ra_wv_opnds(mi[1], bw, wm)))
 
 # Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand.
-# local
 # !unique: wm: !i64-vec, -> !i64-vec
 def xa_air_ra_wv_blks(ord, blks, dv, wm: list[int]) -> list[int]:
     if (ord is None):
@@ -1175,12 +1174,34 @@ def xa_air_ra_w_dense_len(vregs, i, n, hi):
 
 # Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 def xa_air_ra_compute_weights(order, blks, vregs):
-    dv = xa_air_ra_loop_depths(order, blks)
-    n = (xa_air_ra_w_dense_len(vregs, 0, al_len(vregs), 0) if vecp(vregs) else -1)
-    if (n < 0):
-        return xa_air_ra_w_blks(order, blks, dv, {})
+    return xa_air_ra_compute_weights_impl(order, blks, vregs, None)
+
+# Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
+def xa_air_ra_compute_weights_tgt(order, blks, vregs, target):
+    return xa_air_ra_compute_weights_impl(order, blks, vregs, target)
+
+# Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+# !unique: wm: !i64-vec, -> !i64-vec
+def xa_air_ra_wv_depri_pwf(vregs, i: int, n: int, wm: list[int]) -> list[int]:
+    if (i >= n):
+        return wm
     else:
-        return xa_air_ra_wv_depri_pwf(vregs, 0, al_len(vregs), xa_air_ra_wv_blks(order, blks, dv, ([0] * n)))
+        vr = al_vec_ref(vregs, i)
+        vid = vr[0]
+        nm = vr[1]
+        return xa_air_ra_wv_depri_pwf(vregs, al_wrap((i + 1)), n, (
+            (
+                lambda cur:
+                    i64_vec_set(wm, vid, ((cur >> 3) if (cur > 8) else (1 if (cur > 0) else 0)))
+            )(al_vec_ref(wm, vid))
+            if (stringp(nm) and
+                (al_len(nm) >= 4) and
+                al_truthy(string_eq_at(nm, 0, "pwf_")) and
+                numberp(vid) and
+                (vid >= 0) and
+                (vid < al_len(wm)))
+            else wm
+        ))
 
 # Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight
 # table is active.
@@ -1767,7 +1788,7 @@ def xa_air_ra_lx_step_live_u(iv, s: int, cands, cmask, rest_ivs, cx, loc_map, ac
                 return xa_air_ra_lx_move_u(iv, rs, nth(0, rl), nth(1, rl), nth(2, rl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
             else:
                 wm = (
-                    xa_air_ra_compute_weights(wst[1], wst[2], (wst[3] if (al_len(wst) > 3) else None))
+                    xa_air_ra_compute_weights_tgt(wst[1], wst[2], (wst[3] if (al_len(wst) > 3) else None), cx[0])
                     if vecp(wst)
                     else wst
                 )
@@ -1878,7 +1899,7 @@ def xa_air_ra_lx_step_rest_u(iv, s: int, rs, cm, cands, cmask, rest_ivs, cx, loc
                 return xa_air_ra_lx_move_u(iv, rs, nth(0, rl), nth(1, rl), nth(2, rl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
             else:
                 wm = (
-                    xa_air_ra_compute_weights(wst[1], wst[2], (wst[3] if (al_len(wst) > 3) else None))
+                    xa_air_ra_compute_weights_tgt(wst[1], wst[2], (wst[3] if (al_len(wst) > 3) else None), cx[0])
                     if vecp(wst)
                     else wst
                 )
@@ -3512,10 +3533,10 @@ def xa_air_ra_remat_fn(air_fn, mfn, ra_res, target):
                                         else xa_air_ra_bridge_blk_map_loop(blocks, 0, nb, {})
                                     ))
                         )(xa_air_fn_blkidx(air_fn))
-                        if (nv <= al_wrap((256 * ns)))
+                        if (nv <= al_wrap((1024 * ns)))
                         else None
                     )
-                    if (nv <= 520)
+                    if (nv <= 2048)
                     else None
                 )
             )

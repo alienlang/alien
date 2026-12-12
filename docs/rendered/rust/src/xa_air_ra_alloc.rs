@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 256 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1346,9 +1346,8 @@ fn xa_air_ra_wv_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Vec<i64>) -> Vec
 }
 
 /// Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand.
-// local
 // !unique: wm: !i64-vec, -> !i64-vec
-fn xa_air_ra_wv_blks(ord: Val, blks: Val, dv: Val, wm: Vec<i64>) -> Vec<i64> {
+pub fn xa_air_ra_wv_blks(ord: Val, blks: Val, dv: Val, wm: Vec<i64>) -> Vec<i64> {
     if ord.is_none() {
         wm
     } else {
@@ -1381,17 +1380,36 @@ pub fn xa_air_ra_w_dense_len(vregs: Val, i: Val, n: Val, hi: Val) -> Val {
 
 /// Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 pub fn xa_air_ra_compute_weights(order: Val, blks: Val, vregs: Val) -> Val {
-    let dv = xa_air_ra_loop_depths(order, blks);
-    let n = (if vecp(vregs) { xa_air_ra_w_dense_len(vregs, 0, vregs.len(), 0) } else { -1 });
-    if (n < 0) {
-        xa_air_ra_w_blks(order, blks, dv, HashMap::new())
+    xa_air_ra_compute_weights_impl(order, blks, vregs, None)
+}
+
+/// Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
+pub fn xa_air_ra_compute_weights_tgt(order: Val, blks: Val, vregs: Val, target: Val) -> Val {
+    xa_air_ra_compute_weights_impl(order, blks, vregs, target)
+}
+
+/// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// !unique: wm: !i64-vec, -> !i64-vec
+pub fn xa_air_ra_wv_depri_pwf(vregs: Val, i: i64, n: i64, wm: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        wm
     } else {
-        xa_air_ra_wv_depri_pwf(
-            vregs,
-            0,
-            vregs.len(),
-            xa_air_ra_wv_blks(order, blks, dv, vec![0; (n) as usize])
-        )
+        let vr = al_vec_ref(vregs, i);
+        let vid = vr[0];
+        let nm = vr[1];
+        xa_air_ra_wv_depri_pwf(vregs, al_wrap((i + 1)), n, if (stringp(nm) &&
+                (nm.len() >= 4) &&
+                al_truthy(&(string_eq_at(nm, 0, "pwf_"))) &&
+                numberp(vid) &&
+                (vid >= 0) &&
+                (vid < wm.len())) {
+            {
+                let cur = al_vec_ref(wm, vid);
+                i64_vec_set(wm, vid, (if (cur > 8) { (cur >> 3) } else { (if (cur > 0) { 1 } else { 0 }) }))
+            }
+        } else {
+            wm
+        })
     }
 }
 
@@ -2092,7 +2110,7 @@ fn xa_air_ra_lx_step_live_u(iv: Val, s: i64, cands: Val, cmask: Val, rest_ivs: V
                 xa_air_ra_lx_move_u(iv, rs, nth(0, rl), nth(1, rl), nth(2, rl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
             } else {
                 let wm = if vecp(wst) {
-                    xa_air_ra_compute_weights(wst[1], wst[2], (if (wst.len() > 3) { wst[3] } else { None }))
+                    xa_air_ra_compute_weights_tgt(wst[1], wst[2], (if (wst.len() > 3) { wst[3] } else { None }), cx[0])
                 } else {
                     wst
                 };
@@ -2211,7 +2229,7 @@ fn xa_air_ra_lx_step_rest_u(iv: Val, s: i64, rs: Val, cm: Val, cands: Val, cmask
                 xa_air_ra_lx_move_u(iv, rs, nth(0, rl), nth(1, rl), nth(2, rl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
             } else {
                 let wm = if vecp(wst) {
-                    xa_air_ra_compute_weights(wst[1], wst[2], (if (wst.len() > 3) { wst[3] } else { None }))
+                    xa_air_ra_compute_weights_tgt(wst[1], wst[2], (if (wst.len() > 3) { wst[3] } else { None }), cx[0])
                 } else {
                     wst
                 };
@@ -4061,8 +4079,8 @@ pub fn xa_air_ra_remat_fn(air_fn: Val, mfn: Val, ra_res: Val, target: Val) -> Va
             if (nv <= al_wrap((xa_air_ra_remat_vregs_per_slot() * ns))) {
                 true
             } else {
-                if (nv <= 520) {
-                    if (nv <= al_wrap((256 * ns))) {
+                if (nv <= 2048) {
+                    if (nv <= al_wrap((1024 * ns))) {
                         {
                             let bi0 = xa_air_fn_blkidx(air_fn);
                             let bmap = if (mapp(bi0) && (bi0.len() == nb)) {

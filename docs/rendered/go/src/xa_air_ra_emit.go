@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -61,6 +61,7 @@ func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { r
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -5814,6 +5815,132 @@ func xaAirRaLxRecoalLoop(ivs any, cx any, locMap any, occ any, used int64) any {
 				)
 			}
 		}
+	}
+}
+
+// True when MIR instruction `mi` defines `cv` as a branch-fusible compare, fcmp, or overflow/carry flag.
+// local
+func xaAirRaFusedCmpDefP(mi any, cv int64) bool {
+	op := alVecRef(mi, 0)
+	ds := alVecRef(mi, 2)
+	if (pairp(ds) && (alTail(ds) == nil) && (alVecRef(alHead(ds), 1) == cv)) {
+		return (alEqual(op, "l.ult") ||
+			alEqual(op, "l.lt") ||
+			alEqual(op, "l.eq") ||
+			alEqual(op, "l.ne") ||
+			alEqual(op, "l.gt") ||
+			alEqual(op, "l.ge") ||
+			alEqual(op, "l.le") ||
+			alEqual(op, "l.ule") ||
+			alEqual(op, "l.ugt") ||
+			alEqual(op, "l.uge") ||
+			alEqual(op, "l.fcmp"))
+	} else if (pairp(ds) && pairp(alTail(ds)) && (alVecRef(alHead(alTail(ds)), 1) == cv)) {
+		return (alEqual(op, "l.add.ovf") ||
+			alEqual(op, "l.sub.ovf") ||
+			alEqual(op, "l.mul.ovf") ||
+			alEqual(op, "l.add.c") ||
+			alEqual(op, "l.sub.c"))
+	} else {
+		return nil
+	}
+}
+
+// Discounts pure-immediate x86-64 `l.add` constants (`uses == nil`, weight <= 450) so live loop values beat remat constants.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+func xaAirRaWvConstInsts(minsts any, i int64, n int64, wm []int64) []int64 {
+	if (i >= n) {
+		return wm
+	} else {
+		mi := alVecRef(minsts, i)
+		ds := alVecRef(mi, 2)
+		v := func() any {
+			if ((alVecRef(mi, 1) == nil) &&
+				pairp(ds) &&
+				(alTail(ds) == nil) &&
+				alEqual(alVecRef(mi, 0), "l.add")) {
+				return alVecRef(alHead(ds), 1)
+			} else {
+				return -1
+			}
+		}()
+		c := func() any { if (numberp(v) && (v >= 0) && (v < alLen(wm))) { return alVecRef(wm, v) }; return 0 }()
+		return xaAirRaWvConstInsts(
+			minsts,
+			alWrap((i + 1)),
+			n,
+			func() any { if ((c > 0) && (c <= 450)) { return i64VecSet(wm, v, xaAirRaMax2(1, alShr(c, 4))) }; return wm }(),
+		)
+	}
+}
+
+// Zeros spill weight for single-use branch-fused `b1` flags (`cmp/fcmp/ovf + br`) and discounts x86-64 `l.add` constants.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+func xaAirRaWvPostBlks(ord any, blks any, dv any, x64P any, wm []int64) []int64 {
+	if (ord == nil) {
+		return wm
+	} else {
+		bid := alHead(ord)
+		blk := alVecRef(blks, bid)
+		ms := alVecRef(blk, 4)
+		nm := alLen(ms)
+		bw := xaAirRaWBlkBw(blk, bid, dv)
+		var w1 []int64 = func() any { if alTruthy(x64P) { return xaAirRaWvConstInsts(ms, 0, nm, wm) }; return wm }() // !unique
+		tm := func() any { if (nm >= 2) { return alVecRef(ms, alWrap((nm - 1))) }; return nil }()
+		tus := func() any { if ((!(tm == nil)) && alEqual(alVecRef(tm, 0), "br")) { return alVecRef(tm, 1) }; return nil }()
+		cv := func() any { if (pairp(tus) && (alTail(tus) == nil)) { return alVecRef(alHead(tus), 1) }; return -1 }()
+		zeroP := alAnd(
+			numberp(cv),
+			func() any {
+				return alAnd(
+					(cv >= 0),
+					func() any {
+						return alAnd(
+							(cv < alLen(w1)),
+							func() any {
+								return alAnd(
+									(alVecRef(w1, cv) == alWrap((bw * 2))),
+									func() any {
+										return xaAirRaFusedCmpDefP(alVecRef(ms, alWrap((nm - 2))), cv)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirRaWvPostBlks(
+			alTail(ord),
+			blks,
+			dv,
+			x64P,
+			func() any { if alTruthy(zeroP) { return i64VecSet(w1, cv, 0) }; return w1 }(),
+		)
+	}
+}
+
+// Computes target-aware loop-depth spill weights (fused-`b1` zeroing and x86-64 const decay before `pwf_` downweight).
+func xaAirRaComputeWeightsImpl(order any, blks any, vregs any, target any) any {
+	dv := xaAirRaLoopDepths(order, blks)
+	n := func() any { if vecp(vregs) { return xaAirRaWDenseLen(vregs, 0, alLen(vregs), 0) }; return -1 }()
+	if (n < 0) {
+		return xaAirRaWBlks(order, blks, dv, map[any]any{})
+	} else {
+		return xaAirRaWvDepriPwf(
+			vregs,
+			0,
+			alLen(vregs),
+			xaAirRaWvPostBlks(
+				order,
+				blks,
+				dv,
+				((!(target == nil)) && alEqual(xaAirRaTgtName(target), "x86-64")),
+				xaAirRaWvBlks(order, blks, dv, i64VecMake(n, 0)),
+			),
+		)
 	}
 }
 
