@@ -333,16 +333,27 @@
     acc
     (xar-t21-pat-binders-list (cdr ps) (xar-t21-pat-binders (car ps) acc))))
 
-;; Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+;; Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`).
 (def- xar-t21-pat-rec-binders (fs acc)
   (if (not (pairp fs))
     acc
     (let ((f (car fs)))
       (xar-t21-pat-rec-binders (cdr fs)
         (cond
+          ((eq f '&open) acc)
           ((and (symbolp f) (fx> (len (str f)) 1) (fx= (at (str f) 0) 58))
            (cons (sym (sub (str f) 1 (len (str f)))) acc))
-          ((and (pairp f) (pairp (cdr f))) (xar-t21-pat-binders (cadr f) acc))
+          ((pairp f)
+           (let* ((n (xar-proper-list-len f))
+                  (k (car f))
+                  (ks (if (symbolp k) (str k) ""))
+                  (opt (and (pairp (cdr f)) (eq (cadr f) ':opt))))
+             (cond
+               ((and (fx= n 1) (fx> (len ks) 1) (fx= (at ks 0) 58))
+                (cons (sym (sub ks 1 (len ks))) acc))
+               ((and opt (pairp (cddr f))) (xar-t21-pat-binders (nth 2 f) acc))
+               ((and (not opt) (pairp (cdr f))) (xar-t21-pat-binders (cadr f) acc))
+               (t acc))))
           (t acc))))))
 
 ;; Collect all binder variable symbols introduced by a `match`/`recv-match` pattern so shadowed Rust borrows are cleared.

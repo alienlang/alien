@@ -82,18 +82,77 @@
               (cons t (vec forms res))
               (cons nil (cat "parse error in " in-path ": " err)))))))))
 
+;; Return true when `p` contains ASCII control bytes unsafe in file paths.
+(def- xao-path-bad-ctrl-p ((p str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((c (at p i))) (or (fx< c 32) (fx= c 127))) t)
+    (t (xao-path-bad-ctrl-p p (fx+ i 1) n))))
+
+;; Strip trailing slashes from a path while preserving `"/"`.
+(def- xao-strip-slashes ((p str) (n i64)) -> str
+  (if (and (fx> n 1) (fx= (at p (fx- n 1)) 47))
+    (xao-strip-slashes p (fx- n 1))
+    (sub p 0 n)))
+
+;; Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+(def- xao-out-symlink-hit-loop ((p str) (i i64) (n i64)) (!fs-ro !try)
+  (cond
+    ((fx> i n) nil)
+    ((and (fx< i n) (not (fx= (at p i) 47)))
+     (xao-out-symlink-hit-loop p (fx+ i 1) n))
+    (t
+     (let ((pfx (sub p 0 i)))
+       (if (or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
+         (xao-out-symlink-hit-loop p (fx+ i 1) n)
+         (let* ((lr (xa-try (lambda () (sys-lstat pfx))))
+                (st (if (and (vecp lr) (eq (at lr 0) 'ok)) (at lr 1) nil)))
+           (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+             pfx
+             (xao-out-symlink-hit-loop p (fx+ i 1) n))))))))
+
+;; Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+(def- xao-validate-out-path ((flag str) out-path) (!fs-ro !try)
+  (cond
+    ((null out-path) nil)
+    ((or (fx= (len out-path) 0) (xao-path-bad-ctrl-p out-path 0 (len out-path)))
+     (cat "invalid " flag " path: " out-path))
+    (t
+     (let* ((p (xao-strip-slashes out-path (len out-path)))
+            (shit (xao-out-symlink-hit-loop p (if (and (fx> (len p) 0) (fx= (at p 0) 47)) 1 0) (len p))))
+       (cond
+         ((not (null shit))
+          (cat "Security error: refusing symlinked " flag " path: " shit))
+         ((let* ((sr (xa-try (lambda () (sys-stat out-path))))
+                 (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
+            (and (not (null st)) (nth 3 st)))
+          (cat flag " path is a directory: " out-path))
+         (t nil))))))
+
+;; Safely write `text` to `out-path` under `xa-try`, returning nil on success or an error message string.
+(def- xao-safe-write-file ((out-path str) (text str)) (!fs !try)
+  (let ((wr (xa-try (lambda () (write-file out-path text)))))
+    (if (and (vecp wr) (eq (at wr 0) 'ok))
+      nil
+      (cat "cannot write output file: " out-path))))
+
 ;; Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
 (def xao-run-optimize-file ((opts xao-opts-map)) -> i64 (!io !fs !try)
   (let* ((in-path (get opts "file"))
          (laws-path (get opts "laws"))
          (lean-proof-path (get opts "emit-lean-proof"))
+         (out-path (get opts "out"))
          (lib-dirs (reverse (get opts "lib-dirs")))
-         (lib-err (xao-validate-lib-dirs lib-dirs)))
+         (lib-err (xao-validate-lib-dirs lib-dirs))
+         (out-err (or (xao-validate-out-path "--out" out-path)
+                      (xao-validate-out-path "--emit-lean-proof" lean-proof-path))))
     (cond
       ((null in-path)
        (xao-err "missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)"))
       ((not (null lib-err))
        (xao-err lib-err))
+      ((not (null out-err))
+       (xao-err out-err))
       ((and (not (null laws-path)) (not (null lean-proof-path)))
        (xao-err "--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate"))
       ((not (xao-regular-file-p in-path))
@@ -109,7 +168,6 @@
             (pf (xao-parse-program-file in-path lib-dirs)))
            (let ((iters (get opts "iters"))
                  (ncap (get opts "node-cap"))
-                 (out-path (get opts "out"))
                  (want-stats (get opts "stats")))
              (bind (oforms sv crecs)
                (xao-optimize-program-guarded-res-lg (at pf 0) laws iters ncap (not (null lean-proof-path)) (at pf 1)
@@ -129,19 +187,21 @@
                    (if (not (null laws-path))
                      (xao-write-stderr (cat "alien-opt: warning: custom laws from " laws-path " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=" (str (at sv 5)) ", not verified\n"))
                      nil)
-                   (if (not (null lean-proof-path))
-                     (write-file lean-proof-path (xao-emit-lean-proof-text crecs laws))
-                     nil)
-                   (if (not (null out-path))
-                     (progn
-                       (write-file out-path out-txt)
-                       (if want-stats (print st-line) nil))
-                     (progn
-                       (xao-write-stdout out-txt)
-                       (if want-stats
-                         (xao-write-stderr (cat st-line "\n"))
-                         nil)))
-                   0))))))))))
+                   (let ((lerr (if (not (null lean-proof-path))
+                                 (xao-safe-write-file lean-proof-path (xao-emit-lean-proof-text crecs laws))
+                                 nil)))
+                     (cond
+                       ((not (null lerr)) (xao-err lerr))
+                       ((not (null out-path))
+                        (let ((werr (xao-safe-write-file out-path out-txt)))
+                          (if (not (null werr))
+                            (xao-err werr)
+                            (progn (if want-stats (print st-line) nil) 0))))
+                       (t
+                        (progn
+                          (xao-write-stdout out-txt)
+                          (if want-stats (xao-write-stderr (cat st-line "\n")) nil)
+                          0))))))))))))))
 
 ;; Exported CLI entrypoint dispatching help, built-in law listing, self-test, and file optimization modes.
 (def xa-cli-main () (!io !fs !exec !actors !try)

@@ -195,7 +195,13 @@
     "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n"
     "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n"
     "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n"
-    "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n"))
+    "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n"
+    "(def prec-neg-diff ((a i64) (b i64) (c i64) (d i64)) -> i64 (- (- (+ a b) (+ c d))))\n"
+    "(def prec-not-eq ((a i64) (b i64) (c i64) (d i64)) -> bool (not (= (+ a b) (+ c d))))\n"
+    "(def prec-str-diff ((a i64) (b i64) (c i64) (d i64)) -> str (str (- (+ a b) (+ c d))))\n"
+    "(def prec-cond-if ((a (? i64)) (x (? i64)) (y (? i64))) -> i64 (if (if a x y) 1 2))\n"
+    "(def prec-cat-null ((s str) (x (? i64))) -> str (cat s (null x)))\n"
+    "(def prec-str-paren ((a (? i64)) (b (? i64))) -> i64 (if (equal (if a \"(a\" \"b\") (if b \"c\" \")\")) 1 2))\n"))
 
 ;; Verify Swift H1/H2/M7/M8/L1 and nested optional regressions against the rendered regression fixture.
 (def- xar-st-swift-regress-ok ((s str)) -> bool
@@ -219,7 +225,13 @@
          "func optVecFn(_ x: [(Int64) -> Int64]?) -> [(Int64) -> Int64]?"
          "func optFnRetOpt(_ x: ((Int64) -> Int64?)?) -> ((Int64) -> Int64?)?"
          "func optFnRetOptFn(_ x: ((Int64) -> ((Int64) -> Int64)?)?) -> ((Int64) -> ((Int64) -> Int64)?)?"
-         "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?")
+         "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?"
+         "return -((a + b) - (c + d))"
+         "return !((a + b) == (c + d))"
+         "return s + (x == nil)")
+       (not (xar-str-contains-p s "return -(a + b) - (c + d)"))
+       (not (xar-str-contains-p s "return !(a + b) == (c + d)"))
+       (not (xar-str-contains-p s "return s + x == nil"))
        (not (xar-str-contains-p s "if a > b {"))
        (not (xar-str-contains-p s "let v2"))
        (not (xar-str-contains-p s "fatalError(\"non-exhaustive\")"))
@@ -256,7 +268,22 @@
          "fun optVecFn(x: List<(Long) -> Long>?): List<(Long) -> Long>?"
          "fun optFnRetOpt(x: ((Long) -> Long?)?): ((Long) -> Long?)?"
          "fun optFnRetOptFn(x: ((Long) -> ((Long) -> Long)?)?): ((Long) -> ((Long) -> Long)?)?"
-         "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?")
+         "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?"
+         "return -((a + b) - (c + d))"
+         "return !((a + b) == (c + d))"
+         "return ((a + b) - (c + d)).toString()"
+         "if ((if (a != null) x else y) != null) {"
+         "if ((if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")) {")
+       (not (xar-str-contains-p s "return -(a + b) - (c + d)"))
+       (not (xar-str-contains-p s "return !(a + b) == (c + d)"))
+       (not (xar-str-contains-p s "return (a + b) - (c + d).toString()"))
+       (not (xar-str-contains-p s "if (if (a != null) x else y != null)"))
+       (not (xar-str-contains-p s "if (if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")"))
+       (equal (xar-wrap-recv "(a + b) - (c + d)") "((a + b) - (c + d))")
+       (equal (xar-wrap-recv "[1] + [2]") "([1] + [2])")
+       (equal (xar-go-wrap-recv "(a + b) - (c + d)") "((a + b) - (c + d))")
+       (equal (xar-cpp-wrap-recv "(a + b) - (c + d)") "((a + b) - (c + d))")
+       (equal (xar-t21-pat-binders '(record (:s) (:t :opt u "fb")) nil) '(u s))
        (not (xar-str-contains-p s "10000L,\n        20000L,"))
        (not (xar-str-contains-p s "s.size"))
        (not (xar-str-contains-p s "s2.size"))
@@ -363,6 +390,28 @@
                         "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI/regressions balanced and deterministic"
                         (cat (xar-st-m-flags ("det" det) ("bal" bal) ("core" core-ok) ("edge" edge-ok) ("reg" reg-ok) ("ann" ann-ok) ("mob" mob-ok) ("tool" tool-ok)))))))))))))))
 
+;; Verify standalone alien-render --out rejects symlinks, input aliasing, and directories without clobbering targets.
+(def- xar-st-out-guard-ok (td) -> bool (!io !fs !exec)
+  (let* ((src-p (xar-path-join td "og_src.aln"))
+         (tgt-p (xar-path-join td "og_tgt.txt"))
+         (sym-p (xar-path-join td "og_sym.out"))
+         (_w1 (write-file src-p "(def f ((x i64)) -> i64 (+ x 1))\n"))
+         (_w2 (write-file tgt-p "KEEP"))
+         (_ln (sys-exec (list "/bin/ln" "-s" tgt-p sym-p) ""))
+         (self-bin (car (sys-argv)))
+         (r-sym (sys-exec (list "/bin/sh" "-c" "exec -- \"$@\"" "_" self-bin "--file" src-p "--lang" "py" "--out" sym-p) ""))
+         (r-ali (sys-exec (list "/bin/sh" "-c" "exec -- \"$@\"" "_" self-bin "--file" src-p "--lang" "py" "--out" src-p) ""))
+         (r-dir (sys-exec (list "/bin/sh" "-c" "exec -- \"$@\"" "_" self-bin "--file" src-p "--lang" "py" "--out" td) ""))
+         (ok (and (not (fx= (car r-sym) 0))
+                  (equal (read-file tgt-p) "KEEP")
+                  (not (fx= (car r-ali) 0))
+                  (xar-str-contains-p (read-file src-p) "(def f")
+                  (not (fx= (car r-dir) 0)))))
+    (xar-safe-unlink sym-p)
+    (xar-safe-unlink tgt-p)
+    (xar-safe-unlink src-p)
+    ok))
+
 ;; Self-test case 51: Kotlin renderer (`--lang kotlin` / `kt`) core language, regressions (H2-H5/M2-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
 (def xar-st-kotlin (td) (!io !fs !exec)
   (let* ((csrc (xar-st-sk-standalone-src))
@@ -434,8 +483,9 @@
                                         "vButton(3L, buttonStyle, \"Increment\", 1L)")
                                       (not (xar-str-contains-p kt-mob "-1L,\n        -1L,"))))
                          (tool-ok (xar-st-kotlin-tool-check td kt1))
-                         (ok (and det bal core-ok edge-ok reg-ok ann-ok mob-ok tool-ok)))
+                         (out-ok (xar-st-out-guard-ok td))
+                         (ok (and det bal core-ok edge-ok reg-ok ann-ok mob-ok tool-ok out-ok)))
                     (xar-st-report "kotlin-renderer" ok
                       (if ok
                         "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI/regressions balanced and deterministic"
-                        (cat (xar-st-m-flags ("det" det) ("bal" bal) ("core" core-ok) ("edge" edge-ok) ("reg" reg-ok) ("ann" ann-ok) ("mob" mob-ok) ("tool" tool-ok)))))))))))))))
+                        (cat (xar-st-m-flags ("det" det) ("bal" bal) ("core" core-ok) ("edge" edge-ok) ("reg" reg-ok) ("ann" ann-ok) ("mob" mob-ok) ("tool" tool-ok) ("out" out-ok)))))))))))))))
