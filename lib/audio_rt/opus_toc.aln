@@ -383,6 +383,7 @@
         ((or (fx< cfg 0) (fx> cfg 31)) (res/Err "opus_toc: config out of 0..31"))
         ((or (fx< m 1) (fx> m (OPUS-MAX-FRAMES))) (res/Err "opus_toc: frame count out of 1..48"))
         ((fx< pad-bytes 0) (res/Err "opus_toc: negative padding"))
+        ((fx> pad-bytes (OPUS-MAX-PACKET-BYTES)) (res/Err "opus_toc: serialized packet exceeds 61440 bytes"))
         ((fx> (fx* m (config-dur-half-ms cfg)) (OPUS-MAX-DUR-HALF-MS))
          (res/Err "opus_toc: packet duration exceeds 120 ms"))
         (t
