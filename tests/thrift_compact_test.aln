@@ -202,10 +202,15 @@
   (if (fx<= n 0) acc
     (mk-tc-assoc (fx- n 1) (cons (cons (c/Number 5 n) (c/Fields (put (map) 1 (c/Number 5 n)))) acc))))
 
-;; Verifies flat Seq of 3,000 structs and Assoc of 2,000 structs round-trip in O(1) stack on Wasm32 --wasm-no-tail-call.
+;; Wraps a dense struct n levels deep (field 1 -> nested Fields) for O(1)-stack encode fallback coverage.
+(def- mk-tc-deep ((n i64) (inner c/Compact)) -> c/Compact
+  (if (fx<= n 0) inner (mk-tc-deep (fx- n 1) (c/Fields (put (map) 1 inner)))))
+
+;; Verifies flat Seq of 3,000 structs, Assoc of 2,000 structs, and depth-60 nested dense structs stay O(1) stack.
 (def- wasm-stack-enc? () -> bool
   (let ((sdoc (c/Fields (put (map) 1 (c/Seq 9 12 (mk-tc-structs 3000 nil)))))
-        (mdoc (c/Fields (put (map) 1 (c/Assoc 5 12 (mk-tc-assoc 2000 nil))))))
+        (mdoc (c/Fields (put (map) 1 (c/Assoc 5 12 (mk-tc-assoc 2000 nil)))))
+        (ddoc (mk-tc-deep 60 (c/Fields (put (map) 1 (c/Number 5 42))))))
     (and (match (c/encode sdoc)
            ((r/Ok wire) (match (c/decode wire)
                           ((r/Ok v) (match (c/field v 1) ((c/Seq 9 12 xs) (fx= (len xs) 3000)) (_ nil)))
@@ -214,6 +219,11 @@
          (match (c/encode mdoc)
            ((r/Ok wire) (match (c/decode wire)
                           ((r/Ok v) (match (c/field v 1) ((c/Assoc 5 12 xs) (fx= (len xs) 2000)) (_ nil)))
+                          (_ nil)))
+           (_ nil))
+         (match (c/encode ddoc)
+           ((r/Ok wire) (match (c/decode wire)
+                          ((r/Ok v) (match (c/encode v) ((r/Ok wire2) (equal wire wire2)) (_ nil)))
                           (_ nil)))
            (_ nil)))))
 

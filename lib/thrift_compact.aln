@@ -726,7 +726,7 @@
       ((Fields m)
        (let ((n (map-len m)))
          (if (fx<= n 64)
-           (let (((sb1 !strbuf) (fast-emit-struct! m 1 n (max-depth) (strbuf-new 256))))
+           (let (((sb1 !strbuf) (fast-emit-struct! m 1 n 16 (strbuf-new 256))))
              (if (fx> (strbuf-len sb1) 0)
                (r/Ok (freeze-sb sb1))
                (enc-loop (list (FStruct m (max-depth))) 4000000 0 67108864 nil sb1)))

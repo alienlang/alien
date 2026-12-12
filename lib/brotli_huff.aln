@@ -63,17 +63,21 @@
   (def- with-pos ((st BrBits) (pos i64) (bb i64) (bc i64) (work i64)) -> BrBits
     (make-brbits (brbits-src st) (brbits-slen st) pos bb bc work (brbits-aux st) (brbits-max-aux st)))
 
-  ;; Charge cost work units before performing work, failing closed with HuffWork when exhausted.
+  ;; Charge cost work units before performing work, failing closed with HuffWork on negative or overflowing cost.
   (def br-charge-work ((st BrBits) (cost i64)) -> (res/Result BrBits HuffErr)
-    (let ((w (fx- (brbits-work st) cost)))
-      (if (fx< w 0) (res/Err (HuffWork)) (res/Ok (br-bits-with-work st w)))))
+    (let ((cur (brbits-work st)))
+      (if (or (fx< cost 0) (fx> cost cur))
+        (res/Err (HuffWork))
+        (res/Ok (br-bits-with-work st (fx- cur cost))))))
 
-  ;; Verify that finished aux entries + delta + transient scratch fit within max-aux before allocation.
+  ;; Verify that finished aux entries + delta + transient scratch fit within max-aux without 61-bit wraparound.
   (def br-charge-aux ((st BrBits) (delta i64) (scratch i64)) -> (res/Result BrBits HuffErr)
-    (let ((peak (fx+ (brbits-aux st) (fx+ delta scratch))))
-      (if (fx> peak (brbits-max-aux st))
+    (let* ((cur (brbits-aux st))
+           (cap (brbits-max-aux st))
+           (rem (fx- cap cur)))
+      (if (or (fx< delta 0) (fx< scratch 0) (fx> delta rem) (fx> scratch (fx- rem delta)))
         (res/Err (HuffAux))
-        (res/Ok (with-aux st (fx+ (brbits-aux st) delta))))))
+        (res/Ok (with-aux st (fx+ cur delta))))))
 
   ;; Refill bit buffer up to 56 bits while unread bytes remain.
   (def br-refill ((st BrBits)) -> BrBits
