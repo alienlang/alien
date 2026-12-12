@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 169 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1801,9 +1801,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{7}:
         case int64_t{8}:
         case int64_t{9}:
+        case int64_t{15}:
         case int64_t{20}:
         case int64_t{21}:
         case int64_t{51}:
+        case int64_t{53}:
+        case int64_t{54}:
+        case int64_t{55}:
         case int64_t{59}:
         case int64_t{60}:
         case int64_t{63}:
@@ -1812,6 +1816,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{66}:
         case int64_t{67}:
         case int64_t{68}:
+        case int64_t{71}:
         case int64_t{72}:
         case int64_t{73}:
         case int64_t{74}:
@@ -1819,6 +1824,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{186}:
         case int64_t{191}:
         case int64_t{238}:
+        case int64_t{243}:
+        case int64_t{244}:
         {
           return xa_be_x64_dss_intra_rev(
             rest,
@@ -2206,7 +2213,48 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+/// True when any string operand of `args` is a local label defined in `lbl-m`.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_args_ref_lbl_p(auto args, auto lbl_m) {
+  if (al_is_null(args)) {
+    return nullptr;
+  } else if (al_is_str(al_head(args)) && al_has(lbl_m, al_head(args))) {
+    return true;
+  } else {
+    return xa_be_x64_dss_args_ref_lbl_p(al_tail(args), lbl_m);
+  }
+}
+
+/// True when any non-label/non-branch instruction in `xs` references a local label in `lbl-m`
+/// (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`)
+/// or updates the catch stack (`op 71` `mov gs:[208], r`).
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_has_addr_lbl_p(auto xs, auto lbl_m) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if ((op == int64_t{0}) ||
+      (op == int64_t{5}) ||
+      (op == int64_t{6}) ||
+      (op == int64_t{7}) ||
+      (op == int64_t{8})) {
+      return xa_be_x64_dss_has_addr_lbl_p(al_tail(xs), lbl_m);
+    } else if (((op == int64_t{71}) && (al_nth(int64_t{1}, ins) == int64_t{208})) ||
+      (((op == int64_t{15}) || (op == int64_t{16})) && al_has(lbl_m, al_nth(int64_t{2}, ins))) ||
+      (((op == int64_t{17}) || (op == int64_t{47})) &&
+        (al_has(lbl_m, al_nth(int64_t{1}, ins)) || al_has(lbl_m, al_nth(int64_t{2}, ins)))) ||
+      al_truthy(xa_be_x64_dss_args_ref_lbl_p(al_tail(ins), lbl_m))) {
+      return true;
+    } else {
+      return xa_be_x64_dss_has_addr_lbl_p(al_tail(xs), lbl_m);
+    }
+  }
+}
+
+/// Run cross-block backward spill-slot DSE when <= 58 tracked slots exist and no local label has its address taken
+/// (failing closed to intra-block DSE on catch handlers / jump tables / non-convergent CFGs).
 // local
 [[nodiscard]] AlVal xa_be_x64_dss_cfg(auto ir, auto gc_floor, auto safe_slot_min, auto used_m, auto pin_m) {
   const auto sb = xa_be_x64_dss_slot_bits(
@@ -2240,9 +2288,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto blks = al_head(sp);
     const auto lbl_m = al_tail(sp);
     const auto nb = al_len(blks);
-    const auto sum = xa_be_x64_dss_prep(blks, int64_t{0}, nb, lbl_m, sm, all_m, nullptr);
-    const auto lin = xa_be_x64_dss_fp(sum, nb, all_m, int64_t{32}, al_i64_vec_make(nb, int64_t{0}));
-    if (al_is_null(lin)) {
+    if (al_truthy(xa_be_x64_dss_has_addr_lbl_p(ir, lbl_m))) {
       const auto r = xa_be_x64_dss_intra_rev(
         al_reverse(ir),
         gc_floor,
@@ -2258,27 +2304,46 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return ir;
       }
     } else {
-      const auto res = xa_be_x64_dss_rebuild(
-        blks,
-        sum,
-        al_fx_sub(nb, int64_t{1}),
-        sm,
-        all_m,
-        lin,
-        nullptr,
-        nullptr
-      );
-      if (al_truthy(al_tail(res))) {
-        return al_head(res);
+      const auto sum = xa_be_x64_dss_prep(blks, int64_t{0}, nb, lbl_m, sm, all_m, nullptr);
+      const auto lin = xa_be_x64_dss_fp(sum, nb, all_m, int64_t{32}, al_i64_vec_make(nb, int64_t{0}));
+      if (al_is_null(lin)) {
+        const auto r = xa_be_x64_dss_intra_rev(
+          al_reverse(ir),
+          gc_floor,
+          safe_slot_min,
+          pin_m,
+          AlMap{},
+          nullptr,
+          nullptr
+        );
+        if (al_truthy(al_tail(r))) {
+          return al_head(r);
+        } else {
+          return ir;
+        }
       } else {
-        return ir;
+        const auto res = xa_be_x64_dss_rebuild(
+          blks,
+          sum,
+          al_fx_sub(nb, int64_t{1}),
+          sm,
+          all_m,
+          lin,
+          nullptr,
+          nullptr
+        );
+        if (al_truthy(al_tail(res))) {
+          return al_head(res);
+        } else {
+          return ir;
+        }
       }
     }
   }
 }
 
 /// Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
-/// globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
+/// globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
 [[nodiscard]] AlVal xa_be_x64_dead_slot_stores(auto ir, auto fr, auto safe_slot_min, auto has_fp_get_p) {
   const auto gc_floor = al_if(al_truthy(xa_be_x64_fr_counted_p(fr)), [&]() { return al_fx_sub(int64_t{-8}, al_fx_mul(int64_t{8}, xa_be_x64_fr_n_tot(fr))); }, [&]() { return int64_t{-8}; });
   if (al_truthy(has_fp_get_p) ||
