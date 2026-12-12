@@ -943,14 +943,19 @@
       (and (fx>= (len hn) 7) (equal (sub hn 0 7) "xa-std-"))
       (and (fx>= (len hn) 8) (equal (sub hn 0 8) "xa-pvec-"))))
 
-;; Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
-(def xae-mac-mgid-loop (s i n acc)
+;; Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow.
+(def xae-mac-mgid-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     -1
     (let ((c (at s i)))
       (cond
         ((fx= c 95) (if (fx> i 5) acc -1))
-        ((and (fx>= c 48) (fx<= c 57)) (xae-mac-mgid-loop s (fx+ i 1) n (+ (* acc 10) (fx- c 48))))
+        ((and (fx>= c 48) (fx<= c 57))
+         (let ((d (fx- c 48)))
+           (if (or (fx> acc 115292150460684697)
+                   (and (fx= acc 115292150460684697) (fx> d 5)))
+             -1
+             (xae-mac-mgid-loop s (fx+ i 1) n (fx+ (fx* acc 10) d)))))
         (t -1)))))
 
 ;; Collects all __mg_<id>_... gensym symbols passed into a macro via its arguments as legitimate pass-throughs.
@@ -1222,16 +1227,9 @@
           (list hd (xae-mac-rw-gs (car tl) t (fx+ depth 1))))
          (t (cons (xae-mac-rw-gs hd t depth) (xae-mac-rw-gs tl t depth))))))))
 
-;; Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
-(def xae-mac-parse-mg-id (s i n acc)
-  (if (fx>= i n)
-    -1
-    (let ((c (at s i)))
-      (cond
-        ((fx= c 95) (if (fx> i 5) acc -1))
-        ((and (fx>= c 48) (fx<= c 57))
-         (xae-mac-parse-mg-id s (fx+ i 1) n (+ (* acc 10) (fx- c 48))))
-        (t -1)))))
+;; Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow.
+(def xae-mac-parse-mg-id ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (xae-mac-mgid-loop s i n acc))
 
 ;; Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.
 (def xae-mac-mg-ids (stk acc)

@@ -1473,7 +1473,10 @@
 ;; Check evaluator regressions in equality, actor messaging, and value guards.
 (def- xae-parity-t7-types-wave8-eval () (!io !fs !net !exec !actors !jit !try)
   (and
-    ;; 10. Wave-8 evaluator bug-hunt regressions (EVAL-1..EVAL-6, EVAL-8..EVAL-10)
+    ;; 10. Wave-8 evaluator bug-hunt regressions (EVAL-1..EVAL-6, EVAL-8..EVAL-10) + macro gensym id fixnum bound
+    (fx= (xae-mac-mgid-loop "__mg_1152921504606846975_x" 5 26 0) 1152921504606846975)
+    (fx= (xae-mac-mgid-loop "__mg_1152921504606846976_x" 5 26 0) -1)
+    (fx= (xae-mac-parse-mg-id "__mg_99999999999999999999999999_x" 5 33 0) -1)
     (xae-check-eval "w8-eval1-deep-list-equal"
       "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))
        (equal (mk 600 nil) (mk 600 nil))"
