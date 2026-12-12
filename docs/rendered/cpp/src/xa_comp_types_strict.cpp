@@ -2246,6 +2246,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     } else if ((npre > int64_t{0}) && (npre <= want)) {
       return al_list(xa_append_fast(pvals, xa_gtyp_drop_n(npre, fps)), nullptr, dyn, nullptr);
+    } else if (al_truthy(sp) && (npre > want)) {
+      return al_list(pvals, porig, dyn, true);
     } else {
       return al_list(fps, nullptr, dyn, nullptr);
     }
@@ -2315,7 +2317,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
 /// `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
 /// obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
-/// `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
+/// `--strict-types`, reconstructs positional arg types under `--strict-types` (when typed pids participate or the
+/// callee parameters are concrete), and checks claims/effects.
 [[nodiscard]] AlVal xa_gtyp_eval_apply_like(auto hn, auto args_orig, auto arg_vals, auto env, auto state, auto dyn) {
   const auto ft0 = xa_gtyp_deref(al_head(arg_vals), al_head(dyn));
   if (al_is_pair(ft0) && al_equal(al_head(ft0), "tp")) {
@@ -2350,8 +2353,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_truthy(xa_gtyp_any_typed_pid_p(al_tail(arg_vals), al_head(dyn)))) {
     throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": cannot ", al_cat(hn, " untyped callable to typed (pid ...) argument under --strict-types"))))));
   } else if (al_is_pair(ft0) && al_equal(al_head(ft0), "fn")) {
+    const auto sp = al_at_c<10>(state);
     const auto strict_pid_args = al_and(
-      al_at_c<10>(state),
+      sp,
       [&]() -> AlVal {
         return xa_gtyp_any_typed_pid_p(al_tail(arg_vals), al_head(dyn));
       }
@@ -2361,20 +2365,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [&]() -> AlVal {
         return al_or(
           al_and(
-            al_at_c<10>(state),
+            sp,
             [&]() -> AlVal {
               return xa_gtyp_any_typed_pid_p(al_nth(int64_t{1}, ft0), al_head(dyn));
             }
           ),
           [&]() -> AlVal {
             return al_and(
-              al_at_c<10>(state),
+              sp,
               [&]() -> AlVal {
                 return xa_gtyp_type_has_tp_p(al_list("values", al_nth(int64_t{1}, ft0)), al_head(dyn));
               }
             );
           }
         );
+      }
+    );
+    const auto has_vn = xa_vlu_type_has_vn_p(ft0, al_head(dyn));
+    const auto is_rest = (al_is_pair(args_orig) &&
+      al_is_sym(al_head(args_orig)) &&
+      (!al_is_null(al_head(args_orig))) &&
+      (!(al_is_null(xa_sb_get(al_cat(" ?rest:", al_str(al_head(args_orig))), al_at_c<3>(state))))));
+    const auto strict_mono = al_and(
+      sp,
+      [&]() -> AlVal {
+        return (al_is_null(has_vn) &&
+          al_is_null(is_rest) &&
+          al_is_null(xa_gtyp_has_uv_ge_p(al_nth(int64_t{1}, ft0), int64_t{0}, al_head(dyn))));
       }
     );
     [[maybe_unused]] const auto _pe = [&]() -> AlVal {
@@ -2403,7 +2420,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         } else {
           const auto tl = xa_gtyp_deref(al_tail(xa_gtyp_split_last(al_tail(arg_vals), nullptr)), al_head(dyn));
           [[maybe_unused]] const auto _rt = [&]() -> AlVal {
-            if (al_truthy(al_at_c<10>(state)) && al_is_pair(tl) && al_equal(al_head(tl), "tp")) {
+            if (al_truthy(sp) && al_is_pair(tl) && al_equal(al_head(tl), "tp")) {
               throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": ", al_cat(hn, al_cat(" spread argument must be a typed list under --strict-types, got ", xa_gtyp_fmt_eval(tl, al_head(dyn), nullptr))))))));
             } else {
               return true;
@@ -2428,8 +2445,40 @@ template <typename C> inline auto al_reverse(const C& xs) {
             dyn1
           );
         }
-      } else if (al_truthy(xa_vlu_type_has_vn_p(ft0, al_head(dyn)))) {
+      } else if (al_truthy(has_vn)) {
         return xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn);
+      } else if (al_truthy(strict_mono)) {
+        const auto ap = xa_gtyp_apply_args(ft0, al_tail(arg_vals), rem_orig, env, state, dyn);
+        if (al_truthy(al_nth(int64_t{3}, ap))) {
+          return xa_gtyp_call_fn_type(
+            hn,
+            ft0,
+            al_nth(int64_t{0}, ap),
+            al_nth(int64_t{1}, ap),
+            env,
+            state,
+            al_nth(int64_t{2}, ap)
+          );
+        } else {
+          const auto dyn1 = xa_gtyp_chk_apply_claims(
+            hn,
+            al_tail(arg_vals),
+            rem_orig,
+            al_nth(int64_t{1}, ft0),
+            env,
+            state,
+            al_nth(int64_t{2}, ap)
+          );
+          return xa_gtyp_call_fn_type(
+            hn,
+            ft0,
+            al_nth(int64_t{0}, ap),
+            al_nth(int64_t{1}, ap),
+            env,
+            state,
+            dyn1
+          );
+        }
       } else {
         const auto dyn1 = xa_gtyp_chk_apply_claims(
           hn,

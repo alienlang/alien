@@ -1335,6 +1335,8 @@ def xa_gtyp_apply_args(ft, rem_vals, rem_orig, env, state, dyn):
                 return [fps, None, dyn, None]
         elif ((npre > 0) and (npre <= want)):
             return [xa_append_fast(pvals, xa_gtyp_drop_n(npre, fps)), None, dyn, None]
+        elif (al_truthy(sp) and (npre > want)):
+            return [pvals, porig, dyn, True]
         else:
             return [fps, None, dyn, None]
 
@@ -1387,7 +1389,8 @@ def xa_gtyp_apply_known_empty_p(rem_vals, rem_orig, env, state, subst):
 # Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
 # `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
 # obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
-# `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
+# `--strict-types`, reconstructs positional arg types under `--strict-types` (when typed pids participate or the
+# callee parameters are concrete), and checks claims/effects.
 def xa_gtyp_eval_apply_like(hn, args_orig, arg_vals, env, state, dyn):
     ft0 = xa_gtyp_deref(head(arg_vals), head(dyn))
     if (pairp(ft0) and al_equal(head(ft0), "tp")):
@@ -1409,14 +1412,37 @@ def xa_gtyp_eval_apply_like(hn, args_orig, arg_vals, env, state, dyn):
         al_truthy(xa_gtyp_any_typed_pid_p(tail(arg_vals), head(dyn)))):
         raise RuntimeError(("Type error in " + (state[0] + (": cannot " + (hn + " untyped callable to typed (pid ...) argument under --strict-types")))))
     elif (pairp(ft0) and al_equal(head(ft0), "fn")):
-        strict_pid_args = (xa_gtyp_any_typed_pid_p(tail(arg_vals), head(dyn)) if al_truthy(state[10]) else None)
+        sp = state[10]
+        strict_pid_args = (xa_gtyp_any_typed_pid_p(tail(arg_vals), head(dyn)) if al_truthy(sp) else None)
         strict_pid = (
             strict_pid_args
             if al_truthy(strict_pid_args)
             else al_or(
-                (xa_gtyp_any_typed_pid_p(nth(1, ft0), head(dyn)) if al_truthy(state[10]) else None),
-                lambda: (xa_gtyp_type_has_tp_p(["values", nth(1, ft0)], head(dyn)) if al_truthy(state[10]) else None)
+                (xa_gtyp_any_typed_pid_p(nth(1, ft0), head(dyn)) if al_truthy(sp) else None),
+                lambda: (xa_gtyp_type_has_tp_p(["values", nth(1, ft0)], head(dyn)) if al_truthy(sp) else None)
             )
+        )
+        has_vn = xa_vlu_type_has_vn_p(ft0, head(dyn))
+        is_rest = (
+            pairp(args_orig) and
+            (
+                symbolp(head(args_orig)) and
+                (
+                    al_bool((not (head(args_orig) is None))) and
+                    al_bool((not (xa_sb_get((" ?rest:" + str(head(args_orig))), state[3]) is None)))
+                )
+            )
+        )
+        strict_mono = (
+            (
+                al_bool((has_vn is None)) and
+                (
+                    al_bool((is_rest is None)) and
+                    al_bool((xa_gtyp_has_uv_ge_p(nth(1, ft0), 0, head(dyn)) is None))
+                )
+            )
+            if al_truthy(sp)
+            else None
         )
         _pe = (
             raise_err(("Type error in " + (state[0] + (": argument to " + (hn + (" cannot pass typed (pid ...) to bare pid function " + xa_gtyp_fmt_eval(ft0, head(dyn), None)))))))
@@ -1441,15 +1467,25 @@ def xa_gtyp_eval_apply_like(hn, args_orig, arg_vals, env, state, dyn):
                                     )(xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap)))
                             )((
                                     raise_err(("Type error in " + (state[0] + (": " + (hn + (" spread argument must be a typed list under --strict-types, got " + xa_gtyp_fmt_eval(tl, head(dyn), None)))))))
-                                    if (al_truthy(state[10]) and pairp(tl) and al_equal(head(tl), "tp"))
+                                    if (al_truthy(sp) and pairp(tl) and al_equal(head(tl), "tp"))
                                     else True
                                 ))
                     )(xa_gtyp_deref(tail(xa_gtyp_split_last(tail(arg_vals), None)), head(dyn)))
                 )
-        )(xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn)) if al_truthy(strict_pid) else (xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn) if al_truthy(xa_vlu_type_has_vn_p(ft0, head(dyn))) else (
+        )(xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn)) if al_truthy(strict_pid) else (xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn) if al_truthy(has_vn) else ((
+            lambda ap:
+                (
+                    xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                    if al_truthy(nth(3, ap))
+                    else (
+                        lambda dyn1:
+                            xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
+                    )(xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap)))
+                )
+        )(xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn)) if al_truthy(strict_mono) else (
             lambda dyn1:
                 xa_gtyp_call_fn_type(hn, ft0, nth(1, ft0), None, env, state, dyn1)
-        )(xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn))))
+        )(xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn)))))
         if al_equal(hn, "spawn"):
             return cons("pid", tail(r))
         else:

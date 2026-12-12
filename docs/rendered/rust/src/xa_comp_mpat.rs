@@ -2565,7 +2565,7 @@ pub fn xa_mpat_binding_form(hn: Val, args: Val, gid: Val) -> Val {
             xa_mpat_if_some("if-some", head(args), nth(1, args), (if (n == 3) { nth(2, args) } else { None }), gid)
         }
     } else if (hn == "when-some") {
-        if (n < 1) {
+        if (n < 2) {
             panic!("{}", "when-some: expected (var expr) or ((var expr) ...) with valid variable symbols");
         } else {
             xa_mpat_if_some("when-some", head(args), xa_mac_mk_progn(tail(args)), None, gid)
@@ -2585,7 +2585,7 @@ pub fn xa_mpat_binding_form(hn: Val, args: Val, gid: Val) -> Val {
             )
         }
     } else {
-        if (n < 2) {
+        if (n < 3) {
             panic!("{}", "when-match: expected (when-match pattern expr body ...)");
         } else {
             cons(

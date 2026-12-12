@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 124 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 127 fns, 0 structs | 11 effectful]
 -module(alien_mod).
 -export([xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_need_union/3, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6, xa_umac_fw_len/2, xa_umac_fw_bind_one/2, xa_umac_fw_bind_ps/2, xa_umac_fw_pat_lex/2, xa_umac_fmr_out/4, xa_fev_plen_lim/3, xa_fev_plen/2, xa_fev_safe_equal/2, xa_fev_safe_member/3, xa_fev_clo_p/1, xa_fev_has_clo_p/1, xa_fev_apply_bi_sym/4, xa_fev_apply_bi/4, xa_umac_fw_ids_put/2, xa_umac_fw_mgc/3, xa_umac_fw_arg_ok_p/3, xa_umac_fchk_out_l/8, xa_umac_prescan_top/3, xa_umac_nt_desugar_fast/1, xa_umac_cmap_syms/2, xa_umac_syms_in_next/5]).
 
@@ -1578,6 +1578,90 @@ xa_umac_fmr_clr(Rcls, Sc, Mode, Wk) ->
             end
     end.
 
+%% Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution.
+% local
+xa_umac_fmr_sbn(Bs, Osc, Nsc, Racc, Nb, Rest, Isif, Lenx, Wk) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true ->
+            xa_rev_prepend(
+                Racc,
+                al_cons([2, Nb, nil], case (al_truthy(Isif) andalso (is_list(Rest) andalso Rest =/= [])) of
+                    true -> al_cons([0, al_car(Rest), Nsc], xa_umac_fmr_xs(al_cdr(Rest), Osc, al_cons([2, Lenx, nil], Wk)));
+                    false -> xa_umac_fmr_xs(Rest, Nsc, al_cons([2, Lenx, nil], Wk))
+                end)
+            );
+        false ->
+            B = al_car(Bs),
+            case ((is_list(B) andalso B =/= []) andalso (xa_umac_fw_len(B, 0) =:= 2)) of
+                true ->
+                    xa_umac_fmr_sbn(
+                        al_cdr(Bs),
+                        Osc,
+                        xa_umac_fw_bind_one(al_car(B), Nsc),
+                        [[2, 2, nil] | [[0, al_nth(1, B), Nsc] | al_cons([1, al_car(B)], Racc)]],
+                        al_wrap((Nb + 1)),
+                        Rest,
+                        Isif,
+                        Lenx,
+                        Wk
+                    );
+                false ->
+                    xa_umac_fmr_sbn(
+                        al_cdr(Bs),
+                        Osc,
+                        xa_umac_fw_bind_one(B, Nsc),
+                        al_cons([1, B], Racc),
+                        al_wrap((Nb + 1)),
+                        Rest,
+                        Isif,
+                        Lenx,
+                        Wk
+                    )
+            end
+    end.
+
+%% Queue `if-some`/`when-some` onto the module-output resolution stack.
+% local
+xa_umac_fmr_some(X, Isif, Sc, Wk) ->
+    Lx = xa_umac_fw_len(X, 0),
+    case ((Lx < 3) orelse al_null(al_pairp(al_nth(1, X)))) of
+        true -> al_cons([1, X], Wk);
+        false ->
+            Sp = al_nth(1, X),
+            Rest = al_cdr(al_cdr(X)),
+            case (is_atom(al_car(Sp)) andalso (xa_umac_fw_len(Sp, 0) =:= 2)) of
+                true -> Bsc = xa_umac_fw_bind_one(al_car(Sp), Sc),
+                [[1, al_car(X)] | [[1, al_car(Sp)] | [[0, al_nth(1, Sp), Sc] | al_cons([2, 2, nil], case (al_truthy(Isif) andalso (is_list(Rest) andalso Rest =/= [])) of
+    true -> al_cons([0, al_car(Rest), Bsc], xa_umac_fmr_xs(al_cdr(Rest), Sc, al_cons([2, Lx, nil], Wk)));
+    false -> xa_umac_fmr_xs(Rest, Bsc, al_cons([2, Lx, nil], Wk))
+end)]]];
+                false -> case (xa_umac_fw_len(Sp, 0) >= 0) of
+                    true -> xa_umac_fmr_sbn(Sp, Sc, Sc, [[1, al_car(X)]], 0, Rest, Isif, Lx, Wk);
+                    false -> al_cons([1, X], Wk)
+                end
+            end
+    end.
+
+%% Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns.
+% local
+xa_umac_fmr_ifm(X, Isif, Sc, Wk) ->
+    Lx = xa_umac_fw_len(X, 0),
+    case (Lx < 4) of
+        true -> al_cons([1, X], Wk);
+        false ->
+            Pat = al_nth(1, X),
+            Psc = xa_umac_fw_pat_lex(al_nth(1, X), Sc),
+            Rest = al_cdr(al_cdr(al_cdr(X))),
+            case (Psc =:= nil orelse Psc =:= []) of
+                true -> nil;
+                false ->
+                    [[1, al_car(X)] | [[1, Pat] | al_cons([0, al_nth(2, X), Sc], case (al_truthy(Isif) andalso (is_list(Rest) andalso Rest =/= [])) of
+    true -> al_cons([0, al_car(Rest), Psc], xa_umac_fmr_xs(al_cdr(Rest), Sc, al_cons([2, Lx, nil], Wk)));
+    false -> xa_umac_fmr_xs(Rest, Psc, al_cons([2, Lx, nil], Wk))
+end)]]
+            end
+    end.
+
 %% Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 % local
 xa_umac_fmr_form(X, Hn, Sc, Wk) ->
@@ -1653,55 +1737,61 @@ end)
 ))]];
                             false -> al_cons([1, X], Wk)
                         end;
-                        false -> case ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) of
-                            true -> nil;
-                            false -> case (Hn =:= "cond") of
-                                true -> W1 = xa_umac_fmr_clr(lists:reverse(al_cdr(X)), Sc, 0, al_cons([2, xa_umac_fw_len(X, 0), nil], Wk)),
-                                case (W1 =:= nil orelse W1 =:= []) of
+                        false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                            true -> xa_umac_fmr_some(X, (Hn =:= "if-some"), Sc, Wk);
+                            false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                true -> xa_umac_fmr_ifm(X, (Hn =:= "if-match"), Sc, Wk);
+                                false -> case ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) of
                                     true -> nil;
-                                    false -> al_cons([1, al_car(X)], W1)
-                                end;
-                                false -> case ((Hn =:= "case") orelse (Hn =:= "match")) of
-                                    true -> case (xa_umac_fw_len(X, 0) >= 2) of
-                                        true ->
-                                            W1_1 = xa_umac_fmr_clr(
-                                                lists:reverse(al_cdr(al_cdr(X))),
-                                                Sc,
-                                                case (Hn =:= "case") of
-                                                    true -> 1;
-                                                    false -> 2
-                                                end,
-                                                al_cons([2, xa_umac_fw_len(X, 0), nil], Wk)
-                                            ),
-                                            case (W1_1 =:= nil orelse W1_1 =:= []) of
-                                                true -> nil;
-                                                false -> [[1, al_car(X)] | al_cons([0, al_nth(1, X), Sc], W1_1)]
-                                            end;
-                                        false -> al_cons([1, X], Wk)
-                                    end;
-                                    false -> case (Hn =:= "recv-match") of
-                                        true -> W1_2 = xa_umac_fmr_clr(lists:reverse(al_cdr(X)), Sc, 3, al_cons([2, xa_umac_fw_len(X, 0), nil], Wk)),
-                                        case (W1_2 =:= nil orelse W1_2 =:= []) of
+                                    false -> case (Hn =:= "cond") of
+                                        true -> W1 = xa_umac_fmr_clr(lists:reverse(al_cdr(X)), Sc, 0, al_cons([2, xa_umac_fw_len(X, 0), nil], Wk)),
+                                        case (W1 =:= nil orelse W1 =:= []) of
                                             true -> nil;
-                                            false -> al_cons([1, al_car(X)], W1_2)
+                                            false -> al_cons([1, al_car(X)], W1)
                                         end;
-                                        false -> case al_truthy(xa_str_in(
-                                            Hn,
-                                            "if",
-                                            "and",
-                                            "or",
-                                            "progn",
-                                            "values",
-                                            "with-arena",
-                                            "catch-return",
-                                            "return-val",
-                                            "future",
-                                            "->>",
-                                            "__xa_while",
-                                            "__xa_setq"
-                                        )) of
-                                            true -> al_cons([6, X, Sc], Wk);
-                                            false -> al_cons([5, X, Sc], Wk)
+                                        false -> case ((Hn =:= "case") orelse (Hn =:= "match")) of
+                                            true -> case (xa_umac_fw_len(X, 0) >= 2) of
+                                                true ->
+                                                    W1_1 = xa_umac_fmr_clr(
+                                                        lists:reverse(al_cdr(al_cdr(X))),
+                                                        Sc,
+                                                        case (Hn =:= "case") of
+                                                            true -> 1;
+                                                            false -> 2
+                                                        end,
+                                                        al_cons([2, xa_umac_fw_len(X, 0), nil], Wk)
+                                                    ),
+                                                    case (W1_1 =:= nil orelse W1_1 =:= []) of
+                                                        true -> nil;
+                                                        false -> [[1, al_car(X)] | al_cons([0, al_nth(1, X), Sc], W1_1)]
+                                                    end;
+                                                false -> al_cons([1, X], Wk)
+                                            end;
+                                            false -> case (Hn =:= "recv-match") of
+                                                true -> W1_2 = xa_umac_fmr_clr(lists:reverse(al_cdr(X)), Sc, 3, al_cons([2, xa_umac_fw_len(X, 0), nil], Wk)),
+                                                case (W1_2 =:= nil orelse W1_2 =:= []) of
+                                                    true -> nil;
+                                                    false -> al_cons([1, al_car(X)], W1_2)
+                                                end;
+                                                false -> case al_truthy(xa_str_in(
+                                                    Hn,
+                                                    "if",
+                                                    "and",
+                                                    "or",
+                                                    "progn",
+                                                    "values",
+                                                    "with-arena",
+                                                    "catch-return",
+                                                    "return-val",
+                                                    "future",
+                                                    "->>",
+                                                    "__xa_while",
+                                                    "__xa_setq"
+                                                )) of
+                                                    true -> al_cons([6, X, Sc], Wk);
+                                                    false -> al_cons([5, X, Sc], Wk)
+                                                end
+                                            end
                                         end
                                     end
                                 end

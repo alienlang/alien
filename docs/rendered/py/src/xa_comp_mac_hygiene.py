@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1396,11 +1396,7 @@ def xa_mod_rw_some_ents(bs, lex, env, acc):
         b = head(bs)
         lhs = (head(b) if pairp(b) else None)
         x = (head(lhs) if pairp(lhs) else lhs)
-        nlhs = (
-            [head(lhs), xa_mod_rw_type(nth(1, lhs), xa_nth_safe(11, env), env)]
-            if (pairp(lhs) and pairp(tail(lhs)))
-            else lhs
-        )
+        nlhs = xa_mod_rw_bnd_pair(b, lex, None, env)
         nb = (cons(nlhs, xa_mod_rw_exprs(tail(b), lex, env)) if pairp(b) else b)
         return xa_mod_rw_some_ents(tail(bs), (xa_avl_put(string_downcase(str(x)), True, lex) if (symbolp(x) and (not (x is None))) else lex), env, cons(nb, acc))
 
@@ -2640,6 +2636,77 @@ def xa_mtp_call_head(s, sc, env):
     else:
         return r
 
+# Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+def xa_mtp_some_form(f, is_if, sc, mlex, env, tpset):
+    if (pairp(tail(f)) is None):
+        return xa_mtp_opaque(f, mlex, env)
+    else:
+        spec = nth(1, f)
+        rest = tail(tail(f))
+        if al_truthy(xa_mtp_hole_p(spec)):
+            return cons(head(f), cons(xa_mtp_hole(spec, mlex, env), xa_mtp_list(rest, sc, mlex, env, tpset)))
+        elif (pairp(spec) and
+            (symbolp(head(spec)) or al_truthy(xa_mtp_hole_p(head(spec)))) and
+            al_truthy(xa_proper_list_p(spec)) and
+            al_equal(xa_list_len(spec), 2)):
+            br = xa_mtp_bnds_loop([spec], sc, True, sc, mlex, env, tpset, None)
+            nspec = head(head(br))
+            bsc = tail(br)
+            if (al_truthy(is_if) and pairp(rest)):
+                return cons(
+                    head(f),
+                    cons(
+                        nspec,
+                        cons(xa_mtp_sub(head(rest), bsc, mlex, env, tpset), xa_mtp_list(tail(rest), sc, mlex, env, tpset))
+                    )
+                )
+            else:
+                return cons(head(f), cons(nspec, xa_mtp_list(rest, bsc, mlex, env, tpset)))
+        elif (pairp(spec) and al_truthy(xa_mtp_bnds_ok(spec))):
+            br = xa_mtp_bnds_loop(spec, sc, True, sc, mlex, env, tpset, None)
+            bsc = tail(br)
+            if (al_truthy(is_if) and pairp(rest)):
+                return cons(
+                    head(f),
+                    cons(
+                        head(br),
+                        cons(xa_mtp_sub(head(rest), bsc, mlex, env, tpset), xa_mtp_list(tail(rest), sc, mlex, env, tpset))
+                    )
+                )
+            else:
+                return cons(head(f), cons(head(br), xa_mtp_list(rest, bsc, mlex, env, tpset)))
+        else:
+            return xa_mtp_opaque(f, mlex, env)
+
+# Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+def xa_mtp_ifmatch_form(f, is_if, sc, mlex, env, tpset):
+    if ((pairp(tail(f)) is None) or (pairp(tail(tail(f))) is None)):
+        return xa_mtp_opaque(f, mlex, env)
+    else:
+        pat = nth(1, f)
+        nscrut = xa_mtp_sub(nth(2, f), sc, mlex, env, tpset)
+        rest = tail(tail(tail(f)))
+        pr = (
+            cons(xa_mtp_opaque(pat, mlex, env), xa_mtp_pat_syms([pat], sc))
+            if al_truthy(xa_mtp_pat_has_hole([pat]))
+            else xa_mod_pat_eval(pat, None, env, sc, None)
+        )
+        npat = head(pr)
+        psc = tail(pr)
+        if (al_truthy(is_if) and pairp(rest)):
+            return cons(
+                head(f),
+                cons(
+                    npat,
+                    cons(
+                        nscrut,
+                        cons(xa_mtp_sub(head(rest), psc, mlex, env, tpset), xa_mtp_list(tail(rest), sc, mlex, env, tpset))
+                    )
+                )
+            )
+        else:
+            return cons(head(f), cons(npat, cons(nscrut, xa_mtp_list(rest, psc, mlex, env, tpset))))
+
 # Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 # type annotations and leaving binders, quotes, and decls intact.
 def xa_mtp_expr_tp(f, sc, mlex, env, tpset):
@@ -2675,6 +2742,10 @@ def xa_mtp_expr_tp(f, sc, mlex, env, tpset):
             return xa_mtp_lambda(f, sc, mlex, env, tpset)
         elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
             return xa_mtp_bind_form(f, sc, mlex, env, tpset)
+        elif (al_equal(hn, "if-some") or al_equal(hn, "when-some")):
+            return xa_mtp_some_form(f, al_equal(hn, "if-some"), sc, mlex, env, tpset)
+        elif (al_equal(hn, "if-match") or al_equal(hn, "when-match")):
+            return xa_mtp_ifmatch_form(f, al_equal(hn, "if-match"), sc, mlex, env, tpset)
         elif (al_equal(hn, "def") or
             al_equal(hn, "defun") or
             al_equal(hn, "def-") or

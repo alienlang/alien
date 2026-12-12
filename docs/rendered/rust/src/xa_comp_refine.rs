@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 249 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -295,6 +295,8 @@ pub fn xa_ref_fv_binder_head_p(s: Val) -> Val {
         "par-let",
         "bind",
         "mv-let",
+        "if-some",
+        "when-some",
         "case",
         "match",
         "recv-match",
@@ -508,6 +510,13 @@ pub fn xa_ref_fv_push_binder(e: Val, sc: Val, tn: Val, rem: Val) -> Val {
         xa_ref_fv_push_bnd_specs(bs, sc, None, tn, xa_ref_fv_push_inits(bs, sc, xa_ref_fv_push_body(tail(tail(e)), nsc, rem)))
     } else if (hs == "let*") {
         xa_ref_fv_push_bnd_specs(bs, sc, true, tn, xa_ref_fv_push_inits_seq(bs, sc, xa_ref_fv_push_body(tail(tail(e)), nsc, rem)))
+    } else if ((hs == "if-some") || (hs == "when-some")) {
+        let sbs = (if (pairp(bs) && symbolp(head(bs))) { vec![bs] } else { bs });
+        let snsc = xa_ref_fv_add_names(sbs, sc);
+        let rest = tail(tail(e));
+        let then_es = (if (hs == "if-some") { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
+        let else_es = (if ((hs == "if-some") && pairp(rest)) { tail(rest) } else { None });
+        xa_ref_fv_push_bnd_specs(sbs, sc, true, tn, xa_ref_fv_push_inits_seq(sbs, sc, xa_ref_fv_push_body(then_es, snsc, xa_ref_fv_push_body(else_es, sc, rem))))
     } else if ((hs == "bind") || (hs == "mv-let")) {
         xa_ref_fv_push_var_specs(bs, nsc, tn, cons(cons(xa_nth_safe(2, e), sc), xa_ref_fv_push_body(tail(tail(tail(e))), nsc, rem)))
     } else if (hs == "cond") {
@@ -1165,6 +1174,13 @@ pub fn xa_ref_hy_chk_node(x: Val, hs: Val, env: Val, rtab: Val, tn: Val) -> Val 
         xa_ref_hy_chk_let_bnds(xa_nth_safe(1, x), hs, head(env), rtab, tn, tail(env))
     } else if (hs == "let*") {
         xa_ref_hy_chk_seq_bnds(xa_nth_safe(1, x), head(env), rtab, tn, tail(env))
+    } else if al_truthy(&(xa_str_in(hs, "if-some", "when-some"))) {
+        let bs = xa_nth_safe(1, x);
+        if (pairp(bs) && pairp(head(bs))) {
+            xa_ref_hy_chk_seq_bnds(bs, head(env), rtab, tn, tail(env))
+        } else {
+            true
+        }
     } else if al_truthy(&(xa_str_in(hs, "bind", "mv-let"))) {
         xa_ref_hy_chk_vars(xa_nth_safe(1, x), hs, xa_ref_fv_add_names(xa_nth_safe(1, x), head(env)), rtab, tn, tail(env))
     } else {
@@ -1175,8 +1191,8 @@ pub fn xa_ref_hy_chk_node(x: Val, hs: Val, env: Val, rtab: Val, tn: Val) -> Val 
 /// Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
 /// with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
 /// parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
-/// binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
-/// inside a generic record alias's field spec nothing else did until a use expanded it.
+/// / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
+/// (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
 pub fn xa_ref_tp_chk_node(x: Val, hs: Val, tps: Val, rtab: Val, tn: Val) -> Val {
     if ((hs == "lambda") && al_truthy(&(xa_ref_lam_form_p(x)))) {
         let sig = xa_split_defun_sig(tail(tail(x)));
@@ -1191,6 +1207,13 @@ pub fn xa_ref_tp_chk_node(x: Val, hs: Val, tps: Val, rtab: Val, tn: Val) -> Val 
         }
     } else if al_truthy(&(xa_str_in(hs, "let", "let*", "par-let"))) {
         xa_ref_tp_chk_bnds(xa_nth_safe(1, x), tps, rtab, tn)
+    } else if al_truthy(&(xa_str_in(hs, "if-some", "when-some"))) {
+        let bs = xa_nth_safe(1, x);
+        if (pairp(bs) && pairp(head(bs))) {
+            xa_ref_tp_chk_bnds(bs, tps, rtab, tn)
+        } else {
+            true
+        }
     } else if al_truthy(&(xa_str_in(hs, "bind", "mv-let"))) {
         xa_ref_tp_chk_specs(xa_nth_safe(1, x), tps, rtab, tn)
     } else {
@@ -1438,6 +1461,13 @@ pub fn xa_ref_hy_push(x: Val, hs: Val, env: Val, tn: Val, stk: Val) -> Val {
         xa_ref_hy_push_bnd_specs(xa_nth_safe(1, x), env, None, tn, xa_ref_hy_push_inits(xa_nth_safe(1, x), env, xa_ref_hy_push_list(xa_ref_tail(2, x), xa_ref_hy_env_add(xa_nth_safe(1, x), env), stk)))
     } else if (hs == "let*") {
         xa_ref_hy_push_bnd_specs(xa_nth_safe(1, x), env, true, tn, xa_ref_hy_push_seq(xa_nth_safe(1, x), env, xa_ref_tail(2, x), stk))
+    } else if al_truthy(&(xa_str_in(hs, "if-some", "when-some"))) {
+        let bs0 = xa_nth_safe(1, x);
+        let sbs = (if (pairp(bs0) && symbolp(head(bs0))) { vec![bs0] } else { bs0 });
+        let rest = xa_ref_tail(2, x);
+        let then_es = (if (hs == "if-some") { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
+        let else_es = (if ((hs == "if-some") && pairp(rest)) { tail(rest) } else { None });
+        xa_ref_hy_push_bnd_specs(sbs, env, true, tn, xa_ref_hy_push_seq(sbs, env, then_es, xa_ref_hy_push_list(else_es, env, stk)))
     } else if (hs == "lambda") {
         xa_ref_hy_push_lam(x, env, tn, stk)
     } else if al_truthy(&(xa_str_in(hs, "bind", "mv-let"))) {
@@ -2563,8 +2593,69 @@ pub fn xa_ref_rw_bind_form(node: Val, hn: Val, rtab: Val, tnames: Val, tps: Val)
     }
 }
 
-/// Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
-/// own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
+/// Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
+/// still short-circuits to `else` and later initializers never see an unvalidated value.
+pub fn xa_ref_rw_some_bnds(bnds: Val, who: Val, rtab: Val, tnames: Val, tps: Val, bacc: Val, chg: Val) -> Val {
+    if pairp(bnds).is_none() {
+        cons(reverse(bacc), chg)
+    } else {
+        let b = head(bnds);
+        if (pairp(b) &&
+            al_truthy(&(xa_proper_list_p(b))) &&
+            (xa_list_len(b) == 2) &&
+            pairp(head(b)) &&
+            al_truthy(&(xa_proper_list_p(head(b)))) &&
+            (xa_list_len(head(b)) == 2) &&
+            symbolp(head(head(b))) &&
+            (!head(head(b)).is_none())) {
+            let nm = head(head(b));
+            let r = xa_ref_type_pred(nth(1, head(b)), nm, rtab, tnames, tps, who);
+            if r.is_none() {
+                xa_ref_rw_some_bnds(tail(bnds), who, rtab, tnames, tps, cons(b, bacc), chg)
+            } else {
+                let wrapped = vec![
+                    sym("let"),
+                    vec![vec![sym("__xa_sv"), nth(1, b)]],
+                    vec![
+                        sym("if"),
+                        vec![sym("__xa_b_null"), sym("__xa_sv")],
+                        None,
+                        vec![
+                            sym("let"),
+                            vec![vec![vec![nm, head(r)], sym("__xa_sv")]],
+                            xa_ref_mk_assert(tail(r), who, nm),
+                            nm
+                        ]
+                    ]
+                ];
+                xa_ref_rw_some_bnds(tail(bnds), who, rtab, tnames, tps, cons(vec![vec![nm, head(r)], wrapped], bacc), true)
+            }
+        } else {
+            xa_ref_rw_some_bnds(tail(bnds), who, rtab, tnames, tps, cons(b, bacc), chg)
+        }
+    }
+}
+
+/// Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+pub fn xa_ref_rw_some_form(node: Val, hn: Val, rtab: Val, tnames: Val, tps: Val) -> Val {
+    if (xa_proper_list_p(node).is_none() ||
+        (xa_list_len(node) < 3) ||
+        (pairp(nth(1, node))).is_none() ||
+        (xa_proper_list_p(nth(1, node))).is_none() ||
+        (pairp(head(nth(1, node)))).is_none()) {
+        node
+    } else {
+        let r = xa_ref_rw_some_bnds(nth(1, node), hn, rtab, tnames, tps, None, None);
+        if tail(r).is_none() {
+            node
+        } else {
+            cons(head(node), cons(head(r), tail(tail(node))))
+        }
+    }
+}
+
+/// Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
+/// after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 /// parameters in scope, which a binder's type names as the parameter, never as a refined alias.
 pub fn xa_ref_lam_fix(node: Val, rtab: Val, tnames: Val, tps: Val) -> Val {
     if al_truthy(&(xa_ref_lam_form_p(node))) {
@@ -2573,6 +2664,8 @@ pub fn xa_ref_lam_fix(node: Val, rtab: Val, tnames: Val, tps: Val) -> Val {
         let hn = xa_ref_low(head(node));
         if al_truthy(&(xa_str_in(hn, "let", "let*", "par-let"))) {
             xa_ref_rw_let_form(node, hn, rtab, tnames, tps)
+        } else if al_truthy(&(xa_str_in(hn, "if-some", "when-some"))) {
+            xa_ref_rw_some_form(node, hn, rtab, tnames, tps)
         } else if al_truthy(&(xa_str_in(hn, "bind", "mv-let"))) {
             xa_ref_rw_bind_form(node, hn, rtab, tnames, tps)
         } else {
@@ -2916,7 +3009,7 @@ pub fn xa_ref_has_upper_p(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
-/// 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+/// 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
 pub fn xa_ref_lam_head_kind(c: Val) -> Val {
     if (c.is_none() || (!symbolp(c))) {
         0
@@ -2928,6 +3021,8 @@ pub fn xa_ref_lam_head_kind(c: Val) -> Val {
         3
     } else if (al_eq(c, sym("bind")) || al_eq(c, sym("mv-let"))) {
         4
+    } else if (al_eq(c, sym("if-some")) || al_eq(c, sym("when-some"))) {
+        5
     } else {
         let s = c.to_string();
         let n = s.len();
@@ -2941,6 +3036,8 @@ pub fn xa_ref_lam_head_kind(c: Val) -> Val {
                 3
             } else if al_truthy(&(xa_str_in(hs, "bind", "mv-let"))) {
                 4
+            } else if al_truthy(&(xa_str_in(hs, "if-some", "when-some"))) {
+                5
             } else {
                 0
             }
@@ -3014,6 +3111,16 @@ pub fn xa_ref_node_refined_p(x: Val, hk: Val) -> Val {
     } else if (hk == 4) {
         if pairp(tail(tail(x))) {
             (if pairp(tail(tail(tail(x)))) { xa_ref_binders_refined_p(nth(1, x)) } else { None })
+        } else {
+            None
+        }
+    } else if (hk == 5) {
+        if pairp(tail(tail(x))) {
+            if pairp(nth(1, x)) {
+                (if pairp(head(nth(1, x))) { xa_ref_bnds_refined_p(nth(1, x)) } else { None })
+            } else {
+                None
+            }
         } else {
             None
         }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 175 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1656,11 +1656,7 @@ function xaModRwSomeEnts(bs, lex, env, acc) {
     const b = head(bs);
     const lhs = (pairp(b) ? head(b) : null);
     const x = (pairp(lhs) ? head(lhs) : lhs);
-    const nlhs = (
-      (pairp(lhs) && pairp(tail(lhs)))
-        ? [head(lhs), xaModRwType(nth(1n, lhs), xaNthSafe(11n, env), env)]
-        : lhs
-    );
+    const nlhs = xaModRwBndPair(b, lex, null, env);
     const nb = (pairp(b) ? cons(nlhs, xaModRwExprs(tail(b), lex, env)) : b);
     return xaModRwSomeEnts(tail(bs), ((symbolp(x) && (!(x === null))) ? xaAvlPut(stringDowncase(al_str(x)), true, lex) : lex), env, cons(nb, acc));
   }
@@ -3113,6 +3109,85 @@ function xaMtpCallHead(s, sc, env) {
   }
 }
 
+/** Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`). */
+function xaMtpSomeForm(f, isIf, sc, mlex, env, tpset) {
+  if ((pairp(tail(f)) === null)) {
+    return xaMtpOpaque(f, mlex, env);
+  } else {
+    const spec = nth(1n, f);
+    const rest = tail(tail(f));
+    if (al_truthy(xaMtpHoleP(spec))) {
+      return cons(head(f), cons(xaMtpHole(spec, mlex, env), xaMtpList(rest, sc, mlex, env, tpset)));
+    } else if ((pairp(spec) &&
+      (symbolp(head(spec)) || al_truthy(xaMtpHoleP(head(spec)))) &&
+      al_truthy(xaProperListP(spec)) &&
+      al_equal(xaListLen(spec), 2n))) {
+      const br = xaMtpBndsLoop([spec], sc, true, sc, mlex, env, tpset, null);
+      const nspec = head(head(br));
+      const bsc = tail(br);
+      if ((al_truthy(isIf) && pairp(rest))) {
+        return cons(
+          head(f),
+          cons(
+            nspec,
+            cons(xaMtpSub(head(rest), bsc, mlex, env, tpset), xaMtpList(tail(rest), sc, mlex, env, tpset))
+          )
+        );
+      } else {
+        return cons(head(f), cons(nspec, xaMtpList(rest, bsc, mlex, env, tpset)));
+      }
+    } else if ((pairp(spec) && al_truthy(xaMtpBndsOk(spec)))) {
+      const br = xaMtpBndsLoop(spec, sc, true, sc, mlex, env, tpset, null);
+      const bsc = tail(br);
+      if ((al_truthy(isIf) && pairp(rest))) {
+        return cons(
+          head(f),
+          cons(
+            head(br),
+            cons(xaMtpSub(head(rest), bsc, mlex, env, tpset), xaMtpList(tail(rest), sc, mlex, env, tpset))
+          )
+        );
+      } else {
+        return cons(head(f), cons(head(br), xaMtpList(rest, bsc, mlex, env, tpset)));
+      }
+    } else {
+      return xaMtpOpaque(f, mlex, env);
+    }
+  }
+}
+
+/** Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`). */
+function xaMtpIfmatchForm(f, isIf, sc, mlex, env, tpset) {
+  if (((pairp(tail(f)) === null) || (pairp(tail(tail(f))) === null))) {
+    return xaMtpOpaque(f, mlex, env);
+  } else {
+    const pat = nth(1n, f);
+    const nscrut = xaMtpSub(nth(2n, f), sc, mlex, env, tpset);
+    const rest = tail(tail(tail(f)));
+    const pr = (
+      al_truthy(xaMtpPatHasHole([pat]))
+        ? cons(xaMtpOpaque(pat, mlex, env), xaMtpPatSyms([pat], sc))
+        : xaModPatEval(pat, null, env, sc, null)
+    );
+    const npat = head(pr);
+    const psc = tail(pr);
+    if ((al_truthy(isIf) && pairp(rest))) {
+      return cons(
+        head(f),
+        cons(
+          npat,
+          cons(
+            nscrut,
+            cons(xaMtpSub(head(rest), psc, mlex, env, tpset), xaMtpList(tail(rest), sc, mlex, env, tpset))
+          )
+        )
+      );
+    } else {
+      return cons(head(f), cons(npat, cons(nscrut, xaMtpList(rest, psc, mlex, env, tpset))));
+    }
+  }
+}
+
 /**
  * Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
  * type annotations and leaving binders, quotes, and decls intact.
@@ -3151,6 +3226,10 @@ function xaMtpExprTp(f, sc, mlex, env, tpset) {
       return xaMtpLambda(f, sc, mlex, env, tpset);
     } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
       return xaMtpBindForm(f, sc, mlex, env, tpset);
+    } else if ((al_equal(hn, "if-some") || al_equal(hn, "when-some"))) {
+      return xaMtpSomeForm(f, al_equal(hn, "if-some"), sc, mlex, env, tpset);
+    } else if ((al_equal(hn, "if-match") || al_equal(hn, "when-match"))) {
+      return xaMtpIfmatchForm(f, al_equal(hn, "if-match"), sc, mlex, env, tpset);
     } else if ((al_equal(hn, "def") ||
       al_equal(hn, "defun") ||
       al_equal(hn, "def-") ||

@@ -2517,7 +2517,7 @@ func xaMpatBindingForm(_ hn: Any?, _ args: Any?, _ gid: Any?) -> Any? {
             return xaMpatIfSome("if-some", args.0, nth(1, args), (n == 3 ? nth(2, args) : nil), gid)
         }
     } else if hn == "when-some" {
-        if n < 1 {
+        if n < 2 {
             fatalError("when-some: expected (var expr) or ((var expr) ...) with valid variable symbols")
         } else {
             return xaMpatIfSome("when-some", args.0, xaMacMkProgn(args.1), nil, gid)
@@ -2529,7 +2529,7 @@ func xaMpatBindingForm(_ hn: Any?, _ args: Any?, _ gid: Any?) -> Any? {
             return (["match", nth(1, args), [args.0, nth(2, args)], ["__xa_msyn", (n == 4 ? nth(3, args) : nil)]], gid)
         }
     } else {
-        if n < 2 {
+        if n < 3 {
             fatalError("when-match: expected (when-match pattern expr body ...)")
         } else {
             return (["match", nth(1, args), [args.0, xaMacMkProgn(args.1.1)], ["__xa_msyn", nil]], gid)
