@@ -312,7 +312,7 @@
                                (cat ", got " (xa-gtyp-fmt-eval val (car dyn) nil))))))))))))))
         (11 (xa-gtyp-cont-at-11 val fr rem state dyn))
         (12
-         (xa-gtyp-cont (vec-ref fr 1) (vec-ref fr 2) rem state (xa-gtyp-chk-any-args (vec-ref fr 3) (list val) state dyn)))
+         (xa-gtyp-cont-at-12 val fr rem state dyn))
         (13
          (let ((ndone (cons (xa-gtyp-primary-type val (car dyn)) (vec-ref fr 1)))
                (todo (vec-ref fr 2))
