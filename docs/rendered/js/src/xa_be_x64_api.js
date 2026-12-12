@@ -2689,7 +2689,15 @@ function xaBeX64EmitFnBodySvTd(airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMa
   );
   const fxRes = xaBeX64FixExtJcc(head(swRes), fr, tail(swRes), al_bool((!(al_eq(irRcs, irPeep)))));
   const irDead = xaBeX64DropDeadBlks(head(fxRes), null);
-  const irClean = (al_truthy(isrP) ? irDead : xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet));
+  const irClean0 = (al_truthy(isrP) ? irDead : xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet));
+  const irClean = (
+    (al_truthy(isrP) ||
+      al_truthy(xaCmodSandboxP(tail(fxRes))) ||
+      al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn), "ffi-export")) ||
+      (stringp(fnLbl) && (al_len(fnLbl) >= 3n) && al_truthy(stringEqAt(fnLbl, 0n, "rt_"))))
+      ? irClean0
+      : xaBeX64PpR2Pass(irClean0)
+  );
   return xaDwsX64FinishFn(
     xaBeX64GuardSink(irClean, tail(fxRes)),
     dbgM,
@@ -2699,7 +2707,7 @@ function xaBeX64EmitFnBodySvTd(airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMa
     vmap,
     fr,
     al_bool((!(al_eq(irRcs, irPeep)))),
-    al_bool((!(al_eq(irClean, irDead)))),
+    al_bool((!(al_eq(irClean0, irDead)))),
     tail(fxRes)
   );
 }

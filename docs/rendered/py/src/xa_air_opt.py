@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 217 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 219 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3429,4 +3429,47 @@ def xa_air_ptw_infer_caller_pl(cs, cands, vps, pl0, sites, nnp):
             return vps
         else:
             return pl0
+
+# Propagate `ref:`/`lbv:` on single-pred params (`bps` = nil) or loop-invariant header params (`bps` = back-edge preds).
+def xa_air_opt_dp_bind_rel(params, ea, j: int, bps, tname, blocks, pm0, pm):
+    if ((params is None) or (ea is None)):
+        return pm
+    else:
+        pn = xa_air_v_param_name(head(params))
+        a = head(ea)
+        ok = (
+            (
+                (True if (bps is None) else xa_air_opt_dp_all_be_id_p(bps, j, pn, tname, blocks))
+                if al_eq(xa_air_v_op_tag(a), sym("var"))
+                else None
+            )
+            if al_equal(str(xa_air_v_param_type(head(params))), "val")
+            else None
+        )
+        av = (xa_air_v_op_arg1(a) if al_truthy(ok) else None)
+        pm1 = (pm if (av is None) else map_put(pm, ("ref:" + pn), xa_air_opt_dp_ref_get(av, pm0)))
+        lbv = (None if (av is None) else pm0.get(("lbv:" + av)))
+        pm2 = (pm1 if (lbv is None) else map_put(pm1, ("lbv:" + pn), lbv))
+        return xa_air_opt_dp_bind_rel(tail(params), tail(ea), al_wrap((j + 1)), bps, tname, blocks, pm0, pm2)
+
+# True when every back-edge pred in `bps` passes `(var pn)` unchanged at param index `j` of `tname`.
+# local
+def xa_air_opt_dp_all_be_id_p(bps, j: int, pn, tname, blocks):
+    if (bps is None):
+        return True
+    else:
+        ea = xa_air_opt_dp_pred_eargs(head(bps), tname, blocks)
+        return (
+            (
+                (
+                    xa_air_opt_dp_all_be_id_p(tail(bps), j, pn, tname, blocks)
+                    if al_equal(nth(j, ea), [sym("var"), pn])
+                    else None
+                )
+                if (j < xa_list_len(ea))
+                else None
+            )
+            if pairp(ea)
+            else None
+        )
 

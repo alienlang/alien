@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 4 structs | 0 effectful]
+// [Alien pure view (rust) | 90 fns, 5 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1162,37 +1162,51 @@ pub mod acr_proto {
         }
     }
 
-    /// Decode one field value given validated field number and wire type and tail-continue msg loop.
+    /// Single decoded Protobuf field result returned to decode-msg-loop so the message decoder loop
+    /// stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum PbFieldRes {
+        PbFieldOk(ProtoField, i64),
+        PbFieldErr(String),
+    }
+
+    /// Decode one field value given validated field number and wire type, returning PbFieldRes.
     // local
-    fn decode_field_and_continue(buf: String, n: i64, pos: i64, fnum: i64, wtype: i64, count: i64, acc: Vec<ProtoField>) -> Result<Vec<ProtoField>, String> {
+    fn decode_field_value(buf: String, n: i64, pos: i64, fnum: i64, wtype: i64) -> PbFieldRes {
         if (wtype == 0) {
             if (pos >= n) {
-                err("varint: truncated input")
+                acr_proto::PbFieldRes::PbFieldErr("varint: truncated input")
             } else {
                 let b0 = al_at(buf, pos);
                 if (b0 < 128) {
-                    decode_msg_loop(buf, n, al_wrap((pos + 1)), al_wrap((count + 1)), cons(make_protofield(fnum, 0, acr_proto::ProtoVal::PbVarint(make_protou64(0, b0))), acc))
+                    acr_proto::PbFieldRes::PbFieldOk(
+                        make_protofield(fnum, 0, acr_proto::ProtoVal::PbVarint(make_protou64(0, b0))),
+                        al_wrap((pos + 1))
+                    )
                 } else {
                     let p1 = al_wrap((pos + 1));
                     if (p1 >= n) {
-                        err("varint: truncated input")
+                        acr_proto::PbFieldRes::PbFieldErr("varint: truncated input")
                     } else {
                         let b1 = al_at(buf, p1);
                         if (b1 < 128) {
-                            decode_msg_loop(buf, n, al_wrap((pos + 2)), al_wrap((count + 1)), cons(
+                            acr_proto::PbFieldRes::PbFieldOk(
                                 make_protofield(
                                     fnum,
                                     0,
                                     acr_proto::ProtoVal::PbVarint(make_protou64(0, ((b0 & 127) | al_wrap((b1 << 7)))))
                                 ),
-                                acc
-                            ))
+                                al_wrap((pos + 2))
+                            )
                         } else {
                             let __xar_m = proto_decode_varint_u64(buf, pos);
                             if false {
-                                err(e)
+                                acr_proto::PbFieldRes::PbFieldErr(e)
                             } else if false {
-                                decode_msg_loop(buf, n, tail(p), al_wrap((count + 1)), cons(make_protofield(fnum, 0, acr_proto::ProtoVal::PbVarint(head(p))), acc))
+                                acr_proto::PbFieldRes::PbFieldOk(
+                                    make_protofield(fnum, 0, acr_proto::ProtoVal::PbVarint(head(p))),
+                                    tail(p)
+                                )
                             } else {
                                 None
                             }
@@ -1202,54 +1216,57 @@ pub mod acr_proto {
             }
         } else if (wtype == 1) {
             if (!(al_truthy(&(span_ok(pos, 8, n))))) {
-                err("fixed64: truncated input")
+                acr_proto::PbFieldRes::PbFieldErr("fixed64: truncated input")
             } else {
                 let lo = bytes_u32_at(buf, pos);
                 let hi = bytes_u32_at(buf, al_wrap((pos + 4)));
-                decode_msg_loop(buf, n, al_wrap((pos + 8)), al_wrap((count + 1)), cons(make_protofield(fnum, 1, acr_proto::ProtoVal::PbFixed64(make_protou64(hi, lo))), acc))
+                acr_proto::PbFieldRes::PbFieldOk(
+                    make_protofield(fnum, 1, acr_proto::ProtoVal::PbFixed64(make_protou64(hi, lo))),
+                    al_wrap((pos + 8))
+                )
             }
         } else if (wtype == 2) {
             if (pos >= n) {
-                err("varint: truncated input")
+                acr_proto::PbFieldRes::PbFieldErr("varint: truncated input")
             } else {
                 let b0 = al_at(buf, pos);
                 if (b0 < 128) {
                     let start = al_wrap((pos + 1));
                     let end = al_wrap((start + b0));
                     if (end > n) {
-                        err("proto: truncated length-delimited field")
+                        acr_proto::PbFieldRes::PbFieldErr("proto: truncated length-delimited field")
                     } else {
-                        decode_msg_loop(buf, n, end, al_wrap((count + 1)), cons(
+                        acr_proto::PbFieldRes::PbFieldOk(
                             make_protofield(
                                 fnum,
                                 2,
                                 acr_proto::ProtoVal::PbBytes((&buf[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
                             ),
-                            acc
-                        ))
+                            end
+                        )
                     }
                 } else {
                     let __xar_m = proto_decode_varint_u64(buf, pos);
                     if false {
-                        err(e)
+                        acr_proto::PbFieldRes::PbFieldErr(e)
                     } else if false {
                         let u = head(p);
                         let start = tail(p);
                         if ((!(protou64_hi(u) == 0)) || (protou64_lo(u) > 16777216)) {
-                            err("proto: length-delimited field exceeds 16 MiB bound")
+                            acr_proto::PbFieldRes::PbFieldErr("proto: length-delimited field exceeds 16 MiB bound")
                         } else {
                             let end = al_wrap((start + protou64_lo(u)));
                             if (end > n) {
-                                err("proto: truncated length-delimited field")
+                                acr_proto::PbFieldRes::PbFieldErr("proto: truncated length-delimited field")
                             } else {
-                                decode_msg_loop(buf, n, end, al_wrap((count + 1)), cons(
+                                acr_proto::PbFieldRes::PbFieldOk(
                                     make_protofield(
                                         fnum,
                                         2,
                                         acr_proto::ProtoVal::PbBytes((&buf[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
                                     ),
-                                    acc
-                                ))
+                                    end
+                                )
                             }
                         }
                     } else {
@@ -1259,17 +1276,21 @@ pub mod acr_proto {
             }
         } else if (wtype == 5) {
             if (!(al_truthy(&(span_ok(pos, 4, n))))) {
-                err("fixed32: truncated input")
+                acr_proto::PbFieldRes::PbFieldErr("fixed32: truncated input")
             } else {
-                decode_msg_loop(buf, n, al_wrap((pos + 4)), al_wrap((count + 1)), cons(make_protofield(fnum, 5, acr_proto::ProtoVal::PbFixed32(bytes_u32_at(buf, pos))), acc))
+                acr_proto::PbFieldRes::PbFieldOk(
+                    make_protofield(fnum, 5, acr_proto::ProtoVal::PbFixed32(bytes_u32_at(buf, pos))),
+                    al_wrap((pos + 4))
+                )
             }
         } else {
-            err("proto: unsupported wire type")
+            acr_proto::PbFieldRes::PbFieldErr("proto: unsupported wire type")
         }
     }
 
     /// Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
-    /// single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+    /// single-byte tags (field numbers 1..15) while staying strictly self-tail-recursive
+    /// (O(1) stack on Wasm32 --wasm-no-tail-call).
     // local
     fn decode_msg_loop(buf: String, n: i64, pos: i64, count: i64, acc: Vec<ProtoField>) -> Result<Vec<ProtoField>, String> {
         if (pos == n) {
@@ -1288,14 +1309,28 @@ pub mod acr_proto {
                 } else if ((!(wtype == 0)) && (!(wtype == 1)) && (!(wtype == 2)) && (!(wtype == 5))) {
                     err("tag: invalid wire type")
                 } else {
-                    decode_field_and_continue(buf, n, al_wrap((pos + 1)), fnum, wtype, count, acc)
+                    match decode_field_value(buf, n, al_wrap((pos + 1)), fnum, wtype) {
+                        acr_proto::PbFieldRes::PbFieldErr(e) => {
+                            err(e)
+                        }
+                        acr_proto::PbFieldRes::PbFieldOk(fld, nxt) => {
+                            decode_msg_loop(buf, n, nxt, al_wrap((count + 1)), cons(fld, acc))
+                        }
+                    }
                 }
             } else {
                 let __xar_m = proto_decode_tag(buf, pos);
                 if false {
                     err(e)
                 } else if false {
-                    decode_field_and_continue(buf, n, tail(tp), head(head(tp)), tail(head(tp)), count, acc)
+                    match decode_field_value(buf, n, tail(tp), head(head(tp)), tail(head(tp))) {
+                        acr_proto::PbFieldRes::PbFieldErr(e) => {
+                            err(e)
+                        }
+                        acr_proto::PbFieldRes::PbFieldOk(fld, nxt) => {
+                            decode_msg_loop(buf, n, nxt, al_wrap((count + 1)), cons(fld, acc))
+                        }
+                    }
                 } else {
                     None
                 }

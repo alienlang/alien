@@ -2,6 +2,22 @@
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if (a is b or a == b) else None
 
 # Suite 20: Wave-T18 Pillar B reference-evaluator tests, split into focused groups below the function cap.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -210,11 +226,48 @@ def xae_test_t18b_dyn_rt():
         (
             (
                 (
-                    xae_assert_err_msg(
-                        "t18b-dyn-forged-rt-guard",
-                        "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
-                        "Runtime type error",
-                        xae_make_env()
+                    (
+                        (
+                            (
+                                (
+                                    al_bool(al_num_eq(xae_parse_uint_loop("1152921504606846975", 0, 19, 0), 1152921504606846975)) and
+                                    (
+                                        al_bool(al_num_eq(xae_parse_uint_loop("1152921504606846976", 0, 19, 0), -1)) and
+                                        (
+                                            al_bool(al_num_eq(xae_parse_uint_loop("2305843009213693956", 0, 19, 0), -1)) and
+                                            (
+                                                al_equal(xae_t18b_dyn_unnom("|2305843009213693956:step"), "|2305843009213693956:step") and
+                                                (
+                                                    al_equal(xae_t18b_dyn_unnom("|1152921504606846975:step"), "|1152921504606846975:step") and
+                                                    al_bool((not al_truthy(xae_type_ok_p("vecn:2305843009213693954", [1, 2], {}))))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                                if al_truthy(xae_assert_err_msg(
+                                    "t18b-dyn-unnom-max-fixnum-add-overflow-rej",
+                                    "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|1152921504606846975:step\") 1 (lambda ((a any)) -> i64 99)))",
+                                    "does not implement trait step",
+                                    xae_make_env()
+                                ))
+                                else None
+                            )
+                            if al_truthy(xae_assert_err_msg(
+                                "t18b-dyn-unnom-fixnum-wrap-rej",
+                                "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|2305843009213693956:step\") 1 (lambda ((a any)) -> i64 99)))",
+                                "does not implement trait step",
+                                xae_make_env()
+                            ))
+                            else None
+                        )
+                        if al_truthy(xae_assert_err_msg(
+                            "t18b-dyn-forged-rt-guard",
+                            "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
+                            "Runtime type error",
+                            xae_make_env()
+                        ))
+                        else None
                     )
                     if al_truthy(xae_assert_run(
                         "t18b-dyn-cached-and-dual-and-alias",

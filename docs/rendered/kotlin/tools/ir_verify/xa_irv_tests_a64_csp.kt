@@ -412,6 +412,67 @@ private fun xavA64CspPosCases(): List<Any?> {
                     listOf("ret")
                 )
             )
+        ),
+        listOf(
+            "a64-r14-pos-ccmp-fixnum-guard",
+            null,
+            xavA64CspTDump(
+                "xfn_r581p1",
+                3L,
+                listOf(
+                    listOf("lbl", "xfn_r581p1"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 48L),
+                    listOf("movz", 16L, 3L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("stp-off", 21L, 20L, 29L, -4L),
+                    listOf("mov-rr", 19L, 0L),
+                    listOf("tst-bm", 19L, 0L, 2L),
+                    listOf("ccmp-i", 19L, 0L, 4L, "eq"),
+                    listOf("bcond", "le", ".Lskip"),
+                    listOf("sbfm", 1L, 19L, 3L, 63L),
+                    listOf("mul", 1L, 1L, 19L),
+                    listOf("add-r-lsl", 21L, 1L, 1L, 1L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lskip"),
+                    listOf("ldp-off", 20L, 19L, 29L, -3L),
+                    listOf("ldur-x", 21L, 29L, -32L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            )
+        ),
+        listOf(
+            "a64-r14-pos-x25-copy-fixnum-guard",
+            null,
+            xavA64CspTDump(
+                "xfn_r581p2",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r581p2"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 48L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("stur-x", 25L, 29L, -32L),
+                    listOf("mov-rr", 25L, 2L),
+                    listOf("tst-bm", 2L, 0L, 2L),
+                    listOf("bcond", "ne", ".Lskip"),
+                    listOf("add-i", 19L, 25L, 8L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lskip"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("ldur-x", 25L, 29L, -32L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            )
         )
     )
 }
@@ -2839,6 +2900,94 @@ private fun xavA64NegGcR14CasesB(): List<Any?> {
                     listOf("csel", 5L, 5L, 16L, "gt"),
                     listOf("add-i", 19L, 5L, 8L),
                     listOf("bl", "rt_b_cons"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ),
+        listOf(
+            "a64-r14-neg-r1-ccmp-wrong-nzcv",
+            null,
+            xavA64R14V1(
+                "xfn_r581n1",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r581n1"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("mov-rr", 19L, 0L),
+                    listOf("tst-bm", 19L, 0L, 2L),
+                    listOf("ccmp-i", 19L, 0L, 0L, "eq"),
+                    listOf("bcond", "le", ".Lskip"),
+                    listOf("add-i", 19L, 19L, 8L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lskip"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ),
+        listOf(
+            "a64-r14-neg-r1-ccmp-wrong-cond",
+            null,
+            xavA64R14V1(
+                "xfn_r581n2",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r581n2"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("mov-rr", 19L, 0L),
+                    listOf("tst-bm", 19L, 0L, 2L),
+                    listOf("ccmp-i", 19L, 0L, 4L, "ne"),
+                    listOf("bcond", "le", ".Lskip"),
+                    listOf("add-i", 19L, 19L, 8L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lskip"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ),
+        listOf(
+            "a64-r14-neg-r1-x30-lr-fixnum-guard",
+            null,
+            xavA64R14V1(
+                "xfn_r581n3",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r581n3"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("tst-bm", 30L, 0L, 2L),
+                    listOf("bcond", "ne", ".Lskip"),
+                    listOf("add-i", 19L, 30L, 8L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lskip"),
                     listOf("ldur-x", 19L, 29L, -16L),
                     listOf("mov-rr", 31L, 29L),
                     listOf("ldp-post", 29L, 30L, 31L, 2L),

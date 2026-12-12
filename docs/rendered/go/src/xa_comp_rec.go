@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 261 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 272 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5609,7 +5609,7 @@ func xaAirOptBwUleDomP(vr any, k int64, b int64, cx any, n int64) any {
 }
 
 func xaAirOptLFnPostRo(fn any, roFns any) any {
-	return xaAirWproofLCheck(xaAirOptR1SinkColdFn(xaAirOptR1SinkBrFn(xaAirOptR1Load2WinFn(xaAirOptR1SinkBrFn(xaAirOptR1Sar3Fn(xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(xaAirOptR1Sar3Fn(xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))))))))))))))
+	return xaAirWproofLCheck(xaAirOptR1SinkColdFn(xaAirOptR1SinkBrFn(xaAirOptR1Load2WinFn(xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(xaAirOptR1Sar3Fn(xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(xaAirOptR1Sar3Fn(xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))))))))))))))))
 }
 
 func xaAirOptLFnPost(fn any) any {
@@ -5646,7 +5646,10 @@ func xaAirPtwPostFnsData(fns any, modData any) any {
 	fns1b := xaAirOptLInlineRoLoopFns(fns1)
 	fns2 := xaAirIpaSvnmPromoteX64(fns1b)
 	roFns := xaAirPwfRoFns(fns2, map[any]any{})
-	return xaAirWproofLCheckPreIpa(xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, nil)), nil)
+	return xaAirWproofLCheckPreIpa(
+		xaAirOptR2PostMod(xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, nil))),
+		nil,
+	)
 }
 
 func xaAirPtwPostFnsRo(fns any, roFns any, acc any) any {
@@ -6061,5 +6064,167 @@ func xaAirDpUltNonnegAddP(a any, b any, srng any, blocks any, valtbl any) any {
 			}
 		}
 	}
+}
+
+// Shared R2 fresh suffix allocator and memory-forwarding table helpers (placed here to keep `xa_air_fmt` < 3000 LOC).
+func xaAirR2SfxFreeP(keys any, sfx any, tbl any) any {
+	if (keys == nil) {
+		return true
+	} else if alHas(tbl, alCat(alHead(keys), sfx)) {
+		return nil
+	} else {
+		return xaAirR2SfxFreeP(alTail(keys), sfx, tbl)
+	}
+}
+
+func xaAirR2PickSfx(pfx any, vkeys any, bkeys any, vt any, bi any, k int64) any {
+	sfx := alCat(pfx, alCat(alStr(k), "_"))
+	if (alTruthy(xaAirR2SfxFreeP(vkeys, sfx, vt)) && alTruthy(xaAirR2SfxFreeP(bkeys, sfx, bi))) {
+		return sfx
+	} else {
+		return xaAirR2PickSfx(pfx, vkeys, bkeys, vt, bi, alWrap((k + 1)))
+	}
+}
+
+func xaAirR2mTySz(ty any) int64 {
+	if (pairp(ty) &&
+		alEqual(alHead(ty), alSym("vec")) &&
+		alEqual(nth(1, ty), "f64") &&
+		alEqual(nth(2, ty), 2)) {
+		return 16
+	} else if (alEqual(ty, "f64") || alEqual(ty, "i64") || alEqual(ty, "val")) {
+		return 8
+	} else if (alEqual(ty, "i32") || alEqual(ty, "f32")) {
+		return 4
+	} else if alEqual(ty, "i16") {
+		return 2
+	} else if alEqual(ty, "i8") {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+func xaAirR2mTyKey(ty any) string {
+	if pairp(ty) {
+		return alCat("v:", alCat(alStr(nth(1, ty)), alCat(":", alStr(nth(2, ty)))))
+	} else {
+		return alStr(ty)
+	}
+}
+
+// Keep ONLY entries on the EXACT SAME base SSA name whose byte range `[ed, ed+es)` is strictly disjoint from `[d, d+sz)`.
+// Every entry on any different base SSA name (may alias!) and every overlapping entry on the same base is DROPPED.
+func xaAirR2mKill(entList any, base any, d int64, sz int64, acc any) any {
+	if (entList == nil) {
+		return acc
+	} else {
+		e := alHead(entList)
+		eb := nth(0, e)
+		ed := nth(2, e)
+		es := nth(3, e)
+		keep := (alEqual(eb, base) && ((ed >= alWrap((d + sz))) || (d >= alWrap((ed + es)))))
+		return xaAirR2mKill(
+			alTail(entList),
+			base,
+			d,
+			sz,
+			func() any { if alTruthy(keep) { return alCons(e, acc) }; return acc }(),
+		)
+	}
+}
+
+// Transitively chase `sub-m` with cycle detection (fail-closed -> nil).
+// local
+func xaAirR2mChase(op any, sm any, seen any, fuel int64) any {
+	if (!(alEq(xaAirVOpTag(op), alSym("var")))) {
+		return op
+	} else if (fuel <= 0) {
+		return nil
+	} else {
+		vn := xaAirVOpArg1(op)
+		if alHas(seen, vn) {
+			return nil
+		} else {
+			nx := alGet(sm, vn)
+			if (nx == nil) {
+				return op
+			} else {
+				return xaAirR2mChase(nx, sm, alPut(seen, vn, true), alWrap((fuel - 1)))
+			}
+		}
+	}
+}
+
+func xaAirR2mFlatten(ks any, sm any, lim int64, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		v := xaAirR2mChase(alGet(sm, alHead(ks)), sm, alPut(map[any]any{}, alHead(ks), true), lim)
+		if (v == nil) {
+			return nil
+		} else {
+			return xaAirR2mFlatten(alTail(ks), sm, lim, alPut(acc, alHead(ks), v))
+		}
+	}
+}
+
+func xaAirR2mFind(entList any, base any, ty any, d int64) any {
+	if (entList == nil) {
+		return nil
+	} else if (alEqual(nth(0, alHead(entList)), base) &&
+		alEqual(nth(1, alHead(entList)), ty) &&
+		(nth(2, alHead(entList)) == d)) {
+		return alHead(entList)
+	} else {
+		return xaAirR2mFind(alTail(entList), base, ty, d)
+	}
+}
+
+// True when `attrs` contains only harmless fixnum-kind hints (`k0`/`k1`) or is nil.
+func xaAirR2jtAttrsOkP(attrs any) any {
+	if (attrs == nil) {
+		return true
+	} else if (pairp(alHead(attrs)) &&
+		(alEqual(alStr(alHead(alHead(attrs))), "k0") || alEqual(alStr(alHead(alHead(attrs))), "k1"))) {
+		return xaAirR2jtAttrsOkP(alTail(attrs))
+	} else {
+		return nil
+	}
+}
+
+func xaAirR2vDefPos(insts []any, i int64, n int64, defM any, posM any) any {
+	if (i >= n) {
+		return alCons(defM, posM)
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		if (pairp(ds) && (alTail(ds) == nil)) {
+			dn := xaAirVDstName(alHead(ds))
+			return xaAirR2vDefPos(insts, alWrap((i + 1)), n, alPut(defM, dn, ins), alPut(posM, dn, i))
+		} else {
+			return xaAirR2vDefPos(insts, alWrap((i + 1)), n, defM, posM)
+		}
+	}
+}
+
+func xaAirR2vRoPureP(op any) any {
+	return (alEqual(op, "l.fadd") ||
+		alEqual(op, "l.fsub") ||
+		alEqual(op, "l.fmul") ||
+		alEqual(op, "l.fdiv") ||
+		alEqual(op, "l.fsqrt") ||
+		alEqual(op, "l.add") ||
+		alEqual(op, "l.sub") ||
+		alEqual(op, "l.mul") ||
+		alEqual(op, "l.bitcast") ||
+		alEqual(op, "l.val.bits") ||
+		alEqual(op, "l.fix.word") ||
+		alEqual(op, "h.const") ||
+		alEqual(op, "v.add") ||
+		alEqual(op, "v.sub") ||
+		alEqual(op, "v.mul") ||
+		alEqual(op, "v.broadcast") ||
+		alEqual(op, "v.extract"))
 }
 

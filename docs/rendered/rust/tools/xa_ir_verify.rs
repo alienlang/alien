@@ -162,9 +162,11 @@ pub fn xav_default_cfg() -> XaiCfgMap {
     m_25
 }
 
-/// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+/// Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow.
 pub fn xav_parse_pos_int_loop(s: String, i: i64, n: i64, acc: i64) -> Val {
-    if (i >= n) {
+    if (acc > 16) {
+        None
+    } else if (i >= n) {
         acc
     } else {
         let c = al_at(s, i);

@@ -832,14 +832,14 @@ xal_validate_out_path(OutPath, Inputs) ->
         end
     end.
 
-%% Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+%% Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
 % local
 xal_source_paths(Srcs, Acc) ->
     case (Srcs =:= nil orelse Srcs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             S = al_car(Srcs),
-            C = bytes_find_byte(S, 0, 58),
+            C = xal_as_rfind_byte(S, al_wrap((al_len(S) - 1)), 58),
             P = case (C > 0) of
                 true -> al_sub(S, 0, C);
                 false -> S

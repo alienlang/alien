@@ -352,6 +352,16 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   (out.append(al_str(args)), ...);
   return out;
 }
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -2147,7 +2157,38 @@ inline AlVal al_print_err(const AlVal&) { return nullptr; }
 [[nodiscard]] XaaeStList xaire_tests_23_vred(XaaeStList acc) {
   const auto m68a = "(air-module st68a (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (z f64) (l.bitcast (type f64) (i 0)))\n                 (= (nan f64) (l.fdiv z z))\n                 (= (five f64) (l.cvt.f64.i64 (i 5)))\n                 (l.store (type f64) buf (i 0) five)\n                 (l.store (type f64) buf (i 8) nan)\n                 (= (v (vec f64 2)) (v.load (type (vec f64 2)) buf (i 0)))\n                 (= (rmin f64) (v.reduce (sym min) (type (vec f64 2)) v))\n                 (= (rmax f64) (v.reduce (sym max) (type (vec f64 2)) v))\n                 (= (c1 b1) (l.fcmp (sym uno) rmin rmin))\n                 (= (c2 b1) (l.fcmp (sym uno) rmax rmax))\n                 (= (i1 i64) (l.zext (type i64) c1))\n                 (= (i2 i64) (l.zext (type i64) c2))\n                 (= (s i64) (l.add i1 i2))\n                 (ret s))))";
   const auto m68b = "(air-module st68b (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (a f32) (l.cvt.f32.f64 (f 16777216.0)))\n                 (= (b f32) (l.cvt.f32.f64 (f 0.5)))\n                 (l.store (type f32) buf (i 0) a)\n                 (l.store (type f32) buf (i 4) b)\n                 (l.store (type f32) buf (i 8) b)\n                 (l.store (type f32) buf (i 12) b)\n                 (= (v (vec f32 4)) (v.load (type (vec f32 4)) buf (i 0)))\n                 (= (r f32) (v.reduce (sym add) (type (vec f32 4)) v))\n                 (= (d f64) (l.cvt.f64.f32 r))\n                 (= (w i64) (l.cvt.i64.f64 d))\n                 (ret w))))";
-  [[maybe_unused]] const auto _x_th_1 = acc;
+  const auto f_big = xaire_parse_cli(sexp("--fuel", "99999999999999999999999"), xaire_default_cfg());
+  const auto f_ovf = xaire_parse_cli(sexp("--fuel", "1152921504606846976"), xaire_default_cfg());
+  const auto f_neg = xaire_parse_cli(sexp("--fuel", "-5"), xaire_default_cfg());
+  const auto f_ok = xaire_parse_cli(sexp("--fuel", "1000"), xaire_default_cfg());
+  const auto cli_ok = al_and(
+    al_is_null(al_head(f_big)),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_null(al_head(f_ovf)),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_null(al_head(f_neg)),
+            [&]() -> AlVal {
+              return al_and(
+                al_head(f_ok),
+                [&]() -> AlVal {
+                  return (al_get(al_tail(f_ok), "fuel") == int64_t{1000});
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto acc_2 = al_cons(std::vector<AlVal>{
+    "68c.cli_fuel_bigint_reject",
+    cli_ok,
+    (al_truthy(cli_ok) ? "ok" : "bad"),
+    "ok",
+  }, acc);
+  [[maybe_unused]] const auto _x_th_1 = acc_2;
   [[maybe_unused]] const auto _x_th_2 = xaire_st_check(
     "68a.vreduce_nan_minmax",
     m68a,

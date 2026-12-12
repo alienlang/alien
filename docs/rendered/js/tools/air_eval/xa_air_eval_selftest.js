@@ -5,6 +5,7 @@
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -496,7 +497,25 @@ function xaireTests22Audit(acc) {
 function xaireTests23Vred(acc) {
   const m68a = "(air-module st68a (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (z f64) (l.bitcast (type f64) (i 0)))\n                 (= (nan f64) (l.fdiv z z))\n                 (= (five f64) (l.cvt.f64.i64 (i 5)))\n                 (l.store (type f64) buf (i 0) five)\n                 (l.store (type f64) buf (i 8) nan)\n                 (= (v (vec f64 2)) (v.load (type (vec f64 2)) buf (i 0)))\n                 (= (rmin f64) (v.reduce (sym min) (type (vec f64 2)) v))\n                 (= (rmax f64) (v.reduce (sym max) (type (vec f64 2)) v))\n                 (= (c1 b1) (l.fcmp (sym uno) rmin rmin))\n                 (= (c2 b1) (l.fcmp (sym uno) rmax rmax))\n                 (= (i1 i64) (l.zext (type i64) c1))\n                 (= (i2 i64) (l.zext (type i64) c2))\n                 (= (s i64) (l.add i1 i2))\n                 (ret s))))";
   const m68b = "(air-module st68b (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (a f32) (l.cvt.f32.f64 (f 16777216.0)))\n                 (= (b f32) (l.cvt.f32.f64 (f 0.5)))\n                 (l.store (type f32) buf (i 0) a)\n                 (l.store (type f32) buf (i 4) b)\n                 (l.store (type f32) buf (i 8) b)\n                 (l.store (type f32) buf (i 12) b)\n                 (= (v (vec f32 4)) (v.load (type (vec f32 4)) buf (i 0)))\n                 (= (r f32) (v.reduce (sym add) (type (vec f32 4)) v))\n                 (= (d f64) (l.cvt.f64.f32 r))\n                 (= (w i64) (l.cvt.i64.f64 d))\n                 (ret w))))";
-  const __th_1 = acc;
+  const fBig = xaireParseCli(["--fuel", "99999999999999999999999"], xaireDefaultCfg());
+  const fOvf = xaireParseCli(["--fuel", "1152921504606846976"], xaireDefaultCfg());
+  const fNeg = xaireParseCli(["--fuel", "-5"], xaireDefaultCfg());
+  const fOk = xaireParseCli(["--fuel", "1000"], xaireDefaultCfg());
+  const cliOk = (
+    (head(fBig) === null)
+      ? (
+        (head(fOvf) === null)
+          ? (
+            (head(fNeg) === null)
+              ? (al_truthy(head(fOk)) ? al_bool(((tail(fOk).get("fuel") ?? null) === 1000n)) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const acc_2 = cons(["68c.cli_fuel_bigint_reject", cliOk, (al_truthy(cliOk) ? "ok" : "bad"), "ok"], acc);
+  const __th_1 = acc_2;
   const __th_2 = xaireStCheck("68a.vreduce_nan_minmax", m68a, "xa_main", null, 10000n, null, sym("done"), "2", __th_1);
   return xaireStCheck("68b.vreduce_f32_single_round", m68b, "xa_main", null, 10000n, null, sym("done"), "16777218", __th_2);
 }

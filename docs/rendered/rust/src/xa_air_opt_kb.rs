@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 264 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4668,6 +4668,511 @@ pub fn xa_air_opt_kb_sp_guard(tst: Val, env: Val, thn_b: Val, st: Val) -> Val {
         xa_air_opt_kb_sp_add(v, (if al_truthy(&(orp)) { sym("ost") } else { sym("st") }), head(s), tail(s), None, thn_b, st)
     } else {
         st
+    }
+}
+
+/// True when `op` is a 100% pure, non-memory, non-trapping AIR-L op safe to sink down the dominator tree.
+// local
+fn xa_air_cs_pure_op_p(op: Val) -> Val {
+    let n = op.len();
+    if (n < 4) {
+        None
+    } else {
+        let c0 = al_at(op, 0);
+        let c2 = al_at(op, 2);
+        if (c0 == 104) {
+            (op == "h.const")
+        } else if (!((c0 == 108) && (al_at(op, 1) == 46))) {
+            None
+        } else if (c2 == 97) {
+            ((op == "l.add") || (op == "l.and"))
+        } else if (c2 == 101) {
+            (op == "l.eq")
+        } else if (c2 == 102) {
+            (op == "l.fix.word")
+        } else if (c2 == 103) {
+            ((op == "l.gt") || (op == "l.ge"))
+        } else if (c2 == 108) {
+            ((op == "l.lt") || (op == "l.le"))
+        } else if (c2 == 110) {
+            ((op == "l.ne") || ((op == "l.neg") || (op == "l.not")))
+        } else if (c2 == 111) {
+            (op == "l.or")
+        } else if (c2 == 115) {
+            (
+                (op == "l.shl") ||
+                ((op == "l.sar") || ((op == "l.shr") || ((op == "l.sub") || (op == "l.sext"))))
+            )
+        } else if (c2 == 116) {
+            (op == "l.trunc")
+        } else if (c2 == 117) {
+            ((op == "l.ult") || ((op == "l.ule") || ((op == "l.ugt") || (op == "l.uge"))))
+        } else if (c2 == 118) {
+            (op == "l.val.bits")
+        } else if (c2 == 120) {
+            (op == "l.xor")
+        } else if (c2 == 122) {
+            (op == "l.zext")
+        } else {
+            None
+        }
+    }
+}
+
+/// Count `'var` operands in `ops`.
+// local
+fn xa_air_cs_var_cnt(ops: Val, acc: i64) -> Val {
+    if ops.is_none() {
+        acc
+    } else if al_eq(xa_air_v_op_tag(head(ops)), sym("var")) {
+        xa_air_cs_var_cnt(tail(ops), al_wrap((acc + 1)))
+    } else {
+        xa_air_cs_var_cnt(tail(ops), acc)
+    }
+}
+
+/// Update `ub-m` (`var -> (map blk-id -> count)`) adding `delta` (`+1` or `-1`) at block `b` for each `'var` in `ops`.
+// local
+fn xa_air_cs_add_ops(ops: Val, b: i64, delta: i64, ub_m: Val) -> Val {
+    if ops.is_none() {
+        ub_m
+    } else {
+        let op = head(ops);
+        let tg = xa_air_v_op_tag(op);
+        if al_eq(tg, sym("var")) {
+            let vn = xa_air_v_op_arg1(op);
+            let bm0 = ub_m.get(vn);
+            let bm = (if bm0.is_none() { HashMap::new() } else { bm0 });
+            let c0 = {
+                let v = bm.get(b);
+                if v.is_none() {
+                    0
+                } else {
+                    v
+                }
+            };
+            let c1 = al_wrap((c0 + delta));
+            let bm1 = (if (c1 <= 0) { map_del(bm, b) } else { map_put(bm, b, c1) });
+            xa_air_cs_add_ops(tail(ops), b, delta, map_put(ub_m, vn, bm1))
+        } else if al_eq(tg, sym("blk-ref")) {
+            xa_air_cs_add_ops(xa_append_fast(nth(2, op), tail(ops)), b, delta, ub_m)
+        } else if al_eq(tg, sym("sw-arm")) {
+            xa_air_cs_add_ops(cons(nth(2, op), tail(ops)), b, delta, ub_m)
+        } else {
+            xa_air_cs_add_ops(tail(ops), b, delta, ub_m)
+        }
+    }
+}
+
+/// Build initial `ub-m` across all blocks in `rpo`.
+// local
+fn xa_air_cs_build_ub(rpo: Val, blocks: Vec<Val>, ub_m: Val) -> Val {
+    if rpo.is_none() {
+        ub_m
+    } else {
+        let b = head(rpo);
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let m1 = xa_air_cs_build_ub_is(iv, 0, iv.len(), b, ub_m);
+        let tm = xa_air_blk_term(blk);
+        let m2 = (if tm.is_none() { m1 } else { xa_air_cs_add_ops(xa_air_term_args(tm), b, 1, m1) });
+        xa_air_cs_build_ub(tail(rpo), blocks, m2)
+    }
+}
+
+/// Records per-block operand use counts from instruction vector `iv` into `ub-m`.
+// local
+fn xa_air_cs_build_ub_is(iv: Vec<Val>, i: i64, n: i64, b: i64, ub_m: Val) -> Val {
+    if (i >= n) {
+        ub_m
+    } else {
+        xa_air_cs_build_ub_is(iv, al_wrap((i + 1)), n, b, xa_air_cs_add_ops(xa_air_inst_args(al_vec_ref(iv, i)), b, 1, ub_m))
+    }
+}
+
+/// Collect natural-loop back-edge sources grouped by header block ID `h -> (list u ...)`.
+// local
+fn xa_air_cs_back_edges(rpo: Val, blocks: Vec<Val>, blkidx: Val, idom: Val, acc: Val) -> Val {
+    if rpo.is_none() {
+        acc
+    } else {
+        let u = head(rpo);
+        let tm = xa_air_blk_term(al_vec_ref(blocks, u));
+        let acc1 = (if tm.is_none() { acc } else { xa_air_cs_be_ops(xa_air_term_args(tm), u, blkidx, idom, acc) });
+        xa_air_cs_back_edges(tail(rpo), blocks, blkidx, idom, acc1)
+    }
+}
+
+/// Collects retreating back-edges `b -> h` from terminator operands `ops` using dominator relation `idom`.
+// local
+fn xa_air_cs_be_ops(ops: Val, u: i64, blkidx: Val, idom: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        acc
+    } else {
+        let op = head(ops);
+        let tg = xa_air_v_op_tag(op);
+        if al_eq(tg, sym("blk-ref")) {
+            let h = blkidx.get(xa_air_v_op_arg1(op).to_string());
+            xa_air_cs_be_ops(tail(ops), u, blkidx, idom, if ((!h.is_none()) && al_truthy(&(xa_air_v_dom_p(h, u, idom)))) {
+                map_put(acc, h, cons(u, acc.get(h)))
+            } else {
+                acc
+            })
+        } else if al_eq(tg, sym("sw-arm")) {
+            xa_air_cs_be_ops(cons(nth(2, op), tail(ops)), u, blkidx, idom, acc)
+        } else {
+            xa_air_cs_be_ops(tail(ops), u, blkidx, idom, acc)
+        }
+    }
+}
+
+/// Compute exact natural-loop nesting depth per block ID from header -> back-edge-srcs map `be-m`.
+// local
+fn xa_air_cs_loop_depths(hdrs: Val, be_m: Val, preds_m: Val, dm: Val) -> Val {
+    if hdrs.is_none() {
+        dm
+    } else {
+        let h = head(hdrs);
+        let body = xa_air_cs_loop_bfs(be_m.get(h), h, preds_m, map_put(HashMap::new(), h, true));
+        xa_air_cs_loop_depths(tail(hdrs), be_m, preds_m, xa_air_cs_inc_depth(map_keys(body), dm))
+    }
+}
+
+/// Computes the natural-loop block set of header `h` by reverse BFS from its back-edge sources.
+// local
+fn xa_air_cs_loop_bfs(wl: Val, h: i64, preds_m: Val, seen: Val) -> Val {
+    if wl.is_none() {
+        seen
+    } else {
+        let x = head(wl);
+        if seen.contains_key(x) {
+            xa_air_cs_loop_bfs(tail(wl), h, preds_m, seen)
+        } else {
+            xa_air_cs_loop_bfs(xa_append_fast(preds_m.get(x), tail(wl)), h, preds_m, map_put(seen, x, true))
+        }
+    }
+}
+
+/// Increments loop nesting depth in `dm` for every block in one natural loop body.
+// local
+fn xa_air_cs_inc_depth(ks: Val, dm: Val) -> Val {
+    if ks.is_none() {
+        dm
+    } else {
+        let k = head(ks);
+        xa_air_cs_inc_depth(tail(ks), map_put(dm, k, al_wrap(({
+            let v = dm.get(k);
+            if v.is_none() {
+                0
+            } else {
+                v
+            }
+        } + 1))))
+    }
+}
+
+/// Dominator-tree LCA of block IDs `a` and `b` using `idom` and `rpo-pos`.
+// local
+fn xa_air_cs_lca2(a: i64, b: i64, idom: Val, rpo_pos: Val) -> Val {
+    if (a == b) {
+        a
+    } else if (rpo_pos.get(a) > rpo_pos.get(b)) {
+        xa_air_cs_lca2(idom.get(a), b, idom, rpo_pos)
+    } else {
+        xa_air_cs_lca2(a, idom.get(b), idom, rpo_pos)
+    }
+}
+
+/// Computes the dominator-tree LCA of a non-empty list of user block ids.
+// local
+fn xa_air_cs_lca_list(bs: Val, cur: Val, idom: Val, rpo_pos: Val) -> Val {
+    if bs.is_none() {
+        cur
+    } else {
+        xa_air_cs_lca_list(tail(bs), xa_air_cs_lca2(cur, head(bs), idom, rpo_pos), idom, rpo_pos)
+    }
+}
+
+/// Sink pure instructions in reverse-RPO + reverse-inst order down to their dominator-tree LCA target `T`.
+/// True when `iv` contains a `call.rt` to `rt_fbip_*_vec_set` (never sink into PTW vector-set fallback blocks before PTW runs!).
+// local
+fn xa_air_cs_has_fbip_p(iv: Vec<Val>, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = al_vec_ref(iv, i);
+        let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
+        let as_ = xa_air_inst_args(ins);
+        if ((op == "call.rt") &&
+            pairp(as_) &&
+            al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) &&
+            al_truthy(&({
+                let rn = xa_air_v_op_arg1(head(as_)).to_string();
+                (
+                    (rn == "rt_fbip_i32_vec_set") ||
+                    (
+                        (rn == "rt_fbip_i64_vec_set") ||
+                        (
+                            (rn == "rt_fbip_u8_vec_set") ||
+                            ((rn == "rt_fbip_f64_vec_set") || ((rn == "rt_fbip_f32_vec_set") || (rn == "rt_fbip_vec_set")))
+                        )
+                    )
+                )
+            }))) {
+            true
+        } else {
+            xa_air_cs_has_fbip_p(iv, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// True when `attrs` contains only ordinary fixnum/tag0 annotations (excludes CT/secret or special attributes).
+// local
+fn xa_air_cs_attrs_ok_p(attrs: Val) -> Val {
+    if attrs.is_none() {
+        true
+    } else if (pairp(head(attrs)) &&
+        al_truthy(&({
+            let k = head(head(attrs)).to_string();
+            ((k == "k0") || ((k == "k1") || (k == "tag0")))
+        }))) {
+        xa_air_cs_attrs_ok_p(tail(attrs))
+    } else {
+        None
+    }
+}
+
+/// True when any block in `blocks[b..nb)` contains `h.arena.exit` (prevents sinking any load across an arena exit).
+// local
+fn xa_air_cs_has_aexit_p(blocks: Vec<Val>, b: i64, nb: i64) -> Val {
+    if (b >= nb) {
+        None
+    } else {
+        let iv = xa_air_blk_insts(al_vec_ref(blocks, b));
+        if al_truthy(&(xa_air_cs_blk_aexit_p(iv, 0, iv.len()))) {
+            true
+        } else {
+            xa_air_cs_has_aexit_p(blocks, al_wrap((b + 1)), nb)
+        }
+    }
+}
+
+/// Scans one block's instructions for `h.arena.exit`.
+// local
+fn xa_air_cs_blk_aexit_p(iv: Vec<Val>, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        None
+    } else if (xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(iv, i))) == "h.arena.exit") {
+        true
+    } else {
+        xa_air_cs_blk_aexit_p(iv, al_wrap((i + 1)), n)
+    }
+}
+
+/// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
+// local
+fn xa_air_cs_rrpo(rrpo: Val, blocks: Vec<Val>, valtbl: Val, nomv: Val, has_aexit: Val, idom: Val, rpo_pos: Val, dm: Val, frefs: Val, ub_m: Val, sunk_m: Val, keep_m: Val, chg: Val) -> Val {
+    if rrpo.is_none() {
+        vec![sunk_m, keep_m, chg]
+    } else {
+        let b = head(rrpo);
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let db = {
+            let v = dm.get(b);
+            if v.is_none() {
+                0
+            } else {
+                v
+            }
+        };
+        let r = xa_air_cs_scan_blk(iv, al_wrap((iv.len() - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, None, None);
+        xa_air_cs_rrpo(tail(rrpo), blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, nth(0, r), nth(1, r), (if al_truthy(&(nth(3, r))) { map_put(keep_m, b, nth(2, r)) } else { keep_m }), (if al_truthy(&(chg)) { chg } else { nth(3, r) }))
+    }
+}
+
+/// Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
+// local
+fn xa_air_cs_scan_blk(iv: Vec<Val>, i: i64, b: i64, db: i64, blocks: Vec<Val>, valtbl: Val, nomv: Val, has_aexit: Val, idom: Val, rpo_pos: Val, dm: Val, frefs: Val, ub_m: Val, sunk_m: Val, kept: Val, bchg: Val) -> Val {
+    if (i < 0) {
+        vec![ub_m, sunk_m, kept, bchg]
+    } else {
+        let ins = al_vec_ref(iv, i);
+        let dsts = xa_air_inst_dsts(ins);
+        let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
+        let as_ = xa_air_inst_args(ins);
+        let imm_str_len = if (!al_truthy(&(has_aexit))) {
+            if (op == "l.load") {
+                if (xa_list_len(as_) == 3) {
+                    if (nth(2, as_) == vec![sym("imm-i"), 6]) {
+                        xa_air_opt_licm_vec_len_args_p(as_, valtbl)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let one = if pairp(dsts) {
+            if tail(dsts).is_none() {
+                if xa_air_inst_facts(ins).is_none() {
+                    if al_truthy(&(xa_air_cs_attrs_ok_p(xa_air_inst_attrs(ins)))) {
+                        al_or(xa_air_cs_pure_op_p(op), || imm_str_len)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let d0 = (if al_truthy(&(one)) { xa_air_v_dst_name(head(dsts)) } else { None });
+        let dty = (if al_truthy(&(one)) { xa_air_v_dst_type(head(dsts)).to_string() } else { "" });
+        let bm = (if (al_truthy(&(one)) && (!frefs.contains_key(d0))) { ub_m.get(d0) } else { None });
+        let uks = (if ((!bm.is_none()) && (bm.len() > 0)) { map_keys(bm) } else { None });
+        let tgt = (if pairp(uks) { xa_air_cs_lca_list(tail(uks), head(uks), idom, rpo_pos) } else { None });
+        let dt = if tgt.is_none() {
+            9999
+        } else {
+            {
+                let v = dm.get(tgt);
+                if v.is_none() {
+                    0
+                } else {
+                    v
+                }
+            }
+        };
+        let tblk = (if tgt.is_none() { None } else { al_vec_ref(blocks, tgt) });
+        let tattrs = (if tblk.is_none() { None } else { xa_air_blk_attrs(tblk) });
+        let ok = if (!tgt.is_none()) {
+            if (!(tgt == b)) {
+                if (dt <= db) {
+                    if al_truthy(&(xa_air_v_dom_p(b, tgt, idom))) {
+                        if al_truthy(&((if al_truthy(&(nomv)) { nomv } else { ((dt < db) || (!(dty == "val"))) }))) {
+                            if (!(al_truthy(&(xa_air_v_has_attr_p(tattrs, "handler"))))) {
+                                if (!(al_truthy(&(xa_air_cs_has_fbip_p(xa_air_blk_insts(tblk), 0, xa_air_blk_insts(tblk).len()))))) {
+                                    if (dt < db) {
+                                        true
+                                    } else {
+                                        al_or(xa_air_v_has_attr_p(tattrs, "cold"), || xa_air_v_has_attr_p(tattrs, "pwf-cold"))
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(ok)) {
+            let ub1 = xa_air_cs_add_ops(as_, tgt, 1, xa_air_cs_add_ops(as_, b, -1, ub_m));
+            let sm1 = map_put(sunk_m, tgt, cons(ins, sunk_m.get(tgt)));
+            xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub1, sm1, kept, true)
+        } else {
+            xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, cons(ins, kept), bchg)
+        }
+    }
+}
+
+/// Rebuilds the block vector by removing sunk instructions from source blocks and prepending them at targets.
+// local
+fn xa_air_cs_rebuild_blks(blocks: Vec<Val>, b: i64, nb: i64, sunk_m: Val, keep_m: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let sk = sunk_m.get(b);
+        let has_k = keep_m.contains_key(b);
+        xa_air_cs_rebuild_blks(blocks, al_wrap((b + 1)), nb, sunk_m, keep_m, cons(
+            if (sk.is_none() && (!al_truthy(&(has_k)))) {
+                blk
+            } else {
+                {
+                    let body = if al_truthy(&(has_k)) {
+                        keep_m.get(b)
+                    } else {
+                        reverse(xa_air_opt_gvn_prefix(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), None))
+                    };
+                    let nins = xa_air_list_to_vec((if sk.is_none() { body } else { xa_append_fast(sk, body) }));
+                    xa_air_mk_blk(
+                        b,
+                        xa_air_blk_name(blk),
+                        xa_air_blk_params(blk),
+                        nins,
+                        xa_air_blk_term(blk),
+                        xa_air_blk_attrs(blk)
+                    )
+                }
+            },
+            acc
+        ))
+    }
+}
+
+/// `-O2` general pure cold/exit code sinking pass: sinks pure non-memory ops to dominator-tree LCA (`depth[T] <= depth[B]`).
+pub fn xa_air_opt_l_cold_sink_fn(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = (if vecp(blocks) { blocks.len() } else { 0 });
+    if ((nb <= 2) ||
+        (!al_truthy(&(xa_air_opt_loop_enabled_p(fn_)))) ||
+        al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb)))) {
+        fn_
+    } else {
+        let blkidx = xa_air_fn_blkidx(fn_);
+        let pri = xa_air_opt_blks_pri(blocks, blkidx);
+        let preds_m = nth(0, pri);
+        let rpo = nth(1, pri);
+        let idom = nth(2, pri);
+        if al_truthy(&(xa_air_opt_rpo_has_hcase_p(rpo, blocks))) {
+            fn_
+        } else {
+            let rpo_pos = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
+            let be_m = xa_air_cs_back_edges(rpo, blocks, blkidx, idom, HashMap::new());
+            let dm = xa_air_cs_loop_depths(map_keys(be_m), be_m, preds_m, HashMap::new());
+            let frefs = xa_air_uiv_fact_refs(
+                fn_,
+                blocks,
+                0,
+                nb,
+                xa_air_dbp_mark_pfacts(xa_air_fn_params(fn_), HashMap::new())
+            );
+            let ub_m = xa_air_cs_build_ub(rpo, blocks, HashMap::new());
+            let nomv = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "sv-nomv");
+            let has_aexit = xa_air_cs_has_aexit_p(blocks, 0, nb);
+            let r = xa_air_cs_rrpo(reverse(rpo), blocks, xa_air_fn_valtbl(fn_), nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, HashMap::new(), HashMap::new(), None);
+            if (!(al_truthy(&(nth(2, r))))) {
+                fn_
+            } else {
+                xa_air_opt_rebuild_fn_bi(
+                    fn_,
+                    xa_air_cs_rebuild_blks(blocks, 0, nb, nth(0, r), nth(1, r), None),
+                    blkidx
+                )
+            }
+        }
     }
 }
 

@@ -2616,7 +2616,7 @@ xae_t18b_dyn_unnom(S) ->
         true -> xae_parse_uint_loop(S, 1, C, 0);
         false -> -1
     end,
-    case ((N >= 0) andalso (al_wrap((C + al_wrap((1 + N)))) =< al_len(S))) of
+    case ((N >= 0) andalso (N =< al_wrap((al_len(S) - al_wrap((C + 1)))))) of
         true -> al_sub(S, al_wrap((C + 1)), al_wrap((C + al_wrap((1 + N)))));
         false -> S
     end.

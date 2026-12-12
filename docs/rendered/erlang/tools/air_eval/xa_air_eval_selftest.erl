@@ -1211,7 +1211,37 @@ xaire_tests_22_audit(Acc) ->
 xaire_tests_23_vred(Acc) ->
     M68a = "(air-module st68a (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (z f64) (l.bitcast (type f64) (i 0)))\n                 (= (nan f64) (l.fdiv z z))\n                 (= (five f64) (l.cvt.f64.i64 (i 5)))\n                 (l.store (type f64) buf (i 0) five)\n                 (l.store (type f64) buf (i 8) nan)\n                 (= (v (vec f64 2)) (v.load (type (vec f64 2)) buf (i 0)))\n                 (= (rmin f64) (v.reduce (sym min) (type (vec f64 2)) v))\n                 (= (rmax f64) (v.reduce (sym max) (type (vec f64 2)) v))\n                 (= (c1 b1) (l.fcmp (sym uno) rmin rmin))\n                 (= (c2 b1) (l.fcmp (sym uno) rmax rmax))\n                 (= (i1 i64) (l.zext (type i64) c1))\n                 (= (i2 i64) (l.zext (type i64) c2))\n                 (= (s i64) (l.add i1 i2))\n                 (ret s))))",
     M68b = "(air-module st68b (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (a f32) (l.cvt.f32.f64 (f 16777216.0)))\n                 (= (b f32) (l.cvt.f32.f64 (f 0.5)))\n                 (l.store (type f32) buf (i 0) a)\n                 (l.store (type f32) buf (i 4) b)\n                 (l.store (type f32) buf (i 8) b)\n                 (l.store (type f32) buf (i 12) b)\n                 (= (v (vec f32 4)) (v.load (type (vec f32 4)) buf (i 0)))\n                 (= (r f32) (v.reduce (sym add) (type (vec f32 4)) v))\n                 (= (d f64) (l.cvt.f64.f32 r))\n                 (= (w i64) (l.cvt.i64.f64 d))\n                 (ret w))))",
-    _Th1 = Acc,
+    FBig = xaire_parse_cli(["--fuel", "99999999999999999999999"], xaire_default_cfg()),
+    FOvf = xaire_parse_cli(["--fuel", "1152921504606846976"], xaire_default_cfg()),
+    FNeg = xaire_parse_cli(["--fuel", "-5"], xaire_default_cfg()),
+    FOk = xaire_parse_cli(["--fuel", "1000"], xaire_default_cfg()),
+    CliOk = case al_null(al_car(FBig)) of
+        true ->
+            case al_null(al_car(FOvf)) of
+                true ->
+                    case al_null(al_car(FNeg)) of
+                        true ->
+                            case al_truthy(al_car(FOk)) of
+                                true ->
+                                    (maps:get("fuel", al_cdr(FOk), nil) =:= 1000);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Acc_1 = al_cons(al_vec([
+    "68c.cli_fuel_bigint_reject",
+    CliOk,
+    case al_truthy(CliOk) of
+        true -> "ok";
+        false -> "bad"
+    end,
+    "ok"
+]), Acc),
+    _Th1 = Acc_1,
     _Th2 = xaire_st_check("68a.vreduce_nan_minmax", M68a, "xa_main", nil, 10000, nil, done, "2", _Th1),
     xaire_st_check(
         "68b.vreduce_f32_single_round",

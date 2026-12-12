@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1814,6 +1814,199 @@ func xavA64SaStepAdr(op AlSym, ins []any, imap []any, s int64, i int64, spm int6
 	return spm1, so1, tcm1
 }
 
+// Build merged `(100..104)` discriminant correlation preserving `ca`'s correlation against `cb`/`eb`/`sa-b`, or nil.
+func xavA64MergeDiscKeep(c1 XaiIntIntMap, ca XaiIntIntMap, cb XaiIntIntMap, eb XaiIntIntMap, saB int64) any {
+	if (!(alHas(ca, 100) && alHas(ca, 101))) {
+		return nil
+	} else {
+		k := alGet(ca, 100)
+		w := alGet(ca, 101)
+		dr0 := alMapGetOr(ca, 102, 0)
+		dm := alMapGetOr(ca, 104, xavBit(dr0))
+		cleanB := func() any { if (w < 0) { return ((alMapGetOr(eb, w, 0) & 18) == 0) }; return ((saB & w) == 0) }()
+		sameB := (alHas(cb, 100) && alHas(cb, 101) && (alGet(cb, 100) == k) && (alGet(cb, 101) == w))
+		dmb := func() any { if alTruthy(sameB) { return (dm & alMapGetOr(cb, 104, xavBit(alMapGetOr(cb, 102, 0)))) }; return 0 }()
+		mr := xavA64DiscMatchDr(dm, cb, k)
+		ndm := func() any {
+			if alTruthy(cleanB) {
+				return dm
+			} else if (dmb > 0) {
+				return dmb
+			} else if (mr >= 0) {
+				return xavBit(mr)
+			} else {
+				return 0
+			}
+		}()
+		if (ndm == 0) {
+			return nil
+		} else {
+			dr := func() any { if (!((ndm & xavBit(dr0)) == 0)) { return dr0 }; return xavA64FirstBit(ndm, 0) }()
+			m0 := alPut(alPut(alPut(c1, 100, k), 101, w), 102, dr)
+			m := func() any { if (!(ndm == xavBit(dr))) { return alPut(m0, 104, ndm) }; return m0 }()
+			if (alHas(ca, 103) &&
+				alTruthy(func() any {
+					sw := alGet(ca, 103)
+					return alOr(
+						((alMapGetOr(eb, sw, 0) & 18) == 0),
+						func() any {
+							return alOr(
+								alAnd(
+									sameB,
+									func() any {
+										return ((dmb > 0) && ((ndm & (dmb ^ 1073741823)) == 0) && alHas(cb, 103) && (alGet(cb, 103) == sw))
+									},
+								),
+								func() any {
+									return alAnd(
+										(ndm == xavBit(dr)),
+										func() any {
+											return alAnd(
+												alHas(cb, dr),
+												func() any {
+													return alAnd(xavA64K48P(alGet(cb, dr)), func() any { return (alGet(cb, dr) == k) })
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				}())) {
+				return alPut(m, 103, alGet(ca, 103))
+			} else {
+				return m
+			}
+		}
+	}
+}
+
+// Find a register `r` in 30-bit mask `dm` whose exact 48-bit constant in `cb` equals `k`, or `-1`.
+func xavA64DiscMatchDr(dm int64, cb XaiIntIntMap, k int64) int64 {
+	if (dm == 0) {
+		return -1
+	} else {
+		r := xavA64FirstBit(dm, 0)
+		if (alHas(cb, r) && alTruthy(xavA64K48P(alGet(cb, r))) && (alGet(cb, r) == k)) {
+			return r
+		} else {
+			return xavA64DiscMatchDr((dm & alWrap((dm - 1))), cb, k)
+		}
+	}
+}
+
+// Record `(100 -> k-err, 101 -> 1<<d, 102 -> d1)` in `nc` when `imap[idx-1..idx]` is a paired same-condition `csel`
+// (`csel d1 t1 f1 cc; csel d s1 s2 cc`) choosing between two distinct 48-bit constants `(kt, kf)` in `d1` and one
+// static-tainted vs one clean arm in `d`.
+func xavA64CselDiscConsts(ins []any, st []any, ctx []any, nc XaiIntIntMap, idx int64) XaiIntIntMap {
+	imap := alAt(ctx, 3)
+	d := xavI1(ins)
+	s1 := xavI2(ins)
+	s2 := xavI3(ins)
+	cc := xavI4(ins)
+	if (!((idx > 0) && vecp(imap) && stringp(cc) && alTruthy(fixnump(d)) && (d >= 0) && (d < 30))) {
+		return nc
+	} else {
+		pv := alAt(imap, alWrap((idx - 1)))
+		if (!(alEq(alHead(pv), alSym("csel")) && alEqual(xavI4(pv), cc))) {
+			return nc
+		} else {
+			d1 := xavI1(pv)
+			t1 := xavI2(pv)
+			f1 := xavI3(pv)
+			if (!(alTruthy(fixnump(d1)) &&
+				(d1 >= 0) &&
+				(d1 < 30) &&
+				(!(d1 == d)) &&
+				(!(alEqual(d1, s1))) &&
+				(!(alEqual(d1, s2))) &&
+				alTruthy(fixnump(t1)) &&
+				(t1 >= 0) &&
+				(t1 < 30) &&
+				alTruthy(fixnump(f1)) &&
+				(f1 >= 0) &&
+				(f1 < 30))) {
+				return nc
+			} else {
+				lim := func() any { if (alWrap((idx - 16)) > 0) { return alWrap((idx - 16)) }; return 0 }()
+				kt := xavA64SaFindK48(imap, alWrap((idx - 2)), lim, t1)
+				kf := xavA64SaFindK48(imap, alWrap((idx - 2)), lim, f1)
+				sa := ((alAt(st, 25) & 1073741823) | alShr(alAt(st, 25), 30))
+				tSa := alAnd(
+					fixnump(s1),
+					func() any {
+						return ((s1 >= 0) && (s1 < 30) && (!((sa & xavBit(s1)) == 0)))
+					},
+				)
+				fSa := alAnd(
+					fixnump(s2),
+					func() any {
+						return ((s2 >= 0) && (s2 < 30) && (!((sa & xavBit(s2)) == 0)))
+					},
+				)
+				if (!(alTruthy(xavA64K48P(kt)) && alTruthy(xavA64K48P(kf)) && (!(kt == kf)))) {
+					return nc
+				} else if ((!alTruthy(tSa)) && alTruthy(fSa)) {
+					return alNarrow[XaiIntIntMap](alPut(alPut(alPut(xavA64DelDiscConsts(nc), 100, kf), 101, xavBit(d)), 102, d1))
+				} else if (alTruthy(tSa) && (!alTruthy(fSa))) {
+					return alNarrow[XaiIntIntMap](alPut(alPut(alPut(xavA64DelDiscConsts(nc), 100, kt), 101, xavBit(d)), 102, d1))
+				} else {
+					return nc
+				}
+			}
+		}
+	}
+}
+
+// Record `(391 -> k-err, 392 -> 1<<d, 393 -> d1)` in `so0` when `imap[i-1..i]` is a paired same-condition `csel`
+// (`csel d1 t1 f1 cc; csel d s1 s2 cc`) choosing between two distinct 48-bit constants `(kt, kf)` in `d1` and one
+// static-generated (`gen` bit 10) vs one non-`gen` arm in `d`.
+// local
+func xavA64SaCselPairSo(imap []any, s int64, i int64, d int64, s1 any, s2 any, cc any, p0 int64, p1 int64, p2 int64, p3 int64, p4 int64, p5 int64, so0 any) any {
+	if ((i <= s) || (!stringp(cc))) {
+		return so0
+	} else {
+		pv := alAt(imap, alWrap((i - 1)))
+		if (!(alEq(alHead(pv), alSym("csel")) && alEqual(xavI4(pv), cc))) {
+			return so0
+		} else {
+			d1 := xavI1(pv)
+			t1 := xavI2(pv)
+			f1 := xavI3(pv)
+			if (!(alTruthy(fixnump(d1)) &&
+				(d1 >= 0) &&
+				(d1 < 30) &&
+				(!(d1 == d)) &&
+				(!(alEqual(d1, s1))) &&
+				(!(alEqual(d1, s2))) &&
+				alTruthy(fixnump(t1)) &&
+				(t1 >= 0) &&
+				(t1 < 30) &&
+				alTruthy(fixnump(f1)) &&
+				(f1 >= 0) &&
+				(f1 < 30))) {
+				return so0
+			} else {
+				lim := func() any { if (alWrap((i - 16)) > s) { return alWrap((i - 16)) }; return s }()
+				kt := xavA64SaFindK48(imap, alWrap((i - 2)), lim, t1)
+				kf := xavA64SaFindK48(imap, alWrap((i - 2)), lim, f1)
+				g1 := (xavA64PGet(s1, p0, p1, p2, p3, p4, p5) & 1024)
+				g2 := (xavA64PGet(s2, p0, p1, p2, p3, p4, p5) & 1024)
+				if (!(alTruthy(xavA64K48P(kt)) && alTruthy(xavA64K48P(kf)) && (!(kt == kf)))) {
+					return so0
+				} else if ((g1 == 0) && (!(g2 == 0))) {
+					return alPut(alPut(alPut(func() any { if (so0 == nil) { return map[any]any{} }; return so0 }(), 391, kf), 392, xavBit(d)), 393, d1)
+				} else if ((!(g1 == 0)) && (g2 == 0)) {
+					return alPut(alPut(alPut(func() any { if (so0 == nil) { return map[any]any{} }; return so0 }(), 391, kt), 392, xavBit(d)), 393, d1)
+				} else {
+					return so0
+				}
+			}
+		}
+	}
+}
+
 // Step one 2-source GPR ALU / `csel` instruction in `xav-a64-sa-blk-step`, returning `(values v spm1 tcm1 so1 xk1)`.
 // local
 func xavA64SaStepAlu2(op any, ins []any, imap []any, s int64, i int64, d int64, p0 int64, p1 int64, p2 int64, p3 int64, p4 int64, p5 int64, spm int64, tcm int64, spOff any, x0k int64, hasWr bool) (int64, int64, int64, any, int64) {
@@ -1840,7 +2033,9 @@ func xavA64SaStepAlu2(op any, ins []any, imap []any, s int64, i int64, d int64, 
 		p5,
 		func() any { if (!(((tcm & 1073741823) & bm) == 0)) { return (nt0 | db) }; return nt0 }(),
 	)
-	return v, ns, tcm1, func() any { if (spOff == nil) { return nil }; return xavA64SpoffDel(spOff, d) }(), func() any { if (d == 0) { return -281474976710657 }; return x0k }()
+	so0 := func() any { if (spOff == nil) { return nil }; return xavA64SpoffDel(spOff, d) }()
+	so1 := func() any { if alEq(op, alSym("csel")) { return xavA64SaCselPairSo(imap, s, i, d, s1, s2, xavI4(ins), p0, p1, p2, p3, p4, p5, so0) }; return so0 }()
+	return v, ns, tcm1, so1, func() any { if (d == 0) { return -281474976710657 }; return x0k }()
 }
 
 // Compute `x0k` after a 1-source ALU op writing `d` from `sr` (propagating `sp-off[390]` on `mov-rr 0 1` across blocks).
@@ -1922,7 +2117,23 @@ func xavA64SaBlkStep(fctx []any, s int64, i int64, e int64, p0 int64, p1 int64, 
 			d := xavI1(ins)
 			sr := xavI2(ins)
 			sr1, so1a := xavA64SaStepSpAlu(op, ins, d, sr, spRel, spOff, fnFl)
-			so1b := func() any { if (alEq(op, alSym("mov-rr")) && alEqual(d, 1)) { return xavA64SaAlu1Spoff(op, imap, i, d, sr, so1a) }; return so1a }()
+			so1r := func() any {
+				if (alEq(op, alSym("mov-rr")) &&
+					(!(so1a == nil)) &&
+					alHas(so1a, 391) &&
+					alHas(so1a, 392) &&
+					alHas(so1a, 393) &&
+					alTruthy(fixnump(d)) &&
+					(d >= 0) &&
+					(d < 30) &&
+					alEqual(sr, alGet(so1a, 393)) &&
+					(!(d == sr))) {
+					return alPut(so1a, 393, d)
+				} else {
+					return so1a
+				}
+			}()
+			so1b := func() any { if (alEq(op, alSym("mov-rr")) && alEqual(d, 1)) { return xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r) }; return so1r }()
 			so1 := func() any { if alTruthy(isRo) { return xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1b) }; return so1b }()
 			if (alTruthy(fixnump(d)) && (d >= 0) && (d < 30)) {
 				db := xavBit(d)
@@ -6159,6 +6370,103 @@ func xavA64GcMvFlagOm(ins []any, om XaiIntIntMap) XaiIntIntMap {
 	}
 }
 
+// Evaluate AArch64 condition code `cc` against 4-bit NZCV flags (`N=8, Z=4, C=2, V=1`): 1=true, 0=false, -1=unknown.
+// local
+func xavA64NzcvCcEval(cc string, nzcv int64) int64 {
+	n := (!((nzcv & 8) == 0))
+	z := (!((nzcv & 4) == 0))
+	c := (!((nzcv & 2) == 0))
+	v := (!((nzcv & 1) == 0))
+	nv := alEq(n, v)
+	if (alEqual(cc, "eq") || alEqual(cc, "e")) {
+		if alTruthy(z) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if alEqual(cc, "ne") {
+		if alTruthy(z) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if (alEqual(cc, "cs") || alEqual(cc, "hs") || alEqual(cc, "ae")) {
+		if alTruthy(c) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if (alEqual(cc, "cc") || alEqual(cc, "lo") || alEqual(cc, "b")) {
+		if alTruthy(c) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if alEqual(cc, "mi") {
+		if alTruthy(n) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if alEqual(cc, "pl") {
+		if alTruthy(n) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if alEqual(cc, "vs") {
+		if alTruthy(v) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if alEqual(cc, "vc") {
+		if alTruthy(v) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if (alEqual(cc, "hi") || alEqual(cc, "a")) {
+		if (alTruthy(c) && (!alTruthy(z))) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if (alEqual(cc, "ls") || alEqual(cc, "be")) {
+		if ((!alTruthy(c)) || alTruthy(z)) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if alEqual(cc, "ge") {
+		if alTruthy(nv) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if (alEqual(cc, "lt") || alEqual(cc, "l")) {
+		if alTruthy(nv) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if (alEqual(cc, "gt") || alEqual(cc, "g")) {
+		if ((!alTruthy(z)) && alTruthy(nv)) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if alEqual(cc, "le") {
+		if (alTruthy(z) || (!alTruthy(nv))) {
+			return 1
+		} else {
+			return 0
+		}
+	} else {
+		return -1
+	}
+}
+
 // Step one non-branch AArch64 instruction for R1-R4 GC-root value-kind tracking.
 // local
 func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiStrSet, lf XaiStrIntMap, fnName string, idx int64) (bool, []any, string) {
@@ -6433,6 +6741,37 @@ func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 			pf,
 			om1,
 		), ""
+	} else if (alEq(op, alSym("ccmp-i")) &&
+		(!(alAt(st0, 12) == 0)) &&
+		alTruthy(fixnump(xavI3(ins))) &&
+		(xavI3(ins) >= 0) &&
+		(xavI3(ins) <= 15) &&
+		stringp(xavI4(ins)) &&
+		alTruthy(func() any {
+			ci := alAt(st0, 13)
+			cc := xavI4(ins)
+			return (((ci == -1) && (alEqual(cc, "eq") || alEqual(cc, "e"))) ||
+				((ci <= -4) && (ci >= -19) && (xavA64NzcvCcEval(cc, alWrap((-4 - ci))) == 0)))
+		}())) {
+		om1 := xavA64GcMvFlagOm(ins, om)
+		return true, xavA64GcMk(
+			alAt(st0, 0),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			alAt(st0, 12),
+			alWrap((-4 - xavI3(ins))),
+			pf,
+			om1,
+		), ""
 	} else if alTruthy(func() any {
 		__xar_case_k := op
 		switch __xar_case_k {
@@ -6600,7 +6939,7 @@ func xavA64GcRefineFx(st []any, rm int64) []any {
 	ks := mapKeys(om)
 	rm1 := xavA64GcExpandCopies(ks, om, rm, rm)
 	rm2 := xavA64GcExpandCopies(ks, om, rm1, rm1)
-	okm := (rm2 & ((alAt(st, 6) | 1040187392) ^ -1))
+	okm := (rm2 & ((alAt(st, 6) | 2080374784) ^ -1))
 	if (okm == 0) {
 		return st
 	} else {
@@ -6845,8 +7184,11 @@ func xavA64GcWl(wl []any, inM map[any]any, bmap []any, imap []any, l2b XaiStrInt
 			cc := func() any { if alEq(top, alSym("bcond")) { return xavI1(lastIns) }; return "" }()
 			eqP := (alEqual(cc, "eq") || alEqual(cc, "e"))
 			neP := alEqual(cc, "ne")
+			ccEv := func() any { if (alEq(top, alSym("bcond")) && (cinv <= -4) && (cinv >= -19) && (!(cfxm == 0))) { return xavA64NzcvCcEval(cc, alWrap((-4 - cinv))) }; return -1 }()
 			stT := func() any {
 				if (alEq(top, alSym("bcond")) && alTruthy(eqP) && (cinv == -1) && (!(cfxm == 0))) {
+					return xavA64GcRefineFx(st1, cfxm)
+				} else if (ccEv == 0) {
 					return xavA64GcRefineFx(st1, cfxm)
 				} else if alEq(top, alSym("cbz")) {
 					br_2 := xavI1(lastIns)
@@ -6862,6 +7204,8 @@ func xavA64GcWl(wl []any, inM map[any]any, bmap []any, imap []any, l2b XaiStrInt
 			}()
 			stF := func() any {
 				if (alEq(top, alSym("bcond")) && alTruthy(neP) && (cinv == -1) && (!(cfxm == 0))) {
+					return xavA64GcRefineFx(st1, cfxm)
+				} else if (ccEv == 1) {
 					return xavA64GcRefineFx(st1, cfxm)
 				} else if alEq(top, alSym("cbnz")) {
 					br_2 := xavI1(lastIns)

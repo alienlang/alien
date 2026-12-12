@@ -545,6 +545,12 @@ function xalAsStCliCheck(asDir, src) {
   const symOk = (al_bool((!(nth(0n, exSym) === 0n))) && al_equal(readFile(symTgt), "KEEP"));
   const exAli = xalAsExecSelf(["--file", pureP, "--out", pureP]);
   const aliOk = ((!(nth(0n, exAli) === 0n)) ? xalStrContainsP(readFile(pureP), "(def f") : null);
+  const colDir = (asDir + "/c:dir");
+  const colSrc = (colDir + "/col_src.aln");
+  const _mkc = sysMkdir(colDir);
+  const _wc = writeFile(colSrc, src);
+  const exCali = xalAsExecSelf(["--alien-s", "--source", (colSrc + ":add_one"), "--out", colSrc]);
+  const caliOk = (al_bool((!(nth(0n, exCali) === 0n))) && al_equal(readFile(colSrc), src));
   const exDir = xalAsExecSelf(["--file", pureP, "--out", asDir]);
   const dirOk = (
     al_bool((!(nth(0n, exDir) === 0n))) &&
@@ -566,7 +572,11 @@ function xalAsStCliCheck(asDir, src) {
                         (!(nth(0n, exPm) === 0n))
                           ? (
                             al_truthy(blOk)
-                              ? (al_truthy(symOk) ? (al_truthy(aliOk) ? (al_truthy(dirOk) ? ddOk : null) : null) : null)
+                              ? (
+                                al_truthy(symOk)
+                                  ? (al_truthy(aliOk) ? (al_truthy(caliOk) ? (al_truthy(dirOk) ? ddOk : null) : null) : null)
+                                  : null
+                              )
                               : null
                           )
                           : null

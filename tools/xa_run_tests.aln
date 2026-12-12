@@ -2008,6 +2008,8 @@
       (vec repo need-cd "o2gvnshl3" (xrt-aln-script repo "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-air-midlevel-opt" ""
       (vec repo need-cd "o2airmid" (xrt-aln-script repo "tests/multi_target/o2_air_midlevel_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "o2-air-rel-bce-uiv" ""
+      (vec repo need-cd "o2airrelbce" (xrt-aln-script repo "tests/multi_target/o2_air_rel_bce_uiv_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "x64-uarch-codegen" ""
       (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "zero-gap-codegen" ""

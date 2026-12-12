@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 261 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 272 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4174,7 +4174,7 @@ def xa_air_opt_bw_ule_dom_p(vr, k: int, b: int, cx, n: int):
         return xa_air_opt_bw_ule_dom_p(vr, k, p, cx, al_wrap((n - 1)))
 
 def xa_air_opt_l_fn_post_ro(fn, ro_fns):
-    return xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(xa_air_opt_r1_sink_br_fn(xa_air_opt_r1_load2_win_fn(xa_air_opt_r1_sink_br_fn(xa_air_opt_r1_sar3_fn(xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(xa_air_opt_r1_sar3_fn(xa_air_opt_r1_ult_add_fn(xa_air_opt_r1_unbox_lh_fn(xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns))))))))))))))))))
+    return xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(xa_air_opt_r1_sink_br_fn(xa_air_opt_r1_load2_win_fn(xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(xa_air_opt_r1_sar3_fn(xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(xa_air_opt_r1_sar3_fn(xa_air_opt_r1_ult_add_fn(xa_air_opt_r1_unbox_lh_fn(xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns)))))))))))))))))))
 
 def xa_air_opt_l_fn_post(fn):
     return xa_air_opt_l_fn_post_ro(fn, None)
@@ -4202,7 +4202,7 @@ def xa_air_ptw_post_fns_data(fns, mod_data):
     fns1b = xa_air_opt_l_inline_ro_loop_fns(fns1)
     fns2 = xa_air_ipa_svnm_promote_x64(fns1b)
     ro_fns = xa_air_pwf_ro_fns(fns2, {})
-    return xa_air_wproof_l_check_pre_ipa(xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(fns2, ro_fns, None)), None)
+    return xa_air_wproof_l_check_pre_ipa(xa_air_opt_r2_post_mod(xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(fns2, ro_fns, None))), None)
 
 def xa_air_ptw_post_fns_ro(fns, ro_fns, acc):
     if (fns is None):
@@ -4581,4 +4581,165 @@ def xa_air_dp_ult_nonneg_add_p(a, b, srng, blocks, valtbl):
                             )
                         )
                     )
+
+# Shared R2 fresh suffix allocator and memory-forwarding table helpers (placed here to keep `xa_air_fmt` < 3000 LOC).
+def xa_air_r2_sfx_free_p(keys, sfx, tbl):
+    if (keys is None):
+        return True
+    elif ((head(keys) + sfx) in tbl):
+        return None
+    else:
+        return xa_air_r2_sfx_free_p(tail(keys), sfx, tbl)
+
+def xa_air_r2_pick_sfx(pfx, vkeys, bkeys, vt, bi, k: int):
+    sfx = (pfx + (number_to_string(k) + "_"))
+    if (al_truthy(xa_air_r2_sfx_free_p(vkeys, sfx, vt)) and
+        al_truthy(xa_air_r2_sfx_free_p(bkeys, sfx, bi))):
+        return sfx
+    else:
+        return xa_air_r2_pick_sfx(pfx, vkeys, bkeys, vt, bi, al_wrap((k + 1)))
+
+def xa_air_r2m_ty_sz(ty) -> int:
+    if (pairp(ty) and
+        al_equal(head(ty), sym("vec")) and
+        al_equal(nth(1, ty), "f64") and
+        al_equal(nth(2, ty), 2)):
+        return 16
+    elif (al_equal(ty, "f64") or al_equal(ty, "i64") or al_equal(ty, "val")):
+        return 8
+    elif (al_equal(ty, "i32") or al_equal(ty, "f32")):
+        return 4
+    elif al_equal(ty, "i16"):
+        return 2
+    elif al_equal(ty, "i8"):
+        return 1
+    else:
+        return 0
+
+def xa_air_r2m_ty_key(ty) -> str:
+    if pairp(ty):
+        return ("v:" + (str(nth(1, ty)) + (":" + number_to_string(nth(2, ty)))))
+    else:
+        return str(ty)
+
+# Keep ONLY entries on the EXACT SAME base SSA name whose byte range `[ed, ed+es)` is strictly disjoint from `[d, d+sz)`.
+# Every entry on any different base SSA name (may alias!) and every overlapping entry on the same base is DROPPED.
+def xa_air_r2m_kill(ent_list, base, d: int, sz: int, acc):
+    if (ent_list is None):
+        return acc
+    else:
+        e = head(ent_list)
+        eb = nth(0, e)
+        ed = nth(2, e)
+        es = nth(3, e)
+        keep = (
+            al_equal(eb, base) and
+            (al_bool((ed >= al_wrap((d + sz)))) or al_bool((d >= al_wrap((ed + es)))))
+        )
+        return xa_air_r2m_kill(tail(ent_list), base, d, sz, (cons(e, acc) if al_truthy(keep) else acc))
+
+# Transitively chase `sub-m` with cycle detection (fail-closed -> nil).
+# local
+def xa_air_r2m_chase(op, sm, seen, fuel: int):
+    if (not al_eq(xa_air_v_op_tag(op), sym("var"))):
+        return op
+    elif (fuel <= 0):
+        return None
+    else:
+        vn = xa_air_v_op_arg1(op)
+        if (vn in seen):
+            return None
+        else:
+            nx = sm.get(vn)
+            if (nx is None):
+                return op
+            else:
+                return xa_air_r2m_chase(nx, sm, map_put(seen, vn, True), al_wrap((fuel - 1)))
+
+def xa_air_r2m_flatten(ks, sm, lim: int, acc):
+    if (ks is None):
+        return acc
+    else:
+        v = xa_air_r2m_chase(sm.get(head(ks)), sm, map_put({}, head(ks), True), lim)
+        if (v is None):
+            return None
+        else:
+            return xa_air_r2m_flatten(tail(ks), sm, lim, map_put(acc, head(ks), v))
+
+def xa_air_r2m_find(ent_list, base, ty, d: int):
+    if (ent_list is None):
+        return None
+    elif (al_equal(nth(0, head(ent_list)), base) and
+        al_equal(nth(1, head(ent_list)), ty) and
+        al_num_eq(nth(2, head(ent_list)), d)):
+        return head(ent_list)
+    else:
+        return xa_air_r2m_find(tail(ent_list), base, ty, d)
+
+# True when `attrs` contains only harmless fixnum-kind hints (`k0`/`k1`) or is nil.
+def xa_air_r2jt_attrs_ok_p(attrs):
+    if (attrs is None):
+        return True
+    elif (pairp(head(attrs)) and
+        (al_equal(str(head(head(attrs))), "k0") or al_equal(str(head(head(attrs))), "k1"))):
+        return xa_air_r2jt_attrs_ok_p(tail(attrs))
+    else:
+        return None
+
+def xa_air_r2v_def_pos(insts: list[Any], i: int, n: int, def_m, pos_m):
+    if (i >= n):
+        return cons(def_m, pos_m)
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if (pairp(ds) and (tail(ds) is None)):
+            dn = xa_air_v_dst_name(head(ds))
+            return xa_air_r2v_def_pos(insts, al_wrap((i + 1)), n, map_put(def_m, dn, ins), map_put(pos_m, dn, i))
+        else:
+            return xa_air_r2v_def_pos(insts, al_wrap((i + 1)), n, def_m, pos_m)
+
+def xa_air_r2v_ro_pure_p(op):
+    return (
+        al_equal(op, "l.fadd") or
+        (
+            al_equal(op, "l.fsub") or
+            (
+                al_equal(op, "l.fmul") or
+                (
+                    al_equal(op, "l.fdiv") or
+                    (
+                        al_equal(op, "l.fsqrt") or
+                        (
+                            al_equal(op, "l.add") or
+                            (
+                                al_equal(op, "l.sub") or
+                                (
+                                    al_equal(op, "l.mul") or
+                                    (
+                                        al_equal(op, "l.bitcast") or
+                                        (
+                                            al_equal(op, "l.val.bits") or
+                                            (
+                                                al_equal(op, "l.fix.word") or
+                                                (
+                                                    al_equal(op, "h.const") or
+                                                    (
+                                                        al_equal(op, "v.add") or
+                                                        (
+                                                            al_equal(op, "v.sub") or
+                                                            (al_equal(op, "v.mul") or (al_equal(op, "v.broadcast") or al_equal(op, "v.extract")))
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 

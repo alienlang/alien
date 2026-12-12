@@ -2395,10 +2395,18 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
     };
     let fx_res = xa_be_x64_fix_ext_jcc(head(sw_res), fr, tail(sw_res), (!(al_eq(ir_rcs, ir_peep))));
     let ir_dead = xa_be_x64_drop_dead_blks(head(fx_res), None);
-    let ir_clean = if al_truthy(&(isr_p)) {
+    let ir_clean0 = if al_truthy(&(isr_p)) {
         ir_dead
     } else {
         xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get)
+    };
+    let ir_clean = if (al_truthy(&(isr_p)) ||
+            al_truthy(&(xa_cmod_sandbox_p(tail(fx_res)))) ||
+            al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "ffi-export"))) ||
+            (stringp(fn_lbl) && (fn_lbl.len() >= 3) && al_truthy(&(string_eq_at(fn_lbl, 0, "rt_"))))) {
+        ir_clean0
+    } else {
+        xa_be_x64_pp_r2_pass(ir_clean0)
     };
     xa_dws_x64_finish_fn(
         xa_be_x64_guard_sink(ir_clean, tail(fx_res)),
@@ -2409,7 +2417,7 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         vmap,
         fr,
         (!(al_eq(ir_rcs, ir_peep))),
-        (!(al_eq(ir_clean, ir_dead))),
+        (!(al_eq(ir_clean0, ir_dead))),
         tail(fx_res)
     )
 }

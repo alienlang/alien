@@ -3260,7 +3260,7 @@ def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, loca
                 )
                 nconsts = (
                     lambda nc1:
-                        (lambda __xar_k: (xav_a64_step_consts_extra(op, ins, st, ctx, csa, nc1, idx) if al_equal(__xar_k, sym("bl")) or al_equal(__xar_k, sym("cset")) or al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("stp-off")) or al_equal(__xar_k, sym("ldur-x")) or al_equal(__xar_k, sym("ldr-x")) or al_equal(__xar_k, sym("ldp-off")) or al_equal(__xar_k, sym("adr-lbl-add")) else nc1))(op)
+                        (lambda __xar_k: (xav_a64_step_consts_extra(op, ins, st, ctx, csa, nc1, idx) if al_equal(__xar_k, sym("bl")) or al_equal(__xar_k, sym("csel")) or al_equal(__xar_k, sym("cset")) or al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("stp-off")) or al_equal(__xar_k, sym("ldur-x")) or al_equal(__xar_k, sym("ldr-x")) or al_equal(__xar_k, sym("ldp-off")) or al_equal(__xar_k, sym("adr-lbl-add")) else nc1))(op)
                 )((
                         xav_a64_consts_slot_inval(nconsts1, ins, st)
                         if ((not al_truthy(nonst_gpr)) and (4000 in nconsts1))

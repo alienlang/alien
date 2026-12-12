@@ -864,13 +864,13 @@ private fun xalValidateOutPath(outPath: Any?, inputs: Any?): Any? {
     }
 }
 
-// Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
 private fun xalSourcePaths(srcs: Any?, acc: Any?): Any? {
     if (srcs == null) {
         return reverse(acc)
     } else {
         val s = srcs.first
-        val c = bytesFindByte(s, 0L, 58L)
+        val c = xalAsRfindByte(s, s.size - 1L, 58L)
         val p = if (c > 0L) sub(s, 0L, c) else s
         return xalSourcePaths(srcs.second, Pair(p, Pair(s, acc)))
     }

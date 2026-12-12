@@ -262,14 +262,14 @@ function acr_crdt__sortStrings(xs) {
   return acr_crdt__msortStrAll(acr_crdt__msortStrInit(xs, null));
 }
 
-/** Join a reversed list of string chunks into one string. */
+/** Join a reversed list of string chunks into one string in O(N) total time via bytes-concat. */
 // local
 /** @param {readonly string[]} chunks @param {string} acc @returns {string} */
 function acr_crdt__joinChunks(chunks, acc) {
-  if ((chunks === null)) {
-    return acc;
+  if ((al_len(acc) === 0n)) {
+    return bytesConcat(reverse(chunks));
   } else {
-    return acr_crdt__joinChunks(tail(chunks), (head(chunks) + acc));
+    return bytesConcat(reverse(cons(acc, chunks)));
   }
 }
 

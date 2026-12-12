@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -158,6 +159,8 @@ template <> struct std::hash<AlVal> {
   }
 };
 
+using AlMap = std::unordered_map<AlVal, AlVal>;
+
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
@@ -179,6 +182,27 @@ template <typename T> inline bool al_is_null(const T& x) {
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) == static_cast<double>(b);
+  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
+    return std::string_view(a) == std::string_view(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
 
 [[nodiscard]] AlVal xae_test_t18b_eff_traits();
 [[nodiscard]] AlVal xae_test_t18b_eff_errors();
@@ -458,11 +482,45 @@ template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { retur
                   xae_make_env()
                 ),
                 [&]() -> AlVal {
-                  return xae_assert_err_msg(
-                    "t18b-dyn-forged-rt-guard",
-                    "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
-                    "Runtime type error",
-                    xae_make_env()
+                  return al_and(
+                    xae_assert_err_msg(
+                      "t18b-dyn-forged-rt-guard",
+                      "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
+                      "Runtime type error",
+                      xae_make_env()
+                    ),
+                    [&]() -> AlVal {
+                      return al_and(
+                        xae_assert_err_msg(
+                          "t18b-dyn-unnom-fixnum-wrap-rej",
+                          "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|2305843009213693956:step\") 1 (lambda ((a any)) -> i64 99)))",
+                          "does not implement trait step",
+                          xae_make_env()
+                        ),
+                        [&]() -> AlVal {
+                          return al_and(
+                            xae_assert_err_msg(
+                              "t18b-dyn-unnom-max-fixnum-add-overflow-rej",
+                              "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|1152921504606846975:step\") 1 (lambda ((a any)) -> i64 99)))",
+                              "does not implement trait step",
+                              xae_make_env()
+                            ),
+                            [&]() -> AlVal {
+                              return ((xae_parse_uint_loop("1152921504606846975", int64_t{0}, int64_t{19}, int64_t{0}) == int64_t{1152921504606846975LL}) &&
+                                (xae_parse_uint_loop("1152921504606846976", int64_t{0}, int64_t{19}, int64_t{0}) == int64_t{-1}) &&
+                                (xae_parse_uint_loop("2305843009213693956", int64_t{0}, int64_t{19}, int64_t{0}) == int64_t{-1}) &&
+                                al_equal(xae_t18b_dyn_unnom("|2305843009213693956:step"), "|2305843009213693956:step") &&
+                                al_equal(xae_t18b_dyn_unnom("|1152921504606846975:step"), "|1152921504606846975:step") &&
+                                (!(al_truthy(xae_type_ok_p(
+                                  "vecn:2305843009213693954",
+                                  std::vector<AlVal>{int64_t{1}, int64_t{2}},
+                                  AlMap{}
+                                )))));
+                            }
+                          );
+                        }
+                      );
+                    }
                   );
                 }
               );

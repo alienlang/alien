@@ -879,14 +879,19 @@ fun xacFormatMs(dtNs: Long): String {
     return whole.toString() + "." + frac.toString()
 }
 
-// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-fun xacParseUintLoop(s: String, i: Long, n: Long, acc: Any?): Any? {
+// Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow.
+fun xacParseUintLoop(s: String, i: Long, n: Long, acc: Long): Any? {
     if (i >= n) {
         return acc
     } else {
         val c = s[i.toInt()]
         if (c >= 48L && c <= 57L) {
-            return xacParseUintLoop(s, i + 1L, n, (acc * 10L) + (c - 48L))
+            val d = c - 48L
+            if (acc > 115292150460684697L || (acc == 115292150460684697L && d > 5L)) {
+                return null
+            } else {
+                return xacParseUintLoop(s, i + 1L, n, (acc * 10L) + d)
+            }
         } else {
             return null
         }
@@ -2004,7 +2009,11 @@ fun xacTakeUint(flag: String, rest: XacStrList, opts: XacOpts, key: String): Xac
         val raw = rest.first
         val `val` = xacParseUint(raw)
         if (`val` == null) {
-            return Pair(null, "invalid non-negative integer for " + flag + ": " + raw)
+            if (key == "max-bytes" || key == "max-steps" || key == "timeout-ms") {
+                return Pair(null, flag + " must be a positive decimal integer (in 61-bit range): " + raw)
+            } else {
+                return Pair(null, "invalid non-negative integer for " + flag + ": " + raw)
+            }
         } else {
             return xacParseArgsLoop(rest.second, (opts + (key to raw)))
         }

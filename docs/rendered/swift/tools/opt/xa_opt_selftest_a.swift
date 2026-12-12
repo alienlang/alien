@@ -1967,11 +1967,16 @@ func xaoStN07AsOnly(_ laws: Any?, _ tmpDir: Any?, _ relRoot: Any?, _ emptyDir: A
 func xaoStN07CliLibDir(_ laws: Any?, _ tmpDir: Any?, _ lib1: Any?, _ lib2: Any?) -> Any? {
     let cliRes = xaoParseArgsLoop(["--lib-dir", lib1, "--lib-dir", lib2, "--file", "a.aln"], xaoDefaultOpts())
     let cliMiss = xaoParseArgsLoop(["--lib-dir"], xaoDefaultOpts())
+    let cliOvf = xaoParseArgsLoop(["--iters", "2305843009213693954"], xaoDefaultOpts())
     let cliOk = (cliRes.0 != nil &&
         reverse(cliRes.1["lib-dirs"]) == [lib1, lib2] &&
         (xaoValidateLibDirs([lib1, lib2])) == nil &&
         (xaoValidateLibDirs([xaoPathJoin(tmpDir, "no-such-dir")])) != nil &&
-        cliMiss.0 == nil)
+        cliMiss.0 == nil &&
+        cliOvf.0 == nil &&
+        xaoParseUint("000100") == 100 &&
+        xaoParseUint("1152921504606846975") == 1152921504606846975 &&
+        xaoParseUint("1152921504606846976") == nil)
     let r4 = xaoStReport(
         "n07-cli-lib-dir-flag",
         cliOk,

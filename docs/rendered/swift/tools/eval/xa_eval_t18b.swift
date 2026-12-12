@@ -2200,7 +2200,7 @@ func xaeT18bDynNom(_ tname: String) -> String {
 func xaeT18bDynUnnom(_ s: String) -> String {
     let c = ((Int64(s.count) > 2 && s[0] == 124) ? stringFind(s, ":", 1) : -1)
     let n = (c > 1 ? xaeParseUintLoop(s, 1, c, 0) : -1)
-    if (n >= 0 && (c + (1 + n)) <= Int64(s.count)) {
+    if (n >= 0 && n <= (Int64(s.count) - (c + 1))) {
         return sub(s, c + 1, c + (1 + n))
     } else {
         return s

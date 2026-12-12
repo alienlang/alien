@@ -530,14 +530,19 @@ func xaoFormatMs(_ dtNs: Any?) -> Any? {
     return String(whole) + "." + String(frac)
 }
 
-/// Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes.
+/// Accumulate an unsigned decimal integer in signed 61-bit fixnum range, returning nil on invalid bytes or overflow.
 func xaoParseUintLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
         let c = s[i]
         if (c >= 48 && c <= 57) {
-            return xaoParseUintLoop(s, i + 1, n, (acc * 10) + (c - 48))
+            let d = c - 48
+            if (acc > 115292150460684697 || (acc == 115292150460684697 && d > 5)) {
+                return nil
+            } else {
+                return xaoParseUintLoop(s, i + 1, n, (acc * 10) + d)
+            }
         } else {
             return nil
         }

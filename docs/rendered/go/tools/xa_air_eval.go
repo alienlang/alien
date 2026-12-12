@@ -82,6 +82,39 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
+	default:
+		return 0
+	}
+}
 func alStr(x any) string {
 	switch v := x.(type) {
 	case string:
@@ -195,9 +228,10 @@ func xaireParseCli(args XaaeStrList, cfg XaaeStrMap) XaaeParseRes {
 			if (rem == nil) {
 				return alCons(nil, "missing value for --fuel")
 			} else {
-				fv := xaireParseIntStr(alHead(rem))
-				if ((fv == nil) || (fv < 0)) {
-					return alCons(nil, alCat("invalid --fuel value: ", alHead(rem)))
+				fs := alHead(rem)
+				fv := func() any { if (alLen(fs) > 19) { return nil }; return xaireParseIntStr(fs) }()
+				if ((fv == nil) || (!alTruthy(fixnump(fv))) || (fv < 0)) {
+					return alCons(nil, alCat("invalid --fuel value: ", fs))
 				} else {
 					return xaireParseCli(alTail(rem), alPut(cfg, "fuel", fv))
 				}

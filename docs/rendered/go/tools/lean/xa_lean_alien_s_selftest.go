@@ -673,6 +673,12 @@ func xalAsStCliCheck(asDir string, src string) bool {
 	symOk := ((!(nth(0, exSym) == 0)) && alEqual(readFile(symTgt), "KEEP"))
 	exAli := xalAsExecSelf([]any{"--file", pureP, "--out", pureP})
 	aliOk := alAnd((!(nth(0, exAli) == 0)), func() any { return xalStrContainsP(readFile(pureP), "(def f") })
+	colDir := alCat(asDir, "/c:dir")
+	colSrc := alCat(colDir, "/col_src.aln")
+	_mkc := sysMkdir(colDir)
+	_wc := writeFile(colSrc, src)
+	exCali := xalAsExecSelf([]any{"--alien-s", "--source", alCat(colSrc, ":add_one"), "--out", colSrc})
+	caliOk := ((!(nth(0, exCali) == 0)) && alEqual(readFile(colSrc), src))
 	exDir := xalAsExecSelf([]any{"--file", pureP, "--out", asDir})
 	dirOk := ((!(nth(0, exDir) == 0)) && (!(alTruthy(xalStrContainsP(nth(2, exDir), "Backtrace")))))
 	exDd := xalAsExecSelf([]any{"--file", pureP, "--", "--bogus"})
@@ -701,7 +707,12 @@ func xalAsStCliCheck(asDir string, src string) bool {
 															return alAnd(
 																symOk,
 																func() any {
-																	return alAnd(aliOk, func() any { return alAnd(dirOk, func() any { return ddOk }) })
+																	return alAnd(
+																		aliOk,
+																		func() any {
+																			return alAnd(caliOk, func() any { return alAnd(dirOk, func() any { return ddOk }) })
+																		},
+																	)
 																},
 															)
 														},

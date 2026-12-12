@@ -470,6 +470,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto pos = s.find(pat, static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 
 [[nodiscard]] AlVal xa_be_x64_sh_path_body(auto iv, auto n, auto s);
 [[nodiscard]] AlVal xa_be_x64_sh_dead_walk(auto iv, auto n, auto lbl_pos, auto kind, auto dst, auto call_arity_m, auto i, auto wl, AlMap seen, auto budget);
@@ -3701,7 +3705,19 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }();
   const auto fx_res = xa_be_x64_fix_ext_jcc(al_head(sw_res), fr, al_tail(sw_res), (!(al_eq(ir_rcs, ir_peep))));
   const auto ir_dead = xa_be_x64_drop_dead_blks(al_head(fx_res), nullptr);
-  const auto ir_clean = al_if(al_truthy(isr_p), [&]() { return ir_dead; }, [&]() { return xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get); });
+  const auto ir_clean0 = al_if(al_truthy(isr_p), [&]() { return ir_dead; }, [&]() { return xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get); });
+  const auto ir_clean = [&]() -> AlVal {
+    if (al_truthy(isr_p) ||
+      al_truthy(xa_cmod_sandbox_p(al_tail(fx_res))) ||
+      al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "ffi-export")) ||
+      (al_is_str(fn_lbl) &&
+        (al_len(fn_lbl) >= int64_t{3}) &&
+        al_string_eq_at(fn_lbl, int64_t{0}, "rt_"))) {
+      return ir_clean0;
+    } else {
+      return xa_be_x64_pp_r2_pass(ir_clean0);
+    }
+  }();
   return xa_dws_x64_finish_fn(
     xa_be_x64_guard_sink(ir_clean, al_tail(fx_res)),
     dbg_m,
@@ -3711,7 +3727,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     vmap,
     fr,
     (!(al_eq(ir_rcs, ir_peep))),
-    (!(al_eq(ir_clean, ir_dead))),
+    (!(al_eq(ir_clean0, ir_dead))),
     al_tail(fx_res)
   );
 }

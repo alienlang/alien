@@ -979,14 +979,19 @@ func xacFormatMs(dtNs int64) string {
 	return alCat(alStr(whole), ".", alStr(frac))
 }
 
-// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-func xacParseUintLoop(s string, i int64, n int64, acc any) any {
+// Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow.
+func xacParseUintLoop(s string, i int64, n int64, acc int64) any {
 	if (i >= n) {
 		return acc
 	} else {
 		c := alAt(s, i)
 		if ((c >= 48) && (c <= 57)) {
-			return xacParseUintLoop(s, alWrap((i + 1)), n, ((acc * 10) + alWrap((c - 48))))
+			d := alWrap((c - 48))
+			if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+				return nil
+			} else {
+				return xacParseUintLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
+			}
 		} else {
 			return nil
 		}
@@ -2113,7 +2118,11 @@ func xacTakeUint(flag string, rest XacStrList, opts XacOpts, key string) XacResu
 		raw := alHead(rest)
 		val := xacParseUint(raw)
 		if (val == nil) {
-			return alCons(nil, alCat("invalid non-negative integer for ", flag, ": ", raw))
+			if (alEqual(key, "max-bytes") || alEqual(key, "max-steps") || alEqual(key, "timeout-ms")) {
+				return alCons(nil, alCat(flag, " must be a positive decimal integer (in 61-bit range): ", raw))
+			} else {
+				return alCons(nil, alCat("invalid non-negative integer for ", flag, ": ", raw))
+			}
 		} else {
 			return xacParseArgsLoop(alTail(rest), alPut(opts, key, raw))
 		}

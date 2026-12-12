@@ -457,6 +457,12 @@ private func xalAsStCliCheck(_ asDir: String, _ src: String) -> Bool {
     let symOk = (!(nth(0, exSym) == 0) && readFile(symTgt) == "KEEP")
     let exAli = xalAsExecSelf(["--file", pureP, "--out", pureP])
     let aliOk = (!(nth(0, exAli) == 0) && (xalStrContainsP(readFile(pureP), "(def f")) != nil)
+    let colDir = asDir + "/c:dir"
+    let colSrc = colDir + "/col_src.aln"
+    let _mkc = sysMkdir(colDir)
+    let _wc = writeFile(colSrc, src)
+    let exCali = xalAsExecSelf(["--alien-s", "--source", colSrc + ":add_one", "--out", colSrc])
+    let caliOk = (!(nth(0, exCali) == 0) && readFile(colSrc) == src)
     let exDir = xalAsExecSelf(["--file", pureP, "--out", asDir])
     let dirOk = (!(nth(0, exDir) == 0) && !((xalStrContainsP(nth(2, exDir), "Backtrace")) != nil))
     let exDd = xalAsExecSelf(["--file", pureP, "--", "--bogus"])
@@ -470,6 +476,7 @@ private func xalAsStCliCheck(_ asDir: String, _ src: String) -> Bool {
         blOk != nil &&
         symOk != nil &&
         aliOk != nil &&
+        caliOk != nil &&
         dirOk != nil &&
         ddOk != nil)
     return xalStReport(
