@@ -3702,8 +3702,7 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 		mr := xaGtypStrictPidMerge2(tval, el0, el0, dyn2, alVecRef(state, 10))
 		return alCons([]any{"g", "vec", []any{alHead(mr)}}, alTail(mr))
 	} else if (alEqual(t0, "vec") || (pairp(t0) && alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "vec"))) {
-		dyn2 := xaGtypChkArgPairs(hn, []any{t1}, []any{"i64"}, state, dyn)
-		return alCons(xaGtypVecsetWiden(t0, tval, "vec", alHead(dyn2)), dyn2)
+		return xaGtypVecsetHetArm(hn, t0, t1, tval, state, dyn)
 	} else if (alTruthy(xaGtypVecTpP(t0)) ||
 		(stringp(xaGtypTpRefKind(t0)) && alTruthy(xaTypIsStructP(xaGtypTpRefKind(t0))))) {
 		dyn2 := xaGtypChkArgPairs(hn, []any{t1}, []any{"i64"}, state, dyn)
@@ -4731,8 +4730,7 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 					return xaGtypTupleGetorSlot(hn, tdef, nth(ridx, ts), state, dyn1)
 				}
 			} else {
-				_k := xaGtypNegKeptChk(hn, []any{t0, tdef}, nil, state, alHead(dyn1))
-				return alCons(nil, dyn1)
+				return xaGtypTupleGetorDyn(hn, t0, ts, tdef, state, dyn1)
 			}
 		} else {
 			gid := alTail(dyn)

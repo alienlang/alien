@@ -1605,7 +1605,24 @@ fun xaVluOrVecInfo(ms: Any?, subst: Any?, fam: Any?, elem: Any?): Any? {
                 return "bad"
             }
             else -> {
-                val e1 = if (elem == nth(1L, mi)) elem else null
+                val e1 = run {
+                    when {
+                        elem == nth(1L, mi) -> {
+                            elem
+                        }
+                        (elem != null &&
+                            (nth(1L, mi)) != null &&
+                            (xaGtypSubstStrictP(subst) != null ||
+                                (xaGtypAnyTypedPidP(listOf(elem, nth(1L, mi)), subst)) != null ||
+                                (xaGtypTypeHasEffP(listOf(elem, nth(1L, mi)))) != null ||
+                                (xaGtypAnyNegP(listOf(elem, nth(1L, mi)), subst)) != null)) -> {
+                            xaGtypMkOr(xaGtypResolveList(listOf(elem, nth(1L, mi)), subst, null))
+                        }
+                        else -> {
+                            null
+                        }
+                    }
+                }
                 return xaVluOrVecInfo(ms.second, subst, fam, e1)
             }
         }
@@ -1646,7 +1663,12 @@ fun xaVluVecInfo(t0: Any?, subst: Any?): Any? {
         }
         (pairp(t0) && t0.first == "h" && nth(1L, t0) == "vec") -> {
             val ls = xaNthSafe(2L, t0)
-            return listOf("vec", null, if (pairp(ls)) xaListLen(ls) else null, null)
+            return listOf(
+                "vec",
+                if (pairp(ls)) xaVluTupleElem(ls, subst) else null,
+                if (pairp(ls)) xaListLen(ls) else null,
+                null
+            )
         }
         (pairp(t0) && t0.first == "g" && nth(1L, t0) == "tuple") -> {
             val es = nth(2L, t0)
@@ -1664,12 +1686,27 @@ fun xaVluVecInfo(t0: Any?, subst: Any?): Any? {
     }
 }
 
-// Common element type of a tuple when all slots agree nominally, else `nil`.
+// Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+// under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
 fun xaVluTupleElem(es: Any?, subst: Any?): Any? {
     if (es == null) {
         return null
     } else {
-        return xaVluTupleElemLoop(es.second, xaGtypDeref(es.first, subst), subst)
+        val same = xaVluTupleElemLoop(es.second, xaGtypDeref(es.first, subst), subst)
+        when {
+            same != null -> {
+                return same
+            }
+            (xaGtypSubstStrictP(subst) != null ||
+                (xaGtypAnyTypedPidP(es, subst)) != null ||
+                xaGtypTypeHasEffP(es) != null ||
+                (xaGtypAnyNegP(es, subst)) != null) -> {
+                return xaGtypMkOr(xaGtypResolveList(es, subst, null))
+            }
+            else -> {
+                return null
+            }
+        }
     }
 }
 

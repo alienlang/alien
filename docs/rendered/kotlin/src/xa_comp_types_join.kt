@@ -3821,8 +3821,7 @@ fun xaGtypEvalVecset(hn: Any?, args_orig: Any?, arg_vals: Any?, state: Any?, dyn
             return Pair(listOf("g", "vec", listOf(mr.first)), mr.second)
         }
         (t0 == "vec" || (pairp(t0) && t0.first == "h" && nth(1L, t0) == "vec")) -> {
-            val dyn2 = xaGtypChkArgPairs(hn, listOf(t1), listOf("i64"), state, dyn)
-            return Pair(xaGtypVecsetWiden(t0, tval, "vec", dyn2.first), dyn2)
+            return xaGtypVecsetHetArm(hn, t0, t1, tval, state, dyn)
         }
         (xaGtypVecTpP(t0) != null ||
             (stringp(xaGtypTpRefKind(t0)) && xaTypIsStructP(xaGtypTpRefKind(t0)) != null)) -> {
@@ -5006,8 +5005,7 @@ fun xaGtypEvalStdPoly(hn: Any?, argc: Any?, args_orig: Any?, arg_vals: Any?, sta
                         return xaGtypTupleGetorSlot(hn, tdef, nth(ridx, ts), state, dyn1)
                     }
                 } else {
-                    val _k = xaGtypNegKeptChk(hn, listOf(t0, tdef), null, state, dyn1.first)
-                    return Pair(null, dyn1)
+                    return xaGtypTupleGetorDyn(hn, t0, ts, tdef, state, dyn1)
                 }
             } else {
                 val gid = dyn.second

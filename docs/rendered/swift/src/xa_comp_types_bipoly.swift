@@ -210,6 +210,8 @@ private func xaGtypEvalBiPolyCxr(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _ s
             return (xaGtypOptRes(nth(0, nth(2, base)), optp, subst), dyn)
         } else if (pairp(base) && base.0 == "g" && nth(1, base) == "list" && xaListLen(nth(2, base)) == 1) {
             return (xaGtypOptRes(nth(0, nth(2, base)), optp, subst), dyn)
+        } else if (pairp(base) && base.0 == "h" && nth(1, base) == "list") {
+            return xaGtypHlistCarRes(base, optp, state, dyn)
         } else if (xaGtypNonPairP(base) != nil &&
             ((xaSbHasP(" ?has_gen", state[3])) != nil ||
                 (xaSbGetVal(state[0], state[2])) != nil ||
@@ -232,6 +234,8 @@ private func xaGtypEvalBiPolyCxr(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _ s
             return (xaGtypOptRes(nth(1, nth(2, base)), optp, subst), dyn)
         } else if (pairp(base) && base.0 == "g" && nth(1, base) == "list" && xaListLen(nth(2, base)) == 1) {
             return (xaGtypOptRes(base, optp, subst), dyn)
+        } else if (xaGtypHlistCdrKeepP(base, state, subst)) != nil {
+            return (xaGtypOptRes(base, optp, subst), dyn)
         } else if (xaGtypNonPairP(base) != nil &&
             ((xaSbHasP(" ?has_gen", state[3])) != nil ||
                 (xaSbGetVal(state[0], state[2])) != nil ||
@@ -252,6 +256,8 @@ private func xaGtypEvalBiPolyCxr(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _ s
             return ((state[10] != nil ? xaGtypOptRes(xaGtypTpElem(base, "#1#0"), optp, subst) : nil), dyn)
         } else if (pairp(base) && base.0 == "g" && nth(1, base) == "list" && xaListLen(nth(2, base)) == 1) {
             return (xaGtypOptRes(nth(0, nth(2, base)), optp, subst), dyn)
+        } else if (pairp(base) && base.0 == "h" && nth(1, base) == "list") {
+            return xaGtypHlistCarRes(base, optp, state, dyn)
         } else if (pairp(base) && base.0 == "g" && nth(1, base) == "pair" && xaListLen(nth(2, base)) == 2) {
             let bw = xaGtypUnwrapOptLoop(nth(1, nth(2, base)), subst, optp)
             let tb = bw.0
@@ -291,6 +297,8 @@ private func xaGtypEvalBiPolyCxr(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _ s
         } else if xaGtypTpRefKind(base) == "pair" {
             return ((state[10] != nil ? xaGtypOptRes(xaGtypTpElem(base, "#1#1"), optp, subst) : nil), dyn)
         } else if (pairp(base) && base.0 == "g" && nth(1, base) == "list" && xaListLen(nth(2, base)) == 1) {
+            return (xaGtypOptRes(base, optp, subst), dyn)
+        } else if (xaGtypHlistCdrKeepP(base, state, subst)) != nil {
             return (xaGtypOptRes(base, optp, subst), dyn)
         } else if (pairp(base) && base.0 == "g" && nth(1, base) == "pair" && xaListLen(nth(2, base)) == 2) {
             let bw = xaGtypUnwrapOptLoop(nth(1, nth(2, base)), subst, optp)
@@ -370,42 +378,8 @@ private func xaGtypEvalBiPolyCaar(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _ 
         } else {
             return (nil, dyn)
         }
-    } else if (hn == "assoc" &&
-        argc == 2 &&
-        ({
-            let t1 = xaGtypDeref(nth(1, arg_vals), dyn.0)
-            return (pairp(t1) && t1.0 == "tp")
-        }())) {
-        let t1 = xaGtypDeref(nth(1, arg_vals), dyn.0)
-        if xaGtypTpRefKind(t1) == "nil" {
-            return ("nil", dyn)
-        } else {
-            return xaGtypVecrefNegChk(
-                hn,
-                t1,
-                nil,
-                state,
-                ((state[10] != nil ? xaGtypMkOpt(xaGtypTpElem(t1, "#0")) : nil), dyn)
-            )
-        }
-    } else if (hn == "member" &&
-        argc == 2 &&
-        ({
-            let t1 = xaGtypDeref(nth(1, arg_vals), dyn.0)
-            return (pairp(t1) && t1.0 == "tp")
-        }())) {
-        let t1 = xaGtypDeref(nth(1, arg_vals), dyn.0)
-        if xaGtypTpRefKind(t1) == "nil" {
-            return ("nil", dyn)
-        } else {
-            return xaGtypVecrefNegChk(
-                hn,
-                t1,
-                nil,
-                state,
-                ((state[10] != nil ? xaGtypMkOpt(xaGtypTpDerived(t1, "#m", "pair")) : nil), dyn)
-            )
-        }
+    } else if ((hn == "assoc" || hn == "member") && argc == 2) {
+        return xaGtypEvalAssocMember(hn, xaGtypDeref(nth(1, arg_vals), dyn.0), state, dyn)
     } else {
         return nil
     }
@@ -421,30 +395,13 @@ private func xaGtypEvalBiPolySeq(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ 
             return (xaGtypResolveEval((nth(2, t1)).0, dyn1.0, nil), dyn1)
         } else if (pairp(t1) && t1.0 == "g" && nth(1, t1) == "pair" && xaListLen(nth(2, t1)) == 2) {
             let dyn1 = xaGtypChkArgPairs(hn, [nth(0, arg_vals)], ["i64"], state, dyn)
-            let idx = args_orig.0
-            let ta = nth(0, nth(2, t1))
-            let tb = xaGtypDeref(nth(1, nth(2, t1)), dyn1.0)
-            if idx == 0 {
-                return (xaGtypResolveEval(ta, dyn1.0, nil), dyn1)
-            } else if (numberp(idx) && !f64p(idx) && idx > 0) {
-                if (pairp(tb) && tb.0 == "g" && nth(1, tb) == "list" && xaListLen(nth(2, tb)) == 1) {
-                    return (xaGtypResolveEval((nth(2, tb)).0, dyn1.0, nil), dyn1)
-                } else if (idx == 1 && pairp(tb) && tb.0 == "g" && nth(1, tb) == "pair" && xaListLen(nth(2, tb)) == 2) {
-                    return (xaGtypResolveEval(nth(0, nth(2, tb)), dyn1.0, nil), dyn1)
-                } else if xaGtypTpRefKind(tb) == "pair" {
-                    return ((state[10] != nil ? xaGtypTpElem(tb, "#e") : nil), dyn1)
-                } else {
-                    return (nil, dyn1)
-                }
-            } else {
-                return (nil, dyn1)
-            }
+            return xaGtypPairNth(args_orig.0, t1, state, dyn1)
         } else if (t1 == "nil" || xaGtypTpRefKind(t1) == "nil") {
             let dyn1 = xaGtypChkArgPairs(hn, [nth(0, arg_vals)], ["i64"], state, dyn)
             return ("nil", dyn1)
         } else if (pairp(t1) && t1.0 == "h" && nth(1, t1) == "list") {
             let dyn1 = xaGtypChkArgPairs(hn, [nth(0, arg_vals)], ["i64"], state, dyn)
-            return (nil, dyn1)
+            return xaGtypHlistElem(xaNthSafe(2, t1), state, dyn1)
         } else {
             let gid = dyn.1
             let uv = ["uv", gid]
@@ -461,6 +418,9 @@ private func xaGtypEvalBiPolySeq(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ 
             (nth(1, t0) == "list" || nth(1, t0) == "vec")) {
             let dyn1 = xaGtypChkArgPairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
             return (xaGtypResolveEval((nth(2, t0)).0, dyn1.0, nil), dyn1)
+        } else if (pairp(t0) && t0.0 == "g" && nth(1, t0) == "pair" && xaListLen(nth(2, t0)) == 2) {
+            let dyn1 = xaGtypChkArgPairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
+            return xaGtypPairNth(nth(1, args_orig), t0, state, dyn1)
         } else if (pairp(t0) && t0.0 == "h" && (nth(1, t0) == "list" || nth(1, t0) == "vec")) {
             let dyn1 = xaGtypChkArgPairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
             let idx = nth(1, args_orig)
@@ -471,10 +431,12 @@ private func xaGtypEvalBiPolySeq(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ 
                 if (ridx >= 0 && ridx < n) {
                     return (xaGtypResolveEval(nth(ridx, lits), dyn1.0, nil), dyn1)
                 } else {
-                    return (nil, dyn1)
+                    return xaGtypVecrefHetDyn(lits, state, dyn1)
                 }
+            } else if nth(1, t0) == "list" {
+                return xaGtypHlistElem(lits, state, dyn1)
             } else {
-                return (nil, dyn1)
+                return xaGtypVecrefHetDyn(lits, state, dyn1)
             }
         } else if (t0 == "str" || xaGtypTpRefKind(t0) == "str") {
             let dyn1 = xaGtypChkArgPairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
@@ -485,7 +447,7 @@ private func xaGtypEvalBiPolySeq(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ 
         } else if (xaStrIn(xaGtypTpRefKind(t0), "vec", "pair")) != nil {
             let dyn1 = xaGtypChkArgPairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
             return ((state[10] != nil ? xaGtypTpElem(t0, "#e") : nil), dyn1)
-        } else if (pairp(t0) && t0.0 == "g" && nth(1, t0) == "tuple") {
+        } else if ((pairp(t0) && t0.0 == "g" && nth(1, t0) == "tuple") || xaGtypNomStructOrAdtP(t0) != nil) {
             return xaGtypEvalVecref("at", args_orig, arg_vals, (nil, nil), state, dyn)
         } else if (pairp(t0) && t0.0 == "?") {
             fatalError("Type error in " + state[0] + ": argument to elt expected non-nullable sequence, got " + xaGtypFmtEval(t0, dyn.0, nil))
@@ -511,6 +473,8 @@ private func xaGtypEvalBiPolySeq(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ 
             return (xaGtypTpDerived(t0, "#rev", "pair"), dyn)
         } else if (pairp(t0) && t0.0 == "g" && nth(1, t0) == "list" && xaListLen(nth(2, t0)) == 1) {
             return (t0, dyn)
+        } else if (pairp(t0) && t0.0 == "g" && nth(1, t0) == "pair" && xaListLen(nth(2, t0)) == 2) {
+            return xaGtypReversePair(t0, state, dyn)
         } else if (pairp(t0) && t0.0 == "h" && nth(1, t0) == "list") {
             return (t0, dyn)
         } else {

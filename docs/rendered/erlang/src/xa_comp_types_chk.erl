@@ -505,13 +505,7 @@ xa_gtyp_cont_at(Val, Env, Kstk, State, Dyn) ->
                         end
                 end;
                 11 -> xa_gtyp_cont_at_11(Val, Fr, Rem, State, Dyn);
-                12 -> xa_gtyp_cont(
-                    al_at(Fr, 1),
-                    al_at(Fr, 2),
-                    Rem,
-                    State,
-                    xa_gtyp_chk_any_args(al_at(Fr, 3), [Val], State, Dyn)
-                );
+                12 -> xa_gtyp_cont_at_12(Val, Fr, Rem, State, Dyn);
                 13 -> Ndone = al_cons(xa_gtyp_primary_type(Val, al_car(Dyn)), al_at(Fr, 1)),
                 Todo_2 = al_at(Fr, 2),
                 Oenv_5 = al_at(Fr, 3),

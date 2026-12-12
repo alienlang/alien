@@ -533,7 +533,7 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
       }
       case 12n:
       {
-        return xaGtypCont(al_vec_ref(fr, 1n), al_vec_ref(fr, 2n), rem, state, xaGtypChkAnyArgs(al_vec_ref(fr, 3n), [val], state, dyn));
+        return xaGtypContAt12(val, fr, rem, state, dyn);
       }
       case 13n:
       {

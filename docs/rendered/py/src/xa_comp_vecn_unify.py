@@ -1146,7 +1146,12 @@ def xa_vlu_or_vec_info(ms, subst, fam, elem):
         elif (not al_equal(fam, nth(0, mi))):
             return sym("bad")
         else:
-            e1 = (elem if al_equal(elem, nth(1, mi)) else None)
+            e1 = (elem if al_equal(elem, nth(1, mi)) else (xa_gtyp_mk_or(xa_gtyp_resolve_list([elem, nth(1, mi)], subst, None)) if ((not (elem is None)) and
+                (not (nth(1, mi) is None)) and
+                (al_truthy(xa_gtyp_subst_strict_p(subst)) or
+                    al_truthy(xa_gtyp_any_typed_pid_p([elem, nth(1, mi)], subst)) or
+                    al_truthy(xa_gtyp_type_has_eff_p([elem, nth(1, mi)])) or
+                    al_truthy(xa_gtyp_any_neg_p([elem, nth(1, mi)], subst)))) else None))
             return xa_vlu_or_vec_info(tail(ms), subst, fam, e1)
 
 # Classifies a dereferenced operand for the six vector builtins into `(list fam elem len empty-p)`,
@@ -1178,7 +1183,12 @@ def xa_vlu_vec_info(t0, subst):
         return ["vec", head(nth(2, t0)), ll, al_eq(xa_nth_safe(3, t0), sym("empty"))]
     elif (pairp(t0) and al_equal(head(t0), "h") and al_equal(nth(1, t0), "vec")):
         ls = xa_nth_safe(2, t0)
-        return ["vec", None, (xa_list_len(ls) if pairp(ls) else None), None]
+        return [
+            "vec",
+            (xa_vlu_tuple_elem(ls, subst) if pairp(ls) else None),
+            (xa_list_len(ls) if pairp(ls) else None),
+            None
+        ]
     elif (pairp(t0) and al_equal(head(t0), "g") and al_equal(nth(1, t0), "tuple")):
         es = nth(2, t0)
         return ["vec", xa_vlu_tuple_elem(es, subst), xa_list_len(es), al_bool((es is None))]
@@ -1189,12 +1199,22 @@ def xa_vlu_vec_info(t0, subst):
     else:
         return sym("bad")
 
-# Common element type of a tuple when all slots agree nominally, else `nil`.
+# Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+# under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
 def xa_vlu_tuple_elem(es, subst):
     if (es is None):
         return None
     else:
-        return xa_vlu_tuple_elem_loop(tail(es), xa_gtyp_deref(head(es), subst), subst)
+        same = xa_vlu_tuple_elem_loop(tail(es), xa_gtyp_deref(head(es), subst), subst)
+        if (not (same is None)):
+            return same
+        elif (al_truthy(xa_gtyp_subst_strict_p(subst)) or
+            al_truthy(xa_gtyp_any_typed_pid_p(es, subst)) or
+            al_truthy(xa_gtyp_type_has_eff_p(es)) or
+            al_truthy(xa_gtyp_any_neg_p(es, subst))):
+            return xa_gtyp_mk_or(xa_gtyp_resolve_list(es, subst, None))
+        else:
+            return None
 
 # Worker of `xa-vlu-tuple-elem`.
 def xa_vlu_tuple_elem_loop(es, e0, subst):

@@ -393,17 +393,15 @@ def xa_gtrec_neg_claim_p(fields, subst):
     else:
         return xa_gtrec_neg_claim_p(tail(fields), subst)
 
-# Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
-# binds an open `(map K V)` value variable to.
+# Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+# protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
 def xa_gtrec_common_type(fields, subst, acc):
     if (fields is None):
         return acc
     elif al_eq(acc, sym("none")):
-        return xa_gtrec_common_type(tail(fields), subst, xa_gtyp_resolve_eval(nth(2, head(fields)), subst, None))
-    elif al_equal(xa_gtyp_resolve_eval(nth(2, head(fields)), subst, None), acc):
-        return xa_gtrec_common_type(tail(fields), subst, acc)
+        return xa_gtrec_common_type_close(fields, subst)
     else:
-        return None
+        return xa_gtrec_common_type_loop(fields, subst, acc)
 
 # Pushes `(field-type . v)` for every field.
 def xa_gtrec_push_to_one(fields, v, rem):

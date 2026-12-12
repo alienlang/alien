@@ -544,7 +544,7 @@ fun xaGtypContAt(`val`: Any?, env: Any?, kstk: Any?, state: Any?, dyn: Any?): An
                 return xaGtypContAt11(`val`, fr, rem, state, dyn)
             }
             12L -> {
-                return xaGtypCont(fr[1], fr[2], rem, state, xaGtypChkAnyArgs(fr[3], listOf(`val`), state, dyn))
+                return xaGtypContAt12(`val`, fr, rem, state, dyn)
             }
             13L -> {
                 val ndone = Pair(xaGtypPrimaryType(`val`, dyn.first), fr[1])

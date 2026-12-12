@@ -166,7 +166,8 @@ export function xaGtypEvalHoBiCore(hn: unknown, argc: unknown, args_orig: unknow
   } else if ((al_equal(hn, "spawn") && al_equal(argc, 2n) && pairp(arg_vals))) {
     return xaGtypEvalApplyLike("spawn", args_orig, arg_vals, env, state, dyn);
   } else if ((al_equal(hn, "xa-try") && al_equal(argc, 1n))) {
-    return cons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), xaGtypChkAnyArgs(hn, arg_vals, state, dyn));
+    const dyn1 = xaGtypChkAnyArgs(hn, arg_vals, state, dyn);
+    return cons(xaGtypXatryRet(head(arg_vals), state, head(dyn1)), dyn1);
   } else if (((al_equal(hn, "pmap-vec") || al_equal(hn, "pmap")) && al_equal(argc, 2n))) {
     const ctor = (al_equal(hn, "pmap-vec") ? "vec" : "list");
     const gid = tail(dyn);

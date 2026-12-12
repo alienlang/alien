@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1283,11 +1283,11 @@ pub fn xa_gtyp_eval_vecref_slot(hn: Val, arg0: Val, idx: Val, t0: Val, arg_vals:
                 let tmap = xa_gtyp_bind_tmap(nth(1, tm), nth(2, t0), None);
                 cons(xa_gtyp_raw_eval(nth((idx - 1), rawfields), tmap, st0, None), dyn1)
             } else {
-                cons(None, dyn1)
+                cons((if al_truthy(&(state[10])) { "__unk__" } else { None }), dyn1)
             }
         } else {
             let tmap = xa_gtyp_bind_tmap(nth(1, tm), nth(2, t0), None);
-            cons(xa_gtyp_adt_slot_type(nth(2, tm), idx, tmap, st0), dyn1)
+            xa_gtyp_adt_const_slot(nth(2, tm), idx, tmap, st0, state, dyn1)
         }
     } else if (stringp(t0) && al_truthy(&(xa_typ_is_struct_p(t0)))) {
         let tm = xa_sb_get_val(
@@ -1296,6 +1296,10 @@ pub fn xa_gtyp_eval_vecref_slot(hn: Val, arg0: Val, idx: Val, t0: Val, arg_vals:
         );
         if ((!tm.is_none()) && (nth(3, tm)).is_none() && (idx <= xa_list_len(nth(2, tm)))) {
             cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), xa_gtyp_tm_own_tmap(tm), st0, None), dyn1)
+        } else if ((!tm.is_none()) && al_truthy(&(nth(3, tm)))) {
+            xa_gtyp_adt_const_slot(nth(2, tm), idx, xa_gtyp_tm_own_tmap(tm), st0, state, dyn1)
+        } else if ((!tm.is_none()) && al_truthy(&(state[10]))) {
+            cons("__unk__", dyn1)
         } else {
             xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1)
         }
@@ -1319,9 +1323,9 @@ pub fn xa_gtyp_append_join_strict(xs: Val, acc: Val, dyn_: Val) -> Val {
     }
 }
 
-/// Collects element types from `append` operands that are typed lists `("g" "list" (E))`, single-element pairs
-/// `("g" "pair" (A "nil"))`, `pairp`/`null`-refined rigid type parameters, or `"nil"`, returning `(elems . t)` when
-/// any element carries a typed `(pid M)` or rigid `("tp" ...)`, else `nil`.
+/// Collects element types from `append` operands that are typed lists `("g" "list" (E))`, proper `("g" "pair" ...)`
+/// spines, `pairp`/`null`-refined rigid type parameters, or `"nil"`, returning `(elems . t)` when any element carries
+/// a typed `(pid M)` or rigid `("tp" ...)`, else `nil`.
 pub fn xa_gtyp_append_strict_elems(xs: Val, subst: Val, acc: Val, has_strict: Val) -> Val {
     if xs.is_none() {
         if al_truthy(&(has_strict)) {
@@ -1342,17 +1346,20 @@ pub fn xa_gtyp_append_strict_elems(xs: Val, subst: Val, acc: Val, has_strict: Va
             } else {
                 al_or(xa_gtyp_type_has_typed_pid_p(el, subst), || xa_gtyp_type_has_tp_p(el, subst))
             })
-        } else if (pairp(d) &&
-            (head(d) == "g") &&
-            (nth(1, d) == "pair") &&
-            (xa_list_len(nth(2, d)) == 2) &&
-            (xa_gtyp_deref(nth(1, nth(2, d)), subst) == "nil")) {
-            let el = head(nth(2, d));
-            xa_gtyp_append_strict_elems(tail(xs), subst, cons(el, acc), if al_truthy(&(has_strict)) {
-                has_strict
+        } else if (pairp(d) && (head(d) == "g") && (nth(1, d) == "pair") && (xa_list_len(nth(2, d)) == 2)) {
+            let sp = xa_gtyp_pair_spine(d, subst, None);
+            let es = head(sp);
+            let tl = tail(sp);
+            let all = (if (tl == "nil") { es } else { (if (pairp(tl) && (head(tl) == "g") && (nth(1, tl) == "list") && (xa_list_len(nth(2, tl)) == 1)) { cons(head(nth(2, tl)), es) } else { (if (xa_gtyp_tp_ref_kind(tl) == "pair") { cons(xa_gtyp_tp_elem(tl, "#e"), es) } else { None }) }) });
+            if all.is_none() {
+                None
             } else {
-                al_or(xa_gtyp_type_has_typed_pid_p(el, subst), || xa_gtyp_type_has_tp_p(el, subst))
-            })
+                xa_gtyp_append_strict_elems(tail(xs), subst, xa_rev_prepend(all, acc), if al_truthy(&(has_strict)) {
+                    has_strict
+                } else {
+                    al_or(xa_gtyp_any_typed_pid_p(all, subst), || xa_gtyp_any_tp_p(all, subst))
+                })
+            }
         } else {
             None
         }
@@ -1859,6 +1866,370 @@ pub fn xa_gtyp_vecref_nom_dyn(hn: Val, t0: Val, idx: Val, state: Val, dyn1: Val)
                 xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1))
             }
         }
+    }
+}
+
+/// True when any type term in `ts` contains a rigid type parameter `("tp" ...)`.
+pub fn xa_gtyp_any_tp_p(ts: Val, subst: Val) -> Val {
+    if ts.is_none() {
+        None
+    } else if al_truthy(&(xa_gtyp_type_has_tp_p(head(ts), subst))) {
+        true
+    } else {
+        xa_gtyp_any_tp_p(tail(ts), subst)
+    }
+}
+
+/// True when dereferenced `t0` names a user struct or ADT (monomorphic `"struct:..."` or generic `("g" Name ...)`).
+pub fn xa_gtyp_nom_struct_or_adt_p(t0: Val) -> Val {
+    al_or(
+        (if stringp(t0) { xa_typ_is_struct_p(t0) } else { None }),
+        || (
+            pairp(t0) &&
+            (
+                (head(t0) == "g") &&
+                (
+                    (!(al_truthy(&(xa_str_in(nth(1, t0), "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future"))))) &&
+                    (xa_gtrec_name_p(nth(1, t0))).is_none()
+                )
+            )
+        )
+    )
+}
+
+/// Joins a non-empty list of types `ts`, closing heterogeneous results to `(or ...)` so neither `--strict-types` nor
+/// typed-pid/effect slots decay to `any`.
+pub fn xa_gtyp_close_or_join(ts: Val, state: Val, dyn_: Val) -> Val {
+    let jr = xa_gtyp_join_list(ts, dyn_, state[10]);
+    let jt = head(jr);
+    let dyn2 = tail(jr);
+    let el = if (jt.is_none() || (jt == "__het__") || al_truthy(&(xa_gtyp_ja_p(jt)))) {
+        xa_gtyp_mk_or(xa_gtyp_resolve_list(ts, head(dyn2), None))
+    } else {
+        jt
+    };
+    cons(el, dyn2)
+}
+
+/// Types a constant-index `(vec-ref|at adt idx)` (`idx >= 1`) on an ADT: collects slot `idx` across every variant
+/// holding it and returns their union under `--strict-types` or when carrying typed pids/effects/negative obligations.
+pub fn xa_gtyp_adt_const_slot(vars: Val, idx: Val, tmap: Val, st0: Val, state: Val, dyn1: Val) -> Val {
+    let nt = xa_gtyp_adt_held_slots(vars, idx, tmap, st0, None);
+    if nt.is_none() {
+        cons((if al_truthy(&(state[10])) { "__unk__" } else { None }), dyn1)
+    } else if (al_truthy(&(state[10])) ||
+        al_truthy(&(xa_gtyp_type_has_eff_p(nt))) ||
+        al_truthy(&(xa_gtyp_any_typed_pid_p(nt, head(dyn1)))) ||
+        al_truthy(&(xa_gtyp_any_neg_p(nt, head(dyn1))))) {
+        cons((if tail(nt).is_none() { head(nt) } else { xa_gtyp_mk_or(nt) }), dyn1)
+    } else {
+        cons(xa_gtyp_adt_slot_type(vars, idx, tmap, st0), dyn1)
+    }
+}
+
+/// Types a read from a heterogeneous list `("h" "list" lits)`: closes `lits` to a union under `--strict-types` or when
+/// any element carries typed pids or positive effects (without negative obligations), else returns gradual `any`.
+pub fn xa_gtyp_hlist_elem(lits: Val, state: Val, dyn_: Val) -> Val {
+    let sub = head(dyn_);
+    if (pairp(lits) &&
+        (al_truthy(&(state[10])) ||
+            al_truthy(&(xa_gtyp_any_typed_pid_p(lits, sub))) ||
+            ((!(al_truthy(&(xa_gtyp_any_neg_p(lits, sub))))) && al_truthy(&(xa_gtyp_type_has_eff_p(lits)))))) {
+        xa_gtyp_close_or_join(lits, state, dyn_)
+    } else {
+        cons(None, dyn_)
+    }
+}
+
+/// Walks a `("g" "pair" (A B))` chain tail-recursively, returning `(elems-in-order . terminal-tail)`.
+pub fn xa_gtyp_pair_spine(t0: Val, subst: Val, acc: Val) -> Val {
+    let d = xa_gtyp_deref(t0, subst);
+    if (pairp(d) && (head(d) == "g") && (nth(1, d) == "pair") && (xa_list_len(nth(2, d)) == 2)) {
+        xa_gtyp_pair_spine(nth(1, nth(2, d)), subst, cons(nth(0, nth(2, d)), acc))
+    } else {
+        cons(reverse(acc), d)
+    }
+}
+
+/// Walks `idx` steps down a `("g" "pair" ...)` chain for constant-index `nth`/`elt`.
+pub fn xa_gtyp_pair_nth_step(cur: Val, idx: Val, state: Val, dyn_: Val) -> Val {
+    let d = xa_gtyp_deref(cur, head(dyn_));
+    if (d == "nil") {
+        cons("nil", dyn_)
+    } else if (pairp(d) && (head(d) == "g") && (nth(1, d) == "pair") && (xa_list_len(nth(2, d)) == 2)) {
+        if (idx == 0) {
+            cons(xa_gtyp_resolve_eval(nth(0, nth(2, d)), head(dyn_), None), dyn_)
+        } else {
+            xa_gtyp_pair_nth_step(nth(1, nth(2, d)), (idx - 1), state, dyn_)
+        }
+    } else if (pairp(d) && (head(d) == "g") && (nth(1, d) == "list") && (xa_list_len(nth(2, d)) == 1)) {
+        cons(xa_gtyp_resolve_eval(head(nth(2, d)), head(dyn_), None), dyn_)
+    } else if (pairp(d) && (head(d) == "h") && (nth(1, d) == "list")) {
+        xa_gtyp_hlist_elem(xa_nth_safe(2, d), state, dyn_)
+    } else if (xa_gtyp_tp_ref_kind(d) == "pair") {
+        cons((if al_truthy(&(state[10])) { xa_gtyp_tp_elem(d, "#e") } else { None }), dyn_)
+    } else {
+        cons(None, dyn_)
+    }
+}
+
+/// Collects all element types of a proper `("g" "pair" ...)` spine (`nil` when improper/unknown).
+pub fn xa_gtyp_pair_elems(t0: Val, state: Val, subst: Val) -> Val {
+    let sp = xa_gtyp_pair_spine(t0, subst, None);
+    let es = head(sp);
+    let tl = tail(sp);
+    if (tl == "nil") {
+        es
+    } else if (pairp(tl) && (head(tl) == "g") && (nth(1, tl) == "list") && (xa_list_len(nth(2, tl)) == 1)) {
+        xa_append_fast(es, vec![head(nth(2, tl))])
+    } else if (pairp(tl) && (head(tl) == "h") && (nth(1, tl) == "list") && pairp(xa_nth_safe(2, tl))) {
+        xa_append_fast(es, xa_nth_safe(2, tl))
+    } else if (xa_gtyp_tp_ref_kind(tl) == "pair") {
+        if al_truthy(&(state[10])) {
+            xa_append_fast(es, vec![xa_gtyp_tp_elem(tl, "#e")])
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Types `(nth idx pair)` and `(elt pair idx)` on a `("g" "pair" ...)` chain: steps exact literal indices and closes
+/// dynamic indices to a union under `--strict-types` or when elements carry typed pids/positive effects.
+pub fn xa_gtyp_pair_nth(idx: Val, t0: Val, state: Val, dyn_: Val) -> Val {
+    if (numberp(idx) && (!f64p(idx)) && (idx >= 0)) {
+        xa_gtyp_pair_nth_step(t0, idx, state, dyn_)
+    } else {
+        let all = xa_gtyp_pair_elems(t0, state, head(dyn_));
+        if (pairp(all) &&
+            (al_truthy(&(state[10])) ||
+                al_truthy(&(xa_gtyp_any_typed_pid_p(all, head(dyn_)))) ||
+                ((!(al_truthy(&(xa_gtyp_any_neg_p(all, head(dyn_)))))) &&
+                    al_truthy(&(xa_gtyp_type_has_eff_p(all)))))) {
+            xa_gtyp_close_or_join(all, state, dyn_)
+        } else {
+            cons(None, dyn_)
+        }
+    }
+}
+
+/// Types `(reverse p)` on a `("g" "pair" ...)` chain: preserves single-element `(pair A nil)` and joins multi-element
+/// proper spines into `(list E)` (closing heterogeneous spines under `--strict-types` or typed-pid/effect elements).
+pub fn xa_gtyp_reverse_pair(t0: Val, state: Val, dyn_: Val) -> Val {
+    let sub = head(dyn_);
+    let sp = xa_gtyp_pair_spine(t0, sub, None);
+    let es = head(sp);
+    let tl = tail(sp);
+    if ((tl == "nil") && pairp(es) && tail(es).is_none()) {
+        cons(t0, dyn_)
+    } else {
+        let all = xa_gtyp_pair_elems(t0, state, sub);
+        if all.is_none() {
+            cons(None, dyn_)
+        } else {
+            let jr = xa_gtyp_join_list(all, dyn_, state[10]);
+            let jt = head(jr);
+            let dyn1 = tail(jr);
+            if (jt == "__het__") {
+                if (al_truthy(&(state[10])) ||
+                    al_truthy(&(xa_gtyp_any_typed_pid_p(all, head(dyn1)))) ||
+                    ((!(al_truthy(&(xa_gtyp_any_neg_p(all, head(dyn1)))))) &&
+                        al_truthy(&(xa_gtyp_type_has_eff_p(all))))) {
+                    cons(vec!["g", "list", vec![xa_gtyp_mk_or(xa_gtyp_resolve_list(all, head(dyn1), None))]], dyn1)
+                } else {
+                    cons(xa_gtyp_mk_het_list(all, head(dyn1)), dyn1)
+                }
+            } else if jt.is_none() {
+                cons("list", dyn1)
+            } else {
+                cons(vec!["g", "list", vec![jt]], dyn1)
+            }
+        }
+    }
+}
+
+/// Extracts the element type of a typed list, proper pair spine, or heterogeneous list for `assoc`/`member`, or `nil`.
+pub fn xa_gtyp_seq_list_elem(t1: Val, state: Val, dyn_: Val) -> Val {
+    let uw = xa_gtyp_unwrap_opt_loop(t1, head(dyn_), None);
+    let d = head(uw);
+    if (pairp(d) && (head(d) == "g") && (nth(1, d) == "list") && (xa_list_len(nth(2, d)) == 1)) {
+        cons(xa_gtyp_resolve_eval(head(nth(2, d)), head(dyn_), None), dyn_)
+    } else if (pairp(d) && (head(d) == "g") && (nth(1, d) == "pair") && (xa_list_len(nth(2, d)) == 2)) {
+        let all = xa_gtyp_pair_elems(d, state, head(dyn_));
+        if pairp(all) {
+            xa_gtyp_close_or_join(all, state, dyn_)
+        } else {
+            cons(None, dyn_)
+        }
+    } else if (pairp(d) && (head(d) == "h") && (nth(1, d) == "list")) {
+        xa_gtyp_hlist_elem(xa_nth_safe(2, d), state, dyn_)
+    } else {
+        cons(None, dyn_)
+    }
+}
+
+/// Types `(assoc k xs)` and `(member x xs)` on typed lists/pairs/heterogeneous lists: `assoc` returns `(? E)` under
+/// `--strict-types` (or when elements carry typed pids); `member` returns `(list E)` when elements carry typed pids or
+/// rigid type parameters (preserving `-> bool` predicate uses of `(member s strs)`), else falls back to gradual `any`.
+pub fn xa_gtyp_eval_assoc_member(hn: Val, t1: Val, state: Val, dyn_: Val) -> Val {
+    if (t1 == "nil") {
+        cons("nil", dyn_)
+    } else if (pairp(t1) && (head(t1) == "tp")) {
+        if (xa_gtyp_tp_ref_kind(t1) == "nil") {
+            cons("nil", dyn_)
+        } else if (hn == "assoc") {
+            xa_gtyp_vecref_neg_chk(
+                hn,
+                t1,
+                None,
+                state,
+                cons((if al_truthy(&(state[10])) { xa_gtyp_mk_opt(xa_gtyp_tp_elem(t1, "#0")) } else { None }), dyn_)
+            )
+        } else {
+            xa_gtyp_vecref_neg_chk(
+                hn,
+                t1,
+                None,
+                state,
+                cons(
+                    if al_truthy(&(state[10])) {
+                        xa_gtyp_mk_opt(xa_gtyp_tp_derived(t1, "#m", "pair"))
+                    } else {
+                        None
+                    },
+                    dyn_
+                )
+            )
+        }
+    } else {
+        let er = xa_gtyp_seq_list_elem(t1, state, dyn_);
+        let el = head(er);
+        let dyn1 = tail(er);
+        let sub = head(dyn1);
+        if el.is_none() {
+            None
+        } else if (hn == "assoc") {
+            if (al_truthy(&(state[10])) || al_truthy(&(xa_gtyp_type_has_typed_pid_p(el, sub)))) {
+                cons(xa_gtyp_mk_opt(el), dyn1)
+            } else {
+                None
+            }
+        } else if (al_truthy(&(xa_gtyp_type_has_typed_pid_p(el, sub))) ||
+            (al_truthy(&(state[10])) && al_truthy(&(xa_gtyp_type_has_tp_p(el, sub))))) {
+            cons(vec!["g", "list", vec![el]], dyn1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Types a dynamic-index `(vec-get-or tup idx def)` on a tuple: closes all slot types plus `def` to a union under
+/// `--strict-types` or when any member carries typed pids/positive effects, preserving gradual fallback otherwise.
+pub fn xa_gtyp_tuple_getor_dyn(hn: Val, t0: Val, ts: Val, tdef: Val, state: Val, dyn1: Val) -> Val {
+    let all = cons(tdef, ts);
+    let sub = head(dyn1);
+    if (al_truthy(&(state[10])) ||
+        al_truthy(&(xa_gtyp_any_typed_pid_p(all, sub))) ||
+        ((!(al_truthy(&(xa_gtyp_any_neg_p(all, sub))))) && al_truthy(&(xa_gtyp_type_has_eff_p(all))))) {
+        xa_gtyp_close_or_join(all, state, dyn1)
+    } else {
+        let _k = xa_gtyp_neg_kept_chk(hn, vec![t0, tdef], None, state, sub);
+        cons(None, dyn1)
+    }
+}
+
+/// Result type of `(xa-try thunk)` for evaluated thunk type `ft`: under `--strict-types`, when the thunk returns a
+/// typed `(pid M)` (directly or nested), returns `(tuple sym (or R str))` so `(at r 1)` cannot erase the protocol.
+pub fn xa_gtyp_xatry_ret(ft: Val, state: Val, subst: Val) -> Val {
+    let d = xa_gtyp_deref(ft, subst);
+    if (al_truthy(&(state[10])) &&
+        pairp(d) &&
+        (head(d) == "fn") &&
+        al_truthy(&(xa_gtyp_type_has_typed_pid_p(nth(2, d), subst)))) {
+        vec![
+            "g",
+            "tuple",
+            vec!["sym", xa_gtyp_mk_or(vec![xa_gtyp_resolve_eval(nth(2, d), subst, None), "str"])]
+        ]
+    } else {
+        "vec"
+    }
+}
+
+/// Continuation handler for `xa-gtyp-cont-at` kind-12 frames (`xa-try`, `catch-return`, `return-val`): runs
+/// `xa-gtyp-chk-any-args` and preserves typed-pid results of `xa-try` under `--strict-types`.
+pub fn xa_gtyp_cont_at_12(val: Val, fr: Val, rem: Val, state: Val, dyn_: Val) -> Val {
+    let dyn1 = xa_gtyp_chk_any_args(fr[3], vec![val], state, dyn_);
+    let rt = (if (fr[3] == "xa-try") { xa_gtyp_xatry_ret(val, state, head(dyn1)) } else { fr[1] });
+    xa_gtyp_cont(rt, fr[2], rem, state, dyn1)
+}
+
+/// Types `car`/`cadr` on a heterogeneous list `base` (`("h" "list" lits)`), preserving optional wrapping `optp`.
+pub fn xa_gtyp_hlist_car_res(base: Val, optp: Val, state: Val, dyn_: Val) -> Val {
+    let r = xa_gtyp_hlist_elem(xa_nth_safe(2, base), state, dyn_);
+    cons(
+        (if head(r).is_none() { None } else { xa_gtyp_opt_res(head(r), optp, head(tail(r))) }),
+        tail(r)
+    )
+}
+
+/// True when `cdr`/`cddr` on heterogeneous list `base` should preserve its element list under `--strict-types`
+/// (leaving negative-obligation lists to fail at `cdr` via `xa-gtyp-read-neg-chk`).
+pub fn xa_gtyp_hlist_cdr_keep_p(base: Val, state: Val, subst: Val) -> Val {
+    if pairp(base) {
+        if (head(base) == "h") {
+            if (nth(1, base) == "list") {
+                (if al_truthy(&(state[10])) { (xa_gtyp_eff_claim_neg_p(base, subst)).is_none() } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+/// protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
+pub fn xa_gtrec_common_type_close(fields: Val, subst: Val) -> Val {
+    let ct = xa_gtrec_common_type_loop(tail(fields), subst, xa_gtyp_resolve_eval(nth(2, head(fields)), subst, None));
+    if (!ct.is_none()) {
+        ct
+    } else {
+        let ftys = xa_gtrec_field_types(fields, None);
+        if al_truthy(&(xa_gtyp_any_typed_pid_p(ftys, subst))) {
+            xa_gtyp_mk_or(xa_gtyp_resolve_list(ftys, subst, None))
+        } else {
+            None
+        }
+    }
+}
+
+/// Worker of `xa-gtrec-common-type-close` checking whether every remaining field resolves to `acc`.
+pub fn xa_gtrec_common_type_loop(fields: Val, subst: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        acc
+    } else if (xa_gtyp_resolve_eval(nth(2, head(fields)), subst, None) == acc) {
+        xa_gtrec_common_type_loop(tail(fields), subst, acc)
+    } else {
+        None
+    }
+}
+
+/// Types `(vec-set|put v idx val)` on bare `"vec"` or heterogeneous `("h" "vec" lits)`: preserves closed element unions
+/// for literal heterogeneous vectors under `--strict-types` or when slots/value carry typed pids.
+pub fn xa_gtyp_vecset_het_arm(hn: Val, t0: Val, t1: Val, tval: Val, state: Val, dyn_: Val) -> Val {
+    let dyn2 = xa_gtyp_chk_arg_pairs(hn, vec![t1], vec!["i64"], state, dyn_);
+    let lits = (if (pairp(t0) && (head(t0) == "h")) { xa_nth_safe(2, t0) } else { None });
+    let sub = head(dyn2);
+    if (pairp(lits) &&
+        (al_truthy(&(state[10])) || al_truthy(&(xa_gtyp_any_typed_pid_p(cons(tval, lits), sub))))) {
+        xa_gtyp_vecset_tuple_dyn(t0, lits, tval, state, dyn2)
+    } else {
+        cons(xa_gtyp_vecset_widen(t0, tval, "vec", sub), dyn2)
     }
 }
 

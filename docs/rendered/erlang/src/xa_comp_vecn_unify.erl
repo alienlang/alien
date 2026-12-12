@@ -1509,7 +1509,15 @@ xa_vlu_or_vec_info(Ms, Subst, Fam, Elem) ->
                         true -> bad;
                         false -> E1 = case (Elem =:= al_nth(1, Mi)) of
                             true -> Elem;
-                            false -> nil
+                            false -> case ((not (Elem =:= nil orelse Elem =:= [])) andalso
+                                (not al_null(al_nth(1, Mi))) andalso
+                                (al_truthy(xa_gtyp_subst_strict_p(Subst)) orelse
+                                    al_truthy(xa_gtyp_any_typed_pid_p([Elem, al_nth(1, Mi)], Subst)) orelse
+                                    al_truthy(xa_gtyp_type_has_eff_p([Elem, al_nth(1, Mi)])) orelse
+                                    al_truthy(xa_gtyp_any_neg_p([Elem, al_nth(1, Mi)], Subst)))) of
+                                true -> xa_gtyp_mk_or(xa_gtyp_resolve_list([Elem, al_nth(1, Mi)], Subst, nil));
+                                false -> nil
+                            end
                         end,
                         xa_vlu_or_vec_info(al_cdr(Ms), Subst, Fam, E1)
                     end
@@ -1548,7 +1556,10 @@ xa_vlu_vec_info(T0, Subst) ->
                                     true -> Ls = xa_nth_safe(2, T0),
                                     [
                                         "vec",
-                                        nil,
+                                        case (is_list(Ls) andalso Ls =/= []) of
+                                            true -> xa_vlu_tuple_elem(Ls, Subst);
+                                            false -> nil
+                                        end,
                                         case (is_list(Ls) andalso Ls =/= []) of
                                             true -> xa_list_len(Ls);
                                             false -> nil
@@ -1579,11 +1590,23 @@ xa_vlu_vec_info(T0, Subst) ->
         end
     end.
 
-%% Common element type of a tuple when all slots agree nominally, else `nil`.
+%% Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+%% under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
 xa_vlu_tuple_elem(Es, Subst) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> nil;
-        false -> xa_vlu_tuple_elem_loop(al_cdr(Es), xa_gtyp_deref(al_car(Es), Subst), Subst)
+        false ->
+            Same = xa_vlu_tuple_elem_loop(al_cdr(Es), xa_gtyp_deref(al_car(Es), Subst), Subst),
+            case (not (Same =:= nil orelse Same =:= [])) of
+                true -> Same;
+                false -> case (al_truthy(xa_gtyp_subst_strict_p(Subst)) orelse
+                    al_truthy(xa_gtyp_any_typed_pid_p(Es, Subst)) orelse
+                    al_truthy(xa_gtyp_type_has_eff_p(Es)) orelse
+                    al_truthy(xa_gtyp_any_neg_p(Es, Subst))) of
+                    true -> xa_gtyp_mk_or(xa_gtyp_resolve_list(Es, Subst, nil));
+                    false -> nil
+                end
+            end
     end.
 
 %% Worker of `xa-vlu-tuple-elem`.

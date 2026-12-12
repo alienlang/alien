@@ -504,21 +504,18 @@ fun xaGtrecNegClaimP(fields: Any?, subst: Any?): Any? {
     }
 }
 
-// Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
-// binds an open `(map K V)` value variable to.
+// Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+// protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
 fun xaGtrecCommonType(fields: Any?, subst: Any?, acc: Any?): Any? {
     when {
         fields == null -> {
             return acc
         }
         acc == "none" -> {
-            return xaGtrecCommonType(fields.second, subst, xaGtypResolveEval(nth(2L, fields.first), subst, null))
-        }
-        xaGtypResolveEval(nth(2L, fields.first), subst, null) == acc -> {
-            return xaGtrecCommonType(fields.second, subst, acc)
+            return xaGtrecCommonTypeClose(fields, subst)
         }
         else -> {
-            return null
+            return xaGtrecCommonTypeLoop(fields, subst, acc)
         }
     }
 }
@@ -5174,12 +5171,16 @@ private fun xaAirR1Plan0(opnd: Any?, b: Long, idx: Long, selfDn: Any?, ctx: Any?
                         val k = ik shr 3L
                         val s = xaAirR1DomS3(bv, b, idx, selfDn, ctx)
                         val narrowOk = (ctx[2].containsKey(bv) && xaAirR1OpSw(vop, ctx[1]) <= 61L)
-                        if (s != null && (narrowOk != null || (xaAirR1UltDomP(s, b, ctx[5], ctx[4], ctx[6])) != null)) {
-                            return listOf("bin", op, listOf("var", s), listOf("imm", k))
-                        } else if (op == "l.add") {
-                            return xaAirR1DomS3aList(ctx[10][bv], k, b, idx, selfDn, ctx)
-                        } else {
-                            return null
+                        when {
+                            (s != null && (narrowOk != null || (xaAirR1UltDomP(s, b, ctx[5], ctx[4], ctx[6])) != null)) -> {
+                                return listOf("bin", op, listOf("var", s), listOf("imm", k))
+                            }
+                            op == "l.add" -> {
+                                return xaAirR1DomS3aList(ctx[10][bv], k, b, idx, selfDn, ctx)
+                            }
+                            else -> {
+                                return null
+                            }
                         }
                     }
                 }
@@ -6013,17 +6014,21 @@ private fun xaAirR2tcMatch(fn: Any?): Any? {
 }
 
 private fun xaAirR2tcFindCall(blocks: List<Any?>, b: Long, nb: Long, fname: Any?, np: Long, nret: Long, skipB: Long): Any? {
-    if (b >= nb) {
-        return null
-    } else if (b == skipB || (xaAirVHasAttrP(xaAirBlkAttrs(blocks[b.toInt()]), "handler")) != null) {
-        return xaAirR2tcFindCall(blocks, b + 1L, nb, fname, np, nret, skipB)
-    } else {
-        val iv = xaAirBlkInsts(blocks[b.toInt()])
-        val hit = xaAirR2tcFindInst(iv, 0L, iv.size, fname, np, nret)
-        if (hit == null) {
+    when {
+        b >= nb -> {
+            return null
+        }
+        (b == skipB || (xaAirVHasAttrP(xaAirBlkAttrs(blocks[b.toInt()]), "handler")) != null) -> {
             return xaAirR2tcFindCall(blocks, b + 1L, nb, fname, np, nret, skipB)
-        } else {
-            return Pair(b, hit)
+        }
+        else -> {
+            val iv = xaAirBlkInsts(blocks[b.toInt()])
+            val hit = xaAirR2tcFindInst(iv, 0L, iv.size, fname, np, nret)
+            if (hit == null) {
+                return xaAirR2tcFindCall(blocks, b + 1L, nb, fname, np, nret, skipB)
+            } else {
+                return Pair(b, hit)
+            }
         }
     }
 }
