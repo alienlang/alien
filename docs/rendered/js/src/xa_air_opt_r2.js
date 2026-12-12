@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 105 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4342,5 +4342,49 @@ function xaAirOptR2StGuardsP() {
       (al_bool((!(v2 === null))) && al_bool((!(head(v2) === null))))
     )
   );
+}
+
+/** If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil. */
+/** @param {bigint} b */
+function xaAirUiv2FixwordSrc(av, b, valtbl, blocks, idom) {
+  const st = xaAirOptLicmSite(av, valtbl, blocks);
+  if (((st === null) || (nth(1n, st) === null) || (!(al_truthy(xaAirVDomP(nth(0n, st), b, idom)))))) {
+    return null;
+  } else {
+    const ins = nth(1n, st);
+    const as = xaAirInstArgs(ins);
+    if ((al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.fix.word") &&
+      pairp(as) &&
+      (tail(as) === null) &&
+      al_eq(xaAirVOpTag(head(as)), sym("var")))) {
+      return xaAirVOpArg1(head(as));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil. */
+/** @param {readonly unknown[]} iv @param {bigint} i @param {bigint} n */
+function xaAirUiv2FindSar3(iv, i, n, bn) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(iv, i);
+    const as = xaAirInstArgs(ins);
+    const ds = xaAirInstDsts(ins);
+    if ((al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.sar") &&
+      pairp(ds) &&
+      pairp(as) &&
+      pairp(tail(as)) &&
+      al_eq(xaAirVOpTag(head(as)), sym("var")) &&
+      al_equal(xaAirVOpArg1(head(as)), bn) &&
+      al_eq(xaAirVOpTag(head(tail(as))), sym("imm-i")) &&
+      al_equal(xaAirVOpArg1(head(tail(as))), 3n))) {
+      return xaAirVDstName(head(ds));
+    } else {
+      return xaAirUiv2FindSar3(iv, al_wrap((i + 1n)), n, bn);
+    }
+  }
 }
 

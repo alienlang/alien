@@ -4393,7 +4393,14 @@ fn xa_be_x64_lf_pre_idx_ok_p(acc: Val, cnt: Val, idx_r: Val) -> Val {
     } else {
         let ins = head(acc);
         let op = head(ins);
-        if ((op == 51) || (op == 191) || (op == 5) || (op == 6) || (op == 10) || (op == 22) || (op == 28)) {
+        if ((op == 51) ||
+            (op == 191) ||
+            (op == 5) ||
+            (op == 6) ||
+            (op == 10) ||
+            (op == 22) ||
+            (op == 28) ||
+            (((op == 1) || (op == 4)) && (!(nth(1, ins) == idx_r)) && (!(nth(1, ins) == cnt)))) {
             xa_be_x64_lf_pre_idx_ok_p(tail(acc), cnt, idx_r)
         } else if ((op == 36) && (nth(1, ins) == idx_r) && (nth(2, ins) == 3) && pairp(tail(acc))) {
             let p = head(tail(acc));
@@ -4626,7 +4633,9 @@ fn xa_be_x64_lf_match_latch(orig_rev: Val, acc: Val) -> Val {
 /// Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
 // local
 fn xa_be_x64_lf_lane_hdr(xs: Val, j: i64, step: i64, cnt: Val, idx_r: Val) -> Val {
-    if (step == 32) {
+    if (pairp(xs) && ((head(head(xs)) == 51) || (head(head(xs)) == 191))) {
+        xa_be_x64_lf_lane_hdr(tail(xs), j, step, cnt, idx_r)
+    } else if (step == 32) {
         if xs.is_none() {
             None
         } else {

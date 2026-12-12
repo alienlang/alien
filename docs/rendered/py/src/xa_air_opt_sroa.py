@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 314 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 313 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4643,23 +4643,6 @@ def xa_air_uiv2_cand_pos(ps, j: int, frefs, valtbl, m):
         )
         return xa_air_uiv2_cand_pos(tail(ps), al_wrap((j + 1)), frefs, valtbl, (map_put(m, j, True) if al_truthy(ok) else m))
 
-# If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
-# local
-def xa_air_uiv2_fixword_src(av, b: int, valtbl, blocks, idom):
-    st = xa_air_opt_licm_site(av, valtbl, blocks)
-    if ((st is None) or (nth(1, st) is None) or (not al_truthy(xa_air_v_dom_p(nth(0, st), b, idom)))):
-        return None
-    else:
-        ins = nth(1, st)
-        as_ = xa_air_inst_args(ins)
-        if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.fix.word") and
-            pairp(as_) and
-            (tail(as_) is None) and
-            al_eq(xa_air_v_op_tag(head(as_)), sym("var"))):
-            return xa_air_v_op_arg1(head(as_))
-        else:
-            return None
-
 # Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
 # local
 def xa_air_uiv2_rw_edges(blocks: list[Any], b: int, nb: int, hname, sel_pos, sel_nm, valtbl, idom, tid: int, add_m, tm_m):
@@ -4704,7 +4687,7 @@ def xa_air_uiv2_rw_tops(ops, b: int, hname, sel_pos, sel_nm, valtbl, blocks, ido
         else:
             return xa_air_uiv2_rw_tops(tail(ops), b, hname, sel_pos, sel_nm, valtbl, blocks, idom, tid, cons(op, acc), adds, chg)
 
-# Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or untagging `val`.
+# Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`.
 # local
 def xa_air_uiv2_rw_ea(ea, j: int, b: int, sel_pos, sel_nm, valtbl, blocks, idom, tid: int, acc, adds):
     if (ea is None):
@@ -4720,11 +4703,21 @@ def xa_air_uiv2_rw_ea(ea, j: int, b: int, sel_pos, sel_nm, valtbl, blocks, idom,
             if (not (hit_u is None)):
                 return xa_air_uiv2_rw_ea(tail(ea), al_wrap((j + 1)), b, sel_pos, sel_nm, valtbl, blocks, idom, tid, cons([sym("var"), hit_u], acc), adds)
             else:
+                iv = xa_air_blk_insts(al_vec_ref(blocks, b))
+                ni = al_len(iv)
                 fw = xa_air_uiv2_fixword_src(av, b, valtbl, blocks, idom)
-                if (not (fw is None)):
+                vb = (
+                    (xa_air_uiv_find_vbits(iv, 0, ni, av) if al_eq(xa_air_v_op_tag(a), sym("var")) else None)
+                    if (fw is None)
+                    else fw
+                )
+                hs = (None if (vb is None) else xa_air_uiv2_find_sar3(iv, 0, ni, vb))
+                if (not (hs is None)):
+                    return xa_air_uiv2_rw_ea(tail(ea), al_wrap((j + 1)), b, sel_pos, sel_nm, valtbl, blocks, idom, tid, cons([sym("var"), hs], acc), adds)
+                elif (not (vb is None)):
                     fr = xa_air_opt_fresh_var("uiv2e_", tid, valtbl)
                     un = head(fr)
-                    i1 = xa_air_mk_inst([[un, "i64"]], "l.sar", [[sym("var"), fw], [sym("imm-i"), 3]], None, None, None)
+                    i1 = xa_air_mk_inst([[un, "i64"]], "l.sar", [[sym("var"), vb], [sym("imm-i"), 3]], None, None, None)
                     return xa_air_uiv2_rw_ea(tail(ea), al_wrap((j + 1)), b, sel_pos, sel_nm, valtbl, blocks, idom, tail(fr), cons([sym("var"), un], acc), cons(i1, adds))
                 else:
                     fr1 = xa_air_opt_fresh_var("uiv2b_", tid, valtbl)

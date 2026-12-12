@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 105 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -4520,5 +4520,49 @@ pub fn xa_air_opt_r2_st_guards_p() -> Val {
         xa_air_verify_mod(xa_air_mk_mod("r3_ref", None, vec![f2], None))
     };
     ((!v1.is_none()) && ((!head(v1).is_none()) && ((!v2.is_none()) && (!head(v2).is_none()))))
+}
+
+/// If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
+pub fn xa_air_uiv2_fixword_src(av: Val, b: i64, valtbl: Val, blocks: Val, idom: Val) -> Val {
+    let st = xa_air_opt_licm_site(av, valtbl, blocks);
+    if (st.is_none() ||
+        (nth(1, st)).is_none() ||
+        (!(al_truthy(&(xa_air_v_dom_p(nth(0, st), b, idom)))))) {
+        None
+    } else {
+        let ins = nth(1, st);
+        let as_ = xa_air_inst_args(ins);
+        if ((xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.fix.word") &&
+            pairp(as_) &&
+            tail(as_).is_none() &&
+            al_eq(xa_air_v_op_tag(head(as_)), sym("var"))) {
+            xa_air_v_op_arg1(head(as_))
+        } else {
+            None
+        }
+    }
+}
+
+/// Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
+pub fn xa_air_uiv2_find_sar3(iv: Vec<Val>, i: i64, n: i64, bn: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = al_vec_ref(iv, i);
+        let as_ = xa_air_inst_args(ins);
+        let ds = xa_air_inst_dsts(ins);
+        if ((xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.sar") &&
+            pairp(ds) &&
+            pairp(as_) &&
+            pairp(tail(as_)) &&
+            al_eq(xa_air_v_op_tag(head(as_)), sym("var")) &&
+            (xa_air_v_op_arg1(head(as_)) == bn) &&
+            al_eq(xa_air_v_op_tag(head(tail(as_))), sym("imm-i")) &&
+            (xa_air_v_op_arg1(head(tail(as_))) == 3)) {
+            xa_air_v_dst_name(head(ds))
+        } else {
+            xa_air_uiv2_find_sar3(iv, al_wrap((i + 1)), n, bn)
+        }
+    }
 }
 
