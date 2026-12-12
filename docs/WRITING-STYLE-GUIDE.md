@@ -45,7 +45,7 @@ Every documentation agent must follow these rules and **update this guide whenev
   - **Native binary size:** Compare standalone native executables against native executables (C, Go, Rust); never plot VM bytecode (such as Erlang `.beam`) as a bar on a native binary chart. List VM-hosted runtimes separately below a divider.
   - **Extreme scale gaps:** When one baseline is orders of magnitude slower than the rest, describe it verbally rather than distorting a linear chart.
   - **Macro caching:** Keep a crisp 1-line note explaining that compile times are measured post-expansion (cached by content hash so benchmarks never reward bloated hand-unrolled code) and that comparison baselines do not define custom macros.
-  - **Honest tradeoffs:** Disclose ties and places where a rival leads (for example, whole-file mmap without WAL, or unfinished parity checks).
+  - **Disclose trailing rows honestly (Active WIP vs. proven ceilings):** Never hide benchmark rows where Alien currently trails a baseline, and never frame active in-progress gaps as permanent "Honest tradeoffs" or ceilings. Tag any trailing row that a workstream is still actively closing as **`Active WIP (optimization in progress)`**, reserving permanent tradeoff or ceiling phrasing strictly for disassembly- or counter-proven language-design or hardware/OS ceilings (for example, whole-file mmap without WAL, or hardware AES-NI vs. pure bitsliced crypto).
   - **Freshness:** Re-run the owning benchmark suite in a quiet window and update `bench/**/results*.json`, SVGs, `README.md`, and `docs/benchmarks.md` whenever performance wins land (`AGENTS.md` Rule 13).
 
 ## 3. Formatting, Scannability & Mobile-First Markdown
