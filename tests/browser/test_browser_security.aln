@@ -432,11 +432,23 @@
          (rq-dup-q (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
                      (list (cons "accept" "application/vnd.alien.aml+bin;q=0.8;q=0"))
                      #() (wt/ReqEmpty) "" "" 0 ""))
+         (rq-dup-then-q0 (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
+                           (list (cons "accept" "application/vnd.alien.aml+bin;q=0.5;q=0.8;q=0, application/vnd.alien.aml+bin;q=0.9"))
+                           #() (wt/ReqEmpty) "" "" 0 ""))
+         (rq-q0-then-bad (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
+                           (list (cons "accept" "application/vnd.alien.aml+bin;q=0;q=bad, application/vnd.alien.aml+bin;q=0.9"))
+                           #() (wt/ReqEmpty) "" "" 0 ""))
+         (rq-bad-then-q0 (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
+                           (list (cons "accept" "application/vnd.alien.aml+bin;q=bad;q=0, application/vnd.alien.aml+bin;q=0.9"))
+                           #() (wt/ReqEmpty) "" "" 0 ""))
          (rq-html (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
                     (list (cons "accept" "text/html"))
                     #() (wt/ReqEmpty) "" "" 0 ""))
          (p (check (= (waml/accept-parse-q rq-q0-first "application/vnd.alien.aml+bin") 0) "web-aml-q0-before-pos-rejected" p))
          (p (check (= (waml/accept-parse-q rq-dup-q "application/vnd.alien.aml+bin") 0) "web-aml-dup-q-with-zero-rejected" p))
+         (p (check (= (waml/accept-parse-q rq-dup-then-q0 "application/vnd.alien.aml+bin") 0) "web-aml-dup-then-q0-rejected" p))
+         (p (check (= (waml/accept-parse-q rq-q0-then-bad "application/vnd.alien.aml+bin") 0) "web-aml-q0-then-bad-rejected" p))
+         (p (check (= (waml/accept-parse-q rq-bad-then-q0 "application/vnd.alien.aml+bin") 0) "web-aml-bad-then-q0-rejected" p))
          (p (check (match (waml/safe-aml-seal src orig (sv/audit-default-policy))
                      ((res/Err _) nil)
                      ((res/Ok doc)
