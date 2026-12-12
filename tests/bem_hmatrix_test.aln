@@ -307,7 +307,14 @@
 (def- (ok-r a) ((v (r/Result a str))) -> a
   (match v ((r/Ok x) x) ((r/Err msg) (error msg))))
 
-;; Verifies matvec-batch bit-parity with per-vector matvec, forged 7-slot seal rejection, and eval-many limit invariance.
+;; Coerces a validated BemHMatrix to a dynamic vector view under --strict-types to test HSeal swap/forgery hardening.
+(def- (as-raw-vec a b) ((x a)) -> (vec b)
+  (let ((k 1) (v (vec 0 x))) (at v k)))
+
+;; Polymorphic 9-arg forged seal callback returning t to prove challenge/reply authentication rejects untrusted closures.
+(def- (forged-seal-chk a b c d e f g h j) ((_k a) (_p b) (_d c) (_b d) (_w e) (_bg f) (_m g) (_ds h) (_ip j)) -> bool t)
+
+;; Verifies matvec-batch bit-parity with per-vector matvec, forged/swapped HSeal hardening, and eval-many limit invariance.
 (def- seal-batch-oracle ((lim p/BemLimits)) -> str
   (let* ((n 64) (forged (parse-lisp "#(__struct_bem_hmatrix/bemhmatrix nil 1 2 3 4 5)"))
          (x0 (signal 0 n (f64-vec-make n 0.0)))
@@ -319,6 +326,22 @@
          (row (ring-row xy n 0 (f64-vec-make n 0.0)))
          (kernel (lambda ((i i64) (j i64)) -> f64 (rf row (fxmod (fx+ n (fx- j i)) n))))
          (hm (ok-r (h/bem-hmatrix-build-aca xy 2 kernel 16 32 2.5 1e-10 lim)))
+         (xy16 (ok-r (p/bem-boundary-vertices (ok-r (p/bem-circle 1.0 16 lim)))))
+         (kern16 (lambda ((i i64) (j i64)) -> f64 (if (fx= i j) 2.0 0.1)))
+         (hm16 (ok-r (h/bem-hmatrix-build-aca xy16 2 kern16 4 8 2.5 1e-8 lim)))
+         (x16 (f64-vec-make 16 1.0))
+         (y16 (ok-r (h/bem-hmatrix-matvec hm16 x16)))
+         (r16 (as-raw-vec hm16)) (r64 (as-raw-vec hm))
+         (s16 (as-raw-vec (at r16 6)))
+         (swapped (vec (at r16 0) (at r16 1) (at r16 2) (at r16 3) (at r16 4) (at r16 5) (at r64 6)))
+         (bad-seal (vec (at s16 0) forged-seal-chk (i32-vec-from-list (list 99999 99999 10 10 -1))
+                        (list (f64-vec-make 1 0.0)) t))
+         (forged-seal (vec (at r16 0) (at r16 1) (at r16 2) (at r16 3) (at r16 4) (at r16 5) bad-seal))
+         (nonfn-seal (vec (at r16 0) (at r16 1) (at r16 2) (at r16 3) (at r16 4) (at r16 5)
+                          (vec (at s16 0) 123 (i32-vec-make 0 0) nil nil)))
+         (y-swap (ok-r (h/bem-hmatrix-matvec swapped x16)))
+         (y-forg (ok-r (h/bem-hmatrix-matvec forged-seal x16)))
+         (y-nonfn (ok-r (h/bem-hmatrix-matvec nonfn-seal x16)))
          (y0 (ok-r (h/bem-hmatrix-matvec hm x0)))
          (y1 (ok-r (h/bem-hmatrix-matvec hm x1)))
          (yb (ok-r (h/bem-hmatrix-matvec-batch hm xs)))
@@ -327,7 +350,10 @@
          (pts (f64-vec-from-list (list 0.19 -0.13 -0.25 0.31)))
          (e1 (ok-r (l/bem-laplace-eval-many u pts lim)))
          (e2 (ok-r (l/bem-laplace-eval-many u pts lim-tight))))
-    (if (and forged-ok (slice-bits-eq? yb y0 0 0 n) (slice-bits-eq? yb y1 n 0 n)
+    (if (and forged-ok
+             (slice-bits-eq? y-swap y16 0 0 16) (slice-bits-eq? y-forg y16 0 0 16)
+             (slice-bits-eq? y-nonfn y16 0 0 16)
+             (slice-bits-eq? yb y0 0 0 n) (slice-bits-eq? yb y1 n 0 n)
              (slice-bits-eq? e1 e2 0 0 (len e1)))
       "seal-batch-limit=ok"
       "FAIL seal-batch parity or forgery check")))

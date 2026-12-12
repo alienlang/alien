@@ -311,6 +311,7 @@
          (pow2-inv-scale s#))))
 
   ;; Processes rows [idx..end-idx) of one n=4, k=2 interval block carrying ca0..3, cb0..3, qp0..1 in XMMs (compact 1-copy loop).
+  ;; Single self-tail-recursive equilibration loop for n=4, k=2 (O(1) Wasm32 stack, 0 cmax loads / 4 stores per interval).
   (def- equil-4k2-blk ((a f64-vec) (b f64-vec) (c f64-vec) (bc (vec f64-vec)) (d-row !f64-vec) (r-norm !f64-vec)
                        (cmax !f64-vec) (idx i64) (end-idx i64) (mn i64)
                        (ca0 f64) (ca1 f64) (ca2 f64) (ca3 f64)
@@ -320,7 +321,13 @@
       (let* ((base (fx- end-idx 4))
              ((cm1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cmax base ca0)
                                (fx+ base 1) ca1) (fx+ base 2) ca2) (fx+ base 3) ca3)))
-        (equil-4k2 a b c bc d-row r-norm cm1 end-idx mn cb0 cb1 cb2 cb3 qp0 qp1))
+        (if (fx>= end-idx mn)
+          (let* (((cm2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cm1 mn cb0)
+                                   (fx+ mn 1) cb1) (fx+ mn 2) cb2) (fx+ mn 3) cb3))
+                 ((cm3 !f64-vec) (f64-vec-set (f64-vec-set cm2 (fx+ mn 4) qp0) (fx+ mn 5) qp1)))
+            (equil-bc-fused (at bc 0) (at bc 1) (at bc 2) d-row r-norm cm3 0 (fxshr mn 2) 6 4 2))
+          (equil-4k2-blk a b c bc d-row r-norm cm1 end-idx (fx+ end-idx 4) mn
+            cb0 cb1 cb2 cb3 0.0 0.0 0.0 0.0 qp0 qp1)))
       (let* ((ab (fxshl idx 2)) (co (fxshl idx 1))
              (a0 (abs-f64 (f64-vec-ref a ab))) (a1 (abs-f64 (f64-vec-ref a (fx+ ab 1))))
              (a2 (abs-f64 (f64-vec-ref a (fx+ ab 2)))) (a3 (abs-f64 (f64-vec-ref a (fx+ ab 3))))
@@ -341,7 +348,7 @@
               (max2-f64 (f64* dr b2) cb2) (max2-f64 (f64* dr b3) cb3)
               (max2-f64 (f64* dr p0) qp0) (max2-f64 (f64* dr p1) qp1)))))))
 
-  ;; Register-carried interval-fused equilibration for n=4, k=2: 0 cmax loads and 4 cmax stores per interval.
+  ;; Entry wrapper launching self-tail-recursive interval-fused equilibration for n=4, k=2.
   (def- equil-4k2 ((a f64-vec) (b f64-vec) (c f64-vec) (bc (vec f64-vec)) (d-row !f64-vec) (r-norm !f64-vec)
                    (cmax !f64-vec) (idx i64) (mn i64)
                    (pb0 f64) (pb1 f64) (pb2 f64) (pb3 f64) (qp0 f64) (qp1 f64)) -> (r/Result (vec f64-vec) str)
@@ -352,14 +359,19 @@
         (equil-bc-fused (at bc 0) (at bc 1) (at bc 2) d-row r-norm cm2 0 (fxshr mn 2) 6 4 2))
       (equil-4k2-blk a b c bc d-row r-norm cmax idx (fx+ idx 4) mn pb0 pb1 pb2 pb3 0.0 0.0 0.0 0.0 qp0 qp1)))
 
-  ;; Processes one row of an n=2, k in {0,1} interval block in a clean non-shadowing helper loop.
+  ;; Single self-tail-recursive equilibration loop for n=2, k in {0,1} (O(1) Wasm32 stack, 0 cmax loads / 2 stores per interval).
   (def- equil-2k01-blk ((a f64-vec) (b f64-vec) (c f64-vec) (bc (vec f64-vec)) (d-row !f64-vec) (r-norm !f64-vec)
                         (cmax !f64-vec) (idx i64) (end-idx i64) (mnk i64)
                         (ca0 f64) (ca1 f64) (cb0 f64) (cb1 f64) (qp0 f64)) -> (r/Result (vec f64-vec) str)
     (if (fx>= idx end-idx)
-      (let* ((base (fx- end-idx 2))
+      (let* ((mn (fxshr mnk 1)) (k (fxand mnk 1)) (base (fx- end-idx 2))
              ((cm1 !f64-vec) (f64-vec-set (f64-vec-set cmax base ca0) (fx+ base 1) ca1)))
-        (equil-2k01 a b c bc d-row r-norm cm1 end-idx mnk cb0 cb1 qp0))
+        (if (fx>= end-idx mn)
+          (let (((cm2 !f64-vec) (f64-vec-set (f64-vec-set cm1 mn cb0) (fx+ mn 1) cb1)))
+            (if (fx= k 1)
+              (equil-bc-fused (at bc 0) (at bc 1) (at bc 2) d-row r-norm (f64-vec-set cm2 (fx+ mn 2) qp0) 0 (fxshr mn 1) 3 2 1)
+              (equil-bc-fused (at bc 0) (at bc 1) (at bc 2) d-row r-norm cm2 0 (fxshr mn 1) 2 2 0)))
+          (equil-2k01-blk a b c bc d-row r-norm cm1 end-idx (fx+ end-idx 2) mnk cb0 cb1 0.0 0.0 qp0)))
       (let* ((k (fxand mnk 1)) (ab (fxshl idx 1))
              (a0 (abs-f64 (f64-vec-ref a ab))) (a1 (abs-f64 (f64-vec-ref a (fx+ ab 1))))
              (b0 (abs-f64 (f64-vec-ref b ab))) (b1 (abs-f64 (f64-vec-ref b (fx+ ab 1))))
@@ -374,7 +386,7 @@
               (max2-f64 (f64* dr b0) cb0) (max2-f64 (f64* dr b1) cb1)
               (if (fx= k 1) (max2-f64 (f64* dr p0) qp0) qp0)))))))
 
-  ;; Register-carried interval-fused equilibration for n=2, k in {0,1}: 0 cmax loads and 2 cmax stores per interval.
+  ;; Entry wrapper launching self-tail-recursive interval-fused equilibration for n=2, k in {0,1}.
   (def- equil-2k01 ((a f64-vec) (b f64-vec) (c f64-vec) (bc (vec f64-vec)) (d-row !f64-vec) (r-norm !f64-vec)
                     (cmax !f64-vec) (idx i64) (mnk i64) (pb0 f64) (pb1 f64) (qp0 f64)) -> (r/Result (vec f64-vec) str)
     (let ((mn (fxshr mnk 1)) (k (fxand mnk 1)))
@@ -973,15 +985,6 @@
         (save-l-cols u (save-l-col u l (fx+ u-base c) lo (fx+ lo nk) cp)
           u-base l-base (fx+ c 1) n nk cp))))
 
-  ;; Saves bottom nk multiplier rows (rows n..rp-1) for cols 0..n-1 into stride-1 l before shifting.
-  (def- save-l-bottom ((ctx AbdCtx) (u !f64-vec) (rs !f64-vec) (l !f64-vec) (piv !i64-vec)
-                       (blk i64)) -> (r/Result AbdFactor str)
-    (let* ((n (at ctx 7)) (nk (at ctx 9)) (cp (at ctx 11))
-           (u-base (fx* (fx* (fx+ blk 1) n) cp))
-           (l-base (fx* (fx* blk n) nk))
-           ((l1 !f64-vec) (save-l-cols u l u-base l-base 0 n nk cp)))
-      (advance-interval ctx u rs l1 piv (fx+ blk 1))))
-
   ;; Finalizes interval m-1 by reading surviving rows from frozen u into fin and factoring fin.
   (def- finalize-from-u ((ctx AbdCtx) (u f64-vec) (rs !f64-vec) (l f64-vec) (piv !i64-vec)
                          (next-blk i64) (next-base i64)) -> (r/Result AbdFactor str)
@@ -995,27 +998,21 @@
            ((rs-f !f64-vec) (load-block-rscales r-norm rs-s next-blk nk n)))
       (factor-square fin rs-f piv next-base 0 rp m n k u l d-row d-col)))
 
-  ;; Transitions from interval blk to either the final square block or interval next-blk in place.
-  (def- advance-interval ((ctx AbdCtx) (u !f64-vec) (rs !f64-vec) (l !f64-vec) (piv !i64-vec)
-                          (next-blk i64)) -> (r/Result AbdFactor str)
-    (let* ((a (at ctx 0)) (b (at ctx 1)) (c-blk (at ctx 2))
-           (d-row (at ctx 3)) (d-col (at ctx 4)) (r-norm (at ctx 5))
-           (m (at ctx 6)) (n (at ctx 7)) (k (at ctx 8))
-           (nk (at ctx 9)) (rp (at ctx 10)) (cp (at ctx 11))
-           (next-base (fx* next-blk n)))
-      (if (fx= next-blk (fx- m 1))
-        (finalize-from-u ctx u rs l piv next-blk next-base)
-        (let* (((u1 !f64-vec) (shift-surviving-cols u next-base 0 nk n cp))
-               ((u2 !f64-vec) (load-block-rows a b c-blk d-row d-col u1 next-blk next-base 0 m nk n k cp))
-               ((rs1 !f64-vec) (shift-rscales rs 0 nk n))
-               ((rs2 !f64-vec) (load-block-rscales r-norm rs1 next-blk nk n)))
-          (elim-panel-cols ctx u2 rs2 l piv next-blk next-base 0 n rp cp)))))
-
-  ;; Eliminates the first n columns of interval blk in place in one self-tail-recursive loop (zero mutual-call TLS churn).
+  ;; Eliminates all intervals 0..m-2 in one self-tail-recursive loop (O(1) Wasm32 stack, zero mutual-call TLS churn).
   (def- elim-panel-cols ((ctx AbdCtx) (u !f64-vec) (rs !f64-vec) (l !f64-vec) (piv !i64-vec)
                          (blk i64) (base-row i64) (col i64) (n i64) (rp i64) (cp i64)) -> (r/Result AbdFactor str)
     (if (fx>= col n)
-      (save-l-bottom ctx u rs l piv blk)
+      (let* ((nk (at ctx 9)) (m (at ctx 6)) (next-blk (fx+ blk 1)) (next-base (fx* next-blk n))
+             ((l1 !f64-vec) (save-l-cols u l (fx* next-base cp) (fx* (fx* blk n) nk) 0 n nk cp)))
+        (if (fx= next-blk (fx- m 1))
+          (finalize-from-u ctx u rs l1 piv next-blk next-base)
+          (let* ((a (at ctx 0)) (b (at ctx 1)) (c-blk (at ctx 2))
+                 (d-row (at ctx 3)) (d-col (at ctx 4)) (r-norm (at ctx 5)) (k (at ctx 8))
+                 ((u1 !f64-vec) (shift-surviving-cols u next-base 0 nk n cp))
+                 ((u2 !f64-vec) (load-block-rows a b c-blk d-row d-col u1 next-blk next-base 0 m nk n k cp))
+                 ((rs1 !f64-vec) (shift-rscales rs 0 nk n))
+                 ((rs2 !f64-vec) (load-block-rscales r-norm rs1 next-blk nk n)))
+            (elim-panel-cols ctx u2 rs2 l1 piv next-blk next-base 0 n rp cp))))
       (let* ((oc (fx* (fx+ base-row col) cp))
              (pr (piv-scan u (fx+ oc col) cp col rp col -1.0))
              (opr (fx* (fx+ base-row pr) cp))
@@ -1620,13 +1617,29 @@
                  ((u2 !f64-vec) (if (f64= m0 0.0) u1 (f64-vec-set u1 pj (f64- (f64-vec-ref u1 pj) (f64* m0 pc))))))
             (fs-col-piv u2 piv (fx+ j 1) rp (fx+ ij cp) cp rem poff pval pc))))))
 
-  ;; Fused panel factorization + RHS forward elimination across the first n columns of interval blk (prhs at u[poff..]).
+  ;; Single self-tail-recursive fused panel factorization + RHS elimination across all intervals 0..m-2 (O(1) Wasm32 stack).
   (def- fs-panel-cols ((ctx AbdCtx) (u !f64-vec) (rs !f64-vec) (piv !f64-vec) (srhs f64-vec) (rhs-u !f64-vec)
                        (z-out !f64-vec) (blk i64) (base-row i64) (col i64) (poff i64)) -> (r/Result f64-vec str)
     (let ((n (at ctx 7)) (rp (at ctx 10)) (cp (at ctx 11)))
       (if (fx>= col n)
-        (let (((ru1 !f64-vec) (copy-slice u poff (fx+ poff n) rhs-u base-row)))
-          (fs-advance ctx u rs piv srhs ru1 z-out (fx+ blk 1) poff))
+        (let* (((ru1 !f64-vec) (copy-slice u poff (fx+ poff n) rhs-u base-row))
+               (a (at ctx 0)) (b (at ctx 1)) (c-blk (at ctx 2))
+               (d-row (at ctx 3)) (d-col (at ctx 4)) (r-norm (at ctx 5))
+               (m (at ctx 6)) (k (at ctx 8)) (nk (at ctx 9))
+               (next-blk (fx+ blk 1)) (next-base (fx* next-blk n))
+               ((rs1 !f64-vec) (load-block-rscales r-norm (shift-rscales rs 0 nk n) next-blk nk n)))
+          (if (fx= next-blk (fx- m 1))
+            (let* ((u-r u)
+                   ((p0 !f64-vec) (copy-slice u-r (fx+ poff n) (fx+ poff rp) (f64-vec-make rp 0.0) 0))
+                   ((p1 !f64-vec) (copy-slice srhs next-base (fx+ next-base n) p0 nk))
+                   ((fin !f64-vec) (build-final-from-u u-r a b c-blk d-row d-col (f64-vec-make (fx* rp rp) 0.0)
+                                     next-blk next-base 0 m nk n k cp rp)))
+              (fs-square fin rs1 p1 z-out 0 rp u-r ru1 d-col m n k cp))
+            (let* (((u0 !f64-vec) (shift-copy-loop u (fx+ poff n) poff 0 nk))
+                   ((u1 !f64-vec) (copy-slice srhs next-base (fx+ next-base n) u0 (fx+ poff nk)))
+                   ((u2 !f64-vec) (shift-surviving-cols u1 next-base 0 nk n cp))
+                   ((u3 !f64-vec) (load-block-rows a b c-blk d-row d-col u2 next-blk next-base 0 m nk n k cp)))
+              (fs-panel-cols ctx u3 rs1 piv srhs ru1 z-out next-blk next-base 0 poff))))
         (let* ((oc (fx* (fx+ base-row col) cp)) (pr (piv-scan u (fx+ oc col) cp col rp col -1.0))
                (opr (fx* (fx+ base-row pr) cp)) (pval (f64-vec-ref u (fx+ opr col)))
                (pmag (abs-f64 pval)) (scale (f64-vec-ref rs pr)))
@@ -1690,28 +1703,6 @@
                  (pc (f64-vec-ref p1 c)) (c1 (fx+ c 1)))
             (fs-square-col f1 rs1 p1 z-out c c1 (fx+ (fx+ oc sf) c) (fx+ oc c1) (fx- sf c1) sf pval pc
               u rhs-u d-col m n k cp))))))
-
-  ;; Transitions fused factor-solve from interval blk to next-blk or the final square block.
-  (def- fs-advance ((ctx AbdCtx) (u !f64-vec) (rs !f64-vec) (piv !f64-vec) (srhs f64-vec) (rhs-u !f64-vec)
-                    (z-out !f64-vec) (next-blk i64) (poff i64)) -> (r/Result f64-vec str)
-    (let* ((a (at ctx 0)) (b (at ctx 1)) (c-blk (at ctx 2))
-           (d-row (at ctx 3)) (d-col (at ctx 4)) (r-norm (at ctx 5))
-           (m (at ctx 6)) (n (at ctx 7)) (k (at ctx 8))
-           (nk (at ctx 9)) (rp (at ctx 10)) (cp (at ctx 11))
-           (next-base (fx* next-blk n))
-           ((rs1 !f64-vec) (load-block-rscales r-norm (shift-rscales rs 0 nk n) next-blk nk n)))
-      (if (fx= next-blk (fx- m 1))
-        (let* ((u-r u)
-               ((p0 !f64-vec) (copy-slice u-r (fx+ poff n) (fx+ poff rp) (f64-vec-make rp 0.0) 0))
-               ((p1 !f64-vec) (copy-slice srhs next-base (fx+ next-base n) p0 nk))
-               ((fin !f64-vec) (build-final-from-u u-r a b c-blk d-row d-col (f64-vec-make (fx* rp rp) 0.0)
-                                 next-blk next-base 0 m nk n k cp rp)))
-          (fs-square fin rs1 p1 z-out 0 rp u-r rhs-u d-col m n k cp))
-        (let* (((u0 !f64-vec) (shift-copy-loop u (fx+ poff n) poff 0 nk))
-               ((u1 !f64-vec) (copy-slice srhs next-base (fx+ next-base n) u0 (fx+ poff nk)))
-               ((u2 !f64-vec) (shift-surviving-cols u1 next-base 0 nk n cp))
-               ((u3 !f64-vec) (load-block-rows a b c-blk d-row d-col u2 next-blk next-base 0 m nk n k cp)))
-          (fs-panel-cols ctx u3 rs1 piv srhs rhs-u z-out next-blk next-base 0 poff)))))
 
   ;; Runs fused one-pass ABD factor+solve inside a local arena (only the nvars solution vector is evacuated).
   (def- factor-solve-fast ((a f64-vec) (b f64-vec) (c f64-vec) (ga f64-vec) (gb f64-vec) (gp f64-vec)
