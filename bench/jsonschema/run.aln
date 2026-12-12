@@ -179,18 +179,20 @@
       (if (null xs) (js-wl-arms out w (cdr arms) acc)
         (js-wl-arms out w (cdr arms) (put acc ak (map "median_ms" (stat/median-f64 xs) "samples_ms" (apply vec xs))))))))
 
-;; Builds the C arm with ASan+UBSan (LeakSanitizer is on with ASan) and returns "pass" or "skip".
-(def- check-c-san ((dir str) (fixtures str) (cpu str) (taskset str)) -> str (!io !fs-ro !exec)
+;; Builds the C arm with ASan+UBSan (LeakSanitizer is on with ASan) and returns (values status portable-cc-version).
+(def- check-c-san ((dir str) (fixtures str) (cpu str) (taskset str)) -> (values str str) (!io !fs-ro !exec)
   (let ((cc (sp/san-cc-or-skip! 'asan-ubsan nil "baseline.c ASan+UBSan+LSan")))
     (if (null cc)
-      "skip"
-      (let ((bin (sh/path-join dir "c-san")))
+      (values "skip" "unavailable")
+      (let* ((bin (sh/path-join dir "c-san"))
+             (dv (step (list cc "-dumpversion")))
+             (sver (cat (if (s/contains cc "clang") "clang " "gcc ") dv)))
         (step (append (list cc "-std=c11" "-O1" "-g" "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror")
                       (append (sp/sanitizer-flags 'asan-ubsan) (list "bench/jsonschema/baseline.c" "-o" bin "-lm"))))
         (step (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1" "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
                     taskset "-c" cpu bin "verify" fixtures))
-        (print "[PASS] baseline.c ASan+UBSan+LSan verify clean")
-        "pass"))))
+        (print (cat "[PASS] baseline.c ASan+UBSan+LSan verify clean (" sver ")"))
+        (values "pass" sver)))))
 
 ;; True when the Python interpreter can import both packages.
 (def- py-libs? ((python str)) -> bool !exec
@@ -220,36 +222,37 @@
         (step (list alien "-O2" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" "lib" "--file" "bench/jsonschema/alien_arm.aln" "--bin" aa))
         (step (list gcc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "bench/jsonschema/baseline.c" "-o" cc "-lm"))
         (step (list go "build" "-o" gg "bench/jsonschema/baseline.go"))
-        (let* ((san-st (check-c-san dir fixtures cpu taskset))
-               (tools (make-tools aa cc gg node python fixtures taskset uptime))
-               (arms (if (equal node "") (list "alien" "c" "go" "python") (list "alien" "c" "go" "node" "python")))
-               (lib (py-libs? python))
-               (all-arms (if lib (append arms (list "py-lib")) arms))
-               (u0 (step (list uptime)))
-               (vout (verify-arms tools arms cpu ""))
-               (vlines (s/split-lines vout))
-               (out (run-rounds tools arms lib cpu 1 n-rounds (map)))
-               (u1 (step (list uptime))))
-          (print "")
-          (print (cat "Start uptime: " u0))
-          (print (cat "End uptime:   " u1))
-          (print (cat "Affinity: cpu " cpu "; rounds=" (str n-rounds) "; medians in ms (ratio to Alien)"))
-          (print "| Arm | Validate 20,000 orders (ms) | Diff + apply 10,000 pairs (ms) | JMESPath 20,000 queries (ms) |")
-          (print "| --- | ---: | ---: | ---: |")
-          (print-rows out all-arms)
-          (if lib t (progn (print "[SKIP] Python jsonschema/jsonpatch rows: packages not importable") t))
-          (if (fx> (len out-json) 0)
-            (let ((doc (map "suite" "jsonschema" "cpu" (int cpu) "rounds" n-rounds
-                            "orders" 20000 "pairs" 10000 "queries" 20000 "c_sanitizers" san-st
-                            "tool_versions" vers "uptime_before" u0 "uptime_after" u1
-                            "workloads" (map "validate" (map "sha256" (digest-of vlines "validate") "arms" (js-wl-arms out "validate" all-arms (map)))
-                                             "patch" (map "sha256" (digest-of vlines "patch") "arms" (js-wl-arms out "patch" all-arms (map)))
-                                             "query" (map "sha256" (digest-of vlines "query") "arms" (js-wl-arms out "query" all-arms (map)))))))
-              (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
-                (error (cat "failed to write " out-json))
-                (print (cat "[OK] Wrote " out-json))))
-            nil)
-          0)))))
+        (bind ((san-st str) (san-ver str)) (check-c-san dir fixtures cpu taskset)
+          (let* ((tools (make-tools aa cc gg node python fixtures taskset uptime))
+                 (arms (if (equal node "") (list "alien" "c" "go" "python") (list "alien" "c" "go" "node" "python")))
+                 (lib (py-libs? python))
+                 (all-arms (if lib (append arms (list "py-lib")) arms))
+                 (u0 (step (list uptime)))
+                 (vout (verify-arms tools arms cpu ""))
+                 (vlines (s/split-lines vout))
+                 (out (run-rounds tools arms lib cpu 1 n-rounds (map)))
+                 (u1 (step (list uptime))))
+            (print "")
+            (print (cat "Start uptime: " u0))
+            (print (cat "End uptime:   " u1))
+            (print (cat "Affinity: cpu " cpu "; rounds=" (str n-rounds) "; medians in ms (ratio to Alien)"))
+            (print "| Arm | Validate 20,000 orders (ms) | Diff + apply 10,000 pairs (ms) | JMESPath 20,000 queries (ms) |")
+            (print "| --- | ---: | ---: | ---: |")
+            (print-rows out all-arms)
+            (if lib t (progn (print "[SKIP] Python jsonschema/jsonpatch rows: packages not importable") t))
+            (if (fx> (len out-json) 0)
+              (let ((doc (map "suite" "jsonschema" "cpu" (int cpu) "rounds" n-rounds
+                              "orders" 20000 "pairs" 10000 "queries" 20000 "c_sanitizers" san-st
+                              "clang_sanitizer_version" san-ver
+                              "tool_versions" vers "uptime_before" u0 "uptime_after" u1
+                              "workloads" (map "validate" (map "sha256" (digest-of vlines "validate") "arms" (js-wl-arms out "validate" all-arms (map)))
+                                               "patch" (map "sha256" (digest-of vlines "patch") "arms" (js-wl-arms out "patch" all-arms (map)))
+                                               "query" (map "sha256" (digest-of vlines "query") "arms" (js-wl-arms out "query" all-arms (map)))))))
+                (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+                  (error (cat "failed to write " out-json))
+                  (print (cat "[OK] Wrote " out-json))))
+              nil)
+            0))))))
 
 ;; Strips optional --out-json PATH from argv, returning (positional-args . out-json).
 (def- split-args ((xs (list str)) (pos (list str)) (out str)) -> (pair (list str) str)
