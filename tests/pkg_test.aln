@@ -604,6 +604,14 @@
                 (cons t "{\"a\":[{\"x\":1}]}\n{\"a\":[{\"x\":1},{\"y\":2}]}\n")
                 (jsonl/filter-encode-lines "{\"a\":[{\"x\":1}]}\n{\"a\":[{\"x\":1},{\"y\":2}]}\n"
                   (lambda (_v _ln) t)))
+  (assert-equal "filter-encode-lines preserves prior lines across array-then-map heterogeneous siblings"
+                (cons t "[1]\n{\"x\":[{\"a\":1},{\"b\":2}]}\n")
+                (jsonl/filter-encode-lines "[1]\n{\"x\":[{\"a\":1},{\"b\":2}]}\n"
+                  (lambda (_v _ln) t)))
+  (assert-equal "filter-encode-lines preserves prior lines when array field becomes map with heterogeneous array"
+                (cons t "{\"a\":[{\"k\":1}]}\n{\"a\":{\"x\":[{\"b\":2},{\"c\":3}]}}\n")
+                (jsonl/filter-encode-lines "{\"a\":[{\"k\":1}]}\n{\"a\":{\"x\":[{\"b\":2},{\"c\":3}]}}\n"
+                  (lambda (_v _ln) t)))
   (assert-equal "filter-encode-lines fails closed on >64 MiB kept output" nil
                 (let* ((chunk (cat "\"" (repeat-str "a" 110000 (strbuf-new 110000)) "\"\n"))
                        (big (repeat-str chunk 650 (strbuf-new 72000000))))
