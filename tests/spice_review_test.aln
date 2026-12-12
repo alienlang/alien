@@ -190,6 +190,33 @@
                                     (near (f64-vec-ref x 3) 1.0 1e-6))))))))
          (and (funcall ok-method 'be) (funcall ok-method 'trap)))))))
 
+;; Builds node names "0", "n1", ..., "n{n-1}" for O(1)-stack RCM ordering tests.
+(def- rcm-chain-names ((v (!vec str)) (i i64) (n i64)) -> (vec str)
+  (if (fx>= i n) v (rcm-chain-names (vec-set v i (if (fx= i 0) "0" (cat "n" (str i)))) (fx+ i 1) n)))
+
+;; Builds a 1V-driven n-1 resistor chain to exercise deep BFS in spice-rcm-order.
+(def- rcm-chain-devs ((v (!vec nl/SpiceDevice)) (i i64) (n i64)) -> (vec nl/SpiceDevice)
+  (if (fx>= i n) v
+    (let ((d (if (fx= i 0)
+               (nl/make-spicedevice "V0" 'v 1 0 0 0 (f64-vec-from-list (list 1.0 0.0 0.0)))
+               (nl/make-spicedevice (cat "R" (str i)) 'r i (if (fx= i (fx- n 1)) 0 (fx+ i 1)) 0 0 (f64-vec-make 1 1000.0)))))
+      (rcm-chain-devs (vec-set v i d) (fx+ i 1) n))))
+
+;; Verifies spice-rcm-order stays O(1) stack on Wasm32 --wasm-no-tail-call across a 4000-node chain.
+(def- rcm-deep-chain () -> bool
+  (let* ((lim (nl/make-spicelimits 4096 8192 33554432 10000 1000000))
+         (n 4000)
+         (names (rcm-chain-names (vec-make n "") 0 n))
+         (devs (rcm-chain-devs (vec-make n (nl/make-spicedevice "R0" 'r 0 0 0 0 (f64-vec-make 1 1.0))) 0 n)))
+    (match (nl/spice-build names devs lim)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (match (nl/spice-layout c lim nil)
+         ((r/Err _) nil)
+         ((r/Ok lay)
+          (let ((o (nl/spice-rcm-order c lay)))
+            (and (fx= (i32-vec-len (nl/spicercm-perm o)) (fx+ n 1)) (fx= (nl/spicercm-bw o) 1)))))))))
+
 ;; Exercises the review's decimal grids, wide scales, roundoff poles, and waveform initial conditions.
 (def main () -> str
   (show (list
@@ -211,5 +238,6 @@
     (cons "layout-mismatch" (layout-mismatch))
     (cons "shorted-cap-nonfinite" (shorted-cap-nonfinite))
     (cons "rcm-bounds-safe" (rcm-bounds-safe))
+    (cons "rcm-deep-chain" (rcm-deep-chain))
     (cons "dense-sm-bounds-safe" (dense-sm-bounds-safe))
     (cons "tran-three-sin" (tran-three-sin))) "" t))
