@@ -823,6 +823,8 @@
         (while (and (> cnt 0) (u< (- (loadx i64 (i64->ptr rbuf) (- cnt 1) 8 0) ob0) (- to_p ob0)))
           (set! cnt (- cnt 1)))
         (tc-store remset-count cnt))
+      (if (u> to_p ob0)
+        (memset (i64->ptr ob0) (trunc i8 0) (- to_p ob0)))
       (tc-store old-bump ob0)
       (tailcall "rt_gc_oom"))
     ;; 1 when a whole-object remembered-set entry (rt_w2s_rem_push_obj) at index >= from names a block whose header is
@@ -876,6 +878,10 @@
     ;; Cold helper for rt_arena_exit when weak futures or sandbox mode 2 require full rt_w1s_arena_do_reset.
     (routine "rt_w1s_arena_reset_ret" ((v val) (tc i64) (saved_hp i64)) -> (val)
       (call-void "rt_w1s_arena_do_reset" tc saved_hp)
+      (if (and (== (tc-load arena-depth) 0)
+               (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+               (!= (and (load i64 (i64->ptr (+ tc 122992)) 0) 4611686018427387904) 0))
+        (tailcall "rt_w1s_arena_shrink_ret" v))
       (ret v))
    ))
 
@@ -940,7 +946,10 @@
           (let ((evac_v i64 (call "rt_w1s_arena_evac_val" (val->i64 v) saved_hp cur_hp)))
             (if (> new_depth 0)
               (let ((outer i64 (+ arr (shl (- new_depth 1) 5))))
-                (store i64 (i64->ptr outer) 16 (or (load i64 (i64->ptr outer) 16) 1))))
+                (store i64 (i64->ptr outer) 16 (or (load i64 (i64->ptr outer) 16) 1)))
+              (if (and (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+                       (!= (and (load i64 (i64->ptr (+ tc 122992)) 0) 4611686018427387904) 0))
+                (tailcall "rt_w1s_arena_shrink_ret" (i64->val evac_v))))
             (ret (i64->val evac_v))))))
     ;; Cold helper for rt_arena_exit when flag bit 1 (large old-gen alloc inside scope) requires remset inspection.
     (routine "rt_w1s_arena_exit_remchk" ((v val)) -> (val)
@@ -966,6 +975,10 @@
           (if (and (u< (- tg 1) 6) (u< (- (- vw tg) saved_hp) (- cur_hp saved_hp)))
             (tailcall "rt_w1s_arena_exit_evac" v saved_hp cur_hp new_depth)))
         (call-void "rt_w1s_arena_do_reset" tc saved_hp)
+        (if (and (== new_depth 0)
+                 (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+                 (!= (and (load i64 (i64->ptr (+ tc 122992)) 0) 4611686018427387904) 0))
+          (tailcall "rt_w1s_arena_shrink_ret" v))
         (ret v)))
     ;; Cold helper for rt_arena_exit on dirty/GC/empty pop (tailcalled so hot path stays frameless).
     (routine "rt_w1s_arena_exit_dirty" ((v val)) -> (val)
