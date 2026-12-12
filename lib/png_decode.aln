@@ -439,10 +439,17 @@
                 (ocs (out-colorspace ct has-t))
                 (expected (pf/png-expected-bytes w h ct bd im))
                 (direct-stream-ok (and (fx= im 0) (fx= bd 8) (not has-t) (not (fx= ct 3))
-                                       (fx<= (fx* (fx* w h) och) 67108864))))
-           (match (if direct-stream-ok
-                    (pz/zlib-inflate-direct-stream data (reverse (pngst-idats st)) (pngst-idat-total st) w h och)
-                    (res/Err ""))
+                                       (fx<= (fx* (fx* w h) och) 67108864)))
+                (pal8-stream-ok (and (fx= im 0) (fx= bd 8) (not has-t) (fx= ct 3)
+                                     (fx<= (fx* (fx* w h) 3) 67108864))))
+           (match (cond
+                    (direct-stream-ok
+                     (pz/zlib-inflate-direct-stream data (reverse (pngst-idats st)) (pngst-idat-total st) w h och))
+                    (pal8-stream-ok
+                     (let ((ptab (build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) nil (pngst-plte-n st) 0
+                                                 (u8-vec-make 1024 255))))
+                       (pz/zlib-inflate-direct-pal8 data (reverse (pngst-idats st)) (pngst-idat-total st) w h ptab)))
+                    (t (res/Err "")))
              ((res/Ok pix)
               (match (img/image-make-cs w h och od ocs pix)
                 ((res/Err e) (res/Err (png-err e)))

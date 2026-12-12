@@ -2,14 +2,18 @@
 
 (module webp_transform
   (export RgbaReady rgbaready-data rgbaready-defer-green rgbaready-defer-pal
+          RgbaReadyU8 rgbareadyu8-data rgbareadyu8-defer-green rgbareadyu8-defer-pal
           decode-transforms decode-transforms-for-rgba decode-transforms-for-rgba-lim
-          decode-transforms-for-rgba-budget bundle-bits)
+          decode-transforms-u8-lim decode-transforms-for-rgba-budget bundle-bits)
   (import result :as res)
   (import webp_huffman :as h)
   (import webp_pixels :as p)
 
   ;; Decoded raster ready for RGBA packing (optional deferred final subtract-green OR 256-entry palette).
   (struct RgbaReady (data i32-vec) (defer-green bool) (defer-pal i32-vec))
+
+  ;; Decoded !u8-vec LE32 ARGB raster ready for RGBA packing (zero intermediate i32-vec on R5 x64 path).
+  (struct RgbaReadyU8 (data u8-vec) (defer-green bool) (defer-pal i32-vec))
 
   ;; Stores one transform's original width and its validated auxiliary data.
   (struct Transform (kind i64) (width i64) (shift i64) (aux i32-vec))
@@ -512,4 +516,226 @@
          (let* ((v (rgbaready-data rd)) (n (fx* w height)))
            (if (fx= (i32-vec-len v) n)
              (res/Ok v)
-             (res/Ok (trim-exact v 0 n (i32-vec-make n 0))))))))))
+             (res/Ok (trim-exact v 0 n (i32-vec-make n 0)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 20: R5 flt=18 in-place inverse transforms directly on !u8-vec (4B/px)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Modular per-byte addition of two u32 ARGB words (returns unsigned u32).
+  (defmacro add-argb-u32 (x y)
+    `(let ((x# ,x) (y# ,y))
+       (fxand (fxxor (fx+ (fxand x# 2139062143) (fxand y# 2139062143))
+                     (fxand (fxxor x# y#) 2155905152))
+              4294967295)))
+
+  ;; Freezes affine !u8-vec into shared u8-vec.
+  (def- freeze-u8v ((v u8-vec)) -> u8-vec v)
+
+  ;; Mode 0 (0xFF000000 black) over !u8-vec pixel span [i, end).
+  (def- pred-m0-u8! ((buf !u8-vec) (i i64) (end i64)) -> !u8-vec
+    (if (fx>= i end)
+      buf
+      (let ((o (fxshl i 2)))
+        (pred-m0-u8! (u8-vec-set-u32 buf o (add-argb-u32 (u8-vec-u32-at buf o) 4278190080)) (fx+ i 1) end))))
+
+  ;; Mode 1 (L) over !u8-vec row-0 span [i, end).
+  (def- pred-m1-u8! ((buf !u8-vec) (i i64) (end i64) (l i64)) -> !u8-vec
+    (if (fx>= i end)
+      buf
+      (let* ((o (fxshl i 2))
+             (px (add-argb-u32 (u8-vec-u32-at buf o) l)))
+        (pred-m1-u8! (u8-vec-set-u32 buf o px) (fx+ i 1) end px))))
+
+  ;; Dispatches constant predictor mode over !u8-vec span [i0, i1) via R5 flt=18 (zero-copy rt_r5_vp8l_xform_hw).
+  (def- pred-tile-run-u8! ((buf !u8-vec) (mode i64) (i0 i64) (i1 i64) (w i64)) -> !u8-vec
+    (if (fx= mode 0)
+      (pred-m0-u8! buf i0 i1)
+      (u8-vec-png-unfilter-row 18 mode buf i0 buf (fx- (fx- i0 w) 1) (u8-vec-make 0 0) 0 (fx- i1 i0))))
+
+  ;; Walks predictor tile columns on row y >= 1 over !u8-vec, coalescing adjacent same-mode tiles.
+  (def- pred-row-tiles-u8! ((buf !u8-vec) (tab i32-vec) (trow i64) (rbase i64) (w i64)
+                            (shift i64) (tx i64) (tw i64)) -> !u8-vec
+    (if (fx>= tx tw)
+      buf
+      (let* ((mode (fxand (fxshr (i32-vec-ref tab (fx+ trow tx)) 8) 255))
+             (tx1 (pred-coalesce-end tab trow mode (fx+ tx 1) tw))
+             (x0 (if (fx= tx 0) 1 (fxshl tx shift)))
+             (xe (fxshl tx1 shift))
+             (x1 (if (fx< xe w) xe w)))
+        (if (fx>= x0 x1)
+          (pred-row-tiles-u8! buf tab trow rbase w shift tx1 tw)
+          (pred-row-tiles-u8! (pred-tile-run-u8! buf mode (fx+ rbase x0) (fx+ rbase x1) w)
+                              tab trow rbase w shift tx1 tw)))))
+
+  ;; Walks cross-color tiles on one row over !u8-vec via R5 flt=18 op=14.
+  (def- color-row-tiles-u8! ((buf !u8-vec) (tab i32-vec) (tidx i64) (i i64) (rend i64) (tw-px i64)) -> !u8-vec
+    (if (fx>= i rend)
+      buf
+      (let* ((nt0 (fx+ i tw-px))
+             (k24 (fxand (i32-vec-ref tab tidx) 16777215))
+             (tidx2 (color-coalesce-end tab k24 (fx+ tidx 1) nt0 rend tw-px))
+             (nt1 (fx+ i (fx* (fx- tidx2 tidx) tw-px)))
+             (nt (if (fx< nt1 rend) nt1 rend))
+             ((b1 !u8-vec) (if (fx= k24 0)
+                             buf
+                             (u8-vec-png-unfilter-row 18 14 buf i tab tidx (u8-vec-make 0 0) 0 (fx- nt i)))))
+        (color-row-tiles-u8! b1 tab tidx2 nt rend tw-px))))
+
+  ;; Applies R5 flt=18 op=0 (SubtractGreen) in place over !u8-vec span [i, n).
+  (def- undo-green-u8! ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx< i n) (u8-vec-png-unfilter-row 18 0 buf i buf 0 (u8-vec-make 0 0) 0 (fx- n i)) buf))
+
+  ;; Reconstructs predictor rows y >= 1 in place on !u8-vec.
+  (def- pred-rows-u8! ((buf !u8-vec) (tab i32-vec) (w i64) (height i64) (shift i64) (tw i64) (y i64)) -> !u8-vec
+    (if (fx>= y height)
+      buf
+      (let* ((rbase (fx* y w)) (ro (fxshl rbase 2)) (po (fxshl (fx- rbase w) 2))
+             (p0 (add-argb-u32 (u8-vec-u32-at buf ro) (u8-vec-u32-at buf po)))
+             ((b0 !u8-vec) (u8-vec-set-u32 buf ro p0))
+             ((b1 !u8-vec) (if (fx> w 1) (pred-row-tiles-u8! b0 tab (fx* (fxshr y shift) tw) rbase w shift 0 tw) b0)))
+        (pred-rows-u8! b1 tab w height shift tw (fx+ y 1)))))
+
+  ;; In-place inverse predictor transform on !u8-vec.
+  (def- undo-predict-u8! ((buf !u8-vec) (tab i32-vec) (w i64) (height i64) (shift i64) (tw i64)) -> !u8-vec
+    (let* ((p0 (add-argb-u32 (u8-vec-u32-at buf 0) 4278190080))
+           ((b0 !u8-vec) (u8-vec-set-u32 buf 0 p0))
+           ((b1 !u8-vec) (if (fx> w 1) (pred-m1-u8! b0 1 w p0) b0)))
+      (if (fx> height 1) (pred-rows-u8! b1 tab w height shift tw 1) b1)))
+
+  ;; In-place inverse cross-color transform on !u8-vec.
+  (def- undo-color-u8! ((buf !u8-vec) (tab i32-vec) (w i64) (height i64) (shift i64) (tw i64) (y i64)) -> !u8-vec
+    (if (fx>= y height)
+      buf
+      (let* ((rbase (fx* y w))
+             ((b1 !u8-vec) (color-row-tiles-u8! buf tab (fx* (fxshr y shift) tw) rbase (fx+ rbase w) (fxshl 1 shift))))
+        (undo-color-u8! b1 tab w height shift tw (fx+ y 1)))))
+
+  ;; In-place unbundled palette lookup on !u8-vec.
+  (def- unbundle-in-place-u8! ((buf !u8-vec) (tab i32-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((o (fxshl i 2)) (g (u8-vec-ref buf (fx+ o 1))))
+        (unbundle-in-place-u8! (u8-vec-set-u32 buf o (fxand (i32-vec-ref tab g) 4294967295)) tab (fx+ i 1) n))))
+
+  ;; Expands bundled palette indices from u8-vec src into fresh !u8-vec out.
+  (def- unbundle-expand-u8! ((src u8-vec) (tab i32-vec) (n i64) (w i64) (packed i64) (wb i64) (bpp i64)
+                             (xmask i64) (pmask i64) (i i64) (x i64) (row i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= x w) (unbundle-expand-u8! src tab n w packed wb bpp xmask pmask i 0 (fx+ row packed) out))
+      (t (let* ((g (u8-vec-ref src (fx+ (fxshl (fx+ row (fxshr x wb)) 2) 1)))
+                (k (fxand (fxshr g (fx* (fxand x xmask) bpp)) pmask)))
+           (unbundle-expand-u8! src tab n w packed wb bpp xmask pmask (fx+ i 1) (fx+ x 1) row
+                                (u8-vec-set-u32 out (fxshl i 2) (fxand (i32-vec-ref tab k) 4294967295)))))))
+
+  ;; Fused row-by-row cross-color (+ optional subtract-green) + predictor on !u8-vec (keeps row L1d-hot).
+  (def- undo-cp-rows-u8! ((buf !u8-vec) (ctab i32-vec) (csh i64) (ctw i64) (with-g bool)
+                          (ptab i32-vec) (psh i64) (ptw i64) (w i64) (height i64) (y i64)) -> !u8-vec
+    (if (fx>= y height)
+      buf
+      (let* ((rbase (fx* y w)) (ro (fxshl rbase 2)) (po (fxshl (fx- rbase w) 2))
+             ((bc0 !u8-vec) (color-row-tiles-u8! buf ctab (fx* (fxshr y csh) ctw) rbase (fx+ rbase w) (fxshl 1 csh)))
+             ((bc !u8-vec) (if with-g (undo-green-u8! bc0 rbase (fx+ rbase w)) bc0))
+             (p0 (add-argb-u32 (u8-vec-u32-at bc ro) (u8-vec-u32-at bc po)))
+             ((b0 !u8-vec) (u8-vec-set-u32 bc ro p0))
+             ((b1 !u8-vec) (if (fx> w 1) (pred-row-tiles-u8! b0 ptab (fx* (fxshr y psh) ptw) rbase w psh 0 ptw) b0)))
+        (undo-cp-rows-u8! b1 ctab csh ctw with-g ptab psh ptw w height (fx+ y 1)))))
+
+  ;; Top-level fused color (+ optional green) -> predictor on !u8-vec.
+  (def- undo-cp-u8! ((buf !u8-vec) (ctr Transform) (ptr Transform) (with-g bool) (height i64)) -> !u8-vec
+    (let* ((w (transform-width ptr))
+           (csh (transform-shift ctr)) (ctw (p/ceil-shift w csh)) (ctab (transform-aux ctr))
+           (psh (transform-shift ptr)) (ptw (p/ceil-shift w psh)) (ptab (transform-aux ptr))
+           ((bc0 !u8-vec) (color-row-tiles-u8! buf ctab 0 0 w (fxshl 1 csh)))
+           ((bc1 !u8-vec) (if with-g (undo-green-u8! bc0 0 w) bc0))
+           (p0 (add-argb-u32 (u8-vec-u32-at bc1 0) 4278190080))
+           ((b0 !u8-vec) (u8-vec-set-u32 bc1 0 p0))
+           ((b1 !u8-vec) (if (fx> w 1) (pred-m1-u8! b0 1 w p0) b0)))
+      (if (fx> height 1) (undo-cp-rows-u8! b1 ctab csh ctw with-g ptab psh ptw w height 1) b1)))
+
+  ;; Applies one inverse transform on !u8-vec.
+  (def- undo-u8! ((buf !u8-vec) (tr Transform) (height i64)) -> !u8-vec
+    (let* ((w (transform-width tr)) (shift (transform-shift tr)) (tw (p/ceil-shift w shift))
+           (n (fx* w height)) (tab (transform-aux tr)) (kind (transform-kind tr)))
+      (cond
+        ((fx= kind 0) (undo-predict-u8! buf tab w height shift tw))
+        ((fx= kind 1) (undo-color-u8! buf tab w height shift tw 0))
+        ((fx= kind 2) (undo-green-u8! buf 0 n))
+        ((fx= shift 0) (unbundle-in-place-u8! buf tab 0 n))
+        (t (let ((bpp (fxshr 8 shift)))
+             (unbundle-expand-u8! (freeze-u8v buf) tab n w tw shift bpp
+                                  (fx- (fxshl 1 shift) 1) (fx- (fxshl 1 bpp) 1)
+                                  0 0 0 (u8-vec-make (fxshl n 2) 0)))))))
+
+  ;; Reverses transforms in place on !u8-vec, deferring final subtract-green or unbundled palette for RGBA pack.
+  (def- inverses-u8! ((buf !u8-vec) (trs (list Transform)) (height i64)) -> RgbaReadyU8
+    (cond
+      ((null trs) (make-rgbareadyu8 (freeze-u8v buf) nil (i32-vec-make 0 0)))
+      ((and (null (cdr trs)) (fx= (transform-kind (car trs)) 2))
+       (make-rgbareadyu8 (freeze-u8v buf) t (i32-vec-make 0 0)))
+      ((and (null (cdr trs)) (fx= (transform-kind (car trs)) 3) (fx= (transform-shift (car trs)) 0))
+       (make-rgbareadyu8 (freeze-u8v buf) nil (transform-aux (car trs))))
+      ((and (not (null (cdr trs))) (not (null (cdr (cdr trs))))
+            (fx= (transform-kind (car trs)) 1) (fx= (transform-kind (car (cdr trs))) 2)
+            (fx= (transform-kind (car (cdr (cdr trs)))) 0))
+       (inverses-u8! (undo-cp-u8! buf (car trs) (car (cdr (cdr trs))) t height) (cdr (cdr (cdr trs))) height))
+      ((and (not (null (cdr trs)))
+            (fx= (transform-kind (car trs)) 1) (fx= (transform-kind (car (cdr trs))) 0))
+       (inverses-u8! (undo-cp-u8! buf (car trs) (car (cdr trs)) nil height) (cdr (cdr trs)) height))
+      (t (inverses-u8! (undo-u8! buf (car trs) height) (cdr trs) height))))
+
+  ;; Reads VP8L transforms and decodes main raster into !u8-vec via R5 flt=17; returns (Err "") on HW unavailable.
+  (def- transforms-u8 ((in h/BitInput) (bit0 i64) (w i64) (height i64) (seen i64) (trs (list Transform))
+                       (limit i64) (max-pixels i64) (rem-huff i64)) -> (res/Result RgbaReadyU8 str)
+    (let* ((flag (h/read-bits in bit0 1)) (q (fx+ bit0 1)))
+      (cond
+        ((fx< flag 0) (res/Err "webp: truncated transform list"))
+        ((fx= flag 0)
+         (let* (((out !u8-vec) (p/decode-pixels-u8-r5 in q w height limit max-pixels rem-huff))
+                (olen (u8-vec-len out)))
+           (if (fx= olen 1)
+             (let ((ec (u8-vec-ref out 0)))
+               (if (fx= ec 0) (res/Err "") (res/Err (p/code-err-msg (fx- 0 ec)))))
+             (res/Ok (inverses-u8! out trs height)))))
+        (t (let* ((kind (h/read-bits in q 2)) (bit (if (fx< kind 0) 0 (fxshl 1 kind)))
+                  (advance (fx+ q 2)) (m (fxor seen bit)))
+             (cond
+               ((or (fx= bit 0) (not (fx= (fxand seen bit) 0))) (res/Err "webp: duplicate or truncated transform"))
+               ((fx= kind 3)
+                (let ((v (h/read-bits in advance 8)))
+                  (if (fx< v 0)
+                    (res/Err "webp: truncated color index table")
+                    (let* ((pal-n (fx+ v 1)) (shift (bundle-bits pal-n))
+                           (pad-sz (if (fx= shift 0) 256 (fxshl 1 (fxshr 8 shift))))
+                           (ppix (p/decode-pixels-owned in (fx+ advance 8) pal-n 1 nil limit 256 rem-huff))
+                           (plen (i32-vec-len ppix)) (pst (i32-vec-ref ppix (fx- plen 3))))
+                      (if (fx< pst 0)
+                        (res/Err (p/code-err-msg pst))
+                        (transforms-u8 in (i32-vec-ref ppix (fx- plen 2)) (p/ceil-shift w shift) height m
+                                       (cons (make-transform 3 w shift (palette-undo ppix 0 pal-n 0 (i32-vec-make pad-sz 0))) trs)
+                                       limit max-pixels (i32-vec-ref ppix (fx- plen 1))))))))
+               ((fx= kind 2)
+                (transforms-u8 in advance w height m (cons (make-transform 2 w 0 (i32-vec-make 0 0)) trs)
+                               limit max-pixels rem-huff))
+               (t
+                (let ((v (h/read-bits in advance 3)))
+                  (if (fx< v 0)
+                    (res/Err "webp: truncated spatial transform")
+                    (let* ((shift (fx+ v 2)) (sw (p/ceil-shift w shift)) (sh (p/ceil-shift height shift))
+                           (spix (p/decode-pixels-owned in (fx+ advance 3) sw sh nil limit max-pixels rem-huff))
+                           (slen (i32-vec-len spix)) (sst (i32-vec-ref spix (fx- slen 3))))
+                      (cond
+                        ((fx< sst 0) (res/Err (p/code-err-msg sst)))
+                        ((and (fx= kind 0) (not (valid-modes spix 0 (fx* sw sh)))) (res/Err "webp: invalid predictor mode"))
+                        (t (transforms-u8 in (i32-vec-ref spix (fx- slen 2)) w height m
+                                          (cons (make-transform kind w shift spix) trs)
+                                          limit max-pixels (i32-vec-ref spix (fx- slen 1)))))))))))))))
+
+  ;; Fast R5 !u8-vec VP8L decoder entry point; returns (Err "") when HW leaf unavailable so caller falls back cleanly.
+  (def decode-transforms-u8-lim ((in h/BitInput) (bit0 i64) (w i64) (height i64)
+                                 (limit i64) (max-pixels i64)) -> (res/Result RgbaReadyU8 str)
+    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 16777216) 16777216) (t max-pixels))))
+      (if (or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
+        (res/Err "webp: invalid image stream")
+        (transforms-u8 in bit0 w height 0 nil limit cap 8388608)))))
