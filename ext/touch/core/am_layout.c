@@ -43,22 +43,59 @@ static int fx_charge(int64_t *work, int64_t units) {
     return AM_OK;
 }
 
+static int64_t fx_add_u64_sat(int64_t a, uint64_t d) {
+    uint64_t room = (uint64_t)INT64_MAX - (uint64_t)a;
+    return (d >= room) ? INT64_MAX : (int64_t)((uint64_t)a + d);
+}
+
+static int64_t fx_sub_u64_sat(int64_t a, uint64_t d) {
+    uint64_t room = (uint64_t)a - (uint64_t)INT64_MIN;
+    return (d >= room) ? INT64_MIN : (int64_t)((uint64_t)a - d);
+}
+
+static uint64_t fx_weight(const AmFlexItem *it, bool positive) {
+    if (positive) {
+        return (it->grow > 0) ? (uint64_t)it->grow : 0ULL;
+    }
+    if (it->shrink <= 0 || it->base <= 0) {
+        return 0ULL;
+    }
+    uint64_t sh = (uint64_t)it->shrink;
+    uint64_t base = (uint64_t)it->base;
+    return (base > UINT64_MAX / sh) ? UINT64_MAX : (sh * base);
+}
+
+static int64_t fx_mul_u32_sat(int64_t a, uint32_t b) {
+    if (a == 0 || b == 0U) return 0;
+    uint64_t mag = am_abs_u64(a);
+    uint64_t ub = (uint64_t)b;
+    if (a > 0) {
+        if (mag > (uint64_t)INT64_MAX / ub) return INT64_MAX;
+        return (int64_t)(mag * ub);
+    }
+    uint64_t neg_lim = (uint64_t)INT64_MAX + 1ULL;
+    if (mag > neg_lim / ub) return INT64_MIN;
+    uint64_t prod = mag * ub;
+    return (prod >= neg_lim) ? INT64_MIN : -(int64_t)prod;
+}
+
 int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t total_gaps,
                     int64_t *sizes, uint8_t *fl, uint32_t *unfrozen, int64_t *work) {
     if (n == 0U) return AM_OK;
+    if (items == NULL || sizes == NULL || fl == NULL || unfrozen == NULL) return AM_ERR_INVALID;
     if (fx_charge(work, (int64_t)n) != AM_OK) return AM_ERR_FUEL;
     int64_t hyp = 0;
     for (uint32_t i = 0; i < n; ++i) {
         fl[i] = 0;
         sizes[i] = fx_clamp(&items[i], items[i].base);
-        hyp += sizes[i];
+        hyp = am_sat_add_i64(hyp, sizes[i]);
     }
-    int64_t free0 = inner - hyp - total_gaps;
+    int64_t free0 = am_sat_sub_i64(am_sat_sub_i64(inner, hyp), total_gaps);
     uint32_t un = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const AmFlexItem *it = &items[i];
         int64_t mx = it->max < it->min ? it->min : it->max;
-        if (free0 == 0 || (free0 > 0 && it->grow == 0) || (free0 < 0 && it->shrink == 0) ||
+        if (free0 == 0 || (free0 > 0 && it->grow <= 0) || (free0 < 0 && it->shrink <= 0) ||
             it->min == mx) {
             fl[i] = FX_FROZEN;
         } else {
@@ -68,20 +105,20 @@ int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t 
     bool have_e = false;
     for (uint32_t iter = 0; iter < n && un > 0U; ++iter) {
         if (fx_charge(work, (int64_t)un) != AM_OK) return AM_ERR_FUEL;
-        int64_t rem = inner - total_gaps;
+        int64_t rem = am_sat_sub_i64(inner, total_gaps);
         for (uint32_t i = 0; i < n; ++i) {
-            if ((fl[i] & FX_FROZEN) != 0U) rem -= sizes[i];
+            if ((fl[i] & FX_FROZEN) != 0U) rem = am_sat_sub_i64(rem, sizes[i]);
         }
-        for (uint32_t k = 0; k < un; ++k) rem -= items[unfrozen[k]].base;
+        for (uint32_t k = 0; k < un; ++k) rem = am_sat_sub_i64(rem, items[unfrozen[k]].base);
         bool positive = rem > 0;
-        int64_t sum_w = 0;
+        uint64_t sum_w = 0;
         if (rem != 0) {
             for (uint32_t k = 0; k < un; ++k) {
-                const AmFlexItem *it = &items[unfrozen[k]];
-                sum_w += positive ? (int64_t)it->grow : (int64_t)it->shrink * it->base;
+                uint64_t wi = fx_weight(&items[unfrozen[k]], positive);
+                sum_w = (wi > UINT64_MAX - sum_w) ? UINT64_MAX : (sum_w + wi);
             }
         }
-        if (rem == 0 || sum_w == 0) {
+        if (rem == 0 || sum_w == 0ULL) {
             for (uint32_t k = 0; k < un; ++k) {
                 uint32_t i = unfrozen[k];
                 sizes[i] = fx_clamp(&items[i], items[i].base);
@@ -95,12 +132,12 @@ int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t 
         for (uint32_t k = 0; k < un; ++k) {
             uint32_t i = unfrozen[k];
             const AmFlexItem *it = &items[i];
-            uint64_t wi = positive ? (uint64_t)it->grow : (uint64_t)it->shrink * (uint64_t)it->base;
-            int64_t delta = (int64_t)am_muldiv_floor_u64(mag, wi, (uint64_t)sum_w);
-            int64_t target = positive ? it->base + delta : it->base - delta;
+            uint64_t wi = fx_weight(it, positive);
+            uint64_t delta = am_muldiv_floor_u64(mag, wi, sum_w);
+            int64_t target = positive ? fx_add_u64_sat(it->base, delta) : fx_sub_u64_sat(it->base, delta);
             int64_t cl = fx_clamp(it, target);
             sizes[i] = cl;
-            viol += cl - target;
+            viol = am_sat_add_i64(viol, am_sat_sub_i64(cl, target));
             /* stash target in-sign via flags-free recompute below */
         }
         if (viol == 0) {
@@ -119,9 +156,9 @@ int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t 
         for (uint32_t k = 0; k < un; ++k) {
             uint32_t i = unfrozen[k];
             const AmFlexItem *it = &items[i];
-            uint64_t wi = positive ? (uint64_t)it->grow : (uint64_t)it->shrink * (uint64_t)it->base;
-            int64_t delta = (int64_t)am_muldiv_floor_u64(mag, wi, (uint64_t)sum_w);
-            int64_t target = positive ? it->base + delta : it->base - delta;
+            uint64_t wi = fx_weight(it, positive);
+            uint64_t delta = am_muldiv_floor_u64(mag, wi, sum_w);
+            int64_t target = positive ? fx_add_u64_sat(it->base, delta) : fx_sub_u64_sat(it->base, delta);
             bool freeze = (viol > 0) ? (sizes[i] > target) : (sizes[i] < target);
             if (freeze) {
                 fl[i] = FX_FROZEN;
@@ -137,8 +174,8 @@ int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t 
         fl[i] = FX_FROZEN;
     }
     if (have_e) {
-        int64_t rem = inner - total_gaps;
-        for (uint32_t i = 0; i < n; ++i) rem -= sizes[i];
+        int64_t rem = am_sat_sub_i64(inner, total_gaps);
+        for (uint32_t i = 0; i < n; ++i) rem = am_sat_sub_i64(rem, sizes[i]);
         while (rem != 0) {
             if (fx_charge(work, (int64_t)n) != AM_OK) return AM_ERR_FUEL;
             bool progress = false;
@@ -147,11 +184,11 @@ int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t 
                 const AmFlexItem *it = &items[i];
                 int64_t mx = it->max < it->min ? it->min : it->max;
                 if (rem > 0 && sizes[i] < mx) {
-                    sizes[i] += 1;
+                    sizes[i] = am_sat_add_i64(sizes[i], 1);
                     rem -= 1;
                     progress = true;
                 } else if (rem < 0 && sizes[i] > it->min) {
-                    sizes[i] -= 1;
+                    sizes[i] = am_sat_sub_i64(sizes[i], 1);
                     rem += 1;
                     progress = true;
                 }
@@ -165,9 +202,10 @@ int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t 
 int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t gap,
                       uint8_t justify, int64_t *out) {
     if (n == 0U) return AM_OK;
-    int64_t used = gap * (int64_t)(n - 1U);
-    for (uint32_t i = 0; i < n; ++i) used += sizes[i];
-    int64_t left = inner - used;
+    if (sizes == NULL || out == NULL) return AM_ERR_INVALID;
+    int64_t used = fx_mul_u32_sat(gap, n - 1U);
+    for (uint32_t i = 0; i < n; ++i) used = am_sat_add_i64(used, sizes[i]);
+    int64_t left = am_sat_sub_i64(inner, used);
     if (left < 0) left = 0;
     int64_t pos = 0;
     switch (justify) {
@@ -179,7 +217,8 @@ int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t g
         int64_t slot = left / (int64_t)(n - 1U), r = left % (int64_t)(n - 1U);
         for (uint32_t i = 0; i < n; ++i) {
             out[i] = pos;
-            pos += sizes[i] + gap + slot + ((int64_t)i < r ? 1 : 0);
+            pos = am_sat_add_i64(pos, am_sat_add_i64(sizes[i],
+                  am_sat_add_i64(gap, am_sat_add_i64(slot, ((int64_t)i < r ? 1 : 0)))));
         }
         return AM_OK;
     }
@@ -192,7 +231,8 @@ int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t g
             out[i] = pos;
             if (i + 1U < n) {
                 int64_t sn = slot + ((int64_t)(i + 1U) < r ? 1 : 0);
-                pos += sizes[i] + gap + (si - si / 2) + sn / 2;
+                pos = am_sat_add_i64(pos, am_sat_add_i64(sizes[i],
+                      am_sat_add_i64(gap, am_sat_add_i64(si - si / 2, sn / 2))));
             }
         }
         return AM_OK;
@@ -202,13 +242,14 @@ int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t g
         pos = slot + (0 < r ? 1 : 0);
         for (uint32_t i = 0; i < n; ++i) {
             out[i] = pos;
-            pos += sizes[i] + gap + slot + ((int64_t)(i + 1U) < r ? 1 : 0);
+            pos = am_sat_add_i64(pos, am_sat_add_i64(sizes[i],
+                  am_sat_add_i64(gap, am_sat_add_i64(slot, ((int64_t)(i + 1U) < r ? 1 : 0)))));
         }
         return AM_OK;
     }
     for (uint32_t i = 0; i < n; ++i) {
         out[i] = pos;
-        pos += sizes[i] + gap;
+        pos = am_sat_add_i64(pos, am_sat_add_i64(sizes[i], gap));
     }
     return AM_OK;
 }
