@@ -6,9 +6,9 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">Non-Comment Code LOC</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">S-expressions + 1-token defaults + GC</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1,177 LOC</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1,191 LOC</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="79.0" width="140.3" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="79.0" width="142.0" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#57606a">Python</text>
   <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1,356 LOC</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
@@ -34,5 +34,5 @@
   <rect x="16.0" y="307.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="307.0" width="354.0" height="11.0" rx="4" fill="#0284c7"/>
   <rect x="16.0" y="332.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="351.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">49% less vs Rust · 54% vs C · 60% vs Go</text>
+  <text x="193.0" y="351.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">49% less vs Rust · 53% vs C · 60% vs Go</text>
 </svg>
