@@ -304,7 +304,7 @@ pub fn xa_be_x64_leaf_param_rules(fps: Val, params: Val, rules: Val) -> Val {
 /// Report whether AIR-L operand o is a tagged fixnum val under the candidate map fm (SSA name -> t). An (i n) immediate
 /// is a raw i64 word, never a tagged val, so only SSA names count.
 pub fn xa_be_x64_leaf_fix_opnd_p(o: Val, fm: Val) -> Val {
-    (pairp(o) && (al_eq(head(o), sym("var")) && (!(fm.get(nth(1, o))).is_none())))
+    (pairp(o) && (al_eq(head(o), sym("var")) && (!((fm.get(nth(1, o))).is_none()))))
 }
 
 /// Report whether every operand of os is a tagged fixnum under fm.
@@ -1168,24 +1168,8 @@ pub fn xa_be_x64_emit_export_c_tramps_loop_opt(exps: Val, lib_pfx: Val, td: Val,
         let d = head(exps);
         let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
         let lir = (if idx.is_none() { None } else { xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td) });
-        let r15_gen = if lir.is_none() {
-            if (!td.is_none()) {
-                (if al_truthy(&(xa_tgt_tc_r15_p(td))) { (!al_truthy(&(xa_tgt_win64_abi_p(td)))) } else { None })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         let tir = if lir.is_none() {
-            {
-                let g = xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p);
-                if al_truthy(&(r15_gen)) {
-                    xa_be_x64_leaf_patch_r15_err(g, xa_ffi_exp_c_sym(d), 0, None)
-                } else {
-                    g
-                }
-            }
+            xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p)
         } else {
             lir
         };
@@ -3279,7 +3263,7 @@ pub fn xa_be_x64_lower_abi_call(ins: Val, ctx: Val, st: Val, args: Val, dsts: Va
         (!al_truthy(&(rmv_p))) &&
         (
             (xa_list_len(rdsts) > 1) &&
-            (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none())
+            (!((xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none()))
         )
     );
     let st0 = if ((xa_list_len(rdsts) > 1) && (!al_truthy(&(rmv_p))) && (!al_truthy(&(exact_p)))) {

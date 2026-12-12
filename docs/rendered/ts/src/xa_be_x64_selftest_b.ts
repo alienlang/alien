@@ -1480,7 +1480,10 @@ function xaBeX64TrampRestTcOpt(tcOffs: unknown, baseOff: unknown, outP: unknown,
   }
 }
 
-/** Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). */
+/**
+ * Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). Every arm (the `tc-r15` export and
+ * callback entry included) clears ffi-last-err through `xa-be-x64-tramp-clear-err-onto`, keeping rt_lib_err_active balanced.
+ */
 export function xaBeX64TrampSysvEntryOntoOpt(cSym: unknown, tcOffs: unknown, baseOff: unknown, tcR15P: unknown, outP: unknown, acc: unknown): unknown {
   const lCatchR = (".Ltramp_catr_" + cSym);
   if (al_truthy(tcR15P)) {
@@ -1495,7 +1498,7 @@ export function xaBeX64TrampSysvEntryOntoOpt(cSym: unknown, tcOffs: unknown, bas
     const __th_4 = cons([150n, 320n, 3n], __th_3);
     const __th_5 = cons([150n, 200n, 0n], __th_4);
     const __th_6 = cons([150n, 224n, 0n], __th_5);
-    const __th_7 = cons([150n, 70048n, 0n], __th_6);
+    const __th_7 = xaBeX64TrampClearErrOnto((".Ltramp_clr15i_" + cSym), __th_6);
     const __th_8 = cons([71n, 344n, 5n], __th_7);
     const __th_9 = cons([71n, 352n, 4n], __th_8);
     const __th_10 = cons([15n, 11n, lCatchR], __th_9);
@@ -1569,7 +1572,10 @@ export function xaBeX64TrampSysvEntryOnto(cSym: unknown, tcOffs: unknown, baseOf
   return xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, null, acc);
 }
 
-/** Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). */
+/**
+ * Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). Every arm (the
+ * `tc-r15` export and callback exit included) clears ffi-last-err through the balanced `xa-be-x64-tramp-clear-err-onto`.
+ */
 export function xaBeX64TrampSysvExitOntoOpt(cSym: unknown, tcOffs: unknown, baseOff: unknown, outerOff: unknown, nparams: unknown, tcR15P: unknown, outP: unknown, acc: unknown): unknown {
   const lClnR = (".Ltramp_clnr_" + cSym);
   if (al_truthy(tcR15P)) {
@@ -1583,7 +1589,7 @@ export function xaBeX64TrampSysvExitOntoOpt(cSym: unknown, tcOffs: unknown, base
       return cons([0n, lClnR], __th_6);
     })();
     const __th_2 = xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1);
-    const __th_3 = cons([150n, 70048n, 0n], __th_2);
+    const __th_3 = xaBeX64TrampClearErrOnto((".Ltramp_clr15x_" + cSym), __th_2);
     const __th_4 = cons([71n, 70016n, 12n], __th_3);
     const __th_5 = cons([71n, 70024n, 13n], __th_4);
     const __th_6 = cons([70n, 11n, 70040n], __th_5);
@@ -1943,6 +1949,7 @@ export function xaBeX64TrampCatchBarrierOnto(cSym: unknown, acc: unknown): unkno
  * Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
  * inline (r10/r11 scratch, flags clobbered) as rt_ffi_clear_last_err does, with no call or extra runtime root: the
  * count then equals the number of TCs holding an unread alien_last_error, which the TC-free leaf entry guard needs.
+ * Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
  */
 export function xaBeX64TrampClearErrOnto(lSkip: unknown, acc: unknown): unknown {
   const __th_1 = acc;
@@ -2587,6 +2594,85 @@ export function xaBeX64DssNhrSelftest(): unknown {
   const emgOut = xaBeX64LivenessOptR3(emgIr, null, null, null, -1000000000n, null);
   const dssGcLea = xaBeX64DssScanEx([[14n, 6n, 5n, -24n], [3n, 5n, -48n, 1n], [21n]], -24n, -1000000000n, new Map());
   const dssRawLea = xaBeX64DssScanEx([[14n, 6n, 5n, -48n], [3n, 5n, -48n, 1n], [21n]], -24n, -1000000000n, new Map());
+  const dssFr = [
+    sym("x64-frame"),
+    true,
+    null,
+    4n,
+    0n,
+    5n,
+    0n,
+    null,
+    null,
+    new Map(),
+    -80n,
+    -96n,
+    -112n,
+    -128n,
+    144n,
+    144n,
+    new Map(),
+    null,
+    new Map(),
+    null,
+    0n,
+    0n,
+    new Map(),
+    0n,
+    0n,
+    new Map(),
+    null,
+    0n,
+    true
+  ];
+  const dssCatchStr = xaBeX64DeadSlotStores(
+    [
+      [0n, "f_dss_catch_s"],
+      [3n, 5n, -56n, 3n],
+      [15n, 0n, ".Lh"],
+      [9n, "xfn_risky"],
+      [7n, ".Lok"],
+      [0n, ".Lok"],
+      [21n],
+      [0n, ".Lh"],
+      [2n, 0n, 5n, -56n],
+      [21n]
+    ],
+    dssFr,
+    -1000000000n,
+    null
+  );
+  const dssCatchInt = xaBeX64DeadSlotStores(
+    [
+      [0n, "f_dss_catch_i"],
+      [3n, 5n, -56n, 3n],
+      [15n, 0n, 7n],
+      [9n, "xfn_risky"],
+      [7n, 8n],
+      [0n, 8n],
+      [21n],
+      [0n, 7n],
+      [2n, 0n, 5n, -56n],
+      [21n]
+    ],
+    dssFr,
+    -1000000000n,
+    null
+  );
+  const dssCfgDead = xaBeX64DeadSlotStores(
+    [
+      [0n, "f_dss_cfg_dead"],
+      [3n, 5n, -56n, 3n],
+      [7n, ".Lb1"],
+      [0n, ".Lb1"],
+      [3n, 5n, -56n, 1n],
+      [2n, 0n, 5n, -56n],
+      [21n]
+    ],
+    dssFr,
+    -1000000000n,
+    null
+  );
   if ((al_equal(xaBeX64StDssNhrKept(1515870806n), [true, true, null]) &&
     al_equal(xaBeX64StDssNhrKept(1515870800n), [true, null, null]) &&
     al_equal(xaBeX64StDssNhrKept(1515870726n), [null, true, null]) &&
@@ -2594,7 +2680,11 @@ export function xaBeX64DssNhrSelftest(): unknown {
     (!(al_truthy(xaBeX64IrHasExactOpP(emgOut, [3n, 5n, -48n, 1n])))) &&
     (!(al_truthy(xaBeX64IrHasExactOpP(emgOut, [2n, 1n, 5n, -48n])))) &&
     (!(al_eq(dssGcLea, sym("bail")))) &&
-    al_eq(dssRawLea, sym("bail")))) {
+    al_eq(dssRawLea, sym("bail")) &&
+    al_truthy(xaBeX64IrHasExactOpP(dssCatchStr, [3n, 5n, -56n, 3n])) &&
+    al_truthy(xaBeX64IrHasExactOpP(dssCatchInt, [3n, 5n, -56n, 3n])) &&
+    (!(al_truthy(xaBeX64IrHasExactOpP(dssCfgDead, [3n, 5n, -56n, 3n])))) &&
+    al_truthy(xaBeX64IrHasExactOpP(dssCfgDead, [3n, 5n, -56n, 1n])))) {
     return true;
   } else {
     throw new Error("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed");

@@ -682,11 +682,7 @@
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
            (lir (if (null idx) nil (xa-ffi-cstr-leaf-or-scalar d flbl fn-lbl-map idx td)))
-           (r15-gen (and (null lir) (not (null td)) (xa-tgt-tc-r15-p td) (not (xa-tgt-win64-abi-p td))))
-           (tir (if (null lir)
-                  (let ((g (xa-be-x64-emit-export-c-tramp-lbl-td-opt d lib-pfx flbl td out-p)))
-                    (if r15-gen (xa-be-x64-leaf-patch-r15-err g (xa-ffi-exp-c-sym d) 0 nil) g))
-                  lir)))
+           (tir (if (null lir) (xa-be-x64-emit-export-c-tramp-lbl-td-opt d lib-pfx flbl td out-p) lir)))
       (xa-be-x64-emit-export-c-tramps-loop-opt (cdr exps) lib-pfx td fn-lbl-map idx out-p (cons tir acc)))))
 
 ;; Legacy wrapper for `xa-be-x64-emit-export-c-tramps-loop-opt`.

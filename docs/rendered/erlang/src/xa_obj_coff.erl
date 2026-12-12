@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1, xa_obj_coff_qs_routines_ir/0, xa_obj_coff_init_program_ir_qs/3, xa_obj_coff_dw_rels_check/2, xa_obj_coff_emit_dbg/3, xa_be_leaf_has_f64_p/1, xa_be_leaf_count_regs/3, xa_be_leaf_op_var_p/1, xa_be_leaf_op_immi_p/2, xa_be_leaf_op_ty_p/2, xa_be_leaf_ub_resolve/3, xa_be_leaf_ub_op_ok_p/1, xa_be_leaf_ub_chk_ssa/6, xa_be_leaf_ub_chk_insts/4, xa_be_leaf_ub_seed/5, xa_be_leaf_ub_var_imm/2, xa_be_leaf_ub_scan_inst/3, xa_be_leaf_ub_scan_insts/5, xa_be_leaf_ub_scan_blks/7, xa_be_leaf_ub_allocs_ok_p/2, xa_be_leaf_ub_edges/8, xa_be_leaf_ub_bparams/5, xa_be_leaf_ub_bparam_collect/4, xa_be_leaf_ub_rw_op/4, xa_be_leaf_ub_rw_ops/4, xa_be_leaf_ub_rw_eargs/6, xa_be_leaf_ub_rw_bref/5, xa_be_leaf_ub_rw_term/6, xa_be_leaf_ub_rw_params/3, xa_be_leaf_ub_rw_insts/9, xa_be_leaf_ub_rw_blks/15, xa_be_leaf_ub_params_match_p/2, xa_be_leaf_ub_params_ffi_ok_p/2, xa_be_leaf_ub_add_vtype/2, xa_be_leaf_ub_param_kinds/2, xa_be_leaf_ub_param_tys/2, xa_be_leaf_ub_vt_insts/4, xa_be_leaf_ub_build_vt/7, xa_be_leaf_ub_op_kind/2, xa_be_leaf_ub_op_ty_str/2, xa_be_leaf_ub_all_raw_int_p/4, xa_be_leaf_ub_eargs_ok_p/5, xa_be_leaf_ub_edge_ok_p/6, xa_be_leaf_ub_v_inst_p/3, xa_be_leaf_ub_v_insts/6, xa_be_leaf_ub_verify_blks/14, xa_be_leaf_ub_verify_fn/4, xa_be_leaf_ub_rets_f64_p/5, xa_be_leaf_unbox_air/3, xa_be_x64_leaf_ra_tgt_sysv/0, xa_be_x64_leaf_ra_tgt_win64/0, xa_be_x64_leaf_sig_ok_td_p/5, xa_be_x64_leaf_fix_regs_td/4, xa_be_x64_leaf_cnt_i64/2, xa_be_x64_leaf_chk_loop_td/6, xa_be_x64_leaf_chk_args_td/3, xa_be_x64_leaf_tag_args_td/6, xa_be_x64_leaf_patch_r15_err/4, xa_be_x64_leaf_emit_tramp_td/7, xa_be_x64_leaf_pure_def_p/2, xa_be_x64_leaf_r11_dead_wl/4, xa_be_x64_leaf_r11_dead_p/4, xa_be_x64_leaf_compile_clone/7, xa_be_a64_leaf_ra_tgt/0, xa_be_a64_leaf_compile_clone/5]).
+-export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1, xa_obj_coff_qs_routines_ir/0, xa_obj_coff_init_program_ir_qs/3, xa_obj_coff_dw_rels_check/2, xa_obj_coff_emit_dbg/3, xa_be_leaf_has_f64_p/1, xa_be_leaf_count_regs/3, xa_be_leaf_op_var_p/1, xa_be_leaf_op_immi_p/2, xa_be_leaf_op_ty_p/2, xa_be_leaf_ub_resolve/3, xa_be_leaf_ub_op_ok_p/1, xa_be_leaf_ub_chk_ssa/6, xa_be_leaf_ub_chk_insts/4, xa_be_leaf_ub_seed/5, xa_be_leaf_ub_var_imm/2, xa_be_leaf_ub_scan_inst/3, xa_be_leaf_ub_scan_insts/5, xa_be_leaf_ub_scan_blks/7, xa_be_leaf_ub_allocs_ok_p/2, xa_be_leaf_ub_edges/8, xa_be_leaf_ub_bparams/5, xa_be_leaf_ub_bparam_collect/4, xa_be_leaf_ub_rw_op/4, xa_be_leaf_ub_rw_ops/4, xa_be_leaf_ub_rw_eargs/6, xa_be_leaf_ub_rw_bref/5, xa_be_leaf_ub_rw_term/6, xa_be_leaf_ub_rw_params/3, xa_be_leaf_ub_rw_insts/9, xa_be_leaf_ub_rw_blks/15, xa_be_leaf_ub_params_match_p/2, xa_be_leaf_ub_params_ffi_ok_p/2, xa_be_leaf_ub_add_vtype/2, xa_be_leaf_ub_param_kinds/2, xa_be_leaf_ub_param_tys/2, xa_be_leaf_ub_vt_insts/4, xa_be_leaf_ub_build_vt/7, xa_be_leaf_ub_op_kind/2, xa_be_leaf_ub_op_ty_str/2, xa_be_leaf_ub_all_raw_int_p/4, xa_be_leaf_ub_eargs_ok_p/5, xa_be_leaf_ub_edge_ok_p/6, xa_be_leaf_ub_v_inst_p/3, xa_be_leaf_ub_v_insts/6, xa_be_leaf_ub_verify_blks/14, xa_be_leaf_ub_verify_fn/4, xa_be_leaf_ub_rets_f64_p/5, xa_be_leaf_unbox_air/3, xa_be_x64_leaf_ra_tgt_sysv/0, xa_be_x64_leaf_ra_tgt_win64/0, xa_be_x64_leaf_sig_ok_td_p/5, xa_be_x64_leaf_fix_regs_td/4, xa_be_x64_leaf_cnt_i64/2, xa_be_x64_leaf_chk_loop_td/6, xa_be_x64_leaf_chk_args_td/3, xa_be_x64_leaf_tag_args_td/6, xa_be_x64_leaf_emit_tramp_td/7, xa_be_x64_leaf_pure_def_p/2, xa_be_x64_leaf_r11_dead_wl/4, xa_be_x64_leaf_r11_dead_p/4, xa_be_x64_leaf_compile_clone/7, xa_be_a64_leaf_ra_tgt/0, xa_be_a64_leaf_compile_clone/5, xa_be_leaf_ut_peel/7, xa_be_leaf_ut_reach/5, xa_be_leaf_ut_cfg_ok_p/3, xa_be_leaf_untag_air/3, xa_be_x64_leaf_untag_clone_try/4, xa_be_a64_leaf_untag_clone_try/3]).
 
 %% Return byte length of a raw section payload (list of byte ints or binary string).
 xa_obj_coff_payload_len(Payload) ->
@@ -2943,25 +2943,10 @@ xa_be_x64_leaf_tag_args_td(Params, Pos, Gi, Fi, Win64P, Acc) ->
             end
     end.
 
-%% Patch direct `(150 70048 0)` clears in Android `tc-r15` export trampolines to `xa-be-x64-tramp-clear-err-onto`
-%% so `rt_lib_err_active` stays balanced after caught errors and leaf fast paths resume immediately.
-xa_be_x64_leaf_patch_r15_err(Xs, CSym, K, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (al_car(Xs) =:= [150, 70048, 0]) of
-            true -> xa_be_x64_leaf_patch_r15_err(
-                al_cdr(Xs),
-                CSym,
-                al_wrap((K + 1)),
-                xa_be_x64_tramp_clear_err_onto((".Ltramp_r15ce_" ++ (CSym ++ ("_" ++ al_str(K)))), Acc)
-            );
-            false -> xa_be_x64_leaf_patch_r15_err(al_cdr(Xs), CSym, K, al_cons(al_car(Xs), Acc))
-        end
-    end.
-
 %% Emit a target-aware x86-64 `--lib` leaf-entry trampoline (Linux SysV, Android `tc-r15`, or Win64 COFF).
 %% On Win64, the slow trampoline begins at non-dot local label `xa_lf_slow_<c-sym>` so `xa-obj-x64-collect-unwind`
 %% emits exact `.pdata`/`.xdata` SEH unwind info for the framed slow path while `c-sym` remains a frameless leaf.
+%% The SysV v2 slow arm (`gs:` or `tc-r15`) already clears ffi-last-err with balanced rt_lib_err_active accounting.
 xa_be_x64_leaf_emit_tramp_td(CSym, AlienFn, Params, RetTy, OnErr, Clone, Td) ->
     Win64P = case (not (Td =:= nil orelse Td =:= [])) of true -> xa_tgt_win64_abi_p(Td); false -> nil end,
     TcR15P = case (not (Td =:= nil orelse Td =:= [])) of true -> xa_tgt_tc_r15_p(Td); false -> nil end,
@@ -2971,15 +2956,7 @@ xa_be_x64_leaf_emit_tramp_td(CSym, AlienFn, Params, RetTy, OnErr, Clone, Td) ->
 end ++ CSym),
     Slow0 = case al_truthy(Win64P) of
         true -> xa_be_x64_emit_export_c_tramp_win64_err(CSym, AlienFn, Params, RetTy, OnErr);
-        false -> case al_truthy(TcR15P) of
-            true -> xa_be_x64_leaf_patch_r15_err(
-                xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, true, OnErr),
-                CSym,
-                0,
-                nil
-            );
-            false -> xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, nil, OnErr)
-        end
+        false -> xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, TcR15P, OnErr)
     end,
     G0 = begin
         _Th1 = [[0, CSym]],
@@ -3237,6 +3214,1419 @@ xa_be_a64_leaf_compile_clone(Lfn, Flbl, CSym, Ps, Rt) ->
                         Rt
                     )
             end
+    end.
+
+%% True when every FFI parameter in `params` is a 61-bit range-checked `i64`/`int`.
+% local
+xa_be_leaf_ut_params_i64_p(Params) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            Fty = xa_be_x64_param_fty(al_car(Params)),
+            ((Fty =:= "i64") orelse (Fty =:= "int"))
+        end) of
+            true -> xa_be_leaf_ut_params_i64_p(al_cdr(Params));
+            false -> nil
+        end
+    end.
+
+%% Divide tagged multiple-of-8 integer constant `k` by 8 if `k` is a multiple of 8 and `k/8` fits in signed 60 bits.
+% local
+xa_be_leaf_ut_div8(K) ->
+    case (is_number(K) andalso (not is_float(K)) andalso (al_mod(K, 8) == 0)) of
+        true ->
+            Q = al_div(K, 8),
+            case ((Q >= -1152921504606846976) andalso (Q =< 1152921504606846975)) of
+                true -> Q;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Peel linear single-pred entry fixnum guards from `bid`; returns `(list body-bid rev-alias-pairs)`.
+xa_be_leaf_ut_peel(Bid, Blks, Blkidx, Ic, Seen, Left, Aliases) ->
+    case ((Left =< 0) orelse maps:is_key(Bid, Seen)) of
+        true -> [Bid, Aliases];
+        false ->
+            G = xa_air_opt_l_sl_fix_guard(al_at(Blks, Bid), Blks, Blkidx),
+            case (G =:= nil orelse G =:= []) of
+                true -> [Bid, Aliases];
+                false ->
+                    Nid = al_nth(1, G),
+                    Bi = al_nth(2, G),
+                    case ((Nid =:= 0) orelse (not (maps:get(Nid, Ic, nil) =:= 1))) of
+                        true -> [Bid, Aliases];
+                        false ->
+                            Dn = xa_air_v_dst_name(al_car(xa_air_inst_dsts(Bi))),
+                            xa_be_leaf_ut_peel(
+                                Nid,
+                                Blks,
+                                Blkidx,
+                                Ic,
+                                al_put(Seen, Bid, true),
+                                al_wrap((Left - 1)),
+                                al_cons(al_cons(Dn, al_nth(0, G)), Aliases)
+                            )
+                    end
+            end
+    end.
+
+%% Collect target block IDs from terminator `tm` onto `wl`.
+% local
+xa_be_leaf_ut_term_succs(Tm, Blkidx, Wl) ->
+    case (Tm =:= nil orelse Tm =:= []) of
+        true -> Wl;
+        false -> xa_be_leaf_ut_ops_succs(xa_air_term_args(Tm), Blkidx, Wl)
+    end.
+
+% local
+xa_be_leaf_ut_ops_succs(Ops, Blkidx, Wl) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Wl;
+        false ->
+            O = al_car(Ops),
+            Tg = xa_air_v_op_tag(O),
+            case (Tg =:= 'blk-ref') of
+                true -> Id = maps:get(al_nth(1, O), Blkidx, nil),
+                xa_be_leaf_ut_ops_succs(
+                    al_cdr(Ops),
+                    Blkidx,
+                    case (Id =:= nil orelse Id =:= []) of
+                        true -> Wl;
+                        false -> al_cons(Id, Wl)
+                    end
+                );
+                false -> case ((Tg =:= 'sw-arm') andalso al_pairp(al_nth(2, O)) andalso (al_car(al_nth(2, O)) =:= 'blk-ref')) of
+                    true -> Id_1 = maps:get(al_nth(1, al_nth(2, O)), Blkidx, nil),
+                    xa_be_leaf_ut_ops_succs(
+                        al_cdr(Ops),
+                        Blkidx,
+                        case (Id_1 =:= nil orelse Id_1 =:= []) of
+                            true -> Wl;
+                            false -> al_cons(Id_1, Wl)
+                        end
+                    );
+                    false -> xa_be_leaf_ut_ops_succs(al_cdr(Ops), Blkidx, Wl)
+                end
+            end
+    end.
+
+%% BFS/DFS reachability from `body-bid`, returning `(cons reach-map order-fwd)`.
+xa_be_leaf_ut_reach(Wl, Blks, Blkidx, Seen, Ord) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> al_cons(Seen, lists:reverse(Ord));
+        false ->
+            B = al_car(Wl),
+            Rest = al_cdr(Wl),
+            case maps:is_key(B, Seen) of
+                true -> xa_be_leaf_ut_reach(Rest, Blks, Blkidx, Seen, Ord);
+                false ->
+                    Tm = xa_air_blk_term(al_at(Blks, B)),
+                    xa_be_leaf_ut_reach(
+                        xa_be_leaf_ut_term_succs(Tm, Blkidx, Rest),
+                        Blks,
+                        Blkidx,
+                        al_put(Seen, B, true),
+                        al_cons(B, Ord)
+                    )
+            end
+    end.
+
+%% True when no terminator operand in `ops` targets block name `bnm`.
+% local
+xa_be_leaf_ut_ops_no_tgt_p(Ops, Bnm) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> true;
+        false ->
+            O = al_car(Ops),
+            Tg = xa_air_v_op_tag(O),
+            case ((Tg =:= 'blk-ref') andalso (al_nth(1, O) =:= Bnm)) of
+                true -> nil;
+                false -> case ((Tg =:= 'sw-arm') andalso
+                    al_pairp(al_nth(2, O)) andalso
+                    (al_car(al_nth(2, O)) =:= 'blk-ref') andalso
+                    (al_nth(1, al_nth(2, O)) =:= Bnm)) of
+                    true -> nil;
+                    false -> xa_be_leaf_ut_ops_no_tgt_p(al_cdr(Ops), Bnm)
+                end
+            end
+    end.
+
+%% Verify reachable blocks have no non-entry block params, no `trap`/`switch` terminators, and no back-edges to `body-bid`.
+xa_be_leaf_ut_cfg_ok_p(Ord, BodyBid, Blks) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> true;
+        false ->
+            B = al_car(Ord),
+            Blk = al_at(Blks, B),
+            Tm = xa_air_blk_term(Blk),
+            Top = case (Tm =:= nil orelse Tm =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Tm))
+            end,
+            BodyNm = xa_air_blk_name(al_at(Blks, BodyBid)),
+            case (((not (B =:= 0)) andalso (not al_null(xa_air_blk_params(Blk)))) orelse
+                (Top =:= "trap") orelse
+                (Top =:= "switch") orelse
+                ((not (Tm =:= nil orelse Tm =:= [])) andalso
+                    (not al_truthy(xa_be_leaf_ut_ops_no_tgt_p(xa_air_term_args(Tm), BodyNm))))) of
+                true -> nil;
+                false -> xa_be_leaf_ut_cfg_ok_p(al_cdr(Ord), BodyBid, Blks)
+            end
+    end.
+
+%% Build per-var total use count map `uc` and single-dst def map `fdef` across reachable blocks `ord`.
+% local
+xa_be_leaf_ut_add_uc(Ops, Uc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Uc;
+        false ->
+            O = al_car(Ops),
+            Tg = xa_air_v_op_tag(O),
+            case (Tg =:= var) of
+                true -> Vn = xa_air_v_op_arg1(O),
+                C = maps:get(Vn, Uc, nil),
+                xa_be_leaf_ut_add_uc(
+                    al_cdr(Ops),
+                    al_put(Uc, Vn, case (C =:= nil orelse C =:= []) of
+                        true -> 1;
+                        false -> al_wrap((C + 1))
+                    end)
+                );
+                false -> case (Tg =:= 'blk-ref') of
+                    true -> xa_be_leaf_ut_add_uc(xa_append_fast(al_nth(2, O), al_cdr(Ops)), Uc);
+                    false -> xa_be_leaf_ut_add_uc(al_cdr(Ops), Uc)
+                end
+            end
+    end.
+
+% local
+xa_be_leaf_ut_scan_insts(Insts, I, N, Fdef, Uc) ->
+    case (I >= N) of
+        true -> al_cons(Fdef, Uc);
+        false ->
+            Ins = al_at(Insts, I),
+            Ds = xa_air_inst_dsts(Ins),
+            F1 = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                true -> al_put(Fdef, xa_air_v_dst_name(al_car(Ds)), Ins);
+                false -> Fdef
+            end,
+            xa_be_leaf_ut_scan_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                F1,
+                xa_be_leaf_ut_add_uc(xa_air_inst_args(Ins), Uc)
+            )
+    end.
+
+% local
+xa_be_leaf_ut_scan_ord(Ord, Blks, Fdef, Uc) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> al_cons(Fdef, Uc);
+        false ->
+            Blk = al_at(Blks, al_car(Ord)),
+            Insts = xa_air_blk_insts(Blk),
+            R = xa_be_leaf_ut_scan_insts(Insts, 0, al_len(Insts), Fdef, Uc),
+            Tm = xa_air_blk_term(Blk),
+            Uc1 = case (Tm =:= nil orelse Tm =:= []) of
+                true -> al_cdr(R);
+                false -> xa_be_leaf_ut_add_uc(xa_air_term_args(Tm), al_cdr(R))
+            end,
+            xa_be_leaf_ut_scan_ord(al_cdr(Ord), Blks, al_car(R), Uc1)
+    end.
+
+%% Resolve SSA alias through `l.val.bits`, `l.fix.word`, `h.refine`, `l.copy`, and peeled entry aliases.
+% local
+xa_be_leaf_ut_root(Vn, Fdef, PAl, Left) ->
+    case (Left =< 0) of
+        true -> Vn;
+        false ->
+            Pa = maps:get(Vn, PAl, nil),
+            case (not (Pa =:= nil orelse Pa =:= [])) of
+                true -> Pa;
+                false ->
+                    Di = maps:get(Vn, Fdef, nil),
+                    case (Di =:= nil orelse Di =:= []) of
+                        true -> Vn;
+                        false ->
+                            Op = al_str(xa_air_inst_op(Di)),
+                            As = xa_air_inst_args(Di),
+                            case (((Op =:= "l.val.bits") orelse
+                                    (Op =:= "l.fix.word") orelse
+                                    (Op =:= "h.refine") orelse
+                                    (Op =:= "l.copy")) andalso
+                                (is_list(As) andalso As =/= []) andalso
+                                (xa_air_v_op_tag(al_car(As)) =:= var)) of
+                                true -> xa_be_leaf_ut_root(xa_air_v_op_arg1(al_car(As)), Fdef, PAl, al_wrap((Left - 1)));
+                                false -> Vn
+                            end
+                    end
+            end
+    end.
+
+%% Extract upper/lower bound on unscaled `x` when condition `cn` has truth value `want-t`:
+%% returns `(list root-x kind bound-val)` where `kind` is `'lo` (`x >= bound`) or `'hi` (`x <= bound`), or nil.
+% local
+xa_be_leaf_ut_cmp_bound(Cn, WantT, Fdef, PAl) ->
+    Ci = maps:get(Cn, Fdef, nil),
+    case (Ci =:= nil orelse Ci =:= []) of
+        true -> nil;
+        false ->
+            Op = al_str(xa_air_inst_op(Ci)),
+            As = xa_air_inst_args(Ci),
+            case (not ((xa_list_len(As) =:= 2) andalso
+                (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i'))) of
+                true -> nil;
+                false ->
+                    Q = xa_be_leaf_ut_div8(xa_air_v_op_arg1(al_nth(1, As))),
+                    Rx = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(0, As)), Fdef, PAl, 12),
+                    case ((Q =:= nil orelse Q =:= []) orelse (Q < -1000000000) orelse (Q > 1000000000)) of
+                        true -> nil;
+                        false ->
+                            case ((al_truthy(WantT) andalso (Op =:= "l.lt")) orelse
+                                ((not al_truthy(WantT)) andalso (Op =:= "l.ge"))) of
+                                true -> [Rx, hi, (Q - 1)];
+                                false -> case ((al_truthy(WantT) andalso (Op =:= "l.le")) orelse
+                                    ((not al_truthy(WantT)) andalso (Op =:= "l.gt"))) of
+                                    true -> [Rx, hi, Q];
+                                    false -> case ((al_truthy(WantT) andalso (Op =:= "l.gt")) orelse
+                                        ((not al_truthy(WantT)) andalso (Op =:= "l.le"))) of
+                                        true -> [Rx, lo, (Q + 1)];
+                                        false -> case ((al_truthy(WantT) andalso (Op =:= "l.ge")) orelse
+                                            ((not al_truthy(WantT)) andalso (Op =:= "l.lt"))) of
+                                            true -> [Rx, lo, Q];
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Evaluate interval `[lo, hi]` for single-block pure linear DAG rooted at `root-v` with `rx in [xlo, xhi]`.
+%% Verifies every node has zero uses outside the DAG + `root-v` and stays in `[-10^15, 10^15]`. Returns node-map or nil.
+% local
+xa_be_leaf_ut_dag_collect(Wl, Rx, Bdef, Fdef, PAl, Seen, Ord) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> al_cons(Seen, Ord);
+        false ->
+            V = al_car(Wl),
+            Rest = al_cdr(Wl),
+            case ((xa_be_leaf_ut_root(V, Fdef, PAl, 12) =:= Rx) orelse maps:is_key(V, Seen)) of
+                true -> xa_be_leaf_ut_dag_collect(Rest, Rx, Bdef, Fdef, PAl, Seen, Ord);
+                false -> Di = maps:get(V, Bdef, nil),
+                case (Di =:= nil orelse Di =:= []) of
+                    true -> nil;
+                    false ->
+                        Op = al_str(xa_air_inst_op(Di)),
+                        As = xa_air_inst_args(Di),
+                        case (((Op =:= "l.val.bits") orelse
+                                (Op =:= "l.fix.word") orelse
+                                (Op =:= "h.refine") orelse
+                                (Op =:= "l.copy")) andalso
+                            (is_list(As) andalso As =/= []) andalso
+                            (xa_air_v_op_tag(al_car(As)) =:= var)) of
+                            true -> xa_be_leaf_ut_dag_collect(
+                                al_cons(xa_air_v_op_arg1(al_car(As)), Rest),
+                                Rx,
+                                Bdef,
+                                Fdef,
+                                PAl,
+                                al_put(Seen, V, true),
+                                al_cons(V, Ord)
+                            );
+                            false -> case (((Op =:= "l.add") orelse (Op =:= "l.sub")) andalso (xa_list_len(As) =:= 2)) of
+                                true -> W1 = case (xa_air_v_op_tag(al_nth(0, As)) =:= var) of
+                                    true -> al_cons(xa_air_v_op_arg1(al_nth(0, As)), Rest);
+                                    false -> Rest
+                                end,
+                                W2 = case (xa_air_v_op_tag(al_nth(1, As)) =:= var) of
+                                    true -> al_cons(xa_air_v_op_arg1(al_nth(1, As)), W1);
+                                    false -> W1
+                                end,
+                                xa_be_leaf_ut_dag_collect(W2, Rx, Bdef, Fdef, PAl, al_put(Seen, V, true), al_cons(V, Ord));
+                                false -> case (((Op =:= "l.shl") orelse (Op =:= "l.sar") orelse (Op =:= "l.and")) andalso
+                                    (xa_list_len(As) =:= 2) andalso
+                                    (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                                    (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i')) of
+                                    true -> xa_be_leaf_ut_dag_collect(
+                                        al_cons(xa_air_v_op_arg1(al_nth(0, As)), Rest),
+                                        Rx,
+                                        Bdef,
+                                        Fdef,
+                                        PAl,
+                                        al_put(Seen, V, true),
+                                        al_cons(V, Ord)
+                                    );
+                                    false -> nil
+                                end
+                            end
+                        end
+                end
+            end
+    end.
+
+%% Count internal uses of nodes in `seen` across `ord` (plus 1 for `root-v`) and verify exact match with global `uc`.
+% local
+xa_be_leaf_ut_dag_iuc(Ord, Bdef, Seen, Iuc) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> Iuc;
+        false ->
+            Di = maps:get(al_car(Ord), Bdef, nil),
+            xa_be_leaf_ut_dag_iuc(al_cdr(Ord), Bdef, Seen, xa_be_leaf_ut_add_uc(xa_air_inst_args(Di), Iuc))
+    end.
+
+% local
+xa_be_leaf_ut_dag_closed_p(Ord, Uc, Iuc) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> true;
+        false ->
+            V = al_car(Ord),
+            case (maps:get(V, Uc, nil) =:= maps:get(V, Iuc, nil)) of
+                true -> xa_be_leaf_ut_dag_closed_p(al_cdr(Ord), Uc, Iuc);
+                false -> nil
+            end
+    end.
+
+%% Evaluate exact intervals `[lo, hi]` across `insts[i..n-1]` for DAG nodes in `seen` (order matches SSA def order!).
+% local
+xa_be_leaf_ut_iv_op(O, Rx, Xlo, Xhi, Ivm, Fdef, PAl) ->
+    Tg = xa_air_v_op_tag(O),
+    case (Tg =:= 'imm-i') of
+        true -> Q = xa_be_leaf_ut_div8(xa_air_v_op_arg1(O)),
+        case (Q =:= nil orelse Q =:= []) of
+            true -> nil;
+            false -> al_cons(Q, Q)
+        end;
+        false -> case (Tg =:= var) of
+            true -> Vn = xa_air_v_op_arg1(O),
+            case (xa_be_leaf_ut_root(Vn, Fdef, PAl, 12) =:= Rx) of
+                true -> al_cons(Xlo, Xhi);
+                false -> maps:get(Vn, Ivm, nil)
+            end;
+            false -> nil
+        end
+    end.
+
+% local
+xa_be_leaf_ut_iv_ok(Lo, Hi) ->
+    ((Lo >= -1000000000000000) andalso (Hi =< 1000000000000000)).
+
+% local
+xa_be_leaf_ut_dag_eval(Insts, I, N, Seen, Rx, Xlo, Xhi, Fdef, PAl, Ivm) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Ins = al_at(Insts, I),
+            Ds = xa_air_inst_dsts(Ins),
+            Dn = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> nil
+            end,
+            case ((Dn =:= nil orelse Dn =:= []) orelse (not maps:is_key(Dn, Seen))) of
+                true -> xa_be_leaf_ut_dag_eval(Insts, al_wrap((I + 1)), N, Seen, Rx, Xlo, Xhi, Fdef, PAl, Ivm);
+                false ->
+                    Op = al_str(xa_air_inst_op(Ins)),
+                    As = xa_air_inst_args(Ins),
+                    Iv = case ((Op =:= "l.val.bits") orelse
+                        (Op =:= "l.fix.word") orelse
+                        (Op =:= "h.refine") orelse
+                        (Op =:= "l.copy")) of
+                        true -> xa_be_leaf_ut_iv_op(al_nth(0, As), Rx, Xlo, Xhi, Ivm, Fdef, PAl);
+                        false -> case (Op =:= "l.add") of
+                            true -> A = xa_be_leaf_ut_iv_op(al_nth(0, As), Rx, Xlo, Xhi, Ivm, Fdef, PAl),
+                            B = xa_be_leaf_ut_iv_op(al_nth(1, As), Rx, Xlo, Xhi, Ivm, Fdef, PAl),
+                            case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+                                true -> nil;
+                                false -> al_cons((al_car(A) + al_car(B)), (al_cdr(A) + al_cdr(B)))
+                            end;
+                            false -> case (Op =:= "l.sub") of
+                                true -> A_1 = xa_be_leaf_ut_iv_op(al_nth(0, As), Rx, Xlo, Xhi, Ivm, Fdef, PAl),
+                                B_1 = xa_be_leaf_ut_iv_op(al_nth(1, As), Rx, Xlo, Xhi, Ivm, Fdef, PAl),
+                                case ((A_1 =:= nil orelse A_1 =:= []) orelse (B_1 =:= nil orelse B_1 =:= [])) of
+                                    true -> nil;
+                                    false -> al_cons((al_car(A_1) - al_cdr(B_1)), (al_cdr(A_1) - al_car(B_1)))
+                                end;
+                                false -> case (Op =:= "l.shl") of
+                                    true -> A_2 = xa_be_leaf_ut_iv_op(al_nth(0, As), Rx, Xlo, Xhi, Ivm, Fdef, PAl),
+                                    Sh = xa_air_v_op_arg1(al_nth(1, As)),
+                                    case ((A_2 =:= nil orelse A_2 =:= []) orelse (Sh < 1) orelse (Sh > 16)) of
+                                        true -> nil;
+                                        false ->
+                                            Lim = (1000000000000000 bsr (Sh band 63)),
+                                            case ((al_car(A_2) >= (0 - Lim)) andalso (al_cdr(A_2) =< Lim)) of
+                                                true -> al_cons(al_wrap((al_car(A_2) bsl (Sh band 63))), al_wrap((al_cdr(A_2) bsl (Sh band 63))));
+                                                false -> nil
+                                            end
+                                    end;
+                                    false -> case (Op =:= "l.sar") of
+                                        true -> A_3 = xa_be_leaf_ut_iv_op(al_nth(0, As), Rx, Xlo, Xhi, Ivm, Fdef, PAl),
+                                        Sh_1 = xa_air_v_op_arg1(al_nth(1, As)),
+                                        case ((A_3 =:= nil orelse A_3 =:= []) orelse (Sh_1 < 1) orelse (Sh_1 > 16)) of
+                                            true -> nil;
+                                            false ->
+                                                D = al_wrap((1 bsl (Sh_1 band 63))),
+                                                al_cons((al_div(al_car(A_3), D) - 1), (al_div(al_cdr(A_3), D) + 1))
+                                        end;
+                                        false -> case ((Op =:= "l.and") andalso (al_nth(1, As) =:= ['imm-i', -8])) of
+                                            true -> Sv = xa_air_v_op_arg1(al_nth(0, As)),
+                                            Si = maps:get(Sv, Fdef, nil),
+                                            case ((not (Si =:= nil orelse Si =:= [])) andalso (al_str(xa_air_inst_op(Si)) =:= "l.sar")) of
+                                                true -> maps:get(Sv, Ivm, nil);
+                                                false -> nil
+                                            end;
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end,
+                    case ((not (Iv =:= nil orelse Iv =:= [])) andalso
+                        al_truthy(xa_be_leaf_ut_iv_ok(al_car(Iv), al_cdr(Iv)))) of
+                        true ->
+                            xa_be_leaf_ut_dag_eval(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                Seen,
+                                Rx,
+                                Xlo,
+                                Xhi,
+                                Fdef,
+                                PAl,
+                                al_put(Ivm, Dn, Iv)
+                            );
+                        false -> nil
+                    end
+            end
+    end.
+
+% local
+xa_be_leaf_ut_mark_set(Ks, M) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> M;
+        false -> xa_be_leaf_ut_mark_set(al_cdr(Ks), al_put(M, al_car(Ks), true))
+    end.
+
+%% Rule 6a: scan `l.select` pairs in block `insts[i..n-1]` for window-clamped linear DAGs.
+% local
+xa_be_leaf_ut_try_clamp_arm(C2, Wt2, S1Var, Insts, N, Bdef, Fdef, PAl, Uc, Aok) ->
+    S1 = maps:get(S1Var, Bdef, nil),
+    S1Op = case (S1 =:= nil orelse S1 =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(S1))
+    end,
+    S1As = case (S1 =:= nil orelse S1 =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(S1)
+    end,
+    case (not ((S1Op =:= "l.select") andalso
+        (xa_list_len(S1As) =:= 3) andalso
+        (maps:get(S1Var, Uc, nil) =:= 1) andalso
+        (xa_air_v_op_tag(al_nth(0, S1As)) =:= var))) of
+        true -> Aok;
+        false ->
+            B2 = xa_be_leaf_ut_cmp_bound(C2, Wt2, Fdef, PAl),
+            case (B2 =:= nil orelse B2 =:= []) of
+                true -> Aok;
+                false ->
+                    C1 = xa_air_v_op_arg1(al_nth(0, S1As)),
+                    Aok1 = xa_be_leaf_ut_try_clamp_ev(B2, C1, nil, al_nth(2, S1As), Insts, N, Bdef, Fdef, PAl, Uc, Aok),
+                    xa_be_leaf_ut_try_clamp_ev(B2, C1, true, al_nth(1, S1As), Insts, N, Bdef, Fdef, PAl, Uc, Aok1)
+            end
+    end.
+
+% local
+xa_be_leaf_ut_try_clamp_ev(B2, C1, Wt1, EvOp, Insts, N, Bdef, Fdef, PAl, Uc, Aok) ->
+    case (not (xa_air_v_op_tag(EvOp) =:= var)) of
+        true -> Aok;
+        false ->
+            B1 = xa_be_leaf_ut_cmp_bound(C1, Wt1, Fdef, PAl),
+            case ((B1 =:= nil orelse B1 =:= []) orelse
+                (not (al_nth(0, B1) =:= al_nth(0, B2))) orelse
+                (al_nth(1, B1) =:= al_nth(1, B2))) of
+                true -> Aok;
+                false ->
+                    Rx = al_nth(0, B1),
+                    Lo = case (al_nth(1, B1) =:= lo) of
+                        true -> al_nth(2, B1);
+                        false -> al_nth(2, B2)
+                    end,
+                    Hi = case (al_nth(1, B1) =:= hi) of
+                        true -> al_nth(2, B1);
+                        false -> al_nth(2, B2)
+                    end,
+                    Ev = xa_air_v_op_arg1(EvOp),
+                    case (Lo > Hi) of
+                        true -> Aok;
+                        false ->
+                            Dc = xa_be_leaf_ut_dag_collect([Ev], Rx, Bdef, Fdef, PAl, #{}, nil),
+                            case ((Dc =:= nil orelse Dc =:= []) orelse (al_len(al_car(Dc)) =:= 0)) of
+                                true -> Aok;
+                                false ->
+                                    Seen = al_car(Dc),
+                                    Ord = al_cdr(Dc),
+                                    Iuc = xa_be_leaf_ut_dag_iuc(Ord, Bdef, Seen, al_put(#{}, Ev, 1)),
+                                    case (al_truthy(xa_be_leaf_ut_dag_closed_p(Ord, Uc, Iuc)) andalso
+                                        al_truthy(xa_be_leaf_ut_dag_eval(Insts, 0, N, Seen, Rx, Lo, Hi, Fdef, PAl, #{}))) of
+                                        true -> xa_be_leaf_ut_mark_set(Ord, Aok);
+                                        false -> Aok
+                                    end
+                            end
+                    end
+            end
+    end.
+
+% local
+xa_be_leaf_ut_scan_clamps(Insts, I, N, Bdef, Fdef, PAl, Uc, Aok) ->
+    case (I >= N) of
+        true -> Aok;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            As = xa_air_inst_args(Ins),
+            case ((Op =:= "l.select") andalso
+                (xa_list_len(As) =:= 3) andalso
+                (xa_air_v_op_tag(al_nth(0, As)) =:= var)) of
+                true ->
+                    C2 = xa_air_v_op_arg1(al_nth(0, As)),
+                    A1 = case (xa_air_v_op_tag(al_nth(2, As)) =:= var) of
+                        true ->
+                            xa_be_leaf_ut_try_clamp_arm(
+                                C2,
+                                nil,
+                                xa_air_v_op_arg1(al_nth(2, As)),
+                                Insts,
+                                N,
+                                Bdef,
+                                Fdef,
+                                PAl,
+                                Uc,
+                                Aok
+                            );
+                        false -> Aok
+                    end,
+                    A2 = case (xa_air_v_op_tag(al_nth(1, As)) =:= var) of
+                        true ->
+                            xa_be_leaf_ut_try_clamp_arm(
+                                C2,
+                                true,
+                                xa_air_v_op_arg1(al_nth(1, As)),
+                                Insts,
+                                N,
+                                Bdef,
+                                Fdef,
+                                PAl,
+                                Uc,
+                                A1
+                            );
+                        false -> A1
+                    end,
+                    xa_be_leaf_ut_scan_clamps(Insts, al_wrap((I + 1)), N, Bdef, Fdef, PAl, Uc, A2);
+                false -> xa_be_leaf_ut_scan_clamps(Insts, al_wrap((I + 1)), N, Bdef, Fdef, PAl, Uc, Aok)
+            end
+    end.
+
+%% Rule 6b: collect `b1` conditions AND-ed exclusively into conjunction root `root-v` (requiring `uc == 1` on every
+%% interior `l.and`, `l.zext`, and `b1` comparison below `root-v` so no branch/select can observe them outside the guards).
+% local
+xa_be_leaf_ut_and_cs(Wl, RootV, Bdef, Uc, Cs) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Cs;
+        false ->
+            V = al_car(Wl),
+            Rest = al_cdr(Wl),
+            Di = maps:get(V, Bdef, nil),
+            OkU = ((V =:= RootV) orelse (maps:get(V, Uc, nil) =:= 1)),
+            case ((Di =:= nil orelse Di =:= []) orelse (not al_truthy(OkU))) of
+                true -> xa_be_leaf_ut_and_cs(Rest, RootV, Bdef, Uc, Cs);
+                false ->
+                    Op = al_str(xa_air_inst_op(Di)),
+                    As = xa_air_inst_args(Di),
+                    case ((Op =:= "l.and") andalso
+                        (xa_list_len(As) =:= 2) andalso
+                        (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                        (xa_air_v_op_tag(al_nth(1, As)) =:= var)) of
+                        true -> xa_be_leaf_ut_and_cs(
+                            [xa_air_v_op_arg1(al_nth(0, As)) | al_cons(xa_air_v_op_arg1(al_nth(1, As)), Rest)],
+                            RootV,
+                            Bdef,
+                            Uc,
+                            Cs
+                        );
+                        false -> case ((Op =:= "l.zext") andalso
+                            (xa_list_len(As) =:= 2) andalso
+                            (xa_air_v_op_tag(al_nth(1, As)) =:= var)) of
+                            true -> Cn = xa_air_v_op_arg1(al_nth(1, As)),
+                            xa_be_leaf_ut_and_cs(
+                                Rest,
+                                RootV,
+                                Bdef,
+                                Uc,
+                                case (maps:get(Cn, Uc, nil) =:= 1) of
+                                    true -> al_put(Cs, Cn, true);
+                                    false -> Cs
+                                end
+                            );
+                            false -> xa_be_leaf_ut_and_cs(Rest, RootV, Bdef, Uc, Cs)
+                        end
+                    end
+            end
+    end.
+
+%% Collect root vars in an `l.or` tree `wl` known `>= 0` (when `(l.ge root 0)` holds).
+% local
+xa_be_leaf_ut_or_roots(Wl, Bdef, Fdef, PAl, Acc) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Acc;
+        false ->
+            V = al_car(Wl),
+            Rest = al_cdr(Wl),
+            Di = maps:get(V, Bdef, nil),
+            case ((not (Di =:= nil orelse Di =:= [])) andalso
+                (al_str(xa_air_inst_op(Di)) =:= "l.or") andalso
+                (xa_list_len(xa_air_inst_args(Di)) =:= 2) andalso
+                (xa_air_v_op_tag(al_nth(0, xa_air_inst_args(Di))) =:= var) andalso
+                (xa_air_v_op_tag(al_nth(1, xa_air_inst_args(Di))) =:= var)) of
+                true ->
+                    xa_be_leaf_ut_or_roots(
+                        [xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(Di))) | al_cons(xa_air_v_op_arg1(al_nth(1, xa_air_inst_args(Di))), Rest)],
+                        Bdef,
+                        Fdef,
+                        PAl,
+                        Acc
+                    );
+                false ->
+                    xa_be_leaf_ut_or_roots(
+                        Rest,
+                        Bdef,
+                        Fdef,
+                        PAl,
+                        al_put(Acc, xa_be_leaf_ut_root(V, Fdef, PAl, 12), true)
+                    )
+            end
+    end.
+
+%% Build non-negative root-var set and `b <= a` pair-key set `"b|a"` from AND-ed conditions `cs`.
+% local
+xa_be_leaf_ut_cs_facts(Ks, Bdef, Fdef, PAl, Nn, LeM) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Nn, LeM);
+        false ->
+            Ci = maps:get(al_car(Ks), Bdef, nil),
+            case (Ci =:= nil orelse Ci =:= []) of
+                true -> xa_be_leaf_ut_cs_facts(al_cdr(Ks), Bdef, Fdef, PAl, Nn, LeM);
+                false ->
+                    Op = al_str(xa_air_inst_op(Ci)),
+                    As = xa_air_inst_args(Ci),
+                    case ((Op =:= "l.ge") andalso
+                        (xa_list_len(As) =:= 2) andalso
+                        (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                        (al_nth(1, As) =:= ['imm-i', 0])) of
+                        true -> xa_be_leaf_ut_cs_facts(
+                            al_cdr(Ks),
+                            Bdef,
+                            Fdef,
+                            PAl,
+                            xa_be_leaf_ut_or_roots([xa_air_v_op_arg1(al_nth(0, As))], Bdef, Fdef, PAl, Nn),
+                            LeM
+                        );
+                        false -> case ((Op =:= "l.le") andalso
+                            (xa_list_len(As) =:= 2) andalso
+                            (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                            (xa_air_v_op_tag(al_nth(1, As)) =:= var)) of
+                            true -> Rb = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(0, As)), Fdef, PAl, 12),
+                            Ra = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(1, As)), Fdef, PAl, 12),
+                            xa_be_leaf_ut_cs_facts(al_cdr(Ks), Bdef, Fdef, PAl, Nn, al_put(LeM, (Rb ++ ("|" ++ Ra)), true));
+                            false -> case ((Op =:= "l.ge") andalso
+                                (xa_list_len(As) =:= 2) andalso
+                                (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                                (xa_air_v_op_tag(al_nth(1, As)) =:= var)) of
+                                true -> Ra_1 = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(0, As)), Fdef, PAl, 12),
+                                Rb_1 = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(1, As)), Fdef, PAl, 12),
+                                xa_be_leaf_ut_cs_facts(al_cdr(Ks), Bdef, Fdef, PAl, Nn, al_put(LeM, (Rb_1 ++ ("|" ++ Ra_1)), true));
+                                false -> xa_be_leaf_ut_cs_facts(al_cdr(Ks), Bdef, Fdef, PAl, Nn, LeM)
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Walk single-use alias chain `l.fix.word`/`l.val.bits` to check if `sub-var` is ONLY used by one cmp in `cs`.
+% local
+xa_be_leaf_ut_sub_only_in_cs_p(SubV, Insts, I, N, Uc, Cs) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            As = xa_air_inst_args(Ins),
+            Ds = xa_air_inst_dsts(Ins),
+            Dn = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> nil
+            end,
+            case ((not (Dn =:= nil orelse Dn =:= [])) andalso
+                (maps:get(SubV, Uc, nil) =:= 1) andalso
+                ((Op =:= "l.fix.word") orelse
+                    (Op =:= "l.val.bits") orelse
+                    (Op =:= "h.refine") orelse
+                    (Op =:= "l.copy")) andalso
+                (is_list(As) andalso As =/= []) andalso
+                (al_car(As) =:= [var, SubV])) of
+                true -> xa_be_leaf_ut_sub_only_in_cs_p(Dn, Insts, al_wrap((I + 1)), N, Uc, Cs);
+                false -> case ((not (Dn =:= nil orelse Dn =:= [])) andalso
+                    (maps:get(SubV, Uc, nil) =:= 1) andalso
+                    maps:is_key(Dn, Cs) andalso
+                    ((Op =:= "l.le") orelse
+                        (Op =:= "l.lt") orelse
+                        (Op =:= "l.ge") orelse
+                        (Op =:= "l.gt") orelse
+                        (Op =:= "l.eq") orelse
+                        (Op =:= "l.ne")) andalso
+                    (xa_list_len(As) =:= 2) andalso
+                    ((al_nth(0, As) =:= [var, SubV]) orelse (al_nth(1, As) =:= [var, SubV]))) of
+                    true -> true;
+                    false -> xa_be_leaf_ut_sub_only_in_cs_p(SubV, Insts, al_wrap((I + 1)), N, Uc, Cs)
+                end
+            end
+    end.
+
+% local
+xa_be_leaf_ut_scan_conj_subs(Insts, I, N, Bdef, Fdef, PAl, Uc, Cs, Nn, LeM, Aok) ->
+    case (I >= N) of
+        true -> Aok;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            As = xa_air_inst_args(Ins),
+            Ds = xa_air_inst_dsts(Ins),
+            Dn = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> nil
+            end,
+            case ((not (Dn =:= nil orelse Dn =:= [])) andalso
+                (Op =:= "l.sub") andalso
+                (xa_list_len(As) =:= 2) andalso
+                (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                (xa_air_v_op_tag(al_nth(1, As)) =:= var)) of
+                true ->
+                    Ra = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(0, As)), Fdef, PAl, 12),
+                    Rb = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(1, As)), Fdef, PAl, 12),
+                    case (maps:is_key(Ra, Nn) andalso
+                        maps:is_key(Rb, Nn) andalso
+                        maps:is_key((Rb ++ ("|" ++ Ra)), LeM) andalso
+                        al_truthy(xa_be_leaf_ut_sub_only_in_cs_p(Dn, Insts, al_wrap((I + 1)), N, Uc, Cs))) of
+                        true ->
+                            xa_be_leaf_ut_scan_conj_subs(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                Bdef,
+                                Fdef,
+                                PAl,
+                                Uc,
+                                Cs,
+                                Nn,
+                                LeM,
+                                al_put(Aok, Dn, true)
+                            );
+                        false -> xa_be_leaf_ut_scan_conj_subs(Insts, al_wrap((I + 1)), N, Bdef, Fdef, PAl, Uc, Cs, Nn, LeM, Aok)
+                    end;
+                false -> xa_be_leaf_ut_scan_conj_subs(Insts, al_wrap((I + 1)), N, Bdef, Fdef, PAl, Uc, Cs, Nn, LeM, Aok)
+            end
+    end.
+
+%% Collect Rule 6a + Rule 6b arith-ok vars across block `insts`.
+% local
+xa_be_leaf_ut_blk_aok(Insts, N, Fdef, PAl, Uc, Aok) ->
+    Bdef = al_car(xa_be_leaf_ut_scan_insts(Insts, 0, N, #{}, #{})),
+    Aok1 = xa_be_leaf_ut_scan_clamps(Insts, 0, N, Bdef, Fdef, PAl, Uc, Aok),
+    xa_be_leaf_ut_scan_conj_roots(Insts, 0, N, Bdef, Fdef, PAl, Uc, Aok1).
+
+% local
+xa_be_leaf_ut_scan_conj_roots(Insts, I, N, Bdef, Fdef, PAl, Uc, Aok) ->
+    case (I >= N) of
+        true -> Aok;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            As = xa_air_inst_args(Ins),
+            Ds = xa_air_inst_dsts(Ins),
+            Dn = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> nil
+            end,
+            case ((not (Dn =:= nil orelse Dn =:= [])) andalso (Op =:= "l.and") andalso (xa_list_len(As) =:= 2)) of
+                true ->
+                    Cs = xa_be_leaf_ut_and_cs([Dn], Dn, Bdef, Uc, #{}),
+                    Facts = case (al_len(Cs) >= 3) of
+                        true -> xa_be_leaf_ut_cs_facts(maps:keys(Cs), Bdef, Fdef, PAl, #{}, #{});
+                        false -> nil
+                    end,
+                    Aok1 = case (Facts =:= nil orelse Facts =:= []) of
+                        true -> Aok;
+                        false ->
+                            xa_be_leaf_ut_scan_conj_subs(
+                                Insts,
+                                0,
+                                N,
+                                Bdef,
+                                Fdef,
+                                PAl,
+                                Uc,
+                                Cs,
+                                al_car(Facts),
+                                al_cdr(Facts),
+                                Aok
+                            )
+                    end,
+                    xa_be_leaf_ut_scan_conj_roots(Insts, al_wrap((I + 1)), N, Bdef, Fdef, PAl, Uc, Aok1);
+                false -> xa_be_leaf_ut_scan_conj_roots(Insts, al_wrap((I + 1)), N, Bdef, Fdef, PAl, Uc, Aok)
+            end
+    end.
+
+% local
+xa_be_leaf_ut_ord_aok(Ord, Blks, Fdef, PAl, Uc, Aok) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> Aok;
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blks, al_car(Ord))),
+            xa_be_leaf_ut_ord_aok(
+                al_cdr(Ord),
+                Blks,
+                Fdef,
+                PAl,
+                Uc,
+                xa_be_leaf_ut_blk_aok(Insts, al_len(Insts), Fdef, PAl, Uc, Aok)
+            )
+    end.
+
+%% Rewrite a scaled operand (`var` in `sc-m` as `'scaled`, or multiple-of-8 `imm-i`); returns new operand or nil.
+% local
+xa_be_leaf_ut_sc_op(O, ScM) ->
+    Tg = xa_air_v_op_tag(O),
+    case ((Tg =:= var) andalso (maps:get(xa_air_v_op_arg1(O), ScM, nil) =:= scaled)) of
+        true -> O;
+        false -> case (Tg =:= 'imm-i') of
+            true -> Q = xa_be_leaf_ut_div8(xa_air_v_op_arg1(O)),
+            case (Q =:= nil orelse Q =:= []) of
+                true -> nil;
+                false -> ['imm-i', Q]
+            end;
+            false -> nil
+        end
+    end.
+
+% local
+xa_be_leaf_ut_raw_op_p(O, ScM) ->
+    Tg = xa_air_v_op_tag(O),
+    ((Tg =:= 'imm-i') orelse
+        ((Tg =:= var) andalso (maps:get(xa_air_v_op_arg1(O), ScM, nil) =:= raw))).
+
+%% Safe non-negative upper bound of a scaled operand from `ub-m`, or nil.
+% local
+xa_be_leaf_ut_op_ub(O, UbM) ->
+    Tg = xa_air_v_op_tag(O),
+    case (Tg =:= 'imm-i') of
+        true -> Q = xa_be_leaf_ut_div8(xa_air_v_op_arg1(O)),
+        case ((not (Q =:= nil orelse Q =:= [])) andalso (Q >= 0) andalso (Q =< 1000000000000000)) of
+            true -> Q;
+            false -> nil
+        end;
+        false -> case (Tg =:= var) of
+            true -> maps:get(xa_air_v_op_arg1(O), UbM, nil);
+            false -> nil
+        end
+    end.
+
+% local
+xa_be_leaf_ut_ub_cap(V) ->
+    case ((not (V =:= nil orelse V =:= [])) andalso (V >= 0) andalso (V =< 1000000000000000)) of
+        true -> V;
+        false -> nil
+    end.
+
+%% Rewrite one instruction for untagged `i64` execution; returns `(list new-inst sc-m b01-m sar-m ub-m)` or nil.
+% local
+xa_be_leaf_ut_rw_inst(Ins, ScM, B01M, SarM, UbM, Aok) ->
+    Ds = xa_air_inst_dsts(Ins),
+    case (not ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds)))) of
+        true -> nil;
+        false ->
+            D0 = al_car(Ds),
+            Dn = xa_air_v_dst_name(D0),
+            Op = al_str(xa_air_inst_op(Ins)),
+            As = xa_air_inst_args(Ins),
+            Src = xa_air_inst_src(Ins),
+            DI64 = [[Dn, "i64"]],
+            case ((Op =:= "l.val.bits") orelse
+                (Op =:= "l.fix.word") orelse
+                (Op =:= "h.refine") orelse
+                (Op =:= "l.copy")) of
+                true -> case ((is_list(As) andalso As =/= []) andalso (xa_air_v_op_tag(al_car(As)) =:= var)) of
+                    true ->
+                        Sv = xa_air_v_op_arg1(al_car(As)),
+                        Sk = maps:get(Sv, ScM, nil),
+                        Su = maps:get(Sv, UbM, nil),
+                        case ((Sk =:= scaled) orelse (Sk =:= raw)) of
+                            true ->
+                                [
+                                    xa_air_mk_inst(DI64, "l.or", [al_car(As), ['imm-i', 0]], nil, Src, nil),
+                                    al_put(ScM, Dn, Sk),
+                                    B01M,
+                                    SarM,
+                                    case (Su =:= nil orelse Su =:= []) of
+                                        true -> UbM;
+                                        false -> al_put(UbM, Dn, Su)
+                                    end
+                                ];
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+                false -> case (Op =:= "h.const") of
+                    true -> case ((is_list(As) andalso As =/= []) andalso
+                        (xa_air_v_op_tag(al_car(As)) =:= 'imm-i') andalso
+                        al_truthy(xa_air_opt_l_af_s60_p(xa_air_v_op_arg1(al_car(As))))) of
+                        true ->
+                            Cv = xa_air_v_op_arg1(al_car(As)),
+                            Ub1 = case ((Cv >= 0) andalso (Cv =< 1000000000000000)) of
+                                true -> al_put(UbM, Dn, Cv);
+                                false -> UbM
+                            end,
+                            [
+                                xa_air_mk_inst(DI64, "l.or", [al_car(As), ['imm-i', 0]], nil, Src, nil),
+                                al_put(ScM, Dn, scaled),
+                                B01M,
+                                SarM,
+                                Ub1
+                            ];
+                        false -> nil
+                    end;
+                    false -> case ((Op =:= "l.zext") andalso
+                        (xa_list_len(As) =:= 2) andalso
+                        (xa_air_v_op_tag(al_nth(1, As)) =:= var) andalso
+                        (maps:get(xa_air_v_op_arg1(al_nth(1, As)), ScM, nil) =:= b1)) of
+                        true -> [Ins, al_put(ScM, Dn, raw), al_put(B01M, Dn, true), SarM, UbM];
+                        false -> case ((Op =:= "l.shl") andalso
+                            (xa_list_len(As) =:= 2) andalso
+                            (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                            (al_nth(1, As) =:= ['imm-i', 3]) andalso
+                            maps:is_key(xa_air_v_op_arg1(al_nth(0, As)), B01M)) of
+                            true -> [
+                                xa_air_mk_inst(DI64, "l.or", [al_nth(0, As), ['imm-i', 0]], nil, Src, nil),
+                                al_put(ScM, Dn, scaled),
+                                B01M,
+                                SarM,
+                                al_put(UbM, Dn, 1)
+                            ];
+                            false -> case ((Op =:= "l.and") andalso
+                                (xa_list_len(As) =:= 2) andalso
+                                (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                                (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i') andalso
+                                (not al_null(maps:get(xa_air_v_op_arg1(al_nth(0, As)), SarM, nil))) andalso
+                                (not al_null(xa_be_leaf_ut_div8(xa_air_v_op_arg1(al_nth(1, As)))))) of
+                                true -> Sv_1 = xa_air_v_op_arg1(al_nth(0, As)),
+                                Sr = maps:get(Sv_1, SarM, nil),
+                                Q = xa_be_leaf_ut_div8(xa_air_v_op_arg1(al_nth(1, As))),
+                                U0 = xa_be_leaf_ut_op_ub(al_car(Sr), UbM),
+                                Nu = case ((Q >= 0) andalso (Q =< 1000000000000000)) of
+                                    true -> case ((not (U0 =:= nil orelse U0 =:= [])) andalso (U0 < Q)) of
+                                        true -> U0;
+                                        false -> Q
+                                    end;
+                                    false -> U0
+                                end,
+                                Ub1_1 = case (Nu =:= nil orelse Nu =:= []) of
+                                    true -> UbM;
+                                    false -> al_put(UbM, Dn, Nu)
+                                end,
+                                Ni = case (Q == -1) of
+                                    true -> xa_air_mk_inst(DI64, "l.or", [[var, Sv_1], ['imm-i', 0]], nil, Src, nil);
+                                    false -> xa_air_mk_inst(DI64, "l.and", [[var, Sv_1], ['imm-i', Q]], nil, Src, nil)
+                                end,
+                                [Ni, al_put(ScM, Dn, scaled), B01M, SarM, Ub1_1];
+                                false -> case (((Op =:= "l.and") orelse (Op =:= "l.or") orelse (Op =:= "l.xor")) andalso
+                                    (xa_list_len(As) =:= 2)) of
+                                    true -> S0 = xa_be_leaf_ut_sc_op(al_nth(0, As), ScM),
+                                    S1 = xa_be_leaf_ut_sc_op(al_nth(1, As), ScM),
+                                    case ((not (S0 =:= nil orelse S0 =:= [])) andalso (not (S1 =:= nil orelse S1 =:= []))) of
+                                        true -> U0_1 = xa_be_leaf_ut_op_ub(al_nth(0, As), UbM),
+                                        U1 = xa_be_leaf_ut_op_ub(al_nth(1, As), UbM),
+                                        Nu_1 = case (Op =:= "l.and") of
+                                            true -> case ((not (U0_1 =:= nil orelse U0_1 =:= [])) andalso (not (U1 =:= nil orelse U1 =:= []))) of
+                                                true -> case (U0_1 < U1) of
+                                                    true -> U0_1;
+                                                    false -> U1
+                                                end;
+                                                false -> case (not (U0_1 =:= nil orelse U0_1 =:= [])) of
+                                                    true -> U0_1;
+                                                    false -> case (not (U1 =:= nil orelse U1 =:= [])) of
+                                                        true -> U1;
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end;
+                                            false -> case ((not (U0_1 =:= nil orelse U0_1 =:= [])) andalso (not (U1 =:= nil orelse U1 =:= []))) of
+                                                true -> xa_be_leaf_ut_ub_cap((U0_1 + U1));
+                                                false -> nil
+                                            end
+                                        end,
+                                        Ub1_2 = case (Nu_1 =:= nil orelse Nu_1 =:= []) of
+                                            true -> UbM;
+                                            false -> al_put(UbM, Dn, Nu_1)
+                                        end,
+                                        [xa_air_mk_inst(DI64, Op, [S0, S1], nil, Src, nil), al_put(ScM, Dn, scaled), B01M, SarM, Ub1_2];
+                                        false -> case (al_truthy(xa_be_leaf_ut_raw_op_p(al_nth(0, As), ScM)) andalso
+                                            al_truthy(xa_be_leaf_ut_raw_op_p(al_nth(1, As), ScM))) of
+                                            true -> B01 = ((Op =:= "l.and") andalso
+                                                (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                                                (xa_air_v_op_tag(al_nth(1, As)) =:= var) andalso
+                                                maps:is_key(xa_air_v_op_arg1(al_nth(0, As)), B01M) andalso
+                                                maps:is_key(xa_air_v_op_arg1(al_nth(1, As)), B01M)),
+                                            [
+                                                Ins,
+                                                al_put(ScM, Dn, raw),
+                                                case al_truthy(B01) of
+                                                    true -> al_put(B01M, Dn, true);
+                                                    false -> B01M
+                                                end,
+                                                SarM,
+                                                UbM
+                                            ];
+                                            false -> nil
+                                        end
+                                    end;
+                                    false -> case (((Op =:= "l.eq") orelse
+                                            (Op =:= "l.ne") orelse
+                                            (Op =:= "l.lt") orelse
+                                            (Op =:= "l.le") orelse
+                                            (Op =:= "l.gt") orelse
+                                            (Op =:= "l.ge")) andalso
+                                        (xa_list_len(As) =:= 2)) of
+                                        true -> S0_1 = xa_be_leaf_ut_sc_op(al_nth(0, As), ScM),
+                                        S1_1 = xa_be_leaf_ut_sc_op(al_nth(1, As), ScM),
+                                        case ((not (S0_1 =:= nil orelse S0_1 =:= [])) andalso (not (S1_1 =:= nil orelse S1_1 =:= []))) of
+                                            true -> [xa_air_mk_inst(Ds, Op, [S0_1, S1_1], nil, Src, nil), al_put(ScM, Dn, b1), B01M, SarM, UbM];
+                                            false -> case (al_truthy(xa_be_leaf_ut_raw_op_p(al_nth(0, As), ScM)) andalso
+                                                al_truthy(xa_be_leaf_ut_raw_op_p(al_nth(1, As), ScM))) of
+                                                true -> [Ins, al_put(ScM, Dn, b1), B01M, SarM, UbM];
+                                                false -> nil
+                                            end
+                                        end;
+                                        false -> case ((Op =:= "l.select") andalso
+                                            (xa_list_len(As) =:= 3) andalso
+                                            (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                                            (maps:get(xa_air_v_op_arg1(al_nth(0, As)), ScM, nil) =:= b1)) of
+                                            true -> S1_2 = xa_be_leaf_ut_sc_op(al_nth(1, As), ScM),
+                                            S2 = xa_be_leaf_ut_sc_op(al_nth(2, As), ScM),
+                                            case ((not (S1_2 =:= nil orelse S1_2 =:= [])) andalso (not (S2 =:= nil orelse S2 =:= []))) of
+                                                true -> U1_1 = xa_be_leaf_ut_op_ub(al_nth(1, As), UbM),
+                                                U2 = xa_be_leaf_ut_op_ub(al_nth(2, As), UbM),
+                                                Ub1_3 = case ((not (U1_1 =:= nil orelse U1_1 =:= [])) andalso (not (U2 =:= nil orelse U2 =:= []))) of
+                                                    true ->
+                                                        al_put(UbM, Dn, case (U1_1 > U2) of
+    true -> U1_1;
+    false -> U2
+end);
+                                                    false -> UbM
+                                                end,
+                                                [
+                                                    xa_air_mk_inst(DI64, "l.select", [al_nth(0, As), S1_2, S2], nil, Src, nil),
+                                                    al_put(ScM, Dn, scaled),
+                                                    B01M,
+                                                    SarM,
+                                                    Ub1_3
+                                                ];
+                                                false -> case (al_truthy(xa_be_leaf_ut_raw_op_p(al_nth(1, As), ScM)) andalso
+                                                    al_truthy(xa_be_leaf_ut_raw_op_p(al_nth(2, As), ScM))) of
+                                                    true -> [Ins, al_put(ScM, Dn, raw), B01M, SarM, UbM];
+                                                    false -> nil
+                                                end
+                                            end;
+                                            false -> case (maps:is_key(Dn, Aok) andalso
+                                                ((Op =:= "l.add") orelse (Op =:= "l.sub")) andalso
+                                                (xa_list_len(As) =:= 2)) of
+                                                true -> S0_2 = xa_be_leaf_ut_sc_op(al_nth(0, As), ScM),
+                                                S1_3 = xa_be_leaf_ut_sc_op(al_nth(1, As), ScM),
+                                                case ((not (S0_2 =:= nil orelse S0_2 =:= [])) andalso (not (S1_3 =:= nil orelse S1_3 =:= []))) of
+                                                    true -> [xa_air_mk_inst(DI64, Op, [S0_2, S1_3], nil, Src, nil), al_put(ScM, Dn, scaled), B01M, SarM, UbM];
+                                                    false -> nil
+                                                end;
+                                                false -> case ((Op =:= "l.shl") andalso
+                                                    (xa_list_len(As) =:= 2) andalso
+                                                    (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i')) of
+                                                    true -> S0_3 = xa_be_leaf_ut_sc_op(al_nth(0, As), ScM),
+                                                    Sh = xa_air_v_op_arg1(al_nth(1, As)),
+                                                    U0_2 = xa_be_leaf_ut_op_ub(al_nth(0, As), UbM),
+                                                    UbOk = ((not (U0_2 =:= nil orelse U0_2 =:= [])) andalso
+                                                        (Sh >= 1) andalso
+                                                        (Sh =< 30) andalso
+                                                        (U0_2 =< (1000000000000000 bsr (Sh band 63)))),
+                                                    case ((not (S0_3 =:= nil orelse S0_3 =:= [])) andalso (maps:is_key(Dn, Aok) orelse al_truthy(UbOk))) of
+                                                        true ->
+                                                            [
+                                                                xa_air_mk_inst(DI64, "l.shl", [S0_3, al_nth(1, As)], nil, Src, nil),
+                                                                al_put(ScM, Dn, scaled),
+                                                                B01M,
+                                                                SarM,
+                                                                case al_truthy(UbOk) of
+                                                                    true -> al_put(UbM, Dn, al_wrap((U0_2 bsl (Sh band 63))));
+                                                                    false -> UbM
+                                                                end
+                                                            ];
+                                                        false -> nil
+                                                    end;
+                                                    false -> case ((Op =:= "l.sar") andalso
+                                                        (xa_list_len(As) =:= 2) andalso
+                                                        (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i')) of
+                                                        true -> S0_4 = xa_be_leaf_ut_sc_op(al_nth(0, As), ScM),
+                                                        Sh_1 = xa_air_v_op_arg1(al_nth(1, As)),
+                                                        case ((not (S0_4 =:= nil orelse S0_4 =:= [])) andalso (Sh_1 >= 1) andalso (Sh_1 =< 60)) of
+                                                            true ->
+                                                                [
+                                                                    xa_air_mk_inst(DI64, "l.sar", [S0_4, al_nth(1, As)], nil, Src, nil),
+                                                                    al_put(ScM, Dn, 'sar-tmp'),
+                                                                    B01M,
+                                                                    al_put(SarM, Dn, al_cons(S0_4, Sh_1)),
+                                                                    UbM
+                                                                ];
+                                                            false -> nil
+                                                        end;
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+% local
+xa_be_leaf_ut_rw_insts(Insts, I, N, ScM, B01M, SarM, UbM, Aok, Acc) ->
+    case (I >= N) of
+        true -> [lists:reverse(Acc), ScM, B01M, SarM, UbM];
+        false ->
+            R = xa_be_leaf_ut_rw_inst(al_at(Insts, I), ScM, B01M, SarM, UbM, Aok),
+            case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false ->
+                    xa_be_leaf_ut_rw_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        al_nth(1, R),
+                        al_nth(2, R),
+                        al_nth(3, R),
+                        al_nth(4, R),
+                        Aok,
+                        al_cons(al_nth(0, R), Acc)
+                    )
+            end
+    end.
+
+%% Emit initial `l.or x 0` alias instructions for peeled guard `l.val.bits` vars onto `acc`.
+% local
+xa_be_leaf_ut_alias_insts(Aliases, ScM, Acc) ->
+    case (Aliases =:= nil orelse Aliases =:= []) of
+        true -> al_cons(lists:reverse(Acc), ScM);
+        false ->
+            A = al_car(Aliases),
+            Dn = al_car(A),
+            Pn = al_cdr(A),
+            Ins = xa_air_mk_inst([[Dn, "i64"]], "l.or", [[var, Pn], ['imm-i', 0]], nil, nil, nil),
+            xa_be_leaf_ut_alias_insts(al_cdr(Aliases), al_put(ScM, Dn, scaled), al_cons(Ins, Acc))
+    end.
+
+%% Retype entry parameters `val -> i64` and seed `sc-m` with `'scaled`.
+% local
+xa_be_leaf_ut_retype_params(Fps, ScM, Acc) ->
+    case (Fps =:= nil orelse Fps =:= []) of
+        true -> al_cons(lists:reverse(Acc), ScM);
+        false ->
+            Pn = xa_air_v_param_name(al_car(Fps)),
+            xa_be_leaf_ut_retype_params(al_cdr(Fps), al_put(ScM, Pn, scaled), al_cons([Pn, "i64", nil], Acc))
+    end.
+
+% local
+xa_be_leaf_ut_rw_blks(Ord, Idx, Blks, BodyBid, Nfps, AlInsts, ScM, B01M, SarM, UbM, Aok, Acc) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            B = al_car(Ord),
+            Blk = al_at(Blks, B),
+            Insts = xa_air_blk_insts(Blk),
+            R = xa_be_leaf_ut_rw_insts(Insts, 0, al_len(Insts), ScM, B01M, SarM, UbM, Aok, nil),
+            case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false ->
+                    Tm = xa_air_blk_term(Blk),
+                    Top = al_str(xa_air_term_op(Tm)),
+                    Ta = xa_air_term_args(Tm),
+                    RetOk = case (Top =:= "ret") of
+                        true ->
+                            ((xa_list_len(Ta) =:= 1) andalso
+                                (xa_air_v_op_tag(al_car(Ta)) =:= var) andalso
+                                (maps:get(xa_air_v_op_arg1(al_car(Ta)), al_nth(1, R), nil) =:= scaled));
+                        false -> true
+                    end,
+                    case (not al_truthy(RetOk)) of
+                        true -> nil;
+                        false ->
+                            IsE = (B =:= BodyBid),
+                            Ni = case al_truthy(IsE) of
+                                true -> xa_air_list_to_vec(xa_append_fast(AlInsts, al_nth(0, R)));
+                                false -> xa_air_list_to_vec(al_nth(0, R))
+                            end,
+                            Nb = xa_air_mk_blk(
+                                Idx,
+                                xa_air_blk_name(Blk),
+                                case al_truthy(IsE) of
+                                    true -> Nfps;
+                                    false -> nil
+                                end,
+                                Ni,
+                                Tm,
+                                xa_air_blk_attrs(Blk)
+                            ),
+                            xa_be_leaf_ut_rw_blks(
+                                al_cdr(Ord),
+                                al_wrap((Idx + 1)),
+                                Blks,
+                                BodyBid,
+                                Nfps,
+                                nil,
+                                al_nth(1, R),
+                                al_nth(2, R),
+                                al_nth(3, R),
+                                al_nth(4, R),
+                                Aok,
+                                al_cons(Nb, Acc)
+                            )
+                    end
+            end
+    end.
+
+% local
+xa_be_leaf_ut_al_map(Aliases, M) ->
+    case (Aliases =:= nil orelse Aliases =:= []) of
+        true -> M;
+        false -> xa_be_leaf_ut_al_map(al_cdr(Aliases), al_put(M, al_car(al_car(Aliases)), al_cdr(al_car(Aliases))))
+    end.
+
+%% Sound untagged `i64 -> i64` AIR-L specialization for pure-scalar `i64`/`int` leaf exports.
+%% Eliminates entry fixnum guards, `shl 3`, `sar 3`, and `and -8` when bit-exactness is proven for all 61-bit inputs.
+xa_be_leaf_untag_air(Fn, Params, RetTy) ->
+    case (not (((RetTy =:= "i64") orelse (RetTy =:= "int")) andalso
+        al_truthy(xa_be_leaf_ut_params_i64_p(Params)) andalso
+        al_truthy(xa_be_x64_leaf_air_ok_p(Fn, Params, RetTy)))) of
+        true -> nil;
+        false ->
+            Blks = xa_air_fn_blocks(Fn),
+            Nb = al_len(Blks),
+            Bi = xa_air_fn_blkidx(Fn),
+            Ic = xa_air_opt_l_ic_incnts(Blks, 0, Nb, Bi, #{}),
+            Pl = xa_be_leaf_ut_peel(0, Blks, Bi, Ic, #{}, 8, nil),
+            BodyBid = al_nth(0, Pl),
+            Aliases = lists:reverse(al_nth(1, Pl)),
+            Rc = xa_be_leaf_ut_reach([BodyBid], Blks, Bi, #{}, nil),
+            Ord = al_cdr(Rc),
+            case (not al_truthy(xa_be_leaf_ut_cfg_ok_p(Ord, BodyBid, Blks))) of
+                true -> nil;
+                false ->
+                    PAl = xa_be_leaf_ut_al_map(Aliases, #{}),
+                    Sc = xa_be_leaf_ut_scan_ord(Ord, Blks, #{}, #{}),
+                    Aok = xa_be_leaf_ut_ord_aok(Ord, Blks, al_car(Sc), PAl, al_cdr(Sc), #{}),
+                    Pr = xa_be_leaf_ut_retype_params(xa_air_fn_params(Fn), #{}, nil),
+                    Ar = xa_be_leaf_ut_alias_insts(Aliases, al_cdr(Pr), nil),
+                    Nblks = xa_be_leaf_ut_rw_blks(
+                        Ord,
+                        0,
+                        Blks,
+                        BodyBid,
+                        al_car(Pr),
+                        al_car(Ar),
+                        al_cdr(Ar),
+                        #{},
+                        #{},
+                        #{},
+                        Aok,
+                        nil
+                    ),
+                    case (Nblks =:= nil orelse Nblks =:= []) of
+                        true -> nil;
+                        false ->
+                            Fn0 = xa_air_mk_fn(
+                                xa_air_fn_name(Fn),
+                                al_car(Pr),
+                                ["i64"],
+                                0,
+                                0,
+                                Nblks,
+                                nil,
+                                nil,
+                                nil,
+                                ["noguard", "loop-opt"]
+                            ),
+                            Fn1 = xa_air_opt_dce_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(Fn0, Nblks))),
+                            Chk = xa_air_verify_mod_opts(xa_air_mk_mod("untag_chk", nil, [Fn1], ["privileged"]), true),
+                            case al_truthy(al_car(Chk)) of
+                                true -> Fn1;
+                                false -> nil
+                            end
+                    end
+            end
+    end.
+
+%% Try compiling an untagged x86-64 leaf clone (no `shl 3` on args, no `sar 3` on return); returns MIR or nil.
+xa_be_x64_leaf_untag_clone_try(D, Flbl, Idx, Td) ->
+    Params = xa_ffi_exp_params(D),
+    RetTy = al_str(xa_ffi_exp_ret(D)),
+    CSym = xa_ffi_exp_c_sym(D),
+    Win64P = case (not (Td =:= nil orelse Td =:= [])) of true -> xa_tgt_win64_abi_p(Td); false -> nil end,
+    Hit = maps:get(Flbl, Idx, nil),
+    case ((is_list(Hit) andalso Hit =/= []) andalso
+        (not al_truthy(Win64P)) andalso
+        al_truthy(xa_be_x64_leaf_sig_ok_td_p(Params, RetTy, nil, 0, 0)) andalso
+        (string:lowercase(al_str(xa_air_fn_name(al_car(Hit)))) =:= string:lowercase(al_str(xa_ffi_exp_alien_fn(D))))) of
+        true ->
+            Lfn = xa_be_leaf_untag_air(al_car(Hit), Params, RetTy),
+            case (Lfn =:= nil orelse Lfn =:= []) of
+                true -> nil;
+                false -> xa_be_x64_leaf_compile_clone(Lfn, Flbl, CSym, Params, "void", nil, Td)
+            end;
+        false -> nil
+    end.
+
+%% Try compiling an untagged AArch64 leaf clone (no `lsl #3` on args, no `asr #3` on return); returns MIR or nil.
+xa_be_a64_leaf_untag_clone_try(D, Flbl, Idx) ->
+    Params = xa_ffi_exp_params(D),
+    RetTy = al_str(xa_ffi_exp_ret(D)),
+    CSym = xa_ffi_exp_c_sym(D),
+    Hit = case (Idx =:= nil orelse Idx =:= []) of
+        true -> nil;
+        false -> maps:get(Flbl, Idx, nil)
+    end,
+    case ((is_list(Hit) andalso Hit =/= []) andalso
+        al_truthy(xa_be_a64_leaf_sig_ok_p(Params, RetTy, 0)) andalso
+        (string:lowercase(al_str(xa_air_fn_name(al_car(Hit)))) =:= string:lowercase(al_str(xa_ffi_exp_alien_fn(D))))) of
+        true ->
+            Lfn = xa_be_leaf_untag_air(al_car(Hit), Params, RetTy),
+            case (Lfn =:= nil orelse Lfn =:= []) of
+                true -> nil;
+                false -> xa_be_a64_leaf_compile_clone(Lfn, Flbl, CSym, Params, "void")
+            end;
+        false -> nil
     end.
 
 %% Alien semantics helpers

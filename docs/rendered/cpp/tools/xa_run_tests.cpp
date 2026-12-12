@@ -3837,6 +3837,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{180}
     ),
     xrt_cmd_job(
+      "leaf-cabi",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/leaf_cabi_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "export-c-zerocopy-cstr",
       "",
       xrt_aln_script(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", nullptr),
@@ -5077,6 +5085,48 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       "alien-ir-verify --self-test",
       al_narrow<std::string>(irv_log),
       XrtStrList{"build/alien-ir-verify", "--self-test", "--jobs", "4"},
+      env_s,
+      wd,
+      nullptr
+    ),
+    xrt_cmd_job(
+      "loop-bce-eq-ct-o2 (x64)",
+      "",
+      XrtStrList{
+        "build/alien-ir-verify",
+        "--compiler",
+        "build/alien-compiler",
+        "--file",
+        "tests/regress/loop_bce_eq_ct_o2.aln",
+        "--ct-check",
+        "ct-load-fold:0s",
+        "--ct-check",
+        "ct-load-fold-ne:0s",
+        "--ct-check",
+        "ct-load-fold-swap:0s",
+      },
+      env_s,
+      wd,
+      nullptr
+    ),
+    xrt_cmd_job(
+      "loop-bce-eq-ct-o2 (a64)",
+      "",
+      XrtStrList{
+        "build/alien-ir-verify",
+        "--arch",
+        "aarch64",
+        "--compiler",
+        "build/alien-compiler",
+        "--file",
+        "tests/regress/loop_bce_eq_ct_o2.aln",
+        "--ct-check",
+        "ct-load-fold:0s",
+        "--ct-check",
+        "ct-load-fold-ne:0s",
+        "--ct-check",
+        "ct-load-fold-swap:0s",
+      },
       env_s,
       wd,
       nullptr
