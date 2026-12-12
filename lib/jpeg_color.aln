@@ -957,11 +957,12 @@
                    (dc01 (get-s64-le s6 (fx+ st-off 24)))
                    (dc11 (get-s64-le s6 (fx+ st-off 32)))
                    (dc21 (get-s64-le s6 (fx+ st-off 40)))
+                   ((d0 !u8-vec) (if (fx= my 0) (u8-vec-make (fx* (fx* w h) 3) 0) dst))
                    ((d1 !u8-vec)
                     (if (fx> my 0)
-                      (render-420-seam-row! dst (fx- (fxshl my 4) 1) w pw cw prev-seam s6
+                      (render-420-seam-row! d0 (fx- (fxshl my 4) 1) w pw cw prev-seam s6
                                             (u8-vec-make (fxshl cw 2) 0))
-                      dst))
+                      d0))
                    (rem-y (fx- h (fxshl my 4)))
                    (rend (if (fx< (fx+ my 1) mrows) (imin 15 rem-y) (imin 16 rem-y)))
                    ((d2 !u8-vec) (render-420-cur-rows! d1 prev-seam s6 my 0 rend w h pw cw ch
@@ -1002,4 +1003,4 @@
             (jdec-420-r5-rows cfg 0 pos 0 0 0 0 0
                               (u8-vec-make (fx+ pw (fxshl cw 1)) 0)
                               (u8-vec-make (fx+ st-off 64) 0)
-                              (u8-vec-make (fx* (fx* w h) 3) 0))))))))
+                              (u8-vec-make 0 0))))))))
