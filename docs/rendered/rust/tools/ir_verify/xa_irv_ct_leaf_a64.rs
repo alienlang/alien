@@ -931,8 +931,22 @@ pub fn xcl_selftest_loop(cases: Val, n: i64) -> Val {
     }
 }
 
-/// Leaf auditor self-test entry used by `alien-ir-verify --self-test`.
+/// Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 pub fn xcl_selftest() -> Val {
-    xcl_selftest_loop(xcl_unit_cases(), 0)
+    let jtbl_ok = (
+        (xcb_digits("1152921504606846975", 0, 0) == 1152921504606846975) &&
+        (
+            (xcb_digits("1152921504606846976", 0, 0)).is_none() &&
+            (
+                (xcb_digits("2305843009213693953", 0, 0)).is_none() &&
+                al_eq(xcb_jtbl_idxs(map_put(map_put(HashMap::new(), "lmap", map_put(HashMap::new(), 1, 10)), "jtbls", vec![cons("t", vec!["2305843009213693953"])])), sym("bad"))
+            )
+        )
+    );
+    if (!al_truthy(&(jtbl_ok))) {
+        cons(None, "xcb-digits 61-bit overflow wraparound regression")
+    } else {
+        xcl_selftest_loop(xcl_unit_cases(), 0)
+    }
 }
 

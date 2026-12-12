@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 50 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 52 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -421,18 +421,31 @@ export namespace acr_ws_wire {
     }
   }
 
-  /**
-   * Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-   * Reject obs-fold, invalid field names, and control bytes in values.
-   */
-  export function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> | null {
-    if ((pos >= n)) {
+  /** Join collected per-header value fragments in wire order into acc in O(N) total time. */
+  // local
+  function joinHeaderFrags(frags: ReadonlyMap<string, readonly string[]>, ks: readonly string[], acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+    if ((ks === null)) {
       return acc;
     } else {
-      const crlf = stringFind(raw, "\r\n", pos);
-      const eol = ((crlf >= 0n) ? crlf : n);
-      const nextPos = ((crlf >= 0n) ? al_wrap((crlf + 2n)) : n);
-      const colon = bytesFindByte(raw, pos, 58n);
+      const k = head(ks);
+      const vals = (frags.get(k) ?? null);
+      const joined = ((tail(vals) === null) ? head(vals) : stringJoin(reverse(vals), ", "));
+      const v1 = (acc.has(k) ? ((acc.get(k) ?? null) + ", " + joined) : joined);
+      return joinHeaderFrags(frags, tail(ks), mapPut(acc, k, v1));
+    }
+  }
+
+  /** Scan header lines within raw[pos..n) into reversed per-key value lists without crossing bound n. */
+  // local
+  function parseHeadersFrags(raw: string, pos: bigint, n: bigint, frags: ReadonlyMap<string, readonly string[]>): ReadonlyMap<string, readonly string[]> | null {
+    if ((pos >= n)) {
+      return frags;
+    } else {
+      const crlf0 = stringFind(raw, "\r\n", pos);
+      const hasCrlf = (al_bool((crlf0 >= 0n)) && al_bool((crlf0 < n)));
+      const eol = (al_truthy(hasCrlf) ? crlf0 : n);
+      const nextPos = (al_truthy(hasCrlf) ? al_wrap((crlf0 + 2n)) : n);
+      const colon = bytesFindByteIn(raw, pos, eol, 58n);
       if (((colon <= pos) ||
         (colon >= eol) ||
         (!(al_truthy(headerNameLoop(raw, pos, colon)))) ||
@@ -441,9 +454,30 @@ export namespace acr_ws_wire {
       } else {
         const k = asciiLower(al_sub(raw, pos, colon));
         const v = trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
-        const v1 = (acc.has(k) ? ((acc.get(k) ?? null) + ", " + v) : v);
-        return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v1));
+        const prev = (frags.has(k) ? (frags.get(k) ?? null) : null);
+        return parseHeadersFrags(raw, nextPos, n, mapPut(frags, k, cons(v, prev)));
       }
+    }
+  }
+
+  /**
+   * Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+   * Reject obs-fold, invalid field names, and control bytes in values without reading past n.
+   */
+  export function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> | null {
+    const lim = (() => {
+      const rlen = al_len(raw);
+      if ((n < rlen)) {
+        return n;
+      } else {
+        return rlen;
+      }
+    })();
+    const frags = parseHeadersFrags(raw, pos, lim, new Map());
+    if ((frags === null)) {
+      return null;
+    } else {
+      return joinHeaderFrags(frags, mapKeys(frags), acc);
     }
   }
 

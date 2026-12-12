@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 4 structs | 37 effectful]
+// [Alien pure view (cpp) | 149 fns, 4 structs | 39 effectful]
 
 #include <any>
 #include <cstddef>
@@ -673,6 +673,7 @@ using DeltaMemo = std::tuple<std::string, std::string, int64_t, int64_t, std::st
 using HttpRespHeaders = std::unordered_map<std::string, std::optional<AlVal /* std::string | std::vector<std::string> */>>;
 
 struct DlRes;
+[[nodiscard]] std::string dl_join(std::vector<std::string> parts);
 [[nodiscard]] DlRes delim_dl_loop(DlSrc s, std::vector<std::string> parts, int64_t total, std::string tail, std::string delim, int64_t cap, int64_t dl);
 [[nodiscard]] DlRes exact_dl_loop(DlSrc s, std::vector<std::string> parts, int64_t got, int64_t want, int64_t dl);
 [[nodiscard]] int64_t common_prefix_len(std::string a, std::string b, int64_t i, int64_t n);
@@ -1922,21 +1923,11 @@ struct DlRes;
   }
 }
 
-/// Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
-/// to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+/// Gather loop for read-header-range: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n\r\n".
 // local
 // effects: !io
-[[nodiscard]] std::tuple<AlSym, std::string, int64_t, int64_t> read_header_range(int64_t fd, std::string buf, int64_t start, int64_t max_bytes, int64_t timeout_ms, int64_t scan_from) {
-  const auto blen = al_len(buf);
-  const auto pending = al_fx_sub(blen, start);
-  const auto idx = ((pending == int64_t{0}) ? int64_t{-1} : al_string_find(buf, "\r\n\r\n", scan_from));
-  if (idx >= int64_t{0}) {
-    if (al_fx_sub(idx, start) > max_bytes) {
-      return std::make_tuple(al_sym("too-large"), "header too large", int64_t{0}, int64_t{0});
-    } else {
-      return std::make_tuple(al_sym("ok"), buf, idx, start);
-    }
-  } else if (pending >= al_fx_add(max_bytes, int64_t{4})) {
+[[nodiscard]] std::tuple<AlSym, std::string, int64_t, int64_t> read_header_range_gather(int64_t fd, std::vector<std::string> parts, int64_t pending, std::string tail, int64_t max_bytes, int64_t timeout_ms) {
+  if (pending >= al_fx_add(max_bytes, int64_t{4})) {
     return std::make_tuple(al_sym("too-large"), "header too large", int64_t{0}, int64_t{0});
   } else {
     const auto rem = al_fx_sub(al_fx_add(max_bytes, int64_t{4}), pending);
@@ -1955,13 +1946,60 @@ struct DlRes;
           int64_t{0}
         );
       }
-    } else if (pending == int64_t{0}) {
-      return read_header_range(fd, chunk, int64_t{0}, max_bytes, timeout_ms, int64_t{0});
     } else {
-      const auto next_buf = al_cat(al_if((start == int64_t{0}), [&]() { return buf; }, [&]() { return al_sub(buf, start, blen); }), chunk);
-      const auto next_scan = al_if((pending > int64_t{3}), [&]() { return al_fx_sub(pending, int64_t{3}); }, [&]() { return int64_t{0}; });
-      return read_header_range(fd, next_buf, int64_t{0}, max_bytes, timeout_ms, next_scan);
+      const auto probe = al_if((al_len(tail) == int64_t{0}), [&]() { return chunk; }, [&]() { return al_cat(tail, chunk); });
+      const auto k = al_string_find(probe, "\r\n\r\n", int64_t{0});
+      const auto next_parts = al_cons(chunk, parts);
+      const auto next_pending = al_fx_add(pending, al_len(chunk));
+      if (k >= int64_t{0}) {
+        const auto idx = al_fx_add(al_fx_sub(pending, al_len(tail)), k);
+        if (idx > max_bytes) {
+          return std::make_tuple(al_sym("too-large"), "header too large", int64_t{0}, int64_t{0});
+        } else {
+          return std::make_tuple(al_sym("ok"), dl_join(next_parts), idx, int64_t{0});
+        }
+      } else {
+        return read_header_range_gather(
+          fd,
+          next_parts,
+          next_pending,
+          tls_tail(probe, int64_t{3}),
+          max_bytes,
+          timeout_ms
+        );
+      }
     }
+  }
+}
+
+/// Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
+/// linearly via chunk lists and join once when "\r\n\r\n" arrives.
+// local
+// effects: !io
+[[nodiscard]] std::tuple<AlSym, std::string, int64_t, int64_t> read_header_range(int64_t fd, std::string buf, int64_t start, int64_t max_bytes, int64_t timeout_ms, int64_t scan_from) {
+  const auto blen = al_len(buf);
+  const auto pending = al_fx_sub(blen, start);
+  const auto idx = ((pending == int64_t{0}) ? int64_t{-1} : al_string_find(buf, "\r\n\r\n", scan_from));
+  if (idx >= int64_t{0}) {
+    if (al_fx_sub(idx, start) > max_bytes) {
+      return std::make_tuple(al_sym("too-large"), "header too large", int64_t{0}, int64_t{0});
+    } else {
+      return std::make_tuple(al_sym("ok"), buf, idx, start);
+    }
+  } else if (pending >= al_fx_add(max_bytes, int64_t{4})) {
+    return std::make_tuple(al_sym("too-large"), "header too large", int64_t{0}, int64_t{0});
+  } else if (pending == int64_t{0}) {
+    return read_header_range_gather(fd, {}, int64_t{0}, "", max_bytes, timeout_ms);
+  } else {
+    const auto head = al_if((start == int64_t{0}), [&]() { return buf; }, [&]() { return al_sub(buf, start, blen); });
+    return read_header_range_gather(
+      fd,
+      std::vector<std::string>{head},
+      pending,
+      tls_tail(head, int64_t{3}),
+      max_bytes,
+      timeout_ms
+    );
   }
 }
 
@@ -2032,6 +2070,49 @@ struct DlRes;
   }
 }
 
+/// Gather loop for read-line-crlf: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n".
+// local
+// effects: !io
+[[nodiscard]] RdRes read_line_crlf_gather(int64_t fd, std::vector<std::string> parts, int64_t total, std::string tail, int64_t max_line, int64_t timeout_ms) {
+  if (total >= al_fx_add(max_line, int64_t{2})) {
+    return std::make_tuple(al_sym("err"), "line too long", "");
+  } else {
+    const auto rem = al_fx_sub(al_fx_add(max_line, int64_t{2}), total);
+    const auto want = al_if((rem < int64_t{1024}), [&]() { return rem; }, [&]() { return int64_t{1024}; });
+    const auto chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
+    if (al_is_null(chunk) || (al_len(chunk) == int64_t{0})) {
+      return std::make_tuple(al_sym("err"), "unexpected eof or timeout reading line", "");
+    } else {
+      const auto probe = al_if((al_len(tail) == int64_t{0}), [&]() { return chunk; }, [&]() { return al_cat(tail, chunk); });
+      const auto k = al_string_find(probe, "\r\n", int64_t{0});
+      const auto next_parts = al_cons(chunk, parts);
+      const auto next_total = al_fx_add(total, al_len(chunk));
+      if (k >= int64_t{0}) {
+        const auto idx = al_fx_add(al_fx_sub(total, al_len(tail)), k);
+        if (idx > max_line) {
+          return std::make_tuple(al_sym("err"), "line too long", "");
+        } else {
+          const auto joined = dl_join(next_parts);
+          return std::make_tuple(
+            al_sym("ok"),
+            al_sub(joined, int64_t{0}, idx),
+            al_sub(joined, al_fx_add(idx, int64_t{2}), al_len(joined))
+          );
+        }
+      } else {
+        return read_line_crlf_gather(
+          fd,
+          next_parts,
+          next_total,
+          tls_tail(probe, int64_t{1}),
+          max_line,
+          timeout_ms
+        );
+      }
+    }
+  }
+}
+
 /// Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
 // local
 // effects: !io
@@ -2051,17 +2132,17 @@ struct DlRes;
     const auto blen = al_len(buf);
     if (blen >= al_fx_add(max_line, int64_t{2})) {
       return std::make_tuple(al_sym("err"), "line too long", "");
+    } else if (blen == int64_t{0}) {
+      return read_line_crlf_gather(fd, {}, int64_t{0}, "", max_line, timeout_ms);
     } else {
-      const auto rem = al_fx_sub(al_fx_add(max_line, int64_t{2}), blen);
-      const auto want = al_if((rem < int64_t{1024}), [&]() { return rem; }, [&]() { return int64_t{1024}; });
-      const auto chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
-      if (al_is_null(chunk) || (al_len(chunk) == int64_t{0})) {
-        return std::make_tuple(al_sym("err"), "unexpected eof or timeout reading line", "");
-      } else {
-        const auto next_buf = al_if((blen == int64_t{0}), [&]() { return chunk; }, [&]() { return al_cat(buf, chunk); });
-        const auto next_scan = al_if((blen > int64_t{1}), [&]() { return al_fx_sub(blen, int64_t{1}); }, [&]() { return int64_t{0}; });
-        return read_line_crlf(fd, next_buf, max_line, timeout_ms, next_scan);
-      }
+      return read_line_crlf_gather(
+        fd,
+        std::vector<std::string>{buf},
+        blen,
+        tls_tail(buf, int64_t{1}),
+        max_line,
+        timeout_ms
+      );
     }
   }
 }
@@ -3697,11 +3778,11 @@ template <typename U = AlVal>
     return format_simple_response(
       status_line,
       [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_xar_t18_tmp529 = canonical_content_type_line(ct);
-        if (al_is_null(_x_xar_t18_tmp529)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp533 = canonical_content_type_line(ct);
+        if (al_is_null(_x_xar_t18_tmp533)) {
           return al_cat("content-type: ", sanitize_hdr_str(al_str(ct)), "\r\n");
         } else {
-          const auto line = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp529);
+          const auto line = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp533);
           return line;
         }
       }(),

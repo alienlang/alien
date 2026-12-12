@@ -219,19 +219,23 @@ def xaf_ms_since(t0: Any) -> Any:
     else:
         return al_div(dt, 1000000)
 
-# Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-def xaf_parse_uint_loop(s: str, i: int, n: int, acc: Any) -> Any:
+# Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow.
+def xaf_parse_uint_loop(s: str, i: int, n: int, acc: int) -> int | None:
     if (i >= n):
         return acc
     else:
         c = al_at(s, i)
         if ((c >= 48) and (c <= 57)):
-            return xaf_parse_uint_loop(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
+            d = al_wrap((c - 48))
+            if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
+                return None
+            else:
+                return xaf_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
         else:
             return None
 
-# Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
-def xaf_parse_uint(s: str) -> Any:
+# Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts.
+def xaf_parse_uint(s: str) -> int | None:
     n = al_len(s)
     if al_num_eq(n, 0):
         return None
@@ -1602,7 +1606,26 @@ def xaf_ir_summary_self_test() -> bool:
                     (
                         (
                             (
-                                xaf_ir_output_has_skip_p("[SKIP] encoder: as not found\n", "")
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    lambda bok, _bm, _bt, _berr:
+                                                        al_bool((bok is None))
+                                                )(*(xaf_parse_batch_out_loop("BATCH_OK 9999999999999999999999999999 0\n", 0, 40, 1, 0, {}, None, 0)))
+                                                if (xaf_parse_uint("9999999999999999999999999999") is None)
+                                                else None
+                                            )
+                                            if (xaf_parse_uint("1152921504606846976") is None)
+                                            else None
+                                        )
+                                        if al_equal(xaf_parse_uint("1152921504606846975"), 1152921504606846975)
+                                        else None
+                                    )
+                                    if al_truthy(xaf_ir_output_has_skip_p("[SKIP] encoder: as not found\n", ""))
+                                    else None
+                                )
                                 if al_truthy(xaf_ir_output_has_skip_p(pass_skip, ""))
                                 else None
                             )

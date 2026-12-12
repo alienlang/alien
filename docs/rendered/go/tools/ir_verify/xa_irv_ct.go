@@ -3333,12 +3333,17 @@ func xcbArchCtx(c XaiCfgMap, arch string) XaiCfgMap {
 	}
 }
 
-// Decimal value of the digit string s from i.
-func xcbDigits(s string, i int64, acc int64) int64 {
+// Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed.
+func xcbDigits(s string, i int64, acc int64) *int64 {
 	if (i >= alLen(s)) {
 		return acc
 	} else {
-		return xcbDigits(s, alWrap((i + 1)), alWrap((alWrap((acc * 10)) + alWrap((alAt(s, i) - 48)))))
+		d := alWrap((alAt(s, i) - 48))
+		if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+			return nil
+		} else {
+			return xcbDigits(s, alWrap((i + 1)), alWrap((alWrap((acc * 10)) + d)))
+		}
 	}
 }
 

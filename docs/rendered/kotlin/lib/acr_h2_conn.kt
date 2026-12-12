@@ -599,6 +599,9 @@ object AcrH2Conn {
                     st < 100L -> {
                         return phFail(ph, "missing or invalid :status")
                     }
+                    st == 101L -> {
+                        return phFail(ph, ":status 101 is not allowed in HTTP/2")
+                    }
                     (ph.clen >= 0L && (st < 200L || st == 204L)) -> {
                         return phFail(ph, "content-length forbidden on 1xx/204 response")
                     }

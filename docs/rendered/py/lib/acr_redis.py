@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 98 fns, 12 structs | 44 effectful]
+# [Alien pure view (python) | 97 fns, 12 structs | 43 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -923,65 +923,62 @@ def acr_redis__resp_need(buf: str) -> tuple[int, bool]:
         else:
             return cons(al_wrap((n + 1)), None)
 
-# Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
-# socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
+# Self-tail-recursive RESP read/decode loop: reads without overshooting exact frame ends or the 16 MiB
+# cap, and attempts decode on exact-length hits, drained reads, buffer cap, or 2x growth (O(1) stack).
 # local
 # !caps: !io
-def acr_redis__resp_attempt(fd: int, chunks: list[str], total: int, last: int, need: int, exact: bool, deadline: int, drained: bool) -> Result[tuple[AcrRedis__RespVal, tuple[str, int]], str]:
-    if (((total >= need) and (al_truthy(exact) or al_truthy(drained) or (total >= al_wrap((2 * last))))) or
-        (total >= 16842768)):
-        joined = acr_redis__join_chunks(chunks)
-        __xar_m = acr_redis__resp_decode_at(joined, 0)
-        if False:
-            return ok(cons(head(p), cons(joined, tail(p))))
-        elif False:
-            if al_truthy(acr_redis__err_incomplete_p(e)):
-                if (total >= 16842768):
-                    return err("limit: RESP frame buffer exceeded 16 MiB")
-                else:
-                    np = acr_redis__resp_need(joined)
-                    return acr_redis__resp_fill(fd, [joined], total, total, head(np), tail(np), deadline, True)
-            else:
-                return err(e)
-        else:
-            return None
-    else:
-        return acr_redis__resp_fill(fd, chunks, total, last, need, exact, deadline, drained)
-
-# Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
-# frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
-# local
-# !caps: !io
-def acr_redis__resp_fill(fd: int, chunks: list[str], total: int, last: int, need: int, exact: bool, deadline: int, blocking: bool) -> Result[tuple[AcrRedis__RespVal, tuple[str, int]], str]:
-    tmo = (acr_redis__remaining_ms(deadline) if al_truthy(blocking) else 0)
-    rem_cap = al_wrap((16842768 - total))
-    rem_exact = (al_wrap((need - total)) if (al_truthy(exact) and (need > total)) else rem_cap)
-    want0 = (rem_exact if (rem_exact < rem_cap) else rem_cap)
-    want = (65536 if (want0 > 65536) else (1 if (want0 < 1) else want0))
-    if (al_truthy(blocking) and (tmo <= 0)):
-        return err("io: Redis request deadline exceeded")
-    else:
-        chunk = net.acr_tcp_read_opt(fd, want, tmo)
-        if (chunk is None):
-            if al_truthy(blocking):
-                return err("io: TCP read timeout or error")
-            else:
-                return acr_redis__resp_attempt(fd, chunks, total, last, need, exact, deadline, True)
-        elif al_num_eq(al_len(chunk), 0):
+def acr_redis__resp_fill(fd: int, chunks: list[str], total: int, last: int, need: int, exact: bool, deadline: int, blocking: bool, try_now: bool) -> Result[tuple[AcrRedis__RespVal, tuple[str, int]], str]:
+    if al_truthy(try_now):
+        if (((total >= need) and
+                (al_truthy(exact) or al_truthy(blocking) or (total >= al_wrap((2 * last))))) or
+            (total >= 16842768)):
             joined = acr_redis__join_chunks(chunks)
             __xar_m = acr_redis__resp_decode_at(joined, 0)
             if False:
                 return ok(cons(head(p), cons(joined, tail(p))))
             elif False:
                 if al_truthy(acr_redis__err_incomplete_p(e)):
-                    return err("io: unexpected EOF from Redis server")
+                    if (total >= 16842768):
+                        return err("limit: RESP frame buffer exceeded 16 MiB")
+                    else:
+                        np = acr_redis__resp_need(joined)
+                        return acr_redis__resp_fill(fd, [joined], total, total, head(np), tail(np), deadline, True, None)
                 else:
                     return err(e)
             else:
                 return None
         else:
-            nt = al_wrap((total + al_len(chunk)))
-            return acr_redis__resp_attempt(fd, cons(chunk, chunks), nt, last, need, exact, deadline, None)
+            return acr_redis__resp_fill(fd, chunks, total, last, need, exact, deadline, blocking, None)
+    else:
+        tmo = (acr_redis__remaining_ms(deadline) if al_truthy(blocking) else 0)
+        rem_cap = al_wrap((16842768 - total))
+        rem_exact = (al_wrap((need - total)) if (al_truthy(exact) and (need > total)) else rem_cap)
+        want0 = (rem_exact if (rem_exact < rem_cap) else rem_cap)
+        want = (65536 if (want0 > 65536) else (1 if (want0 < 1) else want0))
+        if (al_truthy(blocking) and (tmo <= 0)):
+            return err("io: Redis request deadline exceeded")
+        else:
+            chunk = net.acr_tcp_read_opt(fd, want, tmo)
+            if (chunk is None):
+                if al_truthy(blocking):
+                    return err("io: TCP read timeout or error")
+                else:
+                    return acr_redis__resp_fill(fd, chunks, total, last, need, exact, deadline, True, True)
+            elif al_num_eq(al_len(chunk), 0):
+                joined = acr_redis__join_chunks(chunks)
+                __xar_m = acr_redis__resp_decode_at(joined, 0)
+                if False:
+                    return ok(cons(head(p), cons(joined, tail(p))))
+                elif False:
+                    if al_truthy(acr_redis__err_incomplete_p(e)):
+                        return err("io: unexpected EOF from Redis server")
+                    else:
+                        return err(e)
+                else:
+                    return None
+            else:
+                nt = al_wrap((total + al_len(chunk)))
+                return acr_redis__resp_fill(fd, cons(chunk, chunks), nt, last, need, exact, deadline, None, True)
 
 # Read one complete RESP frame at cursor cur (buffer . offset). Frames already buffered decode in
 # place without copying; otherwise the unread tail is compacted once and more bytes are read.
@@ -997,7 +994,7 @@ def acr_redis__read_one_resp(fd: int, cur: tuple[str, int], deadline: int) -> Re
         if al_truthy(acr_redis__err_incomplete_p(e)):
             rest = (buf if al_num_eq(pos, 0) else al_sub(buf, pos, al_len(buf)))
             np = acr_redis__resp_need(rest)
-            return acr_redis__resp_fill(fd, [rest], al_len(rest), al_len(rest), head(np), tail(np), deadline, True)
+            return acr_redis__resp_fill(fd, [rest], al_len(rest), al_len(rest), head(np), tail(np), deadline, True, None)
         else:
             return err(e)
     else:

@@ -1973,12 +1973,26 @@ fn xaf_st_io_errors() -> Val {
     let (ok_miss, msg_miss) = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln");
     let sp120k = xaf_st_repeat(12000, "          ", None);
     let src_sp = concat("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n", sp120k, "b))))\n");
+    let src_crlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n";
     let (ok_f, _chg, fmt_sp) = xaf_format_source(src_sp, vec![true, true, true, true, None, None]);
+    let (ok_cr, _ccr, fmt_cr) = xaf_format_source(src_crlf, vec![true, true, true, true, None, None]);
     let ok = if ok_dir.is_none() {
         if (string_find(msg_dir, "directory", 0) >= 0) {
             if ok_miss.is_none() {
                 if (string_find(msg_miss, "not found", 0) >= 0) {
-                    (if al_truthy(&(ok_f)) { (string_find(fmt_sp, "(let* ((a 1)", 0) >= 0) } else { None })
+                    if al_truthy(&(ok_f)) {
+                        if (string_find(fmt_sp, "(let* ((a 1)", 0) >= 0) {
+                            if al_truthy(&(ok_cr)) {
+                                ((string_find(fmt_cr, "(list\r\n\r\n", 0) >= 0) && (string_find(fmt_cr, " \r\n", 0) < 0))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 47 fns, 0 structs | 11 effectful]
+// [Alien pure view (cpp) | 48 fns, 0 structs | 12 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -3299,6 +3299,71 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
       sexp(al_sym("f64"))
     ))))) {
     return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed";
+  } else {
+    return std::nullopt;
+  }
+}
+
+/// Verify cgroup v1/v2 CPU + memory auto-worker parsing, 61-bit overflow safety, period-0 guard, and path sanitization.
+// effects: (!fs-ro !try)
+[[nodiscard]] std::optional<std::string> xal_st_cgroup_workers() {
+  const auto huge = "99999999999999999999999999999999999999999999999999";
+  const auto cg1 = "4:cpuset:/cs\n5:cpu,cpuacct:/dock/c1\n6:memory:/dock/m1/\r\n";
+  const auto dw = xal_default_workers();
+  if ((!(xal_parse_cg_mem_bytes("805306368\n") == int64_t{805306368})) ||
+    (!(xal_parse_cg_mem_bytes("max\n") == int64_t{-1})) ||
+    (!(xal_parse_cg_mem_bytes("2305843009213693952\n") == int64_t{-2})) ||
+    (!(xal_parse_cg_mem_bytes("2305843009213698048\n") == int64_t{-2})) ||
+    (!(xal_parse_cg_mem_bytes("9223372036854771712\n") == int64_t{-2})) ||
+    (!(xal_parse_cg_mem_bytes(al_cat(huge, "\n")) == int64_t{-2})) ||
+    (!(xal_parse_cg_mem_bytes("0abc") == int64_t{-1})) ||
+    (!(xal_parse_cg_mem_bytes("123 456") == int64_t{-1})) ||
+    (!(xal_parse_cg_mem_bytes("  \n") == int64_t{-1}))) {
+    return "cgroup-workers self-test: xal-parse-cg-mem-bytes overflow or malformed-input check failed";
+  } else if ((!(xal_parse_cg2_cpu_max("max 100000\n") == int64_t{-1})) ||
+    (!(xal_parse_cg2_cpu_max("0 100000\n") == int64_t{1})) ||
+    (!(xal_parse_cg2_cpu_max("50000 100000\n") == int64_t{1})) ||
+    (!(xal_parse_cg2_cpu_max("200000 100000\n") == int64_t{2})) ||
+    (!(xal_parse_cg2_cpu_max("250000 100000\n") == int64_t{2})) ||
+    (!(xal_parse_cg2_cpu_max("100000 0\n") == int64_t{-1})) ||
+    (!(xal_parse_cg2_cpu_max(al_cat(huge, " 100000\n")) == int64_t{-1})) ||
+    (!(xal_parse_cg2_cpu_max(al_cat("100000 ", huge, "\n")) == int64_t{-1})) ||
+    (!(xal_parse_cg2_cpu_max("100000\n") == int64_t{-1})) ||
+    (!(xal_parse_cg2_cpu_max("100000 100000 extra\n") == int64_t{-1})) ||
+    (!(xal_parse_cg2_cpu_max("  \n") == int64_t{-1}))) {
+    return "cgroup-workers self-test: xal-parse-cg2-cpu-max edge-case check failed";
+  } else if ((!(xal_parse_cg1_cpu_quota("-1\n", "100000\n") == int64_t{-1})) ||
+    (!(xal_parse_cg1_cpu_quota("0\n", "100000\n") == int64_t{1})) ||
+    (!(xal_parse_cg1_cpu_quota("50000\n", "100000\n") == int64_t{1})) ||
+    (!(xal_parse_cg1_cpu_quota("300000\n", "100000\n") == int64_t{3})) ||
+    (!(xal_parse_cg1_cpu_quota("100000\n", "0\n") == int64_t{-1})) ||
+    (!(xal_parse_cg1_cpu_quota(al_cat(huge, "\n"), "100000\n") == int64_t{-1})) ||
+    (!(xal_parse_cg1_cpu_quota("", "100000\n") == int64_t{-1})) ||
+    (!(xal_parse_cg1_cpu_quota("100000\n", "") == int64_t{-1}))) {
+    return "cgroup-workers self-test: xal-parse-cg1-cpu-quota edge-case check failed";
+  } else if ((!(al_equal(xal_cg_sanitize_path("/"), ""))) ||
+    (!(al_equal(xal_cg_sanitize_path("/a/b/\r"), "/a/b"))) ||
+    (!al_is_null(xal_cg_sanitize_path("/a/../b"))) ||
+    (!al_is_null(xal_cg_sanitize_path("rel/path"))) ||
+    (!(al_equal(xal_cg_find_v2_path("0::/user.slice/x\n"), "/user.slice/x"))) ||
+    (!(al_equal(xal_cg_find_v1_path(cg1, "cpu"), "/dock/c1"))) ||
+    (!(al_equal(xal_cg_find_v1_path(cg1, "memory"), "/dock/m1")))) {
+    return "cgroup-workers self-test: cgroup path extraction or sanitization failed";
+  } else if ((!(xal_compute_default_workers(int64_t{166}, int64_t{158000000}, int64_t{-1}, int64_t{-1}) == int64_t{12})) ||
+    (!(xal_compute_default_workers(
+      int64_t{166},
+      int64_t{158000000},
+      int64_t{786432},
+      int64_t{-1}
+    ) == int64_t{4})) ||
+    (!(xal_compute_default_workers(int64_t{166}, int64_t{158000000}, int64_t{-1}, int64_t{1}) == int64_t{1})) ||
+    (!(xal_compute_default_workers(int64_t{166}, int64_t{158000000}, int64_t{-1}, int64_t{2}) == int64_t{2})) ||
+    (!(xal_compute_default_workers(int64_t{0}, int64_t{158000000}, int64_t{-1}, int64_t{1}) == int64_t{1})) ||
+    (!(xal_compute_default_workers(int64_t{166}, int64_t{-2}, int64_t{-1}, int64_t{-1}) == int64_t{12})) ||
+    (!(xal_compute_default_workers(int64_t{2}, int64_t{158000000}, int64_t{-1}, int64_t{8}) == int64_t{2})) ||
+    (dw < int64_t{1}) ||
+    (dw > int64_t{12})) {
+    return "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed";
   } else {
     return std::nullopt;
   }

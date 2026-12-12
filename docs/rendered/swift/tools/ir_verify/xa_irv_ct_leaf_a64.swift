@@ -890,8 +890,16 @@ func xclSelftestLoop(_ cases: Any?, _ n: Int64) -> Any? {
     }
 }
 
-/// Leaf auditor self-test entry used by `alien-ir-verify --self-test`.
+/// Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 func xclSelftest() -> Any? {
-    return xclSelftestLoop(xclUnitCases(), 0)
+    let jtblOk = (xcbDigits("1152921504606846975", 0, 0) == 1152921504606846975 &&
+        (xcbDigits("1152921504606846976", 0, 0)) == nil &&
+        (xcbDigits("2305843009213693953", 0, 0)) == nil &&
+        xcbJtblIdxs(([:].merging(["lmap": [:].merging([1: 10]) { _, new in new }]) { _, new in new }).merging(["jtbls": [("t", ["2305843009213693953"])]]) { _, new in new }) == "bad")
+    if !(jtblOk != nil) {
+        return (nil, "xcb-digits 61-bit overflow wraparound regression")
+    } else {
+        return xclSelftestLoop(xclUnitCases(), 0)
+    }
 }
 

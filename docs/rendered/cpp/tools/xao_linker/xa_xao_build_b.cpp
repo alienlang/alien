@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 125 fns, 0 structs | 35 effectful]
+// [Alien pure view (cpp) | 141 fns, 0 structs | 36 effectful]
 // effects: sys-exec=10, spawn=2
 
 #include <any>
@@ -927,7 +927,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     return acc;
   } else {
     const auto c = al_at(txt, i);
-    if (c == int64_t{10}) {
+    if ((c == int64_t{10}) || (c == int64_t{13})) {
       return acc;
     } else if ((c == int64_t{44}) || (c == int64_t{9}) || (c == int64_t{32})) {
       return xal_count_cpus_mask(txt, al_fx_add(i, int64_t{1}), n, acc);
@@ -942,46 +942,286 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Parse a non-negative ASCII integer from `txt[i..n)` after skipping spaces/tabs, returning -1 if absent.
+/// True when ASCII byte `c` is space, tab, LF, or CR.
 // local
-[[nodiscard]] int64_t xal_parse_mem_kb(std::string txt, int64_t i, int64_t n, int64_t acc, bool seen) {
+[[nodiscard]] bool xal_cg_ws_p(int64_t c) {
+  return ((c == int64_t{32}) || (c == int64_t{9}) || (c == int64_t{10}) || (c == int64_t{13}));
+}
+
+/// Advance `i` past ASCII spaces and tabs in `txt[i..n)`.
+// local
+[[nodiscard]] int64_t xal_cg_skip_hws(std::string txt, int64_t i, int64_t n) {
+  if ((i < n) && ((al_at(txt, i) == int64_t{32}) || (al_at(txt, i) == int64_t{9}))) {
+    return xal_cg_skip_hws(txt, al_fx_add(i, int64_t{1}), n);
+  } else {
+    return i;
+  }
+}
+
+/// Advance `i` past ASCII whitespace (space, tab, LF, CR) in `txt[i..n)`.
+// local
+[[nodiscard]] int64_t xal_cg_skip_ws(std::string txt, int64_t i, int64_t n) {
+  if ((i < n) && xal_cg_ws_p(al_at(txt, i))) {
+    return xal_cg_skip_ws(txt, al_fx_add(i, int64_t{1}), n);
+  } else {
+    return i;
+  }
+}
+
+/// True when `txt[i..n)` holds only ASCII whitespace (rejecting malformed trailing tokens).
+// local
+[[nodiscard]] bool xal_cg_trailing_ws_p(std::string txt, int64_t i, int64_t n) {
+  return (xal_cg_skip_ws(txt, i, n) >= n);
+}
+
+/// Overflow-safe non-negative ASCII integer token parser returning `(cons val end-idx)`.
+/// Returns `val >= 0` for exact values <= 10^16, `-2` for valid integers > 10^16 (no 61-bit wrap or BigInt), and `-1` if malformed.
+[[nodiscard]] std::pair<int64_t, int64_t> xal_parse_u60_tok(std::string txt, int64_t i, int64_t n, int64_t acc, bool seen, bool ov) {
   if (i >= n) {
-    if (seen) {
-      return acc;
+    return std::pair<int64_t, int64_t>{[&]() -> AlVal {
+      if (seen) {
+        if (ov) {
+          return int64_t{-2};
+        } else {
+          return acc;
+        }
+      } else {
+        return int64_t{-1};
+      }
+    }(), i};
+  } else {
+    const auto c = al_at(txt, i);
+    if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+      if (ov || (acc > int64_t{10000000000000000LL})) {
+        return xal_parse_u60_tok(txt, al_fx_add(i, int64_t{1}), n, acc, true, true);
+      } else {
+        return xal_parse_u60_tok(
+          txt,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48})),
+          true,
+          false
+        );
+      }
+    } else if (xal_cg_ws_p(c)) {
+      return std::pair<int64_t, int64_t>{[&]() -> AlVal {
+        if (seen) {
+          if (ov) {
+            return int64_t{-2};
+          } else {
+            return acc;
+          }
+        } else {
+          return int64_t{-1};
+        }
+      }(), i};
+    } else {
+      return std::pair<int64_t, int64_t>{int64_t{-1}, i};
+    }
+  }
+}
+
+/// Parse one cgroup memory limit file (`memory.max` or `memory.limit_in_bytes`) as exact bytes (`>= 0`),
+/// `-2` for valid overflow/unlimited values (> 10^16 bytes), or `-1` for `max`, empty, or malformed text.
+[[nodiscard]] int64_t xal_parse_cg_mem_bytes(std::string txt) {
+  const auto n = al_len(txt);
+  const auto i0 = xal_cg_skip_ws(txt, int64_t{0}, n);
+  if (i0 >= n) {
+    return int64_t{-1};
+  } else {
+    const auto pr = xal_parse_u60_tok(txt, i0, n, int64_t{0}, false, false);
+    const auto v = al_head(pr);
+    if ((!(v == int64_t{-1})) && xal_cg_trailing_ws_p(txt, al_tail(pr), n)) {
+      return v;
     } else {
       return int64_t{-1};
     }
+  }
+}
+
+/// Parse cgroup v2 `cpu.max` (`"<quota|max> <period>"`) into effective integer CPU count `>= 1`, or `-1` if unlimited/invalid.
+/// Clamps zero or fractional (< 1 CPU) quotas to `1` and rejects period `<= 0` without dividing by zero.
+[[nodiscard]] int64_t xal_parse_cg2_cpu_max(std::string txt) {
+  const auto n = al_len(txt);
+  const auto i0 = xal_cg_skip_ws(txt, int64_t{0}, n);
+  if (i0 >= n) {
+    return int64_t{-1};
+  } else if ((al_fx_add(i0, int64_t{3}) <= n) &&
+    al_string_eq_at(txt, i0, "max") &&
+    ((al_fx_add(i0, int64_t{3}) == n) || xal_cg_ws_p(al_at(txt, al_fx_add(i0, int64_t{3}))))) {
+    return int64_t{-1};
   } else {
-    const auto c = al_at(txt, i);
-    if ((!seen) && ((c == int64_t{32}) || (c == int64_t{9}))) {
-      return xal_parse_mem_kb(txt, al_fx_add(i, int64_t{1}), n, acc, false);
-    } else if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return xal_parse_mem_kb(
-        txt,
-        al_fx_add(i, int64_t{1}),
-        n,
-        al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48})),
-        true
-      );
+    const auto qr = xal_parse_u60_tok(txt, i0, n, int64_t{0}, false, false);
+    const auto qv = al_head(qr);
+    const auto i1 = al_tail(qr);
+    const auto i2 = xal_cg_skip_hws(txt, i1, n);
+    if ((qv == int64_t{-1}) || (i2 == i1) || (i2 >= n)) {
+      return int64_t{-1};
     } else {
-      if (seen) {
-        return acc;
-      } else {
+      const auto pr = xal_parse_u60_tok(txt, i2, n, int64_t{0}, false, false);
+      const auto pv = al_head(pr);
+      if ((pv <= int64_t{0}) || (!(xal_cg_trailing_ws_p(txt, al_tail(pr), n)))) {
         return int64_t{-1};
+      } else if (qv == int64_t{-2}) {
+        return int64_t{-1};
+      } else {
+        const auto cpus = al_fx_div(qv, pv);
+        if (cpus < int64_t{1}) {
+          return int64_t{1};
+        } else {
+          return cpus;
+        }
       }
     }
   }
 }
 
-/// Read one cgroup v2 limit file (`memory.max`) as a byte count, or -1 for `max`, a missing file or bad text.
+/// Parse cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` texts into effective CPU count `>= 1`, or `-1` if unlimited/invalid.
+/// Treats negative quotas (e.g. `-1`) and huge overflows as unlimited, clamps `0`/fractional quotas to `1`, and guards `period <= 0`.
+[[nodiscard]] int64_t xal_parse_cg1_cpu_quota(std::string qtxt, std::string ptxt) {
+  const auto qn = al_len(qtxt);
+  const auto qi = xal_cg_skip_ws(qtxt, int64_t{0}, qn);
+  const auto pn = al_len(ptxt);
+  const auto pi = xal_cg_skip_ws(ptxt, int64_t{0}, pn);
+  if ((qi >= qn) || (pi >= pn)) {
+    return int64_t{-1};
+  } else if (al_at(qtxt, qi) == int64_t{45}) {
+    return int64_t{-1};
+  } else {
+    const auto qr = xal_parse_u60_tok(qtxt, qi, qn, int64_t{0}, false, false);
+    const auto qv = al_head(qr);
+    const auto pr = xal_parse_u60_tok(ptxt, pi, pn, int64_t{0}, false, false);
+    const auto pv = al_head(pr);
+    if ((qv == int64_t{-1}) ||
+      (qv == int64_t{-2}) ||
+      (!(xal_cg_trailing_ws_p(qtxt, al_tail(qr), qn)))) {
+      return int64_t{-1};
+    } else if ((pv <= int64_t{0}) || (!(xal_cg_trailing_ws_p(ptxt, al_tail(pr), pn)))) {
+      return int64_t{-1};
+    } else {
+      const auto cpus = al_fx_div(qv, pv);
+      if (cpus < int64_t{1}) {
+        return int64_t{1};
+      } else {
+        return cpus;
+      }
+    }
+  }
+}
+
+/// Trim trailing CR and `/` bytes from a cgroup relative path slice.
+// local
+[[nodiscard]] int64_t xal_cg_trim_end(std::string s, int64_t e) {
+  if ((e > int64_t{0}) &&
+    ((al_at(s, al_fx_sub(e, int64_t{1})) == int64_t{13}) ||
+      (al_at(s, al_fx_sub(e, int64_t{1})) == int64_t{47}))) {
+    return xal_cg_trim_end(s, al_fx_sub(e, int64_t{1}));
+  } else {
+    return e;
+  }
+}
+
+/// Sanitize a relative cgroup path from `/proc/self/cgroup` into `""` (root) or `"/..."`, returning nil on traversal/NUL.
+[[nodiscard]] std::optional<std::string> xal_cg_sanitize_path(std::string raw) {
+  const auto e = xal_cg_trim_end(raw, al_len(raw));
+  const auto p = al_sub(raw, int64_t{0}, e);
+  if (e == int64_t{0}) {
+    return "";
+  } else if (!(al_at_c<0>(p) == int64_t{47})) {
+    return std::nullopt;
+  } else if (al_bytes_find_byte(p, int64_t{0}, int64_t{0}) >= int64_t{0}) {
+    return std::nullopt;
+  } else if (al_equal(p, "/..") ||
+    (al_string_find(p, "/../", int64_t{0}) >= int64_t{0}) ||
+    ((e >= int64_t{3}) && al_string_eq_at(p, al_fx_sub(e, int64_t{3}), "/.."))) {
+    return std::nullopt;
+  } else {
+    return p;
+  }
+}
+
+/// True when comma-separated cgroup v1 controller list `ctrls[i..n)` contains an exact match for `want`.
+// local
+[[nodiscard]] bool xal_cg_ctrl_has_p(std::string ctrls, int64_t i, int64_t n, std::string want) {
+  if (i >= n) {
+    return false;
+  } else {
+    const auto cm = al_bytes_find_byte(ctrls, i, int64_t{44});
+    const auto end = al_if((cm < int64_t{0}), [&]() { return n; }, [&]() { return cm; });
+    if ((al_fx_sub(end, i) == al_len(want)) && al_string_eq_at(ctrls, i, want)) {
+      return true;
+    } else if (cm < int64_t{0}) {
+      return false;
+    } else {
+      return xal_cg_ctrl_has_p(ctrls, al_fx_add(cm, int64_t{1}), n, want);
+    }
+  }
+}
+
+/// Extract the sanitized cgroup v2 (`0::`) relative path from `/proc/self/cgroup` text, or nil if absent/invalid.
+[[nodiscard]] std::optional<std::string> xal_cg_find_v2_path(std::string txt) {
+  const auto pos = [&]() -> AlVal {
+    if (al_string_eq_at(txt, int64_t{0}, "0::")) {
+      return int64_t{0};
+    } else {
+      const auto p = al_string_find(txt, "\n0::", int64_t{0});
+      if (p < int64_t{0}) {
+        return int64_t{-1};
+      } else {
+        return al_fx_add(p, int64_t{1});
+      }
+    }
+  }();
+  if (pos < int64_t{0}) {
+    return std::nullopt;
+  } else {
+    const auto st = al_fx_add(pos, int64_t{3});
+    const auto nl = al_bytes_find_byte(txt, st, int64_t{10});
+    return xal_cg_sanitize_path(al_sub(txt, st, al_if((nl < int64_t{0}), [&]() { return al_len(txt); }, [&]() { return nl; })));
+  }
+}
+
+/// Scan `/proc/self/cgroup` lines `i..n` for a cgroup v1 hierarchy line naming controller `ctrl`, returning its sanitized path or nil.
+[[nodiscard]] std::optional<std::string> xal_cg_find_v1_path_loop(std::string txt, int64_t i, int64_t n, std::string ctrl) {
+  if (i >= n) {
+    return std::nullopt;
+  } else {
+    const auto nl = al_bytes_find_byte(txt, i, int64_t{10});
+    const auto le = al_if((nl < int64_t{0}), [&]() { return n; }, [&]() { return nl; });
+    const auto nxt = al_if((nl < int64_t{0}), [&]() { return n; }, [&]() { return al_fx_add(nl, int64_t{1}); });
+    const auto c1 = al_bytes_find_byte(txt, i, int64_t{58});
+    const auto c2 = (((c1 > i) && (c1 < le)) ? al_bytes_find_byte(txt, al_fx_add(c1, int64_t{1}), int64_t{58}) : int64_t{-1});
+    if ((c2 > c1) &&
+      (c2 < le) &&
+      (!((al_fx_sub(c1, i) == int64_t{1}) && (al_at(txt, i) == int64_t{48}))) &&
+      xal_cg_ctrl_has_p(txt, al_fx_add(c1, int64_t{1}), c2, ctrl)) {
+      return xal_cg_sanitize_path(al_sub(txt, al_fx_add(c2, int64_t{1}), le));
+    } else {
+      return xal_cg_find_v1_path_loop(txt, nxt, n, ctrl);
+    }
+  }
+}
+
+/// Extract the sanitized cgroup v1 relative path for controller `ctrl` from `/proc/self/cgroup` text, or nil if absent.
+[[nodiscard]] std::optional<std::string> xal_cg_find_v1_path(std::string txt, std::string ctrl) {
+  return xal_cg_find_v1_path_loop(txt, int64_t{0}, al_len(txt), ctrl);
+}
+
+/// Read one cgroup memory limit file as exact bytes (`>= 0`), or `-1` for `max`, overflow (> 10^16 B), missing, or bad text.
 // local
 // effects: (!fs-ro !try)
-[[nodiscard]] int64_t xal_cg_read_limit(std::string path) {
+[[nodiscard]] int64_t xal_cg_read_mem_limit(std::string path) {
   const auto r = al_try([=]() -> AlVal {
     return al_read_file(path);
   });
   if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r))) {
-    return xal_parse_mem_kb(al_at_c<1>(r), int64_t{0}, al_len(al_at_c<1>(r)), int64_t{0}, false);
+    const auto v = xal_parse_cg_mem_bytes(al_at_c<1>(r));
+    if (v >= int64_t{0}) {
+      return v;
+    } else {
+      return int64_t{-1};
+    }
   } else {
     return int64_t{-1};
   }
@@ -998,108 +1238,195 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Smallest cgroup v2 `memory.max` from `cg` up to the hierarchy root (levels without a limit are skipped), or -1.
+/// Smallest finite cgroup memory limit (`base + cg + "/" + fname`) from `cg` up to root, or `-1`.
 // local
 // effects: (!fs-ro !try)
-[[nodiscard]] int64_t xal_cg_mem_walk(std::string cg, int64_t best) {
-  const auto v = xal_cg_read_limit(al_cat("/sys/fs/cgroup", cg, "/memory.max"));
+[[nodiscard]] int64_t xal_cg_mem_walk(std::string base, std::string cg, std::string fname, int64_t best) {
+  const auto v = xal_cg_read_mem_limit(al_cat(base, cg, "/", fname));
   const auto nb = al_if(((v >= int64_t{0}) && ((best < int64_t{0}) || (v < best))), [&]() { return v; }, [&]() { return best; });
   if (al_equal(cg, "")) {
     return nb;
   } else {
-    return xal_cg_mem_walk(xal_cg_parent(cg), nb);
+    return xal_cg_mem_walk(base, xal_cg_parent(cg), fname, nb);
   }
 }
 
-/// Effective cgroup v2 memory limit of this process in KiB (the `0::` line of `/proc/self/cgroup`), or -1 if none.
+/// Smallest finite cgroup v2 `cpu.max` CPU count (`>= 1`) from `cg` up to root, or `-1`.
 // local
 // effects: (!fs-ro !try)
-[[nodiscard]] int64_t xal_cg_mem_limit_kb() {
+[[nodiscard]] int64_t xal_cg2_cpu_walk(std::string cg, int64_t best) {
+  const auto r = al_try([=]() -> AlVal {
+    return al_read_file(al_cat("/sys/fs/cgroup", cg, "/cpu.max"));
+  });
+  const auto v = al_if((al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r))), [&]() { return xal_parse_cg2_cpu_max(al_at_c<1>(r)); }, [&]() { return int64_t{-1}; });
+  const auto nb = al_if(((v >= int64_t{1}) && ((best < int64_t{1}) || (v < best))), [&]() { return v; }, [&]() { return best; });
+  if (al_equal(cg, "")) {
+    return nb;
+  } else {
+    return xal_cg2_cpu_walk(xal_cg_parent(cg), nb);
+  }
+}
+
+/// Smallest finite cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` CPU count (`>= 1`) from `cg` up to root, or `-1`.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] int64_t xal_cg1_cpu_walk(std::string base, std::string cg, int64_t best) {
+  const auto rq = al_try([=]() -> AlVal {
+    return al_read_file(al_cat(base, cg, "/cpu.cfs_quota_us"));
+  });
+  const auto rp = [&]() -> AlVal {
+    if (al_eq(al_at_c<0>(rq), al_sym("ok")) && al_is_str(al_at_c<1>(rq))) {
+      return al_try([=]() -> AlVal {
+        return al_read_file(al_cat(base, cg, "/cpu.cfs_period_us"));
+      });
+    } else {
+      return std::vector<AlVal>{al_sym("err"), ""};
+    }
+  }();
+  const auto v = [&]() -> AlVal {
+    if (al_eq(al_at_c<0>(rq), al_sym("ok")) &&
+      al_is_str(al_at_c<1>(rq)) &&
+      al_eq(al_at_c<0>(rp), al_sym("ok")) &&
+      al_is_str(al_at_c<1>(rp))) {
+      return xal_parse_cg1_cpu_quota(al_at_c<1>(rq), al_at_c<1>(rp));
+    } else {
+      return int64_t{-1};
+    }
+  }();
+  const auto nb = al_if(((v >= int64_t{1}) && ((best < int64_t{1}) || (v < best))), [&]() { return v; }, [&]() { return best; });
+  if (al_equal(cg, "")) {
+    return nb;
+  } else {
+    return xal_cg1_cpu_walk(base, xal_cg_parent(cg), nb);
+  }
+}
+
+/// Effective `(cons mem-kb cpu-quota)` from cgroup v2 (`memory.max`, `cpu.max`) with cgroup v1 fallback, or `(-1 . -1)`.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] std::pair<int64_t, int64_t> xal_cg_limits() {
   const auto r = al_try([=]() -> AlVal {
     return al_read_file("/proc/self/cgroup");
   });
   if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
-    return int64_t{-1};
+    return std::pair<int64_t, int64_t>{int64_t{-1}, int64_t{-1}};
   } else {
     const auto txt = al_at_c<1>(r);
-    const auto pos = [&]() -> AlVal {
-      if (al_string_eq_at(txt, int64_t{0}, "0::")) {
-        return int64_t{0};
+    const auto v2 = xal_cg_find_v2_path(txt);
+    const auto m2 = al_if(al_is_null(v2), [&]() { return int64_t{-1}; }, [&]() { return xal_cg_mem_walk("/sys/fs/cgroup", (*v2), "memory.max", int64_t{-1}); });
+    const auto c2 = al_if(al_is_null(v2), [&]() { return int64_t{-1}; }, [&]() { return xal_cg2_cpu_walk((*v2), int64_t{-1}); });
+    const auto m1 = [&]() -> AlVal {
+      if (m2 >= int64_t{0}) {
+        return m2;
       } else {
-        const auto p = al_string_find(txt, "\n0::", int64_t{0});
-        if (p < int64_t{0}) {
+        const auto mp = xal_cg_find_v1_path(txt, "memory");
+        if (al_is_null(mp)) {
           return int64_t{-1};
         } else {
-          return al_fx_add(p, int64_t{1});
+          return xal_cg_mem_walk("/sys/fs/cgroup/memory", (*mp), "memory.limit_in_bytes", int64_t{-1});
         }
       }
     }();
-    if (pos < int64_t{0}) {
+    const auto c1 = [&]() -> AlVal {
+      if (c2 >= int64_t{1}) {
+        return c2;
+      } else {
+        const auto cp = xal_cg_find_v1_path(txt, "cpu");
+        if (al_is_null(cp)) {
+          return int64_t{-1};
+        } else {
+          const auto q0 = xal_cg1_cpu_walk("/sys/fs/cgroup/cpu", (*cp), int64_t{-1});
+          if (q0 >= int64_t{1}) {
+            return q0;
+          } else {
+            return xal_cg1_cpu_walk("/sys/fs/cgroup/cpu,cpuacct", (*cp), int64_t{-1});
+          }
+        }
+      }
+    }();
+    return std::pair<int64_t, int64_t>{al_if((m1 < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return al_fx_div(m1, int64_t{1024}); }), c1};
+  }
+}
+
+/// Return the byte offset right after line-anchored `key` in `txt` (at offset 0 or after `\n`), or `-1`.
+// local
+[[nodiscard]] int64_t xal_find_line_val_pos(std::string txt, std::string key) {
+  if (al_string_eq_at(txt, int64_t{0}, key)) {
+    return al_len(key);
+  } else {
+    const auto p = al_string_find(txt, al_cat("\n", key), int64_t{0});
+    if (p < int64_t{0}) {
       return int64_t{-1};
     } else {
-      const auto st = al_fx_add(pos, int64_t{3});
-      const auto nl = al_bytes_find_byte(txt, st, int64_t{10});
-      const auto raw = al_sub(txt, st, al_if((nl < int64_t{0}), [&]() { return al_len(txt); }, [&]() { return nl; }));
-      const auto lim = xal_cg_mem_walk((al_equal(raw, "/") ? al_str("") : al_str(raw)), int64_t{-1});
-      if (lim < int64_t{0}) {
-        return int64_t{-1};
+      return al_fx_add(al_fx_add(p, int64_t{1}), al_len(key));
+    }
+  }
+}
+
+/// Pure worker-count computation combining CPU affinity (`ncpu`), host `MemAvailable:` KiB (`avail-kb`, `-2` = >10^16, `-1` = unknown),
+/// cgroup memory KiB (`cg-mem-kb`, `-1` = none), and cgroup CPU quota (`cg-cpu`, `-1` = none); always returns `1..12`.
+[[nodiscard]] int64_t xal_compute_default_workers(int64_t ncpu, int64_t avail_kb, int64_t cg_mem_kb, int64_t cg_cpu) {
+  const auto eff_mem = [&]() -> AlVal {
+    if (cg_mem_kb >= int64_t{0}) {
+      if ((avail_kb == int64_t{-1}) || (avail_kb == int64_t{-2}) || (cg_mem_kb < avail_kb)) {
+        return cg_mem_kb;
       } else {
-        return al_fx_div(lim, int64_t{1024});
+        return avail_kb;
       }
-    }
-  }
-}
-
-/// Return the default worker ceiling from the smaller of `/proc/meminfo` `MemAvailable:` and the cgroup v2
-/// `memory.max` limit (12 when >= 16 GiB, else 4), so a memory-capped container never gets more than the old default.
-// local
-// effects: (!fs-ro !try)
-[[nodiscard]] int64_t xal_default_worker_cap() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_read_file("/proc/meminfo");
-  });
-  if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
-    return int64_t{4};
-  } else {
-    const auto txt = al_at_c<1>(r);
-    const auto pos = al_string_find(txt, "\nMemAvailable:", int64_t{0});
-    const auto avail = al_if((pos < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return xal_parse_mem_kb(txt, al_fx_add(pos, int64_t{14}), al_len(txt), int64_t{0}, false); });
-    const auto cg = xal_cg_mem_limit_kb();
-    const auto eff = al_if(((cg >= int64_t{0}) && ((avail < int64_t{0}) || (cg < avail))), [&]() { return cg; }, [&]() { return avail; });
-    if (eff >= int64_t{16777216}) {
-      return int64_t{12};
     } else {
-      return int64_t{4};
+      return avail_kb;
     }
+  }();
+  const auto cap = (((eff_mem == int64_t{-2}) || (eff_mem >= int64_t{16777216})) ? int64_t{12} : int64_t{4});
+  const auto base_cpu = ((ncpu <= int64_t{0}) ? int64_t{4} : ncpu);
+  const auto eff_cpu = al_if(((cg_cpu >= int64_t{1}) && (cg_cpu < base_cpu)), [&]() { return cg_cpu; }, [&]() { return base_cpu; });
+  const auto res = al_if((eff_cpu > cap), [&]() { return cap; }, [&]() { return eff_cpu; });
+  if (res < int64_t{1}) {
+    return int64_t{1};
+  } else {
+    return res;
   }
 }
 
-/// Auto-scale default `--workers 0` from Linux `/proc/self/status` `Cpus_allowed:` and the memory ceiling, clamped to
-/// `1..12` with >= 16 GiB available (host and cgroup) or `1..4` otherwise (fallback `4`).
+/// Auto-scale default `--workers 0` from `/proc/self/status` `Cpus_allowed:`, `/proc/meminfo` `MemAvailable:`,
+/// and cgroup v2/v1 CPU & memory limits; always clamped to `1..12` (or `1..4` under < 16 GiB).
 // effects: (!fs-ro !try)
 [[nodiscard]] int64_t xal_default_workers() {
-  const auto r = al_try([=]() -> AlVal {
+  const auto rs = al_try([=]() -> AlVal {
     return al_read_file("/proc/self/status");
   });
-  if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
-    return int64_t{4};
-  } else {
-    const auto txt = al_at_c<1>(r);
-    const auto pos = al_string_find(txt, "\nCpus_allowed:\t", int64_t{0});
-    if (pos < int64_t{0}) {
-      return int64_t{4};
-    } else {
-      const auto ncpu = xal_count_cpus_mask(txt, al_fx_add(pos, int64_t{15}), al_len(txt), int64_t{0});
-      const auto cap = xal_default_worker_cap();
-      if (ncpu <= int64_t{0}) {
-        return int64_t{4};
-      } else if (ncpu > cap) {
-        return cap;
+  const auto ncpu = [&]() -> AlVal {
+    if (al_eq(al_at_c<0>(rs), al_sym("ok")) && al_is_str(al_at_c<1>(rs))) {
+      const auto txt = al_at_c<1>(rs);
+      const auto pos = xal_find_line_val_pos(txt, "Cpus_allowed:");
+      if (pos < int64_t{0}) {
+        return int64_t{0};
       } else {
-        return ncpu;
+        return xal_count_cpus_mask(txt, pos, al_len(txt), int64_t{0});
       }
+    } else {
+      return int64_t{0};
     }
-  }
+  }();
+  const auto rm = al_try([=]() -> AlVal {
+    return al_read_file("/proc/meminfo");
+  });
+  const auto avail = [&]() -> AlVal {
+    if (al_eq(al_at_c<0>(rm), al_sym("ok")) && al_is_str(al_at_c<1>(rm))) {
+      const auto txt = al_at_c<1>(rm);
+      const auto pos = xal_find_line_val_pos(txt, "MemAvailable:");
+      if (pos < int64_t{0}) {
+        return int64_t{-1};
+      } else {
+        const auto st = xal_cg_skip_hws(txt, pos, al_len(txt));
+        return al_head(xal_parse_u60_tok(txt, st, al_len(txt), int64_t{0}, false, false));
+      }
+    } else {
+      return int64_t{-1};
+    }
+  }();
+  const auto cg = xal_cg_limits();
+  return xal_compute_default_workers(ncpu, avail, al_head(cg), al_tail(cg));
 }
 
 /// Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly.

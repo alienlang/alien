@@ -1676,8 +1676,8 @@ export function xaeMacReservedP(hn: unknown): unknown {
   );
 }
 
-/** Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed. */
-export function xaeMacMgidLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+/** Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow. */
+export function xaeMacMgidLoop(s: string, i: bigint, n: bigint, acc: bigint): bigint {
   if ((i >= n)) {
     return -1n;
   } else {
@@ -1689,7 +1689,12 @@ export function xaeMacMgidLoop(s: unknown, i: unknown, n: unknown, acc: unknown)
         return -1n;
       }
     } else if (((c >= 48n) && (c <= 57n))) {
-      return xaeMacMgidLoop(s, al_wrap((i + 1n)), n, ((acc * 10n) + al_wrap((c - 48n))));
+      const d = al_wrap((c - 48n));
+      if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+        return -1n;
+      } else {
+        return xaeMacMgidLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+      }
     } else {
       return -1n;
     }
@@ -2148,24 +2153,9 @@ export function xaeMacRwGs(form: unknown, inQq: unknown, depth: unknown): unknow
   }
 }
 
-/** Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs. */
-export function xaeMacParseMgId(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return -1n;
-  } else {
-    const c = al_at(s, i);
-    if ((c === 95n)) {
-      if ((i > 5n)) {
-        return acc;
-      } else {
-        return -1n;
-      }
-    } else if (((c >= 48n) && (c <= 57n))) {
-      return xaeMacParseMgId(s, al_wrap((i + 1n)), n, ((acc * 10n) + al_wrap((c - 48n))));
-    } else {
-      return -1n;
-    }
-  }
+/** Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow. */
+export function xaeMacParseMgId(s: string, i: bigint, n: bigint, acc: bigint): bigint {
+  return xaeMacMgidLoop(s, i, n, acc);
 }
 
 /** Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body. */

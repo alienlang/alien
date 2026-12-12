@@ -705,7 +705,7 @@ enum AcrH3 {
         }
     }
 
-    /// Parse a three-digit :status value, or -1.
+    /// Parse a three-digit :status value in 100..599, or -1.
     private static func parseStatus(_ s: String) -> Int64 {
         if !(Int64(s.count) == 3) {
             return -1
@@ -713,7 +713,7 @@ enum AcrH3 {
             let a = byte(s, 0) - 48
             let b = byte(s, 1) - 48
             let c = byte(s, 2) - 48
-            if (a < 1 || a > 9 || b < 0 || b > 9 || c < 0 || c > 9) {
+            if (a < 1 || a > 5 || b < 0 || b > 9 || c < 0 || c > 9) {
                 return -1
             } else {
                 return (a * 100) + ((b * 10) + c)

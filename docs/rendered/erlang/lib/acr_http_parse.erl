@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 147 fns, 4 structs | 37 effectful]
+% [Alien pure view (erlang) | 149 fns, 4 structs | 39 effectful]
 -module(acr_http_parse).
 -export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, http_intern_method/1, http_no_ctl_p/3, http_trim_left/3, http_trim_right/3, http_common_prefix_len/4, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_trailers_dl/3, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, try_delta_step/5, repeat_http_request/3, make_prev_req/2, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3, status_no_body_p/1, status_interim_p/1, valid_http_status/1, headers_closes_conn_p/1, hdrs_closes_conn_p/1, canonical_content_type_line/1, format_simple_response/6, format_http_response_parts/5, strip_framing_loop/2, copy_str_headers/3, stream_head_wire/5]).
 -export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0, deltamemo/0, httprespheaders/0]).
@@ -1273,8 +1273,49 @@ request_host_ok_p(Version, Method, Path, Headers) ->
             end
     end.
 
-%% Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
-%% to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+%% Gather loop for read-header-range: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n\r\n".
+% local
+% !caps: !io
+% -spec read_header_range_gather(integer(), list(string()), integer(), string(), integer(), integer()) -> {atom(), string(), integer(), integer()}.
+read_header_range_gather(Fd, Parts, Pending, Tail, MaxBytes, TimeoutMs) ->
+    case (Pending >= al_wrap((MaxBytes + 4))) of
+        true -> al_vec(['too-large', "header too large", 0, 0]);
+        false ->
+            Rem = al_wrap((al_wrap((MaxBytes + 4)) - Pending)),
+            Want = case (Rem < 4096) of
+                true -> Rem;
+                false -> 4096
+            end,
+            Chunk = acr_net:acr_tcp_read_opt(Fd, Want, TimeoutMs),
+            case (Chunk =:= nil orelse Chunk =:= []) of
+                true -> al_vec([timeout, "header read timeout", 0, 0]);
+                false -> case (al_len(Chunk) =:= 0) of
+                    true -> case (Pending =:= 0) of
+                        true -> al_vec([eof, "clean eof", 0, 0]);
+                        false -> al_vec(['eof-partial', "unexpected eof in headers", 0, 0])
+                    end;
+                    false -> Probe = case (al_len(Tail) =:= 0) of
+                        true -> Chunk;
+                        false -> (Tail ++ Chunk)
+                    end,
+                    K = string_find(Probe, "\r\n\r\n", 0),
+                    NextParts = al_cons(Chunk, Parts),
+                    NextPending = al_wrap((Pending + al_len(Chunk))),
+                    case (K >= 0) of
+                        true ->
+                            Idx = al_wrap((al_wrap((Pending - al_len(Tail))) + K)),
+                            case (Idx > MaxBytes) of
+                                true -> al_vec(['too-large', "header too large", 0, 0]);
+                                false -> al_vec([ok, dl_join(NextParts), Idx, 0])
+                            end;
+                        false -> read_header_range_gather(Fd, NextParts, NextPending, tls_tail(Probe, 3), MaxBytes, TimeoutMs)
+                    end
+                end
+            end
+    end.
+
+%% Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
+%% linearly via chunk lists and join once when "\r\n\r\n" arrives.
 % local
 % !caps: !io
 % -spec read_header_range(integer(), string(), integer(), integer(), integer(), integer()) -> {atom(), string(), integer(), integer()}.
@@ -1292,32 +1333,13 @@ read_header_range(Fd, Buf, Start, MaxBytes, TimeoutMs, ScanFrom) ->
         end;
         false -> case (Pending >= al_wrap((MaxBytes + 4))) of
             true -> al_vec(['too-large', "header too large", 0, 0]);
-            false -> Rem = al_wrap((al_wrap((MaxBytes + 4)) - Pending)),
-            Want = case (Rem < 4096) of
-                true -> Rem;
-                false -> 4096
-            end,
-            Chunk = acr_net:acr_tcp_read_opt(Fd, Want, TimeoutMs),
-            case (Chunk =:= nil orelse Chunk =:= []) of
-                true -> al_vec([timeout, "header read timeout", 0, 0]);
-                false -> case (al_len(Chunk) =:= 0) of
-                    true -> case (Pending =:= 0) of
-                        true -> al_vec([eof, "clean eof", 0, 0]);
-                        false -> al_vec(['eof-partial', "unexpected eof in headers", 0, 0])
-                    end;
-                    false -> case (Pending =:= 0) of
-                        true -> read_header_range(Fd, Chunk, 0, MaxBytes, TimeoutMs, 0);
-                        false -> NextBuf = (case (Start =:= 0) of
-    true -> Buf;
-    false -> al_sub(Buf, Start, Blen)
-end ++ Chunk),
-                        NextScan = case (Pending > 3) of
-                            true -> al_wrap((Pending - 3));
-                            false -> 0
-                        end,
-                        read_header_range(Fd, NextBuf, 0, MaxBytes, TimeoutMs, NextScan)
-                    end
-                end
+            false -> case (Pending =:= 0) of
+                true -> read_header_range_gather(Fd, nil, 0, "", MaxBytes, TimeoutMs);
+                false -> Head = case (Start =:= 0) of
+                    true -> Buf;
+                    false -> al_sub(Buf, Start, Blen)
+                end,
+                read_header_range_gather(Fd, [Head], Pending, tls_tail(Head, 3), MaxBytes, TimeoutMs)
             end
         end
     end.
@@ -1380,6 +1402,44 @@ read_exact_body(Fd, Buf, Want, TimeoutMs) ->
         end
     end.
 
+%% Gather loop for read-line-crlf: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n".
+% local
+% !caps: !io
+% -spec read_line_crlf_gather(integer(), list(string()), integer(), string(), integer(), integer()) -> rdres().
+read_line_crlf_gather(Fd, Parts, Total, Tail, MaxLine, TimeoutMs) ->
+    case (Total >= al_wrap((MaxLine + 2))) of
+        true -> al_vec([err, "line too long", ""]);
+        false ->
+            Rem = al_wrap((al_wrap((MaxLine + 2)) - Total)),
+            Want = case (Rem < 1024) of
+                true -> Rem;
+                false -> 1024
+            end,
+            Chunk = acr_net:acr_tcp_read_opt(Fd, Want, TimeoutMs),
+            case ((Chunk =:= nil orelse Chunk =:= []) orelse (al_len(Chunk) =:= 0)) of
+                true -> al_vec([err, "unexpected eof or timeout reading line", ""]);
+                false ->
+                    Probe = case (al_len(Tail) =:= 0) of
+                        true -> Chunk;
+                        false -> (Tail ++ Chunk)
+                    end,
+                    K = string_find(Probe, "\r\n", 0),
+                    NextParts = al_cons(Chunk, Parts),
+                    NextTotal = al_wrap((Total + al_len(Chunk))),
+                    case (K >= 0) of
+                        true ->
+                            Idx = al_wrap((al_wrap((Total - al_len(Tail))) + K)),
+                            case (Idx > MaxLine) of
+                                true -> al_vec([err, "line too long", ""]);
+                                false ->
+                                    Joined = dl_join(NextParts),
+                                    al_vec([ok, al_sub(Joined, 0, Idx), al_sub(Joined, al_wrap((Idx + 2)), al_len(Joined))])
+                            end;
+                        false -> read_line_crlf_gather(Fd, NextParts, NextTotal, tls_tail(Probe, 1), MaxLine, TimeoutMs)
+                    end
+            end
+    end.
+
 %% Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
 % local
 % !caps: !io
@@ -1396,26 +1456,10 @@ read_line_crlf(Fd, Buf, MaxLine, TimeoutMs, ScanFrom) ->
             Blen = al_len(Buf),
             case (Blen >= al_wrap((MaxLine + 2))) of
                 true -> al_vec([err, "line too long", ""]);
-                false ->
-                    Rem = al_wrap((al_wrap((MaxLine + 2)) - Blen)),
-                    Want = case (Rem < 1024) of
-                        true -> Rem;
-                        false -> 1024
-                    end,
-                    Chunk = acr_net:acr_tcp_read_opt(Fd, Want, TimeoutMs),
-                    case ((Chunk =:= nil orelse Chunk =:= []) orelse (al_len(Chunk) =:= 0)) of
-                        true -> al_vec([err, "unexpected eof or timeout reading line", ""]);
-                        false ->
-                            NextBuf = case (Blen =:= 0) of
-                                true -> Chunk;
-                                false -> (Buf ++ Chunk)
-                            end,
-                            NextScan = case (Blen > 1) of
-                                true -> al_wrap((Blen - 1));
-                                false -> 0
-                            end,
-                            read_line_crlf(Fd, NextBuf, MaxLine, TimeoutMs, NextScan)
-                    end
+                false -> case (Blen =:= 0) of
+                    true -> read_line_crlf_gather(Fd, nil, 0, "", MaxLine, TimeoutMs);
+                    false -> read_line_crlf_gather(Fd, [Buf], Blen, tls_tail(Buf, 1), MaxLine, TimeoutMs)
+                end
             end
     end.
 
@@ -3025,11 +3069,11 @@ format_http_response_parts(Status0, Hdrs, Body0, KeepAlive, HeadP) ->
             format_simple_response(
                 StatusLine,
                 begin
-                    _XarT18Tmp529 = canonical_content_type_line(Ct),
-                    case (_XarT18Tmp529 =:= nil orelse _XarT18Tmp529 =:= false) of
+                    _XarT18Tmp533 = canonical_content_type_line(Ct),
+                    case (_XarT18Tmp533 =:= nil orelse _XarT18Tmp533 =:= false) of
                         true -> ("content-type: " ++ sanitize_hdr_str(al_str(Ct)) ++ "\r\n");
                         false ->
-                            Line = _XarT18Tmp529,
+                            Line = _XarT18Tmp533,
                             Line
                     end
                 end,
