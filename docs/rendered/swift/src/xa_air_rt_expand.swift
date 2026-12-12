@@ -3485,15 +3485,16 @@ private func xaAirRtSRoSmallP(_ wl: Any?, _ lim: Int64) -> Any? {
     }
 }
 
-/// True when every `(name ty init)` binding in `bs` has a pure read-only `init` within `lim` nodes.
-private func xaAirRtSRoBindsP(_ bs: Any?, _ lim: Int64) -> Any? {
+/// True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes.
+private func xaAirRtSRoBindsP(_ bs: Any?, _ iv: Any?, _ lim: Int64) -> Any? {
     if bs == nil {
         return true
     } else if (pairp(bs) &&
         xaAirRtSFormP(bs.0, 3) != nil &&
         symbolp(bs.0.0) &&
+        !(bs.0.0 == iv) &&
         xaAirRtSRoSmallP([nth(2, bs.0)], lim) != nil) {
-        return xaAirRtSRoBindsP(bs.1, lim)
+        return xaAirRtSRoBindsP(bs.1, iv, lim)
     } else {
         return nil
     }
@@ -3620,10 +3621,20 @@ private func xaAirRtSExitStmtP(_ s: Any?) -> Any? {
     }
 }
 
-/// Rewrites a read-only single-statement early-exit scan `prefix` (`(if c <exit>)` or `(let* bs (if c <exit>))`)
-/// into `(cons direct-p rewritten-step)` where `direct-p` is true for tiny `(return lit)` exits (no 1x loop needed on exit).
-private func xaAirRtSScanToBreak(_ prefix: Any?) -> Any? {
-    if (prefix == nil || prefix.1 != nil) {
+/// Rewrites a read-only single-statement early-exit scan `body` ending literally in `(set! i (+ i k))` (or `(+ k i)`)
+/// into `(cons direct-p rewritten-step)`, or `nil` when ineligible.
+private func xaAirRtSScanToBreak(_ body: Any?, _ iSym: Any?, _ k: Any?) -> Any? {
+    let sp = xaAirRtSSplitLast(body, nil)
+    let prefix = sp.0
+    let last = sp.1
+    let stepOk = (xaAirRtSFormP(last, 3) != nil &&
+        last.0 == "set!" &&
+        nth(1, last) == iSym &&
+        xaAirRtSFormP(nth(2, last), 3) != nil &&
+        (nth(2, last)).0 == "+" &&
+        ((nth(1, nth(2, last)) == iSym && nth(2, nth(2, last)) == k) ||
+            (nth(1, nth(2, last)) == k && nth(2, nth(2, last)) == iSym)))
+    if (!(stepOk != nil) || prefix == nil || prefix.1 != nil) {
         return nil
     } else {
         let s = prefix.0
@@ -3641,7 +3652,7 @@ private func xaAirRtSScanToBreak(_ prefix: Any?) -> Any? {
             xaAirRtSFormP(nth(2, s), 3) != nil &&
             (nth(2, s)).0 == "if" &&
             xaAirRtSExitStmtP(nth(2, nth(2, s))) != nil &&
-            xaAirRtSRoBindsP(nth(1, s), 30) != nil &&
+            xaAirRtSRoBindsP(nth(1, s), iSym, 30) != nil &&
             xaAirRtSRoSmallP([nth(1, nth(2, s))], 25) != nil) {
             return (nil, [[s.0, nth(1, s), ["if", nth(1, nth(2, s)), ["break"]]]])
         } else {
@@ -3650,43 +3661,45 @@ private func xaAirRtSScanToBreak(_ prefix: Any?) -> Any? {
     }
 }
 
-/// Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `prefix` is a small read-only early-exit scan
-/// and `i` is the sole loop-mutated local, or returns `nil` when ineligible.
+/// Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `body` is a small read-only early-exit scan
+/// ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
 private func xaAirRtSTryUnroll2x(_ iSym: Any?, _ k: Any?, _ bForm: Any?, _ bExp: Any?, _ bAtom: Any?, _ body: Any?, _ env: Any?, _ env2: Any?, _ fs: Any?, _ assigned: Any?, _ depth: Any?, _ r1: Any?) -> Any? {
-    if !((xaSbGet("xa-s-fns", env)) != nil &&
-        assigned == [symbolToString(iSym)] &&
-        pairp(body) &&
-        pairp(body.1)) {
+    let sb = ({
+        if ((xaSbGet("xa-s-fns", env)) != nil &&
+            assigned == [symbolToString(iSym)] &&
+            pairp(body) &&
+            pairp(body.1)) {
+            return xaAirRtSScanToBreak(body, iSym, k)
+        } else {
+            return nil
+        }
+    }())
+    if sb == nil {
         return nil
     } else {
-        let sb = xaAirRtSScanToBreak((xaAirRtSSplitLast(body, nil)).0)
-        if sb == nil {
+        let ub = xaAirRtSU2Build(iSym, k, bForm, bAtom, sb.1, env2, fs, assigned, depth)
+        if ub == nil {
             return nil
         } else {
-            let ub = xaAirRtSU2Build(iSym, k, bForm, bAtom, sb.1, env2, fs, assigned, depth)
-            if ub == nil {
-                return nil
-            } else {
-                let inv2 = ub.0
-                let bot2 = ub.1
-                let k2 = k * 2
-                let inv1 = stringToSymbol("xa-s-inv-" + String(depth) + "-0")
-                let wrapE = ((k & (k - 1)) == 0 ? ["+", bExp, k] : ["+", iSym, k])
-                let r1Body = r1.0.1.1
-                let tail1 = (sb.0 != nil ? ["if", ["<=", iSym, inv1], ("progn", r1Body)] : ("while", (["<=", iSym, inv1], r1Body)))
-                let u2If = ["if", [">=", bExp, k2], ["let", [[inv2, "i64", ["-", inv1, k]]], bot2]]
-                return [
-                    "if",
-                    [">=", bExp, k],
-                    [
-                        "let",
-                        [[inv1, "i64", ["-", bExp, k]]],
-                        u2If,
-                        tail1,
-                        ["if", ["and", [">", iSym, inv1], ["<", wrapE, 0]], ["trap", "bounds"]]
-                    ]
+            let inv2 = ub.0
+            let bot2 = ub.1
+            let k2 = k * 2
+            let inv1 = stringToSymbol("xa-s-inv-" + String(depth) + "-0")
+            let wrapE = ((k & (k - 1)) == 0 ? ["+", bExp, k] : ["+", iSym, k])
+            let r1Body = r1.0.1.1
+            let tail1 = (sb.0 != nil ? ["if", ["<=", iSym, inv1], ("progn", r1Body)] : ("while", (["<=", iSym, inv1], r1Body)))
+            let u2If = ["if", [">=", bExp, k2], ["let", [[inv2, "i64", ["-", inv1, k]]], bot2]]
+            return [
+                "if",
+                [">=", bExp, k],
+                [
+                    "let",
+                    [[inv1, "i64", ["-", bExp, k]]],
+                    u2If,
+                    tail1,
+                    ["if", ["and", [">", iSym, inv1], ["<", wrapE, 0]], ["trap", "bounds"]]
                 ]
-            }
+            ]
         }
     }
 }
@@ -3851,43 +3864,45 @@ private func xaAirRtSWhileVersion(_ x: Any?, _ env: Any?, _ env2: Any?, _ fs: An
 private func xaAirRtSTryUnroll2xG0(_ x: Any?, _ env: Any?, _ env2: Any?, _ fs: Any?, _ assigned: Any?, _ depth: Any?, _ r1: Any?) -> Any? {
     let c = nth(1, x)
     let body = x.1.1
-    if !((xaSbGet("xa-s-fns", env)) != nil &&
-        (xaSbGet("xa-s-nover", env)) == nil &&
-        xaAirRtSFormP(c, 3) != nil &&
-        (c.0 == "<" || c.0 == "<=") &&
-        symbolp(nth(1, c)) &&
-        symbolp(nth(2, c)) &&
-        assigned == [symbolToString(nth(1, c))] &&
-        !(xaAirRtInListP(symbolToString(nth(2, c)), assigned) != nil) &&
-        xaAirRtSBinding(nth(1, c), env) == "i64" &&
-        xaAirRtSBinding(nth(2, c), env) == "i64" &&
-        xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1, c)), 0) != nil &&
-        !(xaAirRtSHasContinueP(body) != nil) &&
-        pairp(body) &&
-        pairp(body.1) &&
-        xaAirRtSStepWalk(body, nth(1, c), 8, nil) != nil) {
+    let sb = ({
+        if ((xaSbGet("xa-s-fns", env)) != nil &&
+            (xaSbGet("xa-s-nover", env)) == nil &&
+            xaAirRtSFormP(c, 3) != nil &&
+            (c.0 == "<" || c.0 == "<=") &&
+            symbolp(nth(1, c)) &&
+            symbolp(nth(2, c)) &&
+            assigned == [symbolToString(nth(1, c))] &&
+            !(xaAirRtInListP(symbolToString(nth(2, c)), assigned) != nil) &&
+            xaAirRtSBinding(nth(1, c), env) == "i64" &&
+            xaAirRtSBinding(nth(2, c), env) == "i64" &&
+            xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1, c)), 0) != nil &&
+            !(xaAirRtSHasContinueP(body) != nil) &&
+            pairp(body) &&
+            pairp(body.1) &&
+            xaAirRtSStepWalk(body, nth(1, c), 8, nil) != nil) {
+            return xaAirRtSScanToBreak(body, nth(1, c), 8)
+        } else {
+            return nil
+        }
+    }())
+    if sb == nil {
         return nil
     } else {
-        let sb = xaAirRtSScanToBreak((xaAirRtSSplitLast(body, nil)).0)
-        if sb == nil {
+        let iSym = nth(1, c)
+        let bSym = nth(2, c)
+        let ub = xaAirRtSU2Build(iSym, 8, bSym, symbolToString(bSym), sb.1, env2, fs, assigned, depth)
+        if ub == nil {
             return nil
         } else {
-            let iSym = nth(1, c)
-            let bSym = nth(2, c)
-            let ub = xaAirRtSU2Build(iSym, 8, bSym, symbolToString(bSym), sb.1, env2, fs, assigned, depth)
-            if ub == nil {
-                return nil
-            } else {
-                return [
-                    "progn",
-                    [
-                        "if",
-                        [">=", bSym, 16],
-                        ["let", [[ub.0, "i64", ["-", bSym, 16]]], ["if", ["<=", iSym, ub.0], ub.1]]
-                    ],
-                    xaAirRtSHoistWhile(r1.0, assigned, depth)
-                ]
-            }
+            return [
+                "progn",
+                [
+                    "if",
+                    [">=", bSym, 16],
+                    ["let", [[ub.0, "i64", ["-", bSym, 16]]], ["if", ["<=", iSym, ub.0], ub.1]]
+                ],
+                xaAirRtSHoistWhile(r1.0, assigned, depth)
+            ]
         }
     }
 }

@@ -3986,17 +3986,18 @@ xa_air_rt_s_ro_small_p(Wl, Lim) ->
         end
     end.
 
-%% True when every `(name ty init)` binding in `bs` has a pure read-only `init` within `lim` nodes.
+%% True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes.
 % local
-% -spec xa_air_rt_s_ro_binds_p(any(), integer()) -> any().
-xa_air_rt_s_ro_binds_p(Bs, Lim) ->
+% -spec xa_air_rt_s_ro_binds_p(any(), any(), integer()) -> any().
+xa_air_rt_s_ro_binds_p(Bs, Iv, Lim) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> true;
         false -> case ((is_list(Bs) andalso Bs =/= []) andalso
             al_truthy(xa_air_rt_s_form_p(al_car(Bs), 3)) andalso
             is_atom(al_car(al_car(Bs))) andalso
+            (not (al_car(al_car(Bs)) =:= Iv)) andalso
             al_truthy(xa_air_rt_s_ro_small_p([al_nth(2, al_car(Bs))], Lim))) of
-            true -> xa_air_rt_s_ro_binds_p(al_cdr(Bs), Lim);
+            true -> xa_air_rt_s_ro_binds_p(al_cdr(Bs), Iv, Lim);
             false -> nil
         end
     end.
@@ -4142,11 +4143,35 @@ xa_air_rt_s_exit_stmt_p(S) ->
         end
     end.
 
-%% Rewrites a read-only single-statement early-exit scan `prefix` (`(if c <exit>)` or `(let* bs (if c <exit>))`)
-%% into `(cons direct-p rewritten-step)` where `direct-p` is true for tiny `(return lit)` exits (no 1x loop needed on exit).
+%% Rewrites a read-only single-statement early-exit scan `body` ending literally in `(set! i (+ i k))` (or `(+ k i)`)
+%% into `(cons direct-p rewritten-step)`, or `nil` when ineligible.
 % local
-xa_air_rt_s_scan_to_break(Prefix) ->
-    case ((Prefix =:= nil orelse Prefix =:= []) orelse (not al_null(al_cdr(Prefix)))) of
+xa_air_rt_s_scan_to_break(Body, ISym, K) ->
+    Sp = xa_air_rt_s_split_last(Body, nil),
+    Prefix = al_car(Sp),
+    Last = al_cdr(Sp),
+    StepOk = case al_truthy(xa_air_rt_s_form_p(Last, 3)) of
+        true ->
+            case (al_car(Last) =:= 'set!') of
+                true ->
+                    case (al_nth(1, Last) =:= ISym) of
+                        true ->
+                            case al_truthy(xa_air_rt_s_form_p(al_nth(2, Last), 3)) of
+                                true ->
+                                    ((al_car(al_nth(2, Last)) =:= '+') andalso
+                                        (((al_nth(1, al_nth(2, Last)) =:= ISym) andalso (al_nth(2, al_nth(2, Last)) =:= K)) orelse
+                                            ((al_nth(1, al_nth(2, Last)) =:= K) andalso (al_nth(2, al_nth(2, Last)) =:= ISym))));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case ((not al_truthy(StepOk)) orelse
+        (Prefix =:= nil orelse Prefix =:= []) orelse
+        (not al_null(al_cdr(Prefix)))) of
         true -> nil;
         false ->
             S = al_car(Prefix),
@@ -4179,7 +4204,7 @@ xa_air_rt_s_scan_to_break(Prefix) ->
                     al_truthy(xa_air_rt_s_form_p(al_nth(2, S), 3)) andalso
                     (al_car(al_nth(2, S)) =:= 'if') andalso
                     al_truthy(xa_air_rt_s_exit_stmt_p(al_nth(2, al_nth(2, S)))) andalso
-                    al_truthy(xa_air_rt_s_ro_binds_p(al_nth(1, S), 30)) andalso
+                    al_truthy(xa_air_rt_s_ro_binds_p(al_nth(1, S), ISym, 30)) andalso
                     al_truthy(xa_air_rt_s_ro_small_p([al_nth(1, al_nth(2, S))], 25))) of
                     true -> [nil | [[al_car(S), al_nth(1, S), ['if', al_nth(1, al_nth(2, S)), [break]]]]];
                     false -> nil
@@ -4187,50 +4212,49 @@ xa_air_rt_s_scan_to_break(Prefix) ->
             end
     end.
 
-%% Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `prefix` is a small read-only early-exit scan
-%% and `i` is the sole loop-mutated local, or returns `nil` when ineligible.
+%% Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `body` is a small read-only early-exit scan
+%% ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
 % local
 xa_air_rt_s_try_unroll_2x(ISym, K, BForm, BExp, BAtom, Body, Env, Env2, Fs, Assigned, Depth, R1) ->
-    case (not ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+    Sb = case ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
         (Assigned =:= [al_str(ISym)]) andalso
         (is_list(Body) andalso Body =/= []) andalso
-        al_pairp(al_cdr(Body)))) of
+        al_pairp(al_cdr(Body))) of
+        true -> xa_air_rt_s_scan_to_break(Body, ISym, K);
+        false -> nil
+    end,
+    case (Sb =:= nil orelse Sb =:= []) of
         true -> nil;
         false ->
-            Sb = xa_air_rt_s_scan_to_break(al_car(xa_air_rt_s_split_last(Body, nil))),
-            case (Sb =:= nil orelse Sb =:= []) of
+            Ub = xa_air_rt_s_u2_build(ISym, K, BForm, BAtom, al_cdr(Sb), Env2, Fs, Assigned, Depth),
+            case (Ub =:= nil orelse Ub =:= []) of
                 true -> nil;
                 false ->
-                    Ub = xa_air_rt_s_u2_build(ISym, K, BForm, BAtom, al_cdr(Sb), Env2, Fs, Assigned, Depth),
-                    case (Ub =:= nil orelse Ub =:= []) of
-                        true -> nil;
-                        false ->
-                            Inv2 = al_car(Ub),
-                            Bot2 = al_cdr(Ub),
-                            K2 = al_wrap((K * 2)),
-                            Inv1 = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
-                            WrapE = case ((K band al_wrap((K - 1))) =:= 0) of
-                                true -> ['+', BExp, K];
-                                false -> ['+', ISym, K]
-                            end,
-                            R1Body = al_cdr(al_cdr(al_car(R1))),
-                            Tail1 = case al_truthy(al_car(Sb)) of
-                                true -> ['if', ['<=', ISym, Inv1], al_cons(progn, R1Body)];
-                                false -> [while | al_cons(['<=', ISym, Inv1], R1Body)]
-                            end,
-                            U2If = ['if', ['>=', BExp, K2], ['let', [[Inv2, i64, ['-', Inv1, K]]], Bot2]],
-                            [
-                                'if',
-                                ['>=', BExp, K],
-                                [
-                                    'let',
-                                    [[Inv1, i64, ['-', BExp, K]]],
-                                    U2If,
-                                    Tail1,
-                                    ['if', ['and', ['>', ISym, Inv1], ['<', WrapE, 0]], [trap, bounds]]
-                                ]
-                            ]
-                    end
+                    Inv2 = al_car(Ub),
+                    Bot2 = al_cdr(Ub),
+                    K2 = al_wrap((K * 2)),
+                    Inv1 = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
+                    WrapE = case ((K band al_wrap((K - 1))) =:= 0) of
+                        true -> ['+', BExp, K];
+                        false -> ['+', ISym, K]
+                    end,
+                    R1Body = al_cdr(al_cdr(al_car(R1))),
+                    Tail1 = case al_truthy(al_car(Sb)) of
+                        true -> ['if', ['<=', ISym, Inv1], al_cons(progn, R1Body)];
+                        false -> [while | al_cons(['<=', ISym, Inv1], R1Body)]
+                    end,
+                    U2If = ['if', ['>=', BExp, K2], ['let', [[Inv2, i64, ['-', Inv1, K]]], Bot2]],
+                    [
+                        'if',
+                        ['>=', BExp, K],
+                        [
+                            'let',
+                            [[Inv1, i64, ['-', BExp, K]]],
+                            U2If,
+                            Tail1,
+                            ['if', ['and', ['>', ISym, Inv1], ['<', WrapE, 0]], [trap, bounds]]
+                        ]
+                    ]
             end
     end.
 
@@ -4440,7 +4464,7 @@ xa_air_rt_s_while_version(X, Env, Env2, Fs, Assigned, Depth, Brk, R1, G1, Lens, 
 xa_air_rt_s_try_unroll_2x_g0(X, Env, Env2, Fs, Assigned, Depth, R1) ->
     C = al_nth(1, X),
     Body = al_cdr(al_cdr(X)),
-    case (not ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+    Sb = case ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
         al_null(xa_sb_get("xa-s-nover", Env)) andalso
         al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
         ((al_car(C) =:= '<') orelse (al_car(C) =:= '<=')) andalso
@@ -4454,29 +4478,28 @@ xa_air_rt_s_try_unroll_2x_g0(X, Env, Env2, Fs, Assigned, Depth, R1) ->
         (not al_truthy(xa_air_rt_s_has_continue_p(Body))) andalso
         (is_list(Body) andalso Body =/= []) andalso
         al_pairp(al_cdr(Body)) andalso
-        al_truthy(xa_air_rt_s_step_walk(Body, al_nth(1, C), 8, nil)))) of
+        al_truthy(xa_air_rt_s_step_walk(Body, al_nth(1, C), 8, nil))) of
+        true -> xa_air_rt_s_scan_to_break(Body, al_nth(1, C), 8);
+        false -> nil
+    end,
+    case (Sb =:= nil orelse Sb =:= []) of
         true -> nil;
         false ->
-            Sb = xa_air_rt_s_scan_to_break(al_car(xa_air_rt_s_split_last(Body, nil))),
-            case (Sb =:= nil orelse Sb =:= []) of
+            ISym = al_nth(1, C),
+            BSym = al_nth(2, C),
+            Ub = xa_air_rt_s_u2_build(ISym, 8, BSym, al_str(BSym), al_cdr(Sb), Env2, Fs, Assigned, Depth),
+            case (Ub =:= nil orelse Ub =:= []) of
                 true -> nil;
                 false ->
-                    ISym = al_nth(1, C),
-                    BSym = al_nth(2, C),
-                    Ub = xa_air_rt_s_u2_build(ISym, 8, BSym, al_str(BSym), al_cdr(Sb), Env2, Fs, Assigned, Depth),
-                    case (Ub =:= nil orelse Ub =:= []) of
-                        true -> nil;
-                        false ->
-                            [
-                                progn,
-                                [
-                                    'if',
-                                    ['>=', BSym, 16],
-                                    ['let', [[al_car(Ub), i64, ['-', BSym, 16]]], ['if', ['<=', ISym, al_car(Ub)], al_cdr(Ub)]]
-                                ],
-                                xa_air_rt_s_hoist_while(al_car(R1), Assigned, Depth)
-                            ]
-                    end
+                    [
+                        progn,
+                        [
+                            'if',
+                            ['>=', BSym, 16],
+                            ['let', [[al_car(Ub), i64, ['-', BSym, 16]]], ['if', ['<=', ISym, al_car(Ub)], al_cdr(Ub)]]
+                        ],
+                        xa_air_rt_s_hoist_while(al_car(R1), Assigned, Depth)
+                    ]
             end
     end.
 

@@ -1942,7 +1942,7 @@ private func xaFsX64PeepMul10(_ xs: Any?, _ acc: Any?) -> Any? {
         let r = nth(1, xs.0)
         return xaFsX64PeepMul10(xs.1.1, ([148, r, r, r, 0, -1], acc))
     } else if (((xs.0.0 == 28 && nth(1, xs.0) == nth(2, xs.0)) || (xs.0.0 == 10 && nth(2, xs.0) == 0)) &&
-        xaListLen(xs) >= 7 &&
+        xaListLen(xs) >= 8 &&
         ({
             let r = nth(1, xs.0)
             let i1 = nth(1, xs)
@@ -1951,6 +1951,8 @@ private func xaFsX64PeepMul10(_ xs: Any?, _ acc: Any?) -> Any? {
             let i4 = nth(4, xs)
             let i5 = nth(5, xs)
             let i6 = nth(6, xs)
+            let tail7 = xs.1.1.1.1.1.1.1
+            let i7 = tail7.0
             return (i1.0 == 140 &&
                 (nth(1, i1) == "ne" || nth(1, i1) == "nz") &&
                 nth(2, i1) == r &&
@@ -1965,8 +1967,12 @@ private func xaFsX64PeepMul10(_ xs: Any?, _ acc: Any?) -> Any? {
                     (i5.0 == 10 && nth(1, i5) == r && nth(2, i5) == 0)) &&
                 i6.0 == 1 &&
                 nth(1, i6) == r &&
-                !(nth(2, i6) == r))
-        }())) {
+                !(nth(2, i6) == r) &&
+                pairp(i7) &&
+                (i7.0 == 5 || i7.0 == 6 || i7.0 == 76) &&
+                (nth(1, i7) == "e" || nth(1, i7) == "ne" || nth(1, i7) == "z" || nth(1, i7) == "nz") &&
+                xaFsX64FlagsDeadP(xaFsX64NextReal(tail7.1)) != nil)
+        }()) != nil) {
         return xaFsX64PeepMul10(xs.1.1.1, acc)
     } else if (xs.0.0 == 31 && nth(2, xs.0) == 255 && xaFsX64FlagsDeadP(xaFsX64NextReal(xs.1)) != nil) {
         return xaFsX64PeepMul10(xs.1, ([141, nth(1, xs.0)], acc))
