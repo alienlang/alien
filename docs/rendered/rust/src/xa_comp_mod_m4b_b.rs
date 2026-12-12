@@ -3258,11 +3258,15 @@ pub fn xa_air_pwf_ptw_apply_cargs(fns: Val, esc: Val, cam: Val, acc: Val) -> Val
         let blks = (if (!esc.contains_key(nm)) { xa_air_fn_blocks(fn_) } else { None });
         let nb = (if vecp(blks) { blks.len() } else { 0 });
         let ok = if (nb >= 1) {
-            if al_truthy(&(xa_air_pwf_ptw_no_self_call_p(blks, 0, nb, nm))) {
-                (
-                    (!xa_air_fn_blkidx(fn_).contains_key("ptwc_pre0")) &&
-                    (!al_truthy(&(xa_air_pwf_ptw_has_ptwc_p(map_keys(xa_air_fn_valtbl(fn_))))))
-                )
+            if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "h-final"))))) {
+                if al_truthy(&(xa_air_pwf_ptw_no_self_call_p(blks, 0, nb, nm))) {
+                    (
+                        (!xa_air_fn_blkidx(fn_).contains_key("ptwc_pre0")) &&
+                        (!al_truthy(&(xa_air_pwf_ptw_has_ptwc_p(map_keys(xa_air_fn_valtbl(fn_))))))
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
             }

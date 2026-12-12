@@ -3562,10 +3562,15 @@ func xaAirPwfPtwApplyCargs(fns any, esc any, cam any, acc any) any {
 			(nb >= 1),
 			func() any {
 				return alAnd(
-					xaAirPwfPtwNoSelfCallP(blks, 0, nb, nm),
+					(!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final")))),
 					func() any {
-						return ((!(alHas(xaAirFnBlkidx(fn), "ptwc_pre0"))) &&
-							(!alTruthy(xaAirPwfPtwHasPtwcP(mapKeys(xaAirFnValtbl(fn))))))
+						return alAnd(
+							xaAirPwfPtwNoSelfCallP(blks, 0, nb, nm),
+							func() any {
+								return ((!(alHas(xaAirFnBlkidx(fn), "ptwc_pre0"))) &&
+									(!alTruthy(xaAirPwfPtwHasPtwcP(mapKeys(xaAirFnValtbl(fn))))))
+							},
+						)
 					},
 				)
 			},
