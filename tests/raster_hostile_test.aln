@@ -518,6 +518,10 @@
                (cat " raises=0 ms=" (str ms)))))))))))))))))
 
 ;; Tests fixnum buffer-size overflows, non-finite matrix/length/transform/viewBox guards, dash overflow, and nested <tspan>.
+;; Appends k zero-length PArc commands onto p to verify max-segments enforcement.
+(def- push-zero-arcs ((p rp/Path) (k i64)) -> rp/Path
+  (if (fx<= k 0) p (push-zero-arcs (rp/path-arc-to p 10.0 10.0 0.0 nil nil 0.0 0.0) (fx- k 1))))
+
 (def- test-overflow-and-finite-regressions () -> bool (!io !try)
   (let* ((lim (rp/raster-default-limits))
          (rect (rp/path-rect (rp/path-empty) 0.0 0.0 10.0 10.0))
@@ -600,7 +604,44 @@
                     (not (equal (ttf/ttf-measure-text f ov3 12.0) (ttf/ttf-measure-text f "A" 12.0)))
                     (not (equal (ttf/ttf-measure-text f ov4 12.0) (ttf/ttf-measure-text f "A" 12.0)))
                     (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 1.0e308))
-                    (is-err? (ttf/ttf-text-path-bounded f "A" 0.0 0.0 1.0e308 1000)))))))))))
+                    (is-err? (ttf/ttf-text-path-bounded f "A" 0.0 0.0 1.0e308 1000))))))))
+      (no-raise! "path-arc-to tiny/subnormal radii scale cleanly without NaN or endpoint corruption"
+        (lambda () -> bool
+          (let ((p1 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e-200 1.0e-200 0.0 nil nil 10.0 0.0))
+                (p2 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e-310 2.0e-310 30.0 nil nil 10.0 10.0)))
+            (and (match (rp/path-flatten-edges p1 0.25 lim)
+                   ((res/Ok e) (and (fx> (rp/edges-count e) 0) (f64= (rp/edges-min-x e) 0.0) (f64= (rp/edges-max-x e) 10.0)))
+                   ((res/Err _) nil))
+                 (match (rp/path-flatten-edges p2 0.25 lim)
+                   ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                   ((res/Err _) nil))))))
+      (no-raise! "path-arc-to huge finite radii 1e80/1e160 stay finite without r^4 overflow"
+        (lambda () -> bool
+          (let ((p1 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e80 1.0e80 0.0 nil nil 10.0 10.0))
+                (p2 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e160 1.0e160 0.0 nil nil 10.0 10.0)))
+            (and (match (rp/path-flatten-edges p1 0.25 lim)
+                   ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                   ((res/Err _) nil))
+                 (match (rp/path-flatten-edges p2 0.25 lim)
+                   ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                   ((res/Err _) nil))))))
+      (no-raise! "zero-length PArc storm honors max-segments cap"
+        (lambda () -> bool
+          (is-err? (rp/path-flatten-edges (push-zero-arcs (rp/path-move-to (rp/path-empty) 0.0 0.0) 200)
+                                          0.25 (rp/raster-limits 64 64 4096 10 10)))))
+      (no-raise! "stroke miter overflow falls back cleanly to finite bevel"
+        (lambda () -> bool
+          (let ((p0 (rp/path-line-to (rp/path-line-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 10.0 0.0) 0.0 1.0))
+                (st (rst/stroke-style 1.0e308 'butt 'miter 4.0 nil 0.0)))
+            (and (match (rst/stroke-path-edges p0 st lim)
+                   ((res/Ok e) (and (rm/f64-finite? (rp/edges-min-x e)) (rm/f64-finite? (rp/edges-max-x e))
+                                    (rm/f64-finite? (rp/edges-min-y e)) (rm/f64-finite? (rp/edges-max-y e))))
+                   ((res/Err _) nil))
+                 (match (rst/stroke-path p0 st lim)
+                   ((res/Ok sp) (match (rp/path-flatten-edges sp 0.25 lim)
+                                  ((res/Ok e) (fx> (rp/edges-count e) 0))
+                                  ((res/Err _) nil)))
+                   ((res/Err _) nil)))))))))
 
 ;; Default test entry point: crafted hostile cases + adversarial review regressions + 4,000 mutants.
 (def main () -> str (!io !try)

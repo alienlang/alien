@@ -439,6 +439,27 @@
          (near (f64/ g-hi 1.0e200) 1.0 1.0e-12)
          (near (f64/ g-lo 1.0e-200) 1.0 1.0e-12))))
 
+;; Fills an n-lane deterministic finite signal for O(1)-stack Wasm32 regression checks.
+(def- fill-ramp ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-ramp (f64-vec-set v i (f64* 0.001 (f64 (fxmod i 97)))) (fx+ i 1) n)))
+
+;; Wasm32 --wasm-no-tail-call O(1)-stack regressions for batched mel FFT, 4-step OLA FFT, and polyphase resample.
+(def- reg-wasm-o1-stack () -> bool
+  (let* ((xm (fill-ramp (f64-vec-make 65536 0.0) 0 65536))
+         (mel-ok (match (dsp/dsp-mel-spectrogram xm 48000.0 2048 256 64 0.0 24000.0 nil)
+                   ((res/Ok f) (fx= (dsp/dsp-frames-rows f) 257))
+                   ((res/Err _) nil)))
+         (xo (fill-ramp (f64-vec-make 131072 0.0) 0 131072))
+         (ho (fill-ramp (f64-vec-make 2048 0.0) 0 2048))
+         (ola-ok (match (dsp/dsp-fft-convolve xo ho)
+                   ((res/Ok v) (fx= (f64-vec-len v) 133119))
+                   ((res/Err _) nil)))
+         (xp (fill-ramp (f64-vec-make 40000 0.0) 0 40000))
+         (poly-ok (match (dsp/dsp-resample-poly xp 1 2)
+                    ((res/Ok v) (fx= (f64-vec-len v) 20000))
+                    ((res/Err _) nil))))
+    (and mel-ok ola-ok poly-ok)))
+
 ;; Runs one named regression under xa-try (a raise counts as a failure) and prints its verdict.
 (def- reg-run ((name str) (f (fn () bool))) -> i64 (!io !try)
   (let* ((r (xa-try f))
@@ -464,11 +485,13 @@
             (fx+ (reg-run "M8 yin scaling, biquad stability, rms compressor scaling" (lambda () -> bool (reg-m8)))
                  (fx+ (reg-run "M9 rms compressor causality and yin lag-tail spike invariance" (lambda () -> bool (reg-m9)))
                       (fx+ (reg-run "M10 NaN amp-to-db/kaiser-beta and extreme SOS gain scaling" (lambda () -> bool (reg-m10)))
-                           (reg-run "R445 bessel-i0e large finite x > 2.86e307"
-                                    (lambda () -> bool
-                                      (let ((v (dc/dsp-bessel-i0e 5.0e307)))
-                                        (and (dc/dsp-finite-p v)
-                                             (f64< (dc/dsp-fabs (f64- (f64/ v 5.641895835477563e-155) 1.0)) 1.0e-12)))))))))))
+                           (fx+ (reg-run "R445 bessel-i0e large finite x > 2.86e307"
+                                         (lambda () -> bool
+                                           (let ((v (dc/dsp-bessel-i0e 5.0e307)))
+                                             (and (dc/dsp-finite-p v)
+                                                  (f64< (dc/dsp-fabs (f64- (f64/ v 5.641895835477563e-155) 1.0)) 1.0e-12)))))
+                                (reg-run "Wasm32 O(1)-stack mel/ola4s/polyphase resample"
+                                         (lambda () -> bool (reg-wasm-o1-stack))))))))))
 
 ;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
 (def main () -> str (!io !try)
