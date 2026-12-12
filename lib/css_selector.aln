@@ -591,30 +591,33 @@
       (make-ctx m (h/html-doc-src doc) (h/html-doc-strs doc) (fx= (h/htmldoc-quirks doc) 1) scope tix)))
 
   ;; Direct tag-only / universal scan over packed stride-3 [id<<20|tag, cls, anc] order vector.
-  (def- scan1-pure ((ft i64) (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64))) -> (list i64)
+  (def- scan1-pure ((m i64-vec) (ft i64) (pt i64) (hi? bool) (order i64-vec) (k i64) (end3 i64)
+                    (all? bool) (acc (list i64))) -> (list i64)
     (if (fx>= k end3) acc
       (let ((w0 (at order k)))
-        (if (or (fx= ft -3) (fx= (fxand w0 1048575) ft))
+        (if (and (or (fx= ft -3) (fx= (fxand w0 1048575) pt))
+                 (or (not hi?) (fx= (d/nd-tag m (fxshr w0 20)) ft)))
           (let ((e (fxshr w0 20)))
-            (if all? (scan1-pure ft order (fx+ k 3) end3 all? (cons e acc)) (list e)))
-          (scan1-pure ft order (fx+ k 3) end3 all? acc)))))
+            (if all? (scan1-pure m ft pt hi? order (fx+ k 3) end3 all? (cons e acc)) (list e)))
+          (scan1-pure m ft pt hi? order (fx+ k 3) end3 all? acc)))))
 
   ;; Specialized single-selector scan for tag-only prefilter (fb == 0, ft >= 0) with L2-compact sequential anc check.
-  (def- scan1-tag ((cx Ctx) (m i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (ft i64) (anc i64)
-                   (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
+  (def- scan1-tag ((cx Ctx) (m i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (ft i64) (pt i64) (hi? bool)
+                   (anc i64) (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
     (if (fx>= k end3)
       acc
       (let ((w0 (at order k)))
         (cond
-          ((or (not (fx= (fxand w0 1048575) ft))
-               (not (fx= (fxand (at order (fx+ k 2)) anc) anc)))
-           (scan1-tag cx m bp rest combs ft anc order (fx+ k 3) end3 all? acc steps))
+          ((or (not (fx= (fxand w0 1048575) pt))
+               (not (fx= (fxand (at order (fx+ k 2)) anc) anc))
+               (and hi? (not (fx= (d/nd-tag m (fxshr w0 20)) ft))))
+           (scan1-tag cx m bp rest combs ft pt hi? anc order (fx+ k 3) end3 all? acc steps))
           ((fx> steps (default-budget)) (cons -1 acc))
           (t
            (let* ((e (fxshr w0 20)) (w (parts-match cx m bp rest combs e -1 -1 steps)) (st (pk-steps w)))
              (cond ((fx> st (default-budget)) (cons -1 acc))
-                   ((not (fx= (pk-code w) 0)) (scan1-tag cx m bp rest combs ft anc order (fx+ k 3) end3 all? acc st))
-                   (all? (scan1-tag cx m bp rest combs ft anc order (fx+ k 3) end3 all? (cons e acc) st))
+                   ((not (fx= (pk-code w) 0)) (scan1-tag cx m bp rest combs ft pt hi? anc order (fx+ k 3) end3 all? acc st))
+                   (all? (scan1-tag cx m bp rest combs ft pt hi? anc order (fx+ k 3) end3 all? (cons e acc) st))
                    (t (list e)))))))))
 
   ;; Specialized single-selector scan for bloom-only prefilter (ft == -3, fb != 0) with L2-compact sequential anc check.
@@ -633,22 +636,23 @@
                  (t (list e)))))))
 
   ;; Tests candidate elements order[k..end3) (stride 3) against a single bound selector with sequential tag+bloom+anc.
-  (def- scan1 ((cx Ctx) (m i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (ft i64) (fb i64) (anc i64)
-               (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
+  (def- scan1 ((cx Ctx) (m i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (ft i64) (pt i64) (hi? bool)
+               (fb i64) (anc i64) (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
     (if (fx>= k end3)
       acc
       (let ((w0 (at order k)))
         (cond
-          ((not (and (or (fx= ft -3) (fx= (fxand w0 1048575) ft))
+          ((not (and (or (fx= ft -3) (fx= (fxand w0 1048575) pt))
                      (fx= (fxand (at order (fx+ k 1)) fb) fb)
-                     (fx= (fxand (at order (fx+ k 2)) anc) anc)))
-           (scan1 cx m bp rest combs ft fb anc order (fx+ k 3) end3 all? acc steps))
+                     (fx= (fxand (at order (fx+ k 2)) anc) anc)
+                     (or (not hi?) (fx= (d/nd-tag m (fxshr w0 20)) ft))))
+           (scan1 cx m bp rest combs ft pt hi? fb anc order (fx+ k 3) end3 all? acc steps))
           ((fx> steps (default-budget)) (cons -1 acc))
           (t
            (let* ((e (fxshr w0 20)) (w (parts-match cx m bp rest combs e -1 -1 steps)) (st (pk-steps w)))
              (cond ((fx> st (default-budget)) (cons -1 acc))
-                   ((not (fx= (pk-code w) 0)) (scan1 cx m bp rest combs ft fb anc order (fx+ k 3) end3 all? acc st))
-                   (all? (scan1 cx m bp rest combs ft fb anc order (fx+ k 3) end3 all? (cons e acc) st))
+                   ((not (fx= (pk-code w) 0)) (scan1 cx m bp rest combs ft pt hi? fb anc order (fx+ k 3) end3 all? acc st))
+                   (all? (scan1 cx m bp rest combs ft pt hi? fb anc order (fx+ k 3) end3 all? (cons e acc) st))
                    (t (list e)))))))))
 
   ;; Tests candidate elements order[k..end3) (stride 3) against a selector list using preloaded tag/bloom/anc.
@@ -656,7 +660,8 @@
     (cond
       ((fx>= k end3) acc)
       ((fx> steps (default-budget)) (cons -1 acc))
-      (t (let* ((w0 (at order k)) (e (fxshr w0 20)) (tag (fxand w0 1048575))
+      (t (let* ((w0 (at order k)) (e (fxshr w0 20)) (pt (fxand w0 1048575))
+                (tag (if (fx= pt 1048575) (d/nd-tag m e) pt))
                 (cls (at order (fx+ k 1))) (eanc (at order (fx+ k 2)))
                 (w (list-match-tc cx m cs e tag cls eanc steps)))
            (cond ((fx= (pk-code w) 0) (scan cx m cs order (fx+ k 3) end3 all? acc (pk-steps w)))
@@ -677,15 +682,16 @@
            (acc (cond ((null live) nil)
                       ((null (cdr live))
                        (let* ((c (car live)) (ps (bc-parts c)) (bp (car ps)) (rest (cdr ps))
-                              (ft (bc-ftag c)) (fb (bc-fbits c)) (anc (bc-anc c)))
+                              (ft (bc-ftag c)) (fb (bc-fbits c)) (anc (bc-anc c))
+                              (hi? (fx>= ft 1048575)) (pt (if hi? 1048575 ft)))
                          (cond
                            ((and (null rest) (null (bp-xs bp)) (fx= fb 0) (fx= anc 0))
-                            (scan1-pure ft order k0 end3 all? nil))
+                            (scan1-pure m ft pt hi? order k0 end3 all? nil))
                            ((and (fx>= ft 0) (fx= fb 0))
-                            (scan1-tag cx m bp rest (bc-combs c) ft anc order k0 end3 all? nil 0))
+                            (scan1-tag cx m bp rest (bc-combs c) ft pt hi? anc order k0 end3 all? nil 0))
                            ((and (fx= ft -3) (not (fx= fb 0)))
                             (scan1-bloom cx m bp rest (bc-combs c) fb anc order k0 end3 all? nil 0))
-                           (t (scan1 cx m bp rest (bc-combs c) ft fb anc order k0 end3 all? nil 0)))))
+                           (t (scan1 cx m bp rest (bc-combs c) ft pt hi? fb anc order k0 end3 all? nil 0)))))
                       (t (scan cx m live order k0 end3 all? nil 0)))))
       (if (and (not (null acc)) (fx< (car acc) 0)) (res/Err "css: query exceeded its work budget") (res/Ok (reverse acc)))))
 

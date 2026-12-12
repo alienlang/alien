@@ -1,4 +1,5 @@
 {
+  "c_sanitizers": "n/a (system bzip2/xz CLI)",
   "cpu": 48,
   "input_bytes": 2097152,
   "input_sha256": "3cbbf39c764eb6a497880a16f6fbeb8f8c1d0a17e5bda66e7625fa4db95f0b2b",
@@ -6,130 +7,234 @@
     {
       "format": "bzip2",
       "implementation": "Alien",
-      "median_ms": 149.51,
-      "median_us": 149510,
-      "mib_s": 13,
+      "median_ms": 154.155696,
+      "median_ns": 154155696,
+      "median_us": 154155,
+      "mib_s": 12,
       "operation": "enc",
-      "output_bytes": 109395
+      "output_bytes": 109395,
+      "samples_ns": [
+        153789134,
+        153736996,
+        157829750,
+        154155696,
+        155536095
+      ]
     },
     {
       "format": "bzip2",
       "implementation": "CLI",
-      "median_ms": 173.65,
-      "median_us": 173650,
+      "median_ms": 174.271098,
+      "median_ns": 174271098,
+      "median_us": 174271,
       "mib_s": 11,
       "operation": "enc",
-      "output_bytes": 76572
+      "output_bytes": 76572,
+      "samples_ns": [
+        171798664,
+        174271098,
+        177095491,
+        172130534,
+        194648874
+      ]
     },
     {
       "format": "bzip2",
       "implementation": "Alien",
-      "median_ms": 51.879,
-      "median_us": 51879,
-      "mib_s": 38,
+      "median_ms": 55.135285,
+      "median_ns": 55135285,
+      "median_us": 55135,
+      "mib_s": 36,
       "operation": "dec",
-      "output_bytes": 2097152
+      "output_bytes": 2097152,
+      "samples_ns": [
+        52205641,
+        55135285,
+        53150134,
+        55243086,
+        111671098
+      ]
     },
     {
       "format": "bzip2",
       "implementation": "CLI",
-      "median_ms": 43.842,
-      "median_us": 43842,
+      "median_ms": 43.97298,
+      "median_ns": 43972980,
+      "median_us": 43972,
       "mib_s": 45,
       "operation": "dec",
-      "output_bytes": 2097152
+      "output_bytes": 2097152,
+      "samples_ns": [
+        43650715,
+        42700763,
+        44977012,
+        43972980,
+        73170181
+      ]
     },
     {
       "format": "bzip2",
       "implementation": "Python",
-      "median_ms": 206.545,
-      "median_us": 206545,
+      "median_ms": 206.904636,
+      "median_ns": 206904636,
+      "median_us": 206904,
       "mib_s": 9,
       "operation": "enc",
-      "output_bytes": 76572
+      "output_bytes": 76572,
+      "samples_ns": [
+        206189188,
+        207839784,
+        206904636,
+        206833569,
+        207238669
+      ]
     },
     {
       "format": "bzip2",
       "implementation": "Python",
-      "median_ms": 67.071,
-      "median_us": 67071,
+      "median_ms": 68.117561,
+      "median_ns": 68117561,
+      "median_us": 68117,
       "mib_s": 29,
       "operation": "dec",
-      "output_bytes": 2097152
+      "output_bytes": 2097152,
+      "samples_ns": [
+        67097493,
+        68117561,
+        67583466,
+        68873629,
+        69630620
+      ]
     },
     {
       "format": "bzip2",
       "implementation": "Go stdlib",
-      "median_ms": 52.698,
-      "median_us": 52698,
+      "median_ms": 52.96799,
+      "median_ns": 52967990,
+      "median_us": 52967,
       "mib_s": 37,
       "operation": "dec",
-      "output_bytes": 2097152
+      "output_bytes": 2097152,
+      "samples_ns": [
+        51738037,
+        52452323,
+        52967990,
+        53147040,
+        54256381
+      ]
     },
     {
       "format": "xz",
       "implementation": "Alien",
-      "median_ms": 24.793,
-      "median_us": 24793,
-      "mib_s": 80,
+      "median_ms": 26.798569,
+      "median_ns": 26798569,
+      "median_us": 26798,
+      "mib_s": 74,
       "operation": "enc",
-      "output_bytes": 27980
+      "output_bytes": 26404,
+      "samples_ns": [
+        25109314,
+        26757087,
+        26798569,
+        27579215,
+        27707809
+      ]
     },
     {
       "format": "xz",
       "implementation": "CLI",
-      "median_ms": 24.214,
-      "median_us": 24214,
-      "mib_s": 82,
+      "median_ms": 25.076234,
+      "median_ns": 25076234,
+      "median_us": 25076,
+      "mib_s": 79,
       "operation": "enc",
-      "output_bytes": 27512
+      "output_bytes": 27512,
+      "samples_ns": [
+        23658018,
+        25070205,
+        25076234,
+        25305520,
+        26085454
+      ]
     },
     {
       "format": "xz",
       "implementation": "Alien",
-      "median_ms": 18.821,
-      "median_us": 18821,
-      "mib_s": 106,
+      "median_ms": 19.101254,
+      "median_ns": 19101254,
+      "median_us": 19101,
+      "mib_s": 104,
       "operation": "dec",
-      "output_bytes": 2097152
+      "output_bytes": 2097152,
+      "samples_ns": [
+        18550123,
+        18303643,
+        19237029,
+        19260794,
+        19101254
+      ]
     },
     {
       "format": "xz",
       "implementation": "CLI",
-      "median_ms": 15.041,
-      "median_us": 15041,
-      "mib_s": 132,
+      "median_ms": 14.10671,
+      "median_ns": 14106710,
+      "median_us": 14106,
+      "mib_s": 141,
       "operation": "dec",
-      "output_bytes": 2097152
+      "output_bytes": 2097152,
+      "samples_ns": [
+        14534243,
+        13418824,
+        13838837,
+        14106710,
+        15872209
+      ]
     },
     {
       "format": "xz",
       "implementation": "Python",
-      "median_ms": 46.69,
-      "median_us": 46690,
-      "mib_s": 42,
+      "median_ms": 46.227436,
+      "median_ns": 46227436,
+      "median_us": 46227,
+      "mib_s": 43,
       "operation": "enc",
-      "output_bytes": 27512
+      "output_bytes": 27512,
+      "samples_ns": [
+        46227436,
+        45325317,
+        46236690,
+        46094225,
+        47078818
+      ]
     },
     {
       "format": "xz",
       "implementation": "Python",
-      "median_ms": 35.881,
-      "median_us": 35881,
+      "median_ms": 36.187441,
+      "median_ns": 36187441,
+      "median_us": 36187,
       "mib_s": 55,
       "operation": "dec",
-      "output_bytes": 2097152
+      "output_bytes": 2097152,
+      "samples_ns": [
+        35769011,
+        36187441,
+        36165078,
+        37055320,
+        36232760
+      ]
     }
   ],
   "rounds": 5,
   "suite": "bzip2_xz",
-  "tools": {
+  "tool_versions": {
     "alien": "-O2 --strict-types",
-    "bzip2": "1.0.8",
-    "go": "go1.27.3",
+    "bzip2": "bzip2, a block-sorting file compressor.  Version 1.0.8, 13-Jul-2019.",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "python": "Python 3.14.10",
-    "xz": "5.2.5"
+    "xz": "xz (XZ Utils) 5.2.5"
   },
-  "uptime_after": "23:36:08 up 2 days, 12:29,  0 users,  load average: 33.60, 28.11, 23.73",
-  "uptime_before": "23:36:02 up 2 days, 12:29,  0 users,  load average: 34.87, 28.27, 23.76"
+  "uptime_after": "00:55:18 up 2 days, 13:48,  0 users,  load average: 12.54, 13.35, 14.82",
+  "uptime_before": "00:55:13 up 2 days, 13:48,  0 users,  load average: 10.84, 13.03, 14.72"
 }

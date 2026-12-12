@@ -4,6 +4,8 @@
 (import sh :as sh)
 (import str :as s)
 (import bench :as stat)
+(import sjson :as json)
+(import san_probe :as sp)
 
 ;; Validates external tools before any optional work is attempted.
 (def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)
@@ -83,8 +85,40 @@
       (print (cat "| " a " | " (str x) " | " (str y) " | " (str z) " |"))
       (table (cdr arms) out))))
 
-;; Stops immediately on a wrong output SHA, and preserves raw per-round values for variance analysis.
-(def- measure ((tools Tools) (dir str) (one str) (cpus str)) -> i64 (!io !exec)
+;; Strips SemVer/PEP-440 local "+..." build metadata and newlines from a live tool version string.
+(def- clean-ver ((raw str)) -> str
+  (let* ((l (s/trim (car (s/split-lines raw)))) (p (string-find l "+" 0)))
+    (if (fx< p 0) l (sub l 0 p))))
+
+;; Builds per-arm JSON map containing both medians and raw per-round MB/s samples.
+(def- arms-json ((arms (list str)) (out Samples) (acc (map str any))) -> (map str any)
+  (if (null arms) acc
+    (let* ((a (car arms)) (s1 (reverse (get-or out (cat a "-1") nil)))
+           (s8 (reverse (get-or out (cat a "-8") nil))) (sd (reverse (get-or out (cat a "-decode") nil)))
+           (row (map "encode_1c_mb_s" (stat/median-f64 s1) "encode_8c_mb_s" (stat/median-f64 s8)
+                     "decode_1c_mb_s" (stat/median-f64 sd)
+                     "encode_1c_samples" (apply vec s1) "encode_8c_samples" (apply vec s8)
+                     "decode_1c_samples" (apply vec sd))))
+      (arms-json (cdr arms) out (put acc a row)))))
+
+;; Runs ASan+UBSan+LSan verification on bench/bpe/baseline.c when the sanitizer toolchain links libpcre2-8.
+(def- check-c-san ((dir str) (one str) (taskset str)) -> str (!io !fs-ro !exec)
+  (let ((cc (sp/san-cc-or-skip! 'asan-ubsan nil "bpe baseline.c ASan+UBSan+LSan")))
+    (if (null cc) "skip"
+      (let* ((bin (sh/path-join dir "c-san"))
+             (bld (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror" "-pthread")
+                                       (append (sp/sanitizer-flags 'asan-ubsan) (list "bench/bpe/baseline.c" "-lpcre2-8" "-o" bin))) "")))
+        (if (not (fx= (at bld 0) 0))
+          (progn (print "[SKIP] bpe baseline.c ASan+UBSan+LSan: sanitizer toolchain cannot link libpcre2-8") "skip")
+          (progn
+            (step nil (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1" "UBSAN_OPTIONS=halt_on_error=1"
+                            taskset "-c" one bin dir "1" "verify"))
+            (print "[PASS] bpe baseline.c ASan+UBSan+LSan clean")
+            "pass"))))))
+
+;; Stops immediately on a wrong output SHA, preserves raw per-round samples, and writes optional JSON output.
+(def- measure ((tools Tools) (dir str) (one str) (cpus str) (vers (map str str)) (san-status str) (out-json str))
+  -> i64 (!io !fs !exec !try)
   (let* ((arms (list "alien" "c" "go" "node" "python"))
          (start (step nil (list (tools-uptime tools))))
          (h1 (verify tools arms dir 1 one nil "")) (h8 (verify tools arms dir 8 cpus nil h1))
@@ -92,36 +126,63 @@
     (print (cat "Start: " start))
     (print (cat "Affinity: 1c=" one "; 8c=" cpus))
     (print (cat "SHA-256, encode: " h8 "\nSHA-256, decode: " hd))
-    (let ((out (rounds tools arms dir one cpus 1 (map))))
+    (let* ((out (rounds tools arms dir one cpus 1 (map)))
+           (tr-s (reverse (get-or out "train" nil)))
+           (tr-m (stat/median-f64 tr-s))
+           (end (step nil (list (tools-uptime tools)))))
       (print "| Arm | 1c encode MB/s | 8c encode MB/s | 1c decode MB/s |")
       (print "| --- | ---: | ---: | ---: |")
       (table arms out)
-      (print (cat "Alien training (1 MiB, 4,096 vocab) median MB/s: " (str (stat/median-f64 (get-or out "train" nil)))))
-      (print (cat "End: " (step nil (list (tools-uptime tools)))))
+      (print (cat "Alien training (1 MiB, 4,096 vocab) median MB/s: " (str tr-m)))
+      (print (cat "End: " end))
+      (if (fx> (len out-json) 0)
+        (let ((doc (map "suite" "bpe" "cpu_1c" (int one) "cpus_8c" cpus "rounds" 9
+                        "c_sanitizers" san-status "sha256_encode" h8 "sha256_decode" hd
+                        "tool_versions" vers "uptime_before" start "uptime_after" end
+                        "arms" (arms-json arms out (map))
+                        "alien_train_1mib_4096_mb_s" tr-m "alien_train_samples" (apply vec tr-s))))
+          (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+            (error (cat "failed to write " out-json))
+            (print (cat "[OK] Wrote " out-json))))
+        nil)
       0)))
 
 ;; Builds only scratch binaries and generates the shared rank/corpus fixtures once.
-(def- build-arms ((dir str) (cpus str) (one str) (python str) (node str) (gcc str) (go str)
-                  (taskset str) (sha str) (uptime str)) -> i64 (!io !fs-ro !exec)
+(def- build-arms ((dir str) (cpus str) (one str) (out-json str) (python str) (node str) (gcc str) (go str)
+                  (taskset str) (sha str) (uptime str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cc (sh/path-join dir "c-arm")) (gg (sh/path-join dir "go-arm")) (aa (sh/path-join dir "alien-arm"))
          (ov (sh/getenv "ALIEN_BIN")) (alien (if (and (stringp ov) (fx> (len ov) 0)) ov "build/alien")))
     (if (not (sh/exec-p alien)) (progn (print "[SKIP] built Alien compiler not found") 0)
-      (progn
-        (step nil (list python "bench/bpe/oracle.py" "corpus" dir))
+      (let* ((_c (step nil (list python "bench/bpe/oracle.py" "corpus" dir)))
+             (san-st (check-c-san dir one taskset))
+             (vers (map "alien" "-O2 --strict-types"
+                        "c" (clean-ver (step nil (list gcc "--version")))
+                        "go" (clean-ver (step nil (list go "version")))
+                        "node" (clean-ver (step nil (list node "--version")))
+                        "python" (clean-ver (step nil (list python "--version"))))))
         (step nil (list gcc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-pthread" "bench/bpe/baseline.c" "-lpcre2-8" "-o" cc))
         (step "bench/bpe/go" (list go "build" "-p" "6" "-mod=readonly" "-o" gg "."))
         (step nil (list alien "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib" "--file" "bench/bpe/alien_arm.aln" "--bin" aa))
-        (measure (make-tools aa cc gg node python taskset sha uptime) dir one cpus)))))
+        (measure (make-tools aa cc gg node python taskset sha uptime) dir one cpus vers san-st out-json)))))
+
+;; Strips optional --out-json PATH from argv, returning #(positional-args out-json).
+(def- split-args ((xs (list str)) (pos (list str)) (out str)) -> (pair (list str) str)
+  (cond ((null xs) (cons (reverse pos) out))
+        ((and (equal (car xs) "--out-json") (pairp (cdr xs))) (split-args (cddr xs) pos (cadr xs)))
+        (t (split-args (cdr xs) (cons (car xs) pos) out))))
 
 ;; Requires explicit CPU placement and dependencies so a claimed comparison never silently loses an arm.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
-  (let* ((args (cdr (sys-argv))) (dir (car args)) (cpus (car (cdr args)))
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((env-out (let ((v (sh/getenv "ALIEN_OUT_JSON"))) (if (stringp v) v "")))
+         (parsed (split-args (cdr (sys-argv)) nil env-out))
+         (args (car parsed)) (out-json (cdr parsed))
+         (dir (if (pairp args) (car args) nil)) (cpus (if (and (pairp args) (pairp (cdr args))) (cadr args) nil))
          (python (lookup "ALIEN_PYTHON_BIN" "python3")) (node (lookup "ALIEN_NODE_BIN" "node"))
          (gcc (lookup "CC" "gcc")) (go (lookup "ALIEN_GO_BIN" "go")) (taskset (sh/which "taskset"))
          (sha (sh/which "sha256sum")) (uptime (sh/which "uptime")) (pc (sh/which "pkg-config")))
     (cond ((not (and (fx= (len args) 2) (stringp dir) (stringp cpus) (sh/dir-p dir)
                      (fx> (string-find cpus "," 0) 0)))
-           (progn (print "usage: ./bench/bpe/run.aln <existing scratch-dir> <cpu0,cpu1,...,cpu7>") 2))
+           (progn (print "usage: ./bench/bpe/run.aln <existing scratch-dir> <cpu0,cpu1,...,cpu7> [--out-json PATH]") 2))
           ((or (null python) (null node) (null gcc) (null go) (null taskset) (null sha) (null uptime) (null pc))
            (progn (print "[SKIP] BPE benchmark needs Python, Node, gcc, go, taskset, sha256sum, uptime and pkg-config") 0))
           ((not (fx= (at (sh/exec-cmd (list pc "--exists" "libpcre2-8") "") 0) 0))
@@ -130,4 +191,4 @@
            (progn (print "[SKIP] BPE benchmark: Python tiktoken unavailable") 0))
           ((not (fx= (at (sh/exec-cmd (list node "-p" "require.resolve('@dqbd/tiktoken/lite')") "") 0) 0))
            (progn (print "[SKIP] BPE benchmark: @dqbd/tiktoken unavailable") 0))
-          (t (build-arms (sh/abs-path dir) cpus (sub cpus 0 (string-find cpus "," 0)) python node gcc go taskset sha uptime)))))
+          (t (build-arms (sh/abs-path dir) cpus (sub cpus 0 (string-find cpus "," 0)) out-json python node gcc go taskset sha uptime)))))
