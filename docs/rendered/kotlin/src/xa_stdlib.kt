@@ -579,23 +579,21 @@ fun xaStdScanStr(s: String, idx: Long, n: Long, acc: List<Any?>, term: Long): Pa
             if (e < n && charCodeAt(s, e) == term) {
                 return Pair(e + 1L, xaStdJoinRev(acc2))
             } else {
-                return Pair(null, if (term == 34L) "Unterminated string literal" else "Unterminated |symbol|")
+                return xaStdUnclosedToken(term)
             }
         }
         charCodeAt(s, e) == term -> {
             return Pair(e + 1L, xaStdJoinRev(acc2))
         }
         else -> {
-            return xaStdScanStrEsc(s, e, n, acc2, term)
+            return xaStdScanStr(s, e + 2L, n, Pair(xaStdUnesc(stringRef(s, e + 1L)), acc2), term)
         }
     }
 }
 
-// Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+// Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 fun xaStdScanStrEsc(s: String, idx: Long, n: Long, acc: List<Any?>, term: Long): Pair<Long?, String> {
-    val nxtch = stringRef(s, idx + 1L)
-    val rep = xaStdUnesc(nxtch)
-    return xaStdScanStr(s, idx + 2L, n, Pair(rep, acc), term)
+    return xaStdScanStr(s, idx + 2L, n, Pair(xaStdUnesc(stringRef(s, idx + 1L)), acc), term)
 }
 
 // Slices one delimited token with no temporary chunk list on the common unescaped path.
@@ -612,7 +610,13 @@ fun xaStdReadDelimited(s: String, idx: Long, n: Long, term: Long): Pair<Long?, S
             return xaStdUnclosedToken(term)
         }
         else -> {
-            return xaStdScanStrEsc(s, end, n, if (end > idx) listOf(sub(s, idx, end)) else null, term)
+            return xaStdScanStr(
+                s,
+                end + 2L,
+                n,
+                Pair(xaStdUnesc(stringRef(s, end + 1L)), if (end > idx) listOf(sub(s, idx, end)) else null),
+                term
+            )
         }
     }
 }
@@ -976,7 +980,9 @@ fun xaStdParseRparen(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind
             val `val` = xaStdCloseFrame(kind, items)
             val parent = parents.first
             val head = parent.first
-            return xaStdAttach(`val`, s, idx, n, head.second, parent.second, head.first, parents.second)
+            val ppfx = parent.second
+            val v = if (ppfx == null) `val` else xaStdWrapQuotes(`val`, ppfx)
+            return xaStdParseLoop(s, idx, n, Pair(v, head.second), null, head.first, parents.second)
         }
     }
 }
@@ -987,7 +993,9 @@ fun xaStdParseDelimited(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, k
     if (nidx == null) {
         return listOf("err", sv)
     } else {
-        return xaStdAttach(if (cc == 124L) sym(sv) else sv, s, nidx, n, items, pfx, kind, parents)
+        val `val` = if (cc == 124L) sym(sv) else sv
+        val v = if (pfx == null) `val` else xaStdWrapQuotes(`val`, pfx)
+        return xaStdParseLoop(s, nidx, n, Pair(v, items), null, kind, parents)
     }
 }
 

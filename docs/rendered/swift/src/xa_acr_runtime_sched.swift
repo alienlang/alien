@@ -3044,7 +3044,8 @@ private func xaAcrRtSchedWorkerDispatch() -> Any? {
                                 ">",
                                 ["load", "i64", ["i64->ptr", ["+", "tc", 128064]], 0],
                                 ["load", "i64", ["i64->ptr", ["+", "tc", 128072]], 0]
-                            ]
+                            ],
+                            ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0], 0]
                         ],
                         ["set!", "wake_p", 1]
                     ],

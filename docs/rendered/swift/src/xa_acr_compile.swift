@@ -807,14 +807,12 @@ func xaAcrClPopBottomForm(_ wSym: Any?, _ outSym: Any?) -> Any? {
                                                     "progn",
                                                     [
                                                         "if",
-                                                        ["==", ["load-acq", "i64", ["i64->ptr", wSym], 152], 0],
                                                         [
-                                                            "store-rel",
-                                                            "i64",
-                                                            ["i64->ptr", wSym],
-                                                            160,
-                                                            ["+", ["load", "i64", ["i64->ptr", wSym], 160], 1]
-                                                        ]
+                                                            "and",
+                                                            ["==", ["load-acq", "i64", ["i64->ptr", wSym], 152], 0],
+                                                            ["==", ["load-acq", "i64", ["i64->ptr", ["+", "cl_bs", 130304]], 0], 0]
+                                                        ],
+                                                        ["xadd", "i64", ["i64->ptr", wSym], 160, 1]
                                                     ],
                                                     ["set!", outSym, "cl_a"]
                                                 ]
@@ -913,15 +911,10 @@ func xaAcrClPopTopForm(_ wSym: Any?, _ outSym: Any?) -> Any? {
                                             [
                                                 "and",
                                                 ["==", ["+", "cl_tt", 1], "cl_tb"],
-                                                ["==", ["load-acq", "i64", ["i64->ptr", wSym], 152], 0]
+                                                ["==", ["load-acq", "i64", ["i64->ptr", wSym], 152], 0],
+                                                ["==", ["load-acq", "i64", ["i64->ptr", ["+", "cl_ts", 130304]], 0], 0]
                                             ],
-                                            [
-                                                "store-rel",
-                                                "i64",
-                                                ["i64->ptr", wSym],
-                                                160,
-                                                ["+", ["load", "i64", ["i64->ptr", wSym], 160], 1]
-                                            ]
+                                            ["xadd", "i64", ["i64->ptr", wSym], 160, 1]
                                         ],
                                         ["set!", outSym, "cl_ta"],
                                         ["break"]
@@ -1018,14 +1011,13 @@ func xaAcrClDrainOvfUnlockForm(_ wSym: Any?, _ tcSym: Any?, _ actSym: Any?) -> A
                             ["store", "i64", ["i64->ptr", wSym], 152, 0],
                             [
                                 "if",
-                                ["and", ["==", "cl_ovf", 1], ["<=", "cl_b", "cl_t"]],
                                 [
-                                    "store-rel",
-                                    "i64",
-                                    ["i64->ptr", wSym],
-                                    160,
-                                    ["+", ["load", "i64", ["i64->ptr", wSym], 160], 1]
-                                ]
+                                    "and",
+                                    ["==", "cl_ovf", 1],
+                                    ["<=", "cl_b", "cl_t"],
+                                    ["==", ["load-acq", "i64", ["i64->ptr", ["+", tcSym, 130304]], 0], 0]
+                                ],
+                                ["xadd", "i64", ["i64->ptr", wSym], 160, 1]
                             ],
                             ["store-rel", "i64", ["i64->ptr", wSym], 0, 0]
                         ],
@@ -1461,11 +1453,15 @@ func xaAcrClParkIoHandoffForm() -> Any? {
                                         [
                                             "if",
                                             [
-                                                "<=",
-                                                ["load-acq", "i64", ["i64->ptr", ["+", "stc", 128064]], 0],
-                                                ["load-acq", "i64", ["i64->ptr", ["+", "stc", 127936]], 0]
+                                                "and",
+                                                [
+                                                    "<=",
+                                                    ["load-acq", "i64", ["i64->ptr", ["+", "stc", 128064]], 0],
+                                                    ["load-acq", "i64", ["i64->ptr", ["+", "stc", 127936]], 0]
+                                                ],
+                                                ["==", ["load-acq", "i64", ["i64->ptr", ["+", "stc", 130304]], 0], 0]
                                             ],
-                                            ["store-rel", "i64", ["i64->ptr", "w"], 160, ["+", ["load", "i64", ["i64->ptr", "w"], 160], 1]]
+                                            ["xadd", "i64", ["i64->ptr", "w"], 160, 1]
                                         ]
                                     ],
                                     ["if", ["==", "nxt", 0], ["store", "i64", ["i64->ptr", "w"], 16, 0]],

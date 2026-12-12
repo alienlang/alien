@@ -538,7 +538,6 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
 [[nodiscard]] AlVal xa_std_pr_params(auto ps, auto lp, auto rp);
 [[nodiscard]] AlVal xa_std_pr_if_alt(auto r3, auto ind, auto pad, auto stk);
 [[nodiscard]] AlVal xa_std_pr_loop(auto stk, auto out, auto lp, auto rp);
-[[nodiscard]] std::tuple<std::optional<int64_t>, std::string> xa_std_scan_str_esc(std::string s, int64_t idx, int64_t n, std::vector<AlVal> acc, int64_t term);
 [[nodiscard]] std::tuple<std::optional<int64_t>, std::string> xa_std_unclosed_token(int64_t term);
 [[nodiscard]] AlVal xa_std_dot_marker();
 [[nodiscard]] std::tuple<AlSym, AlVal> xa_std_parse_loop(std::string s, int64_t idx, int64_t n, auto items, auto pfx, int64_t kind, auto parents);
@@ -1081,24 +1080,34 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
 [[nodiscard]] std::tuple<std::optional<int64_t>, std::string> xa_std_scan_str(std::string s, int64_t idx, int64_t n, std::vector<AlVal> acc, int64_t term) {
   const auto e = xa_std_scan_run(s, idx, n, term);
   const auto acc2 = al_if((e > idx), [&]() { return al_cons(al_sub(s, idx, e), acc); }, [&]() { return acc; });
-  if ((e + int64_t{1}) >= n) {
-    if ((e < n) && al_equal(al_at(s, e), term)) {
-      return std::make_tuple((e + int64_t{1}), xa_std_join_rev(acc2));
+  if (al_fx_add(e, int64_t{1}) >= n) {
+    if ((e < n) && (al_at(s, e) == term)) {
+      return std::make_tuple(al_fx_add(e, int64_t{1}), xa_std_join_rev(acc2));
     } else {
-      return std::make_tuple(std::nullopt, (al_equal(term, int64_t{34}) ? al_str("Unterminated string literal") : al_str("Unterminated |symbol|")));
+      return xa_std_unclosed_token(term);
     }
-  } else if (al_equal(al_at(s, e), term)) {
-    return std::make_tuple((e + int64_t{1}), xa_std_join_rev(acc2));
+  } else if (al_at(s, e) == term) {
+    return std::make_tuple(al_fx_add(e, int64_t{1}), xa_std_join_rev(acc2));
   } else {
-    return xa_std_scan_str_esc(s, e, n, acc2, term);
+    return xa_std_scan_str(
+      s,
+      al_fx_add(e, int64_t{2}),
+      n,
+      al_cons(xa_std_unesc(al_string_ref(s, al_fx_add(e, int64_t{1}))), acc2),
+      term
+    );
   }
 }
 
-/// Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+/// Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 [[nodiscard]] std::tuple<std::optional<int64_t>, std::string> xa_std_scan_str_esc(std::string s, int64_t idx, int64_t n, std::vector<AlVal> acc, int64_t term) {
-  const auto nxtch = al_string_ref(s, (idx + int64_t{1}));
-  const auto rep = xa_std_unesc(nxtch);
-  return xa_std_scan_str(s, (idx + int64_t{2}), n, al_cons(rep, acc), term);
+  return xa_std_scan_str(
+    s,
+    al_fx_add(idx, int64_t{2}),
+    n,
+    al_cons(xa_std_unesc(al_string_ref(s, al_fx_add(idx, int64_t{1}))), acc),
+    term
+  );
 }
 
 /// Slices one delimited token with no temporary chunk list on the common unescaped path.
@@ -1111,11 +1120,11 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
   } else if (al_fx_add(end, int64_t{1}) >= n) {
     return xa_std_unclosed_token(term);
   } else {
-    return xa_std_scan_str_esc(
+    return xa_std_scan_str(
       s,
-      end,
+      al_fx_add(end, int64_t{2}),
       n,
-      al_if((end > idx), [&]() { return al_list(al_sub(s, idx, end)); }, [&]() { return nullptr; }),
+      al_cons(xa_std_unesc(al_string_ref(s, al_fx_add(end, int64_t{1}))), al_if((end > idx), [&]() { return al_list(al_sub(s, idx, end)); }, [&]() { return nullptr; })),
       term
     );
   }
@@ -1487,13 +1496,14 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
     const auto val = xa_std_close_frame(kind, al_narrow<std::vector<AlVal>>(items));
     const auto parent = al_head(parents);
     const auto head = al_head(parent);
-    return xa_std_attach(
-      val,
+    const auto ppfx = al_tail(parent);
+    const auto v = al_if(al_is_null(ppfx), [&]() { return val; }, [&]() { return xa_std_wrap_quotes(val, ppfx); });
+    return xa_std_parse_loop(
       s,
       idx,
       n,
-      al_tail(head),
-      al_tail(parent),
+      al_cons(v, al_tail(head)),
+      nullptr,
       al_head(head),
       al_tail(parents)
     );
@@ -1506,16 +1516,9 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
   if (al_is_null(nidx)) {
     return std::make_tuple(al_sym("err"), sv);
   } else {
-    return xa_std_attach(
-      al_if((cc == int64_t{124}), [&]() { return al_sym(sv); }, [&]() { return sv; }),
-      s,
-      nidx,
-      n,
-      items,
-      pfx,
-      kind,
-      parents
-    );
+    const auto val = al_if((cc == int64_t{124}), [&]() { return al_sym(sv); }, [&]() { return sv; });
+    const auto v = al_if(al_is_null(pfx), [&]() { return val; }, [&]() { return xa_std_wrap_quotes(val, pfx); });
+    return xa_std_parse_loop(s, nidx, n, al_cons(v, items), nullptr, kind, parents);
   }
 }
 

@@ -13525,20 +13525,18 @@
 ;; Scans a delimited string (34) or |symbol| (124) into (values next-idx text), or (values nil msg) if unterminated.
 (def xa-std-scan-str ((s str) (idx i64) (n i64) (acc list) (term i64)) -> (values (? i64) str)
   (let* ((e (xa-std-scan-run s idx n term))
-         (acc2 (if (> e idx) (cons (sub s idx e) acc) acc)))
+         (acc2 (if (fx> e idx) (cons (sub s idx e) acc) acc)))
     (cond
-      ((>= (+ e 1) n)
-       (if (and (< e n) (equal (char-code-at s e) term))
-         (values (+ e 1) (xa-std-join-rev acc2))
-         (values nil (if (equal term 34) "Unterminated string literal" "Unterminated |symbol|"))))
-      ((equal (char-code-at s e) term) (values (+ e 1) (xa-std-join-rev acc2)))
-      (t (xa-std-scan-str-esc s e n acc2 term)))))
+      ((fx>= (fx+ e 1) n)
+       (if (and (fx< e n) (fx= (char-code-at s e) term))
+         (values (fx+ e 1) (xa-std-join-rev acc2))
+         (xa-std-unclosed-token term)))
+      ((fx= (char-code-at s e) term) (values (fx+ e 1) (xa-std-join-rev acc2)))
+      (t (xa-std-scan-str s (fx+ e 2) n (cons (xa-std-unesc (string-ref s (fx+ e 1))) acc2) term)))))
 
-;; Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+;; Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 (def xa-std-scan-str-esc ((s str) (idx i64) (n i64) (acc list) (term i64)) -> (values (? i64) str)
-  (let* ((nxtch (string-ref s (+ idx 1)))
-         (rep (xa-std-unesc nxtch)))
-    (xa-std-scan-str s (+ idx 2) n (cons rep acc) term)))
+  (xa-std-scan-str s (fx+ idx 2) n (cons (xa-std-unesc (string-ref s (fx+ idx 1))) acc) term))
 
 ;; Slices one delimited token with no temporary chunk list on the common unescaped path.
 (def xa-std-read-delimited ((s str) (idx i64) (n i64) (term i64)) -> (values (? i64) str)
@@ -13547,7 +13545,10 @@
       ((fx>= end n) (xa-std-unclosed-token term))
       ((fx= (char-code-at s end) term) (values (fx+ end 1) (sub s idx end)))
       ((fx>= (fx+ end 1) n) (xa-std-unclosed-token term))
-      (t (xa-std-scan-str-esc s end n (if (fx> end idx) (list (sub s idx end)) nil) term)))))
+      (t
+       (xa-std-scan-str s (fx+ end 2) n
+         (cons (xa-std-unesc (string-ref s (fx+ end 1))) (if (fx> end idx) (list (sub s idx end)) nil))
+         term)))))
 
 ;; Reads one string token, preserving its case and bytes.
 (def xa-std-tok-str ((s str) (idx i64) (n i64)) -> (values (? i64) str)
@@ -13749,15 +13750,19 @@
     (t
      (let* ((val (xa-std-close-frame kind items))
             (parent (car parents))
-            (head (car parent)))
-       (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
+            (head (car parent))
+            (ppfx (cdr parent))
+            (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+       (xa-std-parse-loop s idx n (cons v (cdr head)) nil (car head) (cdr parents))))))
 
 ;; Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 (def xa-std-parse-delimited ((s str) (idx i64) (n i64) items pfx (kind i64) parents (cc i64)) -> (tuple sym any)
   (bind ((nidx (? i64)) (sv str)) (xa-std-read-delimited s idx n cc)
     (if (null nidx)
       (vec 'err sv)
-      (xa-std-attach (if (fx= cc 124) (sym sv) sv) s nidx n items pfx kind parents))))
+      (let* ((val (if (fx= cc 124) (sym sv) sv))
+             (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+        (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
 
 ;; Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
 ;; Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
@@ -15001,7 +15006,7 @@
          (values (fx+ e 1) (xa-std-join-rev acc2))
          (xa-std-unclosed-token term)))
       ((fx= (char-code-at s e) term) (values (fx+ e 1) (xa-std-join-rev acc2)))
-      (t (xa-std-scan-str-esc s e n acc2 term)))))
+      (t (xa-std-scan-str s (fx+ e 2) n (cons (xa-std-unesc (string-ref s (fx+ e 1))) acc2) term)))))
 
 (defun xa-std-scan-str-esc (s idx n acc term)
   (xa-std-scan-str s (fx+ idx 2) n (cons (xa-std-unesc (string-ref s (fx+ idx 1))) acc) term))
@@ -15032,7 +15037,10 @@
       ((fx>= end n) (xa-std-unclosed-token term))
       ((fx= (char-code-at s end) term) (values (fx+ end 1) (sub s idx end)))
       ((fx>= (fx+ end 1) n) (xa-std-unclosed-token term))
-      (t (xa-std-scan-str-esc s end n (if (fx> end idx) (list (sub s idx end)) nil) term)))))
+      (t
+       (xa-std-scan-str s (fx+ end 2) n
+         (cons (xa-std-unesc (string-ref s (fx+ end 1))) (if (fx> end idx) (list (sub s idx end)) nil))
+         term)))))
 
 (defun xa-std-tok-str (s idx n) (xa-std-read-delimited s idx n 34))
 
@@ -15161,7 +15169,9 @@
   (mv-let (nidx sv) (xa-std-read-delimited s idx n cc)
     (if (null nidx)
       (vec 'err sv)
-      (xa-std-attach (if (fx= cc 124) (sym sv) sv) s nidx n items pfx kind parents))))
+      (let* ((val (if (fx= cc 124) (sym sv) sv))
+             (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+        (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
 
 (defun xa-std-parse-rparen (s idx n items pfx kind parents)
   (cond
@@ -15172,8 +15182,10 @@
     (t
      (let* ((val (xa-std-close-frame kind items))
             (parent (car parents))
-            (head (car parent)))
-       (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
+            (head (car parent))
+            (ppfx (cdr parent))
+            (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+       (xa-std-parse-loop s idx n (cons v (cdr head)) nil (car head) (cdr parents))))))
 
 (defun xa-std-parse-loop (s idx n items pfx kind parents)
   (let ((idx (bytes-skip-ws s idx)))
@@ -449383,9 +449395,8 @@ RH U2 ^ !RH0 xA8w
           (if (or (== ql 2) (and (>= ql 256) (== (and ql 255) 0)))
             (tailcall "rt_acr_signal_sleeping_peer" w)))))
 
-    ;; Before giving up the probing role, acquire-read peers' runnext, FIFO and published Chase-Lev work.
-    ;; Pairs with publication then the StoreLoad barrier in local delivery: either the departing prober sees
-    ;; the work or the producer sees the counter change and wakes a sleeper. Call without locks.
+    ;; Before giving up the probing role, acquire-read peers' runnext, FIFO, Chase-Lev, and MPSC inbox work;
+    ;; pairs with publication + StoreLoad barrier so either this prober sees work or the producer wakes a sleeper.
     (routine "rt_acr_peer_runnext_locked" ((w i64)) -> (i64)
       (attrs noguard)
       (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
@@ -449397,8 +449408,10 @@ RH U2 ^ !RH0 xA8w
           (let* ((peer i64 (+ warr (* k 192))) (stc i64 (load-acq i64 (i64->ptr peer) 48)))
             (if (and (!= peer w)
                      (or (!= (load-acq i64 (i64->ptr peer) 80) 0) (!= (load-acq i64 (i64->ptr peer) 152) 0)
-                         (and (!= stc 0) (< (load-acq i64 (i64->ptr (+ stc 127936)) 0)
-                                            (load-acq i64 (i64->ptr (+ stc 128000)) 0))))) (ret 1)))
+                         (and (!= stc 0)
+                              (or (< (load-acq i64 (i64->ptr (+ stc 127936)) 0)
+                                     (load-acq i64 (i64->ptr (+ stc 128000)) 0))
+                                  (!= (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0))))) (ret 1)))
           (set! k (+ k 1)))
         (ret 0)))
 
@@ -451514,7 +451527,8 @@ RH U2 ^ !RH0 xA8w
           (store i64 (i64->ptr act) 16 0)
           (call-void "rt_acr_runq_push_locked" w act)
           (if (or (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
-                  (> (load i64 (i64->ptr (+ tc 128064)) 0) (load i64 (i64->ptr (+ tc 128072)) 0)))
+                  (> (load i64 (i64->ptr (+ tc 128064)) 0) (load i64 (i64->ptr (+ tc 128072)) 0))
+                  (!= (load-acq i64 (i64->ptr (+ tc 130304)) 0) 0))
             (set! wake_p 1))
           (if (!= wake_p 0)
             (progn
@@ -459246,6 +459260,7 @@ RH U2 ^ !RH0 xA8w
               (while (< s 24)
                 (if (or (!= (load-acq i64 (i64->ptr w) 8) 0)
                         (!= (load-acq i64 (i64->ptr w) 80) 0)
+                        (!= (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)
                         (> (load i64 (i64->ptr (+ stc 128064)) 0) (load i64 (i64->ptr (+ stc 128072)) 0))
                         (!= (load-acq i64 (i64->ptr self_act) 216) 0)
                         (== (load-acq i64 (i64->ptr self_act) 192) 2))
@@ -460390,6 +460405,7 @@ RH U2 ^ !RH0 xA8w
               (while (< s 24)
                 (if (or (!= (load-acq i64 (i64->ptr w) 8) 0)
                         (!= (load-acq i64 (i64->ptr w) 80) 0)
+                        (!= (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)
                         (!= (load-acq i64 (i64->ptr self_act) 216) 0)
                         (== (load-acq i64 (i64->ptr self_act) 192) 2))
                   (ret 0))
@@ -472291,8 +472307,9 @@ RH U2 ^ !RH0 xA8w
                        (store i64 (i64->ptr (+ cl_bs 128072)) 0 (+ cl_t 1))
                        (if cl_ok
                          (progn
-                           (if (== (load-acq i64 (i64->ptr ,w-sym) 152) 0)
-                             (store-rel i64 (i64->ptr ,w-sym) 160 (+ (load i64 (i64->ptr ,w-sym) 160) 1)))
+                           (if (and (== (load-acq i64 (i64->ptr ,w-sym) 152) 0)
+                                    (== (load-acq i64 (i64->ptr (+ cl_bs 130304)) 0) 0))
+                             (xadd i64 (i64->ptr ,w-sym) 160 1))
                            (set! ,out-sym cl_a)))))
                    (progn
                      (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_t)
@@ -472325,8 +472342,9 @@ RH U2 ^ !RH0 xA8w
                  (if cl_tok
                    (progn
                      (store i64 (i64->ptr (+ cl_ts 128072)) 0 (+ cl_tt 1))
-                     (if (and (== (+ cl_tt 1) cl_tb) (== (load-acq i64 (i64->ptr ,w-sym) 152) 0))
-                       (store-rel i64 (i64->ptr ,w-sym) 160 (+ (load i64 (i64->ptr ,w-sym) 160) 1)))
+                     (if (and (== (+ cl_tt 1) cl_tb) (== (load-acq i64 (i64->ptr ,w-sym) 152) 0)
+                              (== (load-acq i64 (i64->ptr (+ cl_ts 130304)) 0) 0))
+                       (xadd i64 (i64->ptr ,w-sym) 160 1))
                      (set! ,out-sym cl_ta)
                      (break)))))))))))
 
@@ -472371,8 +472389,9 @@ RH U2 ^ !RH0 xA8w
                (store i64 (i64->ptr ,w-sym) 8 0)
                (store i64 (i64->ptr ,w-sym) 16 0)
                (store i64 (i64->ptr ,w-sym) 152 0)
-               (if (and (== cl_ovf 1) (<= cl_b cl_t))
-                 (store-rel i64 (i64->ptr ,w-sym) 160 (+ (load i64 (i64->ptr ,w-sym) 160) 1)))
+               (if (and (== cl_ovf 1) (<= cl_b cl_t)
+                        (== (load-acq i64 (i64->ptr (+ ,tc-sym 130304)) 0) 0))
+                 (xadd i64 (i64->ptr ,w-sym) 160 1))
                (store-rel i64 (i64->ptr ,w-sym) 0 0))
              ;; Huge backlog (> room): unlink head + bounded 16-actor prefix touching ONLY act+56 under w.lock
              ;; (holds w.lock 4x shorter under heavy fanout bursts while still amortizing locks 17x).
@@ -472551,9 +472570,10 @@ RH U2 ^ !RH0 xA8w
                    (store i64 (i64->ptr w) 8 nxt)
                    (store i64 (i64->ptr w) 152 ql_d)
                    (if (== ql_d 0)
-                     (if (<= (load-acq i64 (i64->ptr (+ stc 128064)) 0)
-                             (load-acq i64 (i64->ptr (+ stc 127936)) 0))
-                       (store-rel i64 (i64->ptr w) 160 (+ (load i64 (i64->ptr w) 160) 1))))
+                     (if (and (<= (load-acq i64 (i64->ptr (+ stc 128064)) 0)
+                                  (load-acq i64 (i64->ptr (+ stc 127936)) 0))
+                              (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0))
+                       (xadd i64 (i64->ptr w) 160 1)))
                    (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
                    ,(xa-acr-cl-park-io-switch-form))
                  (call-void "rt_spin_unlock" w)))))
