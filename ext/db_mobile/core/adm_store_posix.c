@@ -1039,7 +1039,7 @@ static void record_intent_quarantine(AdmStore *store, int ed_fd, const char *enc
     if (adm_intent_failed_filename(cur_known, cur_boot, fname, sizeof(fname)) != ADM_OK) {
         return;
     }
-    int fd = openat(ed_fd, fname, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = openat(ed_fd, fname, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd >= 0) {
         close(fd);
         (void)flush_dir_fd(NULL, ed_fd, fname, NULL);
@@ -1479,8 +1479,13 @@ static AdmStatus ancestry_flush(AdmStore *store, uint8_t cls) {
 }
 
 static AdmStatus flush_named_file_in_dir(AdmStore *store, int dirfd, const char *fname) {
-    int fd = openat(dirfd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = openat(dirfd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
+        return ADM_ERR_PERSIST_FAILED;
+    }
+    struct stat fst;
+    if (fstat(fd, &fst) < 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
         return ADM_ERR_PERSIST_FAILED;
     }
     int ferr = 0;
@@ -2616,7 +2621,7 @@ static AdmStatus cache_get_fd(AdmStoreHandle *h, const char *fname, bool for_wri
     for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
         if (h->cache[i].used && strcmp(h->cache[i].name, fname) == 0) {
             if (for_write && !h->cache[i].writable) {
-                int nfd = openat(h->ed_fd, fname, O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+                int nfd = openat(h->ed_fd, fname, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
                 if (nfd < 0) {
                     if (errno == ENOENT) {
                         return ADM_ERR_NOT_FOUND;
@@ -2662,7 +2667,7 @@ static AdmStatus cache_get_fd(AdmStoreHandle *h, const char *fname, bool for_wri
             return est;
         }
     }
-    int flags = (for_write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW;
+    int flags = (for_write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     bool created_now = false;
     int fd = -1;
     if (create_if_missing) {
@@ -2922,7 +2927,7 @@ static AdmStatus activate_log_fd(AdmStoreHandle *h, uint64_t log_seq, bool creat
         return ADM_OK;
     }
 
-    int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create_if_missing ? O_CREAT : 0);
+    int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (create_if_missing ? O_CREAT : 0);
     bool created_now = false;
     if (create_if_missing) {
         struct stat st;
@@ -3022,14 +3027,18 @@ AdmStatus adm_store_handle_flush_log(AdmStoreHandle *h, uint64_t log_seq, uint64
         }
     } else {
         /* Inactive log: open transiently (at most +1 FD, closed before return -> strictly <= 23 FDs). */
-        fd = openat(h->ed_fd, fname, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        fd = openat(h->ed_fd, fname, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) {
             return (errno == ENOENT) ? ADM_ERR_NOT_FOUND : ADM_ERR_PERSIST_FAILED;
         }
+        struct stat lst;
+        if (fstat(fd, &lst) < 0 || !S_ISREG(lst.st_mode)) {
+            close(fd);
+            return ADM_ERR_CORRUPT;
+        }
         transient_fd = true;
         if (lg == NULL) {
-            struct stat lst;
-            uint64_t sz = (fstat(fd, &lst) == 0) ? (uint64_t)lst.st_size : 0u;
+            uint64_t sz = (uint64_t)lst.st_size;
             lg = alloc_log_ledger(h, log_seq, sz);
         }
     }
