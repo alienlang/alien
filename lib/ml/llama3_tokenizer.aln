@@ -225,22 +225,16 @@
   (def- mtab-slot ((ia i64) (ib i64)) -> i64
     (fxand (fx+ (fx* ia 2654435761) (fx* ib 40503)) 1048575))
 
-  ;; Linear-probing insert into mt: keeps first/lowest rank on duplicates and enforces 75% load cap (786432).
-  (def- mtab-put-and-next ((txt str) (next-p i64) (n i64) (bmap any) (rank i64) (cnt i64)
-                           (mt !i64-vec) (slot i64) (key i64) (val i64) (rem i64)) -> (pair sym any)
+  ;; Probes borrowed merge hash table mt for key: returns empty slot >= 0, -2 if duplicate, or -1 if table full.
+  (def- mtab-find-slot ((mt &i64-vec) (slot i64) (key i64) (rem i64)) -> i64
     (if (fx<= rem 0)
-      (cons 'err "l3tok-load-hf: merge hash table full")
+      -1
       (let* ((idx (fxshl slot 1))
              (cur (i64-vec-ref mt idx)))
         (cond
-          ((fx= cur key) (scan-merges txt next-p n bmap (fx+ rank 1) cnt mt))
-          ((fx< cur 0)
-           (if (fx>= cnt 786432)
-             (cons 'err "l3tok-load-hf: too many distinct BPE merges (exceeds 786432 load cap)")
-             (scan-merges txt next-p n bmap (fx+ rank 1) (fx+ cnt 1)
-                          (put (put mt idx key) (fx+ idx 1) val))))
-          (t (mtab-put-and-next txt next-p n bmap rank cnt mt
-                                (fxand (fx+ slot 1) 1048575) key val (fx- rem 1)))))))
+          ((fx= cur key) -2)
+          ((fx< cur 0) idx)
+          (t (mtab-find-slot mt (fxand (fx+ slot 1) 1048575) key (fx- rem 1)))))))
 
   ;; Looks up (ia, ib) in read-only merge table: returns packed (rank << 18) | id_ab, or -1 if absent.
   (def- mtab-get ((mt i64-vec) (ia i64) (ib i64)) -> i64
@@ -259,18 +253,27 @@
               ((fx< cur 0) -1)
               (t (mtab-get-go mt (fxand (fx+ slot 1) 1048575) key (fx- rem 1)))))))
 
-  ;; Inserts one merge pair (sa, sb) at rank into mt, keeping first/lowest rank on duplicates and capping at 75% load.
-  (def- merge-insert-step ((txt str) (next-p i64) (n i64) (bmap any) (rank i64) (cnt i64)
-                           (mt !i64-vec) (sa str) (sb str)) -> (pair sym any)
+  ;; Looks up pair (sa, sb) in bmap and probes borrowed mt; returns (idx key val) with idx >= 0 to write, -2 skip, -1 full, -3 load cap.
+  (def- merge-probe ((bmap any) (rank i64) (cnt i64) (mt &i64-vec) (sa str) (sb str)) -> (values i64 i64 i64)
     (let* ((ia (map-get-or bmap sa -1))
            (ib (map-get-or bmap sb -1))
            (iab (map-get-or bmap (cat sa sb) -1)))
       (if (and (fx>= ia 0) (fx< ia 262144) (fx>= ib 0) (fx< ib 262144) (fx>= iab 0) (fx< iab 262144))
-        (mtab-put-and-next txt next-p n bmap rank cnt mt (mtab-slot ia ib)
-                           (fxor (fxshl ia 18) ib) (fxor (fxshl rank 18) iab) 1048576)
-        (scan-merges txt next-p n bmap (fx+ rank 1) cnt mt))))
+        (let* ((key (fxor (fxshl ia 18) ib))
+               (val (fxor (fxshl rank 18) iab))
+               (idx (mtab-find-slot mt (mtab-slot ia ib) key 1048576)))
+          (if (and (fx>= idx 0) (fx>= cnt 786432))
+            (values -3 0 0)
+            (values idx key val)))
+        (values -2 0 0))))
 
-  ;; Scans "merges": [ ... ] populating open-addressed merge hash table mt, returning (ok . mt) or (err . msg).
+  ;; Formats a merge-table insert failure code as a human-readable error pair.
+  (def- mtab-err ((st i64)) -> (pair sym any)
+    (if (fx= st -1)
+      (cons 'err "l3tok-load-hf: merge hash table full")
+      (cons 'err "l3tok-load-hf: too many distinct BPE merges (exceeds 786432 load cap)")))
+
+  ;; Scans "merges": [ ... ] populating open-addressed merge hash table mt (pure self-tail, O(1) Wasm32 stack).
   (def- scan-merges ((txt str) (i i64) (n i64) (bmap any) (rank i64) (cnt i64) (mt !i64-vec)) -> (pair sym any)
     (let ((p (jskip txt i n)))
       (cond
@@ -283,7 +286,14 @@
                 (sp (string-find ms " " 0)))
            (if (fx< sp 0)
              (scan-merges txt (nth 1 sr) n bmap (fx+ rank 1) cnt mt)
-             (merge-insert-step txt (nth 1 sr) n bmap rank cnt mt (sub ms 0 sp) (sub ms (fx+ sp 1) (len ms))))))
+             (bind ((idx i64) (key i64) (val i64))
+               (merge-probe bmap rank cnt mt (sub ms 0 sp) (sub ms (fx+ sp 1) (len ms)))
+               (cond
+                 ((fx>= idx 0)
+                  (scan-merges txt (nth 1 sr) n bmap (fx+ rank 1) (fx+ cnt 1)
+                               (put (put mt idx key) (fx+ idx 1) val)))
+                 ((fx= idx -2) (scan-merges txt (nth 1 sr) n bmap (fx+ rank 1) cnt mt))
+                 (t (mtab-err idx)))))))
         ((fx= (byte txt p) 91)
          (let ((p1 (jskip txt (fx+ p 1) n)))
            (if (or (fx>= p1 n) (not (fx= (byte txt p1) 34)))
@@ -299,7 +309,14 @@
                             (p4 (jskip txt (nth 1 sr2) n)))
                        (if (or (fx>= p4 n) (not (fx= (byte txt p4) 93)))
                          (cons 'err "l3tok-load-hf: malformed array merge entry (expected closing ']')")
-                         (merge-insert-step txt (fx+ p4 1) n bmap rank cnt mt (nth 0 sr1) (nth 0 sr2)))))))))))
+                         (bind ((idx i64) (key i64) (val i64))
+                           (merge-probe bmap rank cnt mt (nth 0 sr1) (nth 0 sr2))
+                           (cond
+                             ((fx>= idx 0)
+                              (scan-merges txt (fx+ p4 1) n bmap (fx+ rank 1) (fx+ cnt 1)
+                                           (put (put mt idx key) (fx+ idx 1) val)))
+                             ((fx= idx -2) (scan-merges txt (fx+ p4 1) n bmap (fx+ rank 1) cnt mt))
+                             (t (mtab-err idx)))))))))))))
         (t (cons 'err "l3tok-load-hf: unexpected token in \"merges\" array")))))
 
   ;; Builds pvec of raw byte strings for token ids 0..v-1.
@@ -694,7 +711,11 @@
     (let ((buf (if (fx= (len pending) 0) raw (cat pending raw))))
       (utf8-scan buf 0 (len buf) 0 nil)))
 
-  ;; Scans valid UTF-8 runs from index i, emitting slices and buffering any valid incomplete suffix.
+  ;; Appends any valid prefix before an invalid byte at i plus U+FFFD to acc.
+  (def- utf8-push-bad ((buf str) (i i64) (run-start i64) (acc (list str))) -> (list str)
+    (cons (utf8-fffd) (if (fx> i run-start) (cons (sub buf run-start i) acc) acc)))
+
+  ;; Scans valid UTF-8 runs from index i, emitting slices and buffering any valid incomplete suffix (pure self-tail).
   (def- utf8-scan ((buf str) (i i64) (n i64) (run-start i64) (acc (list str))) -> (pair str str)
     (if (fx>= i n)
       (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) "")
@@ -706,34 +727,32 @@
              ((fx> (fx+ i 2) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
              ((utf8-cont-p (byte buf (fx+ i 1))) (utf8-scan buf (fx+ i 2) n run-start acc))
-             (t (utf8-emit-bad buf i n run-start acc))))
+             (t (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))))
           ((and (fx>= b0 224) (fx<= b0 239))
            (cond
              ((fx= (fx+ i 1) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
-             ((not (utf8-b1-3-ok b0 (byte buf (fx+ i 1)))) (utf8-emit-bad buf i n run-start acc))
+             ((not (utf8-b1-3-ok b0 (byte buf (fx+ i 1))))
+              (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))
              ((fx= (fx+ i 2) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
              ((utf8-cont-p (byte buf (fx+ i 2))) (utf8-scan buf (fx+ i 3) n run-start acc))
-             (t (utf8-emit-bad buf i n run-start acc))))
+             (t (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))))
           ((and (fx>= b0 240) (fx<= b0 244))
            (cond
              ((fx= (fx+ i 1) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
-             ((not (utf8-b1-4-ok b0 (byte buf (fx+ i 1)))) (utf8-emit-bad buf i n run-start acc))
+             ((not (utf8-b1-4-ok b0 (byte buf (fx+ i 1))))
+              (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))
              ((fx= (fx+ i 2) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
-             ((not (utf8-cont-p (byte buf (fx+ i 2)))) (utf8-emit-bad buf i n run-start acc))
+             ((not (utf8-cont-p (byte buf (fx+ i 2))))
+              (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))
              ((fx= (fx+ i 3) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
              ((utf8-cont-p (byte buf (fx+ i 3))) (utf8-scan buf (fx+ i 4) n run-start acc))
-             (t (utf8-emit-bad buf i n run-start acc))))
-          (t (utf8-emit-bad buf i n run-start acc))))))
-
-  ;; Emits valid prefix before an invalid byte at i, appends U+FFFD, and continues from i + 1.
-  (def- utf8-emit-bad ((buf str) (i i64) (n i64) (run-start i64) (acc (list str))) -> (pair str str)
-    (let ((acc1 (if (fx> i run-start) (cons (sub buf run-start i) acc) acc)))
-      (utf8-scan buf (fx+ i 1) n (fx+ i 1) (cons (utf8-fffd) acc1))))
+             (t (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))))
+          (t (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))))))
 
   ;; Flushes any remaining incomplete trailing UTF-8 bytes at end-of-stream as U+FFFD.
   (def l3tok-utf8-flush ((pending str)) -> str
