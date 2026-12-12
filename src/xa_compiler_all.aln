@@ -62496,22 +62496,22 @@
 ;; Core I/O and error-trap routines rt_core_fmt_u64 through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
 (def- xa-air-rt-core-io-err-part-4 ()
   '(
-    ;; Self-contained unsigned decimal formatter for core error traps (no Wave-1 numeric/BigInt dependency).
+    ;; Self-contained unsigned decimal formatter for core error traps (no Wave-1 dep; i64 scratch address for Rule P1).
     (routine "rt_core_fmt_u64" ((u i64)) -> (val)
-      (let ((buf ptr (alloca 24))
+      (let ((buf_i i64 (ptr->i64 (alloca 24)))
             (i i64 24)
             (v i64 u))
         (if (== v 0)
-          (progn (set! i 23) (store i8 buf 23 (trunc i8 48)))
+          (progn (set! i 23) (store i8 (i64->ptr buf_i) 23 (trunc i8 48)))
           (while (!= v 0)
             (let ((q i64 (udiv v 10))
                   (r i64 (urem v 10)))
               (set! i (- i 1))
-              (store i8 buf i (trunc i8 (+ 48 r)))
+              (store i8 (i64->ptr buf_i) i (trunc i8 (+ 48 r)))
               (set! v q))))
         (let* ((n i64 (- 24 i))
                (s val (call "rt_str_alloc" n)))
-          (memcpy (i64->ptr (+ (- (val->i64 s) 2) 16)) (ptr+ buf i) n)
+          (memcpy (i64->ptr (+ (- (val->i64 s) 2) 16)) (i64->ptr (+ buf_i i)) n)
           (ret s))))
 
     ;; Closure arity mismatch: "Arity mismatch: <name> expects N argument(s), got M\n".
@@ -137953,7 +137953,7 @@ FC U3 ^GCLB $2:DFGdjhWLyVGd1Jnbg4WZzRXaudGIkVGc0hGIlh3YlVGZlRG !FC0 I1YP @TA #HA
 HC U11 ^iBLBgAICIAQA $10:KA !HC0 #FA @ZA #JA @QA I14S+bfwH8QhDCAAAgUg7DAEAAwDCaHAAAASLuk/IloyIFs6Ig0iDZASBG+/AAAAINY+QUXT2L8B1hES9AQAAAwdAh0gADBS5Isc3g0i9hO6 @gA #KA @IC I1YN @JC #LA @IC #MA @LB #NA @iB #NA @iB
 KC A9 ^ !KC0 IVo90N06aY2DfQIAAAAAAg0iGhASDCMBIlD+0pBSDaMGItoBIVIw1deZIdMBlAOAAAAAAAAADj0iGUGSHTQJgDAAAAAAAAww #OA
 LC A27 ^KCMClAJA $21:mVnbjRXav5G !LC0 #FA @ZA VhUilrGAINI7ogUi9BPSNWD @JA oD @KC lx0icUCAAAAAMlYXojUhAX3VNV421Jw6Ql0iziSAAAASL2H8oD @KC ItYToj0iJCZAAAASJ2E6IVIw1xCSFmMdng0ixi8//HASL2H8oD @KC ItYTojUgBj///HASLmASJ2E6IVIw0RNSN2A @NC INYwCgUhAXXFIlIylh0xEUC4AAAAAAAAAgUis31wxI96GYGkINowBg0D2SDEIVo91JPSFK9fVgUiIXGSHTQJgDAAAAAAAAASJyeXDjUiFBOSJWF2Il41oD @MC JlIwItYdgj0iVhdSNinDMlYwIVo0+RMSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpMlYwpr2///P
-OC A15 ^TBMC !OC0 #FA @ZA VhUilrGAINI74xUjdBITJ2F8IV4/0hUuYAAAAsuNBtrCAAAAIlI+xIdS3PPSJacQ7qAAAAASJifMSn09zj0gpHASNKEMI9gvAz0idBfQISwCIl49IV4/1VMSJ2E6rHBuwAAAAEEiDdBSHXE6XAAAAgLGAAAAMtYXozUKYjUiFBOSJeM6 @MC I1IeOg0i1BPTL2F6MFg3ItYVgjUhS7nYIlY0INo+AN3RIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lDTPYrHEh4HINoxBg0gHHASDqeA1teZIdMBlAOAAAAAAAAAIlI7dNMSBn+AzjUpINo4HQXBIlY0zTaZIdMBlAOAAAAAAAAAIlI7dNM
+OC A15 ^TBMC !OC0 #FA @ZA VhUilrGAINI74hUjFBISJWE8IV4/0RUuYAAAAsuMBtrCAAAAIlI+xIdS3PPSJacQ7qAAAAASJifMSn09zj0gpHASLWE8INowwAEiUgASJePSF+fdJjUiNh+6RkLMAAAAAhISXg0xFh+FAAAA4iBAAAATL2F6MlC2IlYRgjUiHjO @MC I1IeOg0iNBPTL2F6K1INZg0iVBOSFKtfihUiRj0g6D0cHhUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXOM9gteQEifg0gGHASDecAINo6BU36lh0xEUC4AAAAAAAAAgUis31wIFc6DMPSli0gifAdFgUiRPPplh0xEUC4AAAAAAAAAgUis31w
 PC U24 ^YALBQCICRCOCSCTCUCIALCQA $18:BJXa0lHItl2ctFGdjhmOgA $19:gUGewV2Y0NHI $20:gEmcnVXbl5Gd $21:zB $22:sAyZvRHI $23:KA !PC0 #FA @ZA #JA @QA I14S8bfwH8QhiFAAAgUg7DAEAAwDCWVAAAATL2F6JF4+GQAAA8whEFAAAg0iLxPSJqMSBrOCMt4WMwUidBOSLOEFIFY4/DAAAg0g5DyDF+QAAAg9CfwDFaQAAAQSBuvBEAAAPcY+AAAAINo+gUXBIVIw0dCSDqPKPwI5AAAAI1DAAAABPcI2AAAAIFM4Dg0gAjCS5I8DFeMAAAASJ+N6 @LC I1YP @VC IN4xCgUiGjO @IC I1YN @WC #LA @IC Il4wItYfgjO @OC #KA @IC I1YN @XC #LA @IC MtYXgn0g7HAdYgUj1A @NC #LA @IC Il4xrPASJeMSNWD @YC INoxCgO @IC Il4wItYfojO @OC #KA @IC I1YN @ZC #LA @IC #MA @LB #NA @YA #NA @YA
 aC U3 ^bCHC $2:sVmbgUGewV2Y0NHIzRncsAidlNGLg0WYwxCIzxWajVGLg8mcgwWazRHLgc2b0BC !aC0 #FA @ZA I1YB @TA INIwCgUi+jUiHnO @HC
 cC U7 ^dC !cC0 I14R/jUP////fcnKIN4xHg0gnjPTJCeSNyAPMlT62VQ6 @dC JlIzlh0xEUC4AAAAAAAAAMcRxsd6 @dC
@@ -169129,52 +169129,6 @@ RH U2 ^ !RH0 xA8w
               (xa-air-opt-loop-iv-sar-ins-hdr (car rw) fh ivx sar0 nil)
               cblks)))))))
 
-;; Rewrite the cloned `l.eq`/`l.ne` loop guard `cn` in `gbn` to `l.uge`/`l.ult` (with IV `xn` on the left) once the
-;; fast-clone dispatch proved `0 <= b0 < lim`, `lim + c > lim`, and `(lim - b0) & (c - 1) = 0` (exact landing):
-;; bit-exact on every iteration and exposes `0 <=u iv <u lim` directly to AIR-L and MIR verifiers.
-(def- xa-air-opt-loop-eq2u-insts (insts (i i64) (n i64) cn xn eop nop acc)
-  (if (fx>= i n)
-    (xa-air-list-to-vec (reverse acc))
-    (let* ((ins (vec-ref insts i))
-           (ds (xa-air-inst-dsts ins))
-           (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
-           (op (if (equal d0 cn) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) nil))
-           (as (if (equal op eop) (xa-air-inst-args ins) nil))
-           (nins (cond
-                   ((and (fx= (xa-list-len as) 2) (xa-air-opt-licm-var-p (nth 0 as)) (equal (nth 1 (nth 0 as)) xn))
-                    (xa-air-mk-inst ds nop as (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
-                   ((and (fx= (xa-list-len as) 2) (xa-air-opt-licm-var-p (nth 1 as)) (equal (nth 1 (nth 1 as)) xn))
-                    (xa-air-mk-inst ds nop (list (nth 1 as) (nth 0 as))
-                      (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
-                   (t ins))))
-      (xa-air-opt-loop-eq2u-insts insts (fx+ i 1) n cn xn eop nop (cons nins acc)))))
-
-(def- xa-air-opt-loop-eq2u-blks (blks gbn cn xn eop nop acc)
-  (if (null blks) (reverse acc)
-    (let* ((b (car blks))
-           (b1 (if (equal (xa-air-blk-name b) gbn)
-                 (let ((is (xa-air-blk-insts b)))
-                   (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
-                     (xa-air-opt-loop-eq2u-insts is 0 (vec-len is) cn xn eop nop nil)
-                     (xa-air-blk-term b) (xa-air-blk-attrs b)))
-                 b)))
-      (xa-air-opt-loop-eq2u-blks (cdr blks) gbn cn xn eop nop (cons b1 acc)))))
-
-(def- xa-air-opt-loop-eq-to-u (cblks lp iv dk fx blocks bmap vmap)
-  (let* ((gbn (if (and (vec-ref iv 15) (null (vec-ref iv 13)) (fx= (vec-ref iv 14) 0))
-                (get bmap (xa-air-blk-name (vec-ref blocks (vec-ref iv 12))))
-                nil))
-         (cv (if (null gbn) nil (get vmap (vec-ref iv 10))))
-         (cn (if (xa-air-opt-licm-var-p cv) (nth 1 cv) nil))
-         (x (vec-ref iv 3))
-         (xn (if (and (not (null cn)) (xa-air-opt-licm-var-p x))
-               (let ((rx (get vmap (nth 1 x)))) (if (xa-air-opt-licm-var-p rx) (nth 1 rx) (nth 1 x)))
-               nil)))
-    (if (null xn)
-      cblks
-      (let ((inv (vec-ref iv 11)))
-        (xa-air-opt-loop-eq2u-blks cblks gbn cn xn (if inv "l.eq" "l.ne") (if inv "l.uge" "l.ult") nil)))))
-
 ;; Stamp `"lv-bce-fh"` on BCE fast-clone header `fh` (whose dispatch proved `lim + c > lim` and `B0 < lim`).
 (def- xa-air-opt-loop-tag-bce-fh (blks fh acc)
   (if (null blks) (reverse acc)
@@ -187620,6 +187574,53 @@ RH U2 ^ !RH0 xA8w
         (if (and (eq fn1 fn) (eq fn2 fn1) (eq fn3 fn2))
           fn
           (xa-air-opt-l-fn-core fn3))))))
+
+;; Rewrite the cloned `l.eq`/`l.ne` loop guard instruction `cn` to `l.uge`/`l.ult` with IV `xn` on the left.
+(def- xa-air-opt-loop-eq2u-insts (insts (i i64) (n i64) cn xn eop nop acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref insts i))
+           (ds (xa-air-inst-dsts ins))
+           (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+           (op (if (equal d0 cn) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) nil))
+           (as (if (equal op eop) (xa-air-inst-args ins) nil))
+           (nins (cond
+                   ((and (fx= (xa-list-len as) 2) (xa-air-opt-licm-var-p (nth 0 as)) (equal (nth 1 (nth 0 as)) xn))
+                    (xa-air-mk-inst ds nop as (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
+                   ((and (fx= (xa-list-len as) 2) (xa-air-opt-licm-var-p (nth 1 as)) (equal (nth 1 (nth 1 as)) xn))
+                    (xa-air-mk-inst ds nop (list (nth 1 as) (nth 0 as))
+                      (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
+                   (t ins))))
+      (xa-air-opt-loop-eq2u-insts insts (fx+ i 1) n cn xn eop nop (cons nins acc)))))
+
+;; Walk fast-clone blocks `blks` to rewrite guard block `gbn`'s `l.eq`/`l.ne` guard to `l.uge`/`l.ult`.
+(def- xa-air-opt-loop-eq2u-blks (blks gbn cn xn eop nop acc)
+  (if (null blks) (reverse acc)
+    (let* ((b (car blks))
+           (b1 (if (equal (xa-air-blk-name b) gbn)
+                 (let ((is (xa-air-blk-insts b)))
+                   (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                     (xa-air-opt-loop-eq2u-insts is 0 (vec-len is) cn xn eop nop nil)
+                     (xa-air-blk-term b) (xa-air-blk-attrs b)))
+                 b)))
+      (xa-air-opt-loop-eq2u-blks (cdr blks) gbn cn xn eop nop (cons b1 acc)))))
+
+;; Rewrite the cloned `l.eq`/`l.ne` loop guard in `cblks` to `l.uge`/`l.ult` once the BCE dispatch proved
+;; `0 <= b0 < lim`, `lim + c > lim`, and `(lim - b0) & (c - 1) = 0`, exposing `0 <=u iv <u lim` to AIR-L/MIR CT checks.
+(def xa-air-opt-loop-eq-to-u (cblks lp iv dk fx blocks bmap vmap)
+  (let* ((gbn (if (and (vec-ref iv 15) (null (vec-ref iv 13)) (fx= (vec-ref iv 14) 0))
+                (get bmap (xa-air-blk-name (vec-ref blocks (vec-ref iv 12))))
+                nil))
+         (cv (if (null gbn) nil (get vmap (vec-ref iv 10))))
+         (cn (if (xa-air-opt-licm-var-p cv) (nth 1 cv) nil))
+         (x (vec-ref iv 3))
+         (xn (if (and (not (null cn)) (xa-air-opt-licm-var-p x))
+               (let ((rx (get vmap (nth 1 x)))) (if (xa-air-opt-licm-var-p rx) (nth 1 rx) (nth 1 x)))
+               nil)))
+    (if (null xn)
+      cblks
+      (let ((inv (vec-ref iv 11)))
+        (xa-air-opt-loop-eq2u-blks cblks gbn cn xn (if inv "l.eq" "l.ne") (if inv "l.uge" "l.ult") nil)))))
 
 ;;; ============================================================================
 ;;; 2b. Shared GVN & Late AIR-L CFG Optimization

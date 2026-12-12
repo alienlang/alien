@@ -1342,7 +1342,7 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
             listOf(
                 "let",
                 listOf(
-                    listOf("buf", "ptr", listOf("alloca", 24L)),
+                    listOf("buf_i", "i64", listOf("ptr->i64", listOf("alloca", 24L))),
                     listOf("i", "i64", 24L),
                     listOf("v", "i64", "u")
                 ),
@@ -1352,7 +1352,7 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
                     listOf(
                         "progn",
                         listOf("set!", "i", 23L),
-                        listOf("store", "i8", "buf", 23L, listOf("trunc", "i8", 48L))
+                        listOf("store", "i8", listOf("i64->ptr", "buf_i"), 23L, listOf("trunc", "i8", 48L))
                     ),
                     listOf(
                         "while",
@@ -1364,7 +1364,13 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
                                 listOf("r", "i64", listOf("urem", "v", 10L))
                             ),
                             listOf("set!", "i", listOf("-", "i", 1L)),
-                            listOf("store", "i8", "buf", "i", listOf("trunc", "i8", listOf("+", 48L, "r"))),
+                            listOf(
+                                "store",
+                                "i8",
+                                listOf("i64->ptr", "buf_i"),
+                                "i",
+                                listOf("trunc", "i8", listOf("+", 48L, "r"))
+                            ),
                             listOf("set!", "v", "q")
                         )
                     )
@@ -1378,7 +1384,7 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
                     listOf(
                         "memcpy",
                         listOf("i64->ptr", listOf("+", listOf("-", listOf("val->i64", "s"), 2L), 16L)),
-                        listOf("ptr+", "buf", "i"),
+                        listOf("i64->ptr", listOf("+", "buf_i", "i")),
                         "n"
                     ),
                     listOf("ret", "s")

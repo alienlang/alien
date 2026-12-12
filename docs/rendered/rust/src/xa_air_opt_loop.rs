@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 263 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3125,90 +3125,6 @@ fn xa_air_opt_loop_fold_iv_sar(cblks: Val, fh: Val, iv: Val, fn_: Val, fx: Val, 
                 cblks
             }
         }
-    }
-}
-
-/// Rewrite the cloned `l.eq`/`l.ne` loop guard `cn` in `gbn` to `l.uge`/`l.ult` (with IV `xn` on the left) once the
-/// fast-clone dispatch proved `0 <= b0 < lim`, `lim + c > lim`, and `(lim - b0) & (c - 1) = 0` (exact landing):
-/// bit-exact on every iteration and exposes `0 <=u iv <u lim` directly to AIR-L and MIR verifiers.
-// local
-fn xa_air_opt_loop_eq2u_insts(insts: Val, i: i64, n: i64, cn: Val, xn: Val, eop: Val, nop: Val, acc: Val) -> Val {
-    if (i >= n) {
-        xa_air_list_to_vec(reverse(acc))
-    } else {
-        let ins = al_vec_ref(insts, i);
-        let ds = xa_air_inst_dsts(ins);
-        let d0 = (if (pairp(ds) && tail(ds).is_none()) { xa_air_v_dst_name(head(ds)) } else { None });
-        let op = (if (d0 == cn) { xa_air_opt_licm_opstr(xa_air_inst_op(ins)) } else { None });
-        let as_ = (if (op == eop) { xa_air_inst_args(ins) } else { None });
-        let nins = (if ((xa_list_len(as_) == 2) &&
-            al_truthy(&(xa_air_opt_licm_var_p(nth(0, as_)))) &&
-            (nth(1, nth(0, as_)) == xn)) { xa_air_mk_inst(ds, nop, as_, xa_air_inst_facts(ins), xa_air_inst_src(ins), None) } else { (if ((xa_list_len(as_) == 2) &&
-            al_truthy(&(xa_air_opt_licm_var_p(nth(1, as_)))) &&
-            (nth(1, nth(1, as_)) == xn)) { xa_air_mk_inst(
-            ds,
-            nop,
-            vec![nth(1, as_), nth(0, as_)],
-            xa_air_inst_facts(ins),
-            xa_air_inst_src(ins),
-            None
-        ) } else { ins }) });
-        xa_air_opt_loop_eq2u_insts(insts, al_wrap((i + 1)), n, cn, xn, eop, nop, cons(nins, acc))
-    }
-}
-
-// local
-fn xa_air_opt_loop_eq2u_blks(blks: Val, gbn: Val, cn: Val, xn: Val, eop: Val, nop: Val, acc: Val) -> Val {
-    if blks.is_none() {
-        reverse(acc)
-    } else {
-        let b = head(blks);
-        let b1 = if (xa_air_blk_name(b) == gbn) {
-            {
-                let is = xa_air_blk_insts(b);
-                xa_air_mk_blk(
-                    xa_air_blk_id(b),
-                    xa_air_blk_name(b),
-                    xa_air_blk_params(b),
-                    xa_air_opt_loop_eq2u_insts(is, 0, is.len(), cn, xn, eop, nop, None),
-                    xa_air_blk_term(b),
-                    xa_air_blk_attrs(b)
-                )
-            }
-        } else {
-            b
-        };
-        xa_air_opt_loop_eq2u_blks(tail(blks), gbn, cn, xn, eop, nop, cons(b1, acc))
-    }
-}
-
-// local
-fn xa_air_opt_loop_eq_to_u(cblks: Val, lp: Val, iv: Val, dk: Val, fx: Val, blocks: Val, bmap: Val, vmap: Val) -> Val {
-    let gbn = if (al_truthy(&(iv[15])) && iv[13].is_none() && (iv[14] == 0)) {
-        bmap.get(xa_air_blk_name(al_vec_ref(blocks, iv[12])))
-    } else {
-        None
-    };
-    let cv = (if gbn.is_none() { None } else { vmap.get(iv[10]) });
-    let cn = (if al_truthy(&(xa_air_opt_licm_var_p(cv))) { nth(1, cv) } else { None });
-    let x = iv[3];
-    let xn = if ((!cn.is_none()) && al_truthy(&(xa_air_opt_licm_var_p(x)))) {
-        {
-            let rx = vmap.get(nth(1, x));
-            if al_truthy(&(xa_air_opt_licm_var_p(rx))) {
-                nth(1, rx)
-            } else {
-                nth(1, x)
-            }
-        }
-    } else {
-        None
-    };
-    if xn.is_none() {
-        cblks
-    } else {
-        let inv = iv[11];
-        xa_air_opt_loop_eq2u_blks(cblks, gbn, cn, xn, (if al_truthy(&(inv)) { "l.eq" } else { "l.ne" }), (if al_truthy(&(inv)) { "l.uge" } else { "l.ult" }), None)
     }
 }
 
