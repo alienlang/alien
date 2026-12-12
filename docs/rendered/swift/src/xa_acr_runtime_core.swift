@@ -4544,9 +4544,13 @@ private func xaAcrRtCorePeerWake() -> Any? {
                                         "and",
                                         ["!=", "stc", 0],
                                         [
-                                            "<",
-                                            ["load-acq", "i64", ["i64->ptr", ["+", "stc", 127936]], 0],
-                                            ["load-acq", "i64", ["i64->ptr", ["+", "stc", 128000]], 0]
+                                            "or",
+                                            [
+                                                "<",
+                                                ["load-acq", "i64", ["i64->ptr", ["+", "stc", 127936]], 0],
+                                                ["load-acq", "i64", ["i64->ptr", ["+", "stc", 128000]], 0]
+                                            ],
+                                            ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "stc", 130304]], 0], 0]
                                         ]
                                     ]
                                 ]

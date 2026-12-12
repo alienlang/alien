@@ -1921,6 +1921,11 @@ function xaAcrReactorCoreRepollRoutines() {
                     sym("or"),
                     [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 8n], 0n],
                     [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 80n], 0n],
+                    [
+                      sym("!="),
+                      [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 130304n]], 0n],
+                      0n
+                    ],
                     [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 216n], 0n],
                     [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 192n], 2n]
                   ],

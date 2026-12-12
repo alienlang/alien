@@ -5971,9 +5971,13 @@ private fun xaAcrRtCorePeerWake(): Any? {
                                         "and",
                                         listOf("!=", "stc", 0L),
                                         listOf(
-                                            "<",
-                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 127936L)), 0L),
-                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 128000L)), 0L)
+                                            "or",
+                                            listOf(
+                                                "<",
+                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 127936L)), 0L),
+                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 128000L)), 0L)
+                                            ),
+                                            listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 130304L)), 0L), 0L)
                                         )
                                     )
                                 )

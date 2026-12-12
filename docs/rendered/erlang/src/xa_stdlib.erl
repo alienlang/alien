@@ -500,27 +500,33 @@ xa_std_scan_str(S, Idx, N, Acc, Term) ->
         true -> al_cons(al_sub(S, Idx, E), Acc);
         false -> Acc
     end,
-    case ((E + 1) >= N) of
+    case (al_wrap((E + 1)) >= N) of
         true -> case ((E < N) andalso (al_at(S, E) =:= Term)) of
-            true -> {values, (E + 1), xa_std_join_rev(Acc2)};
-            false ->
-                {values, nil, case (Term =:= 34) of
-    true -> "Unterminated string literal";
-    false -> "Unterminated |symbol|"
-end}
+            true -> {values, al_wrap((E + 1)), xa_std_join_rev(Acc2)};
+            false -> xa_std_unclosed_token(Term)
         end;
         false -> case (al_at(S, E) =:= Term) of
-            true -> {values, (E + 1), xa_std_join_rev(Acc2)};
-            false -> xa_std_scan_str_esc(S, E, N, Acc2, Term)
+            true -> {values, al_wrap((E + 1)), xa_std_join_rev(Acc2)};
+            false -> xa_std_scan_str(
+                S,
+                al_wrap((E + 2)),
+                N,
+                al_cons(xa_std_unesc(string_ref(S, al_wrap((E + 1)))), Acc2),
+                Term
+            )
         end
     end.
 
-%% Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+%% Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 % -spec xa_std_scan_str_esc(string(), integer(), integer(), list(), integer()) -> {integer() | nil, string()}.
 xa_std_scan_str_esc(S, Idx, N, Acc, Term) ->
-    Nxtch = string_ref(S, (Idx + 1)),
-    Rep = xa_std_unesc(Nxtch),
-    xa_std_scan_str(S, (Idx + 2), N, al_cons(Rep, Acc), Term).
+    xa_std_scan_str(
+        S,
+        al_wrap((Idx + 2)),
+        N,
+        al_cons(xa_std_unesc(string_ref(S, al_wrap((Idx + 1)))), Acc),
+        Term
+    ).
 
 %% Slices one delimited token with no temporary chunk list on the common unescaped path.
 % -spec xa_std_read_delimited(string(), integer(), integer(), integer()) -> {integer() | nil, string()}.
@@ -532,14 +538,14 @@ xa_std_read_delimited(S, Idx, N, Term) ->
             true -> {values, al_wrap((End + 1)), al_sub(S, Idx, End)};
             false -> case (al_wrap((End + 1)) >= N) of
                 true -> xa_std_unclosed_token(Term);
-                false -> xa_std_scan_str_esc(
+                false -> xa_std_scan_str(
                     S,
-                    End,
+                    al_wrap((End + 2)),
                     N,
-                    case (End > Idx) of
+                    al_cons(xa_std_unesc(string_ref(S, al_wrap((End + 1)))), case (End > Idx) of
                         true -> [al_sub(S, Idx, End)];
                         false -> nil
-                    end,
+                    end),
                     Term
                 )
             end
@@ -889,7 +895,12 @@ xa_std_parse_rparen(S, Idx, N, Items, Pfx, Kind, Parents) ->
                 false -> Val = xa_std_close_frame(Kind, Items),
                 Parent = al_car(Parents),
                 Head = al_car(Parent),
-                xa_std_attach(Val, S, Idx, N, al_cdr(Head), al_cdr(Parent), al_car(Head), al_cdr(Parents))
+                Ppfx = al_cdr(Parent),
+                V = case (Ppfx =:= nil orelse Ppfx =:= []) of
+                    true -> Val;
+                    false -> xa_std_wrap_quotes(Val, Ppfx)
+                end,
+                xa_std_parse_loop(S, Idx, N, al_cons(V, al_cdr(Head)), nil, al_car(Head), al_cdr(Parents))
             end
         end
     end.
@@ -901,19 +912,15 @@ xa_std_parse_delimited(S, Idx, N, Items, Pfx, Kind, Parents, Cc) ->
     case (Nidx =:= nil orelse Nidx =:= []) of
         true -> al_vec([err, Sv]);
         false ->
-            xa_std_attach(
-                case (Cc =:= 124) of
-                    true -> al_sym(Sv);
-                    false -> Sv
-                end,
-                S,
-                Nidx,
-                N,
-                Items,
-                Pfx,
-                Kind,
-                Parents
-            )
+            Val = case (Cc =:= 124) of
+                true -> al_sym(Sv);
+                false -> Sv
+            end,
+            V = case (Pfx =:= nil orelse Pfx =:= []) of
+                true -> Val;
+                false -> xa_std_wrap_quotes(Val, Pfx)
+            end,
+            xa_std_parse_loop(S, Nidx, N, al_cons(V, Items), nil, Kind, Parents)
     end.
 
 %% Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.

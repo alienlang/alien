@@ -11539,17 +11539,30 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                     al_sym("and"),
                     sexp(al_sym("!="), al_sym("stc"), int64_t{0}),
                     sexp(
-                      al_sym("<"),
+                      al_sym("or"),
                       sexp(
-                        al_sym("load-acq"),
-                        al_sym("i64"),
-                        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{127936})),
-                        int64_t{0}
+                        al_sym("<"),
+                        sexp(
+                          al_sym("load-acq"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{127936})),
+                          int64_t{0}
+                        ),
+                        sexp(
+                          al_sym("load-acq"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{128000})),
+                          int64_t{0}
+                        )
                       ),
                       sexp(
-                        al_sym("load-acq"),
-                        al_sym("i64"),
-                        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{128000})),
+                        al_sym("!="),
+                        sexp(
+                          al_sym("load-acq"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{130304})),
+                          int64_t{0}
+                        ),
                         int64_t{0}
                       )
                     )
