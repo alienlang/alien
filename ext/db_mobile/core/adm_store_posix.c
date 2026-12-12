@@ -359,12 +359,25 @@ static bool read_linux_boot_id(char *out, size_t cap) {
         return false;
     }
     char buf[ADM_MAX_BOOT_BYTES + 8];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    size_t len = 0u;
+    while (len < sizeof(buf) - 1u) {
+        ssize_t n = read(fd, buf + len, sizeof(buf) - 1u - len);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        len += (size_t)n;
+    }
     close(fd);
-    if (n <= 0) {
+    if (len == 0u) {
         return false;
     }
-    size_t len = (size_t)n;
     buf[len] = '\0';
     while (len > 0u && (buf[len - 1u] == '\n' || buf[len - 1u] == '\r' || buf[len - 1u] == ' ')) {
         buf[--len] = '\0';
@@ -1244,8 +1257,10 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
         uint64_t g0 = 0u, g1 = 0u;
         if (!io_anom && s0_pres) {
             struct stat st0;
+            size_t got0 = 0u;
             if (fstat(fd0, &st0) == 0 && S_ISREG(st0.st_mode) &&
-                (uint64_t)st0.st_size == ADM_ADMN_SLOT_BYTES && pread(fd0, h0, 32u, 0) == 32 &&
+                (uint64_t)st0.st_size == ADM_ADMN_SLOT_BYTES &&
+                pread_all(fd0, h0, 32u, 0u, &got0, NULL) == 0 && got0 == 32u &&
                 memcmp(h0, "ADMN", 4u) == 0 && adm_get_le32(h0 + 4u) == 1u) {
                 uint16_t f0 = adm_get_le16(h0 + 18u);
                 if ((f0 & 1u) != 0u && (f0 & 0x000Eu) != 0u) {
@@ -1260,8 +1275,10 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
         }
         if (!io_anom && s1_pres) {
             struct stat st1;
+            size_t got1 = 0u;
             if (fstat(fd1, &st1) == 0 && S_ISREG(st1.st_mode) &&
-                (uint64_t)st1.st_size == ADM_ADMN_SLOT_BYTES && pread(fd1, h1, 32u, 0) == 32 &&
+                (uint64_t)st1.st_size == ADM_ADMN_SLOT_BYTES &&
+                pread_all(fd1, h1, 32u, 0u, &got1, NULL) == 0 && got1 == 32u &&
                 memcmp(h1, "ADMN", 4u) == 0 && adm_get_le32(h1 + 4u) == 1u) {
                 uint16_t f1 = adm_get_le16(h1 + 18u);
                 if ((f1 & 1u) != 0u && (f1 & 0x000Eu) != 0u) {
@@ -4086,7 +4103,10 @@ AdmStatus adm_store_vec_open_and_stage(AdmStoreHandle *h, const char *path, bool
     /* Strict EOF check: source must not have grown past fsz mid-copy. */
     if (copy_ok) {
         uint8_t extra = 0u;
-        ssize_t er = read(sfd, &extra, 1u);
+        ssize_t er;
+        do {
+            er = read(sfd, &extra, 1u);
+        } while (er < 0 && errno == EINTR);
         if (er != 0) {
             copy_ok = false;
         }
