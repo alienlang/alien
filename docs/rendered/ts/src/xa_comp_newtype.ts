@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -443,7 +443,7 @@ export function xaNtChkField(rest: unknown): unknown {
   }
 }
 
-/** Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil. */
+/** Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil. */
 export function xaNtLenSlot(t0: unknown): unknown {
   const hn0 = xaNtHeadName(t0);
   const hn = (
@@ -453,13 +453,29 @@ export function xaNtLenSlot(t0: unknown): unknown {
   );
   if ((hn === null)) {
     return null;
-  } else if ((al_equal(hn, "vec") && al_equal(xaListLen(t0), 3n))) {
+  } else if ((al_truthy(xaStrIn(hn, "vec", "vector")) && al_equal(xaListLen(t0), 3n))) {
     return nth(2n, t0);
   } else if ((al_truthy(xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) &&
     al_equal(xaListLen(t0), 2n))) {
     return nth(1n, t0);
   } else {
     return null;
+  }
+}
+
+/** Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17). */
+export function xaNtChkLenExpr(stk: unknown, tps: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const e = head(stk);
+    if ((symbolp(e) && (!(e === null)) && al_truthy(member(stringDowncase(al_str(e)), tps)))) {
+      return xaNtErr(("length parameter " + (formatSexp(e) + " is not supported in a newtype header")));
+    } else if (pairp(e)) {
+      return xaNtChkLenExpr(cons(head(e), cons(tail(e), tail(stk))), tps);
+    } else {
+      return xaNtChkLenExpr(tail(stk), tps);
+    }
   }
 }
 
@@ -470,9 +486,8 @@ export function xaNtChkNoLenParam(stk: unknown, tps: unknown): unknown {
   } else {
     const t0 = head(stk);
     const ls = xaNtLenSlot(t0);
-    if ((symbolp(ls) && (!(ls === null)) && al_truthy(member(stringDowncase(al_str(ls)), tps)))) {
-      return xaNtErr(("length parameter " + (formatSexp(ls) + " is not supported in a newtype header")));
-    } else if ((pairp(t0) && al_truthy(xaProperListP(t0)))) {
+    const _l = ((ls === null) ? true : xaNtChkLenExpr([ls], tps));
+    if ((pairp(t0) && al_truthy(xaProperListP(t0)))) {
       return xaNtChkNoLenParam(xaRevPrepend(t0, tail(stk)), tps);
     } else {
       return xaNtChkNoLenParam(tail(stk), tps);

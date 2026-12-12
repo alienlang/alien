@@ -1041,17 +1041,17 @@ fun xaGtrecReadType(f: Any?): Any? {
 }
 
 // Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-fun xaGtrecJoinAll(fields: Any?, acc: Any?, dyn: Any?): Any? {
+fun xaGtrecJoinAll(fields: Any?, acc: Any?, dyn: Any?, strictP: Any?): Any? {
     when {
         fields == null -> {
             return Pair(if (acc == "none") "nil" else acc, dyn)
         }
         acc == "none" -> {
-            return xaGtrecJoinAll(fields.second, nth(2L, fields.first), dyn)
+            return xaGtrecJoinAll(fields.second, nth(2L, fields.first), dyn, strictP)
         }
         else -> {
-            val jr = xaGtypJoin2Strict(acc, nth(2L, fields.first), dyn, null)
-            return xaGtrecJoinAll(fields.second, jr.first, jr.second)
+            val jr = xaGtypJoin2Strict(acc, nth(2L, fields.first), dyn, strictP)
+            return xaGtrecJoinAll(fields.second, jr.first, jr.second, strictP)
         }
     }
 }
@@ -1131,7 +1131,7 @@ fun xaGtrecOpGet(fv: Any?, kt: Any?, state: Any?, dyn: Any?): Any? {
             return Pair(null, dyn)
         }
         else -> {
-            val jr = xaGtrecJoinAll(fs, "none", dyn)
+            val jr = xaGtrecJoinAll(fs, "none", dyn, state[10])
             return Pair(xaGtypMkOpt(jr.first), jr.second)
         }
     }
@@ -1173,15 +1173,16 @@ fun xaGtrecOpGetOr(fv: Any?, kt: Any?, dt: Any?, state: Any?, dyn: Any?): Any? {
     val k = xaGtrecKeyLit(kt, dyn.first)
     val fs = xaGtrecFFields(fv)
     val dd = xaGtypDeref(dt, dyn.first)
+    val sp = state[10]
     when {
-        (k == null && xaGtrecFOpen(fv) != null && state[10] != null) -> {
+        (k == null && xaGtrecFOpen(fv) != null && sp != null) -> {
             return xaGtrecErr(state, "dynamic-key read of an open record is any, rejected under --strict-types")
         }
         k == null -> {
             if (xaGtrecFOpen(fv) != null) {
                 return Pair(null, dyn)
             } else {
-                return xaGtrecJoinAll(fs, dt, dyn)
+                return xaGtrecJoinAll(fs, dt, dyn, sp)
             }
         }
         (xaGtrecField(fs, k)) == null -> {
@@ -1197,10 +1198,10 @@ fun xaGtrecOpGetOr(fv: Any?, kt: Any?, dt: Any?, state: Any?, dyn: Any?): Any? {
             val fit = if (dd == "nil") dyn else xaGtrecFits(dt, ft, dyn)
             when {
                 ((nth(1L, f)) == null && xaGtypJaWashP(dt, ft, dyn.first) != null) -> {
-                    return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null)
+                    return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp)
                 }
                 (fit == null && xaGtrecFRigidP(fv) == null && (xaGtypEffCastBadP(ft, dyn.first)) == null) -> {
-                    return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null)
+                    return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp)
                 }
                 fit == null -> {
                     return xaGtrecErr(
@@ -1247,12 +1248,12 @@ fun xaGtrecPutRigidKeys(ks: Any?, fv: Any?, vt: Any?, state: Any?, dyn: Any?): A
 }
 
 // Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-fun xaGtrecWidenMap(fs: Any?, kt: Any?, vt: Any?, dyn: Any?): Any? {
+fun xaGtrecWidenMap(fs: Any?, kt: Any?, vt: Any?, dyn: Any?, strictP: Any?): Any? {
     if (xaGtrecNegClaimP(fs, dyn.first) != null) {
         error("Type error: a record whose fields make a negative effect claim cannot widen to a map")
     } else {
-        val jk = xaGtypJoin2Strict(kt, "sym", dyn, null)
-        val jv = if (vt == "none") xaGtrecJoinAll(fs, "none", jk.second) else xaGtrecJoinAll(fs, vt, jk.second)
+        val jk = xaGtypJoin2Strict(kt, "sym", dyn, strictP)
+        val jv = if (vt == "none") xaGtrecJoinAll(fs, "none", jk.second, strictP) else xaGtrecJoinAll(fs, vt, jk.second, strictP)
         return Pair(listOf("g", "map", listOf(jk.first, jv.first)), jv.second)
     }
 }
@@ -1283,7 +1284,7 @@ fun xaGtrecOpPut(t0: Any?, fv: Any?, kt: Any?, vt: Any?, state: Any?, dyn: Any?)
             ), dyn)
         }
         else -> {
-            return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn)
+            return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn, state[10])
         }
     }
 }
@@ -1302,7 +1303,7 @@ fun xaGtrecOpDel(t0: Any?, fv: Any?, kt: Any?, state: Any?, dyn: Any?): Any? {
             )
         }
         k == null -> {
-            return xaGtrecWidenMap(fs, kt, "none", dyn)
+            return xaGtrecWidenMap(fs, kt, "none", dyn, state[10])
         }
         (f == null && xaGtrecFRigidP(fv) != null) -> {
             return xaGtrecNoKey(state, k, fs)
