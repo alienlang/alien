@@ -645,13 +645,18 @@
 (def- test-wasm-stack ((fails (list str))) -> (list str)
   (let* ((esc-s (cat "\"" (rep-sb "\\n" 10000 (strbuf-new 20480)) "\""))
          (uni-s (cat "\"" (rep-sb "\\u0041" 5000 (strbuf-new 32768)) "\""))
+         (mix-s (cat "\"" (rep-sb "\\n\\u0041" 3000 (strbuf-new 25000)) "\""))
          (obj-s (build-flat-obj 0 10000 (strbuf-push-byte! (strbuf-new 131072) 123)))
          (xml-s (cat "<svg>" (rep-sb "<t>x</t>" 10000 (strbuf-new 90000)) "</svg>"))
+         (xml-doc (cat "<svg>" (rep-sb "<text>a</text>" 4500 (strbuf-new 64000)) "</svg>"))
          (esc-ok (match (prof/json-decode esc-s)
                    ((r/Ok v) (match v ((prof/JStr x) (fx= (len x) 10000)) (_ nil)))
                    ((r/Err _e) nil)))
          (uni-ok (match (prof/json-decode uni-s)
                    ((r/Ok v) (match v ((prof/JStr x) (fx= (len x) 5000)) (_ nil)))
+                   ((r/Err _e) nil)))
+         (mix-ok (match (prof/json-decode mix-s)
+                   ((r/Ok v) (match v ((prof/JStr x) (fx= (len x) 6000)) (_ nil)))
                    ((r/Err _e) nil)))
          (obj-ok (match (prof/json-decode obj-s)
                    ((r/Ok v) (match v ((prof/JObj kvs) (fx= (length kvs) 10000)) (_ nil)))
@@ -659,8 +664,10 @@
     (->> fails
       (check "wasm-stack-json-escapes" esc-ok)
       (check "wasm-stack-json-unicode" uni-ok)
+      (check "wasm-json-6000-escapes" mix-ok)
       (check "wasm-stack-json-flat-obj" obj-ok)
-      (check "wasm-stack-xml-text" (equal (xml-counts xml-s) (cons 10001 0))))))
+      (check "wasm-stack-xml-text" (equal (xml-counts xml-s) (cons 10001 0)))
+      (check "wasm-xml-4500-text" (equal (xml-counts xml-doc) (cons 4501 0))))))
 
 ;; Runs every group and reports the first failures, or the pass marker followed by the render digest.
 (def main () -> str

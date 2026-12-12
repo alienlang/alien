@@ -74,22 +74,22 @@
   (def- parse-err ((i i64) (msg str)) -> str
     (cat "datalog: parse error at offset " (str i) ": " msg))
 
-  ;; Decodes one escape sequence at bs and continues O(n) scanning with cached quote offset q0.
-  (def- scan-string-esc ((src str) (bs i64) (n i64) (q0 i64) (sb !strbuf)) -> (r/Result (pair str i64) str)
+  ;; Decodes one escape sequence at bs, returning (values byte-val next-i next-q0 err-or-nil).
+  (def- scan-string-esc ((src str) (bs i64) (n i64) (q0 i64)) -> (values i64 i64 i64 (? str))
     (if (fx>= (fx+ bs 1) n)
-      (r/Err (parse-err bs "unterminated escape sequence"))
+      (values 0 bs q0 (parse-err bs "unterminated escape sequence"))
       (let* ((e (byte src (fx+ bs 1)))
              (nx (fx+ bs 2))
              (nq (if (and (fx>= q0 0) (fx< q0 nx)) (bytes-find-byte-in src nx n 34) q0)))
         (cond
-          ((fx= e 34) (scan-string-sb src nx n nq (strbuf-push-byte! sb 34)))
-          ((fx= e 92) (scan-string-sb src nx n nq (strbuf-push-byte! sb 92)))
-          ((fx= e 110) (scan-string-sb src nx n nq (strbuf-push-byte! sb 10)))
-          ((fx= e 114) (scan-string-sb src nx n nq (strbuf-push-byte! sb 13)))
-          ((fx= e 116) (scan-string-sb src nx n nq (strbuf-push-byte! sb 9)))
-          (t (r/Err (parse-err bs "invalid escape sequence")))))))
+          ((fx= e 34) (values 34 nx nq nil))
+          ((fx= e 92) (values 92 nx nq nil))
+          ((fx= e 110) (values 10 nx nq nil))
+          ((fx= e 114) (values 13 nx nq nil))
+          ((fx= e 116) (values 9 nx nq nil))
+          (t (values 0 bs q0 (parse-err bs "invalid escape sequence")))))))
 
-  ;; Span-scans the remainder of an escaped string literal into sb in strict O(n) time carrying cached quote offset q0.
+  ;; Span-scans the remainder of an escaped string literal into sb in O(n) time and O(1) Wasm32 stack.
   (def- scan-string-sb ((src str) (i i64) (n i64) (q0 i64) (sb !strbuf)) -> (r/Result (pair str i64) str)
     (if (fx>= i n)
       (r/Err (parse-err i "unterminated string literal"))
@@ -101,7 +101,8 @@
           ((fx>= z 0) (r/Err (parse-err z "NUL byte in string literal")))
           ((fx>= bs 0)
            (let (((sb1 !strbuf) (if (fx> bs i) (strbuf-push-str! sb (sub src i bs)) sb)))
-             (scan-string-esc src bs n q0 sb1)))
+             (bind ((ch i64) (nx i64) (nq i64) (emsg (? str))) (scan-string-esc src bs n q0)
+               (if (not (null emsg)) (r/Err emsg) (scan-string-sb src nx n nq (strbuf-push-byte! sb1 ch))))))
           ((fx>= q0 0)
            (let (((sb1 !strbuf) (if (fx> q0 i) (strbuf-push-str! sb (sub src i q0)) sb)))
              (r/Ok (cons (strbuf-to-str sb1) (fx+ q0 1)))))
@@ -121,7 +122,8 @@
           ((fx>= bs 0)
            (let* (((sb0 !strbuf) (strbuf-new (fx+ (fx- e0 i) 16)))
                   ((sb1 !strbuf) (if (fx> bs i) (strbuf-push-str! sb0 (sub src i bs)) sb0)))
-             (scan-string-esc src bs n q sb1)))
+             (bind ((ch i64) (nx i64) (nq i64) (emsg (? str))) (scan-string-esc src bs n q)
+               (if (not (null emsg)) (r/Err emsg) (scan-string-sb src nx n nq (strbuf-push-byte! sb1 ch))))))
           ((fx>= q 0) (r/Ok (cons (sub src i q) (fx+ q 1))))
           (t (r/Err (parse-err n "unterminated string literal")))))))
 

@@ -346,32 +346,56 @@
     (KTable (id i64) (rest (list Slot)) (a8 (list PlacedSlot)) (a4 (list PlacedSlot))
             (a2 (list PlacedSlot)) (a1 (list PlacedSlot)) (bad-align bool) (bad-id bool) (max-id i64)))
 
-  ;; Resumes the enclosing table or reference vector after placing one child object at pos.
-  (def- place-ret ((o Out) (pos i64) (stk (list PlaceFrame))) -> (pair Out i64)
-    (if (null stk)
-      (cons o pos)
-      (let ((tail (cdr stk)))
-        (match (car stk)
-          ((KRefs rest acc) (place-refs-go o rest (cons pos acc) tail))
-          ((KTable id rest a8 a4 a2 a1 ba bi mx)
-           (bucket-go o rest a8 (cons (make-placedslot id "" pos) a4) a2 a1 ba bi mx tail))))))
+  ;; Trampoline work state so place-loop is directly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (data PlaceWork
+    (PWGo (x Fb))
+    (PWRefs (xs (list Fb)) (acc (list i64)))
+    (PWBucket (ss (list Slot)) (a8 (list PlacedSlot)) (a4 (list PlacedSlot))
+              (a2 (list PlacedSlot)) (a1 (list PlacedSlot)) (bad-align bool) (bad-id bool) (max-id i64))
+    (PWRet (pos i64)))
 
-  ;; Places objects of a reference vector in reverse order, then writes the uoffset vector.
-  (def- place-refs-go ((o Out) (xs (list Fb)) (acc (list i64)) (stk (list PlaceFrame))) -> (pair Out i64)
-    (if (null xs)
-      (let ((p (place-refs (cons o acc)))) (place-ret (car p) (cdr p) stk))
-      (place-go o (car xs) (cons (KRefs (cdr xs) acc) stk))))
-
-  ;; Places one object in O(1) call stack using the explicit worklist stk.
-  (def- place-go ((o Out) (x Fb) (stk (list PlaceFrame))) -> (pair Out i64)
-    (match x
-      ((FbString s) (let ((p (place-string o s))) (place-ret (car p) (cdr p) stk)))
-      ((FbVec width align count bytes) (let ((p (place-vec o width align count bytes))) (place-ret (car p) (cdr p) stk)))
-      ((FbRefs items) (place-refs-go o (reverse items) nil stk))
-      ((FbTable slots) (bucket-go o slots nil nil nil nil nil nil -1 stk))))
+  ;; Places one object in true O(1) call stack using explicit worklist stk (self-tail-recursive on Wasm32).
+  (def- place-loop ((o Out) (w PlaceWork) (stk (list PlaceFrame))) -> (pair Out i64)
+    (match w
+      ((PWGo x)
+       (match x
+         ((FbString s) (let ((p (place-string o s))) (place-loop (car p) (PWRet (cdr p)) stk)))
+         ((FbVec width align count bytes) (let ((p (place-vec o width align count bytes))) (place-loop (car p) (PWRet (cdr p)) stk)))
+         ((FbRefs items) (place-loop o (PWRefs (reverse items) nil) stk))
+         ((FbTable slots) (place-loop o (PWBucket slots nil nil nil nil nil nil -1) stk))))
+      ((PWRefs xs acc)
+       (if (null xs)
+         (let ((p (place-refs (cons o acc)))) (place-loop (car p) (PWRet (cdr p)) stk))
+         (place-loop o (PWGo (car xs)) (cons (KRefs (cdr xs) acc) stk))))
+      ((PWBucket ss a8 a4 a2 a1 ba bi mx)
+       (if (null ss)
+         (let ((p (finish-table o a8 a4 a2 a1 ba bi mx))) (place-loop (car p) (PWRet (cdr p)) stk))
+         (match (car ss)
+           ((Ref id x)
+            (let ((bad (or bi (fx< id 0) (fx>= id 1024)))
+                  (nmx (if (fx> id mx) id mx)))
+              (place-loop o (PWGo x) (cons (KTable id (cdr ss) a8 a4 a2 a1 ba bad nmx) stk))))
+           ((Inline id al b)
+            (let* ((ps (make-placedslot id b -1))
+                   (bad (or bi (fx< id 0) (fx>= id 1024)))
+                   (nmx (if (fx> id mx) id mx))
+                   (n8 (if (fx= al 8) (cons ps a8) a8))
+                   (n4 (if (fx= al 4) (cons ps a4) a4))
+                   (n2 (if (fx= al 2) (cons ps a2) a2))
+                   (n1 (if (fx= al 1) (cons ps a1) a1))
+                   (nba (or ba (not (align-ok? al)))))
+              (place-loop o (PWBucket (cdr ss) n8 n4 n2 n1 nba bad nmx) stk))))))
+      ((PWRet pos)
+       (if (null stk)
+         (cons o pos)
+         (let ((tail (cdr stk)))
+           (match (car stk)
+             ((KRefs rest acc) (place-loop o (PWRefs rest (cons pos acc)) tail))
+             ((KTable id rest a8 a4 a2 a1 ba bi mx)
+              (place-loop o (PWBucket rest a8 (cons (make-placedslot id "" pos) a4) a2 a1 ba bi mx) tail))))))))
 
   ;; Places one object; returns the output and the object's position measured from the end.
-  (def- place ((o Out) (x Fb)) -> (pair Out i64) (place-go o x nil))
+  (def- place ((o Out) (x Fb)) -> (pair Out i64) (place-loop o (PWGo x) nil))
 
   ;; Writes a vector of uoffsets to already placed targets (positions given in element order).
   (def- place-refs ((placed (pair Out (list i64)))) -> (pair Out i64)
@@ -395,28 +419,6 @@
 
   ;; One laid-out table field: its offset in the table and payload bytes or target position.
   (struct Laid (off i64) (bytes str) (target i64))
-
-  ;; Single-pass tail-recursive target placement and alignment bucketing in slot order.
-  (def- bucket-go ((o Out) (ss (list Slot)) (a8 (list PlacedSlot)) (a4 (list PlacedSlot))
-                   (a2 (list PlacedSlot)) (a1 (list PlacedSlot))
-                   (bad-align bool) (bad-id bool) (max-id i64) (stk (list PlaceFrame))) -> (pair Out i64)
-    (if (null ss)
-      (let ((p (finish-table o a8 a4 a2 a1 bad-align bad-id max-id))) (place-ret (car p) (cdr p) stk))
-      (match (car ss)
-        ((Ref id x)
-         (let ((bad (or bad-id (fx< id 0) (fx>= id 1024)))
-               (mx (if (fx> id max-id) id max-id)))
-           (place-go o x (cons (KTable id (cdr ss) a8 a4 a2 a1 bad-align bad mx) stk))))
-        ((Inline id al b)
-         (let* ((ps (make-placedslot id b -1))
-                (bad (or bad-id (fx< id 0) (fx>= id 1024)))
-                (mx (if (fx> id max-id) id max-id))
-                (n8 (if (fx= al 8) (cons ps a8) a8))
-                (n4 (if (fx= al 4) (cons ps a4) a4))
-                (n2 (if (fx= al 2) (cons ps a2) a2))
-                (n1 (if (fx= al 1) (cons ps a1) a1))
-                (ba (or bad-align (not (align-ok? al)))))
-           (bucket-go o (cdr ss) n8 n4 n2 n1 ba bad mx stk))))))
 
   ;; Assigns aligned offsets across buckets 8->4->2->1, detecting duplicates via affine vtoff, then emits the table.
   (def- layout-buckets ((xs (list PlacedSlot)) (align i64) (a4 (list PlacedSlot)) (a2 (list PlacedSlot))
