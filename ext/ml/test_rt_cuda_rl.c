@@ -31,7 +31,6 @@ static unsigned g_mod_unloads = 0;
 static unsigned g_launches = 0;
 static unsigned g_last_gx = 0;
 static unsigned g_last_bx = 0;
-static CUfunction g_last_fn = NULL;
 static int g_dummy_mod = 1;
 static int g_dummy_fns[RL_FN_COUNT];
 
@@ -64,8 +63,8 @@ static CUresult mock_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
                             unsigned bx, unsigned by, unsigned bz, unsigned smem,
                             CUstream s, void **args, void **extra) {
     (void)gy; (void)gz; (void)by; (void)bz; (void)smem; (void)s; (void)args; (void)extra;
+    CHECK(f != NULL);
     ++g_launches;
-    g_last_fn = f;
     g_last_gx = gx;
     g_last_bx = bx;
     return CUDA_SUCCESS;

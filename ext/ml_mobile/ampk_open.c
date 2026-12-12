@@ -139,60 +139,77 @@ static int parse_u64_dec(const char *s, uint64_t *out) {
     return 1;
 }
 
-/* Stream /proc/self/mountinfo line-by-line (unbounded file size) to locate the cgroup2 mount point
- * and mount root (fields 4 and 5). Returns 1 if found, 0 if no cgroup2 mount entry was found. */
-static int find_cgroup2_mount(char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap) {
-    int fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
+/* Parse a single /proc/self/mountinfo line for a cgroup2 entry, writing fields 4 (root) and 5 (mount). */
+static int parse_cgroup2_mount_line(const char *line, size_t llen,
+                                    char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap) {
+    const char *sep = line;
+    while (sep + 11 <= line + llen && !(sep[0] == ' ' && sep[1] == '-' && sep[2] == ' ')) sep++;
+    if (!(sep + 11 <= line + llen && sep[0] == ' ' && sep[1] == '-' && sep[2] == ' ' &&
+          sep[3] == 'c' && sep[4] == 'g' && sep[5] == 'r' && sep[6] == 'o' && sep[7] == 'u' &&
+          sep[8] == 'p' && sep[9] == '2' && sep[10] == ' ')) {
+        return 0;
+    }
+    const char *q = line;
+    const char *f3 = NULL, *f3e = NULL, *f4 = NULL, *f4e = NULL;
+    for (int f = 0; f <= 4 && q < sep; f++) {
+        const char *s0 = q;
+        while (q < sep && *q != ' ') q++;
+        if (f == 3) { f3 = s0; f3e = q; }
+        if (f == 4) { f4 = s0; f4e = q; }
+        while (q < sep && *q == ' ') q++;
+    }
+    if (!f3 || !f4) return 0;
+    size_t rl = (size_t)(f3e - f3), ml = (size_t)(f4e - f4);
+    if (rl == 0u || rl >= root_cap || ml == 0u || ml + 32u >= mnt_cap) return 0;
+    AMPK_MEMCPY(root_out, f3, rl);
+    root_out[rl] = '\0';
+    AMPK_MEMCPY(mnt_out, f4, ml);
+    if (ml > 1u && mnt_out[ml - 1u] == '/') ml--;
+    mnt_out[ml] = '\0';
+    return 1;
+}
+
+/* Stream a mountinfo file descriptor line-by-line (unbounded file size, preserving lines across 4 KiB
+ * read() boundaries) to locate the cgroup2 mount point and mount root (fields 4 and 5). */
+int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap) {
+    if (fd < 0 || !mnt_out || mnt_cap == 0u || !root_out || root_cap == 0u) return 0;
     char rbuf[4096], line[4096];
     size_t llen = 0u;
     int overflow = 0;
     for (;;) {
         ssize_t n = read(fd, rbuf, sizeof(rbuf));
-        if (n < 0) { if (errno == EINTR) continue; close(fd); return 0; }
-        for (ssize_t i = 0; i <= n; i++) {
-            int eol = (i == n) ? (n == 0 && llen > 0u) : (rbuf[i] == '\n');
-            if (!eol && i < n) {
+        if (n < 0) { if (errno == EINTR) continue; return 0; }
+        if (n == 0) {
+            if (!overflow && llen > 0u) {
+                line[llen] = '\0';
+                if (parse_cgroup2_mount_line(line, llen, mnt_out, mnt_cap, root_out, root_cap)) return 1;
+            }
+            return 0;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            if (rbuf[i] != '\n') {
                 if (llen + 1u < sizeof(line)) line[llen++] = rbuf[i];
                 else overflow = 1;
                 continue;
             }
-            if (eol && !overflow && llen > 0u) {
+            if (!overflow && llen > 0u) {
                 line[llen] = '\0';
-                const char *sep = line;
-                while (sep + 11 <= line + llen && !(sep[0] == ' ' && sep[1] == '-' && sep[2] == ' ')) sep++;
-                if (sep + 11 <= line + llen && sep[0] == ' ' && sep[1] == '-' && sep[2] == ' ' &&
-                    sep[3] == 'c' && sep[4] == 'g' && sep[5] == 'r' && sep[6] == 'o' && sep[7] == 'u' &&
-                    sep[8] == 'p' && sep[9] == '2' && sep[10] == ' ') {
-                    const char *q = line;
-                    const char *f3 = NULL, *f3e = NULL, *f4 = NULL, *f4e = NULL;
-                    for (int f = 0; f <= 4 && q < sep; f++) {
-                        const char *s0 = q;
-                        while (q < sep && *q != ' ') q++;
-                        if (f == 3) { f3 = s0; f3e = q; }
-                        if (f == 4) { f4 = s0; f4e = q; }
-                        while (q < sep && *q == ' ') q++;
-                    }
-                    if (f3 && f4) {
-                        size_t rl = (size_t)(f3e - f3), ml = (size_t)(f4e - f4);
-                        if (rl > 0u && rl < root_cap && ml > 0u && ml + 32u < mnt_cap) {
-                            AMPK_MEMCPY(root_out, f3, rl); root_out[rl] = '\0';
-                            AMPK_MEMCPY(mnt_out, f4, ml);
-                            if (ml > 1u && mnt_out[ml - 1u] == '/') ml--;
-                            mnt_out[ml] = '\0';
-                            close(fd);
-                            return 1;
-                        }
-                    }
-                }
+                if (parse_cgroup2_mount_line(line, llen, mnt_out, mnt_cap, root_out, root_cap)) return 1;
             }
             llen = 0u;
             overflow = 0;
         }
-        if (n == 0) break;
     }
+}
+
+/* Stream /proc/self/mountinfo line-by-line (unbounded file size) to locate the cgroup2 mount point
+ * and mount root (fields 4 and 5). Returns 1 if found, 0 if no cgroup2 mount entry was found. */
+static int find_cgroup2_mount(char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap) {
+    int fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int found = ampk_test_find_cgroup2_mount_fd(fd, mnt_out, mnt_cap, root_out, root_cap);
     close(fd);
-    return 0;
+    return found;
 }
 #endif
 

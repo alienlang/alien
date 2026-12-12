@@ -879,7 +879,7 @@ static bool adsp_stream_write_all(const clap_ostream_t *s, const void *buf, uint
   uint64_t off = 0u;
   while (off < sz) {
     int64_t w = s->write(s, p + off, sz - off);
-    if (w <= 0) return false;
+    if (w <= 0 || (uint64_t)w > sz - off) return false;
     off += (uint64_t)w;
   }
   return true;
@@ -890,7 +890,7 @@ static bool adsp_stream_read_all(const clap_istream_t *s, void *buf, uint64_t sz
   uint64_t off = 0u;
   while (off < sz) {
     int64_t r = s->read(s, p + off, sz - off);
-    if (r <= 0) return false;
+    if (r <= 0 || (uint64_t)r > sz - off) return false;
     off += (uint64_t)r;
   }
   return true;

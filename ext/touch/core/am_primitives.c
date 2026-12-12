@@ -78,8 +78,13 @@ static void move_column(AmPrimColumn *heap, int64_t n, AmPrimColumn next) {
 void am_prim_masonry(AmPrimMasonry *out, const int64_t *heights, int64_t count,
                      int64_t columns, int64_t w, int64_t x_gap, int64_t y_gap,
                      AmPrimTile *tiles, int64_t *starts, int64_t *indices, AmPrimColumn *heap) {
+    if (!out) return;
     count = clamp(count, 0, ITEM_LIMIT);
     columns = clamp(columns, 1, max2(1, count));
+    if (!starts || !heap || (count > 0 && (!heights || !tiles || !indices))) {
+        *out = (AmPrimMasonry){0, 0, 1, 0, 0, NULL, NULL, NULL};
+        return;
+    }
     const int64_t gap = extent(y_gap);
     int64_t peak = 0;
     starts[0] = 0;
@@ -101,7 +106,7 @@ void am_prim_masonry(AmPrimMasonry *out, const int64_t *heights, int64_t count,
 }
 
 bool am_prim_masonry_item(const AmPrimMasonry *m, int64_t i, AmPrimRect *out) {
-    if (i < 0 || i >= m->count) return false;
+    if (!m || !out || i < 0 || i >= m->count || !m->tiles) return false;
     AmPrimTile t = m->tiles[i];
     *out = (AmPrimRect){t.row, t.column, t.column * (m->w + m->x_gap), t.top, m->w, t.bottom - t.top};
     return true;
@@ -122,7 +127,7 @@ static int64_t masonry_bound(const AmPrimMasonry *m, int64_t lo, int64_t hi,
 }
 
 AmPrimRange am_prim_masonry_window(const AmPrimMasonry *m, int64_t y, int64_t h, int64_t pad) {
-    if (h <= 0) return (AmPrimRange){0, 0};
+    if (!m || h <= 0 || m->count <= 0 || !m->tiles) return (AmPrimRange){0, 0};
     AmPrimRange b = viewport(y, h, pad);
     int64_t end = masonry_bound(m, 0, m->count, TOP, b.end - 1, false);
     return (AmPrimRange){masonry_bound(m, 0, end, PEAK, b.first, false), end};
@@ -130,20 +135,23 @@ AmPrimRange am_prim_masonry_window(const AmPrimMasonry *m, int64_t y, int64_t h,
 
 AmPrimRange am_prim_masonry_column_window(const AmPrimMasonry *m, int64_t col,
                                            int64_t y, int64_t h, int64_t pad) {
-    if (h <= 0 || col < 0 || col >= m->columns) return (AmPrimRange){0, 0};
+    if (!m || h <= 0 || col < 0 || col >= m->columns || !m->starts) return (AmPrimRange){0, 0};
+    int64_t base = m->starts[col], limit = m->starts[col + 1];
+    if (limit <= base || !m->tiles || !m->indices) return (AmPrimRange){0, 0};
     AmPrimRange b = viewport(y, h, pad);
-    int64_t base = m->starts[col];
-    int64_t end = masonry_bound(m, base, m->starts[col + 1], TOP, b.end - 1, true);
+    int64_t end = masonry_bound(m, base, limit, TOP, b.end - 1, true);
     return (AmPrimRange){masonry_bound(m, base, end, BOTTOM, b.first, true) - base, end - base};
 }
 
 int64_t am_prim_masonry_column_index(const AmPrimMasonry *m, int64_t col, int64_t row) {
-    if (col < 0 || col >= m->columns || row < 0) return -1;
+    if (!m || col < 0 || col >= m->columns || row < 0 || !m->starts) return -1;
     int64_t base = m->starts[col];
-    return row < m->starts[col + 1] - base ? m->indices[base + row] : -1;
+    if (row >= m->starts[col + 1] - base || !m->indices) return -1;
+    return m->indices[base + row];
 }
 
 bool am_prim_sticky_header(const AmPrimSection *xs, size_t n, int64_t y, AmPrimPinned *out) {
+    if (!out || (n > 0 && !xs)) return false;
     size_t lo = 0, hi = n;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
@@ -293,7 +301,7 @@ static bool append_line(AmPrimLine *lines, size_t cap, AmPrimMeasure *m, AmPrimL
 
 static bool valid_clusters(const AmPrimCluster *cs, size_t n) {
     int64_t pos = 0;
-    if (n > TEXT_LIMIT) return false;
+    if (n > TEXT_LIMIT || (n > 0 && !cs)) return false;
     for (size_t i = 0; i < n; ++i) {
         AmPrimCluster c = cs[i];
         if (c.start != pos || c.end <= pos || c.end > TEXT_LIMIT || c.width < 0 || c.width > INT32_MAX ||
@@ -306,7 +314,7 @@ static bool valid_clusters(const AmPrimCluster *cs, size_t n) {
 
 bool am_prim_measure_clusters(const AmPrimCluster *cs, size_t n, int64_t width,
                               int64_t max_lines, AmPrimLine *lines, size_t cap, AmPrimMeasure *out) {
-    if (!valid_clusters(cs, n)) return false;
+    if (!out || (cap > 0 && !lines) || !valid_clusters(cs, n)) return false;
     int64_t limit = extent(width);
     AmPrimMeasure m = {0, 0, 0, false};
     for (size_t i = 0; i < n;) {
@@ -359,8 +367,9 @@ static bool pruned(const AmPrimNode *n) {
 }
 
 static bool prepare(Audit *a, const AmPrimNode *n, size_t start, unsigned depth) {
-    if (depth > 256 || start > a->work_cap || n->child_count > a->work_cap - start || (n->child_count && !n->children)) return false;
+    if (!n || depth > 256 || start > a->work_cap || n->child_count > a->work_cap - start) return false;
     if (n->child_count == 0) return true;
+    if (!n->children || !a->work || !a->scratch) return false;
     for (size_t i = 0; i < n->child_count; ++i) a->work[start + i] = &n->children[i];
     sort(a->work + start, a->scratch + start, n->child_count);
     return true;
@@ -392,6 +401,7 @@ static bool focus(Audit *a, const AmPrimNode *n, size_t start, unsigned depth) {
 
 bool am_prim_focus_order(const AmPrimNode *root, const AmPrimNode **work, const AmPrimNode **scratch,
                          size_t work_cap, int64_t *ids, size_t cap, size_t *count) {
+    if (!root || !count || (cap > 0 && !ids)) return false;
     Audit a = {work, scratch, work_cap, cap, 0, ids, NULL};
     const AmPrimNode *trap = NULL;
     if (!find_trap(&a, root, 0, 1, &trap) || !focus(&a, trap ? trap : root, 0, 1)) return false;
@@ -428,6 +438,7 @@ static bool lint(Audit *a, const AmPrimNode *n, size_t start, unsigned depth, in
 
 bool am_prim_lint_a11y(const AmPrimNode *root, const AmPrimNode **work, const AmPrimNode **scratch,
                        size_t work_cap, AmPrimIssue *issues, size_t cap, size_t *count) {
+    if (!root || !count || (cap > 0 && !issues)) return false;
     Audit a = {work, scratch, work_cap, cap, 0, NULL, issues};
     int64_t level = 0;
     if (!lint(&a, root, 0, 1, &level)) return false;
