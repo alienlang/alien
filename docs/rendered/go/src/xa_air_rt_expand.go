@@ -4434,7 +4434,7 @@ func xaAirRtSTryUnroll2x(iSym any, k any, bForm any, bExp any, bAtom any, body a
 			bot2 := alTail(ub)
 			k2 := alWrap((k * 2))
 			inv1 := alSym(alCat("xa-s-inv-", alStr(depth), "-0"))
-			wrapE := func() any { if ((k & alWrap((k - 1))) == 0) { return []any{alSym("+"), bExp, k} }; return []any{alSym("+"), iSym, k} }()
+			wrapE := []any{alSym("+"), iSym, k}
 			r1Body := alTail(alTail(alHead(r1)))
 			tail1 := func() any { if alTruthy(alHead(sb)) { return []any{alSym("if"), []any{alSym("<="), iSym, inv1}, alCons(alSym("progn"), r1Body)} }; return alCons(alSym("while"), alCons([]any{alSym("<="), iSym, inv1}, r1Body)) }()
 			u2If := []any{
@@ -4503,8 +4503,7 @@ func xaAirRtSTryZeroSlowAdd(x any, env any, env2 any, fs any, assigned any, dept
 						return []any{u2, xaAirRtSJoin(fs, nth(1, r2)), nil, brk}
 					} else {
 						invSym := alSym(alCat("xa-s-inv-", alStr(depth), "-0"))
-						pow2P := ((k & alWrap((k - 1))) == 0)
-						wrapE := func() any { if alTruthy(pow2P) { return []any{alSym("+"), bExp, k} }; return []any{alSym("+"), iSym, k} }()
+						wrapE := []any{alSym("+"), iSym, k}
 						exitChk := []any{
 							alSym("if"),
 							[]any{alSym(">"), iSym, invSym},
