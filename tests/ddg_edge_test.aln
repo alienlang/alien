@@ -189,10 +189,40 @@
               ((res/Ok pair) (fx= (car pair) 0))
               ((res/Err _) nil)))))))
 
+;; Fills vertex positions for an open 2 x m triangle strip.
+(def- strip-verts ((v !f64-vec) (i i64) (m i64)) -> f64-vec
+  (if (fx>= i m) v
+    (let* ((x (f64 i)) (o0 (fx* (fx* 2 i) 3)) (o1 (fx+ o0 3))
+           ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v o0 x) (fx+ o0 1) 0.0) (fx+ o0 2) 0.0))
+           ((v2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v1 o1 x) (fx+ o1 1) 1.0) (fx+ o1 2) 0.0)))
+      (strip-verts v2 (fx+ i 1) m))))
+
+;; Fills triangle indices for an open 2 x m triangle strip.
+(def- strip-tris ((tr !i32-vec) (i i64) (m1 i64)) -> i32-vec
+  (if (fx>= i m1) tr
+    (let* ((a (fx* 2 i)) (b (fx+ a 1)) (c (fx+ a 2)) (d (fx+ a 3)) (o (fx* i 6))
+           ((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set tr o a) (fx+ o 1) c) (fx+ o 2) b))
+           ((t2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set t1 (fx+ o 3) b) (fx+ o 4) c) (fx+ o 5) d)))
+      (strip-tris t2 (fx+ i 1) m1))))
+
+;; Verifies closed non-manifold degree-6 pinched fan is rejected and a 1200-vertex open strip runs in O(1) stack.
+(def- open-strip-and-pinch6? ((lim lap/DdgLimits)) -> bool
+  (let* ((pv (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0
+                                      -1.0 0.0 0.0 0.0 -1.0 0.0 0.0 0.0 -1.0)))
+         (pt (i32-vec-from-list (list 0 1 2 0 2 3 0 3 1 1 3 2 0 4 5 0 5 6 0 6 4 4 6 5)))
+         (pm (raw pv pt))
+         (m 600)
+         (sm (raw (strip-verts (f64-vec-make (fx* (fx* 2 m) 3) 0.0) 0 m)
+                  (strip-tris (i32-vec-make (fx* (fx- m 1) 6) 0) 0 (fx- m 1)))))
+    (and (rejected? (lap/ddg-cotan-laplacian pm lim))
+         (match (lap/ddg-cotan-laplacian sm lim)
+           ((res/Err _) nil)
+           ((res/Ok o) (fx= (f64-vec-len (lap/ddgoperators-mass o)) (fx* 2 m)))))))
+
 ;; Emits the marker only if every case completed without a raise or an unexpected value.
 (def main () -> str
   (let* ((lim (lap/ddg-default-limits)) (done (fuzz 0 1729 lim)))
     (if (and (fx= done 60000) (fixed-wide 0 lim) (winding-rejected? lim)
-             (perturbed-torus-mean-edge? lim) (open-grid-stack-ok? lim))
+             (perturbed-torus-mean-edge? lim) (open-grid-stack-ok? lim) (open-strip-and-pinch6? lim))
       "DDG_EDGE_OK 60000 trials ALL_TESTS_PASSED"
       (cat "DDG_EDGE_FAILED at trial " (str done)))))
