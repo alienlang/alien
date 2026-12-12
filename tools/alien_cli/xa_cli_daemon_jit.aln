@@ -191,41 +191,42 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
     (let ((din-path (get opts "daemon-input")))
       (if (and (not (null din-path)) (not (xac-regular-file-p din-path)))
         (xac-err-opts opts "compile-daemon" (cat "daemon input file not found: " din-path) 1 t0)
-        (let* ((in-str (if (null din-path) "" (read-file din-path)))
-               (r0 (list "--compile-daemon" compiler))
-               (r1 (xac-push-opt-flag r0 "--gc-stats" (get opts "gc-stats")))
-               (gcsz-s (get opts "gc-size"))
-               (r2 (if (xac-pos-uint-str gcsz-s) (xac-push-opt-kv r1 "--gc-size" gcsz-s) r1))
-               (r3 (xac-push-opt-flag r2 "--no-typecheck" (get opts "no-typecheck")))
-               (r4 (xac-push-opt-flag r3 "--strict-types" (get opts "strict-types")))
-               (cmd (reverse r4))
-               (ex (sys-exec cmd in-str))
-               (rc (nth 0 ex))
-               (out (nth 1 ex))
-               (err (nth 2 ex))
-               (nrc (xac-norm-rc rc)))
-          (if (get opts "json")
-            (if (fx= rc 0)
+        (xac-let-ok-with (e (xac-err-opts opts "compile-daemon" e 1 t0))
+          ((in-str (if (null din-path) (cons t "") (xac-try-read-file din-path))))
+          (let* ((r0 (list "--compile-daemon" compiler))
+                 (r1 (xac-push-opt-flag r0 "--gc-stats" (get opts "gc-stats")))
+                 (gcsz-s (get opts "gc-size"))
+                 (r2 (if (xac-pos-uint-str gcsz-s) (xac-push-opt-kv r1 "--gc-size" gcsz-s) r1))
+                 (r3 (xac-push-opt-flag r2 "--no-typecheck" (get opts "no-typecheck")))
+                 (r4 (xac-push-opt-flag r3 "--strict-types" (get opts "strict-types")))
+                 (cmd (reverse r4))
+                 (ex (sys-exec cmd in-str))
+                 (rc (nth 0 ex))
+                 (out (nth 1 ex))
+                 (err (nth 2 ex))
+                 (nrc (xac-norm-rc rc)))
+            (if (get opts "json")
+              (if (fx= rc 0)
+                (progn
+                  (print
+                    (bytes-concat
+                      (list
+                        "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":"
+                        (xac-json-str out)
+                        ",\"stderr\":" (xac-json-str err)
+                        ",\"rc\":0,\"ms\":"
+                        (xac-format-ms (- (sys-time-ns) t0))
+                        "}")))
+                  0)
+                (xac-emit-json-err "compile-daemon"
+                  (xac-pick-err-msg out err "compile-daemon failed") nrc t0))
               (progn
-                (print
-                  (bytes-concat
-                    (list
-                      "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":"
-                      (xac-json-str out)
-                      ",\"stderr\":" (xac-json-str err)
-                      ",\"rc\":0,\"ms\":"
-                      (xac-format-ms (- (sys-time-ns) t0))
-                      "}")))
-                0)
-              (xac-emit-json-err "compile-daemon"
-                (xac-pick-err-msg out err "compile-daemon failed") nrc t0))
-            (progn
-              (xac-forward-io out err)
-              (if (and (null din-path) (fx= rc 0) (fx= (len out) 0))
-                (xac-write-stderr
-                  "Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
-                nil)
-              nrc)))))))
+                (xac-forward-io out err)
+                (if (and (null din-path) (fx= rc 0) (fx= (len out) 0))
+                  (xac-write-stderr
+                    "Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
+                  nil)
+                nrc))))))))
 
 ;; Read the private pipe in chunks, avoiding one syscall per byte of RPC frame.
 (def- xac-ux-rpc-read-request ((pipe-p bool)) -> any (!io !fs-ro !try)
@@ -1039,21 +1040,21 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
       (t
        (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
          ((args-src (xac-validate-args args-raw))
-          (runner (xac-jit-resolve-runner opts self-dir)))
-         (let* ((src (read-file jit-path))
-                (farg-data (if (null farg) nil (read-file farg)))
-                (lfarg-data (if (null lfarg) nil (read-file lfarg))))
-           (cond
-             ((> (len src) 1048576)
-              (xac-err-opts opts "jit" (cat "JIT input file exceeds 1048576 byte limit: " jit-path) 1 t0))
-             ((and (not (null farg-data)) (> (len farg-data) 1048576))
-              (xac-err-opts opts "jit" (cat "--file-arg exceeds 1048576 byte limit: " farg) 1 t0))
-             ((and (not (null lfarg-data)) (> (len lfarg-data) 1048576))
-              (xac-err-opts opts "jit" (cat "--aln-file-arg exceeds 1048576 byte limit: " lfarg) 1 t0))
-             (t
-              (xac-sjit-run-driver opts (car runner) (cdr runner) jit-path
-                (list src args-src farg-data lfarg-data)
-                fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0)))))))))
+          (runner (xac-jit-resolve-runner opts self-dir))
+          (src (xac-try-read-file jit-path))
+          (farg-data (if (null farg) (cons t nil) (xac-try-read-file farg)))
+          (lfarg-data (if (null lfarg) (cons t nil) (xac-try-read-file lfarg))))
+         (cond
+           ((> (len src) 1048576)
+            (xac-err-opts opts "jit" (cat "JIT input file exceeds 1048576 byte limit: " jit-path) 1 t0))
+           ((and (not (null farg-data)) (> (len farg-data) 1048576))
+            (xac-err-opts opts "jit" (cat "--file-arg exceeds 1048576 byte limit: " farg) 1 t0))
+           ((and (not (null lfarg-data)) (> (len lfarg-data) 1048576))
+            (xac-err-opts opts "jit" (cat "--aln-file-arg exceeds 1048576 byte limit: " lfarg) 1 t0))
+           (t
+            (xac-sjit-run-driver opts (car runner) (cdr runner) jit-path
+              (list src args-src farg-data lfarg-data)
+              fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0))))))))
 
 ;; Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route --sandbox/--safe-jit to the
 ;; sandboxed driver or direct JIT; --fp-contract=fast is rejected for every JIT mode (no JIT frontend stamps it; off is its behavior).
