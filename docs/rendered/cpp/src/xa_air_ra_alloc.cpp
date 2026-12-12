@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 256 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -263,6 +263,12 @@ template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
   } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
@@ -2108,7 +2114,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand.
-// local
 // !unique: wm: !i64-vec, -> !i64-vec
 [[nodiscard]] std::vector<int64_t> xa_air_ra_wv_blks(auto ord, auto blks, auto dv, std::vector<int64_t> wm) {
   if (al_is_null(ord)) {
@@ -2167,16 +2172,48 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 [[nodiscard]] AlVal xa_air_ra_compute_weights(auto order, auto blks, auto vregs) {
-  const auto dv = xa_air_ra_loop_depths(order, blks);
-  const auto n = al_if(al_is_vec(vregs), [&]() { return xa_air_ra_w_dense_len(vregs, int64_t{0}, al_len(vregs), int64_t{0}); }, [&]() { return int64_t{-1}; });
-  if (n < int64_t{0}) {
-    return xa_air_ra_w_blks(order, blks, dv, AlMap{});
+  return xa_air_ra_compute_weights_impl(order, blks, vregs, nullptr);
+}
+
+/// Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
+[[nodiscard]] AlVal xa_air_ra_compute_weights_tgt(auto order, auto blks, auto vregs, auto target) {
+  return xa_air_ra_compute_weights_impl(order, blks, vregs, target);
+}
+
+/// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// !unique: wm: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_wv_depri_pwf(auto vregs, int64_t i, int64_t n, std::vector<int64_t> wm) {
+  if (i >= n) {
+    return wm;
   } else {
+    const auto vr = al_vec_ref(vregs, i);
+    const auto vid = al_at_c<0>(vr);
+    const auto nm = al_at_c<1>(vr);
     return xa_air_ra_wv_depri_pwf(
       vregs,
-      int64_t{0},
-      al_len(vregs),
-      xa_air_ra_wv_blks(order, blks, dv, al_i64_vec_make(n, int64_t{0}))
+      al_fx_add(i, int64_t{1}),
+      n,
+      [&]() -> AlVal {
+        if (al_is_str(nm) &&
+          (al_len(nm) >= int64_t{4}) &&
+          al_string_eq_at(nm, int64_t{0}, "pwf_") &&
+          al_is_int(vid) &&
+          (vid >= int64_t{0}) &&
+          (vid < al_len(wm))) {
+          const auto cur = al_vec_ref(wm, vid);
+          return al_vec_set(wm, vid, [&]() -> AlVal {
+            if (cur > int64_t{8}) {
+              return al_shr(cur, int64_t{3});
+            } else if (cur > int64_t{0}) {
+              return int64_t{1};
+            } else {
+              return int64_t{0};
+            }
+          }());
+        } else {
+          return wm;
+        }
+      }()
     );
   }
 }
@@ -3072,10 +3109,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else {
         const auto wm = [&]() -> AlVal {
           if (al_is_vec(wst)) {
-            return xa_air_ra_compute_weights(
+            return xa_air_ra_compute_weights_tgt(
               al_at_c<1>(wst),
               al_at_c<2>(wst),
-              al_if((al_len(wst) > int64_t{3}), [&]() { return al_at_c<3>(wst); }, [&]() { return nullptr; })
+              al_if((al_len(wst) > int64_t{3}), [&]() { return al_at_c<3>(wst); }, [&]() { return nullptr; }),
+              al_at_c<0>(cx)
             );
           } else {
             return wst;
@@ -3343,10 +3381,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else {
         const auto wm = [&]() -> AlVal {
           if (al_is_vec(wst)) {
-            return xa_air_ra_compute_weights(
+            return xa_air_ra_compute_weights_tgt(
               al_at_c<1>(wst),
               al_at_c<2>(wst),
-              al_if((al_len(wst) > int64_t{3}), [&]() { return al_at_c<3>(wst); }, [&]() { return nullptr; })
+              al_if((al_len(wst) > int64_t{3}), [&]() { return al_at_c<3>(wst); }, [&]() { return nullptr; }),
+              al_at_c<0>(cx)
             );
           } else {
             return wst;
@@ -6144,10 +6183,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           (nv <= al_fx_mul(xa_air_ra_remat_vregs_per_slot(), ns)),
           [&]() -> AlVal {
             return al_and(
-              (nv <= int64_t{520}),
+              (nv <= int64_t{2048}),
               [&]() -> AlVal {
                 return al_and(
-                  (nv <= al_fx_mul(int64_t{256}, ns)),
+                  (nv <= al_fx_mul(int64_t{1024}, ns)),
                   [&]() -> AlVal {
                     return [&]() -> AlVal {
                       const auto bi0 = xa_air_fn_blkidx(air_fn);

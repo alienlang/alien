@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4206,6 +4206,32 @@ pub fn xa_air_ra_lx_reloc_fixed(fi: i64, rs: Val, s: i64, cx: Val, active: Val, 
                 }
             }
         }
+    }
+}
+
+/// Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+pub fn xa_air_ra_lx_recoal_only(sorted_ivs: Val, cx: Val, st: Val) -> Val {
+    let n = cx[4].len();
+    let occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)));
+    let lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, st[0], occ, st[4]);
+    vec![lm1, st[1], st[2], st[3], st[4], st[5]]
+}
+
+/// Splits weight-sorted refill pairs into the first `k` (refill attempts) and the rest, returned as `(first . rest)`.
+pub fn xa_air_ra_lx_refill_split(pairs: Val, k: i64, acc: Val) -> Val {
+    if (pairs.is_none() || (k <= 0)) {
+        cons(reverse(acc), pairs)
+    } else {
+        xa_air_ra_lx_refill_split(tail(pairs), al_wrap((k - 1)), cons(head(pairs), acc))
+    }
+}
+
+/// Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
+pub fn xa_air_ra_lx_refill_rest(pairs: Val, rem: Val) -> Val {
+    if pairs.is_none() {
+        rem
+    } else {
+        xa_air_ra_lx_refill_rest(tail(pairs), cons(tail(head(pairs)), rem))
     }
 }
 
