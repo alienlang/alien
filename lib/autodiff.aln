@@ -17,7 +17,7 @@
           hyper-scale hyper-sq hyper-rsub-const
           hyper-u-add hyper-u-sub hyper-u-mul hyper-u-sq hyper-u-scale hyper-u-rsub-const hyper-u-sin hyper-u-cos hyper-u-exp
           ad-hessian-u
-          ad-jet-init-var ad-jet-add ad-jet-sub ad-jet-mul ad-jet-scale ad-jet-sq ad-jet-rsub-const ad-jet-sub-const ad-jet-exp
+          ad-jet-init-var
           ad-jet4-add ad-jet4-mul ad-jet4-scale ad-jet4-sq ad-jet4-rsub-const ad-jet4-exp
           ad-jvp ad-fwd-eval ad-fwd-grad ad-fwd-jacobian ad-hessian ad-hvp)
   (import result :as res)
@@ -204,7 +204,7 @@
   (def dual-rsub-const ((c f64) (x Dual)) -> Dual
     (make-dual (f64- c (dual-val x)) (f64- 0.0 (dual-dot x))))
 
-  ;; Zero-alloc fused unboxed (sin x, cos x) for |x| <= pi/4 sharing x^2 (degree-15/16 minimax, <= 0.51 ULP, preserves -0.0).
+  ;; Zero-alloc fused unboxed (sin x, cos x) for |x| <= pi/4 sharing x^2 (degree-15/16 minimax, <= 1 ULP, preserves -0.0).
   (def- sincos-u ((x f64)) -> (values f64 f64)
     (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
       (cond
@@ -567,7 +567,7 @@
   (def hyper-u-rsub-const ((c f64) (a f64) (u f64) (v f64) (w f64)) -> (values f64 f64 f64 f64)
     (values (f64- c a) (f64- 0.0 u) (f64- 0.0 v) (f64- 0.0 w)))
 
-  ;; Unboxed hyper-dual sine macro using inline <=0.51 ULP minimax polynomial (zero multi-value boxing).
+  ;; Unboxed hyper-dual sine macro using inline <= 1 ULP minimax polynomial (zero multi-value boxing).
   (defmacro hyper-u-sin (v a b ab)
     `(let* ((_v ,v) (_a ,a) (_b ,b) (_ab ,ab))
        (if (not (and (f64= (f64- _v _v) 0.0) (f64= (f64- _a _a) 0.0) (f64= (f64- _b _b) 0.0) (f64= (f64- _ab _ab) 0.0)))
@@ -596,7 +596,7 @@
                     (f64+ (if (f64= _ab 0.0) 0.0 (f64* _c _ab))
                       (if (or (f64= _s 0.0) (f64= _a 0.0) (f64= _b 0.0)) 0.0 (f64* (f64* (f64- 0.0 _s) _a) _b)))))))))))
 
-  ;; Unboxed hyper-dual cosine using fused <=0.51 ULP minimax sincos-u.
+  ;; Unboxed hyper-dual cosine using fused <= 1 ULP minimax sincos-u.
   (def hyper-u-cos ((v f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
     (if (not (and (fin? v) (fin? a) (fin? b) (fin? ab)))
       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
@@ -646,72 +646,6 @@
   (def ad-jet-init-var ((ws !f64-vec) (stride i64) (dst i64) (val f64) (var-idx i64)) -> !f64-vec
     (let ((base (fx* dst stride)))
       (jet-seed-loop (f64-vec-set ws base val) base var-idx 0 (fx- stride 1))))
-
-  ;; Vector-mode loop for dst = a + b over [0..stride).
-  (def- jet-add-loop ((ws !f64-vec) (da i64) (db i64) (dd i64) (i i64) (st i64)) -> !f64-vec
-    (if (fx>= i st) ws
-      (jet-add-loop (f64-vec-set ws (fx+ dd i) (f64+ (f64-vec-ref ws (fx+ da i)) (f64-vec-ref ws (fx+ db i))))
-        da db dd (fx+ i 1) st)))
-
-  ;; Vector-mode forward AD addition: slot dst = slot a + slot b.
-  (def ad-jet-add ((ws !f64-vec) (stride i64) (dst i64) (a i64) (b i64)) -> !f64-vec
-    (jet-add-loop ws (fx* a stride) (fx* b stride) (fx* dst stride) 0 stride))
-
-  ;; Vector-mode loop for dst = a - b over [0..stride).
-  (def- jet-sub-loop ((ws !f64-vec) (da i64) (db i64) (dd i64) (i i64) (st i64)) -> !f64-vec
-    (if (fx>= i st) ws
-      (jet-sub-loop (f64-vec-set ws (fx+ dd i) (f64- (f64-vec-ref ws (fx+ da i)) (f64-vec-ref ws (fx+ db i))))
-        da db dd (fx+ i 1) st)))
-
-  ;; Vector-mode forward AD subtraction: slot dst = slot a - slot b.
-  (def ad-jet-sub ((ws !f64-vec) (stride i64) (dst i64) (a i64) (b i64)) -> !f64-vec
-    (jet-sub-loop ws (fx* a stride) (fx* b stride) (fx* dst stride) 0 stride))
-
-  ;; Vector-mode loop for product rule tangent lanes [1..stride).
-  (def- jet-mul-loop ((ws !f64-vec) (da i64) (db i64) (dd i64) (va f64) (vb f64) (i i64) (st i64)) -> !f64-vec
-    (if (fx>= i st) ws
-      (let ((ua (f64-vec-ref ws (fx+ da i))) (ub (f64-vec-ref ws (fx+ db i))))
-        (jet-mul-loop (f64-vec-set ws (fx+ dd i) (f64+ (f64* ua vb) (f64* va ub))) da db dd va vb (fx+ i 1) st))))
-
-  ;; Vector-mode forward AD multiplication: slot dst = slot a * slot b.
-  (def ad-jet-mul ((ws !f64-vec) (stride i64) (dst i64) (a i64) (b i64)) -> !f64-vec
-    (let* ((da (fx* a stride)) (db (fx* b stride)) (dd (fx* dst stride))
-           (va (f64-vec-ref ws da)) (vb (f64-vec-ref ws db)))
-      (jet-mul-loop (f64-vec-set ws dd (f64* va vb)) da db dd va vb 1 stride)))
-
-  ;; Vector-mode loop scaling tangent/primal lanes by scalar s.
-  (def- jet-scale-loop ((ws !f64-vec) (da i64) (dd i64) (s f64) (i i64) (st i64)) -> !f64-vec
-    (if (fx>= i st) ws
-      (jet-scale-loop (f64-vec-set ws (fx+ dd i) (f64* s (f64-vec-ref ws (fx+ da i)))) da dd s (fx+ i 1) st)))
-
-  ;; Vector-mode forward AD scalar scaling: slot dst = s * slot a.
-  (def ad-jet-scale ((ws !f64-vec) (stride i64) (dst i64) (s f64) (a i64)) -> !f64-vec
-    (jet-scale-loop ws (fx* a stride) (fx* dst stride) s 0 stride))
-
-  ;; Vector-mode forward AD squaring: slot dst = (slot a)^2.
-  (def ad-jet-sq ((ws !f64-vec) (stride i64) (dst i64) (a i64)) -> !f64-vec
-    (let* ((da (fx* a stride)) (dd (fx* dst stride)) (va (f64-vec-ref ws da)))
-      (jet-scale-loop (f64-vec-set ws dd (f64* va va)) da dd (f64+ va va) 1 stride)))
-
-  ;; Vector-mode forward AD c - a: slot dst = c - slot a.
-  (def ad-jet-rsub-const ((ws !f64-vec) (stride i64) (dst i64) (c f64) (a i64)) -> !f64-vec
-    (let* ((da (fx* a stride)) (dd (fx* dst stride)) (va (f64-vec-ref ws da)))
-      (jet-scale-loop (f64-vec-set ws dd (f64- c va)) da dd -1.0 1 stride)))
-
-  ;; Vector-mode loop copying tangent lanes [1..stride).
-  (def- jet-copy-loop ((ws !f64-vec) (da i64) (dd i64) (i i64) (st i64)) -> !f64-vec
-    (if (fx>= i st) ws
-      (jet-copy-loop (f64-vec-set ws (fx+ dd i) (f64-vec-ref ws (fx+ da i))) da dd (fx+ i 1) st)))
-
-  ;; Vector-mode forward AD a - c: slot dst = slot a - c.
-  (def ad-jet-sub-const ((ws !f64-vec) (stride i64) (dst i64) (a i64) (c f64)) -> !f64-vec
-    (let* ((da (fx* a stride)) (dd (fx* dst stride)) (va (f64-vec-ref ws da)))
-      (jet-copy-loop (f64-vec-set ws dd (f64- va c)) da dd 1 stride)))
-
-  ;; Vector-mode forward AD exponential: slot dst = exp(slot a), evaluating exp once across all tangent lanes.
-  (def ad-jet-exp ((ws !f64-vec) (stride i64) (dst i64) (a i64)) -> !f64-vec
-    (let* ((da (fx* a stride)) (dd (fx* dst stride)) (v (math/exp (f64-vec-ref ws da))))
-      (jet-scale-loop (f64-vec-set ws dd v) da dd v 1 stride)))
 
   ;; Unrolled 4-tangent vector-mode forward AD macros (stride = 5, zero inner loop, zero boxing).
 
@@ -773,8 +707,8 @@
 
   ;; Unrolled 4-tangent reverse constant subtraction: slot dst = c - slot a.
   (defmacro ad-jet4-rsub-const (ws dst c a)
-    `(let* (((_ws !f64-vec) ,ws) (_da (fx* ,a 5)) (_dd (fx* ,dst 5))
-            (_r0 (f64- ,c (f64-vec-ref _ws _da)))
+    `(let* (((_ws !f64-vec) ,ws) (_da (fx* ,a 5)) (_dd (fx* ,dst 5)) (_c ,c)
+            (_r0 (f64- _c (f64-vec-ref _ws _da)))
             (_r1 (f64- 0.0 (f64-vec-ref _ws (fx+ _da 1))))
             (_r2 (f64- 0.0 (f64-vec-ref _ws (fx+ _da 2))))
             (_r3 (f64- 0.0 (f64-vec-ref _ws (fx+ _da 3))))
