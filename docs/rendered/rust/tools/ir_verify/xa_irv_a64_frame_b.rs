@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3652,6 +3652,21 @@ fn xav_a64_gc_andbm_fix_p(immr: i64, imms: i64) -> bool {
     ((immr >= 1) && ((immr <= 61) && ((imms >= 0) && (imms < immr))))
 }
 
+/// True when a 64-bit `N=0` repeating bitmask immediate `(immr, imms)` has low 3 bits `000` (32/16/8/4-bit elements).
+// local
+fn xav_a64_gc_bm0_fix_p(immr: i64, imms: i64) -> bool {
+    (
+        ((immr >= 1) && ((immr <= 29) && ((imms >= 0) && (imms < immr)))) ||
+        (
+            ((immr >= 1) && ((immr <= 13) && ((imms >= 32) && (al_wrap((imms - 32)) < immr)))) ||
+            (
+                ((immr >= 1) && ((immr <= 5) && ((imms >= 48) && (al_wrap((imms - 48)) < immr)))) ||
+                ((immr == 1) && (imms == 56))
+            )
+        )
+    )
+}
+
 /// True when `(ubfm rd rn immr imms)` is a `ubfiz`/`lsl` left-inserting by `64 - immr >= 3` bits (`1 <= immr <= 61`, `0 <= imms < immr`).
 // local
 fn xav_a64_gc_ubfm_fix_p(immr: i64, imms: i64) -> bool {
@@ -4465,9 +4480,11 @@ fn xav_a64_gc_step_gpr_alu(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
             } else {
                 None
             };
+            let inm0 = ((if ((r1 >= 0) && (r1 < 31)) { (xav_bit(r1) | al_map_get_or(om, r1, 0)) } else { 0 }) | (if ((r2 >= 0) && (r2 < 31)) { (xav_bit(r2) | al_map_get_or(om, r2, 0)) } else { 0 }));
+            let inm1 = (if (inm0 == 0) { 0 } else { xav_a64_gc_expand_copies(map_keys(om), om, inm0, inm0) });
+            let inm = (if ((rd >= 0) && (rd < 31)) { (inm1 & (xav_bit(rd) ^ -1)) } else { inm1 });
             let s1 = xav_a64_gc_upd_gpr(st0, rd, is_pf, None, is_pf, None, None, 0, -2);
-            let inm = ((if ((r1 >= 0) && (r1 < 31)) { (xav_bit(r1) | al_map_get_or(om, r1, 0)) } else { 0 }) | (if ((r2 >= 0) && (r2 < 31)) { (xav_bit(r2) | al_map_get_or(om, r2, 0)) } else { 0 }));
-            if ((rd >= 0) && (rd < 31) && (!(inm == 0)) && ((inm & xav_bit(rd)) == 0)) {
+            if ((rd >= 0) && (rd < 31) && (!(inm == 0))) {
                 map_put(s1, 15, map_put(al_at(s1, 15), rd, inm))
             } else {
                 s1
@@ -4488,42 +4505,23 @@ fn xav_a64_gc_step_gpr_alu(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
             let is_pf = (if al_truthy(&(m8)) { xav_a64_gc_reg_pfix_p(rn, pfix) } else { None });
             xav_a64_gc_upd_gpr(st0, rd, is_pf, None, is_pf, None, None, 0, -2)
         }
-    } else if (al_eq(op, sym("add-r-lsl")) ||
-        al_eq(op, sym("sub-r-lsl")) ||
-        al_eq(op, sym("orr-r-lsl")) ||
-        al_eq(op, sym("eor-r-lsl")) ||
-        al_eq(op, sym("and-r-lsl"))) {
-        let rd = xav_i1(ins);
-        let r1 = xav_i2(ins);
-        let r2 = xav_i3(ins);
-        let sh = xav_i4(ins);
-        if (!(al_truthy(&(fixnump(rd))) &&
-            al_truthy(&(fixnump(r1))) &&
-            al_truthy(&(fixnump(r2))) &&
-            al_truthy(&(fixnump(sh))))) {
-            st0
-        } else {
-            let r2_pf = (if (sh >= 3) { true } else { xav_a64_gc_reg_pfix_p(r2, pfix) });
-            let is_pf = if al_eq(op, sym("and-r-lsl")) {
-                al_or(xav_a64_gc_reg_pfix_p(r1, pfix), || r2_pf)
-            } else {
-                (if al_truthy(&(xav_a64_gc_reg_pfix_p(r1, pfix))) { r2_pf } else { None })
-            };
-            xav_a64_gc_upd_gpr(st0, rd, is_pf, None, is_pf, None, None, 0, -2)
-        }
-    } else if (al_eq(op, sym("madd")) || al_eq(op, sym("msub"))) {
+    } else if (al_eq(op, sym("orr-bm0")) || al_eq(op, sym("eor-bm0")) || al_eq(op, sym("and-bm0"))) {
         let rd = xav_i1(ins);
         let rn = xav_i2(ins);
-        let rm = xav_i3(ins);
-        let ra = xav_i4(ins);
+        let ir = xav_i3(ins);
+        let is = xav_i4(ins);
         if (!(al_truthy(&(fixnump(rd))) &&
             al_truthy(&(fixnump(rn))) &&
-            al_truthy(&(fixnump(rm))) &&
-            al_truthy(&(fixnump(ra))))) {
+            al_truthy(&(fixnump(ir))) &&
+            al_truthy(&(fixnump(is))))) {
             st0
         } else {
-            let prod_pf = al_or(xav_a64_gc_reg_pfix_p(rn, pfix), || xav_a64_gc_reg_pfix_p(rm, pfix));
-            let is_pf = (if al_truthy(&(prod_pf)) { xav_a64_gc_reg_pfix_p(ra, pfix) } else { None });
+            let m8 = xav_a64_gc_bm0_fix_p(ir, is);
+            let is_pf = if al_eq(op, sym("and-bm0")) {
+                (if al_truthy(&(m8)) { m8 } else { xav_a64_gc_reg_pfix_p(rn, pfix) })
+            } else {
+                (if al_truthy(&(m8)) { xav_a64_gc_reg_pfix_p(rn, pfix) } else { None })
+            };
             xav_a64_gc_upd_gpr(st0, rd, is_pf, None, is_pf, None, None, 0, -2)
         }
     } else if (al_eq(op, sym("add-r")) ||
@@ -4800,11 +4798,12 @@ fn xav_a64_gc_step_gpr(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
             let keep_ci = ((!(rd == al_at(st0, 13))) && ((al_at(st0, 12) & xav_bit(rd)) == 0));
             let ncfxm = (if al_truthy(&(keep_ci)) { al_at(st0, 12) } else { 0 });
             let ncinv = (if al_truthy(&(keep_ci)) { al_at(st0, 13) } else { -2 });
-            let orig = if ((rs >= 0) && (rs < 31) && om.contains_key(al_wrap((rs + 256)))) {
+            let orig0 = if ((rs >= 0) && (rs < 31) && om.contains_key(al_wrap((rs + 256)))) {
                 om.get(al_wrap((rs + 256)))
             } else {
                 rs
             };
+            let orig = (if (orig0 == rd) { rs } else { orig0 });
             let s1 = xav_a64_gc_upd_gpr(st0, rd, xav_a64_gc_reg_tag_p(rs, rr), xav_a64_gc_reg_nfx_p(rs, nfx), xav_a64_gc_reg_pfix_p(rs, pfix), ((rs >= 0) && ((rs < 31) && (!((am & xav_bit(rs)) == 0)))), (if (rs == 31) { 0 } else { (if cs.contains_key(rs) { cs.get(rs) } else { None }) }), ncfxm, ncinv);
             let s2 = if ((rd >= 0) && (rd < 31) && (rs >= 0) && (rs < 31) && om.contains_key(al_wrap((600 + rs)))) {
                 map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), om.get(al_wrap((600 + rs)))))
@@ -4857,22 +4856,13 @@ fn xav_a64_gc_step_gpr(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
             } else {
                 None
             };
-            let ci = al_at(st0, 13);
-            let cf = al_at(st0, 12);
-            let r1_fx = (
-                (ci == -1) &&
-                (
-                    ((cc == "eq") || (cc == "e")) &&
-                    ((r1 >= 0) && ((r1 < 26) && (((am & xav_bit(r1)) == 0) && (!((cf & xav_bit(r1)) == 0)))))
-                )
-            );
-            let r2_fx = (
-                (ci == -1) &&
-                (
-                    (cc == "ne") &&
-                    ((r2 >= 0) && ((r2 < 26) && (((am & xav_bit(r2)) == 0) && (!((cf & xav_bit(r2)) == 0)))))
-                )
-            );
+            let fxm = if ((al_at(st0, 13) == -1) && (!(al_at(st0, 12) == 0))) {
+                (xav_a64_gc_expand_copies(map_keys(om), om, al_at(st0, 12), al_at(st0, 12)) & ((am | 2080374784) ^ -1))
+            } else {
+                0
+            };
+            let r1_fx = (((cc == "eq") || (cc == "e")) && ((r1 >= 0) && ((r1 < 26) && (!((fxm & xav_bit(r1)) == 0)))));
+            let r2_fx = ((cc == "ne") && ((r2 >= 0) && ((r2 < 26) && (!((fxm & xav_bit(r2)) == 0)))));
             let is_pf = if al_truthy(&(mv_keep)) {
                 mv_keep
             } else {

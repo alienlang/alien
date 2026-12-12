@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 164 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2918,21 +2918,57 @@ fn xa_be_a64_peep_epi_const_lbl_p(lbl: Val) -> Val {
     }
 }
 
+/// True when instruction list `xs` publishes a multi-value return count to `[x28 + 216]`.
+// local
+fn xa_be_a64_peep_has_mv_store_p(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_truthy(&({
+        let ins = head(xs);
+        (
+            pairp(ins) &&
+            (
+                (al_eq(head(ins), sym("str-x")) || al_eq(head(ins), sym("stur-x"))) &&
+                ((nth(2, ins) == 28) && (nth(3, ins) == 216))
+            )
+        )
+    })) {
+        true
+    } else {
+        xa_be_a64_peep_has_mv_store_p(tail(xs))
+    }
+}
+
 /// Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 /// returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-/// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
+/// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`, or split from MV-publish
+/// epilogues preceded by `(str-x r 28 224)` (`r != 31`) when `has-mv` is true so single-value returns never merge into
+/// multi-value `(ret)` epilogues).
 // local
-fn xa_be_a64_peep_epi_match(term: Val, rev_pref: Val) -> Val {
+fn xa_be_a64_peep_epi_match(term: Val, rev_pref: Val, has_mv: Val) -> Val {
     if (pairp(rev_pref) && (head(rev_pref) == vec![sym("ldp-post"), 29, 30, 31, 2])) {
         let tk = xa_be_a64_peep_epi_take(rev_pref, None, 0);
         let n = nth(0, tk);
         let core = nth(1, tk);
         let rem = nth(2, tk);
         let has_clr = (pairp(rem) && (head(rem) == vec![sym("str-x"), 31, 28, 224]));
-        if (n >= 2) {
-            vec![n, has_clr, cons(term, core)]
+        let is_mv_pub = if al_truthy(&(has_mv)) {
+            (
+                pairp(rem) &&
+                (
+                    al_eq(head(head(rem)), sym("str-x")) &&
+                    ((nth(2, head(rem)) == 28) && ((nth(3, head(rem)) == 224) && (!(nth(1, head(rem)) == 31))))
+                )
+            )
         } else {
             None
+        };
+        if (n < 2) {
+            None
+        } else if al_truthy(&(is_mv_pub)) {
+            None
+        } else {
+            vec![n, has_clr, cons(term, core)]
         }
     } else if (al_eq(head(term), sym("ret")) &&
         pairp(rev_pref) &&
@@ -2955,18 +2991,18 @@ fn xa_be_a64_peep_epi_match(term: Val, rev_pref: Val) -> Val {
 
 /// Scan `xs` to collect existing label names, per-core `(tot . clr)` occurrence counts, and deterministic key order.
 // local
-fn xa_be_a64_peep_epi_scan(xs: Val, rev_pref: Val, lbls_m: Val, cnt_m: Val, order: Val) -> Val {
+fn xa_be_a64_peep_epi_scan(xs: Val, rev_pref: Val, lbls_m: Val, cnt_m: Val, order: Val, has_mv: Val) -> Val {
     if xs.is_none() {
         vec![lbls_m, cnt_m, reverse(order)]
     } else {
         let ins = head(xs);
         let op = head(ins);
         if al_eq(op, sym("lbl")) {
-            xa_be_a64_peep_epi_scan(tail(xs), None, map_put(lbls_m, nth(1, ins), true), cnt_m, order)
+            xa_be_a64_peep_epi_scan(tail(xs), None, map_put(lbls_m, nth(1, ins), true), cnt_m, order, has_mv)
         } else if al_truthy(&(xa_be_a64_peep_epi_term_p(ins))) {
-            let mt = xa_be_a64_peep_epi_match(ins, rev_pref);
+            let mt = xa_be_a64_peep_epi_match(ins, rev_pref, has_mv);
             if mt.is_none() {
-                xa_be_a64_peep_epi_scan(tail(xs), None, lbls_m, cnt_m, order)
+                xa_be_a64_peep_epi_scan(tail(xs), None, lbls_m, cnt_m, order, has_mv)
             } else {
                 let has_clr = nth(1, mt);
                 let key = nth(2, mt);
@@ -2974,10 +3010,10 @@ fn xa_be_a64_peep_epi_scan(xs: Val, rev_pref: Val, lbls_m: Val, cnt_m: Val, orde
                 let tot = al_wrap(((if prev.is_none() { 0 } else { head(prev) }) + 1));
                 let clr = al_wrap(((if prev.is_none() { 0 } else { tail(prev) }) + (if al_truthy(&(has_clr)) { 1 } else { 0 })));
                 let ord1 = (if prev.is_none() { cons(key, order) } else { order });
-                xa_be_a64_peep_epi_scan(tail(xs), None, lbls_m, map_put(cnt_m, key, cons(tot, clr)), ord1)
+                xa_be_a64_peep_epi_scan(tail(xs), None, lbls_m, map_put(cnt_m, key, cons(tot, clr)), ord1, has_mv)
             }
         } else {
-            xa_be_a64_peep_epi_scan(tail(xs), cons(ins, rev_pref), lbls_m, cnt_m, order)
+            xa_be_a64_peep_epi_scan(tail(xs), cons(ins, rev_pref), lbls_m, cnt_m, order, has_mv)
         }
     }
 }
@@ -3038,16 +3074,16 @@ fn xa_be_a64_peep_drop_n(xs: Val, n: Val) -> Val {
 /// Rewrite duplicate framed return/tail-call epilogues (including mixed `str xzr, [x28, #224]` + elided sites)
 /// and `rt_val_t` return tails using pre-assigned `plan-m`.
 // local
-fn xa_be_a64_peep_epi_rw(xs: Val, plan_m: Val, emitted_m: Val, acc: Val, chg: Val) -> Val {
+fn xa_be_a64_peep_epi_rw(xs: Val, plan_m: Val, emitted_m: Val, acc: Val, chg: Val, has_mv: Val) -> Val {
     if xs.is_none() {
         cons(chg, reverse(acc))
     } else {
         let ins = head(xs);
         if al_truthy(&(xa_be_a64_peep_epi_term_p(ins))) {
-            let mt = xa_be_a64_peep_epi_match(ins, acc);
+            let mt = xa_be_a64_peep_epi_match(ins, acc, has_mv);
             let plan = (if mt.is_none() { None } else { plan_m.get(nth(2, mt)) });
             if plan.is_none() {
-                xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(ins, acc), chg)
+                xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(ins, acc), chg, has_mv)
             } else {
                 let n = nth(0, mt);
                 let has_clr = nth(1, mt);
@@ -3060,34 +3096,34 @@ fn xa_be_a64_peep_epi_rw(xs: Val, plan_m: Val, emitted_m: Val, acc: Val, chg: Va
                 let done = emitted_m.contains_key(key);
                 if al_eq(pk, sym("clr-only")) {
                     if al_truthy(&(done)) {
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l0], base_clr), true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l0], base_clr), true, has_mv)
                     } else {
                         let acc1 = cons(
                             ins,
                             xa_rev_prepend(seq, cons(vec![sym("str-x"), 31, 28, 224], cons(vec![sym("lbl"), l0], base_clr)))
                         );
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, true), acc1, true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, true), acc1, true, has_mv)
                     }
                 } else if al_eq(pk, sym("core-only")) {
                     if al_truthy(&(done)) {
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l0], base_core), true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l0], base_core), true, has_mv)
                     } else {
                         let acc1 = cons(ins, xa_rev_prepend(seq, cons(vec![sym("lbl"), l0], base_core)));
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, true), acc1, true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, true), acc1, true, has_mv)
                     }
                 } else if al_eq(pk, sym("one-clr")) {
                     if al_truthy(&(has_clr)) {
                         let acc1 = cons(ins, xa_rev_prepend(seq, cons(vec![sym("lbl"), l0], base_core)));
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, acc1, true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, acc1, true, has_mv)
                     } else {
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l0], base_core), true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l0], base_core), true, has_mv)
                     }
                 } else {
                     let l1 = nth(2, plan);
                     if (!al_truthy(&(has_clr))) {
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l1], base_core), true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l1], base_core), true, has_mv)
                     } else if al_truthy(&(done)) {
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l0], base_clr), true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(vec![sym("b"), l0], base_clr), true, has_mv)
                     } else {
                         let acc1 = cons(
                             ins,
@@ -3099,12 +3135,12 @@ fn xa_be_a64_peep_epi_rw(xs: Val, plan_m: Val, emitted_m: Val, acc: Val, chg: Va
                                 )
                             )
                         );
-                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, true), acc1, true)
+                        xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, true), acc1, true, has_mv)
                     }
                 }
             }
         } else {
-            xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(ins, acc), chg)
+            xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(ins, acc), chg, has_mv)
         }
     }
 }
@@ -3117,7 +3153,8 @@ fn xa_be_a64_peep_merge_epilogues(xs: Val) -> Val {
         al_truthy(&(xa_be_a64_str_pfx_p(head(tail(head(xs))), "__xat_")))) {
         xs
     } else {
-        let sc = xa_be_a64_peep_epi_scan(xs, None, HashMap::new(), HashMap::new(), None);
+        let has_mv = xa_be_a64_peep_has_mv_store_p(xs);
+        let sc = xa_be_a64_peep_epi_scan(xs, None, HashMap::new(), HashMap::new(), None, has_mv);
         let lbls_m = nth(0, sc);
         let cnt_m = nth(1, sc);
         let order = nth(2, sc);
@@ -3129,7 +3166,7 @@ fn xa_be_a64_peep_merge_epilogues(xs: Val) -> Val {
             if (plan_m.len() == 0) {
                 xs
             } else {
-                let rw = xa_be_a64_peep_epi_rw(xs, plan_m, HashMap::new(), None, None);
+                let rw = xa_be_a64_peep_epi_rw(xs, plan_m, HashMap::new(), None, None, has_mv);
                 if al_truthy(&(head(rw))) {
                     xa_be_a64_peep_strip_dead_blks(xa_be_a64_peep_thread_jmps(tail(rw)))
                 } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 115 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4484,6 +4484,36 @@ func xaBeA64PeepRunR6G5(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 	}
 }
 
+// True when `(bl "rt_alloc_clo")` follows within `k` straight-line setup instructions (before any label, branch, or other call).
+// local
+func xaBeA64PeepNearAllocCloP(xs any, k any) any {
+	if ((xs == nil) || (k <= 0)) {
+		return nil
+	} else if alEqual(alHead(xs), []any{alSym("bl"), "rt_alloc_clo"}) {
+		return true
+	} else if alTruthy(member(
+		alHead(alHead(xs)),
+		[]any{
+			alSym("lbl"),
+			alSym("b"),
+			alSym("bcond"),
+			alSym("cbz"),
+			alSym("cbnz"),
+			alSym("tbz"),
+			alSym("tbnz"),
+			alSym("bl"),
+			alSym("blr"),
+			alSym("br"),
+			alSym("ret"),
+			alSym("brk"),
+		},
+	)) {
+		return nil
+	} else {
+		return xaBeA64PeepNearAllocCloP(alTail(xs), alWrap((k - 1)))
+	}
+}
+
 // Dispatch group 6 of `xa-be-a64-peep-run-r6` covering the `bcond-far cbz-far cbnz-far tbz-far tb...` through `add-r add-r-lsl` arms, split out to
 // respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g7`.
 // local
@@ -4865,6 +4895,7 @@ func xaBeA64PeepRunR6G6(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 					(d == 0) &&
 					pairp(r1) &&
 					alEqual(alHead(r1), []any{alSym("bl"), "rt_alloc"}))) &&
+				(!(alEq(op, alSym("movz")) && ((d == 1) || (d == 2)) && alTruthy(xaBeA64PeepNearAllocCloP(r1, 4)))) &&
 				(((!(sig == nil)) && alEqual(cur, sig)) ||
 					((!alTruthy(hasMovk)) && (!(cval == nil)) && numberp(curC) && (curC == cval)))) {
 				return xaBeA64PeepRunR6(

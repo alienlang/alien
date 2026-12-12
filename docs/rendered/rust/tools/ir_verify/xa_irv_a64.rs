@@ -3445,14 +3445,13 @@ fn xav_a64_step_clo(ins: Vec<Val>, st: Vec<Val>, wmask: i64, nconsts: XaiIntIntM
     let rbit = (if ((rd >= 0) && (rd < 31) && (!((wmask & xav_bit(rd)) == 0))) { xav_bit(rd) } else { 0 });
     let clo0 = (al_at(st, 11) & keep);
     let clofn0 = (al_at(st, 12) & keep);
-    (if (al_eq(op, sym("mov-rr")) &&
-            (rbit > 0) &&
-            (xav_i2(ins) < 31) &&
-            (!((al_at(st, 11) & xav_bit(xav_i2(ins))) == 0))) {
-        (clo0 | rbit)
-    } else {
-        clo0
-    }, if (al_eq(op, sym("ldur-x")) &&
+    ((if (al_eq(op, sym("mov-rr")) &&
+        (rbit > 0) &&
+        (xav_i2(ins) < 31) &&
+        (!((al_at(st, 11) & xav_bit(xav_i2(ins))) == 0))) { (clo0 | rbit) } else { (if (al_eq(op, sym("adr-lbl-add")) &&
+        (rbit > 0) &&
+        al_truthy(&(xav_a64_clo_lbl_p(xav_i2(ins)))) &&
+        (xav_i3(ins) == 4)) { (clo0 | rbit) } else { clo0 }) }), if (al_eq(op, sym("ldur-x")) &&
             (rbit > 0) &&
             (xav_i3(ins) == 4) &&
             (!((al_at(st, 11) & xav_bit(xav_i2(ins))) == 0)) &&

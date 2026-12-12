@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4783,6 +4783,15 @@ func xavA64GcAndbmFixP(immr int64, imms int64) bool {
 	return ((immr >= 1) && (immr <= 61) && (imms >= 0) && (imms < immr))
 }
 
+// True when a 64-bit `N=0` repeating bitmask immediate `(immr, imms)` has low 3 bits `000` (32/16/8/4-bit elements).
+// local
+func xavA64GcBm0FixP(immr int64, imms int64) bool {
+	return (((immr >= 1) && (immr <= 29) && (imms >= 0) && (imms < immr)) ||
+		((immr >= 1) && (immr <= 13) && (imms >= 32) && (alWrap((imms - 32)) < immr)) ||
+		((immr >= 1) && (immr <= 5) && (imms >= 48) && (alWrap((imms - 48)) < immr)) ||
+		((immr == 1) && (imms == 56)))
+}
+
 // True when `(ubfm rd rn immr imms)` is a `ubfiz`/`lsl` left-inserting by `64 - immr >= 3` bits (`1 <= immr <= 61`, `0 <= imms < immr`).
 // local
 func xavA64GcUbfmFixP(immr int64, imms int64) bool {
@@ -5719,9 +5728,11 @@ func xavA64GcStepGprAlu(ins []any, st0 []any) []any {
 			return st0
 		} else {
 			isPf := alAnd(xavA64GcRegPfixP(r1, pfix), func() any { return xavA64GcRegPfixP(r2, pfix) })
+			inm0 := (func() any { if ((r1 >= 0) && (r1 < 31)) { return (xavBit(r1) | alMapGetOr(om, r1, 0)) }; return 0 }() | func() any { if ((r2 >= 0) && (r2 < 31)) { return (xavBit(r2) | alMapGetOr(om, r2, 0)) }; return 0 }())
+			inm1 := func() any { if (inm0 == 0) { return 0 }; return xavA64GcExpandCopies(mapKeys(om), om, inm0, inm0) }()
+			inm := func() any { if ((rd >= 0) && (rd < 31)) { return (inm1 & (xavBit(rd) ^ -1)) }; return inm1 }()
 			s1 := xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
-			inm := (func() any { if ((r1 >= 0) && (r1 < 31)) { return (xavBit(r1) | alMapGetOr(om, r1, 0)) }; return 0 }() | func() any { if ((r2 >= 0) && (r2 < 31)) { return (xavBit(r2) | alMapGetOr(om, r2, 0)) }; return 0 }())
-			if ((rd >= 0) && (rd < 31) && (!(inm == 0)) && ((inm & xavBit(rd)) == 0)) {
+			if ((rd >= 0) && (rd < 31) && (!(inm == 0))) {
 				return alNarrow[[]any](alPut(s1, 15, alPut(alAt(s1, 15), rd, inm)))
 			} else {
 				return s1
@@ -5742,38 +5753,19 @@ func xavA64GcStepGprAlu(ins []any, st0 []any) []any {
 			isPf := alAnd(m8, func() any { return xavA64GcRegPfixP(rn, pfix) })
 			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
 		}
-	} else if (alEq(op, alSym("add-r-lsl")) ||
-		alEq(op, alSym("sub-r-lsl")) ||
-		alEq(op, alSym("orr-r-lsl")) ||
-		alEq(op, alSym("eor-r-lsl")) ||
-		alEq(op, alSym("and-r-lsl"))) {
-		rd := xavI1(ins)
-		r1 := xavI2(ins)
-		r2 := xavI3(ins)
-		sh := xavI4(ins)
-		if (!(alTruthy(fixnump(rd)) &&
-			alTruthy(fixnump(r1)) &&
-			alTruthy(fixnump(r2)) &&
-			alTruthy(fixnump(sh)))) {
-			return st0
-		} else {
-			r2Pf := alOr((sh >= 3), func() any { return xavA64GcRegPfixP(r2, pfix) })
-			isPf := func() any { if alEq(op, alSym("and-r-lsl")) { return alOr(xavA64GcRegPfixP(r1, pfix), func() any { return r2Pf }) }; return alAnd(xavA64GcRegPfixP(r1, pfix), func() any { return r2Pf }) }()
-			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
-		}
-	} else if (alEq(op, alSym("madd")) || alEq(op, alSym("msub"))) {
+	} else if (alEq(op, alSym("orr-bm0")) || alEq(op, alSym("eor-bm0")) || alEq(op, alSym("and-bm0"))) {
 		rd := xavI1(ins)
 		rn := xavI2(ins)
-		rm := xavI3(ins)
-		ra := xavI4(ins)
+		ir := xavI3(ins)
+		is := xavI4(ins)
 		if (!(alTruthy(fixnump(rd)) &&
 			alTruthy(fixnump(rn)) &&
-			alTruthy(fixnump(rm)) &&
-			alTruthy(fixnump(ra)))) {
+			alTruthy(fixnump(ir)) &&
+			alTruthy(fixnump(is)))) {
 			return st0
 		} else {
-			prodPf := alOr(xavA64GcRegPfixP(rn, pfix), func() any { return xavA64GcRegPfixP(rm, pfix) })
-			isPf := alAnd(prodPf, func() any { return xavA64GcRegPfixP(ra, pfix) })
+			m8 := xavA64GcBm0FixP(ir, is)
+			isPf := func() any { if alEq(op, alSym("and-bm0")) { return alOr(m8, func() any { return xavA64GcRegPfixP(rn, pfix) }) }; return alAnd(m8, func() any { return xavA64GcRegPfixP(rn, pfix) }) }()
 			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
 		}
 	} else if (alEq(op, alSym("add-r")) ||
@@ -6121,7 +6113,8 @@ func xavA64GcStepGpr(ins []any, st0 []any) []any {
 			keepCi := ((!(rd == alAt(st0, 13))) && ((alAt(st0, 12) & xavBit(rd)) == 0))
 			ncfxm := func() any { if alTruthy(keepCi) { return alAt(st0, 12) }; return 0 }()
 			ncinv := func() any { if alTruthy(keepCi) { return alAt(st0, 13) }; return -2 }()
-			orig := func() any { if ((rs >= 0) && (rs < 31) && alHas(om, alWrap((rs + 256)))) { return alGet(om, alWrap((rs + 256))) }; return rs }()
+			orig0 := func() any { if ((rs >= 0) && (rs < 31) && alHas(om, alWrap((rs + 256)))) { return alGet(om, alWrap((rs + 256))) }; return rs }()
+			orig := func() any { if (orig0 == rd) { return rs }; return orig0 }()
 			s1 := xavA64GcUpdGpr(
 				st0,
 				rd,
@@ -6190,20 +6183,12 @@ func xavA64GcStepGpr(ins []any, st0 []any) []any {
 					)
 				},
 			)
-			ci := alAt(st0, 13)
-			cf := alAt(st0, 12)
-			r1Fx := ((ci == -1) &&
-				(alEqual(cc, "eq") || alEqual(cc, "e")) &&
+			fxm := func() any { if ((alAt(st0, 13) == -1) && (!(alAt(st0, 12) == 0))) { return (xavA64GcExpandCopies(mapKeys(om), om, alAt(st0, 12), alAt(st0, 12)) & ((am | 2080374784) ^ -1)) }; return 0 }()
+			r1Fx := ((alEqual(cc, "eq") || alEqual(cc, "e")) &&
 				(r1 >= 0) &&
 				(r1 < 26) &&
-				((am & xavBit(r1)) == 0) &&
-				(!((cf & xavBit(r1)) == 0)))
-			r2Fx := ((ci == -1) &&
-				alEqual(cc, "ne") &&
-				(r2 >= 0) &&
-				(r2 < 26) &&
-				((am & xavBit(r2)) == 0) &&
-				(!((cf & xavBit(r2)) == 0)))
+				(!((fxm & xavBit(r1)) == 0)))
+			r2Fx := (alEqual(cc, "ne") && (r2 >= 0) && (r2 < 26) && (!((fxm & xavBit(r2)) == 0)))
 			isPf := alOr(
 				mvKeep,
 				func() any {
