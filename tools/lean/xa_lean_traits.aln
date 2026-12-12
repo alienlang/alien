@@ -1259,7 +1259,7 @@
 
 ;; Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
 ;; Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
-(def xal-resolve-lean (explicit) (!fs-ro !exec)
+(def xal-resolve-lean (explicit) (!fs-ro !exec !try)
   (if (not (null explicit))
     (if (xal-executable-p explicit) explicit nil)
     (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; fi ;; esac")
@@ -2208,7 +2208,7 @@
     (list mod-name pre-lean pre-olean)))
 
 ;; Demand a fresh .olean and reject all warnings and sorryAx before dependent files may import it.
-(def- xal-st-check-prelude-result (job ex) -> bool (!io !fs-ro)
+(def- xal-st-check-prelude-result (job ex) -> bool (!io !fs-ro !try)
   (let* ((rc (nth 0 ex))
          (out (nth 1 ex))
          (err (nth 2 ex))
@@ -2219,7 +2219,7 @@
         (cat "Lean prelude build: rc=" (str rc) " olean=" (if has-olean "t" "nil") "\n" out err)))))
 
 ;; Compile a prelude stage that is alone on the critical path.
-(def- xal-st-run-prelude-job (lean-bin tmp-dir job threads import-p) -> bool (!io !fs-ro !exec)
+(def- xal-st-run-prelude-job (lean-bin tmp-dir job threads import-p) -> bool (!io !fs-ro !exec !try)
   (xal-st-check-prelude-result job
     (xal-st-run-lean-opts lean-bin tmp-dir (cadr job) threads import-p (nth 2 job))))
 
@@ -2240,7 +2240,7 @@
         (cons (xal-st-prelude-job tmp-dir name (list "Core") (xal-st-prelude-module-body parts name nil)) acc)))))
 
 ;; Validate every sibling artifact before the aggregate module imports any of them.
-(def- xal-st-prelude-siblings-ok-p (jobs results) -> bool (!io !fs-ro)
+(def- xal-st-prelude-siblings-ok-p (jobs results) -> bool (!io !fs-ro !try)
   (or (null jobs)
       (let* ((job (car jobs))
              (ex (get-or results (car job) (list -1 "" "missing prelude worker result"))))

@@ -789,7 +789,7 @@
 ;;; ============================================================================
 
 ;; Locate an executable qemu-aarch64 (or qemu-aarch64-static) via owner-verified $HOME dirs or PATH, or nil if absent.
-(def xaf-t18a-resolve-qemu () -> (? str) (!fs-ro !exec)
+(def xaf-t18a-resolve-qemu () -> (? str) (!fs-ro !exec !try)
   (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for n in qemu-aarch64 qemu-aarch64-static; do for d in \"$HOME/.local/bin\" \"$HOME/bin\"; do c=\"$d/$n\"; if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"$d\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done; done ;; esac ;; esac; for n in qemu-aarch64 qemu-aarch64-static; do p=$(command -v \"$n\" 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi ;; esac; done")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd) ""))
          (found (if (fx= (nth 0 ex) 0) (xaf-trim (nth 1 ex)) "")))
@@ -800,7 +800,7 @@
       (t nil))))
 
 ;; Preflights QEMU for opt-in differential runs and caches the result, including an explicit skip.
-(def xaf-t18-preflight-a64 ((cfg (map str any))) -> (map str any) (!io !fs-ro !exec)
+(def xaf-t18-preflight-a64 ((cfg (map str any))) -> (map str any) (!io !fs-ro !exec !try)
   (if (not (xaf-t18-valid-family-p (get-or cfg "family" "default")))
     cfg
     (let ((qemu (xaf-t18a-resolve-qemu)))
@@ -811,7 +811,7 @@
         (put cfg "qemu-a64" qemu)))))
 
 ;; Cross-check a t18a case on AArch64 (-O1 and -O2) under qemu-aarch64 when available, returning nil on match or skip.
-(def- xaf-t18a-verify-a64-case ((cfg (map str any)) (td str) (case-id str) (lp str) (expected str)) -> (? str) (!fs !exec)
+(def- xaf-t18a-verify-a64-case ((cfg (map str any)) (td str) (case-id str) (lp str) (expected str)) -> (? str) (!fs !exec !try)
   (let* ((q0 (get-or cfg "qemu-a64" nil))
          (qemu (cond
                  ((stringp q0) q0)
@@ -918,7 +918,7 @@
           (if (not (null err)) err (xaf-t18-run-random-diff cfg td (fx+ i 1) count s2)))))))
 
 ;; Validate explicit tool paths and unsupported flags for --family t18a before defaults fill in, failing closed.
-(def- xaf-t18-validate-raw-cfg ((raw-cfg (map str any)) (parse-only bool)) -> (? str) !fs-ro
+(def- xaf-t18-validate-raw-cfg ((raw-cfg (map str any)) (parse-only bool)) -> (? str) (!fs-ro !try)
   (let ((exp-comp (get raw-cfg "compiler"))
         (exp-opt (get raw-cfg "opt"))
         (exp-eval (get raw-cfg "eval"))

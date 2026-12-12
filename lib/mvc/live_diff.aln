@@ -278,7 +278,8 @@
       (cond
         ((fx< j 0) -1)
         ((and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 47))
-         (let ((k (bytes-find-byte s j 62))) (cond ((fx< k 0) -1) ((fx= depth 1) (fx+ k 1)) (t (element-end s (fx+ k 1) n (fx- depth 1))))))
+         (let ((k (bytes-find-byte s j 62)))
+           (cond ((or (fx< k 0) (fx<= depth 0)) -1) ((fx= depth 1) (fx+ k 1)) (t (element-end s (fx+ k 1) n (fx- depth 1))))))
         (t (let* ((k (bytes-find-byte s j 62)) (ne (tag-end s (fx+ j 1) n)) (void (lc/live-void-tag-p (sym (sub s (fx+ j 1) ne)))))
              (cond ((fx< k 0) -1) ((and void (fx= depth 0)) (fx+ k 1)) (void (element-end s (fx+ k 1) n depth))
                    (t (element-end s (fx+ k 1) n (fx+ depth 1)))))))))
@@ -294,7 +295,10 @@
         ((not (ws-only-p s i j)) nil)
         (t (let ((e (element-end s j n 0))) (if (fx< e 0) nil (children-loop s e n (cons (sub s j e) acc))))))))
 
-  ;; Key of the element whose start tag carries id="u-lv-<key>" ("" when absent; "-top" for the top container).
+  ;; Key of the element whose start tag carries id="u-lv-<key>" ("" when absent or unclosed; "-top" for the top container).
   (def live-element-key ((el str)) -> str
     (let* ((gt (bytes-find-byte el 0 62)) (i (string-find el " id=\"u-lv-" 0)))
-      (if (or (fx< i 0) (fx> i gt)) "" (sub el (fx+ i 10) (bytes-find-byte el (fx+ i 10) 34))))))
+      (if (or (fx< i 0) (fx> i gt))
+        ""
+        (let* ((ks (fx+ i 10)) (ke (bytes-find-byte el ks 34)))
+          (if (or (fx< ke ks) (fx>= ke gt)) "" (sub el ks ke)))))))

@@ -268,6 +268,10 @@
       (dbt/DbReal (f64+ (f64 n) (f64 x)))
       (dbt/DbInt (fx+ n x))))
 
+  ;; Canonicalize -0.0 to +0.0 for deterministic SQL aggregate real values.
+  (def- canon-real ((x f64)) -> f64
+    (if (f64= x 0.0) 0.0 x))
+
   ;; Fold one aggregate value `acc` with row `rv` according to `SqlAggKind`.
   (def- fold-agg-one ((agg SqlAggKind) (acc dbt/DbVal) (rv (vec dbt/DbVal))) -> dbt/DbVal
     (match agg
@@ -277,20 +281,28 @@
       ((SqlAggSum c)
        (match (vec-ref rv c)
          ((dbt/DbInt x)
-          (match acc ((dbt/DbInt n) (add-i61-or-real n x)) ((dbt/DbReal f) (dbt/DbReal (f64+ f (f64 x)))) (_ (dbt/DbInt x))))
+          (match acc
+            ((dbt/DbInt n) (add-i61-or-real n x))
+            ((dbt/DbReal f) (dbt/DbReal (canon-real (f64+ f (f64 x)))))
+            (_ (dbt/DbInt x))))
          ((dbt/DbReal x)
-          (match acc ((dbt/DbInt n) (dbt/DbReal (f64+ (f64 n) x))) ((dbt/DbReal f) (dbt/DbReal (f64+ f x))) (_ (dbt/DbReal x))))
+          (if (not (f64= x x))
+            acc
+            (match acc
+              ((dbt/DbInt n) (dbt/DbReal (canon-real (f64+ (f64 n) x))))
+              ((dbt/DbReal f) (dbt/DbReal (canon-real (f64+ f x))))
+              (_ (dbt/DbReal (canon-real x))))))
          (_ acc)))
       ((SqlAggMin c)
        (let ((v (vec-ref rv c)))
-         (match v
-           ((dbt/DbNull) acc)
-           (_ (match acc ((dbt/DbNull) v) (_ (if (fx< (cmp-dbval v acc) 0) v acc)))))))
+         (if (unknown-val-p v)
+           acc
+           (match acc ((dbt/DbNull) v) (_ (if (fx< (cmp-dbval v acc) 0) v acc))))))
       ((SqlAggMax c)
        (let ((v (vec-ref rv c)))
-         (match v
-           ((dbt/DbNull) acc)
-           (_ (match acc ((dbt/DbNull) v) (_ (if (fx> (cmp-dbval v acc) 0) v acc)))))))))
+         (if (unknown-val-p v)
+           acc
+           (match acc ((dbt/DbNull) v) (_ (if (fx> (cmp-dbval v acc) 0) v acc))))))))
 
   ;; Update all aggregate lanes `0..na-1` of `accs` with row `rv` (tail-rec).
   (def- fold-aggs-loop ((aggs (list SqlAggKind)) (i i64) (rv (vec dbt/DbVal))
@@ -407,17 +419,24 @@
       (reverse acc)
       (table-col-names (cdr cols) pfx (cons (cat pfx (dbt/coldef-name (car cols))) acc))))
 
-  ;; Resolve column name (exact or unqualified suffix after `.`) to 0-based index, or -1 if absent.
+  ;; True iff column label `c` matches `target` either exactly or as an unqualified suffix after `.`.
+  (def- col-name-matches-p ((c str) (target str)) -> bool
+    (or (equal c target)
+        (and (fx> (len c) (len target))
+             (fx= (byte c (fx- (len c) (fx+ (len target) 1))) 46)
+             (string-eq-at c (fx- (len c) (len target)) target))))
+
+  ;; Scan `cols` for `target`, returning 0-based index, -1 if absent, or -2 if ambiguous (multiple matches).
+  (def- find-col-idx-loop ((cols (list str)) (target str) (idx i64) (hit i64)) -> i64
+    (cond
+      ((null cols) hit)
+      ((col-name-matches-p (car cols) target)
+       (if (fx>= hit 0) -2 (find-col-idx-loop (cdr cols) target (fx+ idx 1) idx)))
+      (t (find-col-idx-loop (cdr cols) target (fx+ idx 1) hit))))
+
+  ;; Resolve column name (exact or unqualified suffix after `.`) to 0-based index, -1 if absent, or -2 if ambiguous.
   (def- find-col-idx ((cols (list str)) (target str) (idx i64)) -> i64
-    (if (null cols)
-      -1
-      (let ((c (car cols)))
-        (if (or (equal c target)
-                (and (fx> (len c) (len target))
-                     (fx= (byte c (fx- (len c) (fx+ (len target) 1))) 46)
-                     (string-eq-at c (fx- (len c) (len target)) target)))
-          idx
-          (find-col-idx (cdr cols) target (fx+ idx 1))))))
+    (find-col-idx-loop cols target idx -1))
 
   ;; Parse decimal signed 61-bit integer token without wraparound (returns nil if invalid or out of i61 range).
   (def- parse-i64-tok ((s str) (i i64) (n i64) (neg bool) (acc i64) (got bool)) -> (? i64)
@@ -448,7 +467,9 @@
   ;; Parse SQL literal token (`'text'`, `NULL`, `TRUE`, `FALSE`, finite decimal real, or i61 integer) into `DbVal`.
   (def- parse-sql-lit ((tok str)) -> (res/Result dbt/DbVal SqlErr)
     (cond
-      ((and (fx> (len tok) 0) (fx= (byte tok 0) 39)) (res/Ok (dbt/DbText (sub tok 1 (len tok)))))
+      ((and (fx> (len tok) 0) (fx= (byte tok 0) 39))
+       (let ((txt (sub tok 1 (len tok))))
+         (if (dbt/utf8-valid-p txt) (res/Ok (dbt/DbText txt)) (res/Err (SqlBadExpr)))))
       ((equal (up tok) "NULL") (res/Ok (dbt/DbNull)))
       ((equal (up tok) "TRUE") (res/Ok (dbt/DbBool t)))
       ((equal (up tok) "FALSE") (res/Ok (dbt/DbBool nil)))
@@ -560,6 +581,7 @@
              (op (car (cdr ts)))
              (cidx (find-col-idx cols cname 0)))
         (cond
+          ((fx= cidx -2) (res/Err (SqlBadExpr)))
           ((fx< cidx 0) (res/Err (SqlUnknownCol)))
           ((equal (up op) "IS")
            (let ((t2 (cdr (cdr ts))))
@@ -595,13 +617,15 @@
     (if (null ts)
       (res/Err (SqlParseErr))
       (let ((cidx (find-col-idx cols (car ts) 0)))
-        (if (fx< cidx 0)
-          (res/Err (SqlUnknownCol))
-          (let ((rest (cdr ts))
-                (acc1 (cons cidx acc)))
-            (if (and (not (null rest)) (equal (car rest) ","))
-              (parse-group-cols (cdr rest) cols acc1)
-              (res/Ok (cons (reverse acc1) rest))))))))
+        (cond
+          ((fx= cidx -2) (res/Err (SqlBadExpr)))
+          ((fx< cidx 0) (res/Err (SqlUnknownCol)))
+          (t
+           (let ((rest (cdr ts))
+                 (acc1 (cons cidx acc)))
+             (if (and (not (null rest)) (equal (car rest) ","))
+               (parse-group-cols (cdr rest) cols acc1)
+               (res/Ok (cons (reverse acc1) rest)))))))))
 
   ;; Parse one SELECT projection item into `(is-agg? . (label . (col-or-agg)))` where `agg-code`: 0=col, 1=COUNT, 2=SUM, 3=MIN, 4=MAX.
   (def- parse-one-proj ((it (list str)) (cols (list str))) -> (res/Result (pair str (pair i64 i64)) SqlErr)
@@ -609,7 +633,10 @@
       ((and (fx= (len it) 1) (equal (car it) "*")) (res/Ok (cons "*" (cons -1 -1))))
       ((fx= (len it) 1)
        (let ((cidx (find-col-idx cols (car it) 0)))
-         (if (fx< cidx 0) (res/Err (SqlUnknownCol)) (res/Ok (cons (car it) (cons 0 cidx))))))
+         (cond
+           ((fx= cidx -2) (res/Err (SqlBadExpr)))
+           ((fx< cidx 0) (res/Err (SqlUnknownCol)))
+           (t (res/Ok (cons (car it) (cons 0 cidx)))))))
       ((and (fx= (len it) 4) (equal (nth 1 it) "(") (equal (nth 3 it) ")"))
        (let* ((fn (up (nth 0 it)))
               (arg (nth 2 it))
@@ -619,8 +646,10 @@
            ((and (fx= ac 1) (equal arg "*")) (res/Ok (cons "COUNT(*)" (cons 1 -1))))
            (t
             (let ((cidx (find-col-idx cols arg 0)))
-              (if (fx< cidx 0) (res/Err (SqlUnknownCol))
-                (res/Ok (cons (cat fn (cat "(" (cat arg ")"))) (cons ac cidx)))))))))
+              (cond
+                ((fx= cidx -2) (res/Err (SqlBadExpr)))
+                ((fx< cidx 0) (res/Err (SqlUnknownCol)))
+                (t (res/Ok (cons (cat fn (cat "(" (cat arg ")"))) (cons ac cidx))))))))))
       (t (res/Err (SqlParseErr)))))
 
   ;; Parse all SELECT projection items (tail-rec).
@@ -733,12 +762,14 @@
                    (res/Err (SqlParseErr))
                    (bind (okey t2) (parse-order-key t1)
                      (let ((ocol (find-col-idx out-cols okey 0)))
-                       (if (fx< ocol 0)
-                         (res/Err (SqlUnknownCol))
-                         (let* ((desc (and (not (null t2)) (equal (up (car t2)) "DESC")))
-                                (t3 (if (and (not (null t2)) (or (equal (up (car t2)) "ASC") (equal (up (car t2)) "DESC")))
-                                      (cdr t2) t2)))
-                           (res/Ok (cons (sort-row-runs (rows-to-runs rows nil) ocol desc) t3))))))))
+                       (cond
+                         ((fx= ocol -2) (res/Err (SqlBadExpr)))
+                         ((fx< ocol 0) (res/Err (SqlUnknownCol)))
+                         (t
+                          (let* ((desc (and (not (null t2)) (equal (up (car t2)) "DESC")))
+                                 (t3 (if (and (not (null t2)) (or (equal (up (car t2)) "ASC") (equal (up (car t2)) "DESC")))
+                                       (cdr t2) t2)))
+                            (res/Ok (cons (sort-row-runs (rows-to-runs rows nil) ocol desc) t3)))))))))
                (res/Ok (cons rows rest)))))
       (match r-ord
         ((res/Err e) (res/Err e))
@@ -749,7 +780,10 @@
                    (if (and (not (null rem1)) (equal (up (car rem1)) "LIMIT"))
                      (if (null (cdr rem1))
                        (res/Err (SqlParseErr))
-                       (let ((lv (parse-i64-tok (car (cdr rem1)) 0 (len (car (cdr rem1))) nil 0 nil)))
+                       (let* ((ltok (car (cdr rem1)))
+                              (lv (if (and (fx> (len ltok) 0) (fx= (byte ltok 0) 45))
+                                    nil
+                                    (parse-i64-tok ltok 0 (len ltok) nil 0 nil))))
                          (if (or (null lv) (fx< lv 0))
                            (res/Err (SqlBadExpr))
                            (res/Ok (cons (take-rows rows1 lv nil) (cdr (cdr rem1)))))))

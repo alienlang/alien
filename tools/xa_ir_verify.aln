@@ -315,7 +315,7 @@
 
 ;; Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 ;; binary, like every other default helper of this tool).
-(def xav-sibling-cli ((comp str)) -> (? str) (!fs-ro !exec)
+(def xav-sibling-cli ((comp str)) -> (? str) (!fs-ro !exec !try)
   (let* ((i (xav-last-slash comp (fx- (len comp) 1)))
          (p1 (cond ((fx> i 0) (cat (sub comp 0 i) "/alien")) ((fx= i 0) "/alien") (t "")))
          (p2 (xav-default-path (xav-self-dir) "alien")))
@@ -326,13 +326,14 @@
 
 ;; Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 ;; repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-(def xav-lib-dir ((cfg xai-cfg-map)) -> (? str) (!fs-ro !exec)
+(def xav-lib-dir ((cfg xai-cfg-map)) -> (? str) (!fs-ro !exec !try)
   (if (not (null (get cfg "lib-dir")))
     (get cfg "lib-dir")
     (let* ((sd (xav-self-dir))
            (i (if (null sd) -1 (xav-last-slash sd (fx- (len sd) 1))))
            (p (if (fx> i 0) (cat (sub sd 0 i) "/lib") ""))
-           (st (if (fx> (len p) 0) (sys-stat p) nil)))
+           (sr (if (fx> (len p) 0) (xa-try (lambda () (sys-stat p))) nil))
+           (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
       (if (and (not (null st)) (nth 3 st)) p nil))))
 
 ;; The configuration the --file dump steps use. The compiler resolves no module paths, so a source that imports a
@@ -462,17 +463,20 @@
       ((not (get cfg "ct-all")) (cons t cfg))
       ((or (null f) (not (xav-file-exists-p f))) (cons nil "--ct-check-all requires an existing --file <aln>"))
       (t
-       (bind (specs decl orph) (xav-ct-annots (xav-split-lines (read-file f)) 0 0 "" nil nil nil 0)
-         (cond
-           ((fx< orph 0)
-            (cons nil (cat "--ct-check-all: " f ":" (str (fx- 0 orph)) ": empty ';; ct-check:' annotation or a second "
-                           "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")))
-           ((fx> orph 0)
-            (cons nil (cat "--ct-check-all: " f ":" (str orph) ": ct-check / ct-declassify annotation is not attached to a "
-                           "(def name ...) or (def- name ...) header (the docblock must end directly above it)")))
-           ((null specs) (cons nil (cat "--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " f)))
-           (t (cons t (put (put cfg "ct-specs" (xav-append-fast (get cfg "ct-specs") specs))
-                           "ct-declass" (xav-append-fast decl (get cfg "ct-declass")))))))))))
+       (let ((rf (xa-try (lambda () -> str (read-file f)))))
+         (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
+           (cons nil (cat "--ct-check-all: cannot read " f ": " (str (if (vecp rf) (at rf 1) rf))))
+           (bind (specs decl orph) (xav-ct-annots (xav-split-lines (at rf 1)) 0 0 "" nil nil nil 0)
+             (cond
+               ((fx< orph 0)
+                (cons nil (cat "--ct-check-all: " f ":" (str (fx- 0 orph)) ": empty ';; ct-check:' annotation or a second "
+                               "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")))
+               ((fx> orph 0)
+                (cons nil (cat "--ct-check-all: " f ":" (str orph) ": ct-check / ct-declassify annotation is not attached to a "
+                               "(def name ...) or (def- name ...) header (the docblock must end directly above it)")))
+               ((null specs) (cons nil (cat "--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " f)))
+               (t (cons t (put (put cfg "ct-specs" (xav-append-fast (get cfg "ct-specs") specs))
+                               "ct-declass" (xav-append-fast decl (get cfg "ct-declass")))))))))))))
 
 ;; Final CI verdict line over all reports: "CT-CHECK SUMMARY PASS|FAIL: ..." naming the ISA, -O levels and CT levels.
 (def- xav-ct-summary ((r (pair i64 i64)) (isa str) (opts str) (lvl str)) -> i64 !io
@@ -518,6 +522,8 @@
            (get cfg "check-encoder") (get cfg "self-test") (get cfg "ct-leaf")
            (get cfg "ct-leaf-hex") (get cfg "ct-specs") (get cfg "ct-all"))
        (xav-err "--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode"))
+      ((not (xav-file-exists-p elf)) (xav-err (cat "ELF file not found: " elf)))
+      ((not (xav-file-exists-p mir)) (xav-err (cat "MIR dump not found: " mir)))
       ((not (xav-executable-p comp)) (xav-err (cat "encoder compiler not executable: " comp)))
       (t
        (let ((td (xav-mktemp-dir)))
@@ -530,12 +536,13 @@
 ;; `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
 ;; (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
 ;; `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
-(def- xav-run-x64-edge-table-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs-ro !exec)
+(def- xav-run-x64-edge-table-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs-ro !exec !try)
   (let* ((rows (xav-x64-lower-edges))
          (err0 (xav-x64-lower-edges-err rows))
          (img (get cfg "image"))
          (uerr (if (and (equal err0 "") (null img)) (xav-fpre-decoder-unit-tests) ""))
-         (lay (if (or (null img) (not (xav-file-exists-p img))) nil (xav-elf-image-layout (read-file img))))
+         (img-rf (if (or (null img) (not (xav-file-exists-p img))) nil (xa-try (lambda () -> str (read-file img)))))
+         (lay (if (and (vecp img-rf) (eq (at img-rf 0) 'ok)) (xav-elf-image-layout (at img-rf 1)) nil))
          (err (cond
                 ((not (equal err0 "")) err0)
                 ((not (equal uerr "")) uerr)
