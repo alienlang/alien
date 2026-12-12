@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5140,12 +5140,11 @@ pub fn xa_be_x64_lv_sink_setcc_cold(ir_list: Val, cold_first: Val, lbl_to_bid: V
             if (km0.len() == 0) {
                 ir_list
             } else {
-                let km = if (lbl_to_bid.is_none() || live_in_m.is_none()) {
+                xa_be_x64_ssc_rw(ir_list, if (lbl_to_bid.is_none() || live_in_m.is_none()) {
                     km0
                 } else {
                     xa_be_x64_ssc_annotate(ir_list, km0, lbl_to_bid, live_in_m)
-                };
-                xa_be_x64_ssc_rw(ir_list, km, None)
+                }, None)
             }
         }
     }
@@ -5155,9 +5154,8 @@ pub fn xa_be_x64_lv_sink_setcc_cold(ir_list: Val, cold_first: Val, lbl_to_bid: V
 /// when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
 // local
 fn xa_be_x64_lv_ztest_ok_p(x: Val, r_bit: Val) -> Val {
-    let op = head(x);
     if al_truthy(&({
-            match op {
+            match head(x) {
                 1 | 2 | 3 | 4 | 11 | 12 | 14 | 27 | 34 | 35 | 36 => {
                     true
                 }
@@ -5191,8 +5189,12 @@ fn xa_be_x64_lv_ztest_scan(r: Val, r_bit: Val, xs: Val, ls: Val, steps: i64, mid
                 ((nth(1, x1) == "e") &&
                     al_truthy(&(xa_be_x64_lv_tgt_fl_dead_p(nth(2, x1), lbl_to_bid, live_in_m))))) &&
             ((l1 & 65536) == 0)) {
-            let rep = (if (nth(1, x1) == "ne") { mid_rev } else { cons(vec![7, nth(2, x1)], mid_rev) });
-            vec![rep, l1, tail(tail(xs)), tail(tail(ls))]
+            vec![
+                (if (nth(1, x1) == "ne") { mid_rev } else { cons(vec![7, nth(2, x1)], mid_rev) }),
+                l1,
+                tail(tail(xs)),
+                tail(tail(ls))
+            ]
         } else if (steps <= 0) {
             None
         } else if al_truthy(&(xa_be_x64_lv_ztest_ok_p(x, r_bit))) {
@@ -5291,8 +5293,7 @@ pub fn xa_be_x64_lv_rw_extra(ins: Val, op: Val, rem: Val, o0: Val, o0_op: Val, l
 
 /// Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
 /// proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
-// local
-fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> Val {
+pub fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> Val {
     if xs.is_none() {
         cons(true, slot_ok)
     } else {
@@ -5303,7 +5304,8 @@ fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> Val {
         } else if (!al_truthy(&(slot_ok))) {
             xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
         } else if (((op == 2) || (op == 3) || (op == 142)) &&
-            ((if (op == 2) { nth(2, ins) } else { nth(1, ins) }) == 5)) {
+            ((if (op == 2) { nth(2, ins) } else { nth(1, ins) }) == 5) &&
+            (!((op == 3) && (nth(3, ins) == 5)))) {
             let off = (if (op == 2) { nth(3, ins) } else { nth(2, ins) });
             xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, ((off >= gc_lo) || ((off >= safe_min) && ((off & 7) == 0))))
         } else if (al_truthy(&({
@@ -5316,6 +5318,8 @@ fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> Val {
                     }
                 }
             })) ||
+            ((op == 1) && (!(nth(1, ins) == 4)) && (nth(2, ins) == 5)) ||
+            ((op == 3) && (nth(3, ins) == 5)) ||
             ((op == 14) && (nth(2, ins) == 5) && (nth(3, ins) < gc_lo)) ||
             (al_truthy(&({
                     match op {
@@ -5364,6 +5368,29 @@ fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> Val {
             xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
         } else {
             xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)
+        }
+    }
+}
+
+/// True when raw frame slot `[rbp+off]` is never loaded (`op 2`) outside single-block loop `(0 lh)..(5/6 "l" lh)`.
+pub fn xa_be_x64_st_slot_out_ok(xs: Val, lh: Val, off: Val, st: i64) -> Val {
+    if xs.is_none() {
+        (st == 2)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 0) && (nth(1, ins) == lh)) {
+            if (st == 0) {
+                xa_be_x64_st_slot_out_ok(tail(xs), lh, off, 1)
+            } else {
+                None
+            }
+        } else if ((st == 1) && ((op == 5) || (op == 6)) && (nth(1, ins) == "l") && (nth(2, ins) == lh)) {
+            xa_be_x64_st_slot_out_ok(tail(xs), lh, off, 2)
+        } else if ((!(st == 1)) && (op == 2) && (nth(2, ins) == 5) && (nth(3, ins) == off)) {
+            None
+        } else {
+            xa_be_x64_st_slot_out_ok(tail(xs), lh, off, st)
         }
     }
 }

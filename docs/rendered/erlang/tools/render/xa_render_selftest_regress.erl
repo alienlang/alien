@@ -1,5 +1,5 @@
 % [Alien pure view (erlang) | 67 fns, 0 structs | 29 effectful]
-% effects: sys-exec=10
+% effects: sys-exec=14
 -module(alien_mod).
 -export([xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_audit_len_nan/1, xar_st_render_esc_inject/1, xar_st_render_malformed/0, xar_st_t9b_src/0]).
 
@@ -3330,6 +3330,19 @@ xar_st_render_esc_inject(Td) ->
                 true -> true;
                 false -> (al_car(sys_exec([Nodeb, "--check", Jsf], "")) =:= 0)
             end,
+            ElA = xar_path_join(Td, "esc_eloop_a.aln"),
+            ElB = xar_path_join(Td, "esc_eloop_b.aln"),
+            Ff = xar_path_join(Td, "esc_fifo.aln"),
+            _La = sys_exec(["/bin/ln", "-s", ElB, ElA], ""),
+            _Lb = sys_exec(["/bin/ln", "-s", ElA, ElB], ""),
+            Mkf = sys_exec(["/usr/bin/mkfifo", Ff], ""),
+            FsOk = case al_truthy(xar_try_regular_file_p(Pyf)) of
+                true ->
+                    ((not al_truthy(xar_try_regular_file_p(ElA))) andalso
+                        (not al_truthy(xar_try_regular_file_p("/dev/null"))) andalso
+                        ((not (al_car(Mkf) =:= 0)) orelse (not al_truthy(xar_try_regular_file_p(Ff)))));
+                false -> nil
+            end,
             Ok = case al_truthy(RsOk) of
                 true ->
                     case al_truthy(PyOk) of
@@ -3340,7 +3353,11 @@ xar_st_render_esc_inject(Td) ->
                                         true ->
                                             case al_truthy(OtherOk) of
                                                 true ->
-                                                    case al_truthy(PySyn) of true -> JsSyn; false -> nil end;
+                                                    case al_truthy(PySyn) of
+                                                        true ->
+                                                            case al_truthy(JsSyn) of true -> FsOk; false -> nil end;
+                                                        false -> nil
+                                                    end;
                                                 false -> nil
                                             end;
                                         false -> nil
@@ -3351,14 +3368,15 @@ xar_st_render_esc_inject(Td) ->
                     end;
                 false -> nil
             end,
+            sys_exec(["/bin/rm", "-f", "--", ElA, ElB, Ff], ""),
             xar_safe_unlink(Pyf),
             xar_safe_unlink(Jsf),
             xar_st_report(
                 "render-esc-inject",
                 Ok,
                 case al_truthy(Ok) of
-                    true -> "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok";
-                    false -> ("rs=" ++ xar_st_m_tf(RsOk) ++ " py=" ++ xar_st_m_tf(PyOk) ++ " js=" ++ xar_st_m_tf(JsOk) ++ " cpp=" ++ xar_st_m_tf(CppOk) ++ " other=" ++ xar_st_m_tf(OtherOk) ++ " pysyn=" ++ xar_st_m_tf(PySyn) ++ " jssyn=" ++ xar_st_m_tf(JsSyn))
+                    true -> "FFI/JSDoc/comment injection, bidi, trigraph, C++ splice & ELOOP/FIFO guards ok";
+                    false -> ("rs=" ++ xar_st_m_tf(RsOk) ++ " py=" ++ xar_st_m_tf(PyOk) ++ " js=" ++ xar_st_m_tf(JsOk) ++ " cpp=" ++ xar_st_m_tf(CppOk) ++ " other=" ++ xar_st_m_tf(OtherOk) ++ " pysyn=" ++ xar_st_m_tf(PySyn) ++ " jssyn=" ++ xar_st_m_tf(JsSyn) ++ " fs=" ++ xar_st_m_tf(FsOk))
                 end
             )
     end.
@@ -3434,13 +3452,24 @@ xar_st_render_malformed() ->
         al_cons("dot-progn", "(def f () (progn 1 . 2))\n")
     ],
     Fail = xar_st_malformed_loop(Cases, Langs),
-    Ok = (al_len(Fail) =:= 0),
+    Cf1 = [def, al_sym("a b"), nil, (bytes_byte(1) ++ "hi")],
+    Cf2 = [def, al_sym("x)y;1"), nil, al_sym("123")],
+    Cr1 = al_try_parse_lisp(xar_fmt_compact_flat(Cf1)),
+    Cr2 = al_try_parse_lisp(xar_fmt_compact_flat(Cf2)),
+    CmpOk = ((al_at(Cr1, 0) =:= ok) andalso
+        (al_car(al_at(Cr1, 1)) =:= Cf1) andalso
+        (al_at(Cr2, 0) =:= ok) andalso
+        (al_car(al_at(Cr2, 1)) =:= Cf2)),
+    Ok = case (al_len(Fail) =:= 0) of true -> CmpOk; false -> nil end,
     xar_st_report(
         "render-malformed",
         Ok,
         case al_truthy(Ok) of
-            true -> "malformed & dotted AST forms render cleanly across all 10 targets";
-            false -> Fail
+            true -> "malformed, dotted & compact bar-sym/ctrl-str round-trip clean across all 10 targets";
+            false -> case (al_len(Fail) > 0) of
+                true -> Fail;
+                false -> "compact flat bar-symbol or ctrl-char string round-trip mismatch"
+            end
         end
     ).
 
@@ -3480,6 +3509,9 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
+al_try_parse_lisp(_) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

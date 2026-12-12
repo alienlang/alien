@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 67 fns, 0 structs | 29 effectful]
-// effects: sys-exec=10
+// effects: sys-exec=14
 package alien
 
 // Alien semantics helpers used below
@@ -3779,6 +3779,20 @@ func xarStRenderEscInject(td any) any {
 		_wj := writeFile(jsf, js)
 		pySyn := func() any { if ((pyb == nil) || (alLen(pyb) == 0)) { return true }; return (alHead(sysExec([]any{pyb, "-m", "py_compile", pyf}, "")) == 0) }()
 		jsSyn := func() any { if ((nodeb == nil) || (alLen(nodeb) == 0)) { return true }; return (alHead(sysExec([]any{nodeb, "--check", jsf}, "")) == 0) }()
+		elA := xarPathJoin(td, "esc_eloop_a.aln")
+		elB := xarPathJoin(td, "esc_eloop_b.aln")
+		ff := xarPathJoin(td, "esc_fifo.aln")
+		_la := sysExec([]any{"/bin/ln", "-s", elB, elA}, "")
+		_lb := sysExec([]any{"/bin/ln", "-s", elA, elB}, "")
+		mkf := sysExec([]any{"/usr/bin/mkfifo", ff}, "")
+		fsOk := alAnd(
+			xarTryRegularFileP(pyf),
+			func() any {
+				return ((!alTruthy(xarTryRegularFileP(elA))) &&
+					(!alTruthy(xarTryRegularFileP("/dev/null"))) &&
+					((!(alHead(mkf) == 0)) || (!alTruthy(xarTryRegularFileP(ff)))))
+			},
+		)
 		ok := alAnd(
 			rsOk,
 			func() any {
@@ -3791,7 +3805,12 @@ func xarStRenderEscInject(td any) any {
 								return alAnd(
 									cppOk,
 									func() any {
-										return alAnd(otherOk, func() any { return alAnd(pySyn, func() any { return jsSyn }) })
+										return alAnd(
+											otherOk,
+											func() any {
+												return alAnd(pySyn, func() any { return alAnd(jsSyn, func() any { return fsOk }) })
+											},
+										)
 									},
 								)
 							},
@@ -3800,12 +3819,13 @@ func xarStRenderEscInject(td any) any {
 				)
 			},
 		)
+		sysExec([]any{"/bin/rm", "-f", "--", elA, elB, ff}, "")
 		xarSafeUnlink(pyf)
 		xarSafeUnlink(jsf)
 		return xarStReport(
 			"render-esc-inject",
 			ok,
-			func() any { if alTruthy(ok) { return "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok" }; return alCat("rs=", xarStMTf(rsOk), " py=", xarStMTf(pyOk), " js=", xarStMTf(jsOk), " cpp=", xarStMTf(cppOk), " other=", xarStMTf(otherOk), " pysyn=", xarStMTf(pySyn), " jssyn=", xarStMTf(jsSyn)) }(),
+			func() any { if alTruthy(ok) { return "FFI/JSDoc/comment injection, bidi, trigraph, C++ splice & ELOOP/FIFO guards ok" }; return alCat("rs=", xarStMTf(rsOk), " py=", xarStMTf(pyOk), " js=", xarStMTf(jsOk), " cpp=", xarStMTf(cppOk), " other=", xarStMTf(otherOk), " pysyn=", xarStMTf(pySyn), " jssyn=", xarStMTf(jsSyn), " fs=", xarStMTf(fsOk)) }(),
 		)
 	}
 }
@@ -3885,11 +3905,27 @@ func xarStRenderMalformed() any {
 		alCons("dot-progn", "(def f () (progn 1 . 2))\n"),
 	}
 	fail := xarStMalformedLoop(cases, langs)
-	ok := (alLen(fail) == 0)
+	cf1 := []any{alSym("def"), alSym("a b"), nil, alCat(bytesByte(1), "hi")}
+	cf2 := []any{alSym("def"), alSym("x)y;1"), nil, alSym("123")}
+	cr1 := tryParseLisp(xarFmtCompactFlat(cf1))
+	cr2 := tryParseLisp(xarFmtCompactFlat(cf2))
+	cmpOk := (alEq(alAt(cr1, 0), alSym("ok")) &&
+		alEqual(alHead(alAt(cr1, 1)), cf1) &&
+		alEq(alAt(cr2, 0), alSym("ok")) &&
+		alEqual(alHead(alAt(cr2, 1)), cf2))
+	ok := alAnd((alLen(fail) == 0), func() any { return cmpOk })
 	return xarStReport(
 		"render-malformed",
 		ok,
-		func() any { if alTruthy(ok) { return "malformed & dotted AST forms render cleanly across all 10 targets" }; return fail }(),
+		func() any {
+			if alTruthy(ok) {
+				return "malformed, dotted & compact bar-sym/ctrl-str round-trip clean across all 10 targets"
+			} else if (alLen(fail) > 0) {
+				return fail
+			} else {
+				return "compact flat bar-symbol or ctrl-char string round-trip mismatch"
+			}
+		}(),
 	)
 }
 

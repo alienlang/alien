@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 73 fns, 0 structs | 58 effectful]
+% [Alien pure view (erlang) | 75 fns, 0 structs | 58 effectful]
 % effects: sys-exec=28
 -module(alien_mod).
 -export([xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/11, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/12, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_stamp/2, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_entry_checks/4, xar_st_run_safety_and_speed/4, xar_run_self_test/4]).
@@ -1182,6 +1182,32 @@ xar_take_caps(Rest, Opts) ->
             end
     end.
 
+%% Accumulate ASCII decimal digits in [0, 4294967296] without 61-bit fixnum wraparound or BigInt allocation.
+% local
+% -spec xar_gc_size_loop(string(), integer(), integer(), integer()) -> boolean().
+xar_gc_size_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case ((C >= 48) andalso (C =< 57)) of
+                true ->
+                    D = al_wrap((C - 48)),
+                    case ((Acc > 429496729) orelse ((Acc =:= 429496729) andalso (D > 6))) of
+                        true -> nil;
+                        false -> xar_gc_size_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Return true when `s` is a non-empty unsigned decimal integer in 0..4294967296 (matching alien-runner and alien).
+% local
+% -spec xar_gc_size_ok_p(string()) -> boolean().
+xar_gc_size_ok_p(S) ->
+    N = al_len(S),
+    case (N > 0) of true -> xar_gc_size_loop(S, 0, N, 0); false -> nil end.
+
 %% Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim.
 % -spec xar_parse_args_loop(xar_strlist(), xar_opts()) -> xar_result().
 xar_parse_args_loop(Args, Opts) ->
@@ -1228,8 +1254,8 @@ xar_parse_args_loop(Args, Opts) ->
                                                                             false -> case ((A =:= "--gc-size") orelse (A =:= "--gc-thresh")) of
                                                                                 true -> case (Rest =:= nil orelse Rest =:= []) of
                                                                                     true -> al_cons(nil, ("missing value for " ++ A));
-                                                                                    false -> case (not al_truthy(xar_uint_str_p(al_car(Rest)))) of
-                                                                                        true -> al_cons(nil, ("invalid integer for " ++ A ++ ": " ++ al_car(Rest)));
+                                                                                    false -> case (not al_truthy(xar_gc_size_ok_p(al_car(Rest)))) of
+                                                                                        true -> al_cons(nil, ("invalid integer for " ++ A ++ " (expected 0..4294967296): " ++ al_car(Rest)));
                                                                                         false -> xar_parse_args_loop(al_cdr(Rest), al_put(Opts, "gc-size", al_car(Rest)))
                                                                                     end
                                                                                 end;
@@ -2250,18 +2276,29 @@ xar_st_run_core_checks(Base, RawBase, Work, LibDir, CacheDir, TmpRoot, ModLeaf, 
         false -> al_vec([1, "", "", 0])
     end,
     Bad7 = xar_m_st_run(Base, "--build-only", "--no-cache", ArgsScript),
+    GcOk = case al_truthy(al_car(xar_parse_args_loop(["--gc-size", "4294967296", ArgsScript], xar_default_opts()))) of
+        true ->
+            case al_truthy(al_car(xar_parse_args_loop(["--gc-size", "0", ArgsScript], xar_default_opts()))) of
+                true ->
+                    (al_null(al_car(xar_parse_args_loop(["--gc-size", "4294967297", ArgsScript], xar_default_opts()))) andalso
+                        al_null(al_car(xar_parse_args_loop(["--gc-size", "2305843009213693953", ArgsScript], xar_default_opts()))) andalso
+                        al_null(al_car(xar_parse_args_loop(["--gc-thresh", "999999999999999999999999", ArgsScript], xar_default_opts()))));
+                false -> nil
+            end;
+        false -> nil
+    end,
     Ok7 = case al_truthy(xar_m_rc0(B7)) of
         true ->
             case al_truthy(xar_m_ok_out(D7, "(\"direct\" \"--ok\")\n")) of
                 true ->
-                    (al_vec_get_or(Bad7, 0, 0) =:= 2);
+                    case (al_vec_get_or(Bad7, 0, 0) =:= 2) of true -> GcOk; false -> nil end;
                 false -> nil
             end;
         false -> nil
     end,
     St7 = xar_st_record(
         Ok7,
-        "--build-only direct exec + --no-cache conflict (rc=2)",
+        "--build-only direct exec, --no-cache conflict & --gc-size 0..4294967296 bound",
         case al_truthy(Ok7) of
             true -> "verified";
             false -> ("rc=" ++ xar_m_rc_str(B7) ++ "/" ++ xar_m_rc_str(D7) ++ "/" ++ xar_m_rc_str(Bad7))

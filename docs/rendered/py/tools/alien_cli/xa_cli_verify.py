@@ -3197,34 +3197,42 @@ def xac_verify_file(opts: XacOpts, compiler: str, lean_bin: str, lean_exe: str, 
 # Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
 # !caps: (!io !fs !exec !try)
 def xac_verify_snapshot(opts: XacOpts, self_dir: str, compiler: str, lean_bin: str, lean_exe: str, src_file: str, libs: XacStrset, orig_label: str, dir: str, t0: int) -> int:
-    source = xac_path_join(dir, "source.aln")
-    _ = write_file(source, read_file(src_file))
     return xac_let_ok_with(
         e(xac_err_opts(opts, "verify", e, 1, t0)),
-        contracts_cnt(xac_count_contracts_file(source))(),
+        src_bytes(xac_try_read_file(src_file))(),
         (
-            xac_verify_file(opts, compiler, lean_bin, lean_exe, source, libs, orig_label, dir, contracts_cnt, 0, t0, True)
-            if (opts.get("opt") is None)
-            else xac_let_ok_with(
-                e(xac_err_opts(opts, "verify", e, 1, t0)),
-                (opt_info(xac_run_opt_for_verify(opts, self_dir, source)))(),
+            lambda source:
                 (
-                    lambda opt_pair, opt_rw:
+                    lambda _:
                         xac_let_ok_with(
-                            e((xac_cleanup_opt_pair(opt_pair), xac_err_opts(opts, "verify", e, 1, t0))[-1]),
-                            (opt_thms(xac_verify_opt_cert(lean_exe, head(opt_pair), self_dir, opt_rw)))(),
+                            e(xac_err_opts(opts, "verify", e, 1, t0)),
+                            contracts_cnt(xac_count_contracts_file(source))(),
                             (
-                                lambda rc:
-                                    (xac_cleanup_opt_pair(opt_pair), (
-                                        xac_verify_file(opts, compiler, lean_bin, lean_exe, source, libs, orig_label, dir, contracts_cnt, opt_thms, t0, True)
-                                        if al_num_eq(rc, 0)
-                                        else rc
-                                    ))[-1]
-                            )(xac_verify_file(opts, compiler, lean_bin, lean_exe, tail(opt_pair), libs, orig_label, dir, contracts_cnt, opt_thms, t0, None))
+                                xac_verify_file(opts, compiler, lean_bin, lean_exe, source, libs, orig_label, dir, contracts_cnt, 0, t0, True)
+                                if (opts.get("opt") is None)
+                                else xac_let_ok_with(
+                                    e(xac_err_opts(opts, "verify", e, 1, t0)),
+                                    (opt_info(xac_run_opt_for_verify(opts, self_dir, source)))(),
+                                    (
+                                        lambda opt_pair, opt_rw:
+                                            xac_let_ok_with(
+                                                e((xac_cleanup_opt_pair(opt_pair), xac_err_opts(opts, "verify", e, 1, t0))[-1]),
+                                                (opt_thms(xac_verify_opt_cert(lean_exe, head(opt_pair), self_dir, opt_rw)))(),
+                                                (
+                                                    lambda rc:
+                                                        (xac_cleanup_opt_pair(opt_pair), (
+                                                            xac_verify_file(opts, compiler, lean_bin, lean_exe, source, libs, orig_label, dir, contracts_cnt, opt_thms, t0, True)
+                                                            if al_num_eq(rc, 0)
+                                                            else rc
+                                                        ))[-1]
+                                                )(xac_verify_file(opts, compiler, lean_bin, lean_exe, tail(opt_pair), libs, orig_label, dir, contracts_cnt, opt_thms, t0, None))
+                                            )
+                                    )(al_at(opt_info, 0), al_at(opt_info, 1))
+                                )
+                            )
                         )
-                )(al_at(opt_info, 0), al_at(opt_info, 1))
-            )
-        )
+                )(write_file(source, src_bytes))
+        )(xac_path_join(dir, "source.aln"))
     )
 
 # Run alien-opt for --verify-native --opt and independently prove equivalence via alien-verify --equiv-orig.
@@ -3466,39 +3474,47 @@ def xac_verify_native_file(opts: XacOpts, compiler: str, verify_bin: str, source
 # Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 # !caps: (!io !fs !exec !try)
 def xac_verify_native_snapshot(opts: XacOpts, self_dir: str, compiler: str, verify_bin: str, src_file: str, libs: XacStrset, orig_label: str, dir: str, t0: int) -> int:
-    source = xac_path_join(dir, "source.aln")
-    _ = write_file(source, read_file(src_file))
     return xac_let_ok_with(
         e(xac_err_opts(opts, "verify-native", e, 1, t0)),
-        counts(xac_count_native_specs_and_laws_file(source))(),
+        src_bytes(xac_try_read_file(src_file))(),
         (
-            lambda contracts_cnt, laws_cnt:
+            lambda source:
                 (
-                    xac_verify_native_file(opts, compiler, verify_bin, source, libs, orig_label, dir, contracts_cnt, laws_cnt, 0, 0, t0, True)
-                    if (opts.get("opt") is None)
-                    else xac_let_ok_with(
-                        e(xac_err_opts(opts, "verify-native", e, 1, t0)),
-                        (opt_info(xac_run_opt_for_verify_native(opts, self_dir, verify_bin, source)))(),
-                        (
-                            lambda opt_pair:
-                                (
-                                    lambda opt_rw:
-                                        (
-                                            lambda opt_certs:
-                                                (
-                                                    lambda rc:
-                                                        (xac_cleanup_opt_pair(opt_pair), (
-                                                            xac_verify_native_file(opts, compiler, verify_bin, source, libs, orig_label, dir, contracts_cnt, laws_cnt, opt_rw, opt_certs, t0, True)
-                                                            if al_num_eq(rc, 0)
-                                                            else rc
-                                                        ))[-1]
-                                                )(xac_verify_native_file(opts, compiler, verify_bin, tail(opt_pair), libs, orig_label, dir, contracts_cnt, laws_cnt, opt_rw, opt_certs, t0, None))
-                                        )(al_at(opt_info, 2))
-                                )(al_at(opt_info, 1))
-                        )(al_at(opt_info, 0))
-                    )
-                )
-        )(head(counts), tail(counts))
+                    lambda _:
+                        xac_let_ok_with(
+                            e(xac_err_opts(opts, "verify-native", e, 1, t0)),
+                            counts(xac_count_native_specs_and_laws_file(source))(),
+                            (
+                                lambda contracts_cnt, laws_cnt:
+                                    (
+                                        xac_verify_native_file(opts, compiler, verify_bin, source, libs, orig_label, dir, contracts_cnt, laws_cnt, 0, 0, t0, True)
+                                        if (opts.get("opt") is None)
+                                        else xac_let_ok_with(
+                                            e(xac_err_opts(opts, "verify-native", e, 1, t0)),
+                                            (opt_info(xac_run_opt_for_verify_native(opts, self_dir, verify_bin, source)))(),
+                                            (
+                                                lambda opt_pair:
+                                                    (
+                                                        lambda opt_rw:
+                                                            (
+                                                                lambda opt_certs:
+                                                                    (
+                                                                        lambda rc:
+                                                                            (xac_cleanup_opt_pair(opt_pair), (
+                                                                                xac_verify_native_file(opts, compiler, verify_bin, source, libs, orig_label, dir, contracts_cnt, laws_cnt, opt_rw, opt_certs, t0, True)
+                                                                                if al_num_eq(rc, 0)
+                                                                                else rc
+                                                                            ))[-1]
+                                                                    )(xac_verify_native_file(opts, compiler, verify_bin, tail(opt_pair), libs, orig_label, dir, contracts_cnt, laws_cnt, opt_rw, opt_certs, t0, None))
+                                                            )(al_at(opt_info, 2))
+                                                    )(al_at(opt_info, 1))
+                                            )(al_at(opt_info, 0))
+                                        )
+                                    )
+                            )(head(counts), tail(counts))
+                        )
+                )(write_file(source, src_bytes))
+        )(xac_path_join(dir, "source.aln"))
     )
 
 # Whitelist option keys permitted alongside --verify-native.

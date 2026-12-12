@@ -9,7 +9,7 @@
 // T15 multi-parameter traits, associated types and typed structural records,
 // T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
 // and the Wave-T21 closed-world dyn and inline-refinement suite.
-// !caps: (!io !try)
+// !caps: (!io !fs-ro !try)
 fun xanRunSelfTest(): Any? {
     val t0 = sysTimeNs()
     val p1 = xanStKernelForgeries()
@@ -45,6 +45,8 @@ fun xanRunSelfTest(): Any? {
     val pt18c = xanStT18cBorrows()
     val pt21 = xanStT21DynRefines()
     val pt21a = xanStT21aNewtypes()
+    val pfs = (!(xanRegularFileP("/dev/null") != null) &&
+        !(xanRegularFileP("/nonexistent_xan_reg_probe") != null))
     val ok = (p1 != null &&
         p2 != null &&
         p3 != null &&
@@ -77,7 +79,8 @@ fun xanRunSelfTest(): Any? {
         p30 != null &&
         pt18c != null &&
         pt21 != null &&
-        pt21a != null)
+        pt21a != null &&
+        pfs != null)
     val ms = xanFormatMs(sysTimeNs() - t0)
     println((if (ok != null) "SELF-TEST ALL PASSED in " else "SELF-TEST FAILED in ") + ms + " ms")
     if (ok != null) {

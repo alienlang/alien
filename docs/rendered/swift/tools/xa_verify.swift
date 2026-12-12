@@ -9,7 +9,7 @@
 /// T15 multi-parameter traits, associated types and typed structural records,
 /// T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
 /// and the Wave-T21 closed-world dyn and inline-refinement suite.
-// !caps: (!io !try)
+// !caps: (!io !fs-ro !try)
 func xanRunSelfTest() -> Any? {
     let t0 = sysTimeNs()
     let p1 = xanStKernelForgeries()
@@ -45,6 +45,8 @@ func xanRunSelfTest() -> Any? {
     let pt18c = xanStT18cBorrows()
     let pt21 = xanStT21DynRefines()
     let pt21a = xanStT21aNewtypes()
+    let pfs = (!(xanRegularFileP("/dev/null") != nil) &&
+        !(xanRegularFileP("/nonexistent_xan_reg_probe") != nil))
     let ok = (p1 != nil &&
         p2 != nil &&
         p3 != nil &&
@@ -77,7 +79,8 @@ func xanRunSelfTest() -> Any? {
         p30 != nil &&
         pt18c != nil &&
         pt21 != nil &&
-        pt21a != nil)
+        pt21a != nil &&
+        pfs != nil)
     let ms = xanFormatMs(sysTimeNs() - t0)
     print(((ok != nil ? "SELF-TEST ALL PASSED in " : "SELF-TEST FAILED in ")) + ms + " ms")
     if ok != nil {

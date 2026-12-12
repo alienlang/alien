@@ -320,7 +320,11 @@ func xaoParseArgsLoop(args XaoStrList, opts XaoOptsMap) struct{ Head bool; Tail 
 		} else if alEqual(a, "--self-test") {
 			return xaoParseArgsLoop(rest, alPut(opts, "self-test", true))
 		} else if alEqual(a, "--") {
-			return struct{ Head bool; Tail any }{Head: true, Tail: opts}
+			if (rest == nil) {
+				return struct{ Head bool; Tail any }{Head: true, Tail: opts}
+			} else {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("unexpected argument after --: ", alHead(rest))}
+			}
 		} else {
 			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("unknown argument: ", a)}
 		}

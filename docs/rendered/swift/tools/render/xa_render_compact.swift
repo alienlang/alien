@@ -529,13 +529,13 @@ func xarFmtCompactFlatLoop(_ stk: Any?, _ out: Any?) -> Any? {
         } else if item == true {
             return xarFmtCompactFlatLoop(rem, ("t", out))
         } else if symbolp(item) {
-            return xarFmtCompactFlatLoop(rem, (String(item), out))
+            return xarFmtCompactFlatLoop(rem, (formatSexp(item), out))
         } else if numberp(item) {
             return xarFmtCompactFlatLoop(rem, (String(item), out))
         } else if f64p(item) {
             return xarFmtCompactFlatLoop(rem, (String(item), out))
         } else if stringp(item) {
-            return xarFmtCompactFlatLoop(rem, (xarEscapeStr(item), out))
+            return xarFmtCompactFlatLoop(rem, (formatSexp(item), out))
         } else if vecp(item) {
             let relems = reverse(xarVecToList(item))
             let s1 = ((0, ")"), rem)

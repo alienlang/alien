@@ -307,7 +307,7 @@ function xarRunRenderFile(opts) {
   const outPath = (opts.get("out") ?? null);
   if ((inPath === null)) {
     return xarErr("missing --file <in.aln> or <in.aln> (use --help for usage)");
-  } else if ((!al_truthy(xarRegularFileP(inPath)))) {
+  } else if ((!al_truthy(xarTryRegularFileP(inPath)))) {
     return xarErr(("input file not found: " + inPath));
   } else if ((!(xarValidateOutPath(outPath, inPath) === null))) {
     return xarErr(xarValidateOutPath(outPath, inPath));

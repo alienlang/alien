@@ -527,6 +527,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
   } else { (void)xs; return {}; }
 }
+template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline AlVal al_print_err(const AlVal&) { return nullptr; }
 inline AlVal al_sys_stat(const std::string&) { return nullptr; }
@@ -803,11 +804,20 @@ template <typename A = AlVal, typename B = AlVal>
   }
 }
 
-/// Return true if a filesystem path exists and is not a directory according to sys-stat.
-// effects: !fs-ro
+/// Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+// effects: (!fs-ro !try)
 [[nodiscard]] bool xan_regular_file_p(std::string path) {
-  const auto st = al_sys_stat(path);
-  return ((!al_is_null(st)) && (!(al_truthy(al_nth(int64_t{3}, st)))));
+  const auto r = al_try([=]() -> AlVal {
+    return al_sys_stat(path);
+  });
+  if (!(al_is_vec(r) && al_eq(al_at_c<0>(r), al_sym("ok")))) {
+    return false;
+  } else {
+    const auto st = al_at_c<1>(r);
+    return ((!al_is_null(st)) &&
+      (!(al_truthy(al_nth(int64_t{3}, st)))) &&
+      ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}));
+  }
 }
 
 /// Format a nanosecond duration as milliseconds with one decimal place.

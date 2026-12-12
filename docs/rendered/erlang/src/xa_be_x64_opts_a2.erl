@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 189 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 190 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan_ex/4, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_drop_noop_tmpsave/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/4, xa_be_x64_pp_const_ret_p/4, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/4, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8, xa_be_x64_lv_dup_cold_load/3, xa_be_x64_lv_local_slot_dead_p/2, xa_be_x64_lv_local_slots/2, xa_be_x64_lv_elim_emg_sc/8, xa_be_x64_lv_fold_imm_alu/10, xa_be_x64_lv_fold_sext_store/10, xa_be_x64_lv_unscale_narrow/8, xa_be_x64_lv_fold_shl_dist/8, xa_be_x64_lv_fold_mov_rmw_st/10, xa_be_x64_lv_rw_setcc_extra/9, xa_be_x64_lv_sink_setcc_cold/4, xa_be_x64_lv_rw_extra/13, xa_be_x64_lv_sink_rot_loops/7]).
+-export([xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan_ex/4, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_drop_noop_tmpsave/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/4, xa_be_x64_pp_const_ret_p/4, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/4, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8, xa_be_x64_lv_dup_cold_load/3, xa_be_x64_lv_local_slot_dead_p/2, xa_be_x64_lv_local_slots/2, xa_be_x64_lv_elim_emg_sc/8, xa_be_x64_lv_fold_imm_alu/10, xa_be_x64_lv_fold_sext_store/10, xa_be_x64_lv_unscale_narrow/8, xa_be_x64_lv_fold_shl_dist/8, xa_be_x64_lv_fold_mov_rmw_st/10, xa_be_x64_lv_rw_setcc_extra/9, xa_be_x64_lv_sink_setcc_cold/4, xa_be_x64_lv_rw_extra/13, xa_be_x64_lr_fn_ok/4, xa_be_x64_st_slot_out_ok/4, xa_be_x64_lv_sink_rot_loops/7]).
 
 %% Extract a 1..4-instruction straight-line stub body followed by `(7 tgt)`, returning `(cons body tgt)` or nil.
 xa_be_x64_stub_body(Xs, K, Acc) ->
@@ -5622,11 +5622,14 @@ xa_be_x64_lv_sink_setcc_cold(IrList, ColdFirst, LblToBid, LiveInM) ->
                     case (al_len(Km0) =:= 0) of
                         true -> IrList;
                         false ->
-                            Km = case ((LblToBid =:= nil orelse LblToBid =:= []) orelse (LiveInM =:= nil orelse LiveInM =:= [])) of
-                                true -> Km0;
-                                false -> xa_be_x64_ssc_annotate(IrList, Km0, LblToBid, LiveInM)
-                            end,
-                            xa_be_x64_ssc_rw(IrList, Km, nil)
+                            xa_be_x64_ssc_rw(
+                                IrList,
+                                case ((LblToBid =:= nil orelse LblToBid =:= []) orelse (LiveInM =:= nil orelse LiveInM =:= [])) of
+                                    true -> Km0;
+                                    false -> xa_be_x64_ssc_annotate(IrList, Km0, LblToBid, LiveInM)
+                                end,
+                                nil
+                            )
                     end
             end
     end.
@@ -5635,8 +5638,7 @@ xa_be_x64_lv_sink_setcc_cold(IrList, ColdFirst, LblToBid, LiveInM) ->
 %% when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
 % local
 xa_be_x64_lv_ztest_ok_p(X, RBit) ->
-    Op = al_car(X),
-    case al_truthy(case Op of
+    case al_truthy(case al_car(X) of
         AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 27; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36 -> true;
         _ -> nil
     end) of
@@ -5665,11 +5667,15 @@ xa_be_x64_lv_ztest_scan(R, RBit, Xs, Ls, Steps, MidRev, LblToBid, LiveInM) ->
                     ((al_nth(1, X1) =:= "e") andalso
                         al_truthy(xa_be_x64_lv_tgt_fl_dead_p(al_nth(2, X1), LblToBid, LiveInM)))) andalso
                 ((L1 band 65536) =:= 0)) of
-                true -> Rep = case (al_nth(1, X1) =:= "ne") of
-                    true -> MidRev;
-                    false -> al_cons([7, al_nth(2, X1)], MidRev)
-                end,
-                [Rep, L1, al_cdr(al_cdr(Xs)), al_cdr(al_cdr(Ls))];
+                true -> [
+                    case (al_nth(1, X1) =:= "ne") of
+                        true -> MidRev;
+                        false -> al_cons([7, al_nth(2, X1)], MidRev)
+                    end,
+                    L1,
+                    al_cdr(al_cdr(Xs)),
+                    al_cdr(al_cdr(Ls))
+                ];
                 false -> case (Steps =< 0) of
                     true -> nil;
                     false -> case al_truthy(xa_be_x64_lv_ztest_ok_p(X, RBit)) of
@@ -5768,7 +5774,6 @@ xa_be_x64_lv_rw_extra(Ins, Op, Rem, O0, O0Op, L0, Out, OutLives, LblToBid, LiveI
 
 %% Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
 %% proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
-% local
 xa_be_x64_lr_fn_ok(Xs, GcLo, SafeMin, SlotOk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(true, SlotOk);
@@ -5783,7 +5788,8 @@ xa_be_x64_lr_fn_ok(Xs, GcLo, SafeMin, SlotOk) ->
                         (case (Op =:= 2) of
                             true -> al_nth(2, Ins);
                             false -> al_nth(1, Ins)
-                        end =:= 5)) of
+                        end =:= 5) andalso
+                        (not ((Op =:= 3) andalso (al_nth(3, Ins) =:= 5)))) of
                         true -> Off = case (Op =:= 2) of
                             true -> al_nth(3, Ins);
                             false -> al_nth(2, Ins)
@@ -5798,6 +5804,8 @@ xa_be_x64_lr_fn_ok(Xs, GcLo, SafeMin, SlotOk) ->
                                 AlCase_1 when AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 243; AlCase_1 =:= 244 -> true;
                                 _ -> nil
                             end) orelse
+                            ((Op =:= 1) andalso (not (al_nth(1, Ins) =:= 4)) andalso (al_nth(2, Ins) =:= 5)) orelse
+                            ((Op =:= 3) andalso (al_nth(3, Ins) =:= 5)) orelse
                             ((Op =:= 14) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(3, Ins) < GcLo)) orelse
                             (al_truthy(case Op of
                                     AlCase_2 when AlCase_2 =:= 40; AlCase_2 =:= 42; AlCase_2 =:= 44; AlCase_2 =:= 120; AlCase_2 =:= 148; AlCase_2 =:= 187; AlCase_2 =:= 196; AlCase_2 =:= 197; AlCase_2 =:= 210; AlCase_2 =:= 246; AlCase_2 =:= 247 -> true;
@@ -5822,6 +5830,35 @@ xa_be_x64_lr_fn_ok(Xs, GcLo, SafeMin, SlotOk) ->
                             true -> xa_be_x64_lr_fn_ok(al_cdr(Xs), GcLo, SafeMin, nil);
                             false -> xa_be_x64_lr_fn_ok(al_cdr(Xs), GcLo, SafeMin, SlotOk)
                         end
+                    end
+                end
+            end
+    end.
+
+%% True when raw frame slot `[rbp+off]` is never loaded (`op 2`) outside single-block loop `(0 lh)..(5/6 "l" lh)`.
+% -spec xa_be_x64_st_slot_out_ok(any(), any(), any(), integer()) -> any().
+xa_be_x64_st_slot_out_ok(Xs, Lh, Off, St) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> (St =:= 2);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case ((Op =:= 0) andalso (al_nth(1, Ins) =:= Lh)) of
+                true -> case (St =:= 0) of
+                    true -> xa_be_x64_st_slot_out_ok(al_cdr(Xs), Lh, Off, 1);
+                    false -> nil
+                end;
+                false -> case ((St =:= 1) andalso
+                    ((Op =:= 5) orelse (Op =:= 6)) andalso
+                    (al_nth(1, Ins) =:= "l") andalso
+                    (al_nth(2, Ins) =:= Lh)) of
+                    true -> xa_be_x64_st_slot_out_ok(al_cdr(Xs), Lh, Off, 2);
+                    false -> case ((not (St =:= 1)) andalso
+                        (Op =:= 2) andalso
+                        (al_nth(2, Ins) =:= 5) andalso
+                        (al_nth(3, Ins) =:= Off)) of
+                        true -> nil;
+                        false -> xa_be_x64_st_slot_out_ok(al_cdr(Xs), Lh, Off, St)
                     end
                 end
             end

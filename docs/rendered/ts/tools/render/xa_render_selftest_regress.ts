@@ -1,5 +1,5 @@
 // [Alien pure view (ts) | 67 fns, 0 structs | 29 effectful]
-// effects: sys-exec=10
+// effects: sys-exec=14
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3415,19 +3415,41 @@ export function xarStRenderEscInject(td: unknown): unknown {
         ? true
         : al_bool((head(sysExec([nodeb, "--check", jsf], "")) === 0n))
     );
+    const elA = xarPathJoin(td, "esc_eloop_a.aln");
+    const elB = xarPathJoin(td, "esc_eloop_b.aln");
+    const ff = xarPathJoin(td, "esc_fifo.aln");
+    const _la = sysExec(["/bin/ln", "-s", elB, elA], "");
+    const _lb = sysExec(["/bin/ln", "-s", elA, elB], "");
+    const mkf = sysExec(["/usr/bin/mkfifo", ff], "");
+    const fsOk = (
+      al_truthy(xarTryRegularFileP(pyf))
+        ? (
+          al_bool((!al_truthy(xarTryRegularFileP(elA)))) &&
+          (
+            al_bool((!al_truthy(xarTryRegularFileP("/dev/null")))) &&
+            (al_bool((!(head(mkf) === 0n))) || al_bool((!al_truthy(xarTryRegularFileP(ff)))))
+          )
+        )
+        : null
+    );
     const ok = (
       al_truthy(rsOk)
         ? (
           al_truthy(pyOk)
             ? (
               al_truthy(jsOk)
-                ? (al_truthy(cppOk) ? (al_truthy(otherOk) ? (al_truthy(pySyn) ? jsSyn : null) : null) : null)
+                ? (
+                  al_truthy(cppOk)
+                    ? (al_truthy(otherOk) ? (al_truthy(pySyn) ? (al_truthy(jsSyn) ? fsOk : null) : null) : null)
+                    : null
+                )
                 : null
             )
             : null
         )
         : null
     );
+    sysExec(["/bin/rm", "-f", "--", elA, elB, ff], "");
     xarSafeUnlink(pyf);
     xarSafeUnlink(jsf);
     return xarStReport(
@@ -3435,8 +3457,8 @@ export function xarStRenderEscInject(td: unknown): unknown {
       ok,
       (
         al_truthy(ok)
-          ? "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"
-          : ("rs=" + xarStMTf(rsOk) + " py=" + xarStMTf(pyOk) + " js=" + xarStMTf(jsOk) + " cpp=" + xarStMTf(cppOk) + " other=" + xarStMTf(otherOk) + " pysyn=" + xarStMTf(pySyn) + " jssyn=" + xarStMTf(jsSyn))
+          ? "FFI/JSDoc/comment injection, bidi, trigraph, C++ splice & ELOOP/FIFO guards ok"
+          : ("rs=" + xarStMTf(rsOk) + " py=" + xarStMTf(pyOk) + " js=" + xarStMTf(jsOk) + " cpp=" + xarStMTf(cppOk) + " other=" + xarStMTf(otherOk) + " pysyn=" + xarStMTf(pySyn) + " jssyn=" + xarStMTf(jsSyn) + " fs=" + xarStMTf(fsOk))
       )
     );
   }
@@ -3519,11 +3541,22 @@ export function xarStRenderMalformed(): unknown {
     cons("dot-progn", "(def f () (progn 1 . 2))\n")
   ];
   const fail = xarStMalformedLoop(cases, langs);
-  const ok = al_bool((al_len(fail) === 0n));
+  const cf1 = [sym("def"), stringToSymbol("a b"), null, (bytesByte(1n) + "hi")];
+  const cf2 = [sym("def"), stringToSymbol("x)y;1"), null, stringToSymbol("123")];
+  const cr1 = tryParseLisp(xarFmtCompactFlat(cf1));
+  const cr2 = tryParseLisp(xarFmtCompactFlat(cf2));
+  const cmpOk = (
+    al_eq(al_at(cr1, 0n), sym("ok")) &&
+    (
+      al_equal(head(al_at(cr1, 1n)), cf1) &&
+      (al_eq(al_at(cr2, 0n), sym("ok")) && al_equal(head(al_at(cr2, 1n)), cf2))
+    )
+  );
+  const ok = ((al_len(fail) === 0n) ? cmpOk : null);
   return xarStReport(
     "render-malformed",
     ok,
-    (al_truthy(ok) ? "malformed & dotted AST forms render cleanly across all 10 targets" : fail)
+    (al_truthy(ok) ? "malformed, dotted & compact bar-sym/ctrl-str round-trip clean across all 10 targets" : ((al_len(fail) > 0n) ? fail : "compact flat bar-symbol or ctrl-char string round-trip mismatch"))
   );
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 190 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8347,8 +8347,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (al_len(km0) == int64_t{0}) {
         return ir_list;
       } else {
-        const auto km = al_if((al_is_null(lbl_to_bid) || al_is_null(live_in_m)), [&]() { return km0; }, [&]() { return xa_be_x64_ssc_annotate(ir_list, km0, lbl_to_bid, live_in_m); });
-        return xa_be_x64_ssc_rw(ir_list, km, nullptr);
+        return xa_be_x64_ssc_rw(
+          ir_list,
+          al_if((al_is_null(lbl_to_bid) || al_is_null(live_in_m)), [&]() { return km0; }, [&]() { return xa_be_x64_ssc_annotate(ir_list, km0, lbl_to_bid, live_in_m); }),
+          nullptr
+        );
       }
     }
   }
@@ -8358,10 +8361,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
 // local
 [[nodiscard]] AlVal xa_be_x64_lv_ztest_ok_p(auto x, auto r_bit) {
-  const auto op = al_head(x);
   return al_and(
     [&]() -> AlVal {
-      const auto xar_case_k = op;
+      const auto xar_case_k = al_head(x);
       if (al_is_int(xar_case_k)) {
         switch (al_int(xar_case_k)) {
           case int64_t{1}:
@@ -8408,8 +8410,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (al_equal(al_nth(int64_t{1}, x1), "e") &&
           al_truthy(xa_be_x64_lv_tgt_fl_dead_p(al_nth(int64_t{2}, x1), lbl_to_bid, live_in_m)))) &&
       ((l1 & int64_t{65536}) == int64_t{0})) {
-      const auto rep = al_if(al_equal(al_nth(int64_t{1}, x1), "ne"), [&]() { return mid_rev; }, [&]() { return al_cons(al_list(int64_t{7}, al_nth(int64_t{2}, x1)), mid_rev); });
-      return al_list(rep, l1, al_tail(al_tail(xs)), al_tail(al_tail(ls)));
+      return al_list(
+        al_if(al_equal(al_nth(int64_t{1}, x1), "ne"), [&]() { return mid_rev; }, [&]() { return al_cons(al_list(int64_t{7}, al_nth(int64_t{2}, x1)), mid_rev); }),
+        l1,
+        al_tail(al_tail(xs)),
+        al_tail(al_tail(ls))
+      );
     } else if (steps <= int64_t{0}) {
       return nullptr;
     } else if (al_truthy(xa_be_x64_lv_ztest_ok_p(x, r_bit))) {
@@ -8621,7 +8627,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
 /// proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
-// local
 [[nodiscard]] AlVal xa_be_x64_lr_fn_ok(auto xs, auto gc_lo, auto safe_min, auto slot_ok) {
   if (al_is_null(xs)) {
     return al_cons(true, slot_ok);
@@ -8633,7 +8638,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (!al_truthy(slot_ok)) {
       return xa_be_x64_lr_fn_ok(al_tail(xs), gc_lo, safe_min, nullptr);
     } else if (((op == int64_t{2}) || (op == int64_t{3}) || (op == int64_t{142})) &&
-      (al_if((op == int64_t{2}), [&]() { return al_nth(int64_t{2}, ins); }, [&]() { return al_nth(int64_t{1}, ins); }) == int64_t{5})) {
+      (al_if((op == int64_t{2}), [&]() { return al_nth(int64_t{2}, ins); }, [&]() { return al_nth(int64_t{1}, ins); }) == int64_t{5}) &&
+      (!((op == int64_t{3}) && (al_nth(int64_t{3}, ins) == int64_t{5})))) {
       const auto off = al_if((op == int64_t{2}), [&]() { return al_nth(int64_t{3}, ins); }, [&]() { return al_nth(int64_t{2}, ins); });
       return xa_be_x64_lr_fn_ok(
         al_tail(xs),
@@ -8657,6 +8663,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         return nullptr;
       }()) ||
+      ((op == int64_t{1}) &&
+        (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
+        (al_nth(int64_t{2}, ins) == int64_t{5})) ||
+      ((op == int64_t{3}) && (al_nth(int64_t{3}, ins) == int64_t{5})) ||
       ((op == int64_t{14}) &&
         (al_nth(int64_t{2}, ins) == int64_t{5}) &&
         (al_nth(int64_t{3}, ins) < gc_lo)) ||
@@ -8761,6 +8771,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_be_x64_lr_fn_ok(al_tail(xs), gc_lo, safe_min, nullptr);
     } else {
       return xa_be_x64_lr_fn_ok(al_tail(xs), gc_lo, safe_min, slot_ok);
+    }
+  }
+}
+
+/// True when raw frame slot `[rbp+off]` is never loaded (`op 2`) outside single-block loop `(0 lh)..(5/6 "l" lh)`.
+[[nodiscard]] AlVal xa_be_x64_st_slot_out_ok(auto xs, auto lh, auto off, int64_t st) {
+  if (al_is_null(xs)) {
+    return (st == int64_t{2});
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if ((op == int64_t{0}) && al_equal(al_nth(int64_t{1}, ins), lh)) {
+      if (st == int64_t{0}) {
+        return xa_be_x64_st_slot_out_ok(al_tail(xs), lh, off, int64_t{1});
+      } else {
+        return nullptr;
+      }
+    } else if ((st == int64_t{1}) &&
+      ((op == int64_t{5}) || (op == int64_t{6})) &&
+      al_equal(al_nth(int64_t{1}, ins), "l") &&
+      al_equal(al_nth(int64_t{2}, ins), lh)) {
+      return xa_be_x64_st_slot_out_ok(al_tail(xs), lh, off, int64_t{2});
+    } else if ((!(st == int64_t{1})) &&
+      (op == int64_t{2}) &&
+      (al_nth(int64_t{2}, ins) == int64_t{5}) &&
+      (al_nth(int64_t{3}, ins) == off)) {
+      return nullptr;
+    } else {
+      return xa_be_x64_st_slot_out_ok(al_tail(xs), lh, off, st);
     }
   }
 }

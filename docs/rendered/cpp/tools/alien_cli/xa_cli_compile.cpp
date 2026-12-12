@@ -1860,11 +1860,16 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   );
   const auto prog = [&]() -> AlVal {
     if (al_truthy(man)) {
-      return xac_abs_paths(
-        cwd,
-        xac_manifest_dup_paths(al_read_file(man), int64_t{0}, xac_dirname(man), nullptr),
-        nullptr
-      );
+      const auto mr = xac_try_read_file(man);
+      if (al_truthy(al_head(mr))) {
+        return xac_abs_paths(
+          cwd,
+          xac_manifest_dup_paths(al_tail(mr), int64_t{0}, xac_dirname(man), nullptr),
+          nullptr
+        );
+      } else {
+        return nullptr;
+      }
     } else {
       return al_cons(entry, xac_debug_import_paths(opts, cwd, entry));
     }

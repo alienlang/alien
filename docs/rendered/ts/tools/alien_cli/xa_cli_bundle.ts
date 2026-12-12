@@ -2910,9 +2910,10 @@ function xacResolveDfsPrepped(stack: readonly unknown[], visiting: XacStrset, ac
         return xacLetErrWith(
           e(cons(null, e)),
           (mpath(xacFindModFilePrepped(mname, entryR, libR, entryDir, libDir)))(),
-          (() => {
-            const mtxt = readFile(mpath);
-            return xacLetOk(
+          xacLetOkWith(
+            e(cons(null, ("Module error: " + e))),
+            mtxt(xacTryReadFile(mpath))(),
+            xacLetOk(
               (info(xacMcScanFileImports(mcCtx, mpath, mtxt)))(),
               (() => {
                 const inlines = al_at(info, 0n);
@@ -2929,8 +2930,8 @@ function xacResolveDfsPrepped(stack: readonly unknown[], visiting: XacStrset, ac
                   return xacResolveDfsPrepped(st2, mapPut(visiting, mname, true), cons(mname, active), visited, al_wrap((cnt + 1n)), orderedRev, entryDir, libDir, entryR, libR, mcCtx);
                 }
               })()
-            );
-          })()
+            )
+          )
         );
       }
     }
@@ -2993,47 +2994,52 @@ function xacResolveEntryDepsInfoMc(opts: XacOpts, entryPath: string, libOk: bool
     if (al_eq(head(mcRes), sym("err"))) {
       return mcRes;
     } else {
-      const src = readFile(entryPath);
-      const mcCtx = (al_eq(head(mcRes), sym("ok")) ? tail(mcRes) : null);
-      if ((!al_truthy(xacSrcMayHaveImportCodeP(src)))) {
-        return cons(sym("direct"), cons(entryPath, src));
-      } else {
-        return xacLetOkWith(
-          e(cons(sym("err"), e)),
-          (info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
-          (() => {
-            const inlines = al_at(info, 0n);
-            const imps = al_at(info, 1n);
-            const extImps = xacFilterExtImportsLoop(imps, inlines, null);
-            if ((extImps === null)) {
-              return cons(sym("direct"), cons(entryPath, src));
-            } else {
-              const entryDir = xacDirname(entryPath);
-              const libDir = (opts.get("lib-dir") ?? null);
-              const entryR = xacPrepModRoot(entryDir);
-              const libR = xacPrepModRoot(libDir);
-              const initSt = xacPushVisitFrames(reverse(extImps), 1n, null);
-              return xacLetOkWith(
-                e(cons(sym("err"), e)),
-                (mods(xacResolveDfsPrepped(initSt, new Map(), null, new Map(), 0n, null, entryDir, libDir, entryR, libR, mcCtx)))(),
-                (() => {
-                  const pairs = xacDepSourcePairs(mods, null);
-                  if ((al_truthy(xacModuleOutputAliasP((opts.get("bin") ?? null), pairs)) ||
-                    (al_truthy((opts.get("expand-macros") ?? null)) &&
-                      al_truthy(xacModuleOutputAliasP((opts.get("lean-out") ?? null), pairs))))) {
-                    return cons(sym("err"), "output aliases an imported source");
-                  } else {
-                    return cons(
-                      sym("mods"),
-                      append(mods, [[cons(entryPath, src), null, null, null, al_vec_get_or(info, 3n, null)]])
-                    );
-                  }
-                })()
-              );
-            }
-          })()
-        );
-      }
+      return xacLetOkWith(
+        e(cons(sym("err"), e)),
+        src(xacTryReadFile(entryPath))(),
+        (() => {
+          const mcCtx = (al_eq(head(mcRes), sym("ok")) ? tail(mcRes) : null);
+          if ((!al_truthy(xacSrcMayHaveImportCodeP(src)))) {
+            return cons(sym("direct"), cons(entryPath, src));
+          } else {
+            return xacLetOkWith(
+              e(cons(sym("err"), e)),
+              (info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
+              (() => {
+                const inlines = al_at(info, 0n);
+                const imps = al_at(info, 1n);
+                const extImps = xacFilterExtImportsLoop(imps, inlines, null);
+                if ((extImps === null)) {
+                  return cons(sym("direct"), cons(entryPath, src));
+                } else {
+                  const entryDir = xacDirname(entryPath);
+                  const libDir = (opts.get("lib-dir") ?? null);
+                  const entryR = xacPrepModRoot(entryDir);
+                  const libR = xacPrepModRoot(libDir);
+                  const initSt = xacPushVisitFrames(reverse(extImps), 1n, null);
+                  return xacLetOkWith(
+                    e(cons(sym("err"), e)),
+                    (mods(xacResolveDfsPrepped(initSt, new Map(), null, new Map(), 0n, null, entryDir, libDir, entryR, libR, mcCtx)))(),
+                    (() => {
+                      const pairs = xacDepSourcePairs(mods, null);
+                      if ((al_truthy(xacModuleOutputAliasP((opts.get("bin") ?? null), pairs)) ||
+                        (al_truthy((opts.get("expand-macros") ?? null)) &&
+                          al_truthy(xacModuleOutputAliasP((opts.get("lean-out") ?? null), pairs))))) {
+                        return cons(sym("err"), "output aliases an imported source");
+                      } else {
+                        return cons(
+                          sym("mods"),
+                          append(mods, [[cons(entryPath, src), null, null, null, al_vec_get_or(info, 3n, null)]])
+                        );
+                      }
+                    })()
+                  );
+                }
+              })()
+            );
+          }
+        })()
+      );
     }
   }
 }

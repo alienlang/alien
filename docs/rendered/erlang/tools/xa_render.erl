@@ -253,7 +253,7 @@ xar_run_render_file(Opts) ->
     OutPath = maps:get("out", Opts, nil),
     case (InPath =:= nil orelse InPath =:= []) of
         true -> xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)");
-        false -> case (not al_truthy(xar_regular_file_p(InPath))) of
+        false -> case (not al_truthy(xar_try_regular_file_p(InPath))) of
             true -> xar_err(("input file not found: " ++ InPath));
             false -> case (not al_null(xar_validate_out_path(OutPath, InPath))) of
                 true -> xar_err(xar_validate_out_path(OutPath, InPath));

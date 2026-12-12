@@ -1,5 +1,5 @@
 // [Alien pure view (cpp) | 67 fns, 0 structs | 29 effectful]
-// effects: sys-exec=10
+// effects: sys-exec=14
 
 #include <any>
 #include <cstddef>
@@ -495,6 +495,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
+inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
@@ -4095,6 +4096,20 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     [[maybe_unused]] const auto _wj = al_write_file(jsf, js);
     const auto py_syn = ((al_is_null(pyb) || (al_len(pyb) == int64_t{0})) ? true : (al_head(al_sys_exec(al_list(pyb, "-m", "py_compile", pyf), "")) == int64_t{0}));
     const auto js_syn = ((al_is_null(nodeb) || (al_len(nodeb) == int64_t{0})) ? true : (al_head(al_sys_exec(al_list(nodeb, "--check", jsf), "")) == int64_t{0}));
+    const auto el_a = xar_path_join(td, "esc_eloop_a.aln");
+    const auto el_b = xar_path_join(td, "esc_eloop_b.aln");
+    const auto ff = xar_path_join(td, "esc_fifo.aln");
+    [[maybe_unused]] const auto _la = al_sys_exec(al_list("/bin/ln", "-s", el_b, el_a), "");
+    [[maybe_unused]] const auto _lb = al_sys_exec(al_list("/bin/ln", "-s", el_a, el_b), "");
+    const auto mkf = al_sys_exec(al_list("/usr/bin/mkfifo", ff), "");
+    const auto fs_ok = al_and(
+      xar_try_regular_file_p(pyf),
+      [&]() -> AlVal {
+        return ((!al_truthy(xar_try_regular_file_p(el_a))) &&
+          (!al_truthy(xar_try_regular_file_p("/dev/null"))) &&
+          ((!(al_head(mkf) == int64_t{0})) || (!al_truthy(xar_try_regular_file_p(ff)))));
+      }
+    );
     const auto ok = al_and(
       rs_ok,
       [&]() -> AlVal {
@@ -4110,7 +4125,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
                     return al_and(
                       other_ok,
                       [&]() -> AlVal {
-                        return al_and(py_syn, [&]() -> AlVal { return js_syn; });
+                        return al_and(py_syn, [&]() -> AlVal { return al_and(js_syn, [&]() -> AlVal { return fs_ok; }); });
                       }
                     );
                   }
@@ -4121,12 +4136,13 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         );
       }
     );
+    (void)(al_sys_exec(al_list("/bin/rm", "-f", "--", el_a, el_b, ff), ""));
     (void)(xar_safe_unlink(pyf));
     (void)(xar_safe_unlink(jsf));
     return xar_st_report(
       "render-esc-inject",
       ok,
-      al_if(al_truthy(ok), [&]() { return "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"; }, [&]() { return al_cat("rs=", xar_st_m_tf(rs_ok), " py=", xar_st_m_tf(py_ok), " js=", xar_st_m_tf(js_ok), " cpp=", xar_st_m_tf(cpp_ok), " other=", xar_st_m_tf(other_ok), " pysyn=", xar_st_m_tf(py_syn), " jssyn=", xar_st_m_tf(js_syn)); })
+      al_if(al_truthy(ok), [&]() { return "FFI/JSDoc/comment injection, bidi, trigraph, C++ splice & ELOOP/FIFO guards ok"; }, [&]() { return al_cat("rs=", xar_st_m_tf(rs_ok), " py=", xar_st_m_tf(py_ok), " js=", xar_st_m_tf(js_ok), " cpp=", xar_st_m_tf(cpp_ok), " other=", xar_st_m_tf(other_ok), " pysyn=", xar_st_m_tf(py_syn), " jssyn=", xar_st_m_tf(js_syn), " fs=", xar_st_m_tf(fs_ok)); })
     );
   }
 }
@@ -4204,11 +4220,27 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     al_cons("dot-progn", "(def f () (progn 1 . 2))\n")
   );
   const auto fail = xar_st_malformed_loop(cases, langs);
-  const auto ok = (al_len(fail) == int64_t{0});
+  const auto cf1 = al_list(al_sym("def"), al_sym("a b"), nullptr, al_cat(al_bytes_byte(int64_t{1}), "hi"));
+  const auto cf2 = al_list(al_sym("def"), al_sym("x)y;1"), nullptr, al_sym("123"));
+  const auto cr1 = al_try_parse_lisp(xar_fmt_compact_flat(cf1));
+  const auto cr2 = al_try_parse_lisp(xar_fmt_compact_flat(cf2));
+  const auto cmp_ok = (al_eq(al_at_c<0>(cr1), al_sym("ok")) &&
+    al_equal(al_head(al_at_c<1>(cr1)), cf1) &&
+    al_eq(al_at_c<0>(cr2), al_sym("ok")) &&
+    al_equal(al_head(al_at_c<1>(cr2)), cf2));
+  const auto ok = al_and((al_len(fail) == int64_t{0}), [&]() -> AlVal { return cmp_ok; });
   return xar_st_report(
     "render-malformed",
     ok,
-    al_if(al_truthy(ok), [&]() { return "malformed & dotted AST forms render cleanly across all 10 targets"; }, [&]() { return fail; })
+    [&]() -> AlVal {
+      if (al_truthy(ok)) {
+        return "malformed, dotted & compact bar-sym/ctrl-str round-trip clean across all 10 targets";
+      } else if (al_len(fail) > int64_t{0}) {
+        return fail;
+      } else {
+        return "compact flat bar-symbol or ctrl-char string round-trip mismatch";
+      }
+    }()
   );
 }
 

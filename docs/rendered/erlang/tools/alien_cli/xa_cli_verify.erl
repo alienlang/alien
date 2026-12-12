@@ -3594,80 +3594,86 @@ xac_verify_file(Opts, Compiler, LeanBin, LeanExe, Source, Libs, Label, Dir, Cont
 % !caps: (!io !fs !exec !try)
 % -spec xac_verify_snapshot(xac_opts(), string(), string(), string(), string(), string(), xac_strset(), string(), string(), integer()) -> integer().
 xac_verify_snapshot(Opts, SelfDir, Compiler, LeanBin, LeanExe, SrcFile, Libs, OrigLabel, Dir, T0) ->
-    Source = xac_path_join(Dir, "source.aln"),
-    _ = write_file(Source, read_file(SrcFile)),
     xac_let_ok_with(
         e(xac_err_opts(Opts, "verify", e, 1, T0)),
-        (contracts_cnt(xac_count_contracts_file(Source)))(),
-        case al_null(maps:get("opt", Opts, nil)) of
-            true ->
-                xac_verify_file(
-                    Opts,
-                    Compiler,
-                    LeanBin,
-                    LeanExe,
-                    Source,
-                    Libs,
-                    OrigLabel,
-                    Dir,
-                    'contracts-cnt',
-                    0,
-                    T0,
-                    true
-                );
-            false ->
-                xac_let_ok_with(
-                    e(xac_err_opts(Opts, "verify", e, 1, T0)),
-                    (opt_info(xac_run_opt_for_verify(Opts, SelfDir, Source)))(),
-                    begin
-                        OptPair = al_at('opt-info', 0),
-                        OptRw = al_at('opt-info', 1),
+        (src_bytes(xac_try_read_file(SrcFile)))(),
+        begin
+            Source = xac_path_join(Dir, "source.aln"),
+            _ = write_file(Source, 'src-bytes'),
+            xac_let_ok_with(
+                e(xac_err_opts(Opts, "verify", e, 1, T0)),
+                (contracts_cnt(xac_count_contracts_file(Source)))(),
+                case al_null(maps:get("opt", Opts, nil)) of
+                    true ->
+                        xac_verify_file(
+                            Opts,
+                            Compiler,
+                            LeanBin,
+                            LeanExe,
+                            Source,
+                            Libs,
+                            OrigLabel,
+                            Dir,
+                            'contracts-cnt',
+                            0,
+                            T0,
+                            true
+                        );
+                    false ->
                         xac_let_ok_with(
-                            e(
-                                begin
-                                    xac_cleanup_opt_pair(OptPair),
-                                    xac_err_opts(Opts, "verify", e, 1, T0)
-                                end
-                            ),
-                            (opt_thms(xac_verify_opt_cert(LeanExe, al_car(OptPair), SelfDir, OptRw)))(),
+                            e(xac_err_opts(Opts, "verify", e, 1, T0)),
+                            (opt_info(xac_run_opt_for_verify(Opts, SelfDir, Source)))(),
                             begin
-                                Rc = xac_verify_file(
-                                    Opts,
-                                    Compiler,
-                                    LeanBin,
-                                    LeanExe,
-                                    al_cdr(OptPair),
-                                    Libs,
-                                    OrigLabel,
-                                    Dir,
-                                    'contracts-cnt',
-                                    'opt-thms',
-                                    T0,
-                                    nil
-                                ),
-                                xac_cleanup_opt_pair(OptPair),
-                                case (Rc =:= 0) of
-                                    true ->
-                                        xac_verify_file(
+                                OptPair = al_at('opt-info', 0),
+                                OptRw = al_at('opt-info', 1),
+                                xac_let_ok_with(
+                                    e(
+                                        begin
+                                            xac_cleanup_opt_pair(OptPair),
+                                            xac_err_opts(Opts, "verify", e, 1, T0)
+                                        end
+                                    ),
+                                    (opt_thms(xac_verify_opt_cert(LeanExe, al_car(OptPair), SelfDir, OptRw)))(),
+                                    begin
+                                        Rc = xac_verify_file(
                                             Opts,
                                             Compiler,
                                             LeanBin,
                                             LeanExe,
-                                            Source,
+                                            al_cdr(OptPair),
                                             Libs,
                                             OrigLabel,
                                             Dir,
                                             'contracts-cnt',
                                             'opt-thms',
                                             T0,
-                                            true
-                                        );
-                                    false -> Rc
-                                end
+                                            nil
+                                        ),
+                                        xac_cleanup_opt_pair(OptPair),
+                                        case (Rc =:= 0) of
+                                            true ->
+                                                xac_verify_file(
+                                                    Opts,
+                                                    Compiler,
+                                                    LeanBin,
+                                                    LeanExe,
+                                                    Source,
+                                                    Libs,
+                                                    OrigLabel,
+                                                    Dir,
+                                                    'contracts-cnt',
+                                                    'opt-thms',
+                                                    T0,
+                                                    true
+                                                );
+                                            false -> Rc
+                                        end
+                                    end
+                                )
                             end
                         )
-                    end
-                )
+                end
+            )
         end
     ).
 
@@ -3913,62 +3919,48 @@ xac_verify_native_file(Opts, Compiler, VerifyBin, Source, Libs, Label, Dir, Cont
 % !caps: (!io !fs !exec !try)
 % -spec xac_verify_native_snapshot(xac_opts(), string(), string(), string(), string(), xac_strset(), string(), string(), integer()) -> integer().
 xac_verify_native_snapshot(Opts, SelfDir, Compiler, VerifyBin, SrcFile, Libs, OrigLabel, Dir, T0) ->
-    Source = xac_path_join(Dir, "source.aln"),
-    _ = write_file(Source, read_file(SrcFile)),
     xac_let_ok_with(
         e(xac_err_opts(Opts, "verify-native", e, 1, T0)),
-        (counts(xac_count_native_specs_and_laws_file(Source)))(),
+        (src_bytes(xac_try_read_file(SrcFile)))(),
         begin
-            ContractsCnt = al_car(counts),
-            LawsCnt = al_cdr(counts),
-            case al_null(maps:get("opt", Opts, nil)) of
-                true ->
-                    xac_verify_native_file(
-                        Opts,
-                        Compiler,
-                        VerifyBin,
-                        Source,
-                        Libs,
-                        OrigLabel,
-                        Dir,
-                        ContractsCnt,
-                        LawsCnt,
-                        0,
-                        0,
-                        T0,
-                        true
-                    );
-                false ->
-                    xac_let_ok_with(
-                        e(xac_err_opts(Opts, "verify-native", e, 1, T0)),
-                        (opt_info(xac_run_opt_for_verify_native(Opts, SelfDir, VerifyBin, Source)))(),
-                        begin
-                            OptPair = al_at('opt-info', 0),
-                            OptRw = al_at('opt-info', 1),
-                            OptCerts = al_at('opt-info', 2),
-                            Rc = xac_verify_native_file(
+            Source = xac_path_join(Dir, "source.aln"),
+            _ = write_file(Source, 'src-bytes'),
+            xac_let_ok_with(
+                e(xac_err_opts(Opts, "verify-native", e, 1, T0)),
+                (counts(xac_count_native_specs_and_laws_file(Source)))(),
+                begin
+                    ContractsCnt = al_car(counts),
+                    LawsCnt = al_cdr(counts),
+                    case al_null(maps:get("opt", Opts, nil)) of
+                        true ->
+                            xac_verify_native_file(
                                 Opts,
                                 Compiler,
                                 VerifyBin,
-                                al_cdr(OptPair),
+                                Source,
                                 Libs,
                                 OrigLabel,
                                 Dir,
                                 ContractsCnt,
                                 LawsCnt,
-                                OptRw,
-                                OptCerts,
+                                0,
+                                0,
                                 T0,
-                                nil
-                            ),
-                            xac_cleanup_opt_pair(OptPair),
-                            case (Rc =:= 0) of
-                                true ->
-                                    xac_verify_native_file(
+                                true
+                            );
+                        false ->
+                            xac_let_ok_with(
+                                e(xac_err_opts(Opts, "verify-native", e, 1, T0)),
+                                (opt_info(xac_run_opt_for_verify_native(Opts, SelfDir, VerifyBin, Source)))(),
+                                begin
+                                    OptPair = al_at('opt-info', 0),
+                                    OptRw = al_at('opt-info', 1),
+                                    OptCerts = al_at('opt-info', 2),
+                                    Rc = xac_verify_native_file(
                                         Opts,
                                         Compiler,
                                         VerifyBin,
-                                        Source,
+                                        al_cdr(OptPair),
                                         Libs,
                                         OrigLabel,
                                         Dir,
@@ -3977,13 +3969,33 @@ xac_verify_native_snapshot(Opts, SelfDir, Compiler, VerifyBin, SrcFile, Libs, Or
                                         OptRw,
                                         OptCerts,
                                         T0,
-                                        true
-                                    );
-                                false -> Rc
-                            end
-                        end
-                    )
-            end
+                                        nil
+                                    ),
+                                    xac_cleanup_opt_pair(OptPair),
+                                    case (Rc =:= 0) of
+                                        true ->
+                                            xac_verify_native_file(
+                                                Opts,
+                                                Compiler,
+                                                VerifyBin,
+                                                Source,
+                                                Libs,
+                                                OrigLabel,
+                                                Dir,
+                                                ContractsCnt,
+                                                LawsCnt,
+                                                OptRw,
+                                                OptCerts,
+                                                T0,
+                                                true
+                                            );
+                                        false -> Rc
+                                    end
+                                end
+                            )
+                    end
+                end
+            )
         end
     ).
 

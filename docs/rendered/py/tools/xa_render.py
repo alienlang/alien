@@ -249,7 +249,7 @@ def xar_run_render_file(opts: dict[Any, Any]) -> int:
     out_path = opts.get("out")
     if (in_path is None):
         return xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)")
-    elif (not al_truthy(xar_regular_file_p(in_path))):
+    elif (not al_truthy(xar_try_regular_file_p(in_path))):
         return xar_err(("input file not found: " + in_path))
     elif (not (xar_validate_out_path(out_path, in_path) is None)):
         return xar_err(xar_validate_out_path(out_path, in_path))

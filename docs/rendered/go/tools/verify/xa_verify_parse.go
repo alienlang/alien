@@ -418,11 +418,20 @@ func xanCeilDiv(a any, d any) any {
 	}
 }
 
-// Return true if a filesystem path exists and is not a directory according to sys-stat.
-// !caps: !fs-ro
+// Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+// !caps: (!fs-ro !try)
 func xanRegularFileP(path string) bool {
-	st := sysStat(path)
-	return ((!(st == nil)) && (!(alTruthy(nth(3, st)))))
+	r := xaTry(
+		func() any {
+			return sysStat(path)
+		},
+	)
+	if (!(vecp(r) && alEq(alAt(r, 0), alSym("ok")))) {
+		return nil
+	} else {
+		st := alAt(r, 1)
+		return ((!(st == nil)) && (!(alTruthy(nth(3, st)))) && ((nth(2, st) & 61440) == 32768))
+	}
 }
 
 // Format a nanosecond duration as milliseconds with one decimal place.
