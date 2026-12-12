@@ -548,8 +548,9 @@
 
   ;; Parses a fixed offset timestamp from s[start..end) without allocating a line substring.
   (def datetime-parse-span ((s str) (start i64) (end i64)) -> (res/Result (DateTime i64 i64 i64) str)
-    (let ((slen (len s)) (n (fx- end start)))
-      (if (and (fx>= start 0) (fx<= end slen) (fx>= n 20) (fx<= n 35)
+    (let ((slen (len s)))
+      (if (and (fx>= start 0) (fx<= start end) (fx<= end slen)
+               (let ((n (fx- end start))) (and (fx>= n 20) (fx<= n 35)))
                (let ((sep (byte s (fx+ start 10)))) (or (fx= sep 84) (fx= sep 116) (fx= sep 32))))
         (let* ((tail (byte s (fx- end 1)))
                (z? (or (fx= tail 90) (fx= tail 122)))
@@ -632,8 +633,9 @@
   ;; Parses an RFC 3339 timestamp span with zero heap allocations and inline offset/nanos/days-raw.
   ;; Returns (epoch-secs, days, packed-date); packed-date is -1 on any syntax or domain error.
   (def datetime-parse-span-packed ((s str) (start i64) (end i64)) -> (values i64 i64 i64)
-    (let ((slen (len s)) (n (fx- end start)))
-      (if (and (fx>= start 0) (fx<= end slen) (fx>= n 20) (fx<= n 35)
+    (let ((slen (len s)))
+      (if (and (fx>= start 0) (fx<= start end) (fx<= end slen)
+               (let ((n (fx- end start))) (and (fx>= n 20) (fx<= n 35)))
                (let ((sep (byte s (fx+ start 10)))) (or (fx= sep 84) (fx= sep 116) (fx= sep 32))))
         (let* ((tail (byte s (fx- end 1)))
                (z? (or (fx= tail 90) (fx= tail 122)))
@@ -672,12 +674,13 @@
 
   ;; Public slow-path helper for fractional second parsing (1..9 digits) used by inline datetime macros.
   (def datetime-read-nanos-span ((s str) (start i64) (end i64)) -> i64
-    (read-nanos s start end))
+    (if (and (fx>= start 0) (fx<= start end) (fx<= end (len s))) (read-nanos s start end) -1))
 
   ;; Inline zero-alloc RFC 3339 span parser using 5 aligned-width u32 loads for the 20-byte prefix.
   (defmacro datetime-parse-span-packed-m (s start end)
-    `(let* ((s# ,s) (st# ,start) (en# ,end) (slen# (len s#)) (n# (fx- en# st#)))
-       (if (and (fx>= st# 0) (fx<= en# slen#) (fx>= n# 20) (fx<= n# 35))
+    `(let* ((s# ,s) (st# ,start) (en# ,end) (slen# (len s#)))
+       (if (and (fx>= st# 0) (fx<= st# en#) (fx<= en# slen#)
+                (let ((n# (fx- en# st#))) (and (fx>= n# 20) (fx<= n# 35))))
          (let* ((w0# (bytes-u32-at s# st#))
                 (w1# (bytes-u32-at s# (fx+ st# 4)))
                 (w2# (bytes-u32-at s# (fx+ st# 8)))
