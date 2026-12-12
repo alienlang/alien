@@ -1855,7 +1855,8 @@ static void rt_bulk_download_inline(RtState *st, int fd, uint64_t id, char **tok
     char head[32] = "OK ";
     size_t hn = 3u + rt_fmt_u64(head + 3, id);
     head[hn++] = ' ';
-    if (b.size > RT_BULK_DL_INLINE || hn + b.size + 1u > (size_t)st->shm_resp_cap - st->shm_resp_pos) {
+    if (b.size > RT_BULK_DL_INLINE || st->shm_resp_pos > (size_t)st->shm_resp_cap ||
+        hn + b.size + 1u > (size_t)st->shm_resp_cap - st->shm_resp_pos) {
         rt_bulk_download(st, fd, id, toks, ntoks, true);
         return;
     }
@@ -1877,12 +1878,17 @@ static void rt_bulk_profile_rpc(int fd, uint64_t id, char **toks, int ntoks) {
     } else if (ntoks == 0) {
         rt_bulk_profile = false;
         char reply[512];
+        reply[0] = '\0';
         size_t off = 0;
-        for (unsigned i = 0; i < 2u; ++i) {
+        for (unsigned i = 0; i < 2u && off < sizeof(reply); ++i) {
             const RtBulkTiming *t = &rt_bulk_timing[i];
-            off += (size_t)snprintf(reply + off, sizeof(reply) - off,
+            int r = snprintf(reply + off, sizeof(reply) - off,
                 "%s%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64,
                 i ? " / " : "", t->calls, t->pinned, t->prepare, t->slots, t->copy, t->publish);
+            if (r > 0) {
+                size_t adv = (size_t)r;
+                off += adv < sizeof(reply) - off ? adv : sizeof(reply) - off;
+            }
         }
         send_ok(fd, id, reply);
     } else rt_bulk_error(fd, id, "ERR_PARSE expected UPLOAD_MULTI_PROFILE [reset]");
