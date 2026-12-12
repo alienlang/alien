@@ -1497,7 +1497,7 @@
 (def xae-t18b-dyn-unnom ((s str)) -> str
   (let* ((c (if (and (fx> (len s) 2) (fx= (at s 0) 124)) (string-find s ":" 1) -1))
          (n (if (fx> c 1) (xae-parse-uint-loop s 1 c 0) -1)))
-    (if (and (fx>= n 0) (fx<= (fx+ c (fx+ 1 n)) (len s))) (sub s (fx+ c 1) (fx+ c (fx+ 1 n))) s)))
+    (if (and (fx>= n 0) (fx<= n (fx- (len s) (fx+ c 1)))) (sub s (fx+ c 1) (fx+ c (fx+ 1 n))) s)))
 
 ;; Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag
 ;; `|__struct_ dyn:<nom>|`, `<nom>` the `xae-t18b-dyn-nom` spelling of `tname`.
