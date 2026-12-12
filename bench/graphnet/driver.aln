@@ -18,17 +18,39 @@
 (def- split-at ((raw str) (sep str) (i i64)) -> i64
   (let ((j (string-find raw sep i))) (if (fx< j 0) (error "missing fixture delimiter") j)))
 
-;; Build boxed public-API rows without changing the original order or coalescing duplicate arcs.
-(def- edge-rows ((s str) (p i64) (dag bool) (rows (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
-  (if (fx< p 4) rows
-    (let ((a (bytes-u32-at s p)) (b (bytes-u32-at s (fx+ p 4))) (w (bytes-u32-at s (fx+ p 8))))
-      (edge-rows s (fx- p 12) dag (if (and dag (fx>= a b)) rows (cons (vec a b w) rows))))))
+;; Decode binary edge records directly into flat packed (u, v, w) arrays without allocating boxed tuples or lists.
+(def- unpack-edges-all ((s str) (p i64) (i i64) (m i64) (u !i32-vec) (v !i32-vec) (w !i64-vec))
+  -> (values i32-vec i32-vec i64-vec)
+  (if (fx= i m) (values u v w)
+    (unpack-edges-all s (fx+ p 12) (fx+ i 1) m
+      (i32-vec-set u i (bytes-u32-at s p))
+      (i32-vec-set v i (bytes-u32-at s (fx+ p 4)))
+      (i64-vec-set w i (bytes-u32-at s (fx+ p 8))))))
+
+;; Count forward DAG edges (a < b) in the binary fixture for exact packed array sizing.
+(def- count-dag-edges ((s str) (p i64) (end i64) (cnt i64)) -> i64
+  (if (fx>= p end) cnt
+    (count-dag-edges s (fx+ p 12) end (if (fx< (bytes-u32-at s p) (bytes-u32-at s (fx+ p 4))) (fx+ cnt 1) cnt))))
+
+;; Decode forward DAG edges (a < b) directly into flat packed (u, v, w) arrays.
+(def- unpack-edges-dag ((s str) (p i64) (end i64) (i i64) (u !i32-vec) (v !i32-vec) (w !i64-vec))
+  -> (values i32-vec i32-vec i64-vec)
+  (if (fx>= p end) (values u v w)
+    (let ((a (bytes-u32-at s p)) (b (bytes-u32-at s (fx+ p 4))))
+      (if (fx< a b)
+        (unpack-edges-dag s (fx+ p 12) end (fx+ i 1)
+          (i32-vec-set u i a) (i32-vec-set v i b) (i64-vec-set w i (bytes-u32-at s (fx+ p 8))))
+        (unpack-edges-dag s (fx+ p 12) end i u v w)))))
 
 ;; Encode a public vertex vector by index; use u32 all-ones for absent parents or distances.
 (def- append-lanes ((v i64-vec) (i i64) (out !strbuf)) -> !strbuf
   (if (fx= i (len v)) out
     (let ((x (at v i)))
       (append-lanes v (fx+ i 1) (strbuf-push-u32! out (if (or (fx= x -1) (fx= x (g/graph-infinity))) 4294967295 x))))))
+
+;; Encode a packed i64-vec of u32 values into canonical little-endian form.
+(def- append-i64-u32 ((v i64-vec) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i (len v)) out (append-i64-u32 v (fx+ i 1) (strbuf-push-u32! out (i64-vec-ref v i)))))
 
 ;; Copy a sequence of u32 values into canonical little-endian form.
 (def- append-ints ((xs (list i64)) (out !strbuf)) -> !strbuf
@@ -51,70 +73,123 @@
 (def- path-bytes ((p g/Paths) (n i64)) -> str
   (strbuf-to-str (append-lanes (g/paths-parents p) 0 (append-lanes (g/paths-distances p) 0 (strbuf-new (fx* n 8))))))
 
-;; Time one graph algorithm including its input construction, isolating profiles and regressions.
+;; Decode unweighted binary edges (u, v) directly into flat i32-vec arrays (skips unused weights for BFS/SCC).
+(def- unpack-edges-uv ((s str) (p i64) (i i64) (m i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx= i m) (values u v)
+    (unpack-edges-uv s (fx+ p 12) (fx+ i 1) m
+      (i32-vec-set u i (bytes-u32-at s p))
+      (i32-vec-set v i (bytes-u32-at s (fx+ p 4))))))
+
+;; Decode forward unweighted DAG edges (a < b) directly into flat i32-vec arrays (skips unused weights for topo).
+(def- unpack-edges-dag-uv ((s str) (p i64) (end i64) (i i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= p end) (values u v)
+    (let ((a (bytes-u32-at s p)) (b (bytes-u32-at s (fx+ p 4))))
+      (if (fx< a b)
+        (unpack-edges-dag-uv s (fx+ p 12) end (fx+ i 1) (i32-vec-set u i a) (i32-vec-set v i b))
+        (unpack-edges-dag-uv s (fx+ p 12) end i u v)))))
+
+;; Time one graph algorithm including its input construction using flat packed edge arrays.
 (def- graph-work ((work str) (raw str)) -> str
-  (let* ((n (bytes-u32-at raw 0)) (es (edge-rows raw (fx- (len raw) 12) (equal work "topo") nil)))
+  (let* ((n (bytes-u32-at raw 0)) (rlen (len raw)))
     (cond
-      ((equal work "mst")
-       (let ((v (ok (g/graph-kruskal-mst (ok (g/graph-undirected n es))))))
-         (cat (bytes-u32 (g/mst-weight v)) (bytes-u32 (g/mst-component-count v)))))
-      ((equal work "flow") (bytes-u32 (at (g/flow-value (ok (g/graph-dinic-max-flow n es 0 (fx- n 1)))) 0)))
+      ((equal work "topo")
+       (let ((cnt (count-dag-edges raw 4 rlen 0)))
+         (bind (u v) (unpack-edges-dag-uv raw 4 rlen 0 (i32-vec-make cnt 0) (i32-vec-make cnt 0))
+           (let ((graph (ok (g/graph-directed-unweighted-packed n u v))))
+             (strbuf-to-str (append-i64-u32 (ok (g/graph-topo-sort-vec graph)) 0 (strbuf-new (fx* n 4))))))))
+      ((or (equal work "bfs") (equal work "scc"))
+       (let ((m (fx/ (fx- rlen 4) 12)))
+         (bind (u v) (unpack-edges-uv raw 4 0 m (i32-vec-make m 0) (i32-vec-make m 0))
+           (let ((graph (ok (g/graph-directed-unweighted-packed n u v))))
+             (if (equal work "bfs")
+               (path-bytes (ok (g/graph-bfs graph 0)) n)
+               (strbuf-to-str (append-i64-u32 (ok (g/graph-tarjan-scc-mins graph)) 0 (strbuf-new (fx* n 4)))))))))
       (else
-        (let ((graph (ok (g/graph-directed n es))))
-          (cond
-            ((equal work "bfs") (path-bytes (ok (g/graph-bfs graph 0)) n))
-            ((equal work "dijkstra") (path-bytes (ok (g/graph-dijkstra graph 0)) n))
-            ((equal work "topo") (strbuf-to-str (append-ints (ok (g/graph-topo-sort graph)) (strbuf-new (fx* n 4)))))
-            (else
-              (let* ((sc (ok (g/graph-tarjan-scc graph))) (cs (g/scc-components sc))
-                     (mins (component-mins cs 0 (i64-vec-make (len cs) 0))))
-                (append-scc (g/scc-component-id sc) mins 0 (strbuf-new (fx* n 4)))))))))))
+       (let ((m (fx/ (fx- rlen 4) 12)))
+         (bind (u v w) (unpack-edges-all raw 4 0 m (i32-vec-make m 0) (i32-vec-make m 0) (i64-vec-make m 0))
+           (cond
+             ((equal work "mst")
+              (let ((res (ok (g/graph-kruskal-mst-packed n u v w))))
+                (cat (bytes-u32 (g/mst-weight res)) (bytes-u32 (g/mst-component-count res)))))
+             ((equal work "flow")
+              (bytes-u32 (at (g/flow-value (ok (g/graph-dinic-max-flow-packed n u v w 0 (fx- n 1)))) 0)))
+             (else
+              (path-bytes (ok (g/graph-dijkstra (ok (g/graph-directed-packed n u v w)) 0)) n)))))))))
 
-;; Compare normalization, resolution, and ordered form query decoding and re-encoding.
-(def- uri-row ((line str)) -> str
-  (let* ((p (split-at line "\t" 0)) (raw (sub line 0 p)) (ref (sub line (fx+ p 1) (len line)))
-         (parsed (ok (u/uri-parse raw))) (q (u/uri-query parsed))
-         (clean (ok (u/uri-normalize raw))) (resolved (ok (u/uri-resolve clean ref)))
-         (pairs (ok (u/uri-query-parse (if q q "") 'form))))
-    (cat clean "\t" resolved "\t" (ok (u/uri-query-encode pairs 'form)) "\n")))
+;; Stream URI normalization, span-based resolution, and form query roundtrip directly into out (zero extra parses/copies).
+(def- uri-work ((raw str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let* ((e (bytes-find-byte raw i 10))
+           (tab (bytes-find-byte-in raw i e 9))
+           (base-str (sub raw i tab))
+           (clean (ok (u/uri-normalize base-str)))
+           ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-str! out clean) 9))
+           (len1 (strbuf-len o1))
+           ((o2 !strbuf) (u/uri-resolve-span-into! clean 0 (len clean) raw (fx+ tab 1) e o1))
+           (_ (if (fx= (strbuf-len o2) len1) (error "uri-resolve failed") 0))
+           ((o3 !strbuf) (strbuf-push-byte! o2 9))
+           (qpos (bytes-find-byte-in raw i tab 63))
+           (fpos (if (fx>= qpos 0) (bytes-find-byte-in raw (fx+ qpos 1) tab 35) -1))
+           (qlo (if (fx< qpos 0) tab (fx+ qpos 1)))
+           (qhi
+             (cond
+               ((fx< qpos 0) tab)
+               ((fx< fpos 0) tab)
+               (t fpos)))
+           (len3 (strbuf-len o3))
+           ((o4 !strbuf) (u/uri-query-reencode-form-into! raw qlo qhi 10 o3)))
+      (if (fx<= (strbuf-len o4) len3) (error "uri-query failed")
+        (uri-work raw (fx+ e 1) n o4)))))
 
-;; Output all address words in a fixed layout, including the family discriminator.
-(def- ip-bytes ((ip c/IpAddr)) -> str
-  (cat (bytes-u32 (c/ipaddr-width ip)) (bytes-u32 (c/ipaddr-w0 ip)) (bytes-u32 (c/ipaddr-w1 ip))
-    (bytes-u32 (c/ipaddr-w2 ip)) (bytes-u32 (c/ipaddr-w3 ip))))
+;; Inline macro pushing five u32 address words directly onto out so pwf chains fuse.
+(defmacro push-ip-words-m! (out w w0 w1 w2 w3)
+  `(strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! ,out ,w) ,w0) ,w1) ,w2) ,w3))
 
 ;; Install ordered routes and retain the originals for union minimization.
-(def- cidr-insert ((raw str) (i i64) (id i64) (tab (c/LpmTrie i64)) (nets (list c/Cidr)))
-  -> (values i64 (c/LpmTrie i64) (list c/Cidr))
-  (let ((e (split-at raw "\n" i)))
-    (if (fx= i e) (values (fx+ e 1) tab (ok (c/cidr-collapse nets)))
-      (let ((net (ok (c/cidr-parse (sub raw i e)))))
-        (cidr-insert raw (fx+ e 1) (fx+ id 1) (c/lpm-insert tab net id) (cons net nets))))))
-
-;; Prefix bytes retain all network bits and their exact prefix length.
-(def- net-bytes ((net c/Cidr)) -> str
-  (cat (ip-bytes (c/cidr-network net)) (bytes-u32 (c/cidr-prefix net))))
+(def- cidr-insert ((raw str) (i i64) (id i64) (tab (c/LpmTrie i64)) (nets (list c/Cidr))) -> (values i64 (c/LpmTrie i64) (list c/Cidr))
+  (let ((e (bytes-find-byte raw i 10)))
+    (cond
+      ((fx< e 0) (error "missing fixture delimiter"))
+      ((fx= i e) (values (fx+ e 1) tab (ok (c/cidr-collapse nets))))
+      (t
+       (let ((net (ok (c/cidr-parse (sub raw i e)))))
+         (cidr-insert raw (fx+ e 1) (fx+ id 1) (c/lpm-insert tab net id) (cons net nets)))))))
 
 ;; Prefix the lookup results with the compacted routing-table union, in network order.
 (def- append-networks ((xs (list c/Cidr)) (out !strbuf)) -> !strbuf
-  (if (null xs) out (append-networks (cdr xs) (strbuf-push-str! out (net-bytes (car xs))))))
+  (if (null xs) out
+    (let* ((net (car xs)) (ip (c/cidr-network net))
+           ((out !strbuf) (push-ip-words-m! out (c/ipaddr-width ip) (c/ipaddr-w0 ip) (c/ipaddr-w1 ip) (c/ipaddr-w2 ip) (c/ipaddr-w3 ip))))
+      (append-networks (cdr xs) (strbuf-push-u32! out (c/cidr-prefix net))))))
 
-;; Compare both parsers and the exact route hit (zero for a miss), plus an independent overlap query.
-(def- cidr-lookups ((raw str) (i i64) (tab (c/LpmTrie i64)) (v4 c/Cidr) (v6 c/Cidr) (out !strbuf)) -> str
+;; Zero-alloc CIDR parse into reusable 10-slot buf, flat L1-resident LPM lookup, overlap probe, and fused strbuf writes.
+(def- cidr-lookups ((raw str) (i i64) (ftab c/LpmFlat) (v4 c/Cidr) (v6 c/Cidr)
+                    (buf !i64-vec) (out !strbuf)) -> str
   (if (fx= i (len raw)) (strbuf-to-str out)
-    (let* ((e (split-at raw "\n" i)) (slash (split-at raw "/" i))
-           (ip (ok (c/ip-parse (sub raw i slash)))) (net (ok (c/cidr-parse (sub raw i e))))
-           (route (match (c/lpm-lookup tab ip) ((r/Some x) x) ((r/None) 0)))
-           (overlap (c/cidr-overlaps? net (if (fx= (c/ipaddr-width ip) 32) v4 v6)))
-           ((out !strbuf) (strbuf-push-str! (strbuf-push-str! out (ip-bytes ip)) (net-bytes net))))
-      (cidr-lookups raw (fx+ e 1) tab v4 v6 (strbuf-push-u32! (strbuf-push-u32! out route) (if overlap 1 0))))))
+    (let ((e (bytes-find-byte raw i 10)))
+      (if (fx< e 0) (error "missing fixture delimiter")
+        (let* (((buf !i64-vec) (c/cidr-parse-span-into! buf raw i e))
+               (w (at buf 0)))
+          (if (fx< w 0) (error "cidr: invalid lookup record")
+            (let* ((w0 (at buf 1)) (w1 (at buf 2)) (w2 (at buf 3)) (w3 (at buf 4)) (p (at buf 5))
+                   (nw0 (at buf 6)) (nw1 (at buf 7)) (nw2 (at buf 8)) (nw3 (at buf 9))
+                   (is-v4 (fx= w 32))
+                   (route (if is-v4 (c/lpm-flat-lookup-v4 ftab w0) (c/lpm-flat-lookup-v6 ftab w0 w1 w2 w3)))
+                   (overlap (c/cidr-overlaps-raw? w nw0 nw1 nw2 nw3 p (if is-v4 v4 v6)))
+                   ((o1 !strbuf) (push-ip-words-m! out w w0 w1 w2 w3))
+                   ((o2 !strbuf) (strbuf-push-u32! (push-ip-words-m! o1 w nw0 nw1 nw2 nw3) p))
+                   ((o3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! o2 route) (if overlap 1 0))))
+              (cidr-lookups raw (fx+ e 1) ftab v4 v6 buf o3))))))))
 
 ;; Use the same two overlap probes for every arm.
 (def- cidr-work ((raw str)) -> str
   (bind ((start i64) (tab (c/LpmTrie i64)) (nets (list c/Cidr)))
       (cidr-insert raw 0 1 (c/lpm-empty) nil)
-    (cidr-lookups raw start tab (ok (c/cidr-parse "10.32.0.0/16")) (ok (c/cidr-parse "2001:db8::/40"))
-      (append-networks nets (strbuf-push-u32! (strbuf-new 10400000) (len nets))))))
+    (let ((ftab (c/lpm-compile-i64 tab 0)))
+      (cidr-lookups raw start ftab (ok (c/cidr-parse "10.32.0.0/16")) (ok (c/cidr-parse "2001:db8::/40"))
+        (i64-vec-make 10 0)
+        (append-networks nets (strbuf-push-u32! (strbuf-new 10400000) (len nets)))))))
 
 ;; Frame every MIME field; bodies can contain any delimiter or line ending.
 (def- frame ((out !strbuf) (s str)) -> !strbuf
@@ -138,22 +213,20 @@
            (parts (ok (m/multipart-parse "multipart/form-data; boundary=\"mix-boundary\"" (sub raw p e)))))
       (mime-work raw e (mime-parts parts (strbuf-push-u32! out (len parts)))))))
 
-;; Keep a canonical stream of all 500,000 strictly-later UTC firing timestamps.
+;; Keep a canonical stream of all 500,000 strictly-later UTC firing timestamps directly into out (zero alloc).
 (def- cron-work ((raw str) (i i64) (out !strbuf)) -> str
   (if (fx= i (len raw)) (strbuf-to-str out)
-    (let* ((e (split-at raw "\n" i)) (sched (ok (cron/cron-parse (sub raw i e)))))
-      (cron-work raw (fx+ e 1) (append-ints (ok (cron/cron-take sched 1704067200 1000)) out)))))
-
-;; Process one text record per line, accumulating the exact bytes used for verification.
-(def- lines ((f (fn (str) str)) (raw str) (i i64) (out !strbuf)) -> str
-  (if (fx= i (len raw)) (strbuf-to-str out)
-    (let ((e (split-at raw "\n" i)))
-      (lines f raw (fx+ e 1) (strbuf-push-str! out (funcall f (sub raw i e)))))))
+    (let* ((e (bytes-find-byte raw i 10))
+           (sched (ok (cron/cron-parse (sub raw i e))))
+           (l0 (strbuf-len out))
+           ((o1 !strbuf) (cron/cron-take-u32-into! sched 1704067200 1000 out)))
+      (if (fx= (strbuf-len o1) l0) (error "cron-take failed")
+        (cron-work raw (fx+ e 1) o1)))))
 
 ;; Dispatch without I/O so profiles expose the workload itself.
 (def- run ((work str) (raw str)) -> str
   (cond
-    ((equal work "uri") (lines uri-row raw 0 (strbuf-new (fx* (len raw) 2))))
+    ((equal work "uri") (uri-work raw 0 (len raw) (strbuf-new (fx* (len raw) 2))))
     ((equal work "cidr") (cidr-work raw))
     ((equal work "mime") (mime-work raw 0 (strbuf-new (len raw))))
     ((equal work "cron") (cron-work raw 0 (strbuf-new 2000000)))
