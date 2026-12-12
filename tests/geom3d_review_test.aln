@@ -141,13 +141,17 @@
       (mk-fib-sphere (fx+ i 1) n
         (f64-vec-set (f64-vec-set (f64-vec-set out o (f64* (mp/cos th) rad)) (fx+ o 1) y) (fx+ o 2) (f64* (mp/sin th) rad))))))
 
-;; Regression: Marching Cubes (geom3d_sdf + geom3d_cube) and convex hull (geom3d_hull) stay O(1) stack on Wasm32.
+;; Regression: Marching Cubes (geom3d_sdf + geom3d_cube), QEM decimate (geom3d_qem), and convex hull stay O(1) stack on Wasm32.
 (def review-wasm-stack-safety () -> bool
   (let* ((lim (g/geom3d-default-limits))
          (mc-ok (match (s/geom3d-marching-cubes (s/SdfSphere 0.7) (g/make-point3 -1.0 -1.0 -1.0)
                          (g/make-point3 1.0 1.0 1.0) 48 48 48 lim)
                   ((r/Err _) nil)
-                  ((r/Ok mesh) (fx> (m/mesh-tri-count mesh) 1000))))
+                  ((r/Ok mesh)
+                   (and (fx> (m/mesh-tri-count mesh) 1000)
+                        (match (p/geom3d-qem-decimate mesh 4 lim)
+                          ((r/Err _) nil)
+                          ((r/Ok dec) (fx<= (m/mesh-tri-count dec) 4)))))))
          (pts (mk-fib-sphere 0 1500 (f64-vec-make (fx* 1500 3) 0.0)))
          (hull-ok (match (hull/geom3d-convex-hull pts lim)
                     ((r/Err _) nil)

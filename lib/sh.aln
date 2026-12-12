@@ -153,7 +153,7 @@
 
   ;; Check that argv is a non-empty proper list of NUL-free strings with a non-empty executable name.
   (def- (valid-argv-p a) ((argv a)) -> bool
-    (and (pairp argv) (apply valid-argv-pair-p (list argv))))
+    (and (pairp argv) (valid-argv-pair-p (gradual argv))))
 
   ;; Validate that a byte can begin a POSIX environment variable name ([A-Za-z_]).
   (def- env-start-byte-p ((c i64)) -> bool
@@ -1173,9 +1173,9 @@
       ((not (valid-argv-p argv)) (vec 127 "" "exec-env: invalid argv"))
       ((null env-pairs) (exec-cmd argv stdin))
       ((not (pairp env-pairs)) (vec 127 "" "exec-env: env-pairs must be a proper list"))
-      (t (apply exec-env-pairs (list env-pairs argv stdin)))))
+      (t (exec-env-pairs (gradual env-pairs) argv stdin))))
 
-  ;; Typed half of exec-env. The public entry keeps env-pairs gradual and hands it over with apply: a caller's
+  ;; Typed half of exec-env. The public entry keeps env-pairs gradual and hands it over via gradual: a caller's
   ;; mixed `(k . v)` / `(k . nil)` literal is a heterogeneous list literal that strict typing will not coerce to
   ;; (list (pair str (? str))), and build-env-args below still validates every entry, name, and value.
   (def- exec-env-pairs ((env-pairs EnvPairs) (argv ArgvList) (stdin (? str))) -> ExecResult !exec
@@ -1214,9 +1214,9 @@
       ((not (valid-argv-p argv)) (vec 127 "" "exec-in-dir: invalid argv"))
       ((and (not (null env-pairs)) (not (pairp env-pairs)))
        (vec 127 "" "exec-env: env-pairs must be a proper list"))
-      (t (apply exec-in-dir-pairs (list dir env-pairs argv stdin)))))
+      (t (exec-in-dir-pairs dir (gradual env-pairs) argv stdin))))
 
-  ;; Typed half of exec-in-dir, reached through apply so env-pairs stays gradual at the public entry.
+  ;; Typed half of exec-in-dir, reached via gradual so env-pairs stays gradual at the public entry.
   (def- exec-in-dir-pairs ((dir str) (env-pairs (? EnvPairs)) (argv ArgvList) (stdin (? str))) -> ExecResult !exec
     (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (env-args env-pairs))))
       (if (not (at built 0))
@@ -1247,9 +1247,9 @@
         ((not (valid-argv-p argv)) (vec 127 "" "exec-timeout: invalid argv"))
         ((and (not (null env-pairs)) (not (pairp env-pairs)))
          (vec 127 "" "exec-env: env-pairs must be a proper list"))
-        (t (apply exec-timeout-pairs (list sec-s env-pairs argv stdin))))))
+        (t (exec-timeout-pairs sec-s (gradual env-pairs) argv stdin)))))
 
-  ;; Typed half of exec-timeout, reached through apply so env-pairs stays gradual at the public entry.
+  ;; Typed half of exec-timeout, reached via gradual so env-pairs stays gradual at the public entry.
   (def- exec-timeout-pairs ((sec-s str) (env-pairs (? EnvPairs)) (argv ArgvList) (stdin (? str))) -> ExecResult (!fs-ro !exec)
     (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (env-args env-pairs))))
       (if (not (at built 0))
@@ -1445,7 +1445,7 @@
   ;; module was typed), so a non-list, improper list, or wrong-arity vector reaches this check and fails closed
   ;; here (a parameter-guard rejection inside counts as invalid) instead of becoming a compile error.
   (def- (specs-ok-p a) ((specs a)) -> bool !try
-    (let ((r (xa-try (lambda () -> bool (apply valid-specs-p (list specs))))))
+    (let ((r (xa-try (lambda () -> bool (valid-specs-p (gradual specs))))))
       (and (eq (at r 0) 'ok) (not (null (at r 1))))))
 
   ;; Tag each submitted spec #(id argv env-pairs cwd timeout-secs) with its 0-based submission index.
