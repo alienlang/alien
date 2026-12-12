@@ -1184,9 +1184,9 @@ private fun xaAirM4bParFusedBeLoop(lfuncs: Any?, fnLblMap: Any?, dataMap: Any?, 
     }
 }
 
-// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
-// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
-private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: Any?, dataMap: Any?, bcloTbl: Any?, mod: Any?, sst: Any?, sdefs: Any?, target: Any?, nhrCtx: Any?, jitP: Any?, bcloSeen: Any?, bcloAcc: Any?, rtSeen: Any?, rtAcc: Any?, pctx: Any?, kdCtx: Any?): Any? {
+// Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+// codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
+private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: Any?, dataMap: Any?, bcloTbl: Any?, mod: Any?, sst: Any?, sdefs: Any?, target: Any?, ptwNogc: Any?, nhrCtx: Any?, jitP: Any?, bcloSeen: Any?, bcloAcc: Any?, rtSeen: Any?, rtAcc: Any?, pctx: Any?, kdCtx: Any?): Any? {
     if (hfuncs == null) {
         return listOf(mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc)
     } else {
@@ -1205,7 +1205,7 @@ private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: 
             xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc) != null)
         val rr = if (jit1 != null) Pair(rtSeen, rtAcc) else xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc)
         val res = xaBeX64CompileFnWithFactsNhr(
-            afn4, fnLblMap, dataMap, mod, null, null, target, null, null, nhrCtx
+            afn4, fnLblMap, dataMap, mod, null, null, target, null, ptwNogc, nhrCtx
         )
         if (xaAirErrP(res) != null) {
             error(res.second)
@@ -1229,6 +1229,7 @@ private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: 
                 nsst,
                 nsdefs,
                 target,
+                ptwNogc,
                 nhrCtx,
                 jit1,
                 nbSeen,
@@ -1295,6 +1296,7 @@ fun xaAirM4bParFusedChunkLoopEx(hfuncs: Any?, dataKinds: Any?, fnLblMap: Any?, d
             sst,
             sdefs,
             target,
+            ptwNogc,
             if (ptwNhr == null) Pair("local", xaAirRaTargetX64ForNhr(target)) else Pair(ptwNhr, xaAirRaTargetX64ForNhr(target)),
             jitP,
             bcloSeen,
