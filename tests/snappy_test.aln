@@ -71,6 +71,35 @@
        (r/err-p (s/decompress (bs (list 10 252 255 255 255 255))))
        (match (s/decompress (w/uvar 67108865)) ((r/Err e) (equal e (w/string-limit-error))) (_ nil))))
 
+;; Deterministic dense-match stream (5,000+ short matches) to verify O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- dense-matches ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+           (b (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b (fxshl b 5)) 2147483647)))
+      (dense-matches (fx+ i 1) n c
+        (strbuf-push-byte! (strbuf-push-str! out "ABCD") (fxand c 255))))))
+
+;; Builds n copies of unit into one string via !strbuf in O(n) time and O(1) stack.
+(def- rep-buf ((unit str) (n i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (rep-buf unit (fx- n 1) (strbuf-push-str! out unit))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety for Snappy compress (dense matches) and decompress
+;; (3,500 extended >= 61-byte literals and 3,500 5-byte copy-4 tags).
+(def- wasm-stack-ok? () -> bool
+  (let* ((dense (dense-matches 0 5500 1234567 (strbuf-new 30000)))
+         (lit64 (rep-buf "q" 64 (strbuf-new 64)))
+         (ext-wire (cat (w/uvar (fx* 3500 64))
+                        (rep-buf (cat (bs (list 240 63)) lit64) 3500 (strbuf-new 235000))))
+         (ext-want (rep-buf lit64 3500 (strbuf-new 224000)))
+         (copy4-wire (cat (w/uvar (fx+ 1 (fx* 3500 4)))
+                          (bs (list 0)) "z"
+                          (rep-buf (bs (list 15 1 0 0 0)) 3500 (strbuf-new 18000))))
+         (copy4-want (rep-buf "z" (fx+ 1 (fx* 3500 4)) (strbuf-new 14004))))
+    (and (roundtrip? dense)
+         (dec? ext-wire ext-want)
+         (dec? copy4-wire copy4-want))))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (cond
@@ -80,5 +109,6 @@
                (roundtrip? (noise 70000 7 (strbuf-new 70000))) (roundtrip? (cat (rep "x" 100000 "") (noise 300 3 (strbuf-new 300))))))
      "FAIL: encoder round trips")
     ((not (match (s/compress (rep "abcdefgh" 5000 "")) ((r/Ok z) (fx< (len z) 2000)) (_ nil))) "FAIL: encoder finds matches")
+    ((not (wasm-stack-ok?)) "FAIL: Wasm32 --wasm-no-tail-call O(1)-stack regression")
     ((not (rejects?)) "FAIL: malformed block rejection")
     (t "ALL_TESTS_PASSED")))
