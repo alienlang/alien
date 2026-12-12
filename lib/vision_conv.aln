@@ -870,14 +870,19 @@
       (let ((sy (c/border-idx (fx+ y0 dy) h border)))
         (box-col-init hsum w h y0 (fx+ dy 1) r border (box-col-add-row hsum sy w 0 col)))))
 
-  ;; Emits row y from col and slides col to row y+1 (when has-next is true) in one pass over x.
+  ;; Strictly self-tail-recursive vertical box-blur row emitter and column slider (O(1) stack on Wasm32).
   (def- box-emit-slide-row ((hsum i32-vec) (sub-y i64) (add-y i64) (has-next bool) (w i64)
                             (area i64) (half i64) (x i64) (col !i64-vec) (dst !u8-vec) (doff i64)
                             (h i64) (y i64) (yend i64) (ybase i64) (r i64) (border BorderMode)) -> u8-vec
     (if (fx>= x w)
-      (if has-next
-        (box-vstrip-loop hsum w h (fx+ y 1) yend ybase r area half border col dst)
-        dst)
+      (if (not has-next)
+        dst
+        (let* ((ny (fx+ y 1))
+               (nhas (fx< (fx+ ny 1) yend))
+               (nsub (if nhas (c/border-idx (fx- ny r) h border) -1))
+               (nadd (if nhas (c/border-idx (fx+ (fx+ ny 1) r) h border) -1)))
+          (box-emit-slide-row hsum nsub nadd nhas w area half 0 col dst (fx* (fx- ny ybase) w)
+            h ny yend ybase r border)))
       (let* ((cv (i64-vec-ref col x))
              (v (c/clamp-i64 (fx/ (fx+ cv half) area) 0 255))
              ((d1 !u8-vec) (u8-vec-set dst (fx+ doff x) v)))
@@ -889,7 +894,7 @@
           (box-emit-slide-row hsum sub-y add-y has-next w area half (fx+ x 1)
             col d1 doff h y yend ybase r border)))))
 
-  ;; Emits output rows [y, yend) in O(1) per pixel by sliding col down row by row.
+  ;; Seeds the first row's slide indices and enters the strictly self-tail-recursive vertical box-blur loop.
   (def- box-vstrip-loop ((hsum i32-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (r i64)
                          (area i64) (half i64) (border BorderMode) (col !i64-vec) (dst !u8-vec)) -> u8-vec
     (let* ((has-next (fx< (fx+ y 1) yend))
@@ -1052,13 +1057,22 @@
          ((f64> (f64* gx# gy#) 0.0) 1)
          (t 3))))
 
-  ;; Single-latch inner row Sobel gradient loop for x in [1, w-1) with #505 BCE and compact row metadata.
+  ;; Strictly self-tail-recursive Canny Sobel gradient loop over all rows [y, yb) and columns [1, w-1) (O(1) stack).
   (def- canny-grad-row ((blur f64-vec) (r0 i64) (r1 i64) (r2 i64) (mo i64) (x i64) (w1 i64)
                         (meta i64-vec) (y i64) (low2 f64)
                         (tl f64) (ml f64) (bl f64) (tc f64) (mc f64) (bc f64)
                         (m2 !f64-vec) (dir !u8-vec)) -> (pair f64-vec u8-vec)
     (if (fx>= x w1)
-      (canny-grad-rows blur meta (fx+ y 1) low2 m2 dir)
+      (let ((ny (fx+ y 1)))
+        (if (fx>= ny (i64-vec-ref meta 3))
+          (cons m2 dir)
+          (let* ((by0 (i64-vec-ref meta 0)) (my0 (i64-vec-ref meta 1)) (w (i64-vec-ref meta 2))
+                 (nr0 (fx* (fx- (fx- ny 1) by0) w)) (nr1 (fx+ nr0 w)) (nr2 (fx+ nr1 w))
+                 (nmo (fx* (fx- ny my0) w)))
+            (canny-grad-row blur nr0 nr1 nr2 nmo 1 w1 meta ny low2
+                            (f64-vec-ref blur nr0) (f64-vec-ref blur nr1) (f64-vec-ref blur nr2)
+                            (f64-vec-ref blur (fx+ nr0 1)) (f64-vec-ref blur (fx+ nr1 1)) (f64-vec-ref blur (fx+ nr2 1))
+                            m2 dir))))
       (let* ((xp (fx+ x 1))
              (tr (f64-vec-ref blur (fx+ r0 xp)))
              (mr (f64-vec-ref blur (fx+ r1 xp)))
@@ -1071,7 +1085,7 @@
                         (f64-vec-set m2 q mg2)
                         (if (or (not (f64> mg2 0.0)) (f64< mg2 low2)) dir (u8-vec-set dir q (canny-dir4 gx gy)))))))
 
-  ;; Outer row dispatcher for Canny Sobel gradients unpacking [by0, my0, w, yb] from meta via mutual tail recursion.
+  ;; Entry dispatcher for Canny Sobel gradients unpacking [by0, my0, w, yb] from meta.
   (def- canny-grad-rows ((blur f64-vec) (meta i64-vec) (y i64)
                          (low2 f64) (m2 !f64-vec) (dir !u8-vec)) -> (pair f64-vec u8-vec)
     (if (fx>= y (i64-vec-ref meta 3))
@@ -1191,7 +1205,7 @@
   ;; Scalar tail seeding strong edges (255) before tail-calling iterative DFS hysteresis.
   (def- canny-seed-tail ((edges !u8-vec) (i i64) (px i64) (stk !i32-vec) (sp i64) (w i64) (h i64)) -> !u8-vec
     (cond
-      ((fx>= i px) (canny-hyst-dfs edges stk sp w h))
+      ((fx>= i px) (canny-hyst-dfs edges stk sp 0 8 w h))
       ((fx= (u8-vec-ref edges i) 255) (canny-seed-tail edges (fx+ i 1) px (i32-vec-set stk sp i) (fx+ sp 1) w h))
       (t (canny-seed-tail edges (fx+ i 1) px stk sp w h))))
 
@@ -1211,26 +1225,22 @@
       ((fx= k 6) w)
       (t (fx+ w 1))))
 
-  ;; Visits all 8 neighbors of idx in tail-recursive style, promoting weak (128) edges onto stk.
-  (def- canny-hyst-nbrs ((edges !u8-vec) (stk !i32-vec) (sp i64) (idx i64) (k i64) (w i64) (h i64)) -> !u8-vec
-    (if (fx>= k 8)
-      (canny-hyst-dfs edges stk sp w h)
-      (let ((nbr (fx+ idx (nbr8-off k w))))
-        (if (fx= (u8-vec-ref edges nbr) 128)
-          (canny-hyst-nbrs (u8-vec-set edges nbr 255) (i32-vec-set stk sp nbr) (fx+ sp 1) idx (fx+ k 1) w h)
-          (canny-hyst-nbrs edges stk sp idx (fx+ k 1) w h)))))
-
-  ;; Iterative tail-recursive DFS hysteresis using an explicit !i32-vec stack (O(1) native call stack).
-  (def- canny-hyst-dfs ((edges !u8-vec) (stk !i32-vec) (sp i64) (w i64) (h i64)) -> !u8-vec
-    (if (fx<= sp 0)
-      edges
-      (let* ((sp0 (fx- sp 1))
-             (idx (i32-vec-ref stk sp0))
-             (y (fx/ idx w))
-             (x (fx- idx (fx* y w))))
-        (if (or (fx<= x 0) (fx>= x (fx- w 1)) (fx<= y 0) (fx>= y (fx- h 1)))
-          (canny-hyst-dfs edges stk sp0 w h)
-          (canny-hyst-nbrs edges stk sp0 idx 0 w h)))))
+  ;; Strictly self-tail-recursive DFS hysteresis using an explicit !i32-vec stack (O(1) stack on Wasm32).
+  (def- canny-hyst-dfs ((edges !u8-vec) (stk !i32-vec) (sp i64) (idx i64) (k i64) (w i64) (h i64)) -> !u8-vec
+    (cond
+      ((fx< k 8)
+       (let ((nbr (fx+ idx (nbr8-off k w))))
+         (if (fx= (u8-vec-ref edges nbr) 128)
+           (canny-hyst-dfs (u8-vec-set edges nbr 255) (i32-vec-set stk sp nbr) (fx+ sp 1) idx (fx+ k 1) w h)
+           (canny-hyst-dfs edges stk sp idx (fx+ k 1) w h))))
+      ((fx<= sp 0) edges)
+      (t (let* ((sp0 (fx- sp 1))
+                (nidx (i32-vec-ref stk sp0))
+                (y (fx/ nidx w))
+                (x (fx- nidx (fx* y w))))
+           (if (or (fx<= x 0) (fx>= x (fx- w 1)) (fx<= y 0) (fx>= y (fx- h 1)))
+             (canny-hyst-dfs edges stk sp0 0 8 w h)
+             (canny-hyst-dfs edges stk sp0 nidx 0 w h))))))
 
   ;; Clears remaining unpromoted weak edges (128 -> 0) via native u8-vec-lut256 (0->0, 128->0, 255->255).
   (def- canny-clear-weak ((edges !u8-vec) (i i64) (px i64)) -> u8-vec
