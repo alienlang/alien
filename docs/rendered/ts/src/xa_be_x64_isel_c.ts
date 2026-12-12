@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 33 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1897,9 +1897,26 @@ export function xaBeX64LowerInstOpH(ins: unknown, ipos: unknown, airFn: unknown,
     const __th_1 = st;
     const __th_2 = xaBeX64Emit([70n, 11n, 208n], __th_1);
     const __th_3 = xaBeX64Emit([2n, 11n, 11n, 0n], __th_2);
-    return xaBeX64Emit([71n, 208n, 11n], __th_3);
+    const __th_4 = xaBeX64Emit([71n, 208n, 11n], __th_3);
+    return xaBeX64Emit([163n, 11n, 11n], __th_4);
   } else {
     throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));
+  }
+}
+
+/** Emit zero-scrubs for caller-saved MV regs rcx(1)/rdx(2)/r8(8) not holding any live handler param in `xlocs`. */
+export function xaBeX64ScrubUnusedMvRegs(xlocs: unknown, lives: unknown, mask: unknown, st: unknown): unknown {
+  if ((xlocs === null)) {
+    const st1 = (((mask & 2n) === 0n) ? xaBeX64Emit([163n, 1n, 1n], st) : st);
+    const st2 = (((mask & 4n) === 0n) ? xaBeX64Emit([163n, 2n, 2n], st1) : st1);
+    if (((mask & 256n) === 0n)) {
+      return xaBeX64Emit([163n, 8n, 8n], st2);
+    } else {
+      return st2;
+    }
+  } else {
+    const g = (al_truthy(head(lives)) ? xaBeX64OpGprId(head(xlocs)) : -1n);
+    return xaBeX64ScrubUnusedMvRegs(tail(xlocs), tail(lives), ((g >= 0n) ? (mask | al_wrap((1n << (g & 63n)))) : mask), st);
   }
 }
 

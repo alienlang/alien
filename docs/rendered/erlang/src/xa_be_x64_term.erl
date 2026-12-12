@@ -2786,28 +2786,31 @@ xa_be_x64_collect_handler_params(Params, LocMap, Vmap, Fr, RaAcc, XlAcc, LiveAcc
             )
     end.
 
-%% Emit catch-handler landing-pad prologue: restore callee-saved roots from the counted frame
-%% and receive single- or multi-value caught payloads while clearing the MV marker.
+%% Emit catch-handler landing-pad prologue: restore callee-saved roots, scrub non-payload caller-saved regs
+%% (TC catch pointers and dead thrower regs), and receive caught payloads while clearing the MV marker.
 xa_be_x64_emit_handler_entry(Blk, Ctx, St) ->
     Fr = al_at(Ctx, 4),
     LocMap = al_at(Ctx, 2),
     Vmap = al_at(Ctx, 3),
     Params = xa_air_blk_params(Blk),
     Np = xa_list_len(Params),
-    St1 = xa_be_x64_restore_roots_counted(xa_be_x64_fr_saved_roots(Fr), 0, St),
+    St0 = xa_be_x64_restore_roots_counted(xa_be_x64_fr_saved_roots(Fr), 0, St),
+    St1 = xa_be_x64_emit_seq([[163, 6, 6], [163, 7, 7], [163, 9, 9], [163, 10, 10]], St0),
     case (Np =:= 0) of
-        true -> xa_be_x64_emit([150, 224, 0], St1);
+        true -> xa_be_x64_emit_seq([[163, 1, 1], [163, 2, 2], [163, 8, 8], [150, 224, 0]], St1);
         false -> case (Np =:= 1) of
             true -> P0 = al_car(Params),
             Pname = xa_air_v_param_name(P0),
             Live0 = xa_be_x64_vname_live_p(Pname, Vmap, xa_be_x64_fr_live_m(Fr)),
+            St1b = xa_be_x64_emit_seq([[163, 1, 1], [163, 2, 2], [163, 8, 8]], St1),
             St2 = case al_truthy(Live0) of
-                true -> xa_be_x64_store_gpr(xa_be_x64_vreg_loc(Pname, LocMap, Vmap, Fr), 0, St1);
-                false -> St1
+                true -> xa_be_x64_store_gpr(xa_be_x64_vreg_loc(Pname, LocMap, Vmap, Fr), 0, St1b);
+                false -> St1b
             end,
             xa_be_x64_emit([150, 224, 0], St2);
             false -> Hp = xa_be_x64_collect_handler_params(Params, LocMap, Vmap, Fr, nil, nil, nil),
-            xa_be_x64_emit_mv_gpr_recv_core(al_nth(0, Hp), al_nth(1, Hp), al_nth(2, Hp), Fr, nil, St1)
+            St2_1 = xa_be_x64_emit_mv_gpr_recv_core(al_nth(0, Hp), al_nth(1, Hp), al_nth(2, Hp), Fr, nil, St1),
+            xa_be_x64_scrub_unused_mv_regs(al_nth(1, Hp), al_nth(2, Hp), 0, St2_1)
         end
     end.
 

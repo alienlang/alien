@@ -4581,7 +4581,7 @@ function xaBeA64EvCallMatchP(ins, m, coldP, fnLblMap) {
       al_eq(head(m), sym("bl")) &&
       (al_bool((!al_truthy(coldP))) && al_equal(nth(1n, m), xaAirVCalleeName(xaAirInstArgs(ins))))
     );
-  } else if (al_equal(op, "call.clo")) {
+  } else if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call"))) {
     if (al_eq(head(m), sym("blr"))) {
       return al_bool((!al_truthy(coldP)));
     } else {
@@ -5304,7 +5304,10 @@ function xaBeA64EvCallOpP(op) {
       al_equal(op, "call.u") ||
       (
         al_equal(op, "call.rt") ||
-        (al_equal(op, "call.clo") || (al_equal(op, "call.ext") || al_equal(op, "call.ext.raw")))
+        (
+          al_equal(op, "call.clo") ||
+          (al_equal(op, "h.mv.call") || (al_equal(op, "call.ext") || al_equal(op, "call.ext.raw")))
+        )
       )
     )
   );

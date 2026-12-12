@@ -4476,7 +4476,7 @@ fun xaBeA64EvCallMatchP(ins: Any?, m: Any?, coldP: Any?, fnLblMap: Any?): Any? {
         op == "call.rt" -> {
             return (m.first == "bl" && !(coldP != null) && nth(1L, m) == xaAirVCalleeName(xaAirInstArgs(ins)))
         }
-        op == "call.clo" -> {
+        (op == "call.clo" || op == "h.mv.call") -> {
             if (m.first == "blr") {
                 return !(coldP != null)
             } else {
@@ -5222,6 +5222,7 @@ fun xaBeA64EvCallOpP(op: Any?): Any? {
         op == "call.u" ||
         op == "call.rt" ||
         op == "call.clo" ||
+        op == "h.mv.call" ||
         op == "call.ext" ||
         op == "call.ext.raw")
 }

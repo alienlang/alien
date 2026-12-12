@@ -68,6 +68,8 @@ def xa_be_x64_lv_call_use_mask(tgt, call_arity_m):
     arity = (None if (call_arity_m is None) else call_arity_m.get(tgt))
     if (al_equal(tgt, "rt_tail_guard_chk") or al_equal(tgt, "rt_tail_guard")):
         return 65535
+    elif (al_equal(tgt, "rt_call_clo") or al_equal(tgt, "rt_call_clo_vec")):
+        return 13556
     elif (not (arity is None)):
         return xa_be_x64_lv_arity_use_mask(arity)
     elif (stringp(tgt) and (al_len(tgt) >= 4) and al_truthy(string_eq_at(tgt, 0, "rt_"))):

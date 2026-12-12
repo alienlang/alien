@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 254 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1450,32 +1450,6 @@ function xaAirRaWDenseLen(vregs, i, n, hi) {
   }
 }
 
-/** Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs. */
-// local
-/** @param {bigint} i @param {bigint} n @param {bigint[]} wm @unique wm: !i64-vec, -> !i64-vec @returns {bigint[]} */
-function xaAirRaWvDepriPwf(vregs, i, n, wm) {
-  if ((i >= n)) {
-    return wm;
-  } else {
-    const vr = al_vec_ref(vregs, i);
-    const vid = al_vec_ref(vr, 0n);
-    const nm = al_vec_ref(vr, 1n);
-    return xaAirRaWvDepriPwf(vregs, al_wrap((i + 1n)), n, (
-      (stringp(nm) &&
-        (al_len(nm) >= 4n) &&
-        al_truthy(stringEqAt(nm, 0n, "pwf_")) &&
-        numberp(vid) &&
-        (vid >= 0n) &&
-        (vid < al_len(wm)))
-        ? (() => {
-          const cur = al_vec_ref(wm, vid);
-          return i64VecSet(wm, vid, ((cur > 8n) ? (cur >> 3n) : ((cur > 0n) ? 1n : 0n)));
-        })()
-        : wm
-    ));
-  }
-}
-
 /** Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map). */
 function xaAirRaComputeWeights(order, blks, vregs) {
   const dv = xaAirRaLoopDepths(order, blks);
@@ -1483,7 +1457,12 @@ function xaAirRaComputeWeights(order, blks, vregs) {
   if ((n < 0n)) {
     return xaAirRaWBlks(order, blks, dv, new Map());
   } else {
-    return xaAirRaWvDepriPwf(vregs, 0n, al_len(vregs), xaAirRaWvBlks(order, blks, dv, new Array(al_idx(n)).fill(0n)));
+    return xaAirRaWvDepriPwf(
+      vregs,
+      0n,
+      al_len(vregs),
+      xaAirRaWvBlks(order, blks, dv, new Array(al_idx(n)).fill(0n))
+    );
   }
 }
 

@@ -188,6 +188,8 @@ func xaBeX64LvCallUseMask(tgt any, callArityM any) any {
 	arity := func() any { if (callArityM == nil) { return nil }; return alGet(callArityM, tgt) }()
 	if (alEqual(tgt, "rt_tail_guard_chk") || alEqual(tgt, "rt_tail_guard")) {
 		return 65535
+	} else if (alEqual(tgt, "rt_call_clo") || alEqual(tgt, "rt_call_clo_vec")) {
+		return 13556
 	} else if (!(arity == nil)) {
 		return xaBeX64LvArityUseMask(arity)
 	} else if (stringp(tgt) && (alLen(tgt) >= 4) && alTruthy(stringEqAt(tgt, 0, "rt_"))) {

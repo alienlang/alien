@@ -51,6 +51,8 @@ pub fn xa_be_x64_lv_call_use_mask(tgt: Val, call_arity_m: Val) -> Val {
     let arity = (if call_arity_m.is_none() { None } else { call_arity_m.get(tgt) });
     if ((tgt == "rt_tail_guard_chk") || (tgt == "rt_tail_guard")) {
         65535
+    } else if ((tgt == "rt_call_clo") || (tgt == "rt_call_clo_vec")) {
+        13556
     } else if (!arity.is_none()) {
         xa_be_x64_lv_arity_use_mask(arity)
     } else if (stringp(tgt) && (tgt.len() >= 4) && al_truthy(&(string_eq_at(tgt, 0, "rt_")))) {
