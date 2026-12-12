@@ -5881,8 +5881,7 @@ static bool rt_etbe_write_slot(RtEtbeDeltaSlot *ds, char *err, size_t errsz) {
 
     char tmp_name[NAME_MAX + 1];
     unsigned long long tag = atomic_fetch_add_explicit(&g_etbe_tmp_seq, 1ULL, memory_order_relaxed);
-    snprintf(tmp_name, sizeof(tmp_name), ".etbd_%ld_%llu.tmp", (long)getpid(), tag);
-    int fd = openat(ds->pref.dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = rt_pg_create_tmp(&ds->pref, tag, tmp_name, sizeof(tmp_name));
     if (fd < 0) {
         snprintf(err, errsz, "openat tmp failed (errno=%d)", errno);
         return false;
@@ -5898,16 +5897,24 @@ static bool rt_etbe_write_slot(RtEtbeDeltaSlot *ds, char *err, size_t errsz) {
         ok = false;
         snprintf(err, errsz, "write delta payload failed (errno=%d)", errno);
     }
+    if (ok && fsync(fd) != 0) {
+        ok = false;
+        snprintf(err, errsz, "fsync tmp failed (errno=%d)", errno);
+    }
     if (close(fd) != 0 && ok) {
         ok = false;
         snprintf(err, errsz, "close tmp failed (errno=%d)", errno);
     }
-    if (ok && renameat(ds->pref.dirfd, tmp_name, ds->pref.dirfd, ds->pref.leaf) != 0) {
-        ok = false;
-        snprintf(err, errsz, "renameat failed (errno=%d)", errno);
+    if (!ok) {
+        unlinkat(ds->pref.dirfd, tmp_name, 0);
+        return false;
     }
-    if (!ok) unlinkat(ds->pref.dirfd, tmp_name, 0);
-    return ok;
+    const char *cmsg = NULL;
+    if (!rt_pg_commit_tmp(&ds->pref, tmp_name, &cmsg)) {
+        snprintf(err, errsz, "%s", cmsg ? cmsg : RT_PG_MSG_REPLACE);
+        return false;
+    }
+    return true;
 }
 
 /* Background writer of one context: waits for each queued slot's D2H event, then writes it to disk. */
@@ -6901,7 +6908,8 @@ static int rt_etbe_apply_read(RtState *st, const char *path, RtDtype dt, int D, 
     if (fd < 0) RT_ETBE_FAIL("ERR_IO", "ETBE_DELTA_CKPT_APPLY open failed");
     struct stat sb;
     uint64_t w_bytes = 0, body = 0;
-    bool ok = fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && (uint64_t)sb.st_size >= sizeof(*hdr) &&
+    bool ok = fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size >= 0 &&
+              (uint64_t)sb.st_size >= sizeof(*hdr) &&
               rt_etbe_pread_all_fd(fd, (uint8_t *)hdr, sizeof(*hdr), 0) &&
               memcmp(hdr->magic, RT_ETBE_DELTA_MAGIC, 8u) == 0 && hdr->version == RT_ETBE_DELTA_VER &&
               hdr->dtype == (uint32_t)dt && hdr->D == (uint32_t)D && hdr->n_dense <= RT_ETBE_MAX_DENSE &&
@@ -6926,12 +6934,13 @@ static int rt_etbe_apply_read(RtState *st, const char *path, RtDtype dt, int D, 
     }
     close(fd);
     uint64_t dsum = 0;
+    bool dsum_ovf = false;
     for (uint32_t i = 0; i < hdr->n_dense; ++i) {
         uint64_t v = 0;
         memcpy(&v, buf + (size_t)i * 8u, 8u);
-        if (__builtin_add_overflow(dsum, v, &dsum)) dsum = UINT64_MAX;
+        if (__builtin_add_overflow(dsum, v, &dsum)) dsum_ovf = true;
     }
-    if (rt_etbe_hash64(14695981039346656037ULL, buf, (size_t)body) != hdr->payload_hash ||
+    if (dsum_ovf || rt_etbe_hash64(14695981039346656037ULL, buf, (size_t)body) != hdr->payload_hash ||
         dsum != hdr->dense_total_bytes) {
         free(buf);
         RT_ETBE_FAIL("ERR_IO", "ETBE_DELTA_CKPT_APPLY checksum mismatch");

@@ -356,18 +356,32 @@ static uint64_t rt_dg_hash63(uint64_t h, int64_t extra) {
     return h & 0x7fffffffffffffffULL;
 }
 
+/* Reserves space for two more replay marks (one collective) without uint32_t wrap or realloc(..., 0). */
+static bool rt_dg_reserve_marks(RtDistGraph *dg) {
+    if (!dg || dg->n_marks > UINT32_MAX - 2u) return false;
+    uint32_t need = dg->n_marks + 2u;
+    if (need <= dg->cap_marks) return true;
+    uint32_t nc = dg->cap_marks ? dg->cap_marks : 64u;
+    if (nc > UINT32_MAX / 2u) return false;
+    while (nc < need) {
+        if (nc > UINT32_MAX / 2u) return false;
+        nc *= 2u;
+    }
+    size_t mbytes = 0;
+    if (__builtin_mul_overflow((size_t)nc, sizeof(CUevent), &mbytes)) return false;
+    CUevent *nm = (CUevent *)realloc(dg->marks, mbytes);
+    if (!nm) return false;
+    dg->marks = nm;
+    uint8_t *np = (uint8_t *)realloc(dg->coll_pg, (size_t)(nc / 2u));
+    if (!np) return false; /* marks keeps its larger block; cap_marks stays, so the next call retries */
+    dg->coll_pg = np;
+    dg->cap_marks = nc;
+    return true;
+}
+
 /* Creates the two marks of the next collective (relaxed capture mode: event creation mid-capture). */
 static bool rt_dg_new_marks(RtState *st, RtDistGraph *dg, CUevent *pre, CUevent *post) {
-    if (dg->n_marks + 2 > dg->cap_marks) {
-        uint32_t nc = dg->cap_marks ? dg->cap_marks * 2 : 64;
-        CUevent *nm = (CUevent *)realloc(dg->marks, (size_t)nc * sizeof(CUevent));
-        if (!nm) return false;
-        dg->marks = nm;
-        uint8_t *np = (uint8_t *)realloc(dg->coll_pg, (size_t)(nc / 2u));
-        if (!np) return false; /* marks keeps its larger block; cap_marks stays, so the next call retries */
-        dg->coll_pg = np;
-        dg->cap_marks = nc;
-    }
+    if (!rt_dg_reserve_marks(dg)) return false;
     CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
     bool relaxed = st->cu.cuThreadExchangeStreamCaptureMode &&
                    st->cu.cuThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
@@ -423,16 +437,7 @@ static uint32_t rt_dg_mark_stride(int pg_id) {
  * channel's host progress words instead (rt_os_progress), and its kernel bounds itself (abort word, poison word,
  * %globaltimer deadline). */
 static bool rt_dg_null_marks(RtDistGraph *dg) {
-    if (dg->n_marks + 2 > dg->cap_marks) {
-        uint32_t nc = dg->cap_marks ? dg->cap_marks * 2 : 64;
-        CUevent *nm = (CUevent *)realloc(dg->marks, (size_t)nc * sizeof(CUevent));
-        if (!nm) return false;
-        dg->marks = nm;
-        uint8_t *np = (uint8_t *)realloc(dg->coll_pg, (size_t)(nc / 2u));
-        if (!np) return false;
-        dg->coll_pg = np;
-        dg->cap_marks = nc;
-    }
+    if (!rt_dg_reserve_marks(dg)) return false;
     dg->marks[dg->n_marks++] = NULL;
     dg->marks[dg->n_marks++] = NULL;
     return true;

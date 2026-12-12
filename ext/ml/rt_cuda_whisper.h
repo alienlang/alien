@@ -8241,22 +8241,29 @@ static int rt_wh_wav_load(RtState *st, char **a, char *errcode, char *errbuf, si
     }
     uint16_t fmt_tag = 0, nch = 0, bps = 0;
     uint32_t sr = 0, data_off = 0, data_sz = 0;
-    size_t pos = 12;
-    while (pos + 8 <= (size_t)fsz) {
+    size_t pos = 12u;
+    while ((size_t)fsz - pos >= 8u) {
         uint32_t csz = 0;
-        memcpy(&csz, raw + pos + 4, 4);
-        if (pos + 8 + csz > (size_t)fsz) break;
-        if (memcmp(raw + pos, "fmt ", 4) == 0 && csz >= 16) {
-            memcpy(&fmt_tag, raw + pos + 8, 2);
-            memcpy(&nch, raw + pos + 10, 2);
-            memcpy(&sr, raw + pos + 12, 4);
-            memcpy(&bps, raw + pos + 22, 2);
+        memcpy(&csz, raw + pos + 4u, 4u);
+        size_t body = pos + 8u;
+        if ((size_t)csz > (size_t)fsz - body) break;
+        if (memcmp(raw + pos, "fmt ", 4) == 0) {
+            if (csz < 16u) {
+                fmt_tag = 0;
+                break;
+            }
+            memcpy(&fmt_tag, raw + body, 2u);
+            memcpy(&nch, raw + body + 2u, 2u);
+            memcpy(&sr, raw + body + 4u, 4u);
+            memcpy(&bps, raw + body + 14u, 2u);
         } else if (memcmp(raw + pos, "data", 4) == 0) {
-            data_off = (uint32_t)(pos + 8);
+            data_off = (uint32_t)body;
             data_sz = csz;
             break;
         }
-        pos += 8 + csz + (csz & 1u);
+        size_t pad = (size_t)(csz & 1u);
+        if (pad > (size_t)fsz - body - (size_t)csz) break;
+        pos = body + (size_t)csz + pad;
     }
     if (data_off == 0 || sr != 16000u || nch < 1u ||
         !((fmt_tag == 1u && (bps == 16u || bps == 32u)) || (fmt_tag == 3u && bps == 32u))) {
@@ -8280,7 +8287,7 @@ static int rt_wh_wav_load(RtState *st, char **a, char *errcode, char *errbuf, si
             } else if (fmt_tag == 1u && bps == 32u) {
                 int32_t s32 = 0; memcpy(&s32, p, 4); acc += (double)s32 / 2147483648.0;
             } else {
-                float sf = 0.0f; memcpy(&sf, p, 4); acc += (double)sf;
+                float sf = 0.0f; memcpy(&sf, p, 4u); acc += isfinite(sf) ? (double)sf : 0.0;
             }
         }
         buf[i] = (float)(acc / (double)nch);
