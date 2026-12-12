@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4277,6 +4277,14 @@ def xa_be_x64_fpx_preconds(rt_mod):
     _d = xa_be_x64_fpx_data_check(xa_air_mod_data(rt_mod), p, None)
     return p
 
+# Re-coalesce newly split block fragments `cur` back to `prev` so no alloc-batch span crosses an FPX split/call.
+# local
+def xa_be_x64_fpx_fix_batches(cur, prev, acc):
+    if al_eq(cur, prev):
+        return xa_rev_prepend(acc, prev)
+    else:
+        return xa_be_x64_fpx_fix_batches(tail(cur), prev, cons(head(xa_air_opt_l_coalesce_blk(head(cur))), acc))
+
 # Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 # local
 def xa_be_x64_fpx_rewrite_blocks(bs, b, fn, flags, n, rev):
@@ -4286,7 +4294,15 @@ def xa_be_x64_fpx_rewrite_blocks(bs, b, fn, flags, n, rev):
         blk = xa_air_v_blk_at(bs, b)
         is_ = xa_air_blk_insts(blk)
         r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is_), fn, blk, flags, n, None, rev)
-        return xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn, flags, al_at(r, 0), al_at(r, 1))
+        rev1 = al_at(r, 1)
+        rev2 = (
+            xa_be_x64_fpx_fix_batches(rev1, rev, None)
+            if (pairp(rev1) and
+                (not al_eq(tail(rev1), rev)) and
+                al_truthy(xa_air_opt_l_has_batch_attr_p(is_, 0, al_len(is_))))
+            else rev1
+        )
+        return xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn, flags, al_at(r, 0), rev2)
 
 # Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
 # local

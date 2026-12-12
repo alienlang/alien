@@ -164271,7 +164271,7 @@ RH U2 ^ !RH0 xA8w
   (if (fx>= i n)
     (xa-air-list-to-vec (reverse acc))
     (let* ((ins (xa-air-opt-l-clear-batch-inst (vec-ref insts i)))
-           (bval (get batch-map i))
+           (bval (if (null batch-map) nil (get batch-map i)))
            (nins
              (if (null bval)
                ins
@@ -164312,19 +164312,26 @@ RH U2 ^ !RH0 xA8w
         (t
          (xa-air-opt-l-scan-coalesce insts (fx+ i 1) n leader-idx members total batch-map))))))
 
-;; Annotates coalesced allocation batches within a single basic block.
+;; True when any l.alloc in insts[i..n) carries a prior alloc-batch-total or alloc-batch-member attribute.
+(def xa-air-opt-l-has-batch-attr-p (insts i n)
+  (if (fx>= i n) nil
+    (let ((ins (vec-ref insts i)))
+      (if (and (equal (str (xa-air-inst-op ins)) "l.alloc")
+               (let ((at (xa-air-inst-attrs ins)))
+                 (and (pairp at) (or (xa-air-v-has-attr-p at "alloc-batch-total") (xa-air-v-has-attr-p at "alloc-batch-member")))))
+        t (xa-air-opt-l-has-batch-attr-p insts (fx+ i 1) n)))))
+
+;; Annotates coalesced allocation batches within a single basic block, stripping any stale batch attributes.
 (def xa-air-opt-l-coalesce-blk (blk)
   (let* ((insts (xa-air-blk-insts blk))
-         (n (vec-len insts)))
-    (if (fx< n 2)
+         (n (vec-len insts))
+         (bm (if (fx< n 2) nil (xa-air-opt-l-scan-coalesce insts 0 n -1 nil 0 nil))))
+    (if (and (null bm) (not (xa-air-opt-l-has-batch-attr-p insts 0 n)))
       (cons blk nil)
-      (let ((bm (xa-air-opt-l-scan-coalesce insts 0 n -1 nil 0 nil)))
-        (if (null bm)
-          (cons blk nil)
-          (let ((ninsts (xa-air-opt-l-mark-batch-insts insts 0 n bm nil)))
-            (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
-                    (xa-air-blk-params blk) ninsts (xa-air-blk-term blk) (xa-air-blk-attrs blk))
-                  t)))))))
+      (let ((ninsts (xa-air-opt-l-mark-batch-insts insts 0 n bm nil)))
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
+                (xa-air-blk-params blk) ninsts (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+              t)))))
 
 ;; Runs allocation-coalescing batch annotation across every block in a block vector.
 (def xa-air-opt-l-coalesce-blks (blocks b nb acc changed)
@@ -248838,12 +248845,20 @@ RH U2 ^ !RH0 xA8w
          (_d (xa-be-x64-fpx-data-check (xa-air-mod-data rt-mod) p nil)))
     p))
 
+;; Re-coalesce newly split block fragments `cur` back to `prev` so no alloc-batch span crosses an FPX split/call.
+(def- xa-be-x64-fpx-fix-batches (cur prev acc)
+  (if (eq cur prev) (xa-rev-prepend acc prev)
+    (xa-be-x64-fpx-fix-batches (cdr cur) prev (cons (car (xa-air-opt-l-coalesce-blk (car cur))) acc))))
+
 ;; Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 (def- xa-be-x64-fpx-rewrite-blocks (bs b fn flags n rev)
   (if (fx>= b (xa-air-v-nblks bs)) (xa-air-list-to-vec (reverse rev))
     (let* ((blk (xa-air-v-blk-at bs b)) (is (xa-air-blk-insts blk))
-           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk flags n nil rev)))
-      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn flags (at r 0) (at r 1)))))
+           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk flags n nil rev))
+           (rev1 (at r 1))
+           (rev2 (if (and (pairp rev1) (not (eq (cdr rev1) rev)) (xa-air-opt-l-has-batch-attr-p is 0 (vec-len is)))
+                   (xa-be-x64-fpx-fix-batches rev1 rev nil) rev1)))
+      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn flags (at r 0) rev2))))
 
 ;; Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
 (def- xa-be-x64-fpx-read (dst feature)
