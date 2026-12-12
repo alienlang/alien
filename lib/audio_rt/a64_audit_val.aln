@@ -492,13 +492,13 @@
         ;; 2. Proven non-stack pointer
         (t
          (match addr
-           ;; Constant slab offset
+           ;; Constant slab offset (128-bit NEON `w=16` on normal slab memory requires 4-byte f32 alignment).
            ((AVSlab so)
-            (let ((lo (fx+ so off)) (hi (fx+ (fx+ so off) w)))
+            (let ((lo (fx+ so off)) (hi (fx+ (fx+ so off) w)) (req (if (fx= w 16) 4 w)))
               (cond
                 ((or (fx< lo 0) (fx> hi sb))
                  (cat nm ": slab access [" (str lo) "," (str hi) ") out of slab bounds at #" (str pc)))
-                ((not (fx= (fxand lo (fx- w 1)) 0))
+                ((not (fx= (fxand lo (fx- req 1)) 0))
                  (cat nm ": misaligned slab access at #" (str pc)))
                 ((and (not is-ld) (not (iv-in-any lo hi (AuditCtx-write-ivs ctx))))
                  (cat nm ": slab write outside permitted entry regions [" (str lo) "," (str hi) ") at #" (str pc)))
@@ -515,11 +515,11 @@
                 (t ""))))
            ;; Dynamic bounded slab span (`kind == 99` marks certified `Lparam_meta.slab_off`, alignment verified by table)
            ((AVSlabDyn mino maxo step kd)
-            (let ((lo (fx+ mino off)) (hi (fx+ (fx+ maxo off) w)))
+            (let ((lo (fx+ mino off)) (hi (fx+ (fx+ maxo off) w)) (req (if (fx= w 16) 4 w)))
               (cond
                 ((or (fx< lo 0) (fx> hi sb))
                  (cat nm ": dynamic slab access [" (str lo) "," (str hi) ") exceeds slab bounds at #" (str pc)))
-                ((and (not (fx= kd 99)) (or (not (fx= (fxand lo (fx- w 1)) 0)) (not (fx= (fxmod step w) 0))))
+                ((and (not (fx= kd 99)) (or (not (fx= (fxand lo (fx- req 1)) 0)) (not (fx= (fxmod step req) 0))))
                  (cat nm ": misaligned dynamic slab access (step=" (str step) ", w=" (str w) ") at #" (str pc)))
                 ((and (fx= kd 99) (not (or (fx= w 4) (fx= w 8))))
                  (cat nm ": invalid Lparam_meta store width " (str w) " at #" (str pc)))
@@ -538,22 +538,22 @@
                 (t (check-delay-hist-dyn ctx lo hi step w pc)))))
            ;; Constant `.rodata` access
            ((AVRo sym ro sz)
-            (let ((lo (fx+ ro off)) (hi (fx+ (fx+ ro off) w)))
+            (let ((lo (fx+ ro off)) (hi (fx+ (fx+ ro off) w)) (req (if (fx= w 16) 4 w)))
               (cond
                 ((not is-ld) (cat nm ": forbidden write to read-only .rodata '" sym "' at #" (str pc)))
                 ((or (fx< lo 0) (fx> hi sz))
                  (cat nm ": .rodata read out of bounds of '" sym "' at #" (str pc)))
-                ((not (fx= (fxand lo (fx- w 1)) 0))
+                ((not (fx= (fxand lo (fx- req 1)) 0))
                  (cat nm ": misaligned .rodata read of '" sym "' at #" (str pc)))
                 (t ""))))
            ;; Dynamic `.rodata` access
            ((AVRoDyn sym mino maxo step sz)
-            (let ((lo (fx+ mino off)) (hi (fx+ (fx+ maxo off) w)))
+            (let ((lo (fx+ mino off)) (hi (fx+ (fx+ maxo off) w)) (req (if (fx= w 16) 4 w)))
               (cond
                 ((not is-ld) (cat nm ": forbidden write to read-only .rodata '" sym "' at #" (str pc)))
                 ((or (fx< lo 0) (fx> hi sz))
                  (cat nm ": dynamic .rodata read exceeds bounds of '" sym "' [" (str lo) "," (str hi) ") > " (str sz) " at #" (str pc)))
-                ((or (not (fx= (fxand lo (fx- w 1)) 0)) (not (fx= (fxmod step w) 0)))
+                ((or (not (fx= (fxand lo (fx- req 1)) 0)) (not (fx= (fxmod step req) 0)))
                  (cat nm ": misaligned dynamic .rodata read of '" sym "' at #" (str pc)))
                 (t ""))))
            ;; Host pointer argument access

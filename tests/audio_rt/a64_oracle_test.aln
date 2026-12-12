@@ -21,6 +21,7 @@
 (import audio_rt.lower :as lw)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.opus_dsp_kernels :as ok)
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt.obj_macho :as om)
 (import audio_rt.emit_a64 :as ea)
@@ -771,7 +772,30 @@
           (fmt-f32-line "CC_O" (nth 0 (sc/schedout-outs ccr)))
           cc-st-line
           (fmt-f32-line "LH_O" (nth 0 (sc/schedout-outs lhr)))
-          (fmt-f32-line "ED_O" (nth 0 (sc/schedout-outs edr)))
+          (fmt-f32-line "ED_O" (nth 0 (sc/schedout-outs edr))))))
+
+;; Run the 4 Opus DSP regression kernels (`celt_imdct_960`, `celt_mdct_960`, `silk_resamp_16k`, `pitch_xcorr`)
+;; through `audio_rt.sched` (`fused`) and return expected stdout lines ending with `"A64_NEON_DONE"`.
+(def- compute-opus-expected ((p-oi sc/Program) (p-om sc/Program) (p-or sc/Program) (p-opx sc/Program)) -> (list str)
+  (let* ((oir (sc/sched-process p-oi (ok-st (sc/sched-init p-oi (sc/sched-empty p-oi) 48000) "oi init")
+                                (list (clean-sig 960 5 0 nil)) 960))
+         (oio (nth 0 (sc/schedout-outs oir)))
+         (omr (sc/sched-process p-om (ok-st (sc/sched-init p-om (sc/sched-empty p-om) 48000) "om init")
+                                (list (clean-sig 960 7 0 nil)) 960))
+         (omo (nth 0 (sc/schedout-outs omr)))
+         (orr (sc/sched-process p-or (ok-st (sc/sched-init p-or (sc/sched-empty p-or) 48000) "or init")
+                                (list (clean-sig 480 11 0 nil)) 480))
+         (oro (nth 0 (sc/schedout-outs orr)))
+         (opxr (sc/sched-process p-opx (ok-st (sc/sched-init p-opx (sc/sched-empty p-opx) 48000) "opx init")
+                                 (list (clean-sig 256 3 0 nil) (clean-sig 256 13 0 nil)) 256))
+         (opxo (nth 0 (sc/schedout-outs opxr))))
+    (list (fmt-f32-line "OP_I960A" (slice-list oio 0 32 nil))
+          (fmt-f32-line "OP_I960B" (slice-list oio 928 32 nil))
+          (fmt-f32-line "OP_M960A" (slice-list omo 0 32 nil))
+          (fmt-f32-line "OP_M960B" (slice-list omo 928 32 nil))
+          (fmt-f32-line "OP_R16A" (slice-list oro 0 32 nil))
+          (fmt-f32-line "OP_R16B" (slice-list oro 448 32 nil))
+          (fmt-f32-line "OP_PX" (slice-list opxo 0 32 nil))
           "A64_NEON_DONE")))
 
 ;; Emit direct AArch64 ELF64 `.o` bytes, verify Mach-O emission for macOS 14 / iOS 17 / iOS Sim 17, and write C header.
@@ -837,7 +861,12 @@
               (p-cc (core-chain-program))
               (p-lh (licm-hyg-program))
               (p-ed (edge-program))
-              (expected (compute-expected p-gm p-bq p-sv p-dl p-op p-w3 p-w6 p-xf p-pp p-cc p-lh p-ed))
+              (p-oi (ok/adsp-opus-celt-imdct-960 t))
+              (p-om (ok/adsp-opus-celt-mdct-960 t))
+              (p-or (ok/adsp-opus-silk-resamp-16-to-48k t))
+              (p-opx (ok/adsp-opus-pitch-xcorr t))
+              (expected (append (compute-expected p-gm p-bq p-sv p-dl p-op p-w3 p-w6 p-xf p-pp p-cc p-lh p-ed)
+                                (compute-opus-expected p-oi p-om p-or p-opx)))
               (off-of
                 (lambda ((pr sc/Program) (rn str)) -> str
                   (str
@@ -863,7 +892,9 @@
               (objs (list (emit-one-a64 tdir p-gm) (emit-one-a64 tdir p-bq) (emit-one-a64 tdir p-sv)
                           (emit-one-a64 tdir p-dl) (emit-one-a64 tdir p-op) (emit-one-a64 tdir p-w3)
                           (emit-one-a64 tdir p-w6) (emit-one-a64 tdir p-xf) (emit-one-a64 tdir p-pp)
-                          (emit-one-a64 tdir p-cc) (emit-one-a64 tdir p-lh) (emit-one-a64 tdir p-ed)))
+                          (emit-one-a64 tdir p-cc) (emit-one-a64 tdir p-lh) (emit-one-a64 tdir p-ed)
+                          (emit-one-a64 tdir p-oi) (emit-one-a64 tdir p-om) (emit-one-a64 tdir p-or)
+                          (emit-one-a64 tdir p-opx)))
               (o-st (sh/path-join tdir "oracle_a64_neon.o"))
               (cr (sh/exec-cmd
                     (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-fno-builtin"
@@ -887,7 +918,7 @@
                       (let ((rc (compare-lines (s/split-lines out) expected 0 0)))
                         (if (fx= rc 0)
                           (progn
-                            (print "[OK] a64_oracle (qemu-aarch64): 12 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR")
+                            (print "[OK] a64_oracle (qemu-aarch64): 16 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR")
                             0)
                           rc))))))))))))))
 

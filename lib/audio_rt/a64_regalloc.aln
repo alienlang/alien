@@ -8,8 +8,9 @@
 (module audio_rt.a64_regalloc
   (export
     LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
-    LocPool lp-new lp-new-vlim lp-with-vlim lp-vlim lp-alloc lp-alloc-cap lp-free lp-free-list lp-reset-to
-    lp-max-spills lp-used-vregs lp-free-vregs lp-free-gregs lp-v3-free-p
+    LocPool lp-new lp-new-vlim lp-with-vlim lp-with-glim lp-with-lims lp-vlim lp-glim
+    lp-alloc lp-alloc-cap lp-free lp-free-list lp-reset-to
+    lp-max-spills lp-used-vregs lp-free-vregs lp-free-gregs lp-v3-free-p lp-x456-free-p
     compute-last-use compute-last-use-ext
     stmts-peak-regs collect-v4-consts collect-s32-consts collect-sfor-aptrs)
 
@@ -25,9 +26,10 @@
     (ty ir/Ty))
 
   ;; Bitmask-backed register and spill-slot pool tracked across a function.
-  ;; `used-g`: 6-bit mask of live GPR locals (`bit k` -> `x[9 + k]`, `k in 0..5`).
+  ;; `used-g`: up to 10-bit mask of live GPR locals (`0..5 -> x9..x14`, `6..9 -> x7..x4`).
   ;; `used-v`: up to 25-bit mask of live NEON locals (`bit 0..19` -> `v8..v27`, `bit 20..24` -> `v7..v3`).
   ;; `vlim`: active NEON pool size (`20..25`, expanded into caller-saved `v7..v3` only when eval-depth proves them unused).
+  ;; `glim`: active GPR pool size (`6..10`, expanded into caller-saved `x7..x4` only when eval-depth proves them unused).
   ;; `used-s`: sorted list of currently live 16-byte spill slot indices (`>= 0`).
   ;; `max-s` / `max-v`: monotonic high-water counts across the entire function.
   (struct LocPool
@@ -36,7 +38,8 @@
     (used-s (list i64))
     (max-s i64)
     (max-v i64)
-    (vlim i64))
+    (vlim i64)
+    (glim i64))
 
   ;; Map NEON pool bit index (`0..24`) to architectural NEON register (`0..19 -> v8..v27`, `20..24 -> v7..v3`).
   (def- vbit-to-reg ((bit i64)) -> i64
@@ -46,22 +49,49 @@
   (def- vreg-to-bit ((reg i64)) -> i64
     (if (fx>= reg 8) (fx- reg 8) (fx- 27 reg)))
 
-  ;; Fresh empty `LocPool` with conservative 20-register NEON pool (`v8..v27`).
-  (def lp-new () -> LocPool (make-LocPool 0 0 nil 0 0 20))
+  ;; Map GPR pool bit index (`0..9`) to architectural GPR (`0..5 -> x9..x14`, `6..9 -> x7..x4`).
+  (def- gbit-to-reg ((bit i64)) -> i64
+    (if (fx< bit 6) (fx+ 9 bit) (fx- 13 bit)))
+
+  ;; Map architectural GPR (`x9..x14` or `x4..x7`) back to pool bit index (`0..9`).
+  (def- greg-to-bit ((reg i64)) -> i64
+    (if (fx>= reg 9) (fx- reg 9) (fx- 13 reg)))
+
+  ;; Clamp NEON pool limit to `20..25`.
+  (def- clamp-vlim ((vlim i64)) -> i64
+    (cond ((fx< vlim 20) 20) ((fx> vlim 25) 25) (t vlim)))
+
+  ;; Clamp GPR pool limit to `6..10`.
+  (def- clamp-glim ((glim i64)) -> i64
+    (cond ((fx< glim 6) 6) ((fx> glim 10) 10) (t glim)))
+
+  ;; Fresh empty `LocPool` with conservative 20-NEON (`v8..v27`) and 6-GPR (`x9..x14`) pools.
+  (def lp-new () -> LocPool (make-LocPool 0 0 nil 0 0 20 6))
 
   ;; Fresh empty `LocPool` with explicit NEON pool limit `vlim` (clamped to `20..25`).
   (def lp-new-vlim ((vlim i64)) -> LocPool
-    (let ((vl (cond ((fx< vlim 20) 20) ((fx> vlim 25) 25) (t vlim))))
-      (make-LocPool 0 0 nil 0 0 vl)))
+    (make-LocPool 0 0 nil 0 0 (clamp-vlim vlim) 6))
 
   ;; Return `lp` with updated NEON pool limit `vlim` (clamped to `20..25`).
   (def lp-with-vlim ((lp LocPool) (vlim i64)) -> LocPool
-    (let ((vl (cond ((fx< vlim 20) 20) ((fx> vlim 25) 25) (t vlim))))
-      (make-LocPool (LocPool-used-g lp) (LocPool-used-v lp) (LocPool-used-s lp)
-                    (LocPool-max-s lp) (LocPool-max-v lp) vl)))
+    (make-LocPool (LocPool-used-g lp) (LocPool-used-v lp) (LocPool-used-s lp)
+                  (LocPool-max-s lp) (LocPool-max-v lp) (clamp-vlim vlim) (LocPool-glim lp)))
+
+  ;; Return `lp` with updated GPR pool limit `glim` (clamped to `6..10`).
+  (def lp-with-glim ((lp LocPool) (glim i64)) -> LocPool
+    (make-LocPool (LocPool-used-g lp) (LocPool-used-v lp) (LocPool-used-s lp)
+                  (LocPool-max-s lp) (LocPool-max-v lp) (LocPool-vlim lp) (clamp-glim glim)))
+
+  ;; Return `lp` with updated NEON (`vlim`) and GPR (`glim`) pool limits.
+  (def lp-with-lims ((lp LocPool) (vlim i64) (glim i64)) -> LocPool
+    (make-LocPool (LocPool-used-g lp) (LocPool-used-v lp) (LocPool-used-s lp)
+                  (LocPool-max-s lp) (LocPool-max-v lp) (clamp-vlim vlim) (clamp-glim glim)))
 
   ;; Active NEON pool limit (`20..25`).
   (def lp-vlim ((lp LocPool)) -> i64 (LocPool-vlim lp))
+
+  ;; Active GPR pool limit (`6..10`).
+  (def lp-glim ((lp LocPool)) -> i64 (LocPool-glim lp))
 
   ;; Maximum stack spill slots used (16 bytes each).
   (def lp-max-spills ((lp LocPool)) -> i64 (LocPool-max-s lp))
@@ -73,7 +103,8 @@
   (def lp-reset-to ((base LocPool) (cur LocPool)) -> LocPool
     (let ((ms (if (fx> (LocPool-max-s cur) (LocPool-max-s base)) (LocPool-max-s cur) (LocPool-max-s base)))
           (mv (if (fx> (LocPool-max-v cur) (LocPool-max-v base)) (LocPool-max-v cur) (LocPool-max-v base))))
-      (make-LocPool (LocPool-used-g base) (LocPool-used-v base) (LocPool-used-s base) ms mv (LocPool-vlim base))))
+      (make-LocPool (LocPool-used-g base) (LocPool-used-v base) (LocPool-used-s base) ms mv
+                    (LocPool-vlim base) (LocPool-glim base))))
 
   ;; Count clear bits in `mask` across `0..limit-1`.
   (def- count-free-bits ((mask i64) (i i64) (limit i64) (acc i64)) -> i64
@@ -83,8 +114,8 @@
   ;; Number of currently free NEON registers in `lp` (out of `vlim`: `20..25`).
   (def lp-free-vregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-v lp) 0 (LocPool-vlim lp) 0))
 
-  ;; Number of currently free GPR registers in `lp` (out of 6: `x9..x14`).
-  (def lp-free-gregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-g lp) 0 6 0))
+  ;; Number of currently free GPR registers in `lp` (out of `glim`: `6..10`).
+  (def lp-free-gregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-g lp) 0 (LocPool-glim lp) 0))
   ;; Find lowest clear bit in `mask` within `[0, limit)`, or `-1` if full.
   (def- first-free-bit ((mask i64) (i i64) (limit i64)) -> i64
     (cond
@@ -107,6 +138,7 @@
   (def lp-alloc-cap ((lp LocPool) (ty ir/Ty) (max-v i64)) -> (pair LocSlot LocPool)
     (let ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
           (vl (LocPool-vlim lp))
+          (gl (LocPool-glim lp))
           (cap-v
             (cond
               ((fx> max-v (LocPool-vlim lp)) (LocPool-vlim lp))
@@ -122,19 +154,19 @@
           (if (fx>= bit 0)
             (let* ((uv1 (fxor uv (fxshl 1 bit)))
                    (mv1 (if (fx> (fx+ bit 1) mv) (fx+ bit 1) mv)))
-              (cons (make-LocSlot t (vbit-to-reg bit) ty) (make-LocPool ug uv1 us ms mv1 vl)))
+              (cons (make-LocSlot t (vbit-to-reg bit) ty) (make-LocPool ug uv1 us ms mv1 vl gl)))
             (let* ((si (first-free-slot us 0))
                    (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
-              (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv vl)))))
-        (let ((bit (first-free-bit ug 0 6)))
+              (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv vl gl)))))
+        (let ((bit (first-free-bit ug 0 gl)))
           (if (fx>= bit 0)
-            (cons (make-LocSlot t (fx+ 9 bit) ty)
-                  (make-LocPool (fxor ug (fxshl 1 bit)) uv us ms mv vl))
+            (cons (make-LocSlot t (gbit-to-reg bit) ty)
+                  (make-LocPool (fxor ug (fxshl 1 bit)) uv us ms mv vl gl))
             (let* ((si (first-free-slot us 0))
                    (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
-              (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv vl))))))))
+              (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv vl gl))))))))
 
-  ;; Allocate a register (all `vlim` NEON regs / 6 GPRs `x9..x14`), or spill slot when full.
+  ;; Allocate a register (all `vlim` NEON regs / `glim` GPRs), or spill slot when full.
   (def lp-alloc ((lp LocPool) (ty ir/Ty)) -> (pair LocSlot LocPool)
     (lp-alloc-cap lp ty (LocPool-vlim lp)))
 
@@ -147,12 +179,13 @@
           (us (LocPool-used-s lp))
           (ms (LocPool-max-s lp))
           (mv (LocPool-max-v lp))
-          (vl (LocPool-vlim lp)))
+          (vl (LocPool-vlim lp))
+          (gl (LocPool-glim lp)))
       (if (LocSlot-is-reg sl)
         (if (or (ir/ty-float-p ty) (ir/ty-vector-p ty))
-          (make-LocPool ug (fxand uv (fxxor -1 (fxshl 1 (vreg-to-bit idx)))) us ms mv vl)
-          (make-LocPool (fxand ug (fxxor -1 (fxshl 1 (fx- idx 9)))) uv us ms mv vl))
-        (make-LocPool ug uv (remove-int us idx nil) ms mv vl))))
+          (make-LocPool ug (fxand uv (fxxor -1 (fxshl 1 (vreg-to-bit idx)))) us ms mv vl gl)
+          (make-LocPool (fxand ug (fxxor -1 (fxshl 1 (greg-to-bit idx)))) uv us ms mv vl gl))
+        (make-LocPool ug uv (remove-int us idx nil) ms mv vl gl))))
 
   ;; Release every `LocSlot` in `sls`.
   (def lp-free-list ((lp LocPool) (sls (list LocSlot))) -> LocPool
@@ -161,6 +194,10 @@
   ;; True when NEON pool bit 24 (`v3`) is currently unallocated in `lp`.
   (def lp-v3-free-p ((lp LocPool)) -> bool
     (fx= (fxand (LocPool-used-v lp) 16777216) 0))
+
+  ;; True when GPR pool bits `7..9` (`x6, x5, x4`) are all currently unallocated in `lp`.
+  (def lp-x456-free-p ((lp LocPool)) -> bool
+    (fx= (fxand (LocPool-used-g lp) 896) 0))
 
   ;; ---- Structured Liveness (Last-Use Analysis) ----
 
