@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 175 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -5262,6 +5262,52 @@ export function xaAirOptSar3CancelFn(fn0: unknown): unknown {
       const blks2 = ((al_len(sm) === 0n) ? blks1 : xaAirOptApplySubstBlks(blks1, 0n, nb, sm, null));
       return xaAirOptDceFn(xaAirOptRebuildFnBi(fn, blks2, xaAirFnBlkidx(fn)));
     }
+  }
+}
+
+/** Match an `i32` min/max `l.select` node (`tag-p = nil`, untagged `i64`), returning `('mm vop A B)` or nil. */
+export function xaAirOptLvMmtI32Sel(b: unknown, d: bigint, lp: unknown, iv: unknown, fx: unknown): unknown {
+  const sa = (
+    ((d > 0n) && al_equal(xaAirOptLoopDefOp(b, fx), "l.select"))
+      ? xaAirOptLoopDefArgs(b, fx)
+      : null
+  );
+  const cm = ((xaListLen(sa) === 3n) ? xaAirOptLvMmtCmp(nth(0n, sa), fx) : null);
+  const c0 = ((cm === null) ? null : nth(1n, cm));
+  const c1 = ((cm === null) ? null : nth(2n, cm));
+  const ta = ((cm === null) ? null : nth(1n, sa));
+  const fa = ((cm === null) ? null : nth(2n, sa));
+  const ct = ((cm === null) ? null : (al_truthy(xaAirOptLvMmtSelSameP(ta, c0, lp, fx)) ? c0 : (al_truthy(xaAirOptLvMmtSelSameP(ta, c1, lp, fx)) ? c1 : null)));
+  const cf = ((ct === null) ? null : (al_truthy(xaAirOptLvMmtSelSameP(fa, c0, lp, fx)) ? c0 : (al_truthy(xaAirOptLvMmtSelSameP(fa, c1, lp, fx)) ? c1 : null)));
+  const dir = (
+    ((cf === null) || al_equal(ct, cf))
+      ? null
+      : xaAirOptLvMmDir(nth(0n, cm), c0, c1, ct, cf, true)
+  );
+  const na = ((dir === null) ? null : xaAirOptLvMmtI32(ta, al_wrap((d - 1n)), null, lp, iv, fx));
+  const nb = ((na === null) ? null : xaAirOptLvMmtI32(fa, al_wrap((d - 1n)), null, lp, iv, fx));
+  if ((nb === null)) {
+    return null;
+  } else {
+    return [sym("mm"), head(dir), na, nb];
+  }
+}
+
+/** `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil. */
+export function xaAirOptLvMmtI32Dm(dm: unknown, d: bigint, lp: unknown, iv: unknown, fx: unknown): unknown {
+  const ct = xaAirOptLvMmtCorr(nth(3n, dm), nth(1n, dm), nth(2n, dm), fx);
+  const cf = xaAirOptLvMmtCorr(nth(4n, dm), nth(1n, dm), nth(2n, dm), fx);
+  const dir = (
+    ((ct === null) || (cf === null) || al_equal(ct, cf))
+      ? null
+      : xaAirOptLvMmDir(nth(0n, dm), nth(1n, dm), nth(2n, dm), ct, cf, true)
+  );
+  const na = ((dir === null) ? null : xaAirOptLvMmtI32(ct, al_wrap((d - 1n)), true, lp, iv, fx));
+  const nb = ((na === null) ? null : xaAirOptLvMmtI32(cf, al_wrap((d - 1n)), true, lp, iv, fx));
+  if ((nb === null)) {
+    return null;
+  } else {
+    return [sym("mm"), head(dir), na, nb];
   }
 }
 

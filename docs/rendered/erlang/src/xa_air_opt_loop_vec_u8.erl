@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 173 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_lv_u8_idx_off/4, xa_air_opt_lv_u8_loadx_off/4, xa_air_opt_lv_u8_zext_off/5, xa_air_opt_lv_s8_term/5, xa_air_opt_lv_match_u8_mul/6, xa_air_opt_lv_u8_chk_off/10, xa_air_opt_lv_u8_chk_term/9, xa_air_opt_lv_emit_u8_sdot/5, xa_air_opt_lv_u8_sdot_body/10, xa_air_opt_lv_u8_sdot_exit/5, xa_air_opt_gvn_store_only_p/2, xa_air_opt_gvn_on_barrier/5, xa_air_opt_l_idx_disp_fn/1, xa_air_opt_l_ovf_cse_fn/1, xa_air_opt_l_fabs_fn/1, xa_air_opt_l_ubnd_fuse_fn/1, xa_air_opt_l_lut_bce_fn/1, xa_air_opt_l_o2_pre/1, xa_air_opt_l_o2_post/1, xa_air_opt_h_mv_attach_literals/2, xa_air_opt_h_mv_stamp_fns/1, xa_air_opt_h_mv_map_of/2, xa_air_opt_h_mv_seed_loop/3, xa_air_opt_h_mv_seed_fm/6, xa_word_loop_unroll_factor/6, xa_word_l_bce_sar_fn/1, xa_word_loop_strip_range_params/2, xa_word_loop_post_opt/1, xa_word_loop_post_selftest/0, xa_air_opt_h_inline_build_data_kinds/2, xa_air_opt_h_mv_stamp_fns_dk/2, xa_air_s3_inst_uw/4, xa_air_s3_fits60_p/4, xa_air_s3_try_rw/4, xa_air_opt_sar3_cancel_fn/1]).
+-export([xa_air_opt_lv_u8_idx_off/4, xa_air_opt_lv_u8_loadx_off/4, xa_air_opt_lv_u8_zext_off/5, xa_air_opt_lv_s8_term/5, xa_air_opt_lv_match_u8_mul/6, xa_air_opt_lv_u8_chk_off/10, xa_air_opt_lv_u8_chk_term/9, xa_air_opt_lv_emit_u8_sdot/5, xa_air_opt_lv_u8_sdot_body/10, xa_air_opt_lv_u8_sdot_exit/5, xa_air_opt_gvn_store_only_p/2, xa_air_opt_gvn_on_barrier/5, xa_air_opt_l_idx_disp_fn/1, xa_air_opt_l_ovf_cse_fn/1, xa_air_opt_l_fabs_fn/1, xa_air_opt_l_ubnd_fuse_fn/1, xa_air_opt_l_lut_bce_fn/1, xa_air_opt_l_o2_pre/1, xa_air_opt_l_o2_post/1, xa_air_opt_h_mv_attach_literals/2, xa_air_opt_h_mv_stamp_fns/1, xa_air_opt_h_mv_map_of/2, xa_air_opt_h_mv_seed_loop/3, xa_air_opt_h_mv_seed_fm/6, xa_word_loop_unroll_factor/6, xa_word_l_bce_sar_fn/1, xa_word_loop_strip_range_params/2, xa_word_loop_post_opt/1, xa_word_loop_post_selftest/0, xa_air_opt_h_inline_build_data_kinds/2, xa_air_opt_h_mv_stamp_fns_dk/2, xa_air_s3_inst_uw/4, xa_air_s3_fits60_p/4, xa_air_s3_try_rw/4, xa_air_opt_sar3_cancel_fn/1, xa_air_opt_lv_mmt_i32_sel/5, xa_air_opt_lv_mmt_i32_dm/5]).
 
 %% Matches an `i8` load index as unit-stride `(cons 'zero nil)` or offset `(cons 'tag off)` / `(cons 'raw off)`.
 xa_air_opt_lv_u8_idx_off(Idx, Lp, Iv, Fx) ->
@@ -6377,6 +6377,92 @@ xa_air_opt_sar3_cancel_fn(Fn0) ->
                     end,
                     xa_air_opt_dce_fn(xa_air_opt_rebuild_fn_bi(Fn, Blks2, xa_air_fn_blkidx(Fn)))
             end
+    end.
+
+%% Match an `i32` min/max `l.select` node (`tag-p = nil`, untagged `i64`), returning `('mm vop A B)` or nil.
+% -spec xa_air_opt_lv_mmt_i32_sel(any(), integer(), any(), any(), any()) -> any().
+xa_air_opt_lv_mmt_i32_sel(B, D, Lp, Iv, Fx) ->
+    Sa = case ((D > 0) andalso (xa_air_opt_loop_def_op(B, Fx) =:= "l.select")) of
+        true -> xa_air_opt_loop_def_args(B, Fx);
+        false -> nil
+    end,
+    Cm = case (xa_list_len(Sa) =:= 3) of
+        true -> xa_air_opt_lv_mmt_cmp(al_nth(0, Sa), Fx);
+        false -> nil
+    end,
+    C0 = case (Cm =:= nil orelse Cm =:= []) of
+        true -> nil;
+        false -> al_nth(1, Cm)
+    end,
+    C1 = case (Cm =:= nil orelse Cm =:= []) of
+        true -> nil;
+        false -> al_nth(2, Cm)
+    end,
+    Ta = case (Cm =:= nil orelse Cm =:= []) of
+        true -> nil;
+        false -> al_nth(1, Sa)
+    end,
+    Fa = case (Cm =:= nil orelse Cm =:= []) of
+        true -> nil;
+        false -> al_nth(2, Sa)
+    end,
+    Ct = case (Cm =:= nil orelse Cm =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_opt_lv_mmt_sel_same_p(Ta, C0, Lp, Fx)) of
+            true -> C0;
+            false -> case al_truthy(xa_air_opt_lv_mmt_sel_same_p(Ta, C1, Lp, Fx)) of
+                true -> C1;
+                false -> nil
+            end
+        end
+    end,
+    Cf = case (Ct =:= nil orelse Ct =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_opt_lv_mmt_sel_same_p(Fa, C0, Lp, Fx)) of
+            true -> C0;
+            false -> case al_truthy(xa_air_opt_lv_mmt_sel_same_p(Fa, C1, Lp, Fx)) of
+                true -> C1;
+                false -> nil
+            end
+        end
+    end,
+    Dir = case ((Cf =:= nil orelse Cf =:= []) orelse (Ct =:= Cf)) of
+        true -> nil;
+        false -> xa_air_opt_lv_mm_dir(al_nth(0, Cm), C0, C1, Ct, Cf, true)
+    end,
+    Na = case (Dir =:= nil orelse Dir =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_mmt_i32(Ta, al_wrap((D - 1)), nil, Lp, Iv, Fx)
+    end,
+    Nb = case (Na =:= nil orelse Na =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_mmt_i32(Fa, al_wrap((D - 1)), nil, Lp, Iv, Fx)
+    end,
+    case (Nb =:= nil orelse Nb =:= []) of
+        true -> nil;
+        false -> [mm, al_car(Dir), Na, Nb]
+    end.
+
+%% `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
+% -spec xa_air_opt_lv_mmt_i32_dm(any(), integer(), any(), any(), any()) -> any().
+xa_air_opt_lv_mmt_i32_dm(Dm, D, Lp, Iv, Fx) ->
+    Ct = xa_air_opt_lv_mmt_corr(al_nth(3, Dm), al_nth(1, Dm), al_nth(2, Dm), Fx),
+    Cf = xa_air_opt_lv_mmt_corr(al_nth(4, Dm), al_nth(1, Dm), al_nth(2, Dm), Fx),
+    Dir = case ((Ct =:= nil orelse Ct =:= []) orelse (Cf =:= nil orelse Cf =:= []) orelse (Ct =:= Cf)) of
+        true -> nil;
+        false -> xa_air_opt_lv_mm_dir(al_nth(0, Dm), al_nth(1, Dm), al_nth(2, Dm), Ct, Cf, true)
+    end,
+    Na = case (Dir =:= nil orelse Dir =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_mmt_i32(Ct, al_wrap((D - 1)), true, Lp, Iv, Fx)
+    end,
+    Nb = case (Na =:= nil orelse Na =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_mmt_i32(Cf, al_wrap((D - 1)), true, Lp, Iv, Fx)
+    end,
+    case (Nb =:= nil orelse Nb =:= []) of
+        true -> nil;
+        false -> [mm, al_car(Dir), Na, Nb]
     end.
 
 %% Alien semantics helpers
