@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -3105,6 +3106,58 @@ def xa_be_x64_avx_fn_prescan(xs, seen, has_back):
         else:
             return xa_be_x64_avx_fn_prescan(tail(xs), seen, has_back)
 
+# True when normalized rep string `rep` lives in an XMM/YMM register (`'fp` or `'simd`).
+# local
+def xa_be_x64_avx_xmm_rep_p(rep):
+    if (rep is None):
+        return None
+    else:
+        rk = xa_air_ra_rep_kind(rep)
+        return (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd")))
+
+# True when any entry in rep vector `v[i..n)` lives in an XMM/YMM register.
+# local
+def xa_be_x64_avx_vrep_vec_xmm_p(v, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy(xa_be_x64_avx_xmm_rep_p(al_vec_ref(v, i))):
+        return True
+    else:
+        return xa_be_x64_avx_vrep_vec_xmm_p(v, al_wrap((i + 1)), n)
+
+# True when any key in `ks` maps to an XMM/YMM rep in `m`.
+# local
+def xa_be_x64_avx_vrep_map_xmm_p(m, ks):
+    if (ks is None):
+        return None
+    elif al_truthy(xa_be_x64_avx_xmm_rep_p(m.get(head(ks)))):
+        return True
+    else:
+        return xa_be_x64_avx_vrep_map_xmm_p(m, tail(ks))
+
+# True when any return type in `rets` lives in an XMM/YMM register.
+# local
+def xa_be_x64_avx_rets_xmm_p(rets):
+    if (rets is None):
+        return None
+    elif al_truthy(xa_be_x64_avx_xmm_rep_p(xa_air_ra_norm_rep(head(rets)))):
+        return True
+    else:
+        return xa_be_x64_avx_rets_xmm_p(tail(rets))
+
+# True when `air-fn` or `fr` carries any FP/SIMD parameter, return, or vreg that could stay live in XMM with zero XMM ops.
+# local
+def xa_be_x64_avx_fn_has_xmm_p(air_fn, fr):
+    vm = (None if (fr is None) else xa_be_x64_fr_vrep_m(fr))
+    return (
+        True
+        if (tail(xa_be_x64_count_params_kinds(xa_air_fn_params(air_fn), 0, 0)) > 0)
+        else al_or(
+            xa_be_x64_avx_rets_xmm_p(xa_air_fn_rets(air_fn)),
+            lambda: (None if (vm is None) else (xa_be_x64_avx_vrep_vec_xmm_p(vm, 0, al_len(vm)) if vecp(vm) else xa_be_x64_avx_vrep_map_xmm_p(vm, map_keys(vm))))
+        )
+    )
+
 # True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
 def xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod):
     if ((ir is None) or
@@ -3113,6 +3166,7 @@ def xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod):
         al_truthy(xa_cmod_sandbox_p(cmod)) or
         al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))) or
         al_truthy(xa_be_x64_fr_has_simd(fr)) or
+        al_truthy(xa_be_x64_avx_fn_has_xmm_p(air_fn, fr)) or
         al_truthy(xa_dws_ir_marked_p(ir))):
         return None
     else:

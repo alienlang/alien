@@ -5706,26 +5706,28 @@ func xaBeX64AvxBuildLoop(lHdr any, latch any, plan any, origRev any, entryLive a
 	}
 }
 
-// Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward).
-// local
-func xaBeX64AvxExitLive(revBody any, live any, lHdr any, lblToBid any, liveInM any, retMask any) any {
-	if (revBody == nil) {
+// Compute live-mask right after the exact backedge `jcc` at `skip-n` instructions from the end of `rev-body`
+// (fails closed with -1 if `skip-n < 0` or `rev-body` does not land on `jcc`, so a later backedge to the same header
+// inside the same `lv-split` block can never mask live uses between the first and second backedges).
+func xaBeX64AvxExitLive(revBody any, skipN any, live any, jcc any, lblToBid any, liveInM any, retMask any) any {
+	if ((revBody == nil) || (skipN < 0)) {
 		return -1
-	} else {
-		ins := alHead(revBody)
-		op := alHead(ins)
-		if (((op == 5) || (op == 6)) && alEqual(nth(2, ins), lHdr)) {
+	} else if (skipN == 0) {
+		if alEqual(alHead(revBody), jcc) {
 			return live
 		} else {
-			return xaBeX64AvxExitLive(
-				alTail(revBody),
-				xaBeX64LvStep(ins, live, lblToBid, liveInM, nil, retMask),
-				lHdr,
-				lblToBid,
-				liveInM,
-				retMask,
-			)
+			return -1
 		}
+	} else {
+		return xaBeX64AvxExitLive(
+			alTail(revBody),
+			alWrap((skipN - 1)),
+			xaBeX64LvStep(alHead(revBody), live, lblToBid, liveInM, nil, retMask),
+			jcc,
+			lblToBid,
+			liveInM,
+			retMask,
+		)
 	}
 }
 
@@ -5890,7 +5892,15 @@ func xaBeX64AvxRewriteIr(xs any, irAll any, prevLblP any, blks any, nb any, lblT
 				ftLive := func() any { if (ftRaw == nil) { return 0 }; return ftRaw }()
 				entRaw := xaBeX64LvGet(liveInM, bid)
 				entryLive := func() any { if (entRaw == nil) { return 131071 }; return entRaw }()
-				exitLive := xaBeX64AvxExitLive(alVecRef(blk, 2), ftLive, lh, lblToBid, liveInM, retMask)
+				exitLive := xaBeX64AvxExitLive(
+					alVecRef(blk, 2),
+					alWrap((xaListLen(alVecRef(blk, 2)) - xaListLen(origRev))),
+					ftLive,
+					alHead(origRev),
+					lblToBid,
+					liveInM,
+					retMask,
+				)
 				latch := func() any { if (exitLive < 0) { return nil }; return xaBeX64AvxMatchLatch(alTail(origRev), alHead(origRev)) }()
 				plan := func() any { if (latch == nil) { return nil }; return xaBeX64AvxAnalyze(latch, exitLive) }()
 				built := func() any {

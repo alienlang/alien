@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 98 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3757,6 +3757,30 @@ func xaBeX64NoopTmpsaveSelftest() any {
 		return true
 	} else {
 		panic("x64 noop-tmpsave selftest failed")
+	}
+}
+
+// Verify `xa-be-x64-avx-exit-live` steps to the exact first backedge in a multi-backedge block and fails closed on mismatch.
+func xaBeX64AvxExitLiveSelftest() any {
+	rev := []any{
+		[]any{21},
+		[]any{5, "g", 9},
+		[]any{12, 7, 1},
+		[]any{4, 6, 0},
+		[]any{23, 0, 6},
+		[]any{5, "l", 9},
+		[]any{10, 3, 8000},
+		[]any{11, 3, 8},
+	}
+	l2b := alPut(map[any]any{}, 9, 0)
+	lim := i64VecMake(1, 1)
+	el := xaBeX64AvxExitLive(rev, 5, 1, []any{5, "l", 9}, l2b, lim, 1)
+	mis := xaBeX64AvxExitLive(rev, 1, 1, []any{5, "l", 9}, l2b, lim, 1)
+	neg := xaBeX64AvxExitLive(rev, -1, 1, []any{5, "l", 9}, l2b, lim, 1)
+	if ((!((el & 64) == 0)) && (!((el & 128) == 0)) && (mis == -1) && (neg == -1)) {
+		return true
+	} else {
+		panic("x64 avx-exit-live selftest failed")
 	}
 }
 

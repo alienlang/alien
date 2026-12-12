@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 152 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9, xa_be_x64_peep_cold_clobs/3, xa_be_x64_peep_kill_mask/3, xa_be_x64_trap_call_only_p/1, xa_be_x64_peep_keep_call_trap/2, xa_be_x64_avx_v256_bin/4, xa_be_x64_avx_sc_bin/3, xa_be_x64_avx_v256_bcast/3, xa_be_x64_avx_v256_bcast_imm/4, xa_be_x64_avx_aff_half/1, xa_be_x64_avx_step2/5, xa_be_x64_avx_scale_y/3, xa_be_x64_avx_fn_ok_p/4, xa_be_x64_avx_match_latch/2, xa_be_x64_avx_aff_comb/3, xa_be_x64_avx_analyze/2, xa_be_x64_lf_count_refs/3, xa_be_x64_lf_analyze/5, xa_be_x64_chk_avx2_int_ok/2]).
 
@@ -3931,6 +3931,72 @@ xa_be_x64_avx_fn_prescan(Xs, Seen, HasBack) ->
             end
     end.
 
+%% True when normalized rep string `rep` lives in an XMM/YMM register (`'fp` or `'simd`).
+% local
+xa_be_x64_avx_xmm_rep_p(Rep) ->
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> nil;
+        false ->
+            Rk = xa_air_ra_rep_kind(Rep),
+            ((Rk =:= fp) orelse (Rk =:= simd))
+    end.
+
+%% True when any entry in rep vector `v[i..n)` lives in an XMM/YMM register.
+% local
+xa_be_x64_avx_vrep_vec_xmm_p(V, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_avx_xmm_rep_p(al_at(V, I))) of
+            true -> true;
+            false -> xa_be_x64_avx_vrep_vec_xmm_p(V, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% True when any key in `ks` maps to an XMM/YMM rep in `m`.
+% local
+xa_be_x64_avx_vrep_map_xmm_p(M, Ks) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_avx_xmm_rep_p(maps:get(al_car(Ks), M, nil))) of
+            true -> true;
+            false -> xa_be_x64_avx_vrep_map_xmm_p(M, al_cdr(Ks))
+        end
+    end.
+
+%% True when any return type in `rets` lives in an XMM/YMM register.
+% local
+xa_be_x64_avx_rets_xmm_p(Rets) ->
+    case (Rets =:= nil orelse Rets =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_avx_xmm_rep_p(xa_air_ra_norm_rep(al_car(Rets)))) of
+            true -> true;
+            false -> xa_be_x64_avx_rets_xmm_p(al_cdr(Rets))
+        end
+    end.
+
+%% True when `air-fn` or `fr` carries any FP/SIMD parameter, return, or vreg that could stay live in XMM with zero XMM ops.
+% local
+xa_be_x64_avx_fn_has_xmm_p(AirFn, Fr) ->
+    Vm = case (Fr =:= nil orelse Fr =:= []) of
+        true -> nil;
+        false -> xa_be_x64_fr_vrep_m(Fr)
+    end,
+    case (al_cdr(xa_be_x64_count_params_kinds(xa_air_fn_params(AirFn), 0, 0)) > 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_be_x64_avx_rets_xmm_p(xa_air_fn_rets(AirFn)) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Vm =:= nil orelse Vm =:= []) of
+                        true -> nil;
+                        false -> case (is_tuple(Vm) andalso element(1, Vm) =:= al_vec) of
+                            true -> xa_be_x64_avx_vrep_vec_xmm_p(Vm, 0, al_len(Vm));
+                            false -> xa_be_x64_avx_vrep_map_xmm_p(Vm, maps:keys(Vm))
+                        end
+                    end
+            end
+    end.
+
 %% True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
 xa_be_x64_avx_fn_ok_p(Ir, AirFn, Fr, Cmod) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse
@@ -3939,6 +4005,7 @@ xa_be_x64_avx_fn_ok_p(Ir, AirFn, Fr, Cmod) ->
         al_truthy(xa_cmod_sandbox_p(Cmod)) orelse
         al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod))) orelse
         al_truthy(xa_be_x64_fr_has_simd(Fr)) orelse
+        al_truthy(xa_be_x64_avx_fn_has_xmm_p(AirFn, Fr)) orelse
         al_truthy(xa_dws_ir_marked_p(Ir))) of
         true -> nil;
         false ->
