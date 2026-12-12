@@ -2128,6 +2128,7 @@
     ((equal hn "sys-wall-seconds") (list 0 0  "rt_b_sys_wall_seconds" "io"))
     ((equal hn "sys-random-bytes") (list 1 1  "rt_b_sys_random_bytes" "fs-ro"))
     ((equal hn "secret-slot-random") (list 1 1 "rt_b_secret_slot_random" "fs-ro"))
+    ((equal hn "secret-slot-from-ffi") (list 2 2 "rt_b_secret_slot_from_ffi" "ffi"))
     ((equal hn "sys-fd-read-ptr")  (list 3 3  "rt_b_sys_fd_read_ptr" "io+ffi"))
     ((equal hn "sys-fd-read-exact-ptr") (list 3 3 "rt_b_sys_fd_read_exact_ptr" "io+ffi"))
     ((equal hn "sys-fd-write-ptr") (list 3 3  "rt_b_sys_fd_write_ptr" "io+ffi"))

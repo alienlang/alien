@@ -265,6 +265,7 @@ AdmStatus adm_store_handle_flush_file(AdmStoreHandle *h, const char *fname);
 AdmStatus adm_store_handle_close_file(AdmStoreHandle *h, const char *fname);
 AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
                                                const uint8_t *slot_bytes, size_t len);
+void adm_store_handle_set_active_log(AdmStoreHandle *h, uint64_t log_seq);
 AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname);
 AdmStatus adm_store_handle_list_engine_files(AdmStoreHandle *h, char names[][64], size_t cap, size_t *out_count);
 uint32_t adm_store_handle_open_fd_count(const AdmStoreHandle *h);
