@@ -2,7 +2,7 @@
 ;;; LEAN_MODULES appends this file after the tools/lean/ shards in build/xa_lean_all.aln.
 
 ;; Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
-(def- xal-st-cpus () -> i64 (!fs-ro !exec)
+(def- xal-st-cpus () -> i64 (!fs-ro !exec !try)
   (if (not (xal-executable-p "/usr/bin/nproc"))
     1
     (let* ((ex (sys-exec (list "/bin/sh" "-c" "unset OMP_NUM_THREADS OMP_THREAD_LIMIT; exec /usr/bin/nproc") ""))

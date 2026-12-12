@@ -2030,10 +2030,31 @@
       1.5
       (xae-make-env-ct))))
 
+;; Verifies xae-cli-eval-file rejects FIFO/ELOOP without hanging or trapping and handles f64 xa-cli-main returns cleanly.
+(def- xae-parity-cli-eval-file-hardening () -> bool (!io !fs !net !exec !actors !jit !try)
+  (let* ((mk (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d /tmp/xae_cli_st.XXXXXXXX") ""))
+         (raw-td (if (fx= (nth 0 mk) 0) (nth 1 mk) ""))
+         (td (if (and (fx> (len raw-td) 0) (fx= (at raw-td (fx- (len raw-td) 1)) 10))
+               (sub raw-td 0 (fx- (len raw-td) 1)) raw-td)))
+    (if (fx= (len td) 0)
+      nil
+      (let* ((fifo (cat td "/in.fifo"))
+             (la (cat td "/loop_a"))
+             (lb (cat td "/loop_b"))
+             (f64p (cat td "/f64_main.aln"))
+             (_ (write-file f64p "(def xa-cli-main () 1.5)\n"))
+             (_s (sys-exec (list "/bin/sh" "-c" "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"" "_" fifo la lb) ""))
+             (rc-fifo (xae-cli-eval-file fifo "main" nil nil nil))
+             (rc-loop (xae-cli-eval-file la "main" nil nil nil))
+             (rc-f64 (xae-cli-eval-file f64p "main" nil nil nil))
+             (_cl (sys-exec (list "/bin/rm" "-rf" "--" td) "")))
+        (and (fx= rc-fifo 1) (fx= rc-loop 1) (fx= rc-f64 0))))))
+
 ;; Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
 ;; typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
 (def xae-parity-t7-types () (!io !fs !net !exec !actors !jit !try)
   (and
+    (xae-parity-cli-eval-file-hardening)
     (xae-parity-t7-types-nullable-tuple-future)
     (xae-parity-t7-types-effects)
     (xae-parity-t7-types-typed-binders)
