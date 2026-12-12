@@ -9991,7 +9991,16 @@ function xaAirRtW1dPvecHash() {
           [sym("mask"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 16n]],
           [sym("salt"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 24n]],
           [sym("used"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 32n]],
-          [sym("lim"), sym("i64"), [sym("+"), [sym("shr"), sym("mask"), 1n], 1n]]
+          [
+            sym("lim"),
+            sym("i64"),
+            [
+              sym("if"),
+              [sym("=="), sym("mask"), 33554431n],
+              [sym("+"), sym("mask"), 2n],
+              [sym("+"), [sym("shr"), sym("mask"), 1n], 1n]
+            ]
+          ]
         ],
         [
           sym("while"),
@@ -10167,6 +10176,7 @@ function xaAirRtW1dPvecHash() {
                   [
                     sym("and"),
                     [sym("<"), sym("j"), sym("ns")],
+                    [sym("<"), sym("cap"), 33554432n],
                     [sym(">="), [sym("shl"), sym("used"), 1n], sym("cap")]
                   ],
                   [
@@ -10177,7 +10187,11 @@ function xaAirRtW1dPvecHash() {
                         sym("i64"),
                         [
                           sym("if"),
-                          [sym(">"), [sym("udiv"), [sym("*"), sym("used"), sym("ns")], sym("j")], sym("cap")],
+                          [
+                            sym("and"),
+                            [sym("<"), sym("cap"), 16777216n],
+                            [sym(">"), [sym("udiv"), [sym("*"), sym("used"), sym("ns")], sym("j")], sym("cap")]
+                          ],
                           [sym("shl"), sym("cap"), 2n],
                           [sym("shl"), sym("cap"), 1n]
                         ]
@@ -10288,7 +10302,16 @@ function xaAirRtW1dPvecHashSum() {
           [sym("mask"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 8n]],
           [sym("salt"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 16n]],
           [sym("used"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 24n]],
-          [sym("lim"), sym("i64"), [sym("+"), [sym("shr"), sym("mask"), 1n], 1n]]
+          [
+            sym("lim"),
+            sym("i64"),
+            [
+              sym("if"),
+              [sym("=="), sym("mask"), 33554431n],
+              [sym("+"), sym("mask"), 2n],
+              [sym("+"), [sym("shr"), sym("mask"), 1n], 1n]
+            ]
+          ]
         ],
         [
           sym("while"),
@@ -10530,6 +10553,7 @@ function xaAirRtW1dPvecHashSum() {
                       [
                         sym("and"),
                         [sym("<"), sym("i"), sym("hi")],
+                        [sym("<"), sym("cap"), 33554432n],
                         [sym(">="), [sym("shl"), sym("used"), 1n], sym("cap")]
                       ],
                       [
@@ -10541,9 +10565,13 @@ function xaAirRtW1dPvecHashSum() {
                             [
                               sym("if"),
                               [
-                                sym(">"),
-                                [sym("udiv"), [sym("*"), sym("used"), sym("n")], [sym("-"), sym("i"), sym("lo")]],
-                                sym("cap")
+                                sym("and"),
+                                [sym("<"), sym("cap"), 16777216n],
+                                [
+                                  sym(">"),
+                                  [sym("udiv"), [sym("*"), sym("used"), sym("n")], [sym("-"), sym("i"), sym("lo")]],
+                                  sym("cap")
+                                ]
                               ],
                               [sym("shl"), sym("cap"), 2n],
                               [sym("shl"), sym("cap"), 1n]

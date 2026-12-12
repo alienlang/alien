@@ -302,18 +302,26 @@ def xa_air_rt_w1f_fd_pread_routine():
                     ]
                 ],
                 [
-                    sym("let"),
-                    [[sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2]]],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("oo")], 8, sym("done")],
+                    sym("if"),
+                    [sym("<"), sym("done"), sym("rlen")],
                     [
-                        sym("store"),
-                        sym("i8"),
-                        [sym("i64->ptr"), [sym("+"), sym("oo"), 16]],
-                        sym("done"),
-                        [sym("trunc"), sym("i8"), 0]
-                    ],
-                    [sym("ret"), sym("out")]
-                ]
+                        sym("if"),
+                        [sym("=="), sym("done"), 0],
+                        [sym("ret"), [sym("data"), "rt_d_empty"]],
+                        [
+                            sym("let"),
+                            [[sym("shrunk"), sym("val"), [sym("call"), "rt_str_alloc", sym("done")]]],
+                            [
+                                sym("memcpy"),
+                                [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("shrunk")], 2], 16]],
+                                [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]],
+                                sym("done")
+                            ],
+                            [sym("ret"), sym("shrunk")]
+                        ]
+                    ]
+                ],
+                [sym("ret"), sym("out")]
             ]
         ]
     ]
@@ -538,13 +546,46 @@ def xa_air_rt_w1f_fd_pread_u8_routine():
                     ]
                 ],
                 [
-                    sym("store"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("u8v")], 5]],
-                    8,
-                    sym("done")
-                ],
-                [sym("ret"), sym("u8v")]
+                    sym("let*"),
+                    [
+                        [sym("obj0"), sym("i64"), [sym("-"), [sym("val->i64"), sym("u8v")], 5]],
+                        [sym("totb"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), 16, sym("done")], 7], -8]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("!="),
+                            sym("totb"),
+                            [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj0")], 0], 8]
+                        ],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+                                [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+                            ],
+                            [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 248]],
+                            [sym("store"), sym("i64"), sym("pp"), 8, sym("done")],
+                            [
+                                sym("if"),
+                                [sym(">"), sym("done"), 0],
+                                [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), sym("pp"), [sym("-"), sym("totb"), 8], 0],
+                                    [
+                                        sym("memcpy"),
+                                        [sym("i64->ptr"), [sym("+"), sym("p"), 16]],
+                                        [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("u8v")], 5], 16]],
+                                        sym("done")
+                                    ]
+                                ]
+                            ],
+                            [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
+                        ]
+                    ],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("obj0")], 8, sym("done")],
+                    [sym("ret"), sym("u8v")]
+                ]
             ]
         ]
     ]
@@ -3052,7 +3093,7 @@ def xa_air_rt_w1f_u8_set_word_routine():
                                             sym("i64"),
                                             [sym("i64->ptr"), sym("obj")],
                                             0,
-                                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0], -5]
+                                            [sym("or"), [sym("shl"), sym("total"), 8], 248]
                                         ]
                                     ]
                                 ]
@@ -3874,7 +3915,7 @@ def xa_air_rt_w1f_u8_copy_slow_routine():
                         sym("i64"),
                         [sym("i64->ptr"), sym("obj")],
                         0,
-                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dsrc")], 0], -5]
+                        [sym("or"), [sym("shl"), sym("total"), 8], 248]
                     ],
                     [
                         sym("memcpy"),
@@ -4492,7 +4533,7 @@ def xa_air_rt_w1f_u8_fill_routine():
                                     sym("i64"),
                                     [sym("i64->ptr"), sym("obj")],
                                     0,
-                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dsrc")], 0], -5]
+                                    [sym("or"), [sym("shl"), sym("total"), 8], 248]
                                 ]
                             ]
                         ]

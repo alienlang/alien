@@ -2013,6 +2013,72 @@ fun xaAirRtW1uPreadImplRoutine(): Any? {
                                             )
                                         ),
                                         listOf("if", listOf("!=", "use_mm", 0L), listOf("sys-void", "munmap", "mm_ptr", 24576L)),
+                                        listOf(
+                                            "let",
+                                            listOf(listOf("si", "i64", 0L)),
+                                            listOf(
+                                                "while",
+                                                listOf("<", "si", "ln"),
+                                                listOf(
+                                                    "let*",
+                                                    listOf(
+                                                        listOf("out_p3", "i64", listOf("+", listOf("-", listOf("val->i64", "out_v"), 5L), 16L)),
+                                                        listOf(
+                                                            "u8v3",
+                                                            "val",
+                                                            listOf("load", "val", listOf("i64->ptr", "out_p3"), listOf("*", "si", 8L))
+                                                        ),
+                                                        listOf("obj3", "i64", listOf("-", listOf("val->i64", "u8v3"), 5L)),
+                                                        listOf("act", "i64", listOf("load", "i64", listOf("i64->ptr", "obj3"), 8L)),
+                                                        listOf("totb", "i64", listOf("and", listOf("+", listOf("+", 16L, "act"), 7L), -8L))
+                                                    ),
+                                                    listOf(
+                                                        "if",
+                                                        listOf("!=", "totb", listOf("shr", listOf("load", "i64", listOf("i64->ptr", "obj3"), 0L), 8L)),
+                                                        listOf(
+                                                            "let*",
+                                                            listOf(
+                                                                listOf("p", "i64", listOf("call", "rt_alloc", "totb")),
+                                                                listOf("pp", "ptr", listOf("i64->ptr", "p"))
+                                                            ),
+                                                            listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "totb", 8L), 248L)),
+                                                            listOf("store", "i64", "pp", 8L, "act"),
+                                                            listOf(
+                                                                "if",
+                                                                listOf(">", "act", 0L),
+                                                                listOf(
+                                                                    "progn",
+                                                                    listOf("store", "i64", "pp", listOf("-", "totb", 8L), 0L),
+                                                                    listOf(
+                                                                        "memcpy",
+                                                                        listOf("i64->ptr", listOf("+", "p", 16L)),
+                                                                        listOf("i64->ptr", listOf("+", listOf("-", listOf("val->i64", "u8v3"), 5L), 16L)),
+                                                                        "act"
+                                                                    )
+                                                                )
+                                                            ),
+                                                            listOf(
+                                                                "let",
+                                                                listOf(
+                                                                    listOf("nv", "val", listOf("i64->val", listOf("or", "p", 5L))),
+                                                                    listOf(
+                                                                        "slot_addr",
+                                                                        "i64",
+                                                                        listOf(
+                                                                            "+",
+                                                                            listOf("+", listOf("-", listOf("val->i64", "out_v"), 5L), 16L),
+                                                                            listOf("*", "si", 8L)
+                                                                        )
+                                                                    )
+                                                                ),
+                                                                listOf("call-void", "rt_rem_slot", "slot_addr", listOf("val->i64", "nv"))
+                                                            )
+                                                        )
+                                                    )
+                                                ),
+                                                listOf("set!", "si", listOf("+", "si", 1L))
+                                            )
+                                        ),
                                         listOf("ret", "out_v")
                                     )
                                 )
