@@ -54,7 +54,7 @@ enum {
 #define RT_FP8_LT_MAX_STREAMS     32
 #define RT_FP8_LT_MAX_EXT_GRAPHS  16
 #define RT_FP8_LT_GRAPH_RESERVES  4
-#define RT_FP8_LT_HEURISTIC_MAX   32
+#define RT_FP8_LT_HEURISTIC_MAX   64
 #define RT_FP8_LT_TUNE_BUDGET_NS  UINT64_C(500000000)
 #define RT_FP8_LT_OUTER_VEC_VER   120900u
 
@@ -2110,8 +2110,8 @@ typedef struct {
     RtFp8CacheKey key;
     RtLtOp op;
     RtLtLayout la, lb, lc, ld;
-    RtLtAlgo algo, no_ws_algo;
-    size_t ws_bytes;
+    RtLtAlgo algo, no_ws_algo, det_algo;
+    size_t ws_bytes, det_ws_bytes;
     bool valid, has_no_ws, tuned;
 } RtFp8CacheEntry;
 
@@ -2825,6 +2825,8 @@ static inline RtFp8CacheEntry *rt_fp8_cache_lookup_or_prepare(RtState *st, RtFp8
         f.key = *key;
         f.valid = false;
     } else {
+        f.det_algo = f.algo;
+        f.det_ws_bytes = f.ws_bytes;
         f.valid = true;
     }
     f.used = ++eng->cache_clock;
@@ -3037,16 +3039,26 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
     }
     if (first_i >= 0) {
         /* Hybrid accuracy/TDP sweep:
-         *  - <= 5e11 FLOPs (e.g. 4096^3): light 3-rep pre-warm + fast 1-probe screen + median of 3 batched
-         *    timings (16 reps -> ~2 ms total, zero jitter & zero TDP droop).
-         *  - > 5e11 FLOPs (8192^3 / 8192x28672): ultra-lean 1 warmup + 1 timed launch per candidate (~4-12 ms
-         *    total) so high-power Blackwell GPUs stay cool while picking faster persistent kernels. */
+         *  - <= 5e11 FLOPs (e.g. 4096^3): 10-rep pre-warm + 1+6 batched screen + top-4 head-to-head median of 3
+         *    batched timings (16 reps, always including first_i, replacing first_i only on >= 0.4% gain when
+         *    first_i records a valid positive median; falls back to fastest valid finalist if first_i fails).
+         *  - > 5e11 FLOPs (8192^3 / 8192x28672): 1+1 screen + top-4 head-to-head median of 3 (always including
+         *    first_i, replacing first_i only on >= 0.3% gain when first_i records a valid positive median) so
+         *    Blackwell GPUs stay cool while picking faster kernels. */
         uint64_t deadline = rt_fp8_now_ns() + RT_FP8_LT_TUNE_BUDGET_NS;
         int best_i = first_i;
         float best_ms = 1e30f;
+        float first_ms = 1e30f;
+        int top_i[4] = {first_i, -1, -1, -1};
+        float top_ms[4] = {1e30f, 1e30f, 1e30f, 1e30f};
+        int n_top = 0;
         if (flops <= 5.0e11) {
+            /* Sub-ms shapes (e.g. 4096^3): pre-warm GPU clocks/L2 with 10 launches, then screen
+             * all candidates (1+6 batched) to find top-4 finalists, then run head-to-head median-of-3
+             * (16 batched reps) ALWAYS including first_i, replacing first_i only on >= 0.4% gain (0.996x)
+             * when first_i records a valid positive median. */
             void *ws0 = hs[first_i].workspace_size ? eager_ws : NULL;
-            for (int pw = 0; pw < 3; ++pw) {
+            for (int pw = 0; pw < 10; ++pw) {
                 (void)lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
                                  (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
                                  (void *)(uintptr_t)tune_d, hit->ld, &hs[first_i].algo, ws0,
@@ -3065,22 +3077,46 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                                (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
                                stream) != CUBLAS_STATUS_SUCCESS)
                     continue;
-                if (best_ms < 1e20f) {
-                    float p_ms = 0.0f;
-                    bool ok_p = (st->cu.cuEventRecord(eng->ev_start, stream) == CUDA_SUCCESS);
-                    for (int rr = 0; ok_p && rr < probe_rep; ++rr) {
-                        if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                                       (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                                       (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
-                                       stream) != CUBLAS_STATUS_SUCCESS)
-                            ok_p = false;
-                    }
-                    if (!ok_p || st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
-                        st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
-                        st->cu.cuEventElapsedTime(&p_ms, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS)
-                        continue;
-                    if ((p_ms / (float)probe_rep) > best_ms * 1.20f) continue;
+                float p_ms = 0.0f;
+                bool ok_p = (st->cu.cuEventRecord(eng->ev_start, stream) == CUDA_SUCCESS);
+                for (int rr = 0; ok_p && rr < probe_rep; ++rr) {
+                    if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
+                                   (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
+                                   (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
+                                   stream) != CUBLAS_STATUS_SUCCESS)
+                        ok_p = false;
                 }
+                if (!ok_p || st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
+                    st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
+                    st->cu.cuEventElapsedTime(&p_ms, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS || p_ms <= 0.0f)
+                    continue;
+                float ms = p_ms / (float)probe_rep;
+                if (n_top < 4 || ms < top_ms[n_top - 1]) {
+                    int pos = n_top < 4 ? n_top++ : 3;
+                    while (pos > 0 && ms < top_ms[pos - 1]) {
+                        top_ms[pos] = top_ms[pos - 1];
+                        top_i[pos] = top_i[pos - 1];
+                        --pos;
+                    }
+                    top_ms[pos] = ms;
+                    top_i[pos] = i;
+                }
+            }
+            bool has_first = false;
+            for (int k = 0; k < n_top; ++k) if (top_i[k] == first_i) has_first = true;
+            if (!has_first) {
+                if (n_top < 4) top_i[n_top++] = first_i;
+                else top_i[3] = first_i;
+            }
+            for (int k = 0; k < n_top; ++k) {
+                int ci = top_i[k];
+                if (ci < 0) continue;
+                void *ws = hs[ci].workspace_size ? eager_ws : NULL;
+                if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
+                               (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
+                               (void *)(uintptr_t)tune_d, hit->ld, &hs[ci].algo, ws, hs[ci].workspace_size,
+                               stream) != CUBLAS_STATUS_SUCCESS)
+                    continue;
                 float ms_s[3];
                 bool ok_c = true;
                 for (int s = 0; ok_c && s < 3; ++s) {
@@ -3088,7 +3124,7 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                     for (int rr = 0; rr < n_rep; ++rr) {
                         if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
                                        (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                                       (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
+                                       (void *)(uintptr_t)tune_d, hit->ld, &hs[ci].algo, ws, hs[ci].workspace_size,
                                        stream) != CUBLAS_STATUS_SUCCESS) {
                             ok_c = false; break;
                         }
@@ -3104,16 +3140,18 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                 if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
                 if (ms_s[1] > ms_s[2]) { float t = ms_s[1]; ms_s[1] = ms_s[2]; ms_s[2] = t; }
                 if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                if (ms_s[1] > 0.0f && ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = i; }
+                if (ci == first_i && ms_s[1] > 0.0f) first_ms = ms_s[1];
+                if (ms_s[1] > 0.0f && ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = ci; }
+            }
+            if (best_i != first_i && first_ms < 1e29f && !(best_ms < first_ms * 0.996f)) {
+                best_i = first_i;
             }
         } else {
             /* Two-pass low-TDP sweep for > 5e11 FLOPs:
              *  Pass 1: 1 warmup + 1 timed screen across candidates, tracking the top-4 finalists.
-             *  Pass 2: head-to-head median-of-3 on only the top-4 finalists in matched thermal state
-             *          (eliminates single-sample clock-blip mispicks with < 5 ms extra GPU time). */
-            int top_i[4] = {first_i, -1, -1, -1};
-            float top_ms[4] = {1e30f, 1e30f, 1e30f, 1e30f};
-            int n_top = 0;
+             *  Pass 2: head-to-head median-of-3 on top-4 finalists (always including first_i) in
+             *          matched thermal state, replacing first_i only on >= 0.3% gain (0.997x) when
+             *          first_i records a valid positive median. */
             for (int i = first_i; i < cnt; ++i) {
                 if (hs[i].state != CUBLAS_STATUS_SUCCESS || hs[i].workspace_size > RT_FP8_LT_WORKSPACE_BYTES) continue;
                 if (hs[i].workspace_size && !eager_ws) continue;
@@ -3146,6 +3184,12 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                     top_i[pos] = i;
                 }
             }
+            bool has_first = false;
+            for (int k = 0; k < n_top; ++k) if (top_i[k] == first_i) has_first = true;
+            if (!has_first) {
+                if (n_top < 4) top_i[n_top++] = first_i;
+                else top_i[3] = first_i;
+            }
             for (int k = 0; k < n_top; ++k) {
                 int ci = top_i[k];
                 if (ci < 0) continue;
@@ -3173,7 +3217,11 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                 if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
                 if (ms_s[1] > ms_s[2]) { float t = ms_s[1]; ms_s[1] = ms_s[2]; ms_s[2] = t; }
                 if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                if (ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = ci; }
+                if (ci == first_i && ms_s[1] > 0.0f) first_ms = ms_s[1];
+                if (ms_s[1] > 0.0f && ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = ci; }
+            }
+            if (best_i != first_i && first_ms < 1e29f && !(best_ms < first_ms * 0.997f)) {
+                best_i = first_i;
             }
         }
         if (best_i >= 0) {
@@ -3250,8 +3298,8 @@ static inline bool rt_fp8_bind_and_run_lt(RtState *st, RtFp8LtEngine *eng, CUstr
         rt_fp8_tune_entry(st, eng, stream, slot, hit, lt_a_ptr, lt_b_ptr, alpha);
     }
 
-    const RtLtAlgo *algo = &hit->algo;
-    size_t ws_bytes = hit->ws_bytes;
+    const RtLtAlgo *algo = st->deterministic ? &hit->det_algo : &hit->algo;
+    size_t ws_bytes = st->deterministic ? hit->det_ws_bytes : hit->ws_bytes;
     CUdeviceptr ws_ptr = 0;
     if (ws_bytes > 0) {
         ws_ptr = rt_fp8_pick_workspace(st, eng, slot, capturing, ext_capture_id);

@@ -29,6 +29,7 @@
         (cons "rt_cuda_nvfp4.h" 2555904)
         (cons "rt_cuda_serve_ext.h" 1769472)
         (cons "rt_cuda_flash_fa4_sm100.h" 2097152)
+        (cons "rt_cuda_flash_fa4_cg2_sm100.h" 524288)
         (cons "rt_cuda_mxfp4.h" 1310720)
         (cons "rt_cublaslt_fp4.h" 524288)
         (cons "rt_cublaslt_fp8.h" 196608)
