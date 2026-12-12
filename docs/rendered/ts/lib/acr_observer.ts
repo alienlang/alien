@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 112 fns, 15 structs | 60 effectful]
-// effects: spawn=2
+// [Alien pure view (ts) | 111 fns, 16 structs | 62 effectful]
+// effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -45,11 +45,6 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
-function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
-  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
-  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
-  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
-}
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
@@ -79,7 +74,7 @@ import * as sup from "./acr_supervisor";
 import { queryparamres, qpmissing, qpfound, qpduplicate, parseNonnegI64, parsePosI64, constTimeEqP, originLoopbackSyntaxP, allowedOriginP, hostHeaderOkP, parseUniqueQueryParam, jsonStr, htmlEscapeStr, jsonEscapeStr, bytesToHex } from "./acr_observer_http";
 
 export namespace acr_observer {
-  // export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
+  // export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obstargetdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
 
   /**
    * Configuration options for an ACR observer instance.
@@ -93,20 +88,23 @@ export namespace acr_observer {
     readonly readTimeoutMs: bigint;
   }
 
-  /**
-   * Opaque message marker for user-registered actors: the observer only monitors
-   * and optionally sends exit signals to observed handles, never mailbox messages.
-   */
-  export type ObsTargetMsg = { tag: "ObsTargetOpaque" };
-  export function ObsTargetOpaque(): ObsTargetMsg { return { tag: "ObsTargetOpaque" }; }
+  /** Canonical string identity "#<pid:<node>.<local>>" for observed actors and supervisors. */
+  export type ObsPidKey = string;
 
-  /** Typed actor handle stored for observed actors and supervisors. */
-  export type ObsTargetPid = Pid<ObsTargetMsg>;
+  /** Control messages sent from the observer engine to a typed per-target watch/kill proxy actor. */
+  export type ObsProxyCmd = { tag: "ObsProxyArm"; engine: Pid<ObsCmd> } | { tag: "ObsProxyKill" } | { tag: "ObsProxyStop" };
+  export function ObsProxyArm(engine: Pid<ObsCmd>): ObsProxyCmd { return { tag: "ObsProxyArm", engine }; }
+  export function ObsProxyKill(): ObsProxyCmd { return { tag: "ObsProxyKill" }; }
+  export function ObsProxyStop(): ObsProxyCmd { return { tag: "ObsProxyStop" }; }
+
+  /** One-shot readiness ack sent by a newly spawned proxy once its monitor on target is installed. */
+  export type ObsProxyAck = { tag: "ObsProxyReady"; proxy: Pid<ObsProxyCmd> };
+  export function ObsProxyReady(proxy: Pid<ObsProxyCmd>): ObsProxyAck { return { tag: "ObsProxyReady", proxy }; }
 
   /** Snapshot record for a tracked actor in the observer registry. */
   export interface ObsProcess {
     readonly id: bigint;
-    readonly pid: ObsTargetPid;
+    readonly pid: ObsPidKey;
     readonly name: string;
     readonly status: string;
     readonly role: string;
@@ -148,7 +146,7 @@ export namespace acr_observer {
   /** Tracked supervisor node in the application topology tree. */
   export interface ObsSupNode {
     readonly id: bigint;
-    readonly pid: ObsTargetPid;
+    readonly pid: ObsPidKey;
     readonly name: string;
     readonly strategy: string;
     readonly parentId: bigint;
@@ -189,7 +187,7 @@ export namespace acr_observer {
   /** Result of evicting or compacting dead process records from the bounded dead-actor FIFO queue. */
   export interface DeadQueue {
     readonly procs: ReadonlyMap<bigint, ObsProcess>;
-    readonly p2id: ReadonlyMap<ObsTargetPid, bigint>;
+    readonly p2id: ReadonlyMap<ObsPidKey, bigint>;
     readonly head: readonly bigint[];
     readonly tail: readonly bigint[];
     readonly count: bigint;
@@ -199,7 +197,7 @@ export namespace acr_observer {
   /** Result of evicting or compacting dead supervisor records from the bounded supervisor FIFO queue. */
   export interface SupDeadQueue {
     readonly sups: ReadonlyMap<bigint, ObsSupNode>;
-    readonly sp2id: ReadonlyMap<ObsTargetPid, bigint>;
+    readonly sp2id: ReadonlyMap<ObsPidKey, bigint>;
     readonly head: readonly bigint[];
     readonly tail: readonly bigint[];
     readonly count: bigint;
@@ -215,15 +213,15 @@ export namespace acr_observer {
     readonly nextId: bigint;
     readonly nextSupId: bigint;
     readonly procs: ReadonlyMap<bigint, ObsProcess>;
-    readonly pidToId: ReadonlyMap<ObsTargetPid, bigint>;
-    readonly monitored: ReadonlyMap<ObsTargetPid, bigint>;
+    readonly pidToId: ReadonlyMap<ObsPidKey, bigint>;
+    readonly monitored: ReadonlyMap<ObsPidKey, Pid<ObsProxyCmd>>;
     readonly deadHead: readonly bigint[];
     readonly deadTail: readonly bigint[];
     readonly deadCount: bigint;
     readonly deadQLen: bigint;
     readonly maxDead: bigint;
     readonly sups: ReadonlyMap<bigint, ObsSupNode>;
-    readonly supPidToId: ReadonlyMap<ObsTargetPid, bigint>;
+    readonly supPidToId: ReadonlyMap<ObsPidKey, bigint>;
     readonly supDeadHead: readonly bigint[];
     readonly supDeadTail: readonly bigint[];
     readonly supDeadCount: bigint;
@@ -232,7 +230,7 @@ export namespace acr_observer {
     readonly ring: EventRing;
     readonly totalMessages: bigint;
     readonly crashes: bigint;
-    readonly wsSubs: ReadonlyMap<Pid<WsSubCmd>, bigint>;
+    readonly wsSubs: ReadonlyMap<ObsPidKey, [Pid<WsSubCmd>, bigint]>;
   }
 
   /** Messages sent from the observer engine to a per-client WebSocket pusher actor. */
@@ -244,19 +242,19 @@ export namespace acr_observer {
    * Messages accepted by the observer engine actor through its router (each RPC carries a unique
    * correlation ref). ObsEngineUp, ObsGetEngine and ObsRouterStop are answered by the router itself.
    */
-  export type ObsCmd = { tag: "ObsSetHttpPort"; replyTo: Pid<ObsReply>; ref: bigint; port: bigint } | { tag: "ObsGetHttpPort"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsReg"; replyTo: Pid<ObsReply>; ref: bigint; target: ObsTargetPid; name: string; role: string; tags: readonly string[] } | { tag: "ObsUnreg"; replyTo: Pid<ObsReply>; ref: bigint; target: ObsTargetPid } | { tag: "ObsMetric"; replyTo: Pid<ObsReply>; ref: bigint; target: ObsTargetPid; msgDelta: bigint; latencyUs: bigint } | { tag: "ObsRecordEvent"; replyTo: Pid<ObsReply>; ref: bigint; kind: string; pidId: bigint; name: string; detail: string; latencyUs: bigint } | { tag: "ObsGetProcesses"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetProcessInfo"; replyTo: Pid<ObsReply>; ref: bigint; target: ObsTargetPid } | { tag: "ObsGetSummary"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetInternals"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsRegSup"; replyTo: Pid<ObsReply>; ref: bigint; supPid: ObsTargetPid; name: string; strategy: string; parentId: bigint; children: readonly bigint[]; restarts: bigint; health: string } | { tag: "ObsUnregSup"; replyTo: Pid<ObsReply>; ref: bigint; supPid: ObsTargetPid } | { tag: "ObsRecordRestart"; replyTo: Pid<ObsReply>; ref: bigint; supId: bigint; detail: string } | { tag: "ObsGetTree"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetEvents"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetSnapshotJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetSummaryJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetProcessesJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetTreeJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetEventsJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsKillById"; replyTo: Pid<ObsReply>; ref: bigint; id: bigint; origin: string } | { tag: "ObsWsAttach"; replyTo: Pid<ObsReply>; ref: bigint; sub: Pid<WsSubCmd> } | { tag: "ObsWsAck"; sub: Pid<WsSubCmd> } | { tag: "ObsWsDetach"; sub: Pid<WsSubCmd> } | { tag: "ObsShutdown"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsEngineUp"; engine: Pid<ObsCmd> } | { tag: "ObsPushHttpPort"; port: bigint } | { tag: "ObsGetEngine"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsRouterStop"; replyTo: Pid<ObsReply>; ref: bigint };
+  export type ObsCmd = { tag: "ObsSetHttpPort"; replyTo: Pid<ObsReply>; ref: bigint; port: bigint } | { tag: "ObsGetHttpPort"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsReg"; replyTo: Pid<ObsReply>; ref: bigint; target: ObsPidKey; proxy: Pid<ObsProxyCmd>; name: string; role: string; tags: readonly string[] } | { tag: "ObsUnreg"; replyTo: Pid<ObsReply>; ref: bigint; target: ObsPidKey } | { tag: "ObsMetric"; replyTo: Pid<ObsReply>; ref: bigint; target: ObsPidKey; msgDelta: bigint; latencyUs: bigint } | { tag: "ObsRecordEvent"; replyTo: Pid<ObsReply>; ref: bigint; kind: string; pidId: bigint; name: string; detail: string; latencyUs: bigint } | { tag: "ObsGetProcesses"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetProcessInfo"; replyTo: Pid<ObsReply>; ref: bigint; target: ObsPidKey } | { tag: "ObsGetSummary"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetInternals"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsRegSup"; replyTo: Pid<ObsReply>; ref: bigint; supPid: ObsPidKey; proxy: Pid<ObsProxyCmd>; name: string; strategy: string; parentId: bigint; children: readonly bigint[]; restarts: bigint; health: string } | { tag: "ObsUnregSup"; replyTo: Pid<ObsReply>; ref: bigint; supPid: ObsPidKey } | { tag: "ObsRecordRestart"; replyTo: Pid<ObsReply>; ref: bigint; supId: bigint; detail: string } | { tag: "ObsGetTree"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetEvents"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetSnapshotJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetSummaryJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetProcessesJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetTreeJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsGetEventsJson"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsKillById"; replyTo: Pid<ObsReply>; ref: bigint; id: bigint; origin: string } | { tag: "ObsWsAttach"; replyTo: Pid<ObsReply>; ref: bigint; sub: Pid<WsSubCmd> } | { tag: "ObsWsAck"; sub: Pid<WsSubCmd> } | { tag: "ObsWsDetach"; sub: Pid<WsSubCmd> } | { tag: "ObsShutdown"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsEngineUp"; engine: Pid<ObsCmd> } | { tag: "ObsPushHttpPort"; port: bigint } | { tag: "ObsTargetDown"; target: ObsPidKey; reason: string } | { tag: "ObsGetEngine"; replyTo: Pid<ObsReply>; ref: bigint } | { tag: "ObsRouterStop"; replyTo: Pid<ObsReply>; ref: bigint };
   export function ObsSetHttpPort(replyTo: Pid<ObsReply>, ref: bigint, port: bigint): ObsCmd { return { tag: "ObsSetHttpPort", replyTo, ref, port }; }
   export function ObsGetHttpPort(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsGetHttpPort", replyTo, ref }; }
-  export function ObsReg(replyTo: Pid<ObsReply>, ref: bigint, target: ObsTargetPid, name: string, role: string, tags: readonly string[]): ObsCmd { return { tag: "ObsReg", replyTo, ref, target, name, role, tags }; }
-  export function ObsUnreg(replyTo: Pid<ObsReply>, ref: bigint, target: ObsTargetPid): ObsCmd { return { tag: "ObsUnreg", replyTo, ref, target }; }
-  export function ObsMetric(replyTo: Pid<ObsReply>, ref: bigint, target: ObsTargetPid, msgDelta: bigint, latencyUs: bigint): ObsCmd { return { tag: "ObsMetric", replyTo, ref, target, msgDelta, latencyUs }; }
+  export function ObsReg(replyTo: Pid<ObsReply>, ref: bigint, target: ObsPidKey, proxy: Pid<ObsProxyCmd>, name: string, role: string, tags: readonly string[]): ObsCmd { return { tag: "ObsReg", replyTo, ref, target, proxy, name, role, tags }; }
+  export function ObsUnreg(replyTo: Pid<ObsReply>, ref: bigint, target: ObsPidKey): ObsCmd { return { tag: "ObsUnreg", replyTo, ref, target }; }
+  export function ObsMetric(replyTo: Pid<ObsReply>, ref: bigint, target: ObsPidKey, msgDelta: bigint, latencyUs: bigint): ObsCmd { return { tag: "ObsMetric", replyTo, ref, target, msgDelta, latencyUs }; }
   export function ObsRecordEvent(replyTo: Pid<ObsReply>, ref: bigint, kind: string, pidId: bigint, name: string, detail: string, latencyUs: bigint): ObsCmd { return { tag: "ObsRecordEvent", replyTo, ref, kind, pidId, name, detail, latencyUs }; }
   export function ObsGetProcesses(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsGetProcesses", replyTo, ref }; }
-  export function ObsGetProcessInfo(replyTo: Pid<ObsReply>, ref: bigint, target: ObsTargetPid): ObsCmd { return { tag: "ObsGetProcessInfo", replyTo, ref, target }; }
+  export function ObsGetProcessInfo(replyTo: Pid<ObsReply>, ref: bigint, target: ObsPidKey): ObsCmd { return { tag: "ObsGetProcessInfo", replyTo, ref, target }; }
   export function ObsGetSummary(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsGetSummary", replyTo, ref }; }
   export function ObsGetInternals(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsGetInternals", replyTo, ref }; }
-  export function ObsRegSup(replyTo: Pid<ObsReply>, ref: bigint, supPid: ObsTargetPid, name: string, strategy: string, parentId: bigint, children: readonly bigint[], restarts: bigint, health: string): ObsCmd { return { tag: "ObsRegSup", replyTo, ref, supPid, name, strategy, parentId, children, restarts, health }; }
-  export function ObsUnregSup(replyTo: Pid<ObsReply>, ref: bigint, supPid: ObsTargetPid): ObsCmd { return { tag: "ObsUnregSup", replyTo, ref, supPid }; }
+  export function ObsRegSup(replyTo: Pid<ObsReply>, ref: bigint, supPid: ObsPidKey, proxy: Pid<ObsProxyCmd>, name: string, strategy: string, parentId: bigint, children: readonly bigint[], restarts: bigint, health: string): ObsCmd { return { tag: "ObsRegSup", replyTo, ref, supPid, proxy, name, strategy, parentId, children, restarts, health }; }
+  export function ObsUnregSup(replyTo: Pid<ObsReply>, ref: bigint, supPid: ObsPidKey): ObsCmd { return { tag: "ObsUnregSup", replyTo, ref, supPid }; }
   export function ObsRecordRestart(replyTo: Pid<ObsReply>, ref: bigint, supId: bigint, detail: string): ObsCmd { return { tag: "ObsRecordRestart", replyTo, ref, supId, detail }; }
   export function ObsGetTree(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsGetTree", replyTo, ref }; }
   export function ObsGetEvents(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsGetEvents", replyTo, ref }; }
@@ -272,6 +270,7 @@ export namespace acr_observer {
   export function ObsShutdown(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsShutdown", replyTo, ref }; }
   export function ObsEngineUp(engine: Pid<ObsCmd>): ObsCmd { return { tag: "ObsEngineUp", engine }; }
   export function ObsPushHttpPort(port: bigint): ObsCmd { return { tag: "ObsPushHttpPort", port }; }
+  export function ObsTargetDown(target: ObsPidKey, reason: string): ObsCmd { return { tag: "ObsTargetDown", target, reason }; }
   export function ObsGetEngine(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsGetEngine", replyTo, ref }; }
   export function ObsRouterStop(replyTo: Pid<ObsReply>, ref: bigint): ObsCmd { return { tag: "ObsRouterStop", replyTo, ref }; }
 
@@ -358,8 +357,7 @@ export namespace acr_observer {
 
   /** Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format. */
   // local
-  function parsePidParts(p: ObsTargetPid): [bigint, bigint] {
-    const s = al_str(p);
+  function parsePidParts(s: ObsPidKey): [bigint, bigint] {
     const n = al_len(s);
     if (((n < 10n) ||
       (!(al_equal(al_sub(s, 0n, 6n), "#<pid:"))) ||
@@ -456,7 +454,7 @@ export namespace acr_observer {
 
   /** Compact dead-queue FIFO lists when stale unregistered IDs exceed 2 * max-dead or dead-count reaches 0. */
   // local
-  function compactDeadQueue(procs: ReadonlyMap<bigint, ObsProcess>, p2id: ReadonlyMap<ObsTargetPid, bigint>, head_2: readonly bigint[], tail_2: readonly bigint[], cnt: bigint, qLen: bigint, maxDead: bigint): DeadQueue {
+  function compactDeadQueue(procs: ReadonlyMap<bigint, ObsProcess>, p2id: ReadonlyMap<ObsPidKey, bigint>, head_2: readonly bigint[], tail_2: readonly bigint[], cnt: bigint, qLen: bigint, maxDead: bigint): DeadQueue {
     if ((cnt <= 0n)) {
       return makeDeadqueue(procs, p2id, null, null, 0n, 0n);
     } else if ((qLen <= al_wrap((2n * maxDead)))) {
@@ -470,7 +468,7 @@ export namespace acr_observer {
 
   /** Evict oldest dead process records from the FIFO dead queue until dead-count <= max-dead, then compact. */
   // local
-  function evictDeadLoop(procs: ReadonlyMap<bigint, ObsProcess>, p2id: ReadonlyMap<ObsTargetPid, bigint>, head_2: readonly bigint[], tail_2: readonly bigint[], cnt: bigint, qLen: bigint, maxDead: bigint): DeadQueue {
+  function evictDeadLoop(procs: ReadonlyMap<bigint, ObsProcess>, p2id: ReadonlyMap<ObsPidKey, bigint>, head_2: readonly bigint[], tail_2: readonly bigint[], cnt: bigint, qLen: bigint, maxDead: bigint): DeadQueue {
     if ((cnt <= maxDead)) {
       return compactDeadQueue(procs, p2id, head_2, tail_2, cnt, qLen, maxDead);
     } else if ((!(head_2 === null))) {
@@ -510,7 +508,7 @@ export namespace acr_observer {
 
   /** Compact dead-supervisor FIFO lists when stale unregistered IDs exceed 2 * max-dead-sups or count reaches 0. */
   // local
-  function compactDeadSupQueue(sups: ReadonlyMap<bigint, ObsSupNode>, sp2id: ReadonlyMap<ObsTargetPid, bigint>, head_2: readonly bigint[], tail_2: readonly bigint[], cnt: bigint, qLen: bigint, maxDead: bigint): SupDeadQueue {
+  function compactDeadSupQueue(sups: ReadonlyMap<bigint, ObsSupNode>, sp2id: ReadonlyMap<ObsPidKey, bigint>, head_2: readonly bigint[], tail_2: readonly bigint[], cnt: bigint, qLen: bigint, maxDead: bigint): SupDeadQueue {
     if ((cnt <= 0n)) {
       return makeSupdeadqueue(sups, sp2id, null, null, 0n, 0n);
     } else if ((qLen <= al_wrap((2n * maxDead)))) {
@@ -524,7 +522,7 @@ export namespace acr_observer {
 
   /** Evict oldest dead supervisor records from the FIFO dead queue until sup-dead-count <= max-dead-sups. */
   // local
-  function evictDeadSupsLoop(sups: ReadonlyMap<bigint, ObsSupNode>, sp2id: ReadonlyMap<ObsTargetPid, bigint>, head_2: readonly bigint[], tail_2: readonly bigint[], cnt: bigint, qLen: bigint, maxDead: bigint): SupDeadQueue {
+  function evictDeadSupsLoop(sups: ReadonlyMap<bigint, ObsSupNode>, sp2id: ReadonlyMap<ObsPidKey, bigint>, head_2: readonly bigint[], tail_2: readonly bigint[], cnt: bigint, qLen: bigint, maxDead: bigint): SupDeadQueue {
     if ((cnt <= maxDead)) {
       return compactDeadSupQueue(sups, sp2id, head_2, tail_2, cnt, qLen, maxDead);
     } else if ((!(head_2 === null))) {
@@ -899,18 +897,24 @@ export namespace acr_observer {
   /** Non-blocking bounded broadcast to WS subscribers: drops past 64 in-flight and auto-detaches failed sends. */
   // local
   /** @caps (!actors !try) */
-  function wsBroadcastLoop(keys: readonly Pid<WsSubCmd>[], subs: ReadonlyMap<Pid<WsSubCmd>, bigint>, payload: string): ReadonlyMap<Pid<WsSubCmd>, bigint> {
+  function wsBroadcastLoop(keys: readonly ObsPidKey[], subs: ReadonlyMap<ObsPidKey, [Pid<WsSubCmd>, bigint]>, payload: string): ReadonlyMap<ObsPidKey, [Pid<WsSubCmd>, bigint]> {
     if ((keys === null)) {
       return subs;
     } else {
-      const sub = head(keys);
-      const inflight = al_map_get_or(subs, sub, 0n);
-      if ((inflight >= 64n)) {
+      const k = head(keys);
+      if ((!subs.has(k))) {
         return wsBroadcastLoop(tail(keys), subs, payload);
-      } else if (al_truthy(trySendWs(sub, WsPushJson(payload)))) {
-        return wsBroadcastLoop(tail(keys), mapPut(subs, sub, al_wrap((inflight + 1n))), payload);
       } else {
-        return wsBroadcastLoop(tail(keys), mapDel(subs, sub), payload);
+        const ent = (subs.get(k) ?? null);
+        const sub = head(ent);
+        const inflight = tail(ent);
+        if ((inflight >= 64n)) {
+          return wsBroadcastLoop(tail(keys), subs, payload);
+        } else if (al_truthy(trySendWs(sub, WsPushJson(payload)))) {
+          return wsBroadcastLoop(tail(keys), mapPut(subs, k, cons(sub, al_wrap((inflight + 1n)))), payload);
+        } else {
+          return wsBroadcastLoop(tail(keys), mapDel(subs, k), payload);
+        }
       }
     }
   }
@@ -931,27 +935,135 @@ export namespace acr_observer {
   /** Send WsSubStop to all attached WebSocket subscriber actors during observer shutdown. */
   // local
   /** @caps (!actors !try) */
-  function wsStopAllLoop(subs: readonly Pid<WsSubCmd>[]): boolean {
-    if ((subs === null)) {
+  function wsStopAllLoop(keys: readonly ObsPidKey[], subs: ReadonlyMap<ObsPidKey, [Pid<WsSubCmd>, bigint]>): boolean {
+    if ((keys === null)) {
       return true;
     } else {
-      trySendWs(head(subs), WsSubStop());
-      return wsStopAllLoop(tail(subs));
+      if (subs.has(head(keys))) {
+        trySendWs(head((subs.get(head(keys)) ?? null)), WsSubStop());
+      }
+      return wsStopAllLoop(tail(keys), subs);
     }
   }
 
-  /** Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage. */
+  /** Safely send a control message to a per-target watch/kill proxy actor without crashing the engine. */
   // local
-  function asTargetPid<M>(p: Pid<M>): ObsTargetPid {
-    const k = 1n;
-    return al_vec_ref([0n, p], k);
+  /** @caps (!actors !try) */
+  function trySendProxy(px: Pid<ObsProxyCmd>, cmd: ObsProxyCmd): boolean {
+    const r = xaTry(
+      ((): boolean => {
+        send(px, cmd);
+        return true;
+      })
+    );
+    return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
   }
 
-  /** Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN. */
+  /** Active typed watcher/kill proxy loop: relays target DOWN/exit notices to engine and 'kill on request. */
   // local
-  function asWsSubKey(p: ObsTargetPid): Pid<WsSubCmd> {
-    const k = 1n;
-    return al_vec_ref([0n, p], k);
+  /** @caps !actors */
+  function obsProxyArmed<M>(target: Pid<M>, engine: Pid<ObsCmd>, key: ObsPidKey, mref: bigint): string {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsProxyKill")) {
+      sup.exitActor(target, sym("kill"));
+      return obsProxyArmed(target, engine, key, mref);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsProxyStop")) {
+      if ((mref > 0n)) {
+        __acr_rt_demonitor(mref);
+      }
+      return sym("stopped");
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const p = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if ((al_equal(p, target) && symbolp(reason))) {
+        send(engine, ObsTargetDown(key, reason));
+        return sym("target-down");
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("exit")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const p = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if ((al_equal(p, target) && symbolp(reason))) {
+        send(engine, ObsTargetDown(key, reason));
+        return sym("target-down");
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym(":down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (tail(tail(tail(tail(__xar_msg)))) === null)))))) {
+      const _ref = head(tail(__xar_msg));
+      const p = head(tail(tail(__xar_msg)));
+      const reason = head(tail(tail(tail(__xar_msg))));
+      if ((al_equal(p, target) && symbolp(reason))) {
+        send(engine, ObsTargetDown(key, reason));
+        return sym("target-down");
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const p = head(tail(__xar_msg));
+      if (al_equal(p, engine)) {
+        if ((mref > 0n)) {
+          __acr_rt_demonitor(mref);
+        }
+        return sym("engine-down");
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Spawn a typed watcher/kill proxy for caller actor target: installs (monitor target) synchronously before
+   * returning (preventing 'noproc races on fast exits), then waits selectively for ObsProxyArm/ObsProxyStop so
+   * any early 'down notice stays queued in the proxy until the engine commits registration.
+   */
+  // local
+  /** @caps !actors */
+  function spawnTargetProxy<M>(target: Pid<M>, router: Pid<ObsCmd>, key: ObsPidKey): Pid<ObsProxyCmd> {
+    const caller: Pid<ObsProxyAck> = self();
+    const px: Pid<ObsProxyCmd> = spawn(
+      ((): string => {
+        const mr = monitor(target);
+        monitor(router);
+        send(caller, ObsProxyReady(self()));
+        const mref = (numberp(mr) ? al_wrap((mr + 0n)) : 0n);
+        const __xar_msg = recv(); // recv-match
+        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsProxyArm")) {
+          const engine = __xar_msg.engine;
+          monitor(engine);
+          return obsProxyArmed(target, engine, key, mref);
+        }
+        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsProxyStop")) {
+          if ((mref > 0n)) {
+            __acr_rt_demonitor(mref);
+          }
+          return sym("stopped");
+        }
+        if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+          const p = head(tail(__xar_msg));
+          if (al_equal(p, router)) {
+            if ((mref > 0n)) {
+              __acr_rt_demonitor(mref);
+            }
+            return sym("router-down");
+          }
+        }
+        return null;
+      }),
+      null
+    );
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return px;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ObsProxyReady")) {
+        const p = __xar_m.proxy;
+        if (al_equal(p, px)) {
+          return px;
+        }
+      }
+      return null;
+    }
   }
 
   /**
@@ -971,7 +1083,7 @@ export namespace acr_observer {
 
   /** Return t iff target belongs to a remote cluster node rather than my-node. */
   // local
-  function isRemotePidP(target: ObsTargetPid, myNode: bigint): boolean {
+  function isRemotePidP(target: ObsPidKey, myNode: bigint): boolean {
     const parts = parsePidParts(target);
     const dstNode = parts[0];
     return (al_bool((dstNode > 0n)) && al_bool((!(dstNode === myNode))));
@@ -979,92 +1091,63 @@ export namespace acr_observer {
 
   /** Return t iff target is still referenced by processes, supervisors, or active WS subscribers. */
   // local
-  function targetStillTrackedP(st: ObsState, target: ObsTargetPid): boolean {
+  function targetStillTrackedP(st: ObsState, target: ObsPidKey): boolean {
     return (
       al_bool(obsstatePidToId(st).has(target)) ||
-      (
-        al_bool(obsstateSupPidToId(st).has(target)) ||
-        al_bool(obsstateWsSubs(st).has(asWsSubKey(target)))
-      )
+      (al_bool(obsstateSupPidToId(st).has(target)) || al_bool(obsstateWsSubs(st).has(target)))
     );
   }
 
-  /**
-   * Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
-   * target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
-   * a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
-   */
+  /** Install at most one active watch proxy for target; duplicate proxies are stopped immediately without monitoring. */
   // local
-  /** @caps !actors */
-  function ensureMonitored(mon: ReadonlyMap<ObsTargetPid, bigint>, target: ObsTargetPid, myNode: bigint): ReadonlyMap<ObsTargetPid, bigint> {
+  /** @caps (!actors !try) */
+  function ensureMonitored(mon: ReadonlyMap<ObsPidKey, Pid<ObsProxyCmd>>, target: ObsPidKey, proxy: Pid<ObsProxyCmd>, engine: Pid<ObsCmd>): ReadonlyMap<ObsPidKey, Pid<ObsProxyCmd>> {
     if (mon.has(target)) {
-      if (((mon.get(target) ?? null) < 0n)) {
-        return mapPut(mon, target, 0n);
-      } else {
-        return mon;
-      }
-    } else if (al_truthy(isRemotePidP(target, myNode))) {
-      const mref = monitor(target);
-      return mapPut(mon, target, (numberp(mref) ? al_wrap((mref + 0n)) : 0n));
+      trySendProxy(proxy, ObsProxyStop());
+      return mon;
     } else {
-      monitor(target);
-      return mapPut(mon, target, 0n);
+      trySendProxy(proxy, ObsProxyArm(engine));
+      return mapPut(mon, target, proxy);
     }
   }
 
-  /**
-   * Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
-   * it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
-   */
+  /** Release the watch proxy for target cleanly (stops the proxy and removes its map entry). */
   // local
-  /** @caps !actors */
-  function unwatchTarget(mon: ReadonlyMap<ObsTargetPid, bigint>, target: ObsTargetPid): ReadonlyMap<ObsTargetPid, bigint> {
+  /** @caps (!actors !try) */
+  function unwatchTarget(mon: ReadonlyMap<ObsPidKey, Pid<ObsProxyCmd>>, target: ObsPidKey): ReadonlyMap<ObsPidKey, Pid<ObsProxyCmd>> {
     if ((!mon.has(target))) {
       return mon;
-    } else if (((mon.get(target) ?? null) <= 0n)) {
-      return mapPut(mon, target, -1n);
     } else {
-      __acr_rt_demonitor((mon.get(target) ?? null));
+      trySendProxy((mon.get(target) ?? null), ObsProxyStop());
       return mapDel(mon, target);
     }
   }
 
-  /** Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself). */
+  /** Stop all active watch proxies on observer engine shutdown. */
   // local
-  /** @caps !actors */
-  function unwatchAllLoop(ks: readonly ObsTargetPid[], mon: ReadonlyMap<ObsTargetPid, bigint>): boolean {
+  /** @caps (!actors !try) */
+  function unwatchAllLoop(ks: readonly ObsPidKey[], mon: ReadonlyMap<ObsPidKey, Pid<ObsProxyCmd>>): boolean {
     if ((ks === null)) {
       return true;
     } else {
-      if ((mon.has(head(ks)) && ((mon.get(head(ks)) ?? null) > 0n))) {
-        __acr_rt_demonitor((mon.get(head(ks)) ?? null));
+      if (mon.has(head(ks))) {
+        trySendProxy((mon.get(head(ks)) ?? null), ObsProxyStop());
       }
       return unwatchAllLoop(tail(ks), mon);
     }
   }
 
-  /** Count active watches (ref >= 0), excluding retained released local monitors (ref -1). */
-  // local
-  function activeWatchCount(ks: readonly ObsTargetPid[], mon: ReadonlyMap<ObsTargetPid, bigint>, acc: bigint): bigint {
-    if ((ks === null)) {
-      return acc;
-    } else {
-      return activeWatchCount(tail(ks), mon, (((mon.get(head(ks)) ?? null) >= 0n) ? al_wrap((acc + 1n)) : acc));
-    }
-  }
-
-  /** Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs. */
+  /** Handle a local/proxy/remote DOWN or exit notice for actors, supervisors, or WS subs. */
   // local
   /** @caps (!io !actors !try) */
-  function handleDownNotice(st: ObsState, deadPid: ObsTargetPid, reason: string): ObsState {
+  function handleDownNotice(st: ObsState, deadPid: ObsPidKey, reason: string): ObsState {
     const nowMs = elapsedMs(obsstateStartNs(st));
     const rstr = reasonToStr(reason);
     const isCrash = (al_bool((!(al_eq(reason, sym("normal"))))) && al_bool((!(al_eq(reason, sym("shutdown"))))));
     const mon0 = obsstateMonitored(st);
-    const mon1 = (mon0.has(deadPid) ? mapDel(mon0, deadPid) : mon0);
+    const mon1 = unwatchTarget(mon0, deadPid);
     const subs0 = obsstateWsSubs(st);
-    const subKey = asWsSubKey(deadPid);
-    const subs1 = (subs0.has(subKey) ? mapDel(subs0, subKey) : subs0);
+    const subs1 = (subs0.has(deadPid) ? mapDel(subs0, deadPid) : subs0);
     const st0 = obsstateWithMonitored(obsstateWithWsSubs(st, subs1), mon1);
     const p2id = obsstatePidToId(st0);
     const procs0 = obsstateProcs(st0);
@@ -1182,7 +1265,7 @@ export namespace acr_observer {
   /** Handle ObsReg: assign/update process entry, deduplicate watches, preserve dead status on re-reg. */
   // local
   /** @caps (!io !actors !try) */
-  function handleReg(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, target: ObsTargetPid, name: string, role: string, tags: readonly string[]): ObsState {
+  function handleReg(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, target: ObsPidKey, proxy: Pid<ObsProxyCmd>, name: string, role: string, tags: readonly string[]): ObsState {
     const nowMs = elapsedMs(obsstateStartNs(st));
     const p2id = obsstatePidToId(st);
     const procs0 = obsstateProcs(st);
@@ -1210,8 +1293,11 @@ export namespace acr_observer {
     );
     const mon1 = (
       al_truthy(wasDead)
-        ? obsstateMonitored(st)
-        : ensureMonitored(obsstateMonitored(st), target, obsstateMyNode(st))
+        ? (() => {
+          trySendProxy(proxy, ObsProxyStop());
+          return obsstateMonitored(st);
+        })()
+        : ensureMonitored(obsstateMonitored(st), target, proxy, self())
     );
     const pr = ringPush(obsstateRing(st), nowMs, "register", id, name, role, 0n);
     const st1 = makeObsstate(
@@ -1249,7 +1335,7 @@ export namespace acr_observer {
   /** Handle ObsUnreg: remove target from registry, compact dead queue, and release runtime watch if unused. */
   // local
   /** @caps (!io !actors !try) */
-  function handleUnreg(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, target: ObsTargetPid): ObsState {
+  function handleUnreg(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, target: ObsPidKey): ObsState {
     const p2id = obsstatePidToId(st);
     if ((!p2id.has(target))) {
       trySendReply(replyTo, ObsAck(ref, null));
@@ -1270,10 +1356,7 @@ export namespace acr_observer {
       const procs1 = (al_truthy(hasP) ? mapDel(procs0, id) : procs0);
       const p2id1 = mapDel(p2id, target);
       const dq = compactDeadQueue(procs1, p2id1, obsstateDeadHead(st), obsstateDeadTail(st), dc1, obsstateDeadQLen(st), obsstateMaxDead(st));
-      const stillTracked = (
-        al_bool(obsstateSupPidToId(st).has(target)) ||
-        al_bool(obsstateWsSubs(st).has(asWsSubKey(target)))
-      );
+      const stillTracked = (al_bool(obsstateSupPidToId(st).has(target)) || al_bool(obsstateWsSubs(st).has(target)));
       const mon1 = (al_truthy(stillTracked) ? obsstateMonitored(st) : unwatchTarget(obsstateMonitored(st), target));
       const pr = ringPush(obsstateRing(st), nowMs, "unregister", id, pname, "unregistered", 0n);
       const st1 = makeObsstate(
@@ -1312,7 +1395,7 @@ export namespace acr_observer {
   /** Handle ObsMetric: update message count and latency sample for target actor and global counter. */
   // local
   /** @caps (!io !actors !try) */
-  function handleMetric(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, target: ObsTargetPid, msgDelta: bigint, latencyUs: bigint): ObsState {
+  function handleMetric(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, target: ObsPidKey, msgDelta: bigint, latencyUs: bigint): ObsState {
     const p2id = obsstatePidToId(st);
     if ((!p2id.has(target))) {
       trySendReply(replyTo, ObsAck(ref, null));
@@ -1364,7 +1447,7 @@ export namespace acr_observer {
   /** Handle ObsRegSup: register or update a supervisor node, deduplicate watches, preserve dead status on re-reg. */
   // local
   /** @caps (!io !actors !try) */
-  function handleRegSup(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, supPid: ObsTargetPid, name: string, strategy: string, parentId: bigint, children: readonly bigint[], restarts: bigint, health: string): ObsState {
+  function handleRegSup(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, supPid: ObsPidKey, proxy: Pid<ObsProxyCmd>, name: string, strategy: string, parentId: bigint, children: readonly bigint[], restarts: bigint, health: string): ObsState {
     const nowMs = elapsedMs(obsstateStartNs(st));
     const sp2id = obsstateSupPidToId(st);
     const sups0 = obsstateSups(st);
@@ -1385,8 +1468,11 @@ export namespace acr_observer {
     );
     const mon1 = (
       al_truthy(wasDead)
-        ? obsstateMonitored(st)
-        : ensureMonitored(obsstateMonitored(st), supPid, obsstateMyNode(st))
+        ? (() => {
+          trySendProxy(proxy, ObsProxyStop());
+          return obsstateMonitored(st);
+        })()
+        : ensureMonitored(obsstateMonitored(st), supPid, proxy, self())
     );
     const pr = ringPush(obsstateRing(st), nowMs, "supervisor", sid, name, strategy, 0n);
     const st1 = makeObsstate(
@@ -1424,7 +1510,7 @@ export namespace acr_observer {
   /** Handle ObsUnregSup: remove a supervisor node, compact dead-sup queue, and release runtime watch if unused. */
   // local
   /** @caps (!io !actors !try) */
-  function handleUnregSup(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, supPid: ObsTargetPid): ObsState {
+  function handleUnregSup(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, supPid: ObsPidKey): ObsState {
     const sp2id = obsstateSupPidToId(st);
     if ((!sp2id.has(supPid))) {
       trySendReply(replyTo, ObsAck(ref, null));
@@ -1445,10 +1531,7 @@ export namespace acr_observer {
       const sups1 = (al_truthy(hasSn) ? mapDel(sups0, sid) : sups0);
       const sp2id1 = mapDel(sp2id, supPid);
       const sdq = compactDeadSupQueue(sups1, sp2id1, obsstateSupDeadHead(st), obsstateSupDeadTail(st), sdc1, obsstateSupDeadQLen(st), obsstateMaxDeadSups(st));
-      const stillTracked = (
-        al_bool(obsstatePidToId(st).has(supPid)) ||
-        al_bool(obsstateWsSubs(st).has(asWsSubKey(supPid)))
-      );
+      const stillTracked = (al_bool(obsstatePidToId(st).has(supPid)) || al_bool(obsstateWsSubs(st).has(supPid)));
       const mon1 = (al_truthy(stillTracked) ? obsstateMonitored(st) : unwatchTarget(obsstateMonitored(st), supPid));
       const pr = ringPush(obsstateRing(st), nowMs, "unregister-supervisor", sid, sname, "unregistered", 0n);
       const st1 = makeObsstate(
@@ -1533,12 +1616,13 @@ export namespace acr_observer {
       } else if ((dstLocal === 1n)) {
         trySendReply(replyTo, ObsKillReply(ref, 403n, "{\"ok\":false,\"error\":\"cannot_kill_main\"}"));
         return st;
-      } else if (al_equal(target, asTargetPid(self()))) {
+      } else if (al_equal(target, al_str(self()))) {
         trySendReply(replyTo, ObsKillReply(ref, 403n, "{\"ok\":false,\"error\":\"cannot_kill_observer\"}"));
         return st;
       } else {
         const nowMs = elapsedMs(obsstateStartNs(st));
-        const _k = sup.exitActor(target, sym("kill"));
+        const mon = obsstateMonitored(st);
+        const _k = (mon.has(target) ? trySendProxy((mon.get(target) ?? null), ObsProxyKill()) : null);
         const pr = ringPush(obsstateRing(st), nowMs, "kill", id, obsprocessName(p), "api_kill", 0n);
         const nextSt = broadcastEvent(obsstateWithRing(st, pr[0]), pr[1]);
         trySendReply(replyTo, ObsKillReply(
@@ -1560,7 +1644,7 @@ export namespace acr_observer {
       const p = head(tail(__xar_msg));
       const reason = head(tail(tail(__xar_msg)));
       if ((al_truthy(pidp(p)) && symbolp(reason))) {
-        return obsEngineLoop(handleDownNotice(st, p, reason));
+        return obsEngineLoop(handleDownNotice(st, al_str(p), reason));
       } else {
         return obsEngineLoop(st);
       }
@@ -1569,7 +1653,7 @@ export namespace acr_observer {
       const p = head(tail(__xar_msg));
       const reason = head(tail(tail(__xar_msg)));
       if ((al_truthy(pidp(p)) && symbolp(reason))) {
-        return obsEngineLoop(handleDownNotice(st, p, reason));
+        return obsEngineLoop(handleDownNotice(st, al_str(p), reason));
       } else {
         return obsEngineLoop(st);
       }
@@ -1579,10 +1663,15 @@ export namespace acr_observer {
       const p = head(tail(tail(__xar_msg)));
       const reason = head(tail(tail(tail(__xar_msg))));
       if ((al_truthy(pidp(p)) && symbolp(reason))) {
-        return obsEngineLoop(handleDownNotice(st, p, reason));
+        return obsEngineLoop(handleDownNotice(st, al_str(p), reason));
       } else {
         return obsEngineLoop(st);
       }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsTargetDown")) {
+      const target = __xar_msg.target;
+      const reason = __xar_msg.reason;
+      return obsEngineLoop(handleDownNotice(st, target, reason));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsSetHttpPort")) {
       const replyTo = __xar_msg.replyTo;
@@ -1601,10 +1690,11 @@ export namespace acr_observer {
       const replyTo = __xar_msg.replyTo;
       const ref = __xar_msg.ref;
       const target = __xar_msg.target;
+      const proxy = __xar_msg.proxy;
       const name = __xar_msg.name;
       const role = __xar_msg.role;
       const tags = __xar_msg.tags;
-      return obsEngineLoop(handleReg(st, replyTo, ref, target, name, role, tags));
+      return obsEngineLoop(handleReg(st, replyTo, ref, target, proxy, name, role, tags));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsUnreg")) {
       const replyTo = __xar_msg.replyTo;
@@ -1669,7 +1759,7 @@ export namespace acr_observer {
           obsstateDeadQLen(st),
           obsstateSupDeadCount(st),
           obsstateSupDeadQLen(st),
-          activeWatchCount(mapKeys(obsstateMonitored(st)), obsstateMonitored(st), 0n)
+          al_len(obsstateMonitored(st))
         )
       ));
       return obsEngineLoop(st);
@@ -1678,13 +1768,14 @@ export namespace acr_observer {
       const replyTo = __xar_msg.replyTo;
       const ref = __xar_msg.ref;
       const supPid = __xar_msg.supPid;
+      const proxy = __xar_msg.proxy;
       const name = __xar_msg.name;
       const strategy = __xar_msg.strategy;
       const parentId = __xar_msg.parentId;
       const children = __xar_msg.children;
       const restarts = __xar_msg.restarts;
       const health = __xar_msg.health;
-      return obsEngineLoop(handleRegSup(st, replyTo, ref, supPid, name, strategy, parentId, children, restarts, health));
+      return obsEngineLoop(handleRegSup(st, replyTo, ref, supPid, proxy, name, strategy, parentId, children, restarts, health));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsUnregSup")) {
       const replyTo = __xar_msg.replyTo;
@@ -1766,13 +1857,14 @@ export namespace acr_observer {
       const ref = __xar_msg.ref;
       const sub = __xar_msg.sub;
       const subs0 = obsstateWsSubs(st);
-      const already = al_bool(subs0.has(sub));
+      const sk = al_str(sub);
+      const already = al_bool(subs0.has(sk));
       const mon1 = (
         al_truthy(already)
           ? obsstateMonitored(st)
-          : ensureMonitored(obsstateMonitored(st), asTargetPid(sub), obsstateMyNode(st))
+          : ensureMonitored(obsstateMonitored(st), sk, spawnTargetProxy(sub, self(), sk), self())
       );
-      const subs1 = (al_truthy(already) ? subs0 : mapPut(subs0, sub, 0n));
+      const subs1 = (al_truthy(already) ? subs0 : mapPut(subs0, sk, cons(sub, 0n)));
       const nextSt = obsstateWithMonitored(obsstateWithWsSubs(st, subs1), mon1);
       trySendReply(replyTo, ObsAck(ref, true));
       return obsEngineLoop(nextSt);
@@ -1780,9 +1872,11 @@ export namespace acr_observer {
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsWsAck")) {
       const sub = __xar_msg.sub;
       const subs0 = obsstateWsSubs(st);
-      if (subs0.has(sub)) {
-        const n = (subs0.get(sub) ?? null);
-        return obsEngineLoop(obsstateWithWsSubs(st, mapPut(subs0, sub, ((n > 0n) ? al_wrap((n - 1n)) : 0n))));
+      const sk = al_str(sub);
+      if (subs0.has(sk)) {
+        const ent = (subs0.get(sk) ?? null);
+        const n = tail(ent);
+        return obsEngineLoop(obsstateWithWsSubs(st, mapPut(subs0, sk, cons(head(ent), ((n > 0n) ? al_wrap((n - 1n)) : 0n)))));
       } else {
         return obsEngineLoop(st);
       }
@@ -1790,13 +1884,13 @@ export namespace acr_observer {
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsWsDetach")) {
       const sub = __xar_msg.sub;
       const subs0 = obsstateWsSubs(st);
-      const subs1 = (subs0.has(sub) ? mapDel(subs0, sub) : subs0);
+      const sk = al_str(sub);
+      const subs1 = (subs0.has(sk) ? mapDel(subs0, sk) : subs0);
       const st1 = obsstateWithWsSubs(st, subs1);
-      const tpid = asTargetPid(sub);
       const mon1 = (
-        al_truthy(targetStillTrackedP(st1, tpid))
+        al_truthy(targetStillTrackedP(st1, sk))
           ? obsstateMonitored(st1)
-          : unwatchTarget(obsstateMonitored(st1), tpid)
+          : unwatchTarget(obsstateMonitored(st1), sk)
       );
       return obsEngineLoop(obsstateWithMonitored(st1, mon1));
     }
@@ -1822,7 +1916,7 @@ export namespace acr_observer {
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsShutdown")) {
       const replyTo = __xar_msg.replyTo;
       const ref = __xar_msg.ref;
-      wsStopAllLoop(mapKeys(obsstateWsSubs(st)));
+      wsStopAllLoop(mapKeys(obsstateWsSubs(st)), obsstateWsSubs(st));
       unwatchAllLoop(mapKeys(obsstateMonitored(st)), obsstateMonitored(st));
       trySendReply(replyTo, ObsAck(ref, true));
       return sym("shutdown");
@@ -1838,7 +1932,7 @@ export namespace acr_observer {
   /** @caps (!io !actors !try) */
   function obsEngineEntry(router: Pid<ObsCmd>, startNs: bigint, opts: ObsOpts): string {
     const _trap = sup.trapExit(true);
-    const parts = parsePidParts(asTargetPid(self()));
+    const parts = parsePidParts(al_str(self()));
     const myNode = ((parts[0] >= 0n) ? parts[0] : 0n);
     send(router, ObsEngineUp(self()));
     return obsEngineLoop(makeObsstate(
@@ -1868,25 +1962,6 @@ export namespace acr_observer {
       0n,
       new Map()
     ));
-  }
-
-  /**
-   * Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
-   * engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
-   */
-  // local
-  /** @caps !actors */
-  function routerForward<M>(engine: Pid<ObsCmd>, msg: M): boolean {
-    const erased = (() => {
-      const k__ = 1n;
-      return al_vec_ref([0n, msg], k__);
-    })();
-    if (pairp(erased)) {
-      return null;
-    } else {
-      send(engine, erased);
-      return true;
-    }
   }
 
   /** Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router. */
@@ -1961,7 +2036,7 @@ export namespace acr_observer {
 
   /**
    * Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
-   * engine dies, and forward every other command (replies flow straight from the engine to the caller).
+   * engine dies, and forward every client ObsCmd with full static type safety (replies flow straight to caller).
    */
   // local
   /** @caps (!io !actors !try) */
@@ -1998,9 +2073,201 @@ export namespace acr_observer {
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("sup-max-restarts")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (tail(tail(tail(tail(__xar_msg)))) === null)))))) {
       return sym("engine-gone");
     }
-    const msg = __xar_msg;
-    routerForward(engine, msg);
-    return routerLoop(engSup, port, engine);
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      return routerLoop(engSup, port, engine);
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("sup-ready")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      return routerLoop(engSup, port, engine);
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("child-done")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      return routerLoop(engSup, port, engine);
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("child-restarted")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (isPair(tail(tail(tail(tail(__xar_msg))))) && true && (tail(tail(tail(tail(tail(__xar_msg))))) === null))))))) {
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetHttpPort")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetHttpPort(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsReg")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const pk = __xar_msg.target;
+      const px = __xar_msg.proxy;
+      const nm = __xar_msg.name;
+      const ro = __xar_msg.role;
+      const tg = __xar_msg.tags;
+      trySendEngine(engine, ObsReg(rt, r, pk, px, nm, ro, tg));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsUnreg")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const pk = __xar_msg.target;
+      trySendEngine(engine, ObsUnreg(rt, r, pk));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsMetric")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const pk = __xar_msg.target;
+      const d = __xar_msg.msgDelta;
+      const l = __xar_msg.latencyUs;
+      trySendEngine(engine, ObsMetric(rt, r, pk, d, l));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsRecordEvent")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const k = __xar_msg.kind;
+      const pid = __xar_msg.pidId;
+      const nm = __xar_msg.name;
+      const det = __xar_msg.detail;
+      const l = __xar_msg.latencyUs;
+      trySendEngine(engine, ObsRecordEvent(rt, r, k, pid, nm, det, l));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetProcesses")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetProcesses(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetProcessInfo")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const pk = __xar_msg.target;
+      trySendEngine(engine, ObsGetProcessInfo(rt, r, pk));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetSummary")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetSummary(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetInternals")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetInternals(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsRegSup")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const pk = __xar_msg.supPid;
+      const px = __xar_msg.proxy;
+      const nm = __xar_msg.name;
+      const st = __xar_msg.strategy;
+      const pid = __xar_msg.parentId;
+      const ch = __xar_msg.children;
+      const rs = __xar_msg.restarts;
+      const hl = __xar_msg.health;
+      trySendEngine(engine, ObsRegSup(rt, r, pk, px, nm, st, pid, ch, rs, hl));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsUnregSup")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const pk = __xar_msg.supPid;
+      trySendEngine(engine, ObsUnregSup(rt, r, pk));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsRecordRestart")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const sid = __xar_msg.supId;
+      const det = __xar_msg.detail;
+      trySendEngine(engine, ObsRecordRestart(rt, r, sid, det));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetTree")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetTree(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetEvents")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetEvents(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetSnapshotJson")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetSnapshotJson(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetSummaryJson")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetSummaryJson(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetProcessesJson")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetProcessesJson(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetTreeJson")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetTreeJson(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsGetEventsJson")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsGetEventsJson(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsKillById")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const id = __xar_msg.id;
+      const orig = __xar_msg.origin;
+      trySendEngine(engine, ObsKillById(rt, r, id, orig));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsWsAttach")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      const sub = __xar_msg.sub;
+      trySendEngine(engine, ObsWsAttach(rt, r, sub));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsWsAck")) {
+      const sub = __xar_msg.sub;
+      trySendEngine(engine, ObsWsAck(sub));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsWsDetach")) {
+      const sub = __xar_msg.sub;
+      trySendEngine(engine, ObsWsDetach(sub));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsShutdown")) {
+      const rt = __xar_msg.replyTo;
+      const r = __xar_msg.ref;
+      trySendEngine(engine, ObsShutdown(rt, r));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsPushHttpPort")) {
+      const p = __xar_msg.port;
+      trySendEngine(engine, ObsPushHttpPort(p));
+      return routerLoop(engSup, port, engine);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ObsTargetDown")) {
+      const pk = __xar_msg.target;
+      const why = __xar_msg.reason;
+      trySendEngine(engine, ObsTargetDown(pk, why));
+      return routerLoop(engSup, port, engine);
+    }
+    return null;
   }
 
   /**
@@ -2126,11 +2393,11 @@ export namespace acr_observer {
   // local
   /** @caps !actors */
   function awaitObsReply(ref: bigint): ObsReply {
-    const __xar_t18_tmp738 = awaitObsReplyOpt(ref, 5000n);
-    if ((__xar_t18_tmp738 === null)) {
+    const __xar_t18_tmp757 = awaitObsReplyOpt(ref, 5000n);
+    if ((__xar_t18_tmp757 === null)) {
       throw new Error("acr_observer: engine rpc timeout");
     } else {
-      const rep = __xar_t18_tmp738;
+      const rep = __xar_t18_tmp757;
       return rep;
     }
   }
@@ -2142,11 +2409,11 @@ export namespace acr_observer {
     if ((!(al_truthy(trySendEngine(engine, cmd))))) {
       return null;
     } else {
-      const __xar_t18_tmp738 = awaitObsReplyOpt(ref, timeoutMs);
-      if ((__xar_t18_tmp738 === null)) {
+      const __xar_t18_tmp757 = awaitObsReplyOpt(ref, timeoutMs);
+      if ((__xar_t18_tmp757 === null)) {
         return null;
       } else {
-        const rep = __xar_t18_tmp738;
+        const rep = __xar_t18_tmp757;
         const __xar_m = rep;
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ObsJsonReply")) {
           const j = __xar_m.json;
@@ -2295,21 +2562,21 @@ export namespace acr_observer {
   /** Extract lowercase HTTP header hname from request record req, returning "" if absent. */
   // local
   function reqHeader(req: http.Httpreq, hname: string): string {
-    const __xar_t18_tmp738 = req;
-    const __xar_t18_tmp739 = (__xar_t18_tmp738 instanceof Map);
-    const __xar_t18_tmp740 = (al_truthy(__xar_t18_tmp739) ? ((__xar_t18_tmp738).get(sym(":headers")) ?? null) : null);
-    const __xar_t18_tmp741 = (
-      al_truthy(__xar_t18_tmp739)
-        ? ((__xar_t18_tmp740 === null) ? (__xar_t18_tmp738).has(sym(":headers")) : true)
+    const __xar_t18_tmp757 = req;
+    const __xar_t18_tmp758 = (__xar_t18_tmp757 instanceof Map);
+    const __xar_t18_tmp759 = (al_truthy(__xar_t18_tmp758) ? ((__xar_t18_tmp757).get(sym(":headers")) ?? null) : null);
+    const __xar_t18_tmp760 = (
+      al_truthy(__xar_t18_tmp758)
+        ? ((__xar_t18_tmp759 === null) ? (__xar_t18_tmp757).has(sym(":headers")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp739) && al_truthy(__xar_t18_tmp741))) {
-      const hdrs = __xar_t18_tmp740;
-      const __xar_t18_tmp738_2 = (hdrs.get(hname) ?? null);
-      if ((__xar_t18_tmp738_2 === null)) {
+    if ((al_truthy(__xar_t18_tmp758) && al_truthy(__xar_t18_tmp760))) {
+      const hdrs = __xar_t18_tmp759;
+      const __xar_t18_tmp757_2 = (hdrs.get(hname) ?? null);
+      if ((__xar_t18_tmp757_2 === null)) {
         return "";
       } else {
-        const val = __xar_t18_tmp738_2;
+        const val = __xar_t18_tmp757_2;
         if (stringp(val)) {
           return val;
         } else {
@@ -2324,16 +2591,16 @@ export namespace acr_observer {
   /** Report whether request record req carries header hname at all, so an empty value is told apart from absence. */
   // local
   function reqHasHeader(req: http.Httpreq, hname: string): boolean {
-    const __xar_t18_tmp738 = req;
-    const __xar_t18_tmp739 = (__xar_t18_tmp738 instanceof Map);
-    const __xar_t18_tmp740 = (al_truthy(__xar_t18_tmp739) ? ((__xar_t18_tmp738).get(sym(":headers")) ?? null) : null);
-    const __xar_t18_tmp741 = (
-      al_truthy(__xar_t18_tmp739)
-        ? ((__xar_t18_tmp740 === null) ? (__xar_t18_tmp738).has(sym(":headers")) : true)
+    const __xar_t18_tmp757 = req;
+    const __xar_t18_tmp758 = (__xar_t18_tmp757 instanceof Map);
+    const __xar_t18_tmp759 = (al_truthy(__xar_t18_tmp758) ? ((__xar_t18_tmp757).get(sym(":headers")) ?? null) : null);
+    const __xar_t18_tmp760 = (
+      al_truthy(__xar_t18_tmp758)
+        ? ((__xar_t18_tmp759 === null) ? (__xar_t18_tmp757).has(sym(":headers")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp739) && al_truthy(__xar_t18_tmp741))) {
-      const hdrs = __xar_t18_tmp740;
+    if ((al_truthy(__xar_t18_tmp758) && al_truthy(__xar_t18_tmp760))) {
+      const hdrs = __xar_t18_tmp759;
       return al_bool(hdrs.has(hname));
     } else {
       throw new Error("Match failure");
@@ -2344,11 +2611,11 @@ export namespace acr_observer {
   // local
   /** @caps (!actors !try) */
   function httpJsonRpcResp(engine: Pid<ObsCmd>, ref: bigint, cmd: ObsCmd): http.Httpresp {
-    const __xar_t18_tmp738 = rpcJsonOpt(engine, ref, cmd, 1500n);
-    if ((__xar_t18_tmp738 === null)) {
+    const __xar_t18_tmp757 = rpcJsonOpt(engine, ref, cmd, 1500n);
+    if ((__xar_t18_tmp757 === null)) {
       return httpJsonResp(503n, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
     } else {
-      const body = __xar_t18_tmp738;
+      const body = __xar_t18_tmp757;
       return httpJsonResp(200n, body);
     }
   }
@@ -2380,11 +2647,11 @@ export namespace acr_observer {
           if ((!(al_truthy(trySendEngine(engine, ObsKillById(self(), ref, id, origin)))))) {
             return httpJsonResp(503n, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
           } else {
-            const __xar_t18_tmp738 = awaitObsReplyOpt(ref, 1500n);
-            if ((__xar_t18_tmp738 === null)) {
+            const __xar_t18_tmp757 = awaitObsReplyOpt(ref, 1500n);
+            if ((__xar_t18_tmp757 === null)) {
               return httpJsonResp(503n, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
             } else {
-              const rep = __xar_t18_tmp738;
+              const rep = __xar_t18_tmp757;
               const __xar_m_2 = rep;
               if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "ObsKillReply")) {
                 const st = __xar_m_2.status;
@@ -2410,152 +2677,152 @@ export namespace acr_observer {
     if ((!(al_truthy(hostHeaderOkP(reqHasHeader(req, "host"), reqHeader(req, "host")))))) {
       return httpJsonResp(403n, "{\"ok\":false,\"error\":\"forbidden_host\"}");
     } else {
-      const __xar_t18_tmp738 = req;
-      const __xar_t18_tmp739 = (__xar_t18_tmp738 instanceof Map);
-      const __xar_t18_tmp740 = (al_truthy(__xar_t18_tmp739) ? ((__xar_t18_tmp738).get(sym(":method")) ?? null) : null);
-      const __xar_t18_tmp741 = (
-        al_truthy(__xar_t18_tmp739)
-          ? ((__xar_t18_tmp740 === null) ? (__xar_t18_tmp738).has(sym(":method")) : true)
+      const __xar_t18_tmp757 = req;
+      const __xar_t18_tmp758 = (__xar_t18_tmp757 instanceof Map);
+      const __xar_t18_tmp759 = (al_truthy(__xar_t18_tmp758) ? ((__xar_t18_tmp757).get(sym(":method")) ?? null) : null);
+      const __xar_t18_tmp760 = (
+        al_truthy(__xar_t18_tmp758)
+          ? ((__xar_t18_tmp759 === null) ? (__xar_t18_tmp757).has(sym(":method")) : true)
           : null
       );
-      const __xar_t18_tmp742 = (
-        al_truthy((al_truthy(__xar_t18_tmp739) ? __xar_t18_tmp741 : null))
-          ? (al_equal(__xar_t18_tmp740, "GET") === true)
+      const __xar_t18_tmp761 = (
+        al_truthy((al_truthy(__xar_t18_tmp758) ? __xar_t18_tmp760 : null))
+          ? (al_equal(__xar_t18_tmp759, "GET") === true)
           : null
       );
-      const __xar_t18_tmp743 = (al_truthy(__xar_t18_tmp742) ? ((__xar_t18_tmp738).get(sym(":path")) ?? null) : null);
-      const __xar_t18_tmp744 = (
-        al_truthy(__xar_t18_tmp742)
-          ? ((__xar_t18_tmp743 === null) ? (__xar_t18_tmp738).has(sym(":path")) : true)
+      const __xar_t18_tmp762 = (al_truthy(__xar_t18_tmp761) ? ((__xar_t18_tmp757).get(sym(":path")) ?? null) : null);
+      const __xar_t18_tmp763 = (
+        al_truthy(__xar_t18_tmp761)
+          ? ((__xar_t18_tmp762 === null) ? (__xar_t18_tmp757).has(sym(":path")) : true)
           : null
       );
-      if (((al_truthy(__xar_t18_tmp742) && al_truthy(__xar_t18_tmp744)) &&
-        (al_equal(__xar_t18_tmp743, "/") === true))) {
+      if (((al_truthy(__xar_t18_tmp761) && al_truthy(__xar_t18_tmp763)) &&
+        (al_equal(__xar_t18_tmp762, "/") === true))) {
         return httpHtmlResp(200n, htmlBody);
       } else {
-        const __xar_t18_tmp739_2 = (__xar_t18_tmp738 instanceof Map);
-        const __xar_t18_tmp740_2 = (al_truthy(__xar_t18_tmp739_2) ? ((__xar_t18_tmp738).get(sym(":method")) ?? null) : null);
-        const __xar_t18_tmp741_2 = (
-          al_truthy(__xar_t18_tmp739_2)
-            ? ((__xar_t18_tmp740_2 === null) ? (__xar_t18_tmp738).has(sym(":method")) : true)
+        const __xar_t18_tmp758_2 = (__xar_t18_tmp757 instanceof Map);
+        const __xar_t18_tmp759_2 = (al_truthy(__xar_t18_tmp758_2) ? ((__xar_t18_tmp757).get(sym(":method")) ?? null) : null);
+        const __xar_t18_tmp760_2 = (
+          al_truthy(__xar_t18_tmp758_2)
+            ? ((__xar_t18_tmp759_2 === null) ? (__xar_t18_tmp757).has(sym(":method")) : true)
             : null
         );
-        const __xar_t18_tmp742_2 = (
-          al_truthy((al_truthy(__xar_t18_tmp739_2) ? __xar_t18_tmp741_2 : null))
-            ? (al_equal(__xar_t18_tmp740_2, "GET") === true)
+        const __xar_t18_tmp761_2 = (
+          al_truthy((al_truthy(__xar_t18_tmp758_2) ? __xar_t18_tmp760_2 : null))
+            ? (al_equal(__xar_t18_tmp759_2, "GET") === true)
             : null
         );
-        const __xar_t18_tmp743_2 = (al_truthy(__xar_t18_tmp742_2) ? ((__xar_t18_tmp738).get(sym(":path")) ?? null) : null);
-        const __xar_t18_tmp744_2 = (
-          al_truthy(__xar_t18_tmp742_2)
-            ? ((__xar_t18_tmp743_2 === null) ? (__xar_t18_tmp738).has(sym(":path")) : true)
+        const __xar_t18_tmp762_2 = (al_truthy(__xar_t18_tmp761_2) ? ((__xar_t18_tmp757).get(sym(":path")) ?? null) : null);
+        const __xar_t18_tmp763_2 = (
+          al_truthy(__xar_t18_tmp761_2)
+            ? ((__xar_t18_tmp762_2 === null) ? (__xar_t18_tmp757).has(sym(":path")) : true)
             : null
         );
-        if (((al_truthy(__xar_t18_tmp742_2) && al_truthy(__xar_t18_tmp744_2)) &&
-          (al_equal(__xar_t18_tmp743_2, "/api/summary") === true))) {
+        if (((al_truthy(__xar_t18_tmp761_2) && al_truthy(__xar_t18_tmp763_2)) &&
+          (al_equal(__xar_t18_tmp762_2, "/api/summary") === true))) {
           const ref = nextRpcRef();
           return httpJsonRpcResp(engine, ref, ObsGetSummaryJson(self(), ref));
         } else {
-          const __xar_t18_tmp739_3 = (__xar_t18_tmp738 instanceof Map);
-          const __xar_t18_tmp740_3 = (al_truthy(__xar_t18_tmp739_3) ? ((__xar_t18_tmp738).get(sym(":method")) ?? null) : null);
-          const __xar_t18_tmp741_3 = (
-            al_truthy(__xar_t18_tmp739_3)
-              ? ((__xar_t18_tmp740_3 === null) ? (__xar_t18_tmp738).has(sym(":method")) : true)
+          const __xar_t18_tmp758_3 = (__xar_t18_tmp757 instanceof Map);
+          const __xar_t18_tmp759_3 = (al_truthy(__xar_t18_tmp758_3) ? ((__xar_t18_tmp757).get(sym(":method")) ?? null) : null);
+          const __xar_t18_tmp760_3 = (
+            al_truthy(__xar_t18_tmp758_3)
+              ? ((__xar_t18_tmp759_3 === null) ? (__xar_t18_tmp757).has(sym(":method")) : true)
               : null
           );
-          const __xar_t18_tmp742_3 = (
-            al_truthy((al_truthy(__xar_t18_tmp739_3) ? __xar_t18_tmp741_3 : null))
-              ? (al_equal(__xar_t18_tmp740_3, "GET") === true)
+          const __xar_t18_tmp761_3 = (
+            al_truthy((al_truthy(__xar_t18_tmp758_3) ? __xar_t18_tmp760_3 : null))
+              ? (al_equal(__xar_t18_tmp759_3, "GET") === true)
               : null
           );
-          const __xar_t18_tmp743_3 = (al_truthy(__xar_t18_tmp742_3) ? ((__xar_t18_tmp738).get(sym(":path")) ?? null) : null);
-          const __xar_t18_tmp744_3 = (
-            al_truthy(__xar_t18_tmp742_3)
-              ? ((__xar_t18_tmp743_3 === null) ? (__xar_t18_tmp738).has(sym(":path")) : true)
+          const __xar_t18_tmp762_3 = (al_truthy(__xar_t18_tmp761_3) ? ((__xar_t18_tmp757).get(sym(":path")) ?? null) : null);
+          const __xar_t18_tmp763_3 = (
+            al_truthy(__xar_t18_tmp761_3)
+              ? ((__xar_t18_tmp762_3 === null) ? (__xar_t18_tmp757).has(sym(":path")) : true)
               : null
           );
-          if (((al_truthy(__xar_t18_tmp742_3) && al_truthy(__xar_t18_tmp744_3)) &&
-            (al_equal(__xar_t18_tmp743_3, "/api/processes") === true))) {
+          if (((al_truthy(__xar_t18_tmp761_3) && al_truthy(__xar_t18_tmp763_3)) &&
+            (al_equal(__xar_t18_tmp762_3, "/api/processes") === true))) {
             const ref = nextRpcRef();
             return httpJsonRpcResp(engine, ref, ObsGetProcessesJson(self(), ref));
           } else {
-            const __xar_t18_tmp739_4 = (__xar_t18_tmp738 instanceof Map);
-            const __xar_t18_tmp740_4 = (al_truthy(__xar_t18_tmp739_4) ? ((__xar_t18_tmp738).get(sym(":method")) ?? null) : null);
-            const __xar_t18_tmp741_4 = (
-              al_truthy(__xar_t18_tmp739_4)
-                ? ((__xar_t18_tmp740_4 === null) ? (__xar_t18_tmp738).has(sym(":method")) : true)
+            const __xar_t18_tmp758_4 = (__xar_t18_tmp757 instanceof Map);
+            const __xar_t18_tmp759_4 = (al_truthy(__xar_t18_tmp758_4) ? ((__xar_t18_tmp757).get(sym(":method")) ?? null) : null);
+            const __xar_t18_tmp760_4 = (
+              al_truthy(__xar_t18_tmp758_4)
+                ? ((__xar_t18_tmp759_4 === null) ? (__xar_t18_tmp757).has(sym(":method")) : true)
                 : null
             );
-            const __xar_t18_tmp742_4 = (
-              al_truthy((al_truthy(__xar_t18_tmp739_4) ? __xar_t18_tmp741_4 : null))
-                ? (al_equal(__xar_t18_tmp740_4, "GET") === true)
+            const __xar_t18_tmp761_4 = (
+              al_truthy((al_truthy(__xar_t18_tmp758_4) ? __xar_t18_tmp760_4 : null))
+                ? (al_equal(__xar_t18_tmp759_4, "GET") === true)
                 : null
             );
-            const __xar_t18_tmp743_4 = (al_truthy(__xar_t18_tmp742_4) ? ((__xar_t18_tmp738).get(sym(":path")) ?? null) : null);
-            const __xar_t18_tmp744_4 = (
-              al_truthy(__xar_t18_tmp742_4)
-                ? ((__xar_t18_tmp743_4 === null) ? (__xar_t18_tmp738).has(sym(":path")) : true)
+            const __xar_t18_tmp762_4 = (al_truthy(__xar_t18_tmp761_4) ? ((__xar_t18_tmp757).get(sym(":path")) ?? null) : null);
+            const __xar_t18_tmp763_4 = (
+              al_truthy(__xar_t18_tmp761_4)
+                ? ((__xar_t18_tmp762_4 === null) ? (__xar_t18_tmp757).has(sym(":path")) : true)
                 : null
             );
-            if (((al_truthy(__xar_t18_tmp742_4) && al_truthy(__xar_t18_tmp744_4)) &&
-              (al_equal(__xar_t18_tmp743_4, "/api/tree") === true))) {
+            if (((al_truthy(__xar_t18_tmp761_4) && al_truthy(__xar_t18_tmp763_4)) &&
+              (al_equal(__xar_t18_tmp762_4, "/api/tree") === true))) {
               const ref = nextRpcRef();
               return httpJsonRpcResp(engine, ref, ObsGetTreeJson(self(), ref));
             } else {
-              const __xar_t18_tmp739_5 = (__xar_t18_tmp738 instanceof Map);
-              const __xar_t18_tmp740_5 = (al_truthy(__xar_t18_tmp739_5) ? ((__xar_t18_tmp738).get(sym(":method")) ?? null) : null);
-              const __xar_t18_tmp741_5 = (
-                al_truthy(__xar_t18_tmp739_5)
-                  ? ((__xar_t18_tmp740_5 === null) ? (__xar_t18_tmp738).has(sym(":method")) : true)
+              const __xar_t18_tmp758_5 = (__xar_t18_tmp757 instanceof Map);
+              const __xar_t18_tmp759_5 = (al_truthy(__xar_t18_tmp758_5) ? ((__xar_t18_tmp757).get(sym(":method")) ?? null) : null);
+              const __xar_t18_tmp760_5 = (
+                al_truthy(__xar_t18_tmp758_5)
+                  ? ((__xar_t18_tmp759_5 === null) ? (__xar_t18_tmp757).has(sym(":method")) : true)
                   : null
               );
-              const __xar_t18_tmp742_5 = (
-                al_truthy((al_truthy(__xar_t18_tmp739_5) ? __xar_t18_tmp741_5 : null))
-                  ? (al_equal(__xar_t18_tmp740_5, "GET") === true)
+              const __xar_t18_tmp761_5 = (
+                al_truthy((al_truthy(__xar_t18_tmp758_5) ? __xar_t18_tmp760_5 : null))
+                  ? (al_equal(__xar_t18_tmp759_5, "GET") === true)
                   : null
               );
-              const __xar_t18_tmp743_5 = (al_truthy(__xar_t18_tmp742_5) ? ((__xar_t18_tmp738).get(sym(":path")) ?? null) : null);
-              const __xar_t18_tmp744_5 = (
-                al_truthy(__xar_t18_tmp742_5)
-                  ? ((__xar_t18_tmp743_5 === null) ? (__xar_t18_tmp738).has(sym(":path")) : true)
+              const __xar_t18_tmp762_5 = (al_truthy(__xar_t18_tmp761_5) ? ((__xar_t18_tmp757).get(sym(":path")) ?? null) : null);
+              const __xar_t18_tmp763_5 = (
+                al_truthy(__xar_t18_tmp761_5)
+                  ? ((__xar_t18_tmp762_5 === null) ? (__xar_t18_tmp757).has(sym(":path")) : true)
                   : null
               );
-              if (((al_truthy(__xar_t18_tmp742_5) && al_truthy(__xar_t18_tmp744_5)) &&
-                (al_equal(__xar_t18_tmp743_5, "/api/events") === true))) {
+              if (((al_truthy(__xar_t18_tmp761_5) && al_truthy(__xar_t18_tmp763_5)) &&
+                (al_equal(__xar_t18_tmp762_5, "/api/events") === true))) {
                 const ref = nextRpcRef();
                 return httpJsonRpcResp(engine, ref, ObsGetEventsJson(self(), ref));
               } else {
-                const __xar_t18_tmp739_6 = (__xar_t18_tmp738 instanceof Map);
-                const __xar_t18_tmp740_6 = (al_truthy(__xar_t18_tmp739_6) ? ((__xar_t18_tmp738).get(sym(":method")) ?? null) : null);
-                const __xar_t18_tmp741_6 = (
-                  al_truthy(__xar_t18_tmp739_6)
-                    ? ((__xar_t18_tmp740_6 === null) ? (__xar_t18_tmp738).has(sym(":method")) : true)
+                const __xar_t18_tmp758_6 = (__xar_t18_tmp757 instanceof Map);
+                const __xar_t18_tmp759_6 = (al_truthy(__xar_t18_tmp758_6) ? ((__xar_t18_tmp757).get(sym(":method")) ?? null) : null);
+                const __xar_t18_tmp760_6 = (
+                  al_truthy(__xar_t18_tmp758_6)
+                    ? ((__xar_t18_tmp759_6 === null) ? (__xar_t18_tmp757).has(sym(":method")) : true)
                     : null
                 );
-                const __xar_t18_tmp742_6 = (
-                  al_truthy((al_truthy(__xar_t18_tmp739_6) ? __xar_t18_tmp741_6 : null))
-                    ? (al_equal(__xar_t18_tmp740_6, "POST") === true)
+                const __xar_t18_tmp761_6 = (
+                  al_truthy((al_truthy(__xar_t18_tmp758_6) ? __xar_t18_tmp760_6 : null))
+                    ? (al_equal(__xar_t18_tmp759_6, "POST") === true)
                     : null
                 );
-                const __xar_t18_tmp743_6 = (al_truthy(__xar_t18_tmp742_6) ? ((__xar_t18_tmp738).get(sym(":path")) ?? null) : null);
-                const __xar_t18_tmp744_6 = (
-                  al_truthy(__xar_t18_tmp742_6)
-                    ? ((__xar_t18_tmp743_6 === null) ? (__xar_t18_tmp738).has(sym(":path")) : true)
+                const __xar_t18_tmp762_6 = (al_truthy(__xar_t18_tmp761_6) ? ((__xar_t18_tmp757).get(sym(":path")) ?? null) : null);
+                const __xar_t18_tmp763_6 = (
+                  al_truthy(__xar_t18_tmp761_6)
+                    ? ((__xar_t18_tmp762_6 === null) ? (__xar_t18_tmp757).has(sym(":path")) : true)
                     : null
                 );
-                const __xar_t18_tmp745 = (
-                  al_truthy((al_truthy(__xar_t18_tmp742_6) ? __xar_t18_tmp744_6 : null))
-                    ? (al_equal(__xar_t18_tmp743_6, "/api/kill") === true)
+                const __xar_t18_tmp764 = (
+                  al_truthy((al_truthy(__xar_t18_tmp761_6) ? __xar_t18_tmp763_6 : null))
+                    ? (al_equal(__xar_t18_tmp762_6, "/api/kill") === true)
                     : null
                 );
-                const __xar_t18_tmp746 = (al_truthy(__xar_t18_tmp745) ? ((__xar_t18_tmp738).get(sym(":query")) ?? null) : null);
-                const __xar_t18_tmp747 = (
-                  al_truthy(__xar_t18_tmp745)
-                    ? ((__xar_t18_tmp746 === null) ? (__xar_t18_tmp738).has(sym(":query")) : true)
+                const __xar_t18_tmp765 = (al_truthy(__xar_t18_tmp764) ? ((__xar_t18_tmp757).get(sym(":query")) ?? null) : null);
+                const __xar_t18_tmp766 = (
+                  al_truthy(__xar_t18_tmp764)
+                    ? ((__xar_t18_tmp765 === null) ? (__xar_t18_tmp757).has(sym(":query")) : true)
                     : null
                 );
-                if ((al_truthy(__xar_t18_tmp745) && al_truthy(__xar_t18_tmp747))) {
-                  const query = __xar_t18_tmp746;
+                if ((al_truthy(__xar_t18_tmp764) && al_truthy(__xar_t18_tmp766))) {
+                  const query = __xar_t18_tmp765;
                   return handleHttpKill(engine, opts, killToken, query, reqHeader(req, "origin"), reqHeader(req, "x-observer-token"));
                 } else {
                   return httpJsonResp(404n, "{\"error\":\"not_found\"}");
@@ -2598,11 +2865,11 @@ export namespace acr_observer {
     } else if (al_eq(k, sym("text"))) {
       if ((al_equal(ws.wsmessageData(msg), "snapshot") || al_equal(ws.wsmessageData(msg), "refresh"))) {
         const ref = nextRpcRef();
-        const __xar_t18_tmp738 = rpcJsonOpt(engine, ref, ObsGetSnapshotJson(self(), ref), 1500n);
-        if ((__xar_t18_tmp738 === null)) {
+        const __xar_t18_tmp757 = rpcJsonOpt(engine, ref, ObsGetSnapshotJson(self(), ref), 1500n);
+        if ((__xar_t18_tmp757 === null)) {
           return null;
         } else {
-          const snap = __xar_t18_tmp738;
+          const snap = __xar_t18_tmp757;
           return ws.acrWsSendText(conn, snap);
         }
       } else {
@@ -2635,20 +2902,20 @@ export namespace acr_observer {
     if (al_truthy(pusherDead)) {
       return sym("pusher-dead");
     } else {
-      const __xar_t18_tmp738 = ws.acrWsRecvTimeout(conn, 2000n);
-      if ((__xar_t18_tmp738 === null)) {
+      const __xar_t18_tmp757 = ws.acrWsRecvTimeout(conn, 2000n);
+      if ((__xar_t18_tmp757 === null)) {
         const t0 = sysTimeNs();
         const probe = ws.acrWsRecvTimeout(conn, 60n);
         const dtMs = al_div((sysTimeNs() - t0), 1000000n);
-        const __xar_t18_tmp738_2 = probe;
-        if ((__xar_t18_tmp738_2 === null)) {
+        const __xar_t18_tmp757_2 = probe;
+        if ((__xar_t18_tmp757_2 === null)) {
           if ((dtMs < 25n)) {
             return sym("eof");
           } else {
             return wsRecvLoop(conn, engine, pusher);
           }
         } else {
-          const pmsg = __xar_t18_tmp738_2;
+          const pmsg = __xar_t18_tmp757_2;
           if (al_truthy(wsHandleIncoming(conn, engine, pmsg))) {
             return wsRecvLoop(conn, engine, pusher);
           } else {
@@ -2656,7 +2923,7 @@ export namespace acr_observer {
           }
         }
       } else {
-        const msg = __xar_t18_tmp738;
+        const msg = __xar_t18_tmp757;
         if (al_truthy(wsHandleIncoming(conn, engine, msg))) {
           return wsRecvLoop(conn, engine, pusher);
         } else {
@@ -2674,11 +2941,11 @@ export namespace acr_observer {
     if ((!(al_truthy(trySendEngine(engine, ObsGetHttpPort(self(), ref)))))) {
       return -1n;
     } else {
-      const __xar_t18_tmp738 = awaitObsReplyOpt(ref, 1500n);
-      if ((__xar_t18_tmp738 === null)) {
+      const __xar_t18_tmp757 = awaitObsReplyOpt(ref, 1500n);
+      if ((__xar_t18_tmp757 === null)) {
         return -1n;
       } else {
-        const rep = __xar_t18_tmp738;
+        const rep = __xar_t18_tmp757;
         const __xar_m = rep;
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ObsIdReply")) {
           const p = __xar_m.id;
@@ -2721,11 +2988,11 @@ export namespace acr_observer {
       if ((al_truthy(trySendEngine(engine, ObsWsAttach(self(), aref, pusher))) &&
         (!(awaitObsReplyOpt(aref, 1500n) === null)))) {
         const sref = nextRpcRef();
-        const __xar_t18_tmp738 = rpcJsonOpt(engine, sref, ObsGetSnapshotJson(self(), sref), 1500n);
-        if ((__xar_t18_tmp738 === null)) {
+        const __xar_t18_tmp757 = rpcJsonOpt(engine, sref, ObsGetSnapshotJson(self(), sref), 1500n);
+        if ((__xar_t18_tmp757 === null)) {
           null;
         } else {
-          const snap = __xar_t18_tmp738;
+          const snap = __xar_t18_tmp757;
           if (al_truthy(ws.acrWsSendText(conn, snap))) {
             wsRecvLoop(conn, engine, pusher);
           }
@@ -2777,11 +3044,11 @@ export namespace acr_observer {
     const router = observerRouter(o);
     const ref = nextRpcRef();
     send(router, ObsGetEngine(self(), ref));
-    const __xar_t18_tmp738 = awaitObsReplyOpt(ref, 2000n);
-    if ((__xar_t18_tmp738 === null)) {
+    const __xar_t18_tmp757 = awaitObsReplyOpt(ref, 2000n);
+    if ((__xar_t18_tmp757 === null)) {
       return router;
     } else {
-      const rep = __xar_t18_tmp738;
+      const rep = __xar_t18_tmp757;
       const __xar_m = rep;
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ObsEngineReply")) {
         const e = __xar_m.engine;
@@ -2799,11 +3066,11 @@ export namespace acr_observer {
     if ((!(al_truthy(trySendEngine(router, ObsRouterStop(self(), ref)))))) {
       return null;
     } else {
-      const __xar_t18_tmp738 = awaitObsReplyOpt(ref, 6000n);
-      if ((__xar_t18_tmp738 === null)) {
+      const __xar_t18_tmp757 = awaitObsReplyOpt(ref, 6000n);
+      if ((__xar_t18_tmp757 === null)) {
         return null;
       } else {
-        const rep = __xar_t18_tmp738;
+        const rep = __xar_t18_tmp757;
         const __xar_m = rep;
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ObsAck")) {
           const ok = __xar_m.ok;
@@ -2853,11 +3120,11 @@ export namespace acr_observer {
             : null
         );
         const wport = (() => {
-          const __xar_t18_tmp738 = wsSrv;
-          if ((__xar_t18_tmp738 === null)) {
+          const __xar_t18_tmp757 = wsSrv;
+          if ((__xar_t18_tmp757 === null)) {
             return 0n;
           } else {
-            const w = __xar_t18_tmp738;
+            const w = __xar_t18_tmp757;
             return ws.acrWsPort(w);
           }
         })();
@@ -2872,15 +3139,15 @@ export namespace acr_observer {
             return hopts;
           })()
         );
-        const __xar_t18_tmp738 = httpSrv;
-        if ((__xar_t18_tmp738 === null)) {
+        const __xar_t18_tmp757 = httpSrv;
+        if ((__xar_t18_tmp757 === null)) {
           const sref = nextRpcRef();
           {
-            const __xar_t18_tmp738_2 = wsSrv;
-            if ((__xar_t18_tmp738_2 === null)) {
+            const __xar_t18_tmp757_2 = wsSrv;
+            if ((__xar_t18_tmp757_2 === null)) {
               null;
             } else {
-              const w = __xar_t18_tmp738_2;
+              const w = __xar_t18_tmp757_2;
               ws.acrWsStop(w);
             }
           }
@@ -2889,7 +3156,7 @@ export namespace acr_observer {
           stopRouter(router);
           return null;
         } else {
-          const srv = __xar_t18_tmp738;
+          const srv = __xar_t18_tmp757;
           const boundPort = http.acrHttpPort(srv);
           const pref = nextRpcRef();
           send(router, ObsSetHttpPort(me, pref, boundPort));
@@ -2926,11 +3193,11 @@ export namespace acr_observer {
     const sref = nextRpcRef();
     http.acrHttpStop(observerHttpSrv(o));
     {
-      const __xar_t18_tmp738 = wsSrv;
-      if ((__xar_t18_tmp738 === null)) {
+      const __xar_t18_tmp757 = wsSrv;
+      if ((__xar_t18_tmp757 === null)) {
         null;
       } else {
-        const w = __xar_t18_tmp738;
+        const w = __xar_t18_tmp757;
         ws.acrWsStop(w);
       }
     }
@@ -2961,19 +3228,22 @@ export namespace acr_observer {
    */
   /** @caps (!io !actors) */
   export function observerRegister<M>(o: Observer, target: Pid<M>, name: string, role: string, tags: readonly string[]): bigint {
-    return obsCall(observerRouter(o), obsreg, asTargetPid(target)(name, role, tags), obsidreply, 0n);
+    const router = observerRouter(o);
+    const key = al_str(target);
+    const proxy = spawnTargetProxy(target, router, key);
+    return obsCall(router, obsreg, key(proxy, name, role, tags), obsidreply, 0n);
   }
 
   /** Remove actor target from the observer registry and log an unregister event. */
   /** @caps (!io !actors) */
   export function observerUnregister<M>(o: Observer, target: Pid<M>): boolean {
-    return obsCall(observerRouter(o), obsunreg, asTargetPid(target)(), obsack, null);
+    return obsCall(observerRouter(o), obsunreg, al_str(target)(), obsack, null);
   }
 
   /** Record message count delta and optional latency sample (microseconds) for target actor. */
   /** @caps (!io !actors) */
   export function observerRecordMetric<M>(o: Observer, target: Pid<M>, msgDelta: bigint, latencyUs: bigint): boolean {
-    return obsCall(observerRouter(o), obsmetric, asTargetPid(target)(msgDelta, latencyUs), obsack, null);
+    return obsCall(observerRouter(o), obsmetric, al_str(target)(msgDelta, latencyUs), obsack, null);
   }
 
   /** Append a custom trace or latency event to the bounded ring buffer, returning its sequence number. */
@@ -2991,7 +3261,7 @@ export namespace acr_observer {
   /** Return the tracked ObsProcess record for target actor, or nil if not registered. */
   /** @caps (!io !actors) */
   export function observerProcessInfo<M>(o: Observer, target: Pid<M>): ObsProcess | null {
-    return obsCall(observerRouter(o), obsgetprocessinfo, asTargetPid(target)(), obsprocinforeply, null);
+    return obsCall(observerRouter(o), obsgetprocessinfo, al_str(target)(), obsprocinforeply, null);
   }
 
   /** Return aggregate live/dead/crash/throughput/ring-buffer summary metrics. */
@@ -3012,13 +3282,16 @@ export namespace acr_observer {
    */
   /** @caps (!io !actors) */
   export function observerRegisterSupervisor<M>(o: Observer, supPid: Pid<M>, name: string, strategy: string, parentId: bigint, children: readonly bigint[], restarts: bigint, health: string): bigint {
-    return obsCall(observerRouter(o), obsregsup, asTargetPid(supPid)(name, strategy, parentId, children, restarts, health), obsidreply, 0n);
+    const router = observerRouter(o);
+    const key = al_str(supPid);
+    const proxy = spawnTargetProxy(supPid, router, key);
+    return obsCall(router, obsregsup, key(proxy, name, strategy, parentId, children, restarts, health), obsidreply, 0n);
   }
 
   /** Remove supervisor node sup-pid from the observer topology registry. */
   /** @caps (!io !actors) */
   export function observerUnregisterSupervisor<M>(o: Observer, supPid: Pid<M>): boolean {
-    return obsCall(observerRouter(o), obsunregsup, asTargetPid(supPid)(), obsack, null);
+    return obsCall(observerRouter(o), obsunregsup, al_str(supPid)(), obsack, null);
   }
 
   /** Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer. */

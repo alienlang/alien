@@ -1349,12 +1349,14 @@ def xac_resolve_tool(opts: XacOpts, key: str, self_dir: str, names: XacStrList, 
     if (not (explicit is None)):
         if al_num_eq(al_len(explicit), 0):
             return cons(None, (label + " binary path cannot be empty"))
-        elif (not al_truthy(xac_regular_file_p(explicit))):
-            return cons(None, (label + " binary not found: " + explicit))
-        elif (not (al_truthy(xac_executable_p(explicit)) and al_truthy(xac_exec_ok_p(explicit)))):
-            return cons(None, (label + " binary is not executable: " + explicit))
         else:
-            return cons(True, explicit)
+            st = xac_try_stat(explicit)
+            if (not al_truthy(xac_stat_regular_p(st))):
+                return cons(None, (label + " binary not found: " + explicit))
+            elif (not (al_truthy(xac_stat_regular_exec_p(st)) and al_truthy(xac_exec_ok_p(explicit)))):
+                return cons(None, (label + " binary is not executable: " + explicit))
+            else:
+                return cons(True, explicit)
     else:
         hit = xac_find_tool(self_dir, names)
         if (not (hit is None)):

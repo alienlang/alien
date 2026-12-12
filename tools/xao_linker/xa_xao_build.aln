@@ -299,10 +299,145 @@
     (let ((k (car ks)))
       (xal-ref-mod-entries-loop (cdr ks) mod-map (cons (cat k ":" (map-get-or mod-map k "")) acc)))))
 
-;; Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
-(def xal-xme-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (pre-parts vec) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list)) (!fs-ro !try)
+;; Return the index of the first `/` byte in `s[i..n)`, or -1 if absent.
+(def- xal-first-slash ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (at s i) 47) i)
+    (t (xal-first-slash s (fx+ i 1) n))))
+
+;; Insert lowercased macro name `nm` plus its suffixes after the first and last `/` (if qualified) into `acc`.
+(def- xal-pre-add-mac-name ((nm str) (acc xal-StrSet)) -> xal-StrSet
+  (let* ((low (string-downcase nm))
+         (n (len low))
+         (a1 (put acc low t))
+         (sf (xal-first-slash low 0 n))
+         (a2 (if (and (fx> sf 0) (fx< (fx+ sf 1) n)) (put a1 (sub low (fx+ sf 1) n) t) a1))
+         (sl (xal-xif-last-slash low 0 n -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (not (fx= sl sf)))
+      (put a2 (sub low (fx+ sl 1) n) t)
+      a2)))
+
+;; Insert all exported macro names of one module `mnm` into `acc` (both `mnm/mac` and bare `mac`).
+(def- xal-pre-add-mod-macs ((mnm str) macs (acc xal-StrSet)) -> xal-StrSet
+  (if (not (pairp macs))
+    acc
+    (let ((m (car macs)))
+      (xal-pre-add-mod-macs mnm (cdr macs)
+        (if (stringp m)
+          (xal-pre-add-mac-name (cat mnm "/" m) acc)
+          acc)))))
+
+;; Collect all exported macro names from `(xao-pre-mods (...))` entries into `acc`.
+(def- xal-pre-collect-mods-macs (ms (acc xal-StrSet)) -> xal-StrSet
+  (if (not (pairp ms))
+    acc
+    (let* ((e (car ms))
+           (mnm (if (and (pairp e) (stringp (car e))) (string-downcase (car e)) ""))
+           (macs (if (and (pairp e) (fx>= (xal-list-len e) 5)) (nth 4 e) nil)))
+      (xal-pre-collect-mods-macs (cdr ms)
+        (if (and (fx> (len mnm) 0) (pairp macs)) (xal-pre-add-mod-macs mnm macs acc) acc)))))
+
+;; Scan parsed prelude forms to build a header-only prelude `(xao-pre-types + xao-pre-mods)` and the complete set of
+;; prelude macro names (qualified and bare); fails closed returning nil on `xao-pre-alias`, non-`__xam_` helper defs,
+;; or any unrecognized prelude form.
+(def- xal-pre-hdr-scan (items hdr-rev (mnames xal-StrSet) (has-items bool))
+  (if (null items)
+    (if (and has-items (not (null hdr-rev)))
+      (vec (xal-format-sexp-lines (reverse hdr-rev) nil) mnames)
+      nil)
+    (let ((it (car items)))
+      (if (and (pairp it) (symbolp (car it)))
+        (let ((tag (string-downcase (str (car it)))))
+          (cond
+            ((and (equal tag "xao-pre-types") (pairp (cdr it)) (null (cddr it)))
+             (xal-pre-hdr-scan (cdr items) (cons it hdr-rev) mnames has-items))
+            ((and (equal tag "xao-pre-mods") (pairp (cdr it)) (null (cddr it)))
+             (xal-pre-hdr-scan (cdr items) (cons it hdr-rev)
+               (xal-pre-collect-mods-macs (cadr it) mnames) has-items))
+            ((and (equal tag "xao-pre-item") (pairp (cdr it)) (pairp (cddr it)) (null (cdr (cddr it))))
+             (let ((fm (nth 2 it)))
+               (if (and (pairp fm) (symbolp (car fm)) (pairp (cdr fm)) (symbolp (nth 1 fm)))
+                 (let ((ft (string-downcase (str (car fm))))
+                       (fn (string-downcase (str (nth 1 fm)))))
+                   (cond
+                     ((equal ft "defmacro")
+                      (xal-pre-hdr-scan (cdr items) hdr-rev (xal-pre-add-mac-name fn mnames) t))
+                     ((and (or (equal ft "def") (equal ft "def-") (equal ft "defun"))
+                           (fx>= (len fn) 6) (string-eq-at fn 0 "__xam_"))
+                      (xal-pre-hdr-scan (cdr items) hdr-rev mnames t))
+                     (t nil)))
+                 nil)))
+            (t nil)))
+        nil))))
+
+;; Build `#(hdr-pre-txt mnames)` for macro-free unit fast-path expansion, or nil to stay on the full prelude.
+(def- xal-pre-hdr-info ((pre-txt str)) !try
+  (let ((pr (xal-dup-parse pre-txt)))
+    (if (car pr) (xal-pre-hdr-scan (cdr pr) nil (map) nil) nil)))
+
+;; Return true when `tok` (or its suffix after its first or last `/`) matches a prelude macro name in `mnames`.
+(def- xal-tok-hits-mac-p ((tok str) (tl i64) (mnames xal-StrSet)) -> bool
+  (if (has mnames tok)
+    t
+    (let ((sf (xal-first-slash tok 0 tl)))
+      (if (fx<= sf 0)
+        nil
+        (or (and (fx< (fx+ sf 1) tl) (has mnames (sub tok (fx+ sf 1) tl)))
+            (let ((sl (xal-xif-last-slash tok 0 tl -1)))
+              (and (fx> sl sf) (fx< (fx+ sl 1) tl) (has mnames (sub tok (fx+ sl 1) tl)))))))))
+
+;; Fail-closed lexical scan testing whether a unit may invoke any prelude macro in `mnames` in head position `(<mac> ...)`
+;; (or in any position if the unit uses `(->> ...)` or `(progn ...)`), or contains `defmacro`, `macroexpand`,
+;; `load`/`include`/`require`, `__xam_*`, `|...|`, `#|`, `\`, or control bytes. Non-head tokens like return-type `->`
+;; never trigger false positives unless `(->> ...)` or `(progn ...)` also appears.
+(def- xal-unit-uses-pre-macros-loop ((s str) (i i64) (n i64) (mnames xal-StrSet) (after-lp bool) (has-thr bool) (any-hit bool)) -> bool
+  (if (fx>= i n)
+    (and has-thr any-hit)
+    (let ((c (at s i)))
+      (cond
+        ((or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13))
+         (xal-unit-uses-pre-macros-loop s (bytes-skip-ws s (fx+ i 1)) n mnames after-lp has-thr any-hit))
+        ((fx< c 32) t)
+        ((fx= c 59) (xal-unit-uses-pre-macros-loop s (xal-mac-skip-cmt s (fx+ i 1) n) n mnames after-lp has-thr any-hit))
+        ((fx= c 34) (xal-unit-uses-pre-macros-loop s (xal-mac-skip-str s (fx+ i 1) n) n mnames nil has-thr any-hit))
+        ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 124)) t)
+        ((or (fx= c 124) (fx= c 92)) t)
+        ((and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))
+         (xal-unit-uses-pre-macros-loop s (fx+ i 2) n mnames nil has-thr any-hit))
+        ((fx= c 40) (xal-unit-uses-pre-macros-loop s (fx+ i 1) n mnames t has-thr any-hit))
+        ((xal-prescan-delim-p c) (xal-unit-uses-pre-macros-loop s (fx+ i 1) n mnames nil has-thr any-hit))
+        (t
+         (let ((e (xal-prescan-atom-end s i n)))
+           (if (and (fx< e n)
+                    (or (fx= (at s e) 124)
+                        (fx= (at s e) 92)
+                        (and (fx< (at s e) 32) (not (or (fx= (at s e) 9) (fx= (at s e) 10) (fx= (at s e) 13))))))
+             t
+             (let* ((tok (string-downcase (sub s i e)))
+                    (tl (len tok))
+                    (mhit (xal-tok-hits-mac-p tok tl mnames)))
+               (cond
+                 ((or (equal tok "defmacro") (equal tok "macroexpand")) t)
+                 ((and after-lp (or (equal tok "load") (equal tok "include") (equal tok "require"))) t)
+                 ((and (fx>= tl 6) (string-eq-at tok 0 "__xam_")) t)
+                 ((and mhit (or after-lp has-thr)) t)
+                 ((and after-lp (or (equal tok "->>") (equal tok "progn")))
+                  (if any-hit t (xal-unit-uses-pre-macros-loop s e n mnames nil t nil)))
+                 (t (xal-unit-uses-pre-macros-loop s e n mnames nil has-thr (or any-hit mhit))))))))))))
+
+;; Return true if `src` may reference any macro in `mnames` (nil `mnames` forces conservative true).
+(def- xal-unit-uses-pre-macros-p ((src any) mnames) -> bool
+  (if (or (null mnames) (null src))
+    t
+    (let ((n (len src)))
+      (xal-unit-uses-pre-macros-loop src (xal-skip-shebang src n) n mnames nil nil nil))))
+
+;; Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, using the
+;; header-only prelude `hdr-ctx` for provably macro-free units to avoid JIT-compiling unused prelude macros) and enqueue parallel 'mexp' jobs for misses.
+(def xal-xme-collect-loop-ex ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (pre-parts vec) hdr-ctx (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list) (need-hdr bool)) (!fs-ro !try)
   (if (null fstats)
-    (values (reverse jobs-rev) (reverse entries-rev))
+    (values (reverse jobs-rev) (reverse entries-rev) need-hdr)
     (let* ((fs (car fstats))
            (idx (at fs 0))
            (p (at fs 1))
@@ -311,15 +446,25 @@
            (src-sha (car src-shas))
            (src (car srcs)))
       (if (not (xal-unit-needs-mexp-p src pmset))
-        (xal-xme-collect-loop (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts comp-key cache-dir compiler-bin secret queued jobs-rev (cons (cons nil fs) entries-rev))
+        (xal-xme-collect-loop-ex (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret queued jobs-rev (cons (cons nil fs) entries-rev) need-hdr)
         (bind (u-types-sha u-mods-sha) (xal-unit-narrow-pre-shas src pre-parts)
-          (let* ((xp (xal-xme-path-narrow cache-dir comp-key idx src-sha u-types-sha (at pre-parts 3) u-mods-sha))
+          (let* ((use-hdr (and (not (null hdr-ctx)) (not (xal-unit-uses-pre-macros-p src (at hdr-ctx 2)))))
+                 (eff-mac-sha (if use-hdr "nomac" (at pre-parts 3)))
+                 (eff-pre-path (if use-hdr (at hdr-ctx 0) pre-path))
+                 (eff-pre-sha (if use-hdr (at hdr-ctx 1) pre-sha))
+                 (xp (xal-xme-path-narrow cache-dir comp-key idx src-sha u-types-sha eff-mac-sha u-mods-sha))
                  (need (and (not (has queued xp)) (not (xal-authentic-p secret xp))))
                  (queued2 (if need (put queued xp t) queued))
                  (jobs2 (if need
-                          (cons (vec 'mexp compiler-bin p pre-path (vec cache-dir idx h16 src-sha pre-sha comp-key) xp sz secret) jobs-rev)
+                          (cons (vec 'mexp compiler-bin p eff-pre-path (vec cache-dir idx h16 src-sha eff-pre-sha comp-key) xp sz secret) jobs-rev)
                           jobs-rev)))
-            (xal-xme-collect-loop (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts comp-key cache-dir compiler-bin secret queued2 jobs2 (cons (cons t xp) entries-rev))))))))
+            (xal-xme-collect-loop-ex (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret queued2 jobs2 (cons (cons t xp) entries-rev) (or need-hdr (and need use-hdr)))))))))
+
+;; Probe HMAC-authenticated .xme expanded units (compatibility wrapper without header-only prelude fast path).
+(def xal-xme-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (pre-parts vec) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list)) (!fs-ro !try)
+  (bind (jobs entries _nh)
+      (xal-xme-collect-loop-ex fstats src-shas srcs pmset pre-path pre-sha pre-parts nil comp-key cache-dir compiler-bin secret queued jobs-rev entries-rev nil)
+    (values jobs entries)))
 
 ;; Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
 ;; import owners from each authenticated `.xme` header and passing skipped no-op unit fstats through directly.
@@ -1041,16 +1186,37 @@
         ((not (at pre-res 1))
          (values nil nil "" (map) (map) (cat "Failed writing macro prelude cache: " pre-path)))
         (t
-         (let ((pmset (xal-prelude-macro-names pre-txt))
-               (pre-parts (xal-split-prelude pre-txt pre-sha)))
-           (bind (jobs entries) (xal-xme-collect-loop fstats src-shas srcs pmset pre-path pre-sha pre-parts comp-key cache-dir compiler-bin secret (map) nil nil)
-             (let ((jerr (xal-run-compile-jobs jobs nw)))
-               (if jerr
-                 (values nil nil "" (map) (map) jerr)
-                 (bind (eff-paths eff-fstats xme-m xme-i lerr) (xal-xme-load-fstats entries secret 0 nil nil (map) (map))
-                   (if lerr
-                     (values nil nil "" (map) (map) lerr)
-                     (values eff-paths eff-fstats pre-txt xme-m xme-i nil))))))))))))
+         (let* ((pmset (xal-prelude-macro-names pre-txt))
+                (pre-parts (xal-split-prelude pre-txt pre-sha))
+                (hinfo (xal-pre-hdr-info pre-txt))
+                (hdr-ctx (if (null hinfo)
+                           nil
+                           (let* ((htxt (at hinfo 0))
+                                  (hsha (xal-sha256-multi-hex (list comp-key "xmac2" htxt)))
+                                  (hpath (xal-path-join cache-dir (cat "xmp_" hsha ".xmp"))))
+                             (vec hpath hsha (at hinfo 1) htxt)))))
+           (bind (jobs entries need-hdr)
+               (xal-xme-collect-loop-ex fstats src-shas srcs pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret (map) nil nil nil)
+             (let* ((hres (if (and need-hdr (not (null hdr-ctx)))
+                            (let* ((hpath (at hdr-ctx 0))
+                                   (htxt (at hdr-ctx 3))
+                                   (ex-h (xal-read-authentic secret hpath)))
+                              (if (and (not (null ex-h)) (equal ex-h htxt))
+                                (vec 'ok t)
+                                (xa-try (lambda () (xal-atomic-write-auth-ts secret htxt hpath 420 "xmh" ts)))))
+                            (vec 'ok t))))
+               (cond
+                 ((or (not (eq (at hres 0) 'ok)) (not (at hres 1)))
+                  (if hdr-ctx (xal-cleanup-atomic-tmps (at hdr-ctx 0) "xmh" ts) nil)
+                  (values nil nil "" (map) (map) "Failed writing header-only macro prelude cache"))
+                 (t
+                  (let ((jerr (xal-run-compile-jobs jobs nw)))
+                    (if jerr
+                      (values nil nil "" (map) (map) jerr)
+                      (bind (eff-paths eff-fstats xme-m xme-i lerr) (xal-xme-load-fstats entries secret 0 nil nil (map) (map))
+                        (if lerr
+                          (values nil nil "" (map) (map) lerr)
+                          (values eff-paths eff-fstats pre-txt xme-m xme-i nil)))))))))))))))
 
 ;; Fallback whole-manifest prelude extraction (used only when a unit has cross-unit macro helpers/generators).
 (def xal-prepare-macro-fstats-full ((user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str)) (!io !fs !exec !actors !try)

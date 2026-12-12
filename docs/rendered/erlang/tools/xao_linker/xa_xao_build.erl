@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 136 fns, 0 structs | 49 effectful]
+% [Alien pure view (erlang) | 146 fns, 0 structs | 51 effectful]
 % effects: sys-exec=7
 -module(alien_mod).
--export([xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop_with/4, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path_narrow/7, xal_index_pre_mod_entries/2, xal_split_prelude_parts/5, xal_split_prelude/2, xal_unit_mod_refs_loop/8, xal_unit_narrow_pre_shas/2, xal_ref_mod_entries_loop/3, xal_xme_collect_loop/14, xal_xme_load_fstats/7, xal_upre_path/5, xal_parse_upre/1, xal_cleanup_upre_tmps/2, xal_exec_upre_job_nt/2, xal_upre_collect_loop/10, xal_upre_merge_types/2, xal_upre_types_list/3, xal_upre_put_strs/2, xal_upre_put_mod_pubs/2, xal_upre_put_mod_exps/3, xal_upre_refs_hit_pub_p/2, xal_upre_merge_mods/3, xal_upre_merge_items/4, xal_format_sexp_lines/2, xal_upre_load_merge/11, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats_full/10, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1]).
+-export([xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop_with/4, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path_narrow/7, xal_index_pre_mod_entries/2, xal_split_prelude_parts/5, xal_split_prelude/2, xal_unit_mod_refs_loop/8, xal_unit_narrow_pre_shas/2, xal_ref_mod_entries_loop/3, xal_xme_collect_loop_ex/16, xal_xme_collect_loop/14, xal_xme_load_fstats/7, xal_upre_path/5, xal_parse_upre/1, xal_cleanup_upre_tmps/2, xal_exec_upre_job_nt/2, xal_upre_collect_loop/10, xal_upre_merge_types/2, xal_upre_types_list/3, xal_upre_put_strs/2, xal_upre_put_mod_pubs/2, xal_upre_put_mod_exps/3, xal_upre_refs_hit_pub_p/2, xal_upre_merge_mods/3, xal_upre_merge_items/4, xal_format_sexp_lines/2, xal_upre_load_merge/11, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats_full/10, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1]).
 
 %% Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
 % -spec xal_mac_tolower(integer()) -> integer().
@@ -598,12 +598,293 @@ xal_ref_mod_entries_loop(Ks, ModMap, Acc) ->
             )
     end.
 
-%% Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
+%% Return the index of the first `/` byte in `s[i..n)`, or -1 if absent.
+% local
+% -spec xal_first_slash(string(), integer(), integer()) -> integer().
+xal_first_slash(S, I, N) ->
+    case (I >= N) of
+        true -> -1;
+        false -> case (al_at(S, I) =:= 47) of
+            true -> I;
+            false -> xal_first_slash(S, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Insert lowercased macro name `nm` plus its suffixes after the first and last `/` (if qualified) into `acc`.
+% local
+% -spec xal_pre_add_mac_name(string(), xal_strset()) -> xal_strset().
+xal_pre_add_mac_name(Nm, Acc) ->
+    Low = string:lowercase(Nm),
+    N = al_len(Low),
+    A1 = al_put(Acc, Low, true),
+    Sf = xal_first_slash(Low, 0, N),
+    A2 = case ((Sf > 0) andalso (al_wrap((Sf + 1)) < N)) of
+        true -> al_put(A1, al_sub(Low, al_wrap((Sf + 1)), N), true);
+        false -> A1
+    end,
+    Sl = xal_xif_last_slash(Low, 0, N, -1),
+    case ((Sl > 0) andalso (al_wrap((Sl + 1)) < N) andalso (not (Sl =:= Sf))) of
+        true -> al_put(A2, al_sub(Low, al_wrap((Sl + 1)), N), true);
+        false -> A2
+    end.
+
+%% Insert all exported macro names of one module `mnm` into `acc` (both `mnm/mac` and bare `mac`).
+% local
+% -spec xal_pre_add_mod_macs(string(), any(), xal_strset()) -> xal_strset().
+xal_pre_add_mod_macs(Mnm, Macs, Acc) ->
+    case (not (is_list(Macs) andalso Macs =/= [])) of
+        true -> Acc;
+        false ->
+            M = al_car(Macs),
+            xal_pre_add_mod_macs(
+                Mnm,
+                al_cdr(Macs),
+                case is_list(M) of
+                    true -> xal_pre_add_mac_name((Mnm ++ "/" ++ M), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect all exported macro names from `(xao-pre-mods (...))` entries into `acc`.
+% local
+% -spec xal_pre_collect_mods_macs(any(), xal_strset()) -> xal_strset().
+xal_pre_collect_mods_macs(Ms, Acc) ->
+    case (not (is_list(Ms) andalso Ms =/= [])) of
+        true -> Acc;
+        false ->
+            E = al_car(Ms),
+            Mnm = case ((is_list(E) andalso E =/= []) andalso is_list(al_car(E))) of
+                true -> string:lowercase(al_car(E));
+                false -> ""
+            end,
+            Macs = case ((is_list(E) andalso E =/= []) andalso (xal_list_len(E) >= 5)) of
+                true -> al_nth(4, E);
+                false -> nil
+            end,
+            xal_pre_collect_mods_macs(
+                al_cdr(Ms),
+                case ((al_len(Mnm) > 0) andalso (is_list(Macs) andalso Macs =/= [])) of
+                    true -> xal_pre_add_mod_macs(Mnm, Macs, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Scan parsed prelude forms to build a header-only prelude `(xao-pre-types + xao-pre-mods)` and the complete set of
+%% prelude macro names (qualified and bare); fails closed returning nil on `xao-pre-alias`, non-`__xam_` helper defs,
+%% or any unrecognized prelude form.
+% local
+% -spec xal_pre_hdr_scan(any(), any(), xal_strset(), boolean()) -> any().
+xal_pre_hdr_scan(Items, HdrRev, Mnames, HasItems) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true ->
+            case (al_truthy(HasItems) andalso (not (HdrRev =:= nil orelse HdrRev =:= []))) of
+                true -> al_vec([xal_format_sexp_lines(lists:reverse(HdrRev), nil), Mnames]);
+                false -> nil
+            end;
+        false ->
+            It = al_car(Items),
+            case ((is_list(It) andalso It =/= []) andalso is_atom(al_car(It))) of
+                true ->
+                    Tag = string:lowercase(al_str(al_car(It))),
+                    case ((Tag =:= "xao-pre-types") andalso al_pairp(al_cdr(It)) andalso al_null(al_cdr(al_cdr(It)))) of
+                        true -> xal_pre_hdr_scan(al_cdr(Items), al_cons(It, HdrRev), Mnames, HasItems);
+                        false -> case ((Tag =:= "xao-pre-mods") andalso al_pairp(al_cdr(It)) andalso al_null(al_cdr(al_cdr(It)))) of
+                            true -> xal_pre_hdr_scan(
+                                al_cdr(Items),
+                                al_cons(It, HdrRev),
+                                xal_pre_collect_mods_macs(al_car(al_cdr(It)), Mnames),
+                                HasItems
+                            );
+                            false -> case ((Tag =:= "xao-pre-item") andalso
+                                al_pairp(al_cdr(It)) andalso
+                                al_pairp(al_cdr(al_cdr(It))) andalso
+                                al_null(al_cdr(al_cdr(al_cdr(It))))) of
+                                true -> Fm = al_nth(2, It),
+                                case ((is_list(Fm) andalso Fm =/= []) andalso
+                                    is_atom(al_car(Fm)) andalso
+                                    al_pairp(al_cdr(Fm)) andalso
+                                    is_atom(al_nth(1, Fm))) of
+                                    true ->
+                                        Ft = string:lowercase(al_str(al_car(Fm))),
+                                        Fn = string:lowercase(al_str(al_nth(1, Fm))),
+                                        case (Ft =:= "defmacro") of
+                                            true -> xal_pre_hdr_scan(al_cdr(Items), HdrRev, xal_pre_add_mac_name(Fn, Mnames), true);
+                                            false -> case (((Ft =:= "def") orelse (Ft =:= "def-") orelse (Ft =:= "defun")) andalso
+                                                (al_len(Fn) >= 6) andalso
+                                                al_truthy(string_eq_at(Fn, 0, "__xam_"))) of
+                                                true -> xal_pre_hdr_scan(al_cdr(Items), HdrRev, Mnames, true);
+                                                false -> nil
+                                            end
+                                        end;
+                                    false -> nil
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Build `#(hdr-pre-txt mnames)` for macro-free unit fast-path expansion, or nil to stay on the full prelude.
+% local
+% !caps: !try
+% -spec xal_pre_hdr_info(string()) -> any().
+xal_pre_hdr_info(PreTxt) ->
+    Pr = xal_dup_parse(PreTxt),
+    case al_truthy(al_car(Pr)) of
+        true -> xal_pre_hdr_scan(al_cdr(Pr), nil, #{}, nil);
+        false -> nil
+    end.
+
+%% Return true when `tok` (or its suffix after its first or last `/`) matches a prelude macro name in `mnames`.
+% local
+% -spec xal_tok_hits_mac_p(string(), integer(), xal_strset()) -> boolean().
+xal_tok_hits_mac_p(Tok, Tl, Mnames) ->
+    case maps:is_key(Tok, Mnames) of
+        true -> true;
+        false ->
+            Sf = xal_first_slash(Tok, 0, Tl),
+            case (Sf =< 0) of
+                true -> nil;
+                false ->
+                    case ((al_wrap((Sf + 1)) < Tl) andalso maps:is_key(al_sub(Tok, al_wrap((Sf + 1)), Tl), Mnames)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            begin
+                                Sl = xal_xif_last_slash(Tok, 0, Tl, -1),
+                                ((Sl > Sf) andalso
+                                    (al_wrap((Sl + 1)) < Tl) andalso
+                                    maps:is_key(al_sub(Tok, al_wrap((Sl + 1)), Tl), Mnames))
+                            end
+                    end
+            end
+    end.
+
+%% Fail-closed lexical scan testing whether a unit may invoke any prelude macro in `mnames` in head position `(<mac> ...)`
+%% (or in any position if the unit uses `(->> ...)` or `(progn ...)`), or contains `defmacro`, `macroexpand`,
+%% `load`/`include`/`require`, `__xam_*`, `|...|`, `#|`, `\`, or control bytes. Non-head tokens like return-type `->`
+%% never trigger false positives unless `(->> ...)` or `(progn ...)` also appears.
+% local
+% -spec xal_unit_uses_pre_macros_loop(string(), integer(), integer(), xal_strset(), boolean(), boolean(), boolean()) -> boolean().
+xal_unit_uses_pre_macros_loop(S, I, N, Mnames, AfterLp, HasThr, AnyHit) ->
+    case (I >= N) of
+        true -> case al_truthy(HasThr) of true -> AnyHit; false -> nil end;
+        false ->
+            C = al_at(S, I),
+            case ((C =:= 32) orelse (C =:= 10) orelse (C =:= 9) orelse (C =:= 13)) of
+                true -> xal_unit_uses_pre_macros_loop(
+                    S,
+                    bytes_skip_ws(S, al_wrap((I + 1))),
+                    N,
+                    Mnames,
+                    AfterLp,
+                    HasThr,
+                    AnyHit
+                );
+                false -> case (C < 32) of
+                    true -> true;
+                    false -> case (C =:= 59) of
+                        true -> xal_unit_uses_pre_macros_loop(
+                            S,
+                            xal_mac_skip_cmt(S, al_wrap((I + 1)), N),
+                            N,
+                            Mnames,
+                            AfterLp,
+                            HasThr,
+                            AnyHit
+                        );
+                        false -> case (C =:= 34) of
+                            true -> xal_unit_uses_pre_macros_loop(
+                                S,
+                                xal_mac_skip_str(S, al_wrap((I + 1)), N),
+                                N,
+                                Mnames,
+                                nil,
+                                HasThr,
+                                AnyHit
+                            );
+                            false -> case ((C =:= 35) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 124)) of
+                                true -> true;
+                                false -> case ((C =:= 124) orelse (C =:= 92)) of
+                                    true -> true;
+                                    false -> case ((C =:= 44) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 64)) of
+                                        true -> xal_unit_uses_pre_macros_loop(S, al_wrap((I + 2)), N, Mnames, nil, HasThr, AnyHit);
+                                        false -> case (C =:= 40) of
+                                            true -> xal_unit_uses_pre_macros_loop(S, al_wrap((I + 1)), N, Mnames, true, HasThr, AnyHit);
+                                            false -> case al_truthy(xal_prescan_delim_p(C)) of
+                                                true -> xal_unit_uses_pre_macros_loop(S, al_wrap((I + 1)), N, Mnames, nil, HasThr, AnyHit);
+                                                false -> E = xal_prescan_atom_end(S, I, N),
+                                                case ((E < N) andalso
+                                                    ((al_at(S, E) =:= 124) orelse
+                                                        (al_at(S, E) =:= 92) orelse
+                                                        ((al_at(S, E) < 32) andalso
+                                                            (not ((al_at(S, E) =:= 9) orelse (al_at(S, E) =:= 10) orelse (al_at(S, E) =:= 13)))))) of
+                                                    true -> true;
+                                                    false ->
+                                                        Tok = string:lowercase(al_sub(S, I, E)),
+                                                        Tl = al_len(Tok),
+                                                        Mhit = xal_tok_hits_mac_p(Tok, Tl, Mnames),
+                                                        case ((Tok =:= "defmacro") orelse (Tok =:= "macroexpand")) of
+                                                            true -> true;
+                                                            false -> case (al_truthy(AfterLp) andalso
+                                                                ((Tok =:= "load") orelse (Tok =:= "include") orelse (Tok =:= "require"))) of
+                                                                true -> true;
+                                                                false -> case ((Tl >= 6) andalso al_truthy(string_eq_at(Tok, 0, "__xam_"))) of
+                                                                    true -> true;
+                                                                    false -> case (al_truthy(Mhit) andalso (al_truthy(AfterLp) orelse al_truthy(HasThr))) of
+                                                                        true -> true;
+                                                                        false -> case (al_truthy(AfterLp) andalso ((Tok =:= "->>") orelse (Tok =:= "progn"))) of
+                                                                            true -> case al_truthy(AnyHit) of
+                                                                                true -> true;
+                                                                                false -> xal_unit_uses_pre_macros_loop(S, E, N, Mnames, nil, true, nil)
+                                                                            end;
+                                                                            false -> xal_unit_uses_pre_macros_loop(
+                                                                                S,
+                                                                                E,
+                                                                                N,
+                                                                                Mnames,
+                                                                                nil,
+                                                                                HasThr,
+                                                                                case AnyHit of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Mhit end
+                                                                            )
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Return true if `src` may reference any macro in `mnames` (nil `mnames` forces conservative true).
+% local
+% -spec xal_unit_uses_pre_macros_p(any(), any()) -> boolean().
+xal_unit_uses_pre_macros_p(Src, Mnames) ->
+    case ((Mnames =:= nil orelse Mnames =:= []) orelse (Src =:= nil orelse Src =:= [])) of
+        true -> true;
+        false ->
+            N = al_len(Src),
+            xal_unit_uses_pre_macros_loop(Src, xal_skip_shebang(Src, N), N, Mnames, nil, nil, nil)
+    end.
+
+%% Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, using the
+%% header-only prelude `hdr-ctx` for provably macro-free units to avoid JIT-compiling unused prelude macros) and enqueue parallel 'mexp' jobs for misses.
 % !caps: (!fs-ro !try)
-% -spec xal_xme_collect_loop(xal_veclist(), xal_strlist(), xal_strlist(), any(), string(), string(), list(), string(), string(), string(), string(), xal_strset(), xal_veclist(), list()) -> any().
-xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, PreParts, CompKey, CacheDir, CompilerBin, Secret, Queued, JobsRev, EntriesRev) ->
+% -spec xal_xme_collect_loop_ex(xal_veclist(), xal_strlist(), xal_strlist(), any(), string(), string(), list(), any(), string(), string(), string(), string(), xal_strset(), xal_veclist(), list(), boolean()) -> any().
+xal_xme_collect_loop_ex(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, PreParts, HdrCtx, CompKey, CacheDir, CompilerBin, Secret, Queued, JobsRev, EntriesRev, NeedHdr) ->
     case (Fstats =:= nil orelse Fstats =:= []) of
-        true -> {values, lists:reverse(JobsRev), lists:reverse(EntriesRev)};
+        true -> {values, lists:reverse(JobsRev), lists:reverse(EntriesRev), NeedHdr};
         false ->
             Fs = al_car(Fstats),
             Idx = al_at(Fs, 0),
@@ -614,7 +895,7 @@ xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, PreParts, Co
             Src = al_car(Srcs),
             case (not al_truthy(xal_unit_needs_mexp_p(Src, Pmset))) of
                 true ->
-                    xal_xme_collect_loop(
+                    xal_xme_collect_loop_ex(
                         al_cdr(Fstats),
                         al_cdr(SrcShas),
                         al_cdr(Srcs),
@@ -622,17 +903,33 @@ xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, PreParts, Co
                         PrePath,
                         PreSha,
                         PreParts,
+                        HdrCtx,
                         CompKey,
                         CacheDir,
                         CompilerBin,
                         Secret,
                         Queued,
                         JobsRev,
-                        al_cons(al_cons(nil, Fs), EntriesRev)
+                        al_cons(al_cons(nil, Fs), EntriesRev),
+                        NeedHdr
                     );
                 false ->
                     {values, UTypesSha, UModsSha} = xal_unit_narrow_pre_shas(Src, PreParts),
-                    Xp = xal_xme_path_narrow(CacheDir, CompKey, Idx, SrcSha, UTypesSha, al_at(PreParts, 3), UModsSha),
+                    UseHdr = ((not (HdrCtx =:= nil orelse HdrCtx =:= [])) andalso
+                        (not al_truthy(xal_unit_uses_pre_macros_p(Src, al_at(HdrCtx, 2))))),
+                    EffMacSha = case al_truthy(UseHdr) of
+                        true -> "nomac";
+                        false -> al_at(PreParts, 3)
+                    end,
+                    EffPrePath = case al_truthy(UseHdr) of
+                        true -> al_at(HdrCtx, 0);
+                        false -> PrePath
+                    end,
+                    EffPreSha = case al_truthy(UseHdr) of
+                        true -> al_at(HdrCtx, 1);
+                        false -> PreSha
+                    end,
+                    Xp = xal_xme_path_narrow(CacheDir, CompKey, Idx, SrcSha, UTypesSha, EffMacSha, UModsSha),
                     Need = ((not maps:is_key(Xp, Queued)) andalso (not al_truthy(xal_authentic_p(Secret, Xp)))),
                     Queued2 = case al_truthy(Need) of
                         true -> al_put(Queued, Xp, true);
@@ -644,15 +941,15 @@ xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, PreParts, Co
     mexp,
     CompilerBin,
     P,
-    PrePath,
-    al_vec([CacheDir, Idx, H16, SrcSha, PreSha, CompKey]),
+    EffPrePath,
+    al_vec([CacheDir, Idx, H16, SrcSha, EffPreSha, CompKey]),
     Xp,
     Sz,
     Secret
 ]), JobsRev);
                         false -> JobsRev
                     end,
-                    xal_xme_collect_loop(
+                    xal_xme_collect_loop_ex(
                         al_cdr(Fstats),
                         al_cdr(SrcShas),
                         al_cdr(Srcs),
@@ -660,16 +957,46 @@ xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, PreParts, Co
                         PrePath,
                         PreSha,
                         PreParts,
+                        HdrCtx,
                         CompKey,
                         CacheDir,
                         CompilerBin,
                         Secret,
                         Queued2,
                         Jobs2,
-                        al_cons(al_cons(true, Xp), EntriesRev)
+                        al_cons(al_cons(true, Xp), EntriesRev),
+                        case NeedHdr of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case al_truthy(Need) of true -> UseHdr; false -> nil end
+                        end
                     )
             end
     end.
+
+%% Probe HMAC-authenticated .xme expanded units (compatibility wrapper without header-only prelude fast path).
+% !caps: (!fs-ro !try)
+% -spec xal_xme_collect_loop(xal_veclist(), xal_strlist(), xal_strlist(), any(), string(), string(), list(), string(), string(), string(), string(), xal_strset(), xal_veclist(), list()) -> any().
+xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, PreParts, CompKey, CacheDir, CompilerBin, Secret, Queued, JobsRev, EntriesRev) ->
+    {values, Jobs, Entries, _Nh} = xal_xme_collect_loop_ex(
+        Fstats,
+        SrcShas,
+        Srcs,
+        Pmset,
+        PrePath,
+        PreSha,
+        PreParts,
+        nil,
+        CompKey,
+        CacheDir,
+        CompilerBin,
+        Secret,
+        Queued,
+        JobsRev,
+        EntriesRev,
+        nil
+    ),
+    {values, Jobs, Entries}.
 
 %% Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
 %% import owners from each authenticated `.xme` header and passing skipped no-op unit fstats through directly.
@@ -2154,7 +2481,16 @@ xal_macro_fstats_from_prelude(PreTxt, UserPaths, Fstats, SrcShas, Srcs, CompKey,
                     true -> {values, nil, nil, "", #{}, #{}, ("Failed writing macro prelude cache: " ++ PrePath)};
                     false -> Pmset = xal_prelude_macro_names(PreTxt),
                     PreParts = xal_split_prelude(PreTxt, PreSha),
-                    {values, Jobs, Entries} = xal_xme_collect_loop(
+                    Hinfo = xal_pre_hdr_info(PreTxt),
+                    HdrCtx = case (Hinfo =:= nil orelse Hinfo =:= []) of
+                        true -> nil;
+                        false ->
+                            Htxt = al_at(Hinfo, 0),
+                            Hsha = xal_sha256_multi_hex([CompKey, "xmac2", Htxt]),
+                            Hpath = xal_path_join(CacheDir, ("xmp_" ++ Hsha ++ ".xmp")),
+                            al_vec([Hpath, Hsha, al_at(Hinfo, 1), Htxt])
+                    end,
+                    {values, Jobs, Entries, NeedHdr} = xal_xme_collect_loop_ex(
                         Fstats,
                         SrcShas,
                         Srcs,
@@ -2162,23 +2498,43 @@ xal_macro_fstats_from_prelude(PreTxt, UserPaths, Fstats, SrcShas, Srcs, CompKey,
                         PrePath,
                         PreSha,
                         PreParts,
+                        HdrCtx,
                         CompKey,
                         CacheDir,
                         CompilerBin,
                         Secret,
                         #{},
                         nil,
+                        nil,
                         nil
                     ),
-                    Jerr = xal_run_compile_jobs(Jobs, Nw),
-                    case al_truthy(Jerr) of
-                        true -> {values, nil, nil, "", #{}, #{}, Jerr};
-                        false ->
-                            {values, EffPaths, EffFstats, XmeM, XmeI, Lerr} = xal_xme_load_fstats(Entries, Secret, 0, nil, nil, #{}, #{}),
-                            case al_truthy(Lerr) of
-                                true -> {values, nil, nil, "", #{}, #{}, Lerr};
-                                false -> {values, EffPaths, EffFstats, PreTxt, XmeM, XmeI, nil}
-                            end
+                    Hres = case (al_truthy(NeedHdr) andalso (not (HdrCtx =:= nil orelse HdrCtx =:= []))) of
+                        true ->
+                            Hpath_1 = al_at(HdrCtx, 0),
+                            Htxt_1 = al_at(HdrCtx, 3),
+                            ExH = xal_read_authentic(Secret, Hpath_1),
+                            case ((not (ExH =:= nil orelse ExH =:= [])) andalso (ExH =:= Htxt_1)) of
+                                true -> al_vec([ok, true]);
+                                false -> al_try(fun() -> xal_atomic_write_auth_ts(Secret, Htxt_1, Hpath_1, 420, "xmh", Ts) end)
+                            end;
+                        false -> al_vec([ok, true])
+                    end,
+                    case ((not (al_at(Hres, 0) =:= ok)) orelse (not al_truthy(al_at(Hres, 1)))) of
+                        true -> case al_truthy(HdrCtx) of
+                            true -> xal_cleanup_atomic_tmps(al_at(HdrCtx, 0), "xmh", Ts);
+                            false -> nil
+                        end,
+                        {values, nil, nil, "", #{}, #{}, "Failed writing header-only macro prelude cache"};
+                        false -> Jerr = xal_run_compile_jobs(Jobs, Nw),
+                        case al_truthy(Jerr) of
+                            true -> {values, nil, nil, "", #{}, #{}, Jerr};
+                            false ->
+                                {values, EffPaths, EffFstats, XmeM, XmeI, Lerr} = xal_xme_load_fstats(Entries, Secret, 0, nil, nil, #{}, #{}),
+                                case al_truthy(Lerr) of
+                                    true -> {values, nil, nil, "", #{}, #{}, Lerr};
+                                    false -> {values, EffPaths, EffFstats, PreTxt, XmeM, XmeI, nil}
+                                end
+                        end
                     end
                 end
             end

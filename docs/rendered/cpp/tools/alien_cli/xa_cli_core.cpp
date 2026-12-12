@@ -2223,12 +2223,15 @@ template <typename A = AlVal>
   if (!al_is_null(explicit_)) {
     if (al_len(explicit_) == int64_t{0}) {
       return al_cons(nullptr, al_cat(label, " binary path cannot be empty"));
-    } else if (!xac_regular_file_p(explicit_)) {
-      return al_cons(nullptr, al_cat(label, " binary not found: ", explicit_));
-    } else if (!(xac_executable_p(explicit_) && xac_exec_ok_p(explicit_))) {
-      return al_cons(nullptr, al_cat(label, " binary is not executable: ", explicit_));
     } else {
-      return al_cons(true, explicit_);
+      const auto st = xac_try_stat(explicit_);
+      if (!xac_stat_regular_p(st)) {
+        return al_cons(nullptr, al_cat(label, " binary not found: ", explicit_));
+      } else if (!(xac_stat_regular_exec_p(st) && xac_exec_ok_p(explicit_))) {
+        return al_cons(nullptr, al_cat(label, " binary is not executable: ", explicit_));
+      } else {
+        return al_cons(true, explicit_);
+      }
     }
   } else {
     const auto hit = xac_find_tool(self_dir, names);

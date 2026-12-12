@@ -4638,7 +4638,7 @@ private fun xalDarwinLinkPlain(outPath: String, objPath: String, stageInfo: Any?
 // Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
 // !caps: (!io !fs !exec !actors !try)
 fun xalBuildMachoManifest(manifestPath: String, outPath: String, compiler: List<Any?>, cacheDir: String, wbPair: XalIntPair, tTot0: Long): Any? {
-    val nw = if (wbPair.first <= 0L) 4L else wbPair.first
+    val nw = if (wbPair.first <= 0L) xalDefaultWorkers() else wbPair.first
     val compKey = compiler[1]
     val compilerLabel = compiler[2]
     val keyPath = vecGetOr(compiler, 5L, null)

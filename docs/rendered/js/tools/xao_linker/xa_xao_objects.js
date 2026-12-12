@@ -4585,7 +4585,7 @@ function xalDarwinLinkPlain(outPath, objPath, stageInfo) {
  */
 /** @param {string} manifestPath @param {string} outPath @param {readonly unknown[]} compiler @param {string} cacheDir @param {XalIntPair} wbPair @param {bigint} tTot0 @caps (!io !fs !exec !actors !try) */
 function xalBuildMachoManifest(manifestPath, outPath, compiler, cacheDir, wbPair, tTot0) {
-  const nw = ((head(wbPair) <= 0n) ? 4n : head(wbPair));
+  const nw = ((head(wbPair) <= 0n) ? xalDefaultWorkers() : head(wbPair));
   const compKey = al_at(compiler, 1n);
   const compilerLabel = al_at(compiler, 2n);
   const keyPath = al_vec_get_or(compiler, 5n, null);

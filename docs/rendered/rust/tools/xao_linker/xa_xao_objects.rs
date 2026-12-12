@@ -4309,7 +4309,7 @@ fn xal_darwin_link_plain(out_path: String, obj_path: String, stage_info: Val) ->
 /// Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_build_macho_manifest(manifest_path: String, out_path: String, compiler: Vec<Val>, cache_dir: String, wb_pair: XalIntPair, t_tot0: i64) -> Val {
-    let nw = (if (head(wb_pair) <= 0) { 4 } else { head(wb_pair) });
+    let nw = (if (head(wb_pair) <= 0) { xal_default_workers() } else { head(wb_pair) });
     let comp_key = al_at(compiler, 1);
     let compiler_label = al_at(compiler, 2);
     let key_path = al_vec_get_or(compiler, 5, None);

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 127 fns, 0 structs | 40 effectful]
+// [Alien pure view (ts) | 128 fns, 0 structs | 41 effectful]
 // effects: sys-exec=5, spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -242,18 +242,47 @@ export function xalHashSeqFstatsSrcs(paths: XalStrlist, idx: bigint, acc: XalVec
   }
 }
 
-/** Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path. */
+/** Hash manifest sources sequentially reusing already-probed `(path . stat)` tuples (re-statting on any size change). */
 // local
 /** @caps (!fs-ro !try) */
-function xalSourceWorkAtLeastP(paths: XalStrlist, remaining: bigint): boolean {
-  if ((paths === null)) {
-    return null;
+function xalHashSeqFstatsPre(psts: readonly unknown[], idx: bigint, acc: XalVeclist, srcMap: unknown, totSz: bigint): unknown {
+  if ((psts === null)) {
+    return [reverse(acc), srcMap, null];
   } else {
-    const st = xalStatQuiet(head(paths));
-    if (((st === null) || (head(st) >= remaining))) {
-      return true;
+    const ps = head(psts);
+    const p = head(ps);
+    const st0 = tail(ps);
+    const src = xalReadInput(p);
+    if ((src === null)) {
+      return [null, null, ("Cannot read source file: " + p)];
     } else {
-      return xalSourceWorkAtLeastP(tail(paths), al_wrap((remaining - head(st))));
+      const st = ((al_len(src) === head(st0)) ? st0 : xalStatQuiet(p));
+      if ((st === null)) {
+        return [null, null, ("Cannot stat source file: " + p)];
+      } else {
+        const sz = head(st);
+        const mt = head(tail(st));
+        const ntot = al_wrap((totSz + al_len(src)));
+        const nsmap = (((!(srcMap === null)) && (ntot <= 4194304n)) ? mapPut(srcMap, idx, src) : null);
+        return xalHashSeqFstatsPre(tail(psts), al_wrap((idx + 1n)), cons([idx, p, sz, mt, xalHash16(src)], acc), nsmap, ntot);
+      }
+    }
+  }
+}
+
+/** Collect `(path . stat)` tuples while total size stays below `remaining`; returns reversed list or nil when exceeded/missing. */
+// local
+/** @caps (!fs-ro !try) */
+function xalSourceWorkCollect(paths: XalStrlist, remaining: bigint, acc: unknown): unknown {
+  if ((paths === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(paths);
+    const st = xalStatQuiet(p);
+    if (((st === null) || (head(st) >= remaining))) {
+      return null;
+    } else {
+      return xalSourceWorkCollect(tail(paths), al_wrap((remaining - head(st))), cons(cons(p, st), acc));
     }
   }
 }
@@ -262,10 +291,23 @@ function xalSourceWorkAtLeastP(paths: XalStrlist, remaining: bigint): boolean {
 /** @caps (!fs-ro !actors !try) */
 export function xalHashAllSourcesWithSrcs(paths: XalStrlist, workers: bigint): unknown {
   const n = xalListLen(paths);
-  if (((workers <= 1n) ||
-    (n < 16n) ||
-    ((n <= 64n) && (!(al_truthy(xalSourceWorkAtLeastP(paths, 1048576n))))))) {
+  if (((workers <= 1n) || (n < 16n))) {
     return xalHashSeqFstatsSrcs(paths, 0n, null, new Map(), 0n);
+  } else if ((n <= 64n)) {
+    const psts = xalSourceWorkCollect(paths, 1048576n, null);
+    if ((!(psts === null))) {
+      return xalHashSeqFstatsPre(psts, 0n, null, new Map(), 0n);
+    } else {
+      const nw = xalMin2(workers, n);
+      const bvec = xalSplitBatchesLoop(paths, 0n, nw, xalMakeNilVecLoop(nw, null));
+      xalSpawnHashBatches(bvec, 0n, nw, self());
+      const [hmap, err] = xalRecvHashBatches(nw, new Map(), null);
+      if (al_truthy(err)) {
+        return [null, null, err];
+      } else {
+        return [xalCollectOrderedFstats(hmap, 0n, n, null), null, null];
+      }
+    }
   } else {
     const nw = xalMin2(workers, n);
     const bvec = xalSplitBatchesLoop(paths, 0n, nw, xalMakeNilVecLoop(nw, null));

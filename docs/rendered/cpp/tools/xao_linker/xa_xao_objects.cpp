@@ -5568,7 +5568,7 @@ template <typename V = AlVal>
 /// Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_build_macho_manifest(std::string manifest_path, std::string out_path, std::vector<AlVal> compiler, std::string cache_dir, XalIntPair wb_pair, int64_t t_tot0) {
-  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return int64_t{4}; }, [&]() { return al_head(wb_pair); });
+  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return xal_default_workers(); }, [&]() { return al_head(wb_pair); });
   const auto comp_key = al_at_c<1>(compiler);
   const auto compiler_label = al_at_c<2>(compiler);
   const auto key_path = al_vec_get_or(compiler, int64_t{5}, nullptr);

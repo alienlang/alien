@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 113 fns, 0 structs | 30 effectful]
+// [Alien pure view (ts) | 125 fns, 0 structs | 35 effectful]
 // effects: sys-exec=10, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -325,8 +325,247 @@ function xalPreflightLinuxVerify(cdirR: string, kfR: string, odR: string, me: st
   }
 }
 
+/** Popcount one lowercase/uppercase ASCII hex nibble for `/proc/self/status` `Cpus_allowed:` masks, or -1 if invalid. */
+// local
+function xalHexPopcnt(c: bigint): bigint {
+  const v = (((c >= 48n) && (c <= 57n)) ? al_wrap((c - 48n)) : (((c >= 97n) && (c <= 102n)) ? al_wrap((c - 87n)) : (((c >= 65n) && (c <= 70n)) ? al_wrap((c - 55n)) : -1n)));
+  if ((v < 0n)) {
+    return -1n;
+  } else {
+    return al_wrap((al_wrap(((v & 1n) + ((v >> 1n) & 1n))) + al_wrap((((v >> 2n) & 1n) + ((v >> 3n) & 1n)))));
+  }
+}
+
+/** Count set bits in the `Cpus_allowed:` hex bitmask slice `txt[i..n)`, returning 0 on unexpected characters. */
+// local
+function xalCountCpusMask(txt: string, i: bigint, n: bigint, acc: bigint): bigint {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const c = al_at(txt, i);
+    if ((c === 10n)) {
+      return acc;
+    } else if (((c === 44n) || (c === 9n) || (c === 32n))) {
+      return xalCountCpusMask(txt, al_wrap((i + 1n)), n, acc);
+    } else {
+      const pc = xalHexPopcnt(c);
+      if ((pc < 0n)) {
+        return 0n;
+      } else {
+        return xalCountCpusMask(txt, al_wrap((i + 1n)), n, al_wrap((acc + pc)));
+      }
+    }
+  }
+}
+
+/** Parse a non-negative ASCII integer from `txt[i..n)` after skipping spaces/tabs, returning -1 if absent. */
+// local
+function xalParseMemKb(txt: string, i: bigint, n: bigint, acc: bigint, seen: boolean): bigint {
+  if ((i >= n)) {
+    if (al_truthy(seen)) {
+      return acc;
+    } else {
+      return -1n;
+    }
+  } else {
+    const c = al_at(txt, i);
+    if (((!al_truthy(seen)) && ((c === 32n) || (c === 9n)))) {
+      return xalParseMemKb(txt, al_wrap((i + 1n)), n, acc, null);
+    } else if (((c >= 48n) && (c <= 57n))) {
+      return xalParseMemKb(txt, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))), true);
+    } else {
+      if (al_truthy(seen)) {
+        return acc;
+      } else {
+        return -1n;
+      }
+    }
+  }
+}
+
+/** Read one cgroup v2 limit file (`memory.max`) as a byte count, or -1 for `max`, a missing file or bad text. */
+// local
+/** @caps (!fs-ro !try) */
+function xalCgReadLimit(path: string): bigint {
+  const r = xaTry(
+    (() => {
+      return readFile(path);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n)))) {
+    return xalParseMemKb(al_at(r, 1n), 0n, al_len(al_at(r, 1n)), 0n, null);
+  } else {
+    return -1n;
+  }
+}
+
+/** Drop the last `/` component of cgroup path `cg`, reaching "" at the root. */
+// local
+function xalCgParent(cg: string): string {
+  const sl = xalXifLastSlash(cg, 0n, al_len(cg), -1n);
+  if ((sl <= 0n)) {
+    return "";
+  } else {
+    return al_sub(cg, 0n, sl);
+  }
+}
+
+/** Smallest cgroup v2 `memory.max` from `cg` up to the hierarchy root (levels without a limit are skipped), or -1. */
+// local
+/** @caps (!fs-ro !try) */
+function xalCgMemWalk(cg: string, best: bigint): bigint {
+  const v = xalCgReadLimit(("/sys/fs/cgroup" + cg + "/memory.max"));
+  const nb = (((v >= 0n) && ((best < 0n) || (v < best))) ? v : best);
+  if (al_equal(cg, "")) {
+    return nb;
+  } else {
+    return xalCgMemWalk(xalCgParent(cg), nb);
+  }
+}
+
+/** Effective cgroup v2 memory limit of this process in KiB (the `0::` line of `/proc/self/cgroup`), or -1 if none. */
+// local
+/** @caps (!fs-ro !try) */
+function xalCgMemLimitKb(): bigint {
+  const r = xaTry(
+    (() => {
+      return readFile("/proc/self/cgroup");
+    })
+  );
+  if ((!(al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))))) {
+    return -1n;
+  } else {
+    const txt = al_at(r, 1n);
+    const pos = (
+      al_truthy(stringEqAt(txt, 0n, "0::"))
+        ? 0n
+        : (() => {
+          const p = stringFind(txt, "\n0::", 0n);
+          if ((p < 0n)) {
+            return -1n;
+          } else {
+            return al_wrap((p + 1n));
+          }
+        })()
+    );
+    if ((pos < 0n)) {
+      return -1n;
+    } else {
+      const st = al_wrap((pos + 3n));
+      const nl = bytesFindByte(txt, st, 10n);
+      const raw = al_sub(txt, st, ((nl < 0n) ? al_len(txt) : nl));
+      const lim = xalCgMemWalk((al_equal(raw, "/") ? "" : raw), -1n);
+      if ((lim < 0n)) {
+        return -1n;
+      } else {
+        return al_wrap(al_div(lim, 1024n));
+      }
+    }
+  }
+}
+
 /**
- * Zero-shell Linux fast-path preflight using one direct `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
+ * Return the default worker ceiling from the smaller of `/proc/meminfo` `MemAvailable:` and the cgroup v2
+ * `memory.max` limit (12 when >= 16 GiB, else 4), so a memory-capped container never gets more than the old default.
+ */
+// local
+/** @caps (!fs-ro !try) */
+function xalDefaultWorkerCap(): bigint {
+  const r = xaTry(
+    (() => {
+      return readFile("/proc/meminfo");
+    })
+  );
+  if ((!(al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))))) {
+    return 4n;
+  } else {
+    const txt = al_at(r, 1n);
+    const pos = stringFind(txt, "\nMemAvailable:", 0n);
+    const avail = ((pos < 0n) ? -1n : xalParseMemKb(txt, al_wrap((pos + 14n)), al_len(txt), 0n, null));
+    const cg = xalCgMemLimitKb();
+    const eff = (((cg >= 0n) && ((avail < 0n) || (cg < avail))) ? cg : avail);
+    if ((eff >= 16777216n)) {
+      return 12n;
+    } else {
+      return 4n;
+    }
+  }
+}
+
+/**
+ * Auto-scale default `--workers 0` from Linux `/proc/self/status` `Cpus_allowed:` and the memory ceiling, clamped to
+ * `1..12` with >= 16 GiB available (host and cgroup) or `1..4` otherwise (fallback `4`).
+ */
+/** @caps (!fs-ro !try) */
+export function xalDefaultWorkers(): bigint {
+  const r = xaTry(
+    (() => {
+      return readFile("/proc/self/status");
+    })
+  );
+  if ((!(al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))))) {
+    return 4n;
+  } else {
+    const txt = al_at(r, 1n);
+    const pos = stringFind(txt, "\nCpus_allowed:\t", 0n);
+    if ((pos < 0n)) {
+      return 4n;
+    } else {
+      const ncpu = xalCountCpusMask(txt, al_wrap((pos + 15n)), al_len(txt), 0n);
+      const cap = xalDefaultWorkerCap();
+      if ((ncpu <= 0n)) {
+        return 4n;
+      } else if ((ncpu > cap)) {
+        return cap;
+      } else {
+        return ncpu;
+      }
+    }
+  }
+}
+
+/** Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly. */
+// local
+function xalDedupPaths(xs: XalStrlist, seen: XalStrset, acc: XalStrlist): XalStrlist {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(xs);
+    if (seen.has(p)) {
+      return xalDedupPaths(tail(xs), seen, acc);
+    } else {
+      return xalDedupPaths(tail(xs), mapPut(seen, p, true), cons(p, acc));
+    }
+  }
+}
+
+/** Zip unique paths `ps` with their `/usr/bin/stat` output lines `ls` into a path -> line map. */
+// local
+function xalZipStatMap(ps: XalStrlist, ls: XalStrlist, acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+  if (((ps === null) || (ls === null))) {
+    return acc;
+  } else {
+    return xalZipStatMap(tail(ps), tail(ls), mapPut(acc, head(ps), head(ls)));
+  }
+}
+
+/** Reconstruct stat lines in exact `all-p` order from deduplicated map `smap` (nil if any lookup fails). */
+// local
+function xalExpandStatLines(ps: XalStrlist, smap: ReadonlyMap<string, string>, acc: XalStrlist): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const ln = (smap.get(head(ps)) ?? null);
+    if ((ln === null)) {
+      return null;
+    } else {
+      return xalExpandStatLines(tail(ps), smap, cons(ln, acc));
+    }
+  }
+}
+
+/**
+ * Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
  * Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
  */
 // local
@@ -338,10 +577,10 @@ function xalPreflightLinuxFast(cdirClean: string, cdirR: string, rawKd: string, 
     })
   );
   const badPfx = (
-    al_bool((!(xalPathSymlinkHit(cdirR) === null))) ||
+    (al_bool((!(al_equal(cdirR, cdirClean)))) && al_bool((!(xalPathSymlinkHit(cdirR) === null)))) ||
     (
       al_bool((!(xalPathSymlinkHit(rawKd) === null))) ||
-      al_bool((!(xalPathSymlinkHit(kdirR) === null)))
+      (al_bool((!(al_equal(kdirR, rawKd)))) && al_bool((!(xalPathSymlinkHit(kdirR) === null))))
     )
   );
   if ((al_truthy(badPfx) || (!(al_eq(al_at(rd, 0n), sym("ok")))))) {
@@ -359,7 +598,13 @@ function xalPreflightLinuxFast(cdirClean: string, cdirR: string, rawKd: string, 
       const hasC = (stringp(compR) && al_bool((al_len(compR) > 0n)));
       const core = (al_truthy(hasC) ? [cdirR, kdirR, kfR, odR, compR] : [cdirR, kdirR, kfR, odR]);
       const allP = append(core, append(ancC, append(ancK, append(ancO, epaths))));
-      const lines = xalStatLinuxBatched(allP, null);
+      const uniqP = xalDedupPaths(allP, new Map(), null);
+      const ulines = xalStatLinuxBatched(uniqP, null);
+      const lines = (
+        (ulines === null)
+          ? null
+          : xalExpandStatLines(allP, xalZipStatMap(uniqP, ulines, new Map()), null)
+      );
       if ((lines === null)) {
         return [sym("fallback"), null, null, null, null, null];
       } else {
@@ -1278,7 +1523,7 @@ export function xalBuildManifestPrivate(manifestPath: string, outElf: string, co
   } else {
     return xalLetChain(
       xalFailStaged(stageInfo),
-      (nw(((workers <= 0n) ? 4n : workers)))(
+      (nw(((workers <= 0n) ? xalDefaultWorkers() : workers)))(
         tScan0(sysTimeNs()),
         planPath(xalPathJoin(cacheDir, xalPlanFileNameFor(target))),
         bindOk(calias(cerr), xalOutputCacheAlias(outElf, cacheDir, keyPath, planPath, stagingDir)),
@@ -2403,7 +2648,7 @@ function xalExtLinkPlanJson(target: string, outPath: string, objPath: string, pa
  */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalBuildExtTargetManifest(target: string, manifestPath: string, outPath: string, compiler: readonly unknown[], cacheDir: string, wbPair: XalIntpair, tTot0: bigint): unknown {
-  const nw = ((head(wbPair) <= 0n) ? 4n : head(wbPair));
+  const nw = ((head(wbPair) <= 0n) ? xalDefaultWorkers() : head(wbPair));
   const compKey = al_at(compiler, 1n);
   const compilerLabel = al_at(compiler, 2n);
   const keyPath = al_vec_get_or(compiler, 5n, null);
@@ -2813,7 +3058,7 @@ function xalDbgEnsureElf(target: string, absPaths: XalStrlist, ordHashes: XalStr
 /** Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalBuildLinuxDbgManifest(target: string, manifestPath: string, outElf: string, compiler: readonly unknown[], cacheDir: string, wbPair: XalIntpair, tTot0: bigint): unknown {
-  const nw = ((head(wbPair) <= 0n) ? 4n : head(wbPair));
+  const nw = ((head(wbPair) <= 0n) ? xalDefaultWorkers() : head(wbPair));
   const bssSize = tail(wbPair);
   const compilerLabel = al_at(compiler, 2n);
   const keyPath = al_vec_get_or(compiler, 5n, null);

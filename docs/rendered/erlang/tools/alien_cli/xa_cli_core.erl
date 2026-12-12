@@ -1585,13 +1585,15 @@ xac_resolve_tool(Opts, Key, SelfDir, Names, Label, Flag) ->
         true ->
             case (al_len(Explicit) =:= 0) of
                 true -> al_cons(nil, (Label ++ " binary path cannot be empty"));
-                false -> case (not al_truthy(xac_regular_file_p(Explicit))) of
-                    true -> al_cons(nil, (Label ++ " binary not found: " ++ Explicit));
-                    false -> case (not (al_truthy(xac_executable_p(Explicit)) andalso al_truthy(xac_exec_ok_p(Explicit)))) of
-                        true -> al_cons(nil, (Label ++ " binary is not executable: " ++ Explicit));
-                        false -> al_cons(true, Explicit)
+                false ->
+                    St = xac_try_stat(Explicit),
+                    case (not al_truthy(xac_stat_regular_p(St))) of
+                        true -> al_cons(nil, (Label ++ " binary not found: " ++ Explicit));
+                        false -> case (not (al_truthy(xac_stat_regular_exec_p(St)) andalso al_truthy(xac_exec_ok_p(Explicit)))) of
+                            true -> al_cons(nil, (Label ++ " binary is not executable: " ++ Explicit));
+                            false -> al_cons(true, Explicit)
+                        end
                     end
-                end
             end;
         false ->
             Hit = xac_find_tool(SelfDir, Names),

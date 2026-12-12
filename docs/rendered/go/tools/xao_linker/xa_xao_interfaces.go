@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 40 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 41 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -434,39 +434,91 @@ func xalHashSeqFstatsSrcs(paths XalStrlist, idx int64, acc XalVeclist, srcMap an
 	}
 }
 
-// Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path.
+// Hash manifest sources sequentially reusing already-probed `(path . stat)` tuples (re-statting on any size change).
 // local
 // !caps: (!fs-ro !try)
-func xalSourceWorkAtLeastP(paths XalStrlist, remaining int64) bool {
-	if (paths == nil) {
-		return nil
+func xalHashSeqFstatsPre(psts []any, idx int64, acc XalVeclist, srcMap any, totSz int64) (any, any, any) {
+	if (psts == nil) {
+		return reverse(acc), srcMap, nil
 	} else {
-		st := xalStatQuiet(alHead(paths))
-		if ((st == nil) || (alHead(st) >= remaining)) {
-			return true
+		ps := alHead(psts)
+		p := alHead(ps)
+		st0 := alTail(ps)
+		src := xalReadInput(p)
+		if (src == nil) {
+			return nil, nil, alCat("Cannot read source file: ", p)
 		} else {
-			return xalSourceWorkAtLeastP(alTail(paths), alWrap((remaining - alHead(st))))
+			st := func() any { if (alLen(src) == alHead(st0)) { return st0 }; return xalStatQuiet(p) }()
+			if (st == nil) {
+				return nil, nil, alCat("Cannot stat source file: ", p)
+			} else {
+				sz := alHead(st)
+				mt := alHead(alTail(st))
+				ntot := alWrap((totSz + alLen(src)))
+				nsmap := func() any { if ((!(srcMap == nil)) && (ntot <= 4194304)) { return alPut(srcMap, idx, src) }; return nil }()
+				return xalHashSeqFstatsPre(
+					alTail(psts),
+					alWrap((idx + 1)),
+					alCons([]any{idx, p, sz, mt, xalHash16(src)}, acc),
+					nsmap,
+					ntot,
+				)
+			}
+		}
+	}
+}
+
+// Collect `(path . stat)` tuples while total size stays below `remaining`; returns reversed list or nil when exceeded/missing.
+// local
+// !caps: (!fs-ro !try)
+func xalSourceWorkCollect(paths XalStrlist, remaining int64, acc any) any {
+	if (paths == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(paths)
+		st := xalStatQuiet(p)
+		if ((st == nil) || (alHead(st) >= remaining)) {
+			return nil
+		} else {
+			return xalSourceWorkCollect(
+				alTail(paths),
+				alWrap((remaining - alHead(st))),
+				alCons(alCons(p, st), acc),
+			)
 		}
 	}
 }
 
 // Keep low-volume sources in RAM to avoid reading and hashing them again after a plan miss.
 // !caps: (!fs-ro !actors !try)
-func xalHashAllSourcesWithSrcs(paths XalStrlist, workers int64) (any, any, any) {
+func xalHashAllSourcesWithSrcs(paths XalStrlist, workers int64) any {
 	n := xalListLen(paths)
-	if ((workers <= 1) ||
-		(n < 16) ||
-		((n <= 64) && (!(alTruthy(xalSourceWorkAtLeastP(paths, 1048576)))))) {
+	if ((workers <= 1) || (n < 16)) {
 		return xalHashSeqFstatsSrcs(paths, 0, nil, map[any]any{}, 0)
+	} else if (n <= 64) {
+		psts := xalSourceWorkCollect(paths, 1048576, nil)
+		if (!(psts == nil)) {
+			return xalHashSeqFstatsPre(psts, 0, nil, map[any]any{}, 0)
+		} else {
+			nw := xalMin2(workers, n)
+			bvec := xalSplitBatchesLoop(paths, 0, nw, xalMakeNilVecLoop(nw, nil))
+			xalSpawnHashBatches(bvec, 0, nw, self())
+			hmap, err := xalRecvHashBatches(nw, map[any]any{}, nil)
+			if alTruthy(err) {
+				return alValues(nil, nil, err)
+			} else {
+				return alValues(xalCollectOrderedFstats(hmap, 0, n, nil), nil, nil)
+			}
+		}
 	} else {
 		nw := xalMin2(workers, n)
 		bvec := xalSplitBatchesLoop(paths, 0, nw, xalMakeNilVecLoop(nw, nil))
 		xalSpawnHashBatches(bvec, 0, nw, self())
 		hmap, err := xalRecvHashBatches(nw, map[any]any{}, nil)
 		if alTruthy(err) {
-			return nil, nil, err
+			return alValues(nil, nil, err)
 		} else {
-			return xalCollectOrderedFstats(hmap, 0, n, nil), nil, nil
+			return alValues(xalCollectOrderedFstats(hmap, 0, n, nil), nil, nil)
 		}
 	}
 }
