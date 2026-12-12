@@ -465,15 +465,15 @@
             ((equal fn "ampk_dot_q4_0_l2_a8_32_i8mm") (fold-su-lines (cdr ls) mc nc (if (fx> sz q4) sz q4) (fx+ cnt 1)))
             (t (fold-su-lines (cdr ls) mc (fx+ nc sz) q4 (fx+ cnt 1)))))))))
 
-;; Verify -fstack-usage .su call-chain ceiling: all-static, i8mm (max-core + non-core <= 8192, q4_0 <= 768),
-;; and non-i8mm tiers total sum <= 4096. Returns 0 on pass, 1 on failure.
+;; Verify -fstack-usage .su call-chain ceiling: all-static, i8mm (max-core + non-core <= 8192, non-core <= 4096
+;; so wrapper+single+dotprod <= 4096+4096 = 8192 unconditionally, q4_0 <= 768), and non-i8mm tiers total <= 4096.
 (def- check-su-file ((su-path str) (is-i8mm bool) (label str)) -> i64 (!io !fs-ro)
   (let* ((r (fold-su-lines (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) 0 0 0 0))
          (bad (car r)) (mc (car (cdr r))) (nc (car (cdr (cdr r)))) (q4 (cdr (cdr (cdr r)))) (chain (fx+ mc nc)))
     (cond
       ((fx> bad 0) (print-err (cat "[FAIL] stack-usage " (cat label ": missing/dynamic/malformed .su entry"))) 1)
-      ((and is-i8mm (or (fx> chain 8192) (fx> q4 768)))
-       (print-err (cat "[FAIL] stack-usage " (cat label (cat ": i8mm chain " (cat (str chain) (cat " > 8192 or q4_0 " (str q4))))))) 1)
+      ((and is-i8mm (or (fx> chain 8192) (fx> nc 4096) (fx> q4 768)))
+       (print-err (cat "[FAIL] stack-usage " (cat label (cat ": i8mm chain " (cat (str chain) (cat " non-core " (cat (str nc) (cat " q4_0 " (str q4))))))))) 1)
       ((and (not is-i8mm) (fx> chain 4096))
        (print-err (cat "[FAIL] stack-usage " (cat label (cat ": tier total stack " (cat (str chain) " > 4096"))))) 1)
       (t 0))))
@@ -1134,7 +1134,9 @@
   (if (null us)
     (vec 0 "" "")
     (let* ((src (car (car us)))
-           (cold (if (cold-unit-p src) (mk-flags "" "MLM_COLD_FLAGS") nil))
+           (cold (cond ((cold-unit-p src) (mk-flags "" "MLM_COLD_FLAGS"))
+                       ((and (pairp extra) (or (s/contains src "ampk_tier_scalar") (s/contains src "ampk_tiers") (s/contains src "ampk_cpu"))) (list "-Oz"))
+                       ((and (pairp extra) (s/contains src "ampk_tier_wasm")) (list "-Os")) (t nil)))
            (uext (cond
                    ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
                    ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
@@ -1258,20 +1260,21 @@
   (let ((nd (sh/which "node")) (bn (sh/which "bun")))
     (if (and (null nd) (null bn))
       (skip "wasm32 dispatch tests: neither node nor bun found")
-      (let* ((base (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-msimd128" "-c")))
+      (let* ((base (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections" "-fdata-sections" "-O2" "-c")))
              (cmn (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_fenv.c" (input-of "wasm-harness")))
              (s-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c" ""))))
              (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
                                                  (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c" ""))))
              (s-ob (wasm-objs-tag s-us dir "ts"))
              (r-ob (wasm-objs-tag r-us dir "tr"))
-             (c1 (wasm-compile-var cl base nil nil s-us s-ob))
-             (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base nil t r-us r-ob) c1))
+             (c1 (wasm-compile-var cl base (list "-msimd128") nil s-us s-ob))
+             (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base (list "-msimd128") t r-us r-ob) c1))
              (do-s (cat dir "/wd-simd.o"))
              (do-r (cat dir "/wd-rel.o"))
-             (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append base (list (input-of "dispatch-main") "-o" do-s))) "") c2))
-             (c4 (if (fx= (at c3 0) 0) (sh/exec-cmd (cons cl (append base (list "-DAMPK_WASM_RELAXED_BUILD" (input-of "dispatch-main") "-o" do-r))) "") c3))
-             (lexp (list "--no-entry" "--export=hx_wasm_buffer" "--export=hx_wasm_capacity"
+             (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append base (list "-msimd128" (input-of "dispatch-main") "-o" do-s))) "") c2))
+             (c4 (if (fx= (at c3 0) 0) (sh/exec-cmd (cons cl (append base (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD" (input-of "dispatch-main") "-o" do-r))) "") c3))
+             (lexp (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
+                         "--export=hx_wasm_buffer" "--export=hx_wasm_capacity"
                          "--export=hx_wasm_arg_buffer" "--export=hx_wasm_run_arg" "--export=hx_wasm_run"))
              (dw-s (cat dir "/dispatch-simd.wasm"))
              (dw-r (cat dir "/dispatch-rel.wasm"))
@@ -1314,22 +1317,24 @@
         "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_tier_supported"
         "--export=ampk_find_tier" "--export=ampk_exec_step"))
 
-;; Extra wasm-ld exports for all 13 SIMD128 kernels.
+;; Extra wasm-ld exports for SIMD128 kernels.
 (def- wasm-simd-exports () -> (list str)
   (list "--export=ampk_quant_a8_32_wasm" "--export=ampk_quant_a8_256_wasm"
         "--export=ampk_dot_q8_0_a8_32_wasm" "--export=ampk_dot_q4_0_a8_32_wasm"
         "--export=ampk_dot_q8_0_l1_a8_32_wasm" "--export=ampk_dot_q4_0_l1_a8_32_wasm"
-        "--export=ampk_dot_q8_0_l2_a8_32_wasm" "--export=ampk_dot_q4_0_l2_a8_32_wasm"
+        "--export=ampk_dot_q8_0_l2_a8_32_wasm" "--export=ampk_dot_q8_0_l2_rg_a8_32_wasm"
+        "--export=ampk_dot_q4_0_l2_a8_32_wasm"
         "--export=ampk_dot_q4_k_a8_256_wasm" "--export=ampk_dot_q4_k_l3_a8_256_wasm"
+        "--export=ampk_dot_q4_k_4r_a8_256_wasm"
         "--export=ampk_dot_q6_k_a8_256_wasm" "--export=ampk_dot_q6_k_l3_a8_256_wasm"
-        "--export=ampk_dot_f32_wasm"))
+        "--export=ampk_dot_q6_k_4r_a8_256_wasm" "--export=ampk_dot_f32_wasm"))
 
 ;; Extra wasm-ld exports for Relaxed-SIMD kernels.
 (def- wasm-relaxed-exports () -> (list str)
   (append (wasm-simd-exports)
           (list "--export=ampk_dot_q4_0_a8_32_wasm_relaxed" "--export=ampk_dot_q4_0_l1_a8_32_wasm_relaxed"
                 "--export=ampk_dot_q4_0_l2_a8_32_wasm_relaxed" "--export=ampk_dot_q4_k_a8_256_wasm_relaxed"
-                "--export=ampk_dot_q4_k_l3_a8_256_wasm_relaxed")))
+                "--export=ampk_dot_q4_k_l3_a8_256_wasm_relaxed" "--export=ampk_dot_q4_k_4r_a8_256_wasm_relaxed")))
 
 ;; The wasm-ld exports of the text profile (without speech/Whisper units).
 (def- wasm-text-exports () -> (list str)
@@ -1899,16 +1904,12 @@
   (let* ((ws (cat dir (cat "/ampk-" (cat tag "-stripped.wasm")))) (tws (cat dir (cat "/ampk-" (cat tag "-text-stripped.wasm"))))
          (sws (cat dir (cat "/ampk-" (cat tag "-speech-stripped.wasm")))) (kws (cat dir (cat "/ampk-" (cat tag "-kernels-stripped.wasm"))))
          (vws (cat dir (cat "/ampk-" (cat tag "-vision-stripped.wasm"))))
-         (vls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-vision-exports) tier-exps))))
-                                   (cons "-o" (cons vws (wasm-objs-tag (vision-units (units)) dir tag)))) ""))
-         (ls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-exports) tier-exps))))
-                                  (cons "-o" (cons ws (wasm-objs-tag (units) dir tag)))) ""))
-         (tls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-text-exports) tier-exps))))
-                                   (cons "-o" (cons tws (wasm-objs-tag (text-units (units)) dir tag)))) ""))
-         (sls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-speech-exports) tier-exps))))
-                                   (cons "-o" (cons sws (wasm-objs-tag (speech-units (units)) dir tag)))) ""))
-         (kls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (cons "--allow-undefined" (append (wasm-kernel-exports) tier-exps)))))
-                                   (cons "-o" (cons kws (wasm-objs-tag (kernel-units (units)) dir tag)))) "")))
+         (wbase (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2"))
+         (vls (sh/exec-cmd (append (append wbase (append (wasm-vision-exports) tier-exps)) (cons "-o" (cons vws (wasm-objs-tag (vision-units (units)) dir tag)))) ""))
+         (ls (sh/exec-cmd (append (append wbase (append (wasm-exports) tier-exps)) (cons "-o" (cons ws (wasm-objs-tag (units) dir tag)))) ""))
+         (tls (sh/exec-cmd (append (append wbase (append (wasm-text-exports) tier-exps)) (cons "-o" (cons tws (wasm-objs-tag (text-units (units)) dir tag)))) ""))
+         (sls (sh/exec-cmd (append (append wbase (append (wasm-speech-exports) tier-exps)) (cons "-o" (cons sws (wasm-objs-tag (speech-units (units)) dir tag)))) ""))
+         (kls (sh/exec-cmd (append (append wbase (cons "--allow-undefined" (append (wasm-kernel-exports) tier-exps))) (cons "-o" (cons kws (wasm-objs-tag (kernel-units (units)) dir tag)))) "")))
     (if (and (fx= (at ls 0) 0) (fx= (at tls 0) 0) (fx= (at sls 0) 0) (fx= (at vls 0) 0) (fx= (at kls 0) 0))
       (gate-footprint label (file-bytes kws) (file-bytes tws) (file-bytes sws) (file-bytes vws) (file-bytes ws))
       (progn (print-err (cat "[FAIL] footprint " (cat label (cat " link: " (cat (at ls 2) (cat (at tls 2) (cat (at sls 2) (cat (at vls 2) (at kls 2))))))))) 1))))

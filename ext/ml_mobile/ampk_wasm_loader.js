@@ -1,450 +1,203 @@
 /* AMPK WebAssembly browser/Node/Bun loader (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.9 and 7.11).
- * Pure ASCII, zero dependencies. Feature-detects SIMD128 vs Relaxed SIMD via WebAssembly.validate,
- * strictly parses and gates the module's initial memory extent before instantiation, enforces the
- * caller's ceiling across opens, drives two-stage async open in <= 8 MiB chunks, and runs zero-grow inference. */
-(function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.AmpkWasm = factory();
-}(typeof globalThis !== 'undefined' ? globalThis : this, function () {
-  'use strict';
-  const PAGE = 65536, PREFIX = 1152, STAGE_MAX = 8 * 1024 * 1024, GIB = 1024 * 1024 * 1024;
-  const ERR_ARG = 1, ERR_FORMAT = 2, ERR_MEMORY = 3, ERR_UNSUP = 4;
-  const IMAGE_MAX_EDGE = 4096, IMAGE_MAX_STRIDE = 1048576;
-  const SIMD_PROBE = new Uint8Array([
-    0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x01,0x07,0x01,0x60,0x02,0x7b,0x7b,0x01,
-    0x7b,0x03,0x02,0x01,0x00,0x0a,0x0b,0x01,0x09,0x00,0x20,0x00,0x20,0x01,0xfd,0x9c,0x01,0x0b,
-  ]);
-  const RELAXED_PROBE = new Uint8Array([
-    0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x01,0x08,0x01,0x60,0x03,0x7b,0x7b,0x7b,
-    0x01,0x7b,0x03,0x02,0x01,0x00,0x0a,0x0d,0x01,0x0b,0x00,0x20,0x00,0x20,0x01,0x20,
-    0x02,0xfd,0x93,0x02,0x0b,
-  ]);
-  const enc = new TextEncoder(), dec = new TextDecoder();
-
-  function makeErr(code, msg) {
-    const e = new Error('AMPK error ' + code + (msg ? ': ' + msg : ''));
-    e.code = code;
-    return e;
-  }
-
-  function validateCeiling(v) {
-    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || !Number.isSafeInteger(Math.floor(v))) {
-      throw makeErr(ERR_ARG, 'memoryCeiling must be a positive finite integer');
-    }
-    return Math.floor(v);
-  }
-
-  function detectWasmTier() {
-    if (typeof WebAssembly !== 'object' || typeof WebAssembly.validate !== 'function') return 'none';
-    if (WebAssembly.validate(RELAXED_PROBE)) return 'relaxed';
-    if (WebAssembly.validate(SIMD_PROBE)) return 'simd128';
-    return 'none';
-  }
-
-  function defaultCeilingBytes(nav) {
-    const n = nav !== undefined ? nav : (typeof navigator !== 'undefined' ? navigator : null);
-    const dm = n && typeof n.deviceMemory === 'number' ? n.deviceMemory : NaN;
-    if (Number.isFinite(dm) && dm > 0) return Math.min(Math.floor((dm / 2) * GIB), 4 * GIB);
-    return GIB;
-  }
-
-  /* Strict pre-instantiation Wasm binary Memory section parser (Section 7.9):
-   * requires Wasm v1 header, zero imported memories, and exactly one defined wasm32 non-shared memory. */
-  function parseInitialMemoryBytes(bytes) {
-    const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    if (u.length < 8 || u[0] !== 0 || u[1] !== 0x61 || u[2] !== 0x73 || u[3] !== 0x6d ||
-        u[4] !== 1 || u[5] !== 0 || u[6] !== 0 || u[7] !== 0) {
-      throw makeErr(ERR_FORMAT, 'invalid wasm v1 header');
-    }
-    let p = 8;
-    const uleb = (lim) => {
-      let v = 0, s = 0;
-      for (let i = 0; i < 5; i++) {
-        if (p >= lim) throw makeErr(ERR_FORMAT, 'truncated wasm leb128');
-        const b = u[p++];
-        if (i === 4 && (b & 0xf0) !== 0) throw makeErr(ERR_FORMAT, 'wasm uleb32 overflow');
-        v |= (b & 0x7f) << s;
-        if ((b & 0x80) === 0) return v >>> 0;
-        s += 7;
+ * Pure ASCII, zero deps; SIMD128/Relaxed probe, pre-instantiation Memory gate, zero-grow inference. */
+(function(r,f){if(typeof module==='object'&&module.exports)module.exports=f();else r.AmpkWasm=f();}(
+typeof globalThis!=='undefined'?globalThis:this,function(){
+'use strict';
+const PG=65536,PX=1152,SM=8<<20,GIB=1024**3,EA=1,EF=2,EM=3,EU=4,IME=4096,IMS=1<<20;
+const SP=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,123,123,1,123,3,2,1,0,10,11,1,9,0,32,0,32,1,253,156,1,11]);
+const RP=new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,123,123,123,1,123,3,2,1,0,10,13,1,11,0,32,0,32,1,32,2,253,147,2,11]);
+const enc=new TextEncoder(),dec=new TextDecoder();
+const mk=(c,m)=>{const e=new Error('AMPK error '+c+(m?': '+m:''));e.code=c;return e;};
+const vCeil=(v)=>{
+  if(typeof v!=='number'||!Number.isFinite(v)||v<=0||!Number.isSafeInteger(Math.floor(v)))
+    throw mk(EA,'memoryCeiling must be a positive finite integer');
+  return Math.floor(v);
+};
+function detectWasmTier(){
+  if(typeof WebAssembly!=='object'||typeof WebAssembly.validate!=='function')return'none';
+  if(WebAssembly.validate(RP))return'relaxed';
+  return WebAssembly.validate(SP)?'simd128':'none';
+}
+function defaultCeilingBytes(nav){
+  const n=nav!==undefined?nav:(typeof navigator!=='undefined'?navigator:null);
+  const dm=n&&typeof n.deviceMemory==='number'?n.deviceMemory:NaN;
+  return(Number.isFinite(dm)&&dm>0)?Math.min(Math.floor((dm/2)*GIB),4*GIB):GIB;
+}
+function parseInitialMemoryBytes(bytes){
+  const u=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
+  if(u.length<8||u[0]||u[1]!==97||u[2]!==115||u[3]!==109||u[4]!==1||u[5]||u[6]||u[7])throw mk(EF,'invalid wasm v1 header');
+  let p=8,fm=false,ip=0;
+  const ul=(l)=>{let v=0,s=0;for(let i=0;i<5;i++){if(p>=l)throw mk(EF,'truncated wasm leb128');const b=u[p++];if(i===4&&(b&0xf0))throw mk(EF,'wasm uleb32 overflow');v|=(b&0x7f)<<s;if(!(b&0x80))return v>>>0;s+=7;}throw mk(EF,'bad wasm leb128');};
+  const sk=(l)=>{const n=ul(l);if(p+n>l)throw mk(EF,'truncated wasm name');p+=n;};
+  while(p<u.length){
+    const id=u[p++],sz=ul(u.length),end=p+sz;
+    if(end>u.length)throw mk(EF,'truncated wasm section');
+    if(id===2){
+      for(let i=0,c=ul(end);i<c;i++){
+        sk(end);sk(end);if(p>=end)throw mk(EF,'truncated import');
+        const k=u[p++];
+        if(k===0)ul(end);else if(k===1){p++;const fl=ul(end);ul(end);if(fl&1)ul(end);}
+        else if(k===2)throw mk(EU,'imported wasm memory unsupported');else if(k===3)p+=2;else throw mk(EF,'unknown import kind');
+        if(p>end)throw mk(EF,'import overran section');
       }
-      throw makeErr(ERR_FORMAT, 'bad wasm leb128');
-    };
-    const skipStr = (lim) => {
-      const n = uleb(lim);
-      if (p + n > lim) throw makeErr(ERR_FORMAT, 'truncated wasm name');
-      p += n;
-    };
-    let foundMem = false, initPages = 0;
-    while (p < u.length) {
-      const id = u[p++], sz = uleb(u.length), end = p + sz;
-      if (end > u.length) throw makeErr(ERR_FORMAT, 'truncated wasm section');
-      if (id === 2) {
-        const cnt = uleb(end);
-        for (let i = 0; i < cnt; i++) {
-          skipStr(end);
-          skipStr(end);
-          if (p >= end) throw makeErr(ERR_FORMAT, 'truncated import');
-          const kind = u[p++];
-          if (kind === 0) uleb(end);
-          else if (kind === 1) { p++; const fl = uleb(end); uleb(end); if (fl & 1) uleb(end); }
-          else if (kind === 2) throw makeErr(ERR_UNSUP, 'imported wasm memory unsupported');
-          else if (kind === 3) { p += 2; }
-          else throw makeErr(ERR_FORMAT, 'unknown import kind');
-          if (p > end) throw makeErr(ERR_FORMAT, 'import overran section');
+    }else if(id===5){
+      if(fm)throw mk(EF,'duplicate memory section');
+      if(ul(end)!==1)throw mk(EU,'expected exactly one wasm32 memory');
+      const fl=ul(end);if(fl!==0&&fl!==1)throw mk(EU,'unsupported wasm memory flags');
+      ip=ul(end);if(fl===1)ul(end);if(p!==end)throw mk(EF,'trailing bytes in memory section');
+      fm=true;
+    }
+    p=end;
+  }
+  if(!fm)throw mk(EF,'missing wasm memory section');
+  return ip*PG;
+}
+function cstr(mem,ptr){if(!ptr)return'';const u=new Uint8Array(mem.buffer);let e=ptr;while(e<u.length&&u[e])e++;return dec.decode(u.subarray(ptr,e));}
+async function toBytes(s){
+  if(s instanceof Uint8Array)return s;if(s instanceof ArrayBuffer)return new Uint8Array(s);
+  if(typeof s==='string'){const r=await fetch(s);if(!r.ok)throw mk(EF,'fetch failed: '+r.status);return new Uint8Array(await r.arrayBuffer());}
+  throw mk(EA,'unsupported wasm source');
+}
+class AmpkInstance{
+  constructor(inst,tier,ceil){this._i=inst;this.e=inst.exports;this.tier=tier;this._ceiling=ceil;this._m=0;this._ctl=this.e.ampk_wasm_ctl_buf(0);this._stage=this.e.ampk_wasm_stage();}
+  _dv(){return new DataView(this.e.memory.buffer);}
+  _u8(){return new Uint8Array(this.e.memory.buffer);}
+  _chk(rc){if(rc)throw mk(rc,this._errMsg());}
+  _errMsg(){return cstr(this.e.memory,this._dv().getUint32(this._ctl+68,true));}
+  _resolveCeiling(o){if(!o||o.memoryCeiling===undefined)return this._ceiling;const c=vCeil(o.memoryCeiling);if(c>this._ceiling)throw mk(EM,'open memoryCeiling exceeds instance ceiling');return c;}
+  _writeOpts(o,rc){
+    const dv=this._dv(),b=this._ctl,u8=this._u8();u8.fill(0,b,b+56);
+    const cn=rc!==undefined?rc:this._resolveCeiling(o);
+    dv.setUint32(b+4,(o&&o.maxCtx)>>>0,true);dv.setUint32(b+8,1,true);dv.setUint32(b+12,(o&&o.backend)>>>0,true);
+    dv.setBigUint64(b+16,BigInt(cn),true);
+    const mg=(o&&o.marginBytes!==undefined)?Math.max(0,Math.floor(o.marginBytes)):0;
+    if(!Number.isFinite(mg)||!Number.isSafeInteger(mg))throw mk(EA,'invalid marginBytes');
+    dv.setBigUint64(b+24,BigInt(mg),true);
+    dv.setUint32(b+32,(o&&o.disableAvailCheck)?1:0,true);dv.setUint32(b+36,(o&&o.disableThreadPinning)?1:0,true);
+    dv.setUint32(b+40,(o&&o.maxInput)>>>0,true);
+    if(o&&o.forceTier!==undefined&&o.forceTier!==null){
+      if(typeof o.forceTier!=='string')throw mk(EA,'forceTier must be string');
+      const fb=enc.encode(o.forceTier);
+      if(fb.length>128||fb.includes(0))throw mk(EA,'forceTier exceeds 128 bytes or contains NUL');
+      const fp=b+288;u8.set(fb,fp);u8[fp+fb.length]=0;dv.setUint32(b+44,fp,true);
+    }
+    if(o&&o.metalProfilePolicy!==undefined){
+      if(typeof o.metalProfilePolicy!=='number'||!Number.isInteger(o.metalProfilePolicy)||o.metalProfilePolicy<0||o.metalProfilePolicy>0xFFFFFFFF)
+        throw mk(EA,'invalid metalProfilePolicy');
+      dv.setUint32(b+48,o.metalProfilePolicy>>>0,true);
+    }
+    return b;
+  }
+  initialExtent(){return Number(this.e.ampk_wasm_initial_extent());}
+  retainedBytes(){return Number(this.e.ampk_wasm_retained_bytes());}
+  memoryBytes(){return this.e.memory.buffer.byteLength;}
+  metalActiveProfile(){return this.e.ampk_metal_active_profile?this.e.ampk_metal_active_profile(this._m):0;}
+  budgetPrefix(pb,fs,o){
+    if(pb.length!==PX)throw mk(EA,'prefix must be 1152 bytes');
+    this._u8().set(pb,this._stage);const op=this._writeOpts(o||{}),bp=this._ctl+128;
+    this._chk(this.e.ampk_wasm_budget_prefix(this._stage,PX,BigInt(fs),op,bp,this._ctl+64));
+    const dv=this._dv();
+    return{totalBytes:Number(dv.getBigUint64(bp,true)),ownedBytes:Number(dv.getBigUint64(bp+8,true)),slabBytes:Number(dv.getBigUint64(bp+40,true)),
+      effCtx:dv.getUint32(bp+64,true),effThreads:dv.getUint32(bp+68,true),wasmInitialExtent:Number(dv.getBigUint64(bp+72,true)),wasmRetainedBytes:Number(dv.getBigUint64(bp+80,true))};
+  }
+  async open(src,o){
+    const rd=normSrc(src),fsize=rd.size,px=await rd.readAt(0,PX);if(px.length!==PX)throw mk(EF,'short prefix');
+    this._u8().set(px,this._stage);
+    const op=this._writeOpts(o||{}),rp=this._ctl+512,gp=this._ctl+224,ep=this._ctl+64;
+    this._chk(this.e.ampk_wasm_open_begin(this._stage,PX,BigInt(fsize),op,rp,gp,ep));
+    const d0=this._dv(),gen=d0.getUint32(gp,true),cnt=d0.getUint32(rp,true),rq=[];
+    for(let i=0;i<cnt;i++){const b=rp+8+i*24;rq.push({id:d0.getUint32(b,true),stage:d0.getUint32(b+4,true),offset:Number(d0.getBigUint64(b+8,true)),length:Number(d0.getBigUint64(b+16,true))});}
+    try{
+      for(let pa=0;pa<2;pa++)for(const q of rq){
+        if((pa===0)!==(q.stage===1))continue;
+        for(let pos=0;pos<q.length;){
+          const w=Math.min(SM,q.length-pos),ch=await rd.readAt(q.offset+pos,w);
+          if(ch.length!==w)throw mk(EF,'short chunk');
+          this._u8().set(ch,this._stage);this._chk(this.e.ampk_wasm_open_write(gen,q.id,pos,w,ep));pos+=w;
         }
-      } else if (id === 5) {
-        if (foundMem) throw makeErr(ERR_FORMAT, 'duplicate memory section');
-        const cnt = uleb(end);
-        if (cnt !== 1) throw makeErr(ERR_UNSUP, 'expected exactly one wasm32 memory');
-        const flags = uleb(end);
-        if (flags !== 0 && flags !== 1) throw makeErr(ERR_UNSUP, 'unsupported wasm memory flags');
-        initPages = uleb(end);
-        if (flags === 1) uleb(end);
-        if (p !== end) throw makeErr(ERR_FORMAT, 'trailing bytes in memory section');
-        foundMem = true;
       }
-      p = end;
-    }
-    if (!foundMem) throw makeErr(ERR_FORMAT, 'missing wasm memory section');
-    return initPages * PAGE;
+      const fl=await rd.finalSize(),mp=this._ctl+228;
+      this._chk(this.e.ampk_wasm_open_finish(gen,BigInt(fl),mp,ep));
+      this._m=this._dv().getUint32(mp,true);return this;
+    }catch(err){this.e.ampk_wasm_open_abort(gen);throw err;}
   }
-
-  function cstr(mem, ptr) {
-    if (!ptr) return '';
-    const u = new Uint8Array(mem.buffer);
-    let e = ptr;
-    while (e < u.length && u[e] !== 0) e++;
-    return dec.decode(u.subarray(ptr, e));
+  tokenize(txt,ps){
+    const tb=txt instanceof Uint8Array?txt:enc.encode(String(txt));if(tb.length>65536)throw mk(EA,'input exceeds 65536 bytes');
+    const ip=this._stage,op=ip+65536,np=this._ctl+232;this._u8().set(tb,ip);
+    this._chk(this.e.ampk_tokenize(this._m,ip,tb.length,ps?1:0,op,65536,np,this._ctl+64));
+    return new Int32Array(this.e.memory.buffer,op,this._dv().getInt32(np,true)).slice();
   }
-
-  async function toBytes(src) {
-    if (src instanceof Uint8Array) return src;
-    if (src instanceof ArrayBuffer) return new Uint8Array(src);
-    if (typeof src === 'string') {
-      const r = await fetch(src);
-      if (!r.ok) throw makeErr(ERR_FORMAT, 'fetch failed: ' + r.status);
-      return new Uint8Array(await r.arrayBuffer());
-    }
-    throw makeErr(ERR_ARG, 'unsupported wasm source');
+  tokenBytes(id){
+    const pp=this._ctl+236,lp=this._ctl+240,rc=this.e.ampk_token_bytes(this._m,id|0,pp,lp);
+    if(rc)throw mk(rc,'bad token id');
+    const dv=this._dv(),p=dv.getUint32(pp,true);return this._u8().slice(p,p+dv.getUint32(lp,true));
   }
-
-  class AmpkInstance {
-    constructor(inst, tier, ceiling) {
-      this._i = inst;
-      this.e = inst.exports;
-      this.tier = tier;
-      this._ceiling = ceiling;
-      this._m = 0;
-      this._ctl = this.e.ampk_wasm_ctl_buf(0);
-      this._stage = this.e.ampk_wasm_stage();
-    }
-    _dv() { return new DataView(this.e.memory.buffer); }
-    _u8() { return new Uint8Array(this.e.memory.buffer); }
-    _errMsg() { return cstr(this.e.memory, this._dv().getUint32(this._ctl + 68, true)); }
-    _resolveCeiling(o) {
-      if (!o || o.memoryCeiling === undefined) return this._ceiling;
-      const c = validateCeiling(o.memoryCeiling);
-      if (c > this._ceiling) throw makeErr(ERR_MEMORY, 'open memoryCeiling exceeds instance ceiling');
-      return c;
-    }
-    _writeOpts(o, rawCeil) {
-      const dv = this._dv(), base = this._ctl;
-      this._u8().fill(0, base, base + 56);
-      const ceilNum = rawCeil !== undefined ? rawCeil : this._resolveCeiling(o);
-      dv.setUint32(base + 0, 0, true);
-      dv.setUint32(base + 4, (o && o.maxCtx) >>> 0, true);
-      dv.setUint32(base + 8, 1, true);
-      dv.setUint32(base + 12, (o && o.backend) >>> 0, true);
-      dv.setBigUint64(base + 16, BigInt(ceilNum), true);
-      const margin = (o && o.marginBytes !== undefined) ? Math.max(0, Math.floor(o.marginBytes)) : 0;
-      if (!Number.isFinite(margin) || !Number.isSafeInteger(margin)) throw makeErr(ERR_ARG, 'invalid marginBytes');
-      dv.setBigUint64(base + 24, BigInt(margin), true);
-      dv.setUint32(base + 32, (o && o.disableAvailCheck) ? 1 : 0, true);
-      dv.setUint32(base + 36, (o && o.disableThreadPinning) ? 1 : 0, true);
-      dv.setUint32(base + 40, (o && o.maxInput) >>> 0, true);
-      if (o && o.forceTier !== undefined && o.forceTier !== null) {
-        if (typeof o.forceTier !== 'string') throw makeErr(ERR_ARG, 'forceTier must be string');
-        const fb = enc.encode(o.forceTier);
-        if (fb.length > 128 || fb.includes(0)) throw makeErr(ERR_ARG, 'forceTier exceeds 128 bytes or contains NUL');
-        const fp = base + 288;
-        this._u8().set(fb, fp);
-        this._u8()[fp + fb.length] = 0;
-        dv.setUint32(base + 44, fp, true);
-      }
-      if (o && o.metalProfilePolicy !== undefined) {
-        if (typeof o.metalProfilePolicy !== 'number' || !Number.isInteger(o.metalProfilePolicy) ||
-            o.metalProfilePolicy < 0 || o.metalProfilePolicy > 0xFFFFFFFF) {
-          throw makeErr(ERR_ARG, 'invalid metalProfilePolicy');
-        }
-        dv.setUint32(base + 48, o.metalProfilePolicy >>> 0, true);
-      }
-      return base;
-    }
-    initialExtent() { return Number(this.e.ampk_wasm_initial_extent()); }
-    retainedBytes() { return Number(this.e.ampk_wasm_retained_bytes()); }
-    memoryBytes() { return this.e.memory.buffer.byteLength; }
-    metalActiveProfile() { return this.e.ampk_metal_active_profile ? this.e.ampk_metal_active_profile(this._m) : 0; }
-
-    budgetPrefix(prefixBytes, fileSize, opts) {
-      if (prefixBytes.length !== PREFIX) throw makeErr(ERR_ARG, 'prefix must be 1152 bytes');
-      this._u8().set(prefixBytes, this._stage);
-      const op = this._writeOpts(opts || {});
-      const bp = this._ctl + 128, ep = this._ctl + 64;
-      const rc = this.e.ampk_wasm_budget_prefix(this._stage, PREFIX, BigInt(fileSize), op, bp, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-      const dv = this._dv();
-      return {
-        totalBytes: Number(dv.getBigUint64(bp + 0, true)),
-        ownedBytes: Number(dv.getBigUint64(bp + 8, true)),
-        slabBytes: Number(dv.getBigUint64(bp + 40, true)),
-        effCtx: dv.getUint32(bp + 64, true),
-        effThreads: dv.getUint32(bp + 68, true),
-        wasmInitialExtent: Number(dv.getBigUint64(bp + 72, true)),
-        wasmRetainedBytes: Number(dv.getBigUint64(bp + 80, true)),
-      };
-    }
-
-    async open(source, opts) {
-      const reader = normalizeSource(source);
-      const fsize = reader.size;
-      const prefix = await reader.readAt(0, PREFIX);
-      if (prefix.length !== PREFIX) throw makeErr(ERR_FORMAT, 'short prefix');
-      this._u8().set(prefix, this._stage);
-      const op = this._writeOpts(opts || {});
-      const rp = this._ctl + 512, gp = this._ctl + 224, ep = this._ctl + 64;
-      const rc = this.e.ampk_wasm_open_begin(this._stage, PREFIX, BigInt(fsize), op, rp, gp, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-      const dv0 = this._dv();
-      const gen = dv0.getUint32(gp, true);
-      const count = dv0.getUint32(rp, true);
-      const reqs = [];
-      for (let i = 0; i < count; i++) {
-        const b = rp + 8 + i * 24;
-        reqs.push({
-          id: dv0.getUint32(b, true),
-          stage: dv0.getUint32(b + 4, true),
-          offset: Number(dv0.getBigUint64(b + 8, true)),
-          length: Number(dv0.getBigUint64(b + 16, true)),
-        });
-      }
-      try {
-        for (let pass = 0; pass < 2; pass++) {
-          for (const q of reqs) {
-            const isStruct = q.stage === 1;
-            if ((pass === 0 && !isStruct) || (pass === 1 && isStruct)) continue;
-            for (let pos = 0; pos < q.length;) {
-              const want = Math.min(STAGE_MAX, q.length - pos);
-              const chunk = await reader.readAt(q.offset + pos, want);
-              if (chunk.length !== want) throw makeErr(ERR_FORMAT, 'short chunk');
-              this._u8().set(chunk, this._stage);
-              const wrc = this.e.ampk_wasm_open_write(gen, q.id, pos, want, ep);
-              if (wrc !== 0) throw makeErr(wrc, this._errMsg());
-              pos += want;
-            }
-          }
-        }
-        const finalLen = await reader.finalSize();
-        const mp = this._ctl + 228;
-        const frc = this.e.ampk_wasm_open_finish(gen, BigInt(finalLen), mp, ep);
-        if (frc !== 0) throw makeErr(frc, this._errMsg());
-        this._m = this._dv().getUint32(mp, true);
-        return this;
-      } catch (err) {
-        this.e.ampk_wasm_open_abort(gen);
-        throw err;
-      }
-    }
-
-    tokenize(text, parseSpecial) {
-      const tb = text instanceof Uint8Array ? text : enc.encode(String(text));
-      if (tb.length > 65536) throw makeErr(ERR_ARG, 'input exceeds 65536 bytes');
-      const inPtr = this._stage, outPtr = this._stage + 65536, np = this._ctl + 232, ep = this._ctl + 64;
-      this._u8().set(tb, inPtr);
-      const rc = this.e.ampk_tokenize(this._m, inPtr, tb.length, parseSpecial ? 1 : 0, outPtr, 65536, np, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-      const n = this._dv().getInt32(np, true);
-      return new Int32Array(this.e.memory.buffer, outPtr, n).slice();
-    }
-
-    tokenBytes(id) {
-      const pp = this._ctl + 236, lp = this._ctl + 240;
-      const rc = this.e.ampk_token_bytes(this._m, id | 0, pp, lp);
-      if (rc !== 0) throw makeErr(rc, 'bad token id');
-      const dv = this._dv();
-      const ptr = dv.getUint32(pp, true), len = dv.getUint32(lp, true);
-      return this._u8().slice(ptr, ptr + len);
-    }
-
-    prefill(tokens) {
-      const n = tokens.length;
-      if (n * 4 > STAGE_MAX) throw makeErr(ERR_ARG, 'too many tokens');
-      const ptr = this._stage, ep = this._ctl + 64;
-      const dst = new Int32Array(this.e.memory.buffer, ptr, n);
-      for (let i = 0; i < n; i++) dst[i] = tokens[i] | 0;
-      const rc = this.e.ampk_prefill(this._m, ptr, n, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-    }
-
-    append(token) {
-      const rc = this.e.ampk_append(this._m, token | 0, this._ctl + 64);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-    }
-
-    _writeSamp(s) {
-      const dv = this._dv(), b = this._ctl + 80;
-      dv.setFloat64(b + 0, s && s.temperature !== undefined ? s.temperature : 0, true);
-      dv.setInt32(b + 8, s && s.topK !== undefined ? (s.topK | 0) : 0, true);
-      dv.setFloat64(b + 16, s && s.topP !== undefined ? s.topP : 1.0, true);
-      dv.setFloat64(b + 24, s && s.minP !== undefined ? s.minP : 0.0, true);
-      dv.setFloat64(b + 32, s && s.repetitionPenalty !== undefined ? s.repetitionPenalty : 1.0, true);
-      dv.setBigUint64(b + 40, BigInt(s && s.seed !== undefined ? s.seed : 0), true);
-      return b;
-    }
-
-    sample(s) {
-      const tp = this._ctl + 244, ep = this._ctl + 64;
-      const rc = this.e.ampk_sample(this._m, this._writeSamp(s), tp, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-      return this._dv().getInt32(tp, true);
-    }
-
-    decode(s) {
-      const tp = this._ctl + 244, ep = this._ctl + 64;
-      const rc = this.e.ampk_decode(this._m, this._writeSamp(s), tp, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-      return this._dv().getInt32(tp, true);
-    }
-
-    logits() {
-      const vp = this._ctl + 248;
-      const ptr = this.e.ampk_logits(this._m, vp);
-      const n = this._dv().getInt32(vp, true);
-      return ptr ? new Float32Array(this.e.memory.buffer, ptr, n) : null;
-    }
-
-    reset(keepPos) {
-      const rc = this.e.ampk_reset(this._m, (keepPos || 0) | 0, this._ctl + 64);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-    }
-
-    _speechExport(name) {
-      // Text-only modules ship without the speech exports: report AMPK_ERR_UNSUPPORTED, never a TypeError.
-      const fn = this.e[name];
-      if (typeof fn !== 'function') throw makeErr(ERR_UNSUP, 'wasm module lacks speech export ' + name);
-      return fn;
-    }
-
-    audioEncode(pcm) {
-      const enc = this._speechExport('ampk_audio_encode');
-      const f = pcm instanceof Float32Array ? pcm : new Float32Array(pcm);
-      const n = f.length;
-      if (n * 4 > STAGE_MAX) throw makeErr(ERR_ARG, 'PCM input exceeds staging buffer');
-      const ptr = this._stage, ep = this._ctl + 64;
-      if (n > 0) new Float32Array(this.e.memory.buffer, ptr, n).set(f);
-      const rc = enc(this._m, n > 0 ? ptr : 0, n | 0, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-    }
-
-    vadStep(pcm512) {
-      const step = this._speechExport('ampk_vad_step');
-      const f = pcm512 instanceof Float32Array ? pcm512 : new Float32Array(pcm512);
-      if (f.length !== 512) throw makeErr(ERR_ARG, 'vadStep requires 512 samples');
-      const ptr = this._stage, pp = this._ctl + 252, ep = this._ctl + 64;
-      new Float32Array(this.e.memory.buffer, ptr, 512).set(f);
-      const rc = step(this._m, ptr, pp, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-      return this._dv().getFloat32(pp, true);
-    }
-
-    vadReset() {
-      const rc = this._speechExport('ampk_vad_reset')(this._m, this._ctl + 64);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-    }
-
-    /* Embeds an RGB8 image (rows `stride` bytes apart) through the image-ingress buffer (Section 7.2), checking in
-     * ampk_image_embed's order: no open model is AMPK_ERR_ARG; a module without the vision exports, a non-vision
-     * model or a model without an ingress buffer is AMPK_ERR_UNSUPPORTED; then `rgb` must be a Uint8Array or
-     * Uint8ClampedArray, width and height safe integers in 1 .. max_input (the open's effective edge limit),
-     * stride a safe integer in 3 * width .. 2^20, and `rgb` at least (height - 1) * stride + 3 * width bytes long.
-     * Every check runs on the caller's original values before any byte reaches the ingress buffer. Rows are
-     * repacked tightly and the embedding is returned as a copy. */
-    imageEmbed(rgb, width, height, stride) {
-      if (!this._m) throw makeErr(ERR_ARG, 'no open model');
-      const fn = this.e.ampk_image_embed, ingFn = this.e.ampk_wasm_image_ingress;
-      if (typeof fn !== 'function' || typeof ingFn !== 'function') {
-        throw makeErr(ERR_UNSUP, 'wasm module lacks vision export ampk_image_embed');
-      }
-      const cp = this._ctl + 264, op = this._ctl + 256, dp = this._ctl + 260, ep = this._ctl + 64;
-      const ing = ingFn(cp) >>> 0;
-      const cap = ing ? this._dv().getUint32(cp, true) >>> 0 : 0;
-      if (!ing || cap === 0) throw makeErr(ERR_UNSUP, 'model has no image-ingress buffer');
-      if (!(rgb instanceof Uint8Array || rgb instanceof Uint8ClampedArray)) {
-        throw makeErr(ERR_ARG, 'rgb must be a Uint8Array or Uint8ClampedArray');
-      }
-      // The ingress buffer holds 3 * max_input^2 bytes, so max_input is its exact integer root.
-      let maxEdge = Math.floor(Math.sqrt(cap / 3));
-      while (maxEdge > 0 && 3 * maxEdge * maxEdge > cap) maxEdge--;
-      while (3 * (maxEdge + 1) * (maxEdge + 1) <= cap) maxEdge++;
-      if (maxEdge > IMAGE_MAX_EDGE) maxEdge = IMAGE_MAX_EDGE;
-      const st = stride === undefined ? 3 * width : stride;
-      if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || !Number.isSafeInteger(st) ||
-          width < 1 || height < 1 || width > maxEdge || height > maxEdge ||
-          st < 3 * width || st > IMAGE_MAX_STRIDE || rgb.length < (height - 1) * st + 3 * width) {
-        throw makeErr(ERR_ARG, 'invalid image size, stride or short buffer (max_input ' + maxEdge + ')');
-      }
-      const w = width, h = height, tight = 3 * w * h;
-      const mem = this._u8();
-      for (let y = 0; y < h; y++) mem.set(rgb.subarray(y * st, y * st + 3 * w), ing + y * 3 * w);
-      const rc = fn(this._m, ing, tight, w, h, 3 * w, op, dp, ep);
-      if (rc !== 0) throw makeErr(rc, this._errMsg());
-      const dv = this._dv();
-      const ptr = dv.getUint32(op, true), n = dv.getInt32(dp, true);
-      return new Float32Array(this.e.memory.buffer, ptr, n).slice();
-    }
-
-    close() {
-      if (this._m) {
-        this.e.ampk_close(this._m);
-        this._m = 0;
-      }
-    }
+  prefill(toks){
+    const n=toks.length;if(n*4>SM)throw mk(EA,'too many tokens');
+    const d=new Int32Array(this.e.memory.buffer,this._stage,n);for(let i=0;i<n;i++)d[i]=toks[i]|0;
+    this._chk(this.e.ampk_prefill(this._m,this._stage,n,this._ctl+64));
   }
-
-  function normalizeSource(src) {
-    if (src && typeof src.readAt === 'function' && typeof src.size === 'number') {
-      if (typeof src.finalSize !== 'function') {
-        throw makeErr(ERR_ARG, 'custom source requires finalSize() to verify final byte length');
-      }
-      return src;
-    }
-    if (src instanceof Uint8Array || src instanceof ArrayBuffer) {
-      const u = src instanceof Uint8Array ? src : new Uint8Array(src);
-      return { size: u.length, readAt: async (o, l) => u.subarray(o, o + l), finalSize: async () => u.length };
-    }
-    if (typeof Blob !== 'undefined' && src instanceof Blob) {
-      return {
-        size: src.size,
-        readAt: async (o, l) => new Uint8Array(await src.slice(o, o + l).arrayBuffer()),
-        finalSize: async () => src.size,
-      };
-    }
-    throw makeErr(ERR_ARG, 'unsupported package source');
+  append(t){this._chk(this.e.ampk_append(this._m,t|0,this._ctl+64));}
+  _ws(s){
+    const dv=this._dv(),b=this._ctl+80;
+    dv.setFloat64(b,s&&s.temperature!==undefined?s.temperature:0,true);
+    dv.setInt32(b+8,s&&s.topK!==undefined?(s.topK|0):0,true);
+    dv.setFloat64(b+16,s&&s.topP!==undefined?s.topP:1,true);
+    dv.setFloat64(b+24,s&&s.minP!==undefined?s.minP:0,true);
+    dv.setFloat64(b+32,s&&s.repetitionPenalty!==undefined?s.repetitionPenalty:1,true);
+    dv.setBigUint64(b+40,BigInt(s&&s.seed!==undefined?s.seed:0),true);
+    return b;
   }
-
-  async function instantiate(modules, opts) {
-    const tier = (opts && opts.forceModule) || detectWasmTier();
-    if (tier === 'none') throw makeErr(ERR_UNSUP, 'WebAssembly SIMD128 unsupported');
-    const chosen = (tier === 'relaxed' && modules.relaxed) ? 'relaxed' : 'simd128';
-    const src = chosen === 'relaxed' ? modules.relaxed : modules.simd128;
-    if (!src) throw makeErr(ERR_ARG, 'missing wasm module for tier ' + chosen);
-    const bytes = await toBytes(src);
-    const ceil = validateCeiling(opts && opts.memoryCeiling !== undefined ? opts.memoryCeiling : defaultCeilingBytes());
-    const initExt = parseInitialMemoryBytes(bytes);
-    if (initExt > ceil) throw makeErr(ERR_MEMORY, 'initial wasm extent exceeds ceiling');
-    const res = await WebAssembly.instantiate(bytes, (opts && opts.imports) || {});
-    const inst = res.instance || res;
-    return new AmpkInstance(inst, chosen === 'relaxed' ? 'wasm_relaxed' : 'wasm_simd128', ceil);
+  _st(fn,s){const tp=this._ctl+244;this._chk(fn(this._m,this._ws(s),tp,this._ctl+64));return this._dv().getInt32(tp,true);}
+  sample(s){return this._st(this.e.ampk_sample,s);}
+  decode(s){return this._st(this.e.ampk_decode,s);}
+  logits(){const vp=this._ctl+248,p=this.e.ampk_logits(this._m,vp);return p?new Float32Array(this.e.memory.buffer,p,this._dv().getInt32(vp,true)):null;}
+  reset(k){this._chk(this.e.ampk_reset(this._m,(k||0)|0,this._ctl+64));}
+  _sp(nm){const fn=this.e[nm];if(typeof fn!=='function')throw mk(EU,'wasm module lacks speech export '+nm);return fn;}
+  audioEncode(pcm){
+    const fn=this._sp('ampk_audio_encode'),f=pcm instanceof Float32Array?pcm:new Float32Array(pcm),n=f.length;
+    if(n*4>SM)throw mk(EA,'PCM input exceeds staging buffer');
+    if(n>0)new Float32Array(this.e.memory.buffer,this._stage,n).set(f);
+    this._chk(fn(this._m,n>0?this._stage:0,n|0,this._ctl+64));
   }
-
-  return { detectWasmTier, defaultCeilingBytes, parseInitialMemoryBytes, instantiate, AmpkInstance };
+  vadStep(p5){
+    const fn=this._sp('ampk_vad_step'),f=p5 instanceof Float32Array?p5:new Float32Array(p5);
+    if(f.length!==512)throw mk(EA,'vadStep requires 512 samples');
+    new Float32Array(this.e.memory.buffer,this._stage,512).set(f);
+    const pp=this._ctl+252;this._chk(fn(this._m,this._stage,pp,this._ctl+64));return this._dv().getFloat32(pp,true);
+  }
+  vadReset(){this._chk(this._sp('ampk_vad_reset')(this._m,this._ctl+64));}
+  imageEmbed(rgb,w,h,stride){
+    if(!this._m)throw mk(EA,'no open model');
+    const fn=this.e.ampk_image_embed,ig=this.e.ampk_wasm_image_ingress;
+    if(typeof fn!=='function'||typeof ig!=='function')throw mk(EU,'wasm module lacks vision export ampk_image_embed');
+    const cp=this._ctl+264,op=this._ctl+256,dp=this._ctl+260,ing=ig(cp)>>>0,cap=ing?this._dv().getUint32(cp,true)>>>0:0;
+    if(!ing||!cap)throw mk(EU,'model has no image-ingress buffer');
+    if(!(rgb instanceof Uint8Array||rgb instanceof Uint8ClampedArray))throw mk(EA,'rgb must be a Uint8Array or Uint8ClampedArray');
+    let me=Math.floor(Math.sqrt(cap/3));while(me>0&&3*me*me>cap)me--;while(3*(me+1)*(me+1)<=cap)me++;if(me>IME)me=IME;
+    const st=stride===undefined?3*w:stride;
+    if(!Number.isSafeInteger(w)||!Number.isSafeInteger(h)||!Number.isSafeInteger(st)||w<1||h<1||w>me||h>me||st<3*w||st>IMS||rgb.length<(h-1)*st+3*w)
+      throw mk(EA,'invalid image size, stride or short buffer (max_input '+me+')');
+    const m=this._u8();for(let y=0;y<h;y++)m.set(rgb.subarray(y*st,y*st+3*w),ing+y*3*w);
+    this._chk(fn(this._m,ing,3*w*h,w,h,3*w,op,dp,this._ctl+64));
+    const dv=this._dv();return new Float32Array(this.e.memory.buffer,dv.getUint32(op,true),dv.getInt32(dp,true)).slice();
+  }
+  close(){if(this._m){this.e.ampk_close(this._m);this._m=0;}}
+}
+function normSrc(s){
+  if(s&&typeof s.readAt==='function'&&typeof s.size==='number'){if(typeof s.finalSize!=='function')throw mk(EA,'custom source requires finalSize() to verify final byte length');return s;}
+  if(s instanceof Uint8Array||s instanceof ArrayBuffer){const u=s instanceof Uint8Array?s:new Uint8Array(s);return{size:u.length,readAt:async(o,l)=>u.subarray(o,o+l),finalSize:async()=>u.length};}
+  if(typeof Blob!=='undefined'&&s instanceof Blob)return{size:s.size,readAt:async(o,l)=>new Uint8Array(await s.slice(o,o+l).arrayBuffer()),finalSize:async()=>s.size};
+  throw mk(EA,'unsupported package source');
+}
+async function instantiate(mods,o){
+  const t=(o&&o.forceModule)||detectWasmTier();if(t==='none')throw mk(EU,'WebAssembly SIMD128 unsupported');
+  const ch=(t==='relaxed'&&mods.relaxed)?'relaxed':'simd128',src=ch==='relaxed'?mods.relaxed:mods.simd128;
+  if(!src)throw mk(EA,'missing wasm module for tier '+ch);
+  const bs=await toBytes(src),ceil=vCeil(o&&o.memoryCeiling!==undefined?o.memoryCeiling:defaultCeilingBytes());
+  if(parseInitialMemoryBytes(bs)>ceil)throw mk(EM,'initial wasm extent exceeds ceiling');
+  const res=await WebAssembly.instantiate(bs,(o&&o.imports)||{});
+  return new AmpkInstance(res.instance||res,ch==='relaxed'?'wasm_relaxed':'wasm_simd128',ceil);
+}
+return{detectWasmTier,defaultCeilingBytes,parseInitialMemoryBytes,instantiate,AmpkInstance};
 }));
