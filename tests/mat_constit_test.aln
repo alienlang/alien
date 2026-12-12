@@ -561,7 +561,31 @@
            " sub=" (str (maxf e-sub (maxf e-tq e-tl)))
            " ognd=" (str (maxf e-rot (maxf e-1u e-m2u))) " vt=" (str e-vt)))))
 
+;; Verify J2 Phase-1 xi-cancellation parity, subnormal c_kin guard, and 0-branch subnormal Prony rejection.
+(def- test-subnormal-and-j2-regressions () -> str
+  (let* ((lim (hy/mat-default-limits))
+         ;; Catastrophic xi cancellation in Phase-1 J2 plastic commit: history must match single-step return.
+         (m1 (ok (pl/mat-j2-material 210e9 0.3 1e6 1e3 0.0 0.0 1e3 1.0)))
+         (st1 (pl/mat-j2-state-zero))
+         (e1 (fvec 1.5e-5 0.0 0.0 0.0 0.0 0.0))
+         (r-one (ok (pl/mat-j2-return m1 st1 e1)))
+         (r-his (ok (pl/mat-j2-history m1 st1 e1 lim)))
+         (ds (vnear (pl/j2history-stresses r-his) (pl/j2returnresult-stress r-one) 1e-13 t 0 0.0 "J2 xi-cancel stress"))
+         (dt (vnear (pl/j2history-tangents r-his) (pl/j2returnresult-tangent r-one) 1e-13 t 0 0.0 "J2 xi-cancel tangent"))
+         ;; Subnormal kinematic hardening modulus c_kin=1e-310: w[24]=1.5*gk/ck must not poison history with NaN.
+         (m2 (ok (pl/mat-j2-material 210e9 0.3 250e6 1e9 0.0 0.0 1e-310 1.0)))
+         (e2 (fvec 0.005 0.0 0.0 0.0 0.0 0.0))
+         (r2-one (ok (pl/mat-j2-return m2 st1 e2)))
+         (r2-his (ok (pl/mat-j2-history m2 st1 e2 lim)))
+         (dck (vnear (pl/j2history-stresses r2-his) (pl/j2returnresult-stress r2-one) 1e-13 t 0 0.0 "J2 subnormal ck"))
+         ;; 0-branch subnormal g0=1e-315 in mat-prony-eval must return Err rather than Ok(+Inf) compliance.
+         (pm-sub (ok (vi/mat-prony-model 1e-315 1.0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) lim)))
+         (pr-err (err? (vi/mat-prony-eval pm-sub 1.0))))
+    (if (not pr-err)
+      (error "Expected Err for 0-branch subnormal Prony g0")
+      (cat "SUB_J2_OK ds=" (str ds) " dt=" (str dt) " ck=" (str dck)))))
+
 ;; Execute all three constitutive oracle suites plus review regressions for cross-target SHA-256 parity.
 (def main () -> str
   (cat (test-hyper) "\n" (test-plastic) "\n" (test-visco) "\n" (test-review-regressions)
-       "\nMAT_CONSTIT_ORACLE_OK\nALL_TESTS_PASSED"))
+       "\n" (test-subnormal-and-j2-regressions) "\nMAT_CONSTIT_ORACLE_OK\nALL_TESTS_PASSED"))
