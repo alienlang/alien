@@ -785,6 +785,7 @@
       (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end ldef elem-sz rem rem-raw)
         (if (fx< np 0) 0 (count-plain-pages-lp raw-s np end ldef elem-sz (fx- rem nv) (fx- rem-raw raw) (fx+ npg 1))))))
 
+  ;; Count valid V1 PLAIN pages in column chunk `raw-s` via O(#pages) header jumps (returns 0 on any mismatch/violation).
   (def dw-pq-fast-count-plain-pages ((raw-s str) (ch m/Chunk) (want-pty i64) (elem-sz i64) (rows i64)) -> i64
     (if (not (fast-col-ok-p ch want-pty elem-sz rows)) 0
       (count-plain-pages-lp raw-s 0 (len raw-s) (m/leaf-def (m/chunk-leaf ch)) elem-sz rows (s/DW-MAX-COL-UNCOMP) 0)))

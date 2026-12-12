@@ -91,7 +91,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#7-data-warehouse-aliendw">7. Data Warehouse (AlienDW)</a></strong> (<a href="docs/ALIEN-DW-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A columnar lakehouse and GPU OLAP engine with zero-C Parquet and edge Wasm.<br>
-      • Faster 22-query TPC-H than DuckDB (<strong>489 ms</strong> vs 1,258 ms), up to <strong>60x</strong> ClickBench vs ClickHouse, <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>150</strong> public Lean proofs.
+      • <strong>53/53 #1</strong> across Core, TPC-H, ClickBench &amp; Parquet: 22-query TPC-H in <strong>312.0 ms</strong> vs DuckDB 2.0.1 785.6 ms (<strong>2.52x</strong>), ClickBench 1M in <strong>7.87 ms</strong> (<strong>8.1x</strong> DuckDB), <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>150</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -908,7 +908,7 @@ It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2
   - **53/53 `#1`** across all four matched CPU suites against **DuckDB 2.0.1**, **Polars 2.2.0**, **DataFusion 55.0.0**, **ClickHouse (`chdb` 4.5.1)**, and **SQLite 3.53.1**
   - Full 22-query TPC-H SF1 Dynamic AQL (`22/22 #1`) in **312.0 ms** (**2.52x** faster than DuckDB 2.0.1 `785.6 ms`, **3.74x** DataFusion 55.0 `1,166.2 ms`, every query **1.25x-7.55x** faster)
   - ClickBench 1M (`13/13 #1`) in **0.003-1.59 ms** (**7.87 ms** total, **8.1x** faster than DuckDB 2.0.1 `63.5 ms` and up to **41.2x** faster than best rival)
-  - Core 1M OLAP (`13/13 #1`): **1.29x-8.89x** faster than the best rival on every query (including **7.64x** faster ASOF join than Polars 2.2.0)
+  - Core 1M OLAP (`13/13 #1`): **1.30x-8.94x** faster than the best rival on every query (including **7.64x** faster ASOF join than Polars 2.2.0)
   - Direct-on-disk `io_uring` Parquet 6M pushdown (`5/5 #1`): **0.31 ms** footer meta, **4.07 ms** Q6 on disk (**1.19x** Polars 2.2.0), and **29.51 ms** 6M-row Q1 group-by (**1.06x** DuckDB 2.0.1)
   - Out-of-core disk-spilling HashAgg in **2.4x** less RAM than DuckDB without OOM
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML
