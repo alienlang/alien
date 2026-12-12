@@ -122,31 +122,28 @@
       (strbuf-to-str sb)
       (huff-flush-tail (fxshr word 8) (fx- n 1) (strbuf-push-byte! sb (fxand word 255)))))
 
-  ;; Drain complete 8-bit octets from (acc, nbits) directly into !strbuf, then continue encoding s[i..n).
-  ;; Keeps nbits strictly in 0..7 before every codeword append (max nb1 <= 37 << 60 -> zero overflow!).
-  (def- huff-drain-and-cont ((s str) (i i64) (n i64) (codes i64-vec) (lens (vec i64))
-                             (acc i64) (nbits i64) (sb !strbuf)) -> str
-    (if (fx< nbits 8)
-      (huff-encode-loop s i n codes lens acc nbits sb)
-      (let* ((rem (fx- nbits 8))
-             (oct (fxand (fxshr acc rem) 255))
-             (acc1 (if (fx= rem 0) 0 (fxand acc (fx- (fxshl 1 rem) 1)))))
-        (huff-drain-and-cont s i n codes lens acc1 rem (strbuf-push-byte! sb oct)))))
-
-  ;; Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (nbits strictly < 8 per byte).
+  ;; Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
+  ;; Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).
   (def- huff-encode-loop ((s str) (i i64) (n i64) (codes i64-vec) (lens (vec i64))
                           (acc i64) (nbits i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (if (fx= nbits 0)
-        (strbuf-to-str sb)
-        (let* ((pad (fx- 8 nbits))
-               (oct (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1))))
-          (strbuf-to-str (strbuf-push-byte! sb (fxand oct 255)))))
-      (let* ((b (byte s i))
-             (bl (at lens b))
-             (acc1 (fxor (fxshl acc bl) (i64-vec-ref codes b)))
-             (nb1 (fx+ nbits bl)))
-        (huff-drain-and-cont s (fx+ i 1) n codes lens acc1 nb1 sb))))
+    (cond
+      ((fx>= nbits 8)
+       (let* ((rem (fx- nbits 8))
+              (oct (fxand (fxshr acc rem) 255))
+              (acc1 (if (fx= rem 0) 0 (fxand acc (fx- (fxshl 1 rem) 1)))))
+         (huff-encode-loop s i n codes lens acc1 rem (strbuf-push-byte! sb oct))))
+      ((fx>= i n)
+       (if (fx= nbits 0)
+         (strbuf-to-str sb)
+         (let* ((pad (fx- 8 nbits))
+                (oct (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1))))
+           (strbuf-to-str (strbuf-push-byte! sb (fxand oct 255))))))
+      (t
+       (let* ((b (byte s i))
+              (bl (at lens b))
+              (acc1 (fxor (fxshl acc bl) (i64-vec-ref codes b)))
+              (nb1 (fx+ nbits bl)))
+         (huff-encode-loop s (fx+ i 1) n codes lens acc1 nb1 sb)))))
 
   ;; Encode s using a caller-supplied prebuilt Huffman table.
   (def acr-huff-encode-with ((ht HuffTable) (s str)) -> str

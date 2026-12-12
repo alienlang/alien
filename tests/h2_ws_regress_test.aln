@@ -644,6 +644,36 @@
         (not (resp-ok (list (cons ":status" "100") (cons "content-length" "0")))))
     (ck "control: 204 response without content-length accepted" (resp-ok (list (cons ":status" "204"))))))
 
+;; Builds a list of n distinct HPACK literal/indexed fields for O(1) Wasm32 stack testing.
+(def- mk-many-fields ((i i64) (n i64) (acc (list hp/HpackField))) -> (list hp/HpackField)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((f (if (fx= (fxand i 1) 0)
+               (hp/hpack-field ":method" "GET")
+               (hp/hpack-field-rep (cat "x-h" (str i)) "v" (hp/hpack-rep-without)))))
+      (mk-many-fields (fx+ i 1) n (cons f acc)))))
+
+;; Regressions for Wasm32 O(1)-stack HPACK Huffman (long codes >= 13 bits) and HPACK block decoder (3000 fields).
+(def- t-wasm32-o1-stack ((tl Tally)) -> Tally
+  (let* ((long4k (rep (cat (bytes-byte 0) "\n\r" (bytes-byte 255)) 1024))
+         (enc4k (hf/huff-encode long4k))
+         (lut32 (hf/huff-lut32-new))
+         (lut64 (hf/huff-lut-new))
+         (fs3k (mk-many-fields 0 3000 nil))
+         (lim3k (hp/hpack-limits 4096 524288 4096 65536)))
+    (bind ((_e hp/HpackEncoder) (blk3k str)) (hp/hpack-encode (hp/hpack-encoder-new) fs3k)
+      (->> tl
+        (ck "repro: huff-decode-limit32 decodes 4096 long-code symbols in O(1) Wasm32 stack"
+            (bind ((t1 str) (e1 i64)) (hf/huff-decode-limit32 lut32 enc4k 0 (len enc4k) 4096)
+              (and (fx= e1 0) (equal t1 long4k))))
+        (ck "repro: huff-decode-limit decodes 4096 long-code symbols in O(1) Wasm32 stack"
+            (bind ((t2 str) (e2 i64)) (hf/huff-decode-limit lut64 enc4k 0 (len enc4k) 4096)
+              (and (fx= e2 0) (equal t2 long4k))))
+        (ck "repro: hpack-decode decodes 3000 fields in O(1) Wasm32 stack"
+            (match (hp/hpack-decode (hp/hpack-decoder-new-limits lim3k) blk3k)
+              ((res/Ok pair-res) (fx= (len (cdr pair-res)) 3000))
+              ((res/Err _) nil)))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -672,7 +702,8 @@
               (t-hardening)
               (t-stream-err-and-ws-smuggle)
               (t-stream-err-and-ws-pins)
-              (t-h2-smuggling-hardening))))
+              (t-h2-smuggling-hardening)
+              (t-wasm32-o1-stack))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
