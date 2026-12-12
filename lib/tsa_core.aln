@@ -105,20 +105,22 @@
       (qr-fit x y n k m0 inverse)
       (r/Err "tsa: invalid regression shape")))
 
-  ;; Match the rank test's column-relative semantics. R is already upper triangular; no pivoting is needed.
+  ;; Subtracts known upper-triangular contributions for entry (i, j) without consuming out (O(1) Wasm32 stack).
+  (def- upper-dot ((a f64-vec) (out &f64-vec) (k i64) (m0 i64) (i i64) (j i64) (l i64) (s f64)) -> f64
+    (if (fx= l k)
+      s
+      (let ((term (f64* (f64-vec-ref a (fx+ (fx* i k) l)) (f64-vec-ref out (fx+ (fx* l m0) j)))))
+        (upper-dot a out k m0 i j (fx+ l 1) (f64+ s term)))))
+
+  ;; Strictly self-tail-recursive upper-triangular solve R*X = B (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- upper-solve ((a f64-vec) (b f64-vec) (out !f64-vec) (k i64) (m0 i64) (i i64) (j i64)) -> f64-vec
     (cond ((fx< i 0) out)
           ((fx= j m0) (upper-solve a b out k m0 (fx- i 1) 0))
-          (t (upper-dot a b out k m0 i j (fx+ i 1) 0.0))))
-
-  ;; Subtract known upper-triangular contributions, retaining ownership of the packed output.
-  (def- upper-dot ((a f64-vec) (b f64-vec) (out !f64-vec) (k i64) (m0 i64) (i i64) (j i64) (l i64) (s f64)) -> f64-vec
-    (if (fx= l k)
-      (let* ((ix (fx+ (fx* i m0) j)) (diag (f64-vec-ref a (fx* i (fx+ k 1))))
-             (v (f64/ (f64- (f64-vec-ref b ix) s) diag)))
-        (upper-solve a b (f64-vec-set out ix v) k m0 i (fx+ j 1)))
-      (let ((term (f64* (f64-vec-ref a (fx+ (fx* i k) l)) (f64-vec-ref out (fx+ (fx* l m0) j)))))
-        (upper-dot a b out k m0 i j (fx+ l 1) (f64+ s term)))))
+          (t (let* ((s (upper-dot a out k m0 i j (fx+ i 1) 0.0))
+                    (ix (fx+ (fx* i m0) j))
+                    (diag (f64-vec-ref a (fx* i (fx+ k 1))))
+                    (v (f64/ (f64- (f64-vec-ref b ix) s) diag)))
+               (upper-solve a b (f64-vec-set out ix v) k m0 i (fx+ j 1))))))
 
   ;; Four sequential dot products of a strided a-lane run with four adjacent b-columns via #505-BCE induction i in [0, n).
   (def- dot4 ((out !f64-vec) (a &f64-vec) (b f64-vec) (pa0 i64) (pb0 i64) (sa i64) (sb i64) (i i64) (n i64) (o i64)
@@ -169,13 +171,16 @@
             ((fx<= (fx+ c 4) m0) (qt-row (dot4 out q y 0 c 1 m0 0 n o 0.0 0.0 0.0 0.0) q y n m0 j (fx+ c 4)))
             (t (qt-row (dot1 out q y 0 c 1 m0 0 n o 0.0) q y n m0 j (fx+ c 1))))))
 
-  ;; Copies column j of row-major n x k panel x into out[0..n-1] while tracking its max magnitude, then enters qr-col.
-  (def- column-peak! ((x f64-vec) (y f64-vec) (vs (vec f64-vec)) (taus f64-vec) (upper !f64-vec) (out !f64-vec)
-                      (i i64) (j i64) (n i64) (k i64) (m0 i64) (best f64)) -> (r/Option (pair f64-vec f64-vec))
-    (if (fx>= i n) (qr-col x y vs taus upper out best j n k m0)
-      (let* ((v (f64-vec-ref x (fx+ j (fx* i k))))
-             (a (if (f64< v 0.0) (f64- 0.0 v) v)))
-        (column-peak! x y vs taus upper (f64-vec-set out i v) (fx+ i 1) j n k m0 (if (f64> a best) a best)))))
+  ;; Copies column j of row-major n x k panel x into out[0..n-1] (O(1) Wasm32 stack).
+  (def- column-copy! ((x f64-vec) (out !f64-vec) (i i64) (j i64) (n i64) (k i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (column-copy! x (f64-vec-set out i (f64-vec-ref x (fx+ j (fx* i k)))) (fx+ i 1) j n k)))
+
+  ;; Scans the maximum absolute value of copied column vector col[0..n).
+  (def- column-max-abs ((col &f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let* ((v (f64-vec-ref col i)) (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (column-max-abs col (fx+ i 1) n (if (f64> a best) a best)))))
 
   ;; Applies reflectors i..limit-1 to col by AVX dot and axpy, skipping zero coefficients as d/qr's band does.
   (def- reflect-up ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64) (limit i64)) -> !f64-vec
@@ -224,30 +229,25 @@
         (if (not (finite-lanes? q)) (r/None)
           (let (((out !f64-vec) (qt-row out q y n m0 j 0))) (qty-rows out (clear-lanes q 0 n) vs taus y (fx+ j 1) n k m0))))))
 
-  ;; Processes one copied column col0 of peak magnitude peak in the unscaled Householder QR sweep.
-  (def- qr-col ((x f64-vec) (y f64-vec) (vs (vec f64-vec)) (taus f64-vec) (upper !f64-vec) (col0 !f64-vec)
-                (peak f64) (j i64) (n i64) (k i64) (m0 i64)) -> (r/Option (pair f64-vec f64-vec))
-    (if (not (or (f64= peak 0.0) (and (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))))) (r/None)
-      (let* (((col !f64-vec) (reflect-up col0 vs taus 0 j)) ((upper !f64-vec) (r-column upper col 0 j k))
-             ((vj0 !f64-vec) (clear-lanes col 0 j)) (ss (f64-vec-dot vj0 vj0)))
-        (if (not (and (f64< ss 1.0e+200) (f64> ss 1.0e-200))) (r/None)
-          (let* ((norm (f64sqrt ss)) (x0 (f64-vec-ref vj0 j)) (rjj (if (f64< x0 0.0) norm (f64- 0.0 norm)))
-                 (vj1 (f64-vec-set vj0 j (f64- x0 rjj))) (vss (f64-vec-dot vj1 vj1))
-                 (tau (if (f64> vss 0.0) (f64/ -2.0 vss) 0.0)))
-            (if (not (f64= (f64- rjj rjj) 0.0)) (r/None)
-              (qr-sweep x y (vec-set vs j vj1) (f64-vec-set taus j tau) (f64-vec-set upper (fx+ (fx* j k) j) rjj)
-                (fx+ j 1) n k m0)))))))
-
-  ;; Unscaled left-looking Householder QR of the finite row-major n x k panel x from column j on, with the exact
-  ;; operations of d/qr's unscaled path for k <= 64 (one reflector band, full-length vectors), so every rounding is
-  ;; the same; R lands in upper and the result is (Q'Y, R). None whenever d/qr would scale (a column peak outside
-  ;; [1e-60, 1e60] or a squared norm outside (1e-200, 1e200)) or fail, so the caller defers to d/qr.
+  ;; Strictly self-tail-recursive unscaled left-looking Householder QR of row-major n x k panel x (O(1) Wasm32 stack).
+  ;; Matches d/qr's unscaled path for k <= 64 bit-for-bit; returns None whenever d/qr would scale or fail.
   (def- qr-sweep ((x f64-vec) (y f64-vec) (vs (vec f64-vec)) (taus f64-vec) (upper !f64-vec) (j i64) (n i64) (k i64)
                   (m0 i64)) -> (r/Option (pair f64-vec f64-vec))
     (if (fx>= j k)
       (match (qty-rows (f64-vec-make (fx* k m0) 0.0) (f64-vec-make n 0.0) vs taus y 0 n k m0)
         ((r/Some rhs) (r/Some (cons rhs upper))) (_ (r/None)))
-      (column-peak! x y vs taus upper (f64-vec-make n 0.0) 0 j n k m0 0.0)))
+      (let* (((col0 !f64-vec) (column-copy! x (f64-vec-make n 0.0) 0 j n k))
+             (peak (column-max-abs col0 0 n 0.0)))
+        (if (not (or (f64= peak 0.0) (and (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))))) (r/None)
+          (let* (((col !f64-vec) (reflect-up col0 vs taus 0 j)) ((upper1 !f64-vec) (r-column upper col 0 j k))
+                 ((vj0 !f64-vec) (clear-lanes col 0 j)) (ss (f64-vec-dot vj0 vj0)))
+            (if (not (and (f64< ss 1.0e+200) (f64> ss 1.0e-200))) (r/None)
+              (let* ((norm (f64sqrt ss)) (x0 (f64-vec-ref vj0 j)) (rjj (if (f64< x0 0.0) norm (f64- 0.0 norm)))
+                     (vj1 (f64-vec-set vj0 j (f64- x0 rjj))) (vss (f64-vec-dot vj1 vj1))
+                     (tau (if (f64> vss 0.0) (f64/ -2.0 vss) 0.0)))
+                (if (not (f64= (f64- rjj rjj) 0.0)) (r/None)
+                  (qr-sweep x y (vec-set vs j vj1) (f64-vec-set taus j tau) (f64-vec-set upper1 (fx+ (fx* j k) j) rjj)
+                    (fx+ j 1) n k m0)))))))))
 
   ;; Q'Y and R of the panel from d/qr.
   (def- qr-project-general ((x f64-vec) (y f64-vec) (n i64) (k i64) (m0 i64)) -> (r/Result (pair f64-vec f64-vec) str)

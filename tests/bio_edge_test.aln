@@ -200,12 +200,16 @@
          (sw3 (a/align-sw q-acgt s-acgt sc-lt lim))
          (sw4 (a/align-sw q-wide s-wide sc-lt lim))
          (seg (repeat-motif "ACGTN" 1600 (strbuf-new 8000)))
-         (mins (x/bio-minimizers seg 2 2 lim)))
+         (mins (x/bio-minimizers seg 2 2 lim))
+         (mpat (repeat-motif "ACGTACGTAC" 40 (strbuf-new 400)))
+         (mtxt (repeat-motif "ACGTACGTAT" 12000 (strbuf-new 120000)))
+         (md (a/align-myers-distance mpat mtxt lim)))
     (and (match sw1 ((r/Ok al) (= (a/bioalignment-score al) 32)) (_ nil))
          (match sw2 ((r/Ok al) (= (a/bioalignment-score al) 32)) (_ nil))
          (match sw3 ((r/Ok al) (= (a/bioalignment-score al) 32)) (_ nil))
          (match sw4 ((r/Ok al) (= (a/bioalignment-score al) 32)) (_ nil))
-         (match mins ((r/Ok ms) (fx= (len ms) 3200)) (_ nil)))))
+         (match mins ((r/Ok ms) (fx= (len ms) 3200)) (_ nil))
+         (match md ((r/Ok d) (fx= (a/biodistance-distance d) 119600)) (_ nil)))))
 
 ;; Keep the review gate distinct from the larger malformed-input campaign and its RSS budget.
 (def review-main () -> str
