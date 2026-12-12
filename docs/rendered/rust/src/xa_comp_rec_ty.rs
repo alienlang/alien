@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 239 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -201,7 +201,7 @@ pub fn xa_gtrec_f_fields(fv: Val) -> Val {
 
 /// True when a flattened view is open (an anonymous tail or a row variable).
 pub fn xa_gtrec_f_open(fv: Val) -> Val {
-    al_or(nth(1, fv), || (!((nth(2, fv)).is_none())))
+    al_or(nth(1, fv), || (!(nth(2, fv)).is_none()))
 }
 
 /// Row variable of a flattened view, or nil.
@@ -563,7 +563,7 @@ pub fn xa_gtrec_claim_pairs(a: Val, b: Val, rem: Val) -> Val {
     let va = xa_gtrec_view(a);
     let vb = xa_gtrec_view(b);
     let c = xa_gtrec_cmp(nth(0, va), nth(0, vb), true, None, None, None);
-    let rows = if ((!((nth(2, va)).is_none())) && (!((nth(2, vb)).is_none()))) {
+    let rows = if ((!(nth(2, va)).is_none()) && (!(nth(2, vb)).is_none())) {
         cons(cons(nth(2, va), nth(2, vb)), rem)
     } else {
         rem
@@ -910,7 +910,7 @@ pub fn xa_gtrec_op_site_p(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, use
                         || if (op == "put") {
                             if pairp(args_orig) {
                                 if al_truthy(&(xa_gtrec_empty_map_expr_p(head(args_orig)))) {
-                                    (!((xa_gtrec_key_lit(nth(1, arg_vals), subst)).is_none()))
+                                    (!(xa_gtrec_key_lit(nth(1, arg_vals), subst)).is_none())
                                 } else {
                                     None
                                 }
@@ -1237,37 +1237,88 @@ pub fn xa_gtrec_merge_closed(as_: Val, bs: Val, dyn_: Val, acc: Val) -> Val {
     }
 }
 
-/// Types `(map-merge r1 r2)`: two closed records merge per key; anything else widens to `map`.
-pub fn xa_gtrec_op_merge(t1: Val, t2: Val, dyn_: Val) -> Val {
-    let d1 = xa_gtyp_deref(t1, head(dyn_));
-    let d2 = xa_gtyp_deref(t2, head(dyn_));
-    if (al_truthy(&(xa_gtrec_term_p(d1))) &&
-        al_truthy(&(xa_gtrec_term_p(d2))) &&
-        (xa_gtrec_f_open(xa_gtrec_flat(d1, head(dyn_)))).is_none() &&
-        (xa_gtrec_f_open(xa_gtrec_flat(d2, head(dyn_)))).is_none()) {
-        let f1 = xa_gtrec_flat(d1, head(dyn_));
-        let f2 = xa_gtrec_flat(d2, head(dyn_));
-        let mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn_, None);
-        cons(
-            xa_gtrec_mk(head(mr), None, None, if (al_truthy(&(xa_gtrec_f_rigid_p(f1))) && al_truthy(&(xa_gtrec_f_rigid_p(f2)))) {
-                xa_gtrec_rigid()
-            } else {
-                xa_gtrec_lit()
-            }),
-            tail(mr)
-        )
+/// True when every optional key of `bs` is already declared in `as` (so merging closed `bs` onto open `as`
+/// cannot expose an untyped extra key from `as` under an optional field of `bs`).
+pub fn xa_gtrec_opt_in_fields_p(bs: Val, as_: Val) -> Val {
+    if bs.is_none() {
+        true
+    } else if (al_truthy(&(nth(1, head(bs)))) || (!(xa_gtrec_field(as_, head(head(bs)))).is_none())) {
+        xa_gtrec_opt_in_fields_p(tail(bs), as_)
     } else {
-        xa_gtrec_merge_widen(d1, d2, dyn_)
+        None
     }
 }
 
-/// `map-merge` result that widens to `map`; a record operand whose fields make a negative effect claim refuses.
-pub fn xa_gtrec_merge_widen(d1: Val, d2: Val, dyn_: Val) -> Val {
+/// Types `(map-merge r1 r2)`: two closed records merge per key; an open left record merged with a closed right
+/// record (whose optional keys are all declared on the left) stays an open record; otherwise delegates to
+/// `xa-gtrec-merge-widen`.
+pub fn xa_gtrec_op_merge(t1: Val, t2: Val, state: Val, dyn_: Val) -> Val {
+    let d1 = xa_gtyp_deref(t1, head(dyn_));
+    let d2 = xa_gtyp_deref(t2, head(dyn_));
+    if (al_truthy(&(xa_gtrec_term_p(d1))) && al_truthy(&(xa_gtrec_term_p(d2)))) {
+        let f1 = xa_gtrec_flat(d1, head(dyn_));
+        let f2 = xa_gtrec_flat(d2, head(dyn_));
+        let o1 = xa_gtrec_f_open(f1);
+        let o2 = xa_gtrec_f_open(f2);
+        if (o1.is_none() && o2.is_none()) {
+            let mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn_, None);
+            cons(
+                xa_gtrec_mk(head(mr), None, None, if (al_truthy(&(xa_gtrec_f_rigid_p(f1))) && al_truthy(&(xa_gtrec_f_rigid_p(f2)))) {
+                    xa_gtrec_rigid()
+                } else {
+                    xa_gtrec_lit()
+                }),
+                tail(mr)
+            )
+        } else if (o2.is_none() &&
+            al_truthy(&(xa_gtrec_opt_in_fields_p(xa_gtrec_f_fields(f2), xa_gtrec_f_fields(f1))))) {
+            let mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn_, None);
+            cons(xa_gtrec_mk(head(mr), true, None, xa_gtrec_rigid()), tail(mr))
+        } else {
+            xa_gtrec_merge_widen(d1, d2, state, dyn_)
+        }
+    } else {
+        xa_gtrec_merge_widen(d1, d2, state, dyn_)
+    }
+}
+
+/// `map-merge` fallback when operands are not a closed-record merge: merges a closed record with a typed/inferred
+/// map cleanly, preserves negative-claim checks, and forbids widening records to untyped `map` under `--strict-types`.
+pub fn xa_gtrec_merge_widen(d1: Val, d2: Val, state: Val, dyn_: Val) -> Val {
+    let strict_p = state[10];
     if ((al_truthy(&(xa_gtrec_term_p(d1))) &&
             al_truthy(&(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(d1, head(dyn_))), head(dyn_))))) ||
         (al_truthy(&(xa_gtrec_term_p(d2))) &&
             al_truthy(&(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(d2, head(dyn_))), head(dyn_)))))) {
         panic!("{}", "Type error: a record whose fields make a negative effect claim cannot widen to a map");
+    } else if (al_truthy(&(xa_gtrec_term_p(d1))) &&
+        pairp(d2) &&
+        al_truthy(&(xa_str_in(head(d2), "g", "m"))) &&
+        (nth(1, d2) == "map") &&
+        (xa_list_len(nth(2, d2)) == 2)) {
+        let rm = xa_gtyp_rec_merge_map(d1, d2, dyn_, strict_p);
+        if (!rm.is_none()) {
+            rm
+        } else if al_truthy(&(strict_p)) {
+            panic!("{}", concat("Type error in ", concat(state[0], ": map-merge cannot widen open record to untyped map under --strict-types")));
+        } else {
+            cons("map", dyn_)
+        }
+    } else if (al_truthy(&(xa_gtrec_term_p(d2))) &&
+        pairp(d1) &&
+        al_truthy(&(xa_str_in(head(d1), "g", "m"))) &&
+        (nth(1, d1) == "map") &&
+        (xa_list_len(nth(2, d1)) == 2)) {
+        let rm = xa_gtyp_rec_merge_map(d2, d1, dyn_, strict_p);
+        if (!rm.is_none()) {
+            rm
+        } else if al_truthy(&(strict_p)) {
+            panic!("{}", concat("Type error in ", concat(state[0], ": map-merge cannot widen open record to untyped map under --strict-types")));
+        } else {
+            cons("map", dyn_)
+        }
+    } else if al_truthy(&(strict_p)) {
+        panic!("{}", concat("Type error in ", concat(state[0], ": map-merge cannot widen open record to untyped map under --strict-types")));
     } else {
         cons("map", dyn_)
     }
@@ -1298,7 +1349,7 @@ pub fn xa_gtrec_op(hn: Val, args_orig: Val, arg_vals: Val, state: Val, dyn_: Val
     let op = xa_gtrec_op_name(xa_bi_name(hn));
     let t0 = xa_gtyp_deref(head(arg_vals), head(dyn_));
     if (op == "merge") {
-        xa_gtrec_op_merge(nth(0, arg_vals), nth(1, arg_vals), dyn_)
+        xa_gtrec_op_merge(nth(0, arg_vals), nth(1, arg_vals), state, dyn_)
     } else if ((op == "put") && xa_gtrec_term_p(t0).is_none()) {
         cons(
             xa_gtrec_mk(vec![
@@ -4755,7 +4806,7 @@ fn xa_air_r1_cheap_bw_p(op: Val, as_: Val, ctx: Val) -> Val {
         if (xa_list_len(as_) == 2) {
             if al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) {
                 if al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_))))) {
-                    (!((xa_air_r1_shl3_var(nth(0, as_), ctx[0], ctx[1])).is_none()))
+                    (!(xa_air_r1_shl3_var(nth(0, as_), ctx[0], ctx[1])).is_none())
                 } else {
                     None
                 }

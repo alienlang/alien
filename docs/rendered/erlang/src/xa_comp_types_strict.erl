@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 70 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_absorb_opaque_deep/2, xa_gtyp_absorb_opaque_loop/4, xa_gtyp_tp_fmt_name/1, xa_gtyp_tp_root_name/1, xa_gtyp_nom_pid_p/2, xa_gtyp_with_pid_noms/2, xa_gtyp_pid_noms/2, xa_gtyp_pid_fix/2, xa_gtyp_pid_pass/4, xa_gtyp_nom_fn_p/2, xa_gtyp_with_fn_noms/2, xa_gtyp_fn_noms/2, xa_gtyp_fn_fix/2, xa_gtyp_fn_pass/4, xa_gtyp_any_fn_p/2, xa_gtyp_type_has_fn_loop/2, xa_gtyp_type_has_fn_p/2, xa_gtyp_nom_nt_p/2, xa_gtyp_with_nt_noms/2, xa_gtyp_nt_noms/2, xa_gtyp_nt_fix/3, xa_gtyp_nt_pass/5, xa_gtyp_any_nt_p/2, xa_gtyp_type_has_nt_loop/3, xa_gtyp_type_has_nt_p/3, xa_gtyp_tp_ref_kind/1, xa_gtyp_tp_derive_id/2, xa_gtyp_tp_elem/2, xa_gtyp_tp_derived/3, xa_gtyp_tp_scalar_ref_p/1, xa_gtyp_tp_poly_ref_p/1, xa_gtyp_tp_closed_join_p/1, xa_gtyp_tp_poly_view/3, xa_gtyp_join_fn/7, xa_gtyp_struct_tp_safe_loop/5, xa_gtyp_struct_tp_narrow_ok_p/3, xa_gtyp_tp_pred_kind/1, xa_gtyp_strict_pid_fix/5, xa_gtyp_any_typed_pid_p/2, xa_gtyp_deref_last_uv/2, xa_gtyp_push_or_compat_loop/4, xa_gtyp_push_or_pairs_loop/4, xa_gtyp_strict_pid_rebind_loop/4, xa_gtyp_strict_pid_or_erased_p/4, xa_gtyp_strict_pid_bare_erasure_loop/3, xa_gtyp_strict_pid_chk_erasure/5, xa_gtyp_has_inv_container_loop/2, xa_gtyp_has_inv_container_p/2, xa_gtyp_partition_inv_args/7, xa_gtyp_type_has_typed_pid_loop/2, xa_gtyp_type_has_bare_pid_loop/2, xa_gtyp_type_has_bare_pid_p/2, xa_gtyp_type_has_typed_pid_p/2, xa_gtyp_type_has_tp_loop/2, xa_gtyp_type_has_tp_p/2, xa_gtyp_strict_pid_merge2/5, xa_gtyp_bare_pid_p/1, xa_gtyp_pid_gradual_pair_p/2, xa_gtyp_pid_strict_join/2, xa_gtyp_eval_vecref_slot/9, xa_gtyp_append_join_strict/3, xa_gtyp_append_strict_elems/4, xa_gtyp_split_last/2, xa_gtyp_repeat_val/3, xa_gtyp_drop_n/2, xa_gtyp_eval_exprs/5, xa_gtyp_apply_peel_pairs/4, xa_gtyp_apply_args/6, xa_gtyp_apply_known_empty_p/5, xa_gtyp_eval_apply_like/6]).
+-export([xa_gtyp_absorb_opaque_deep/2, xa_gtyp_absorb_opaque_loop/4, xa_gtyp_tp_fmt_name/1, xa_gtyp_tp_root_name/1, xa_gtyp_nom_pid_p/2, xa_gtyp_with_pid_noms/2, xa_gtyp_pid_noms/2, xa_gtyp_pid_fix/2, xa_gtyp_pid_pass/4, xa_gtyp_nom_fn_p/2, xa_gtyp_with_fn_noms/2, xa_gtyp_fn_noms/2, xa_gtyp_fn_fix/2, xa_gtyp_fn_pass/4, xa_gtyp_any_fn_p/2, xa_gtyp_type_has_fn_loop/2, xa_gtyp_type_has_fn_p/2, xa_gtyp_nom_nt_p/2, xa_gtyp_with_nt_noms/2, xa_gtyp_nt_noms/2, xa_gtyp_nt_fix/3, xa_gtyp_nt_pass/5, xa_gtyp_any_nt_p/2, xa_gtyp_type_has_nt_loop/3, xa_gtyp_type_has_nt_p/3, xa_gtyp_tp_ref_kind/1, xa_gtyp_tp_derive_id/2, xa_gtyp_tp_elem/2, xa_gtyp_tp_derived/3, xa_gtyp_tp_scalar_ref_p/1, xa_gtyp_tp_poly_ref_p/1, xa_gtyp_tp_closed_join_p/1, xa_gtyp_tp_poly_view/3, xa_gtyp_join_fn/7, xa_gtyp_struct_tp_safe_loop/5, xa_gtyp_struct_tp_narrow_ok_p/3, xa_gtyp_tp_pred_kind/1, xa_gtyp_strict_pid_fix/5, xa_gtyp_any_typed_pid_p/2, xa_gtyp_deref_last_uv/2, xa_gtyp_push_or_compat_loop/4, xa_gtyp_push_or_pairs_loop/4, xa_gtyp_strict_pid_rebind_loop/4, xa_gtyp_strict_pid_or_erased_p/4, xa_gtyp_strict_pid_bare_erasure_loop/3, xa_gtyp_strict_pid_chk_erasure/5, xa_gtyp_has_inv_container_loop/2, xa_gtyp_has_inv_container_p/2, xa_gtyp_partition_inv_args/7, xa_gtyp_type_has_typed_pid_loop/2, xa_gtyp_type_has_bare_pid_loop/2, xa_gtyp_type_has_bare_pid_p/2, xa_gtyp_type_has_typed_pid_p/2, xa_gtyp_type_has_tp_loop/2, xa_gtyp_type_has_tp_p/2, xa_gtyp_strict_pid_merge2/5, xa_gtyp_bare_pid_p/1, xa_gtyp_pid_gradual_pair_p/2, xa_gtyp_pid_strict_join/2, xa_gtyp_eval_vecref_slot/9, xa_gtyp_append_join_strict/3, xa_gtyp_append_strict_elems/4, xa_gtyp_split_last/2, xa_gtyp_repeat_val/3, xa_gtyp_drop_n/2, xa_gtyp_eval_exprs/5, xa_gtyp_apply_peel_pairs/4, xa_gtyp_apply_args/6, xa_gtyp_apply_known_empty_p/5, xa_gtyp_eval_apply_like/6, xa_gtyp_strict_fold_acc_join/4, xa_gtyp_rec_val_type/3, xa_gtyp_merge_slot_closed/4, xa_gtyp_rec_merge_map/4, xa_gtyp_vecset_tuple_dyn/5, xa_gtyp_vecref_het_dyn/3, xa_gtyp_vecref_nom_dyn/5]).
 
 %% Binds every unbound unification variable inside expected type `t2` to a fresh unforgeable opaque rigid type
 %% `("tp" (nil . "#ap:<gid>"))` rather than gradual `any`, so a `--strict-types` `apply` mismatch on a rigid or
@@ -2028,6 +2028,235 @@ end, Dyn)
                 false -> nil
             end
         end
+    end.
+
+%% Joins a fold's initial accumulator type `tinit` and step-result type `tret`: preserves typed `(pid M)` protocols
+%% (including nested containers) under `--strict-types` instead of letting bare `pid` overwrite them via gradual
+%% unification.
+xa_gtyp_strict_fold_acc_join(Tinit, Tret, Dyn, StrictP) ->
+    case (Tinit =:= "__err__") of
+        true -> al_cons(Tret, Dyn);
+        false -> case (Tret =:= "__err__") of
+            true -> al_cons(Tinit, Dyn);
+            false -> case ((Tinit =:= nil orelse Tinit =:= []) orelse
+                al_truthy(xa_gtyp_ea_p(Tinit)) orelse
+                al_truthy(xa_gtyp_ja_p(Tinit))) of
+                true -> al_cons(xa_gtyp_fold_unk_join(Tinit, Tret, al_car(Dyn)), Dyn);
+                false -> case ((Tret =:= nil orelse Tret =:= []) orelse
+                    al_truthy(xa_gtyp_ea_p(Tret)) orelse
+                    al_truthy(xa_gtyp_ja_p(Tret))) of
+                    true -> al_cons(xa_gtyp_fold_unk_join(Tret, Tinit, al_car(Dyn)), Dyn);
+                    false -> case al_truthy(xa_gtyp_ja_wash_p(Tinit, Tret, al_car(Dyn))) of
+                        true -> xa_gtyp_join2_strict(Tinit, Tret, Dyn, StrictP);
+                        false -> case (al_truthy(StrictP) andalso al_truthy(xa_gtyp_pid_gradual_pair_p(Tinit, Tret))) of
+                            true -> al_cons(xa_gtyp_pid_strict_join(Tinit, Tret), Dyn);
+                            false -> Ur = xa_gtyp_unify_one(Tinit, Tret, Dyn),
+                            case al_truthy(al_car(Ur)) of
+                                true ->
+                                    Dyn5 = al_cdr(Ur),
+                                    xa_gtyp_strict_pid_merge2(Tinit, Tret, xa_gtyp_bot_keep(Tinit, Tret, al_car(Dyn5)), Dyn5, StrictP);
+                                false ->
+                                    Ur2 = xa_gtyp_unify_one(Tret, Tinit, Dyn),
+                                    case al_truthy(al_car(Ur2)) of
+                                        true ->
+                                            Dyn5_1 = al_cdr(Ur2),
+                                            xa_gtyp_strict_pid_merge2(
+                                                Tret,
+                                                Tinit,
+                                                xa_gtyp_bot_keep(Tret, Tinit, al_car(Dyn5_1)),
+                                                Dyn5_1,
+                                                StrictP
+                                            );
+                                        false -> al_cons(["u", Tinit, Tret], Dyn)
+                                    end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Summarizes the value type of a dereferenced record `tm` for map-level operations (`map-fold`, `map-merge`):
+%% returns `('open . dyn)` for open records, `('empty . dyn)` for empty closed records, `('het . dyn)` for plain
+%% non-effect heterogeneous records in gradual mode, or `(val-type . dyn)` (closed union when strict or carrying
+%% effects, negative obligations, or typed pids).
+xa_gtyp_rec_val_type(Tm, Dyn, StrictP) ->
+    Fv = xa_gtrec_flat(Tm, al_car(Dyn)),
+    Fs = xa_gtrec_f_fields(Fv),
+    case al_truthy(xa_gtrec_f_open(Fv)) of
+        true -> al_cons(open, Dyn);
+        false ->
+            Ftys = xa_gtrec_field_types(Fs, nil),
+            case (Ftys =:= nil orelse Ftys =:= []) of
+                true -> al_cons(empty, Dyn);
+                false ->
+                    Jr = xa_gtyp_join_list(Ftys, Dyn, StrictP),
+                    Jv = al_car(Jr),
+                    Dyn1 = al_cdr(Jr),
+                    Sub = al_car(Dyn1),
+                    case ((Jv =:= nil orelse Jv =:= []) orelse (Jv =:= "__het__") orelse al_truthy(xa_gtyp_ja_p(Jv))) of
+                        true ->
+                            case (al_truthy(StrictP) orelse
+                                al_truthy(xa_gtyp_type_has_eff_p(Ftys)) orelse
+                                al_truthy(xa_gtyp_any_neg_p(Ftys, Sub)) orelse
+                                al_truthy(xa_gtyp_any_typed_pid_p(Ftys, Sub))) of
+                                true -> al_cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(Ftys, Sub, nil)), Dyn1);
+                                false -> al_cons(het, Dyn1)
+                            end;
+                        false -> al_cons(Jv, Dyn1)
+                    end
+            end
+    end.
+
+%% Joins two map key/value slot types `a` and `b` for record/map merging: closes heterogeneous joins to `(or a b)`
+%% when `strict-p` or when either slot carries effects, negative obligations, or typed pids; returns `('wide . dyn)`
+%% only in plain gradual mode.
+xa_gtyp_merge_slot_closed(A, B, Dyn, StrictP) ->
+    Jr = xa_gtyp_join2_strict(A, B, Dyn, true),
+    Jv = al_car(Jr),
+    Dyn1 = al_cdr(Jr),
+    Sub = al_car(Dyn1),
+    case (not ((Jv =:= nil orelse Jv =:= []) orelse (Jv =:= "__het__") orelse al_truthy(xa_gtyp_ja_p(Jv)))) of
+        true -> al_cons(Jv, Dyn1);
+        false ->
+            PairLs = [A, B],
+            case (al_truthy(StrictP) orelse
+                al_truthy(xa_gtyp_type_has_eff_p(PairLs)) orelse
+                al_truthy(xa_gtyp_any_neg_p(PairLs, Sub)) orelse
+                al_truthy(xa_gtyp_any_typed_pid_p(PairLs, Sub))) of
+                true -> al_cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(PairLs, Sub, nil)), Dyn1);
+                false -> al_cons(wide, Dyn1)
+            end
+    end.
+
+%% Merges a closed record `rec-t` with a typed or inferred map `map-t` (`("g"|"m" "map" (K V))`): returns
+%% `(result-type . dyn)`, or `nil` when widening to bare `map` is required.
+xa_gtyp_rec_merge_map(RecT, MapT, Dyn, StrictP) ->
+    Rr = xa_gtyp_rec_val_type(RecT, Dyn, StrictP),
+    case (al_car(Rr) =:= empty) of
+        true -> al_cons(MapT, al_cdr(Rr));
+        false -> case ((al_car(Rr) =:= open) orelse (al_car(Rr) =:= het)) of
+            true -> nil;
+            false -> Rv = al_car(Rr),
+            Dyn1 = al_cdr(Rr),
+            Mk = al_nth(0, al_nth(2, MapT)),
+            Mv = al_nth(1, al_nth(2, MapT)),
+            Rk = xa_gtyp_merge_slot_closed("sym", Mk, Dyn1, StrictP),
+            case (al_car(Rk) =:= wide) of
+                true -> nil;
+                false ->
+                    Rv2 = xa_gtyp_merge_slot_closed(Rv, Mv, al_cdr(Rk), StrictP),
+                    case (al_car(Rv2) =:= wide) of
+                        true -> nil;
+                        false -> al_cons(["g", "map", [al_car(Rk), al_car(Rv2)]], al_cdr(Rv2))
+                    end
+            end
+        end
+    end.
+
+%% Widens a variable-index update `(vec-set|put tup idx val)` when `val` does not fit every slot of `tup`: under
+%% `--strict-types` (or whenever any slot/value carries positive effects or typed pids), produces
+%% `(vec <joined-or-union>)` instead of `(vec any)` so slot types, effects, and `(pid M)` protocols stay sound,
+%% while gradual negative-obligation cases keep `xa-gtyp-vecset-widen`.
+xa_gtyp_vecset_tuple_dyn(T0, Ts, Tval, State, Dyn1) ->
+    StrictP = al_at(State, 10),
+    All = al_cons(Tval, Ts),
+    Sub = al_car(Dyn1),
+    MustClose = case StrictP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_gtyp_any_typed_pid_p(All, Sub) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (not al_truthy(xa_gtyp_any_neg_p(All, Sub))) of
+                        true ->
+                            xa_gtyp_type_has_eff_p(All);
+                        false -> nil
+                    end
+            end
+    end,
+    case (not al_truthy(MustClose)) of
+        true -> al_cons(xa_gtyp_vecset_widen(T0, Tval, ["g", "vec", [nil]], Sub), Dyn1);
+        false ->
+            Jr = xa_gtyp_join_list(All, Dyn1, StrictP),
+            Jt = al_car(Jr),
+            Dyn2 = al_cdr(Jr),
+            El = case ((Jt =:= nil orelse Jt =:= []) orelse (Jt =:= "__het__") orelse al_truthy(xa_gtyp_ja_p(Jt))) of
+                true -> xa_gtyp_mk_or(xa_gtyp_resolve_list(All, al_car(Dyn2), nil));
+                false -> Jt
+            end,
+            al_cons(["g", "vec", [El]], Dyn2)
+    end.
+
+%% Types a dynamic-index read of heterogeneous vector literal slots `lits`: closes to a union when any slot carries
+%% positive effects (without negative obligations) or typed pids so effects and `(pid M)` protocols never erase to
+%% `any`, while preserving gradual `ja` (and the documented `lib/result` dynamic-index coercion) for plain values.
+xa_gtyp_vecref_het_dyn(Lits, State, Dyn1) ->
+    Sub = al_car(Dyn1),
+    case (not (is_list(Lits) andalso Lits =/= [])) of
+        true -> al_cons(nil, Dyn1);
+        false -> case (al_truthy(xa_gtyp_any_typed_pid_p(Lits, Sub)) orelse
+            ((not al_truthy(xa_gtyp_any_neg_p(Lits, Sub))) andalso al_truthy(xa_gtyp_type_has_eff_p(Lits)))) of
+            true -> Jr = xa_gtyp_join_list(Lits, Dyn1, al_at(State, 10)),
+            Jt = al_car(Jr),
+            Dyn2 = al_cdr(Jr),
+            El = case ((Jt =:= nil orelse Jt =:= []) orelse (Jt =:= "__het__") orelse al_truthy(xa_gtyp_ja_p(Jt))) of
+                true -> xa_gtyp_mk_or(xa_gtyp_resolve_list(Lits, al_car(Dyn2), nil));
+                false -> Jt
+            end,
+            al_cons(El, Dyn2);
+            false -> al_cons(xa_gtyp_mk_ja(xa_gtyp_resolve_list(Lits, Sub, nil)), Dyn1)
+        end
+    end.
+
+%% Types a dynamic-index or slot-0 `(vec-ref|at nom idx)` on a nominal struct/ADT `t0`: slot 0 yields its header
+%% type (`sym` for structs, `i64` for ADTs); a dynamic index under `--strict-types` (or when fields carry positive
+%% effects without negative obligations, or typed pids) closes to the union of the header and all field types.
+xa_gtyp_vecref_nom_dyn(Hn, T0, Idx, State, Dyn1) ->
+    St0 = al_at(State, 3),
+    Nm = case (is_list(T0) andalso al_truthy(xa_typ_is_struct_p(T0))) of
+        true -> al_sub(T0, 7, al_len(T0));
+        false -> case ((is_list(T0) andalso T0 =/= []) andalso
+            (al_car(T0) =:= "g") andalso
+            (not al_truthy(xa_str_in(al_nth(1, T0), "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future"))) andalso
+            al_null(xa_gtrec_name_p(al_nth(1, T0)))) of
+            true -> al_nth(1, T0);
+            false -> nil
+        end
+    end,
+    Tm = case (Nm =:= nil orelse Nm =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val((" ?typmeta:" ++ Nm), St0)
+    end,
+    case (Tm =:= nil orelse Tm =:= []) of
+        true -> xa_gtyp_vecref_neg_chk(Hn, T0, Idx, State, xa_gtyp_eval_vecref_prim(T0, Dyn1));
+        false ->
+            HdrTy = case al_truthy(al_nth(3, Tm)) of
+                true -> "i64";
+                false -> "sym"
+            end,
+            case (is_number(Idx) andalso (not is_float(Idx)) andalso (Idx =:= 0)) of
+                true -> al_cons(HdrTy, Dyn1);
+                false ->
+                    Tmap = case (is_list(T0) andalso T0 =/= []) of
+                        true -> xa_gtyp_bind_tmap(al_nth(1, Tm), al_nth(2, T0), nil);
+                        false -> xa_gtyp_tm_own_tmap(Tm)
+                    end,
+                    Rawts = case al_truthy(al_nth(3, Tm)) of
+                        true -> xa_data_vars_raw_types(al_nth(2, Tm), nil);
+                        false -> al_nth(2, Tm)
+                    end,
+                    Ftys = xa_gtyp_raw_list(Rawts, Tmap, St0, nil),
+                    All = al_cons(HdrTy, Ftys),
+                    Sub = al_car(Dyn1),
+                    case (al_truthy(al_at(State, 10)) orelse
+                        al_truthy(xa_gtyp_any_typed_pid_p(All, Sub)) orelse
+                        ((not al_truthy(xa_gtyp_any_neg_p(All, Sub))) andalso al_truthy(xa_gtyp_type_has_eff_p(All)))) of
+                        true -> al_cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(All, Sub, nil)), Dyn1);
+                        false -> xa_gtyp_vecref_neg_chk(Hn, T0, Idx, State, xa_gtyp_eval_vecref_prim(T0, Dyn1))
+                    end
+            end
     end.
 
 %% Alien semantics helpers

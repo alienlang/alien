@@ -379,7 +379,7 @@ pub fn xa_o2_simple_imm_p(x: Val, slname: Val, mset: Val, globs: Val, lex: Val) 
             None
         } else {
             (
-                ((xa_sb_has_p(nm, lex)).is_none()).is_none() &&
+                (xa_sb_has_p(nm, lex)).is_none().is_none() &&
                 ((xa_sb_has_p(nm, mset)).is_none() && (xa_sb_has_p(string_downcase(nm), globs)).is_none())
             )
         }
@@ -399,12 +399,12 @@ pub fn xa_o2_imm_name(x: Val) -> Val {
 
 /// Tests whether any of the slice's base string or index variables `(sn in jn)` has been shadowed in `shad`.
 pub fn xa_o2_any_shad_p(shad: Val, sn: Val, in_: Val, jn: Val) -> Val {
-    if (al_truthy(&(sn)) && (!((xa_sb_has_p(sn, shad)).is_none()))) {
+    if (al_truthy(&(sn)) && (!(xa_sb_has_p(sn, shad)).is_none())) {
         true
-    } else if (al_truthy(&(in_)) && (!((xa_sb_has_p(in_, shad)).is_none()))) {
+    } else if (al_truthy(&(in_)) && (!(xa_sb_has_p(in_, shad)).is_none())) {
         true
     } else {
-        (if al_truthy(&(jn)) { (!((xa_sb_has_p(jn, shad)).is_none())) } else { None })
+        (if al_truthy(&(jn)) { (!(xa_sb_has_p(jn, shad)).is_none()) } else { None })
     }
 }
 
@@ -542,8 +542,7 @@ pub fn xa_o2_sc_letstar(acc: Val, bnds: Val, body: Val, shads: Val, in_lam: Val,
 /// Recognizes deforestable slice consumers (`slice-to-symbol`, `slice-to-string`, `sym`, `str`,
 /// `map-get`/`get` key, `slice-eq`).
 pub fn xa_o2_sc_consumer_p(hn: Val, args: Val, slname: Val, imm_shad: Val, op_shad: Val) -> Val {
-    if ((!((xa_o2_shadowed_p(hn, op_shad)).is_none())) ||
-        (!((xa_sb_has_p(slname, imm_shad)).is_none()))) {
+    if ((!(xa_o2_shadowed_p(hn, op_shad)).is_none()) || (!(xa_sb_has_p(slname, imm_shad)).is_none())) {
         None
     } else {
         let argc = xa_list_len(args);
@@ -586,7 +585,7 @@ pub fn xa_o2_sc_eval(expr: Val, shads: Val, in_lam: Val, kstk: Val, slname: Val,
         if ((expr.to_string() == slname) && (xa_sb_has_p(slname, imm_shad)).is_none()) {
             if (al_truthy(&(in_lam)) ||
                 al_truthy(&(xa_o2_any_shad_p(imm_shad, sn, in_, jn))) ||
-                (!((xa_o2_shadowed_p("slice", op_shad)).is_none()))) {
+                (!(xa_o2_shadowed_p("slice", op_shad)).is_none())) {
                 None
             } else {
                 xa_o2_sc_cont(cons(1, 2), kstk, slname, sn, in_, jn)
@@ -1014,7 +1013,7 @@ pub fn xa_o2_pure_atom_p(e: Val) -> Val {
 pub fn xa_o2_pure_atom_lex_p(e: Val, lex: Val) -> Val {
     if symbolp(e) {
         let nm = e.to_string();
-        ((nm == "t") || (!((xa_sb_has_p(nm, lex)).is_none())))
+        ((nm == "t") || (!(xa_sb_has_p(nm, lex)).is_none()))
     } else {
         xa_o2_pure_atom_p(e)
     }
@@ -1061,7 +1060,7 @@ pub fn xa_o2_is_true_lit_p(x: Val, shad: Val) -> Val {
                 symbolp(head(x)) &&
                 (
                     (head(x).to_string() == "__xa_vec_lit") ||
-                    ((head(x).to_string() == "quote") && (!((nth(1, x)).is_none())))
+                    ((head(x).to_string() == "quote") && (!(nth(1, x)).is_none()))
                 )
             )
         )
@@ -1298,10 +1297,7 @@ pub fn xa_o2_const_atom_p(e: Val) -> Val {
 
 /// Checks whether a builtin/special name is shadowed either lexically (`hn`) or flow-insensitively (`" b:<hn>"`).
 pub fn xa_o2_shadowed_p(hn: Val, shad: Val) -> Val {
-    (
-        (!((xa_sb_has_p(hn, shad)).is_none())) ||
-        (!((xa_sb_has_p(concat(" b:", hn), shad)).is_none()))
-    )
+    ((!(xa_sb_has_p(hn, shad)).is_none()) || (!(xa_sb_has_p(concat(" b:", hn), shad)).is_none()))
 }
 
 /// Builtin-name shadowing, flow-insensitive per function: every parameter / let / let* / mv-let / lambda binder
@@ -1617,7 +1613,7 @@ pub fn xa_o2_case_find_loop(k: Val, cls: Val) -> Val {
 /// Constant-folds `(case const-key ...)` into the selected clause body when `case` is unshadowed and keys
 /// are analyzable.
 pub fn xa_o2_simplify_case(hd: Val, keye: Val, cls: Val, shad: Val) -> Val {
-    if (cls.is_none() || (!((xa_o2_shadowed_p("case", shad)).is_none()))) {
+    if (cls.is_none() || (!(xa_o2_shadowed_p("case", shad)).is_none())) {
         cons(hd, cons(keye, cls))
     } else {
         let k = xa_o2_const_eq_key(keye, shad);
@@ -1827,7 +1823,7 @@ pub fn xa_o2_tf_typ_match_p(arg: Val, atyp: Val, pt: Val, stypes: Val) -> Val {
         true
     } else if ((pt == "vec") &&
         al_truthy(&(xa_typ_is_struct_p(atyp))) &&
-        (!((xa_typ_stypes_rec(atyp, stypes)).is_none()))) {
+        (!(xa_typ_stypes_rec(atyp, stypes)).is_none())) {
         true
     } else {
         ((pt == "list") && ((atyp == "pair") || arg.is_none()))
@@ -1864,7 +1860,7 @@ pub fn xa_o2_raw_i64_ctor_body_p(fname: Val, body: Val, typtbl: Val) -> Val {
         let stypes = head(tail(typtbl));
         let fhit = xa_sb_get_val(fname, ftypes);
         let rt = (if fhit.is_none() { 0 } else { tail(fhit) });
-        if (!((xa_o2_raw_i64_struct_p(rt, stypes)).is_none())) {
+        if (!(xa_o2_raw_i64_struct_p(rt, stypes)).is_none()) {
             xa_typ_stypes_has_ri64_ctor_p(fname, body, stypes)
         } else {
             None
@@ -2082,7 +2078,7 @@ pub fn xa_o2_sf_eval(expr: Val, sfenv: Val, lex: Val, tenv: Val, kstk: Val, sfct
             } else {
                 xa_o2_sf_eval(head(args), sfenv, lex, tenv, cons(vec![0, tail(args), sfenv, lex, tenv], kstk), sfctx)
             }
-        } else if (al_truthy(&(xa_o2_special_head_p(hn))) || (!((xa_sb_has_p(hn, lex)).is_none()))) {
+        } else if (al_truthy(&(xa_o2_special_head_p(hn))) || (!(xa_sb_has_p(hn, lex)).is_none())) {
             xa_o2_sf_cont(None, kstk, sfctx)
         } else {
             let totalset = nth(0, sfctx);
@@ -2149,7 +2145,7 @@ pub fn xa_o2_sf_cont(val: Val, kstk: Val, sfctx: Val) -> Val {
                 let olex = nth(7, fr);
                 let otenv = nth(8, fr);
                 let dupp = (xa_o2_bce_count_bnd(allb, vn, 0) > 1);
-                let ismut = (!((xa_sb_has_p(vn, mset)).is_none()));
+                let ismut = (!(xa_sb_has_p(vn, mset)).is_none());
                 let nsf = xa_avl_put(
                     vn,
                     (if (dupp.is_none() && ismut.is_none() && al_truthy(&(val))) { true } else { None }),
@@ -2174,7 +2170,7 @@ pub fn xa_o2_sf_cont(val: Val, kstk: Val, sfctx: Val) -> Val {
                 let rhs = nth(2, fr);
                 let btodo = nth(3, fr);
                 let lastb = nth(4, fr);
-                let ismut = (!((xa_sb_has_p(vn, mset)).is_none()));
+                let ismut = (!(xa_sb_has_p(vn, mset)).is_none());
                 let nsf = xa_avl_put(vn, (if (ismut.is_none() && al_truthy(&(val))) { true } else { None }), nth(5, fr));
                 let nlex = xa_avl_put(vn, true, nth(6, fr));
                 let ntenv = xa_avl_put(
@@ -2369,7 +2365,7 @@ pub fn xa_o2_tf_bind_let(bnds: Val, allb: Val, olex: Val, otenv: Val, osf: Val, 
         } else {
             let vn = xa_mac_bnd_var(b0).to_string();
             let rhs = nth(1, b0);
-            let ismut = (!((xa_sb_has_p(vn, mset)).is_none()));
+            let ismut = (!(xa_sb_has_p(vn, mset)).is_none());
             let isdup = (xa_o2_bce_count_bnd(allb, vn, 0) > 1);
             let vt = (if al_truthy(&(ismut)) { 0 } else { xa_typ_infer_val(rhs, otenv, tstate) });
             let vsf = if (al_truthy(&(ismut)) || al_truthy(&(isdup))) {
@@ -2398,7 +2394,7 @@ pub fn xa_o2_tf_push_letstar(bnds: Val, body: Val, lex: Val, tenv: Val, sfenv: V
         } else {
             let vn = xa_mac_bnd_var(b0).to_string();
             let rhs = nth(1, b0);
-            let ismut = (!((xa_sb_has_p(vn, mset)).is_none()));
+            let ismut = (!(xa_sb_has_p(vn, mset)).is_none());
             let vt = (if al_truthy(&(ismut)) { 0 } else { xa_typ_infer_val(rhs, tenv, tstate) });
             let vsf = if al_truthy(&(ismut)) {
                 None
@@ -2425,7 +2421,7 @@ pub fn xa_o2_tf_loop(stk: Val, totalset: Val, tstate: Val, funs: Val, ftypes: Va
             xa_o2_tf_loop(rem, totalset, tstate, funs, ftypes, stypes, globs, mset)
         } else if symbolp(expr) {
             let nm = expr.to_string();
-            if ((nm == "t") || (nm == "nil") || (!((xa_sb_has_p(nm, lex)).is_none()))) {
+            if ((nm == "t") || (nm == "nil") || (!(xa_sb_has_p(nm, lex)).is_none())) {
                 xa_o2_tf_loop(rem, totalset, tstate, funs, ftypes, stypes, globs, mset)
             } else {
                 None
@@ -2517,7 +2513,7 @@ pub fn xa_o2_tf_loop(stk: Val, totalset: Val, tstate: Val, funs: Val, ftypes: Va
                 (hn == "__xa_uniq") ||
                 al_truthy(&(xa_internal_op_name_p(hn)))) {
                 None
-            } else if (!((xa_sb_has_p(hn, lex)).is_none())) {
+            } else if (!(xa_sb_has_p(hn, lex)).is_none()) {
                 None
             } else {
                 let frec = xa_sb_get_val(hn, funs);
@@ -2618,7 +2614,7 @@ pub fn xa_o2_ctx_hasraw_p(ctxinfo: Val) -> Val {
     if (xa_list_len(ctxinfo) < 9) {
         true
     } else {
-        (!((xa_nth_safe(8, ctxinfo)).is_none()))
+        (!(xa_nth_safe(8, ctxinfo)).is_none())
     }
 }
 
@@ -2737,7 +2733,7 @@ pub fn xa_o2_cse_op_ok_p(opname: Val, args: Val, argc: Val, oshad: Val, rtenv: V
     if (ctxinfo.is_none() ||
         al_truthy(&(xa_o2_special_head_p(opname))) ||
         al_truthy(&(xa_o2_noncall_head_p(opname))) ||
-        (!((xa_sb_has_p(opname, oshad)).is_none()))) {
+        (!(xa_sb_has_p(opname, oshad)).is_none())) {
         None
     } else {
         let funs = nth(1, ctxinfo);
@@ -2790,7 +2786,7 @@ pub fn xa_o2_cse_args_info(args: Val, vname: Val, rtenv: Val, oshad: Val, mset: 
             } else {
                 watched
             };
-            if (a.is_none() && (!((xa_sb_has_p("nil", oshad)).is_none()))) {
+            if (a.is_none() && (!(xa_sb_has_p("nil", oshad)).is_none())) {
                 None
             } else {
                 xa_o2_cse_args_info(tail(args), vname, rtenv, oshad, mset, globs, nw)
@@ -2798,13 +2794,13 @@ pub fn xa_o2_cse_args_info(args: Val, vname: Val, rtenv: Val, oshad: Val, mset: 
         } else if symbolp(a) {
             let nm = a.to_string();
             if (nm == "t") {
-                if (!((xa_sb_has_p("t", oshad)).is_none())) {
+                if (!(xa_sb_has_p("t", oshad)).is_none()) {
                     None
                 } else {
                     xa_o2_cse_args_info(tail(args), vname, rtenv, oshad, mset, globs, cons("t", watched))
                 }
             } else if (nm == "nil") {
-                if (!((xa_sb_has_p("nil", oshad)).is_none())) {
+                if (!(xa_sb_has_p("nil", oshad)).is_none()) {
                     None
                 } else {
                     xa_o2_cse_args_info(tail(args), vname, rtenv, oshad, mset, globs, cons("nil", watched))
@@ -2812,9 +2808,9 @@ pub fn xa_o2_cse_args_info(args: Val, vname: Val, rtenv: Val, oshad: Val, mset: 
             } else if ((nm == vname) ||
                 al_truthy(&(xa_o2_special_head_p(nm))) ||
                 al_truthy(&(xa_o2_noncall_head_p(nm))) ||
-                (!((xa_sb_has_p(nm, mset)).is_none()))) {
+                (!(xa_sb_has_p(nm, mset)).is_none())) {
                 None
-            } else if ((xa_sb_has_p(nm, rtenv)).is_none() || (!((xa_sb_get(string_downcase(nm), globs)).is_none()))) {
+            } else if ((xa_sb_has_p(nm, rtenv)).is_none() || (!(xa_sb_get(string_downcase(nm), globs)).is_none())) {
                 None
             } else {
                 xa_o2_cse_args_info(tail(args), vname, rtenv, oshad, mset, globs, cons(nm, watched))
@@ -2851,7 +2847,7 @@ pub fn xa_o2_cse_other_binds_p(watched: Val, allb: Val, idx: Val, cur: Val) -> V
 pub fn xa_o2_cse_any_shad_p(watched: Val, shad: Val) -> Val {
     if watched.is_none() {
         None
-    } else if (!((xa_sb_has_p(head(watched), shad)).is_none())) {
+    } else if (!(xa_sb_has_p(head(watched), shad)).is_none()) {
         true
     } else {
         xa_o2_cse_any_shad_p(tail(watched), shad)
@@ -3191,7 +3187,8 @@ fn xa_o2_cse_scope_has_ffi_p(stk: Val, funs: Val, ctxinfo: Val) -> Val {
                 let cls = (if pairp(tail(x)) { tail(tail(x)) } else { None });
                 xa_o2_cse_scope_has_ffi_p(cons(scr, xa_o2_cse_case_exprs(cls, rem)), funs, ctxinfo)
             } else if ((hn == "lambda") || (hn == "fn")) {
-                xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo)
+                let body = (if pairp(tail(x)) { tail(tail(x)) } else { None });
+                xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(body, rem), funs, ctxinfo)
             } else if (hn == "set!") {
                 let val = (if (pairp(tail(x)) && pairp(tail(tail(x)))) { nth(2, x) } else { None });
                 xa_o2_cse_scope_has_ffi_p(cons(val, rem), funs, ctxinfo)
@@ -3221,8 +3218,8 @@ fn xa_o2_cse_scope_has_ffi_p(stk: Val, funs: Val, ctxinfo: Val) -> Val {
 pub fn xa_o2_try_cse_in(vname: Val, rhs: Val, scope: Val, allb: Val, idx: Val, isstar: Val, oshad: Val, rtenv: Val, mset: Val, globs: Val, ctxinfo: Val) -> Val {
     if ((vname == "nil") ||
         (vname == "t") ||
-        (!((xa_sb_has_p(vname, mset)).is_none())) ||
-        (!((xa_sb_get(string_downcase(vname), globs)).is_none()))) {
+        (!(xa_sb_has_p(vname, mset)).is_none()) ||
+        (!(xa_sb_get(string_downcase(vname), globs)).is_none())) {
         None
     } else if (pairp(rhs).is_none() || symbolp(head(rhs)).is_none()) {
         None
@@ -3242,7 +3239,7 @@ pub fn xa_o2_try_cse_in(vname: Val, rhs: Val, scope: Val, allb: Val, idx: Val, i
                 if (isstar.is_none() && al_truthy(&(xa_o2_cse_other_binds_p(watched, allb, idx, 0)))) {
                     None
                 } else if ((!ctxinfo.is_none()) &&
-                    (!((xa_sb_get_val(opname, nth(1, ctxinfo))).is_none())) &&
+                    (!(xa_sb_get_val(opname, nth(1, ctxinfo))).is_none()) &&
                     al_truthy(&({
                         let chk = if isstar.is_none() {
                             xa_append_fast(xa_o2_cse_later_rhses(allb, idx, 0, None), scope)
@@ -3285,7 +3282,7 @@ pub fn xa_o2_copy_prop_rhs_p(rhs: Val, vname: Val, mset: Val, globs: Val, tshad:
         } else {
             (
                 (xa_sb_has_p(yn, mset)).is_none() &&
-                ((xa_sb_get(string_downcase(yn), globs)).is_none() && (!((xa_sb_has_p(yn, lex)).is_none())))
+                ((xa_sb_get(string_downcase(yn), globs)).is_none() && (!(xa_sb_has_p(yn, lex)).is_none()))
             )
         }
     } else {
@@ -3370,7 +3367,7 @@ pub fn xa_o2_uniq_bnds_add(bnds: Val, acc: Val) -> Val {
         xa_o2_uniq_bnds_add(tail(bnds), if (pairp(b) &&
                 pairp(tail(b)) &&
                 al_truthy(&(xa_uq_wrap_p(nth(1, b)))) &&
-                (!((nth(1, nth(1, b))).is_none()))) {
+                (!(nth(1, nth(1, b))).is_none())) {
             xa_avl_put(xa_mac_bnd_var(b).to_string(), true, acc)
         } else {
             acc
@@ -3406,7 +3403,7 @@ pub fn xa_o2_uniq_sym_p(rhs: Val, ctxinfo: Val) -> Val {
     if symbolp(rhs) {
         {
             let uset = xa_nth_safe(10, ctxinfo);
-            ((!uset.is_none()) && (!((xa_sb_has_p(rhs.to_string(), uset)).is_none())))
+            ((!uset.is_none()) && (!(xa_sb_has_p(rhs.to_string(), uset)).is_none()))
         }
     } else {
         None
@@ -3682,7 +3679,7 @@ pub fn xa_o2_let_bnd_names(bnds: Val, acc: Val) -> Val {
 
 /// Attempts `-O2` copy/constant propagation for a single parallel `let` binding, respecting shadowing and mutation.
 pub fn xa_o2_try_copy_prop_let(vname: Val, rhs: Val, allb: Val, idx: Val, body: Val, mset: Val, globs: Val, tshad: Val, lex: Val) -> Val {
-    if ((!((xa_sb_has_p(vname, mset)).is_none())) ||
+    if ((!(xa_sb_has_p(vname, mset)).is_none()) ||
         al_truthy(&(xa_o2_let_other_binds_p(allb, idx, 0, vname)))) {
         None
     } else if (xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, tshad, lex)).is_none() {
@@ -3701,7 +3698,7 @@ pub fn xa_o2_try_copy_prop_let(vname: Val, rhs: Val, allb: Val, idx: Val, body: 
 
 /// Attempts `-O2` copy/constant propagation for a `let*` binding into its remaining bindings and body.
 pub fn xa_o2_try_copy_prop_letstar(vname: Val, rhs: Val, scope: Val, mset: Val, globs: Val, tshad: Val, lex: Val) -> Val {
-    if (!((xa_sb_has_p(vname, mset)).is_none())) {
+    if (!(xa_sb_has_p(vname, mset)).is_none()) {
         None
     } else if (xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, tshad, lex)).is_none() {
         None
@@ -3732,7 +3729,7 @@ pub fn xa_o2_all_trapfree_pure_rhss_p(bnds: Val, shad: Val) -> Val {
 /// Attempts `-O2` slice deforestation/sinking for `(v (slice s i j))`, prepending `__xa_slice_chk` unless
 /// all paths check bounds.
 pub fn xa_o2_try_sink_slice(vname: Val, rhs: Val, scope: Val, mset: Val, globs: Val, rhs_shad: Val, body_shad: Val) -> Val {
-    if (!((xa_o2_shadowed_p("slice", rhs_shad)).is_none())) {
+    if (!(xa_o2_shadowed_p("slice", rhs_shad)).is_none()) {
         None
     } else {
         let sl = xa_o2_slice_call_p(rhs);

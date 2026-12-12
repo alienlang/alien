@@ -2971,7 +2971,10 @@ function xaGtypEvalVecref(hn, args_orig, arg_vals, env, state, dyn) {
     } else {
       const jr = xaGtypJoinList(ts, dyn1, al_vec_ref(state, 10n));
       if ((al_equal(head(jr), "__het__") &&
-        (al_truthy(xaGtypTypeHasEffP(ts)) || al_truthy(xaGtypAnyNegP(ts, head(tail(jr))))))) {
+        (al_truthy(al_vec_ref(state, 10n)) ||
+          al_truthy(xaGtypTypeHasEffP(ts)) ||
+          al_truthy(xaGtypAnyNegP(ts, head(tail(jr)))) ||
+          al_truthy(xaGtypAnyTypedPidP(ts, head(tail(jr))))))) {
         return cons(xaGtypMkOr(xaGtypResolveList(ts, head(tail(jr)), null)), tail(jr));
       } else {
         return cons(
@@ -3020,7 +3023,7 @@ function xaGtypEvalVecref(hn, args_orig, arg_vals, env, state, dyn) {
                 return cons(null, dyn1);
               }
             })()
-            : cons((pairp(lits) ? xaGtypMkJa(xaGtypResolveList(lits, head(dyn1), null)) : null), dyn1)
+            : xaGtypVecrefHetDyn(lits, state, dyn1)
         )
       );
     } else {
@@ -3108,7 +3111,7 @@ function xaGtypEvalVecref(hn, args_orig, arg_vals, env, state, dyn) {
     return xaGtypEvalVecrefSlot(hn, arg0, idx, t0, arg_vals, env, st0, state, dyn);
   } else {
     const dyn1 = xaGtypChkArgPairs(hn, [nth(1n, arg_vals)], ["i64"], state, dyn);
-    return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1));
+    return xaGtypVecrefNomDyn(hn, t0, idx, state, dyn1);
   }
 }
 
@@ -3459,7 +3462,7 @@ function xaGtypEvalVecset(hn, args_orig, arg_vals, state, dyn) {
           tail(fr)
         );
       } else {
-        return cons(xaGtypVecsetWiden(t0, tval, ["g", "vec", [null]], head(dyn1)), dyn1);
+        return xaGtypVecsetTupleDyn(t0, ts, tval, state, dyn1);
       }
     }
   } else if ((pairp(t0) &&

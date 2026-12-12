@@ -4022,7 +4022,8 @@ func xaO2CseScopeHasFfiP(stk any, funs any, ctxinfo any) any {
 				cls := func() any { if pairp(alTail(x)) { return alTail(alTail(x)) }; return nil }()
 				return xaO2CseScopeHasFfiP(alCons(scr, xaO2CseCaseExprs(cls, rem)), funs, ctxinfo)
 			} else if (alEqual(hn, "lambda") || alEqual(hn, "fn")) {
-				return xaO2CseScopeHasFfiP(rem, funs, ctxinfo)
+				body := func() any { if pairp(alTail(x)) { return alTail(alTail(x)) }; return nil }()
+				return xaO2CseScopeHasFfiP(xaRevPrepend(body, rem), funs, ctxinfo)
 			} else if alEqual(hn, "set!") {
 				val := func() any { if (pairp(alTail(x)) && pairp(alTail(alTail(x)))) { return nth(2, x) }; return nil }()
 				return xaO2CseScopeHasFfiP(alCons(val, rem), funs, ctxinfo)
