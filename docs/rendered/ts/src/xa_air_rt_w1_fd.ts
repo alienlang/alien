@@ -4997,7 +4997,7 @@ function xaAirRtW1fCloneU8vRoutine(): unknown {
           sym("i64"),
           [sym("i64->ptr"), sym("obj")],
           0n,
-          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dsrc")], 0n], -5n]
+          [sym("or"), [sym("shl"), sym("total"), 8n], 248n]
         ],
         [sym("ret"), [sym("i64->val"), [sym("or"), sym("obj"), 5n]]]
       ]
@@ -5039,7 +5039,7 @@ function xaAirRtW1fCloneI32vRoutine(): unknown {
           sym("i64"),
           [sym("i64->ptr"), sym("obj")],
           0n,
-          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dsrc")], 0n], -5n]
+          [sym("or"), [sym("shl"), sym("total"), 8n], 184n]
         ],
         [sym("ret"), [sym("i64->val"), [sym("or"), sym("obj"), 5n]]]
       ]

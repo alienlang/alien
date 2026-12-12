@@ -116,11 +116,7 @@ func xaAirRtW1r5CloneI64vRoutine() any {
 					alSym("i64"),
 					[]any{alSym("i64->ptr"), alSym("obj")},
 					0,
-					[]any{
-						alSym("and"),
-						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("dsrc")}, 0},
-						-5,
-					},
+					[]any{alSym("or"), []any{alSym("shl"), alSym("total"), 8}, 136},
 				},
 				[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("obj"), 5}}},
 			},
