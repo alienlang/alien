@@ -382,6 +382,29 @@
            ((res/Ok s) (fx= (len s) 15000))
            ((res/Err _) nil)))))
 
+;; Exercises zero-copy CsvFlat analytics and streaming formatter against standard table APIs.
+(def- flat-analytics-tests ((o csv/CsvOpts)) -> bool
+  (let ((sample "id,region,val\n1,north,10\n2,south,20\n3,north,30\n4,north,\"40,0\"\n")
+        (lf-o (csv/csvopts-with-crlf o nil)))
+    (match (csv/csv-parse-flat-opts sample o)
+      ((res/Err _) nil)
+      ((res/Ok ft)
+       (and (equal (csv/csv-flat-col-index ft "region") (res/Ok 1))
+            (equal (csv/csv-flat-col-index ft "val") (res/Ok 2))
+            (res/err-p (csv/csv-flat-col-index ft "missing"))
+            (match (csv/csv-flat-stats-col ft "id")
+              ((res/Err _) nil)
+              ((res/Ok st) (and (fx= (csv/csvstats-count st) 4) (fx= (csv/csvstats-empty st) 0)
+                                (match (csv/csvstats-min st) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) 1)) (_ nil))
+                                (match (csv/csvstats-max st) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) 4)) (_ nil)))))
+            (match (csv/csv-flat-group-count ft "region")
+              ((res/Err _) nil)
+              ((res/Ok gc) (and (fx= (get-or gc "north" -1) 3) (fx= (get-or gc "south" -1) 1))))
+            (match (csv/csv-flat-format-finish ft lf-o (strbuf-new 64))
+              ((res/Err _) nil)
+              ((res/Ok s) (equal s sample)))
+            (res/err-p (csv/csv-flat-format-finish ft o (strbuf-new 64))))))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -396,5 +419,6 @@
       ((not (bom-round-trip-tests o)) "FAIL: leading BOM round trip")
       ((not (forged-opts-tests o)) "FAIL: forged CsvOpts bit-pack clamping")
       ((not (flat-table-tests o)) "FAIL: csv-parse-flat differential parity")
+      ((not (flat-analytics-tests o)) "FAIL: csv-flat analytics and formatter")
       ((not (wasm-stack-tests o)) "FAIL: Wasm32 --wasm-no-tail-call stack safety")
       (t "ALL_TESTS_PASSED"))))
