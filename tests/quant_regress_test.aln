@@ -266,6 +266,8 @@
     (want (f64= (qm/clamp-f -1.0 0.0 10.0) 0.0) "clamp-f lo")
     (want (f64= (qm/clamp-f 15.0 0.0 10.0) 10.0) "clamp-f hi")
     (want (f64= (qm/clamp-f 3.5 0.0 10.0) 3.5) "clamp-f mid")
+    (want (f64= (qm/clamp-f 0.0 2.0 1.0) 2.0) "clamp-f lo>hi lo")
+    (want (f64= (qm/clamp-f 5.0 2.0 1.0) 1.0) "clamp-f lo>hi hi")
     "log1p-sterbenz"))
 
 ;; Runs every check (the review's 2 critical, 8 high, 4 medium and 3 low findings).
