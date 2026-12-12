@@ -1826,9 +1826,10 @@ xav_rt_nonfx_ret_p(Tgt) ->
 xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, R10Alloc, Nfx, CodeLbls, Fpm) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 183; AlCase_1 =:= 235; AlCase_1 =:= 236; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247 -> D = xav_i1(Ins),
+        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 177; AlCase_1 =:= 183; AlCase_1 =:= 235; AlCase_1 =:= 236; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247 -> D = xav_i1(Ins),
         {values, xav_vk_set(Vk, D, 2), Rslots, xav_nfx_clr(Nfx, D)};
-        AlCase_2 when AlCase_2 =:= 53; AlCase_2 =:= 227; AlCase_2 =:= 228; AlCase_2 =:= 229 -> {values, xav_vk_set(Vk, 0, 2), Rslots, xav_nfx_clr(Nfx, 0)};
+        53 -> {values, xav_vk_set(xav_vk_set(xav_vk_set(Vk, 0, 2), 1, 2), 11, 2), Rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(Nfx, 0), 1), 11)};
+        AlCase_2 when AlCase_2 =:= 227; AlCase_2 =:= 228; AlCase_2 =:= 229 -> {values, xav_vk_set(Vk, 0, 2), Rslots, xav_nfx_clr(Nfx, 0)};
         AlCase_3 when AlCase_3 =:= 35; AlCase_3 =:= 36 -> Dst = xav_i1(Ins),
         Cnt = xav_i2(Ins),
         IsPow2Mod = ((Op =:= 35) andalso
@@ -1920,12 +1921,20 @@ xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots,
         IsPtrTag = case IsStaticTag of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
             _ ->
-                case ((Base =:= 12) andalso (not (Lo =:= 0))) of
+                case ((Base =:= 12) andalso is_number(Disp) andalso (Disp >= 1) andalso (Disp =< 6)) of
                     AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                     _ ->
                         case (Base =:= 10) of
                             true ->
-                                case (not (Lo =:= 0)) of true -> R10Alloc; false -> nil end;
+                                case is_number(Disp) of
+                                    true ->
+                                        case (Disp >= 1) of
+                                            true ->
+                                                case (Disp =< 6) of true -> R10Alloc; false -> nil end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
                             false -> nil
                         end
                 end
@@ -2376,7 +2385,9 @@ xav_update_vkind_alu(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rsl
             xav_nfx_p(Nfx, S_1)
     end
 )};
-        AlCase_3 when AlCase_3 =:= 63; AlCase_3 =:= 64 -> R = al_nth(1, Ins),
+        AlCase_3 when AlCase_3 =:= 54; AlCase_3 =:= 55 -> {values, xav_vk_set(xav_vk_set(xav_vk_set(Vk, 1, 2), 6, 2), 7, 2), Rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(Nfx, 1), 6), 7)};
+        AlCase_4 when AlCase_4 =:= 243; AlCase_4 =:= 244 -> {values, xav_vk_set(xav_vk_set(Vk, 1, 2), 7, 2), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 1), 7)};
+        AlCase_5 when AlCase_5 =:= 63; AlCase_5 =:= 64 -> R = al_nth(1, Ins),
         K_1 = case ((xav_vk_get(Vk, 0) =:= 2) orelse
             (xav_vk_get(Vk, R) =:= 2) orelse
             al_truthy(xav_nfx_p(Nfx, 0)) orelse
@@ -2384,7 +2395,7 @@ xav_update_vkind_alu(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rsl
             true -> 2;
             false -> 3
         end,
-        {values, xav_vk_set(xav_vk_set(Vk, 0, K_1), 2, K_1), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
+        {values, xav_vk_set(xav_vk_set(Vk, 0, K_1), 2, 2), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
         104 -> {values, xav_vk_set(xav_vk_set(Vk, 0, 2), 2, 2), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
         103 -> {values, xav_vk_set(xav_vk_set(xav_vk_set(xav_vk_set(Vk, 0, 2), 1, 2), 2, 2), 3, 2), Rslots, (Nfx band 65520)};
         _ -> {values, Vk, Rslots, Nfx}
@@ -3166,11 +3177,10 @@ xav_fx_guard_slot(Imap, S, E) ->
                                     S1 = xav_fx_guard_slot_scan(Imap, S, al_wrap((K - 2)), Tr),
                                     case (not (S1 =:= nil orelse S1 =:= [])) of
                                         true -> S1;
-                                        false ->
-                                            case (is_number(R2) andalso (not (R2 =:= 5))) of
-                                                true -> xav_fx_guard_slot_scan(Imap, S, al_wrap((K - 2)), R2);
-                                                false -> nil
-                                            end
+                                        false -> case (is_number(R2) andalso (not (R2 =:= 5))) of
+                                            true -> xav_fx_guard_slot_scan(Imap, S, al_wrap((K - 2)), R2);
+                                            false -> nil
+                                        end
                                     end;
                                 false -> xav_fx_guard_slot_scan(Imap, S, al_wrap((K - 1)), Tr)
                             end
