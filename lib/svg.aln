@@ -259,11 +259,14 @@
              (cond
                ((or is-lg is-rg)
                 (let ((id (attr-get attrs "id")))
-                  (if (and (not (null id)) (fx> (len id) 0))
-                    (collect-defs-work rest depth stk max-d max-n
-                                       (put acc id (parse-grad-elem (if is-lg 'linear 'radial) attrs kids))
-                                       (fx+ cnt 1))
-                    (collect-defs-work rest depth stk max-d max-n acc cnt))))
+                  (cond
+                    ((null id)
+                     (collect-defs-work rest depth stk max-d max-n acc cnt))
+                    ((fx> (len id) 0)
+                     (collect-defs-work rest depth stk max-d max-n
+                                        (put acc id (parse-grad-elem (if is-lg 'linear 'radial) attrs kids))
+                                        (fx+ cnt 1)))
+                    (t (collect-defs-work rest depth stk max-d max-n acc cnt)))))
                ((null kids)
                 (collect-defs-work rest depth stk max-d max-n acc cnt))
                (t
@@ -635,17 +638,28 @@
       (rp/path-rounded-rect (rp/path-empty) x y w h rx1 ry1)))
 
   ;; Appends direct and nested text content of a <text>/<tspan> subtree directly into sb in O(n) single-pass memory.
-  (def- collect-text-into ((nodes (list xml/XmlNode)) (sb !strbuf)) -> !strbuf
-    (if (null nodes)
+  ;; Collects text and nested <tspan> content in O(1) call stack using an explicit worklist of node lists.
+  (def- collect-text-work ((work (list (list xml/XmlNode))) (sb !strbuf)) -> !strbuf
+    (if (null work)
       sb
-      (let* ((nd (car nodes))
-             (k (xml/xml-kind nd)))
-        (cond
-          ((or (eq k 'text) (eq k 'cdata))
-           (collect-text-into (cdr nodes) (strbuf-push-str! sb (node-body nd))))
-          ((eq k 'element)
-           (collect-text-into (cdr nodes) (collect-text-into (xml/xml-children nd) sb)))
-          (t (collect-text-into (cdr nodes) sb))))))
+      (let ((nodes (car work))
+            (rest-w (cdr work)))
+        (if (null nodes)
+          (collect-text-work rest-w sb)
+          (let* ((nd (car nodes))
+                 (k (xml/xml-kind nd))
+                 (rem-w (if (null (cdr nodes)) rest-w (cons (cdr nodes) rest-w))))
+            (cond
+              ((or (eq k 'text) (eq k 'cdata))
+               (collect-text-work rem-w (strbuf-push-str! sb (node-body nd))))
+              ((eq k 'element)
+               (let ((kids (xml/xml-children nd)))
+                 (collect-text-work (if (null kids) rem-w (cons kids rem-w)) sb)))
+              (t (collect-text-work rem-w sb))))))))
+
+  ;; Appends direct and nested text content of a <text>/<tspan> node list into sb in O(1) call stack.
+  (def- collect-text-into ((nodes (list xml/XmlNode)) (sb !strbuf)) -> !strbuf
+    (collect-text-work (list nodes) sb))
 
   ;; Concatenates direct and nested text content of a <text>/<tspan> node.
   (def- collect-text ((nodes (list xml/XmlNode)) (sb !strbuf)) -> str
