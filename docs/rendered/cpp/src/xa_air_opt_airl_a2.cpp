@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3926,6 +3926,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`.
+// local
+[[nodiscard]] AlVal xa_air_dp_packed_vec_kind_p(auto fs) {
+  if (al_is_null(fs)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(fs)) &&
+    al_equal(al_str(al_head(al_head(fs))), "kind") &&
+    al_is_pair(al_tail(al_head(fs))) &&
+    al_truthy([&]() -> AlVal {
+      const auto k = al_str(al_nth(int64_t{1}, al_head(fs)));
+      return (al_equal(k, "i64-vec") ||
+        al_equal(k, "i32-vec") ||
+        al_equal(k, "f64-vec") ||
+        al_equal(k, "f32-vec") ||
+        al_equal(k, "u8-vec"));
+    }())) {
+    return true;
+  } else {
+    return xa_air_dp_packed_vec_kind_p(al_tail(fs));
+  }
+}
+
 /// Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it).
 [[nodiscard]] AlVal xa_air_opt_kb_low_step(auto m, int64_t step) {
   if ((step >= int64_t{65536}) || (!(al_mod(m, al_fx_mul(step, int64_t{2})) == int64_t{0}))) {
@@ -3987,7 +4009,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto k = al_if(al_truthy(vk), [&]() { return xa_air_dp_len_is_fact(fs); }, [&]() { return nullptr; });
     if (!al_is_null(k)) {
       return al_cons(al_sym("imm"), k);
-    } else if (al_truthy(vk) ||
+    } else if (al_truthy(xa_air_dp_packed_vec_kind_p(fs)) ||
       ((al_len(ptr_m) > int64_t{0}) &&
         (al_has(ptr_m, al_cat("s104:", vn)) || al_has(ptr_m, al_cat("s104:", rv))))) {
       const auto ck = al_cat("vl:", rv);

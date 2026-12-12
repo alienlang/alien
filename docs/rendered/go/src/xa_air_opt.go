@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2896,7 +2896,8 @@ func xaAirOptLDpSrngEdgeShl(cinfo any, pol any, valtbl any, ptrM any, srng any) 
 	}
 }
 
-// True when runtime routine `rtn` returns a fixed-length vector with identical subtag and element count as arg 0.
+// True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
+// Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 func xaAirOptDpLenPresRtP(rtn any) any {
 	return (stringp(rtn) &&
 		(alEqual(rtn, "rt_fbip_u8_vec_set") ||
@@ -2920,9 +2921,7 @@ func xaAirOptDpLenPresRtP(rtn any) any {
 			alEqual(rtn, "rt_fbip_i32_vec_set") ||
 			alEqual(rtn, "rt_b_i32_vec_set") ||
 			alEqual(rtn, "rt_fbip_f32_vec_set") ||
-			alEqual(rtn, "rt_b_f32_vec_set") ||
-			alEqual(rtn, "rt_fbip_vec_set") ||
-			alEqual(rtn, "rt_b_vec_set")))
+			alEqual(rtn, "rt_b_f32_vec_set")))
 }
 
 // Resolve `v` through `ref:` in `pm` (returns `v` when absent).
@@ -3068,20 +3067,21 @@ func xaAirPwfJumpTgt(blk any, blkidx any, nargs any) any {
 
 // Fast-store tail `(j-id . p-extra-or-nil)` of site `s`: accepts 1-block `P -> J(v)` or 2-block `P -> P2 -> J(v)`.
 // local
-func xaAirPwfPTail(p any, v any, blocks any, blkidx any, preds any) any {
+func xaAirPwfPTail(p any, v any, blocks any, blkidx any, preds any, irr any) any {
 	jp1 := xaAirPwfJumpTgt(alVecRef(blocks, p), blkidx, 1)
 	if (pairp(jp1) && numberp(alHead(jp1)) && alEqual(xaAirPwfVar(alHead(alTail(jp1))), v)) {
 		return alCons(alHead(jp1), nil)
 	} else {
 		jp0 := xaAirPwfJumpTgt(alVecRef(blocks, p), blkidx, 0)
 		p2 := func() any { if (pairp(jp0) && numberp(alHead(jp0))) { return alHead(jp0) }; return nil }()
-		ep := func() any { if (p2 == nil) { return nil }; return xaAirPwfSolePred(preds, p2) }()
+		ep := func() any { if ((p2 == nil) || alHas(irr, p2)) { return nil }; return xaAirPwfSolePred(preds, p2) }()
 		b2 := func() any { if (pairp(ep) && (nth(0, ep) == p)) { return alVecRef(blocks, p2) }; return nil }()
 		jp2 := func() any { if (b2 == nil) { return nil }; return xaAirPwfJumpTgt(b2, blkidx, 1) }()
 		if (pairp(jp2) &&
 			numberp(alHead(jp2)) &&
 			alEqual(xaAirPwfVar(alHead(alTail(jp2))), v) &&
 			(xaAirBlkParams(b2) == nil) &&
+			(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(b2), "handler")))) &&
 			alTruthy(xaAirPwfChainInstsOkP(xaAirBlkInsts(b2), 0, xaAirVNinsts(xaAirBlkInsts(b2))))) {
 			return alCons(alHead(jp2), p2)
 		} else {
@@ -3092,11 +3092,11 @@ func xaAirPwfPTail(p any, v any, blocks any, blkidx any, preds any) any {
 
 // Join info `(j-id j-param p-extra-or-nil)` of site `s` when `P` (1 or 2 blocks) and `F` join into 2-pred val-param `J`.
 // local
-func xaAirPwfSiteJoin(s any, blocks any, blkidx any, preds any) any {
+func xaAirPwfSiteJoin(s any, blocks any, blkidx any, preds any, irr any) any {
 	p := nth(2, s)
 	f := nth(3, s)
 	v := nth(4, s)
-	pt := xaAirPwfPTail(p, v, blocks, blkidx, preds)
+	pt := xaAirPwfPTail(p, v, blocks, blkidx, preds, irr)
 	jf := xaAirPwfJumpTgt(alVecRef(blocks, f), blkidx, 1)
 	if (pairp(pt) && pairp(jf) && numberp(alHead(jf)) && alEqual(alHead(pt), alHead(jf))) {
 		j := alHead(pt)
@@ -3106,6 +3106,7 @@ func xaAirPwfSiteJoin(s any, blocks any, blkidx any, preds any) any {
 		if ((xaListLen(ps) == 1) &&
 			alEqual(alStr(xaAirVParamType(alHead(ps))), "val") &&
 			(xaListLen(es) == 2) &&
+			(!(alHas(irr, j))) &&
 			(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(jb), "handler"))))) {
 			return []any{j, xaAirVParamName(alHead(ps)), alTail(pt)}
 		} else {
@@ -3118,8 +3119,8 @@ func xaAirPwfSiteJoin(s any, blocks any, blkidx any, preds any) any {
 
 // Next site `(s2 j-in j-out p2-extra-or-nil)` linked after `s` through `J` (and optional `J -> H2`), else nil.
 // local
-func xaAirPwfChainNext(s any, blocks any, blkidx any, preds any, uses any, hsite any) any {
-	jn := xaAirPwfSiteJoin(s, blocks, blkidx, preds)
+func xaAirPwfChainNext(s any, blocks any, blkidx any, preds any, irr any, uses any, hsite any) any {
+	jn := xaAirPwfSiteJoin(s, blocks, blkidx, preds, irr)
 	if (jn == nil) {
 		return nil
 	} else {
@@ -3135,12 +3136,13 @@ func xaAirPwfChainNext(s any, blocks any, blkidx any, preds any, uses any, hsite
 			} else if alTruthy(xaAirPwfChainInstsOkP(ji, 0, jni)) {
 				jt := xaAirPwfJumpTgt(jb, blkidx, 0)
 				t0 := func() any { if pairp(jt) { return alHead(jt) }; return nil }()
-				ep := func() any { if numberp(t0) { return xaAirPwfSolePred(preds, t0) }; return nil }()
+				ep := func() any { if (numberp(t0) && (!(alHas(irr, t0)))) { return xaAirPwfSolePred(preds, t0) }; return nil }()
 				if (numberp(t0) &&
 					(!(alGet(hsite, t0) == nil)) &&
 					pairp(ep) &&
 					(nth(0, ep) == j) &&
-					(xaAirBlkParams(alVecRef(blocks, t0)) == nil)) {
+					(xaAirBlkParams(alVecRef(blocks, t0)) == nil) &&
+					(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(alVecRef(blocks, t0)), "handler"))))) {
 					return t0
 				} else {
 					return nil
@@ -3153,10 +3155,12 @@ func xaAirPwfChainNext(s any, blocks any, blkidx any, preds any, uses any, hsite
 		if ((s2 == nil) ||
 			(h2 == nth(0, s)) ||
 			(!(alEqual(nth(4, s2), vj))) ||
-			(!(alEq(nth(5, s2), nth(5, s))))) {
+			(!(alEq(nth(5, s2), nth(5, s)))) ||
+			alHas(irr, nth(2, s2)) ||
+			alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(alVecRef(blocks, nth(2, s2))), "handler"))) {
 			return nil
 		} else {
-			jn2 := xaAirPwfSiteJoin(s2, blocks, blkidx, preds)
+			jn2 := xaAirPwfSiteJoin(s2, blocks, blkidx, preds, irr)
 			hb2 := alVecRef(blocks, h2)
 			hi2 := xaAirBlkInsts(hb2)
 			hn2 := xaAirVNinsts(hi2)
@@ -3186,20 +3190,21 @@ func xaAirPwfHsiteMap(sites any, m any) any {
 
 // Build edge maps `(next-m . prev-m)` over `sites` keyed by site `h`.
 // local
-func xaAirPwfChainEdges(sites any, blocks any, blkidx any, preds any, uses any, hsite any, nm any, pm any) any {
+func xaAirPwfChainEdges(sites any, blocks any, blkidx any, preds any, irr any, uses any, hsite any, nm any, pm any) any {
 	if (sites == nil) {
 		return alCons(nm, pm)
 	} else {
 		s := alHead(sites)
-		nx := xaAirPwfChainNext(s, blocks, blkidx, preds, uses, hsite)
+		nx := xaAirPwfChainNext(s, blocks, blkidx, preds, irr, uses, hsite)
 		if (nx == nil) {
-			return xaAirPwfChainEdges(alTail(sites), blocks, blkidx, preds, uses, hsite, nm, pm)
+			return xaAirPwfChainEdges(alTail(sites), blocks, blkidx, preds, irr, uses, hsite, nm, pm)
 		} else {
 			return xaAirPwfChainEdges(
 				alTail(sites),
 				blocks,
 				blkidx,
 				preds,
+				irr,
 				uses,
 				hsite,
 				alPut(nm, nth(0, s), nx),
@@ -3283,7 +3288,7 @@ func xaAirPwfChainNoescP(steps any, blocks any, uses any, lu any) any {
 	}
 }
 
-// Clone `insts[i..n)` with fresh `pfc_*` destinations and operand map `sub`, returning `(rev-acc sub fl)`.
+// Clone `insts[i..n)` with fresh `pfc_*` destinations, operand map `sub`, and rewritten `len-of` facts, returning `(rev-acc sub fl)`.
 // local
 func xaAirPwfCloneInsts(insts any, i any, n any, sub any, fl any, acc any) any {
 	if (i >= n) {
@@ -3292,6 +3297,8 @@ func xaAirPwfCloneInsts(insts any, i any, n any, sub any, fl any, acc any) any {
 		ins := xaAirVInstAt(insts, i)
 		ds := xaAirInstDsts(ins)
 		nargs := xaAirOptSubstOps(xaAirInstArgs(ins), sub, nil)
+		fs := xaAirInstFacts(ins)
+		nfs := func() any { if (pairp(fs) && alTruthy(xaAirOptSubstFactsNeedP(fs, sub))) { return xaAirOptSubstFacts(fs, sub, nil) }; return fs }()
 		if (ds == nil) {
 			return xaAirPwfCloneInsts(
 				insts,
@@ -3299,14 +3306,7 @@ func xaAirPwfCloneInsts(insts any, i any, n any, sub any, fl any, acc any) any {
 				n,
 				sub,
 				fl,
-				alCons(xaAirMkInst(
-					nil,
-					xaAirInstOp(ins),
-					nargs,
-					xaAirInstFacts(ins),
-					xaAirInstSrc(ins),
-					xaAirInstAttrs(ins),
-				), acc),
+				alCons(xaAirMkInst(nil, xaAirInstOp(ins), nargs, nfs, xaAirInstSrc(ins), xaAirInstAttrs(ins)), acc),
 			)
 		} else {
 			d0 := alHead(ds)
@@ -3317,7 +3317,7 @@ func xaAirPwfCloneInsts(insts any, i any, n any, sub any, fl any, acc any) any {
 				[]any{[]any{nw, xaAirVDstType(d0)}},
 				xaAirInstOp(ins),
 				nargs,
-				xaAirInstFacts(ins),
+				nfs,
 				xaAirInstSrc(ins),
 				xaAirInstAttrs(ins),
 			)
@@ -3383,24 +3383,24 @@ func xaAirPwfFuseSteps(steps any, blocks any, uses any, v0 any, sub any, fl any,
 
 // Fuse straight-line chains (`>= 3` sites) in `sites` into single check-free fast-path blocks (`(hmap . fl)`).
 // local
-func xaAirPwfFuseLoop(sites any, blocks any, blkidx any, preds any, uses any, nm any, pm any, hmap any, fl any) any {
+func xaAirPwfFuseLoop(sites any, blocks any, blkidx any, preds any, irr any, uses any, nm any, pm any, hmap any, fl any) any {
 	if (sites == nil) {
 		return alCons(hmap, fl)
 	} else {
 		s := alHead(sites)
 		h := nth(0, s)
 		if (alHas(pm, h) || (!(alHas(nm, h)))) {
-			return xaAirPwfFuseLoop(alTail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+			return xaAirPwfFuseLoop(alTail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
 		} else {
 			steps := xaAirPwfChainWalk(s, nm, alPut(map[any]any{}, h, true), nil)
 			if (xaListLen(steps) < 2) {
-				return xaAirPwfFuseLoop(alTail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+				return xaAirPwfFuseLoop(alTail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
 			} else {
 				cbs := xaAirPwfChainBlks(steps, nil)
 				lu := xaAirPwfLocalUses(blocks, cbs, map[any]any{})
-				jn1 := xaAirPwfSiteJoin(s, blocks, blkidx, preds)
+				jn1 := xaAirPwfSiteJoin(s, blocks, blkidx, preds, irr)
 				if ((jn1 == nil) || (!(alTruthy(xaAirPwfChainNoescP(steps, blocks, uses, lu))))) {
-					return xaAirPwfFuseLoop(alTail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+					return xaAirPwfFuseLoop(alTail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
 				} else {
 					p1 := func() any { if (nth(2, jn1) == nil) { return nth(2, s) }; return nth(2, jn1) }()
 					pb1 := alVecRef(blocks, p1)
@@ -3424,7 +3424,7 @@ func xaAirPwfFuseLoop(sites any, blocks any, blkidx any, preds any, uses any, nm
 						xaAirBlkAttrs(pb1),
 					)
 					hm1 := alPut(xaAirPwfColdIds(cbs, blocks, hmap), p1, np1)
-					return xaAirPwfFuseLoop(alTail(sites), blocks, blkidx, preds, uses, nm, pm, hm1, nth(1, fr))
+					return xaAirPwfFuseLoop(alTail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hm1, nth(1, fr))
 				}
 			}
 		}
@@ -3433,9 +3433,9 @@ func xaAirPwfFuseLoop(sites any, blocks any, blkidx any, preds any, uses any, nm
 
 // Fuse straight-line chains of `>= 3` inline FBIP updates on one container into a single check-free fast block
 // (slow path falls through the untouched original chain, marked `"pwf-cold"`). Returns `fn` unchanged if none match.
-func xaAirPwfFuseChains(fn any, blocks any, nb any, blkidx any, preds any, uses any, sites any) any {
+func xaAirPwfFuseChains(fn any, blocks any, nb any, blkidx any, preds any, irr any, uses any, sites any) any {
 	hsite := xaAirPwfHsiteMap(sites, map[any]any{})
-	ep := xaAirPwfChainEdges(sites, blocks, blkidx, preds, uses, hsite, map[any]any{}, map[any]any{})
+	ep := xaAirPwfChainEdges(sites, blocks, blkidx, preds, irr, uses, hsite, map[any]any{}, map[any]any{})
 	if (alLen(alHead(ep)) == 0) {
 		return fn
 	} else {
@@ -3444,6 +3444,7 @@ func xaAirPwfFuseChains(fn any, blocks any, nb any, blkidx any, preds any, uses 
 			blocks,
 			blkidx,
 			preds,
+			irr,
 			uses,
 			alHead(ep),
 			alTail(ep),
@@ -4197,6 +4198,229 @@ func xaAirOptLicmSinkSelftest() any {
 			},
 			nil,
 		)
+	}
+}
+
+// Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`).
+func xaAirPwfRoRtOkP(rtn any) any {
+	return alAnd(
+		stringp(rtn),
+		func() any {
+			return alOr(
+				stringEqAt(rtn, 0, "rt_err_"),
+				func() any {
+					return alOr(
+						stringEqAt(rtn, 0, "rt_prim_oob"),
+						func() any {
+							return alOr(
+								stringEqAt(rtn, 0, "rt_w1d_err_"),
+								func() any {
+									return (alEqual(rtn, "rt_sb_stack_err") ||
+										alEqual(rtn, "rt_b_u8_vec_ref") ||
+										alEqual(rtn, "rt_b_i32_vec_ref") ||
+										alEqual(rtn, "rt_b_u8_vec_u16_at") ||
+										alEqual(rtn, "rt_b_u8_vec_u32_at") ||
+										alEqual(rtn, "rt_b_u8_vec_u56_at") ||
+										alEqual(rtn, "rt_b_u8_vec_len") ||
+										alEqual(rtn, "rt_b_i32_vec_len") ||
+										alEqual(rtn, "rt_b_i64_vec_len") ||
+										alEqual(rtn, "rt_b_f64_vec_len") ||
+										alEqual(rtn, "rt_b_f32_vec_len"))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+func xaAirPwfRoScanInsts(insts any, i any, n any, cs any) any {
+	if (i >= n) {
+		return alCons(true, cs)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := xaAirPwfOp(ins)
+		args := xaAirInstArgs(ins)
+		if (alTruthy(xaAirPwfSafeOpP(op)) && (!(alEqual(op, "l.store"))) && (!(alEqual(op, "l.storex")))) {
+			return xaAirPwfRoScanInsts(insts, alWrap((i + 1)), n, cs)
+		} else if (alEqual(op, "call.rt") && pairp(args) && alTruthy(xaAirPwfRoRtOkP(xaAirVCalleeName(args)))) {
+			return xaAirPwfRoScanInsts(insts, alWrap((i + 1)), n, cs)
+		} else if (alEqual(op, "call") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+			return xaAirPwfRoScanInsts(insts, alWrap((i + 1)), n, alCons(alStr(xaAirVOpArg1(alHead(args))), cs))
+		} else {
+			return alCons(nil, nil)
+		}
+	}
+}
+
+// Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+func xaAirPwfRoScanBlks(blocks any, b any, nb any, cs any) any {
+	if (b >= nb) {
+		return alCons(true, cs)
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
+		targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+		if alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) {
+			return alCons(nil, nil)
+		} else {
+			ir := xaAirPwfRoScanInsts(xaAirBlkInsts(blk), 0, xaAirVNinsts(xaAirBlkInsts(blk)), cs)
+			if (!alTruthy(alHead(ir))) {
+				return alCons(nil, nil)
+			} else if (alEqual(top, "jump") ||
+				alEqual(top, "br") ||
+				alEqual(top, "switch") ||
+				alEqual(top, "ret") ||
+				alEqual(top, "trap") ||
+				alEqual(top, "unreachable")) {
+				return xaAirPwfRoScanBlks(blocks, alWrap((b + 1)), nb, alTail(ir))
+			} else if (alEqual(top, "tailcall") && pairp(targs) && alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) {
+				return xaAirPwfRoScanBlks(
+					blocks,
+					alWrap((b + 1)),
+					nb,
+					alCons(alStr(xaAirVOpArg1(alHead(targs))), alTail(ir)),
+				)
+			} else {
+				return alCons(nil, nil)
+			}
+		}
+	}
+}
+
+// Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`).
+func xaAirPwfRoCands(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
+		ok0 := ((nb > 0) && (!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "acr-preempt")))))
+		sr := func() any { if alTruthy(ok0) { return xaAirPwfRoScanBlks(blks, 0, nb, nil) }; return alCons(nil, nil) }()
+		return xaAirPwfRoCands(
+			alTail(fns),
+			func() any { if alTruthy(alHead(sr)) { return alPut(acc, alStr(xaAirFnName(fn)), alTail(sr)) }; return acc }(),
+		)
+	}
+}
+
+// True when every callee name in `cs` is present in candidate map `m`.
+func xaAirPwfRoCsInP(cs any, m any) any {
+	if (cs == nil) {
+		return true
+	} else if (!(alHas(m, alHead(cs)))) {
+		return nil
+	} else {
+		return xaAirPwfRoCsInP(alTail(cs), m)
+	}
+}
+
+// Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`.
+func xaAirPwfRoPrune(ks any, m any, chg any) any {
+	if (ks == nil) {
+		return alCons(m, chg)
+	} else {
+		nm := alHead(ks)
+		if alTruthy(xaAirPwfRoCsInP(alGet(m, nm), m)) {
+			return xaAirPwfRoPrune(alTail(ks), m, chg)
+		} else {
+			return xaAirPwfRoPrune(alTail(ks), alDel(m, nm), true)
+		}
+	}
+}
+
+// Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions.
+func xaAirPwfRoFnsGfp(fns any) any {
+	return xaAirPwfRoGfpLoop(xaAirPwfRoCands(fns, map[any]any{}), 16)
+}
+
+// Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed).
+func xaAirPwfRoGfpLoop(m any, rounds any) any {
+	if (rounds <= 0) {
+		return map[any]any{}
+	} else {
+		pr := xaAirPwfRoPrune(mapKeys(m), m, nil)
+		if alTruthy(alTail(pr)) {
+			return xaAirPwfRoGfpLoop(alHead(pr), alWrap((rounds - 1)))
+		} else {
+			return alHead(pr)
+		}
+	}
+}
+
+// Record caller `vps` param indices passed into any required `cplist` slot of a single call's `cargs`.
+func xaAirPtwMarkCargs(cplist any, cargs any, vps any, used any) any {
+	if (cplist == nil) {
+		return used
+	} else {
+		ca := nth(alHead(alHead(cplist)), cargs)
+		cv := func() any { if (ca == nil) { return nil }; return xaAirPwfVar(ca) }()
+		return xaAirPtwMarkCargs(alTail(cplist), cargs, vps, xaAirPtwMarkVp(vps, cv, used))
+	}
+}
+
+// Mark matching `(pidx . pnm)` entry in `vps` when `cv` equals `pnm`.
+func xaAirPtwMarkVp(vps any, cv any, used any) any {
+	if ((vps == nil) || (cv == nil)) {
+		return used
+	} else if alEqual(alTail(alHead(vps)), cv) {
+		return alPut(used, alHead(alHead(vps)), true)
+	} else {
+		return xaAirPtwMarkVp(alTail(vps), cv, used)
+	}
+}
+
+// Collect caller `vps` param indices forwarded to any candidate callee's required `plist` slots.
+func xaAirPtwCallerUsed(cs any, cands any, vps any, used any) any {
+	if (cs == nil) {
+		return used
+	} else {
+		c := alHead(cs)
+		cr := alGet(cands, alHead(alTail(c)))
+		return xaAirPtwCallerUsed(
+			alTail(cs),
+			cands,
+			vps,
+			func() any { if (cr == nil) { return used }; return xaAirPtwMarkCargs(alVecRef(cr, 1), alTail(alTail(c)), vps, used) }(),
+		)
+	}
+}
+
+// Filter `vps` in original parameter order to entries whose index is present in `used`.
+func xaAirPtwFilterVps(vps any, used any, acc any) any {
+	if (vps == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirPtwFilterVps(
+			alTail(vps),
+			used,
+			func() any { if alHas(used, alHead(alHead(vps))) { return alCons(alHead(vps), acc) }; return acc }(),
+		)
+	}
+}
+
+// Infer minimal required writable `plist` for a caller when `sites` is empty, avoiding false checks on read-only params.
+func xaAirPtwInferCallerPl(cs any, cands any, vps any, pl0 any, sites any, nnp any) any {
+	if (pairp(sites) || (!pairp(alTail(vps)))) {
+		if ((nnp > xaListLen(pl0)) && (xaListLen(vps) >= nnp)) {
+			return vps
+		} else {
+			return pl0
+		}
+	} else {
+		sub := xaAirPtwFilterVps(vps, xaAirPtwCallerUsed(cs, cands, vps, map[any]any{}), nil)
+		if pairp(sub) {
+			return sub
+		} else if ((nnp > xaListLen(pl0)) && (xaListLen(vps) >= nnp)) {
+			return vps
+		} else {
+			return pl0
+		}
 	}
 }
 
