@@ -600,6 +600,27 @@
     (assert! (f64< (m/f64-abs (f64- a90a a90b)) 1.0e-6) "90-deg CW/CCW round-joins have symmetric area")
     (assert! (fx> (r/color-a (r/canvas-pixel-at c90a 40 28)) 100) "90-deg round-join fills outer arc")))
 
+;; Builds n alternating solid/linear/radial FillOps to test chunked O(1)-stack px32-fill-ops on Wasm32.
+(def- mk-deep-fill-ops ((n i64) (ed rp/Edges) (cf sc/ClipRect) (stops (list sc/GradStop)) (acc (list sc/FillOp))) -> (list sc/FillOp)
+  (if (fx<= n 0)
+    acc
+    (let ((pt (cond
+                ((fx= (fxmod n 3) 0) (r/paint-solid (r/rgba 25 45 65 96)))
+                ((fx= (fxmod n 3) 1) (r/paint-linear 0.0 0.0 16.0 16.0 stops 'pad))
+                (t (r/paint-radial 8.0 8.0 8.0 8.0 8.0 stops 'pad)))))
+      (mk-deep-fill-ops (fx- n 1) ed cf stops (cons (sc/make-fillop ed 'nonzero pt cf) acc)))))
+
+;; Verifies deep FillOp batching (> 32-op chunk boundary) matches sequential px32-fill-edges bit-for-bit.
+(def- test-fill-ops-deep-batch () -> bool
+  (let* ((ed (ok-edges (r/path-rect (r/path-empty) 2.0 2.0 12.0 12.0) "op-deep"))
+         (cf (sc/clip-full 16 16))
+         (stops (list (r/grad-stop 0.0 (r/rgba 220 40 30 96)) (r/grad-stop 1.0 (r/rgba 30 80 220 96))))
+         (ops (mk-deep-fill-ops 160 ed cf stops nil))
+         (bg (r/rgba 0 0 0 255))
+         (px-batch (sc/px32-fill-ops (sc/px32-make 16 16 bg) 16 16 ops))
+         (px-seq (run-ops-seq ops (sc/px32-make 16 16 bg) 16 16)))
+    (assert! (px32-eq? px-batch px-seq 0 (fx* 16 16)) "px32-fill-ops 160-op chunked batch matches px32-fill-edges")))
+
 ;; Pure zero-capability test entry point; prints deterministic PIXEL_SHA256 and ALL_TESTS_PASSED.
 (def main () -> str
   (let* ((_1 (test-analytic-coverage))
@@ -611,7 +632,8 @@
          (_6 (test-review-correctness))
          (_7 (test-scan-safety))
          (_8 (test-fill-ops-parity))
-         (_9 (test-round-joins)))
+         (_9 (test-round-joins))
+         (_10 (test-fill-ops-deep-batch)))
     (cat "PIXEL_SHA256=" (cat sha " ALL_TESTS_PASSED"))))
 
 ;; Real-world asset test entry point receiving (svg-bytes ttf-bytes) via --file-arg.
