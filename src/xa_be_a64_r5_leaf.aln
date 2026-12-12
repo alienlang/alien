@@ -1355,6 +1355,16 @@
            (vm (if (eq st 'top) (map) st)))
       (xa-be-a64-acse-rw-all bvec (fx+ i 1) nb in-m (xa-be-a64-acse-rw-blk (nth 0 blk) vm acc)))))
 
+;; Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers).
+(def- xa-be-a64-acse-seed-adr (xs lbl-m in-m)
+  (if (null xs)
+    in-m
+    (let* ((ins (car xs)) (op (car ins))
+           (in1 (if (and (or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (has lbl-m (nth 2 ins)))
+                  (put in-m (get lbl-m (nth 2 ins)) (map))
+                  in-m)))
+      (xa-be-a64-acse-seed-adr (cdr xs) lbl-m in1))))
+
 ;; CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
 ;; Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
 (def xa-be-a64-pp-val-cse (xs)
@@ -1364,7 +1374,8 @@
       (let* ((bvec (car sp)) (lbl-m (cdr sp)) (nb (vec-len bvec)))
         (if (or (fx= nb 0) (fx> nb 800))
           xs
-          (let ((in-m (xa-be-a64-acse-solve bvec nb lbl-m (put (map) 0 (map)) 8)))
+          (let* ((in0 (xa-be-a64-acse-seed-adr xs lbl-m (put (map) 0 (map))))
+                 (in-m (xa-be-a64-acse-solve bvec nb lbl-m in0 8)))
             (if (null in-m) xs (xa-be-a64-acse-rw-all bvec 0 nb in-m nil))))))))
 
 ;; Collect referenced branch/address-target labels into a map, or return `nil` if indirect `br` exists.
@@ -1797,6 +1808,9 @@
                    '((lbl "f") (orr-bm 4 31 61 31) (and-r 5 2 4) (and-r 6 3 4) (add-r 0 5 6) (ret))))
          (cse-br (xa-be-a64-pp-val-cse
                    '((lbl "f") (add-i 16 0 11) (br 1) (lbl ".Lj") (add-i 16 0 11) (ret))))
+         (cse-adr (xa-be-a64-pp-val-cse
+                    '((lbl "f") (adr-lbl 16 10) (movz 19 42 0) (bl "rt_b_error")
+                      (movz 19 7 0) (b 10) (lbl 10) (movz 19 7 0) (mov-rr 0 19) (ret))))
          (fp-ok (xa-be-a64-pp-fwd-fp-reloads
                   '((lbl "f") (stur-x 1 29 -24) (cmp-i 2 0) (bcond "eq" ".Le") (ldur-x 1 29 -24) (lbl ".Le") (ret)) -64))
          (fp-alloca (xa-be-a64-pp-fwd-fp-reloads
@@ -1839,6 +1853,7 @@
          (fx= (xa-list-len cse-loop) 13)
          (equal cse-bm '((lbl "f") (orr-bm 4 31 61 31) (and-bm 5 2 61 31) (and-bm 6 3 61 31) (add-r 0 5 6) (ret)))
          (fx= (xa-list-len cse-br) 6)
+         (fx= (xa-list-len cse-adr) 10)
          (equal fp-ok '((lbl "f") (stur-x 1 29 -24) (cmp-i 2 0) (bcond "eq" ".Le") (lbl ".Le") (ret)))
          (fx= (xa-list-len fp-alloca) 5)
          (fx= (xa-list-len fp-call) 5)
