@@ -4210,7 +4210,6 @@ function xaBeX64OvfCollectDefs(xs, defs) {
 }
 
 /** True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input. */
-// local
 function xaBeX64R11ExtClobberP(tgt, defs) {
   return (
     stringp(tgt) &&
@@ -4743,7 +4742,7 @@ function xaBeX64TcOvfFindSlots(xs, refLbls, wrCnt, badSlot, regM, slotM) {
 
 /** Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`. */
 // local
-function xaBeX64TcOvfRewrite(xs, slotM, defs, acc) {
+function xaBeX64TcOvfRewrite(xs, slotM, lblM, defs, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -4764,14 +4763,15 @@ function xaBeX64TcOvfRewrite(xs, slotM, defs, acc) {
           )
         );
       })()) &&
-      al_truthy(xaBeX64R11DeadAtP(tail(r1), defs)))) {
-      return xaBeX64TcOvfRewrite(tail(r1), slotM, defs, acc);
+      (al_truthy(xaBeX64R11DeadAtP(tail(r1), defs)) ||
+        al_truthy(xaBeX64R11DeadCfgP(tail(r1), lblM, defs))))) {
+      return xaBeX64TcOvfRewrite(tail(r1), slotM, lblM, defs, acc);
     } else if (((op === 3n) && (nth(1n, ins) === 5n) && slotM.has(nth(2n, ins)))) {
-      return xaBeX64TcOvfRewrite(r1, slotM, defs, acc);
+      return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, acc);
     } else if (((op === 2n) && (nth(2n, ins) === 5n) && slotM.has(nth(3n, ins)))) {
-      return xaBeX64TcOvfRewrite(r1, slotM, defs, cons([70n, nth(1n, ins), (slotM.get(nth(3n, ins)) ?? null)], acc));
+      return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, cons([70n, nth(1n, ins), (slotM.get(nth(3n, ins)) ?? null)], acc));
     } else {
-      return xaBeX64TcOvfRewrite(r1, slotM, defs, cons(ins, acc));
+      return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, cons(ins, acc));
     }
   }
 }
@@ -4794,7 +4794,7 @@ function xaBeX64TcOvfLeafFwd(ir) {
         if ((al_len(slotM) === 0n)) {
           return ir;
         } else {
-          return xaBeX64TcOvfRewrite(ir, slotM, defs, null);
+          return xaBeX64TcOvfRewrite(ir, slotM, xaBeX64TcOvfLblTails(ir), defs, null);
         }
       }
     }

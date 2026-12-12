@@ -1785,7 +1785,7 @@ fn xa_air_opt_st_w9a_unknown_no_fold_p() -> Val {
 }
 
 /// W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-/// passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+/// passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 // local
 fn xa_air_opt_st_w10b_join_diamond_p() -> Val {
     let src = concat("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) ", "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) ", "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) ", "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) ", "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))");
@@ -1793,8 +1793,12 @@ fn xa_air_opt_st_w10b_join_diamond_p() -> Val {
     let r = (if al_truthy(&(xa_air_err_p(p))) { p } else { xa_air_opt_l_mod(tail(p)) });
     let fn_ = (if al_truthy(&(xa_air_err_p(r))) { None } else { xa_air_opt_st_find_fn(tail(r), "f") });
     if al_truthy(&(fn_)) {
-        if (xa_air_opt_st_count_op(fn_, "l.eq") == 1) {
-            head(xa_air_verify_mod_opts(tail(r), true))
+        if (xa_air_opt_st_count_op(fn_, "l.eq") == 0) {
+            if (xa_air_fn_blocks(fn_).len() == 1) {
+                head(xa_air_verify_mod_opts(tail(r), true))
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -2374,7 +2378,8 @@ fn xa_air_opt_st_w6c_checks() -> Val {
             (xa_air_opt_st_br_arm_target(fn_ok, "pa", 2) == "pos")
         } else {
             None
-        }, "w6c-jt-param-ok-threaded")
+        }, "w6c-jt-param-ok-threaded"),
+        xa_air_opt_st_r1_brs_check()
     ]
 }
 

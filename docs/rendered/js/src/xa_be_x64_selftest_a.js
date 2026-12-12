@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 57 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 58 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1445,9 +1445,66 @@ function xaBeX64SteadySelftest(cmod0) {
     return sym("stub-hoist-sete-narrow");
   } else if ((!al_truthy(xtOk))) {
     return sym("fix-ext-jcc-stripped-frame");
+  } else if ((!al_truthy(xaBeX64SteadyOvfR11OkP()))) {
+    return sym("tc-ovf-r11-dead-cfg");
   } else {
     return true;
   }
+}
+
+/**
+ * Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
+ * and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
+ */
+// local
+function xaBeX64SteadyOvfR11OkP() {
+  const irDead = [
+    [0n, "xfn_d"],
+    [70n, 11n, 600n],
+    [3n, 5n, -96n, 11n],
+    [150n, 200n, 0n],
+    [29n, 7n, 7n],
+    [5n, "ne", ".Lt"],
+    [2n, 0n, 5n, -96n],
+    [21n],
+    [0n, ".Lt"],
+    [1n, 6n, 7n],
+    [9n, "rt_err_i64_val"]
+  ];
+  const outDead = xaBeX64TcOvfLeafFwd(irDead);
+  const irLive = [
+    [0n, "xfn_l"],
+    [70n, 11n, 600n],
+    [3n, 5n, -96n, 11n],
+    [150n, 200n, 0n],
+    [29n, 7n, 7n],
+    [5n, "ne", ".Lt"],
+    [2n, 0n, 5n, -96n],
+    [21n],
+    [0n, ".Lt"],
+    [1n, 0n, 11n],
+    [21n]
+  ];
+  const outLive = xaBeX64TcOvfLeafFwd(irLive);
+  const irBsr = [[0n, "xfn_b"], [70n, 11n, 600n], [3n, 5n, -96n, 11n], [78n, 11n, 7n], [1n, 0n, 11n], [21n]];
+  const outBsr = xaBeX64TcOvfLeafFwd(irBsr);
+  return (
+    (!(al_truthy(xaBeX64IrHasExactOpP(outDead, [70n, 11n, 600n]))))
+      ? (
+        al_truthy(xaBeX64IrHasExactOpP(outDead, [70n, 0n, 600n]))
+          ? (
+            al_truthy(xaBeX64IrHasExactOpP(outLive, [70n, 11n, 600n]))
+              ? (
+                al_truthy(xaBeX64IrHasExactOpP(outLive, [70n, 0n, 600n]))
+                  ? xaBeX64IrHasExactOpP(outBsr, [70n, 11n, 600n])
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /**

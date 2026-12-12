@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field/2, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_push_pairs/2, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_push_inside/3, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/4, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/5, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_op_merge/3, xa_gtrec_merge_widen/3, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7, xa_air_ptw_ext_tc_set/4]).
+-export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field/2, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_push_pairs/2, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_push_inside/3, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/4, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/5, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_op_merge/3, xa_gtrec_merge_widen/3, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7, xa_air_ptw_ext_tc_set/4, xa_air_opt_br_select_fn/1, xa_air_opt_st_r1_brs_check/0]).
 
 %% True for a reserved record term name (`" rec:<shape>"`).
 xa_gtrec_name_p(Nm) ->
@@ -1975,6 +1975,642 @@ xa_air_ptw_ext_tc_set(Cands, RoFns, ExtTc, Rounds) ->
                 false -> al_car(Pr)
             end
     end.
+
+%% Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming.
+% local
+% -spec xa_air_brs_taken_insts(any(), integer(), integer(), any()) -> any().
+xa_air_brs_taken_insts(Insts, I, N, Taken) ->
+    case (I >= N) of
+        true -> Taken;
+        false ->
+            Ds = xa_air_inst_dsts(xa_air_v_inst_at(Insts, I)),
+            xa_air_brs_taken_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case (is_list(Ds) andalso Ds =/= []) of
+                    true -> xa_air_brs_taken_params(Ds, Taken);
+                    false -> Taken
+                end
+            )
+    end.
+
+%% Collect all block parameter and instruction destination names across `blocks[i..nb-1]`.
+% local
+% -spec xa_air_brs_taken_blks(any(), integer(), integer(), any()) -> any().
+xa_air_brs_taken_blks(Blocks, I, Nb, Taken) ->
+    case (I >= Nb) of
+        true -> Taken;
+        false ->
+            Blk = al_at(Blocks, I),
+            T1 = xa_air_brs_taken_params(xa_air_blk_params(Blk), Taken),
+            Insts = xa_air_blk_insts(Blk),
+            xa_air_brs_taken_blks(
+                Blocks,
+                al_wrap((I + 1)),
+                Nb,
+                xa_air_brs_taken_insts(Insts, 0, xa_air_v_ninsts(Insts), T1)
+            )
+    end.
+
+%% Insert block parameter names into `taken`.
+% local
+xa_air_brs_taken_params(Ps, Taken) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Taken;
+        false -> xa_air_brs_taken_params(al_cdr(Ps), al_put(Taken, xa_air_v_dst_name(al_car(Ps)), true))
+    end.
+
+%% Build a map from block name to block vector for `blocks[i..nb-1]`.
+% local
+% -spec xa_air_brs_blk_map(any(), integer(), integer(), any()) -> any().
+xa_air_brs_blk_map(Blocks, I, Nb, M) ->
+    case (I >= Nb) of
+        true -> M;
+        false ->
+            Blk = al_at(Blocks, I),
+            xa_air_brs_blk_map(Blocks, al_wrap((I + 1)), Nb, al_put(M, xa_air_blk_name(Blk), Blk))
+    end.
+
+%% Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`.
+% local
+% -spec xa_air_brs_fresh(integer(), any()) -> any().
+xa_air_brs_fresh(K, Taken) ->
+    Nm = ("brc_" ++ al_str(K)),
+    case maps:is_key(Nm, Taken) of
+        true -> xa_air_brs_fresh(al_wrap((K + 1)), Taken);
+        false -> [Nm, al_wrap((K + 1)), al_put(Taken, Nm, true)]
+    end.
+
+%% True when `op` is a valid typed operand for an `l.select` arm of type `ty` (`val` or `i64`).
+% local
+xa_air_brs_arm_ok_p(Op, Ty) ->
+    Tag = xa_air_v_op_tag(Op),
+    case (Tag =:= var) of
+        true -> true;
+        false -> case (Ty =:= "i64") of
+            true -> (Tag =:= 'imm-i');
+            false -> case (Ty =:= "val") of
+                true -> ((Tag =:= 'imm-nil') orelse (Tag =:= 'imm-t'));
+                false -> nil
+            end
+        end
+    end.
+
+%% True when `ins` is a pure zero-effect scalar `h.const` (`(i N)`, `nil`, or `t`) safe to hoist into a dominating `br`.
+% local
+xa_air_brs_simple_const_p(Ins) ->
+    Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
+    Dsts = xa_air_inst_dsts(Ins),
+    Args = xa_air_inst_args(Ins),
+    case (Op =:= "h.const") of
+        true ->
+            case al_null(xa_air_inst_attrs(Ins)) of
+                true ->
+                    case (is_list(Dsts) andalso Dsts =/= []) of
+                        true ->
+                            case al_null(al_cdr(Dsts)) of
+                                true ->
+                                    case (is_list(Args) andalso Args =/= []) of
+                                        true ->
+                                            case al_null(al_cdr(Args)) of
+                                                true ->
+                                                    begin
+                                                        Tag = xa_air_v_op_tag(al_car(Args)),
+                                                        ((Tag =:= 'imm-i') orelse (Tag =:= 'imm-nil') orelse (Tag =:= 'imm-t'))
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Replace occurrences of `(var old-nm)` with `(var new-nm)` across jump argument list `args`.
+% local
+xa_air_brs_subst_args(Args, OldNm, NewNm, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Args),
+            xa_air_brs_subst_args(
+                al_cdr(Args),
+                OldNm,
+                NewNm,
+                al_cons(case (al_truthy(xa_air_opt_licm_var_p(A)) andalso (xa_air_v_op_arg1(A) =:= OldNm)) of
+                    true -> [var, NewNm];
+                    false -> A
+                end, Acc)
+            )
+    end.
+
+%% Count occurrences of `(var nm)` inside operand list `ops` (Stage-0 tail-only worklist).
+% local
+% -spec xa_air_brs_count_in_ops(any(), any(), integer()) -> integer().
+xa_air_brs_count_in_ops(Ops, Nm, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            A = al_car(Ops),
+            T0 = xa_air_v_op_tag(A),
+            case ((T0 =:= var) andalso (xa_air_v_op_arg1(A) =:= Nm)) of
+                true -> xa_air_brs_count_in_ops(al_cdr(Ops), Nm, al_wrap((Acc + 1)));
+                false -> case (T0 =:= 'blk-ref') of
+                    true -> xa_air_brs_count_in_ops(xa_append_fast(al_nth(2, A), al_cdr(Ops)), Nm, Acc);
+                    false -> case (T0 =:= 'sw-arm') of
+                        true -> xa_air_brs_count_in_ops(al_cons(al_nth(2, A), al_cdr(Ops)), Nm, Acc);
+                        false -> xa_air_brs_count_in_ops(al_cdr(Ops), Nm, Acc)
+                    end
+                end
+            end
+    end.
+
+%% Accumulate total SSA variable use counts across operand list `ops` into `uses-m` (Stage-0 tail-only worklist).
+% local
+xa_air_brs_add_uses_ops(Ops, UsesM) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> UsesM;
+        false ->
+            A = al_car(Ops),
+            T0 = xa_air_v_op_tag(A),
+            case (T0 =:= var) of
+                true -> Nm = xa_air_v_op_arg1(A),
+                C = maps:get(Nm, UsesM, nil),
+                xa_air_brs_add_uses_ops(
+                    al_cdr(Ops),
+                    al_put(UsesM, Nm, case (C =:= nil orelse C =:= []) of
+                        true -> 1;
+                        false -> al_wrap((C + 1))
+                    end)
+                );
+                false -> case (T0 =:= 'blk-ref') of
+                    true -> xa_air_brs_add_uses_ops(xa_append_fast(al_nth(2, A), al_cdr(Ops)), UsesM);
+                    false -> case (T0 =:= 'sw-arm') of
+                        true -> xa_air_brs_add_uses_ops(al_cons(al_nth(2, A), al_cdr(Ops)), UsesM);
+                        false -> xa_air_brs_add_uses_ops(al_cdr(Ops), UsesM)
+                    end
+                end
+            end
+    end.
+
+%% Accumulate SSA variable uses across instructions `insts[i..n-1]`.
+% local
+% -spec xa_air_brs_add_uses_insts(any(), integer(), integer(), any()) -> any().
+xa_air_brs_add_uses_insts(Insts, I, N, UsesM) ->
+    case (I >= N) of
+        true -> UsesM;
+        false ->
+            xa_air_brs_add_uses_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                xa_air_brs_add_uses_ops(xa_air_inst_args(xa_air_v_inst_at(Insts, I)), UsesM)
+            )
+    end.
+
+%% Build a function-wide map from SSA variable name to total use count across `blocks[i..nb-1]`.
+% local
+% -spec xa_air_brs_count_uses_blks(any(), integer(), integer(), any()) -> any().
+xa_air_brs_count_uses_blks(Blocks, I, Nb, UsesM) ->
+    case (I >= Nb) of
+        true -> UsesM;
+        false ->
+            Blk = al_at(Blocks, I),
+            Insts = xa_air_blk_insts(Blk),
+            U1 = xa_air_brs_add_uses_insts(Insts, 0, xa_air_v_ninsts(Insts), UsesM),
+            Tm = xa_air_blk_term(Blk),
+            xa_air_brs_count_uses_blks(
+                Blocks,
+                al_wrap((I + 1)),
+                Nb,
+                case (Tm =:= nil orelse Tm =:= []) of
+                    true -> U1;
+                    false -> xa_air_brs_add_uses_ops(xa_air_term_args(Tm), U1)
+                end
+            )
+    end.
+
+%% Resolve branch target `bref` through at most one 0-param non-handler empty or 1-const `(jump J ...)` block,
+%% refusing to bypass any 1-const block whose defined SSA value is referenced outside its own jump args.
+%% Returns `(target-name hoisted-insts jump-args k1 taken1)`.
+% local
+% -spec xa_air_brs_resolve_arm(any(), any(), any(), any(), integer(), any()) -> any().
+xa_air_brs_resolve_arm(Bref, BlkName, Bmap, UsesM, K, Taken) ->
+    Tgt = al_nth(1, Bref),
+    Args = al_nth(2, Bref),
+    B = case ((Args =:= nil orelse Args =:= []) andalso (not (Tgt =:= BlkName))) of
+        true -> maps:get(Tgt, Bmap, nil);
+        false -> nil
+    end,
+    Tm = case (B =:= nil orelse B =:= []) of
+        true -> nil;
+        false -> xa_air_blk_term(B)
+    end,
+    Tas = case (Tm =:= nil orelse Tm =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Tm)
+    end,
+    case ((not (B =:= nil orelse B =:= [])) andalso
+        al_null(xa_air_blk_params(B)) andalso
+        (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(B), "handler"))) andalso
+        (not (Tm =:= nil orelse Tm =:= [])) andalso
+        (xa_air_opt_licm_opstr(xa_air_term_op(Tm)) =:= "jump") andalso
+        (is_list(Tas) andalso Tas =/= []) andalso
+        al_null(al_cdr(Tas)) andalso
+        al_pairp(al_car(Tas)) andalso
+        (al_car(al_car(Tas)) =:= 'blk-ref') andalso
+        (not (al_nth(1, al_car(Tas)) =:= Tgt)) andalso
+        (not (al_nth(1, al_car(Tas)) =:= BlkName))) of
+        true ->
+            Jref = al_car(Tas),
+            Jnm = al_nth(1, Jref),
+            Jargs = al_nth(2, Jref),
+            Insts = xa_air_blk_insts(B),
+            Ni = xa_air_v_ninsts(Insts),
+            case (Ni =:= 0) of
+                true -> [Jnm, nil, Jargs, K, Taken];
+                false -> case ((Ni =:= 1) andalso al_truthy(xa_air_brs_simple_const_p(xa_air_v_inst_at(Insts, 0)))) of
+                    true -> Ins0 = xa_air_v_inst_at(Insts, 0),
+                    D0 = al_car(xa_air_inst_dsts(Ins0)),
+                    OldNm = xa_air_v_dst_name(D0),
+                    TotU = begin
+                        U = maps:get(OldNm, UsesM, nil),
+                        case (U =:= nil orelse U =:= []) of
+                            true -> 0;
+                            false -> U
+                        end
+                    end,
+                    JU = xa_air_brs_count_in_ops(Jargs, OldNm, 0),
+                    case (not (TotU =:= JU)) of
+                        true -> [Tgt, nil, Args, K, Taken];
+                        false ->
+                            Fr = xa_air_brs_fresh(K, Taken),
+                            Nm = al_nth(0, Fr),
+                            Cins = xa_air_mk_inst(
+                                [al_cons(Nm, al_cdr(D0))],
+                                "h.const",
+                                xa_air_inst_args(Ins0),
+                                xa_air_inst_facts(Ins0),
+                                xa_air_inst_src(Ins0),
+                                nil
+                            ),
+                            Nargs = xa_air_brs_subst_args(Jargs, OldNm, Nm, nil),
+                            [Jnm, [Cins], Nargs, al_nth(1, Fr), al_nth(2, Fr)]
+                    end;
+                    false -> [Tgt, nil, Args, K, Taken]
+                end
+            end;
+        false -> [Tgt, nil, Args, K, Taken]
+    end.
+
+%% True when `fs` is a single `fix` fact list (`'(fix)` or `'("fix")`).
+% local
+xa_air_brs_fix_only_p(Fs) ->
+    ((is_list(Fs) andalso Fs =/= []) andalso
+        al_null(al_cdr(Fs)) andalso
+        (al_str(al_car(Fs)) =:= "fix")).
+
+%% True when `op` is a `var` in `fix-m` (freshly hoisted `h.const (i N)` with `fix` fact).
+% local
+xa_air_brs_is_fix_op_p(Op, FixM) ->
+    case al_truthy(xa_air_opt_licm_var_p(Op)) of
+        true ->
+            maps:is_key(xa_air_v_op_arg1(Op), FixM);
+        false -> nil
+    end.
+
+%% Record hoisted `(h.const (i N))` var names into `fix-m` so `l.select` safely preserves `(facts fix)`.
+% local
+xa_air_brs_mark_fix(Cinsts, FixM) ->
+    case (Cinsts =:= nil orelse Cinsts =:= []) of
+        true -> FixM;
+        false ->
+            Ins = al_car(Cinsts),
+            A0 = al_car(xa_air_inst_args(Ins)),
+            Nm = xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins))),
+            xa_air_brs_mark_fix(
+                al_cdr(Cinsts),
+                case ((xa_air_v_op_tag(A0) =:= 'imm-i') andalso
+                    al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(Ins), "fix"))) of
+                    true -> al_put(FixM, Nm, true);
+                    false -> FixM
+                end
+            )
+    end.
+
+%% Match `(tps, targs, fargs)` of a same-target `br cond (T targs) (T fargs)` into `(sels rargs k taken)` or nil.
+% local
+% -spec xa_air_brs_match(any(), any(), any(), any(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_brs_match(CondOp, Tps, Targs, Fargs, Ndiff, K, Taken, FixM, Sels, Rargs) ->
+    case ((Tps =:= nil orelse Tps =:= []) andalso
+        (Targs =:= nil orelse Targs =:= []) andalso
+        (Fargs =:= nil orelse Fargs =:= [])) of
+        true -> [lists:reverse(Sels), lists:reverse(Rargs), K, Taken];
+        false -> case ((Tps =:= nil orelse Tps =:= []) orelse
+            (Targs =:= nil orelse Targs =:= []) orelse
+            (Fargs =:= nil orelse Fargs =:= [])) of
+            true -> nil;
+            false -> case (al_car(Targs) =:= al_car(Fargs)) of
+                true -> xa_air_brs_match(
+                    CondOp,
+                    al_cdr(Tps),
+                    al_cdr(Targs),
+                    al_cdr(Fargs),
+                    Ndiff,
+                    K,
+                    Taken,
+                    FixM,
+                    Sels,
+                    al_cons(al_car(Targs), Rargs)
+                );
+                false -> case (Ndiff >= 2) of
+                    true -> nil;
+                    false -> P = al_car(Tps),
+                    Ty = xa_air_opt_licm_opstr(al_nth(1, P)),
+                    Pfs = case (xa_list_len(P) >= 3) of
+                        true -> al_nth(2, P);
+                        false -> nil
+                    end,
+                    Ta = al_car(Targs),
+                    Fa = al_car(Fargs),
+                    BothFix = case (Ty =:= "val") of
+                        true ->
+                            case al_truthy(xa_air_brs_is_fix_op_p(Ta, FixM)) of
+                                true ->
+                                    xa_air_brs_is_fix_op_p(Fa, FixM);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    FactsOk = case (Pfs =:= nil orelse Pfs =:= []) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(BothFix) of true -> xa_air_brs_fix_only_p(Pfs); false -> nil end
+                    end,
+                    case (al_truthy(FactsOk) andalso
+                        ((Ty =:= "val") orelse (Ty =:= "i64")) andalso
+                        al_truthy(xa_air_brs_arm_ok_p(Ta, Ty)) andalso
+                        al_truthy(xa_air_brs_arm_ok_p(Fa, Ty))) of
+                        true ->
+                            Fr = xa_air_brs_fresh(K, Taken),
+                            Nm = al_nth(0, Fr),
+                            Sfs = case al_truthy(BothFix) of
+                                true -> ["fix"];
+                                false -> nil
+                            end,
+                            Ins = xa_air_mk_inst([[Nm, Ty]], "l.select", [CondOp, Ta, Fa], Sfs, nil, nil),
+                            xa_air_brs_match(
+                                CondOp,
+                                al_cdr(Tps),
+                                al_cdr(Targs),
+                                al_cdr(Fargs),
+                                al_wrap((Ndiff + 1)),
+                                al_nth(1, Fr),
+                                al_nth(2, Fr),
+                                FixM,
+                                al_cons(Ins, Sels),
+                                al_cons([var, Nm], Rargs)
+                            );
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Append a small list of `h.const`/`l.select` instructions onto `insts` (vector).
+% local
+xa_air_brs_append_insts(Insts, Extra) ->
+    case (Extra =:= nil orelse Extra =:= []) of
+        true -> Insts;
+        false ->
+            N = xa_air_v_ninsts(Insts),
+            Lst = xa_air_brs_insts_to_list(Insts, 0, N, nil),
+            xa_air_list_to_vec(xa_append_fast(Lst, Extra))
+    end.
+
+%% Convert instruction vector `insts[i..n-1]` into a list.
+% local
+% -spec xa_air_brs_insts_to_list(any(), integer(), integer(), any()) -> any().
+xa_air_brs_insts_to_list(Insts, I, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_brs_insts_to_list(Insts, al_wrap((I + 1)), N, al_cons(xa_air_v_inst_at(Insts, I), Acc))
+    end.
+
+%% Rewrite same-target and 1-const-diamond `(br c T E)` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (J r...))`.
+%% Same-target `(br c T T)` folds directly to `T` without bypassing `T` (preserving SSA defs inside `T`).
+% local
+% -spec xa_air_brs_rewrite_blks(any(), integer(), integer(), any(), any(), integer(), any(), any(), any()) -> any().
+xa_air_brs_rewrite_blks(Blocks, I, Nb, Bmap, UsesM, K, Taken, Acc, Changed) ->
+    case (I >= Nb) of
+        true -> al_cons(Changed, xa_air_list_to_vec(lists:reverse(Acc)));
+        false ->
+            Blk = al_at(Blocks, I),
+            Bnm = xa_air_blk_name(Blk),
+            Term = xa_air_blk_term(Blk),
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            IsBr = case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    case (xa_air_opt_licm_opstr(xa_air_term_op(Term)) =:= "br") of
+                        true ->
+                            case (xa_list_len(Targs) =:= 3) of
+                                true ->
+                                    case al_truthy(xa_air_opt_licm_var_p(al_nth(0, Targs))) of
+                                        true ->
+                                            (al_pairp(al_nth(1, Targs)) andalso
+                                                (al_car(al_nth(1, Targs)) =:= 'blk-ref') andalso
+                                                al_pairp(al_nth(2, Targs)) andalso
+                                                (al_car(al_nth(2, Targs)) =:= 'blk-ref'));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            RawSame = case al_truthy(IsBr) of
+                true ->
+                    (al_nth(1, al_nth(1, Targs)) =:= al_nth(1, al_nth(2, Targs)));
+                false -> nil
+            end,
+            R1 = case (not al_truthy(IsBr)) of
+                true -> nil;
+                false -> case al_truthy(RawSame) of
+                    true -> [al_nth(1, al_nth(1, Targs)), nil, al_nth(2, al_nth(1, Targs)), K, Taken];
+                    false -> xa_air_brs_resolve_arm(al_nth(1, Targs), Bnm, Bmap, UsesM, K, Taken)
+                end
+            end,
+            R2 = case (not al_truthy(IsBr)) of
+                true -> nil;
+                false -> case al_truthy(RawSame) of
+                    true -> [al_nth(1, al_nth(2, Targs)), nil, al_nth(2, al_nth(2, Targs)), K, Taken];
+                    false -> xa_air_brs_resolve_arm(al_nth(2, Targs), Bnm, Bmap, UsesM, al_nth(3, R1), al_nth(4, R1))
+                end
+            end,
+            SameJ = case al_truthy(IsBr) of
+                true ->
+                    ((al_nth(0, R1) =:= al_nth(0, R2)) andalso (not (al_nth(0, R1) =:= Bnm)));
+                false -> nil
+            end,
+            Tblk = case al_truthy(SameJ) of
+                true -> maps:get(al_nth(0, R1), Bmap, nil);
+                false -> nil
+            end,
+            TblkOk = ((not (Tblk =:= nil orelse Tblk =:= [])) andalso
+                (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Tblk), "handler")))),
+            FixM = case (not al_truthy(TblkOk)) of
+                true -> #{};
+                false -> xa_air_brs_mark_fix(al_nth(1, R2), xa_air_brs_mark_fix(al_nth(1, R1), #{}))
+            end,
+            M = case (not al_truthy(TblkOk)) of
+                true -> nil;
+                false ->
+                    xa_air_brs_match(
+                        al_nth(0, Targs),
+                        xa_air_blk_params(Tblk),
+                        al_nth(2, R1),
+                        al_nth(2, R2),
+                        0,
+                        al_nth(3, R2),
+                        al_nth(4, R2),
+                        FixM,
+                        nil,
+                        nil
+                    )
+            end,
+            case (M =:= nil orelse M =:= []) of
+                true ->
+                    xa_air_brs_rewrite_blks(
+                        Blocks,
+                        al_wrap((I + 1)),
+                        Nb,
+                        Bmap,
+                        UsesM,
+                        K,
+                        Taken,
+                        al_cons(Blk, Acc),
+                        Changed
+                    );
+                false ->
+                    Extra = xa_append_fast(al_nth(1, R1), xa_append_fast(al_nth(1, R2), al_nth(0, M))),
+                    Ninsts = xa_air_brs_append_insts(xa_air_blk_insts(Blk), Extra),
+                    Nterm = xa_air_opt_loop_jump(['blk-ref', al_nth(0, R1), al_nth(1, M)]),
+                    Nblk = xa_air_mk_blk(xa_air_blk_id(Blk), Bnm, xa_air_blk_params(Blk), Ninsts, Nterm, xa_air_blk_attrs(Blk)),
+                    xa_air_brs_rewrite_blks(
+                        Blocks,
+                        al_wrap((I + 1)),
+                        Nb,
+                        Bmap,
+                        UsesM,
+                        al_nth(2, M),
+                        al_nth(3, M),
+                        al_cons(Nblk, Acc),
+                        true
+                    )
+            end
+    end.
+
+%% Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
+% local
+% -spec xa_air_brs_has_br_p(any(), integer(), integer()) -> boolean().
+xa_air_brs_has_br_p(Blocks, I, Nb) ->
+    case (I >= Nb) of
+        true -> nil;
+        false ->
+            Tm = xa_air_blk_term(al_at(Blocks, I)),
+            case ((not (Tm =:= nil orelse Tm =:= [])) andalso
+                (xa_air_opt_licm_opstr(xa_air_term_op(Tm)) =:= "br")) of
+                true -> true;
+                false -> xa_air_brs_has_br_p(Blocks, al_wrap((I + 1)), Nb)
+            end
+    end.
+
+%% Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
+% local
+% -spec xa_air_opt_br_select_loop(any(), integer(), any()) -> any().
+xa_air_opt_br_select_loop(Fn, Rem, AnyChg) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = al_len(Blocks),
+    case ((Rem =< 0) orelse (Nb < 2) orelse (not al_truthy(xa_air_brs_has_br_p(Blocks, 0, Nb)))) of
+        true -> al_cons(AnyChg, Fn);
+        false ->
+            Bmap = xa_air_brs_blk_map(Blocks, 0, Nb, #{}),
+            UsesM = xa_air_brs_count_uses_blks(Blocks, 0, Nb, #{}),
+            Taken = xa_air_brs_taken_blks(Blocks, 0, Nb, xa_air_brs_taken_params(xa_air_fn_params(Fn), #{})),
+            Res = xa_air_brs_rewrite_blks(Blocks, 0, Nb, Bmap, UsesM, 0, Taken, nil, nil),
+            case al_truthy(al_car(Res)) of
+                true ->
+                    xa_air_opt_br_select_loop(
+                        xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(Fn, al_cdr(Res))),
+                        al_wrap((Rem - 1)),
+                        true
+                    );
+                false -> al_cons(AnyChg, Fn)
+            end
+    end.
+
+%% Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
+xa_air_opt_br_select_fn(Fn) ->
+    R1 = xa_air_opt_br_select_loop(Fn, 6, nil),
+    case (not al_truthy(al_car(R1))) of
+        true -> al_cdr(R1);
+        false -> al_cdr(xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(al_cdr(R1)), 2, nil))
+    end.
+
+%% Regression test for `xa-air-opt-br-select-fn` 1-const-diamond if-conversion, `(facts fix)` preservation,
+%% and SSA dominance preservation on same-target `(br c arm arm)` where `arm` defines a value used in `join`.
+xa_air_opt_st_r1_brs_check() ->
+    Src = ("(air-module r1_brs_st\n" ++ "  (func f_brs ((b i64)) -> (val)\n" ++ "    (block entry ((b i64)) (= (c b1) (l.eq b (i 0))) (br c thn els))\n" ++ "    (block thn () (= (v1 val) (h.const (i 1000)) (facts fix)) (jump join v1))\n" ++ "    (block els () (= (v2 val) (h.const (i 1800)) (facts fix)) (jump join v2))\n" ++ "    (block join ((r val (fix))) (ret r)))\n" ++ "  (func f_brs_dom ((b i64)) -> (val)\n" ++ "    (block entry ((b i64)) (= (c b1) (l.eq b (i 0))) (br c arm arm))\n" ++ "    (block arm () (= (x val) (h.const (i 1000)) (facts fix)) (jump join))\n" ++ "    (block join () (ret x))))\n"),
+    Pr = xa_air_parse_str(Src),
+    M0 = case al_truthy(xa_air_err_p(Pr)) of
+        true -> nil;
+        false -> al_cdr(Pr)
+    end,
+    Fn0 = case (M0 =:= nil orelse M0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(M0, "f_brs")
+    end,
+    Fn1 = case (Fn0 =:= nil orelse Fn0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_br_select_fn(Fn0)
+    end,
+    Fd0 = case (M0 =:= nil orelse M0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(M0, "f_brs_dom")
+    end,
+    Fd1 = case (Fd0 =:= nil orelse Fd0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_br_select_fn(Fd0)
+    end,
+    M1 = case ((Fn1 =:= nil orelse Fn1 =:= []) orelse (Fd1 =:= nil orelse Fd1 =:= [])) of
+        true -> nil;
+        false -> xa_air_mk_mod(xa_air_mod_name(M0), xa_air_mod_data(M0), [Fn1, Fd1], xa_air_mod_attrs(M0))
+    end,
+    xa_air_opt_st_check(
+        case (not (M1 =:= nil orelse M1 =:= [])) of
+            true ->
+                case al_truthy(al_car(xa_air_verify_mod_opts(M1, true))) of
+                    true ->
+                        ((xa_air_opt_st_count_op(Fn1, "l.select") =:= 1) andalso
+                            (al_len(xa_air_fn_blocks(Fn1)) =:= 1) andalso
+                            (xa_air_opt_st_count_op(Fd1, "h.const") =:= 1));
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        "r1-brs-const-diamond-fix"
+    ).
 
 %% Alien semantics helpers
 
