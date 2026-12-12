@@ -99,10 +99,21 @@
     ((r/Err _) nil)
     ((r/Ok fit) (and (= (d/roffit-iterations fit) 1200) (f64= (f64- (d/roffit-gap fit) (d/roffit-gap fit)) 0.0)))))
 
+;; Verifies 16000-element oscillating 1D TV and 4000-step FISTA stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- tv-and-fista-o1-ok? ((l p/ProxLimits)) -> bool
+  (and
+    (match (p/prox-tv-1d (rof-alt-img (f64-vec-make 16000 0.0) 0 16000) 0.1 l)
+      ((r/Err _) nil)
+      ((r/Ok v) (fx= (f64-vec-len v) 16000)))
+    (match (f/prox-lasso-fixed (f64-vec-from-list (list 1.0 0.5 0.5 1.0))
+             (f64-vec-from-list (list 1.0 2.0)) 2 2 0.1 4000 t l)
+      ((r/Err _) nil)
+      ((r/Ok fit) (= (f/fistafit-iterations fit) 4000)))))
+
 ;; Keep fixtures small to make any allocation from a bogus shape observable as a regression.
 (def main () -> str
   (let* ((l (p/prox-default-limits)) (x (f64-vec-from-list (list 3.0 -2.0 0.75 0.0)))
          (n (campaign 0 712337 l x (f64-vec-make 0 0.0) (f64-vec-make 4 (f64/ 0.0 0.0)) (f64-vec-make 4 (f64/ 1.0 0.0)))))
-    (if (and (fx= n 60000) (overflow-controls x l) (rof-underflow-ok? l) (rof-deep-sweep-ok? l))
+    (if (and (fx= n 60000) (overflow-controls x l) (rof-underflow-ok? l) (rof-deep-sweep-ok? l) (tv-and-fista-o1-ok? l))
       "PROX_EDGE_OK trials=60000 rejected=50000 finite_ok=10000 raises=0 ALL_TESTS_PASSED"
       (cat "PROX_EDGE_FAILED after " (str n) " trials or at fixed controls"))))

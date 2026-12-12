@@ -32,12 +32,17 @@
 (def- fv ((xs (list f64))) -> f64-vec
   (f64-vec-from-list xs))
 
-;; C1: sobol-gray-bit of a negative index returns at once (0) instead of shifting -1 forever.
+;; C1: sobol-gray-bit of a negative index returns 0, and 21-dim 32768-point sobol-sequence stays O(1) Wasm32 stack.
 (def check-c1-gray () -> str
   (progn
     (want (fx= (sb/sobol-gray-bit -1) 0) "sobol-gray-bit -1")
     (want (fx= (sb/sobol-gray-bit -1152921504606846976) 0) "sobol-gray-bit min fixnum")
     (want (fx= (sb/sobol-gray-bit 7) 3) "sobol-gray-bit 7")
+    (match (sb/sobol-sequence 21 0 32768)
+      ((res/Ok v)
+       (want (and (fx= (f64-vec-len v) 688128) (f64= (f64-vec-ref v 0) 0.0) (f64= (f64-vec-ref v 21) 0.5))
+             "sobol 21x32768 O(1)-stack sequence"))
+      ((res/Err e) (error (cat "regression: sobol 21x32768: " e))))
     "c1-gray"))
 
 ;; C1: scale2 with an exponent of +/-10^12 (or any fixnum) finishes with the overflowed or underflowed result.

@@ -46,27 +46,6 @@
     `(let* ((_cand ,id) (_u (f64-vec-ref ,col _cand)))
        (or (f64< _u ,pivot) (and (f64= _u ,pivot) (fx< _cand ,p)))))
 
-  ;; Single self-tail-recursive two-sided partition on a contiguous column (param 0 enables __pwf).
-  (def- partition ((v !i32-vec) (col f64-vec) (lo i64) (hi i64)
-                   (k i64) (p i64) (pivot f64) (i i64) (j i64) (held i64) (budget i64)) -> !i32-vec
-    (cond
-      ((fx= i j)
-       (let (((w !i32-vec) (swap-ids v (fx- hi 1) i)))
-         (cond ((fx< k i) (select-index w col lo i k budget))
-           ((fx> k i) (select-index w col (fx+ i 1) hi k budget))
-           (t w))))
-      ((fx< held 0)
-       (let ((id (i32-vec-ref v i)))
-         (if (before-pivot col id p pivot)
-           (partition v col lo hi k p pivot (fx+ i 1) j -1 budget)
-           (partition v col lo hi k p pivot i (fx- j 1) id budget))))
-      (t
-       (let ((id (i32-vec-ref v j)))
-         (if (before-pivot col id p pivot)
-           (let (((w !i32-vec) (i32-vec-set (i32-vec-set v i id) j held)))
-             (partition w col lo hi k p pivot (fx+ i 1) j -1 budget))
-           (partition v col lo hi k p pivot i (fx- j 1) held budget))))))
-
   ;; Picks the median index of (lo, mid, hi-1) inline to avoid median-of-medians fallbacks.
   (defmacro median3 (col v a b c)
     `(let* ((_va ,a) (_vb ,b) (_vc ,c)
@@ -75,21 +54,43 @@
          (cond ((before-col ,col _ib _ic) _vb) ((before-col ,col _ia _ic) _vc) (t _va))
          (cond ((before-col ,col _ia _ic) _va) ((before-col ,col _ib _ic) _vc) (t _vb)))))
 
+  ;; Strictly self-tail-recursive quickselect+partition loop (p < 0 picks pivot, p >= 0 partitions; O(1) Wasm32 stack).
+  (def- select-go ((v !i32-vec) (col f64-vec) (lo i64) (hi i64) (k i64)
+                   (p i64) (pivot f64) (i i64) (j i64) (held i64) (budget i64)) -> !i32-vec
+    (cond
+      ((fx< p 0)
+       (let ((size (fx- hi lo)))
+         (cond
+           ((fx<= size 5) (sort-five v col lo hi (fx+ lo 1)))
+           ((fx> budget size)
+            (let* ((last (fx- hi 1)) (m (median3 col v lo (fx+ lo (fx/ size 2)) last))
+                   (np (i32-vec-ref v m)))
+              (select-go (swap-ids v m last) col lo hi k np (f64-vec-ref col np) lo last -1 (fx- budget size))))
+           (t (let* ((groups (fx/ (fx+ size 4) 5)) (m (fx+ lo (fx/ groups 2)))
+                     ((w !i32-vec) (group-medians v col lo hi lo))
+                     ((s !i32-vec) (select-go w col lo (fx+ lo groups) m -1 0.0 0 0 -1 0))
+                     (np (i32-vec-ref s m)))
+                (select-go (swap-ids s m (fx- hi 1)) col lo hi k np (f64-vec-ref col np) lo (fx- hi 1) -1 0))))))
+      ((fx= i j)
+       (let (((w !i32-vec) (swap-ids v (fx- hi 1) i)))
+         (cond ((fx< k i) (select-go w col lo i k -1 0.0 0 0 -1 budget))
+           ((fx> k i) (select-go w col (fx+ i 1) hi k -1 0.0 0 0 -1 budget))
+           (t w))))
+      ((fx< held 0)
+       (let ((id (i32-vec-ref v i)))
+         (if (before-pivot col id p pivot)
+           (select-go v col lo hi k p pivot (fx+ i 1) j -1 budget)
+           (select-go v col lo hi k p pivot i (fx- j 1) id budget))))
+      (t
+       (let ((id (i32-vec-ref v j)))
+         (if (before-pivot col id p pivot)
+           (let (((w !i32-vec) (i32-vec-set (i32-vec-set v i id) j held)))
+             (select-go w col lo hi k p pivot (fx+ i 1) j -1 budget))
+           (select-go v col lo hi k p pivot i (fx- j 1) held budget))))))
+
   ;; Uses a median-of-3 pivot until an imbalance budget calls for worst-case linear median of medians.
   (def- select-index ((v !i32-vec) (col f64-vec) (lo i64) (hi i64) (k i64) (budget i64)) -> !i32-vec
-    (let ((size (fx- hi lo)))
-      (cond
-        ((fx<= size 5) (sort-five v col lo hi (fx+ lo 1)))
-        ((fx> budget size)
-         (let* ((last (fx- hi 1)) (m (median3 col v lo (fx+ lo (fx/ size 2)) last))
-                (p (i32-vec-ref v m)))
-           (partition (swap-ids v m last) col lo hi k p (f64-vec-ref col p)
-             lo last -1 (fx- budget size))))
-        (t (let* ((groups (fx/ (fx+ size 4) 5)) (m (fx+ lo (fx/ groups 2)))
-                  ((w !i32-vec) (group-medians v col lo hi lo))
-                  ((s !i32-vec) (select-index w col lo (fx+ lo groups) m 0)) (p (i32-vec-ref s m)))
-             (partition (swap-ids s m (fx- hi 1)) col lo hi k p (f64-vec-ref col p)
-               lo (fx- hi 1) -1 0))))))
+    (select-go v col lo hi k -1 0.0 0 0 -1 budget))
 
   ;; Extracts one column 4-wide into a contiguous L2-resident vector (param 0 enables __pwf).
   (def- extract-col ((v !f64-vec) (x f64-vec) (src i64) (stride i64) (i i64) (rows i64)) -> f64-vec
@@ -347,12 +348,12 @@
             ((fx<= (fx- mid lo) 12) (knn-bucket-8 w x order q lo mid k (fx* lo 8)))
             (t (knn-visit-8 w x order q boxes left lo mid next k)))))))
 
-  ;; A far cut contributes one lower-bound lane during the first axis cycle only (param 0 heap).
-  (def- knn-far ((heap !f64-vec) (x f64-vec) (order i32-vec) (q f64-vec) (boxes f64-vec) (slot i64)
-                 (lo i64) (hi i64) (depth i64) (axis i64) (dim i64) (k i64) (bound f64) (plane f64)) -> !f64-vec
-    (cond ((f64> plane (f64-vec-ref heap 0)) heap)
-      ((fx<= depth dim) (knn-visit heap x order q boxes slot lo hi depth axis dim k (f64+ bound plane)))
-      (t (knn-visit heap x order q boxes slot lo hi depth axis dim k bound))))
+  ;; Inline far-branch pruning for general-dimension kNN traversal (eliminates knn-visit <-> knn-far SCC).
+  (defmacro knn-far (heap x order q boxes slot lo hi depth axis dim k bound plane)
+    `(let (((_hp !f64-vec) ,heap) (_pl ,plane) (_d ,depth) (_dim ,dim) (_bd ,bound))
+       (cond ((f64> _pl (f64-vec-ref _hp 0)) _hp)
+         ((fx<= _d _dim) (knn-visit _hp ,x ,order ,q ,boxes ,slot ,lo ,hi _d ,axis _dim ,k (f64+ _bd _pl)))
+         (t (knn-visit _hp ,x ,order ,q ,boxes ,slot ,lo ,hi _d ,axis _dim ,k _bd)))))
 
   ;; General-dimension traversal with split-plane pruning and leaf-only box check (param 0 heap).
   (def- knn-visit ((heap !f64-vec) (x f64-vec) (order i32-vec) (q f64-vec) (boxes f64-vec) (slot i64)
