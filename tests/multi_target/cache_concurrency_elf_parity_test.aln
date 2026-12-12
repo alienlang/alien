@@ -506,6 +506,61 @@
                      (cat "r2=" (str (vec-ref r-auto2 0)) " o2=" (vec-ref rr-a2 1)))))
     (fx+ f1 f2)))
 
+;; Build `n` private helper + loop-caller definitions to exercise parallel -O2 AIR-H inlining (>= 64 functions).
+(def- mk-par-o2-helpers ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((si (str i)))
+      (mk-par-o2-helpers (fx+ i 1) n
+        (cons (cat "(def- lp_" si " ((x i64)) -> i64 (fx+ (fx* x 3) " si "))\n"
+                   "(def- cl_" si " ((k i64) (a i64)) -> i64 "
+                   "(if (fx<= k 0) a (cl_" si " (fx- k 1) (fx+ a (lp_" si " k)))))\n")
+              acc)))))
+
+;; Build nested `(fx+ ...)` call chain summing `(cl_i 2 i)` across `i..n-1`.
+(def- mk-par-o2-calls ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (mk-par-o2-calls (fx+ i 1) n (cat "(fx+ " acc " (cl_" (str i) " 2 " (str i) "))"))))
+
+;; Verify `xa-air-lpt-partition` handles `nchunks <= 0` / empty / `nw > nfuncs` and parallel -O2 AIR-H inlining is
+;; byte-identical across ALIEN_PAR_WORKERS=1, 4, and 8.
+(def- check-lpt-and-o2-par-determinism ((alien str) (compiler str) (tdir str)) -> i64 (!io !fs !exec !try)
+  (let* ((pdir (sh/path-join tdir "lpt_o2_par"))
+         (_d0 (mk-priv-dir pdir))
+         (r-z (sh/exec-cmd (list compiler "--call" "xa-air-lpt-partition" "--args" "(((5 . a)) 0)") ""))
+         (r-neg (sh/exec-cmd (list compiler "--call" "xa-air-lpt-partition" "--args" "(((5 . a) (3 . b)) -2)") ""))
+         (r-nil (sh/exec-cmd (list compiler "--call" "xa-air-lpt-partition" "--args" "(nil 0)") ""))
+         (r-big (sh/exec-cmd (list compiler "--call" "xa-air-lpt-partition" "--args" "(((5 . a) (9 . b)) 8)") ""))
+         (f1 (report (and (fx= (vec-ref r-z 0) 0) (equal (s/trim (vec-ref r-z 1)) "((a))")
+                          (fx= (vec-ref r-neg 0) 0) (equal (s/trim (vec-ref r-neg 1)) "((a b))")
+                          (fx= (vec-ref r-nil 0) 0) (equal (s/trim (vec-ref r-nil 1)) "nil")
+                          (fx= (vec-ref r-big 0) 0) (equal (s/trim (vec-ref r-big 1)) "((b) (a))"))
+                     "xa-air-lpt-partition clamps nchunks <= 0 and handles empty and nw > nfuncs deterministically"
+                     (cat "z=" (str (vec-ref r-z 0)) "/" (s/trim (vec-ref r-z 1))
+                          " neg=" (str (vec-ref r-neg 0)) "/" (s/trim (vec-ref r-neg 1)))))
+         (src-p (sh/path-join pdir "o2_par.aln"))
+         (src (cat (string-join (mk-par-o2-helpers 0 40 nil) "")
+                   "(def xa-cli-main () -> i64 !io (print (str " (mk-par-o2-calls 0 40 "0") ")) 0)\n"))
+         (_ws (write-file src-p src))
+         (b1 (sh/path-join pdir "b_w1"))
+         (b4 (sh/path-join pdir "b_w4"))
+         (b8 (sh/path-join pdir "b_w8"))
+         (bo1 (sh/path-join pdir "b_o1"))
+         (c1 (sh/exec-cmd (list "/usr/bin/env" "ALIEN_PAR_WORKERS=1" alien "-O2" "--file" src-p "--out-elf" b1) ""))
+         (c4 (sh/exec-cmd (list "/usr/bin/env" "ALIEN_PAR_WORKERS=4" alien "-O2" "--file" src-p "--out-elf" b4) ""))
+         (c8 (sh/exec-cmd (list "/usr/bin/env" "ALIEN_PAR_WORKERS=8" alien "-O2" "--file" src-p "--out-elf" b8) ""))
+         (co1 (sh/exec-cmd (list alien "-O1" "--file" src-p "--out-elf" bo1) ""))
+         (ro1 (if (fx= (vec-ref co1 0) 0) (run-and-read bo1) (vec 1 "")))
+         (ro2 (if (fx= (vec-ref c8 0) 0) (run-and-read b8) (vec 1 "")))
+         (f2 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c4 0) 0)
+                          (fx= (vec-ref c8 0) 0) (fx= (vec-ref co1 0) 0)
+                          (fx= (vec-ref ro1 0) 0) (fx= (vec-ref ro2 0) 0)
+                          (equal (vec-ref ro1 1) (vec-ref ro2 1))
+                          (files-identical-p b1 b4) (files-identical-p b1 b8))
+                     "Parallel -O2 AIR-H inlining is bit-identical across ALIEN_PAR_WORKERS=1/4/8 and matches -O1"
+                     (cat "c=" (str (vec-ref c1 0)) "/" (str (vec-ref c4 0)) "/" (str (vec-ref c8 0))
+                          " o1=" (vec-ref ro1 1) " o2=" (vec-ref ro2 1)))))
+    (fx+ f1 f2)))
+
 ;; Main test entrypoint creating an isolated temp workspace and running all parity, invalidation, and concurrency checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd (sys-getcwd))
@@ -527,10 +582,11 @@
          (f3 (check-xao-filtered-memo-soundness alien tdir))
          (f3b (check-xao-filtered-dynsym-soundness linker compiler tdir))
          (f3c (check-xao-hdr-prelude-and-workers linker compiler tdir))
+         (f3d (check-lpt-and-o2-par-determinism alien compiler tdir))
          (f4 (check-flag-and-compfp-invalidation alien tdir app))
          (f5 (check-parallel-concurrency alien tdir app))
          (_rm (sh/exec-cmd (list "/bin/rm" "-rf" "--" tdir) ""))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f4 f5))))))))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 f5)))))))))
     (if (fx= fails 0)
       (progn (print "ALL cache_concurrency_elf_parity_test CHECKS PASSED!") 0)
       (progn (print (cat "FAILED: " (str fails) " check(s)")) 1))))

@@ -1535,12 +1535,13 @@
     (let ((v0 (i64-vec-ref loads 0)))
       (xa-air-lpt-scan-u witems loads bmap 1 k 0 v0))))
 
-;; Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+;; Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 (def xa-air-lpt-partition (witems nchunks)
   (if (null witems)
     nil
     (let* ((n (xa-list-len witems))
-           (k (if (fx< n nchunks) n nchunks))
+           (nc (if (fx< nchunks 1) 1 nchunks))
+           (k (if (fx< n nc) n nc))
            (sorted (xa-air-wsort-desc witems))
            ((loads !i64-vec) (i64-vec-make k 0))
            ((bmap !map) (map))
