@@ -137,14 +137,15 @@
            ((u !f64-vec) (pair-row x g k d2 o1 xi c1 c2)))
       (if (fx< i1 p) (pair-rows x u f b (fx+ k i1) i1 p o1 d2 w1 w2) u)))
 
-  ;; Four consecutive subjects' packed row with precomputed row deltas d2, d3, d4.
-  (def- quad-row ((x f64-vec) (v !f64-vec) (k i64) (d2 i64) (d3 i64) (d4 i64) (xo i64) (xe i64)
+  ;; Four consecutive subjects' packed row with stride p; left-to-right sum matches split-add bit-for-bit.
+  (def- quad-row ((x f64-vec) (v !f64-vec) (k i64) (p i64) (xo i64) (xe i64)
                   (c1 f64) (c2 f64) (c3 f64) (c4 f64)) -> !f64-vec
-    (let ((s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref v k) (f64* c1 (f64-vec-ref x xo)))
-                               (f64* c2 (f64-vec-ref x (fx+ xo d2))))
-                         (f64* c3 (f64-vec-ref x (fx+ xo d3))))
-                   (f64* c4 (f64-vec-ref x (fx+ xo d4))))))
-      (if (fx< xo xe) (quad-row x (f64-vec-set v k s) (fx+ k 1) d2 d3 d4 (fx+ xo 1) xe c1 c2 c3 c4) (f64-vec-set v k s))))
+    (let* ((p2 (fxshl p 1))
+           (s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref v k) (f64* c1 (f64-vec-ref x xo)))
+                                (f64* c2 (f64-vec-ref x (fx+ xo p))))
+                          (f64* c3 (f64-vec-ref x (fx+ xo p2))))
+                    (f64* c4 (f64-vec-ref x (fx+ xo (fx+ p2 p)))))))
+      (if (fx< xo xe) (quad-row x (f64-vec-set v k s) (fx+ k 1) p (fx+ xo 1) xe c1 c2 c3 c4) (f64-vec-set v k s))))
 
   ;; The four consecutive subjects' rows starting at offset o1 (stride p).
   (def- quad-rows ((x f64-vec) (v !f64-vec) (f i64) (b i64) (k i64) (i i64) (p i64) (o1 i64)
@@ -157,7 +158,7 @@
            ((g !f64-vec) (if (fx< b 0) a
                            (let ((bi (fx+ b i)))
                              (f64-vec-set a bi (f64+ (f64+ (f64+ (f64+ (f64-vec-ref a bi) x1) x2) x3) x4)))))
-           ((u !f64-vec) (quad-row x g k p p2 p3 o1 xi c1 c2 c3 c4)))
+           ((u !f64-vec) (quad-row x g k p o1 xi c1 c2 c3 c4)))
       (if (fx< i1 p) (quad-rows x u f b (fx+ k i1) i1 p o1 w1 w2 w3 w4) u)))
 
   ;; Adds the subject at sorted position i (of sorted-data) to the region at lane r (mass, first and second
@@ -216,11 +217,10 @@
   (defmacro cox-mix (v ra rb i keep)
     `(f64+ (f64-vec-ref ,v (fx+ ,ra ,i)) (f64* ,keep (f64-vec-ref ,v (fx+ ,rb ,i)))))
 
-  ;; Writes the conditional covariate means mixture(1 + j)/den, j < p, of one fraction (risk region at 0, death
-  ;; region at q) to lanes r + 1 + j of the scratch tq, each the quotient the information update divides by.
-  (def- fraction-means ((v &f64-vec) (tq !f64-vec) (q i64) (r i64) (i i64) (e i64) (keep f64) (den f64)) -> !f64-vec
+  ;; Writes conditional covariate means mixture(1 + j) * inv, j < p, to scratch tq using precomputed inv = 1 / den.
+  (def- fraction-means ((v &f64-vec) (tq !f64-vec) (q i64) (r i64) (i i64) (e i64) (keep f64) (inv f64)) -> !f64-vec
     (if (fx>= i e) tq
-      (fraction-means v (f64-vec-set tq (fx+ r i) (f64/ (cox-mix v 0 q i keep) den)) q r (fx+ i 1) e keep den)))
+      (fraction-means v (f64-vec-set tq (fx+ r i) (f64* (cox-mix v 0 q i keep) inv)) q r (fx+ i 1) e keep inv)))
 
   ;; Subtracts w tq[l] from output lane o + l, l in [i, e): the expected score of one fraction whose means sit at
   ;; tq lanes 1..p.
@@ -236,39 +236,41 @@
              (b (if (fx= n 4) (f64- (f64- a (f64-vec-ref tq (fx+ (fxshl q 1) i))) (f64-vec-ref tq (fx+ (fx+ q (fxshl q 1)) i))) a)))
         (fraction-scores-n (f64-vec-set v k b) tq o q n (fx+ i 1) e))))
 
-  ;; Adds w (mixture/den - m_i m_j) of one fraction using packed triangle index table tij (6 GPRs = zero spills).
+  ;; Adds w (mixture * inv - m_i m_j) of one fraction using precomputed inv = 1 / den, matching split-expected-square.
   (def- fraction-info ((v !f64-vec) (tq &f64-vec) (tij i32-vec) (q i64) (e i64) (n i64)
-                       (keep f64) (den f64) (w f64)) -> !f64-vec
+                       (keep f64) (inv f64) (w f64)) -> !f64-vec
     (if (fx>= e n) v
       (let* ((l (fx+ (fx- q n) e)) (idx (fx+ (fxshl q 1) l))
              (pk (i32-vec-ref tij e)) (mi (fxshr pk 16)) (mj (fxand pk 65535))
-             (z (f64- (f64/ (cox-mix v 0 q l keep) den) (f64* (f64-vec-ref tq mi) (f64-vec-ref tq mj)))))
-        (fraction-info (f64-vec-set v idx (f64+ (f64-vec-ref v idx) (f64* w z))) tq tij q (fx+ e 1) n keep den w))))
+             (z (f64- (f64* (cox-mix v 0 q l keep) inv) (f64* (f64-vec-ref tq mi) (f64-vec-ref tq mj)))))
+        (fraction-info (f64-vec-set v idx (f64+ (f64-vec-ref v idx) (f64* w z))) tq tij q (fx+ e 1) n keep inv w))))
 
-  ;; One Efron term (weight one, so the weighted term is the term itself) of the fraction with keep k and den d
-  ;; whose means sit at tq region r, for risk moment rk and death moment dk of lane (mi, mj).
-  (defmacro efron-term (rk dk k d tq r mi mj)
-    `(f64- (f64/ (f64+ ,rk (f64* ,k ,dk)) ,d) (f64* (f64-vec-ref ,tq (fx+ ,r ,mi)) (f64-vec-ref ,tq (fx+ ,r ,mj)))))
+  ;; One Efron term using precomputed reciprocal inv = 1 / d, matching split-expected-square.
+  (defmacro efron-term-inv (rk dk k inv tq r mi mj)
+    `(f64- (f64* (f64+ ,rk (f64* ,k ,dk)) ,inv) (f64* (f64-vec-ref ,tq (fx+ ,r ,mi)) (f64-vec-ref ,tq (fx+ ,r ,mj)))))
 
-  ;; fraction-info of two Efron fractions using packed tij (6 GPRs + 4 XMMs = zero stack spills).
+  ;; Accumulates two Efron fractions using precomputed reciprocals ia, ib.
   (def- fraction-info2 ((v !f64-vec) (tq &f64-vec) (tij i32-vec) (q i64) (e i64) (n i64)
-                        (ka f64) (da f64) (kb f64) (db f64)) -> !f64-vec
+                        (ka f64) (ia f64) (kb f64) (ib f64)) -> !f64-vec
     (if (fx>= e n) v
       (let* ((l (fx+ (fx- q n) e)) (idx (fx+ (fxshl q 1) l)) (r (f64-vec-ref v l)) (d (f64-vec-ref v (fx+ q l)))
              (pk (i32-vec-ref tij e)) (mi (fxshr pk 16)) (mj (fxand pk 65535)))
-        (fraction-info2 (f64-vec-set v idx (f64+ (f64+ (f64-vec-ref v idx) (efron-term r d ka da tq 0 mi mj)) (efron-term r d kb db tq q mi mj)))
-                        tq tij q (fx+ e 1) n ka da kb db))))
+        (fraction-info2 (f64-vec-set v idx (f64+ (f64+ (f64-vec-ref v idx) (efron-term-inv r d ka ia tq 0 mi mj))
+                                                 (efron-term-inv r d kb ib tq q mi mj)))
+                        tq tij q (fx+ e 1) n ka ia kb ib))))
 
-  ;; fraction-info of four Efron fractions using packed tij (6 GPRs + 8 XMMs = zero stack spills).
+  ;; Accumulates four Efron fractions using precomputed reciprocals ia..id, matching split-expected-square.
   (def- fraction-info4 ((v !f64-vec) (tq &f64-vec) (tij i32-vec) (q i64) (e i64) (n i64)
-                        (ka f64) (da f64) (kb f64) (db f64) (kc f64) (dc f64) (kd f64) (dd f64)) -> !f64-vec
+                        (ka f64) (ia f64) (kb f64) (ib f64) (kc f64) (ic f64) (kd f64) (id f64)) -> !f64-vec
     (if (fx>= e n) v
       (let* ((q2 (fxshl q 1)) (q3 (fx+ q q2))
              (l (fx+ (fx- q n) e)) (idx (fx+ q2 l)) (r (f64-vec-ref v l)) (d (f64-vec-ref v (fx+ q l)))
              (pk (i32-vec-ref tij e)) (mi (fxshr pk 16)) (mj (fxand pk 65535))
-             (s (f64+ (f64+ (f64-vec-ref v idx) (efron-term r d ka da tq 0 mi mj)) (efron-term r d kb db tq q mi mj))))
-        (fraction-info4 (f64-vec-set v idx (f64+ (f64+ s (efron-term r d kc dc tq q2 mi mj)) (efron-term r d kd dd tq q3 mi mj)))
-                        tq tij q (fx+ e 1) n ka da kb db kc dc kd dd))))
+             (s (f64+ (f64+ (f64-vec-ref v idx) (efron-term-inv r d ka ia tq 0 mi mj))
+                      (efron-term-inv r d kb ib tq q mi mj))))
+        (fraction-info4 (f64-vec-set v idx (f64+ (f64+ s (efron-term-inv r d kc ic tq q2 mi mj))
+                                                 (efron-term-inv r d kd id tq q3 mi mj)))
+                        tq tij q (fx+ e 1) n ka ia kb ib kc ic kd id))))
 
   ;; The Efron fraction (num - f) / num of fraction f.
   (defmacro keep-of (f num) `(f64/ (f64 (fx- ,num ,f)) (f64 ,num)))
@@ -291,7 +293,7 @@
   (def- efron-means ((v &f64-vec) (tq !f64-vec) (q i64) (e i64) (f i64) (end i64) (num i64) (r i64)) -> !f64-vec
     (if (fx>= f end) tq
       (let ((k (keep-of f num)))
-        (efron-means v (fraction-means v tq q r 1 e k (cox-mix v 0 q 0 k)) q e (fx+ f 1) end num (fx+ r q)))))
+        (efron-means v (fraction-means v tq q r 1 e k (f64/ 1.0 (cox-mix v 0 q 0 k))) q e (fx+ f 1) end num (fx+ r q)))))
 
   ;; Efron fractions i.. of a tie block with de failures (Breslow: one fraction of weight de) on the slab of
   ;; `likelihood`: subtracts w log(den) and the expected score and adds the information, four or two Efron fractions
@@ -308,22 +310,23 @@
       (cond
         ((fx= k 0) (likelihood data eta beg s (merge-death v q 0 q) tq sc efron? q))
         ((fx= k 1)
-         (let* ((w (if efron? 1.0 (f64 de))) (ka (keep-of i num)) (da (cox-mix v 0 q 0 ka))
+         (let* ((w (if efron? 1.0 (f64 de))) (ka (keep-of i num)) (da (cox-mix v 0 q 0 ka)) (inv (f64/ 1.0 da))
                 ((u !f64-vec) (f64-vec-set v o (f64- (f64-vec-ref v o) (f64* w (m/log da)))))
-                ((t1 !f64-vec) (fraction-means u tq q 0 1 p1 ka da))
+                ((t1 !f64-vec) (fraction-means u tq q 0 1 p1 ka inv))
                 ((u1 !f64-vec) (fraction-scores u t1 o 1 p1 w)))
-           (fractions data eta beg s (fraction-info u1 t1 tij q 0 tn ka da w) t1 sc efron? de (fx+ i 1))))
+           (fractions data eta beg s (fraction-info u1 t1 tij q 0 tn ka inv w) t1 sc efron? de (fx+ i 1))))
         (t
          (let* ((end (fx+ i k)) (ka (keep-of i num)) (kb (keep-of (fx+ i 1) num))
                 (kc (keep-of (fx+ i 2) num)) (kd (keep-of (fx+ i 3) num))
-                (da (cox-mix v 0 q 0 ka)) (db (cox-mix v 0 q 0 kb))
-                (dc (if (fx= k 4) (cox-mix v 0 q 0 kc) 1.0)) (dd (if (fx= k 4) (cox-mix v 0 q 0 kd) 1.0))
+                (ia (f64/ 1.0 (cox-mix v 0 q 0 ka))) (ib (f64/ 1.0 (cox-mix v 0 q 0 kb)))
+                (ic (if (fx= k 4) (f64/ 1.0 (cox-mix v 0 q 0 kc)) 0.0))
+                (id (if (fx= k 4) (f64/ 1.0 (cox-mix v 0 q 0 kd)) 0.0))
                 ((u !f64-vec) (efron-logs v q o i end num))
                 ((t1 !f64-vec) (efron-means u tq q p1 i end num 0))
                 ((u1 !f64-vec) (fraction-scores-n u t1 o q k 1 p1)))
            (fractions data eta beg s
-                      (if (fx= k 4) (fraction-info4 u1 t1 tij q 0 tn ka da kb db kc dc kd dd)
-                        (fraction-info2 u1 t1 tij q 0 tn ka da kb db))
+                      (if (fx= k 4) (fraction-info4 u1 t1 tij q 0 tn ka ia kb ib kc ic kd id)
+                        (fraction-info2 u1 t1 tij q 0 tn ka ia kb ib))
                       t1 sc efron? de end))))))
 
   ;; Folds the death region (lane rb) into the risk region (lane 0), lane by lane, and zeroes each death lane it
@@ -400,29 +403,29 @@
                  ((v !f64-vec) (f64-vec-set out 0 (f64+ (f64-vec-ref out 0) x))))
             (split-observed data eta (fx+ i 1) end shift (split-observed-row (coxdata-x data) (fx* id p) 0 p v)))))))
 
-  ;; Updates the lower half of an observed information row with one weighted risk-set covariance.
+  ;; Updates the lower half of an observed information row with one weighted risk-set covariance (inv = 1 / den).
   (def- split-expected-square ((out !f64-vec) (a f64-vec) (b f64-vec) (x f64) (j i64) (last i64) (idx i64)
-                         (keep f64) (den f64) (w f64)) -> !f64-vec
+                         (keep f64) (inv f64) (w f64)) -> !f64-vec
     (if (fx= j last) out
-      (let* ((y (f64/ (mixture a b (fx+ j 1) keep) den))
-             (z (f64- (f64/ (mixture a b idx keep) den) (f64* x y))))
+      (let* ((y (f64* (mixture a b (fx+ j 1) keep) inv))
+             (z (f64- (f64* (mixture a b idx keep) inv) (f64* x y))))
         (split-expected-square (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* w z)))
-          a b x (fx+ j 1) last (fx+ idx 1) keep den w))))
+          a b x (fx+ j 1) last (fx+ idx 1) keep inv w))))
 
-  ;; Subtracts the expected score and adds the information contribution.
-  (def- split-expected-linear ((out !f64-vec) (a f64-vec) (b f64-vec) (i i64) (p i64) (keep f64) (den f64) (w f64)) -> !f64-vec
+  ;; Subtracts the expected score and adds the information contribution using precomputed inv = 1 / den.
+  (def- split-expected-linear ((out !f64-vec) (a f64-vec) (b f64-vec) (i i64) (p i64) (keep f64) (inv f64) (w f64)) -> !f64-vec
     (if (fx= i p) out
-      (let* ((k (fx+ i 1)) (x (f64/ (mixture a b k keep) den))
+      (let* ((k (fx+ i 1)) (x (f64* (mixture a b k keep) inv))
              ((v !f64-vec) (f64-vec-set out k (f64- (f64-vec-ref out k) (f64* w x)))))
-        (split-expected-linear (split-expected-square v a b x 0 k (fx+ (fx+ p 1) (fx* i p)) keep den w)
-          a b k p keep den w))))
+        (split-expected-linear (split-expected-square v a b x 0 k (fx+ (fx+ p 1) (fx* i p)) keep inv w)
+          a b k p keep inv w))))
 
   ;; Accumulates one weighted Breslow denominator or all Efron fractional denominators.
   (def- split-expected ((out !f64-vec) (a f64-vec) (b f64-vec) (p i64) (i i64) (num i64) (w f64)) -> !f64-vec
     (if (fx= i num) out
-      (let* ((keep (f64/ (f64 (fx- num i)) (f64 num))) (den (mixture a b 0 keep))
+      (let* ((keep (f64/ (f64 (fx- num i)) (f64 num))) (den (mixture a b 0 keep)) (inv (f64/ 1.0 den))
              ((v !f64-vec) (f64-vec-set out 0 (f64- (f64-vec-ref out 0) (f64* w (m/log den))))))
-        (split-expected (split-expected-linear v a b 0 p keep den w) a b p (fx+ i 1) num w))))
+        (split-expected (split-expected-linear v a b 0 p keep inv w) a b p (fx+ i 1) num w))))
 
   ;; Split path: maintains a reverse cumulative risk set in O(N*p^2) with separate vectors of 1 + p + p^2 lanes.
   (def- split-likelihood ((data CoxData) (eta f64-vec) (end i64) (shift f64) (ries !f64-vec) (out !f64-vec)
@@ -636,39 +639,46 @@
     (if (fx>= j n) tree
       (fenwick-add (i64-vec-set tree j (fx+ 1 (i64-vec-ref tree j))) (fx+ j (fxand j (fx- 0 j))) n)))
 
-  ;; Adds both prefix counts to lane zero without relinquishing the tree workspace.
-  (def- fenwick-query ((tree !i64-vec) (a i64) (b i64) (sum i64)) -> !i64-vec
-    (cond
-      ((fx> a 0) (let ((u (fx+ sum (i64-vec-ref tree a)))) (fenwick-query tree (fxand a (fx- a 1)) b u)))
-      ((fx> b 0) (let ((u (fx+ sum (i64-vec-ref tree b)))) (fenwick-query tree a (fxand b (fx- b 1)) u)))
-      (t (i64-vec-set tree 0 (fx+ sum (i64-vec-ref tree 0))))))
+  ;; Sums Fenwick prefix counts down to exclusive stop index base without mutating the tree.
+  (def- fenwick-down ((tree &i64-vec) (j i64) (base i64) (sum i64)) -> i64
+    (if (fx<= j base) sum
+      (fenwick-down tree (fxand j (fx- j 1)) base (fx+ sum (i64-vec-ref tree j)))))
+
+  ;; Computes fenwick-sum(k) + fenwick-sum(k - 1) in one read-only pass sharing the common ancestor prefix base = k & (k - 1).
+  (def- fenwick-sum2 ((tree &i64-vec) (k i64)) -> i64
+    (let* ((base (fxand k (fx- k 1)))
+           (tail (fenwick-down tree (fx- k 1) base (i64-vec-ref tree k)))
+           (shared (fenwick-down tree base 0 0)))
+      (fx+ tail (fxshl shared 1))))
 
   ;; Inserts one half of a tie block so only same-time censor/death pairs are eligible.
-  (def- add-pairs ((e i64-vec) (o i64-vec) (ranks i64-vec) (tree !i64-vec) (i i64) (end i64) (status i64)) -> !i64-vec
+  (def- add-pairs ((e i64-vec) (o i64-vec) (ranks i64-vec) (tree !i64-vec) (i i64) (end i64) (status i64) (lanes i64)) -> !i64-vec
     (if (fx= i end) tree
-      (let ((id (i64-vec-ref o i)) (lanes (i64-vec-len tree)))
+      (let ((id (i64-vec-ref o i)))
         (if (fx= (i64-vec-ref e id) status)
-          (add-pairs e o ranks (fenwick-add tree (i64-vec-ref ranks id) lanes) (fx+ i 1) end status)
-          (add-pairs e o ranks tree (fx+ i 1) end status)))))
+          (add-pairs e o ranks (fenwick-add tree (i64-vec-ref ranks id) lanes) (fx+ i 1) end status lanes)
+          (add-pairs e o ranks tree (fx+ i 1) end status lanes)))))
 
-  ;; Counts twice the concordant pairs: strictly lower risk gets 2, tied risk gets 1.
-  (def- query-pairs ((e i64-vec) (o i64-vec) (ranks i64-vec) (tree !i64-vec) (i i64) (end i64)) -> !i64-vec
-    (if (fx= i end) tree
-      (let* ((id (i64-vec-ref o i)) (k (i64-vec-ref ranks id)))
-        (if (fx= (i64-vec-ref e id) 0) (query-pairs e o ranks tree (fx+ i 1) end)
-          (query-pairs e o ranks (fenwick-query tree k (fx- k 1) 0) (fx+ i 1) end)))))
+  ;; Counts twice the concordant pairs over events in [i, end) without mutating the Fenwick tree.
+  (def- query-pairs ((e i64-vec) (o i64-vec) (ranks i64-vec) (tree &i64-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx= i end) acc
+      (let ((id (i64-vec-ref o i)))
+        (if (fx= (i64-vec-ref e id) 0)
+          (query-pairs e o ranks tree (fx+ i 1) end acc)
+          (query-pairs e o ranks tree (fx+ i 1) end (fx+ acc (fenwick-sum2 tree (i64-vec-ref ranks id))))))))
 
   ;; Pairs each failure with future observations and same-time censored rows, in O(n log n).
   (def- concordance ((ts f64-vec) (e i64-vec) (o i64-vec) (ranks i64-vec) (tree !i64-vec)
-                     (end i64) (later i64) (all i64)) -> (r/Result f64 str)
+                     (lanes i64) (end i64) (later i64) (all i64) (conc i64)) -> (r/Result f64 str)
     (if (fx= end 0)
       (if (fx= all 0) (r/Err "survival: no comparable pairs")
-        (let ((c0 (i64-vec-ref tree 0))) (r/Ok (f64/ (f64 (if (fixnump c0) c0 0)) (f64 (fx* 2 all))))))
+        (r/Ok (f64/ (f64 conc) (f64 (fx* 2 all)))))
       (let* ((last (fx- end 1)) (beg (c/block-start ts o last (f64-vec-ref ts (i64-vec-ref o last))))
              (de (failure-count e o beg end 0)) (eligible (fx+ later (fx- (fx- end beg) de)))
-             ((v !i64-vec) (add-pairs e o ranks tree beg end 0))
-             ((w !i64-vec) (query-pairs e o ranks v beg end)))
-        (concordance ts e o ranks (add-pairs e o ranks w beg end 1) beg (fx+ eligible de) (fx+ all (fx* eligible de))))))
+             ((v !i64-vec) (add-pairs e o ranks tree beg end 0 lanes))
+             (hit (query-pairs e o ranks v beg end conc)))
+        (concordance ts e o ranks (add-pairs e o ranks v beg end 1 lanes) lanes beg
+          (fx+ eligible de) (fx+ all (fx* eligible de)) hit))))
 
   ;; Measures Harrell concordance for risk scores (higher means earlier expected failure).
   (def (surv-concordance-index a) ((ts f64-vec) (e i64-vec) (scores f64-vec) (limits a)) -> (r/Result f64 str)
@@ -678,7 +688,7 @@
         (let* ((by-score (c/time-order scores (c/limits-cap limits))) (ranks (score-ranks scores by-score (i64-vec-make size 0) 0 size 0.0 0))
                (lanes (fx+ 1 (i64-vec-ref ranks (i64-vec-ref by-score (fx- size 1))))))
           (if (fx> lanes (c/limits-cap limits)) (r/Err "survival: concordance tree exceeds workspace budget")
-            (concordance ts e (c/time-order ts (c/limits-cap limits)) ranks (i64-vec-make lanes 0) size 0 0))))))
+            (concordance ts e (c/time-order ts (c/limits-cap limits)) ranks (i64-vec-make lanes 0) lanes size 0 0 0))))))
 
   ;; Adds only the weighted first moments needed by the residual sweep.
   (def- first-moment ((x f64-vec) (off i64) (j i64) (p i64) (w f64) (v !f64-vec)) -> !f64-vec
