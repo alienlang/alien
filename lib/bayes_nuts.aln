@@ -1,9 +1,8 @@
 ;;; Multinomial dynamic HMC with Stan-style trajectory doubling and metric windows.
 (module bayes_nuts
-  (import bayes_core :as b)
+  (import bayes_limits :as b)
   (import bayes_diagnostics :as d)
   (import ml.math_pure :as m)
-  (import prop :as rng)
   (import result :as r)
   (export BayesLimits bayes-limits bayes-default-limits BayesDiagnostics bayes-rhat-ess
     NutsOptions NutsChain bayes-nuts-options bayes-nuts-sample bayes-nuts-chains bayes-leapfrog bayes-u-turn?)
@@ -22,31 +21,19 @@
   ;; Inline clamp of a finite value to [lo, hi], mirroring b/clamp without boxing.
   (defmacro clamp (x lo hi) `(let ((x# ,x) (lo# ,lo) (hi# ,hi)) (cond ((f64< x# lo#) lo#) ((f64> x# hi#) hi#) (t x#))))
 
-  ;; Low 32 bits of x*y for 32-bit unsigned halves.
-  (defmacro mul32-lo (x y) `(fxand (fx* ,x ,y) 4294967295))
+  ;; Narrow an already-bounded u64 shift result (< 2^60) to i64 without boxing.
+  (defmacro u64-fix (x) `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
 
-  ;; High 32 bits of x*y < 2^64 for 32-bit unsigned halves.
-  (defmacro mul32-hi (x y)
-    `(let ((x# ,x) (y# ,y))
-       (fx+ (fxshl (fxmulhi x# y#) 28) (fxshr (fxand (fx* x# y#) 1152921504606846975) 32))))
-
-  ;; Inline Stafford-13 finalizer producing the exact top 60 bits of SplitMix64 state (h, l).
+  ;; Inline Stafford-13 finalizer producing the exact top 60 bits of SplitMix64 state (h, l) via native u64 ALU.
   (defmacro sm-mix60-m (h l)
-    `(let* ((h# ,h) (l# ,l)
-            (ah# (fxxor h# (fxshr h# 30)))
-            (al# (fxxor l# (fxor (fxshr l# 30) (fxshl (fxand h# 1073741823) 2))))
-            (bh# (fxand (fx+ (fx+ (mul32-hi al# 484763065) (mul32-lo ah# 484763065)) (mul32-lo al# 3210233709)) 4294967295))
-            (bl# (mul32-lo al# 484763065))
-            (ch# (fxxor bh# (fxshr bh# 27)))
-            (cl# (fxxor bl# (fxor (fxshr bl# 27) (fxshl (fxand bh# 134217727) 5))))
-            (dh# (fxand (fx+ (fx+ (mul32-hi cl# 321982955) (mul32-lo ch# 321982955)) (mul32-lo cl# 2496678331)) 4294967295))
-            (dl# (mul32-lo cl# 321982955))
-            (eh# (fxxor dh# (fxshr dh# 31)))
-            (el# (fxxor dl# (fxor (fxshr dl# 31) (fxshl (fxand dh# 2147483647) 1)))))
-       (fxor (fxshl eh# 28) (fxshr el# 4))))
+    `(let* ((z0# (u64-or (u64-shl ,h 32) ,l))
+            (z1# (u64* (u64-xor z0# (u64-shr z0# 30)) 13787848793156543929))
+            (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931))
+            (z3# (u64-xor z2# (u64-shr z2# 31))))
+       (u64-fix (u64-shr z3# 4))))
 
-  ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits.
-  (defmacro bits-unif-m (b) `(f64- 1.0 (f64/ (f64 (fxshr ,b 7)) 9007199254740992.0)))
+  ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits (exact multiply by 2^-53).
+  (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
 
   ;; True when every lane of v[i..n) is finite; uses a BCE-friendly exit.
   (def- fin-vec? ((v &f64-vec) (i i64) (n i64)) -> bool
@@ -259,22 +246,10 @@
       (kick-drift! (phase-p x) (phase-grad x) q (orbit-metric o) (f64* 0.5 eps) eps 0 n 0.0 (f64-vec-make n 0.0)
         (f64-vec-make n 0.0) x o)))
 
-  ;; Combines subtree masses relative to the larger log peak, fusing rho sum and Stan's three no-turn tests.
-  (def- merge-tree ((old Tree) (new Tree) (left Tree) (right Tree) (v f64-vec)
-                    (rh i64) (rl i64) (outer bool)) -> (values Tree i64 i64)
-    (let* ((a (tree-peak old))
-           (z (tree-peak new))
-           (mo (tree-mass old))
-           (mn (tree-mass new))
-           (gt? (f64> a z))
-           (peak (if gt? a z))
-           (u
-             (cond
-               (gt? mo)
-               ((f64= a z) mo)
-               (t (f64* mo (m/exp (f64- a z))))))
-           (w (if gt? (f64* mn (m/exp (f64- z a))) mn))
-           (mass (f64+ u w))
+  ;; Finishes merging two subtrees with unboxed (peak, u, w) in XMM registers (zero f64 if-join boxing).
+  (def- merge-tree-k ((old Tree) (new Tree) (left Tree) (right Tree) (v f64-vec)
+                      (rh i64) (rl i64) (outer bool) (peak f64) (u f64) (w f64)) -> (values Tree i64 i64)
+    (let* ((mass (f64+ u w))
            (den (if outer u mass))
            (lo1 (fx+ rl 2135587861))
            (nh (fxand (fx+ (fx+ rh 2654435769) (fxshr lo1 32)) 4294967295))
@@ -282,19 +257,28 @@
            (pick (if (or (ge? w den) (f64< (f64* (bits-unif-m (sm-mix60-m nh nl)) den) w))
                    (tree-pick new) (tree-pick old)))
            (n (f64-vec-len v))
-           (rl (tree-rho left))
-           (rr (tree-rho right))
+           (rlo (tree-rho left))
+           (rhi (tree-rho right))
            (lm (phase-p (tree-lo left)))
            (lp (phase-p (tree-hi left)))
            (rm (phase-p (tree-lo right)))
            (rp (phase-p (tree-hi right)))
-           (rho (if (and (eq lm rl) (eq lp rl) (eq rm rr) (eq rp rr))
-                  (rho-turn1! rl rr v (f64-vec-make n 0.0) 0 n 0.0 0.0)
-                  (rho-turn3! rl rr lm lp rm rp v (f64-vec-make n 0.0) 0 n 0.0 0.0 0.0 0.0 0.0 0.0))))
+           (rho (if (and (eq lm rlo) (eq lp rlo) (eq rm rhi) (eq rp rhi))
+                  (rho-turn1! rlo rhi v (f64-vec-make n 0.0) 0 n 0.0 0.0)
+                  (rho-turn3! rlo rhi lm lp rm rp v (f64-vec-make n 0.0) 0 n 0.0 0.0 0.0 0.0 0.0 0.0))))
       (values (make-Tree (tree-lo left) (tree-hi right) pick rho peak mass
                 (f64+ (tree-alpha old) (tree-alpha new)) (fx+ (tree-steps old) (tree-steps new))
                 nil (fx> (f64-vec-len rho) 0))
         nh nl)))
+
+  ;; Combines subtree masses relative to the larger log peak, fusing rho sum and Stan's three no-turn tests.
+  (def- merge-tree ((old Tree) (new Tree) (left Tree) (right Tree) (v f64-vec)
+                    (rh i64) (rl i64) (outer bool)) -> (values Tree i64 i64)
+    (let* ((a (tree-peak old)) (z (tree-peak new)) (mo (tree-mass old)) (mn (tree-mass new)))
+      (cond
+        ((f64> a z) (merge-tree-k old new left right v rh rl outer a mo (f64* mn (m/exp (f64- z a)))))
+        ((f64= a z) (merge-tree-k old new left right v rh rl outer z mo mn))
+        (t (merge-tree-k old new left right v rh rl outer z (f64* mo (m/exp (f64- a z))) mn)))))
 
   ;; Discards a rejected subtree from proposal selection, never from diagnostics.
   (def- reject-tree ((old Tree) (new Tree)) -> Tree
@@ -435,7 +419,7 @@
               (b/store! (phase-q p) (fx* (fx- i warm) n) out)))))))
 
   ;; Begins from a finite gradient and an identity mass matrix.
-  (def- run ((target b/GaussianTarget) (start f64-vec) (o NutsOptions) (seed rng/PropRng)) -> (r/Result NutsChain str)
+  (def- run ((target b/GaussianTarget) (start f64-vec) (o NutsOptions) (seed b/BayesRng)) -> (r/Result NutsChain str)
     (let* ((n (f64-vec-len start)) (w (b/as-fix (nutsoptions-warmup o))) (d (b/as-fix (nutsoptions-draws o)))
            (depth (b/as-fix (nutsoptions-max-tree-depth o))) (eps (nutsoptions-step-size o)))
       (match (evaluate target start (f64-vec-make n 0.0))
@@ -446,7 +430,7 @@
                 (whi (cond ((fx< w 20) w) ((fx>= w 150) (if (fx< wstop 150) wstop 100)) (t wstop)))
                 (ones (f64-vec-make n 1.0)))
            (r/Ok (sample! target x eps ones ones (average-start eps) wlo whi wstop 0
-                   (f64-vec-make (fx* 2 n) 0.0) (rng/proprng-hi seed) (rng/proprng-lo seed)
+                   (f64-vec-make (fx* 2 n) 0.0) (b/bayesrng-hi seed) (b/bayesrng-lo seed)
                    0 w (fx+ w d) depth (nutsoptions-target-accept o) 0 0 0 (f64-vec-make (fx* n d) 0.0))))))))
 
   ;; Runs one chain, using the same index-based seed mapping as the batch API.
@@ -455,7 +439,7 @@
     (if (not (and (fixnump seed) (b/in-range? id 0 33554431) (options? opts) (b/limits? limits)))
       (r/Err "nuts: invalid options, limits, seed or chain id")
       (let (((o NutsOptions) (narrow opts)))
-        (if (bounds? (len start) 1 o (narrow limits)) (run target start o (rng/rng-fold (rng/rng-from-seed (b/as-fix seed)) (b/as-fix id)))
+        (if (bounds? (len start) 1 o (narrow limits)) (run target start o (b/rng-fold (b/rng-from-seed (b/as-fix seed)) (b/as-fix id)))
           (r/Err "nuts: dimension or worst-case work exceeds limit")))))
 
   ;; Validates raw vector elements before making worker jobs or falling into a typed accessor.
@@ -482,10 +466,10 @@
         ((r/Ok x) (collect! xs (fx+ i 1) k (put out i x))))))
 
   ;; Dispatches up to four chains through ordered pmap-vec or the bit-identical serial path.
-  (def- batch ((target b/GaussianTarget) (xs (vec f64-vec)) (o NutsOptions) (s rng/PropRng) (k i64)
+  (def- batch ((target b/GaussianTarget) (xs (vec f64-vec)) (o NutsOptions) (s b/BayesRng) (k i64)
                 (parallel bool)) -> (r/Result (vec NutsChain) str)
     (let* ((js (jobs! xs 0 k (vec-make k (make-Job (at xs 0) 0))))
-           (f (lambda ((j Job)) -> (r/Result NutsChain str) (run target (job-start j) o (rng/rng-fold s (job-id j)))))
+           (f (lambda ((j Job)) -> (r/Result NutsChain str) (run target (job-start j) o (b/rng-fold s (job-id j)))))
            ((missing (r/Result NutsChain str)) (r/Err "nuts: missing worker result"))
            (rs (if parallel (pmap-vec f js) (serial! f js 0 k (vec-make k missing))))
            (empty (f64-vec-make 0 0.0)) ((row NutsChain) (vec empty empty 0.0 0 0 0)))
@@ -500,5 +484,5 @@
         (r/Err "nuts: invalid batch, thread mode, options, limits or seed")
         (let* (((x f64-vec) (narrow (at starts 0))) (n (len x)) ((o NutsOptions) (narrow opts)))
           (if (and (bounds? n k o (narrow limits)) (starts? starts 0 k n))
-            (batch target (narrow starts) o (rng/rng-from-seed (b/as-fix seed)) k (fx= threads 4))
+            (batch target (narrow starts) o (b/rng-from-seed (b/as-fix seed)) k (fx= threads 4))
             (r/Err "nuts: mismatched starts or worst-case work exceeds limit")))))))
