@@ -320,26 +320,30 @@
                        (f64-vec-set p1 i v1) (f64-vec-set p2 i v2)
                        (i64-vec-set s1 i a) (i64-vec-set s2 i b)))))
 
-  ;; Packs all reaction stoichiometries into CSR (stoich-off, stoich-sp, stoich-dv).
-  (def- pack-stoich ((rxns (vec SsaReaction)) (i i64) (m i64) (pos i64)
-                     (off !i64-vec) (sp !i64-vec) (dv !i64-vec)) -> (values i64-vec i64-vec i64-vec)
-    (if (fx= i m)
-      (values (i64-vec-set off m pos) sp dv)
-      (let* ((rx (at rxns i))
-             (rsp (ssareaction-delta-species rx))
-             (rdv (ssareaction-delta-counts rx))
-             (k (i64-vec-len rsp)))
-        (pack-stoich-inner rxns i m pos k rsp rdv 0 (i64-vec-set off i pos) sp dv))))
-
-  ;; Inner stoichiometry element copier keeping !i64-vec buffers linear across the whole network.
+  ;; Self-tail-recursive stoichiometry CSR packer keeping !i64-vec buffers linear (j < 0 starts reaction i; O(1) stack).
   (def- pack-stoich-inner ((rxns (vec SsaReaction)) (i i64) (m i64) (pos i64) (k i64)
                            (rsp i64-vec) (rdv i64-vec) (j i64)
                            (off !i64-vec) (sp !i64-vec) (dv !i64-vec)) -> (values i64-vec i64-vec i64-vec)
-    (if (fx= j k)
-      (pack-stoich rxns (fx+ i 1) m pos off sp dv)
-      (pack-stoich-inner rxns i m (fx+ pos 1) k rsp rdv (fx+ j 1) off
-                         (i64-vec-set sp pos (i64-vec-ref rsp j))
-                         (i64-vec-set dv pos (i64-vec-ref rdv j)))))
+    (cond
+      ((fx< j 0)
+       (if (fx>= i m)
+         (values (i64-vec-set off m pos) sp dv)
+         (let* ((rx (at rxns i))
+                (nrsp (ssareaction-delta-species rx))
+                (nrdv (ssareaction-delta-counts rx)))
+           (pack-stoich-inner rxns i m pos (i64-vec-len nrsp) nrsp nrdv 0 (i64-vec-set off i pos) sp dv))))
+      ((fx= j k)
+       (pack-stoich-inner rxns (fx+ i 1) m pos 0 rsp rdv -1 off sp dv))
+      (t
+       (pack-stoich-inner rxns i m (fx+ pos 1) k rsp rdv (fx+ j 1) off
+                          (i64-vec-set sp pos (i64-vec-ref rsp j))
+                          (i64-vec-set dv pos (i64-vec-ref rdv j))))))
+
+  ;; Packs all reaction stoichiometries into CSR (stoich-off, stoich-sp, stoich-dv) in O(1) Wasm32 stack.
+  (def- pack-stoich ((rxns (vec SsaReaction)) (i i64) (m i64) (pos i64)
+                     (off !i64-vec) (sp !i64-vec) (dv !i64-vec)) -> (values i64-vec i64-vec i64-vec)
+    (let ((emp (i64-vec-make 0 0)))
+      (pack-stoich-inner rxns i m pos 0 emp emp -1 off sp dv)))
 
   ;; Counts how many reactions depend on each species s in [0, ns).
   (def- count-consumers ((s1 i64-vec) (s2 i64-vec) (i i64) (m i64) (deg !i64-vec)) -> !i64-vec
@@ -376,20 +380,16 @@
               (fill-consumers s1 s2 (fx+ i 1) m c1 a1)))
           (fill-consumers s1 s2 (fx+ i 1) m cur adj)))))
 
-  ;; Counts total deduplicated dependency edges across all reactions, enforcing cap before allocation.
-  (def- count-all-deps ((j i64) (m i64) (stoich-off i64-vec) (stoich-sp i64-vec)
-                        (c-off i64-vec) (c-adj i64-vec) (seen !i64-vec) (tot i64) (cap i64)
-                        (dep-off !i64-vec)) -> (values i64 i64-vec)
-    (if (fx= j m)
-      (values tot (i64-vec-set dep-off m tot))
-      (count-deps-step j m (i64-vec-ref stoich-off j) (i64-vec-ref stoich-off (fx+ j 1))
-                       stoich-off stoich-sp c-off c-adj 0 0 seen tot cap (i64-vec-set dep-off j tot) 0)))
-
-  ;; Mutually tail-recursive dependency counter preserving unique seen and dep-off without copying.
+  ;; Self-tail-recursive dependency counter preserving unique seen and dep-off (k < 0 starts reaction j; O(1) stack).
   (def- count-deps-step ((j i64) (m i64) (k i64) (kend i64) (stoich-off i64-vec) (stoich-sp i64-vec)
                          (c-off i64-vec) (c-adj i64-vec) (cidx i64) (cend i64)
                          (seen !i64-vec) (tot i64) (cap i64) (dep-off !i64-vec) (cnt i64)) -> (values i64 i64-vec)
     (cond
+      ((fx< k 0)
+       (if (fx>= j m)
+         (values tot (i64-vec-set dep-off m tot))
+         (count-deps-step j m (i64-vec-ref stoich-off j) (i64-vec-ref stoich-off (fx+ j 1))
+                          stoich-off stoich-sp c-off c-adj 0 0 seen tot cap (i64-vec-set dep-off j tot) 0)))
       ((fx> cnt (fx- cap tot)) (values -1 dep-off))
       ((fx< cidx cend)
        (let ((r (i64-vec-ref c-adj cidx)))
@@ -398,25 +398,28 @@
            (count-deps-step j m k kend stoich-off stoich-sp c-off c-adj (fx+ cidx 1) cend
                             (i64-vec-set seen r (fx+ j 1)) tot cap dep-off (fx+ cnt 1)))))
       ((fx>= k kend)
-       (count-all-deps (fx+ j 1) m stoich-off stoich-sp c-off c-adj seen (fx+ tot cnt) cap dep-off))
+       (count-deps-step (fx+ j 1) m -1 0 stoich-off stoich-sp c-off c-adj 0 0 seen (fx+ tot cnt) cap dep-off 0))
       (t
        (let ((s (i64-vec-ref stoich-sp k)))
          (count-deps-step j m (fx+ k 1) kend stoich-off stoich-sp c-off c-adj
                           (i64-vec-ref c-off s) (i64-vec-ref c-off (fx+ s 1)) seen tot cap dep-off cnt)))))
 
-  ;; Fills deduplicated dependency graph CSR entries into dep-rxn.
-  (def- fill-all-deps ((j i64) (m i64) (stoich-off i64-vec) (stoich-sp i64-vec)
-                       (c-off i64-vec) (c-adj i64-vec) (seen !i64-vec) (pos i64) (dep-rxn !i64-vec)) -> i64-vec
-    (if (fx= j m)
-      dep-rxn
-      (fill-deps-step j m (i64-vec-ref stoich-off j) (i64-vec-ref stoich-off (fx+ j 1))
-                      stoich-off stoich-sp c-off c-adj 0 0 seen pos dep-rxn)))
+  ;; Counts total deduplicated dependency edges across all reactions, enforcing cap before allocation (O(1) stack).
+  (def- count-all-deps ((j i64) (m i64) (stoich-off i64-vec) (stoich-sp i64-vec)
+                        (c-off i64-vec) (c-adj i64-vec) (seen !i64-vec) (tot i64) (cap i64)
+                        (dep-off !i64-vec)) -> (values i64 i64-vec)
+    (count-deps-step j m -1 0 stoich-off stoich-sp c-off c-adj 0 0 seen tot cap dep-off 0))
 
-  ;; Inner dependency writer using generation stamp j + 1 to deduplicate in O(deg).
+  ;; Self-tail-recursive dependency writer using generation stamp j + 1 (k < 0 starts reaction j; O(1) stack).
   (def- fill-deps-step ((j i64) (m i64) (k i64) (kend i64) (stoich-off i64-vec) (stoich-sp i64-vec)
                         (c-off i64-vec) (c-adj i64-vec) (cidx i64) (cend i64)
                         (seen !i64-vec) (pos i64) (dep-rxn !i64-vec)) -> i64-vec
     (cond
+      ((fx< k 0)
+       (if (fx>= j m)
+         dep-rxn
+         (fill-deps-step j m (i64-vec-ref stoich-off j) (i64-vec-ref stoich-off (fx+ j 1))
+                         stoich-off stoich-sp c-off c-adj 0 0 seen pos dep-rxn)))
       ((fx< cidx cend)
        (let ((r (i64-vec-ref c-adj cidx)))
          (if (or (fx= r j) (fx= (i64-vec-ref seen r) (fx+ j 1)))
@@ -424,11 +427,16 @@
            (fill-deps-step j m k kend stoich-off stoich-sp c-off c-adj (fx+ cidx 1) cend
                            (i64-vec-set seen r (fx+ j 1)) (fx+ pos 1) (i64-vec-set dep-rxn pos r)))))
       ((fx>= k kend)
-       (fill-all-deps (fx+ j 1) m stoich-off stoich-sp c-off c-adj seen pos dep-rxn))
+       (fill-deps-step (fx+ j 1) m -1 0 stoich-off stoich-sp c-off c-adj 0 0 seen pos dep-rxn))
       (t
        (let ((s (i64-vec-ref stoich-sp k)))
          (fill-deps-step j m (fx+ k 1) kend stoich-off stoich-sp c-off c-adj
                          (i64-vec-ref c-off s) (i64-vec-ref c-off (fx+ s 1)) seen pos dep-rxn)))))
+
+  ;; Fills deduplicated dependency graph CSR entries into dep-rxn in O(1) Wasm32 stack.
+  (def- fill-all-deps ((j i64) (m i64) (stoich-off i64-vec) (stoich-sp i64-vec)
+                       (c-off i64-vec) (c-adj i64-vec) (seen !i64-vec) (pos i64) (dep-rxn !i64-vec)) -> i64-vec
+    (fill-deps-step j m -1 0 stoich-off stoich-sp c-off c-adj 0 0 seen pos dep-rxn))
 
   ;; Copies an i64-vec into a fresh !i64-vec buffer of length n.
   (def- copy-i64-buf ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
@@ -600,82 +608,81 @@
                 ((fw0 !f64-vec) (f64-vec-make m 0.0)))
            (direct-init-loop net iw1 fw0 0 ns m t-end max-ev))))))
 
-  ;; Mutually tail-recursive propensity sum keeping both iw and fw uniquely owned.
-  (def- direct-sum-step ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (i i64) (ns i64) (m i64)
-                         (a0 f64) (t-cur f64) (t-end f64) (events i64) (max-ev i64)) -> (r/Result SsaResult str)
-    (cond
-      ((fx< i m)
-       (let ((ai (f64-vec-ref fw i)))
-         (direct-sum-step net iw fw (fx+ i 1) ns m (f64+ a0 ai) t-cur t-end events max-ev)))
-      ((not (sde/stoch-finite? a0)) (r/Err "ssa: non-finite total propensity"))
-      ((f64le? a0 0.0)
-       (r/Ok (make-ssaresult (extract-pop iw 0 ns (i64-vec-make ns 0)) t-end events events 0 t nil)))
-      ((fx>= events max-ev)
-       (r/Ok (make-ssaresult (extract-pop iw 0 ns (i64-vec-make ns 0)) t-cur events events 0 nil t)))
-      (t
-       (let* (((w1 !i64-vec) (iw-rng-step! iw ns))
-              (u1 (sde/stoch-xoshiro-u01-pos (i64-vec-ref w1 (fx+ ns 8))))
-              (dt (f64/ (f64- 0.0 (m/log u1)) a0))
-              (t-next (f64+ t-cur dt)))
-         (cond
-           ;; A positive a0 is never absorbing, even when -log(u)/a0 overflows: the next event lies past t-end.
-           ((or (not (sde/stoch-finite? t-next)) (f64> t-next t-end))
-            (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end events events 0 nil nil)))
-           (t
-            (let* (((w2 !i64-vec) (iw-rng-step! w1 ns))
-                   (u2 (sde/stoch-xoshiro-u01 (i64-vec-ref w2 (fx+ ns 8)))))
-              (direct-pick-step net w2 fw 0 ns m (f64* u2 a0) 0.0 0 t-next t-end (fx+ events 1) max-ev))))))))
+  ;; Sums propensities fw[i..m-1] borrowing fw (O(1) stack leaf helper).
+  (def- fw-sum ((fw &f64-vec) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m) acc (fw-sum fw (fx+ i 1) m (f64+ acc (f64-vec-ref fw i)))))
 
-  ;; Mutually tail-recursive reaction selector keeping both iw and fw uniquely owned.
-  (def- direct-pick-step ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (i i64) (ns i64) (m i64)
-                          (target f64) (acc f64) (last-pos i64)
-                          (t-next f64) (t-end f64) (events i64) (max-ev i64)) -> (r/Result SsaResult str)
-    (if (fx= i m)
-      (let ((soff (ssanetwork-stoich-off net)))
-        (direct-apply-step net iw fw last-pos (i64-vec-ref soff last-pos) (i64-vec-ref soff (fx+ last-pos 1))
-                           ns m t-next t-end events max-ev))
+  ;; Selects the first reaction index i in [0, m) where cumulative sum reaches target (borrowing fw).
+  (def- fw-pick ((fw &f64-vec) (i i64) (m i64) (target f64) (acc f64) (last-pos i64)) -> i64
+    (if (fx>= i m)
+      last-pos
       (let* ((ai (f64-vec-ref fw i))
              (nacc (f64+ acc ai))
              (lp (if (f64> ai 0.0) i last-pos)))
         (if (and (f64> ai 0.0) (f64ge? nacc target))
-          (let ((soff (ssanetwork-stoich-off net)))
-            (direct-apply-step net iw fw i (i64-vec-ref soff i) (i64-vec-ref soff (fx+ i 1))
-                               ns m t-next t-end events max-ev))
-          (direct-pick-step net iw fw (fx+ i 1) ns m target nacc lp t-next t-end events max-ev)))))
+          i
+          (fw-pick fw (fx+ i 1) m target nacc lp)))))
 
-  ;; Applies reaction mu stoichiometry and updates mu plus dependent reactions in place.
-  (def- direct-apply-step ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (mu i64) (k i64) (kend i64)
-                           (ns i64) (m i64) (t-cur f64) (t-end f64) (events i64) (max-ev i64)) -> (r/Result SsaResult str)
-    (if (fx= k kend)
-      (let* ((s1 (i64-vec-ref (ssanetwork-r-s1 net) mu))
-             (s2 (i64-vec-ref (ssanetwork-r-s2 net) mu))
-             (x1 (if (fx>= s1 0) (i64-vec-ref iw s1) 0))
-             (x2 (if (fx>= s2 0) (i64-vec-ref iw s2) 0))
-             (amu (eval-prop-at (u8-vec-ref (ssanetwork-kind net) mu) (f64-vec-ref (ssanetwork-rate net) mu)
-                                (f64-vec-ref (ssanetwork-param net) mu) (f64-vec-ref (ssanetwork-param2 net) mu) x1 x2))
-             (doff (ssanetwork-dep-off net)))
-        (direct-dep-step net iw (f64-vec-set fw mu amu) (i64-vec-ref doff mu) (i64-vec-ref doff (fx+ mu 1))
-                         ns m t-cur t-end events max-ev))
+  ;; Applies reaction stoichiometry [k, kend) into iw[0..ns-1]; sets iw[flag-slot] = 1 on population bounds error.
+  (def- apply-stoich-exact! ((net SsaNetwork) (iw !i64-vec) (k i64) (kend i64) (flag-slot i64)) -> !i64-vec
+    (if (fx>= k kend)
+      iw
       (let* ((s (i64-vec-ref (ssanetwork-stoich-sp net) k))
              (dv (i64-vec-ref (ssanetwork-stoich-dv net) k))
              (nv (fx+ (i64-vec-ref iw s) dv)))
         (if (or (fx< nv 0) (fx> nv 1000000000000000))
-          (r/Err "ssa: species population overflow or negative count")
-          (direct-apply-step net (i64-vec-set iw s nv) fw mu (fx+ k 1) kend ns m t-cur t-end events max-ev)))))
+          (i64-vec-set iw flag-slot 1)
+          (apply-stoich-exact! net (i64-vec-set iw s nv) (fx+ k 1) kend flag-slot)))))
 
-  ;; Recomputes affected propensities after mu fires, then loops back to direct-sum-step.
-  (def- direct-dep-step ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (d i64) (dend i64)
-                         (ns i64) (m i64) (t-cur f64) (t-end f64) (events i64) (max-ev i64)) -> (r/Result SsaResult str)
-    (if (fx= d dend)
-      (direct-sum-step net iw fw 0 ns m 0.0 t-cur t-end events max-ev)
-      (let* ((r (i64-vec-ref (ssanetwork-dep-rxn net) d))
-             (s1 (i64-vec-ref (ssanetwork-r-s1 net) r))
-             (s2 (i64-vec-ref (ssanetwork-r-s2 net) r))
-             (x1 (if (fx>= s1 0) (i64-vec-ref iw s1) 0))
-             (x2 (if (fx>= s2 0) (i64-vec-ref iw s2) 0))
-             (ar (eval-prop-at (u8-vec-ref (ssanetwork-kind net) r) (f64-vec-ref (ssanetwork-rate net) r)
-                               (f64-vec-ref (ssanetwork-param net) r) (f64-vec-ref (ssanetwork-param2 net) r) x1 x2)))
-        (direct-dep-step net iw (f64-vec-set fw r ar) (fx+ d 1) dend ns m t-cur t-end events max-ev))))
+  ;; Recomputes propensity of reaction r into fw borrowing iw.
+  (def- update-rxn-prop! ((net SsaNetwork) (iw &i64-vec) (fw !f64-vec) (r i64)) -> !f64-vec
+    (let* ((s1 (i64-vec-ref (ssanetwork-r-s1 net) r))
+           (s2 (i64-vec-ref (ssanetwork-r-s2 net) r))
+           (x1 (if (fx>= s1 0) (i64-vec-ref iw s1) 0))
+           (x2 (if (fx>= s2 0) (i64-vec-ref iw s2) 0))
+           (ar (eval-prop-at (u8-vec-ref (ssanetwork-kind net) r) (f64-vec-ref (ssanetwork-rate net) r)
+                             (f64-vec-ref (ssanetwork-param net) r) (f64-vec-ref (ssanetwork-param2 net) r) x1 x2)))
+      (f64-vec-set fw r ar)))
+
+  ;; Recomputes propensities of dependent reactions dep-rxn[d..dend-1] into fw borrowing iw.
+  (def- update-dep-props! ((net SsaNetwork) (iw &i64-vec) (fw !f64-vec) (d i64) (dend i64)) -> !f64-vec
+    (if (fx>= d dend)
+      fw
+      (update-dep-props! net iw (update-rxn-prop! net iw fw (i64-vec-ref (ssanetwork-dep-rxn net) d)) (fx+ d 1) dend)))
+
+  ;; Self-tail-recursive Gillespie Direct loop (O(1) stack on Wasm32 --wasm-no-tail-call, zero per-event alloc).
+  (def- direct-sum-step ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (_i i64) (ns i64) (m i64)
+                         (_a0 f64) (t-cur f64) (t-end f64) (events i64) (max-ev i64)) -> (r/Result SsaResult str)
+    (let ((a0 (fw-sum fw 0 m 0.0)))
+      (cond
+        ((not (sde/stoch-finite? a0)) (r/Err "ssa: non-finite total propensity"))
+        ((f64le? a0 0.0)
+         (r/Ok (make-ssaresult (extract-pop iw 0 ns (i64-vec-make ns 0)) t-end events events 0 t nil)))
+        ((fx>= events max-ev)
+         (r/Ok (make-ssaresult (extract-pop iw 0 ns (i64-vec-make ns 0)) t-cur events events 0 nil t)))
+        (t
+         (let* (((w1 !i64-vec) (iw-rng-step! iw ns))
+                (u1 (sde/stoch-xoshiro-u01-pos (i64-vec-ref w1 (fx+ ns 8))))
+                (dt (f64/ (f64- 0.0 (m/log u1)) a0))
+                (t-next (f64+ t-cur dt)))
+           (cond
+             ;; A positive a0 is never absorbing, even when -log(u)/a0 overflows: the next event lies past t-end.
+             ((or (not (sde/stoch-finite? t-next)) (f64> t-next t-end))
+              (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end events events 0 nil nil)))
+             (t
+              (let* (((w2 !i64-vec) (iw-rng-step! w1 ns))
+                     (u2 (sde/stoch-xoshiro-u01 (i64-vec-ref w2 (fx+ ns 8))))
+                     (mu (fw-pick fw 0 m (f64* u2 a0) 0.0 0))
+                     (soff (ssanetwork-stoich-off net))
+                     (fslot (fx+ ns 11))
+                     ((w3 !i64-vec) (apply-stoich-exact! net (i64-vec-set w2 fslot 0)
+                                                         (i64-vec-ref soff mu) (i64-vec-ref soff (fx+ mu 1)) fslot)))
+                (if (not (fx= (i64-vec-ref w3 fslot) 0))
+                  (r/Err "ssa: species population overflow or negative count")
+                  (let* ((doff (ssanetwork-dep-off net))
+                         ((fw1 !f64-vec) (update-rxn-prop! net w3 fw mu))
+                         ((fw2 !f64-vec) (update-dep-props! net w3 fw1 (i64-vec-ref doff mu) (i64-vec-ref doff (fx+ mu 1)))))
+                    (direct-sum-step net w3 fw2 0 ns m 0.0 t-next t-end (fx+ events 1) max-ev)))))))))))
 
   ;; Runs Gillespie Direct Method for a validated reaction network until t-end, absorption, or max-events.
   (def ssa-direct ((net SsaNetwork) (init-counts i64-vec) (t-end f64) (seed int) (lim sde/StochLimits))
@@ -1293,58 +1300,39 @@
         (commit-prop-to-pop! (i64-vec-set iw i v) (fx+ i 1) ns))))
 
   ;; Computes all reaction propensities into fw[0..m-1], plus per-species mu[m..m+ns) and var[m+ns..m+2ns).
-  (def- tl-props-step ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (r i64) (ns i64) (m i64)
-                       (a0 f64) (eps f64) (max-tau f64) (t-cur f64) (t-end f64)
-                       (events i64) (steps i64) (rbs i64) (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
-    (if (fx= r m)
-      (cond
-        ((not (sde/stoch-finite? a0)) (r/Err "ssa: non-finite total propensity in tau-leap"))
-        ((f64le? a0 0.0)
-         (r/Ok (make-ssaresult (extract-pop iw 0 ns (i64-vec-make ns 0)) t-end events steps rbs t nil)))
-        ((or (fx>= events max-ev) (fx>= steps max-st))
-         (r/Ok (make-ssaresult (extract-pop iw 0 ns (i64-vec-make ns 0)) t-cur events steps rbs nil t)))
-        (t
-         (let* ((rem (f64- t-end t-cur))
-                (t-cap (if (and (f64> max-tau 0.0) (f64< max-tau rem)) max-tau rem)))
-           (tl-select-tau net iw fw 0 ns m a0 eps max-tau t-cap t-cur t-end events steps rbs max-ev max-st))))
+  ;; Accumulates species mean drift mu_i and variance sigma2_i for reaction r into fw[m..m+2*ns).
+  (def- tl-accum-mu-var! ((net SsaNetwork) (fw !f64-vec) (ar f64) (k i64) (kend i64) (ns i64) (m i64)) -> !f64-vec
+    (if (fx>= k kend)
+      fw
+      (let* ((s (i64-vec-ref (ssanetwork-stoich-sp net) k))
+             (dv (f64 (fx+ (i64-vec-ref (ssanetwork-stoich-dv net) k) 0)))
+             (mo (fx+ m s))
+             (vo (fx+ (fx+ m ns) s))
+             ((f1 !f64-vec) (f64-vec-set fw mo (f64+ (f64-vec-ref fw mo) (f64* dv ar))))
+             ((f2 !f64-vec) (f64-vec-set f1 vo (f64+ (f64-vec-ref f1 vo) (f64* (f64* dv dv) ar)))))
+        (tl-accum-mu-var! net f2 ar (fx+ k 1) kend ns m))))
+
+  ;; Evaluates all propensities fw[0..m) and species moments fw[m..m+2*ns) borrowing iw; non-finite prop stays in fw.
+  (def- tl-fill-props! ((net SsaNetwork) (iw &i64-vec) (fw !f64-vec) (r i64) (ns i64) (m i64)) -> !f64-vec
+    (if (fx>= r m)
+      fw
       (let* ((s1 (i64-vec-ref (ssanetwork-r-s1 net) r))
              (s2 (i64-vec-ref (ssanetwork-r-s2 net) r))
              (x1 (if (fx>= s1 0) (i64-vec-ref iw s1) 0))
              (x2 (if (fx>= s2 0) (i64-vec-ref iw s2) 0))
              (ar (eval-prop-at (u8-vec-ref (ssanetwork-kind net) r) (f64-vec-ref (ssanetwork-rate net) r)
                                (f64-vec-ref (ssanetwork-param net) r) (f64-vec-ref (ssanetwork-param2 net) r) x1 x2))
-             (soff (ssanetwork-stoich-off net)))
+             (soff (ssanetwork-stoich-off net))
+             ((f1 !f64-vec) (f64-vec-set fw r ar)))
         (if (not (sde/stoch-finite? ar))
-          (r/Err "ssa: non-finite propensity in tau-leap")
-          (tl-accum-mu-var net iw (f64-vec-set fw r ar) r ar (i64-vec-ref soff r) (i64-vec-ref soff (fx+ r 1))
-                           ns m (f64+ a0 ar) eps max-tau t-cur t-end events steps rbs max-ev max-st)))))
+          f1
+          (tl-fill-props! net iw (tl-accum-mu-var! net f1 ar (i64-vec-ref soff r) (i64-vec-ref soff (fx+ r 1)) ns m)
+                          (fx+ r 1) ns m)))))
 
-  ;; Accumulates species mean drift mu_i and variance sigma2_i for reaction r into fw.
-  (def- tl-accum-mu-var ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (r i64) (ar f64) (k i64) (kend i64)
-                         (ns i64) (m i64) (a0 f64) (eps f64) (max-tau f64) (t-cur f64) (t-end f64)
-                         (events i64) (steps i64) (rbs i64) (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
-    (if (fx= k kend)
-      (tl-props-step net iw fw (fx+ r 1) ns m a0 eps max-tau t-cur t-end events steps rbs max-ev max-st)
-      (let* ((s (i64-vec-ref (ssanetwork-stoich-sp net) k))
-             (dv (f64 (fx+ (i64-vec-ref (ssanetwork-stoich-dv net) k) 0)))
-             (mo (fx+ m s))
-             (vo (fx+ (fx+ m ns) s))
-             (old-m (f64-vec-ref fw mo))
-             (old-v (f64-vec-ref fw vo))
-             ((f1 !f64-vec) (f64-vec-set fw mo (f64+ old-m (f64* dv ar))))
-             ((f2 !f64-vec) (f64-vec-set f1 vo (f64+ old-v (f64* (f64* dv dv) ar)))))
-        (tl-accum-mu-var net iw f2 r ar (fx+ k 1) kend ns m a0 eps max-tau t-cur t-end events steps rbs max-ev max-st))))
-
-  ;; Computes a simplified per-species mean/variance adaptive tau bound (using step-halving rollback and exact SSA
-  ;; fallback rather than critical-reaction partitioning or highest-order g_i factors).
-  (def- tl-select-tau ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (s i64) (ns i64) (m i64)
-                       (a0 f64) (eps f64) (max-tau f64) (tau f64) (t-cur f64) (t-end f64)
-                       (events i64) (steps i64) (rbs i64) (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
-    (if (fx= s ns)
-      (if (f64le? tau (f64/ 5.0 a0))
-        (tl-exact-step net iw fw ns m a0 eps max-tau t-cur t-end events steps rbs max-ev max-st)
-        (tl-try-leap net (copy-pop-to-prop! iw 0 ns) fw 0 ns m a0 eps max-tau tau 0
-                     t-cur t-end events steps rbs max-ev max-st 0))
+  ;; Computes per-species mean/variance adaptive tau bound borrowing iw and fw.
+  (def- tl-select-tau-val ((iw &i64-vec) (fw &f64-vec) (s i64) (ns i64) (m i64) (eps f64) (tau f64)) -> f64
+    (if (fx>= s ns)
+      tau
       (let* ((xs (f64 (fx+ (i64-vec-ref iw s) 0)))
              (ex (f64* eps xs))
              (bnd (if (f64> ex 1.0) ex 1.0))
@@ -1354,142 +1342,110 @@
              (t2 (if (f64> vr 0.0) (f64/ (f64* bnd bnd) vr) tau))
              (tm (if (f64< t1 tau) t1 tau))
              (tn (if (f64< t2 tm) t2 tm)))
-        (tl-select-tau net iw fw (fx+ s 1) ns m a0 eps max-tau tn t-cur t-end events steps rbs max-ev max-st))))
+        (tl-select-tau-val iw fw (fx+ s 1) ns m eps tn))))
 
-  ;; Executes one exact Gillespie Direct step when tau is small or after step-halving reaches the floor.
-  (def- tl-exact-step ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (ns i64) (m i64)
-                       (a0 f64) (eps f64) (max-tau f64) (t-cur f64) (t-end f64)
-                       (events i64) (steps i64) (rbs i64) (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
-    (let* ((roff (fxshl ns 1))
-           ((w1 !i64-vec) (iw-rng-step! iw roff))
-           (u1 (sde/stoch-xoshiro-u01-pos (i64-vec-ref w1 (fx+ roff 8))))
-           (dt (f64/ (f64- 0.0 (m/log u1)) a0))
-           (t-next (f64+ t-cur dt)))
-      (cond
-        ((or (not (sde/stoch-finite? t-next)) (f64> t-next t-end))
-         (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end events steps rbs nil nil)))
-        (t
-         (let* (((w2 !i64-vec) (iw-rng-step! w1 roff))
-                (u2 (sde/stoch-xoshiro-u01 (i64-vec-ref w2 (fx+ roff 8)))))
-           (tl-exact-pick net w2 fw 0 ns m (f64* u2 a0) 0.0 0 eps max-tau t-next t-end
-                          (fx+ events 1) (fx+ steps 1) rbs max-ev max-st))))))
-
-  ;; Selects the reaction for the exact SSA fallback step inside tau-leaping.
-  (def- tl-exact-pick ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (i i64) (ns i64) (m i64)
-                       (target f64) (acc f64) (lp i64) (eps f64) (max-tau f64) (t-next f64) (t-end f64)
-                       (events i64) (steps i64) (rbs i64) (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
-    (if (fx= i m)
-      (let ((soff (ssanetwork-stoich-off net)))
-        (tl-exact-apply net iw fw (i64-vec-ref soff lp) (i64-vec-ref soff (fx+ lp 1))
-                        ns m eps max-tau t-next t-end events steps rbs max-ev max-st))
-      (let* ((ai (f64-vec-ref fw i))
-             (nacc (f64+ acc ai))
-             (nlp (if (f64> ai 0.0) i lp)))
-        (if (and (f64> ai 0.0) (f64ge? nacc target))
-          (let ((soff (ssanetwork-stoich-off net)))
-            (tl-exact-apply net iw fw (i64-vec-ref soff i) (i64-vec-ref soff (fx+ i 1))
-                            ns m eps max-tau t-next t-end events steps rbs max-ev max-st))
-          (tl-exact-pick net iw fw (fx+ i 1) ns m target nacc nlp eps max-tau t-next t-end
-                         events steps rbs max-ev max-st)))))
-
-  ;; Applies one exact reaction stoichiometry inside tau-leaping, then starts the next tau step.
-  (def- tl-exact-apply ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (k i64) (kend i64)
-                        (ns i64) (m i64) (eps f64) (max-tau f64) (t-next f64) (t-end f64)
-                        (events i64) (steps i64) (rbs i64) (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
-    (if (fx= k kend)
-      (tl-props-step net iw (zero-f64-span! fw m 0 (fxshl ns 1)) 0 ns m 0.0 eps max-tau t-next t-end
-                     events steps rbs max-ev max-st)
-      (let* ((s (i64-vec-ref (ssanetwork-stoich-sp net) k))
-             (dv (i64-vec-ref (ssanetwork-stoich-dv net) k))
-             (nv (fx+ (i64-vec-ref iw s) dv)))
-        (if (or (fx< nv 0) (fx> nv 1000000000000000))
-          (r/Err "ssa: species population overflow in tau-leap exact step")
-          (tl-exact-apply net (i64-vec-set iw s nv) fw (fx+ k 1) kend ns m eps max-tau t-next t-end
-                          events steps rbs max-ev max-st)))))
-
-  ;; Draws Poisson(a_r * tau) for every reaction r and applies stoichiometric deltas into proposed[ns..2ns).
-  (def- tl-try-leap ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (r i64) (ns i64) (m i64)
-                     (a0 f64) (eps f64) (max-tau f64) (tau f64) (halves i64)
-                     (t-cur f64) (t-end f64) (events i64) (steps i64) (rbs i64)
-                     (max-ev i64) (max-st i64) (k-sum i64)) -> (r/Result SsaResult str)
-    (if (fx= r m)
-      (tl-validate-proposed net iw fw 0 ns m a0 eps max-tau tau halves t-cur t-end
-                            events steps rbs max-ev max-st k-sum)
-      (let ((ar (f64-vec-ref fw r)))
-        (if (f64le? ar 0.0)
-          (tl-try-leap net iw fw (fx+ r 1) ns m a0 eps max-tau tau halves t-cur t-end
-                       events steps rbs max-ev max-st k-sum)
-          (let* ((roff (fxshl ns 1))
-                 ((w1 !i64-vec) (poisson-into! iw roff (f64* ar tau)))
-                 (kr (i64-vec-ref w1 (fx+ roff 10))))
-            (cond
-              ((fx< kr 0)
-               (tl-rollback net w1 fw ns m a0 eps max-tau tau halves t-cur t-end events steps rbs max-ev max-st))
-              ((fx= kr 0)
-               (tl-try-leap net w1 fw (fx+ r 1) ns m a0 eps max-tau tau halves t-cur t-end
-                            events steps rbs max-ev max-st k-sum))
-              ;; One leap fires at most 10^15 events so the fixnum event total can never wrap (12k rate-1e14
-              ;; channels once summed past 2^60 and reported a negative count); halving tau restores the bound.
-              ((fx> kr (fx- 1000000000000000 k-sum))
-               (tl-rollback net w1 fw ns m a0 eps max-tau tau halves t-cur t-end events steps rbs max-ev max-st))
-              (t
-               (let ((soff (ssanetwork-stoich-off net)))
-                 (tl-apply-proposed net w1 fw r kr (i64-vec-ref soff r) (i64-vec-ref soff (fx+ r 1))
-                                    ns m a0 eps max-tau tau halves t-cur t-end events steps rbs max-ev max-st
-                                    (fx+ k-sum kr))))))))))
-
-  ;; Adds kr * dv into proposed[ns + s] without mutating committed pop[0..ns-1].
-  (def- tl-apply-proposed ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (r i64) (kr i64) (k i64) (kend i64)
-                           (ns i64) (m i64) (a0 f64) (eps f64) (max-tau f64) (tau f64) (halves i64)
-                           (t-cur f64) (t-end f64) (events i64) (steps i64) (rbs i64)
-                           (max-ev i64) (max-st i64) (k-sum i64)) -> (r/Result SsaResult str)
-    (if (fx= k kend)
-      (tl-try-leap net iw fw (fx+ r 1) ns m a0 eps max-tau tau halves t-cur t-end
-                   events steps rbs max-ev max-st k-sum)
+  ;; Applies kr * dv for reaction stoichiometry [k, kend) into proposed[ns..2ns); sets iw[fslot] = -1 on overflow.
+  (def- tl-apply-proposed! ((net SsaNetwork) (iw !i64-vec) (kr i64) (k i64) (kend i64) (ns i64) (fslot i64)) -> !i64-vec
+    (if (fx>= k kend)
+      iw
       (let* ((s (i64-vec-ref (ssanetwork-stoich-sp net) k))
              (dv (i64-vec-ref (ssanetwork-stoich-dv net) k))
              (cur (i64-vec-ref iw (fx+ ns s)))
-             (lim-k
-               (fx/ 1000000000000000
-                 (cond
-                   ((fx= dv 0) 1)
-                   ((fx< dv 0) (fx- 0 dv))
-                   (t dv)))))
+             (lim-k (fx/ 1000000000000000 (cond ((fx= dv 0) 1) ((fx< dv 0) (fx- 0 dv)) (t dv)))))
         (if (fx> kr lim-k)
-          (tl-rollback net iw fw ns m a0 eps max-tau tau halves t-cur t-end events steps rbs max-ev max-st)
-          (let ((nv (fx+ cur (fx* kr dv))))
-            (tl-apply-proposed net (i64-vec-set iw (fx+ ns s) nv) fw r kr (fx+ k 1) kend
-                               ns m a0 eps max-tau tau halves t-cur t-end events steps rbs max-ev max-st k-sum))))))
+          (i64-vec-set iw fslot -1)
+          (tl-apply-proposed! net (i64-vec-set iw (fx+ ns s) (fx+ cur (fx* kr dv))) kr (fx+ k 1) kend ns fslot)))))
 
-  ;; Verifies every proposed species count is in [0, 10^15]; commits or triggers step-halving rollback.
-  (def- tl-validate-proposed ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (s i64) (ns i64) (m i64)
-                              (a0 f64) (eps f64) (max-tau f64) (tau f64) (halves i64)
-                              (t-cur f64) (t-end f64) (events i64) (steps i64) (rbs i64)
-                              (max-ev i64) (max-st i64) (k-sum i64)) -> (r/Result SsaResult str)
-    (if (fx= s ns)
-      (let ((t-next (f64+ t-cur tau))
-            ((w1 !i64-vec) (commit-prop-to-pop! iw 0 ns)))
-        (if (f64ge? t-next t-end)
-          (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end (fx+ events k-sum) (fx+ steps 1) rbs nil nil))
-          (tl-props-step net w1 (zero-f64-span! fw m 0 (fxshl ns 1)) 0 ns m 0.0 eps max-tau t-next t-end
-                         (fx+ events k-sum) (fx+ steps 1) rbs max-ev max-st)))
-      (let ((v (i64-vec-ref iw (fx+ ns s))))
-        (if (or (fx< v 0) (fx> v 1000000000000000))
-          (tl-rollback net iw fw ns m a0 eps max-tau tau halves t-cur t-end events steps rbs max-ev max-st)
-          (tl-validate-proposed net iw fw (fx+ s 1) ns m a0 eps max-tau tau halves t-cur t-end
-                                events steps rbs max-ev max-st k-sum)))))
+  ;; Draws Poisson(a_r * tau) for r in [0, m) into proposed[ns..2ns), storing total k-sum (>= 0) or -1 at iw[roff+11].
+  (def- tl-try-leap-buf! ((net SsaNetwork) (iw !i64-vec) (fw &f64-vec) (r i64) (ns i64) (m i64)
+                          (tau f64) (k-sum i64)) -> !i64-vec
+    (let* ((roff (fxshl ns 1)) (fslot (fx+ roff 11)))
+      (if (fx>= r m)
+        (i64-vec-set iw fslot k-sum)
+        (let ((ar (f64-vec-ref fw r)))
+          (if (f64le? ar 0.0)
+            (tl-try-leap-buf! net iw fw (fx+ r 1) ns m tau k-sum)
+            (let* (((w1 !i64-vec) (poisson-into! iw roff (f64* ar tau)))
+                   (kr (i64-vec-ref w1 (fx+ roff 10))))
+              (cond
+                ((or (fx< kr 0) (fx> kr (fx- 1000000000000000 k-sum))) (i64-vec-set w1 fslot -1))
+                ((fx= kr 0) (tl-try-leap-buf! net w1 fw (fx+ r 1) ns m tau k-sum))
+                (t
+                 (let* ((soff (ssanetwork-stoich-off net))
+                        ((w2 !i64-vec) (tl-apply-proposed! net (i64-vec-set w1 fslot 0) kr
+                                                           (i64-vec-ref soff r) (i64-vec-ref soff (fx+ r 1)) ns fslot)))
+                   (if (fx< (i64-vec-ref w2 fslot) 0)
+                     w2
+                     (tl-try-leap-buf! net w2 fw (fx+ r 1) ns m tau (fx+ k-sum kr))))))))))))
 
-  ;; Rolls back an invalid leap by halving tau, falling back to an exact SSA step after 32 halvings or small tau.
-  (def- tl-rollback ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (ns i64) (m i64)
-                     (a0 f64) (eps f64) (max-tau f64) (tau f64) (halves i64)
-                     (t-cur f64) (t-end f64) (events i64) (steps i64) (rbs i64)
-                     (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
-    (let ((ntau (f64* 0.5 tau))
-          (nrbs (fx+ rbs 1)))
-      (if (or (fx>= halves 32) (f64le? ntau (f64/ 1.0 a0)))
-        (tl-exact-step net iw fw ns m a0 eps max-tau t-cur t-end events steps nrbs max-ev max-st)
-        (tl-try-leap net (copy-pop-to-prop! iw 0 ns) fw 0 ns m a0 eps max-tau ntau (fx+ halves 1)
-                     t-cur t-end events steps nrbs max-ev max-st 0))))
+  ;; Returns t iff every proposed species count iw[ns..2ns) lies in [0, 10^15].
+  (def- tl-proposed-ok? ((iw &i64-vec) (s i64) (ns i64)) -> bool
+    (cond
+      ((fx>= s ns) t)
+      (t (let ((v (i64-vec-ref iw (fx+ ns s))))
+           (if (or (fx< v 0) (fx> v 1000000000000000)) nil (tl-proposed-ok? iw (fx+ s 1) ns))))))
+
+  ;; Entry wrapper invoking the self-tail-recursive Tau-Leaping driver at phase 0 (O(1) Wasm32 stack).
+  (def- tl-props-step ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (_r i64) (ns i64) (m i64)
+                       (_a0 f64) (eps f64) (max-tau f64) (t-cur f64) (t-end f64)
+                       (events i64) (steps i64) (rbs i64) (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
+    (tl-driver 0 net iw fw ns m 0.0 eps max-tau 0.0 0 t-cur t-end events steps rbs max-ev max-st))
+
+  ;; Single self-tail-recursive Tau-Leaping driver (phase: 0=props+tau, 1=leap/halve, 2=exact fallback; O(1) stack).
+  (def- tl-driver ((phase i64) (net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (ns i64) (m i64)
+                   (a0 f64) (eps f64) (max-tau f64) (tau f64) (halves i64)
+                   (t-cur f64) (t-end f64) (events i64) (steps i64) (rbs i64)
+                   (max-ev i64) (max-st i64)) -> (r/Result SsaResult str)
+    (cond
+      ((fx= phase 0)
+       (let* (((fw1 !f64-vec) (tl-fill-props! net iw fw 0 ns m))
+              (na0 (fw-sum fw1 0 m 0.0)))
+         (cond
+           ((not (sde/stoch-finite? na0)) (r/Err "ssa: non-finite total propensity in tau-leap"))
+           ((f64le? na0 0.0)
+            (r/Ok (make-ssaresult (extract-pop iw 0 ns (i64-vec-make ns 0)) t-end events steps rbs t nil)))
+           ((or (fx>= events max-ev) (fx>= steps max-st))
+            (r/Ok (make-ssaresult (extract-pop iw 0 ns (i64-vec-make ns 0)) t-cur events steps rbs nil t)))
+           (t
+            (let* ((rem (f64- t-end t-cur))
+                   (t-cap (if (and (f64> max-tau 0.0) (f64< max-tau rem)) max-tau rem))
+                   (tau0 (tl-select-tau-val iw fw1 0 ns m eps t-cap)))
+              (if (f64le? tau0 (f64/ 5.0 na0))
+                (tl-driver 2 net iw fw1 ns m na0 eps max-tau tau0 0 t-cur t-end events steps rbs max-ev max-st)
+                (tl-driver 1 net iw fw1 ns m na0 eps max-tau tau0 0 t-cur t-end events steps rbs max-ev max-st)))))))
+      ((fx= phase 1)
+       (let* ((roff (fxshl ns 1)) (fslot (fx+ roff 11))
+              ((w1 !i64-vec) (tl-try-leap-buf! net (copy-pop-to-prop! iw 0 ns) fw 0 ns m tau 0))
+              (ksum (i64-vec-ref w1 fslot)))
+         (if (and (fx>= ksum 0) (tl-proposed-ok? w1 0 ns))
+           (let ((t-next (f64+ t-cur tau))
+                 ((w2 !i64-vec) (commit-prop-to-pop! w1 0 ns)))
+             (if (f64ge? t-next t-end)
+               (r/Ok (make-ssaresult (extract-pop w2 0 ns (i64-vec-make ns 0)) t-end (fx+ events ksum) (fx+ steps 1) rbs nil nil))
+               (tl-driver 0 net w2 (zero-f64-span! fw m 0 (fxshl ns 1)) ns m 0.0 eps max-tau 0.0 0 t-next t-end
+                          (fx+ events ksum) (fx+ steps 1) rbs max-ev max-st)))
+           (let ((ntau (f64* 0.5 tau)) (nrbs (fx+ rbs 1)))
+             (if (or (fx>= halves 32) (f64le? ntau (f64/ 1.0 a0)))
+               (tl-driver 2 net w1 fw ns m a0 eps max-tau ntau halves t-cur t-end events steps nrbs max-ev max-st)
+               (tl-driver 1 net w1 fw ns m a0 eps max-tau ntau (fx+ halves 1) t-cur t-end events steps nrbs max-ev max-st))))))
+      (t
+       (let* ((roff (fxshl ns 1)) (fslot (fx+ roff 11))
+              ((w1 !i64-vec) (iw-rng-step! iw roff))
+              (u1 (sde/stoch-xoshiro-u01-pos (i64-vec-ref w1 (fx+ roff 8))))
+              (dt (f64/ (f64- 0.0 (m/log u1)) a0))
+              (t-next (f64+ t-cur dt)))
+         (if (or (not (sde/stoch-finite? t-next)) (f64> t-next t-end))
+           (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end events steps rbs nil nil))
+           (let* (((w2 !i64-vec) (iw-rng-step! w1 roff))
+                  (u2 (sde/stoch-xoshiro-u01 (i64-vec-ref w2 (fx+ roff 8))))
+                  (mu (fw-pick fw 0 m (f64* u2 a0) 0.0 0))
+                  (soff (ssanetwork-stoich-off net))
+                  ((w3 !i64-vec) (apply-stoich-exact! net (i64-vec-set w2 fslot 0)
+                                                      (i64-vec-ref soff mu) (i64-vec-ref soff (fx+ mu 1)) fslot)))
+             (if (not (fx= (i64-vec-ref w3 fslot) 0))
+               (r/Err "ssa: species population overflow in tau-leap exact step")
+               (tl-driver 0 net w3 (zero-f64-span! fw m 0 (fxshl ns 1)) ns m 0.0 eps max-tau 0.0 0 t-next t-end
+                          (fx+ events 1) (fx+ steps 1) rbs max-ev max-st))))))))
 
   ;; Runs adaptive Tau-Leaping with separated (seed, stream).
   (def- ssa-tl-stream ((net SsaNetwork) (init-counts i64-vec) (t-end f64) (eps f64) (max-tau f64)
