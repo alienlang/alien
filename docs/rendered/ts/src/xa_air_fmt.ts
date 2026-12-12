@@ -3950,12 +3950,24 @@ export function xaAirR2uEmit(fn: unknown, blocks: unknown, hbid: bigint, preBid:
   const hcNm = (al_truthy(needHc) ? xaAirOptLoopFreshBlk("_r2u_c", "", hbid, vt, new Map()) : null);
   const pinsts = (
     al_truthy(needHc)
-      ? xaAirListToVec(
-        xaAppendFast(
-          reverse(xaAirOptGvnPrefix(xaAirBlkInsts(pblk), 0n, al_len(xaAirBlkInsts(pblk)), null)),
-          [xaAirMkInst([[hcNm, "val"]], "h.const", [[sym("imm-i"), (tail(ic) >> 3n)]], ["fix"], null, null)]
-        )
-      )
+      ? (() => {
+        const kv = (tail(ic) >> 3n);
+        return xaAirListToVec(
+          xaAppendFast(
+            reverse(xaAirOptGvnPrefix(xaAirBlkInsts(pblk), 0n, al_len(xaAirBlkInsts(pblk)), null)),
+            [
+              xaAirMkInst(
+                [[hcNm, "val"]],
+                "h.const",
+                [[sym("imm-i"), kv]],
+                ["fix", ["range", kv, kv]],
+                null,
+                null
+              )
+            ]
+          )
+        );
+      })()
       : xaAirBlkInsts(pblk)
   );
   const pBref = head(xaAirTermArgs(ptm));
@@ -4584,8 +4596,7 @@ export function xaAirR2rlParamOf(vnm: unknown, ps: unknown, i0: unknown, ichk: u
   }
 }
 
-// local
-function xaAirR2rlNoRegP(iv: readonly unknown[], i: bigint, n: bigint): unknown {
+export function xaAirR2rlNoRegP(iv: readonly unknown[], i: bigint, n: bigint): unknown {
   if ((i >= n)) {
     return true;
   } else {
@@ -4611,6 +4622,7 @@ function xaAirR2rlFindInst(insts: readonly unknown[], i: bigint, n: bigint, fnam
     if (((al_equal(op, "call") || al_equal(op, "call.u")) &&
       pairp(ds) &&
       (tail(ds) === null) &&
+      (xaAirInstFacts(ins) === null) &&
       pairp(as) &&
       al_eq(xaAirVOpTag(head(as)), sym("imm-sym")) &&
       al_equal(al_str(xaAirVOpArg1(head(as))), fname) &&
@@ -5158,7 +5170,7 @@ export function xaAirOptR2SplitDomEqFn(fn: unknown): unknown {
       const db = xaAirR2eqDset(rbids, blocks, new Map(), new Map());
       if (((!(al_equal(al_str(xaAirVValType(v, vt)), "i64"))) ||
         (!(al_truthy(xaAirR2eqNoTgtsP(mapKeys(tail(db)), instTgts)))) ||
-        (!(al_truthy(xaAirR2uFactsCleanP(fn, blocks, head(db))))))) {
+        (!(al_truthy(xaAirR2uFactsCleanP(fn, blocks, mapPut(head(db), v, true))))))) {
         return fn;
       } else {
         const sfx = xaAirR2PickSfx("_eq", mapKeys(head(db)), mapKeys(tail(db)), vt, bi, 1n);

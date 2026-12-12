@@ -4724,7 +4724,9 @@ function xaAirR2uNoEsc(blocks, b, nb, lset, defset) {
 function xaAirR2uInitConst(opnd, isVal, defM, vt) {
   if (((!al_truthy(isVal)) &&
     al_eq(xaAirVOpTag(opnd), sym("imm-i")) &&
-    al_truthy(xaAirS3FixnumP(xaAirVOpArg1(opnd))))) {
+    al_truthy(xaAirS3FixnumP(xaAirVOpArg1(opnd))) &&
+    (xaAirVOpArg1(opnd) >= -1000000000000n) &&
+    (xaAirVOpArg1(opnd) <= 1000000000000n))) {
     return cons(null, xaAirVOpArg1(opnd));
   } else if (((!al_truthy(isVal)) && al_eq(xaAirVOpTag(opnd), sym("var")))) {
     const ins = (defM.get(xaAirVOpArg1(opnd)) ?? null);
@@ -4734,6 +4736,8 @@ function xaAirR2uInitConst(opnd, isVal, defM, vt) {
       al_eq(xaAirVOpTag(nth(0n, xaAirInstArgs(ins))), sym("imm-i")) &&
       al_eq(xaAirVOpTag(nth(1n, xaAirInstArgs(ins))), sym("imm-i")) &&
       al_truthy(xaAirS3FixnumP(xaAirVOpArg1(nth(0n, xaAirInstArgs(ins))))) &&
+      (xaAirVOpArg1(nth(0n, xaAirInstArgs(ins))) >= -1000000000000n) &&
+      (xaAirVOpArg1(nth(0n, xaAirInstArgs(ins))) <= 1000000000000n) &&
       al_equal(xaAirVOpArg1(nth(1n, xaAirInstArgs(ins))), 3n))) {
       return cons(null, (xaAirVOpArg1(nth(0n, xaAirInstArgs(ins))) >> 3n));
     } else {
@@ -4748,13 +4752,17 @@ function xaAirR2uInitConst(opnd, isVal, defM, vt) {
       al_equal(al_str(xaAirInstOp(ins)), "h.const") &&
       pairp(xaAirInstArgs(ins)) &&
       al_eq(xaAirVOpTag(head(xaAirInstArgs(ins))), sym("imm-i")) &&
-      al_truthy(xaAirS3FixnumP(xaAirVOpArg1(head(xaAirInstArgs(ins))))))) {
+      al_truthy(xaAirS3FixnumP(xaAirVOpArg1(head(xaAirInstArgs(ins))))) &&
+      (xaAirVOpArg1(head(xaAirInstArgs(ins))) >= -100000000000n) &&
+      (xaAirVOpArg1(head(xaAirInstArgs(ins))) <= 100000000000n))) {
       return cons(true, (xaAirVOpArg1(head(xaAirInstArgs(ins))) * 8n));
     } else if (((!(ins === null)) &&
       al_equal(al_str(xaAirInstOp(ins)), "l.fix.word") &&
       pairp(xaAirInstArgs(ins)) &&
       al_eq(xaAirVOpTag(head(xaAirInstArgs(ins))), sym("imm-i")) &&
-      al_truthy(xaAirS3FixnumP(xaAirVOpArg1(head(xaAirInstArgs(ins))))))) {
+      al_truthy(xaAirS3FixnumP(xaAirVOpArg1(head(xaAirInstArgs(ins))))) &&
+      (xaAirVOpArg1(head(xaAirInstArgs(ins))) >= -1000000000000n) &&
+      (xaAirVOpArg1(head(xaAirInstArgs(ins))) <= 1000000000000n))) {
       return cons(true, xaAirVOpArg1(head(xaAirInstArgs(ins))));
     } else if (((!(rg === null)) &&
       al_equal(head(rg), tail(rg)) &&
@@ -4887,7 +4895,10 @@ function xaAirR2uSimTrip(cur, step, op, lim, exitOnTrue, k, maxT) {
     }
   } else if ((k >= maxT)) {
     return -1n;
-  } else if (((cur < -1000000000000n) || (cur > 1000000000000n))) {
+  } else if (((cur < -1000000000000n) ||
+    (cur > 1000000000000n) ||
+    (step < -1000000000000n) ||
+    (step > 1000000000000n))) {
     return -1n;
   } else {
     return xaAirR2uSimTrip((cur + step), step, op, lim, exitOnTrue, al_wrap((k + 1n)), maxT);

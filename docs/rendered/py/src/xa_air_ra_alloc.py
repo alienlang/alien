@@ -931,14 +931,14 @@ def xa_air_ra_alloc_slot(act_heap, free_heap, next_idx, s, e):
         return [next_idx, act2, free1, al_wrap((next_idx + 1))]
 
 # Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-# (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
-# in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
+# (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
+# and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 # local
 def xa_air_ra_spill_cc_key(iv, allow_gc_p):
     rk = xa_air_ra_rep_kind(iv[1])
     if (al_eq(rk, sym("simd")) or (al_len(iv) < 6)):
         return None
-    elif (al_truthy(allow_gc_p) and (al_truthy(iv[4]) or al_eq(xa_air_ra_iv_xp(iv), sym("csp")))):
+    elif (al_truthy(iv[4]) or al_eq(xa_air_ra_iv_xp(iv), sym("csp"))):
         return None
     else:
         return cons(

@@ -4657,7 +4657,11 @@ func xaAirR2uNoEsc(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ lset: Any?, _ def
 
 /// Resolve constant initial `i64` (raw) or tagged `val` (`* 8`) value for `opnd`, returning `(cons is-val val-bits)` or nil.
 private func xaAirR2uInitConst(_ opnd: Any?, _ isVal: Any?, _ defM: Any?, _ vt: Any?) -> Any? {
-    if (!(isVal != nil) && xaAirVOpTag(opnd) == "imm-i" && xaAirS3FixnumP(xaAirVOpArg1(opnd)) != nil) {
+    if (!(isVal != nil) &&
+        xaAirVOpTag(opnd) == "imm-i" &&
+        xaAirS3FixnumP(xaAirVOpArg1(opnd)) != nil &&
+        xaAirVOpArg1(opnd) >= -1000000000000 &&
+        xaAirVOpArg1(opnd) <= 1000000000000) {
         return (nil, xaAirVOpArg1(opnd))
     } else if (!(isVal != nil) && xaAirVOpTag(opnd) == "var") {
         let ins = defM[xaAirVOpArg1(opnd)]
@@ -4667,6 +4671,8 @@ private func xaAirR2uInitConst(_ opnd: Any?, _ isVal: Any?, _ defM: Any?, _ vt: 
             xaAirVOpTag(nth(0, xaAirInstArgs(ins))) == "imm-i" &&
             xaAirVOpTag(nth(1, xaAirInstArgs(ins))) == "imm-i" &&
             (xaAirS3FixnumP(xaAirVOpArg1(nth(0, xaAirInstArgs(ins))))) != nil &&
+            xaAirVOpArg1(nth(0, xaAirInstArgs(ins))) >= -1000000000000 &&
+            xaAirVOpArg1(nth(0, xaAirInstArgs(ins))) <= 1000000000000 &&
             xaAirVOpArg1(nth(1, xaAirInstArgs(ins))) == 3) {
             return (nil, xaAirVOpArg1(nth(0, xaAirInstArgs(ins))) >> 3)
         } else {
@@ -4681,13 +4687,17 @@ private func xaAirR2uInitConst(_ opnd: Any?, _ isVal: Any?, _ defM: Any?, _ vt: 
             String(xaAirInstOp(ins)) == "h.const" &&
             pairp(xaAirInstArgs(ins)) &&
             xaAirVOpTag(xaAirInstArgs(ins).0) == "imm-i" &&
-            xaAirS3FixnumP(xaAirVOpArg1(xaAirInstArgs(ins).0)) != nil) {
+            xaAirS3FixnumP(xaAirVOpArg1(xaAirInstArgs(ins).0)) != nil &&
+            xaAirVOpArg1(xaAirInstArgs(ins).0) >= -100000000000 &&
+            xaAirVOpArg1(xaAirInstArgs(ins).0) <= 100000000000) {
             return (true, xaAirVOpArg1(xaAirInstArgs(ins).0) * 8)
         } else if (ins != nil &&
             String(xaAirInstOp(ins)) == "l.fix.word" &&
             pairp(xaAirInstArgs(ins)) &&
             xaAirVOpTag(xaAirInstArgs(ins).0) == "imm-i" &&
-            xaAirS3FixnumP(xaAirVOpArg1(xaAirInstArgs(ins).0)) != nil) {
+            xaAirS3FixnumP(xaAirVOpArg1(xaAirInstArgs(ins).0)) != nil &&
+            xaAirVOpArg1(xaAirInstArgs(ins).0) >= -1000000000000 &&
+            xaAirVOpArg1(xaAirInstArgs(ins).0) <= 1000000000000) {
             return (true, xaAirVOpArg1(xaAirInstArgs(ins).0))
         } else if (rg != nil &&
             rg.0 == rg.1 &&
@@ -4831,7 +4841,7 @@ private func xaAirR2uSimTrip(_ cur: Int64, _ step: Int64, _ op: Any?, _ lim: Int
         }
     } else if k >= maxT {
         return -1
-    } else if (cur < -1000000000000 || cur > 1000000000000) {
+    } else if (cur < -1000000000000 || cur > 1000000000000 || step < -1000000000000 || step > 1000000000000) {
         return -1
     } else {
         return xaAirR2uSimTrip(cur + step, step, op, lim, exitOnTrue, k + 1, maxT)

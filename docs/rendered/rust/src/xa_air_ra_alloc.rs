@@ -1092,14 +1092,14 @@ pub fn xa_air_ra_alloc_slot(act_heap: Val, free_heap: Val, next_idx: Val, s: Val
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
-/// in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
+/// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
+/// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 // local
 fn xa_air_ra_spill_cc_key(iv: Val, allow_gc_p: Val) -> Val {
     let rk = xa_air_ra_rep_kind(iv[1]);
     if (al_eq(rk, sym("simd")) || (iv.len() < 6)) {
         None
-    } else if (al_truthy(&(allow_gc_p)) && (al_truthy(&(iv[4])) || al_eq(xa_air_ra_iv_xp(iv), sym("csp")))) {
+    } else if (al_truthy(&(iv[4])) || al_eq(xa_air_ra_iv_xp(iv), sym("csp"))) {
         None
     } else {
         cons(

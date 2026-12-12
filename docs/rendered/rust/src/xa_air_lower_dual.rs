@@ -4719,7 +4719,9 @@ pub fn xa_air_r2u_no_esc(blocks: Vec<Val>, b: i64, nb: i64, lset: Val, defset: V
 fn xa_air_r2u_init_const(opnd: Val, is_val: Val, def_m: Val, vt: Val) -> Val {
     if ((!al_truthy(&(is_val))) &&
         al_eq(xa_air_v_op_tag(opnd), sym("imm-i")) &&
-        al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(opnd))))) {
+        al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(opnd)))) &&
+        (xa_air_v_op_arg1(opnd) >= -1000000000000) &&
+        (xa_air_v_op_arg1(opnd) <= 1000000000000)) {
         cons(None, xa_air_v_op_arg1(opnd))
     } else if ((!al_truthy(&(is_val))) && al_eq(xa_air_v_op_tag(opnd), sym("var"))) {
         let ins = def_m.get(xa_air_v_op_arg1(opnd));
@@ -4729,6 +4731,8 @@ fn xa_air_r2u_init_const(opnd: Val, is_val: Val, def_m: Val, vt: Val) -> Val {
             al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(ins))), sym("imm-i")) &&
             al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(ins))), sym("imm-i")) &&
             al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(0, xa_air_inst_args(ins)))))) &&
+            (xa_air_v_op_arg1(nth(0, xa_air_inst_args(ins))) >= -1000000000000) &&
+            (xa_air_v_op_arg1(nth(0, xa_air_inst_args(ins))) <= 1000000000000) &&
             (xa_air_v_op_arg1(nth(1, xa_air_inst_args(ins))) == 3)) {
             cons(None, (xa_air_v_op_arg1(nth(0, xa_air_inst_args(ins))) >> 3))
         } else {
@@ -4747,13 +4751,17 @@ fn xa_air_r2u_init_const(opnd: Val, is_val: Val, def_m: Val, vt: Val) -> Val {
             (xa_air_inst_op(ins).to_string() == "h.const") &&
             pairp(xa_air_inst_args(ins)) &&
             al_eq(xa_air_v_op_tag(head(xa_air_inst_args(ins))), sym("imm-i")) &&
-            al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(xa_air_inst_args(ins))))))) {
+            al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(xa_air_inst_args(ins)))))) &&
+            (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) >= -100000000000) &&
+            (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) <= 100000000000)) {
             cons(true, (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) * 8))
         } else if ((!ins.is_none()) &&
             (xa_air_inst_op(ins).to_string() == "l.fix.word") &&
             pairp(xa_air_inst_args(ins)) &&
             al_eq(xa_air_v_op_tag(head(xa_air_inst_args(ins))), sym("imm-i")) &&
-            al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(xa_air_inst_args(ins))))))) {
+            al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(xa_air_inst_args(ins)))))) &&
+            (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) >= -1000000000000) &&
+            (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) <= 1000000000000)) {
             cons(true, xa_air_v_op_arg1(head(xa_air_inst_args(ins))))
         } else if ((!rg.is_none()) &&
             (head(rg) == tail(rg)) &&
@@ -4888,7 +4896,10 @@ fn xa_air_r2u_sim_trip(cur: i64, step: i64, op: Val, lim: i64, exit_on_true: Val
         }
     } else if (k >= max_t) {
         -1
-    } else if ((cur < -1000000000000) || (cur > 1000000000000)) {
+    } else if ((cur < -1000000000000) ||
+        (cur > 1000000000000) ||
+        (step < -1000000000000) ||
+        (step > 1000000000000)) {
         -1
     } else {
         xa_air_r2u_sim_trip((cur + step), step, op, lim, exit_on_true, al_wrap((k + 1)), max_t)

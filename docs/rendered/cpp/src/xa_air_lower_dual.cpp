@@ -6835,7 +6835,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_r2u_init_const(auto opnd, auto is_val, auto def_m, auto vt) {
   if ((!al_truthy(is_val)) &&
     al_eq(xa_air_v_op_tag(opnd), al_sym("imm-i")) &&
-    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(opnd)))) {
+    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(opnd))) &&
+    (xa_air_v_op_arg1(opnd) >= int64_t{-1000000000000LL}) &&
+    (xa_air_v_op_arg1(opnd) <= int64_t{1000000000000LL})) {
     return al_cons(nullptr, xa_air_v_op_arg1(opnd));
   } else if ((!al_truthy(is_val)) && al_eq(xa_air_v_op_tag(opnd), al_sym("var"))) {
     const auto ins = al_get(def_m, xa_air_v_op_arg1(opnd));
@@ -6845,6 +6847,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, xa_air_inst_args(ins))), al_sym("imm-i")) &&
       al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, xa_air_inst_args(ins))), al_sym("imm-i")) &&
       al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{0}, xa_air_inst_args(ins))))) &&
+      (xa_air_v_op_arg1(al_nth(int64_t{0}, xa_air_inst_args(ins))) >= int64_t{-1000000000000LL}) &&
+      (xa_air_v_op_arg1(al_nth(int64_t{0}, xa_air_inst_args(ins))) <= int64_t{1000000000000LL}) &&
       al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, xa_air_inst_args(ins))), int64_t{3})) {
       return al_cons(nullptr, al_shr(xa_air_v_op_arg1(al_nth(int64_t{0}, xa_air_inst_args(ins))), int64_t{3}));
     } else {
@@ -6859,13 +6863,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(al_str(xa_air_inst_op(ins)), "h.const") &&
       al_is_pair(xa_air_inst_args(ins)) &&
       al_eq(xa_air_v_op_tag(al_head(xa_air_inst_args(ins))), al_sym("imm-i")) &&
-      al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_head(xa_air_inst_args(ins)))))) {
+      al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_head(xa_air_inst_args(ins))))) &&
+      (xa_air_v_op_arg1(al_head(xa_air_inst_args(ins))) >= int64_t{-100000000000LL}) &&
+      (xa_air_v_op_arg1(al_head(xa_air_inst_args(ins))) <= int64_t{100000000000LL})) {
       return al_cons(true, (xa_air_v_op_arg1(al_head(xa_air_inst_args(ins))) * int64_t{8}));
     } else if ((!al_is_null(ins)) &&
       al_equal(al_str(xa_air_inst_op(ins)), "l.fix.word") &&
       al_is_pair(xa_air_inst_args(ins)) &&
       al_eq(xa_air_v_op_tag(al_head(xa_air_inst_args(ins))), al_sym("imm-i")) &&
-      al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_head(xa_air_inst_args(ins)))))) {
+      al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_head(xa_air_inst_args(ins))))) &&
+      (xa_air_v_op_arg1(al_head(xa_air_inst_args(ins))) >= int64_t{-1000000000000LL}) &&
+      (xa_air_v_op_arg1(al_head(xa_air_inst_args(ins))) <= int64_t{1000000000000LL})) {
       return al_cons(true, xa_air_v_op_arg1(al_head(xa_air_inst_args(ins))));
     } else if ((!al_is_null(rg)) &&
       al_equal(al_head(rg), al_tail(rg)) &&
@@ -7013,7 +7021,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   } else if (k >= max_t) {
     return int64_t{-1};
-  } else if ((cur < int64_t{-1000000000000LL}) || (cur > int64_t{1000000000000LL})) {
+  } else if ((cur < int64_t{-1000000000000LL}) ||
+    (cur > int64_t{1000000000000LL}) ||
+    (step < int64_t{-1000000000000LL}) ||
+    (step > int64_t{1000000000000LL})) {
     return int64_t{-1};
   } else {
     return xa_air_r2u_sim_trip(

@@ -4116,7 +4116,9 @@ def xa_air_r2u_no_esc(blocks: list[Any], b: int, nb: int, lset, defset):
 def xa_air_r2u_init_const(opnd, is_val, def_m, vt):
     if ((not al_truthy(is_val)) and
         al_eq(xa_air_v_op_tag(opnd), sym("imm-i")) and
-        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(opnd)))):
+        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(opnd))) and
+        (xa_air_v_op_arg1(opnd) >= -1000000000000) and
+        (xa_air_v_op_arg1(opnd) <= 1000000000000)):
         return cons(None, xa_air_v_op_arg1(opnd))
     elif ((not al_truthy(is_val)) and al_eq(xa_air_v_op_tag(opnd), sym("var"))):
         ins = def_m.get(xa_air_v_op_arg1(opnd))
@@ -4126,6 +4128,8 @@ def xa_air_r2u_init_const(opnd, is_val, def_m, vt):
             al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(ins))), sym("imm-i")) and
             al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(ins))), sym("imm-i")) and
             al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(0, xa_air_inst_args(ins))))) and
+            (xa_air_v_op_arg1(nth(0, xa_air_inst_args(ins))) >= -1000000000000) and
+            (xa_air_v_op_arg1(nth(0, xa_air_inst_args(ins))) <= 1000000000000) and
             al_equal(xa_air_v_op_arg1(nth(1, xa_air_inst_args(ins))), 3)):
             return cons(None, (xa_air_v_op_arg1(nth(0, xa_air_inst_args(ins))) >> 3))
         else:
@@ -4139,13 +4143,17 @@ def xa_air_r2u_init_const(opnd, is_val, def_m, vt):
             al_equal(str(xa_air_inst_op(ins)), "h.const") and
             pairp(xa_air_inst_args(ins)) and
             al_eq(xa_air_v_op_tag(head(xa_air_inst_args(ins))), sym("imm-i")) and
-            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(xa_air_inst_args(ins)))))):
+            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(xa_air_inst_args(ins))))) and
+            (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) >= -100000000000) and
+            (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) <= 100000000000)):
             return cons(True, (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) * 8))
         elif ((not (ins is None)) and
             al_equal(str(xa_air_inst_op(ins)), "l.fix.word") and
             pairp(xa_air_inst_args(ins)) and
             al_eq(xa_air_v_op_tag(head(xa_air_inst_args(ins))), sym("imm-i")) and
-            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(xa_air_inst_args(ins)))))):
+            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(xa_air_inst_args(ins))))) and
+            (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) >= -1000000000000) and
+            (xa_air_v_op_arg1(head(xa_air_inst_args(ins))) <= 1000000000000)):
             return cons(True, xa_air_v_op_arg1(head(xa_air_inst_args(ins))))
         elif ((not (rg is None)) and
             al_equal(head(rg), tail(rg)) and
@@ -4264,7 +4272,10 @@ def xa_air_r2u_sim_trip(cur: int, step: int, op, lim: int, exit_on_true, k: int,
             return -1
     elif (k >= max_t):
         return -1
-    elif ((cur < -1000000000000) or (cur > 1000000000000)):
+    elif ((cur < -1000000000000) or
+        (cur > 1000000000000) or
+        (step < -1000000000000) or
+        (step > 1000000000000)):
         return -1
     else:
         return xa_air_r2u_sim_trip((cur + step), step, op, lim, exit_on_true, al_wrap((k + 1)), max_t)

@@ -5714,7 +5714,9 @@ xa_air_r2u_no_esc(Blocks, B, Nb, Lset, Defset) ->
 xa_air_r2u_init_const(Opnd, IsVal, DefM, Vt) ->
     case ((not al_truthy(IsVal)) andalso
         (xa_air_v_op_tag(Opnd) =:= 'imm-i') andalso
-        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(Opnd)))) of
+        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(Opnd))) andalso
+        (xa_air_v_op_arg1(Opnd) >= -1000000000000) andalso
+        (xa_air_v_op_arg1(Opnd) =< 1000000000000)) of
         true -> al_cons(nil, xa_air_v_op_arg1(Opnd));
         false -> case ((not al_truthy(IsVal)) andalso (xa_air_v_op_tag(Opnd) =:= var)) of
             true -> Ins = maps:get(xa_air_v_op_arg1(Opnd), DefM, nil),
@@ -5724,6 +5726,8 @@ xa_air_r2u_init_const(Opnd, IsVal, DefM, Vt) ->
                 (xa_air_v_op_tag(al_nth(0, xa_air_inst_args(Ins))) =:= 'imm-i') andalso
                 (xa_air_v_op_tag(al_nth(1, xa_air_inst_args(Ins))) =:= 'imm-i') andalso
                 al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(Ins))))) andalso
+                (xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(Ins))) >= -1000000000000) andalso
+                (xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(Ins))) =< 1000000000000) andalso
                 (xa_air_v_op_arg1(al_nth(1, xa_air_inst_args(Ins))) =:= 3)) of
                 true -> al_cons(nil, (xa_air_v_op_arg1(al_nth(0, xa_air_inst_args(Ins))) bsr 3));
                 false -> nil
@@ -5740,13 +5744,17 @@ xa_air_r2u_init_const(Opnd, IsVal, DefM, Vt) ->
                     (al_str(xa_air_inst_op(Ins_1)) =:= "h.const") andalso
                     al_pairp(xa_air_inst_args(Ins_1)) andalso
                     (xa_air_v_op_tag(al_car(xa_air_inst_args(Ins_1))) =:= 'imm-i') andalso
-                    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1)))))) of
+                    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1))))) andalso
+                    (xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1))) >= -100000000000) andalso
+                    (xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1))) =< 100000000000)) of
                     true -> al_cons(true, (xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1))) * 8));
                     false -> case ((not (Ins_1 =:= nil orelse Ins_1 =:= [])) andalso
                         (al_str(xa_air_inst_op(Ins_1)) =:= "l.fix.word") andalso
                         al_pairp(xa_air_inst_args(Ins_1)) andalso
                         (xa_air_v_op_tag(al_car(xa_air_inst_args(Ins_1))) =:= 'imm-i') andalso
-                        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1)))))) of
+                        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1))))) andalso
+                        (xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1))) >= -1000000000000) andalso
+                        (xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1))) =< 1000000000000)) of
                         true -> al_cons(true, xa_air_v_op_arg1(al_car(xa_air_inst_args(Ins_1))));
                         false -> case ((not (Rg =:= nil orelse Rg =:= [])) andalso
                             (al_car(Rg) =:= al_cdr(Rg)) andalso
@@ -5907,7 +5915,10 @@ xa_air_r2u_sim_trip(Cur, Step, Op, Lim, ExitOnTrue, K, MaxT) ->
         end;
         false -> case (K >= MaxT) of
             true -> -1;
-            false -> case ((Cur < -1000000000000) orelse (Cur > 1000000000000)) of
+            false -> case ((Cur < -1000000000000) orelse
+                (Cur > 1000000000000) orelse
+                (Step < -1000000000000) orelse
+                (Step > 1000000000000)) of
                 true -> -1;
                 false -> xa_air_r2u_sim_trip((Cur + Step), Step, Op, Lim, ExitOnTrue, al_wrap((K + 1)), MaxT)
             end

@@ -4227,6 +4227,7 @@ func xaAirR2uEmit(fn any, blocks any, hbid int64, preBid int64, lbids any, lset 
 	hcNm := func() any { if alTruthy(needHc) { return xaAirOptLoopFreshBlk("_r2u_c", "", hbid, vt, map[any]any{}) }; return nil }()
 	pinsts := func() any {
 		if alTruthy(needHc) {
+			kv := alShr(alTail(ic), 3)
 			return xaAirListToVec(
 				xaAppendFast(
 					reverse(xaAirOptGvnPrefix(xaAirBlkInsts(pblk), 0, alLen(xaAirBlkInsts(pblk)), nil)),
@@ -4234,8 +4235,8 @@ func xaAirR2uEmit(fn any, blocks any, hbid int64, preBid int64, lbids any, lset 
 						xaAirMkInst(
 							[]any{[]any{hcNm, "val"}},
 							"h.const",
-							[]any{[]any{alSym("imm-i"), alShr(alTail(ic), 3)}},
-							[]any{"fix"},
+							[]any{[]any{alSym("imm-i"), kv}},
+							[]any{"fix", []any{"range", kv, kv}},
 							nil,
 							nil,
 						),
@@ -4883,7 +4884,6 @@ func xaAirR2rlParamOf(vnm any, ps any, i0 any, ichk any, i int64) int64 {
 	}
 }
 
-// local
 func xaAirR2rlNoRegP(iv []any, i int64, n int64) any {
 	if (i >= n) {
 		return true
@@ -4910,6 +4910,7 @@ func xaAirR2rlFindInst(insts []any, i int64, n int64, fname any, np int64) any {
 		if ((alEqual(op, "call") || alEqual(op, "call.u")) &&
 			pairp(ds) &&
 			(alTail(ds) == nil) &&
+			(xaAirInstFacts(ins) == nil) &&
 			pairp(as) &&
 			alEq(xaAirVOpTag(alHead(as)), alSym("imm-sym")) &&
 			alEqual(alStr(xaAirVOpArg1(alHead(as))), fname) &&
@@ -5561,7 +5562,7 @@ func xaAirOptR2SplitDomEqFn(fn any) any {
 			db := xaAirR2eqDset(rbids, blocks, map[any]any{}, map[any]any{})
 			if ((!(alEqual(alStr(xaAirVValType(v, vt)), "i64"))) ||
 				(!(alTruthy(xaAirR2eqNoTgtsP(mapKeys(alTail(db)), instTgts)))) ||
-				(!(alTruthy(xaAirR2uFactsCleanP(fn, blocks, alHead(db)))))) {
+				(!(alTruthy(xaAirR2uFactsCleanP(fn, blocks, alPut(alHead(db), v, true)))))) {
 				return fn
 			} else {
 				sfx := xaAirR2PickSfx("_eq", mapKeys(alHead(db)), mapKeys(alTail(db)), vt, bi, 1)

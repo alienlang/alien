@@ -507,16 +507,16 @@ fn xa_air_r2us_dset(blocks: Vec<Val>, b: i64, nb: i64, dset: Val, bset_n: Val) -
     }
 }
 
-/// Check whether `pop == "l.eq"` or (`pop == "l.ge"` and `pvar` came from `l.val.bits` with `(range _ hi)` where `pval == hi * 8`),
+/// Check whether `pvar` is `i64` and (`pop == "l.eq"` or `pop == "l.ge"` with `(range _ hi)` where `pval == hi * 8`),
 /// proving `pvar == pval` identically on the true arm!
 // local
 fn xa_air_r2us_exact_const_p(pop: Val, pvar: Val, pval: i64, b0: Val, vt: Val) -> Val {
-    if (pop == "l.eq") {
-        true
-    } else if (pop == "l.ge") {
-        let iv = xa_air_blk_insts(b0);
-        let n = iv.len();
-        xa_air_r2us_hi_match_p(iv, 0, n, pvar, pval, vt)
+    if ((xa_air_v_val_type(pvar, vt)).to_string() == "i64") {
+        (if (pop == "l.eq") { true } else { (if (pop == "l.ge") { {
+            let iv = xa_air_blk_insts(b0);
+            let n = iv.len();
+            xa_air_r2us_hi_match_p(iv, 0, n, pvar, pval, vt)
+        } } else { None }) })
     } else {
         None
     }
