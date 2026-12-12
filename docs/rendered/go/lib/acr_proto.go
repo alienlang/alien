@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 4 structs | 0 effectful]
+// [Alien pure view (go) | 90 fns, 5 structs | 0 effectful]
 package acr_proto
 
 // Alien semantics helpers used below
@@ -1196,49 +1196,50 @@ func protoSkipField(buf string, pos int64, wireType int64) Result[int64, string]
 	}
 }
 
-// Decode one field value given validated field number and wire type and tail-continue msg loop.
+// Single decoded Protobuf field result returned to decode-msg-loop so the message decoder loop
+// stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+type PbFieldRes interface {
+	isPbFieldRes()
+}
+
+type PbFieldOk struct {
+	Field ProtoField
+	Next int64
+}
+
+func (PbFieldOk) isPbFieldRes() {}
+
+type PbFieldErr struct {
+	Err string
+}
+
+func (PbFieldErr) isPbFieldRes() {}
+
+// Decode one field value given validated field number and wire type, returning PbFieldRes.
 // local
-func decodeFieldAndContinue(buf string, n int64, pos int64, fnum int64, wtype int64, count int64, acc []ProtoField) Result[[]ProtoField, string] {
+func decodeFieldValue(buf string, n int64, pos int64, fnum int64, wtype int64) PbFieldRes {
 	if (wtype == 0) {
 		if (pos >= n) {
-			return err("varint: truncated input")
+			return PbFieldErr{Err: "varint: truncated input"}
 		} else {
 			b0 := alAt(buf, pos)
 			if (b0 < 128) {
-				return decodeMsgLoop(
-					buf,
-					n,
-					alWrap((pos + 1)),
-					alWrap((count + 1)),
-					alCons(makeProtofield(fnum, 0, PbVarint{Val: makeProtou64(0, b0)}), acc),
-				)
+				return PbFieldOk{Field: makeProtofield(fnum, 0, PbVarint{Val: makeProtou64(0, b0)}), Next: alWrap((pos + 1))}
 			} else {
 				p1 := alWrap((pos + 1))
 				if (p1 >= n) {
-					return err("varint: truncated input")
+					return PbFieldErr{Err: "varint: truncated input"}
 				} else {
 					b1 := alAt(buf, p1)
 					if (b1 < 128) {
-						return decodeMsgLoop(
-							buf,
-							n,
-							alWrap((pos + 2)),
-							alWrap((count + 1)),
-							alCons(makeProtofield(fnum, 0, PbVarint{Val: makeProtou64(0, ((b0 & 127) | alWrap(alShl(b1, 7))))}), acc),
-						)
+						return PbFieldOk{Field: makeProtofield(fnum, 0, PbVarint{Val: makeProtou64(0, ((b0 & 127) | alWrap(alShl(b1, 7))))}), Next: alWrap((pos + 2))}
 					} else {
 						_ = protoDecodeVarintU64(buf, pos)
 						if false {
-							return err(e)
+							return PbFieldErr{Err: e}
 						}
 						if false {
-							return decodeMsgLoop(
-								buf,
-								n,
-								alTail(p),
-								alWrap((count + 1)),
-								alCons(makeProtofield(fnum, 0, PbVarint{Val: alHead(p)}), acc),
-							)
+							return PbFieldOk{Field: makeProtofield(fnum, 0, PbVarint{Val: alHead(p)}), Next: alTail(p)}
 						}
 						panic("non-exhaustive")
 					}
@@ -1247,59 +1248,41 @@ func decodeFieldAndContinue(buf string, n int64, pos int64, fnum int64, wtype in
 		}
 	} else if (wtype == 1) {
 		if (!(alTruthy(spanOk(pos, 8, n)))) {
-			return err("fixed64: truncated input")
+			return PbFieldErr{Err: "fixed64: truncated input"}
 		} else {
 			lo := bytesU32At(buf, pos)
 			hi := bytesU32At(buf, alWrap((pos + 4)))
-			return decodeMsgLoop(
-				buf,
-				n,
-				alWrap((pos + 8)),
-				alWrap((count + 1)),
-				alCons(makeProtofield(fnum, 1, PbFixed64{Val: makeProtou64(hi, lo)}), acc),
-			)
+			return PbFieldOk{Field: makeProtofield(fnum, 1, PbFixed64{Val: makeProtou64(hi, lo)}), Next: alWrap((pos + 8))}
 		}
 	} else if (wtype == 2) {
 		if (pos >= n) {
-			return err("varint: truncated input")
+			return PbFieldErr{Err: "varint: truncated input"}
 		} else {
 			b0 := alAt(buf, pos)
 			if (b0 < 128) {
 				start := alWrap((pos + 1))
 				end := alWrap((start + b0))
 				if (end > n) {
-					return err("proto: truncated length-delimited field")
+					return PbFieldErr{Err: "proto: truncated length-delimited field"}
 				} else {
-					return decodeMsgLoop(
-						buf,
-						n,
-						end,
-						alWrap((count + 1)),
-						alCons(makeProtofield(fnum, 2, PbBytes{Val: alSub(buf, start, end)}), acc),
-					)
+					return PbFieldOk{Field: makeProtofield(fnum, 2, PbBytes{Val: alSub(buf, start, end)}), Next: end}
 				}
 			} else {
 				_ = protoDecodeVarintU64(buf, pos)
 				if false {
-					return err(e)
+					return PbFieldErr{Err: e}
 				}
 				if false {
 					u := alHead(p)
 					start := alTail(p)
 					if ((!(protou64Hi(u) == 0)) || (protou64Lo(u) > 16777216)) {
-						return err("proto: length-delimited field exceeds 16 MiB bound")
+						return PbFieldErr{Err: "proto: length-delimited field exceeds 16 MiB bound"}
 					} else {
 						end := alWrap((start + protou64Lo(u)))
 						if (end > n) {
-							return err("proto: truncated length-delimited field")
+							return PbFieldErr{Err: "proto: truncated length-delimited field"}
 						} else {
-							return decodeMsgLoop(
-								buf,
-								n,
-								end,
-								alWrap((count + 1)),
-								alCons(makeProtofield(fnum, 2, PbBytes{Val: alSub(buf, start, end)}), acc),
-							)
+							return PbFieldOk{Field: makeProtofield(fnum, 2, PbBytes{Val: alSub(buf, start, end)}), Next: end}
 						}
 					}
 				}
@@ -1308,23 +1291,18 @@ func decodeFieldAndContinue(buf string, n int64, pos int64, fnum int64, wtype in
 		}
 	} else if (wtype == 5) {
 		if (!(alTruthy(spanOk(pos, 4, n)))) {
-			return err("fixed32: truncated input")
+			return PbFieldErr{Err: "fixed32: truncated input"}
 		} else {
-			return decodeMsgLoop(
-				buf,
-				n,
-				alWrap((pos + 4)),
-				alWrap((count + 1)),
-				alCons(makeProtofield(fnum, 5, PbFixed32{Val: bytesU32At(buf, pos)}), acc),
-			)
+			return PbFieldOk{Field: makeProtofield(fnum, 5, PbFixed32{Val: bytesU32At(buf, pos)}), Next: alWrap((pos + 4))}
 		}
 	} else {
-		return err("proto: unsupported wire type")
+		return PbFieldErr{Err: "proto: unsupported wire type"}
 	}
 }
 
 // Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
-// single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+// single-byte tags (field numbers 1..15) while staying strictly self-tail-recursive
+// (O(1) stack on Wasm32 --wasm-no-tail-call).
 // local
 func decodeMsgLoop(buf string, n int64, pos int64, count int64, acc []ProtoField) Result[[]ProtoField, string] {
 	if (pos == n) {
@@ -1343,15 +1321,41 @@ func decodeMsgLoop(buf string, n int64, pos int64, count int64, acc []ProtoField
 			} else if ((!(wtype == 0)) && (!(wtype == 1)) && (!(wtype == 2)) && (!(wtype == 5))) {
 				return err("tag: invalid wire type")
 			} else {
-				return decodeFieldAndContinue(buf, n, alWrap((pos + 1)), fnum, wtype, count, acc)
+				__xar_m := decodeFieldValue(buf, n, alWrap((pos + 1)), fnum, wtype)
+				if __xar_v, ok := __xar_m.(PbFieldErr); ok {
+					e := __xar_v.Err
+					_ = e
+					return err(e)
+				}
+				if __xar_v, ok := __xar_m.(PbFieldOk); ok {
+					fld := __xar_v.Field
+					_ = fld
+					nxt := __xar_v.Next
+					_ = nxt
+					return decodeMsgLoop(buf, n, nxt, alWrap((count + 1)), alCons(fld, acc))
+				}
+				panic("non-exhaustive")
 			}
 		} else {
-			_ = protoDecodeTag(buf, pos)
+			__xar_m := protoDecodeTag(buf, pos)
 			if false {
 				return err(e)
 			}
 			if false {
-				return decodeFieldAndContinue(buf, n, alTail(tp), alHead(alHead(tp)), alTail(alHead(tp)), count, acc)
+				__xar_m_2 := decodeFieldValue(buf, n, alTail(tp), alHead(alHead(tp)), alTail(alHead(tp)))
+				if __xar_v, ok := __xar_m_2.(PbFieldErr); ok {
+					e := __xar_v.Err
+					_ = e
+					return err(e)
+				}
+				if __xar_v, ok := __xar_m_2.(PbFieldOk); ok {
+					fld := __xar_v.Field
+					_ = fld
+					nxt := __xar_v.Next
+					_ = nxt
+					return decodeMsgLoop(buf, n, nxt, alWrap((count + 1)), alCons(fld, acc))
+				}
+				panic("non-exhaustive")
 			}
 			panic("non-exhaustive")
 		}

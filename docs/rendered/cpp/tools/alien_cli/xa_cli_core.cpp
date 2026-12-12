@@ -278,6 +278,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -1438,19 +1444,25 @@ template <typename A = AlVal>
   return al_cat(al_str(whole), ".", al_str(frac));
 }
 
-/// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-[[nodiscard]] AlVal xac_parse_uint_loop(std::string s, int64_t i, int64_t n, auto acc) {
+/// Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow.
+[[nodiscard]] AlVal xac_parse_uint_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
   if (i >= n) {
     return acc;
   } else {
     const auto c = al_at(s, i);
     if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return xac_parse_uint_loop(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        ((acc * int64_t{10}) + al_fx_sub(c, int64_t{48}))
-      );
+      const auto d = al_fx_sub(c, int64_t{48});
+      if ((acc > int64_t{115292150460684697LL}) ||
+        ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
+        return nullptr;
+      } else {
+        return xac_parse_uint_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
+        );
+      }
     } else {
       return nullptr;
     }
@@ -2604,7 +2616,11 @@ template <typename A = AlVal>
     const auto raw = al_head(rest);
     const auto val = xac_parse_uint(raw);
     if (al_is_null(val)) {
-      return al_cons(nullptr, al_cat("invalid non-negative integer for ", flag, ": ", raw));
+      if (al_equal(key, "max-bytes") || al_equal(key, "max-steps") || al_equal(key, "timeout-ms")) {
+        return al_cons(nullptr, al_cat(flag, " must be a positive decimal integer (in 61-bit range): ", raw));
+      } else {
+        return al_cons(nullptr, al_cat("invalid non-negative integer for ", flag, ": ", raw));
+      }
     } else {
       return xac_parse_args_loop(al_tail(rest), al_put(opts, key, raw));
     }

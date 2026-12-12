@@ -190,13 +190,13 @@ msort_str_all(Runs) ->
 sort_strings(Xs) ->
     msort_str_all(msort_str_init(Xs, nil)).
 
-%% Join a reversed list of string chunks into one string.
+%% Join a reversed list of string chunks into one string in O(N) total time via bytes-concat.
 % local
 % -spec join_chunks(list(string()), string()) -> string().
 join_chunks(Chunks, Acc) ->
-    case (Chunks =:= nil orelse Chunks =:= []) of
-        true -> Acc;
-        false -> join_chunks(al_cdr(Chunks), (al_car(Chunks) ++ Acc))
+    case (al_len(Acc) =:= 0) of
+        true -> bytes_concat(lists:reverse(Chunks));
+        false -> bytes_concat(lists:reverse(al_cons(Acc, Chunks)))
     end.
 
 %% Pointwise maximum merge of keys from ks in src into dst (keeping only positive entries).

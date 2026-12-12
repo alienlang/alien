@@ -9,6 +9,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -6192,6 +6193,9 @@ def xav_fs_test_cli_guards() -> str | None:
         xav_default_cfg()
     )
     c16 = xav_parse_args_loop(["--strict-unpriv", "--allow-priv-isa"], xav_default_cfg())
+    c17 = xav_parse_args_loop(["--jobs", "2305843009213693953"], xav_default_cfg())
+    c18 = xav_parse_args_loop(["--jobs", "99999999999999999999999"], xav_default_cfg())
+    c19 = xav_parse_args_loop(["--jobs", "8"], xav_default_cfg())
     if al_truthy(head(c1)):
         return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed"
     elif al_truthy(head(c2)):
@@ -6226,6 +6230,12 @@ def xav_fs_test_cli_guards() -> str | None:
         return "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
     elif al_truthy(head(c16)):
         return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed"
+    elif al_truthy(head(c17)):
+        return "cli-jobs failed: 61-bit wraparound --jobs 2305843009213693953 unexpectedly parsed"
+    elif al_truthy(head(c18)):
+        return "cli-jobs failed: huge --jobs unexpectedly parsed"
+    elif ((head(c19) is None) or (not al_num_eq(tail(c19).get("jobs"), 8))):
+        return "cli-jobs failed: valid --jobs 8 rejected"
     else:
         return None
 

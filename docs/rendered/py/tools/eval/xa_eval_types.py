@@ -1954,14 +1954,18 @@ def xae_fix64p(v):
         )
     )
 
-# Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits.
+# Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow.
 def xae_parse_uint_loop(s: str, i: int, n: int, acc: int) -> int:
     if (i >= n):
         return acc
     else:
         c = al_at(s, i)
         if ((c >= 48) and (c <= 57)):
-            return xae_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+            d = al_wrap((c - 48))
+            if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
+                return -1
+            else:
+                return xae_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
         else:
             return -1
 

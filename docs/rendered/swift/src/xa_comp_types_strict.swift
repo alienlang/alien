@@ -58,7 +58,7 @@ func xaGtypTpFmtName(_ nm: Any?) -> Any? {
     if stringp(nm) {
         return nm
     } else if pairp(nm) {
-        return "<" + (stringp(nm.0) ? nm.0 + nm.1 : nm.1) + ">"
+        return "<" + ((stringp(nm.0) ? nm.0 + nm.1 : nm.1)) + ">"
     } else {
         return "?"
     }
@@ -113,7 +113,7 @@ func xaGtypPidNoms(_ keys: Any?, _ st0: Any?) -> Any? {
 /// Fixpoint loop of `xa-gtyp-pid-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
 func xaGtypPidFix(_ decls: Any?, _ tbl: Any?) -> Any? {
     let r = xaGtypPidPass(decls, tbl, nil, nil)
-    if nth(0, r) != nil {
+    if (nth(0, r)) != nil {
         return xaGtypPidFix(nth(2, r), nth(1, r))
     } else {
         return tbl
@@ -127,7 +127,7 @@ func xaGtypPidPass(_ decls: Any?, _ tbl: Any?, _ moved: Any?, _ pend: Any?) -> A
     } else {
         let d = decls.0
         let s0 = xaAvlPut(" ?pidnoms", tbl, nil)
-        if xaGtypAnyTypedPidP(d.1, s0) != nil {
+        if (xaGtypAnyTypedPidP(d.1, s0)) != nil {
             return xaGtypPidPass(decls.1, xaAvlPut(d.0, true, tbl), true, pend)
         } else {
             return xaGtypPidPass(decls.1, tbl, moved, (d, pend))
@@ -168,7 +168,7 @@ func xaGtypFnNoms(_ keys: Any?, _ st0: Any?) -> Any? {
 /// Fixpoint loop of `xa-gtyp-fn-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
 func xaGtypFnFix(_ decls: Any?, _ tbl: Any?) -> Any? {
     let r = xaGtypFnPass(decls, tbl, nil, nil)
-    if nth(0, r) != nil {
+    if (nth(0, r)) != nil {
         return xaGtypFnFix(nth(2, r), nth(1, r))
     } else {
         return tbl
@@ -182,7 +182,7 @@ func xaGtypFnPass(_ decls: Any?, _ tbl: Any?, _ moved: Any?, _ pend: Any?) -> An
     } else {
         let d = decls.0
         let s0 = xaAvlPut(" ?fnnoms", tbl, nil)
-        if xaGtypAnyFnP(d.1, s0) != nil {
+        if (xaGtypAnyFnP(d.1, s0)) != nil {
             return xaGtypFnPass(decls.1, xaAvlPut(d.0, true, tbl), true, pend)
         } else {
             return xaGtypFnPass(decls.1, tbl, moved, (d, pend))
@@ -194,7 +194,7 @@ func xaGtypFnPass(_ decls: Any?, _ tbl: Any?, _ moved: Any?, _ pend: Any?) -> An
 func xaGtypAnyFnP(_ ts: Any?, _ subst: Any?) -> Any? {
     if ts == nil {
         return nil
-    } else if xaGtypTypeHasFnP(ts.0, subst) != nil {
+    } else if (xaGtypTypeHasFnP(ts.0, subst)) != nil {
         return true
     } else {
         return xaGtypAnyFnP(ts.1, subst)
@@ -211,7 +211,7 @@ func xaGtypTypeHasFnLoop(_ stk: Any?, _ subst: Any?) -> Any? {
         if d == nil {
             return xaGtypTypeHasFnLoop(rem, subst)
         } else if stringp(d) {
-            if xaGtypNomFnP(d, subst) != nil {
+            if (xaGtypNomFnP(d, subst)) != nil {
                 return true
             } else {
                 return xaGtypTypeHasFnLoop(rem, subst)
@@ -221,7 +221,7 @@ func xaGtypTypeHasFnLoop(_ stk: Any?, _ subst: Any?) -> Any? {
         } else if d.0 == "fn" {
             return true
         } else if (d.0 == "g" || d.0 == "m") {
-            if xaGtypNomFnP(d, subst) != nil {
+            if (xaGtypNomFnP(d, subst)) != nil {
                 return true
             } else {
                 let s1 = xaRevPrepend(nth(2, d), rem)
@@ -299,7 +299,7 @@ func xaGtypNtNoms(_ keys: Any?, _ st0: Any?) -> Any? {
 /// Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
 func xaGtypNtFix(_ decls: Any?, _ tbl: Any?, _ st0: Any?) -> Any? {
     let r = xaGtypNtPass(decls, tbl, st0, nil, nil)
-    if nth(0, r) != nil {
+    if (nth(0, r)) != nil {
         return xaGtypNtFix(nth(2, r), nth(1, r), st0)
     } else {
         return tbl
@@ -313,7 +313,7 @@ func xaGtypNtPass(_ decls: Any?, _ tbl: Any?, _ st0: Any?, _ moved: Any?, _ pend
     } else {
         let d = decls.0
         let st1 = (tbl == nil ? st0 : st0.merging([" ?ntnoms": tbl]) { _, new in new })
-        if xaGtypAnyNtP(d.1, st1) != nil {
+        if (xaGtypAnyNtP(d.1, st1)) != nil {
             return xaGtypNtPass(decls.1, xaAvlPut(d.0, true, tbl), st0, true, pend)
         } else {
             return xaGtypNtPass(decls.1, tbl, st0, moved, (d, pend))
@@ -325,7 +325,7 @@ func xaGtypNtPass(_ decls: Any?, _ tbl: Any?, _ st0: Any?, _ moved: Any?, _ pend
 func xaGtypAnyNtP(_ ts: Any?, _ st0: Any?) -> Any? {
     if ts == nil {
         return nil
-    } else if xaGtypTypeHasNtP(ts.0, st0, nil) != nil {
+    } else if (xaGtypTypeHasNtP(ts.0, st0, nil)) != nil {
         return true
     } else {
         return xaGtypAnyNtP(ts.1, st0)
@@ -343,7 +343,7 @@ func xaGtypTypeHasNtLoop(_ stk: Any?, _ st0: Any?, _ subst: Any?) -> Any? {
         if d == nil {
             return xaGtypTypeHasNtLoop(rem, st0, subst)
         } else if stringp(d) {
-            if (xaNtCodeP(d) != nil || xaGtypNomNtP(d, st0) != nil) {
+            if (xaNtCodeP(d) != nil || (xaGtypNomNtP(d, st0)) != nil) {
                 return true
             } else {
                 return xaGtypTypeHasNtLoop(rem, st0, subst)
@@ -351,7 +351,7 @@ func xaGtypTypeHasNtLoop(_ stk: Any?, _ st0: Any?, _ subst: Any?) -> Any? {
         } else if !pairp(d) {
             return xaGtypTypeHasNtLoop(rem, st0, subst)
         } else if (d.0 == "g" || d.0 == "m") {
-            if ((stringp(nth(1, d)) && (xaNtRep(nth(1, d), st0)) != nil) || xaGtypNomNtP(d, st0) != nil) {
+            if ((stringp(nth(1, d)) && (xaNtRep(nth(1, d), st0)) != nil) || (xaGtypNomNtP(d, st0)) != nil) {
                 return true
             } else {
                 let s1 = xaRevPrepend(nth(2, d), rem)
@@ -390,7 +390,7 @@ func xaGtypTypeHasNtP(_ t0: Any?, _ st0: Any?, _ subst: Any?) -> Any? {
         if d == nil {
             return nil
         } else if stringp(d) {
-            return (xaNtCodeP(d) != nil || xaGtypNomNtP(d, st0) != nil)
+            return (xaNtCodeP(d) != nil || (xaGtypNomNtP(d, st0)) != nil)
         } else if !pairp(d) {
             return nil
         } else {
@@ -434,7 +434,7 @@ func xaGtypTpDerived(_ tp: Any?, _ sfx: Any?, _ rk: Any?) -> Any? {
 /// carry an untyped `(pid M)` or closure payload, so directional upcasting and same-kind joins stay sound.
 func xaGtypTpScalarRefP(_ rk: Any?) -> Any? {
     return (stringp(rk) &&
-        (xaStrIn(
+        ((xaStrIn(
                 rk,
                 "nil",
                 "i64",
@@ -451,14 +451,14 @@ func xaGtypTpScalarRefP(_ rk: Any?) -> Any? {
                 "f32-vec",
                 "i32-vec",
                 "u8-vec"
-            ) != nil ||
+            )) != nil ||
             xaTypIsStructP(rk) != nil))
 }
 
 /// True when refined kind `rk` is a polymorphic container or callable (`pair`, `vec`, `map`, `pvec`, `future`, `fn`)
 /// whose unpacked elements/results must stay opaque rigid types rather than erasing to gradual `any`.
 func xaGtypTpPolyRefP(_ rk: Any?) -> Any? {
-    return (stringp(rk) && xaStrIn(rk, "pair", "vec", "map", "pvec", "future", "fn") != nil)
+    return (stringp(rk) && (xaStrIn(rk, "pair", "vec", "map", "pvec", "future", "fn")) != nil)
 }
 
 /// True when `d` is an opaque derived element `("tp" (root . path))` or a polymorphic container/callable-refined rigid
@@ -520,7 +520,7 @@ func xaGtypStructTpSafeLoop(_ stk: Any?, _ st0: Any?, _ subst: Any?, _ seen: Any
         if (t0 == nil || t0 == "__err__" || t0 == "__het__") {
             return nil
         } else if stringp(t0) {
-            if xaStrIn(
+            if (xaStrIn(
                 t0,
                 "i64",
                 "int",
@@ -538,20 +538,20 @@ func xaGtypStructTpSafeLoop(_ stk: Any?, _ st0: Any?, _ subst: Any?, _ seen: Any
                 "f32-vec",
                 "i32-vec",
                 "u8-vec"
-            ) != nil {
+            )) != nil {
                 return xaGtypStructTpSafeLoop(rem, st0, subst, seen, n + 1)
             } else if xaTypIsStructP(t0) != nil {
                 let nm = sub(t0, 7, Int64(t0.count))
-                if xaSbHasP(nm, seen) != nil {
+                if (xaSbHasP(nm, seen)) != nil {
                     return xaGtypStructTpSafeLoop(rem, st0, subst, seen, n + 1)
-                } else if xaGtypNomClaimP(t0, subst) != nil {
+                } else if (xaGtypNomClaimP(t0, subst)) != nil {
                     return nil
                 } else {
                     let tm = (st0 == nil ? nil : xaSbGetVal(" ?typmeta:" + nm, st0))
                     if (tm == nil || nth(0, tm) > 0) {
                         return nil
                     } else {
-                        let raws = (nth(3, tm) != nil ? xaDataVarsRawTypes(nth(2, tm), nil) : nth(2, tm))
+                        let raws = ((nth(3, tm)) != nil ? xaDataVarsRawTypes(nth(2, tm), nil) : nth(2, tm))
                         let fts = xaGtypRawList(raws, nil, st0, nil)
                         return xaGtypStructTpSafeLoop(xaRevPrepend(fts, rem), st0, subst, xaSbPut(nm, true, seen), n + 1)
                     }
@@ -570,21 +570,21 @@ func xaGtypStructTpSafeLoop(_ stk: Any?, _ st0: Any?, _ subst: Any?, _ seen: Any
         } else if (t0.0 == "g" || t0.0 == "m") {
             let nm = nth(1, t0)
             let `as` = nth(2, t0)
-            if xaStrIn(nm, "pid", "future") != nil {
+            if (xaStrIn(nm, "pid", "future")) != nil {
                 return nil
-            } else if xaStrIn(nm, "list", "vec", "pvec", "map", "pair", "tuple") != nil {
+            } else if (xaStrIn(nm, "list", "vec", "pvec", "map", "pair", "tuple")) != nil {
                 return xaGtypStructTpSafeLoop(xaRevPrepend(`as`, rem), st0, subst, seen, n + 1)
-            } else if xaGtypNomClaimP(t0, subst) != nil {
+            } else if (xaGtypNomClaimP(t0, subst)) != nil {
                 return nil
-            } else if xaSbHasP(nm, seen) != nil {
+            } else if (xaSbHasP(nm, seen)) != nil {
                 return xaGtypStructTpSafeLoop(xaRevPrepend(`as`, rem), st0, subst, seen, n + 1)
             } else {
                 let tm = (st0 == nil ? nil : xaSbGetVal(" ?typmeta:" + nm, st0))
-                if (tm == nil || xaGtypTparamsHasEffP(nth(1, tm)) != nil || xaListLen(`as`) < nth(0, tm)) {
+                if (tm == nil || (xaGtypTparamsHasEffP(nth(1, tm))) != nil || xaListLen(`as`) < nth(0, tm)) {
                     return nil
                 } else {
                     let tmap = xaGtypBindTmap(nth(1, tm), `as`, nil)
-                    let raws = (nth(3, tm) != nil ? xaDataVarsRawTypes(nth(2, tm), nil) : nth(2, tm))
+                    let raws = ((nth(3, tm)) != nil ? xaDataVarsRawTypes(nth(2, tm), nil) : nth(2, tm))
                     let fts = xaGtypRawList(raws, tmap, st0, nil)
                     return xaGtypStructTpSafeLoop(
                         xaRevPrepend(fts, xaRevPrepend(`as`, rem)),
@@ -665,7 +665,7 @@ func xaGtypTpPredKind(_ bn: Any?) -> Any? {
 /// wins, as in container and branch joins), and the call is re-checked under the new bindings, so two different
 /// protocols meeting through `(self)` are rejected as they are in any other argument order.
 func xaGtypStrictPidFix(_ hn: Any?, _ args: Any?, _ exps: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
-    if (state[10] != nil && xaGtypAnyTypedPidP(args, dyn.0) != nil) {
+    if (state[10] != nil && (xaGtypAnyTypedPidP(args, dyn.0)) != nil) {
         let rb = xaGtypStrictPidRebindLoop(reverse(xaGtypPushPairs(args, exps, nil)), dyn, 0, nil)
         if rb.0 == nil {
             return dyn
@@ -688,7 +688,7 @@ func xaGtypStrictPidFix(_ hn: Any?, _ args: Any?, _ exps: Any?, _ state: Any?, _
 func xaGtypAnyTypedPidP(_ ts: Any?, _ subst: Any?) -> Any? {
     if ts == nil {
         return nil
-    } else if xaGtypTypeHasTypedPidP(ts.0, subst) != nil {
+    } else if (xaGtypTypeHasTypedPidP(ts.0, subst)) != nil {
         return true
     } else {
         return xaGtypAnyTypedPidP(ts.1, subst)
@@ -716,7 +716,7 @@ func xaGtypPushOrCompatLoop(_ da: Any?, _ ks: Any?, _ dyn: Any?, _ stk: Any?) ->
         return stk
     } else {
         let k = ks.0
-        if (xaGtypCompatOne(da, k, dyn)).0 != nil {
+        if ((xaGtypCompatOne(da, k, dyn)).0) != nil {
             return xaGtypPushOrCompatLoop(da, ks.1, dyn, ((da, k), stk))
         } else {
             return xaGtypPushOrCompatLoop(da, ks.1, dyn, stk)
@@ -730,7 +730,7 @@ func xaGtypPushOrPairsLoop(_ ds: Any?, _ ks: Any?, _ dyn: Any?, _ stk: Any?) -> 
         return stk
     } else {
         let d = ds.0
-        if xaGtypTypeHasTypedPidP(d, dyn.0) != nil {
+        if (xaGtypTypeHasTypedPidP(d, dyn.0)) != nil {
             return xaGtypPushOrPairsLoop(ds.1, ks, dyn, xaGtypPushOrCompatLoop(d, ks, dyn, stk))
         } else {
             return xaGtypPushOrPairsLoop(ds.1, ks, dyn, stk)
@@ -759,9 +759,9 @@ func xaGtypStrictPidRebindLoop(_ stk: Any?, _ dyn: Any?, _ n: Any?, _ chg: Any?)
             let b = xaGtypDeref(tk, subst)
             if (b == nil || xaGtypOpenUvP(b) != nil) {
                 return xaGtypStrictPidRebindLoop(rem, dyn, n + 1, chg)
-            } else if (xaGtypTypeHasBarePidP(b, subst) != nil && xaGtypTypeHasTypedPidP(da, subst) != nil) {
+            } else if ((xaGtypTypeHasBarePidP(b, subst)) != nil && (xaGtypTypeHasTypedPidP(da, subst)) != nil) {
                 let mr = xaGtypStrictPidMerge2(da, b, b, dyn, true)
-                if (mr.0 != nil && xaGtypTypeHasTypedPidP(mr.0, mr.1.0) != nil) {
+                if (mr.0 != nil && (xaGtypTypeHasTypedPidP(mr.0, mr.1.0)) != nil) {
                     return xaGtypStrictPidRebindLoop(
                         rem,
                         (xaAvlPut(xaGtypUvKey(nth(1, lv)), mr.0, mr.1.0), mr.1.1),
@@ -868,8 +868,8 @@ func xaGtypStrictPidOrErasedP(_ da: Any?, _ ks: Any?, _ dyn: Any?, _ anyHit: Any
         return anyHit
     } else {
         let k = ks.0
-        if (xaGtypCompatOne(da, k, dyn)).0 != nil {
-            if xaGtypStrictPidBareErasureLoop([(da, k)], dyn, 0) != nil {
+        if ((xaGtypCompatOne(da, k, dyn)).0) != nil {
+            if (xaGtypStrictPidBareErasureLoop([(da, k)], dyn, 0)) != nil {
                 return xaGtypStrictPidOrErasedP(da, ks.1, dyn, true)
             } else {
                 return nil
@@ -894,7 +894,7 @@ func xaGtypStrictPidBareErasureLoop(_ stk: Any?, _ dyn: Any?, _ n: Any?) -> Any?
         let dk = xaGtypDeref(pr.1, subst)
         if (da == nil || dk == nil) {
             return xaGtypStrictPidBareErasureLoop(rem, dyn, n + 1)
-        } else if (dk == "pid" && xaGtypTypeHasTypedPidP(da, subst) != nil) {
+        } else if (dk == "pid" && (xaGtypTypeHasTypedPidP(da, subst)) != nil) {
             return true
         } else if (pairp(dk) && dk.0 == "?") {
             return xaGtypStrictPidBareErasureLoop(
@@ -907,8 +907,8 @@ func xaGtypStrictPidBareErasureLoop(_ stk: Any?, _ dyn: Any?, _ n: Any?) -> Any?
         } else if xaGtypOrP(da) != nil {
             return xaGtypStrictPidBareErasureLoop(xaGtypPushAllToOne(nth(1, da), dk, rem), dyn, n + 1)
         } else if xaGtypOrP(dk) != nil {
-            if (xaGtypTypeHasTypedPidP(da, subst) != nil &&
-                xaGtypStrictPidOrErasedP(da, nth(1, dk), dyn, nil) != nil) {
+            if ((xaGtypTypeHasTypedPidP(da, subst)) != nil &&
+                (xaGtypStrictPidOrErasedP(da, nth(1, dk), dyn, nil)) != nil) {
                 return true
             } else {
                 return xaGtypStrictPidBareErasureLoop(rem, dyn, n + 1)
@@ -1002,7 +1002,7 @@ func xaGtypStrictPidChkErasure(_ hn: Any?, _ args: Any?, _ exps: Any?, _ state: 
     } else {
         let ta = args.0
         let tk = exps.0
-        if (ta != nil && tk != nil && xaGtypStrictPidBareErasureLoop([(ta, tk)], dyn, 0) != nil) {
+        if (ta != nil && tk != nil && (xaGtypStrictPidBareErasureLoop([(ta, tk)], dyn, 0)) != nil) {
             fatalError("Type error in " + state[0] + ": argument to " + hn + " expected " + xaGtypFmtEval(tk, dyn.0, nil) + ", got " + xaGtypFmtEval(ta, dyn.0, nil))
         } else {
             return xaGtypStrictPidChkErasure(hn, args.1, exps.1, state, dyn)
@@ -1023,7 +1023,7 @@ func xaGtypHasInvContainerLoop(_ stk: Any?, _ subst: Any?) -> Any? {
             return xaGtypHasInvContainerLoop(rem, subst)
         } else if (d.0 == "g" || d.0 == "m") {
             if (stringp(nth(1, d)) &&
-                xaGtypHasNoncovPosP(nth(1, d), xaGtypInvMode(nth(1, d)), 0, xaListLen(nth(2, d)), subst) != nil) {
+                (xaGtypHasNoncovPosP(nth(1, d), xaGtypInvMode(nth(1, d)), 0, xaListLen(nth(2, d)), subst)) != nil) {
                 return true
             } else {
                 return xaGtypHasInvContainerLoop(xaRevPrepend(nth(2, d), rem), subst)
@@ -1052,7 +1052,7 @@ func xaGtypHasInvContainerP(_ tk: Any?, _ subst: Any?) -> Any? {
 func xaGtypPartitionInvArgs(_ args: Any?, _ exps: Any?, _ subst: Any?, _ invA: Any?, _ invE: Any?, _ restA: Any?, _ restE: Any?) -> Any? {
     if (args == nil || exps == nil) {
         return (xaRevPrepend(invA, xaAppendFast(reverse(restA), args)), xaRevPrepend(invE, xaAppendFast(reverse(restE), exps)))
-    } else if xaGtypHasInvContainerP(exps.0, subst) != nil {
+    } else if (xaGtypHasInvContainerP(exps.0, subst)) != nil {
         return xaGtypPartitionInvArgs(args.1, exps.1, subst, (args.0, invA), (exps.0, invE), restA, restE)
     } else {
         return xaGtypPartitionInvArgs(args.1, exps.1, subst, invA, invE, (args.0, restA), (exps.0, restE))
@@ -1071,7 +1071,7 @@ func xaGtypTypeHasTypedPidLoop(_ stk: Any?, _ subst: Any?) -> Any? {
         if d == nil {
             return xaGtypTypeHasTypedPidLoop(rem, subst)
         } else if stringp(d) {
-            if xaGtypNomPidP(d, subst) != nil {
+            if (xaGtypNomPidP(d, subst)) != nil {
                 return true
             } else {
                 return xaGtypTypeHasTypedPidLoop(rem, subst)
@@ -1081,7 +1081,7 @@ func xaGtypTypeHasTypedPidLoop(_ stk: Any?, _ subst: Any?) -> Any? {
         } else if (d.0 == "g" && nth(1, d) == "pid") {
             return true
         } else if (d.0 == "g" || d.0 == "m") {
-            if xaGtypNomPidP(d, subst) != nil {
+            if (xaGtypNomPidP(d, subst)) != nil {
                 return true
             } else {
                 let s1 = xaRevPrepend(nth(2, d), rem)
@@ -1229,7 +1229,7 @@ func xaGtypStrictPidMerge2(_ d1: Any?, _ d2: Any?, _ fb: Any?, _ dyn: Any?, _ st
         }
     }())
     if (strictP != nil &&
-        (xaGtypTypeHasTypedPidP(d1, dyn.0) != nil || xaGtypTypeHasTypedPidP(d2, dyn.0) != nil)) {
+        ((xaGtypTypeHasTypedPidP(d1, dyn.0)) != nil || (xaGtypTypeHasTypedPidP(d2, dyn.0)) != nil)) {
         let jr = xaGtypJoinEval(d1, d2, nil, dyn, 0, true)
         if jr.0 == nil {
             return (fb1, dyn)
@@ -1339,8 +1339,8 @@ func xaGtypAppendStrictElems(_ xs: Any?, _ subst: Any?, _ acc: Any?, _ hasStrict
                 subst,
                 (el, acc),
                 (hasStrict != nil ||
-                    xaGtypTypeHasTypedPidP(el, subst) != nil ||
-                    xaGtypTypeHasTpP(el, subst) != nil)
+                    (xaGtypTypeHasTypedPidP(el, subst)) != nil ||
+                    (xaGtypTypeHasTpP(el, subst)) != nil)
             )
         } else if (pairp(d) &&
             d.0 == "g" &&
@@ -1353,8 +1353,8 @@ func xaGtypAppendStrictElems(_ xs: Any?, _ subst: Any?, _ acc: Any?, _ hasStrict
                 subst,
                 (el, acc),
                 (hasStrict != nil ||
-                    xaGtypTypeHasTypedPidP(el, subst) != nil ||
-                    xaGtypTypeHasTpP(el, subst) != nil)
+                    (xaGtypTypeHasTypedPidP(el, subst)) != nil ||
+                    (xaGtypTypeHasTpP(el, subst)) != nil)
             )
         } else {
             return nil
@@ -1442,7 +1442,7 @@ func xaGtypApplyArgs(_ ft: Any?, _ remVals: Any?, _ remOrig: Any?, _ env: Any?, 
         } else if (pairp(lorig) &&
             symbolp(lorig.0) &&
             xaBiName(String(lorig.0)) == "list" &&
-            xaGtypBuiltinHeadP(String(lorig.0), env, state) != nil) {
+            (xaGtypBuiltinHeadP(String(lorig.0), env, state)) != nil) {
             let telems = lorig.1
             let nt = xaListLen(telems)
             if (sp != nil || (npre + nt) == want) {
@@ -1494,7 +1494,7 @@ func xaGtypApplyKnownEmptyP(_ remVals: Any?, _ remOrig: Any?, _ env: Any?, _ sta
                     (pairp(lo) &&
                         symbolp(lo.0) &&
                         xaBiName(String(lo.0)) == "list" &&
-                        xaGtypBuiltinHeadP(String(lo.0), env, state) != nil &&
+                        (xaGtypBuiltinHeadP(String(lo.0), env, state)) != nil &&
                         lo.1 == nil))))
     } else {
         return nil
@@ -1511,7 +1511,7 @@ func xaGtypEvalApplyLike(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env:
     if (pairp(ft0) && ft0.0 == "tp") {
         if xaGtypTpRefKind(ft0) == "fn" {
             if (state[10] != nil &&
-                !(xaGtypApplyKnownEmptyP(arg_vals.1, (pairp(args_orig) ? args_orig.1 : nil), env, state, dyn.0) != nil)) {
+                !((xaGtypApplyKnownEmptyP(arg_vals.1, (pairp(args_orig) ? args_orig.1 : nil), env, state, dyn.0)) != nil)) {
                 fatalError("Type error in " + state[0] + ": cannot " + hn + " functionp-refined type parameter of type " + xaGtypFmtEval(ft0, dyn.0, nil) + " with arguments under --strict-types")
             } else {
                 let _ng = xaGtypTpFnNegChk(hn, ft0, state, dyn.0)
@@ -1531,27 +1531,27 @@ func xaGtypEvalApplyLike(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env:
         }
     } else if (state[10] != nil &&
         (ft0 == nil || ft0 == "fn") &&
-        xaGtypAnyTypedPidP(arg_vals.1, dyn.0) != nil) {
+        (xaGtypAnyTypedPidP(arg_vals.1, dyn.0)) != nil) {
         fatalError("Type error in " + state[0] + ": cannot " + hn + " untyped callable to typed (pid ...) argument under --strict-types")
     } else if (pairp(ft0) && ft0.0 == "fn") {
         let sp = state[10]
-        let strictPidArgs = (sp != nil && xaGtypAnyTypedPidP(arg_vals.1, dyn.0) != nil)
+        let strictPidArgs = (sp != nil && (xaGtypAnyTypedPidP(arg_vals.1, dyn.0)) != nil)
         let strictPid = (strictPidArgs != nil ||
-            (sp != nil && xaGtypAnyTypedPidP(nth(1, ft0), dyn.0) != nil) ||
-            (sp != nil && xaGtypTypeHasTpP(["values", nth(1, ft0)], dyn.0) != nil))
+            (sp != nil && (xaGtypAnyTypedPidP(nth(1, ft0), dyn.0)) != nil) ||
+            (sp != nil && (xaGtypTypeHasTpP(["values", nth(1, ft0)], dyn.0)) != nil))
         let hasVn = xaVluTypeHasVnP(ft0, dyn.0)
         let isRest = (pairp(args_orig) &&
             symbolp(args_orig.0) &&
             args_orig.0 != nil &&
             (xaSbGet(" ?rest:" + String(args_orig.0), state[3])) != nil)
         let strictMono = (sp != nil && hasVn == nil && isRest == nil && (xaGtypHasUvGeP(nth(1, ft0), 0, dyn.0)) == nil)
-        let _pe = ((strictPidArgs != nil && xaGtypTypeHasBarePidP(["values", nth(1, ft0)], dyn.0) != nil) ? fatalError("Type error in " + state[0] + ": argument to " + hn + " cannot pass typed (pid ...) to bare pid function " + xaGtypFmtEval(ft0, dyn.0, nil)) : true)
+        let _pe = ((strictPidArgs != nil && (xaGtypTypeHasBarePidP(["values", nth(1, ft0)], dyn.0)) != nil) ? fatalError("Type error in " + state[0] + ": argument to " + hn + " cannot pass typed (pid ...) to bare pid function " + xaGtypFmtEval(ft0, dyn.0, nil)) : true)
         let _sl0 = (pairp(args_orig) ? xaGtypChkStrictLamArgs([args_orig.0], nil, state, dyn) : true)
         let remOrig = (pairp(args_orig) ? args_orig.1 : nil)
         let r = ({
             if strictPid != nil {
                 let ap = xaGtypApplyArgs(ft0, arg_vals.1, remOrig, env, state, dyn)
-                if nth(3, ap) != nil {
+                if (nth(3, ap)) != nil {
                     return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
                 } else {
                     let tl = xaGtypDeref((xaGtypSplitLast(arg_vals.1, nil)).1, dyn.0)
@@ -1563,7 +1563,7 @@ func xaGtypEvalApplyLike(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env:
                 return xaVluApplyVn(hn, ft0, args_orig, arg_vals, env, state, dyn)
             } else if strictMono != nil {
                 let ap = xaGtypApplyArgs(ft0, arg_vals.1, remOrig, env, state, dyn)
-                if nth(3, ap) != nil {
+                if (nth(3, ap)) != nil {
                     return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
                 } else {
                     let dyn1 = xaGtypChkApplyClaims(hn, arg_vals.1, remOrig, nth(1, ft0), env, state, nth(2, ap))
@@ -1596,9 +1596,9 @@ func xaGtypStrictFoldAccJoin(_ tinit: Any?, _ tret: Any?, _ dyn: Any?, _ strictP
         return (xaGtypFoldUnkJoin(tinit, tret, dyn.0), dyn)
     } else if (tret == nil || xaGtypEaP(tret) != nil || xaGtypJaP(tret) != nil) {
         return (xaGtypFoldUnkJoin(tret, tinit, dyn.0), dyn)
-    } else if xaGtypJaWashP(tinit, tret, dyn.0) != nil {
+    } else if (xaGtypJaWashP(tinit, tret, dyn.0)) != nil {
         return xaGtypJoin2Strict(tinit, tret, dyn, strictP)
-    } else if (strictP != nil && xaGtypPidGradualPairP(tinit, tret) != nil) {
+    } else if (strictP != nil && (xaGtypPidGradualPairP(tinit, tret)) != nil) {
         return (xaGtypPidStrictJoin(tinit, tret), dyn)
     } else {
         let ur = xaGtypUnifyOne(tinit, tret, dyn)
@@ -1638,8 +1638,8 @@ func xaGtypRecValType(_ tm: Any?, _ dyn: Any?, _ strictP: Any?) -> Any? {
             if (jv == nil || jv == "__het__" || xaGtypJaP(jv) != nil) {
                 if (strictP != nil ||
                     xaGtypTypeHasEffP(ftys) != nil ||
-                    xaGtypAnyNegP(ftys, sub) != nil ||
-                    xaGtypAnyTypedPidP(ftys, sub) != nil) {
+                    (xaGtypAnyNegP(ftys, sub)) != nil ||
+                    (xaGtypAnyTypedPidP(ftys, sub)) != nil) {
                     return (xaGtypMkOr(xaGtypResolveList(ftys, sub, nil)), dyn1)
                 } else {
                     return ("het", dyn1)
@@ -1665,8 +1665,8 @@ func xaGtypMergeSlotClosed(_ a: Any?, _ b: Any?, _ dyn: Any?, _ strictP: Any?) -
         let pairLs = [a, b]
         if (strictP != nil ||
             xaGtypTypeHasEffP(pairLs) != nil ||
-            xaGtypAnyNegP(pairLs, sub) != nil ||
-            xaGtypAnyTypedPidP(pairLs, sub) != nil) {
+            (xaGtypAnyNegP(pairLs, sub)) != nil ||
+            (xaGtypAnyTypedPidP(pairLs, sub)) != nil) {
             return (xaGtypMkOr(xaGtypResolveList(pairLs, sub, nil)), dyn1)
         } else {
             return ("wide", dyn1)
@@ -1710,8 +1710,8 @@ func xaGtypVecsetTupleDyn(_ t0: Any?, _ ts: Any?, _ tval: Any?, _ state: Any?, _
     let all = (tval, ts)
     let sub = dyn1.0
     let mustClose = (strictP != nil ||
-        xaGtypAnyTypedPidP(all, sub) != nil ||
-        (!(xaGtypAnyNegP(all, sub) != nil) && xaGtypTypeHasEffP(all) != nil))
+        (xaGtypAnyTypedPidP(all, sub)) != nil ||
+        (!((xaGtypAnyNegP(all, sub)) != nil) && xaGtypTypeHasEffP(all) != nil))
     if !(mustClose != nil) {
         return (xaGtypVecsetWiden(t0, tval, ["g", "vec", [nil]], sub), dyn1)
     } else {
@@ -1730,8 +1730,8 @@ func xaGtypVecrefHetDyn(_ lits: Any?, _ state: Any?, _ dyn1: Any?) -> Any? {
     let sub = dyn1.0
     if !pairp(lits) {
         return (nil, dyn1)
-    } else if (xaGtypAnyTypedPidP(lits, sub) != nil ||
-        (!(xaGtypAnyNegP(lits, sub) != nil) && xaGtypTypeHasEffP(lits) != nil)) {
+    } else if ((xaGtypAnyTypedPidP(lits, sub)) != nil ||
+        (!((xaGtypAnyNegP(lits, sub)) != nil) && xaGtypTypeHasEffP(lits) != nil)) {
         let jr = xaGtypJoinList(lits, dyn1, state[10])
         let jt = jr.0
         let dyn2 = jr.1
@@ -1752,7 +1752,7 @@ func xaGtypVecrefNomDyn(_ hn: Any?, _ t0: Any?, _ idx: Any?, _ state: Any?, _ dy
             return sub(t0, 7, Int64(t0.count))
         } else if (pairp(t0) &&
             t0.0 == "g" &&
-            !(xaStrIn(nth(1, t0), "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future") != nil) &&
+            !((xaStrIn(nth(1, t0), "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future")) != nil) &&
             (xaGtrecNameP(nth(1, t0))) == nil) {
             return nth(1, t0)
         } else {
@@ -1763,18 +1763,18 @@ func xaGtypVecrefNomDyn(_ hn: Any?, _ t0: Any?, _ idx: Any?, _ state: Any?, _ dy
     if tm == nil {
         return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1))
     } else {
-        let hdrTy = (nth(3, tm) != nil ? "i64" : "sym")
+        let hdrTy = ((nth(3, tm)) != nil ? "i64" : "sym")
         if (numberp(idx) && !f64p(idx) && idx == 0) {
             return (hdrTy, dyn1)
         } else {
             let tmap = (pairp(t0) ? xaGtypBindTmap(nth(1, tm), nth(2, t0), nil) : xaGtypTmOwnTmap(tm))
-            let rawts = (nth(3, tm) != nil ? xaDataVarsRawTypes(nth(2, tm), nil) : nth(2, tm))
+            let rawts = ((nth(3, tm)) != nil ? xaDataVarsRawTypes(nth(2, tm), nil) : nth(2, tm))
             let ftys = xaGtypRawList(rawts, tmap, st0, nil)
             let all = (hdrTy, ftys)
             let sub = dyn1.0
             if (state[10] != nil ||
-                xaGtypAnyTypedPidP(all, sub) != nil ||
-                (!(xaGtypAnyNegP(all, sub) != nil) && xaGtypTypeHasEffP(all) != nil)) {
+                (xaGtypAnyTypedPidP(all, sub)) != nil ||
+                (!((xaGtypAnyNegP(all, sub)) != nil) && xaGtypTypeHasEffP(all) != nil)) {
                 return (xaGtypMkOr(xaGtypResolveList(all, sub, nil)), dyn1)
             } else {
                 return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1))

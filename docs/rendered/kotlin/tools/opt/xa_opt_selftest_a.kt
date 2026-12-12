@@ -2377,11 +2377,16 @@ fun xaoStN07CliLibDir(laws: Any?, tmpDir: Any?, lib1: Any?, lib2: Any?): Any? {
         xaoDefaultOpts()
     )
     val cliMiss = xaoParseArgsLoop(listOf("--lib-dir"), xaoDefaultOpts())
+    val cliOvf = xaoParseArgsLoop(listOf("--iters", "2305843009213693954"), xaoDefaultOpts())
     val cliOk = (cliRes.first != null &&
         reverse(cliRes.second["lib-dirs"]) == listOf(lib1, lib2) &&
         (xaoValidateLibDirs(listOf(lib1, lib2))) == null &&
         (xaoValidateLibDirs(listOf(xaoPathJoin(tmpDir, "no-such-dir")))) != null &&
-        cliMiss.first == null)
+        cliMiss.first == null &&
+        cliOvf.first == null &&
+        xaoParseUint("000100") == 100L &&
+        xaoParseUint("1152921504606846975") == 1152921504606846975L &&
+        xaoParseUint("1152921504606846976") == null)
     val r4 = xaoStReport(
         "n07-cli-lib-dir-flag",
         cliOk,

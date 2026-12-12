@@ -272,6 +272,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -1138,19 +1144,25 @@ template <typename A = AlVal>
   return al_cat(al_str(whole), ".", al_str(frac));
 }
 
-/// Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes.
+/// Accumulate an unsigned decimal integer in signed 61-bit fixnum range, returning nil on invalid bytes or overflow.
 [[nodiscard]] AlVal xao_parse_uint_loop(auto s, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
   } else {
     const auto c = al_at(s, i);
     if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return xao_parse_uint_loop(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        ((acc * int64_t{10}) + al_fx_sub(c, int64_t{48}))
-      );
+      const auto d = al_fx_sub(c, int64_t{48});
+      if ((acc > int64_t{115292150460684697LL}) ||
+        ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
+        return nullptr;
+      } else {
+        return xao_parse_uint_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
+        );
+      }
     } else {
       return nullptr;
     }

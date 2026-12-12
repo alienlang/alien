@@ -2990,6 +2990,7 @@ pub fn xao_st_n07_cli_lib_dir(laws: Val, tmp_dir: Val, lib1: Val, lib2: Val) -> 
         xao_default_opts()
     );
     let cli_miss = xao_parse_args_loop(vec!["--lib-dir"], xao_default_opts());
+    let cli_ovf = xao_parse_args_loop(vec!["--iters", "2305843009213693954"], xao_default_opts());
     let cli_ok = if al_truthy(&(head(cli_res))) {
         (
             (reverse(tail(cli_res).get("lib-dirs")) == vec![lib1, lib2]) &&
@@ -2997,7 +2998,19 @@ pub fn xao_st_n07_cli_lib_dir(laws: Val, tmp_dir: Val, lib1: Val, lib2: Val) -> 
                 (xao_validate_lib_dirs(vec![lib1, lib2])).is_none() &&
                 (
                     (!((xao_validate_lib_dirs(vec![xao_path_join(tmp_dir, "no-such-dir")])).is_none())) &&
-                    head(cli_miss).is_none()
+                    (
+                        head(cli_miss).is_none() &&
+                        (
+                            head(cli_ovf).is_none() &&
+                            (
+                                (xao_parse_uint("000100") == 100) &&
+                                (
+                                    (xao_parse_uint("1152921504606846975") == 1152921504606846975) &&
+                                    xao_parse_uint("1152921504606846976").is_none()
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )

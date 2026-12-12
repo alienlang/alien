@@ -2960,3 +2960,22 @@
         ((pairp sub) sub)
         ((and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps)
         (t pl0)))))
+
+;; Propagate `ref:`/`lbv:` on single-pred params (`bps` = nil) or loop-invariant header params (`bps` = back-edge preds).
+(def xa-air-opt-dp-bind-rel (params ea (j i64) bps tname blocks pm0 pm)
+  (if (or (null params) (null ea)) pm
+    (let* ((pn (xa-air-v-param-name (car params))) (a (car ea))
+           (ok (and (equal (str (xa-air-v-param-type (car params))) "val") (eq (xa-air-v-op-tag a) 'var)
+                    (or (null bps) (xa-air-opt-dp-all-be-id-p bps j pn tname blocks))))
+           (av (if ok (xa-air-v-op-arg1 a) nil))
+           (pm1 (if (null av) pm (put pm (cat "ref:" pn) (xa-air-opt-dp-ref-get av pm0))))
+           (lbv (if (null av) nil (get pm0 (cat "lbv:" av))))
+           (pm2 (if (null lbv) pm1 (put pm1 (cat "lbv:" pn) lbv))))
+      (xa-air-opt-dp-bind-rel (cdr params) (cdr ea) (fx+ j 1) bps tname blocks pm0 pm2))))
+
+;; True when every back-edge pred in `bps` passes `(var pn)` unchanged at param index `j` of `tname`.
+(def- xa-air-opt-dp-all-be-id-p (bps (j i64) pn tname blocks)
+  (if (null bps) t
+    (let ((ea (xa-air-opt-dp-pred-eargs (car bps) tname blocks)))
+      (and (pairp ea) (fx< j (xa-list-len ea)) (equal (nth j ea) (list 'var pn))
+           (xa-air-opt-dp-all-be-id-p (cdr bps) j pn tname blocks)))))

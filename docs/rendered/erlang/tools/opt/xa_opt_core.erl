@@ -525,14 +525,19 @@ xao_format_ms(DtNs) ->
     Frac = al_mod(Tenths, 10),
     (al_str(Whole) ++ "." ++ al_str(Frac)).
 
-%% Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes.
+%% Accumulate an unsigned decimal integer in signed 61-bit fixnum range, returning nil on invalid bytes or overflow.
 xao_parse_uint_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
         false ->
             C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
-                true -> xao_parse_uint_loop(S, al_wrap((I + 1)), N, ((Acc * 10) + al_wrap((C - 48))));
+                true ->
+                    D = al_wrap((C - 48)),
+                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                        true -> nil;
+                        false -> xao_parse_uint_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end;
                 false -> nil
             end
     end.

@@ -6718,6 +6718,9 @@ fn xav_fs_test_cli_guards() -> Option<String> {
         xav_default_cfg()
     );
     let c16 = xav_parse_args_loop(vec!["--strict-unpriv", "--allow-priv-isa"], xav_default_cfg());
+    let c17 = xav_parse_args_loop(vec!["--jobs", "2305843009213693953"], xav_default_cfg());
+    let c18 = xav_parse_args_loop(vec!["--jobs", "99999999999999999999999"], xav_default_cfg());
+    let c19 = xav_parse_args_loop(vec!["--jobs", "8"], xav_default_cfg());
     if al_truthy(&(head(c1))) {
         "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed"
     } else if al_truthy(&(head(c2))) {
@@ -6752,6 +6755,12 @@ fn xav_fs_test_cli_guards() -> Option<String> {
         "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
     } else if al_truthy(&(head(c16))) {
         "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed"
+    } else if al_truthy(&(head(c17))) {
+        "cli-jobs failed: 61-bit wraparound --jobs 2305843009213693953 unexpectedly parsed"
+    } else if al_truthy(&(head(c18))) {
+        "cli-jobs failed: huge --jobs unexpectedly parsed"
+    } else if (head(c19).is_none() || (!(tail(c19).get("jobs") == 8))) {
+        "cli-jobs failed: valid --jobs 8 rejected"
     } else {
         None
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2974,8 +2974,7 @@ fn xa_air_dbp_rw_blks(blks: Val, b: i64, nb: i64, drop_m: Val, acc: Val) -> Val 
 }
 
 /// Collect incoming edges to target block `hname`: returns list of `(from-bid . arg-at-pos)`.
-// local
-fn xa_air_uiv_in_edges(blks: Val, b: i64, nb: i64, hname: Val, pos: i64, acc: Val) -> Val {
+pub fn xa_air_uiv_in_edges(blks: Val, b: i64, nb: i64, hname: Val, pos: i64, acc: Val) -> Val {
     if (b >= nb) {
         reverse(acc)
     } else {
@@ -3135,14 +3134,21 @@ fn xa_air_uiv_chk_insts(insts: Val, i: i64, n: i64, iv: Val, iv_bits: Val, back_
             al_truthy(&(xa_air_uiv_fix_bits_p(nth(1, args), valtbl, blks)))) {
             xa_air_uiv_chk_insts(insts, al_wrap((i + 1)), n, iv, iv_bits, back_var, valtbl, blks, step_op, sub8_m, cons(cons(d0, nth(1, args)), cmps), sars)
         } else if (al_truthy(&(one)) &&
-            (op == "l.sub") &&
-            pairp(args) &&
-            pairp(tail(args)) &&
-            al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) &&
-            (xa_air_v_op_arg1(nth(0, args)) == iv_bits) &&
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
-            (xa_air_v_op_arg1(nth(1, args)) == 8)) {
-            xa_air_uiv_chk_insts(insts, al_wrap((i + 1)), n, iv, iv_bits, back_var, valtbl, blks, step_op, cons(d0, sub8_m), cmps, sars)
+            (((op == "l.sub") &&
+                    pairp(args) &&
+                    pairp(tail(args)) &&
+                    al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) &&
+                    (xa_air_v_op_arg1(nth(0, args)) == iv_bits) &&
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+                    (xa_air_v_op_arg1(nth(1, args)) == 8)) ||
+                ((op == "l.add") &&
+                    pairp(args) &&
+                    pairp(tail(args)) &&
+                    al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) &&
+                    (xa_air_v_op_arg1(nth(0, args)) == iv_bits) &&
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+                    (xa_air_v_op_arg1(nth(1, args)) == iv_bits)))) {
+            xa_air_uiv_chk_insts(insts, al_wrap((i + 1)), n, iv, iv_bits, back_var, valtbl, blks, step_op, cons(cons(d0, (if (op == "l.add") { sym("dbl") } else { sym("sub1") })), sub8_m), cmps, sars)
         } else if (al_truthy(&(one)) &&
             (op == "l.sar") &&
             pairp(args) &&
@@ -3186,6 +3192,27 @@ fn xa_air_uiv_chk_insts(insts: Val, i: i64, n: i64, iv: Val, iv_bits: Val, back_
     }
 }
 
+/// Lookup `vn` in `sub8-m` alist `((name . kind) ...)`, returning `'sub1`/`'dbl` or nil.
+// local
+fn xa_air_uiv_sub8_kind(vn: Val, sub8_m: Val) -> Val {
+    if sub8_m.is_none() {
+        None
+    } else if (head(head(sub8_m)) == vn) {
+        tail(head(sub8_m))
+    } else {
+        xa_air_uiv_sub8_kind(vn, tail(sub8_m))
+    }
+}
+
+// local
+fn xa_air_uiv_sub8_names(sub8_m: Val, acc: Val) -> Val {
+    if sub8_m.is_none() {
+        acc
+    } else {
+        xa_air_uiv_sub8_names(tail(sub8_m), cons(head(head(sub8_m)), acc))
+    }
+}
+
 /// Verify that every use of each `sub8` temp in `sub8-m` is strictly `(l.sar sub8 3)` (no other uses).
 // local
 fn xa_air_uiv_check_sub8s(blks: Val, b: i64, nb: i64, sub8_m: Val, sar_m: Val) -> Val {
@@ -3200,7 +3227,7 @@ fn xa_air_uiv_check_sub8s(blks: Val, b: i64, nb: i64, sub8_m: Val, sar_m: Val) -
         } else {
             let tm = xa_air_blk_term(blk);
             let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
-            if al_truthy(&(xa_air_uiv_any_in_ops_p(targs, sub8_m))) {
+            if al_truthy(&(xa_air_uiv_any_in_ops_p(targs, xa_air_uiv_sub8_names(sub8_m, None)))) {
                 None
             } else {
                 xa_air_uiv_check_sub8s(blks, al_wrap((b + 1)), nb, sub8_m, r)
@@ -3231,7 +3258,8 @@ fn xa_air_uiv_chk_sub8_insts(insts: Val, i: i64, n: i64, sub8_m: Val, sar_m: Val
         let op = xa_air_inst_op(ins).to_string();
         let args = xa_air_inst_args(ins);
         let dsts = xa_air_inst_dsts(ins);
-        if (!(al_truthy(&(xa_air_uiv_any_in_ops_p(args, sub8_m))))) {
+        let snames = xa_air_uiv_sub8_names(sub8_m, None);
+        if (!(al_truthy(&(xa_air_uiv_any_in_ops_p(args, snames))))) {
             xa_air_uiv_chk_sub8_insts(insts, al_wrap((i + 1)), n, sub8_m, sar_m)
         } else if (pairp(dsts) &&
             tail(dsts).is_none() &&
@@ -3239,10 +3267,10 @@ fn xa_air_uiv_chk_sub8_insts(insts: Val, i: i64, n: i64, sub8_m: Val, sar_m: Val
             pairp(args) &&
             pairp(tail(args)) &&
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) &&
-            al_truthy(&(xa_air_h2l_bce_mem_p(xa_air_v_op_arg1(nth(0, args)), sub8_m))) &&
+            (!((xa_air_uiv_sub8_kind(xa_air_v_op_arg1(nth(0, args)), sub8_m)).is_none())) &&
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
             (xa_air_v_op_arg1(nth(1, args)) == 3)) {
-            xa_air_uiv_chk_sub8_insts(insts, al_wrap((i + 1)), n, sub8_m, map_put(sar_m, xa_air_v_dst_name(head(dsts)), true))
+            xa_air_uiv_chk_sub8_insts(insts, al_wrap((i + 1)), n, sub8_m, map_put(sar_m, xa_air_v_dst_name(head(dsts)), xa_air_uiv_sub8_kind(xa_air_v_op_arg1(nth(0, args)), sub8_m)))
         } else {
             None
         }
@@ -3321,9 +3349,21 @@ fn xa_air_uiv_src_rng(src: Val, valtbl: Val) -> Val {
     }
 }
 
-/// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
+/// True when alist `sub8-m` contains any `'dbl` `(l.add iv-bits iv-bits)` entry.
 // local
-fn xa_air_uiv_nowrap_p(iv_fs: Val, step_src: Val, valtbl: Val) -> Val {
+fn xa_air_uiv_has_dbl_p(sub8_m: Val) -> Val {
+    if sub8_m.is_none() {
+        None
+    } else if al_eq(tail(head(sub8_m)), sym("dbl")) {
+        true
+    } else {
+        xa_air_uiv_has_dbl_p(tail(sub8_m))
+    }
+}
+
+/// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, `iv - step`, and (when `has-dbl`) 64-bit `2 * (iv * 8)` (`|iv| <= 2^59 - 1`).
+// local
+fn xa_air_uiv_nowrap_p(iv_fs: Val, step_src: Val, valtbl: Val, has_dbl: Val) -> Val {
     let ir = xa_air_opt_kb_param_rng(iv_fs);
     let sr = xa_air_uiv_src_rng(step_src, valtbl);
     (
@@ -3338,7 +3378,13 @@ fn xa_air_uiv_nowrap_p(iv_fs: Val, step_src: Val, valtbl: Val) -> Val {
                         ((tail(ir) + tail(sr)) <= 576460752303423487) &&
                         (
                             ((head(ir) - tail(sr)) >= -576460752303423488) &&
-                            ((tail(ir) - head(sr)) <= 576460752303423487)
+                            (
+                                ((tail(ir) - head(sr)) <= 576460752303423487) &&
+                                (
+                                    (!al_truthy(&(has_dbl))) ||
+                                    ((head(ir) >= -576460752303423487) && (tail(ir) <= 576460752303423487))
+                                )
+                            )
                         )
                     )
                 )
@@ -3447,7 +3493,7 @@ fn xa_air_uiv_rw_insts(insts: Val, i: i64, n: i64, iv_bits: Val, iv_u: Val, add_
         let one = (pairp(dsts) && tail(dsts).is_none());
         let d0 = (if al_truthy(&(one)) { xa_air_v_dst_name(head(dsts)) } else { None });
         if (al_truthy(&(one)) &&
-            ((d0 == iv_bits) || (d0 == back_var) || al_truthy(&(xa_air_h2l_bce_mem_p(d0, sub8_m))))) {
+            ((d0 == iv_bits) || (d0 == back_var) || (!((xa_air_uiv_sub8_kind(d0, sub8_m)).is_none())))) {
             xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, acc)
         } else if (al_truthy(&(one)) && (d0 == add_var)) {
             let nins = xa_air_mk_inst(
@@ -3460,25 +3506,29 @@ fn xa_air_uiv_rw_insts(insts: Val, i: i64, n: i64, iv_bits: Val, iv_u: Val, add_
             );
             xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, cons(nins, acc))
         } else if (al_truthy(&(one)) && (!sar_m.get(d0).is_none())) {
-            let nins = if al_eq(sar_m.get(d0), sym("id")) {
-                xa_air_mk_inst(
-                    dsts,
-                    "l.or",
-                    vec![vec![sym("var"), iv_u], vec![sym("imm-i"), 0]],
-                    None,
-                    xa_air_inst_src(ins),
-                    None
-                )
-            } else {
-                xa_air_mk_inst(
-                    dsts,
-                    "l.sub",
-                    vec![vec![sym("var"), iv_u], vec![sym("imm-i"), 1]],
-                    None,
-                    xa_air_inst_src(ins),
-                    None
-                )
-            };
+            let sk = sar_m.get(d0);
+            let nins = (if al_eq(sk, sym("id")) { xa_air_mk_inst(
+                dsts,
+                "l.or",
+                vec![vec![sym("var"), iv_u], vec![sym("imm-i"), 0]],
+                None,
+                xa_air_inst_src(ins),
+                None
+            ) } else { (if al_eq(sk, sym("dbl")) { xa_air_mk_inst(
+                dsts,
+                "l.add",
+                vec![vec![sym("var"), iv_u], vec![sym("var"), iv_u]],
+                None,
+                xa_air_inst_src(ins),
+                None
+            ) } else { xa_air_mk_inst(
+                dsts,
+                "l.sub",
+                vec![vec![sym("var"), iv_u], vec![sym("imm-i"), 1]],
+                None,
+                xa_air_inst_src(ins),
+                None
+            ) }) });
             xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, cons(nins, acc))
         } else if (al_truthy(&(one)) && (!cmp_m.get(d0).is_none())) {
             let nins = xa_air_mk_inst(
@@ -3497,8 +3547,7 @@ fn xa_air_uiv_rw_insts(insts: Val, i: i64, n: i64, iv_bits: Val, iv_u: Val, add_
 }
 
 /// Replace element at 0-based index `pos` in list `xs` with `v`.
-// local
-fn xa_air_uiv_set_nth(xs: Val, pos: i64, v: Val, acc: Val) -> Val {
+pub fn xa_air_uiv_set_nth(xs: Val, pos: i64, v: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else if (pos == 0) {
@@ -3552,8 +3601,7 @@ fn xa_air_uiv_rw_tops(ops: Val, hname: Val, pos: i64, new_op: Val, acc: Val) -> 
 }
 
 /// Collect all variable names referenced inside relational facts across `fn` (params + insts).
-// local
-fn xa_air_uiv_fact_refs(fn_: Val, blks: Val, b: i64, nb: i64, acc: Val) -> Val {
+pub fn xa_air_uiv_fact_refs(fn_: Val, blks: Val, b: i64, nb: i64, acc: Val) -> Val {
     if (b >= nb) {
         acc
     } else {
@@ -3641,8 +3689,8 @@ fn xa_air_uiv_try_param(fn_: Val, blks: Val, hbid: Val, pre_bid: Val, pos: i64, 
                 if (sar_m.is_none() ||
                     step_src.is_none() ||
                     lim_r.is_none() ||
-                    (!(al_truthy(&(xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl))))) ||
-                    (!(al_truthy(&(xa_air_uiv_no_fact_refs_p(cons(iv, cons(iv_bits, cons(add_var, cons(back_var, sub8_m)))), frefs))))) ||
+                    (!(al_truthy(&(xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl, xa_air_uiv_has_dbl_p(sub8_m)))))) ||
+                    (!(al_truthy(&(xa_air_uiv_no_fact_refs_p(cons(iv, cons(iv_bits, cons(add_var, cons(back_var, xa_air_uiv_sub8_names(sub8_m, None))))), frefs))))) ||
                     (!(al_truthy(&(xa_air_uiv_fresh_names_p(iv, tail(lim_r), valtbl))))) ||
                     (!(al_truthy(&(xa_air_uiv_single_use_p(blks, 0, blks.len(), add_var, back_var, 0, 0)))))) {
                     None
@@ -3692,8 +3740,7 @@ fn xa_air_uiv_fresh_lims_p(iv: Val, lims: Val, k: i64, valtbl: Val) -> Val {
 }
 
 /// Find the single `l.val.bits(iv)` instruction defining `iv-bits` in `insts`.
-// local
-fn xa_air_uiv_find_vbits(insts: Val, i: i64, n: i64, iv: Val) -> Val {
+pub fn xa_air_uiv_find_vbits(insts: Val, i: i64, n: i64, iv: Val) -> Val {
     if (i >= n) {
         None
     } else {

@@ -2577,7 +2577,17 @@ fun xaBeX64EmitFnBodySvTd(airLFn: Any?, raRes: Any?, locMap: Any?, vmap: Any?, f
     val swRes = if (isrP != null) ccwRes else xaBeX64ShrinkWrapEx(ccwRes.first, airLFn, fr, fnLbl, noguardP, svM, useCntM, ccwRes.second)
     val fxRes = xaBeX64FixExtJcc(swRes.first, fr, swRes.second, !(irRcs == irPeep))
     val irDead = xaBeX64DropDeadBlks(fxRes.first, null)
-    val irClean = if (isrP != null) irDead else xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet)
+    val irClean0 = if (isrP != null) irDead else xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet)
+    val irClean = run {
+        if (isrP != null ||
+            xaCmodSandboxP(fxRes.second) != null ||
+            (xaAirVHasAttrP(xaAirFnAttrs(airLFn), "ffi-export")) != null ||
+            (stringp(fnLbl) && fnLbl.size >= 3L && (stringEqAt(fnLbl, 0L, "rt_")) != null)) {
+            irClean0
+        } else {
+            xaBeX64PpR2Pass(irClean0)
+        }
+    }
     return xaDwsX64FinishFn(
         xaBeX64GuardSink(irClean, fxRes.second),
         dbgM,
@@ -2587,7 +2597,7 @@ fun xaBeX64EmitFnBodySvTd(airLFn: Any?, raRes: Any?, locMap: Any?, vmap: Any?, f
         vmap,
         fr,
         !(irRcs == irPeep),
-        !(irClean == irDead),
+        !(irClean0 == irDead),
         fxRes.second
     )
 }

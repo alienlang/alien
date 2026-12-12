@@ -4982,9 +4982,9 @@ func xaAirOptLFnPre(_ fn0: Any?) -> Any? {
         }
     }())
     if (xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) != nil {
-        return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2))))
+        return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2))))
     } else {
-        return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+        return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
     }
 }
 

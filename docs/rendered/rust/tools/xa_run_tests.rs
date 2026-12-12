@@ -1738,6 +1738,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_o2.aln",
         "src/xa_comp_o2_rewrite.aln",
         "src/xa_comp_o2_fbip.aln",
+        "src/xa_air_opt_r2.aln",
         "src/xa_comp_o2_noalloc.aln",
         "src/xa_comp_caps.aln",
         "src/xa_comp_caps_check.aln",
@@ -3331,6 +3332,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             need_cd,
             "o2airmid",
             xrt_aln_script(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-air-rel-bce-uiv", "", vec![
+            repo,
+            need_cd,
+            "o2airrelbce",
+            xrt_aln_script(repo, "tests/multi_target/o2_air_rel_bce_uiv_test.aln", None),
             env_s
         ]),
         xrt_mk_job(sym("temp-cmd"), "x64-uarch-codegen", "", vec![

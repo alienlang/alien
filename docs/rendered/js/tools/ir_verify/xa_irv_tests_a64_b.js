@@ -6505,6 +6505,9 @@ function xavFsTestCliGuards() {
     xavDefaultCfg()
   );
   const c16 = xavParseArgsLoop(["--strict-unpriv", "--allow-priv-isa"], xavDefaultCfg());
+  const c17 = xavParseArgsLoop(["--jobs", "2305843009213693953"], xavDefaultCfg());
+  const c18 = xavParseArgsLoop(["--jobs", "99999999999999999999999"], xavDefaultCfg());
+  const c19 = xavParseArgsLoop(["--jobs", "8"], xavDefaultCfg());
   if (al_truthy(head(c1))) {
     return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed";
   } else if (al_truthy(head(c2))) {
@@ -6539,6 +6542,12 @@ function xavFsTestCliGuards() {
     return "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed";
   } else if (al_truthy(head(c16))) {
     return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed";
+  } else if (al_truthy(head(c17))) {
+    return "cli-jobs failed: 61-bit wraparound --jobs 2305843009213693953 unexpectedly parsed";
+  } else if (al_truthy(head(c18))) {
+    return "cli-jobs failed: huge --jobs unexpectedly parsed";
+  } else if (((head(c19) === null) || (!((tail(c19).get("jobs") ?? null) === 8n)))) {
+    return "cli-jobs failed: valid --jobs 8 rejected";
   } else {
     return null;
   }

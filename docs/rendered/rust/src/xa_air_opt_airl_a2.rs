@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3751,8 +3751,7 @@ fn xa_air_ipa_lr_len_meet(a: Val, b: Val) -> Val {
 
 /// Join two half-bounded signed intervals (`'bot` = unseen, `(lo . hi)` where `nil` = `±∞`, `'top` = `(-∞, +∞)`).
 /// Sound directional widening sends any moving bound directly to `nil` (`±∞`), never a fake finite cap.
-// local
-fn xa_air_ipa_lr_rng_join(a: Val, b: Val, widen_p: bool) -> Val {
+pub fn xa_air_ipa_lr_rng_join(a: Val, b: Val, widen_p: bool) -> Val {
     if (a.is_none() || al_eq(a, sym("bot"))) {
         b
     } else if (b.is_none() || al_eq(b, sym("bot"))) {
@@ -3769,8 +3768,16 @@ fn xa_air_ipa_lr_rng_join(a: Val, b: Val, widen_p: bool) -> Val {
         if ((!al_truthy(&(lo_moved))) && (!al_truthy(&(hi_moved)))) {
             a
         } else {
-            let nlo = (if (lo1.is_none() || lo2.is_none()) { None } else { (if al_truthy(&(lo_moved)) { (if al_truthy(&(widen_p)) { (if (lo2 >= -1048576) { -1048576 } else { None }) } else { lo2 }) } else { lo1 }) });
-            let nhi = (if (hi1.is_none() || hi2.is_none()) { None } else { (if al_truthy(&(hi_moved)) { (if al_truthy(&(widen_p)) { (if (hi2 <= 1048576) { 1048576 } else { None }) } else { hi2 }) } else { hi1 }) });
+            let nlo = (if (lo1.is_none() || lo2.is_none()) { None } else { (if al_truthy(&(lo_moved)) { if al_truthy(&(widen_p)) {
+                (if (lo2 >= -1048576) { -1048576 } else { (if (lo2 >= -2147483648) { -2147483648 } else { (if (lo2 >= -1152921504606846976) { -1152921504606846976 } else { None }) }) })
+            } else {
+                lo2
+            } } else { lo1 }) });
+            let nhi = (if (hi1.is_none() || hi2.is_none()) { None } else { (if al_truthy(&(hi_moved)) { if al_truthy(&(widen_p)) {
+                (if (hi2 <= 1048576) { 1048576 } else { (if (hi2 <= 2147483647) { 2147483647 } else { (if (hi2 <= 1152921504606846975) { 1152921504606846975 } else { None }) }) })
+            } else {
+                hi2
+            } } else { hi1 }) });
             if (nlo.is_none() && nhi.is_none()) {
                 sym("top")
             } else {
@@ -3781,8 +3788,7 @@ fn xa_air_ipa_lr_rng_join(a: Val, b: Val, widen_p: bool) -> Val {
 }
 
 /// True when half-bounded interval `v` has finite `lo <= hi` (or at least one side unbounded).
-// local
-fn xa_air_ipa_lr_rng_ok_p(lo: Val, hi: Val) -> Val {
+pub fn xa_air_ipa_lr_rng_ok_p(lo: Val, hi: Val) -> Val {
     ((!(lo.is_none() && hi.is_none())) && (lo.is_none() || (hi.is_none() || (lo <= hi))))
 }
 
@@ -3861,8 +3867,7 @@ fn xa_air_ipa_lr_i64_rng(op: Val, rm: Val, addk_m: Val) -> Val {
 }
 
 /// Evaluate a `val` fixnum operand's half-bounded untagged integer interval (`'bot`, `(lo . hi)`, or `'top`) under `vrm`.
-// local
-fn xa_air_ipa_lr_val_rng(op: Val, vrm: Val) -> Val {
+pub fn xa_air_ipa_lr_val_rng(op: Val, vrm: Val) -> Val {
     if al_eq(xa_air_v_op_tag(op), sym("var")) {
         let v = vrm.get(xa_air_v_op_arg1(op));
         if al_eq(v, sym("bot")) {
@@ -3894,8 +3899,7 @@ fn xa_air_ipa_lr_val_len(op: Val, lm: Val) -> Val {
 
 /// Refine half-bounded interval `rm` along true (`pol=t`) or false (`pol=nil`) branch edge of `(op a b)`.
 /// Never fabricates a finite bound on an unbounded (`nil`) side except from an explicit comparison bound.
-// local
-fn xa_air_ipa_lr_edge_rm(ci: Val, pol: Val, rm: Val, addk_m: Val) -> Val {
+pub fn xa_air_ipa_lr_edge_rm(ci: Val, pol: Val, rm: Val, addk_m: Val) -> Val {
     if (!pairp(ci)) {
         rm
     } else {
@@ -3994,8 +3998,7 @@ fn xa_air_ipa_lr_sync_vrm(ci: Val, rm: Val, vbits_m: Val, vrm: Val) -> Val {
 }
 
 /// Load block 0 entry params from frozen `(plen-m prng-m)` into `(lm vrm)`; unseen candidate params stay `'top`/`'bot`.
-// local
-fn xa_air_ipa_lr_load_entry(nm: Val, is_cand: Val, ps: Val, idx: i64, plen_m: Val, prng_m: Val, lm: Val, vrm: Val) -> Val {
+pub fn xa_air_ipa_lr_load_entry(nm: Val, is_cand: Val, ps: Val, idx: i64, plen_m: Val, prng_m: Val, lm: Val, vrm: Val) -> Val {
     if ps.is_none() {
         cons(lm, vrm)
     } else {
@@ -4018,8 +4021,7 @@ fn xa_air_ipa_lr_load_entry(nm: Val, is_cand: Val, ps: Val, idx: i64, plen_m: Va
 }
 
 /// Load non-entry block params from `(blen-m brng-m)`; handler blocks ALWAYS load conservative `'bot`-len / `'top`-range!
-// local
-fn xa_air_ipa_lr_load_bp(pfx: Val, is_handler: Val, ps: Val, idx: i64, blen_m: Val, brng_m: Val, lm: Val, vrm: Val) -> Val {
+pub fn xa_air_ipa_lr_load_bp(pfx: Val, is_handler: Val, ps: Val, idx: i64, blen_m: Val, brng_m: Val, lm: Val, vrm: Val) -> Val {
     if (al_truthy(&(is_handler)) || ps.is_none()) {
         cons(lm, vrm)
     } else {
@@ -4031,15 +4033,14 @@ fn xa_air_ipa_lr_load_bp(pfx: Val, is_handler: Val, ps: Val, idx: i64, blen_m: V
         let lv = blen_m.get(k);
         let rv = brng_m.get(k);
         let lm1 = (if (pairp(lv) && al_eq(head(lv), sym("len"))) { map_put(lm, pn, lv) } else { (if ((lv.is_none() || al_eq(lv, sym("top"))) && (pty == "val")) { map_put(lm, pn, sym("top")) } else { lm }) });
-        let vrm1 = (if pairp(rv) { map_put(vrm, pn, rv) } else { (if ((rv.is_none() || al_eq(rv, sym("bot"))) && al_truthy(&(xa_air_v_has_fact_p(pfs, "fix")))) { map_put(vrm, pn, sym("bot")) } else { vrm }) });
+        let vrm1 = (if pairp(rv) { map_put(vrm, pn, rv) } else { (if ((rv.is_none() || al_eq(rv, sym("bot"))) && (pty == "val")) { map_put(vrm, pn, sym("bot")) } else { vrm }) });
         xa_air_ipa_lr_load_bp(pfx, None, tail(ps), al_wrap((idx + 1)), blen_m, brng_m, lm1, vrm1)
     }
 }
 
 /// Merge one call (`blk-edge-p = nil`) or intra-function block edge (`blk-edge-p = t`) into `(nplen nprng chg)`.
 /// `self-id` (`x := x`) is ONLY permitted on intra-function block edges (never across distinct functions!).
-// local
-fn xa_air_ipa_lr_merge_call(tgt: Val, blk_edge_p: Val, args: Val, ps: Val, idx: i64, lm: Val, vrm: Val, nplen: Val, nprng: Val, widen_p: Val, chg: Val) -> Val {
+pub fn xa_air_ipa_lr_merge_call(tgt: Val, blk_edge_p: Val, args: Val, ps: Val, idx: i64, lm: Val, vrm: Val, nplen: Val, nprng: Val, widen_p: Val, chg: Val) -> Val {
     if ps.is_none() {
         vec![nplen, nprng, chg]
     } else {
@@ -4063,7 +4064,7 @@ fn xa_air_ipa_lr_merge_call(tgt: Val, blk_edge_p: Val, args: Val, ps: Val, idx: 
         let new_l = (if al_truthy(&(self_id)) { old_l } else { (if (pty == "val") { xa_air_ipa_lr_len_meet(old_l, (if al_truthy(&(has_a)) { xa_air_ipa_lr_val_len(a, lm) } else { sym("bot") })) } else { sym("bot") }) });
         let l_chg = (!(old_l == new_l));
         let old_r = nprng.get(k);
-        let new_r = (if al_truthy(&(self_id)) { old_r } else { (if ((pty == "val") && al_truthy(&(xa_air_v_has_fact_p(pfs, "fix")))) { xa_air_ipa_lr_rng_join(old_r, (if al_truthy(&(has_a)) { xa_air_ipa_lr_val_rng(a, vrm) } else { sym("top") }), widen_p) } else { sym("top") }) });
+        let new_r = (if al_truthy(&(self_id)) { old_r } else { (if ((pty == "val") && (al_truthy(&(blk_edge_p)) || al_truthy(&(xa_air_v_has_fact_p(pfs, "fix"))))) { xa_air_ipa_lr_rng_join(old_r, (if al_truthy(&(has_a)) { xa_air_ipa_lr_val_rng(a, vrm) } else { sym("top") }), widen_p) } else { sym("top") }) });
         let r_chg = (!(old_r == new_r));
         xa_air_ipa_lr_merge_call(tgt, blk_edge_p, (if al_truthy(&(has_a)) { tail(args) } else { None }), tail(ps), al_wrap((idx + 1)), lm, vrm, (if al_truthy(&(l_chg)) { map_put(nplen, k, new_l) } else { nplen }), (if al_truthy(&(r_chg)) { map_put(nprng, k, new_r) } else { nprng }), widen_p, (if al_truthy(&(chg)) { chg } else { (if al_truthy(&(l_chg)) { l_chg } else { r_chg }) }))
     }
@@ -4071,8 +4072,7 @@ fn xa_air_ipa_lr_merge_call(tgt: Val, blk_edge_p: Val, args: Val, ps: Val, idx: 
 
 /// Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
 /// later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
-// local
-fn xa_air_ipa_lr_merge_site(tgt: Val, args: Val, cands: Val, lm: Val, vrm: Val, nplen: Val, nprng: Val, widen_p: Val, chg: Val) -> Val {
+pub fn xa_air_ipa_lr_merge_site(tgt: Val, args: Val, cands: Val, lm: Val, vrm: Val, nplen: Val, nprng: Val, widen_p: Val, chg: Val) -> Val {
     let cfn = cands.get(tgt);
     let mr1 = if cfn.is_none() {
         vec![nplen, nprng, chg]
@@ -4198,6 +4198,13 @@ fn xa_air_ipa_lr_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, lpre
             } else {
                 vrm
             }
+        } } else { (if ((op == "l.select") && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) { {
+            let vr = xa_air_ipa_lr_rng_join(xa_air_ipa_lr_val_rng(nth(1, args), vrm), xa_air_ipa_lr_val_rng(nth(2, args), vrm), None);
+            if (al_eq(vr, sym("bot")) || pairp(vr)) {
+                map_put(vrm, d0, vr)
+            } else {
+                vrm
+            }
         } } else { (if (!cfn.is_none()) { {
             let rr = rrng_m.get(tgt);
             if (rr.is_none() || al_eq(rr, sym("bot"))) {
@@ -4207,7 +4214,7 @@ fn xa_air_ipa_lr_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, lpre
             } else {
                 vrm
             }
-        } } else { vrm }) }) }) }) });
+        } } else { vrm }) }) }) }) }) });
         let vbits1 = if (al_truthy(&(one)) &&
                 (op == "l.val.bits") &&
                 pairp(args) &&
@@ -4255,62 +4262,7 @@ fn xa_air_ipa_lr_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, lpre
             } else {
                 rm
             }
-        } } else { (if ((op == "l.load") &&
-            (xa_list_len(args) == 3) &&
-            al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")) &&
-            ((xa_air_v_op_arg1(nth(0, args))).to_string() == "i64") &&
-            al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) &&
-            (xa_air_v_op_arg1(nth(2, args)) == 3)) { {
-            let lv = xa_air_ipa_lr_val_len(nth(1, args), lm1);
-            if (pairp(lv) && al_eq(head(lv), sym("len"))) {
-                map_put(rm, d0, cons(tail(lv), tail(lv)))
-            } else if rm.contains_key(d0) {
-                map_del(rm, d0)
-            } else {
-                rm
-            }
-        } } else { (if ((op == "l.shl") &&
-            pairp(args) &&
-            pairp(tail(args)) &&
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
-            (xa_air_v_op_arg1(nth(1, args)) == 3)) { {
-            let ra = xa_air_ipa_lr_i64_rng(nth(0, args), rm, addk_m);
-            if al_eq(ra, sym("bot")) {
-                map_put(rm, d0, sym("bot"))
-            } else if (pairp(ra) && (!head(ra).is_none()) && (!tail(ra).is_none())) {
-                let lo0 = (head(ra) * 8);
-                let hi0 = (tail(ra) * 8);
-                if ((lo0 >= -4611686018427387904) && (hi0 <= 4611686018427387903)) {
-                    map_put(rm, d0, cons(lo0, hi0))
-                } else {
-                    rm
-                }
-            } else {
-                rm
-            }
-        } } else { (if (((op == "l.add") || (op == "l.sub")) && pairp(args) && pairp(tail(args))) { {
-            let ra = xa_air_ipa_lr_i64_rng(nth(0, args), rm, addk_m);
-            let rb = xa_air_ipa_lr_i64_rng(nth(1, args), rm, addk_m);
-            if (al_eq(ra, sym("bot")) || al_eq(rb, sym("bot"))) {
-                map_put(rm, d0, sym("bot"))
-            } else if (pairp(ra) &&
-                pairp(rb) &&
-                (!head(ra).is_none()) &&
-                (!tail(ra).is_none()) &&
-                (!head(rb).is_none()) &&
-                (!tail(rb).is_none())) {
-                let sub_p = (op == "l.sub");
-                let lo0 = (if al_truthy(&(sub_p)) { (head(ra) - tail(rb)) } else { (head(ra) + head(rb)) });
-                let hi0 = (if al_truthy(&(sub_p)) { (tail(ra) - head(rb)) } else { (tail(ra) + tail(rb)) });
-                if ((lo0 >= -4611686018427387904) && (hi0 <= 4611686018427387903)) {
-                    map_put(rm, d0, cons(lo0, hi0))
-                } else {
-                    rm
-                }
-            } else {
-                rm
-            }
-        } } else { rm }) }) }) }) });
+        } } else { xa_air_ipa_lr_i64_op(d0, op, args, valtbl, lm1, rm, addk_m) }) });
         let cmp1 = if (al_truthy(&(one)) &&
                 pairp(args) &&
                 pairp(tail(args)) &&
@@ -4325,6 +4277,143 @@ fn xa_air_ipa_lr_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, lpre
             cmp_m
         };
         xa_air_ipa_lr_insts(insts, al_wrap((i + 1)), n, valtbl, cands, lpres, rlen_m, rrng_m, lm1, rm1, vrm1, vbits1, addk1, cmp1, nth(0, mr), nth(1, mr), widen_p, nth(2, mr))
+    }
+}
+
+/// Interval transfer for one `i64`-producing AIR-L instruction (load len, bitops, shifts, add/sub, sext/zext, select).
+// local
+fn xa_air_ipa_lr_i64_op(d0: Val, op: Val, args: Val, valtbl: Val, lm1: Val, rm: Val, addk_m: Val) -> Val {
+    if ((op == "l.load") &&
+        (xa_list_len(args) == 3) &&
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")) &&
+        ((xa_air_v_op_arg1(nth(0, args))).to_string() == "i64") &&
+        al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i"))) {
+        let off = xa_air_v_op_arg1(nth(2, args));
+        if (off == 3) {
+            let lv = xa_air_ipa_lr_val_len(nth(1, args), lm1);
+            if al_eq(lv, sym("top")) {
+                map_put(rm, d0, sym("bot"))
+            } else if (pairp(lv) && al_eq(head(lv), sym("len"))) {
+                map_put(rm, d0, cons(tail(lv), tail(lv)))
+            } else if al_truthy(&(xa_air_opt_licm_vec_len_args_p(args, valtbl))) {
+                map_put(rm, d0, cons(0, 1152921504606846975))
+            } else {
+                rm
+            }
+        } else if ((off == 6) && al_truthy(&(xa_air_opt_licm_vec_len_args_p(args, valtbl)))) {
+            map_put(rm, d0, cons(0, 1152921504606846975))
+        } else {
+            rm
+        }
+    } else if ((op == "l.ctz") || (op == "l.clz") || (op == "l.popcnt")) {
+        map_put(rm, d0, cons(0, 64))
+    } else if ((op == "l.sext") || (op == "l.zext")) {
+        let s = if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type"))) {
+            nth(1, args)
+        } else {
+            head(args)
+        };
+        let sty = (if s.is_none() { "" } else { (xa_air_v_op_type(s, valtbl)).to_string() });
+        let sp = (op == "l.sext");
+        if ((!al_truthy(&(sp))) && (sty == "b1")) {
+            map_put(rm, d0, cons(0, 1))
+        } else if (sty == "i8") {
+            map_put(rm, d0, (if al_truthy(&(sp)) { cons(-128, 127) } else { cons(0, 255) }))
+        } else if (sty == "i16") {
+            map_put(rm, d0, (if al_truthy(&(sp)) { cons(-32768, 32767) } else { cons(0, 65535) }))
+        } else if (sty == "i32") {
+            map_put(rm, d0, (if al_truthy(&(sp)) { cons(-2147483648, 2147483647) } else { cons(0, 4294967295) }))
+        } else {
+            rm
+        }
+    } else if ((op == "l.and") && pairp(args) && pairp(tail(args))) {
+        let a0 = nth(0, args);
+        let a1 = nth(1, args);
+        let r0 = xa_air_ipa_lr_i64_rng(a0, rm, addk_m);
+        let r1 = xa_air_ipa_lr_i64_rng(a1, rm, addk_m);
+        let k = (if (al_eq(xa_air_v_op_tag(a1), sym("imm-i")) &&
+            al_truthy(&(xa_air_opt_kb_word_p(xa_air_v_op_arg1(a1)))) &&
+            (xa_air_v_op_arg1(a1) >= 0)) { xa_air_v_op_arg1(a1) } else { (if (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) &&
+            al_truthy(&(xa_air_opt_kb_word_p(xa_air_v_op_arg1(a0)))) &&
+            (xa_air_v_op_arg1(a0) >= 0)) { xa_air_v_op_arg1(a0) } else { None }) });
+        let nn0 = (pairp(r0) && ((!head(r0).is_none()) && (head(r0) >= 0)));
+        let nn1 = (pairp(r1) && ((!head(r1).is_none()) && (head(r1) >= 0)));
+        let nhi = (if ((!k.is_none()) && al_truthy(&(nn0)) && (!tail(r0).is_none())) { (if (tail(r0) < k) { tail(r0) } else { k }) } else { (if ((!k.is_none()) && al_truthy(&(nn1)) && (!tail(r1).is_none())) { (if (tail(r1) < k) { tail(r1) } else { k }) } else { (if (!k.is_none()) { k } else { (if (al_truthy(&(nn0)) && (!tail(r0).is_none())) { tail(r0) } else { (if (al_truthy(&(nn1)) && (!tail(r1).is_none())) { tail(r1) } else { None }) }) }) }) });
+        if ((!nhi.is_none()) || al_truthy(&(nn0)) || al_truthy(&(nn1))) {
+            map_put(rm, d0, cons(0, nhi))
+        } else {
+            rm
+        }
+    } else if ((op == "l.sar") &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+        al_truthy(&(xa_air_opt_kb_word_p(xa_air_v_op_arg1(nth(1, args)))))) {
+        let ra = xa_air_ipa_lr_i64_rng(nth(0, args), rm, addk_m);
+        let k = xa_air_opt_kb_shcount(xa_air_v_op_arg1(nth(1, args)));
+        if al_eq(ra, sym("bot")) {
+            map_put(rm, d0, sym("bot"))
+        } else if pairp(ra) {
+            let lo0 = (if head(ra).is_none() { None } else { xa_air_dp_sar_exact(head(ra), k) });
+            let hi0 = (if tail(ra).is_none() { None } else { xa_air_dp_sar_exact(tail(ra), k) });
+            if al_truthy(&(xa_air_ipa_lr_rng_ok_p(lo0, hi0))) {
+                map_put(rm, d0, cons(lo0, hi0))
+            } else {
+                rm
+            }
+        } else {
+            rm
+        }
+    } else if ((op == "l.shl") &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+        (xa_air_v_op_arg1(nth(1, args)) == 3)) {
+        let ra = xa_air_ipa_lr_i64_rng(nth(0, args), rm, addk_m);
+        if al_eq(ra, sym("bot")) {
+            map_put(rm, d0, sym("bot"))
+        } else if (pairp(ra) && (!head(ra).is_none()) && (!tail(ra).is_none())) {
+            let lo0 = (head(ra) * 8);
+            let hi0 = (tail(ra) * 8);
+            if ((lo0 >= -9223372036854775808) && (hi0 <= 9223372036854775807)) {
+                map_put(rm, d0, cons(lo0, hi0))
+            } else {
+                rm
+            }
+        } else {
+            rm
+        }
+    } else if (((op == "l.add") || (op == "l.sub")) && pairp(args) && pairp(tail(args))) {
+        let ra = xa_air_ipa_lr_i64_rng(nth(0, args), rm, addk_m);
+        let rb = xa_air_ipa_lr_i64_rng(nth(1, args), rm, addk_m);
+        if (al_eq(ra, sym("bot")) || al_eq(rb, sym("bot"))) {
+            map_put(rm, d0, sym("bot"))
+        } else if (pairp(ra) &&
+            pairp(rb) &&
+            (!head(ra).is_none()) &&
+            (!tail(ra).is_none()) &&
+            (!head(rb).is_none()) &&
+            (!tail(rb).is_none())) {
+            let sub_p = (op == "l.sub");
+            let lo0 = (if al_truthy(&(sub_p)) { (head(ra) - tail(rb)) } else { (head(ra) + head(rb)) });
+            let hi0 = (if al_truthy(&(sub_p)) { (tail(ra) - head(rb)) } else { (tail(ra) + tail(rb)) });
+            if ((lo0 >= -9223372036854775808) && (hi0 <= 9223372036854775807)) {
+                map_put(rm, d0, cons(lo0, hi0))
+            } else {
+                rm
+            }
+        } else {
+            rm
+        }
+    } else if ((op == "l.select") && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) {
+        let r = xa_air_ipa_lr_rng_join(xa_air_ipa_lr_i64_rng(nth(1, args), rm, addk_m), xa_air_ipa_lr_i64_rng(nth(2, args), rm, addk_m), None);
+        if (al_eq(r, sym("bot")) || pairp(r)) {
+            map_put(rm, d0, r)
+        } else {
+            rm
+        }
+    } else {
+        rm
     }
 }
 
@@ -4543,8 +4632,7 @@ fn xa_air_ipa_lr_fn_rpo(fn_: Val, rpo: Val, pi: Val, cands: Val, lpres: Val, ple
 
 /// Build map `fn-name -> (list rpo idom be-m inst-tgts)` once before the AIR-L IPA fixpoint loop.
 /// Functions with non-handler `h.case` targets include all body-referenced blocks in `rpo` with empty conservative `idom`.
-// local
-fn xa_air_ipa_lr_pris(fns: Val, acc: Val) -> Val {
+pub fn xa_air_ipa_lr_pris(fns: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
@@ -4577,8 +4665,7 @@ fn xa_air_ipa_lr_pris(fns: Val, acc: Val) -> Val {
 }
 
 /// One synchronous IPA round over all module functions.
-// local
-fn xa_air_ipa_lr_round(fns: Val, pris: Val, cands: Val, lpres: Val, plen: Val, rlen: Val, blen: Val, prng: Val, brng: Val, rrng: Val, nplen: Val, nrlen: Val, nblen: Val, nprng: Val, nbrng: Val, nrrng: Val, widen_p: Val, chg: Val) -> Val {
+pub fn xa_air_ipa_lr_round(fns: Val, pris: Val, cands: Val, lpres: Val, plen: Val, rlen: Val, blen: Val, prng: Val, brng: Val, rrng: Val, nplen: Val, nrlen: Val, nblen: Val, nprng: Val, nbrng: Val, nrrng: Val, widen_p: Val, chg: Val) -> Val {
     if fns.is_none() {
         vec![nplen, nrlen, nblen, nprng, nbrng, nrrng, chg]
     } else {
@@ -4595,8 +4682,7 @@ fn xa_air_ipa_lr_round(fns: Val, pris: Val, cands: Val, lpres: Val, plen: Val, r
 }
 
 /// Sound Cousot narrowing loop (`rem` steps) `X_{k+1} = X_k ∩ F(X_k)` from verified post-fixpoint `X_0`.
-// local
-fn xa_air_ipa_lr_narrow(fns: Val, pris: Val, cands: Val, lpres: Val, plen: Val, rlen: Val, blen: Val, prng: Val, brng: Val, rrng: Val, rem: i64) -> Val {
+pub fn xa_air_ipa_lr_narrow(fns: Val, pris: Val, cands: Val, lpres: Val, plen: Val, rlen: Val, blen: Val, prng: Val, brng: Val, rrng: Val, rem: i64) -> Val {
     if (rem <= 0) {
         vec![plen, rlen, blen, prng, brng, rrng]
     } else {
@@ -4620,10 +4706,10 @@ fn xa_air_ipa_lr_narrow(fns: Val, pris: Val, cands: Val, lpres: Val, plen: Val, 
     }
 }
 
-/// Iterate AIR-L IPA fixpoint (exact rounds 0..11, directional widening 12..27, then 6 Cousot narrowing steps).
+/// Iterate AIR-L IPA fixpoint (exact rounds 0..11, directional widening 12..35, then 8 Cousot narrowing steps).
 // local
 fn xa_air_ipa_lr_fixpoint(fns: Val, pris: Val, cands: Val, lpres: Val, plen: Val, rlen: Val, blen: Val, prng: Val, brng: Val, rrng: Val, rnd: i64) -> Val {
-    if (rnd >= 28) {
+    if (rnd >= 36) {
         None
     } else {
         let widen_p = (rnd >= 12);
@@ -4681,8 +4767,7 @@ fn xa_air_ipa_lr_drop_rng(fs: Val, acc: Val) -> Val {
 }
 
 /// Stamp converged `(len-is K)` and `(range lo hi)` onto param list `ps` under `key-pfx`.
-// local
-fn xa_air_ipa_lr_stamp_ps(ps: Val, key_pfx: Val, idx: i64, len_m: Val, rng_m: Val, acc: Val, chg: Val) -> Val {
+pub fn xa_air_ipa_lr_stamp_ps(ps: Val, key_pfx: Val, idx: i64, len_m: Val, rng_m: Val, acc: Val, chg: Val) -> Val {
     if ps.is_none() {
         cons(reverse(acc), chg)
     } else {
@@ -4731,8 +4816,7 @@ fn xa_air_ipa_lr_stamp_ps(ps: Val, key_pfx: Val, idx: i64, len_m: Val, rng_m: Va
 }
 
 /// Stamp converged facts onto non-entry, non-handler, non-`inst-tgts` blocks (params + call-result lengths/ranges) of `fn`.
-// local
-fn xa_air_ipa_lr_stamp_blks(nm: Val, blks: Val, b: i64, nb: i64, is_cand: Val, inst_tgts: Val, rlen: Val, rrng: Val, blen: Val, brng: Val, edits: Val) -> Val {
+pub fn xa_air_ipa_lr_stamp_blks(nm: Val, blks: Val, b: i64, nb: i64, is_cand: Val, inst_tgts: Val, rlen: Val, rrng: Val, blen: Val, brng: Val, edits: Val) -> Val {
     if (b >= nb) {
         edits
     } else {
@@ -4764,9 +4848,9 @@ fn xa_air_ipa_lr_stamp_blks(nm: Val, blks: Val, b: i64, nb: i64, is_cand: Val, i
     }
 }
 
-/// Stamp converged facts onto entry/loop params and call-result lengths/ranges, re-running `xa-air-opt-l-fn-pre` when changed.
+/// Stamp converged facts onto entry/loop params and call-result lengths/ranges, applying `rel-m` `len-sub` seeds via `dom-prop`.
 // local
-fn xa_air_ipa_lr_apply_fns(fns: Val, pris: Val, cands: Val, plen: Val, rlen: Val, blen: Val, prng: Val, brng: Val, rrng: Val, acc: Val) -> Val {
+fn xa_air_ipa_lr_apply_fns(fns: Val, pris: Val, cands: Val, plen: Val, rlen: Val, blen: Val, prng: Val, brng: Val, rrng: Val, rel_m: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
@@ -4778,7 +4862,7 @@ fn xa_air_ipa_lr_apply_fns(fns: Val, pris: Val, cands: Val, plen: Val, rlen: Val
         let blks = xa_air_fn_blocks(fn_);
         let nb = blks.len();
         if (nb == 0) {
-            xa_air_ipa_lr_apply_fns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, cons(fn_, acc))
+            xa_air_ipa_lr_apply_fns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, rel_m, cons(fn_, acc))
         } else {
             let b0 = blks[0];
             let b0_ok = if al_truthy(&(is_cand)) {
@@ -4786,6 +4870,20 @@ fn xa_air_ipa_lr_apply_fns(fns: Val, pris: Val, cands: Val, plen: Val, rlen: Val
             } else {
                 None
             };
+            let rseed = if al_truthy(&(b0_ok)) {
+                xa_air_ipa_lsub_seed_ps(
+                    nm,
+                    xa_air_blk_params(b0),
+                    0,
+                    xa_air_blk_params(b0),
+                    rel_m,
+                    None,
+                    HashMap::new()
+                )
+            } else {
+                HashMap::new()
+            };
+            let has_rel = (rseed.len() > 0);
             let fp_r = if al_truthy(&(b0_ok)) {
                 xa_air_ipa_lr_stamp_ps(xa_air_fn_params(fn_), nm, 0, plen, prng, None, None)
             } else {
@@ -4811,30 +4909,42 @@ fn xa_air_ipa_lr_apply_fns(fns: Val, pris: Val, cands: Val, plen: Val, rlen: Val
                 HashMap::new()
             };
             let edits = xa_air_ipa_lr_stamp_blks(nm, blks, 1, nb, is_cand, inst_tgts, rlen, rrng, blen, brng, ed0);
-            if ((!al_truthy(&(tail(fp_r)))) && (edits.len() == 0)) {
-                xa_air_ipa_lr_apply_fns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, cons(fn_, acc))
+            if ((!al_truthy(&(tail(fp_r)))) && (edits.len() == 0) && (!al_truthy(&(has_rel)))) {
+                xa_air_ipa_lr_apply_fns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, rel_m, cons(fn_, acc))
             } else {
                 let nblks = (if (edits.len() == 0) { blks } else { xa_air_opt_h_merge_blks(blks, 0, nb, edits, None) });
-                let fn1 = xa_air_mk_fn(
-                    xa_air_fn_name(fn_),
-                    head(fp_r),
-                    xa_air_fn_rets(fn_),
-                    xa_air_fn_effects(fn_),
-                    xa_air_fn_caps(fn_),
-                    nblks,
-                    HashMap::new(),
-                    None,
-                    HashMap::new(),
-                    xa_air_fn_attrs(fn_)
-                );
-                let fn2 = xa_air_opt_unbox_tag_iv_fn(xa_air_opt_drop_dead_bp_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_pre(xa_air_opt_rebuild_fn(fn1, nblks)))));
-                xa_air_ipa_lr_apply_fns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, cons(fn2, acc))
+                let fn1 = if ((!al_truthy(&(tail(fp_r)))) && (edits.len() == 0)) {
+                    fn_
+                } else {
+                    xa_air_opt_rebuild_fn(
+                        xa_air_mk_fn(
+                            xa_air_fn_name(fn_),
+                            head(fp_r),
+                            xa_air_fn_rets(fn_),
+                            xa_air_fn_effects(fn_),
+                            xa_air_fn_caps(fn_),
+                            nblks,
+                            HashMap::new(),
+                            None,
+                            HashMap::new(),
+                            xa_air_fn_attrs(fn_)
+                        ),
+                        nblks
+                    )
+                };
+                let fn1r = (if al_truthy(&(has_rel)) { xa_air_opt_l_dom_prop_core_rel(fn1, rseed) } else { fn1 });
+                let fn2 = if (al_eq(fn1r, fn_) && (!al_truthy(&(tail(fp_r)))) && (edits.len() == 0)) {
+                    fn_
+                } else {
+                    xa_air_opt_unbox_tag_iv_fn(xa_air_opt_drop_dead_bp_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_pre(fn1r))))
+                };
+                xa_air_ipa_lr_apply_fns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, rel_m, cons(fn2, acc))
             }
         }
     }
 }
 
-/// Whole-module AIR-L IPA pass inferring exact `(len-is K)` and `(range lo hi)` for non-escaping `mod-local` functions.
+/// Whole-module AIR-L IPA pass inferring exact `(len-is K)`, `(range lo hi)`, and relational `len(s) - K` bounds.
 pub fn xa_air_ipa_len_range_l_mod(fns: Val, mod_data: Val) -> Val {
     if fns.is_none() {
         fns
@@ -4852,10 +4962,11 @@ pub fn xa_air_ipa_len_range_l_mod(fns: Val, mod_data: Val) -> Val {
             } else {
                 fxp0
             };
-            if fxp.is_none() {
+            let rel_m = xa_air_ipa_lsub_mod(fns, pris, cands);
+            if (fxp.is_none() && (rel_m.len() == 0)) {
                 fns
             } else {
-                xa_air_ipa_lr_apply_fns(fns, pris, cands, nth(0, fxp), nth(1, fxp), nth(2, fxp), nth(3, fxp), nth(4, fxp), nth(5, fxp), None)
+                xa_air_ipa_lr_apply_fns(fns, pris, cands, (if fxp.is_none() { HashMap::new() } else { nth(0, fxp) }), (if fxp.is_none() { HashMap::new() } else { nth(1, fxp) }), (if fxp.is_none() { HashMap::new() } else { nth(2, fxp) }), (if fxp.is_none() { HashMap::new() } else { nth(3, fxp) }), (if fxp.is_none() { HashMap::new() } else { nth(4, fxp) }), (if fxp.is_none() { HashMap::new() } else { nth(5, fxp) }), rel_m, None)
             }
         }
     }

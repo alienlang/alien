@@ -171,7 +171,25 @@ func xaeTestT18bDynRt() -> Any? {
             "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
             "Runtime type error",
             xaeMakeEnv()
-        )) != nil)
+        )) != nil &&
+        (xaeAssertErrMsg(
+            "t18b-dyn-unnom-fixnum-wrap-rej",
+            "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|2305843009213693956:step\") 1 (lambda ((a any)) -> i64 99)))",
+            "does not implement trait step",
+            xaeMakeEnv()
+        )) != nil &&
+        (xaeAssertErrMsg(
+            "t18b-dyn-unnom-max-fixnum-add-overflow-rej",
+            "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|1152921504606846975:step\") 1 (lambda ((a any)) -> i64 99)))",
+            "does not implement trait step",
+            xaeMakeEnv()
+        )) != nil &&
+        xaeParseUintLoop("1152921504606846975", 0, 19, 0) == 1152921504606846975 &&
+        xaeParseUintLoop("1152921504606846976", 0, 19, 0) == -1 &&
+        xaeParseUintLoop("2305843009213693956", 0, 19, 0) == -1 &&
+        xaeT18bDynUnnom("|2305843009213693956:step") == "|2305843009213693956:step" &&
+        xaeT18bDynUnnom("|1152921504606846975:step") == "|1152921504606846975:step" &&
+        !((xaeTypeOkP("vecn:2305843009213693954", [1, 2], [:])) != nil))
 }
 
 /// Suite 20 part 4: diamond supertrait canonical DFS pre-order with first-visit deduplication (A, B, D, C).

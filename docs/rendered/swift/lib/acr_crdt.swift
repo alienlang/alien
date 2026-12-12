@@ -161,12 +161,12 @@ enum AcrCrdt {
         return msortStrAll(msortStrInit(xs, nil))
     }
 
-    /// Join a reversed list of string chunks into one string.
+    /// Join a reversed list of string chunks into one string in O(N) total time via bytes-concat.
     private static func joinChunks(_ chunks: [String], _ acc: String) -> String {
-        if chunks == nil {
-            return acc
+        if Int64(acc.count) == 0 {
+            return bytesConcat(reverse(chunks))
         } else {
-            return joinChunks(chunks.1, chunks.0 + acc)
+            return bytesConcat(reverse((acc, chunks)))
         }
     }
 

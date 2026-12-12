@@ -249,12 +249,49 @@ pub fn xae_test_t18b_dyn_rt() -> Val {
                         vec!["hit", "/d/b", 42],
                         xae_make_env()
                     ))) {
-                    xae_assert_err_msg(
-                        "t18b-dyn-forged-rt-guard",
-                        "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
-                        "Runtime type error",
-                        xae_make_env()
-                    )
+                    if al_truthy(&(xae_assert_err_msg(
+                            "t18b-dyn-forged-rt-guard",
+                            "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
+                            "Runtime type error",
+                            xae_make_env()
+                        ))) {
+                        if al_truthy(&(xae_assert_err_msg(
+                                "t18b-dyn-unnom-fixnum-wrap-rej",
+                                "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|2305843009213693956:step\") 1 (lambda ((a any)) -> i64 99)))",
+                                "does not implement trait step",
+                                xae_make_env()
+                            ))) {
+                            if al_truthy(&(xae_assert_err_msg(
+                                    "t18b-dyn-unnom-max-fixnum-add-overflow-rej",
+                                    "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|1152921504606846975:step\") 1 (lambda ((a any)) -> i64 99)))",
+                                    "does not implement trait step",
+                                    xae_make_env()
+                                ))) {
+                                (
+                                    (xae_parse_uint_loop("1152921504606846975", 0, 19, 0) == 1152921504606846975) &&
+                                    (
+                                        (xae_parse_uint_loop("1152921504606846976", 0, 19, 0) == -1) &&
+                                        (
+                                            (xae_parse_uint_loop("2305843009213693956", 0, 19, 0) == -1) &&
+                                            (
+                                                (xae_t18b_dyn_unnom("|2305843009213693956:step") == "|2305843009213693956:step") &&
+                                                (
+                                                    (xae_t18b_dyn_unnom("|1152921504606846975:step") == "|1152921504606846975:step") &&
+                                                    (!(al_truthy(&(xae_type_ok_p("vecn:2305843009213693954", vec![1, 2], HashMap::new())))))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }

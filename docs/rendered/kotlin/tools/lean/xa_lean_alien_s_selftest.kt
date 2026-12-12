@@ -488,6 +488,12 @@ private fun xalAsStCliCheck(asDir: String, src: String): Boolean {
     val symOk = (!(nth(0L, exSym) == 0L) && readFile(symTgt) == "KEEP")
     val exAli = xalAsExecSelf(listOf("--file", pureP, "--out", pureP))
     val aliOk = (!(nth(0L, exAli) == 0L) && (xalStrContainsP(readFile(pureP), "(def f")) != null)
+    val colDir = asDir + "/c:dir"
+    val colSrc = colDir + "/col_src.aln"
+    val _mkc = sysMkdir(colDir)
+    val _wc = writeFile(colSrc, src)
+    val exCali = xalAsExecSelf(listOf("--alien-s", "--source", colSrc + ":add_one", "--out", colSrc))
+    val caliOk = (!(nth(0L, exCali) == 0L) && readFile(colSrc) == src)
     val exDir = xalAsExecSelf(listOf("--file", pureP, "--out", asDir))
     val dirOk = (!(nth(0L, exDir) == 0L) && !((xalStrContainsP(nth(2L, exDir), "Backtrace")) != null))
     val exDd = xalAsExecSelf(listOf("--file", pureP, "--", "--bogus"))
@@ -501,6 +507,7 @@ private fun xalAsStCliCheck(asDir: String, src: String): Boolean {
         blOk != null &&
         symOk != null &&
         aliOk != null &&
+        caliOk != null &&
         dirOk != null &&
         ddOk != null)
     return xalStReport(

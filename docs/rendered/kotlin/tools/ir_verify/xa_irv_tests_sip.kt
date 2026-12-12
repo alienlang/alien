@@ -10255,6 +10255,171 @@ fun xavA64NegR536Cases(ltmSink: List<Any?>): List<Any?> {
                 )
             ),
             "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ),
+        listOf(
+            "a64-neg-r581-disc-clobber-no-copy",
+            true,
+            listOf(
+                "xa-air-a64-mir-dump",
+                "a64-test",
+                null,
+                null,
+                listOf(
+                    listOf(
+                        "xfn_r581nc",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581nc"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("str-x", 31L, 28L, 224L),
+                            listOf("bl", "xfn_r581ng"),
+                            listOf("ldp-off", 17L, 16L, 28L, 27L),
+                            listOf("cmp-r", 16L, 29L),
+                            listOf("movz", 16L, 7L, 0L),
+                            listOf("ccmp-i", 17L, 1L, 4L, "eq"),
+                            listOf("csel", 1L, 1L, 16L, "gt"),
+                            listOf("mov-rr", 0L, 1L),
+                            listOf("movz", 16L, 12096L, 0L),
+                            listOf("movk", 16L, 341L, 1L),
+                            listOf("cmp-r", 2L, 16L),
+                            listOf("bcond", "ne", ".Lskip"),
+                            listOf("bl", "xfn_jws"),
+                            listOf("lbl", ".Lskip"),
+                            listOf("movz", 0L, 7L, 0L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf(
+                        "xfn_r581ng",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581ng"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("cbz", 0L, ".Lok"),
+                            listOf("movz", 0L, 12104L, 0L),
+                            listOf("movk", 0L, 341L, 1L),
+                            listOf("adr-lbl-add", 1L, "xstr_7", 2L),
+                            listOf("b", ".Ltm"),
+                            listOf("lbl", ".Lok"),
+                            listOf("movz", 0L, 12096L, 0L),
+                            listOf("movk", 0L, 341L, 1L),
+                            listOf("movz", 1L, 7L, 0L),
+                            listOf("lbl", ".Ltm"),
+                            listOf("movz", 16L, 2L, 0L),
+                            listOf("str-x", 16L, 28L, 216L),
+                            listOf("ldr-x", 16L, 29L, 0L),
+                            listOf("str-x", 16L, 28L, 224L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf("xfn_jws", 0L, 32L, true, ltmSink)
+                )
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ),
+        listOf(
+            "a64-neg-r581-paired-csel-diff-cc",
+            true,
+            listOf(
+                "xa-air-a64-mir-dump",
+                "a64-test",
+                null,
+                null,
+                listOf(
+                    listOf(
+                        "xfn_r581dc",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581dc"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 32L),
+                            listOf("stur-x", 21L, 29L, -16L),
+                            listOf("adr-lbl-add", 2L, "xstr_7", 2L),
+                            listOf("cmp-i", 0L, 8L),
+                            listOf("movz", 3L, 12096L, 0L),
+                            listOf("movk", 3L, 341L, 1L),
+                            listOf("movz", 4L, 12104L, 0L),
+                            listOf("movk", 4L, 341L, 1L),
+                            listOf("csel", 3L, 3L, 4L, "ne"),
+                            listOf("csel", 21L, 0L, 2L, "eq"),
+                            listOf("movz", 16L, 12096L, 0L),
+                            listOf("movk", 16L, 341L, 1L),
+                            listOf("cmp-r", 3L, 16L),
+                            listOf("bcond", "ne", ".Lskip"),
+                            listOf("mov-rr", 0L, 21L),
+                            listOf("bl", "xfn_jws"),
+                            listOf("lbl", ".Lskip"),
+                            listOf("movz", 0L, 7L, 0L),
+                            listOf("ldur-x", 21L, 29L, -16L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf("xfn_jws", 0L, 32L, true, ltmSink)
+                )
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ),
+        listOf(
+            "a64-neg-r581-paired-csel-same-k",
+            true,
+            listOf(
+                "xa-air-a64-mir-dump",
+                "a64-test",
+                null,
+                null,
+                listOf(
+                    listOf(
+                        "xfn_r581sk",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581sk"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 32L),
+                            listOf("stur-x", 21L, 29L, -16L),
+                            listOf("adr-lbl-add", 2L, "xstr_7", 2L),
+                            listOf("cmp-i", 0L, 8L),
+                            listOf("movz", 3L, 12104L, 0L),
+                            listOf("movk", 3L, 341L, 1L),
+                            listOf("movz", 4L, 12104L, 0L),
+                            listOf("movk", 4L, 341L, 1L),
+                            listOf("csel", 3L, 3L, 4L, "ne"),
+                            listOf("csel", 21L, 0L, 2L, "ne"),
+                            listOf("movz", 16L, 12096L, 0L),
+                            listOf("movk", 16L, 341L, 1L),
+                            listOf("cmp-r", 3L, 16L),
+                            listOf("bcond", "ne", ".Lskip"),
+                            listOf("mov-rr", 0L, 21L),
+                            listOf("bl", "xfn_jws"),
+                            listOf("lbl", ".Lskip"),
+                            listOf("movz", 0L, 7L, 0L),
+                            listOf("ldur-x", 21L, 29L, -16L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf("xfn_jws", 0L, 32L, true, ltmSink)
+                )
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
         )
     )
 }
@@ -10572,6 +10737,200 @@ fun xavA64R191hPosCases(): List<Any?> {
                         true,
                         listOf(
                             listOf("lbl", "xfn_jp2s"),
+                            listOf("movz", 5L, 7L, 0L),
+                            listOf("stur-x", 5L, 0L, 3L),
+                            listOf("movz", 0L, 7L, 0L),
+                            listOf("ret")
+                        )
+                    )
+                )
+            )
+        ),
+        listOf(
+            "a64-pos-r581-disc-movrr-dreg-diamond",
+            true,
+            listOf(
+                "xa-air-a64-mir-dump",
+                "a64-test",
+                null,
+                null,
+                listOf(
+                    listOf(
+                        "xfn_r581pc",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581pc"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("cbz", 0L, ".Lalt"),
+                            listOf("str-x", 31L, 28L, 224L),
+                            listOf("bl", "xfn_r581pg"),
+                            listOf("ldp-off", 17L, 16L, 28L, 27L),
+                            listOf("cmp-r", 16L, 29L),
+                            listOf("movz", 16L, 7L, 0L),
+                            listOf("ccmp-i", 17L, 1L, 4L, "eq"),
+                            listOf("csel", 1L, 1L, 16L, "gt"),
+                            listOf("mov-rr", 2L, 0L),
+                            listOf("mov-rr", 0L, 1L),
+                            listOf("b", ".Lj"),
+                            listOf("lbl", ".Lalt"),
+                            listOf("movz", 2L, 12096L, 0L),
+                            listOf("movk", 2L, 341L, 1L),
+                            listOf("movz", 0L, 7L, 0L),
+                            listOf("lbl", ".Lj"),
+                            listOf("movz", 16L, 12096L, 0L),
+                            listOf("movk", 16L, 341L, 1L),
+                            listOf("cmp-r", 2L, 16L),
+                            listOf("bcond", "ne", ".Lskip"),
+                            listOf("bl", "xfn_r581ps"),
+                            listOf("lbl", ".Lskip"),
+                            listOf("movz", 0L, 7L, 0L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf(
+                        "xfn_r581pg",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581pg"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("cbz", 0L, ".Lok"),
+                            listOf("movz", 0L, 12104L, 0L),
+                            listOf("movk", 0L, 341L, 1L),
+                            listOf("adr-lbl-add", 1L, "xstr_7", 2L),
+                            listOf("b", ".Ltm"),
+                            listOf("lbl", ".Lok"),
+                            listOf("movz", 0L, 12096L, 0L),
+                            listOf("movk", 0L, 341L, 1L),
+                            listOf("movz", 1L, 7L, 0L),
+                            listOf("lbl", ".Ltm"),
+                            listOf("movz", 16L, 2L, 0L),
+                            listOf("str-x", 16L, 28L, 216L),
+                            listOf("ldr-x", 16L, 29L, 0L),
+                            listOf("str-x", 16L, 28L, 224L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf(
+                        "xfn_r581ps",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581ps"),
+                            listOf("movz", 5L, 7L, 0L),
+                            listOf("stur-x", 5L, 0L, 3L),
+                            listOf("movz", 0L, 7L, 0L),
+                            listOf("ret")
+                        )
+                    )
+                )
+            )
+        ),
+        listOf(
+            "a64-pos-r581-paired-csel-disc",
+            true,
+            listOf(
+                "xa-air-a64-mir-dump",
+                "a64-test",
+                null,
+                null,
+                listOf(
+                    listOf(
+                        "xfn_r581qc",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581qc"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("str-x", 31L, 28L, 224L),
+                            listOf("bl", "xfn_r581qg"),
+                            listOf("ldp-off", 17L, 16L, 28L, 27L),
+                            listOf("cmp-r", 16L, 29L),
+                            listOf("movz", 16L, 7L, 0L),
+                            listOf("ccmp-i", 17L, 1L, 4L, "eq"),
+                            listOf("csel", 1L, 1L, 16L, "gt"),
+                            listOf("movz", 16L, 12096L, 0L),
+                            listOf("movk", 16L, 341L, 1L),
+                            listOf("cmp-r", 0L, 16L),
+                            listOf("bcond", "ne", ".Lskip"),
+                            listOf("mov-rr", 0L, 1L),
+                            listOf("bl", "xfn_r581qs"),
+                            listOf("lbl", ".Lskip"),
+                            listOf("movz", 0L, 7L, 0L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf(
+                        "xfn_r581qg",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581qg"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 32L),
+                            listOf("stur-x", 19L, 29L, -16L),
+                            listOf("adr-lbl-add", 3L, "xstr_7", 2L),
+                            listOf("cbnz", 2L, ".Lerr"),
+                            listOf("movz", 4L, 12096L, 0L),
+                            listOf("movk", 4L, 341L, 1L),
+                            listOf("movz", 5L, 12104L, 0L),
+                            listOf("movk", 5L, 341L, 1L),
+                            listOf("cmp-i", 0L, 8L),
+                            listOf("csel", 4L, 4L, 5L, "ls"),
+                            listOf("csel", 19L, 1L, 3L, "ls"),
+                            listOf("mov-rr", 1L, 4L),
+                            listOf("b", ".Lj"),
+                            listOf("lbl", ".Lerr"),
+                            listOf("movz", 1L, 12104L, 0L),
+                            listOf("movk", 1L, 341L, 1L),
+                            listOf("mov-rr", 19L, 3L),
+                            listOf("lbl", ".Lj"),
+                            listOf("movz", 16L, 12096L, 0L),
+                            listOf("movk", 16L, 341L, 1L),
+                            listOf("cmp-r", 1L, 16L),
+                            listOf("bcond", "eq", ".Lok"),
+                            listOf("movz", 0L, 12104L, 0L),
+                            listOf("movk", 0L, 341L, 1L),
+                            listOf("mov-rr", 1L, 19L),
+                            listOf("b", ".Ltm"),
+                            listOf("lbl", ".Lok"),
+                            listOf("movz", 0L, 12096L, 0L),
+                            listOf("movk", 0L, 341L, 1L),
+                            listOf("mov-rr", 1L, 19L),
+                            listOf("lbl", ".Ltm"),
+                            listOf("movz", 16L, 2L, 0L),
+                            listOf("str-x", 16L, 28L, 216L),
+                            listOf("ldr-x", 16L, 29L, 0L),
+                            listOf("str-x", 16L, 28L, 224L),
+                            listOf("ldur-x", 19L, 29L, -16L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf(
+                        "xfn_r581qs",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "xfn_r581qs"),
                             listOf("movz", 5L, 7L, 0L),
                             listOf("stur-x", 5L, 0L, 3L),
                             listOf("movz", 0L, 7L, 0L),

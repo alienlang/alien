@@ -619,14 +619,19 @@ function xaoFormatMs(dtNs) {
   return (al_str(whole) + "." + al_str(frac));
 }
 
-/** Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes. */
+/** Accumulate an unsigned decimal integer in signed 61-bit fixnum range, returning nil on invalid bytes or overflow. */
 function xaoParseUintLoop(s, i, n, acc) {
   if ((i >= n)) {
     return acc;
   } else {
     const c = al_at(s, i);
     if (((c >= 48n) && (c <= 57n))) {
-      return xaoParseUintLoop(s, al_wrap((i + 1n)), n, ((acc * 10n) + al_wrap((c - 48n))));
+      const d = al_wrap((c - 48n));
+      if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+        return null;
+      } else {
+        return xaoParseUintLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+      }
     } else {
       return null;
     }
