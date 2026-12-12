@@ -524,16 +524,21 @@ fun xaObjCoffProcTrelocs(trelocs: Any?, textSz: Any?, localM: Any?, extM: Any?, 
                         error("xa-obj-coff-emit: undefined local symbol: " + sname)
                     } else {
                         val sidx = hit.first
-                        val inl = xaObjCoffChkRel32(hit.second + addend, sname)
-                        val pm1 = xaObjCoffPatchU32(patchM, off, inl)
-                        return xaObjCoffProcTrelocs(
-                            trelocs.second,
-                            textSz,
-                            localM,
-                            extM,
-                            pm1,
-                            Pair(listOf(off, sidx, rtype), acc)
-                        )
+                        val want = xaObjCoffSecSymIdx(skind)
+                        if (!(sidx == want)) {
+                            error("xa-obj-coff-emit: section mismatch for local symbol: " + sname)
+                        } else {
+                            val inl = xaObjCoffChkRel32(hit.second + addend, sname)
+                            val pm1 = xaObjCoffPatchU32(patchM, off, inl)
+                            return xaObjCoffProcTrelocs(
+                                trelocs.second,
+                                textSz,
+                                localM,
+                                extM,
+                                pm1,
+                                Pair(listOf(off, sidx, rtype), acc)
+                            )
+                        }
                     }
                 }
             }
@@ -577,16 +582,21 @@ fun xaObjCoffProcDrelocs(drelocs: Any?, dataSz: Any?, localM: Any?, extM: Any?, 
                     error("xa-obj-coff-emit: undefined local .data symbol: " + sname)
                 } else {
                     val sidx = hit.first
-                    val inl = hit.second + addend
-                    val pm1 = xaObjCoffPatchU64(patchM, off, inl)
-                    return xaObjCoffProcDrelocs(
-                        drelocs.second,
-                        dataSz,
-                        localM,
-                        extM,
-                        pm1,
-                        Pair(listOf(off, sidx, 1L), acc)
-                    )
+                    val want = xaObjCoffSecSymIdx(skind)
+                    if (!(sidx == want)) {
+                        error("xa-obj-coff-emit: section mismatch for local .data symbol: " + sname)
+                    } else {
+                        val inl = hit.second + addend
+                        val pm1 = xaObjCoffPatchU64(patchM, off, inl)
+                        return xaObjCoffProcDrelocs(
+                            drelocs.second,
+                            dataSz,
+                            localM,
+                            extM,
+                            pm1,
+                            Pair(listOf(off, sidx, 1L), acc)
+                        )
+                    }
                 }
             }
         }

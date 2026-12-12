@@ -118,6 +118,10 @@
                    "(((20 ((10 . 20)) . #(0 \"i64\" 10 20)) (40 ((30 . 40)) . #(1 \"i64\" 30 40))) ((10 . 40)) 10 100 5000 200 nil)") ""))
          (evm-no (sh/exec-cmd (list comp "--call" "xa-air-ra-evict-many" "--args"
                    "(((20 ((10 . 20)) . #(0 \"i64\" 10 20)) (40 ((30 . 40)) . #(1 \"i64\" 30 40))) ((10 . 40)) 10 100 5000 0 nil)") ""))
+         (ae-trap (sh/exec-cmd (list comp "--call" "xa-air-ra-ae-post-abn-suf" "--args"
+                    "(#(#(\"trap\" () () () 0)) 0 1 (3) () ())") ""))
+         (dws-al (sh/exec-cmd (list comp "--call" "xa-peephole-o2" "--args"
+                   "(((191) (0 \"xfn_leaf\") (0 \"xdbg_xfn_leaf_m\") (1 0 0) (4 0 42) (21)))") ""))
          (air-p (join-path dir "prog.airl"))
          (ea (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" src-p "--out" air-p) ""))
          (ls (if (fx= (at ea 0) 0) (sh/exec-cmd (list comp "--call" "xa-air-ra-loop-stats" "--aln-file-arg" air-p) "") ea)))
@@ -141,11 +145,16 @@
                    (fx+ (ck (and (fx= (at evm-ok 0) 0) (equal (s/trim (at evm-ok 1)) "(0 . 40)")
                                  (fx= (at evm-no 0) 0) (equal (s/trim (at evm-no 1)) "nil"))
                             "RA-unit: evict-many accepts cheap multi-occupant hole stack and rejects heavy" (cat (at evm-ok 1) (at evm-no 1)))
-                        (ck (and (fx= (at ls 0) 0)
-                                 (s/contains (at ls 1) "(\"four-lane-mix\"")
-                                 (s/contains (at ls 1) "(a64 10 0 0 0 0 48 10)")
-                                 (s/contains (at ls 1) "(\"hot-cold-join\" (x64 0 8 0 0 2 16 810) (a64 0 0 0 0 0 0 10))"))
-                            "RA-stats: four-lane-mix (a64 0 loop-movs/spills) and hot-cold-join (0 spills) hold" (at ls 1))))))))
+                        (fx+ (ck (and (fx= (at ae-trap 0) 0) (equal (s/trim (at ae-trap 1)) "(3)"))
+                                 "RA-unit: ae-post-abn-suf keeps handler edge on trap inside catch" (at ae-trap 1))
+                             (fx+ (ck (and (fx= (at dws-al 0) 0)
+                                           (equal (s/trim (at dws-al 1)) "((191) (0 \"xfn_leaf\") (0 \"xdbg_xfn_leaf_m\") (4 0 42) (21))"))
+                                      "DWARF-unit: xa-dws-peep preserves align32 + entry label + xdbg marker" (at dws-al 1))
+                                  (ck (and (fx= (at ls 0) 0)
+                                           (s/contains (at ls 1) "(\"four-lane-mix\"")
+                                           (s/contains (at ls 1) "(a64 10 0 0 0 0 48 10)")
+                                           (s/contains (at ls 1) "(\"hot-cold-join\" (x64 0 8 0 0 2 16 810) (a64 0 0 0 0 0 0 10))"))
+                                      "RA-stats: four-lane-mix (a64 0 loop-movs/spills) and hot-cold-join (0 spills) hold" (at ls 1))))))))))
 
 ;; Verifies AArch64 -O1/-O2 --verify-ir builds and qemu-aarch64 output parity (reporting [SKIP] if qemu absent).
 (def- check-a64 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)
