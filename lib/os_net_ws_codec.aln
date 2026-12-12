@@ -151,6 +151,14 @@
               (utf8-feed-loop s (fx+ i 1) n 3 (fxand b 7) 65536))
              (t (res/Err (abi/net-err-proto)))))
           ((not (fx= (fxand b 192) 128)) (res/Err (abi/net-err-proto)))
+          ;; Fail fast on invalid 2nd byte of 3-byte (E0 overlong, ED surrogate) and 4-byte (F0 overlong, F4 > U+10FFFF)
+          ;; sequences per RFC 3629 & RFC 6455 Section 8.1 so split invalid fragments reject immediately.
+          ((and (fx= need 2) (fx= min-cp 2048)
+                (or (and (fx= cp 0) (fx< b 160)) (and (fx= cp 13) (fx> b 159))))
+           (res/Err (abi/net-err-proto)))
+          ((and (fx= need 3) (fx= min-cp 65536)
+                (or (and (fx= cp 0) (fx< b 144)) (and (fx= cp 4) (fx> b 143))))
+           (res/Err (abi/net-err-proto)))
           (t
            (let ((ncp (fxor (fxshl cp 6) (fxand b 63)))
                  (nneed (fx- need 1)))

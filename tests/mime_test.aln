@@ -573,8 +573,18 @@
           (and (fx= (m/mimeopts-max-bytes (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 67108864)
                (fx= (m/mimeopts-max-parts (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 0)
                (fx= (m/mimeopts-max-headers-per-part (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 0)
-               (fx= (m/mimeopts-max-header-bytes (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 0))))
+               (fx= (m/mimeopts-max-header-bytes (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 0)))
+        (let ((mt1000 (push-many-params 0 1000 (strbuf-push-str! (strbuf-new 8192) "text/plain"))))
+          (match (m/media-type-parse mt1000)
+            ((res/Ok mt) (fx= (len (m/media-type-params mt)) 1000))
+            (_ nil))))
       0)))
+
+;; Appends ";p<i>=v" for i in [i, n) into sb for O(1) Wasm32 stack MIME parameter testing.
+(def- push-many-params ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (push-many-params (fx+ i 1) n (strbuf-push-str! sb (cat ";p" (str i) "=v")))))
 
 ;; Parses with ct, re-encodes with boundary b and requires the re-parse to return equal parts.
 (def- reencode2 ((ct str) (body str) (b str)) -> (res/Result str str)

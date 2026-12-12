@@ -335,8 +335,25 @@
           ((let ((b (byte v i))) (or (fx< b 48) (fx> b 57) (and one (not (fx= b 48))))) -1)
           (t (qdigits v (fx+ i 1) n (fx+ acc (fx* scale (fx- (byte v i) 48))) (fx/ scale 10) one))))
 
-  ;; Parses *( OWS ";" OWS [ name "=" value ] ) until stop (-1 none, 44 comma), returning unboxed
-  ;; (values ok err pos params q) with zero intermediate struct allocation.
+  ;; Parses one name=value pair at i without recursing into params-at, returning (values ok err next-pos name val quoted).
+  (def- param-step ((s str) (i i64) (end i64) (mode i64) (cnt i64)) -> (values bool str i64 str str bool)
+    (bind ((ne i64) (up bool)) (token-end-case s i end nil)
+      (cond
+        ((fx= ne i) (values nil "invalid parameter name" 0 "" "" nil))
+        ((fx> (fx- ne i) 256) (values nil (cat "parameter name exceeds 256 bytes: " (clip (sub-lower s i ne up))) 0 "" "" nil))
+        ((fx>= cnt 1024) (values nil "more than 1024 parameters" 0 "" "" nil))
+        (t
+         (let ((name (sub-lower s i ne up))
+               (eq-at (if (fx= mode 2) (skip-ws s ne end) ne)))
+           (if (or (fx>= eq-at end) (not (fx= (byte s eq-at) 61)))
+             (values nil (cat "expected '=' after parameter " (clip name)) 0 "" "" nil)
+             (bind ((v str) (next i64) (quoted bool)) (value-at s (if (fx= mode 2) (skip-ws s (fx+ eq-at 1) end) (fx+ eq-at 1)) end)
+               (if (fx< next 0)
+                 (values nil (cat "invalid value for parameter " (clip name)) 0 "" "" nil)
+                 (values t "" next name v quoted)))))))))
+
+  ;; Parses *( OWS ";" OWS [ name "=" value ] ) until stop (-1 none, 44 comma) in one self-tail-recursive loop
+  ;; (O(1) Wasm32 stack), returning unboxed (values ok err pos params q) with zero intermediate struct allocation.
   (def- params-at ((s str) (i i64) (end i64) (stop i64) (mode i64)
                    (acc (list (pair str str))) (cnt i64) (seen (? (map str str))) (q i64))
     -> (values bool str i64 (list (pair str str)) i64)
@@ -352,38 +369,23 @@
                 (values nil "empty parameter" 0 nil -1)
                 (params-at s i2 end stop mode acc cnt seen q)))
              ((fx>= q 0) (values nil "parameter after the q weight" 0 nil -1))
-             (t (param-at s i2 end stop mode acc cnt seen q))))))))
-
-  ;; Parses one name=value pair at i and continues the parameter list (names <= 256 bytes, <= 1,024 parameters).
-  (def- param-at ((s str) (i i64) (end i64) (stop i64) (mode i64)
-                  (acc (list (pair str str))) (cnt i64) (seen (? (map str str))) (q i64))
-    -> (values bool str i64 (list (pair str str)) i64)
-    (bind ((ne i64) (up bool)) (token-end-case s i end nil)
-      (cond
-        ((fx= ne i) (values nil "invalid parameter name" 0 nil -1))
-        ((fx> (fx- ne i) 256) (values nil (cat "parameter name exceeds 256 bytes: " (clip (sub-lower s i ne up))) 0 nil -1))
-        ((fx>= cnt 1024) (values nil "more than 1024 parameters" 0 nil -1))
-        (t
-         (let ((name (sub-lower s i ne up))
-               (eq-at (if (fx= mode 2) (skip-ws s ne end) ne)))
-           (if (or (fx>= eq-at end) (not (fx= (byte s eq-at) 61)))
-             (values nil (cat "expected '=' after parameter " (clip name)) 0 nil -1)
-             (bind ((v str) (next i64) (quoted bool)) (value-at s (if (fx= mode 2) (skip-ws s (fx+ eq-at 1) end) (fx+ eq-at 1)) end)
-               (cond
-                 ((fx< next 0) (values nil (cat "invalid value for parameter " (clip name)) 0 nil -1))
-                 ((and (fx= mode 1) (equal name "q"))
-                  (let ((w (if quoted -1 (qvalue v))))
-                    (if (fx< w 0) (values nil "invalid q value" 0 nil -1) (params-at s next end stop mode acc cnt seen w))))
-                 ((if (null seen) (pairp (assoc name acc)) (has seen name))
-                  (values nil (cat "duplicate parameter " (clip name)) 0 nil -1))
-                 ((and quoted (fx= mode 2) (fx= (byte name (fx- (len name) 1)) 42))
-                  (values nil (cat "quoted extended parameter " (clip name)) 0 nil -1))
-                 (t
-                  (let ((acc1 (cons (cons name v) acc))
-                        (cnt1 (fx+ cnt 1)))
-                    (params-at s next end stop mode acc1 cnt1
-                               (cond ((not (null seen)) (put seen name v)) ((fx< cnt 15) nil) (t (map-from-pairs acc1)))
-                               q)))))))))))
+             (t
+              (bind ((ok bool) (err str) (next i64) (name str) (v str) (quoted bool)) (param-step s i2 end mode cnt)
+                (cond
+                  ((not ok) (values nil err 0 nil -1))
+                  ((and (fx= mode 1) (equal name "q"))
+                   (let ((w (if quoted -1 (qvalue v))))
+                     (if (fx< w 0) (values nil "invalid q value" 0 nil -1) (params-at s next end stop mode acc cnt seen w))))
+                  ((if (null seen) (pairp (assoc name acc)) (has seen name))
+                   (values nil (cat "duplicate parameter " (clip name)) 0 nil -1))
+                  ((and quoted (fx= mode 2) (fx= (byte name (fx- (len name) 1)) 42))
+                   (values nil (cat "quoted extended parameter " (clip name)) 0 nil -1))
+                  (t
+                   (let ((acc1 (cons (cons name v) acc))
+                         (cnt1 (fx+ cnt 1)))
+                     (params-at s next end stop mode acc1 cnt1
+                                (cond ((not (null seen)) (put seen name v)) ((fx< cnt 15) nil) (t (map-from-pairs acc1)))
+                                q))))))))))))
 
   ;; Parses type "/" subtype (a lone disposition type in mode 2, tokens <= 256 bytes) and parameters, returning
   ;; unboxed (values ok err pos kind sub params q) with zero intermediate struct allocation.

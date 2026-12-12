@@ -1262,10 +1262,10 @@
     (let ((st (resp-status-code raw eol)))
       (if (wt/resp-status-final-p st) (res/Ok st) (res/Err 502))))
 
-  ;; Read upstream response heads from pre and fd until a final one, skipping interim 1xx responses (RFC 9110 15.2:
-  ;; 100 Continue, 103 Early Hints) but not 101, inside one header byte budget shared by every head; enforces strict
-  ;; CRLF framing (no bare CR/LF/NUL) and validates skipped 1xx interim headers.
-  (def- upstream-read-final-head ((fd i64) (pre str) (budget i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
+  ;; Read upstream response heads from pre and fd until a final one, skipping at most left interim 1xx responses
+  ;; (RFC 9110 15.2: 100/103, never 101) inside one header byte budget shared by every head; enforces strict CRLF
+  ;; framing (no bare CR/LF/NUL) and rejects forbidden Content-Length or Transfer-Encoding on 1xx (RFC 9112 6.1/6.3).
+  (def- upstream-read-final-head ((fd i64) (pre str) (budget i64) (left i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
     (let* ((n (len pre))
            (hit (string-find pre "\r\n\r\n" 0))
            (hr (cond
@@ -1286,10 +1286,15 @@
                (if (and (fx>= eol 12)
                         (let ((st (resp-status-code raw eol)))
                           (and (fx>= st 100) (fx<= st 199) (not (fx= st 101)))))
-                 (match (parse-resp-hdrs raw (fx+ eol 2) hend 0 nil nil 0 nil)
-                   ((res/Err st) (res/Err st))
-                   ((res/Ok _)
-                    (upstream-read-final-head fd (sub raw (fx+ hend 4) (len raw)) (fx- budget (fx+ hend 4)) dl-ns)))
+                 (if (fx<= left 0)
+                   (res/Err 502)
+                   (match (parse-resp-hdrs raw (fx+ eol 2) hend 0 nil nil 0 nil)
+                     ((res/Err st) (res/Err st))
+                     ((res/Ok hi)
+                      (if (or (at hi 1) (at hi 3))
+                        (res/Err 502)
+                        (upstream-read-final-head fd (sub raw (fx+ hend 4) (len raw))
+                          (fx- budget (fx+ hend 4)) (fx- left 1) dl-ns)))))
                  hr))))))))
 
   ;; Parse upstream response headers strictly: detects content-length and chunked transfer-encoding, rejects smuggling.
@@ -1545,7 +1550,7 @@
 
   ;; Read, validate, and sanitize an HTTP/1.1 response from connected upstream socket fd.
   (def- read-upstream-resp ((fd i64) (is-head bool) (max-body i64) (dl-ns i64)) -> FwdResult !io
-    (match (upstream-read-final-head fd "" (wt/WEB-MAX-HEADER-BYTES) dl-ns)
+    (match (upstream-read-final-head fd "" (wt/WEB-MAX-HEADER-BYTES) 8 dl-ns)
       ((res/Err st) (FwdUpstreamErr st))
       ((res/Ok hp)
        (let* ((raw (car hp))
@@ -1566,6 +1571,8 @@
                         (bstart (fx+ hend 4))
                         (rest (if (fx< bstart (len raw)) (sub raw bstart (len raw)) ""))
                         (br (cond
+                              ((and (fx= status 204) (or has-cl chunked)) (BrFail 502))
+                              ((and (fx= status 304) chunked) (BrFail 502))
                               ((or is-head (wt/resp-status-bodyless-p status)) (BrOk ""))
                               (chunked (upstream-read-chunked-body fd rest max-body dl-ns))
                               (has-cl (if (fx> cl max-body)
