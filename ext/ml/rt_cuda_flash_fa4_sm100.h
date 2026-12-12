@@ -15982,18 +15982,24 @@ enum {
     RT_FA4_SMEM_BWD_BF16       = 232448 /* 231,424 B used + 1 KiB alignment headroom (exact 227 KiB opt-in limit) */
 };
 
+#include "rt_cuda_flash_fa4_cg2_sm100.h"
+
 typedef struct {
     CUmodule mod;
+    CUmodule cg2_mod;
     CUfunction fn_fwd_bf16_bhsd;
     CUfunction fn_fwd_bf16_bshd;
     CUfunction fn_fwd_bf16_bhsd_b256;
     CUfunction fn_fwd_bf16_bshd_b256;
+    CUfunction fn_fwd_cg2_bhsd;
+    CUfunction fn_fwd_cg2_bshd;
     CUfunction fn_fwd_fp8_bhsd;
     CUfunction fn_fwd_fp8_bhsd_b256;
     CUfunction fn_bwd_bf16_bhsd;
     CUfunction fn_bwd_bf16_bshd;
     RtFa4TensorMapEncodeTiledFn fn_tmap_encode;
     RtFa4FuncSetAttrFn fn_set_attr;
+    RtFa4Cg2LaunchExFn fn_launch_ex;
     void *cu_lib;
     int cc_major;
     int cc_minor;
@@ -16002,11 +16008,19 @@ typedef struct {
     bool tried;
     bool ready;
     bool bwd_ready;
+    bool cg2_ready;
     uint64_t launches_fwd_bf16;
     uint64_t launches_fwd_fp8;
     uint64_t launches_bwd_bf16;
     uint64_t launches_fwd_b256;
+    uint64_t launches_fwd_cg2;
 } RtFlashFa4State;
+
+static inline uint64_t rt_fa4_sm100_cg2_launches(const RtState *st) {
+    const RtFlashB128State *bs = st ? (const RtFlashB128State *)st->flash_b128_state : NULL;
+    const RtFlashFa4State *fs = bs ? (const RtFlashFa4State *)bs->fa4_state : NULL;
+    return fs ? fs->launches_fwd_cg2 : (uint64_t)0;
+}
 
 static inline void rt_fa4_sm100_info(
     const RtState *st, int *ready, uint64_t *fwd_bf16, uint64_t *fwd_fp8,
@@ -16024,8 +16038,9 @@ static inline void rt_fa4_sm100_info(
 static inline void rt_fa4_sm100_shutdown(RtState *st, void *vfa4) {
     RtFlashFa4State *fs = (RtFlashFa4State *)vfa4;
     if (!fs) return;
-    if (st && st->cu.loaded && fs->mod && st->cu.cuModuleUnload) {
-        (void)st->cu.cuModuleUnload(fs->mod);
+    if (st && st->cu.loaded && st->cu.cuModuleUnload) {
+        if (fs->cg2_mod) (void)st->cu.cuModuleUnload(fs->cg2_mod);
+        if (fs->mod)     (void)st->cu.cuModuleUnload(fs->mod);
     }
     if (fs->cu_lib) dlclose(fs->cu_lib);
     free(fs);
@@ -16086,6 +16101,8 @@ static inline bool rt_fa4_sm100_prepare(RtState *st) {
         if (s_tmap) memcpy(&fs->fn_tmap_encode, &s_tmap, sizeof(fs->fn_tmap_encode));
         void *s_attr = dlsym(dl_h, "cuFuncSetAttribute");
         if (s_attr) memcpy(&fs->fn_set_attr, &s_attr, sizeof(fs->fn_set_attr));
+        void *s_lex = dlsym(dl_h, "cuLaunchKernelEx");
+        if (s_lex) memcpy(&fs->fn_launch_ex, &s_lex, sizeof(fs->fn_launch_ex));
     }
     if (!fs->fn_set_attr && st->cu.cuFuncSetAttribute) fs->fn_set_attr = st->cu.cuFuncSetAttribute;
     if (!fs->fn_tmap_encode || !fs->fn_set_attr) return false;
@@ -16125,16 +16142,38 @@ static inline bool rt_fa4_sm100_prepare(RtState *st) {
         bwd_ok = true;
     }
 
+    bool cg2_ok = false;
+    CUmodule cg2_mod = NULL;
+    CUfunction f_cg2_bhsd = NULL, f_cg2_bshd = NULL;
+    if (fs->fn_launch_ex && st->cu.max_smem_per_block_optin >= RT_FA4_CG2_SMEM_FWD_BF16 &&
+        st->cu.cuModuleLoadDataEx(&cg2_mod, RT_FLASH_FA4_CG2_SM100_PTX, 0, NULL, NULL) == CUDA_SUCCESS && cg2_mod) {
+        if (st->cu.cuModuleGetFunction(&f_cg2_bhsd, cg2_mod, "fa4_fwd_cg2_bf16_bhsd_d128") == CUDA_SUCCESS &&
+            st->cu.cuModuleGetFunction(&f_cg2_bshd, cg2_mod, "fa4_fwd_cg2_bf16_bshd_d128") == CUDA_SUCCESS &&
+            fs->fn_set_attr(f_cg2_bhsd, RT_FA4_ATTR_MAX_DYN_SMEM, RT_FA4_CG2_SMEM_FWD_BF16) == CUDA_SUCCESS &&
+            fs->fn_set_attr(f_cg2_bshd, RT_FA4_ATTR_MAX_DYN_SMEM, RT_FA4_CG2_SMEM_FWD_BF16) == CUDA_SUCCESS) {
+            cg2_ok = true;
+        } else {
+            (void)st->cu.cuModuleUnload(cg2_mod);
+            cg2_mod = NULL;
+            f_cg2_bhsd = NULL;
+            f_cg2_bshd = NULL;
+        }
+    }
+
     fs->mod = mod;
+    fs->cg2_mod = cg2_mod;
     fs->fn_fwd_bf16_bhsd      = f0;
     fs->fn_fwd_bf16_bshd      = f1;
     fs->fn_fwd_bf16_bhsd_b256 = f0_256;
     fs->fn_fwd_bf16_bshd_b256 = f1_256;
+    fs->fn_fwd_cg2_bhsd       = f_cg2_bhsd;
+    fs->fn_fwd_cg2_bshd       = f_cg2_bshd;
     fs->fn_fwd_fp8_bhsd       = f2;
     fs->fn_fwd_fp8_bhsd_b256  = f2_256;
     fs->fn_bwd_bf16_bhsd      = f3;
     fs->fn_bwd_bf16_bshd      = f4;
     fs->bwd_ready = bwd_ok;
+    fs->cg2_ready = cg2_ok;
     fs->ready = true;
     return true;
 }
@@ -16249,6 +16288,51 @@ static inline int rt_fa4_sm100_try_bf16_fwd(
     RtFlashFa4State *fs = rt_fa4_sm100_get_state(st, false);
     if (!fs || !fs->ready) return 0;
 
+    int64_t nqc_cg2 = ((int64_t)sq + 511LL) / 512LL;
+    int64_t nwork_cg2 = (int64_t)b * (int64_t)hq * nqc_cg2;
+    if (!st->deterministic && fs->cg2_ready && sk >= 128 && rt_fa4_cg2_enabled(sq, nwork_cg2) &&
+        nwork_cg2 > 0 && nwork_cg2 <= 0x3FFFFFFFLL) {
+        int l2p = (sk >= 16384) ? RT_FA4_TMAP_L2_128B : 0;
+        RtFa4TensorMap tmq_c, tmk_c, tmv_c;
+        if (rt_fa4_cg2_encode_half_tmap(fs->fn_tmap_encode, &tmq_c, q, b, hq,  sq, bshd, 128u, l2p) &&
+            rt_fa4_cg2_encode_half_tmap(fs->fn_tmap_encode, &tmk_c, k, b, hkv, sk, bshd,  64u, l2p) &&
+            rt_fa4_cg2_encode_half_tmap(fs->fn_tmap_encode, &tmv_c, v, b, hkv, sk, bshd, 128u, l2p)) {
+            int64_t max_cl = (int64_t)(fs->num_sms / 2);
+            if (max_cl < 1) max_cl = 1;
+            unsigned int gcl = (unsigned int)((nwork_cg2 < max_cl) ? nwork_cg2 : max_cl);
+            RtFa4Cg2LaunchAttr attr;
+            memset(&attr, 0, sizeof(attr));
+            attr.id = RT_FA4_CG2_LAUNCH_ATTR_CLUSTER_DIM;
+            attr.value.cluster_dim.x = 2u;
+            attr.value.cluster_dim.y = 1u;
+            attr.value.cluster_dim.z = 1u;
+            RtFa4Cg2LaunchConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.gx = gcl * 2u; cfg.gy = 1u; cfg.gz = 1u;
+            cfg.bx = 384u;     cfg.by = 1u; cfg.bz = 1u;
+            cfg.smem = (unsigned int)RT_FA4_CG2_SMEM_FWD_BF16;
+            cfg.stream = st->cu.stream;
+            cfg.attrs = &attr;
+            cfg.nattrs = 1u;
+            void *cg2_params[] = {
+                &tmq_c, &tmk_c, &tmv_c, &q, &k, &v, &o, &lse, &norm,
+                &b, &hq, &hkv, &sq, &sk, &scale, &causal
+            };
+            CUfunction fn_cg2 = bshd ? fs->fn_fwd_cg2_bshd : fs->fn_fwd_cg2_bhsd;
+            CUresult cr = fs->fn_launch_ex(&cfg, fn_cg2, cg2_params, NULL);
+            if (cr != CUDA_SUCCESS) {
+                rt_cgraph_mark_failed(st);
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "FA4 sm_100 CG2 BF16 fwd launch failed: %d", (int)cr);
+                return -1;
+            }
+            fs->launches_fwd_bf16++;
+            fs->launches_fwd_cg2++;
+            st->cuda_launches++;
+            return 1;
+        }
+    }
+
     RtFa4TensorMap tmq, tmk, tmv;
     if (!rt_fa4_encode_bf16_tmap(fs, &tmq, q, b, hq,  sq, bshd) ||
         !rt_fa4_encode_bf16_tmap(fs, &tmk, k, b, hkv, sk, bshd) ||
@@ -16354,6 +16438,10 @@ static inline int rt_fa4_sm100_try_bf16_bwd(
     RtFlashFa4State *fs = rt_fa4_sm100_get_state(st, false);
     if (!fs || !fs->ready || !fs->bwd_ready) return 0;
 
+    int64_t nkt = ((int64_t)sk + 127LL) / 128LL;
+    int64_t nwork = (int64_t)b * (int64_t)hq * nkt;
+    if (nwork <= 0 || nwork > 0x3FFFFFFFLL) return 0;
+
     RtFa4TensorMap tmq, tmk, tmv, tmdo, tmdq;
     if (!rt_fa4_encode_bf16_tmap(fs, &tmq,  q,    b, hq,  sq, bshd) ||
         !rt_fa4_encode_bf16_tmap(fs, &tmk,  k,    b, hkv, sk, bshd) ||
@@ -16362,9 +16450,6 @@ static inline int rt_fa4_sm100_try_bf16_bwd(
         !rt_fa4_encode_f32_dq_tmap(fs, &tmdq, dq,  b, hq,  sq, bshd))
         return 0;
 
-    int64_t nkt = ((int64_t)sk + 127LL) / 128LL;
-    int64_t nwork = (int64_t)b * (int64_t)hq * nkt;
-    if (nwork <= 0 || nwork > 0x7FFFFFFFLL) return 0;
     unsigned int gx = (unsigned int)((nwork < (int64_t)fs->num_sms) ? nwork : (int64_t)fs->num_sms);
     CUfunction fn = bshd ? fs->fn_bwd_bf16_bshd : fs->fn_bwd_bf16_bhsd;
     void *params[] = {

@@ -106,9 +106,9 @@ typedef struct {
     RtLtKey key;
     RtLtOp op;
     RtLtLayout first, second, out, transpose_input;
-    RtLtAlgo algo, no_workspace_algo;
-    size_t workspace_size;
-    bool has_no_workspace_algo, prefer_classic, tune_done;
+    RtLtAlgo algo, no_workspace_algo, det_algo;
+    size_t workspace_size, det_workspace_size;
+    bool has_no_workspace_algo, has_det_algo, prefer_classic, tune_done;
     unsigned int hot_calls, tune_tries;
 } RtLtEntry;
 
@@ -122,7 +122,7 @@ typedef struct {
 #define RT_LT_PLAIN_TUNE_MAX_FMA (UINT64_C(4096) * 1024 * 1024 * 1024)
 #define RT_LT_PREPARE_CANDIDATES 32
 #define RT_LT_PREPARE_CANDIDATES_16 RT_LT_PREPARE_CANDIDATES
-#define RT_LT_PLAIN_CANDIDATES 32
+#define RT_LT_PLAIN_CANDIDATES 64
 #define RT_LT_PLAIN_HOT_WINDOW 32
 #define RT_LT_HOT_WINDOW RT_LT_PLAIN_HOT_WINDOW
 #define RT_LT_TUNE_WARMUPS 2
@@ -134,7 +134,7 @@ typedef struct {
 #define RT_LT_TUNE_SCRATCH_MAX_BYTES (128u * 1024u * 1024u)
 #define RT_LT_TUNE_MIN_HITS_DEFAULT 2u
 /* A plain search gets RT_LT_PLAIN_BUDGET_SCALE times the cost of timing heuristic #0, clamped
- * to [BUDGET, MAX_BUDGET], for empirical timing-based selection across up to 32 candidates and classic cuBLAS. */
+ * to [BUDGET, MAX_BUDGET], for empirical timing-based selection across up to 64 candidates and classic cuBLAS. */
 #define RT_LT_PLAIN_BUDGET_NS UINT64_C(80000000)
 #define RT_LT_PLAIN_MAX_BUDGET_NS UINT64_C(800000000)
 #define RT_LT_PLAIN_BUDGET_SCALE 32
@@ -981,7 +981,8 @@ static float rt_lt_measure_plain(RtState *st, const RtLtStreamBufs *bufs, const 
 }
 
 /* Times the remaining Lt heuristics against the current best while a whole
- * trial (cost_ns) still fits before the deadline. */
+ * trial (cost_ns) still fits before the deadline, confirming any replacement
+ * head-to-head against heuristic #0 so a cold first sample never mispicks. */
 static void rt_lt_search_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e, const RtSlot *a,
                                const RtSlot *b, const RtSlot *out, const RtLtHeuristic *top,
                                float *best, uint64_t cost_ns, uint64_t deadline) {
@@ -990,17 +991,32 @@ static void rt_lt_search_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e, 
     int count = 0;
     if (!rt_lt_budget_left(deadline) ||
         rt_lt_heuristics(lt, e, candidates, RT_LT_PLAIN_CANDIDATES, &count) != CUBLAS_STATUS_SUCCESS) return;
+    int best_idx = -1;
+    float best_ms = *best;
     for (int i = 0; i < count && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
         const RtLtHeuristic *cand = &candidates[i];
         if (cand->state != CUBLAS_STATUS_SUCCESS || cand->workspace_size > RT_LT_WORKSPACE_BYTES ||
             memcmp(&cand->algo, &top->algo, sizeof(top->algo)) == 0) continue;
         uint64_t now = rt_lt_monotonic_ns();
-        if (!now || now + cost_ns >= deadline) return; /* Never abandon a trial mid-flight. */
+        if (!now || now + cost_ns >= deadline) break; /* Never abandon a trial mid-flight. */
         float ms = rt_lt_measure_plain(st, bufs, e, a, b, out, cand, deadline);
-        if (ms < *best * 0.995f) {
-            *best = ms;
-            e->algo = cand->algo;
-            e->workspace_size = cand->workspace_size;
+        if (ms < best_ms * 0.996f) {
+            best_ms = ms;
+            best_idx = i;
+        }
+    }
+    if (best_idx >= 0 && !st->poisoned && rt_lt_budget_left(deadline)) {
+        float re_top = rt_lt_measure_plain(st, bufs, e, a, b, out, top, deadline);
+        float re_win = (!st->poisoned && rt_lt_budget_left(deadline))
+            ? rt_lt_measure_plain(st, bufs, e, a, b, out, &candidates[best_idx], deadline)
+            : INFINITY;
+        float top_ref = isfinite(re_top) ? fminf(*best, re_top) : *best;
+        if (!st->poisoned && isfinite(re_win) && re_win < top_ref * 0.996f) {
+            *best = re_win;
+            e->algo = candidates[best_idx].algo;
+            e->workspace_size = candidates[best_idx].workspace_size;
+        } else if (isfinite(re_top) && re_top < *best) {
+            *best = re_top;
         }
     }
 }
@@ -1141,6 +1157,9 @@ static bool rt_lt_entry_prepare_acc(RtState *st, const RtLtStreamBufs *bufs, RtL
                 bool pref_classic = false;
                 int best = plain_out ? i : rt_lt_select_algo(st, bufs, &fresh, a, b, c_in, candidates, i, count, &pref_classic);
                 if (st->poisoned) break;
+                fresh.det_algo = candidates[i].algo;
+                fresh.det_workspace_size = candidates[i].workspace_size;
+                fresh.has_det_algo = true;
                 fresh.algo = candidates[best].algo;
                 fresh.workspace_size = candidates[best].workspace_size;
                 fresh.prefer_classic = pref_classic;
@@ -1501,8 +1520,10 @@ static cublasStatus_t rt_lt_matmul(RtState *st, const RtLtStreamBufs *eager, con
 static int rt_lt_run_plain(RtState *st, const RtLtStreamBufs *eager, const RtLtEntry *hit,
                            const RtSlot *a, const RtSlot *b, RtSlot *d,
                            char *errbuf, size_t errsz) {
+    const RtLtAlgo *run_algo = (st->deterministic && hit->has_det_algo) ? &hit->det_algo : &hit->algo;
+    size_t run_ws = (st->deterministic && hit->has_det_algo) ? hit->det_workspace_size : hit->workspace_size;
     cublasStatus_t status = rt_lt_matmul(st, eager, hit, (const void *)(uintptr_t)b->dev_ptr, a,
-                                         (void *)(uintptr_t)d->dev_ptr, &hit->algo, hit->workspace_size);
+                                         (void *)(uintptr_t)d->dev_ptr, run_algo, run_ws);
     if (status != CUBLAS_STATUS_SUCCESS) {
         if (errbuf && errsz) snprintf(errbuf, errsz, "cublasLtMatmul failed: status=%d", status);
         rt_cgraph_mark_failed(st);
@@ -1586,13 +1607,15 @@ static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlo
     if (!hit->op) return 0;
 
     RtLtStreamBufs *bufs = NULL;
+    bool pref_classic = !st->deterministic && hit->prefer_classic;
+    size_t run_ws = (st->deterministic && hit->has_det_algo) ? hit->det_workspace_size : hit->workspace_size;
     if (!st->cu.is_capturing) {
         /* Repeated sweeps with dozens of distinct shapes are not hot reuse.
          * Promote to empirical autotuning once hit reaches rt_lt_tune_min_hits(st) (default 2). */
         if (!hit->tune_done && !st->deterministic)
             hit->hot_calls = last && tick - last <= RT_LT_PLAIN_HOT_WINDOW ? hit->hot_calls + 1 : 1;
         bool tune = !st->deterministic && !hit->tune_done && hit->hot_calls >= rt_lt_tune_min_hits(st) && !rt_sym_gemm_no_stall_cache(st);
-        if (tune || (!hit->prefer_classic && hit->workspace_size)) {
+        if (tune || (!pref_classic && run_ws)) {
             char details[256];
             bufs = rt_lt_stream_bufs(st, details, sizeof(details));
             if (!bufs) return 0;
@@ -1605,9 +1628,10 @@ static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlo
                 if (errbuf && errsz) snprintf(errbuf, errsz, "CUDA fault while timing cuBLASLt candidates");
                 return -1;
             }
+            pref_classic = !st->deterministic && hit->prefer_classic;
         }
-        if (hit->prefer_classic) return 0;
-    } else if (hit->prefer_classic && rt_cublaslt_classic_graph_workspace(st)) {
+        if (pref_classic) return 0;
+    } else if (pref_classic && rt_cublaslt_classic_graph_workspace(st)) {
         return 0;
     }
     return rt_lt_run_plain(st, bufs, hit, a, b, c, errbuf, errsz);
@@ -2606,7 +2630,7 @@ static RtLtEntry *rt_lt_bucket_sibling(struct RtCublasLt *lt, RtLtKey key) {
  * kernel. True when the entry now exists (the cuBLASLt path then hits it). */
 static bool rt_lt_bucket_build(RtState *st, RtLtKey key, RtSlot *bias) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (!lt || !lt->handle || !lt->algo_check || st->cu.is_capturing || !rt_lt_ep_forward(key.ep)) return false;
+    if (!lt || !lt->handle || !lt->algo_check || st->cu.is_capturing || st->deterministic || !rt_lt_ep_forward(key.ep)) return false;
     key = rt_lt_packed_defaults(key);
     RtLtEntry *sib = rt_lt_bucket_sibling(lt, key);
     if (!sib) return false;
@@ -2824,7 +2848,7 @@ static void rt_lt_family_warm(RtState *st, const RtLtStreamBufs *bufs, RtLtFamil
 static RtLtEntry *rt_lt_cold_bucket_entry(RtState *st, const RtLtStreamBufs *bufs, RtLtKey key, RtSlot *a, RtSlot *b,
                                          RtSlot *d, RtSlot *bias) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (!lt || !lt->handle || !lt->algo_check || !bufs || st->cu.is_capturing || key.acc ||
+    if (!lt || !lt->handle || !lt->algo_check || !bufs || st->cu.is_capturing || st->deterministic || key.acc ||
         !rt_lt_ep_forward(key.ep) || rt_sym_gemm_no_stall_cache(st) || !rt_lt_cold_buckets_enabled())
         return NULL;
     uint64_t t0 = rt_sym_now_ns();
@@ -2873,8 +2897,9 @@ static int rt_lt_sym_route(RtState *st, RtLtKey key, bool prepare, RtSlot *a, Rt
         /* The fused SiLU mma kernels count as warm once loaded; while untested only the no-stall cache alone
          * (no symbolic mode) lets them load as before, auto never loads a module on a dispatch. */
         bool silu = rt_lt_silu_gemm_eligible(key, NULL, NULL, NULL);
-        if (prepare || rt_lt_cache_lookup(lt, key, &oldest) ||
-            (silu && (lt->silu_gemm_state == 1 || (!sym_ok && lt->silu_gemm_state == 0))))
+        RtLtEntry *no_stall_hit = rt_lt_cache_lookup(lt, key, &oldest);
+        if (prepare || (no_stall_hit && (!st->deterministic || no_stall_hit->has_det_algo)) ||
+            (!st->deterministic && silu && (lt->silu_gemm_state == 1 || (!sym_ok && lt->silu_gemm_state == 0))))
             return 0;
         if (bucket && rt_lt_bucket_build(st, key, bias)) {
             lt->sym.lt_cache_misses++;
@@ -2993,7 +3018,9 @@ static int rt_lt_exec_launch(RtState *st, const RtLtStreamBufs *bufs, const RtLt
                              const RtLtScratch *transpose, bool *launched,
                              char *errcode, char *errbuf, size_t errsz) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (!c_in && hit->prefer_classic && key.ep == RT_LT_NONE && !key.tf32 &&
+    const RtLtAlgo *run_algo = (st->deterministic && hit->has_det_algo) ? &hit->det_algo : &hit->algo;
+    size_t run_ws = (st->deterministic && hit->has_det_algo) ? hit->det_workspace_size : hit->workspace_size;
+    if (!c_in && !st->deterministic && hit->prefer_classic && key.ep == RT_LT_NONE && !key.tf32 &&
         st->cublas.loaded && !st->cu.is_mock &&
         (!st->cu.is_capturing || rt_cublaslt_classic_graph_workspace(st))) {
         CUdeviceptr gws = 0, orig = 0;
@@ -3014,7 +3041,7 @@ static int rt_lt_exec_launch(RtState *st, const RtLtStreamBufs *bufs, const RtLt
         st->cublas_calls++;
         return 1;
     }
-    if (st->cu.is_capturing && hit->workspace_size && !hit->has_no_workspace_algo &&
+    if (st->cu.is_capturing && run_ws && !hit->has_no_workspace_algo &&
         !rt_lt_claim_graph_workspace(st)) {
         rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CAPTURE");
@@ -3042,8 +3069,8 @@ static int rt_lt_exec_launch(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     float beta = c_in ? 1.0f : 0.0f;
     cublasStatus_t status = rt_lt_bind_aux(lt, hit->op, bias, aux);
     if (status == CUBLAS_STATUS_SUCCESS) {
-        status = rt_lt_matmul_ex(st, bufs, hit, first, a, cp, out, beta, &hit->algo, hit->workspace_size);
-        if (c_in && status == (cublasStatus_t)15 && hit->workspace_size && hit->has_no_workspace_algo)
+        status = rt_lt_matmul_ex(st, bufs, hit, first, a, cp, out, beta, run_algo, run_ws);
+        if (c_in && status == (cublasStatus_t)15 && run_ws && hit->has_no_workspace_algo)
             status = rt_lt_matmul_ex(st, bufs, hit, first, a, cp, out, beta, &hit->no_workspace_algo, 0);
     }
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -3086,7 +3113,8 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
     rt_cublaslt_reap_retired(st);
     int silu_tile = 0;
     unsigned int silu_gx = 0, silu_gy = 0;
-    if (!c_in && rt_lt_silu_gemm_eligible(key, &silu_tile, &silu_gx, &silu_gy) && rt_lt_silu_gemm_ensure(st)) {
+    if (!c_in && !st->deterministic && rt_lt_silu_gemm_eligible(key, &silu_tile, &silu_gx, &silu_gy) &&
+        rt_lt_silu_gemm_ensure(st)) {
         if (prepare) return 1;
         if (launched) *launched = true;
         return rt_lt_silu_gemm_launch(st, key, silu_tile, silu_gx, silu_gy, a, b, bias, d, errcode, errbuf, errsz);
@@ -3098,6 +3126,10 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
     }
     RtLtEntry *oldest = NULL;
     RtLtEntry *hit = lt ? rt_lt_cache_lookup(lt, key, &oldest) : NULL;
+    if (hit && st->deterministic && !hit->has_det_algo) {
+        oldest = hit;
+        hit = NULL;
+    }
     if (!hit && st->cu.is_capturing) {
         rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CAPTURE");
@@ -3147,7 +3179,8 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
         !rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz))
         return -1;
     if (prepare) {
-        if (hit->workspace_size) rt_lt_warm_graph_workspace(st);
+        size_t prep_ws = (st->deterministic && hit->has_det_algo) ? hit->det_workspace_size : hit->workspace_size;
+        if (prep_ws) rt_lt_warm_graph_workspace(st);
         return 1;
     }
     return rt_lt_exec_launch(st, bufs, hit, key, a, b, c_in, d, bias, aux, transpose, launched, errcode, errbuf, errsz);
