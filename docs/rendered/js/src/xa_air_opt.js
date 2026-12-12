@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 217 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3570,10 +3570,10 @@ function xaAirOptLicmIbJoin(ks, ge0, ltm, acc) {
   }
 }
 
-/** Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering `pre`. */
+/** Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering non-entry `pre`. */
 // local
 function xaAirOptLicmCstrIbPre(pre, predsM, blocks, bm) {
-  if ((!numberp(pre))) {
+  if ((!(numberp(pre) && (pre > 0n)))) {
     return null;
   } else {
     const ps = (predsM.get(pre) ?? null);
@@ -3581,14 +3581,17 @@ function xaAirOptLicmCstrIbPre(pre, predsM, blocks, bm) {
       return null;
     } else {
       const dp = head(ps);
+      const preNm = xaAirBlkName(al_vec_ref(blocks, pre));
       const dblk = al_vec_ref(blocks, dp);
       const term = xaAirBlkTerm(dblk);
       const targs = ((term === null) ? null : xaAirTermArgs(term));
-      if ((!((!(term === null)) &&
+      if ((!((!(dp === pre)) &&
+        (!(term === null)) &&
         al_equal(xaAirOptLicmOpstr(xaAirTermOp(term)), "br") &&
         (xaListLen(targs) === 3n) &&
         al_truthy(xaAirOptLicmVarP(nth(0n, targs))) &&
-        al_equal(nth(1n, nth(1n, targs)), xaAirBlkName(al_vec_ref(blocks, pre)))))) {
+        al_equal(nth(1n, nth(1n, targs)), preNm) &&
+        (!(al_equal(nth(1n, nth(2n, targs)), preNm)))))) {
         return null;
       } else {
         const dins = (bm.get(dp) ?? null);
@@ -3670,6 +3673,14 @@ function xaAirOptLicmCstrLoadxOkP(args, cx) {
       return (numberp(slen) && (numberp(k) && (al_bool((k > 0n)) && al_bool((k <= slen)))));
     }
   }
+}
+
+/**
+ * Immutable-string `l.loadx` LICM fixtures: guarded non-entry preheader (moves), both-arms `br ok pre pre` (stays),
+ * and block-0 entry preheader guarded only by a backedge (stays).
+ */
+function xaAirOptLicmStCstrSrc() {
+  return ("  (func licm_cstr_ok ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok pre bail))\n" + "    (block pre () (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block bail () (ret (i -1))) (block done () (ret acc)))\n" + "  (func licm_cstr_both ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok (pre (i 1)) (pre (i 2))))\n" + "    (block pre ((t0 i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block done () (ret acc)))\n" + "  (func licm_cstr_pre0 ((o i64) (m i64) (k i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64) (k i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body after))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block after () (= (ok b1) (l.ult o (i 8))) (= (k2 i64) (l.sub k (i 1))) (br ok (entry o m k2) done))\n" + "    (block done () (ret acc)))\n");
 }
 
 /**
