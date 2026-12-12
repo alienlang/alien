@@ -285,13 +285,13 @@
               (cons "[SPEC] Zero inline crypto (CRYPTO_HITS=0, T0/T1=0 B)" 0))
         "Lean 4.36.0: 616 public theorems (0 sorry) across 11 files")
       (render-frame 0 t "TAMPER: BLOCKED"
-        "1. Stage-1 Fail-Closed: Rollback & Dual-Mirror AOSC Failover"
+        "1. Stage-1 Fail-Closed: Rollback & AOSC Slot Auth Checks"
         "Live hostile signature, SVN rollback & CRC32C tamper checks"
         (list (cons "[BLOCK] Bit-flipped SIG-HYBRID-1 wire: REJECTED" 2)
               (cons "[BLOCK] SVN rollback (rel_svn=2 < floor=3): DENIED" 2)
-              (cons "[FAILOVER] Mirror A CRC32C tamper -> Mirror B: RECOVERED" 1)
+              (cons "[PASS] AOSC slot A tamper reject + slot B decode: OK" 1)
               (cons "[SPEC] Exhaustive 5-protocol BFS crash model (6/6 muts)" 0))
-        "Atomic A/B slot rollover & CTR-BOOT floor verified in Lean 4")
+        "616 public Lean 4.36.0 model proofs (0 sorry, 11 files)")
       (render-frame 1 nil "BLOBREF: ZERO-COPY"
         "2. Zero-Copy Merkle BlobRef & Canonical AOSA1 Manifest"
         "Live execution: bytes-sha256-slice (SHA-NI) + os_boot_codec"
@@ -341,21 +341,21 @@
               (cons "[SPEC] Live loopback TLS 1.3 AOSUPD1 OTA E2E verified" 0))
         "Post-v1 AOSPR1 tri-signed rotation + alien-pkg inspect CLI")
       (render-frame 4 nil (cat "KVM: " kvm-kib " KiB")
-        "5. Bare-Metal /dev/kvm + libtpms CRB MMIO Stage-1 Boot"
+        "5. Bare-Metal /dev/kvm + libtpms (Recorded Bench Metrics)"
         "Zero-libc freestanding x86_64-none & aarch64-none ELFs"
-        (list (cons (cat "[KVM] Stage-1 + libtpms CRB MMIO: " kvm-ms " ms p50") 3)
+        (list (cons (cat "[BENCH] Stage-1 + libtpms CRB MMIO: " kvm-ms " ms p50") 3)
               (cons (cat "[MEM] Peak working RAM: " kvm-kib " KiB <= 448 KiB budget") 1)
               (cons "[SPEC] SPINE-9 (k)/(m)/(n): B.13 + RAM scrub + CRB zero" 0)
               (cons "[SPEC] K11 guest CRB NV_Read + 5-reboot soak in suite" 0))
         "Freestanding Typed Alien-S leaves verified --strict-unpriv")
-      (render-frame 4 nil "100% #1 + PROVEN"
+      (render-frame 4 nil "VERIFIED + FAST"
         "5. Verification & Performance Summary (Zero External Deps)"
-        "5/5 matched-contract #1 vs C11 -O3 + OpenSSL 3.5.9"
+        "5/5 matched-contract faster-or-tied vs C11 -O3 + OpenSSL 3.5.9"
         (list (cons (cat "[#1] KDF " kdf-a " us (" kdf-x "x) | SIG " sig-a " us (" sig-x "x)") 1)
-              (cons (cat "[#1] AOSA1 " aosa-a " us | Kahn " p64-a " us | Blob " blob-a " ms") 1)
+              (cons (cat "[PERF] AOSA1 " aosa-a " us | Kahn " p64-a " us | Blob " blob-a " ms") 1)
               (cons "[SPEC] 616 public Lean 4.36.0 theorems (0 sorry)" 3)
               (cons (cat "[CLEAN] 12/12 targets | CRYPTO_HITS=0 | CLI " pkg-mib " MiB") 0))
-        "AlienOS Boot, Packages & Keystore: Formally Verified, #1 Fast"))))
+        "AlienOS Boot, Packages & Keystore: Formally Verified"))))
 
 ;; Validate GIF89a magic, 640x400, 10 frames via LZW decode, <= 1.5 MiB cap, and exact byte freshness.
 (def- check-gif-file ((path str) (expected str)) -> i64 (!io !fs-ro)

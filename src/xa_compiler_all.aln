@@ -68927,7 +68927,8 @@
             (if (!= (and pal_flags 64) 0)  (set! out (or out 16777216))) ;; O_CLOEXEC = 0x1000000
             (if (!= (and pal_flags 128) 0) (set! out (or out 256)))      ;; O_NOFOLLOW = 0x100
             (if (!= (and pal_flags 256) 0) (set! out (or out 1048576)))  ;; O_DIRECTORY = 0x100000
-            (if (!= (and pal_flags 512) 0) (set! out (or out 2048))))    ;; O_EXCL = 0x800
+            (if (!= (and pal_flags 512) 0) (set! out (or out 2048)))     ;; O_EXCL = 0x800
+            (if (!= (and pal_flags 1024) 0) (set! out (or out 131072)))) ;; O_NOCTTY = 0x20000
           (aarch64
             (if (!= (and pal_flags 4) 0)   (set! out (or out 64)))       ;; O_CREAT = 0x40
             (if (!= (and pal_flags 8) 0)   (set! out (or out 512)))      ;; O_TRUNC = 0x200
@@ -68936,7 +68937,8 @@
             (if (!= (and pal_flags 64) 0)  (set! out (or out 524288)))   ;; O_CLOEXEC = 0x80000
             (if (!= (and pal_flags 128) 0) (set! out (or out 32768)))    ;; O_NOFOLLOW = 0x8000 (arm64 uapi)
             (if (!= (and pal_flags 256) 0) (set! out (or out 16384)))    ;; O_DIRECTORY = 0x4000 (arm64 uapi)
-            (if (!= (and pal_flags 512) 0) (set! out (or out 128))))     ;; O_EXCL = 0x80
+            (if (!= (and pal_flags 512) 0) (set! out (or out 128)))      ;; O_EXCL = 0x80
+            (if (!= (and pal_flags 1024) 0) (set! out (or out 256))))    ;; O_NOCTTY = 0x100
           (portable
             (if (!= (and pal_flags 4) 0)   (set! out (or out 64)))       ;; O_CREAT = 0x40
             (if (!= (and pal_flags 8) 0)   (set! out (or out 512)))      ;; O_TRUNC = 0x200
@@ -68945,7 +68947,8 @@
             (if (!= (and pal_flags 64) 0)  (set! out (or out 524288)))   ;; O_CLOEXEC = 0x80000
             (if (!= (and pal_flags 128) 0) (set! out (or out 131072)))   ;; O_NOFOLLOW = 0x20000
             (if (!= (and pal_flags 256) 0) (set! out (or out 65536)))    ;; O_DIRECTORY = 0x10000
-            (if (!= (and pal_flags 512) 0) (set! out (or out 128)))))    ;; O_EXCL = 0x80
+            (if (!= (and pal_flags 512) 0) (set! out (or out 128)))      ;; O_EXCL = 0x80
+            (if (!= (and pal_flags 1024) 0) (set! out (or out 256)))))   ;; O_NOCTTY = 0x100
         (ret out)))
    ))
 
@@ -70422,6 +70425,7 @@
             (if (!= (and lfl 524288) 0) (set! pfl (or pfl 64)))
             (if (!= (and lfl 32768) 0)  (set! pfl (or pfl 128)))  ;; O_NOFOLLOW (arm64)
             (if (!= (and lfl 16384) 0)  (set! pfl (or pfl 256)))  ;; O_DIRECTORY (arm64)
+            (if (!= (and lfl 256) 0)    (set! pfl (or pfl 1024))) ;; O_NOCTTY (0x100 -> Darwin 0x20000)
             (let* ((dfd i64 (if (== dirfd -100) -2 dirfd))
                    (os_fl i64 (call "rt_pal_map_open_flags" pfl))
                    (fd i64 (sext i64 (trunc i32 (call-ext-raw "openat" 3 dfd path os_fl mode)))))
@@ -119299,7 +119303,8 @@
     (list 'data "rt_d_w1r5_qrecip" "raw" (xa-air-rt-w1r5-qrecip-bytes))))
 
 ;; Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
-;; Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
+;; Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW 128=NONBLOCK 256=REGONLY.
+;; When NONBLOCK or REGONLY is set, also OR O_NOCTTY (256) so opening a tty device never acquires a controlling terminal.
 (def xa-air-rt-w1f-open-flags-routine ()
   '(routine "rt_w1f_flags" ((af i64)) -> (i64)
      (attrs noguard)
@@ -119315,9 +119320,14 @@
          (set! kf (or kf 1024)))
        (if (!= (and af 64) 0)
          (set! kf (or kf (if (== (arch-id) 0) 131072 32768))))
+       (if (!= (and af 128) 0)
+         (set! kf (or kf 2048)))
+       (if (!= (and af 384) 0)
+         (set! kf (or kf 256)))
        (ret (or kf (if (== (arch-id) 0) 524288 524288))))))
 
 ;; Returns the fd-open builtin routine: opens a file by path with portable flags, returns fd or -errno.
+;; When portable flag 256 (REGONLY) is set, verifies S_IFREG on the open fd via kernel rt_w1s_stat_fd (zero /proc dep).
 (def xa-air-rt-w1f-fd-open-routine ()
   '(routine "rt_b_fd_open" ((path val) (flags val) (mode val)) -> (val)
      (call-void "rt_w1s_chk_cap" 4)
@@ -119333,6 +119343,12 @@
             (rc i64 -4))
        (while (== rc -4)
          (set! rc (sys openat -100 cpath kf am)))
+       (if (and (>= rc 0) (!= (and af 256) 0))
+         (let* ((st ptr (alloca 48))
+                (src i64 (call "rt_w1s_stat_fd" rc st))
+                (fmode i64 (if (< src 0) 0 (load i64 st 0))))
+           (if (or (< src 0) (!= (and fmode 61440) 32768))
+             (progn (sys-void close rc) (set! rc -22)))))
        (ret (fix-word (shl rc 3))))))
 
 ;; Returns fd-close routine: closes an open fd, returns 0 or -errno.
@@ -139518,8 +139534,8 @@ QA U33 ^VAtIuIFDoBJA !QA0 VhUilrGAINI7ohUi9BPSJWH6IlYVgz0idA @oB MlYXYjO @JA lh0
 vI A21 ^JAoB !vI0 VhUilrGAINI7YgUi9BfZMtIHlABAAAATJ2F6lx0icUCGAAAAMlYXgjO @JA lh0iMUCIAAAAIVIw+VAS5gscDgUiIj0iNhOSBEMSLWB @oB ItYdgz0idhOTp4NSFK9DEWKAAAQS5M9DFyJAAAQZItIFlAUAAAASDqvAPQYiAAAAMtYXg3UOd/Qh8BAAAkUOL/wgzBAAAw0iVBfT5o9DGaGAAAQTJOdS5s8dehUh2TXWrDhZu8wHECAAAAAAP8BAIFt5ItYTojUAxz0idBPT5ktctjUOGf3AIlI8ItYTojUABXGSJyQJYAAAAw0idhuTNyCG4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM #IA
 wI U9 ^oB !wI0 lh0iEUCEAAAAlh0iMUCGAAAAlh0iUUCIAAAAI1IFQg0i1A @oB IVo905BS5AfdZUGSLSQJAFAAAg0g4LAdKkUONXXBIlT0yFBTJieZIdMBlAOAAAAAAAAADXGSJSRJYAAAAkUiVjUiQXGSHTQJgDAAAAAAAAww
 uI U16 ^MITIKImB $14:BxUSF50XO90XQJVRGFUVMRVP !uI0 lh0iEUCAAAAAI14jAAAQAgUOO/ggjDAAAg0iICLAAAASFm8DEONAAAASL2A @mB IVYyPU4wAAAAlh0iMUCQBAAAINY+C8AhwCAAAUGSLyQJQEAAAgUhJ/QheCAAAg0iAiH4BAASFC8DF6IAAAQVIlY5qBASDyOGIlYfwjUi1hOSN2D @eF #EC @KI IVIw1tESLWE8IVAAAAABMtYXozUOYLXBMlo3rvASLWE8I1IsAAAAEgUiyj0i1B/vBAAAAgO @MI #BA #BA #AA
-xI U23 ^ !xI0 IlI+INI4DAk9HTAdEg0gIDEQ2fMC0ZASNAIAAAAQ2fME0ZASNAgAAAAQ2fMI0ZASNAABAAAQ2fMQ0hQuAAgAAgUCIjUDAAACAUGSHTQJgDAAAAAAAAww
-yI A10 ^xISD7DTDJD !yI0 #DA @hA #UA BdFSDyOIIl4+Jlo9Jl41/SAAAAA6 @JD M14W+Hk9DfwDFiLAAAQQ2b8BPUohAAAABZ/xH8Qh8BAAAgUifjO @SD Ml49IF8/D0Ui7nUw7PATJ2F2oD @xI IlYRQjUjD5PTNiFEMlYXIj0xAz/////6cYGkItYdIj0iVBNTLWF24GQAAAASHfMn////PUASDiP/0BOSBD+Alh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31woD @7D #MA oD @TD #MA
+xI U29 ^ !xI0 IlI+INI4DAk9HTAdEg0gIDEQ2fMC0ZASNAIAAAAQ2fME0ZASNAgAAAAQ2fMI0ZASNAABAAAQ2fMQ0hQuAAgAAgUCIj09HDIAAAAdGgUDAgAAAg09HDYAAAAdGgUDAEAAAgUDAAACAUGSHTQJgDAAAAAAAAww
+yI A21 ^dDxISD7DTDJD !yI0 #DA @hA #UA BdFSByOkAAAAIl4+Jlo9Jl41/SAAAAA6 @JD M14W+Hk9DfwDFGTAAAQQ2b8BPU4/AAAABZ/xH8Qh1DAAAgUifjO @SD Nl48JF8+DwUidhdTJufSBv/AMlYXQj0i9hN6 @xI IlYRIjUjD5PTNiFEMlYXAj0xAz/////6h8wHACAAAAASLWHwItYVIz0iVBNuBEAAAg0xHz5////DFg0g4zPdgjUiFBNSFCMejx0idhdS3PMABAAA1Jw6UxUjdC1///PTJ2F2ItYfQzUiejO @dD IVIw4lATL2F2Jt4CrLQMJjUhAjnFIFY4AAPAAgUg5DAgAAQdGg0iFB96Sg0i9BNuDAAAA8QBIdMwq////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM6 @7D #MA oD @TD #MA
 zI U6 ^7DJD !zI0 #DA @hA #OB @JD 2P8B1JFSJ+NSB//AIF4//////dXI4OAAAAwDFgUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w #GC oD @7D #EA
 0I U8 ^dD7DJD !0I0 #DA @hA VhUilrWAThUgsDIAAAASJu/vCAAAAgO @JD 2P8BPUYhAAAAIl43IF8/DgUg//////3dUxUjdC3///PTJ2F6Mlo3oD @dD IVIw4JCTL2F6Jt4QIgUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w #HC #GC oD @7D #EA
 1I U25 ^PDWDZD7DJD !1I0 #DA @hA #UA BdF #IC @JD 2P8BPUY+BAAABZvxH8QhvHAAAEk9HfwDFWeAAAQSJudSBv/AMlYXY3UiznUw7PATJ2F0Nl4+JF8+DwUidhcTFu9DIOZAAAATL2F2JF4+/////9whCGAAAw0idBdTFu9DI2UAAAwDEKSAAAQSBuPAAAABPcY7AAAAMl43oD @ZD Il4wINI6CwUjYBBTJ2FwIdcR4CAAAAASxAMTL2F0MlD2P04gBAAAItYdAz0idhLTB4NSLWF0Mli2MtYVI3UAaj0i9hNuRAAAA8QBINI+8TnTIVIw4FCdZw0idhLTBgNSJWEuMtYXQzUOYz3upnTAAAASLWEur7D6 @PD #MA ItYR4y0idBNT5g9DMe3///f61DAAAgUjL5PSJGECxINQISVAQgUiYXGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDjO @PD #MA ItYB @XD #XB oD @PD #MA oD @PD #MA oD @7D #MA ItYR4muA////
@@ -140127,7 +140143,7 @@ QA U10 ^GAPA !QA0 lh0iEUCQBAAAINI+C8Ah6BAAAUFSJWuaAg0gsjASJ2H8Jl4+Idcw/////HDwwn
 BA U2 ^RA !BA0 pD @RA
 RA U11 ^QASATA &8:MA !RA0 .A .LUA .N8224 .N0 .N2 .N0 VhUilrmAqdgaHg0gsjBSJ2H4IlYdYjUjFA @UA #JA @QA #KA #CA IlYTojUiVBPSJesvCAAAAgUjVhO6 @SA Bt7BAAAAMlYXwzUidh+6ZC
 VA U2 ^ !VA0 #LA
-WA U26 ^ !WA0 IlI+INI4DAk9HTAdEg0gIDEQ2fMC0ZASNAgAAAAQ2fME0ZASNAABAAAQ2fMI0ZASNAACAAAQ2fMQ0ZASNAAAIAAS3fMgAAAA0ZASNAAACAAS3fMABAAA0ZASNAAABAAS3fMACAAA0ZASNAIAAAQZIdMBlAOAAAAAAAAADD
+WA U29 ^ !WA0 IlI+INI4DAk9HTAdEg0gIDEQ2fMC0ZASNAgAAAAQ2fME0ZASNAABAAAQ2fMI0ZASNAACAAAQ2fMQ0ZASNAAAIAAS3fMgAAAA0ZASNAAACAAS3fMABAAA0ZASNAAABAAS3fMACAAA0ZASNAIAAAAS3fMAEAAA0ZASNAQAAAQZIdMBlAOAAAAAAAAADD
 XA U5 ^ !XA0 IV4/+RASJi/w4aBAAAww
 YA U2 ^ !YA0 IdMwq////XGSHTQJgDAAAAAAAAww
 ZA U2 ^ !ZA0 IdMwq////PM
@@ -235586,28 +235602,30 @@ RH U2 ^ !RH0 xA8w
         (if (fx= (car ins) 0) (put m (nth 1 ins) (cdr xs)) m)))))
 
 ;; Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+;; Uses `'done` for cleanly terminated paths; falling off end-of-IR (`(null cur)`) fails closed (`nil`).
 (def- xa-be-x64-r11-dead-wl (cur wl lbl-m defs seen (budget i64))
   (cond
     ((fx<= budget 0) nil)
-    ((null cur)
+    ((eq cur 'done)
      (if (null wl) t (xa-be-x64-r11-dead-wl (car wl) (cdr wl) lbl-m defs seen (fx- budget 1))))
+    ((null cur) nil)
     (t
      (let* ((ins (car cur)) (op (car ins)) (b1 (fx- budget 1)))
        (cond
          ((fx= op 0)
           (let ((lbl (nth 1 ins)))
             (if (has seen lbl)
-              (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1)
+              (xa-be-x64-r11-dead-wl 'done wl lbl-m defs seen b1)
               (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs (put seen lbl t) b1))))
-         ((fx= op 21) (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1))
+         ((fx= op 21) (xa-be-x64-r11-dead-wl 'done wl lbl-m defs seen b1))
          ((or (fx= op 7) (fx= op 8))
           (let ((tgt (nth 1 ins)))
             (cond
               ((has lbl-m tgt)
                (if (has seen tgt)
-                 (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1)
+                 (xa-be-x64-r11-dead-wl 'done wl lbl-m defs seen b1)
                  (xa-be-x64-r11-dead-wl (get lbl-m tgt) wl lbl-m defs (put seen tgt t) b1)))
-              ((xa-be-x64-r11-ext-clobber-p tgt defs) (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1))
+              ((xa-be-x64-r11-ext-clobber-p tgt defs) (xa-be-x64-r11-dead-wl 'done wl lbl-m defs seen b1))
               (t nil))))
          ((or (fx= op 5) (fx= op 6))
           (let ((tgt (nth 2 ins)))
@@ -235620,7 +235638,7 @@ RH U2 ^ !RH0 xA8w
               (t nil))))
          ((fx= op 9)
           (if (xa-be-x64-r11-ext-clobber-p (nth 1 ins) defs)
-            (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1)
+            (xa-be-x64-r11-dead-wl 'done wl lbl-m defs seen b1)
             nil))
          ((or (fx= op 78) (fx= op 139))
           ;; bsr/bsf leave destination unchanged on zero source on AMD CPUs: never treat as killing r11.
@@ -235630,7 +235648,7 @@ RH U2 ^ !RH0 xA8w
                 (a (xa-be-x64-lv-step ins 131071 nil nil nil 61759)))
             (cond
               ((not (fx= (fxand u 2048) 0)) nil)
-              ((fx= (fxand a 2048) 0) (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1))
+              ((fx= (fxand a 2048) 0) (xa-be-x64-r11-dead-wl 'done wl lbl-m defs seen b1))
               (t (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1))))))))))
 
 ;; True when `r11` is provably dead on every path forward from `xs` in acyclic function IR `ir` (fails closed).
@@ -236452,7 +236470,8 @@ RH U2 ^ !RH0 xA8w
          (xa-be-x64-ir-has-exact-op-p out-dead '(70 0 600))
          (xa-be-x64-ir-has-exact-op-p out-live '(70 11 600))
          (xa-be-x64-ir-has-exact-op-p out-live '(70 0 600))
-         (xa-be-x64-ir-has-exact-op-p out-bsr '(70 11 600)))))
+         (xa-be-x64-ir-has-exact-op-p out-bsr '(70 11 600))
+         (not (xa-be-x64-r11-dead-cfg-p (list '(1 0 7)) (map) nil)))))
 
 ;; Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns
 ;; `(fx-guard-ok fx-sete-ok xt-ok)` for `xa-be-x64-steady-selftest`.
@@ -388282,7 +388301,7 @@ RH U2 ^ !RH0 xA8w
         (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m k taken (cons blk acc) changed)
         (let* ((extra (xa-append-fast (nth 1 r1) (xa-append-fast (nth 1 r2) (nth 0 m))))
                (ninsts (xa-air-brs-append-insts (xa-air-blk-insts blk) extra))
-               (nterm (xa-air-opt-loop-jump (list 'blk-ref (nth 0 r1) (nth 1 m))))
+               (nterm (xa-air-mk-term "jump" (list (list 'blk-ref (nth 0 r1) (nth 1 m))) (xa-air-term-src term) nil))
                (nblk (xa-air-mk-blk (xa-air-blk-id blk) bnm (xa-air-blk-params blk)
                        ninsts nterm (xa-air-blk-attrs blk))))
           (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m (nth 2 m) (nth 3 m) (cons nblk acc) t))))))
