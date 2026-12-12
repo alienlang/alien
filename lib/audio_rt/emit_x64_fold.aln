@@ -4,7 +4,7 @@
 (module audio_rt.emit_x64_fold
   (export
     drop-rdi-ixc update-rdi-ixc expr-rdi-clean-p
-    ib-prune-sums-for loop-exit-ib drop-vars-from-cse
+    ib-prune-sums-for ib-put-var loop-exit-ib drop-vars-from-cse
     expr-f32-i32-bounds emit-clamp-gpr-bd
     scaled-u32-ivar resolve-sib-fast mem-src-of commutable-mem-p t0-safe-rhs-p)
 
@@ -135,20 +135,48 @@
          (drop-rdi-ixc ixc)))
       (_ (drop-rdi-ixc ixc))))
 
-  ;; Remove every `"__sum_*"` entry from `ib` matching prefix `p1` or suffix `p2`.
-  (def- prune-sums-loop ((ks (list str)) (ib (map str (pair i64 i64))) (p1 str) (p2 str))
+  ;; Parse non-empty ASCII decimal length ending at `':'` starting at `i` in `k`, returning `(len . after-colon)` or `nil`.
+  (def- parse-len-prefix ((k str) (i i64) (n i64) (acc i64) (digits i64)) -> (? (pair i64 i64))
+    (if (fx>= i n) nil
+      (let ((c (byte k i)))
+        (cond
+          ((fx= c 58) (if (fx> digits 0) (cons acc (fx+ i 1)) nil))
+          ((and (fx>= c 48) (fx<= c 57))
+           (let ((acc1 (fx+ (fx* acc 10) (fx- c 48))))
+             (if (fx> acc1 n) nil
+               (parse-len-prefix k (fx+ i 1) n acc1 (fx+ digits 1)))))
+          (t nil)))))
+
+  ;; Exact parser for `"__sum_<len1>:<vn>+<len2>:<kv>"`: true iff `k` is a well-formed sum key mentioning `nm`.
+  (def- sum-key-mentions-p ((k str) (nm str)) -> bool
+    (let ((kl (len k)))
+      (if (or (fx< kl 11) (not (equal (sub k 0 6) "__sum_"))) nil
+        (if-some (p1 (parse-len-prefix k 6 kl 0 0))
+          (let* ((l1 (car p1)) (pos1 (cdr p1)) (end1 (fx+ pos1 l1)))
+            (if (or (fx< l1 0) (fx>= end1 kl) (not (fx= (byte k end1) 43))) nil
+              (if-some (p2 (parse-len-prefix k (fx+ end1 1) kl 0 0))
+                (let* ((l2 (car p2)) (pos2 (cdr p2)) (end2 (fx+ pos2 l2)))
+                  (if (or (fx< l2 0) (not (fx= end2 kl))) nil
+                    (or (equal (sub k pos1 end1) nm)
+                        (equal (sub k pos2 end2) nm))))
+                nil)))
+          nil))))
+
+  ;; Remove every `"__sum_*"` entry from `ib` that mentions variable `nm`.
+  (def- prune-sums-loop ((ks (list str)) (ib (map str (pair i64 i64))) (nm str))
       -> (map str (pair i64 i64))
     (if (null ks) ib
-      (let* ((k (car ks)) (kl (len k)) (l1 (len p1)) (l2 (len p2))
-             (hit (and (fx>= kl 6) (equal (sub k 0 6) "__sum_")
-                       (or (and (fx>= kl l1) (equal (sub k 0 l1) p1))
-                           (and (fx>= kl l2) (equal (sub k (fx- kl l2) kl) p2))))))
-        (prune-sums-loop (cdr ks) (if hit (map-del ib k) ib) p1 p2))))
+      (let ((k (car ks)))
+        (prune-sums-loop (cdr ks) (if (sum-key-mentions-p k nm) (map-del ib k) ib) nm))))
 
   ;; Drop every `"__sum_*"` sum-bound entry in `ib` that references variable `nm`.
   (def ib-prune-sums-for ((ib (map str (pair i64 i64))) (nm str)) -> (map str (pair i64 i64))
-    (let ((tag (cat (str (len nm)) ":" nm)))
-      (prune-sums-loop (map-keys ib) ib (cat "__sum_" tag "+") (cat "+" tag))))
+    (prune-sums-loop (map-keys ib) ib nm))
+
+  ;; Bind user variable `nm -> bd` in `ib` (pruning stale `"__sum_*"` entries for `nm`), ignoring reserved `"__"` names.
+  (def ib-put-var ((ib (map str (pair i64 i64))) (nm str) (bd (pair i64 i64))) -> (map str (pair i64 i64))
+    (if (ops/reserved-ib-name-p nm) ib
+      (map-put (ib-prune-sums-for ib nm) nm bd)))
 
   ;; Extract variable name from `XVar nm` or `XIdx (IVar nm)`, or `nil`.
   (def- match-i32-var ((e ir/Expr)) -> (? str)
@@ -168,8 +196,7 @@
   (def loop-exit-ib ((ib (map str (pair i64 i64))) (vn str) (n i64) (test ir/Expr)
                      (body (list ir/Stmt))) -> (map str (pair i64 i64))
     (let* ((vmax (if (fx> n 0) (fx- n 1) 0))
-           (ib0 (if (ops/reserved-ib-name-p vn) ib (ib-prune-sums-for ib vn)))
-           (ib1 (if (ops/reserved-ib-name-p vn) ib0 (map-put ib0 vn (cons 0 vmax))))
+           (ib1 (ib-put-var ib vn (cons 0 vmax)))
            (add-sum
              (lambda ((kv str) (hi i64) (no-ovf bool)) -> (map str (pair i64 i64))
                (if (and no-ovf (fx>= hi 0) (fx<= hi 1073741822)
@@ -180,7 +207,8 @@
       (match test
         ;; Exit when `lim - kv <= vn` -> body has `vn < lim - kv` => `vn + kv <= lim - 1`.
         ((ir/XICmp (ir/ILeS) (ir/TI32) (ir/XIBin (ir/ISubW) (ir/TI32) (ir/XInt (ir/TI32) lim) ek) ev)
-         (if-some (kv (if (equal (or (match-i32-var ev) "") vn) (match-i32-var ek) nil))
+         (if-some (kv (let ((mv (match-i32-var ev)))
+                        (if (and (not (null mv)) (equal mv vn)) (match-i32-var ek) nil)))
            (if-some (bk (if (ops/reserved-ib-name-p kv) nil (map-get ib kv)))
              (funcall add-sum kv (if (fixnump lim) (fx- lim 1) -1)
                       (and (fixnump lim) (fx> lim 0) (fx<= lim 1073741823)
@@ -215,7 +243,7 @@
              (ib1 (if (ops/reserved-ib-name-p nm) ib
                     (ib-prune-sums-for (map-del (map-del ib nm) (cat "__fb_" nm)) nm))))
         (drop-vars-from-cse (cdr vs) (map-del u32 nm) ib1
-                            (ops/prune-ixc (map-keys ixc) ixc (cat "$" nm) (map))))))
+                            (ops/prune-ixc (map-keys ixc) ixc (ops/iexpr-var-tok nm) (map))))))
 
   ;; Extract finite `f32` constant value inside `[-2^30, 2^30]` as truncated `i64` from `XF32`, or `nil`.
   (def- xf32-trunc-i32 ((e ir/Expr)) -> (? i64)
