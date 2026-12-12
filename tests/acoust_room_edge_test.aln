@@ -115,11 +115,22 @@
          (h (ok (room/acoust-ism-rir rm (fvec 1.0 1.0 1.0) (fvec (f64+ 1.0 dx) 1.0 1.0) 343.0 343.0 400 0 1000.0 lim)))
          (err (f64- (f64* (f64* 12.566370614359172 dx) (f64-vec-ref h peak)) 1.0)))
     (f64< (if (f64< err 0.0) (f64- 0.0 err) err) 1e-12)))
-;; Verify exact quarter-wave pole invariance across densities and near-integer interior RIR peak accuracy.
+;; 4096 lossless segments hitting walk-lossless slow re-entry (l=1e-15) must stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- duct-slow-reenter-ok? ((lim room/AcoustLimits)) -> bool
+  (let* ((seg (ok (duct/acoust-cylinder 1.0e-15 0.01 0.0)))
+         (segs (vec-make 4096 seg)))
+    (match (duct/acoust-duct-tmm segs 100.0 1.2 343.0 lim)
+      ((r/Err _) nil)
+      ((r/Ok tr)
+       (match (duct/acoust-transfer-values tr)
+         ((r/Err _) nil)
+         ((r/Ok vals) (f64> (f64-vec-ref vals 8) 0.0)))))))
+;; Verify exact quarter-wave pole invariance across densities, near-integer RIR peak accuracy, and O(1) duct slow re-entry.
 (def- audit-regressions? ((lim room/AcoustLimits)) -> bool
   (and (qwave-pole-ok? 1.0 lim) (qwave-pole-ok? 1.2 lim) (qwave-pole-ok? 1.21 lim)
        (qwave-pole-ok? 1.225 lim) (qwave-pole-ok? 0.9 lim)
-       (near-int-rir-ok? 7.999999999999998 8 lim) (near-int-rir-ok? 99.99999999999999 100 lim)))
+       (near-int-rir-ok? 7.999999999999998 8 lim) (near-int-rir-ok? 99.99999999999999 100 lim)
+       (duct-slow-reenter-ok? lim)))
 ;; The marker is emitted only after all checks have succeeded under the current heap configuration.
 (def main () -> str
   (let ((lim (room/acoust-default-limits))
