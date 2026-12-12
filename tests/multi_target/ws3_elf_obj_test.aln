@@ -85,6 +85,126 @@
       (xa-obj-elf-emit
         (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
           '(195) nil 2147483648 nil nil nil nil nil))))
+  ;; 6. ELF64 BigInt reloc addend fails closed with small-PIC error (not fixnum type crash)
+  (ws3-assert-err "elf-bigint-addend" "small-PIC"
+    (lambda ()
+      (xa-obj-elf-emit
+        (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
+          '(144 144 144 144 144) nil 0
+          (list (xa-obj-mk-treloc 0 'x64-pc32 'text "foo" 9999999999999999999 4))
+          nil (list (xa-obj-mk-sym "foo" 'text 0 4 'func)) nil nil))))
+  ;; 7. ELF64 text-align > 64 aligns sh_offset and rejects non-power-of-two alignments
+  (let* ((b-al (append (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
+                         '(195) nil 0 nil nil
+                         (list (xa-obj-mk-sym "f" 'text 0 1 'func))
+                         (list (xa-obj-mk-sym "f" 'text 0 1 'func)) nil)
+                       (list (list ".text.boot" 4096 nil))))
+         (elf-al (xa-obj-elf-emit b-al))
+         (shoff (bytes-u64-at elf-al 40))
+         (sh1-off (bytes-u64-at elf-al (fx+ shoff 88)))
+         (sh1-al (bytes-u64-at elf-al (fx+ shoff 112))))
+    (ws3-assert "elf-text-align-4096-off" (and (fx= sh1-off 4096) (fx= sh1-al 4096) (fx= (byte elf-al 4096) 195))))
+  (ws3-assert-err "elf-text-align-nonpow2" "power of two"
+    (lambda ()
+      (xa-obj-elf-emit
+        (append (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0 '(195) nil 0 nil nil nil nil nil)
+                (list (list ".text.bad" 48 nil))))))
+  ;; 8. Mach-O 24-bit symnum overflow fails closed
+  (ws3-assert-err "macho-symnum-ovf" "24-bit"
+    (lambda () (xa-macho-reloc-word1 16777216 1 2 1 2)))
+  (ws3-assert-err "macho-symnum-neg" "24-bit"
+    (lambda () (xa-macho-reloc-word1 -1 1 2 1 2)))
+  ;; 9. COFF local relocation section mismatch fails closed for .text and .data
+  (ws3-assert-err "coff-treloc-sec-mismatch" "section mismatch"
+    (lambda ()
+      (xa-obj-coff-emit
+        (xa-obj-mk-bundle "x86-64" "windows" "coff" nil "" 0 0
+          '(232 0 0 0 0 195) '(1 2 3 4 5 6 7 8) 0
+          (list (xa-obj-mk-treloc 1 'x64-pc32 'data "foo" 0 5)) nil
+          (list (xa-obj-mk-sym "foo" 'text 0 6 'func))
+          (list (xa-obj-mk-sym "foo" 'text 0 6 'func)) nil))))
+  (ws3-assert-err "coff-dreloc-sec-mismatch" "section mismatch"
+    (lambda ()
+      (xa-obj-coff-emit
+        (xa-obj-mk-bundle "x86-64" "windows" "coff" nil "" 0 0
+          '(195) '(0 0 0 0 0 0 0 0) 0 nil
+          (list (xa-obj-mk-dreloc 0 'data "foo" 0))
+          (list (xa-obj-mk-sym "foo" 'text 0 1 'func))
+          (list (xa-obj-mk-sym "foo" 'text 0 1 'func)) nil))))
+  t)
+
+;; Regression tests for DWARF align-prefixed peephole, Mach-O param loc relocs, RA trap-in-catch spill safety, and Win64 FP args.
+(def ws3-test-dwarf-and-ra-soundness ()
+  ;; 1. xa-dws-peep preserves leading (191)/(51), entry label, and xdbg marker when first body op is folded
+  (let ((p1 (xa-peephole-o2 '((191) (0 "xfn_leaf") (0 "xdbg_xfn_leaf_m") (1 0 0) (4 0 42) (21))))
+        (p2 (xa-peephole '((51) (0 "xfn_leaf") (0 "xdbg_xfn_leaf_m") (1 0 0) (4 0 42) (21)))))
+    (ws3-assert "dws-peep-o2-align32" (equal p1 '((191) (0 "xfn_leaf") (0 "xdbg_xfn_leaf_m") (4 0 42) (21))))
+    (ws3-assert "dws-peep-o1-align16" (equal p2 '((51) (0 "xfn_leaf") (0 "xdbg_xfn_leaf_m") (4 0 42) (21)))))
+  ;; 2. xa-dwl-param-loc-rels honors explicit a64 argument (both x86-64 and AArch64)
+  (let ((rx (xa-dwl-param-loc-rels (list (list 0 8 7)) 0 100663297 nil nil nil))
+        (ra (xa-dwl-param-loc-rels (list (list 0 8 0)) 0 100663297 t nil nil)))
+    (ws3-assert "dwl-param-loc-rels-x64-a64" (and (fx= (xa-list-len rx) 2) (fx= (xa-list-len ra) 2))))
+  ;; 3. RA trap inside h.catch.enter keeps handler-live value live across trap block so spill slots never alias
+  (let* ((src "(func f_trap ((c b1) (a i64) (b i64)) -> (i64)
+                 (attrs (effects read write alloc trap) (caps))
+                 (block entry ((c b1) (a i64) (b i64))
+                   (h.catch.enter (blk hnd))
+                   (br c err_blk ok_blk))
+                 (block ok_blk ()
+                   (h.catch.exit)
+                   (ret b))
+                 (block err_blk ()
+                   (= (k0 i64) (l.add b (i 1)))
+                   (= (k1 i64) (l.add b (i 2)))
+                   (= (k2 i64) (l.add b (i 3)))
+                   (= (k3 i64) (l.add b (i 4)))
+                   (= (k4 i64) (l.add b (i 5)))
+                   (= (k5 i64) (l.add b (i 6)))
+                   (= (k6 i64) (l.add b (i 7)))
+                   (= (k7 i64) (l.add b (i 8)))
+                   (= (k8 i64) (l.add b (i 9)))
+                   (= (k9 i64) (l.add b (i 10)))
+                   (= (k10 i64) (l.add b (i 11)))
+                   (= (k11 i64) (l.add b (i 12)))
+                   (= (s0 i64) (l.add k0 k1))
+                   (= (s1 i64) (l.add k2 k3))
+                   (= (s2 i64) (l.add k4 k5))
+                   (= (s3 i64) (l.add k6 k7))
+                   (= (s4 i64) (l.add k8 k9))
+                   (= (s5 i64) (l.add k10 k11))
+                   (= (s6 i64) (l.add s0 s1))
+                   (= (s7 i64) (l.add s2 s3))
+                   (= (s8 i64) (l.add s4 s5))
+                   (= (s9 i64) (l.add s6 s7))
+                   (= (s10 i64) (l.add s8 s9))
+                   (= (kv val) (l.fix.word s10))
+                   (trap (sym user) kv))
+                 (block hnd () (attrs handler)
+                   (ret a)))")
+         (afn (cdr (xa-air-parse-func (car (xa-std-parse-lisp src)))))
+         (tgt (xa-air-ra-target-x64))
+         (mfn (xa-air-ra-from-air-fn afn tgt))
+         (eblk (vec-ref (xa-air-ra-mfn-blks mfn) 2))
+         (res (xa-air-ra-allocate mfn tgt))
+         (locs (xa-air-ra-res-loc-map res))
+         (aloc (get locs 1))
+         (chk (xa-air-ra-check-result mfn tgt res)))
+    (ws3-assert "ra-trap-abn-edge" (not (null (member 3 (vec-ref eblk 5)))))
+    (ws3-assert "ra-trap-no-slot-alias"
+      (and (not (equal aloc (get locs 11))) (not (equal aloc (get locs 12)))
+           (not (equal aloc (get locs 13))) (not (equal aloc (get locs 14)))))
+    (ws3-assert "ra-trap-checker-ok" (car chk)))
+  ;; 4. Win64 RA bridge never emits (fixed nil) when FP arg/ret count exceeds 6 volatile XMMs
+  (let* ((wsrc "(func f7 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64)) -> (f64)
+                  (attrs (effects) (caps))
+                  (block entry ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64))
+                    (= (r f64) (call (sym helper) a b c d e f g))
+                    (ret r)))")
+         (wfn (cdr (xa-air-parse-func (car (xa-std-parse-lisp wsrc)))))
+         (wmfn (xa-air-ra-from-air-fn wfn (xa-air-ra-target-win64)))
+         (cmi (vec-ref (vec-ref (vec-ref (xa-air-ra-mfn-blks wmfn) 0) 4) 0))
+         (u6 (nth 6 (vec-ref cmi 1))))
+    (ws3-assert "ra-win64-fidx6-no-fixed-nil" (eq (vec-ref u6 2) 'fp)))
   t)
 
 ;; Emit a synthetic AArch64 ELF64 ET_REL object exercising all AArch64 relocation kinds and write it to path.
@@ -310,6 +430,7 @@
 (def ws3-run-all () (!io !fs-rw !try)
   (ws3-test-gsbase-enc)
   (ws3-test-elf-fail-closed)
+  (ws3-test-dwarf-and-ra-soundness)
   (ws3-test-air-call-ext)
   (ws3-test-export-tramp-ir)
   (let ((dir (ws3-tmp-dir)))
