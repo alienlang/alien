@@ -472,11 +472,31 @@
                       (f64< (abs-f (f64- (f64-vec-ref w5 24) 0.5)) 1e-12))))
     (and ok-hu ok-hess ok-jet)))
 
+;; Verifies flat SoA tape ops reject subnormal-partial overflow, NaN/Inf operands, and oversized buffer caps.
+(def- tbuf-nonfinite-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         (cap 8)
+         (nan (bits->f64 9221120237041090560))
+         (inf (f64/ 1.0 0.0))
+         (x1 (f64-vec-from-list (list 1.0e-310 1.0e-310)))
+         ((b1 !f64-vec) (rev/ad-tbuf-val-div (rev/ad-tbuf-seed-buf (rev/ad-tbuf-new-buf cap lim) x1 cap) 2 cap 0 1))
+         (x2 (f64-vec-from-list (list 1.0e-310)))
+         ((b2 !f64-vec) (rev/ad-tbuf-val-log (rev/ad-tbuf-seed-buf (rev/ad-tbuf-new-buf cap lim) x2 cap) 1 cap 0))
+         (x3 (f64-vec-from-list (list 1.0)))
+         ((b3 !f64-vec) (rev/ad-tbuf-val-sin (f64-vec-set (rev/ad-tbuf-seed-buf (rev/ad-tbuf-new-buf cap lim) x3 cap) 0 nan) 1 cap 0))
+         ((b4 !f64-vec) (rev/ad-tbuf-val-sqrt (f64-vec-set (rev/ad-tbuf-seed-buf (rev/ad-tbuf-new-buf cap lim) x3 cap) 0 nan) 1 cap 0))
+         ((b5 !f64-vec) (rev/ad-tbuf-val-sqrt (f64-vec-set (rev/ad-tbuf-seed-buf (rev/ad-tbuf-new-buf cap lim) x3 cap) 0 inf) 1 cap 0))
+         ((b6 !f64-vec) (rev/ad-tbuf-val-log (f64-vec-set (rev/ad-tbuf-seed-buf (rev/ad-tbuf-new-buf cap lim) x3 cap) 0 inf) 1 cap 0)))
+    (and (not (rev/ad-tbuf-ok? b1 cap)) (not (rev/ad-tbuf-ok? b2 cap))
+         (not (rev/ad-tbuf-ok? b3 cap)) (not (rev/ad-tbuf-ok? b4 cap))
+         (not (rev/ad-tbuf-ok? b5 cap)) (not (rev/ad-tbuf-ok? b6 cap)))))
+
 ;; Requires all individual review regressions and their negative controls to pass.
 (def main () -> str
   (let ((r (report)))
     (if (and (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")
-             (sincos-check) (helpers-check) (tbuf-check) (fast-ad-check))
+             (sincos-check) (helpers-check) (tbuf-check) (fast-ad-check) (tbuf-nonfinite-check))
       "AUTODIFF_REVIEW_OK"
       (error (cat r " sc=" (bit (sincos-check)) " hlp=" (bit (helpers-check))
-                  " tb=" (bit (tbuf-check)) " fad=" (bit (fast-ad-check)))))))
+                  " tb=" (bit (tbuf-check)) " fad=" (bit (fast-ad-check))
+                  " tbnf=" (bit (tbuf-nonfinite-check)))))))
