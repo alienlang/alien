@@ -3934,17 +3934,11 @@ def xa_air_opt_loop_try(kind, hdrs, fn, fx, done):
             if (key in done)
             else al_or(
                 (
-                    (
-                        al_bool(((hn + "_lf0") in bi)) or
-                        (al_bool(((hn + "_lvd0") in bi)) or al_bool(((hn + "_lve0") in bi)))
-                    )
+                    (al_bool(((hn + "_lf0") in bi)) or al_bool(((hn + "_lve0") in bi)))
                     if al_truthy(bce)
                     else None
                 ),
-                lambda: (
-                    al_eq(kind, sym("unroll")) and
-                    (al_bool(((hn + "_lu0") in bi)) or al_bool(((hn + "_lvd0") in bi)))
-                )
+                lambda: (al_eq(kind, sym("unroll")) and al_bool(((hn + "_lu0") in bi)))
             )
         )
         ls = fx[6].get(h)
