@@ -6314,7 +6314,8 @@ func xaAirIpaChainUniqP(op any, vt any, blocks any, inc1 any, uc any, fuel int64
 			args := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
 			return (!(pairp(args) &&
 				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
-				alEqual(alStr(xaAirVOpArg1(alHead(args))), "rt_b_f64")))
+				(alEqual(alStr(xaAirVOpArg1(alHead(args))), "rt_b_f64") ||
+					alEqual(alStr(xaAirVOpArg1(alHead(args))), "rt_b_f64_i64"))))
 		} else {
 			return true
 		}

@@ -6681,7 +6681,8 @@ xa_air_ipa_chain_uniq_p(Op, Vt, Blocks, Inc1, Uc, Fuel) ->
                         end,
                         (not ((is_list(Args_2) andalso Args_2 =/= []) andalso
     (xa_air_v_op_tag(al_car(Args_2)) =:= 'imm-sym') andalso
-    (al_str(xa_air_v_op_arg1(al_car(Args_2))) =:= "rt_b_f64")));
+    ((al_str(xa_air_v_op_arg1(al_car(Args_2))) =:= "rt_b_f64") orelse
+        (al_str(xa_air_v_op_arg1(al_car(Args_2))) =:= "rt_b_f64_i64"))));
                         false -> true
                     end
                 end
