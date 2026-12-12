@@ -8,7 +8,7 @@
     html-document html-root-element html-node? html-node-kind html-tag-name html-namespace html-attr html-attrs
     html-attr-names html-children html-element-children html-descendants html-parent html-text html-text-content
     html-elements html-node-count html-doc-mem html-doc-src html-doc-strs html-doc-names html-doc-order
-    html-class-bits html-id-bits
+    html-class-bits html-id-bits html-tag-bit
     html-tag-id-of HtmlRawFrag htmlrawfrag-src htmlrawfrag-mem htmlrawfrag-strs htmlrawfrag-root
     html-parse-fragment-raw html-esc-end html-limits-i64)
   (import result :as res)
@@ -381,9 +381,16 @@
                               (let ((bits (sig-attrs m2 s strs (d/nd-get m2 cur y) (d/nd-get m2 cur x) 0)))
                                 (if (fx= bits 0) m2 (d/nd-set m2 cur cls bits)))
                               m2))
-             (f (d/nd-get m3 cur first))
-             (nx (if (fx>= f 0) f (next-up m3 root cur))))
-        (number-nodes m3 s strs root nx (fx+ k 1) (if elem? (fx+ ne 1) ne)))))
+             ((m4 !i64-vec) (if elem?
+                              (let ((anc (if (and (fx>= par 0) (fx= (d/nd-kind m3 par) 1))
+                                           (fxor (d/nd-get m3 par z)
+                                                 (fxor (d/nd-get m3 par cls) (html-tag-bit (d/nd-tag m3 par))))
+                                           0)))
+                                (d/nd-set m3 cur z anc))
+                              m3))
+             (f (d/nd-get m4 cur first))
+             (nx (if (fx>= f 0) f (next-up m4 root cur))))
+        (number-nodes m4 s strs root nx (fx+ k 1) (if elem? (fx+ ne 1) ne)))))
 
   ;; Returns the nearest following sibling of node or of an ancestor below root, or -1 (borrows m, zero writes).
   (def- next-up ((m &i64-vec) (root i64) (node i64)) -> i64
@@ -432,6 +439,12 @@
     (let* ((a1 (clamp-int a 0 (len v))) (b1 (clamp-int b a1 (len v))))
       (bloom2 (fnv v a1 b1 84696351))))
 
+  ;; Maps a tag id to two non-negative bloom bits in [0, 59] with zero division for ancestor prefiltering.
+  (def html-tag-bit ((tag i64)) -> i64
+    (let ((t1 (fx+ tag 1)))
+      (fxor (fxshl 1 (fxand (fxshr (fx* t1 2654435761) 26) 31))
+            (fxshl 1 (fx+ 28 (fxand (fxshr (fx* t1 1597334677) 26) 31))))))
+
   ;; Folds a 32-bit hash to two of 60 bloom bits.
   (def- bloom2 ((h i64)) -> i64
     (fxor (fxshl 1 (fxmod h 60)) (fxshl 1 (fxmod (fxshr h 8) 60))))
@@ -463,20 +476,22 @@
            (q (d/reg m1 quirks)))
       (finish-pack s m1 strs names root frag q ecnt)))
 
-  ;; Builds the document record and its document-order element vector from the frozen arena.
+  ;; Builds the document record and its L2-compact document-order element vector (stride 3: [id<<20|tag, cls, anc]).
   (def- finish-pack ((s str) (m i64-vec) (strs (pvec str)) (names (map str i64)) (root i64) (frag bool) (q i64) (ecnt i64))
     -> HtmlDoc
     (let ((n (if (fx= (d/nd-kind m root) 1) (fx- ecnt 1) ecnt)))
       (make-htmldoc s m strs names root frag q (fill-order m root (d/nd-get m root first) 0 (i64-vec-make (fx* 3 n) -1)))))
 
-  ;; Fills order with one [id tag bloom] triple per element below root in document order (a fragment's synthetic
-  ;; root element is excluded, as in html-elements), so selector prefilters scan a compact sequential index.
+  ;; Fills order with one [id<<20|tag, cls, anc] triple per element below root so 40k elements stay inside 1 MiB L2.
   (def- fill-order ((m i64-vec) (root i64) (cur i64) (k i64) (order !i64-vec)) -> !i64-vec
     (if (or (fx< cur 0) (fx>= (fx+ k 2) (i64-vec-len order))) order
       (let* ((f (d/nd-get m cur first)) (nx (if (fx>= f 0) f (up-next m root cur))))
         (if (fx= (d/nd-kind m cur) 1)
-          (fill-order m root nx (fx+ k 3)
-            (i64-vec-set (i64-vec-set (i64-vec-set order k cur) (fx+ k 1) (d/nd-tag m cur)) (fx+ k 2) (d/nd-get m cur cls)))
+          (let* ((tg (d/nd-tag m cur))
+                 (pt (if (and (fx>= tg 0) (fx< tg 1048575)) tg 1048575))
+                 (id-tag (fxor (fxshl cur 20) pt)))
+            (fill-order m root nx (fx+ k 3)
+              (i64-vec-set (i64-vec-set (i64-vec-set order k id-tag) (fx+ k 1) (d/nd-get m cur cls)) (fx+ k 2) (d/nd-get m cur z))))
           (fill-order m root nx k order)))))
 
   ;; Counts `<` bytes of s from i (SIMD byte search per hit), capped at k so the scan stays cheap on huge inputs.

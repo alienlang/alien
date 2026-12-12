@@ -26,12 +26,18 @@
 (def- sanitizer-flags () -> (list str)
   (list "-fsanitize=address,undefined,leak" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer" "-no-pie"))
 
+;; Resolves an optional env override (e.g. CC or ALIEN_PYTHON_BIN), falling back to a default absolute path.
+(def- env-or-path ((env-name str) (fallback str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env-name)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/exec-p v)) v fallback)))
+
 ;; Compiles each native arm without network resolution; sanitizers are a separate untimed arm.
-(def- build-arms ((root str) (src str) (tmp str) (san-cc str)) -> (list Arm) !exec
+(def- build-arms ((root str) (src str) (tmp str) (san-cc str)) -> (list Arm) (!fs-ro !exec)
   (let* ((alien (cat tmp "/alien")) (c (cat tmp "/c")) (go (cat tmp "/go")) (san (cat tmp "/c-san"))
+         (gcc (env-or-path "CC" "/usr/bin/gcc")) (py (env-or-path "ALIEN_PYTHON_BIN" "/usr/bin/python3"))
          (_a (checked (list (cat root "/build/alien") "-O2" "--strict-types" "--caps" "io,fs-ro,fs" "--lib-dir" (cat root "/lib")
                         "--file" (cat src "/driver.aln") "--bin" alien) "Alien build"))
-         (_c (checked (list "/usr/bin/gcc" "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
+         (_c (checked (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
                         (cat src "/baseline.c") "-o" c) "C build"))
          (_g (checked (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOPROXY=off" "GO111MODULE=off" "GOFLAGS=" "CGO_ENABLED=0" "GOMAXPROCS=4"
                         "/usr/bin/go" "build" "-p" "4" "-o" go (cat src "/baseline.go")) "Go build"))
@@ -39,16 +45,16 @@
                         (append (sanitizer-flags) (list (cat src "/baseline.c") "-o" san))) "C sanitizer build")))
     (list (make-arm "Alien" (list alien "--call" "xa-cli-main" "--")) (make-arm "C" (list c))
       (make-arm "Go" (list "/usr/bin/env" "GOMAXPROCS=1" go)) (make-arm "Node" (list "/usr/bin/node" (cat src "/baseline.js")))
-      (make-arm "Python" (list "/usr/bin/python3" "-I" (cat src "/baseline.py")))
+      (make-arm "Python" (list py "-I" (cat src "/baseline.py")))
       (make-arm "C-sanitizers" (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:hard_rss_limit_mb=2048" "UBSAN_OPTIONS=halt_on_error=1" san)))))
 
 ;; Prints software versions outside all timed regions.
-(def- versions () -> i64 (!io !exec)
-  (progn
-    (print (car (s/split-lines (checked (list "/usr/bin/gcc" "--version") "gcc version"))))
+(def- versions () -> i64 (!io !fs-ro !exec)
+  (let ((gcc (env-or-path "CC" "/usr/bin/gcc")) (py (env-or-path "ALIEN_PYTHON_BIN" "/usr/bin/python3")))
+    (print (car (s/split-lines (checked (list gcc "--version") "gcc version"))))
     (print (checked (list "/usr/bin/go" "version") "Go version"))
     (print (cat "Node " (checked (list "/usr/bin/node" "--version") "Node version")))
-    (print (checked (list "/usr/bin/python3" "--version") "Python version")) 0))
+    (print (checked (list py "--version") "Python version")) 0))
 
 ;; Pins the entire process tree and requires exact parity on every measured sample and sanitizer gate.
 (def- sample ((a Arm) (work str) (pin str) (tmp str) (hash str)) -> i64 !exec
@@ -96,7 +102,7 @@
       (workloads (cdr todo) arms san cpu tmp n))))
 
 ;; Runs from one private directory and writes no generated files into the checkout.
-(def- perform ((root str) (src str) (tmp str) (cpu str) (n i64) (san-cc str)) -> i64 (!io !exec)
+(def- perform ((root str) (src str) (tmp str) (cpu str) (n i64) (san-cc str)) -> i64 (!io !fs-ro !exec)
   (let* ((all (build-arms root src tmp san-cc)) (arm (car all)) (san (nth 5 all)) (timed (list arm (nth 1 all) (nth 2 all) (nth 3 all) (nth 4 all))))
     (checked (append (arm-argv arm) (list "prepare" tmp)) "fixture generation")
     (versions)

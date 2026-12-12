@@ -1,0 +1,135 @@
+{
+  "cpu": 48,
+  "input_bytes": 2097152,
+  "input_sha256": "3cbbf39c764eb6a497880a16f6fbeb8f8c1d0a17e5bda66e7625fa4db95f0b2b",
+  "results": [
+    {
+      "format": "bzip2",
+      "implementation": "Alien",
+      "median_ms": 149.51,
+      "median_us": 149510,
+      "mib_s": 13,
+      "operation": "enc",
+      "output_bytes": 109395
+    },
+    {
+      "format": "bzip2",
+      "implementation": "CLI",
+      "median_ms": 173.65,
+      "median_us": 173650,
+      "mib_s": 11,
+      "operation": "enc",
+      "output_bytes": 76572
+    },
+    {
+      "format": "bzip2",
+      "implementation": "Alien",
+      "median_ms": 51.879,
+      "median_us": 51879,
+      "mib_s": 38,
+      "operation": "dec",
+      "output_bytes": 2097152
+    },
+    {
+      "format": "bzip2",
+      "implementation": "CLI",
+      "median_ms": 43.842,
+      "median_us": 43842,
+      "mib_s": 45,
+      "operation": "dec",
+      "output_bytes": 2097152
+    },
+    {
+      "format": "bzip2",
+      "implementation": "Python",
+      "median_ms": 206.545,
+      "median_us": 206545,
+      "mib_s": 9,
+      "operation": "enc",
+      "output_bytes": 76572
+    },
+    {
+      "format": "bzip2",
+      "implementation": "Python",
+      "median_ms": 67.071,
+      "median_us": 67071,
+      "mib_s": 29,
+      "operation": "dec",
+      "output_bytes": 2097152
+    },
+    {
+      "format": "bzip2",
+      "implementation": "Go stdlib",
+      "median_ms": 52.698,
+      "median_us": 52698,
+      "mib_s": 37,
+      "operation": "dec",
+      "output_bytes": 2097152
+    },
+    {
+      "format": "xz",
+      "implementation": "Alien",
+      "median_ms": 24.793,
+      "median_us": 24793,
+      "mib_s": 80,
+      "operation": "enc",
+      "output_bytes": 27980
+    },
+    {
+      "format": "xz",
+      "implementation": "CLI",
+      "median_ms": 24.214,
+      "median_us": 24214,
+      "mib_s": 82,
+      "operation": "enc",
+      "output_bytes": 27512
+    },
+    {
+      "format": "xz",
+      "implementation": "Alien",
+      "median_ms": 18.821,
+      "median_us": 18821,
+      "mib_s": 106,
+      "operation": "dec",
+      "output_bytes": 2097152
+    },
+    {
+      "format": "xz",
+      "implementation": "CLI",
+      "median_ms": 15.041,
+      "median_us": 15041,
+      "mib_s": 132,
+      "operation": "dec",
+      "output_bytes": 2097152
+    },
+    {
+      "format": "xz",
+      "implementation": "Python",
+      "median_ms": 46.69,
+      "median_us": 46690,
+      "mib_s": 42,
+      "operation": "enc",
+      "output_bytes": 27512
+    },
+    {
+      "format": "xz",
+      "implementation": "Python",
+      "median_ms": 35.881,
+      "median_us": 35881,
+      "mib_s": 55,
+      "operation": "dec",
+      "output_bytes": 2097152
+    }
+  ],
+  "rounds": 5,
+  "suite": "bzip2_xz",
+  "tools": {
+    "alien": "-O2 --strict-types",
+    "bzip2": "1.0.8",
+    "go": "go1.27.3",
+    "python": "Python 3.14.10",
+    "xz": "5.2.5"
+  },
+  "uptime_after": "23:36:08 up 2 days, 12:29,  0 users,  load average: 33.60, 28.11, 23.73",
+  "uptime_before": "23:36:02 up 2 days, 12:29,  0 users,  load average: 34.87, 28.27, 23.76"
+}

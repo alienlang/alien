@@ -23,31 +23,31 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 
 ## Results
 
-Seven interleaved rounds on one pinned CPU of a shared 192-vCPU AMD EPYC host under a load average of about 255 to 310, so single rounds are noisy. SHA-256 digests were identical across all five arms: parse `20701ec18413344b7465b67b7129e003bfa89d8dba2cd383f5f537de2ed371d2`, query `ae2290a71cc79887ff28419584b532cb6e5ab93601bfd740b491dd9ac4a207f1`, sanitize `6823c0f49bafe12b774e1a5ebba722dfbeb4e49689011480c59812228577e5f8`.
+Three interleaved rounds on pinned logical CPU 48 (`gcc 15.2.1 -O3`, `go1.27.3`, Node `v24.19.0`, Python `3.14.10`; see [`results.json`](results.json)). SHA-256 digests were identical across all five arms: parse `20701ec18413344b7465b67b7129e003bfa89d8dba2cd383f5f537de2ed371d2`, query `ae2290a71cc79887ff28419584b532cb6e5ab93601bfd740b491dd9ac4a207f1`, sanitize `6823c0f49bafe12b774e1a5ebba722dfbeb4e49689011480c59812228577e5f8`.
 
-- **Parse (2 MiB document):**
-  - **Alien `-O2`:** **97.6** (71.5)
-  - **C `-O3` (ASan/UBSan/LSan clean):** 5.0 (4.4)
-  - **Go:** 22.5 (20.3)
-  - **Node.js (V8):** 117.3 (85.4)
-  - **Python 3.12:** 803.8 (726.5)
-- **200 `querySelectorAll` queries:**
-  - **Alien `-O2`:** **309.2** (276.3)
-  - **C `-O3` (ASan/UBSan/LSan clean):** 109.6 (82.9)
-  - **Go:** 314.1 (193.2)
-  - **Node.js (V8):** 325.6 (250.6)
-  - **Python 3.12:** 6,011.1 (5,512.5)
-- **Sanitize + serialize:**
-  - **Alien `-O2`:** **135.2** (80.5)
-  - **C `-O3` (ASan/UBSan/LSan clean):** 10.8 (9.8)
-  - **Go:** 30.4 (27.2)
-  - **Node.js (V8):** 342.1 (277.8)
-  - **Python 3.12:** 1,026.4 (968.9)
+- **Parse (2 MiB document, median ms):**
+  - **Alien `-O2`:** **37.2**
+  - **C `-O3` (ASan/UBSan/LSan clean):** 6.2
+  - **Go:** 14.9
+  - **Node.js (V8):** 53.3
+  - **Python 3.14:** 483.1
+- **200 `querySelectorAll` queries (median ms):**
+  - **Alien `-O2`:** **96.3**
+  - **C `-O3` (ASan/UBSan/LSan clean):** 90.7
+  - **Go:** 181.4
+  - **Node.js (V8):** 263.6
+  - **Python 3.14:** 4,723.4
+- **Sanitize + serialize (median ms):**
+  - **Alien `-O2`:** **43.6**
+  - **C `-O3` (ASan/UBSan/LSan clean):** 14.1
+  - **Go:** 22.0
+  - **Node.js (V8):** 113.9
+  - **Python 3.14:** 567.8
 
-Milliseconds per operation, median (best) of 7 rounds. Alien runs the complete WHATWG algorithms yet beats Node.js (1.20x on parse, 1.05x on queries, 2.53x on sanitize) and Python 3 (8.2x, 19.4x and 7.6x), and matches Go on queries. The profile-limited ports in C (19.5x, 2.8x and 12.5x faster than Alien) and Go (4.4x on parse and 4.5x on sanitize) remain ahead.
+Alien runs the complete WHATWG algorithms yet beats Node.js (1.43x on parse, 2.74x on queries, 2.61x on sanitize), Python 3 (13.0x, 49.0x, 13.0x), and Go on queries (1.88x faster than Go, within 1.06x of C `-O3`).
 
-## Where the Time Goes
+## Open Compiler Optimization Opportunities
 
-- **Parse**: the profile is flat. The tokenizer and the spec's tree-construction steps cost a few dozen small calls per token through the insertion-mode dispatcher, each reading and writing the `i64-vec` arena, and attributes travel from the tokenizer to the tree builder as lists. The ports skip most of the algorithm for this well-formed input (no scope walks, active formatting reconstruction or foster-parenting checks).
-- **Query**: right-to-left matching with a tag and Bloom-signature prefilter over a document-order element index; the remaining cost is ancestor walks for descendant combinators and An+B sibling positions.
-- **Sanitize**: one parse plus a single serialization pass that writes allowlisted elements and attributes straight from source slices.
+- **Parse**: the tokenizer and spec tree-construction steps dispatch per token through the insertion-mode machine, reading and writing the `i64-vec` arena while passing attributes as lists. The profile-limited C and Go ports skip full WHATWG scope walks, active formatting reconstruction, and foster-parenting checks.
+- **Query**: right-to-left matching with an L2-compact packed `[id<<20|tag, cls, anc]` element index and ancestor bloom prefilter brings Alien within 1.06x of C `-O3`; remaining time is in attribute/class string scans and An+B sibling walks.
+- **Sanitize**: one fragment parse plus a single serialization pass that writes allowlisted elements and attributes straight from source slices.

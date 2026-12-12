@@ -42,11 +42,15 @@
     (if (fx= (at r 0) 0) (s/trim (at r 1))
       (error (cat label " failed (" (str (at r 0)) "): " (at r 2) " " (at r 1))))))
 
-;; Locates a binary by absolute path or PATH lookup, returning "" when missing.
+;; Locates a binary by absolute path, env override (CC / ALIEN_PYTHON_BIN), or PATH lookup.
 (def- locate ((tool str)) -> str (!fs-ro !exec)
-  (if (fx= (byte tool 0) 47)
-    (if (sh/exec-p tool) tool "")
-    (let ((p (sh/which tool))) (if (stringp p) p ""))))
+  (let ((ev (cond ((equal tool "gcc") (sh/getenv "CC"))
+                  ((equal tool "/usr/bin/python3") (sh/getenv "ALIEN_PYTHON_BIN"))
+                  (t nil))))
+    (cond
+      ((and (stringp ev) (fx> (len ev) 0) (sh/exec-p ev)) ev)
+      ((fx= (byte tool 0) 47) (if (sh/exec-p tool) tool ""))
+      (t (let ((p (sh/which tool))) (if (stringp p) p ""))))))
 
 ;; Probes required host commands, printing [SKIP] for missing ones.
 (def- needs ((tools (list str)) (ok bool)) -> bool (!io !fs-ro !exec)

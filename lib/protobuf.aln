@@ -84,9 +84,10 @@
   (struct PbSlot (seq i64) (val (? PbVal)) (items (list PbVal)) (n i64) (c i64))
 
   ;; Dynamic message: type, set fields by number, field numbers by insertion stamp, unknown records (newest first),
-  ;; exact encoded size (saturating at 2^56), next insertion stamp and each oneof group's active member.
+  ;; exact encoded size (saturating at 2^56), next insertion stamp, each oneof group's active member, and a
+  ;; module-private verified schema seal (vmd, vdepth) set only on clean decodes and cleared on any mutation.
   (struct PbMsg (type str) (slots (SlotTable PbSlot)) (order FieldOrder) (unknown (list PbField)) (size i64)
-    (seq i64) (active (map i64 i64)))
+    (seq i64) (active (map i64 i64)) (vmd (? PbMsgDef)) (vdepth i64))
 
   ;; Schema field: kind uses descriptor.proto TYPE_* numbers; label 0 implicit presence, 1 explicit presence,
   ;; 2 repeated, 3 map (key-kind set); type-name is the resolved message or enum type (map value type for maps).
@@ -543,7 +544,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Message of the given type with no fields (its maps and list allocate nothing).
-  (def- empty-msg ((tn str)) -> PbMsg (make-pbmsg tn nil nil nil 0 0 (map)))
+  (def- empty-msg ((tn str)) -> PbMsg (make-pbmsg tn nil nil nil 0 0 (map) nil 0))
   ;; Exact encoded size of message m (O(1): maintained by every update; 2^56 means at least 2^56 bytes).
   (def- msg-size ((m PbMsg)) -> i64 (pbmsg-size m))
   ;; Resolves small field numbers from their schema-time dense prefix.
@@ -569,30 +570,30 @@
   ;; Encoded size of one unknown record.
   (def- unknown-c ((f PbField)) -> i64 (fx+ (tag-size (pbfield-num f) 0) (wire-size (pbfield-wire f))))
 
-  ;; Stores a new slot with its insertion stamp, or replaces the old slot in one immutable update.
+  ;; Stores a new slot with its insertion stamp, or replaces the old slot in one immutable update (clears vmd seal).
   (def- msg-store ((m PbMsg) (num i64) (v (? PbVal)) (items (list PbVal)) (n i64) (c i64)) -> PbMsg
     (let* ((old (slot-of m num)) (prior (pbmsg-size m))
            (seq (pbmsg-seq m)) (stamp (if (null old) seq (pbslot-seq old)))
            (slots (slots-write (pbmsg-slots m) num (make-pbslot stamp v items n c) seq (null old))))
       (cond
         ((null old) (make-pbmsg (pbmsg-type m) slots (order-add (pbmsg-order m) seq num) (pbmsg-unknown m)
-                              (sat+ prior c) (fx+ seq 1) (pbmsg-active m)))
+                              (sat+ prior c) (fx+ seq 1) (pbmsg-active m) nil 0))
         ((fx>= prior 72057594037927936)
-         (let ((m2 (pbmsg-with-slots m slots))) (pbmsg-with-size m2 (resum m2))))
+         (let ((m2 (pbmsg-with-vmd (pbmsg-with-slots m slots) nil))) (pbmsg-with-size m2 (resum m2))))
         (t (make-pbmsg (pbmsg-type m) slots (pbmsg-order m) (pbmsg-unknown m)
-                       (sat+ (fx- prior (pbslot-c old)) c) seq (pbmsg-active m))))))
+                       (sat+ (fx- prior (pbslot-c old)) c) seq (pbmsg-active m) nil 0)))))
 
   ;; Sets singular or map field num to v whose encoded size is c.
   (def- msg-put ((m PbMsg) (num i64) (v PbVal) (c i64)) -> PbMsg
     (msg-store m num v nil 0 c))
 
-  ;; Removes field num in O(log n); setting it again appends it at the end of the insertion order.
+  ;; Removes field num in O(log n); setting it again appends it at the end of the insertion order (clears vmd seal).
   (def- msg-del ((m PbMsg) (num i64)) -> PbMsg
     (let ((old (slot-of m num)))
       (if (null old)
         m
-        (let ((m2 (pbmsg-with-order (pbmsg-with-slots m (slots-del (pbmsg-slots m) num))
-                                    (order-del (pbmsg-order m) (pbmsg-seq m) (pbslot-seq old)))))
+        (let ((m2 (pbmsg-with-vmd (pbmsg-with-order (pbmsg-with-slots m (slots-del (pbmsg-slots m) num))
+                                                    (order-del (pbmsg-order m) (pbmsg-seq m) (pbslot-seq old))) nil)))
           (pbmsg-with-size m2 (if (fx>= (pbmsg-size m) 72057594037927936)
                                 (resum m2)
                                 (fx- (pbmsg-size m) (pbslot-c old))))))))
@@ -604,7 +605,7 @@
   ;; Makes field keep the active member of oneof group g, clearing the previously active member in O(log n).
   (def- oneof-switch ((m PbMsg) (g i64) (keep i64)) -> PbMsg
     (let ((prev (map-get (pbmsg-active m) g)))
-      (pbmsg-with-active (if (or (null prev) (fx= prev keep)) m (msg-del m prev)) (map-put (pbmsg-active m) g keep))))
+      (pbmsg-with-vmd (pbmsg-with-active (if (or (null prev) (fx= prev keep)) m (msg-del m prev)) (map-put (pbmsg-active m) g keep)) nil)))
 
   ;; Items of a repeated value, or an empty vector.
   (def- items-of ((v (? PbVal))) -> (pvec PbVal)
@@ -805,9 +806,9 @@
                       (sat+ (fx- c (entry-c fd (pbentry-key old) (pbentry-val old))) (entry-c fd k v)))))))
       (msg-put m num (PbMapV d2) c2)))
 
-  ;; Appends an unknown record.
+  ;; Appends an unknown record and clears any verified schema seal.
   (def- add-unknown ((m PbMsg) (f PbField)) -> PbMsg
-    (pbmsg-with-size (pbmsg-with-unknown m (cons f (pbmsg-unknown m))) (sat+ (pbmsg-size m) (unknown-c f))))
+    (pbmsg-with-vmd (pbmsg-with-size (pbmsg-with-unknown m (cons f (pbmsg-unknown m))) (sat+ (pbmsg-size m) (unknown-c f))) nil))
 
   ;; Message definition for a type name (a leading dot is ignored), or nil.
   (def- find-msg ((schema PbSchema) (tn str)) -> (? PbMsgDef)
@@ -853,20 +854,36 @@
              ((wire-ok? fd wt) (dec-known cx md fd s q end depth (fx- budget 1) msg wt))
              (t (dec-unknown cx md s q end (fx- budget 1) msg n wt)))))))
 
-  ;; Record loop of one message (direct self-tail-recursive for O(1) Wasm32 stack across flat messages).
-  (def- dec-loop ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (msg PbMsg)) -> DecR
+  ;; Record loop of one message, tracking whether all decoded fields/submessages stay sealable and max child depth.
+  (def- dec-loop-s ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (msg PbMsg)
+                    (vok bool) (vd i64)) -> DecR
     (if (fx>= p end)
-      (DecOk msg budget)
+      (DecOk (if (and vok (null (pbmsg-unknown msg)) (fx< (pbmsg-size msg) 72057594037927936))
+               (pbmsg-with-vdepth (pbmsg-with-vmd msg md) vd)
+               msg) budget)
       (let ((tb (byte s p)))
         (if (and (fx>= tb 8) (fx< tb 128))
-          (bind ((m2 PbMsg) (q2 i64) (b2 i64) (err str))
-                (dec-tag-one cx md s (fxshr tb 3) (fxand tb 7) (fx+ p 1) end depth budget msg)
-            (if (fx< q2 0) (DecErr err) (dec-loop cx md s q2 end depth b2 m2)))
+          (let ((n (fxshr tb 3)) (wt (fxand tb 7)) (q (fx+ p 1)))
+            (bind ((m2 PbMsg) (q2 i64) (b2 i64) (err str))
+                  (dec-tag-one cx md s n wt q end depth budget msg)
+              (if (fx< q2 0) (DecErr err)
+                (let ((fd (field-at md n)))
+                  (if (or (not vok) (null fd) (fx= (pbfielddef-label fd) 3))
+                    (dec-loop-s cx md s q2 end depth b2 m2 nil 0)
+                    (let ((subd (if (fx= (pbfielddef-kind fd) 11)
+                                  (let ((sv (if (fx= (pbfielddef-label fd) 2) (car (slot-items m2 n)) (slot-val m2 n))))
+                                    (match sv ((PbMsgV sm) (if (null (pbmsg-vmd sm)) -1 (fx+ 1 (pbmsg-vdepth sm)))) (_ -1)))
+                                  0)))
+                      (dec-loop-s cx md s q2 end depth b2 m2 (fx>= subd 0) (if (fx> subd vd) subd vd))))))))
           (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
             (if (fx< q 0)
               (DecErr (code-msg q))
               (bind ((m2 PbMsg) (q2 i64) (b2 i64) (err str)) (dec-tag-one cx md s n wt q end depth budget msg)
-                (if (fx< q2 0) (DecErr err) (dec-loop cx md s q2 end depth b2 m2)))))))))
+                (if (fx< q2 0) (DecErr err) (dec-loop-s cx md s q2 end depth b2 m2 nil 0)))))))))
+
+  ;; Record loop entrypoint preserving prior verified-depth when merging into an already-decoded submessage.
+  (def- dec-loop ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (msg PbMsg)) -> DecR
+    (let ((ok0 (or (fx= (pbmsg-seq msg) 0) (eq (pbmsg-vmd msg) md)))) (dec-loop-s cx md s p end depth budget msg ok0 (if ok0 (pbmsg-vdepth msg) 0))))
 
   ;; Preserves (or rejects) an unknown record or a known field with a mismatched wire type.
   (def- dec-unknown ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (budget i64) (msg PbMsg)
@@ -1188,6 +1205,7 @@
       ((fx> (msg-size m) (enccx-cap cx)) (SzErr "protobuf: encoded size exceeds max-bytes"))
       ((not (equal (pbmsg-type m) (pbmsgdef-name md)))
        (SzErr (cat "protobuf: message of type " (clip (pbmsg-type m)) " where " (clip (pbmsgdef-name md)) " is expected")))
+      ((and (not (enccx-tree cx)) (eq (pbmsg-vmd m) md) (fx<= (fx+ depth (pbmsg-vdepth m)) (enccx-maxd cx))) (SzOk (SzNode (msg-size m) nil)))
       (t (sz-fields cx md m (emit-order (enccx-det cx) m) depth 0 nil))))
 
   ;; Field loop of the size pass (kids collects the nested message trees newest first).

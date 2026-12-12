@@ -27,11 +27,15 @@
 ;; Convert stdout to a compact scalar without trailing whitespace.
 (def- stdout ((r (tuple i64 str str))) -> str (s/trim (at r 1)))
 
-;; Use an exact path for interpreters to avoid timing telemetry wrappers.
+;; Use an exact path for interpreters, respecting CC / ALIEN_PYTHON_BIN overrides when executable.
 (def- locate ((tool str)) -> str (!fs-ro !exec)
-  (if (= (byte tool 0) 47)
-    (if (sh/exec-p tool) tool "")
-    (let ((p (sh/which tool))) (if p p ""))))
+  (let ((ev (cond ((equal tool "gcc") (sh/getenv "CC"))
+                  ((equal tool "/usr/bin/python3") (sh/getenv "ALIEN_PYTHON_BIN"))
+                  (t nil))))
+    (cond
+      ((and (stringp ev) (fx> (len ev) 0) (sh/exec-p ev)) ev)
+      ((= (byte tool 0) 47) (if (sh/exec-p tool) tool ""))
+      (t (let ((p (sh/which tool))) (if p p ""))))))
 
 ;; Fail if a required measurement tool is missing.
 (def- need ((tool str)) -> str (!fs-ro !exec)
