@@ -1277,24 +1277,79 @@
   (def- fill-v8-nzb! ((i i64) (tab !u8-vec)) -> !u8-vec
     (if (fx>= i 25) tab (fill-v8-nzb! (fx+ i 1) (u8-vec-set tab (fx+ 1344 i) (blk-nz-bits i)))))
 
-  ;; Builds 1408-byte per-frame R5 flt=20 table [probs(1056)|norm256(256)|zz(16)|band33(16)|nzb(25)|pad|c3..c6].
-  (def- build-v8-r5-tab ((hdr Vp8Hdr) (t0 Vp8Tables)) -> u8-vec
-    (let* (((t1 !u8-vec) (u8-vec-copy (u8-vec-make 1408 0) 0 (vp8hdr-probs hdr) 0 1056))
+  ;; Copies 4 segment quantizer sets (6 u16s each = 48B) into v8tab[1408..1455].
+  (def- fill-v8-dq! ((mats (vec i64-vec)) (seg i64) (tab !u8-vec)) -> !u8-vec
+    (if (fx>= seg 4)
+      tab
+      (let* ((dq (at mats seg)) (o (fx+ 1408 (fx* seg 12)))
+             ((t1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 tab o (i64-vec-ref dq 0)) (fx+ o 2) (i64-vec-ref dq 1)))
+             ((t2 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 t1 (fx+ o 4) (i64-vec-ref dq 2)) (fx+ o 6) (i64-vec-ref dq 3)))
+             ((t3 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 t2 (fx+ o 8) (i64-vec-ref dq 4)) (fx+ o 10) (i64-vec-ref dq 5))))
+        (fill-v8-dq! mats (fx+ seg 1) t3))))
+
+  ;; Builds reusable per-frame R5 flt=20 table [tables(1408)|dq[4][6](48)|row_meta(mb_w*20)].
+  (def- build-v8-r5-tab ((hdr Vp8Hdr) (t0 Vp8Tables)) -> !u8-vec
+    (let* ((mb-w (vp8hdr-mb-w hdr))
+           ((t1 !u8-vec) (u8-vec-copy (u8-vec-make (fx+ 1456 (fx* mb-w 20)) 0) 0 (vp8hdr-probs hdr) 0 1056))
            ((t2 !u8-vec) (u8-vec-copy t1 1056 (vp8tables-norm256 t0) 0 256))
            ((t3 !u8-vec) (u8-vec-copy t2 1312 (vp8tables-zz t0) 0 16))
            ((t4 !u8-vec) (u8-vec-copy t3 1328 (vp8tables-bands33 t0) 0 16))
            ((t5 !u8-vec) (fill-v8-nzb! 0 t4))
            ((t6 !u8-vec) (u8-vec-copy t5 1376 (vp8tables-c3 t0) 0 3))
            ((t7 !u8-vec) (u8-vec-copy t6 1380 (vp8tables-c4 t0) 0 4))
-           ((t8 !u8-vec) (u8-vec-copy t7 1384 (vp8tables-c5 t0) 0 5)))
-      (u8-vec-copy t8 1392 (vp8tables-c6 t0) 0 11)))
+           ((t8 !u8-vec) (u8-vec-copy t7 1384 (vp8tables-c5 t0) 0 5))
+           ((t9 !u8-vec) (u8-vec-copy t8 1392 (vp8tables-c6 t0) 0 11)))
+      (fill-v8-dq! (vp8hdr-dq-mats hdr) 0 t9)))
 
-  ;; Calls R5 flt=20 mode=1/2/3 batched 4x4 IDCT add borrowing mb_u8 and pre-allocated v8tab (ZERO per-call allocation!).
-  (def- vp8-idct-r5! ((mode i64) (pl !u8-vec) (off i64) (mbu &u8-vec) (st i64) (v8tab u8-vec) (blk i64)) -> !u8-vec
-    (u8-vec-png-unfilter-row 20 mode pl off mbu st v8tab 0 blk))
+  ;; Packs 16 intra mode bytes (ym or bmode[0..15]) from p0st[so+4..so+19] into v8t[do+4..do+19].
+  (def- pack-v8-modes! ((p0st &i64-vec) (so i64) (do i64) (k i64) (v8t !u8-vec)) -> !u8-vec
+    (if (fx>= k 16)
+      v8t
+      (pack-v8-modes! p0st so do (fx+ k 1) (u8-vec-set v8t (fx+ do (fx+ 4 k)) (i64-vec-ref p0st (fx+ so (fx+ 4 k)))))))
 
-  ;; Reconstructs 16 Y 4x4 intra subblocks borrowing R5 mb_u8 (eobs at +80, coeffs at +128) via flt=20 mode=3.
-  (def- recon-y-i4-r5! ((y-pl !u8-vec) (y-st i64) (mbu &u8-vec) (v8tab u8-vec)
+  ;; Packs one row of Partition 0 intra metadata (seg, skip, is_i4, uv_m, ym/bmode[0..15]) into v8tab[1456..].
+  (def- pack-v8-row-meta! ((p0st &i64-vec) (row-base i64) (mb-x i64) (mb-w i64) (v8t !u8-vec)) -> !u8-vec
+    (if (fx>= mb-x mb-w)
+      v8t
+      (let* ((so (fx+ row-base (fx* mb-x 20)))
+             (do (fx+ 1456 (fx* mb-x 20)))
+             (is-i4 (i64-vec-ref p0st (fx+ so 2)))
+             ((t1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set v8t do (i64-vec-ref p0st so))
+                                                               (fx+ do 1) (i64-vec-ref p0st (fx+ so 1)))
+                                                   (fx+ do 2) is-i4)
+                                       (fx+ do 3) (i64-vec-ref p0st (fx+ so 3))))
+             ((t2 !u8-vec) (if (fx= is-i4 0)
+                             (u8-vec-set t1 (fx+ do 4) (i64-vec-ref p0st (fx+ so 4)))
+                             (pack-v8-modes! p0st so do 0 t1))))
+        (pack-v8-row-meta! p0st row-base (fx+ mb-x 1) mb-w t2))))
+
+  ;; Runs whole-row R5 flt=20 mode=5/6 Y/U/V intra pred + 4x4 IDCT across mb_x=0..dn-1 in ONE call!
+  (def- recon-row-plane-r5! ((pl !u8-vec) (kind i64) (mb-y i64) (mb-w i64) (dn i64)
+                             (rres &u8-vec) (v8tab &u8-vec)) -> !u8-vec
+    (let* ((st (if (fx= kind 0) (fxshl mb-w 4) (fxshl mb-w 3)))
+           (doff (fx* (if (fx= kind 0) (fxshl mb-y 4) (fxshl mb-y 3)) st))
+           (poff (fxor kind (fxor (if (fx> mb-y 0) 4 0) (fxshl mb-w 4)))))
+      (u8-vec-png-unfilter-row 20 (if (fx= kind 0) 5 6) pl doff rres st v8tab poff dn)))
+
+  ;; Stores loop-filter metadata for mb_x = 0..dn-1 from R5 row_res + p0st in a tight tail loop.
+  (def- store-lf-row! ((lf-meta !u8-vec) (hdr Vp8Hdr) (p0st &i64-vec) (rres &u8-vec)
+                       (row-base i64) (mb-base i64) (mb-y i64) (mb-x i64) (dn i64)) -> !u8-vec
+    (if (fx>= mb-x dn)
+      lf-meta
+      (let* ((mb-off (fx+ row-base (fx* mb-x 20)))
+             (seg (i64-vec-ref p0st mb-off))
+             (skip (not (fx= (i64-vec-ref p0st (fx+ mb-off 1)) 0)))
+             (is-i4 (not (fx= (i64-vec-ref p0st (fx+ mb-off 2)) 0)))
+             (has-nz (and (not skip) (not (fx= (u8-vec-ref rres (fx+ mb-base (fx* mb-x 896))) 0)))))
+        (store-lf-row! (store-lf-meta! lf-meta hdr mb-x mb-y seg is-i4 has-nz)
+                       hdr p0st rres row-base mb-base mb-y (fx+ mb-x 1) dn))))
+
+  ;; Calls R5 flt=20 mode=1/2/3 batched 4x4 IDCT add at byte slot-off inside borrowed row_res (ZERO allocation!).
+  (def- vp8-idct-r5! ((mode i64) (pl !u8-vec) (off i64) (mbu &u8-vec) (slot-off i64) (st i64) (v8tab &u8-vec) (blk i64)) -> !u8-vec
+    (u8-vec-png-unfilter-row 20 mode pl off mbu st v8tab slot-off blk))
+
+  ;; Reconstructs 16 Y 4x4 intra subblocks borrowing R5 row_res[slot-off..] via flt=20 mode=3.
+  (def- recon-y-i4-r5! ((y-pl !u8-vec) (y-st i64) (mbu &u8-vec) (slot-off i64) (v8tab &u8-vec)
                         (p0st &i64-vec) (p1 i64) (p2 i64)) -> !u8-vec
     (let ((bi (fxand p2 255)))
       (if (fx>= bi 16)
@@ -1308,62 +1363,60 @@
                                              (fxor (if (fx< sub-x 3) 4 0) (fxshl sub-y 5))))))
                ((yp1 !u8-vec) (pred-4x4-fast! y-pl bo y-st (i64-vec-ref p0st (fx+ mb-off (fx+ 4 bi))) fl))
                ((yp2 !u8-vec)
-                (if (fx= (u8-vec-ref mbu (fx+ 80 bi)) 0)
+                (if (or (not (fx= (fxshr p2 16) 0)) (fx= (u8-vec-ref mbu (fx+ slot-off (fx+ 80 bi))) 0))
                   yp1
-                  (vp8-idct-r5! 3 yp1 bo mbu y-st v8tab bi))))
-          (recon-y-i4-r5! yp2 y-st mbu v8tab p0st p1 (fx+ p2 1))))))
+                  (vp8-idct-r5! 3 yp1 bo mbu slot-off y-st v8tab bi))))
+          (recon-y-i4-r5! yp2 y-st mbu slot-off v8tab p0st p1 (fx+ p2 1))))))
 
-  ;; Reconstructs Y macroblock (I16x16 via single flt=20 mode=1 call, or I4x4 via mode=3) from R5 mb_u8.
-  (def- recon-mb-y-r5! ((y-pl !u8-vec) (y-st i64) (mbu &u8-vec) (v8tab u8-vec) (p0st &i64-vec) (mb-off i64)
-                        (is-i4 bool) (has-nz bool) (mb-x i64) (mb-y i64) (mb-w i64)) -> !u8-vec
+  ;; Reconstructs Y macroblock (I16x16 via single flt=20 mode=1 call, or I4x4 via mode=3) from R5 row_res[slot-off..].
+  (def- recon-mb-y-r5! ((y-pl !u8-vec) (y-st i64) (mbu &u8-vec) (slot-off i64) (v8tab &u8-vec)
+                        (p0st &i64-vec) (mb-off i64) (is-i4 bool) (skip bool) (has-nz bool)
+                        (mb-x i64) (mb-y i64) (mb-w i64)) -> !u8-vec
     (let ((yo (fx+ (fx* (fxshl mb-y 4) y-st) (fxshl mb-x 4))))
       (if is-i4
         (let ((base-fl (fxor (if (fx> mb-y 0) 9 0)
                              (fxor (if (fx> mb-x 0) 2 0) (if (fx< (fx+ mb-x 1) mb-w) 16 0)))))
-          (recon-y-i4-r5! y-pl y-st mbu v8tab p0st (fxor yo (fxshl mb-off 32)) (fxshl base-fl 8)))
+          (recon-y-i4-r5! y-pl y-st mbu slot-off v8tab p0st (fxor yo (fxshl mb-off 32))
+                          (fxor (fxshl base-fl 8) (if skip 65536 0))))
         (let (((yp0 !u8-vec) (pred/vp8-pred-16x16! y-pl yo y-st (i64-vec-ref p0st (fx+ mb-off 4)) mb-x mb-y)))
-          (if has-nz (vp8-idct-r5! 1 yp0 yo mbu y-st v8tab 0) yp0)))))
+          (if (and (not skip) has-nz) (vp8-idct-r5! 1 yp0 yo mbu slot-off y-st v8tab 0) yp0)))))
 
-  ;; Reconstructs one 8x8 chroma macroblock (U blk0=16 or V blk0=20) via single flt=20 mode=2 call from R5 mb_u8.
-  (def- recon-mb-uv-r5! ((c-pl !u8-vec) (uv-st i64) (mbu &u8-vec) (v8tab u8-vec) (uv-m i64) (has-nz bool)
-                         (blk0 i64) (mb-x i64) (mb-y i64)) -> !u8-vec
+  ;; Reconstructs one 8x8 chroma macroblock (U blk0=16 or V blk0=20) via single flt=20 mode=2 call from row_res[slot-off..].
+  (def- recon-mb-uv-r5! ((c-pl !u8-vec) (uv-st i64) (mbu &u8-vec) (slot-off i64) (v8tab &u8-vec)
+                         (uv-m i64) (skip bool) (has-nz bool) (blk0 i64) (mb-x i64) (mb-y i64)) -> !u8-vec
     (let* ((uvo (fx+ (fx* (fxshl mb-y 3) uv-st) (fxshl mb-x 3)))
            ((cp0 !u8-vec) (pred/vp8-pred-8x8! c-pl uvo uv-st uv-m mb-x mb-y)))
-      (if has-nz (vp8-idct-r5! 2 cp0 uvo mbu uv-st v8tab blk0) cp0)))
+      (if (and (not skip) has-nz) (vp8-idct-r5! 2 cp0 uvo mbu slot-off uv-st v8tab blk0) cp0)))
 
-  ;; Runs R5 flt=20 mode=0 MB residual bool-decoder into reusable mb_u8; returns mb_u8 with status at +56 (1=OK, 0/2=fallback).
-  (def- run-vp8-res-r5! ((s str) (mbst &i64-vec) (v8tab u8-vec) (dq i64-vec)
-                         (nt i64) (is-i4 bool) (mbu !u8-vec)) -> !u8-vec
-    (let* (((b0 !u8-vec) (vp8-put-i64! mbu 0 (i64-vec-ref mbst 0)))
+  ;; Runs whole-row R5 flt=20 mode=4 residual bool-decoder into row_res (1 call per macroblock row = 68 calls/1080p!).
+  (def- run-vp8-row-r5! ((s str) (mbst &i64-vec) (v8tab &u8-vec) (mb-w i64) (rres !u8-vec)) -> !u8-vec
+    (let* (((b0 !u8-vec) (vp8-put-i64! rres 0 (i64-vec-ref mbst 0)))
            ((b1 !u8-vec) (vp8-put-i64! b0 8 (i64-vec-ref mbst 2)))
            ((b2 !u8-vec) (vp8-put-i64! b1 16 (i64-vec-ref mbst 3)))
            ((b3 !u8-vec) (vp8-put-i64! b2 24 (i64-vec-ref mbst 4)))
-           ((b4 !u8-vec) (vp8-put-i64! b3 32 nt))
-           ((b5 !u8-vec) (vp8-put-i64! b4 40 (i64-vec-ref mbst 449)))
-           ((b6 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 b5 64 (i64-vec-ref dq 0)) 66 (i64-vec-ref dq 1)))
-           ((b7 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 b6 68 (i64-vec-ref dq 2)) 70 (i64-vec-ref dq 3)))
-           ((b8 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 b7 72 (i64-vec-ref dq 4)) 74 (i64-vec-ref dq 5)))
-           ((b9 !u8-vec) (u8-vec-set b8 76 (if is-i4 1 0))))
-      (u8-vec-png-unfilter-row 20 0 b9 0 s (i64-vec-ref mbst 1) v8tab 0 0)))
+           ((b4 !u8-vec) (vp8-put-i64! b3 32 mb-w)))
+      (u8-vec-png-unfilter-row 20 4 b4 0 s (i64-vec-ref mbst 1) v8tab 0 0)))
 
-  ;; Syncs updated BoolState + nl from R5 mb_u8 back into mbst[0,2,3,4,449].
-  (def- sync-r5-bool! ((mbst !i64-vec) (mbu &u8-vec)) -> !i64-vec
+  ;; Syncs updated BoolState + nl from R5 row_res back into mbst[0,2,3,4,449].
+  (def- sync-r5-bool! ((mbst !i64-vec) (rres &u8-vec)) -> !i64-vec
     (i64-vec-set
       (i64-vec-set
         (i64-vec-set
           (i64-vec-set
-            (i64-vec-set mbst 0 (vp8-get-i64 mbu 0))
-            2 (vp8-get-i64 mbu 8))
-          3 (vp8-get-i64 mbu 16))
-        4 (vp8-get-i64 mbu 24))
-      449 (vp8-get-i64 mbu 40)))
+            (i64-vec-set mbst 0 (vp8-get-i64 rres 0))
+            2 (vp8-get-i64 rres 8))
+          3 (vp8-get-i64 rres 16))
+        4 (vp8-get-i64 rres 24))
+      449 (vp8-get-i64 rres 48)))
 
-  ;; Lean full-frame macroblock driver using R5 flt=20 token bool-decode + batched 4x4 IDCT (with exact EOF/portable fallback).
+  ;; Lean full-frame macroblock driver using whole-row R5 flt=20 mode=4 token decode + batched 4x4 IDCT!
+  ;; r5-done holds number of MBs decoded in the current row by Lr5v_vp8_row_res (0..mb_w; remaining MBs use exact EOF fallback).
   (def- decode-mbs-full! ((s str) (p0st !i64-vec) (parts !i64-vec) (mbst !i64-vec)
-                          (hdr Vp8Hdr) (t0 Vp8Tables) (v8tab u8-vec) (mbu !u8-vec)
-                          (mb-x i64) (mb-y i64) (mb-h i64) (row-base i64) (nz !u8-vec)
+                          (hdr Vp8Hdr) (t0 Vp8Tables) (v8tab !u8-vec) (rres !u8-vec) (r5-done i64)
+                          (mb-x i64) (mb-y i64) (mb-h i64) (row-base i64)
                           (y-pl !u8-vec) (u-pl !u8-vec) (v-pl !u8-vec) (lf-meta !u8-vec)) -> (res/Result Vp8Yuv str)
-    (let ((mb-w (vp8hdr-mb-w hdr)))
+    (let* ((mb-w (vp8hdr-mb-w hdr))
+           (mb-base (fxand (fx+ 71 (fxshl mb-w 1)) -8)))
       (cond
         ((fx>= mb-y mb-h)
          (let* ((do-lf (fx> (vp8hdr-lf-level hdr) 0))
@@ -1378,47 +1431,58 @@
            (if (not (fx= (i64-vec-ref p1 5) 0))
              (res/Err "webp: premature end of VP8 partition 0")
              (let* ((pbase (fx* (fxand mb-y (fx- (vp8hdr-n-parts hdr) 1)) 7))
-                    ((mb0 !i64-vec) (vp8-load-part-st! parts pbase mbst)))
-               (decode-mbs-full! s p1 parts mb0 hdr t0 v8tab mbu 0 mb-y mb-h row-base nz y-pl u-pl v-pl lf-meta)))))
+                    ((mb0 !i64-vec) (vp8-load-part-st! parts pbase mbst))
+                    (can-row (and (fx<= mb-w 1024) (fx= (i64-vec-ref mb0 5) 0)))
+                    ((v8t1 !u8-vec) (if can-row (pack-v8-row-meta! p1 row-base 0 mb-w v8tab) v8tab))
+                    ((rr1 !u8-vec) (if can-row (run-vp8-row-r5! s mb0 v8t1 mb-w rres) rres))
+                    (rst (if can-row (vp8-get-i64 rr1 56) 0))
+                    (dn (cond ((fx= rst 1) mb-w) ((fx= rst 2) (vp8-get-i64 rr1 40)) (t 0)))
+                    ((mb1 !i64-vec) (if (fx> dn 0) (sync-r5-bool! mb0 rr1) mb0))
+                    ((y1 !u8-vec) (if (fx> dn 0) (recon-row-plane-r5! y-pl 0 mb-y mb-w dn rr1 v8t1) y-pl))
+                    ((u1 !u8-vec) (if (fx> dn 0) (recon-row-plane-r5! u-pl 1 mb-y mb-w dn rr1 v8t1) u-pl))
+                    ((v1 !u8-vec) (if (fx> dn 0) (recon-row-plane-r5! v-pl 2 mb-y mb-w dn rr1 v8t1) v-pl))
+                    ((lm1 !u8-vec) (if (fx> dn 0) (store-lf-row! lf-meta hdr p1 rr1 row-base mb-base mb-y 0 dn) lf-meta)))
+               (decode-mbs-full! s p1 parts mb1 hdr t0 v8t1 rr1 dn dn mb-y mb-h row-base y1 u1 v1 lm1)))))
         ((fx>= mb-x mb-w)
          (let* ((pbase (fx* (fxand mb-y (fx- (vp8hdr-n-parts hdr) 1)) 7))
                 ((parts1 !i64-vec) (vp8-store-part-st! parts pbase mbst)))
-           (decode-mbs-full! s p0st parts1 mbst hdr t0 v8tab mbu -1 (fx+ mb-y 1) mb-h row-base nz y-pl u-pl v-pl lf-meta)))
+           (decode-mbs-full! s p0st parts1 mbst hdr t0 v8tab rres 0 -1 (fx+ mb-y 1) mb-h row-base y-pl u-pl v-pl lf-meta)))
+        ((fx< mb-x r5-done)
+         (let* ((mb-off (fx+ row-base (fx* mb-x 20)))
+                (seg (i64-vec-ref p0st mb-off))
+                (skip (not (fx= (i64-vec-ref p0st (fx+ mb-off 1)) 0)))
+                (is-i4 (not (fx= (i64-vec-ref p0st (fx+ mb-off 2)) 0)))
+                (uv-m (i64-vec-ref p0st (fx+ mb-off 3)))
+                (soff (fx+ mb-base (fx* mb-x 896)))
+                (has-nz (and (not skip) (not (fx= (u8-vec-ref rres soff) 0))))
+                ((y1 !u8-vec) (recon-mb-y-r5! y-pl (fxshl mb-w 4) rres soff v8tab p0st mb-off is-i4 skip has-nz mb-x mb-y mb-w))
+                ((u1 !u8-vec) (recon-mb-uv-r5! u-pl (fxshl mb-w 3) rres soff v8tab uv-m skip has-nz 16 mb-x mb-y))
+                ((v1 !u8-vec) (recon-mb-uv-r5! v-pl (fxshl mb-w 3) rres soff v8tab uv-m skip has-nz 20 mb-x mb-y))
+                ((lm1 !u8-vec) (store-lf-meta! lf-meta hdr mb-x mb-y seg is-i4 has-nz)))
+           (decode-mbs-full! s p0st parts mbst hdr t0 v8tab rres r5-done (fx+ mb-x 1) mb-y mb-h row-base y1 u1 v1 lm1)))
         (t
          (let* ((mb-off (fx+ row-base (fx* mb-x 20)))
                 (seg (i64-vec-ref p0st mb-off))
                 (skip (not (fx= (i64-vec-ref p0st (fx+ mb-off 1)) 0)))
                 (is-i4 (not (fx= (i64-vec-ref p0st (fx+ mb-off 2)) 0)))
                 (uv-m (i64-vec-ref p0st (fx+ mb-off 3)))
-                (nt-off (fxshl mb-x 1))
-                (nt0 (u8-vec-u16-at nz nt-off))
-                (try-r5 (and (not skip) (fx= (i64-vec-ref mbst 5) 0)))
-                ((mbu1 !u8-vec) (if try-r5 (run-vp8-res-r5! s mbst v8tab (at (vp8hdr-dq-mats hdr) seg) nt0 is-i4 mbu) mbu))
-                (r5-ok (and try-r5 (fx= (vp8-get-i64 mbu1 56) 1))))
-           (if r5-ok
-             (let* ((has-nz (not (fx= (vp8-get-i64 mbu1 48) 0)))
-                    ((m3 !i64-vec) (sync-r5-bool! mbst mbu1))
-                    ((nz1 !u8-vec) (u8-vec-set-u16 nz nt-off (vp8-get-i64 mbu1 32)))
-                    ((y1 !u8-vec) (recon-mb-y-r5! y-pl (fxshl mb-w 4) mbu1 v8tab p0st mb-off is-i4 has-nz mb-x mb-y mb-w))
-                    ((u1 !u8-vec) (recon-mb-uv-r5! u-pl (fxshl mb-w 3) mbu1 v8tab uv-m has-nz 16 mb-x mb-y))
-                    ((v1 !u8-vec) (recon-mb-uv-r5! v-pl (fxshl mb-w 3) mbu1 v8tab uv-m has-nz 20 mb-x mb-y))
+                (nt-off (fx+ 64 (fxshl mb-x 1)))
+                (nt0 (u8-vec-u16-at rres nt-off))
+                ((m3 !i64-vec)
+                 (if skip
+                   (let ((keep (if is-i4 256 0)) (nl0 (i64-vec-ref mbst 449)))
+                     (i64-vec-set (i64-vec-set mbst 448 (fxand nt0 keep)) 449 (fxand nl0 keep)))
+                   (parse-mb-res! s (i64-vec-set mbst 448 nt0) hdr t0 (at (vp8hdr-dq-mats hdr) seg) is-i4))))
+           (if (and (not skip) (not (fx= (i64-vec-ref m3 5) 0)))
+             (res/Err "webp: truncated VP8 token partition")
+             (let* ((has-nz (and (not skip) (not (fx= (i64-vec-ref m3 7) 0))))
+                    ((rr2 !u8-vec) (u8-vec-set-u16 rres nt-off (i64-vec-ref m3 448)))
+                    ((y1 !u8-vec) (recon-mb-y-inl! y-pl (fxshl mb-w 4) m3 p0st mb-off is-i4 skip mb-x mb-y mb-w))
+                    ((u1 !u8-vec) (recon-mb-uv-inl! u-pl (fxshl mb-w 3) m3 uv-m skip 16 mb-x mb-y))
+                    ((v1 !u8-vec) (recon-mb-uv-inl! v-pl (fxshl mb-w 3) m3 uv-m skip 20 mb-x mb-y))
+                    ((m4 !i64-vec) (if has-nz (clear-mb-coeffs! m3 0) m3))
                     ((lm1 !u8-vec) (store-lf-meta! lf-meta hdr mb-x mb-y seg is-i4 has-nz)))
-               (decode-mbs-full! s p0st parts m3 hdr t0 v8tab mbu1 (fx+ mb-x 1) mb-y mb-h row-base nz1 y1 u1 v1 lm1))
-             (let* (((m3 !i64-vec)
-                     (if skip
-                       (let ((keep (if is-i4 256 0)) (nl0 (i64-vec-ref mbst 449)))
-                         (i64-vec-set (i64-vec-set mbst 448 (fxand nt0 keep)) 449 (fxand nl0 keep)))
-                       (parse-mb-res! s (i64-vec-set mbst 448 nt0) hdr t0 (at (vp8hdr-dq-mats hdr) seg) is-i4))))
-               (if (and (not skip) (not (fx= (i64-vec-ref m3 5) 0)))
-                 (res/Err "webp: truncated VP8 token partition")
-                 (let* ((has-nz (and (not skip) (not (fx= (i64-vec-ref m3 7) 0))))
-                        ((nz1 !u8-vec) (u8-vec-set-u16 nz nt-off (i64-vec-ref m3 448)))
-                        ((y1 !u8-vec) (recon-mb-y-inl! y-pl (fxshl mb-w 4) m3 p0st mb-off is-i4 skip mb-x mb-y mb-w))
-                        ((u1 !u8-vec) (recon-mb-uv-inl! u-pl (fxshl mb-w 3) m3 uv-m skip 16 mb-x mb-y))
-                        ((v1 !u8-vec) (recon-mb-uv-inl! v-pl (fxshl mb-w 3) m3 uv-m skip 20 mb-x mb-y))
-                        ((m4 !i64-vec) (if has-nz (clear-mb-coeffs! m3 0) m3))
-                        ((lm1 !u8-vec) (store-lf-meta! lf-meta hdr mb-x mb-y seg is-i4 has-nz)))
-                   (decode-mbs-full! s p0st parts m4 hdr t0 v8tab mbu1 (fx+ mb-x 1) mb-y mb-h row-base nz1 y1 u1 v1 lm1))))))))))
+               (decode-mbs-full! s p0st parts m4 hdr t0 v8tab rr2 r5-done (fx+ mb-x 1) mb-y mb-h row-base y1 u1 v1 lm1))))))))
 
   ;; Validates the 10-byte VP8 keyframe tag, checks limits & aligned working-byte admission, and decodes YUV420.
   (def vp8-decode-yuv-limits ((s str) (start i64) (end i64)
@@ -1468,8 +1532,9 @@
                                  (y-sz (fxshl mbs 8))
                                  (uv-sz (fxshl mbs 6))
                                  (lf-sz (if (fx> (vp8hdr-lf-level hdr) 0) (fxshl mbs 2) 0)))
-                            (decode-mbs-full! s p0-init parts (i64-vec-make 466 0) hdr t0
-                                              (build-v8-r5-tab hdr t0) (u8-vec-make 896 0) -1 0 mb-h row-base
-                                              (u8-vec-make (fxshl mb-w 1) 0)
-                                              (u8-vec-make y-sz 0) (u8-vec-make uv-sz 0) (u8-vec-make uv-sz 0)
-                                              (u8-vec-make lf-sz 0)))))))))))))))))
+                            (let ((rr-sz (fx+ (fxand (fx+ 71 (fxshl mb-w 1)) -8)
+                                              (if (fx<= mb-w 1024) (fx* mb-w 896) 0))))
+                              (decode-mbs-full! s p0-init parts (i64-vec-make 466 0) hdr t0
+                                                (build-v8-r5-tab hdr t0) (u8-vec-make rr-sz 0) 0 -1 0 mb-h row-base
+                                                (u8-vec-make y-sz 0) (u8-vec-make uv-sz 0) (u8-vec-make uv-sz 0)
+                                                (u8-vec-make lf-sz 0))))))))))))))))))

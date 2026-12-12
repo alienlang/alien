@@ -573,35 +573,40 @@
         (prep-y444-strip! cfg y0 (fx+ r 1)
                           (fdct/rgb-row-to-ycc! (car sl) (cdr sl) (enccfg-w cfg) pw strip yoff cboff croff)))))
 
+  ;; Zero-alloc 16-row direct RGB24->Y420 strip call (flt=11 bpp=11: ZERO u8-vec-make, ZERO u8-vec-copy!).
+  (def- prep-y420-strip-r5! ((strip !u8-vec) (pw i64) (im-bytes &u8-vec) (y0 i64) (row-b i64) (w i64)) -> !u8-vec
+    (u8-vec-png-unfilter-row 11 11 strip pw im-bytes (fx* y0 row-b) im-bytes row-b w))
+
   ;; Fills 16-row Y420 MCU strip: Y at 0 (16*pw), Cb_ds at 16*pw (8*cw), Cr_ds at 20*pw (8*cw), tmp at 24*pw (4*pw).
-  ;; Matches libjpeg-turbo 3.1.0 jcsample.c: incomplete bottom source pairs duplicate row h - 1 before downsampling,
-  ;; and chroma rows strictly below the image (y0 + 2*cr >= h) copy the last downsampled chroma row.
+  ;; Fast path: single-call R5 flt=11 bpp=11 when contiguous RGB8 with w == pw and y0+16 <= h (ZERO temp alloc!).
   (def- prep-y420-strip! ((cfg EncCfg) (y0 i64) (cr i64) (strip !u8-vec)) -> !u8-vec
-    (if (fx>= cr 8)
-      strip
-      (let* ((pw (enccfg-pad-w cfg))
-             (cw (fxshr pw 1))
-             (h (enccfg-h cfg))
-             (r0 (fxshl cr 1))
-             (r1 (fx+ r0 1))
-             (cb-ds (fx+ (fx* 16 pw) (fx* cr cw)))
-             (cr-ds (fx+ (fx* 20 pw) (fx* cr cw))))
-        (if (fx>= (fx+ y0 r0) h)
-          (let* ((prev-y (fx* (fx- r0 1) pw))
-                 ((s1 !u8-vec) (if (or (fx< r0 8) (fx< (fx+ y0 8) h))
-                                 (let (((s0 !u8-vec) (u8-vec-copy strip (fx* r0 pw) strip prev-y pw)))
-                                   (u8-vec-copy s0 (fx* r1 pw) s0 prev-y pw))
-                                 strip))
-                 (prev-cb (fx- cb-ds cw))
-                 (prev-cr (fx- cr-ds cw))
-                 ((s2 !u8-vec) (u8-vec-copy s1 cb-ds s1 prev-cb cw)))
-            (prep-y420-strip! cfg y0 (fx+ cr 1) (u8-vec-copy s2 cr-ds s2 prev-cr cw)))
-          (let* ((sl0 (row-slice (enccfg-im cfg) (fx+ y0 r0) h (enccfg-row-b cfg)))
-                 (sl1 (row-slice (enccfg-im cfg) (fx+ y0 r1) h (enccfg-row-b cfg))))
-            (prep-y420-strip! cfg y0 (fx+ cr 1)
-                              (fdct/rgb-pair-to-y420! (car sl0) (cdr sl0) (car sl1) (cdr sl1)
-                                                      (enccfg-w cfg) pw strip (fx* r0 pw) (fx* r1 pw)
-                                                      cb-ds cr-ds)))))))
+    (let ((im (enccfg-im cfg)) (w (enccfg-w cfg)) (pw (enccfg-pad-w cfg)) (h (enccfg-h cfg)))
+      (if (and (fx= cr 0) (fx= (img/image-chunk-rows im) 0) (fx= w pw) (fx>= w 8) (fx= (fxand w 7) 0)
+               (fx<= (fx+ y0 16) h))
+        (prep-y420-strip-r5! strip pw (img/image-bytes im) y0 (enccfg-row-b cfg) w)
+        (if (fx>= cr 8)
+          strip
+          (let* ((cw (fxshr pw 1))
+                 (r0 (fxshl cr 1))
+                 (r1 (fx+ r0 1))
+                 (cb-ds (fx+ (fx* 16 pw) (fx* cr cw)))
+                 (cr-ds (fx+ (fx* 20 pw) (fx* cr cw))))
+            (if (fx>= (fx+ y0 r0) h)
+              (let* ((prev-y (fx* (fx- r0 1) pw))
+                     ((s1 !u8-vec) (if (or (fx< r0 8) (fx< (fx+ y0 8) h))
+                                     (let (((s0 !u8-vec) (u8-vec-copy strip (fx* r0 pw) strip prev-y pw)))
+                                       (u8-vec-copy s0 (fx* r1 pw) s0 prev-y pw))
+                                     strip))
+                     (prev-cb (fx- cb-ds cw))
+                     (prev-cr (fx- cr-ds cw))
+                     ((s2 !u8-vec) (u8-vec-copy s1 cb-ds s1 prev-cb cw)))
+                (prep-y420-strip! cfg y0 (fx+ cr 1) (u8-vec-copy s2 cr-ds s2 prev-cr cw)))
+              (let* ((sl0 (row-slice im (fx+ y0 r0) h (enccfg-row-b cfg)))
+                     (sl1 (row-slice im (fx+ y0 r1) h (enccfg-row-b cfg))))
+                (prep-y420-strip! cfg y0 (fx+ cr 1)
+                                  (fdct/rgb-pair-to-y420! (car sl0) (cdr sl0) (car sl1) (cdr sl1)
+                                                          w pw strip (fx* r0 pw) (fx* r1 pw)
+                                                          cb-ds cr-ds)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pass 1: Frequency histogram counting (single flat !i64-vec hst, len 1168)
@@ -1438,11 +1443,11 @@
                                              36 (fx+ (i32-vec-ref ft 5) 2048))))
           (emit-tok-range-r5! ft 16 (i32-vec-ref ft 0) htab hu8 o1)))))
 
-  ;; Borrow-safe wrapper around R5 flt=15 so affine !u8-vec strip s1 can be reused across all MCU rows without cloning.
-  (def- call-r5-enc-row ((mode i64) (out !u8-vec) (pw i64) (s1 &u8-vec) (etab u8-vec) (mc i64)) -> !u8-vec
-    (u8-vec-png-unfilter-row 15 mode out pw s1 0 etab 0 mc))
+  ;; Borrow-safe wrapper around R5 flt=15 with explicit roff (zero-copy directly from contiguous Gray8 Image.pixels!).
+  (def- call-r5-enc-row ((mode i64) (out !u8-vec) (pw i64) (s1 &u8-vec) (roff i64) (etab u8-vec) (mc i64)) -> !u8-vec
+    (u8-vec-png-unfilter-row 15 mode out pw s1 roff etab 0 mc))
 
-  ;; Direct 1-pass MCU-row loop calling R5 flt=15 AVX2 FDCT+vpmulhuw Quant+Huffman, reusing ONE L2-hot strip buffer!
+  ;; Direct 1-pass MCU-row loop calling R5 flt=15 AVX2 FDCT+vpmulhuw Quant+Huffman (zero-copy Gray8 when w%8==0 & h%8==0!).
   (def- encode-fast-rows-r5! ((cfg EncCfg) (my i64) (mrows i64) (mode i64) (etab u8-vec)
                               (htab i32-vec) (hu8 u8-vec) (strip !u8-vec) (out !u8-vec)) -> !u8-vec
     (if (or (fx>= my mrows) (not (fx= (u8-vec-u32-at out 24) 0)))
@@ -1456,23 +1461,39 @@
              ((o1 !u8-vec) (if (fx> want 0) (ensure-cap! out want) out)))
         (if (not (fx= (u8-vec-u32-at o1 24) 0))
           o1
-          (let* (((s1 !u8-vec) (if (fx= mode 0)
-                                 (prep-gray-strip! cfg (fxshl my 3) 0 strip)
-                                 (prep-y420-strip! cfg (fxshl my 4) 0 strip)))
-                 (full-row (and (or (fx= mode 0) (fx< (fx+ (fxshl my 4) 8) (enccfg-h cfg)))
-                                (fx>= (fx- (u8-vec-u32-at o1 4) (u8-vec-u32-at o1 0)) 3072))))
-            (if full-row
-              (let* (((o2 !u8-vec) (call-r5-enc-row mode o1 pw s1 etab mc))
+          (let* ((im (enccfg-im cfg))
+                 (y0 (fxshl my 3))
+                 (gray-zc (and (fx= mode 0) (fx= (img/image-chunk-rows im) 0)
+                               (fx= (enccfg-w cfg) pw) (fx<= (fx+ y0 8) (enccfg-h cfg))
+                               (fx>= (fx- (u8-vec-u32-at o1 4) (u8-vec-u32-at o1 0)) 3072))))
+            (if gray-zc
+              (let* (((o2 !u8-vec) (call-r5-enc-row 0 o1 pw (img/image-bytes im) (fx* y0 pw) etab mc))
                      (done (u8-vec-u32-at o2 56))
                      (e2 (u8-vec-u32-at o2 24)))
                 (cond
                   ((not (fx= e2 0)) o2)
-                  ((fx= done mc) (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 s1 o2))
+                  ((fx= done mc) (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 strip o2))
                   (t
-                   (let (((o3 !u8-vec) (encode-row-fallback! cfg s1 my done htab hu8 o2)))
+                   (let* (((s1 !u8-vec) (prep-gray-strip! cfg y0 0 strip))
+                          ((o3 !u8-vec) (encode-row-fallback! cfg s1 my done htab hu8 o2)))
                      (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 s1 o3)))))
-              (let (((o3 !u8-vec) (encode-row-fallback! cfg s1 my 0 htab hu8 o1)))
-                (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 s1 o3))))))))
+              (let* (((s1 !u8-vec) (if (fx= mode 0)
+                                     (prep-gray-strip! cfg y0 0 strip)
+                                     (prep-y420-strip! cfg (fxshl my 4) 0 strip)))
+                     (full-row (and (or (fx= mode 0) (fx< (fx+ (fxshl my 4) 8) (enccfg-h cfg)))
+                                    (fx>= (fx- (u8-vec-u32-at o1 4) (u8-vec-u32-at o1 0)) 3072))))
+                (if full-row
+                  (let* (((o2 !u8-vec) (call-r5-enc-row mode o1 pw s1 0 etab mc))
+                         (done (u8-vec-u32-at o2 56))
+                         (e2 (u8-vec-u32-at o2 24)))
+                    (cond
+                      ((not (fx= e2 0)) o2)
+                      ((fx= done mc) (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 s1 o2))
+                      (t
+                       (let (((o3 !u8-vec) (encode-row-fallback! cfg s1 my done htab hu8 o2)))
+                         (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 s1 o3)))))
+                  (let (((o3 !u8-vec) (encode-row-fallback! cfg s1 my 0 htab hu8 o1)))
+                    (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 s1 o3))))))))))
 
   ;; Fast 1-pass R5 flt=15 encoder for standard Huffman (opt=nil, dri=0, Gray8 or full-width Y420).
   (def- encode-fast-direct ((cfg EncCfg)) -> (res/Result str str)
@@ -1673,30 +1694,45 @@
                                                  36 (fx+ (i32-vec-ref ft 5) 2048))))
               (append-tok-hist! ft 16 ntoks (u8-vec-u32-at tb2 0) tb2)))))))
 
-  ;; Pass-1 opt MCU-row loop using R5 flt=15 mode 4/5 (FDCT+vpmulhuw quant -> u32 tokens + u32[1024] hist, reusing 1 strip).
+  ;; Pass-1 opt MCU-row loop using R5 flt=15 mode 4/5 (zero-copy Gray8 straight from Image.pixels when aligned!).
   (def- encode-opt-rows-r5! ((cfg EncCfg) (my i64) (mrows i64) (mode i64) (etab u8-vec)
                              (strip !u8-vec) (tb !u8-vec)) -> !u8-vec
     (if (or (fx>= my mrows) (not (fx= (u8-vec-u32-at tb 24) 0)))
       tb
       (let* ((mc (enccfg-mcu-cols cfg)) (pw (enccfg-pad-w cfg))
-             (full-row (or (fx= mode 4) (fx< (fx+ (fxshl my 4) 8) (enccfg-h cfg))))
-             ((s1 !u8-vec) (if (fx= mode 4)
-                             (prep-gray-strip! cfg (fxshl my 3) 0 strip)
-                             (prep-y420-strip! cfg (fxshl my 4) 0 strip))))
-        (if (not full-row)
-          (let (((tb1 !u8-vec) (encode-opt-row-fallback! cfg s1 my tb)))
-            (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab s1 tb1))
-          (let* ((need (fx+ 1600 (fx* mc (if (fx= mode 5) 1600 280))))
+             (im (enccfg-im cfg)) (y0 (fxshl my 3))
+             (gray-zc (and (fx= mode 4) (fx= (img/image-chunk-rows im) 0)
+                           (fx= (enccfg-w cfg) pw) (fx<= (fx+ y0 8) (enccfg-h cfg)))))
+        (if gray-zc
+          (let* ((need (fx+ 1600 (fx* mc 280)))
                  ((tb1 !u8-vec) (grow-tok-u8! tb need)))
             (if (not (fx= (u8-vec-u32-at tb1 24) 0))
               tb1
-              (let* (((tb2 !u8-vec) (call-r5-enc-row mode tb1 pw s1 etab mc))
+              (let* (((tb2 !u8-vec) (call-r5-enc-row 4 tb1 pw (img/image-bytes im) (fx* y0 pw) etab mc))
                      (done (u8-vec-u32-at tb2 56))
                      (e2 (u8-vec-u32-at tb2 24)))
                 (cond
                   ((not (fx= e2 0)) tb2)
-                  ((fx= done mc) (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab s1 tb2))
-                  (t (u8-vec-set-u32 tb2 24 3))))))))))
+                  ((fx= done mc) (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab strip tb2))
+                  (t (u8-vec-set-u32 tb2 24 3))))))
+          (let* ((full-row (or (fx= mode 4) (fx< (fx+ (fxshl my 4) 8) (enccfg-h cfg))))
+                 ((s1 !u8-vec) (if (fx= mode 4)
+                                 (prep-gray-strip! cfg y0 0 strip)
+                                 (prep-y420-strip! cfg (fxshl my 4) 0 strip))))
+            (if (not full-row)
+              (let (((tb1 !u8-vec) (encode-opt-row-fallback! cfg s1 my tb)))
+                (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab s1 tb1))
+              (let* ((need (fx+ 1600 (fx* mc (if (fx= mode 5) 1600 280))))
+                     ((tb1 !u8-vec) (grow-tok-u8! tb need)))
+                (if (not (fx= (u8-vec-u32-at tb1 24) 0))
+                  tb1
+                  (let* (((tb2 !u8-vec) (call-r5-enc-row mode tb1 pw s1 0 etab mc))
+                         (done (u8-vec-u32-at tb2 56))
+                         (e2 (u8-vec-u32-at tb2 24)))
+                    (cond
+                      ((not (fx= e2 0)) tb2)
+                      ((fx= done mc) (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab s1 tb2))
+                      (t (u8-vec-set-u32 tb2 24 3))))))))))))
 
   ;; Emits ntok u32 tokens from u8-vec tb[4160..] directly via R5 flt=14 SWAR emitter in bounded chunks.
   (def- emit-tok-u8-r5! ((tb u8-vec) (tidx i64) (tend i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
@@ -1724,7 +1760,7 @@
     (let* ((mode (if (eq (enccfg-sub cfg) 'gray) 4 5))
            (mrows (enccfg-mcu-rows cfg)) (mc (enccfg-mcu-cols cfg))
            (etab (build-r5-enc-tab cfg (u8-vec-make 0 0)))
-           (est-tok (fx+ 4160 (fx* (fx* mc mrows) (if (fx= mode 5) 256 64)))))
+           (est-tok (fx+ 4160 (fx* (fx* mc mrows) (if (fx= mode 5) 384 96)))))
       (if (fx> est-tok 67108864)
         (res/Err "")
         (let* ((ic (if (fx< est-tok 262144) 262144 est-tok))

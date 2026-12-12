@@ -156,10 +156,14 @@
                     ((c1 !u8-vec) (filter-mb-uv! c off st mb-x mb-y lvl il hev skip-in?)))
                (lf-uv-loop! c1 meta mb-w mb-h st (fx+ mb-x 1) mb-y)))))))
 
-  ;; Runs the full-frame post-reconstruction in-place loop filter on the aligned Y plane.
+  ;; Runs the full-frame post-reconstruction in-place loop filter on the aligned Y plane (1 R5 call for normal!).
   (def vp8-loop-filter-y! ((y !u8-vec) (meta u8-vec) (mb-w i64) (mb-h i64) (simple? bool)) -> !u8-vec
-    (lf-y-loop! y meta mb-w mb-h (fxshl mb-w 4) simple? 0 0))
+    (if (and (not simple?) (fx<= mb-w 1024) (fx<= mb-h 1024))
+      (u8-vec-png-unfilter-row 20 7 y 1 meta mb-w meta mb-h 0)
+      (lf-y-loop! y meta mb-w mb-h (fxshl mb-w 4) simple? 0 0)))
 
-  ;; Runs the full-frame post-reconstruction in-place loop filter on an aligned U or V chroma plane.
+  ;; Runs the full-frame post-reconstruction in-place loop filter on an aligned U or V chroma plane (1 R5 call!).
   (def vp8-loop-filter-uv! ((c !u8-vec) (meta u8-vec) (mb-w i64) (mb-h i64)) -> !u8-vec
-    (lf-uv-loop! c meta mb-w mb-h (fxshl mb-w 3) 0 0)))
+    (if (and (fx<= mb-w 1024) (fx<= mb-h 1024))
+      (u8-vec-png-unfilter-row 20 7 c 0 meta mb-w meta mb-h 0)
+      (lf-uv-loop! c meta mb-w mb-h (fxshl mb-w 3) 0 0))))
