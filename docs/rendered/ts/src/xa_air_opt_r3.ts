@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 207 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -888,8 +888,75 @@ function xaAirR3sdPathOk(cur: bigint, src: bigint, blocks: unknown, idom: unknow
   }
 }
 
+/** True when operand list `ops` references any variable present in map `m`. */
+export function xaAirR3sdOpsInP(ops: unknown, m: unknown): unknown {
+  if ((ops === null)) {
+    return null;
+  } else if ((al_eq(xaAirVOpTag(head(ops)), sym("var")) && m.has(xaAirVOpArg1(head(ops))))) {
+    return true;
+  } else {
+    return xaAirR3sdOpsInP(tail(ops), m);
+  }
+}
+
+/** Mark any block parameter of type `ptr` into `m`. */
 // local
-function xaAirR3sdScanBlk(iv: readonly unknown[], i: bigint, n: bigint, src: bigint, blocks: unknown, idom: unknown, instTgts: unknown, um: unknown, frefs: unknown, kept: unknown, movedM: unknown): unknown {
+function xaAirR3sdRawPs(ps: unknown, m: unknown): unknown {
+  if ((ps === null)) {
+    return m;
+  } else {
+    const p = head(ps);
+    return xaAirR3sdRawPs(tail(ps), (al_equal(al_str(xaAirVParamType(p)), "ptr") ? mapPut(m, xaAirVParamName(p), true) : m));
+  }
+}
+
+/** Mark dsts of `iv[i..n)` that are `ptr`, `l.val.bits` of a non-fixnum `val`, or `i64` derived from `m`. */
+// local
+function xaAirR3sdRawIs(iv: readonly unknown[], i: bigint, n: bigint, vt: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = al_vec_ref(iv, i);
+    const op = al_str(xaAirInstOp(ins));
+    const ds = xaAirInstDsts(ins);
+    const as = xaAirInstArgs(ins);
+    const one = (pairp(ds) && al_bool((tail(ds) === null)));
+    const dn = (al_truthy(one) ? xaAirVDstName(head(ds)) : null);
+    const dty = (al_truthy(one) ? al_str(xaAirVDstType(head(ds))) : "");
+    const bad = (
+      al_truthy(one)
+        ? (
+          al_equal(dty, "ptr")
+            ? true
+            : (
+              (al_equal(op, "l.val.bits") &&
+                (!(pairp(as) &&
+                  al_eq(xaAirVOpTag(head(as)), sym("var")) &&
+                  al_truthy(xaAirOptLicmTagP(xaAirVValFacts(xaAirVOpArg1(head(as)), vt), "fix")))))
+                ? true
+                : (al_equal(dty, "i64") ? xaAirR3sdOpsInP(as, m) : null)
+            )
+        )
+        : null
+    );
+    return xaAirR3sdRawIs(iv, al_wrap((i + 1n)), n, vt, (al_truthy(bad) ? mapPut(m, dn, true) : m));
+  }
+}
+
+/** Collect variables holding raw heap pointers or non-fixnum `l.val.bits` (never sink their consumers across safepoints). */
+export function xaAirR3sdRawBlks(rpo: unknown, blocks: readonly unknown[], vt: unknown, m: unknown): unknown {
+  if ((rpo === null)) {
+    return m;
+  } else {
+    const blk = al_vec_ref(blocks, head(rpo));
+    const m1 = xaAirR3sdRawPs(xaAirBlkParams(blk), m);
+    const iv = xaAirBlkInsts(blk);
+    return xaAirR3sdRawBlks(tail(rpo), blocks, vt, xaAirR3sdRawIs(iv, 0n, al_len(iv), vt, m1));
+  }
+}
+
+// local
+function xaAirR3sdScanBlk(iv: readonly unknown[], i: bigint, n: bigint, src: bigint, blocks: unknown, idom: unknown, instTgts: unknown, um: unknown, frefs: unknown, rawM: unknown, kept: unknown, movedM: unknown): unknown {
   if ((i >= n)) {
     return cons(xaAirListToVec(reverse(kept)), movedM);
   } else {
@@ -918,7 +985,11 @@ function xaAirR3sdScanBlk(iv: readonly unknown[], i: bigint, n: bigint, src: big
                                   (!frefs.has(dn))
                                     ? (
                                       (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, tgt, dn))))
-                                        ? xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16n)
+                                        ? (
+                                          (!(al_truthy(xaAirR3sdOpsInP(xaAirInstArgs(ins), rawM))))
+                                            ? xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16n)
+                                            : null
+                                        )
                                         : null
                                     )
                                     : null
@@ -938,15 +1009,15 @@ function xaAirR3sdScanBlk(iv: readonly unknown[], i: bigint, n: bigint, src: big
         : null
     );
     if (al_truthy(ok)) {
-      return xaAirR3sdScanBlk(iv, al_wrap((i + 1n)), n, src, blocks, idom, instTgts, um, frefs, kept, mapPut(movedM, tgt, cons(ins, (movedM.get(tgt) ?? null))));
+      return xaAirR3sdScanBlk(iv, al_wrap((i + 1n)), n, src, blocks, idom, instTgts, um, frefs, rawM, kept, mapPut(movedM, tgt, cons(ins, (movedM.get(tgt) ?? null))));
     } else {
-      return xaAirR3sdScanBlk(iv, al_wrap((i + 1n)), n, src, blocks, idom, instTgts, um, frefs, cons(ins, kept), movedM);
+      return xaAirR3sdScanBlk(iv, al_wrap((i + 1n)), n, src, blocks, idom, instTgts, um, frefs, rawM, cons(ins, kept), movedM);
     }
   }
 }
 
 // local
-function xaAirR3sdPass(rpo: unknown, blocks: readonly unknown[], idom: unknown, instTgts: unknown, um: unknown, frefs: unknown, stripM: unknown, movedM: unknown, chg: unknown): unknown {
+function xaAirR3sdPass(rpo: unknown, blocks: readonly unknown[], idom: unknown, instTgts: unknown, um: unknown, frefs: unknown, rawM: unknown, stripM: unknown, movedM: unknown, chg: unknown): unknown {
   if ((rpo === null)) {
     return [stripM, movedM, chg];
   } else {
@@ -954,12 +1025,12 @@ function xaAirR3sdPass(rpo: unknown, blocks: readonly unknown[], idom: unknown, 
     const blk = al_vec_ref(blocks, b);
     const at = xaAirBlkAttrs(blk);
     if ((al_truthy(xaAirVHasAttrP(at, "handler")) || instTgts.has(al_str(xaAirBlkName(blk))))) {
-      return xaAirR3sdPass(tail(rpo), blocks, idom, instTgts, um, frefs, stripM, movedM, chg);
+      return xaAirR3sdPass(tail(rpo), blocks, idom, instTgts, um, frefs, rawM, stripM, movedM, chg);
     } else {
       const iv = xaAirBlkInsts(blk);
-      const r = xaAirR3sdScanBlk(iv, 0n, al_len(iv), b, blocks, idom, instTgts, um, frefs, null, movedM);
+      const r = xaAirR3sdScanBlk(iv, 0n, al_len(iv), b, blocks, idom, instTgts, um, frefs, rawM, null, movedM);
       const bchg = al_bool((!(al_len(head(r)) === al_len(iv))));
-      return xaAirR3sdPass(tail(rpo), blocks, idom, instTgts, um, frefs, (al_truthy(bchg) ? mapPut(stripM, b, head(r)) : stripM), tail(r), (al_truthy(chg) ? chg : bchg));
+      return xaAirR3sdPass(tail(rpo), blocks, idom, instTgts, um, frefs, rawM, (al_truthy(bchg) ? mapPut(stripM, b, head(r)) : stripM), tail(r), (al_truthy(chg) ? chg : bchg));
     }
   }
 }
@@ -1018,7 +1089,8 @@ function xaAirR3sdRounds(fn: unknown, rem: bigint): unknown {
         const it = xaAirDbpInstTgtsBlks(blocks, 0n, nb, new Map());
         const um = xaAirR3sdUblks(blocks, 0n, nb, idom, new Map());
         const frefs = xaAirUivFactRefs(fn, blocks, 0n, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), new Map()));
-        const pr = xaAirR3sdPass(rpo, blocks, idom, it, um, frefs, new Map(), new Map(), null);
+        const rawM = xaAirR3sdRawBlks(rpo, blocks, xaAirFnValtbl(fn), new Map());
+        const pr = xaAirR3sdPass(rpo, blocks, idom, it, um, frefs, rawM, new Map(), new Map(), null);
         if ((!(al_truthy(nth(2n, pr))))) {
           return fn;
         } else {

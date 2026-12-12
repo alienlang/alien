@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 223 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from collections.abc import Sequence
 # Alien semantics helpers used below
@@ -3935,21 +3935,48 @@ def xav_a64_tcf_clr_ovr(tcf: XaiIntIntMap) -> XaiIntIntMap:
             else (lambda nv: (map_del(m, k) if al_num_eq(nv, 0) else map_put(m, k, nv)))((v & 15))
         )), tcf, tcf)
 
-# True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
-# respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
-def xav_a64_tcf_hits_rd_p(tcf: XaiIntIntMap, tcrd: int) -> bool:
-    if (al_num_eq(tcrd, 0) or al_num_eq(al_len(tcf), 0)):
+# Join two packed TC-read masks `a` and `b`: bitwise OR on bits 0..50 and `max` on the 8-bit `hi-n` slot count (bits 51..58).
+def xav_a64_sa_tr_or(a: int, b: int) -> int:
+    ha = ((a >> 51) & 255)
+    hb = ((b >> 51) & 255)
+    hm = (ha if (ha > hb) else hb)
+    return (((a & 2251799813685247) | (b & 2251799813685247)) | al_wrap((hm << 51)))
+
+# True when `tcf` has static-label taint on any high TC extra-arg slot `k` in `[k, end)` (`[512+8*k]`).
+# local
+def xav_a64_tcf_hits_hi_p(tcf: XaiIntIntMap, k: int, end: int) -> bool:
+    if (k >= end):
         return None
-    elif (not al_num_eq((tcrd & 4294967296), 0)):
-        return xav_a64_tcf_has_sa_p(tcf)
     else:
-        k = xav_a64_first_bit(tcrd, 0)
         lo = al_wrap((512 + al_wrap((k * 8))))
         v = al_map_get_or(tcf, lo, 0)
         if ((not al_num_eq((v & 2), 0)) or ((-16 in tcf) and al_num_eq((v & 16), 0))):
             return True
         else:
-            return xav_a64_tcf_hits_rd_p(tcf, (tcrd & al_wrap((tcrd - 1))))
+            return xav_a64_tcf_hits_hi_p(tcf, al_wrap((k + 1)), end)
+
+# True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = wildcard,
+# bits 51..58 = high slots `32..32+hi-n-1`); respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+def xav_a64_tcf_hits_rd_p(tcf: XaiIntIntMap, tcrd: int) -> bool:
+    hn = ((tcrd >> 51) & 255)
+    if (al_num_eq(tcrd, 0) or al_num_eq(al_len(tcf), 0)):
+        return None
+    elif (not al_num_eq((tcrd & 4294967296), 0)):
+        return xav_a64_tcf_has_sa_p(tcf)
+    elif ((hn > 0) and al_truthy(xav_a64_tcf_hits_hi_p(tcf, 32, al_wrap((32 + hn))))):
+        return True
+    else:
+        lo32 = (tcrd & 4294967295)
+        if al_num_eq(lo32, 0):
+            return None
+        else:
+            k = xav_a64_first_bit(lo32, 0)
+            lo = al_wrap((512 + al_wrap((k * 8))))
+            v = al_map_get_or(tcf, lo, 0)
+            if ((not al_num_eq((v & 2), 0)) or ((-16 in tcf) and al_num_eq((v & 16), 0))):
+                return True
+            else:
+                return xav_a64_tcf_hits_rd_p(tcf, (lo32 & al_wrap((lo32 - 1))))
 
 # Read the 12-bit provenance mask of GPR `r` (0..29) from packed 60-bit words `p0..p5` (5 regs per word).
 # Extract 12-bit provenance of GPR `r` (0..29) from packed 60-bit words `p0..p5` (5 lanes per word) via balanced split.
@@ -4185,17 +4212,35 @@ def xav_a64_sa_tc_rd_bit(lo: int, w: int) -> int:
         return 0
     elif (al_num_eq(w, 8) and (lo >= 512) and (lo < 768) and al_num_eq((lo & 7), 0)):
         return xav_bit((al_wrap((lo - 512)) >> 3))
+    elif (al_num_eq(w, 8) and (lo >= 768) and (lo < 2808) and al_num_eq((lo & 7), 0)):
+        return al_wrap((al_wrap(((al_wrap((lo - 512)) >> 3) - 31)) << 51))
     else:
         return 4294967296
+
+# Fold high TC extra-arg slots `k` in `[k, end)` (`lo = 512 + 8*k >= 768`) against caller TC state `tc`.
+# local
+def xav_a64_sa_tc_arg_hi(tc, k: int, end: int, acc_v: int, acc_r: int) -> tuple[int, int]:
+    if (k >= end):
+        return (acc_v, acc_r)
+    else:
+        lo = al_wrap((512 + al_wrap((k * 8))))
+        if ((not (tc is None)) and (lo in head(tc))):
+            return xav_a64_sa_tc_arg_hi(tc, al_wrap((k + 1)), end, (acc_v | (head(tc).get(lo) | tail(tc))), acc_r)
+        else:
+            return xav_a64_sa_tc_arg_hi(tc, al_wrap((k + 1)), end, (acc_v | (512 | (0 if (tc is None) else tail(tc)))), xav_a64_sa_tr_or(acc_r, al_wrap((al_wrap((k - 31)) << 51))))
 
 # Compute `(values atc pass-tcrd)` for a callee reading TC slot mask `tcrd` under caller TC state `tc`: slots
 # overwritten in `tc` pass their stored provenance (not `tc-in`), while unwritten slots pass `512` (or exact slot bit
 # `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
 def xav_a64_sa_tc_arg_for(tc, tcrd: int, acc_v: int, acc_r: int, tc_probe: int) -> tuple[int, int]:
+    hn = ((tcrd >> 51) & 255)
     if al_num_eq(tcrd, 0):
         return (acc_v, acc_r)
     elif (not al_num_eq((tcrd & 4294967296), 0)):
-        return ((acc_v | (512 | xav_a64_sa_tc_out(tc))), (acc_r | 4294967296))
+        return ((acc_v | (512 | xav_a64_sa_tc_out(tc))), xav_a64_sa_tr_or(acc_r, 4294967296))
+    elif (hn > 0):
+        av1, ar1 = xav_a64_sa_tc_arg_hi(tc, 32, al_wrap((32 + hn)), acc_v, acc_r)
+        return xav_a64_sa_tc_arg_for(tc, (tcrd & 4294967295), av1, ar1, tc_probe)
     else:
         k = xav_a64_first_bit(tcrd, 0)
         lo = al_wrap((512 + al_wrap((k * 8))))
@@ -4204,7 +4249,7 @@ def xav_a64_sa_tc_arg_for(tc, tcrd: int, acc_v: int, acc_r: int, tc_probe: int) 
         if ((not (tc is None)) and (lo in head(tc))):
             return xav_a64_sa_tc_arg_for(tc, rest, (acc_v | (head(tc).get(lo) | tail(tc))), acc_r, tc_probe)
         else:
-            return xav_a64_sa_tc_arg_for(tc, rest, (acc_v | (ib | (0 if (tc is None) else tail(tc)))), (acc_r | xav_bit(k)), tc_probe)
+            return xav_a64_sa_tc_arg_for(tc, rest, (acc_v | (ib | (0 if (tc is None) else tail(tc)))), xav_a64_sa_tr_or(acc_r, xav_bit(k)), tc_probe)
 
 # Read `(values prov rd-bit)` for TC bytes `[lo, lo + w)` under `tc`: overwritten exact slots yield their stored
 # provenance and `rd-bit = 0`, `[216, 224)` yields lazy bit 11 (`2048`), and other untouched writable slots yield `512`

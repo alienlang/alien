@@ -6145,7 +6145,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 // local
-[[nodiscard]] AlVal xa_air_r1_sbr_scan(std::vector<AlVal> blocks, std::vector<AlVal> insts, int64_t i, int64_t b, auto lm, auto um, auto idom, auto lh_m, auto vt, int64_t nb, auto taken, auto sink_m, auto csub_m, auto sunk_from, auto kept, auto chg) {
+[[nodiscard]] AlVal xa_air_r1_sbr_scan(std::vector<AlVal> blocks, std::vector<AlVal> insts, int64_t i, int64_t b, auto lm, auto um, auto idom, auto lh_m, auto vt, auto raw_m, int64_t nb, auto taken, auto sink_m, auto csub_m, auto sunk_from, auto kept, auto chg) {
   if (i < int64_t{0}) {
     return al_list(xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg);
   } else {
@@ -6163,7 +6163,12 @@ inline std::string al_string_downcase(std::string s) {
             return al_and(
               xa_air_r1_pure_sink_op_p(op),
               [&]() -> AlVal {
-                return xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt);
+                return al_and(
+                  xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt),
+                  [&]() -> AlVal {
+                    return (!(al_truthy(xa_air_r3sd_ops_in_p(xa_air_inst_args(ins), raw_m))));
+                  }
+                );
               }
             );
           }
@@ -6187,6 +6192,7 @@ inline std::string al_string_downcase(std::string s) {
         idom,
         lh_m,
         vt,
+        raw_m,
         nb,
         taken,
         al_put(sink_m, lca, al_cons(ins, al_get(sink_m, lca))),
@@ -6328,6 +6334,7 @@ inline std::string al_string_downcase(std::string s) {
         idom,
         lh_m,
         vt,
+        raw_m,
         nb,
         al_put(taken, dn2, true),
         sm2,
@@ -6347,6 +6354,7 @@ inline std::string al_string_downcase(std::string s) {
         idom,
         lh_m,
         vt,
+        raw_m,
         nb,
         taken,
         sink_m,
@@ -6360,7 +6368,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 // local
-[[nodiscard]] AlVal xa_air_r1_sbr_blks(std::vector<AlVal> blocks, auto rrpo, int64_t nb, auto lm, auto um, auto idom, auto lh_m, auto vt, auto taken, auto sink_m, auto csub_m, auto sunk_from, auto edits, auto chg) {
+[[nodiscard]] AlVal xa_air_r1_sbr_blks(std::vector<AlVal> blocks, auto rrpo, int64_t nb, auto lm, auto um, auto idom, auto lh_m, auto vt, auto raw_m, auto taken, auto sink_m, auto csub_m, auto sunk_from, auto edits, auto chg) {
   if (al_is_null(rrpo)) {
     return al_list(edits, sink_m, csub_m, chg);
   } else {
@@ -6377,6 +6385,7 @@ inline std::string al_string_downcase(std::string s) {
       idom,
       lh_m,
       vt,
+      raw_m,
       nb,
       taken,
       sink_m,
@@ -6409,6 +6418,7 @@ inline std::string al_string_downcase(std::string s) {
       idom,
       lh_m,
       vt,
+      raw_m,
       al_nth(int64_t{1}, r),
       al_nth(int64_t{2}, r),
       al_nth(int64_t{3}, r),
@@ -6437,6 +6447,7 @@ inline std::string al_string_downcase(std::string s) {
       const auto lh_m = xa_air_r1_lh_set(blocks, int64_t{0}, nb, AlMap{});
       const auto lm = xa_air_r1_lca_blks(blocks, int64_t{0}, nb, AlMap{}, idom);
       const auto um = xa_air_r1_uses_blks(blocks, int64_t{0}, nb, AlMap{});
+      const auto raw_m = xa_air_r3sd_raw_blks(rpo, blocks, vt, AlMap{});
       const auto r = xa_air_r1_sbr_blks(
         blocks,
         al_reverse(rpo),
@@ -6446,6 +6457,7 @@ inline std::string al_string_downcase(std::string s) {
         idom,
         lh_m,
         vt,
+        raw_m,
         AlMap{},
         AlMap{},
         AlMap{},

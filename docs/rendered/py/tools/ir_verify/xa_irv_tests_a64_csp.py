@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 53 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 54 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -435,6 +435,77 @@ def xav_a64_csp_pos_cases() -> list[Any]:
                 [sym("lbl"), ".Lskip"],
                 [sym("ldur-x"), 19, 29, -16],
                 [sym("ldur-x"), 25, 29, -32],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-r672-pos-tcb-store-keeps-slot-alias",
+            None,
+            xav_a64_csp_t_dump("xfn_r672p1", 2, [
+                [sym("lbl"), "xfn_r672p1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("stur-x"), 0, 29, -24],
+                [sym("ldur-x"), 1, 29, -24],
+                [sym("str-x"), 31, 28, 200],
+                [sym("tst-bm"), 1, 0, 2],
+                [sym("bcond"), "ne", ".Lskip"],
+                [sym("ldur-x"), 2, 29, -24],
+                [sym("add-i"), 19, 2, 8],
+                [sym("bl"), "rt_b_cons"],
+                [sym("lbl"), ".Lskip"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-r672-pos-movz-csel-pfix",
+            None,
+            xav_a64_csp_t_dump("xfn_r672p2", 2, [
+                [sym("lbl"), "xfn_r672p2"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("tst-bm"), 0, 0, 2],
+                [sym("movz"), 2, 0, 0],
+                [sym("csel"), 0, 0, 2, "eq"],
+                [sym("add-i"), 19, 0, 8],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-r672-pos-orrbm-tag0-gcslot",
+            None,
+            xav_a64_csp_t_dump("xfn_r672p3", 2, [
+                [sym("lbl"), "xfn_r672p3"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("orr-bm"), 16, 31, 61, 51],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
                 [sym("mov-rr"), 31, 29],
                 [sym("ldp-post"), 29, 30, 31, 2],
                 [sym("ret")]
@@ -2575,6 +2646,85 @@ def xav_a64_neg_gc_csop_cases() -> list[Any]:
         ]
     ]
 
+# R672 negative soundness pins for stack-alias kill, wrong `csel` cc after `tst-bm`, and non-tag0 `orr-bm` in GC slot.
+# local
+def xav_a64_neg_r672_cases() -> list[Any]:
+    return [
+        [
+            "a64-r672-neg-stk-store-kills-slot-alias",
+            None,
+            xav_a64_r14_v1("xfn_r672n1", 2, [
+                [sym("lbl"), "xfn_r672n1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("stur-x"), 0, 29, -24],
+                [sym("ldur-x"), 1, 29, -24],
+                [sym("movz"), 5, 5, 0],
+                [sym("stur-x"), 5, 29, -24],
+                [sym("tst-bm"), 1, 0, 2],
+                [sym("bcond"), "ne", ".Lskip"],
+                [sym("bl"), "rt_b_cons"],
+                [sym("lbl"), ".Lskip"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r672-neg-csel-wrong-cc-raw",
+            None,
+            xav_a64_r14_v1("xfn_r672n2", 2, [
+                [sym("lbl"), "xfn_r672n2"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("tst-bm"), 0, 0, 2],
+                [sym("movz"), 2, 0, 0],
+                [sym("csel"), 0, 0, 2, "ne"],
+                [sym("add-i"), 19, 0, 8],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r672-neg-orrbm-tag7-gcslot",
+            None,
+            xav_a64_csp_t_dump("xfn_r672n3", 2, [
+                [sym("lbl"), "xfn_r672n3"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("orr-bm"), 16, 31, 0, 51],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "stur-x stores the raw constant 4503599627370495 into a GC slot"
+        ]
+    ]
+
 # All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 # local
 def xav_a64_neg_csp_cases() -> list[Any]:
@@ -2588,7 +2738,10 @@ def xav_a64_neg_csp_cases() -> list[Any]:
                     xav_a64_neg_gc_r14_cases(),
                     append(
                         xav_a64_neg_gc_r14_cases_b(),
-                        append(xav_a64_neg_gc_csop_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+                        append(
+                            xav_a64_neg_gc_csop_cases(),
+                            append(xav_a64_neg_r672_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+                        )
                     )
                 )
             )

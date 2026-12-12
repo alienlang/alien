@@ -3517,8 +3517,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
       );
       return (al_if(al_truthy(l_sa), [&]() { return (sa0 | w30); }, [&]() { return sa0; }) | al_shl(al_if(al_truthy(l_hi), [&]() { return (hi0 | w30); }, [&]() { return hi0; }), int64_t{30}));
     } else if (al_eq(op, al_sym("and-bm")) &&
-      (xav_i4(ins) <= int64_t{7}) &&
-      (al_fx_add(xav_i4(ins), (al_fx_sub(int64_t{64}, xav_i3(ins)) & int64_t{63})) < int64_t{12})) {
+      (xav_i4(ins) <= int64_t{15}) &&
+      ((al_fx_add(xav_i4(ins), (al_fx_sub(int64_t{64}, xav_i3(ins)) & int64_t{63})) < int64_t{16}) ||
+        (xav_i3(ins) == int64_t{61}))) {
       return (sa0 | al_shl(hi0, int64_t{30}));
     } else {
       const auto rm = xav_a64_gpr_val_read_mask(ins);

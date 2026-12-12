@@ -2813,8 +2813,9 @@ def xav_a64_step_sa(ins: list[Any], st: list[Any], wmask: int, csa: int, xstr_b:
             )
             return (((sa0 | w30) if al_truthy(l_sa) else sa0) | al_wrap((((hi0 | w30) if al_truthy(l_hi) else hi0) << 30)))
         elif (al_eq(op, sym("and-bm")) and
-            (xav_i4(ins) <= 7) and
-            (al_wrap((xav_i4(ins) + (al_wrap((64 - xav_i3(ins))) & 63))) < 12)):
+            (xav_i4(ins) <= 15) and
+            ((al_wrap((xav_i4(ins) + (al_wrap((64 - xav_i3(ins))) & 63))) < 16) or
+                al_num_eq(xav_i3(ins), 61))):
             return (sa0 | al_wrap((hi0 << 30)))
         else:
             rm = xav_a64_gpr_val_read_mask(ins)

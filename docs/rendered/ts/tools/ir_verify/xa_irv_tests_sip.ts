@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 49 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 50 fns, 0 structs | 4 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9765,7 +9765,7 @@ export function xavA64NegR191iCases(): readonly unknown[] {
         "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
       ]
     ],
-    xavA64NegR536Cases(ltmSink)
+    append(xavA64NegR536Cases(ltmSink), xavA64NegR672SipCases())
   );
 }
 
@@ -10344,6 +10344,58 @@ export function xavA64NegR536Cases(ltmSink: readonly unknown[]): readonly unknow
   ];
 }
 
+/** R672 negative SIP fixtures: high TC slot `TCB+768` (`k=32`) exact pass-through. */
+// local
+function xavA64NegR672SipCases(): readonly unknown[] {
+  return [
+    [
+      "a64-neg-r672-hi-tc-slot-exact",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_r672tcnc",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_r672tcnc"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("adr-lbl-add"), 1n, "xstr_7", 2n],
+              [sym("str-x"), 1n, 28n, 768n],
+              [sym("bl"), "xfn_r672tcng"],
+              [sym("movz"), 0n, 7n, 0n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_r672tcng",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_r672tcng"],
+              [sym("ldr-x"), 2n, 28n, 768n],
+              [sym("movz"), 5n, 7n, 0n],
+              [sym("stur-x"), 5n, 2n, 3n],
+              [sym("movz"), 0n, 7n, 0n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng"
+    ]
+  ];
+}
+
 /** Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue. */
 export function xavA64R191hPosCases(): readonly unknown[] {
   return [
@@ -10849,6 +10901,52 @@ export function xavA64R191hPosCases(): readonly unknown[] {
               [sym("lbl"), "xfn_r581qs"],
               [sym("movz"), 5n, 7n, 0n],
               [sym("stur-x"), 5n, 0n, 3n],
+              [sym("movz"), 0n, 7n, 0n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      "a64-pos-r672-hi-tc-slot-exact",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_r672tcpc",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_r672tcpc"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("adr-lbl-add"), 1n, "xstr_7", 2n],
+              [sym("str-x"), 1n, 28n, 512n],
+              [sym("movz"), 2n, 7n, 0n],
+              [sym("str-x"), 2n, 28n, 768n],
+              [sym("bl"), "xfn_r672tcpg"],
+              [sym("movz"), 0n, 7n, 0n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_r672tcpg",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_r672tcpg"],
+              [sym("ldr-x"), 2n, 28n, 768n],
+              [sym("movz"), 5n, 7n, 0n],
+              [sym("stur-x"), 5n, 2n, 3n],
               [sym("movz"), 0n, 7n, 0n],
               [sym("ret")]
             ]

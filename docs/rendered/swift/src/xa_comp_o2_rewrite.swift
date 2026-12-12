@@ -4090,7 +4090,7 @@ private func xaAirR1SbrUserMovesP(_ insts: [Any], _ i: Int64, _ n: Int64, _ tb: 
 }
 
 /// Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
-private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ nb: Int64, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ kept: Any?, _ chg: Any?) -> Any? {
+private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ rawM: Any?, _ nb: Int64, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ kept: Any?, _ chg: Any?) -> Any? {
     if i < 0 {
         return [xaAirListToVec(kept), taken, sinkM, csubM, chg]
     } else {
@@ -4102,7 +4102,8 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
         let can = (dn != nil &&
             !(csubM.index(forKey: b) != nil) &&
             xaAirR1PureSinkOpP(op) != nil &&
-            (xaAirR1NoValArgsP(xaAirInstArgs(ins), vt)) != nil)
+            (xaAirR1NoValArgsP(xaAirInstArgs(ins), vt)) != nil &&
+            !((xaAirR3sdOpsInP(xaAirInstArgs(ins), rawM)) != nil))
         if (can != nil &&
             lca != nil &&
             !(lca == b) &&
@@ -4120,6 +4121,7 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
                 idom,
                 lhM,
                 vt,
+                rawM,
                 nb,
                 taken,
                 sinkM.merging([lca: (ins, sinkM[lca])]) { _, new in new },
@@ -4189,6 +4191,7 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
                 idom,
                 lhM,
                 vt,
+                rawM,
                 nb,
                 taken.merging([dn2: true]) { _, new in new },
                 sm2,
@@ -4208,6 +4211,7 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
                 idom,
                 lhM,
                 vt,
+                rawM,
                 nb,
                 taken,
                 sinkM,
@@ -4220,7 +4224,7 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
     }
 }
 
-private func xaAirR1SbrBlks(_ blocks: [Any], _ rrpo: Any?, _ nb: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ edits: Any?, _ chg: Any?) -> Any? {
+private func xaAirR1SbrBlks(_ blocks: [Any], _ rrpo: Any?, _ nb: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ rawM: Any?, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ edits: Any?, _ chg: Any?) -> Any? {
     if rrpo == nil {
         return [edits, sinkM, csubM, chg]
     } else {
@@ -4237,6 +4241,7 @@ private func xaAirR1SbrBlks(_ blocks: [Any], _ rrpo: Any?, _ nb: Int64, _ lm: An
             idom,
             lhM,
             vt,
+            rawM,
             nb,
             taken,
             sinkM,
@@ -4269,6 +4274,7 @@ private func xaAirR1SbrBlks(_ blocks: [Any], _ rrpo: Any?, _ nb: Int64, _ lm: An
             idom,
             lhM,
             vt,
+            rawM,
             nth(1, r),
             nth(2, r),
             nth(3, r),
@@ -4296,7 +4302,24 @@ private func xaAirOptR1SinkBrOnce(_ fn: Any?) -> Any? {
             let lhM = xaAirR1LhSet(blocks, 0, nb, [:])
             let lm = xaAirR1LcaBlks(blocks, 0, nb, [:], idom)
             let um = xaAirR1UsesBlks(blocks, 0, nb, [:])
-            let r = xaAirR1SbrBlks(blocks, reverse(rpo), nb, lm, um, idom, lhM, vt, [:], [:], [:], [:], [:], nil)
+            let rawM = xaAirR3sdRawBlks(rpo, blocks, vt, [:])
+            let r = xaAirR1SbrBlks(
+                blocks,
+                reverse(rpo),
+                nb,
+                lm,
+                um,
+                idom,
+                lhM,
+                vt,
+                rawM,
+                [:],
+                [:],
+                [:],
+                [:],
+                [:],
+                nil
+            )
             if !((nth(3, r)) != nil) {
                 return fn
             } else {

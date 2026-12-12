@@ -3027,8 +3027,9 @@ end bor al_wrap((case al_truthy(LHi) of
     false -> Hi0
 end bsl 30)));
                                 false -> case ((Op =:= 'and-bm') andalso
-                                    (xav_i4(Ins) =< 7) andalso
-                                    (al_wrap((xav_i4(Ins) + (al_wrap((64 - xav_i3(Ins))) band 63))) < 12)) of
+                                    (xav_i4(Ins) =< 15) andalso
+                                    ((al_wrap((xav_i4(Ins) + (al_wrap((64 - xav_i3(Ins))) band 63))) < 16) orelse
+                                        (xav_i3(Ins) =:= 61))) of
                                     true -> (Sa0 bor al_wrap((Hi0 bsl 30)));
                                     false -> Rm = xav_a64_gpr_val_read_mask(Ins),
                                     Nlo = case ((Rm band Sa) =:= 0) of
