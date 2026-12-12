@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 107 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1719,14 +1719,241 @@ func xaeT12eWrFix(node any, env any, smap any, tpset any) any {
 }
 
 // Shadows every variable symbol of a pattern in write-check scope `env`.
+// Extracts the keyword name `:k` of a record pattern key symbol, or nil.
+// local
+func xaeT12eKwName(x any) any {
+	if (symbolp(x) && (!(x == nil)) && (!(alEq(x, true)))) {
+		s := alStr(x)
+		if ((alLen(s) >= 2) && (alAt(s, 0) == 58)) {
+			return s
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping keys and defaults.
+func xaeT12ePatRecItems(its any, stk any) any {
+	if (!pairp(its)) {
+		return stk
+	} else {
+		it := alHead(its)
+		if (!(pairp(it) && alTruthy(xaeProperListP(it)))) {
+			return xaeT12ePatRecItems(alTail(its), stk)
+		} else {
+			n := xaeProperListLenLoop(it, 0)
+			if ((n == 1) && alTruthy(xaeT12eKwName(alHead(it)))) {
+				kw := xaeT12eKwName(alHead(it))
+				return xaeT12ePatRecItems(alTail(its), alCons(alSym(alSub(kw, 1, alLen(kw))), stk))
+			} else if (n == 2) {
+				return xaeT12ePatRecItems(alTail(its), alCons(nth(1, it), stk))
+			} else if ((n == 3) || (n == 4)) {
+				return xaeT12ePatRecItems(alTail(its), alCons(nth(2, it), stk))
+			} else {
+				return xaeT12ePatRecItems(alTail(its), stk)
+			}
+		}
+	}
+}
+
+// Collects record default expressions `("D" expr)` and type pattern annotations `("T" texpr)` from a pattern stack.
+// local
+func xaeT12ePatSlotsL(stk any, acc any) any {
+	if (!pairp(stk)) {
+		return reverse(acc)
+	} else {
+		p := alHead(stk)
+		rem := alTail(stk)
+		if (!(pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil)) && alTruthy(xaeProperListP(p)))) {
+			return xaeT12ePatSlotsL(rem, acc)
+		} else {
+			hs := stringDowncase(alStr(alHead(p)))
+			if (alEqual(hs, "quote") || alEqual(hs, "__xa_vec_lit")) {
+				return xaeT12ePatSlotsL(rem, acc)
+			} else if (alEqual(hs, ":") && (xaeProperListLenLoop(p, 0) == 3)) {
+				return xaeT12ePatSlotsL(alCons(nth(1, p), rem), alCons([]any{"T", nth(2, p)}, acc))
+			} else if alEqual(hs, "record") {
+				return xaeT12ePatSlotsRec(alTail(p), rem, acc)
+			} else {
+				return xaeT12ePatSlotsL(xaeT12PushElems(alTail(p), rem), acc)
+			}
+		}
+	}
+}
+
+// Steps through `(record ...)` items collecting default expressions and pushing nested sub-patterns for `xae-t12e-pat-slots-l`.
+// local
+func xaeT12ePatSlotsRec(its any, rem any, acc any) any {
+	if (!pairp(its)) {
+		return xaeT12ePatSlotsL(rem, acc)
+	} else {
+		it := alHead(its)
+		if (!(pairp(it) && alTruthy(xaeProperListP(it)))) {
+			return xaeT12ePatSlotsRec(alTail(its), rem, acc)
+		} else {
+			n := xaeProperListLenLoop(it, 0)
+			if (n == 4) {
+				return xaeT12ePatSlotsRec(alTail(its), rem, alCons([]any{"D", nth(3, it)}, acc))
+			} else if (n == 3) {
+				return xaeT12ePatSlotsRec(alTail(its), alCons(nth(2, it), rem), acc)
+			} else if (n == 2) {
+				return xaeT12ePatSlotsRec(alTail(its), alCons(nth(1, it), rem), acc)
+			} else {
+				return xaeT12ePatSlotsRec(alTail(its), rem, acc)
+			}
+		}
+	}
+}
+
+// Pushes record default expressions and inline type-pattern specs of `pat` onto the free-variable scan worklist under `sc`.
+func xaeT12eFvPushPatCode(pat any, sc any, smap any, stk any) any {
+	return xaeT12eFvPushSlots(xaeT12ePatSlotsL([]any{pat}, nil), sc, smap, stk)
+}
+
+// Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-fv-push-pat-code`.
+// local
+func xaeT12eFvPushSlots(slots any, sc any, smap any, stk any) any {
+	if (!pairp(slots)) {
+		return stk
+	} else {
+		s := alHead(slots)
+		return xaeT12eFvPushSlots(
+			alTail(slots),
+			sc,
+			smap,
+			func() any {
+				if alEqual(alHead(s), "D") {
+					return alCons(alCons(nth(1, s), sc), stk)
+				} else if alEqual(alHead(s), "T") {
+					return xaeT12FvPushSpec(nth(1, s), sc, smap, stk)
+				} else {
+					return stk
+				}
+			}(),
+		)
+	}
+}
+
+// Pushes record default expressions and inline type-pattern specs of `pat` onto the hygiene scan worklist under `env`.
+func xaeT12eScPushPatCode(pat any, env any, smap any, stk any) any {
+	return xaeT12eScPushSlots(xaeT12ePatSlotsL([]any{pat}, nil), env, smap, stk)
+}
+
+// Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-sc-push-pat-code`.
+// local
+func xaeT12eScPushSlots(slots any, env any, smap any, stk any) any {
+	if (!pairp(slots)) {
+		return stk
+	} else {
+		s := alHead(slots)
+		return xaeT12eScPushSlots(
+			alTail(slots),
+			env,
+			smap,
+			func() any {
+				if alEqual(alHead(s), "D") {
+					return alCons(alCons(nth(1, s), env), stk)
+				} else if alEqual(alHead(s), "T") {
+					return xaeT12ScPushSpec(nth(1, s), env, stk, smap)
+				} else {
+					return stk
+				}
+			}(),
+		)
+	}
+}
+
+// Shadows every variable bound by a pattern (handling `record` puns/sub-patterns and `(: pat T)` without shadowing defaults).
 // local
 func xaeT12eWrShadowPat(pat any, env any) any {
-	if (symbolp(pat) && (!(pat == nil))) {
-		return alPut(env, stringDowncase(alStr(pat)), alSym("shadow"))
-	} else if pairp(pat) {
-		return xaeT12eWrShadowPat(alTail(pat), xaeT12eWrShadowPat(alHead(pat), env))
-	} else {
+	return xaeT12eWrShadowStk([]any{pat}, env)
+}
+
+// Explicit-stack worker for `xae-t12e-wr-shadow-pat`.
+// local
+func xaeT12eWrShadowStk(stk any, env any) any {
+	if (!pairp(stk)) {
 		return env
+	} else if pairp(alHead(stk)) {
+		p := alHead(stk)
+		hs := func() any { if (symbolp(alHead(p)) && (!(alHead(p) == nil))) { return stringDowncase(alStr(alHead(p))) }; return "" }()
+		if (alEqual(hs, "quote") || alEqual(hs, "__xa_vec_lit")) {
+			return xaeT12eWrShadowStk(alTail(stk), env)
+		} else if alEqual(hs, "record") {
+			return xaeT12eWrShadowStk(xaeT12ePatRecItems(alTail(p), alTail(stk)), env)
+		} else if (alEqual(hs, ":") && alTruthy(xaeProperListP(p)) && (xaeProperListLenLoop(p, 0) == 3)) {
+			return xaeT12eWrShadowStk(alCons(nth(1, p), alTail(stk)), env)
+		} else {
+			return xaeT12eWrShadowStk(alCons(alHead(p), alCons(alTail(p), alTail(stk))), env)
+		}
+	} else if (symbolp(alHead(stk)) && (!(alHead(stk) == nil))) {
+		return xaeT12eWrShadowStk(alTail(stk), alPut(env, stringDowncase(alStr(alHead(stk))), alSym("shadow")))
+	} else {
+		return xaeT12eWrShadowStk(alTail(stk), env)
+	}
+}
+
+// Rewrites record default expressions inside a pattern under outer scope `env`.
+// local
+func xaeT12eWrPat(pat any, env any, smap any, tpset any) any {
+	if (!(pairp(pat) && symbolp(alHead(pat)) && (!(alHead(pat) == nil)) && alTruthy(xaeProperListP(pat)))) {
+		return pat
+	} else {
+		hs := stringDowncase(alStr(alHead(pat)))
+		if (alEqual(hs, "quote") || alEqual(hs, "__xa_vec_lit")) {
+			return pat
+		} else if alEqual(hs, "record") {
+			return alCons(alHead(pat), xaeT12eWrPatRec(alTail(pat), env, smap, tpset, nil))
+		} else if (alEqual(hs, ":") && (xaeProperListLenLoop(pat, 0) == 3)) {
+			return []any{alHead(pat), xaeT12eWrPat(nth(1, pat), env, smap, tpset), nth(2, pat)}
+		} else {
+			return alCons(alHead(pat), xaeT12eWrPatList(alTail(pat), env, smap, tpset, nil))
+		}
+	}
+}
+
+// Rewrites sub-patterns of a compound pattern for `xae-t12e-wr-pat`.
+// local
+func xaeT12eWrPatList(ps any, env any, smap any, tpset any, acc any) any {
+	if (!pairp(ps)) {
+		return xaeRevOnto(acc, ps)
+	} else {
+		return xaeT12eWrPatList(
+			alTail(ps),
+			env,
+			smap,
+			tpset,
+			alCons(xaeT12eWrPat(alHead(ps), env, smap, tpset), acc),
+		)
+	}
+}
+
+// Rewrites record field items inside a pattern, applying write-checks to `(:k :opt b dflt)` default expressions.
+// local
+func xaeT12eWrPatRec(its any, env any, smap any, tpset any, acc any) any {
+	if (!pairp(its)) {
+		return xaeRevOnto(acc, its)
+	} else {
+		it := alHead(its)
+		if (!(pairp(it) && alTruthy(xaeProperListP(it)))) {
+			return xaeT12eWrPatRec(alTail(its), env, smap, tpset, alCons(it, acc))
+		} else {
+			n := xaeProperListLenLoop(it, 0)
+			nit := func() any {
+				if (n == 4) {
+					return []any{nth(0, it), nth(1, it), nth(2, it), xaeT12eWrExpr(nth(3, it), env, smap, tpset)}
+				} else if (n == 3) {
+					return []any{nth(0, it), nth(1, it), xaeT12eWrPat(nth(2, it), env, smap, tpset)}
+				} else if (n == 2) {
+					return []any{nth(0, it), xaeT12eWrPat(nth(1, it), env, smap, tpset)}
+				} else {
+					return it
+				}
+			}()
+			return xaeT12eWrPatRec(alTail(its), env, smap, tpset, alCons(nit, acc))
+		}
 	}
 }
 
@@ -1787,7 +2014,7 @@ func xaeT12eWrCond(cls any, env any, smap any, tpset any, acc any) any {
 	}
 }
 
-// Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+// Rewrites `case`/`match`/`recv-match` clauses, rewriting record pattern defaults and shadowing pattern vars when `pat-p`.
 // local
 func xaeT12eWrCls(cls any, env any, patP bool, smap any, tpset any, acc any) any {
 	if (!pairp(cls)) {
@@ -1795,6 +2022,7 @@ func xaeT12eWrCls(cls any, env any, patP bool, smap any, tpset any, acc any) any
 	} else {
 		cl := alHead(cls)
 		if pairp(cl) {
+			npat := func() any { if alTruthy(patP) { return xaeT12eWrPat(alHead(cl), env, smap, tpset) }; return alHead(cl) }()
 			cenv := func() any { if alTruthy(patP) { return xaeT12eWrShadowPat(alHead(cl), env) }; return env }()
 			return xaeT12eWrCls(
 				alTail(cls),
@@ -1802,7 +2030,7 @@ func xaeT12eWrCls(cls any, env any, patP bool, smap any, tpset any, acc any) any
 				patP,
 				smap,
 				tpset,
-				alCons(alCons(alHead(cl), xaeT12eWrExprs(alTail(cl), cenv, smap, tpset, nil)), acc),
+				alCons(alCons(npat, xaeT12eWrExprs(alTail(cl), cenv, smap, tpset, nil)), acc),
 			)
 		} else {
 			return xaeT12eWrCls(alTail(cls), env, patP, smap, tpset, alCons(cl, acc))
@@ -1888,22 +2116,23 @@ func xaeT12eWrExpr(e any, env any, smap any, tpset any) any {
 			pairp(args) &&
 			pairp(alTail(args)) &&
 			pairp(alTail(alTail(args)))) {
+			npat := xaeT12eWrPat(alHead(args), env, smap, tpset)
 			benv := xaeT12eWrShadowPat(alHead(args), env)
 			ne := xaeT12eWrExpr(alHead(alTail(args)), env, smap, tpset)
 			if alEqual(hs, "if-match") {
 				if pairp(alTail(alTail(alTail(args)))) {
 					return []any{
 						hd,
-						alHead(args),
+						npat,
 						ne,
 						xaeT12eWrExpr(nth(2, args), benv, smap, tpset),
 						xaeT12eWrExpr(nth(3, args), env, smap, tpset),
 					}
 				} else {
-					return []any{hd, alHead(args), ne, xaeT12eWrExpr(nth(2, args), benv, smap, tpset)}
+					return []any{hd, npat, ne, xaeT12eWrExpr(nth(2, args), benv, smap, tpset)}
 				}
 			} else {
-				return alCons(hd, alCons(alHead(args), alCons(ne, xaeT12eWrExprs(alTail(alTail(args)), benv, smap, tpset, nil))))
+				return alCons(hd, alCons(npat, alCons(ne, xaeT12eWrExprs(alTail(alTail(args)), benv, smap, tpset, nil))))
 			}
 		} else {
 			return xaeT12eWrFix(xaeT12eWrExprs(e, env, smap, tpset, nil), env, smap, tpset)

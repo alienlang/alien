@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 249 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 254 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -418,6 +418,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_ref_fv_push_bnd_specs(auto bs, auto sc, auto seq, auto tn, auto stk);
 [[nodiscard]] AlVal xa_ref_fv_push_var_specs(auto vs, auto sc, auto tn, auto stk);
 [[nodiscard]] AlVal xa_ref_fv_push_param_refs(auto ps, auto sc, auto tn, auto stk);
+[[nodiscard]] AlVal xa_ref_fv_push_pat_code(auto pat, auto sc, auto tn, auto stk);
 [[nodiscard]] AlVal xa_ref_fv_push_clauses(auto cls, auto sc, auto mode, auto tn, auto stk);
 [[nodiscard]] AlVal xa_ref_recv_after_p(auto c0);
 [[nodiscard]] AlVal xa_ref_clause_binds(auto pat, auto tn, auto sc);
@@ -471,6 +472,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_ref_hy_push_list(auto xs, auto env, auto stk);
 [[nodiscard]] AlVal xa_ref_hy_push_inits(auto bs, auto env, auto stk);
 [[nodiscard]] AlVal xa_ref_hy_push_seq(auto bs, auto env, auto body, auto stk);
+[[nodiscard]] AlVal xa_ref_hy_push_pat_code(auto pat, auto env, auto tn, auto stk);
 [[nodiscard]] AlVal xa_ref_hy_push_cls(auto cls, auto env, auto tn, auto stk);
 [[nodiscard]] AlVal xa_ref_hy_push_case(auto cls, auto env, auto stk);
 [[nodiscard]] AlVal xa_ref_unwrap_opt(auto rawt, auto depth);
@@ -833,6 +835,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "mv-let",
     "if-some",
     "when-some",
+    "if-match",
+    "when-match",
     "case",
     "match",
     "recv-match",
@@ -1131,6 +1135,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         xa_ref_fv_push_body(then_es, snsc, xa_ref_fv_push_body(else_es, sc, rem))
       )
     );
+  } else if (al_equal(hs, "if-match") || al_equal(hs, "when-match")) {
+    const auto pat = xa_nth_safe(int64_t{1}, e);
+    const auto scrut = xa_nth_safe(int64_t{2}, e);
+    const auto rest = xa_ref_tail(int64_t{3}, e);
+    const auto psc = xa_ref_clause_binds(pat, tn, sc);
+    const auto then_es = [&]() -> AlVal {
+      if (al_equal(hs, "if-match")) {
+        if (al_is_pair(rest)) {
+          return al_list(al_head(rest));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return rest;
+      }
+    }();
+    const auto else_es = al_if((al_equal(hs, "if-match") && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+    return xa_ref_fv_push_pat_code(
+      pat,
+      sc,
+      tn,
+      al_cons(al_cons(scrut, sc), xa_ref_fv_push_body(then_es, psc, xa_ref_fv_push_body(else_es, sc, rem)))
+    );
   } else if (al_equal(hs, "bind") || al_equal(hs, "mv-let")) {
     return xa_ref_fv_push_var_specs(
       bs,
@@ -1310,9 +1337,69 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+[[nodiscard]] AlVal xa_ref_fv_push_pat_slots(auto slots, auto sc, auto tn, auto stk) {
+  if (al_is_null(slots)) {
+    return stk;
+  } else {
+    const auto s = al_head(slots);
+    return xa_ref_fv_push_pat_slots(
+      al_tail(slots),
+      sc,
+      tn,
+      [&]() -> AlVal {
+        if (al_equal(al_head(s), "D")) {
+          return al_cons(al_cons(al_nth(int64_t{1}, s), sc), stk);
+        } else if (al_equal(al_head(s), "T")) {
+          return xa_ref_fv_push_spec(al_nth(int64_t{1}, s), sc, tn, stk);
+        } else {
+          return stk;
+        }
+      }()
+    );
+  }
+}
+
+/// Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+[[nodiscard]] AlVal xa_ref_fv_push_pat_code(auto pat, auto sc, auto tn, auto stk) {
+  if (al_is_null(xa_mpat_pslots_p(pat))) {
+    return stk;
+  } else {
+    return xa_ref_fv_push_pat_slots(xa_mpat_pslots(pat), sc, tn, stk);
+  }
+}
+
+/// Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping
+/// `&open`, keyword keys, `:opt` markers, and default expressions.
+[[nodiscard]] AlVal xa_ref_fv_push_rec_items(auto its, auto stk) {
+  if (al_is_null(al_is_pair(its))) {
+    return stk;
+  } else {
+    const auto it = al_head(its);
+    if (al_is_null(al_is_pair(it)) || al_is_null(xa_proper_list_p(it))) {
+      return xa_ref_fv_push_rec_items(al_tail(its), stk);
+    } else {
+      const auto n = xa_list_len(it);
+      if (al_equal(n, int64_t{1}) && al_truthy(xa_rec_kw_name(al_head(it)))) {
+        const auto kw = xa_rec_kw_name(al_head(it));
+        return xa_ref_fv_push_rec_items(
+          al_tail(its),
+          al_cons(al_sym(al_sub(kw, int64_t{1}, al_len(kw))), stk)
+        );
+      } else if (al_equal(n, int64_t{2})) {
+        return xa_ref_fv_push_rec_items(al_tail(its), al_cons(al_nth(int64_t{1}, it), stk));
+      } else if (al_equal(n, int64_t{3}) || al_equal(n, int64_t{4})) {
+        return xa_ref_fv_push_rec_items(al_tail(its), al_cons(al_nth(int64_t{2}, it), stk));
+      } else {
+        return xa_ref_fv_push_rec_items(al_tail(its), stk);
+      }
+    }
+  }
+}
+
 /// Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
-/// `match` / `recv-match` (2: guard and body under the scope extended with the variables the clause pattern binds; an
-/// `(:after ms)` clause binds nothing) clauses.
+/// `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
+/// the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
 [[nodiscard]] AlVal xa_ref_fv_push_clauses(auto cls, auto sc, auto mode, auto tn, auto stk) {
   if (al_is_null(al_is_pair(cls))) {
     return stk;
@@ -1362,10 +1449,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       sc,
       mode,
       tn,
-      xa_ref_fv_push_body(
-        al_tail(al_head(cls)),
-        xa_ref_clause_binds(al_head(al_head(cls)), tn, sc),
-        stk
+      xa_ref_fv_push_pat_code(
+        al_head(al_head(cls)),
+        sc,
+        tn,
+        xa_ref_fv_push_body(
+          al_tail(al_head(cls)),
+          xa_ref_clause_binds(al_head(al_head(cls)), tn, sc),
+          stk
+        )
       )
     );
   }
@@ -1387,17 +1479,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds the variables a `match` pattern binds to the scope set, modelling `xa-mac-pat-flat-vars-loop`: a quoted or
-/// vector-literal datum binds nothing, a list pattern binds only in its arguments (its head names a constructor,
-/// `or`, `cons`, `list` or `vec`), and a bare symbol binds unless it is `_`, `t`, `nil`, a qualified name or an ADT
-/// variant. Counting every symbol as bound let `'y` or a nullary `Y` pattern hide a free `y` in the arm body.
+/// vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
+/// `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
+/// unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
 [[nodiscard]] AlVal xa_ref_fv_pat_names(auto stk, auto tn, auto sc) {
   if (al_is_null(stk)) {
     return sc;
   } else if (al_is_pair(al_head(stk))) {
     const auto p = al_head(stk);
-    if (al_is_null(al_is_sym(al_head(p))) ||
-      al_truthy(xa_str_in(xa_ref_low(al_head(p)), "quote", "__xa_vec_lit"))) {
+    const auto hn = al_if(al_is_sym(al_head(p)), [&]() { return xa_ref_low(al_head(p)); }, [&]() { return ""; });
+    if (al_equal(hn, "") || al_truthy(xa_str_in(hn, "quote", "__xa_vec_lit"))) {
       return xa_ref_fv_pat_names(al_tail(stk), tn, sc);
+    } else if (al_equal(hn, "record")) {
+      return xa_ref_fv_pat_names(xa_ref_fv_push_rec_items(al_tail(p), al_tail(stk)), tn, sc);
+    } else if (al_equal(hn, ":") &&
+      al_truthy(xa_proper_list_p(p)) &&
+      al_equal(xa_list_len(p), int64_t{3})) {
+      return xa_ref_fv_pat_names(al_cons(al_nth(int64_t{1}, p), al_tail(stk)), tn, sc);
     } else {
       return xa_ref_fv_pat_names(xa_ref_push_elems(al_tail(p), al_tail(stk)), tn, sc);
     }
@@ -1408,8 +1506,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, no qualified constructor name, and no
-/// variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
+/// True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, not a keyword, no qualified constructor
+/// name, and no variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
 [[nodiscard]] AlVal xa_ref_pat_var_p(auto x, auto tn) {
   return al_and(
     al_is_sym(x),
@@ -1423,6 +1521,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               return [&]() -> AlVal {
                 const auto s = xa_ref_low(x);
                 return ((!(al_truthy(xa_str_in(s, "_", "t", "nil")))) &&
+                  ((al_len(s) == int64_t{0}) || (!(al_equal(al_at_c<0>(s), int64_t{58})))) &&
                   (al_string_find(s, "/", int64_t{0}) < int64_t{0}) &&
                   al_is_null(xa_sb_has_p(al_cat("__data_var:", s), tn)));
               }();
@@ -2451,6 +2550,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       tn,
       al_cons(al_cons(xa_nth_safe(int64_t{2}, x), env), xa_ref_hy_push_list(xa_ref_tail(int64_t{3}, x), benv, stk))
     );
+  } else if (al_truthy(xa_str_in(hs, "if-match", "when-match"))) {
+    const auto pat = xa_nth_safe(int64_t{1}, x);
+    const auto scrut = xa_nth_safe(int64_t{2}, x);
+    const auto rest = xa_ref_tail(int64_t{3}, x);
+    const auto penv = al_cons(xa_ref_clause_binds(pat, tn, al_head(env)), al_tail(env));
+    const auto then_es = [&]() -> AlVal {
+      if (al_equal(hs, "if-match")) {
+        if (al_is_pair(rest)) {
+          return al_list(al_head(rest));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return rest;
+      }
+    }();
+    const auto else_es = al_if((al_equal(hs, "if-match") && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+    return xa_ref_hy_push_pat_code(
+      pat,
+      env,
+      tn,
+      al_cons(al_cons(scrut, env), xa_ref_hy_push_list(then_es, penv, xa_ref_hy_push_list(else_es, env, stk)))
+    );
   } else if (al_equal(hs, "match")) {
     return al_cons(al_cons(xa_nth_safe(int64_t{1}, x), env), xa_ref_hy_push_cls(xa_ref_tail(int64_t{2}, x), env, tn, stk));
   } else if (al_equal(hs, "recv-match")) {
@@ -2975,8 +3097,40 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Pushes `match` / `recv-match` clauses: a guard and body under the variables the pattern binds, an `(:after ms)`
-/// timeout clause under the outer scope. The pattern itself is data.
+/// Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+[[nodiscard]] AlVal xa_ref_hy_push_pat_slots(auto slots, auto env, auto tn, auto stk) {
+  if (al_is_null(slots)) {
+    return stk;
+  } else {
+    const auto s = al_head(slots);
+    return xa_ref_hy_push_pat_slots(
+      al_tail(slots),
+      env,
+      tn,
+      [&]() -> AlVal {
+        if (al_equal(al_head(s), "D")) {
+          return al_cons(al_cons(al_nth(int64_t{1}, s), env), stk);
+        } else if (al_equal(al_head(s), "T")) {
+          return xa_ref_hy_push_spec(al_nth(int64_t{1}, s), env, tn, stk);
+        } else {
+          return stk;
+        }
+      }()
+    );
+  }
+}
+
+/// Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+[[nodiscard]] AlVal xa_ref_hy_push_pat_code(auto pat, auto env, auto tn, auto stk) {
+  if (al_is_null(xa_mpat_pslots_p(pat))) {
+    return stk;
+  } else {
+    return xa_ref_hy_push_pat_slots(xa_mpat_pslots(pat), env, tn, stk);
+  }
+}
+
+/// Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
+/// the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
 [[nodiscard]] AlVal xa_ref_hy_push_cls(auto cls, auto env, auto tn, auto stk) {
   if (al_is_null(al_is_pair(cls))) {
     return stk;
@@ -2989,10 +3143,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_tail(cls),
       env,
       tn,
-      xa_ref_hy_push_list(
-        al_tail(al_head(cls)),
-        al_cons(xa_ref_clause_binds(al_head(al_head(cls)), tn, al_head(env)), al_tail(env)),
-        stk
+      xa_ref_hy_push_pat_code(
+        al_head(al_head(cls)),
+        env,
+        tn,
+        xa_ref_hy_push_list(
+          al_tail(al_head(cls)),
+          al_cons(xa_ref_clause_binds(al_head(al_head(cls)), tn, al_head(env)), al_tail(env)),
+          stk
+        )
       )
     );
   }

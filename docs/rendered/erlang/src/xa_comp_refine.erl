@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 249 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 254 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_push_elems/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_alias_parts_decl/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_first_hit/2, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_list/3, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_cls/4, xa_ref_hy_push_case/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_promote_fields/4, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_rw_some_bnds/7, xa_ref_rw_some_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_set_union/2, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
+-export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_pat_slots/4, xa_ref_fv_push_pat_code/4, xa_ref_fv_push_rec_items/2, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_push_elems/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_alias_parts_decl/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_first_hit/2, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_list/3, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_pat_slots/4, xa_ref_hy_push_pat_code/4, xa_ref_hy_push_cls/4, xa_ref_hy_push_case/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_promote_fields/4, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_rw_some_bnds/7, xa_ref_rw_some_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_set_union/2, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
 
 %% Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
 xa_ref_low(X) ->
@@ -286,6 +286,8 @@ xa_ref_fv_binder_head_p(S) ->
         "mv-let",
         "if-some",
         "when-some",
+        "if-match",
+        "when-match",
         "case",
         "match",
         "recv-match",
@@ -562,20 +564,44 @@ xa_ref_fv_push_binder(E, Sc, Tn, Rem) ->
                             xa_ref_fv_push_body(ThenEs, Snsc, xa_ref_fv_push_body(ElseEs, Sc, Rem))
                         )
                     );
-                    false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
-                        true -> xa_ref_fv_push_var_specs(
-                            Bs,
-                            Nsc,
+                    false -> case ((Hs =:= "if-match") orelse (Hs =:= "when-match")) of
+                        true -> Pat = xa_nth_safe(1, E),
+                        Scrut = xa_nth_safe(2, E),
+                        Rest_1 = xa_ref_tail(3, E),
+                        Psc = xa_ref_clause_binds(Pat, Tn, Sc),
+                        ThenEs_1 = case (Hs =:= "if-match") of
+                            true ->
+                                case (is_list(Rest_1) andalso Rest_1 =/= []) of
+                                    true -> [al_car(Rest_1)];
+                                    false -> nil
+                                end;
+                            false -> Rest_1
+                        end,
+                        ElseEs_1 = case ((Hs =:= "if-match") andalso (is_list(Rest_1) andalso Rest_1 =/= [])) of
+                            true -> al_cdr(Rest_1);
+                            false -> nil
+                        end,
+                        xa_ref_fv_push_pat_code(
+                            Pat,
+                            Sc,
                             Tn,
-                            al_cons(al_cons(xa_nth_safe(2, E), Sc), xa_ref_fv_push_body(al_cdr(al_cdr(al_cdr(E))), Nsc, Rem))
+                            al_cons(al_cons(Scrut, Sc), xa_ref_fv_push_body(ThenEs_1, Psc, xa_ref_fv_push_body(ElseEs_1, Sc, Rem)))
                         );
-                        false -> case (Hs =:= "cond") of
-                            true -> xa_ref_fv_push_clauses(al_cdr(E), Sc, 0, Tn, Rem);
-                            false -> case (Hs =:= "case") of
-                                true -> al_cons(al_cons(Bs, Sc), xa_ref_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 1, Tn, Rem));
-                                false -> case (Hs =:= "recv-match") of
-                                    true -> xa_ref_fv_push_clauses(al_cdr(E), Sc, 2, Tn, Rem);
-                                    false -> al_cons(al_cons(Bs, Sc), xa_ref_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 2, Tn, Rem))
+                        false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
+                            true -> xa_ref_fv_push_var_specs(
+                                Bs,
+                                Nsc,
+                                Tn,
+                                al_cons(al_cons(xa_nth_safe(2, E), Sc), xa_ref_fv_push_body(al_cdr(al_cdr(al_cdr(E))), Nsc, Rem))
+                            );
+                            false -> case (Hs =:= "cond") of
+                                true -> xa_ref_fv_push_clauses(al_cdr(E), Sc, 0, Tn, Rem);
+                                false -> case (Hs =:= "case") of
+                                    true -> al_cons(al_cons(Bs, Sc), xa_ref_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 1, Tn, Rem));
+                                    false -> case (Hs =:= "recv-match") of
+                                        true -> xa_ref_fv_push_clauses(al_cdr(E), Sc, 2, Tn, Rem);
+                                        false -> al_cons(al_cons(Bs, Sc), xa_ref_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 2, Tn, Rem))
+                                    end
                                 end
                             end
                         end
@@ -739,9 +765,61 @@ xa_ref_fv_push_param_refs(Ps, Sc, Tn, Stk) ->
         end
     end.
 
+%% Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+xa_ref_fv_push_pat_slots(Slots, Sc, Tn, Stk) ->
+    case (Slots =:= nil orelse Slots =:= []) of
+        true -> Stk;
+        false ->
+            S = al_car(Slots),
+            xa_ref_fv_push_pat_slots(
+                al_cdr(Slots),
+                Sc,
+                Tn,
+                case (al_car(S) =:= "D") of
+                    true -> al_cons(al_cons(al_nth(1, S), Sc), Stk);
+                    false -> case (al_car(S) =:= "T") of
+                        true -> xa_ref_fv_push_spec(al_nth(1, S), Sc, Tn, Stk);
+                        false -> Stk
+                    end
+                end
+            )
+    end.
+
+%% Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+xa_ref_fv_push_pat_code(Pat, Sc, Tn, Stk) ->
+    case al_null(xa_mpat_pslots_p(Pat)) of
+        true -> Stk;
+        false -> xa_ref_fv_push_pat_slots(xa_mpat_pslots(Pat), Sc, Tn, Stk)
+    end.
+
+%% Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping
+%% `&open`, keyword keys, `:opt` markers, and default expressions.
+xa_ref_fv_push_rec_items(Its, Stk) ->
+    case al_null((is_list(Its) andalso Its =/= [])) of
+        true -> Stk;
+        false ->
+            It = al_car(Its),
+            case (al_null((is_list(It) andalso It =/= [])) orelse al_null(xa_proper_list_p(It))) of
+                true -> xa_ref_fv_push_rec_items(al_cdr(Its), Stk);
+                false ->
+                    N = xa_list_len(It),
+                    case ((N =:= 1) andalso al_truthy(xa_rec_kw_name(al_car(It)))) of
+                        true -> Kw = xa_rec_kw_name(al_car(It)),
+                        xa_ref_fv_push_rec_items(al_cdr(Its), al_cons(al_sym(al_sub(Kw, 1, al_len(Kw))), Stk));
+                        false -> case (N =:= 2) of
+                            true -> xa_ref_fv_push_rec_items(al_cdr(Its), al_cons(al_nth(1, It), Stk));
+                            false -> case ((N =:= 3) orelse (N =:= 4)) of
+                                true -> xa_ref_fv_push_rec_items(al_cdr(Its), al_cons(al_nth(2, It), Stk));
+                                false -> xa_ref_fv_push_rec_items(al_cdr(Its), Stk)
+                            end
+                        end
+                    end
+            end
+    end.
+
 %% Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
-%% `match` / `recv-match` (2: guard and body under the scope extended with the variables the clause pattern binds; an
-%% `(:after ms)` clause binds nothing) clauses.
+%% `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
+%% the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
 xa_ref_fv_push_clauses(Cls, Sc, Mode, Tn, Stk) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -781,7 +859,12 @@ xa_ref_fv_push_clauses(Cls, Sc, Mode, Tn, Stk) ->
                             Sc,
                             Mode,
                             Tn,
-                            xa_ref_fv_push_body(al_cdr(al_car(Cls)), xa_ref_clause_binds(al_car(al_car(Cls)), Tn, Sc), Stk)
+                            xa_ref_fv_push_pat_code(
+                                al_car(al_car(Cls)),
+                                Sc,
+                                Tn,
+                                xa_ref_fv_push_body(al_cdr(al_car(Cls)), xa_ref_clause_binds(al_car(al_car(Cls)), Tn, Sc), Stk)
+                            )
                         )
                     end
                 end
@@ -804,18 +887,27 @@ xa_ref_clause_binds(Pat, Tn, Sc) ->
     end.
 
 %% Adds the variables a `match` pattern binds to the scope set, modelling `xa-mac-pat-flat-vars-loop`: a quoted or
-%% vector-literal datum binds nothing, a list pattern binds only in its arguments (its head names a constructor,
-%% `or`, `cons`, `list` or `vec`), and a bare symbol binds unless it is `_`, `t`, `nil`, a qualified name or an ADT
-%% variant. Counting every symbol as bound let `'y` or a nullary `Y` pattern hide a free `y` in the arm body.
+%% vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
+%% `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
+%% unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
 xa_ref_fv_pat_names(Stk, Tn, Sc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Sc;
         false -> case al_pairp(al_car(Stk)) of
             true -> P = al_car(Stk),
-            case (al_null(is_atom(al_car(P))) orelse
-                al_truthy(xa_str_in(xa_ref_low(al_car(P)), "quote", "__xa_vec_lit"))) of
+            Hn = case is_atom(al_car(P)) of
+                true -> xa_ref_low(al_car(P));
+                false -> ""
+            end,
+            case ((Hn =:= "") orelse al_truthy(xa_str_in(Hn, "quote", "__xa_vec_lit"))) of
                 true -> xa_ref_fv_pat_names(al_cdr(Stk), Tn, Sc);
-                false -> xa_ref_fv_pat_names(xa_ref_push_elems(al_cdr(P), al_cdr(Stk)), Tn, Sc)
+                false -> case (Hn =:= "record") of
+                    true -> xa_ref_fv_pat_names(xa_ref_fv_push_rec_items(al_cdr(P), al_cdr(Stk)), Tn, Sc);
+                    false -> case ((Hn =:= ":") andalso al_truthy(xa_proper_list_p(P)) andalso (xa_list_len(P) =:= 3)) of
+                        true -> xa_ref_fv_pat_names(al_cons(al_nth(1, P), al_cdr(Stk)), Tn, Sc);
+                        false -> xa_ref_fv_pat_names(xa_ref_push_elems(al_cdr(P), al_cdr(Stk)), Tn, Sc)
+                    end
+                end
             end;
             false -> case al_truthy(xa_ref_pat_var_p(al_car(Stk), Tn)) of
                 true -> xa_ref_fv_pat_names(al_cdr(Stk), Tn, xa_avl_put(xa_ref_low(al_car(Stk)), true, Sc));
@@ -824,8 +916,8 @@ xa_ref_fv_pat_names(Stk, Tn, Sc) ->
         end
     end.
 
-%% True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, no qualified constructor name, and no
-%% variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
+%% True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, not a keyword, no qualified constructor
+%% name, and no variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
 xa_ref_pat_var_p(X, Tn) ->
     case is_atom(X) of
         true ->
@@ -836,6 +928,7 @@ xa_ref_pat_var_p(X, Tn) ->
                             begin
                                 S = xa_ref_low(X),
                                 ((not al_truthy(xa_str_in(S, "_", "t", "nil"))) andalso
+                                    ((al_len(S) == 0) orelse (not (al_at(S, 0) =:= 58))) andalso
                                     (string_find(S, "/", 0) < 0) andalso
                                     al_null(xa_sb_has_p(("__data_var:" ++ S), Tn)))
                             end;
@@ -1677,13 +1770,37 @@ xa_ref_hy_push(X, Hs, Env, Tn, Stk) ->
                             Tn,
                             al_cons(al_cons(xa_nth_safe(2, X), Env), xa_ref_hy_push_list(xa_ref_tail(3, X), Benv, Stk))
                         );
-                        false -> case (Hs =:= "match") of
-                            true -> al_cons(al_cons(xa_nth_safe(1, X), Env), xa_ref_hy_push_cls(xa_ref_tail(2, X), Env, Tn, Stk));
-                            false -> case (Hs =:= "recv-match") of
-                                true -> xa_ref_hy_push_cls(al_cdr(X), Env, Tn, Stk);
-                                false -> case (Hs =:= "case") of
-                                    true -> al_cons(al_cons(xa_nth_safe(1, X), Env), xa_ref_hy_push_case(xa_ref_tail(2, X), Env, Stk));
-                                    false -> xa_ref_hy_push_list(X, Env, Stk)
+                        false -> case al_truthy(xa_str_in(Hs, "if-match", "when-match")) of
+                            true -> Pat = xa_nth_safe(1, X),
+                            Scrut = xa_nth_safe(2, X),
+                            Rest_1 = xa_ref_tail(3, X),
+                            Penv = al_cons(xa_ref_clause_binds(Pat, Tn, al_car(Env)), al_cdr(Env)),
+                            ThenEs_1 = case (Hs =:= "if-match") of
+                                true ->
+                                    case (is_list(Rest_1) andalso Rest_1 =/= []) of
+                                        true -> [al_car(Rest_1)];
+                                        false -> nil
+                                    end;
+                                false -> Rest_1
+                            end,
+                            ElseEs_1 = case ((Hs =:= "if-match") andalso (is_list(Rest_1) andalso Rest_1 =/= [])) of
+                                true -> al_cdr(Rest_1);
+                                false -> nil
+                            end,
+                            xa_ref_hy_push_pat_code(
+                                Pat,
+                                Env,
+                                Tn,
+                                al_cons(al_cons(Scrut, Env), xa_ref_hy_push_list(ThenEs_1, Penv, xa_ref_hy_push_list(ElseEs_1, Env, Stk)))
+                            );
+                            false -> case (Hs =:= "match") of
+                                true -> al_cons(al_cons(xa_nth_safe(1, X), Env), xa_ref_hy_push_cls(xa_ref_tail(2, X), Env, Tn, Stk));
+                                false -> case (Hs =:= "recv-match") of
+                                    true -> xa_ref_hy_push_cls(al_cdr(X), Env, Tn, Stk);
+                                    false -> case (Hs =:= "case") of
+                                        true -> al_cons(al_cons(xa_nth_safe(1, X), Env), xa_ref_hy_push_case(xa_ref_tail(2, X), Env, Stk));
+                                        false -> xa_ref_hy_push_list(X, Env, Stk)
+                                    end
                                 end
                             end
                         end
@@ -2143,8 +2260,35 @@ xa_ref_hy_push_seq(Bs, Env, Body, Stk) ->
             )
     end.
 
-%% Pushes `match` / `recv-match` clauses: a guard and body under the variables the pattern binds, an `(:after ms)`
-%% timeout clause under the outer scope. The pattern itself is data.
+%% Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+xa_ref_hy_push_pat_slots(Slots, Env, Tn, Stk) ->
+    case (Slots =:= nil orelse Slots =:= []) of
+        true -> Stk;
+        false ->
+            S = al_car(Slots),
+            xa_ref_hy_push_pat_slots(
+                al_cdr(Slots),
+                Env,
+                Tn,
+                case (al_car(S) =:= "D") of
+                    true -> al_cons(al_cons(al_nth(1, S), Env), Stk);
+                    false -> case (al_car(S) =:= "T") of
+                        true -> xa_ref_hy_push_spec(al_nth(1, S), Env, Tn, Stk);
+                        false -> Stk
+                    end
+                end
+            )
+    end.
+
+%% Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+xa_ref_hy_push_pat_code(Pat, Env, Tn, Stk) ->
+    case al_null(xa_mpat_pslots_p(Pat)) of
+        true -> Stk;
+        false -> xa_ref_hy_push_pat_slots(xa_mpat_pslots(Pat), Env, Tn, Stk)
+    end.
+
+%% Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
+%% the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
 xa_ref_hy_push_cls(Cls, Env, Tn, Stk) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -2156,10 +2300,15 @@ xa_ref_hy_push_cls(Cls, Env, Tn, Stk) ->
                     al_cdr(Cls),
                     Env,
                     Tn,
-                    xa_ref_hy_push_list(
-                        al_cdr(al_car(Cls)),
-                        al_cons(xa_ref_clause_binds(al_car(al_car(Cls)), Tn, al_car(Env)), al_cdr(Env)),
-                        Stk
+                    xa_ref_hy_push_pat_code(
+                        al_car(al_car(Cls)),
+                        Env,
+                        Tn,
+                        xa_ref_hy_push_list(
+                            al_cdr(al_car(Cls)),
+                            al_cons(xa_ref_clause_binds(al_car(al_car(Cls)), Tn, al_car(Env)), al_cdr(Env)),
+                            Stk
+                        )
                     )
                 )
             end

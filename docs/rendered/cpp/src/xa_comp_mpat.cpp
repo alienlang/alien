@@ -3899,13 +3899,13 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-/// field's sub-pattern; returns `(slot . stk)`.
+/// Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+/// `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 [[nodiscard]] AlVal xa_mpat_pslot_item(auto it, auto rem, auto full) {
   if (al_is_null(xa_proper_list_p(it))) {
     return al_cons(nullptr, rem);
   } else if (al_equal(xa_list_len(it), int64_t{4})) {
-    return al_cons(al_list("D", al_nth(int64_t{3}, it)), rem);
+    return al_cons(al_list("D", al_nth(int64_t{3}, it)), al_if(al_truthy(full), [&]() { return al_cons(al_cons(al_nth(int64_t{2}, it), "p"), rem); }, [&]() { return rem; }));
   } else if (al_equal(xa_list_len(it), int64_t{3})) {
     return al_cons(nullptr, al_cons(al_cons(al_nth(int64_t{2}, it), "p"), rem));
   } else if (al_equal(xa_list_len(it), int64_t{2})) {
@@ -3976,18 +3976,23 @@ inline std::string al_string_downcase(std::string s) {
   return xa_mpat_pslots_loop(al_list(al_cons(p, "p")), nullptr, true);
 }
 
-/// Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-/// sub-pattern; returns `(item . vals)`.
+/// Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+/// mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 [[nodiscard]] AlVal xa_mpat_pfill_item(auto it, auto vals, auto full) {
   if (al_is_null(xa_proper_list_p(it))) {
     return al_cons(it, vals);
   } else if (al_equal(xa_list_len(it), int64_t{4})) {
-    return al_cons(al_list(
-      al_nth(int64_t{0}, it),
-      al_nth(int64_t{1}, it),
-      al_nth(int64_t{2}, it),
-      al_head(vals)
-    ), al_tail(vals));
+    if (al_truthy(full)) {
+      const auto r = xa_mpat_pfill_eval(al_nth(int64_t{2}, it), al_tail(vals), nullptr, full);
+      return al_cons(al_list(al_nth(int64_t{0}, it), al_nth(int64_t{1}, it), al_head(r), al_head(vals)), al_tail(r));
+    } else {
+      return al_cons(al_list(
+        al_nth(int64_t{0}, it),
+        al_nth(int64_t{1}, it),
+        al_nth(int64_t{2}, it),
+        al_head(vals)
+      ), al_tail(vals));
+    }
   } else if (al_equal(xa_list_len(it), int64_t{3})) {
     const auto r = xa_mpat_pfill_eval(al_nth(int64_t{2}, it), vals, nullptr, full);
     return al_cons(al_list(al_nth(int64_t{0}, it), al_nth(int64_t{1}, it), al_head(r)), al_tail(r));
