@@ -9,6 +9,8 @@
 
 (import result :as res)
 (import acr_huff :as huff)
+(import acr_h2_hpack :as h2hp)
+(import acr_h3_qpack :as qpack)
 (import acr_proto :as pb)
 (import crypto :as crypto)
 (import json :as json)
@@ -1058,9 +1060,49 @@
 (def- rep-pairs-big ((n i64) (acc (list (pair str str)))) -> (list (pair str str))
   (if (fx<= n 0) acc (rep-pairs-big (fx- n 1) (cons (cons (cat "k" (str n)) (rep-byte 120 1000 (strbuf-new 1000))) acc))))
 
+;; Build n small HPACK headers for O(1) Wasm32 stack testing in acr_h2_hpack.
+(def- mk-h2-hdrs ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n) (reverse acc) (mk-h2-hdrs (fx+ i 1) n (cons (cons "a" "b") acc))))
+
+;; Regressions for Wasm32 O(1)-stack acr_huff/acr_h2_hpack, 30-bit Huffman word boundary, and QPACK field-section budget.
+(def- test-wasm32-hpack-qpack () -> bool
+  (let* ((ht (huff/acr-huff-build-table))
+         (s6k (rep-str (cat "\n\r" (bytes-byte 0) (bytes-byte 255) "az09") 750 (strbuf-new 6000)))
+         (e6k (huff/acr-huff-encode-with ht s6k))
+         (d6k (huff/acr-huff-decode e6k))
+         ;; acr_h2_hpack: 30-bit symbol roundtrip (never touches bit-60 sign) + 1800-field block decode in O(1) stack.
+         (h2long (rep-str (cat (bytes-byte 255) "\n\r" (bytes-byte 0)) 1000 (strbuf-new 4000)))
+         (h2enc-long (h2hp/acr-h2-huffman-encode h2long))
+         (h2dec-long (h2hp/acr-h2-huffman-decode h2enc-long))
+         (ctx0 (h2hp/acr-h2-hpack-new 4096))
+         (hdrs1800 (mk-h2-hdrs 0 1800 nil))
+         (ep1800 (h2hp/acr-h2-hpack-encode ctx0 hdrs1800 nil))
+         (dp1800 (h2hp/hpack-decode-block ctx0 (car ep1800)))
+         ;; QPACK: field section budget enforced before decoding 2nd field & invalid static index 99 rejected before Huffman.
+         (qt0 (qpack/qpack-table-new 4096 16))
+         (big60k (rep-byte 97 60000 (strbuf-new 60000)))
+         (big6k (rep-byte 98 6000 (strbuf-new 6000)))
+         (qblk-over (qpack/qpack-encode-field-section-static (list (cons "x-a" big60k) (cons "x-b" big6k))))
+         (qdec-st-over (qpack/qpack-decode-field-section-static qblk-over))
+         (qdec-dyn-over (qpack/qpack-decode-section-dyn qt0 qblk-over))
+         ;; Literal with static name ref index=99 (OOB: 0101_1111 + 84 = 99) + Huffman-flagged length 40000 of 0x00 bytes.
+         (qbad-idx (cat (bytes-byte 0) (bytes-byte 0)
+                        (qpack/qpack-encode-int 80 4 99)
+                        (qpack/qpack-encode-int 128 7 1000)
+                        (rep-byte 0 1000 (strbuf-new 1000))))
+         (qdec-bad-idx (qpack/qpack-decode-section-dyn qt0 qbad-idx)))
+    (and (chk "acr-huff-6k-o1-roundtrip" (and (not (null d6k)) (equal d6k s6k)))
+         (chk "acr-h2-huff-30bit-roundtrip" (and (not (null h2dec-long)) (equal h2dec-long h2long)))
+         (chk "acr-h2-hpack-1800-fields-o1"
+           (match dp1800 ((h2hp/HpDecOk fs _) (fx= (len fs) 1800)) (_ nil)))
+         (chk "qpack-static-section-budget-enforced" (null qdec-st-over))
+         (chk "qpack-dyn-section-budget-enforced" (fx= (qpack/qpackdecres-status qdec-dyn-over) 2))
+         (chk "qpack-dyn-invalid-static-idx-rejected" (fx= (qpack/qpackdecres-status qdec-bad-idx) 2)))))
+
 ;; Entry point: run every fuzz family; any property violation raises with its label.
 (def main () -> i64
   (if (and (test-huffman)
+           (test-wasm32-hpack-qpack)
            (test-jwt-claims)
            (test-jwt-mw)
            (cookie-fuzz-loop 0 300 777)

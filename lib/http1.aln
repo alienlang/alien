@@ -1876,16 +1876,16 @@
            (res/Ok (cc-with cc (max-stale v) (directives dirs)))))
         (t (res/Ok (cc-with cc (directives dirs)))))))
 
-  ;; Requires a ',' or the end after a directive ending before p, then applies the directive and parses the rest.
-  (def- parse-cc-next ((s str) (p i64) (end i64) (cnt i64) (cc HttpCacheControl) (dname str)
-                       (val-opt (res/Option str))) -> (res/Result HttpCacheControl str)
+  ;; Requires a ',' or the end after a directive ending before p, then applies the directive and returns (cc2 . next-pos).
+  (def- parse-cc-step ((s str) (p i64) (end i64) (cc HttpCacheControl) (dname str)
+                       (val-opt (res/Option str))) -> (res/Result (pair HttpCacheControl i64) str)
     (let ((p2 (skip-ows s p end)))
       (if (and (fx< p2 end) (not (fx= (byte s p2) 44)))
         (res/Err "http1: expected ',' after Cache-Control directive")
         (ok-let ((cc2 (apply-cache-directive cc dname val-opt)))
-          (parse-cc-loop s (if (fx< p2 end) (fx+ p2 1) p2) end (fx+ cnt 1) cc2)))))
+          (res/Ok (cons cc2 (if (fx< p2 end) (fx+ p2 1) p2)))))))
 
-  ;; Parses comma-separated RFC 9111 Cache-Control directives respecting quoted-strings.
+  ;; Parses comma-separated RFC 9111 Cache-Control directives respecting quoted-strings (self-tail-recursive for O(1) Wasm32 stack).
   (def- parse-cc-loop ((s str) (i i64) (end i64) (cnt i64)
                        (cc HttpCacheControl)) -> (res/Result HttpCacheControl str)
     (let* ((p (skip-ows s i end))
@@ -1896,16 +1896,20 @@
         ((fx= (byte s p) 44) (parse-cc-loop s (fx+ p 1) end cnt cc))
         ((fx>= cnt 256) (res/Err "http1: too many Cache-Control directives"))
         ((fx= p1 p) (res/Err "http1: invalid Cache-Control directive token"))
-        ((not (and (fx< p1 end) (fx= (byte s p1) 61))) (parse-cc-next s p1 end cnt cc (sub-ascii-lower s p p1) (res/None)))
+        ((not (and (fx< p1 end) (fx= (byte s p1) 61)))
+         (ok-let ((st (parse-cc-step s p1 end cc (sub-ascii-lower s p p1) (res/None))))
+           (parse-cc-loop s (cdr st) end (fx+ cnt 1) (car st))))
         ((fx>= vs end) (res/Err "http1: missing Cache-Control directive value"))
         ((fx= (byte s vs) 34)
-         (ok-let ((vp (parse-quoted-string s vs end)))
-           (parse-cc-next s (cdr vp) end cnt cc (sub-ascii-lower s p p1) (res/Some (car vp)))))
+         (ok-let ((vp (parse-quoted-string s vs end))
+                  (st (parse-cc-step s (cdr vp) end cc (sub-ascii-lower s p p1) (res/Some (car vp)))))
+           (parse-cc-loop s (cdr st) end (fx+ cnt 1) (car st))))
         (t
          (let ((ve (scan-tchars s vs end)))
            (if (fx= ve vs)
              (res/Err "http1: invalid Cache-Control directive value")
-             (parse-cc-next s ve end cnt cc (sub-ascii-lower s p p1) (res/Some (sub s vs ve)))))))))
+             (ok-let ((st (parse-cc-step s ve end cc (sub-ascii-lower s p p1) (res/Some (sub s vs ve)))))
+               (parse-cc-loop s (cdr st) end (fx+ cnt 1) (car st)))))))))
 
   ;; Parses an RFC 9111 Cache-Control header value into typed flags, delta-seconds, and ordered directives. Typed
   ;; delta-seconds saturate at 2^31 (section 1.2.2) and keep the first of repeated directives (section 4.2.1).
