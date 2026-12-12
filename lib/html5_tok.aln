@@ -3,7 +3,8 @@
 ;;; returns a string, and linear: no position is rescanned, so unclosed tags, comments and scripts cost O(N).
 (module html5_tok
   (export tk DocTok doctok-name doctok-public doctok-system doctok-force-quirks doctok-next
-    tok-normalize tok-lt tok-attr tok-raw-end tok-script-end tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string
+    tok-normalize tok-lt tok-attr tok-attr-fast tok-data-end tok-lt-or-nul-end
+    tok-raw-end tok-script-end tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string
     tok-ws? tok-ci-at? tok-class)
   (import html5_ent :as ent)
 
@@ -105,6 +106,69 @@
         (if (fx= start 0) src (sub src 3 n))
         (strbuf-to-str (norm-loop src start start n (if (fx< cr 0) n cr) (strbuf-new (fx+ (fx- n start) 16)))))))
 
+  ;; Scalar tail scan for DATA-state delimiters `<` (60), `&` (38), or NUL (0) in s[i..n).
+  (def- data-end-tail ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte s i)))
+        (if (or (fx= c 60) (fx= c 38) (fx= c 0)) i (data-end-tail s (fx+ i 1) n)))))
+
+  ;; SIMD scan of a long DATA run: the first `<`, then `&` and NUL bounded by it (each a bounded memchr), or n.
+  (def- data-end-simd ((s str) (i i64) (n i64)) -> i64
+    (let* ((lt (bytes-find-byte-in s i n 60)) (e1 (if (fx< lt 0) n lt))
+           (am (bytes-find-byte-in s i e1 38)) (e2 (if (fx< am 0) e1 am))
+           (nu (bytes-find-byte-in s i e2 0)))
+      (if (fx< nu 0) e2 nu)))
+
+  ;; 7-byte SWAR DATA-state scanner finding the first `<` (60), `&` (38), or NUL (0) in s[i..n) via bytes-u56-at + i64-ctz;
+  ;; after k empty words (a long run) it hands the rest to the SIMD scanner.
+  (def- data-end-swar ((s str) (i i64) (n i64) (k i64)) -> i64
+    (cond
+      ((fx> (fx+ i 7) n) (data-end-tail s i n))
+      ((fx<= k 0) (data-end-simd s i n))
+      (t
+       (let* ((w (bytes-u56-at s i))
+              (m7 36170086419038336) (l7 282578800148737)
+              (x1 (fxxor w 16954728008924220))
+              (x2 (fxxor w 10737994405652006))
+              (hit (fxor (fxand (fxand (fx- w l7) (fxxor -1 w)) m7)
+                         (fxor (fxand (fxand (fx- x1 l7) (fxxor -1 x1)) m7)
+                               (fxand (fxand (fx- x2 l7) (fxxor -1 x2)) m7)))))
+         (if (fx= hit 0) (data-end-swar s (fx+ i 7) n (fx- k 1)) (fx+ i (fxshr (i64-ctz hit) 3)))))))
+
+  ;; Finds the first `<` (60), `&` (38), or NUL (0) in s[i..n), or n; checks the first byte inline for 1-byte whitespace runs.
+  (def tok-data-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((let ((c (byte s i))) (or (fx= c 60) (fx= c 38) (fx= c 0))) i)
+      ((fx>= (fx+ i 1) n) n)
+      ((let ((c (byte s (fx+ i 1)))) (or (fx= c 60) (fx= c 38) (fx= c 0))) (fx+ i 1))
+      (t (data-end-swar s (fx+ i 2) n 4))))
+
+  ;; Scalar tail scan for `<` (60) or NUL (0) in s[i..n).
+  (def- lt-nul-tail ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte s i)))
+        (if (or (fx= c 60) (fx= c 0)) i (lt-nul-tail s (fx+ i 1) n)))))
+
+  ;; 7-byte SWAR scanner finding the first `<` (60) or NUL (0) in s[i..n), handing long runs to bounded memchr.
+  (def- lt-nul-swar ((s str) (i i64) (n i64) (k i64)) -> i64
+    (cond
+      ((fx> (fx+ i 7) n) (lt-nul-tail s i n))
+      ((fx<= k 0)
+       (let* ((lt (bytes-find-byte-in s i n 60)) (e1 (if (fx< lt 0) n lt)) (nu (bytes-find-byte-in s i e1 0)))
+         (if (fx< nu 0) e1 nu)))
+      (t
+       (let* ((w (bytes-u56-at s i))
+              (m7 36170086419038336) (l7 282578800148737)
+              (x1 (fxxor w 16954728008924220))
+              (hit (fxor (fxand (fxand (fx- w l7) (fxxor -1 w)) m7)
+                         (fxand (fxand (fx- x1 l7) (fxxor -1 x1)) m7))))
+         (if (fx= hit 0) (lt-nul-swar s (fx+ i 7) n (fx- k 1)) (fx+ i (fxshr (i64-ctz hit) 3)))))))
+
+  ;; Finds the first `<` (60) or NUL (0) in s[i..n) for entity-bearing DATA runs.
+  (def tok-lt-or-nul-end ((s str) (i i64) (n i64)) -> i64
+    (lt-nul-swar s i n 4))
+
   ;; Scans a tag name from i to whitespace, `/`, `>` or n, returning end offset (single bit test per byte).
   (def- name-end ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (or (fx>= i n) (fx= (fxand (byte lut (byte s i)) 2) 2)) i (name-end s (fx+ i 1) n lut)))
@@ -161,13 +225,13 @@
         (let ((c (byte s p1)) (lut (class-lut)))
           (cond
             ((fx= (fxand (byte lut c) 32) 32)
-             (let ((e (name-end s p1 n lut))) (values (tk start) p1 e e)))
+             (let ((e (name-end s (fx+ p1 1) n lut))) (values (tk start) p1 e e)))
             ((fx= c 47)
              (let ((p2 (fx+ pos 2)))
                (cond
                  ((fx>= p2 n) (values (tk text) pos p2 p2))
                  ((fx= (fxand (byte lut (byte s p2)) 32) 32)
-                  (let ((e (name-end s p2 n lut))) (values (tk end) p2 e e)))
+                  (let ((e (name-end s (fx+ p2 1) n lut))) (values (tk end) p2 e e)))
                  ((fx= (byte s p2) 62) (values (tk ignore) pos pos (fx+ pos 3)))
                  (t (bogus s p2 n)))))
             ((fx= c 33) (markup-decl s pos n cdata?))
@@ -199,41 +263,53 @@
   (def- unquoted-end ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (or (fx>= i n) (fx= (fxand (byte lut (byte s i)) 8) 8)) i (unquoted-end s (fx+ i 1) n lut)))
 
-  ;; Scans the value after `=` at eq, returning (values kind va vb next) where kind is (tk attr) or (tk eof).
-  (def- attr-value ((s str) (eq i64) (n i64) (lut str)) -> (values i64 i64 i64 i64)
-    (let ((v (skip-ws-l s (fx+ eq 1) n lut)))
-      (if (fx>= v n) (values (tk eof) 0 0 n)
+  ;; Scans the value after `=` at eq, returning (values kind va vb dec? next); dec? is nil only for empty values and
+  ;; conservatively true for non-empty values on this slow path (clean double-quoted attrs run in html5/collect-attrs-clean).
+  (def- attr-value-fast ((s str) (eq i64) (n i64) (lut str)) -> (values i64 i64 i64 bool i64)
+    (let* ((v0 (fx+ eq 1))
+           (v (if (and (fx< v0 n) (fx= (byte s v0) 34)) v0 (skip-ws-l s v0 n lut))))
+      (if (fx>= v n) (values (tk eof) 0 0 nil n)
         (let ((q (byte s v)))
           (cond
             ((or (fx= q 34) (fx= q 39))
              (let ((close (bytes-find-byte s (fx+ v 1) q)))
-               (if (fx< close 0) (values (tk eof) 0 0 n) (values (tk attr) (fx+ v 1) close (fx+ close 1)))))
-            ((fx= q 62) (values (tk attr) v v v))
+               (if (fx< close 0) (values (tk eof) 0 0 nil n) (values (tk attr) (fx+ v 1) close t (fx+ close 1)))))
+            ((fx= q 62) (values (tk attr) v v nil v))
             (t (let ((e (unquoted-end s v n lut)))
-                 (if (fx>= e n) (values (tk eof) 0 0 n) (values (tk attr) v e e)))))))))
+                 (if (fx>= e n) (values (tk eof) 0 0 nil n) (values (tk attr) v e t e)))))))))
+
+  ;; Slow-path attribute scanner returning (values kind na nb va vb fix dec? next), where fix is true iff the name
+  ;; needs lowercasing/NUL replacement and dec? is nil for empty values and conservatively true for non-empty ones.
+  (def tok-attr-fast ((s str) (i i64) (n i64)) -> (values i64 i64 i64 i64 i64 bool bool i64)
+    (let* ((lut (class-lut))
+           (j (if (and (fx< i n) (fx= (byte s i) 32))
+                (let ((i1 (fx+ i 1)))
+                  (if (and (fx< i1 n) (fx= (fxand (byte lut (byte s i1)) 1) 0)) i1 (skip-ws-l s i1 n lut)))
+                (skip-ws-l s i n lut))))
+      (if (fx>= j n) (values (tk eof) 0 0 0 0 nil nil n)
+        (let ((c (byte s j)))
+          (cond
+            ((fx= c 62) (values (tk gt) 0 0 0 0 nil nil (fx+ j 1)))
+            ((fx= c 47)
+             (cond ((fx>= (fx+ j 1) n) (values (tk eof) 0 0 0 0 nil nil n))
+                   ((fx= (byte s (fx+ j 1)) 62) (values (tk sclose) 0 0 0 0 nil nil (fx+ j 2)))
+                   (t (tok-attr-fast s (fx+ j 1) n))))
+            (t (bind (k fix) (attr-name-end s (if (fx= c 61) (fx+ j 1) j) n lut)
+                 (let ((m (if (and (fx< k n) (fx= (byte s k) 61)) k (skip-ws-l s k n lut))))
+                   (cond
+                     ((fx>= m n) (values (tk eof) 0 0 0 0 nil nil n))
+                     ((fx= (byte s m) 61)
+                      (bind (kind va vb dec nx) (attr-value-fast s m n lut)
+                        (if (fx= kind (tk eof)) (values (tk eof) 0 0 0 0 nil nil n)
+                          (values (tk attr) j k va vb fix dec nx))))
+                     (t (values (tk attr) j k m m fix nil m)))))))))))
 
   ;; Scans the next attribute or tag end from i (13.2.5.32-42), returning (values kind na nb va vb fix next): kind
   ;; (tk attr) yields name [na, nb) (fix when it needs lowercasing or NUL repair) and raw value [va, vb); (tk gt) and
   ;; (tk sclose) end the tag before next; (tk eof) means the tag runs into EOF and is dropped.
   (def tok-attr ((s str) (i i64) (n i64)) -> (values i64 i64 i64 i64 i64 bool i64)
-    (let* ((lut (class-lut)) (j (skip-ws-l s i n lut)))
-      (if (fx>= j n) (values (tk eof) 0 0 0 0 nil n)
-        (let ((c (byte s j)))
-          (cond
-            ((fx= c 62) (values (tk gt) 0 0 0 0 nil (fx+ j 1)))
-            ((fx= c 47)
-             (cond ((fx>= (fx+ j 1) n) (values (tk eof) 0 0 0 0 nil n))
-                   ((fx= (byte s (fx+ j 1)) 62) (values (tk sclose) 0 0 0 0 nil (fx+ j 2)))
-                   (t (tok-attr s (fx+ j 1) n))))
-            (t (bind (k fix) (attr-name-end s (if (fx= c 61) (fx+ j 1) j) n lut)
-                 (let ((m (skip-ws-l s k n lut)))
-                   (cond
-                     ((fx>= m n) (values (tk eof) 0 0 0 0 nil n))
-                     ((fx= (byte s m) 61)
-                      (bind (kind va vb nx) (attr-value s m n lut)
-                        (if (fx= kind (tk eof)) (values (tk eof) 0 0 0 0 nil n)
-                          (values (tk attr) j k va vb fix nx))))
-                     (t (values (tk attr) j k m m fix m)))))))))))
+    (bind (kind na nb va vb fix _dec nx) (tok-attr-fast s i n)
+      (values kind na nb va vb fix nx)))
 
   ;; Returns the attribute or tag name s[a..b) lowercased with NUL replaced by U+FFFD.
   (def tok-name-string ((s str) (a i64) (b i64)) -> str

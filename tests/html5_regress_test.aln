@@ -270,8 +270,102 @@
       (probe "custom tag scan selector-list exact match"
         (lambda () -> bool (equal (map-tags doc (ids (css/css-query-all doc "xt510, xt511")) nil) (list "xt510" "xt511")))))))
 
+;; Unwraps an Ok string result or raises.
+(def- ok-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Fast-path & arena-attribute regression checks: clean->slow attr handoff, duplicate across boundary, implied elements
+;; preserving pending start-tag attrs across redo, O(1) adoption agency, tag-id non-letter safety, and sanitizer URL/on* checks.
+(def- fastpath-regress ((fails (list str))) -> (list str) !try
+  (let* ((d-dup (doc-of (h/html-parse "<a class=\"x\" CLASS=\"dup\" href=\"u?a=1&amp;b=2\" id=\"i1\">t</a>")))
+         (d-big (doc-of (h/html-parse "<div a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\" f=\"6\" g=\"7\" h=\"8\" a=\"dup\" i=\"9\"></div>")))
+         (d-tbl (doc-of (h/html-parse "<table><td class=\"c1\" id=\"td1\">hi</td></table>")))
+         (d-aaa (doc-of (h/html-parse "<p><a>ok</a><a><b>misnested</a></b><em>a</em><strong>b</strong></p>")))
+         (d-aaa2 (doc-of (h/html-parse "<p><a><div>block</a></div></p>")))
+         (lim3 (h/html-limits 67108864 512 2000000 3 67108864))
+         (o-on (sz/sanitize-opts (list "a" "p" "img" "pre" "x-card") (list "href" "src" "onclick" "ONERROR" "class")
+                                 (list "https") nil)))
+    (->> fails
+      (probe "clean->slow attr dedup + entity decode"
+        (lambda () -> bool
+          (let ((ser (ok-str (h/html-serialize d-dup))))
+            (equal ser "<html><head></head><body><a class=\"x\" href=\"u?a=1&amp;b=2\" id=\"i1\">t</a></body></html>"))))
+      (probe ">8 attrs duplicate against clean slot 0 dropped"
+        (lambda () -> bool
+          (let ((ser (ok-str (h/html-serialize d-big))))
+            (equal ser "<html><head></head><body><div a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\" f=\"6\" g=\"7\" h=\"8\" i=\"9\"></div></body></html>"))))
+      (probe "max-attrs enforced on clean and slow paths"
+        (lambda () -> bool
+          (and (is-err? (h/html-parse-opts "<div a=\"1\" b=\"2\" c=\"3\" d=\"4\"></div>" lim3))
+               (is-err? (h/html-parse-opts "<div a=\"1\" b=\"2\" c=\"a&amp;b\" d=\"4\"></div>" lim3)))))
+      (probe "implied tbody/tr keep 0 attrs while td keeps pending attrs across redo"
+        (lambda () -> bool
+          (let ((ser (ok-str (h/html-serialize d-tbl))))
+            (equal ser "<html><head></head><body><table><tbody><tr><td class=\"c1\" id=\"td1\">hi</td></tr></tbody></table></body></html>"))))
+      (probe "adoption agency top-of-stack fast path + misnested + furthest-block fallback"
+        (lambda () -> bool
+          (and (equal (ok-str (h/html-serialize d-aaa))
+                      "<html><head></head><body><p><a>ok</a><a><b>misnested</b></a><em>a</em><strong>b</strong></p></body></html>")
+               (equal (ok-str (h/html-serialize d-aaa2))
+                      "<html><head></head><body><p><a></a></p><div><a>block</a></div><p></p></body></html>"))))
+      (probe "tag-id rejects control byte 0x11 masquerading as h1 under |32"
+        (lambda () -> bool
+          (and (fx= (tg/html-tag-id (cat "h" (bytes-byte 17)) 0 2) 0)
+               (fx> (tg/html-tag-id "H1" 0 2) 0)
+               (fx> (tg/html-tag-id "ANNOTATION-XML" 0 14) 0)
+               (fx= (tg/html-tag-id (cat "annotation" (bytes-byte 13) "xml") 0 14) 0))))
+      (probe "arena-estimate stays bounded on head-skewed 2 KiB '<' + 1 MiB text"
+        (lambda () -> bool
+          (let* ((lt2k (rep (rep "<" 64) 32))
+                 (a64k (rep (rep (rep "a" 16) 64) 64))
+                 (skew (cat lt2k (rep a64k 16)))
+                 (d (doc-of (h/html-parse skew))))
+            (fx<= (len (h/html-doc-mem d)) 262144))))
+      (probe "sanitizer strips on* even when custom allowlist names it and enforces https-only + pre LF + void + custom tag"
+        (lambda () -> bool
+          (let ((out (ok-str (sz/html-sanitize-opts
+                               "<a href=\"HTTPS://ok.dev\" onclick=\"x()\">a</a><a href=\"http://no.dev\">b</a><a href=\" JAVA&#x09;script:1\">c</a><img src=\"https://ok.dev/i.png\" onerror=\"x()\"><pre>\n\nhi</pre><x-card class=\"k\">z</x-card>"
+                               o-on))))
+            (equal out "<a href=\"HTTPS://ok.dev\">a</a><a>b</a><a>c</a><img src=\"https://ok.dev/i.png\"><pre>\n\nhi</pre><x-card class=\"k\">z</x-card>")))))))
+
+;; Long text runs and attribute values cross the SWAR-to-memchr hand-off with specials past it, sparse `<` takes the
+;; memchr jump of the arena estimate, and long sanitized URL values keep their bytes.
+(def- long-run-regress ((fails (list str))) -> (list str) !try
+  (let ((fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))))
+    (->> fails
+      (probe "long text run: & and NUL past the hand-off"
+        (lambda () -> bool
+          (equal (ok-str (h/html-serialize (doc-of (h/html-parse (cat "<p>" (rep "x" 40) "&amp;" (rep "y" 30) (bytes-byte 0)
+                                                                      (rep "z" 60) "</p>")))))
+                 (cat "<html><head></head><body><p>" (rep "x" 40) "&amp;" (rep "y" 30) (rep "z" 60) "</p></body></html>"))))
+      (probe "long text run: NUL before any & or < past the hand-off"
+        (lambda () -> bool
+          (equal (ok-str (h/html-serialize (doc-of (h/html-parse (cat "<p>" (rep "x" 50) (bytes-byte 0) (rep "y" 20) "</p>")))))
+                 (cat "<html><head></head><body><p>" (rep "x" 50) (rep "y" 20) "</p></body></html>"))))
+      (probe "long attribute values: & bail, clean 300 B, NUL past the hand-off"
+        (lambda () -> bool
+          (equal (ok-str (h/html-serialize (doc-of (h/html-parse (cat "<a title=\"" (rep "t" 45) "&amp;" (rep "u" 10) "\" href=\""
+                                                                      (rep "h" 300) "\" id=\"" (rep "i" 40) (bytes-byte 0)
+                                                                      "j\">x</a>")))))
+                 (cat "<html><head></head><body><a title=\"" (rep "t" 45) "&amp;" (rep "u" 10) "\" href=\"" (rep "h" 300)
+                      "\" id=\"" (rep "i" 40) fffd "j\">x</a></body></html>"))))
+      (probe "entity-bearing text then a long tail with NUL"
+        (lambda () -> bool
+          (equal (ok-str (h/html-serialize (doc-of (h/html-parse (cat "<div>&lt;" (rep "w" 200) (bytes-byte 0) (rep "v" 50)
+                                                                      "<b>bold</b></div>")))))
+                 (cat "<html><head></head><body><div>&lt;" (rep "w" 200) (rep "v" 50) "<b>bold</b></div></body></html>"))))
+      (probe "sparse < over 8 KiB of text"
+        (lambda () -> bool
+          (equal (ok-str (h/html-serialize (doc-of (h/html-parse (cat (rep "a" 5000) "<i>" (rep "b" 3000) "</i>" (rep "c" 100))))))
+                 (cat "<html><head></head><body>" (rep "a" 5000) "<i>" (rep "b" 3000) "</i>" (rep "c" 100) "</body></html>"))))
+      (probe "sanitizer drops a 2 KiB data: URL and keeps a long https URL"
+        (lambda () -> bool
+          (equal (ok-str (sz/html-sanitize (cat "<img src=\"data:image/png;base64," (rep "QUJD" 500) "\" alt=\"" (rep "a" 100)
+                                                "\"><a href=\"https://example.com/" (rep "p" 400) "?q=1&amp;r=2\">l</a>")))
+                 (cat "<img alt=\"" (rep "a" 100) "\"><a href=\"https://example.com/" (rep "p" 400) "?q=1&amp;r=2\">l</a>")))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
-  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety) (custom-tag-scans)))))
+  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety) (custom-tag-scans) (fastpath-regress) (long-run-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

@@ -619,6 +619,54 @@
       (ckb "wasm-stack dfa prefilter 5000-skip loop" ok-sk)
       (ckb "wasm-stack 980-lit flat capture compile + match" ok-lg))))
 
+;; Regression coverage for pure-literal compile fast path, rare-pair sub-slice prefilter, kind-3 follow/all-byte
+;; prefilter, exact-start preservation on overlapping prefix bytes, and 7-byte SWAR \b\w+\b boundaries.
+(def- t-speed-regress ((tl Tally)) -> Tally
+  (let* ((pad (rep "s time=12ms " 40))
+         (lit64 (rep "ab-cd]ef" 8))
+         (lit65 (cat lit64 "z"))
+         (long-nl (cat (rep "line without equals\n" 30) "prefix=ok\n" (rep "tail\n" 20)))
+         (kv-edge (cat (rep "user=alice path=/x " 20) "id=42 end=")))
+    (->> tl
+      ;; Pure-literal compile fast path: plain `-`, `]`, `}` allowed; metachars `. $ ( ) * + ? [ \ ^ { |` excluded.
+      (ck "pure-lit hyphen/brackets" "2,9" (fg "a-b]c}d" "xxa-b]c}dyy"))
+      (ck "pure-lit 64B exact" "3,67" (fg lit64 (cat "zzz" lit64 "qqq")))
+      (ck "pure-lit 65B fallback" "3,68" (fg lit65 (cat "zzz" lit65 "qqq")))
+      (ck "dot is NOT pure-lit" "0,3" (fg "a.b" "axb"))
+      (ck "dollar is NOT pure-lit" "1,3" (fg "ab$" "xab"))
+      ;; Rare-pair sub-slice + full-prefix verify + exact-start preservation on self-overlapping prefix.
+      (ck "rare-pair status=(WARN|ERR) long" "480,491 487,491" (fg "status=(WARN|ERR)" (cat pad "status=WARN ok")))
+      (ck "rare-pair overlap statusstatus=ERR" "486,496 493,496"
+          (fg "status=(WARN|ERR)" (cat pad "statusstatus=ERR ok")))
+      (ck "rare-pair false-pos us= skipped" "484,495 491,495"
+          (fg "status=(WARN|ERR)" (cat pad "bus=status=WARN")))
+      ;; Kind-3 pcnt=255 (.*), pcnt=256 ((?s).*), disjoint literal, and follow-byte range + nullable follow.
+      (ck "kind3 dot-star required =" "600,607" (fg ".*.*.*=" long-nl))
+      (ckb "kind3 dot-star miss" (not (mp ".*.*.*=" (rep "no sign here\n" 40))))
+      (ck "kind3 (?s).* all-bytes pre" "0,607" (fg "(?s).*=" long-nl))
+      (ckb "kind3 (?s).* miss" (not (mp "(?s).*=" (rep "no sign here\n" 40))))
+      (ck "kind3 disjoint [ab]*a[ab]{9}c" "0,11" (fg "[ab]*a[ab]{9}c" (cat "abbbbbbbbb" "c" (rep "ab" 200))))
+      (ck "kind3 follow-range (\\w+)=(\\d+) eof=" "380,385 380,382 383,385" (fg "(\\w+)=(\\d+)" kv-edge))
+      (ck "kind3 nullable follow (\\w+)=(\\d*)" "0,5 0,4 5,5" (fg "(\\w+)=(\\d*)" "user=alice"))
+      ;; 7-byte SWAR \b\w+\b boundaries: exact 7B lowercase, uppercase/digit/_ + high-bit UTF-8 bytes at edges.
+      (ck "swar word 7B + upper/digit/_ + utf8" "0,7|8,15|16,23|24,31|34,36"
+          (fa "\\b\\w+\\b" (cat "abcdefg Abcdef9 _xyz123 abcDef_ " (bytes-byte 195) (bytes-byte 169) "ok!"))))))
+
+;; Regression coverage for the review fallbacks: \b\w+\b runs with uppercase, digit, underscore or UTF-8 bytes finish
+;; on the word LUT, and the rare sub-literal prefilter switches to the full prefix literal after repeated decoys.
+(def- t-review-fallbacks ((tl Tally)) -> Tally
+  (->> tl
+    (ck "word runs upper/digit/hex/_ on LUT" "0,16|17,33|34,54|55,63|64,80|81,85"
+        (fa "\\b\\w+\\b" "ABCDEFGHIJKLMNOP 0123456789abcdef DEADbeefCAFEbabe0042 xY_z9Q_w HELLO_WORLD_2026 done"))
+    (ck "word runs next to UTF-8 bytes" "0,2|4,10|11,16|19,22"
+        (fa "\\b\\w+\\b" (cat "na" (bytes-byte 195) (bytes-byte 175) "veTEXT 42abc " (bytes-byte 195) (bytes-byte 169) "ZZ9")))
+    (ck "sub-literal decoys then match" "400,409" (fg "aaQaaXaa\\d" (cat (rep "QaaX " 80) "aaQaaXaa7 tail")))
+    (ck "sub-literal decoys between matches" "300,309|669,678"
+        (fa "aaQaaXaa\\d" (cat (rep "QaaX " 60) "aaQaaXaa1" (rep " QaaXQaaX" 40) "aaQaaXaa2")))
+    (ck "sub-literal decoy adjacent to match" "280,289" (fa "aaQaaXaa\\d" (cat (rep "QaaX" 70) "aaQaaXaa7")))
+    (ck "sub-literal on repeated GET lines" "840,860 858,860"
+        (fg "GET /api/v2/users/(\\d+)" (cat (rep "GET /static/app.js HTTP/1.1\n" 30) "GET /api/v2/users/42 HTTP/1.1\n")))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-literals)
@@ -638,7 +686,9 @@
               (t-review)
               (t-simd-fastpaths)
               (t-redos)
-              (t-wasm-stack))))
+              (t-wasm-stack)
+              (t-speed-regress)
+              (t-review-fallbacks))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
