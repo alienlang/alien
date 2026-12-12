@@ -954,41 +954,59 @@
                      (funcall covers-p jn 1073741823 1073741825))))
     (and ok-h1-cfg ok-h1-obj ok-h2 ok-m12 ok-m5)))
 
-;; Find 0-based index of section `nm` in `ss`, or `-1`.
-(def- find-sec-idx ((ss (list od/DecSec)) (nm str) (i i64)) -> i64
-  (cond ((null ss) -1) ((equal (od/decsec-name (car ss)) nm) i) (t (find-sec-idx (cdr ss) nm (fx+ i 1)))))
-
-;; Group 12: Round-2 3-LLM audit fixes (AVRange32 in aval-eq-bounds, NZCmp operand invalidation on write/subs,
-;; aval-join lower-bound widening residue class, canonical ELF .rodata pow2 alignment & STT_OBJECT symbol type).
+;; Group 12: Round-2/3 3-LLM audit fixes (AVRange32 in aval-eq-bounds/refine-lt/le, NZCmp operand invalidation,
+;; eval-csel width safety, AICbz AVTop/AVU32 soundness, branch target -1 rejection, aval-join residue class,
+;; canonical ELF .rodata/.text pow2 alignment & STT_OBJECT symbol type).
 (def- t-r2-3llm-fixes ((fp sc/Program) (fp-e str)) -> bool
   (let* (;; 1. Neon CRIT-1 + Sol HIGH-1: `cmp w3, #0; b.ne exit; cmp x3, x3; b.ne exit; add x8, x0, x3; ldr w9, [x8]`
          (e-r32-eq (list (enc/enc-subs-imm 0 31 3 0 0) (enc/enc-bcond (enc/CC-NE) 5)
                          (enc/enc-subs-reg 1 31 3 3) (enc/enc-bcond (enc/CC-NE) 3)
                          (enc/enc-add-reg 1 8 0 3) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
-         (ok-1 (neg-fn-flow "_process" fp e-r32-eq "unproven"))
-         ;; 2. Opus HIGH-1 + Sol HIGH-2: stale NZCmp after overwriting compared register or `subs x6, x6, x5`.
+         ;; R3 Neon CRIT-1 + Sol HIGH-1: `cmp w3, #0; b.ne exit; movz x5, #2, lsl #32; cmp x3, x5; b.cs exit; add x8, x0, x3; ldr w9, [x8]`
+         (e-r32-lt (list (enc/enc-subs-imm 0 31 3 0 0) (enc/enc-bcond (enc/CC-NE) 6)
+                         (enc/enc-movz 1 5 2 2) (enc/enc-subs-reg 1 31 3 5) (enc/enc-bcond (enc/CC-CS) 3)
+                         (enc/enc-add-reg 1 8 0 3) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R3 Neon CRIT-2 + Sol HIGH-2: `movz x5, #10; cmp w3, w5; csel x7, x3, x5, cc; add x8, x0, x7; ldr w9, [x8]`
+         (e-csel-w (list (enc/enc-movz 1 5 10 0) (enc/enc-subs-reg 0 31 3 5)
+                         (enc/enc-csel 1 7 3 5 (enc/CC-CC))
+                         (enc/enc-add-reg 1 8 0 7) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R3 Neon CRIT-3: `cbnz x6, +1; cmp x6, #16; b.ge exit; add x8, x0, x6; ldr w9, [x8]`
+         (e-cbnz-t (list (enc/enc-cbnz 1 6 1) (enc/enc-subs-imm 1 31 6 16 0) (enc/enc-bcond (enc/CC-GE) 3)
+                         (enc/enc-add-reg 1 8 0 6) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R3 Sol HIGH-3: real branch at #0 targeting #-1 (`b -4; ret`) MUST be rejected by CFG audit!
+         (e-br-m1 (list (enc/enc-b -1) (enc/enc-ret 30)))
+         (ok-1 (and (neg-fn-flow "_process" fp e-r32-eq "unproven")
+                    (neg-fn-flow "_process" fp e-r32-lt "unproven")
+                    (neg-fn-flow "_process" fp e-csel-w "unproven")
+                    (neg-fn-flow "_prefault" fp e-cbnz-t "unproven")
+                    (neg-fn-flow "_prefault" fp e-br-m1 "cross-function branch")))
+         ;; 2. Opus HIGH-1 + Sol HIGH-2: stale NZCmp after overwriting compared register or `subs` (`rd==rn` and `rd==rm`).
          (e-nz-ld0 (list (enc/enc-movz 1 5 0 0) (enc/enc-subs-reg 1 31 6 5) (enc/enc-ldr-imm 1 5 0 0)
                          (enc/enc-bcond (enc/CC-EQ) 2) (enc/enc-ret 30) (enc/enc-ldr-reg 0 9 0 5) (enc/enc-ret 30)))
          (e-nz-ld1 (list (enc/enc-movz 1 5 0 0) (enc/enc-subs-reg 1 31 6 5) (enc/enc-ldr-imm 1 5 1 0)
                          (enc/enc-bcond (enc/CC-EQ) 2) (enc/enc-ret 30) (enc/enc-ldr-reg 0 9 0 5) (enc/enc-ret 30)))
          (e-nz-subs (list (enc/enc-movz 1 5 64 0) (enc/enc-subs-reg 1 6 6 5) (enc/enc-bcond (enc/CC-NE) 3)
                           (enc/enc-sub-imm 1 7 6 64 0) (enc/enc-ldr-reg 0 9 0 7) (enc/enc-ret 30)))
+         (e-nz-subrm (list (enc/enc-movz 1 6 64 0) (enc/enc-subs-reg 1 5 6 5) (enc/enc-bcond (enc/CC-NE) 3)
+                           (enc/enc-sub-imm 1 7 5 64 0) (enc/enc-ldr-reg 0 9 0 7) (enc/enc-ret 30)))
          (ok-2 (and (neg-fn-flow "_prefault" fp e-nz-ld0 "unproven")
                     (neg-fn-flow "_process" fp e-nz-ld1 "unproven")
-                    (neg-fn-flow "_prefault" fp e-nz-subs "unproven")))
+                    (neg-fn-flow "_prefault" fp e-nz-subs "unproven")
+                    (neg-fn-flow "_prefault" fp e-nz-subrm "unproven")))
          ;; 3. Neon MED-1 + Sol HIGH-3: `aval-join` lower-bound widening preserves `x == lo (mod st)` residue class.
          (res-ok-p
-           (lambda ((v av/AVal)) -> bool
+           (lambda ((v av/AVal) (hi-min i64)) -> bool
              (match v
                ((av/AVRange wlo whi wst _)
-                (and (fx<= wlo 1) (fx>= whi 9) (fx> wst 0)
+                (and (fx<= wlo 1) (fx>= whi hi-min) (fx> wst 0)
                      (fx= (fxmod (fx- 1 wlo) wst) 0)
                      (fx= (fxmod (fx- 5 wlo) wst) 0)
-                     (fx= (fxmod (fx- 9 wlo) wst) 0)))
+                     (fx= (fxmod (fx- 9 wlo) wst) 0)
+                     (fx= (fxmod (fx- hi-min wlo) wst) 0)))
                (_ nil))))
          (j1 (av/aval-join (av/AVRange 5 9 4 0) (av/AVRange 1 5 4 0) t))
          (j2 (av/aval-join (av/AVRange 5 9 4 0) (av/AVRange 1 13 4 0) t))
-         (ok-3 (and (funcall res-ok-p j1) (funcall res-ok-p j2)))
+         (ok-3 (and (funcall res-ok-p j1 9) (funcall res-ok-p j2 13)))
          ;; 4. Sol MED-1 + Neon LOW-2: non-power-of-two `.rodata` alignment (80) & non-STT_OBJECT `.rodata` symbol.
          (ok-4
            (match (od/decode-elf64-reloc fp-e)
