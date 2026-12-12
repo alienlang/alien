@@ -23646,6 +23646,7 @@ static bool rt_vd_write_file(RtState *st, const char *path, const uint8_t *buf, 
     size_t off = 0;
     while (fd >= 0 && off < len) {
         ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) break;
         off += (size_t)w;
     }
@@ -23862,9 +23863,16 @@ static void rt_vd_gif_header(RtVdBuf *b, uint32_t W, uint32_t H, const uint8_t *
 
 /* Encodes frames rgb [F, H, W, 3] as a looping GIF (delay in 1/100 s). */
 static uint8_t *rt_vd_gif_encode(const uint8_t *rgb, uint32_t F, uint32_t H, uint32_t W, uint32_t delay, size_t *len) {
-    size_t npx = (size_t)F * H * W, step = npx / 600000 + 1, ns = npx / step;
+    if (!rgb || !len || F == 0u || H == 0u || W == 0u || H > 65535u || W > 65535u) return NULL;
+    size_t frame_px = 0, npx = 0, total_rgb = 0;
+    if (__builtin_mul_overflow((size_t)H, (size_t)W, &frame_px) ||
+        __builtin_mul_overflow((size_t)F, frame_px, &npx) ||
+        __builtin_mul_overflow(npx, (size_t)3u, &total_rgb)) return NULL;
+    (void)total_rgb;
+    size_t step = npx / 600000u + 1u, ns = npx / step;
+    if (ns == 0u || ns > UINT32_MAX || ns > SIZE_MAX / sizeof(uint32_t)) return NULL;
     uint32_t *smp = (uint32_t *)malloc(ns * sizeof(uint32_t));
-    uint8_t *lut = (uint8_t *)malloc(1 << 18), *idx = (uint8_t *)malloc((size_t)H * W), pal[768];
+    uint8_t *lut = (uint8_t *)malloc(1 << 18), *idx = (uint8_t *)malloc(frame_px), pal[768];
     RtVdDict *dict = (RtVdDict *)malloc(sizeof(RtVdDict));
     RtVdBuf b = {NULL, 0, 0, false};
     static const int bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
