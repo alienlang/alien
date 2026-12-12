@@ -8,6 +8,10 @@
 (import dw.aql :as aql)
 (import dw.aql_exec_cd :as cd)
 (import dw.aql_exec_agg :as agg)
+(import dw.aql_exec_ext :as ext)
+(import dw.aql_exec_fast :as sf)
+(import dw.aql_exec_semi :as sj)
+(import dw.exec_join :as ej)
 (import dw.codec_iceberg :as ice)
 (import dw.codec_csv :as csv)
 
@@ -309,7 +313,102 @@
                  ((res/Err _) nil))))))
     (and flat-ok part-ok h-ok agg-ok)))
 
+;; Regressions for missing-zonemap SUM(i64) overflow, projected DwStrDict ChunkStrView grouping, and left-to-right merges.
+(def r615-agg-strdict-regress () -> bool
+  (let* (;; 1. Missing zone map on non-empty DwI64 table must NOT silently wrap SUM(i64) in safe-int-sum-col-p!
+         (sc-nz (match (s/dw-make-schema "nz" (s/dw-pvec-from-list
+                         (list (s/make-dwcoldef "g" (s/DwI32) nil) (s/make-dwcoldef "x" (s/DwI64) nil))) (pvec-empty))
+                  ((res/Ok sc) sc) ((res/Err _) (error "sc-nz"))))
+         (ch-nz (c/make-dwchunk 2 (s/dw-pvec-from-list
+                  (list (c/ChunkI32 (i32-vec-make 2 1) nil) (c/ChunkI64 (i64-vec-make 2 1000000000000000000) nil)))))
+         (st-nz (c/make-dwstripe 2 (pvec-push (pvec-empty) ch-nz) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (tbl-nz (c/dw-table-from-stripes sc-nz (pvec-push (pvec-empty) st-nz)))
+         (nz-ovf (match (aql/dw-aql-query (s/dw-default-config) (map-put (make-map) "nz" tbl-nz)
+                          "(query :from nz :group (g) :select ((sum x)))")
+                   ((res/Err (s/DwErrOverflow _)) t) (_ nil)))
+         ;; 2. Projected DwStrDict join column (ChunkStrView) + COUNT(*)/SUM(f64) in single-threaded aql_exec_vec!
+         (sc-lp (match (s/dw-make-schema "lp" (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) nil))) (pvec-empty))
+                  ((res/Ok sc) sc) ((res/Err _) (error "sc-lp"))))
+         (sc-rd (match (s/dw-make-schema "rd" (s/dw-pvec-from-list
+                         (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "lbl" (s/DwStrDict) nil)
+                               (s/make-dwcoldef "val" (s/DwF64) nil))) (pvec-empty))
+                  ((res/Ok sc) sc) ((res/Err _) (error "sc-rd"))))
+         (tbl-lp (c/dw-table-from-stripes sc-lp (pvec-push (pvec-empty)
+                   (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-lp (pvec-push (pvec-empty)
+                     (c/make-dwchunk 1 (s/dw-pvec-from-list (list (c/ChunkI64 (i64-vec-make 1 1) nil))))) 0))))
+         (tbl-rd (c/dw-table-from-stripes sc-rd (pvec-push (pvec-empty)
+                   (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-rd (pvec-push (pvec-empty)
+                     (c/make-dwchunk 3 (s/dw-pvec-from-list
+                       (list (c/ChunkI64 (i64-vec-make 3 1) nil)
+                             (c/ChunkStrDict (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 1) 2 0)
+                                             (s/dw-pvec-from-list (list "a" "b")) nil)
+                             (c/ChunkF64 (f64-vec-set (f64-vec-set (f64-vec-make 3 10.0) 1 20.0) 2 5.0) nil))))) 0))))
+         (tabs-j (map-put (map-put (make-map) "lp" tbl-lp) "rd" tbl-rd))
+         (q-j "(with ((j (query :from lp :join ((inner rd :on (= lp.k rd.k))) :select (lbl val)))) (query :from j :group (lbl) :select ((count *) (sum val)) :order ((asc lbl))))")
+         (proj-dict-ok (match (aql/dw-aql-query (s/dw-default-config) tabs-j q-j)
+                         ((res/Ok qr) (equal (rows-str (aql/dwaqlresult-rows qr) "") "[a,2,15.0][b,1,20.0]"))
+                         ((res/Err _) nil)))
+         ;; 3. Left-to-right float associativity in dw-fast-merge-cs-pair ([1e16, -1e16, 1.0] -> 1.0, not 0.0!)
+         (p-a (cons (i64-vec-make 1 1) (f64-vec-make 1 1.0e16)))
+         (p-b (cons (i64-vec-make 1 1) (f64-vec-make 1 -1.0e16)))
+         (p-c (cons (i64-vec-make 1 1) (f64-vec-make 1 1.0)))
+         (m-cs (sf/dw-fast-merge-cs-pair (list p-a p-b p-c) 1))
+         (l2r-ok (and (fx= (i64-vec-ref (car m-cs) 0) 3) (f64= (f64-vec-ref (cdr m-cs) 0) 1.0)))
+         ;; 4. Empty merge guards across agg, fast, cd, ext
+         (dm-empty (sf/dw-fast-dict-grp-merge nil 8))
+         (cd-e1 (cd/dw-cd-merge-flat nil))
+         (cd-e2 (cd/dw-cd-merge-part-flat nil 0 2))
+         (ex-e1 (ext/dw-ext-grp-cd-merge nil))
+         (ex-e2 (ext/dw-ext-grp-cd-merge-part nil 0 2))
+         (empty-ok (and (fx= (pvec-len (sf/dictgrpresult-dict dm-empty)) 0)
+                        (fx= (cd/dwcdraw-g-cnt cd-e1) 0) (fx= (cd/dwcdraw-g-cnt cd-e2) 0)
+                        (fx= (ext/dw-ext-grp-cd-total-pcnt (list ex-e1 ex-e2)) 0))))
+    (and nz-ovf proj-dict-ok l2r-ok empty-ok)))
+
+;; Regressions for 61-bit span wraps in disjoint-st-lp & semi-join bitset, DW-I61-MIN sentinel, and OOB column guards.
+(def r615-ext-semi-join-regress () -> bool
+  (let* (;; 1. disjoint-st-lp 61-bit wrap guard: stripe0 [-7e17, 7e17] + stripe1 [8e17, 8e17+1] must return nil, not crash!
+         (sc-w (match (s/dw-make-schema "w" (s/dw-pvec-from-list
+                        (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwI64) nil))) (pvec-empty))
+                 ((res/Ok sc) sc) ((res/Err _) (error "sc-w"))))
+         (ch0 (c/make-dwchunk 2 (s/dw-pvec-from-list
+                (list (c/ChunkI64 (i64-vec-set (i64-vec-make 2 -700000000000000000) 1 700000000000000000) nil)
+                      (c/ChunkI64 (i64-vec-make 2 10) nil)))))
+         (ch1 (c/make-dwchunk 2 (s/dw-pvec-from-list
+                (list (c/ChunkI64 (i64-vec-set (i64-vec-make 2 800000000000000000) 1 800000000000000001) nil)
+                      (c/ChunkI64 (i64-vec-make 2 20) nil)))))
+         (tbl-w (c/dw-table-from-stripes sc-w (s/dw-pvec-from-list
+                  (list (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-w (pvec-push (pvec-empty) ch0) 0)
+                        (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-w (pvec-push (pvec-empty) ch1) 0)))))
+         (disj-ok (not (ext/dw-ext-stripes-disjoint-p tbl-w 0)))
+         ;; 2. dw-ext-table-topn OOB sort column returns nil safely
+         (topn-oob (and (null (ext/dw-ext-table-topn tbl-w (pvec-push (pvec-empty) (p/make-dwsortkey -1 t nil)) 5 0))
+                        (null (ext/dw-ext-table-topn tbl-w (pvec-push (pvec-empty) (p/make-dwsortkey 99 t nil)) 5 0))))
+         ;; 3. dw-semi-bits-slice 61-bit span wrap returns DwErrOverflow; DW-I61-MIN with i32 cmp keeps key!
+         (sc-sm (match (s/dw-make-schema "sm" (s/dw-pvec-from-list
+                         (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "a" (s/DwI32) nil)
+                               (s/make-dwcoldef "b" (s/DwI32) nil))) (pvec-empty))
+                  ((res/Ok sc) sc) ((res/Err _) (error "sc-sm"))))
+         (ch-sm (c/make-dwchunk 2 (s/dw-pvec-from-list
+                  (list (c/ChunkI64 (i64-vec-set (i64-vec-make 2 -1152921504606846976) 1 -1152921504606846970) nil)
+                        (c/ChunkI32 (i32-vec-make 2 1) nil) (c/ChunkI32 (i32-vec-make 2 2) nil)))))
+         (pr-lt (p/PredCmp (p/CmpLt) (p/ExprCol 1) (p/ExprCol 2)))
+         (wk-sm (pvec-push (pvec-empty) (cons ch-sm pr-lt)))
+         (sm-ovf (match (sj/dw-semi-bits-slice sc-sm wk-sm 0 -700000000000000000 700000000000000000 0 1)
+                   ((res/Err (s/DwErrOverflow _)) t) (_ nil)))
+         (sm-min (match (sj/dw-semi-bits-slice sc-sm wk-sm 0 -1152921504606846976 -1152921504606846960 0 1)
+                   ((res/Ok bj) (and (fx= (ext/dwbitsetjoin-nrows bj) 2)
+                                     (fx= (fxand (i64-vec-ref (ext/dwbitsetjoin-bits bj) 0) 1) 1)))
+                   ((res/Err _) nil)))
+         ;; 4. dw-exec-q6-asof-features OOB column indices return DwErrInvalidArg instead of crashing
+         (q6-oob (and (match (ej/dw-exec-q6-asof-features tbl-w tbl-w -1 1 0 1 0 1 0 16)
+                        ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                      (match (ej/dw-exec-q6-asof-features tbl-w tbl-w 0 1 0 1 0 1 99 16)
+                        ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))))
+    (and disj-ok topn-oob sm-ovf sm-min q6-oob)))
+
 (def main () -> str
-  (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards) (cd-and-agg-fast-paths))
+  (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
+           (cd-and-agg-fast-paths) (r615-agg-strdict-regress) (r615-ext-semi-join-regress))
     "DW_R54_OK ALL_TESTS_PASSED"
     "FAIL dw r54"))

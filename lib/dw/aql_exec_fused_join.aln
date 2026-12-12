@@ -1139,23 +1139,43 @@
                (build-2k-lp (pvec-ref fcols rk0) (pvec-ref fcols rk1) 0 nr mask fcols sc
                             (i64-vec-make nr 0) (i64-vec-make nr 0) (i32-vec-make cap -1) (i32-vec-make nr -1)))))))))
 
-  ;; Tight non-null inner loop for Q9-shaped 2-key join + unique-key join + Direct1 FaSumF64Profit.
-  (def- probe-2k-chain ((ctx P2kCtx) (lo i64) (lk0v i64-vec) (lk1v i64-vec) (epv f64-vec) (dcv f64-vec) (qtv i32-vec)
-                        (lk2v i64-vec) (i i64) (n i64) (a i64) (b i64) (b1 i64) (ep-v f64) (qty-f f64) (sl i64)
-                        (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? DwFjState)
-    (if (fx< b1 0) (probe-2k-rows ctx lo lk0v lk1v epv dcv qtv lk2v (fx+ i 1) n fv cv us)
-      (let ((ht (p2kctx-ht ctx)))
+  ;; Self-tail bucket-chain accumulator for 2-key hash join (returns (sum-delta . cnt-delta); O(1) Wasm32 stack!).
+  (def- probe-2k-chain-acc ((ht Dw2KeyHT) (scv f64-vec) (a i64) (b i64) (b1 i64)
+                            (ep-v f64) (qty-f f64) (acc f64) (cnt i64)) -> (pair f64 i64)
+    (if (fx< b1 0) (cons acc cnt)
+      (let ((nx (i32-vec-ref (dw2keyht-next ht) b1)))
         (if (and (fx= (i64-vec-ref (dw2keyht-k0 ht) b1) a) (fx= (i64-vec-ref (dw2keyht-k1 ht) b1) b))
-          (let ((v (f64- ep-v (f64* (f64-vec-ref (p2kctx-scv ctx) b1) qty-f))))
-            (probe-2k-chain ctx lo lk0v lk1v epv dcv qtv lk2v i n a b (i32-vec-ref (dw2keyht-next ht) b1) ep-v qty-f sl
-                            (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) v))
-                            (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) 1))
-                            (u8-vec-set us sl 1)))
-          (probe-2k-chain ctx lo lk0v lk1v epv dcv qtv lk2v i n a b (i32-vec-ref (dw2keyht-next ht) b1) ep-v qty-f sl fv cv us)))))
+          (let ((v (f64- ep-v (f64* (f64-vec-ref scv b1) qty-f))))
+            (probe-2k-chain-acc ht scv a b nx ep-v qty-f (f64+ acc v) (fx+ cnt 1)))
+          (probe-2k-chain-acc ht scv a b nx ep-v qty-f acc cnt)))))
 
+  ;; Unified self-tail chunk+row loop for Q9 2-key join + unique-key join + Direct1 profit (O(1) Wasm32 stack!).
   (def- probe-2k-rows ((ctx P2kCtx) (lo i64) (lk0v i64-vec) (lk1v i64-vec) (epv f64-vec) (dcv f64-vec) (qtv i32-vec)
                        (lk2v i64-vec) (i i64) (n i64) (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? DwFjState)
-    (if (fx>= i n) (probe-2k-work-lp ctx (fx+ lo 1) fv cv us)
+    (if (fx>= i n)
+      (if (fx>= lo (p2kctx-hi ctx))
+        (make-dwfjstate fv (i64-vec-make (p2kctx-ns ctx) 0) cv us (p2kctx-ns ctx) 1)
+        (let* ((it (pvec-ref (p2kctx-work ctx) lo)) (ch (car it)) (cols (c/dwchunk-cols ch)))
+          (if (not (null (cdr it))) nil
+            (match (pvec-ref cols (p2kctx-lk0 ctx))
+              ((c/ChunkI64 k0v nil)
+               (match (pvec-ref cols (p2kctx-lk1 ctx))
+                 ((c/ChunkI64 k1v nil)
+                  (match (pvec-ref cols (p2kctx-lk2 ctx))
+                    ((c/ChunkI64 k2v nil)
+                     (match (pvec-ref cols (p2kctx-ac ctx))
+                       ((c/ChunkF64 epv1 nil)
+                        (match (pvec-ref cols (p2kctx-bc ctx))
+                          ((c/ChunkF64 dcv1 nil)
+                           (match (pvec-ref cols (p2kctx-dc ctx))
+                             ((c/ChunkI32 qtv1 nil)
+                              (probe-2k-rows ctx (fx+ lo 1) k0v k1v epv1 dcv1 qtv1 k2v 0 (c/dwchunk-rows ch) fv cv us))
+                             (_ nil)))
+                          (_ nil)))
+                       (_ nil)))
+                    (_ nil)))
+                 (_ nil)))
+              (_ nil)))))
       (let ((k2 (i64-vec-ref lk2v i)) (bmin2 (p2kctx-bmin2 ctx)))
         (if (and (fx>= k2 bmin2) (fx<= k2 (p2kctx-bmax2 ctx)))
           (let ((b2 (fx- (i32-vec-ref (p2kctx-dir2 ctx) (fx- k2 bmin2)) 1)))
@@ -1164,36 +1184,23 @@
                      (b1 (i32-vec-ref (dw2keyht-head ht) (hash-2k a b (dw2keyht-mask ht)))))
                 (if (fx< b1 0)
                   (probe-2k-rows ctx lo lk0v lk1v epv dcv qtv lk2v (fx+ i 1) n fv cv us)
-                  (let ((sl (fx- (i64-vec-ref (p2kctx-g2v ctx) b2) (p2kctx-gmin ctx)))
-                        (ep-v (f64* (f64-vec-ref epv i) (f64- 1.0 (f64-vec-ref dcv i))))
-                        (qty-f (f64 (i32-vec-ref qtv i))))
-                    (probe-2k-chain ctx lo lk0v lk1v epv dcv qtv lk2v i n a b b1 ep-v qty-f sl fv cv us))))
+                  (let* ((ep-v (f64* (f64-vec-ref epv i) (f64- 1.0 (f64-vec-ref dcv i))))
+                         (qty-f (f64 (i32-vec-ref qtv i)))
+                         (pr (probe-2k-chain-acc ht (p2kctx-scv ctx) a b b1 ep-v qty-f 0.0 0))
+                         (dc (cdr pr)))
+                    (if (fx<= dc 0)
+                      (probe-2k-rows ctx lo lk0v lk1v epv dcv qtv lk2v (fx+ i 1) n fv cv us)
+                      (let ((sl (fx- (i64-vec-ref (p2kctx-g2v ctx) b2) (p2kctx-gmin ctx))))
+                        (probe-2k-rows ctx lo lk0v lk1v epv dcv qtv lk2v (fx+ i 1) n
+                                       (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) (car pr)))
+                                       (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) dc))
+                                       (u8-vec-set us sl 1)))))))
               (probe-2k-rows ctx lo lk0v lk1v epv dcv qtv lk2v (fx+ i 1) n fv cv us)))
           (probe-2k-rows ctx lo lk0v lk1v epv dcv qtv lk2v (fx+ i 1) n fv cv us)))))
 
   (def- probe-2k-work-lp ((ctx P2kCtx) (lo i64) (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? DwFjState)
-    (if (fx>= lo (p2kctx-hi ctx)) (make-dwfjstate fv (i64-vec-make (p2kctx-ns ctx) 0) cv us (p2kctx-ns ctx) 1)
-      (let* ((it (pvec-ref (p2kctx-work ctx) lo)) (ch (car it)) (cols (c/dwchunk-cols ch)))
-        (if (not (null (cdr it))) nil
-          (match (pvec-ref cols (p2kctx-lk0 ctx))
-            ((c/ChunkI64 k0v nil)
-             (match (pvec-ref cols (p2kctx-lk1 ctx))
-               ((c/ChunkI64 k1v nil)
-                (match (pvec-ref cols (p2kctx-lk2 ctx))
-                  ((c/ChunkI64 k2v nil)
-                   (match (pvec-ref cols (p2kctx-ac ctx))
-                     ((c/ChunkF64 epv nil)
-                      (match (pvec-ref cols (p2kctx-bc ctx))
-                        ((c/ChunkF64 dcv nil)
-                         (match (pvec-ref cols (p2kctx-dc ctx))
-                           ((c/ChunkI32 qtv nil)
-                            (probe-2k-rows ctx lo k0v k1v epv dcv qtv k2v 0 (c/dwchunk-rows ch) fv cv us))
-                           (_ nil)))
-                        (_ nil)))
-                     (_ nil)))
-                  (_ nil)))
-               (_ nil)))
-            (_ nil))))))
+    (let ((e64 (i64-vec-make 0 0)) (ef (f64-vec-make 0 0.0)))
+      (probe-2k-rows ctx lo e64 e64 ef ef (i32-vec-make 0 0) e64 0 0 fv cv us)))
 
   ;; Fused 2-key hash join + trailing unique-key join + Direct1 FaSumF64Profit slice (returns nil if types don't match).
   (def dw-fj-2k-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lk0 i64) (lk1 i64) (lk2 i64)
@@ -1330,12 +1337,15 @@
         ((fx= (c/dwtable-total-rows tbl) 0) (cons 0 1))
         (t
          (let ((zm (au/dw-col-int-zone-st sts ci 0 (pvec-len sts) nil)))
-           (if (null zm) nil
+           (if (null zm)
+             nil
              (match zm
                ((c/IntZone mn mx nn _ _)
-                (if (fx= nn 0) (cons 0 1)
-                  (let ((span (fx+ (fx- mx mn) 1)))
-                    (if (and (fx>= span 1) (fx<= span 524288)) (cons mn span) nil))))
+                 (cond
+                   ((fx= nn 0) (cons 0 1))
+                   ((and (fx<= mn mx) (c/dw-zone-span-below-p mn mx 524288))
+                    (cons mn (fx+ (fx- mx mn) 1)))
+                   (t nil)))
                (_ nil))))))))
 
   ;; Compute (min . span) for column ci of a 1-way join (ltbl + rtbl).
@@ -1373,12 +1383,15 @@
           ((fx= (c/dwtable-total-rows ltbl) 0) (vec 0 1 nil))
           (t
            (let ((zm (au/dw-col-int-zone-st sts ci 0 (pvec-len sts) nil)))
-             (if (null zm) nil
+             (if (null zm)
+               nil
                (match zm
                  ((c/IntZone mn mx nn nl _)
-                  (if (fx= nn 0) (vec 0 1 (fx> nl 0))
-                    (let ((span (fx+ (fx- mx mn) 1)))
-                      (if (and (fx>= span 1) (fx<= span 524288)) (vec mn span (fx> nl 0)) nil))))
+                   (cond
+                     ((fx= nn 0) (vec 0 1 (fx> nl 0)))
+                     ((and (fx<= mn mx) (c/dw-zone-span-below-p mn mx 524288))
+                      (vec mn (fx+ (fx- mx mn) 1) (fx> nl 0)))
+                     (t nil)))
                  (_ nil)))))))
       (let* ((bi (mp-find-build roffs ci 0 (pvec-len builds)))
              (b (pvec-ref builds bi)) (rci (fx- ci (i64-vec-ref roffs bi))))
@@ -1544,20 +1557,17 @@
     (probe-first bool)
     (hi i64))
 
-  ;; Rehash continuation: probe nks/nus uniquely for br and insert (br, v) into nks/nus/nvs.
-  (def- dr-rehash-probe ((ctx DisjRidCtx) (lo i64) (kd i64-vec) (ed f64-vec) (dd f64-vec) (idx (? i32-vec))
-                         (ni i64) (n i64) (dir i32-vec) (bmin i64) (bmax i64)
-                         (oks i64-vec) (ous u8-vec) (ovs f64-vec) (oi i64) (ocap i64) (ncap i64) (ncnt i64)
-                         (br i64) (v f64) (sl i64) (nmask i64)
-                         (nks !i64-vec) (nus !u8-vec) (nvs !f64-vec))
-                        -> (res/Result (? (tuple i64-vec u8-vec f64-vec i64 i64)) s/DwErr)
-    (if (fx= (u8-vec-ref nus sl) 0)
-      (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs (fx+ oi 1) ocap ncap ncnt nmask
-                    (i64-vec-set nks sl br) (u8-vec-set nus sl 1) (f64-vec-set nvs sl v))
-      (dr-rehash-probe ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs oi ocap ncap ncnt
-                       br v (fxand (fx+ sl 1) nmask) nmask nks nus nvs)))
+  ;; Borrowed self-tail probe leaves for disjoint-stripe local hash-agg (zero mutual recursion -> O(1) Wasm32 stack!).
+  (def- dr-find-empty ((nus &u8-vec) (sl i64) (nmask i64)) -> i64
+    (if (fx= (u8-vec-ref nus sl) 0) sl (dr-find-empty nus (fxand (fx+ sl 1) nmask) nmask)))
 
-  ;; Rehash local (oks, ous, ovs) into 2x-larger arrays in pure FBIP continuation-passing style -> tail-calls dr-rows-lp.
+  (def- dr-find-slot ((ks &i64-vec) (us &u8-vec) (br i64) (sl i64) (mask i64)) -> i64
+    (cond
+      ((fx= (u8-vec-ref us sl) 0) sl)
+      ((fx= (i64-vec-ref ks sl) br) sl)
+      (t (dr-find-slot ks us br (fxand (fx+ sl 1) mask) mask))))
+
+  ;; Rehash local (oks, ous, ovs) into 2x-larger arrays in pure FBIP -> tail-calls dr-rows-lp (O(log N) depth).
   (def- dr-rehash-lp ((ctx DisjRidCtx) (lo i64) (kd i64-vec) (ed f64-vec) (dd f64-vec) (idx (? i32-vec))
                       (ni i64) (n i64) (dir i32-vec) (bmin i64) (bmax i64)
                       (oks i64-vec) (ous u8-vec) (ovs f64-vec) (oi i64) (ocap i64) (ncap i64) (ncnt i64) (nmask i64)
@@ -1566,74 +1576,66 @@
     (cond
       ((fx>= oi ocap) (dr-rows-lp ctx lo kd ed dd idx ni n dir bmin bmax nks nus nvs ncap ncnt))
       ((fx= (u8-vec-ref ous oi) 1)
-       (let ((br (i64-vec-ref oks oi)) (v (f64-vec-ref ovs oi)))
-         (dr-rehash-probe ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs oi ocap ncap ncnt
-                          br v (au/dw-hash-i64-slot br nmask) nmask nks nus nvs)))
+       (let* ((br (i64-vec-ref oks oi)) (v (f64-vec-ref ovs oi))
+              (sl (dr-find-empty nus (au/dw-hash-i64-slot br nmask) nmask)))
+         (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs (fx+ oi 1) ocap ncap ncnt nmask
+                       (i64-vec-set nks sl br) (u8-vec-set nus sl 1) (f64-vec-set nvs sl v))))
       (t (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs (fx+ oi 1) ocap ncap ncnt nmask nks nus nvs))))
 
-  ;; Probe ks/us uniquely for br, accumulate v into vs[sl], and rehash on >= 50% load (pure FBIP, 0 COW!).
-  (def- dr-probe-ins ((ctx DisjRidCtx) (lo i64) (kd i64-vec) (ed f64-vec) (dd f64-vec) (idx (? i32-vec))
-                      (ni i64) (n i64) (dir i32-vec) (bmin i64) (bmax i64)
-                      (br i64) (v f64) (sl i64) (mask i64)
-                      (ks !i64-vec) (us !u8-vec) (vs !f64-vec) (cap i64) (cnt i64))
-                     -> (res/Result (? (tuple i64-vec u8-vec f64-vec i64 i64)) s/DwErr)
-    (let ((u (u8-vec-ref us sl)))
-      (cond
-        ((fx= u 0)
-         (let* ((ncnt (fx+ cnt 1))
-                ((ks1 !i64-vec) (i64-vec-set ks sl br))
-                ((us1 !u8-vec) (u8-vec-set us sl 1))
-                ((vs1 !f64-vec) (f64-vec-set vs sl v)))
-           (if (fx>= (fxshl ncnt 1) cap)
-             (let ((ncap (fxshl cap 1)))
-               (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax ks1 us1 vs1 0 cap ncap ncnt (fx- ncap 1)
-                             (i64-vec-make ncap 0) (u8-vec-make ncap 0) (f64-vec-make ncap 0.0)))
-             (dr-rows-lp ctx lo kd ed dd idx ni n dir bmin bmax ks1 us1 vs1 cap ncnt))))
-        ((fx= (i64-vec-ref ks sl) br)
-         (dr-rows-lp ctx lo kd ed dd idx ni n dir bmin bmax ks us (f64-vec-set vs sl (f64+ (f64-vec-ref vs sl) v)) cap cnt))
-        (t
-         (dr-probe-ins ctx lo kd ed dd idx ni n dir bmin bmax br v (fxand (fx+ sl 1) mask) mask ks us vs cap cnt)))))
-
-  ;; Tight non-null row loop updating worker-local hash table for disjoint-stripe FaSumF64M1M join.
+  ;; Unified self-tail chunk+row loop for disjoint-stripe local hash-agg (O(1) stack on Wasm32 --wasm-no-tail-call!).
   (def- dr-rows-lp ((ctx DisjRidCtx) (lo i64) (kd i64-vec) (ed f64-vec) (dd f64-vec) (idx (? i32-vec))
                     (i i64) (n i64) (dir i32-vec) (bmin i64) (bmax i64)
                     (ks !i64-vec) (us !u8-vec) (vs !f64-vec) (cap i64) (cnt i64))
                    -> (res/Result (? (tuple i64-vec u8-vec f64-vec i64 i64)) s/DwErr)
-    (if (fx>= i n) (dr-work-lp ctx (fx+ lo 1) ks us vs cap cnt)
+    (if (fx>= i n)
+      (if (fx>= lo (disjridctx-hi ctx)) (res/Ok (vec ks us vs cap cnt))
+        (let* ((it (pvec-ref (disjridctx-work ctx) lo)) (ch (car it)) (spred (cdr it))
+               (uix (disjridctx-uix ctx)))
+          (match (narrow1-chunk (disjridctx-lsc ctx) ch spred (disjridctx-lk ctx) uix (disjridctx-probe-first ctx))
+            ((res/Err e) (res/Err e))
+            ((res/Ok msel)
+             (let ((n1 (if (null msel) (c/dwchunk-rows ch) (c/dwselvec-len msel)))
+                   (idx1 (if (null msel) nil (c/dwselvec-idx msel))))
+               (if (fx= n1 0)
+                 (dr-rows-lp ctx (fx+ lo 1) kd ed dd idx 0 0 dir bmin bmax ks us vs cap cnt)
+                 (let ((cols (c/dwchunk-cols ch)))
+                   (match (pvec-ref cols (disjridctx-lk ctx))
+                     ((c/ChunkI64 kd1 nil)
+                      (match (pvec-ref cols (disjridctx-ac ctx))
+                        ((c/ChunkF64 ed1 nil)
+                         (match (pvec-ref cols (disjridctx-bc ctx))
+                           ((c/ChunkF64 dd1 nil)
+                            (dr-rows-lp ctx (fx+ lo 1) kd1 ed1 dd1 idx1 0 n1 dir bmin bmax ks us vs cap cnt))
+                           (_ (res/Ok nil))))
+                        (_ (res/Ok nil))))
+                     (_ (res/Ok nil))))))))))
       (let* ((r (if (null idx) i (i32-vec-ref idx i))) (k (i64-vec-ref kd r)))
         (if (and (fx>= k bmin) (fx<= k bmax))
           (let ((br (fx- (i32-vec-ref dir (fx- k bmin)) 1)))
             (if (fx>= br 0)
-              (let ((v (f64* (f64-vec-ref ed r) (f64- 1.0 (f64-vec-ref dd r)))) (mask (fx- cap 1)))
-                (dr-probe-ins ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax br v (au/dw-hash-i64-slot br mask) mask ks us vs cap cnt))
+              (let* ((v (f64* (f64-vec-ref ed r) (f64- 1.0 (f64-vec-ref dd r)))) (mask (fx- cap 1))
+                     (sl (dr-find-slot ks us br (au/dw-hash-i64-slot br mask) mask)))
+                (if (fx= (u8-vec-ref us sl) 0)
+                  (let* ((ncnt (fx+ cnt 1))
+                         ((ks1 !i64-vec) (i64-vec-set ks sl br))
+                         ((us1 !u8-vec) (u8-vec-set us sl 1))
+                         ((vs1 !f64-vec) (f64-vec-set vs sl v)))
+                    (if (fx>= (fxshl ncnt 1) cap)
+                      (let ((ncap (fxshl cap 1)))
+                        (dr-rehash-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks1 us1 vs1 0 cap ncap ncnt (fx- ncap 1)
+                                      (i64-vec-make ncap 0) (u8-vec-make ncap 0) (f64-vec-make ncap 0.0)))
+                      (dr-rows-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks1 us1 vs1 cap ncnt)))
+                  (dr-rows-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks us
+                              (f64-vec-set vs sl (f64+ (f64-vec-ref vs sl) v)) cap cnt)))
               (dr-rows-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks us vs cap cnt)))
           (dr-rows-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks us vs cap cnt)))))
 
-  ;; Worklist driver for disjoint-stripe local hash-agg; returns nil on nullable chunks so caller falls back cleanly.
+  ;; Worklist entry for disjoint-stripe local hash-agg; returns nil on nullable chunks so caller falls back cleanly.
   (def- dr-work-lp ((ctx DisjRidCtx) (lo i64) (ks !i64-vec) (us !u8-vec) (vs !f64-vec) (cap i64) (cnt i64))
                    -> (res/Result (? (tuple i64-vec u8-vec f64-vec i64 i64)) s/DwErr)
-    (if (fx>= lo (disjridctx-hi ctx)) (res/Ok (vec ks us vs cap cnt))
-      (let* ((it (pvec-ref (disjridctx-work ctx) lo)) (ch (car it)) (spred (cdr it))
-             (uix (disjridctx-uix ctx)))
-        (match (narrow1-chunk (disjridctx-lsc ctx) ch spred (disjridctx-lk ctx) uix (disjridctx-probe-first ctx))
-          ((res/Err e) (res/Err e))
-          ((res/Ok msel)
-           (let ((n (if (null msel) (c/dwchunk-rows ch) (c/dwselvec-len msel)))
-                 (idx (if (null msel) nil (c/dwselvec-idx msel))))
-             (if (fx= n 0)
-               (dr-work-lp ctx (fx+ lo 1) ks us vs cap cnt)
-               (let ((cols (c/dwchunk-cols ch)))
-                 (match (pvec-ref cols (disjridctx-lk ctx))
-                   ((c/ChunkI64 kd nil)
-                    (match (pvec-ref cols (disjridctx-ac ctx))
-                      ((c/ChunkF64 ed nil)
-                       (match (pvec-ref cols (disjridctx-bc ctx))
-                         ((c/ChunkF64 dd nil)
-                          (dr-rows-lp ctx lo kd ed dd idx 0 n (sj/dwuniqidx-dir uix)
-                                      (sj/dwuniqidx-bmin uix) (sj/dwuniqidx-bmax uix) ks us vs cap cnt))
-                         (_ (res/Ok nil))))
-                      (_ (res/Ok nil))))
-                   (_ (res/Ok nil)))))))))))
+    (let ((uix (disjridctx-uix ctx)) (ef (f64-vec-make 0 0.0)))
+      (dr-rows-lp ctx lo (i64-vec-make 0 0) ef ef nil 0 0 (sj/dwuniqidx-dir uix)
+                  (sj/dwuniqidx-bmin uix) (sj/dwuniqidx-bmax uix) ks us vs cap cnt)))
 
   ;; Scan local worker hash table keeping only Top-kcap (br, sum, tie-val) candidates.
   (def- dr-topk-lp ((ks i64-vec) (us u8-vec) (vs f64-vec) (tcol c/DwColChunk) (cap i64) (i i64)
@@ -1933,7 +1935,7 @@
   (def dw-fj-unwrap-bits ((rs (list (res/Result ext/DwBitSetJoin s/DwErr))) (acc (list ext/DwBitSetJoin))) -> (res/Result (list ext/DwBitSetJoin) s/DwErr)
     (if (null rs) (res/Ok (reverse acc)) (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok b) (dw-fj-unwrap-bits (cdr rs) (cons b acc))))))
 
-  ;; Match non-null ChunkStrDict column referenced by a single string predicate, or -1.
+  ;; Match non-null physical ChunkStrDict column referenced by a single string predicate, or -1.
   (def dw-fj-match-dict-pred-col ((sc s/DwSchema) (sts (pvec c/DwStripe)) (pr (? p/DwPred))) -> i64
     (if (null pr) -1
       (let ((fc (match pr
@@ -1962,11 +1964,12 @@
                                   (lk i64) (rk i64) (fpred p/DwPred) (es (pvec p/DwExpr)) (nms (pvec str))
                                   (keys (pvec p/DwSortKey)) (lim i64) (off i64)) -> (res/Result (? (list (pvec s/DwVal))) s/DwErr)
     (let* ((lsc (c/dwtable-schema ltbl)) (ln (s/dw-schema-col-count lsc))
-           (r0 (if (not (fx= (c/dwtable-total-rows rtbl) 1)) nil
-                 (let ((chs (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes rtbl) 0))))
-                   (if (not (fx= (c/dwchunk-rows (pvec-ref chs 0)) 1)) nil
+           (rsts (c/dwtable-stripes rtbl))
+           (r0 (if (or (not (fx= (c/dwtable-total-rows rtbl) 1)) (fx= (pvec-len rsts) 0)) nil
+                 (let ((chs (c/dwstripe-chunks (pvec-ref rsts 0))))
+                   (if (or (fx= (pvec-len chs) 0) (not (fx= (c/dwchunk-rows (pvec-ref chs 0)) 1))) nil
                      (let ((cs (c/dwchunk-cols (pvec-ref chs 0)))) (ext-r0-cols (c/dwtable-schema rtbl) cs 0 (pvec-len cs) (pvec-empty))))))))
-      (if (or (null r0) (not (safe-1row-pred-p fpred ln)) (fx>= rk (pvec-len r0))) (res/Ok nil)
+      (if (or (null r0) (not (safe-1row-pred-p fpred ln)) (fx< rk 0) (fx>= rk (pvec-len r0))) (res/Ok nil)
         (let ((rkv (pvec-ref r0 rk)))
           (if (match rkv (s/DwValNull t) (_ nil)) (res/Ok (list))
             (let* ((cproj (au/dw-extract-col-proj-lp es 0 (pvec-len es) (pvec-empty)))
