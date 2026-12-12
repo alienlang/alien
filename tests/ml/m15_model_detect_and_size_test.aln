@@ -277,7 +277,20 @@
            (d2 (cat "" (sh/mktemp-dir "m15-size-miss")))
            (_2 (fake-root! d2 nil "rt_cuda_mxfp4.h"))
            (miss (run-size (list "--check" "--root" d2)))
-           (_r1 (sh/rm-rf d1)) (_r2 (sh/rm-rf d2)))
+           (d3 (cat "" (sh/mktemp-dir "m15-size-hostile")))
+           (_3 (fake-root! d3 nil ""))
+           (fifo (sh/path-join d3 "bin.fifo"))
+           (eloop (sh/path-join d3 "bin.loop"))
+           (noread (sh/path-join d3 "bin.000"))
+           (_mf (sh/exec-cmd (list "mkfifo" fifo) ""))
+           (_ml (sh/exec-cmd (list "ln" "-s" eloop eloop) ""))
+           (_wn (sh/write-atomic noread "ELF" 420))
+           (_cn (sh/chmod "000" noread))
+           (h-fifo (run-size (list "--check" "--root" d3 "--bin" fifo)))
+           (h-eloop (run-size (list "--check" "--root" d3 "--bin" eloop)))
+           (h-000 (run-size (list "--check" "--root" d3 "--bin" noread)))
+           (_cn2 (sh/chmod "644" noread))
+           (_r1 (sh/rm-rf d1)) (_r2 (sh/rm-rf d2)) (_r3 (sh/rm-rf d3)))
       (total (list (check "size: repo footprints within budget (--check rc 0)"
                           (and (fx= (car real) 0) (s/contains (cdr real) "[PASS] check-ml-rt-size")))
                    (check "size: repo report names the FA4 and cuBLASLt FP8 headers"
@@ -287,7 +300,15 @@
                    (check "size: report mode warns but exits 0" (and (fx= (car rep) 0) (s/contains (cdr rep) "[WARN]")))
                    (check "size: missing binary is a [SKIP], never a pass" (s/contains (cdr big) "[SKIP] alien-ml-rt binary"))
                    (check "size: missing tracked header is a stale budget"
-                          (and (fx= (car miss) 1) (s/contains (cdr miss) "rt_cuda_mxfp4.h: tracked header is missing"))))
+                          (and (fx= (car miss) 1) (s/contains (cdr miss) "rt_cuda_mxfp4.h: tracked header is missing")))
+                   (check "size: FIFO --bin fails closed without hanging"
+                          (and (fx= (car h-fifo) 1) (s/contains (cdr h-fifo) "not a regular file")))
+                   (check "size: ELOOP --bin fails closed without trapping"
+                          (and (fx= (car h-eloop) 1) (s/contains (cdr h-eloop) "cannot stat")))
+                   (if (fx= (car h-000) 0)
+                     (progn (print "[SKIP] size: chmod 000 --bin (running with CAP_DAC_OVERRIDE)") 0)
+                     (check "size: chmod 000 --bin fails closed without trapping"
+                            (and (fx= (car h-000) 1) (s/contains (cdr h-000) "cannot read")))))
              0))))
 
 ;; Adversarial hardening: 61-bit wrap safety, fail-closed JSON/shard/TP4 checks.
