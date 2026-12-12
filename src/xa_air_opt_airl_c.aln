@@ -2056,7 +2056,7 @@
                   (fx= (xa-air-opt-st-count-callee fc "h_fix") 1)
                   (fx= (xa-air-opt-st-count-callee fc "id_i") 1)
                   (fx= (xa-air-opt-st-count-callee fc "lp_fix") 1))))
-    (xa-air-opt-licm-st-fails (list (xa-air-opt-licm-st-check ok "c3-sl-fix-imm-loop-guards")) nil)))
+    (append (xa-air-opt-licm-st-fails (list (xa-air-opt-licm-st-check ok "c3-sl-fix-imm-loop-guards")) nil) (xa-air-opt-r2-selftest))))
 
 ;;; ============================================================================
 ;;; 10. AIR-L Algebraic Folds (OR-Mask Merge, Shifted Bit-Test, Disjoint Bit-Test
