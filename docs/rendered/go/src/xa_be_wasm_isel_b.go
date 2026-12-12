@@ -933,7 +933,16 @@ func xaBeWasmEmitTailcall(tm any, fx any, mc any, acc any) any {
 	tg := xaBeWasmRetguard(xaAirTermAttrs(tm))
 	if (alTruthy(same) && (tg == nil) && (!(alTruthy(xaBeWasmVariadicP(nm, mc))))) {
 		r := xaBeWasmOps(alTail(args), xaBeWasmInfoPvts(info), fx, mc, acc)
-		return alCons(xaBeWasmRcall(nth(0, info), alTail(r), xaBeWasmEpi(fx, alTail(r), alHead(r))), alTail(r))
+		if alTruthy(xaBeWasmO(alTail(r), "no-tail-call")) {
+			return alCons(func() any {
+				__th_1 := alHead(r)
+				__th_2 := xaObjWasmCall(nth(0, info), __th_1)
+				__th_3 := xaBeWasmEpi(fx, alTail(r), __th_2)
+				return xaObjWasmReturn(__th_3)
+			}(), alTail(r))
+		} else {
+			return alCons(xaObjWasmReturnCall(nth(0, info), xaBeWasmEpi(fx, alTail(r), alHead(r))), alTail(r))
+		}
 	} else {
 		cr := xaBeWasmEmitCallCore(nm, alTail(args), fx, mc, acc)
 		return alCons(xaBeWasmGuardRet(tg, nth(2, cr), fx, nth(1, cr), xaBeWasmCallLegacy(info, nth(0, cr))), nth(1, cr))
@@ -985,7 +994,10 @@ func xaBeWasmEmitTailcallClo(tm any, fx any, mc any, acc any) any {
 	cargs := alTail(args)
 	tg := xaBeWasmRetguard(xaAirTermAttrs(tm))
 	argc := xaListLen(cargs)
-	tailP := ((tg == nil) && (argc <= 1024) && alEqual(alGet(fx, "res"), []any{126}))
+	tailP := ((!(alTruthy(xaBeWasmO(mc, "no-tail-call")))) &&
+		(tg == nil) &&
+		(argc <= 1024) &&
+		alEqual(alGet(fx, "res"), []any{126}))
 	r1 := func() any { if alTruthy(tailP) { return xaBeWasmStageTail(cargs, 0, fx, mc, acc) }; return xaBeWasmStage(cargs, 0, fx, mc, acc) }()
 	r2 := xaBeWasmCloCallee(alHead(args), argc, tailP, fx, alTail(r1), alHead(r1))
 	if alTruthy(tailP) {

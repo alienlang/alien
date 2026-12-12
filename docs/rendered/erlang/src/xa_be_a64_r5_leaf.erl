@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 79 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 80 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_a64_r5_media_leaf_ir/2, xa_be_a64_pair_gap1_store/2, xa_be_a64_pp_re_pair/3, xa_be_a64_pp_ext_rule/8, xa_be_a64_pp_try_cset_gap/8, xa_be_a64_pp_val_cse/1, xa_be_a64_pp_fwd_fp_reloads/2, xa_be_a64_pp_hoist_base_off/6, xa_be_a64_pp_hoist_arg_base/6, xa_be_a64_opt_trackb_selftest/0]).
 
@@ -2651,6 +2651,21 @@ xa_be_a64_acse_rw_all(Bvec, I, Nb, InM, Acc) ->
             )
     end.
 
+%% Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers).
+% local
+xa_be_a64_acse_seed_adr(Xs, LblM, InM) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> InM;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            In1 = case (((Op =:= 'adr-lbl') orelse (Op =:= 'adr-lbl-add')) andalso maps:is_key(al_nth(2, Ins), LblM)) of
+                true -> al_put(InM, maps:get(al_nth(2, Ins), LblM, nil), #{});
+                false -> InM
+            end,
+            xa_be_a64_acse_seed_adr(al_cdr(Xs), LblM, In1)
+    end.
+
 %% CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
 %% Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
 xa_be_a64_pp_val_cse(Xs) ->
@@ -2664,7 +2679,8 @@ xa_be_a64_pp_val_cse(Xs) ->
             case ((Nb =:= 0) orelse (Nb > 800)) of
                 true -> Xs;
                 false ->
-                    InM = xa_be_a64_acse_solve(Bvec, Nb, LblM, al_put(#{}, 0, #{}), 8),
+                    In0 = xa_be_a64_acse_seed_adr(Xs, LblM, al_put(#{}, 0, #{})),
+                    InM = xa_be_a64_acse_solve(Bvec, Nb, LblM, In0, 8),
                     case (InM =:= nil orelse InM =:= []) of
                         true -> Xs;
                         false -> xa_be_a64_acse_rw_all(Bvec, 0, Nb, InM, nil)
@@ -3813,6 +3829,20 @@ xa_be_a64_opt_trackb_selftest() ->
         ]
     ),
     CseBr = xa_be_a64_pp_val_cse([[lbl, "f"], ['add-i', 16, 0, 11], [br, 1], [lbl, ".Lj"], ['add-i', 16, 0, 11], [ret]]),
+    CseAdr = xa_be_a64_pp_val_cse(
+        [
+            [lbl, "f"],
+            ['adr-lbl', 16, 10],
+            [movz, 19, 42, 0],
+            [bl, "rt_b_error"],
+            [movz, 19, 7, 0],
+            [b, 10],
+            [lbl, 10],
+            [movz, 19, 7, 0],
+            ['mov-rr', 0, 19],
+            [ret]
+        ]
+    ),
     FpOk = xa_be_a64_pp_fwd_fp_reloads(
         [
             [lbl, "f"],
@@ -3967,6 +3997,7 @@ xa_be_a64_opt_trackb_selftest() ->
             [ret]
         ]) andalso
         (xa_list_len(CseBr) =:= 6) andalso
+        (xa_list_len(CseAdr) =:= 10) andalso
         (FpOk =:= [[lbl, "f"], ['stur-x', 1, 29, -24], ['cmp-i', 2, 0], [bcond, "eq", ".Le"], [lbl, ".Le"], [ret]]) andalso
         (xa_list_len(FpAlloca) =:= 5) andalso
         (xa_list_len(FpCall) =:= 5) andalso

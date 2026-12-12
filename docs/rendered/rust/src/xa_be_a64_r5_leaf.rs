@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 80 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2667,6 +2667,24 @@ fn xa_be_a64_acse_rw_all(bvec: Val, i: i64, nb: i64, in_m: Val, acc: Val) -> Val
     }
 }
 
+/// Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers).
+// local
+fn xa_be_a64_acse_seed_adr(xs: Val, lbl_m: Val, in_m: Val) -> Val {
+    if xs.is_none() {
+        in_m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let in1 = if ((al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add"))) &&
+                lbl_m.contains_key(nth(2, ins))) {
+            map_put(in_m, lbl_m.get(nth(2, ins)), HashMap::new())
+        } else {
+            in_m
+        };
+        xa_be_a64_acse_seed_adr(tail(xs), lbl_m, in1)
+    }
+}
+
 /// CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
 /// Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
 pub fn xa_be_a64_pp_val_cse(xs: Val) -> Val {
@@ -2680,7 +2698,8 @@ pub fn xa_be_a64_pp_val_cse(xs: Val) -> Val {
         if ((nb == 0) || (nb > 800)) {
             xs
         } else {
-            let in_m = xa_be_a64_acse_solve(bvec, nb, lbl_m, map_put(HashMap::new(), 0, HashMap::new()), 8);
+            let in0 = xa_be_a64_acse_seed_adr(xs, lbl_m, map_put(HashMap::new(), 0, HashMap::new()));
+            let in_m = xa_be_a64_acse_solve(bvec, nb, lbl_m, in0, 8);
             if in_m.is_none() {
                 xs
             } else {
@@ -3616,6 +3635,18 @@ pub fn xa_be_a64_opt_trackb_selftest() -> Val {
         vec![sym("add-i"), 16, 0, 11],
         vec![sym("ret")]
     ]);
+    let cse_adr = xa_be_a64_pp_val_cse(vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("adr-lbl"), 16, 10],
+        vec![sym("movz"), 19, 42, 0],
+        vec![sym("bl"), "rt_b_error"],
+        vec![sym("movz"), 19, 7, 0],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 10],
+        vec![sym("movz"), 19, 7, 0],
+        vec![sym("mov-rr"), 0, 19],
+        vec![sym("ret")]
+    ]);
     let fp_ok = xa_be_a64_pp_fwd_fp_reloads(vec![
         vec![sym("lbl"), "f"],
         vec![sym("stur-x"), 1, 29, -24],
@@ -3783,29 +3814,32 @@ pub fn xa_be_a64_opt_trackb_selftest() -> Val {
                                             (
                                                 (xa_list_len(cse_br) == 6) &&
                                                 (
-                                                    (fp_ok == vec![
-                                                        vec![sym("lbl"), "f"],
-                                                        vec![sym("stur-x"), 1, 29, -24],
-                                                        vec![sym("cmp-i"), 2, 0],
-                                                        vec![sym("bcond"), "eq", ".Le"],
-                                                        vec![sym("lbl"), ".Le"],
-                                                        vec![sym("ret")]
-                                                    ]) &&
+                                                    (xa_list_len(cse_adr) == 10) &&
                                                     (
-                                                        (xa_list_len(fp_alloca) == 5) &&
+                                                        (fp_ok == vec![
+                                                            vec![sym("lbl"), "f"],
+                                                            vec![sym("stur-x"), 1, 29, -24],
+                                                            vec![sym("cmp-i"), 2, 0],
+                                                            vec![sym("bcond"), "eq", ".Le"],
+                                                            vec![sym("lbl"), ".Le"],
+                                                            vec![sym("ret")]
+                                                        ]) &&
                                                         (
-                                                            (xa_list_len(fp_call) == 5) &&
+                                                            (xa_list_len(fp_alloca) == 5) &&
                                                             (
-                                                                (xa_list_len(fp_movk) == 5) &&
+                                                                (xa_list_len(fp_call) == 5) &&
                                                                 (
-                                                                    (xa_list_len(fp_strrx) == 5) &&
+                                                                    (xa_list_len(fp_movk) == 5) &&
                                                                     (
-                                                                        (xa_list_len(cse_unk) == 5) &&
+                                                                        (xa_list_len(fp_strrx) == 5) &&
                                                                         (
-                                                                            (!cg_ok.is_none()) &&
+                                                                            (xa_list_len(cse_unk) == 5) &&
                                                                             (
-                                                                                cg_reads_r.is_none() &&
-                                                                                (dead_br.is_none() && (hb_reent.is_none() && (hb_movk.is_none() && (!hb_trap.is_none()))))
+                                                                                (!cg_ok.is_none()) &&
+                                                                                (
+                                                                                    cg_reads_r.is_none() &&
+                                                                                    (dead_br.is_none() && (hb_reent.is_none() && (hb_movk.is_none() && (!hb_trap.is_none()))))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )

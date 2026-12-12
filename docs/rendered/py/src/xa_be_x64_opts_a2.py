@@ -4481,7 +4481,7 @@ def xa_be_x64_lv_ztest_ok_p(x, r_bit):
     )
 
 # local
-def xa_be_x64_lv_ztest_scan(r, r_bit, xs, ls, steps: int, mid_rev):
+def xa_be_x64_lv_ztest_scan(r, r_bit, xs, ls, steps: int, mid_rev, lbl_to_bid, live_in_m):
     if ((xs is None) or (tail(xs) is None)):
         return None
     else:
@@ -4492,14 +4492,16 @@ def xa_be_x64_lv_ztest_scan(r, r_bit, xs, ls, steps: int, mid_rev):
             al_num_eq(nth(1, x), r) and
             al_num_eq(nth(2, x), r) and
             (al_num_eq(head(x1), 5) or al_num_eq(head(x1), 6)) and
-            (al_equal(nth(1, x1), "ne") or al_equal(nth(1, x1), "e")) and
+            (al_equal(nth(1, x1), "ne") or
+                (al_equal(nth(1, x1), "e") and
+                    al_truthy(xa_be_x64_lv_tgt_fl_dead_p(nth(2, x1), lbl_to_bid, live_in_m)))) and
             al_num_eq((l1 & 65536), 0)):
             rep = (mid_rev if al_equal(nth(1, x1), "ne") else cons([7, nth(2, x1)], mid_rev))
             return [rep, l1, tail(tail(xs)), tail(tail(ls))]
         elif (steps <= 0):
             return None
         elif al_truthy(xa_be_x64_lv_ztest_ok_p(x, r_bit)):
-            return xa_be_x64_lv_ztest_scan(r, r_bit, tail(xs), tail(ls), al_wrap((steps - 1)), cons(x, mid_rev))
+            return xa_be_x64_lv_ztest_scan(r, r_bit, tail(xs), tail(ls), al_wrap((steps - 1)), cons(x, mid_rev), lbl_to_bid, live_in_m)
         else:
             return None
 
@@ -4509,7 +4511,7 @@ def xa_be_x64_lv_fold_zero_test(ins, rem, out, out_lives, lbl_to_bid, live_in_m,
     if (al_num_eq(r, 4) or al_num_eq(r, 5)):
         return None
     else:
-        hit = xa_be_x64_lv_ztest_scan(r, al_wrap((1 << (r & 63))), out, out_lives, 6, None)
+        hit = xa_be_x64_lv_ztest_scan(r, al_wrap((1 << (r & 63))), out, out_lives, 6, None, lbl_to_bid, live_in_m)
         if (hit is None):
             return None
         else:

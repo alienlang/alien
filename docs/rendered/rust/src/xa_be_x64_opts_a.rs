@@ -1614,8 +1614,7 @@ pub fn xa_be_x64_lv_tgt_in(lbl: Val, lbl_to_bid: Val, live_in_m: Val) -> Val {
 }
 
 /// True when RFLAGS (bit 65536) is dead at jump target `lbl` (local block or external non-local ABI/trap label).
-// local
-fn xa_be_x64_lv_tgt_fl_dead_p(lbl: Val, lbl_to_bid: Val, live_in_m: Val) -> Val {
+pub fn xa_be_x64_lv_tgt_fl_dead_p(lbl: Val, lbl_to_bid: Val, live_in_m: Val) -> Val {
     let tin = xa_be_x64_lv_tgt_in(lbl, lbl_to_bid, live_in_m);
     if (tin >= 0) {
         ((tin & 65536) == 0)
@@ -2204,7 +2203,8 @@ pub fn xa_be_x64_lv_rw_setcc(ins: Val, rem: Val, o0: Val, out: Val, out_lives: V
                 ex
             } else {
                 let m = xa_be_x64_lv_find_cmov_pre(r, tail(out), tail(out_lives), 2, None);
-                if m.is_none() {
+                if (m.is_none() ||
+                    ((nth(1, nth(2, m)) == "e") && (!(al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))))))) {
                     None
                 } else {
                     let pre_ts = nth(0, m);

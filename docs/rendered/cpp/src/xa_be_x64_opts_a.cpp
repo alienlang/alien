@@ -3443,7 +3443,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when RFLAGS (bit 65536) is dead at jump target `lbl` (local block or external non-local ABI/trap label).
-// local
 [[nodiscard]] AlVal xa_be_x64_lv_tgt_fl_dead_p(auto lbl, auto lbl_to_bid, auto live_in_m) {
   const auto tin = xa_be_x64_lv_tgt_in(lbl, lbl_to_bid, live_in_m);
   if (tin >= int64_t{0}) {
@@ -4384,7 +4383,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return ex;
       } else {
         const auto m = xa_be_x64_lv_find_cmov_pre(r, al_tail(out), al_tail(out_lives), int64_t{2}, nullptr);
-        if (al_is_null(m)) {
+        if (al_is_null(m) ||
+          (al_equal(al_nth(int64_t{1}, al_nth(int64_t{2}, m)), "e") &&
+            (!(al_truthy(xa_be_x64_invertible_cc_p(al_nth(int64_t{1}, ins))))))) {
           return nullptr;
         } else {
           const auto pre_ts = al_nth(int64_t{0}, m);

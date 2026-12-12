@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 80 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3410,6 +3410,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers).
+// local
+[[nodiscard]] AlVal xa_be_a64_acse_seed_adr(auto xs, auto lbl_m, auto in_m) {
+  if (al_is_null(xs)) {
+    return in_m;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto in1 = [&]() -> AlVal {
+      if ((al_eq(op, al_sym("adr-lbl")) || al_eq(op, al_sym("adr-lbl-add"))) &&
+        al_has(lbl_m, al_nth(int64_t{2}, ins))) {
+        return al_put(in_m, al_get(lbl_m, al_nth(int64_t{2}, ins)), AlMap{});
+      } else {
+        return in_m;
+      }
+    }();
+    return xa_be_a64_acse_seed_adr(al_tail(xs), lbl_m, in1);
+  }
+}
+
 /// CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
 /// Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
 [[nodiscard]] AlVal xa_be_a64_pp_val_cse(auto xs) {
@@ -3423,7 +3443,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if ((nb == int64_t{0}) || (nb > int64_t{800})) {
       return xs;
     } else {
-      const auto in_m = xa_be_a64_acse_solve(bvec, nb, lbl_m, al_put(AlMap{}, int64_t{0}, AlMap{}), int64_t{8});
+      const auto in0 = xa_be_a64_acse_seed_adr(xs, lbl_m, al_put(AlMap{}, int64_t{0}, AlMap{}));
+      const auto in_m = xa_be_a64_acse_solve(bvec, nb, lbl_m, in0, int64_t{8});
       if (al_is_null(in_m)) {
         return xs;
       } else {
@@ -4702,6 +4723,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(al_sym("ret"))
     )
   );
+  const auto cse_adr = xa_be_a64_pp_val_cse(
+    sexp(
+      sexp(al_sym("lbl"), "f"),
+      sexp(al_sym("adr-lbl"), int64_t{16}, int64_t{10}),
+      sexp(al_sym("movz"), int64_t{19}, int64_t{42}, int64_t{0}),
+      sexp(al_sym("bl"), "rt_b_error"),
+      sexp(al_sym("movz"), int64_t{19}, int64_t{7}, int64_t{0}),
+      sexp(al_sym("b"), int64_t{10}),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{19}, int64_t{7}, int64_t{0}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{19}),
+      sexp(al_sym("ret"))
+    )
+  );
   const auto fp_ok = xa_be_a64_pp_fwd_fp_reloads(
     sexp(
       sexp(al_sym("lbl"), "f"),
@@ -4909,6 +4944,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(al_sym("ret"))
     )) &&
     (xa_list_len(cse_br) == int64_t{6}) &&
+    (xa_list_len(cse_adr) == int64_t{10}) &&
     al_equal(fp_ok, sexp(
       sexp(al_sym("lbl"), "f"),
       sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-24}),

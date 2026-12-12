@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 99 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3753,10 +3753,60 @@ func xaBeX64NoopTmpsaveSelftest() any {
 			)
 		},
 	)
-	if alTruthy(ok) {
+	if (alTruthy(ok) && alTruthy(xaBeX64LvSetccZtestSelftest())) {
 		return true
 	} else {
 		panic("x64 noop-tmpsave selftest failed")
+	}
+}
+
+// Verify `xa-be-x64-lv-rw-setcc` skips non-invertible parity `setp`+`cmove` without crashing and
+// `xa-be-x64-lv-ztest-scan` preserves `test r, r; je L` when target `L` reads RFLAGS.
+func xaBeX64LvSetccZtestSelftest() any {
+	irSetp := []any{
+		[]any{0, "xfn_setp_cmove"},
+		[]any{140, "p", 8},
+		[]any{141, 8},
+		[]any{28, 8, 8},
+		[]any{76, "e", 0, 1},
+		[]any{21},
+	}
+	outSetp := xaBeX64LivenessOpt(irSetp)
+	irZfl := []any{
+		[]any{0, "xfn_ztest_fl"},
+		[]any{4, 8, 0},
+		[]any{11, 0, 1},
+		[]any{28, 8, 8},
+		[]any{5, "e", 10},
+		[]any{4, 0, 99},
+		[]any{21},
+		[]any{0, 10},
+		[]any{76, "e", 0, 1},
+		[]any{21},
+	}
+	outZfl := xaBeX64LivenessOpt(irZfl)
+	irZok := []any{
+		[]any{0, "xfn_ztest_ok"},
+		[]any{4, 8, 0},
+		[]any{11, 0, 1},
+		[]any{28, 8, 8},
+		[]any{5, "e", 10},
+		[]any{4, 0, 99},
+		[]any{21},
+		[]any{0, 10},
+		[]any{4, 0, 7},
+		[]any{21},
+	}
+	outZok := xaBeX64LivenessOpt(irZok)
+	if (alTruthy(xaBeX64IrHasExactOpP(outSetp, []any{140, "p", 8})) &&
+		alTruthy(xaBeX64IrHasExactOpP(outSetp, []any{76, "e", 0, 1})) &&
+		alTruthy(xaBeX64IrHasExactOpP(outZfl, []any{28, 8, 8})) &&
+		alTruthy(xaBeX64IrHasExactOpP(outZfl, []any{5, "e", 10})) &&
+		(!(alTruthy(xaBeX64IrHasExactOpP(outZok, []any{28, 8, 8})))) &&
+		alTruthy(xaBeX64IrHasExactOpP(outZok, []any{7, 10}))) {
+		return true
+	} else {
+		panic("x64 lv setcc-parity / ztest live-flags selftest failed")
 	}
 }
 

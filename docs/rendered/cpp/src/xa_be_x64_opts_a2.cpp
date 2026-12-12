@@ -8393,7 +8393,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 // local
-[[nodiscard]] AlVal xa_be_x64_lv_ztest_scan(auto r, auto r_bit, auto xs, auto ls, int64_t steps, auto mid_rev) {
+[[nodiscard]] AlVal xa_be_x64_lv_ztest_scan(auto r, auto r_bit, auto xs, auto ls, int64_t steps, auto mid_rev, auto lbl_to_bid, auto live_in_m) {
   if (al_is_null(xs) || al_is_null(al_tail(xs))) {
     return nullptr;
   } else {
@@ -8404,7 +8404,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (al_nth(int64_t{1}, x) == r) &&
       (al_nth(int64_t{2}, x) == r) &&
       ((al_head(x1) == int64_t{5}) || (al_head(x1) == int64_t{6})) &&
-      (al_equal(al_nth(int64_t{1}, x1), "ne") || al_equal(al_nth(int64_t{1}, x1), "e")) &&
+      (al_equal(al_nth(int64_t{1}, x1), "ne") ||
+        (al_equal(al_nth(int64_t{1}, x1), "e") &&
+          al_truthy(xa_be_x64_lv_tgt_fl_dead_p(al_nth(int64_t{2}, x1), lbl_to_bid, live_in_m)))) &&
       ((l1 & int64_t{65536}) == int64_t{0})) {
       const auto rep = al_if(al_equal(al_nth(int64_t{1}, x1), "ne"), [&]() { return mid_rev; }, [&]() { return al_cons(al_list(int64_t{7}, al_nth(int64_t{2}, x1)), mid_rev); });
       return al_list(rep, l1, al_tail(al_tail(xs)), al_tail(al_tail(ls)));
@@ -8417,7 +8419,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_tail(xs),
         al_tail(ls),
         al_fx_sub(steps, int64_t{1}),
-        al_cons(x, mid_rev)
+        al_cons(x, mid_rev),
+        lbl_to_bid,
+        live_in_m
       );
     } else {
       return nullptr;
@@ -8431,7 +8435,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if ((r == int64_t{4}) || (r == int64_t{5})) {
     return nullptr;
   } else {
-    const auto hit = xa_be_x64_lv_ztest_scan(r, al_shl(int64_t{1}, r), out, out_lives, int64_t{6}, nullptr);
+    const auto hit = xa_be_x64_lv_ztest_scan(
+      r,
+      al_shl(int64_t{1}, r),
+      out,
+      out_lives,
+      int64_t{6},
+      nullptr,
+      lbl_to_bid,
+      live_in_m
+    );
     if (al_is_null(hit)) {
       return nullptr;
     } else {
