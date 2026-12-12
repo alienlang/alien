@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4785,4 +4785,46 @@ def xa_air_opt_sar3_cancel_fn(fn0):
             sm = nth(2, r)
             blks2 = (blks1 if al_num_eq(al_len(sm), 0) else xa_air_opt_apply_subst_blks(blks1, 0, nb, sm, None))
             return xa_air_opt_dce_fn(xa_air_opt_rebuild_fn_bi(fn, blks2, xa_air_fn_blkidx(fn)))
+
+# Match an `i32` min/max `l.select` node (`tag-p = nil`, untagged `i64`), returning `('mm vop A B)` or nil.
+def xa_air_opt_lv_mmt_i32_sel(b, d: int, lp, iv, fx):
+    sa = (
+        xa_air_opt_loop_def_args(b, fx)
+        if ((d > 0) and al_equal(xa_air_opt_loop_def_op(b, fx), "l.select"))
+        else None
+    )
+    cm = (xa_air_opt_lv_mmt_cmp(nth(0, sa), fx) if al_num_eq(xa_list_len(sa), 3) else None)
+    c0 = (None if (cm is None) else nth(1, cm))
+    c1 = (None if (cm is None) else nth(2, cm))
+    ta = (None if (cm is None) else nth(1, sa))
+    fa = (None if (cm is None) else nth(2, sa))
+    ct = (None if (cm is None) else (c0 if al_truthy(xa_air_opt_lv_mmt_sel_same_p(ta, c0, lp, fx)) else (c1 if al_truthy(xa_air_opt_lv_mmt_sel_same_p(ta, c1, lp, fx)) else None)))
+    cf = (None if (ct is None) else (c0 if al_truthy(xa_air_opt_lv_mmt_sel_same_p(fa, c0, lp, fx)) else (c1 if al_truthy(xa_air_opt_lv_mmt_sel_same_p(fa, c1, lp, fx)) else None)))
+    dir = (
+        None
+        if ((cf is None) or al_equal(ct, cf))
+        else xa_air_opt_lv_mm_dir(nth(0, cm), c0, c1, ct, cf, True)
+    )
+    na = (None if (dir is None) else xa_air_opt_lv_mmt_i32(ta, al_wrap((d - 1)), None, lp, iv, fx))
+    nb = (None if (na is None) else xa_air_opt_lv_mmt_i32(fa, al_wrap((d - 1)), None, lp, iv, fx))
+    if (nb is None):
+        return None
+    else:
+        return [sym("mm"), head(dir), na, nb]
+
+# `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
+def xa_air_opt_lv_mmt_i32_dm(dm, d: int, lp, iv, fx):
+    ct = xa_air_opt_lv_mmt_corr(nth(3, dm), nth(1, dm), nth(2, dm), fx)
+    cf = xa_air_opt_lv_mmt_corr(nth(4, dm), nth(1, dm), nth(2, dm), fx)
+    dir = (
+        None
+        if ((ct is None) or (cf is None) or al_equal(ct, cf))
+        else xa_air_opt_lv_mm_dir(nth(0, dm), nth(1, dm), nth(2, dm), ct, cf, True)
+    )
+    na = (None if (dir is None) else xa_air_opt_lv_mmt_i32(ct, al_wrap((d - 1)), True, lp, iv, fx))
+    nb = (None if (na is None) else xa_air_opt_lv_mmt_i32(cf, al_wrap((d - 1)), True, lp, iv, fx))
+    if (nb is None):
+        return None
+    else:
+        return [sym("mm"), head(dir), na, nb]
 

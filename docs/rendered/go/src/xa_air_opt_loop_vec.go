@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 176 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5385,35 +5385,6 @@ func xaAirOptLvMmtFwdOkP(ta any, jn any, lp any, fx any) any {
 			(xaListLen(xaAirOptLvMmtPreds(alVecRef(lp, 2), alVecRef(fx, 0), nth(1, r2), nil)) == 1)))
 }
 
-// Resolves tagged `i32` operand b: `(l.val.bits P)` of a diamond join parameter P becomes `('mm vop A B)` over the
-// tagged compare operands (depth d left; integer min/max is exact in either operand order), else an i32 map leaf.
-func xaAirOptLvMmtI32(b any, d int64, lp any, iv any, fx any) any {
-	pa := func() any { if alEqual(xaAirOptLoopDefOp(b, fx), "l.val.bits") { return alHead(xaAirOptLoopDefArgs(b, fx)) }; return nil }()
-	hit := func() any { if ((d > 0) && alTruthy(xaAirOptLicmVarP(pa))) { return xaAirOptLvFindBparam(alVecRef(lp, 2), alVecRef(lp, 0), alVecRef(fx, 0), nth(1, pa)) }; return nil }()
-	dm := func() any { if (hit == nil) { return nil }; return xaAirOptLvMmtDmd(alHead(hit), lp, fx) }()
-	if (hit == nil) {
-		return xaAirOptLvMapLeaf(b, "i32", "i32-vec", 4, true, lp, iv, fx)
-	} else if (dm == nil) {
-		return nil
-	} else {
-		return xaAirOptLvMmtI32Dm(dm, d, lp, iv, fx)
-	}
-}
-
-// `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
-func xaAirOptLvMmtI32Dm(dm any, d int64, lp any, iv any, fx any) any {
-	ct := xaAirOptLvMmtCorr(nth(3, dm), nth(1, dm), nth(2, dm), fx)
-	cf := xaAirOptLvMmtCorr(nth(4, dm), nth(1, dm), nth(2, dm), fx)
-	dir := func() any { if ((ct == nil) || (cf == nil) || alEqual(ct, cf)) { return nil }; return xaAirOptLvMmDir(nth(0, dm), nth(1, dm), nth(2, dm), ct, cf, true) }()
-	na := func() any { if (dir == nil) { return nil }; return xaAirOptLvMmtI32(ct, alWrap((d - 1)), lp, iv, fx) }()
-	nb := func() any { if (na == nil) { return nil }; return xaAirOptLvMmtI32(cf, alWrap((d - 1)), lp, iv, fx) }()
-	if (nb == nil) {
-		return nil
-	} else {
-		return []any{alSym("mm"), alHead(dir), na, nb}
-	}
-}
-
 // Resolves a float operand: `l.fmin`/`l.fmax`, or a diamond join on `olt`/`ogt` (`(T < F) ? T : F` is exactly
 // `v.min T F`), becomes `('mm vop A B)` (depth d left), else a float map leaf. An `f32` node needs a load or node
 // first and an (exact-f32, so non-NaN) scalar second, so no NaN lane is ever selected.
@@ -5504,10 +5475,12 @@ func xaAirOptLvMmtExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx 
 	}()
 	tree := func() any {
 		if alEqual(ety, "i32") {
-			if (tb == nil) {
-				return nil
+			if (!(tb == nil)) {
+				return xaAirOptLvMmtI32(tb, 2, true, lp, iv, fx)
+			} else if (!(tr == nil)) {
+				return xaAirOptLvMmtI32(tr, 2, nil, lp, iv, fx)
 			} else {
-				return xaAirOptLvMmtI32(tb, 2, lp, iv, fx)
+				return nil
 			}
 		} else if alEqual(ety, "f32") {
 			if alTruthy(cvP) {

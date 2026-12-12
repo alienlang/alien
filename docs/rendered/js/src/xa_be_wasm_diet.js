@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -26,17 +26,9 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
   }
   return Uint8Array.from(out);
 }
-function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
-  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
-  return Number(i);
-}
 function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
-}
-function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
-  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
-  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -9540,389 +9532,9 @@ function xaBeWasmInstsHasF64P(insts, i, n) {
   }
 }
 
-/** True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`). */
+/** Scan block instructions for a tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`), returning `v` or nil. */
 // local
-function xaBeWasmNumTyStrP(s) {
-  return (
-    al_equal(s, "i64") ||
-    (
-      al_equal(s, "int") ||
-      (
-        al_equal(s, "integer") ||
-        (
-          al_equal(s, "f64") ||
-          (al_equal(s, "float") || (al_equal(s, "num") || (al_equal(s, "fix") || al_equal(s, "fixnum"))))
-        )
-      )
-    )
-  );
-}
-
-/** True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`). */
-// local
-function xaBeWasmNumTyP(t0) {
-  if (al_equal(t0, 1n)) {
-    return true;
-  } else if (stringp(t0)) {
-    return xaBeWasmNumTyStrP(stringDowncase(t0));
-  } else if ((symbolp(t0) && (!(t0 === null)))) {
-    return xaBeWasmNumTyStrP(stringDowncase(al_str(t0)));
-  } else {
-    return null;
-  }
-}
-
-/** Collect AIR parameter names declared as `(vec T)` with numeric `T` under `--strict-types`. */
-// local
-function xaBeWasmNumVecParamsLoop(aps, rts, acc) {
-  if (((aps === null) || (rts === null))) {
-    return acc;
-  } else {
-    const ap = xaAirVParamName(head(aps));
-    const rt = head(rts);
-    const isNv = (
-      pairp(rt)
-        ? (
-          pairp(tail(rt))
-            ? (
-              (tail(tail(rt)) === null)
-                ? (
-                  symbolp(head(rt))
-                    ? (al_equal(stringDowncase(al_str(head(rt))), "vec") ? xaBeWasmNumTyP(nth(1n, rt)) : null)
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-        : null
-    );
-    return xaBeWasmNumVecParamsLoop(tail(aps), tail(rts), (al_truthy(isNv) ? mapPut(acc, ap, true) : acc));
-  }
-}
-
-/** Return map of parameter names in `fn` statically declared `(vec <num>)` under `--strict-types`. */
-// local
-function xaBeWasmNumVecParams(fn, cmod) {
-  const tt = ((cmod === null) ? null : xaCmodTyptbl(cmod));
-  const st0 = ((tt === null) ? null : head(tail(tt)));
-  const grec = (
-    ((!(st0 === null)) && al_truthy(xaCmodStrictTypesP(cmod)))
-      ? xaSbGetVal((" ?gfn:" + stringDowncase(xaAirFnName(fn))), st0)
-      : null
-  );
-  if ((pairp(grec) && pairp(head(grec)))) {
-    return xaBeWasmNumVecParamsLoop(xaAirFnParams(fn), head(grec), new Map());
-  } else {
-    return new Map();
-  }
-}
-
-/** Collect AIR parameter names declared as a known ADT in `st0` (`var -> "struct:<adt>"`) under `--strict-types`. */
-// local
-function xaBeWasmAdtParamsLoop(aps, rts, st0, acc) {
-  if (((aps === null) || (rts === null))) {
-    return acc;
-  } else {
-    const ap = xaAirVParamName(head(aps));
-    const rt = head(rts);
-    const tn = (stringp(rt) ? stringDowncase(rt) : ((symbolp(rt) && (!(rt === null))) ? stringDowncase(al_str(rt)) : null));
-    const isAdt = (al_bool((!(tn === null))) && al_bool((!(xaSbGetVal(("data:" + tn), st0) === null))));
-    return xaBeWasmAdtParamsLoop(tail(aps), tail(rts), st0, (al_truthy(isAdt) ? mapPut(acc, ap, ("struct:" + tn)) : acc));
-  }
-}
-
-/** Return map of parameter names in `fn` statically declared as a known ADT (`var -> "struct:<adt>"`) under `--strict-types`. */
-// local
-function xaBeWasmAdtParams(fn, cmod) {
-  const tt = ((cmod === null) ? null : xaCmodTyptbl(cmod));
-  const st0 = ((tt === null) ? null : head(tail(tt)));
-  const grec = (
-    ((!(st0 === null)) && al_truthy(xaCmodStrictTypesP(cmod)))
-      ? xaSbGetVal((" ?gfn:" + stringDowncase(xaAirFnName(fn))), st0)
-      : null
-  );
-  if ((pairp(grec) && pairp(head(grec)))) {
-    return xaBeWasmAdtParamsLoop(xaAirFnParams(fn), head(grec), st0, new Map());
-  } else {
-    return new Map();
-  }
-}
-
-/** Propagate static ADT var types through `h.refine` within block instructions `i..n-1`. */
-// local
-function xaBeWasmPropAdtInsts(insts, i, n, adtp) {
-  if ((i >= n)) {
-    return adtp;
-  } else {
-    const ins = xaAirVInstAt(insts, i);
-    const ds = xaAirInstDsts(ins);
-    const args = xaAirInstArgs(ins);
-    const adtp1 = (
-      (pairp(ds) &&
-        (tail(ds) === null) &&
-        al_equal(al_str(xaAirInstOp(ins)), "h.refine") &&
-        pairp(args) &&
-        al_eq(xaAirVOpTag(head(args)), sym("var")))
-        ? (() => {
-          const tkey = (adtp.get(xaAirVOpArg1(head(args))) ?? null);
-          if ((tkey === null)) {
-            return adtp;
-          } else {
-            return mapPut(adtp, xaAirVDstName(head(ds)), tkey);
-          }
-        })()
-        : adtp
-    );
-    return xaBeWasmPropAdtInsts(insts, al_wrap((i + 1n)), n, adtp1);
-  }
-}
-
-/** Return common ADT type key if every incoming edge passes `pn` itself or a var with the exact same ADT key in `adtp`. */
-// local
-function xaBeWasmCommonAdtKey(iedges, k, pn, adtp, acc) {
-  if ((iedges === null)) {
-    return acc;
-  } else {
-    const op = nth(k, tail(head(iedges)));
-    if ((!(pairp(op) && al_eq(xaAirVOpTag(op), sym("var"))))) {
-      return null;
-    } else {
-      const vn = xaAirVOpArg1(op);
-      if (al_equal(vn, pn)) {
-        return xaBeWasmCommonAdtKey(tail(iedges), k, pn, adtp, acc);
-      } else {
-        const tk = (adtp.get(vn) ?? null);
-        if ((tk === null)) {
-          return null;
-        } else if ((acc === null)) {
-          return xaBeWasmCommonAdtKey(tail(iedges), k, pn, adtp, tk);
-        } else if (al_equal(acc, tk)) {
-          return xaBeWasmCommonAdtKey(tail(iedges), k, pn, adtp, acc);
-        } else {
-          return null;
-        }
-      }
-    }
-  }
-}
-
-/** Update `adtp` with block parameters `ps` from index `k` that unanimously carry one static ADT type key. */
-// local
-function xaBeWasmBparamAdtLoop(ps, k, iedges, adtp) {
-  if ((ps === null)) {
-    return adtp;
-  } else {
-    const pn = xaAirVParamName(head(ps));
-    const tk = (((adtp.get(pn) ?? null) === null) ? xaBeWasmCommonAdtKey(iedges, k, pn, adtp, null) : null);
-    return xaBeWasmBparamAdtLoop(tail(ps), al_wrap((k + 1n)), iedges, ((tk === null) ? adtp : mapPut(adtp, pn, tk)));
-  }
-}
-
-/** One pass propagating static ADT var types across `h.refine` and block params of reachable non-handler blocks. */
-// local
-function xaBeWasmPropAdtPass(blks, bi, nb, reach, inCnt, rincs, adtp) {
-  if ((bi >= nb)) {
-    return adtp;
-  } else {
-    const b = xaAirVBlkAt(blks, bi);
-    const bn = xaAirBlkName(b);
-    if (((reach.get(bn) ?? null) === null)) {
-      return xaBeWasmPropAdtPass(blks, al_wrap((bi + 1n)), nb, reach, inCnt, rincs, adtp);
-    } else {
-      const ps = xaAirBlkParams(b);
-      const ic = (inCnt.get(bn) ?? null);
-      const iedges = (
-        ((bi === 0n) ||
-          (ps === null) ||
-          (ic === null) ||
-          al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")))
-          ? null
-          : (() => {
-            const es = (rincs.get(bn) ?? null);
-            if (((!(es === null)) && (xaListLen(es) === ic))) {
-              return es;
-            } else {
-              return null;
-            }
-          })()
-      );
-      const adtp1 = ((iedges === null) ? adtp : xaBeWasmBparamAdtLoop(ps, 0n, iedges, adtp));
-      const is = xaAirBlkInsts(b);
-      const adtp2 = xaBeWasmPropAdtInsts(is, 0n, xaAirVNinsts(is), adtp1);
-      return xaBeWasmPropAdtPass(blks, al_wrap((bi + 1n)), nb, reach, inCnt, rincs, adtp2);
-    }
-  }
-}
-
-/** Propagate static ADT var types to fixed point across reachable blocks. */
-// local
-function xaBeWasmPropAdtVars(blks, nb, reach, inCnt, rincs, adtp) {
-  const adtp1 = xaBeWasmPropAdtPass(blks, 0n, nb, reach, inCnt, rincs, adtp);
-  if ((al_len(adtp1) > al_len(adtp))) {
-    return xaBeWasmPropAdtVars(blks, nb, reach, inCnt, rincs, adtp1);
-  } else {
-    return adtp1;
-  }
-}
-
-/** Look up `(cons adt-key field-type-list)` for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil. */
-// local
-function xaBeWasmAdtFtypes(tagW, st0) {
-  if (((st0 === null) || (!((tagW & 7n) === 0n)))) {
-    return null;
-  } else {
-    const tagk = (tagW >> 3n);
-    const dstr = xaSbGetVal(("datatag:" + al_str(tagk)), st0);
-    if ((dstr === null)) {
-      return null;
-    } else {
-      const dhit = xaSbGetVal(("data:" + al_sub(dstr, 7n, al_len(dstr))), st0);
-      if ((dhit === null)) {
-        return null;
-      } else {
-        const idx = al_wrap((tagk - head(dhit)));
-        const vmeta = nth(1n, dhit);
-        if (((idx >= 0n) && (idx < xaListLen(vmeta)))) {
-          return cons(dstr, nth(3n, nth(idx, vmeta)));
-        } else {
-          return null;
-        }
-      }
-    }
-  }
-}
-
-/**
- * Collect `(val -> (cons src field0-off))` for `l.load (imm-type "val") src 11` (plain-vec slot 0 -> field 0 at 19)
- * and `l.load (imm-type "val") src 3` (record slot 0 -> field 0 at 11), plus `(val -> imm-i)` map.
- */
-// local
-function xaBeWasmCollectTagLoadsInsts(insts, i, n, lm, km) {
-  if ((i >= n)) {
-    return cons(lm, km);
-  } else {
-    const ins = xaAirVInstAt(insts, i);
-    const ds = xaAirInstDsts(ins);
-    if (((ds === null) || pairp(tail(ds)))) {
-      return xaBeWasmCollectTagLoadsInsts(insts, al_wrap((i + 1n)), n, lm, km);
-    } else {
-      const dn = xaAirVDstName(head(ds));
-      const op = al_str(xaAirInstOp(ins));
-      const args = xaAirInstArgs(ins);
-      const lm1 = (
-        (al_equal(op, "l.load") &&
-          (xaListLen(args) >= 3n) &&
-          al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-type")) &&
-          al_equal(xaAirVOpArg1(nth(0n, args)), "val") &&
-          al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
-          al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")) &&
-          al_truthy((() => {
-            const off = xaAirVOpArg1(nth(2n, args));
-            return (al_equal(off, 11n) || al_equal(off, 3n));
-          })()))
-          ? mapPut(lm, dn, cons(xaAirVOpArg1(nth(1n, args)), (al_equal(xaAirVOpArg1(nth(2n, args)), 3n) ? 11n : 19n)))
-          : lm
-      );
-      const km1 = (
-        (al_equal(op, "h.const") &&
-          pairp(args) &&
-          al_eq(xaAirVOpTag(head(args)), sym("imm-i")) &&
-          numberp(xaAirVOpArg1(head(args))) &&
-          (!f64p(xaAirVOpArg1(head(args)))))
-          ? mapPut(km, dn, xaAirVOpArg1(head(args)))
-          : km
-      );
-      return xaBeWasmCollectTagLoadsInsts(insts, al_wrap((i + 1n)), n, lm1, km1);
-    }
-  }
-}
-
-/** Collect slot-0 load map `lm` and integer constant map `km` across all reachable blocks. */
-// local
-function xaBeWasmCollectTagLoadsBlks(blks, bi, nb, reach, lm, km) {
-  if ((bi >= nb)) {
-    return cons(lm, km);
-  } else {
-    const b = xaAirVBlkAt(blks, bi);
-    const pr = (
-      ((reach.get(xaAirBlkName(b)) ?? null) === null)
-        ? cons(lm, km)
-        : xaBeWasmCollectTagLoadsInsts(xaAirBlkInsts(b), 0n, xaAirVNinsts(xaAirBlkInsts(b)), lm, km)
-    );
-    return xaBeWasmCollectTagLoadsBlks(blks, al_wrap((bi + 1n)), nb, reach, head(pr), tail(pr));
-  }
-}
-
-/** Return common source var `src` if every incoming edge in `iedges` passes a slot-0 load of `src` at index `k`, else nil. */
-// local
-function xaBeWasmCommonTagSrc(iedges, k, lm, acc) {
-  if ((iedges === null)) {
-    return acc;
-  } else {
-    const op = nth(k, tail(head(iedges)));
-    const src = ((pairp(op) && al_eq(xaAirVOpTag(op), sym("var"))) ? (lm.get(xaAirVOpArg1(op)) ?? null) : null);
-    if ((src === null)) {
-      return null;
-    } else if ((acc === null)) {
-      return xaBeWasmCommonTagSrc(tail(iedges), k, lm, src);
-    } else if (al_equal(acc, src)) {
-      return xaBeWasmCommonTagSrc(tail(iedges), k, lm, acc);
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Extend slot-0 load map `lm` with block parameters of non-handler blocks whose every incoming edge carries a slot-0 load of the same var. */
-// local
-function xaBeWasmBparamTagLoads(blks, bi, nb, reach, inCnt, rincs, lm) {
-  if ((bi >= nb)) {
-    return lm;
-  } else {
-    const b = xaAirVBlkAt(blks, bi);
-    const bn = xaAirBlkName(b);
-    const ps = xaAirBlkParams(b);
-    const ic = (inCnt.get(bn) ?? null);
-    const iedges = (
-      ((bi === 0n) ||
-        (ps === null) ||
-        ((reach.get(bn) ?? null) === null) ||
-        (ic === null) ||
-        al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")))
-        ? null
-        : (() => {
-          const es = (rincs.get(bn) ?? null);
-          if (((!(es === null)) && (xaListLen(es) === ic))) {
-            return es;
-          } else {
-            return null;
-          }
-        })()
-    );
-    const lm1 = (
-      ((!(iedges === null)) && (tail(ps) === null))
-        ? (() => {
-          const src = xaBeWasmCommonTagSrc(iedges, 0n, lm, null);
-          if ((src === null)) {
-            return lm;
-          } else {
-            return mapPut(lm, xaAirVParamName(head(ps)), src);
-          }
-        })()
-        : lm
-    );
-    return xaBeWasmBparamTagLoads(blks, al_wrap((bi + 1n)), nb, reach, inCnt, rincs, lm1);
-  }
-}
-
-/**
- * Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
- * (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm` and `sv`'s static ADT type in
- * `adtp` matches `tag-w`), returning `(cons 'fix v)` or `(cons 'adt (cons sv (cons field0-off ftypes)))` or nil.
- */
-// local
-function xaBeWasmBlkNumGuard(insts, i, n, condNm, st0, lm, adtp, bm, am, em) {
+function xaBeWasmBlkNumGuard(insts, i, n, condNm, bm, am, em) {
   if ((i >= n)) {
     return (em.get(condNm) ?? null);
   } else {
@@ -9950,36 +9562,18 @@ function xaBeWasmBlkNumGuard(insts, i, n, condNm, st0, lm, adtp, bm, am, em) {
         ? mapPut(am, dn, (bm1.get(xaAirVOpArg1(head(args))) ?? null))
         : am
     );
-    const em1 = ((al_truthy(dn) &&
-      al_equal(op, "l.eq") &&
-      pairp(tail(args)) &&
-      al_eq(xaAirVOpTag(head(args)), sym("var")) &&
-      al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
-      al_equal(xaAirVOpArg1(nth(1n, args)), 0n) &&
-      al_truthy((am1.get(xaAirVOpArg1(head(args))) ?? null))) ? mapPut(em, dn, cons(sym("fix"), (am1.get(xaAirVOpArg1(head(args))) ?? null))) : ((al_truthy(dn) &&
-      (!(st0 === null)) &&
-      (!(adtp === null)) &&
-      al_equal(op, "l.eq") &&
-      pairp(tail(args)) &&
-      al_eq(xaAirVOpTag(head(args)), sym("var")) &&
-      al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
-      al_truthy((() => {
-        const bv = (bm1.get(xaAirVOpArg1(head(args))) ?? null);
-        return (al_bool((!(bv === null))) && al_bool((!((lm.get(bv) ?? null) === null))));
-      })())) ? (() => {
-      const bv = (bm1.get(xaAirVOpArg1(head(args))) ?? null);
-      const lp = (lm.get(bv) ?? null);
-      const sv = head(lp);
-      const boff = tail(lp);
-      const svTy = (adtp.get(sv) ?? null);
-      const aft = ((svTy === null) ? null : xaBeWasmAdtFtypes(xaAirVOpArg1(nth(1n, args)), st0));
-      if (((!(aft === null)) && al_equal(head(aft), svTy))) {
-        return mapPut(em, dn, cons(sym("adt"), cons(sv, cons(boff, tail(aft)))));
-      } else {
-        return em;
-      }
-    })() : em));
-    return xaBeWasmBlkNumGuard(insts, al_wrap((i + 1n)), n, condNm, st0, lm, adtp, bm1, am1, em1);
+    const em1 = (
+      (al_truthy(dn) &&
+        al_equal(op, "l.eq") &&
+        pairp(tail(args)) &&
+        al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+        al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+        al_equal(xaAirVOpArg1(nth(1n, args)), 0n) &&
+        al_truthy((am1.get(xaAirVOpArg1(head(args))) ?? null)))
+        ? mapPut(em, dn, (am1.get(xaAirVOpArg1(head(args))) ?? null))
+        : em
+    );
+    return xaBeWasmBlkNumGuard(insts, al_wrap((i + 1n)), n, condNm, bm1, am1, em1);
   }
 }
 
@@ -10042,18 +9636,18 @@ function xaBeWasmSeedSuccFx(fg, sn, entry, bn, inCnt, fxv) {
 }
 
 /**
- * Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`) and ADT variant guards (`ag`),
- * plus single-predecessor successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
+ * Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`), plus single-predecessor
+ * successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
  */
 // local
-function xaBeWasmSeedNumGuards(blks, bi, nb, entry, reach, inCnt, st0, lm, adtp, fg, ag) {
+function xaBeWasmSeedNumGuards(blks, bi, nb, entry, reach, inCnt, fg) {
   if ((bi >= nb)) {
-    return cons(fg, ag);
+    return fg;
   } else {
     const b = xaAirVBlkAt(blks, bi);
     const bn = xaAirBlkName(b);
     if (((reach.get(bn) ?? null) === null)) {
-      return xaBeWasmSeedNumGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, st0, lm, adtp, fg, ag);
+      return xaBeWasmSeedNumGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, fg);
     } else {
       const insts = xaAirBlkInsts(b);
       const ni = xaAirVNinsts(insts);
@@ -10061,7 +9655,7 @@ function xaBeWasmSeedNumGuards(blks, bi, nb, entry, reach, inCnt, st0, lm, adtp,
       const tm = xaAirBlkTerm(b);
       const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
       const targs = ((tm === null) ? null : xaAirTermArgs(tm));
-      const res = ((al_equal(top, "br") &&
+      const fgNext = ((al_equal(top, "br") &&
         (xaListLen(targs) >= 3n) &&
         al_eq(xaAirVOpTag(head(targs)), sym("var")) &&
         al_eq(head(nth(1n, targs)), sym("blk-ref")) &&
@@ -10076,283 +9670,63 @@ function xaBeWasmSeedNumGuards(blks, bi, nb, entry, reach, inCnt, st0, lm, adtp,
             return v;
           }
         })();
-        const pr0 = (
+        const fg0 = (
           ((!(al_equal(tn, entry))) && (!(al_equal(tn, bn))) && (!(al_equal(tn, fn))) && (ic === 1n))
             ? (() => {
-              const g = xaBeWasmBlkNumGuard(insts, 0n, ni, xaAirVOpArg1(head(targs)), st0, lm, adtp, new Map(), new Map(), new Map());
+              const g = xaBeWasmBlkNumGuard(insts, 0n, ni, xaAirVOpArg1(head(targs)), new Map(), new Map(), new Map());
               if ((g === null)) {
-                return cons(fg, ag);
-              } else if (al_eq(head(g), sym("fix"))) {
-                return cons(mapPut(fg, tn, tail(g)), ag);
+                return fg;
               } else {
-                return cons(fg, mapPut(ag, tn, tail(g)));
+                return mapPut(fg, tn, g);
               }
             })()
-            : cons(fg, ag)
+            : fg
         );
-        const fg1 = xaBeWasmSeedSuccFx(head(pr0), tn, entry, bn, inCnt, fxv);
-        const fg2 = xaBeWasmSeedSuccFx(fg1, fn, entry, bn, inCnt, fxv);
-        return cons(fg2, tail(pr0));
-      })() : ((al_equal(top, "jmp") && pairp(targs) && al_eq(head(head(targs)), sym("blk-ref"))) ? cons(xaBeWasmSeedSuccFx(fg, nth(1n, head(targs)), entry, bn, inCnt, fxv), ag) : cons(fg, ag)));
-      return xaBeWasmSeedNumGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, st0, lm, adtp, head(res), tail(res));
+        const fg1 = xaBeWasmSeedSuccFx(fg0, tn, entry, bn, inCnt, fxv);
+        return xaBeWasmSeedSuccFx(fg1, fn, entry, bn, inCnt, fxv);
+      })() : ((al_equal(top, "jump") && pairp(targs) && al_eq(head(head(targs)), sym("blk-ref"))) ? xaBeWasmSeedSuccFx(fg, nth(1n, head(targs)), entry, bn, inCnt, fxv) : fg));
+      return xaBeWasmSeedNumGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, fgNext);
     }
   }
 }
 
-/** Collect numeric-proven SSA defs in block `bn` (given `nvp`, `km`, and dominating ADT variant guard map `agm`) into `nm`. */
+/** Collect runtime-proven numeric SSA defs (`fix`/`bigint`/`f64` facts and `l.fix.word`) in block instructions into `nm`. */
 // local
-function xaBeWasmNmInsts(insts, i, n, nvp, km, agm, nm) {
+function xaBeWasmNmInsts(insts, i, n, nm) {
   if ((i >= n)) {
-    return cons(nm, nvp);
+    return nm;
   } else {
     const ins = xaAirVInstAt(insts, i);
     const ds = xaAirInstDsts(ins);
     if (((ds === null) || pairp(tail(ds)))) {
-      return xaBeWasmNmInsts(insts, al_wrap((i + 1n)), n, nvp, km, agm, nm);
+      return xaBeWasmNmInsts(insts, al_wrap((i + 1n)), n, nm);
     } else {
       const dn = xaAirVDstName(head(ds));
       const op = al_str(xaAirInstOp(ins));
-      const args = xaAirInstArgs(ins);
-      const nvp1 = (
-        (al_equal(op, "h.refine") &&
-          pairp(args) &&
-          al_eq(xaAirVOpTag(head(args)), sym("var")) &&
-          (!((nvp.get(xaAirVOpArg1(head(args))) ?? null) === null)))
-          ? mapPut(nvp, dn, true)
-          : nvp
-      );
       const fk = xaAirH2lExtractFactKind(xaAirInstFacts(ins));
       const isN = (
-        al_equal(fk, "fix")
-          ? true
-          : (
-            al_equal(fk, "bigint")
-              ? true
-              : (
-                al_equal(fk, "f64")
-                  ? true
-                  : (
-                    al_equal(op, "l.fix.word")
-                      ? true
-                      : al_or(
-                        (
-                          al_equal(op, "l.load")
-                            ? (
-                              (xaListLen(args) >= 3n)
-                                ? (
-                                  al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))
-                                    ? (
-                                      al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i"))
-                                        ? (() => {
-                                          const srcv = xaAirVOpArg1(nth(1n, args));
-                                          const off = xaAirVOpArg1(nth(2n, args));
-                                          return (
-                                            ((!((nvp1.get(srcv) ?? null) === null)) && (off >= 3n))
-                                              ? true
-                                              : (
-                                                (!(agm === null))
-                                                  ? (
-                                                    (!((agm.get(srcv) ?? null) === null))
-                                                      ? (() => {
-                                                        const age = (agm.get(srcv) ?? null);
-                                                        const boff = head(age);
-                                                        const fts = tail(age);
-                                                        return (
-                                                          (off >= boff)
-                                                            ? (
-                                                              ((al_wrap((off - boff)) & 7n) === 0n)
-                                                                ? (() => {
-                                                                  const k = (al_wrap((off - boff)) >> 3n);
-                                                                  return ((k >= 0n) ? ((k < xaListLen(fts)) ? xaBeWasmNumTyP(nth(k, fts)) : null) : null);
-                                                                })()
-                                                                : null
-                                                            )
-                                                            : null
-                                                        );
-                                                      })()
-                                                      : null
-                                                  )
-                                                  : null
-                                              )
-                                          );
-                                        })()
-                                        : null
-                                    )
-                                    : null
-                                )
-                                : null
-                            )
-                            : null
-                        ),
-                        () => (
-                          (al_equal(op, "l.loadx") &&
-                            (xaListLen(args) >= 2n) &&
-                            al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
-                            (!((nvp1.get(xaAirVOpArg1(nth(1n, args))) ?? null) === null)))
-                            ? true
-                            : (
-                              al_equal(op, "call.rt")
-                                ? (
-                                  (xaListLen(args) >= 3n)
-                                    ? (
-                                      al_equal(xaAirVCalleeName(args), "rt_b_vec_ref")
-                                        ? (
-                                          al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))
-                                            ? (() => {
-                                              const srcv = xaAirVOpArg1(nth(1n, args));
-                                              return (
-                                                (!((nvp1.get(srcv) ?? null) === null))
-                                                  ? true
-                                                  : (
-                                                    (!(agm === null))
-                                                      ? (
-                                                        (!((agm.get(srcv) ?? null) === null))
-                                                          ? (
-                                                            (head((agm.get(srcv) ?? null)) === 19n)
-                                                              ? (
-                                                                al_eq(xaAirVOpTag(nth(2n, args)), sym("var"))
-                                                                  ? (() => {
-                                                                    const iv = (km.get(xaAirVOpArg1(nth(2n, args))) ?? null);
-                                                                    return (
-                                                                      numberp(iv)
-                                                                        ? (
-                                                                          (iv >= 1n)
-                                                                            ? (() => {
-                                                                              const fts = tail((agm.get(srcv) ?? null));
-                                                                              const k = al_wrap((iv - 1n));
-                                                                              return ((k < xaListLen(fts)) ? xaBeWasmNumTyP(nth(k, fts)) : null);
-                                                                            })()
-                                                                            : null
-                                                                        )
-                                                                        : null
-                                                                    );
-                                                                  })()
-                                                                  : null
-                                                              )
-                                                              : null
-                                                          )
-                                                          : null
-                                                      )
-                                                      : null
-                                                  )
-                                              );
-                                            })()
-                                            : null
-                                        )
-                                        : null
-                                    )
-                                    : null
-                                )
-                                : null
-                            )
-                        )
-                      )
-                  )
-              )
-          )
+        al_equal(fk, "fix") ||
+        (al_equal(fk, "bigint") || (al_equal(fk, "f64") || al_equal(op, "l.fix.word")))
       );
-      return xaBeWasmNmInsts(insts, al_wrap((i + 1n)), n, nvp1, km, agm, (al_truthy(isN) ? mapPut(nm, dn, true) : nm));
+      return xaBeWasmNmInsts(insts, al_wrap((i + 1n)), n, (al_truthy(isN) ? mapPut(nm, dn, true) : nm));
     }
   }
 }
 
-/** True when every key in `ks` maps to an `equal` value in `m1` and `m2` (value-aware map equality for ADT fact maps). */
+/** Collect runtime-proven numeric SSA defs across all reachable blocks into `nm`. */
 // local
-function xaBeWasmAgMapValsEqP(ks, m1, m2) {
-  if ((ks === null)) {
-    return true;
-  } else if (al_equal((m1.get(head(ks)) ?? null), (m2.get(head(ks)) ?? null))) {
-    return xaBeWasmAgMapValsEqP(tail(ks), m1, m2);
-  } else {
-    return null;
-  }
-}
-
-/** True when two ADT variant maps have identical keys and equal field-type lists. */
-// local
-function xaBeWasmAgMapEqP(m1, m2) {
-  return ((al_len(m1) === al_len(m2)) ? xaBeWasmAgMapValsEqP(mapKeys(m1), m1, m2) : null);
-}
-
-/** Intersect two dominating ADT variant maps `m1` and `m2`, retaining a key ONLY when both agree on the exact field-type list. */
-// local
-function xaBeWasmAgInter(ks, m1, m2, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const k = head(ks);
-    const v1 = (m1.get(k) ?? null);
-    const v2 = (m2.get(k) ?? null);
-    return xaBeWasmAgInter(tail(ks), m1, m2, (((!(v2 === null)) && al_equal(v1, v2)) ? mapPut(acc, k, v1) : acc));
-  }
-}
-
-/** Intersect predecessor ADT maps across `preds` in `eff` (missing entry = `'top`). */
-// local
-function xaBeWasmAgPredInter(preds, eff, acc) {
-  if ((preds === null)) {
-    return acc;
-  } else {
-    const pv = (eff.get(head(preds)) ?? null);
-    if ((pv === null)) {
-      return xaBeWasmAgPredInter(tail(preds), eff, acc);
-    } else if (al_eq(acc, sym("top"))) {
-      return xaBeWasmAgPredInter(tail(preds), eff, pv);
-    } else {
-      return xaBeWasmAgPredInter(tail(preds), eff, xaBeWasmAgInter(mapKeys(acc), acc, pv, new Map()));
-    }
-  }
-}
-
-/** One forward pass for per-block dominating ADT variant maps. */
-// local
-function xaBeWasmAgPass(blks, bi, nb, entry, reach, rpreds, ag, eff, changed) {
-  if ((bi >= nb)) {
-    return cons(eff, changed);
-  } else {
-    const bn = xaAirBlkName(xaAirVBlkAt(blks, bi));
-    if ((al_equal(bn, entry) || ((reach.get(bn) ?? null) === null))) {
-      return xaBeWasmAgPass(blks, al_wrap((bi + 1n)), nb, entry, reach, rpreds, ag, eff, changed);
-    } else {
-      const inter = xaBeWasmAgPredInter((rpreds.get(bn) ?? null), eff, sym("top"));
-      if (al_eq(inter, sym("top"))) {
-        return xaBeWasmAgPass(blks, al_wrap((bi + 1n)), nb, entry, reach, rpreds, ag, eff, changed);
-      } else {
-        const gv = (ag.get(bn) ?? null);
-        const nxt = ((gv === null) ? inter : mapPut(inter, head(gv), tail(gv)));
-        const old = (eff.get(bn) ?? null);
-        const diff = (al_bool((old === null)) || al_bool((!(al_truthy(xaBeWasmAgMapEqP(old, nxt))))));
-        return xaBeWasmAgPass(blks, al_wrap((bi + 1n)), nb, entry, reach, rpreds, ag, (al_truthy(diff) ? mapPut(eff, bn, nxt) : eff), (al_truthy(changed) ? changed : diff));
-      }
-    }
-  }
-}
-
-/** Iterate ADT variant must-analysis to fixed point. */
-// local
-function xaBeWasmAgLoop(blks, nb, entry, reach, rpreds, ag, eff) {
-  const pr = xaBeWasmAgPass(blks, 0n, nb, entry, reach, rpreds, ag, eff, null);
-  if (al_truthy(tail(pr))) {
-    return xaBeWasmAgLoop(blks, nb, entry, reach, rpreds, ag, head(pr));
-  } else {
-    return head(pr);
-  }
-}
-
-/** Collect numeric-proven SSA defs across all reachable blocks into `nm`. */
-// local
-function xaBeWasmNmBlks(blks, bi, nb, reach, nvp, km, agEff, nm) {
+function xaBeWasmNmBlks(blks, bi, nb, reach, nm) {
   if ((bi >= nb)) {
     return nm;
   } else {
     const b = xaAirVBlkAt(blks, bi);
     const bn = xaAirBlkName(b);
-    const pr = (
+    const nm1 = (
       ((reach.get(bn) ?? null) === null)
-        ? cons(nm, nvp)
-        : xaBeWasmNmInsts(xaAirBlkInsts(b), 0n, xaAirVNinsts(xaAirBlkInsts(b)), nvp, km, xaBeWasmBlkGm(bn, agEff), nm)
+        ? nm
+        : xaBeWasmNmInsts(xaAirBlkInsts(b), 0n, xaAirVNinsts(xaAirBlkInsts(b)), nm)
     );
-    return xaBeWasmNmBlks(blks, al_wrap((bi + 1n)), nb, reach, tail(pr), km, agEff, head(pr));
+    return xaBeWasmNmBlks(blks, al_wrap((bi + 1n)), nb, reach, nm1);
   }
 }
 
@@ -10445,98 +9819,16 @@ function xaBeWasmSpecF64Blks(blks, bi, nb, reach, fgEff, nm, acc) {
   }
 }
 
-/** True when every reachable incoming `(pred . args)` edge passes a var in `nvp` (or `pn` itself on a back-edge). */
+/** Apply flow-sensitive runtime-proven numeric `(f64 x)` specialization across function list `fns`. */
 // local
-function xaBeWasmAllIncNvpP(iedges, k, pn, nvp) {
-  if ((iedges === null)) {
-    return true;
-  } else if (al_truthy((() => {
-    const op = nth(k, tail(head(iedges)));
-    return (
-      pairp(op)
-        ? (
-          al_eq(xaAirVOpTag(op), sym("var"))
-            ? (() => {
-              const vn = xaAirVOpArg1(op);
-              return (al_equal(vn, pn) || al_bool((!((nvp.get(vn) ?? null) === null))));
-            })()
-            : null
-        )
-        : null
-    );
-  })())) {
-    return xaBeWasmAllIncNvpP(tail(iedges), k, pn, nvp);
-  } else {
-    return null;
-  }
-}
-
-/** Check block parameters `ps` from index `k` against incoming edges and add invariant `nvp` params (handles self-loops). */
-// local
-function xaBeWasmBparamNvpLoop(ps, k, iedges, nvp) {
-  if ((ps === null)) {
-    return nvp;
-  } else {
-    const pn = xaAirVParamName(head(ps));
-    return xaBeWasmBparamNvpLoop(tail(ps), al_wrap((k + 1n)), iedges, (
-      (((nvp.get(pn) ?? null) === null) && al_truthy(xaBeWasmAllIncNvpP(iedges, k, pn, nvp)))
-        ? mapPut(nvp, pn, true)
-        : nvp
-    ));
-  }
-}
-
-/** One pass propagating loop-invariant `(vec <num>)` block params across reachable non-handler blocks. */
-// local
-function xaBeWasmBparamNvpPass(blks, bi, nb, reach, inCnt, rincs, nvp) {
-  if ((bi >= nb)) {
-    return nvp;
-  } else {
-    const b = xaAirVBlkAt(blks, bi);
-    const bn = xaAirBlkName(b);
-    const ps = xaAirBlkParams(b);
-    const ic = (inCnt.get(bn) ?? null);
-    const iedges = (
-      ((bi === 0n) ||
-        (ps === null) ||
-        ((reach.get(bn) ?? null) === null) ||
-        (ic === null) ||
-        al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")))
-        ? null
-        : (() => {
-          const es = (rincs.get(bn) ?? null);
-          if (((!(es === null)) && (xaListLen(es) === ic))) {
-            return es;
-          } else {
-            return null;
-          }
-        })()
-    );
-    return xaBeWasmBparamNvpPass(blks, al_wrap((bi + 1n)), nb, reach, inCnt, rincs, ((iedges === null) ? nvp : xaBeWasmBparamNvpLoop(ps, 0n, iedges, nvp)));
-  }
-}
-
-/** Propagate `(vec <num>)` block params to fixed point (including tail-recursive loop headers). */
-// local
-function xaBeWasmBparamNvps(blks, nb, reach, inCnt, rincs, nvp) {
-  const nvp1 = xaBeWasmBparamNvpPass(blks, 0n, nb, reach, inCnt, rincs, nvp);
-  if ((al_len(nvp1) > al_len(nvp))) {
-    return xaBeWasmBparamNvps(blks, nb, reach, inCnt, rincs, nvp1);
-  } else {
-    return nvp1;
-  }
-}
-
-/** Apply flow-sensitive numeric `(f64 x)` specialization across function list `fns`. */
-// local
-function xaBeWasmSpecF64Fns(fns, cmod, st0, acc) {
+function xaBeWasmSpecF64Fns(fns, acc) {
   if ((fns === null)) {
     return reverse(acc);
   } else {
     const fn = head(fns);
     const blks = xaAirFnBlocks(fn);
     const nb = xaAirVNblks(blks);
-    return xaBeWasmSpecF64Fns(tail(fns), cmod, st0, cons(
+    return xaBeWasmSpecF64Fns(tail(fns), cons(
       (
         ((nb <= 0n) || (!(al_truthy(xaBeWasmFnHasF64P(blks, 0n, nb)))))
           ? fn
@@ -10545,29 +9837,9 @@ function xaBeWasmSpecF64Fns(fns, cmod, st0, acc) {
             const st = xaBeWasmSfBlks(blks, 0n, nb, null, new Map(), new Map(), new Map(), new Map());
             const reach = xaBeWasmCfgReach([entry], new Map(), nth(3n, st));
             const rcfg = xaBeWasmBuildReachCfg(blks, 0n, nb, reach, nth(3n, st), new Map(), new Map(), new Map());
-            const tl = xaBeWasmCollectTagLoadsBlks(blks, 0n, nb, reach, new Map(), new Map());
-            const lm = xaBeWasmBparamTagLoads(blks, 0n, nb, reach, nth(0n, rcfg), nth(2n, rcfg), head(tl));
-            const km = tail(tl);
-            const adtp0 = xaBeWasmAdtParams(fn, cmod);
-            const adtp = (
-              (al_len(adtp0) === 0n)
-                ? adtp0
-                : xaBeWasmPropAdtVars(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), adtp0)
-            );
-            const gs = xaBeWasmSeedNumGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), st0, lm, adtp, new Map(), new Map());
-            const fgEff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), head(gs));
-            const agEff = (
-              (al_len(tail(gs)) === 0n)
-                ? new Map()
-                : xaBeWasmAgLoop(blks, nb, entry, reach, nth(1n, rcfg), tail(gs), mapPut(new Map(), entry, new Map()))
-            );
-            const nvp0 = xaBeWasmNumVecParams(fn, cmod);
-            const nvp = (
-              (al_len(nvp0) === 0n)
-                ? nvp0
-                : xaBeWasmBparamNvps(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), nvp0)
-            );
-            const nm0 = xaBeWasmNmBlks(blks, 0n, nb, reach, nvp, km, agEff, nth(1n, st));
+            const fg = xaBeWasmSeedNumGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), new Map());
+            const fgEff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), fg);
+            const nm0 = xaBeWasmNmBlks(blks, 0n, nb, reach, nth(1n, st));
             const nm = xaBeWasmBparamStrs(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), fgEff, nm0);
             return xaAirMkFn(
               xaAirFnName(fn),
@@ -10590,12 +9862,10 @@ function xaBeWasmSpecF64Fns(fns, cmod, st0, acc) {
 
 /** Apply flow-sensitive numeric `(f64 x)` specialization (and `--wasm-compact` diamond/guard/alloc outlining) across `lmod`. */
 function xaBeWasmSpecF64Mod(lmod, cmod, td) {
-  const tt = ((cmod === null) ? null : xaCmodTyptbl(cmod));
-  const st0 = (((!(tt === null)) && al_truthy(xaCmodStrictTypesP(cmod))) ? head(tail(tt)) : null);
   const m1 = xaAirMkMod(
     xaAirModName(lmod),
     xaAirModData(lmod),
-    xaBeWasmSpecF64Fns(xaAirModFuncs(lmod), cmod, st0, null),
+    xaBeWasmSpecF64Fns(xaAirModFuncs(lmod), null),
     xaAirModAttrs(lmod)
   );
   const wo = ((td === null) ? null : nth(8n, td));
