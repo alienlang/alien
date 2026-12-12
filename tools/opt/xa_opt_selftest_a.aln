@@ -1291,12 +1291,17 @@
   (let* (;; 4. CLI --lib-dir parsing and validation
          (cli-res (xao-parse-args-loop (list "--lib-dir" lib1 "--lib-dir" lib2 "--file" "a.aln") (xao-default-opts)))
          (cli-miss (xao-parse-args-loop (list "--lib-dir") (xao-default-opts)))
+         (cli-ovf (xao-parse-args-loop (list "--iters" "2305843009213693954") (xao-default-opts)))
          (cli-ok
            (and (car cli-res)
                 (equal (reverse (get (cdr cli-res) "lib-dirs")) (list lib1 lib2))
                 (null (xao-validate-lib-dirs (list lib1 lib2)))
                 (not (null (xao-validate-lib-dirs (list (xao-path-join tmp-dir "no-such-dir")))))
-                (null (car cli-miss))))
+                (null (car cli-miss))
+                (null (car cli-ovf))
+                (equal (xao-parse-uint "000100") 100)
+                (equal (xao-parse-uint "1152921504606846975") 1152921504606846975)
+                (null (xao-parse-uint "1152921504606846976"))))
          (r4 (xao-st-report "n07-cli-lib-dir-flag" cli-ok
                "repeatable --lib-dir preserves order and validates existing directories")))
     r4))

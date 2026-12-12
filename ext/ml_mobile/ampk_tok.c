@@ -711,8 +711,12 @@ int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags
     }
     if (len > AMPK_TOKENIZER_INPUT_CAP) return ampk_set_err(e, AMPK_ERR_ARG, "tokenize input exceeds 65536 bytes");
     if (len > 0u && cap > 0) {
+        if ((size_t)cap > SIZE_MAX / sizeof(int32_t) || (size_t)cap > UINTPTR_MAX / sizeof(int32_t)) {
+            return ampk_set_err(e, AMPK_ERR_ARG, "tokenize output capacity overflow");
+        }
+        size_t obytes = (size_t)cap * sizeof(int32_t);
         uintptr_t ts = (uintptr_t)text, te = ts + len;
-        uintptr_t os = (uintptr_t)out, oe = os + (size_t)cap * sizeof(int32_t);
+        uintptr_t os = (uintptr_t)out, oe = os + obytes;
         if (te < ts || oe < os || (ts < oe && os < te)) {
             return ampk_set_err(e, AMPK_ERR_ARG, "tokenize text and out buffers overlap");
         }
