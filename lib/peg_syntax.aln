@@ -614,24 +614,28 @@
                 (PrOk (PRef (sub s i j)) (skip-ws s j n) (fx+ nodes 1)))))
            (t (PrErr (syntax-err s i (cat "unexpected character '" (format-byte-label b) "'")))))))))
 
-  ;; Wraps e with any trailing *, +, or ? postfix quantifiers.
-  (def- parse-suffix-tail ((s str) (e PegExpr) (i i64) (n i64) (nodes i64) (max-nodes i64)) -> Pr
+  ;; Wraps e with any trailing *, +, or ? postfix quantifiers, enforcing the grammar nesting depth cap.
+  (def- parse-suffix-tail ((s str) (e PegExpr) (i i64) (n i64) (depth i64) (nodes i64) (max-nodes i64)) -> Pr
     (if (fx>= i n)
       (PrOk e i nodes)
       (let ((b (byte s i)))
         (cond
           ((or (fx= b 42) (fx= b 43) (fx= b 63))
-           (if (fx>= nodes max-nodes)
-             (PrErr "peg: grammar exceeds max-expr-nodes limit")
-             (let ((wrapped (cond ((fx= b 42) (PStar e)) ((fx= b 43) (PPlus e)) (t (POpt e)))))
-               (parse-suffix-tail s wrapped (skip-ws s (fx+ i 1) n) n (fx+ nodes 1) max-nodes))))
+           (cond
+             ((fx>= depth 128)
+              (PrErr (syntax-err s i "grammar nesting depth exceeds limit (128)")))
+             ((fx>= nodes max-nodes)
+              (PrErr "peg: grammar exceeds max-expr-nodes limit"))
+             (t
+              (let ((wrapped (cond ((fx= b 42) (PStar e)) ((fx= b 43) (PPlus e)) (t (POpt e)))))
+                (parse-suffix-tail s wrapped (skip-ws s (fx+ i 1) n) n (fx+ depth 1) (fx+ nodes 1) max-nodes)))))
           (t (PrOk e i nodes))))))
 
   ;; Parses a Suffix expression `Primary ('*' / '+' / '?')*`.
   (def- parse-suffix ((s str) (i i64) (n i64) (depth i64) (nodes i64) (max-nodes i64)) -> Pr
     (match (parse-primary s i n depth nodes max-nodes)
       ((PrErr msg) (PrErr msg))
-      ((PrOk e p2 nd2) (parse-suffix-tail s e p2 n nd2 max-nodes))))
+      ((PrOk e p2 nd2) (parse-suffix-tail s e p2 n depth nd2 max-nodes))))
 
   ;; Parses a Prefix expression (`& Prefix` / `! Prefix` / `Suffix`).
   (def- parse-prefix ((s str) (i i64) (n i64) (depth i64) (nodes i64) (max-nodes i64)) -> Pr
