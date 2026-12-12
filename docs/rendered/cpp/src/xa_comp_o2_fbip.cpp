@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 134 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -304,6 +304,13 @@ template <typename T> inline bool al_is_sym(const T& x) {
   if constexpr (requires { x.is_sym(); }) return x.is_sym();
   else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -4196,8 +4203,83 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when instruction `ins` is a pinned op (such as `h.refine`) that must stay in the leading prefix of its block.
+[[nodiscard]] AlVal xa_air_r1_pinned_inst_p(auto ins) {
+  const auto op = xa_air_inst_op(ins);
+  const auto opstr = al_if(al_is_str(op), [&]() { return op; }, [&]() { return al_str(op); });
+  if (al_equal(opstr, "h.refine")) {
+    return true;
+  } else {
+    const auto info = xa_air_op_info(opstr);
+    return ((!al_is_null(info)) && (!((al_nth(int64_t{5}, info) & int64_t{4}) == int64_t{0})));
+  }
+}
+
+/// Strictly tail-recursive check whether variable name `dn` appears in fact S-expression worklist `wl`.
 // local
-[[nodiscard]] AlVal xa_air_r1_sink_scan_blk(std::vector<AlVal> insts, int64_t i, int64_t b, auto cold_m, auto um, auto vt, auto taken, auto sink_m, auto csub_m, auto kept, auto chg) {
+[[nodiscard]] AlVal xa_air_r1_sexp_has_var_wl(auto wl, auto dn) {
+  if (al_is_null(wl)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(wl))) {
+    return xa_air_r1_sexp_has_var_wl(
+      al_cons(al_head(al_head(wl)), al_cons(al_tail(al_head(wl)), al_tail(wl))),
+      dn
+    );
+  } else if ((al_is_str(al_head(wl)) || al_is_sym(al_head(wl))) && al_equal(al_str(al_head(wl)), dn)) {
+    return true;
+  } else {
+    return xa_air_r1_sexp_has_var_wl(al_tail(wl), dn);
+  }
+}
+
+/// True when any leading pinned instruction in `v` references `dn` in its operands or facts.
+[[nodiscard]] AlVal xa_air_r1_pinned_uses_var_p(std::vector<AlVal> v, int64_t i, int64_t n, auto dn) {
+  if ((i >= n) || (!(al_truthy(xa_air_r1_pinned_inst_p(al_vec_ref(v, i)))))) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(v, i);
+    const auto hit = al_or(
+      xa_air_sbb_ops_uses_any_p(xa_air_inst_args(ins), al_put(AlMap{}, dn, true)),
+      [&]() -> AlVal {
+        return xa_air_r1_sexp_has_var_wl(xa_air_inst_facts(ins), dn);
+      }
+    );
+    if (al_truthy(hit)) {
+      return true;
+    } else {
+      return xa_air_r1_pinned_uses_var_p(v, al_fx_add(i, int64_t{1}), n, dn);
+    }
+  }
+}
+
+/// True when block `tid`'s leading pinned-op prefix references variable `dn`.
+[[nodiscard]] AlVal xa_air_r1_blk_pinned_uses_p(std::vector<AlVal> blocks, int64_t tid, auto dn) {
+  const auto insts = xa_air_blk_insts(al_vec_ref(blocks, tid));
+  return xa_air_r1_pinned_uses_var_p(insts, int64_t{0}, al_len(insts), dn);
+}
+
+/// Append remaining instructions `v[i..n)` onto reverse accumulator `acc` and return a forward vector.
+// local
+[[nodiscard]] AlVal xa_air_r1_copy_tail(std::vector<AlVal> v, int64_t i, int64_t n, auto acc) {
+  if (i >= n) {
+    return xa_air_list_to_vec(al_reverse(acc));
+  } else {
+    return xa_air_r1_copy_tail(v, al_fx_add(i, int64_t{1}), n, al_cons(al_vec_ref(v, i), acc));
+  }
+}
+
+/// Push leading pinned instructions `v[i..p)` in reverse onto `acc`, returning `(cons p acc)`.
+// local
+[[nodiscard]] AlVal xa_air_r1_push_pinned(std::vector<AlVal> v, int64_t i, int64_t n, auto acc) {
+  if ((i >= n) || (!(al_truthy(xa_air_r1_pinned_inst_p(al_vec_ref(v, i)))))) {
+    return al_cons(i, acc);
+  } else {
+    return xa_air_r1_push_pinned(v, al_fx_add(i, int64_t{1}), n, al_cons(al_vec_ref(v, i), acc));
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r1_sink_scan_blk(std::vector<AlVal> blocks, std::vector<AlVal> insts, int64_t i, int64_t b, auto cold_m, auto um, auto vt, auto taken, auto sink_m, auto csub_m, auto kept, auto chg) {
   if (i < int64_t{0}) {
     return al_list(xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg);
   } else {
@@ -4225,9 +4307,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (al_truthy(can) &&
       al_is_null(al_tail(tgts)) &&
       (!(al_head(tgts) == b)) &&
-      al_has(cold_m, al_head(tgts))) {
+      al_has(cold_m, al_head(tgts)) &&
+      (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(tgts), dn))))) {
       const auto t0 = al_head(tgts);
       return xa_air_r1_sink_scan_blk(
+        blocks,
         insts,
         al_fx_sub(i, int64_t{1}),
         b,
@@ -4246,7 +4330,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (!(al_head(tgts) == b)) &&
       (!(al_head(al_tail(tgts)) == b)) &&
       al_has(cold_m, al_head(tgts)) &&
-      al_has(cold_m, al_head(al_tail(tgts)))) {
+      al_has(cold_m, al_head(al_tail(tgts))) &&
+      (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(tgts), dn)))) &&
+      (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(al_tail(tgts)), dn))))) {
       const auto t0 = al_head(tgts);
       const auto t1 = al_head(al_tail(tgts));
       const auto dn2 = xa_air_opt_loop_fresh_blk(al_cat("_r1c_", dn, "_"), "", t1, vt, taken);
@@ -4263,6 +4349,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto sm2 = al_put(sm1, t1, al_cons(ins2, al_get(sm1, t1)));
       const auto cs1 = al_put(csub_m, t1, al_put(al_if(al_has(csub_m, t1), [&]() { return al_get(csub_m, t1); }, [&]() { return AlMap{}; }), dn, al_list(al_sym("var"), dn2)));
       return xa_air_r1_sink_scan_blk(
+        blocks,
         insts,
         al_fx_sub(i, int64_t{1}),
         b,
@@ -4277,6 +4364,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     } else {
       return xa_air_r1_sink_scan_blk(
+        blocks,
         insts,
         al_fx_sub(i, int64_t{1}),
         b,
@@ -4330,6 +4418,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto blk = al_vec_ref(blocks, b);
     const auto insts = xa_air_blk_insts(blk);
     const auto r = xa_air_r1_sink_scan_blk(
+      blocks,
       insts,
       al_fx_sub(al_len(insts), int64_t{1}),
       b,
@@ -4372,18 +4461,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-[[nodiscard]] AlVal xa_air_r1_prepend_vec(auto xs, std::vector<AlVal> v, int64_t i, int64_t n, auto acc) {
-  if (i >= n) {
-    return xa_air_list_to_vec(al_reverse(acc));
-  } else {
-    return xa_air_r1_prepend_vec(
-      xs,
-      v,
-      al_fx_add(i, int64_t{1}),
-      n,
-      al_cons(al_vec_ref(v, i), acc)
-    );
-  }
+/// Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`.
+[[nodiscard]] AlVal xa_air_r1_prepend_vec(auto xs, std::vector<AlVal> v, int64_t i, int64_t n, [[maybe_unused]] auto acc) {
+  const auto pr = xa_air_r1_push_pinned(v, i, n, nullptr);
+  const auto p = al_head(pr);
+  const auto a1 = xa_rev_prepend(xs, al_tail(pr));
+  return xa_air_r1_copy_tail(v, p, n, a1);
 }
 
 // local
@@ -4884,12 +4967,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
                                     return al_and(
                                       (!(al_has(skip_m, b3id))),
                                       [&]() -> AlVal {
-                                        return xa_air_sbb_no_escape_p(
-                                          blocks,
-                                          int64_t{0},
-                                          nb,
-                                          al_put(xa_air_r1_dom_set(blocks, int64_t{0}, nb, b3id, idom, AlMap{}), b2id, true),
-                                          al_put(AlMap{}, v2nm, true)
+                                        return al_and(
+                                          (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, b3id, v2nm)))),
+                                          [&]() -> AlVal {
+                                            return xa_air_sbb_no_escape_p(
+                                              blocks,
+                                              int64_t{0},
+                                              nb,
+                                              al_put(xa_air_r1_dom_set(blocks, int64_t{0}, nb, b3id, idom, AlMap{}), b2id, true),
+                                              al_put(AlMap{}, v2nm, true)
+                                            );
+                                          }
                                         );
                                       }
                                     );

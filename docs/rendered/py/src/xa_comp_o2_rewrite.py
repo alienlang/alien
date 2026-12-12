@@ -2730,15 +2730,20 @@ def xa_air_r1_find_k(k: int, np: int, j: int, edges, def_m):
             return xa_air_r1_find_k(al_wrap((k + 1)), np, j, edges, def_m)
 
 # local
-def xa_air_r1_find_phi_pair(j: int, np: int, edges, def_m):
+def xa_air_r1_find_phi_pair(j: int, np: int, ps, insts: list[Any], edges, def_m):
     if (j >= np):
         return None
     else:
-        hit = xa_air_r1_find_k(0, np, j, edges, def_m)
+        pjn = xa_air_v_dst_name(nth(j, ps))
+        hit = (
+            None
+            if al_truthy(xa_air_r1_pinned_uses_var_p(insts, 0, al_len(insts), pjn))
+            else xa_air_r1_find_k(0, np, j, edges, def_m)
+        )
         if (not (hit is None)):
             return [j, head(hit), tail(hit)]
         else:
-            return xa_air_r1_find_phi_pair(al_wrap((j + 1)), np, edges, def_m)
+            return xa_air_r1_find_phi_pair(al_wrap((j + 1)), np, ps, insts, edges, def_m)
 
 # local
 def xa_air_r1_dedup_ops(tas, tnm, drop_j: int, acc):
@@ -2798,7 +2803,7 @@ def xa_air_r1_dedup_scan(blocks: list[Any], b: int, nb: int, in_m, def_m, vt):
             al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header"))):
             return xa_air_r1_dedup_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
         else:
-            hit = xa_air_r1_find_phi_pair(0, np, es, def_m)
+            hit = xa_air_r1_find_phi_pair(0, np, ps, xa_air_blk_insts(blk), es, def_m)
             if (hit is None):
                 return xa_air_r1_dedup_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
             else:
@@ -3030,16 +3035,15 @@ def xa_air_r1_lh_buse_insts(insts: list[Any], i: int, n: int, bmap, is_cold, sc:
         hit = xa_air_sbb_ops_uses_any_p(as_, bmap)
         if (not al_truthy(hit)):
             return xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, bc)
+        elif (al_equal(op, "l.sar") and
+            al_num_eq(xa_list_len(as_), 2) and
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(nth(1, as_)), 3)):
+            return xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, al_wrap((sc + 1)), bc)
+        elif (al_truthy(xa_air_s3_cmp_op_p(op)) or al_equal(op, "l.and") or al_truthy(is_cold)):
+            return xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, bc)
         else:
-            if (al_equal(op, "l.sar") and
-                al_num_eq(xa_list_len(as_), 2) and
-                al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
-                al_equal(xa_air_v_op_arg1(nth(1, as_)), 3)):
-                return xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, al_wrap((sc + 1)), bc)
-            elif (al_truthy(xa_air_s3_cmp_op_p(op)) or al_equal(op, "l.and") or al_truthy(is_cold)):
-                return xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, bc)
-            else:
-                return xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, al_wrap((bc + 1)))
+            return xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, al_wrap((bc + 1)))
 
 # local
 def xa_air_r1_lh_buse_blks(blocks: list[Any], b: int, nb: int, bmap, sc: int, bc: int):
@@ -3182,6 +3186,7 @@ def xa_air_r1_lh_splice_ex(il0, ex, tm):
         if (pairp(lds) and
             (tail(lds) is None) and
             al_equal(str(xa_air_v_dst_type(head(lds))), "b1") and
+            (not al_truthy(xa_air_r1_pinned_inst_p(last))) and
             pairp(tas) and
             al_eq(xa_air_v_op_tag(head(tas)), sym("var")) and
             al_equal(xa_air_v_op_arg1(head(tas)), xa_air_v_dst_name(head(lds))) and
@@ -3451,7 +3456,7 @@ def xa_air_r1_lh_set(blocks: list[Any], b: int, nb: int, m):
 # Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 # non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 # local
-def xa_air_r1_sbr_scan(insts: list[Any], i: int, b: int, lm, um, idom, lh_m, vt, nb: int, taken, sink_m, csub_m, kept, chg):
+def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, um, idom, lh_m, vt, nb: int, taken, sink_m, csub_m, kept, chg):
     if (i < 0):
         return [xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg]
     else:
@@ -3473,8 +3478,9 @@ def xa_air_r1_sbr_scan(insts: list[Any], i: int, b: int, lm, um, idom, lh_m, vt,
             (not (lca is None)) and
             (not al_num_eq(lca, b)) and
             al_truthy(xa_air_r1_dom_p(b, lca, idom, nb)) and
-            al_truthy(xa_air_r1_no_lh_path_p(lca, b, idom, lh_m, nb))):
-            return xa_air_r1_sbr_scan(insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, map_put(sink_m, lca, cons(ins, sink_m.get(lca))), csub_m, kept, True)
+            al_truthy(xa_air_r1_no_lh_path_p(lca, b, idom, lh_m, nb)) and
+            (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, lca, dn)))):
+            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, map_put(sink_m, lca, cons(ins, sink_m.get(lca))), csub_m, kept, True)
         elif (al_truthy(can) and
             (b in lh_m) and
             al_equal(op, "l.shl") and
@@ -3489,7 +3495,14 @@ def xa_air_r1_sbr_scan(insts: list[Any], i: int, b: int, lm, um, idom, lh_m, vt,
                                             (
                                                 (
                                                     (
-                                                        xa_air_r1_no_lh_path_p(head(tail(us)), b, idom, lh_m, nb)
+                                                        (
+                                                            (
+                                                                al_bool((not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(us), dn)))) and
+                                                                al_bool((not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(us)), dn))))
+                                                            )
+                                                            if al_truthy(xa_air_r1_no_lh_path_p(head(tail(us)), b, idom, lh_m, nb))
+                                                            else None
+                                                        )
                                                         if al_truthy(xa_air_r1_no_lh_path_p(head(us), b, idom, lh_m, nb))
                                                         else None
                                                     )
@@ -3533,9 +3546,9 @@ def xa_air_r1_sbr_scan(insts: list[Any], i: int, b: int, lm, um, idom, lh_m, vt,
             sm1 = map_put(sink_m, t0, cons(ins, sink_m.get(t0)))
             sm2 = map_put(sm1, t1, cons(ins2, sm1.get(t1)))
             cs1 = map_put(csub_m, t1, map_put((csub_m.get(t1) if (t1 in csub_m) else {}), dn, [sym("var"), dn2]))
-            return xa_air_r1_sbr_scan(insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, map_put(taken, dn2, True), sm2, cs1, kept, True)
+            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, map_put(taken, dn2, True), sm2, cs1, kept, True)
         else:
-            return xa_air_r1_sbr_scan(insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, cons(ins, kept), chg)
+            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, cons(ins, kept), chg)
 
 # local
 def xa_air_r1_sbr_blks(blocks: list[Any], b: int, nb: int, lm, um, idom, lh_m, vt, taken, sink_m, csub_m, edits, chg):
@@ -3544,7 +3557,7 @@ def xa_air_r1_sbr_blks(blocks: list[Any], b: int, nb: int, lm, um, idom, lh_m, v
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        r = xa_air_r1_sbr_scan(insts, al_wrap((al_len(insts) - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, None, None)
+        r = xa_air_r1_sbr_scan(blocks, insts, al_wrap((al_len(insts) - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, None, None)
         ed1 = (
             map_put(edits, b, xa_air_mk_blk(
                 b,

@@ -1122,9 +1122,9 @@ func xaAirOptLSlBlksFix(blks any, b any, nb any, fm any) any {
 func xaAirOptLSlCallerFixMap(fn any, blks any, nb any) any {
 	bi := xaAirFnBlkidx(fn)
 	ic := xaAirOptLIcIncnts(blks, 0, nb, bi, map[any]any{})
-	fm0 := func() any { if ((nb > 0) && (!(alTruthy(xaAirOptHasHandlerP(blks, 0, nb))))) { return xaAirOptLSlEntryFixWalk(0, blks, bi, ic, map[any]any{}, 8, map[any]any{}) }; return map[any]any{} }()
-	fm1 := xaAirOptLSlBlksFix(blks, 0, nb, fm0)
-	return xaAirOptLSlBlksFix(blks, 0, nb, fm1)
+	__th_1 := func() any { if ((nb > 0) && (!(alTruthy(xaAirOptHasHandlerP(blks, 0, nb))))) { return xaAirOptLSlEntryFixWalk(0, blks, bi, ic, map[any]any{}, 8, map[any]any{}) }; return map[any]any{} }()
+	__th_2 := xaAirOptLSlBlksFix(blks, 0, nb, __th_1)
+	return xaAirOptLSlBlksFix(blks, 0, nb, __th_2)
 }
 
 // Check that every guarded or `(fix)`-annotated parameter in `gp-m` receives a caller argument proven `fix` in `caller-vt` or `caller-fm`.
@@ -2345,7 +2345,12 @@ func xaAirOptLSlLoopBlksOkP(blks any, bi any, nb any, tot any, maxIns any, allow
 		if (alTruthy(tok) &&
 			alTruthy(alHead(ir)) &&
 			alTruthy(xaAirOptLSlParamsFixOnlyP(xaAirBlkParams(blk))) &&
-			(!(alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler"))))) {
+			alTruthy(func() any {
+				ba := xaAirBlkAttrs(blk)
+				return (!(alTruthy(xaAirOptTagsHasP(ba, "handler")) ||
+					alTruthy(xaAirOptTagsHasP(ba, "lv-wfh")) ||
+					alTruthy(xaAirOptTagsHasP(ba, "lv-wdisp"))))
+			}())) {
 			return xaAirOptLSlLoopBlksOkP(
 				blks,
 				alWrap((bi + 1)),
@@ -4545,7 +4550,15 @@ func xaAirOptLAfTryShbit(ins any, op any, d0 any, fdef any, valtbl any, k any, u
 					} else {
 						fr := xaAirOptLAfFresh("_af_", k, valtbl, used)
 						src := xaAirInstSrc(ins)
-						nop := func() any { if (kv == 0) { return op }; return func() any { if alEqual(op, "l.eq") { return "l.ne" }; return "l.eq" }() }()
+						nop := func() any {
+							if (kv == 0) {
+								return op
+							} else if alEqual(op, "l.eq") {
+								return "l.ne"
+							} else {
+								return "l.eq"
+							}
+						}()
 						i1 := xaAirMkInst(
 							[]any{[]any{nth(0, fr), "i64"}},
 							"l.and",
