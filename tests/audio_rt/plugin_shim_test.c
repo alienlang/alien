@@ -438,6 +438,32 @@ static int test_clap_so_plugins(const char *so_path) {
   return 0;
 }
 
+/* Hostile CLAP stream callbacks returning > size or INT64_MAX after a partial chunk (wraparound test). */
+struct hostile_stream_ctx {
+  int call;
+  int mode; /* 0 = overshoot size+1; 1 = 1 byte then INT64_MAX wraparound */
+};
+static int64_t hostile_istream_read(const clap_istream_t *s, void *buf, uint64_t sz) {
+  struct hostile_stream_ctx *c = (struct hostile_stream_ctx *)s->ctx;
+  int n = c->call++;
+  if (c->mode == 0) {
+    if (sz > 0u) ((uint8_t *)buf)[0] = 0u;
+    return (int64_t)sz + 1;
+  }
+  if (n == 0) {
+    if (sz > 0u) ((uint8_t *)buf)[0] = 0x41u;
+    return 1;
+  }
+  return INT64_MAX;
+}
+static int64_t hostile_ostream_write(const clap_ostream_t *s, const void *buf, uint64_t sz) {
+  (void)buf;
+  struct hostile_stream_ctx *c = (struct hostile_stream_ctx *)s->ctx;
+  int n = c->call++;
+  if (c->mode == 0) return (int64_t)sz + 1;
+  return (n == 0) ? 1 : INT64_MAX;
+}
+
 /* ---- Test B: Param Slots 32..63 + Forced `_ring_push_n` Error Preserving Mask ---- */
 static int test_clap_slots64_and_ring_err(void) {
   /* Build a 64-param descriptor targeting W3's `dt_0..dt_63` (slots 0..63 -> IDs 0..63, testing slots 32..63!). */
@@ -518,6 +544,20 @@ static int test_clap_slots64_and_ring_err(void) {
   CHECK(p->process(p, &pr) == CLAP_PROCESS_CONTINUE, "process after clearing fault failed");
   CHECK(adsp_clap_get_pending_note_off_mask(p) == 0ull, "mask bit 0 must clear on ADSP_OK");
   CHECK(adsp_clap_get_active_voice_mask(p) == 2ull, "only voice 1 should remain active");
+
+  /* Hostile CLAP stream callbacks returning > size or INT64_MAX must fail closed without wrap or uninit load. */
+  const clap_plugin_state_t *st_ext = (const clap_plugin_state_t *)p->get_extension(p, CLAP_EXT_STATE);
+  CHECK(st_ext != NULL, "CLAP state extension missing");
+  for (int mode = 0; mode < 2; ++mode) {
+    struct hostile_stream_ctx hctx = {0, mode};
+    clap_ostream_t hos = {&hctx, hostile_ostream_write};
+    CHECK(!st_ext->save(p, &hos), "hostile ostream overshoot/wrap must fail closed");
+    hctx.call = 0;
+    clap_istream_t his = {&hctx, hostile_istream_read};
+    CHECK(!st_ext->load(p, &his), "hostile istream overshoot/wrap must fail closed");
+  }
+  double v32_after = 0.0;
+  CHECK(pm->get_value(p, 32u, &v32_after) && fabs(v32_after - 0.11) < 1e-9, "failed hostile load must preserve params");
 
   p->deactivate(p);
   p->destroy(p);

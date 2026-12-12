@@ -167,7 +167,7 @@
            (ffi-err "dist-ffi-open" -12)
            (let ((sid (c-dist-session-id st)))
              (if (fx<= sid 0)
-               (cons 'err "dist-ffi-open: invalid session id")
+               (progn (c-dist-destroy st) (cons 'err "dist-ffi-open: invalid session id"))
                (cons 'ok (make-distffictx st sid t)))))))))
 
   ;; Wraps an existing borrowed RtFfiState* without taking ownership on close.
@@ -249,7 +249,7 @@
       (let ((buf (c-dist-malloc 24)))
         (if (fx= buf 0)
           (cons 'err "dist-ffi-stats: buffer allocation failed")
-          (let* ((rc (c-dist-stats (distffictx-st ctx) buf (fx+ buf 8) (fx+ buf 16)))
+          (let* ((rc (c-dist-stats (distffictx-st ctx) buf (ffi-ptr-add buf 8) (ffi-ptr-add buf 16)))
                  (res (if (fx= rc 0)
                         (cons 'ok (list (ffi-read-i64 buf 0) (ffi-read-i64 buf 8) (ffi-read-i64 buf 16)))
                         (ffi-err "dist-ffi-stats" rc))))
