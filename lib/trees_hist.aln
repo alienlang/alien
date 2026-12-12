@@ -264,14 +264,14 @@
                      (scan-reg-exact v next end off ng c score g size lam minl maxc)
                      (scan-reg-exact v next end best-off ng c best g size lam minl maxc))))))))))
 
-  ;; Recomputes exact gain and left count for the rare winning feature (called at most ~2x per node).
+  ;; Recomputes exact unshifted score and left count for the rare winning feature (called at most ~2x per node).
   (def- reg-win ((v &f64-vec) (cfg f64-vec) (off i64) (stop i64) (gl f64) (cnt f64)) -> (pair f64 i64)
     (if (fx> off stop)
       (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
              (r (f64- size cnt)) (rg (f64- g gl))
              (lscore (f64* gl (f64/ gl (f64+ cnt lam))))
              (rscore (f64* rg (f64/ rg (f64+ r lam)))))
-        (cons (f64- (f64+ lscore rscore) (f64-vec-ref cfg 3)) (f64->int cnt)))
+        (cons (f64+ lscore rscore) (f64->int cnt)))
       (reg-win v cfg (fx+ off 2) stop (f64+ gl (f64-vec-ref v off)) (f64+ cnt (f64-vec-ref v (fx+ off 1))))))
 
   ;; Zero-allocation regression scan with runner-up tracking keeping node invariants in XMM registers (zero cfg loads).
@@ -294,15 +294,22 @@
                      (t (scan-reg-cert v cfg next end best-off run-off ng c best runner g size lam maxc)))))))))))
 
   ;; Scans all features in ascending order via borrowed &f64-vec so hist stays linear for in-place subtraction.
+  ;; Regression scans carry exact unshifted scores across features (avoiding (score - base) + base tie-break ULP loss).
   (def- scan-multi ((v &f64-vec) (cfg f64-vec) (dim i64) (stride i64) (j i64) (best Cut) (certify bool)) -> Cut
-    (if (fx= j dim) best
+    (if (fx= j dim)
+      (if (fx= stride 2)
+        (if (fx< (cut-feature best) 0)
+          (make-cut 0.0 -1 -1 0 0.0)
+          (let ((base (f64-vec-ref cfg 3)))
+            (make-cut (f64- (cut-gain best) base) (cut-feature best) (cut-bin best)
+              (cut-left-size best) (f64- (cut-runner-up best) base))))
+        best)
       (let* ((off (fx* stride (fx* 256 j))) (end (fx+ off (fx* 255 stride))) (gain (cut-gain best)))
         (cond
           ((and (fx= stride 2) certify)
            (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
-                  (base (f64-vec-ref cfg 3)) (maxc (f64-vec-ref cfg 5))
-                  (packed (scan-reg-cert v cfg off end -1 -1 0.0 0.0 (f64+ gain base)
-                            (f64+ (cut-runner-up best) base) g size lam maxc))
+                  (maxc (f64-vec-ref cfg 5))
+                  (packed (scan-reg-cert v cfg off end -1 -1 0.0 0.0 gain (cut-runner-up best) g size lam maxc))
                   (bo (fx- (fxshr packed 24) 1)) (ro (fx- (fxand packed 16777215) 1))
                   (next (cond
                           ((fx>= bo 0)
@@ -317,10 +324,10 @@
           ((fx= stride 2)
            (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
                   (base (f64-vec-ref cfg 3)) (minl (f64-vec-ref cfg 4)) (maxc (f64-vec-ref cfg 5))
-                  (bo (scan-reg-exact v off end -1 0.0 0.0 (f64+ gain base) g size lam minl maxc))
+                  (bo (scan-reg-exact v off end -1 0.0 0.0 gain g size lam minl maxc))
                   (next (if (fx>= bo 0)
                           (let ((w (reg-win v cfg off bo 0.0 0.0)))
-                            (make-cut (car w) j (fxshr (fx- bo off) 1) (cdr w) 0.0))
+                            (make-cut (car w) j (fxshr (fx- bo off) 1) (cdr w) base))
                           best)))
              (scan-multi v cfg dim stride (fx+ j 1) next nil)))
           (t (let* ((bo (scan-feature v cfg off end 0.0 0.0 0.0 gain -1))
@@ -448,9 +455,9 @@
            (g (car tot)) (h (cdr tot)))
       (if (or (fx= depth 0) (fx<= budget 1) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
         (leaf-value g h lambda2 ids lo hi)
-        (let* ((stride (if bin 3 2)) (cfg (node-cfg ctx size g h))
+        (let* ((stride (if bin 3 2)) (cfg (node-cfg ctx size g h)) (b0 (if bin 0.0 (f64-vec-ref cfg 3)))
                ((hist !f64-vec) (if (fx= (f64-vec-len hint) 0) (fresh-hist ctx ids lo hi is-root) hint))
-               (best (scan-multi hist cfg (train-dim ctx) stride 0 (make-cut 0.0 -1 -1 0 0.0) (fx> approx 0))))
+               (best (scan-multi hist cfg (train-dim ctx) stride 0 (make-cut b0 -1 -1 0 b0) (fx> approx 0))))
           (cond
             ((not (certified? ctx best approx)) (grow ctx ids lo hi depth budget (f64-vec-make 0 0.0) 0 is-root))
             ((fx< (cut-feature best) 0) (leaf-value g h lambda2 ids lo hi))
