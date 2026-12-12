@@ -3933,7 +3933,8 @@ xa_air_opt_r496_selftest() ->
         xa_air_opt_licm_st_check(DpOk, "r496-dp-raw-vec-set-no-vl-cse"),
         xa_air_opt_licm_st_check(PwOk, "r496-pwf-chain-lenof-fact-subst"),
         xa_air_opt_licm_st_check(PtwProvOk, "ptw-provenance-alias-guard"),
-        xa_air_opt_licm_st_check(RgOk, "c3-sl-loop-retguard-fix-kept")
+        xa_air_opt_licm_st_check(RgOk, "c3-sl-loop-retguard-fix-kept"),
+        xa_air_opt_licm_st_check(xa_air_opt_r2_st_guards_p(), "r2-trm-width-and-r3-sink-refine")
     ],
     nil
 ) ++ xa_air_opt_l_c3_selftest()).
