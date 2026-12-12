@@ -385,12 +385,11 @@
             (walk-entries ents dir stk root rootp acc)
             (vec chk acc))))))
 
-  ;; Handles one symlink entry: resolves it from its canonical parent and reports it (by link path) only when it
-  ;; names a regular file inside the walk root whose path below the root has no hidden segment. Directory links are
-  ;; not followed: an in-root target is reached once through its real path (so no visited set is needed), an
-  ;; escaping one is ignored. Loops, dangling, hidden-target and escaping links are skipped; a target that cannot
-  ;; be verified inside the root fails the walk.
-  (def- walk-symlink ((full str) (rest PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
+  ;; Handles one symlink entry: resolves it from its canonical parent and returns WalkState (err . updated-acc),
+  ;; reporting the link path only when it names a regular file inside the walk root whose path below the root has no
+  ;; hidden segment. Directory links are not followed; loops, dangling, hidden-target and escaping links are skipped;
+  ;; a target that cannot be verified inside the root returns an error.
+  (def- walk-symlink ((full str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
     (let ((tgt (sys-readlink full)))
       (if (or (null tgt) (fx= (len tgt) 0) (has-nul-p tgt))
         (vec (cat "cannot readlink: " full) acc)
@@ -401,11 +400,11 @@
             ((at r 0)
              (let ((ct (stk-path (rv-stk r) (rv-pend r))))
                (if (and (eq (at r 3) 'file) (under-root-p ct rootp) (not (hidden-below-root-p ct rootp)))
-                 (walk-entries rest dir stk root rootp (cons full acc))
-                 (walk-entries rest dir stk root rootp acc))))
+                 (vec nil (cons full acc))
+                 (vec nil acc))))
             ((and (stringp locus) (or (equal locus root) (under-root-p locus rootp)))
              (vec (rv-msg r) acc))
-            (t (walk-entries rest dir stk root rootp acc)))))))
+            (t (vec nil acc)))))))
 
   ;; Iterates the entries of canonical dir: regular files are collected, real subdirectories walked by
   ;; concatenating the verified parent (linear in the tree, no per-directory re-canonicalization), hidden names,
@@ -432,7 +431,11 @@
                      (if (null (at r 0))
                        (walk-entries rest dir stk root rootp (at r 1))
                        r)))
-                  ((fx= fmt 40960) (walk-symlink full rest dir stk root rootp acc))
+                  ((fx= fmt 40960)
+                   (let ((r (walk-symlink full stk root rootp acc)))
+                     (if (null (at r 0))
+                       (walk-entries rest dir stk root rootp (at r 1))
+                       r)))
                   (t (walk-entries rest dir stk root rootp acc))))))))))
 
   ;; Collects regular files under dir (resolved against workspace) without ever leaving dir: hidden entries,

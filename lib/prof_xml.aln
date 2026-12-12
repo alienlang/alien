@@ -210,15 +210,17 @@
          (if (fx< j 0) (r/Err (cat "invalid entity reference at byte " (str i))) (xc-loop s j n stack elems scripts))))
       ((string-eq-at s i "]]>") (r/Err (cat "']]>' in text at byte " (str i))))
       (t
-       (let ((j (bytes-find-byte s i 60)))
-         (xc-text s i (if (fx< j 0) n j) n stack elems scripts)))))
+       (let* ((j (bytes-find-byte s i 60))
+              (e (if (fx< j 0) n j))
+              (err (xc-text-err s i e n)))
+         (if (null err) (xc-loop s e n stack elems scripts) (r/Err err))))))
 
-  ;; Validates a text run s[i..e) (entities and ']]>' checks) and resumes markup scanning at e.
-  (def- xc-text ((s str) (i i64) (e i64) (n i64) (stack (list str)) (elems i64) (scripts i64)) -> (r/Result (pair i64 i64) str)
+  ;; Validates a text run s[i..e) (entities and ']]>' checks), returning nil when valid or an error message.
+  (def- xc-text-err ((s str) (i i64) (e i64) (n i64)) -> (? str)
     (cond
-      ((fx>= i e) (xc-loop s e n stack elems scripts))
+      ((fx>= i e) nil)
       ((fx= (byte s i) 38)
        (let ((j (xc-entity s i n)))
-         (if (or (fx< j 0) (fx> j e)) (r/Err (cat "invalid entity reference at byte " (str i))) (xc-text s j e n stack elems scripts))))
-      ((string-eq-at s i "]]>") (r/Err (cat "']]>' in text at byte " (str i))))
-      (t (xc-text s (fx+ i 1) e n stack elems scripts)))))
+         (if (or (fx< j 0) (fx> j e)) (cat "invalid entity reference at byte " (str i)) (xc-text-err s j e n))))
+      ((string-eq-at s i "]]>") (cat "']]>' in text at byte " (str i)))
+      (t (xc-text-err s (fx+ i 1) e n)))))
