@@ -73,6 +73,11 @@
            (dt (- (sys-time-ns) t0)))
       (best-ns f (fx- n 1) (if (or (fx< best 0) (< dt best)) dt best)))))
 
+;; n allOf $ref sites into one ref-free n-branch allOf definition ($ref fan-in; plan copies grow as sites x size).
+(def- fanin-text ((n i64)) -> str
+  (cat "{\"$defs\":{\"big\":{\"allOf\":[" (rep "{\"type\":\"string\",\"minLength\":1}," n) "{\"type\":\"string\"}]}},\"allOf\":["
+       (rep "{\"$ref\":\"#/$defs/big\"}," n) "{\"$ref\":\"#/$defs/big\"}]}"))
+
 ;; A nested array value of depth n around leaf.
 (def- deep-arr ((n i64) (leaf jp/JVal)) -> jp/JVal
   (if (fx<= n 0) leaf (deep-arr (fx- n 1) (jp/JArr (vec leaf)))))
@@ -103,7 +108,9 @@
 
 ;; Cycles, depth, exponential recursion, big uniqueItems, regex, long strings, compile bombs and number extremes.
 (def- schema-attacks ((slack i64)) -> bool !io
-  (let* ((self (compile-with "{'$ref': '#'}" 10000000 1500))
+  (let* ((fanin (fanin-text 2000))
+         (fanin-ns (best-ns (lambda () -> bool (res/ok-p (js/js-compile-text fanin))) 2 -1))
+         (self (compile-with "{'$ref': '#'}" 10000000 1500))
          (mutual (compile-with "{'$defs': {'a': {'$ref': '#/$defs/b'}, 'b': {'$ref': '#/$defs/c'}, 'c': {'allOf': [{'$ref': '#/$defs/a'}]}}, '$ref': '#/$defs/a'}" 10000000 1500))
          (inplace (compile-with "{'anyOf': [{'type': 'string'}, {'not': {'$ref': '#'}}]}" 10000000 1500))
          (rec (compile-with "{'items': {'$ref': '#'}}" 10000000 1500))
@@ -123,7 +130,10 @@
          (cyc-ns (best-ns (lambda () -> bool (fx= (len (first-kw (js/js-validate self (jp/JInt 1)))) 4)) 5 -1))
          (uniq-ns (best-ns (lambda () -> bool (js/js-valid? uniq objs)) 3 -1))
          (redos-ns (best-ns (lambda () -> bool (js/js-valid? redos as)) 3 -1)))
-    (and (check (equal (first-kw (js/js-validate self (jp/JInt 1))) "$ref") "self $ref cycle is reported")
+    (and (check (match (js/js-compile-text fanin) ((res/Ok s) (not (js/js-valid? s (jp/JInt 7)))) ((res/Err _) nil))
+                "2,000 $ref sites into a 2,000-branch definition compile and reject")
+         (check (< fanin-ns (* slack 250000000)) "$ref fan-in compile takes 250 ms or more (plan inlining must stay linear)")
+         (check (equal (first-kw (js/js-validate self (jp/JInt 1))) "$ref") "self $ref cycle is reported")
          (check (< cyc-ns (* slack 5000000)) "self $ref cycle takes 5 ms or more")
          (check (equal (first-kw (js/js-validate mutual (jp/JObj (map)))) "$ref") "mutual $ref cycle is reported")
          (check (equal (first-kw (js/js-validate inplace (jp/JInt 1))) "$ref") "in-place $ref cycle is reported")

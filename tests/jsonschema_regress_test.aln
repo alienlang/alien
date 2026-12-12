@@ -633,8 +633,92 @@
         (ck (res/ok-p (jpt/json-diff-ops da db))
             "sdiff depth 48+64 runs in bounded Wasm32 --wasm-compact stack")))))
 
+;; Builds an array of n item objects {"sku": "s<i>", "qty": i, "price": 10.5} for testing narrow (<=52) and wide (>52) JMESPath plans.
+(def- mk-items-n ((i i64) (n i64) (dst (!vec jp/JVal))) -> jp/JVal
+  (if (fx>= i n)
+    (jp/JArr dst)
+    (mk-items-n (fx+ i 1) n
+      (put dst i (jp/JObj (map "sku" (jp/JStr (cat "s" (str i))) "qty" (jp/JInt i) "price" (jp/JFloat 10.5)))))))
+
+;; Verifies specialized DFA matchers, FPlan numeric/discriminator/acyclic-ref/deep paths, fast jsonpatch and compiled JmPlan parity.
+(def case-fast-plans () -> str
+  (let* ((sc-pat (schema "{'type':'object','required':['a','b','c'],'additionalProperties':false,'properties':{'a':{'type':'string','pattern':'^pre-[0-9]{2,4}$'},'b':{'type':'string','pattern':'^[A-Z]{2}[0-9]{3}$'},'c':{'type':'string','pattern':'^[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,64}\\\\.[a-z]{2,10}$'}}}"))
+         (sc-num (schema "{'type':'object','properties':{'i':{'type':'integer','minimum':1.5,'maximum':2.5},'e':{'type':'integer','exclusiveMinimum':-1.5,'exclusiveMaximum':0.5},'m2':{'type':'number','multipleOf':0.25},'md':{'type':'number','multipleOf':0.01}}}"))
+         (sc-disc (schema "{'oneOf':[{'type':'object','required':['kind','x'],'additionalProperties':false,'properties':{'kind':{'const':'a'},'x':{'type':'integer'}}},{'type':'object','required':['kind','y'],'additionalProperties':false,'properties':{'kind':{'const':'b'},'y':{'type':'string'}}}]}"))
+         (sc-ref (schema "{'$defs':{'pos':{'type':'integer','minimum':1}},'type':'object','required':['v'],'properties':{'v':{'$ref':'#/$defs/pos'}}}"))
+         (zpos (jp/JObj (map "z" (jp/JFloat 0.0) "a~b/c" (jp/JInt 1))))
+         (zneg (jp/JObj (map "z" (jp/JFloat -0.0) "a~b/c" (jp/JInt 2))))
+         (dp (match (jpt/json-diff zpos zneg) ((res/Ok p) p) ((res/Err _) (jp/JNull))))
+         (dr (match (jpt/json-patch-apply zpos dp) ((res/Ok r) r) ((res/Err _) (jp/JNull))))
+         (doc55 (jp/JObj (map "items" (mk-items-n 0 55 (vec-make 55 (jp/JNull))))))
+         (doc-tie (pj "{'items':[{'sku':'first','price':5.0,'qty':3},{'sku':'second','price':5,'qty':2}],'tags':'has gift','status':'paid','total':'nan'}"))
+         (doc-utf8 (pj "{'s':'aé','tags':0,'status':[],'total':150}"))
+         (copt (jm/jmopts-with-compat (jm/default-jm-opts) t)))
+    (verdict "fast-plans"
+      (->> nil
+        (cv sc-pat "PClassRun/PFixed/PSeg3 valid" (pj "{'a':'pre-123','b':'AB042','c':'u.1@sub.example.io'}") t)
+        (cv sc-pat "PClassRun too short" (pj "{'a':'pre-1','b':'AB042','c':'u@ex.io'}") nil)
+        (cv sc-pat "PFixed wrong char" (pj "{'a':'pre-12','b':'A1042','c':'u@ex.io'}") nil)
+        (cv sc-pat "PSeg3 double @" (pj "{'a':'pre-12','b':'AB042','c':'a@b@c.io'}") nil)
+        (cv sc-pat "PSeg3 short TLD" (pj "{'a':'pre-12','b':'AB042','c':'a@b.c'}") nil)
+        (cv sc-pat "PSeg3 non-ASCII" (pj "{'a':'pre-12','b':'AB042','c':'a@é.io'}") nil)
+        (cv sc-num "FPlan frac int bounds pass" (pj "{'i':2,'e':0,'m2':1.75,'md':19.99}") t)
+        (cv sc-num "FPlan frac int minimum fail" (pj "{'i':1}") nil)
+        (cv sc-num "FPlan frac int maximum fail" (pj "{'i':3}") nil)
+        (cv sc-num "FPlan exclMin -1.5 rejects -2" (pj "{'e':-2}") nil)
+        (cv sc-num "FPlan exclMax 0.5 rejects 1" (pj "{'e':1}") nil)
+        (cv sc-num "FPlan multipleOf 0.25 rejects 0.3" (pj "{'m2':0.3}") nil)
+        (cv sc-num "FPlan multipleOf 0.01 rejects 0.005" (pj "{'md':0.005}") nil)
+        (cv sc-disc "FPlan disc-first oneOf arm a" (pj "{'kind':'a','x':7}") t)
+        (cv sc-disc "FPlan disc-first oneOf arm b" (pj "{'kind':'b','y':'ok'}") t)
+        (cv sc-disc "FPlan disc-first oneOf rejects extra" (pj "{'kind':'b','y':'ok','z':1}") nil)
+        (cv sc-ref "FPlan acyclic $ref pass" (pj "{'v':5}") t)
+        (cv sc-ref "FPlan acyclic $ref fail" (pj "{'v':0}") nil)
+        (ck (jpt/json-identical? dr zneg) "json-diff + fast apply preserves -0.0 and escaped keys")
+        (ck (not (jpt/json-identical? zpos zneg)) "json-identical? distinguishes 0.0 and -0.0")
+        (ck (equal (jm/jmes-search "items[?qty > `51`].sku" doc55) (res/Ok (pj "['s52','s53','s54']"))) "JmPlan wide (>52) filter")
+        (ck (equal (jm/jmes-search "sort_by(items, &price)[0].sku" doc-tie) (res/Ok (jp/JStr "first"))) "JmPlan sort_by tie stability")
+        (ck (equal (jm/jmes-search "contains(tags || `[]`, 'gift')" doc-tie) (res/Ok (jp/JBool t))) "JmPlan contains string haystack")
+        (ck (equal (jm/jmes-search "status == 'paid' && total > `100`" doc-tie) (res/Ok (jp/JNull))) "JmPlan and-cmp non-num returns null")
+        (ck (equal (jm/jmes-search "length(s)" doc-utf8) (res/Ok (jp/JInt 2))) "JmPlan length counts UTF-8 codepoints")
+        (ck (err? (jm/jmes-search "contains(tags || `[]`, 'gift')" doc-utf8)) "JmPlan contains rejects truthy int 0")
+        (ck (equal (jm/jmes-search "status == 'paid' && total > `100`" doc-utf8) (res/Ok (jp/JBool nil))) "JmPlan and-cmp container LHS")
+        (ck (equal (jm/jmes-search-opts "items[?price >= `5` && qty < `3`] | length(@)" doc-tie copt) (res/Ok (jp/JInt 1)))
+            "JmPlan compat fallback agrees")))))
+
+;; Arms for the 65,536+ branch checks: first at index 0, last at n-1, {"type":"null"} elsewhere.
+(def- arms-r ((i i64) (n i64) (first jp/JVal) (last jp/JVal) (mid jp/JVal) (dst (!vec jp/JVal))) -> (vec jp/JVal)
+  (if (fx>= i n)
+    (let ((d dst)) d)
+    (arms-r (fx+ i 1) n first last mid (put dst i (cond ((fx= i 0) first) ((fx= i (fx- n 1)) last) (t mid))))))
+
+;; Swing112 review: multipleOf 2^-k keeps the shortest-decimal semantics of the full validator, anyOf/oneOf with
+;; 65,536+ branches count every branch, and pattern acceptance stays that of the ECMA-262 translation.
+(def case-review-r112 () -> str
+  (let* ((m8 (schema "{'multipleOf':0.125}"))
+         (m15 (schema "{'type':'number','multipleOf':0.000030517578125}"))
+         (nul (pj "{'type':'null'}"))
+         (strs (pj "{'type':'string'}"))
+         (any-n (js/js-compile (jp/JObj (map "anyOf" (jp/JArr (arms-r 0 65536 nul strs nul (vec-make 65536 nul))))))) 
+         (one-n (js/js-compile (jp/JObj (map "oneOf" (jp/JArr (arms-r 0 65537 strs strs nul (vec-make 65537 nul)))))))
+         (big-cls (cat "{\"pattern\":\"[" (rep-str-r "a" 70000 (strbuf-new 70016)) "]\"}")))
+    (verdict "review-r112"
+      (->> nil
+        (cv m8 "123456789012345.12 against multipleOf 0.125" (pj "123456789012345.12") nil)
+        (ck (not (res/ok-p (js/js-validate m8 (pj "123456789012345.12")))) "js-validate agrees on 123456789012345.12")
+        (cv m8 "0.375 against multipleOf 0.125" (pj "0.375") t)
+        (cv m15 "274877906943.00003 against multipleOf 2^-15" (pj "274877906943.00003") nil)
+        (cv m15 "1.000030517578125 against multipleOf 2^-15" (pj "1.000030517578125") t)
+        (ck (match any-n ((res/Ok s) (js/js-valid? s (jp/JStr "abc"))) ((res/Err _) nil))
+            "65,536-branch anyOf accepts a string its last branch matches")
+        (ck (match one-n ((res/Ok s) (not (js/js-valid? s (jp/JStr "abc")))) ((res/Err _) nil))
+            "65,537-branch oneOf rejects a string its first and last branches match")
+        (ck (err? (js/js-compile (pj "{'pattern':'^a{1000}$'}"))) "^a{1000}$ stays rejected (1,000 NFA states)")
+        (ck (err? (js/js-compile (pj "{'pattern':'^[a-z]{0,1001}@[a-z]+[.][a-z]+$'}"))) "repetition count 1001 stays rejected")
+        (ck (err? (js/js-compile-text big-cls)) "70,000-byte class pattern stays rejected (65,536-byte cap)")))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack) (case-fast-plans) (case-review-r112)
     "ALL_TESTS_PASSED"))
