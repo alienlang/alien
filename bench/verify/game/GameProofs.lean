@@ -1728,7 +1728,9 @@ theorem gp18_jni_sr_clamp_bounds (sr : Int) (h0 : -1000000 ≤ sr) (h1 : sr ≤ 
     · simp only [hgt, ↓reduceDIte]; omega
 
 -- ===========================================================================
--- G-P19: Wasm32 SIMD128 f64x2 Early-Exit 2D Distance Pre-Loop Soundness
+-- G-P19: Standalone Extracted Guard-Kernel Spec for Wasm32 SIMD128 f64x2 Pre-Loop
+-- (models u32 no-wrap, tlim, lane-pair, and bitmask-exit invariants; not a direct
+-- extraction of the Stage-0 compiler backend pass in src/xa_be_wasm_r5_leaf.aln)
 -- ===========================================================================
 
 theorem gp19_u32_no_wrap_bounds (iv endb : Int)
@@ -1857,7 +1859,9 @@ theorem gp19_tail_at_most_one_elem (tiv endb : Int)
   · intro h; omega
 
 -- ===========================================================================
--- G-P20: AIR-L 2-Param PTW, Read-Only PWF, Polymorphic lpres & Cousot Widening
+-- G-P20: Standalone Extracted Guard-Kernel Spec for PTW / RO-PWF / IPA Thresholds
+-- (models standalone guard predicates in lib/game/ptw_ipa_guard.aln; not a direct
+-- extraction of the Stage-0 AIR-L compiler passes in src/)
 -- ===========================================================================
 
 theorem gp20_ro_callee_preserves_pwf_iff (w a c h : Int)
