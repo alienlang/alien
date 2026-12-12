@@ -480,19 +480,25 @@
       ((BAttr _ _ _ _ _) 3)
       (_ 4)))
 
-  ;; Inserts x into a short compound list sorted by ascending cost tier.
-  (def- insert-tier ((x BS) (tx i64) (xs (list BS))) -> (list BS)
-    (if (or (null xs) (fx<= tx (simple-tier (car xs))))
-      (cons x xs)
-      (cons (car xs) (insert-tier x tx (cdr xs)))))
+  ;; Prepends elements of xs in reverse order onto tail in O(n) time and O(1) stack.
+  (def- rev-onto ((xs (list BS)) (tail (list BS))) -> (list BS)
+    (if (null xs) tail (rev-onto (cdr xs) (cons (car xs) tail))))
 
-  ;; Binds one compound into a BP with its own prefilter, dropping BAny and unconditional BType already checked by ftag.
-  (def- bind-compound ((doc h/HtmlDoc) (xs (list cp/CssSimple)) (quirks? bool) (ft i64) (fb i64) (acc (list BS))) -> BP
+  ;; Joins the five tier buckets (each accumulated newest-first) in ascending cost tier 0..4 in O(n) time and O(1) stack.
+  (def- join-tiers ((b0 (list BS)) (b1 (list BS)) (b2 (list BS)) (b3 (list BS)) (b4 (list BS))) -> (list BS)
+    (let* ((r3 (if (null b3) b4 (rev-onto (reverse b3) b4)))
+           (r2 (if (null b2) r3 (rev-onto (reverse b2) r3)))
+           (r1 (if (null b1) r2 (rev-onto (reverse b1) r2))))
+      (if (null b0) r1 (rev-onto (reverse b0) r1))))
+
+  ;; Binds one compound into a BP with its own prefilter, bucketing simple selectors by cost tier in O(n) time and O(1) stack.
+  (def- bind-compound ((doc h/HtmlDoc) (xs (list cp/CssSimple)) (quirks? bool) (ft i64) (fb i64)
+                       (b0 (list BS)) (b1 (list BS)) (b2 (list BS)) (b3 (list BS)) (b4 (list BS))) -> BP
     (if (null xs)
-      (make-bp acc ft fb)
+      (make-bp (join-tiers b0 b1 b2 b3 b4) ft fb)
       (let ((bx (bind-simple doc (car xs))))
         (match bx
-          ((BAny) (bind-compound doc (cdr xs) quirks? ft fb acc))
+          ((BAny) (bind-compound doc (cdr xs) quirks? ft fb b0 b1 b2 b3 b4))
           ((BType id svg-ok math-ok)
             (let ((ft2
                     (cond
@@ -500,19 +506,24 @@
                       ((fx= ft id) ft)
                       (t -1))))
               (if (and svg-ok math-ok)
-                (bind-compound doc (cdr xs) quirks? ft2 fb acc)
-                (bind-compound doc (cdr xs) quirks? ft2 fb (insert-tier bx 0 acc)))))
+                (bind-compound doc (cdr xs) quirks? ft2 fb b0 b1 b2 b3 b4)
+                (bind-compound doc (cdr xs) quirks? ft2 fb (cons bx b0) b1 b2 b3 b4))))
           ((BClass _ _ bits)
-           (bind-compound doc (cdr xs) quirks? ft (if quirks? fb (fxor fb bits)) (insert-tier bx 3 acc)))
+           (bind-compound doc (cdr xs) quirks? ft (if quirks? fb (fxor fb bits)) b0 b1 b2 (cons bx b3) b4))
           ((BId _ _ bits)
-           (bind-compound doc (cdr xs) quirks? ft (if quirks? fb (fxor fb bits)) (insert-tier bx 3 acc)))
-          (_ (bind-compound doc (cdr xs) quirks? ft fb (insert-tier bx (simple-tier bx) acc)))))))
+           (bind-compound doc (cdr xs) quirks? ft (if quirks? fb (fxor fb bits)) b0 b1 b2 (cons bx b3) b4))
+          (_ (case (simple-tier bx)
+               ((0) (bind-compound doc (cdr xs) quirks? ft fb (cons bx b0) b1 b2 b3 b4))
+               ((1) (bind-compound doc (cdr xs) quirks? ft fb b0 (cons bx b1) b2 b3 b4))
+               ((2) (bind-compound doc (cdr xs) quirks? ft fb b0 b1 (cons bx b2) b3 b4))
+               ((3) (bind-compound doc (cdr xs) quirks? ft fb b0 b1 b2 (cons bx b3) b4))
+               (else (bind-compound doc (cdr xs) quirks? ft fb b0 b1 b2 b3 (cons bx b4)))))))))
 
   ;; Binds compounds and reports whether any compound has an impossible tag (-1).
   (def- bind-parts ((doc h/HtmlDoc) (ps (list (list cp/CssSimple))) (quirks? bool) (dead? bool) (acc (list BP)))
     -> (values (list BP) bool)
     (if (null ps) (values (reverse acc) dead?)
-      (let ((bp (bind-compound doc (car ps) quirks? -3 0 nil)))
+      (let ((bp (bind-compound doc (car ps) quirks? -3 0 nil nil nil nil nil)))
         (bind-parts doc (cdr ps) quirks? (or dead? (fx= (bp-ftag bp) -1)) (cons bp acc)))))
 
   ;; Binds a selector list to a document, computing per-compound prefilters and dead-selector flags.
