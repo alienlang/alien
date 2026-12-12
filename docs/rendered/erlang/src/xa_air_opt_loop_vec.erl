@@ -4424,7 +4424,9 @@ xa_air_opt_lv_fmm2_s2(La, Pn, Lp, Iv, Fx) ->
 xa_air_opt_lv_find_fmm2_all(Hps, K, Step2P, Cmap, Lp, Iv, Fx, Ety, Items, Cidxs) ->
     case (Hps =:= nil orelse Hps =:= []) of
         true ->
-            case ((is_list(Items) andalso Items =/= []) andalso (xa_list_len(Items) =< 4)) of
+            case ((is_list(Items) andalso Items =/= []) andalso
+                (xa_list_len(Items) =< 4) andalso
+                al_truthy(xa_air_opt_lv_fmm_cidxs_ok_p(Cidxs, Items))) of
                 true ->
                     al_vec([
                         Ety,
@@ -4457,7 +4459,8 @@ xa_air_opt_lv_find_fmm2_all(Hps, K, Step2P, Cmap, Lp, Iv, Fx, Ety, Items, Cidxs)
                     Items,
                     Cidxs
                 );
-                false -> case (maps:is_key(K, Cmap) andalso al_truthy(xa_air_opt_lv_fr_cache_la_ok_p(La, Pn, Fx))) of
+                false -> case (maps:is_key(K, Cmap) andalso
+                    al_truthy(xa_air_opt_lv_fmm_cache_la_ok_p(La, Pn, maps:get(K, Cmap, nil), Lp, Fx))) of
                     true -> xa_air_opt_lv_find_fmm2_all(
                         al_cdr(Hps),
                         al_wrap((K + 1)),
@@ -6649,21 +6652,12 @@ xa_air_opt_lv_fr_scan(Wl, Lds, Scs, HasLd, Nops) ->
             end
     end.
 
-%% True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+%% True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses).
 xa_air_opt_lv_fr_cache_la_ok_p(La, Cnm, Fx) ->
-    Op = xa_air_opt_loop_def_op(La, Fx),
-    As = xa_air_opt_loop_def_args(La, Fx),
-    Cv = [var, Cnm],
-    ((La =:= Cv) orelse
-        ((Op =:= "h.const") andalso (As =:= [['imm-nil']])) orelse
-        ((Op =:= "l.select") andalso
-            (xa_list_len(As) =:= 3) andalso
-            (((al_nth(2, As) =:= Cv) andalso
-                    (xa_air_opt_loop_def_op(al_nth(1, As), Fx) =:= "h.const") andalso
-                    (xa_air_opt_loop_def_args(al_nth(1, As), Fx) =:= [['imm-nil']])) orelse
-                ((al_nth(1, As) =:= Cv) andalso
-                    (xa_air_opt_loop_def_op(al_nth(2, As), Fx) =:= "h.const") andalso
-                    (xa_air_opt_loop_def_args(al_nth(2, As), Fx) =:= [['imm-nil']]))))).
+    Blocks = al_at(Fx, 0),
+    ((xa_air_opt_loop_def_op(La, Fx) =:= "h.const") andalso
+        (xa_air_opt_loop_def_args(La, Fx) =:= [['imm-nil']]) andalso
+        (xa_air_opt_lv_var_uses(Blocks, 0, al_len(Blocks), [var, Cnm], 0) =:= 2)).
 
 %% Classify header params `hps[k..]`: returns `(accs . cidxs)` when every param is IV, invariant, proven cache, or `f64` acc.
 % -spec xa_air_opt_lv_fr_params(any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
