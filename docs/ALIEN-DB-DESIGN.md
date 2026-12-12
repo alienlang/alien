@@ -720,18 +720,18 @@ Full methodology, every arm, and honest gaps: [User Guide §11](ALIEN-DB-GUIDE.m
   - **AlienDB (AlienQL):** Pooled 24 rounds: load **2,616.3**, load + ckpt **2,835.2** ms, `622.5 MiB`; paired 9 rounds: load **2,560.1** ms
   - **Strongest OSS arm:** LMDB 2,709.0 / 2,958.1 ms, `647 MiB`; paired 2,697.5 ms
   - **Result:** Pooled **7/7**; paired 8/9 load wins, get 2% slower; full 7-arm run loses load (`2,798.4` vs `2,780.1`)
-- **W4b 2k commits, `SIGKILL`-safe (`results_wal_w11`, W12-1)**
-  - **AlienDB (AlienQL):** **2.021 ms** `wal_fast` unbuffered; relational `WalSyncUnbuffered` 3.763 ms
-  - **Strongest OSS arm:** LevelDB 1.23 `sync=false` 2.561 ms
-  - **Result:** `wal_fast` wins 1.27x; relational loses (0.68x)
-- **W4b 2k commits, power-loss durable (`results_wal_w11`, W12-1)**
-  - **AlienDB (AlienQL):** **556.2 ms** `wal_fast`, **589.8 ms** relational `fdatasync`
-  - **Strongest OSS arm:** LevelDB 1.23 `sync=true` 615.8 ms
-  - **Result:** Win 1.11x / 1.04x
+- **W4b 2k commits, `SIGKILL`-safe (`results_wal_w11`, W16)**
+  - **AlienDB (AlienQL):** **1.847 ms** `wal_fast` unbuffered; relational `WalSyncUnbuffered` 4.771 ms
+  - **Strongest OSS arm:** LevelDB 1.23 `sync=false` 2.612 ms
+  - **Result:** `wal_fast` wins 1.41x; relational loses (0.55x)
+- **W4b 2k commits, power-loss durable (`results_wal_w11`, W16)**
+  - **AlienDB (AlienQL):** **5,242.6 ms** `wal_fast`, **5,401.6 ms** relational `fdatasync`
+  - **Strongest OSS arm:** LevelDB 1.23 `sync=true` 5,729.8 ms
+  - **Result:** Win 1.09x / 1.06x
 - **`jsonb_gin` nested `@>` / array `@>` / covering tuple, 10k docs (`results_jsonb_w12`)**
-  - **AlienDB (AlienQL):** **734 / 1,349 / 341 ns** (`44 ns` prepared key)
-  - **Strongest OSS arm:** SQLite 3.54.1 1,636 / 3,150 ns (index + `json_tree`), 508 ns covering expression index
-  - **Result:** **3/3**; the nested-specific covering index (508 ns) beats GIN on nested `@>`
+  - **AlienDB (AlienQL):** **537 / 1,009 / 473 ns** (`61 ns` prepared key)
+  - **Strongest OSS arm:** SQLite 3.54.1 2,004 / 3,850 ns (index + `json_tree`), 604 ns covering expression index
+  - **Result:** **3/3** (including **1.12x** faster than SQLite's nested-specific covering index on nested `@>`)
 - **Lite profiles, `gzip -9 -n` (`results_lite_sizes_w12`, native `--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16` release)**
   - **AlienDB (AlienQL):** `embed_lite_wasm` **32.6 KiB** (`33,341 B` gz / `84,504 B` raw, `16`-page `1.0 MiB` startup); `embed_wasm` **82.4 KiB** (`84,349 B` gz / `219,465 B` raw); `embed_lite_c` **177.4 KiB** arm64 Darwin / **181.5 KiB** AArch64 Linux / **193.1 KiB** x86-64
   - **Strongest OSS / reference arm:** `sql.js` `328.5 KiB` (`336,396 B` gz / `688,280 B` raw)
