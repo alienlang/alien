@@ -3407,6 +3407,27 @@ static bool obs_list_add_unique(char (**list)[64], uint32_t *cnt, uint32_t *cap,
     return true;
 }
 
+/* Delete one valid non-active obsolete file, or retain it in h->retry_obs and mark *any_failed when blocked by
+ * unmap quarantine or transient revoke/unlink errors so still_more stays accurate. */
+static void db_delete_or_retry_obsolete(AdmDbHandle *h, const char *name, size_t nlen,
+                                        uint64_t *deleted_bytes, bool *any_failed) {
+    if (h == NULL || name == NULL || nlen == 0u || nlen >= 64u) return;
+    if (strcmp(name, h->active_log_name) == 0 || !adm_engine_file_name_valid(name)) return;
+    if (!unmap_quarantine_is_edition_blocked(h->store_h.enc_name, h->store_h.ed_id) &&
+        db_revoke_mapped_seg_by_name(h, name) == ADM_OK) {
+        uint64_t fsz = 0u;
+        (void)adm_store_handle_file_size(&h->store_h, name, &fsz);
+        AdmStatus dst = adm_store_handle_delete_file(&h->store_h, name);
+        if (dst == ADM_OK) {
+            if (*deleted_bytes <= ADM_U60_MAX - fsz) *deleted_bytes += fsz;
+            return;
+        }
+        if (dst == ADM_ERR_NOT_FOUND) return;
+    }
+    *any_failed = true;
+    (void)obs_list_add_unique(&h->retry_obs, &h->retry_obs_cnt, &h->retry_obs_cap, name, nlen);
+}
+
 static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t require_writable,
                                 const AdmSealKeyConfig *seal_cfg, const AdmOpenOpts *open_opts,
                                 int32_t open_verify, int32_t seg_format_override,
@@ -4176,6 +4197,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 free(lreq);
                 free(sbuf);
                 if (st != ADM_OK || lurc != (int64_t)ADM_ADML_HEADER_BYTES) {
+                    adm_seal_wipe_bytes(lout, 64u);
                     free(lout);
                     st = (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
                     goto fail_open;
@@ -4728,26 +4750,8 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 uint64_t deleted_bytes = 0u;
                 bool any_del_failed = false;
                 for (uint32_t i = 0u; i < open_obs_cnt; i++) {
-                    if (strcmp(open_obs_files[i], db->active_log_name) == 0) continue;
-                    if (adm_engine_file_name_valid(open_obs_files[i]) &&
-                        !unmap_quarantine_is_edition_blocked(h->enc_name, h->ed_id)) {
-                        if (db_revoke_mapped_seg_by_name(db, open_obs_files[i]) == ADM_OK) {
-                            uint64_t fsz = 0u;
-                            (void)adm_store_handle_file_size(h, open_obs_files[i], &fsz);
-                            AdmStatus dst = adm_store_handle_delete_file(h, open_obs_files[i]);
-                            if (dst == ADM_OK) {
-                                if (deleted_bytes <= ADM_U60_MAX - fsz) deleted_bytes += fsz;
-                            } else if (dst != ADM_ERR_NOT_FOUND) {
-                                any_del_failed = true;
-                                (void)obs_list_add_unique(&db->retry_obs, &db->retry_obs_cnt, &db->retry_obs_cap,
-                                                          open_obs_files[i], strlen(open_obs_files[i]));
-                            }
-                        } else {
-                            any_del_failed = true;
-                            (void)obs_list_add_unique(&db->retry_obs, &db->retry_obs_cnt, &db->retry_obs_cap,
-                                                      open_obs_files[i], strlen(open_obs_files[i]));
-                        }
-                    }
+                    db_delete_or_retry_obsolete(db, open_obs_files[i], strlen(open_obs_files[i]),
+                                                &deleted_bytes, &any_del_failed);
                 }
                 bool still_more = inspect_has_more || any_del_failed;
                 inspect_has_more = still_more;
@@ -5957,25 +5961,7 @@ static int32_t pump_rotate_log_locked(AdmDbHandle *h) {
             char obs_name[64];
             memcpy(obs_name, op, on);
             obs_name[on] = '\0';
-            if (adm_engine_file_name_valid(obs_name) &&
-                !unmap_quarantine_is_edition_blocked(h->store_h.enc_name, h->store_h.ed_id)) {
-                if (db_revoke_mapped_seg_by_name(h, obs_name) == ADM_OK) {
-                    uint64_t fsz = 0u;
-                    (void)adm_store_handle_file_size(&h->store_h, obs_name, &fsz);
-                    AdmStatus dst = adm_store_handle_delete_file(&h->store_h, obs_name);
-                    if (dst == ADM_OK) {
-                        if (deleted_bytes <= ADM_U60_MAX - fsz) deleted_bytes += fsz;
-                    } else if (dst != ADM_ERR_NOT_FOUND) {
-                        any_del_failed = true;
-                        (void)obs_list_add_unique(&h->retry_obs, &h->retry_obs_cnt, &h->retry_obs_cap,
-                                                  obs_name, on);
-                    }
-                } else {
-                    any_del_failed = true;
-                    (void)obs_list_add_unique(&h->retry_obs, &h->retry_obs_cnt, &h->retry_obs_cap,
-                                              obs_name, on);
-                }
-            }
+            db_delete_or_retry_obsolete(h, obs_name, on, &deleted_bytes, &any_del_failed);
         }
         bool still_more = any_del_failed || (h->retry_obs_cnt > 0u);
         h->has_more_obsolete = still_more;
@@ -7275,27 +7261,7 @@ static int32_t db_maintain_checkpoint_locked(AdmDbHandle *h, uint8_t *resp_buf, 
             char obs_name[64];
             memcpy(obs_name, op, on);
             obs_name[on] = '\0';
-            if (adm_engine_file_name_valid(obs_name) &&
-                !unmap_quarantine_is_edition_blocked(h->store_h.enc_name, h->store_h.ed_id)) {
-                if (db_revoke_mapped_seg_by_name(h, obs_name) == ADM_OK) {
-                    uint64_t fsz = 0u;
-                    (void)adm_store_handle_file_size(&h->store_h, obs_name, &fsz);
-                    AdmStatus dst = adm_store_handle_delete_file(&h->store_h, obs_name);
-                    if (dst == ADM_OK) {
-                        if (deleted_bytes <= ADM_U60_MAX - fsz) {
-                            deleted_bytes += fsz;
-                        }
-                    } else if (dst != ADM_ERR_NOT_FOUND) {
-                        any_del_failed = true;
-                        (void)obs_list_add_unique(&h->retry_obs, &h->retry_obs_cnt, &h->retry_obs_cap,
-                                                  obs_name, on);
-                    }
-                } else {
-                    any_del_failed = true;
-                    (void)obs_list_add_unique(&h->retry_obs, &h->retry_obs_cnt, &h->retry_obs_cap,
-                                              obs_name, on);
-                }
-            }
+            db_delete_or_retry_obsolete(h, obs_name, on, &deleted_bytes, &any_del_failed);
         }
         if (obs_cnt > 0u || h->has_more_obsolete || deleted_bytes > 0u) {
             bool still_more = any_del_failed || (h->retry_obs_cnt > 0u);
