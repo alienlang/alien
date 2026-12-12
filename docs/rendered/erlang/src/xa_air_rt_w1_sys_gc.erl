@@ -1654,6 +1654,7 @@ xa_air_rt_w1s_gc_arena_routines_part_06() ->
                 ],
                 ['tc-store', 'remset-count', cnt]
             ],
+            ['if', ['u>', to_p, ob0], [memset, ['i64->ptr', ob0], [trunc, i8, 0], ['-', to_p, ob0]]],
             ['tc-store', 'old-bump', ob0],
             [tailcall, "rt_gc_oom"]
         ],
@@ -1776,6 +1777,16 @@ xa_air_rt_w1s_gc_arena_routines_part_06() ->
             '->',
             [val],
             ['call-void', "rt_w1s_arena_do_reset", tc, saved_hp],
+            [
+                'if',
+                [
+                    'and',
+                    ['==', ['tc-load', 'arena-depth'], 0],
+                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                    ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
+                ],
+                [tailcall, "rt_w1s_arena_shrink_ret", v]
+            ],
             [ret, v]
         ]
     ].
@@ -1908,6 +1919,15 @@ xa_air_rt_w1s_gc_arena_routines_part_07() ->
                                 'let',
                                 [[outer, i64, ['+', arr, [shl, ['-', new_depth, 1], 5]]]],
                                 [store, i64, ['i64->ptr', outer], 16, ['or', [load, i64, ['i64->ptr', outer], 16], 1]]
+                            ],
+                            [
+                                'if',
+                                [
+                                    'and',
+                                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                                    ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
+                                ],
+                                [tailcall, "rt_w1s_arena_shrink_ret", ['i64->val', evac_v]]
                             ]
                         ],
                         [ret, ['i64->val', evac_v]]
@@ -1970,6 +1990,16 @@ xa_air_rt_w1s_gc_arena_routines_part_07() ->
                     ]
                 ],
                 ['call-void', "rt_w1s_arena_do_reset", tc, saved_hp],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['==', new_depth, 0],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
+                    ],
+                    [tailcall, "rt_w1s_arena_shrink_ret", v]
+                ],
                 [ret, v]
             ]
         ],

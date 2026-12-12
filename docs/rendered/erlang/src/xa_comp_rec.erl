@@ -4966,7 +4966,10 @@ xa_air_ptw_post_fns_data(Fns, ModData) ->
     Fns1b = xa_air_opt_l_inline_ro_loop_fns(Fns1),
     Fns2 = xa_air_ipa_svnm_promote_x64(Fns1b),
     RoFns = xa_air_pwf_ro_fns(Fns2, #{}),
-    xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(Fns2, RoFns, nil)).
+    xa_air_wproof_l_check_pre_ipa(
+        xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(Fns2, RoFns, nil)),
+        nil
+    ).
 
 xa_air_ptw_post_fns_ro(Fns, RoFns, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of

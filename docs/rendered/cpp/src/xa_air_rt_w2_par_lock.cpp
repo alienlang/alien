@@ -2331,11 +2331,19 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                         )
                       ),
                       sexp(
-                        al_sym("store"),
-                        al_sym("i64"),
-                        sexp(al_sym("i64->ptr"), al_sym("cur")),
-                        int64_t{8},
-                        al_sym("fnv")
+                        al_sym("if"),
+                        sexp(al_sym("!="), al_sym("fnv"), al_sym("nv")),
+                        sexp(
+                          al_sym("progn"),
+                          sexp(
+                            al_sym("store"),
+                            al_sym("i64"),
+                            sexp(al_sym("i64->ptr"), al_sym("cur")),
+                            int64_t{8},
+                            al_sym("fnv")
+                          ),
+                          sexp(al_sym("set!"), al_sym("need_gc"), int64_t{1})
+                        )
                       ),
                       sexp(al_sym("set!"), al_sym("pa"), sexp(al_sym("+"), al_sym("cur"), int64_t{24}))
                     )
@@ -2492,6 +2500,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                           int64_t{0}
                         )
                       )
+                    ),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("!="), al_sym("fnv"), al_sym("nv")),
+                      sexp(al_sym("set!"), al_sym("need_gc"), int64_t{1})
                     ),
                     sexp(
                       al_sym("store"),

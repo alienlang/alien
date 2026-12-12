@@ -2362,6 +2362,16 @@ private fun xaAirRtW1sGcArenaRoutinesPart06(): Any? {
                 ),
                 listOf("tc-store", "remset-count", "cnt")
             ),
+            listOf(
+                "if",
+                listOf("u>", "to_p", "ob0"),
+                listOf(
+                    "memset",
+                    listOf("i64->ptr", "ob0"),
+                    listOf("trunc", "i8", 0L),
+                    listOf("-", "to_p", "ob0")
+                )
+            ),
             listOf("tc-store", "old-bump", "ob0"),
             listOf("tailcall", "rt_gc_oom")
         ),
@@ -2513,6 +2523,24 @@ private fun xaAirRtW1sGcArenaRoutinesPart06(): Any? {
             "->",
             listOf("val"),
             listOf("call-void", "rt_w1s_arena_do_reset", "tc", "saved_hp"),
+            listOf(
+                "if",
+                listOf(
+                    "and",
+                    listOf("==", listOf("tc-load", "arena-depth"), 0L),
+                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L), 0L),
+                    listOf(
+                        "!=",
+                        listOf(
+                            "and",
+                            listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122992L)), 0L),
+                            4611686018427387904L
+                        ),
+                        0L
+                    )
+                ),
+                listOf("tailcall", "rt_w1s_arena_shrink_ret", "v")
+            ),
             listOf("ret", "v")
         )
     )
@@ -2704,6 +2732,23 @@ private fun xaAirRtW1sGcArenaRoutinesPart07(): Any? {
                                     16L,
                                     listOf("or", listOf("load", "i64", listOf("i64->ptr", "outer"), 16L), 1L)
                                 )
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L), 0L),
+                                    listOf(
+                                        "!=",
+                                        listOf(
+                                            "and",
+                                            listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122992L)), 0L),
+                                            4611686018427387904L
+                                        ),
+                                        0L
+                                    )
+                                ),
+                                listOf("tailcall", "rt_w1s_arena_shrink_ret", listOf("i64->val", "evac_v"))
                             )
                         ),
                         listOf("ret", listOf("i64->val", "evac_v"))
@@ -2786,6 +2831,24 @@ private fun xaAirRtW1sGcArenaRoutinesPart07(): Any? {
                     )
                 ),
                 listOf("call-void", "rt_w1s_arena_do_reset", "tc", "saved_hp"),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("==", "new_depth", 0L),
+                        listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L), 0L),
+                        listOf(
+                            "!=",
+                            listOf(
+                                "and",
+                                listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122992L)), 0L),
+                                4611686018427387904L
+                            ),
+                            0L
+                        )
+                    ),
+                    listOf("tailcall", "rt_w1s_arena_shrink_ret", "v")
+                ),
                 listOf("ret", "v")
             )
         ),

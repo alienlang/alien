@@ -5148,7 +5148,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return nullptr;
   } else if (al_is_null(ins)) {
     return xa_air_wproof_l_eval_param(fi, r, fuel);
-  } else if (al_equal(o, "h.const") && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-i"))) {
+  } else if (al_equal(o, "h.const") &&
+    al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-i")) &&
+    al_truthy(xa_air_lin_ok_p(xa_air_v_op_arg1(al_head(args))))) {
     return al_cons(xa_air_v_op_arg1(al_head(args)), nullptr);
   } else if (al_is_str(cn) &&
     (al_equal(cn, "rt_b_len") || al_truthy(xa_air_h2l_vs_tlen_rt_p(cn))) &&
@@ -5253,7 +5255,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return nullptr;
     } else if (al_truthy(first) || al_equal(e, acc)) {
       return xa_air_wproof_l_eval_eds(fi, al_tail(eds), j, fuel, e, nullptr);
-    } else if (al_truthy(xa_air_wproof_rel_eq_p(xa_air_lin_sub(e, acc, int64_t{0}), al_cons(int64_t{0}, nullptr)))) {
+    } else if (al_truthy([&]() -> AlVal {
+      const auto d = xa_air_lin_sub(e, acc, int64_t{0});
+      return (al_is_pair(d) && (al_head(d) == int64_t{0}) && al_is_null(al_tail(d)));
+    }())) {
       return xa_air_wproof_l_eval_eds(fi, al_tail(eds), j, fuel, acc, nullptr);
     } else {
       return nullptr;

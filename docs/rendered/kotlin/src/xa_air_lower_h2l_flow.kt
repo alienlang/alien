@@ -20,17 +20,17 @@ fun xaAirH2lF64SiteP(op: Any?, args: Any?): Any? {
         (op == "call.rt" &&
             pairp(args) &&
             xaAirVOpTag(args.first) == "imm-sym" &&
-            (run {
+            run {
                 val callee = xaAirVOpArg1(args.first).toString()
                 (callee == "rt_b_at" ||
                     callee == "rt_b_f32_vec_ref" ||
-                    (stringEqAt(callee, 0L, "rt_b_f64")) != null ||
+                    stringEqAt(callee, 0L, "rt_b_f64") != null ||
                     callee == "rt_b_bits_to_f64" ||
                     callee == "rt_ffi_read_f64" ||
                     callee == "rt_ffi_read_f32" ||
                     callee == "rt_ffi_f64_dot_ptr" ||
                     xaWordRtF64P(callee) != null)
-            }) != null))
+            } != null))
 }
 
 // Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
@@ -72,7 +72,7 @@ private fun xaAirH2lPropSinglePred(blocks: Any?, b: Any?, nb: Any?, emap: Any?, 
         val nkm = run {
             if (pairp(edge) &&
                 edge.first < b &&
-                !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) &&
+                !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) &&
                 !irefs.containsKey(bname) &&
                 xaListLen(ps) == xaListLen(edge.second)) {
                 xaAirH2lPropParamKinds(ps, edge.second, kindMap)
@@ -167,9 +167,9 @@ fun xaAirH2lMpCands(blocks: Any?, b: Any?, nb: Any?, emap: Any?, irefs: Any?, ac
         val edges = xaSbGetVal(bname, emap)
         val ok = (pairp(ps) &&
             pairp(edges) &&
-            !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) &&
+            !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) &&
             (xaSbGetVal(bname, irefs)) == null &&
-            (xaAirH2lMpEdgesArityP(edges, xaListLen(ps))) != null)
+            xaAirH2lMpEdgesArityP(edges, xaListLen(ps)) != null)
         return xaAirH2lMpCands(
             blocks,
             b + 1L,
@@ -190,7 +190,7 @@ fun xaAirH2lMpCsetParams(ps: Any?, kindMap: Any?, acc: Any?): Any? {
         return xaAirH2lMpCsetParams(
             ps.second,
             kindMap,
-            if ((xaSbHasP(pnm, kindMap)) != null || !((nth(1L, ps.first)).toString() == "val")) acc else xaSbPut(pnm, true, acc)
+            if (xaSbHasP(pnm, kindMap) != null || !((nth(1L, ps.first)).toString() == "val")) acc else xaSbPut(pnm, true, acc)
         )
     }
 }
@@ -296,7 +296,7 @@ fun xaAirH2lMpArgKind(a: Any?, kindMap: Any?, cset: Any?, pk: Any?): Any? {
                     p != null -> {
                         return p
                     }
-                    (xaSbHasP(vn, cset)) != null -> {
+                    xaSbHasP(vn, cset) != null -> {
                         return "top"
                     }
                     else -> {
@@ -368,7 +368,7 @@ fun xaAirH2lMpUpdateParams(ps: Any?, j: Any?, edges: Any?, kindMap: Any?, cset: 
         return Pair(pk, changed)
     } else {
         val pnm = nth(0L, ps.first)
-        if (!((xaSbHasP(pnm, cset)) != null)) {
+        if (!(xaSbHasP(pnm, cset) != null)) {
             return xaAirH2lMpUpdateParams(ps.second, j + 1L, edges, kindMap, cset, pk, changed)
         } else {
             val cur0 = xaSbGetVal(pnm, pk)
@@ -498,13 +498,13 @@ fun xaAirH2lIsF64ConsumerOpP(op: Any?, args: Any?, dsts: Any?, attrs: Any?, valt
                     xaAirVOpType(nth(3L, args), valtbl) == "val") -> {
                     return "f64-set"
                 }
-                (xaAirH2lWordPushfP(cname, args, valtbl, nth(0L, dsts.first))) != null -> {
+                xaAirH2lWordPushfP(cname, args, valtbl, nth(0L, dsts.first)) != null -> {
                     return "f64-push"
                 }
-                (xaAirH2lWordF2bP(cname, args, valtbl, nth(0L, dsts.first))) != null -> {
+                xaAirH2lWordF2bP(cname, args, valtbl, nth(0L, dsts.first)) != null -> {
                     return "sqrt"
                 }
-                (xaAirH2lF2iP(cname, args, valtbl, nth(0L, dsts.first))) != null -> {
+                xaAirH2lF2iP(cname, args, valtbl, nth(0L, dsts.first)) != null -> {
                     return "sqrt"
                 }
                 ((xaAirH2lF64BinLop(cname) != null || xaAirH2lF64CmpPred(cname) != null) &&
@@ -547,46 +547,46 @@ fun xaAirH2lIsF64BoxCandP(op: Any?, args: Any?, origArgs: Any?, dsts: Any?, attr
                 val ca = xaAirVGetAttr(attrs, "cap")
                 when {
                     ((ca == null || ca.second.toString() == "ffi") &&
-                        ((xaAirH2lFfiF64ReadP(cname, args, valtbl)) != null ||
-                            (xaAirH2lFfiF64DotP(cname, args, nth(0L, dsts.first), valtbl)) != null)) -> {
+                        (xaAirH2lFfiF64ReadP(cname, args, valtbl) != null ||
+                            xaAirH2lFfiF64DotP(cname, args, nth(0L, dsts.first), valtbl) != null)) -> {
                         return true
                     }
                     ca != null -> {
                         return null
                     }
-                    (xaAirH2lFmaInlineP(cname, args, origArgs, kmap)) != null -> {
+                    xaAirH2lFmaInlineP(cname, args, origArgs, kmap) != null -> {
                         return true
                     }
                     (xaAirH2lF64BinLop(cname) != null &&
                         xaListLen(args) == 3L &&
                         xaAirVOpType(nth(1L, args), valtbl) == "val" &&
                         xaAirVOpType(nth(2L, args), valtbl) == "val") -> {
-                        return (((xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64")) != null ||
-                                (xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64")) != null) &&
-                            ((xaAirH2lOpIsKindP(nth(2L, origArgs), kmap, "f64")) != null ||
-                                (xaAirH2lOpIsKindP(nth(2L, args), kmap, "f64")) != null))
+                        return ((xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64") != null ||
+                                xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64") != null) &&
+                            (xaAirH2lOpIsKindP(nth(2L, origArgs), kmap, "f64") != null ||
+                                xaAirH2lOpIsKindP(nth(2L, args), kmap, "f64") != null))
                     }
                     (cname == "rt_b_f64_sqrt" &&
                         xaListLen(args) == 2L &&
                         xaAirVOpType(nth(1L, args), valtbl) == "val") -> {
-                        return ((xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64")) != null ||
-                            (xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64")) != null)
+                        return (xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64") != null ||
+                            xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64") != null)
                     }
                     ((cname == "rt_b_f64" || cname == "rt_b_f64_i64") &&
                         xaListLen(args) == 2L &&
                         xaAirVOpType(nth(1L, args), valtbl) == "val") -> {
                         return true
                     }
-                    (xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl))) != null -> {
+                    xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl)) != null -> {
                         return true
                     }
-                    (xaAirH2lF64vRedP(cname, args, nth(0L, dsts.first), valtbl)) != null -> {
+                    xaAirH2lF64vRedP(cname, args, nth(0L, dsts.first), valtbl) != null -> {
                         return true
                     }
-                    (xaAirH2lWordF64P(cname, args, valtbl)) != null -> {
+                    xaAirH2lWordF64P(cname, args, valtbl) != null -> {
                         return true
                     }
-                    (xaAirH2lWordB2fP(cname, args, valtbl)) != null -> {
+                    xaAirH2lWordB2fP(cname, args, valtbl) != null -> {
                         return true
                     }
                     else -> {
@@ -692,12 +692,12 @@ fun xaAirH2lMarkF64Arg(opnd: Any?, origOpnd: Any?, b: Any?, otherOp: Any?, other
         val vn = xaAirVOpArg1(opnd)
         val db = xaSbGetVal(vn, defBlk)
         when {
-            ((db == null || db > b) && !((xaSbHasP(vn, pbox)) != null)) -> {
+            ((db == null || db > b) && !(xaSbHasP(vn, pbox) != null)) -> {
                 return xaSbPut(vn, true, mb0)
             }
             (isBin != null &&
-                !((xaAirH2lOpIsKindP(otherOrigOp, kmap, "f64")) != null ||
-                    (xaAirH2lOpIsKindP(otherOp, kmap, "f64")) != null)) -> {
+                !(xaAirH2lOpIsKindP(otherOrigOp, kmap, "f64") != null ||
+                    xaAirH2lOpIsKindP(otherOp, kmap, "f64") != null)) -> {
                 return xaSbPut(vn, true, mb0)
             }
             else -> {
@@ -721,13 +721,13 @@ fun xaAirH2lScanF64UsesInsts(insts: Any?, i: Any?, n: Any?, b: Any?, valtbl: Any
         val ckind = run {
             when {
                 (op == "h.check" &&
-                    (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), kmap)) != null) -> {
+                    xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), kmap) != null) -> {
                     "skip"
                 }
                 (op == "call.rt" &&
                     pairp(dsts) &&
                     (xaAirVGetAttr(xaAirInstAttrs(ins), "cap")) == null &&
-                    (xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap)) != null) -> {
+                    xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap) != null) -> {
                     "fma"
                 }
                 else -> {
@@ -875,7 +875,7 @@ fun xaAirH2lFpMarkEdgeArgs(args: Any?, qs: Any?, b: Any?, subst: Any?, defBlk: A
         val q = if (pairp(qs)) qs.first else null
         val rv = if (xaAirVOpTag(a) == "var") xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0L) else null
         val db = if (rv == null) null else xaSbGetVal(rv, defBlk)
-        val keep = (rv != null && pairp(q) && (xaSbHasP(nth(0L, q), conv)) != null && db != null && db <= b)
+        val keep = (rv != null && pairp(q) && xaSbHasP(nth(0L, q), conv) != null && db != null && db <= b)
         return xaAirH2lFpMarkEdgeArgs(
             args.second,
             if (pairp(qs)) qs.second else null,
@@ -1124,8 +1124,8 @@ private fun xaAirH2lFpEdgesOkP(edges: Any?, ps: Any?, blocks: Any?, kmap: Any?):
         val term = xaAirBlkTerm(blocks[edge.first.toInt()])
         return (xaListLen(args) == xaListLen(ps) &&
             xaAirH2lFpAllVarsP(args) != null &&
-            (xaAirTermOp(term).toString() == "jump" || (xaAirH2lFpArgsKnownP(args, ps, kmap)) != null) &&
-            (xaAirH2lFpEdgesOkP(edges.second, ps, blocks, kmap)) != null)
+            (xaAirTermOp(term).toString() == "jump" || xaAirH2lFpArgsKnownP(args, ps, kmap) != null) &&
+            xaAirH2lFpEdgesOkP(edges.second, ps, blocks, kmap) != null)
     }
 }
 
@@ -1173,10 +1173,10 @@ private fun xaAirH2lFpCands(blocks: Any?, b: Any?, nb: Any?, emap: Any?, irefs: 
         val edges = xaSbGetVal(bname, emap)
         val ok = (pairp(ps) &&
             pairp(edges) &&
-            ((xaAirVHasAttrP(attrs, "loop-header")) != null || pairp(edges.second)) &&
-            !((xaAirVHasAttrP(attrs, "handler")) != null) &&
+            (xaAirVHasAttrP(attrs, "loop-header") != null || pairp(edges.second)) &&
+            !(xaAirVHasAttrP(attrs, "handler") != null) &&
             (xaSbGetVal(bname, irefs)) == null &&
-            (xaAirH2lFpEdgesOkP(edges, ps, blocks, kmap)) != null)
+            xaAirH2lFpEdgesOkP(edges, ps, blocks, kmap) != null)
         return xaAirH2lFpCands(
             blocks,
             b + 1L,
@@ -1204,7 +1204,7 @@ fun xaAirH2lFpBadOps(stk: Any?, cands: Any?, bad: Any?): Any? {
                 return xaAirH2lFpBadOps(
                     rem,
                     cands,
-                    if ((xaSbHasP(nth(1L, o), cands)) != null) xaSbPut(nth(1L, o), true, bad) else bad
+                    if (xaSbHasP(nth(1L, o), cands) != null) xaSbPut(nth(1L, o), true, bad) else bad
                 )
             }
             o.first == "blk-ref" -> {
@@ -1224,9 +1224,9 @@ fun xaAirH2lFpBadOps(stk: Any?, cands: Any?, bad: Any?): Any? {
 // runtime fallback would need the box).
 fun xaAirH2lFpBinOpnd(opnd: Any?, other: Any?, otherOrig: Any?, cands: Any?, kmap: Any?, bad: Any?): Any? {
     if (xaAirVOpTag(opnd) == "var" &&
-        (xaSbHasP(xaAirVOpArg1(opnd), cands)) != null &&
-        !((xaAirH2lOpIsKindP(other, kmap, "f64")) != null ||
-            (xaAirH2lOpIsKindP(otherOrig, kmap, "f64")) != null)) {
+        xaSbHasP(xaAirVOpArg1(opnd), cands) != null &&
+        !(xaAirH2lOpIsKindP(other, kmap, "f64") != null ||
+            xaAirH2lOpIsKindP(otherOrig, kmap, "f64") != null)) {
         return xaSbPut(xaAirVOpArg1(opnd), true, bad)
     } else {
         return bad
@@ -1246,13 +1246,13 @@ fun xaAirH2lFpScanInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?
         val ck = run {
             when {
                 (op == "h.check" &&
-                    (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), kmap)) != null) -> {
+                    xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), kmap) != null) -> {
                     "skip"
                 }
                 !(op == "h.refine") -> {
                     xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl)
                 }
-                (xaAirH2lRefineNarrowsP(origArgs, kmap)) != null -> {
+                xaAirH2lRefineNarrowsP(origArgs, kmap) != null -> {
                     null
                 }
                 else -> {
@@ -1300,10 +1300,10 @@ fun xaAirH2lFpEdgeUses(args: Any?, qs: Any?, cands: Any?, bad: Any?, deps: Any?)
         val q = if (pairp(qs)) qs.first else null
         val v = if (xaAirVOpTag(a) == "var") xaAirVOpArg1(a) else null
         when {
-            (v == null || !((xaSbHasP(v, cands)) != null)) -> {
+            (v == null || !(xaSbHasP(v, cands) != null)) -> {
                 return xaAirH2lFpEdgeUses(args.second, if (pairp(qs)) qs.second else null, cands, bad, deps)
             }
-            (pairp(q) && (xaSbHasP(nth(0L, q), cands)) != null) -> {
+            (pairp(q) && xaSbHasP(nth(0L, q), cands) != null) -> {
                 return xaAirH2lFpEdgeUses(
                     args.second,
                     qs.second,
@@ -1391,11 +1391,11 @@ fun xaAirH2lFpErPass(blocks: Any?, b: Any?, exitsOnly: Any?, er: Any?, changed: 
         val term = xaAirBlkTerm(blk)
         val top = if (term == null) "" else xaAirTermOp(term).toString()
         val inP = (term != null &&
-            !((xaSbHasP(bname, er)) != null) &&
+            !(xaSbHasP(bname, er) != null) &&
             (xaAirH2lFpExitOpP(top) != null ||
                 (!(exitsOnly != null) &&
                     (top == "jump" || top == "br" || top == "switch") &&
-                    (xaAirH2lFpAllInP(xaAirH2lFpBlkSuccs(blk), er)) != null)))
+                    xaAirH2lFpAllInP(xaAirH2lFpBlkSuccs(blk), er) != null)))
         return xaAirH2lFpErPass(
             blocks,
             b - 1L,
@@ -1424,8 +1424,8 @@ fun xaAirH2lFpErReach(stk: Any?, blocks: Any?, bidx: Any?, er: Any?, seen: Any?)
         stk == null -> {
             return seen
         }
-        ((xaSbHasP(stk.first, seen)) != null ||
-            !((xaSbHasP(stk.first, er)) != null) ||
+        (xaSbHasP(stk.first, seen) != null ||
+            !(xaSbHasP(stk.first, er) != null) ||
             bidx[stk.first] == null) -> {
             return xaAirH2lFpErReach(stk.second, blocks, bidx, er, seen)
         }
@@ -1446,7 +1446,7 @@ fun xaAirH2lFpErReach(stk: Any?, blocks: Any?, bidx: Any?, er: Any?, seen: Any?)
 fun xaAirH2lFpEvs(b: Any?, mat: Any?, r1: Any?): Any? {
     val ms = xaSbGetVal(b, mat)
     val rv = xaSbGetVal(b, r1)
-    if (rv == null || (xaAirH2lFpNameInP(rv, ms)) != null) {
+    if (rv == null || xaAirH2lFpNameInP(rv, ms) != null) {
         return ms
     } else {
         return Pair(rv, ms)
@@ -1602,10 +1602,10 @@ fun xaAirH2lFpResolve(xs: Any?, cands: Any?, ercs: Any?, acc: Any?): Any? {
         xs == null -> {
             return acc
         }
-        !((xaSbHasP(xs.first, cands)) != null) -> {
+        !(xaSbHasP(xs.first, cands) != null) -> {
             return xaAirH2lFpResolve(xs.second, cands, ercs, Pair(acc.first, xaSbPut(xs.first, true, acc.second)))
         }
-        (xaSbHasP(xs.first, ercs)) != null -> {
+        xaSbHasP(xs.first, ercs) != null -> {
             return xaAirH2lFpResolve(xs.second, cands, ercs, acc)
         }
         else -> {
@@ -1620,7 +1620,7 @@ fun xaAirH2lFpInter(xs: Any?, m: Any?, acc: Any?): Any? {
         xs == null -> {
             return acc
         }
-        (xaSbHasP(xs.first, m)) != null -> {
+        xaSbHasP(xs.first, m) != null -> {
             return xaAirH2lFpInter(xs.second, m, Pair(xs.first, acc))
         }
         else -> {
@@ -1650,7 +1650,7 @@ fun xaAirH2lFpAncMap(ps: Any?, rdeps: Any?, acc: Any?): Any? {
         ps == null -> {
             return acc
         }
-        (xaSbHasP(ps.first, acc)) != null -> {
+        xaSbHasP(ps.first, acc) != null -> {
             return xaAirH2lFpAncMap(ps.second, rdeps, acc)
         }
         else -> {
@@ -1669,7 +1669,7 @@ fun xaAirH2lFpAnc(stk: Any?, rdeps: Any?, seen: Any?): Any? {
         stk == null -> {
             return seen
         }
-        (xaSbHasP(stk.first, seen)) != null -> {
+        xaSbHasP(stk.first, seen) != null -> {
             return xaAirH2lFpAnc(stk.second, rdeps, seen)
         }
         else -> {
@@ -1732,7 +1732,7 @@ fun xaAirH2lFpEdgePairs(ps: Any?, args: Any?, cands: Any?, acc: Any?): Any? {
             ps.second,
             args.second,
             cands,
-            if ((xaSbHasP(nth(0L, ps.first), cands)) != null && xaAirVOpTag(args.first) == "var") Pair(Pair(nth(0L, ps.first), xaAirVOpArg1(args.first)), acc) else acc
+            if (xaSbHasP(nth(0L, ps.first), cands) != null && xaAirVOpTag(args.first) == "var") Pair(Pair(nth(0L, ps.first), xaAirVOpArg1(args.first)), acc) else acc
         )
     }
 }
@@ -1753,7 +1753,7 @@ fun xaAirH2lFpRdeps(es: Any?, bpm: Any?, er: Any?, cands: Any?, ncap: Any?, mat:
             ncap,
             mat,
             run {
-                if ((xaSbHasP(nth(1L, e), er)) != null) {
+                if (xaSbHasP(nth(1L, e), er) != null) {
                     xaAirH2lFpRdepsPairs(
                         xaAirH2lFpEdgePairs(xaSbGetVal(nth(1L, e), bpm), nth(2L, e), cands, null),
                         ncap,
@@ -1774,8 +1774,7 @@ fun xaAirH2lFpRdepsPairs(prs: Any?, ncap: Any?, rb: Any?, acc: Any?): Any? {
         prs == null -> {
             return acc
         }
-        ((xaSbHasP(prs.first.second, ncap)) != null &&
-            !((xaAirH2lFpNameInP(prs.first.second, rb)) != null)) -> {
+        (xaSbHasP(prs.first.second, ncap) != null && !(xaAirH2lFpNameInP(prs.first.second, rb) != null)) -> {
             return xaAirH2lFpRdepsPairs(
                 prs.second,
                 ncap,
@@ -1817,7 +1816,7 @@ fun xaAirH2lFpAlPass(es: Any?, bpm: Any?, er: Any?, cands: Any?, ncap: Any?, dma
         return Pair(al, changed)
     } else {
         val tn = nth(1L, es.first)
-        val prs = if ((xaSbHasP(tn, er)) != null) null else xaAirH2lFpEdgePairs(xaSbGetVal(tn, bpm), nth(2L, es.first), cands, null)
+        val prs = if (xaSbHasP(tn, er) != null) null else xaAirH2lFpEdgePairs(xaSbGetVal(tn, bpm), nth(2L, es.first), cands, null)
         val r = xaAirH2lFpAlEdge(prs, prs, ncap, dmap, blkidx[tn], idom, al, null)
         return xaAirH2lFpAlPass(
             es.second,
@@ -1845,7 +1844,7 @@ fun xaAirH2lFpAlEdge(ps: Any?, prs: Any?, ncap: Any?, dmap: Any?, ti: Any?, idom
         val am = xaSbGetVal(a, r1.first)
         val zs = run {
             when {
-                !((xaSbHasP(a, ncap)) != null) -> {
+                !(xaSbHasP(a, ncap) != null) -> {
                     null
                 }
                 am == null -> {
@@ -1873,7 +1872,7 @@ fun xaAirH2lFpAlR1(y: Any?, a: Any?, qs: Any?, ncap: Any?, al: Any?, changed: An
                     null
                 }
                 a == a2 -> {
-                    if ((xaSbHasP(a, ncap)) != null) {
+                    if (xaSbHasP(a, ncap) != null) {
                         xaSbPut(a, true, emptyMap())
                     } else {
                         null
@@ -1902,8 +1901,8 @@ fun xaAirH2lFpAlR2(y: Any?, a: Any?, zs: Any?, prs: Any?, dmap: Any?, ti: Any?, 
                 (d == null ||
                     ti == null ||
                     d == ti ||
-                    !((xaAirVDomP(d, ti, idom)) != null) ||
-                    (xaAirH2lFpPairNameP(z, prs)) != null) -> {
+                    !(xaAirVDomP(d, ti, idom) != null) ||
+                    xaAirH2lFpPairNameP(z, prs) != null) -> {
                     null
                 }
                 z == a -> {
@@ -1972,7 +1971,7 @@ fun xaAirH2lFpCandBlkPs(ps: Any?, b: Any?, inEr: Any?, cands: Any?, dmap: Any?, 
         ps == null -> {
             return Pair(dmap, ercs)
         }
-        (xaSbHasP(nth(0L, ps.first), cands)) != null -> {
+        xaSbHasP(nth(0L, ps.first), cands) != null -> {
             return xaAirH2lFpCandBlkPs(
                 ps.second,
                 b,
@@ -2106,7 +2105,7 @@ fun xaAirH2lFpScanBlks(blocks: Any?, b: Any?, nb: Any?, subst: Any?, valtbl: Any
             r.second,
             if (ret1 != null) xaSbPut(rv, true, rets) else rets,
             if (bm == null || bm.size == 0L) mat else xaSbPut(xaAirBlkName(blk), mapKeys(bm), mat),
-            if (ret1 != null && (xaSbHasP(rv, cands)) != null) xaSbPut(xaAirBlkName(blk), rv, r1) else r1
+            if (ret1 != null && xaSbHasP(rv, cands) != null) xaSbPut(xaAirBlkName(blk), rv, r1) else r1
         )
     }
 }
@@ -2138,7 +2137,7 @@ fun xaAirH2lFpKeep(names: Any?, bad: Any?, deps: Any?, acc: Any?): Any? {
             names.second,
             bad,
             deps,
-            if ((xaSbHasP(names.first, bad)) != null) acc else xaSbPut(names.first, true, acc)
+            if (xaSbHasP(names.first, bad) != null) acc else xaSbPut(names.first, true, acc)
         )
     }
 }
@@ -2151,7 +2150,7 @@ fun xaAirH2lFpPrune(names: Any?, deps: Any?, keep: Any?, changed: Any?): Any? {
         val v = names.first
         val ds = xaSbGetVal(v, deps)
         val ok = xaAirH2lFpAllInP(ds, keep)
-        if (ok != null || !((xaSbHasP(v, keep)) != null)) {
+        if (ok != null || !(xaSbHasP(v, keep) != null)) {
             return xaAirH2lFpPrune(names.second, deps, keep, changed)
         } else {
             return xaAirH2lFpPrune(names.second, deps, (keep - v), true)
@@ -2165,7 +2164,7 @@ fun xaAirH2lFpAllInP(xs: Any?, m: Any?): Any? {
         xs == null -> {
             return true
         }
-        (xaSbHasP(xs.first, m)) != null -> {
+        xaSbHasP(xs.first, m) != null -> {
             return xaAirH2lFpAllInP(xs.second, m)
         }
         else -> {
@@ -2200,9 +2199,9 @@ fun xaAirH2lFpMemoPass(names: Any?, deps: Any?, keep: Any?, memo: Any?, changed:
         return Pair(memo, changed)
     } else {
         val v = names.first
-        if ((xaSbHasP(v, memo)) != null ||
-            !((xaSbHasP(v, keep)) != null) ||
-            !((xaAirH2lFpAnyInP(xaSbGetVal(v, deps), memo)) != null)) {
+        if (xaSbHasP(v, memo) != null ||
+            !(xaSbHasP(v, keep) != null) ||
+            !(xaAirH2lFpAnyInP(xaSbGetVal(v, deps), memo) != null)) {
             return xaAirH2lFpMemoPass(names.second, deps, keep, memo, changed)
         } else {
             return xaAirH2lFpMemoPass(names.second, deps, keep, xaSbPut(v, true, memo), true)
@@ -2216,7 +2215,7 @@ fun xaAirH2lFpAnyInP(xs: Any?, m: Any?): Any? {
         xs == null -> {
             return null
         }
-        (xaSbHasP(xs.first, m)) != null -> {
+        xaSbHasP(xs.first, m) != null -> {
             return true
         }
         else -> {
@@ -2233,7 +2232,7 @@ fun xaAirH2lFpOnlyKept(names: Any?, keep: Any?, acc: Any?): Any? {
         return xaAirH2lFpOnlyKept(
             names.second,
             keep,
-            if ((xaSbHasP(names.first, keep)) != null) xaSbPut(names.first, true, acc) else acc
+            if (xaSbHasP(names.first, keep) != null) xaSbPut(names.first, true, acc) else acc
         )
     }
 }
@@ -2291,7 +2290,7 @@ fun xaAirH2lFpNames(names: Any?, memo: Any?, conv: Any?, seed: Any?, st: Any?): 
         return Pair(Pair(conv, seed), st)
     } else {
         val rr = xaAirH2lFreshVal(st)
-        val mr = if ((xaSbHasP(names.first, memo)) != null) xaAirH2lFreshVal(rr.second) else Pair(null, rr.second)
+        val mr = if (xaSbHasP(names.first, memo) != null) xaAirH2lFreshVal(rr.second) else Pair(null, rr.second)
         return xaAirH2lFpNames(
             names.second,
             memo,
@@ -2334,7 +2333,7 @@ fun xaAirH2lFpEdgeArg(a: Any?, conv: Any?, wantMemo: Any?, st: Any?): Any? {
         c != null -> {
             return Pair(Pair(listOf("var", c.first), if (wantMemo != null) listOf("var", c.second) else null), st)
         }
-        (uv != null && (xaSbHasP(v, xaAirH2lStElidebox(st))) != null) -> {
+        (uv != null && xaSbHasP(v, xaAirH2lStElidebox(st)) != null) -> {
             if (wantMemo != null) {
                 val nr = xaAirH2lEmitFresh("val", "h.const", listOf(listOf("imm-nil")), st)
                 return Pair(Pair(listOf("var", uv), listOf("var", nr.first)), nr.second)
@@ -2365,7 +2364,7 @@ fun xaAirH2lFpEdgeArgs(args: Any?, qs: Any?, conv: Any?, racc: Any?, macc: Any?,
     } else {
         val a = args.first
         val q = if (pairp(qs)) qs.first else null
-        if (pairp(q) && (xaSbHasP(nth(0L, q), conv)) != null) {
+        if (pairp(q) && xaSbHasP(nth(0L, q), conv) != null) {
             val wm = ((xaSbGetVal(nth(0L, q), conv)).second) != null
             val r = xaAirH2lFpEdgeArg(a, conv, wm, st)
             return xaAirH2lFpEdgeArgs(
@@ -2462,7 +2461,7 @@ fun xaAirH2lFpMatBlk(ps: Any?, conv: Any?, st: Any?): Any? {
         ps == null -> {
             return st
         }
-        (xaSbHasP(ps.first, conv)) != null -> {
+        xaSbHasP(ps.first, conv) != null -> {
             return xaAirH2lFpMatBlk(ps.second, conv, xaAirH2lFpMatOne(ps.first, xaSbGetVal(ps.first, conv), st))
         }
         else -> {
@@ -2560,7 +2559,7 @@ fun xaAirH2lFpMatVt(ps: Any?, subst: Any?, valtbl: Any?): Any? {
         ps == null -> {
             return valtbl
         }
-        (xaSbHasP(ps.first, subst)) != null -> {
+        xaSbHasP(ps.first, subst) != null -> {
             return xaAirH2lFpMatVt(ps.second, subst, (valtbl + (xaSbGetVal(ps.first, subst) to valtbl[ps.first])))
         }
         else -> {
@@ -2773,7 +2772,7 @@ fun xaAirH2lVsNegIdx(io: Any?, valtbl: Any?, blocks: Any?): Any? {
 // typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 // (root = its result, k = its length).
 fun xaAirH2lVsDesc(op: Any?, ins: Any?, subst: Any?, valtbl: Any?, blocks: Any?): Any? {
-    if (!(op == "call.rt" || op == "h.str.len" || (stringEqAt(op, 0L, "h.vec.")) != null)) {
+    if (!(op == "call.rt" || op == "h.str.len" || stringEqAt(op, 0L, "h.vec.") != null)) {
         return null
     } else {
         val args = xaAirInstArgs(ins)
@@ -2879,11 +2878,11 @@ fun xaAirH2lVsDesc(op: Any?, ins: Any?, subst: Any?, valtbl: Any?, blocks: Any?)
 
 // In-place FBIP updates disable vector read reuse, but not length facts or header-subtag checks.
 fun xaAirH2lVsFbipP(op: Any?, args: Any?): Any? {
-    return ((op.size >= 6L && (stringEqAt(op, op.size - 6L, ".reuse")) != null) ||
+    return ((op.size >= 6L && stringEqAt(op, op.size - 6L, ".reuse") != null) ||
         (op == "call.rt" &&
             pairp(args) &&
             xaAirVOpTag(args.first) == "imm-sym" &&
-            (stringEqAt(xaAirVOpArg1(args.first).toString(), 0L, "rt_fbip_")) != null))
+            stringEqAt(xaAirVOpArg1(args.first).toString(), 0L, "rt_fbip_") != null))
 }
 
 // Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
@@ -3440,7 +3439,7 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
         val c0 = if (op.size > 0L) charCodeAt(op, 0L) else 0L
         val d = run {
             if ((c0 == 99L && op == "call.rt") ||
-                (c0 == 104L && op.size >= 6L && ((stringEqAt(op, 0L, "h.vec.")) != null || op == "h.str.len"))) {
+                (c0 == 104L && op.size >= 6L && (stringEqAt(op, 0L, "h.vec.") != null || op == "h.str.len"))) {
                 xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
             } else {
                 null
@@ -3483,7 +3482,7 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
                 val nplain = if (isConstVec != null) xaSbPut(((if (isv != null) ins[1] else xaAirInstDsts(ins)).first).first, true, plain) else plain
                 val nvne = if (vne.size > 0L && xaAirH2lVsCallClobbersP(ins) != null) emptyMap() else vne
                 val dr = if (nplain.size == 0L) null else xaAirH2lVsDynVecRoot(ins, subst)
-                val pi = if (dr != null && (xaSbHasP(dr, nplain)) != null) xaSbPut(((if (isv != null) ins[1] else xaAirInstDsts(ins)).first).first, true, acc[4]) else acc[4]
+                val pi = if (dr != null && xaSbHasP(dr, nplain) != null) xaSbPut(((if (isv != null) ins[1] else xaAirInstDsts(ins)).first).first, true, acc[4]) else acc[4]
                 val nacc = run {
                     if (ct == null && pi == acc[4]) {
                         acc
@@ -3528,7 +3527,7 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
                     ((c0 == 104L && (op == "h.vec.ref" || op == "h.str.byte")) || (c0 == 99L && op == "call.rt")) -> {
                         val vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
                         val nacc2 = run {
-                            if (vr != null && (xaAirH2lBceInbP(vr.first, vr.second, ml)) != null) {
+                            if (vr != null && xaAirH2lBceInbP(vr.first, vr.second, ml) != null) {
                                 vecSet(
                                     nacc,
                                     1L,
@@ -3591,7 +3590,7 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
                         tag == "A" ||
                         tag == "T" ||
                         tag == "G" ||
-                        (tag == "R" && !((xaAirH2lVsReuseP(tag, root, ml)) != null))) -> {
+                        (tag == "R" && !(xaAirH2lVsReuseP(tag, root, ml) != null))) -> {
                         null
                     }
                     (xaSbGetVal(key, avail)) != null -> {
@@ -3606,7 +3605,7 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
                 }
             }
             val lenof = if (kt == null) acc[2] else xaSbPut(dst, Pair(root, kt), acc[2])
-            val pi = if (!(tag == "V") && (xaSbHasP(root, plain)) != null) xaSbPut(dst, true, acc[4]) else acc[4]
+            val pi = if (!(tag == "V") && xaSbHasP(root, plain) != null) xaSbPut(dst, true, acc[4]) else acc[4]
             when {
                 tag == "V" -> {
                     val vargs = xaAirInstArgs(ins)
@@ -3717,7 +3716,7 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
                         blocks,
                         dataMap,
                         cseOk,
-                        if (cseOk != null && (xaAirH2lVsReuseP(tag, root, ml)) != null) xaSbPut(key, dst, avail) else avail,
+                        if (cseOk != null && xaAirH2lVsReuseP(tag, root, ml) != null) xaSbPut(key, dst, avail) else avail,
                         xaAirH2lVsRaise(if (tag == "A") akey else root, k + 1L, ml),
                         plain,
                         vne,
@@ -3750,7 +3749,7 @@ fun xaAirH2lBceAnyMemP(xs: Any?, ys: Any?): Any? {
         xs == null -> {
             return null
         }
-        (xaAirH2lBceMemP(xs.first, ys)) != null -> {
+        xaAirH2lBceMemP(xs.first, ys) != null -> {
             return true
         }
         else -> {
@@ -3765,7 +3764,7 @@ fun xaAirH2lBceUnion(xs: Any?, ys: Any?): Any? {
         ys == null -> {
             return xs
         }
-        (xaAirH2lBceMemP(ys.first, xs)) != null -> {
+        xaAirH2lBceMemP(ys.first, xs) != null -> {
             return xaAirH2lBceUnion(xs, ys.second)
         }
         else -> {
@@ -3830,7 +3829,7 @@ fun xaAirH2lBceMinlen(r: Any?, ml: Any?): Any? {
 // Record `i < len r` and propagate through dominating H2L-local ` lin:` length relations.
 fun xaAirH2lBceAddUb(i: Any?, r: Any?, ml: Any?): Any? {
     val cur = xaSbGetVal("B|" + i, ml)
-    val ml1 = if ((xaAirH2lBceMemP(r, cur)) != null) ml else xaSbPut("B|" + i, Pair(r, cur), ml)
+    val ml1 = if (xaAirH2lBceMemP(r, cur) != null) ml else xaSbPut("B|" + i, Pair(r, cur), ml)
     return xaAirLinUbClosure(i, r, ml1)
 }
 
@@ -4036,8 +4035,8 @@ fun xaAirH2lBceAddFact(op: Any?, ins: Any?, subst: Any?, valtbl: Any?, blocks: A
             k >= 0L &&
             k <= 1024L &&
             xr != null &&
-            (xaAirH2lBceGe0P(x, subst, valtbl, blocks, ml)) != null &&
-            (xaAirH2lBceBoundedP(xr, ml)) != null) {
+            xaAirH2lBceGe0P(x, subst, valtbl, blocks, ml) != null &&
+            xaAirH2lBceBoundedP(xr, ml) != null) {
             return xaAirH2lBceAddGe0(dsts.first.first, ml)
         } else {
             return ml
@@ -4087,19 +4086,19 @@ fun xaAirH2lBceVarReadOps(vOp: Any?, iOp: Any?, subst: Any?, valtbl: Any?, block
 // class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
 fun xaAirH2lBceInbP(r: Any?, i: Any?, ml: Any?): Any? {
     return ((xaSbGetVal("Z|" + i, ml)) != null &&
-        (run {
+        run {
             val bi = xaSbGetVal("B|" + i, ml)
             val cls = xaAirH2lBceClass(r, ml)
-            ((xaAirH2lBceAnyMemP(bi, cls)) != null ||
+            (xaAirH2lBceAnyMemP(bi, cls) != null ||
                 (pairp(bi) &&
                     (xaSbGetVal(" lin?|" + r, ml)) != null &&
-                    (xaAirLinBfs(bi, null, cls, ml, emptyMap(), 32L)) != null) ||
+                    xaAirLinBfs(bi, null, cls, ml, emptyMap(), 32L) != null) ||
                 run {
                     val k = xaSbGetVal("K|" + i, ml)
                     val m = xaAirH2lBceMinlen(r, ml)
                     (numberp(k) && numberp(m) && k <= m)
                 })
-        }) != null)
+        } != null)
 }
 
 // Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
@@ -4114,7 +4113,7 @@ fun xaAirH2lBceInst(op: Any?, ins: Any?, subst: Any?, valtbl: Any?, blocks: Any?
         xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml)
     )
     val vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
-    if (vr != null && (xaAirH2lBceInbP(vr.first, vr.second, ml1)) != null) {
+    if (vr != null && xaAirH2lBceInbP(vr.first, vr.second, ml1) != null) {
         return Pair(ml1, vecSet(acc, 1L, xaSbPut(xaAirInstDsts(ins).first.first, true, acc[1])))
     } else {
         return Pair(ml1, acc)
@@ -4154,10 +4153,10 @@ fun xaAirH2lBceInductParams(ps: Any?, j: Any?, bname: Any?, preds: Any?, blocks:
         val p = ps.first
         val pn = xaAirVParamName(p)
         val vp = (pn != null && xaAirVParamType(p).toString() == "val")
-        val r = if (!(vp != null) || (xaSbHasP(pn, deny)) != null) Pair(null, null) else xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, null)
+        val r = if (!(vp != null) || xaSbHasP(pn, deny) != null) Pair(null, null) else xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, null)
         val ml1 = if (r.first != null) xaAirH2lBceAddGe0(pn, ml) else ml
         val obl1 = if (r.first != null) xaAppendFast(r.second, obl) else obl
-        val lr = if (!(vp != null) || (xaSbHasP("L|" + pn, deny)) != null) Pair(ml1, obl1) else xaAirLinInductParam(preds, j, pn, bname, blocks, subst, ends, ml1, obl1)
+        val lr = if (!(vp != null) || xaSbHasP("L|" + pn, deny) != null) Pair(ml1, obl1) else xaAirLinInductParam(preds, j, pn, bname, blocks, subst, ends, ml1, obl1)
         return xaAirH2lBceInductParams(
             ps.second,
             j + 1L,
@@ -4205,13 +4204,13 @@ fun xaAirH2lBceInductArgs(eds: Any?, j: Any?, pn: Any?, pend: Any?, subst: Any?,
                 return Pair(null, null)
             }
             pend != null -> {
-                if ((xaAirH2lBceGe0P(a, subst, valtbl, blocks, nth(1L, pend))) != null) {
+                if (xaAirH2lBceGe0P(a, subst, valtbl, blocks, nth(1L, pend)) != null) {
                     return xaAirH2lBceInductArgs(eds.second, j, pn, pend, subst, valtbl, blocks, acc)
                 } else {
                     return Pair(null, null)
                 }
             }
-            (xaAirH2lBceBackArgP(a, pn, subst, valtbl, blocks)) != null -> {
+            xaAirH2lBceBackArgP(a, pn, subst, valtbl, blocks) != null -> {
                 return xaAirH2lBceInductArgs(
                     eds.second,
                     j,
@@ -4266,14 +4265,14 @@ fun xaAirH2lBceOblFail(obl: Any?, subst: Any?, valtbl: Any?, blocks: Any?, ends:
         val isLin = o.first == "lin"
         val pend = xaSbGetVal(nth(if (isLin != null) 1L else 0L, o), ends)
         val ok = (pend != null &&
-            (run {
+            run {
                 if (isLin != null) {
                     ((nth(5L, o) == nth(2L, o) || nth(5L, o) == nth(4L, o)) &&
                         (xaSbGetVal(" lin?|" + nth(3L, o), nth(1L, pend))) != null)
                 } else {
                     xaAirH2lBceGe0P(nth(2L, o), subst, valtbl, blocks, nth(1L, pend))
                 }
-            }) != null)
+            } != null)
         return xaAirH2lBceOblFail(
             obl.second,
             subst,
@@ -4488,14 +4487,18 @@ fun xaAirLinSubTs(bts: Any?, ts: Any?): Any? {
     }
 }
 
-// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on missing operand or budget overflow.
 fun xaAirLinSub(ea: Any?, eb: Any?, cshift: Any?): Any? {
-    val c0 = (ea.first - eb.first) - cshift
-    val ts = if (xaAirLinOkP(c0) != null) xaAirLinSubTs(eb.second, ea.second) else "bad"
-    if (ts == "bad") {
+    if (ea == null || eb == null) {
         return null
     } else {
-        return Pair(c0, ts)
+        val c0 = (ea.first - eb.first) - cshift
+        val ts = if (xaAirLinOkP(c0) != null) xaAirLinSubTs(eb.second, ea.second) else "bad"
+        if (ts == "bad") {
+            return null
+        } else {
+            return Pair(c0, ts)
+        }
     }
 }
 
@@ -4521,7 +4524,7 @@ private fun xaAirLinPutGe(p: Any?, q: Any?, ml: Any?): Any? {
     } else {
         val k = " lin:" + q
         val cur = xaSbGetVal(k, ml)
-        val ml1 = if ((xaAirH2lBceMemP(p, cur)) != null || xaListLen(cur) >= 16L) ml else xaSbPut(k, Pair(p, cur), ml)
+        val ml1 = if (xaAirH2lBceMemP(p, cur) != null || xaListLen(cur) >= 16L) ml else xaSbPut(k, Pair(p, cur), ml)
         return xaSbPut(" lin?|" + p, true, xaSbPut(" lin?|" + q, true, ml1))
     }
 }
@@ -4636,15 +4639,15 @@ private fun xaAirLinBfs(stk: Any?, i: Any?, targets: Any?, ml: Any?, seen: Any?,
         val x = stk.first
         val rem = stk.second
         when {
-            (xaSbHasP(x, seen)) != null -> {
+            xaSbHasP(x, seen) != null -> {
                 return xaAirLinBfs(rem, i, targets, ml, seen, steps)
             }
-            (i == null && (xaAirH2lBceMemP(x, targets)) != null) -> {
+            (i == null && xaAirH2lBceMemP(x, targets) != null) -> {
                 return true
             }
             else -> {
                 val cur = if (i == null) null else xaSbGetVal("B|" + i, ml)
-                val ml1 = if (i == null || (xaAirH2lBceMemP(x, cur)) != null || xaListLen(cur) >= 32L) ml else xaSbPut("B|" + i, Pair(x, cur), ml)
+                val ml1 = if (i == null || xaAirH2lBceMemP(x, cur) != null || xaListLen(cur) >= 32L) ml else xaSbPut("B|" + i, Pair(x, cur), ml)
                 val s1 = xaAppendFast(xaAirH2lBceClass(x, ml1), xaAppendFast(xaSbGetVal(" lin:" + x, ml1), rem))
                 return xaAirLinBfs(s1, i, targets, ml1, xaSbPut(x, true, seen), steps - 1L)
             }
@@ -4808,7 +4811,7 @@ fun xaAirH2lBceLenExact(kt: Any?, root: Any?, ins: Any?, valtbl: Any?, blocks: A
         (xaAirH2lVsExactGet(root, kt, ml)) != null -> {
             return xaAirH2lVsExactGet(root, kt, ml)
         }
-        (xaAirH2lBceKindProvenP(xaAirH2lBceKtKind(kt), ins, valtbl, blocks)) != null -> {
+        xaAirH2lBceKindProvenP(xaAirH2lBceKtKind(kt), ins, valtbl, blocks) != null -> {
             return xaAirH2lVsExactAnyKind(root, ml)
         }
         else -> {
@@ -4852,7 +4855,7 @@ fun xaAirH2lBceKindProvenP(k: Any?, ins: Any?, valtbl: Any?, blocks: Any?): Any?
         vn == null -> {
             return null
         }
-        (xaAirH2lBceMemFactP(kf, xaAirVValFacts(vn, valtbl))) != null -> {
+        xaAirH2lBceMemFactP(kf, xaAirVValFacts(vn, valtbl)) != null -> {
             return true
         }
         else -> {
@@ -4930,7 +4933,7 @@ fun xaAirH2lVsFwdEdgeP(ps: Any?, d: Any?, b: Any?, idom: Any?, seenD: Any?): Any
                 return xaAirH2lVsFwdEdgeP(ps.second, d, b, idom, true)
             }
         }
-        (xaAirH2lVsDomBelowP(ps.first, b, d, idom, 100000L)) != null -> {
+        xaAirH2lVsDomBelowP(ps.first, b, d, idom, 100000L) != null -> {
             return xaAirH2lVsFwdEdgeP(ps.second, d, b, idom, seenD)
         }
         else -> {
@@ -4953,7 +4956,7 @@ fun xaAirH2lVsWalk(rpo: Any?, blocks: Any?, idom: Any?, predsM: Any?, subst: Any
         val ml0 = if (base == null) emptyMap() else nth(1L, base)
         val plain0 = if (base == null) emptyMap() else nth(2L, base)
         val ps = if (base == null) null else xaSbGetVal(b, predsM)
-        val singleP = (pairp(ps) && (xaAirH2lVsFwdEdgeP(ps, d, b, idom, null)) != null)
+        val singleP = (pairp(ps) && xaAirH2lVsFwdEdgeP(ps, d, b, idom, null) != null)
         val ml1 = if (singleP != null) xaAirH2lVsEdgeFact(d, b, blocks, subst, valtbl, acc[2], ml0) else ml0
         val mlp = xaAirH2lBceParamFacts(xaAirBlkParams(blocks[b.toInt()]), null, ml1)
         val ir = if (b == 0L) Pair(mlp, obl) else xaAirH2lBceInduct(b, blocks, predsM, subst, valtbl, ends, deny, mlp, obl)
@@ -5076,7 +5079,7 @@ fun xaAirH2lVsAnalyze(fn: Any?, subst: Any?, valtbl: Any?, dataMap: Any?, cls: A
 // True when vector read `dst` operates on a value proven to be a plain subtag-104 boxed vector.
 fun xaAirH2lVsPlainP(dst: Any?, st: Any?): Any? {
     val vs = xaAirH2lStVs(st)
-    return (vs != null && dst != null && (xaSbHasP(dst, vs[8])) != null)
+    return (vs != null && dst != null && xaSbHasP(dst, vs[8]) != null)
 }
 
 // Published header subtag of vector root `v-op` visible in the current block, or nil.
@@ -5148,7 +5151,7 @@ fun xaAirH2lVsNegk(dst: Any?, st: Any?): Any? {
 // True when element read `dst` was proven in bounds of the plain-vector length.
 fun xaAirH2lVsInbP(dst: Any?, st: Any?): Any? {
     val vs = xaAirH2lStVs(st)
-    return (vs != null && dst != null && (xaSbHasP(dst, vs[1])) != null)
+    return (vs != null && dst != null && xaSbHasP(dst, vs[1]) != null)
 }
 
 // Start lowering block `b`: the published headers are those at the end of its immediate dominator when that block
@@ -5240,7 +5243,7 @@ fun xaAirH2lFuseCand(blk: Any?, blkidx: Any?, emap: Any?, irefs: Any?): Any? {
                 (pairp(edges) && edges.second == null)
             } &&
             (xaSbGetVal(nth(1L, tref), irefs)) == null &&
-            (xaSbHasP(nth(1L, tref), blkidx)) != null) {
+            xaSbHasP(nth(1L, tref), blkidx) != null) {
             return listOf(
                 xaAirVOpArg1(cop),
                 nth(1L, iargs),
@@ -5314,7 +5317,7 @@ fun xaAirH2lFuseCountOps(ops: Any?, cset: Any?, acc: Any?): Any? {
                 return xaAirH2lFuseCountOps(
                     ops.second,
                     cset,
-                    if ((xaSbHasP(nm, cset)) != null) xaSbPut(nm, 1L + (if ((xaSbHasP(nm, acc)) != null) xaSbGetVal(nm, acc) else 0L), acc) else acc
+                    if (xaSbHasP(nm, cset) != null) xaSbPut(nm, 1L + (if (xaSbHasP(nm, acc) != null) xaSbGetVal(nm, acc) else 0L), acc) else acc
                 )
             }
             o.first == "blk-ref" -> {
@@ -5503,7 +5506,7 @@ fun xaAirH2lFnCore(fn: Any?, fnBase: Any?, dataMap: Any?): Any? {
     }
     val hasReg = nth(1L, meta)
     val hasF64 = nth(4L, sr)
-    val hasClaim = ((nth(5L, sr)) != null || xaAirWproofTbl(dataMap) != null)
+    val hasClaim = (nth(5L, sr) != null || xaAirWproofTbl(dataMap) != null)
     val vsr = if (hasReg != null || escan.second.size > 0L) null else xaAirH2lVsAnalyze(fn, sr.first, valtbl, dataMap, nth(2L, meta))
     val subst0 = if (vsr == null) sr.first else xaAirH2lVsMergeSubst(mapKeys(vsr.first), vsr.first, sr.first)
     val em0 = emptyMap()
@@ -5528,9 +5531,9 @@ fun xaAirH2lFnCore(fn: Any?, fnBase: Any?, dataMap: Any?): Any? {
     val bpm = nth(2L, fsel)
     val pbox = nth(2L, finfo)
     val elideM = if ((nth(1L, finfo)) == null) em0 else xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4L, fsel))
-    val o2P = ((xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")) != null &&
-        !((xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")) != null))
-    val uvals0 = if ((nth(6L, sr)) != null) xaAirH2lReserveParams(fparams, valtbl) else null
+    val o2P = (xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != null &&
+        !(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact") != null))
+    val uvals0 = if (nth(6L, sr) != null) xaAirH2lReserveParams(fparams, valtbl) else null
     val st0a = xaAirH2lStSetO2(
         xaAirH2lStSetElidebox(
             xaAirH2lStSetKinds(xaAirH2lMkSt(uvals0, blkidx, subst0), kmap1, dataMap),

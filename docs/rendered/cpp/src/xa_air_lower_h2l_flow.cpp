@@ -5555,14 +5555,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+/// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on missing operand or budget overflow.
 [[nodiscard]] AlVal xa_air_lin_sub(auto ea, auto eb, auto cshift) {
-  const auto c0 = ((al_head(ea) - al_head(eb)) - cshift);
-  const auto ts = al_if(al_truthy(xa_air_lin_ok_p(c0)), [&]() { return xa_air_lin_sub_ts(al_tail(eb), al_tail(ea)); }, [&]() { return al_sym("bad"); });
-  if (al_eq(ts, al_sym("bad"))) {
+  if (al_is_null(ea) || al_is_null(eb)) {
     return nullptr;
   } else {
-    return al_cons(c0, ts);
+    const auto c0 = ((al_head(ea) - al_head(eb)) - cshift);
+    const auto ts = al_if(al_truthy(xa_air_lin_ok_p(c0)), [&]() { return xa_air_lin_sub_ts(al_tail(eb), al_tail(ea)); }, [&]() { return al_sym("bad"); });
+    if (al_eq(ts, al_sym("bad"))) {
+      return nullptr;
+    } else {
+      return al_cons(c0, ts);
+    }
   }
 }
 

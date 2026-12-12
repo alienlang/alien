@@ -2526,6 +2526,16 @@ def xa_air_rt_w1s_gc_arena_routines_part_06():
                 ],
                 [sym("tc-store"), sym("remset-count"), sym("cnt")]
             ],
+            [
+                sym("if"),
+                [sym("u>"), sym("to_p"), sym("ob0")],
+                [
+                    sym("memset"),
+                    [sym("i64->ptr"), sym("ob0")],
+                    [sym("trunc"), sym("i8"), 0],
+                    [sym("-"), sym("to_p"), sym("ob0")]
+                ]
+            ],
             [sym("tc-store"), sym("old-bump"), sym("ob0")],
             [sym("tailcall"), "rt_gc_oom"]
         ],
@@ -2677,6 +2687,24 @@ def xa_air_rt_w1s_gc_arena_routines_part_06():
             sym("->"),
             [sym("val")],
             [sym("call-void"), "rt_w1s_arena_do_reset", sym("tc"), sym("saved_hp")],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("=="), [sym("tc-load"), sym("arena-depth")], 0],
+                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888]], 0], 0],
+                    [
+                        sym("!="),
+                        [
+                            sym("and"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992]], 0],
+                            4611686018427387904
+                        ],
+                        0
+                    ]
+                ],
+                [sym("tailcall"), "rt_w1s_arena_shrink_ret", sym("v")]
+            ],
             [sym("ret"), sym("v")]
         ]
     ]
@@ -2896,6 +2924,23 @@ def xa_air_rt_w1s_gc_arena_routines_part_07():
                                     16,
                                     [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("outer")], 16], 1]
                                 ]
+                            ],
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888]], 0], 0],
+                                    [
+                                        sym("!="),
+                                        [
+                                            sym("and"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992]], 0],
+                                            4611686018427387904
+                                        ],
+                                        0
+                                    ]
+                                ],
+                                [sym("tailcall"), "rt_w1s_arena_shrink_ret", [sym("i64->val"), sym("evac_v")]]
                             ]
                         ],
                         [sym("ret"), [sym("i64->val"), sym("evac_v")]]
@@ -2985,6 +3030,24 @@ def xa_air_rt_w1s_gc_arena_routines_part_07():
                     ]
                 ],
                 [sym("call-void"), "rt_w1s_arena_do_reset", sym("tc"), sym("saved_hp")],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym("=="), sym("new_depth"), 0],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888]], 0], 0],
+                        [
+                            sym("!="),
+                            [
+                                sym("and"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992]], 0],
+                                4611686018427387904
+                            ],
+                            0
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_w1s_arena_shrink_ret", sym("v")]
+                ],
                 [sym("ret"), sym("v")]
             ]
         ],
