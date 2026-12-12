@@ -3690,7 +3690,7 @@ xa_be_wasm_q_vec_fill(RevElems, D, I, Rest) ->
 %% Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
 xa_be_wasm_q_check_cap(Nslots, Mc) ->
     Need = al_wrap((8 * al_wrap((Nslots + 2)))),
-    Avail = al_wrap((al_wrap((xa_be_wasm_shadow_hi(Mc) - xa_be_wasm_shadow_soft())) - 16384)),
+    Avail = al_wrap((al_wrap((xa_be_wasm_shadow_hi(Mc) - xa_be_wasm_shadow_soft_mc(Mc))) - 16384)),
     case (Need > Avail) of
         true -> error(("unsupported on wasm32: quoted literal requires " ++ al_str(Nslots) ++ " startup shadow slots (exceeds shadow stack capacity)"));
         false -> true

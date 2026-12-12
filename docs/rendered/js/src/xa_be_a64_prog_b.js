@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 155 fns, 0 structs | 9 effectful]
+// [Alien pure view (js) | 156 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3473,11 +3473,8 @@ function xaBeA64LeafIndex(funcs, irs, idx) {
   }
 }
 
-/**
- * Keep the ordinary trampoline unless both independent proofs pass. Only
- * --lib object callers supply an index; static callbacks never use this path.
- */
-function xaBeA64LeafTramp(d, flbl, idx, general) {
+/** Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx, or nil. */
+function xaBeA64LeafCloneTry(d, flbl, idx) {
   const hit = ((idx === null) ? null : (idx.get(flbl) ?? null));
   const cSym = xaFfiExpCSym(d);
   const ps = xaFfiExpParams(d);
@@ -3486,28 +3483,39 @@ function xaBeA64LeafTramp(d, flbl, idx, general) {
   const okHdr = (
     pairp(hit)
       ? (
-        al_equal(head(general), [sym("lbl"), cSym])
-          ? (
-            al_truthy(xaBeA64LeafSigOkP(ps, rt, 0n))
-              ? al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d))))
-              : null
-          )
+        al_truthy(xaBeA64LeafSigOkP(ps, rt, 0n))
+          ? al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d))))
           : null
       )
       : null
   );
-  const clone = ((!al_truthy(okHdr)) ? null : (al_truthy(hasF64) ? (() => {
+  if ((!al_truthy(okHdr))) {
+    return null;
+  } else if (al_truthy(hasF64)) {
     const lfn = xaBeLeafUnboxAir(head(hit), ps, rt);
     if ((lfn === null)) {
       return null;
     } else {
       return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt);
     }
-  })() : (al_truthy(xaBeX64LeafAirOkP(head(hit), ps, rt)) ? xaBeA64LeafClone(tail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0n, null), xaListLen(ps), rt) : null)));
+  } else if (al_truthy(xaBeX64LeafAirOkP(head(hit), ps, rt))) {
+    return xaBeA64LeafClone(tail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0n, null), xaListLen(ps), rt);
+  } else {
+    return null;
+  }
+}
+
+/** Keep the ordinary trampoline unless both independent proofs pass. */
+function xaBeA64LeafTramp(d, flbl, idx, general) {
+  const clone = (
+    (pairp(general) && al_equal(head(general), [sym("lbl"), xaFfiExpCSym(d)]))
+      ? xaBeA64LeafCloneTry(d, flbl, idx)
+      : null
+  );
   if ((clone === null)) {
     return general;
   } else {
-    return xaBeA64LeafEntry(cSym, ps, clone, general);
+    return xaBeA64LeafEntry(xaFfiExpCSym(d), xaFfiExpParams(d), clone, general);
   }
 }
 

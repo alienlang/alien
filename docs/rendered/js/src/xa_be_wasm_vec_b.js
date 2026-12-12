@@ -529,7 +529,7 @@ function xaBeWasmSlotFidxMap(pfx, k, lim, mc, m) {
 /** Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns. */
 // local
 function xaBeWasmProNatBody(ng, mc) {
-  const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
+  const lim = (al_truthy(ng) ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc));
   const err = (
     (al_truthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) === null))
       ? "rt_wasm_stack_trap"
@@ -556,7 +556,7 @@ function xaBeWasmProNatBody(ng, mc) {
 /** Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns. */
 // local
 function xaBeWasmProSsp384Body(ng, mc) {
-  const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
+  const lim = (al_truthy(ng) ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc));
   const err = (
     (al_truthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) === null))
       ? "rt_wasm_stack_trap"
@@ -5218,14 +5218,14 @@ function xaBeWasmVShadowFns(fns, maxSlots) {
   return xaBeWasmVShadowFnsMc(fns, maxSlots, 0n, null);
 }
 
-/** Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190). */
+/** Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190; MCU 1,534). */
 function xaBeWasmVMaxSlots(mc) {
-  return al_wrap(((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft())) >> 4n) - 2n));
+  return al_wrap(((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc))) >> 4n) - 2n));
 }
 
 /** Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`). */
 function xaBeWasmVAvailBytes(mc) {
-  return al_wrap((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft())) - 16384n));
+  return al_wrap((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc))) - 16384n));
 }
 
 /**

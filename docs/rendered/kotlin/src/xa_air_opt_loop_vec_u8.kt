@@ -2943,7 +2943,7 @@ fun xaAirOptLO2Post(fn: Any?): Any? {
     if (!(xaAirOptLoopEnabledP(fn) != null)) {
         return fn
     } else {
-        return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(xaAirOptLNormIdxFn(fn))))
+        return xaAirOptLDemandedMaskFn(xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(xaAirOptLNormIdxFn(fn)))))
     }
 }
 

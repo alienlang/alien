@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 118 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 141 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,6 +161,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 func xaBeWasmVecReadyP() any {
@@ -501,8 +502,9 @@ func xaBeWasmMemPlan(imagePages any, wasi any, imports any, mc any) any {
 	}()
 	_nchk := func() any { if ((minPages < 1) || (minPages > maxPages)) { return func() any { panic(alCat("xa-be-wasm: min-pages (", alStr(minPages), ") exceeds max-pages (", alStr(maxPages), ")")) }() }; return true }()
 	initPages := func() any { if (imagePages > minPages) { return imagePages }; return minPages }()
-	needPages := alWrap((imagePages + xaBeWasmInitHeapPages(mc)))
-	if (imagePages >= maxPages) {
+	heapPages := xaBeWasmInitHeapPages(mc)
+	needPages := alWrap((imagePages + heapPages))
+	if alTruthy(func() any { if (heapPages == 0) { return (imagePages > maxPages) }; return (imagePages >= maxPages) }()) {
 		panic(alCat("xa-be-wasm: static image (", alStr(imagePages), " pages) meets or exceeds wasm32 memory maximum (", alStr(maxPages), " pages)"))
 	} else if (needPages > maxPages) {
 		panic(alCat("xa-be-wasm: wasm32 memory maximum (", alStr(maxPages), " pages) cannot hold the static image (", alStr(imagePages), " pages) plus the runtime startup heap; it needs at least ", alStr(needPages), " pages"))
@@ -512,10 +514,15 @@ func xaBeWasmMemPlan(imagePages any, wasi any, imports any, mc any) any {
 }
 
 // Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-// nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+// nursery and the 135168-byte symbol table (0 when proven zero-heap & zero-syms).
 func xaBeWasmInitHeapPages(mc any) any {
-	nb := xaBeWasmMg(mc, "nursery")
-	return alDiv(alWrap((alWrap((func() any { if numberp(nb) { return nb }; return 4194304 }() + 135168)) + 65535)), 65536)
+	caps := alGet(mc, "caps")
+	if ((!(caps == nil)) && (alGet(caps, "uses-heap") == nil) && (alGet(caps, "uses-syms") == nil)) {
+		return 0
+	} else {
+		nb := xaBeWasmMg(mc, "nursery")
+		return alDiv(alWrap((alWrap((func() any { if numberp(nb) { return nb }; return 4194304 }() + 135168)) + 65535)), 65536)
+	}
 }
 
 // True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
@@ -1154,6 +1161,7 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	tailRev := xaBeWasmBuildTailRev(mod, refFinal)
 	rtdata := xaBeWasmFlattenLiveBlks(rtBlks, refFinal, nil)
 	rawKept := xaBeWasmFlattenLiveBlks(rawBlks, refFinal, nil)
+	ownKept := func() any { if alTruthy(alGet(mc3b, "mcu-nogc")) { return xaBeWasmShakeOwnData(owndata, refFinal, pairp(alGet(mc3b, "thunk-ord")), nil) }; return owndata }()
 	udata := func() any {
 		__th_1 := d7
 		__th_2 := xaEmitDataStrs(nth(2, jf), mod, __th_1)
@@ -1163,13 +1171,16 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 		__th_6 := reverse(__th_5)
 		return xaNormInsts(__th_6)
 	}()
-	dataRaw := xaAppendFast(rtdata, xaAppendFast(udata, owndata))
+	dataRaw := xaAppendFast(rtdata, xaAppendFast(udata, ownKept))
 	dd := xaBeWasmDedupLoop(dataRaw, 0, map[any]any{}, map[any]any{}, nil)
 	dataAll := alHead(dd)
 	daliases := alTail(dd)
 	base := xaBeWasmDataBase(mc3b)
 	p1 := xaBeWasmDataPass1(dataAll, base, map[any]any{})
-	ffiBase := xaBeWasmAlign(alHead(p1), 65536)
+	ffiBase := xaBeWasmAlign(
+		func() any { if alTruthy(alGet(mc3b, "mcu-nogc")) { return alWrap((alHead(p1) + 4096)) }; return alHead(p1) }(),
+		65536,
+	)
 	ffiLimit := (ffiBase + xaBeWasmFfiSize(mc3b))
 	mmapBase := ffiLimit
 	amap0 := xaBeWasmApplyAliases(mapKeys(daliases), daliases, alTail(p1))
@@ -3026,6 +3037,570 @@ func xaBeWasmLhMatchV128(ins any, ii any, bi any, isBody any, ivNm any, defs any
 				return nil
 			}
 		}
+	}
+}
+
+// True when scalar-only FFI type `ty` is an unboxed integer/bool (never calls `rt_ffi_box_f64` heap allocator).
+// local
+func xaBeWasmMcuIntTyP(ty any) any {
+	s := alStr(ty)
+	return (alEqual(s, "i64") ||
+		alEqual(s, "int") ||
+		alEqual(s, "u64") ||
+		alEqual(s, "i32") ||
+		alEqual(s, "u32") ||
+		alEqual(s, "bool"))
+}
+
+// True when every runtime FFI marshaler possibly called by `xa-be-wasm-gen-export-mcu` is itself proven `nogc` (zero heap allocation).
+func xaBeWasmMcuMarshalsNogcP(nogc any, mc any) any {
+	return (((xaBeWasmFnInfo("rt_ffi_i64_to_val", mc) == nil) ||
+			(!(alGet(nogc, "rt_ffi_i64_to_val") == nil))) &&
+		((xaBeWasmFnInfo("rt_ffi_u64_to_val", mc) == nil) ||
+			(!(alGet(nogc, "rt_ffi_u64_to_val") == nil))) &&
+		((xaBeWasmFnInfo("rt_ffi_bool_to_val", mc) == nil) ||
+			(!(alGet(nogc, "rt_ffi_bool_to_val") == nil))) &&
+		((xaBeWasmFnInfo("rt_ffi_val_to_i64", mc) == nil) ||
+			(!(alGet(nogc, "rt_ffi_val_to_i64") == nil))))
+}
+
+// True when export `d` has only non-allocating integer/bool params and scalar/void return.
+func xaBeWasmExpNogcIntP(d any) any {
+	rt := alStr(xaFfiExpRet(d))
+	return alAnd(
+		xaBeWasmMcuIntParamsOkP(xaFfiExpParams(d)),
+		func() any {
+			return alOr(alEqual(rt, "void"), func() any { return xaBeWasmMcuScalarTyP(rt) })
+		},
+	)
+}
+
+// local
+func xaBeWasmMcuIntParamsOkP(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if alTruthy(xaBeWasmMcuIntTyP(alTail(alHead(ps)))) {
+		return xaBeWasmMcuIntParamsOkP(alTail(ps))
+	} else {
+		return nil
+	}
+}
+
+// True when scalar-only FFI type `ty` needs no host-memory exchange pointer (`alien_wasm_alloc`).
+// local
+func xaBeWasmMcuScalarTyP(ty any) any {
+	s := alStr(ty)
+	return alOr(xaBeWasmMcuIntTyP(s), func() any { return (alEqual(s, "f64") || alEqual(s, "f32")) })
+}
+
+// True when every export parameter in `ps` is pure scalar (no `c-ptr`, `c-str`, `c-bytes`).
+// local
+func xaBeWasmMcuParamsOkP(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if alTruthy(xaBeWasmMcuScalarTyP(alTail(alHead(ps)))) {
+		return xaBeWasmMcuParamsOkP(alTail(ps))
+	} else {
+		return nil
+	}
+}
+
+// True when every export in `exps` uses only scalar params and scalar/void return.
+func xaBeWasmExpsScalarOnlyP(exps any) any {
+	if (exps == nil) {
+		return true
+	} else {
+		d := alHead(exps)
+		rt := alStr(xaFfiExpRet(d))
+		if (alTruthy(xaBeWasmMcuParamsOkP(xaFfiExpParams(d))) &&
+			(alEqual(rt, "void") || alTruthy(xaBeWasmMcuScalarTyP(rt)))) {
+			return xaBeWasmExpsScalarOnlyP(alTail(exps))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Verify all instructions `i..n-1` of a block never touch a TC slot >= 4096 nor `rt_wasm_ffi_*`.
+// local
+func xaBeWasmMcuInstsOkP(insts any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		if alEqual(op, "l.tc.addr") {
+			return nil
+		} else if (alEqual(op, "l.tc.load") || alEqual(op, "l.tc.store")) {
+			a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+			sinfo := func() any { if ((!(a0 == nil)) && alEq(xaAirVOpTag(a0), alSym("imm-sym"))) { return xaAirTcSlotInfo(alStr(xaAirVOpArg1(a0))) }; return nil }()
+			if (pairp(sinfo) &&
+				numberp(nth(0, sinfo)) &&
+				(nth(0, sinfo) >= 0) &&
+				(alWrap((nth(0, sinfo) + 8)) <= 4096)) {
+				return xaBeWasmMcuInstsOkP(insts, alWrap((i + 1)), n)
+			} else {
+				return nil
+			}
+		} else if ((alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) &&
+			alTruthy(func() any {
+				cn := xaAirVCalleeName(args)
+				return (stringp(cn) &&
+					(alEqual(cn, "rt_wasm_ffi_alloc") ||
+						alEqual(cn, "rt_wasm_ffi_free") ||
+						alEqual(cn, "rt_wasm_ffi_grow") ||
+						alEqual(cn, "rt_wasm_ffi_take")))
+			}())) {
+			return nil
+		} else {
+			return xaBeWasmMcuInstsOkP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Verify all blocks `bi..nb-1` of a function obey the compact 4 KiB TC & zero-FFI-alloc invariant.
+// local
+func xaBeWasmMcuBlksOkP(blks any, bi any, nb any) any {
+	if (bi >= nb) {
+		return true
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, bi))
+		if alTruthy(xaBeWasmMcuInstsOkP(insts, 0, xaAirVNinsts(insts))) {
+			return xaBeWasmMcuBlksOkP(blks, alWrap((bi + 1)), nb)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Verify every AIR-L function in `fns` never touches TC offset >= 4096 nor `rt_wasm_ffi_*`.
+func xaBeWasmFnsNoHighTcP(fns any) any {
+	if (fns == nil) {
+		return true
+	} else {
+		blks := xaAirFnBlocks(alHead(fns))
+		if alTruthy(xaBeWasmMcuBlksOkP(blks, 0, xaAirVNblks(blks))) {
+			return xaBeWasmFnsNoHighTcP(alTail(fns))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Pre-RT MCU candidate gate: explicit `--wasm-embedded` `--lib` module (keeps ordinary `--wasm-compact` FFI arena intact)
+// with zero heap/syms/arena/ffi-cleanup/imports and scalar-only exports.
+func xaBeWasmMcuCandP(td any, libP any, caps any, exps any, exts any, bcloFlbls any, ufns any) any {
+	wo := nth(8, td)
+	return alAnd(
+		libP,
+		func() any {
+			return alAnd(
+				pairp(exps),
+				func() any {
+					return alAnd(
+						(!(wo == nil)),
+						func() any {
+							return alAnd(
+								(!(alGet(wo, "compact") == nil)),
+								func() any {
+									return alAnd(
+										(!(alGet(wo, "no-eh") == nil)),
+										func() any {
+											return alAnd(
+												(!(alGet(wo, "no-simd") == nil)),
+												func() any {
+													return alAnd(
+														(!(alGet(wo, "no-tail-call") == nil)),
+														func() any {
+															return alAnd(
+																(!(alGet(wo, "strip") == nil)),
+																func() any {
+																	return alAnd(
+																		alEqual(alGet(wo, "min-pages"), 1),
+																		func() any {
+																			return alAnd(
+																				(alGet(wo, "stack-kib") == nil),
+																				func() any {
+																					return alAnd(
+																						(alGet(caps, "uses-heap") == nil),
+																						func() any {
+																							return alAnd(
+																								(alGet(caps, "uses-syms") == nil),
+																								func() any {
+																									return alAnd(
+																										(alGet(caps, "uses-arena") == nil),
+																										func() any {
+																											return alAnd(
+																												(alGet(caps, "uses-ffi-cleanup") == nil),
+																												func() any {
+																													return alAnd(
+																														(exts == nil),
+																														func() any {
+																															return alAnd(
+																																(bcloFlbls == nil),
+																																func() any {
+																																	return alAnd(xaBeWasmExpsScalarOnlyP(exps), func() any { return xaBeWasmFnsNoHighTcP(ufns) })
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+func xaBeWasmShadowLoMc(mc any) any {
+	if alTruthy(alGet(mc, "mcu-nogc")) {
+		return 8192
+	} else {
+		return xaBeWasmShadowLo()
+	}
+}
+
+// Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+func xaBeWasmShadowSoftMc(mc any) any {
+	if alTruthy(alGet(mc, "mcu-nogc")) {
+		return 12288
+	} else {
+		return xaBeWasmShadowSoft()
+	}
+}
+
+// Inline 61-bit fixnum tagging for scalar MCU export-c params (zero call on the hot path; exact `rt_ffi_*` slow path on overflow).
+// local
+func xaBeWasmMcuFfiInFast(i any, ty any, mc any, acc any) any {
+	s := alStr(ty)
+	if (alEqual(s, "i64") || alEqual(s, "int")) {
+		return xaBeWasmAsm(
+			acc,
+			lget(i),
+			i64(1152921504606846976),
+			op(124),
+			i64(61),
+			op(136),
+			op(80),
+			if_(126),
+			lget(i),
+			i64(3),
+			op(134),
+			else_(),
+			lget(i),
+			callFn("rt_ffi_i64_to_val", mc),
+			end(),
+		)
+	} else if alEqual(s, "u64") {
+		return xaBeWasmAsm(
+			acc,
+			lget(i),
+			i64(60),
+			op(136),
+			op(80),
+			if_(126),
+			lget(i),
+			i64(3),
+			op(134),
+			else_(),
+			lget(i),
+			callFn("rt_ffi_u64_to_val", mc),
+			end(),
+		)
+	} else if alEqual(s, "i32") {
+		return xaBeWasmAsm(acc, lget(i), op(172), i64(3), op(134))
+	} else if alEqual(s, "u32") {
+		return xaBeWasmAsm(acc, lget(i), op(173), i64(3), op(134))
+	} else {
+		return xaBeWasmFfiIn(ty, mc, xaObjWasmLocalGet(i, acc))
+	}
+}
+
+// Directly marshal scalar export-c params `i..` onto the Wasm operand stack (no shadow-stack frame, for nogc MCU exports).
+func xaBeWasmMcuExpParams(ps any, i any, mc any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		return xaBeWasmMcuExpParams(
+			alTail(ps),
+			alWrap((i + 1)),
+			mc,
+			xaBeWasmMcuFfiInFast(i, alTail(alHead(ps)), mc, acc),
+		)
+	}
+}
+
+// Inline fixnum return unboxing for `i64`/`int` MCU exports using scratch i64 local `rloc` (falls back to `rt_ffi_val_to_i64`).
+// local
+func xaBeWasmMcuFfiOutFast(ret any, rloc any, mc any, acc any) any {
+	s := alStr(ret)
+	if (alEqual(s, "i64") || alEqual(s, "int")) {
+		return xaBeWasmAsm(
+			acc,
+			ltee(rloc),
+			i64(7),
+			op(131),
+			op(80),
+			if_(126),
+			lget(rloc),
+			i64(3),
+			op(135),
+			else_(),
+			lget(rloc),
+			callFn("rt_ffi_val_to_i64", mc),
+			end(),
+		)
+	} else {
+		return xaBeWasmFfiOut(ret, mc, acc)
+	}
+}
+
+// Refresh bounds-check globals during `__wasm_rt_init` in 1-page MCU mode so hot exports skip `memory.size`.
+func xaBeWasmInitSyncMemlim(mc any, acc any) any {
+	if alTruthy(alGet(mc, "mcu-nogc")) {
+		return xaBeWasmAsm(acc, callFn("rt_wasm_sync_memlim", mc))
+	} else {
+		return acc
+	}
+}
+
+// Emit a compact zero-frame export-c wrapper for `mcu-nogc` + `--wasm-no-eh` when `afn` is `nogc`.
+// Uses a single cold-path branch for init/reset/lasterr-clear and inline 61-bit fixnum marshaling (zero runtime calls on hot path).
+func xaBeWasmGenExportMcu(csym any, pvts any, rvt any, ps any, info any, ret any, mc any) any {
+	rloc := xaListLen(pvts)
+	needRloc := func() any {
+		s := alStr(ret)
+		return (alEqual(s, "i64") || alEqual(s, "int"))
+	}()
+	call0 := xaObjWasmCall(nth(0, info), xaBeWasmMcuExpParams(ps, 0, mc, nil))
+	call := func() any { if (xaBeWasmInfoRvt(info) == nil) { return xaObjWasmI64Const(7, call0) }; return xaBeWasmConv(xaBeWasmInfoRvt(info), 126, xaBeWasmCallLegacy(info, call0)) }()
+	wo := alGet(mc, "wo")
+	fixed1P := ((!(wo == nil)) && alEqual(alGet(wo, "max-pages"), 1))
+	le := xaBeWasmLasterr(mc)
+	scr24 := (xaBeWasmScratch(mc) + 24)
+	a0 := xaBeWasmAsm(
+		nil,
+		gget(xaBeWasmGInited()),
+		i32(2),
+		op(115),
+		gget(xaBeWasmGAct()),
+		op(114),
+		i32(le),
+		mem(45, 0, 0),
+		op(114),
+		i32(scr24),
+		mem(40, 2, 0),
+		op(114),
+		if_(64),
+		gget(xaBeWasmGAct()),
+		if_(64),
+		callFn("rt_wasm_reset_state", mc),
+		end(),
+		i32(1),
+		gset(xaBeWasmGAct()),
+		gget(xaBeWasmGInited()),
+		i32(2),
+		op(71),
+		if_(64),
+		callFn("__wasm_rt_init", mc),
+		end(),
+		i32(le),
+		i32(0),
+		mem(58, 0, 0),
+		i32(scr24),
+		i32(0),
+		mem(54, 2, 0),
+		end(),
+		i32(1),
+		gset(xaBeWasmGAct()),
+	)
+	a1 := func() any { if alTruthy(fixed1P) { return a0 }; return xaBeWasmAsm(a0, callFn("rt_wasm_sync_memlim", mc)) }()
+	a2 := xaBeWasmAsm(a1, xaBeWasmAccAppend(call), xaBeWasmMcuFfiOutFast(ret, rloc, mc), xaBeWasmLeave())
+	return []any{
+		csym,
+		pvts,
+		func() any { if (rvt == nil) { return nil }; return []any{rvt} }(),
+		func() any { if alTruthy(needRloc) { return []any{126} }; return nil }(),
+		a2,
+	}
+}
+
+// Drop unreferenced large static buffers (`rt_wasm_crc32c_tab` 4 KiB, `rt_wasm_tail_argv` 8 KiB) from `owndata`.
+// local
+func xaBeWasmShakeOwnData(xs any, refFinal any, hasThunks any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		x := alHead(xs)
+		if (pairp(x) &&
+			(alHead(x) == 0) &&
+			alEqual(nth(1, x), "rt_wasm_crc32c_tab") &&
+			(!(alHas(refFinal, "rt_wasm_crc32c_tab"))) &&
+			pairp(alTail(xs))) {
+			return xaBeWasmShakeOwnData(alTail(alTail(xs)), refFinal, hasThunks, acc)
+		} else if (pairp(x) &&
+			(alHead(x) == 0) &&
+			alEqual(nth(1, x), "rt_wasm_tail_argv") &&
+			(!alTruthy(hasThunks)) &&
+			(!(alHas(refFinal, "rt_wasm_tail_argv"))) &&
+			pairp(alTail(xs))) {
+			return xaBeWasmShakeOwnData(alTail(alTail(xs)), refFinal, hasThunks, acc)
+		} else {
+			return xaBeWasmShakeOwnData(alTail(xs), refFinal, hasThunks, alCons(x, acc))
+		}
+	}
+}
+
+// Initialize the host FFI free-list extent header (omitted in 1-page zero-pointer-FFI MCU mode).
+func xaBeWasmInitFfiArena(mc any, acc any) any {
+	if alTruthy(alGet(mc, "mcu-nogc")) {
+		return acc
+	} else {
+		return xaBeWasmAsm(
+			acc,
+			xaBeWasmAddr32("rt_wasm_ffi_extent", 0),
+			xaBeWasmAddr64("rt_wasm_ffi_base", 0),
+			mem(55, 3, 0),
+			xaBeWasmAddr32("rt_wasm_ffi_base", 0),
+			xaBeWasmAddr64("rt_wasm_ffi_limit", 0),
+			mem(55, 3, 8),
+			xaBeWasmAddr32("rt_wasm_ffi_free_head", 0),
+			xaBeWasmAddr64("rt_wasm_ffi_base", 16),
+			mem(55, 3, 0),
+			xaBeWasmAddr32("rt_wasm_ffi_base", 16),
+			i64((xaBeWasmFfiSize(mc) - 16)),
+			mem(55, 3, 8),
+		)
+	}
+}
+
+// Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in MCU zero-GC mode).
+func xaBeWasmSaveState(sv any, mc any, acc any) any {
+	if alTruthy(alGet(mc, "mcu-nogc")) {
+		return xaBeWasmAsm(
+			acc,
+			gget(xaBeWasmGSsp()),
+			lset(sv),
+			gget(xaBeWasmGFp()),
+			lset(alWrap((sv + 1))),
+			i64(0),
+			lset(alWrap((sv + 2))),
+			i64(0),
+			lset(alWrap((sv + 3))),
+			i64(0),
+			lset(alWrap((sv + 4))),
+			gget(xaBeWasmGImpRec()),
+			lset(alWrap((sv + 5))),
+		)
+	} else {
+		return xaBeWasmAsm(
+			acc,
+			gget(xaBeWasmGSsp()),
+			lset(sv),
+			gget(xaBeWasmGFp()),
+			lset(alWrap((sv + 1))),
+			i32(xaBeWasmTcArenaDepth()),
+			mem(41, 3, 0),
+			lset(alWrap((sv + 2))),
+			i32(xaBeWasmTcFfiTop()),
+			mem(41, 3, 0),
+			lset(alWrap((sv + 3))),
+			i32(xaBeWasmTcCstrTop()),
+			mem(41, 3, 0),
+			lset(alWrap((sv + 4))),
+			gget(xaBeWasmGImpRec()),
+			lset(alWrap((sv + 5))),
+		)
+	}
+}
+
+// True when a Wasm module satisfies all MCU 1-page zero-heap / zero-FFI-arena constraints.
+// local
+func xaBeWasmMcuOkP(rtBuilt any, caps any, rfns any, ownFns any) any {
+	return alAnd(
+		nth(7, rtBuilt),
+		func() any {
+			return alAnd(
+				(alGet(caps, "uses-heap") == nil),
+				func() any {
+					return alAnd(
+						(alGet(caps, "uses-syms") == nil),
+						func() any {
+							return alAnd(
+								(alGet(caps, "uses-arena") == nil),
+								func() any {
+									return alAnd(
+										(alGet(caps, "uses-ffi-cleanup") == nil),
+										func() any {
+											return xaBeWasmFnsNoHighTcP(xaAppendFast(rfns, ownFns))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Build and verify the Wasm runtime, falling back cleanly to full non-MCU runtime if late MCU verification rejects.
+func xaBeWasmBuildRtChecked(td any, lmod2 any, cmod any, dataMap any, bcloFlbls any, bcloRefs0 any, exps any, exts any, caps0 any, libP any) any {
+	r0 := xaBeWasmBuildRtMode(
+		td,
+		lmod2,
+		cmod,
+		dataMap,
+		bcloFlbls,
+		bcloRefs0,
+		exps,
+		exts,
+		caps0,
+		libP,
+		true,
+	)
+	ok0 := xaBeWasmMcuOkP(r0, nth(5, r0), nth(0, r0), nth(1, r0))
+	if (alTruthy(nth(7, r0)) && (!alTruthy(ok0))) {
+		return alCons(xaBeWasmBuildRtMode(
+			td,
+			lmod2,
+			cmod,
+			dataMap,
+			bcloFlbls,
+			bcloRefs0,
+			exps,
+			exts,
+			caps0,
+			libP,
+			nil,
+		), nil)
+	} else {
+		return alCons(r0, ok0)
 	}
 }
 

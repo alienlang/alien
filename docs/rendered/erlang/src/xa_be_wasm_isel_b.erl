@@ -485,8 +485,8 @@ xa_be_wasm_pro(Fx, Mc, Acc) ->
                             end;
                             false -> Ta = maps:get("ta", Fx, nil),
                             Lim = case al_truthy(Ng) of
-                                true -> xa_be_wasm_shadow_lo();
-                                false -> xa_be_wasm_shadow_soft()
+                                true -> xa_be_wasm_shadow_lo_mc(Mc);
+                                false -> xa_be_wasm_shadow_soft_mc(Mc)
                             end,
                             Err = xa_be_wasm_fidx(
                                 case al_truthy(Ng) of

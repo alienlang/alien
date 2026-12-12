@@ -2647,7 +2647,7 @@ pub fn xa_be_wasm_host_enter(fx: Val, mc: Val, acc: Val) -> Val {
         i64(xa_be_wasm_host_rec_size()),
         op(125),
         ltee(ta),
-        i64(xa_be_wasm_shadow_soft()),
+        i64(xa_be_wasm_shadow_soft_mc(mc)),
         op(83),
         trap_if("rt_sb_stack_err", mc),
         lget(ta),

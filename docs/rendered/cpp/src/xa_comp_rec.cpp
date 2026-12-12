@@ -6750,7 +6750,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto fns1b = xa_air_opt_l_inline_ro_loop_fns(fns1);
   const auto fns2 = xa_air_ipa_svnm_promote_x64(fns1b);
   const auto ro_fns = xa_air_pwf_ro_fns(fns2, AlMap{});
-  return xa_air_ptw_post_fns_ro(fns2, ro_fns, nullptr);
+  return xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(fns2, ro_fns, nullptr));
 }
 
 [[nodiscard]] AlVal xa_air_ptw_post_fns_ro(auto fns, auto ro_fns, auto acc) {

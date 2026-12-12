@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 109 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 111 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3606,11 +3606,65 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
+/// Count total non-f64 (GPR) parameters in `params`.
+// local
+[[nodiscard]] AlVal xa_be_x64_leaf_cnt_gpr(auto params, auto n) {
+  if (al_is_null(params)) {
+    return n;
+  } else {
+    return xa_be_x64_leaf_cnt_gpr(
+      al_tail(params),
+      al_if(al_equal(xa_be_x64_param_fty(al_head(params)), "f64"), [&]() { return n; }, [&]() { return al_fx_add(n, int64_t{1}); })
+    );
+  }
+}
+
+/// Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
+/// (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
+// local
+[[nodiscard]] AlVal xa_be_x64_leaf_chk_i64_or_loop(auto params, auto gi, auto seen_i64, auto acc) {
+  if (al_is_null(params)) {
+    if (al_truthy(seen_i64)) {
+      return al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{0}), al_cons(al_list(int64_t{35}, int64_t{0}, int64_t{61}), acc));
+    } else {
+      return acc;
+    }
+  } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
+    if (al_equal(fty, "f64")) {
+      return xa_be_x64_leaf_chk_i64_or_loop(al_tail(params), gi, seen_i64, acc);
+    } else {
+      const auto reg = al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}));
+      if (al_equal(fty, "i64") || al_equal(fty, "int")) {
+        const auto a1 = al_if(al_truthy(seen_i64), [&]() { return al_cons(al_list(int64_t{25}, int64_t{0}, int64_t{9}), al_cons(al_list(int64_t{148}, int64_t{9}, reg, int64_t{10}, int64_t{0}, int64_t{0}), acc)); }, [&]() { return al_cons(al_list(int64_t{148}, int64_t{0}, reg, int64_t{10}, int64_t{0}, int64_t{0}), acc); });
+        return xa_be_x64_leaf_chk_i64_or_loop(al_tail(params), al_fx_add(gi, int64_t{1}), true, a1);
+      } else if (al_equal(fty, "u64") || al_equal(fty, "c-ptr")) {
+        const auto a1 = al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{9}), al_cons(al_list(int64_t{35}, int64_t{9}, int64_t{60}), al_cons(al_list(int64_t{1}, int64_t{9}, reg), acc)));
+        return xa_be_x64_leaf_chk_i64_or_loop(al_tail(params), al_fx_add(gi, int64_t{1}), seen_i64, a1);
+      } else {
+        return xa_be_x64_leaf_chk_i64_or_loop(
+          al_tail(params),
+          al_fx_add(gi, int64_t{1}),
+          seen_i64,
+          acc
+        );
+      }
+    }
+  }
+}
+
 /// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 [[nodiscard]] AlVal xa_be_x64_leaf_chk_args_td(auto params, auto win64_p, auto acc) {
-  const auto use_bias = (xa_be_x64_leaf_cnt_i64(params, int64_t{0}) >= int64_t{2});
+  const auto ni64 = xa_be_x64_leaf_cnt_i64(params, int64_t{0});
+  const auto use_bias = (ni64 >= int64_t{2});
   const auto a0 = al_if(al_truthy(use_bias), [&]() { return al_cons(al_list(int64_t{4}, int64_t{10}, int64_t{1152921504606846976LL}), acc); }, [&]() { return acc; });
-  return xa_be_x64_leaf_chk_loop_td(params, int64_t{0}, int64_t{0}, win64_p, use_bias, a0);
+  if (al_truthy(use_bias) &&
+    (!al_truthy(win64_p)) &&
+    (xa_be_x64_leaf_cnt_gpr(params, int64_t{0}) <= int64_t{5})) {
+    return xa_be_x64_leaf_chk_i64_or_loop(params, int64_t{0}, nullptr, a0);
+  } else {
+    return xa_be_x64_leaf_chk_loop_td(params, int64_t{0}, int64_t{0}, win64_p, use_bias, a0);
+  }
 }
 
 /// Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so

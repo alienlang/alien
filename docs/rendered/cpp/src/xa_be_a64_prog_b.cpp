@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 155 fns, 0 structs | 9 effectful]
+// [Alien pure view (cpp) | 156 fns, 0 structs | 9 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5634,9 +5634,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Keep the ordinary trampoline unless both independent proofs pass. Only
-/// --lib object callers supply an index; static callbacks never use this path.
-[[nodiscard]] AlVal xa_be_a64_leaf_tramp(auto d, auto flbl, auto idx, auto general) {
+/// Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx, or nil.
+[[nodiscard]] AlVal xa_be_a64_leaf_clone_try(auto d, auto flbl, auto idx) {
   const auto hit = al_if(al_is_null(idx), [&]() { return nullptr; }, [&]() { return al_get(idx, flbl); });
   const auto c_sym = xa_ffi_exp_c_sym(d);
   const auto ps = xa_ffi_exp_params(d);
@@ -5646,37 +5645,42 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_is_pair(hit),
     [&]() -> AlVal {
       return al_and(
-        al_equal(al_head(general), al_list(al_sym("lbl"), c_sym)),
+        xa_be_a64_leaf_sig_ok_p(ps, rt, int64_t{0}),
         [&]() -> AlVal {
-          return al_and(
-            xa_be_a64_leaf_sig_ok_p(ps, rt, int64_t{0}),
-            [&]() -> AlVal {
-              return al_equal(al_string_downcase(al_str(xa_air_fn_name(al_head(hit)))), al_string_downcase(al_str(xa_ffi_exp_alien_fn(d))));
-            }
-          );
+          return al_equal(al_string_downcase(al_str(xa_air_fn_name(al_head(hit)))), al_string_downcase(al_str(xa_ffi_exp_alien_fn(d))));
         }
       );
     }
   );
-  const auto clone = [&]() -> AlVal {
-    if (!al_truthy(ok_hdr)) {
+  if (!al_truthy(ok_hdr)) {
+    return nullptr;
+  } else if (al_truthy(has_f64)) {
+    const auto lfn = xa_be_leaf_unbox_air(al_head(hit), ps, rt);
+    if (al_is_null(lfn)) {
       return nullptr;
-    } else if (al_truthy(has_f64)) {
-      const auto lfn = xa_be_leaf_unbox_air(al_head(hit), ps, rt);
-      if (al_is_null(lfn)) {
-        return nullptr;
-      } else {
-        return xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt);
-      }
-    } else if (al_truthy(xa_be_x64_leaf_air_ok_p(al_head(hit), ps, rt))) {
-      return xa_be_a64_leaf_clone(
-        al_tail(hit),
-        flbl,
-        c_sym,
-        xa_be_a64_leaf_fix_regs(ps, int64_t{0}, nullptr),
-        xa_list_len(ps),
-        rt
-      );
+    } else {
+      return xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt);
+    }
+  } else if (al_truthy(xa_be_x64_leaf_air_ok_p(al_head(hit), ps, rt))) {
+    return xa_be_a64_leaf_clone(
+      al_tail(hit),
+      flbl,
+      c_sym,
+      xa_be_a64_leaf_fix_regs(ps, int64_t{0}, nullptr),
+      xa_list_len(ps),
+      rt
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// Keep the ordinary trampoline unless both independent proofs pass.
+[[nodiscard]] AlVal xa_be_a64_leaf_tramp(auto d, auto flbl, auto idx, auto general) {
+  const auto clone = [&]() -> AlVal {
+    if (al_is_pair(general) &&
+      al_equal(al_head(general), al_list(al_sym("lbl"), xa_ffi_exp_c_sym(d)))) {
+      return xa_be_a64_leaf_clone_try(d, flbl, idx);
     } else {
       return nullptr;
     }
@@ -5684,7 +5688,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   if (al_is_null(clone)) {
     return general;
   } else {
-    return xa_be_a64_leaf_entry(c_sym, ps, clone, general);
+    return xa_be_a64_leaf_entry(xa_ffi_exp_c_sym(d), xa_ffi_exp_params(d), clone, general);
   }
 }
 

@@ -5675,7 +5675,7 @@ fun xaAirRaLxRelocFixed(fi: Long, rs: Any?, s: Long, cx: Any?, active: Any?, pm:
         return null
     } else {
         val v = ent.second.second
-        if (v[2] < 0L ||
+        if (v[2] <= 0L ||
             v[6] != null ||
             xaAirRaIvEin(v) != null ||
             xaAirRaIvEout(v) != null ||

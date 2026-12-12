@@ -2825,7 +2825,7 @@ xa_be_wasm_host_enter(Fx, Mc, Acc) ->
         i64(xa_be_wasm_host_rec_size()),
         op(125),
         ltee(Ta),
-        i64(xa_be_wasm_shadow_soft()),
+        i64(xa_be_wasm_shadow_soft_mc(Mc)),
         op(83),
         trap_if("rt_sb_stack_err", Mc),
         lget(Ta),

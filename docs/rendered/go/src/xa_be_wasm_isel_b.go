@@ -561,7 +561,7 @@ func xaBeWasmPro(fx any, mc any, acc any) any {
 			}
 		} else {
 			ta := alGet(fx, "ta")
-			lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
+			lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLoMc(mc) }; return xaBeWasmShadowSoftMc(mc) }()
 			err := xaBeWasmFidx(
 				func() any { if alTruthy(ng) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }(),
 				mc,
