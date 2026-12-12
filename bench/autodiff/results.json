@@ -1,0 +1,56 @@
+{
+  "suite": "autodiff",
+  "cpu": "40",
+  "rounds": 5,
+  "versions": {
+    "Alien": "native -O2 --strict-types --caps io",
+    "C": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "Rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "Go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "Node": "v24.19.0",
+    "Python": "3.14.10"
+  },
+  "flags": {
+    "Alien": "-O2 --strict-types --caps io --lib-dir lib",
+    "C": "-std=c11 -O3 -march=native -ffp-contract=off -Wall -Wextra -Werror -lm",
+    "Rust": "--edition=2021 -O -C target-cpu=native",
+    "Go": "CGO_ENABLED=0",
+    "Node": "V8 typed arrays",
+    "Python/NumPy": "NumPy"
+  },
+  "workloads": {
+    "gradient": {
+      "checksum": "-650304968720",
+      "median_ms": {
+        "Alien": 123.742603,
+        "C": 8.370069,
+        "Rust": 7.020687,
+        "Go": 7.897558,
+        "Node": 21.499871,
+        "Python/NumPy": 22.639967
+      }
+    },
+    "hessian": {
+      "checksum": "1158122900",
+      "median_ms": {
+        "Alien": 1.691938,
+        "C": 1.191615,
+        "Rust": 1.474651,
+        "Go": 1.661644,
+        "Node": 43.436719,
+        "Python/NumPy": 53.133177
+      }
+    },
+    "fit": {
+      "checksum": "40455000",
+      "median_ms": {
+        "Alien": 37.02496,
+        "C": 9.462676,
+        "Rust": 7.608353,
+        "Go": 29.251868,
+        "Node": 103.577863,
+        "Python/NumPy": 89.822662
+      }
+    }
+  }
+}

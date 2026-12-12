@@ -1,0 +1,85 @@
+{
+  "suite": "ann",
+  "cpu_1c": "40",
+  "cpu_8c": "40-47",
+  "rounds": 3,
+  "sanitizers": true,
+  "versions": {
+    "Alien": "native -O2 --strict-types",
+    "C": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "Rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "Go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "Node": "v24.19.0",
+    "Python": "3.14.10"
+  },
+  "flags": {
+    "Alien": "-O2 --strict-types --lib-dir lib",
+    "C": "-std=c11 -O3 -march=native -Wall -Wextra -pthread -lm",
+    "Rust": "--edition=2021 -O -C target-cpu=native",
+    "Go": "CGO_ENABLED=0",
+    "Node": "V8 typed arrays",
+    "Python/NumPy": "NumPy OpenBLAS"
+  },
+  "workloads": {
+    "hnsw_build": {
+      "label": "HNSW build (10k x 128d, M=16, efC=128)",
+      "check": "recall>=0.96",
+      "median_ms": {
+        "Alien": 499.62,
+        "C": 633.51,
+        "Rust": 564.64,
+        "Go": 1192.22,
+        "Node": 2075.92,
+        "Python/NumPy": 23107.13
+      }
+    },
+    "hnsw_query": {
+      "label": "HNSW query (1,000 top-10, efS=64)",
+      "check": "recall=0.9938",
+      "median_ms": {
+        "Alien": 31.10,
+        "C": 44.27,
+        "Rust": 40.55,
+        "Go": 85.41,
+        "Node": 158.87,
+        "Python/NumPy": 877.44
+      }
+    },
+    "pq16_adc": {
+      "label": "PQ-16 ADC scan (50k x 128d, 200 queries)",
+      "checksum": "3718295226",
+      "median_ms": {
+        "Alien": 45.93,
+        "C": 50.53,
+        "Rust": 64.04,
+        "Go": 66.92,
+        "Node": 249.08,
+        "Python/NumPy": 1339.67
+      }
+    },
+    "exact_1c": {
+      "label": "Exact L2 top-10 (10k x 128d, 200q, 1c)",
+      "checksum": "1702593292",
+      "median_ms": {
+        "Alien": 28.32,
+        "C": 22.91,
+        "Rust": 22.88,
+        "Go": 117.40,
+        "Node": 316.57,
+        "Python/NumPy": 46.85
+      }
+    },
+    "exact_8c": {
+      "label": "Exact L2 top-10 (10k x 128d, 200q, 8c)",
+      "checksum": "1702593292",
+      "median_ms": {
+        "Alien": 7.16,
+        "C": 5.44,
+        "Rust": 5.70,
+        "Go": 29.85,
+        "Node": 171.18,
+        "Python/NumPy": 49.58
+      }
+    }
+  }
+}
