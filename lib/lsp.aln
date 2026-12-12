@@ -274,31 +274,43 @@
     (let ((n (len s)))
       (if (fx= (scan/scan-plain s 0 n) n) (cat "\"" s "\"") (cat-rev (cons "\"" (jq-loop s 0 n (list "\"") 0))))))
 
-  ;; Appends the serialization of j to the reversed fragment list acc.
-  (def- jenc ((j Json) (acc (list str))) -> (list str)
-    (match j
-      ((JNull) (cons "null" acc))
-      ((JBool b) (cons (if b "true" "false") acc))
-      ((JInt n) (cons (str n) acc))
-      ((JNum raw) (cons raw acc))
-      ((JStr s) (cons (json-quote s) acc))
-      ((JArr xs) (cons "]" (jenc-items xs (cons "[" acc) t)))
-      ((JObj kvs) (cons "}" (jenc-members kvs (cons "{" acc) t)))))
+  ;; Worklist frame for O(1)-stack JSON serialization on Wasm32 --wasm-no-tail-call.
+  (data JEncStep
+    (JEVal (j Json))
+    (JEArr (xs (list Json)) (first bool))
+    (JEObj (kvs (list (pair str Json))) (first bool))
+    (JELit (s str)))
 
-  ;; Appends comma-separated array items.
-  (def- jenc-items ((xs (list Json)) (acc (list str)) (first bool)) -> (list str)
-    (if (null xs) acc (jenc-items (cdr xs) (jenc (car xs) (if first acc (cons "," acc))) nil)))
-
-  ;; Appends comma-separated object members in order.
-  (def- jenc-members ((kvs (list (pair str Json))) (acc (list str)) (first bool)) -> (list str)
-    (if (null kvs)
+  ;; Drains JSON encoding frames onto the reversed fragment list acc in O(1) call stack.
+  (def- jenc-work ((stk (list JEncStep)) (acc (list str))) -> (list str)
+    (if (null stk)
       acc
-      (let ((kv (car kvs)))
-        (jenc-members (cdr kvs) (jenc (cdr kv) (cons ":" (cons (json-quote (car kv)) (if first acc (cons "," acc))))) nil))))
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((JELit s) (jenc-work rest (cons s acc)))
+          ((JEVal j)
+           (match j
+             ((JNull) (jenc-work rest (cons "null" acc)))
+             ((JBool b) (jenc-work rest (cons (if b "true" "false") acc)))
+             ((JInt n) (jenc-work rest (cons (str n) acc)))
+             ((JNum raw) (jenc-work rest (cons raw acc)))
+             ((JStr s) (jenc-work rest (cons (json-quote s) acc)))
+             ((JArr xs) (jenc-work (cons (JEArr xs t) (cons (JELit "]") rest)) (cons "[" acc)))
+             ((JObj kvs) (jenc-work (cons (JEObj kvs t) (cons (JELit "}") rest)) (cons "{" acc)))))
+          ((JEArr xs first)
+           (if (null xs)
+             (jenc-work rest acc)
+             (jenc-work (cons (JEVal (car xs)) (cons (JEArr (cdr xs) nil) rest)) (if first acc (cons "," acc)))))
+          ((JEObj kvs first)
+           (if (null kvs)
+             (jenc-work rest acc)
+             (let ((kv (car kvs)))
+               (jenc-work (cons (JEVal (cdr kv)) (cons (JEObj (cdr kvs) nil) rest))
+                 (cons ":" (cons (json-quote (car kv)) (if first acc (cons "," acc))))))))))))
 
-  ;; Serializes a JSON value on one line.
+  ;; Serializes a JSON value on one line in O(1) call stack.
   (def json-encode ((j Json)) -> str
-    (cat-rev (jenc j nil)))
+    (cat-rev (jenc-work (list (JEVal j)) nil)))
 
   ;; First member value named k in an object's member list.
   (def- assoc-json ((kvs (list (pair str Json))) (k str)) -> (r/Option Json)

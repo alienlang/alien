@@ -7,6 +7,8 @@
 ;;; bench/mini_alien.aln and lib/result.aln passed with --file-arg.
 
 (import lsp :as lsp)
+(import lsp_sx :as sx)
+(import lsp_util :as lu)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------
@@ -1057,11 +1059,41 @@
                  (lsp/pos-to-offset s ls 1 1152921504606846975 8)))))
 
 ;; Pure suite entry.
+;; Wraps j in d nested JArr layers for O(1)-stack json-encode verification.
+(def- wrap-jarr-n ((j lsp/Json) (d i64)) -> lsp/Json
+  (if (fx<= d 0) j (wrap-jarr-n (lsp/JArr (list j)) (fx- d 1))))
+
+;; Repeats string s n times into sb.
+(def- rep-lsp-s ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-lsp-s s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Regression: O(1)-stack json-encode (4000-deep JArr), lsp_sx 255-deep binder walks, and lsp_util 61-bit wrap guards.
+(def- test-o1-stack-and-wrap-guards () -> bool
+  (let* ((mx 1152921504606846975)
+         (enc (lsp/json-encode (wrap-jarr-n (lsp/JInt 1) 4000)))
+         (src (cat (rep-lsp-s "(let ((x 1)) " 255 (strbuf-new 4000)) "x" (rep-lsp-s ")" 255 (strbuf-new 300))))
+         (forms (lsp/rd-forms (lsp/read-source src)))
+         (cx (lambda ((_s str)) -> bool nil))
+         (off (fx* 255 13))
+         (f0 (car forms))
+         (lb (sx/local-binder f0 cx "x" off 0 (sx/lb-none)))
+         (ls (sx/locals-at f0 cx off 0 nil))
+         (fb (sx/forms-binders forms cx "x" (list off) (lambda ((o i64)) -> i64 o))))
+    (and (check "jenc 4000-deep JArr O(1) stack" (fx= (len enc) 8001))
+         (check "lsp_sx 255-deep local-binder/locals-at/forms-binders"
+           (and (sx/lb-found lb) (fx= (len ls) 255) (fx= (len fb) 1) (sx/lb-found (car fb))))
+         (check "lsp_util clen-at-p/ctype-at-p 61-bit wrap guard"
+           (and (not (lu/clen-at-p "Content-Length: 0" mx))
+                (not (lu/ctype-at-p "Content-Type: utf-8" mx))))
+         (check-eq "lsp_util splice-bounded invalid/wrapped bounds"
+           "hello" (lu/splice-bounded "hello" mx (fx- 0 mx) "x")))))
+
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
            (test-audit-framing-edge) (test-audit-r357-hardening) (test-wasm-stack-and-utf8-overflow)
+           (test-o1-stack-and-wrap-guards)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))

@@ -646,6 +646,14 @@
          (match (md/md-to-html inlines) ((r/Ok h) (fx> (len h) 40000)) ((r/Err _) nil))
          (match (md/md-to-html-opts q128 o128) ((r/Ok h) (fx> (len h) 3000)) ((r/Err _) nil))
          (match (md/md-to-html-opts l128 o128) ((r/Ok h) (fx> (len h) 2000)) ((r/Err _) nil))
+         ;; Deeply nested list (depth 120 <= 128) must not double-count list depth in md-plain-text or md-extract-headings.
+         (match (md/md-parse-opts (cat (rep-md-s "- " 120 (strbuf-new 256)) "# hi\n") o128)
+           ((r/Ok blks)
+            (let ((hs (md/md-extract-headings blks)))
+              (and (equal (md/md-plain-text blks) "hi")
+                   (fx= (len hs) 1)
+                   (equal (md/mdheadinginfo-id (car hs)) "hi"))))
+           ((r/Err _) nil))
          (check-err (md/md-to-html-opts "ok" o129) "invalid max-depth" "max-depth 129 rejected cleanly"))))
 
 (def main () -> str

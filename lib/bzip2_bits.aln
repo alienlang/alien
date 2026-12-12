@@ -16,11 +16,12 @@
              (chunk (fxand (fxshr (byte s q) (fx- left take)) (fx- (fxshl 1 take) 1))))
         (read-loop s (fx+ p take) (fx- n take) (fxor (fxshl acc take) chunk)))))
 
-  ;; Bounds-checks the whole bit slice once before shifting out bytes.
+  ;; Bounds-checks the whole bit slice once without 61-bit wraparound before shifting out bytes.
   (def read-bits ((s str) (p i64) (n i64)) -> i64
-    (cond ((fx= n 0) 0)
-          ((or (fx< p 0) (fx< n 0) (fx> (fx+ p n) (fxshl (len s) 3))) -1)
-          (t (read-loop s p n 0))))
+    (let ((tot (fxshl (len s) 3)))
+      (cond ((fx= n 0) 0)
+            ((or (fx< p 0) (fx< n 0) (fx> n 60) (fx> p tot) (fx> n (fx- tot p))) -1)
+            (t (read-loop s p n 0)))))
 
   ;; Reflected polynomial is 0x04C11DB7, evaluated MSB-first as Bzip2 specifies.
   (def- crc-entry ((v i64) (k i64)) -> i64

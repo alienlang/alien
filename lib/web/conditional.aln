@@ -18,7 +18,7 @@
   ;; Format the unsigned hash with exact arithmetic even above the fixnum range.
   (def- hex16 ((n int) (left i64) (acc str)) -> str
     (if (fx= left 0) acc
-      (let ((i (mod n 16)))
+      (let* ((m (mod n 16)) (i (if (fixnump m) m 0)))
         (hex16 (/ n 16) (fx- left 1) (cat (sub "0123456789abcdef" i (fx+ i 1)) acc)))))
 
   ;; Fast weak validator for content no adversary controls; never use as a write pin.
