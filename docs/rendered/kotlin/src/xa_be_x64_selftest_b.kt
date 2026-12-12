@@ -1491,7 +1491,8 @@ private fun xaBeX64TrampRestTcOpt(tcOffs: Any?, baseOff: Any?, outP: Any?, acc: 
     }
 }
 
-// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). Every arm (the `tc-r15` export and
+// callback entry included) clears ffi-last-err through `xa-be-x64-tramp-clear-err-onto`, keeping rt_lib_err_active balanced.
 fun xaBeX64TrampSysvEntryOntoOpt(cSym: Any?, tcOffs: Any?, baseOff: Any?, tcR15P: Any?, outP: Any?, acc: Any?): Any? {
     val lCatchR = ".Ltramp_catr_" + cSym
     if (tcR15P != null) {
@@ -1506,7 +1507,7 @@ fun xaBeX64TrampSysvEntryOntoOpt(cSym: Any?, tcOffs: Any?, baseOff: Any?, tcR15P
         val __th_4 = Pair(listOf(150L, 320L, 3L), __th_3)
         val __th_5 = Pair(listOf(150L, 200L, 0L), __th_4)
         val __th_6 = Pair(listOf(150L, 224L, 0L), __th_5)
-        val __th_7 = Pair(listOf(150L, 70048L, 0L), __th_6)
+        val __th_7 = xaBeX64TrampClearErrOnto(".Ltramp_clr15i_" + cSym, __th_6)
         val __th_8 = Pair(listOf(71L, 344L, 5L), __th_7)
         val __th_9 = Pair(listOf(71L, 352L, 4L), __th_8)
         val __th_10 = Pair(listOf(15L, 11L, lCatchR), __th_9)
@@ -1580,7 +1581,8 @@ fun xaBeX64TrampSysvEntryOnto(cSym: Any?, tcOffs: Any?, baseOff: Any?, tcR15P: A
     return xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, null, acc)
 }
 
-// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). Every arm (the
+// `tc-r15` export and callback exit included) clears ffi-last-err through the balanced `xa-be-x64-tramp-clear-err-onto`.
 fun xaBeX64TrampSysvExitOntoOpt(cSym: Any?, tcOffs: Any?, baseOff: Any?, outerOff: Any?, nparams: Any?, tcR15P: Any?, outP: Any?, acc: Any?): Any? {
     val lClnR = ".Ltramp_clnr_" + cSym
     if (tcR15P != null) {
@@ -1594,7 +1596,7 @@ fun xaBeX64TrampSysvExitOntoOpt(cSym: Any?, tcOffs: Any?, baseOff: Any?, outerOf
             Pair(listOf(0L, lClnR), __th_6)
         }
         val __th_2 = xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1)
-        val __th_3 = Pair(listOf(150L, 70048L, 0L), __th_2)
+        val __th_3 = xaBeX64TrampClearErrOnto(".Ltramp_clr15x_" + cSym, __th_2)
         val __th_4 = Pair(listOf(71L, 70016L, 12L), __th_3)
         val __th_5 = Pair(listOf(71L, 70024L, 13L), __th_4)
         val __th_6 = Pair(listOf(70L, 11L, 70040L), __th_5)
@@ -1999,6 +2001,7 @@ fun xaBeX64TrampCatchBarrierOnto(cSym: Any?, acc: Any?): Any? {
 // Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
 // inline (r10/r11 scratch, flags clobbered) as rt_ffi_clear_last_err does, with no call or extra runtime root: the
 // count then equals the number of TCs holding an unread alien_last_error, which the TC-free leaf entry guard needs.
+// Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
 fun xaBeX64TrampClearErrOnto(lSkip: Any?, acc: Any?): Any? {
     val __th_1 = acc
     val __th_2 = Pair(listOf(70L, 11L, 70048L), __th_1)
@@ -2089,14 +2092,14 @@ fun xaBeX64PeepSextSelftest(): Any? {
             listOf(21L)
         )
     )
-    if (!(xaBeX64StHasOpP(p1, 145L) != null) &&
-        !(xaBeX64StHasOpP(p2, 145L) != null) &&
-        !(xaBeX64StHasOpP(p3, 145L) != null) &&
-        xaBeX64StHasOpP(n1, 145L) != null &&
-        xaBeX64StHasOpP(n2, 145L) != null &&
-        xaBeX64StHasOpP(n3, 145L) != null &&
-        xaBeX64StHasOpP(n4, 145L) != null &&
-        xaBeX64StHasOpP(n5, 145L) != null) {
+    if (!((xaBeX64StHasOpP(p1, 145L)) != null) &&
+        !((xaBeX64StHasOpP(p2, 145L)) != null) &&
+        !((xaBeX64StHasOpP(p3, 145L)) != null) &&
+        (xaBeX64StHasOpP(n1, 145L)) != null &&
+        (xaBeX64StHasOpP(n2, 145L)) != null &&
+        (xaBeX64StHasOpP(n3, 145L)) != null &&
+        (xaBeX64StHasOpP(n4, 145L)) != null &&
+        (xaBeX64StHasOpP(n5, 145L)) != null) {
         return true
     } else {
         error("x64 selftest: dead movs{b,w,l}q peephole regression")
@@ -2213,14 +2216,14 @@ fun xaBeX64PeepCtzSelftest(): Any? {
             listOf(21L)
         )
     )
-    if (!(xaBeX64StHasOpP(p1, 76L) != null) &&
-        !(xaBeX64StHasOpP(p2, 76L) != null) &&
-        !(xaBeX64StHasOpP(p3, 76L) != null) &&
-        xaBeX64StHasOpP(n1, 76L) != null &&
-        xaBeX64StHasOpP(n2, 76L) != null &&
-        xaBeX64StHasOpP(n3, 76L) != null &&
-        xaBeX64StHasOpP(n4, 76L) != null &&
-        xaBeX64StHasOpP(n5, 76L) != null) {
+    if (!((xaBeX64StHasOpP(p1, 76L)) != null) &&
+        !((xaBeX64StHasOpP(p2, 76L)) != null) &&
+        !((xaBeX64StHasOpP(p3, 76L)) != null) &&
+        (xaBeX64StHasOpP(n1, 76L)) != null &&
+        (xaBeX64StHasOpP(n2, 76L)) != null &&
+        (xaBeX64StHasOpP(n3, 76L)) != null &&
+        (xaBeX64StHasOpP(n4, 76L)) != null &&
+        (xaBeX64StHasOpP(n5, 76L)) != null) {
         return true
     } else {
         error("x64 selftest: non-zero bsf/bsr cmove peephole regression")
@@ -2267,18 +2270,18 @@ fun xaBeX64RotateSelftest(): Any? {
         xaBeX64StRor64Cnts(nth(2L, fi), null) == listOf(57L) &&
         xaBeX64StRor64Cnts(nth(0L, ai), null) == listOf(33L) &&
         xaBeX64StRor64Cnts(nth(2L, ai), null) == listOf(57L) &&
-        !(xaBeX64StHasOpP(nth(0L, fi), 34L) != null) &&
-        !(xaBeX64StHasOpP(nth(0L, fi), 35L) != null) &&
-        !(xaBeX64StHasOpP(nth(1L, fi), 34L) != null) &&
-        !(xaBeX64StHasOpP(nth(1L, fi), 35L) != null) &&
+        !((xaBeX64StHasOpP(nth(0L, fi), 34L)) != null) &&
+        !((xaBeX64StHasOpP(nth(0L, fi), 35L)) != null) &&
+        !((xaBeX64StHasOpP(nth(1L, fi), 34L)) != null) &&
+        !((xaBeX64StHasOpP(nth(1L, fi), 35L)) != null) &&
         (xaBeX64StRor64Cnts(nth(3L, fi), null)) == null &&
-        xaBeX64StHasOpP(nth(3L, fi), 35L) != null &&
+        (xaBeX64StHasOpP(nth(3L, fi), 35L)) != null &&
         (xaBeX64StRor64Cnts(nth(4L, fi), null)) == null &&
-        xaBeX64StHasOpP(nth(4L, fi), 35L) != null &&
+        (xaBeX64StHasOpP(nth(4L, fi), 35L)) != null &&
         (xaBeX64StRor64Cnts(nth(5L, fi), null)) == null &&
-        xaBeX64StHasOpP(nth(5L, fi), 35L) != null &&
+        (xaBeX64StHasOpP(nth(5L, fi), 35L)) != null &&
         (xaBeX64StRor64Cnts(nth(6L, fi), null)) == null &&
-        xaBeX64StHasOpP(nth(6L, fi), 36L) != null &&
+        (xaBeX64StHasOpP(nth(6L, fi), 36L)) != null &&
         (xaBeX64StRor64Cnts(nth(7L, fi), null)) == null &&
         (xaBeX64StRor64Cnts(nth(8L, fi), null)) == null &&
         (xaBeX64StRor64Cnts(nth(9L, fi), null)) == null &&
@@ -2401,16 +2404,16 @@ fun xaBeX64MmioSelftest(): Any? {
     val leg = if (fi == null) null else nth(3L, fi)
     if (!(xaAirErrP(full) != null) &&
         !(xaAirErrP(fast) != null) &&
-        xaBeX64StHasOpP(rw32, 136L) != null &&
-        xaBeX64StHasOpP(rw32, 135L) != null &&
-        !(xaBeX64StHasOpP(rw32, 73L) != null) &&
+        (xaBeX64StHasOpP(rw32, 136L)) != null &&
+        (xaBeX64StHasOpP(rw32, 135L)) != null &&
+        !((xaBeX64StHasOpP(rw32, 73L)) != null) &&
         xaBeX64StFenceKinds(rw32, null) == listOf(1L, 0L) &&
         xaBeX64StFenceKinds(nth(0L, ai), null) == listOf(1L, 0L) &&
         xaBeX64StFenceKinds(rw64, null) == listOf(2L) &&
         xaBeX64StNonfpMemCnt(rw64, true, 0L) == 2L &&
         xaBeX64StNonfpMemCnt(rw64, null, 0L) == 2L &&
         xaBeX64StNonfpMemCnt(rw64P, null, 0L) == 2L &&
-        xaBeX64StHasOpP(leg, 73L) != null &&
+        (xaBeX64StHasOpP(leg, 73L)) != null &&
         (xaBeX64StFenceKinds(leg, null)) == null &&
         xaOpId("fence") == 186L &&
         xaInstSize(listOf(186L, 0L), 0L) == 3L &&
@@ -2679,14 +2682,97 @@ fun xaBeX64DssNhrSelftest(): Any? {
         -1000000000L,
         emptyMap()
     )
+    val dssFr = listOf(
+        "x64-frame",
+        true,
+        null,
+        4L,
+        0L,
+        5L,
+        0L,
+        null,
+        null,
+        emptyMap(),
+        -80L,
+        -96L,
+        -112L,
+        -128L,
+        144L,
+        144L,
+        emptyMap(),
+        null,
+        emptyMap(),
+        null,
+        0L,
+        0L,
+        emptyMap(),
+        0L,
+        0L,
+        emptyMap(),
+        null,
+        0L,
+        true
+    )
+    val dssCatchStr = xaBeX64DeadSlotStores(
+        listOf(
+            listOf(0L, "f_dss_catch_s"),
+            listOf(3L, 5L, -56L, 3L),
+            listOf(15L, 0L, ".Lh"),
+            listOf(9L, "xfn_risky"),
+            listOf(7L, ".Lok"),
+            listOf(0L, ".Lok"),
+            listOf(21L),
+            listOf(0L, ".Lh"),
+            listOf(2L, 0L, 5L, -56L),
+            listOf(21L)
+        ),
+        dssFr,
+        -1000000000L,
+        null
+    )
+    val dssCatchInt = xaBeX64DeadSlotStores(
+        listOf(
+            listOf(0L, "f_dss_catch_i"),
+            listOf(3L, 5L, -56L, 3L),
+            listOf(15L, 0L, 7L),
+            listOf(9L, "xfn_risky"),
+            listOf(7L, 8L),
+            listOf(0L, 8L),
+            listOf(21L),
+            listOf(0L, 7L),
+            listOf(2L, 0L, 5L, -56L),
+            listOf(21L)
+        ),
+        dssFr,
+        -1000000000L,
+        null
+    )
+    val dssCfgDead = xaBeX64DeadSlotStores(
+        listOf(
+            listOf(0L, "f_dss_cfg_dead"),
+            listOf(3L, 5L, -56L, 3L),
+            listOf(7L, ".Lb1"),
+            listOf(0L, ".Lb1"),
+            listOf(3L, 5L, -56L, 1L),
+            listOf(2L, 0L, 5L, -56L),
+            listOf(21L)
+        ),
+        dssFr,
+        -1000000000L,
+        null
+    )
     if (xaBeX64StDssNhrKept(1515870806L) == listOf(true, true, null) &&
         xaBeX64StDssNhrKept(1515870800L) == listOf(true, null, null) &&
         xaBeX64StDssNhrKept(1515870726L) == listOf(null, true, null) &&
         xaBeX64StDssNhrKept(0L) == listOf(null, null, null) &&
-        !(xaBeX64IrHasExactOpP(emgOut, listOf(3L, 5L, -48L, 1L)) != null) &&
-        !(xaBeX64IrHasExactOpP(emgOut, listOf(2L, 1L, 5L, -48L)) != null) &&
+        !((xaBeX64IrHasExactOpP(emgOut, listOf(3L, 5L, -48L, 1L))) != null) &&
+        !((xaBeX64IrHasExactOpP(emgOut, listOf(2L, 1L, 5L, -48L))) != null) &&
         !(dssGcLea == "bail") &&
-        dssRawLea == "bail") {
+        dssRawLea == "bail" &&
+        (xaBeX64IrHasExactOpP(dssCatchStr, listOf(3L, 5L, -56L, 3L))) != null &&
+        (xaBeX64IrHasExactOpP(dssCatchInt, listOf(3L, 5L, -56L, 3L))) != null &&
+        !((xaBeX64IrHasExactOpP(dssCfgDead, listOf(3L, 5L, -56L, 3L))) != null) &&
+        (xaBeX64IrHasExactOpP(dssCfgDead, listOf(3L, 5L, -56L, 1L))) != null) {
         return true
     } else {
         error("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")
@@ -2847,7 +2933,7 @@ private fun xaBeX64StIrsOpP(irs: Any?, op: Long): Any? {
         irs == null -> {
             return null
         }
-        xaBeX64IrHasOpP(irs.first, op) != null -> {
+        (xaBeX64IrHasOpP(irs.first, op)) != null -> {
             return true
         }
         else -> {
@@ -3077,12 +3163,12 @@ fun xaBeX64Avx2DualSelftest(): Any? {
     val __th_2 = Pair(if (xaBeX64StVsibGoldenOk(xaBeX64StAvx2Golden()) != null) null else listOf("avx2-golden"), __th_1)
     val __th_3 = Pair(if (xaAirErrP(res) != null) listOf("avx2-ops", res.second) else null, __th_2)
     val __th_4 = Pair(run {
-        if (xaBeX64IrHasOpP(ir, 212L) != null &&
-            xaBeX64IrHasOpP(ir, 213L) != null &&
-            xaBeX64IrHasOpP(ir, 214L) != null &&
-            xaBeX64IrHasOpP(ir, 165L) != null &&
-            xaBeX64IrHasOpP(ir, 109L) != null &&
-            xaBeX64IrHasOpP(ir, 105L) != null &&
+        if ((xaBeX64IrHasOpP(ir, 212L)) != null &&
+            (xaBeX64IrHasOpP(ir, 213L)) != null &&
+            (xaBeX64IrHasOpP(ir, 214L)) != null &&
+            (xaBeX64IrHasOpP(ir, 165L)) != null &&
+            (xaBeX64IrHasOpP(ir, 109L)) != null &&
+            (xaBeX64IrHasOpP(ir, 105L)) != null &&
             xaBeX64StAvx2FlagP(ir) != null) {
             null
         } else {
@@ -3092,9 +3178,9 @@ fun xaBeX64Avx2DualSelftest(): Any? {
     val __th_5 = Pair(if (xaAirErrP(full) != null) listOf("avx2-loop-full", full.second) else null, __th_4)
     val __th_6 = Pair(if (xaAirErrP(fast) != null) listOf("avx2-loop-fast", fast.second) else null, __th_5)
     val __th_7 = Pair(run {
-        if (xaBeX64StIrsOpP(firs, 105L) != null &&
-            xaBeX64StIrsOpP(firs, 108L) != null &&
-            xaBeX64StIrsOpP(firs, 109L) != null) {
+        if ((xaBeX64StIrsOpP(firs, 105L)) != null &&
+            (xaBeX64StIrsOpP(firs, 108L)) != null &&
+            (xaBeX64StIrsOpP(firs, 109L)) != null) {
             null
         } else {
             listOf("avx2-loop-ymm")
@@ -3102,10 +3188,10 @@ fun xaBeX64Avx2DualSelftest(): Any? {
     }, __th_6)
     return Pair(run {
         if (sirs == null ||
-            xaBeX64StIrsOpP(sirs, 105L) != null ||
-            xaBeX64StIrsOpP(sirs, 108L) != null ||
-            xaBeX64StIrsOpP(sirs, 109L) != null ||
-            xaBeX64StIrsOpP(sirs, 212L) != null) {
+            (xaBeX64StIrsOpP(sirs, 105L)) != null ||
+            (xaBeX64StIrsOpP(sirs, 108L)) != null ||
+            (xaBeX64StIrsOpP(sirs, 109L)) != null ||
+            (xaBeX64StIrsOpP(sirs, 212L)) != null) {
             listOf("avx2-loop-fast-strip")
         } else {
             null
@@ -3223,17 +3309,17 @@ fun xaBeX64RawMvPeepSelftest(): Any? {
             listOf(21L)
         )
     )
-    val ok = (xaBeX64IrHasExactOpP(lvMv, listOf(4L, 2L, 16L)) != null &&
-        xaBeX64IrHasExactOpP(lvMv, listOf(4L, 1L, 24L)) != null &&
-        xaBeX64IrHasExactOpP(lvMv, listOf(4L, 8L, 32L)) != null &&
-        !(xaBeX64IrHasExactOpP(lvSv, listOf(4L, 8L, 32L)) != null) &&
-        xaBeX64IrHasExactOpP(rcsMv, listOf(3L, 5L, -16L, 3L)) != null &&
-        !(xaBeX64IrHasExactOpP(rcsMv, listOf(1L, 8L, 7L)) != null) &&
-        !(xaBeX64IrHasExactOpP(rcsSv, listOf(3L, 5L, -16L, 3L)) != null) &&
-        xaBeX64IrHasExactOpP(rcsSv, listOf(1L, 8L, 7L)) != null &&
-        xaBeX64IrHasExactOpP(ppK63, listOf(5L, "s", 1L)) != null &&
-        xaBeX64IrHasExactOpP(ppK64, listOf(5L, "e", 1L)) != null &&
-        !(xaBeX64IrHasExactOpP(ppPos, listOf(5L, "s", 1L)) != null) &&
+    val ok = ((xaBeX64IrHasExactOpP(lvMv, listOf(4L, 2L, 16L))) != null &&
+        (xaBeX64IrHasExactOpP(lvMv, listOf(4L, 1L, 24L))) != null &&
+        (xaBeX64IrHasExactOpP(lvMv, listOf(4L, 8L, 32L))) != null &&
+        !((xaBeX64IrHasExactOpP(lvSv, listOf(4L, 8L, 32L))) != null) &&
+        (xaBeX64IrHasExactOpP(rcsMv, listOf(3L, 5L, -16L, 3L))) != null &&
+        !((xaBeX64IrHasExactOpP(rcsMv, listOf(1L, 8L, 7L))) != null) &&
+        !((xaBeX64IrHasExactOpP(rcsSv, listOf(3L, 5L, -16L, 3L))) != null) &&
+        (xaBeX64IrHasExactOpP(rcsSv, listOf(1L, 8L, 7L))) != null &&
+        (xaBeX64IrHasExactOpP(ppK63, listOf(5L, "s", 1L))) != null &&
+        (xaBeX64IrHasExactOpP(ppK64, listOf(5L, "e", 1L))) != null &&
+        !((xaBeX64IrHasExactOpP(ppPos, listOf(5L, "s", 1L))) != null) &&
         xaBeX64PeepStaticJcc(
             "e",
             listOf("test-rr", 0L, 0L),
@@ -3335,19 +3421,19 @@ fun xaBeX64NoopTmpsaveSelftest(): Any? {
         listOf(21L)
     )
     val outDef = xaBeX64DropNoopTmpsave(irDef, fr, -1000000000L, null)
-    val ok = (!(xaBeX64IrHasExactOpP(outPos, listOf(3L, 5L, -96L, 1L)) != null) &&
-        !(xaBeX64IrHasExactOpP(outPos, listOf(2L, 1L, 5L, -96L)) != null) &&
-        xaBeX64IrHasExactOpP(outPos, listOf(148L, 0L, 2L, 11L, 0L, 11L)) != null &&
-        xaBeX64IrHasExactOpP(outWr, listOf(3L, 5L, -96L, 1L)) != null &&
-        xaBeX64IrHasExactOpP(outWr, listOf(2L, 1L, 5L, -96L)) != null &&
-        xaBeX64IrHasExactOpP(outRd, listOf(3L, 5L, -96L, 1L)) != null &&
-        xaBeX64IrHasExactOpP(outRd, listOf(2L, 1L, 5L, -96L)) != null &&
-        xaBeX64IrHasExactOpP(outUe, listOf(3L, 5L, -96L, 1L)) != null &&
-        xaBeX64IrHasExactOpP(outUe, listOf(2L, 1L, 5L, -96L)) != null &&
-        xaBeX64IrHasExactOpP(outEsc, listOf(3L, 5L, -96L, 1L)) != null &&
-        xaBeX64IrHasExactOpP(outEsc, listOf(2L, 1L, 5L, -96L)) != null &&
-        xaBeX64IrHasExactOpP(outDef, listOf(3L, 5L, -96L, 1L)) != null &&
-        xaBeX64IrHasExactOpP(outDef, listOf(2L, 1L, 5L, -96L)) != null)
+    val ok = (!((xaBeX64IrHasExactOpP(outPos, listOf(3L, 5L, -96L, 1L))) != null) &&
+        !((xaBeX64IrHasExactOpP(outPos, listOf(2L, 1L, 5L, -96L))) != null) &&
+        (xaBeX64IrHasExactOpP(outPos, listOf(148L, 0L, 2L, 11L, 0L, 11L))) != null &&
+        (xaBeX64IrHasExactOpP(outWr, listOf(3L, 5L, -96L, 1L))) != null &&
+        (xaBeX64IrHasExactOpP(outWr, listOf(2L, 1L, 5L, -96L))) != null &&
+        (xaBeX64IrHasExactOpP(outRd, listOf(3L, 5L, -96L, 1L))) != null &&
+        (xaBeX64IrHasExactOpP(outRd, listOf(2L, 1L, 5L, -96L))) != null &&
+        (xaBeX64IrHasExactOpP(outUe, listOf(3L, 5L, -96L, 1L))) != null &&
+        (xaBeX64IrHasExactOpP(outUe, listOf(2L, 1L, 5L, -96L))) != null &&
+        (xaBeX64IrHasExactOpP(outEsc, listOf(3L, 5L, -96L, 1L))) != null &&
+        (xaBeX64IrHasExactOpP(outEsc, listOf(2L, 1L, 5L, -96L))) != null &&
+        (xaBeX64IrHasExactOpP(outDef, listOf(3L, 5L, -96L, 1L))) != null &&
+        (xaBeX64IrHasExactOpP(outDef, listOf(2L, 1L, 5L, -96L))) != null)
     if (ok != null) {
         return true
     } else {

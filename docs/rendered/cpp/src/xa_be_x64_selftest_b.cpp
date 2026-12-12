@@ -2176,7 +2176,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+/// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). Every arm (the `tc-r15` export and
+/// callback entry included) clears ffi-last-err through `xa-be-x64-tramp-clear-err-onto`, keeping rt_lib_err_active balanced.
 [[nodiscard]] AlVal xa_be_x64_tramp_sysv_entry_onto_opt(auto c_sym, auto tc_offs, auto base_off, auto tc_r15_p, auto out_p, auto acc) {
   const auto l_catch_r = al_cat(".Ltramp_catr_", c_sym);
   if (al_truthy(tc_r15_p)) {
@@ -2191,7 +2192,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{150}, int64_t{320}, int64_t{3}), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{150}, int64_t{200}, int64_t{0}), _x_th_4);
     [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{150}, int64_t{224}, int64_t{0}), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{150}, int64_t{70048}, int64_t{0}), _x_th_6);
+    [[maybe_unused]] const auto _x_th_7 = xa_be_x64_tramp_clear_err_onto(al_cat(".Ltramp_clr15i_", c_sym), _x_th_6);
     [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{71}, int64_t{344}, int64_t{5}), _x_th_7);
     [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{71}, int64_t{352}, int64_t{4}), _x_th_8);
     [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{15}, int64_t{11}, l_catch_r), _x_th_9);
@@ -2265,7 +2266,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, nullptr, acc);
 }
 
-/// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+/// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). Every arm (the
+/// `tc-r15` export and callback exit included) clears ffi-last-err through the balanced `xa-be-x64-tramp-clear-err-onto`.
 [[nodiscard]] AlVal xa_be_x64_tramp_sysv_exit_onto_opt(auto c_sym, auto tc_offs, auto base_off, auto outer_off, auto nparams, auto tc_r15_p, auto out_p, auto acc) {
   const auto l_cln_r = al_cat(".Ltramp_clnr_", c_sym);
   if (al_truthy(tc_r15_p)) {
@@ -2279,7 +2281,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return al_cons(al_list(int64_t{0}, l_cln_r), _x_th_6);
     }();
     [[maybe_unused]] const auto _x_th_2 = xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, out_p, _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{150}, int64_t{70048}, int64_t{0}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_x64_tramp_clear_err_onto(al_cat(".Ltramp_clr15x_", c_sym), _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{71}, int64_t{70016}, int64_t{12}), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{71}, int64_t{70024}, int64_t{13}), _x_th_4);
     [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70040}), _x_th_5);
@@ -2758,6 +2760,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
 /// inline (r10/r11 scratch, flags clobbered) as rt_ffi_clear_last_err does, with no call or extra runtime root: the
 /// count then equals the number of TCs holding an unread alien_last_error, which the TC-free leaf entry guard needs.
+/// Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
 [[nodiscard]] AlVal xa_be_x64_tramp_clear_err_onto(auto l_skip, auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
   [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70048}), _x_th_1);
@@ -3505,6 +3508,85 @@ template <typename C> inline auto al_reverse(const C& xs) {
     int64_t{-1000000000},
     AlMap{}
   );
+  const auto dss_fr = std::vector<AlVal>{
+    al_sym("x64-frame"),
+    true,
+    nullptr,
+    int64_t{4},
+    int64_t{0},
+    int64_t{5},
+    int64_t{0},
+    nullptr,
+    nullptr,
+    AlMap{},
+    int64_t{-80},
+    int64_t{-96},
+    int64_t{-112},
+    int64_t{-128},
+    int64_t{144},
+    int64_t{144},
+    AlMap{},
+    nullptr,
+    AlMap{},
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    AlMap{},
+    int64_t{0},
+    int64_t{0},
+    AlMap{},
+    nullptr,
+    int64_t{0},
+    true,
+  };
+  const auto dss_catch_str = xa_be_x64_dead_slot_stores(
+    al_list(
+      al_list(int64_t{0}, "f_dss_catch_s"),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{3}),
+      al_list(int64_t{15}, int64_t{0}, ".Lh"),
+      al_list(int64_t{9}, "xfn_risky"),
+      al_list(int64_t{7}, ".Lok"),
+      al_list(int64_t{0}, ".Lok"),
+      al_list(int64_t{21}),
+      al_list(int64_t{0}, ".Lh"),
+      al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-56}),
+      al_list(int64_t{21})
+    ),
+    dss_fr,
+    int64_t{-1000000000},
+    nullptr
+  );
+  const auto dss_catch_int = xa_be_x64_dead_slot_stores(
+    al_list(
+      al_list(int64_t{0}, "f_dss_catch_i"),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{3}),
+      al_list(int64_t{15}, int64_t{0}, int64_t{7}),
+      al_list(int64_t{9}, "xfn_risky"),
+      al_list(int64_t{7}, int64_t{8}),
+      al_list(int64_t{0}, int64_t{8}),
+      al_list(int64_t{21}),
+      al_list(int64_t{0}, int64_t{7}),
+      al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-56}),
+      al_list(int64_t{21})
+    ),
+    dss_fr,
+    int64_t{-1000000000},
+    nullptr
+  );
+  const auto dss_cfg_dead = xa_be_x64_dead_slot_stores(
+    al_list(
+      al_list(int64_t{0}, "f_dss_cfg_dead"),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{3}),
+      al_list(int64_t{7}, ".Lb1"),
+      al_list(int64_t{0}, ".Lb1"),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{1}),
+      al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-56}),
+      al_list(int64_t{21})
+    ),
+    dss_fr,
+    int64_t{-1000000000},
+    nullptr
+  );
   if (al_equal(xa_be_x64_st_dss_nhr_kept(int64_t{1515870806}), al_list(true, true, nullptr)) &&
     al_equal(xa_be_x64_st_dss_nhr_kept(int64_t{1515870800}), al_list(true, nullptr, nullptr)) &&
     al_equal(xa_be_x64_st_dss_nhr_kept(int64_t{1515870726}), al_list(nullptr, true, nullptr)) &&
@@ -3518,7 +3600,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-48})
     )))) &&
     (!(al_eq(dss_gc_lea, al_sym("bail")))) &&
-    al_eq(dss_raw_lea, al_sym("bail"))) {
+    al_eq(dss_raw_lea, al_sym("bail")) &&
+    al_truthy(xa_be_x64_ir_has_exact_op_p(
+      dss_catch_str,
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{3})
+    )) &&
+    al_truthy(xa_be_x64_ir_has_exact_op_p(
+      dss_catch_int,
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{3})
+    )) &&
+    (!(al_truthy(xa_be_x64_ir_has_exact_op_p(
+      dss_cfg_dead,
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{3})
+    )))) &&
+    al_truthy(xa_be_x64_ir_has_exact_op_p(
+      dss_cfg_dead,
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{1})
+    ))) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed"));

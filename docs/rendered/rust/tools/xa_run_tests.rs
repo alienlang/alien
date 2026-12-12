@@ -1298,7 +1298,7 @@ pub fn xrt_find_sorted_dups(xs: XrtStrList, prev: Option<String>, prev_dup: bool
     } else {
         let cur = head(xs);
         if ((!prev.is_none()) && (cur == prev)) {
-            if (al_truthy(&(prev_dup)) || (!(member(cur, allow)).is_none())) {
+            if (al_truthy(&(prev_dup)) || (!((member(cur, allow)).is_none()))) {
                 xrt_find_sorted_dups(tail(xs), cur, true, allow, acc)
             } else {
                 xrt_find_sorted_dups(tail(xs), cur, true, allow, cons(cur, acc))
@@ -2805,6 +2805,7 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("lib-bss-gc-cap", "", xrt_aln_script(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", None), env, wd, 180),
         xrt_cmd_job("p5-a64-leaf-export", "", xrt_aln_script(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", None), env, wd, 180),
         xrt_cmd_job("p7-leaf-export-parity", "", xrt_aln_script(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", None), env, wd, 180),
+        xrt_cmd_job("leaf-cabi", "", xrt_aln_script(repo, "tests/multi_target/leaf_cabi_test.aln", None), env, wd, 180),
         xrt_cmd_job("export-c-zerocopy-cstr", "", xrt_aln_script(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", None), env, wd, 180),
         xrt_cmd_job("alien-s-freestanding-core", "", xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", None), env, wd, 180),
         xrt_cmd_job("alien-s-freestanding-e2e", "", xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", None), env, wd, 180),
@@ -3404,6 +3405,34 @@ fn xrt_wave1_tool_jobs(cfg: Val, repo: Val, need_cd: Val, wd: Val, aug_path: Val
         xrt_cmd_job("alien-render --self-test", "", vec!["build/alien-render", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien --reader-self-test", "", vec!["build/alien", "--reader-self-test"], env_s, wd, None),
         xrt_cmd_job("alien-ir-verify --self-test", irv_log, vec!["build/alien-ir-verify", "--self-test", "--jobs", "4"], env_s, wd, None),
+        xrt_cmd_job("loop-bce-eq-ct-o2 (x64)", "", vec![
+            "build/alien-ir-verify",
+            "--compiler",
+            "build/alien-compiler",
+            "--file",
+            "tests/regress/loop_bce_eq_ct_o2.aln",
+            "--ct-check",
+            "ct-load-fold:0s",
+            "--ct-check",
+            "ct-load-fold-ne:0s",
+            "--ct-check",
+            "ct-load-fold-swap:0s"
+        ], env_s, wd, None),
+        xrt_cmd_job("loop-bce-eq-ct-o2 (a64)", "", vec![
+            "build/alien-ir-verify",
+            "--arch",
+            "aarch64",
+            "--compiler",
+            "build/alien-compiler",
+            "--file",
+            "tests/regress/loop_bce_eq_ct_o2.aln",
+            "--ct-check",
+            "ct-load-fold:0s",
+            "--ct-check",
+            "ct-load-fold-ne:0s",
+            "--ct-check",
+            "ct-load-fold-swap:0s"
+        ], env_s, wd, None),
         xrt_cmd_job("alien-verify --self-test", "", vec!["build/alien-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-fmt --self-test", "", vec!["build/alien-fmt", "--self-test"], env_s, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", vec![fmt_files, env_s, wd]),

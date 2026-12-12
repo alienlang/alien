@@ -1424,7 +1424,8 @@ private func xaBeX64TrampRestTcOpt(_ tcOffs: Any?, _ baseOff: Any?, _ outP: Any?
     }
 }
 
-/// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+/// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). Every arm (the `tc-r15` export and
+/// callback entry included) clears ffi-last-err through `xa-be-x64-tramp-clear-err-onto`, keeping rt_lib_err_active balanced.
 func xaBeX64TrampSysvEntryOntoOpt(_ cSym: Any?, _ tcOffs: Any?, _ baseOff: Any?, _ tcR15P: Any?, _ outP: Any?, _ acc: Any?) -> Any? {
     let lCatchR = ".Ltramp_catr_" + cSym
     if tcR15P != nil {
@@ -1439,7 +1440,7 @@ func xaBeX64TrampSysvEntryOntoOpt(_ cSym: Any?, _ tcOffs: Any?, _ baseOff: Any?,
         let __th_4 = ([150, 320, 3], __th_3)
         let __th_5 = ([150, 200, 0], __th_4)
         let __th_6 = ([150, 224, 0], __th_5)
-        let __th_7 = ([150, 70048, 0], __th_6)
+        let __th_7 = xaBeX64TrampClearErrOnto(".Ltramp_clr15i_" + cSym, __th_6)
         let __th_8 = ([71, 344, 5], __th_7)
         let __th_9 = ([71, 352, 4], __th_8)
         let __th_10 = ([15, 11, lCatchR], __th_9)
@@ -1513,7 +1514,8 @@ func xaBeX64TrampSysvEntryOnto(_ cSym: Any?, _ tcOffs: Any?, _ baseOff: Any?, _ 
     return xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, nil, acc)
 }
 
-/// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+/// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). Every arm (the
+/// `tc-r15` export and callback exit included) clears ffi-last-err through the balanced `xa-be-x64-tramp-clear-err-onto`.
 func xaBeX64TrampSysvExitOntoOpt(_ cSym: Any?, _ tcOffs: Any?, _ baseOff: Any?, _ outerOff: Any?, _ nparams: Any?, _ tcR15P: Any?, _ outP: Any?, _ acc: Any?) -> Any? {
     let lClnR = ".Ltramp_clnr_" + cSym
     if tcR15P != nil {
@@ -1527,7 +1529,7 @@ func xaBeX64TrampSysvExitOntoOpt(_ cSym: Any?, _ tcOffs: Any?, _ baseOff: Any?, 
             return ([0, lClnR], __th_6)
         }())
         let __th_2 = xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1)
-        let __th_3 = ([150, 70048, 0], __th_2)
+        let __th_3 = xaBeX64TrampClearErrOnto(".Ltramp_clr15x_" + cSym, __th_2)
         let __th_4 = ([71, 70016, 12], __th_3)
         let __th_5 = ([71, 70024, 13], __th_4)
         let __th_6 = ([70, 11, 70040], __th_5)
@@ -1908,6 +1910,7 @@ func xaBeX64TrampCatchBarrierOnto(_ cSym: Any?, _ acc: Any?) -> Any? {
 /// Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
 /// inline (r10/r11 scratch, flags clobbered) as rt_ffi_clear_last_err does, with no call or extra runtime root: the
 /// count then equals the number of TCs holding an unread alien_last_error, which the TC-free leaf entry guard needs.
+/// Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
 func xaBeX64TrampClearErrOnto(_ lSkip: Any?, _ acc: Any?) -> Any? {
     let __th_1 = acc
     let __th_2 = ([70, 11, 70048], __th_1)
@@ -1951,14 +1954,14 @@ func xaBeX64PeepSextSelftest() -> Any? {
     let n3 = xaBeX64LivenessOpt([[135, 2, 0, 0], [145, 32, 2, 2], [3, 7, 0, 2], [21]])
     let n4 = xaBeX64LivenessOpt([[143, 2, 0, 0], [145, 16, 2, 2], [136, 7, 0, 2], [21]])
     let n5 = xaBeX64LivenessOpt([[135, 2, 0, 0], [145, 32, 2, 2], [43, 7, 2, 2], [21]])
-    if (!(xaBeX64StHasOpP(p1, 145) != nil) &&
-        !(xaBeX64StHasOpP(p2, 145) != nil) &&
-        !(xaBeX64StHasOpP(p3, 145) != nil) &&
-        xaBeX64StHasOpP(n1, 145) != nil &&
-        xaBeX64StHasOpP(n2, 145) != nil &&
-        xaBeX64StHasOpP(n3, 145) != nil &&
-        xaBeX64StHasOpP(n4, 145) != nil &&
-        xaBeX64StHasOpP(n5, 145) != nil) {
+    if (!((xaBeX64StHasOpP(p1, 145)) != nil) &&
+        !((xaBeX64StHasOpP(p2, 145)) != nil) &&
+        !((xaBeX64StHasOpP(p3, 145)) != nil) &&
+        (xaBeX64StHasOpP(n1, 145)) != nil &&
+        (xaBeX64StHasOpP(n2, 145)) != nil &&
+        (xaBeX64StHasOpP(n3, 145)) != nil &&
+        (xaBeX64StHasOpP(n4, 145)) != nil &&
+        (xaBeX64StHasOpP(n5, 145)) != nil) {
         return true
     } else {
         fatalError("x64 selftest: dead movs{b,w,l}q peephole regression")
@@ -2075,14 +2078,14 @@ func xaBeX64PeepCtzSelftest() -> Any? {
             [21]
         ]
     )
-    if (!(xaBeX64StHasOpP(p1, 76) != nil) &&
-        !(xaBeX64StHasOpP(p2, 76) != nil) &&
-        !(xaBeX64StHasOpP(p3, 76) != nil) &&
-        xaBeX64StHasOpP(n1, 76) != nil &&
-        xaBeX64StHasOpP(n2, 76) != nil &&
-        xaBeX64StHasOpP(n3, 76) != nil &&
-        xaBeX64StHasOpP(n4, 76) != nil &&
-        xaBeX64StHasOpP(n5, 76) != nil) {
+    if (!((xaBeX64StHasOpP(p1, 76)) != nil) &&
+        !((xaBeX64StHasOpP(p2, 76)) != nil) &&
+        !((xaBeX64StHasOpP(p3, 76)) != nil) &&
+        (xaBeX64StHasOpP(n1, 76)) != nil &&
+        (xaBeX64StHasOpP(n2, 76)) != nil &&
+        (xaBeX64StHasOpP(n3, 76)) != nil &&
+        (xaBeX64StHasOpP(n4, 76)) != nil &&
+        (xaBeX64StHasOpP(n5, 76)) != nil) {
         return true
     } else {
         fatalError("x64 selftest: non-zero bsf/bsr cmove peephole regression")
@@ -2125,18 +2128,18 @@ func xaBeX64RotateSelftest() -> Any? {
         xaBeX64StRor64Cnts(nth(2, fi), nil) == [57] &&
         xaBeX64StRor64Cnts(nth(0, ai), nil) == [33] &&
         xaBeX64StRor64Cnts(nth(2, ai), nil) == [57] &&
-        !(xaBeX64StHasOpP(nth(0, fi), 34) != nil) &&
-        !(xaBeX64StHasOpP(nth(0, fi), 35) != nil) &&
-        !(xaBeX64StHasOpP(nth(1, fi), 34) != nil) &&
-        !(xaBeX64StHasOpP(nth(1, fi), 35) != nil) &&
+        !((xaBeX64StHasOpP(nth(0, fi), 34)) != nil) &&
+        !((xaBeX64StHasOpP(nth(0, fi), 35)) != nil) &&
+        !((xaBeX64StHasOpP(nth(1, fi), 34)) != nil) &&
+        !((xaBeX64StHasOpP(nth(1, fi), 35)) != nil) &&
         (xaBeX64StRor64Cnts(nth(3, fi), nil)) == nil &&
-        xaBeX64StHasOpP(nth(3, fi), 35) != nil &&
+        (xaBeX64StHasOpP(nth(3, fi), 35)) != nil &&
         (xaBeX64StRor64Cnts(nth(4, fi), nil)) == nil &&
-        xaBeX64StHasOpP(nth(4, fi), 35) != nil &&
+        (xaBeX64StHasOpP(nth(4, fi), 35)) != nil &&
         (xaBeX64StRor64Cnts(nth(5, fi), nil)) == nil &&
-        xaBeX64StHasOpP(nth(5, fi), 35) != nil &&
+        (xaBeX64StHasOpP(nth(5, fi), 35)) != nil &&
         (xaBeX64StRor64Cnts(nth(6, fi), nil)) == nil &&
-        xaBeX64StHasOpP(nth(6, fi), 36) != nil &&
+        (xaBeX64StHasOpP(nth(6, fi), 36)) != nil &&
         (xaBeX64StRor64Cnts(nth(7, fi), nil)) == nil &&
         (xaBeX64StRor64Cnts(nth(8, fi), nil)) == nil &&
         (xaBeX64StRor64Cnts(nth(9, fi), nil)) == nil &&
@@ -2248,16 +2251,16 @@ func xaBeX64MmioSelftest() -> Any? {
     let leg = (fi == nil ? nil : nth(3, fi))
     if (!(xaAirErrP(full) != nil) &&
         !(xaAirErrP(fast) != nil) &&
-        xaBeX64StHasOpP(rw32, 136) != nil &&
-        xaBeX64StHasOpP(rw32, 135) != nil &&
-        !(xaBeX64StHasOpP(rw32, 73) != nil) &&
+        (xaBeX64StHasOpP(rw32, 136)) != nil &&
+        (xaBeX64StHasOpP(rw32, 135)) != nil &&
+        !((xaBeX64StHasOpP(rw32, 73)) != nil) &&
         xaBeX64StFenceKinds(rw32, nil) == [1, 0] &&
         xaBeX64StFenceKinds(nth(0, ai), nil) == [1, 0] &&
         xaBeX64StFenceKinds(rw64, nil) == [2] &&
         xaBeX64StNonfpMemCnt(rw64, true, 0) == 2 &&
         xaBeX64StNonfpMemCnt(rw64, nil, 0) == 2 &&
         xaBeX64StNonfpMemCnt(rw64P, nil, 0) == 2 &&
-        xaBeX64StHasOpP(leg, 73) != nil &&
+        (xaBeX64StHasOpP(leg, 73)) != nil &&
         (xaBeX64StFenceKinds(leg, nil)) == nil &&
         xaOpId("fence") == 186 &&
         xaInstSize([186, 0], 0) == 3 &&
@@ -2516,14 +2519,97 @@ func xaBeX64DssNhrSelftest() -> Any? {
     let emgOut = xaBeX64LivenessOptR3(emgIr, nil, nil, nil, -1000000000, nil)
     let dssGcLea = xaBeX64DssScanEx([[14, 6, 5, -24], [3, 5, -48, 1], [21]], -24, -1000000000, [:])
     let dssRawLea = xaBeX64DssScanEx([[14, 6, 5, -48], [3, 5, -48, 1], [21]], -24, -1000000000, [:])
+    let dssFr = [
+        "x64-frame",
+        true,
+        nil,
+        4,
+        0,
+        5,
+        0,
+        nil,
+        nil,
+        [:],
+        -80,
+        -96,
+        -112,
+        -128,
+        144,
+        144,
+        [:],
+        nil,
+        [:],
+        nil,
+        0,
+        0,
+        [:],
+        0,
+        0,
+        [:],
+        nil,
+        0,
+        true
+    ]
+    let dssCatchStr = xaBeX64DeadSlotStores(
+        [
+            [0, "f_dss_catch_s"],
+            [3, 5, -56, 3],
+            [15, 0, ".Lh"],
+            [9, "xfn_risky"],
+            [7, ".Lok"],
+            [0, ".Lok"],
+            [21],
+            [0, ".Lh"],
+            [2, 0, 5, -56],
+            [21]
+        ],
+        dssFr,
+        -1000000000,
+        nil
+    )
+    let dssCatchInt = xaBeX64DeadSlotStores(
+        [
+            [0, "f_dss_catch_i"],
+            [3, 5, -56, 3],
+            [15, 0, 7],
+            [9, "xfn_risky"],
+            [7, 8],
+            [0, 8],
+            [21],
+            [0, 7],
+            [2, 0, 5, -56],
+            [21]
+        ],
+        dssFr,
+        -1000000000,
+        nil
+    )
+    let dssCfgDead = xaBeX64DeadSlotStores(
+        [
+            [0, "f_dss_cfg_dead"],
+            [3, 5, -56, 3],
+            [7, ".Lb1"],
+            [0, ".Lb1"],
+            [3, 5, -56, 1],
+            [2, 0, 5, -56],
+            [21]
+        ],
+        dssFr,
+        -1000000000,
+        nil
+    )
     if (xaBeX64StDssNhrKept(1515870806) == [true, true, nil] &&
         xaBeX64StDssNhrKept(1515870800) == [true, nil, nil] &&
         xaBeX64StDssNhrKept(1515870726) == [nil, true, nil] &&
         xaBeX64StDssNhrKept(0) == [nil, nil, nil] &&
-        !(xaBeX64IrHasExactOpP(emgOut, [3, 5, -48, 1]) != nil) &&
-        !(xaBeX64IrHasExactOpP(emgOut, [2, 1, 5, -48]) != nil) &&
+        !((xaBeX64IrHasExactOpP(emgOut, [3, 5, -48, 1])) != nil) &&
+        !((xaBeX64IrHasExactOpP(emgOut, [2, 1, 5, -48])) != nil) &&
         !(dssGcLea == "bail") &&
-        dssRawLea == "bail") {
+        dssRawLea == "bail" &&
+        (xaBeX64IrHasExactOpP(dssCatchStr, [3, 5, -56, 3])) != nil &&
+        (xaBeX64IrHasExactOpP(dssCatchInt, [3, 5, -56, 3])) != nil &&
+        !((xaBeX64IrHasExactOpP(dssCfgDead, [3, 5, -56, 3])) != nil) &&
+        (xaBeX64IrHasExactOpP(dssCfgDead, [3, 5, -56, 1])) != nil) {
         return true
     } else {
         fatalError("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")
@@ -2678,7 +2764,7 @@ private func xaBeX64StAvx2Src() -> Any? {
 private func xaBeX64StIrsOpP(_ irs: Any?, _ op: Int64) -> Any? {
     if irs == nil {
         return nil
-    } else if xaBeX64IrHasOpP(irs.0, op) != nil {
+    } else if (xaBeX64IrHasOpP(irs.0, op)) != nil {
         return true
     } else {
         return xaBeX64StIrsOpP(irs.1, op)
@@ -2884,12 +2970,12 @@ func xaBeX64Avx2DualSelftest() -> Any? {
     let __th_2 = ((xaBeX64StVsibGoldenOk(xaBeX64StAvx2Golden()) != nil ? nil : ["avx2-golden"]), __th_1)
     let __th_3 = ((xaAirErrP(res) != nil ? ["avx2-ops", res.1] : nil), __th_2)
     let __th_4 = (({
-        if (xaBeX64IrHasOpP(ir, 212) != nil &&
-            xaBeX64IrHasOpP(ir, 213) != nil &&
-            xaBeX64IrHasOpP(ir, 214) != nil &&
-            xaBeX64IrHasOpP(ir, 165) != nil &&
-            xaBeX64IrHasOpP(ir, 109) != nil &&
-            xaBeX64IrHasOpP(ir, 105) != nil &&
+        if ((xaBeX64IrHasOpP(ir, 212)) != nil &&
+            (xaBeX64IrHasOpP(ir, 213)) != nil &&
+            (xaBeX64IrHasOpP(ir, 214)) != nil &&
+            (xaBeX64IrHasOpP(ir, 165)) != nil &&
+            (xaBeX64IrHasOpP(ir, 109)) != nil &&
+            (xaBeX64IrHasOpP(ir, 105)) != nil &&
             xaBeX64StAvx2FlagP(ir) != nil) {
             return nil
         } else {
@@ -2899,9 +2985,9 @@ func xaBeX64Avx2DualSelftest() -> Any? {
     let __th_5 = ((xaAirErrP(full) != nil ? ["avx2-loop-full", full.1] : nil), __th_4)
     let __th_6 = ((xaAirErrP(fast) != nil ? ["avx2-loop-fast", fast.1] : nil), __th_5)
     let __th_7 = (({
-        if (xaBeX64StIrsOpP(firs, 105) != nil &&
-            xaBeX64StIrsOpP(firs, 108) != nil &&
-            xaBeX64StIrsOpP(firs, 109) != nil) {
+        if ((xaBeX64StIrsOpP(firs, 105)) != nil &&
+            (xaBeX64StIrsOpP(firs, 108)) != nil &&
+            (xaBeX64StIrsOpP(firs, 109)) != nil) {
             return nil
         } else {
             return ["avx2-loop-ymm"]
@@ -2909,10 +2995,10 @@ func xaBeX64Avx2DualSelftest() -> Any? {
     }()), __th_6)
     return (({
         if (sirs == nil ||
-            xaBeX64StIrsOpP(sirs, 105) != nil ||
-            xaBeX64StIrsOpP(sirs, 108) != nil ||
-            xaBeX64StIrsOpP(sirs, 109) != nil ||
-            xaBeX64StIrsOpP(sirs, 212) != nil) {
+            (xaBeX64StIrsOpP(sirs, 105)) != nil ||
+            (xaBeX64StIrsOpP(sirs, 108)) != nil ||
+            (xaBeX64StIrsOpP(sirs, 109)) != nil ||
+            (xaBeX64StIrsOpP(sirs, 212)) != nil) {
             return ["avx2-loop-fast-strip"]
         } else {
             return nil
@@ -3023,17 +3109,17 @@ func xaBeX64RawMvPeepSelftest() -> Any? {
             [21]
         ]
     )
-    let ok = (xaBeX64IrHasExactOpP(lvMv, [4, 2, 16]) != nil &&
-        xaBeX64IrHasExactOpP(lvMv, [4, 1, 24]) != nil &&
-        xaBeX64IrHasExactOpP(lvMv, [4, 8, 32]) != nil &&
-        !(xaBeX64IrHasExactOpP(lvSv, [4, 8, 32]) != nil) &&
-        xaBeX64IrHasExactOpP(rcsMv, [3, 5, -16, 3]) != nil &&
-        !(xaBeX64IrHasExactOpP(rcsMv, [1, 8, 7]) != nil) &&
-        !(xaBeX64IrHasExactOpP(rcsSv, [3, 5, -16, 3]) != nil) &&
-        xaBeX64IrHasExactOpP(rcsSv, [1, 8, 7]) != nil &&
-        xaBeX64IrHasExactOpP(ppK63, [5, "s", 1]) != nil &&
-        xaBeX64IrHasExactOpP(ppK64, [5, "e", 1]) != nil &&
-        !(xaBeX64IrHasExactOpP(ppPos, [5, "s", 1]) != nil) &&
+    let ok = ((xaBeX64IrHasExactOpP(lvMv, [4, 2, 16])) != nil &&
+        (xaBeX64IrHasExactOpP(lvMv, [4, 1, 24])) != nil &&
+        (xaBeX64IrHasExactOpP(lvMv, [4, 8, 32])) != nil &&
+        !((xaBeX64IrHasExactOpP(lvSv, [4, 8, 32])) != nil) &&
+        (xaBeX64IrHasExactOpP(rcsMv, [3, 5, -16, 3])) != nil &&
+        !((xaBeX64IrHasExactOpP(rcsMv, [1, 8, 7])) != nil) &&
+        !((xaBeX64IrHasExactOpP(rcsSv, [3, 5, -16, 3])) != nil) &&
+        (xaBeX64IrHasExactOpP(rcsSv, [1, 8, 7])) != nil &&
+        (xaBeX64IrHasExactOpP(ppK63, [5, "s", 1])) != nil &&
+        (xaBeX64IrHasExactOpP(ppK64, [5, "e", 1])) != nil &&
+        !((xaBeX64IrHasExactOpP(ppPos, [5, "s", 1])) != nil) &&
         xaBeX64PeepStaticJcc("e", ["test-rr", 0, 0], [(0, "18446744073709551616" /* BigInt */)]) == "taken" &&
         xaBeX64RtFixedArity1("rt_b_sys_random_bytes") == 1)
     if ok != nil {
@@ -3118,19 +3204,19 @@ func xaBeX64NoopTmpsaveSelftest() -> Any? {
     let outEsc = xaBeX64DropNoopTmpsave(irEsc, fr, -1000000000, nil)
     let irDef = [[0, "xfn_nts_def"], [4, 1, 9], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [21]]
     let outDef = xaBeX64DropNoopTmpsave(irDef, fr, -1000000000, nil)
-    let ok = (!(xaBeX64IrHasExactOpP(outPos, [3, 5, -96, 1]) != nil) &&
-        !(xaBeX64IrHasExactOpP(outPos, [2, 1, 5, -96]) != nil) &&
-        xaBeX64IrHasExactOpP(outPos, [148, 0, 2, 11, 0, 11]) != nil &&
-        xaBeX64IrHasExactOpP(outWr, [3, 5, -96, 1]) != nil &&
-        xaBeX64IrHasExactOpP(outWr, [2, 1, 5, -96]) != nil &&
-        xaBeX64IrHasExactOpP(outRd, [3, 5, -96, 1]) != nil &&
-        xaBeX64IrHasExactOpP(outRd, [2, 1, 5, -96]) != nil &&
-        xaBeX64IrHasExactOpP(outUe, [3, 5, -96, 1]) != nil &&
-        xaBeX64IrHasExactOpP(outUe, [2, 1, 5, -96]) != nil &&
-        xaBeX64IrHasExactOpP(outEsc, [3, 5, -96, 1]) != nil &&
-        xaBeX64IrHasExactOpP(outEsc, [2, 1, 5, -96]) != nil &&
-        xaBeX64IrHasExactOpP(outDef, [3, 5, -96, 1]) != nil &&
-        xaBeX64IrHasExactOpP(outDef, [2, 1, 5, -96]) != nil)
+    let ok = (!((xaBeX64IrHasExactOpP(outPos, [3, 5, -96, 1])) != nil) &&
+        !((xaBeX64IrHasExactOpP(outPos, [2, 1, 5, -96])) != nil) &&
+        (xaBeX64IrHasExactOpP(outPos, [148, 0, 2, 11, 0, 11])) != nil &&
+        (xaBeX64IrHasExactOpP(outWr, [3, 5, -96, 1])) != nil &&
+        (xaBeX64IrHasExactOpP(outWr, [2, 1, 5, -96])) != nil &&
+        (xaBeX64IrHasExactOpP(outRd, [3, 5, -96, 1])) != nil &&
+        (xaBeX64IrHasExactOpP(outRd, [2, 1, 5, -96])) != nil &&
+        (xaBeX64IrHasExactOpP(outUe, [3, 5, -96, 1])) != nil &&
+        (xaBeX64IrHasExactOpP(outUe, [2, 1, 5, -96])) != nil &&
+        (xaBeX64IrHasExactOpP(outEsc, [3, 5, -96, 1])) != nil &&
+        (xaBeX64IrHasExactOpP(outEsc, [2, 1, 5, -96])) != nil &&
+        (xaBeX64IrHasExactOpP(outDef, [3, 5, -96, 1])) != nil &&
+        (xaBeX64IrHasExactOpP(outDef, [2, 1, 5, -96])) != nil)
     if ok != nil {
         return true
     } else {

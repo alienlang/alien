@@ -1,0 +1,787 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/leaf_cabi_test.aln
+;;; Section 5.2 adversarial test matrix of docs/ALIEN-LEAF-CABI-DESIGN.md (expanded TC-free leaf C-ABI exports and
+;;; low-overhead library trampolines). Each group names its owning wave and target scope; later waves add groups here.
+;;;   Test #2 [Wave 4B-0; Android x86-64 tc-r15; other targets regression-only]: post-trap rt_lib_err_active recovery.
+;;;     2a. Emitter IR audit: the generic SysV v2 trampoline itself emits the balanced ffi-last-err clear on entry and
+;;;         normal exit for tc-r15 exports (inline and outlined helpers), leaf slow arms, and static callbacks, with no
+;;;         raw TC[70048] store, every catch-path TC[70048] = 1 behind rt_ffi_set_last_err_val, and exactly one real
+;;;         rt_ffi_set_last_err_val call per expected catch arm (store present or not); `gs:` SysV, Win64 and AArch64
+;;;         pins stay unchanged (regression-only).
+;;;     2b. Removal pin: the obsolete post-pass `xa-be-x64-leaf-patch-r15-err` and its labels are gone.
+;;;     2c. Address-checked disassembly audit of linked-ready objects: every Android x86-64 export and `__alien_cb_*`
+;;;         trampoline (--lib and --acr --lib) carries exactly 2 balanced clears whose `je` skips exactly to the
+;;;         instruction after `lock xaddq`, whose 7-byte `leaq` carries the rt_lib_err_active relocation exactly at
+;;;         its disp32 field (next PC - 4), and whose interior no direct branch enters; every catch store is dominated
+;;;         by a real call to rt_ffi_set_last_err_val, and each trampoline keeps exactly its expected count of those
+;;;         calls (1 per Android catch arm, 2 for `gs:`) even where the store is absent, plus the 4-clear `gs:` Linux
+;;;         regression shape; the live probe's selected leaf and slow target are pinned; synthetic negatives prove each
+;;;         rejection. Every non---acr --lib object across the 4 targets is built under --verify-ir.
+;;;     2d. Live C host (gcc): a caught trap, then a static ffi-callback entered directly from C on the same thread must
+;;;         leave TC[70048] == 0 AND rt_lib_err_active == 0 with the next eligible leaf call fast; also the callback
+;;;         catch path, non-leaf export recovery, slow-once leaf recovery, callbacks nested in an export, and a callback
+;;;         that must NOT clear another thread's outstanding error.
+;;;   Fail-closed: a missing llvm-objdump, gcc, or objcopy is reported as SKIP and makes the script exit 1.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one check into (pass fail skip) counters and print PASS or FAIL.
+(def- lc-chk ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
+
+;; Record one check group skipped for a missing host tool into (pass fail skip) counters (any skip fails the run).
+(def- lc-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
+  (progn
+    (print (cat "  [SKIP] " name ": " tool " not found"))
+    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+;; Run argv under a 120 s limit, returning #(rc stdout stderr).
+(def- lc-run ((argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 120 nil argv ""))
+
+;; Locate a required host tool via env override, PATH, or the first existing fallback path.
+(def- lc-tool ((env str) (names (list str)) (fallbacks (list str))) -> (? str) (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (sh/file-p v)) v (lc-tool-scan names fallbacks))))
+
+;; Return the first of `names` on PATH, else the first existing path in `fallbacks`, else nil.
+(def- lc-tool-scan ((names (list str)) (fallbacks (list str))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((pairp names) (let ((w (sh/which (car names)))) (if (stringp w) w (lc-tool-scan (cdr names) fallbacks))))
+    ((null fallbacks) nil)
+    ((sh/file-p (car fallbacks)) (car fallbacks))
+    (t (lc-tool-scan nil (cdr fallbacks)))))
+
+;; Count non-overlapping occurrences of `needle` in `hay` starting at byte `pos`.
+(def- lc-count ((hay str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0) n (lc-count hay needle (fx+ hit (len needle)) (fx+ n 1)))))
+
+;; Drop the first k elements of xs.
+(def- lc-drop ((xs (list any)) (k i64)) -> (list any)
+  (if (or (null xs) (fx<= k 0)) xs (lc-drop (cdr xs) (fx- k 1))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; 2a/2b. Emitter IR audit through `alien-compiler --call`
+;; ---------------------------------------------------------------------------------------------------------------
+
+;; The exact balanced ffi-last-err clear emitted by `xa-be-x64-tramp-clear-err-onto` with skip label `l`.
+(def- lc-clear-seq ((l str)) -> (list any)
+  (list (list 70 11 70048) (list 28 11 11) (list 5 "e" l) (list 150 70048 0)
+        (list 15 11 "rt_lib_err_active") (list 4 10 -1) (list 72 11 0 10) (list 0 l)))
+
+;; True when IR list `ir` starts with one complete balanced ffi-last-err clear. A clear whose skip label belongs to
+;; the deleted `xa-be-x64-leaf-patch-r15-err` post-pass (`.Ltramp_r15ce_*`) is never accepted, so its labels reach the
+;; stale-label counter and its store reaches the raw-clear counter.
+(def- lc-clear-at-p ((ir (list any))) -> bool
+  (let ((j (if (and (pairp ir) (pairp (cdr ir)) (pairp (cdr (cdr ir)))) (nth 2 ir) nil)))
+    (and (pairp j) (equal (car j) 5) (stringp (nth 2 j)) (not (s/starts-with (nth 2 j) ".Ltramp_r15ce_"))
+         (equal (lc-take ir 8 nil) (lc-clear-seq (nth 2 j))))))
+
+;; Return the first k elements of xs in order.
+(def- lc-take ((xs (list any)) (k i64) (acc (list any))) -> (list any)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (lc-take (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; True when IR instruction `i` defines or targets a label of the deleted `xa-be-x64-leaf-patch-r15-err` post-pass.
+(def- lc-stale-label-p ((i any)) -> bool
+  (and (pairp i) (or (equal (car i) 0) (equal (car i) 5) (equal (car i) 7))
+       (let ((l (if (equal (car i) 5) (nth 2 i) (nth 1 i))))
+         (and (stringp l) (s/starts-with l ".Ltramp_r15ce_")))))
+
+;; True when IR instruction `i` is a label definition `(0 l)`, a jump `(7 l)`, or a return `(21)`: a block boundary.
+(def- lc-ir-boundary-p ((i any)) -> bool
+  (and (pairp i) (or (equal (car i) 0) (equal (car i) 7) (equal (car i) 21))))
+
+;; Classify every TC[70048] write in trampoline IR, returning (balanced raw-clear unpaired-set stale-label
+;; catch-calls). The rt_ffi_set_last_err_val call witness for a catch-path store holds only in straight-line code:
+;; every label (a possible join point), jump, and return resets it, so the call must dominate the store inside its
+;; own block. `catch-calls` counts every real catch accounting call, with or without a following store.
+(def- lc-ir-scan ((ir (list any)) (seen bool) (bal i64) (raw i64) (bad i64) (stale i64) (ncat i64)) -> (list i64)
+  (if (null ir)
+    (list bal raw bad stale ncat)
+    (let ((i (car ir)))
+      (cond
+        ((lc-clear-at-p ir) (lc-ir-scan (lc-drop ir 8) nil (fx+ bal 1) raw bad stale ncat))
+        ((equal i '(150 70048 0)) (lc-ir-scan (cdr ir) seen bal (fx+ raw 1) bad stale ncat))
+        ((equal i '(150 70048 1)) (lc-ir-scan (cdr ir) seen bal raw (if seen bad (fx+ bad 1)) stale ncat))
+        ((equal i '(9 "rt_ffi_set_last_err_val")) (lc-ir-scan (cdr ir) t bal raw bad stale (fx+ ncat 1)))
+        ((lc-stale-label-p i) (lc-ir-scan (cdr ir) nil bal raw bad (fx+ stale 1) ncat))
+        ((lc-ir-boundary-p i) (lc-ir-scan (cdr ir) nil bal raw bad stale ncat))
+        (t (lc-ir-scan (cdr ir) seen bal raw bad stale ncat))))))
+
+;; Call compiler entry `fn` with S-expression `args`, returning #(rc stdout stderr).
+(def- lc-call ((comp str) (fn str) (args str)) -> (vec any) (!fs-ro !exec)
+  (lc-run (list comp "--call" fn "--args" args)))
+
+;; Parse the printed IR list from a successful `--call`, or nil when the call failed.
+(def- lc-call-ir ((comp str) (fn str) (args str)) -> (? (list any)) (!fs-ro !exec)
+  (let ((r (lc-call comp fn args)))
+    (if (fx= (at r 0) 0) (car (parse-lisp (at r 1))) nil)))
+
+;; Scan `ir` (or report all -1 when the call failed).
+(def- lc-ir-result ((ir (? (list any)))) -> (list i64)
+  (if (pairp ir) (lc-ir-scan ir nil 0 0 0 0 0) (list -1 -1 -1 -1 -1)))
+
+;; True when scan result `r` has exactly `want` balanced clears, zero raw clears, zero unpaired sets, zero stale
+;; labels, and exactly `wcat` catch accounting calls (one per expected catch arm, even when its store is absent).
+(def- lc-ir-ok-p ((r (list i64)) (want i64) (wcat i64)) -> bool
+  (equal r (list want 0 0 0 wcat)))
+
+;; Check that `ir` passes `lc-ir-ok-p` for `want` balanced clears and `wcat` catch calls.
+(def- lc-ir-chk ((st (list i64)) (name str) (ir (? (list any))) (want i64) (wcat i64)) -> (list i64) !io
+  (let ((r (lc-ir-result ir)))
+    (lc-chk st (cat name " (balanced=" (str (nth 0 r)) " raw=" (str (nth 1 r)) " unpaired-set=" (str (nth 2 r))
+                    " stale=" (str (nth 3 r)) " catch-calls=" (str (nth 4 r)) ", want " (str want) "/0/0/0/"
+                    (str wcat) ")")
+      (lc-ir-ok-p r want wcat))))
+
+;; Target descriptors as printed S-expressions for the IR audit.
+(def- lc-td-android () -> str
+  "(\"x86-64-linux-android\" \"x86-64\" \"android\" \"elf64\" \"\" 0 64 (\"x86-64-linux-android\" \"android\" \"linux-kernel\" \"x86-64\" \"portable\"))")
+
+;; Linux x86-64 SysV (`gs:`) target descriptor.
+(def- lc-td-linux () -> str
+  "(\"x86-64-linux\" \"x86-64\" \"linux\" \"elf64\" \"\" 0 0 (\"x86-64-linux\" \"linux-glibc\" \"linux\" \"linux-kernel\" \"x86-64\" \"portable\"))")
+
+;; Windows x64 COFF target descriptor.
+(def- lc-td-win64 () -> str
+  "(\"x86-64-pc-windows-msvc\" \"x86-64\" \"windows\" \"coff64\" \"\" 0 64 (\"x86-64-pc-windows-msvc\" \"windows\" \"x86-64\" \"portable\"))")
+
+;; Android AArch64 target descriptor.
+(def- lc-td-a64-android () -> str
+  "(\"aarch64-linux-android\" \"aarch64\" \"android\" \"elf64\" \"\" 0 64 (\"aarch64-linux-android\" \"android\" \"linux-kernel\" \"aarch64\" \"portable\"))")
+
+;; Two static callback descriptors ((cb-label alien-fn params ret-ty) ...) used by every callback emitter probe.
+(def- lc-cbs () -> str
+  "((\"__alien_cb_0_lc2_ok\" \"lc2-ok\" ((x . i64)) \"i64\") (\"__alien_cb_1_lc2_f\" \"lc2-f\" ((a . i64) (b . f64) (c . i32)) \"f64\"))")
+
+;; Synthetic negative IR fixtures proving the scanner rejects the pre-fix unbalanced store, a torn clear, an
+;; unwitnessed catch-path set, a lone deleted post-pass label, a complete 8-instruction clear carrying a deleted
+;; post-pass label, a catch-path set whose witness call sits in another block (label or jump in between), and a
+;; catch arm whose accounting call and store are both deleted.
+(def- lc-ir-negatives ((st (list i64))) -> (list i64) !io
+  (let* ((good (cons (list 0 "neg_ok") (lc-clear-seq ".Lneg_ok")))
+         (gcall (append good (list (list 0 ".Ltramp_catr_ok") (list 9 "rt_ffi_set_last_err_val") (list 21))))
+         (gnone (append good (list (list 0 ".Ltramp_catr_none") (list 21))))
+         (gcat (list (list 0 "neg_cat") (list 0 ".Ltramp_catr_neg") (list 9 "rt_ffi_set_last_err_val") (list 150 70048 1)))
+         (raw (list (list 0 "neg_raw") (list 150 70048 0) (list 21)))
+         (torn (list (list 0 "neg_torn") (list 70 11 70048) (list 28 11 11) (list 5 "e" ".Ln") (list 150 70048 0)
+                     (list 15 11 "rt_lib_err_active") (list 4 10 -1) (list 0 ".Ln")))
+         (unset (list (list 0 "neg_set") (list 150 70048 1) (list 9 "rt_ffi_set_last_err_val")))
+         (stale (list (list 0 "neg_stale") (list 0 ".Ltramp_r15ce_neg_stale_0")))
+         (stale8 (cons (list 0 "neg_stale8") (lc-clear-seq ".Ltramp_r15ce_neg_stale_0")))
+         (xlbl (list (list 0 "neg_xlbl") (list 9 "rt_ffi_set_last_err_val") (list 0 ".Ltramp_catr_neg") (list 150 70048 1)))
+         (xjmp (list (list 0 "neg_xjmp") (list 9 "rt_ffi_set_last_err_val") (list 7 ".Lneg_out") (list 150 70048 1)))
+         (s1 (lc-ir-chk st "2a negative control: one synthetic balanced clear is accepted" good 1 0))
+         (r-gcat (lc-ir-result gcat))
+         (s2 (lc-chk s1 "2a negative control: a catch-path TC[70048] = 1 right after its own witness call is accepted"
+               (equal r-gcat (list 0 0 0 0 1))))
+         (s2c (lc-chk s2 (cat "2a negatives: a catch arm keeping only its accounting call (store absent) is accepted;"
+                              " one with both the call and the store deleted is rejected")
+                (and (lc-ir-ok-p (lc-ir-result gcall) 1 1) (not (lc-ir-ok-p (lc-ir-result gnone) 1 1)))))
+         (r-raw (lc-ir-result raw))
+         (r-torn (lc-ir-result torn))
+         (r-unset (lc-ir-result unset))
+         (r-stale (lc-ir-result stale))
+         (r-stale8 (lc-ir-result stale8))
+         (r-xlbl (lc-ir-result xlbl))
+         (r-xjmp (lc-ir-result xjmp))
+         (s3 (lc-chk s2c "2a negatives: raw (150 70048 0), torn clear, unwitnessed TC[70048] = 1, and r15ce label all rejected"
+               (and (fx= (nth 1 r-raw) 1) (fx= (nth 0 r-torn) 0) (fx= (nth 1 r-torn) 1)
+                    (fx= (nth 2 r-unset) 1) (fx= (nth 3 r-stale) 1)))))
+    (lc-chk s3 (cat "2a negatives: full 8-insn .Ltramp_r15ce_ clear (balanced=" (str (nth 0 r-stale8)) " raw="
+                    (str (nth 1 r-stale8)) " stale=" (str (nth 3 r-stale8)) ") and cross-block catch witnesses rejected")
+      (and (fx= (nth 0 r-stale8) 0) (fx= (nth 1 r-stale8) 1) (fx= (nth 3 r-stale8) 2)
+           (fx= (nth 2 r-xlbl) 1) (fx= (nth 2 r-xjmp) 1)))))
+
+;; Group 2a: the generic tc-r15 trampoline balances ffi-last-err in every emitter path; gs/Win64/AArch64 pins hold.
+(def- lc-ir-audit ((st (list i64)) (comp str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((s0 (lc-ir-negatives st))
+         (s1 (lc-ir-chk s0 "2a tc-r15 generic xa-be-x64-emit-export-c-tramp-sysv-v2-err: entry + exit clears"
+               (lc-call-ir comp "xa-be-x64-emit-export-c-tramp-sysv-v2-err" "(\"lc2_x\" \"xfn_x\" ((a . i64)) \"i64\" t -9)") 2 1))
+         (s2 (lc-ir-chk s1 "2a tc-r15 outlined-helper export (sysv-v2-opt out-p)"
+               (lc-call-ir comp "xa-be-x64-emit-export-c-tramp-sysv-v2-opt"
+                 "(\"lc2_o\" \"xfn_o\" ((a . i64) (b . f64)) \"f64\" t 0 t)") 2 1))
+         (s3 (lc-ir-chk s2 "2a tc-r15 declined export via xa-be-x64-emit-export-c-tramp-lbl-td"
+               (lc-call-ir comp "xa-be-x64-emit-export-c-tramp-lbl-td"
+                 (cat "((export-c \"lc2_d\" lc2-d ((x . i64)) \"i64\") \"\" \"xfn_d\" " (lc-td-android) ")")) 2 1))
+         (s4 (lc-ir-chk s3 "2a tc-r15 accepted leaf slow arm via xa-be-x64-leaf-emit-tramp-td"
+               (lc-call-ir comp "xa-be-x64-leaf-emit-tramp-td"
+                 (cat "(\"lc2_l\" \"xfn_l\" ((a . i64)) \"i64\" 0 ((0 \".Lleaf_lc2_l\") (21)) " (lc-td-android) ")")) 2 1))
+         (s5 (lc-ir-chk s4 "2a tc-r15 static callbacks via xa-be-x64-emit-callback-tramps (2 callbacks)"
+               (lc-call-ir comp "xa-be-x64-emit-callback-tramps" (cat "(" (lc-cbs) " " (lc-td-android) " nil)")) 4 2))
+         (s6 (lc-ir-chk s5 "2a regression: gs: SysV static callbacks keep fast + reentrant entry/exit clears"
+               (lc-call-ir comp "xa-be-x64-emit-callback-tramps" (cat "(" (lc-cbs) " " (lc-td-linux) " nil)")) 8 4))
+         (s7 (lc-ir-chk s6 "2a regression: gs: SysV leaf slow arm"
+               (lc-call-ir comp "xa-be-x64-leaf-emit-tramp-td"
+                 (cat "(\"lc2_g\" \"xfn_g\" ((a . i64)) \"i64\" 0 ((0 \".Lleaf_lc2_g\") (21)) " (lc-td-linux) ")")) 4 2))
+         (rw (lc-call comp "xa-be-x64-emit-callback-tramps" (cat "(" (lc-cbs) " " (lc-td-win64) " nil)")))
+         (s8 (lc-chk s7 "2a regression: Win64 callbacks clear through rt_ffi_clear_last_err (2 per trampoline, 0 raw)"
+               (and (fx= (at rw 0) 0) (fx= (lc-count (at rw 1) "(9 \"rt_ffi_clear_last_err\")" 0 0) 4)
+                    (fx= (lc-count (at rw 1) "(150 70048 0)" 0 0) 0))))
+         (ra (lc-call comp "xa-be-a64-emit-callback-tramps" (cat "(" (lc-cbs) " t " (lc-td-a64-android) " nil)")))
+         (s9 (lc-chk s8 "2a regression: AArch64 Android callbacks keep both balanced rt_lib_err_active clears"
+               (and (fx= (at ra 0) 0) (fx= (lc-count (at ra 1) "(adr-lbl 17 \"rt_lib_err_active\")" 0 0) 4))))
+         (rp (lc-call comp "xa-be-x64-leaf-patch-r15-err" "(() \"lc2_p\" 0 ())")))
+    (lc-chk s9 "2b removal pin: xa-be-x64-leaf-patch-r15-err no longer exists in the compiler"
+      (and (not (fx= (at rp 0) 0)) (s/contains (cat (at rp 1) (at rp 2)) "Unknown exported function")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; 2c. Disassembly audit (llvm-objdump -d -r)
+;; ---------------------------------------------------------------------------------------------------------------
+
+;; Parse an objdump address token such as `14da:` or `00000000000014f8:` (nil when malformed).
+(def- lc-pc ((tok str)) -> (? i64)
+  (if (and (fx> (len tok) 1) (s/ends-with tok ":")) (lc-hex (cat "0x" (sub tok 0 (fx- (len tok) 1)))) nil))
+
+;; Normalize one objdump row to `(pc "I <insn>")` (the `#` comment stripped) or `(pc "R <reloc-type> <target>")`,
+;; where pc is the decoded instruction address or relocation offset, or nil for any other row.
+(def- lc-dis-item ((row str)) -> (? (list any))
+  (let* ((ci (string-find row "#" 0))
+         (code (if (fx>= ci 0) (sub row 0 ci) row))
+         (ts (s/split-ws code))
+         (pc (if (pairp ts) (lc-pc (car ts)) nil)))
+    (cond
+      ((or (null pc) (null (cdr ts))) nil)
+      ((s/starts-with (nth 1 ts) "R_X86_64_") (list pc (cat "R " (string-join (cdr ts) " "))))
+      (t (list pc (cat "I " (string-join (cdr ts) " ")))))))
+
+;; Address-carrying items of symbol `sym`: rows after its `<sym>:` header up to the next symbol header.
+(def- lc-dis-body ((rows (list str)) (sym str) (in bool) (acc (list any))) -> (list any)
+  (cond
+    ((null rows) (reverse acc))
+    ((and (s/ends-with (car rows) ">:") (not (s/starts-with (car rows) " ")))
+     (cond
+       ((s/ends-with (car rows) (cat "<" sym ">:")) (lc-dis-body (cdr rows) sym t acc))
+       (in (reverse acc))
+       (t (lc-dis-body (cdr rows) sym nil acc))))
+    (in (let ((it (lc-dis-item (car rows))))
+          (lc-dis-body (cdr rows) sym t (if (null it) acc (cons it acc)))))
+    (t (lc-dis-body (cdr rows) sym nil acc))))
+
+;; Text of item i of w, or "" past the end.
+(def- lc-tx-at ((w (list any)) (i i64)) -> str
+  (if (fx< i (len w)) (nth 1 (nth i w)) ""))
+
+;; Address of item i of w, or -1 past the end.
+(def- lc-pc-at ((w (list any)) (i i64)) -> i64
+  (if (fx< i (len w)) (nth 0 (nth i w)) -1))
+
+;; Mnemonic of an `I` item text, or "".
+(def- lc-mn ((tx str)) -> str
+  (let ((ts (s/split-ws tx)))
+    (if (and (fx>= (len ts) 2) (equal (car ts) "I")) (nth 1 ts) "")))
+
+;; Decoded target address of a direct `j*` branch item text, or nil.
+(def- lc-branch-target ((tx str)) -> (? i64)
+  (let ((ts (s/split-ws tx)))
+    (if (and (fx>= (len ts) 3) (equal (car ts) "I") (s/starts-with (nth 1 ts) "j")) (lc-hex (nth 2 ts)) nil)))
+
+;; Every direct branch target address in a symbol body.
+(def- lc-dis-targets ((xs (list any)) (acc (list i64))) -> (list i64)
+  (if (null xs)
+    acc
+    (let ((bt (lc-branch-target (nth 1 (car xs)))))
+      (lc-dis-targets (cdr xs) (if (null bt) acc (cons bt acc))))))
+
+;; True for an item text that ends straight-line flow (return, unconditional jump, trap).
+(def- lc-dis-term-p ((tx str)) -> bool
+  (member (lc-mn tx) '("ret" "retq" "jmp" "jmpq" "ud2")))
+
+;; True when some address in `tgts` lies strictly between lo and hi.
+(def- lc-inside-p ((tgts (list i64)) (lo i64) (hi i64)) -> bool
+  (cond
+    ((null tgts) nil)
+    ((and (fx> (car tgts) lo) (fx< (car tgts) hi)) t)
+    (t (lc-inside-p (cdr tgts) lo hi))))
+
+;; Length of the balanced clear window at the head of `xs` for TC operand `tc`, or 0. The window must be exact; its
+;; `je` must target the address of the instruction right after `lock xaddq` (the zero case skips only the clear);
+;; the `leaq (%rip), %r11` must be the 7-byte REX.W+R 8D ModRM disp32 encoding (next instruction at LEA+7) with the
+;; rt_lib_err_active relocation (one of `relocs`) exactly at its disp32 field (LEA+3 == next PC - 4); and no direct
+;; branch target in `tgts` may land strictly inside the window (after its first instruction and before the
+;; post-xaddq address), so no second predecessor can enter past the load / test / je predicate.
+(def- lc-dis-clear-len ((xs (list any)) (tc str) (relocs (list str)) (tgts (list i64))) -> i64
+  (let* ((w (lc-take xs 10 nil))
+         (k (cond
+              ((equal (lc-tx-at w 7) "I lock xaddq %r10, (%r11)") 8)
+              ((and (equal (lc-tx-at w 7) "I lock") (equal (lc-tx-at w 8) "I xaddq %r10, (%r11)")) 9)
+              (t 0)))
+         (jt (if (s/starts-with (lc-tx-at w 2) "I je ") (lc-branch-target (lc-tx-at w 2)) nil)))
+    (if (and (fx> k 0) (not (null jt))
+             (equal (lc-tx-at w 0) (cat "I movq " tc ", %r11"))
+             (equal (lc-tx-at w 1) "I testq %r11, %r11")
+             (equal (lc-tx-at w 3) (cat "I movq $0x0, " tc))
+             (equal (lc-tx-at w 4) "I leaq (%rip), %r11")
+             (member (lc-tx-at w 5) relocs)
+             (fx= (lc-pc-at w 6) (fx+ (lc-pc-at w 4) 7))
+             (fx= (lc-pc-at w 5) (fx+ (lc-pc-at w 4) 3)) (fx= (lc-pc-at w 5) (fx- (lc-pc-at w 6) 4))
+             (equal (lc-tx-at w 6) "I movq $-0x1, %r10")
+             (s/starts-with (lc-tx-at w k) "I ")
+             (fx= jt (lc-pc-at w k))
+             (not (lc-inside-p tgts (lc-pc-at w 0) (lc-pc-at w k))))
+      k
+      0)))
+
+;; True when item `it` is an actual `call`/`callq` of rt_ffi_set_last_err_val: by decoded target, or through the
+;; call's rel32 relocation `rel` (the next item) at the call address + 1. Non-call mentions never count.
+(def- lc-dis-witness-p ((it (list any)) (rel (? (list any)))) -> bool
+  (let ((ts (s/split-ws (nth 1 it))))
+    (and (fx>= (len ts) 3) (equal (car ts) "I") (member (nth 1 ts) '("call" "callq"))
+         (or (equal (nth (fx- (len ts) 1) ts) "<rt_ffi_set_last_err_val>")
+             (and (pairp rel) (fx= (nth 0 rel) (fx+ (nth 0 it) 1))
+                  (member (nth 1 rel) '("R R_X86_64_PLT32 rt_ffi_set_last_err_val-0x4"
+                                        "R R_X86_64_PC32 rt_ffi_set_last_err_val-0x4")))))))
+
+;; Scan one symbol body, returning (balanced stray unpaired-one-store catch-calls) for TC operand `tc`. `stray`
+;; counts every reference to the TC slot outside a balanced clear window and the catch store `movq $0x1`, so any
+;; alternative raw clear encoding fails. The call witness for a catch store holds only in straight-line code: it
+;; resets at any direct branch target in `tgts` and after any return, unconditional jump, or trap. `catch-calls`
+;; counts every real rt_ffi_set_last_err_val call, so a catch arm whose call and store are both gone is visible.
+(def- lc-dis-scan ((xs (list any)) (tc str) (relocs (list str)) (tgts (list i64)) (seen bool) (bal i64) (raw i64) (bad i64)
+                   (ncat i64))
+    -> (list i64)
+  (if (null xs)
+    (list bal raw bad ncat)
+    (let* ((it (car xs))
+           (tx (nth 1 it))
+           (sn (and seen (not (member (nth 0 it) tgts))))
+           (k (lc-dis-clear-len xs tc relocs tgts)))
+      (cond
+        ((fx> k 0) (lc-dis-scan (lc-drop xs k) tc relocs tgts nil (fx+ bal 1) raw bad ncat))
+        ((equal tx (cat "I movq $0x1, " tc))
+         (lc-dis-scan (cdr xs) tc relocs tgts sn bal raw (if sn bad (fx+ bad 1)) ncat))
+        ((s/contains tx tc) (lc-dis-scan (cdr xs) tc relocs tgts sn bal (fx+ raw 1) bad ncat))
+        ((lc-dis-witness-p it (if (pairp (cdr xs)) (car (cdr xs)) nil))
+         (lc-dis-scan (cdr xs) tc relocs tgts t bal raw bad (fx+ ncat 1)))
+        ((lc-dis-term-p tx) (lc-dis-scan (cdr xs) tc relocs tgts nil bal raw bad ncat))
+        (t (lc-dis-scan (cdr xs) tc relocs tgts sn bal raw bad ncat))))))
+
+;; Audit one symbol body: (balanced stray unpaired-one-store catch-calls).
+(def- lc-dis-audit ((xs (list any)) (tc str) (relocs (list str))) -> (list i64)
+  (lc-dis-scan xs tc relocs (lc-dis-targets xs nil) nil 0 0 0 0))
+
+;; True when audit result `r` has exactly `want` balanced clears, zero stray TC slot references, zero unwitnessed
+;; catch stores, and exactly `ncat` real catch accounting calls (one per expected catch arm, even when the arm's
+;; flag store is absent because the helper performs it).
+(def- lc-dis-ok-p ((r (list i64)) (want i64) (ncat i64)) -> bool
+  (equal r (list want 0 0 ncat)))
+;; Parse a lowercase `0x`-prefixed hex literal (nil on malformed input).
+(def- lc-hex ((h str)) -> (? i64)
+  (if (and (fx> (len h) 2) (s/starts-with h "0x")) (lc-hex-loop h 2 0) nil))
+
+;; Accumulate the hex digits of h from byte i.
+(def- lc-hex-loop ((h str) (i i64) (acc i64)) -> (? i64)
+  (if (fx>= i (len h))
+    acc
+    (let* ((b (byte h i))
+           (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87)) (t -1))))
+      (if (fx< d 0) nil (lc-hex-loop h (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+;; Format a non-negative integer as lowercase `0x` hex.
+(def- lc-to-hex ((n i64)) -> str
+  (if (fx= n 0) "0x0" (cat "0x" (lc-to-hex-loop n ""))))
+
+;; Prepend the hex digits of n onto acc.
+(def- lc-to-hex-loop ((n i64) (acc str)) -> str
+  (if (fx= n 0) acc (lc-to-hex-loop (fxshr n 4) (cat (sub "0123456789abcdef" (fxand n 15) (fx+ (fxand n 15) 1)) acc))))
+
+;; Accepted relocations for `leaq (%rip), %r11` of rt_lib_err_active: by symbol, or `.data+(off - 4)` from `-t`.
+(def- lc-err-relocs ((table (list str))) -> (list str)
+  (let ((row (lc-find-row table " rt_lib_err_active")))
+    (if (null row)
+      (list "R R_X86_64_PC32 rt_lib_err_active-0x4")
+      (let ((off (lc-hex (cat "0x" (lc-strip-zeros (car (s/split-ws row)))))))
+        (list "R R_X86_64_PC32 rt_lib_err_active-0x4"
+              (if (and (s/contains row " .data") (not (null off)) (fx>= off 4))
+                (cat "R R_X86_64_PC32 .data+" (lc-to-hex (fx- off 4)))
+                "R R_X86_64_PC32 rt_lib_err_active-0x4"))))))
+
+;; Strip leading zeros from a hex digit string, keeping at least one digit.
+(def- lc-strip-zeros ((h str)) -> str
+  (if (and (fx> (len h) 1) (equal (sub h 0 1) "0")) (lc-strip-zeros (sub h 1 (len h))) h))
+
+;; First `-t` row ending with suffix, or nil.
+(def- lc-find-row ((rows (list str)) (suffix str)) -> (? str)
+  (cond
+    ((null rows) nil)
+    ((s/ends-with (s/trim (car rows)) suffix) (car rows))
+    (t (lc-find-row (cdr rows) suffix))))
+
+;; Names of every static callback trampoline (`__alien_cb_*`) in a `-t` symbol table.
+(def- lc-cb-syms ((rows (list str)) (acc (list str))) -> (list str)
+  (if (null rows)
+    (reverse acc)
+    (let* ((ts (s/split-ws (car rows)))
+           (nm (if (pairp ts) (nth (fx- (len ts) 1) ts) "")))
+      (lc-cb-syms (cdr rows) (if (s/starts-with nm "__alien_cb_") (cons nm acc) acc)))))
+
+;; Audit each symbol in syms with `lc-dis-ok-p` for `want` balanced clears and `ncat` catch accounting calls.
+(def- lc-dis-syms ((st (list i64)) (tag str) (rows (list str)) (syms (list str)) (tc str) (relocs (list str)) (want i64)
+                   (ncat i64))
+    -> (list i64) !io
+  (if (null syms)
+    st
+    (let* ((body (lc-dis-body rows (car syms) nil nil))
+           (r (lc-dis-audit body tc relocs))
+           (s1 (lc-chk st (cat "2c " tag " " (car syms) ": balanced=" (str (nth 0 r)) " stray=" (str (nth 1 r))
+                               " unpaired-set=" (str (nth 2 r)) " catch-calls=" (str (nth 3 r)) " (want " (str want)
+                               "/0/0/" (str ncat) ")")
+                 (and (pairp body) (lc-dis-ok-p r want ncat)))))
+      (lc-dis-syms s1 tag rows (cdr syms) tc relocs want ncat))))
+
+;; Index of the first item of xs whose mnemonic is in `mns`, or -1.
+(def- lc-dis-find-mn ((xs (list any)) (mns (list str)) (i i64)) -> i64
+  (cond
+    ((null xs) -1)
+    ((member (lc-mn (nth 1 (car xs))) mns) i)
+    (t (lc-dis-find-mn (cdr xs) mns (fx+ i 1)))))
+
+;; True when any item text of xs contains any of `needles`.
+(def- lc-dis-mentions-p ((xs (list any)) (needles (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((lc-any-sub-p (nth 1 (car xs)) needles) t)
+    (t (lc-dis-mentions-p (cdr xs) needles))))
+
+;; True when hay contains any of `needles`.
+(def- lc-any-sub-p ((hay str) (needles (list str))) -> bool
+  (cond ((null needles) nil) ((s/contains hay (car needles)) t) (t (lc-any-sub-p hay (cdr needles)))))
+
+;; True when some item of xs is one of the relocation texts `relocs`.
+(def- lc-dis-has-reloc-p ((xs (list any)) (relocs (list str))) -> bool
+  (cond ((null xs) nil) ((member (nth 1 (car xs)) relocs) t) (t (lc-dis-has-reloc-p (cdr xs) relocs))))
+
+;; Pin the live probe's selected TC-free leaf in disassembly: a frameless guard that reads rt_lib_err_active, a
+;; `jne` whose target is the address right after the frameless fast `retq`, and the slow arm starting there with the
+;; general trampoline's `pushq %rbx`. Returns the slow target address, or -1 when the shape does not hold.
+(def- lc-dis-leaf-slow ((body (list any)) (tc str) (relocs (list str))) -> i64
+  (let* ((ij (lc-dis-find-mn body '("jne") 0))
+         (ir (lc-dis-find-mn body '("ret" "retq") 0))
+         (pre (lc-take body (if (fx> ij 0) ij 0) nil))
+         (fast (if (and (fx> ij 0) (fx> ir ij)) (lc-take (lc-drop body (fx+ ij 1)) (fx- ir ij) nil) nil))
+         (slow (if (fx> ir 0) (lc-drop body (fx+ ir 1)) nil))
+         (bt (if (fx> ij 0) (lc-branch-target (lc-tx-at body ij)) nil))
+         (frame (list "%rsp" "%rbp" "push" "call" tc)))
+    (if (and (fx> ij 0) (fx> ir ij) (pairp slow) (not (null bt))
+             (lc-dis-has-reloc-p pre relocs)
+             (not (lc-dis-mentions-p pre frame))
+             (not (lc-dis-mentions-p fast frame))
+             (fx= bt (lc-pc-at slow 0))
+             (equal (lc-tx-at slow 0) "I pushq %rbx"))
+      bt
+      -1)))
+
+;; Synthetic objdump negatives for the address-checked clear window, its exact relocation field, direct entries into
+;; its interior, the dominating catch-call witness, and the required catch accounting call of each catch arm.
+(def- lc-dis-negatives ((st (list i64))) -> (list i64) !io
+  (let* ((relocs (list "R R_X86_64_PC32 rt_lib_err_active-0x4"))
+         (tc "0x111a0(%r15)")
+         (ld (list 16 "I movq 0x111a0(%r15), %r11")) (ts (list 23 "I testq %r11, %r11"))
+         (je (list 26 "I je 0x3e <f+0x3e>"))
+         (st0 (list 32 "I movq $0x0, 0x111a0(%r15)")) (lea (list 43 "I leaq (%rip), %r11"))
+         (rel (list 46 "R R_X86_64_PC32 rt_lib_err_active-0x4")) (m1 (list 50 "I movq $-0x1, %r10"))
+         (lk (list 57 "I lock")) (xa (list 58 "I xaddq %r10, (%r11)")) (nx (list 62 "I movq %rbp, 0x158(%r15)"))
+         (ok (list ld ts je st0 lea rel m1 lk xa nx))
+         (bare (list (list 16 "I movq $0x0, 0x111a0(%r15)") (list 27 "I movq %rbp, 0x158(%r15)")))
+         (wrong (list ld ts je st0 lea (list 46 "R R_X86_64_PC32 rt_lib_tc_count-0x4") m1
+                      (list 57 "I lock xaddq %r10, (%r11)") nx))
+         (wje (list ld ts (list 26 "I je 0x0 <f>") st0 lea rel m1 lk xa nx))
+         (wje2 (list ld ts (list 26 "I je 0x39 <f+0x39>") st0 lea rel m1 lk xa nx))
+         (drel (list ld ts je st0 lea m1 (list 53 "R R_X86_64_PC32 rt_lib_err_active-0x4") lk xa nx))
+         (alt (list (list 16 "I movl $0x0, 0x111a0(%r15)") (list 27 "I andq $0x0, 0x111a0(%r15)")
+                    (list 35 "I xorl %eax, %eax") (list 37 "I movq %rax, 0x111a0(%r15)")))
+         (rel1 (list ld ts je st0 lea (list 44 "R R_X86_64_PC32 rt_lib_err_active-0x4") m1 lk xa nx))
+         (rel4 (list ld ts je st0 lea (list 47 "R R_X86_64_PC32 rt_lib_err_active-0x4") m1 lk xa nx))
+         (len8 (list ld ts je st0 lea (list 47 "R R_X86_64_PC32 rt_lib_err_active-0x4") (list 51 "I movq $-0x1, %r10")
+                     lk xa nx))
+         (in-st (cons (list 10 "I jne 0x20 <f+0x20>") ok))
+         (in-lea (cons (list 10 "I jne 0x2b <f+0x2b>") ok))
+         (in-xa (cons (list 10 "I jne 0x3a <f+0x3a>") ok))
+         (in-back (append ok (list (list 69 "I jmp 0x20 <f+0x20>"))))
+         (at-head (cons (list 10 "I jne 0x10 <f+0x10>") ok))
+         (at-next (append ok (list (list 69 "I jmp 0x3e <f+0x3e>"))))
+         (cat-ok (list (list 16 "I callq 0x900 <rt_ffi_set_last_err_val>") (list 21 "I movq $0x1, 0x111a0(%r15)")))
+         (cat-rel (list (list 16 "I callq 0x15 <f+0x15>") (list 17 "R R_X86_64_PLT32 rt_ffi_set_last_err_val-0x4")
+                        (list 21 "I movq $0x1, 0x111a0(%r15)")))
+         (cat-sub (list (list 16 "I leaq (%rip), %rdi") (list 19 "R R_X86_64_PC32 rt_ffi_set_last_err_val-0x4")
+                        (list 23 "I movq $0x1, 0x111a0(%r15)")))
+         (cat-nc (list (list 16 "I movq 0x900 <rt_ffi_set_last_err_val>, %rax") (list 23 "I movq $0x1, 0x111a0(%r15)")))
+         (cat-br (list (list 16 "I je 0x1b <f+0x1b>") (list 22 "I callq 0x900 <rt_ffi_set_last_err_val>")
+                       (list 27 "I movq $0x1, 0x111a0(%r15)")))
+         (cat-ret (list (list 16 "I callq 0x900 <rt_ffi_set_last_err_val>") (list 21 "I retq")
+                        (list 22 "I movq $0x1, 0x111a0(%r15)")))
+         (arm-full (append ok (list (list 69 "I callq 0x900 <rt_ffi_set_last_err_val>")
+                                    (list 74 "I movq $0x1, 0x111a0(%r15)") (list 85 "I retq"))))
+         (arm-call (append ok (list (list 69 "I callq 0x900 <rt_ffi_set_last_err_val>") (list 74 "I retq"))))
+         (arm-none (append ok (list (list 69 "I nopl (%rax,%rax)") (list 70 "R R_X86_64_PLT32 rt_ffi_set_last_err_val-0x4")
+                                    (list 74 "I nopw %cs:(%rax,%rax)") (list 85 "I retq"))))
+         (arm-store (append ok (list (list 69 "I nopl (%rax,%rax)") (list 70 "R R_X86_64_PLT32 rt_ffi_set_last_err_val-0x4")
+                                     (list 74 "I movq $0x1, 0x111a0(%r15)") (list 85 "I retq"))))
+         (r-ok (lc-dis-audit ok tc relocs))
+         (r-bare (lc-dis-audit bare tc relocs))
+         (r-wrong (lc-dis-audit wrong tc relocs))
+         (r-wje (lc-dis-audit wje tc relocs))
+         (r-wje2 (lc-dis-audit wje2 tc relocs))
+         (r-drel (lc-dis-audit drel tc relocs))
+         (r-alt (lc-dis-audit alt tc relocs))
+         (s1 (lc-chk st (cat "2c negatives: synthetic address-checked clear accepted; bare store, wrong xadd target, je 0x0 <f>,"
+                             " je to the xadd, detached relocation, and movl/andq/movq-reg raw clears rejected")
+               (and (equal r-ok (list 1 0 0 0)) (equal r-bare (list 0 1 0 0))
+                    (fx= (nth 0 r-wrong) 0) (fx>= (nth 1 r-wrong) 1)
+                    (fx= (nth 0 r-wje) 0) (fx>= (nth 1 r-wje) 1)
+                    (fx= (nth 0 r-wje2) 0) (fx>= (nth 1 r-wje2) 1)
+                    (fx= (nth 0 r-drel) 0) (fx>= (nth 1 r-drel) 1)
+                    (equal r-alt (list 0 3 0 0)))))
+         (r-rel1 (lc-dis-audit rel1 tc relocs))
+         (r-rel4 (lc-dis-audit rel4 tc relocs))
+         (r-len8 (lc-dis-audit len8 tc relocs))
+         (s2 (lc-chk s1 (cat "2c negatives: rt_lib_err_active relocation at LEA+1 or LEA+4 (not the disp32 field at"
+                             " next PC - 4), or an 8-byte leaq with the relocation at next PC - 4, rejected")
+               (and (fx= (nth 0 r-rel1) 0) (fx>= (nth 1 r-rel1) 1)
+                    (fx= (nth 0 r-rel4) 0) (fx>= (nth 1 r-rel4) 1)
+                    (fx= (nth 0 r-len8) 0) (fx>= (nth 1 r-len8) 1))))
+         (r-in-st (lc-dis-audit in-st tc relocs))
+         (r-in-lea (lc-dis-audit in-lea tc relocs))
+         (r-in-xa (lc-dis-audit in-xa tc relocs))
+         (r-in-back (lc-dis-audit in-back tc relocs))
+         (s3 (lc-chk s2 (cat "2c negatives: direct jne/jmp entries into the clear window interior (raw store, leaq,"
+                             " xaddq; forward or backward) rejected; entries at its first insn or post-xaddq accepted")
+               (and (fx= (nth 0 r-in-st) 0) (fx>= (nth 1 r-in-st) 1)
+                    (fx= (nth 0 r-in-lea) 0) (fx>= (nth 1 r-in-lea) 1)
+                    (fx= (nth 0 r-in-xa) 0) (fx>= (nth 1 r-in-xa) 1)
+                    (fx= (nth 0 r-in-back) 0) (fx>= (nth 1 r-in-back) 1)
+                    (equal (lc-dis-audit at-head tc relocs) (list 1 0 0 0))
+                    (equal (lc-dis-audit at-next tc relocs) (list 1 0 0 0)))))
+         (s4 (lc-chk s3 (cat "2c negatives: catch store after a direct or relocated call is accepted; non-call operand,"
+                             " branch past the call, and call then retq rejected")
+               (and (equal (lc-dis-audit cat-ok tc relocs) (list 0 0 0 1))
+                    (equal (lc-dis-audit cat-rel tc relocs) (list 0 0 0 1))
+                    (equal (lc-dis-audit cat-sub tc relocs) (list 0 0 1 0))
+                    (equal (lc-dis-audit cat-nc tc relocs) (list 0 0 1 0))
+                    (equal (lc-dis-audit cat-br tc relocs) (list 0 0 1 1))
+                    (equal (lc-dis-audit cat-ret tc relocs) (list 0 0 1 1))))))
+    (lc-chk s4 (cat "2c negatives: a catch arm with call + store, or with only its call (helper stores), is accepted;"
+                    " NOPing both the call and the store (orphan PLT32 row), or only the call, is rejected")
+      (and (lc-dis-ok-p (lc-dis-audit arm-full tc relocs) 1 1)
+           (lc-dis-ok-p (lc-dis-audit arm-call tc relocs) 1 1)
+           (equal (lc-dis-audit arm-none tc relocs) (list 1 0 0 0))
+           (not (lc-dis-ok-p (lc-dis-audit arm-none tc relocs) 1 1))
+           (not (lc-dis-ok-p (lc-dis-audit arm-store tc relocs) 1 1))))))
+
+;; Audit one object: every export in `exps` plus every `__alien_cb_*` (exactly `ncb`) carries `want` balanced clears
+;; and `ncat` real catch accounting calls. `leaf` pins lc2_leaf_add1 as the selected TC-free leaf (t) or as declined
+;; to the general trampoline (nil).
+(def- lc-dis-obj ((st (list i64)) (od str) (tag str) (obj str) (exps (list str)) (ncb i64) (tc str) (want i64) (ncat i64)
+                  (leaf bool))
+    -> (list i64) (!io !fs-ro !exec)
+  (let* ((rd (lc-run (list od "-d" "-r" "--no-show-raw-insn" obj)))
+         (rt (lc-run (list od "-t" obj)))
+         (table (s/split-lines (at rt 1)))
+         (rows (s/split-lines (at rd 1)))
+         (relocs (lc-err-relocs table))
+         (cbs (lc-cb-syms table nil))
+         (lbody (lc-dis-body rows "lc2_leaf_add1" nil nil))
+         (slow (lc-dis-leaf-slow lbody tc relocs))
+         (s1 (lc-chk st (cat "2c " tag ": objdump ok and exactly " (str ncb) " static callback trampolines")
+               (and (fx= (at rd 0) 0) (fx= (at rt 0) 0) (fx= (len cbs) ncb))))
+         (s2 (if leaf
+               (lc-chk s1 (cat "2c " tag " lc2_leaf_add1: selected TC-free leaf; guard reads rt_lib_err_active, jne -> slow arm"
+                               " `pushq %rbx` at " (lc-to-hex (if (fx> slow 0) slow 0)) " right after the frameless fast retq")
+                 (fx> slow 0))
+               (lc-chk s1 (cat "2c " tag " lc2_leaf_add1: leaf declined; general trampoline from the entry (`pushq %rbx`),"
+                               " matching -DLC2_NO_LEAF")
+                 (and (fx< slow 0) (equal (lc-tx-at lbody 0) "I pushq %rbx"))))))
+    (lc-dis-syms s2 tag rows (append exps cbs) tc relocs want ncat)))
+;; ---------------------------------------------------------------------------------------------------------------
+;; 2d. Live C host
+;; ---------------------------------------------------------------------------------------------------------------
+
+;; Alien library: an eligible leaf, a trapping and an allocating non-leaf export, a nested-callback export, and two
+;; static ffi-callbacks (one returning normally, one trapping) registered with the C host.
+(def- lc-lib-src () -> str
+  (cat
+    "(extern-c c-reg \"lc2_reg_cb\" ((ok (c-fn ((x i64)) -> i64)) (bad (c-fn ((x i64)) -> i64))) -> i64)\n"
+    "(extern-c c-drive \"lc2_drive\" ((x i64)) -> i64)\n"
+    "(def cb-ok ((x i64)) -> i64 (fx+ x 1))\n"
+    "(def cb-trap ((x i64)) -> i64 (if (fx> x 0) (error \"lc2-cb-boom\") x))\n"
+    "(def add1 ((a i64)) -> i64 (fx+ a 1))\n"
+    "(def throw-err ((x i64)) -> i64 (error \"lc2-boom\"))\n"
+    "(def alloc-len ((x i64)) -> i64 (len (str x)))\n"
+    "(def reg () -> i64 !ffi (c-reg (ffi-callback cb-ok ((x i64)) -> i64) (ffi-callback cb-trap ((x i64)) -> i64)))\n"
+    "(def drive ((x i64)) -> i64 !ffi (fx+ (c-drive x) 0))\n"
+    "(export-c \"lc2_leaf_add1\" add1 ((a i64)) -> i64)\n"
+    "(export-c \"lc2_gen_throw\" throw-err ((x i64)) -> i64 :on-error -99)\n"
+    "(export-c \"lc2_gen_alloc\" alloc-len ((x i64)) -> i64)\n"
+    "(export-c \"lc2_register\" reg () -> i64)\n"
+    "(export-c \"lc2_drive_nested\" drive ((x i64)) -> i64 :on-error -98)\n"))
+
+;; Exported trampoline symbols of `lc-lib-src` audited in 2c.
+(def- lc-exports () -> (list str)
+  '("lc2_leaf_add1" "lc2_gen_throw" "lc2_gen_alloc" "lc2_register" "lc2_drive_nested"))
+
+;; C host head: declarations, the globalized rt_lib_err_active / rt_lib_tc_key probes, the stack-canary fast/slow
+;; leaf detector, and the assertion macros (LC2_NO_LEAF keeps only accounting checks for leafless objects).
+(def- lc-c-head () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <pthread.h>\n#include <semaphore.h>\n"
+    "int alien_lib_init(void), alien_lib_shutdown(void);\nconst char *alien_last_error(void);\n"
+    "int64_t lc2_leaf_add1(int64_t), lc2_gen_throw(int64_t), lc2_gen_alloc(int64_t), lc2_register(void);\n"
+    "int64_t lc2_drive_nested(int64_t);\n"
+    "extern int64_t rt_lib_err_active;\nextern uint64_t rt_lib_tc_key;\n"
+    "static int64_t (*g_ok)(int64_t), (*g_bad)(int64_t);\nstatic int g_nested_trap;\n"
+    "int64_t lc2_reg_cb(int64_t (*ok)(int64_t), int64_t (*bad)(int64_t)) { g_ok = ok; g_bad = bad; return 7; }\n"
+    "int64_t lc2_drive(int64_t x) { return g_nested_trap ? g_bad(x) : g_ok(x); }\n"
+    "static int64_t active(void) { return __atomic_load_n(&rt_lib_err_active, __ATOMIC_SEQ_CST); }\n"
+    "static int64_t tc_err(void) {\n"
+    "  char *tc = pthread_getspecific((pthread_key_t)rt_lib_tc_key);\n"
+    "  return tc ? *(volatile int64_t *)(tc + 70048) : -1;\n}\n"
+    "/* Returns 1 when the call left the stack below RSP untouched (TC-free leaf), 0 when it pushed (slow path). */\n"
+    "extern int probe_i64_1(int64_t (*fn)(int64_t), int64_t a, int64_t *out);\n"
+    "__asm__(\".text\\n.globl probe_i64_1\\nprobe_i64_1:\\n pushq %rbx\\n pushq %r12\\n subq $8, %rsp\\n\"\n"
+    "  \" movq %rdi, %rbx\\n movq %rdx, %r12\\n movq %rsi, %rdi\\n movabsq $0x5a5a5a5a5a5a5a5a, %r10\\n\"\n"
+    "  \" movq %r10, -24(%rsp)\\n call *%rbx\\n movq %rax, (%r12)\\n movabsq $0x5a5a5a5a5a5a5a5a, %r10\\n\"\n"
+    "  \" xorq -24(%rsp), %r10\\n sete %al\\n movzbl %al, %eax\\n addq $8, %rsp\\n popq %r12\\n popq %rbx\\n ret\\n\");\n"
+    "#define CHECK(x) do { if (!(x)) { fprintf(stderr, \"FAIL line %d: %s (active=%ld tcerr=%ld)\\n\", __LINE__, #x, \\\n"
+    "  (long)active(), (long)tc_err()); return __LINE__; } } while (0)\n"
+    "#ifdef LC2_NO_LEAF\n#define LEAF(a, fast) do { CHECK(lc2_leaf_add1(a) == (a) + 1); } while (0)\n#else\n"
+    "#define LEAF(a, fast) do { int64_t o_ = 0; CHECK(probe_i64_1(lc2_leaf_add1, (a), &o_) == (fast) && o_ == (a) + 1); } while (0)\n"
+    "#endif\n"
+    "#define CLEAN() CHECK(alien_last_error() == NULL && tc_err() == 0 && active() == 0)\n"
+    "#define OUTSTANDING() CHECK(alien_last_error() != NULL && tc_err() == 1 && active() == 1)\n"))
+
+;; C host thread B: owns an outstanding error across the main thread's callback, then clears it with its own callback.
+(def- lc-c-thread () -> str
+  (cat
+    "static sem_t s_b_trapped, s_main_done, s_b_cleared;\nstatic int g_b_status = -1;\n"
+    "static int b_status(void) { return __atomic_load_n(&g_b_status, __ATOMIC_SEQ_CST); }\n"
+    "/* Publishes its status before every sem_post and posts on every exit path, so the main thread never blocks. */\n"
+    "static void *thread_b(void *arg) {\n"
+    "  int st = 0;\n  (void)arg;\n"
+    "  if (lc2_gen_throw(1) != -99 || tc_err() != 1) st = 1;\n"
+    "  __atomic_store_n(&g_b_status, st, __ATOMIC_SEQ_CST);\n  sem_post(&s_b_trapped);\n"
+    "  if (st != 0) { sem_post(&s_b_cleared); return (void *)(intptr_t)st; }\n"
+    "  sem_wait(&s_main_done);\n"
+    "  if (alien_last_error() == NULL || tc_err() != 1) st = 2;\n"
+    "  else if (g_ok(9) != 10 || tc_err() != 0 || alien_last_error() != NULL) st = 3;\n"
+    "  __atomic_store_n(&g_b_status, st, __ATOMIC_SEQ_CST);\n  sem_post(&s_b_cleared);\n"
+    "  return (void *)(intptr_t)st;\n}\n"
+    "#define BSTATUS() do { if (b_status() != 0) { fprintf(stderr, \"FAIL line %d: thread B status %d\\n\", __LINE__, \\\n"
+    "  b_status()); return __LINE__; } } while (0)\n"))
+
+;; C host main: the Test #2 scenarios in order, each ending with exact TC[70048] / rt_lib_err_active assertions.
+(def- lc-c-main () -> str
+  (cat
+    "int main(void) {\n  pthread_t tb; void *br = (void *)9;\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  CHECK(lc2_register() == 7 && g_ok != NULL && g_bad != NULL);\n"
+    "  CLEAN(); LEAF(1, 1);\n"
+    "  /* 1. Primary reproducer: caught trap, then a static ffi-callback entered directly from C on the same thread. */\n"
+    "  CHECK(lc2_gen_throw(1) == -99); OUTSTANDING();\n"
+    "  CHECK(g_ok(41) == 42); CLEAN();\n"
+    "  LEAF(5, 1); LEAF(6, 1); CLEAN();\n"
+    "  /* 2. Callback catch path: a trapping callback counts its error once; a later callback clears it. */\n"
+    "  CHECK(g_bad(1) == 0); OUTSTANDING();\n  CHECK(g_bad(2) == 0); OUTSTANDING();\n"
+    "  CHECK(g_bad(0) == 0); CLEAN(); LEAF(7, 1);\n"
+    "  CHECK(g_bad(3) == 0); OUTSTANDING();\n  CHECK(g_ok(1) == 2); CLEAN(); LEAF(8, 1);\n"
+    "  /* 3. Non-leaf export normal return clears with balanced accounting. */\n"
+    "  CHECK(lc2_gen_throw(2) == -99); OUTSTANDING();\n  CHECK(lc2_gen_alloc(12345) == 5); CLEAN(); LEAF(9, 1);\n"
+    "  /* 4. An eligible leaf after a trap routes slow once, decrements to 0, then resumes fast. */\n"
+    "  CHECK(lc2_gen_throw(3) == -99); OUTSTANDING();\n  LEAF(10, 0); CLEAN(); LEAF(11, 1);\n"
+    "  /* 5. Callbacks nested in an export (C -> export -> C -> callback), returning normally and trapping. */\n"
+    "  CHECK(lc2_gen_throw(4) == -99); OUTSTANDING();\n  CHECK(lc2_drive_nested(41) == 42); CLEAN(); LEAF(12, 1);\n"
+    "  g_nested_trap = 1; CHECK(lc2_drive_nested(5) == 0); g_nested_trap = 0; CLEAN(); LEAF(13, 1);\n"
+    "  /* 6. A callback on this thread never clears an outstanding error owned by another thread. */\n"
+    "  sem_init(&s_b_trapped, 0, 0); sem_init(&s_main_done, 0, 0); sem_init(&s_b_cleared, 0, 0);\n"
+    "  CHECK(pthread_create(&tb, NULL, thread_b, NULL) == 0);\n  sem_wait(&s_b_trapped); BSTATUS();\n"
+    "  CHECK(active() == 1 && tc_err() == 0 && alien_last_error() == NULL);\n"
+    "  CHECK(g_ok(20) == 21);\n  CHECK(active() == 1 && tc_err() == 0 && alien_last_error() == NULL);\n"
+    "  LEAF(14, 0); CHECK(active() == 1);\n"
+    "  sem_post(&s_main_done);\n  sem_wait(&s_b_cleared); BSTATUS();\n  CLEAN(); LEAF(15, 1);\n"
+    "  CHECK(pthread_join(tb, &br) == 0 && br == (void *)0);\n  CLEAN(); LEAF(16, 1);\n"
+    "  puts(\"LC2_T2_ALL_OK\");\n  return 0;\n}\n"))
+
+;; Globalize the two probed runtime data symbols, link the C host with gcc, and run it under the 120 s `lc-run` limit.
+(def- lc-live-arm ((st (list i64)) (tools (list str)) (dir str) (tag str) (obj str) (defs (list str)))
+    -> (list i64) (!io !fs-ro !exec)
+  (let* ((objcopy (nth 0 tools))
+         (gcc (nth 1 tools))
+         (gobj (cat dir "/" tag "_g.o"))
+         (host (cat dir "/lc2_host.c"))
+         (exe (cat dir "/lc2_host_" tag))
+         (rc (lc-run (list objcopy "--globalize-symbol=rt_lib_err_active" "--globalize-symbol=rt_lib_tc_key" obj gobj)))
+         (rl (if (fx= (at rc 0) 0)
+               (lc-run (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra") (append defs (list "-o" exe host gobj "-lm" "-pthread"))))
+               rc))
+         (rx (if (fx= (at rl 0) 0) (lc-run (list exe)) rl))
+         (ok (and (fx= (at rx 0) 0) (s/contains (at rx 1) "LC2_T2_ALL_OK"))))
+    (if (not ok) (print (cat "    " tag ": " (s/trim (at rx 2)))) nil)
+    (lc-chk st (cat "2d live " tag ": trap -> callback -> TC[70048] == 0 && rt_lib_err_active == 0"
+                    (if (null defs) " && next leaf fast" " (leafless: accounting only)")
+                    "; callback catch, non-leaf, slow-once leaf, nested, cross-thread")
+      ok)))
+
+;; Compile `src` for `target` with extra flags into `obj`, recording a check.
+(def- lc-build ((st (list i64)) (alien str) (src str) (target str) (flags (list str)) (obj str) (tag str))
+    -> (list i64) (!io !fs-ro !exec)
+  (let ((r (lc-run (append (list alien "--target" target) (append flags (list "--out-obj" obj "--file" src))))))
+    (if (not (fx= (at r 0) 0)) (print (cat "    " (s/trim (at r 2)))) nil)
+    (lc-chk st (cat "build " tag) (fx= (at r 0) 0))))
+
+;; Groups 2c and 2d over the Android --lib (-O1, -O2), Android --acr --lib, and Linux gs: --lib objects. Every
+;; non---acr --lib object (those plus Win64 and AArch64 Android) is built under --verify-ir; `alien` rejects
+;; --verify-ir with --acr, so the --acr --lib object is covered by the 2c disassembly audit and the 2d live arm.
+(def- lc-object-groups ((st (list i64)) (alien str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/lc2.aln"))
+         (_w (write-file src (lc-lib-src)))
+         (_h (write-file (cat dir "/lc2_host.c") (cat (lc-c-head) (cat (lc-c-thread) (lc-c-main)))))
+         (and2 (cat dir "/and_o2.o")) (and1 (cat dir "/and_o1.o")) (acr (cat dir "/and_acr.o")) (lin (cat dir "/lin_o2.o"))
+         (s1 (lc-build st alien src "x86-64-linux-android" '("-O2" "--lib" "--verify-ir") and2
+               "x86-64-linux-android -O2 --lib --verify-ir"))
+         (s2 (lc-build s1 alien src "x86-64-linux-android" '("-O1" "--lib" "--verify-ir") and1
+               "x86-64-linux-android -O1 --lib --verify-ir"))
+         (s3 (lc-build s2 alien src "x86-64-linux-android" '("-O2" "--acr" "--lib") acr
+               "x86-64-linux-android -O2 --acr --lib (--verify-ir rejects --acr; disassembly + live audited)"))
+         (s3l (lc-build s3 alien src "x86-64-linux" '("-O2" "--lib" "--verify-ir") lin
+                "x86-64-linux -O2 --lib --verify-ir (gs: regression)"))
+         (s3w (lc-build s3l alien src "x86-64-pc-windows-msvc" '("-O2" "--lib" "--verify-ir") (cat dir "/w64_o2.o")
+                "x86-64-pc-windows-msvc -O2 --lib --verify-ir"))
+         (s4 (lc-build s3w alien src "aarch64-linux-android" '("-O2" "--lib" "--verify-ir") (cat dir "/a64_o2.o")
+               "aarch64-linux-android -O2 --lib --verify-ir"))
+         (od (lc-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+         (s5 (if (null od)
+               (lc-skip s4 "2c disassembly audits" "llvm-objdump")
+               (let* ((d0 (lc-dis-negatives s4))
+                      (d1 (lc-dis-obj d0 od "android-O2" and2 (lc-exports) 2 "0x111a0(%r15)" 2 1 t))
+                      (d2 (lc-dis-obj d1 od "android-O1" and1 (lc-exports) 2 "0x111a0(%r15)" 2 1 t))
+                      (d3 (lc-dis-obj d2 od "android-acr" acr (lc-exports) 2 "0x111a0(%r15)" 2 1 nil)))
+                 (lc-dis-obj d3 od "linux-gs" lin (lc-exports) 2 "%gs:0x111a0" 4 2 t))))
+         (objcopy (lc-tool "OBJCOPY" '("llvm-objcopy" "objcopy") '("/opt/llvm/bin/llvm-objcopy")))
+         (gcc (lc-tool "GCC" '("gcc") '("/usr/bin/gcc"))))
+    (cond
+      ((null gcc) (lc-skip s5 "2d live C host arms" "gcc"))
+      ((null objcopy) (lc-skip s5 "2d live C host arms" "objcopy"))
+      (t (let* ((tools (list objcopy gcc))
+                (l1 (lc-live-arm s5 tools dir "android-O2" and2 nil))
+                (l2 (lc-live-arm l1 tools dir "android-O1" and1 nil))
+                (l3 (lc-live-arm l2 tools dir "android-acr" acr '("-DLC2_NO_LEAF"))))
+           (lc-live-arm l3 tools dir "linux-gs" lin nil))))))
+
+;; Entrypoint running every landed Section 5.2 group (Test #2). Fail-closed: any FAIL or any SKIP (a missing
+;; llvm-objdump, gcc, or objcopy drops a mandatory group) exits 1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-build (sh/getenv "BUILD"))
+         (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
+         (alien (cat (sh/abs-path build) "/alien"))
+         (comp (cat alien "-compiler"))
+         (dir (sh/mktemp-dir "leaf-cabi"))
+         (_h (print "=== Test #2: post-trap rt_lib_err_active recovery (Wave 4B-0, Android x86-64 tc-r15) ==="))
+         (s0 (lc-chk (list 0 0 0) "native compiler and CLI available" (and (sh/file-p alien) (sh/file-p comp))))
+         (s1 (lc-ir-audit s0 comp))
+         (s2 (lc-object-groups s1 alien dir)))
+    (sh/rm-rf dir)
+    (print (cat "=== leaf_cabi_test: PASS=" (str (nth 0 s2)) " FAIL=" (str (nth 1 s2)) " SKIP=" (str (nth 2 s2)) " ==="))
+    (if (and (fx= (nth 1 s2) 0) (fx= (nth 2 s2) 0)) 0 1)))
