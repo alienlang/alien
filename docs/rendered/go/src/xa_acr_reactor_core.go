@@ -2632,6 +2632,16 @@ func xaAcrReactorCoreRepollRoutines() any {
 										},
 										[]any{
 											alSym("!="),
+											[]any{
+												alSym("load-acq"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("stc"), 130304}},
+												0,
+											},
+											0,
+										},
+										[]any{
+											alSym("!="),
 											[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("self_act")}, 216},
 											0,
 										},

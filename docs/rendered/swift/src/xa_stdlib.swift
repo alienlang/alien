@@ -522,20 +522,18 @@ func xaStdScanStr(_ s: String, _ idx: Int64, _ n: Int64, _ acc: [Any], _ term: I
         if (e < n && charCodeAt(s, e) == term) {
             return (e + 1, xaStdJoinRev(acc2))
         } else {
-            return (nil, (term == 34 ? "Unterminated string literal" : "Unterminated |symbol|"))
+            return xaStdUnclosedToken(term)
         }
     } else if charCodeAt(s, e) == term {
         return (e + 1, xaStdJoinRev(acc2))
     } else {
-        return xaStdScanStrEsc(s, e, n, acc2, term)
+        return xaStdScanStr(s, e + 2, n, (xaStdUnesc(stringRef(s, e + 1)), acc2), term)
     }
 }
 
-/// Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+/// Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 func xaStdScanStrEsc(_ s: String, _ idx: Int64, _ n: Int64, _ acc: [Any], _ term: Int64) -> (Int64?, String) {
-    let nxtch = stringRef(s, idx + 1)
-    let rep = xaStdUnesc(nxtch)
-    return xaStdScanStr(s, idx + 2, n, (rep, acc), term)
+    return xaStdScanStr(s, idx + 2, n, (xaStdUnesc(stringRef(s, idx + 1)), acc), term)
 }
 
 /// Slices one delimited token with no temporary chunk list on the common unescaped path.
@@ -548,7 +546,13 @@ func xaStdReadDelimited(_ s: String, _ idx: Int64, _ n: Int64, _ term: Int64) ->
     } else if (end + 1) >= n {
         return xaStdUnclosedToken(term)
     } else {
-        return xaStdScanStrEsc(s, end, n, (end > idx ? [sub(s, idx, end)] : nil), term)
+        return xaStdScanStr(
+            s,
+            end + 2,
+            n,
+            (xaStdUnesc(stringRef(s, end + 1)), (end > idx ? [sub(s, idx, end)] : nil)),
+            term
+        )
     }
 }
 
@@ -869,7 +873,9 @@ func xaStdParseRparen(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pf
         let val = xaStdCloseFrame(kind, items)
         let parent = parents.0
         let head = parent.0
-        return xaStdAttach(val, s, idx, n, head.1, parent.1, head.0, parents.1)
+        let ppfx = parent.1
+        let v = (ppfx == nil ? val : xaStdWrapQuotes(val, ppfx))
+        return xaStdParseLoop(s, idx, n, (v, head.1), nil, head.0, parents.1)
     }
 }
 
@@ -879,7 +885,9 @@ func xaStdParseDelimited(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _
     if nidx == nil {
         return ["err", sv]
     } else {
-        return xaStdAttach((cc == 124 ? sym(sv) : sv), s, nidx, n, items, pfx, kind, parents)
+        let val = (cc == 124 ? sym(sv) : sv)
+        let v = (pfx == nil ? val : xaStdWrapQuotes(val, pfx))
+        return xaStdParseLoop(s, nidx, n, (v, items), nil, kind, parents)
     }
 }
 
