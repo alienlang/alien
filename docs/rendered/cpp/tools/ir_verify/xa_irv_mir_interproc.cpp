@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 226 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6289,22 +6289,55 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
-/// respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
-[[nodiscard]] bool xav_a64_tcf_hits_rd_p(XaiIntIntMap tcf, int64_t tcrd) {
-  if ((tcrd == int64_t{0}) || (al_len(tcf) == int64_t{0})) {
+/// Join two packed TC-read masks `a` and `b`: bitwise OR on bits 0..50 and `max` on the 8-bit `hi-n` slot count (bits 51..58).
+[[nodiscard]] int64_t xav_a64_sa_tr_or(int64_t a, int64_t b) {
+  const auto ha = (al_shr(a, int64_t{51}) & int64_t{255});
+  const auto hb = (al_shr(b, int64_t{51}) & int64_t{255});
+  const auto hm = al_if((ha > hb), [&]() { return ha; }, [&]() { return hb; });
+  return (((a & int64_t{2251799813685247LL}) | (b & int64_t{2251799813685247LL})) | al_shl(hm, int64_t{51}));
+}
+
+/// True when `tcf` has static-label taint on any high TC extra-arg slot `k` in `[k, end)` (`[512+8*k]`).
+// local
+[[nodiscard]] bool xav_a64_tcf_hits_hi_p(XaiIntIntMap tcf, int64_t k, int64_t end) {
+  if (k >= end) {
     return false;
-  } else if (!((tcrd & int64_t{4294967296LL}) == int64_t{0})) {
-    return xav_a64_tcf_has_sa_p(tcf);
   } else {
-    const auto k = xav_a64_first_bit(tcrd, int64_t{0});
     const auto lo = al_fx_add(int64_t{512}, al_fx_mul(k, int64_t{8}));
     const auto v = al_map_get_or(tcf, lo, int64_t{0});
     if ((!((v & int64_t{2}) == int64_t{0})) ||
       (al_has(tcf, int64_t{-16}) && ((v & int64_t{16}) == int64_t{0}))) {
       return true;
     } else {
-      return xav_a64_tcf_hits_rd_p(tcf, (tcrd & al_fx_sub(tcrd, int64_t{1})));
+      return xav_a64_tcf_hits_hi_p(tcf, al_fx_add(k, int64_t{1}), end);
+    }
+  }
+}
+
+/// True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = wildcard,
+/// bits 51..58 = high slots `32..32+hi-n-1`); respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+[[nodiscard]] bool xav_a64_tcf_hits_rd_p(XaiIntIntMap tcf, int64_t tcrd) {
+  const auto hn = (al_shr(tcrd, int64_t{51}) & int64_t{255});
+  if ((tcrd == int64_t{0}) || (al_len(tcf) == int64_t{0})) {
+    return false;
+  } else if (!((tcrd & int64_t{4294967296LL}) == int64_t{0})) {
+    return xav_a64_tcf_has_sa_p(tcf);
+  } else if ((hn > int64_t{0}) && xav_a64_tcf_hits_hi_p(tcf, int64_t{32}, al_fx_add(int64_t{32}, hn))) {
+    return true;
+  } else {
+    const auto lo32 = (tcrd & int64_t{4294967295LL});
+    if (lo32 == int64_t{0}) {
+      return false;
+    } else {
+      const auto k = xav_a64_first_bit(lo32, int64_t{0});
+      const auto lo = al_fx_add(int64_t{512}, al_fx_mul(k, int64_t{8}));
+      const auto v = al_map_get_or(tcf, lo, int64_t{0});
+      if ((!((v & int64_t{2}) == int64_t{0})) ||
+        (al_has(tcf, int64_t{-16}) && ((v & int64_t{16}) == int64_t{0}))) {
+        return true;
+      } else {
+        return xav_a64_tcf_hits_rd_p(tcf, (lo32 & al_fx_sub(lo32, int64_t{1})));
+      }
     }
   }
 }
@@ -6625,8 +6658,40 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (lo < int64_t{768}) &&
     ((lo & int64_t{7}) == int64_t{0})) {
     return xav_bit(al_shr(al_fx_sub(lo, int64_t{512}), int64_t{3}));
+  } else if ((w == int64_t{8}) &&
+    (lo >= int64_t{768}) &&
+    (lo < int64_t{2808}) &&
+    ((lo & int64_t{7}) == int64_t{0})) {
+    return al_shl(al_fx_sub(al_shr(al_fx_sub(lo, int64_t{512}), int64_t{3}), int64_t{31}), int64_t{51});
   } else {
     return int64_t{4294967296LL};
+  }
+}
+
+/// Fold high TC extra-arg slots `k` in `[k, end)` (`lo = 512 + 8*k >= 768`) against caller TC state `tc`.
+// local
+[[nodiscard]] std::tuple<int64_t, int64_t> xav_a64_sa_tc_arg_hi(auto tc, int64_t k, int64_t end, int64_t acc_v, int64_t acc_r) {
+  if (k >= end) {
+    return std::make_tuple(acc_v, acc_r);
+  } else {
+    const auto lo = al_fx_add(int64_t{512}, al_fx_mul(k, int64_t{8}));
+    if ((!al_is_null(tc)) && al_has(al_head(tc), lo)) {
+      return xav_a64_sa_tc_arg_hi(
+        tc,
+        al_fx_add(k, int64_t{1}),
+        end,
+        (acc_v | (al_get(al_head(tc), lo) | al_tail(tc))),
+        acc_r
+      );
+    } else {
+      return xav_a64_sa_tc_arg_hi(
+        tc,
+        al_fx_add(k, int64_t{1}),
+        end,
+        (acc_v | (int64_t{512} | al_if(al_is_null(tc), [&]() { return int64_t{0}; }, [&]() { return al_tail(tc); }))),
+        xav_a64_sa_tr_or(acc_r, al_shl(al_fx_sub(k, int64_t{31}), int64_t{51}))
+      );
+    }
   }
 }
 
@@ -6634,10 +6699,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// overwritten in `tc` pass their stored provenance (not `tc-in`), while unwritten slots pass `512` (or exact slot bit
 /// `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
 [[nodiscard]] std::tuple<int64_t, int64_t> xav_a64_sa_tc_arg_for(auto tc, int64_t tcrd, int64_t acc_v, int64_t acc_r, int64_t tc_probe) {
+  const auto hn = (al_shr(tcrd, int64_t{51}) & int64_t{255});
   if (tcrd == int64_t{0}) {
     return std::make_tuple(acc_v, acc_r);
   } else if (!((tcrd & int64_t{4294967296LL}) == int64_t{0})) {
-    return std::make_tuple((acc_v | (int64_t{512} | xav_a64_sa_tc_out(tc))), (acc_r | int64_t{4294967296LL}));
+    return std::make_tuple((acc_v | (int64_t{512} | xav_a64_sa_tc_out(tc))), xav_a64_sa_tr_or(acc_r, int64_t{4294967296LL}));
+  } else if (hn > int64_t{0}) {
+    const auto [av1, ar1] = xav_a64_sa_tc_arg_hi(tc, int64_t{32}, al_fx_add(int64_t{32}, hn), acc_v, acc_r);
+    return xav_a64_sa_tc_arg_for(tc, (tcrd & int64_t{4294967295LL}), av1, ar1, tc_probe);
   } else {
     const auto k = xav_a64_first_bit(tcrd, int64_t{0});
     const auto lo = al_fx_add(int64_t{512}, al_fx_mul(k, int64_t{8}));
@@ -6664,7 +6733,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         tc,
         rest,
         (acc_v | (ib | al_if(al_is_null(tc), [&]() { return int64_t{0}; }, [&]() { return al_tail(tc); }))),
-        (acc_r | xav_bit(k)),
+        xav_a64_sa_tr_or(acc_r, xav_bit(k)),
         tc_probe
       );
     }

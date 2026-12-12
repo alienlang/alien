@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5162,21 +5162,53 @@ func xavA64TcfClrOvr(tcf XaiIntIntMap) XaiIntIntMap {
 	}
 }
 
-// True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
-// respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
-func xavA64TcfHitsRdP(tcf XaiIntIntMap, tcrd int64) bool {
-	if ((tcrd == 0) || (alLen(tcf) == 0)) {
+// Join two packed TC-read masks `a` and `b`: bitwise OR on bits 0..50 and `max` on the 8-bit `hi-n` slot count (bits 51..58).
+func xavA64SaTrOr(a int64, b int64) int64 {
+	ha := (alShr(a, 51) & 255)
+	hb := (alShr(b, 51) & 255)
+	hm := func() any { if (ha > hb) { return ha }; return hb }()
+	return (((a & 2251799813685247) | (b & 2251799813685247)) | alWrap(alShl(hm, 51)))
+}
+
+// True when `tcf` has static-label taint on any high TC extra-arg slot `k` in `[k, end)` (`[512+8*k]`).
+// local
+func xavA64TcfHitsHiP(tcf XaiIntIntMap, k int64, end int64) bool {
+	if (k >= end) {
 		return nil
-	} else if (!((tcrd & 4294967296) == 0)) {
-		return xavA64TcfHasSaP(tcf)
 	} else {
-		k := xavA64FirstBit(tcrd, 0)
 		lo := alWrap((512 + alWrap((k * 8))))
 		v := alMapGetOr(tcf, lo, 0)
 		if ((!((v & 2) == 0)) || (alHas(tcf, -16) && ((v & 16) == 0))) {
 			return true
 		} else {
-			return xavA64TcfHitsRdP(tcf, (tcrd & alWrap((tcrd - 1))))
+			return xavA64TcfHitsHiP(tcf, alWrap((k + 1)), end)
+		}
+	}
+}
+
+// True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = wildcard,
+// bits 51..58 = high slots `32..32+hi-n-1`); respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+func xavA64TcfHitsRdP(tcf XaiIntIntMap, tcrd int64) bool {
+	hn := (alShr(tcrd, 51) & 255)
+	if ((tcrd == 0) || (alLen(tcf) == 0)) {
+		return nil
+	} else if (!((tcrd & 4294967296) == 0)) {
+		return xavA64TcfHasSaP(tcf)
+	} else if ((hn > 0) && alTruthy(xavA64TcfHitsHiP(tcf, 32, alWrap((32 + hn))))) {
+		return true
+	} else {
+		lo32 := (tcrd & 4294967295)
+		if (lo32 == 0) {
+			return nil
+		} else {
+			k := xavA64FirstBit(lo32, 0)
+			lo := alWrap((512 + alWrap((k * 8))))
+			v := alMapGetOr(tcf, lo, 0)
+			if ((!((v & 2) == 0)) || (alHas(tcf, -16) && ((v & 16) == 0))) {
+				return true
+			} else {
+				return xavA64TcfHitsRdP(tcf, (lo32 & alWrap((lo32 - 1))))
+			}
 		}
 	}
 }
@@ -5488,8 +5520,31 @@ func xavA64SaTcRdBit(lo int64, w int64) int64 {
 		return 0
 	} else if ((w == 8) && (lo >= 512) && (lo < 768) && ((lo & 7) == 0)) {
 		return xavBit(alShr(alWrap((lo - 512)), 3))
+	} else if ((w == 8) && (lo >= 768) && (lo < 2808) && ((lo & 7) == 0)) {
+		return alWrap(alShl(alWrap((alShr(alWrap((lo - 512)), 3) - 31)), 51))
 	} else {
 		return 4294967296
+	}
+}
+
+// Fold high TC extra-arg slots `k` in `[k, end)` (`lo = 512 + 8*k >= 768`) against caller TC state `tc`.
+// local
+func xavA64SaTcArgHi(tc any, k int64, end int64, accV int64, accR int64) (int64, int64) {
+	if (k >= end) {
+		return accV, accR
+	} else {
+		lo := alWrap((512 + alWrap((k * 8))))
+		if ((!(tc == nil)) && alHas(alHead(tc), lo)) {
+			return xavA64SaTcArgHi(tc, alWrap((k + 1)), end, (accV | (alGet(alHead(tc), lo) | alTail(tc))), accR)
+		} else {
+			return xavA64SaTcArgHi(
+				tc,
+				alWrap((k + 1)),
+				end,
+				(accV | (512 | func() any { if (tc == nil) { return 0 }; return alTail(tc) }())),
+				xavA64SaTrOr(accR, alWrap(alShl(alWrap((k - 31)), 51))),
+			)
+		}
 	}
 }
 
@@ -5497,10 +5552,14 @@ func xavA64SaTcRdBit(lo int64, w int64) int64 {
 // overwritten in `tc` pass their stored provenance (not `tc-in`), while unwritten slots pass `512` (or exact slot bit
 // `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
 func xavA64SaTcArgFor(tc any, tcrd int64, accV int64, accR int64, tcProbe int64) (int64, int64) {
+	hn := (alShr(tcrd, 51) & 255)
 	if (tcrd == 0) {
 		return accV, accR
 	} else if (!((tcrd & 4294967296) == 0)) {
-		return (accV | (512 | xavA64SaTcOut(tc))), (accR | 4294967296)
+		return (accV | (512 | xavA64SaTcOut(tc))), xavA64SaTrOr(accR, 4294967296)
+	} else if (hn > 0) {
+		av1, ar1 := xavA64SaTcArgHi(tc, 32, alWrap((32 + hn)), accV, accR)
+		return xavA64SaTcArgFor(tc, (tcrd & 4294967295), av1, ar1, tcProbe)
 	} else {
 		k := xavA64FirstBit(tcrd, 0)
 		lo := alWrap((512 + alWrap((k * 8))))
@@ -5521,7 +5580,7 @@ func xavA64SaTcArgFor(tc any, tcrd int64, accV int64, accR int64, tcProbe int64)
 				tc,
 				rest,
 				(accV | (ib | func() any { if (tc == nil) { return 0 }; return alTail(tc) }())),
-				(accR | xavBit(k)),
+				xavA64SaTrOr(accR, xavBit(k)),
 				tcProbe,
 			)
 		}

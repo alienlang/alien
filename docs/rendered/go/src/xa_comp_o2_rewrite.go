@@ -5043,7 +5043,7 @@ func xaAirR1SbrUserMovesP(insts []any, i int64, n int64, tb int64, dset any, lm 
 
 // Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 // local
-func xaAirR1SbrScan(blocks []any, insts []any, i int64, b int64, lm any, um any, idom any, lhM any, vt any, nb int64, taken any, sinkM any, csubM any, sunkFrom any, kept any, chg any) any {
+func xaAirR1SbrScan(blocks []any, insts []any, i int64, b int64, lm any, um any, idom any, lhM any, vt any, rawM any, nb int64, taken any, sinkM any, csubM any, sunkFrom any, kept any, chg any) any {
 	if (i < 0) {
 		return []any{xaAirListToVec(kept), taken, sinkM, csubM, chg}
 	} else {
@@ -5058,7 +5058,17 @@ func xaAirR1SbrScan(blocks []any, insts []any, i int64, b int64, lm any, um any,
 				return alAnd(
 					(!(alHas(csubM, b))),
 					func() any {
-						return alAnd(xaAirR1PureSinkOpP(op), func() any { return xaAirR1NoValArgsP(xaAirInstArgs(ins), vt) })
+						return alAnd(
+							xaAirR1PureSinkOpP(op),
+							func() any {
+								return alAnd(
+									xaAirR1NoValArgsP(xaAirInstArgs(ins), vt),
+									func() any {
+										return (!(alTruthy(xaAirR3sdOpsInP(xaAirInstArgs(ins), rawM))))
+									},
+								)
+							},
+						)
 					},
 				)
 			},
@@ -5080,6 +5090,7 @@ func xaAirR1SbrScan(blocks []any, insts []any, i int64, b int64, lm any, um any,
 				idom,
 				lhM,
 				vt,
+				rawM,
 				nb,
 				taken,
 				alPut(sinkM, lca, alCons(ins, alGet(sinkM, lca))),
@@ -5221,6 +5232,7 @@ func xaAirR1SbrScan(blocks []any, insts []any, i int64, b int64, lm any, um any,
 				idom,
 				lhM,
 				vt,
+				rawM,
 				nb,
 				alPut(taken, dn2, true),
 				sm2,
@@ -5240,6 +5252,7 @@ func xaAirR1SbrScan(blocks []any, insts []any, i int64, b int64, lm any, um any,
 				idom,
 				lhM,
 				vt,
+				rawM,
 				nb,
 				taken,
 				sinkM,
@@ -5253,7 +5266,7 @@ func xaAirR1SbrScan(blocks []any, insts []any, i int64, b int64, lm any, um any,
 }
 
 // local
-func xaAirR1SbrBlks(blocks []any, rrpo any, nb int64, lm any, um any, idom any, lhM any, vt any, taken any, sinkM any, csubM any, sunkFrom any, edits any, chg any) any {
+func xaAirR1SbrBlks(blocks []any, rrpo any, nb int64, lm any, um any, idom any, lhM any, vt any, rawM any, taken any, sinkM any, csubM any, sunkFrom any, edits any, chg any) any {
 	if (rrpo == nil) {
 		return []any{edits, sinkM, csubM, chg}
 	} else {
@@ -5270,6 +5283,7 @@ func xaAirR1SbrBlks(blocks []any, rrpo any, nb int64, lm any, um any, idom any, 
 			idom,
 			lhM,
 			vt,
+			rawM,
 			nb,
 			taken,
 			sinkM,
@@ -5302,6 +5316,7 @@ func xaAirR1SbrBlks(blocks []any, rrpo any, nb int64, lm any, um any, idom any, 
 			idom,
 			lhM,
 			vt,
+			rawM,
 			nth(1, r),
 			nth(2, r),
 			nth(3, r),
@@ -5330,6 +5345,7 @@ func xaAirOptR1SinkBrOnce(fn any) any {
 			lhM := xaAirR1LhSet(blocks, 0, nb, map[any]any{})
 			lm := xaAirR1LcaBlks(blocks, 0, nb, map[any]any{}, idom)
 			um := xaAirR1UsesBlks(blocks, 0, nb, map[any]any{})
+			rawM := xaAirR3sdRawBlks(rpo, blocks, vt, map[any]any{})
 			r := xaAirR1SbrBlks(
 				blocks,
 				reverse(rpo),
@@ -5339,6 +5355,7 @@ func xaAirOptR1SinkBrOnce(fn any) any {
 				idom,
 				lhM,
 				vt,
+				rawM,
 				map[any]any{},
 				map[any]any{},
 				map[any]any{},

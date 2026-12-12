@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 4 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -10238,7 +10238,7 @@ func xavA64NegR191iCases() []any {
 				"forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)",
 			},
 		},
-		xavA64NegR536Cases(ltmSink),
+		append(xavA64NegR536Cases(ltmSink), xavA64NegR672SipCases()),
 	)
 }
 
@@ -10817,6 +10817,58 @@ func xavA64NegR536Cases(ltmSink []any) []any {
 	}
 }
 
+// R672 negative SIP fixtures: high TC slot `TCB+768` (`k=32`) exact pass-through.
+// local
+func xavA64NegR672SipCases() []any {
+	return []any{
+		[]any{
+			"a64-neg-r672-hi-tc-slot-exact",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_r672tcnc",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r672tcnc"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("adr-lbl-add"), 1, "xstr_7", 2},
+							[]any{alSym("str-x"), 1, 28, 768},
+							[]any{alSym("bl"), "xfn_r672tcng"},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_r672tcng",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r672tcng"},
+							[]any{alSym("ldr-x"), 2, 28, 768},
+							[]any{alSym("movz"), 5, 7, 0},
+							[]any{alSym("stur-x"), 5, 2, 3},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng",
+		},
+	}
+}
+
 // Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue.
 func xavA64R191hPosCases() []any {
 	return []any{
@@ -11326,6 +11378,52 @@ func xavA64R191hPosCases() []any {
 							[]any{alSym("lbl"), "xfn_r581qs"},
 							[]any{alSym("movz"), 5, 7, 0},
 							[]any{alSym("stur-x"), 5, 0, 3},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			"a64-pos-r672-hi-tc-slot-exact",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_r672tcpc",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r672tcpc"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("adr-lbl-add"), 1, "xstr_7", 2},
+							[]any{alSym("str-x"), 1, 28, 512},
+							[]any{alSym("movz"), 2, 7, 0},
+							[]any{alSym("str-x"), 2, 28, 768},
+							[]any{alSym("bl"), "xfn_r672tcpg"},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_r672tcpg",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r672tcpg"},
+							[]any{alSym("ldr-x"), 2, 28, 768},
+							[]any{alSym("movz"), 5, 7, 0},
+							[]any{alSym("stur-x"), 5, 2, 3},
 							[]any{alSym("movz"), 0, 7, 0},
 							[]any{alSym("ret")},
 						},

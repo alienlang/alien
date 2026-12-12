@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 203 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 207 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_r3_unbox_cbound_iv_fn/1, xa_air_opt_r3_order_latch_fn/1, xa_air_r3_ptw_twins_map/1, xa_air_r3ip_pwf_name_p/1, xa_air_opt_r3_inl_pwf_fns/1, xa_air_opt_r2_post_fn/1, xa_air_opt_r2_post_mod/1, xa_air_opt_r3_sink_dom_fn/1, xa_air_opt_r3_split_dom_ule_fn/1, xa_air_opt_r3_prop_len_ret_fns/1, xa_air_opt_r3_dead_storex_fn/1, xa_air_opt_r3_fold_i32_cmp_fn/1, xa_air_opt_r3_pred_st_fwd_fn/1, xa_air_opt_r3_dom_sar3_fn/1, xa_air_opt_r3_wrap_cse_fn/1, xa_air_r2v_f64_lim_scan/3, xa_air_r2v_build_ld_maps/7, xa_air_opt_r3_fix_i32_param_fn/1, xa_air_r1_shl_imm_add_p/3, xa_air_opt_r3_ipa_i32_pwf_fns/1, xa_air_opt_r3_win_guard_fn/1]).
+-export([xa_air_opt_r3_unbox_cbound_iv_fn/1, xa_air_r3sd_ops_in_p/2, xa_air_r3sd_raw_blks/4, xa_air_opt_r3_order_latch_fn/1, xa_air_r3_ptw_twins_map/1, xa_air_r3ip_pwf_name_p/1, xa_air_opt_r3_inl_pwf_fns/1, xa_air_opt_r2_post_fn/1, xa_air_opt_r2_post_mod/1, xa_air_opt_r3_sink_dom_fn/1, xa_air_opt_r3_split_dom_ule_fn/1, xa_air_opt_r3_prop_len_ret_fns/1, xa_air_opt_r3_dead_storex_fn/1, xa_air_opt_r3_fold_i32_cmp_fn/1, xa_air_opt_r3_pred_st_fwd_fn/1, xa_air_opt_r3_dom_sar3_fn/1, xa_air_opt_r3_wrap_cse_fn/1, xa_air_r2v_f64_lim_scan/3, xa_air_r2v_build_ld_maps/7, xa_air_opt_r3_fix_i32_param_fn/1, xa_air_r1_shl_imm_add_p/3, xa_air_opt_r3_ipa_i32_pwf_fns/1, xa_air_opt_r3_win_guard_fn/1]).
 
 % local
 xa_air_r3u_const_fix(Op, DefM, Vt) ->
@@ -1051,9 +1051,95 @@ xa_air_r3sd_path_ok(Cur, Src, Blocks, Idom, InstTgts, Fuel) ->
         end
     end.
 
+%% True when operand list `ops` references any variable present in map `m`.
+xa_air_r3sd_ops_in_p(Ops, M) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> nil;
+        false -> case ((xa_air_v_op_tag(al_car(Ops)) =:= var) andalso maps:is_key(xa_air_v_op_arg1(al_car(Ops)), M)) of
+            true -> true;
+            false -> xa_air_r3sd_ops_in_p(al_cdr(Ops), M)
+        end
+    end.
+
+%% Mark any block parameter of type `ptr` into `m`.
 % local
-% -spec xa_air_r3sd_scan_blk(list(), integer(), integer(), integer(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_r3sd_scan_blk(Iv, I, N, Src, Blocks, Idom, InstTgts, Um, Frefs, Kept, MovedM) ->
+xa_air_r3sd_raw_ps(Ps, M) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> M;
+        false ->
+            P = al_car(Ps),
+            xa_air_r3sd_raw_ps(
+                al_cdr(Ps),
+                case (al_str(xa_air_v_param_type(P)) =:= "ptr") of
+                    true -> al_put(M, xa_air_v_param_name(P), true);
+                    false -> M
+                end
+            )
+    end.
+
+%% Mark dsts of `iv[i..n)` that are `ptr`, `l.val.bits` of a non-fixnum `val`, or `i64` derived from `m`.
+% local
+% -spec xa_air_r3sd_raw_is(list(), integer(), integer(), any(), any()) -> any().
+xa_air_r3sd_raw_is(Iv, I, N, Vt, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Ins = al_at(Iv, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Ds = xa_air_inst_dsts(Ins),
+            As = xa_air_inst_args(Ins),
+            One = ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))),
+            Dn = case al_truthy(One) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> nil
+            end,
+            Dty = case al_truthy(One) of
+                true -> al_str(xa_air_v_dst_type(al_car(Ds)));
+                false -> ""
+            end,
+            Bad = case al_truthy(One) of
+                true ->
+                    case (Dty =:= "ptr") of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case ((Op =:= "l.val.bits") andalso
+                                (not ((is_list(As) andalso As =/= []) andalso
+                                    (xa_air_v_op_tag(al_car(As)) =:= var) andalso
+                                    al_truthy(xa_air_opt_licm_tag_p(xa_air_v_val_facts(xa_air_v_op_arg1(al_car(As)), Vt), "fix"))))) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case (Dty =:= "i64") of true -> xa_air_r3sd_ops_in_p(As, M); false -> nil end
+                            end
+                    end;
+                false -> nil
+            end,
+            xa_air_r3sd_raw_is(
+                Iv,
+                al_wrap((I + 1)),
+                N,
+                Vt,
+                case al_truthy(Bad) of
+                    true -> al_put(M, Dn, true);
+                    false -> M
+                end
+            )
+    end.
+
+%% Collect variables holding raw heap pointers or non-fixnum `l.val.bits` (never sink their consumers across safepoints).
+% -spec xa_air_r3sd_raw_blks(any(), list(), any(), any()) -> any().
+xa_air_r3sd_raw_blks(Rpo, Blocks, Vt, M) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> M;
+        false ->
+            Blk = al_at(Blocks, al_car(Rpo)),
+            M1 = xa_air_r3sd_raw_ps(xa_air_blk_params(Blk), M),
+            Iv = xa_air_blk_insts(Blk),
+            xa_air_r3sd_raw_blks(al_cdr(Rpo), Blocks, Vt, xa_air_r3sd_raw_is(Iv, 0, al_len(Iv), Vt, M1))
+    end.
+
+% local
+% -spec xa_air_r3sd_scan_blk(list(), integer(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r3sd_scan_blk(Iv, I, N, Src, Blocks, Idom, InstTgts, Um, Frefs, RawM, Kept, MovedM) ->
     case (I >= N) of
         true -> al_cons(xa_air_list_to_vec(lists:reverse(Kept)), MovedM);
         false ->
@@ -1091,7 +1177,11 @@ xa_air_r3sd_scan_blk(Iv, I, N, Src, Blocks, Idom, InstTgts, Um, Frefs, Kept, Mov
                                                                         true ->
                                                                             case (not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, Tgt, Dn))) of
                                                                                 true ->
-                                                                                    xa_air_r3sd_path_ok(Tgt, Src, Blocks, Idom, InstTgts, 16);
+                                                                                    case (not al_truthy(xa_air_r3sd_ops_in_p(xa_air_inst_args(Ins), RawM))) of
+                                                                                        true ->
+                                                                                            xa_air_r3sd_path_ok(Tgt, Src, Blocks, Idom, InstTgts, 16);
+                                                                                        false -> nil
+                                                                                    end;
                                                                                 false -> nil
                                                                             end;
                                                                         false -> nil
@@ -1122,6 +1212,7 @@ xa_air_r3sd_scan_blk(Iv, I, N, Src, Blocks, Idom, InstTgts, Um, Frefs, Kept, Mov
                         InstTgts,
                         Um,
                         Frefs,
+                        RawM,
                         Kept,
                         al_put(MovedM, Tgt, al_cons(Ins, maps:get(Tgt, MovedM, nil)))
                     );
@@ -1136,6 +1227,7 @@ xa_air_r3sd_scan_blk(Iv, I, N, Src, Blocks, Idom, InstTgts, Um, Frefs, Kept, Mov
                         InstTgts,
                         Um,
                         Frefs,
+                        RawM,
                         al_cons(Ins, Kept),
                         MovedM
                     )
@@ -1143,8 +1235,8 @@ xa_air_r3sd_scan_blk(Iv, I, N, Src, Blocks, Idom, InstTgts, Um, Frefs, Kept, Mov
     end.
 
 % local
-% -spec xa_air_r3sd_pass(any(), list(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_r3sd_pass(Rpo, Blocks, Idom, InstTgts, Um, Frefs, StripM, MovedM, Chg) ->
+% -spec xa_air_r3sd_pass(any(), list(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r3sd_pass(Rpo, Blocks, Idom, InstTgts, Um, Frefs, RawM, StripM, MovedM, Chg) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> [StripM, MovedM, Chg];
         false ->
@@ -1153,10 +1245,10 @@ xa_air_r3sd_pass(Rpo, Blocks, Idom, InstTgts, Um, Frefs, StripM, MovedM, Chg) ->
             At = xa_air_blk_attrs(Blk),
             case (al_truthy(xa_air_v_has_attr_p(At, "handler")) orelse
                 maps:is_key(al_str(xa_air_blk_name(Blk)), InstTgts)) of
-                true -> xa_air_r3sd_pass(al_cdr(Rpo), Blocks, Idom, InstTgts, Um, Frefs, StripM, MovedM, Chg);
+                true -> xa_air_r3sd_pass(al_cdr(Rpo), Blocks, Idom, InstTgts, Um, Frefs, RawM, StripM, MovedM, Chg);
                 false ->
                     Iv = xa_air_blk_insts(Blk),
-                    R = xa_air_r3sd_scan_blk(Iv, 0, al_len(Iv), B, Blocks, Idom, InstTgts, Um, Frefs, nil, MovedM),
+                    R = xa_air_r3sd_scan_blk(Iv, 0, al_len(Iv), B, Blocks, Idom, InstTgts, Um, Frefs, RawM, nil, MovedM),
                     Bchg = (not (al_len(al_car(R)) =:= al_len(Iv))),
                     xa_air_r3sd_pass(
                         al_cdr(Rpo),
@@ -1165,6 +1257,7 @@ xa_air_r3sd_pass(Rpo, Blocks, Idom, InstTgts, Um, Frefs, StripM, MovedM, Chg) ->
                         InstTgts,
                         Um,
                         Frefs,
+                        RawM,
                         case al_truthy(Bchg) of
                             true -> al_put(StripM, B, al_car(R));
                             false -> StripM
@@ -1242,7 +1335,8 @@ xa_air_r3sd_rounds(Fn, Rem) ->
                             It = xa_air_dbp_inst_tgts_blks(Blocks, 0, Nb, #{}),
                             Um = xa_air_r3sd_ublks(Blocks, 0, Nb, Idom, #{}),
                             Frefs = xa_air_uiv_fact_refs(Fn, Blocks, 0, Nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(Fn), #{})),
-                            Pr = xa_air_r3sd_pass(Rpo, Blocks, Idom, It, Um, Frefs, #{}, #{}, nil),
+                            RawM = xa_air_r3sd_raw_blks(Rpo, Blocks, xa_air_fn_valtbl(Fn), #{}),
+                            Pr = xa_air_r3sd_pass(Rpo, Blocks, Idom, It, Um, Frefs, RawM, #{}, #{}, nil),
                             case (not al_truthy(al_nth(2, Pr))) of
                                 true -> Fn;
                                 false ->

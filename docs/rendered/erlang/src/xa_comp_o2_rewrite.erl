@@ -5000,8 +5000,8 @@ xa_air_r1_sbr_user_moves_p(Insts, I, N, Tb, Dset, Lm, Vt) ->
 
 %% Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 % local
-% -spec xa_air_r1_sbr_scan(list(), list(), integer(), integer(), any(), any(), any(), any(), any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM, CsubM, SunkFrom, Kept, Chg) ->
+% -spec xa_air_r1_sbr_scan(list(), list(), integer(), integer(), any(), any(), any(), any(), any(), any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, RawM, Nb, Taken, SinkM, CsubM, SunkFrom, Kept, Chg) ->
     case (I < 0) of
         true -> [xa_air_list_to_vec(Kept), Taken, SinkM, CsubM, Chg];
         false ->
@@ -5022,7 +5022,11 @@ xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM,
                         true ->
                             case al_truthy(xa_air_r1_pure_sink_op_p(Op)) of
                                 true ->
-                                    xa_air_r1_no_val_args_p(xa_air_inst_args(Ins), Vt);
+                                    case al_truthy(xa_air_r1_no_val_args_p(xa_air_inst_args(Ins), Vt)) of
+                                        true ->
+                                            (not al_truthy(xa_air_r3sd_ops_in_p(xa_air_inst_args(Ins), RawM)));
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end;
                         false -> nil
@@ -5046,6 +5050,7 @@ xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM,
                     Idom,
                     LhM,
                     Vt,
+                    RawM,
                     Nb,
                     Taken,
                     al_put(SinkM, Lca, al_cons(Ins, maps:get(Lca, SinkM, nil))),
@@ -5164,6 +5169,7 @@ end, Dn, [var, Dn2])),
                         Idom,
                         LhM,
                         Vt,
+                        RawM,
                         Nb,
                         al_put(Taken, Dn2, true),
                         Sm2,
@@ -5182,6 +5188,7 @@ end, Dn, [var, Dn2])),
                         Idom,
                         LhM,
                         Vt,
+                        RawM,
                         Nb,
                         Taken,
                         SinkM,
@@ -5195,8 +5202,8 @@ end, Dn, [var, Dn2])),
     end.
 
 % local
-% -spec xa_air_r1_sbr_blks(list(), any(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_r1_sbr_blks(Blocks, Rrpo, Nb, Lm, Um, Idom, LhM, Vt, Taken, SinkM, CsubM, SunkFrom, Edits, Chg) ->
+% -spec xa_air_r1_sbr_blks(list(), any(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r1_sbr_blks(Blocks, Rrpo, Nb, Lm, Um, Idom, LhM, Vt, RawM, Taken, SinkM, CsubM, SunkFrom, Edits, Chg) ->
     case (Rrpo =:= nil orelse Rrpo =:= []) of
         true -> [Edits, SinkM, CsubM, Chg];
         false ->
@@ -5213,6 +5220,7 @@ xa_air_r1_sbr_blks(Blocks, Rrpo, Nb, Lm, Um, Idom, LhM, Vt, Taken, SinkM, CsubM,
                 Idom,
                 LhM,
                 Vt,
+                RawM,
                 Nb,
                 Taken,
                 SinkM,
@@ -5243,6 +5251,7 @@ xa_air_r1_sbr_blks(Blocks, Rrpo, Nb, Lm, Um, Idom, LhM, Vt, Taken, SinkM, CsubM,
                 Idom,
                 LhM,
                 Vt,
+                RawM,
                 al_nth(1, R),
                 al_nth(2, R),
                 al_nth(3, R),
@@ -5273,6 +5282,7 @@ xa_air_opt_r1_sink_br_once(Fn) ->
                     LhM = xa_air_r1_lh_set(Blocks, 0, Nb, #{}),
                     Lm = xa_air_r1_lca_blks(Blocks, 0, Nb, #{}, Idom),
                     Um = xa_air_r1_uses_blks(Blocks, 0, Nb, #{}),
+                    RawM = xa_air_r3sd_raw_blks(Rpo, Blocks, Vt, #{}),
                     R = xa_air_r1_sbr_blks(
                         Blocks,
                         lists:reverse(Rpo),
@@ -5282,6 +5292,7 @@ xa_air_opt_r1_sink_br_once(Fn) ->
                         Idom,
                         LhM,
                         Vt,
+                        RawM,
                         #{},
                         #{},
                         #{},

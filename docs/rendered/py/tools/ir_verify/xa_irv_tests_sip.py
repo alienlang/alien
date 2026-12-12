@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 50 fns, 0 structs | 4 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -9514,7 +9514,7 @@ def xav_a64_neg_r191i_cases() -> list[Any]:
                 "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
             ]
         ],
-        xav_a64_neg_r536_cases(ltm_sink)
+        append(xav_a64_neg_r536_cases(ltm_sink), xav_a64_neg_r672_sip_cases())
     )
 
 # Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
@@ -10091,6 +10091,57 @@ def xav_a64_neg_r536_cases(ltm_sink: list[Any]) -> list[Any]:
         ]
     ]
 
+# R672 negative SIP fixtures: high TC slot `TCB+768` (`k=32`) exact pass-through.
+# local
+def xav_a64_neg_r672_sip_cases() -> list[Any]:
+    return [
+        [
+            "a64-neg-r672-hi-tc-slot-exact",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r672tcnc",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r672tcnc"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("adr-lbl-add"), 1, "xstr_7", 2],
+                            [sym("str-x"), 1, 28, 768],
+                            [sym("bl"), "xfn_r672tcng"],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_r672tcng",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r672tcng"],
+                            [sym("ldr-x"), 2, 28, 768],
+                            [sym("movz"), 5, 7, 0],
+                            [sym("stur-x"), 5, 2, 3],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng"
+        ]
+    ]
+
 # Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue.
 def xav_a64_r191h_pos_cases() -> list[Any]:
     return [
@@ -10596,6 +10647,52 @@ def xav_a64_r191h_pos_cases() -> list[Any]:
                             [sym("lbl"), "xfn_r581qs"],
                             [sym("movz"), 5, 7, 0],
                             [sym("stur-x"), 5, 0, 3],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-r672-hi-tc-slot-exact",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r672tcpc",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r672tcpc"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("adr-lbl-add"), 1, "xstr_7", 2],
+                            [sym("str-x"), 1, 28, 512],
+                            [sym("movz"), 2, 7, 0],
+                            [sym("str-x"), 2, 28, 768],
+                            [sym("bl"), "xfn_r672tcpg"],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_r672tcpg",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r672tcpg"],
+                            [sym("ldr-x"), 2, 28, 768],
+                            [sym("movz"), 5, 7, 0],
+                            [sym("stur-x"), 5, 2, 3],
                             [sym("movz"), 0, 7, 0],
                             [sym("ret")]
                         ]

@@ -996,7 +996,7 @@ def xav_a64_csp_edge_mov_sync(st: list[Any], v: list[Any], cfg: list[Any], p: in
         return st
 
 # Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-# holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+# and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
 # local
 def xav_a64_csp_refine_tag0(st: list[Any], r: int, gcs: dict[Any, Any]) -> list[Any]:
     if ((r < 0) or (r >= 31)):
@@ -1007,7 +1007,10 @@ def xav_a64_csp_refine_tag0(st: list[Any], r: int, gcs: dict[Any, Any]) -> list[
             return st
         elif pairp(xav_a64_csp_tnames(cur)):
             nw = cons(sym("f0"), tail(cur))
-            return xav_a64_csp_st_map_regs(st, 0, (lambda x: (nw if al_equal(x, cur) else x)))
+            s1 = xav_a64_csp_st_map_regs(st, 0, (lambda x: (nw if al_equal(x, cur) else x)))
+            sm = al_at(s1, 64)
+            sm1 = al_map_fold((lambda m, k, v: (map_put(m, k, nw) if al_equal(v, cur) else m)), sm, sm)
+            return map_put(s1, 64, sm1)
         elif al_truthy(xav_a64_csp_tag0_p(cur, gcs)):
             return st
         else:
@@ -4598,7 +4601,7 @@ def xav_a64_sa_call_effect(sv, rt_pm: int, p0: int, p1: int, fp0: int, fp1: int,
     else:
         afp = xav_a64_fp_caller_union(fp0, fp1, fph)
         tr_raw = (al_at(sv, 7) if (al_len(sv) >= 8) else 8589934591)
-        tcrd = (tr_raw & 8589934591)
+        tcrd = ((tr_raw & 8589934591) | al_wrap((((tr_raw >> 51) & 255) << 51)))
         tsink = xav_a64_sa_tsink_mask(tr_raw)
         atc, ptcr = xav_a64_sa_tc_arg_for(tc, tcrd, 0, 0, tc_probe)
         atc_st, _ps = ((atc, ptcr) if al_num_eq(tsink, tcrd) else xav_a64_sa_tc_arg_for(tc, tsink, 0, 0, tc_probe))
@@ -4738,8 +4741,8 @@ def xav_a64_spoff_join(a, b):
         else:
             return m
 
-# Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
-# and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+# Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+# probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
 def xav_a64_sa_tsink_mask(tr: int) -> int:
     lo = (((tr >> 33) & 255) if (not al_num_eq((tr & 2199023255552), 0)) else (tr & 255))
     hi = (
@@ -4747,7 +4750,8 @@ def xav_a64_sa_tsink_mask(tr: int) -> int:
         if (not al_num_eq((tr & 1125899906842624), 0))
         else (tr & 65280)
     )
-    return (lo | (hi | (tr & 8589869056)))
+    hn = al_wrap((((tr >> 51) & 255) << 51))
+    return (lo | (hi | (hn | (tr & 8589869056))))
 
 # Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
 # the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.

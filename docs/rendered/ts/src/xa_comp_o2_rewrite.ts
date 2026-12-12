@@ -3973,7 +3973,7 @@ function xaAirR1SbrUserMovesP(insts: readonly unknown[], i: bigint, n: bigint, t
 
 /** Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks. */
 // local
-function xaAirR1SbrScan(blocks: readonly unknown[], insts: readonly unknown[], i: bigint, b: bigint, lm: unknown, um: unknown, idom: unknown, lhM: unknown, vt: unknown, nb: bigint, taken: unknown, sinkM: unknown, csubM: unknown, sunkFrom: unknown, kept: unknown, chg: unknown): unknown {
+function xaAirR1SbrScan(blocks: readonly unknown[], insts: readonly unknown[], i: bigint, b: bigint, lm: unknown, um: unknown, idom: unknown, lhM: unknown, vt: unknown, rawM: unknown, nb: bigint, taken: unknown, sinkM: unknown, csubM: unknown, sunkFrom: unknown, kept: unknown, chg: unknown): unknown {
   if ((i < 0n)) {
     return [xaAirListToVec(kept), taken, sinkM, csubM, chg];
   } else {
@@ -3986,7 +3986,15 @@ function xaAirR1SbrScan(blocks: readonly unknown[], insts: readonly unknown[], i
       (!(dn === null))
         ? (
           (!csubM.has(b))
-            ? (al_truthy(xaAirR1PureSinkOpP(op)) ? xaAirR1NoValArgsP(xaAirInstArgs(ins), vt) : null)
+            ? (
+              al_truthy(xaAirR1PureSinkOpP(op))
+                ? (
+                  al_truthy(xaAirR1NoValArgsP(xaAirInstArgs(ins), vt))
+                    ? al_bool((!(al_truthy(xaAirR3sdOpsInP(xaAirInstArgs(ins), rawM)))))
+                    : null
+                )
+                : null
+            )
             : null
         )
         : null
@@ -3998,7 +4006,7 @@ function xaAirR1SbrScan(blocks: readonly unknown[], insts: readonly unknown[], i
       al_truthy(xaAirR1DomP(b, lca, idom, nb)) &&
       al_truthy(xaAirR1NoLhPathP(lca, b, idom, lhM, nb)) &&
       (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, lca, dn)))))) {
-      return xaAirR1SbrScan(blocks, insts, al_wrap((i - 1n)), b, lm, um, idom, lhM, vt, nb, taken, mapPut(sinkM, lca, cons(ins, (sinkM.get(lca) ?? null))), csubM, sunkFrom, kept, true);
+      return xaAirR1SbrScan(blocks, insts, al_wrap((i - 1n)), b, lm, um, idom, lhM, vt, rawM, nb, taken, mapPut(sinkM, lca, cons(ins, (sinkM.get(lca) ?? null))), csubM, sunkFrom, kept, true);
     } else if ((al_truthy(can) &&
       lhM.has(b) &&
       al_equal(op, "l.shl") &&
@@ -4096,22 +4104,22 @@ function xaAirR1SbrScan(blocks: readonly unknown[], insts: readonly unknown[], i
       const sm1 = mapPut(sinkM, t0, cons(ins, (sinkM.get(t0) ?? null)));
       const sm2 = mapPut(sm1, t1, cons(ins2, (sm1.get(t1) ?? null)));
       const cs1 = mapPut(csubM, t1, mapPut((csubM.has(t1) ? (csubM.get(t1) ?? null) : new Map()), dn, [sym("var"), dn2]));
-      return xaAirR1SbrScan(blocks, insts, al_wrap((i - 1n)), b, lm, um, idom, lhM, vt, nb, mapPut(taken, dn2, true), sm2, cs1, sunkFrom, kept, true);
+      return xaAirR1SbrScan(blocks, insts, al_wrap((i - 1n)), b, lm, um, idom, lhM, vt, rawM, nb, mapPut(taken, dn2, true), sm2, cs1, sunkFrom, kept, true);
     } else {
-      return xaAirR1SbrScan(blocks, insts, al_wrap((i - 1n)), b, lm, um, idom, lhM, vt, nb, taken, sinkM, csubM, sunkFrom, cons(ins, kept), chg);
+      return xaAirR1SbrScan(blocks, insts, al_wrap((i - 1n)), b, lm, um, idom, lhM, vt, rawM, nb, taken, sinkM, csubM, sunkFrom, cons(ins, kept), chg);
     }
   }
 }
 
 // local
-function xaAirR1SbrBlks(blocks: readonly unknown[], rrpo: unknown, nb: bigint, lm: unknown, um: unknown, idom: unknown, lhM: unknown, vt: unknown, taken: unknown, sinkM: unknown, csubM: unknown, sunkFrom: unknown, edits: unknown, chg: unknown): unknown {
+function xaAirR1SbrBlks(blocks: readonly unknown[], rrpo: unknown, nb: bigint, lm: unknown, um: unknown, idom: unknown, lhM: unknown, vt: unknown, rawM: unknown, taken: unknown, sinkM: unknown, csubM: unknown, sunkFrom: unknown, edits: unknown, chg: unknown): unknown {
   if ((rrpo === null)) {
     return [edits, sinkM, csubM, chg];
   } else {
     const b = head(rrpo);
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const r = xaAirR1SbrScan(blocks, insts, al_wrap((al_len(insts) - 1n)), b, lm, um, idom, lhM, vt, nb, taken, sinkM, csubM, sunkFrom, null, null);
+    const r = xaAirR1SbrScan(blocks, insts, al_wrap((al_len(insts) - 1n)), b, lm, um, idom, lhM, vt, rawM, nb, taken, sinkM, csubM, sunkFrom, null, null);
     const bchg = nth(4n, r);
     const ed1 = (
       al_truthy(bchg)
@@ -4125,7 +4133,7 @@ function xaAirR1SbrBlks(blocks: readonly unknown[], rrpo: unknown, nb: bigint, l
         ))
         : edits
     );
-    return xaAirR1SbrBlks(blocks, tail(rrpo), nb, lm, um, idom, lhM, vt, nth(1n, r), nth(2n, r), nth(3n, r), (al_truthy(bchg) ? mapPut(sunkFrom, b, true) : sunkFrom), ed1, (al_truthy(chg) ? chg : bchg));
+    return xaAirR1SbrBlks(blocks, tail(rrpo), nb, lm, um, idom, lhM, vt, rawM, nth(1n, r), nth(2n, r), nth(3n, r), (al_truthy(bchg) ? mapPut(sunkFrom, b, true) : sunkFrom), ed1, (al_truthy(chg) ? chg : bchg));
   }
 }
 
@@ -4147,7 +4155,8 @@ function xaAirOptR1SinkBrOnce(fn: unknown): unknown {
       const lhM = xaAirR1LhSet(blocks, 0n, nb, new Map());
       const lm = xaAirR1LcaBlks(blocks, 0n, nb, new Map(), idom);
       const um = xaAirR1UsesBlks(blocks, 0n, nb, new Map());
-      const r = xaAirR1SbrBlks(blocks, reverse(rpo), nb, lm, um, idom, lhM, vt, new Map(), new Map(), new Map(), new Map(), new Map(), null);
+      const rawM = xaAirR3sdRawBlks(rpo, blocks, vt, new Map());
+      const r = xaAirR1SbrBlks(blocks, reverse(rpo), nb, lm, um, idom, lhM, vt, rawM, new Map(), new Map(), new Map(), new Map(), new Map(), null);
       if ((!(al_truthy(nth(3n, r))))) {
         return fn;
       } else {

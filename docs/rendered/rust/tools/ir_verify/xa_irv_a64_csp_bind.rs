@@ -1120,7 +1120,7 @@ fn xav_a64_csp_edge_mov_sync(st: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64) -
 }
 
 /// Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-/// holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+/// and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
 // local
 fn xav_a64_csp_refine_tag0(st: Vec<Val>, r: i64, gcs: HashMap<Val, Val>) -> Vec<Val> {
     if ((r < 0) || (r >= 31)) {
@@ -1133,7 +1133,7 @@ fn xav_a64_csp_refine_tag0(st: Vec<Val>, r: i64, gcs: HashMap<Val, Val>) -> Vec<
             st
         } else if pairp(xav_a64_csp_tnames(cur)) {
             let nw = cons(sym("f0"), tail(cur));
-            xav_a64_csp_st_map_regs(
+            let s1 = xav_a64_csp_st_map_regs(
                 st,
                 0,
                 (|x| -> Val {
@@ -1143,7 +1143,16 @@ fn xav_a64_csp_refine_tag0(st: Vec<Val>, r: i64, gcs: HashMap<Val, Val>) -> Vec<
                         x
                     }
                 })
-            )
+            );
+            let sm = al_at(s1, 64);
+            let sm1 = al_map_fold((|m: HashMap<Val, Val>, k: i64, v| -> HashMap<Val, Val> {
+                if (v == cur) {
+                    map_put(m, k, nw)
+                } else {
+                    m
+                }
+            }), sm, sm);
+            map_put(s1, 64, sm1)
         } else if al_truthy(&(xav_a64_csp_tag0_p(cur, gcs))) {
             st
         } else {
@@ -5117,7 +5126,7 @@ pub fn xav_a64_sa_call_effect(sv: Val, rt_pm: i64, p0: i64, p1: i64, fp0: i64, f
     } else {
         let afp = xav_a64_fp_caller_union(fp0, fp1, fph);
         let tr_raw = (if (sv.len() >= 8) { al_at(sv, 7) } else { 8589934591 });
-        let tcrd = (tr_raw & 8589934591);
+        let tcrd = ((tr_raw & 8589934591) | al_wrap((((tr_raw >> 51) & 255) << 51)));
         let tsink = xav_a64_sa_tsink_mask(tr_raw);
         let (atc, ptcr) = xav_a64_sa_tc_arg_for(tc, tcrd, 0, 0, tc_probe);
         let (atc_st, _ps) = (if (tsink == tcrd) { (atc, ptcr) } else { xav_a64_sa_tc_arg_for(tc, tsink, 0, 0, tc_probe) });
@@ -5303,8 +5312,8 @@ pub fn xav_a64_spoff_join(a: Val, b: Val) -> Val {
     }
 }
 
-/// Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
-/// and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+/// Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+/// probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
 pub fn xav_a64_sa_tsink_mask(tr: i64) -> i64 {
     let lo = (if (!((tr & 2199023255552) == 0)) { ((tr >> 33) & 255) } else { (tr & 255) });
     let hi = if (!((tr & 1125899906842624) == 0)) {
@@ -5312,7 +5321,8 @@ pub fn xav_a64_sa_tsink_mask(tr: i64) -> i64 {
     } else {
         (tr & 65280)
     };
-    (lo | (hi | (tr & 8589869056)))
+    let hn = al_wrap((((tr >> 51) & 255) << 51));
+    (lo | (hi | (hn | (tr & 8589869056))))
 }
 
 /// Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
