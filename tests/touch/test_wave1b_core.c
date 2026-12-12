@@ -1499,6 +1499,23 @@ static void test_flex(void) {
     CHECK_EQ(pos[0], 30); CHECK_EQ(pos[1], 45); CHECK_EQ(pos[2], 60);
     am_flex_positions(sz, 3, 100, 5, AM_JUSTIFY_END, pos);
     CHECK_EQ(pos[0], 60); CHECK_EQ(pos[2], 90);
+    {   /* Extreme int64/int32 inputs saturate cleanly without signed-overflow UB or NULL deref. */
+        AmFlexItem ext_it[2] = {
+            { INT64_MAX, 0, INT64_MAX, 1, INT32_MAX },
+            { 1, 0, INT64_MAX, -1, -1 }
+        };
+        int64_t ext_s[2] = { 0, 0 };
+        uint8_t fl[2];
+        uint32_t un[2];
+        int64_t work = 1000;
+        CHECK_EQ(am_flex_resolve(ext_it, 2, 100, 0, ext_s, fl, un, &work), AM_OK);
+        CHECK_EQ(am_flex_resolve(NULL, 1, 100, 0, ext_s, fl, un, &work), AM_ERR_INVALID);
+        int64_t ext_sz[2] = { INT64_MAX, 10 };
+        int64_t ext_pos[2] = { 0, 0 };
+        CHECK_EQ(am_flex_positions(ext_sz, 2, INT64_MAX, INT64_MAX, AM_JUSTIFY_BETWEEN, ext_pos), AM_OK);
+        CHECK_EQ(am_flex_positions(ext_sz, 2, INT64_MIN, INT64_MIN, AM_JUSTIFY_START, ext_pos), AM_OK);
+        CHECK_EQ(am_flex_positions(NULL, 1, 100, 0, AM_JUSTIFY_START, ext_pos), AM_ERR_INVALID);
+    }
 }
 
 static void test_scroll_view(void) {
