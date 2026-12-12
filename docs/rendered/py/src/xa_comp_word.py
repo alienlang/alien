@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4607,6 +4607,26 @@ def xa_word_l_sr_umulh_step(insts: list[Any], i: int, n: int, valtbl, blocks, ta
             True
         )
 
+# Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+# `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+# local
+def xa_word_l_sc_hcheck_loss_p(pfacts, vfacts, ve):
+    return (
+        (
+            al_or(
+                xa_air_opt_tags_has_p(pfacts, "kind"),
+                lambda: al_or(
+                    xa_air_opt_tags_has_p(pfacts, "tag"),
+                    lambda: al_or(xa_air_opt_tags_has_p(vfacts, "kind"), lambda: xa_air_opt_tags_has_p(vfacts, "tag"))
+                )
+            )
+            if al_truthy((lambda op: (al_equal(op, "h.check") or al_equal(op, "h.refine")))(str(nth(5, ve))))
+            else None
+        )
+        if (xa_list_len(ve) >= 6)
+        else None
+    )
+
 # Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 # params without facts), or nil if non-trivial.
 def xa_word_l_sc_resolve_param(pname, pty, pfacts, vfacts, edges, j, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, mut_m, subst):
@@ -4628,6 +4648,7 @@ def xa_word_l_sc_resolve_param(pname, pty, pfacts, vfacts, edges, j, bp_set, b_r
                 al_truthy(xa_air_opt_l_sc_facts_compat_p(vfacts, nth(2, ve))) and
                 (not al_truthy(xa_air_opt_tags_has_p(nth(2, ve), "unique"))) and
                 (not al_truthy(xa_air_opt_tags_has_p(nth(2, ve), "young"))) and
+                (not al_truthy(xa_word_l_sc_hcheck_loss_p(pfacts, vfacts, ve))) and
                 al_truthy(xa_air_opt_l_sc_imm_ok_p(pname, root_nm, ve, valtbl, orig_blocks, mut_m))):
                 return root_op
             elif (pairp(root_op) and

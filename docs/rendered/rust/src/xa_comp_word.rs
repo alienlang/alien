@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5367,6 +5367,30 @@ pub fn xa_word_l_sr_umulh_step(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blo
     }
 }
 
+/// Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+/// `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+// local
+fn xa_word_l_sc_hcheck_loss_p(pfacts: Val, vfacts: Val, ve: Val) -> Val {
+    if (xa_list_len(ve) >= 6) {
+        if al_truthy(&({
+                let op = (nth(5, ve)).to_string();
+                ((op == "h.check") || (op == "h.refine"))
+            })) {
+            al_or(
+                xa_air_opt_tags_has_p(pfacts, "kind"),
+                || al_or(
+                    xa_air_opt_tags_has_p(pfacts, "tag"),
+                    || al_or(xa_air_opt_tags_has_p(vfacts, "kind"), || xa_air_opt_tags_has_p(vfacts, "tag"))
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 /// params without facts), or nil if non-trivial.
 pub fn xa_word_l_sc_resolve_param(pname: Val, pty: Val, pfacts: Val, vfacts: Val, edges: Val, j: Val, bp_set: Val, b_rpo: Val, rpo_num: Val, valtbl: Val, orig_blocks: Val, mut_m: Val, subst: Val) -> Val {
@@ -5392,6 +5416,7 @@ pub fn xa_word_l_sc_resolve_param(pname: Val, pty: Val, pfacts: Val, vfacts: Val
                 al_truthy(&(xa_air_opt_l_sc_facts_compat_p(vfacts, nth(2, ve)))) &&
                 (!(al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "unique"))))) &&
                 (!(al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "young"))))) &&
+                (!(al_truthy(&(xa_word_l_sc_hcheck_loss_p(pfacts, vfacts, ve))))) &&
                 al_truthy(&(xa_air_opt_l_sc_imm_ok_p(pname, root_nm, ve, valtbl, orig_blocks, mut_m)))) {
                 root_op
             } else if (pairp(root_op) &&
