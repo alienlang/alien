@@ -3545,12 +3545,45 @@ export function xarStRenderMalformed(): unknown {
   const cf2 = [sym("def"), stringToSymbol("x)y;1"), null, stringToSymbol("123")];
   const cr1 = tryParseLisp(xarFmtCompactFlat(cf1));
   const cr2 = tryParseLisp(xarFmtCompactFlat(cf2));
-  const cmpOk = (
-    al_eq(al_at(cr1, 0n), sym("ok")) &&
+  const dpAst = xarCompactParamsListCtx(cons(sym("a"), cons(sym("b"), sym("c"))), new Map(), new Map(), null, null);
+  const dpOk = (
+    pairp(dpAst) &&
     (
-      al_equal(head(al_at(cr1, 1n)), cf1) &&
-      (al_eq(al_at(cr2, 0n), sym("ok")) && al_equal(head(al_at(cr2, 1n)), cf2))
+      al_eq(head(dpAst), sym("a")) &&
+      (
+        pairp(tail(dpAst)) &&
+        (al_eq(head(tail(dpAst)), sym("b")) && al_eq(tail(tail(dpAst)), sym("c")))
+      )
     )
+  );
+  const shSrc = ("(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n" + "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n" + "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n" + "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n");
+  const shForms = tail(xarParseLisp(shSrc));
+  const shOut = xarCompactSrcRewrite(shSrc, shForms);
+  const shOk = (
+    al_truthy(xarStrContainsP(shOut, "(if-some (string-append x)"))
+      ? (
+        al_truthy(xarStrContainsP(shOut, "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))"))
+          ? (
+            al_truthy(xarStrContainsP(shOut, "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))"))
+              ? xarStrContainsP(shOut, "((record (:cat)) (string-append cat \"!\"))")
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const cmpOk = (
+    al_eq(al_at(cr1, 0n), sym("ok"))
+      ? (
+        al_equal(head(al_at(cr1, 1n)), cf1)
+          ? (
+            al_eq(al_at(cr2, 0n), sym("ok"))
+              ? (al_equal(head(al_at(cr2, 1n)), cf2) ? (al_truthy(dpOk) ? shOk : null) : null)
+              : null
+          )
+          : null
+      )
+      : null
   );
   const ok = ((al_len(fail) === 0n) ? cmpOk : null);
   return xarStReport(

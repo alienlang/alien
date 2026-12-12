@@ -211,7 +211,6 @@ template <typename R, typename T> inline R al_narrow(T&& x) {
     return out;
   } else { (void)x; return R{}; }
 }
-template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -659,7 +658,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+/// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs).
 // local
 // effects: (!fs-ro !try)
 [[nodiscard]] AlVal xao_validate_out_path(std::string flag, auto out_path) {
@@ -677,16 +676,21 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     );
     if (!al_is_null(shit)) {
       return al_cat("Security error: refusing symlinked ", flag, " path: ", shit);
-    } else if (al_truthy([&]() -> AlVal {
+    } else {
       const auto sr = al_try([=]() -> AlVal {
         return al_sys_stat(out_path);
       });
       const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
-      return al_and((!al_is_null(st)), [&]() -> AlVal { return al_nth(int64_t{3}, st); });
-    }())) {
-      return al_cat(flag, " path is a directory: ", out_path);
-    } else {
-      return nullptr;
+      if (al_is_null(st)) {
+        return nullptr;
+      } else if (al_truthy(al_nth(int64_t{3}, st))) {
+        return al_cat(flag, " path is a directory: ", out_path);
+      } else if ((!((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768})) &&
+        (!(al_equal(out_path, "/dev/null")))) {
+        return al_cat(flag, " path is not a regular file: ", out_path);
+      } else {
+        return nullptr;
+      }
     }
   }
 }

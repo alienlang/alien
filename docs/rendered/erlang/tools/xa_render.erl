@@ -206,7 +206,7 @@ xar_same_file_p(A, B) ->
         end
     end.
 
-%% Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+%% Validate `--out` against control bytes, symlinks, input aliasing, directories, and non-regular files (e.g. FIFOs); return error string or nil.
 % local
 % !caps: (!fs-ro !exec !try)
 % -spec xar_validate_out_path(any(), string()) -> any().
@@ -228,16 +228,20 @@ xar_validate_out_path(OutPath, InPath) ->
                 true -> ("Security error: refusing symlinked --out path: " ++ Shit);
                 false -> case al_truthy(xar_same_file_p(OutPath, InPath)) of
                     true -> ("refusing to overwrite input file: " ++ OutPath);
-                    false -> case al_truthy(begin
-                        Sr = al_try(fun() -> sys_stat(OutPath) end),
-                        St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
-                            true -> al_at(Sr, 1);
-                            false -> nil
-                        end,
-                        case (not (St =:= nil orelse St =:= [])) of true -> al_nth(3, St); false -> nil end
-                    end) of
-                        true -> ("--out path is a directory: " ++ OutPath);
+                    false -> Sr = al_try(fun() -> sys_stat(OutPath) end),
+                    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+                        true -> al_at(Sr, 1);
                         false -> nil
+                    end,
+                    case (St =:= nil orelse St =:= []) of
+                        true -> nil;
+                        false -> case al_truthy(al_nth(3, St)) of
+                            true -> ("--out path is a directory: " ++ OutPath);
+                            false -> case ((not ((al_nth(2, St) band 61440) =:= 32768)) andalso (not (OutPath =:= "/dev/null"))) of
+                                true -> ("--out path is not a regular file: " ++ OutPath);
+                                false -> nil
+                            end
+                        end
                     end
                 end
             end

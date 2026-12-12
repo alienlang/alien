@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 104 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -639,7 +639,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       );
     }
   } else {
-    return al_reverse(xar_rev_append(acc, ps));
+    return xar_rev_append(acc, ps);
   }
 }
 
@@ -668,6 +668,42 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   }
 }
 
+/// Record bindings introduced by `(record (:k) (:k pat) (:k :default e) &open rest)` field specs.
+// local
+[[nodiscard]] AlVal xar_compact_rec_pat_bind(auto fs, auto bound) {
+  if (!al_is_pair(fs)) {
+    return bound;
+  } else {
+    const auto f = al_head(fs);
+    return xar_compact_rec_pat_bind(
+      al_tail(fs),
+      [&]() -> AlVal {
+        if (al_is_pair(f) && al_is_sym(al_head(f)) && (!al_is_null(al_head(f)))) {
+          const auto ks = al_str(al_head(f));
+          const auto is_kw = ((al_len(ks) > int64_t{1}) && (al_at_c<0>(ks) == int64_t{58}));
+          const auto tail = al_tail(f);
+          if (al_truthy(is_kw) &&
+            (al_is_null(tail) ||
+              (al_is_pair(tail) &&
+                al_is_sym(al_head(tail)) &&
+                (!al_is_null(al_head(tail))) &&
+                al_equal(al_string_downcase(al_str(al_head(tail))), ":default")))) {
+            return al_put(bound, al_string_downcase(al_sub(ks, int64_t{1}, al_len(ks))), true);
+          } else if (al_is_pair(tail)) {
+            return xar_compact_pat_bind(al_head(tail), bound);
+          } else {
+            return bound;
+          }
+        } else if (al_is_sym(f) && (!al_is_null(f)) && (!(al_equal(al_string_downcase(al_str(f)), "&open")))) {
+          return xar_compact_pat_bind(f, bound);
+        } else {
+          return bound;
+        }
+      }()
+    );
+  }
+}
+
 /// Record variable symbols bound by a `match` pattern (skipping literals, quotes, `_`, `nil`, `t`) so
 /// body rewrites respect shadowing.
 [[nodiscard]] AlVal xar_compact_pat_bind(auto pat, auto bound) {
@@ -685,6 +721,8 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   } else if (al_is_sym(al_head(pat)) &&
     (al_eq(al_head(pat), al_sym("quote")) || al_eq(al_head(pat), al_sym("__xa_vec_lit")))) {
     return bound;
+  } else if (al_is_sym(al_head(pat)) && al_eq(al_head(pat), al_sym("record"))) {
+    return xar_compact_rec_pat_bind(al_tail(pat), bound);
   } else if (al_is_sym(al_head(pat))) {
     return xar_compact_pat_bind_list(al_tail(pat), bound);
   } else {
@@ -996,6 +1034,33 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
         return al_cons(al_sym("match"), al_cons(xar_compact_expr_ctx(al_head(args), bound, stbl, mod_ctx), xar_compact_match_clauses_ctx(al_tail(args), bound, stbl, mod_ctx, nullptr)));
       } else if (al_equal(hn, "recv-match") && al_is_pair(args)) {
         return al_cons(al_sym("recv-match"), xar_compact_recv_clauses_ctx(args, bound, stbl, mod_ctx, nullptr));
+      } else if ((al_equal(hn, "if-some") || al_equal(hn, "when-some")) &&
+        al_is_pair(args) &&
+        al_is_pair(al_head(args)) &&
+        al_is_pair(al_tail(al_head(args)))) {
+        const auto bnd = al_head(args);
+        const auto lhs = al_head(bnd);
+        const auto rhs2 = xar_compact_expr_ctx(al_head(al_tail(bnd)), bound, stbl, mod_ctx);
+        const auto nbnd = al_cons(lhs, al_cons(rhs2, al_tail(al_tail(bnd))));
+        const auto bound2 = xar_compact_bind_lhs(lhs, bound);
+        const auto rest = al_tail(args);
+        if (al_equal(hn, "if-some") && al_is_pair(rest) && al_is_pair(al_tail(rest))) {
+          return al_cons(hd, al_cons(nbnd, al_cons(xar_compact_expr_ctx(al_head(rest), bound2, stbl, mod_ctx), al_cons(xar_compact_expr_ctx(al_head(al_tail(rest)), bound, stbl, mod_ctx), xar_compact_expr_list_ctx(al_tail(al_tail(rest)), bound, stbl, mod_ctx, nullptr)))));
+        } else {
+          return al_cons(hd, al_cons(nbnd, xar_compact_expr_list_ctx(rest, bound2, stbl, mod_ctx, nullptr)));
+        }
+      } else if ((al_equal(hn, "if-match") || al_equal(hn, "when-match")) &&
+        al_is_pair(args) &&
+        al_is_pair(al_tail(args))) {
+        const auto pat = al_head(args);
+        const auto scrut2 = xar_compact_expr_ctx(al_head(al_tail(args)), bound, stbl, mod_ctx);
+        const auto bound2 = xar_compact_pat_bind(pat, bound);
+        const auto rest = al_tail(al_tail(args));
+        if (al_equal(hn, "if-match") && al_is_pair(rest) && al_is_pair(al_tail(rest))) {
+          return al_cons(hd, al_cons(pat, al_cons(scrut2, al_cons(xar_compact_expr_ctx(al_head(rest), bound2, stbl, mod_ctx), al_cons(xar_compact_expr_ctx(al_head(al_tail(rest)), bound, stbl, mod_ctx), xar_compact_expr_list_ctx(al_tail(al_tail(rest)), bound, stbl, mod_ctx, nullptr))))));
+        } else {
+          return al_cons(hd, al_cons(pat, al_cons(scrut2, xar_compact_expr_list_ctx(rest, bound2, stbl, mod_ctx, nullptr))));
+        }
       } else if (al_equal(hn, "pack-dyn") && al_is_pair(args) && al_is_pair(al_tail(args))) {
         return al_cons(hd, al_cons(al_head(args), xar_compact_expr_list_ctx(al_tail(args), bound, stbl, mod_ctx, nullptr)));
       } else if (al_truthy(xar_str_eq2(hn, "with-arena", "->>"))) {
@@ -2026,15 +2091,24 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       if (al_eq(pk, al_sym("expr")) &&
         (al_at_c<1>(par) >= int64_t{1}) &&
         al_is_null(al_at_c<5>(par)) &&
-        (!(al_truthy(xar_cs_m_sym_in(fk, params, param_pair, bnd, bnds, bnds_star, pat))))) {
+        (!(al_truthy(xar_cs_m_sym_in(fk, params, param_pair, bnd, bnds, bnds_star, pat, rec_field, rec_def))))) {
         return rem;
       } else {
-        const auto fextra = al_at_c<4>(fr);
+        const auto fextra0 = al_at_c<4>(fr);
+        const auto fextra = al_if((al_eq(fk, al_sym("rec-field")) && al_is_str(al_at_c<5>(fr))), [&]() { return al_put(fextra0, al_at_c<5>(fr), true); }, [&]() { return fextra0; });
         const auto pidx = al_fx_add(al_at_c<1>(par), int64_t{1});
         const auto pq = al_at_c<2>(par);
         const auto pbound = al_at_c<3>(par);
         const auto pextra = al_at_c<4>(par);
-        const auto pctx = al_if(al_eq(al_at_c<5>(par), al_sym("ret-ty")), [&]() { return nullptr; }, [&]() { return al_at_c<5>(par); });
+        const auto pctx = [&]() -> AlVal {
+          if (al_eq(al_at_c<5>(par), al_sym("ret-ty"))) {
+            return nullptr;
+          } else if (al_eq(pk, al_sym("rec-field")) && al_eq(fk, al_sym("pat"))) {
+            return nullptr;
+          } else {
+            return al_at_c<5>(par);
+          }
+        }();
         const auto pqq = al_at_c<6>(par);
         const auto nb = [&]() -> AlVal {
           if (al_eq(fk, al_sym("params")) && (!(al_eq(pk, al_sym("bind"))))) {
@@ -2055,9 +2129,14 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
             return fextra;
           } else if (al_eq(fk, al_sym("param-pair")) && al_truthy(xar_cs_m_sym_in(pk, params, bnd))) {
             return fextra;
-          } else if (al_eq(fk, al_sym("bnd")) && al_truthy(xar_cs_m_sym_in(pk, bnds, bnds_star))) {
+          } else if (al_eq(fk, al_sym("bnd")) &&
+            al_truthy(xar_cs_m_sym_in(pk, bnds, bnds_star, if_some, when_some))) {
             return fextra;
-          } else if (al_eq(fk, al_sym("pat")) && al_eq(pk, al_sym("pat"))) {
+          } else if (al_eq(fk, al_sym("pat")) &&
+            al_truthy(xar_cs_m_sym_in(pk, pat, rec_field, if_match, when_match))) {
+            return fextra;
+          } else if ((al_eq(fk, al_sym("rec-field")) || al_eq(fk, al_sym("rec-def"))) &&
+            al_eq(pk, al_sym("pat"))) {
             return fextra;
           } else {
             return pextra;
@@ -2127,6 +2206,29 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       } else if (al_is_null(pending) && al_eq(fk, al_sym("bnd")) && (fidx == int64_t{0})) {
         return std::vector<AlVal>{
           al_sym("param-pair"),
+          int64_t{0},
+          int64_t{1},
+          fbound,
+          fextra,
+          nullptr,
+          int64_t{0},
+        };
+      } else if (al_is_null(pending) &&
+        al_eq(fk, al_sym("pat")) &&
+        al_eq(fctx, al_sym("rec-pat")) &&
+        (fidx >= int64_t{1})) {
+        return std::vector<AlVal>{
+          al_sym("rec-field"),
+          int64_t{0},
+          int64_t{1},
+          fbound,
+          fextra,
+          nullptr,
+          int64_t{0},
+        };
+      } else if (al_is_null(pending) && al_eq(fk, al_sym("rec-field")) && (fidx == int64_t{1})) {
+        return std::vector<AlVal>{
+          al_sym("pat"),
           int64_t{0},
           int64_t{1},
           fbound,
@@ -2230,6 +2332,26 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
           nullptr,
           int64_t{0},
         };
+      } else if ((al_eq(fk, al_sym("if-some")) || al_eq(fk, al_sym("when-some"))) && (fidx == int64_t{1})) {
+        return std::vector<AlVal>{
+          al_sym("bnd"),
+          int64_t{0},
+          int64_t{0},
+          fbound,
+          fbound,
+          nullptr,
+          int64_t{0},
+        };
+      } else if ((al_eq(fk, al_sym("if-match")) || al_eq(fk, al_sym("when-match"))) && (fidx == int64_t{1})) {
+        return std::vector<AlVal>{
+          al_sym("pat"),
+          int64_t{0},
+          int64_t{1},
+          fbound,
+          fbound,
+          nullptr,
+          int64_t{0},
+        };
       } else if (al_eq(fk, al_sym("case")) && (fidx >= int64_t{2})) {
         return std::vector<AlVal>{
           al_sym("case-cl"),
@@ -2281,7 +2403,17 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
           int64_t{0},
         };
       } else {
-        const auto ebound = al_if((al_eq(fk, al_sym("bind")) && (fidx >= int64_t{3})), [&]() { return fextra; }, [&]() { return fbound; });
+        const auto ebound = [&]() -> AlVal {
+          if ((al_eq(fk, al_sym("bind")) && (fidx >= int64_t{3})) ||
+            (al_eq(fk, al_sym("if-some")) && (fidx == int64_t{2})) ||
+            (al_eq(fk, al_sym("when-some")) && (fidx >= int64_t{2})) ||
+            (al_eq(fk, al_sym("if-match")) && (fidx == int64_t{3})) ||
+            (al_eq(fk, al_sym("when-match")) && (fidx >= int64_t{3}))) {
+            return fextra;
+          } else {
+            return fbound;
+          }
+        }();
         return std::vector<AlVal>{
           al_sym("expr"),
           int64_t{0},
@@ -2294,6 +2426,95 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       }
     }();
     return al_cons(child, stk);
+  }
+}
+
+/// Update a `pat` or `rec-field` frame on one raw atom token (handling `:default` and record field puns).
+// local
+[[nodiscard]] AlVal xar_cs_step_pat_frame(auto src, auto i, auto end, auto fr) {
+  const auto fk = al_at_c<0>(fr);
+  const auto fidx = al_at_c<1>(fr);
+  const auto fq = al_at_c<2>(fr);
+  const auto fbound = al_at_c<3>(fr);
+  const auto fextra = al_at_c<4>(fr);
+  const auto fctx = al_at_c<5>(fr);
+  const auto fqq = al_at_c<6>(fr);
+  if (al_eq(fk, al_sym("rec-field"))) {
+    if (fidx == int64_t{0}) {
+      const auto hn = xar_cs_decode_sym(src, i, end);
+      const auto pun = [&]() -> AlVal {
+        if ((al_len(hn) > int64_t{1}) &&
+          (al_at_c<0>(hn) == int64_t{58}) &&
+          (!(al_equal(hn, ":default")))) {
+          return al_sub(hn, int64_t{1}, al_len(hn));
+        } else {
+          return nullptr;
+        }
+      }();
+      return std::vector<AlVal>{fk, int64_t{1}, fq, fbound, fextra, pun, fqq};
+    } else if ((fidx == int64_t{1}) && al_equal(xar_cs_decode_sym(src, i, end), ":default")) {
+      return std::vector<AlVal>{
+        al_sym("rec-def"),
+        int64_t{2},
+        int64_t{0},
+        fbound,
+        al_if(al_is_str(fctx), [&]() { return al_put(fextra, fctx, true); }, [&]() { return fextra; }),
+        nullptr,
+        int64_t{0},
+      };
+    } else if (fidx == int64_t{1}) {
+      const auto nm = xar_cs_bindable_sym(src, i, end);
+      return std::vector<AlVal>{
+        fk,
+        int64_t{2},
+        fq,
+        fbound,
+        al_if(al_is_null(nm), [&]() { return fextra; }, [&]() { return al_put(fextra, nm, true); }),
+        nullptr,
+        fqq,
+      };
+    } else if ((fidx == int64_t{2}) && al_equal(xar_cs_decode_sym(src, i, end), ":default")) {
+      return std::vector<AlVal>{
+        al_sym("rec-def"),
+        int64_t{3},
+        int64_t{0},
+        fbound,
+        fextra,
+        nullptr,
+        int64_t{0},
+      };
+    } else {
+      return xar_cs_bump(fr);
+    }
+  } else if (fidx == int64_t{0}) {
+    const auto hn = xar_cs_decode_sym(src, i, end);
+    const auto nctx = [&]() -> AlVal {
+      if (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, ":after")) {
+        return al_sym("no-bind");
+      } else if (al_equal(hn, "record")) {
+        return al_sym("rec-pat");
+      } else {
+        return fctx;
+      }
+    }();
+    return std::vector<AlVal>{fk, int64_t{1}, fq, fbound, fextra, nctx, fqq};
+  } else if (!(al_eq(fctx, al_sym("no-bind")))) {
+    const auto nm = xar_cs_bindable_sym(src, i, end);
+    if (al_is_null(nm) || (al_eq(fctx, al_sym("rec-pat")) && al_equal(nm, "&open"))) {
+      return xar_cs_bump(fr);
+    } else {
+      return std::vector<AlVal>{
+        fk,
+        al_fx_add(fidx, int64_t{1}),
+        fq,
+        fbound,
+        al_put(fextra, nm, true),
+        fctx,
+        fqq,
+      };
+    }
+  } else {
+    return xar_cs_bump(fr);
   }
 }
 
@@ -2353,29 +2574,8 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
             const auto nbound = al_if(al_eq(fk, al_sym("bnds-star")), [&]() { return nextra; }, [&]() { return fbound; });
             return std::make_tuple(al_cons(std::vector<AlVal>{fk, al_fx_add(fidx, int64_t{1}), fq, nbound, nextra, fctx, fqq}, rem), span_start, out);
           }
-        } else if (al_eq(fk, al_sym("pat"))) {
-          if (fidx == int64_t{0}) {
-            const auto hn = xar_cs_decode_sym(src, i, end);
-            const auto nctx = al_if((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, ":after")), [&]() { return al_sym("no-bind"); }, [&]() { return fctx; });
-            return std::make_tuple(al_cons(std::vector<AlVal>{fk, int64_t{1}, fq, fbound, fextra, nctx, fqq}, rem), span_start, out);
-          } else if (!(al_eq(fctx, al_sym("no-bind")))) {
-            const auto nm = xar_cs_bindable_sym(src, i, end);
-            if (al_is_null(nm)) {
-              return std::make_tuple(al_cons(xar_cs_bump(fr), rem), span_start, out);
-            } else {
-              return std::make_tuple(al_cons(std::vector<AlVal>{
-                fk,
-                al_fx_add(fidx, int64_t{1}),
-                fq,
-                fbound,
-                al_put(fextra, nm, true),
-                fctx,
-                fqq,
-              }, rem), span_start, out);
-            }
-          } else {
-            return std::make_tuple(al_cons(xar_cs_bump(fr), rem), span_start, out);
-          }
+        } else if (al_eq(fk, al_sym("pat")) || al_eq(fk, al_sym("rec-field"))) {
+          return std::make_tuple(al_cons(xar_cs_step_pat_frame(src, i, end, fr), rem), span_start, out);
         } else {
           return std::make_tuple(al_cons(xar_cs_bump(fr), rem), span_start, out);
         }
@@ -2416,6 +2616,21 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
           return std::make_tuple(al_cons(std::vector<AlVal>{
             fk,
             int64_t{1},
+            int64_t{0},
+            fbound,
+            al_put(fextra, nm, true),
+            fctx,
+            int64_t{0},
+          }, rem), span_start, out);
+        }
+      } else if ((al_eq(fk, al_sym("if-match")) || al_eq(fk, al_sym("when-match"))) && (fidx == int64_t{1})) {
+        const auto nm = xar_cs_bindable_sym(src, i, end);
+        if (al_is_null(nm)) {
+          return std::make_tuple(al_cons(xar_cs_bump(fr), rem), span_start, out);
+        } else {
+          return std::make_tuple(al_cons(std::vector<AlVal>{
+            fk,
+            int64_t{2},
             int64_t{0},
             fbound,
             al_put(fextra, nm, true),
@@ -2527,6 +2742,10 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
           "let*",
           "mv-let",
           "bind",
+          "if-some",
+          "when-some",
+          "if-match",
+          "when-match",
           "case",
           "match",
           "recv-match",
@@ -2584,6 +2803,42 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
             }),
             "mv-let"("bind")(std::vector<AlVal>{
               al_sym("bind"),
+              int64_t{1},
+              int64_t{0},
+              fbound,
+              fbound,
+              nullptr,
+              int64_t{0},
+            }),
+            "if-some"(std::vector<AlVal>{
+              al_sym("if-some"),
+              int64_t{1},
+              int64_t{0},
+              fbound,
+              fbound,
+              nullptr,
+              int64_t{0},
+            }),
+            "when-some"(std::vector<AlVal>{
+              al_sym("when-some"),
+              int64_t{1},
+              int64_t{0},
+              fbound,
+              fbound,
+              nullptr,
+              int64_t{0},
+            }),
+            "if-match"(std::vector<AlVal>{
+              al_sym("if-match"),
+              int64_t{1},
+              int64_t{0},
+              fbound,
+              fbound,
+              nullptr,
+              int64_t{0},
+            }),
+            "when-match"(std::vector<AlVal>{
+              al_sym("when-match"),
               int64_t{1},
               int64_t{0},
               fbound,

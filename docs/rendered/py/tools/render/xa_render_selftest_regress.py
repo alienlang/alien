@@ -3809,12 +3809,45 @@ def xar_st_render_malformed():
     cf2 = [sym("def"), string_to_symbol("x)y;1"), None, string_to_symbol("123")]
     cr1 = try_parse_lisp(xar_fmt_compact_flat(cf1))
     cr2 = try_parse_lisp(xar_fmt_compact_flat(cf2))
-    cmp_ok = (
-        al_eq(al_at(cr1, 0), sym("ok")) and
+    dp_ast = xar_compact_params_list_ctx(cons(sym("a"), cons(sym("b"), sym("c"))), {}, {}, None, None)
+    dp_ok = (
+        pairp(dp_ast) and
         (
-            al_equal(head(al_at(cr1, 1)), cf1) and
-            (al_eq(al_at(cr2, 0), sym("ok")) and al_equal(head(al_at(cr2, 1)), cf2))
+            al_eq(head(dp_ast), sym("a")) and
+            (
+                pairp(tail(dp_ast)) and
+                (al_eq(head(tail(dp_ast)), sym("b")) and al_eq(tail(tail(dp_ast)), sym("c")))
+            )
         )
+    )
+    sh_src = ("(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n" + "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n" + "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n" + "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n")
+    sh_forms = tail(xar_parse_lisp(sh_src))
+    sh_out = xar_compact_src_rewrite(sh_src, sh_forms)
+    sh_ok = (
+        (
+            (
+                xar_str_contains_p(sh_out, "((record (:cat)) (string-append cat \"!\"))")
+                if al_truthy(xar_str_contains_p(sh_out, "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))"))
+                else None
+            )
+            if al_truthy(xar_str_contains_p(sh_out, "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))"))
+            else None
+        )
+        if al_truthy(xar_str_contains_p(sh_out, "(if-some (string-append x)"))
+        else None
+    )
+    cmp_ok = (
+        (
+            (
+                ((sh_ok if al_truthy(dp_ok) else None) if al_equal(head(al_at(cr2, 1)), cf2) else None)
+                if al_eq(al_at(cr2, 0), sym("ok"))
+                else None
+            )
+            if al_equal(head(al_at(cr1, 1)), cf1)
+            else None
+        )
+        if al_eq(al_at(cr1, 0), sym("ok"))
+        else None
     )
     ok = (cmp_ok if al_num_eq(al_len(fail), 0) else None)
     return xar_st_report(

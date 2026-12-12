@@ -1288,7 +1288,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+/// Validate `--out` against control bytes, symlinks, input aliasing, directories, and non-regular files (e.g. FIFOs); return error string or nil.
 // local
 // effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xal_validate_out_path(auto out_path, auto inputs) {
@@ -1308,16 +1308,21 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return al_cat("Security error: refusing symlinked --out path: ", shit);
     } else if (xal_aliases_any_p(al_narrow<std::string>(out_path), inputs)) {
       return al_cat("refusing to overwrite input file: ", out_path);
-    } else if (al_truthy([&]() -> AlVal {
+    } else {
       const auto sr = al_try([=]() -> AlVal {
         return al_sys_stat(out_path);
       });
       const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
-      return al_and((!al_is_null(st)), [&]() -> AlVal { return al_nth(int64_t{3}, st); });
-    }())) {
-      return al_cat("--out path is a directory: ", out_path);
-    } else {
-      return nullptr;
+      if (al_is_null(st)) {
+        return nullptr;
+      } else if (al_truthy(al_nth(int64_t{3}, st))) {
+        return al_cat("--out path is a directory: ", out_path);
+      } else if ((!((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768})) &&
+        (!(al_equal(out_path, "/dev/null")))) {
+        return al_cat("--out path is not a regular file: ", out_path);
+      } else {
+        return nullptr;
+      }
     }
   }
 }
