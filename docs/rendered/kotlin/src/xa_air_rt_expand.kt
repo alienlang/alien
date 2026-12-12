@@ -3959,8 +3959,8 @@ private fun xaAirRtSRoSmallP(wl: Any?, lim: Long): Any? {
     }
 }
 
-// True when every `(name ty init)` binding in `bs` has a pure read-only `init` within `lim` nodes.
-private fun xaAirRtSRoBindsP(bs: Any?, lim: Long): Any? {
+// True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes.
+private fun xaAirRtSRoBindsP(bs: Any?, iv: Any?, lim: Long): Any? {
     when {
         bs == null -> {
             return true
@@ -3968,8 +3968,9 @@ private fun xaAirRtSRoBindsP(bs: Any?, lim: Long): Any? {
         (pairp(bs) &&
             xaAirRtSFormP(bs.first, 3L) != null &&
             symbolp(bs.first.first) &&
+            !(bs.first.first == iv) &&
             xaAirRtSRoSmallP(listOf(nth(2L, bs.first)), lim) != null) -> {
-            return xaAirRtSRoBindsP(bs.second, lim)
+            return xaAirRtSRoBindsP(bs.second, iv, lim)
         }
         else -> {
             return null
@@ -4135,10 +4136,20 @@ private fun xaAirRtSExitStmtP(s: Any?): Any? {
     }
 }
 
-// Rewrites a read-only single-statement early-exit scan `prefix` (`(if c <exit>)` or `(let* bs (if c <exit>))`)
-// into `(cons direct-p rewritten-step)` where `direct-p` is true for tiny `(return lit)` exits (no 1x loop needed on exit).
-private fun xaAirRtSScanToBreak(prefix: Any?): Any? {
-    if (prefix == null || prefix.second != null) {
+// Rewrites a read-only single-statement early-exit scan `body` ending literally in `(set! i (+ i k))` (or `(+ k i)`)
+// into `(cons direct-p rewritten-step)`, or `nil` when ineligible.
+private fun xaAirRtSScanToBreak(body: Any?, iSym: Any?, k: Any?): Any? {
+    val sp = xaAirRtSSplitLast(body, null)
+    val prefix = sp.first
+    val last = sp.second
+    val stepOk = (xaAirRtSFormP(last, 3L) != null &&
+        last.first == "set!" &&
+        nth(1L, last) == iSym &&
+        xaAirRtSFormP(nth(2L, last), 3L) != null &&
+        (nth(2L, last)).first == "+" &&
+        ((nth(1L, nth(2L, last)) == iSym && nth(2L, nth(2L, last)) == k) ||
+            (nth(1L, nth(2L, last)) == k && nth(2L, nth(2L, last)) == iSym)))
+    if (!(stepOk != null) || prefix == null || prefix.second != null) {
         return null
     } else {
         val s = prefix.first
@@ -4158,7 +4169,7 @@ private fun xaAirRtSScanToBreak(prefix: Any?): Any? {
                 xaAirRtSFormP(nth(2L, s), 3L) != null &&
                 (nth(2L, s)).first == "if" &&
                 xaAirRtSExitStmtP(nth(2L, nth(2L, s))) != null &&
-                xaAirRtSRoBindsP(nth(1L, s), 30L) != null &&
+                xaAirRtSRoBindsP(nth(1L, s), iSym, 30L) != null &&
                 xaAirRtSRoSmallP(listOf(nth(1L, nth(2L, s))), 25L) != null) -> {
                 return Pair(null, listOf(listOf(s.first, nth(1L, s), listOf("if", nth(1L, nth(2L, s)), listOf("break")))))
             }
@@ -4169,51 +4180,53 @@ private fun xaAirRtSScanToBreak(prefix: Any?): Any? {
     }
 }
 
-// Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `prefix` is a small read-only early-exit scan
-// and `i` is the sole loop-mutated local, or returns `nil` when ineligible.
+// Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `body` is a small read-only early-exit scan
+// ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
 private fun xaAirRtSTryUnroll2x(iSym: Any?, k: Any?, bForm: Any?, bExp: Any?, bAtom: Any?, body: Any?, env: Any?, env2: Any?, fs: Any?, assigned: Any?, depth: Any?, r1: Any?): Any? {
-    if (!((xaSbGet("xa-s-fns", env)) != null &&
-        assigned == listOf(symbolToString(iSym)) &&
-        pairp(body) &&
-        pairp(body.second))) {
+    val sb = run {
+        if ((xaSbGet("xa-s-fns", env)) != null &&
+            assigned == listOf(symbolToString(iSym)) &&
+            pairp(body) &&
+            pairp(body.second)) {
+            xaAirRtSScanToBreak(body, iSym, k)
+        } else {
+            null
+        }
+    }
+    if (sb == null) {
         return null
     } else {
-        val sb = xaAirRtSScanToBreak((xaAirRtSSplitLast(body, null)).first)
-        if (sb == null) {
+        val ub = xaAirRtSU2Build(iSym, k, bForm, bAtom, sb.second, env2, fs, assigned, depth)
+        if (ub == null) {
             return null
         } else {
-            val ub = xaAirRtSU2Build(iSym, k, bForm, bAtom, sb.second, env2, fs, assigned, depth)
-            if (ub == null) {
-                return null
-            } else {
-                val inv2 = ub.first
-                val bot2 = ub.second
-                val k2 = k * 2L
-                val inv1 = stringToSymbol("xa-s-inv-" + depth.toString() + "-0")
-                val wrapE = if ((k and (k - 1L)) == 0L) listOf("+", bExp, k) else listOf("+", iSym, k)
-                val r1Body = r1.first.second.second
-                val tail1 = if (sb.first != null) listOf("if", listOf("<=", iSym, inv1), Pair("progn", r1Body)) else Pair("while", Pair(listOf("<=", iSym, inv1), r1Body))
-                val u2If = listOf(
-                    "if",
-                    listOf(">=", bExp, k2),
-                    listOf("let", listOf(listOf(inv2, "i64", listOf("-", inv1, k))), bot2)
-                )
-                return listOf(
-                    "if",
-                    listOf(">=", bExp, k),
+            val inv2 = ub.first
+            val bot2 = ub.second
+            val k2 = k * 2L
+            val inv1 = stringToSymbol("xa-s-inv-" + depth.toString() + "-0")
+            val wrapE = if ((k and (k - 1L)) == 0L) listOf("+", bExp, k) else listOf("+", iSym, k)
+            val r1Body = r1.first.second.second
+            val tail1 = if (sb.first != null) listOf("if", listOf("<=", iSym, inv1), Pair("progn", r1Body)) else Pair("while", Pair(listOf("<=", iSym, inv1), r1Body))
+            val u2If = listOf(
+                "if",
+                listOf(">=", bExp, k2),
+                listOf("let", listOf(listOf(inv2, "i64", listOf("-", inv1, k))), bot2)
+            )
+            return listOf(
+                "if",
+                listOf(">=", bExp, k),
+                listOf(
+                    "let",
+                    listOf(listOf(inv1, "i64", listOf("-", bExp, k))),
+                    u2If,
+                    tail1,
                     listOf(
-                        "let",
-                        listOf(listOf(inv1, "i64", listOf("-", bExp, k))),
-                        u2If,
-                        tail1,
-                        listOf(
-                            "if",
-                            listOf("and", listOf(">", iSym, inv1), listOf("<", wrapE, 0L)),
-                            listOf("trap", "bounds")
-                        )
+                        "if",
+                        listOf("and", listOf(">", iSym, inv1), listOf("<", wrapE, 0L)),
+                        listOf("trap", "bounds")
                     )
                 )
-            }
+            )
         }
     }
 }
@@ -4395,47 +4408,49 @@ private fun xaAirRtSWhileVersion(x: Any?, env: Any?, env2: Any?, fs: Any?, assig
 private fun xaAirRtSTryUnroll2xG0(x: Any?, env: Any?, env2: Any?, fs: Any?, assigned: Any?, depth: Any?, r1: Any?): Any? {
     val c = nth(1L, x)
     val body = x.second.second
-    if (!((xaSbGet("xa-s-fns", env)) != null &&
-        (xaSbGet("xa-s-nover", env)) == null &&
-        xaAirRtSFormP(c, 3L) != null &&
-        (c.first == "<" || c.first == "<=") &&
-        symbolp(nth(1L, c)) &&
-        symbolp(nth(2L, c)) &&
-        assigned == listOf(symbolToString(nth(1L, c))) &&
-        !(xaAirRtInListP(symbolToString(nth(2L, c)), assigned) != null) &&
-        xaAirRtSBinding(nth(1L, c), env) == "i64" &&
-        xaAirRtSBinding(nth(2L, c), env) == "i64" &&
-        xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1L, c)), 0L) != null &&
-        !(xaAirRtSHasContinueP(body) != null) &&
-        pairp(body) &&
-        pairp(body.second) &&
-        xaAirRtSStepWalk(body, nth(1L, c), 8L, null) != null)) {
+    val sb = run {
+        if ((xaSbGet("xa-s-fns", env)) != null &&
+            (xaSbGet("xa-s-nover", env)) == null &&
+            xaAirRtSFormP(c, 3L) != null &&
+            (c.first == "<" || c.first == "<=") &&
+            symbolp(nth(1L, c)) &&
+            symbolp(nth(2L, c)) &&
+            assigned == listOf(symbolToString(nth(1L, c))) &&
+            !(xaAirRtInListP(symbolToString(nth(2L, c)), assigned) != null) &&
+            xaAirRtSBinding(nth(1L, c), env) == "i64" &&
+            xaAirRtSBinding(nth(2L, c), env) == "i64" &&
+            xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1L, c)), 0L) != null &&
+            !(xaAirRtSHasContinueP(body) != null) &&
+            pairp(body) &&
+            pairp(body.second) &&
+            xaAirRtSStepWalk(body, nth(1L, c), 8L, null) != null) {
+            xaAirRtSScanToBreak(body, nth(1L, c), 8L)
+        } else {
+            null
+        }
+    }
+    if (sb == null) {
         return null
     } else {
-        val sb = xaAirRtSScanToBreak((xaAirRtSSplitLast(body, null)).first)
-        if (sb == null) {
+        val iSym = nth(1L, c)
+        val bSym = nth(2L, c)
+        val ub = xaAirRtSU2Build(iSym, 8L, bSym, symbolToString(bSym), sb.second, env2, fs, assigned, depth)
+        if (ub == null) {
             return null
         } else {
-            val iSym = nth(1L, c)
-            val bSym = nth(2L, c)
-            val ub = xaAirRtSU2Build(iSym, 8L, bSym, symbolToString(bSym), sb.second, env2, fs, assigned, depth)
-            if (ub == null) {
-                return null
-            } else {
-                return listOf(
-                    "progn",
+            return listOf(
+                "progn",
+                listOf(
+                    "if",
+                    listOf(">=", bSym, 16L),
                     listOf(
-                        "if",
-                        listOf(">=", bSym, 16L),
-                        listOf(
-                            "let",
-                            listOf(listOf(ub.first, "i64", listOf("-", bSym, 16L))),
-                            listOf("if", listOf("<=", iSym, ub.first), ub.second)
-                        )
-                    ),
-                    xaAirRtSHoistWhile(r1.first, assigned, depth)
-                )
-            }
+                        "let",
+                        listOf(listOf(ub.first, "i64", listOf("-", bSym, 16L))),
+                        listOf("if", listOf("<=", iSym, ub.first), ub.second)
+                    )
+                ),
+                xaAirRtSHoistWhile(r1.first, assigned, depth)
+            )
         }
     }
 }

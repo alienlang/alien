@@ -3682,16 +3682,17 @@ fn xa_air_rt_s_ro_small_p(wl: Val, lim: i64) -> Val {
     }
 }
 
-/// True when every `(name ty init)` binding in `bs` has a pure read-only `init` within `lim` nodes.
+/// True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes.
 // local
-fn xa_air_rt_s_ro_binds_p(bs: Val, lim: i64) -> Val {
+fn xa_air_rt_s_ro_binds_p(bs: Val, iv: Val, lim: i64) -> Val {
     if bs.is_none() {
         true
     } else if (pairp(bs) &&
         al_truthy(&(xa_air_rt_s_form_p(head(bs), 3))) &&
         symbolp(head(head(bs))) &&
+        (!(al_eq(head(head(bs)), iv))) &&
         al_truthy(&(xa_air_rt_s_ro_small_p(vec![nth(2, head(bs))], lim)))) {
-        xa_air_rt_s_ro_binds_p(tail(bs), lim)
+        xa_air_rt_s_ro_binds_p(tail(bs), iv, lim)
     } else {
         None
     }
@@ -3833,11 +3834,37 @@ fn xa_air_rt_s_exit_stmt_p(s: Val) -> Val {
     }
 }
 
-/// Rewrites a read-only single-statement early-exit scan `prefix` (`(if c <exit>)` or `(let* bs (if c <exit>))`)
-/// into `(cons direct-p rewritten-step)` where `direct-p` is true for tiny `(return lit)` exits (no 1x loop needed on exit).
+/// Rewrites a read-only single-statement early-exit scan `body` ending literally in `(set! i (+ i k))` (or `(+ k i)`)
+/// into `(cons direct-p rewritten-step)`, or `nil` when ineligible.
 // local
-fn xa_air_rt_s_scan_to_break(prefix: Val) -> Val {
-    if (prefix.is_none() || (!tail(prefix).is_none())) {
+fn xa_air_rt_s_scan_to_break(body: Val, i_sym: Val, k: Val) -> Val {
+    let sp = xa_air_rt_s_split_last(body, None);
+    let prefix = head(sp);
+    let last = tail(sp);
+    let step_ok = if al_truthy(&(xa_air_rt_s_form_p(last, 3))) {
+        if al_eq(head(last), sym("set!")) {
+            if al_eq(nth(1, last), i_sym) {
+                if al_truthy(&(xa_air_rt_s_form_p(nth(2, last), 3))) {
+                    (
+                        al_eq(head(nth(2, last)), sym("+")) &&
+                        (
+                            (al_eq(nth(1, nth(2, last)), i_sym) && (nth(2, nth(2, last)) == k)) ||
+                            ((nth(1, nth(2, last)) == k) && al_eq(nth(2, nth(2, last)), i_sym))
+                        )
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if ((!al_truthy(&(step_ok))) || prefix.is_none() || (!tail(prefix).is_none())) {
         None
     } else {
         let s = head(prefix);
@@ -3864,7 +3891,7 @@ fn xa_air_rt_s_scan_to_break(prefix: Val) -> Val {
             al_truthy(&(xa_air_rt_s_form_p(nth(2, s), 3))) &&
             al_eq(head(nth(2, s)), sym("if")) &&
             al_truthy(&(xa_air_rt_s_exit_stmt_p(nth(2, nth(2, s))))) &&
-            al_truthy(&(xa_air_rt_s_ro_binds_p(nth(1, s), 30))) &&
+            al_truthy(&(xa_air_rt_s_ro_binds_p(nth(1, s), i_sym, 30))) &&
             al_truthy(&(xa_air_rt_s_ro_small_p(vec![nth(1, nth(2, s))], 25)))) {
             cons(None, vec![vec![head(s), nth(1, s), vec![sym("if"), nth(1, nth(2, s)), vec![sym("break")]]]])
         } else {
@@ -3873,60 +3900,60 @@ fn xa_air_rt_s_scan_to_break(prefix: Val) -> Val {
     }
 }
 
-/// Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `prefix` is a small read-only early-exit scan
-/// and `i` is the sole loop-mutated local, or returns `nil` when ineligible.
+/// Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `body` is a small read-only early-exit scan
+/// ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
 // local
 fn xa_air_rt_s_try_unroll_2x(i_sym: Val, k: Val, b_form: Val, b_exp: Val, b_atom: Val, body: Val, env: Val, env2: Val, fs: Val, assigned: Val, depth: Val, r1: Val) -> Val {
-    if (!((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
-        (assigned == vec![symbol_to_string(i_sym)]) &&
-        pairp(body) &&
-        pairp(tail(body)))) {
+    let sb = if ((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+            (assigned == vec![symbol_to_string(i_sym)]) &&
+            pairp(body) &&
+            pairp(tail(body))) {
+        xa_air_rt_s_scan_to_break(body, i_sym, k)
+    } else {
+        None
+    };
+    if sb.is_none() {
         None
     } else {
-        let sb = xa_air_rt_s_scan_to_break(head(xa_air_rt_s_split_last(body, None)));
-        if sb.is_none() {
+        let ub = xa_air_rt_s_u2_build(i_sym, k, b_form, b_atom, tail(sb), env2, fs, assigned, depth);
+        if ub.is_none() {
             None
         } else {
-            let ub = xa_air_rt_s_u2_build(i_sym, k, b_form, b_atom, tail(sb), env2, fs, assigned, depth);
-            if ub.is_none() {
-                None
+            let inv2 = head(ub);
+            let bot2 = tail(ub);
+            let k2 = al_wrap((k * 2));
+            let inv1 = string_to_symbol(concat("xa-s-inv-", depth.to_string(), "-0"));
+            let wrap_e = if ((k & al_wrap((k - 1))) == 0) {
+                vec![sym("+"), b_exp, k]
             } else {
-                let inv2 = head(ub);
-                let bot2 = tail(ub);
-                let k2 = al_wrap((k * 2));
-                let inv1 = string_to_symbol(concat("xa-s-inv-", depth.to_string(), "-0"));
-                let wrap_e = if ((k & al_wrap((k - 1))) == 0) {
-                    vec![sym("+"), b_exp, k]
-                } else {
-                    vec![sym("+"), i_sym, k]
-                };
-                let r1_body = tail(tail(head(r1)));
-                let tail1 = if al_truthy(&(head(sb))) {
-                    vec![sym("if"), vec![sym("<="), i_sym, inv1], cons(sym("progn"), r1_body)]
-                } else {
-                    cons(sym("while"), cons(vec![sym("<="), i_sym, inv1], r1_body))
-                };
-                let u2_if = vec![
-                    sym("if"),
-                    vec![sym(">="), b_exp, k2],
-                    vec![sym("let"), vec![vec![inv2, sym("i64"), vec![sym("-"), inv1, k]]], bot2]
-                ];
+                vec![sym("+"), i_sym, k]
+            };
+            let r1_body = tail(tail(head(r1)));
+            let tail1 = if al_truthy(&(head(sb))) {
+                vec![sym("if"), vec![sym("<="), i_sym, inv1], cons(sym("progn"), r1_body)]
+            } else {
+                cons(sym("while"), cons(vec![sym("<="), i_sym, inv1], r1_body))
+            };
+            let u2_if = vec![
+                sym("if"),
+                vec![sym(">="), b_exp, k2],
+                vec![sym("let"), vec![vec![inv2, sym("i64"), vec![sym("-"), inv1, k]]], bot2]
+            ];
+            vec![
+                sym("if"),
+                vec![sym(">="), b_exp, k],
                 vec![
-                    sym("if"),
-                    vec![sym(">="), b_exp, k],
+                    sym("let"),
+                    vec![vec![inv1, sym("i64"), vec![sym("-"), b_exp, k]]],
+                    u2_if,
+                    tail1,
                     vec![
-                        sym("let"),
-                        vec![vec![inv1, sym("i64"), vec![sym("-"), b_exp, k]]],
-                        u2_if,
-                        tail1,
-                        vec![
-                            sym("if"),
-                            vec![sym("and"), vec![sym(">"), i_sym, inv1], vec![sym("<"), wrap_e, 0]],
-                            vec![sym("trap"), sym("bounds")]
-                        ]
+                        sym("if"),
+                        vec![sym("and"), vec![sym(">"), i_sym, inv1], vec![sym("<"), wrap_e, 0]],
+                        vec![sym("trap"), sym("bounds")]
                     ]
                 ]
-            }
+            ]
         }
     }
 }
@@ -4131,47 +4158,47 @@ fn xa_air_rt_s_while_version(x: Val, env: Val, env2: Val, fs: Val, assigned: Val
 fn xa_air_rt_s_try_unroll_2x_g0(x: Val, env: Val, env2: Val, fs: Val, assigned: Val, depth: Val, r1: Val) -> Val {
     let c = nth(1, x);
     let body = tail(tail(x));
-    if (!((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
-        (xa_sb_get("xa-s-nover", env)).is_none() &&
-        al_truthy(&(xa_air_rt_s_form_p(c, 3))) &&
-        (al_eq(head(c), sym("<")) || al_eq(head(c), sym("<="))) &&
-        symbolp(nth(1, c)) &&
-        symbolp(nth(2, c)) &&
-        (assigned == vec![symbol_to_string(nth(1, c))]) &&
-        (!(al_truthy(&(xa_air_rt_in_list_p(symbol_to_string(nth(2, c)), assigned))))) &&
-        al_eq(xa_air_rt_s_binding(nth(1, c), env), sym("i64")) &&
-        al_eq(xa_air_rt_s_binding(nth(2, c), env), sym("i64")) &&
-        al_truthy(&(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), symbol_to_string(nth(1, c)), 0))) &&
-        (!al_truthy(&(xa_air_rt_s_has_continue_p(body)))) &&
-        pairp(body) &&
-        pairp(tail(body)) &&
-        al_truthy(&(xa_air_rt_s_step_walk(body, nth(1, c), 8, None))))) {
+    let sb = if ((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+            (xa_sb_get("xa-s-nover", env)).is_none() &&
+            al_truthy(&(xa_air_rt_s_form_p(c, 3))) &&
+            (al_eq(head(c), sym("<")) || al_eq(head(c), sym("<="))) &&
+            symbolp(nth(1, c)) &&
+            symbolp(nth(2, c)) &&
+            (assigned == vec![symbol_to_string(nth(1, c))]) &&
+            (!(al_truthy(&(xa_air_rt_in_list_p(symbol_to_string(nth(2, c)), assigned))))) &&
+            al_eq(xa_air_rt_s_binding(nth(1, c), env), sym("i64")) &&
+            al_eq(xa_air_rt_s_binding(nth(2, c), env), sym("i64")) &&
+            al_truthy(&(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), symbol_to_string(nth(1, c)), 0))) &&
+            (!al_truthy(&(xa_air_rt_s_has_continue_p(body)))) &&
+            pairp(body) &&
+            pairp(tail(body)) &&
+            al_truthy(&(xa_air_rt_s_step_walk(body, nth(1, c), 8, None)))) {
+        xa_air_rt_s_scan_to_break(body, nth(1, c), 8)
+    } else {
+        None
+    };
+    if sb.is_none() {
         None
     } else {
-        let sb = xa_air_rt_s_scan_to_break(head(xa_air_rt_s_split_last(body, None)));
-        if sb.is_none() {
+        let i_sym = nth(1, c);
+        let b_sym = nth(2, c);
+        let ub = xa_air_rt_s_u2_build(i_sym, 8, b_sym, symbol_to_string(b_sym), tail(sb), env2, fs, assigned, depth);
+        if ub.is_none() {
             None
         } else {
-            let i_sym = nth(1, c);
-            let b_sym = nth(2, c);
-            let ub = xa_air_rt_s_u2_build(i_sym, 8, b_sym, symbol_to_string(b_sym), tail(sb), env2, fs, assigned, depth);
-            if ub.is_none() {
-                None
-            } else {
+            vec![
+                sym("progn"),
                 vec![
-                    sym("progn"),
+                    sym("if"),
+                    vec![sym(">="), b_sym, 16],
                     vec![
-                        sym("if"),
-                        vec![sym(">="), b_sym, 16],
-                        vec![
-                            sym("let"),
-                            vec![vec![head(ub), sym("i64"), vec![sym("-"), b_sym, 16]]],
-                            vec![sym("if"), vec![sym("<="), i_sym, head(ub)], tail(ub)]
-                        ]
-                    ],
-                    xa_air_rt_s_hoist_while(head(r1), assigned, depth)
-                ]
-            }
+                        sym("let"),
+                        vec![vec![head(ub), sym("i64"), vec![sym("-"), b_sym, 16]]],
+                        vec![sym("if"), vec![sym("<="), i_sym, head(ub)], tail(ub)]
+                    ]
+                ],
+                xa_air_rt_s_hoist_while(head(r1), assigned, depth)
+            ]
         }
     }
 }
