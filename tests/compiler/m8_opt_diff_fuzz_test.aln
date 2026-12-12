@@ -584,7 +584,53 @@
     "    (print (cat \"SBRPWF:\" (str (sum-ring v4 0 64 0)) \":\" (str (u8-vec-ref v4 50))))\n"
     "    0))\n"))
 
-;; Entry point: verify headroom splits and run all 16 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+;; Suite 17: 61-bit fixnum boundary divs/shifts, IEEE-754 NaN/-0.0 fminmax & f64 search SIMD, and u8-vec sdot/2-load loops.
+(def- suite-fx-fp-sdot-src () -> str
+  (cat
+    "(def- fx-edge-mix ((x i64)) -> i64\n"
+    "  (fxxor (fx+ (fx/ x -3) (fxmod x -3))\n"
+    "         (fxxor (fx+ (fx/ x 1000000007) (fxmod x 1000000007))\n"
+    "                (fxxor (fxshl x 59) (fxxor (fxshr x 60) (fxshl x -63))))))\n"
+    "(def- fbits-tag ((x f64)) -> str\n"
+    "  (cond ((not (f64= x x)) \"NaN\") ((f64= x 0.0) (if (f64< (f64/ 1.0 x) 0.0) \"-0.0\" \"+0.0\")) (t (str x))))\n"
+    "(def- find-gt ((v f64-vec) (i i64) (n i64) (thr f64)) -> i64\n"
+    "  (if (fx>= i n) -1 (if (f64> (f64-vec-ref v i) thr) i (find-gt v (fx+ i 1) n thr))))\n"
+    "(def- find-not-lt ((v f64-vec) (i i64) (n i64) (thr f64)) -> i64\n"
+    "  (if (fx>= i n) n (if (f64< (f64-vec-ref v i) thr) (find-not-lt v (fx+ i 1) n thr) i)))\n"
+    "(def- min-lt ((x f64) (y f64)) -> f64 (if (f64< x y) x y))\n"
+    "(def- max-gt ((x f64) (y f64)) -> f64 (if (f64> x y) x y))\n"
+    "(def- sdot-s8 ((a u8-vec) (b u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((x (fx- (fxxor (u8-vec-ref a i) 128) 128)) (y (fx- (fxxor (u8-vec-ref b i) 128) 128)))\n"
+    "      (sdot-s8 a b (fx+ i 1) n (fx+ acc (fx* x y))))))\n"
+    "(def- pair-scan ((m u8-vec) (x i64)) -> i64\n"
+    "  (let ((a (u8-vec-ref m x)) (b (u8-vec-ref m (fx+ x 1)))) (fx+ (fx* a 256) b)))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((mn -1152921504606846976) (mx 1152921504606846975)\n"
+    "         (pz 0.0) (nz (f64* -1.0 0.0)) (nan (f64/ 0.0 0.0))\n"
+    "         (fv (f64-vec-set (f64-vec-set (f64-vec-make 19 1.0) 7 nan) 13 5.0))\n"
+    "         (a (u8-vec-set (u8-vec-make 67 128) 0 127))\n"
+    "         (b (u8-vec-set (u8-vec-make 67 128) 66 127))\n"
+    "         (m (u8-vec-set (u8-vec-set (u8-vec-make 8 3) 0 11) 7 29))\n"
+    "         (k1 (fx-edge-mix mn)) (k2 (fx-edge-mix mx))\n"
+    "         (s1 (find-gt fv 0 19 3.0)) (s2 (find-not-lt fv 0 19 3.0))\n"
+    "         (f1 (fbits-tag (min-lt pz nz))) (f2 (fbits-tag (max-gt nan 1.0)))\n"
+    "         (d1 (sdot-s8 a b 0 67 0)) (p1 (fx+ (pair-scan m 0) (pair-scan m -1))))\n"
+    "    (print (cat \"EDGE:\" (str k1) \":\" (str k2) \":\" (str s1) \":\" (str s2) \":\" f1 \":\" f2 \":\" (str d1) \":\" (str p1)))\n"
+    "    0))\n"))
+
+;; Direct compiler-pass check for SROA `l.shr 60/61` folding and R1-H `load2-win` backedge rejection.
+(def- check-r2-selftest () -> i64 (!io !fs-ro !exec)
+  (let* ((comp "./build/alien-compiler")
+         (r (if (sh/exec-p comp)
+              (sh/exec-cmd (list comp "--call" "xa-air-opt-r2-selftest") "")
+              (vec -1 "" "missing build/alien-compiler")))
+         (out (s/trim (at r 1))))
+    (report (and (fx= (at r 0) 0) (equal out "nil"))
+      "xa-air-opt-r2-selftest (SROA l.shr 60/61 + R1-H load2-win backedge guard)"
+      (cat out " " (at r 2)))))
+
+;; Entry point: verify headroom splits and run all 17 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien"))
     (if (not (sh/exec-p alien))
@@ -592,6 +638,7 @@
       (let* ((tdir (sh/mktemp-dir "m8_opt_diff_fuzz"))
              (e1 (check-caps (m8-split-shards) 3000 nil))
              (f0 (report (equal e1 "") "30 split compiler/verifier/linker shards exist and stay <= 3,000 LOC" e1))
+             (fr2 (check-r2-selftest))
              (qemu (sh/which "qemu-aarch64"))
              (node (sh/which "node"))
              (fa (run-diff-suite alien tdir "arith_ovf" (suite-arith-src) "ARITH:11999764:35493015" t qemu node))
@@ -610,8 +657,10 @@
              (fc2 (run-diff-suite alien tdir "clo_remslot" (suite-clo-remslot-src) "360" t qemu node))
              (fr (run-diff-suite alien tdir "r1_refine_uiv" (suite-r1-refine-uiv-src) "R1REF:151:89:000755:0007777:712024" t qemu node))
              (fs (run-diff-suite alien tdir "r1_sbr_pwf_dom" (suite-r1-sbr-pwf-src) "SBRPWF:5526:54" t qemu node))
-             (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd))))
-                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu (fx+ fc2 (fx+ fr fs)))))))))))))
+             (fedge (run-diff-suite alien tdir "fx_fp_sdot" (suite-fx-fp-sdot-src)
+                      "EDGE:384307168855424317:-192153584695662790:13:7:-0.0:1.0:1032448:10254" t qemu node))
+             (fails (fx+ (fx+ (fx+ f0 fr2) (fx+ fa (fx+ fb (fx+ fc fd))))
+                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu (fx+ fc2 (fx+ fr (fx+ fs fedge))))))))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))

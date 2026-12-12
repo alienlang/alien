@@ -314,15 +314,15 @@
        (if (null (xa-air-sroa-imm-int op)) nil (cons 'i (nth 1 op))))
       ((eq tag 'imm-sym) (cons 's (str (nth 1 op)))) ((eq tag 'var) (get cv (nth 1 op))) (t nil))))
 
-;; 2^k for 0 <= k < 62.
-(def xa-air-sroa-pow2 ((k i64) (acc i64))
-  (if (fx<= k 0) acc (xa-air-sroa-pow2 (fx- k 1) (fx* acc 2))))
+;; Exact 2^k for k >= 0 (uses BigInt `*` so shifts >= 60 never wrap 61-bit fixnums).
+(def xa-air-sroa-pow2 ((k i64) acc)
+  (if (fx<= k 0) acc (xa-air-sroa-pow2 (fx- k 1) (* acc 2))))
 
-;; Folds an `l.shr` / `l.and` of a non-negative known i64 by a small immediate, or nil.
+;; Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil.
 (def xa-air-sroa-fold-i64 (op args ci)
   (let ((a (xa-air-sroa-ci-of (nth 0 args) ci)) (k (xa-air-sroa-imm-int (nth 1 args)))) (cond
       ((or (null a) (null k) (fx< a 0) (fx< k 0)) nil)
-      ((and (equal op "l.shr") (fx< k 62)) (fx/ a (xa-air-sroa-pow2 k 1))) ((equal op "l.and") (fxand a k))
+      ((and (equal op "l.shr") (fx< k 64)) (if (fx>= k 60) 0 (fxshr a k))) ((equal op "l.and") (fxand a k))
       (t nil))))
 
 ;; Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil.
