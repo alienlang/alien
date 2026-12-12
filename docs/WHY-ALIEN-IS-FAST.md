@@ -193,6 +193,8 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 
 ---
 
+- **Freestanding bare-metal `x86-64-none` leaves ([`bench/alien_s/results.json`](../bench/alien_s/results.json)):** 5 checked byte-slice kernels beat GCC 11.5 `-O3`, Clang 23.1 `-O3`, and Rust 1.99 `#![no_std]` `-O3` across all 15 matched pairs (`1.02x-2.27x` faster: `eq_bytes` **11.43 ns** / `22.40 GB/s`, `cmp_bytes` **14.02 ns** / `18.26 GB/s`, `find_byte` **23.01 ns** / `11.13 GB/s`, `scan_dec_exp` **5.48 ns**, zero-LUT `crc32c_sw` **1,313.38 ns** at **1,295 B** `.text` with `0` undefined symbols, `60 B` smaller than Rust `no_std` `1,355 B`).
+
 ## 3. Concurrency (`--acr`), Zero-GC Stdlib, and Built-In Cryptography
 
 ### M:N Preemptive Green Actors (`--acr`) and Zero-Copy Fork-Join
