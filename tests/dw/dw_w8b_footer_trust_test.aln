@@ -874,6 +874,42 @@
                 (and (funcall val1-p r1) (equal r1 r2) (equal r2 r8)
                      (funcall val1-p f1) (equal f1 f2) (equal f2 f8))))))))
 
+;; Repeat a page string n times into a single chunk string (tail-recursive, O(1) stack).
+(def- rep-page-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-page-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Adversarial regressions for Q1/Q6 zero-copy streaming: sp0*sp1 61-bit overflow, invalid Q6 slices, and 2,500-page O(1) stack.
+(def- test-q1-q6-streaming-guards () -> bool !io
+  (let* ((st (pqm/make-stats nil nil nil nil nil))
+         (lf32 (pqm/make-leaf (list "c") 0 1 0 0 0 (pqm/NoLogical) -1 -1))
+         (lff (pqm/make-leaf (list "c") 0 5 0 0 0 (pqm/NoLogical) -1 -1))
+         (p4 (bytes-concat (list (mk-v1-plain-ph 4 4 1) (le4 9))))
+         (p8 (bytes-concat (list (mk-v1-plain-ph 8 8 1) (le8 0))))
+         (c4-1 (pqm/make-chunk lf32 0 1 0 (len p4) 0 -1 4 st nil 0))
+         (c8-1 (pqm/make-chunk lff 0 1 0 (len p8) 0 -1 8 st nil 0))
+         (c1 (check "MP-15: Q1 streaming rejects sp0*sp1 61-bit overflow, sp>4096, sp<=0, and out-of-i32 lo"
+                    (and (null (pff/dw-pq-fast-stream-q1-rg 1 0 2147483648 0 1073741824 0 0 p4 c4-1 p4 c4-1 p4 c4-1 p8 c8-1 p8 c8-1 p8 c8-1 nil nil))
+                         (null (pff/dw-pq-fast-stream-q1-rg 1 0 0 0 2 0 0 p4 c4-1 p4 c4-1 p4 c4-1 p8 c8-1 p8 c8-1 p8 c8-1 nil nil))
+                         (null (pff/dw-pq-fast-stream-q1-rg 1 0 100 0 100 0 0 p4 c4-1 p4 c4-1 p4 c4-1 p8 c8-1 p8 c8-1 p8 c8-1 nil nil))
+                         (null (pff/dw-pq-fast-stream-q1-rg 1 3000000000 2 0 2 0 0 p4 c4-1 p4 c4-1 p4 c4-1 p8 c8-1 p8 c8-1 p8 c8-1 nil nil)))))
+         (c2 (check "MP-16: Q6 half-RG partition rejects negative and inverted [pg-lo, pg-hi) slices"
+                    (and (null (pff/dw-pq-fast-stream-glob-q6-rg-part 1 0 10 0.0 1.0 10 p8 c8-1 p4 c4-1 p8 c8-1 nil nil -5 -1))
+                         (null (pff/dw-pq-fast-stream-glob-q6-rg-part 1 0 10 0.0 1.0 10 p8 c8-1 p4 c4-1 p8 c8-1 nil nil 2 1)))))
+         (np 2500)
+         (z4 (bytes-concat (list (mk-v1-plain-ph 4 4 1) (le4 0))))
+         (q4 (bytes-concat (list (mk-v1-plain-ph 4 4 1) (le4 1))))
+         (s4 (rep-page-str z4 np (strbuf-new (fx* np (len z4)))))
+         (sq4 (rep-page-str q4 np (strbuf-new (fx* np (len q4)))))
+         (s8 (rep-page-str p8 np (strbuf-new (fx* np (len p8)))))
+         (c4-n (pqm/make-chunk lf32 0 np 0 (len s4) 0 -1 (fx* np 4) st nil 0))
+         (c8-n (pqm/make-chunk lff 0 np 0 (len s8) 0 -1 (fx* np 8) st nil 0))
+         (r-many (pff/dw-pq-fast-stream-q1-rg np 0 2 0 2 0 0 s4 c4-n s4 c4-n sq4 c4-n s8 c8-n s8 c8-n s8 c8-n nil nil))
+         (c3 (check "MP-17: Q1 streaming handles 2,500 single-row pages in O(1) stack with exact count and qty sum"
+                    (and (not (null r-many))
+                         (fx= (i64-vec-ref (car r-many) 0) np)
+                         (fx= (i64-vec-ref (car r-many) 1) np)))))
+    (all-ok (list c1 c2 c3))))
+
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
@@ -884,6 +920,6 @@
                         (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)
                         (test-q6-repeated-float-bounds dir) (test-footer-num-rows-mismatch dir)
                         (test-r487-zone-and-dict dir) (test-multipage-plain-and-hostile)
-                        (test-parquet-q6-worker-parity dir)))
+                        (test-parquet-q6-worker-parity dir) (test-q1-q6-streaming-guards)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
