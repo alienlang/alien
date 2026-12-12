@@ -1848,3 +1848,21 @@
          (f2 (if (xa-air-err-p p2) nil (xa-air-opt-r3-sink-dom-fn (car (xa-air-mod-funcs (cdr p2))))))
          (v2 (if (null f2) nil (xa-air-verify-mod (xa-air-mk-mod "r3_ref" nil (list f2) nil)))))
     (and (not (null v1)) (not (null (car v1))) (not (null v2)) (not (null (car v2))))))
+
+;; If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
+(def xa-air-uiv2-fixword-src (av (b i64) valtbl blocks idom)
+  (let ((st (xa-air-opt-licm-site av valtbl blocks)))
+    (if (or (null st) (null (nth 1 st)) (not (xa-air-v-dom-p (nth 0 st) b idom))) nil
+      (let* ((ins (nth 1 st)) (as (xa-air-inst-args ins)))
+        (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
+                 (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var))
+          (xa-air-v-op-arg1 (car as)) nil)))))
+
+;; Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
+(def xa-air-uiv2-find-sar3 ((iv vec) (i i64) (n i64) bn)
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+      (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.sar") (pairp ds) (pairp as) (pairp (cdr as))
+               (eq (xa-air-v-op-tag (car as)) 'var) (equal (xa-air-v-op-arg1 (car as)) bn)
+               (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (equal (xa-air-v-op-arg1 (cadr as)) 3))
+        (xa-air-v-dst-name (car ds)) (xa-air-uiv2-find-sar3 iv (fx+ i 1) n bn)))))
