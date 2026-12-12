@@ -679,7 +679,7 @@
       ((equal op "l.sym.addr")
        (cons (let ((a0 (xa-air-v-op-arg1 (nth 0 args)))) (if (stringp a0) a0 (str a0))) acc))
       ((equal op "h.clo.new")
-       (let ((acc1 (if (fx> (xa-list-len args) 1) (cons "rt_alloc_clo" acc) acc)))
+       (let ((acc1 (if (fx> (xa-list-len args) 1) (cons "rt_alloc_clo" (cons "rt_rem_slot" acc)) acc)))
          (xa-air-rt-shake-add-clo-ref (xa-air-v-callee-name args) acc1)))
       ((or (equal op "h.const") (equal op "l.const"))
        (if (pairp args)
