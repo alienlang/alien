@@ -440,6 +440,40 @@
          (chk "4 MiB random inflate_stream max-empty=1 exact match"
               (match r4m-ir ((res/Ok p) (and (equal (car p) r4m) (fx= (cdr p) (len raw-4m)))) (_ nil))))))
 
+;; Builds n copies of unit into one string via !strbuf in O(n) time.
+(def- rep-buf-is ((unit str) (n i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (rep-buf-is unit (fx- n 1) (strbuf-push-str! out unit))))
+
+;; Builds a deterministic 4-byte-match-dense payload (4,500+ LZ77 matches) for O(1)-stack Wasm32 --wasm-no-tail-call checks.
+(def- dense-match-is ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+           (b (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b (fxshl b 5)) 2147483647)))
+      (dense-match-is (fx+ i 1) n c
+        (strbuf-push-byte! (strbuf-push-str! out "WXYZ") (fxand c 255))))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety for inflate_stream on 3,000 tiny stored blocks and 4,500+ matches.
+(def- test-inflate-wasm-o1-stack () -> bool
+  (let* ((blk (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 254) (bytes-byte 255) "a"))
+         (fin (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
+         (raw-blks (cat (rep-buf-is blk 3000 (strbuf-new 18000)) fin))
+         (want-blks (rep-buf-is "a" 3000 (strbuf-new 3000)))
+         ((st-b is/InflateStream) (is/inflate-stream-new 4096 65536 4))
+         ((st-b1 is/InflateStream) (is/inflate-stream-step! st-b raw-blks 0 4096))
+         (dense (dense-match-is 0 4500 98765 (strbuf-new 25000)))
+         (dense-z (df/deflate-compress dense))
+         ((st-d is/InflateStream) (is/inflate-stream-new 32768 500000 4))
+         ((st-d1 is/InflateStream) (is/inflate-stream-step! st-d dense-z 0 32768)))
+    (and (chk "inflate_stream 3,000 stored blocks O(1) stack"
+              (match (is/inflate-stream-out st-b1)
+                ((res/Ok (is/InflateStep chunk _ done)) (and done (equal chunk want-blks)))
+                (_ nil)))
+         (chk "inflate_stream 4,500+ LZ77 matches O(1) stack"
+              (match (is/inflate-stream-out st-d1)
+                ((res/Ok (is/InflateStep chunk _ done)) (and done (equal chunk dense)))
+                (_ nil))))))
+
 ;; Run all pure streaming compression, inflate_stream, E4 digest, and policy checks.
 (def main () -> str
   (if (and (test-cstream-protocol)
@@ -447,6 +481,7 @@
            (test-h1-symbol-boundaries)
            (test-m4-sweeps-and-4mib)
            (test-inflate-stream)
+           (test-inflate-wasm-o1-stack)
            (test-dynamic-eob-only)
            (test-e4-digest)
            (test-stream-decide))

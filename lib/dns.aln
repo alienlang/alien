@@ -1547,80 +1547,80 @@
                            (bind ((ar i64) (u4 i64) (_m4 i64)) (val-size-rrs (vec-ref v 5) t nil 0 (dnsheader-arcount hdr) u3 m3 cap compress?)
                              (if (fx< ar 0) (values hdr ar 0 0 0 0) (values hdr qd an ns ar u4)))))))))))))))
   ;; Emits the 12-byte RFC 1035 DNS header with synchronized section counts using 3 u32 stores.
-  (def- emit-header ((sb !strbuf) (h DnsHeader) (qd i64) (an i64) (ns i64) (ar i64)) -> !strbuf
+  (def- emit-header ((sb strbuf) (h DnsHeader) (qd i64) (an i64) (ns i64) (ar i64)) -> strbuf
     (let* ((flags (fxor (if (dnsheader-qr h) 32768 0)
                         (fxor (fxshl (fxand (dnsheader-opcode h) 15) 11)
                               (fxor (if (dnsheader-aa h) 1024 0) (fxor (if (dnsheader-tc h) 512 0)
                                     (fxor (if (dnsheader-rd h) 256 0) (fxor (if (dnsheader-ra h) 128 0)
                                           (fxor (if (dnsheader-z h) 64 0) (fxor (if (dnsheader-ad h) 32 0)
                                                 (fxor (if (dnsheader-cd h) 16 0) (fxand (dnsheader-rcode h) 15)))))))))))
-           ((s1 !strbuf) (put-be32 sb (fxor (fxshl (dnsheader-id h) 16) flags)))
-           ((s2 !strbuf) (put-be32 s1 (fxor (fxshl qd 16) an))))
+           ((s1 strbuf) (put-be32 sb (fxor (fxshl (dnsheader-id h) 16) flags)))
+           ((s2 strbuf) (put-be32 s1 (fxor (fxshl qd 16) an))))
       (put-be32 s2 (fxor (fxshl ns 16) ar))))
   ;; Emits TXT character-strings into sb (caller has checked room).
-  (def- emit-txt-strs ((sb !strbuf) (xs (list str))) -> !strbuf
+  (def- emit-txt-strs ((sb strbuf) (xs (list str))) -> strbuf
     (if (null xs) sb
       (let ((s (car xs))) (emit-txt-strs (strbuf-push-str! (strbuf-push-byte! sb (len s)) s) (cdr xs)))))
   ;; Emits EDNS0 OPT TLV options into sb (caller has checked room).
-  (def- emit-opt-tlvs ((sb !strbuf) (xs (list DnsOptOption))) -> !strbuf
+  (def- emit-opt-tlvs ((sb strbuf) (xs (list DnsOptOption))) -> strbuf
     (if (null xs) sb
       (let* ((o (car xs)) (d (dnsoptoption-data o))
-             ((s1 !strbuf) (put-be32 sb (fxor (fxshl (dnsoptoption-code o) 16) (len d))))
-             ((s2 !strbuf) (strbuf-push-str! s1 d)))
+             ((s1 strbuf) (put-be32 sb (fxor (fxshl (dnsoptoption-code o) 16) (len d))))
+             ((s2 strbuf) (strbuf-push-str! s1 d)))
         (emit-opt-tlvs s2 (cdr xs)))))
   ;; Appends 16 bytes of AAAA address data using 4 inline u32 stores.
-  (def- push-v6-16 ((sb !strbuf) (addr str)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-u32! sb (bytes-u32-at addr 0)))
-           ((s2 !strbuf) (strbuf-push-u32! s1 (bytes-u32-at addr 4)))
-           ((s3 !strbuf) (strbuf-push-u32! s2 (bytes-u32-at addr 8))))
+  (def- push-v6-16 ((sb strbuf) (addr str)) -> strbuf
+    (let* (((s1 strbuf) (strbuf-push-u32! sb (bytes-u32-at addr 0)))
+           ((s2 strbuf) (strbuf-push-u32! s1 (bytes-u32-at addr 4)))
+           ((s3 strbuf) (strbuf-push-u32! s2 (bytes-u32-at addr 8))))
       (strbuf-push-u32! s3 (bytes-u32-at addr 12))))
   ;; Emits RDLENGTH and uncompressed RDATA for rd into sb (caller has checked room).
-  (def- emit-rdata-plain ((sb !strbuf) (rd DnsRData)) -> !strbuf
+  (def- emit-rdata-plain ((sb strbuf) (rd DnsRData)) -> strbuf
     (match rd
       ((DnsA addr) (strbuf-push-u32! (put-be16 sb 4) (bytes-u32-at addr 0)))
-      ((DnsNS nm) (let* ((w (dnsname-wire nm)) ((s1 !strbuf) (put-be16 sb (len w)))) (strbuf-push-str! s1 w)))
-      ((DnsCNAME nm) (let* ((w (dnsname-wire nm)) ((s1 !strbuf) (put-be16 sb (len w)))) (strbuf-push-str! s1 w)))
+      ((DnsNS nm) (let* ((w (dnsname-wire nm)) ((s1 strbuf) (put-be16 sb (len w)))) (strbuf-push-str! s1 w)))
+      ((DnsCNAME nm) (let* ((w (dnsname-wire nm)) ((s1 strbuf) (put-be16 sb (len w)))) (strbuf-push-str! s1 w)))
       ((DnsSOA mn rn sv rf rt ex mi)
        (let* ((w1 (dnsname-wire mn)) (w2 (dnsname-wire rn))
-              ((s1 !strbuf) (put-be16 sb (fx+ (len w1) (fx+ (len w2) 20))))
-              ((s2 !strbuf) (strbuf-push-str! s1 w1)) ((s3 !strbuf) (strbuf-push-str! s2 w2))
-              ((s4 !strbuf) (put-be32 s3 sv)) ((s5 !strbuf) (put-be32 s4 rf))
-              ((s6 !strbuf) (put-be32 s5 rt)) ((s7 !strbuf) (put-be32 s6 ex))) (put-be32 s7 mi)))
-      ((DnsPTR nm) (let* ((w (dnsname-wire nm)) ((s1 !strbuf) (put-be16 sb (len w)))) (strbuf-push-str! s1 w)))
-      ((DnsMX pref nm) (let* ((w (dnsname-wire nm)) ((s1 !strbuf) (put-be32 sb (fxor (fxshl (fx+ 2 (len w)) 16) pref)))) (strbuf-push-str! s1 w)))
-      ((DnsTXT xs) (let (((s1 !strbuf) (put-be16 sb (txt-list-len xs 0)))) (emit-txt-strs s1 xs)))
+              ((s1 strbuf) (put-be16 sb (fx+ (len w1) (fx+ (len w2) 20))))
+              ((s2 strbuf) (strbuf-push-str! s1 w1)) ((s3 strbuf) (strbuf-push-str! s2 w2))
+              ((s4 strbuf) (put-be32 s3 sv)) ((s5 strbuf) (put-be32 s4 rf))
+              ((s6 strbuf) (put-be32 s5 rt)) ((s7 strbuf) (put-be32 s6 ex))) (put-be32 s7 mi)))
+      ((DnsPTR nm) (let* ((w (dnsname-wire nm)) ((s1 strbuf) (put-be16 sb (len w)))) (strbuf-push-str! s1 w)))
+      ((DnsMX pref nm) (let* ((w (dnsname-wire nm)) ((s1 strbuf) (put-be32 sb (fxor (fxshl (fx+ 2 (len w)) 16) pref)))) (strbuf-push-str! s1 w)))
+      ((DnsTXT xs) (let (((s1 strbuf) (put-be16 sb (txt-list-len xs 0)))) (emit-txt-strs s1 xs)))
       ((DnsAAAA addr) (push-v6-16 (put-be16 sb 16) addr))
       ((DnsSRV pr wt pt nm)
-       (let* ((w (dnsname-wire nm)) ((s1 !strbuf) (put-be32 sb (fxor (fxshl (fx+ 6 (len w)) 16) pr)))
-              ((s2 !strbuf) (put-be32 s1 (fxor (fxshl wt 16) pt)))) (strbuf-push-str! s2 w)))
-      ((DnsOPT _ _ _ _ _ opts) (let (((s1 !strbuf) (put-be16 sb (opt-list-len opts 0)))) (emit-opt-tlvs s1 opts)))
+       (let* ((w (dnsname-wire nm)) ((s1 strbuf) (put-be32 sb (fxor (fxshl (fx+ 6 (len w)) 16) pr)))
+              ((s2 strbuf) (put-be32 s1 (fxor (fxshl wt 16) pt)))) (strbuf-push-str! s2 w)))
+      ((DnsOPT _ _ _ _ _ opts) (let (((s1 strbuf) (put-be16 sb (opt-list-len opts 0)))) (emit-opt-tlvs s1 opts)))
       ((DnsDS kt al dt dg)
-       (let* (((s1 !strbuf) (put-be32 sb (fxor (fxshl (fx+ 4 (len dg)) 16) kt)))
-              ((s2 !strbuf) (strbuf-push-u16! s1 (fxor al (fxshl dt 8))))) (strbuf-push-str! s2 dg)))
+       (let* (((s1 strbuf) (put-be32 sb (fxor (fxshl (fx+ 4 (len dg)) 16) kt)))
+              ((s2 strbuf) (strbuf-push-u16! s1 (fxor al (fxshl dt 8))))) (strbuf-push-str! s2 dg)))
       ((DnsRRSIG tc al lb ot se si kt sg sig)
-       (let* ((ws (dnsname-wire sg)) ((s1 !strbuf) (put-be32 sb (fxor (fxshl (fx+ 18 (fx+ (len ws) (len sig))) 16) tc)))
-              ((s2 !strbuf) (strbuf-push-u16! s1 (fxor al (fxshl lb 8)))) ((s3 !strbuf) (put-be32 s2 ot))
-              ((s4 !strbuf) (put-be32 s3 se)) ((s5 !strbuf) (put-be32 s4 si))
-              ((s6 !strbuf) (put-be16 s5 kt)) ((s7 !strbuf) (strbuf-push-str! s6 ws))) (strbuf-push-str! s7 sig)))
+       (let* ((ws (dnsname-wire sg)) ((s1 strbuf) (put-be32 sb (fxor (fxshl (fx+ 18 (fx+ (len ws) (len sig))) 16) tc)))
+              ((s2 strbuf) (strbuf-push-u16! s1 (fxor al (fxshl lb 8)))) ((s3 strbuf) (put-be32 s2 ot))
+              ((s4 strbuf) (put-be32 s3 se)) ((s5 strbuf) (put-be32 s4 si))
+              ((s6 strbuf) (put-be16 s5 kt)) ((s7 strbuf) (strbuf-push-str! s6 ws))) (strbuf-push-str! s7 sig)))
       ((DnsDNSKEY fl pr al pk)
-       (let* (((s1 !strbuf) (put-be32 sb (fxor (fxshl (fx+ 4 (len pk)) 16) fl)))
-              ((s2 !strbuf) (strbuf-push-u16! s1 (fxor pr (fxshl al 8))))) (strbuf-push-str! s2 pk)))
+       (let* (((s1 strbuf) (put-be32 sb (fxor (fxshl (fx+ 4 (len pk)) 16) fl)))
+              ((s2 strbuf) (strbuf-push-u16! s1 (fxor pr (fxshl al 8))))) (strbuf-push-str! s2 pk)))
       ((DnsCAA fl tg val)
-       (let* ((tl (len tg)) ((s1 !strbuf) (put-be16 sb (fx+ 2 (fx+ tl (len val)))))
-              ((s2 !strbuf) (strbuf-push-u16! s1 (fxor fl (fxshl tl 8)))) ((s3 !strbuf) (strbuf-push-str! s2 tg))) (strbuf-push-str! s3 val)))
-      ((DnsRaw _ data) (let (((s1 !strbuf) (put-be16 sb (len data)))) (strbuf-push-str! s1 data)))))
+       (let* ((tl (len tg)) ((s1 strbuf) (put-be16 sb (fx+ 2 (fx+ tl (len val)))))
+              ((s2 strbuf) (strbuf-push-u16! s1 (fxor fl (fxshl tl 8)))) ((s3 strbuf) (strbuf-push-str! s2 tg))) (strbuf-push-str! s3 val)))
+      ((DnsRaw _ data) (let (((s1 strbuf) (put-be16 sb (len data)))) (strbuf-push-str! s1 data)))))
   ;; Emits uncompressed questions into sb.
-  (def- emit-qs-plain ((sb !strbuf) (qs (list DnsQuestion))) -> !strbuf
+  (def- emit-qs-plain ((sb strbuf) (qs (list DnsQuestion))) -> strbuf
     (if (null qs) sb
-      (let* ((q (car qs)) ((s1 !strbuf) (strbuf-push-str! sb (dnsname-wire (dnsquestion-name q))))
-             ((s2 !strbuf) (put-be32 s1 (fxor (fxshl (dnsquestion-qtype q) 16) (dnsquestion-qclass q)))))
+      (let* ((q (car qs)) ((s1 strbuf) (strbuf-push-str! sb (dnsname-wire (dnsquestion-name q))))
+             ((s2 strbuf) (put-be32 s1 (fxor (fxshl (dnsquestion-qtype q) 16) (dnsquestion-qclass q)))))
         (emit-qs-plain s2 (cdr qs)))))
   ;; Emits uncompressed resource records into sb.
-  (def- emit-rrs-plain ((sb !strbuf) (rrs (list DnsRR))) -> !strbuf
+  (def- emit-rrs-plain ((sb strbuf) (rrs (list DnsRR))) -> strbuf
     (if (null rrs) sb
-      (let* ((rr (car rrs)) ((s1 !strbuf) (strbuf-push-str! sb (dnsname-wire (dnsrr-name rr))))
-             ((s2 !strbuf) (put-be32 s1 (fxor (fxshl (dnsrr-rtype rr) 16) (dnsrr-rclass rr))))
-             ((s3 !strbuf) (put-be32 s2 (dnsrr-ttl rr))) ((s4 !strbuf) (emit-rdata-plain s3 (dnsrr-rdata rr))))
+      (let* ((rr (car rrs)) ((s1 strbuf) (strbuf-push-str! sb (dnsname-wire (dnsrr-name rr))))
+             ((s2 strbuf) (put-be32 s1 (fxor (fxshl (dnsrr-rtype rr) 16) (dnsrr-rclass rr))))
+             ((s3 strbuf) (put-be32 s2 (dnsrr-ttl rr))) ((s4 strbuf) (emit-rdata-plain s3 (dnsrr-rdata rr))))
         (emit-rrs-plain s4 (cdr rrs)))))
   ;; Shared uncompressed encoder core (single-pass validate+size, zero catch-return).
   (def- (enc-plain-raw a) ((msg a) (cap i64) (strict-z bool)) -> (res/Result str str)
@@ -1628,11 +1628,11 @@
       (bind ((hdr DnsHeader) (qd i64) (an i64) (ns i64) (ar i64) (u4 i64)) (val-size-msg-v (cast msg) cap strict-z nil)
         (if (fx< qd 0) (res/Err (enc-code-err qd))
           (let* (((m DnsMessage) (cast msg))
-                 ((sb !strbuf) (strbuf-new u4)) ((s1 !strbuf) (emit-header sb hdr qd an ns ar))
-                 ((s2 !strbuf) (emit-qs-plain s1 (dnsmessage-questions m)))
-                 ((s3 !strbuf) (emit-rrs-plain s2 (dnsmessage-answers m)))
-                 ((s4 !strbuf) (emit-rrs-plain s3 (dnsmessage-authorities m)))
-                 ((s5 !strbuf) (emit-rrs-plain s4 (dnsmessage-additionals m))))
+                 ((sb strbuf) (strbuf-new u4)) ((s1 strbuf) (emit-header sb hdr qd an ns ar))
+                 ((s2 strbuf) (emit-qs-plain s1 (dnsmessage-questions m)))
+                 ((s3 strbuf) (emit-rrs-plain s2 (dnsmessage-answers m)))
+                 ((s4 strbuf) (emit-rrs-plain s3 (dnsmessage-authorities m)))
+                 ((s5 strbuf) (emit-rrs-plain s4 (dnsmessage-additionals m))))
             (res/Ok (strbuf-to-str s5)))))))
   ;; Encodes msg as canonical uncompressed RFC 1035 wire bytes under opts (single-pass validate+size before allocating).
   (def (dns-encode-opts a) ((msg a) (opts DnsOpts)) -> (res/Result str str)
@@ -1718,6 +1718,14 @@
             ((fx>= hit 0) (values pos (fxshr hit 8) (fx+ (fxand hit 255) 1)))
             ((fx= hit -2) (values wlen -1 0))
             (t (comp-plan ct w (fx+ (fx+ pos 1) ll) wlen)))))))
+  ;; Records suffixes into a promoted HAMT CompTab (count > 16) in one self-tail-recursive pass.
+  (def- comp-record-map ((ct CompTab) (w str) (pos i64) (stop-pos i64) (base-off i64) (wlen i64) (hops i64)) -> CompTab
+    (if (fx>= pos stop-pos) ct
+      (let ((ll (byte w pos)))
+        (if (fx= ll 0) ct
+          (let* ((poff (fx+ base-off pos))
+                 (ct1 (if (and (fx>= poff 12) (fx<= poff 16383)) (comp-insert ct w pos wlen poff hops) ct)))
+            (comp-record-map ct1 w (fx+ (fx+ pos 1) ll) stop-pos base-off wlen hops))))))
   ;; Records suffixes needing hops pointer hops directly into a flat list while count < 16 (no CompTab churn).
   (def- comp-record-flat ((c i64) (fl (list CompEntry)) (w str) (pos i64) (stop-pos i64) (base-off i64) (wlen i64)
                           (hops i64) (lim i64)) -> CompTab
@@ -1731,20 +1739,14 @@
                (comp-record-flat (fx+ c 1) (cons (make-compentry (suffix-fp w pos wlen) w pos poff hops) fl)
                                  w npos stop-pos base-off wlen hops lim))
               (t (let ((m (comp-promote (cons (make-compentry 0 w pos poff hops) fl) (map))))
-                   (comp-record (make-comptab 17 nil m lim) w npos stop-pos base-off wlen hops)))))))))
+                   (comp-record-map (make-comptab 17 nil m lim) w npos stop-pos base-off wlen hops)))))))))
   ;; Records every suffix of w with label offset pos < stop-pos at base-off + pos (needing hops hops) into ct.
   (def- comp-record ((ct CompTab) (w str) (pos i64) (stop-pos i64) (base-off i64) (wlen i64) (hops i64)) -> CompTab
-    (cond
-      ((fx>= pos stop-pos) ct)
-      ((fx<= (comptab-count ct) 16)
-       (comp-record-flat (comptab-count ct) (comptab-flat ct) w pos stop-pos base-off wlen hops (comptab-lim ct)))
-      (t (let ((ll (byte w pos)))
-           (if (fx= ll 0) ct
-             (let* ((poff (fx+ base-off pos))
-                    (ct1 (if (and (fx>= poff 12) (fx<= poff 16383)) (comp-insert ct w pos wlen poff hops) ct)))
-               (comp-record ct1 w (fx+ (fx+ pos 1) ll) stop-pos base-off wlen hops)))))))
+    (if (fx<= (comptab-count ct) 16)
+      (comp-record-flat (comptab-count ct) (comptab-flat ct) w pos stop-pos base-off wlen hops (comptab-lim ct))
+      (comp-record-map ct w pos stop-pos base-off wlen hops)))
   ;; Emits a previously planned name (prefix pre + pointer hit, or full wire w when hit < 0) into sb.
-  (def- emit-planned-name ((sb !strbuf) (w str) (pre i64) (hit i64)) -> !strbuf
+  (def- emit-planned-name ((sb strbuf) (w str) (pre i64) (hit i64)) -> strbuf
     (if (fx>= hit 0)
       (put-be16 (if (fx> pre 0) (strbuf-push-slice! sb w 0 pre) sb) (fxor 49152 hit))
       (strbuf-push-str! sb w)))
@@ -1754,39 +1756,35 @@
   ;; Records newly emitted uncompressed label prefixes of w at base-off into ct, each needing hops pointer hops.
   (def- comp-record-wire ((ct CompTab) (w str) (wlen i64) (pre i64) (hit i64) (hops i64) (base-off i64)) -> CompTab
     (if (fx= wlen 1) ct (comp-record ct w 0 (if (fx>= hit 0) pre (fx- wlen 1)) base-off wlen hops)))
-  ;; Shared emitter for single-domain compressible RRs (NS, CNAME, PTR), returning nil on max-bytes overflow.
-  (def- emit-comp-domain-rd ((sb !strbuf) (ct CompTab) (nm DnsName) (stage i64)
-                             (cur (list DnsRR)) (auths (list DnsRR)) (adds (list DnsRR)) (cap i64)) -> (? str)
+  ;; Shared emitter for single-domain compressible RRs (NS, CNAME, PTR), returning (values ok sb ct).
+  (def- emit-comp-domain-rd ((sb strbuf) (ct CompTab) (nm DnsName) (cap i64)) -> (values bool strbuf CompTab)
     (let* ((w (dnsname-wire nm)) (wlen (len w)) (base (fx+ (strbuf-len sb) 2)))
       (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
         (let ((rdlen (if (fx>= hit 0) (fx+ pre 2) wlen)))
-          (if (fx> (fx+ (strbuf-len sb) (fx+ 2 rdlen)) cap) nil
-            (let* (((s1 !strbuf) (put-be16 sb rdlen))
-                   ((s2 !strbuf) (emit-planned-name s1 w pre hit))
-                   (ct1 (comp-record-wire ct w wlen pre hit nh base)))
-              (emit-rrs-stage s2 ct1 stage cur auths adds cap)))))))
-  ;; Emits one resource record's RDATA with RFC 3597 compression rules and tail-calls emit-rrs-stage (nil on overflow).
-  (def- emit-rr-rdata-and-next ((sb !strbuf) (ct CompTab) (rd DnsRData) (stage i64)
-                                (cur (list DnsRR)) (auths (list DnsRR)) (adds (list DnsRR)) (cap i64)) -> (? str)
+          (if (fx> (fx+ (strbuf-len sb) (fx+ 2 rdlen)) cap) (values nil sb ct)
+            (let* (((s1 strbuf) (put-be16 sb rdlen))
+                   ((s2 strbuf) (emit-planned-name s1 w pre hit)))
+              (values t s2 (comp-record-wire ct w wlen pre hit nh base))))))))
+  ;; Emits one resource record's RDATA with RFC 3597 compression rules, returning (values ok sb ct) (O(1) Wasm32 stack).
+  (def- emit-rr-rdata ((sb strbuf) (ct CompTab) (rd DnsRData) (cap i64)) -> (values bool strbuf CompTab)
     (match rd
       ((DnsA addr)
-       (if (fx> (fx+ (strbuf-len sb) 6) cap) nil
-         (emit-rrs-stage (strbuf-push-u32! (put-be16 sb 4) (bytes-u32-at addr 0)) ct stage cur auths adds cap)))
+       (if (fx> (fx+ (strbuf-len sb) 6) cap) (values nil sb ct)
+         (values t (strbuf-push-u32! (put-be16 sb 4) (bytes-u32-at addr 0)) ct)))
       ((DnsAAAA addr)
-       (if (fx> (fx+ (strbuf-len sb) 18) cap) nil
-         (emit-rrs-stage (push-v6-16 (put-be16 sb 16) addr) ct stage cur auths adds cap)))
-      ((DnsNS nm) (emit-comp-domain-rd sb ct nm stage cur auths adds cap))
-      ((DnsCNAME nm) (emit-comp-domain-rd sb ct nm stage cur auths adds cap))
-      ((DnsPTR nm) (emit-comp-domain-rd sb ct nm stage cur auths adds cap))
+       (if (fx> (fx+ (strbuf-len sb) 18) cap) (values nil sb ct)
+         (values t (push-v6-16 (put-be16 sb 16) addr) ct)))
+      ((DnsNS nm) (emit-comp-domain-rd sb ct nm cap))
+      ((DnsCNAME nm) (emit-comp-domain-rd sb ct nm cap))
+      ((DnsPTR nm) (emit-comp-domain-rd sb ct nm cap))
       ((DnsMX pref nm)
        (let* ((w (dnsname-wire nm)) (wlen (len w)) (base (fx+ (strbuf-len sb) 4)))
          (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
            (let ((rdlen (fx+ 2 (if (fx>= hit 0) (fx+ pre 2) wlen))))
-             (if (fx> (fx+ (strbuf-len sb) (fx+ 2 rdlen)) cap) nil
-               (let* (((s1 !strbuf) (put-be32 sb (fxor (fxshl rdlen 16) pref)))
-                      ((s2 !strbuf) (emit-planned-name s1 w pre hit))
-                      (ct1 (comp-record-wire ct w wlen pre hit nh base)))
-                 (emit-rrs-stage s2 ct1 stage cur auths adds cap)))))))
+             (if (fx> (fx+ (strbuf-len sb) (fx+ 2 rdlen)) cap) (values nil sb ct)
+               (let* (((s1 strbuf) (put-be32 sb (fxor (fxshl rdlen 16) pref)))
+                      ((s2 strbuf) (emit-planned-name s1 w pre hit)))
+                 (values t s2 (comp-record-wire ct w wlen pre hit nh base))))))))
       ((DnsSOA mn rn sv rf rt ex mi)
        (let* ((w1 (dnsname-wire mn)) (l1 (len w1)) (w2 (dnsname-wire rn)) (l2 (len w2)) (base1 (fx+ (strbuf-len sb) 2)))
          (bind ((pre1 i64) (hit1 i64) (nh1 i64)) (comp-plan-wire ct w1 l1)
@@ -1794,18 +1792,17 @@
                   (base2 (fx+ base1 n1)))
              (bind ((pre2 i64) (hit2 i64) (nh2 i64)) (comp-plan-wire ct1 w2 l2)
                (let* ((n2 (if (fx>= hit2 0) (fx+ pre2 2) l2)) (rdlen (fx+ n1 (fx+ n2 20))))
-                 (if (fx> (fx+ (strbuf-len sb) (fx+ 2 rdlen)) cap) nil
-                   (let* (((s1 !strbuf) (put-be16 sb rdlen))
-                          ((s2 !strbuf) (emit-planned-name s1 w1 pre1 hit1)) ((s3 !strbuf) (emit-planned-name s2 w2 pre2 hit2))
-                          ((s4 !strbuf) (put-be32 s3 sv)) ((s5 !strbuf) (put-be32 s4 rf)) ((s6 !strbuf) (put-be32 s5 rt))
-                          ((s7 !strbuf) (put-be32 s6 ex)) ((s8 !strbuf) (put-be32 s7 mi))
-                          (ct2 (comp-record-wire ct1 w2 l2 pre2 hit2 nh2 base2)))
-                     (emit-rrs-stage s8 ct2 stage cur auths adds cap)))))))))
+                 (if (fx> (fx+ (strbuf-len sb) (fx+ 2 rdlen)) cap) (values nil sb ct)
+                   (let* (((s1 strbuf) (put-be16 sb rdlen))
+                          ((s2 strbuf) (emit-planned-name s1 w1 pre1 hit1)) ((s3 strbuf) (emit-planned-name s2 w2 pre2 hit2))
+                          ((s4 strbuf) (put-be32 s3 sv)) ((s5 strbuf) (put-be32 s4 rf)) ((s6 strbuf) (put-be32 s5 rt))
+                          ((s7 strbuf) (put-be32 s6 ex)) ((s8 strbuf) (put-be32 s7 mi)))
+                     (values t s8 (comp-record-wire ct1 w2 l2 pre2 hit2 nh2 base2))))))))))
       (_ (let ((rdlen (plain-rdlen rd)))
-           (if (fx> (fx+ (strbuf-len sb) (fx+ 2 rdlen)) cap) nil
-             (emit-rrs-stage (emit-rdata-plain sb rd) ct stage cur auths adds cap))))))
-  ;; Tail-recursively emits answer (stage 0), authority (stage 1), and additional (stage 2) RRs with compression.
-  (def- emit-rrs-stage ((sb !strbuf) (ct CompTab) (stage i64)
+           (if (fx> (fx+ (strbuf-len sb) (fx+ 2 rdlen)) cap) (values nil sb ct)
+             (values t (emit-rdata-plain sb rd) ct))))))
+  ;; Strictly self-tail-recursive emission of answer (0), authority (1), and additional (2) RRs with compression.
+  (def- emit-rrs-stage ((sb strbuf) (ct CompTab) (stage i64)
                         (cur (list DnsRR)) (auths (list DnsRR)) (adds (list DnsRR)) (cap i64)) -> (? str)
     (if (null cur)
       (cond ((fx= stage 0) (emit-rrs-stage sb ct 1 auths nil adds cap))
@@ -1815,21 +1812,22 @@
         (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
           (let ((nlen (if (fx>= hit 0) (fx+ pre 2) wlen)))
             (if (fx> (fx+ base (fx+ nlen 8)) cap) nil
-              (let* (((s1 !strbuf) (emit-planned-name sb w pre hit))
-                     ((s2 !strbuf) (put-be32 s1 (fxor (fxshl (dnsrr-rtype rr) 16) (dnsrr-rclass rr))))
-                     ((s3 !strbuf) (put-be32 s2 (dnsrr-ttl rr)))
+              (let* (((s1 strbuf) (emit-planned-name sb w pre hit))
+                     ((s2 strbuf) (put-be32 s1 (fxor (fxshl (dnsrr-rtype rr) 16) (dnsrr-rclass rr))))
+                     ((s3 strbuf) (put-be32 s2 (dnsrr-ttl rr)))
                      (ct1 (comp-record-wire ct w wlen pre hit nh base)))
-                (emit-rr-rdata-and-next s3 ct1 (dnsrr-rdata rr) stage (cdr cur) auths adds cap))))))))
+                (bind ((ok bool) (s4 strbuf) (ct2 CompTab)) (emit-rr-rdata s3 ct1 (dnsrr-rdata rr) cap)
+                  (if ok (emit-rrs-stage s4 ct2 stage (cdr cur) auths adds cap) nil)))))))))
   ;; Tail-recursively emits compressed questions and hands off directly to RR section emission (nil on overflow).
-  (def- emit-qs-comp ((sb !strbuf) (ct CompTab) (qs (list DnsQuestion))
+  (def- emit-qs-comp ((sb strbuf) (ct CompTab) (qs (list DnsQuestion))
                       (ans (list DnsRR)) (auths (list DnsRR)) (adds (list DnsRR)) (cap i64)) -> (? str)
     (if (null qs) (emit-rrs-stage sb ct 0 ans auths adds cap)
       (let* ((q (car qs)) (w (dnsname-wire (dnsquestion-name q))) (wlen (len w)) (base (strbuf-len sb)))
         (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
           (let ((nlen (if (fx>= hit 0) (fx+ pre 2) wlen)))
             (if (fx> (fx+ base (fx+ nlen 4)) cap) nil
-              (let* (((s1 !strbuf) (emit-planned-name sb w pre hit))
-                     ((s2 !strbuf) (put-be32 s1 (fxor (fxshl (dnsquestion-qtype q) 16) (dnsquestion-qclass q))))
+              (let* (((s1 strbuf) (emit-planned-name sb w pre hit))
+                     ((s2 strbuf) (put-be32 s1 (fxor (fxshl (dnsquestion-qtype q) 16) (dnsquestion-qclass q))))
                      (ct1 (comp-record-wire ct w wlen pre hit nh base)))
                 (emit-qs-comp s2 ct1 (cdr qs) ans auths adds cap))))))))
   ;; Encodes msg with RFC 1035 suffix compression under a byte cap and per-name pointer-hop budget (zero catch-return).
@@ -1839,8 +1837,8 @@
         (if (fx< qd 0) (res/Err (enc-code-err qd))
           (let* (((m DnsMessage) (cast msg))
                  (init-cap (if (fx< u4 cap) u4 cap))
-                 ((sb !strbuf) (strbuf-new (if (fx< init-cap 12) 12 init-cap)))
-                 ((s1 !strbuf) (emit-header sb hdr qd an ns ar))
+                 ((sb strbuf) (strbuf-new (if (fx< init-cap 12) 12 init-cap)))
+                 ((s1 strbuf) (emit-header sb hdr qd an ns ar))
                  (out (emit-qs-comp s1 (make-comptab 0 nil nil hops) (dnsmessage-questions m)
                                     (dnsmessage-answers m) (dnsmessage-authorities m)
                                     (dnsmessage-additionals m) cap)))
