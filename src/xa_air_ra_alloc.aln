@@ -1831,8 +1831,7 @@
         ((not (fx= (fxand fl 128) 0))
          (xa-air-ra-ae-post-abn-suf minsts (fx+ i 1) n (if (pairp cstk) (cdr cstk) nil) ce-next abn-acc))
         ((and (pairp cstk)
-              (or (not (fx= (fxand fl 2) 0))
-                  (equal (vec-ref mi 0) "h.catch-ret")))
+              (or (not (fx= (fxand fl 19) 0)) (equal (vec-ref mi 0) "h.catch-ret") (equal (vec-ref mi 0) "trap")))
          (xa-air-ra-ae-post-abn-suf minsts (fx+ i 1) n cstk ce-next (xa-append-fast cstk abn-acc)))
         (t
          (xa-air-ra-ae-post-abn-suf minsts (fx+ i 1) n cstk ce-next abn-acc))))))
