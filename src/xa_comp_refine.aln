@@ -174,7 +174,8 @@
 ;; Binding and clause special forms the free-variable scan models exactly: their binders extend the scope and only
 ;; their expression positions are scanned (a `case` key and a `match` pattern are data, never references).
 (def xa-ref-fv-binder-head-p (s)
-  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "if-some" "when-some" "case" "match" "recv-match" "cond"))
+  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "if-some" "when-some"
+    "if-match" "when-match" "case" "match" "recv-match" "cond"))
 
 ;; Heads whose sub-expression the free-variable scan skips: `quote` and a vector literal, whose data are not
 ;; expressions at all (a `quasiquote` template is data too, but its holes are code: `xa-ref-qq-code`). Every other form,
@@ -330,6 +331,16 @@
          (xa-ref-fv-push-bnd-specs sbs sc t tn
            (xa-ref-fv-push-inits-seq sbs sc
              (xa-ref-fv-push-body then-es snsc (xa-ref-fv-push-body else-es sc rem))))))
+      ((or (equal hs "if-match") (equal hs "when-match"))
+       (let* ((pat (xa-nth-safe 1 e))
+              (scrut (xa-nth-safe 2 e))
+              (rest (xa-ref-tail 3 e))
+              (psc (xa-ref-clause-binds pat tn sc))
+              (then-es (if (equal hs "if-match") (if (pairp rest) (list (car rest)) nil) rest))
+              (else-es (if (and (equal hs "if-match") (pairp rest)) (cdr rest) nil)))
+         (xa-ref-fv-push-pat-code pat sc tn
+           (cons (cons scrut sc)
+             (xa-ref-fv-push-body then-es psc (xa-ref-fv-push-body else-es sc rem))))))
       ;; `(bind (vars) producer body...)`: the producer sees the outer scope, the body the binders as well.
       ((or (equal hs "bind") (equal hs "mv-let"))
        (xa-ref-fv-push-var-specs bs nsc tn
@@ -432,9 +443,43 @@
        (xa-ref-fv-push-param-refs (cdr ps) sc tn (if (pairp (cdr (cdr p))) (cons (cons (nth 2 p) sc) s1) s1))))
     (t (xa-ref-fv-push-param-refs (cdr ps) sc tn stk))))
 
+;; Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+(def xa-ref-fv-push-pat-slots (slots sc tn stk)
+  (if (null slots)
+    stk
+    (let ((s (car slots)))
+      (xa-ref-fv-push-pat-slots (cdr slots) sc tn
+        (cond
+          ((equal (car s) "D") (cons (cons (nth 1 s) sc) stk))
+          ((equal (car s) "T") (xa-ref-fv-push-spec (nth 1 s) sc tn stk))
+          (t stk))))))
+
+;; Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+(def xa-ref-fv-push-pat-code (pat sc tn stk)
+  (if (null (xa-mpat-pslots-p pat))
+    stk
+    (xa-ref-fv-push-pat-slots (xa-mpat-pslots pat) sc tn stk)))
+
+;; Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping
+;; `&open`, keyword keys, `:opt` markers, and default expressions.
+(def xa-ref-fv-push-rec-items (its stk)
+  (if (null (pairp its))
+    stk
+    (let ((it (car its)))
+      (if (or (null (pairp it)) (null (xa-proper-list-p it)))
+        (xa-ref-fv-push-rec-items (cdr its) stk)
+        (let ((n (xa-list-len it)))
+          (cond
+            ((and (equal n 1) (xa-rec-kw-name (car it)))
+             (let ((kw (xa-rec-kw-name (car it))))
+               (xa-ref-fv-push-rec-items (cdr its) (cons (string-to-symbol (sub kw 1 (len kw))) stk))))
+            ((equal n 2) (xa-ref-fv-push-rec-items (cdr its) (cons (nth 1 it) stk)))
+            ((or (equal n 3) (equal n 4)) (xa-ref-fv-push-rec-items (cdr its) (cons (nth 2 it) stk)))
+            (t (xa-ref-fv-push-rec-items (cdr its) stk))))))))
+
 ;; Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
-;; `match` / `recv-match` (2: guard and body under the scope extended with the variables the clause pattern binds; an
-;; `(:after ms)` clause binds nothing) clauses.
+;; `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
+;; the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
 (def xa-ref-fv-push-clauses (cls sc mode tn stk)
   (cond
     ((null (pairp cls)) stk)
@@ -447,7 +492,8 @@
      (xa-ref-fv-push-clauses (cdr cls) sc mode tn (xa-ref-fv-push-body (cdr (car (car cls))) sc
                                                     (xa-ref-fv-push-body (cdr (car cls)) sc stk))))
     (t (xa-ref-fv-push-clauses (cdr cls) sc mode tn
-         (xa-ref-fv-push-body (cdr (car cls)) (xa-ref-clause-binds (car (car cls)) tn sc) stk)))))
+         (xa-ref-fv-push-pat-code (car (car cls)) sc tn
+           (xa-ref-fv-push-body (cdr (car cls)) (xa-ref-clause-binds (car (car cls)) tn sc) stk))))))
 
 ;; True for the `(:after ms)` head of a `recv-match` timeout clause, which matches no message and binds nothing.
 (def xa-ref-recv-after-p (c0)
@@ -459,26 +505,33 @@
   (if (and (symbolp pat) (equal (xa-ref-low2 pat) "else")) sc (xa-ref-fv-pat-names (list pat) tn sc)))
 
 ;; Adds the variables a `match` pattern binds to the scope set, modelling `xa-mac-pat-flat-vars-loop`: a quoted or
-;; vector-literal datum binds nothing, a list pattern binds only in its arguments (its head names a constructor,
-;; `or`, `cons`, `list` or `vec`), and a bare symbol binds unless it is `_`, `t`, `nil`, a qualified name or an ADT
-;; variant. Counting every symbol as bound let `'y` or a nullary `Y` pattern hide a free `y` in the arm body.
+;; vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
+;; `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
+;; unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
 (def xa-ref-fv-pat-names (stk tn sc)
   (cond
     ((null stk) sc)
     ((pairp (car stk))
-     (let ((p (car stk)))
-       (if (or (null (symbolp (car p))) (xa-str-in (xa-ref-low (car p)) "quote" "__xa_vec_lit"))
-         (xa-ref-fv-pat-names (cdr stk) tn sc)
-         (xa-ref-fv-pat-names (xa-ref-push-elems (cdr p) (cdr stk)) tn sc))))
+     (let* ((p (car stk))
+            (hn (if (symbolp (car p)) (xa-ref-low (car p)) "")))
+       (cond
+         ((or (equal hn "") (xa-str-in hn "quote" "__xa_vec_lit"))
+          (xa-ref-fv-pat-names (cdr stk) tn sc))
+         ((equal hn "record")
+          (xa-ref-fv-pat-names (xa-ref-fv-push-rec-items (cdr p) (cdr stk)) tn sc))
+         ((and (equal hn ":") (xa-proper-list-p p) (equal (xa-list-len p) 3))
+          (xa-ref-fv-pat-names (cons (nth 1 p) (cdr stk)) tn sc))
+         (t (xa-ref-fv-pat-names (xa-ref-push-elems (cdr p) (cdr stk)) tn sc)))))
     ((xa-ref-pat-var-p (car stk) tn) (xa-ref-fv-pat-names (cdr stk) tn (xa-avl-put (xa-ref-low (car stk)) t sc)))
     (t (xa-ref-fv-pat-names (cdr stk) tn sc))))
 
-;; True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, no qualified constructor name, and no
-;; variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
+;; True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, not a keyword, no qualified constructor
+;; name, and no variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
 (def xa-ref-pat-var-p (x tn)
   (and (symbolp x) (not (null x)) (not (eq x t))
     (let ((s (xa-ref-low x)))
       (and (not (xa-str-in s "_" "t" "nil"))
+        (or (= (len s) 0) (not (equal (at s 0) 58)))
         (< (string-find s "/" 0) 0)
         (null (xa-sb-has-p (cat "__data_var:" s) tn))))))
 
@@ -973,6 +1026,16 @@
      (let ((benv (xa-ref-hy-env-add (xa-nth-safe 1 x) env)))
        (xa-ref-hy-push-var-specs (xa-nth-safe 1 x) benv tn
          (cons (cons (xa-nth-safe 2 x) env) (xa-ref-hy-push-list (xa-ref-tail 3 x) benv stk)))))
+    ((xa-str-in hs "if-match" "when-match")
+     (let* ((pat (xa-nth-safe 1 x))
+            (scrut (xa-nth-safe 2 x))
+            (rest (xa-ref-tail 3 x))
+            (penv (cons (xa-ref-clause-binds pat tn (car env)) (cdr env)))
+            (then-es (if (equal hs "if-match") (if (pairp rest) (list (car rest)) nil) rest))
+            (else-es (if (and (equal hs "if-match") (pairp rest)) (cdr rest) nil)))
+       (xa-ref-hy-push-pat-code pat env tn
+         (cons (cons scrut env)
+           (xa-ref-hy-push-list then-es penv (xa-ref-hy-push-list else-es env stk))))))
     ((equal hs "match") (cons (cons (xa-nth-safe 1 x) env) (xa-ref-hy-push-cls (xa-ref-tail 2 x) env tn stk)))
     ((equal hs "recv-match") (xa-ref-hy-push-cls (cdr x) env tn stk))
     ((equal hs "case") (cons (cons (xa-nth-safe 1 x) env) (xa-ref-hy-push-case (xa-ref-tail 2 x) env stk)))
@@ -1243,8 +1306,25 @@
     (xa-ref-hy-push-seq (cdr bs) (xa-ref-hy-env-add (list (car bs)) env) body
       (if (pairp (car bs)) (xa-ref-hy-push-list (cdr (car bs)) env stk) stk))))
 
-;; Pushes `match` / `recv-match` clauses: a guard and body under the variables the pattern binds, an `(:after ms)`
-;; timeout clause under the outer scope. The pattern itself is data.
+;; Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+(def xa-ref-hy-push-pat-slots (slots env tn stk)
+  (if (null slots)
+    stk
+    (let ((s (car slots)))
+      (xa-ref-hy-push-pat-slots (cdr slots) env tn
+        (cond
+          ((equal (car s) "D") (cons (cons (nth 1 s) env) stk))
+          ((equal (car s) "T") (xa-ref-hy-push-spec (nth 1 s) env tn stk))
+          (t stk))))))
+
+;; Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+(def xa-ref-hy-push-pat-code (pat env tn stk)
+  (if (null (xa-mpat-pslots-p pat))
+    stk
+    (xa-ref-hy-push-pat-slots (xa-mpat-pslots pat) env tn stk)))
+
+;; Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
+;; the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
 (def xa-ref-hy-push-cls (cls env tn stk)
   (cond
     ((null (pairp cls)) stk)
@@ -1252,7 +1332,8 @@
     ((xa-ref-recv-after-p (car (car cls)))
      (xa-ref-hy-push-cls (cdr cls) env tn (xa-ref-hy-push-list (car cls) env stk)))
     (t (xa-ref-hy-push-cls (cdr cls) env tn
-         (xa-ref-hy-push-list (cdr (car cls)) (cons (xa-ref-clause-binds (car (car cls)) tn (car env)) (cdr env)) stk)))))
+         (xa-ref-hy-push-pat-code (car (car cls)) env tn
+           (xa-ref-hy-push-list (cdr (car cls)) (cons (xa-ref-clause-binds (car (car cls)) tn (car env)) (cdr env)) stk))))))
 
 ;; Pushes the bodies of `case` clauses under the outer scope, skipping their datum keys.
 (def xa-ref-hy-push-case (cls env stk)
