@@ -676,6 +676,102 @@
                       ((res/Err _) nil)))))
     (all-ok (list c1 c2 c3 c4))))
 
+;; Encode one IEEE-754 f64 as 8 little-endian bytes for V1 PLAIN test pages.
+(def- lef64 ((v f64)) -> str (bytes-from-tvec (f64-vec-set (f64-vec-make 1 0.0) 0 v) 0 1))
+
+;; Build a 2-page V1 PLAIN UNCOMPRESSED i32 column chunk from two lists of values.
+(def- mk-2p-i32 ((a0 i64) (a1 i64) (b0 i64)) -> str
+  (bytes-concat (list (mk-v1-plain-ph 8 8 2) (le4 a0) (le4 a1) (mk-v1-plain-ph 4 4 1) (le4 b0))))
+
+;; Build a 2-page V1 PLAIN UNCOMPRESSED f64 column chunk from three f64 values (2 + 1).
+(def- mk-2p-f64 ((a0 f64) (a1 f64) (b0 f64)) -> str
+  (bytes-concat (list (mk-v1-plain-ph 16 16 2) (lef64 a0) (lef64 a1) (mk-v1-plain-ph 8 8 1) (lef64 b0))))
+
+;; Multi-page V1 PLAIN round-trip + lockstep streaming + hostile multi-page bomb/overflow regressions.
+(def- test-multipage-plain-and-hostile () -> bool (!io)
+  (let* ((lf32 (pqm/make-leaf (list "x") 0 1 0 0 0 (pqm/NoLogical) -1 -1))
+         (lf64 (pqm/make-leaf (list "y") 0 2 0 0 0 (pqm/NoLogical) -1 -1))
+         (lff64 (pqm/make-leaf (list "z") 0 5 0 0 0 (pqm/NoLogical) -1 -1))
+         (ch32 (pqm/make-chunk lf32 0 5 4 64 4 -1 64 (pqm/no-stats) nil -1))
+         (ch32-3 (pqm/make-chunk lf32 0 3 4 64 4 -1 64 (pqm/no-stats) nil -1))
+         (ch64 (pqm/make-chunk lf64 0 4 4 64 4 -1 64 (pqm/no-stats) nil -1))
+         (chf (pqm/make-chunk lff64 0 3 4 64 4 -1 64 (pqm/no-stats) nil -1))
+         ;; 1. Multi-page i32 (3 pages: 2+2+1), i64 (2 pages: 2+2), f64 (2 pages: 2+1) round-trips
+         (p3-i32 (bytes-concat (list (mk-v1-plain-ph 8 8 2) (le4 10) (le4 20)
+                                     (mk-v1-plain-ph 8 8 2) (le4 30) (le4 40)
+                                     (mk-v1-plain-ph 4 4 1) (le4 50))))
+         (p2-i64 (bytes-concat (list (mk-v1-plain-ph 16 16 2) (le8 10) (le8 20)
+                                     (mk-v1-plain-ph 16 16 2) (le8 30) (le8 40))))
+         (p2-f64 (mk-2p-f64 10.0 20.0 30.0))
+         (c1 (check "MP-1: 3-page V1 PLAIN i32 round-trip"
+                    (match (pff/dw-pq-fast-decode-plain-chunk (s/DwI32) p3-i32 ch32 5)
+                      ((c/ChunkI32 v _)
+                       (and (fx= (i32-vec-ref v 0) 10) (fx= (i32-vec-ref v 2) 30) (fx= (i32-vec-ref v 4) 50)))
+                      (_ nil))))
+         (c2 (check "MP-2: 2-page V1 PLAIN i64 round-trip"
+                    (match (pff/dw-pq-fast-decode-plain-chunk (s/DwI64) p2-i64 ch64 4)
+                      ((c/ChunkI64 v _)
+                       (and (fx= (i64-vec-ref v 0) 10) (fx= (i64-vec-ref v 3) 40)))
+                      (_ nil))))
+         (c3 (check "MP-3: 2-page V1 PLAIN f64 round-trip"
+                    (match (pff/dw-pq-fast-decode-plain-chunk (s/DwF64) p2-f64 chf 3)
+                      ((c/ChunkF64 v _)
+                       (and (f64= (f64-vec-ref v 0) 10.0) (f64= (f64-vec-ref v 2) 30.0)))
+                      (_ nil))))
+         ;; 2. Lockstep 2-page streaming evaluators (PQ2 sum, PQ5 m1m, PQ3 q6, PQ4 q1)
+         (rf (mk-2p-i32 5 10 25))
+         (rd (mk-2p-f64 0.05 0.06 0.10))
+         (rq (mk-2p-i32 10 30 20))
+         (rt (mk-2p-f64 0.02 0.02 0.02))
+         (rg0 (mk-2p-i32 0 1 0))
+         (rg1 (mk-2p-i32 1 0 1))
+         (s-sum (pff/dw-pq-fast-stream-glob-sum-rg 3 5 15 p2-f64 chf rf ch32-3))
+         (s-m1m (pff/dw-pq-fast-stream-glob-m1m-rg 3 0 0 p2-f64 chf rd chf nil nil))
+         (s-q6 (pff/dw-pq-fast-stream-glob-q6-rg 3 5 30 0.05 0.07 24 rd chf rq ch32-3 p2-f64 chf rf ch32-3))
+         (s-q1 (pff/dw-pq-fast-stream-q1-rg 3 0 2 0 2 0 100 rg0 ch32-3 rg1 ch32-3 rq ch32-3 p2-f64 chf rd chf rt chf nil nil))
+         (c4 (check "MP-4: lockstep 2-page stream-glob-sum (filtered) exact"
+                    (and (not (null s-sum)) (f64= (car s-sum) 30.0) (fx= (cdr s-sum) 2))))
+         (c5 (check "MP-5: lockstep 2-page stream-glob-m1m (unfiltered) exact"
+                    (and (not (null s-m1m))
+                         (f64= (car s-m1m) (f64+ (f64+ (f64* 10.0 0.95) (f64* 20.0 0.94)) (f64* 30.0 0.9)))
+                         (fx= (cdr s-m1m) 3))))
+         (c6 (check "MP-6: lockstep 2-page stream-glob-q6 (filtered) exact"
+                    (and (not (null s-q6)) (f64= (car s-q6) (f64* 10.0 0.05)) (fx= (cdr s-q6) 1))))
+         (c7 (check "MP-7: lockstep 2-page stream-q1 (unfiltered) exact"
+                    (and (not (null s-q1))
+                         (fx= (i64-vec-ref (car s-q1) 2) 2)
+                         (fx= (i64-vec-ref (car s-q1) 3) 30)
+                         (fx= (i64-vec-ref (car s-q1) 4) 1)
+                         (fx= (i64-vec-ref (car s-q1) 5) 30)
+                         (f64= (f64-vec-ref (cdr s-q1) 4) 40.0)
+                         (f64= (f64-vec-ref (cdr s-q1) 8) 20.0))))
+         ;; 3. Hostile multi-page bomb / overflow / underflow / trailing-bytes / mismatch / lying-footer
+         (bad-ovf (bytes-concat (list (mk-v1-plain-ph 8 8 2) (le4 1) (le4 2) (mk-v1-plain-ph 8 8 2) (le4 3) (le4 4))))
+         (bad-und (bytes-concat (list (mk-v1-plain-ph 8 8 2) (le4 1) (le4 2))))
+         (bad-trl (cat p3-i32 "JUNK"))
+         (bad-bmb (bytes-concat (list (mk-v1-plain-ph 8 8 2) (le4 1) (le4 2) (mk-v1-plain-ph 20000000 4 1) "abcd")))
+         (bad-i64 (bytes-concat (list (mk-v1-plain-ph 16 16 2) (le8 1) (le8 2)
+                                      (mk-v1-plain-ph 16 16 2) (le8 3)
+                                      (bytes-from-tvec (u8-vec-set (u8-vec-make 8 0) 7 64) 0 8))))
+         (mis-rf (bytes-concat (list (mk-v1-plain-ph 4 4 1) (le4 5) (mk-v1-plain-ph 8 8 2) (le4 10) (le4 25))))
+         (lie-g0 (mk-2p-i32 0 1 9))
+         (c8 (check "MP-HOSTILE-1: multi-page row-count overflow rejected"
+                    (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) bad-ovf ch32-3 3))))
+         (c9 (check "MP-HOSTILE-2: multi-page row-count underflow at EOF rejected"
+                    (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) bad-und ch32-3 3))))
+         (c10 (check "MP-HOSTILE-3: multi-page trailing garbage after final page rejected"
+                     (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) bad-trl ch32 5))))
+         (c11 (check "MP-HOSTILE-4: multi-page page-2 >16MiB bomb rejected"
+                     (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) bad-bmb ch32-3 3))))
+         (c12 (check "MP-HOSTILE-5: multi-page page-2 INT64 2^62 fixnum overflow rejected"
+                     (null (pff/dw-pq-fast-decode-plain-i64 (s/DwI64) bad-i64 ch64 4))))
+         (c13 (check "MP-HOSTILE-6: lockstep stream rejects mismatched column page splits"
+                     (null (pff/dw-pq-fast-stream-glob-sum-rg 3 5 15 p2-f64 chf mis-rf ch32-3))))
+         (c14 (check "MP-HOSTILE-7: lockstep Q1 rejects page-2 lying-footer out-of-range key"
+                     (null (pff/dw-pq-fast-stream-q1-rg 3 0 2 0 2 0 100 lie-g0 ch32-3 rg1 ch32-3 rq ch32-3
+                                                        p2-f64 chf rd chf rt chf nil nil)))))
+    (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14))))
+
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
@@ -685,6 +781,6 @@
                         (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir)
                         (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)
                         (test-q6-repeated-float-bounds dir) (test-footer-num-rows-mismatch dir)
-                        (test-r487-zone-and-dict dir)))
+                        (test-r487-zone-and-dict dir) (test-multipage-plain-and-hostile)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
