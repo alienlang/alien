@@ -72,6 +72,7 @@
        "    for(let i=0;i<len;i++){\n"
        "      const p=dv.getUint32(iovs+i*8,true), l=dv.getUint32(iovs+i*8+4,true);\n"
        "      if(fd===1) out.push(Buffer.from(mem.buffer,p,l).toString('utf8'));\n"
+       "      else if(fd===2) process.stderr.write(Buffer.from(mem.buffer,p,l).toString('utf8'));\n"
        "      tot+=l;\n"
        "    }\n"
        "    dv.setUint32(nwr,tot,true); return 0;\n"
@@ -150,6 +151,34 @@
        "(def- mk-big ((n i64) (i i64) (v i64-vec)) -> i64-vec\n"
        "  (if (fx>= i n) v\n"
        "    (mk-big n (fx+ i 1) (i64-vec-set v i (if (fx= (fxand i 3) 1) (* 3 1152921504606846976) (fx+ (fx* i 7) 1))))))\n"
+       "(def- gpheap-dn-sb ((buf !i64-vec) (h0 i64) (idx i64) (sz i64) (kv i64)) -> !i64-vec\n"
+       "  (let ((c0 (fx+ (fxshl idx 2) 1)))\n"
+       "    (if (fx>= c0 sz) (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv)\n"
+       "      (let* ((b0 (fx+ h0 (fx+ c0 1))) (k0 (i64-vec-ref buf b0))\n"
+       "             (k1 (if (fx< (fx+ c0 1) sz) (i64-vec-ref buf (fx+ b0 1)) k0))\n"
+       "             (w1 (fx< k1 k0)) (m1 (if w1 k1 k0)) (i1 (if w1 (fx+ c0 1) c0))\n"
+       "             (k2 (if (fx< (fx+ c0 2) sz) (i64-vec-ref buf (fx+ b0 2)) m1))\n"
+       "             (k3 (if (fx< (fx+ c0 3) sz) (i64-vec-ref buf (fx+ b0 3)) k2))\n"
+       "             (w2 (fx< k3 k2)) (m2 (if w2 k3 k2)) (i2 (if w2 (fx+ c0 3) (fx+ c0 2)))\n"
+       "             (w3 (fx< m2 m1)) (bk (if w3 m2 m1)) (bc (if w3 i2 i1)))\n"
+       "        (if (fx< bk kv)\n"
+       "          (gpheap-dn-sb (i64-vec-set buf (fx+ h0 (fx+ idx 1)) bk) h0 bc sz kv)\n"
+       "          (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv))))))\n"
+       "(def- gpheap-up-sb ((buf !i64-vec) (h0 i64) (idx i64) (kv i64)) -> !i64-vec\n"
+       "  (if (fx<= idx 0) (i64-vec-set buf (fx+ h0 1) kv)\n"
+       "    (let* ((par (fxshr (fx- idx 1) 2)) (pkv (i64-vec-ref buf (fx+ h0 (fx+ par 1)))))\n"
+       "      (if (fx< kv pkv) (gpheap-up-sb (i64-vec-set buf (fx+ h0 (fx+ idx 1)) pkv) h0 par kv)\n"
+       "        (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv)))))\n"
+       "(def- sb-heap-push ((buf !i64-vec) (i i64) (n i64) (s i64)) -> !i64-vec\n"
+       "  (if (fx>= i n) buf\n"
+       "    (let ((ns (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)))\n"
+       "      (sb-heap-push (gpheap-up-sb buf 0 i (fxor (fxshl ns 10) i)) (fx+ i 1) n ns))))\n"
+       "(def- sb-heap-pop ((buf !i64-vec) (sz i64) (acc i64)) -> i64\n"
+       "  (if (fx<= sz 0) acc\n"
+       "    (let* ((top (i64-vec-ref buf 1)) (nsz (fx- sz 1)) (last (i64-vec-ref buf (fx+ nsz 1)))\n"
+       "           (nacc (fxand (fx+ (fx* acc 31) (fxand top 65535)) 2147483647))\n"
+       "           ((b1 !i64-vec) (if (fx<= nsz 0) buf (gpheap-dn-sb buf 0 0 nsz last))))\n"
+       "      (sb-heap-pop b1 nsz nacc))))\n"
        "(def run-all () -> i64 !io\n"
        "  (let* ((u8v (make-u8 256 0 (u8-vec-make 256 0)))\n"
        "         (s1 (scan-u8 u8v 0 256 0))\n"
@@ -161,11 +190,40 @@
        "         (s5 (tag-list-sum (mk-mix-list 300 0 nil) 0))\n"
        "         (s6 (ovf-check 1152921504606846970 100))\n"
        "         (bv (mk-big 13 0 (i64-vec-make 13 0)))\n"
-       "         (s7 (+ (jt-loop 0 0) (+ (u64-and (csel-u64 0 20 1) (u64 1048575)) (hoist-loop bv 0 (len bv) 0 1000000000)))))\n"
+       "         (s8 (sb-heap-pop (sb-heap-push (i64-vec-make 128 0) 0 100 42) 100 0))\n"
+       "         (s7 (+ (jt-loop 0 0) (+ (u64-and (csel-u64 0 20 1) (u64 1048575)) (+ (hoist-loop bv 0 (len bv) 0 1000000000) s8)))))\n"
        "    (print (cat \"OPT:\" (cat (str s1) (cat \":\" (cat (str s2) (cat \":\" (cat (str s3)\n"
        "           (cat \":\" (cat (str s4) (cat \":\" (cat (str s5) (cat \":\" (cat (str s6) (cat \":\" (str s7)))))))))))))))\n"
        "    0))\n"
        "(run-all)\n"))
+
+;; Mutual and closure tail-recursion probe that must raise recoverable Stack overflow under --wasm-no-tail-call.
+(def- notc-stack-ovf-src ((clo-p bool)) -> str
+  (if clo-p
+    (cat "(def- clo-rec ((f any) (n i64)) -> i64\n"
+         "  (if (fx<= n 0) 0 (funcall f f (fx- n 1))))\n"
+         "(print (clo-rec clo-rec 50000))\n")
+    (cat "(def- ping ((n i64) (a i64) (b i64)) -> i64\n"
+         "  (cond ((fx<= n 0) a) ((fx= (fxand n 1) 0) (pong (fx- n 1) (fx+ a 1) b)) (t (pong (fx- n 1) a (fx+ b 1)))))\n"
+         "(def- pong ((n i64) (a i64) (b i64)) -> i64\n"
+         "  (cond ((fx<= n 0) b) ((fx= (fxand n 1) 0) (ping (fx- n 1) (fx+ a 2) b)) (t (ping (fx- n 1) a (fx+ b 2)))))\n"
+         "(print (ping 50000 0 0))\n")))
+
+;; Verify deep tailcall / tailcall.clo under --wasm-no-tail-call / --wasm-embedded triggers Alien Stack overflow, never JS RangeError.
+(def- check-wasm-notc-ovf ((alien str) (work str) (rjs str) (node (? str)) (flags (list str)) (clo-p bool) (lbl str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path work (cat lbl ".aln")))
+         (wasm (join-path work (cat lbl ".wasm")))
+         (_w (write-file src (notc-stack-ovf-src clo-p)))
+         (cr (sh/exec-cmd (append (list alien "--target" "wasm32-wasip1" "--file" src "--out-obj" wasm) flags) ""))
+         (f0 (ck (fx= (vec-ref cr 0) 0) (cat "compile " lbl) (cat (vec-ref cr 1) (vec-ref cr 2)))))
+    (if (or (fx> f0 0) (null node))
+      (if (and (fx= f0 0) (null node)) (progn (print (cat "[SKIP] " lbl ": node not found")) 0) f0)
+      (let* ((r (sh/exec-cmd (list node rjs wasm) ""))
+             (err (cat (vec-ref r 1) (vec-ref r 2)))
+             (ok (and (not (fx= (vec-ref r 0) 0))
+                      (fx>= (string-find err "Stack overflow" 0) 0)
+                      (fx< (string-find err "RangeError" 0) 0))))
+        (ck ok (cat "wasm32 recoverable Stack overflow (no RangeError) " lbl) err)))))
 
 ;; Compile and run native/AArch64 binary, returning `(ok . output)`.
 (def- build-run-bin ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))) -> (pair bool str) !exec
@@ -212,6 +270,10 @@
          (f-ut (ck (and (fx= (vec-ref ut 0) 0) (equal (s/trim (vec-ref ut 1)) "t"))
                    "xa-be-a64-opt-trackb-selftest (positive + hostile-negative IR)"
                    (cat (vec-ref ut 1) (vec-ref ut 2))))
+         (ux (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-setcc-ztest-selftest") ""))
+         (f-ux (ck (and (fx= (vec-ref ux 0) 0) (equal (s/trim (vec-ref ux 1)) "t"))
+                   "xa-be-x64-lv-setcc-ztest-selftest (setp+cmove & ztest live-flags)"
+                   (cat (vec-ref ux 1) (vec-ref ux 2))))
          ;; 2. Native x86-64 -O1 == -O2 baseline
          (n1 (build-run-bin alien src (join-path work "nat_o1") (list "-O1") nil))
          (want (cdr n1))
@@ -228,6 +290,9 @@
                                rjs node bun want "wasm32 -O2 --wasm-embedded"))
          (fw5 (check-wasm-mode alien src (join-path work "w_gc64k.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact" "--gc-size" "65536")
                                rjs node bun want "wasm32 -O2 compact GC64K"))
+         (fo1 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-no-tail-call") nil "notc_mutual"))
+         (fo2 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-embedded") nil "emb_mutual"))
+         (fo3 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-no-tail-call") t "notc_clo"))
          ;; 4. Wasm32 -O2 --verify-ir on stdlib unicode.aln (ptw_hd -5 offset regression guard)
          (uc (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasip1" "--verify-ir" "--caps" "none" "--lib-dir" "lib"
                                 "--file" "lib/unicode.aln" "--out-obj" (join-path work "unicode_lib.wasm")) ""))
@@ -249,7 +314,7 @@
          (f-irv (ck (fx= (vec-ref ir-v 0) 0)
                     "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)"
                     (cat (vec-ref ir-v 1) (vec-ref ir-v 2)))))
-    (fx+ f-ut (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ f-uc (fx+ f-a64 f-irv))))))))))))
+    (fx+ f-ut (fx+ f-ux (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ fo1 (fx+ fo2 (fx+ fo3 (fx+ f-uc (fx+ f-a64 f-irv))))))))))))))))
 
 ;; Entrypoint creating an isolated workspace and running all Wasm32 + AArch64 codegen regression checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
