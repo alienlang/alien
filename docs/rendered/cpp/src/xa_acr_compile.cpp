@@ -1884,30 +1884,34 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                           sexp(
                             al_sym("if"),
                             sexp(
-                              al_sym("=="),
+                              al_sym("and"),
                               sexp(
-                                al_sym("load-acq"),
-                                al_sym("i64"),
-                                sexp(al_sym("i64->ptr"), al_unquote(w_sym)),
-                                int64_t{152}
+                                al_sym("=="),
+                                sexp(
+                                  al_sym("load-acq"),
+                                  al_sym("i64"),
+                                  sexp(al_sym("i64->ptr"), al_unquote(w_sym)),
+                                  int64_t{152}
+                                ),
+                                int64_t{0}
                               ),
-                              int64_t{0}
+                              sexp(
+                                al_sym("=="),
+                                sexp(
+                                  al_sym("load-acq"),
+                                  al_sym("i64"),
+                                  sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("cl_bs"), int64_t{130304})),
+                                  int64_t{0}
+                                ),
+                                int64_t{0}
+                              )
                             ),
                             sexp(
-                              al_sym("store-rel"),
+                              al_sym("xadd"),
                               al_sym("i64"),
                               sexp(al_sym("i64->ptr"), al_unquote(w_sym)),
                               int64_t{160},
-                              sexp(
-                                al_sym("+"),
-                                sexp(
-                                  al_sym("load"),
-                                  al_sym("i64"),
-                                  sexp(al_sym("i64->ptr"), al_unquote(w_sym)),
-                                  int64_t{160}
-                                ),
-                                int64_t{1}
-                              )
+                              int64_t{1}
                             )
                           ),
                           sexp(al_sym("set!"), al_unquote(out_sym), al_sym("cl_a"))
@@ -2124,23 +2128,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                             int64_t{152}
                           ),
                           int64_t{0}
+                        ),
+                        sexp(
+                          al_sym("=="),
+                          sexp(
+                            al_sym("load-acq"),
+                            al_sym("i64"),
+                            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("cl_ts"), int64_t{130304})),
+                            int64_t{0}
+                          ),
+                          int64_t{0}
                         )
                       ),
                       sexp(
-                        al_sym("store-rel"),
+                        al_sym("xadd"),
                         al_sym("i64"),
                         sexp(al_sym("i64->ptr"), al_unquote(w_sym)),
                         int64_t{160},
-                        sexp(
-                          al_sym("+"),
-                          sexp(
-                            al_sym("load"),
-                            al_sym("i64"),
-                            sexp(al_sym("i64->ptr"), al_unquote(w_sym)),
-                            int64_t{160}
-                          ),
-                          int64_t{1}
-                        )
+                        int64_t{1}
                       )
                     ),
                     sexp(al_sym("set!"), al_unquote(out_sym), al_sym("cl_ta")),
@@ -2416,23 +2421,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 sexp(
                   al_sym("and"),
                   sexp(al_sym("=="), al_sym("cl_ovf"), int64_t{1}),
-                  sexp(al_sym("<="), al_sym("cl_b"), al_sym("cl_t"))
+                  sexp(al_sym("<="), al_sym("cl_b"), al_sym("cl_t")),
+                  sexp(
+                    al_sym("=="),
+                    sexp(
+                      al_sym("load-acq"),
+                      al_sym("i64"),
+                      sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_unquote(tc_sym), int64_t{130304})),
+                      int64_t{0}
+                    ),
+                    int64_t{0}
+                  )
                 ),
                 sexp(
-                  al_sym("store-rel"),
+                  al_sym("xadd"),
                   al_sym("i64"),
                   sexp(al_sym("i64->ptr"), al_unquote(w_sym)),
                   int64_t{160},
-                  sexp(
-                    al_sym("+"),
-                    sexp(
-                      al_sym("load"),
-                      al_sym("i64"),
-                      sexp(al_sym("i64->ptr"), al_unquote(w_sym)),
-                      int64_t{160}
-                    ),
-                    int64_t{1}
-                  )
+                  int64_t{1}
                 )
               ),
               sexp(
@@ -3705,30 +3711,39 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                     sexp(
                       al_sym("if"),
                       sexp(
-                        al_sym("<="),
+                        al_sym("and"),
                         sexp(
-                          al_sym("load-acq"),
-                          al_sym("i64"),
-                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{128064})),
-                          int64_t{0}
+                          al_sym("<="),
+                          sexp(
+                            al_sym("load-acq"),
+                            al_sym("i64"),
+                            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{128064})),
+                            int64_t{0}
+                          ),
+                          sexp(
+                            al_sym("load-acq"),
+                            al_sym("i64"),
+                            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{127936})),
+                            int64_t{0}
+                          )
                         ),
                         sexp(
-                          al_sym("load-acq"),
-                          al_sym("i64"),
-                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{127936})),
+                          al_sym("=="),
+                          sexp(
+                            al_sym("load-acq"),
+                            al_sym("i64"),
+                            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{130304})),
+                            int64_t{0}
+                          ),
                           int64_t{0}
                         )
                       ),
                       sexp(
-                        al_sym("store-rel"),
+                        al_sym("xadd"),
                         al_sym("i64"),
                         sexp(al_sym("i64->ptr"), al_sym("w")),
                         int64_t{160},
-                        sexp(
-                          al_sym("+"),
-                          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("w")), int64_t{160}),
-                          int64_t{1}
-                        )
+                        int64_t{1}
                       )
                     )
                   ),

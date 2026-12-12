@@ -2393,6 +2393,7 @@ xa_acr_reactor_uring_repoll_routines() ->
                                         'or',
                                         ['!=', ['load-acq', i64, ['i64->ptr', w], 8], 0],
                                         ['!=', ['load-acq', i64, ['i64->ptr', w], 80], 0],
+                                        ['!=', ['load-acq', i64, ['i64->ptr', ['+', stc, 130304]], 0], 0],
                                         [
                                             '>',
                                             [load, i64, ['i64->ptr', ['+', stc, 128064]], 0],

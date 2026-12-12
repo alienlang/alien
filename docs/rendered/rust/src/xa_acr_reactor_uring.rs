@@ -4261,6 +4261,11 @@ fn xa_acr_reactor_uring_repoll_routines() -> Val {
                                         vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 8], 0],
                                         vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 80], 0],
                                         vec![
+                                            sym("!="),
+                                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("stc"), 130304]], 0],
+                                            0
+                                        ],
+                                        vec![
                                             sym(">"),
                                             vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("stc"), 128064]], 0],
                                             vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("stc"), 128072]], 0]

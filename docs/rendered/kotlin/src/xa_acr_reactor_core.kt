@@ -1783,6 +1783,7 @@ private fun xaAcrReactorCoreRepollRoutines(): Any? {
                                         "or",
                                         listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L),
                                         listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 80L), 0L),
+                                        listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 130304L)), 0L), 0L),
                                         listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "self_act"), 216L), 0L),
                                         listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "self_act"), 192L), 2L)
                                     ),

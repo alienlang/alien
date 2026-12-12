@@ -1010,14 +1010,16 @@ fun xaAcrClPopBottomForm(wSym: Any?, outSym: Any?): Any? {
                                                     "progn",
                                                     listOf(
                                                         "if",
-                                                        listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", wSym), 152L), 0L),
                                                         listOf(
-                                                            "store-rel",
-                                                            "i64",
-                                                            listOf("i64->ptr", wSym),
-                                                            160L,
-                                                            listOf("+", listOf("load", "i64", listOf("i64->ptr", wSym), 160L), 1L)
-                                                        )
+                                                            "and",
+                                                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", wSym), 152L), 0L),
+                                                            listOf(
+                                                                "==",
+                                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "cl_bs", 130304L)), 0L),
+                                                                0L
+                                                            )
+                                                        ),
+                                                        listOf("xadd", "i64", listOf("i64->ptr", wSym), 160L, 1L)
                                                     ),
                                                     listOf("set!", outSym, "cl_a")
                                                 )
@@ -1160,15 +1162,14 @@ fun xaAcrClPopTopForm(wSym: Any?, outSym: Any?): Any? {
                                             listOf(
                                                 "and",
                                                 listOf("==", listOf("+", "cl_tt", 1L), "cl_tb"),
-                                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", wSym), 152L), 0L)
+                                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", wSym), 152L), 0L),
+                                                listOf(
+                                                    "==",
+                                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "cl_ts", 130304L)), 0L),
+                                                    0L
+                                                )
                                             ),
-                                            listOf(
-                                                "store-rel",
-                                                "i64",
-                                                listOf("i64->ptr", wSym),
-                                                160L,
-                                                listOf("+", listOf("load", "i64", listOf("i64->ptr", wSym), 160L), 1L)
-                                            )
+                                            listOf("xadd", "i64", listOf("i64->ptr", wSym), 160L, 1L)
                                         ),
                                         listOf("set!", outSym, "cl_ta"),
                                         listOf("break")
@@ -1289,14 +1290,13 @@ fun xaAcrClDrainOvfUnlockForm(wSym: Any?, tcSym: Any?, actSym: Any?): Any? {
                             listOf("store", "i64", listOf("i64->ptr", wSym), 152L, 0L),
                             listOf(
                                 "if",
-                                listOf("and", listOf("==", "cl_ovf", 1L), listOf("<=", "cl_b", "cl_t")),
                                 listOf(
-                                    "store-rel",
-                                    "i64",
-                                    listOf("i64->ptr", wSym),
-                                    160L,
-                                    listOf("+", listOf("load", "i64", listOf("i64->ptr", wSym), 160L), 1L)
-                                )
+                                    "and",
+                                    listOf("==", "cl_ovf", 1L),
+                                    listOf("<=", "cl_b", "cl_t"),
+                                    listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", tcSym, 130304L)), 0L), 0L)
+                                ),
+                                listOf("xadd", "i64", listOf("i64->ptr", wSym), 160L, 1L)
                             ),
                             listOf("store-rel", "i64", listOf("i64->ptr", wSym), 0L, 0L)
                         ),
@@ -1842,17 +1842,15 @@ fun xaAcrClParkIoHandoffForm(): Any? {
                                         listOf(
                                             "if",
                                             listOf(
-                                                "<=",
-                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 128064L)), 0L),
-                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 127936L)), 0L)
+                                                "and",
+                                                listOf(
+                                                    "<=",
+                                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 128064L)), 0L),
+                                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 127936L)), 0L)
+                                                ),
+                                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 130304L)), 0L), 0L)
                                             ),
-                                            listOf(
-                                                "store-rel",
-                                                "i64",
-                                                listOf("i64->ptr", "w"),
-                                                160L,
-                                                listOf("+", listOf("load", "i64", listOf("i64->ptr", "w"), 160L), 1L)
-                                            )
+                                            listOf("xadd", "i64", listOf("i64->ptr", "w"), 160L, 1L)
                                         )
                                     ),
                                     listOf("if", listOf("==", "nxt", 0L), listOf("store", "i64", listOf("i64->ptr", "w"), 16L, 0L)),

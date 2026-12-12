@@ -1377,6 +1377,7 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                                         "or",
                                         ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0],
                                         ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 80], 0],
+                                        ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "stc", 130304]], 0], 0],
                                         ["!=", ["load-acq", "i64", ["i64->ptr", "self_act"], 216], 0],
                                         ["==", ["load-acq", "i64", ["i64->ptr", "self_act"], 192], 2]
                                     ],

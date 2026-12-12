@@ -640,24 +640,22 @@ pub fn xa_std_scan_str(s: String, idx: i64, n: i64, acc: Vec<Val>, term: i64) ->
     } else {
         acc
     };
-    if ((e + 1) >= n) {
+    if (al_wrap((e + 1)) >= n) {
         if ((e < n) && (al_at(s, e) == term)) {
-            ((e + 1), xa_std_join_rev(acc2))
+            (al_wrap((e + 1)), xa_std_join_rev(acc2))
         } else {
-            (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
+            xa_std_unclosed_token(term)
         }
     } else if (al_at(s, e) == term) {
-        ((e + 1), xa_std_join_rev(acc2))
+        (al_wrap((e + 1)), xa_std_join_rev(acc2))
     } else {
-        xa_std_scan_str_esc(s, e, n, acc2, term)
+        xa_std_scan_str(s, al_wrap((e + 2)), n, cons(xa_std_unesc(string_ref(s, al_wrap((e + 1)))), acc2), term)
     }
 }
 
-/// Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+/// Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 pub fn xa_std_scan_str_esc(s: String, idx: i64, n: i64, acc: Vec<Val>, term: i64) -> (Option<i64>, String) {
-    let nxtch = string_ref(s, (idx + 1));
-    let rep = xa_std_unesc(nxtch);
-    xa_std_scan_str(s, (idx + 2), n, cons(rep, acc), term)
+    xa_std_scan_str(s, al_wrap((idx + 2)), n, cons(xa_std_unesc(string_ref(s, al_wrap((idx + 1)))), acc), term)
 }
 
 /// Slices one delimited token with no temporary chunk list on the common unescaped path.
@@ -670,11 +668,14 @@ pub fn xa_std_read_delimited(s: String, idx: i64, n: i64, term: i64) -> (Option<
     } else if (al_wrap((end + 1)) >= n) {
         xa_std_unclosed_token(term)
     } else {
-        xa_std_scan_str_esc(s, end, n, if (end > idx) {
-            vec![(&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)]
-        } else {
-            None
-        }, term)
+        xa_std_scan_str(s, al_wrap((end + 2)), n, cons(
+            xa_std_unesc(string_ref(s, al_wrap((end + 1)))),
+            if (end > idx) {
+                vec![(&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)]
+            } else {
+                None
+            }
+        ), term)
     }
 }
 
@@ -1011,7 +1012,9 @@ pub fn xa_std_parse_rparen(s: String, idx: i64, n: i64, items: Val, pfx: Val, ki
         let val = xa_std_close_frame(kind, items);
         let parent = head(parents);
         let head_2 = head(parent);
-        xa_std_attach(val, s, idx, n, tail(head_2), tail(parent), head(head_2), tail(parents))
+        let ppfx = tail(parent);
+        let v = (if ppfx.is_none() { val } else { xa_std_wrap_quotes(val, ppfx) });
+        xa_std_parse_loop(s, idx, n, cons(v, tail(head_2)), None, head(head_2), tail(parents))
     }
 }
 
@@ -1021,7 +1024,9 @@ pub fn xa_std_parse_delimited(s: String, idx: i64, n: i64, items: Val, pfx: Val,
     if nidx.is_none() {
         vec![sym("err"), sv]
     } else {
-        xa_std_attach((if (cc == 124) { string_to_symbol(sv) } else { sv }), s, nidx, n, items, pfx, kind, parents)
+        let val = (if (cc == 124) { string_to_symbol(sv) } else { sv });
+        let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(val, pfx) });
+        xa_std_parse_loop(s, nidx, n, cons(v, items), None, kind, parents)
     }
 }
 
