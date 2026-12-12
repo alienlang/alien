@@ -390,13 +390,21 @@
                      (wlo i64) (whi i64) (wcnt i64) (wbuf f64-vec) (rh i64) (rl i64)
                      (i i64) (badw i64) (bad i64) (hits i64))
 
+  ;; Packs chunk exit state into a 5-tuple so h.arena.exit promotes all surviving buffers cleanly without IPA-ret splitting.
+  (def- save-nuts-chunk ((cur Phase) (eps f64) (metric f64-vec) (smet f64-vec) (avg Average)
+                         (wlo i64) (whi i64) (wcnt i64) (wbuf f64-vec) (rh i64) (rl i64)
+                         (i i64) (badw i64) (bad i64) (hits i64) (out f64-vec))
+      -> (tuple ChunkState f64-vec i64 i64 i64)
+    (vec (make-ChunkState cur eps metric smet avg wlo whi wcnt wbuf rh rl i badw bad hits)
+         out i badw bad))
+
   ;; Runs up to `stop` draws inside one thread-local arena, writing post-warmup draws into chunk-local out.
   (def- sample-chunk! ((target b/GaussianTarget) (cur Phase) (eps f64) (metric f64-vec) (smet f64-vec) (avg Average)
                        (wlo i64) (whi i64) (wstop i64) (wcnt i64) (wbuf !f64-vec)
                        (rh i64) (rl i64) (i i64) (stop i64) (warm i64) (base-d i64) (depth i64) (ta f64)
-                       (badw i64) (bad i64) (hits i64) (out !f64-vec)) -> (pair ChunkState f64-vec)
+                       (badw i64) (bad i64) (hits i64) (out !f64-vec)) -> (tuple ChunkState f64-vec i64 i64 i64)
     (if (fx>= i stop)
-      (cons (make-ChunkState cur eps metric smet avg wlo whi wcnt wbuf rh rl i badw bad hits) out)
+      (save-nuts-chunk cur eps metric smet avg wlo whi wcnt wbuf rh rl i badw bad hits out)
       (bind ((mv Move) (rh1 i64) (rl1 i64))
         (move target cur metric smet eps depth rh rl)
         (let* ((p (move-pick mv)) (div (if (move-diverged mv) 1 0)) (j (fx+ i 1)) (n (f64-vec-len metric)))
@@ -433,14 +441,16 @@
                (base-d (if (fx> i warm) i warm))
                (n (f64-vec-len (chunkstate-metric st)))
                (nd (if (fx> stop base-d) (fx- stop base-d) 0))
+               (cur0 (chunkstate-cur st)) (eps0 (chunkstate-eps st)) (met0 (chunkstate-metric st))
+               (smet0 (chunkstate-smet st)) (avg0 (chunkstate-avg st)) (wlo0 (chunkstate-wlo st))
+               (whi0 (chunkstate-whi st)) (wcnt0 (chunkstate-wcnt st)) (wbuf0 (chunkstate-wbuf st))
+               (rh0 (chunkstate-rh st)) (rl0 (chunkstate-rl st))
+               (badw0 (chunkstate-badw st)) (bad0 (chunkstate-bad st)) (hits0 (chunkstate-hits st))
                (res (with-arena
-                      (sample-chunk! target (chunkstate-cur st) (chunkstate-eps st) (chunkstate-metric st)
-                        (chunkstate-smet st) (chunkstate-avg st) (chunkstate-wlo st) (chunkstate-whi st)
-                        wstop (chunkstate-wcnt st) (f64-vec-scale (chunkstate-wbuf st) 1.0)
-                        (chunkstate-rh st) (chunkstate-rl st) i stop warm base-d depth ta
-                        (chunkstate-badw st) (chunkstate-bad st) (chunkstate-hits st)
-                        (f64-vec-make (fx* n nd) 0.0))))
-               (st1 (car res)) (draws (cdr res))
+                      (sample-chunk! target cur0 eps0 met0 smet0 avg0 wlo0 whi0
+                        wstop wcnt0 (f64-vec-scale wbuf0 1.0) rh0 rl0 i stop warm base-d depth ta
+                        badw0 bad0 hits0 (f64-vec-make (fx* n nd) 0.0))))
+               (st1 (at res 0)) (draws (at res 1))
                ((out1 !f64-vec) (if (fx= nd 0) out (b/store! draws (fx* (fx- base-d warm) n) out))))
           (sample! target st1 wstop warm end depth ta out1)))))
 

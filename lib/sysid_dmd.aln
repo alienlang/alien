@@ -161,10 +161,10 @@
           op oq (fx+ i 1) len0 tv))))
 
   ;; Zero-allocation 6-int-arg cyclic one-sided Jacobi SVD (0 TLS spills, 0 heap allocs per rotation).
-  ;; Packs dims = rows | (n << 16); state = q | (p << 12) | (sw << 24) | (rot << 36).
+  ;; Packs dims = rows | (n << 28) (supports rows up to 2^28-1); state = q | (p << 12) | (sw << 24) | (rot << 36).
   (def- jacobi-flat ((wm !f64-vec) (vm !f64-vec) (norms !f64-vec) (rn !f64-vec)
                      (dims i64) (st i64)) -> (tuple f64-vec f64-vec f64-vec)
-    (let* ((rows (fxand dims 65535)) (n (fxshr dims 16))
+    (let* ((rows (fxand dims 268435455)) (n (fxshr dims 28))
            (q (fxand st 4095)) (p (fxand (fxshr st 12) 4095))
            (sw (fxand (fxshr st 24) 4095)) (rot (fxshr st 36)))
       (if (fx>= q n)
@@ -334,7 +334,7 @@
            ((nm0 !f64-vec) (f64-vec-scale (car nr0) 1.0))
            ((rn0 !f64-vec) (f64-vec-scale (cdr nr0) 1.0))
            (conv (if (fx<= n 1) (vec wm0 vm0 rn0)
-                   (jacobi-flat wm0 vm0 nm0 rn0 (fx+ rows (fxshl n 16)) 1)))
+                   (jacobi-flat wm0 vm0 nm0 rn0 (fxor rows (fxshl n 28)) 1)))
            (wm (at conv 0)) (vm (at conv 1))
            (sp (sort-perm! (f64-vec-scale (at conv 2) 1.0) (init-perm! (i64-vec-make n 0) 0 n) 0 n))
            (s (car sp)) (perm (cdr sp))
@@ -467,11 +467,9 @@
           (and (or (f64= v 0.0) (and (not (f64< v 1.0e-60)) (not (f64> v 1.0e+60))))
                (peaks-in-range? d (fx+ j 1) rows cols by-row bounded))))))
 
-  ;; True when pre-reduction of the prescaled matrix as requires column-scaled QR fallback.
+  ;; True when any nonzero column (or row when wide) lies outside [1e-60, 1e60], requiring scaled SVD fallback.
   (def- scaled-qr? ((d f64-vec) (rows i64) (cols i64) (bounded bool)) -> bool
-    (let ((wide (fx< rows cols)))
-      (and (fx> (if wide cols rows) (fxshl (if wide rows cols) 1))
-           (not (peaks-in-range? d 0 rows cols wide bounded)))))
+    (not (peaks-in-range? d 0 rows cols (fx< rows cols) bounded)))
 
   ;; Lean factors of the prescaled matrix d (transposed first when wide), still at the prescaled magnitude.
   (def- lean-scaled ((d f64-vec) (rows i64) (cols i64)) -> LeanSvd
