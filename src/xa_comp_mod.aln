@@ -187,11 +187,16 @@
            pend
            t))))
 
-;; `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
-;; `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+;; Re-attach slot 10 (`acr-preempt`) and slot 11 (`fp-contract=fast`) from `cf` onto `ncf`, keeping defaults byte-identical.
 (def xa-cflags-keep11 (ncf cf)
-  (let ((k (xa-nth-safe 11 cf)))
-    (if (null k) ncf (xa-xao-cflags-put11 ncf 0 k nil))))
+  (let* ((a10 (xa-nth-safe 10 cf))
+         (ncf1 (if (and (not (null a10)) (null (xa-nth-safe 10 ncf)))
+                 (list (xa-nth-safe 0 ncf) (xa-nth-safe 1 ncf) (xa-nth-safe 2 ncf) (xa-nth-safe 3 ncf)
+                       (xa-nth-safe 4 ncf) (xa-nth-safe 5 ncf) (xa-nth-safe 6 ncf) (xa-nth-safe 7 ncf)
+                       (xa-nth-safe 8 ncf) (xa-nth-safe 9 ncf) a10)
+                 ncf))
+         (k (xa-nth-safe 11 cf)))
+    (if (null k) ncf1 (xa-xao-cflags-put11 ncf1 0 k nil))))
 
 ;; Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 (def xa-cmod-no-typecheck-p (mod)
