@@ -1357,6 +1357,7 @@
     (em-fields cx md m (emit-order (enccx-det cx) m) kids sb))
 
   ;; Field loop of the emit pass; kids holds the remaining nested message trees in emission order.
+  ;; Fast-paths scalar fields (kind != 11) without calling msg-count or drop-kids.
   (def- em-fields ((cx EncCx) (md PbMsgDef) (m PbMsg) (nums (list EmitStep)) (kids (list SzT)) (sb !strbuf)) -> !strbuf
     (if (null nums)
       (em-unknown (reverse (pbmsg-unknown m)) sb)
@@ -1364,7 +1365,8 @@
         (let ((fd (field-at md num)))
           (if (or (null fd) (null sl))
             (em-fields cx md m (cdr nums) kids sb)
-            (em-fields cx md m (cdr nums) (drop-kids kids (msg-count fd sl)) (em-field cx fd sl kids sb)))))))
+            (let ((next-kids (if (fx= (pbfielddef-kind fd) 11) (drop-kids kids (msg-count fd sl)) kids)))
+              (em-fields cx md m (cdr nums) next-kids (em-field cx fd sl kids sb))))))))
 
   ;; Number of nested message trees one set field contributes.
   (def- msg-count ((fd PbFieldDef) (sl PbSlot)) -> i64
