@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 154 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2386,8 +2386,9 @@ def xa_be_x64_leaf_r11_dead_wl(wl, r, tails, seen):
 def xa_be_x64_leaf_r11_dead_p(xs, r, tails, seen):
     return xa_be_x64_leaf_r11_dead_wl([xs], r, tails, seen)
 
-# Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
-def xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, ret_ty, win64_p, td):
+# Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+# When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
+def xa_be_x64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, ret_ty, win64_p, td, untag_p):
     ra_tgt = (xa_be_x64_leaf_ra_tgt_win64() if al_truthy(win64_p) else xa_be_x64_leaf_ra_tgt_sysv())
     fm = map_put({}, xa_air_fn_name(lfn), [flbl, ""])
     cr = xa_be_x64_compile_fn_ra_sv_td_nhr(
@@ -2417,10 +2418,18 @@ def xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, ret_ty, win64_p, td):
                 flbl,
                 (".Lleaf_" + c_sym),
                 (".Llf_" + (c_sym + "_")),
-                xa_be_x64_leaf_fix_regs_td(params, ([1, 2, 8, 9] if al_truthy(win64_p) else [7, 6, 2, 1, 8, 9]), 0, None),
+                (
+                    None
+                    if al_truthy(untag_p)
+                    else xa_be_x64_leaf_fix_regs_td(params, ([1, 2, 8, 9] if al_truthy(win64_p) else [7, 6, 2, 1, 8, 9]), 0, None)
+                ),
                 ret_ty,
                 win64_p
             )
+
+# Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+def xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, ret_ty, win64_p, td):
+    return xa_be_x64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, ret_ty, win64_p, td, None)
 
 # AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15).
 def xa_be_a64_leaf_ra_tgt():
@@ -2501,8 +2510,9 @@ def xa_be_a64_leaf_ra_tgt():
         ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
     )
 
-# Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
-def xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt):
+# Compile an unboxed or untagged AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+# When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `tst xN, #7`).
+def xa_be_a64_leaf_compile_clone_opts(lfn, flbl, c_sym, ps, rt, untag_p):
     fm = map_put({}, xa_air_fn_name(lfn), [flbl, ""])
     cr = xa_be_a64_compile_fn_with_tgt_sv_nhr(
         lfn,
@@ -2529,11 +2539,15 @@ def xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt):
                 ir,
                 flbl,
                 c_sym,
-                xa_be_a64_leaf_fix_regs(ps, 0, None),
+                (None if al_truthy(untag_p) else xa_be_a64_leaf_fix_regs(ps, 0, None)),
                 head(rc),
                 tail(rc),
                 rt
             )
+
+# Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+def xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt):
+    return xa_be_a64_leaf_compile_clone_opts(lfn, flbl, c_sym, ps, rt, None)
 
 # True when every FFI parameter in `params` is a 61-bit range-checked `i64`/`int`.
 # local
@@ -2736,21 +2750,20 @@ def xa_be_leaf_ut_cmp_bound(cn, want_t, fdef, p_al):
             rx = xa_be_leaf_ut_root(xa_air_v_op_arg1(nth(0, as_)), fdef, p_al, 12)
             if ((q is None) or (q < -1000000000) or (q > 1000000000)):
                 return None
+            elif ((al_truthy(want_t) and al_equal(op, "l.lt")) or
+                ((not al_truthy(want_t)) and al_equal(op, "l.ge"))):
+                return [rx, sym("hi"), (q - 1)]
+            elif ((al_truthy(want_t) and al_equal(op, "l.le")) or
+                ((not al_truthy(want_t)) and al_equal(op, "l.gt"))):
+                return [rx, sym("hi"), q]
+            elif ((al_truthy(want_t) and al_equal(op, "l.gt")) or
+                ((not al_truthy(want_t)) and al_equal(op, "l.le"))):
+                return [rx, sym("lo"), (q + 1)]
+            elif ((al_truthy(want_t) and al_equal(op, "l.ge")) or
+                ((not al_truthy(want_t)) and al_equal(op, "l.lt"))):
+                return [rx, sym("lo"), q]
             else:
-                if ((al_truthy(want_t) and al_equal(op, "l.lt")) or
-                    ((not al_truthy(want_t)) and al_equal(op, "l.ge"))):
-                    return [rx, sym("hi"), (q - 1)]
-                elif ((al_truthy(want_t) and al_equal(op, "l.le")) or
-                    ((not al_truthy(want_t)) and al_equal(op, "l.gt"))):
-                    return [rx, sym("hi"), q]
-                elif ((al_truthy(want_t) and al_equal(op, "l.gt")) or
-                    ((not al_truthy(want_t)) and al_equal(op, "l.le"))):
-                    return [rx, sym("lo"), (q + 1)]
-                elif ((al_truthy(want_t) and al_equal(op, "l.ge")) or
-                    ((not al_truthy(want_t)) and al_equal(op, "l.lt"))):
-                    return [rx, sym("lo"), q]
-                else:
-                    return None
+                return None
 
 # Evaluate interval `[lo, hi]` for single-block pure linear DAG rooted at `root-v` with `rx in [xlo, xhi]`.
 # Verifies every node has zero uses outside the DAG + `root-v` and stays in `[-10^15, 10^15]`. Returns node-map or nil.
@@ -3579,7 +3592,7 @@ def xa_be_x64_leaf_untag_clone_try(d, flbl, idx, td):
         if (lfn is None):
             return None
         else:
-            return xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, "void", None, td)
+            return xa_be_x64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, "void", None, td, True)
     else:
         return None
 
@@ -3596,7 +3609,7 @@ def xa_be_a64_leaf_untag_clone_try(d, flbl, idx):
         if (lfn is None):
             return None
         else:
-            return xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, params, "void")
+            return xa_be_a64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, "void", True)
     else:
         return None
 
