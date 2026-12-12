@@ -252,9 +252,27 @@
         ((r/Ok res) (and (= (mc/mincostresult-flow res) 1) (> (mc/mincostresult-cost res) 0)))
         ((r/Err _) nil)))))
 
+;; Fills a deterministic n x n f64 cost matrix for O(1)-stack Jonker-Volgenant regression testing.
+(def- fill-jvf-cost ((v !f64-vec) (i i64) (j i64) (n i64)) -> f64-vec
+  (cond
+    ((fx>= i n) v)
+    ((fx>= j n) (fill-jvf-cost v (fx+ i 1) 0 n))
+    (t (let* ((k (fx+ (fx* i n) j))
+              (c (f64 (fx+ 1 (fxmod (fx+ (fx* (fx+ i 1) 37) (fx* (fx+ j 1) 17)) 1000)))))
+         (fill-jvf-cost (f64-vec-set v k c) i (fx+ j 1) n)))))
+
+;; Verifies 250x250 f64 linear assignment completes cleanly in O(1) Wasm32 --wasm-no-tail-call stack.
+(def- test-jvf-deep () -> bool
+  (let* ((n 250) (cost (fill-jvf-cost (f64-vec-make (fx* n n) 0.0) 0 0 n)))
+    (match (nm/netflow-linear-assignment-f64 cost n n nil (nf/netflow-default-limits))
+      ((r/Ok res) (and (f64= (nm/assignmentf64result-total-cost res) 8500.0)
+                       (nm/netflow-verify-assignment-f64 res cost n n nil)))
+      ((r/Err _) nil))))
+
 ;; Pure entry point: any raise or failed category aborts with diagnostic.
 (def main () -> str
   (cond
     ((not (test-sw-dense)) "FAIL test-sw-dense")
     ((not (test-mc-chain)) "FAIL test-mc-chain")
+    ((not (test-jvf-deep)) "FAIL test-jvf-deep")
     (t (fuzz-loop 0 2463534242 (build-fix)))))
