@@ -455,6 +455,31 @@
             (f64= (f64-vec-ref y 4) 0.0) (f64= (f64-vec-ref y 5) 0.0)
             (f64= (f64-vec-ref y 6) 0.0) (f64= (f64-vec-ref y 7) 0.0))))))
 
+;; Builds n-sample test signal and ns scales for Radix-4 Morlet CWT stack-safety regression.
+(def- mk-cwt-vec ((v !f64-vec) (i i64) (n i64) (step f64) (base f64)) -> f64-vec
+  (if (fx>= i n) v (mk-cwt-vec (f64-vec-set v i (f64+ base (f64* (f64 i) step))) (fx+ i 1) n step base)))
+
+;; Verifies Morlet CWT (512-sample fallback AND 1024-sample Radix-4 AVX2 x 48 scales) stays stack-safe on Wasm32 --wasm-no-tail-call.
+(def- check-cwt-r4-stack-safe () -> bool
+  (let* ((sig512 (mk-cwt-vec (f64-vec-make 512 0.0) 0 512 0.001 1.0))
+         (sig1024 (mk-cwt-vec (f64-vec-make 1024 0.0) 0 1024 0.001 1.0))
+         (sc (mk-cwt-vec (f64-vec-make 48 0.0) 0 48 0.5 2.0)))
+    (and
+      (match (w2/cwt-morlet sig512 sc 6.0)
+        ((res/Err _) nil)
+        ((res/Ok cw)
+         (and (= (w2/cwtcomplex-scales cw) 48)
+              (= (w2/cwtcomplex-n cw) 512)
+              (wf/wavelet-vec-finite? (w2/cwtcomplex-re cw))
+              (wf/wavelet-vec-finite? (w2/cwtcomplex-im cw)))))
+      (match (w2/cwt-morlet sig1024 sc 6.0)
+        ((res/Err _) nil)
+        ((res/Ok cw)
+         (and (= (w2/cwtcomplex-scales cw) 48)
+              (= (w2/cwtcomplex-n cw) 1024)
+              (wf/wavelet-vec-finite? (w2/cwtcomplex-re cw))
+              (wf/wavelet-vec-finite? (w2/cwtcomplex-im cw))))))))
+
 ;; Full hostile + wide-int + 56,000-trial fuzz entry point (--strict-types --caps none).
 (def main () -> str
   (assert! (check-wide-ints) "wide ints")
@@ -462,6 +487,7 @@
   (assert! (check-low-hardening) "low hardening")
   (assert! (check-subnormal-bayesshrink) "subnormal bayesshrink")
   (assert! (check-cwt-slabs) "cwt slabs")
+  (assert! (check-cwt-r4-stack-safe) "cwt r4 stack safe")
   (let ((n (fuzz-loop 0 56000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
 
@@ -472,5 +498,6 @@
   (assert! (check-low-hardening) "low hardening")
   (assert! (check-subnormal-bayesshrink) "subnormal bayesshrink")
   (assert! (check-cwt-slabs) "cwt slabs")
+  (assert! (check-cwt-r4-stack-safe) "cwt r4 stack safe")
   (let ((n (fuzz-loop 0 2000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
