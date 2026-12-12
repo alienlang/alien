@@ -275,24 +275,114 @@
       ((NEmpty) t)
       (_ nil)))
 
-  ;; Parses alternatives separated by '|' up to ')' or the end; inline flags carry into later alternatives.
+  ;; Open-group stack frame for O(1)-stack iterative regex parsing on Wasm32 --wasm-no-tail-call.
+  (struct PFrame (alts (list Node)) (cat (list Node)) (open i64) (fl i64) (depth i64) (g i64))
+
+  ;; Flags fl with the on bits set and the off bits cleared.
+  (def- apply-flags ((fl i64) (on i64) (off i64)) -> i64
+    (fxand (fxor fl on) (fxxor 7 off)))
+
+  ;; Scans inline/scoped flag letters from offset j: returns (values kind next-pos new-fl err-msg) where
+  ;; kind 0 = error, 1 = inline flag ended by ')', 2 = scoped flag group ended by ':'.
+  (def- scan-flags ((s str) (fl i64) (open i64) (j i64) (on i64) (off i64) (neg bool)) -> (values i64 i64 i64 str)
+    (if (fx>= j (len s))
+      (values 0 j 0 (cat "regex: missing ), unterminated group at offset " (str open)))
+      (let* ((c (byte s j))
+             (bit (flag-bit c)))
+        (cond
+          ((and (fx> bit 0) neg) (scan-flags s fl open (fx+ j 1) on (fxor off bit) neg))
+          ((fx> bit 0) (scan-flags s fl open (fx+ j 1) (fxor on bit) off neg))
+          ((and (fx= c 45) (not neg)) (scan-flags s fl open (fx+ j 1) on off t))
+          ((and (or (fx= c 41) (fx= c 58)) (or (and (fx= on 0) (fx= off 0)) (and neg (fx= off 0))))
+           (values 0 j 0 (cat "regex: missing flag at offset " (str j))))
+          ((fx> (fxand on off) 0) (values 0 j 0 (cat "regex: flag turned on and off at offset " (str j))))
+          ((fx= c 41) (values 1 (fx+ j 1) (apply-flags fl on off) ""))
+          ((fx= c 58) (values 2 (fx+ j 1) (apply-flags fl on off) ""))
+          (t (values 0 j 0 (cat "regex: unknown flag or group syntax at offset " (str j))))))))
+
+  ;; Parses one non-group leaf atom at st's offset (never '(', '|', or ')').
+  (def- p-leaf-atom ((s str) (st Ps)) -> Pr
+    (let* ((i (ps-pos st))
+           (c (byte s i))
+           (fl (ps-fl st))
+           (st1 (ps-with-pos st (fx+ i 1))))
+      (cond
+        ((fx= c 91) (p-class s st1 i))
+        ((fx= c 46) (POk (NSet (if (fl-s fl) (set-all) (set-dot))) st1 t))
+        ((fx= c 94) (POk (NAssert (if (fl-m fl) 3 1)) st1 nil))
+        ((fx= c 36) (POk (NAssert (if (fl-m fl) 4 2)) st1 nil))
+        ((fx= c 92) (p-escape s st i))
+        ((or (fx= c 42) (fx= c 43) (fx= c 63)) (perr-at "nothing to repeat" i))
+        ((fx= c 123) (perr-at "nothing to repeat or unescaped { (escape a literal { as \\{)" i))
+        (t (POk (lit-node c fl) st1 t)))))
+
+  ;; Opens a '(' or '(?' group at offset open, returning (values kind next-st grp-num err-msg):
+  ;; kind 0 = error, 1 = inline flag (no frame pushed), 2 = push group frame with group number grp-num (0 for non-capturing).
+  (def- open-group ((s str) (st Ps) (open i64)) -> (values i64 Ps i64 str)
+    (let ((j (fx+ open 1)) (n (len s)))
+      (cond
+        ((fx>= (ps-depth st) (max-depth))
+         (values 0 st 0 (cat "regex: groups nested deeper than " (str (max-depth)) " at offset " (str open))))
+        ((and (fx< j n) (fx= (byte s j) 63))
+         (let ((k (fx+ open 2)))
+           (if (fx>= k n)
+             (values 0 st 0 (cat "regex: unexpected end of pattern at offset " (str k)))
+             (let ((c (byte s k)) (c2 (if (fx< (fx+ k 1) n) (byte s (fx+ k 1)) -1)))
+               (cond
+                 ((fx= c 58) (values 2 (make-ps (fx+ k 1) (ps-ng st) (ps-fl st) (fx+ (ps-depth st) 1)) 0 ""))
+                 ((or (fx= c 61) (fx= c 33) (and (fx= c 60) (or (fx= c2 61) (fx= c2 33))))
+                  (values 0 st 0 (cat "regex: lookaround assertions are not supported at offset " (str open))))
+                 ((or (fx= c 60) (fx= c 80) (fx= c 39))
+                  (values 0 st 0 (cat "regex: named groups are not supported at offset " (str open))))
+                 (t (bind ((fk i64) (nx i64) (nfl i64) (err str)) (scan-flags s (ps-fl st) open k 0 0 nil)
+                      (cond
+                        ((fx= fk 0) (values 0 st 0 err))
+                        ((fx= fk 1) (values 1 (make-ps nx (ps-ng st) nfl (ps-depth st)) 0 ""))
+                        (t (values 2 (make-ps nx (ps-ng st) nfl (fx+ (ps-depth st) 1)) 0 ""))))))))))
+        ((fx>= (ps-ng st) (max-groups))
+         (values 0 st 0 (cat "regex: more than " (str (max-groups)) " capture groups at offset " (str open))))
+        (t (let ((g (fx+ (ps-ng st) 1)))
+             (values 2 (make-ps j g (ps-fl st) (fx+ (ps-depth st) 1)) g ""))))))
+
+  ;; Single O(1)-stack iterative parser for regex alternations, concatenations, groups, and quantifiers.
+  (def- parse-loop ((s str) (st Ps) (alts (list Node)) (cat (list Node)) (stk (list PFrame))) -> Pr
+    (let ((i (ps-pos st)) (n (len s)))
+      (if (fx>= i n)
+        (if (null stk)
+          (POk (mk-alt (reverse (cons (mk-cat (reverse cat)) alts))) st t)
+          (perr-at "missing ), unterminated group" (pframe-open (car stk))))
+        (let ((c (byte s i)))
+          (cond
+            ((fx= c 124)
+             (parse-loop s (ps-with-pos st (fx+ i 1)) (cons (mk-cat (reverse cat)) alts) nil stk))
+            ((fx= c 41)
+             (if (null stk)
+               (POk (mk-alt (reverse (cons (mk-cat (reverse cat)) alts))) st t)
+               (let* ((fr (car stk))
+                      (body (mk-alt (reverse (cons (mk-cat (reverse cat)) alts))))
+                      (g (pframe-g fr))
+                      (nd (if (fx> g 0) (NGroup g body) body))
+                      (st1 (make-ps (fx+ i 1) (ps-ng st) (pframe-fl fr) (pframe-depth fr))))
+                 (p-let (nd2 st2 _r) (p-quant s nd st1 t)
+                   (parse-loop s st2 (pframe-alts fr)
+                               (if (empty-node-p nd2) (pframe-cat fr) (cons nd2 (pframe-cat fr)))
+                               (cdr stk))))))
+            ((fx= c 40)
+             (bind ((kind i64) (st1 Ps) (g i64) (err str)) (open-group s st i)
+               (cond
+                 ((fx= kind 0) (PErr err))
+                 ((fx= kind 1)
+                  (p-let (_nd st2 _r) (p-quant s (NEmpty) st1 nil)
+                    (parse-loop s st2 alts cat stk)))
+                 (t (parse-loop s st1 nil nil (cons (make-pframe alts cat i (ps-fl st) (ps-depth st) g) stk))))))
+            (t
+             (p-let (nd1 st1 rep-ok) (p-leaf-atom s st)
+               (p-let (nd2 st2 _r) (p-quant s nd1 st1 rep-ok)
+                 (parse-loop s st2 alts (if (empty-node-p nd2) cat (cons nd2 cat)) stk)))))))))
+
+  ;; Parses alternatives separated by '|' up to ')' or the end in O(1) call stack.
   (def- p-alt ((s str) (st Ps) (acc (list Node))) -> Pr
-    (p-let (nd st1 _r) (p-cat s st nil)
-      (let ((i (ps-pos st1)))
-        (if (and (fx< i (len s)) (fx= (byte s i) 124))
-          (p-alt s (ps-with-pos st1 (fx+ i 1)) (cons nd acc))
-          (POk (mk-alt (reverse (cons nd acc))) st1 t)))))
-
-  ;; Parses repeated atoms up to '|', ')' or the end.
-  (def- p-cat ((s str) (st Ps) (acc (list Node))) -> Pr
-    (let ((i (ps-pos st)))
-      (if (or (fx>= i (len s)) (fx= (byte s i) 124) (fx= (byte s i) 41))
-        (POk (mk-cat (reverse acc)) st t)
-        (p-let (nd st1 _r) (p-rep s st) (p-cat s st1 (if (empty-node-p nd) acc (cons nd acc)))))))
-
-  ;; Parses one atom and its quantifier, if any.
-  (def- p-rep ((s str) (st Ps)) -> Pr
-    (p-let (nd st1 rep-ok) (p-atom s st) (p-quant s nd st1 rep-ok)))
+    (parse-loop s st acc nil nil))
 
   ;; True when byte c starts a quantifier.
   (def- quant-byte-p ((c i64)) -> bool
@@ -357,81 +447,6 @@
        (perr-at (cat "repetition count above " (str (max-repeat))) qpos))
       ((and (fx>= hi 0) (fx> lo hi)) (perr-at "min repeat greater than max repeat" qpos))
       (t (q-apply s nd st rep-ok lo hi j qpos))))
-
-  ;; Parses one atom at the state's offset (never at '|' or ')').
-  (def- p-atom ((s str) (st Ps)) -> Pr
-    (let* ((i (ps-pos st))
-           (c (byte s i))
-           (fl (ps-fl st))
-           (st1 (ps-with-pos st (fx+ i 1))))
-      (cond
-        ((fx= c 40) (p-group s st i))
-        ((fx= c 91) (p-class s st1 i))
-        ((fx= c 46) (POk (NSet (if (fl-s fl) (set-all) (set-dot))) st1 t))
-        ((fx= c 94) (POk (NAssert (if (fl-m fl) 3 1)) st1 nil))
-        ((fx= c 36) (POk (NAssert (if (fl-m fl) 4 2)) st1 nil))
-        ((fx= c 92) (p-escape s st i))
-        ((or (fx= c 42) (fx= c 43) (fx= c 63)) (perr-at "nothing to repeat" i))
-        ((fx= c 123) (perr-at "nothing to repeat or unescaped { (escape a literal { as \\{)" i))
-        (t (POk (lit-node c fl) st1 t)))))
-
-  ;; Parses a group whose '(' is at offset open.
-  (def- p-group ((s str) (st Ps) (open i64)) -> Pr
-    (let ((j (fx+ open 1)))
-      (cond
-        ((fx>= (ps-depth st) (max-depth)) (perr-at (cat "groups nested deeper than " (str (max-depth))) open))
-        ((and (fx< j (len s)) (fx= (byte s j) 63)) (p-ext s st open))
-        ((fx>= (ps-ng st) (max-groups)) (perr-at (cat "more than " (str (max-groups)) " capture groups") open))
-        (t
-         (let ((g (fx+ (ps-ng st) 1)))
-           (p-body s (make-ps j g (ps-fl st) (fx+ (ps-depth st) 1)) open (ps-fl st) (ps-depth st) g))))))
-
-  ;; Parses a group body up to its ')', restoring the outer flags and depth; g > 0 wraps a capture group.
-  (def- p-body ((s str) (st Ps) (open i64) (fl i64) (depth i64) (g i64)) -> Pr
-    (p-let (nd st1 _r) (p-alt s st nil)
-      (let ((i (ps-pos st1)))
-        (if (and (fx< i (len s)) (fx= (byte s i) 41))
-          (POk (if (fx> g 0) (NGroup g nd) nd) (make-ps (fx+ i 1) (ps-ng st1) fl depth) t)
-          (perr-at "missing ), unterminated group" open)))))
-
-  ;; Parses a '(?' extension group: non-capturing, scoped or inline flags; rejects lookaround and named groups.
-  (def- p-ext ((s str) (st Ps) (open i64)) -> Pr
-    (let* ((n (len s))
-           (j (fx+ open 2)))
-      (if (fx>= j n)
-        (perr-at "unexpected end of pattern" j)
-        (let ((c (byte s j))
-              (c2 (if (fx< (fx+ j 1) n) (byte s (fx+ j 1)) -1)))
-          (cond
-            ((fx= c 58)
-             (p-body s (make-ps (fx+ j 1) (ps-ng st) (ps-fl st) (fx+ (ps-depth st) 1)) open (ps-fl st) (ps-depth st) 0))
-            ((or (fx= c 61) (fx= c 33) (and (fx= c 60) (or (fx= c2 61) (fx= c2 33))))
-             (perr-at "lookaround assertions are not supported" open))
-            ((or (fx= c 60) (fx= c 80) (fx= c 39)) (perr-at "named groups are not supported" open))
-            (t (p-flags s st open j 0 0 nil)))))))
-
-  ;; Flags fl with the on bits set and the off bits cleared.
-  (def- apply-flags ((fl i64) (on i64) (off i64)) -> i64
-    (fxand (fxor fl on) (fxxor 7 off)))
-
-  ;; Parses inline flags from offset j: ')' sets them for the rest of the group, ':' scopes them to a new group.
-  (def- p-flags ((s str) (st Ps) (open i64) (j i64) (on i64) (off i64) (neg bool)) -> Pr
-    (if (fx>= j (len s))
-      (perr-at "missing ), unterminated group" open)
-      (let* ((c (byte s j))
-             (bit (flag-bit c)))
-        (cond
-          ((and (fx> bit 0) neg) (p-flags s st open (fx+ j 1) on (fxor off bit) neg))
-          ((fx> bit 0) (p-flags s st open (fx+ j 1) (fxor on bit) off neg))
-          ((and (fx= c 45) (not neg)) (p-flags s st open (fx+ j 1) on off t))
-          ((and (or (fx= c 41) (fx= c 58)) (or (and (fx= on 0) (fx= off 0)) (and neg (fx= off 0))))
-           (perr-at "missing flag" j))
-          ((fx> (fxand on off) 0) (perr-at "flag turned on and off" j))
-          ((fx= c 41) (POk (NEmpty) (make-ps (fx+ j 1) (ps-ng st) (apply-flags (ps-fl st) on off) (ps-depth st)) nil))
-          ((fx= c 58)
-           (p-body s (make-ps (fx+ j 1) (ps-ng st) (apply-flags (ps-fl st) on off) (fx+ (ps-depth st) 1)) open
-                   (ps-fl st) (ps-depth st) 0))
-          (t (perr-at "unknown flag or group syntax" j))))))
 
   ;; Parses an escape outside a class whose backslash is at offset i.
   (def- p-escape ((s str) (st Ps) (i i64)) -> Pr
@@ -537,51 +552,78 @@
   ;; NFA compiler
   ;; ---------------------------------------------------------------------------
 
+  ;; Continuation frame for O(1)-stack nullability checks.
+  (data NullK (NKAll (xs (list Node))) (NKAny (xs (list Node))))
+
+  ;; Evaluates nullability of nd with explicit continuation stack stk in strictly O(1) call stack.
+  (def- nullable-work ((has-res bool) (res bool) (nd Node) (stk (list NullK))) -> bool
+    (if has-res
+      (if (null stk)
+        res
+        (let ((rest (cdr stk)))
+          (match (car stk)
+            ((NKAll xs)
+             (cond ((not res) (nullable-work t nil nd rest))
+                   ((null xs) (nullable-work t t nd rest))
+                   (t (nullable-work nil nil (car xs) (cons (NKAll (cdr xs)) rest)))))
+            ((NKAny xs)
+             (cond (res (nullable-work t t nd rest))
+                   ((null xs) (nullable-work t nil nd rest))
+                   (t (nullable-work nil nil (car xs) (cons (NKAny (cdr xs)) rest))))))))
+      (match nd
+        ((NEmpty) (nullable-work t t nd stk))
+        ((NLit _b) (nullable-work t nil nd stk))
+        ((NSet _bits) (nullable-work t nil nd stk))
+        ((NAssert _k) (nullable-work t t nd stk))
+        ((NGroup _g x) (nullable-work nil nil x stk))
+        ((NRep x lo _hi _greedy) (if (fx= lo 0) (nullable-work t t nd stk) (nullable-work nil nil x stk)))
+        ((NCat xs) (if (null xs) (nullable-work t t nd stk) (nullable-work nil nil (car xs) (cons (NKAll (cdr xs)) stk))))
+        ((NAlt xs) (if (null xs) (nullable-work t nil nd stk) (nullable-work nil nil (car xs) (cons (NKAny (cdr xs)) stk)))))))
+
   ;; True when nd can match without consuming input (assertions count as passable).
   (def- nullable ((nd Node)) -> bool
-    (match nd
-      ((NEmpty) t)
-      ((NLit _b) nil)
-      ((NSet _bits) nil)
-      ((NAssert _k) t)
-      ((NCat xs) (all-nullable xs))
-      ((NAlt xs) (any-nullable xs))
-      ((NGroup _g x) (nullable x))
-      ((NRep x lo _hi _greedy) (or (fx= lo 0) (nullable x)))))
-
-  ;; True when every node of xs is nullable (a loop, so long concatenations use constant stack).
-  (def- all-nullable ((xs (list Node))) -> bool
-    (cond
-      ((null xs) t)
-      ((nullable (car xs)) (all-nullable (cdr xs)))
-      (t nil)))
-
-  ;; True when some node of xs is nullable.
-  (def- any-nullable ((xs (list Node))) -> bool
-    (cond
-      ((null xs) nil)
-      ((nullable (car xs)) t)
-      (t (any-nullable (cdr xs)))))
+    (nullable-work nil nil nd nil))
 
   ;; Instruction count clamped just above the state limit, so nested repeats never overflow.
   (def- sat ((x i64)) -> i64
     (if (fx> x (max-states)) (fx+ (max-states) 1) x))
 
-  ;; Number of instructions emit-node produces for nd (saturated).
-  (def- node-size ((nd Node)) -> i64
-    (match nd
-      ((NEmpty) 0)
-      ((NLit _b) 1)
-      ((NSet _bits) 1)
-      ((NAssert _k) 1)
-      ((NCat xs) (sum-sizes xs 0))
-      ((NAlt xs) (sat (fx+ (sum-sizes xs 0) (fx* 2 (fx- (length xs) 1)))))
-      ((NGroup _g x) (sat (fx+ (node-size x) 2)))
-      ((NRep x lo hi _greedy) (rep-size (node-size x) (nullable x) lo hi))))
+  ;; Operation step for O(1)-stack instruction-size calculation.
+  (data SizeOp (SEval (nd Node)) (SList (xs (list Node)) (acc i64) (extra i64)) (SAdd2) (SRep (nb bool) (lo i64) (hi i64)))
 
-  ;; Saturated sum of the sizes of xs.
-  (def- sum-sizes ((xs (list Node)) (acc i64)) -> i64
-    (if (null xs) acc (sum-sizes (cdr xs) (sat (fx+ acc (node-size (car xs)))))))
+  ;; Computes saturated instruction count over explicit operation and value stacks in O(1) call stack.
+  (def- size-work ((ops (list SizeOp)) (vals (list i64))) -> i64
+    (if (null ops)
+      (if (null vals) 0 (car vals))
+      (let ((rest (cdr ops)))
+        (match (car ops)
+          ((SEval nd)
+           (match nd
+             ((NEmpty) (size-work rest (cons 0 vals)))
+             ((NLit _b) (size-work rest (cons 1 vals)))
+             ((NSet _bits) (size-work rest (cons 1 vals)))
+             ((NAssert _k) (size-work rest (cons 1 vals)))
+             ((NCat xs)
+              (if (null xs) (size-work rest (cons 0 vals))
+                (size-work (cons (SEval (car xs)) (cons (SList (cdr xs) 0 0) rest)) vals)))
+             ((NAlt xs)
+              (let ((ex (fx* 2 (fx- (length xs) 1))))
+                (if (null xs) (size-work rest (cons (sat ex) vals))
+                  (size-work (cons (SEval (car xs)) (cons (SList (cdr xs) 0 ex) rest)) vals))))
+             ((NGroup _g x) (size-work (cons (SEval x) (cons (SAdd2) rest)) vals))
+             ((NRep x lo hi _greedy)
+              (size-work (cons (SEval x) (cons (SRep (nullable x) lo hi) rest)) vals))))
+          ((SList xs acc extra)
+           (let ((acc1 (sat (fx+ acc (car vals)))))
+             (if (null xs)
+               (size-work rest (cons (sat (fx+ acc1 extra)) (cdr vals)))
+               (size-work (cons (SEval (car xs)) (cons (SList (cdr xs) acc1 extra) rest)) (cdr vals)))))
+          ((SAdd2) (size-work rest (cons (sat (fx+ (car vals) 2)) (cdr vals))))
+          ((SRep nb lo hi) (size-work rest (cons (rep-size (car vals) nb lo hi) (cdr vals))))))))
+
+  ;; Number of instructions emit-node produces for nd (saturated) in O(1) call stack.
+  (def- node-size ((nd Node)) -> i64
+    (size-work (list (SEval nd)) nil))
 
   ;; Size of a repetition of a body of size sz (nullable bodies get a second copy per optional iteration).
   (def- rep-size ((sz i64) (nb bool) (lo i64) (hi i64)) -> i64
@@ -612,92 +654,103 @@
                (em1 (intern-table em tab)))
           (emit em1 (op-class) (get-or (asm-tix em1) tab 0) next)))))
 
-  ;; Emits nd; consuming instructions continue at their pc + 1 + dl (dl moves them into a non-empty iteration copy).
-  (def- emit-node ((em Asm) (nd Node) (dl i64)) -> Asm
-    (match nd
-      ((NEmpty) em)
-      ((NLit b) (emit em (op-byte) b (fx+ (fx+ (asm-pc em) 1) dl)))
-      ((NSet bits) (emit-set em bits dl))
-      ((NAssert k) (emit em (op-assert) k 0))
-      ((NCat xs) (emit-list em xs dl))
-      ((NAlt xs) (emit-alt em xs dl (fx+ (asm-pc em) (node-size nd))))
-      ((NGroup g x) (emit (emit-node (emit em (op-save) (fx* 2 g) 0) x dl) (op-save) (fx+ (fx* 2 g) 1) 0))
-      ((NRep x lo hi greedy) (emit-rep em x lo hi greedy dl))))
-
-  ;; Emits each node of xs in order.
-  (def- emit-list ((em Asm) (xs (list Node)) (dl i64)) -> Asm
-    (if (null xs) em (emit-list (emit-node em (car xs) dl) (cdr xs) dl)))
-
-  ;; Emits alternatives that all continue at pc end: a SPLIT before each but the last, a JMP end after each.
-  (def- emit-alt ((em Asm) (xs (list Node)) (dl i64) (end i64)) -> Asm
-    (if (null (cdr xs))
-      (emit-node em (car xs) dl)
-      (let* ((pc (asm-pc em))
-             (next (fx+ pc (fx+ (node-size (car xs)) 2)))
-             (em1 (emit-node (emit em (op-split) (fx+ pc 1) next) (car xs) dl)))
-        (emit-alt (emit em1 (op-jmp) end 0) (cdr xs) dl end))))
-
   ;; Emits a SPLIT preferring pc pref when greedy, else pc other.
   (def- emit-split ((em Asm) (pref i64) (other i64) (greedy bool)) -> Asm
     (if greedy (emit em (op-split) pref other) (emit em (op-split) other pref)))
 
-  ;; Emits repeat body x of size sz; a zero-size body emits no instructions, so it is skipped without walking it.
-  (def- emit-body ((em Asm) (x Node) (sz i64) (dl i64)) -> Asm
-    (if (fx= sz 0) em (emit-node em x dl)))
+  ;; Worklist step for O(1)-stack NFA emission on Wasm32 --wasm-no-tail-call.
+  (data EmitStep
+    (ENode (nd Node) (dl i64))
+    (EList (xs (list Node)) (dl i64))
+    (EAlt (xs (list Node)) (dl i64) (end i64))
+    (ECopies (nd Node) (sz i64) (cnt i64) (dl i64))
+    (EPlus (nd Node) (sz i64) (greedy bool) (dl i64))
+    (EStar (nd Node) (sz i64) (nb bool) (greedy bool) (dl i64))
+    (EOptInit (nd Node) (sz i64) (nb bool) (greedy bool) (dl i64) (k i64))
+    (EOpt (nd Node) (sz i64) (nb bool) (greedy bool) (dl i64) (k i64) (end i64))
+    (EInstr (op i64) (a i64) (b i64))
+    (ESplit (pref i64) (other i64) (greedy bool))
+    (ESplitBack (target i64) (greedy bool)))
 
-  ;; Emits count copies of body x of size sz (none for a zero-size body, so nested zero-size repeats cost O(1)).
-  (def- emit-copies ((em Asm) (x Node) (sz i64) (count i64) (dl i64)) -> Asm
-    (if (or (fx<= count 0) (fx= sz 0)) em (emit-copies (emit-node em x dl) x sz (fx- count 1) dl)))
+  ;; Prepends body node x onto stk unless its compiled size sz is zero.
+  (def- push-body ((x Node) (sz i64) (dl i64) (stk (list EmitStep))) -> (list EmitStep)
+    (if (fx= sz 0) stk (cons (ENode x dl) stk)))
 
-  ;; Emits x{lo,hi} (hi -1 when unbounded); a zero-size repetition emits nothing.
-  (def- emit-rep ((em Asm) (x Node) (lo i64) (hi i64) (greedy bool) (dl i64)) -> Asm
-    (let ((sz (node-size x))
-          (nb (nullable x)))
-      (cond
-        ((fx= (rep-size sz nb lo hi) 0) em)
-        ((and (fx< hi 0) (fx>= lo 1) (not nb))
-         (let* ((em1 (emit-copies em x sz (fx- lo 1) dl))
-                (b (asm-pc em1))
-                (em2 (emit-body em1 x sz dl)))
-           (emit-split em2 b (fx+ (asm-pc em2) 1) greedy)))
-        ((fx< hi 0) (emit-star (emit-copies em x sz lo dl) x sz nb greedy dl))
-        (t (emit-opt (emit-copies em x sz lo dl) x sz nb greedy dl (fx- hi lo))))))
-
-  ;; Emits an unbounded loop of x; a nullable body gets two copies (A until a byte is consumed, then R) so an empty
-  ;; iteration leaves the loop, as in Python and Perl: Q: SPLIT A,T; A: x; JMP T; R: x; P: SPLIT A,T; T.
-  (def- emit-star ((em Asm) (x Node) (sz i64) (nb bool) (greedy bool) (dl i64)) -> Asm
-    (let* ((q (asm-pc em))
-           (a (fx+ q 1)))
-      (if nb
-        (let* ((t-pc (fx+ q (fx+ (fx* 2 sz) 3)))
-               (em1 (emit-body (emit-split em a t-pc greedy) x sz (fx+ dl (fx+ sz 1))))
-               (em2 (emit-body (emit em1 (op-jmp) t-pc 0) x sz dl)))
-          (emit-split em2 a t-pc greedy))
-        (let* ((t-pc (fx+ q (fx+ sz 2)))
-               (em1 (emit-body (emit-split em a t-pc greedy) x sz dl)))
-          (emit-split em1 a t-pc greedy)))))
-
-  ;; Emits k optional copies of x that all exit to one end; with a nullable body each copy but the last has an A
-  ;; copy whose empty completion exits and an R copy that falls into the next optional copy.
-  (def- emit-opt ((em Asm) (x Node) (sz i64) (nb bool) (greedy bool) (dl i64) (k i64)) -> Asm
-    (if (fx<= k 0)
+  ;; Single O(1)-stack emitter loop draining EmitStep frames into Asm.
+  (def- emit-work ((em Asm) (stk (list EmitStep))) -> Asm
+    (if (null stk)
       em
-      (let ((end (if nb
-                   (fx+ (asm-pc em) (fx+ (fx* (fx- k 1) (fx+ (fx* 2 sz) 2)) (fx+ sz 1)))
-                   (fx+ (asm-pc em) (fx* k (fx+ sz 1))))))
-        (emit-opt-loop em x sz nb greedy dl k end))))
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((EInstr op a b) (emit-work (emit em op a b) rest))
+          ((ESplit pref other greedy) (emit-work (emit-split em pref other greedy) rest))
+          ((ESplitBack target greedy) (emit-work (emit-split em target (fx+ (asm-pc em) 1) greedy) rest))
+          ((EList xs dl)
+           (if (null xs) (emit-work em rest)
+             (emit-work em (cons (ENode (car xs) dl) (cons (EList (cdr xs) dl) rest)))))
+          ((EAlt xs dl end)
+           (if (null (cdr xs))
+             (emit-work em (cons (ENode (car xs) dl) rest))
+             (let* ((pc (asm-pc em))
+                    (next (fx+ pc (fx+ (node-size (car xs)) 2))))
+               (emit-work (emit em (op-split) (fx+ pc 1) next)
+                 (cons (ENode (car xs) dl) (cons (EInstr (op-jmp) end 0) (cons (EAlt (cdr xs) dl end) rest)))))))
+          ((ECopies x sz cnt dl)
+           (if (or (fx<= cnt 0) (fx= sz 0)) (emit-work em rest)
+             (emit-work em (cons (ENode x dl) (cons (ECopies x sz (fx- cnt 1) dl) rest)))))
+          ((EPlus x sz greedy dl)
+           (let ((b (asm-pc em)))
+             (emit-work em (push-body x sz dl (cons (ESplitBack b greedy) rest)))))
+          ((EStar x sz nb greedy dl)
+           (let* ((q (asm-pc em)) (a (fx+ q 1)))
+             (if nb
+               (let ((t-pc (fx+ q (fx+ (fx* 2 sz) 3))))
+                 (emit-work (emit-split em a t-pc greedy)
+                   (push-body x sz (fx+ dl (fx+ sz 1))
+                     (cons (EInstr (op-jmp) t-pc 0) (push-body x sz dl (cons (ESplit a t-pc greedy) rest))))))
+               (let ((t-pc (fx+ q (fx+ sz 2))))
+                 (emit-work (emit-split em a t-pc greedy)
+                   (push-body x sz dl (cons (ESplit a t-pc greedy) rest)))))))
+          ((EOptInit x sz nb greedy dl k)
+           (if (fx<= k 0) (emit-work em rest)
+             (let ((end (if nb
+                          (fx+ (asm-pc em) (fx+ (fx* (fx- k 1) (fx+ (fx* 2 sz) 2)) (fx+ sz 1)))
+                          (fx+ (asm-pc em) (fx* k (fx+ sz 1))))))
+               (emit-work em (cons (EOpt x sz nb greedy dl k end) rest)))))
+          ((EOpt x sz nb greedy dl k end)
+           (if (fx<= k 0) (emit-work em rest)
+             (let ((em1 (emit-split em (fx+ (asm-pc em) 1) end greedy)))
+               (if (and nb (fx> k 1))
+                 (emit-work em1 (push-body x sz (fx+ dl (fx+ sz 1))
+                                  (cons (EInstr (op-jmp) end 0)
+                                    (push-body x sz dl (cons (EOpt x sz nb greedy dl (fx- k 1) end) rest)))))
+                 (emit-work em1 (push-body x sz dl (cons (EOpt x sz nb greedy dl (fx- k 1) end) rest)))))))
+          ((ENode nd dl)
+           (match nd
+             ((NEmpty) (emit-work em rest))
+             ((NLit b) (emit-work (emit em (op-byte) b (fx+ (fx+ (asm-pc em) 1) dl)) rest))
+             ((NSet bits) (emit-work (emit-set em bits dl) rest))
+             ((NAssert k) (emit-work (emit em (op-assert) k 0) rest))
+             ((NCat xs) (emit-work em (cons (EList xs dl) rest)))
+             ((NAlt xs) (emit-work em (cons (EAlt xs dl (fx+ (asm-pc em) (node-size nd))) rest)))
+             ((NGroup g x)
+              (emit-work (emit em (op-save) (fx* 2 g) 0)
+                (cons (ENode x dl) (cons (EInstr (op-save) (fx+ (fx* 2 g) 1) 0) rest))))
+             ((NRep x lo hi greedy)
+              (let ((sz (node-size x)) (nb (nullable x)))
+                (cond
+                  ((fx= (rep-size sz nb lo hi) 0) (emit-work em rest))
+                  ((and (fx< hi 0) (fx>= lo 1) (not nb))
+                   (emit-work em (cons (ECopies x sz (fx- lo 1) dl) (cons (EPlus x sz greedy dl) rest))))
+                  ((fx< hi 0)
+                   (emit-work em (cons (ECopies x sz lo dl) (cons (EStar x sz nb greedy dl) rest))))
+                  (t
+                   (emit-work em (cons (ECopies x sz lo dl)
+                                   (cons (EOptInit x sz nb greedy dl (fx- hi lo)) rest)))))))))))))
 
-  ;; Emits the remaining k optional copies continuing at end.
-  (def- emit-opt-loop ((em Asm) (x Node) (sz i64) (nb bool) (greedy bool) (dl i64) (k i64) (end i64)) -> Asm
-    (if (fx<= k 0)
-      em
-      (let* ((c (asm-pc em))
-             (em1 (emit-split em (fx+ c 1) end greedy)))
-        (if (and nb (fx> k 1))
-          (let* ((em2 (emit-body em1 x sz (fx+ dl (fx+ sz 1))))
-                 (em3 (emit-body (emit em2 (op-jmp) end 0) x sz dl)))
-            (emit-opt-loop em3 x sz nb greedy dl (fx- k 1) end))
-          (emit-opt-loop (emit-body em1 x sz dl) x sz nb greedy dl (fx- k 1) end)))))
+  ;; Emits nd; consuming instructions continue at their pc + 1 + dl (O(1) call stack).
+  (def- emit-node ((em Asm) (nd Node) (dl i64)) -> Asm
+    (emit-work em (list (ENode nd dl))))
 
   ;; Bytes a match can start with, gathered over epsilon edges from the pcs on stack (assertions are passable);
   ;; nil when MATCH is reachable without consuming (uses flat !i32-vec visited flags, zero map allocations).
@@ -774,23 +827,43 @@
                    (pf1 (if (and fs (fx= cnt 1)) (set-first fs 0) -1)))
               (r/Ok (make-prog code ctab total pf pf1 anch (lit-prefix code 0 0 0 (strbuf-new 64))))))))))
 
-  ;; Tree for the reversed strings of nd's language with capture groups dropped: concatenations run backwards and
-  ;; assertions keep their kind, since the reverse search tests them at the same subject offsets.
+  ;; Operation step for O(1)-stack AST reversal.
+  (data RevOp
+    (REval (nd Node))
+    (RCatStep (xs (list Node)) (acc (list Node)))
+    (RAltStep (xs (list Node)) (acc (list Node)))
+    (RRepBuild (lo i64) (hi i64) (greedy bool)))
+
+  ;; Reverses a regex AST over explicit operation and value stacks in O(1) call stack.
+  (def- rev-work ((ops (list RevOp)) (vals (list Node))) -> Node
+    (if (null ops)
+      (if (null vals) (NEmpty) (car vals))
+      (let ((rest (cdr ops)))
+        (match (car ops)
+          ((REval nd)
+           (match nd
+             ((NCat xs)
+              (if (null xs) (rev-work rest (cons (NCat nil) vals))
+                (rev-work (cons (REval (car xs)) (cons (RCatStep (cdr xs) nil) rest)) vals)))
+             ((NAlt xs)
+              (if (null xs) (rev-work rest (cons (NAlt nil) vals))
+                (rev-work (cons (REval (car xs)) (cons (RAltStep (cdr xs) nil) rest)) vals)))
+             ((NGroup _g x) (rev-work (cons (REval x) rest) vals))
+             ((NRep x lo hi greedy) (rev-work (cons (REval x) (cons (RRepBuild lo hi greedy) rest)) vals))
+             (_ (rev-work rest (cons nd vals)))))
+          ((RCatStep xs acc)
+           (let ((acc1 (cons (car vals) acc)))
+             (if (null xs) (rev-work rest (cons (NCat acc1) (cdr vals)))
+               (rev-work (cons (REval (car xs)) (cons (RCatStep (cdr xs) acc1) rest)) (cdr vals)))))
+          ((RAltStep xs acc)
+           (let ((acc1 (cons (car vals) acc)))
+             (if (null xs) (rev-work rest (cons (NAlt (reverse acc1)) (cdr vals)))
+               (rev-work (cons (REval (car xs)) (cons (RAltStep (cdr xs) acc1) rest)) (cdr vals)))))
+          ((RRepBuild lo hi greedy) (rev-work rest (cons (NRep (car vals) lo hi greedy) (cdr vals))))))))
+
+  ;; Tree for the reversed strings of nd's language with capture groups dropped (O(1) call stack).
   (def- rev-node ((nd Node)) -> Node
-    (match nd
-      ((NCat xs) (NCat (rev-cat xs nil)))
-      ((NAlt xs) (NAlt (rev-alt xs nil)))
-      ((NGroup _g x) (rev-node x))
-      ((NRep x lo hi greedy) (NRep (rev-node x) lo hi greedy))
-      (_ nd)))
-
-  ;; Reversed nodes of xs in reverse order, prepended to acc.
-  (def- rev-cat ((xs (list Node)) (acc (list Node))) -> (list Node)
-    (if (null xs) acc (rev-cat (cdr xs) (cons (rev-node (car xs)) acc))))
-
-  ;; Reversed nodes of xs in their own order.
-  (def- rev-alt ((xs (list Node)) (acc (list Node))) -> (list Node)
-    (if (null xs) (reverse acc) (rev-alt (cdr xs) (cons (rev-node (car xs)) acc))))
+    (rev-work (list (REval nd)) nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Static AST analysis: length bounds, pure literals, fixed captures, prefilters
@@ -800,36 +873,62 @@
   (def- cap-bound ((n i64)) -> i64
     (if (or (fx< n 0) (fx> n 100000)) -1 n))
 
-  ;; Exact (min-len, max-len) byte length bounds of nd (max-len is -1 when unbounded).
-  (def- node-bounds ((nd Node)) -> (values i64 i64)
-    (match nd
-      ((NEmpty) (values 0 0))
-      ((NAssert _k) (values 0 0))
-      ((NLit _b) (values 1 1))
-      ((NSet _bits) (values 1 1))
-      ((NGroup _g x) (node-bounds x))
-      ((NCat xs) (cat-bounds xs 0 0))
-      ((NAlt xs) (alt-bounds xs 100001 0))
-      ((NRep x lo hi _g)
-       (bind ((mn i64) (mx i64)) (node-bounds x)
-         (let ((lo-b (let ((v (fx* lo mn))) (if (fx> v 100000) 100000 v)))
-               (hi-b (if (or (fx< hi 0) (fx< mx 0)) -1 (cap-bound (fx* hi mx)))))
-           (values lo-b hi-b))))))
+  ;; Operation step for O(1)-stack (min-len, max-len) AST analysis.
+  (data BndOp
+    (BEval (nd Node))
+    (BCatStep (xs (list Node)) (mn i64) (mx i64))
+    (BAltStep (xs (list Node)) (mn i64) (mx i64))
+    (BRepStep (lo i64) (hi i64)))
 
-  ;; Sum of (min-len, max-len) across a concatenation list.
+  ;; Computes exact (min-len, max-len) over explicit stacks in O(1) call stack.
+  (def- bounds-work ((ops (list BndOp)) (vals (list (pair i64 i64)))) -> (values i64 i64)
+    (if (null ops)
+      (if (null vals) (values 0 0) (values (car (car vals)) (cdr (car vals))))
+      (let ((rest (cdr ops)))
+        (match (car ops)
+          ((BEval nd)
+           (match nd
+             ((NEmpty) (bounds-work rest (cons (cons 0 0) vals)))
+             ((NAssert _k) (bounds-work rest (cons (cons 0 0) vals)))
+             ((NLit _b) (bounds-work rest (cons (cons 1 1) vals)))
+             ((NSet _bits) (bounds-work rest (cons (cons 1 1) vals)))
+             ((NGroup _g x) (bounds-work (cons (BEval x) rest) vals))
+             ((NCat xs)
+              (if (null xs) (bounds-work rest (cons (cons 0 0) vals))
+                (bounds-work (cons (BEval (car xs)) (cons (BCatStep (cdr xs) 0 0) rest)) vals)))
+             ((NAlt xs)
+              (if (null xs) (bounds-work rest (cons (cons 0 0) vals))
+                (bounds-work (cons (BEval (car xs)) (cons (BAltStep (cdr xs) 100001 0) rest)) vals)))
+             ((NRep x lo hi _g) (bounds-work (cons (BEval x) (cons (BRepStep lo hi) rest)) vals))))
+          ((BCatStep xs mn mx)
+           (let* ((p (car vals)) (a (car p)) (b (cdr p))
+                  (mn1 (let ((v (fx+ mn a))) (if (fx> v 100000) 100000 v)))
+                  (mx1 (if (or (fx< mx 0) (fx< b 0)) -1 (cap-bound (fx+ mx b)))))
+             (if (null xs) (bounds-work rest (cons (cons mn1 mx1) (cdr vals)))
+               (bounds-work (cons (BEval (car xs)) (cons (BCatStep (cdr xs) mn1 mx1) rest)) (cdr vals)))))
+          ((BAltStep xs mn mx)
+           (let* ((p (car vals)) (a (car p)) (b (cdr p))
+                  (mn1 (if (fx< a mn) a mn))
+                  (mx1 (cond ((or (fx< mx 0) (fx< b 0)) -1) ((fx> b mx) b) (t mx))))
+             (if (null xs) (bounds-work rest (cons (cons (if (fx> mn1 100000) 0 mn1) mx1) (cdr vals)))
+               (bounds-work (cons (BEval (car xs)) (cons (BAltStep (cdr xs) mn1 mx1) rest)) (cdr vals)))))
+          ((BRepStep lo hi)
+           (let* ((p (car vals)) (mn (car p)) (mx (cdr p))
+                  (lo-b (let ((v (fx* lo mn))) (if (fx> v 100000) 100000 v)))
+                  (hi-b (if (or (fx< hi 0) (fx< mx 0)) -1 (cap-bound (fx* hi mx)))))
+             (bounds-work rest (cons (cons lo-b hi-b) (cdr vals)))))))))
+
+  ;; Exact (min-len, max-len) byte length bounds of nd (max-len is -1 when unbounded) in O(1) call stack.
+  (def- node-bounds ((nd Node)) -> (values i64 i64)
+    (bounds-work (list (BEval nd)) nil))
+
+  ;; Sum of (min-len, max-len) across a concatenation list in O(1) call stack.
   (def- cat-bounds ((xs (list Node)) (mn i64) (mx i64)) -> (values i64 i64)
     (if (null xs) (values mn mx)
       (bind ((a i64) (b i64)) (node-bounds (car xs))
         (let ((mn1 (let ((v (fx+ mn a))) (if (fx> v 100000) 100000 v)))
               (mx1 (if (or (fx< mx 0) (fx< b 0)) -1 (cap-bound (fx+ mx b)))))
           (cat-bounds (cdr xs) mn1 mx1)))))
-
-  ;; Minimum min-len and maximum max-len across an alternation list.
-  (def- alt-bounds ((xs (list Node)) (mn i64) (mx i64)) -> (values i64 i64)
-    (if (null xs) (values (if (fx> mn 100000) 0 mn) mx)
-      (bind ((a i64) (b i64)) (node-bounds (car xs))
-        (alt-bounds (cdr xs) (if (fx< a mn) a mn)
-          (cond ((or (fx< mx 0) (fx< b 0)) -1) ((fx> b mx) b) (t mx))))))
 
   ;; Collects bytes of a pure literal AST into out; returns nil if any non-literal construct is encountered.
   (def- collect-exact-lit ((nd Node) (out !strbuf)) -> (values bool str)
@@ -854,18 +953,21 @@
       (bind ((ok bool) (s str)) (collect-exact-lit nd (strbuf-new 64))
         (if (and ok (fx> (len s) 0)) s ""))))
 
+  ;; Worklist loop testing whether any node in stk contains a capture group in O(1) call stack.
+  (def- has-group-work ((cur (list Node)) (stk (list (list Node)))) -> bool
+    (cond
+      ((null cur) (if (null stk) nil (has-group-work (car stk) (cdr stk))))
+      (t (let ((rest (cdr cur)))
+           (match (car cur)
+             ((NGroup _g _x) t)
+             ((NCat xs) (has-group-work xs (if (null rest) stk (cons rest stk))))
+             ((NAlt xs) (has-group-work xs (if (null rest) stk (cons rest stk))))
+             ((NRep x _lo _hi _g) (has-group-work (cons x rest) stk))
+             (_ (has-group-work rest stk)))))))
+
   ;; True when nd contains any capture group anywhere in its subtree.
   (def- has-group-p ((nd Node)) -> bool
-    (match nd
-      ((NGroup _g _x) t)
-      ((NCat xs) (any-group-p xs))
-      ((NAlt xs) (any-group-p xs))
-      ((NRep x _lo _hi _g) (has-group-p x))
-      (_ nil)))
-
-  ;; True when any node in xs contains a capture group.
-  (def- any-group-p ((xs (list Node))) -> bool
-    (cond ((null xs) nil) ((has-group-p (car xs)) t) (t (any-group-p (cdr xs)))))
+    (has-group-work (list nd) nil))
 
   ;; Tail-recursive O(N)-time, O(1)-stack flattener for top-level NCat (and NGroup when unwrap-grp? holds).
   (def- flat-work ((cur (list Node)) (stk (list (list Node))) (unwrap-grp? bool) (acc (list Node))) -> (list Node)
@@ -923,21 +1025,24 @@
              (caps (fill-fixed-caps xs 0 0 (i64-vec-make (fx* 2 ng) -1))))
         (if (any-caps-set? caps 0 (len caps)) caps (i64-vec-make 0 0)))))
 
-  ;; Union of every byte that nd may consume along any path.
-  (def- node-charset ((nd Node) (acc i64-vec)) -> i64-vec
-    (match nd
-      ((NEmpty) acc)
-      ((NAssert _k) acc)
-      ((NLit b) (set-add acc b))
-      ((NSet bits) (set-union acc bits 0))
-      ((NGroup _g x) (node-charset x acc))
-      ((NCat xs) (list-charset xs acc))
-      ((NAlt xs) (list-charset xs acc))
-      ((NRep x _lo _hi _g) (node-charset x acc))))
+  ;; Worklist loop unioning every byte consumable by nodes in cur/stk in O(1) call stack.
+  (def- charset-work ((cur (list Node)) (stk (list (list Node))) (acc i64-vec)) -> i64-vec
+    (cond
+      ((null cur) (if (null stk) acc (charset-work (car stk) (cdr stk) acc)))
+      (t (let ((rest (cdr cur)))
+           (match (car cur)
+             ((NEmpty) (charset-work rest stk acc))
+             ((NAssert _k) (charset-work rest stk acc))
+             ((NLit b) (charset-work rest stk (set-add acc b)))
+             ((NSet bits) (charset-work rest stk (set-union acc bits 0)))
+             ((NGroup _g x) (charset-work (cons x rest) stk acc))
+             ((NCat xs) (charset-work xs (if (null rest) stk (cons rest stk)) acc))
+             ((NAlt xs) (charset-work xs (if (null rest) stk (cons rest stk)) acc))
+             ((NRep x _lo _hi _g) (charset-work (cons x rest) stk acc)))))))
 
-  ;; Union of consumable bytes across a node list.
-  (def- list-charset ((xs (list Node)) (acc i64-vec)) -> i64-vec
-    (if (null xs) acc (list-charset (cdr xs) (node-charset (car xs) acc))))
+  ;; Union of every byte that nd may consume along any path in O(1) call stack.
+  (def- node-charset ((nd Node) (acc i64-vec)) -> i64-vec
+    (charset-work (list nd) nil acc))
 
   ;; Unwrap top-level NCat and NGroup into a flat item list so adjacent literals across groups merge.
   (def- flat-top ((nd Node) (_tail (list Node))) -> (list Node)
@@ -955,6 +1060,14 @@
         ((NEmpty) (take-lit-run (cdr xs) out))
         (_ (values (strbuf-to-str out) xs)))))
 
+  ;; Returns the first node in xs that is neither NEmpty nor NAssert, or nil.
+  (def- first-non-empty-node ((xs (list Node))) -> (? Node)
+    (if (null xs) nil
+      (match (car xs)
+        ((NEmpty) (first-non-empty-node (cdr xs)))
+        ((NAssert _k) (first-non-empty-node (cdr xs)))
+        (_ (car xs)))))
+
   ;; Sound [lo, hi] bounding box of the mandatory first byte of non-nullable nd (span < 128), else (-1, 0).
   (def- node-first-range ((nd Node)) -> (values i64 i64)
     (match nd
@@ -964,16 +1077,15 @@
          (if (and (fx>= lo 0) (fx<= lo hi) (fx< (fx- hi lo) 128)) (values lo hi) (values -1 0))))
       ((NGroup _g x) (node-first-range x))
       ((NRep x lo _hi _g) (if (and (fx>= lo 1) (not (nullable x))) (node-first-range x) (values -1 0)))
-      ((NCat xs) (list-first-range xs))
+      ((NCat xs)
+       (let ((hd (first-non-empty-node xs)))
+         (if (or (null hd) (nullable hd)) (values -1 0) (node-first-range hd))))
       (_ (values -1 0))))
 
   ;; First mandatory byte bounding box of a flattened item list, skipping empty/assertion items.
   (def- list-first-range ((xs (list Node))) -> (values i64 i64)
-    (if (null xs) (values -1 0)
-      (match (car xs)
-        ((NEmpty) (list-first-range (cdr xs)))
-        ((NAssert _k) (list-first-range (cdr xs)))
-        (_ (if (nullable (car xs)) (values -1 0) (node-first-range (car xs)))))))
+    (let ((hd (first-non-empty-node xs)))
+      (if (or (null hd) (nullable hd)) (values -1 0) (node-first-range hd))))
 
   ;; Walks flattened top-level items, recording every required literal run with its offset bounds and prefix charset.
   (def- collect-runs ((xs (list Node)) (pmin i64) (pmax i64) (pset i64-vec) (acc (list LitRun))) -> (list LitRun)

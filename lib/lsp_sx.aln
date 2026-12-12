@@ -240,58 +240,87 @@
       ((and (sx-list-p (car cls)) (not (null (sx-kids (car cls)))) (inside-p (car cls) off)) (r/Some (car cls)))
       (t (match-clause-at (cdr cls) off))))
 
+  ;; Worklist item for O(1)-stack match-pattern walks on Wasm32 --wasm-no-tail-call.
+  (struct PatItem (pat Sx) (depth i64))
+
+  ;; Prepends sub-patterns ps at depth d onto stk in left-to-right order.
+  (def- pat-push-all ((ps (list Sx)) (d i64) (stk (list PatItem))) -> (list PatItem)
+    (pat-push-rev (reverse ps) d stk))
+
+  ;; Prepends reversed sub-patterns rps at depth d onto stk.
+  (def- pat-push-rev ((rps (list Sx)) (d i64) (stk (list PatItem))) -> (list PatItem)
+    (if (null rps) stk (pat-push-rev (cdr rps) d (cons (make-patitem (car rps) d) stk))))
+
+  ;; O(1)-stack worklist loop finding the last binder named name in a match pattern (nesting capped at 256).
+  (def- pat-bind-work ((stk (list PatItem)) (cx (fn (str) bool)) (name str) (scope Sx) (best LB)) -> LB
+    (if (null stk)
+      best
+      (let* ((it (car stk)) (pat (patitem-pat it)) (depth (patitem-depth it)) (rest (cdr stk)))
+        (if (fx> depth 256)
+          (pat-bind-work rest cx name scope best)
+          (match pat
+            ((SAtom s e t0)
+             (pat-bind-work rest cx name scope
+               (if (and (equal t0 name) (pat-var-p cx pat))
+                 (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
+                 best)))
+            ((SBar s e nm)
+             (pat-bind-work rest cx name scope
+               (if (and (equal nm name) (pat-var-p cx pat))
+                 (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
+                 best)))
+            ((SVec _ _ ks) (pat-bind-work (pat-push-all ks (fx+ depth 1) rest) cx name scope best))
+            ((SList _ _ ks)
+             (if (null ks)
+               (pat-bind-work rest cx name scope best)
+               (let ((hd (sx-sym (car ks))))
+                 (cond
+                   ((equal hd "quote") (pat-bind-work rest cx name scope best))
+                   ((and (equal hd "as") (not (null (cdr ks))))
+                    (pat-bind-work (cons (make-patitem (car (cdr ks)) (fx+ depth 1))
+                                         (pat-push-all (cdr (cdr ks)) (fx+ depth 1) rest))
+                      cx name scope best))
+                   (t (pat-bind-work (pat-push-all (cdr ks) (fx+ depth 1) rest) cx name scope best))))))
+            (_ (pat-bind-work rest cx name scope best)))))))
+
   ;; Pattern binder named name in match pattern pat (scope is the enclosing clause; nesting capped at 256).
   (def- pat-bind ((pat Sx) (cx (fn (str) bool)) (name str) (scope Sx) (depth i64) (best LB)) -> LB
-    (if (fx> depth 256)
-      best
-      (match pat
-        ((SAtom s e t0)
-         (if (and (equal t0 name) (pat-var-p cx pat))
-           (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
-           best))
-        ((SBar s e nm)
-         (if (and (equal nm name) (pat-var-p cx pat))
-           (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
-           best))
-        ((SVec _ _ ks) (pat-bind-list ks cx name scope (fx+ depth 1) best))
-        ((SList _ _ ks)
-         (if (null ks)
-           best
-           (let ((hd (sx-sym (car ks))))
-             (cond
-               ((equal hd "quote") best)
-               ((and (equal hd "as") (not (null (cdr ks))))
-                (pat-bind-list (cdr (cdr ks)) cx name scope (fx+ depth 1)
-                  (pat-bind (car (cdr ks)) cx name scope (fx+ depth 1) best)))
-               (t (pat-bind-list (cdr ks) cx name scope (fx+ depth 1) best))))))
-        (_ best))))
+    (pat-bind-work (list (make-patitem pat depth)) cx name scope best))
 
-  ;; Pattern binder named name across sub-patterns.
-  (def- pat-bind-list ((ps (list Sx)) (cx (fn (str) bool)) (name str) (scope Sx) (depth i64) (best LB)) -> LB
-    (if (null ps) best (pat-bind-list (cdr ps) cx name scope depth (pat-bind (car ps) cx name scope depth best))))
+  ;; O(1)-stack worklist loop collecting all variable names bound by a match pattern (nesting capped at 256).
+  (def- pat-names-work ((stk (list PatItem)) (cx (fn (str) bool)) (acc (list str))) -> (list str)
+    (if (null stk)
+      acc
+      (let* ((it (car stk)) (pat (patitem-pat it)) (depth (patitem-depth it)) (rest (cdr stk)))
+        (if (fx> depth 256)
+          (pat-names-work rest cx acc)
+          (match pat
+            ((SAtom _ _ t0) (pat-names-work rest cx (if (pat-var-p cx pat) (cons t0 acc) acc)))
+            ((SBar _ _ nm) (pat-names-work rest cx (if (pat-var-p cx pat) (cons nm acc) acc)))
+            ((SVec _ _ ks) (pat-names-work (pat-push-all ks (fx+ depth 1) rest) cx acc))
+            ((SList _ _ ks)
+             (if (null ks)
+               (pat-names-work rest cx acc)
+               (let ((hd (sx-sym (car ks))))
+                 (cond
+                   ((equal hd "quote") (pat-names-work rest cx acc))
+                   ((and (equal hd "as") (not (null (cdr ks))))
+                    (pat-names-work (cons (make-patitem (car (cdr ks)) (fx+ depth 1))
+                                          (pat-push-all (cdr (cdr ks)) (fx+ depth 1) rest))
+                      cx acc))
+                   (t (pat-names-work (pat-push-all (cdr ks) (fx+ depth 1) rest) cx acc))))))
+            (_ (pat-names-work rest cx acc)))))))
 
   ;; Names bound by a match pattern (nesting capped at 256).
   (def- pat-names ((pat Sx) (cx (fn (str) bool)) (depth i64) (acc (list str))) -> (list str)
-    (if (fx> depth 256)
-      acc
-      (match pat
-        ((SAtom _ _ t0) (if (pat-var-p cx pat) (cons t0 acc) acc))
-        ((SBar _ _ nm) (if (pat-var-p cx pat) (cons nm acc) acc))
-        ((SVec _ _ ks) (pat-names-list ks cx (fx+ depth 1) acc))
-        ((SList _ _ ks)
-         (if (null ks)
-           acc
-           (let ((hd (sx-sym (car ks))))
-             (cond
-               ((equal hd "quote") acc)
-               ((and (equal hd "as") (not (null (cdr ks))))
-                (pat-names-list (cdr (cdr ks)) cx (fx+ depth 1) (pat-names (car (cdr ks)) cx (fx+ depth 1) acc)))
-               (t (pat-names-list (cdr ks) cx (fx+ depth 1) acc))))))
-        (_ acc))))
+    (pat-names-work (list (make-patitem pat depth)) cx acc))
 
-  ;; Names bound across sub-patterns.
-  (def- pat-names-list ((ps (list Sx)) (cx (fn (str) bool)) (depth i64) (acc (list str))) -> (list str)
-    (if (null ps) acc (pat-names-list (cdr ps) cx depth (pat-names (car ps) cx depth acc))))
+  ;; First child in ks whose byte span contains off, or nil.
+  (def- first-inside ((ks (list Sx)) (off i64)) -> (? Sx)
+    (cond
+      ((null ks) nil)
+      ((inside-p (car ks) off) (car ks))
+      (t (first-inside (cdr ks) off))))
 
   ;; Binder of name introduced by list node x (kids ks, head symbol head, n kids) and visible at off, else best.
   (def- binder-here ((x Sx) (ks (list Sx)) (head str) (n i64) (cx (fn (str) bool)) (name str) (off i64) (best LB)) -> LB
@@ -315,13 +344,18 @@
       (t best)))
 
   ;; Innermost binder of name visible at off inside x (nesting walk capped at 256 levels); cx tells constructor names
-  ;; apart from match-pattern binders.
+  ;; apart from match-pattern binders. Strictly self-tail-recursive for O(1) Wasm32 stack.
   (def local-binder ((x Sx) (cx (fn (str) bool)) (name str) (off i64) (depth i64) (best LB)) -> LB
     (if (or (fx> depth 256) (not (inside-p x off)))
       best
       (match x
-        ((SList _ _ ks) (local-kids ks cx name off depth (binder-here x ks (if (null ks) "" (sx-sym (car ks))) (length ks) cx name off best)))
-        ((SVec _ _ ks) (local-kids ks cx name off depth best))
+        ((SList _ _ ks)
+         (let* ((b1 (binder-here x ks (if (null ks) "" (sx-sym (car ks))) (length ks) cx name off best))
+                (kid (first-inside ks off)))
+           (if (null kid) b1 (local-binder kid cx name off (fx+ depth 1) b1))))
+        ((SVec _ _ ks)
+         (let ((kid (first-inside ks off)))
+           (if (null kid) best (local-binder kid cx name off (fx+ depth 1) best))))
         ((SQuote _ _ _ y) (local-binder y cx name off (fx+ depth 1) best))
         (_ best))))
 
@@ -356,18 +390,48 @@
       (t (let ((sp (fb-split ps (sx-end (car forms)) nil)))
            (fb-forms (cdr forms) cx name (cdr sp) (rev-onto (fb-node (car forms) cx name (car sp) 0) acc))))))
 
-  ;; local-binder over the pairs (all inside x), keeping their order.
+  ;; Worklist frame for O(1)-stack batch binder resolution on Wasm32 --wasm-no-tail-call.
+  (data FbTask
+    (FbNode (x Sx) (ps (list (pair i64 LB))) (depth i64))
+    (FbKids (ks (list Sx)) (ps (list (pair i64 LB))) (depth i64))
+    (FbEmit (ps (list (pair i64 LB)))))
+
+  ;; Drains FbTask frames left-to-right in O(1) call stack, returning finished pairs in ascending offset order.
+  (def- fb-work ((stk (list FbTask)) (cx (fn (str) bool)) (name str) (done (list (pair i64 LB)))) -> (list (pair i64 LB))
+    (if (null stk)
+      (reverse done)
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((FbEmit ps) (fb-work rest cx name (rev-onto ps done)))
+          ((FbNode x ps depth)
+           (if (fx> depth 256)
+             (fb-work rest cx name (rev-onto ps done))
+             (match x
+               ((SList _ _ ks)
+                (let ((ps1 (fb-here x ks (if (null ks) "" (sx-sym (car ks))) (length ks) cx name ps)))
+                  (fb-work (cons (FbKids ks ps1 depth) rest) cx name done)))
+               ((SVec _ _ ks) (fb-work (cons (FbKids ks ps depth) rest) cx name done))
+               ((SQuote _ _ _ y)
+                (let* ((b (fb-split ps (fx- (sx-start y) 1) nil))
+                       (i (fb-split (cdr b) (sx-end y) nil)))
+                  (fb-work (cons (FbNode y (car i) (fx+ depth 1)) (cons (FbEmit (cdr i)) rest))
+                    cx name (rev-onto (car b) done))))
+               (_ (fb-work rest cx name (rev-onto ps done))))))
+          ((FbKids ks ps depth)
+           (cond
+             ((null ps) (fb-work rest cx name done))
+             ((null ks) (fb-work rest cx name (rev-onto ps done)))
+             ((fx< (sx-end (car ks)) (car (car ps)))
+              (fb-work (cons (FbKids (cdr ks) ps depth) rest) cx name done))
+             ((fx> (sx-start (car ks)) (car (car ps)))
+              (fb-work (cons (FbKids ks (cdr ps) depth) rest) cx name (cons (car ps) done)))
+             (t (let ((sp (fb-split ps (sx-end (car ks)) nil)))
+                  (fb-work (cons (FbNode (car ks) (car sp) (fx+ depth 1)) (cons (FbKids (cdr ks) (cdr sp) depth) rest))
+                    cx name done)))))))))
+
+  ;; local-binder over the pairs (all inside x), keeping their order in O(1) call stack.
   (def- fb-node ((x Sx) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB))) (depth i64)) -> (list (pair i64 LB))
-    (if (fx> depth 256)
-      ps
-      (match x
-        ((SList _ _ ks) (fb-kids ks cx name (fb-here x ks (if (null ks) "" (sx-sym (car ks))) (length ks) cx name ps) depth nil))
-        ((SVec _ _ ks) (fb-kids ks cx name ps depth nil))
-        ((SQuote _ _ _ y)
-         (let* ((b (fb-split ps (fx- (sx-start y) 1) nil))
-                (i (fb-split (cdr b) (sx-end y) nil)))
-           (append (car b) (append (fb-node y cx name (car i) (fx+ depth 1)) (cdr i)))))
-        (_ ps))))
+    (fb-work (list (FbNode x ps depth)) cx name nil))
 
   ;; The pairs with the binder list node x (kids ks, head symbol head, n kids) introduces at each offset, as binder-here
   ;; finds it: the parameter, binding or clause list is scanned once per node and merged with the sorted pairs, so a
@@ -446,24 +510,6 @@
   (def- fb-put ((ps (list (pair i64 LB))) (lb LB) (acc (list (pair i64 LB)))) -> (list (pair i64 LB))
     (if (null ps) acc (fb-put (cdr ps) lb (cons (cons (car (car ps)) lb) acc))))
 
-  ;; local-kids over the pairs: each run of offsets descends into the first kid spanning it; acc is reversed.
-  (def- fb-kids ((ks (list Sx)) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB))) (depth i64) (acc (list (pair i64 LB))))
-    -> (list (pair i64 LB))
-    (cond
-      ((null ps) (reverse acc))
-      ((null ks) (rev-onto acc ps))
-      ((fx< (sx-end (car ks)) (car (car ps))) (fb-kids (cdr ks) cx name ps depth acc))
-      ((fx> (sx-start (car ks)) (car (car ps))) (fb-kids ks cx name (cdr ps) depth (cons (car ps) acc)))
-      (t (let ((sp (fb-split ps (sx-end (car ks)) nil)))
-           (fb-kids (cdr ks) cx name (cdr sp) depth (rev-onto (fb-node (car ks) cx name (car sp) (fx+ depth 1)) acc))))))
-
-  ;; Descends into the child spanning off.
-  (def- local-kids ((ks (list Sx)) (cx (fn (str) bool)) (name str) (off i64) (depth i64) (best LB)) -> LB
-    (cond
-      ((null ks) best)
-      ((inside-p (car ks) off) (local-binder (car ks) cx name off (fx+ depth 1) best))
-      (t (local-kids (cdr ks) cx name off depth best))))
-
   ;; Names bound by list node x that are visible at off.
   (def- binders-here ((x Sx) (ks (list Sx)) (cx (fn (str) bool)) (off i64) (acc (list str))) -> (list str)
     (let ((head (if (null ks) "" (sx-sym (car ks))))
@@ -504,18 +550,16 @@
             acc)))))
 
   ;; Every local name visible at off inside x (cx tells constructor names apart from match-pattern binders).
+  ;; Strictly self-tail-recursive for O(1) Wasm32 stack.
   (def locals-at ((x Sx) (cx (fn (str) bool)) (off i64) (depth i64) (acc (list str))) -> (list str)
     (if (or (fx> depth 256) (not (inside-p x off)))
       acc
       (match x
-        ((SList _ _ ks) (locals-kids ks cx off depth (binders-here x ks cx off acc)))
-        ((SVec _ _ ks) (locals-kids ks cx off depth acc))
+        ((SList _ _ ks)
+         (let ((acc1 (binders-here x ks cx off acc)) (kid (first-inside ks off)))
+           (if (null kid) acc1 (locals-at kid cx off (fx+ depth 1) acc1))))
+        ((SVec _ _ ks)
+         (let ((kid (first-inside ks off)))
+           (if (null kid) acc (locals-at kid cx off (fx+ depth 1) acc))))
         ((SQuote _ _ _ y) (locals-at y cx off (fx+ depth 1) acc))
-        (_ acc))))
-
-  ;; Descends into the child spanning off, collecting locals.
-  (def- locals-kids ((ks (list Sx)) (cx (fn (str) bool)) (off i64) (depth i64) (acc (list str))) -> (list str)
-    (cond
-      ((null ks) acc)
-      ((inside-p (car ks) off) (locals-at (car ks) cx off (fx+ depth 1) acc))
-      (t (locals-kids (cdr ks) cx off depth acc)))))
+        (_ acc)))))
