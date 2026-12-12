@@ -1572,8 +1572,24 @@ private func xaAirOptLDpFnNogcP(_ blocks: [Any], _ b: Int64, _ nb: Int64) -> Any
 private func xaAirOptLDpPureSt(_ st: Any?, _ nogcNotcP: Any?) -> Any? {
     let pm = st[4]
     let am = st[5]
-    let pm1 = (nogcNotcP != nil ? pm : (Int64(pm.count) == 0 ? pm : xaAirOptDpKeepPtrInv(mapKeys(pm), pm, [:])))
-    let am1 = (nogcNotcP != nil ? am : (Int64(am.count) == 0 ? am : xaAirOptDpKeepVl(mapKeys(am), am, [:])))
+    let pm1 = ({
+        if nogcNotcP != nil {
+            return pm
+        } else if Int64(pm.count) == 0 {
+            return pm
+        } else {
+            return xaAirOptDpKeepPtrInv(mapKeys(pm), pm, [:])
+        }
+    }())
+    let am1 = ({
+        if nogcNotcP != nil {
+            return am
+        } else if Int64(am.count) == 0 {
+            return am
+        } else {
+            return xaAirOptDpKeepVl(mapKeys(am), am, [:])
+        }
+    }())
     return [st[0], st[1], st[2], st[3], pm1, am1, st[6], st[7]]
 }
 
@@ -2087,7 +2103,12 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                 op == "call.rt" &&
                 pairp(args.1) &&
                 xaAirVOpTag(nth(1, args)) == "var" &&
-                xaAirOptDpLenPresRtP(xaAirVCalleeName(args)) != nil) {
+                ({
+                    let rtn = xaAirVCalleeName(args)
+                    return (xaAirOptDpLenPresRtP(rtn) != nil ||
+                        ((rtn == "rt_fbip_vec_set" || rtn == "rt_b_vec_set") &&
+                            (ptrM0a.index(forKey: "s104:" + xaAirOptDpRefGet(xaAirVOpArg1(nth(1, args)), ptrM0a)) != nil)))
+                }()) != nil) {
                 return xaAirVOpArg1(nth(1, args))
             } else {
                 return nil

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3311,6 +3311,28 @@ func xaAirDpVecKindP(fs any) any {
 	}
 }
 
+// True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`.
+// local
+func xaAirDpPackedVecKindP(fs any) any {
+	if (fs == nil) {
+		return nil
+	} else if (pairp(alHead(fs)) &&
+		alEqual(alStr(alHead(alHead(fs))), "kind") &&
+		pairp(alTail(alHead(fs))) &&
+		alTruthy(func() any {
+			k := alStr(nth(1, alHead(fs)))
+			return (alEqual(k, "i64-vec") ||
+				alEqual(k, "i32-vec") ||
+				alEqual(k, "f64-vec") ||
+				alEqual(k, "f32-vec") ||
+				alEqual(k, "u8-vec"))
+		}())) {
+		return true
+	} else {
+		return xaAirDpPackedVecKindP(alTail(fs))
+	}
+}
+
 // Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it).
 func xaAirOptKbLowStep(m any, step int64) any {
 	if ((step >= 65536) || (!(alMod(m, alWrap((step * 2))) == 0))) {
@@ -3372,7 +3394,7 @@ func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any,
 		k := func() any { if alTruthy(vk) { return xaAirDpLenIsFact(fs) }; return nil }()
 		if (!(k == nil)) {
 			return alCons(alSym("imm"), k)
-		} else if (alTruthy(vk) ||
+		} else if (alTruthy(xaAirDpPackedVecKindP(fs)) ||
 			((alLen(ptrM) > 0) && (alHas(ptrM, alCat("s104:", vn)) || alHas(ptrM, alCat("s104:", rv))))) {
 			ck := alCat("vl:", rv)
 			hit := alGet(addM0, ck)
