@@ -101,14 +101,16 @@
   ;; Weight c (0 um, 1 ul, 2 mm, 3 ml, 4 ll, 5 log-likelihood term) of group observation s in scratch lanes w.
   (defmacro wt (w s c) `(f64-vec-ref ,w (fx+ (fx* 6 ,s) ,c)))
 
-  ;; Lanes k.. of one location information row of four observations with precomputed row deltas d2, d3, d4.
-  (def- loc-row4 ((x f64-vec) (v !f64-vec) (k i64) (d2 i64) (d3 i64) (d4 i64) (xo i64) (xe i64)
-                  (a1 f64) (a2 f64) (a3 f64) (a4 f64) (m1 f64) (m2 f64) (m3 f64) (m4 f64)) -> !f64-vec
-    (let ((s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref v k) (f64* m1 (f64* a1 (f64-vec-ref x xo))))
-                               (f64* m2 (f64* a2 (f64-vec-ref x (fx+ xo d2)))))
-                         (f64* m3 (f64* a3 (f64-vec-ref x (fx+ xo d3)))))
-                   (f64* m4 (f64* a4 (f64-vec-ref x (fx+ xo d4)))))))
-      (if (fx< xo xe) (loc-row4 x (f64-vec-set v k s) (fx+ k 1) d2 d3 d4 (fx+ xo 1) xe a1 a2 a3 a4 m1 m2 m3 m4)
+  ;; Lanes k.. of one location information row of four observations using pre-multiplied row weights ma1..ma4
+  ;; (6 GP + 4 FP params: zero stack argument spills, half the inner multiplies).
+  (def- loc-row4 ((x f64-vec) (v !f64-vec) (k i64) (p i64) (xo i64) (xe i64)
+                  (ma1 f64) (ma2 f64) (ma3 f64) (ma4 f64)) -> !f64-vec
+    (let* ((p2 (fxshl p 1))
+           (s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref v k) (f64* ma1 (f64-vec-ref x xo)))
+                                (f64* ma2 (f64-vec-ref x (fx+ xo p))))
+                          (f64* ma3 (f64-vec-ref x (fx+ xo p2))))
+                    (f64* ma4 (f64-vec-ref x (fx+ xo (fx+ p2 p)))))))
+      (if (fx< xo xe) (loc-row4 x (f64-vec-set v k s) (fx+ k 1) p (fx+ xo 1) xe ma1 ma2 ma3 ma4)
         (f64-vec-set v k s))))
 
   ;; Location rows i.. (1 <= i < q - 1, covariate x(i - 1)) of four consecutive observations whose design rows
@@ -118,12 +120,13 @@
     (let* ((xo (fx+ o1 (fx- i 1))) (p2 (fxshl p 1)) (p3 (fx+ p2 p))
            (a1 (f64-vec-ref x xo)) (a2 (f64-vec-ref x (fx+ xo p)))
            (a3 (f64-vec-ref x (fx+ xo p2))) (a4 (f64-vec-ref x (fx+ xo p3)))
-           (m1 (wt w 0 2)) (m2 (wt w 1 2)) (m3 (wt w 2 2)) (m4 (wt w 3 2))
+           (ma1 (f64* (wt w 0 2) a1)) (ma2 (f64* (wt w 1 2) a2))
+           (ma3 (f64* (wt w 2 2) a3)) (ma4 (f64* (wt w 3 2) a4))
            (ri (fx+ (fx+ q 1) (fx* i q))) (si (fx+ (fx+ (fx+ q 1) (fx* (fx- q 1) q)) i))
            ((v1 !f64-vec) (lane4 v (fx+ i 1) (f64* (wt w 0 0) a1) (f64* (wt w 1 0) a2) (f64* (wt w 2 0) a3) (f64* (wt w 3 0) a4)))
-           ((v2 !f64-vec) (lane4 v1 ri (f64* m1 a1) (f64* m2 a2) (f64* m3 a3) (f64* m4 a4)))
+           ((v2 !f64-vec) (lane4 v1 ri ma1 ma2 ma3 ma4))
            ((v3 !f64-vec) (lane4 v2 si (f64* (wt w 0 3) a1) (f64* (wt w 1 3) a2) (f64* (wt w 2 3) a3) (f64* (wt w 3 3) a4)))
-           ((u !f64-vec) (loc-row4 x v3 (fx+ ri 1) p p2 p3 o1 xo a1 a2 a3 a4 m1 m2 m3 m4)))
+           ((u !f64-vec) (loc-row4 x v3 (fx+ ri 1) p o1 xo ma1 ma2 ma3 ma4)))
       (if (fx< (fx+ i 1) (fx- q 1)) (loc-rows4 x w u q (fx+ i 1) o1 p) u)))
 
   ;; Adds four consecutive observations, starting at row i, whose weights are in the scratch lanes w: the lanes
@@ -185,12 +188,46 @@
                     ((u !f64-vec) (group4 x s4 out p i)))
                (likelihood kind y e x b p (fx+ i 4) size logs inv s4 u)))))))
 
+  ;; Writes one Weibull observation's derivative weights and log-likelihood term directly into scratch s[k..k+5],
+  ;; reusing precomputed ni = -inv and inv2 = inv * inv without a 9-arg helper call.
+  (defmacro put-weibull-wt (s k z de ni inv2 logs yi)
+    `(let* ((k# ,k) (z# ,z) (de# ,de) (w# (m/exp z#)) (u# (f64- de# w#))
+            (nz# (f64- 0.0 z#)) (a# (f64- u# (f64* w# z#)))
+            ((s1# !f64-vec) (f64-vec-set (f64-vec-set ,s k# (f64* ,ni u#)) (fx+ k# 1) (f64- (f64* nz# u#) de#)))
+            ((s2# !f64-vec) (f64-vec-set (f64-vec-set s1# (fx+ k# 2) (f64* ,inv2 w#)) (fx+ k# 3) (f64* ,ni a#))))
+       (f64-vec-set (f64-vec-set s2# (fx+ k# 4) (f64* nz# a#)) (fx+ k# 5)
+                    (f64- (f64- (f64* de# z#) w#) (f64* de# (f64+ ,logs ,yi))))))
+
+  ;; Accumulates Weibull censored likelihood and derivatives four observations per sweep with inlined weight math.
+  (def- likelihood-weibull ((y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (i i64) (size i64)
+                            (logs f64) (inv f64) (ni f64) (inv2 f64) (w !f64-vec) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i size) out)
+      ((fx> (fx+ i 4) size) (likelihood-one 'weibull y e x b p i size logs inv w out))
+      (t (let* ((b0 (f64-vec-ref b 0)) ((m !f64-vec) (location4 x b w (fx* i p) 0 p b0 b0 b0 b0))
+                (y1 (f64-vec-ref y i)) (y2 (f64-vec-ref y (fx+ i 1)))
+                (y3 (f64-vec-ref y (fx+ i 2))) (y4 (f64-vec-ref y (fx+ i 3)))
+                (z1 (f64* (f64- y1 (f64-vec-ref m 24)) inv)) (z2 (f64* (f64- y2 (f64-vec-ref m 25)) inv))
+                (z3 (f64* (f64- y3 (f64-vec-ref m 26)) inv)) (z4 (f64* (f64- y4 (f64-vec-ref m 27)) inv)))
+           (if (not (f64= (f64+ (f64+ (f64- z1 z1) (f64- z2 z2)) (f64+ (f64- z3 z3) (f64- z4 z4))) 0.0))
+             (likelihood-one 'weibull y e x b p i size logs inv m out)
+             (let* (((s1 !f64-vec) (put-weibull-wt m 0 z1 (event-f64 (i64-vec-ref e i)) ni inv2 logs y1))
+                    ((s2 !f64-vec) (put-weibull-wt s1 6 z2 (event-f64 (i64-vec-ref e (fx+ i 1))) ni inv2 logs y2))
+                    ((s3 !f64-vec) (put-weibull-wt s2 12 z3 (event-f64 (i64-vec-ref e (fx+ i 2))) ni inv2 logs y3))
+                    ((s4 !f64-vec) (put-weibull-wt s3 18 z4 (event-f64 (i64-vec-ref e (fx+ i 3))) ni inv2 logs y4))
+                    ((u !f64-vec) (group4 x s4 out p i)))
+               (likelihood-weibull y e x b p (fx+ i 4) size logs inv ni inv2 s4 u)))))))
+
   ;; Computes [log likelihood, score..., negative Hessian row-major...] for a candidate fit.
   (def- evaluate ((kind sym) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (size i64)) -> f64-vec
     (let* ((q (fx+ p 2)) (ls (f64-vec-ref b (fx- q 1))) (inv (m/exp (f64- 0.0 ls)))
            (lanes (fx+ 1 (fx+ q (fx* q q)))))
       (if (not (and (n/finite? inv) (f64> inv 0.0))) (f64-vec-make lanes (f64/ 0.0 0.0))
-        (c/symmetric-info (likelihood kind y e x b p 0 size ls inv (f64-vec-make 28 0.0) (f64-vec-make lanes 0.0)) q))))
+        (c/symmetric-info
+          (if (eq kind 'weibull)
+            (likelihood-weibull y e x b p 0 size ls inv (f64- 0.0 inv) (f64* inv inv) (f64-vec-make 28 0.0) (f64-vec-make lanes 0.0))
+            (likelihood kind y e x b p 0 size ls inv (f64-vec-make 28 0.0) (f64-vec-make lanes 0.0)))
+          q))))
 
   ;; Tests dimensions and capacities before log-time, normalized-design, or Hessian allocation.
   (def- (valid-aft? a) ((ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> bool
@@ -218,14 +255,90 @@
            ((v !f64-vec) (f64-vec-set (f64-vec-make q 0.0) 0 (f64+ mu shift))))
       (f64-vec-set v (fx- q 1) (m/log (n/max-f 0.25 s)))))
 
+  ;; Copies one covariate column j (stride p) from row-major design x into a contiguous N-lane vector.
+  (def- extract-col ((x f64-vec) (out !f64-vec) (i i64) (off i64) (p i64) (size i64)) -> f64-vec
+    (if (fx>= i size) out
+      (extract-col x (f64-vec-set out i (f64-vec-ref x off)) (fx+ i 1) (fx+ off p) p size)))
+
+  ;; Transposes row-major N x p design x into p contiguous N-lane column vectors for AVX2 dot/axpy sweeps.
+  (def- design-cols ((x f64-vec) (size i64) (p i64) (j i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= j p) out
+      (design-cols x size p (fx+ j 1) (put out j (extract-col x (f64-vec-make size 0.0) 0 j p size)))))
+
+  ;; Computes linear predictor mu = b[0] + sum_j b[j+1] * cols[j] via in-place AVX2+FMA3 f64-vec-axpy.
+  (def- linpred-cols ((cols (vec f64-vec)) (b f64-vec) (j i64) (p i64) (mu !f64-vec)) -> f64-vec
+    (if (fx>= j p) mu
+      (linpred-cols cols b (fx+ j 1) p (f64-vec-axpy (f64-vec-ref b (fx+ j 1)) (at cols j) mu))))
+
+  ;; Holds the packed scalar accumulators and output weight vectors for a columnar Weibull sweep.
+  (struct ColWeights (ok bool) (ll f64) (g0 f64) (gl f64) (h00 f64) (h0l f64) (hll f64)
+                     (um f64-vec) (mm f64-vec) (ml f64-vec))
+
+  ;; Evaluates Weibull residual weights for all N observations in one tight pass, writing um, mm, ml vectors
+  ;; and keeping all 6 scalar accumulators unboxed; returns ok=nil if any standardized residual is non-finite.
+  (def- weibull-weights ((y f64-vec) (e i64-vec) (mu f64-vec) (um !f64-vec) (mm !f64-vec) (ml !f64-vec)
+                         (i i64) (size i64) (logs f64) (inv f64) (ni f64) (inv2 f64)
+                         (ll f64) (g0 f64) (gl f64) (h00 f64) (h0l f64) (hll f64)) -> ColWeights
+    (if (fx>= i size)
+      (make-colweights t ll g0 gl h00 h0l hll um mm ml)
+      (let* ((yi (f64-vec-ref y i)) (z (f64* (f64- yi (f64-vec-ref mu i)) inv)))
+        (if (not (f64= (f64- z z) 0.0))
+          (make-colweights nil 0.0 0.0 0.0 0.0 0.0 0.0 um mm ml)
+          (let* ((de (event-f64 (i64-vec-ref e i))) (w (m/exp z)) (u (f64- de w))
+                 (nz (f64- 0.0 z)) (a (f64- u (f64* w z)))
+                 (umi (f64* ni u)) (mmi (f64* inv2 w)) (mli (f64* ni a)))
+            (weibull-weights y e mu (f64-vec-set um i umi) (f64-vec-set mm i mmi) (f64-vec-set ml i mli)
+              (fx+ i 1) size logs inv ni inv2
+              (f64+ ll (f64- (f64- (f64* de z) w) (f64* de (f64+ logs yi))))
+              (f64+ g0 umi) (f64+ gl (f64- (f64* nz u) de))
+              (f64+ h00 mmi) (f64+ h0l mli) (f64+ hll (f64* nz a))))))))
+
+  ;; Fills one lower-triangular row r of H[1..p, 1..p] by AVX2+FMA3 f64-vec-dot against pre-weighted column xw.
+  (def- gram-row-cols ((cols (vec f64-vec)) (xw f64-vec) (out !f64-vec) (base i64) (c i64) (r i64)) -> !f64-vec
+    (if (fx> c r) out
+      (gram-row-cols cols xw (f64-vec-set out (fx+ base c) (f64-vec-dot xw (at cols c))) base (fx+ c 1) r)))
+
+  ;; Populates covariate score lanes, intercept/scale cross lanes, and lower-triangular Gram matrix via AVX2 kernels.
+  (def- gram-cols ((cols (vec f64-vec)) (um f64-vec) (mm f64-vec) (ml f64-vec)
+                   (out !f64-vec) (r i64) (p i64) (q i64)) -> !f64-vec
+    (if (fx>= r p) out
+      (let* ((xr (at cols r)) (ri (fx+ r 1)) (row-off (fx+ (fx+ q 1) (fx* ri q)))
+             (scale-off (fx+ (fx+ q 1) (fx* (fx- q 1) q))) (xw (f64-vec-mul mm xr))
+             ((o1 !f64-vec) (f64-vec-set out (fx+ ri 1) (f64-vec-dot um xr)))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ scale-off ri) (f64-vec-dot ml xr)))
+             ((o3 !f64-vec) (f64-vec-set o2 row-off (f64-vec-sum xw)))
+             ((o4 !f64-vec) (gram-row-cols cols xw o3 (fx+ row-off 1) 0 r)))
+        (gram-cols cols um mm ml o4 (fx+ r 1) p q))))
+
+  ;; Columnar AVX2 evaluator for Weibull fits with p > 0 and N >= 64, reusing transposed columns across Newton sweeps.
+  (def- evaluate-weibull-cols ((y f64-vec) (e i64-vec) (cols (vec f64-vec)) (b f64-vec) (p i64) (size i64)) -> f64-vec
+    (let* ((q (fx+ p 2)) (ls (f64-vec-ref b (fx- q 1))) (inv (m/exp (f64- 0.0 ls)))
+           (lanes (fx+ 1 (fx+ q (fx* q q)))))
+      (if (not (and (n/finite? inv) (f64> inv 0.0))) (f64-vec-make lanes (f64/ 0.0 0.0))
+        (let* ((mu (linpred-cols cols b 0 p (f64-vec-make size (f64-vec-ref b 0))))
+               (cw (weibull-weights y e mu (f64-vec-make size 0.0) (f64-vec-make size 0.0) (f64-vec-make size 0.0)
+                     0 size ls inv (f64- 0.0 inv) (f64* inv inv) 0.0 0.0 0.0 0.0 0.0 0.0)))
+          (if (not (colweights-ok cw))
+            (f64-vec-make lanes (f64/ 0.0 0.0))
+            (let* ((q1 (fx+ q 1)) (sbase (fx+ q1 (fx* (fx- q 1) q)))
+                   ((o0 !f64-vec) (f64-vec-set (f64-vec-make lanes 0.0) 0 (colweights-ll cw)))
+                   ((o1 !f64-vec) (f64-vec-set (f64-vec-set o0 1 (colweights-g0 cw)) q (colweights-gl cw)))
+                   ((o2 !f64-vec) (f64-vec-set (f64-vec-set o1 q1 (colweights-h00 cw)) sbase (colweights-h0l cw)))
+                   ((o3 !f64-vec) (f64-vec-set o2 (fx+ sbase (fx- q 1)) (colweights-hll cw)))
+                   ((o4 !f64-vec) (gram-cols cols (colweights-um cw) (colweights-mm cw) (colweights-ml cw) o3 0 p q)))
+              (c/symmetric-info o4 q)))))))
+
   ;; Runs a reproducible number of full Newton updates on a well-scaled, packed design.
   (def (surv-aft-newton a) ((kind sym) (ts f64-vec) (e i64-vec) (x f64-vec) (p int) (sweeps int) (shift f64) (limits a)) -> (r/Result f64-vec str)
     (if (not (and (fixnump p) (fixnump sweeps) (fx>= sweeps 1) (fx<= sweeps (c/limits-iterations limits))
                   (family? kind) (n/finite? shift) (valid-aft? ts e x p limits)))
       (r/Err "survival: invalid fixed AFT inputs")
-      (let* ((size (f64-vec-len ts)) (y (log-times ts (f64-vec-make size 0.0) 0 size)))
-        (c/fixed-newton (lambda ((b f64-vec)) -> f64-vec (evaluate kind y e x b p size))
-          (start-params y size (fx+ p 2) shift) sweeps limits))))
+      (let* ((size (f64-vec-len ts)) (y (log-times ts (f64-vec-make size 0.0) 0 size))
+             (eval-fn (if (and (eq kind 'weibull) (fx> p 0) (fx>= size 64))
+                        (let ((cols (design-cols x size p 0 (vec-make p (f64-vec-make 0 0.0)))))
+                          (lambda ((b f64-vec)) -> f64-vec (evaluate-weibull-cols y e cols b p size)))
+                        (lambda ((b f64-vec)) -> f64-vec (evaluate kind y e x b p size)))))
+        (c/fixed-newton eval-fn (start-params y size (fx+ p 2) shift) sweeps limits))))
 
   ;; Extracts observed information from the candidate's packed objective and derivatives.
   (def- information ((v f64-vec) (out !f64-vec) (off i64) (i i64) (size i64)) -> f64-vec
@@ -296,7 +409,11 @@
            (let* ((raw (log-times ts (f64-vec-make size 0.0) 0 size))
                   (center (f64/ (start-sum raw 0 size 0.0 nil 0.0) (f64 size)))
                   (y (shift-times raw (f64-vec-make size 0.0) center 0 size)) (data (car z)))
-             (match (c/maximize (lambda ((b f64-vec)) -> f64-vec (evaluate kind y e data b p size))
+             (match (c/maximize
+                      (if (and (eq kind 'weibull) (fx> p 0) (fx>= size 64))
+                        (let ((cols (design-cols data size p 0 (vec-make p (f64-vec-make 0 0.0)))))
+                          (lambda ((b f64-vec)) -> f64-vec (evaluate-weibull-cols y e cols b p size)))
+                        (lambda ((b f64-vec)) -> f64-vec (evaluate kind y e data b p size)))
                       (start-params y size q 0.0) limits t)
                ((r/Err err) (r/Err err))
                ((r/Ok opt) (finish kind (car (car opt)) (cdr (car opt)) (cdr z) q (cdr opt) center
