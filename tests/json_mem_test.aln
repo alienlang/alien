@@ -130,6 +130,25 @@
 (def jsonrpc-encode-result () -> str
   (verdict (fx= (len (rpc/encode-result 1 (ctl))) 30000036) "jsonrpc encode-result"))
 
+;; A 600-element array whose first element is a 64,000-byte string and whose other elements are 1.
+(def- skewed () -> any
+  (let (((v (!vec any)) (vec-make 600 1)))
+    (put v 0 (rep "q" 64000))))
+
+;; Total output length of k encodes (sjson when sj, else json/stringify) of fresh copies of v.
+(def- enc-total (v (k i64) (acc i64) (sj bool)) -> i64
+  (if (fx<= k 0)
+    acc
+    (enc-total v (fx- k 1) (fx+ acc (len (if sj (sj/encode (put v 1 k)) (json/stringify (put v 1 k))))) sj)))
+
+;; sjson/encode 96 times on an array whose first element dwarfs its siblings (the presize must not follow it).
+(def sjson-encode-skewed () -> str
+  (verdict (fx= (enc-total (skewed) 96 0 t) 6259479) "sjson skewed presize"))
+
+;; json/stringify 96 times on the same skewed array.
+(def json-stringify-skewed () -> str
+  (verdict (fx= (enc-total (skewed) 96 0 nil) 6259479) "json skewed presize"))
+
 ;; The first failing case's message, or JSON_MEM_OK when every case passes.
 (def- run-all ((cases (list (fn () str)))) -> str
   (if (null cases)
@@ -141,4 +160,5 @@
 (def main () -> str
   (run-all (list sjson-escapes sjson-unicode json-escapes json-unique-unicode jsonl-escapes jsonrpc-escapes
                  lsp-escapes lsp-unicode lsp-reader-escapes sjson-encode sjson-encode-pretty sjson-json-escape
-                 json-quote-str json-stringify json-invalid-key lsp-json-quote lsp-json-encode jsonrpc-encode-result)))
+                 json-quote-str json-stringify json-invalid-key lsp-json-quote lsp-json-encode jsonrpc-encode-result
+                 sjson-encode-skewed json-stringify-skewed)))
