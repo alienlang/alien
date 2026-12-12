@@ -188,7 +188,7 @@
     (cond
       ((null in-path)
        (xar-err "missing --file <in.aln> or <in.aln> (use --help for usage)"))
-      ((not (xar-regular-file-p in-path))
+      ((not (xar-try-regular-file-p in-path))
        (xar-err (cat "input file not found: " in-path)))
       ((not (null (xar-validate-out-path out-path in-path)))
        (xar-err (xar-validate-out-path out-path in-path)))
