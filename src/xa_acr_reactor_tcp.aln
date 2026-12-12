@@ -125,7 +125,7 @@
 
 ;; Return Alien-S v2 routines for the worker-local hazard-pinned io_uring pbuf read fast path.
 (def- xa-acr-reactor-tcp-upb-pinned-routines ()
-  '(
+  `(
     ;; Worker-local io_uring multishot RECV read fast path using hazard pins (zero atomic RMWs, zero heap push).
     ;; Called only on a worker for 0 < max_b <= 4096, (tmo_ms < 0 || tmo_ms >= 50), pbuf on, pins active.
     ;; Returns a fresh Alien string / "" / nil on completion, or fixnum 0 to fall back to rt_acr_tcp_read_core.
@@ -171,10 +171,17 @@
                     (progn (store-rel i64 (i64->ptr sb) 0 0) (store-rel i64 (i64->ptr ps) 0 0) (ret (nil))))
                   (store i64 (i64->ptr tslot) 16 0)
                   (if (and (== (load i32 (i64->ptr e) 8) (trunc i32 0)) (== (load i64 (i64->ptr e) 24) 0))
-                    (progn
-                      (if (and (== (call "rt_acr_uring_cq_ready" r) 0) (!= (call "rt_acr_uring_needs_enter" r) 0))
-                        (call-void "rt_acr_uring_wait" r 0))
-                      (if (and (!= (call "rt_acr_uring_cq_ready" r) 0) (== (load-acq i64 (i64->ptr r) 216) 0))
+                    (let ((q_empty i64 (if (and (== (load-acq i64 (i64->ptr cw) 8) 0)
+                                                (== (load-acq i64 (i64->ptr cw) 80) 0)) 1 0))
+                          (pend i64 (call "rt_acr_uring_pending" r)))
+                      (if (!= pend 0)
+                        (call-void "rt_acr_uring_submit_wait" r pend 0)
+                        (if (and (!= q_empty 0) (== (call "rt_acr_uring_cq_ready" r) 0) (!= (call "rt_acr_uring_needs_enter" r) 0))
+                          (call-void "rt_acr_uring_wait" r 0)))
+                      (if (and (!= (call "rt_acr_uring_cq_ready" r) 0) (== (load-acq i64 (i64->ptr r) 216) 0)
+                               (or (!= q_empty 0)
+                                   (>= (and (- (zext i64 (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 104)) 0))
+                                               (zext i64 (load i32 (i64->ptr (load i64 (i64->ptr r) 96)) 0))) 4294967295) 16)))
                         (set! wk (call "rt_acr_uring_harvest_locked" sb r 0)))))
                   (let ((got i64 (call "rt_acr_upb_take_locked" r e lbuf max_b)))
                     (if (> got 0)
@@ -241,7 +248,7 @@
                     (store-rel i64 (i64->ptr sb) 0 0)
                     (store-rel i64 (i64->ptr ps) 0 0)
                     (if (!= wk 0) (call "rt_acr_wake_batch_on_worker" cw wk 0))
-                    (call-void "rt_acr_park_wait_io" act)
+                    ,(xa-acr-links-io-fast-handoff-form 63)
                     (while (== (load-acq i64 (i64->ptr w) 56) 0)
                       (call-void "rt_acr_park_wait_io" act))
                     (let ((rc i64 (load i64 (i64->ptr w) 48)))

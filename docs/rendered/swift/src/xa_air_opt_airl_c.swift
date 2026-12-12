@@ -156,9 +156,10 @@ private func xaAirOptLDmLzBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: 
     } else {
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
-        let l1 = xaAirOptLDmLzInsts(insts, 0, Int64(insts.count), valtbl, lzm)
-        let l2 = xaAirOptLDmLzGuard(blk, blocks, blkidx, l1)
-        return xaAirOptLDmLzBlks(blocks, b + 1, nb, blkidx, valtbl, l2)
+        let __th_1 = lzm
+        let __th_2 = xaAirOptLDmLzInsts(insts, 0, Int64(insts.count), valtbl, __th_1)
+        let __th_3 = xaAirOptLDmLzGuard(blk, blocks, blkidx, __th_2)
+        return xaAirOptLDmLzBlks(blocks, b + 1, nb, blkidx, valtbl, __th_3)
     }
 }
 
@@ -608,7 +609,10 @@ private func xaAirOptLSlCandDesc(_ fn: Any?) -> Any? {
     let blks = xaAirFnBlocks(fn)
     let nb = Int64(blks.count)
     let attrs = xaAirFnAttrs(fn)
-    if (nb <= 0 || xaAirVHasAttrP(attrs, "entry") != nil || !(xaListLen(xaAirFnRets(fn)) == 1)) {
+    if (nb <= 0 ||
+        !mapp(xaAirFnBlkidx(fn)) ||
+        xaAirVHasAttrP(attrs, "entry") != nil ||
+        !(xaListLen(xaAirFnRets(fn)) == 1)) {
         return nil
     } else {
         let r = xaAirOptLSlPeelGuards(0, blks, xaAirFnBlkidx(fn), 8, [:], nil)
@@ -982,7 +986,9 @@ private func xaAirOptLSlFlattenSm(_ ks: Any?, _ sm: Any?, _ lim: Any?, _ out: An
 
 /// Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup.
 private func xaAirOptLSlInlineFn(_ fn: Any?, _ cands: Any?) -> Any? {
-    if !(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != nil) {
+    if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != nil) ||
+        !mapp(xaAirFnValtbl(fn)) ||
+        !mapp(xaAirFnBlkidx(fn))) {
         return fn
     } else {
         let blks = xaAirFnBlocks(fn)
@@ -1309,7 +1315,10 @@ private func xaAirOptLSlFindNtLoop(_ insts: Any?, _ i: Any?, _ n: Any?, _ lcands
 
 /// Splice pure-scalar multi-block loop tailcalls and single-site non-tail loop calls into `fn`.
 private func xaAirOptLSlTailLoopFn(_ fn: Any?, _ lcands: Any?) -> Any? {
-    if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != nil) || Int64(xaAirFnBlocks(fn).count) > 56) {
+    if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != nil) ||
+        !mapp(xaAirFnValtbl(fn)) ||
+        !mapp(xaAirFnBlkidx(fn)) ||
+        Int64(xaAirFnBlocks(fn).count) > 56) {
         return fn
     } else {
         let blks = xaAirFnBlocks(fn)
@@ -1840,16 +1849,18 @@ private func xaAirOptLIcSpliceInsts(_ pInsts: Any?, _ cName: Any?, _ tInsts: Any
     if hoistBeforeCmp != nil {
         let a0 = xaAirOptLIcPushVec(pInsts, 0, np - 1, nil)
         let a1 = (nt == 0 ? a0 : xaAirOptLIcPushArm(tInsts, 0, nt, a0))
-        let a2 = (ne == 0 ? a1 : xaAirOptLIcPushArm(eInsts, 0, ne, a1))
-        let a3 = (lastI, a2)
-        let a4 = xaAirOptLIcPushList(selInsts, a3)
-        return xaAirListToVec(reverse(a4))
+        let __th_1 = (ne == 0 ? a1 : xaAirOptLIcPushArm(eInsts, 0, ne, a1))
+        let __th_2 = (lastI, __th_1)
+        let __th_3 = xaAirOptLIcPushList(selInsts, __th_2)
+        let __th_4 = reverse(__th_3)
+        return xaAirListToVec(__th_4)
     } else {
         let a0 = xaAirOptLIcPushVec(pInsts, 0, np, nil)
         let a1 = (nt == 0 ? a0 : xaAirOptLIcPushArm(tInsts, 0, nt, a0))
-        let a2 = (ne == 0 ? a1 : xaAirOptLIcPushArm(eInsts, 0, ne, a1))
-        let a3 = xaAirOptLIcPushList(selInsts, a2)
-        return xaAirListToVec(reverse(a3))
+        let __th_1 = (ne == 0 ? a1 : xaAirOptLIcPushArm(eInsts, 0, ne, a1))
+        let __th_2 = xaAirOptLIcPushList(selInsts, __th_1)
+        let __th_3 = reverse(__th_2)
+        return xaAirListToVec(__th_3)
     }
 }
 

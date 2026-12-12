@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 71 effectful]
-# effects: sys-exec=6
+# [Alien pure view (python) | 215 fns, 0 structs | 89 effectful]
+# effects: sys-exec=5, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -42,6 +42,11 @@ def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of rang
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Fold an ASCII uppercase byte (A-Z) to lowercase (a-z).
@@ -408,18 +413,47 @@ def xac_macro_hex64_loop(s: str, i: int) -> bool:
         else:
             return None
 
+# Split stdout lines from a batched stat invocation, ignoring a single trailing newline.
+# local
+def xac_stat_split_lines(s: str, i: int, n: int, acc: XacStrlist) -> XacStrlist:
+    if (i >= n):
+        return reverse(acc)
+    else:
+        nl = bytes_find_byte(s, i, 10)
+        end = (n if (nl < 0) else nl)
+        ln = xac_trim(al_sub(s, i, end))
+        return xac_stat_split_lines(s, (n if (nl < 0) else al_wrap((nl + 1))), n, cons(ln, acc))
+
+# Stat metadata for multiple paths in one `/usr/bin/stat` call, returning matching lines or nil on error.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_stat_fps(paths: XacStrlist) -> Any:
+    if (paths is None):
+        return None
+    else:
+        cmd = (
+            append(["/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--"], paths)
+            if al_truthy(xac_host_is_macos_p())
+            else append(["/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--"], paths)
+        )
+        ex = sys_exec(cmd, "")
+        if (not al_num_eq(head(ex), 0)):
+            return None
+        else:
+            raw = nth(1, ex)
+            lines = xac_stat_split_lines(raw, 0, al_len(raw), None)
+            if al_num_eq(al_len(lines), al_len(paths)):
+                return lines
+            else:
+                return None
+
 # Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode.
 # local
 # !caps: (!fs-ro !exec !try)
 def xac_macro_compiler_stat_fp(path: str) -> Any:
-    ex = (
-        sys_exec(["/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--", path], "")
-        if al_truthy(xac_host_is_macos_p())
-        else sys_exec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--", path], "")
-    )
-    fp = xac_trim(nth(1, ex))
-    if (al_num_eq(head(ex), 0) and (al_len(fp) > 0)):
-        return fp
+    lines = xac_macro_stat_fps([path])
+    if (pairp(lines) and (al_len(head(lines)) > 0)):
+        return head(lines)
     else:
         return None
 
@@ -499,10 +533,11 @@ def xac_macro_publish_comp_sha(dir: str, cf: str, digest: str) -> Any:
         return None
 
 # Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
-# binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`.
+# binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`,
+# reusing an optional precomputed stat fingerprint `pre-sfp` to avoid duplicate `/usr/bin/stat` forks.
 # local
 # !caps: (!fs !exec !try)
-def xac_macro_compiler_digest(dir: str, path: str, size: int) -> Any:
+def xac_macro_compiler_digest_fp(dir: str, path: str, size: int, pre_sfp: Any) -> Any:
     r = xa_try(
         (lambda : (
             (
@@ -530,11 +565,44 @@ def xac_macro_compiler_digest(dir: str, path: str, size: int) -> Any:
                                     )
                             )(xac_macro_read_comp_sha(cf))
                     )(xac_path_join(dir, ("comp_" + xac_macro_digest(("comp-sha-v1\n" + path + "\n" + sfp)) + ".sha256")))))
-            )(xac_macro_compiler_stat_fp(path))
+            )((pre_sfp if (stringp(pre_sfp) and (al_len(pre_sfp) > 0)) else xac_macro_compiler_stat_fp(path)))
         ))
     )
     if al_eq(al_at(r, 0), sym("ok")):
         return al_at(r, 1)
+    else:
+        return None
+
+# Compute or load the verified compiler binary SHA-256 digest without a precomputed stat fingerprint.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_compiler_digest(dir: str, path: str, size: int) -> Any:
+    return xac_macro_compiler_digest_fp(dir, path, size, None)
+
+# Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`),
+# optionally reusing a pre-verified `#(real-path stat-tuple digest)` record to avoid a second `/usr/bin/stat` fork.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_context_with(opts: XacOpts, compiler: str, pre_comp: Any) -> Any:
+    dir = xac_macro_cache_dir(opts)
+    reuse = (
+        (
+            (
+                stringp(al_at(pre_comp, 0)) and
+                (stringp(al_at(pre_comp, 2)) and al_equal(al_at(pre_comp, 1), xac_try_stat(al_at(pre_comp, 0))))
+            )
+            if al_truthy(pre_comp)
+            else None
+        )
+        if al_truthy(dir)
+        else None
+    )
+    path = (None if (dir is None) else (al_at(pre_comp, 0) if al_truthy(reuse) else xac_realpath(compiler)))
+    st = (None if (path is None) else (al_at(pre_comp, 1) if al_truthy(reuse) else xac_try_stat(path)))
+    digest = (None if (st is None) else (al_at(pre_comp, 2) if al_truthy(reuse) else (xac_macro_compiler_digest(dir, path, head(st)) if al_truthy(xac_stat_regular_p(st)) else None)))
+    mode = ("acr" if al_truthy(opts.get("acr")) else "stock")
+    if (al_truthy(digest) and al_equal(st, xac_try_stat(path))):
+        return cons(dir, format_sexp([path, st, digest, mode]))
     else:
         return None
 
@@ -543,15 +611,7 @@ def xac_macro_compiler_digest(dir: str, path: str, size: int) -> Any:
 # local
 # !caps: (!fs !exec !try)
 def xac_macro_context(opts: XacOpts, compiler: str) -> Any:
-    dir = xac_macro_cache_dir(opts)
-    path = (xac_realpath(compiler) if al_truthy(dir) else None)
-    st = (xac_try_stat(path) if al_truthy(path) else None)
-    digest = (xac_macro_compiler_digest(dir, path, head(st)) if al_truthy(xac_stat_regular_p(st)) else None)
-    mode = ("acr" if al_truthy(opts.get("acr")) else "stock")
-    if (al_truthy(digest) and al_equal(st, xac_try_stat(path))):
-        return cons(dir, format_sexp([path, st, digest, mode]))
-    else:
-        return None
+    return xac_macro_context_with(opts, compiler, None)
 
 # Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 # local
@@ -752,6 +812,179 @@ def xac_macro_run_snapshot(runner: Any, entry: str, src: str) -> Any:
     else:
         return [1, "", tail(st)]
 
+# Collect exported macro names of a module from its `(export ...)` headers and local macro set `mset`.
+# local
+def xac_t2_exported_macs(hdrs: list[Any], mset: XacStrset, acc: XacStrlist) -> XacStrlist:
+    if ((hdrs is None) or al_num_eq(al_len(mset), 0)):
+        return acc
+    else:
+        h = head(hdrs)
+        if (pairp(h) and symbolp(head(h)) and al_equal(string_downcase(str(head(h))), "export")):
+            syms = tail(h)
+            if (pairp(syms) and symbolp(head(syms)) and al_equal(str(head(syms)), "*")):
+                return map_keys(mset)
+            else:
+                return xac_t2_exported_macs(tail(hdrs), mset, xac_t2_filter_macs(syms, mset, acc))
+        else:
+            return xac_t2_exported_macs(tail(hdrs), mset, acc)
+
+# Keep symbols in `syms` that belong to `mset`.
+# local
+def xac_t2_filter_macs(syms: Any, mset: XacStrset, acc: XacStrlist) -> XacStrlist:
+    if (not pairp(syms)):
+        return acc
+    else:
+        s = head(syms)
+        return xac_t2_filter_macs(tail(syms), mset, (
+            cons(string_downcase(str(s)), acc)
+            if (symbolp(s) and (not (s is None)) and (string_downcase(str(s)) in mset))
+            else acc
+        ))
+
+# Add `<pfx>/<m>` (or bare `<m>` when `pfx` is `""`) for each macro name `m` in `ms` into `acc`.
+# local
+def xac_t2_put_mac_targets(ms: XacStrlist, pfx: str, only_set: Any, acc: XacStrset) -> XacStrset:
+    if (ms is None):
+        return acc
+    else:
+        m = head(ms)
+        keep = (al_bool((only_set is None)) or al_bool((m in only_set)))
+        k = (m if al_num_eq(al_len(pfx), 0) else (pfx + "/" + m))
+        return xac_t2_put_mac_targets(tail(ms), pfx, only_set, (map_put(acc, k, True) if al_truthy(keep) else acc))
+
+# Parse `(import D [:as A] [:only (...)])` options into `(cons alias-or-nil only-set-or-nil)` for Tier-2 analysis.
+# local
+def xac_t2_imp_opts(opts: Any, alias: Any, only_set: Any) -> tuple[Any, Any]:
+    if (not (pairp(opts) and symbolp(head(opts)) and pairp(tail(opts)))):
+        return cons(alias, only_set)
+    else:
+        k = string_downcase(str(head(opts)))
+        if (al_equal(k, ":as") and symbolp(head(tail(opts))) and (not (head(tail(opts)) is None))):
+            return xac_t2_imp_opts(tail(tail(opts)), string_downcase(str(head(tail(opts)))), only_set)
+        elif al_equal(k, ":only"):
+            return xac_t2_imp_opts(tail(tail(opts)), alias, xac_mac_add_sym_list(head(tail(opts)), {}))
+        else:
+            return xac_t2_imp_opts(tail(tail(opts)), alias, only_set)
+
+# Collect all qualified and unqualified target symbols by which `hdrs` imports exported macros from `exp-macs`.
+# local
+def xac_t2_imp_targets(hdrs: list[Any], exp_macs: dict[str, XacStrlist], acc: XacStrset) -> XacStrset:
+    if (hdrs is None):
+        return acc
+    else:
+        h = head(hdrs)
+        if (pairp(h) and
+            symbolp(head(h)) and
+            al_equal(string_downcase(str(head(h))), "import") and
+            pairp(tail(h)) and
+            symbolp(head(tail(h))) and
+            (not (head(tail(h)) is None))):
+            dname = string_downcase(str(head(tail(h))))
+            if (not (dname in exp_macs)):
+                return xac_t2_imp_targets(tail(hdrs), exp_macs, acc)
+            else:
+                ms = exp_macs.get(dname)
+                io = xac_t2_imp_opts(tail(tail(h)), None, None)
+                alias = head(io)
+                oset = tail(io)
+                a1 = xac_t2_put_mac_targets(ms, dname, None, acc)
+                a2 = (xac_t2_put_mac_targets(ms, alias, None, a1) if stringp(alias) else (xac_t2_put_mac_targets(ms, "", oset, a1) if (not (oset is None)) else xac_t2_put_mac_targets(ms, "", None, a1)))
+                return xac_t2_imp_targets(tail(hdrs), exp_macs, a2)
+        else:
+            return xac_t2_imp_targets(tail(hdrs), exp_macs, acc)
+
+# Return true when any symbol token in AST worklist `stk` matches a key in `targets`.
+# local
+def xac_t2_any_sym_hit_p(stk: list[Any], targets: XacStrset) -> bool:
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            if ((not (x is None)) and (string_downcase(str(x)) in targets)):
+                return True
+            else:
+                return xac_t2_any_sym_hit_p(rem, targets)
+        elif pairp(x):
+            return xac_t2_any_sym_hit_p(cons(head(x), cons(tail(x), rem)), targets)
+        elif vecp(x):
+            return xac_t2_any_sym_hit_p(xac_macro_push_vec(x, 0, al_len(x), rem), targets)
+        else:
+            return xac_t2_any_sym_hit_p(rem, targets)
+
+# Return true when module `body` has both a private `def-`/`defun-local` and a `struct`/`data`/`trait`/`impl` decl
+# (guaranteed to trigger `xa-mod-flat-drops-privacy-p` when flattened).
+# local
+def xac_t2_mod_priv_decl_p(body: Any, has_priv: bool, has_decl: bool) -> bool:
+    if (al_truthy(has_priv) and al_truthy(has_decl)):
+        return True
+    elif (not pairp(body)):
+        return None
+    else:
+        f = head(body)
+        if (pairp(f) and symbolp(head(f))):
+            hn = string_downcase(str(head(f)))
+            return xac_t2_mod_priv_decl_p(tail(body), (has_priv if al_truthy(has_priv) else (al_equal(hn, "def-") or al_equal(hn, "defun-local"))), (
+                has_decl
+                if al_truthy(has_decl)
+                else (
+                    al_equal(hn, "struct") or
+                    (
+                        al_equal(hn, "defstruct") or
+                        (al_equal(hn, "data") or (al_equal(hn, "trait") or al_equal(hn, "impl")))
+                    )
+                )
+            ))
+        else:
+            return xac_t2_mod_priv_decl_p(tail(body), has_priv, has_decl)
+
+# Scan top-level `forms` to prove `xa-expand-program-source-cacheable` must return `;; xa-nocache: flattened module privacy`.
+# local
+def xac_t2_flat_priv_scan(forms: Any, seen_non_mod: bool, mpp_fails: bool, has_priv_decl: bool, exp_macs: dict[str, XacStrlist]) -> bool:
+    if (al_truthy(mpp_fails) and al_truthy(has_priv_decl)):
+        return True
+    elif (not pairp(forms)):
+        return None
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_equal(string_downcase(str(head(f))), "module") and
+            pairp(tail(f)) and
+            symbolp(head(tail(f))) and
+            (not (head(tail(f)) is None))):
+            mname = string_downcase(str(head(tail(f))))
+            sp = xac_mpm_split_hdrs(tail(tail(f)), None)
+            hdrs = head(sp)
+            body = tail(sp)
+            pd = (has_priv_decl if al_truthy(has_priv_decl) else xac_t2_mod_priv_decl_p(body, None, None))
+            mf0 = (mpp_fails if al_truthy(mpp_fails) else seen_non_mod)
+            mf = (
+                mf0
+                if (al_truthy(mf0) or al_num_eq(al_len(exp_macs), 0))
+                else (
+                    lambda tgts:
+                        (xac_t2_any_sym_hit_p([body], tgts) if (al_len(tgts) > 0) else None)
+                )(xac_t2_imp_targets(hdrs, exp_macs, {}))
+            )
+            mset = ({} if al_truthy(seen_non_mod) else xac_mpm_collect_macs(body, {}))
+            ems = (None if al_num_eq(al_len(mset), 0) else xac_t2_exported_macs(hdrs, mset, None))
+            em2 = (exp_macs if (ems is None) else map_put(exp_macs, mname, ems))
+            return xac_t2_flat_priv_scan(tail(forms), seen_non_mod, mf, pd, em2)
+        else:
+            return xac_t2_flat_priv_scan(tail(forms), True, mpp_fails, has_priv_decl, exp_macs)
+
+# Fast in-process check matching `xa-expand-program-source-cacheable`'s flattened-module-privacy nocache rejection,
+# avoiding a wasted 0.7-1.1s subprocess fork on every cold or edited multi-module build.
+# local
+def xac_macro_prog_flat_priv_nocache_p(src: str) -> bool:
+    if ((string_find(src, "(module", 0) < 0) and (string_find(string_downcase(src), "(module", 0) < 0)):
+        return None
+    else:
+        r = xac_parse_lisp(src)
+        return (xac_t2_flat_priv_scan(tail(r), None, None, None, {}) if al_truthy(head(r)) else None)
+
 # Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 # local
 # !caps: (!fs !exec !try)
@@ -765,11 +998,7 @@ def xac_macro_program(runner: Any, ctx: Any, path: str, src: str, required: bool
             return [0, hit, ""]
         else:
             skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "prog-skip", src))
-            r = (
-                [1, "", ""]
-                if al_equal(xac_macro_read(skip), "skip")
-                else xac_macro_run_snapshot(runner, "xa-expand-program-source-cacheable", src)
-            )
+            r = ([1, "", ""] if al_equal(xac_macro_read(skip), "skip") else ([1, "", ""] if ((not al_truthy(required)) and al_truthy(xac_macro_prog_flat_priv_nocache_p(src))) else xac_macro_run_snapshot(runner, "xa-expand-program-source-cacheable", src)))
             if (al_num_eq(nth(0, r), 0) and (not al_truthy(string_eq_at(nth(1, r), 0, ";; xa-nocache:")))):
                 xac_macro_publish(ctx, entry, nth(1, r))
                 return r
@@ -1639,10 +1868,13 @@ def xac_probe_mod_segs_loop(cur: str, segs: XacStrlist) -> XacTagged[Any]:
         else:
             return xac_probe_mod_segs_loop(next_p, tail(segs))
 
-# Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
+# Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
+# local
 # !caps: (!fs-ro !try)
-def xac_probe_mod_in_root(root: str, segs: XacStrlist) -> XacTagged[Any]:
-    if al_truthy(xac_has_bad_path_ctrl_p(root)):
+def xac_prep_mod_root(root: Any) -> XacTagged[Any]:
+    if ((root is None) or al_num_eq(al_len(root), 0)):
+        return cons(sym("missing"), None)
+    elif al_truthy(xac_has_bad_path_ctrl_p(root)):
         return cons(sym("sec"), ("Security error: invalid search root: " + root))
     else:
         r = xac_strip_trailing_slashes(root)
@@ -1657,22 +1889,32 @@ def xac_probe_mod_in_root(root: str, segs: XacStrlist) -> XacTagged[Any]:
                 if ((rst is None) or (nth(3, rst) is None)):
                     return cons(sym("missing"), None)
                 else:
-                    return xac_probe_mod_segs_loop(r, segs)
+                    return cons(sym("ok"), r)
 
-# Locate an imported module file by probing the entry directory first and optional --lib-dir second.
+# Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
+# local
 # !caps: (!fs-ro !try)
-def xac_find_mod_file(mod_name: str, entry_dir: str, lib_dir: Any) -> XacTagged[str]:
+def xac_probe_prepped_root(prep: XacTagged[Any], segs: XacStrlist) -> XacTagged[Any]:
+    if al_eq(head(prep), sym("ok")):
+        return xac_probe_mod_segs_loop(tail(prep), segs)
+    else:
+        return prep
+
+# Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
+# local
+# !caps: (!fs-ro !try)
+def xac_find_mod_file_prepped(mod_name: str, entry_r: XacTagged[Any], lib_r: XacTagged[Any], entry_dir: str, lib_dir: Any) -> XacTagged[str]:
     if (not al_truthy(xac_valid_mod_name_p(mod_name))):
         return cons(sym("err"), ("Security error: invalid module name: " + mod_name))
     else:
         segs = xac_split_mod_segs(mod_name)
-        r1 = xac_probe_mod_in_root(entry_dir, segs)
+        r1 = xac_probe_prepped_root(entry_r, segs)
         if al_eq(head(r1), sym("ok")):
             return r1
         elif al_eq(head(r1), sym("sec")):
             return cons(sym("err"), tail(r1))
         elif (not (lib_dir is None)):
-            r2 = xac_probe_mod_in_root(lib_dir, segs)
+            r2 = xac_probe_prepped_root(lib_r, segs)
             if al_eq(head(r2), sym("ok")):
                 return r2
             elif al_eq(head(r2), sym("sec")):
@@ -1684,6 +1926,16 @@ def xac_find_mod_file(mod_name: str, entry_dir: str, lib_dir: Any) -> XacTagged[
                 )
         else:
             return cons(sym("err"), ("Module error: module '" + mod_name + "' not found in " + entry_dir))
+
+# Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
+# !caps: (!fs-ro !try)
+def xac_probe_mod_in_root(root: str, segs: XacStrlist) -> XacTagged[Any]:
+    return xac_probe_prepped_root(xac_prep_mod_root(root), segs)
+
+# Locate an imported module file by probing the entry directory first and optional --lib-dir second.
+# !caps: (!fs-ro !try)
+def xac_find_mod_file(mod_name: str, entry_dir: str, lib_dir: Any) -> XacTagged[str]:
+    return xac_find_mod_file_prepped(mod_name, xac_prep_mod_root(entry_dir), xac_prep_mod_root(lib_dir), entry_dir, lib_dir)
 
 # Format a non-symbol (import ...) argument for security error reporting.
 def xac_format_bad_mod_arg(arg: Any) -> str:
@@ -1928,6 +2180,41 @@ def xac_mc_resolve_dir_checked(opts: XacOpts) -> XacTagged[Any]:
             else:
                 return cons(sym("off"), None)
 
+# Compute verified SHA-256 fingerprints for both compiler and CLI self-exe in ONE batched `/usr/bin/stat` call.
+# Returns `(vec comp-rec self-fp)` where `comp-rec` is `#(comp-real comp-st comp-fp)` or nil.
+# !caps: (!fs !exec !try)
+def xac_mc_dual_fps(mc_dir: str, compiler: Any) -> list[Any]:
+    cpath = (xac_realpath(compiler) if (stringp(compiler) and (al_len(compiler) > 0)) else None)
+    spath = xac_mc_self_exe_path(None)
+    cst = (xac_try_stat(cpath) if stringp(cpath) else None)
+    sst = (xac_try_stat(spath) if stringp(spath) else None)
+    c_big = (al_bool((head(cst) > 262144)) if al_truthy(xac_stat_regular_p(cst)) else None)
+    s_big = (al_bool((head(sst) > 262144)) if al_truthy(xac_stat_regular_p(sst)) else None)
+    fps = (xac_macro_stat_fps([cpath, spath]) if (al_truthy(c_big) and al_truthy(s_big)) else (xac_macro_stat_fps([cpath]) if al_truthy(c_big) else (xac_macro_stat_fps([spath]) if al_truthy(s_big) else None)))
+    csfp = (head(fps) if (al_truthy(c_big) and pairp(fps)) else None)
+    ssfp = (head(tail(fps)) if (al_truthy(c_big) and al_truthy(s_big) and pairp(fps) and pairp(tail(fps))) else (head(fps) if ((not al_truthy(c_big)) and al_truthy(s_big) and pairp(fps)) else None))
+    cdig = (
+        xac_macro_compiler_digest_fp(mc_dir, cpath, head(cst), csfp)
+        if al_truthy(xac_stat_regular_p(cst))
+        else None
+    )
+    sdig = (
+        xac_macro_compiler_digest_fp(mc_dir, spath, head(sst), ssfp)
+        if al_truthy(xac_stat_regular_p(sst))
+        else None
+    )
+    crec = (
+        [cpath, cst, cdig]
+        if (stringp(cdig) and al_num_eq(al_len(cdig), 64) and al_equal(cst, xac_try_stat(cpath)))
+        else None
+    )
+    sfp = (
+        sdig
+        if (stringp(sdig) and al_num_eq(al_len(sdig), 64) and al_equal(sst, xac_try_stat(spath)))
+        else None
+    )
+    return [crec, sfp]
+
 # Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
 # !caps: (!fs !exec !try)
 def xac_mc_comp_fp(mc_dir: str, compiler: Any) -> Any:
@@ -2159,33 +2446,42 @@ def xac_mc_scan_file_imports(mc_ctx: Any, path: str, txt: str) -> XacResult[Any]
             else:
                 return res
 
-# Parse an Alien source file and extract its inline module names and external import list.
+# Scan an Alien source file for inline module names, external imports, and single-module flag using the zero-AST fast scanner,
+# falling back to full `xac-parse-lisp` on malformed syntax, nested modules, or `|...|` heads.
 def xac_scan_file_imports(path: str, txt: str) -> XacResult[Any]:
-    return xac_let_ok_with(
-        e(cons(None, ("parse error in " + path + ": " + e))),
-        forms(xac_parse_lisp(txt))(),
-        xac_let_ok(
-            info(xac_scan_ast_mods_imports(forms))(),
-            cons(
-                True,
-                [
-                    al_at(info, 0),
-                    al_at(info, 1),
-                    (
-                        pairp(forms) and
+    fr = xac_fast_scan_imports(txt)
+    if al_eq(al_at(fr, 0), sym("ok")):
+        return cons(True, [al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), None])
+    elif al_eq(al_at(fr, 0), sym("err")):
+        return cons(None, al_at(fr, 1))
+    else:
+        return xac_let_ok_with(
+            e(cons(None, ("parse error in " + path + ": " + e))),
+            forms(xac_parse_lisp(txt))(),
+            xac_let_ok(
+                info(xac_scan_ast_mods_imports(forms))(),
+                cons(
+                    True,
+                    [
+                        al_at(info, 0),
+                        al_at(info, 1),
                         (
-                            al_bool((tail(forms) is None)) and
-                            (pairp(head(forms)) and al_eq(head(head(forms)), sym("module")))
-                        )
-                    )
-                ]
+                            pairp(forms) and
+                            (
+                                al_bool((tail(forms) is None)) and
+                                (pairp(head(forms)) and al_eq(head(head(forms)), sym("module")))
+                            )
+                        ),
+                        forms
+                    ]
+                )
             )
         )
-    )
 
-# Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
+# Resolve dependencies in topological order using pre-validated search roots, retaining parsed forms for Tier 1.
+# local
 # !caps: (!fs !exec !try)
-def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrset, active: XacStrlist, visited: XacStrset, cnt: int, ordered_rev: list[Any], entry_dir: str, lib_dir: Any, mc_ctx: Any) -> XacResult[Any]:
+def xac_resolve_dfs_prepped(stack: list[Any], visiting: XacStrset, active: XacStrlist, visited: XacStrset, cnt: int, ordered_rev: list[Any], entry_dir: str, lib_dir: Any, entry_r: XacTagged[Any], lib_r: XacTagged[Any], mc_ctx: Any) -> XacResult[Any]:
     if (stack is None):
         return cons(True, reverse(ordered_rev))
     else:
@@ -2194,11 +2490,11 @@ def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrset, active: XacStrli
         tag = head(fr)
         mname = nth(1, fr)
         if al_eq(tag, sym("finish")):
-            return xac_resolve_dfs_loop(rem, map_del(visiting, mname), tail(active), map_put(visited, mname, True), cnt, cons(nth(2, fr), ordered_rev), entry_dir, lib_dir, mc_ctx)
+            return xac_resolve_dfs_prepped(rem, map_del(visiting, mname), tail(active), map_put(visited, mname, True), cnt, cons(nth(2, fr), ordered_rev), entry_dir, lib_dir, entry_r, lib_r, mc_ctx)
         else:
             depth = nth(2, fr)
             if (mname in visited):
-                return xac_resolve_dfs_loop(rem, visiting, active, visited, cnt, ordered_rev, entry_dir, lib_dir, mc_ctx)
+                return xac_resolve_dfs_prepped(rem, visiting, active, visited, cnt, ordered_rev, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)
             elif (mname in visiting):
                 return cons(
                     None,
@@ -2211,7 +2507,7 @@ def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrset, active: XacStrli
             else:
                 return xac_let_err_with(
                     e(cons(None, e)),
-                    (mpath(xac_find_mod_file(mname, entry_dir, lib_dir)))(),
+                    (mpath(xac_find_mod_file_prepped(mname, entry_r, lib_r, entry_dir, lib_dir)))(),
                     (
                         lambda mtxt:
                             xac_let_ok(
@@ -2226,15 +2522,20 @@ def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrset, active: XacStrli
                                                             lambda st1:
                                                                 (
                                                                     lambda st2:
-                                                                        xac_resolve_dfs_loop(st2, map_put(visiting, mname, True), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir, mc_ctx)
+                                                                        xac_resolve_dfs_prepped(st2, map_put(visiting, mname, True), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)
                                                                 )(xac_push_visit_frames(reverse(ext_imps), al_wrap((depth + 1)), st1))
                                                         )(cons([sym("finish"), mname, part], rem))
-                                                )([cons(mpath, mtxt), mname, ext_imps, al_at(info, 2)])
+                                                )([cons(mpath, mtxt), mname, ext_imps, al_at(info, 2), al_vec_get_or(info, 3, None)])
                                         )(xac_filter_ext_imports_loop(imps, inlines, None))))
                                 )(al_at(info, 0), al_at(info, 1))
                             )
                     )(read_file(mpath))
                 )
+
+# Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
+# !caps: (!fs !exec !try)
+def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrset, active: XacStrlist, visited: XacStrset, cnt: int, ordered_rev: list[Any], entry_dir: str, lib_dir: Any, mc_ctx: Any) -> XacResult[Any]:
+    return xac_resolve_dfs_prepped(stack, visiting, active, visited, cnt, ordered_rev, entry_dir, lib_dir, xac_prep_mod_root(entry_dir), xac_prep_mod_root(lib_dir), mc_ctx)
 
 # Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
 # !caps: (!fs-ro !exec !try)
@@ -2267,15 +2568,15 @@ def xac_dep_source_pairs(parts: list[Any], acc: list[XacStrpair]) -> list[XacStr
     else:
         return xac_dep_source_pairs(tail(parts), cons(al_at(head(parts), 0), acc))
 
-# Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
+# Resolve transitive imports with optional precomputed `--mod-cache` metadata context `pre-mc` (`'probe` to probe).
 # local
 # !caps: (!fs !exec !try)
-def xac_resolve_entry_deps_info(opts: XacOpts, entry_path: str, lib_ok: bool) -> XacTagged[Any]:
+def xac_resolve_entry_deps_info_mc(opts: XacOpts, entry_path: str, lib_ok: bool, pre_mc: Any) -> XacTagged[Any]:
     lib_err = (None if al_truthy(lib_ok) else xac_validate_lib_dir(opts))
     if (not (lib_err is None)):
         return cons(sym("err"), lib_err)
     else:
-        mc_res = xac_mc_meta_context(opts)
+        mc_res = (xac_mc_meta_context(opts) if al_eq(pre_mc, sym("probe")) else pre_mc)
         if al_eq(head(mc_res), sym("err")):
             return mc_res
         else:
@@ -2301,22 +2602,31 @@ def xac_resolve_entry_deps_info(opts: XacOpts, entry_path: str, lib_ok: bool) ->
                                                         (
                                                             lambda lib_dir:
                                                                 (
-                                                                    lambda init_st:
-                                                                        xac_let_ok_with(
-                                                                            e(cons(sym("err"), e)),
-                                                                            (mods(xac_resolve_dfs_loop(init_st, {}, None, {}, 0, None, entry_dir, lib_dir, mc_ctx)))(),
-                                                                            (
-                                                                                lambda pairs:
-                                                                                    (
-                                                                                        cons(sym("err"), "output aliases an imported source")
-                                                                                        if (al_truthy(xac_module_output_alias_p(opts.get("bin"), pairs)) or
-                                                                                            (al_truthy(opts.get("expand-macros")) and
-                                                                                                al_truthy(xac_module_output_alias_p(opts.get("lean-out"), pairs))))
-                                                                                        else cons(sym("mods"), append(mods, [[cons(entry_path, src), None, None, None]]))
-                                                                                    )
-                                                                            )(xac_dep_source_pairs(mods, None))
-                                                                        )
-                                                                )(xac_push_visit_frames(reverse(ext_imps), 1, None))
+                                                                    lambda entry_r:
+                                                                        (
+                                                                            lambda lib_r:
+                                                                                (
+                                                                                    lambda init_st:
+                                                                                        xac_let_ok_with(
+                                                                                            e(cons(sym("err"), e)),
+                                                                                            (mods(xac_resolve_dfs_prepped(init_st, {}, None, {}, 0, None, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)))(),
+                                                                                            (
+                                                                                                lambda pairs:
+                                                                                                    (
+                                                                                                        cons(sym("err"), "output aliases an imported source")
+                                                                                                        if (al_truthy(xac_module_output_alias_p(opts.get("bin"), pairs)) or
+                                                                                                            (al_truthy(opts.get("expand-macros")) and
+                                                                                                                al_truthy(xac_module_output_alias_p(opts.get("lean-out"), pairs))))
+                                                                                                        else cons(
+                                                                                                            sym("mods"),
+                                                                                                            append(mods, [[cons(entry_path, src), None, None, None, al_vec_get_or(info, 3, None)]])
+                                                                                                        )
+                                                                                                    )
+                                                                                            )(xac_dep_source_pairs(mods, None))
+                                                                                        )
+                                                                                )(xac_push_visit_frames(reverse(ext_imps), 1, None))
+                                                                        )(xac_prep_mod_root(lib_dir))
+                                                                )(xac_prep_mod_root(entry_dir))
                                                         )(opts.get("lib-dir"))
                                                 )(xac_dirname(entry_path))
                                             )
@@ -2324,6 +2634,12 @@ def xac_resolve_entry_deps_info(opts: XacOpts, entry_path: str, lib_ok: bool) ->
                             )(al_at(info, 1))
                     )(al_at(info, 0))
                 )
+
+# Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
+# local
+# !caps: (!fs !exec !try)
+def xac_resolve_entry_deps_info(opts: XacOpts, entry_path: str, lib_ok: bool) -> XacTagged[Any]:
+    return xac_resolve_entry_deps_info_mc(opts, entry_path, lib_ok, sym("probe"))
 
 # Return the original source pairs to callers that do not need Tier 1 dependency metadata.
 # local
@@ -2557,7 +2873,8 @@ def xac_macro_ambient_scope(parts: list[Any], names: XacStrset, typs: XacStrset,
         if al_truthy(al_at(part, 3)):
             return xac_macro_ambient_scope(tail(parts), names, typs, nulls)
         else:
-            r = xac_parse_lisp(tail(al_at(part, 0)))
+            cached = al_vec_get_or(part, 4, None)
+            r = (cons(True, cached) if (not (cached is None)) else xac_parse_lisp(tail(al_at(part, 0))))
             if al_truthy(head(r)):
                 st = xac_macro_ambient_forms(tail(r), names, typs, nulls)
                 if al_truthy(st):
@@ -3279,103 +3596,99 @@ def xac_mac_match_cls_nullary_p(cls: Any, m_defs: XacStrset, amb_nulls: XacStrse
         else:
             return xac_mac_match_cls_nullary_p(tail(cls), m_defs, amb_nulls)
 
-# Validate `(dep_1 ... dep_k target)`, check ambient type conflicts on deps, and collect `dep-exps`; returns `(cons target dep-exps)` or `nil`.
+# Parse a single-module part once (reusing cached forms in slot 4 when present) into `#(mod-form typ-conflict-p dname exps)` or nil.
 # local
-def xac_mac_scan_input_mods(forms: Any, amb_typs: XacStrset, dep_exps: dict[str, XacStrset]) -> Any:
-    if (not pairp(forms)):
+def xac_mac_part_meta(src: str, cached_forms: Any, amb_typs: XacStrset) -> Any:
+    r = (cons(True, cached_forms) if (not (cached_forms is None)) else xac_parse_lisp(src))
+    forms = (tail(r) if al_truthy(head(r)) else None)
+    m = (head(forms) if (pairp(forms) and (tail(forms) is None)) else None)
+    if ((not pairp(m)) or
+        (not symbolp(head(m))) or
+        (not al_equal(string_downcase(str(head(m))), "module")) or
+        (not pairp(tail(m))) or
+        (not symbolp(head(tail(m))))):
         return None
     else:
-        m = head(forms)
-        rest = tail(forms)
-        if ((not pairp(m)) or
-            (not symbolp(head(m))) or
-            (not al_equal(string_downcase(str(head(m))), "module")) or
-            (not pairp(tail(m))) or
-            (not symbolp(head(tail(m))))):
-            return None
-        else:
-            body = tail(tail(m))
-            dt = xac_mac_mod_def_set(body, {}, {})
-            if ((al_len(amb_typs) > 0) and al_truthy(xac_mac_struct_type_conflict_p(body, tail(dt), amb_typs))):
-                return None
-            elif (rest is None):
-                return cons(m, dep_exps)
-            else:
-                dname = string_downcase(str(head(tail(m))))
-                exps = xac_mac_mod_exports(body, head(dt), {})
-                return xac_mac_scan_input_mods(rest, amb_typs, map_put(dep_exps, dname, exps))
+        body = tail(tail(m))
+        dt = xac_mac_mod_def_set(body, {}, {})
+        tconf = (xac_mac_struct_type_conflict_p(body, tail(dt), amb_typs) if (al_len(amb_typs) > 0) else None)
+        dname = string_downcase(str(head(tail(m))))
+        exps = xac_mac_mod_exports(body, head(dt), {})
+        return [m, tconf, dname, exps]
 
-# Return true if `input` fails to parse or its compile-time macro scope, struct field types, or match patterns
-# can observe any ambient top-level declaration in `amb = (vec amb-all amb-types amb-nullaries)`.
+# Check whether target `part` (and its clean dependency closure `deps`) can observe any ambient top-level declaration in `amb`,
+# reusing per-module parsed metadata in O(M) instead of re-parsing concatenated closures.
 # local
-def xac_macro_input_conflicts_p(input: str, amb: Any) -> bool:
+def xac_macro_part_conflicts_p(part: Any, dep_exps: dict[str, XacStrset], amb: Any) -> bool:
     amb_all = al_at(amb, 0)
     amb_typs = al_at(amb, 1)
     amb_nulls = al_at(amb, 2)
     if al_num_eq(al_len(amb_all), 0):
         return None
     else:
-        r = xac_parse_lisp(input)
-        if (not al_truthy(head(r))):
+        pm = xac_mac_part_meta(tail(al_at(part, 0)), al_vec_get_or(part, 4, None), amb_typs)
+        if ((pm is None) or al_truthy(al_at(pm, 1))):
             return True
         else:
-            scanned = xac_mac_scan_input_mods(tail(r), amb_typs, {})
-            if (scanned is None):
-                return True
-            else:
-                target = head(scanned)
-                dep_exps = tail(scanned)
-                body = tail(tail(target))
-                idx = xac_mac_index_target(body, dep_exps, None, {}, {}, {}, {})
-                macs = al_at(idx, 0)
-                mset = al_at(idx, 1)
-                m_defs = al_at(idx, 2)
-                vmap = al_at(idx, 3)
-                tmap = al_at(idx, 4)
-                return al_or(
-                    (xac_mac_match_nullary_conflict_p(body, m_defs, amb_nulls) if (al_len(amb_nulls) > 0) else None),
-                    lambda: (
-                        lambda mw:
-                            (
-                                lambda roots:
-                                    xac_mac_reach_conflict_loop(roots, macs, mset, m_defs, vmap, tmap, amb_all, mw, {})
-                            )(xac_mac_macro_roots(macs, vmap, tmap, mw, None))
-                    )(xac_mac_any_multi_wave_p(macs, mset))
-                )
+            body = tail(tail(al_at(pm, 0)))
+            idx = xac_mac_index_target(body, dep_exps, None, {}, {}, {}, {})
+            macs = al_at(idx, 0)
+            mset = al_at(idx, 1)
+            m_defs = al_at(idx, 2)
+            vmap = al_at(idx, 3)
+            tmap = al_at(idx, 4)
+            return al_or(
+                (xac_mac_match_nullary_conflict_p(body, m_defs, amb_nulls) if (al_len(amb_nulls) > 0) else None),
+                lambda: (
+                    lambda mw:
+                        (
+                            lambda roots:
+                                xac_mac_reach_conflict_loop(roots, macs, mset, m_defs, vmap, tmap, amb_all, mw, {})
+                        )(xac_mac_macro_roots(macs, vmap, tmap, mw, None))
+                )(xac_mac_any_multi_wave_p(macs, mset))
+            )
 
-# Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
-# Pending names visit dependencies; pending source pairs finish visits. Ambient-bypassed deps return `'conflict`.
+# Order a target's clean dependency closure and accumulate cached `dep-exps` (returning `'conflict` on any bypassed or type-conflicting dep).
 # local
-def xac_macro_deps_loop(pending: list[Any], clean_deps: dict[str, Any], conflict_deps: XacStrset, seen: XacStrset, acc: list[XacStrpair]) -> XacTagged[Any]:
+def xac_macro_deps_loop(pending: list[Any], clean_deps: dict[str, Any], conflict_deps: XacStrset, seen: XacStrset, acc: list[XacStrpair], dep_exps: dict[str, XacStrset], amb_typs: XacStrset, need_exps: bool) -> XacTagged[Any]:
     if (pending is None):
-        return cons(sym("ok"), reverse(acc))
+        return cons(sym("ok"), cons(reverse(acc), dep_exps))
     else:
         item = head(pending)
         rest = tail(pending)
         if pairp(item):
-            return xac_macro_deps_loop(rest, clean_deps, conflict_deps, seen, cons(item, acc))
+            return xac_macro_deps_loop(rest, clean_deps, conflict_deps, seen, cons(item, acc), dep_exps, amb_typs, need_exps)
         elif (item in seen):
-            return xac_macro_deps_loop(rest, clean_deps, conflict_deps, seen, acc)
+            return xac_macro_deps_loop(rest, clean_deps, conflict_deps, seen, acc, dep_exps, amb_typs, need_exps)
         elif (item in conflict_deps):
             return cons(sym("conflict"), None)
         elif (item in clean_deps):
             dep = clean_deps.get(item)
-            return xac_macro_deps_loop(append(al_at(dep, 1), cons(al_at(dep, 0), rest)), clean_deps, conflict_deps, map_put(seen, item, True), acc)
+            dm = (
+                al_or(al_at(dep, 2), lambda: xac_mac_part_meta(tail(al_at(dep, 0)), al_at(dep, 3), amb_typs))
+                if al_truthy(need_exps)
+                else None
+            )
+            if (al_truthy(need_exps) and ((dm is None) or al_truthy(al_at(dm, 1)))):
+                return cons(sym("conflict"), None)
+            else:
+                return xac_macro_deps_loop(append(al_at(dep, 1), cons(al_at(dep, 0), rest)), clean_deps, conflict_deps, map_put(seen, item, True), acc, (map_put(dep_exps, al_at(dm, 2), al_at(dm, 3)) if al_truthy(need_exps) else dep_exps), amb_typs, need_exps)
         else:
             return cons(sym("miss"), None)
 
-# Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached.
+# Build `(cons input dep-exps)` for a target module, `'conflict` on caller shadowing, or `nil` when closure is incomplete.
 # local
-def xac_macro_module_input(part: Any, clean_deps: dict[str, Any], conflict_deps: XacStrset) -> Any:
+def xac_macro_module_input_ex(part: Any, clean_deps: dict[str, Any], conflict_deps: XacStrset, amb: Any) -> Any:
     if al_truthy(al_at(part, 3)):
         imports = al_at(part, 2)
         pair = al_at(part, 0)
+        need_exps = al_bool((al_len(al_at(amb, 0)) > 0))
         if (imports is None):
-            return tail(pair)
+            return cons(tail(pair), {})
         else:
-            deps = xac_macro_deps_loop(imports, clean_deps, conflict_deps, {}, None)
+            deps = xac_macro_deps_loop(imports, clean_deps, conflict_deps, {}, None, {}, al_at(amb, 1), need_exps)
             if al_eq(head(deps), sym("ok")):
-                return xac_concat_pair_contents_loop(append(tail(deps), [pair]), None)
+                return cons(xac_concat_pair_contents_loop(append(head(tail(deps)), [pair]), None), tail(tail(deps)))
             elif al_eq(head(deps), sym("conflict")):
                 return sym("conflict")
             else:
@@ -3477,11 +3790,10 @@ def xac_mpm_hdrs_export_mac_p(hdrs: list[Any], mset: XacStrset) -> bool:
     else:
         return xac_mpm_hdrs_export_mac_p(tail(hdrs), mset)
 
-# Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
-# `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+# Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection using optional cached forms.
 # local
-def xac_macro_not_private_p(src: str) -> bool:
-    r = xac_parse_lisp(src)
+def xac_macro_not_private_forms_p(src: str, cached_forms: Any) -> bool:
+    r = (cons(True, cached_forms) if (not (cached_forms is None)) else xac_parse_lisp(src))
     forms = tail(r)
     mf = (head(forms) if (al_truthy(head(r)) and pairp(forms) and (tail(forms) is None)) else None)
     if (pairp(mf) and
@@ -3495,70 +3807,321 @@ def xac_macro_not_private_p(src: str) -> bool:
     else:
         return None
 
-# Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
+# Finalize one Tier-1 compiler run `(rc out err)`, publishing a valid `mod_` expansion or `skip_` marker.
+# local
+# !caps: (!fs !try)
+def xac_macro_finish_mod_run(ctx: Any, src: str, name: str, entry: str, skip: str, r: Any) -> str:
+    rc = nth(0, r)
+    out = nth(1, r)
+    if (al_num_eq(rc, 0) and al_truthy(xac_macro_module_output_p(out, name))):
+        xac_macro_publish(ctx, entry, out)
+        return out
+    else:
+        msg = (out + nth(2, r))
+        if (al_num_eq(rc, 0) or
+            (string_find(msg, "NOT_PRIVATE_MODULE:", 0) >= 0) or
+            (string_find(msg, "Unknown exported function", 0) >= 0)):
+            xac_macro_publish(ctx, skip, "skip")
+        return src
+
+# Spawn one Tier-1 expansion job asynchronously via `proc-spawn` into private staging files, or return nil to run sequentially.
 # local
 # !caps: (!fs !exec !try)
-def xac_macro_module(runner: Any, ctx: Any, src: str, input: Any, name: str) -> str:
-    entry = (xac_macro_entry(ctx, "mod", xac_macro_key(ctx, "mod", input)) if al_truthy(input) else None)
-    hit = (xac_macro_read(entry) if al_truthy(entry) else None)
-    if stringp(hit):
-        return hit
+def xac_macro_spawn_par_job(compiler: str, job: list[Any]) -> Any:
+    base = xac_tmp_base()
+    in_sf = xac_alloc_staging_file(base, al_at(job, 2))
+    out_sf = (xac_alloc_staging_file(base, "") if al_truthy(in_sf) else None)
+    err_sf = (xac_alloc_staging_file(base, "") if al_truthy(out_sf) else None)
+    if (err_sf is None):
+        xac_cleanup_source_stage(out_sf)
+        xac_cleanup_source_stage(in_sf)
+        return None
     else:
-        skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "skip", (input if al_truthy(input) else src)))
-        if al_equal(xac_macro_read(skip), "skip"):
-            return src
-        elif ((input is None) or al_truthy(xac_macro_not_private_p(src))):
-            xac_macro_publish(ctx, skip, "skip")
-            return src
+        sr = xa_try(
+            (lambda : proc_spawn(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "exec \"$1\" --call xa-expand-module-private-macros-source --aln-file-arg \"$2\" --raw >\"$3\" 2>\"$4\"",
+                    "_",
+                    compiler,
+                    tail(in_sf),
+                    tail(out_sf),
+                    tail(err_sf)
+                ]
+            ))
+        )
+        if al_eq(al_at(sr, 0), sym("ok")):
+            return [al_at(sr, 1), in_sf, out_sf, err_sf, job]
         else:
-            r = xac_macro_run_snapshot(runner, "xa-expand-module-private-macros-source", input)
-            rc = nth(0, r)
-            out = nth(1, r)
-            if (al_num_eq(rc, 0) and al_truthy(xac_macro_module_output_p(out, name))):
-                xac_macro_publish(ctx, entry, out)
-                return out
+            xac_cleanup_source_stage(err_sf)
+            xac_cleanup_source_stage(out_sf)
+            xac_cleanup_source_stage(in_sf)
+            return None
+
+# Spawn up to `lim` jobs from `jobs` concurrently; returns `(cons spawned-rev remaining-jobs)`.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_spawn_batch(compiler: str, jobs: list[list[Any]], lim: int, acc: list[Any]) -> tuple[list[Any], list[list[Any]]]:
+    if ((jobs is None) or (lim <= 0)):
+        return cons(acc, jobs)
+    else:
+        sp = xac_macro_spawn_par_job(compiler, head(jobs))
+        return xac_macro_spawn_batch(compiler, tail(jobs), al_wrap((lim - 1)), cons((cons(sym("par"), sp) if al_truthy(sp) else cons(sym("seq"), head(jobs))), acc))
+
+# Wait for one spawned/fallback Tier-1 job, clean up staging files, and return `(cons idx expanded-src)`.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_wait_one(runner: Any, ctx: Any, item: Any) -> tuple[int, str]:
+    if al_eq(head(item), sym("seq")):
+        job = tail(item)
+        part = al_at(job, 1)
+        src = tail(al_at(part, 0))
+        r = xac_macro_run_snapshot(runner, "xa-expand-module-private-macros-source", al_at(job, 2))
+        return cons(
+            al_at(job, 0),
+            xac_macro_finish_mod_run(ctx, src, al_at(part, 1), al_at(job, 3), al_at(job, 4), r)
+        )
+    else:
+        sp = tail(item)
+        h = al_at(sp, 0)
+        in_sf = al_at(sp, 1)
+        out_sf = al_at(sp, 2)
+        err_sf = al_at(sp, 3)
+        job = al_at(sp, 4)
+        part = al_at(job, 1)
+        src = tail(al_at(part, 0))
+        wr = xa_try((lambda : proc_wait(h)))
+        rc = (al_at(wr, 1) if al_eq(al_at(wr, 0), sym("ok")) else 1)
+        ro = xa_try((lambda : read_file(tail(out_sf))))
+        re = xa_try((lambda : read_file(tail(err_sf))))
+        out = (al_at(ro, 1) if (al_eq(al_at(ro, 0), sym("ok")) and stringp(al_at(ro, 1))) else "")
+        err = (al_at(re, 1) if (al_eq(al_at(re, 0), sym("ok")) and stringp(al_at(re, 1))) else "")
+        xac_cleanup_source_stage(err_sf)
+        xac_cleanup_source_stage(out_sf)
+        xac_cleanup_source_stage(in_sf)
+        return cons(
+            al_at(job, 0),
+            xac_macro_finish_mod_run(ctx, src, al_at(part, 1), al_at(job, 3), al_at(job, 4), [rc, out, err])
+        )
+
+# Run a wave of Tier-1 cache misses in parallel batches of up to 8 workers, returning `idx -> expanded-src` map.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_run_wave(runner: Any, ctx: Any, jobs: list[list[Any]], res_m: dict[int, str]) -> dict[int, str]:
+    if (jobs is None):
+        return res_m
+    elif ((tail(jobs) is None) or (not (head(runner) is None))):
+        one = xac_macro_wait_one(runner, ctx, cons(sym("seq"), head(jobs)))
+        return xac_macro_run_wave(runner, ctx, tail(jobs), map_put(res_m, head(one), tail(one)))
+    else:
+        sp = xac_macro_spawn_batch(tail(runner), jobs, 8, None)
+        res2 = xac_macro_wait_batch(runner, ctx, reverse(head(sp)), res_m)
+        return xac_macro_run_wave(runner, ctx, tail(sp), res2)
+
+# Drain a spawned batch of Tier-1 jobs into `res-m`.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_wait_batch(runner: Any, ctx: Any, items: list[Any], res_m: dict[int, str]) -> dict[int, str]:
+    if (items is None):
+        return res_m
+    else:
+        one = xac_macro_wait_one(runner, ctx, head(items))
+        return xac_macro_wait_batch(runner, ctx, tail(items), map_put(res_m, head(one), tail(one)))
+
+# True when every import name in `imps` is present in `done-set`.
+# local
+def xac_mac_all_in_set_p(imps: XacStrlist, done_set: XacStrset) -> bool:
+    if (imps is None):
+        return True
+    elif (head(imps) in done_set):
+        return xac_mac_all_in_set_p(tail(imps), done_set)
+    else:
+        return None
+
+# Record a finished module `part` with final text `txt` into `(vec out-m clean-deps conflict-deps done-set)`.
+# local
+def xac_mac_record_done(idx: int, part: Any, txt: str, conflict: bool, amb_typs: XacStrset, out_m: dict[int, XacStrpair], clean_deps: dict[str, Any], conflict_deps: XacStrset, done_set: XacStrset) -> list[Any]:
+    item = al_at(part, 0)
+    next = (item if al_eq(txt, tail(item)) else cons(head(item), txt))
+    mname = al_at(part, 1)
+    cdeps = (
+        map_put(conflict_deps, mname, True)
+        if (al_truthy(conflict) and stringp(mname))
+        else conflict_deps
+    )
+    dset = (map_put(done_set, mname, True) if stringp(mname) else done_set)
+    clean = (
+        (
+            lambda dm:
+                map_put(clean_deps, mname, [next, al_at(part, 2), dm, (al_vec_get_or(part, 4, None) if al_eq(txt, tail(item)) else None)])
+        )((
+                xac_mac_part_meta(tail(next), (al_vec_get_or(part, 4, None) if al_eq(txt, tail(item)) else None), amb_typs)
+                if (al_len(amb_typs) > 0)
+                else None
+            ))
+        if (al_truthy(al_at(part, 3)) and stringp(mname) and (xac_may_have_defmacro_p(tail(next)) is None))
+        else clean_deps
+    )
+    return [map_put(out_m, idx, next), clean, cdeps, dset]
+
+# Scan remaining indexed non-entry parts for one topological wave: handle hits/skips/conflicts in-process and collect misses into `jobs`.
+# local
+# !caps: (!fs !try)
+def xac_mac_wave_step(ctx: Any, rem: list[tuple[int, Any]], amb: Any, out_m: dict[int, XacStrpair], clean_deps: dict[str, Any], conflict_deps: XacStrset, done_set: XacStrset, jobs: list[list[Any]], later: list[tuple[int, Any]]) -> list[Any]:
+    if (rem is None):
+        return [out_m, clean_deps, conflict_deps, done_set, reverse(jobs), reverse(later)]
+    else:
+        ip = head(rem)
+        idx = head(ip)
+        part = tail(ip)
+        item = al_at(part, 0)
+        src = tail(item)
+        imps = al_at(part, 2)
+        if (not al_truthy(xac_mac_all_in_set_p(imps, done_set))):
+            return xac_mac_wave_step(ctx, tail(rem), amb, out_m, clean_deps, conflict_deps, done_set, jobs, cons(ip, later))
+        else:
+            has_mac = xac_may_have_defmacro_p(src)
+            if (not al_truthy(has_mac)):
+                st = xac_mac_record_done(idx, part, src, None, al_at(amb, 1), out_m, clean_deps, conflict_deps, done_set)
+                return xac_mac_wave_step(ctx, tail(rem), amb, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), jobs, later)
             else:
-                msg = (out + nth(2, r))
-                if (al_num_eq(rc, 0) or
-                    (string_find(msg, "NOT_PRIVATE_MODULE:", 0) >= 0) or
-                    (string_find(msg, "Unknown exported function", 0) >= 0)):
-                    xac_macro_publish(ctx, skip, "skip")
-                return src
+                ires = xac_macro_module_input_ex(part, clean_deps, conflict_deps, amb)
+                input = (head(ires) if pairp(ires) else None)
+                conflict = (
+                    True
+                    if al_eq(ires, sym("conflict"))
+                    else (xac_macro_part_conflicts_p(part, tail(ires), amb) if pairp(ires) else None)
+                )
+                if al_truthy(conflict):
+                    st = xac_mac_record_done(idx, part, src, True, al_at(amb, 1), out_m, clean_deps, conflict_deps, done_set)
+                    return xac_mac_wave_step(ctx, tail(rem), amb, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), jobs, later)
+                else:
+                    entry = (xac_macro_entry(ctx, "mod", xac_macro_key(ctx, "mod", input)) if al_truthy(input) else None)
+                    hit = (xac_macro_read(entry) if al_truthy(entry) else None)
+                    if stringp(hit):
+                        st = xac_mac_record_done(idx, part, hit, None, al_at(amb, 1), out_m, clean_deps, conflict_deps, done_set)
+                        return xac_mac_wave_step(ctx, tail(rem), amb, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), jobs, later)
+                    else:
+                        skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "skip", (input if al_truthy(input) else src)))
+                        if al_equal(xac_macro_read(skip), "skip"):
+                            st = xac_mac_record_done(idx, part, src, None, al_at(amb, 1), out_m, clean_deps, conflict_deps, done_set)
+                            return xac_mac_wave_step(ctx, tail(rem), amb, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), jobs, later)
+                        elif ((input is None) or al_truthy(xac_macro_not_private_forms_p(src, al_vec_get_or(part, 4, None)))):
+                            xac_macro_publish(ctx, skip, "skip")
+                            st = xac_mac_record_done(idx, part, src, None, al_at(amb, 1), out_m, clean_deps, conflict_deps, done_set)
+                            return xac_mac_wave_step(ctx, tail(rem), amb, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), jobs, later)
+                        else:
+                            return xac_mac_wave_step(ctx, tail(rem), amb, out_m, clean_deps, conflict_deps, done_set, cons([idx, part, input, entry, skip], jobs), later)
+
+# Commit completed parallel wave job outputs into `(vec out-m clean-deps conflict-deps done-set)`.
+# local
+def xac_mac_commit_wave(jobs: list[list[Any]], res_m: dict[int, str], amb_typs: XacStrset, out_m: dict[int, XacStrpair], clean_deps: dict[str, Any], conflict_deps: XacStrset, done_set: XacStrset) -> list[Any]:
+    if (jobs is None):
+        return [out_m, clean_deps, conflict_deps, done_set]
+    else:
+        job = head(jobs)
+        idx = al_at(job, 0)
+        part = al_at(job, 1)
+        txt = al_map_get_or(res_m, idx, tail(al_at(part, 0)))
+        st = xac_mac_record_done(idx, part, txt, None, amb_typs, out_m, clean_deps, conflict_deps, done_set)
+        return xac_mac_commit_wave(tail(jobs), res_m, amb_typs, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3))
+
+# Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_modules_waves(runner: Any, ctx: Any, rem: list[tuple[int, Any]], amb: Any, out_m: dict[int, XacStrpair], clean_deps: dict[str, Any], conflict_deps: XacStrset, done_set: XacStrset) -> dict[int, XacStrpair]:
+    if (rem is None):
+        return out_m
+    else:
+        ws = xac_mac_wave_step(ctx, rem, amb, out_m, clean_deps, conflict_deps, done_set, None, None)
+        jobs = al_at(ws, 4)
+        later = al_at(ws, 5)
+        if (jobs is None):
+            if ((later is None) or al_num_eq(al_len(later), al_len(rem))):
+                return al_at(ws, 0)
+            else:
+                return xac_macro_modules_waves(runner, ctx, later, amb, al_at(ws, 0), al_at(ws, 1), al_at(ws, 2), al_at(ws, 3))
+        else:
+            res_m = xac_macro_run_wave(runner, ctx, jobs, {})
+            st = xac_mac_commit_wave(jobs, res_m, al_at(amb, 1), al_at(ws, 0), al_at(ws, 1), al_at(ws, 2), al_at(ws, 3))
+            return xac_macro_modules_waves(runner, ctx, later, amb, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3))
+
+# Index non-entry parts as `(idx . part)` and return `(cons indexed-non-entry entry-pair)`.
+# local
+def xac_mac_index_non_entry(parts: list[Any], idx: int, acc: list[tuple[int, Any]]) -> tuple[list[tuple[int, Any]], XacStrpair]:
+    if (tail(parts) is None):
+        return cons(reverse(acc), al_at(head(parts), 0))
+    else:
+        return xac_mac_index_non_entry(tail(parts), al_wrap((idx + 1)), cons(cons(idx, head(parts)), acc))
+
+# Rebuild ordered `(list xac-StrPair)` from `out-m` (`0..n-1`) plus trailing `entry-item`.
+# local
+def xac_mac_collect_ordered(idx: int, n: int, out_m: dict[int, XacStrpair], entry_item: XacStrpair, acc: list[XacStrpair]) -> list[XacStrpair]:
+    if (idx >= n):
+        return reverse(cons(entry_item, acc))
+    else:
+        return xac_mac_collect_ordered(al_wrap((idx + 1)), n, out_m, entry_item, cons(out_m.get(idx), acc))
 
 # Preserve bundle order and index preceding macro-free modules, bypassing Tier 1 without publishing `skip_` when
 # caller top-level names overlap free compile-time references of the target's macros or its type/pattern scopes.
 # local
 # !caps: (!fs !exec !try)
-def xac_macro_modules_loop(runner: Any, ctx: Any, parts: list[Any], amb: Any, clean_deps: dict[str, Any], conflict_deps: XacStrset, acc: list[XacStrpair]) -> list[XacStrpair]:
-    part = head(parts)
-    item = al_at(part, 0)
-    if (tail(parts) is None):
-        return reverse(cons(item, acc))
+def xac_macro_modules_loop(runner: Any, ctx: Any, parts: list[Any], amb: Any) -> list[XacStrpair]:
+    ix = xac_mac_index_non_entry(parts, 0, None)
+    non_entry = head(ix)
+    entry_item = tail(ix)
+    out_m = xac_macro_modules_waves(runner, ctx, non_entry, amb, {}, {}, {}, {})
+    return xac_mac_collect_ordered(0, al_len(non_entry), out_m, entry_item, None)
+
+# Run Tier-1 private-macro pre-expansion over `resolved` bundle records and return `#(ctx mac-runner entry-txt work-src)`.
+# local
+# !caps: (!fs !exec !try)
+def xac_finish_bundle_macros(opts: XacOpts, self_dir: str, runner: Any, pre_comp: Any, resolved: list[Any], pairs: list[XacStrpair]) -> list[Any]:
+    mac_runner = (
+        (
+            runner
+            if al_truthy(runner)
+            else (
+                lambda r:
+                    (cons(None, tail(r)) if al_truthy(head(r)) else None)
+            )(xac_resolve_compiler(opts, self_dir))
+        )
+        if (al_truthy(xac_macro_cache_enabled_p(opts)) and al_truthy(xac_macro_pairs_p(pairs)))
+        else None
+    )
+    ctx = (xac_macro_context_with(opts, tail(mac_runner), pre_comp) if al_truthy(mac_runner) else None)
+    amb = (xac_macro_ambient_scope(resolved, {}, {}, {}) if al_truthy(ctx) else None)
+    parts = (xac_macro_modules_loop(mac_runner, ctx, resolved, amb) if al_truthy(amb) else pairs)
+    src = xac_concat_pair_contents_loop(parts, None)
+    entry_txt = tail(head(reverse(pairs)))
+    return [ctx, mac_runner, entry_txt, src]
+
+# Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
+# and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+# local
+# !caps: (!fs !exec !try)
+def xac_prepare_bundle_src_ex(opts: XacOpts, entry_path: str, lib_ok: bool, self_dir: str, runner: Any, pre_mc: Any, pre_comp: Any, stage_p: bool) -> XacTagged[Any]:
+    dres = xac_resolve_entry_deps_info_mc(opts, entry_path, lib_ok, pre_mc)
+    if al_eq(head(dres), sym("err")):
+        return dres
+    elif al_eq(head(dres), sym("direct")):
+        if al_truthy(stage_p):
+            return cons(sym("direct"), entry_path)
+        else:
+            return cons(sym("direct-src"), tail(dres))
     else:
-        src = tail(item)
-        has_mac = xac_may_have_defmacro_p(src)
-        input = (xac_macro_module_input(part, clean_deps, conflict_deps) if al_truthy(has_mac) else None)
-        conflict = (
-            (
-                True
-                if al_eq(input, sym("conflict"))
-                else (xac_macro_input_conflicts_p(input, amb) if stringp(input) else None)
+        resolved = tail(dres)
+        pairs = xac_dep_source_pairs(resolved, None)
+        if (not al_truthy(stage_p)):
+            return cons(sym("raw"), [resolved, pairs, xac_concat_pair_contents_loop(pairs, None)])
+        else:
+            mv = xac_finish_bundle_macros(opts, self_dir, runner, pre_comp, resolved, pairs)
+            return xac_let_ok_with(
+                e(cons(sym("err"), e)),
+                (stage(xac_stage_source(al_at(mv, 3))))(),
+                cons(sym("bundled"), cons([stage, al_at(mv, 0), al_at(mv, 1), al_at(mv, 2)], tail(stage)))
             )
-            if al_truthy(has_mac)
-            else None
-        )
-        next = (item if (not al_truthy(has_mac)) else (item if al_truthy(conflict) else cons(head(item), xac_macro_module(runner, ctx, src, input, al_at(part, 1)))))
-        cdeps = (
-            map_put(conflict_deps, al_at(part, 1), True)
-            if (al_truthy(conflict) and stringp(al_at(part, 1)))
-            else conflict_deps
-        )
-        clean = (
-            map_put(clean_deps, al_at(part, 1), [next, al_at(part, 2)])
-            if (al_truthy(al_at(part, 3)) and (xac_may_have_defmacro_p(tail(next)) is None))
-            else clean_deps
-        )
-        return xac_macro_modules_loop(runner, ctx, tail(parts), amb, clean, cdeps, cons(next, acc))
 
 # Materialize imports and carry one cache context through both expansion tiers. The bundle record is
 # (vec stage ctx mac-runner entry-text): entry-text is the in-memory entry source the bundle ends with, so
@@ -3566,39 +4129,7 @@ def xac_macro_modules_loop(runner: Any, ctx: Any, parts: list[Any], amb: Any, cl
 # local
 # !caps: (!fs !exec !try)
 def xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: str, lib_ok: bool, self_dir: str, runner: Any) -> XacTagged[Any]:
-    dres = xac_resolve_entry_deps_info(opts, entry_path, lib_ok)
-    if al_eq(head(dres), sym("err")):
-        return dres
-    elif al_eq(head(dres), sym("direct")):
-        return cons(sym("direct"), entry_path)
-    else:
-        resolved = tail(dres)
-        pairs = xac_dep_source_pairs(resolved, None)
-        mac_runner = (
-            (
-                runner
-                if al_truthy(runner)
-                else (
-                    lambda r:
-                        (cons(None, tail(r)) if al_truthy(head(r)) else None)
-                )(xac_resolve_compiler(opts, self_dir))
-            )
-            if (al_truthy(xac_macro_cache_enabled_p(opts)) and al_truthy(xac_macro_pairs_p(pairs)))
-            else None
-        )
-        ctx = (xac_macro_context(opts, tail(mac_runner)) if al_truthy(mac_runner) else None)
-        amb = (xac_macro_ambient_scope(resolved, {}, {}, {}) if al_truthy(ctx) else None)
-        parts = (
-            xac_macro_modules_loop(mac_runner, ctx, resolved, amb, {}, {}, None)
-            if al_truthy(amb)
-            else pairs
-        )
-        src = xac_concat_pair_contents_loop(parts, None)
-        return xac_let_ok_with(
-            e(cons(sym("err"), e)),
-            stage(xac_stage_source(src))(),
-            cons(sym("bundled"), cons([stage, ctx, mac_runner, tail(head(reverse(pairs)))], tail(stage)))
-        )
+    return xac_prepare_bundle_src_ex(opts, entry_path, lib_ok, self_dir, runner, sym("probe"), None, True)
 
 # Return a self-contained entry directly or snapshot resolved imports for source tooling.
 # !caps: (!fs !exec !try)

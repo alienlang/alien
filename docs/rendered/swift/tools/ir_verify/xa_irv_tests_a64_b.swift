@@ -5048,6 +5048,49 @@ private func xavA64NegM8InterprocCases() -> [Any] {
                 ]
             ],
             "ret returns a call-clobbered dead register in x1"
+        ],
+        [
+            "a64-neg-rt-clo-name-adr",
+            true,
+            xavA64Dump(
+                "xfn_a64_rtclonm1",
+                [
+                    ["lbl", "xfn_a64_rtclonm1"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["adr-lbl-add", 0, "rt_clo_name", 4],
+                    ["movz", 1, 0, 0],
+                    ["bl", "rt_call_clo"],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "forbidden adr-lbl of runtime data or internal label: rt_clo_name"
+        ],
+        [
+            "a64-neg-rt-clo-name-table-blr",
+            true,
+            xavA64Dump(
+                "xfn_a64_rtclonm2",
+                [
+                    ["lbl", "xfn_a64_rtclonm2"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["adr-lbl-add", 0, "rt_clo_name_in_table", 4],
+                    ["and-bm", 17, 0, 0, 2],
+                    ["cmp-i", 17, 4],
+                    ["bcond", "ne", ".Lerr"],
+                    ["mov-rr", 9, 0],
+                    ["ldur-x", 16, 0, 4],
+                    ["blr", 16],
+                    ["lbl", ".Lerr"],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "forbidden adr-lbl of runtime data or internal label: rt_clo_name_in_table"
         ]
     ]
 }

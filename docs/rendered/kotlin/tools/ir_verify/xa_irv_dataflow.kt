@@ -2163,11 +2163,14 @@ fun xavRtNonfxRetP(tgt: Any?): Any? {
 fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, rsp: Long, framed: Boolean, nslots: Long, vk: Long, rslots: XaiRslotsMap, r10Alloc: Boolean, nfx: Long, codeLbls: XaiStrSet, fpm: XaiFpMap): Any? {
     val op = ins.first
     when (op) {
-        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 183L, 235L, 236L, 245L, 246L, 247L -> {
+        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 177L, 183L, 235L, 236L, 245L, 246L, 247L -> {
             val d = xavI1(ins)
             return Triple(xavVkSet(vk, d, 2L), rslots, xavNfxClr(nfx, d))
         }
-        53L, 227L, 228L, 229L -> {
+        53L -> {
+            return Triple(xavVkSet(xavVkSet(xavVkSet(vk, 0L, 2L), 1L, 2L), 11L, 2L), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 0L), 1L), 11L))
+        }
+        227L, 228L, 229L -> {
             return Triple(xavVkSet(vk, 0L, 2L), rslots, xavNfxClr(nfx, 0L))
         }
         35L, 36L -> {
@@ -2279,8 +2282,8 @@ fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, 
                 xavI1(prevIns) == base &&
                 xavStaticDataTagP(xavI2(prevIns), disp, codeLbls))
             val isPtrTag = (isStaticTag != null ||
-                (base == 12L && !(lo == 0L)) ||
-                (base == 10L && !(lo == 0L) && r10Alloc))
+                (base == 12L && numberp(disp) && disp >= 1L && disp <= 6L) ||
+                (base == 10L && numberp(disp) && disp >= 1L && disp <= 6L && r10Alloc))
             val k = run {
                 when {
                     isPtrTag != null -> {
@@ -2720,6 +2723,12 @@ private fun xavUpdateVkindAlu(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
             val s = nth(3L, ins)
             return Triple(xavVkSet(vk, d, xavVkJoin1(xavVkGet(vk, d), xavVkGet(vk, s))), rslots, xavNfxPut(nfx, d, (xavNfxP(nfx, d) != null || xavNfxP(nfx, s) != null)))
         }
+        54L, 55L -> {
+            return Triple(xavVkSet(xavVkSet(xavVkSet(vk, 1L, 2L), 6L, 2L), 7L, 2L), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 1L), 6L), 7L))
+        }
+        243L, 244L -> {
+            return Triple(xavVkSet(xavVkSet(vk, 1L, 2L), 7L, 2L), rslots, xavNfxClr(xavNfxClr(nfx, 1L), 7L))
+        }
         63L, 64L -> {
             val r = nth(1L, ins)
             val k = run {
@@ -2732,7 +2741,7 @@ private fun xavUpdateVkindAlu(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
                     3L
                 }
             }
-            return Triple(xavVkSet(xavVkSet(vk, 0L, k), 2L, k), rslots, xavNfxClr(xavNfxClr(nfx, 0L), 2L))
+            return Triple(xavVkSet(xavVkSet(vk, 0L, k), 2L, 2L), rslots, xavNfxClr(xavNfxClr(nfx, 0L), 2L))
         }
         104L -> {
             return Triple(xavVkSet(xavVkSet(vk, 0L, 2L), 2L, 2L), rslots, xavNfxClr(xavNfxClr(nfx, 0L), 2L))
@@ -3579,12 +3588,16 @@ fun xavFxGuardSlot(imap: XaiInstVec, s: Long, e: Long): Any? {
                 if (prev.first == 25L && nth(1L, prev) == tr && (k - 2L) >= s) {
                     val r2 = nth(2L, prev)
                     val s1 = xavFxGuardSlotScan(imap, s, k - 2L, tr)
-                    if (s1 != null) {
-                        return s1
-                    } else if (numberp(r2) && !(r2 == 5L)) {
-                        return xavFxGuardSlotScan(imap, s, k - 2L, r2)
-                    } else {
-                        return null
+                    when {
+                        s1 != null -> {
+                            return s1
+                        }
+                        (numberp(r2) && !(r2 == 5L)) -> {
+                            return xavFxGuardSlotScan(imap, s, k - 2L, r2)
+                        }
+                        else -> {
+                            return null
+                        }
                     }
                 } else {
                     return xavFxGuardSlotScan(imap, s, k - 1L, tr)

@@ -5250,6 +5250,49 @@ def xav_a64_neg_m8_interproc_cases() -> list[Any]:
                 ]
             ],
             "ret returns a call-clobbered dead register in x1"
+        ],
+        [
+            "a64-neg-rt-clo-name-adr",
+            True,
+            xav_a64_dump(
+                "xfn_a64_rtclonm1",
+                [
+                    [sym("lbl"), "xfn_a64_rtclonm1"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("adr-lbl-add"), 0, "rt_clo_name", 4],
+                    [sym("movz"), 1, 0, 0],
+                    [sym("bl"), "rt_call_clo"],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]
+            ),
+            "forbidden adr-lbl of runtime data or internal label: rt_clo_name"
+        ],
+        [
+            "a64-neg-rt-clo-name-table-blr",
+            True,
+            xav_a64_dump(
+                "xfn_a64_rtclonm2",
+                [
+                    [sym("lbl"), "xfn_a64_rtclonm2"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("adr-lbl-add"), 0, "rt_clo_name_in_table", 4],
+                    [sym("and-bm"), 17, 0, 0, 2],
+                    [sym("cmp-i"), 17, 4],
+                    [sym("bcond"), "ne", ".Lerr"],
+                    [sym("mov-rr"), 9, 0],
+                    [sym("ldur-x"), 16, 0, 4],
+                    [sym("blr"), 16],
+                    [sym("lbl"), ".Lerr"],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]
+            ),
+            "forbidden adr-lbl of runtime data or internal label: rt_clo_name_in_table"
         ]
     ]
 
