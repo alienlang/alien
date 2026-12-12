@@ -2509,13 +2509,14 @@ function xaAirLptAssignU(witems, loads, bmap, k) {
   }
 }
 
-/** Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`. */
+/** Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`. */
 function xaAirLptPartition(witems, nchunks) {
   if ((witems === null)) {
     return null;
   } else {
     const n = xaListLen(witems);
-    const k = ((n < nchunks) ? n : nchunks);
+    const nc = ((nchunks < 1n) ? 1n : nchunks);
+    const k = ((n < nc) ? n : nc);
     const sorted = xaAirWsortDesc(witems);
     const loads = new Array(al_idx(k)).fill(0n); // !unique
     const bmap = new Map(); // !unique

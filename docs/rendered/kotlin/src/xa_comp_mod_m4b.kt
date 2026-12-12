@@ -2725,13 +2725,14 @@ private fun xaAirLptAssignU(witems: Any?, loads: LongArray, bmap: Map<Any?, Any?
     }
 }
 
-// Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+// Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 fun xaAirLptPartition(witems: Any?, nchunks: Any?): Any? {
     if (witems == null) {
         return null
     } else {
         val n = xaListLen(witems)
-        val k = if (n < nchunks) n else nchunks
+        val nc = if (nchunks < 1L) 1L else nchunks
+        val k = if (n < nc) n else nc
         val sorted = xaAirWsortDesc(witems)
         val loads: LongArray = i64VecMake(k, 0L) // !unique
         val bmap: Map<Any?, Any?> = emptyMap() // !unique
