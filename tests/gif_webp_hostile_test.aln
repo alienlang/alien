@@ -7,6 +7,7 @@
 (import webp_huffman :as wh)
 (import webp_pixels :as wp)
 (import webp_lossless :as webp)
+(import webp_encode_huff :as weh)
 (import bmp :as bmp)
 (import bmp_rle :as rle)
 (import crypto :as crypto)
@@ -658,6 +659,19 @@
                    ((res/Err e) (equal e "gif: no images")))))
     (and bmp-ok gif-ok)))
 
+;; Populates synthetic literal token stream for Meta-Huffman O(1)-stack regression.
+(def- fill-meta-toks ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n) v
+    (fill-meta-toks (i32-vec-set v i (fxor (fxshl (fxand i 255) 8) (fxand (fx* i 7) 255))) (fx+ i 1) n)))
+
+;; Regression: 4,096 tile-rows in webp_encode_huff/build-meta-huff-opts must stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- crafted-vp8l-meta-huff-o1-stack () -> bool
+  (let* ((w 16) (h 16384) (n (fx* w h))
+         (ta (fill-meta-toks (i32-vec-make n 0) 0 n))
+         (tb (i32-vec-make n 0))
+         (mr (weh/build-meta-huff-opts (weh/log2-mant-lut) ta tb n w h 0 2 524288 1000000000)))
+    (fx>= (weh/metares-k mr) 1)))
+
 ;; Runs 15,000 inputs per format (60,000 total) after checking all explicit malformed cases.
 (def main () -> str
   (let* ((im (seed-image)) (lim (limits))
@@ -677,6 +691,7 @@
       ((not (crafted-vp8l-w7)) "FAIL: crafted Wave 7 VP8L hostile cases")
       ((not (equal (crafted-vp8l-w9) "")) (cat "FAIL: crafted Wave 9 VP8L hostile: " (crafted-vp8l-w9)))
       ((not (crafted-vp8l-o1-stack)) "FAIL: crafted VP8L O(1)-stack LZ77 case")
+      ((not (crafted-vp8l-meta-huff-o1-stack)) "FAIL: crafted VP8L Meta-Huffman O(1)-stack case")
       ((not (crafted-bmp-gif-o1-stack)) "FAIL: crafted BMP RLE / GIF extension O(1)-stack case")
       ((not (crafted-bmp-pnm bmp24)) "FAIL: crafted BMP/PNM hostile cases")
       (t (let* ((a (fuzz 0 (vec gif-a gif-d) lim 811 0 15000 0))
