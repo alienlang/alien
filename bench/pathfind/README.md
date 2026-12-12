@@ -29,31 +29,38 @@ All five arms load identical binary fixtures (`grid.bin`, `road.bin`, `ch.bin`) 
 
 ## Reference Results (5 Interleaved Rounds, Pinned Core)
 
-Medians of 5 interleaved rounds pinned to one core on a shared 192-vCPU x86-64 host (load average 195 to 248, GCC 11.5 `-O3 -march=native`, Go 1.27, Node v24.19, CPython 3.9). Single-core `taskset` pinning serializes V8's background JIT/GC threads onto the same core as JS execution, so relative Node.js timings shift on quiet or multi-core runs; re-run `./bench/pathfind/run.aln` in a quiet window for machine-specific comparisons:
+Medians of 5 interleaved rounds pinned to one core on a shared x86-64 host (load average 15.6 to 22.0, GCC 15.2.1 `-O3 -march=native`, Go 1.27.3, Node v24.19.0, Python 3.14.10; see `bench/pathfind/results.json`). Single-core `taskset` pinning serializes V8's background JIT/GC threads onto the same core as JS execution, so relative Node.js timings shift on quiet or multi-core runs:
 
 - **`grid_astar` (512x512, 200 queries):**
-  - **Alien `-O2`:** 364.6 ms
-  - **C `-O3`:** 174.6 ms
-  - **Go 1.27:** 193.4 ms
-  - **Node v24:** 367.4 ms
-  - **Python 3.9:** 5,780.0 ms
+  - **Alien `-O2`:** 196.0 ms
+  - **C `-O3`:** 109.5 ms
+  - **Go 1.27:** 169.0 ms
+  - **Node v24:** 296.8 ms
+  - **Python 3.14:** 3,743.5 ms
 - **`grid_jps` (512x512, 200 queries):**
-  - **Alien `-O2`:** 41.2 ms
-  - **C `-O3`:** 26.1 ms
-  - **Go 1.27:** 27.4 ms
-  - **Node v24:** 113.5 ms
-  - **Python 3.9:** 1,499.9 ms
+  - **Alien `-O2`:** 26.0 ms
+  - **C `-O3`:** 16.3 ms
+  - **Go 1.27:** 19.6 ms
+  - **Node v24:** 90.9 ms
+  - **Python 3.14:** 1,110.1 ms
 - **`road_bidir` (50k nodes, 200 queries):**
-  - **Alien `-O2`:** 798.0 ms
-  - **C `-O3`:** 376.2 ms
-  - **Go 1.27:** 478.4 ms
-  - **Node v24:** 626.4 ms
-  - **Python 3.9:** 7,386.1 ms
+  - **Alien `-O2`:** 529.7 ms
+  - **C `-O3`:** 211.9 ms
+  - **Go 1.27:** 402.4 ms
+  - **Node v24:** 567.5 ms
+  - **Python 3.14:** 4,780.4 ms
 - **`road_ch` (50k nodes, 2,000 queries):**
-  - **Alien `-O2`:** 360.1 ms
-  - **C `-O3`:** 202.0 ms
-  - **Go 1.27:** 226.5 ms
-  - **Node v24:** 412.3 ms
-  - **Python 3.9:** 3,820.8 ms
+  - **Alien `-O2`:** 238.6 ms
+  - **C `-O3`:** 142.1 ms
+  - **Go 1.27:** 181.1 ms
+  - **Node v24:** 314.6 ms
+  - **Python 3.14:** 2,271.6 ms
 
-In pure Alien `-O2`, JPS runs 8.85x faster than A* on the 512x512 map (41.2x fewer node expansions) with identical optimal path costs, and Contraction Hierarchies runs 22.2x faster per query than Bidirectional Dijkstra on the 50,000-node road network (43.2x fewer node expansions per query) with identical shortest-path distances and unpacked paths.
+In pure Alien `-O2`, JPS runs 7.52x faster than A* on the 512x512 map with identical optimal path costs, and Contraction Hierarchies runs 22.2x faster per query than Bidirectional Dijkstra on the 50,000-node road network with identical shortest-path distances and unpacked paths.
+
+## Open Compiler Optimization Opportunities
+
+Hardware counter profiling (`perf stat`) on `road_bidir` shows Alien incurs 28% fewer L1 data-cache misses than C `-O3` (30.0M vs 41.4M) thanks to its single-buffer packed 1-word 4-ary heap, while executing more instructions and branches due to remaining compiler-level optimization opportunities:
+
+- **Inter-procedural `pwf` writability propagation:** Calling small private `def-` heap/relaxation helpers (`pheap-up-at`, `pheap-dn-at`, `bidir-relax-f`, `astar-i64-push`) re-checks `rt_w1d_vec_writable` across call boundaries even when the caller already proved the single `!i64-vec` buffer writable.
+- **Small `def-` helper inlining and range-aware BCE:** Inlining compact private heap/relaxation helpers and hoisting affine bounds checks over static heap and CSR index ranges will close the remaining instruction-count gap to C `-O3`.

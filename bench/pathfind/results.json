@@ -1,0 +1,50 @@
+{
+  "suite": "pathfind",
+  "rounds": 5,
+  "cpu": "24",
+  "load_before": "00:05:12 up 2 days, 12:58, 0 users, load average: 21.95, 19.41, 19.83",
+  "load_after": "00:07:11 up 2 days, 13:00, 0 users, load average: 15.61, 18.69, 19.57",
+  "sanitizers": "clean (ASan + UBSan + LSan, every workload)",
+  "toolchains": {
+    "c": "gcc 15.2.1 -std=c11 -O3 -march=native",
+    "go": "go 1.27.3",
+    "node": "node v24.19.0",
+    "python": "python 3.14.10"
+  },
+  "checksums": {
+    "grid_astar": "1201030085",
+    "grid_jps": "1201030085",
+    "road_bidir": "963554515",
+    "road_ch": "601157651"
+  },
+  "median_ms": {
+    "grid_astar": {
+      "alien": 195.972,
+      "c": 109.451,
+      "go": 168.995,
+      "node": 296.84,
+      "python": 3743.544
+    },
+    "grid_jps": {
+      "alien": 26.047,
+      "c": 16.327,
+      "go": 19.593,
+      "node": 90.893,
+      "python": 1110.08
+    },
+    "road_bidir": {
+      "alien": 529.711,
+      "c": 211.903,
+      "go": 402.373,
+      "node": 567.529,
+      "python": 4780.401
+    },
+    "road_ch": {
+      "alien": 238.566,
+      "c": 142.116,
+      "go": 181.097,
+      "node": 314.567,
+      "python": 2271.606
+    }
+  }
+}
