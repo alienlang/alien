@@ -1024,6 +1024,10 @@
          (fx= (at raw 0) 127) (fx= (at raw 1) 69)
          (fx= (at raw 2) 76) (fx= (at raw 3) 70))))
 
+;; Shared optimization flags for hosted native ELF (-O2) and hosted Wasm32 footprint (-O1) builds.
+(def- HOSTED-WASM-OPT () -> str "-O1")
+(def- HOSTED-NATIVE-OPT () -> str "-O2")
+
 ;; Compile one target (`name`, `src`) to native binary (`-g` companion + ELF64 PT_LOAD/nm audit on Linux ELF hosts;
 ;; native build+exec + full OS-independent `wasm32-web` audit on non-ELF hosts such as Apple Silicon macOS Mach-O).
 (def- build-one ((alien-bin str) (lib-dir str) (tmp str) (name str) (src str)
@@ -1032,23 +1036,23 @@
          (elf-g-p (sh/path-join tmp (cat name "_g.elf")))
          (wasm-p (sh/path-join tmp (cat name ".wasm")))
          (wasm-nam-p (sh/path-join tmp (cat name "_named.wasm")))
-         (r-elf (sh/exec-cmd (list alien-bin "--caps" "none" "--no-macro-cache" "-O2"
+         (r-elf (sh/exec-cmd (list alien-bin "--caps" "none" "--no-macro-cache" (HOSTED-NATIVE-OPT)
                                    "--lib-dir" lib-dir "--file" src "--out-elf" elf-p) ""))
          (_ (need (fx= (at r-elf 0) 0) (cat name " native build failed:\n" (at r-elf 1) (at r-elf 2))))
          (elf-ok (if is-linux t (file-is-elf-p elf-p)))
          (_ (if elf-ok
-              (let ((r-elf-g (sh/exec-cmd (list alien-bin "-g" "--caps" "none" "--no-macro-cache" "-O2"
+              (let ((r-elf-g (sh/exec-cmd (list alien-bin "-g" "--caps" "none" "--no-macro-cache" (HOSTED-NATIVE-OPT)
                                                 "--lib-dir" lib-dir "--file" src "--out-elf" elf-g-p) "")))
                 (need (fx= (at r-elf-g 0) 0) (cat name " native -g ELF build failed:\n" (at r-elf-g 1) (at r-elf-g 2)))
                 (verify-elf-load-match elf-p elf-g-p))
               0))
          (r-wasm (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--wasm-embedded"
-                                    "--caps" "none" "--no-macro-cache" "-O2"
+                                    "--caps" "none" "--no-macro-cache" (HOSTED-WASM-OPT)
                                     "--lib-dir" lib-dir "--file" src "--out-obj" wasm-p) ""))
          (_ (need (fx= (at r-wasm 0) 0) (cat name " wasm32-web build failed:\n" (at r-wasm 1) (at r-wasm 2))))
          (r-wnam (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--wasm-min-pages" "1"
                                     "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact"
-                                    "--caps" "none" "--no-macro-cache" "-O2"
+                                    "--caps" "none" "--no-macro-cache" (HOSTED-WASM-OPT)
                                     "--lib-dir" lib-dir "--file" src "--out-obj" wasm-nam-p) ""))
          (_ (need (fx= (at r-wnam 0) 0) (cat name " wasm32-web named build failed:\n" (at r-wnam 1) (at r-wnam 2))))
          (r-run (sh/exec-cmd (list elf-p) ""))
@@ -1145,7 +1149,7 @@
          ",\"wasm_gz_delta\":" (str d-gz)
          ",\"wasm_fn_names\":" (str (buildmetrics-wasm-fn-names m))
          ",\"wasm_crypto_fns\":" (str (buildmetrics-wasm-crypto-fns m)) ",\"wasm_sha256_fns\":" (str (buildmetrics-wasm-sha256-fns m)) ",\"wasm_aead_seal_fns\":" (str (buildmetrics-wasm-aead-seal-fns m)) ",\"wasm_aead_open_fns\":" (str (buildmetrics-wasm-aead-open-fns m)) ",\"wasm_os_crypto_fns\":" (str (buildmetrics-wasm-os-crypto-fns m))
-         ",\"wasm_validate_status\":\"" (if (buildmetrics-wasm-val-ok m) "ok" "skipped") "\"}")))
+         ",\"wasm_opt\":\"" (HOSTED-WASM-OPT) "\",\"native_opt\":\"" (HOSTED-NATIVE-OPT) "\",\"wasm_validate_status\":\"" (if (buildmetrics-wasm-val-ok m) "ok" "skipped") "\"}")))
 
 ;; Emit the hosted report with either validated bare-metal records or the legacy markers.
 (def- emit-report ((json-mode bool) (bare (map str any)) (mb BuildMetrics) (m0 BuildMetrics) (m1 BuildMetrics)

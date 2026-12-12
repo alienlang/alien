@@ -27,7 +27,9 @@
           ejexec-erase-counts ejexec-seg-erase-counts ejexec-seg ejexec-lane-pos ejexec-seq ejexec-high-water
           ejexec-replay ejexec-attach-gen ejexec-token ejexec-session-gen ejexec-halted ejexec-probe ejexec-live
           ejexec-op-count ejexec-step-count ejexec-remaps ejexec-rotations ejexec-ecc-corr-count
-          ej-no-probe ej-exec-set-probe ej-exec-clear-probe ej-exec-latch ej-exec-sim-overwrite ej-exec-reserve
+          ejexec-dev-failed ejexec-last-prior-dev-fail ejexec-last-step12-fail ejexec-last-step3-ret
+          ej-no-probe ej-exec-set-probe ej-exec-clear-probe ej-exec-latch ej-exec-record-dev-fail
+          ej-exec-reset-rot-witness ej-exec-sim-overwrite ej-exec-reserve
           ej-fill-byte ej-exec-format-start ej-exec-format-resume ej-exec-format ej-exec-format-qualified
           ej-exec-power-cut ej-exec-open-ro ej-exec-rotate
           ej-exec-erase ej-exec-write ej-exec-read ej-exec-is-blank ej-exec-is-erased-looking ej-exec-flush
@@ -977,7 +979,9 @@
     (seg i64) (prev-seg i64) (lane-pos i64) (seq i64) (high-water i64)
     (replay EjReplay) (attach-gen i64) (token i64) (session-gen i64)
     (halted bool) (probe (fn (str i64 i64 i64 i64) i64)) (op-count i64) (step-count i64)
-    (remaps i64) (rotations i64) (ecc-corr-count i64) (live bool))
+    (remaps i64) (rotations i64) (ecc-corr-count i64) (live bool)
+    (dev-failed (map i64 bool)) (last-prior-dev-fail (map i64 bool))
+    (last-step12-fail (map i64 bool)) (last-step3-ret (map i64 bool)))
 
   ;; The production probe: no fault ever fires and no limit is overridden.
   (def ej-no-probe () -> (fn (str i64 i64 i64 i64) i64)
@@ -1056,6 +1060,17 @@
   ;; Monotone latch: the state owner becomes mutation-disabled until power cut and verified remount.
   (def ej-exec-latch ((e EjExec)) -> EjExec (ejexec-with-halted e t))
 
+  ;; Record a pool segment into device_failed_segs ONLY on confirmed terminal media failure (never on floor_lock veto).
+  (def ej-exec-record-dev-fail ((e EjExec) (seg i64) (is-confirmed-media-fail bool)) -> EjExec
+    (let ((nj (ejgeometry-segments (ejexec-geometry e))))
+      (if (and is-confirmed-media-fail (fx>= seg 0) (fx< seg nj))
+        (ejexec-with-dev-failed e (ej-dev-fail-record (ejexec-dev-failed e) seg t))
+        e)))
+
+  ;; Clear per-phase rotation witness accumulators at Phase-1 entry so multi-rotation recovery accumulates exact unions.
+  (def ej-exec-reset-rot-witness ((e EjExec)) -> EjExec
+    (ejexec-with-last-step3-ret (ejexec-with-last-step12-fail (ejexec-with-last-prior-dev-fail e (map)) (map)) (map)))
+
   ;; Simulated out-of-band change of physical media (decay or another agent), bypassing the HAL entirely.
   (def ej-exec-sim-overwrite ((e EjExec) (blk i64) (off i64) (data str)) -> EjExec
     (let* ((eb (ej-block-bytes (ejexec-geometry e))) (p (ej-mapped-phys (ejexec-replay e) blk))
@@ -1104,9 +1119,12 @@
                   (k0 (fx* seg 2)) (k1 (fx+ k0 1)) (pl (ejexec-pool-lanes e))
                   (l0 (get-or pl k0 "")) (l1 (get-or pl k1 "")) (e0 (bump-step e)))
              (cond
+               ((fault-hit-p e "journal-media-fail" blk)
+                (io-fail (ej-exec-record-dev-fail e0 seg t) parent-iss t))
                ((fault-hit-p e "lane0-torn" blk)
                 (io-fail (ejexec-with-pool-lanes e0 (put pl k0 (cat l0 (tear-stride pad)))) parent-iss t))
-               ((fault-hit-p e "lane0-only" blk) (io-fail (ejexec-with-pool-lanes e0 (put pl k0 (cat l0 pad))) parent-iss t))
+               ((fault-hit-p e "lane0-only" blk)
+                (io-fail (ejexec-with-pool-lanes e0 (put pl k0 (cat l0 pad))) parent-iss t))
                ((fault-hit-p e "lane1-torn" blk)
                 (io-fail (ejexec-with-pool-lanes e0 (put (put pl k0 (cat l0 pad)) k1 (cat l1 (tear-stride pad)))) parent-iss t))
                (t (let* ((pl1 (put (put pl k0 (cat l0 pad)) k1 (cat l1 pad)))
@@ -1176,12 +1194,14 @@
   ;; Program one stride into lane l of segment s; lane A is read back before lane B is issued.
   (def- lane-put ((e EjExec) (s i64) (l i64) (img str) (i i64)) -> (pair EjExec (res/Result bool EjOpErr))
     (let* ((k (fx+ (fx* s 2) l)) (pl (ejexec-pool-lanes e)) (cur (get-or pl k "")) (e1 (bump-step e)))
-      (if (fault-hit-p e "rotate-cut" i) (io-fail (ejexec-with-pool-lanes e1 (put pl k (cat cur (tear-stride img)))) nil t)
+      (if (fault-hit-p e "rotate-cut" i)
+        (io-fail (ejexec-with-pool-lanes e1 (put pl k (cat cur (tear-stride img)))) nil t)
         (let ((pl1 (put pl k (cat cur img))))
           (if (equal (pool-read (ejexec-geometry e) pl1 (fx+ (ejgeometry-pool-off (ejexec-geometry e))
                                                           (fx+ (fx* k (lane-bytes (ejexec-geometry e))) (len cur))) (len img))
                      (res/Ok img))
-            (cons (ejexec-with-pool-lanes e1 pl1) (res/Ok t)) (io-fail (ejexec-with-pool-lanes e1 pl1) nil t))))))
+            (cons (ejexec-with-pool-lanes e1 pl1) (res/Ok t))
+            (io-fail (ej-exec-record-dev-fail (ejexec-with-pool-lanes e1 pl1) s t) nil t))))))
 
   ;; Issue each image to lane A then lane B, strictly in v2.6 order (step index i counts lane writes).
   (def- handshake-loop ((e EjExec) (s i64) (imgs (list str)) (i i64)) -> (pair EjExec (res/Result bool EjOpErr))
@@ -1189,62 +1209,98 @@
       (let ((r (lane-put e s (fxand i 1) (car imgs) i)))
         (if (res/err-p (cdr r)) r (handshake-loop (car r) s (if (fx= (fxand i 1) 1) (cdr imgs) imgs) (fx+ i 1))))))
 
+  ;; Filter segment keys not already in retired map (for exact unretired count and duplicate-free with-retired).
+  (def- unretired-keys ((ks (list i64)) (ret (map i64 bool)) (acc (list i64))) -> (list i64)
+    (cond ((null ks) (reverse acc))
+          ((has ret (car ks)) (unretired-keys (cdr ks) ret acc))
+          (t (unretired-keys (cdr ks) ret (cons (car ks) acc)))))
+
+  ;; Prune segments already durably retired in replay r from dev-failed (leaving any uncommitted failures intact).
+  (def- prune-committed-df ((ks (list i64)) (ret (map i64 bool)) (acc (map i64 bool))) -> (map i64 bool)
+    (cond ((null ks) acc)
+          ((has ret (car ks)) (prune-committed-df (cdr ks) ret acc))
+          (t (prune-committed-df (cdr ks) ret (put acc (car ks) t)))))
+
+  (def- exec-prune-df ((e EjExec)) -> EjExec
+    (ejexec-with-dev-failed e (prune-committed-df (map-keys (ejexec-dev-failed e)) (ejreplay-retired (ejexec-replay e)) (map))))
+
   ;; Step 3 once T is writer-live: erase the predecessor K (lane A, then B) or retire it in T on failure.
   ;; Ok nil reports that the retirement left fewer than four usable segments (terminal read-only branch).
   (def- hygiene ((e EjExec) (k i64)) -> (pair EjExec (res/Result bool EjOpErr))
     (cond
-      ((or (fx< k 0) (fx= k (ejexec-seg e)) (has (ejreplay-retired (ejexec-replay e)) k)) (cons e (res/Ok t)))
+      ((or (fx< k 0) (fx= k (ejexec-seg e)) (has (ejreplay-retired (ejexec-replay e)) k))
+       (cons (exec-prune-df e) (res/Ok t)))
       ((fault-hit-p e "hygiene-fail" k)
-       (let ((ra (append-direct e 9 k 0 0 nil)))
-         (if (res/err-p (cdr ra)) ra (cons (car ra) (res/Ok (fx>= (ej-healthy-segments (ejexec-replay (car ra))) 4))))))
+       (let* ((e0 (ej-exec-record-dev-fail e k t))
+              (ra (append-direct e0 9 k 0 0 nil)))
+         (if (res/err-p (cdr ra)) ra
+           (let ((e1 (exec-prune-df (ejexec-with-last-step3-ret (car ra) (put (ejexec-last-step3-ret (car ra)) k t)))))
+             (cons e1 (res/Ok (fx>= (ej-healthy-segments (ejexec-replay e1)) 4)))))))
       (t (let ((pl (ejexec-pool-lanes e)) (ec (ejexec-seg-erase-counts e)))
-           (cons (bump-step (ejexec-with-seg-erase-counts (ejexec-with-pool-lanes e (put (put pl (fx* k 2) "") (fx+ (fx* k 2) 1) ""))
-                              (put ec k (fx+ (get-or ec k 0) 1))))
+           (cons (exec-prune-df (bump-step (ejexec-with-seg-erase-counts
+                   (ejexec-with-pool-lanes e (put (put pl (fx* k 2) "") (fx+ (fx* k 2) 1) ""))
+                   (put ec k (fx+ (get-or ec k 0) 1)))))
                  (res/Ok t))))))
 
-  ;; Verify T by cold replay, make it the writer-live journal, then run Step-3 hygiene on the predecessor.
-  (def- rotate-commit ((e EjExec) (cand i64) (s0 i64)) -> (pair EjExec (res/Result bool EjOpErr))
+  ;; Verify T by cold replay, make it the writer-live journal, accumulate exact prior/step12 unions, then run Step-3 hygiene.
+  (def- rotate-commit ((e EjExec) (cand i64) (s0 i64) (prior-df (map i64 bool)) (s12 (list i64))) -> (pair EjExec (res/Result bool EjOpErr))
     (let* ((g (ejexec-geometry e)) (pl (ejexec-pool-lanes e)) (old (ejexec-seg e))
            (rp (ej-replay-pool g (if (fx> (ejexec-token e) 0) (ejexec-token e) 1) (ejexec-attach-gen e)
                  (lambda ((o i64) (n i64)) -> (res/Result str str) (pool-read g pl o n)))))
       (if (or (res/err-p rp) (fx<> (ejreplay-segment (res/ok-val rp)) cand)) (io-fail e nil t)
-        (hygiene (ejexec-with-live (ejexec-with-rotations (ejexec-with-replay (ejexec-with-seq (ejexec-with-lane-pos
-                   (ejexec-with-prev-seg (ejexec-with-seg e cand) old) (len (get-or pl (fx* cand 2) ""))) (fx+ s0 5))
-                   (res/ok-val rp)) (fx+ (ejexec-rotations e) 1)) t) old))))
+        (let* ((pdf-acc (map-union-keys (map-keys prior-df) (ejexec-last-prior-dev-fail e)))
+               (s12-acc (map-union-keys s12 (ejexec-last-step12-fail e)))
+               (e1 (ejexec-with-last-step12-fail (ejexec-with-last-prior-dev-fail
+                     (ejexec-with-live (ejexec-with-rotations (ejexec-with-replay (ejexec-with-seq (ejexec-with-lane-pos
+                       (ejexec-with-prev-seg (ejexec-with-seg e cand) old) (len (get-or pl (fx* cand 2) ""))) (fx+ s0 5))
+                       (res/ok-val rp)) (fx+ (ejexec-rotations e) 1)) t) pdf-acc) s12-acc)))
+          (hygiene e1 old)))))
+
+  ;; Pick the first failed candidate segment other than prev-seg (or 65535 if only prev-seg failed).
+  (def- first-failed-cand ((xs (list i64)) (prev i64)) -> i64
+    (cond ((null xs) 65535)
+          ((fx<> (car xs) prev) (car xs))
+          (t (first-failed-cand (cdr xs) prev))))
 
   ;; Rotate into cand: erase lane A then lane B, then snapshot, START, CONFIRM, ACTIVE and LIVE per lane.
-  (def- rotate-into-seg ((e EjExec) (cand i64) (phase-out i64) (ret (list i64))) -> (pair EjExec (res/Result bool EjOpErr))
+  (def- rotate-into-seg ((e EjExec) (cand i64) (phase-out i64) (prior-df (map i64 bool)) (prior-new (list i64)) (ret (list i64)))
+      -> (pair EjExec (res/Result bool EjOpErr))
     (let* ((g (ejexec-geometry e)) (st (ejgeometry-stride g)) (k0 (fx* cand 2))
            (s0 (if (fx> (ejexec-seq e) (ejexec-high-water e)) (ejexec-seq e) (fx+ (ejexec-high-water e) 1)))
            (ec (get-or (ejexec-seg-erase-counts e) cand 0)) (slim (eff-seg-wear-limit e)))
       (if (or (and (fx> slim 0) (fx>= ec slim)) (fault-hit-p e "retire-seg" cand))
-        (rotate-loop (bump-step e) phase-out (cons cand ret))
+        (rotate-loop (ej-exec-record-dev-fail (bump-step e) cand t) phase-out prior-df prior-new (cons cand ret))
         (let ((e1 (bump-step (ejexec-with-seg-erase-counts (ejexec-with-pool-lanes e (put (ejexec-pool-lanes e) k0 ""))
                                (put (ejexec-seg-erase-counts e) cand (fx+ ec 1))))))
           (if (fault-hit-p e "rotate-after-erase" cand) (io-fail e1 nil t)
             (let* ((e2 (bump-step (ejexec-with-pool-lanes e1 (put (ejexec-pool-lanes e1) (fx+ k0 1) ""))))
-                   (sr (ej-encode-snapshot-phase (with-retired (ejexec-replay e) ret) s0 cand
-                         (if (null ret) 65535 (car ret)) phase-out)))
+                   (all-ret (append prior-new ret))
+                   (f-hdr (if (not (null ret)) (car ret) (first-failed-cand prior-new (ejexec-seg e))))
+                   (sr (ej-encode-snapshot-phase (with-retired (ejexec-replay e) all-ret) s0 cand f-hdr phase-out)))
               (if (res/err-p sr) (io-fail e2 nil t)
                 (let ((hs (handshake-loop (ejexec-with-high-water e2 (fx+ s0 4)) cand
                             (handshake-imgs st cand s0 1 (list (pad-stride (res/ok-val sr) st))) 0)))
-                  (if (res/err-p (cdr hs)) hs (rotate-commit (car hs) cand s0))))))))))
+                  (if (res/err-p (cdr hs)) hs (rotate-commit (car hs) cand s0 prior-df ret))))))))))
 
-  ;; Prepare one eligible target outside P and the candidate-retired list, enforcing the four-segment floor.
-  (def- rotate-loop ((e EjExec) (phase-out i64) (ret (list i64))) -> (pair EjExec (res/Result bool EjOpErr))
+  ;; Prepare one eligible target outside P, prior device_failed_segs, and step12 candidate-retired list, enforcing the 4-segment floor.
+  (def- rotate-loop ((e EjExec) (phase-out i64) (prior-df (map i64 bool)) (prior-new (list i64)) (ret (list i64)))
+      -> (pair EjExec (res/Result bool EjOpErr))
     (let* ((r (ejexec-replay e)) (sm (lanes-summary (ejexec-geometry e) (ejexec-pool-lanes e))))
       (if (res/err-p sm) (exec-err e 5 (res/err-err sm) (ht/DevErrClean (res/err-err sm) 0) nil nil t)
-        (let ((cand (next-candidate-seg r (ejexec-seg e) 1 (inventory ret (protected-set (res/ok-val sm) (ejexec-seg e))))))
-          (if (or (fx< (fx- (ej-healthy-segments r) (len ret)) 4) (fx< cand 0))
+        (let* ((all-ret (append prior-new ret))
+               (cand (next-candidate-seg r (ejexec-seg e) 1 (inventory all-ret (protected-set (res/ok-val sm) (ejexec-seg e))))))
+          (if (or (fx< (fx- (ej-healthy-segments r) (len all-ret)) 4) (fx< cand 0))
             (exec-err e 3 "ERR_FLASH_WEAR" (ht/DevErrClean "ERR_LIMIT" 0) nil nil nil)
-            (rotate-into-seg e cand phase-out ret))))))
+            (rotate-into-seg e cand phase-out prior-df prior-new ret))))))
 
   ;; Rotate to a fresh writer-live segment. Ok nil: T is live but hygiene left fewer than four segments,
   ;; so the caller may finish only a reserved pending recovery erase and must then stay read-only.
   (def ej-exec-rotate ((e EjExec) (phase-out i64)) -> (pair EjExec (res/Result bool EjOpErr))
     (cond ((ejexec-halted e) (ro-fail e))
           ((fx< (ej-healthy-segments (ejexec-replay e)) 4) (exec-err e 3 "ERR_FLASH_WEAR" (ht/DevErrClean "ERR_LIMIT" 0) nil nil nil))
-          (t (rotate-loop e phase-out nil))))
+          (t (let* ((prior-df (ejexec-dev-failed e))
+                    (prior-new (unretired-keys (map-keys prior-df) (ejreplay-retired (ejexec-replay e)) nil)))
+               (rotate-loop e phase-out prior-df prior-new nil)))))
 
   ;; Rotation for ordinary callers: the terminal hygiene branch latches as indeterminate read-only.
   (def- rotate-strict ((e EjExec) (phase-out i64)) -> (pair EjExec (res/Result bool EjOpErr))
@@ -1284,7 +1340,7 @@
             (let ((lim (if (fx> max-erases 0) max-erases 100000))
                   (pp (if nor 256 (ejgeometry-unit g))))
               (res/Ok (make-ejexec g nor t pp (map) lanes (map) (map) lim 100000 0 0 (len lane0) 6 5
-                        (res/ok-val rp) 1 0 1 nil (ej-no-probe) 0 0 0 0 0 t))))))))
+                        (res/ok-val rp) 1 0 1 nil (ej-no-probe) 0 0 0 0 0 t (map) (map) (map) (map)))))))))
 
   ;; Resume restartable FORMAT provisioning: skip blocks already FRESH, erase & emit DONE for remaining PENDING,
   ;; then rotate to phase-0 CHECKPOINT with [1,1,1,1] metadata generations.
@@ -1336,7 +1392,8 @@
                     (ejexec-store-blocks e) lanes (ejexec-erase-counts e) (ejexec-seg-erase-counts e)
                     (ejexec-max-erases e) (ejexec-max-seg-erases e) seg seg (if (fx> l0 l1) l0 l1) (fx+ top 1)
                     hw r ag 0 (fx+ (ejexec-session-gen e) 1)
-                    nil (ej-no-probe) 0 0 (ejexec-remaps e) (ejexec-rotations e) 0 nil))))))
+                    nil (ej-no-probe) 0 0 (ejexec-remaps e) (ejexec-rotations e) 0 nil
+                    (ejexec-dev-failed e) (map) (map) (map)))))))
 
   ;; Re-replay durable AOSEJ2 pool under a fresh exclusive token with zero writes.
   (def ej-exec-open-ro ((e EjExec)) -> (pair EjExec (res/Result (pair i64 EjEpoch) EjOpErr))
