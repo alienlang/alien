@@ -335,9 +335,10 @@
 (def- critical-slowness () -> Report
   (report "critical slowness zero flux" (critical-slowness-loop 0 0.0) 1e-300))
 
-;; Verifies SeisInterface, seis-zoeppritz-iface-into, and seis-ray-direct-into parity and bounds rejection.
+;; Verifies SeisInterface, seis-zoeppritz-iface-into, seis-zoeppritz-into, and seis-ray-direct-into parity and fail-closed rejection.
 (def- into-apis () -> Report
-  (let ((m (packed 2.0 5.4 2.9 2.4 3.0 5.6 3.05 2.55 4.0 6.4 3.55 2.7 30.0 8.0 4.6 3.25)))
+  (let ((m (packed 2.0 5.4 2.9 2.4 3.0 5.6 3.05 2.55 4.0 6.4 3.55 2.7 30.0 8.0 4.6 3.25))
+        (nan (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0))))
     (expect ((if0 (ray/seis-interface 6.0 3.2 2.6 9.0 6.5 3.1))
              (if-same (ray/seis-interface 6.0 3.2 2.6 6.0 3.2 2.6))
              (zref (ray/seis-zoeppritz 6.0 3.2 2.6 9.0 6.5 3.1 0.85))
@@ -345,12 +346,16 @@
       (let* ((bad-if (r/err-p (ray/seis-interface 1.0 2.0 2.6 9.0 6.5 3.1)))
              (o0 (ray/seis-zoeppritz-iface-into if0 (f64-vec-set (f64-vec-make 13 0.0) 12 0.85)))
              (z-ok (and (f64= (f64-vec-ref o0 12) 0.0) (f64< (gap o0 zref 0 12 0.0) 1e-13)))
+             (oraw (ray/seis-zoeppritz-into (packed 6.0 3.2 2.6 9.0 6.5 3.1 0.85) (f64-vec-make 13 0.0)))
+             (zraw-ok (and (f64= (f64-vec-ref oraw 12) 0.0) (f64< (gap oraw zref 0 12 0.0) 1e-13)))
              (o1 (ray/seis-zoeppritz-iface-into if-same (f64-vec-set (f64-vec-make 13 0.0) 12 0.4)))
              (same-ok (and (f64= (f64-vec-ref o1 12) 0.0) (f64= (f64-vec-ref o1 4) 1.0) (f64= (f64-vec-ref o1 10) 1.0)))
-             (o2 (ray/seis-zoeppritz-iface-into if0 (f64-vec-set (f64-vec-make 13 0.0) 12 -0.1)))
-             (bad-ang (f64= (f64-vec-ref o2 12) 1.0))
+             (o2 (ray/seis-zoeppritz-iface-into if0 (f64-vec-set (f64-vec-make 13 42.0) 12 -0.1)))
+             (bad-ang (and (f64= (f64-vec-ref o2 12) 1.0) (not (f64= (f64-vec-ref o2 0) (f64-vec-ref o2 0)))))
              (o3 (ray/seis-zoeppritz-iface-into if0 (f64-vec-make 5 0.0)))
-             (short-z (fx= (f64-vec-len o3) 5))
+             (short-z (and (fx= (f64-vec-len o3) 5) (f64= (f64-vec-ref o3 4) 1.0) (not (f64= (f64-vec-ref o3 0) (f64-vec-ref o3 0)))))
+             (o4 (ray/seis-zoeppritz-into (packed 1.0 2.0 2.6 9.0 6.5 3.1 0.5) (f64-vec-make 13 42.0)))
+             (bad-raw (and (f64= (f64-vec-ref o4 12) 1.0) (not (f64= (f64-vec-ref o4 0) (f64-vec-ref o4 0)))))
              (off (fx+ (f64-vec-len m) 3))
              (ws (ray/seis-ray-direct-into m nil (packed 15.0 8.5 1.2) (f64-vec-make (fx+ off 4) 0.0)))
              (d-ok (and (f64= (f64-vec-ref ws (fx+ off 3)) 0.0)
@@ -358,9 +363,22 @@
                         (f64< (abs (f64- (f64-vec-ref ws (fx+ off 1)) (f64-vec-ref rref 1))) 1e-14)
                         (f64< (abs (f64- (f64-vec-ref ws (fx+ off 2)) (f64-vec-ref rref 2))) 1e-14)))
              (ws-bad (ray/seis-ray-direct-into m nil (packed -1.0 8.5 1.2) (f64-vec-make (fx+ off 4) 0.0)))
-             (bad-d (f64= (f64-vec-ref ws-bad (fx+ off 3)) 1.0)))
-        (cons (and bad-if z-ok same-ok bad-ang short-z d-ok bad-d)
-              "PASS seis-interface / seis-zoeppritz-iface-into / seis-ray-direct-into\n")))))
+             (bad-d (and (f64= (f64-vec-ref ws-bad (fx+ off 3)) 1.0)
+                         (not (f64= (f64-vec-ref ws-bad off) (f64-vec-ref ws-bad off)))))
+             (hm1 (packed 5.0 -3.0 1.5 2.5))
+             (hm2 (packed 2.0 5.0 2.8 2.5 5.0 nan 3.0 2.5))
+             (hm3 (packed 5.0 4.0 6.0 2.5))
+             (hm4 (packed -1.0 5.0 2.8 2.5))
+             (w1 (ray/seis-ray-direct-into hm1 nil (packed 12.0 0.0 0.0) (f64-vec-make 11 0.0)))
+             (w2 (ray/seis-ray-direct-into hm2 nil (packed 12.0 0.0 0.0) (f64-vec-make 15 0.0)))
+             (w3 (ray/seis-ray-direct-into hm3 nil (packed 12.0 0.0 0.0) (f64-vec-make 11 0.0)))
+             (w4 (ray/seis-ray-direct-into hm4 nil (packed 12.0 0.0 0.0) (f64-vec-make 11 0.0)))
+             (hostile-ok (and (f64= (f64-vec-ref w1 10) 1.0) (not (f64= (f64-vec-ref w1 7) (f64-vec-ref w1 7)))
+                              (f64= (f64-vec-ref w2 14) 1.0) (not (f64= (f64-vec-ref w2 11) (f64-vec-ref w2 11)))
+                              (f64= (f64-vec-ref w3 10) 1.0) (not (f64= (f64-vec-ref w3 7) (f64-vec-ref w3 7)))
+                              (f64= (f64-vec-ref w4 10) 1.0) (not (f64= (f64-vec-ref w4 7) (f64-vec-ref w4 7))))))
+        (cons (and bad-if z-ok zraw-ok same-ok bad-ang short-z bad-raw d-ok bad-d hostile-ok)
+              "PASS seis-interface / seis-zoeppritz-into / seis-ray-direct-into\n")))))
 
 ;; Run all checked oracles and emit the exact transcript only when all acceptance criteria pass.
 (def main () -> str
