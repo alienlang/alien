@@ -959,7 +959,9 @@ func xaTypEvalCall(_ hn0: Any?, _ args: Any?, _ env: Any?, _ kstk: Any?, _ state
             return xaTypEval(args.0, env, ([15, String(nth(1, nth(1, args)))], kstk), state)
         } else if (hn == "int" && argc == 1) {
             return xaTypEval(args.0, env, ([8], kstk), state)
-        } else if (argc == 2 && (hn == "+" || hn == "-" || hn == "*" || hn == "/" || hn == "mod")) {
+        } else if (hn == "mod" && argc == 2) {
+            return xaTypEval(nth(1, args), env, ([8], kstk), state)
+        } else if (argc == 2 && (hn == "+" || hn == "-" || hn == "*" || hn == "/")) {
             return xaTypEval(args.0, env, ([9, nth(1, args), env], kstk), state)
         } else if (xaVluBiP(hn, argc)) != nil {
             return xaTypEval(

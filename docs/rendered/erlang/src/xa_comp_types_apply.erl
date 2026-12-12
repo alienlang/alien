@@ -1787,7 +1787,7 @@ end, Dyn1);
     false -> "i64"
 end, Dyn2);
                             false -> case ((Hn =:= "mod") andalso (Argc =:= 2)) of
-                                true -> al_cons(xa_gtyp_num_res_type(ArgVals, al_car(Dyn1), "i64"), Dyn1);
+                                true -> al_cons(xa_gtyp_num_res_type(al_cdr(ArgVals), al_car(Dyn1), "i64"), Dyn1);
                                 false -> case al_truthy(xa_str_in(Hn, "<", "<=", ">", ">=", "=")) of
                                     true -> Dyn2_1 = xa_gtyp_chk_num_ops(Hn, ArgVals, State, Dyn1),
                                     al_cons("bool", Dyn2_1);

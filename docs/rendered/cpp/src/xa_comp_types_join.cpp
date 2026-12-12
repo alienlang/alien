@@ -3060,20 +3060,22 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
-/// `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+/// `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+/// variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
 [[nodiscard]] AlVal xa_gtyp_chk_bi_args(auto hn, auto argc, auto args, auto idx, auto state, auto dyn) {
   if (al_is_null(args)) {
     return dyn;
   } else {
     const auto ta = al_head(args);
     const auto tk = al_if(al_is_null(ta), [&]() { return nullptr; }, [&]() { return xa_gtyp_norm_base(xa_typ_builtin_arg_type(hn, argc, idx)); });
+    const auto da = al_if(al_is_null(tk), [&]() { return nullptr; }, [&]() { return xa_gtyp_deref(ta, al_head(dyn)); });
     if (al_is_null(tk) ||
+      ((al_equal(tk, "int") || al_equal(tk, "num")) &&
+        al_is_pair(da) &&
+        al_equal(al_head(da), "uv")) ||
       (al_equal(hn, "symbol-to-string") &&
         al_equal(argc, int64_t{1}) &&
-        al_truthy([&]() -> AlVal {
-          const auto da = xa_gtyp_deref(ta, al_head(dyn));
-          return (al_equal(da, "bool") || al_equal(da, "nil"));
-        }()))) {
+        (al_equal(da, "bool") || al_equal(da, "nil")))) {
       return xa_gtyp_chk_bi_args(hn, argc, al_tail(args), (idx + int64_t{1}), state, dyn);
     } else {
       const auto ur = xa_gtyp_compat_one(ta, tk, dyn);
