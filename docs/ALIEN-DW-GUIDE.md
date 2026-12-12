@@ -484,7 +484,7 @@ The four primary 53-query CPU suites (Core 1M `13/13`, TPC-H SF1 Dynamic AQL `22
   - **`PQ3` Q6 disk (`9/60` RGs, `4/10` cols):** **3.58 ms** vs `4.19 ms` Polars 2.2.0 (`1.17x`)
   - **`PQ4` Q1 Snappy (`58/60` RGs, `7/10` cols):** **25.81 ms** vs `28.80 ms` DuckDB 2.0.1 (`1.12x`)
   - **`PQ5` ZSTD pruned (`3/60` RGs, `3/10` cols):** **1.45 ms** vs `2.25 ms` Polars 2.2.0 (`1.55x`)
-  - **Notes:** 100% pure zero-C Alien; multi-page V1 PLAIN raw streaming (zero extra `bytes-to-vec` copy on unfiltered Q1 `sp <= 8` & Q6 `disc`/`qty`/`ep` pages), 1-RG work-stealing, data-only half-RG Q6 split (live-verified `T=1 == T=8` exact parity across all 5 queries), O(1) bounded worker accumulator memory (`<= 384 KiB/worker`, separate from per-page inflation buffers)
+  - **Notes:** 100% pure zero-C Alien; multi-page V1 PLAIN raw streaming (zero extra `bytes-to-vec` copy on unfiltered Q1 `sp <= 8` & Q6 `disc`/`qty`/`ep` pages), bounded `w`-RG Q1 waves (resetting each worker's scratch nursery per RG), data-only half-RG Q6 split batched across `<= w` workers (live-verified `T=1 == T=8` exact parity across all 5 queries), O(1) bounded worker accumulator memory (`<= 384 KiB/worker`, separate from per-page inflation buffers)
 - **Verified PTX Kernels, 8x A100 SF100 (600M rows) & 8-GPU DDP MLP:**
   - **Single kernels:** `K17` bit-unpack (`0.52 ms`), `K21` SEMI 75M (`1.21 ms`), `K18` gather (`0.31 ms`)
   - **600M-row SF100 (8x A100):** Q6 **7.28 ms** (**82.5B rows/s**), Q1 **19.8 ms**
