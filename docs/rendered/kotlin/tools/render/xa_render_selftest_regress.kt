@@ -153,7 +153,7 @@ fun xarStWave2Typing(td: Any?): Any? {
                             "al_at(P, 0)"
                         )
                         val cmpSrcOk = (xarParseLisp(cmpSrc).first != null &&
-                            xarStMChk(
+                            (xarStMChk(
                                 cmpSrc,
                                 _has(
                                     "(type Score i64)",
@@ -166,9 +166,9 @@ fun xarStWave2Typing(td: Any?): Any? {
                                     "(def- (const-fn a b) ((x a) (y b)) -> a"
                                 ),
                                 _no("(defun ", "(defun-local ")
-                            ) != null)
+                            )) != null)
                         val cmpAstOk = (xarParseLisp(cmpAst).first != null &&
-                            xarStMChk(
+                            (xarStMChk(
                                 cmpAst,
                                 _has(
                                     "(type score i64)",
@@ -181,7 +181,7 @@ fun xarStWave2Typing(td: Any?): Any? {
                                     "(def- (const-fn a b)"
                                 ),
                                 _no("(fn nil ", "(defun ", "(defun-local ")
-                            ) != null)
+                            )) != null)
                         val ok = (pySynOk != null &&
                             jsSynOk != null &&
                             goFmtOk != null &&
@@ -349,33 +349,33 @@ fun xarStNeonN23N24N25(td: Any?): Any? {
                             lrsOk(lrsErr, "n25_let_fn.rs", letRs, "rust")
                         ),
                         run {
-                            val n23Chk = (!(xarStrContainsP(mPy, "defmacro(") != null) &&
-                                !(xarStrContainsP(mJs, "defmacro(") != null) &&
-                                !(xarStrContainsP(mTs, "defmacro(") != null) &&
-                                !(xarStrContainsP(mRs, "defmacro(") != null) &&
-                                xarHasAll(
+                            val n23Chk = (!((xarStrContainsP(mPy, "defmacro(")) != null) &&
+                                !((xarStrContainsP(mJs, "defmacro(")) != null) &&
+                                !((xarStrContainsP(mTs, "defmacro(")) != null) &&
+                                !((xarStrContainsP(mRs, "defmacro(")) != null) &&
+                                (xarHasAll(
                                     mPy,
                                     "# Top-level addition macro.\n# macro\ndef add_mac(a, b):",
                                     "# macro\ndef m_mac__try_it(thunk):",
                                     "# macro\ndef m_mac__when_mac(c, *body):"
-                                ) != null &&
-                                xarHasAll(
+                                )) != null &&
+                                (xarHasAll(
                                     mJs,
                                     "/** Top-level addition macro. */\n// macro\nfunction addMac(a, b)",
                                     "// macro\nfunction m_mac__whenMac(c, ...body)"
-                                ) != null &&
-                                xarHasAll(
+                                )) != null &&
+                                (xarHasAll(
                                     mTs,
                                     "import * as result from \"./result\";",
                                     "// macro\nexport function addMac(a: unknown, b: unknown): unknown",
                                     "  // macro\n  export function whenMac(c: unknown, ...body: readonly unknown[]): unknown"
-                                ) != null &&
-                                xarHasAll(
+                                )) != null &&
+                                (xarHasAll(
                                     mRs,
                                     "/// Top-level addition macro.\n// macro\npub fn add_mac(a: Val, b: Val) -> Val",
                                     "    /// Captures thunk error.\n    // macro\n    pub fn try_it(thunk: Val) -> Val",
                                     "    // macro\n    pub fn when_mac(c: Val, body: Val) -> Val"
-                                ) != null)
+                                )) != null)
                             val impSPos = stringFind(tsOut, "import * as s from \"./str\";", 0L)
                             val impSDup = if (impSPos < 0L) -1L else stringFind(tsOut, "import * as s from \"./str\";", impSPos + 1L)
                             val nsAPos = stringFind(tsOut, "/** First module doc. */\nexport namespace mod_a", 0L)
@@ -388,7 +388,7 @@ fun xarStNeonN23N24N25(td: Any?): Any? {
                                 impJPos >= 0L &&
                                 nsBPos >= 0L &&
                                 impJPos < nsBPos &&
-                                xarStMChk(
+                                (xarStMChk(
                                     tsOut,
                                     _has(
                                         "import * as result from \"./result\";",
@@ -396,7 +396,7 @@ fun xarStNeonN23N24N25(td: Any?): Any? {
                                         "  /** Child doc after imports. */\n  export function fa("
                                     ),
                                     _no("  import ")
-                                ) != null)
+                                )) != null)
                             val n25Chk = xarStMChk(
                                 letRs,
                                 _has(
@@ -649,8 +649,8 @@ fun xarStT7TypesAllLangs(td: Any?): Any? {
                         )
                         val cmpOk = (xarParseLisp(cmpSrc).first != null &&
                             xarParseLisp(cmpAst).first != null &&
-                            !(xarStrContainsP(cmpAst, "verylongreturntypename\n      nil") != null) &&
-                            xarHasAll(
+                            !((xarStrContainsP(cmpAst, "verylongreturntypename\n      nil")) != null) &&
+                            (xarHasAll(
                                 cmpSrc,
                                 "(? i64)",
                                 "(tuple i64 str bool)",
@@ -660,8 +660,8 @@ fun xarStT7TypesAllLangs(td: Any?): Any? {
                                 "(def (option-map a b !e)",
                                 "(lambda ((x i64) y) -> i64",
                                 "(bind ((a i64) (b str))"
-                            ) != null &&
-                            xarHasAll(
+                            )) != null &&
+                            (xarHasAll(
                                 cmpAst,
                                 "(? i64)",
                                 "(tuple i64 str bool)",
@@ -671,7 +671,7 @@ fun xarStT7TypesAllLangs(td: Any?): Any? {
                                 "(def (option-map a b !e)",
                                 "(lambda ((x i64) y) -> i64",
                                 "(bind ((a i64) (b str))"
-                            ) != null)
+                            )) != null)
                         val ok = (pySynOk != null &&
                             jsSynOk != null &&
                             tsOk != null &&
@@ -775,7 +775,7 @@ fun xarStReadableMultiline(td: Any?): Any? {
                                 _no("func() bool { _, ok :=", "&& func(")
                             )
                             val jsClean = xarStMChk(js, _has("const replyPid = __xar_m.replyPid;"), _no("&& ((replyPid"))
-                            val pyClean = (xarStrContainsP(py, "\n            (a > 0) and\n") != null &&
+                            val pyClean = ((xarStrContainsP(py, "\n            (a > 0) and\n")) != null &&
                                 xarWrapPyCond("(a) and\n(b)") == "(\n    (a) and\n    (b)\n)")
                             val lensOk = (mxPy <= 125L && mxRs <= 125L && mxGo <= 105L && mxEr <= 175L)
                             val ok = (pyOk != null &&
@@ -808,7 +808,7 @@ fun xarStR17ImproperCaseOk(forms: Any?, langs: Any?): Any? {
     } else {
         val lg = langs.first
         val tr = xaTry({ xarRenderProgram(forms, lg, null) })
-        if (vecp(tr) && tr[0] == "err" && xarStrContainsP(tr[1].toString(), "proper list") != null) {
+        if (vecp(tr) && tr[0] == "err" && (xarStrContainsP(tr[1].toString(), "proper list")) != null) {
             return xarStR17ImproperCaseOk(forms, langs.second)
         } else {
             return null
@@ -900,19 +900,19 @@ fun xarStNeonR1R9(td: Any?): Any? {
                                 "r8 f64-vec js",
                                 td + "/x"
                             )
-                            val txtOk = (xarStMChk(
+                            val txtOk = ((xarStMChk(
                                     r2Rs,
                                     _has("#[repr(transparent)]", "pub struct Score(pub i64);"),
                                     _no("newtype(", "al_toplevel")
-                                ) != null &&
-                                xarStrContainsP(r2Erl, "[quasiquote, ['+', [unquote, X], 1]]") != null &&
-                                xarStrContainsP(r2Go, "alList(alSym(\"unquote\"), alUnquote(x))") != null &&
-                                xarStMChk(r3Ts, _has("adt.core.unwrapOr(adt.core.Some(7n), 0n)"), _no("import adt = adt.core;")) != null &&
-                                xarStMChk(r456Erl, _has("make_pair2(A1, A1_1)"), _no("ri22b_p(X)")) != null &&
-                                xarStrContainsP(r8Go, "alVecFromList(") != null &&
-                                xarHasAll(r9Py, "def sum_all(a, *xs):", "def m_var(*xs):") != null &&
-                                xarHasAll(r9Go, "func sumAll(a any, xs ...any) any", "func mVar(xs ...any) any") != null &&
-                                xarHasAll(r9Erl, "sum_all(1, [2, 3])", "m_var([4, 5, 6])") != null)
+                                )) != null &&
+                                (xarStrContainsP(r2Erl, "[quasiquote, ['+', [unquote, X], 1]]")) != null &&
+                                (xarStrContainsP(r2Go, "alList(alSym(\"unquote\"), alUnquote(x))")) != null &&
+                                (xarStMChk(r3Ts, _has("adt.core.unwrapOr(adt.core.Some(7n), 0n)"), _no("import adt = adt.core;"))) != null &&
+                                (xarStMChk(r456Erl, _has("make_pair2(A1, A1_1)"), _no("ri22b_p(X)"))) != null &&
+                                (xarStrContainsP(r8Go, "alVecFromList(")) != null &&
+                                (xarHasAll(r9Py, "def sum_all(a, *xs):", "def m_var(*xs):")) != null &&
+                                (xarHasAll(r9Go, "func sumAll(a any, xs ...any) any", "func mVar(xs ...any) any")) != null &&
+                                (xarHasAll(r9Erl, "sum_all(1, [2, 3])", "m_var([4, 5, 6])")) != null)
                             val allOk = (ok1j != null &&
                                 ok1t != null &&
                                 ok1g != null &&
@@ -1064,21 +1064,21 @@ fun xarStNeonR10R17(td: Any?): Any? {
                             td + "/x"
                         )
                         val ok17b = xarStR17ImproperCaseOk(p17b.second, listOf("py", "js", "ts", "rust", "go", "erl"))
-                        val txtOk = (xarHasAll(r10Erl, "al_f64(", "error:badarg ->", "_h") != null &&
-                            xarHasAll(
+                        val txtOk = ((xarHasAll(r10Erl, "al_f64(", "error:badarg ->", "_h")) != null &&
+                            (xarHasAll(
                                 r11Go,
                                 "if __xar_v, ok := __xar_m.(Va); ok",
                                 "if __xar_v, ok := __xar_m.(Vb); ok",
                                 "x := __xar_v.V"
-                            ) != null &&
+                            )) != null &&
                             bytesFindByte(r12Py, 0L, 0L) < 0L &&
-                            !(xarStrContainsP(r13Py, "GBox = GBox[A]") != null) &&
-                            xarStMChk(r13Go, _has("GBox[int64]{V: 9}"), _no("type GBox[A any] interface")) != null &&
-                            xarHasAll(r14Py, "from __future__ import annotations", "al_div(1.0, 0.0)") != null &&
-                            xarStrContainsP(r15Js, "al_equal(") != null &&
-                            xarStrContainsP(r16Go, "alShl(1, 64)") != null &&
-                            xarHasAll(r16Erl, "(64 band 63)", "al_cons(1, T)") != null &&
-                            xarHasAll(r17Out, "; Alien: (defun f (x)", "(def f (x) (cat x \"!\"))") != null)
+                            !((xarStrContainsP(r13Py, "GBox = GBox[A]")) != null) &&
+                            (xarStMChk(r13Go, _has("GBox[int64]{V: 9}"), _no("type GBox[A any] interface"))) != null &&
+                            (xarHasAll(r14Py, "from __future__ import annotations", "al_div(1.0, 0.0)")) != null &&
+                            (xarStrContainsP(r15Js, "al_equal(")) != null &&
+                            (xarStrContainsP(r16Go, "alShl(1, 64)")) != null &&
+                            (xarHasAll(r16Erl, "(64 band 63)", "al_cons(1, T)")) != null &&
+                            (xarHasAll(r17Out, "; Alien: (defun f (x)", "(def f (x) (cat x \"!\"))")) != null)
                         val allOk = (ok10 != null &&
                             ok10r != null &&
                             ok11 != null &&
@@ -1199,26 +1199,26 @@ fun xarStNeonAdvH1H6(td: Any?): Any? {
                             "[2, 1, 1, [None, 99, True], [99, 0, None], [99, 5, None], None, 2, 0, 1]"
                         )
                         val ok3p = xarStRunPy(td, "h3 multi-variant py", h3Py, "print(main())", "[[9, 0], [9, 0]]")
-                        val txtOk = (xarHasAll(h1Go, "alTruthy(t)", "alAnd(t,", "alOr(t,") != null &&
-                            xarHasAll(h1Erl, "al_truthy(T)", "when ((T =/= nil) andalso (T =/= false))") != null &&
-                            xarStMChk(h2aTs, _has("tag === \"None\"", "tag === \"Some\""), _no("tag === \"a.b.")) != null &&
-                            xarHasAll(h2bTs, "import * as a_2 from \"./ext/pkg\";", "a_2.g()") != null &&
-                            xarHasAll(
+                        val txtOk = ((xarHasAll(h1Go, "alTruthy(t)", "alAnd(t,", "alOr(t,")) != null &&
+                            (xarHasAll(h1Erl, "al_truthy(T)", "when ((T =/= nil) andalso (T =/= false))")) != null &&
+                            (xarStMChk(h2aTs, _has("tag === \"None\"", "tag === \"Some\""), _no("tag === \"a.b."))) != null &&
+                            (xarHasAll(h2bTs, "import * as a_2 from \"./ext/pkg\";", "a_2.g()")) != null &&
+                            (xarHasAll(
                                 h2cTs,
                                 "import * as s from \"./ext/foo\";",
                                 "import * as s_2 from \"./ext/bar\";",
                                 "s_2.b()"
-                            ) != null &&
-                            xarHasAll(
+                            )) != null &&
+                            (xarHasAll(
                                 h3Go,
                                 "type GBoxVariant[A any] struct",
                                 "GBoxVariant[int64]{V: 9}",
                                 "GEmpty[int64]{}",
                                 "type BoxVariant struct",
                                 "BoxVariant{V: 9}"
-                            ) != null &&
-                            xarHasAll(h4Erl, "pair3_a_1(#pair3{a_1 = Val})", "pair3_a_1_2(#pair3{a_1_2 = Val})") != null &&
-                            xarStMChk(h6Rs, _has("pub fn _wild(", "_wild(0)"), _no("pub fn _(")) != null)
+                            )) != null &&
+                            (xarHasAll(h4Erl, "pair3_a_1(#pair3{a_1 = Val})", "pair3_a_1_2(#pair3{a_1_2 = Val})")) != null &&
+                            (xarStMChk(h6Rs, _has("pub fn _wild(", "_wild(0)"), _no("pub fn _("))) != null)
                         val allOk = (ok1j != null &&
                             ok1e != null &&
                             ok2a != null &&
@@ -1288,14 +1288,14 @@ fun xarStNeonAdvM1L2(td: Any?): Any? {
                             "3.5 inf -inf True"
                         )
                         val okl2 = xarStRunPy(td, "l2 py param ann", l2Py, "print(main())", "7")
-                        val txtOk = (xarHasAll(m3Go, "alShl(1, -1)", "alShl(1, 63)", "alShr(-16, -62)") != null &&
-                            xarHasAll(
+                        val txtOk = ((xarHasAll(m3Go, "alShl(1, -1)", "alShl(1, 63)", "alShr(-16, -62)")) != null &&
+                            (xarHasAll(
                                 m4Go,
                                 "func() bool { x := __xar_m.(Va).V; _ = x; return (x > 0) }()",
                                 "func() bool { x := __xar_m.(Vb).V; _ = x; return (x > 0) }()"
-                            ) != null &&
-                            xarStrContainsP(l1Go, "alVecSum(") != null &&
-                            xarStrContainsP(l2Py, "from __future__ import annotations") != null)
+                            )) != null &&
+                            (xarStrContainsP(l1Go, "alVecSum(")) != null &&
+                            (xarStrContainsP(l2Py, "from __future__ import annotations")) != null)
                         val allOk = (ok1j != null &&
                             ok1t != null &&
                             ok3g != null &&
@@ -1344,18 +1344,18 @@ fun xarStNeonAdvExtra(td: Any?): Any? {
         xarSafeUnlink(fT2)
         xarSafeUnlink(fGo)
         val okp = xarStRunPy(td, "py top annotated let", pPy, "print(x)", "7")
-        val txtOk = (xarStMChk(
+        val txtOk = ((xarStMChk(
                 t1Ts,
                 _has("import { join, dir } from \"./path\";", "import { base } from \"./path\";"),
                 _no("import { join } from")
-            ) != null &&
-            xarHasAll(t2Ts, "import s = a.b;", "import * as s_2 from \"./ext/foo\";", "s_2.h()", "s.f()") != null &&
-            xarStMChk(
+            )) != null &&
+            (xarHasAll(t2Ts, "import s = a.b;", "import * as s_2 from \"./ext/foo\";", "s_2.h()", "s.f()")) != null &&
+            (xarStMChk(
                 gGo,
                 _has("panic(\"non-exhaustive\")", "return GBoxVariant[int64]{V: n}", "return GEmpty[int64]{}"),
                 _no("return nil")
-            ) != null &&
-            xarStrContainsP(pPy, "from __future__ import annotations") != null)
+            )) != null &&
+            (xarStrContainsP(pPy, "from __future__ import annotations")) != null)
         val allOk = (okt1 != null && okt2 != null && okg != null && okp != null && txtOk != null)
         return Pair(allOk, if (allOk != null) "" else "extra[t1=" + xarOkstr(okt1, et1) + " t2=" + xarOkstr(okt2, et2) + " go=" + xarOkstr(okg, eg) + xarStMFlags("py"(okp), "txt"(txtOk)) + "]")
     }
@@ -1484,10 +1484,10 @@ fun xarStValidateAll7(td: Any?, tag: Any?, rv: Any?, rustLive: Any?): Any? {
 // Assert that the rendered views of the bar-escaped slash struct/ADT reproducer name the right
 // struct record, enum and variants on every target (AdvRev-B R1 regression).
 fun xarStW8SlashAdtOk(rv: Any?): Any? {
-    return (xarHasAll(rv[0], "class SDivA:", "class VDivA:", "class WDivA:", "DDivA = VDivA | WDivA") != null &&
-        xarHasAll(rv[1], "class SDivA", "tag: \"VDivA\"", "tag: \"WDivA\"") != null &&
-        xarHasAll(rv[2], "export interface SDivA", "export type DDivA =", "tag: \"WDivA\"") != null &&
-        xarHasAll(
+    return ((xarHasAll(rv[0], "class SDivA:", "class VDivA:", "class WDivA:", "DDivA = VDivA | WDivA")) != null &&
+        (xarHasAll(rv[1], "class SDivA", "tag: \"VDivA\"", "tag: \"WDivA\"")) != null &&
+        (xarHasAll(rv[2], "export interface SDivA", "export type DDivA =", "tag: \"WDivA\"")) != null &&
+        (xarHasAll(
             rv[3],
             "pub struct SDivA",
             "pub enum DDivA",
@@ -1495,46 +1495,46 @@ fun xarStW8SlashAdtOk(rv: Any?): Any? {
             "SDivA { x }",
             "DDivA::VDivA(y)",
             "DDivA::WDivA(z)"
-        ) != null &&
-        !(xarStrContainsP(rv[3], "VDivDDivA") != null) &&
-        !(xarStrContainsP(rv[3], "SDivA(x)") != null) &&
-        xarHasAll(rv[4], "type SDivA struct", "type VDivA struct", "type WDivA struct") != null &&
-        xarHasAll(
+        )) != null &&
+        !((xarStrContainsP(rv[3], "VDivDDivA")) != null) &&
+        !((xarStrContainsP(rv[3], "SDivA(x)")) != null) &&
+        (xarHasAll(rv[4], "type SDivA struct", "type VDivA struct", "type WDivA struct")) != null &&
+        (xarHasAll(
             rv[5],
             "-record(s_div_a, {x})",
             "#s_div_a{x = X}",
             "{v_div_a, Y}",
             "{w_div_a, Z}",
             "make_s_div_a(10)"
-        ) != null &&
-        !(xarStrContainsP(rv[5], "#s__a{") != null) &&
-        !(xarStrContainsP(rv[5], "{a, Y}") != null) &&
-        xarHasAll(
+        )) != null &&
+        !((xarStrContainsP(rv[5], "#s__a{")) != null) &&
+        !((xarStrContainsP(rv[5], "{a, Y}")) != null) &&
+        (xarHasAll(
             rv[6],
             "(struct |S/a| (x i64))",
             "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))",
             "(|make-S/a| 10)"
-        ) != null)
+        )) != null)
 }
 
 // Assert that top-level slash names coexisting with a same-named `(module m ...)` resolve to the
 // top-level entity while genuine module members keep their module qualification (AdvRev-B R1b).
 fun xarStW8SlashModOk(rv: Any?, rva: Any?): Any? {
-    return (xarHasAll(rv[0], "class M__MyStruct:", "class MDivS:", "m__foo()") != null &&
-        xarHasAll(rv[3], "pub struct MDivS", "MDivD::MDivV", "m::foo()") != null &&
-        !(xarStrContainsP(rv[3], "MDivMDivD") != null) &&
-        xarHasAll(rv[5], "-record(m_div_s, {x})", "#m_div_s{x = X}", "{m_div_v, Y}", "m__foo()") != null &&
-        xarHasAll(rva[0], "m_div_s_p(make_m_div_s(5))", "m_div_s_x(make_m_div_s(6))", "m__foo()") != null &&
-        !(xarStrContainsP(rva[0], "m__s_x") != null) &&
-        xarHasAll(rva[3], "m_div_s_x(make_m_div_s(6))", "m::foo()") != null &&
-        !(xarStrContainsP(rva[3], "m::s_x") != null) &&
-        xarHasAll(
+    return ((xarHasAll(rv[0], "class M__MyStruct:", "class MDivS:", "m__foo()")) != null &&
+        (xarHasAll(rv[3], "pub struct MDivS", "MDivD::MDivV", "m::foo()")) != null &&
+        !((xarStrContainsP(rv[3], "MDivMDivD")) != null) &&
+        (xarHasAll(rv[5], "-record(m_div_s, {x})", "#m_div_s{x = X}", "{m_div_v, Y}", "m__foo()")) != null &&
+        (xarHasAll(rva[0], "m_div_s_p(make_m_div_s(5))", "m_div_s_x(make_m_div_s(6))", "m__foo()")) != null &&
+        !((xarStrContainsP(rva[0], "m__s_x")) != null) &&
+        (xarHasAll(rva[3], "m_div_s_x(make_m_div_s(6))", "m::foo()")) != null &&
+        !((xarStrContainsP(rva[3], "m::s_x")) != null) &&
+        (xarHasAll(
             rva[5],
             "m_div_s_x(#m_div_s{x = Val}) -> Val.",
             "m_div_s_x(make_m_div_s(6))",
             "m__foo()"
-        ) != null &&
-        !(xarStrContainsP(rva[5], "m__s_x") != null))
+        )) != null &&
+        !((xarStrContainsP(rva[5], "m__s_x")) != null))
 }
 
 // Rust `make-<struct>` constructors are synthesized rather than declared, so they must pass through the same
@@ -1559,8 +1559,8 @@ fun xarStW8CtorMangle(td: Any?): Any? {
         val (ok5, e5) = xarValidateRust(f5, td)
         xarSafeUnlink(f4)
         xarSafeUnlink(f5)
-        val namesOk = (xarHasAll(r4, "pub fn make_a_b(x: i64) -> AB", "pub fn make_a_b_2(y: i64) -> AB2") != null &&
-            xarHasAll(r5, "pub fn make_point_2(x: i64) -> Point", "pub fn make_point() -> i64") != null)
+        val namesOk = ((xarHasAll(r4, "pub fn make_a_b(x: i64) -> AB", "pub fn make_a_b_2(y: i64) -> AB2")) != null &&
+            (xarHasAll(r5, "pub fn make_point_2(x: i64) -> Point", "pub fn make_point() -> i64")) != null)
         val ok = (ok4 != null && ok5 != null && namesOk != null)
         return listOf(
             ok,
@@ -1641,18 +1641,18 @@ fun xarStW8BugRender(td: Any?): Any? {
                     val (ok3, e3) = xarStValidateAll7(td, "w8_s3", rv3, true)
                     val (ok3m, e3m) = xarStValidateAll7(td, "w8_s3m", rv3m, true)
                     val (ok3a, e3a) = xarStValidateAll7(td, "w8_s3a", rv3a, null)
-                    val t1Ok = (xarHasAll(r1Py, "type TDivA =", "class SDivA:") != null &&
-                        xarHasAll(r1Js, "TDivA", "class SDivA") != null &&
-                        xarHasAll(r1Ts, "export type TDivA =", "export interface SDivA") != null &&
-                        xarHasAll(r1Rs, "pub type TDivA =", "pub struct SDivA") != null &&
-                        xarHasAll(r1Go, "type TDivA =", "type SDivA struct") != null &&
-                        !(xarStrContainsP(r1Py, "t.TDivA") != null) &&
-                        !(xarStrContainsP(r1Rs, "t::TDivA") != null) &&
-                        !(xarStrContainsP(r1Go, "t.TDivA") != null))
-                    val tmOk = (xarHasAll(r1mPy, "type MDivA =", "M__MyStruct") != null &&
-                        xarHasAll(r1mTs, "export type MDivA =", "m.MyStruct") != null &&
-                        xarHasAll(r1mRs, "pub type MDivA =", "m::MyStruct") != null &&
-                        xarHasAll(r1mGo, "type MDivA =", "M__MyStruct") != null)
+                    val t1Ok = ((xarHasAll(r1Py, "type TDivA =", "class SDivA:")) != null &&
+                        (xarHasAll(r1Js, "TDivA", "class SDivA")) != null &&
+                        (xarHasAll(r1Ts, "export type TDivA =", "export interface SDivA")) != null &&
+                        (xarHasAll(r1Rs, "pub type TDivA =", "pub struct SDivA")) != null &&
+                        (xarHasAll(r1Go, "type TDivA =", "type SDivA struct")) != null &&
+                        !((xarStrContainsP(r1Py, "t.TDivA")) != null) &&
+                        !((xarStrContainsP(r1Rs, "t::TDivA")) != null) &&
+                        !((xarStrContainsP(r1Go, "t.TDivA")) != null))
+                    val tmOk = ((xarHasAll(r1mPy, "type MDivA =", "M__MyStruct")) != null &&
+                        (xarHasAll(r1mTs, "export type MDivA =", "m.MyStruct")) != null &&
+                        (xarHasAll(r1mRs, "pub type MDivA =", "m::MyStruct")) != null &&
+                        (xarHasAll(r1mGo, "type MDivA =", "M__MyStruct")) != null)
                     val c2Ok = xarStMChk(
                         r2Cmp,
                         _has(
@@ -1882,7 +1882,7 @@ fun xarStT9aCppExtraSrc(): Any? {
 // typed actors as the generic `AlPid<M>` handle, and a typed `&rest` tail as one
 // `const std::vector<T>&` parameter the call site fills with a braced list.
 fun xarStT9aCppOk(cppOut: Any?, cppX: Any?): Any? {
-    return (xarStMChk(
+    return ((xarStMChk(
             cppOut,
             _has(
                 "template <typename M = void>\nstruct AlPid {",
@@ -1905,20 +1905,20 @@ fun xarStT9aCppOk(cppOut: Any?, cppX: Any?): Any? {
                 "t9a_plain_rest(int64_t{5}, {int64_t{7}, int64_t{8}})"
             ),
             _no("Or<", ", _rest", "using AlPid = int64_t;")
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             cppX,
             "using AnyWorker = AlPid<>;",
             "using Nested = AlVal /* int64_t | std::string | bool */;",
             "[[nodiscard]] AlPid<> t9a_cpp_any_pid(AlPid<> p) {"
-        ) != null)
+        )) != null)
 }
 
 // Assert both compact rewriters round-trip every Wave-T9A form verbatim and still re-read as Alien.
 fun xarStT9aCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
     return (xarParseLisp(cmpSrc).first != null &&
         xarParseLisp(cmpAst).first != null &&
-        xarHasAll(
+        (xarHasAll(
             cmpSrc,
             "(type IntOrStr (or i64 str))",
             "(type IntWorker (pid i64))",
@@ -1927,8 +1927,8 @@ fun xarStT9aCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
             "&rest (xs (list i64))",
             "(def t9a-str-rest (&rest (ss (list str))) -> i64",
             "(def t9a-plain-rest ((a i64) &rest xs) -> i64"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             cmpAst,
             "(type intorstr (or i64 str))",
             "(type intworker (pid i64))",
@@ -1936,7 +1936,7 @@ fun xarStT9aCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
             "&rest (xs (list i64))",
             "(def t9a-str-rest (&rest (ss (list str))) -> i64",
             "(def t9a-plain-rest ((a i64) &rest xs) -> i64"
-        ) != null)
+        )) != null)
 }
 
 // Check Wave-T9A closed unions, typed actor handles and variadics across the render targets.
@@ -2005,14 +2005,14 @@ fun xarStT9aTypesAllLangs(td: Any?): Any? {
                             val jsChk = xarStT9aJsOk(js)
                             val tsChk = xarStT9aTsOk(ts)
                             val rsChk = (xarStT9aRsOk(rs) != null &&
-                                xarHasAll(
+                                (xarHasAll(
                                     rsLive,
                                     "pub type Nested = AlienVal<(i64, String, bool)>;",
                                     "pub fn t9a_rs_union(x: AlienVal<(i64, String)>) -> AlienVal<(i64, String)> {",
                                     "pub fn t9a_rs_pid(p: Pid<i64>) -> Pid<i64> {",
                                     "pub fn t9a_rs_rest(a: i64, xs: Vec<i64>) -> i64 {",
                                     "(t9a_rs_rest(1, vec![2, 3, 4]) + t9a_rs_rest(5, vec![]))"
-                                ) != null)
+                                )) != null)
                             val goChk = xarStT9aGoOk(goOut)
                             val erlChk = xarStT9aErlOk(erlOut)
                             val cmpOk = xarStT9aCmpOk(cmpSrc, cmpAst)
@@ -2268,7 +2268,7 @@ fun xarStT9aFixTsOk(ts: Any?): Any? {
 // Assert the Rust view owns the aliased `&rest` tail as `Vec<i64>`, renders both nil-union orders as
 // `Option<T>`, and packs every variadic call (top level, let-bound lambda, inline lambda).
 fun xarStT9aFixRsOk(rs: Any?, rsLive: Any?): Any? {
-    return (xarStMChk(
+    return ((xarStMChk(
             rs,
             _has(
                 "pub type T9afIds = Vec<i64>;",
@@ -2280,13 +2280,13 @@ fun xarStT9aFixRsOk(rs: Any?, rsLive: Any?): Any? {
                 "})(n, vec![4, 5])"
             ),
             _no("Vec<T9afIds>")
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             rsLive,
             "pub fn t9af_rs_rest(a: i64, xs: Vec<i64>) -> i64 {",
             "pub fn t9af_rs_null(x: Option<i64>) -> Option<i64> {",
             "t9af_rs_rest(n, vec![4, 5])"
-        ) != null)
+        )) != null)
 }
 
 // Assert the Go view keeps the aliased `&rest` tail as a native `...int64` variadic and renders both
@@ -2500,7 +2500,7 @@ fun xarStCppRegress(td: Any?): Any? {
         val dosOk = run {
             val dosCpp = xarStMR(presDos.second, "cpp", null)
             val ms = xarMsSince(t0)
-            (ms < 250L && xarStrContainsP(dosCpp, "p.x->x->x") != null)
+            (ms < 250L && (xarStrContainsP(dosCpp, "p.x->x->x")) != null)
         }
         val regRes = run {
             val cppCode = xarStMRs(regSrc, presReg.second, "cpp", true)
@@ -2512,7 +2512,7 @@ fun xarStCppRegress(td: Any?): Any? {
             xarCppSanitizeIdent("a____b", dunderKw) == "a_x_x_x_b" &&
             stringFind(xarCppSanitizeIdent("a_____b", dunderKw), "__", 0L) < 0L)
         val txtOk = (dunderOk != null &&
-            xarStMChk(
+            (xarStMChk(
                 regRes,
                 _has(
                     "OkT",
@@ -2529,7 +2529,7 @@ fun xarStCppRegress(td: Any?): Any? {
                     "// effects: !io"
                 ),
                 _no("... return", "__xar_", "__v")
-            ) != null)
+            )) != null)
         val cp = xarPathJoin(td, "cpp_regress.cpp")
         writeFile(cp, regRes + driverCpp)
         val (gOk, gErr) = xarCompileRunCpp("g++", cp, td, "CPP20_REGRESS_OK\n")
@@ -2655,10 +2655,10 @@ fun xarStRenderEscInject(td: Any?): Any? {
             )
         )
         val cppOk = xarStMChk(cpp, _has("\\ //"), _no("\nevil_param", "\nevil_eff2", "??=", rlo))
-        val otherOk = (xarStMChk(go, _no("\nevil_param", "\nevil_eff2", rlo)) != null &&
-            xarStMChk(erl, _no("\nevil_param", "\nevil_eff2", rlo)) != null &&
-            xarStMChk(sw, _no("\nevil_param", "\nevil_eff2", rlo)) != null &&
-            xarStMChk(kt, _no("\nevil_param", "\nevil_eff2", rlo)) != null)
+        val otherOk = ((xarStMChk(go, _no("\nevil_param", "\nevil_eff2", rlo))) != null &&
+            (xarStMChk(erl, _no("\nevil_param", "\nevil_eff2", rlo))) != null &&
+            (xarStMChk(sw, _no("\nevil_param", "\nevil_eff2", rlo))) != null &&
+            (xarStMChk(kt, _no("\nevil_param", "\nevil_eff2", rlo))) != null)
         val pyb = xarWhichCached("python3", td)
         val nodeb = xarWhichCached("node", td)
         val pyf = xarPathJoin(td, "esc_inj.py")

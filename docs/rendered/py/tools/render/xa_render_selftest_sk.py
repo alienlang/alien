@@ -1,7 +1,13 @@
-# [Alien pure view (python) | 16 fns, 0 structs | 4 effectful]
-# effects: sys-exec=2
+# [Alien pure view (python) | 17 fns, 0 structs | 5 effectful]
+# effects: sys-exec=6
 from __future__ import annotations
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -144,7 +150,7 @@ def xar_st_sk_touch_src() -> str:
 # Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin.
 # local
 def xar_st_sk_regress_src() -> str:
-    return ("(struct Pt (x i64) (y i64))\n" + "(data (Res a) (Ok (v a)) (Err (v a)))\n" + "(module m\n" + "  (data Color (Red) (Blue))\n" + "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n" + "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n" + "(def pair-guard ((p (pair i64 i64))) -> i64\n" + "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n" + "(def pt-guard ((pt Pt)) -> i64\n" + "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n" + "(def unwrap-or ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) v)))\n" + "(def unwrap-or-pos ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n" + "(def greet ((flag bool)) -> str\n" + "  (cat (if flag \"yes\" \"no\") \"!\"))\n" + "(def str-lens ((s str) (arr (vec i64))) -> i64\n" + "  (let ((s2 (cat s \"!\"))\n" + "        (t2 (sub s 0 1))\n" + "        (n2 (str (len arr))))\n" + "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n" + "(def mut-demo ((n i64)) -> i64\n" + "  (let ((acc 0) (step 1))\n" + "    (let* ((i 0) (k 2))\n" + "      (while (< i n)\n" + "        (setq acc (+ acc step))\n" + "        (setq i (+ i 1)))\n" + "      (+ acc k))))\n" + "(def color-code ((c m/Color)) -> i64\n" + "  (match c (m/Red 1) (m/Blue 2)))\n" + "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n" + "(def packed-nums () -> (list i64)\n" + "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n" + "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n" + "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n" + "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n" + "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n" + "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n" + "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n" + "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n" + "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n")
+    return ("(struct Pt (x i64) (y i64))\n" + "(data (Res a) (Ok (v a)) (Err (v a)))\n" + "(module m\n" + "  (data Color (Red) (Blue))\n" + "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n" + "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n" + "(def pair-guard ((p (pair i64 i64))) -> i64\n" + "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n" + "(def pt-guard ((pt Pt)) -> i64\n" + "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n" + "(def unwrap-or ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) v)))\n" + "(def unwrap-or-pos ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n" + "(def greet ((flag bool)) -> str\n" + "  (cat (if flag \"yes\" \"no\") \"!\"))\n" + "(def str-lens ((s str) (arr (vec i64))) -> i64\n" + "  (let ((s2 (cat s \"!\"))\n" + "        (t2 (sub s 0 1))\n" + "        (n2 (str (len arr))))\n" + "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n" + "(def mut-demo ((n i64)) -> i64\n" + "  (let ((acc 0) (step 1))\n" + "    (let* ((i 0) (k 2))\n" + "      (while (< i n)\n" + "        (setq acc (+ acc step))\n" + "        (setq i (+ i 1)))\n" + "      (+ acc k))))\n" + "(def color-code ((c m/Color)) -> i64\n" + "  (match c (m/Red 1) (m/Blue 2)))\n" + "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n" + "(def packed-nums () -> (list i64)\n" + "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n" + "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n" + "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n" + "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n" + "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n" + "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n" + "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n" + "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n" + "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n" + "(def prec-neg-diff ((a i64) (b i64) (c i64) (d i64)) -> i64 (- (- (+ a b) (+ c d))))\n" + "(def prec-not-eq ((a i64) (b i64) (c i64) (d i64)) -> bool (not (= (+ a b) (+ c d))))\n" + "(def prec-str-diff ((a i64) (b i64) (c i64) (d i64)) -> str (str (- (+ a b) (+ c d))))\n" + "(def prec-cond-if ((a (? i64)) (x (? i64)) (y (? i64))) -> i64 (if (if a x y) 1 2))\n" + "(def prec-cat-null ((s str) (x (? i64))) -> str (cat s (null x)))\n" + "(def prec-str-paren ((a (? i64)) (b (? i64))) -> i64 (if (equal (if a \"(a\" \"b\") (if b \"c\" \")\")) 1 2))\n")
 
 # Verify Swift H1/H2/M7/M8/L1 and nested optional regressions against the rendered regression fixture.
 # local
@@ -152,16 +158,25 @@ def xar_st_swift_regress_ok(s: str) -> bool:
     return (
         (
             (
-                al_bool((not al_truthy(xar_str_contains_p(s, "if a > b {")))) and
+                al_bool((not al_truthy(xar_str_contains_p(s, "return -(a + b) - (c + d)")))) and
                 (
-                    al_bool((not al_truthy(xar_str_contains_p(s, "let v2")))) and
+                    al_bool((not al_truthy(xar_str_contains_p(s, "return !(a + b) == (c + d)")))) and
                     (
-                        al_bool((not al_truthy(xar_str_contains_p(s, "fatalError(\"non-exhaustive\")")))) and
+                        al_bool((not al_truthy(xar_str_contains_p(s, "return s + x == nil")))) and
                         (
-                            al_bool((not al_truthy(xar_str_contains_p(s, "_ _:")))) and
+                            al_bool((not al_truthy(xar_str_contains_p(s, "if a > b {")))) and
                             (
-                                al_bool((not al_truthy(xar_str_contains_p(s, "[String? /* 'a | 'b */: Int64]")))) and
-                                al_bool((not al_truthy(xar_str_contains_p(s, "opt/ */bin"))))
+                                al_bool((not al_truthy(xar_str_contains_p(s, "let v2")))) and
+                                (
+                                    al_bool((not al_truthy(xar_str_contains_p(s, "fatalError(\"non-exhaustive\")")))) and
+                                    (
+                                        al_bool((not al_truthy(xar_str_contains_p(s, "_ _:")))) and
+                                        (
+                                            al_bool((not al_truthy(xar_str_contains_p(s, "[String? /* 'a | 'b */: Int64]")))) and
+                                            al_bool((not al_truthy(xar_str_contains_p(s, "opt/ */bin"))))
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -187,7 +202,10 @@ def xar_st_swift_regress_ok(s: str) -> bool:
                 "func optVecFn(_ x: [(Int64) -> Int64]?) -> [(Int64) -> Int64]?",
                 "func optFnRetOpt(_ x: ((Int64) -> Int64?)?) -> ((Int64) -> Int64?)?",
                 "func optFnRetOptFn(_ x: ((Int64) -> ((Int64) -> Int64)?)?) -> ((Int64) -> ((Int64) -> Int64)?)?",
-                "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?"
+                "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?",
+                "return -((a + b) - (c + d))",
+                "return !((a + b) == (c + d))",
+                "return s + (x == nil)"
             ))
             else None
         )
@@ -201,16 +219,46 @@ def xar_st_kotlin_regress_ok(s: str) -> bool:
     return (
         (
             (
-                al_bool((not al_truthy(xar_str_contains_p(s, "10000L,\n        20000L,")))) and
+                al_bool((not al_truthy(xar_str_contains_p(s, "return -(a + b) - (c + d)")))) and
                 (
-                    al_bool((not al_truthy(xar_str_contains_p(s, "s.size")))) and
+                    al_bool((not al_truthy(xar_str_contains_p(s, "return !(a + b) == (c + d)")))) and
                     (
-                        al_bool((not al_truthy(xar_str_contains_p(s, "s2.size")))) and
+                        al_bool((not al_truthy(xar_str_contains_p(s, "return (a + b) - (c + d).toString()")))) and
                         (
-                            al_bool((not al_truthy(xar_str_contains_p(s, "error(\"non-exhaustive\")")))) and
+                            al_bool((not al_truthy(xar_str_contains_p(s, "if (if (a != null) x else y != null)")))) and
                             (
-                                al_bool((not al_truthy(xar_str_contains_p(s, "Map<String? /* 'a | 'b */, Long>")))) and
-                                al_bool((not al_truthy(xar_str_contains_p(s, "opt/ */bin"))))
+                                al_bool((not al_truthy(xar_str_contains_p(s, "if (if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")")))) and
+                                (
+                                    al_equal(xar_wrap_recv("(a + b) - (c + d)"), "((a + b) - (c + d))") and
+                                    (
+                                        al_equal(xar_wrap_recv("[1] + [2]"), "([1] + [2])") and
+                                        (
+                                            al_equal(xar_go_wrap_recv("(a + b) - (c + d)"), "((a + b) - (c + d))") and
+                                            (
+                                                al_equal(xar_cpp_wrap_recv("(a + b) - (c + d)"), "((a + b) - (c + d))") and
+                                                (
+                                                    al_equal(xar_t21_pat_binders([sym("record"), [sym(":s")], [sym(":t"), sym(":opt"), sym("u"), "fb"]], None), [sym("u"), sym("s")]) and
+                                                    (
+                                                        al_bool((not al_truthy(xar_str_contains_p(s, "10000L,\n        20000L,")))) and
+                                                        (
+                                                            al_bool((not al_truthy(xar_str_contains_p(s, "s.size")))) and
+                                                            (
+                                                                al_bool((not al_truthy(xar_str_contains_p(s, "s2.size")))) and
+                                                                (
+                                                                    al_bool((not al_truthy(xar_str_contains_p(s, "error(\"non-exhaustive\")")))) and
+                                                                    (
+                                                                        al_bool((not al_truthy(xar_str_contains_p(s, "Map<String? /* 'a | 'b */, Long>")))) and
+                                                                        al_bool((not al_truthy(xar_str_contains_p(s, "opt/ */bin"))))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -243,7 +291,12 @@ def xar_st_kotlin_regress_ok(s: str) -> bool:
                 "fun optVecFn(x: List<(Long) -> Long>?): List<(Long) -> Long>?",
                 "fun optFnRetOpt(x: ((Long) -> Long?)?): ((Long) -> Long?)?",
                 "fun optFnRetOptFn(x: ((Long) -> ((Long) -> Long)?)?): ((Long) -> ((Long) -> Long)?)?",
-                "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?"
+                "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?",
+                "return -((a + b) - (c + d))",
+                "return !((a + b) == (c + d))",
+                "return ((a + b) - (c + d)).toString()",
+                "if ((if (a != null) x else y) != null) {",
+                "if ((if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")) {"
             ))
             else None
         )
@@ -415,6 +468,51 @@ def xar_st_swift(td):
             )
         )
 
+# Verify standalone alien-render --out rejects symlinks, input aliasing, and directories without clobbering targets.
+# local
+# !caps: (!io !fs !exec)
+def xar_st_out_guard_ok(td) -> bool:
+    src_p = xar_path_join(td, "og_src.aln")
+    tgt_p = xar_path_join(td, "og_tgt.txt")
+    sym_p = xar_path_join(td, "og_sym.out")
+    _w1 = write_file(src_p, "(def f ((x i64)) -> i64 (+ x 1))\n")
+    _w2 = write_file(tgt_p, "KEEP")
+    _ln = sys_exec(["/bin/ln", "-s", tgt_p, sym_p], "")
+    self_bin = head(sys_argv())
+    r_sym = sys_exec(
+        ["/bin/sh", "-c", "exec -- \"$@\"", "_", self_bin, "--file", src_p, "--lang", "py", "--out", sym_p],
+        ""
+    )
+    r_ali = sys_exec(
+        ["/bin/sh", "-c", "exec -- \"$@\"", "_", self_bin, "--file", src_p, "--lang", "py", "--out", src_p],
+        ""
+    )
+    r_dir = sys_exec(
+        ["/bin/sh", "-c", "exec -- \"$@\"", "_", self_bin, "--file", src_p, "--lang", "py", "--out", td],
+        ""
+    )
+    ok = (
+        (
+            (
+                (
+                    al_bool((not al_num_eq(head(r_dir), 0)))
+                    if al_truthy(xar_str_contains_p(read_file(src_p), "(def f"))
+                    else None
+                )
+                if (not al_num_eq(head(r_ali), 0))
+                else None
+            )
+            if al_equal(read_file(tgt_p), "KEEP")
+            else None
+        )
+        if (not al_num_eq(head(r_sym), 0))
+        else None
+    )
+    xar_safe_unlink(sym_p)
+    xar_safe_unlink(tgt_p)
+    xar_safe_unlink(src_p)
+    return ok
+
 # Self-test case 51: Kotlin renderer (`--lang kotlin` / `kt`) core language, regressions (H2-H5/M2-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
 # !caps: (!io !fs !exec)
 def xar_st_kotlin(td):
@@ -509,12 +607,17 @@ def xar_st_kotlin(td):
             else None
         )
         tool_ok = xar_st_kotlin_tool_check(td, kt1)
+        out_ok = xar_st_out_guard_ok(td)
         ok = (
             (
                 (
                     (
                         (
-                            ((tool_ok if al_truthy(mob_ok) else None) if al_truthy(ann_ok) else None)
+                            (
+                                ((out_ok if al_truthy(tool_ok) else None) if al_truthy(mob_ok) else None)
+                                if al_truthy(ann_ok)
+                                else None
+                            )
                             if al_truthy(reg_ok)
                             else None
                         )
@@ -544,7 +647,8 @@ def xar_st_kotlin(td):
                     "reg"(reg_ok),
                     "ann"(ann_ok),
                     "mob"(mob_ok),
-                    "tool"(tool_ok)
+                    "tool"(tool_ok),
+                    "out"(out_ok)
                 )
             )
         )

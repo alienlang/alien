@@ -597,7 +597,7 @@ pub fn xa_xao_gen_std_refs(funs: Val) -> Val {
 pub fn xa_xao_seed_gen_refs(refs: Val, mod_: Val) -> Val {
     if refs.is_none() {
         mod_
-    } else if (!(xa_sb_get(head(head(refs)), xa_cmod_xcmfuns(mod_))).is_none()) {
+    } else if (!((xa_sb_get(head(head(refs)), xa_cmod_xcmfuns(mod_))).is_none())) {
         xa_xao_seed_gen_refs(tail(refs), mod_)
     } else {
         xa_xao_seed_gen_refs(tail(refs), xa_xao_seed_externs(vec![head(refs)], mod_))
@@ -608,7 +608,7 @@ pub fn xa_xao_seed_gen_refs(refs: Val, mod_: Val) -> Val {
 pub fn xa_xao_gen_ref_externs(refs: Val, local_set: Val, extalist: Val) -> Val {
     if refs.is_none() {
         extalist
-    } else if (!(xa_sb_get(head(head(refs)), local_set)).is_none()) {
+    } else if (!((xa_sb_get(head(head(refs)), local_set)).is_none())) {
         xa_xao_gen_ref_externs(tail(refs), local_set, extalist)
     } else {
         xa_xao_gen_ref_externs(tail(refs), local_set, cons(head(refs), extalist))
@@ -1436,7 +1436,7 @@ pub fn xa_xao_effpoly_param_mask(rawps: Val, anyp: Val, acc: Val) -> Val {
         }
     } else {
         let ef = xa_fncap_rawt_fn_eff(head(rawps));
-        let isep = ((!ef.is_none()) && ((nth(1, ef) > 0) || (!(nth(2, ef)).is_none())));
+        let isep = ((!ef.is_none()) && ((nth(1, ef) > 0) || (!((nth(2, ef)).is_none()))));
         xa_xao_effpoly_param_mask(tail(rawps), (if al_truthy(&(anyp)) { anyp } else { isep }), cons(isep, acc))
     }
 }
@@ -2393,7 +2393,7 @@ pub fn xa_xao_chk_ifitems_grp(xs: Val, in_grp: Val, grp_id: Val, grp_t21: Val, s
             } else if al_truthy(&(seen_pre)) {
                 panic!("{}", "Malformed XAO interface items: item before first xif-unit boundary");
             } else {
-                xa_xao_chk_ifitems_grp(tail(xs), true, (nth(1, it)).to_string(), (!(nth(2, it)).is_none()), None)
+                xa_xao_chk_ifitems_grp(tail(xs), true, (nth(1, it)).to_string(), (!((nth(2, it)).is_none())), None)
             }
         } else if al_truthy(&(xa_xif_item_kind_p(it, "xif-meta"))) {
             if al_truthy(&(xa_xao_chk_meta_item_p(it, in_grp, grp_t21))) {
@@ -2600,7 +2600,7 @@ pub fn xa_xao_a64_ext_sigs_loop(extlist: Val, local_set: Val, mv_ret_map: Val, a
         let cmask0 = (if pairp(crest) { head(crest) } else { crest });
         let cmask = (if numberp(cmask0) { cmask0 } else { 0 });
         let nm = xa_xao_ext_name(sym_2);
-        if (!(xa_sb_get(nm, local_set)).is_none()) {
+        if (!((xa_sb_get(nm, local_set)).is_none())) {
             xa_xao_a64_ext_sigs_loop(tail(extlist), local_set, mv_ret_map, acc)
         } else {
             let mvh = xa_sb_get(nm, mv_ret_map);
@@ -2620,7 +2620,7 @@ pub fn xa_xao_a64_ext_lbls_loop(extlist: Val, local_set: Val, acc: Val) -> Val {
         let raw = tail(ent);
         let ar = (if pairp(raw) { head(raw) } else { raw });
         let nm = xa_xao_ext_name(sym_2);
-        if (!(xa_sb_get(nm, local_set)).is_none()) {
+        if (!((xa_sb_get(nm, local_set)).is_none())) {
             xa_xao_a64_ext_lbls_loop(tail(extlist), local_set, acc)
         } else {
             xa_xao_a64_ext_lbls_loop(tail(extlist), local_set, xa_sb_put(nm, vec![concat("xfn:", nm), concat("xclo:", nm), ar], acc))
@@ -2641,7 +2641,7 @@ pub fn xa_xao_a64_overlay_map<Tk, Tv>(keys: Vec<Tk>, src: HashMap<Tk, Tv>, dst: 
 
 /// Emit AArch64 branch trampolines for the five runtime-to-stdlib hooks when building the stdlib object.
 pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
-    if (!(al_truthy(&(force_2)) || (!(xa_sb_get("xa-std-parse-lisp", local_set)).is_none()))) {
+    if (!(al_truthy(&(force_2)) || (!((xa_sb_get("xa-std-parse-lisp", local_set)).is_none())))) {
         None
     } else {
         vec![
@@ -3040,7 +3040,7 @@ pub fn xa_mc_dir_safe_p(mc_dir: Val) -> Val {
             }
         })
     );
-    (al_eq(al_at(r, 0), sym("ok")) && (!(al_at(r, 1)).is_none()))
+    (al_eq(al_at(r, 0), sym("ok")) && (!((al_at(r, 1)).is_none())))
 }
 
 /// Read a random kernel UUID for unpredictable private temp filenames, or nil if unavailable.

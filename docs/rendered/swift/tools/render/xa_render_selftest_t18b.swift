@@ -47,7 +47,7 @@ private func xarT18bTestTryRender(_ src: String, _ lang: String) -> Any? {
 /// Check that no internal T18B markers or leaked `BangE` effect-parameter tokens appear in rendered code.
 private func xarT18bTestCleanP(_ out: String) -> Bool {
     return (Int64(out.count) > 0 &&
-        xarStMHasNone(
+        (xarStMHasNone(
             out,
             "__xar_t18b_dyn_pack",
             "__xar_t18b_dyn_call",
@@ -55,14 +55,14 @@ private func xarT18bTestCleanP(_ out: String) -> Bool {
             ":alien-t18b-dyn",
             "BangE",
             "bang_e"
-        ) != nil)
+        )) != nil)
 }
 
 /// Check that every substring in `needles` appears in `hay`.
 private func xarT18bTestHasAll(_ hay: String, _ needles: Any?) -> Bool {
     if needles == nil {
         return true
-    } else if xarStrContainsP(hay, needles.0) != nil {
+    } else if (xarStrContainsP(hay, needles.0)) != nil {
         return xarT18bTestHasAll(hay, needles.1)
     } else {
         return nil
@@ -215,35 +215,35 @@ private func xarT18bTestEffTextOk(_ py: String, _ js: String, _ ts: String, _ rs
         xarT18bTestCleanP(cpp) &&
         xarT18bTestCleanP(sw) &&
         xarT18bTestCleanP(kt) &&
-        xarHasAll(
+        (xarHasAll(
             py,
             "# Effects: !e",
             "class Store[S](Protocol):",
             "def lookup[A: Store](st: A, k: int) -> int:"
-        ) != nil &&
-        xarHasAll(js, "Object.freeze({", "function lookup(st, k)") != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(js, "Object.freeze({", "function lookup(st, k)")) != nil &&
+        (xarHasAll(
             ts,
             "export interface Store<S = unknown>",
             "export function lookup<A extends Store>(st: A, k: bigint): bigint"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             rs,
             "pub trait Store {",
             "impl Store for Fixed",
             "impl<S: Store + Clone> Store for Wrap<S>",
             "pub fn lookup<A: Store + Clone>"
-        ) != nil &&
-        xarHasAll(go, "type Store[S any] interface {", "func lookup[A any](st A, k int64) int64") != nil &&
-        xarHasAll(erl, "% Effects: !e", "% -callback store_get(", "lookup(St, K) ->") != nil &&
-        xarHasAll(cpp, "concept Store =", "template <Store A>", "int64_t lookup(A st, int64_t k)") != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(go, "type Store[S any] interface {", "func lookup[A any](st A, k int64) int64")) != nil &&
+        (xarHasAll(erl, "% Effects: !e", "% -callback store_get(", "lookup(St, K) ->")) != nil &&
+        (xarHasAll(cpp, "concept Store =", "template <Store A>", "int64_t lookup(A st, int64_t k)")) != nil &&
+        (xarHasAll(
             sw,
             "// Effects: !e",
             "protocol Store {",
             "func lookup<A>(_ st: A, _ k: Int64) -> Int64"
-        ) != nil &&
-        xarHasAll(kt, "// Effects: !e", "interface Store<S> {", "fun <A> lookup(st: A, k: Long): Long") != nil)
+        )) != nil &&
+        (xarHasAll(kt, "// Effects: !e", "interface Store<S> {", "fun <A> lookup(st: A, k: Long): Long")) != nil)
 }
 
 /// Self-test: effect-polymorphic traits across all 10 targets with live py/js/ts/erl/go/cpp/rust execution.
@@ -345,60 +345,60 @@ private func xarT18bTestDynTextOk(_ py: String, _ js: String, _ ts: String, _ rs
         xarT18bTestCleanP(cpp) &&
         xarT18bTestCleanP(sw) &&
         xarT18bTestCleanP(kt) &&
-        xarHasAll(py, "d: Source", "class Source[S](Tagged[S], Protocol):", "make_fixed(10)") != nil &&
-        xarHasAll(js, "Source_fixed.readVal(__d, k)", "d.readVal(k)", "d.tagId()") != nil &&
-        xarHasAll(
+        (xarHasAll(py, "d: Source", "class Source[S](Tagged[S], Protocol):", "make_fixed(10)")) != nil &&
+        (xarHasAll(js, "Source_fixed.readVal(__d, k)", "d.readVal(k)", "d.tagId()")) != nil &&
+        (xarHasAll(
             ts,
             "export interface SourceDyn",
             "export interface SeqDyn<Elem = unknown>",
             "d: SourceDyn",
             "d: SeqDyn<bigint>"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             rs,
             "Box<dyn Source>",
             "Box::new(make_fixed(10)) as Box<dyn Source>",
             "Box<dyn Seq<Elem = i64>>",
             "fn read_val(&self, k: i64) -> i64"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             go,
             "type Source interface {",
             "type SeqDyn[Elem any] interface {",
             "Source(makeFixed(10))",
             "d.readVal(k)"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             erl,
             "{dyn, atom(), any()}",
             "{dyn, source_fixed,",
             "{dyn, source_bias,",
             "al_dyn_source_read_val("
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             cpp,
             "struct SourceDyn {",
             "std::shared_ptr<SourceDyn>",
             "make_source_dyn(",
             "d->read_val(k)",
             "std::shared_ptr<SeqDyn<int64_t>>"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             sw,
             "protocol Source: Tagged {",
             "any Source",
             "as any Source",
             "any Seq<Int64>",
             "d.readVal(k)"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             kt,
             "interface Source : Tagged {",
             "d: Source",
             "as Source",
             "d: Seq<Long>",
             "d.readVal(k)"
-        ) != nil)
+        )) != nil)
 }
 
 /// Self-test: `dyn` existentials (unary, supertraits, defaults, assoc types) across all 10 targets + live execution.
@@ -495,7 +495,7 @@ private func xarT18bTestRaisesAll(_ src: String, _ langs: Any?, _ needle: String
         return true
     } else {
         let (ok, msg) = xarT18bTestTryRender(src, langs.0)
-        if (!(ok != nil) && xarStrContainsP(msg, needle) != nil) {
+        if (!(ok != nil) && (xarStrContainsP(msg, needle)) != nil) {
             return xarT18bTestRaisesAll(src, langs.1, needle)
         } else {
             return nil

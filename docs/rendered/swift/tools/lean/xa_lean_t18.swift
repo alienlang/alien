@@ -793,7 +793,7 @@ private func xalT18IntTerm(_ e: Any?, _ binder: Any?, _ bvar: String, _ bkind: S
             } else {
                 return "(0 - " + a + ")"
             }
-        } else if (member(hd, ["+", "-", "*"]) != nil && n == 2) {
+        } else if ((member(hd, ["+", "-", "*"])) != nil && n == 2) {
             let a = xalT18IntTerm(nth(0, args), binder, bvar, bkind)
             let b = xalT18IntTerm(nth(1, args), binder, bvar, bkind)
             if (a == nil || b == nil) {
@@ -801,7 +801,7 @@ private func xalT18IntTerm(_ e: Any?, _ binder: Any?, _ bvar: String, _ bkind: S
             } else {
                 return "(" + a + " " + String(hd) + " " + b + ")"
             }
-        } else if (member(hd, ["/", "mod"]) != nil &&
+        } else if ((member(hd, ["/", "mod"])) != nil &&
             n == 2 &&
             numberp(nth(1, args)) &&
             !(f64p(nth(1, args))) &&
@@ -810,7 +810,7 @@ private func xalT18IntTerm(_ e: Any?, _ binder: Any?, _ bvar: String, _ bkind: S
             if a == nil {
                 return nil
             } else {
-                return "(" + (hd == "/" ? "Int.fdiv" : "Int.fmod") + " " + a + " " + xalLeanInt(nth(1, args)) + ")"
+                return "(" + ((hd == "/" ? "Int.fdiv" : "Int.fmod")) + " " + a + " " + xalLeanInt(nth(1, args)) + ")"
             }
         } else {
             return nil
@@ -839,7 +839,7 @@ func xalT18PredBool(_ p: Any?, _ binder: Any?, _ bvar: String, _ bkind: String) 
             } else {
                 return "(!" + r + ")"
             }
-        } else if (member(hd, ["<", "<=", ">", ">=", "="]) != nil && n == 2) {
+        } else if ((member(hd, ["<", "<=", ">", ">=", "="])) != nil && n == 2) {
             let a = xalT18IntTerm(nth(0, args), binder, bvar, bkind)
             let b = xalT18IntTerm(nth(1, args), binder, bvar, bkind)
             let op = ({
@@ -986,7 +986,7 @@ func xalT18HasRefAnywhereP(_ ty: Any?, _ amap: Any?, _ tmap: Any?, _ depth: Int6
         return nil
     } else if ty.0 == "quote" {
         return nil
-    } else if xalT12RefineFormP(ty, tmap) != nil {
+    } else if (xalT12RefineFormP(ty, tmap)) != nil {
         return true
     } else {
         return xalT18HasRefListP(ty.1, amap, tmap, depth - 1)
@@ -1116,7 +1116,7 @@ func xalT18RwContainer(_ ty: Any?, _ subject: Any?, _ amap: Any?, _ tmap: Any?) 
 private func xalT18RwCtrElem(_ ty: Any?, _ ck: Any?, _ kty: Any?, _ elem: Any?, _ subject: Any?, _ amap: Any?, _ tmap: Any?) -> [Any] {
     if !(xalT18HasRefAnywhereP(elem, amap, tmap, 16)) {
         return ["none"]
-    } else if xalT12RefineFormP(elem, tmap) != nil {
+    } else if (xalT12RefineFormP(elem, tmap)) != nil {
         return [
             nil,
             "Type error: inline refinement inside container " + formatSexp(ty) + " is not allowed; declare a (type ...) alias"
@@ -1203,7 +1203,7 @@ func xalT18CtrKind(_ ty: Any?) -> Any? {
 
 /// True when `k` is one of the Wave-T18 AVal-backed container or record kinds.
 func xalT18AvalKindP(_ k: Any?) -> Bool {
-    return (pairp(k) && member(k.0, ["rlist", "rvec", "rpvec", "rmap", "rec"]) != nil)
+    return (pairp(k) && (member(k.0, ["rlist", "rvec", "rpvec", "rmap", "rec"])) != nil)
 }
 
 /// Boundary compatibility for Wave-T18 kinds: same container tag and scalar element/key kind (Lean proves pred entailment).
@@ -1212,7 +1212,7 @@ func xalT18KindFlowOkP(_ actual: Any?, _ expected: Any?) -> Bool {
         pairp(expected) &&
         actual.0 == expected.0 &&
         ({
-            if member(actual.0, ["rlist", "rvec", "rpvec"]) != nil {
+            if (member(actual.0, ["rlist", "rvec", "rpvec"])) != nil {
                 return cadr(actual) == cadr(expected)
             } else if actual.0 == "rmap" {
                 return (nth(1, actual) == nth(1, expected) && nth(2, actual) == nth(2, expected))
@@ -1521,7 +1521,7 @@ func xalT18RetInvProp(_ retK: Any?, _ callRhs: String, _ rmap: Any?) -> String? 
         if ri == nil {
             return nil
         } else {
-            return (xalT18RinfoRefinedP(ri) ? "aIsRecRef_" : "aIsRec_") + sub(sn, Int64(xalT15RecPfx().count), Int64(sn.count)) + " (" + callRhs + ") = true"
+            return ((xalT18RinfoRefinedP(ri) ? "aIsRecRef_" : "aIsRec_")) + sub(sn, Int64(xalT15RecPfx().count), Int64(sn.count)) + " (" + callRhs + ") = true"
         }
     } else if retK.0 == "rlist" {
         return "aAllList " + nth(5, retK) + " (" + callRhs + ") = true"
@@ -1570,7 +1570,7 @@ func xalT18PureAddTypedParams(_ params: Any?, _ ptypes: Any?, _ acc: Any?) -> An
         let p = params.0
         let pt = (pairp(ptypes) ? ptypes.0 : nil)
         let s = ((symbolp(pt) && pt != nil) ? stringDowncase(String(pt)) : "")
-        let v = (member(s, ["str", "string", "sym", "symbol", "i64", "fixnum", "int", "integer"]) != nil ? 1 : true)
+        let v = ((member(s, ["str", "string", "sym", "symbol", "i64", "fixnum", "int", "integer"])) != nil ? 1 : true)
         return xalT18PureAddTypedParams(
             params.1,
             (pairp(ptypes) ? ptypes.1 : nil),
@@ -1673,7 +1673,7 @@ private func xalT18ExactKindOkP(_ actual: Any?, _ expected: Any?) -> Bool {
     return (!(xalUtdP(actual) != nil) &&
         !(actual == "tbool") &&
         (actual == expected ||
-            xalT12SymsetFlowOkP(actual, expected) != nil ||
+            (xalT12SymsetFlowOkP(actual, expected)) != nil ||
             xalT18KindFlowOkP(actual, expected)))
 }
 
@@ -1899,11 +1899,11 @@ private func xalT18RvecOp(_ hd: Any?, _ args: Any?, _ len: Any?, _ r0: Any?, _ v
     if ((hd == "len" || hd == "vec-len") && len == 1) {
         return ("int", "(aUnboxInt (aVecLen " + r0.1 + "))")
     } else if ((hd == "vec-ref" || hd == "at") && len == 2) {
-        if !(xalVecIdxSafeP(nth(0, args), nth(1, args), vt) != nil) {
+        if !((xalVecIdxSafeP(nth(0, args), nth(1, args), vt)) != nil) {
             return nil
         } else {
             let ri = xalT18Sub(nth(1, args), vt, tsigs, tenv, "int", inC)
-            if (ri == nil || !(xalnTagP(ri, "int") != nil)) {
+            if (ri == nil || !((xalnTagP(ri, "int")) != nil)) {
                 return nil
             } else {
                 return xalT18Unbox(ek, "(aVecRef " + r0.1 + " (AVal.int " + ri.1 + "))")
@@ -1912,7 +1912,7 @@ private func xalT18RvecOp(_ hd: Any?, _ args: Any?, _ len: Any?, _ r0: Any?, _ v
     } else if (hd == "vec-get-or" && len == 3) {
         let ri = xalT18Sub(nth(1, args), vt, tsigs, tenv, "int", inC)
         let rd = xalT18Sub(nth(2, args), vt, tsigs, tenv, ek, inC)
-        if (ri == nil || !(xalnTagP(ri, "int") != nil) || rd == nil || !(xalT18ExactKindOkP(rd.0, ek))) {
+        if (ri == nil || !((xalnTagP(ri, "int")) != nil) || rd == nil || !(xalT18ExactKindOkP(rd.0, ek))) {
             return nil
         } else {
             let bd = xalT18Box(rd.0, rd.1)
@@ -1923,12 +1923,12 @@ private func xalT18RvecOp(_ hd: Any?, _ args: Any?, _ len: Any?, _ r0: Any?, _ v
             }
         }
     } else if ((hd == "vec-set" || hd == "put") && len == 3) {
-        if !(xalVecIdxSafeP(nth(0, args), nth(1, args), vt) != nil) {
+        if !((xalVecIdxSafeP(nth(0, args), nth(1, args), vt)) != nil) {
             return nil
         } else {
             let ri = xalT18Sub(nth(1, args), vt, tsigs, tenv, "int", inC)
             let rv = xalT18Sub(nth(2, args), vt, tsigs, tenv, ek, inC)
-            if (ri == nil || !(xalnTagP(ri, "int") != nil) || rv == nil || !(xalT18ExactKindOkP(rv.0, ek))) {
+            if (ri == nil || !((xalnTagP(ri, "int")) != nil) || rv == nil || !(xalT18ExactKindOkP(rv.0, ek))) {
                 return nil
             } else {
                 let bv = xalT18Box(rv.0, rv.1)
@@ -2034,11 +2034,11 @@ func xalT18ExprDispatch(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, _ tsi
         let r1 = xalT18Sub(nth(1, args), vt, tsigs, tenv, nil, inC)
         if (r1 == nil ||
             !(pairp(r1.0) && r1.0.0 == "rlist") ||
-            !(xalVecIdxSafeP(nth(1, args), nth(0, args), vt) != nil)) {
+            !((xalVecIdxSafeP(nth(1, args), nth(0, args), vt)) != nil)) {
             return nil
         } else {
             let ri = xalT18Sub(nth(0, args), vt, tsigs, tenv, "int", inC)
-            if (ri == nil || !(xalnTagP(ri, "int") != nil)) {
+            if (ri == nil || !((xalnTagP(ri, "int")) != nil)) {
                 return nil
             } else {
                 return xalT18Unbox(cadr(r1.0), "(aNth (AVal.int " + ri.1 + ") " + r1.1 + ")")
@@ -2084,7 +2084,7 @@ func xalT18ExprDispatch(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, _ tsi
             }
         }
     } else if (len >= 1 &&
-        member(
+        (member(
             hd,
             [
                 "null",
@@ -2112,7 +2112,7 @@ func xalT18ExprDispatch(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, _ tsi
                 "map-del",
                 "map-len"
             ]
-        ) != nil) {
+        )) != nil) {
         let r0 = xalT18Sub(nth(0, args), vt, tsigs, tenv, nil, inC)
         if (r0 == nil || !pairp(r0.0)) {
             return nil

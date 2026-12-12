@@ -28,7 +28,7 @@ pub fn xal_type_avalfree_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, depth
     } else if ty.is_none() {
         None
     } else if symbolp(ty) {
-        if ((!tpset.is_none()) && (!(member(ty, tpset)).is_none())) {
+        if ((!tpset.is_none()) && (!((member(ty, tpset)).is_none()))) {
             None
         } else {
             let s = xal_unbang_type_str(ty);
@@ -1041,7 +1041,7 @@ fn xal_contract_term_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val
             } else {
                 rn0
             };
-            if ((!rn.is_none()) && (!rs.is_none()) && (!(xal_kind_join(head(rn), head(rs))).is_none())) {
+            if ((!rn.is_none()) && (!rs.is_none()) && (!((xal_kind_join(head(rn), head(rs))).is_none()))) {
                 cons(
                     xal_kind_join(head(rn), head(rs)),
                     concat("(match ", lv, " with | none => ", tail(rn), " | some ", lv, " => ", tail(rs), ")")
@@ -1064,7 +1064,7 @@ fn xal_contract_term_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val
             if ((!pc.is_none()) &&
                 (!rt.is_none()) &&
                 (!rf.is_none()) &&
-                (!(xal_kind_join(head(rt), head(rf))).is_none())) {
+                (!((xal_kind_join(head(rt), head(rf))).is_none()))) {
                 cons(
                     xal_kind_join(head(rt), head(rf)),
                     concat("(if _h : ", pc, " then ", tail(rt), " else ", tail(rf), ")")
@@ -1921,7 +1921,7 @@ fn xal_tsigs_fix61_fns_loop(ks: Val, tsigs: Val, acc: Val) -> Val {
 /// True when a `tsigs` entry records an exact arbitrary-precision `int` return type.
 // local
 fn xal_tsig_ret_exact_p(sig: Val) -> Val {
-    ((sig.len() >= 5) && (!(al_at(sig, 4)).is_none()))
+    ((sig.len() >= 5) && (!((al_at(sig, 4)).is_none())))
 }
 
 /// Emits a native `<name>_typed` companion (and optional `<name>_spec` theorem); fails closed if a contracted fn cannot lower.
@@ -2602,7 +2602,7 @@ pub fn xal_check_one_adt_pat(pat: Val, has_adt: Val, vmap: Val, smap: Val) -> Va
         (!(al_eq(pat, sym("_")))) &&
         (!(al_eq(pat, sym("else")))) &&
         vmap.contains_key(pat) &&
-        (!(al_at(vmap.get(pat), 2)).is_none())) {
+        (!((al_at(vmap.get(pat), 2)).is_none()))) {
         cons(
             None,
             concat("Lean verify error: match variant ", pat.to_string(), " expects ", (xal_proper_list_len(al_at(vmap.get(pat), 2))).to_string(), " fields, got 0")
@@ -3079,7 +3079,7 @@ pub fn xal_collect_match_stk_loop(forms: Val, tmap: Val, acc: Val) -> Val {
                 );
                 xal_collect_match_stk_loop(tail(forms), tmap, acc1)
             }
-        } else if ((!(xal_parse_defstruct_form_with(f, tmap)).is_none()) ||
+        } else if ((!((xal_parse_defstruct_form_with(f, tmap)).is_none())) ||
             (!xal_parse_data_form(f).is_none()) ||
             (pairp(f) &&
                 (al_truthy(&(xaln_tag_p(f, sym("export")))) ||
@@ -3273,13 +3273,13 @@ pub fn xal_check_defuns_collisions(defuns: Val, seen_top: Val, seen_sibs: Val) -
                 ),
                 sib2(
                     if (((al_at(d, 12)).is_none() ||
-                                (!(al_at(d, 6)).is_none()) ||
-                                (!(al_at(d, 7)).is_none()) ||
-                                (!(al_at(d, 8)).is_none())) &&
-                            ((!(al_at(d, 4)).is_none()) ||
-                                (!(al_at(d, 6)).is_none()) ||
-                                (!(al_at(d, 7)).is_none()) ||
-                                (!(al_at(d, 8)).is_none()))) {
+                                (!((al_at(d, 6)).is_none())) ||
+                                (!((al_at(d, 7)).is_none())) ||
+                                (!((al_at(d, 8)).is_none()))) &&
+                            ((!((al_at(d, 4)).is_none())) ||
+                                (!((al_at(d, 6)).is_none())) ||
+                                (!((al_at(d, 7)).is_none())) ||
+                                (!((al_at(d, 8)).is_none())))) {
                         xal_reg_sibling_name(concat(lname, "_typed"), concat("typed ", nm.to_string(), "_typed"), top1, sib1)
                     } else {
                         cons(true, sib1)
@@ -3287,17 +3287,17 @@ pub fn xal_check_defuns_collisions(defuns: Val, seen_top: Val, seen_sibs: Val) -
                 ),
                 sib3(
                     if (((al_at(d, 12)).is_none() ||
-                                (!(al_at(d, 6)).is_none()) ||
-                                (!(al_at(d, 7)).is_none()) ||
-                                (!(al_at(d, 8)).is_none())) &&
-                            (!(xal_packed_vec_type_len(al_at(d, 4))).is_none())) {
+                                (!((al_at(d, 6)).is_none())) ||
+                                (!((al_at(d, 7)).is_none())) ||
+                                (!((al_at(d, 8)).is_none()))) &&
+                            (!((xal_packed_vec_type_len(al_at(d, 4))).is_none()))) {
                         xal_reg_sibling_name(concat("__xal_vlen_", lname), concat("vlen lemma __xal_vlen_", nm.to_string()), top1, sib2)
                     } else {
                         cons(true, sib2)
                     }
                 ),
                 r3(
-                    if (!(al_at(d, 7)).is_none()) {
+                    if (!((al_at(d, 7)).is_none())) {
                         xal_reg_sibling_name(concat(lname, "_spec"), concat("spec theorem ", nm.to_string(), "_spec"), top1, sib3)
                     } else {
                         cons(true, sib3)

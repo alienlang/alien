@@ -6,30 +6,30 @@
 private fun xaoStT18bShapes(): Boolean {
     return xaoStReport(
         "t18b-effect-arguments-and-reservations",
-        (xaoFnHdrValidP(listOf("lookup", "a", "!e", ":where", listOf("store", "a", "!e"))) != null &&
-            xaoFnHdrValidP(listOf("lookup", "a", ":where", listOf("store", "a", listOf("!io", "!fs")))) != null &&
-            !(xaoFnHdrValidP(listOf("lookup", "a", ":where", listOf("store", "!io"))) != null) &&
-            !(xaoFnHdrValidP(listOf("lookup", "a", ":where", listOf("store", "a", "!io", "b"))) != null) &&
-            xaoOptTraitFormP(
+        ((xaoFnHdrValidP(listOf("lookup", "a", "!e", ":where", listOf("store", "a", "!e")))) != null &&
+            (xaoFnHdrValidP(listOf("lookup", "a", ":where", listOf("store", "a", listOf("!io", "!fs"))))) != null &&
+            !((xaoFnHdrValidP(listOf("lookup", "a", ":where", listOf("store", "!io")))) != null) &&
+            !((xaoFnHdrValidP(listOf("lookup", "a", ":where", listOf("store", "a", "!io", "b")))) != null) &&
+            (xaoOptTraitFormP(
                 listOf(
                     "trait",
                     listOf("store", "s", "!e"),
                     listOf("fetch", listOf(listOf("x", "s")), "->", "str", "!e")
                 )
-            ) != null &&
-            xaoOptParamImplFormP(
+            )) != null &&
+            (xaoOptParamImplFormP(
                 listOf(
                     "impl",
                     listOf("s", "!e", ":where", listOf("store", "s", "!e")),
                     listOf("store", listOf("cached", "s"), "!e")
                 )
-            ) != null &&
-            xaoOptImplFormP(listOf("impl", listOf("store", "db", listOf("!io", "!fs")))) != null &&
-            xaoTypeExprPWith(
+            )) != null &&
+            (xaoOptImplFormP(listOf("impl", listOf("store", "db", listOf("!io", "!fs"))))) != null &&
+            (xaoTypeExprPWith(
                 listOf("dyn", listOf("store", "!io", listOf("=", listOf("item"), "i64"))),
                 null,
                 true
-            ) != null &&
+            )) != null &&
             xaoMacroReservedP("pack-dyn") != null &&
             xaoThreadBadHeadP("pack-dyn") != null),
         "effectful trait headers, dyn associated bindings, and reserved pack-dyn"

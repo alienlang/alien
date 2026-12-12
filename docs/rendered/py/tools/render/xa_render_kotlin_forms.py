@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 88 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 87 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -43,30 +43,11 @@ def al_list_head_or(xs, d):  # head of list or default when empty
     return d if len(xs) == 0 else xs[0]
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Strip one redundant outer `(...)` pair around a Kotlin `if (...)` condition when those parens match across the whole string.
-# local
-def xar_kt_strip_outer_parens_loop(s: str, i: int, n: int, d: int) -> bool:
-    if (i >= al_wrap((n - 1))):
-        return al_bool(al_num_eq(d, 1))
-    elif al_num_eq(al_at(s, i), 40):
-        return xar_kt_strip_outer_parens_loop(s, al_wrap((i + 1)), n, al_wrap((d + 1)))
-    elif al_num_eq(al_at(s, i), 41):
-        if (d <= 1):
-            return None
-        else:
-            return xar_kt_strip_outer_parens_loop(s, al_wrap((i + 1)), n, al_wrap((d - 1)))
-    else:
-        return xar_kt_strip_outer_parens_loop(s, al_wrap((i + 1)), n, d)
-
-# Remove one layer of wrapping parentheses around a Kotlin condition string when safe.
+# Remove one layer of wrapping parentheses around a Kotlin condition string when safe (string-aware balanced check).
 # local
 def xar_kt_strip_outer_parens(s: str) -> str:
-    n = al_len(s)
-    if ((n >= 2) and
-        al_num_eq(al_at(s, 0), 40) and
-        al_num_eq(al_at(s, al_wrap((n - 1))), 41) and
-        al_truthy(xar_kt_strip_outer_parens_loop(s, 1, n, 1))):
-        return al_sub(s, 1, al_wrap((n - 1)))
+    if al_truthy(xar_balanced_wrap_p(s, 40, 41)):
+        return al_sub(s, 1, al_wrap((al_len(s) - 1)))
     else:
         return s
 

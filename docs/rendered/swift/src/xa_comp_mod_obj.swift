@@ -753,7 +753,7 @@ func xaObjA64HasFnP(_ fns: Any?, _ nm: Any?) -> Any? {
 /// machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
 /// Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
 func xaObjA64ApplePthreadSwap(_ pthreadP: Any?, _ fns: Any?) -> Any? {
-    if (pthreadP != nil && xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline") != nil) {
+    if (pthreadP != nil && (xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline")) != nil) {
         return (xaAirRtPalDropFallbackTramp(fns, nil), xaAirRtPalA64PthreadTrampIr())
     } else {
         return (fns, nil)
@@ -764,7 +764,7 @@ func xaObjA64ApplePthreadSwap(_ pthreadP: Any?, _ fns: Any?) -> Any? {
 /// machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
 /// Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
 func xaObjX64AndroidPthreadSwap(_ androidP: Any?, _ fns: Any?) -> Any? {
-    if (androidP != nil && xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline") != nil) {
+    if (androidP != nil && (xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline")) != nil) {
         return (xaAirRtPalDropFallbackTramp(fns, nil), xaAirRtPalX64PthreadTrampIr())
     } else {
         return (fns, nil)
@@ -794,23 +794,23 @@ func xaObjA64StripCloneLoop(_ ir: Any?, _ acc: Any?) -> Any? {
 
 /// Return shaken AArch64 object trampolines omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, and sandbox paths.
 func xaObjA64RtTrampsShaken(_ stripCloneP: Any?, _ ffiP: Any?, _ usesJitP: Any?, _ gcRtP: Any?, _ refM: Any?, _ shaniP: Any?, _ crc32cP: Any?, _ cpuDetP: Any?) -> Any? {
-    let gcP = (usesJitP != nil || gcRtP != nil || xaSbHasP("rt_gc_entry", refM) != nil)
+    let gcP = (usesJitP != nil || gcRtP != nil || (xaSbHasP("rt_gc_entry", refM)) != nil)
     let tguardP = (usesJitP != nil ||
-        xaSbHasP("rt_tail_guard", refM) != nil ||
-        xaSbHasP("rt_tail_guard_chk", refM) != nil)
-    let cvecP = (usesJitP != nil || xaSbHasP("rt_call_clo_vec", refM) != nil)
-    let cloneP = (usesJitP != nil || xaSbHasP("rt_clone_thread", refM) != nil)
+        (xaSbHasP("rt_tail_guard", refM)) != nil ||
+        (xaSbHasP("rt_tail_guard_chk", refM)) != nil)
+    let cvecP = (usesJitP != nil || (xaSbHasP("rt_call_clo_vec", refM)) != nil)
+    let cloneP = (usesJitP != nil || (xaSbHasP("rt_clone_thread", refM)) != nil)
     let tryP = (usesJitP != nil ||
-        xaSbHasP("rt_b_xa_try", refM) != nil ||
-        xaSbHasP("rt_try_catch", refM) != nil)
-    let catchP = (xaSbHasP("rt_catch_barrier", refM) != nil ||
-        xaSbHasP("rt_unwind_return", refM) != nil ||
-        xaSbHasP("rt_bad_ret", refM) != nil)
+        (xaSbHasP("rt_b_xa_try", refM)) != nil ||
+        (xaSbHasP("rt_try_catch", refM)) != nil)
+    let catchP = ((xaSbHasP("rt_catch_barrier", refM)) != nil ||
+        (xaSbHasP("rt_unwind_return", refM)) != nil ||
+        (xaSbHasP("rt_bad_ret", refM)) != nil)
     let sbljP = (usesJitP != nil ||
         tryP != nil ||
         ffiP != nil ||
-        xaSbHasP("rt_sb_longjmp", refM) != nil ||
-        xaSbHasP("rt_jit_invoke_tramp", refM) != nil)
+        (xaSbHasP("rt_sb_longjmp", refM)) != nil ||
+        (xaSbHasP("rt_jit_invoke_tramp", refM)) != nil)
     return xaAppendFast(
         xaBeA64TrampCoreIrShaken(gcP, tguardP, cvecP, cloneP, stripCloneP),
         xaAppendFast(
@@ -957,7 +957,7 @@ private func xaObjX64IrRtRefs(_ insts: Any?, _ seen: Any?, _ acc: Any?) -> Any? 
                 return nil
             }
         }())
-        if (stringp(lbl) && stringEqAt(lbl, 0, "rt_") != nil && seen[lbl] == nil) {
+        if (stringp(lbl) && (stringEqAt(lbl, 0, "rt_")) != nil && seen[lbl] == nil) {
             return xaObjX64IrRtRefs(insts.1, seen.merging([lbl: true]) { _, new in new }, (lbl, acc))
         } else {
             return xaObjX64IrRtRefs(insts.1, seen, acc)
@@ -981,7 +981,7 @@ private func xaObjA64FormRtRefs(_ xs: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
         return (seen, acc)
     } else {
         let a = xs.0
-        if (stringp(a) && stringEqAt(a, 0, "rt_") != nil && seen[a] == nil) {
+        if (stringp(a) && (stringEqAt(a, 0, "rt_")) != nil && seen[a] == nil) {
             return xaObjA64FormRtRefs(xs.1, seen.merging([a: true]) { _, new in new }, (a, acc))
         } else {
             return xaObjA64FormRtRefs(xs.1, seen, acc)
@@ -1159,7 +1159,7 @@ private func xaObjX64ShakePalData(_ xs: Any?, _ liveLbls: Any?, _ keep: Any?, _ 
         if (op == 50 || op == 51) {
             return xaObjX64ShakePalData(xs.1, liveLbls, keep, it, acc)
         } else if (op == 0 || op == "label") {
-            if xaSbHasP(nth(1, it), liveLbls) != nil {
+            if (xaSbHasP(nth(1, it), liveLbls)) != nil {
                 let a1 = (pendAlign == nil ? acc : (pendAlign, acc))
                 return xaObjX64ShakePalData(xs.1, liveLbls, true, nil, (it, a1))
             } else {
@@ -1175,9 +1175,9 @@ private func xaObjX64ShakePalData(_ xs: Any?, _ liveLbls: Any?, _ keep: Any?, _ 
 
 /// True when an AArch64 runtime `.data` label is pinned or referenced in `live-lbls`.
 private func xaObjA64RtDataKeepP(_ nm: Any?, _ liveLbls: Any?) -> Any? {
-    return (xaSbHasP(nm, liveLbls) != nil ||
-        stringEqAt(nm, 0, "rt_clo_") != nil ||
-        stringEqAt(nm, 0, "rt_jsym_") != nil ||
+    return ((xaSbHasP(nm, liveLbls)) != nil ||
+        (stringEqAt(nm, 0, "rt_clo_")) != nil ||
+        (stringEqAt(nm, 0, "rt_jsym_")) != nil ||
         nm == "rt_jit_symtab" ||
         nm == "rt_jit_symtab_end")
 }
@@ -1210,7 +1210,7 @@ private func xaObjA64ShakeRtDataLoop(_ xs: Any?, _ liveLbls: Any?, _ pin: Any?, 
                 return xaObjA64ShakeRtDataLoop(xs.1, liveLbls, "roots", true, nil, (it, accA))
             } else if nm == "rt_cli_argc" {
                 return xaObjA64ShakeRtDataLoop(xs.1, liveLbls, "semi", true, nil, (it, accA))
-            } else if xaObjA64RtDataKeepP(nm, liveLbls) != nil {
+            } else if (xaObjA64RtDataKeepP(nm, liveLbls)) != nil {
                 return xaObjA64ShakeRtDataLoop(xs.1, liveLbls, nil, true, nil, (it, accA))
             } else {
                 return xaObjA64ShakeRtDataLoop(xs.1, liveLbls, nil, nil, nil, acc)
@@ -1231,10 +1231,10 @@ private func xaObjX64CompactStubsLive(_ alts: Any?, _ rtFns: Any?, _ refM: Any?,
         let edge = alts.0
         let orig = edge.0
         let alt = edge.1
-        let emitP = (!(xaSbHasP(orig, seen) != nil) &&
-            xaSbHasP(orig, refM) != nil &&
-            xaObjA64HasFnP(rtFns, alt) != nil &&
-            !(xaObjA64HasFnP(rtFns, orig) != nil))
+        let emitP = (!((xaSbHasP(orig, seen)) != nil) &&
+            (xaSbHasP(orig, refM)) != nil &&
+            (xaObjA64HasFnP(rtFns, alt)) != nil &&
+            !((xaObjA64HasFnP(rtFns, orig)) != nil))
         let next = (emitP != nil ? xaAsm(acc, label(orig), jmp(alt)) : acc)
         let seen1 = (emitP != nil ? xaSbPut(orig, true, seen) : seen)
         return xaObjX64CompactStubsLive(alts.1, rtFns, refM, seen1, next)
@@ -1249,10 +1249,10 @@ private func xaObjA64CompactStubsLive(_ alts: Any?, _ rtFns: Any?, _ refM: Any?,
         let edge = alts.0
         let orig = edge.0
         let alt = edge.1
-        let emitP = (!(xaSbHasP(orig, seen) != nil) &&
-            xaSbHasP(orig, refM) != nil &&
-            xaObjA64HasFnP(rtFns, alt) != nil &&
-            !(xaObjA64HasFnP(rtFns, orig) != nil))
+        let emitP = (!((xaSbHasP(orig, seen)) != nil) &&
+            (xaSbHasP(orig, refM)) != nil &&
+            (xaObjA64HasFnP(rtFns, alt)) != nil &&
+            !((xaObjA64HasFnP(rtFns, orig)) != nil))
         let next = (emitP != nil ? (["lbl", orig], (["b", alt], acc)) : acc)
         let seen1 = (emitP != nil ? xaSbPut(orig, true, seen) : seen)
         return xaObjA64CompactStubsLive(alts.1, rtFns, refM, seen1, next)
@@ -1363,10 +1363,10 @@ private func xaObjX64CompactStubsLiveM(_ alts: Any?, _ keptM: Any?, _ refM: Any?
         let edge = alts.0
         let orig = edge.0
         let alt = edge.1
-        let emitP = (!(xaSbHasP(orig, seen) != nil) &&
-            xaSbHasP(orig, refM) != nil &&
-            xaSbHasP(alt, keptM) != nil &&
-            !(xaSbHasP(orig, keptM) != nil))
+        let emitP = (!((xaSbHasP(orig, seen)) != nil) &&
+            (xaSbHasP(orig, refM)) != nil &&
+            (xaSbHasP(alt, keptM)) != nil &&
+            !((xaSbHasP(orig, keptM)) != nil))
         let next = (emitP != nil ? ([7, alt], ([0, orig], acc)) : acc)
         let seen1 = (emitP != nil ? xaSbPut(orig, true, seen) : seen)
         return xaObjX64CompactStubsLiveM(alts.1, keptM, refM, seen1, next)
@@ -1544,23 +1544,23 @@ private func xaObjAddBcloFlbls(_ bcloRefs: Any?, _ bcloTbl: Any?, _ m: Any?) -> 
 
 /// Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 private func xaObjX64TrampsShaken(_ tcR15P: Any?, _ androidP: Any?, _ win64P: Any?, _ ffiP: Any?, _ usesJitP: Any?, _ gcRtP: Any?, _ bmi2P: Any?, _ refM: Any?, _ pswapIr: Any?) -> Any? {
-    let gcP = (usesJitP != nil || gcRtP != nil || xaSbHasP("rt_gc_entry", refM) != nil)
+    let gcP = (usesJitP != nil || gcRtP != nil || (xaSbHasP("rt_gc_entry", refM)) != nil)
     let tguardP = (usesJitP != nil ||
-        xaSbHasP("rt_tail_guard", refM) != nil ||
-        xaSbHasP("rt_tail_guard_chk", refM) != nil)
-    let cvecP = (usesJitP != nil || xaSbHasP("rt_call_clo_vec", refM) != nil)
+        (xaSbHasP("rt_tail_guard", refM)) != nil ||
+        (xaSbHasP("rt_tail_guard_chk", refM)) != nil)
+    let cvecP = (usesJitP != nil || (xaSbHasP("rt_call_clo_vec", refM)) != nil)
     let tryP = (usesJitP != nil ||
-        xaSbHasP("rt_b_xa_try", refM) != nil ||
-        xaSbHasP("rt_try_catch", refM) != nil)
-    let catchP = (xaSbHasP("rt_catch_barrier", refM) != nil ||
-        xaSbHasP("rt_unwind_return", refM) != nil ||
-        xaSbHasP("rt_bad_ret", refM) != nil)
-    let cloneP = (usesJitP != nil || xaSbHasP("rt_clone_thread", refM) != nil)
+        (xaSbHasP("rt_b_xa_try", refM)) != nil ||
+        (xaSbHasP("rt_try_catch", refM)) != nil)
+    let catchP = ((xaSbHasP("rt_catch_barrier", refM)) != nil ||
+        (xaSbHasP("rt_unwind_return", refM)) != nil ||
+        (xaSbHasP("rt_bad_ret", refM)) != nil)
+    let cloneP = (usesJitP != nil || (xaSbHasP("rt_clone_thread", refM)) != nil)
     let sbljP = (usesJitP != nil ||
         tryP != nil ||
         ffiP != nil ||
-        xaSbHasP("rt_sb_longjmp", refM) != nil ||
-        xaSbHasP("rt_jit_invoke_tramp", refM) != nil)
+        (xaSbHasP("rt_sb_longjmp", refM)) != nil ||
+        (xaSbHasP("rt_jit_invoke_tramp", refM)) != nil)
     let t0 = xaAirM4bTrampCloIrShaken(nil, tcR15P, gcP, tguardP, cvecP)
     let t1 = ({
         if tryP != nil {
@@ -1572,12 +1572,12 @@ private func xaObjX64TrampsShaken(_ tcR15P: Any?, _ androidP: Any?, _ win64P: An
         }
     }())
     let t2 = xaAirM4bTrampParSbIrShaken(t1, tcR15P, androidP, cloneP, sbljP, usesJitP)
-    let t2b = ((usesJitP != nil || xaSbHasP("rt_crc32c_hw", refM) != nil) ? xaRtCrc32cHwOnto(t2) : t2)
-    let t2c = ((usesJitP != nil || xaSbHasP("rt_x64_detect_avx2_fma", refM) != nil) ? xaRtX64DetectAvx2Onto(t2b) : t2b)
+    let t2b = ((usesJitP != nil || (xaSbHasP("rt_crc32c_hw", refM)) != nil) ? xaRtCrc32cHwOnto(t2) : t2)
+    let t2c = ((usesJitP != nil || (xaSbHasP("rt_x64_detect_avx2_fma", refM)) != nil) ? xaRtX64DetectAvx2Onto(t2b) : t2b)
     let t3 = ({
         if (usesJitP != nil ||
-            xaSbHasP("rt_sha256_blocks_shani", refM) != nil ||
-            xaSbHasP("rt_sha1_blocks_shani", refM) != nil) {
+            (xaSbHasP("rt_sha256_blocks_shani", refM)) != nil ||
+            (xaSbHasP("rt_sha1_blocks_shani", refM)) != nil) {
             return xaAirM4bTrampShaniOnlyIr(t2c)
         } else {
             return t2c
@@ -1586,18 +1586,18 @@ private func xaObjX64TrampsShaken(_ tcR15P: Any?, _ androidP: Any?, _ win64P: An
     let tb0 = xaAppendFast(reverse(t3), pswapIr)
     let aeadP = (!(win64P != nil) &&
         (usesJitP != nil ||
-            xaSbHasP("rt_aead_hw_probe", refM) != nil ||
-            xaSbHasP("rt_sha512_hw_probe", refM) != nil ||
-            xaSbHasP("rt_pqc_hw_probe", refM) != nil ||
-            xaSbHasP("rt_aead_aes128_ecb_hw", refM) != nil ||
-            xaSbHasP("rt_aead_aes128_gcm_hw", refM) != nil ||
-            xaSbHasP("rt_aead_aes256_gcm_hw", refM) != nil ||
-            xaSbHasP("rt_aead_chacha20_avx2", refM) != nil ||
-            xaSbHasP("rt_aead_aes256_gcm_siv_hw", refM) != nil ||
-            xaSbHasP("rt_argon2_fill_block_avx2", refM) != nil))
+            (xaSbHasP("rt_aead_hw_probe", refM)) != nil ||
+            (xaSbHasP("rt_sha512_hw_probe", refM)) != nil ||
+            (xaSbHasP("rt_pqc_hw_probe", refM)) != nil ||
+            (xaSbHasP("rt_aead_aes128_ecb_hw", refM)) != nil ||
+            (xaSbHasP("rt_aead_aes128_gcm_hw", refM)) != nil ||
+            (xaSbHasP("rt_aead_aes256_gcm_hw", refM)) != nil ||
+            (xaSbHasP("rt_aead_chacha20_avx2", refM)) != nil ||
+            (xaSbHasP("rt_aead_aes256_gcm_siv_hw", refM)) != nil ||
+            (xaSbHasP("rt_argon2_fill_block_avx2", refM)) != nil))
     let tb1 = (aeadP != nil ? xaAppendFast(tb0, xaRtAeadX64Ir()) : tb0)
-    let tb2 = ((!(win64P != nil) && (usesJitP != nil || xaSbHasP("rt_ecc_hw_probe", refM) != nil)) ? xaAppendFast(tb1, xaRtEccX64Ir()) : tb1)
-    let tb3 = ((!(win64P != nil) && (usesJitP != nil || xaSbHasP("rt_modexp_hw_probe", refM) != nil)) ? xaAppendFast(tb2, xaRtModexpX64Ir()) : tb2)
+    let tb2 = ((!(win64P != nil) && (usesJitP != nil || (xaSbHasP("rt_ecc_hw_probe", refM)) != nil)) ? xaAppendFast(tb1, xaRtEccX64Ir()) : tb1)
+    let tb3 = ((!(win64P != nil) && (usesJitP != nil || (xaSbHasP("rt_modexp_hw_probe", refM)) != nil)) ? xaAppendFast(tb2, xaRtModexpX64Ir()) : tb2)
     if (!(win64P != nil) && bmi2P != nil) {
         return xaAppendFast(tb3, xaRtFfiBmi2X64Ir())
     } else {
@@ -1640,7 +1640,7 @@ private func xaObjRefsUseEbP(_ refs: Any?) -> Any? {
 /// True when `lmod` was compiled with `-Os` (`"opt-size"` stamped on its functions).
 private func xaObjLmodOptSizeP(_ lmod: Any?) -> Any? {
     let fns = xaAirModFuncs(lmod)
-    return (pairp(fns) && xaAirVHasAttrP(xaAirFnAttrs(fns.0), "opt-size") != nil)
+    return (pairp(fns) && (xaAirVHasAttrP(xaAirFnAttrs(fns.0), "opt-size")) != nil)
 }
 
 /// Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names.
@@ -1704,7 +1704,7 @@ private func xaObjFinishX64Tmpl(_ cmod0: Any?, _ topFn: Any?, _ libP: Any?, _ li
         preRefs,
         nil
     )
-    let pthrIr = (!(xaSbHasP("rt_thr_pthread_start", preRefs) != nil) ? nil : xaBeX64EmitPthreadStartTramp(saP))
+    let pthrIr = (!((xaSbHasP("rt_thr_pthread_start", preRefs)) != nil) ? nil : xaBeX64EmitPthreadStartTramp(saP))
     let stubRefs = xaObjX64CollectRefLbls(pthrIr, xaObjX64CollectRefLbls(trampBase, preRefs))
     let cstubs = xaObjX64CompactStubsLiveM(objAlts, keptM, stubRefs, [:], nil)
     let codeAll = xaObjFlattenIrsRev(
@@ -1810,7 +1810,7 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
     )
     let cmod2 = ur.0
     let uIrs = ur.1
-    if (libP != nil && xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding") != nil) {
+    if (libP != nil && (xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding")) != nil) {
         return xaObjEmitX64Freestanding(lmod1, cmod0, topFn, exps, exts, cbs, libPfx, tgtDesc, fnLblMap, uIrs)
     } else {
         let expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod1), uIrs)
@@ -1940,7 +1940,7 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
             let pthrIr = ({
                 if (tcR15P != nil ||
                     win64P != nil ||
-                    (!(usesJitP != nil) && !(xaSbHasP("rt_thr_pthread_start", preRefs) != nil))) {
+                    (!(usesJitP != nil) && !((xaSbHasP("rt_thr_pthread_start", preRefs)) != nil))) {
                     return nil
                 } else {
                     return xaBeX64EmitPthreadStartTramp(saP)
@@ -2061,7 +2061,7 @@ private func xaObjA64DropRform(_ rforms: Any?, _ nm: Any?, _ acc: Any?) -> Any? 
 
 /// Raw-form twin of `xa-obj-a64-apple-pthread-swap`, returning `(rforms . extra-tramp-ir)`.
 private func xaObjA64ApplePthreadSwapRforms(_ pthreadP: Any?, _ rforms: Any?, _ namesM: Any?) -> Any? {
-    if (pthreadP != nil && xaSbHasP("rt_pal_pthread_trampoline", namesM) != nil) {
+    if (pthreadP != nil && (xaSbHasP("rt_pal_pthread_trampoline", namesM)) != nil) {
         return (xaObjA64DropRform(rforms, "rt_pal_pthread_trampoline", nil), xaAirRtPalA64PthreadTrampIr())
     } else {
         return (rforms, nil)
@@ -2180,10 +2180,10 @@ private func xaObjA64CompactStubsLiveM(_ alts: Any?, _ namesM: Any?, _ refM: Any
         let edge = alts.0
         let orig = edge.0
         let alt = edge.1
-        let emitP = (!(xaSbHasP(orig, seen) != nil) &&
-            xaSbHasP(orig, refM) != nil &&
-            xaSbHasP(alt, namesM) != nil &&
-            !(xaSbHasP(orig, namesM) != nil))
+        let emitP = (!((xaSbHasP(orig, seen)) != nil) &&
+            (xaSbHasP(orig, refM)) != nil &&
+            (xaSbHasP(alt, namesM)) != nil &&
+            !((xaSbHasP(orig, namesM)) != nil))
         let next = (emitP != nil ? (["lbl", orig], (["b", alt], acc)) : acc)
         let seen1 = (emitP != nil ? xaSbPut(orig, true, seen) : seen)
         return xaObjA64CompactStubsLiveM(alts.1, namesM, refM, seen1, next)
@@ -2195,7 +2195,7 @@ private func xaObjA64BcloFilter(_ ks: Any?, _ bcloTbl: Any?, _ acc: Any?) -> Any
     if ks == nil {
         return acc
     } else {
-        return xaObjA64BcloFilter(ks.1, bcloTbl, (xaSbHasP(ks.0, bcloTbl) != nil ? (ks.0, acc) : acc))
+        return xaObjA64BcloFilter(ks.1, bcloTbl, ((xaSbHasP(ks.0, bcloTbl)) != nil ? (ks.0, acc) : acc))
     }
 }
 
@@ -2232,7 +2232,7 @@ func xaObjA64BuildIr(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any
     )
     let cmod2 = ur.0
     let uIrs = ur.1
-    if (libP != nil && xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding") != nil) {
+    if (libP != nil && (xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding")) != nil) {
         return xaObjBuildA64FreestandingIr(lmod1, cmod0, topFn, exps, exts, cbs, libPfx, fnLblMap, uIrs)
     } else {
         let expIdx = ((libP != nil && pairp(exps)) ? xaBeA64LeafIndex(xaAirModFuncs(lmod1), uIrs, [:]) : nil)
@@ -2335,10 +2335,10 @@ func xaObjA64BuildIr(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any
         let udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataShakenFns(modf, codeRefs, keptFns, keptFlbls), nil)
         let udata = (saP != nil ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0)
         let preRefs = (usesJitP != nil ? nil : xaObjA64CollectRefLbls(udata, codeRefs))
-        let shaniP = (usesJitP != nil || xaSbHasP("rt_sha256_blocks_shani", preRefs) != nil)
-        let crc32cP = (usesJitP != nil || xaSbHasP("rt_crc32c_hw", preRefs) != nil)
+        let shaniP = (usesJitP != nil || (xaSbHasP("rt_sha256_blocks_shani", preRefs)) != nil)
+        let crc32cP = (usesJitP != nil || (xaSbHasP("rt_crc32c_hw", preRefs)) != nil)
         let cpuDetP = (usesJitP != nil ||
-            (!(appleP != nil) && !(libP != nil) && xaSbHasP("a64_detect_cpu_features", preRefs) != nil))
+            (!(appleP != nil) && !(libP != nil) && (xaSbHasP("a64_detect_cpu_features", preRefs)) != nil))
         let trampBase = xaAppendFast(
             xaObjA64RtTrampsShaken(
                 (appleP != nil || xaTgtAndroidP(tgtDesc) != nil),
@@ -2352,7 +2352,7 @@ func xaObjA64BuildIr(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any
             ),
             pswap.1
         )
-        let pthrIr = ((appleP != nil || (!(usesJitP != nil) && !(xaSbHasP("rt_thr_pthread_start", preRefs) != nil))) ? nil : xaBeA64EmitPthreadStartTramp())
+        let pthrIr = ((appleP != nil || (!(usesJitP != nil) && !((xaSbHasP("rt_thr_pthread_start", preRefs)) != nil))) ? nil : xaBeA64EmitPthreadStartTramp())
         let stubRefs = (usesJitP != nil ? nil : xaObjA64CollectRefLbls(pthrIr, xaObjA64CollectRefLbls(trampBase, preRefs)))
         let cstubs = (usesJitP != nil ? nil : xaObjA64CompactStubsLiveM(objAlts, rtNamesM, stubRefs, [:], nil))
         let trampIr = xaAppendFast(trampBase, cstubs)
@@ -3591,7 +3591,7 @@ func xaUmacScratchRoots(_ names: Any?, _ stdset: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return reverse(acc)
     } else {
-        return xaUmacScratchRoots(names.1, stdset, (xaSbHasP(names.0, stdset) != nil ? acc : (names.0, acc)))
+        return xaUmacScratchRoots(names.1, stdset, ((xaSbHasP(names.0, stdset)) != nil ? acc : (names.0, acc)))
     }
 }
 
@@ -3856,7 +3856,7 @@ func xaMpmRunWaves(_ what: Any?, _ forms: Any?, _ startId: Any?) -> Any? {
     if res.0 != nil {
         return res.1
     } else {
-        return xaMpmReject(what + ": " + (stringp(res.1) ? res.1 : formatSexp(res.1)))
+        return xaMpmReject(what + ": " + ((stringp(res.1) ? res.1 : formatSexp(res.1))))
     }
 }
 
@@ -3958,7 +3958,7 @@ func xaMpmUnwrap(_ what: Any?, _ r: Any?) -> Any? {
     if r[0] == "ok" {
         return r[1]
     } else {
-        return xaMpmReject(what + ": " + (stringp(r[1]) ? r[1] : formatSexp(r[1])))
+        return xaMpmReject(what + ": " + ((stringp(r[1]) ? r[1] : formatSexp(r[1]))))
     }
 }
 
@@ -4045,13 +4045,13 @@ func xaExpandModulePrivateMacrosSource(_ forms0: Any?) -> Any? {
                 xaMpmDefNames(body, nil),
                 xaMpmDefNames(ebody, nil)
             )
-            let _sv = ((xaEsqLoop(ebody, [:]) != nil || xaEsqLoop(ref, [:]) != nil) ? xaMpmReject("macro expansion shares a vector literal") : true)
+            let _sv = (((xaEsqLoop(ebody, [:])) != nil || (xaEsqLoop(ref, [:])) != nil) ? xaMpmReject("macro expansion shares a vector literal") : true)
             let out = ("module", (mname, xaAppendFast(hdrs, ebody)))
             let txt = xaMpmUnwrap("format", xaTry({ xaFmtSrcProgLoop([out], nil, xaStdLparen(), xaStdRparen()) }))
             let back = xaMpmUnwrap("re-read", xaTry({ xaNormVecLits(xaStdParseLisp(txt)) }))
             let _one = ((pairp(back) && back.1 == nil) ? true : xaMpmReject("re-read yielded more than one form"))
             let chk = xaMpmUnwrap("re-flatten", xaTry({ xaMpmFlatten(xaAppendFast(deps, back)) }))
-            if xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk)) != nil {
+            if (xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk))) != nil {
                 return txt
             } else {
                 return xaMpmReject("module-preserving expansion differs from the flattened reference expansion")

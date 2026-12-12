@@ -410,7 +410,7 @@ fun xarT21RustBorSlots(raw: String, env: Any?, stbl: Any?): Any? {
             val mem = sub(low, sl + 1L, low.length)
             val al = if (env == null) null else xarEnvAliases(env)
             val tm = if (al == null) pfx else al.getOrDefault(pfx, pfx)
-            return (stbl["__borfn_" + tm + "/" + mem] != null || stbl["__borfn_" + low] != null)
+            return ((stbl["__borfn_" + tm + "/" + mem]) != null || (stbl["__borfn_" + low]) != null)
         } else {
             val cm = if (env == null) null else xarEnvCurmod(env)
             val hcm = if (cm == null) null else stbl["__borfn_" + cm + "/" + low]
@@ -539,7 +539,7 @@ private fun xarT21PatBindersList(ps: Any?, acc: Any?): Any? {
     }
 }
 
-// Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+// Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`).
 private fun xarT21PatRecBinders(fs: Any?, acc: Any?): Any? {
     if (!pairp(fs)) {
         return acc
@@ -549,11 +549,31 @@ private fun xarT21PatRecBinders(fs: Any?, acc: Any?): Any? {
             fs.second,
             run {
                 when {
+                    f == "&open" -> {
+                        acc
+                    }
                     (symbolp(f) && f.toString().length > 1L && f.toString()[0] == 58L) -> {
                         Pair(sym(sub(f.toString(), 1L, f.toString().length)), acc)
                     }
-                    (pairp(f) && pairp(f.second)) -> {
-                        xarT21PatBinders(cadr(f), acc)
+                    pairp(f) -> {
+                        val n = xarProperListLen(f)
+                        val k = f.first
+                        val ks = if (symbolp(k)) k.toString() else ""
+                        val opt = (pairp(f.second) && cadr(f) == ":opt")
+                        when {
+                            (n == 1L && ks.length > 1L && ks[0] == 58L) -> {
+                                Pair(sym(sub(ks, 1L, ks.length)), acc)
+                            }
+                            (opt != null && pairp(cddr(f))) -> {
+                                xarT21PatBinders(nth(2L, f), acc)
+                            }
+                            (!(opt != null) && pairp(f.second)) -> {
+                                xarT21PatBinders(cadr(f), acc)
+                            }
+                            else -> {
+                                acc
+                            }
+                        }
                     }
                     else -> {
                         acc

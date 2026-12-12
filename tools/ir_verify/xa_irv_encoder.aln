@@ -335,6 +335,16 @@
       (xav-gen-cross 235 (list '(0 3 7 8 11 15)))
       (xav-gen-cross 236 (list '(0 3 7 8 11 15)))
       (xav-gen-cross 238 (list '(0 3 6 7 8 11 15)))
+      ;; First-class 256-bit AVX2 integer & VEX.128 vmovq opcodes 249..260 (crossing VEX ~R/~vvvv/~B & all imm edges)
+      (xav-gen-cross 249 rrr) (xav-gen-cross 250 rrr) (xav-gen-cross 251 rrr) (xav-gen-cross 252 rrr)
+      (xav-gen-cross 253 (list r r '(0 1 27 30 31 32 63 255)))
+      (xav-gen-cross 254 (list r r '(0 1 27 30 31 32 63 255)))
+      (xav-gen-cross 255 (list r r '(0 177 238 255)))
+      (xav-gen-cross 256 rr)
+      (xav-gen-cross 257 (list r r r '(0 1)))
+      (xav-gen-cross 258 (list r r '(0 1)))
+      (xav-gen-cross 259 rr)
+      (xav-gen-cross 260 rr)
       (append '((227) (228) (229) (230) (231) (232) (233) (234) (237) (243) (244))))))
 
 ;; Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
@@ -837,6 +847,22 @@
             (values t "fpx_bytes=OK")
             (values nil "numeric SIMD x86 fixture: text bytes differ")))))))
 
+;; Pin every 256-bit AVX2 integer & VEX.128 vmovq opcode 249..260 against exact VEX bytes.
+(def- xav-check-avx2-int-encoding ((comp str) (td str)) -> (values bool str) (!fs !exec)
+  (let* ((path (xav-path-join td "enc_avx2_int.elf"))
+         (args (cat "(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) "
+                    "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) "
+                    "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) (21)) ((46 1)) 0)"))
+         (hex (cat "c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720"
+                   "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8c3")))
+    (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--args" args "--out-elf" path)
+                      "AVX2 integer x86 encoder fixture")
+      (if (null ok) (values nil msg)
+        (let ((raw (read-file path)))
+          (if (and (fx>= (len raw) 258) (xav-enc-hex-at-p raw 192 hex 0))
+            (values t "avx2_int_bytes=OK")
+            (values nil "AVX2 integer x86 fixture: text bytes differ")))))))
+
 ;; Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 (def xav-run-check-encoder-quiet ((comp str) (td str)) (!fs !exec)
   (bind (ok msg) (xav-check-compact-encoding comp td)
@@ -845,10 +871,13 @@
       (bind (ok-f fpx-msg) (xav-check-fpx-encoding comp td)
         (if (null ok-f)
           (values nil fpx-msg nil)
-          (bind (ok-g gas-msg skip-msg) (xav-run-check-enc-vs-gas-quiet comp td)
-            (if ok-g
-              (values t (cat msg " " fpx-msg " " gas-msg) skip-msg)
-              (values nil gas-msg skip-msg))))))))
+          (bind (ok-a avx-msg) (xav-check-avx2-int-encoding comp td)
+            (if (null ok-a)
+              (values nil avx-msg nil)
+              (bind (ok-g gas-msg skip-msg) (xav-run-check-enc-vs-gas-quiet comp td)
+                (if ok-g
+                  (values t (cat msg " " fpx-msg " " avx-msg " " gas-msg) skip-msg)
+                  (values nil gas-msg skip-msg))))))))))
 
 ;; Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
 (def xav-run-check-encoder ((comp str) (td str)) (!io !fs !exec)

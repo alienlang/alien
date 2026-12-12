@@ -652,10 +652,10 @@ object AcrGrpcCodec {
             i >= n -> {
                 return n > 0L
             }
-            run {
+            (run {
                 val c = byte(s, i)
                 ((c >= 65L && c <= 90L) || hnTcharLowerP(c))
-            } != null -> {
+            }) != null -> {
                 return pseudoTokenLoop(s, i + 1L, n)
             }
             else -> {
@@ -675,10 +675,10 @@ object AcrGrpcCodec {
             i >= n -> {
                 return true
             }
-            run {
+            (run {
                 val c = byte(s, i)
                 (asciiAlphaP(c) || (c >= 48L && c <= 57L) || c == 43L || c == 45L || c == 46L)
-            } != null -> {
+            }) != null -> {
                 return pseudoSchemeLoop(s, i + 1L, n)
             }
             else -> {

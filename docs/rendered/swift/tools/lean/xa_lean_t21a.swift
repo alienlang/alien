@@ -54,7 +54,7 @@ private func xalT21aCarrierField(_ f: Any?) -> Any? {
 /// Unwraps `(__xa_ntbase base)` (and any refinement wrapper) for trait-pass struct field scans.
 func xalT21aStripNtbase(_ ty: Any?) -> Any? {
     let t1 = (xalT21aNtbaseP(ty) ? cadr(ty) : ty)
-    if xalT12RefineFormP(t1, nil) != nil {
+    if (xalT12RefineFormP(t1, nil)) != nil {
         return t1.0
     } else {
         return t1
@@ -189,10 +189,10 @@ private func xalT21aValidTparamP(_ p: Any?) -> Bool {
                     !(rest == "pure") &&
                     !(rest == "unique") &&
                     !xalT21aBangBaseP(rest) &&
-                    !(member(
+                    !((member(
                         rest,
                         ["io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi"]
-                    ) != nil))
+                    )) != nil))
             } else {
                 return (!(low[0] == 58) && !(low[0] == 38) && !xalT21aReservedTypeP(low))
             }
@@ -369,7 +369,7 @@ private func xalT21aCheckDecl(_ hdr: Any?, _ base: Any?, _ fld: Any?) -> XalResp
 
 /// Strips refinement wrapper `(Base binder pred ...)` to inspect the head type symbol.
 private func xalT21aUnrefine(_ base: Any?) -> Any? {
-    if xalT12RefineFormP(base, nil) != nil {
+    if (xalT12RefineFormP(base, nil)) != nil {
         return base.0
     } else {
         return base
@@ -378,7 +378,7 @@ private func xalT21aUnrefine(_ base: Any?) -> Any? {
 
 /// Walks local newtype chains to detect cyclic declarations.
 private func xalT21aCheckCycleOne(_ nm: String, _ ntmap: [String: Any], _ vis: [String]) -> XalRespair {
-    if member(nm, vis) != nil {
+    if (member(nm, vis)) != nil {
         return (nil, "newtype: cyclic newtype definition " + stringJoin(reverse((nm, vis)), " -> "))
     } else {
         let d = ntmap[nm]

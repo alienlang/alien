@@ -127,7 +127,7 @@ fn xan_t21a_macro_aliases(forms: Val, acc: Val) -> Val {
                 symbolp(nth(2, f)) &&
                 (string_downcase((nth(2, f)).to_string()) == ":as") &&
                 symbolp(nth(3, f)) &&
-                (!(nth(3, f)).is_none())) {
+                (!((nth(3, f)).is_none()))) {
             map_put(acc, concat(string_downcase((nth(3, f)).to_string()), "/newtype"), true)
         } else {
             acc

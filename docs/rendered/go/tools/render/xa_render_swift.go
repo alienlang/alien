@@ -1211,11 +1211,10 @@ func xarSwWrapRecv(s string) string {
 		return "nil"
 	} else {
 		c0 := alAt(s, 0)
-		c1 := alAt(s, alWrap((n - 1)))
 		if ((c0 == 45) ||
 			(alTruthy(xarStrContainsP(s, " ")) &&
-				(!((c0 == 40) && (c1 == 41))) &&
-				(!((c0 == 91) && (c1 == 93))))) {
+				(!(alTruthy(xarBalancedWrapP(s, 40, 41)))) &&
+				(!(alTruthy(xarBalancedWrapP(s, 91, 93)))))) {
 			return alCat("(", s, ")")
 		} else {
 			return s
@@ -1319,7 +1318,7 @@ func xarSwRenderCond(expr any, env any, stbl any) string {
 		if alTruthy(xarSwBoolExprP(expr, env, stbl)) {
 			return s
 		} else {
-			return alCat(s, " != nil")
+			return alCat(xarSwWrapRecv(s), " != nil")
 		}
 	}
 }
@@ -1732,13 +1731,12 @@ func xarSwRenderStdBuiltin(hn string, args any, n int64, env any, stbl any) any 
 	} else if (alEqual(hn, "null") && (n == 1)) {
 		return alCat(xarSwWrapRecv(xarSwRenderExpr(alHead(args), env, stbl)), " == nil")
 	} else if (alEqual(hn, "string-append") || alEqual(hn, "cat") || alEqual(hn, "str-cat")) {
-		vals := xarSwRenderExprList(args, env, stbl, nil)
-		if (vals == nil) {
+		if (args == nil) {
 			return "\"\""
-		} else if (alTail(vals) == nil) {
-			return alHead(vals)
+		} else if (alTail(args) == nil) {
+			return xarSwRenderExpr(alHead(args), env, stbl)
 		} else {
-			return stringJoin(vals, " + ")
+			return stringJoin(xarSwRenderInfixArgs(args, env, stbl, nil), " + ")
 		}
 	} else if ((alEqual(hn, "str") || alEqual(hn, "int->str") || alEqual(hn, "number-to-string")) && (n == 1)) {
 		return alCat("String(", xarSwRenderExpr(alHead(args), env, stbl), ")")

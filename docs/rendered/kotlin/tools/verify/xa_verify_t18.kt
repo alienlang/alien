@@ -15,10 +15,10 @@ fun xanT18RefContainerAppP(ty: Any?, normAmap: Any?, tpSet: Any?): Any? {
             }
             (bs == "vec" && (n == 1L || n == 2L)) -> {
                 return ((xanT12TypeRefineIn(cadr(ty), normAmap, tpSet)) != null &&
-                    (n == 1L || !(xanT12MentionsRefineLoop(listOf(nth(2L, ty)), normAmap, tpSet) != null)))
+                    (n == 1L || !((xanT12MentionsRefineLoop(listOf(nth(2L, ty)), normAmap, tpSet)) != null)))
             }
             (bs == "map" && n == 2L) -> {
-                return (!(xanT12MentionsRefineLoop(listOf(cadr(ty)), normAmap, tpSet) != null) &&
+                return (!((xanT12MentionsRefineLoop(listOf(cadr(ty)), normAmap, tpSet)) != null) &&
                     (xanT12TypeRefineIn(nth(2L, ty), normAmap, tpSet)) != null)
             }
             else -> {
@@ -116,14 +116,14 @@ fun xanT18ContainerWidenCompatP(actual: Any?, expected: Any?): Any? {
         (actual.first == "list" || actual.first == "vec" || actual.first == "pvec") -> {
             return (xanT12RefKP(actual.second) != null &&
                 !(xanT12RefKP(expected.second) != null) &&
-                xanKindCompatP(xanT12RefKBase(actual.second), expected.second) != null)
+                (xanKindCompatP(xanT12RefKBase(actual.second), expected.second)) != null)
         }
         (actual.first == "map" && pairp(actual.second) && pairp(expected.second)) -> {
             return (xanT12RefKP(cddr(actual)) != null &&
                 !(xanT12RefKP(cddr(expected)) != null) &&
-                xanKindCompatP(cadr(actual), cadr(expected)) != null &&
-                xanKindCompatP(cadr(expected), cadr(actual)) != null &&
-                xanKindCompatP(xanT12RefKBase(cddr(actual)), cddr(expected)) != null)
+                (xanKindCompatP(cadr(actual), cadr(expected))) != null &&
+                (xanKindCompatP(cadr(expected), cadr(actual))) != null &&
+                (xanKindCompatP(xanT12RefKBase(cddr(actual)), cddr(expected))) != null)
         }
         else -> {
             return null
@@ -134,7 +134,7 @@ fun xanT18ContainerWidenCompatP(actual: Any?, expected: Any?): Any? {
 // True when a validated value kind `vk` can satisfy refinement base kind `base-k` (including exint -> int with fix61).
 private fun xanT18ElemBaseOkP(vk: Any?, baseK: Any?): Any? {
     return (!(xanUtdP(vk) != null) &&
-        (xanKindCompatP(vk, baseK) != null || (baseK == "int" && vk == "exint")))
+        ((xanKindCompatP(vk, baseK)) != null || (baseK == "int" && vk == "exint")))
 }
 
 // Prove that validated term `(vid, vk)` satisfies element refinement `ref-k` (base kind, fix61 if i64, and predicates).
@@ -145,7 +145,7 @@ fun xanT18ProveElemRef(refK: Any?, vid: Any?, vk: Any?, st: Any?, genv: Any?, de
         xanUtdP(vk) != null -> {
             return Pair(null, "Unvalidated value cannot satisfy element refinement in " + desc + ": got " + vk.toString())
         }
-        !(xanT18ElemBaseOkP(vk, baseK) != null) -> {
+        !((xanT18ElemBaseOkP(vk, baseK)) != null) -> {
             return Pair(null, "Element type mismatch in " + desc + ": expected " + baseK.toString() + ", got " + vk.toString())
         }
         else -> {
@@ -214,7 +214,7 @@ fun xanT18ProveRefImplies(actualRef: Any?, expRef: Any?, st: Any?, genv: Any?, d
     } else {
         val ab = xanT12RefKBase(actualRef)
         val eb = xanT12RefKBase(expRef)
-        if (!(xanT18ElemBaseOkP(ab, eb) != null)) {
+        if (!((xanT18ElemBaseOkP(ab, eb)) != null)) {
             return Pair(null, "Container element refinement base mismatch in " + desc + ": expected " + eb.toString() + ", got " + ab.toString())
         } else {
             val ar = xanStAllocFresh(st, listOf("var", "__xan_elem", xanT12TermKindView(ab)))
@@ -230,7 +230,7 @@ fun xanT18ProveRefImplies(actualRef: Any?, expRef: Any?, st: Any?, genv: Any?, d
 // Infer the validated kind of an element term ID inside a known finite container, failing on any `utd-arg` tag.
 private fun xanT18KnownElemKind(eid: Any?, fallbackK: Any?, st: Any?): Any? {
     when {
-        xanT12EvUtdArgP(eid, st) != null -> {
+        (xanT12EvUtdArgP(eid, st)) != null -> {
             return xanUtdKind(fallbackK)
         }
         st[1].containsKey(eid) -> {
@@ -330,7 +330,7 @@ private fun xanT18WalkKnownContainer(vid: Any?, ak: Any?, expK: Any?, refK: Any?
             (expK.first == "map" && op == "map-put" && xanProperListLen(cargs) == 3L) -> {
                 val kk = cadr(expK)
                 val akK = xanT18KnownElemKind(nth(1L, cargs), cadr(expK), st)
-                if (!(xanKindCompatP(akK, kk) != null)) {
+                if (!((xanKindCompatP(akK, kk)) != null)) {
                     return Pair(null, "Map key type mismatch in " + desc + ": expected " + kk.toString() + ", got " + akK.toString())
                 } else {
                     return xanLetOk(
@@ -366,8 +366,8 @@ private fun xanT18SameOuterContainerP(ak: Any?, expK: Any?): Any? {
                 (pairp(ak) &&
                     ak.first == "map" &&
                     pairp(ak.second) &&
-                    xanKindCompatP(cadr(ak), cadr(expK)) != null &&
-                    xanKindCompatP(cadr(expK), cadr(ak)) != null))
+                    (xanKindCompatP(cadr(ak), cadr(expK))) != null &&
+                    (xanKindCompatP(cadr(expK), cadr(ak))) != null))
         }
         else -> {
             return null
@@ -397,7 +397,7 @@ fun xanT18CheckContainerArg(aid: Any?, ak: Any?, pk: Any?, st: Any?, genv: Any?,
         (pk.first == "map" && ak == "empty-map") -> {
             return Pair(true, Pair(st, pk))
         }
-        !(xanT18SameOuterContainerP(ak, pk) != null) -> {
+        !((xanT18SameOuterContainerP(ak, pk)) != null) -> {
             return Pair(null, "Type mismatch in " + desc + ": expected " + pk.toString() + ", got " + ak.toString())
         }
         xanT18RefContainerKindP(ak) != null -> {
@@ -504,7 +504,7 @@ fun xanT18EvalConsBrs(brs: Any?, expK: Any?, genv: Any?, acc: Any?): Any? {
                 val baseK = xanT12RefKBase(tlRef)
                 val widenExp = (pairp(expK) && expK.first == "list" && expRef == null)
                 if (widenExp != null) {
-                    if (!(xanKindCompatP(xanStripUtd(hk), expK.second) != null)) {
+                    if (!((xanKindCompatP(xanStripUtd(hk), expK.second)) != null)) {
                         return Pair(null, "cons element type mismatch: expected " + expK.second.toString() + ", got " + hk.toString())
                     } else {
                         val s0 = xanT18MarkUtdElem(st, hid, hk)
@@ -516,7 +516,7 @@ fun xanT18EvalConsBrs(brs: Any?, expK: Any?, genv: Any?, acc: Any?): Any? {
                         pr.first != null -> {
                             return xanT18EvalConsBrs(brs.second, expK, genv, Pair(xanT18MkConsBr(hid, tid, tk, pr.second), acc))
                         }
-                        !(xanKindCompatP(xanStripUtd(hk), baseK) != null) -> {
+                        !((xanKindCompatP(xanStripUtd(hk), baseK)) != null) -> {
                             return Pair(null, "cons element type mismatch: expected " + baseK.toString() + ", got " + hk.toString())
                         }
                         else -> {
@@ -755,7 +755,7 @@ private fun xanT18EvalVecSetOne(vId: Any?, iId: Any?, xId: Any?, vk: Any?, ik: A
                                 }
                             )
                         }
-                        !(xanKindGuardCompatP(xk, ek, true) != null) -> {
+                        !((xanKindGuardCompatP(xk, ek, true)) != null) -> {
                             Pair(null, op.toString() + " element type mismatch: expected " + ek.toString() + ", got " + xk.toString())
                         }
                         else -> {
@@ -1002,7 +1002,7 @@ private fun xanT18EvalPvecOpBrs(op: Any?, brs: Any?, expK: Any?, genv: Any?, acc
                                         }
                                     )
                                 }
-                                !(xanKindGuardCompatP(xk, pk.second, true) != null) -> {
+                                !((xanKindGuardCompatP(xk, pk.second, true)) != null) -> {
                                     Pair(null, "pvec-set element type mismatch: expected " + pk.second.toString() + ", got " + xk.toString())
                                 }
                                 else -> {
@@ -1068,7 +1068,7 @@ private fun xanT18EvalPvecPushOne(pvId: Any?, xId: Any?, pk0: Any?, xk: Any?, st
                     }
                 )
             }
-            !(xanKindGuardCompatP(xk, pk.second, true) != null) -> {
+            !((xanKindGuardCompatP(xk, pk.second, true)) != null) -> {
                 return Pair(null, "pvec-push element type mismatch: expected " + pk.second.toString() + ", got " + xk.toString())
             }
             else -> {
@@ -1089,7 +1089,7 @@ private fun xanT18EvalPvecPushOne(pvId: Any?, xId: Any?, pk0: Any?, xk: Any?, st
 // Check map key compatibility and fix61 bounds when the declared map key type is `i64`.
 private fun xanT18CheckMapKey(kId: Any?, kk0: Any?, wantKk: Any?, st: Any?, op: Any?): Any? {
     when {
-        !(xanKindCompatP(kk0, wantKk) != null) -> {
+        !((xanKindCompatP(kk0, wantKk)) != null) -> {
             return Pair(null, op.toString() + " key type mismatch: expected " + wantKk.toString() + ", got " + kk0.toString())
         }
         wantKk == "int" -> {
@@ -1252,7 +1252,7 @@ private fun xanT18EvalPutBrs(op: Any?, brs: Any?, expK: Any?, genv: Any?, acc: A
                                     }
                                 )
                             }
-                            !(xanKindGuardCompatP(vk, cddr(mk), true) != null) -> {
+                            !((xanKindGuardCompatP(vk, cddr(mk), true)) != null) -> {
                                 Pair(null, op.toString() + " map value type mismatch: expected " + cddr(mk).toString() + ", got " + vk.toString())
                             }
                             else -> {
@@ -1353,7 +1353,7 @@ private fun xanT18GetOrMapOne(op: Any?, ids: Any?, ks: Any?, st: Any?, genv: Any
             refK == null -> {
                 return xanVcEvalSafeStdlib(op, listOf(listOf(ids, ks, st)), null)
             }
-            !(xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK)) != null) -> {
+            !((xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK))) != null) -> {
                 return Pair(null, op.toString() + " default type mismatch")
             }
             else -> {
@@ -1400,7 +1400,7 @@ private fun xanT18GetOrVecOne(op: Any?, ids: Any?, ks: Any?, st: Any?, genv: Any
             !(ik == "int") -> {
                 return Pair(null, op.toString() + " requires i64 index")
             }
-            !(xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK)) != null) -> {
+            !((xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK))) != null) -> {
                 return Pair(null, op.toString() + " default type mismatch")
             }
             else -> {
@@ -1492,7 +1492,7 @@ private fun xanT18GetOrListOne(ids: Any?, ks: Any?, st: Any?, genv: Any?): Any? 
             refK == null -> {
                 return xanVcEvalSafeStdlib("list-head-or", listOf(listOf(ids, ks, st)), null)
             }
-            !(xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK)) != null) -> {
+            !((xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK))) != null) -> {
                 return Pair(null, "list-head-or default type mismatch")
             }
             else -> {

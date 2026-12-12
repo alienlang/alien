@@ -3030,12 +3030,12 @@ fn xa_rt_ffi_bmi2_enc_one_onto(acc: Val) -> Val {
 /// True when any LEB128/ZigZag FFI runtime routine is in the shaken runtime routine set `rt-names`.
 pub fn xa_rt_ffi_bmi2_needed_p(rt_names: Val) -> Val {
     (
-        (!(xa_sb_has_p("rt_ffi_read_leb128_core", rt_names)).is_none()) ||
+        (!((xa_sb_has_p("rt_ffi_read_leb128_core", rt_names)).is_none())) ||
         (
-            (!(xa_sb_has_p("rt_ffi_read_zigzag_arr_core", rt_names)).is_none()) ||
+            (!((xa_sb_has_p("rt_ffi_read_zigzag_arr_core", rt_names)).is_none())) ||
             (
-                (!(xa_sb_has_p("rt_ffi_write_leb128_core", rt_names)).is_none()) ||
-                (!(xa_sb_has_p("rt_ffi_write_zigzag_arr_core", rt_names)).is_none())
+                (!((xa_sb_has_p("rt_ffi_write_leb128_core", rt_names)).is_none())) ||
+                (!((xa_sb_has_p("rt_ffi_write_zigzag_arr_core", rt_names)).is_none()))
             )
         )
     )

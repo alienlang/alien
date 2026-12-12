@@ -68,7 +68,7 @@ func xafDiscValidPrefixCharsP(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
 /// Validate `--discover-prefix` so generated macro names are legal, non-reserved, non-gensym identifiers.
 func xafDiscValidPrefixP(_ pfx: Any?) -> Any? {
     let n = Int64(pfx.count)
-    if (n == 0 || !(xafDiscValidPrefixCharsP(pfx, 0, n) != nil)) {
+    if (n == 0 || !((xafDiscValidPrefixCharsP(pfx, 0, n)) != nil)) {
         return nil
     } else {
         let sample = pfx + "1"
@@ -200,7 +200,7 @@ func xafDiscAlphaParams(_ pitems: Any?, _ rmap: Any?, _ used: Any?, _ gcnt: Any?
     } else {
         let pn = xafItemNode(pitems.0)
         let nm = xafParamLhsSym(pn)
-        if ((rmap.index(forKey: "scoped-binders") != nil) && xafDiscFreshBinderP(pn, used) != nil) {
+        if ((rmap.index(forKey: "scoped-binders") != nil) && (xafDiscFreshBinderP(pn, used)) != nil) {
             let gs = "v" + String(gcnt) + "#"
             return xafDiscAlphaParams(
                 pitems.1,
@@ -283,7 +283,7 @@ func xafDiscAlphaLetBnds(_ bitems: Any?, _ outerRmap: Any?, _ curRmap: Any?, _ u
             let rhs = xafItemNode(cadr(bnd[1]))
             let evalRmap = (seqP != nil ? curRmap : outerRmap)
             let (rhs2, u1, g1) = xafDiscAlphaNode(rhs, evalRmap, usedOrig, gcnt)
-            if xafDiscFreshBinderP(lhs, u1) != nil {
+            if (xafDiscFreshBinderP(lhs, u1)) != nil {
                 let sym = lhs[2]
                 let gs = "v" + String(g1) + "#"
                 let lhs2 = ["atom", gs, gs, -1, -1, -1, true]
@@ -511,7 +511,7 @@ func xafDiscPrepLetBnds(_ bitems: Any?, _ evalBound: Any?, _ curBound: Any?, _ s
             let lhsIt = bnd[1].0
             let rhsNd = xafItemNode(cadr(bnd[1]))
             let nm = xafBndLhsSym(bnd)
-            let tag = (xafLhsIsUniqP(xafItemNode(lhsIt), curBound) != nil ? "uniq" : true)
+            let tag = ((xafLhsIsUniqP(xafItemNode(lhsIt), curBound)) != nil ? "uniq" : true)
             let eb = (seqP != nil ? curBound : evalBound)
             let nb = (nm == nil ? curBound : curBound.merging([nm: tag]) { _, new in new })
             return xafDiscPrepLetBnds(bitems.1, evalBound, nb, seqP, ((rhsNd, eb), acc))
@@ -635,8 +635,8 @@ func xafDiscSkipFormP(_ hn: Any?, _ bound: Any?) -> Any? {
         hn == "def-" ||
         hn == "defun-local" ||
         (xafTraitImplHeadP(hn) != nil && bound[hn] == nil) ||
-        xafIsUserMacP(hn, bound) != nil ||
-        xafIsT1ActiveHeadP(hn, bound) != nil)
+        (xafIsUserMacP(hn, bound)) != nil ||
+        (xafIsT1ActiveHeadP(hn, bound)) != nil)
 }
 
 /// Explicit-stack DFS over expressions inside a file.
@@ -672,7 +672,7 @@ func xafDiscWalkLoop(_ stk: Any?, _ fileIdx: Any?, _ fnHasCmts: Any?, _ fileHasI
                 } else {
                     let hd = xafItemNode(items.0)
                     let hn = xafSymLow(hd)
-                    if xafDiscSkipFormP(hn, bound) != nil {
+                    if (xafDiscSkipFormP(hn, bound)) != nil {
                         return xafDiscWalkLoop(rem, fileIdx, fnHasCmts, fileHasInt, seq, sitesRev, outMap)
                     } else {
                         let inId = seq + 1
@@ -791,7 +791,7 @@ func xafDiscCollectTopForms(_ items: Any?, _ bound: Any?, _ fctx: Any?, _ mmods:
                 )
             } else if (xafDefunHeadP(hn) != nil &&
                 xafListLen(xs) >= 4 &&
-                xafParamSpecNodeP(xafItemNode(nth(2, xs))) != nil) {
+                (xafParamSpecNodeP(xafItemNode(nth(2, xs)))) != nil) {
                 let hdrNd = xafItemNode(cadr(xs))
                 let pNd = xafItemNode(nth(2, xs))
                 let b1 = (hdrNd[0] == "list" ? bound.merging(["__xaf_fn_tparams__": xafTypeHdrTparams(hdrNd)]) { _, new in new } : bound)
@@ -1053,7 +1053,7 @@ func xafDiscSkelExtra(_ nd: Any?) -> Any? {
 func xafDiscFindEqArg(_ nd: Any?, _ seen: Any?, _ idx: Any?) -> Any? {
     if seen == nil {
         return -1
-    } else if xafNodeStructEq(nd, seen.0) != nil {
+    } else if (xafNodeStructEq(nd, seen.0)) != nil {
         return idx
     } else {
         return xafDiscFindEqArg(nd, seen.1, idx + 1)
@@ -1190,7 +1190,7 @@ func xafDiscExactEqList(_ xs: Any?, _ ys: Any?) -> Any? {
         return true
     } else if (xs == nil || ys == nil) {
         return nil
-    } else if xafDiscExactEq(xafItemNode(xs.0), xafItemNode(ys.0)) != nil {
+    } else if (xafDiscExactEq(xafItemNode(xs.0), xafItemNode(ys.0))) != nil {
         return xafDiscExactEqList(xs.1, ys.1)
     } else {
         return nil
@@ -1206,12 +1206,12 @@ func xafDiscExactEq(_ a: Any?, _ b: Any?) -> Any? {
     } else if ka == "atom" {
         return (xafIsSymNode(a) == xafIsSymNode(b) && a[1] == b[1])
     } else if ka == "quote" {
-        return (a[1] == b[1] && xafDiscExactEq(xafItemNode(a[2]), xafItemNode(b[2])) != nil)
+        return (a[1] == b[1] && (xafDiscExactEq(xafItemNode(a[2]), xafItemNode(b[2]))) != nil)
     } else if (ka == "list" || ka == "vec") {
         return xafDiscExactEqList(a[1], b[1])
     } else if ka == "dot" {
-        return (xafDiscExactEqList(a[1], b[1]) != nil &&
-            xafDiscExactEq(xafItemNode(a[2]), xafItemNode(b[2])) != nil)
+        return ((xafDiscExactEqList(a[1], b[1])) != nil &&
+            (xafDiscExactEq(xafItemNode(a[2]), xafItemNode(b[2]))) != nil)
     } else {
         return nil
     }
@@ -1407,7 +1407,7 @@ func xafDiscLggCaseCls(_ acls: Any?, _ bcls: Any?, _ hcnt: Any?, _ acc: Any?) ->
             !(bc[0] == "list") ||
             !(xafListLen(ac[1]) == xafListLen(bc[1])) ||
             ac[1] == nil ||
-            !(xafDiscExactEq(xafItemNode(ac[1].0), xafItemNode(bc[1].0)) != nil)) {
+            !((xafDiscExactEq(xafItemNode(ac[1].0), xafItemNode(bc[1].0))) != nil)) {
             return (nil, nil, hcnt)
         } else {
             let (okb, b2, hc2) = xafDiscLggItems(ac[1].1, bc[1].1, hcnt, nil)
@@ -1436,7 +1436,7 @@ func xafDiscLggPair(_ a: Any?, _ b: Any?, _ hcnt: Any?) -> Any? {
             return (["hole", hcnt], hcnt + 1)
         }
     } else if a[0] == "quote" {
-        if (a[1] == "'" && b[1] == "'" && xafT2QuoteLiteralOkP(a) != nil && xafDiscExactEq(a, b) != nil) {
+        if (a[1] == "'" && b[1] == "'" && xafT2QuoteLiteralOkP(a) != nil && (xafDiscExactEq(a, b)) != nil) {
             return (xafDiscStripSpans(a), hcnt)
         } else {
             return (["hole", hcnt], hcnt + 1)
@@ -1458,7 +1458,7 @@ func xafDiscLggPair(_ a: Any?, _ b: Any?, _ hcnt: Any?) -> Any? {
             } else if ahn == "quote" {
                 if (xafListLen(aitems) == 2 &&
                     xafT2QuoteLiteralOkP(xafItemNode(cadr(aitems))) != nil &&
-                    xafDiscExactEq(a, b) != nil) {
+                    (xafDiscExactEq(a, b)) != nil) {
                     return (xafDiscStripSpans(a), hcnt)
                 } else {
                     return (["hole", hcnt], hcnt + 1)
@@ -1490,10 +1490,10 @@ func xafDiscLggPair(_ a: Any?, _ b: Any?, _ hcnt: Any?) -> Any? {
                 }
             } else if (ahn == "lambda" &&
                 xafListLen(aitems) >= 3 &&
-                xafDiscExactEq(xafItemNode(cadr(aitems)), xafItemNode(cadr(bitems))) != nil) {
+                (xafDiscExactEq(xafItemNode(cadr(aitems)), xafItemNode(cadr(bitems)))) != nil) {
                 let (lhdrA, lbodyA) = xafSkipLambdaHeader(cddr(aitems))
                 let (lhdrB, lbodyB) = xafSkipLambdaHeader(cddr(bitems))
-                if !(xafDiscExactEqList(lhdrA, lhdrB) != nil) {
+                if !((xafDiscExactEqList(lhdrA, lhdrB)) != nil) {
                     return (["hole", hcnt], hcnt + 1)
                 } else {
                     let (okbd, bd2, hc1) = xafDiscLggItems(lbodyA, lbodyB, hcnt, nil)
@@ -1508,7 +1508,7 @@ func xafDiscLggPair(_ a: Any?, _ b: Any?, _ hcnt: Any?) -> Any? {
                 }
             } else if ((ahn == "mv-let" || ahn == "bind") &&
                 xafListLen(aitems) >= 4 &&
-                xafDiscExactEq(xafItemNode(cadr(aitems)), xafItemNode(cadr(bitems))) != nil) {
+                (xafDiscExactEq(xafItemNode(cadr(aitems)), xafItemNode(cadr(bitems)))) != nil) {
                 let (p2, hc1) = xafDiscLggPair(xafItemNode(nth(2, aitems)), xafItemNode(nth(2, bitems)), hcnt)
                 if hc1 > 16 {
                     return (["hole", hcnt], hcnt + 1)
@@ -1686,7 +1686,7 @@ func xafDiscNoteCaptures(_ names: Any?, _ nd: Any?, _ captures: Any?) -> Any? {
         return xafDiscNoteCaptures(
             names.1,
             nd,
-            (((captures.index(forKey: name) != nil) || !(xafMentionsSym(nd, name) != nil)) ? captures : captures.merging([name: true]) { _, new in new })
+            (((captures.index(forKey: name) != nil) || !((xafMentionsSym(nd, name)) != nil)) ? captures : captures.merging([name: true]) { _, new in new })
         )
     }
 }
@@ -1730,7 +1730,7 @@ func xafDiscExtractHoles(_ tnd: Any?, _ nd: Any?, _ gsMap: Any?, _ curB: Any?, _
     if xafDiscIsHoleP(tnd) != nil {
         let next = hmap.merging([tnd[1]: (nd, curB)]) { _, new in new }
         let captures = hmap["captures"]
-        return (true, (xafMentionsAny(nd, gsMap) != nil ? next.merging(["captures": xafDiscNoteCaptures(mapKeys(gsMap), nd, captures)]) { _, new in new } : next))
+        return (true, ((xafMentionsAny(nd, gsMap)) != nil ? next.merging(["captures": xafDiscNoteCaptures(mapKeys(gsMap), nd, captures)]) { _, new in new } : next))
     } else if (tnd[0] == "list" && nd[0] == "list") {
         let tits = tnd[1]
         let nits = nd[1]
@@ -1806,7 +1806,7 @@ func xafDiscUpdatePurity(_ i: Any?, _ hcnt: Any?, _ hmap: Any?, _ fctx: Any?, _ 
     } else {
         let prev = pmap[i]
         let ent = hmap[i]
-        let keep = (prev != nil && xafExprPureP(ent.0, ent.1, fctx) != nil)
+        let keep = (prev != nil && (xafExprPureP(ent.0, ent.1, fctx)) != nil)
         return xafDiscUpdatePurity(i + 1, hcnt, hmap, fctx, pmap.merging([i: keep]) { _, new in new })
     }
 }
@@ -1826,7 +1826,7 @@ func xafDiscInitPairsInner(_ i: Any?, _ j: Any?, _ hcnt: Any?, _ hmap: Any?, _ p
     if j >= hcnt {
         return acc
     } else {
-        let ok = (pmap[i] != nil && pmap[j] != nil && xafDiscExactEq(hmap[i].0, hmap[j].0) != nil)
+        let ok = (pmap[i] != nil && pmap[j] != nil && (xafDiscExactEq(hmap[i].0, hmap[j].0)) != nil)
         return xafDiscInitPairsInner(i, j + 1, hcnt, hmap, pmap, (ok != nil ? ((i, j), acc) : acc))
     }
 }
@@ -1854,7 +1854,7 @@ func xafDiscFilterPairs(_ pairs: Any?, _ hmap: Any?, _ pmap: Any?, _ acc: Any?) 
         let pr = pairs.0
         let h1 = pr.0
         let h2 = pr.1
-        let keep = (pmap[h1] != nil && pmap[h2] != nil && xafDiscExactEq(hmap[h1].0, hmap[h2].0) != nil)
+        let keep = (pmap[h1] != nil && pmap[h2] != nil && (xafDiscExactEq(hmap[h1].0, hmap[h2].0)) != nil)
         return xafDiscFilterPairs(pairs.1, hmap, pmap, (keep != nil ? (pr, acc) : acc))
     }
 }
@@ -2108,7 +2108,7 @@ func xafDiscValidateCand(_ params: Any?, _ tmpl: Any?) -> Any? {
         let pset = xafDiscMakePset(params, [:])
         let fctx0 = [[:], nil, [:], [:], nil, [:], [:], nil, [:]]
         let (okt, used) = xafT2ValidateTmpl(tmpl, pset, nil, [:], fctx0)
-        return (okt != nil && xafT2AllParamsUsedP(params, used) != nil)
+        return (okt != nil && (xafT2AllParamsUsedP(params, used)) != nil)
     }
 }
 
@@ -2254,8 +2254,8 @@ func xafDiscChildMatchP(_ flt: Any?, _ nc: Any?) -> Any? {
 /// Apply child-1 and child-2 structural pre-filters to reject non-matching macro sites before running the full Tier 2 matcher.
 func xafDiscNodeFltOk(_ f1: Any?, _ f2: Any?, _ nd: Any?) -> Any? {
     let its = nd[1]
-    return ((f1 == nil || xafDiscChildMatchP(f1, xafItemNode(cadr(its))) != nil) &&
-        (f2 == nil || xafDiscChildMatchP(f2, xafItemNode(nth(2, its))) != nil))
+    return ((f1 == nil || (xafDiscChildMatchP(f1, xafItemNode(cadr(its)))) != nil) &&
+        (f2 == nil || (xafDiscChildMatchP(f2, xafItemNode(nth(2, its)))) != nil))
 }
 
 /// Count non-overlapping Tier 2 foldable matches and exact AST node savings across candidate sites.
@@ -2274,8 +2274,8 @@ func xafDiscCountMatchesLoop(_ spec: Any?, _ fsyms: Any?, _ f1: Any?, _ f2: Any?
         let fctx = s[5]
         let sk = (fidx == curFile ? skipUntil : -1)
         if (inId <= sk ||
-            !(xafDiscNodeFltOk(f1, f2, nd) != nil) ||
-            xafDiscCapturesBoundP(fsyms, bound) != nil) {
+            !((xafDiscNodeFltOk(f1, f2, nd)) != nil) ||
+            (xafDiscCapturesBoundP(fsyms, bound)) != nil) {
             return xafDiscCountMatchesLoop(
                 spec,
                 fsyms,
@@ -2360,7 +2360,7 @@ func xafDiscCountMatches(_ params: Any?, _ tmpl: Any?, _ siteIdx: Any?, _ minNee
 
 /// Validate, deduplicate, and score a candidate template by MDL net node gain (`savings - def_overhead`).
 func xafDiscScoreTemplate(_ params: Any?, _ tmpl: Any?, _ siteIdx: Any?, _ minGain: Any?, _ scopedP: Any?, _ seen: Any?, _ cands: Any?) -> Any? {
-    if !(xafDiscValidateCand(params, tmpl) != nil) {
+    if !((xafDiscValidateCand(params, tmpl)) != nil) {
         return (seen, cands)
     } else {
         let canon = xafDiscCanonStr(tmpl)
@@ -2526,7 +2526,7 @@ func xafDiscMergeLoop<A>(_ xs: [A], _ ys: [A], _ cmp: XafCmp<A>, _ acc: [A]) -> 
         return xafRevAppend(acc, ys)
     } else if ys == nil {
         return xafRevAppend(acc, xs)
-    } else if cmp(xs.0, ys.0) != nil {
+    } else if (cmp(xs.0, ys.0)) != nil {
         return xafDiscMergeLoop(xs.1, ys, cmp, (xs.0, acc))
     } else {
         return xafDiscMergeLoop(xs, ys.1, cmp, (ys.0, acc))

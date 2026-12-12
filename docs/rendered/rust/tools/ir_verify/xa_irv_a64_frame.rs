@@ -1428,7 +1428,7 @@ pub fn xav_a64_inst_policy_err(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSe
             ""
         }
     } else if __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("msr-sysreg") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("wfi") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") || __xar_case_k == sym("tlbi-aside1is") || __xar_case_k == sym("tlbi-vae1is") || __xar_case_k == sym("msr-daifset") || __xar_case_k == sym("msr-daifclr") {
-        let allow_priv = ((ctx.len() > 11) && (!(al_at(ctx, 11)).is_none()));
+        let allow_priv = ((ctx.len() > 11) && (!((al_at(ctx, 11)).is_none())));
         if (al_truthy(&(strict_p)) &&
             ((!al_truthy(&(allow_priv))) || (!al_truthy(&(xav_a64_fs_priv_op_p(op)))))) {
             concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction under --strict-unpriv: ", op.to_string())
@@ -2262,8 +2262,8 @@ pub fn xav_a64_dead_spill_p(ins: Vec<Val>, st: Vec<Val>) -> bool {
                         if (!((xav_a64_dead_m(al_at(st, 31)) & xav_bit(r)) == 0)) {
                             if (!((al_at(st, 16) & xav_bit(r)) == 0)) {
                                 if (((al_at(st, 17) | (al_at(st, 18) | al_at(st, 19))) & xav_bit(r)) == 0) {
-                                    if (!(al_at(st, 14)).contains_key(r)) {
-                                        if (!(al_at(st, 15)).contains_key(r)) {
+                                    if (!((al_at(st, 14)).contains_key(r))) {
+                                        if (!((al_at(st, 15)).contains_key(r))) {
                                             if al_truthy(&(fixnump(xav_i2(ins)))) {
                                                 if al_truthy(&(fixnump(xav_i3(ins)))) {
                                                     {

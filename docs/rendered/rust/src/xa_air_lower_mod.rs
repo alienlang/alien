@@ -290,7 +290,7 @@ pub fn xa_air_l_cmod_struct_guard_nonopt(var_sym: Val, pt: Val, cmod: Val) -> Va
                     vec![sym("__xa_b_eq"), vec![sym("__xa_b_vec-ref"), var_sym, 0], vec![sym("quote"), tsym]]
                 ]
             }
-        } else if ((!(xa_typ_data_rec(pt, cmod)).is_none()) ||
+        } else if ((!((xa_typ_data_rec(pt, cmod)).is_none())) ||
             ((pt.len() >= 4) &&
                 ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:"))) {
             let dpt = if ((pt.len() >= 4) &&
@@ -493,7 +493,7 @@ pub fn xa_air_l_cmod_has_struct_param_p(ptypes: Val, cmod: Val) -> Val {
         None
     } else {
         let pt = head(ptypes);
-        if (!(xa_air_l_cmod_struct_guard_expr(sym("p"), pt, cmod)).is_none()) {
+        if (!((xa_air_l_cmod_struct_guard_expr(sym("p"), pt, cmod)).is_none())) {
             true
         } else {
             xa_air_l_cmod_has_struct_param_p(tail(ptypes), cmod)
@@ -766,7 +766,7 @@ pub fn xa_air_l_cmod_struct_ret_guard_nonopt(pt: Val, cmod: Val) -> Val {
             } else {
                 vec![sym("struct"), nf, tsym]
             }
-        } else if ((!(xa_typ_data_rec(pt, cmod)).is_none()) ||
+        } else if ((!((xa_typ_data_rec(pt, cmod)).is_none())) ||
             ((pt.len() >= 4) &&
                 ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:"))) {
             let dpt = if ((pt.len() >= 4) &&
@@ -852,7 +852,7 @@ pub fn xa_air_l_cmod_struct_ret_guard(pt: Val, cmod: Val) -> Val {
 /// guard widens to plain `sym` (`(? sym)` when nullable), the guard such a body got before Wave-T12, so a tail call
 /// to a differently typed callee keeps its constant-space `rt_tail_guard` form. A declared return keeps its exact type.
 pub fn xa_air_l_cmod_guard_ret_type(fname: Val, rtype: Val, cmod: Val) -> Val {
-    if (!(xa_cmod_declared_retcnt(fname, cmod)).is_none()) {
+    if (!((xa_cmod_declared_retcnt(fname, cmod)).is_none())) {
         rtype
     } else if al_truthy(&(xa_sym_lit_p(rtype))) {
         "sym"
@@ -1987,14 +1987,14 @@ pub fn xa_air_l_cw_refine_atom(tst: Val, env: Val, ctx: Val) -> Val {
         al_truthy(&(xa_air_proper_list_p(tst))) &&
         (xa_list_len(tst) == 4) &&
         symbolp(nth(1, tst)) &&
-        (!(nth(1, tst)).is_none()) &&
+        (!((nth(1, tst)).is_none())) &&
         (!(al_eq(nth(1, tst), true))) &&
         numberp(nth(2, tst)) &&
         (!(f64p(nth(2, tst)))) &&
         al_truthy(&(xa_air_l_fixnum_fits(nth(2, tst)))) &&
         (nth(2, tst) >= 1) &&
         symbolp(xa_air_l_unwrap_tag_sym(nth(3, tst))) &&
-        (!(xa_air_l_unwrap_tag_sym(nth(3, tst))).is_none())) {
+        (!((xa_air_l_unwrap_tag_sym(nth(3, tst))).is_none()))) {
         cons(
             xa_air_l_cw_narrow(nth(1, tst), vec![
                 sym("s"),
@@ -2013,7 +2013,7 @@ pub fn xa_air_l_cw_refine_atom(tst: Val, env: Val, ctx: Val) -> Val {
         al_truthy(&(xa_air_proper_list_p(tst))) &&
         (xa_list_len(tst) == 2) &&
         symbolp(nth(1, tst)) &&
-        (!(nth(1, tst)).is_none()) &&
+        (!((nth(1, tst)).is_none())) &&
         (!(al_eq(nth(1, tst), true)))) {
         cons(xa_air_l_cw_narrow(nth(1, tst), "vec", env), env)
     } else if (symbolp(tst) && (!tst.is_none()) && (!(al_eq(tst, true)))) {
@@ -2031,7 +2031,7 @@ pub fn xa_air_l_cw_refine_atom(tst: Val, env: Val, ctx: Val) -> Val {
         pairp(tail(tst)) &&
         tail(tail(tst)).is_none() &&
         symbolp(nth(1, tst)) &&
-        (!(nth(1, tst)).is_none()) &&
+        (!((nth(1, tst)).is_none())) &&
         (!(al_eq(nth(1, tst), true)))) {
         let bn = xa_air_l_cw_bi_head(head(tst), env, ctx);
         let k = (if bn.is_none() { None } else { xa_air_l_pred_kind(bn) });
@@ -2269,7 +2269,7 @@ pub fn xa_air_l_cw_ev_call(hd: Val, args: Val, argc: Val, env: Val, ks: Val, vs:
         let is_al = (if (c0 == 95) { xa_bi_alias_p(hn) } else { None });
         if ((al_eq(hd, sym("vec")) || (al_truthy(&(is_al)) && al_eq(hd, sym("__xa_b_vec")))) &&
             (al_truthy(&(is_al)) || (!(al_truthy(&(xa_sb_has_p(hn, ctx[1])))))) &&
-            (!(xa_air_l_cw_vec_lit_kind(args, argc)).is_none())) {
+            (!((xa_air_l_cw_vec_lit_kind(args, argc)).is_none()))) {
             xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, xa_air_l_cw_vec_lit_kind(args, argc)], ks)), vs, ctx)
         } else if al_truthy(&(is_al)) {
             xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(xa_rec_cw_bi_frame(xa_bi_name(hn), args, argc), ks)), vs, ctx)
@@ -2762,7 +2762,7 @@ pub fn xa_air_l_cw_infer_defs(defs: Val, sqs: Val, dm: Val, acc: Val) -> Val {
         let d = head(defs);
         let rg = nth(7, d);
         let list_rg = (pairp(rg) && (tail(rg).is_none() && (head(rg) == "list")));
-        if ((!(nth(5, d)).is_none()) ||
+        if ((!((nth(5, d)).is_none())) ||
             (pairp(rg) && (!al_truthy(&(list_rg)))) ||
             (!(stringp(nth(0, d)))) ||
             al_truthy(&(xa_sb_has_p(nth(0, d), dm)))) {

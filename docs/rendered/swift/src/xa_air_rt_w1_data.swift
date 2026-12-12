@@ -422,7 +422,7 @@ func xaAirRtW1dLut256Rev(_ i: Any?, _ vals: Any?, _ acc: Any?) -> Any? {
     if i < 0 {
         return acc
     } else {
-        let v = (xaAirRtW1dInListP(i, vals) != nil ? 1 : 0)
+        let v = ((xaAirRtW1dInListP(i, vals)) != nil ? 1 : 0)
         return xaAirRtW1dLut256Rev(i - 1, vals, (v, acc))
     }
 }
@@ -2579,7 +2579,7 @@ func xaAirRtW1dA64Shared() -> Any? {
 /// unless every name matched exactly one routine, so a rename cannot leave a kernel on its portable stub.
 func xaAirRtW1dShareX64Arms(_ names: Any?, _ forms: Any?, _ acc: Any?) -> Any? {
     if forms == nil {
-        if xaAirRtW1dAllOnceP(names, acc) != nil {
+        if (xaAirRtW1dAllOnceP(names, acc)) != nil {
             return reverse(acc)
         } else {
             fatalError("xa-air-rt-w1d: a shared x86-64 kernel name matches no routine or several")
@@ -2589,7 +2589,7 @@ func xaAirRtW1dShareX64Arms(_ names: Any?, _ forms: Any?, _ acc: Any?) -> Any? {
         return xaAirRtW1dShareX64Arms(
             names,
             forms.1,
-            ((xaAirRtW1dInListP(nth(1, f), names) != nil ? xaAirRtW1dAddA64Arm(f) : f), acc)
+            (((xaAirRtW1dInListP(nth(1, f), names)) != nil ? xaAirRtW1dAddA64Arm(f) : f), acc)
         )
     }
 }
@@ -2633,7 +2633,7 @@ func xaAirRtW1dAddA64Arm(_ f: Any?) -> Any? {
     if !(pairp(x86) &&
         x86.0 == "x86-64" &&
         xaListLen(f) == 7 &&
-        !(xaAirRtW1dHasArmP(impl.1, "aarch64") != nil)) {
+        !((xaAirRtW1dHasArmP(impl.1, "aarch64")) != nil)) {
         fatalError("xa-air-rt-w1d: cannot share the x86-64 arm of " + String(nth(1, f)))
     } else {
         return [

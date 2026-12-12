@@ -19,7 +19,7 @@ func xalEmitRaw(_ codeRev: XalStrlist, _ curLen: Int64, _ b: String) -> Any? {
 /// Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
 func xalSelfTestBuildObj2() -> [Any] {
     return xalBinds(
-        (c1(r1, l1))(xalEmitRip(nil, nil, 0, xalBytesOf([72, 141, 5]), "xg_const_val"))(
+        ((c1(r1, l1))(xalEmitRip(nil, nil, 0, xalBytesOf([72, 141, 5]), "xg_const_val")))(
             c2(l2)(xalEmitRaw(c1, l1, xalBytesOf([72, 199, 0, 10, 0, 0, 0]))),
             (c3(r3, l3))(xalEmitRip(c2, r1, l2, xalBytesOf([72, 141, 5]), "xm_mut_accum")),
             c4(l4)(xalEmitRaw(c3, l3, xalBytesOf([72, 199, 0, 2, 0, 0, 0, 195])))
@@ -29,7 +29,7 @@ func xalSelfTestBuildObj2() -> [Any] {
             let c5 = (pad > 0 ? (xalNops(pad), c4) : c4)
             let fnOff = l4 + pad
             return xalBinds(
-                (c6(r6, l6))(xalEmitRip(c5, r3, fnOff, xalBytesOf([72, 141, 53]), "obj2_glob_bounds"))(
+                ((c6(r6, l6))(xalEmitRip(c5, r3, fnOff, xalBytesOf([72, 141, 53]), "obj2_glob_bounds")))(
                     c7(l7)(xalEmitRaw(c6, l6, xalBytesOf([72, 139, 6, 72, 59, 70, 8, 116, 6, 184, 91, 0, 0, 0, 195]))),
                     (c8(r8, l8))(xalEmitRip(c7, r6, l7, xalBytesOf([72, 141, 21]), "xg_const_val")),
                     c9(l9)(
@@ -160,7 +160,7 @@ private func xalStSigsReader() -> String? {
         return "Self-test failed: xal-format-externs did not neutralize symbol injection"
     } else if !(((xalScanSigs("(def f (xs) `(1 ,@xs))\n"))[3]).index(forKey: "xa-std-proper-list-p") != nil) {
         return "Self-test failed: ,@ splice scanner missed xa-std-proper-list-p ref"
-    } else if !(xalIsIntSlice("99999999999999999999", 0, 20) != nil) {
+    } else if !((xalIsIntSlice("99999999999999999999", 0, 20)) != nil) {
         return "Self-test failed: BigInt token should scan as integer"
     } else {
         return nil
@@ -400,8 +400,8 @@ private func xalStSigsEffects() -> String? {
         !(xalCchkMaskValidP(66048) != nil) ||
         !(xalCchkMaskValidP(66559) != nil) ||
         xalCchkMaskValidP(66560) != nil ||
-        !(xalUnitMayHaveIfaceP("(extern-c c-h \"hypot\" ((x f64)) -> f64)\n") != nil) ||
-        !(xalUnitMayHaveIfaceP("(export-c \"my_fn\" my-fn ((x i64)) -> i64)\n") != nil)) {
+        !((xalUnitMayHaveIfaceP("(extern-c c-h \"hypot\" ((x f64)) -> f64)\n")) != nil) ||
+        !((xalUnitMayHaveIfaceP("(export-c \"my_fn\" my-fn ((x i64)) -> i64)\n")) != nil)) {
         return "Self-test failed: effect cap cmask scan, !ffi bit 9, hash invalidation, or XSG8 cap round-trip"
     } else {
         return nil
@@ -513,11 +513,11 @@ func xalRunSelfTestXif() -> Any? {
     }()) {
         return "Self-test failed: xal-xif-sig-items did not escape quote in name"
     } else if !(xalErrOf(xalXifParse("XIF0\n")) != nil &&
-        xalErrOf(xalXifParse("XIF1\nS broken\n")) != nil &&
-        xalErrOf(xalXifParse("XIF1\nS f 1 (def g (x) nil)\n")) != nil &&
-        xalErrOf(xalXifParse("XIF1\nS f 1 (def f (x) nil) (def h () nil)\n")) != nil &&
-        xalErrOf(xalXifParse("XIF1\nM (def bogus () 1)\n")) != nil &&
-        xalErrOf(xalXifParse("XIF1\nT bad\\q\n")) != nil) {
+        (xalErrOf(xalXifParse("XIF1\nS broken\n"))) != nil &&
+        (xalErrOf(xalXifParse("XIF1\nS f 1 (def g (x) nil)\n"))) != nil &&
+        (xalErrOf(xalXifParse("XIF1\nS f 1 (def f (x) nil) (def h () nil)\n"))) != nil &&
+        (xalErrOf(xalXifParse("XIF1\nM (def bogus () 1)\n"))) != nil &&
+        (xalErrOf(xalXifParse("XIF1\nT bad\\q\n"))) != nil) {
         return "Self-test failed: malformed interface accepted"
     } else {
         return xalBinds(
@@ -551,33 +551,33 @@ func xalRunSelfTestXif() -> Any? {
 /// or `:opt` plus one type per field, no duplicate keys, `&open [r]` last, nested records too), and the
 /// `(__xa_xif_feat "t15")` marker validates and is never treated as a duplicate across units.
 func xalRunSelfTestT15Records() -> Any? {
-    if !(xalXifValidStubP(
+    if !((xalXifValidStubP(
         "f",
         "(def f ((c (record (:host str) (:t :opt i64) &open))) -> (record (:x result)) nil)"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: xal-xif-valid-stub-p rejected a well-formed record stub"
-    } else if !(xalXifValidStubP("g", "(def (g r) ((c (!record (:a (record (:b i64))) &open r))) -> i64 nil)") != nil) {
+    } else if !((xalXifValidStubP("g", "(def (g r) ((c (!record (:a (record (:b i64))) &open r))) -> i64 nil)")) != nil) {
         return "Self-test failed: xal-xif-valid-stub-p rejected a row-polymorphic nested record stub"
-    } else if !(xalXifValidStubP("f", "(def f ((record i64)) -> i64 nil)") != nil &&
-        xalXifValidStubP("g", "(def g (record x) -> i64 nil)") != nil) {
+    } else if !((xalXifValidStubP("f", "(def f ((record i64)) -> i64 nil)")) != nil &&
+        (xalXifValidStubP("g", "(def g (record x) -> i64 nil)")) != nil) {
         return "Self-test failed: xal-xif-valid-stub-p read a parameter named record as a record type"
-    } else if xalXifValidStubP("f", "(def f ((c (record (:a i64) &open t))) -> i64 nil)") != nil {
+    } else if (xalXifValidStubP("f", "(def f ((c (record (:a i64) &open t))) -> i64 nil)")) != nil {
         return "Self-test failed: xal-xif-valid-stub-p accepted t as a row variable"
-    } else if xalXifValidStubP("f", "(def f ((c (record (:k)))) -> i64 nil)") != nil {
+    } else if (xalXifValidStubP("f", "(def f ((c (record (:k)))) -> i64 nil)")) != nil {
         return "Self-test failed: xal-xif-valid-stub-p accepted the malformed record field (:k)"
-    } else if xalXifValidStubP("f", "(def f ((c (record (:k i64) (:k str)))) -> i64 nil)") != nil {
+    } else if (xalXifValidStubP("f", "(def f ((c (record (:k i64) (:k str)))) -> i64 nil)")) != nil {
         return "Self-test failed: xal-xif-valid-stub-p accepted a duplicate record key"
-    } else if xalXifValidStubP("f", "(def f ((c (record &open (:k i64)))) -> i64 nil)") != nil {
+    } else if (xalXifValidStubP("f", "(def f ((c (record &open (:k i64)))) -> i64 nil)")) != nil {
         return "Self-test failed: xal-xif-valid-stub-p accepted a misplaced &open"
-    } else if xalXifValidStubP("f", "(def f ((c (record (k i64)))) -> i64 nil)") != nil {
+    } else if (xalXifValidStubP("f", "(def f ((c (record (k i64)))) -> i64 nil)")) != nil {
         return "Self-test failed: xal-xif-valid-stub-p accepted a non-keyword record key"
-    } else if xalXifValidStubP("f", "(def f ((c (list (record (:a (record (:b :maybe i64))))))) -> i64 nil)") != nil {
+    } else if (xalXifValidStubP("f", "(def f ((c (list (record (:a (record (:b :maybe i64))))))) -> i64 nil)")) != nil {
         return "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record"
-    } else if !(xalXifValidMetaP("(__xa_xif_feat \"t15\")") != nil) {
+    } else if !((xalXifValidMetaP("(__xa_xif_feat \"t15\")")) != nil) {
         return "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker"
-    } else if !(xalXifValidMetaP("(__xa_xif_feat \"t18\")") != nil) {
+    } else if !((xalXifValidMetaP("(__xa_xif_feat \"t18\")")) != nil) {
         return "Self-test failed: xal-xif-valid-meta-p rejected the t18 feature marker"
-    } else if xalXifValidMetaP("(__xa_xif_feat \"t99\")") != nil {
+    } else if (xalXifValidMetaP("(__xa_xif_feat \"t99\")")) != nil {
         return "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker"
     } else if (xalXifMetaDupKey("(__xa_xif_feat \"t15\")")) != nil {
         return "Self-test failed: the t15 feature marker got a duplicate-detection key"
@@ -608,13 +608,13 @@ func xalRunSelfTestT7Types() -> Any? {
     let sigMod = xalScanSigs("(module em (export om) (def (om a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) (!io !e) o))\n")
     let dhT1 = xalScanSigs(srcType1)[7]
     let dhT2 = xalScanSigs(srcType2)[7]
-    if !(xalXifValidStubP("option-map", stubOpt) != nil) {
+    if !((xalXifValidStubP("option-map", stubOpt)) != nil) {
         return "Self-test failed: xal-xif-valid-stub-p rejected effect-poly option-map stub"
-    } else if !(xalXifValidStubP("t7-fn", stubT7) != nil) {
+    } else if !((xalXifValidStubP("t7-fn", stubT7)) != nil) {
         return "Self-test failed: xal-xif-valid-stub-p rejected T7 (?/tuple/future/!e) stub"
-    } else if xalXifValidStubP("bad-fn", stubBadHdr) != nil {
+    } else if (xalXifValidStubP("bad-fn", stubBadHdr)) != nil {
         return "Self-test failed: xal-xif-valid-stub-p accepted non-symbol generic header"
-    } else if xalXifValidStubP("bad-dot", "(def (bad-dot a) (x) nil . tail)") != nil {
+    } else if (xalXifValidStubP("bad-dot", "(def (bad-dot a) (x) nil . tail)")) != nil {
         return "Self-test failed: xal-xif-valid-stub-p accepted improper stub list"
     } else if !(sigEff[0]["option-map"] == 2 &&
         !(sigEff[9].index(forKey: "option-map") != nil) &&
@@ -631,12 +631,12 @@ func xalRunSelfTestT7Types() -> Any? {
     } else if !(xalUnitMayHaveIfaceP(srcEff1) != nil &&
         xalUnitMayHaveIfaceP(srcT7a) != nil &&
         xalUnitMayHaveIfaceP(srcType1) != nil &&
-        xalUnitMayHaveIfaceP("(def f (x) !io (print x))\n") != nil &&
-        xalUnitMayHaveIfaceP("(def f (x) (!io !net) (print x))\n") != nil &&
-        xalUnitMayHaveIfaceP("(def f (x) (|!io|) (print x))\n") != nil &&
-        xalUnitMayHaveIfaceP("(def f (x) (\\!io) (print x))\n") != nil &&
-        xalUnitMayHaveIfaceP("(def f (x) (|!io| !net) (print x))\n") != nil &&
-        !(xalUnitMayHaveIfaceP("(def plain (x) (+ x 1))\n") != nil)) {
+        (xalUnitMayHaveIfaceP("(def f (x) !io (print x))\n")) != nil &&
+        (xalUnitMayHaveIfaceP("(def f (x) (!io !net) (print x))\n")) != nil &&
+        (xalUnitMayHaveIfaceP("(def f (x) (|!io|) (print x))\n")) != nil &&
+        (xalUnitMayHaveIfaceP("(def f (x) (\\!io) (print x))\n")) != nil &&
+        (xalUnitMayHaveIfaceP("(def f (x) (|!io| !net) (print x))\n")) != nil &&
+        !((xalUnitMayHaveIfaceP("(def plain (x) (+ x 1))\n")) != nil)) {
         return "Self-test failed: xal-unit-may-have-iface-p regression on T7 forms"
     } else {
         return xalBinds(
@@ -704,8 +704,8 @@ func xalRunSelfTestT7MultiUnitEff() -> Any? {
     let cmU0Ioe = xalUnpackU64Map(sumU0Ioe[9])
     let (recU0, perr) = xalXifParse(xifU0Txt)
     if (perr != nil ||
-        !(xalXifValidStubP("apply-e", stubAe) != nil) ||
-        !(xalXifValidStubP("apply-e", stubAeIo) != nil)) {
+        !((xalXifValidStubP("apply-e", stubAe)) != nil) ||
+        !((xalXifValidStubP("apply-e", stubAeIo)) != nil)) {
         return "Self-test failed: XIF1 rejected apply-e effect-poly stub"
     } else {
         let imap = ([:].merging([0: recU0]) { _, new in new }).merging([1: [nil, nil, nil]]) { _, new in new }
@@ -797,10 +797,10 @@ func xalRunSelfTestW8Fixes() -> Any? {
                 return "Self-test failed: xal-check-one-cap did not reject unvalidated CAP_CHECKED bits"
             } else if eXao1Hi == nil {
                 return "Self-test failed: xal-parse-xao1 did not reject high-bit CAP_CHECKED"
-            } else if (!(xalValidateCchkBin(binOk, 0, Int64(binOk.count)) != nil) ||
-                xalValidateCchkBin(binHi17, 0, Int64(binHi17.count)) != nil ||
-                xalValidateCchkBin(binHi63, 0, Int64(binHi63.count)) != nil ||
-                xalValidateCchkBin(binShort, 0, Int64(binShort.count)) != nil) {
+            } else if (!((xalValidateCchkBin(binOk, 0, Int64(binOk.count))) != nil) ||
+                (xalValidateCchkBin(binHi17, 0, Int64(binHi17.count))) != nil ||
+                (xalValidateCchkBin(binHi63, 0, Int64(binHi63.count))) != nil ||
+                (xalValidateCchkBin(binShort, 0, Int64(binShort.count))) != nil) {
                 return "Self-test failed: xal-validate-cchk-bin did not reject high-bit, u64-hi, or truncated CAP_CHECKED"
             } else if (keyV8 == keyV7 || keyV8 == keyStrict || keyV8 == keyNotc || keyStrict == keyNotc) {
                 return "Self-test failed: private-xao-v8 cache key did not invalidate v7 or isolate tc-mode"
@@ -845,10 +845,10 @@ func xalRunSelfTestT9aTypes() -> Any? {
     let (rec, perr) = xalXifParse(xifTxt)
     if perr != nil {
         return "Self-test failed: T9A interface parse: " + perr
-    } else if !(xalXifValidStubP("rest-sum", stubRest) != nil &&
-        xalXifValidStubP("bare-rest", stubBare) != nil &&
-        xalXifValidStubP("ping", stubPid) != nil &&
-        xalXifValidStubP("pick", stubUnion) != nil &&
+    } else if !((xalXifValidStubP("rest-sum", stubRest)) != nil &&
+        (xalXifValidStubP("bare-rest", stubBare)) != nil &&
+        (xalXifValidStubP("ping", stubPid)) != nil &&
+        (xalXifValidStubP("pick", stubUnion)) != nil &&
         xalXifValidMetaP(metaUnion) != nil) {
         return "Self-test failed: XIF1 rejected a T9A typed &rest / bare &rest / (pid M) / (or ...) stub"
     } else if !(xalListLen(rec[2]) == 3 &&
@@ -923,9 +923,9 @@ func xalRunSelfTestT9bTypes() -> Any? {
     let (rec, perr) = xalXifParse(xifTxt)
     if perr != nil {
         return "Self-test failed: T9B interface parse: " + perr
-    } else if !(xalXifValidStubP("route", stubEff) != nil &&
-        xalXifValidStubP("lanes", stubVecn) != nil &&
-        xalXifValidStubP("mut", stubUvecn) != nil &&
+    } else if !((xalXifValidStubP("route", stubEff)) != nil &&
+        (xalXifValidStubP("lanes", stubVecn)) != nil &&
+        (xalXifValidStubP("mut", stubUvecn)) != nil &&
         xalXifValidMetaP(metaEff) != nil &&
         xalXifValidMetaP(metaStruct) != nil) {
         return "Self-test failed: XIF1 rejected a T9B effect-parameterized / length-indexed stub or meta"
@@ -1005,7 +1005,7 @@ func xalRunSelfTestT9cTypes() -> Any? {
         return "Self-test failed: T9C interface parse: " + perr
     } else if !(xalXifValidMetaP(metaTrait) != nil &&
         xalXifValidMetaP(metaImplI64) != nil &&
-        xalXifValidStubP("max-of", stubCon) != nil) {
+        (xalXifValidStubP("max-of", stubCon)) != nil) {
         return "Self-test failed: XIF1 rejected a T9C trait/impl meta or trait-constrained generic stub"
     } else if (xalXifValidMetaP(metaTraitBad) != nil ||
         xalXifValidMetaP(metaImplBad) != nil ||
@@ -1014,7 +1014,7 @@ func xalRunSelfTestT9cTypes() -> Any? {
         xalXifValidMetaP(metaTraitNoret) != nil ||
         xalXifValidMetaP(metaImplDotted) != nil) {
         return "Self-test failed: XIF1 accepted a malformed T9C trait/impl meta"
-    } else if xalXifValidStubP("max-of", stubBad) != nil {
+    } else if (xalXifValidStubP("max-of", stubBad)) != nil {
         return "Self-test failed: XIF1 accepted a constrained generic header with a non-symbol constraint entry"
     } else if !(xalXifValidMetaP(metaTraitCtr) != nil) {
         return "Self-test failed: XIF1 rejected a T9C trait meta carrying method contracts"
@@ -1134,7 +1134,7 @@ func xalRunSelfTestT11Types() -> Any? {
     let (rec, perr) = xalXifParse(xifT11)
     if perr != nil {
         return "Self-test failed: T11 interface parse: " + perr
-    } else if !(xalXifValidStubP("t11-f", stubInt) != nil && xalXifValidStubP("t11-g", stubIntOr) != nil) {
+    } else if !((xalXifValidStubP("t11-f", stubInt)) != nil && (xalXifValidStubP("t11-g", stubIntOr)) != nil) {
         return "Self-test failed: XIF1 rejected an int/num stub"
     } else if !(xalXifValidMetaP(metaSuper) != nil) {
         return "Self-test failed: XIF1 rejected a T11 trait meta with a :super slot or a default-method marker"
@@ -1253,14 +1253,14 @@ func xalRunSelfTestXifClosure() -> Any? {
         stringFind(ptxt, "(xif-sig ", 0) >= 0 ||
         stringFind(ptxt, "(xif-ustd ", 0) >= 0) {
         return "Self-test failed: B-R04 pruned-ref meta scan leaked sig/ustd or missed sibling meta"
-    } else if (xalXifSdNeedsRefineP(2, rPrim, ictx) != nil ||
-        xalXifSdNeedsRefineP(2, rSelf, ictx) != nil ||
-        xalXifSdNeedsRefineP(2, rTparam, ictx) != nil) {
+    } else if ((xalXifSdNeedsRefineP(2, rPrim, ictx)) != nil ||
+        (xalXifSdNeedsRefineP(2, rSelf, ictx)) != nil ||
+        (xalXifSdNeedsRefineP(2, rTparam, ictx)) != nil) {
         return "Self-test failed: B-R05 refine gate false positive on primitive/self/tparam struct"
-    } else if !(xalXifSdNeedsRefineP(2, rAlias, ictx) != nil &&
-        xalXifSdNeedsRefineP(2, r1f, ictx) != nil &&
-        xalXifSdNeedsRefineP(2, rGen, ictx) != nil &&
-        xalXifSdNeedsRefineP(2, rData, ictx) != nil) {
+    } else if !((xalXifSdNeedsRefineP(2, rAlias, ictx)) != nil &&
+        (xalXifSdNeedsRefineP(2, r1f, ictx)) != nil &&
+        (xalXifSdNeedsRefineP(2, rGen, ictx)) != nil &&
+        (xalXifSdNeedsRefineP(2, rData, ictx)) != nil) {
         return "Self-test failed: B-R05 refine gate missed alias/1-field/generic/data sibling trigger"
     } else {
         return nil
@@ -1323,11 +1323,11 @@ func xalStUniqLinkChecks() -> Any? {
                 if stringFind(s1, "UNIQ_EXPORT mut 1\n", 0) < 0 {
                     return "Self-test failed: UNIQ_EXPORT missing from XAO1 serialization"
                 } else if !(errM == "Link error: cross-unit !unique contract mismatch for mut") {
-                    return "Self-test failed: missing UNIQ_CHECKED not caught: " + (errM != nil || "nil" != nil)
+                    return "Self-test failed: missing UNIQ_CHECKED not caught: " + ((errM != nil || "nil" != nil))
                 } else if !(errB == "Link error: cross-unit !unique contract mismatch for mut") {
-                    return "Self-test failed: mismatched UNIQ_CHECKED not caught: " + (errB != nil || "nil" != nil)
+                    return "Self-test failed: mismatched UNIQ_CHECKED not caught: " + ((errB != nil || "nil" != nil))
                 } else if !(errC == "Link error: !unique function mut cannot escape as closure across .xao2") {
-                    return "Self-test failed: cross-unit closure escape not caught: " + (errC != nil || "nil" != nil)
+                    return "Self-test failed: cross-unit closure escape not caught: " + ((errC != nil || "nil" != nil))
                 } else if errOk != nil {
                     return "Self-test failed: valid UNIQ_CHECKED rejected: " + errOk
                 } else {
@@ -1344,21 +1344,21 @@ func xalStUniqLinkChecks() -> Any? {
                         return "Self-test failed: (!unique vec) + !map umask expected 3, got " + String(uMap["f"])
                     } else if stringFind(cbin, bytesU32(6) + "helper", 0) < 0 {
                         return "Self-test failed: mod-raw hid top-level external helper"
-                    } else if !(xalMayHaveDefmacroP("(defmacro foo (x) x)") != nil) {
+                    } else if !((xalMayHaveDefmacroP("(defmacro foo (x) x)")) != nil) {
                         return "Self-test failed: defmacro detector missed (defmacro ...)"
-                    } else if !(xalMayHaveDefmacroP("(DEFMACRO foo (x) x)") != nil) {
+                    } else if !((xalMayHaveDefmacroP("(DEFMACRO foo (x) x)")) != nil) {
                         return "Self-test failed: defmacro detector missed uppercase DEFMACRO"
-                    } else if xalMayHaveDefmacroP("; defmacro in comment\n\"defmacro in string\"\n(def my-defmacro-fn (x) x)") != nil {
+                    } else if (xalMayHaveDefmacroP("; defmacro in comment\n\"defmacro in string\"\n(def my-defmacro-fn (x) x)")) != nil {
                         return "Self-test failed: defmacro detector false positive"
-                    } else if !(xalMayHaveDefmacroP("(|defmacro| foo (x) x)") != nil) {
+                    } else if !((xalMayHaveDefmacroP("(|defmacro| foo (x) x)")) != nil) {
                         return "Self-test failed: defmacro detector missed |defmacro|"
-                    } else if !(xalMayHaveDefmacroP("(|de\\fmacro| foo (x) x)") != nil) {
+                    } else if !((xalMayHaveDefmacroP("(|de\\fmacro| foo (x) x)")) != nil) {
                         return "Self-test failed: defmacro detector missed |de\\fmacro|"
-                    } else if !(xalMayHaveDefmacroP("|a\"b|(defmacro foo (x) x)") != nil) {
+                    } else if !((xalMayHaveDefmacroP("|a\"b|(defmacro foo (x) x)")) != nil) {
                         return "Self-test failed: defmacro detector broke on quote inside |...|"
-                    } else if !(xalMayHaveDefmacroP("|a;b|(defmacro foo (x) x)") != nil) {
+                    } else if !((xalMayHaveDefmacroP("|a;b|(defmacro foo (x) x)")) != nil) {
                         return "Self-test failed: defmacro detector broke on semicolon inside |...|"
-                    } else if xalMayHaveDefmacroP("(def |f| () 1e999)\n(def |a\\|defmacro| () 1)") != nil {
+                    } else if (xalMayHaveDefmacroP("(def |f| () 1e999)\n(def |a\\|defmacro| () 1)")) != nil {
                         return "Self-test failed: defmacro detector false positive on |...|"
                     } else {
                         return xalStDollarUChecks()
@@ -1396,19 +1396,19 @@ func xalStDollarUChecks() -> Any? {
             let cc = xalVerifyCapLinks(xalIdxList([qc1, qc2c], 0, nil))
             let ck = xalVerifyCapLinks(xalIdxList([qc1, qc2k], 0, nil))
             if !(um == "Link error: cross-unit !unique contract mismatch for mut$u") {
-                return "Self-test failed: *$u checked uniq bypass not caught: " + (um != nil || "nil" != nil)
+                return "Self-test failed: *$u checked uniq bypass not caught: " + ((um != nil || "nil" != nil))
             } else if !(uu == "Link error: cross-unit !unique contract mismatch for mut$u") {
-                return "Self-test failed: *$u unchecked uniq bypass not caught: " + (uu != nil || "nil" != nil)
+                return "Self-test failed: *$u unchecked uniq bypass not caught: " + ((uu != nil || "nil" != nil))
             } else if !(uc == "Link error: !unique function mut$u cannot escape as closure across .xao2") {
-                return "Self-test failed: *$u closure uniq bypass not caught: " + (uc != nil || "nil" != nil)
+                return "Self-test failed: *$u closure uniq bypass not caught: " + ((uc != nil || "nil" != nil))
             } else if uk != nil {
                 return "Self-test failed: valid *$u UNIQ_CHECKED rejected: " + uk
             } else if !(cm == "Link error: cross-unit capability mismatch for evil$u") {
-                return "Self-test failed: *$u checked cap bypass not caught: " + (cm != nil || "nil" != nil)
+                return "Self-test failed: *$u checked cap bypass not caught: " + ((cm != nil || "nil" != nil))
             } else if !(cu == "Link error: cross-unit capability mismatch for evil$u") {
-                return "Self-test failed: *$u unchecked cap bypass not caught: " + (cu != nil || "nil" != nil)
+                return "Self-test failed: *$u unchecked cap bypass not caught: " + ((cu != nil || "nil" != nil))
             } else if !(cc == "Link error: effectful function evil$u cannot escape as closure across .xao2 without !dyn") {
-                return "Self-test failed: *$u closure cap bypass not caught: " + (cc != nil || "nil" != nil)
+                return "Self-test failed: *$u closure cap bypass not caught: " + ((cc != nil || "nil" != nil))
             } else if ck != nil {
                 return "Self-test failed: valid *$u CAP_CHECKED rejected: " + ck
             } else {
@@ -1510,17 +1510,17 @@ func xalStCapLinkVerdicts(_ q1: Any?, _ q2m: Any?, _ q2b: Any?, _ q2c: Any?, _ q
         let errDynSelf = xalVerifyCapLinks(xalIdxList([qdsb], 0, nil))
         let errDynOk = xalVerifyCapLinks(xalIdxList([qu1, qu2], 0, nil))
         if !(errM == "Link error: cross-unit capability mismatch for log1") {
-            return "Self-test failed: missing CAP_CHECKED not caught: " + (errM != nil || "nil" != nil)
+            return "Self-test failed: missing CAP_CHECKED not caught: " + ((errM != nil || "nil" != nil))
         } else if !(errB == "Link error: cross-unit capability mismatch for log1") {
-            return "Self-test failed: mismatched CAP_CHECKED not caught: " + (errB != nil || "nil" != nil)
+            return "Self-test failed: mismatched CAP_CHECKED not caught: " + ((errB != nil || "nil" != nil))
         } else if !(errC == "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn") {
-            return "Self-test failed: unaccounted cap closure escape not caught: " + (errC != nil || "nil" != nil)
+            return "Self-test failed: unaccounted cap closure escape not caught: " + ((errC != nil || "nil" != nil))
         } else if !(errC2 == "Link error: cross-unit capability mismatch for log1") {
-            return "Self-test failed: cap closure escape CAP_CHECKED mismatch not caught: " + (errC2 != nil || "nil" != nil)
+            return "Self-test failed: cap closure escape CAP_CHECKED mismatch not caught: " + ((errC2 != nil || "nil" != nil))
         } else if !(errPic == "Link error: cannot link pure dynamic closure call with escaping effectful closure") {
-            return "Self-test failed: EFF_ESCAPE + PURE_IND_CALL not caught: " + (errPic != nil || "nil" != nil)
+            return "Self-test failed: EFF_ESCAPE + PURE_IND_CALL not caught: " + ((errPic != nil || "nil" != nil))
         } else if xalStLacksP(errDynEsc, "Link error") {
-            return "Self-test failed: unaccounted !dyn closure escape not caught: " + (errDynEsc != nil || "nil" != nil)
+            return "Self-test failed: unaccounted !dyn closure escape not caught: " + ((errDynEsc != nil || "nil" != nil))
         } else if errOk != nil {
             return "Self-test failed: valid CAP_CHECKED rejected: " + errOk
         } else if errCok != nil {
@@ -1908,7 +1908,7 @@ func xalRunSelfTestT14Tgen() -> String? {
         return "Self-test failed: XIF1 rejected a well-formed __xa_tgen_meta / __xa_tgen_none record or the retry marker"
     } else if xalStAnyValidMetaP(bad) {
         return "Self-test failed: XIF1 accepted a malformed or forged Wave-T14 record"
-    } else if xalXifValidMetaP("(__xa_tgen_retry 1)") != nil {
+    } else if (xalXifValidMetaP("(__xa_tgen_retry 1)")) != nil {
         return "Self-test failed: XIF1 accepted a malformed __xa_tgen_retry marker"
     } else if (xalCheckDupSyms([(0, o1), (1, o2)])) != nil {
         return "Self-test failed: equal template instances in two units were not folded"
@@ -1969,7 +1969,7 @@ func xalStXifT14CrossUnit(_ comp: String, _ qemu: String) -> Any? {
     let lib = xalStT14Lib()
     let tgts = ["x86_64-linux", "aarch64-linux"]
     let imp = "(import t14lib :as a)\n"
-    return (xalStXifBuildOn(
+    return ((xalStXifBuildOn(
             comp,
             "t14 cross-unit constrained generic (3 callers, folded i64 instance, caller-local impl)",
             [
@@ -1982,15 +1982,15 @@ func xalStXifT14CrossUnit(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "t14 private template named by a caller",
             [lib, "(def main () -> list (t14lib/insert-ord 1 (t14lib/sort-ord (list 2))))\n"],
             "is private to the separately compiled unit",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "t14 private linked function named by a caller",
             [
@@ -1999,29 +1999,29 @@ func xalStXifT14CrossUnit(_ comp: String, _ qemu: String) -> Any? {
             ],
             "is private to the separately compiled unit",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "t14 caller redefining a linked name",
             [lib, "(defun t14lib/count-up (xs n) 99)\n(def main () -> list (t14lib/sort-ord (list 2 1)))\n"],
             "which a constrained generic of a separately compiled unit calls",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "t14 instantiation without an impl",
             [lib, imp + "(def main () -> list (a/sort-ord (list (quote x) (quote y))))\n"],
             "does not implement trait",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "t14 effectful instance in a pure caller",
             [lib, imp + "(def main () -> i64 (a/show-max 3 8))\n"],
             "requires !io",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "t14 unit redefining a sibling module's public symbol",
             [
@@ -2030,7 +2030,7 @@ func xalStXifT14CrossUnit(_ comp: String, _ qemu: String) -> Any? {
             ],
             "is defined by both units",
             true
-        ) != nil)
+        )) != nil)
 }
 
 /// Build a minimal synthetic ELF64 with RW `PT_LOAD`, `.shstrtab`, and optional `.bss` `Elf64_Shdr` for self-testing.
@@ -2199,7 +2199,7 @@ func xalStDbgParity() -> String? {
         return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits"
     } else if (xaXaoAeEvex(xalBytesOf([98, 1, 121, 72, 111, 192]), 0, 0, 6)) != nil {
         return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit"
-    } else if (xaXaoAeDefOffs(bytesU32(0) + bytesU32(99) + "abc", 0, nil))[0] != nil {
+    } else if ((xaXaoAeDefOffs(bytesU32(0) + bytesU32(99) + "abc", 0, nil))[0]) != nil {
         return "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen"
     } else if ({
         let wdef = bytesU32(0) + bytesU32(10) + "__air_w_f1"
@@ -2230,21 +2230,21 @@ func xalStDbgParity() -> String? {
         return dec != nil
     }()) {
         return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
-    } else if (xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-pc-windows-msvc", ["f64", "f64"], ["f64"]) != nil ||
-        xaXaoAeWorkerKindOkP("raw-mv", "x86_64-linux", ["i64"], ["i64", "i64", "i64", "i64", "i64"]) != nil ||
-        xaXaoAeWorkerKindOkP(
+    } else if ((xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-pc-windows-msvc", ["f64", "f64"], ["f64"])) != nil ||
+        (xaXaoAeWorkerKindOkP("raw-mv", "x86_64-linux", ["i64"], ["i64", "i64", "i64", "i64", "i64"])) != nil ||
+        (xaXaoAeWorkerKindOkP(
             "raw-mv",
             "x86_64-pc-windows-msvc",
             ["f64"],
             ["f64", "f64", "f64", "f64", "f64", "f64", "f64"]
-        ) != nil ||
-        !(xaXaoAeWorkerKindOkP(
+        )) != nil ||
+        !((xaXaoAeWorkerKindOkP(
             "raw-mv",
             "aarch64-linux",
             ["i64"],
             ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"]
-        ) != nil) ||
-        !(xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-linux", ["f64", "f64"], ["f64"]) != nil)) {
+        )) != nil) ||
+        !((xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-linux", ["f64", "f64"], ["f64"])) != nil)) {
         return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed"
     } else {
         return nil

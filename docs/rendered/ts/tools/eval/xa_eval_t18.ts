@@ -84,7 +84,7 @@ export function xaeT18TyPatP(pat: unknown): boolean {
   );
 }
 
-/** True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms. */
+/** True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms. */
 export function xaeT18ValidVarSymP(x: unknown): boolean {
   if (((x === null) || al_eq(x, true) || (!symbolp(x)))) {
     return null;
@@ -92,7 +92,10 @@ export function xaeT18ValidVarSymP(x: unknown): boolean {
     const s = stringDowncase(al_str(x));
     return (
       al_bool((!(al_equal(s, "nil")))) &&
-      (al_bool((!(al_equal(s, "t")))) && al_bool((!al_truthy(xaeT15KwSymP(s)))))
+      (
+        al_bool((!(al_equal(s, "t")))) &&
+        (al_bool((!(al_equal(s, "_")))) && al_bool((!al_truthy(xaeT15KwSymP(s)))))
+      )
     );
   }
 }
@@ -1396,6 +1399,7 @@ function xaeT18EvalSomeLoop(bnds: unknown, curLenv: unknown, baseLenv: unknown, 
   } else {
     const b = head(bnds);
     const var_ = al_at(b, 0n);
+    const rawt = al_at(b, 1n);
     const init = al_at(b, 2n);
     const [v, ng] = xaeEvalNtD(init, curLenv, genv, d);
     if ((v === null)) {
@@ -1407,7 +1411,12 @@ function xaeT18EvalSomeLoop(bnds: unknown, curLenv: unknown, baseLenv: unknown, 
     } else {
       const nl = cons(cons(var_, v), curLenv);
       const ng2 = (((xaeGenvHotRedef(ng) === 0n) && al_truthy(xaeHotBiP(var_))) ? mapPut(ng, 16n, 1n) : ng);
-      return xaeT18EvalSomeLoop(tail(bnds), nl, baseLenv, ng2, isIf, body, hasElse, elseE, d);
+      if ((rawt === null)) {
+        return xaeT18EvalSomeLoop(tail(bnds), nl, baseLenv, ng2, isIf, body, hasElse, elseE, d);
+      } else {
+        const [_ok, ng3] = xaeT12CheckTypedBinder([var_, rawt], nl, ng2, (al_truthy(isIf) ? "if-some" : "when-some"));
+        return xaeT18EvalSomeLoop(tail(bnds), nl, baseLenv, ng3, isIf, body, hasElse, elseE, d);
+      }
     }
   }
 }

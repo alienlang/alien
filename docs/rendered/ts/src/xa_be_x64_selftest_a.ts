@@ -1496,7 +1496,11 @@ function xaBeX64SteadyOvfR11OkP(): unknown {
             al_truthy(xaBeX64IrHasExactOpP(outLive, [70n, 11n, 600n]))
               ? (
                 al_truthy(xaBeX64IrHasExactOpP(outLive, [70n, 0n, 600n]))
-                  ? xaBeX64IrHasExactOpP(outBsr, [70n, 11n, 600n])
+                  ? (
+                    al_truthy(xaBeX64IrHasExactOpP(outBsr, [70n, 11n, 600n]))
+                      ? al_bool((!(al_truthy(xaBeX64R11DeadCfgP([[1n, 0n, 7n]], new Map(), null)))))
+                      : null
+                  )
                   : null
               )
               : null

@@ -475,10 +475,10 @@ private fun xacWuParityStk(stk: List<Any?>): Boolean {
             k == "vec" -> {
                 return (vecp(r) &&
                     nd[1].size == r.size &&
-                    run {
+                    (run {
                         val pr = xacWuPairVec(nd[1], r, 0L, rest)
                         (pr != null && xacWuParityStk(pr.second))
-                    } != null)
+                    }) != null)
             }
             k == "list" -> {
                 val pr = xacWuPairList(nd[1], r, rest)
@@ -588,7 +588,7 @@ private fun xacWuSkipRetEff(body: List<List<Any?>>): List<List<Any?>> {
     val hcs = if (h != null) xacWuHead(h) else ""
     if (pairp(b1) &&
         pairp(b1.second) &&
-        (xacStartsWithP(hs, "!") != null || xacStartsWithP(hcs, "!") != null)) {
+        ((xacStartsWithP(hs, "!")) != null || (xacStartsWithP(hcs, "!")) != null)) {
         return b1.second
     } else {
         return b1
@@ -694,7 +694,7 @@ private fun xacWuBindPatStk(stk: List<List<Any?>>, env: XacStrset): XacStrset {
                 val nm = stringDowncase(p[1])
                 return xacWuBindPatStk(
                     rest,
-                    if (nm == "_" || nm == "nil" || nm == "t" || nm == "." || xacStartsWithP(nm, ":") != null) env else (env + (nm to true))
+                    if (nm == "_" || nm == "nil" || nm == "t" || nm == "." || (xacStartsWithP(nm, ":")) != null) env else (env + (nm to true))
                 )
             }
             p[0] == "list" -> {
@@ -742,7 +742,7 @@ private fun xacWuMatchCatchallP(pat: List<Any?>, dvars: XacStrset, unqual: Boole
                 (low == "nil" || low == "t" || low == ".") -> {
                     return null
                 }
-                (xacStartsWithP(low, ":") != null || stringFind(raw, "/", 0L) >= 0L) -> {
+                ((xacStartsWithP(low, ":")) != null || stringFind(raw, "/", 0L) >= 0L) -> {
                     return null
                 }
                 dvars.containsKey(low) -> {
@@ -1777,10 +1777,10 @@ private fun xacWneMissing(ctors: List<List<Any?>>, seen: Map<Any?, Any?>, rowsM:
         val clow = cd[0]
         val orig = cd[1]
         val cov = (seen[clow] != null ||
-            run {
+            (run {
                 val rs = rowsM.getOrDefault(clow, null)
                 (pairp(rs) && xacWneRowsExhaustP(rs, cd[3], adtM, c2a, 8L))
-            } != null)
+            }) != null)
         return xacWneMissing(ctors.second, seen, rowsM, adtM, c2a, if (cov != null) acc else Pair(orig, acc))
     }
 }

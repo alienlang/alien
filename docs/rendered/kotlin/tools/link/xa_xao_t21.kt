@@ -85,10 +85,10 @@ fun xalT21Insert(v: String, c: Any?, ts: Any?, acc: Any?): Any? {
         else -> {
             val e = ts.first
             when {
-                xalT18StrLtP(v, e.first) != null -> {
+                (xalT18StrLtP(v, e.first)) != null -> {
                     return Pair(true, append(reverse(Pair(Pair(v, c), acc)), ts))
                 }
-                xalT18StrLtP(e.first, v) != null -> {
+                (xalT18StrLtP(e.first, v)) != null -> {
                     return xalT21Insert(v, c, ts.second, Pair(e, acc))
                 }
                 else -> {
@@ -465,7 +465,7 @@ fun xalT21TypesNeedP(stk: Any?, n: Long): Boolean {
                 (hs == "fn" && pairp(x.second) && pairp(x.second.second)) -> {
                     val rem1 = Pair(nth(2L, x), rem)
                     return xalT21TypesNeedP(
-                        if (xalXifProperListP(nth(1L, x)) != null) append(nth(1L, x), rem1) else rem1,
+                        if ((xalXifProperListP(nth(1L, x))) != null) append(nth(1L, x), rem1) else rem1,
                         n + 1L
                     )
                 }
@@ -755,7 +755,7 @@ fun xalT21TypesValidP(stk: Any?, n: Long): Boolean {
                 (hs == "fn" && pairp(x.second) && pairp(x.second.second)) -> {
                     val rem1 = Pair(nth(2L, x), rem)
                     return xalT21TypesValidP(
-                        if (xalXifProperListP(nth(1L, x)) != null) append(nth(1L, x), rem1) else rem1,
+                        if ((xalXifProperListP(nth(1L, x))) != null) append(nth(1L, x), rem1) else rem1,
                         n + 1L
                     )
                 }
@@ -793,7 +793,7 @@ fun xalT21MetasVlinOkP(ms: XalStrlist): Boolean {
 // Interface-level Wave-T21 gate: validates Pillar C metadata grammar and enforces `(__xa_xif_feat "t21")` when needed.
 fun xalT21IfaceOkP(metas: XalStrlist, sigs: XalVeclist): Boolean {
     return (xalT21MetasVlinOkP(metas) &&
-        if (xalT15MemberP(xalT21MarkerStr(), metas) != null) true else !(xalT21MetasNeedMarkerP(metas) || xalT21SigsNeedMarkerP(sigs)))
+        if ((xalT15MemberP(xalT21MarkerStr(), metas)) != null) true else !(xalT21MetasNeedMarkerP(metas) || xalT21SigsNeedMarkerP(sigs)))
 }
 
 // Verifies linear-length grammar, budgets, canonical bounds, record C9 rejection, and `t21` marker validation.
@@ -817,8 +817,8 @@ fun xalT21StGrammar(): String? {
         "(def (f n) ((r (record (:v (vec i64 (+ 1 n)))))) -> i64 nil)"
     )
     when {
-        !(xalXifValidMetaP("(__xa_xif_feat \"t21\")") != null &&
-            !(xalXifValidMetaP("(__xa_xif_feat \"t99\")") != null) &&
+        !((xalXifValidMetaP("(__xa_xif_feat \"t21\")")) != null &&
+            !((xalXifValidMetaP("(__xa_xif_feat \"t99\")")) != null) &&
             (xalXifMetaDupKey("(__xa_xif_feat \"t21\")")) == null) -> {
             return "Self-test failed: Wave-T21 feature marker validation or dup key"
         }
@@ -829,7 +829,7 @@ fun xalT21StGrammar(): String? {
             return "Self-test failed: XIF1 accepted an invalid Pillar C linear-length stub"
         }
         !((xalErrOf(xalXifParse(xalT21StNtXif("(+ 2 3)")))) == null &&
-            xalErrOf(xalXifParse(xalT21StNtXif("(* 1048576 (* 2 3))"))) != null) -> {
+            (xalErrOf(xalXifParse(xalT21StNtXif("(* 1048576 (* 2 3))")))) != null) -> {
             return "Self-test failed: XIF1 newtype base type skipped Pillar C linear-length validation"
         }
         else -> {
@@ -954,13 +954,13 @@ fun xalT21StProvenance(): String? {
 fun xalRunSelfTestT21(): String? {
     return (xalT21StGrammar() != null ||
         xalT21StProvenance() != null ||
-        run {
+        (run {
             val r = xaTry({ xalT21TypesNeedP(listOf(listOf("vec", "i64", listOf("+", "n", 1L))), 100001L) })
             if (r[0] == "err" && stringFind(r[1].toString(), "exceeds the type budget", 0L) >= 0L) {
                 null
             } else {
                 "T21 XIF type walk must fail closed on budget exhaustion"
             }
-        } != null)
+        }) != null)
 }
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_recognize/4, xav_a64_csp_check_ev/4, xav_a64_csp_check/4]).
 
@@ -1139,7 +1139,10 @@ end);
             true -> 0;
             false -> case al_truthy(xav_a64_csp_far_x16_save_p(V, J)) of
                 true -> 0;
-                false -> Gm0
+                false -> case al_truthy(xav_a64_csp_arena_uw_push_p(V, J)) of
+                    true -> 0;
+                    false -> Gm0
+                end
             end
         end
     end,
@@ -1161,6 +1164,42 @@ end);
                 end
             end
         end
+    end.
+
+%% True when `v[j]` is one of the 5 `stp-pre` saves of the exact 13-instruction `h.catch-ret` `rt_arena_unwind_to`
+%% save/restore bracket (xav-a64-arena-uw-bracket-p): `stp-pre`/`ldp-post` preserves any clobbered tokens verbatim.
+% local
+% -spec xav_a64_csp_arena_uw_push_p(list(), integer()) -> boolean().
+xav_a64_csp_arena_uw_push_p(V, J) ->
+    N = al_len(V),
+    case (J >= 0) of
+        true ->
+            case (J < N) of
+                true ->
+                    case (al_car(al_at(V, J)) =:= 'stp-pre') of
+                        true ->
+                            case xav_a64_arena_uw_bracket_p(V, J, N) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case case (J >= 1) of true -> xav_a64_arena_uw_bracket_p(V, al_wrap((J - 1)), N); false -> nil end of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            case case (J >= 2) of true -> xav_a64_arena_uw_bracket_p(V, al_wrap((J - 2)), N); false -> nil end of
+                                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                _ ->
+                                                    case case (J >= 3) of true -> xav_a64_arena_uw_bracket_p(V, al_wrap((J - 3)), N); false -> nil end of
+                                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                        _ ->
+                                                            case (J >= 4) of true -> xav_a64_arena_uw_bracket_p(V, al_wrap((J - 4)), N); false -> nil end
+                                                    end
+                                            end
+                                    end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% True for an X store or pair store through `sp` (a register push below the frame, as the Typed Alien-S `l.cas`

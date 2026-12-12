@@ -284,7 +284,7 @@ pub fn xa_o2_noalloc_body_loop(stk: Val, funs: Val, curset: Val, hasraw: Val) ->
                     (hn == "funcall") ||
                     (hn == "apply")) {
                     None
-                } else if (!(xa_sb_has_p(hn, shad)).is_none()) {
+                } else if (!((xa_sb_has_p(hn, shad)).is_none())) {
                     None
                 } else {
                     let frec = xa_sb_get_val(hn, funs);
@@ -292,7 +292,7 @@ pub fn xa_o2_noalloc_body_loop(stk: Val, funs: Val, curset: Val, hasraw: Val) ->
                         if (!(xa_list_len(args) == nth(1, frec))) {
                             None
                         } else if curset.is_none() {
-                            if ((!(head(frec) == 0)) && (!(nth(3, frec)).is_none())) {
+                            if ((!(head(frec) == 0)) && (!((nth(3, frec)).is_none()))) {
                                 xa_o2_noalloc_body_loop(xa_push_exprs_with(shad, rem, args), funs, curset, hasraw)
                             } else {
                                 None
@@ -417,7 +417,7 @@ pub fn xa_o2_total_seed_cands_with(names: Val, funs: Val, fncaps: Val, globs: Va
             } else {
                 let mhit = xa_sb_get_val(fn_, mres_tbl);
                 let mres = (if (!mhit.is_none()) { mhit } else { xa_analyze_fn_body_with(params, body) });
-                if ((!head(mres).is_none()) || (!(nth(1, mres)).is_none()) || (!(nth(2, mres)).is_none())) {
+                if ((!head(mres).is_none()) || (!((nth(1, mres)).is_none())) || (!((nth(2, mres)).is_none()))) {
                     xa_o2_total_seed_cands_with(tail(names), funs, fncaps, globs, tfn, ftypes, stypes, mres_tbl, acc)
                 } else {
                     let fhit = xa_sb_get_val(fn_, ftypes);
@@ -644,7 +644,7 @@ pub fn xa_o2_bce_unshad_bi_p(hn: Val, shad: Val, funs: Val) -> Val {
 
 /// Tests whether an AVL map entry exists and stores a non-nil boolean fact.
 pub fn xa_o2_bce_avl_true(nm: Val, set_2: Val) -> Val {
-    (!(xa_sb_get_val(nm, set_2)).is_none())
+    (!((xa_sb_get_val(nm, set_2)).is_none()))
 }
 
 /// Removes a key from a BCE fact map if present and collapses an empty result back to `nil` to keep empty tables canonical.
@@ -845,7 +845,7 @@ pub fn xa_o2_bce_narrow_cmp_lt(cop: Val, isfx: Val, e1: Val, e2: Val, benv: Val,
         } else {
             benv
         }
-    } else if (symbolp(e1).is_none() || (!(xa_sb_has_p(e1.to_string(), mset)).is_none())) {
+    } else if (symbolp(e1).is_none() || (!((xa_sb_has_p(e1.to_string(), mset)).is_none()))) {
         benv
     } else {
         let nm = e1.to_string();
@@ -1329,7 +1329,7 @@ pub fn xa_o2_bce_shadow_names_benv(names: Val, mset: Val, benv: Val) -> Val {
 /// Propagates gradual type, `ge0`, `lelen`, `ltbnd`, and `maxk` facts from an unmutated `let`/`let*` RHS
 /// into `cur-benv`.
 pub fn xa_o2_bce_bind_one_fact(vn: Val, rhs: Val, outer_benv: Val, cur_benv: Val, tstate: Val, funs: Val, mset: Val) -> Val {
-    if (!(xa_sb_has_p(vn, mset)).is_none()) {
+    if (!((xa_sb_has_p(vn, mset)).is_none())) {
         cur_benv
     } else {
         let rt = xa_typ_infer_val(rhs, xa_o2_bce_env_tenv(outer_benv), tstate);
@@ -2294,7 +2294,7 @@ pub fn xa_o2_bce_init_cands_with(names: Val, mod_: Val, hasexps: Val, expset: Va
             let body = nth(3, frec);
             let lhit = xa_sb_get(fn_, xa_cmod_xcmlocals(mod_));
             let isloc = (if (!lhit.is_none()) { tail(lhit) } else { None });
-            let isexp = (!(xa_sb_has_p(fn_, expset)).is_none());
+            let isexp = (!((xa_sb_has_p(fn_, expset)).is_none()));
             if (isloc.is_none() ||
                 al_truthy(&(isexp)) ||
                 (fid <= 0) ||
@@ -2391,7 +2391,7 @@ pub fn xa_o2_bce_scan_defuns_with(names: Val, mode: Val, funs: Val, globs: Val, 
         } else {
             let params = nth(2, frec);
             let fi = xa_sb_get_val(fn_, finfo);
-            let mset = (if (!fi.is_none()) { nth(2, fi) } else { (if (!(xa_sb_get_val(fn_, mres_tbl)).is_none()) { nth(2, xa_sb_get_val(fn_, mres_tbl)) } else { nth(2, xa_analyze_fn_body_with(params, body)) }) });
+            let mset = (if (!fi.is_none()) { nth(2, fi) } else { (if (!((xa_sb_get_val(fn_, mres_tbl)).is_none())) { nth(2, xa_sb_get_val(fn_, mres_tbl)) } else { nth(2, xa_analyze_fn_body_with(params, body)) }) });
             let benv0 = xa_o2_bce_fn_benv0(fn_, funs, ftypes, tbl, finfo);
             let tstate = vec![fn_, ftypes, stypes, mset, sym("sound"), funs];
             let ntbl = xa_o2_bce_scan_loop(xa_o2_bce_push_list(body, benv0, None, None), fn_, mode, tstate, funs, globs, mset, finfo, tbl);
@@ -3264,7 +3264,7 @@ pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, t
 pub fn xa_o2_transform_mod_mres_opts(mod0: Val, mres0: Val, skip_gchk: Val) -> Val {
     let tt0 = xa_cmod_typtbl(mod0);
     let st0 = (if tt0.is_none() { None } else { head(tail(tt0)) });
-    let notc = (!(xa_nth_safe(6, xa_cmod_cflags(mod0))).is_none());
+    let notc = (!((xa_nth_safe(6, xa_cmod_cflags(mod0))).is_none()));
     let hasgen0 = al_or(
         xa_cmod_strict_types_p(mod0),
         || if (!st0.is_none()) {
@@ -3632,7 +3632,7 @@ pub fn xa_o2_pre_check_call(hn: Val, args: Val, argc: Val, lex: Val, rem: Val, f
             xa_arity_check(hn, cons(3, 3), argc)
         } } else { xa_arity_check(hn, cons(1, 1), argc) }) }) });
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
-    } else if (!(xa_sb_has_p(hn, lex)).is_none()) {
+    } else if (!((xa_sb_has_p(hn, lex)).is_none())) {
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
     } else if (al_truthy(&(xa_nt_cast_head_p(hn))) && (argc == 2)) {
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, tail(args)), funs, globs, cspec, intop)
@@ -3928,7 +3928,7 @@ pub fn xa_o2_f64abi_count_f64(params: Val, ptypes: Val, seen: Val, nf64: Val) ->
         ((nf64 >= 1) && (nf64 <= 4))
     } else {
         let p = head(params).to_string();
-        if ((p == "nil") || (p == "t") || (!(xa_sb_has_p(p, seen)).is_none())) {
+        if ((p == "nil") || (p == "t") || (!((xa_sb_has_p(p, seen)).is_none()))) {
             None
         } else {
             let pt = (if ptypes.is_none() { 0 } else { head(ptypes) });

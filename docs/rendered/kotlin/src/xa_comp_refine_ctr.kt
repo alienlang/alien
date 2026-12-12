@@ -10,7 +10,7 @@ fun xaRefLenIdxP(x: Any?): Any? {
             xaProperListP(x) != null &&
             symbolp(x.first) &&
             x.first != null &&
-            xaStrIn(x.first.toString(), "+", "-", "*") != null))
+            (xaStrIn(x.first.toString(), "+", "-", "*")) != null))
 }
 
 // Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
@@ -25,22 +25,24 @@ fun xaRefCtrParts(rawt: Any?, tnames: Any?): Any? {
             (xaSbHasP(h, tnames)) != null -> {
                 return null
             }
-            (n == 2L && xaStrIn(h, "list", "vec", "pvec") != null) -> {
+            (n == 2L && (xaStrIn(h, "list", "vec", "pvec")) != null) -> {
                 return listOf(h, null, nth(1L, rawt))
             }
-            (n == 2L && xaStrIn(h, "vector", "&vec") != null) -> {
+            (n == 2L && (xaStrIn(h, "vector", "&vec")) != null) -> {
                 return listOf("vec", null, nth(1L, rawt))
             }
-            (n == 3L && xaStrIn(h, "vec", "vector", "&vec") != null && xaRefLenIdxP(nth(2L, rawt)) != null) -> {
+            (n == 3L &&
+                (xaStrIn(h, "vec", "vector", "&vec")) != null &&
+                (xaRefLenIdxP(nth(2L, rawt))) != null) -> {
                 return listOf("vec", null, nth(1L, rawt))
             }
-            (n == 3L && xaStrIn(h, "map", "&map") != null) -> {
+            (n == 3L && (xaStrIn(h, "map", "&map")) != null) -> {
                 return listOf("map", nth(1L, rawt), nth(2L, rawt))
             }
             (n == 2L && h == "!vec") -> {
                 return listOf("uniq", null, nth(1L, rawt))
             }
-            (n == 3L && h == "!vec" && xaRefLenIdxP(nth(2L, rawt)) != null) -> {
+            (n == 3L && h == "!vec" && (xaRefLenIdxP(nth(2L, rawt))) != null) -> {
                 return listOf("uniq", null, nth(1L, rawt))
             }
             (n == 3L && h == "!map") -> {
@@ -64,7 +66,7 @@ fun xaRefTaliasTargetP(tgt: Any?, tnames: Any?): Any? {
             (pairp(tgt) &&
                 xaProperListP(tgt) != null &&
                 xaListLen(tgt) == 2L &&
-                xaRecSymIsP(tgt.first, "?") != null)))
+                (xaRecSymIsP(tgt.first, "?")) != null)))
 }
 
 // Container-alias table entry of a 0-arity `(type Name T)` whose target `xa-ref-talias-target-p` accepts.
@@ -76,7 +78,7 @@ fun xaRefCtrAliasEntry(f: Any?, tnames: Any?, acc: Any?): Any? {
         xaListLen(f) == 3L &&
         symbolp(nth(1L, f)) &&
         (nth(1L, f)) != null &&
-        xaRefTaliasTargetP(nth(2L, f), tnames) != null) {
+        (xaRefTaliasTargetP(nth(2L, f), tnames)) != null) {
         return xaAvlPut(xaRefLow(nth(1L, f)), nth(2L, f), acc)
     } else {
         return acc
@@ -193,7 +195,7 @@ fun xaRefCtrPrune(names: Any?, ctab: Any?, ratab: Any?, tnames: Any?, acc: Any?)
             ctab,
             ratab,
             tnames,
-            if (xaRefCtrAcyclicP(names.first, ctab, ratab, tnames) != null) xaAvlPut(names.first, xaSbGetVal(names.first, ctab), acc) else acc
+            if ((xaRefCtrAcyclicP(names.first, ctab, ratab, tnames)) != null) xaAvlPut(names.first, xaSbGetVal(names.first, ctab), acc) else acc
         )
     }
 }
@@ -376,7 +378,7 @@ fun xaRefCtrScanLoop(stk: Any?, n: Any?): Any? {
             (pairp(x) && xaProperListP(x) != null) == null -> {
                 return xaRefCtrScanLoop(rem, n + 1L)
             }
-            (xaListLen(x) == 2L && xaRecSymIsP(x.first, "?") != null) -> {
+            (xaListLen(x) == 2L && (xaRecSymIsP(x.first, "?")) != null) -> {
                 return xaRefCtrScanLoop(Pair(Pair(nth(1L, x), inel), rem), n + 1L)
             }
             xaRecTypeP(x) != null -> {
@@ -416,7 +418,7 @@ fun xaRefCtrUsed(stk: Any?, acc: Any?): Any? {
         }
         pairp(stk.first) -> {
             val x = stk.first
-            if (symbolp(x.first) && xaStrIn(xaRefLow(x.first), "quote", "quasiquote") != null) {
+            if (symbolp(x.first) && (xaStrIn(xaRefLow(x.first), "quote", "quasiquote")) != null) {
                 return xaRefCtrUsed(stk.second, acc)
             } else {
                 return xaRefCtrUsed(Pair(x.first, Pair(x.second, stk.second)), acc)
@@ -424,7 +426,7 @@ fun xaRefCtrUsed(stk: Any?, acc: Any?): Any? {
         }
         (symbolp(stk.first) &&
             stk.first != null &&
-            xaRefPrefixP(stk.first.toString(), "__xa_ref_all_") != null) -> {
+            (xaRefPrefixP(stk.first.toString(), "__xa_ref_all_")) != null) -> {
             return xaRefCtrUsed(stk.second, xaAvlPut(stk.first.toString(), true, acc))
         }
         else -> {
@@ -828,7 +830,7 @@ fun xaRefWrPlanBind(x: Any?, hs: Any?, env: Any?): Any? {
         hs == "lambda" -> {
             return xaRefWrLamItems(x, env)
         }
-        xaStrIn(hs, "let", "par-let") != null -> {
+        (xaStrIn(hs, "let", "par-let")) != null -> {
             return Pair(Pair("r", x.first), Pair(listOf("s", xaRefWrLetItems(nth(1L, x), env, null)), xaRefWrItems(x.second.second, xaRefWrEnvLets(env, nth(1L, x), env), null)))
         }
         hs == "let*" -> {
@@ -849,18 +851,18 @@ fun xaRefWrPlan(x: Any?, env: Any?): Any? {
         xaProperListP(x) == null -> {
             return xaRefWrItems(x, env, null)
         }
-        xaStrIn(hs, "quote", "quasiquote") != null -> {
+        (xaStrIn(hs, "quote", "quasiquote")) != null -> {
             return null
         }
-        (xaStrIn(hs, "let", "let*", "par-let", "lambda") != null &&
+        ((xaStrIn(hs, "let", "let*", "par-let", "lambda")) != null &&
             pairp(x.second) &&
             pairp(x.second.second)) -> {
             return xaRefWrPlanBind(x, hs, env)
         }
-        (xaStrIn(hs, "bind", "mv-let") != null && xaListLen(x) >= 3L) -> {
+        ((xaStrIn(hs, "bind", "mv-let")) != null && xaListLen(x) >= 3L) -> {
             return xaRefWrPlanBind(x, hs, env)
         }
-        (xaStrIn(hs, "match", "case") != null && pairp(x.second)) -> {
+        ((xaStrIn(hs, "match", "case")) != null && pairp(x.second)) -> {
             return Pair(Pair("r", x.first), Pair(listOf("e", nth(1L, x), env), xaRefWrClauseItems(x.second.second, env, hs == "match", null)))
         }
         hs == "recv-match" -> {
@@ -869,7 +871,7 @@ fun xaRefWrPlan(x: Any?, env: Any?): Any? {
         hs == "cond" -> {
             return Pair(Pair("r", x.first), xaRefWrCondItems(x.second, env, null))
         }
-        (xaStrIn(hs, "for", "dolist", "dotimes", "do") != null && pairp(x.second)) -> {
+        ((xaStrIn(hs, "for", "dolist", "dotimes", "do")) != null && pairp(x.second)) -> {
             val benv = xaRefWrEnvShadow(listOf(nth(1L, x)), env)
             return Pair(Pair("r", x.first), Pair(Pair("r", nth(1L, x)), xaRefWrItems(x.second.second, benv, null)))
         }
@@ -959,10 +961,10 @@ fun xaRefWrMergeFix(node: Any?, hs: Any?, want: Any?, env: Any?, cx: Any?): Any?
 fun xaRefWrFixDirect(node: Any?, env: Any?, cx: Any?): Any? {
     val hs = if (pairp(node) && symbolp(node.first)) xaRefLow(node.first) else ""
     val n = run {
-        if (xaStrIn(
+        if ((xaStrIn(
             hs, "vec-set", "vec-push", "vec-append", "put", "map-put", "pvec-set",
             "pvec-push", "map-merge"
-        ) != null) {
+        )) != null) {
             xaListLen(node)
         } else {
             0L
@@ -985,13 +987,13 @@ fun xaRefWrFixDirect(node: Any?, env: Any?, cx: Any?): Any? {
             val parts = if (rp == null) null else rp.second
             val kind = if (parts == null) "" else nth(0L, parts)
             when {
-                (n == 4L && kind == "vec" && xaStrIn(hs, "vec-set", "put") != null) -> {
+                (n == 4L && kind == "vec" && (xaStrIn(hs, "vec-set", "put")) != null) -> {
                     return listOf(node.first, c, nth(2L, node), xaRefWrWrap(nth(3L, node), nth(2L, parts), cx, hs, rc))
                 }
                 (n == 3L && kind == "vec" && hs == "vec-push") -> {
                     return listOf(node.first, c, xaRefWrWrap(nth(2L, node), nth(2L, parts), cx, hs, rc))
                 }
-                (n == 4L && kind == "map" && xaStrIn(hs, "put", "map-put") != null) -> {
+                (n == 4L && kind == "map" && (xaStrIn(hs, "put", "map-put")) != null) -> {
                     return listOf(
                         node.first,
                         c,
@@ -1036,7 +1038,7 @@ fun xaRefWrEval(x: Any?, env: Any?, cx: Any?, kstk: Any?): Any? {
         pairp(x) == null -> {
             return xaRefWrCont(x, cx, kstk)
         }
-        (symbolp(x.first) && xaStrIn(xaRefLow(x.first), "quote", "quasiquote") != null) -> {
+        (symbolp(x.first) && (xaStrIn(xaRefLow(x.first), "quote", "quasiquote")) != null) -> {
             return xaRefWrCont(x, cx, kstk)
         }
         else -> {
@@ -1118,11 +1120,11 @@ fun xaRefWrBindersP(stk: Any?, n: Any?): Any? {
         pairp(stk.first) -> {
             val x = stk.first
             when {
-                (symbolp(x.first) && xaStrIn(xaRefLow(x.first), "quote", "quasiquote") != null) -> {
+                (symbolp(x.first) && (xaStrIn(xaRefLow(x.first), "quote", "quasiquote")) != null) -> {
                     return xaRefWrBindersP(stk.second, n + 1L)
                 }
                 (symbolp(x.first) &&
-                    xaStrIn(xaRefLow(x.first), "lambda", "let", "let*", "par-let", "bind", "mv-let") != null) -> {
+                    (xaStrIn(xaRefLow(x.first), "lambda", "let", "let*", "par-let", "bind", "mv-let")) != null) -> {
                     return true
                 }
                 else -> {
@@ -1162,7 +1164,9 @@ fun xaRefMarkCleanP(stk: Any?, n: Any?): Any? {
         pairp(stk.first) -> {
             return xaRefMarkCleanP(Pair(stk.first.first, Pair(stk.first.second, stk.second)), n + 1L)
         }
-        (symbolp(stk.first) && stk.first != null && xaRefPrefixP(xaRefLow(stk.first), "__xa_") != null) -> {
+        (symbolp(stk.first) &&
+            stk.first != null &&
+            (xaRefPrefixP(xaRefLow(stk.first), "__xa_")) != null) -> {
             return null
         }
         else -> {
@@ -1215,7 +1219,7 @@ fun xaRefChkMark(nm: Any?, mark: Any?): Any? {
         (pairp(mark) &&
             xaProperListP(mark) != null &&
             pairp(mark.second) &&
-            xaRefMarkCleanP(listOf(mark), 0L) != null) == null -> {
+            (xaRefMarkCleanP(listOf(mark), 0L)) != null) == null -> {
             return xaRefMarkErr(nm)
         }
         (symbolp(mark.first) && xaRefLow(mark.first) == "refine") -> {
@@ -1225,7 +1229,7 @@ fun xaRefChkMark(nm: Any?, mark: Any?): Any? {
         (symbolp(mark.first) &&
             xaRefLow(mark.first) == "ctr" &&
             mark.second.second == null &&
-            xaRefMarkTopTypeP(nth(1L, mark)) != null) -> {
+            (xaRefMarkTopTypeP(nth(1L, mark))) != null) -> {
             val _t = xaRefChkTypeMark(listOf(nth(1L, mark)), nm, 0L)
             return mark
         }
@@ -1273,7 +1277,7 @@ fun xaRefChkTypeMark(stk: Any?, nm: Any?, n: Any?): Any? {
                     return xaRefChkTypeMark(xaAppendFast(x.second, rem), nm, n + 1L)
                 }
             }
-            (xaListLen(x) == 2L && xaRecSymIsP(x.first, "?") != null) -> {
+            (xaListLen(x) == 2L && (xaRecSymIsP(x.first, "?")) != null) -> {
                 return xaRefChkTypeMark(Pair(nth(1L, x), rem), nm, n + 1L)
             }
             xaRecTypeP(x) != null -> {
@@ -1297,7 +1301,7 @@ fun xaRefMarkShapeP(mark: Any?): Any? {
         xaProperListP(mark) != null &&
         symbolp(mark.first) &&
         pairp(mark.second) &&
-        xaStrIn(xaRefLow(mark.first), "refine", "ctr") != null)
+        (xaStrIn(xaRefLow(mark.first), "refine", "ctr")) != null)
 }
 
 // Raw foreign alias tables `(alias-table . container-table)` read from the sibling interface metas `ifm`: every
@@ -1404,10 +1408,10 @@ fun xaRefForeignTnames(ifm: Any?, acc: Any?): Any? {
         val hd = if (pairp(m) && symbolp(m.first) && pairp(m.second) && stringp(nth(1L, m))) xaRefLow(m.first) else ""
         val ar = run {
             when {
-                xaStrIn(hd, "__xa_type_meta", "__xa_newtype_meta") != null -> {
+                (xaStrIn(hd, "__xa_type_meta", "__xa_newtype_meta")) != null -> {
                     xaNthSafe(2L, m)
                 }
-                xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta") != null -> {
+                (xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta")) != null -> {
                     if (numberp(xaNthSafe(4L, m))) {
                         nth(4L, m)
                     } else {
@@ -1458,7 +1462,7 @@ fun xaRefForeignSplit(names: Any?, ct: Any?, recP: Any?, tnames: Any?, acc: Any?
         val tg = xaSbGetVal(names.first, ct)
         val isrec = xaRecTypeP(tg)
         val take = ((xaSbHasP(names.first, acc)) == null &&
-            if (recP != null) isrec else (isrec == null && xaRefTaliasTargetP(tg, tnames) != null) != null)
+            (if (recP != null) isrec else (isrec == null && (xaRefTaliasTargetP(tg, tnames)) != null)) != null)
         return xaRefForeignSplit(
             names.second,
             ct,
@@ -1556,7 +1560,7 @@ fun xaRefCtrRecSet(ks: Any?, ctab: Any?, rset: Any?, ratab: Any?, tnames: Any?):
         ks == null -> {
             return rset
         }
-        xaRefCtrReachesP(listOf(xaSbGetVal(ks.first, ctab)), ctab, ratab, tnames, null, 0L) != null -> {
+        (xaRefCtrReachesP(listOf(xaSbGetVal(ks.first, ctab)), ctab, ratab, tnames, null, 0L)) != null -> {
             return xaRefCtrRecSet(ks.second, ctab, xaAvlPut(ks.first, true, rset), ratab, tnames)
         }
         else -> {
@@ -1669,7 +1673,7 @@ fun xaRefFvChkType(stk: Any?, tnames: Any?, ctx: Any?, n: Any?): Any? {
             (xaRefCtrParts(x, tnames)) != null -> {
                 return xaRefFvChkType(xaAppendFast(x.second, rem), tnames, ctx, n + 1L)
             }
-            (xaListLen(x) == 2L && xaRecSymIsP(x.first, "?") != null) -> {
+            (xaListLen(x) == 2L && (xaRecSymIsP(x.first, "?")) != null) -> {
                 return xaRefFvChkType(Pair(nth(1L, x), rem), tnames, ctx, n + 1L)
             }
             xaRecTypeP(x) != null -> {

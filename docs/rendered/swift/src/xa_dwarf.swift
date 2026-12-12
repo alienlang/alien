@@ -87,7 +87,7 @@ func xaDwZerosLoop(_ n: Any?, _ z: Any?) -> Any? {
 
 /// True when `s` starts with `p`.
 func xaDwPrefixP(_ s: Any?, _ p: Any?) -> Any? {
-    return (Int64(s.count) >= Int64(p.count) && stringEqAt(s, 0, p) != nil)
+    return (Int64(s.count) >= Int64(p.count) && (stringEqAt(s, 0, p)) != nil)
 }
 
 /// Parse the decimal digits of `s` from `i` to the end (nil when any byte is not a digit or there are none).
@@ -195,7 +195,7 @@ func xaDwReadSym(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
     } else if charCodeAt(s, j) == 124 {
         let e = xaDwSkipDelim(s, j + 1, n, 124)
         return (stringDowncase(xaDwUnbar(s, j + 1, e - 1, nil)), e)
-    } else if xaStdIsDelim(charCodeAt(s, j)) != nil {
+    } else if (xaStdIsDelim(charCodeAt(s, j))) != nil {
         return nil
     } else {
         let e = xaStdScanAtom(s, j + 1, n)
@@ -462,7 +462,7 @@ func xaDwLinesMap(_ names: Any?, _ lines: Any?, _ file: Any?, _ m: Any?) -> Any?
 /// top-level form as ascending `(line . declaration-p)` pairs.
 func xaDwScanSource(_ s: Any?, _ file: Any?, _ m: Any?) -> Any? {
     let n = Int64(s.count)
-    let start = ((n >= 2 && stringEqAt(s, 0, "#!") != nil) ? xaStdTokComment(s, 2, n) : 0)
+    let start = ((n >= 2 && (stringEqAt(s, 0, "#!")) != nil) ? xaStdTokComment(s, 2, n) : 0)
     let r = xaDwScanTop(s, start, n, nil, -1, nil)
     let ents = reverse(r[0])
     let fofs = reverse(r[2])
@@ -535,10 +535,10 @@ func xaDwFnLabelP(_ lbl: Any?) -> Any? {
     return (stringp(lbl) &&
         Int64(lbl.count) > 0 &&
         !(charCodeAt(lbl, 0) == 46) &&
-        !(xaDwPrefixP(lbl, "xjta_") != nil) &&
-        !(xaDwPrefixP(lbl, "xjtb_") != nil) &&
-        !(xaDwPrefixP(lbl, "xjtd_") != nil) &&
-        !(xaDwPrefixP(lbl, "xdbg_") != nil))
+        !((xaDwPrefixP(lbl, "xjta_")) != nil) &&
+        !((xaDwPrefixP(lbl, "xjtb_")) != nil) &&
+        !((xaDwPrefixP(lbl, "xjtd_")) != nil) &&
+        !((xaDwPrefixP(lbl, "xdbg_")) != nil))
 }
 
 /// Address of a label-table value: a number (x86-64) or `(address . code-p)` (AArch64).
@@ -582,7 +582,7 @@ func xaDwFidNames(_ names: Any?, _ funs: Any?, _ m: Any?) -> Any? {
 /// `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
 /// definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
 func xaDwChunkSplit(_ l: Any?) -> Any? {
-    if (xaDwPrefixP(l, "_c") != nil && Int64(l.count) > 3) {
+    if ((xaDwPrefixP(l, "_c")) != nil && Int64(l.count) > 3) {
         let us = stringFind(l, "_", 2)
         if (us > 2 && (xaDwDigits(substring(l, 0, us), 2)) != nil) {
             return (substring(l, 0, us + 1), substring(l, us + 1, Int64(l.count)))
@@ -603,13 +603,13 @@ func xaDwLamOwners(_ lbls: Any?, _ m: Any?) -> Any? {
         let l = lbls.0
         let cs = (stringp(l) ? xaDwChunkSplit(l) : ("", ""))
         let r = cs.1
-        if xaDwPrefixP(r, "xclo_lam_t_") != nil {
+        if (xaDwPrefixP(r, "xclo_lam_t_")) != nil {
             let idx = xaDwDigits(r, 11)
             return xaDwLamOwners(
                 lbls.1,
                 (idx == nil ? m : m.merging([xaDwLamKey(cs.0, idx): -1]) { _, new in new })
             )
-        } else if xaDwPrefixP(r, "xclo_lam_f") != nil {
+        } else if (xaDwPrefixP(r, "xclo_lam_f")) != nil {
             let us = stringFind(r, "_", 10)
             let fid = (us < 0 ? nil : xaDwDigits(substring(r, 0, us), 10))
             let idx = (us < 0 ? nil : xaDwDigits(r, us + 1))
@@ -633,7 +633,7 @@ func xaDwLamKey(_ pfx: Any?, _ idx: Any?) -> Any? {
 func xaDwUserName(_ lbl: Any?, _ fidn: Any?, _ lamo: Any?) -> Any? {
     if lbl == "xfn___air_top_init" {
         return "__air_top_init"
-    } else if xaDwPrefixP(xaDwChunkSplit(lbl).1, "xfn_lam_") != nil {
+    } else if (xaDwPrefixP(xaDwChunkSplit(lbl).1, "xfn_lam_")) != nil {
         let cs = xaDwChunkSplit(lbl)
         let idx = xaDwDigits(cs.1, 8)
         let ofid = (idx == nil ? nil : lamo[xaDwLamKey(cs.0, idx)])
@@ -649,16 +649,16 @@ func xaDwUserName(_ lbl: Any?, _ fidn: Any?, _ lamo: Any?) -> Any? {
         if idx == nil {
             return nil
         } else {
-            return (owner == nil ? "lambda" : owner) + ".lambda" + String(idx)
+            return ((owner == nil ? "lambda" : owner)) + ".lambda" + String(idx)
         }
-    } else if xaDwPrefixP(lbl, "xfn_") != nil {
+    } else if (xaDwPrefixP(lbl, "xfn_")) != nil {
         let fid = xaDwDigits(lbl, 4)
         if fid == nil {
             return nil
         } else {
             return fidn[fid]
         }
-    } else if xaDwPrefixP(lbl, "xfn:") != nil {
+    } else if (xaDwPrefixP(lbl, "xfn:")) != nil {
         return substring(lbl, 4, Int64(lbl.count))
     } else {
         return nil
@@ -670,7 +670,7 @@ func xaDwUserName(_ lbl: Any?, _ fidn: Any?, _ lamo: Any?) -> Any? {
 func xaDwStripLam(_ name: Any?, _ i: Any?, _ best: Any?) -> Any? {
     let d = stringFind(name, ".lambda", i)
     if d < 0 {
-        if (best > 0 && xaDwDigits(name, best + 7) != nil) {
+        if (best > 0 && (xaDwDigits(name, best + 7)) != nil) {
             return substring(name, 0, best)
         } else {
             return name
@@ -715,13 +715,13 @@ func xaDwPrimaryLabel(_ lbls: Any?, _ best: Any?) -> Any? {
         return best
     } else if best == nil {
         return xaDwPrimaryLabel(lbls.1, lbls.0)
-    } else if (xaDwPrefixP(lbls.0, "xfn") != nil && !(xaDwPrefixP(best, "xfn") != nil)) {
+    } else if ((xaDwPrefixP(lbls.0, "xfn")) != nil && !((xaDwPrefixP(best, "xfn")) != nil)) {
         return xaDwPrimaryLabel(lbls.1, lbls.0)
-    } else if (xaDwPrefixP(best, "xfn") != nil && !(xaDwPrefixP(lbls.0, "xfn") != nil)) {
+    } else if ((xaDwPrefixP(best, "xfn")) != nil && !((xaDwPrefixP(lbls.0, "xfn")) != nil)) {
         return xaDwPrimaryLabel(lbls.1, best)
     } else if Int64(lbls.0.count) < Int64(best.count) {
         return xaDwPrimaryLabel(lbls.1, lbls.0)
-    } else if (Int64(lbls.0.count) == Int64(best.count) && xaDwStrLessP(lbls.0, best, 0) != nil) {
+    } else if (Int64(lbls.0.count) == Int64(best.count) && (xaDwStrLessP(lbls.0, best, 0)) != nil) {
         return xaDwPrimaryLabel(lbls.1, lbls.0)
     } else {
         return xaDwPrimaryLabel(lbls.1, best)
@@ -822,7 +822,7 @@ func xaDwGet2(_ m: Any?, _ a: Any?, _ b: Any?) -> Any? {
 func xaDwRecFid(_ lbls: Any?) -> Any? {
     if lbls == nil {
         return -1
-    } else if (xaDwPrefixP(lbls.0, "xfn_") != nil && xaDwDigits(lbls.0, 4) != nil) {
+    } else if ((xaDwPrefixP(lbls.0, "xfn_")) != nil && (xaDwDigits(lbls.0, 4)) != nil) {
         return xaDwDigits(lbls.0, 4)
     } else {
         return xaDwRecFid(lbls.1)
@@ -1052,7 +1052,7 @@ func xaDwRtEntries(_ s: Any?, _ i: Any?, _ n: Any?, _ a64: Any?, _ acc: Any?) ->
             e,
             n,
             a64,
-            ((b >= n || xaStdIsDelim(charCodeAt(s, b)) != nil) ? acc : ((substring(s, b, e), j), acc))
+            ((b >= n || (xaStdIsDelim(charCodeAt(s, b))) != nil) ? acc : ((substring(s, b, e), j), acc))
         )
     } else {
         let q = stringFind(s, "\"", j) + 1
@@ -1169,7 +1169,7 @@ func xaDwResolveMaps(_ maps: Any?, _ cdir: Any?, _ acc: Any?) -> Any? {
 func xaDwMapFind(_ maps: Any?, _ p: Any?) -> Any? {
     if maps == nil {
         return nil
-    } else if xaDwDirPrefixP(p, maps.0.0) != nil {
+    } else if (xaDwDirPrefixP(p, maps.0.0)) != nil {
         return maps.0
     } else {
         return xaDwMapFind(maps.1, p)
@@ -1180,7 +1180,7 @@ func xaDwMapFind(_ maps: Any?, _ p: Any?) -> Any? {
 func xaDwDirPrefixP(_ p: Any?, _ old: Any?) -> Any? {
     let n = Int64(old.count)
     return (n > 0 &&
-        xaDwPrefixP(p, old) != nil &&
+        (xaDwPrefixP(p, old)) != nil &&
         (n == Int64(p.count) || charCodeAt(old, n - 1) == 47 || charCodeAt(p, n) == 47))
 }
 
@@ -1219,7 +1219,7 @@ func xaDwRelAll(_ root: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
         return xaDwRelAll(
             root,
             ps.1,
-            (((r != nil && xaDwPrefixP(p, r) != nil) ? substring(p, Int64(r.count), Int64(p.count)) : p), acc)
+            (((r != nil && (xaDwPrefixP(p, r)) != nil) ? substring(p, Int64(r.count), Int64(p.count)) : p), acc)
         )
     }
 }
@@ -1235,7 +1235,7 @@ func xaDwDisplay(_ dbg: Any?) -> Any? {
     return [
         xaDwMapPath(maps, cdir),
         xaDwMapAll(maps, xaDwNormAll(nth(1, dbg), nil), nil),
-        ((stringp(root) && xaDwMapFind(maps, root) != nil) ? xaDwMapPath(maps, root) : "."),
+        ((stringp(root) && (xaDwMapFind(maps, root)) != nil) ? xaDwMapPath(maps, root) : "."),
         xaDwRelAll(nth(4, dbg), nth(2, dbg), nil)
     ]
 }
@@ -1409,10 +1409,10 @@ func xaDwStructFieldSpecs(_ s: Any?, _ i: Any?, _ n: Any?, _ dataP: Any?, _ tnam
         let items = xaDwListItems(s, j + 1, n, nil)
         let nxs = Int64(items.count)
         let tailOk = (nxs == 2 ||
-            (nxs == 3 && (nth(2, items)).1 != nil) ||
+            (nxs == 3 && ((nth(2, items)).1) != nil) ||
             (nxs >= 3 && (nth(2, items)).0 == ":where"))
         let texprOk = (nxs >= 2 &&
-            ((nth(1, items)).1 != nil || xaDwTexprSymP((nth(1, items)).0, tnames, tpset, pfx) != nil))
+            (((nth(1, items)).1) != nil || (xaDwTexprSymP((nth(1, items)).0, tnames, tpset, pfx)) != nil))
         if items == nil {
             return xaDwStructFieldSpecs(s, nxt, n, dataP, tnames, aliases, tpset, pfx, acc)
         } else if dataP != nil {
@@ -1528,7 +1528,7 @@ func xaDwFormStructs(_ s: Any?, _ n: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, 
             let isRaw = (!(isGen != nil) &&
                 nf >= 1 &&
                 nf <= 6 &&
-                (xaDwAllFieldTyP(fs, "i64") != nil || xaDwAllFieldTyP(fs, "f64") != nil))
+                ((xaDwAllFieldTyP(fs, "i64")) != nil || (xaDwAllFieldTyP(fs, "f64")) != nil))
             let frecs = (isRaw != nil ? xaDwMakeFieldRecs(fs, 16, nil, nil) : xaDwMakeFieldRecs(fs, 24, true, nil))
             let bsz = ((isRaw != nil ? 16 : 24)) + (8 * nf)
             return ([qn, "struct:" + stringDowncase(qn), bsz, frecs], acc)
@@ -1690,7 +1690,7 @@ func xaDwTdeclTexts(_ txts: Any?, _ st: Any?) -> Any? {
     } else {
         let txt = txts.0
         let n = Int64(txt.count)
-        let s0 = ((n >= 2 && stringEqAt(txt, 0, "#!") != nil) ? xaStdTokComment(txt, 2, n) : 0)
+        let s0 = ((n >= 2 && (stringEqAt(txt, 0, "#!")) != nil) ? xaStdTokComment(txt, 2, n) : 0)
         return xaDwTdeclTexts(txts.1, xaDwTdeclTop(txt, s0, n, st))
     }
 }
@@ -1702,7 +1702,7 @@ func xaDwScanStructsTexts(_ txts: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: 
     } else {
         let txt = txts.0
         let n = Int64(txt.count)
-        let s0 = ((n >= 2 && stringEqAt(txt, 0, "#!") != nil) ? xaStdTokComment(txt, 2, n) : 0)
+        let s0 = ((n >= 2 && (stringEqAt(txt, 0, "#!")) != nil) ? xaStdTokComment(txt, 2, n) : 0)
         return xaDwScanStructsTexts(
             txts.1,
             tnames,
@@ -2250,7 +2250,7 @@ func xaDwFilterVarBlocks(_ vs: Any?, _ used: Any?, _ acc: Any?) -> Any? {
         if (Int64(v.count) > 8 && v[6] != nil) {
             let s = v[7]
             let e = v[8]
-            if xaDwRangeOverlapsP(s, e, used) != nil {
+            if (xaDwRangeOverlapsP(s, e, used)) != nil {
                 return xaDwFilterVarBlocks(vs.1, used, ([v[0], v[1], v[2], v[3], v[4], v[5], nil, s, e], acc))
             } else {
                 return xaDwFilterVarBlocks(vs.1, ((s, e), used), (v, acc))
@@ -2749,7 +2749,7 @@ func xaDwX64FfiFindPro(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ evs: Any?) -> An
         return -1
     } else if ({
         let p = evs.0.0
-        return (xaDwcPkKind(evs.0.1) == 1 && xaDwX64FfiProP(s, off, fnlen, p) != nil)
+        return (xaDwcPkKind(evs.0.1) == 1 && (xaDwX64FfiProP(s, off, fnlen, p)) != nil)
     }()) != nil {
         return evs.0.0
     } else {
@@ -2983,7 +2983,7 @@ func xaDwX64FfiFnOps(_ s: Any?, _ off: Any?, _ fnlen: Any?) -> Any? {
         return nil
     } else {
         let tgts = xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs, fnlen, nil, nil)), -1, nil)
-        if !(xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, nil) != nil) {
+        if !((xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, nil)) != nil) {
             return nil
         } else {
             let pts = xaDwcDedup(xaDwcMergeAsc((0, xaDwcEvPoints(evs, fnlen, nil)), tgts, nil), -1, nil)

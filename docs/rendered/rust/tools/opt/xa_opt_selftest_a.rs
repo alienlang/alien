@@ -1882,7 +1882,7 @@ pub fn xao_st_w2c_type_decls(laws: Val, tmp_dir: Val) -> Val {
                 let (of, _sv, _cr) = xao_optimize_program_guarded(tail(pt), laws, 4, 250, None, tmp_dir);
                 (of == type_exp)
             })) {
-            (!(head(xao_parse_program("(type (Alias a) (fn (a) a))\n(def f (x) (->> x (+ 1)))\n"))).is_none())
+            (!((head(xao_parse_program("(type (Alias a) (fn (a) a))\n(def f (x) (->> x (+ 1)))\n"))).is_none()))
         } else {
             None
         }
@@ -2035,7 +2035,7 @@ pub fn xao_st_w2c_gen_headers(laws: Val, tmp_dir: Val) -> Val {
     };
     let gen_thr_ok = (
         (head(xao_parse_program("(def (f a) ((x a)) -> (a (->>)) x)"))).is_none() &&
-        (!(head(xao_parse_program("(def (f a) ((x a)) -> (a (->> result)) x)"))).is_none())
+        (!((head(xao_parse_program("(def (f a) ((x a)) -> (a (->> result)) x)"))).is_none()))
     );
     let r2 = xao_st_report("w2c-gen-fn-headers", if al_truthy(&(gen_opt_ok)) {
         if al_truthy(&(gen_sh_ok)) {
@@ -2140,7 +2140,7 @@ pub fn xao_st_w2c_containers(laws: Val, tmp_dir: Val) -> Val {
                                                                                                                                                                                             if al_truthy(&(xao_user_struct_ret_p(vec![sym("struct"), sym("foo")]))) {
                                                                                                                                                                                                 (
                                                                                                                                                                                                     (head(xao_parse_program("(def f ((v (!vec i64))) -> ((!vec i64) (->>)) v)"))).is_none() &&
-                                                                                                                                                                                                    (!(head(xao_parse_program("(def f ((v (pvec (vec i64)))) -> (pvec (vec i64)) (->> v))"))).is_none())
+                                                                                                                                                                                                    (!((head(xao_parse_program("(def f ((v (pvec (vec i64)))) -> (pvec (vec i64)) (->> v))"))).is_none()))
                                                                                                                                                                                                 )
                                                                                                                                                                                             } else {
                                                                                                                                                                                                 None
@@ -2996,7 +2996,7 @@ pub fn xao_st_n07_cli_lib_dir(laws: Val, tmp_dir: Val, lib1: Val, lib2: Val) -> 
             (
                 (xao_validate_lib_dirs(vec![lib1, lib2])).is_none() &&
                 (
-                    (!(xao_validate_lib_dirs(vec![xao_path_join(tmp_dir, "no-such-dir")])).is_none()) &&
+                    (!((xao_validate_lib_dirs(vec![xao_path_join(tmp_dir, "no-such-dir")])).is_none())) &&
                     head(cli_miss).is_none()
                 )
             )
@@ -3617,7 +3617,7 @@ pub fn xao_st_t7_typed_lambda(laws: Val, tmp_dir: Val, ep_e: Val, lmap: Val, iv_
                         iv_n
                     )).is_none() &&
                     (
-                        (!(head(xao_parse_program("(def f () (lambda ((x i64)) -> (? i64) (->> x (+ 1))))"))).is_none()) &&
+                        (!((head(xao_parse_program("(def f () (lambda ((x i64)) -> (? i64) (->> x (+ 1))))"))).is_none())) &&
                         (head(xao_parse_program("(def f () (lambda ((x i64)) -> (? i64) (->>)))"))).is_none()
                     )
                 )
@@ -3985,7 +3985,7 @@ pub fn xao_st_t7_effect_headers(laws: Val, tmp_dir: Val, tp_a: Val, ep_e: Val) -
                         }
                     })) {
                     (
-                        (!(head(xao_parse_program("(def (f !e) ((x i64)) -> i64 !e (->> x (+ 1)))"))).is_none()) &&
+                        (!((head(xao_parse_program("(def (f !e) ((x i64)) -> i64 !e (->> x (+ 1)))"))).is_none())) &&
                         (head(xao_parse_program("(def (f !e) ((x i64)) -> i64 !e (->>))"))).is_none()
                     )
                 } else {

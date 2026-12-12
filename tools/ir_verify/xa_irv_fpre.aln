@@ -601,6 +601,16 @@
 (def- xav-fp-vex-m1-imm8-p ((op i64)) -> bool
   (or (and (fx>= op 112) (fx<= op 115)) (fx= op 194) (fx= op 196) (fx= op 197) (fx= op 198)))
 
+;; True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
+;; `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
+;; vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+(def- xav-fp-avx2-int-op-p ((map-sel i64) (op i64)) -> bool
+  (or (and (fx= map-sel 2) (fx= op 89))
+      (and (fx= map-sel 3) (or (fx= op 56) (fx= op 57)))
+      (and (fx= map-sel 1)
+           (or (fx= op 251) (fx= op 219) (fx= op 244) (fx= op 108) (fx= op 115) (fx= op 112)
+               (fx= op 212) (fx= op 239) (fx= op 235) (fx= op 116) (fx= op 111) (fx= op 127)))))
+
 ;; Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
 (def- xav-fp-dec-vex ((s str) (p0 i64) (p i64) (end i64) (pc i64)) -> vec
   (let* ((v0 (at s p)) (vex3 (fx= v0 196)) (hdr (if vex3 3 2)))
@@ -610,6 +620,7 @@
              (map-sel (if vex3 (fxand b1 31) 1))
              (rex-r (if (fx= (fxand b1 128) 0) 1 0))
              (rex-b (if (and vex3 (fx= (fxand b1 32) 0)) 1 0))
+             (vex-l (not (fx= (fxand (at s (fx+ p (if vex3 2 1))) 4) 0)))
              (op (at s (fx+ p hdr)))
              (p-mrm (fx+ p (fx+ hdr 1))))
         (cond
@@ -623,6 +634,8 @@
                   (p-end (if (and (fx>= p-imm 0) has-imm) (fx+ p-imm 1) p-imm))
                   (fpx (cond
                          ((and (fx= map-sel 2) (xav-fp-fma3-op-p op)) 'fma)
+                         ((and vex-l (xav-fp-avx2-int-op-p map-sel op)) 'fma)
+                         ((and vex3 (fx= map-sel 1) (or (fx= op 110) (fx= op 126))) 'fma)
                          ((or (and (fx= map-sel 2) (fx= op 19)) (and (fx= map-sel 3) (fx= op 29))) 'f16c)
                          (t nil)))
                   (wr-p (and (fx= map-sel 1) (or (fx= op 17) (fx= op 127) (fx= op 41) (fx= op 214))))
@@ -1972,6 +1985,14 @@
                       (list "gsload" "xa_init_program" 'stub c-gsl "forbidden RIP-relative access to guard flag")
                       (list "fscmp" "xa_init_program" 'stub c-fsc "forbidden RIP-relative access to guard flag")
                       (list "fma-stub" "xa_init_program" 'stub fma-ret "contains forbidden FMA/F16C instruction")
+                      (list "avx2-vpaddq-unguarded" "xfn_u" 'user (xav-fp-u-bytes '(197 245 212 194 195) nil) "UNGUARDED")
+                      (list "avx2-vpxor-unguarded" "xfn_u" 'user (xav-fp-u-bytes '(196 225 117 239 194 195) nil) "UNGUARDED")
+                      (list "avx2-vmovdqu-unguarded" "xfn_u" 'user (xav-fp-u-bytes '(196 225 126 111 193 195) nil) "UNGUARDED")
+                      (list "avx2-vpsubq-unguarded" "xfn_u" 'user (xav-fp-u-bytes '(196 225 117 251 194 195) nil) "UNGUARDED")
+                      (list "avx-vmovq-unguarded" "xfn_u" 'user (xav-fp-u-bytes '(196 225 249 110 192 195) nil) "UNGUARDED")
+                      (list "avx2-vpaddq-guarded" "xfn_u" 'user
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-fma)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195 197 245 212 194 195) nil)) "GUARDED")
                       (list "highbyte" "rt_unit" 'rt c-hb1 "UNGUARDED")
                       (list "highbyte2" "rt_unit" 'rt c-hb2 "UNGUARDED")))
          (e1 (xav-fp-u-run-cases cases)))

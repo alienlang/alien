@@ -1602,7 +1602,7 @@ function xaAirOptKbRwInt(ins, dn, av, ctx, tmp, acc) {
   const avM = head(ctx);
   const c = xaAirOptKbConst(av);
   const src = xaAirOptKbSrc(av);
-  if ((!(nth(2n, ctx)).has(dn))) {
+  if ((!((nth(2n, ctx)).has(dn)))) {
     return null;
   } else if ((!(c === null))) {
     if (((!al_truthy(xaAirLFixnumFits(c))) || al_truthy(xaAirOptKbConstFormP(ins, c)))) {

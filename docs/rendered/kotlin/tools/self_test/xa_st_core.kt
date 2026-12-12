@@ -163,7 +163,7 @@ fun xatTrimRight(s: Any?, end: Any?, lo: Any?): Any? {
         end <= lo -> {
             return lo
         }
-        xatIsWsCc(s[(end - 1L).toInt()]) != null -> {
+        (xatIsWsCc(s[(end - 1L).toInt()])) != null -> {
             return xatTrimRight(s, end - 1L, lo)
         }
         else -> {
@@ -370,7 +370,7 @@ fun xatCheckAllTokens(s: Any?, toks: Any?): Any? {
         toks == null -> {
             return null
         }
-        xatContains(s, toks.first) != null -> {
+        (xatContains(s, toks.first)) != null -> {
             return xatCheckAllTokens(s, toks.second)
         }
         else -> {
@@ -402,7 +402,7 @@ fun xatWhichLoop(name: Any?, dirs: Any?): Any? {
     } else {
         val p = dirs.first + "/" + name
         val st = sysStat(p)
-        if (st != null && !(nth(3L, st) != null) && !((nth(2L, st) and 73L) == 0L)) {
+        if (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L)) {
             return p
         } else {
             return xatWhichLoop(name, dirs.second)
@@ -444,7 +444,7 @@ fun xatTdOf(path: Any?): Any? {
             return path
         } else {
             val nxt = sl + 1L
-            if (stringEqAt(path, nxt, "c_") != null) {
+            if ((stringEqAt(path, nxt, "c_")) != null) {
                 val sl2 = stringFind(path, "/", nxt)
                 if (sl2 < 0L) {
                     return path
@@ -563,7 +563,7 @@ fun xatCheckLddStatic(bin: Any?, label: Any?): Any? {
     } else {
         val res = sysExec(listOf(ldd, bin), "")
         val comb = stringDowncase(cadr(res) + nth(2L, res))
-        if (xatContains(comb, "not a dynamic executable") != null) {
+        if ((xatContains(comb, "not a dynamic executable")) != null) {
             return null
         } else {
             return label + " ldd not static: " + xatTrunc(comb, 200L)
@@ -591,7 +591,7 @@ fun xatCountInsnLinesLoop(s: Any?, pos: Any?, acc: Any?): Any? {
 // "" when the disassembly looks sane, else the failure reason.
 fun xatObjdumpVerdict(out: Any?, label: Any?): Any? {
     when {
-        xatContains(out, "(bad)") != null -> {
+        (xatContains(out, "(bad)")) != null -> {
             return label + " objdump found (bad) opcode"
         }
         xatCountInsnLinesLoop(out, 0L, 0L) < xatMinObjdumpInsns() -> {
@@ -734,7 +734,7 @@ fun xatDmPathSafeLoop(s: Any?, i: Any?, n: Any?): Any? {
 
 // Check that a socket path is a non-empty string free of ASCII control bytes before launching a compiler daemon.
 fun xatDmPathSafeP(s: Any?): Any? {
-    return (stringp(s) && s.size > 0L && xatDmPathSafeLoop(s, 0L, s.size) != null)
+    return (stringp(s) && s.size > 0L && (xatDmPathSafeLoop(s, 0L, s.size)) != null)
 }
 
 // Escape `"` and `\` bytes in a string in linear slices for S-expression daemon RPC requests.
@@ -907,10 +907,10 @@ fun xatDmCompileEx(dm: Any?, comp: Any?, lp: Any?, bp: Any?, o2: Any?): Any? {
             val req = "(compile-v2 \"" + xatDmEscape(alp) + "\" \"" + xatDmEscape(abp) + "\" nil t t " + (if (o2 != null) "t" else "nil") + " nil nil nil nil \"" + fp + "\" \"" + xatDmEscape(cwd) + "\")\n"
             val reply = xatDmRpc(sock, req, 60000L)
             when {
-                (stringp(reply) && xatStartswith(reply, "OK ") != null) -> {
+                (stringp(reply) && (xatStartswith(reply, "OK ")) != null) -> {
                     return Triple(true, sub(reply, 3L, reply.size), true)
                 }
-                (stringp(reply) && xatStartswith(reply, "ERR ") != null) -> {
+                (stringp(reply) && (xatStartswith(reply, "ERR ")) != null) -> {
                     return Triple(null, sub(reply, 4L, reply.size), true)
                 }
                 else -> {
@@ -1472,7 +1472,7 @@ fun xatHdrSym(hdr: Any?, allowEff: Any?, allowCon: Any?): Any? {
             symbolp(hdr.first) &&
             !(stringDowncase(hdr.first.toString()) == "t") &&
             pairp(hdr.second) &&
-            xatTparamsValidP(hdr.second, emptyMap(), allowEff, allowCon) != null) -> {
+            (xatTparamsValidP(hdr.second, emptyMap(), allowEff, allowCon)) != null) -> {
             return hdr.first
         }
         else -> {
@@ -1597,7 +1597,7 @@ fun xatStructFields(f: Any?, tpset: Any?, tdecls: Any?): Any? {
                     if (symbolp(f0.first) &&
                         pairp(f0.second) &&
                         cddr(f0) == null &&
-                        xatIsTypeSpec(nth(1L, f0), tpset, tdecls) != null) {
+                        (xatIsTypeSpec(nth(1L, f0), tpset, tdecls)) != null) {
                         return r2
                     } else {
                         return f0
@@ -2350,7 +2350,7 @@ fun xatAuditThreadSteps(fn: Any?, steps: Any?, bound: Any?, arities: Any?, built
                                 Pair(fn + ":call_local:" + sh, issues)
                             }
                             arities.containsKey(sh) -> {
-                                if (xatArityCallOkP(sh, 1L, arities) != null) {
+                                if ((xatArityCallOkP(sh, 1L, arities)) != null) {
                                     issues
                                 } else {
                                     Pair(fn + ":arity:" + sh, issues)
@@ -2390,7 +2390,7 @@ fun xatAuditThreadSteps(fn: Any?, steps: Any?, bound: Any?, arities: Any?, built
                                     Pair(fn + ":call_local:" + sh, issues)
                                 }
                                 arities.containsKey(sh) -> {
-                                    if (xatArityCallOkP(sh, xatListLen(sargs) + 1L, arities) != null) {
+                                    if ((xatArityCallOkP(sh, xatListLen(sargs) + 1L, arities)) != null) {
                                         issues
                                     } else {
                                         Pair(fn + ":arity:" + sh, issues)
@@ -2609,7 +2609,7 @@ fun xatAuditWalk(fn: Any?, stk: Any?, arities: Any?, builtins: Any?, specials: A
                                         Pair(fn + ":call_local:" + h, issues)
                                     }
                                     arity != null -> {
-                                        if (xatArityCallOkP(h, xatListLen(args), arities) != null) {
+                                        if ((xatArityCallOkP(h, xatListLen(args), arities)) != null) {
                                             issues
                                         } else {
                                             Pair(fn + ":arity:" + h, issues)
@@ -2798,16 +2798,16 @@ fun xatTraitSigsOkLoop(sigs: Any?): Any? {
                 sg.first != null &&
                 symbolp(sg.first) &&
                 pairp(sg.second) &&
-                run {
+                (run {
                     if (xatIsDefunHead(sg.first) != null) {
                         (xatDefHdrSym(cadr(sg)) != null &&
                             pairp(cddr(sg)) &&
-                            xatProperListP(nth(2L, sg)) != null &&
+                            (xatProperListP(nth(2L, sg))) != null &&
                             xatListLen(sg) >= 4L)
                     } else {
                         (xatProperListP(cadr(sg)) != null && pairp(cadr(sg)) && xatListLen(sg) >= 4L)
                     }
-                } != null &&
+                }) != null &&
                 xatTraitSigsOkLoop(sigs.second) != null)
         }
     }
@@ -3002,7 +3002,7 @@ fun xatTrImplClauses(cls: Any?, bad: Any?): Any? {
             val body = xatDefunBody(f)
             return xatTrImplClauses(
                 cls.second,
-                if (xatTrWalk(fn, xatTrPushSeq(body, true, null)) != null) Pair(fn, bad) else bad
+                if ((xatTrWalk(fn, xatTrPushSeq(body, true, null))) != null) Pair(fn, bad) else bad
             )
         } else {
             return xatTrImplClauses(cls.second, bad)
@@ -3031,7 +3031,7 @@ fun xatAuditTailRecLoop(forms: Any?, bad: Any?): Any? {
                     val fn = hsym.toString()
                     val body = xatDefunBody(f)
                     val stk = xatTrPushSeq(body, true, null)
-                    if (xatTrWalk(fn, stk) != null) {
+                    if ((xatTrWalk(fn, stk)) != null) {
                         return xatAuditTailRecLoop(forms.second, Pair(fn, bad))
                     } else {
                         return xatAuditTailRecLoop(forms.second, bad)
@@ -3056,7 +3056,7 @@ fun xatCheckNsLoop(names: Any?, bad: Any?): Any? {
         return reverse(bad)
     } else {
         val d = names.first
-        if (xatStartswith(d, "xa-") != null || xatStartswith(d, "make-xa-") != null) {
+        if ((xatStartswith(d, "xa-")) != null || (xatStartswith(d, "make-xa-")) != null) {
             return xatCheckNsLoop(names.second, bad)
         } else {
             return xatCheckNsLoop(names.second, Pair(d, bad))
@@ -3070,7 +3070,7 @@ fun xatCheckTypeNsLoop(tnames: Any?, bad: Any?): Any? {
         return reverse(bad)
     } else {
         val d = tnames.first
-        if (xatStartswith(d, "xa-") != null) {
+        if ((xatStartswith(d, "xa-")) != null) {
             return xatCheckTypeNsLoop(tnames.second, bad)
         } else {
             return xatCheckTypeNsLoop(tnames.second, Pair(d, bad))
@@ -3120,16 +3120,16 @@ fun xatScanDefNameStart(s: Any?, idx: Any?, n: Any?): Any? {
 fun xatScanDefAt(txt: Any?, pos: Any?, n: Any?, fname: Any?, sibMap: Any?): Any? {
     val kwLen = run {
         when {
-            stringEqAt(txt, pos, "(def ") != null -> {
+            (stringEqAt(txt, pos, "(def ")) != null -> {
                 5L
             }
-            stringEqAt(txt, pos, "(defun ") != null -> {
+            (stringEqAt(txt, pos, "(defun ")) != null -> {
                 7L
             }
-            stringEqAt(txt, pos, "(defun-local ") != null -> {
+            (stringEqAt(txt, pos, "(defun-local ")) != null -> {
                 13L
             }
-            stringEqAt(txt, pos, "(def- ") != null -> {
+            (stringEqAt(txt, pos, "(def- ")) != null -> {
                 6L
             }
             else -> {
@@ -3179,7 +3179,7 @@ fun xatScanSiblingsLoop(parentDir: Any?, files: Any?, sibMap: Any?, fcnt: Any?):
         return Pair(sibMap, fcnt)
     } else {
         val fn = files.first
-        if (xatEndswith(fn, ".aln") != null) {
+        if ((xatEndswith(fn, ".aln")) != null) {
             val p = xatPathJoin(parentDir, fn)
             val st = sysStat(p)
             if (st != null && (nth(3L, st)) == null) {
@@ -3203,8 +3203,8 @@ fun xatScanToolSubdirsLoop(toolsDir: Any?, entries: Any?, sibMap: Any?, fcnt: An
     } else {
         val e = entries.first
         val p = xatPathJoin(toolsDir, e)
-        val st = if (e == "cli" || e == "scripts" || xatStartswith(e, ".") != null) null else sysStat(p)
-        if (st != null && nth(3L, st) != null) {
+        val st = if (e == "cli" || e == "scripts" || (xatStartswith(e, ".")) != null) null else sysStat(p)
+        if (st != null && (nth(3L, st)) != null) {
             val (m2, c2) = xatScanSiblingsLoop(p, sysReaddir(p), sibMap, fcnt)
             return xatScanToolSubdirsLoop(toolsDir, entries.second, m2, c2)
         } else {
@@ -3254,7 +3254,7 @@ fun xatFindDefFormsByPrefix(forms: Any?, prefix: Any?, acc: Any?): Any? {
     } else {
         val f = forms.first
         val hsym = if (pairp(f) && pairp(f.second) && symbolp(f.first) && xatIsDefunHead(f.first) != null) xatDefHdrSym(nth(1L, f)) else null
-        val hit = (hsym != null && xatStartswith(hsym.toString(), prefix) != null)
+        val hit = (hsym != null && (xatStartswith(hsym.toString(), prefix)) != null)
         return xatFindDefFormsByPrefix(forms.second, prefix, if (hit != null) Pair(f, acc) else acc)
     }
 }
@@ -3308,7 +3308,7 @@ fun xatStdDefNames(forms: Any?, acc: Any?): Any? {
         val f = forms.first
         if (pairp(f) && pairp(f.second) && symbolp(f.first) && xatIsDefunHead(f.first) != null) {
             val hsym = xatDefHdrSym(nth(1L, f))
-            if (hsym != null && xatStartswith(hsym.toString(), "xa-std-") != null) {
+            if (hsym != null && (xatStartswith(hsym.toString(), "xa-std-")) != null) {
                 return xatStdDefNames(forms.second, Pair(hsym.toString(), acc))
             } else {
                 return xatStdDefNames(forms.second, acc)
@@ -3402,7 +3402,7 @@ fun xatCheckDefmacroNs(forms: Any?): Any? {
             pairp(forms.first.second) &&
             symbolp(cadr(forms.first))) -> {
             val nm = stringDowncase(cadr(forms.first).toString())
-            if (xatStartswith(nm, "xa-") != null) {
+            if ((xatStartswith(nm, "xa-")) != null) {
                 return xatCheckDefmacroNs(forms.second)
             } else {
                 return nm
@@ -3519,19 +3519,19 @@ fun xatPhase0Wave12Selfcheck(): Any? {
         (member("xa-bad-rec", btr)) == null -> {
             return "missed non-tail self-rec in generic def"
         }
-        xatMissingAny(bns, listOf("bad-fn", "badalias", "badgen", "make-xa-bad")) != null -> {
+        (xatMissingAny(bns, listOf("bad-fn", "badalias", "badgen", "make-xa-bad"))) != null -> {
             return "missed namespace violation on generic def or type alias"
         }
-        xatMissingAny(bvar, listOf("xa-bad-var:unknown:xa-env", "xa-bad-var:unbound:y")) != null -> {
+        (xatMissingAny(bvar, listOf("xa-bad-var:unknown:xa-env", "xa-bad-var:unbound:y"))) != null -> {
             return "missed unknown type-alias call or unbound runtime var"
         }
-        xatMissingAny(blet, listOf("xa-bad-let:bad_let", "xa-empty-let:bad_let", "xa-nob-let:bad_let")) != null -> {
+        (xatMissingAny(blet, listOf("xa-bad-let:bad_let", "xa-empty-let:bad_let", "xa-nob-let:bad_let"))) != null -> {
             return "missed malformed/empty let binding"
         }
-        xatMissingAny(btp, listOf("type:bad_decl", "def:bad_hdr")) != null -> {
+        (xatMissingAny(btp, listOf("type:bad_decl", "def:bad_hdr"))) != null -> {
             return "missed duplicate/reserved type parameter"
         }
-        (xatMissingAny(bimp, listOf("xa-imp-p:bad_params", "xa-imp-l:bad_let", "xa-imp-b:bad_body")) != null ||
+        ((xatMissingAny(bimp, listOf("xa-imp-p:bad_params", "xa-imp-l:bad_let", "xa-imp-b:bad_body"))) != null ||
             bimpTr != null) -> {
             return "improper list audit mismatch"
         }

@@ -122,7 +122,7 @@ enum AcrHttpClient {
                         return ([":status": status, ":reason": reason, ":version": version, ":headers": headers, ":body": br[1]], ((hasTe != nil || hasCl != nil) &&
                             Int64(br[2].count) == 0 &&
                             !(hasTe != nil && version == "HTTP/1.0") &&
-                            httpShouldKeepAliveP(version, headers) != nil))
+                            (httpShouldKeepAliveP(version, headers)) != nil))
                     }
                 }
             }
@@ -140,7 +140,7 @@ enum AcrHttpClient {
     static func httpRequestImpl<K, U>(_ host: String, _ port: Int64, _ method: String, _ path: String, _ headers: [K: U]?, _ body: String, _ timeoutMs: Int64) -> HttpClientResp? {
         let reqPath = ((stringp(path) && Int64(path.count) > 0) ? path : "/")
         if !(stringp(method) &&
-            httpTokenRangeP(method, 0, Int64(method.count)) != nil &&
+            (httpTokenRangeP(method, 0, Int64(method.count))) != nil &&
             wireAtomP(reqPath) != nil &&
             wireAtomP(host) != nil) {
             return nil
@@ -290,7 +290,7 @@ enum AcrHttpClient {
     /// True when method and request target are valid for one HTTP/1.1 request line.
     private static func requestTargetOkP(_ method: String, _ reqPath: String) -> Bool {
         return (stringp(method) &&
-            httpTokenRangeP(method, 0, Int64(method.count)) != nil &&
+            (httpTokenRangeP(method, 0, Int64(method.count))) != nil &&
             wireAtomP(reqPath) != nil)
     }
 
@@ -529,7 +529,7 @@ enum AcrHttpClient {
                     let __match = dlresSrc(br)
                     return Int64(Tls.acrTlsReadAhead(c).count) == 0
                 }()) != nil &&
-                httpShouldKeepAliveP(ver, hm) != nil)), rest: dlresRest(br), src: dlresSrc(br))
+                (httpShouldKeepAliveP(ver, hm)) != nil)), rest: dlresRest(br), src: dlresSrc(br))
         }
     }
 

@@ -455,7 +455,7 @@ func xaePvShapeFormC(_ hn: Any?, _ args: Any?) -> Any? {
 /// as a binder name, skipping quoted payloads (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol type).
 func xaePvDecl(_ d: Any?) -> Any? {
     if symbolp(d) {
-        if xaePvBadBindP(String(d), nil) != nil {
+        if (xaePvBadBindP(String(d), nil)) != nil {
             return xaePvForbid(String(d))
         } else {
             return true
@@ -563,13 +563,13 @@ func xaePvLetBnds(_ bnds: Any?) -> Any? {
                 let v = b.0
                 let _n = ({
                     if symbolp(v) {
-                        if xaePvBadBindP(String(v), true) != nil {
+                        if (xaePvBadBindP(String(v), true)) != nil {
                             return xaePvForbid(String(v))
                         } else {
                             return true
                         }
                     } else if (pairp(v) && symbolp(v.0)) {
-                        let _h = (xaePvBadBindP(String(v.0), true) != nil ? xaePvForbid(String(v.0)) : true)
+                        let _h = ((xaePvBadBindP(String(v.0), true)) != nil ? xaePvForbid(String(v.0)) : true)
                         return xaePvDeclList(v.1)
                     } else if pairp(v) {
                         return xaePvDecl(v)
@@ -578,7 +578,7 @@ func xaePvLetBnds(_ bnds: Any?) -> Any? {
                     }
                 }())
                 return xaePvExprs(b.1, nil)
-            } else if (symbolp(b) && xaePvBadBindP(String(b), true) != nil) {
+            } else if (symbolp(b) && (xaePvBadBindP(String(b), true)) != nil) {
                 return xaePvForbid(String(b))
             } else {
                 return true
@@ -596,7 +596,7 @@ func xaePvSymsOrExprs(_ xs: Any?, _ allowLicm: Any?) -> Any? {
         return true
     } else if pairp(xs) == nil {
         if symbolp(xs) {
-            if xaePvBadBindP(String(xs), allowLicm) != nil {
+            if (xaePvBadBindP(String(xs), allowLicm)) != nil {
                 return xaePvForbid(String(xs))
             } else {
                 return true
@@ -606,7 +606,7 @@ func xaePvSymsOrExprs(_ xs: Any?, _ allowLicm: Any?) -> Any? {
         }
     } else {
         let x = xs.0
-        let _a = (symbolp(x) ? (xaePvBadBindP(String(x), allowLicm) != nil ? xaePvForbid(String(x)) : true) : xaePvExpr(x, nil))
+        let _a = (symbolp(x) ? ((xaePvBadBindP(String(x), allowLicm)) != nil ? xaePvForbid(String(x)) : true) : xaePvExpr(x, nil))
         return xaePvSymsOrExprs(xs.1, allowLicm)
     }
 }
@@ -616,7 +616,7 @@ func xaePvTypedParams(_ ps: Any?) -> Any? {
     if ps == nil {
         return true
     } else if pairp(ps) == nil {
-        if (symbolp(ps) && xaePvBadBindP(String(ps), nil) != nil) {
+        if (symbolp(ps) && (xaePvBadBindP(String(ps), nil)) != nil) {
             return xaePvForbid(String(ps))
         } else {
             return true
@@ -625,13 +625,13 @@ func xaePvTypedParams(_ ps: Any?) -> Any? {
         let p = ps.0
         let _a = ({
             if symbolp(p) {
-                if xaePvBadBindP(String(p), nil) != nil {
+                if (xaePvBadBindP(String(p), nil)) != nil {
                     return xaePvForbid(String(p))
                 } else {
                     return true
                 }
             } else if (pairp(p) && pairp(p.1) && pairp(cddr(p)) && cddr(p).1 == nil) {
-                let _n = (symbolp(p.0) ? (xaePvBadBindP(String(p.0), nil) != nil ? xaePvForbid(String(p.0)) : true) : xaePvDecl(p.0))
+                let _n = (symbolp(p.0) ? ((xaePvBadBindP(String(p.0), nil)) != nil ? xaePvForbid(String(p.0)) : true) : xaePvDecl(p.0))
                 let _t = xaePvDecl(cadr(p))
                 return xaePvExpr(nth(2, p), nil)
             } else if pairp(p) {
@@ -678,8 +678,8 @@ func xaePvChkXatName(_ s: String) -> Bool {
 func xaePvDefForm(_ args: Any?) -> Any? {
     let fn = (pairp(args) ? xaeDefHdrName(args.0) : nil)
     let _x = (fn == nil ? true : xaePvChkXatName(String(fn)))
-    if (fn != nil && pairp(args.1) && xaePvParamListP(nth(1, args)) != nil) {
-        let _f = (xaePvBadBindP(String(fn), nil) != nil ? xaePvForbid(String(fn)) : true)
+    if (fn != nil && pairp(args.1) && (xaePvParamListP(nth(1, args))) != nil) {
+        let _f = ((xaePvBadBindP(String(fn), nil)) != nil ? xaePvForbid(String(fn)) : true)
         let _tp = (pairp(args.0) ? xaePvDeclList(args.0.1) : true)
         let _p = xaePvTypedParams(nth(1, args))
         let rest = args.1.1
@@ -783,7 +783,7 @@ func xaePvFormB(_ hn: Any?, _ args: Any?, _ istop: Any?) -> Any? {
         }
     } else if (hn == "setq" || hn == "defvar") {
         if (pairp(args) && symbolp(args.0)) {
-            if xaePvBadBindP(String(args.0), hn == "setq") != nil {
+            if (xaePvBadBindP(String(args.0), hn == "setq")) != nil {
                 return xaePvForbid(String(args.0))
             } else {
                 return xaePvExprs(args.1, nil)
@@ -944,7 +944,7 @@ func xaePvCaseKeys(_ ks: Any?, _ seen: Any?) -> Any? {
     } else {
         let tag = xaePvCaseKeyTag(ks.0)
         if (seen.index(forKey: tag) != nil) {
-            return xaeRaise("Duplicate case key " + (ks.0 == nil ? "nil" : String(ks.0)))
+            return xaeRaise("Duplicate case key " + ((ks.0 == nil ? "nil" : String(ks.0))))
         } else {
             return xaePvCaseKeys(ks.1, seen.merging([tag: true]) { _, new in new })
         }
@@ -1155,13 +1155,13 @@ func xaePviLetBnds(_ bnds: Any?) -> Any? {
                 let v = b.0
                 let _n = ({
                     if symbolp(v) {
-                        if xaePvBadBindP(String(v), true) != nil {
+                        if (xaePvBadBindP(String(v), true)) != nil {
                             return xaePvForbid(String(v))
                         } else {
                             return true
                         }
                     } else if (pairp(v) && symbolp(v.0)) {
-                        let _h = (xaePvBadBindP(String(v.0), true) != nil ? xaePvForbid(String(v.0)) : true)
+                        let _h = ((xaePvBadBindP(String(v.0), true)) != nil ? xaePvForbid(String(v.0)) : true)
                         return xaePvDeclList(v.1)
                     } else if pairp(v) {
                         return xaePvDecl(v)
@@ -1170,7 +1170,7 @@ func xaePviLetBnds(_ bnds: Any?) -> Any? {
                     }
                 }())
                 return xaePviList(b.1)
-            } else if (symbolp(b) && xaePvBadBindP(String(b), true) != nil) {
+            } else if (symbolp(b) && (xaePvBadBindP(String(b), true)) != nil) {
                 return xaePvForbid(String(b))
             } else {
                 return true
@@ -1218,7 +1218,7 @@ func xaePviDefParams(_ ps: Any?) -> Any? {
     if ps == nil {
         return true
     } else if symbolp(ps) {
-        if xaePvBadBindP(String(ps), nil) != nil {
+        if (xaePvBadBindP(String(ps), nil)) != nil {
             return xaePvForbid(String(ps))
         } else {
             return true
@@ -1227,13 +1227,13 @@ func xaePviDefParams(_ ps: Any?) -> Any? {
         let p = ps.0
         let _a = ({
             if symbolp(p) {
-                if xaePvBadBindP(String(p), nil) != nil {
+                if (xaePvBadBindP(String(p), nil)) != nil {
                     return xaePvForbid(String(p))
                 } else {
                     return true
                 }
             } else if (pairp(p) && pairp(p.1) && pairp(cddr(p))) {
-                let _n = (symbolp(p.0) ? (xaePvBadBindP(String(p.0), nil) != nil ? xaePvForbid(String(p.0)) : true) : xaePvDecl(p.0))
+                let _n = (symbolp(p.0) ? ((xaePvBadBindP(String(p.0), nil)) != nil ? xaePvForbid(String(p.0)) : true) : xaePvDecl(p.0))
                 let _t = xaePvDecl(cadr(p))
                 return xaePviList(cddr(p))
             } else if pairp(p) {
@@ -1290,7 +1290,7 @@ func xaePviExpr(_ e: Any?) -> Any? {
                 return xaePviList(tl)
             }
         } else if hn == "defmacro" {
-            let _n = ((pairp(tl) && symbolp(tl.0) && xaePvBadBindP(String(tl.0), nil) != nil) ? xaePvForbid(String(tl.0)) : true)
+            let _n = ((pairp(tl) && symbolp(tl.0) && (xaePvBadBindP(String(tl.0), nil)) != nil) ? xaePvForbid(String(tl.0)) : true)
             if (pairp(tl) && pairp(tl.1)) {
                 let _p = xaePviMacParams(cadr(tl))
                 return xaePviList(cddr(tl))
@@ -1299,7 +1299,7 @@ func xaePviExpr(_ e: Any?) -> Any? {
             }
         } else if (hn == "def" || hn == "defun" || hn == "def-" || hn == "defun-local") {
             let fn = (pairp(tl) ? xaeDefHdrName(tl.0) : nil)
-            let _n = ((fn != nil && xaePvBadBindP(String(fn), nil) != nil) ? xaePvForbid(String(fn)) : true)
+            let _n = ((fn != nil && (xaePvBadBindP(String(fn), nil)) != nil) ? xaePvForbid(String(fn)) : true)
             let _tp = ((pairp(tl) && pairp(tl.0)) ? xaePvDeclList(tl.0.1) : true)
             if (pairp(tl) && pairp(tl.1)) {
                 let _p = xaePviDefParams(cadr(tl))
@@ -1661,7 +1661,7 @@ func xaeMacChkOutLoop(_ stk: [Any], _ args: Any?, _ mid: Any?, _ am: Any?, _ did
         } else if (x == nil || numberp(x) || f64p(x) || stringp(x)) {
             return xaeMacChkOutLoop(rem, args, mid, am, dids, gm, privmap, macOwn)
         } else {
-            return xaeRaise("Macro output cannot contain a value with no source syntax: " + (xaeFuturep(x) != nil ? "#<future>" : formatSexp(x)))
+            return xaeRaise("Macro output cannot contain a value with no source syntax: " + ((xaeFuturep(x) != nil ? "#<future>" : formatSexp(x))))
         }
     }
 }
@@ -1713,7 +1713,7 @@ func xaeTopDefNames(_ forms: Any?, _ acc: XaeStrSet) -> XaeStrSet {
         return acc
     } else {
         let f = xaeUnwrapModTop(forms.0)
-        let nm = ((xaeImplDefHeadP((pairp(f) ? f.0 : nil)) != nil && pairp(f.1)) ? xaeDefHdrName(cadr(f)) : nil)
+        let nm = (((xaeImplDefHeadP((pairp(f) ? f.0 : nil))) != nil && pairp(f.1)) ? xaeDefHdrName(cadr(f)) : nil)
         return xaeTopDefNames(
             forms.1,
             ((symbolp(nm) && nm != nil) ? acc.merging([stringDowncase(String(nm)): true]) { _, new in new } : acc)
@@ -1816,7 +1816,7 @@ func xaeMacParseParams(_ ps: Any?, _ seen: Any?, _ fixed: Any?, _ mname: Any?) -
             pn == "t" ||
             pn == "&rest" ||
             xaeMacXamPfxP(pn) != nil ||
-            xaePvBadBindP(pn, nil) != nil) {
+            (xaePvBadBindP(pn, nil)) != nil) {
             return xaeRaise("Invalid defmacro rest parameter in " + mname)
         } else if (seen.index(forKey: pn) != nil) {
             return xaeRaise("Duplicate defmacro parameter " + pn + " in " + mname)
@@ -1835,7 +1835,7 @@ func xaeMacParseParams(_ ps: Any?, _ seen: Any?, _ fixed: Any?, _ mname: Any?) -
                     return xaeRaise("Malformed &rest parameter in defmacro " + mname)
                 } else {
                     let rn = stringDowncase(String(tl.0))
-                    if (rn == "&rest" || xaeMacXamPfxP(rn) != nil || xaePvBadBindP(rn, nil) != nil) {
+                    if (rn == "&rest" || xaeMacXamPfxP(rn) != nil || (xaePvBadBindP(rn, nil)) != nil) {
                         return xaeRaise("Invalid &rest parameter name in defmacro " + mname)
                     } else if (seen.index(forKey: rn) != nil) {
                         return xaeRaise("Duplicate defmacro parameter " + rn + " in " + mname)
@@ -1843,7 +1843,7 @@ func xaeMacParseParams(_ ps: Any?, _ seen: Any?, _ fixed: Any?, _ mname: Any?) -
                         return (reverse(fixed), tl.0)
                     }
                 }
-            } else if (xaeMacXamPfxP(pn) != nil || xaePvBadBindP(pn, nil) != nil) {
+            } else if (xaeMacXamPfxP(pn) != nil || (xaePvBadBindP(pn, nil)) != nil) {
                 return xaeRaise("Invalid defmacro parameter " + pn + " in " + mname)
             } else if (seen.index(forKey: pn) != nil) {
                 return xaeRaise("Duplicate defmacro parameter " + pn + " in " + mname)
@@ -1994,7 +1994,7 @@ func xaeMacMaxMg(_ stk: Any?, _ best: Any?) -> Any? {
 func xaeMacUsesCodeQqVec(_ v: Any?, _ i: Any?, _ n: Any?, _ depth: Any?, _ mset: Any?, _ lex: Any?) -> Any? {
     if i >= n {
         return nil
-    } else if xaeMacUsesCodeQq(v[i], depth, mset, lex) != nil {
+    } else if (xaeMacUsesCodeQq(v[i], depth, mset, lex)) != nil {
         return true
     } else {
         return xaeMacUsesCodeQqVec(v, i + 1, n, depth, mset, lex)
@@ -2025,7 +2025,8 @@ func xaeMacUsesCodeQq(_ form: Any?, _ depth: Any?, _ mset: Any?, _ lex: Any?) ->
         } else if (symbolp(hd) && stringDowncase(String(hd)) == "quasiquote" && pairp(tl) && tl.1 == nil) {
             return xaeMacUsesCodeQq(tl.0, depth + 1, mset, lex)
         } else {
-            return (xaeMacUsesCodeQq(hd, depth, mset, lex) != nil || xaeMacUsesCodeQq(tl, depth, mset, lex) != nil)
+            return ((xaeMacUsesCodeQq(hd, depth, mset, lex)) != nil ||
+                (xaeMacUsesCodeQq(tl, depth, mset, lex)) != nil)
         }
     }
 }
@@ -2125,7 +2126,7 @@ func xaeMacUsesCode(_ stk: Any?, _ mset: Any?) -> Any? {
             if (hn == "quote" || hn == "__xa_vec_lit") {
                 return xaeMacUsesCode(rem, mset)
             } else if (hn == "quasiquote" && pairp(tl) && tl.1 == nil) {
-                if xaeMacUsesCodeQq(tl.0, 0, mset, lex) != nil {
+                if (xaeMacUsesCodeQq(tl.0, 0, mset, lex)) != nil {
                     return true
                 } else {
                     return xaeMacUsesCode(rem, mset)
@@ -2835,7 +2836,7 @@ func xaeMacBlockedPass(_ forms: Any?, _ blocked: Any?, _ changed: Any?) -> Any? 
                 let nm = stringDowncase(String(xaeDefHdrName(cadr(f))))
                 let hlex = xaeMacBindPs(nth(2, f), [:])
                 if (!(blocked.index(forKey: nm) != nil) &&
-                    xaeMacUsesCode(xaeMacPushLex(cddr(f).1, hlex, nil), blocked) != nil) {
+                    (xaeMacUsesCode(xaeMacPushLex(cddr(f).1, hlex, nil), blocked)) != nil) {
                     return xaeMacBlockedPass(forms.1, blocked.merging([nm: true]) { _, new in new }, true)
                 } else {
                     return xaeMacBlockedPass(forms.1, blocked, changed)
@@ -2887,7 +2888,7 @@ func xaeMacPrepWave(_ forms: Any?, _ blocked: Any?, _ menv: Any?, _ mmap: Any?, 
                 let rawBody = cddr(f).1
                 let body0 = (rawBody.1 == nil ? rawBody.0 : ("progn", rawBody))
                 let mlex = xaeMacBindPs(nth(2, f), [:])
-                if xaeMacUsesCode([(body0, mlex)], blocked) != nil {
+                if (xaeMacUsesCode([(body0, mlex)], blocked)) != nil {
                     return xaeMacPrepWave(forms.1, blocked, menv, mmap, privmap, hasauth, authcounts)
                 } else {
                     let _nx = xaeMacChkNoXam([f])
@@ -2917,13 +2918,13 @@ func xaeMacPrepWave(_ forms: Any?, _ blocked: Any?, _ menv: Any?, _ mmap: Any?, 
                     xaeMacDefHasCapP(f) != nil ||
                     (pairp(cddr(f)) &&
                         pairp(cddr(f).1) &&
-                        xaeMacUsesCode(xaeMacPushLex(cddr(f).1, xaeMacBindPs(nth(2, f), [:]), nil), blocked) != nil)) {
+                        (xaeMacUsesCode(xaeMacPushLex(cddr(f).1, xaeMacBindPs(nth(2, f), [:]), nil), blocked)) != nil)) {
                     return xaeMacPrepWave(forms.1, blocked, menv, mmap, privmap, hasauth, authcounts)
                 } else {
                     return xaeMacPrepWave(forms.1, blocked, xaeMacTryEval(f, menv), mmap, privmap, hasauth, authcounts)
                 }
             } else if (hn == "struct" || hn == "defstruct" || hn == "data" || hn == "type") {
-                if xaeMacUsesCode([(f, [:])], blocked) != nil {
+                if (xaeMacUsesCode([(f, [:])], blocked)) != nil {
                     return xaeMacPrepWave(forms.1, blocked, menv, mmap, privmap, hasauth, authcounts)
                 } else {
                     return xaeMacPrepWave(forms.1, blocked, xaeMacTryEval(f, menv), mmap, privmap, hasauth, authcounts)
@@ -3126,7 +3127,7 @@ func xaeNflVecSameP(_ xs: Any?, _ v: Any?, _ i: Any?) -> Any? {
     if xs == nil {
         return true
     } else {
-        return (xs.0 == v[i] && xaeNflVecSameP(xs.1, v, i + 1) != nil)
+        return (xs.0 == v[i] && (xaeNflVecSameP(xs.1, v, i + 1)) != nil)
     }
 }
 
@@ -3233,13 +3234,13 @@ func xaeNflLoop(_ stk: Any?, _ vals: Any?) -> Any? {
         let x = fr.1
         if kind == 2 {
             let pr = xaeNflPopN(x.0, vals, nth(1, x))
-            return xaeNflLoop(stk.1, ((xaeNflSameP(pr.0, nth(2, x)) != nil ? nth(2, x) : pr.0), pr.1))
+            return xaeNflLoop(stk.1, (((xaeNflSameP(pr.0, nth(2, x))) != nil ? nth(2, x) : pr.0), pr.1))
         } else if kind == 3 {
             let pr = xaeNflPopN(x.0, vals, nil)
-            return xaeNflLoop(stk.1, ((xaeNflVecSameP(pr.0, x.1, 0) != nil ? x.1 : apply(vec, pr.0)), pr.1))
+            return xaeNflLoop(stk.1, (((xaeNflVecSameP(pr.0, x.1, 0)) != nil ? x.1 : apply(vec, pr.0)), pr.1))
         } else if kind == 7 {
             let pr = xaeNflPopN(x.0, vals.1, vals.0)
-            return xaeNflLoop(stk.1, ((xaeNflSameP(pr.0, x.1) != nil ? x.1 : pr.0), pr.1))
+            return xaeNflLoop(stk.1, (((xaeNflSameP(pr.0, x.1)) != nil ? x.1 : pr.0), pr.1))
         } else if kind == 8 {
             let a = vals.1.0
             let d = vals.0

@@ -3,7 +3,7 @@
 
 // Compare internal label prefixes without allocating slices for every audit or branch.
 fun xaAcrPStartsWithP(s: Any?, pfx: Any?): Any? {
-    return (stringp(s) && stringEqAt(s, 0L, pfx) != null)
+    return (stringp(s) && (stringEqAt(s, 0L, pfx)) != null)
 }
 
 // Index of the last "/" in nm at or before byte i, or -1 when nm has no module qualifier there.
@@ -202,7 +202,7 @@ private fun xaAcrPAllValOpsP(ops: Any?, valtbl: Any?): Any? {
             return null
         }
         (!(xaAirVOpTag(ops.first) == "imm-data") &&
-            xaAcrPValTypeP(xaAirVOpType(ops.first, valtbl)) != null) -> {
+            (xaAcrPValTypeP(xaAirVOpType(ops.first, valtbl))) != null) -> {
             return xaAcrPAllValOpsP(ops.second, valtbl)
         }
         else -> {
@@ -232,7 +232,7 @@ private fun xaAcrPHookModCaps(hk: Any?): Any? {
         rt == "rt_acr_tcp_sendfile" -> {
             return listOf("io", "net", "fs-ro")
         }
-        (xaAcrPStartsWithP(rt, "rt_acr_tcp") != null || xaAcrPStartsWithP(rt, "rt_acr_udp") != null) -> {
+        ((xaAcrPStartsWithP(rt, "rt_acr_tcp")) != null || (xaAcrPStartsWithP(rt, "rt_acr_udp")) != null) -> {
             return listOf("io", "net")
         }
         pairp(sc) -> {
@@ -271,7 +271,7 @@ private fun xaAcrPCheckHookSite(hk: Any?, tgt: Any?, ops: Any?, dstsOkP: Any?, v
         !(xaListLen(ops) == nth(2L, hk)) -> {
             error("acr-pass: hook stub " + tgt + " called with " + xaListLen(ops).toString() + " argument(s) in " + fnName + " (" + opstr + "), expected " + (nth(2L, hk)).toString())
         }
-        !(xaAcrPAllValOpsP(ops, valtbl) != null) -> {
+        !((xaAcrPAllValOpsP(ops, valtbl)) != null) -> {
             error("acr-pass: hook stub " + tgt + " called with a non-val argument in " + fnName + " (" + opstr + ")")
         }
         !(dstsOkP != null) -> {
@@ -380,7 +380,7 @@ private fun xaAcrPForbiddenBareP(nm: Any?): Any? {
 
 // Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
 private fun xaAcrPForbiddenSymP(nm: Any?): Any? {
-    return (xaAcrPStartsWithP(nm, "rt_") != null &&
+    return ((xaAcrPStartsWithP(nm, "rt_")) != null &&
         (xaAcrPForbiddenRtP(nm) != null || xaAcrPForbiddenCloP(nm) != null))
 }
 
@@ -793,7 +793,7 @@ private fun xaAcrPForbiddenHcloP(nm: Any?, userFns: Any?): Any? {
         return null
     } else {
         val prefixedP = xaAcrPStartsWithP(nm, "__xa_b_")
-        val shadowedP = (!(prefixedP != null) && xaSbHasP(nm, userFns) != null)
+        val shadowedP = (!(prefixedP != null) && (xaSbHasP(nm, userFns)) != null)
         when {
             xaAcrPForbiddenSymP(nm) != null -> {
                 return true
@@ -806,7 +806,7 @@ private fun xaAcrPForbiddenHcloP(nm: Any?, userFns: Any?): Any? {
                 val bi = xaBuiltinInfo(subnm)
                 return (xaAcrPForbiddenBareP(subnm) != null ||
                     (bi != null &&
-                        (xaAcrPForbiddenRtP(nth(1L, bi)) != null || xaAcrPForbiddenCloP(nth(2L, bi)) != null)))
+                        ((xaAcrPForbiddenRtP(nth(1L, bi))) != null || (xaAcrPForbiddenCloP(nth(2L, bi))) != null)))
             }
         }
     }
@@ -882,7 +882,7 @@ private fun xaAcrPFilterBcloRefs(refs: Any?, acc: Any?): Any? {
 private fun xaAcrPFnDeclaresCapP(fn: Any?, cap: Any?): Any? {
     val c = xaAirFnCaps(fn)
     val b = xaAcrPHookCapMask(cap)
-    return (numberp(c) && b > 0L && xaAirCapAllowedP(b, c) != null)
+    return (numberp(c) && b > 0L && (xaAirCapAllowedP(b, c)) != null)
 }
 
 // Return t iff a function attribute list attrs carries var-results (the function returns a variable number of values).
@@ -911,7 +911,7 @@ private fun xaAcrPCheckHookStub(fn: Any?, hk: Any?): Any? {
     val nm = xaAirFnName(fn)
     val params = xaAirFnParams(fn)
     when {
-        !(xaAcrPFnDeclaresCapP(fn, nth(1L, hk)) != null) -> {
+        !((xaAcrPFnDeclaresCapP(fn, nth(1L, hk))) != null) -> {
             error(xaCat4("acr-pass: hook stub ", nm, " must declare !", xaAcrPHookCapStr(nth(1L, hk))))
         }
         !(xaListLen(params) == nth(2L, hk)) -> {
@@ -1061,7 +1061,7 @@ private fun xaAcrPRwInst(ins: Any?, fnName: Any?, userFns: Any?, valtbl: Any?): 
         opstr == "h.clo.new" -> {
             val tgt = xaAirVCalleeName(args)
             when {
-                xaAcrPForbiddenHcloP(tgt, userFns) != null -> {
+                (xaAcrPForbiddenHcloP(tgt, userFns)) != null -> {
                     error(xaCat4("acr-pass: unsupported closure target in ", fnName, ": ", tgt))
                 }
                 (xaAcrPRewriteLinkHook(tgt, userFns)) != null -> {
@@ -1069,7 +1069,7 @@ private fun xaAcrPRwInst(ins: Any?, fnName: Any?, userFns: Any?, valtbl: Any?): 
                 }
                 else -> {
                     val prefixedP = xaAcrPStartsWithP(tgt, "__xa_b_")
-                    val shadowedP = (!(prefixedP != null) && xaSbHasP(tgt, userFns) != null)
+                    val shadowedP = (!(prefixedP != null) && (xaSbHasP(tgt, userFns)) != null)
                     val rw = if (shadowedP != null) null else xaAcrPRewriteActorClo(tgt)
                     xaAcrPAuditOpsStk(if (pairp(args)) args.second else null, fnName, opstr)
                     if (rw == null) {
@@ -1215,7 +1215,7 @@ private fun xaAcrPCollectSuccArgs(args: Any?, blkidx: Any?, seen: Any?, acc: Any
             }
         }
         val bhit = if (bname == null) null else xaSbGet(bname, blkidx)
-        if (bhit == null || xaSbHasP(bhit.second, seen) != null) {
+        if (bhit == null || (xaSbHasP(bhit.second, seen)) != null) {
             return xaAcrPCollectSuccArgs(args.second, blkidx, seen, acc)
         } else {
             val bid = bhit.second
@@ -1300,7 +1300,7 @@ private fun xaAcrPFindAllHeaders(b: Any?, nb: Any?, state: Any?, headers: Any?, 
         b >= nb -> {
             return headers
         }
-        xaSbHasP(b, state) != null -> {
+        (xaSbHasP(b, state)) != null -> {
             return xaAcrPFindAllHeaders(b + 1L, nb, state, headers, succsM)
         }
         else -> {
@@ -1355,7 +1355,7 @@ private fun xaAcrPProcBlks(blocks: Any?, i: Any?, nb: Any?, fnName: Any?, userFn
         val bname = xaAirBlkName(blk)
         val bparams = xaAirBlkParams(blk)
         val insts = xaAirBlkInsts(blk)
-        val isHdr = (preemptP != null && xaSbHasP(i, headers) != null)
+        val isHdr = (preemptP != null && (xaSbHasP(i, headers)) != null)
         if (isHdr != null) xaAcrPCheckNoPtrParams(bparams, fnName, bname) else true
         val ir = xaAcrPRwInstsLoop(insts, 0L, xaAirVNinsts(insts), fnName, userFns, valtbl, null, 0L)
         val insts1 = ir.first
@@ -1803,8 +1803,8 @@ fun xaAcrVerifyModPar(mod: Any?, allowPrivP: Any?): Any? {
         return xaAirVerifyModOpts(mod, allowPrivP)
     } else {
         val modAttrs = xaAirModAttrs(mod)
-        val ep = if (allowPrivP == null && xaAirVHasAttrP(modAttrs, "privileged") != null) listOf("[AIR verify] " + xaAirModName(mod).toString() + ": Module declares privileged attr without allow-privileged-p") else null
-        val modPrivP = (allowPrivP != null && xaAirVHasAttrP(modAttrs, "privileged") != null)
+        val ep = if (allowPrivP == null && (xaAirVHasAttrP(modAttrs, "privileged")) != null) listOf("[AIR verify] " + xaAirModName(mod).toString() + ": Module declares privileged attr without allow-privileged-p") else null
+        val modPrivP = (allowPrivP != null && (xaAirVHasAttrP(modAttrs, "privileged")) != null)
         val dmRes = xaAirVBuildDataMapOpts(xaAirModData(mod), emptyMap(), modPrivP, ep)
         val dataMap = dmRes.first
         val fmRes = xaAirVBuildFnMap(funcs, emptyMap(), dmRes.second)
@@ -1961,7 +1961,7 @@ private fun xaAcrFrCheckStubs(fns: Any?, userFns: Any?): Any? {
 private fun xaAcrFrChunk(task: Any?): Any? {
     val lfns = xaAirParVhlList(nth(0L, task), nth(1L, task), null, null)
     val jitP = (xaAirRtAnyJitFnP(lfns) != null ||
-        xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(lfns, null)) != null)
+        (xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(lfns, null))) != null)
     val br = xaAirRtCollectFnsBclos(lfns, nth(5L, task), emptyMap(), null)
     val _stubs = xaAcrFrCheckStubs(lfns, nth(2L, task))
     val pr = xaAcrPProcFns(lfns, nth(2L, task), nth(3L, task), nth(4L, task), null, 0L, 0L, 0L)
@@ -1993,7 +1993,7 @@ private fun xaAcrFrMergeRefs(refs: Any?, seen: Any?, acc: Any?): Any? {
         refs == null -> {
             return Pair(seen, acc)
         }
-        xaSbHasP(refs.first, seen) != null -> {
+        (xaSbHasP(refs.first, seen)) != null -> {
             return xaAcrFrMergeRefs(refs.second, seen, acc)
         }
         else -> {
@@ -2017,7 +2017,7 @@ private fun xaAcrFrFold(rm: Any?, i: Any?, n: Any?, accRev: Any?, nFns: Any?, nR
             nFns + nth(1L, r),
             nRw + nth(2L, r),
             nPolls + nth(3L, r),
-            (jitP != null || nth(4L, r) != null),
+            (jitP != null || (nth(4L, r)) != null),
             mr.first,
             mr.second
         )
@@ -2074,7 +2074,7 @@ fun xaAcrFrFast(cmod0: Any?, topFn: Any?, fnLblMap0: Any?, preemptP: Any?, jitMs
         val cmod0b = xaAirEmitLamClos(lfns, fnLblMap, topFn, cmod0)
         val dataMap = xaAirBuildDataMapLoop(modData, emptyMap())
         val b1 = xaAirRtScanSexpBclos(modData, bcloTbl, nth(5L, fr), nth(6L, fr))
-        if (nth(4L, fr) != null || xaAirRtAnyJitRefP(b1.second) != null) {
+        if ((nth(4L, fr)) != null || xaAirRtAnyJitRefP(b1.second) != null) {
             error(jitMsg)
         } else {
             val b2 = xaAirRtScanSexpBclos(xaCmodXcmdata(cmod0b), bcloTbl, b1.first, b1.second)
@@ -2194,9 +2194,9 @@ fun xaAcrFront(forms: Any?, o2P: Any?, preemptP: Any?, jitMsg: Any?): Any? {
 // Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
 private fun xaAcrCfgKnownTrapP(lbl: Any?): Any? {
     return (stringp(lbl) &&
-        (xaAcrPStartsWithP(lbl, "rt_err_") != null ||
-            xaAcrPStartsWithP(lbl, "rt_prim_oob") != null ||
-            xaAcrPStartsWithP(lbl, "rt_tail_guard") != null ||
+        ((xaAcrPStartsWithP(lbl, "rt_err_")) != null ||
+            (xaAcrPStartsWithP(lbl, "rt_prim_oob")) != null ||
+            (xaAcrPStartsWithP(lbl, "rt_tail_guard")) != null ||
             lbl == "rt_div_zero" ||
             lbl == "rt_fatal_str" ||
             lbl == "rt_gc_oom" ||
@@ -2214,7 +2214,7 @@ private fun xaAcrCfgStepJtbl(op: Any?, ins: Any?, jst: Any?, tpfx: Any?): Any? {
         op == 15L -> {
             val r = nth(1L, ins)
             val lbl = nth(2L, ins)
-            if (stringp(lbl) && xaAcrPStartsWithP(lbl, tpfx) != null) {
+            if (stringp(lbl) && (xaAcrPStartsWithP(lbl, tpfx)) != null) {
                 return listOf("lea", r, lbl)
             } else {
                 return null
@@ -2354,19 +2354,19 @@ private fun xaAcrCfgScanColdStubs(xs: Any?, addrRefs: Any?, cm: Any?): Any? {
         if (pairp(ins) && ins.first == 0L && pairp(ins.second)) {
             val lbl = nth(1L, ins)
             when {
-                xaSbHasP(lbl, cm) != null -> {
+                (xaSbHasP(lbl, cm)) != null -> {
                     return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, "bad", cm))
                 }
                 (stringp(lbl) &&
-                    xaAcrPStartsWithP(lbl, ".L") != null &&
-                    !(xaSbHasP(lbl, addrRefs) != null) &&
+                    (xaAcrPStartsWithP(lbl, ".L")) != null &&
+                    !((xaSbHasP(lbl, addrRefs)) != null) &&
                     pairp(rest) &&
                     pairp(rest.second) &&
                     rest.first == listOf(9L, "rt_acr_poll_slow") &&
                     pairp(rest.second.first) &&
                     (rest.second.first.first == 7L || rest.second.first.first == 8L) &&
                     pairp(rest.second.first.second) &&
-                    xaAcrCfgLocalLblP(nth(1L, rest.second.first)) != null) -> {
+                    (xaAcrCfgLocalLblP(nth(1L, rest.second.first))) != null) -> {
                     return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, Pair("ok", nth(1L, rest.second.first)), cm))
                 }
                 else -> {
@@ -2382,7 +2382,7 @@ private fun xaAcrCfgScanColdStubs(xs: Any?, addrRefs: Any?, cm: Any?): Any? {
 // Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
 // Returns resume-lbl on exact match, or nil.
 private fun xaAcrCfgMatchInlinePoll(ins: Any?, rest: Any?, coldMap: Any?, decB: Any?): Any? {
-    if (xaAcrCfgInlineDecP(ins, decB) != null && pairp(rest) && pairp(rest.second)) {
+    if ((xaAcrCfgInlineDecP(ins, decB)) != null && pairp(rest) && pairp(rest.second)) {
         val jins = rest.first
         val lins = rest.second.first
         if (pairp(jins) &&
@@ -2551,7 +2551,7 @@ private fun xaAcrCfgLblsHasPfxP(lbls: Any?, pfx: Any?): Any? {
         lbls == null -> {
             return null
         }
-        xaAcrPStartsWithP(lbls.first, pfx) != null -> {
+        (xaAcrPStartsWithP(lbls.first, pfx)) != null -> {
             return true
         }
         else -> {
@@ -2568,13 +2568,13 @@ private fun xaAcrCfgScanLocalJtbl(rawVec: Any?, i: Any?, nb: Any?, apfx: Any?, d
     } else {
         val lbls = nth(6L, rawVec[i.toInt()])
         when {
-            xaAcrCfgLblsHasPfxP(lbls, apfx) != null -> {
+            (xaAcrCfgLblsHasPfxP(lbls, apfx)) != null -> {
                 return xaAcrCfgScanLocalJtbl(rawVec, i + 1L, nb, apfx, dpfx, Pair(i, acc))
             }
-            xaAcrCfgLblsHasPfxP(lbls, dpfx) != null -> {
+            (xaAcrCfgLblsHasPfxP(lbls, dpfx)) != null -> {
                 return reverse(Pair(i, acc))
             }
-            xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_") != null -> {
+            (xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_")) != null -> {
                 return xaAcrCfgScanLocalJtbl(rawVec, i + 1L, nb, apfx, dpfx, acc)
             }
             else -> {
@@ -2590,7 +2590,7 @@ private fun xaAcrCfgAllJtblTargets(rawVec: Any?, i: Any?, nb: Any?, apfx: Any?, 
         return reverse(acc)
     } else {
         val lbls = nth(6L, rawVec[i.toInt()])
-        if (xaAcrCfgLblsHasPfxP(lbls, apfx) != null || xaAcrCfgLblsHasPfxP(lbls, dpfx) != null) {
+        if ((xaAcrCfgLblsHasPfxP(lbls, apfx)) != null || (xaAcrCfgLblsHasPfxP(lbls, dpfx)) != null) {
             return xaAcrCfgAllJtblTargets(rawVec, i + 1L, nb, apfx, dpfx, Pair(i, acc))
         } else {
             return xaAcrCfgAllJtblTargets(rawVec, i + 1L, nb, apfx, dpfx, acc)
@@ -2600,7 +2600,7 @@ private fun xaAcrCfgAllJtblTargets(rawVec: Any?, i: Any?, nb: Any?, apfx: Any?, 
 
 // Append block ID dst to succs if not already present.
 private fun xaAcrCfgAddSucc(dst: Any?, succs: Any?): Any? {
-    if (xaAirVInListP(dst, succs) != null) {
+    if ((xaAirVInListP(dst, succs)) != null) {
         return succs
     } else {
         return Pair(dst, succs)
@@ -2622,7 +2622,7 @@ fun xaAcrExtractJtblsPfx(cur: Any?, stopTail: Any?, tgts: Any?, acc: Any?, tpfx:
             (op == 0L &&
                 pairp(it.second) &&
                 stringp(nth(1L, it)) &&
-                xaAcrPStartsWithP(nth(1L, it), tpfx) != null) -> {
+                (xaAcrPStartsWithP(nth(1L, it), tpfx)) != null) -> {
                 return xaAcrExtractJtblsPfx(cur.second, stopTail, null, xaSbPut(nth(1L, it), tgts, acc), tpfx)
             }
             else -> {
@@ -2647,7 +2647,7 @@ private fun xaAcrCfgResolveJtblTgts(tgts: Any?, lblMap: Any?, fnName: Any?, tlbl
             bid == null -> {
                 error(xaCat4("acr-cfg: jump table ", tlbl, " references unknown label in ", fnName))
             }
-            xaSbHasP(bid, seen) != null -> {
+            (xaSbHasP(bid, seen)) != null -> {
                 return xaAcrCfgResolveJtblTgts(tgts.second, lblMap, fnName, tlbl, seen, acc)
             }
             else -> {
@@ -2774,7 +2774,7 @@ private fun xaAcrCfgCollectIndeg(rawVec: Any?, succsV: Any?, i: Any?, nb: Any?, 
 // True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
 // function) or a ".L" string. Any other string label is global and can be entered from outside.
 private fun xaAcrCfgLocalLblP(lbl: Any?): Any? {
-    return (numberp(lbl) || xaAcrPStartsWithP(lbl, ".L") != null)
+    return (numberp(lbl) || (xaAcrPStartsWithP(lbl, ".L")) != null)
 }
 
 // True iff a block's labels include a global entry label other than an <objpfx>xjta_/<objpfx>xjtd_ jump-table target,
@@ -2785,8 +2785,8 @@ private fun xaAcrCfgLblsGlobalP(lbls: Any?, apfx: Any?, dpfx: Any?): Any? {
             return null
         }
         (!(xaAcrCfgLocalLblP(lbls.first) != null) &&
-            !(xaAcrPStartsWithP(lbls.first, apfx) != null) &&
-            !(xaAcrPStartsWithP(lbls.first, dpfx) != null)) -> {
+            !((xaAcrPStartsWithP(lbls.first, apfx)) != null) &&
+            !((xaAcrPStartsWithP(lbls.first, dpfx)) != null)) -> {
             return true
         }
         else -> {
@@ -2844,7 +2844,7 @@ private fun xaAcrCfgLblsInRefsP(lbls: Any?, refs: Any?): Any? {
         lbls == null -> {
             return null
         }
-        xaSbHasP(lbls.first, refs) != null -> {
+        (xaSbHasP(lbls.first, refs)) != null -> {
             return true
         }
         else -> {
@@ -2863,8 +2863,8 @@ private fun xaAcrCfgCollectRoots(rawVec: Any?, i: Any?, nb: Any?, refs: Any?, ap
     } else {
         val lbls = nth(6L, rawVec[i.toInt()])
         if (i == 0L ||
-            xaAcrCfgLblsGlobalP(lbls, apfx, dpfx) != null ||
-            xaAcrCfgLblsInRefsP(lbls, refs) != null) {
+            (xaAcrCfgLblsGlobalP(lbls, apfx, dpfx)) != null ||
+            (xaAcrCfgLblsInRefsP(lbls, refs)) != null) {
             return xaAcrCfgCollectRoots(rawVec, i + 1L, nb, refs, apfx, dpfx, Pair(i, acc))
         } else {
             return xaAcrCfgCollectRoots(rawVec, i + 1L, nb, refs, apfx, dpfx, acc)
@@ -2878,8 +2878,8 @@ private fun xaAcrCfgCheckJtblCovered(rawVec: Any?, i: Any?, nb: Any?, hasIn: Any
         return true
     } else {
         val lbls = nth(6L, rawVec[i.toInt()])
-        if ((xaAcrCfgLblsHasPfxP(lbls, apfx) != null || xaAcrCfgLblsHasPfxP(lbls, dpfx) != null) &&
-            !(xaSbHasP(i, hasIn) != null)) {
+        if (((xaAcrCfgLblsHasPfxP(lbls, apfx)) != null || (xaAcrCfgLblsHasPfxP(lbls, dpfx)) != null) &&
+            !((xaSbHasP(i, hasIn)) != null)) {
             error(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", i.toString()))
         } else {
             return xaAcrCfgCheckJtblCovered(rawVec, i + 1L, nb, hasIn, fnName, apfx, dpfx)
@@ -2894,7 +2894,7 @@ private fun xaAcrCfgCheckEntryTail(stk: Any?, seen: Any?, succsV: Any?, extV: An
     } else {
         val u = stk.first
         val rest = stk.second
-        if (xaSbHasP(u, seen) != null) {
+        if ((xaSbHasP(u, seen)) != null) {
             return xaAcrCfgCheckEntryTail(rest, seen, succsV, extV, fnName)
         } else {
             val ext = extV[u.toInt()]
@@ -2977,7 +2977,7 @@ fun xaAcrCfgAllPaths(b: Any?, nb: Any?, state: Any?, mx: Any?, icntV: Any?, succ
         b >= nb -> {
             return mx
         }
-        xaSbHasP(b, state) != null -> {
+        (xaSbHasP(b, state)) != null -> {
             return xaAcrCfgAllPaths(b + 1L, nb, state, mx, icntV, succsV, fnName, prefix)
         }
         else -> {

@@ -80,8 +80,8 @@ private func xalT9cCheckTraitNonrecv(_ tps: Any, _ atys: [Any], _ tvlow: String,
             let aty = atys.0
             if (pty != nil &&
                 !(xalT9cAnyAnnP(pty) != nil) &&
-                xalT9cTyMentionsCallerTvP(aty, ctx[5]) != nil &&
-                !(dty != nil && xalT9cTyCompatP(dty, aty) != nil)) {
+                (xalT9cTyMentionsCallerTvP(aty, ctx[5])) != nil &&
+                !(dty != nil && (xalT9cTyCompatP(dty, aty)) != nil)) {
                 return (nil, "Trait error: an argument to trait method " + hn + " of a caller type variable does not have its declared type inside a constrained generic")
             } else {
                 return xalT9cCheckTraitNonrecv(tps.1, atys.1, tvlow, rsub, ctx, hn)
@@ -111,13 +111,13 @@ private func xalT9cCheckGenNonvar(_ ps: Any, _ atys: [Any], _ tvset: [String: An
         }())
         if (pty == nil ||
             xalT9cDynamicAnnP(xat9ExpandAnn(pty, ctx[9], [:])) ||
-            xalT9cTyMentionsTvP(pty, tvset) != nil) {
+            (xalT9cTyMentionsTvP(pty, tvset)) != nil) {
             return xalT9cCheckGenNonvar(ps.1, atys.1, tvset, ctx, hn)
         } else {
             let dty = xalT9cTyOf(pty, [:], ctx[7])
             let aty = atys.0
-            if (xalT9cTyMentionsCallerTvP(aty, ctx[5]) != nil &&
-                !(dty != nil && xalT9cTyCompatP(dty, aty) != nil)) {
+            if ((xalT9cTyMentionsCallerTvP(aty, ctx[5])) != nil &&
+                !(dty != nil && (xalT9cTyCompatP(dty, aty)) != nil)) {
                 return (nil, "Trait error: an argument to generic " + hn + " of a caller type variable does not have its declared type inside a constrained generic")
             } else {
                 return xalT9cCheckGenNonvar(ps.1, atys.1, tvset, ctx, hn)
@@ -130,7 +130,7 @@ private func xalT9cCheckGenNonvar(_ ps: Any, _ atys: [Any], _ tvset: [String: An
 private func xalT9cTvsUnion(_ a: [String], _ b: [String]) -> [String] {
     if a == nil {
         return b
-    } else if xalT9cStrMemP(a.0, b) != nil {
+    } else if (xalT9cStrMemP(a.0, b)) != nil {
         return xalT9cTvsUnion(a.1, b)
     } else {
         return xalT9cTvsUnion(a.1, (a.0, b))
@@ -141,7 +141,7 @@ private func xalT9cTvsUnion(_ a: [String], _ b: [String]) -> [String] {
 private func xalT9cStrSubsetP(_ xs: [String], _ allowed: [String]) -> Bool {
     if xs == nil {
         return true
-    } else if !(xalT9cStrMemP(xs.0, allowed) != nil) {
+    } else if !((xalT9cStrMemP(xs.0, allowed)) != nil) {
         return nil
     } else {
         return xalT9cStrSubsetP(xs.1, allowed)
@@ -152,7 +152,7 @@ private func xalT9cStrSubsetP(_ xs: [String], _ allowed: [String]) -> Bool {
 private func xalT9cAnnTvs(_ ann: Any, _ tvmap: [String: Any], _ acc: [String]) -> [String] {
     if (symbolp(ann) && ann != nil) {
         let low = stringDowncase(String(ann))
-        if ((tvmap.index(forKey: low) != nil) && !(xalT9cStrMemP(low, acc) != nil)) {
+        if ((tvmap.index(forKey: low) != nil) && !((xalT9cStrMemP(low, acc)) != nil)) {
             return (low, acc)
         } else {
             return acc
@@ -554,7 +554,7 @@ private func xalT9cTvsGenCall(_ g: [Any], _ args: Any, _ tvenv: [String: Any], _
     let tvset = xalT9cTvset(g[2], [:])
     if rawRt == nil {
         return xalT9cTvsItems(args, tvenv, locs, amaps, ctx, nil)
-    } else if !(xalT9cTyMentionsTvP(rawRt, tvset) != nil) {
+    } else if !((xalT9cTyMentionsTvP(rawRt, tvset)) != nil) {
         return nil
     } else {
         return xalT9cTvsItems(args, tvenv, locs, amaps, ctx, nil)
@@ -642,14 +642,14 @@ private func xalT9cTvsOf(_ e: Any, _ tvenv: [String: Any], _ locs: [String: Bool
             let trec = ctx[1][ctx[0][hn]]
             let tm = xalT9cFindMethod(trec[2], hn)
             let tvs = [:].merging([stringDowncase(String(trec[1])): true]) { _, new in new }
-            if (tm != nil && !(xalT9cTyMentionsTvP(tm[2], tvs) != nil)) {
+            if (tm != nil && !((xalT9cTyMentionsTvP(tm[2], tvs)) != nil)) {
                 return nil
             } else {
                 return xalT9cTvsItems(e.1, tvenv, locs, amaps, ctx, nil)
             }
         } else if ((ctx[3].index(forKey: hn) != nil) && !(locs.index(forKey: hn) != nil)) {
             return xalT9cTvsGenCall(ctx[3][hn], e.1, tvenv, locs, amaps, ctx)
-        } else if (!(locs.index(forKey: hn) != nil) && xat9FixedRetP(ctx[9][e.0, default: nil]) != nil) {
+        } else if (!(locs.index(forKey: hn) != nil) && (xat9FixedRetP(ctx[9][e.0, default: nil])) != nil) {
             return nil
         } else if ((ctx[8].index(forKey: hn) != nil) && !(locs.index(forKey: hn) != nil)) {
             return nil
@@ -836,7 +836,7 @@ private func xalT9cRawCheckPargs(_ hn: String, _ ps: [Any], _ args: Any, _ tvenv
         } else if (ann != nil &&
             !xalT9cDynamicAnnP(ann) &&
             (xalT9cTvsOf(args.0, tvenv, locs, amaps, ctx)) != nil &&
-            !(xat9SlotOkP(ann, args.0, xenv, xctx[0]) != nil &&
+            !((xat9SlotOkP(ann, args.0, xenv, xctx[0])) != nil &&
                 !(xalT9cFnSlotP(ann) && xat9TailLambdaP(args.0) != nil)) &&
             !(xalT9cArgMixedOkP(ann, args.0, tvenv, locs, amaps, ctx))) {
             return (nil, "Trait error: an argument to " + hn + " of a caller type variable does not have its declared type inside a constrained generic")
@@ -868,7 +868,7 @@ private func xalT9cRawCheckBindPs(_ ps: Any, _ vs: Any, _ prod: Any, _ ptvs: [St
         } else if (ann != nil &&
             !xalT9cDynamicAnnP(ann) &&
             !(xalT9cStrSubsetP(itvs, xalT9cAnnTvs(ann, tvmap, nil))) &&
-            !(xat9SlotOkP(ann, vexpr, xenv, xctx[0]) != nil &&
+            !((xat9SlotOkP(ann, vexpr, xenv, xctx[0])) != nil &&
                 !(xalT9cFnSlotP(ann) && xat9TailLambdaP(vexpr) != nil))) {
             return (nil, "Trait error: typed bind declares another type than its value of a caller type variable inside a constrained generic")
         } else {
@@ -925,8 +925,8 @@ private func xalT9cRawCheckBinds(_ bs: Any, _ seq: Bool, _ itv: [String: Any], _
                 } else if (ann != nil &&
                     !xalT9cDynamicAnnP(ann) &&
                     !(xalT9cStrSubsetP(itvs, xalT9cAnnTvs(ann, tvmap, nil))) &&
-                    !(xat9SlotOkP(ann, nth(1, b), ux, xctx[0]) != nil &&
-                        !(xalT9cFnSlotP(ann) && xat9TailLambdaP(nth(1, b)) != nil))) {
+                    !((xat9SlotOkP(ann, nth(1, b), ux, xctx[0])) != nil &&
+                        !(xalT9cFnSlotP(ann) && (xat9TailLambdaP(nth(1, b))) != nil))) {
                     return (nil, "Trait error: typed binding declares another type than its value of a caller type variable inside a constrained generic")
                 } else {
                     let rty = xat9Type(nth(1, b), ux, xctx[0])
@@ -1081,7 +1081,7 @@ private func xalT9cGenConcPsig(_ ps: Any, _ tvset: [String: Any], _ acc: [Any]) 
         return reverse(acc)
     } else {
         let ann = xalT9cRawParamAnn(ps.0)
-        let keep = ((ann != nil && !(xalT9cTyMentionsTvP(ann, tvset) != nil)) ? ann : nil)
+        let keep = ((ann != nil && !((xalT9cTyMentionsTvP(ann, tvset)) != nil)) ? ann : nil)
         return xalT9cGenConcPsig(ps.1, tvset, ((nil, keep), acc))
     }
 }
@@ -1394,13 +1394,13 @@ private func xalT9cExprConcreteP(_ e: Any, _ tvenv: [String: Any], _ cenv: [Stri
             let trec = ctx[1][ctx[0][hn]]
             let tm = xalT9cFindMethod(trec[2], hn)
             let tvs = [:].merging([stringDowncase(String(trec[1])): true]) { _, new in new }
-            return (tm != nil && !xalT9cDynamicAnnP(tm[2]) && !(xalT9cTyMentionsTvP(tm[2], tvs) != nil))
+            return (tm != nil && !xalT9cDynamicAnnP(tm[2]) && !((xalT9cTyMentionsTvP(tm[2], tvs)) != nil))
         } else if (ctx[3].index(forKey: hn) != nil) {
             let g = ctx[3][hn]
             let sig = g[5]
             let rt = ((pairp(sig) && sig.0 == "->" && pairp(sig.1)) ? cadr(sig) : nil)
             let tvset = xalT9cTvset(g[2], [:])
-            return (rt != nil && !xalT9cDynamicAnnP(rt) && !(xalT9cTyMentionsTvP(rt, tvset) != nil))
+            return (rt != nil && !xalT9cDynamicAnnP(rt) && !((xalT9cTyMentionsTvP(rt, tvset)) != nil))
         } else if (ctx[4].index(forKey: hn) != nil) {
             return ctx[4][hn] != nil
         } else {
@@ -1700,7 +1700,7 @@ private func xalT9cCheckGenericRaw(_ g: [Any], _ tvmap: [String: Any], _ cctx: [
             !xalT9cDynamicAnnP(expRet) &&
             blast != nil &&
             !(xalT9cStrSubsetP(btvs, retTvs)) &&
-            !(xat9SlotOkP(expRet, blast, xenv, xctx[0]) != nil &&
+            !((xat9SlotOkP(expRet, blast, xenv, xctx[0])) != nil &&
                 !(xalT9cFnSlotP(expRet) && xat9TailLambdaP(blast) != nil))) {
             return (nil, "Trait error: return value of generic " + gname + " of a caller type variable does not match its declared return type")
         } else if (rkind != nil && pairp(bexprs)) {

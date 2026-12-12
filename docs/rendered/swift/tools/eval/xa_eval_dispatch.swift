@@ -580,7 +580,7 @@ private func xaeDispatchStrbuf(_ bname: String, _ args: [Any], _ genv: Any) -> A
         }
     )
     let prefix = "strbuf: expected builder, got "
-    if (r[0] == "err" && xaeStrPfxP(r[1], prefix) != nil) {
+    if (r[0] == "err" && (xaeStrPfxP(r[1], prefix)) != nil) {
         return xaeRaiseNonl(prefix + xaeTypeName(args.0) + "\n")
     } else {
         return xaeUnwrapGuardMv(r)

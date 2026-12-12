@@ -317,7 +317,7 @@ object AcrHttpParse {
     fun startsWithP(s: String, prefix: String): Boolean {
         val ns = s.length
         val np = prefix.length
-        return (np <= ns && stringEqAt(s, 0L, prefix) != null)
+        return (np <= ns && (stringEqAt(s, 0L, prefix)) != null)
     }
 
     // Returns the standard HTTP/1.1 reason phrase for status code.
@@ -492,7 +492,7 @@ object AcrHttpParse {
     private fun eqCiSliceP(raw: String, lo: Long, hi: Long, target: String): Boolean {
         val n = target.length
         return ((hi - lo) == n &&
-            (stringEqAt(raw, lo, target) != null || eqCiSliceLoop(raw, lo, target, 0L, n)))
+            ((stringEqAt(raw, lo, target)) != null || eqCiSliceLoop(raw, lo, target, 0L, n)))
     }
 
     // Case-insensitive match of field-name bytes raw[lo..lo+n) against target, a lowercase name of letters and '-' of
@@ -811,10 +811,10 @@ object AcrHttpParse {
                                 vlo >= vhi -> {
                                     ""
                                 }
-                                (k == "connection" && (vhi - vlo) == 10L && stringEqAt(raw, vlo, "keep-alive") != null) -> {
+                                (k == "connection" && (vhi - vlo) == 10L && (stringEqAt(raw, vlo, "keep-alive")) != null) -> {
                                     "keep-alive"
                                 }
-                                (k == "connection" && (vhi - vlo) == 5L && stringEqAt(raw, vlo, "close") != null) -> {
+                                (k == "connection" && (vhi - vlo) == 5L && (stringEqAt(raw, vlo, "close")) != null) -> {
                                     "close"
                                 }
                                 else -> {
@@ -844,19 +844,19 @@ object AcrHttpParse {
     private fun internMethod(raw: String, lo: Long, hi: Long): String {
         val n = hi - lo
         when {
-            (n == 3L && stringEqAt(raw, lo, "GET") != null) -> {
+            (n == 3L && (stringEqAt(raw, lo, "GET")) != null) -> {
                 return "GET"
             }
-            (n == 4L && stringEqAt(raw, lo, "POST") != null) -> {
+            (n == 4L && (stringEqAt(raw, lo, "POST")) != null) -> {
                 return "POST"
             }
-            (n == 4L && stringEqAt(raw, lo, "HEAD") != null) -> {
+            (n == 4L && (stringEqAt(raw, lo, "HEAD")) != null) -> {
                 return "HEAD"
             }
-            (n == 3L && stringEqAt(raw, lo, "PUT") != null) -> {
+            (n == 3L && (stringEqAt(raw, lo, "PUT")) != null) -> {
                 return "PUT"
             }
-            (n == 6L && stringEqAt(raw, lo, "DELETE") != null) -> {
+            (n == 6L && (stringEqAt(raw, lo, "DELETE")) != null) -> {
                 return "DELETE"
             }
             else -> {
@@ -913,10 +913,10 @@ object AcrHttpParse {
     private fun internVersion(raw: String, lo: Long, hi: Long): String {
         val n = hi - lo
         when {
-            (n == 8L && stringEqAt(raw, lo, "HTTP/1.1") != null) -> {
+            (n == 8L && (stringEqAt(raw, lo, "HTTP/1.1")) != null) -> {
                 return "HTTP/1.1"
             }
-            (n == 8L && stringEqAt(raw, lo, "HTTP/1.0") != null) -> {
+            (n == 8L && (stringEqAt(raw, lo, "HTTP/1.0")) != null) -> {
                 return "HTTP/1.0"
             }
             else -> {
@@ -928,7 +928,7 @@ object AcrHttpParse {
     // Returns t if raw[lo..hi) is "HTTP/1." followed by a single minor-version digit.
     private fun http1VersionRangeP(raw: String, lo: Long, hi: Long): Boolean {
         return ((hi - lo) == 8L &&
-            stringEqAt(raw, lo, "HTTP/1.") != null &&
+            (stringEqAt(raw, lo, "HTTP/1.")) != null &&
             run {
                 val d = charCodeAt(raw, lo + 7L)
                 (d >= 48L && d <= 57L)
@@ -962,7 +962,7 @@ object AcrHttpParse {
     // Returns old when raw[lo..hi) repeats its bytes, else a fresh copy of that range, so a request target that
     // repeats the previous one on the connection shares its string and needs no record update.
     private fun reuseRange(raw: String, lo: Long, hi: Long, old: String): String {
-        if (old.length == (hi - lo) && stringEqAt(raw, lo, old) != null) {
+        if (old.length == (hi - lo) && (stringEqAt(raw, lo, old)) != null) {
             return old
         } else {
             return sub(raw, lo, hi)
@@ -975,16 +975,16 @@ object AcrHttpParse {
     private fun parseRequestLineRange(raw: String, start: Long, n: Long, oldPath: String, oldQuery: String): ReqLine {
         val known = run {
             when {
-                stringEqAt(raw, start, "GET ") != null -> {
+                (stringEqAt(raw, start, "GET ")) != null -> {
                     "GET"
                 }
-                stringEqAt(raw, start, "POST ") != null -> {
+                (stringEqAt(raw, start, "POST ")) != null -> {
                     "POST"
                 }
-                stringEqAt(raw, start, "HEAD ") != null -> {
+                (stringEqAt(raw, start, "HEAD ")) != null -> {
                     "HEAD"
                 }
-                stringEqAt(raw, start, "PUT ") != null -> {
+                (stringEqAt(raw, start, "PUT ")) != null -> {
                     "PUT"
                 }
                 else -> {
@@ -1159,25 +1159,25 @@ object AcrHttpParse {
     // Checks a URI port's decimal syntax without imposing a machine-integer limit on the grammar.
     private fun hostPortLoop(s: String, i: Long, n: Long): Boolean {
         return (i >= n ||
-            run {
+            (run {
                 val b = byte(s, i)
                 (b >= 48L && b <= 57L && hostPortLoop(s, i + 1L, n))
-            } != null)
+            }) != null)
     }
 
     // Checks the nonempty address suffix of an IPvFuture literal.
     private fun hostFutureAddressLoop(s: String, i: Long, end: Long): Boolean {
         return (i >= end ||
-            run {
+            (run {
                 val b = byte(s, i)
                 ((hostNameByteP(b) || b == 58L) && hostFutureAddressLoop(s, i + 1L, end))
-            } != null)
+            }) != null)
     }
 
     // Checks the hex version before the separating dot in a bracketed IPvFuture literal.
     private fun hostFutureVersionLoop(s: String, i: Long, end: Long): Boolean {
         return (i < end &&
-            run {
+            (run {
                 val b = byte(s, i)
                 when {
                     hexDigitVal(b) >= 0L -> {
@@ -1190,7 +1190,7 @@ object AcrHttpParse {
                         null
                     }
                 }
-            } != null)
+            }) != null)
     }
 
     // Reuses TLS's IPv6 parser via exact IP identity matching rather than accepting malformed literals.
@@ -1201,7 +1201,7 @@ object AcrHttpParse {
         } else {
             val literal = sub(s, 0L, end + 1L)
             return (bytesFindByte(literal, 1L, 58L) >= 0L &&
-                Tls.acrTlsHostnameMatch(literal, listOf(literal), "", true) != null)
+                (Tls.acrTlsHostnameMatch(literal, listOf(literal), "", true)) != null)
         }
     }
 
@@ -1209,14 +1209,14 @@ object AcrHttpParse {
     private fun targetAuthorityP(method: String, path: String): Boolean {
         return (method == "CONNECT" ||
             (!(startsWithP(path, "/")) &&
-                run {
+                (run {
                     val colon = bytesFindByte(path, 0L, 58L)
                     val first = colon + 3L
                     (colon > 0L &&
-                        stringEqAt(path, colon, "://") != null &&
+                        (stringEqAt(path, colon, "://")) != null &&
                         first < path.length &&
                         !(byte(path, first) == 47L))
-                } != null))
+                }) != null))
     }
 
     // t when this request's Host value is nonempty and equals the one of pr, the previous request accepted on the
@@ -1485,7 +1485,7 @@ object AcrHttpParse {
                         return br
                     } else {
                         val chunkWire = br[1]
-                        if (!(stringEqAt(chunkWire, sz, "\r\n") != null)) {
+                        if (!((stringEqAt(chunkWire, sz, "\r\n")) != null)) {
                             return listOf("err", "missing chunk CRLF", "")
                         } else {
                             return readChunkedBounded(
@@ -2129,7 +2129,7 @@ object AcrHttpParse {
                         !(br.tag == "ok") -> {
                             return br
                         }
-                        !(stringEqAt(br.data, sz, "\r\n") != null) -> {
+                        !((stringEqAt(br.data, sz, "\r\n")) != null) -> {
                             return DlRes("bad", "missing chunk CRLF", "", br.src)
                         }
                         else -> {
@@ -2533,7 +2533,7 @@ object AcrHttpParse {
     // repeated field has a merged value longer than any one line's, and a Set-Cookie list is not a string.
     private fun singleFieldValue(hdrs: HttpHeaders, k: String, w: String, lo: Long, hi: Long): String? {
         val pv = hdrs[k]
-        if (stringp(pv) && pv.length == (hi - lo) && stringEqAt(w, lo, pv) != null) {
+        if (stringp(pv) && pv.length == (hi - lo) && (stringEqAt(w, lo, pv)) != null) {
             return pv
         } else {
             return null
@@ -2593,7 +2593,7 @@ object AcrHttpParse {
             (!(rr[5] != null) || req == null) -> {
                 return null
             }
-            (chunk.length == w.length && stringEqAt(chunk, 0L, w) != null) -> {
+            (chunk.length == w.length && (stringEqAt(chunk, 0L, w)) != null) -> {
                 return rr
             }
             else -> {

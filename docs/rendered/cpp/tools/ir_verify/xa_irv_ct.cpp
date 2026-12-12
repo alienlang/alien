@@ -2733,9 +2733,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto three = xcb_simd_three_p(op);
   const auto d = al_fx_add(int64_t{16}, al_nth(int64_t{1}, ins));
   const auto avs = [&]() -> AlVal {
-    if (op == int64_t{79}) {
+    if ((op == int64_t{79}) || (op == int64_t{259})) {
       return al_list(xcb_reg(st, al_nth(int64_t{2}, ins)));
-    } else if ((op == int64_t{80}) || (op == int64_t{84}) || (op == int64_t{132}) || (op == int64_t{93})) {
+    } else if ((op == int64_t{80}) ||
+      (op == int64_t{84}) ||
+      (op == int64_t{132}) ||
+      (op == int64_t{93}) ||
+      (op == int64_t{260})) {
       return al_list(xcb_reg(st, al_fx_add(int64_t{16}, al_nth(int64_t{2}, ins))));
     } else if (op == int64_t{92}) {
       return al_list(xcb_reg(st, d), xcb_reg(st, al_nth(int64_t{2}, ins)));
@@ -2751,7 +2755,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (op == int64_t{133}) ||
       (op == int64_t{214}) ||
       (op == int64_t{225}) ||
-      (op == int64_t{226})) {
+      (op == int64_t{226}) ||
+      (op == int64_t{253}) ||
+      (op == int64_t{254}) ||
+      (op == int64_t{255}) ||
+      (op == int64_t{256}) ||
+      (op == int64_t{258})) {
       return al_list(xcb_reg(st, al_fx_add(int64_t{16}, al_nth(int64_t{2}, ins))));
     } else if (op == int64_t{220}) {
       return al_list(xcb_reg(st, d));
@@ -2798,12 +2807,27 @@ inline std::string al_read_file(const std::string&) { return {}; }
       return c;
     }
   }();
-  const auto dst = al_if(((op == int64_t{80}) || (op == int64_t{84}) || (op == int64_t{132}) || (op == int64_t{93})), [&]() { return al_nth(int64_t{1}, ins); }, [&]() { return d; });
+  const auto dst = [&]() -> AlVal {
+    if ((op == int64_t{80}) ||
+      (op == int64_t{84}) ||
+      (op == int64_t{132}) ||
+      (op == int64_t{93}) ||
+      (op == int64_t{260})) {
+      return al_nth(int64_t{1}, ins);
+    } else {
+      return d;
+    }
+  }();
   if (op == int64_t{91}) {
     return std::make_tuple(c1, xcb_set_flags(st, xct_s(r), nullptr), int64_t{0}, nullptr);
   } else if (op == int64_t{94}) {
     return std::make_tuple(c1, xcb_set(st, dst, xct_join(al_head(avs2), al_nth(int64_t{1}, avs2))), int64_t{0}, nullptr);
-  } else if ((op == int64_t{79}) || (op == int64_t{80}) || (op == int64_t{152}) || (op == int64_t{164})) {
+  } else if ((op == int64_t{79}) ||
+    (op == int64_t{80}) ||
+    (op == int64_t{152}) ||
+    (op == int64_t{164}) ||
+    (op == int64_t{259}) ||
+    (op == int64_t{260})) {
     return std::make_tuple(c1, xcb_set(st, dst, al_head(avs2)), int64_t{0}, nullptr);
   } else {
     return std::make_tuple(c1, xcb_set(st, dst, r), int64_t{0}, nullptr);
@@ -2909,7 +2933,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
       int64_t{175},
       int64_t{176},
       int64_t{212},
-      int64_t{213}
+      int64_t{213},
+      int64_t{249},
+      int64_t{250},
+      int64_t{251},
+      int64_t{252},
+      int64_t{257}
     )
   ));
 }
@@ -2968,7 +2997,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
         int64_t{239},
         int64_t{240},
         int64_t{241},
-        int64_t{242}
+        int64_t{242},
+        int64_t{253},
+        int64_t{254},
+        int64_t{255},
+        int64_t{256},
+        int64_t{258},
+        int64_t{259},
+        int64_t{260}
       )
     )));
 }

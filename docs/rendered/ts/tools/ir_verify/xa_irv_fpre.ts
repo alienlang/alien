@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 131 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 132 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -950,6 +950,52 @@ function xavFpVexM1Imm8P(op: bigint): boolean {
   );
 }
 
+/**
+ * True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
+ * `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
+ * vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+ */
+// local
+function xavFpAvx2IntOpP(mapSel: bigint, op: bigint): boolean {
+  return (
+    (al_bool((mapSel === 2n)) && al_bool((op === 89n))) ||
+    (
+      (al_bool((mapSel === 3n)) && (al_bool((op === 56n)) || al_bool((op === 57n)))) ||
+      (
+        al_bool((mapSel === 1n)) &&
+        (
+          al_bool((op === 251n)) ||
+          (
+            al_bool((op === 219n)) ||
+            (
+              al_bool((op === 244n)) ||
+              (
+                al_bool((op === 108n)) ||
+                (
+                  al_bool((op === 115n)) ||
+                  (
+                    al_bool((op === 112n)) ||
+                    (
+                      al_bool((op === 212n)) ||
+                      (
+                        al_bool((op === 239n)) ||
+                        (
+                          al_bool((op === 235n)) ||
+                          (al_bool((op === 116n)) || (al_bool((op === 111n)) || al_bool((op === 127n))))
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 /** Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`. */
 // local
 function xavFpDecVex(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint): readonly unknown[] {
@@ -963,6 +1009,7 @@ function xavFpDecVex(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint):
     const mapSel = (al_truthy(vex3) ? (b1 & 31n) : 1n);
     const rexR = (((b1 & 128n) === 0n) ? 1n : 0n);
     const rexB = ((al_truthy(vex3) && ((b1 & 32n) === 0n)) ? 1n : 0n);
+    const vexL = al_bool((!((al_at(s, al_wrap((p + (al_truthy(vex3) ? 2n : 1n)))) & 4n) === 0n)));
     const op = al_at(s, al_wrap((p + hdr)));
     const pMrm = al_wrap((p + al_wrap((hdr + 1n))));
     if (((mapSel < 1n) || (mapSel > 3n))) {
@@ -974,7 +1021,7 @@ function xavFpDecVex(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint):
       const pImm = al_at(mr, 0n);
       const hasImm = ((mapSel === 3n) ? true : ((mapSel === 1n) ? xavFpVexM1Imm8P(op) : null));
       const pEnd = (((pImm >= 0n) && al_truthy(hasImm)) ? al_wrap((pImm + 1n)) : pImm);
-      const fpx = (((mapSel === 2n) && al_truthy(xavFpFma3OpP(op))) ? sym("fma") : ((((mapSel === 2n) && (op === 19n)) || ((mapSel === 3n) && (op === 29n))) ? sym("f16c") : null));
+      const fpx = (((mapSel === 2n) && al_truthy(xavFpFma3OpP(op))) ? sym("fma") : ((al_truthy(vexL) && al_truthy(xavFpAvx2IntOpP(mapSel, op))) ? sym("fma") : ((al_truthy(vex3) && (mapSel === 1n) && ((op === 110n) || (op === 126n))) ? sym("fma") : ((((mapSel === 2n) && (op === 19n)) || ((mapSel === 3n) && (op === 29n))) ? sym("f16c") : null))));
       const wrP = (
         al_bool((mapSel === 1n)) &&
         (
@@ -3847,6 +3894,48 @@ export function xavFpreDecoderUnitTests(): string {
     ["gsload", "xa_init_program", sym("stub"), cGsl, "forbidden RIP-relative access to guard flag"],
     ["fscmp", "xa_init_program", sym("stub"), cFsc, "forbidden RIP-relative access to guard flag"],
     ["fma-stub", "xa_init_program", sym("stub"), fmaRet, "contains forbidden FMA/F16C instruction"],
+    [
+      "avx2-vpaddq-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([197n, 245n, 212n, 194n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpxor-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 225n, 117n, 239n, 194n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vmovdqu-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 225n, 126n, 111n, 193n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpsubq-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 225n, 117n, 251n, 194n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx-vmovq-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 225n, 249n, 110n, 192n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpaddq-guarded",
+      "xfn_u",
+      sym("user"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gFma) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n, 197n, 245n, 212n, 194n, 195n], null)),
+      "GUARDED"
+    ],
     ["highbyte", "rt_unit", sym("rt"), cHb1, "UNGUARDED"],
     ["highbyte2", "rt_unit", sym("rt"), cHb2, "UNGUARDED"]
   ];

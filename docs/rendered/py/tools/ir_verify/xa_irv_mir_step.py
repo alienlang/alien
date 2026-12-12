@@ -901,7 +901,8 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                 al_num_eq(op, 71) or
                 al_num_eq(op, 79) or
                 al_num_eq(op, 92) or
-                al_num_eq(op, 150))))
+                al_num_eq(op, 150) or
+                al_num_eq(op, 259))))
         else xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be, xav_rt_in_raw_mv_p(rt_tbls, fn_name))
     )
     nhr_rerr = (
@@ -3623,8 +3624,8 @@ def xav_amir_pre_insts(insts, idx: int, fname: str, code_lbls: XaiStrSet, owners
     else:
         ins = head(insts)
         alen = (xav_list_len(ins) if pairp(ins) else -1)
-        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 248))):
-            return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..248): " + str(ins)), code_lbls, owners, dup_err, ll)
+        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 260))):
+            return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..260): " + str(ins)), code_lbls, owners, dup_err, ll)
         elif ((not al_eq(head(ins), 0)) or (alen < 2)):
             return xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         else:

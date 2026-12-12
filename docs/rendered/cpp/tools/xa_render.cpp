@@ -1,4 +1,5 @@
-// [Alien pure view (cpp) | 9 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 14 fns, 0 structs | 6 effectful]
+// effects: sys-exec=1
 
 #include <any>
 #include <cstddef>
@@ -169,6 +170,14 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
+template <typename... Args> struct al_list_elem { using type = void; };
+template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
+template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector
+  using E = typename al_list_elem<Args...>::type;
+  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }
+  else return std::vector<E>{E(std::forward<Args>(xs))...};
+}
 template <typename T> inline bool al_is_null(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
@@ -180,6 +189,31 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -201,6 +235,12 @@ template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) + AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -344,6 +384,21 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
 }
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
+}
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -390,7 +445,9 @@ inline AlVal al_print(const AlVal&) { return nullptr; }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
+inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
+inline AlVal al_sys_stat(const std::string&) { return nullptr; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
 
 [[nodiscard]] XarParseres xar_parse_args_loop(XarStrlist args, AlMap opts);
@@ -511,15 +568,128 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return al_cat("RENDER lang=", lang, " defuns=", al_str(df), " structs=", al_str(st), " effectful=", al_str(ef), " lines=", al_str(lines), " ms=", al_str(ms));
 }
 
+/// Return true when `p` contains ASCII control bytes (NUL, LF, CR, etc.) unsafe in file paths.
+// local
+[[nodiscard]] bool xar_path_bad_ctrl_p(std::string p, int64_t i, int64_t n) {
+  if (i >= n) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto c = al_at(p, i);
+    return ((c < int64_t{32}) || (c == int64_t{127}));
+  }())) {
+    return true;
+  } else {
+    return xar_path_bad_ctrl_p(p, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Strip trailing slashes from a path while preserving `"/"`.
+// local
+[[nodiscard]] std::string xar_strip_slashes(std::string p, int64_t n) {
+  if ((n > int64_t{1}) && (al_at(p, al_fx_sub(n, int64_t{1})) == int64_t{47})) {
+    return xar_strip_slashes(p, al_fx_sub(n, int64_t{1}));
+  } else {
+    return al_sub(p, int64_t{0}, n);
+  }
+}
+
+/// Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xar_out_symlink_hit_loop(std::string p, int64_t i, int64_t n) {
+  if (i > n) {
+    return nullptr;
+  } else if ((i < n) && (!(al_at(p, i) == int64_t{47}))) {
+    return xar_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+  } else {
+    const auto pfx = al_sub(p, int64_t{0}, i);
+    if ((al_len(pfx) == int64_t{0}) || al_equal(pfx, ".") || al_equal(pfx, "..")) {
+      return xar_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+    } else {
+      const auto lr = al_try([=]() -> AlVal {
+        return sys_lstat(pfx);
+      });
+      const auto st = al_if((al_is_vec(lr) && al_eq(al_at_c<0>(lr), al_sym("ok"))), [&]() { return al_at_c<1>(lr); }, [&]() { return nullptr; });
+      if ((!al_is_null(st)) && ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{40960})) {
+        return pfx;
+      } else {
+        return xar_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+      }
+    }
+  }
+}
+
+/// Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] bool xar_same_file_p(std::string a, std::string b) {
+  const auto ra = al_try([=]() -> AlVal {
+    return al_sys_stat(a);
+  });
+  const auto rb = al_try([=]() -> AlVal {
+    return al_sys_stat(b);
+  });
+  const auto sa = al_if((al_is_vec(ra) && al_eq(al_at_c<0>(ra), al_sym("ok"))), [&]() { return al_at_c<1>(ra); }, [&]() { return nullptr; });
+  const auto sb = al_if((al_is_vec(rb) && al_eq(al_at_c<0>(rb), al_sym("ok"))), [&]() { return al_at_c<1>(rb); }, [&]() { return nullptr; });
+  if (al_is_null(sa) || al_is_null(sb)) {
+    return false;
+  } else if ((!(al_equal(al_nth(int64_t{0}, sa), al_nth(int64_t{0}, sb)))) ||
+    (!(al_equal(al_nth(int64_t{1}, sa), al_nth(int64_t{1}, sb)))) ||
+    (!(al_nth(int64_t{2}, sa) == al_nth(int64_t{2}, sb)))) {
+    return false;
+  } else if (al_equal(a, b)) {
+    return true;
+  } else {
+    return (al_head(al_sys_exec(al_list("/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b), "")) == int64_t{0});
+  }
+}
+
+/// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] AlVal xar_validate_out_path(auto out_path, std::string in_path) {
+  if (al_is_null(out_path)) {
+    return nullptr;
+  } else if ((al_len(out_path) == int64_t{0}) ||
+    xar_path_bad_ctrl_p(al_narrow<std::string>(out_path), int64_t{0}, al_len(out_path))) {
+    return al_cat("invalid --out path: ", out_path);
+  } else {
+    const auto p = xar_strip_slashes(al_narrow<std::string>(out_path), al_len(out_path));
+    const auto shit = xar_out_symlink_hit_loop(
+      p,
+      (((al_len(p) > int64_t{0}) && (al_at_c<0>(p) == int64_t{47})) ? int64_t{1} : int64_t{0}),
+      al_len(p)
+    );
+    if (!al_is_null(shit)) {
+      return al_cat("Security error: refusing symlinked --out path: ", shit);
+    } else if (xar_same_file_p(al_narrow<std::string>(out_path), in_path)) {
+      return al_cat("refusing to overwrite input file: ", out_path);
+    } else if (al_truthy([&]() -> AlVal {
+      const auto sr = al_try([=]() -> AlVal {
+        return al_sys_stat(out_path);
+      });
+      const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
+      return al_and((!al_is_null(st)), [&]() -> AlVal { return al_nth(int64_t{3}, st); });
+    }())) {
+      return al_cat("--out path is a directory: ", out_path);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
 /// Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 /// catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
-// effects: (!io !fs !try)
+// effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xar_run_render_file(AlMap opts) {
   const auto in_path = al_get(opts, "file");
+  const auto out_path = al_get(opts, "out");
   if (al_is_null(in_path)) {
     return xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)");
   } else if (!al_truthy(xar_regular_file_p(in_path))) {
     return xar_err(al_cat("input file not found: ", in_path));
+  } else if (!(al_is_null(xar_validate_out_path(out_path, in_path)))) {
+    return xar_err(xar_validate_out_path(out_path, in_path));
   } else {
     const auto t0 = al_sys_time_ns();
     const auto rd = al_try([=]() -> AlVal {
@@ -534,7 +704,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return xar_err(al_cat("parse error in ", in_path, ": ", al_tail(pres)));
       } else {
         const auto lang = al_map_get_or(opts, "lang", "py");
-        const auto out_path = al_get(opts, "out");
+        const auto out_path_2 = al_get(opts, "out");
         const auto want_ann = al_get(opts, "annotate");
         const auto want_stats = al_get(opts, "stats");
         const auto tr = al_try([=]() -> AlVal {
@@ -558,12 +728,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           const auto lines = al_at_c<4>(res);
           const auto ms = xar_ms_since(t0);
           const auto st_line = xar_format_stats(lang, df, st, ef, lines, ms);
-          if (!al_is_null(out_path)) {
+          if (!al_is_null(out_path_2)) {
             const auto wr = al_try([=]() -> AlVal {
-              return al_write_file(out_path, out);
+              return al_write_file(out_path_2, out);
             });
             if (!(al_is_vec(wr) && al_eq(al_at_c<0>(wr), al_sym("ok")))) {
-              return xar_err(al_cat("cannot write output file: ", out_path));
+              return xar_err(al_cat("cannot write output file: ", out_path_2));
             } else {
               if (al_truthy(want_stats)) {
                 (void)(al_print(st_line));
@@ -608,7 +778,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     al_is_pair(al_tail(args)) &&
     al_is_pair(al_tail(al_tail(args)))) {
     const auto sidx = al_head(al_tail(args));
-    if (!(xar_digits_only_p(sidx, int64_t{0}, al_len(sidx)))) {
+    if ((al_len(sidx) > int64_t{9}) || (!(xar_digits_only_p(sidx, int64_t{0}, al_len(sidx))))) {
       return xar_err(al_cat("invalid --st-case index: ", sidx));
     } else {
       const auto idx = al_int(sidx);

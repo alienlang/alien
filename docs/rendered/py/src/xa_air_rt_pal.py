@@ -533,6 +533,11 @@ def xa_air_rt_pal_core_open_flags():
                             sym("if"),
                             [sym("!="), [sym("and"), sym("pal_flags"), 512], 0],
                             [sym("set!"), sym("out"), [sym("or"), sym("out"), 2048]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("and"), sym("pal_flags"), 1024], 0],
+                            [sym("set!"), sym("out"), [sym("or"), sym("out"), 131072]]
                         ]
                     ],
                     [
@@ -576,6 +581,11 @@ def xa_air_rt_pal_core_open_flags():
                             sym("if"),
                             [sym("!="), [sym("and"), sym("pal_flags"), 512], 0],
                             [sym("set!"), sym("out"), [sym("or"), sym("out"), 128]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("and"), sym("pal_flags"), 1024], 0],
+                            [sym("set!"), sym("out"), [sym("or"), sym("out"), 256]]
                         ]
                     ],
                     [
@@ -619,6 +629,11 @@ def xa_air_rt_pal_core_open_flags():
                             sym("if"),
                             [sym("!="), [sym("and"), sym("pal_flags"), 512], 0],
                             [sym("set!"), sym("out"), [sym("or"), sym("out"), 128]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("and"), sym("pal_flags"), 1024], 0],
+                            [sym("set!"), sym("out"), [sym("or"), sym("out"), 256]]
                         ]
                     ]
                 ],
@@ -4821,6 +4836,11 @@ def xa_air_rt_pal_compat_memory_and_time():
                             sym("if"),
                             [sym("!="), [sym("and"), sym("lfl"), 16384], 0],
                             [sym("set!"), sym("pfl"), [sym("or"), sym("pfl"), 256]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("and"), sym("lfl"), 256], 0],
+                            [sym("set!"), sym("pfl"), [sym("or"), sym("pfl"), 1024]]
                         ],
                         [
                             sym("let*"),

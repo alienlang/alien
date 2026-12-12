@@ -221,7 +221,7 @@ fun xaVecnNormLen(pr: Any?, typ: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, 
         nm == null -> {
             return xaVecnCheckLen(pr, typ)
         }
-        xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp) != null -> {
+        (xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp)) != null -> {
             return xaVecnSymSuffix(nm)
         }
         else -> {
@@ -248,10 +248,10 @@ fun xaVecnParse(typ: Any?): Any? {
         val args = typ.second
         val argc = xaListLen(args)
         when {
-            (kind == "vec" && argc == 2L && xaVecnLenArgP(nth(1L, args)) != null) -> {
+            (kind == "vec" && argc == 2L && (xaVecnLenArgP(nth(1L, args))) != null) -> {
                 return listOf(kind, nth(0L, args), nth(1L, args))
             }
-            (xaVecnPackedKindP(kind) != null && argc == 1L && xaVecnLenArgP(nth(0L, args)) != null) -> {
+            (xaVecnPackedKindP(kind) != null && argc == 1L && (xaVecnLenArgP(nth(0L, args))) != null) -> {
                 return listOf(kind, null, nth(0L, args))
             }
             else -> {
@@ -331,7 +331,7 @@ fun xaVecnRolesLoop(stk: Any?, tpset: Any?, lens: Any?, vals: Any?): Any? {
                 return xaVecnRolesLoop(
                     rem,
                     tpset,
-                    if (xaSbHasP(s, tpset) != null) xaAvlPut(" row:" + s, true, lens) else lens,
+                    if ((xaSbHasP(s, tpset)) != null) xaAvlPut(" row:" + s, true, lens) else lens,
                     vals
                 )
             }
@@ -569,7 +569,7 @@ fun xaGtypUnifyVn(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): Any? {
                     lr.first == null -> {
                         return Pair(null, subst)
                     }
-                    xaGtypCovArgOkP(nth(2L, t1), nth(2L, t2), lr.second) != null -> {
+                    (xaGtypCovArgOkP(nth(2L, t1), nth(2L, t2), lr.second)) != null -> {
                         return xaGtypUnifyLoopN(Pair(Pair(nth(2L, t1), nth(2L, t2)), rem), lr.second, n)
                     }
                     else -> {
@@ -592,7 +592,7 @@ fun xaGtypUnifyVn(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): Any? {
                     t2.first == "g" &&
                     nth(1L, t2) == "vec" &&
                     xaListLen(nth(2L, t2)) == 1L) -> {
-                    if (xaGtypCovArgOkP(nth(2L, t1), (nth(2L, t2)).first, subst) != null) {
+                    if ((xaGtypCovArgOkP(nth(2L, t1), (nth(2L, t2)).first, subst)) != null) {
                         return xaGtypUnifyLoopN(Pair(Pair(nth(2L, t1), (nth(2L, t2)).first), rem), subst, n)
                     } else {
                         return Pair(null, subst)
@@ -639,7 +639,7 @@ fun xaGtypUnifyVn(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): Any? {
                 lr.first == null -> {
                     return Pair(null, subst)
                 }
-                xaGtypCovArgOkP((nth(2L, t1)).first, nth(2L, t2), lr.second) != null -> {
+                (xaGtypCovArgOkP((nth(2L, t1)).first, nth(2L, t2), lr.second)) != null -> {
                     return xaGtypUnifyLoopN(Pair(Pair((nth(2L, t1)).first, nth(2L, t2)), rem), lr.second, n)
                 }
                 else -> {
@@ -743,10 +743,10 @@ fun xaGtypPackedKeeplenKind(hn: Any?, argc: Any?): Any? {
         !(argc == 2L) -> {
             return null
         }
-        xaStrIn(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale") != null -> {
+        (xaStrIn(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")) != null -> {
             return "f64-vec"
         }
-        xaStrIn(hn, "f32-vec-add", "f32-vec-scale") != null -> {
+        (xaStrIn(hn, "f32-vec-add", "f32-vec-scale")) != null -> {
             return "f32-vec"
         }
         hn == "i32-vec-add" -> {
@@ -780,7 +780,7 @@ fun xaGtypEvalPackedVecn(hn: Any?, argc: Any?, args_orig: Any?, arg_vals: Any?, 
             if (sub(hn, hn.size - 5L, hn.size) == "-make") {
                 val dyn1 = xaGtypChkBiArgs(hn, argc, arg_vals, 0L, state, dyn)
                 val nlen = xaVluLenExpr(args_orig.first, env, state, dyn1.first)
-                if (nlen != null && xaVlinNonnegP(nlen, xaVluFacts(dyn1.first)) != null) {
+                if (nlen != null && (xaVlinNonnegP(nlen, xaVluFacts(dyn1.first))) != null) {
                     return Pair(xaGtypMkVnK(vk, xaVecnPackedElem(vk), nlen, "inf"), dyn1)
                 } else {
                     return Pair(vk, dyn1)
@@ -819,7 +819,7 @@ fun xaGtypEvalVecMake(args_orig: Any?, arg_vals: Any?, env: Any?, state: Any?, d
     val et0 = if (pairp(vt) && vt.first == "g") (nth(2L, vt)).first else null
     val nlen = xaVluLenExpr(args_orig.first, env, state, er.second.first)
     val et = if (et0 == "nil" || nlen == 0L) null else et0
-    if (nlen != null && xaVlinNonnegP(nlen, xaVluFacts(er.second.first)) != null) {
+    if (nlen != null && (xaVlinNonnegP(nlen, xaVluFacts(er.second.first))) != null) {
         return Pair(xaGtypMkVnK("vec", et, nlen, "inf"), er.second)
     } else {
         return Pair(listOf("g", "vec", listOf(et)), er.second)
@@ -1045,7 +1045,7 @@ fun xaVecnLenGuardOpt(psym: Any?, popt: Any?, peers: Any?): Any? {
         peers == null -> {
             return null
         }
-        xaVecnPeersAnyOptP(popt, peers) != null -> {
+        (xaVecnPeersAnyOptP(popt, peers)) != null -> {
             return xaVecnLenConj(psym, popt, peers, null)
         }
         else -> {
@@ -1111,7 +1111,7 @@ fun xaVecnOccsGuards(own: Any?, prior: Any?, acc: Any?): Any? {
         return xaVecnConjList(reverse(acc))
     } else {
         val o = own.first
-        val g = if (xaVlinP(nth(1L, o)) != null) null else xaVecnLenGuardOpt(nth(0L, o), nth(2L, o), xaVecnOccPeers(prior, nth(1L, o), nth(0L, o), null))
+        val g = if ((xaVlinP(nth(1L, o))) != null) null else xaVecnLenGuardOpt(nth(0L, o), nth(2L, o), xaVecnOccPeers(prior, nth(1L, o), nth(0L, o), null))
         return xaVecnOccsGuards(
             own.second,
             xaAppendFast(prior, listOf(o)),

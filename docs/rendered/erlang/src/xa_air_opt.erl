@@ -4315,9 +4315,7 @@ xa_air_pwf_ro_scan_insts(Insts, I, N, Cs) ->
             Ins = xa_air_v_inst_at(Insts, I),
             Op = xa_air_pwf_op(Ins),
             Args = xa_air_inst_args(Ins),
-            case (al_truthy(xa_air_pwf_safe_op_p(Op)) andalso
-                (not (Op =:= "l.store")) andalso
-                (not (Op =:= "l.storex"))) of
+            case al_truthy(xa_air_pwf_ro_op_p(Op)) of
                 true -> xa_air_pwf_ro_scan_insts(Insts, al_wrap((I + 1)), N, Cs);
                 false -> case ((Op =:= "call.rt") andalso
                     (is_list(Args) andalso Args =/= []) andalso

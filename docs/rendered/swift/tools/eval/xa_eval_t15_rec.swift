@@ -81,7 +81,7 @@ private func xaeT15rContOf(_ ty: Any?, _ smap: Any?) -> Any? {
     }())
     if !(pairp(et) && symbolp(et.0) && et.0 != nil && pairp(et.1)) {
         return nil
-    } else if xaeT12RefineP(et, smap, [:]) != nil {
+    } else if (xaeT12RefineP(et, smap, [:])) != nil {
         return xaeT15rContOf(et.0, smap)
     } else {
         let hs = xaeUnbangTypeStr(et.0)
@@ -341,7 +341,7 @@ private func xaeT15rAliasHead(_ ty: Any?, _ ivs: Any?, _ smap: Any?, _ d: Int64)
 /// Rejects an impl whose target position is a structural record type, written directly or through an alias, with the
 /// native compiler's exact diagnostic (`xa-trmp-chk-rec-targets`) before any other impl validation; returns `args`.
 func xaeT15rChkRecTargets(_ args: Any?, _ smap: Any?) -> Any? {
-    let isp = (xaeT15ImplParFormP(args) != nil && !(xaeImplPlainHdrP(args.0, smap) != nil))
+    let isp = (xaeT15ImplParFormP(args) != nil && !((xaeImplPlainHdrP(args.0, smap)) != nil))
     let hdr = ({
         if isp != nil {
             return cadr(args)
@@ -364,7 +364,7 @@ func xaeT15rChkRecTargets(_ args: Any?, _ smap: Any?) -> Any? {
 private func xaeT15rChkRecLoop(_ tys: Any?, _ ivs: Any?, _ smap: Any?) -> Bool {
     if !pairp(tys) {
         return true
-    } else if xaeT15RecordFormP(xaeT15rAliasHead(tys.0, ivs, smap, 0)) != nil {
+    } else if (xaeT15RecordFormP(xaeT15rAliasHead(tys.0, ivs, smap, 0))) != nil {
         return xaeRaise("Impl error: a structural record type cannot be an impl target; wrap it in a struct")
     } else {
         return xaeT15rChkRecLoop(tys.1, ivs, smap)
@@ -837,7 +837,7 @@ private func xaeT15rChkMpParams(_ ps: Any?, _ sigs: Any?, _ mlow: String, _ tnam
 
 /// Compares one impl signature type with the instantiated trait type (effect arguments covariant, as for N = 1).
 private func xaeT15rChkMpOne(_ actual: Any?, _ expected: Any?, _ pre: String, _ verb: String, _ tname: String, _ disp: String, _ ttps: Any?, _ submap: Any?, _ btp: Any?, _ smap: Any?, _ isRet: Bool) -> Bool {
-    if (xaeT15HasOpenTyP(expected, [:], smap) != nil ||
+    if ((xaeT15HasOpenTyP(expected, [:], smap)) != nil ||
         !(xaeTypeTreeProperP([actual]) != nil) ||
         !(xaeTypeTreeProperP([expected]) != nil)) {
         return true
@@ -862,7 +862,7 @@ private func xaeT15rChkMpOne(_ actual: Any?, _ expected: Any?, _ pre: String, _ 
 /// Base type of an inline refinement type `(T v pred)` (the refinement is a contract, not part of the signature the
 /// impl checks compare, as the compiler's refinement desugaring leaves it); any other type is returned unchanged.
 func xaeT15rStripRefine(_ ty: Any?, _ smap: Any?, _ tpset: Any?) -> Any? {
-    if xaeT12RefineP(ty, smap, tpset) != nil {
+    if (xaeT12RefineP(ty, smap, tpset)) != nil {
         return ty.0
     } else {
         return ty

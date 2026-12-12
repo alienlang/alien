@@ -1223,7 +1223,7 @@ object AcrTlsSansioCore {
             pins == null -> {
                 return null
             }
-            (pin.length == 32L && pins.first.size == 32L && Tc.bytesCtEq(pin, pins.first) != null) -> {
+            (pin.length == 32L && pins.first.size == 32L && (Tc.bytesCtEq(pin, pins.first)) != null) -> {
                 return true
             }
             else -> {

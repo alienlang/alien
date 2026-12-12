@@ -3229,7 +3229,7 @@ pub fn xae_mod_chk_export_priv(syms: Val, privmap: XaeStrMap) -> bool {
         true
     } else if (symbolp(head(syms)) &&
         (!head(syms).is_none()) &&
-        (!(xae_mod_priv_hit(string_downcase(head(syms).to_string()), privmap)).is_none())) {
+        (!((xae_mod_priv_hit(string_downcase(head(syms).to_string()), privmap)).is_none()))) {
         xae_raise(concat("Module error: cannot export private module symbol ", head(syms).to_string()))
     } else {
         xae_mod_chk_export_priv(tail(syms), privmap)

@@ -1,35 +1,13 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 87 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_kt_render_stmts/6, xar_kt_bind_params/4, xar_kt_record_param_types/3, xar_kt_collect_field_names/3, xar_render_kotlin_program_full/4]).
 
-%% Strip one redundant outer `(...)` pair around a Kotlin `if (...)` condition when those parens match across the whole string.
-% local
-% -spec xar_kt_strip_outer_parens_loop(string(), integer(), integer(), integer()) -> boolean().
-xar_kt_strip_outer_parens_loop(S, I, N, D) ->
-    case (I >= al_wrap((N - 1))) of
-        true -> (D =:= 1);
-        false -> case (al_at(S, I) =:= 40) of
-            true -> xar_kt_strip_outer_parens_loop(S, al_wrap((I + 1)), N, al_wrap((D + 1)));
-            false -> case (al_at(S, I) =:= 41) of
-                true -> case (D =< 1) of
-                    true -> nil;
-                    false -> xar_kt_strip_outer_parens_loop(S, al_wrap((I + 1)), N, al_wrap((D - 1)))
-                end;
-                false -> xar_kt_strip_outer_parens_loop(S, al_wrap((I + 1)), N, D)
-            end
-        end
-    end.
-
-%% Remove one layer of wrapping parentheses around a Kotlin condition string when safe.
+%% Remove one layer of wrapping parentheses around a Kotlin condition string when safe (string-aware balanced check).
 % local
 % -spec xar_kt_strip_outer_parens(string()) -> string().
 xar_kt_strip_outer_parens(S) ->
-    N = al_len(S),
-    case ((N >= 2) andalso
-        (al_at(S, 0) =:= 40) andalso
-        (al_at(S, al_wrap((N - 1))) =:= 41) andalso
-        al_truthy(xar_kt_strip_outer_parens_loop(S, 1, N, 1))) of
-        true -> al_sub(S, 1, al_wrap((N - 1)));
+    case al_truthy(xar_balanced_wrap_p(S, 40, 41)) of
+        true -> al_sub(S, 1, al_wrap((al_len(S) - 1)));
         false -> S
     end.
 

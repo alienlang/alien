@@ -2907,6 +2907,69 @@ xav_a64_isr_x9_pos_cases() ->
                     ]
                 ]
             ]
+        ],
+        [
+            "a64-pos-isr-arg-save-loop",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-alien-s",
+                nil,
+                nil,
+                [
+                    [
+                        "isr_loop_p",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "isr_loop_p"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stp-off', 19, 20, 29, -2],
+                            ['mov-rr', 19, 0],
+                            [movz, 20, 0, 0],
+                            [lbl, 1],
+                            ['cmp-r', 20, 19],
+                            [bcond, "ge", 2],
+                            ['mov-rr', 0, 20],
+                            [movz, 1, 1, 0],
+                            [bl, "isr_hlp_p"],
+                            ['add-i', 20, 20, 1],
+                            [b, 1],
+                            [lbl, 2],
+                            ['mov-rr', 0, 20],
+                            ['ldp-off', 19, 20, 29, -2],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_p",
+                        0,
+                        48,
+                        true,
+                        [
+                            [lbl, "isr_hlp_p"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 48],
+                            ['stp-off', 3, 2, 29, -2],
+                            ['stp-off', 5, 4, 29, -4],
+                            ['stp-off', 7, 6, 29, -6],
+                            ['add-r', 0, 0, 1],
+                            ['ldp-off', 3, 2, 29, -2],
+                            ['ldp-off', 5, 4, 29, -4],
+                            ['ldp-off', 7, 6, 29, -6],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ]
         ]
     ].
 
@@ -2962,6 +3025,128 @@ xav_a64_isr_x9_neg_cases() ->
                 ]
             ],
             "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-arg-mid-reload",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-alien-s",
+                nil,
+                nil,
+                [
+                    [
+                        "isr_loop_n1",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "isr_loop_n1"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stp-off', 19, 20, 29, -2],
+                            ['mov-rr', 19, 0],
+                            [movz, 20, 0, 0],
+                            [lbl, 1],
+                            ['cmp-r', 20, 19],
+                            [bcond, "ge", 2],
+                            ['mov-rr', 0, 20],
+                            [movz, 1, 1, 0],
+                            [bl, "isr_hlp_n1"],
+                            ['add-i', 20, 20, 1],
+                            [b, 1],
+                            [lbl, 2],
+                            ['mov-rr', 0, 20],
+                            ['ldp-off', 19, 20, 29, -2],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_n1",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "isr_hlp_n1"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stp-off', 3, 2, 29, -2],
+                            ['ldur-x', 0, 29, -16],
+                            ['ldp-off', 3, 2, 29, -2],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "call-clobbered dead register passed in x3 to isr_hlp_n1"
+        ],
+        [
+            "a64-neg-isr-arg-mv-store",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-alien-s",
+                nil,
+                nil,
+                [
+                    [
+                        "isr_loop_n2",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "isr_loop_n2"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stp-off', 19, 20, 29, -2],
+                            ['mov-rr', 19, 0],
+                            [movz, 20, 0, 0],
+                            [lbl, 1],
+                            ['cmp-r', 20, 19],
+                            [bcond, "ge", 2],
+                            ['mov-rr', 0, 20],
+                            [movz, 1, 1, 0],
+                            [bl, "isr_hlp_n2"],
+                            ['add-i', 20, 20, 1],
+                            [b, 1],
+                            [lbl, 2],
+                            ['mov-rr', 0, 20],
+                            ['ldp-off', 19, 20, 29, -2],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_n2",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "isr_hlp_n2"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stp-off', 3, 2, 29, -2],
+                            [movz, 16, 4, 0],
+                            ['stur-x', 16, 28, 216],
+                            ['add-r', 0, 0, 1],
+                            ['ldp-off', 3, 2, 29, -2],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "call-clobbered dead register passed in x2 to isr_hlp_n2"
         ],
         [
             "a64-neg-isr-x9-sp-ldpoff",

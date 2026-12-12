@@ -69,7 +69,7 @@ func xaDwoSecNames(_ b: Any?, _ hs: Any?, _ stroff: Any?, _ acc: Any?) -> Any? {
 /// AArch64 (EM_AARCH64).
 func xaDwoLayoutOkP(_ b: Any?, _ names: Any?) -> Any? {
     return (Int64(b.count) >= 64 &&
-        stringEqAt(b, 0, bytesByte(127) + "ELF") != nil &&
+        (stringEqAt(b, 0, bytesByte(127) + "ELF")) != nil &&
         xaDwoRd(b, 16, 2) == 1 &&
         (xaDwoRd(b, 18, 2) == 62 || xaDwoRd(b, 18, 2) == 183) &&
         names == [
@@ -126,7 +126,7 @@ func xaDwoFidNames(_ syms: Any?, _ data: Any?, _ m: Any?) -> Any? {
         return m
     } else {
         let s = syms.0
-        let fid = ((s[3] == 2 && xaDwPrefixP(s[0], "xen_") != nil) ? xaDwDigits(s[0], 4) : nil)
+        let fid = ((s[3] == 2 && (xaDwPrefixP(s[0], "xen_")) != nil) ? xaDwDigits(s[0], 4) : nil)
         return xaDwoFidNames(
             syms.1,
             data,
@@ -152,7 +152,7 @@ func xaDwoSplitXdbgLocals(_ locals: Any?, _ keep: Any?, _ tbl: Any?) -> Any? {
     } else {
         let s = locals.0
         let nm = xaObjSymName(s)
-        if (stringp(nm) && xaDwPrefixP(nm, "xdbg_") != nil) {
+        if (stringp(nm) && (xaDwPrefixP(nm, "xdbg_")) != nil) {
             return xaDwoSplitXdbgLocals(locals.1, keep, tbl.merging([nm: xaObjSymOff(s)]) { _, new in new })
         } else {
             return xaDwoSplitXdbgLocals(locals.1, (s, keep), tbl)
@@ -647,7 +647,7 @@ func xaDwoShiftRela(_ r: Any?, _ off: Any?, _ acc: Any?) -> Any? {
 /// Source name for a local `xfn_*` function symbol (nil to keep the name): the record at its address when that
 /// record is user code.
 func xaDwoNewName(_ s: Any?, _ recs: Any?) -> Any? {
-    if ((s[1] & 15) == 2 && (s[1] >> 4) == 0 && xaDwPrefixP(s[0], "xfn") != nil) {
+    if ((s[1] & 15) == 2 && (s[1] >> 4) == 0 && (xaDwPrefixP(s[0], "xfn")) != nil) {
         let f = recs[s[4]]
         if (f != nil && f[3] != nil) {
             return f[2]
@@ -838,7 +838,7 @@ func xaDwarfObjAddExt(_ b: Any?, _ dbg: Any?, _ extra: Any?) -> Any? {
         let shoff = xaDwoRd(b, 40, 8)
         let hs = xaDwoShdrs(b, shoff, 0, xaDwoRd(b, 60, 2), nil)
         let names = xaDwoSecNames(b, hs, (nth(xaDwoRd(b, 62, 2), hs))[4], nil)
-        if !(xaDwoLayoutOkP(b, names) != nil) {
+        if !((xaDwoLayoutOkP(b, names)) != nil) {
             fatalError("-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only")
         } else {
             return xaDwoAddChecked(b, hs, dbg, xaDwoRd(b, 18, 2) == 183, extra)
@@ -961,7 +961,7 @@ func xaDwoMBundleSyms(_ defs: Any?, _ data: Any?, _ lmap: Any?, _ fidn: Any?, _ 
         let sec = xaObjSymSec(d)
         let off = xaObjSymOff(d)
         let lmap1 = ((sec == "text" && xaDwFnLabelP(nm) != nil) ? lmap.merging([off: (nm, lmap[off])]) { _, new in new } : lmap)
-        let fid = ((sec == "data" && xaDwPrefixP(nm, "xen_") != nil) ? xaDwDigits(nm, 4) : nil)
+        let fid = ((sec == "data" && (xaDwPrefixP(nm, "xen_")) != nil) ? xaDwDigits(nm, 4) : nil)
         let fidn1 = ((fid != nil && off < Int64(data.count)) ? fidn.merging([fid: xaDwoCstrAt(data, off)]) { _, new in new } : fidn)
         return xaDwoMBundleSyms(defs.1, data, lmap1, fidn1, (nm, names))
     }
@@ -1192,7 +1192,7 @@ func xaDwoMRenameMap(_ locals: Any?, _ syms: Any?, _ nAnc: Any?, _ i: Any?, _ re
         let s = syms.0
         let nm = xaObjSymName(d)
         let off = xaObjSymOff(d)
-        let f = ((xaObjSymSec(d) == "text" && s[2] == 1 && s[4] == off && xaDwPrefixP(nm, "xfn") != nil) ? recs[off] : nil)
+        let f = ((xaObjSymSec(d) == "text" && s[2] == 1 && s[4] == off && (xaDwPrefixP(nm, "xfn")) != nil) ? recs[off] : nil)
         let cand = ((f != nil && f[3] == true) ? "_" + f[2] : nil)
         let ok = (cand != nil && !(used.index(forKey: cand) != nil))
         return xaDwoMRenameMap(

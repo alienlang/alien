@@ -2830,7 +2830,7 @@ func xavInstNeedsUbndP(ins []any, op int64) bool {
 func xavInstNeedsPtr60P(ins []any, op int64) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 10, 17, 26, 72, 73, 74, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
+	case 10, 17, 26, 72, 73, 74, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171, 259:
 		return true
 	case 31:
 		return (pairp(alTail(ins)) &&

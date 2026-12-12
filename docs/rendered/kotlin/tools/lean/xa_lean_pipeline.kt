@@ -495,7 +495,7 @@ fun xalThreadExpandTopLoop(forms: Any?, n: Any?, used: Any?, acc: Any?): Any? {
                     ((hn == "def" || hn == "defun" || hn == "def-" || hn == "defun-local") &&
                         pairp(f.second) &&
                         pairp(cddr(f)) &&
-                        xalProperListP(nth(2L, f)) != null) -> {
+                        (xalProperListP(nth(2L, f))) != null) -> {
                         val (ok, ps2, n1, u1) = xalThreadExpandParams(nth(2L, f), n, used, null)
                         if (ok == null) {
                             return Pair(null, ps2)
@@ -516,7 +516,7 @@ fun xalThreadExpandTopLoop(forms: Any?, n: Any?, used: Any?, acc: Any?): Any? {
                     ((hn == "law" || hn == "bidi-law" || hn == "verify-theorem") &&
                         xalProperListLen(f) >= 5L &&
                         symbolp(cadr(f)) &&
-                        xalProperListP(nth(2L, f)) != null) -> {
+                        (xalProperListP(nth(2L, f))) != null) -> {
                         val (ok1, l2, n1, u1) = xalThreadExpandExpr(nth(3L, f), n, used)
                         if (ok1 == null) {
                             return Pair(null, l2)
@@ -901,7 +901,7 @@ fun xalCollectReqNames(defuns: Any?, tenv: Any?, acc: Any?): Any? {
         defuns == null -> {
             return acc
         }
-        (defuns.first[6] != null || xalT14SignatureProofP(defuns.first, tenv) != null) -> {
+        (defuns.first[6] != null || (xalT14SignatureProofP(defuns.first, tenv)) != null) -> {
             return xalCollectReqNames(defuns.second, tenv, (acc + (defuns.first[0] to true)))
         }
         else -> {
@@ -980,7 +980,7 @@ private fun xalLineTheoremName(s: String, i: Long, eol: Long): Any? {
     val atP = stringEqAt(s, i, "@[")
     val k = run {
         when {
-            stringEqAt(s, i, "theorem ") != null -> {
+            (stringEqAt(s, i, "theorem ")) != null -> {
                 i + 8L
             }
             atP != null -> {
@@ -1037,7 +1037,7 @@ private fun xalCollectTheoremNames(s: String, i: Long, acc: List<String>): List<
 // Renders a `#print axioms` line for each inlined prelude theorem when the body already audits its own theorems,
 // so a file that carries any audit command audits every public theorem it declares (full-coverage proof gate).
 private fun xalPreludeAxiomAudits(sPre: String, body: String, usePre: Any?): String {
-    if (usePre != null || !(xalStrContainsP(body, "\n#print axioms ") != null)) {
+    if (usePre != null || !((xalStrContainsP(body, "\n#print axioms ")) != null)) {
         return ""
     } else {
         val rnames = xalCollectTheoremNames(sPre, 0L, null)
@@ -1299,7 +1299,7 @@ fun xalTranslateProgramRoots(forms0: Any?, modName: Any?, usePre: Any?, roots: A
         (_internal(
             run {
                 when {
-                    xalHasSymLoop(listOf(forms0), "__xat_match_field") != null -> {
+                    (xalHasSymLoop(listOf(forms0), "__xat_match_field")) != null -> {
                         Pair(null, "Type error: reserved ADT field marker")
                     }
                     (xalT15FindSym(listOf(forms0), "__xal_t18_")) != null -> {
@@ -1392,7 +1392,7 @@ private fun xalT9cReservedHit(stk: List<Any?>): String? {
         }
         (symbolp(stk.first) &&
             stk.first != null &&
-            xalStrContainsP(stringDowncase(stk.first.toString()), "__xat_") != null) -> {
+            (xalStrContainsP(stringDowncase(stk.first.toString()), "__xat_")) != null) -> {
             return stk.first.toString()
         }
         pairp(stk.first) -> {
@@ -1513,7 +1513,7 @@ private fun xalT9cSplitAt(xs: Any?, n: Long, acc: List<Any?>): Pair<Any?, Any?> 
 // Recognizes a def's effect annotation, either one `!tag` symbol or a parenthesized list of them.
 private fun xalT9cEffSpecP(x: Any?): Boolean {
     return (xalSymBangP(x) != null ||
-        (pairp(x) && xalProperListP(x) != null && xalListAllP({ y -> xalSymBangP(y) }, x) != null))
+        (pairp(x) && xalProperListP(x) != null && (xalListAllP({ y -> xalSymBangP(y) }, x)) != null))
 }
 
 // Structural type comparison with ASCII case folding: an impl signature must equal the trait signature with
@@ -1728,7 +1728,7 @@ private fun xalT9cReservedBaseP(low: String): Boolean {
         low == "unquote" ||
         low == "unquote-splicing" ||
         low == "quasiquote" ||
-        xalStrStartsWithP(low, "__") != null ||
+        (xalStrStartsWithP(low, "__")) != null ||
         !(xalT9cHasLetterP(low, 0L)))
 }
 
@@ -3041,7 +3041,7 @@ private fun xalT9cLowerImpl(f: Any?, traits: Map<String, Any?>, impls: Map<Strin
             symbolp(hdr.first) &&
             hdr.first != null &&
             ((symbolp(nth(1L, hdr)) && (nth(1L, hdr)) != null) ||
-                (pairp(nth(1L, hdr)) && xalProperListP(nth(1L, hdr)) != null))) -> {
+                (pairp(nth(1L, hdr)) && (xalProperListP(nth(1L, hdr))) != null))) -> {
             return Pair(null, "Trait error: malformed impl header, expected (TraitName ConcreteType)")
         }
         else -> {
@@ -3067,7 +3067,7 @@ private fun xalT9cLowerImpl(f: Any?, traits: Map<String, Any?>, impls: Map<Strin
                 !traits.containsKey(tlow) -> {
                     return Pair(null, "Trait error: impl of undeclared trait " + tlow)
                 }
-                !(xalT9cConcreteTyP(cty, mts) || (gen && xalT9cContainerTyP(cty, mts) != null)) -> {
+                !(xalT9cConcreteTyP(cty, mts) || (gen && (xalT9cContainerTyP(cty, mts)) != null)) -> {
                     return Pair(null, "Trait error: unmodeled trait type " + ctys + "; only i64, bool, str and declared pure struct or data types whose fields are" + " themselves modelled may carry an impl, and a container type only through a" + " parameterized impl")
                 }
                 impls.containsKey(key) -> {
@@ -3891,10 +3891,10 @@ private fun xalT9cMtsFieldsOkP(tys: Any?, cur: Map<String, Boolean>): Boolean {
         !(symbolp(tys.first) &&
             tys.first != null &&
             !(tys.first == true) &&
-            run {
+            (run {
                 val s = stringDowncase(tys.first.toString())
                 (xalT9cScalarTyP(s) || cur.containsKey(s))
-            } != null) -> {
+            }) != null) -> {
             return null
         }
         else -> {
@@ -4374,7 +4374,7 @@ private fun xalT9cPlainRetTy(hn: String, atys: List<Any?>, ctx: List<Any?>): Any
     val chk = ctx[6] == "check"
     when {
         dr != null -> {
-            if (chk != null && ctx[8].containsKey(hn) && !(xalT9cPsigAllKnownP(ctx[8][hn], atys) != null)) {
+            if (chk != null && ctx[8].containsKey(hn) && !((xalT9cPsigAllKnownP(ctx[8][hn], atys)) != null)) {
                 return null
             } else {
                 return dr

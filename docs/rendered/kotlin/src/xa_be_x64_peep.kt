@@ -64,7 +64,7 @@ fun xaBeX64PeepAlDelCopyLoop(r: Any?, al: Any?, peer: Any?, acc: Any?): Any? {
 
 // Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent), preserving transitive peer links.
 fun xaBeX64PeepAlDelCopy(r: Any?, al: Any?, acc: Any?): Any? {
-    if (acc == null && !(xaBeX64PeepAlHasCopyP(r, al) != null)) {
+    if (acc == null && !((xaBeX64PeepAlHasCopyP(r, al)) != null)) {
         return al
     } else {
         return xaBeX64PeepAlDelCopyLoop(r, al, -1L, acc)
@@ -102,7 +102,7 @@ fun xaBeX64PeepAlDelAndLoop(r: Any?, al: Any?, acc: Any?): Any? {
 
 // Remove all cached `and`-mask facts involving GPR `r` (zero-alloc when absent).
 fun xaBeX64PeepAlDelAnd(r: Any?, al: Any?, acc: Any?): Any? {
-    if (acc == null && !(xaBeX64PeepAlHasAndP(r, al) != null)) {
+    if (acc == null && !((xaBeX64PeepAlHasAndP(r, al)) != null)) {
         return al
     } else {
         return xaBeX64PeepAlDelAndLoop(r, al, acc)
@@ -169,7 +169,7 @@ private fun xaBeX64PeepAlXferSlotLoop(r: Any?, p: Any?, al: Any?, acc: Any?): An
 
 // Transfer stack-slot entries cached in `r` to a live copy peer in `cm`, else drop them (zero-alloc when absent).
 private fun xaBeX64PeepAlXferSlotReg(r: Any?, cm: Any?, sm: Any?): Any? {
-    if (sm == null || !(xaBeX64PeepAlHasSlotRegP(r, sm) != null)) {
+    if (sm == null || !((xaBeX64PeepAlHasSlotRegP(r, sm)) != null)) {
         return sm
     } else {
         val p = if (cm == null) -1L else xaBeX64PeepCopyPeer(r, cm)
@@ -183,7 +183,7 @@ private fun xaBeX64PeepAlXferSlotReg(r: Any?, cm: Any?, sm: Any?): Any? {
 
 // Invalidate stack-slot cache entries whose cached value resides in GPR `r` (zero-alloc when absent).
 fun xaBeX64PeepAlDelSlotReg(r: Any?, al: Any?, acc: Any?): Any? {
-    if (acc == null && !(xaBeX64PeepAlHasSlotRegP(r, al) != null)) {
+    if (acc == null && !((xaBeX64PeepAlHasSlotRegP(r, al)) != null)) {
         return al
     } else {
         return xaBeX64PeepAlDelSlotRegLoop(r, al, acc)
@@ -217,7 +217,7 @@ fun xaBeX64PeepAlDelSlotOffLoop(off: Any?, al: Any?, acc: Any?): Any? {
 
 // Invalidate the stack-slot cache entry for frame offset `off` (zero-alloc when absent).
 fun xaBeX64PeepAlDelSlotOff(off: Any?, al: Any?, acc: Any?): Any? {
-    if (acc == null && !(xaBeX64PeepAlHasSlotOffP(off, al) != null)) {
+    if (acc == null && !((xaBeX64PeepAlHasSlotOffP(off, al)) != null)) {
         return al
     } else {
         return xaBeX64PeepAlDelSlotOffLoop(off, al, acc)
@@ -244,7 +244,7 @@ fun xaBeX64PeepAlDelSlotOverlap(off: Any?, w: Any?, al: Any?, acc: Any?): Any? {
 fun xaBeX64PeepSkipUnrefLbls(xs: Any?, refM: Any?): Any? {
     if (pairp(xs) &&
         xs.first.first == 0L &&
-        xaBeX64PeepLocalLblP(nth(1L, xs.first)) != null &&
+        (xaBeX64PeepLocalLblP(nth(1L, xs.first))) != null &&
         !(refM.first.containsKey(nth(1L, xs.first)))) {
         return xaBeX64PeepSkipUnrefLbls(xs.second, refM)
     } else {
@@ -367,7 +367,7 @@ private fun xaBeX64PeepLabelInfoBs(xs: Any?, refM: Any?, flagM: Any?, sb: LongAr
                 return xaBeX64PeepLabelInfoBs(
                     rest,
                     refM,
-                    if (xaBeX64PeepFlagsDeadNextP(rest, null, 8L) != null) (flagM + (l to true)) else flagM,
+                    if ((xaBeX64PeepFlagsDeadNextP(rest, null, 8L)) != null) (flagM + (l to true)) else flagM,
                     if (inP != null) i64VecSet(sb, l - lo, 1L) else sb,
                     lo,
                     hi,
@@ -435,7 +435,7 @@ private fun xaBeX64PeepLabelInfoM(xs: Any?, refM: Any?, flagM: Any?, seen: Any?,
                 return xaBeX64PeepLabelInfoM(
                     rest,
                     refM,
-                    if (xaBeX64PeepFlagsDeadNextP(rest, null, 8L) != null) (flagM + (l to true)) else flagM,
+                    if ((xaBeX64PeepFlagsDeadNextP(rest, null, 8L)) != null) (flagM + (l to true)) else flagM,
                     (seen + (l to true)),
                     backM,
                     predM,
@@ -970,7 +970,7 @@ fun xaBeX64PeepTrimDeadCmp(acc: Any?, r1: Any?, flagM: Any?): Any? {
             val op0 = acc.first.first
             (op0 == 10L || op0 == 13L || op0 == 22L || op0 == 28L)
         } &&
-        xaBeX64PeepFlagsDeadNextP(r1, flagM, 12L) != null) {
+        (xaBeX64PeepFlagsDeadNextP(r1, flagM, 12L)) != null) {
         return acc.second
     } else {
         return acc
@@ -1110,7 +1110,7 @@ fun xaBeX64PeepTrimAccLbl(acc: Any?, lbl: Any?): Any? {
                 pairp(acc.second) &&
                 acc.second.first.first == 5L &&
                 nth(2L, acc.second.first) == lbl &&
-                xaBeX64PeepLocalLblP(nth(1L, p0)) != null) -> {
+                (xaBeX64PeepLocalLblP(nth(1L, p0))) != null) -> {
                 return Pair(listOf(5L, xaBeX64InvertCc(nth(1L, acc.second.first)), nth(1L, p0)), acc.second.second)
             }
             else -> {
@@ -1159,7 +1159,7 @@ fun xaBeX64PeepFoldLeaLoad(ins: Any?, ins1: Any?): Any? {
             nth(1L, ins1) == r &&
             nth(2L, ins1) == r &&
             !(nth(3L, ins1) == r) &&
-            xaBeX64SibRegsOkP(base, nth(3L, ins1)) != null) -> {
+            (xaBeX64SibRegsOkP(base, nth(3L, ins1))) != null) -> {
             val t4 = ins1.second.second.second.second
             val disp2 = if (pairp(t4)) t4.first else 0L
             val sum = disp + disp2
@@ -1319,7 +1319,7 @@ fun xaBeX64PeepAlDelConstLoop(r: Any?, al: Any?, acc: Any?): Any? {
 
 // Remove any constant-reg binding for `r` from `const-m` (zero-alloc when absent).
 fun xaBeX64PeepAlDelConst(r: Any?, al: Any?, acc: Any?): Any? {
-    if (acc == null && !(xaBeX64PeepAlHasConstP(r, al) != null)) {
+    if (acc == null && !((xaBeX64PeepAlHasConstP(r, al)) != null)) {
         return al
     } else {
         return xaBeX64PeepAlDelConstLoop(r, al, acc)
@@ -1333,7 +1333,7 @@ fun xaBeX64PeepRtSvP(lbl: Any?): Any? {
         lbl[0] == 114L &&
         lbl[1] == 116L &&
         lbl[2] == 95L &&
-        run {
+        (run {
             when (lbl[3]) {
                 97L -> {
                     (lbl == "rt_add2" || lbl == "rt_add2_fold")
@@ -1381,7 +1381,7 @@ fun xaBeX64PeepRtSvP(lbl: Any?): Any? {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Fold `(148 r base idx sc disp)` (`lea-sib`) + following load `(2/38/135 r r disp2)` into one direct SIB load.
@@ -1419,7 +1419,7 @@ fun xaBeX64PeepFoldLeasibLoad(ins: Any?, ins1: Any?): Any? {
     if (!(sop == 0L) &&
         nth(1L, ins1) == r &&
         nth(2L, ins1) == r &&
-        xaBeX64SibRegsOkP(base, idx) != null) {
+        (xaBeX64SibRegsOkP(base, idx)) != null) {
         val sum = nth(5L, ins) + nth(3L, ins1)
         if (xaBeX64I32Fits(sum) != null && !((base == 5L || idx == 5L) && sum < 0L)) {
             if (sum == 0L) {
@@ -1455,7 +1455,7 @@ private fun xaBeX64PeepPredCopyP(d: Long, s: Long, xs: Any?, copyM: Any?, backM:
             val pm = backM[1]
             return (pm != null &&
                 (op == 7L || op == 8L || op == 0L) &&
-                run {
+                (run {
                     val fact = pm[cadr(ins)]
                     (pairp(fact) &&
                         fact.first == "copy" &&
@@ -1465,7 +1465,7 @@ private fun xaBeX64PeepPredCopyP(d: Long, s: Long, xs: Any?, copyM: Any?, backM:
                             ((fd == d && (fs == s || xaBeX64PeepCopyRoot(fs, copyM, 4L) == s)) ||
                                 (op == 0L && fs == d && (fd == s || xaBeX64PeepCopyRoot(fd, copyM, 4L) == s)))
                         })
-                } != null)
+                }) != null)
         }
     }
 }
@@ -1496,7 +1496,7 @@ private fun xaBeX64PeepFeedsFxGuardP(d: Long, xs: Any?, fuel: Long): Any? {
                 op == 186L) -> {
                 return null
             }
-            xaBeX64PeepOverwritesGprP(ins, d) != null -> {
+            (xaBeX64PeepOverwritesGprP(ins, d)) != null -> {
                 return null
             }
             else -> {
@@ -1664,7 +1664,7 @@ fun xaBeX64PeepRunExTail(ins: Any?, op: Any?, r1: Any?, refM: Any?, safeSlotMin:
                 val sm1 = xaBeX64PeepAlXferSlotReg(r, copyM, slotM)
                 val km0 = if (constM == null) null else xaBeX64PeepAlDelConst(r, constM, null)
                 val km1 = if (r == 4L || r == 5L) km0 else Pair(Pair(r, imm), km0)
-                if (imm == 0L && xaBeX64PeepFlagsDeadNextP(r1, refM.second, 8L) != null) {
+                if (imm == 0L && (xaBeX64PeepFlagsDeadNextP(r1, refM.second, 8L)) != null) {
                     return xaBeX64PeepRunEx(
                         r1,
                         refM,
@@ -1722,7 +1722,7 @@ fun xaBeX64PeepRunExTail(ins: Any?, op: Any?, r1: Any?, refM: Any?, safeSlotMin:
         }
         7L -> {
             when {
-                xaBeX64PeepLeadingLblP(r1, cadr(ins)) != null -> {
+                (xaBeX64PeepLeadingLblP(r1, cadr(ins))) != null -> {
                     return xaBeX64PeepRunEx(
                         r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags,
                         backM, edgeCm, acc
@@ -1731,7 +1731,7 @@ fun xaBeX64PeepRunExTail(ins: Any?, op: Any?, r1: Any?, refM: Any?, safeSlotMin:
                 (pairp(acc) &&
                     acc.first.first == 5L &&
                     xaBeX64PeepLocalLblP(cadr(ins)) != null &&
-                    xaBeX64PeepLeadingLblP(r1, nth(2L, acc.first)) != null) -> {
+                    (xaBeX64PeepLeadingLblP(r1, nth(2L, acc.first))) != null) -> {
                     val inv = listOf(5L, xaBeX64InvertCc(nth(1L, acc.first)), cadr(ins))
                     val ecm1 = xaBeX64PeepRecordEdgeEx(cadr(ins), copyM, slotM, constM, backM, edgeCm)
                     return xaBeX64PeepRunEx(
@@ -2248,12 +2248,12 @@ fun xaBeX64PeepArm145(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtb
         (pairp(r1) &&
             !(s == 4L) &&
             !(s == 5L) &&
-            xaBeX64PeepNarrowStoreP(r1.first.first, w) != null &&
+            (xaBeX64PeepNarrowStoreP(r1.first.first, w)) != null &&
             nth(3L, r1.first) == d &&
             !(nth(1L, r1.first) == d)) -> {
             val stIns = r1.first
             val nst = listOf(stIns.first, nth(1L, stIns), nth(2L, stIns), s)
-            if (xaBeX64PeepDeadAfterP(d, r1.second, 4L) != null) {
+            if ((xaBeX64PeepDeadAfterP(d, r1.second, 4L)) != null) {
                 return xaBeX64PeepRunEx(
                     Pair(nst, r1.second),
                     refM,
@@ -2408,8 +2408,8 @@ private fun xaBeX64PeepFoldShlLeasib(ins: Any?, r1: Any?, refM: Any?): Any? {
                 val r2 = r1.second
                 if (other >= 0L &&
                     !(other == 5L && disp < 0L) &&
-                    (dst == d || xaBeX64PeepDeadAfterP(d, r2, 8L) != null) &&
-                    xaBeX64PeepFlagsDeadNextP(r2, refM.second, 16L) != null) {
+                    (dst == d || (xaBeX64PeepDeadAfterP(d, r2, 8L)) != null) &&
+                    (xaBeX64PeepFlagsDeadNextP(r2, refM.second, 16L)) != null) {
                     return Pair(listOf(listOf(148L, dst, other, d, k, disp)), r2)
                 } else {
                     return null
@@ -2453,9 +2453,9 @@ private fun xaBeX64PeepFoldShlLeasib(ins: Any?, r1: Any?, refM: Any?): Any? {
                         xaBeX64I32Fits(sum) != null &&
                         !(other == 5L && sum < 0L) &&
                         (!(skipLd != null) || (!(cadr(m1) == other) && !(cadr(m1) == dst))) &&
-                        (dst == d || xaBeX64PeepDeadAfterP(d, r3, 8L) != null) &&
-                        (treg == d || dst == treg || xaBeX64PeepDeadAfterP(treg, r3, 8L) != null) &&
-                        xaBeX64PeepFlagsDeadNextP(r3, refM.second, 16L) != null) {
+                        (dst == d || (xaBeX64PeepDeadAfterP(d, r3, 8L)) != null) &&
+                        (treg == d || dst == treg || (xaBeX64PeepDeadAfterP(treg, r3, 8L)) != null) &&
+                        (xaBeX64PeepFlagsDeadNextP(r3, refM.second, 16L)) != null) {
                         return Pair(if (skipLd != null) listOf(m1, listOf(148L, dst, other, d, k, sum)) else listOf(listOf(148L, dst, other, d, k, sum)), r3)
                     } else {
                         return null
@@ -2479,8 +2479,8 @@ private fun xaBeX64PeepU16StoreDeadMaskP(d: Any?, xs: Any?, refM: Any?, fuel: Lo
         val op = ins.first
         when {
             ((op == 144L || op == 39L) && nth(3L, ins) == d && !(nth(1L, ins) == d)) -> {
-                return (xaBeX64PeepDeadAfterP(d, xs.second, 10L) != null &&
-                    xaBeX64PeepFlagsDeadNextP(xs.second, refM.second, 32L) != null)
+                return ((xaBeX64PeepDeadAfterP(d, xs.second, 10L)) != null &&
+                    (xaBeX64PeepFlagsDeadNextP(xs.second, refM.second, 32L)) != null)
             }
             ((op == 14L || op == 148L) &&
                 !(nth(1L, ins) == d) &&
@@ -2504,7 +2504,7 @@ private fun xaBeX64PeepArm143(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?
         r1.first.first == 31L &&
         cadr(r1.first) == d &&
         nth(2L, r1.first) == 65535L &&
-        xaBeX64PeepU16StoreDeadMaskP(d, r1.second, refM, 3L) != null)
+        (xaBeX64PeepU16StoreDeadMaskP(d, r1.second, refM, 3L)) != null)
     val cm1 = if (copyM == null) null else xaBeX64PeepAlDelCopy(d, copyM, null)
     val am1 = if (andM == null) null else xaBeX64PeepAlDelAnd(d, andM, null)
     val sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM)
@@ -2977,7 +2977,7 @@ fun xaBeX64PeepRunExTailB(ins: Any?, op: Any?, r1: Any?, refM: Any?, safeSlotMin
                     !(s == 4L) &&
                     !(s == 5L) &&
                     !((s and 7L) == 4L) &&
-                    xaBeX64PeepFlagsDeadNextP(r1, refM.second, 8L) != null) {
+                    (xaBeX64PeepFlagsDeadNextP(r1, refM.second, 8L)) != null) {
                     xaBeX64MulLeaSc(imm)
                 } else {
                     0L
@@ -3290,13 +3290,13 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
             cadr(r1.first) == 11L &&
             nth(2L, r1.first) == 5L &&
             pairp(r1.second) &&
-            run {
+            (run {
                 val i2 = cadr(r1)
                 ((i2.first == 23L || i2.first == 25L || i2.first == 26L || i2.first == 27L || i2.first == 37L) &&
                     cadr(i2) == d &&
                     nth(2L, i2) == 11L &&
-                    xaBeX64PeepDeadAfterP(11L, r1.second.second, 10L) != null)
-            } != null) -> {
+                    (xaBeX64PeepDeadAfterP(11L, r1.second.second, 10L)) != null)
+            }) != null) -> {
             val ld = r1.first
             val alu = cadr(r1)
             val r3 = r1.second.second
@@ -3324,16 +3324,16 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
             nth(1L, r1.first) == d &&
             pairp(r1.second) &&
             r1.second.first.first == 190L &&
-            run {
+            (run {
                 val rmw = r1.second.first
                 (nth(3L, rmw) == d &&
                     !(nth(1L, rmw) == d) &&
                     !(nth(2L, rmw) == d) &&
                     !(nth(1L, rmw) == 11L) &&
                     !(nth(2L, rmw) == 11L) &&
-                    xaBeX64PeepDeadAfterP(d, r1.second.second, 6L) != null &&
-                    xaBeX64PeepDeadAfterP(11L, r1.second.second, 6L) != null)
-            } != null) -> {
+                    (xaBeX64PeepDeadAfterP(d, r1.second.second, 6L)) != null &&
+                    (xaBeX64PeepDeadAfterP(11L, r1.second.second, 6L)) != null)
+            }) != null) -> {
             val xorI = r1.first
             val rmw = r1.second.first
             val nxor = listOf(33L, 11L, nth(2L, xorI))
@@ -3353,7 +3353,7 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
                 acc
             )
         }
-        (!(d == 4L) && !(d == 5L) && pairp(r1) && xaBeX64PeepOverwritesGprP(r1.first, d) != null) -> {
+        (!(d == 4L) && !(d == 5L) && pairp(r1) && (xaBeX64PeepOverwritesGprP(r1.first, d)) != null) -> {
             return xaBeX64PeepRunEx(
                 r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags,
                 backM, edgeCm, acc
@@ -3414,8 +3414,8 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
             !(d == 5L) &&
             numberp(sc) &&
             xaBeX64I32Fits(sc) != null &&
-            !(xaBeX64PeepFeedsFxGuardP(d, r1, 4L) != null) &&
-            !(xaBeX64PeepPredCopyP(d, s, r1, copyM, backM) != null)) -> {
+            !((xaBeX64PeepFeedsFxGuardP(d, r1, 4L)) != null) &&
+            !((xaBeX64PeepPredCopyP(d, s, r1, copyM, backM)) != null)) -> {
             return xaBeX64PeepRunEx(
                 Pair(listOf(4L, d, sc), r1),
                 refM,
@@ -3438,10 +3438,11 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
             pairp(r1) &&
             (r1.first.first == 11L || r1.first.first == 12L) &&
             nth(1L, r1.first) == d &&
-            run {
+            (run {
                 val disp = if (r1.first.first == 11L) nth(2L, r1.first) else 0L - nth(2L, r1.first)
-                (xaBeX64I32Fits(disp) != null && xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 16L) != null)
-            } != null) -> {
+                (xaBeX64I32Fits(disp) != null &&
+                    (xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 16L)) != null)
+            }) != null) -> {
             val disp = if (r1.first.first == 11L) nth(2L, r1.first) else 0L - nth(2L, r1.first)
             if (disp == 0L) {
                 return xaBeX64PeepRunEx(
@@ -3483,7 +3484,7 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
             pairp(r1) &&
             r1.first.first == 23L &&
             nth(1L, r1.first) == d &&
-            run {
+            (run {
                 val rawR2 = nth(2L, r1.first)
                 val cmD = if (copyM == null) null else xaBeX64PeepAlDelCopy(d, copyM, null)
                 val r2 = xaBeX64PeepCopyRoot(rawR2, cmD, 4L)
@@ -3492,8 +3493,8 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
                     !(r2 == 4L) &&
                     !(r2 == 5L) &&
                     (!((r2 and 7L) == 4L) || !((s and 7L) == 4L)) &&
-                    xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 8L) != null)
-            } != null) -> {
+                    (xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 8L)) != null)
+            }) != null) -> {
             val cmD = if (copyM == null) null else xaBeX64PeepAlDelCopy(d, copyM, null)
             val r2 = xaBeX64PeepCopyRoot(nth(2L, r1.first), cmD, 4L)
             val swp = (r2 and 7L) == 4L
@@ -3523,7 +3524,7 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
             r1.first.first == 34L &&
             nth(1L, r1.first) == d &&
             nth(2L, r1.first) == 1L &&
-            xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 8L) != null) -> {
+            (xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 8L)) != null) -> {
             return xaBeX64PeepRunEx(
                 Pair(listOf(148L, d, s, s, 0L, 0L), r1.second),
                 refM,
@@ -3655,7 +3656,7 @@ fun xaBeX64PeepArm5(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
             )
         }
         stJcc == "taken" -> {
-            if (xaBeX64PeepLeadingLblP(r1, tgt) != null) {
+            if ((xaBeX64PeepLeadingLblP(r1, tgt)) != null) {
                 return xaBeX64PeepRunEx(
                     r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags,
                     backM, edgeCm, acc
@@ -3681,7 +3682,7 @@ fun xaBeX64PeepArm5(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
         else -> {
             val r1s = if (hasJtblP != null) r1 else xaBeX64PeepSkipUnrefLbls(r1, refM)
             when {
-                xaBeX64PeepLeadingLblP(r1, tgt) != null -> {
+                (xaBeX64PeepLeadingLblP(r1, tgt)) != null -> {
                     return xaBeX64PeepRunEx(
                         r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags,
                         backM, edgeCm, acc
@@ -3689,8 +3690,8 @@ fun xaBeX64PeepArm5(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
                 }
                 (pairp(r1s) &&
                     r1s.first.first == 7L &&
-                    xaBeX64PeepLocalLblP(nth(1L, r1s.first)) != null &&
-                    xaBeX64PeepLeadingLblP(r1s.second, tgt) != null) -> {
+                    (xaBeX64PeepLocalLblP(nth(1L, r1s.first))) != null &&
+                    (xaBeX64PeepLeadingLblP(r1s.second, tgt)) != null) -> {
                     val bc = xaBeX64PeepBranchConsts(cc, lastFlags, constM)
                     val tkKm = bc.first
                     val flKm = bc.second
@@ -3740,7 +3741,7 @@ fun xaBeX64PeepArm5(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
 
 // `(14 d base disp)` lea-disp arm.
 fun xaBeX64PeepArm14(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP: Any?, copyM: Any?, andM: Any?, slotM: Any?, constM: Any?, lastFlags: Any?, backM: Any?, edgeCm: Any?, acc: Any?): Any? {
-    val folded = if (pairp(r1)) (xaBeX64PeepFoldLeaCopy(ins, r1) != null || xaBeX64PeepFoldLeaLoad(ins, r1.first) != null) else null
+    val folded = if (pairp(r1)) ((xaBeX64PeepFoldLeaCopy(ins, r1)) != null || (xaBeX64PeepFoldLeaLoad(ins, r1.first)) != null) else null
     when {
         folded != null -> {
             val r = nth(1L, folded)
@@ -3766,7 +3767,7 @@ fun xaBeX64PeepArm14(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtbl
             )
         }
         (pairp(r1) &&
-            run {
+            (run {
                 val d = cadr(ins)
                 val base = nth(2L, ins)
                 val ins1 = r1.first
@@ -3776,11 +3777,11 @@ fun xaBeX64PeepArm14(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtbl
                     !(base == 5L) &&
                     (ins1.first == 11L || ins1.first == 12L) &&
                     nth(1L, ins1) == d &&
-                    run {
+                    (run {
                         val sum = nth(3L, ins) + (if (ins1.first == 11L) nth(2L, ins1) else 0L - nth(2L, ins1))
-                        (xaBeX64I32Fits(sum) != null && xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 8L) != null)
-                    } != null)
-            } != null) -> {
+                        (xaBeX64I32Fits(sum) != null && (xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 8L)) != null)
+                    }) != null)
+            }) != null) -> {
             val d = cadr(ins)
             val base = nth(2L, ins)
             val ins1 = r1.first
@@ -3831,7 +3832,7 @@ fun xaBeX64PeepArm14(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtbl
         (pairp(r1) &&
             r1.first.first == 23L &&
             nth(1L, r1.first) == cadr(ins) &&
-            run {
+            (run {
                 val d = cadr(ins)
                 val base = nth(2L, ins)
                 val rawR2 = nth(2L, r1.first)
@@ -3846,8 +3847,8 @@ fun xaBeX64PeepArm14(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtbl
                     !(r2 == 4L) &&
                     !(r2 == 5L) &&
                     (!((r2 and 7L) == 4L) || !((base and 7L) == 4L)) &&
-                    xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 8L) != null)
-            } != null) -> {
+                    (xaBeX64PeepFlagsDeadNextP(r1.second, refM.second, 8L)) != null)
+            }) != null) -> {
             val d = cadr(ins)
             val base = nth(2L, ins)
             val cmD = if (copyM == null) null else xaBeX64PeepAlDelCopy(d, copyM, null)

@@ -1076,11 +1076,11 @@ pub fn xa_be_x64_steady_prescan(xs: Val, prev: Val, stubs: Val, jccs: Val, flags
             let f1 = (if ((!stringp(tgt)) || (!(string_find(tgt, "arena", 0) < 0))) { (flags | 4) } else { flags });
             let f2 = if (((f1 & 2) == 0) &&
                     al_truthy(&(xa_be_x64_tco_rt_ok_p(tgt))) &&
-                    (!(xa_be_x64_rtc_epi(if (pairp(tail(xs)) && al_truthy(&(xa_be_x64_rtc_mv_clear_p(nth(1, xs))))) {
+                    (!((xa_be_x64_rtc_epi(if (pairp(tail(xs)) && al_truthy(&(xa_be_x64_rtc_mv_clear_p(nth(1, xs))))) {
                         tail(tail(xs))
                     } else {
                         tail(xs)
-                    }, 0, None)).is_none())) {
+                    }, 0, None)).is_none()))) {
                 (f1 | 2)
             } else {
                 f1
@@ -1170,7 +1170,7 @@ pub fn xa_be_x64_rt_tailcall_any_p(xs: Val) -> Val {
                     } else {
                         tail(xs)
                     };
-                    (!(xa_be_x64_rtc_epi(r1, 0, None)).is_none())
+                    (!((xa_be_x64_rtc_epi(r1, 0, None)).is_none()))
                 }
             } else {
                 None
@@ -2169,7 +2169,7 @@ pub fn xa_be_x64_rmw_entry(ctx: Val, ins: Val) -> Val {
 pub fn xa_be_x64_rmw_near_p(ctx: Val, insts: Val, i: Val, j: Val, n: Val) -> Val {
     if ((i >= j) || (i >= n) || (!(ctx.len() > 15)) || (al_at(ctx, 15)).is_none()) {
         None
-    } else if (!(xa_be_x64_rmw_entry(ctx, xa_air_v_inst_at(insts, i))).is_none()) {
+    } else if (!((xa_be_x64_rmw_entry(ctx, xa_air_v_inst_at(insts, i))).is_none())) {
         true
     } else {
         xa_be_x64_rmw_near_p(ctx, insts, al_wrap((i + 1)), j, n)

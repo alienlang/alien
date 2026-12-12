@@ -1846,7 +1846,7 @@ enum AcrQuicWire {
 
     /// Encode standard RFC 9000 Section 18 transport parameters (active_connection_id_limit = 4, optional 0x0c).
     static func encodeTpRaw(_ client: Bool, _ odcid: String, _ scid: String, _ idleMs: Int64, _ maxData: Int64, _ msd: Int64, _ ms: Int64, _ noMig: Bool) -> String {
-        return (client ? "" : tpBytes(0, odcid)) + tpInt(1, idleMs) + tpInt(3, 1452) + tpInt(4, maxData) + tpInt(5, msd) + tpInt(6, msd) + tpInt(7, msd) + tpInt(8, ms) + tpInt(9, ms) + tpInt(10, 3) + tpInt(11, 25) + (noMig ? tpBytes(12, "") : "") + tpInt(14, 4) + tpBytes(15, scid)
+        return ((client ? "" : tpBytes(0, odcid))) + tpInt(1, idleMs) + tpInt(3, 1452) + tpInt(4, maxData) + tpInt(5, msd) + tpInt(6, msd) + tpInt(7, msd) + tpInt(8, ms) + tpInt(9, ms) + tpInt(10, 3) + tpInt(11, 25) + ((noMig ? tpBytes(12, "") : "")) + tpInt(14, 4) + tpBytes(15, scid)
     }
 
     /// Result of validating and reassembling one STREAM frame against a stream and flow state (err < 0 = ok).

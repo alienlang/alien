@@ -917,10 +917,10 @@ fn xal_upre_load_merge_ex(entries: Val, secret: Val, tmap: Val, mseen: Val, mods
                     let (macseen2, items2, dup_p) = xal_upre_merge_items(nth(4, f), macseen, items_rev, None);
                     let pub2 = xal_upre_put_mod_pubs(nth(2, f), xal_upre_put_strs(nth(6, f), pub_set));
                     let ext2 = xal_upre_put_strs(nth(7, f), ext_set);
-                    xal_upre_load_merge_ex(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (if al_truthy(&(has_exp)) { has_exp } else { (!(nth(3, f)).is_none()) }), if al_truthy(&(need_full)) {
+                    xal_upre_load_merge_ex(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (if al_truthy(&(has_exp)) { has_exp } else { (!((nth(3, f)).is_none())) }), if al_truthy(&(need_full)) {
                         need_full
                     } else {
-                        (if (!(nth(5, f)).is_none()) { true } else { dup_p })
+                        (if (!((nth(5, f)).is_none())) { true } else { dup_p })
                     }, cons(f, upres_rev))
                 }
             }
@@ -1279,8 +1279,8 @@ fn xal_pre_seed_active(srcs: XalStrlist, upres: Vec<Val>, idx: i64, umap: HashMa
         let s = head(srcs);
         let u = head(upres);
         let act = (
-            (!(nth(3, u)).is_none()) ||
-            (pairp(nth(4, u)) || ((!(nth(5, u)).is_none()) || pairp(nth(7, u))))
+            (!((nth(3, u)).is_none())) ||
+            (pairp(nth(4, u)) || ((!((nth(5, u)).is_none())) || pairp(nth(7, u))))
         );
         let umap1 = map_put(umap, idx, cons(s, u));
         let rset1 = (if al_truthy(&(act)) { map_put(rset, idx, true) } else { rset });
@@ -2104,7 +2104,7 @@ pub fn xal_lstat_symlink_p(p: Val) -> Val {
 // !caps: (!fs-ro !try)
 pub fn xal_dir_p(p: Val) -> Val {
     let st = xal_stat_quiet(p);
-    ((!st.is_none()) && (!(nth(3, st)).is_none()))
+    ((!st.is_none()) && (!((nth(3, st)).is_none())))
 }
 
 /// Compare needle bytes against haystack starting at byte offset pos.
@@ -2233,7 +2233,7 @@ pub fn xal_realpath_f_loop(cur: Val, segs: Val, hops: Val, want_dir: Val) -> Val
                 } else {
                     next
                 }
-            } else if ((!st.is_none()) && (!(nth(3, st)).is_none())) {
+            } else if ((!st.is_none()) && (!((nth(3, st)).is_none()))) {
                 xal_realpath_f_loop(next, rem, hops, want_dir)
             } else {
                 None

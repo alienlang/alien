@@ -22,7 +22,7 @@ fun xacMatchDefmacroAtP(s: String, i: Long, n: Long): Boolean {
         xacAsciiTolower(s[(i + 5L).toInt()]) == 99L &&
         xacAsciiTolower(s[(i + 6L).toInt()]) == 114L &&
         xacAsciiTolower(s[(i + 7L).toInt()]) == 111L &&
-        ((i + 8L) == n || xacIsDelim(s[(i + 8L).toInt()]) != null))
+        ((i + 8L) == n || (xacIsDelim(s[(i + 8L).toInt()])) != null))
 }
 
 // Decode a backslash escape character inside a '|...|' escaped Alien symbol.
@@ -255,11 +255,11 @@ private fun xacMacroDirState(parent: String, segs: XacStrlist, sticky: Boolean):
     } else {
         val mode = nth(2L, st)
         when {
-            !(nth(3L, st) != null) -> {
+            !((nth(3L, st)) != null) -> {
                 return "unsafe"
             }
             ((sticky || segs.second == null) &&
-                !((mode and 4095L) == 448L && xacTryLstat(dir + "/.") != null)) -> {
+                !((mode and 4095L) == 448L && (xacTryLstat(dir + "/.")) != null)) -> {
                 return "unsafe"
             }
             segs.second == null -> {
@@ -447,8 +447,8 @@ private fun xacMacroCompFiles(names: XacStrlist, acc: XacStrlist): XacStrlist {
     } else {
         val name = names.first
         val ok = (name.size == 76L &&
-            xacStartsWithP(name, "comp_") != null &&
-            xacStrEndsWithP(name, ".sha256") != null &&
+            (xacStartsWithP(name, "comp_")) != null &&
+            (xacStrEndsWithP(name, ".sha256")) != null &&
             xacMacroHex64Loop(sub(name, 5L, 69L), 0L))
         return xacMacroCompFiles(names.second, if (ok != null) Pair(name, acc) else acc)
     }
@@ -486,7 +486,7 @@ private fun xacMacroPublishCompSha(dir: String, cf: String, digest: String): Any
         val tmp = xacPathJoin(dir, ".tmp." + id + ".sha256")
         xaTry(
             {
-                if (bytesWriteFile(digest, tmp, 384L) != null && sysRename(tmp, cf) != null) {
+                if ((bytesWriteFile(digest, tmp, 384L)) != null && (sysRename(tmp, cf)) != null) {
                     val cfs = xacMacroCompFiles(sysReaddir(dir), null)
                     val n = cfs.size
                     if (n > 16L) {
@@ -676,10 +676,10 @@ private fun xacMacroPruneStems(names: XacStrlist, acc: XacStrlist): XacStrlist {
         val n = name.size
         val suffix = run {
             when {
-                xacStrEndsWithP(name, ".aln") != null -> {
+                (xacStrEndsWithP(name, ".aln")) != null -> {
                     4L
                 }
-                xacStrEndsWithP(name, ".sha256") != null -> {
+                (xacStrEndsWithP(name, ".sha256")) != null -> {
                     7L
                 }
                 else -> {
@@ -689,10 +689,10 @@ private fun xacMacroPruneStems(names: XacStrlist, acc: XacStrlist): XacStrlist {
         }
         val stem = sub(name, 0L, n - suffix)
         val valid = (suffix > 0L &&
-            ((stem.length == 68L && xacStartsWithP(stem, "mod_") != null) ||
+            ((stem.length == 68L && (xacStartsWithP(stem, "mod_")) != null) ||
                 (stem.length == 69L &&
-                    (xacStartsWithP(stem, "skip_") != null || xacStartsWithP(stem, "prog_") != null))) &&
-            xacUuidCharsP(stem, stem.length - 64L, stem.length) != null)
+                    ((xacStartsWithP(stem, "skip_")) != null || (xacStartsWithP(stem, "prog_")) != null))) &&
+            (xacUuidCharsP(stem, stem.length - 64L, stem.length)) != null)
         return xacMacroPruneStems(names.second, if (valid != null) Pair(stem, acc) else acc)
     }
 }
@@ -704,7 +704,7 @@ private fun xacMacroPruneLoop(dir: String, stems: XacStrlist, keep: String, exce
         return null
     } else {
         val entry = xacPathJoin(dir, stems.first)
-        val removed = if (entry == keep) 0L else (if (sysUnlink(entry + ".aln") != null) 1L else 0L) + (if (sysUnlink(entry + ".sha256") != null) 1L else 0L)
+        val removed = if (entry == keep) 0L else (if ((sysUnlink(entry + ".aln")) != null) 1L else 0L) + (if ((sysUnlink(entry + ".sha256")) != null) 1L else 0L)
         return xacMacroPruneLoop(dir, stems.second, keep, excess - removed)
     }
 }
@@ -719,10 +719,10 @@ private fun xacMacroPruneTemps(dir: String, names: XacStrlist, cutoff: Long): An
         val n = name.size
         val end = run {
             when {
-                xacStrEndsWithP(name, ".aln") != null -> {
+                (xacStrEndsWithP(name, ".aln")) != null -> {
                     n - 4L
                 }
-                xacStrEndsWithP(name, ".sha256") != null -> {
+                (xacStrEndsWithP(name, ".sha256")) != null -> {
                     n - 7L
                 }
                 else -> {
@@ -732,8 +732,8 @@ private fun xacMacroPruneTemps(dir: String, names: XacStrlist, cutoff: Long): An
         }
         if (end >= 41L &&
             end <= 69L &&
-            xacStartsWithP(name, ".tmp.") != null &&
-            xacUuidCharsP(name, 5L, end) != null) {
+            (xacStartsWithP(name, ".tmp.")) != null &&
+            (xacUuidCharsP(name, 5L, end)) != null) {
             val path = xacPathJoin(dir, name)
             val st = xacTryLstat(path)
             if (xacStatRegularP(st) != null && nth(1L, st) < cutoff) {
@@ -755,10 +755,10 @@ private fun xacMacroPublish(ctx: Any?, entry: String, body: String): Any? {
         val p = tmp + ".aln"
         xaTry(
             {
-                if (bytesWriteFile(xacMacroDigest(body), s, 384L) != null &&
-                    bytesWriteFile(body, p, 384L) != null &&
-                    sysRename(s, entry + ".sha256") != null &&
-                    sysRename(p, entry + ".aln") != null) {
+                if ((bytesWriteFile(xacMacroDigest(body), s, 384L)) != null &&
+                    (bytesWriteFile(body, p, 384L)) != null &&
+                    (sysRename(s, entry + ".sha256")) != null &&
+                    (sysRename(p, entry + ".aln")) != null) {
                     val names = sysReaddir(dir)
                     val published = xacTryLstat(entry + ".aln")
                     val stems = xacMacroPruneStems(names, null)
@@ -1062,7 +1062,7 @@ private fun xacT2FlatPrivScan(forms: Any?, seenNonMod: Boolean, mppFails: Boolea
 // Fast in-process check matching `xa-expand-program-source-cacheable`'s flattened-module-privacy nocache rejection,
 // avoiding a wasted 0.7-1.1s subprocess fork on every cold or edited multi-module build.
 private fun xacMacroProgFlatPrivNocacheP(src: String): Boolean {
-    if ((stringFind(src, "(module", 0L) < 0L && stringFind(stringDowncase(src), "(module", 0L) < 0L)) {
+    if (stringFind(src, "(module", 0L) < 0L && stringFind(stringDowncase(src), "(module", 0L) < 0L) {
         return null
     } else {
         val r = xacParseLisp(src)
@@ -1096,7 +1096,7 @@ private fun xacMacroProgram(runner: Any?, ctx: Any?, path: String, src: String, 
                 }
             }
             when {
-                (nth(0L, r) == 0L && !(stringEqAt(nth(1L, r), 0L, ";; xa-nocache:") != null)) -> {
+                (nth(0L, r) == 0L && !((stringEqAt(nth(1L, r), 0L, ";; xa-nocache:")) != null)) -> {
                     xacMacroPublish(ctx, entry, nth(1L, r))
                     return r
                 }
@@ -1310,13 +1310,13 @@ fun xacValidateExpandOut(opts: XacOpts, outP: Any?, compiler: String): Any? {
                 shit != null -> {
                     return "Security error: refusing symlinked --out path: " + shit
                 }
-                xacBuildOutputAliasP(opts, outP, compiler) != null -> {
+                (xacBuildOutputAliasP(opts, outP, compiler)) != null -> {
                     return "output aliases a compiler input"
                 }
-                run {
+                (run {
                     val st = xacTryStat(outP)
-                    (st != null && nth(3L, st) != null)
-                } != null -> {
+                    (st != null && (nth(3L, st)) != null)
+                }) != null -> {
                     return "--out path is a directory: " + outP
                 }
                 else -> {
@@ -1848,7 +1848,7 @@ fun xacProcEnvFindLoop(buf: String, pos: Long, n: Long, name: String, nlen: Long
         val elen = end - pos
         if (elen > nlen &&
             buf[(pos + nlen).toInt()] == 61L &&
-            xacMatchAtLoop(buf, pos, name, 0L, nlen) != null) {
+            (xacMatchAtLoop(buf, pos, name, 0L, nlen)) != null) {
             return Pair(true, sub(buf, pos + (nlen + 1L), end))
         } else {
             return xacProcEnvFindLoop(buf, end + 1L, n, name, nlen)
@@ -2433,7 +2433,7 @@ fun xacMcResolveDirChecked(opts: XacOpts): XacTagged<Any?> {
         val optV = opts["mod-cache"]
         when {
             (stringp(optV) && optV.size > 0L) -> {
-                if (!((xacMcCleanSegs(xacSplitPathSegs(optV), null)).first != null)) {
+                if (!(((xacMcCleanSegs(xacSplitPathSegs(optV), null)).first) != null)) {
                     return Pair("err", "unsafe --mod-cache directory: " + optV + " (--mod-cache path must not contain '..')")
                 } else {
                     val norm = if (xacMacroCacheDacP()) xacMcNormAbs(optV) else null
@@ -2589,16 +2589,16 @@ private fun xacMcPruneFiles(names: XacStrlist, acc: XacStrlist): XacStrlist {
         val nm = names.first
         val n = nm.size
         val ok = ((n == 72L &&
-                xacStartsWithP(nm, "mod_") != null &&
-                xacStrEndsWithP(nm, ".mc1") != null &&
+                (xacStartsWithP(nm, "mod_")) != null &&
+                (xacStrEndsWithP(nm, ".mc1")) != null &&
                 xacMacroHex64Loop(sub(nm, 4L, 68L), 0L)) ||
             (n == 71L &&
-                xacStartsWithP(nm, "pf_") != null &&
-                xacStrEndsWithP(nm, ".mc2") != null &&
+                (xacStartsWithP(nm, "pf_")) != null &&
+                (xacStrEndsWithP(nm, ".mc2")) != null &&
                 xacMacroHex64Loop(sub(nm, 3L, 67L), 0L)) ||
             (n == 72L &&
-                xacStartsWithP(nm, "art_") != null &&
-                xacStrEndsWithP(nm, ".mc3") != null &&
+                (xacStartsWithP(nm, "art_")) != null &&
+                (xacStrEndsWithP(nm, ".mc3")) != null &&
                 xacMacroHex64Loop(sub(nm, 4L, 68L), 0L)))
         return xacMcPruneFiles(names.second, if (ok != null) Pair(nm, acc) else acc)
     }
@@ -2725,7 +2725,7 @@ private fun xacMcWriteMeta(dir: String, path: String, key: String, inlines: XacS
         val csum = xacMacroDigest("ALNMC1-SUM\n" + key + "\n" + payload)
         val body = "ALNMC1\n" + csum + "\n" + payload
         val tmp = xacPathJoin(dir, ".tmp." + id + ".mc1")
-        val wr = xaTry({ (bytesWriteFile(body, tmp, 384L) != null && sysRename(tmp, path) != null) })
+        val wr = xaTry({ ((bytesWriteFile(body, tmp, 384L)) != null && (sysRename(tmp, path)) != null) })
         if (wr[0] == "ok" && wr[1] != null) {
             return xacMcPruneDir(dir, path)
         } else {
@@ -2845,7 +2845,7 @@ private fun xacResolveDfsPrepped(stack: List<Any?>, visiting: XacStrset, active:
                                         !inlines.containsKey(mname) -> {
                                             Pair(null, "Module error: file " + mpath + " must declare (module " + mname + " ...)")
                                         }
-                                        xacStrListContainsP(imps, mname) != null -> {
+                                        (xacStrListContainsP(imps, mname)) != null -> {
                                             Pair(null, "Module error: circular import detected: " + mname + " -> " + mname)
                                         }
                                         else -> {
@@ -2902,8 +2902,8 @@ fun xacModuleOutputAliasLoop(output: Any?, outSt: Any?, modules: Any?): Any? {
     if (modules == null) {
         return null
     } else {
-        return (xacOutputAliasStP(output, outSt, modules.first.first) != null ||
-            xacModuleOutputAliasLoop(output, outSt, modules.second) != null)
+        return ((xacOutputAliasStP(output, outSt, modules.first.first)) != null ||
+            (xacModuleOutputAliasLoop(output, outSt, modules.second)) != null)
     }
 }
 
@@ -3054,7 +3054,7 @@ private fun xacMacroHdrName(hdr: Any?): Any? {
 
 // Record a lowercased ambient top-level name unless it is missing or collides with reserved `__mg_` gensyms.
 private fun xacMacroAddName(nm: Any?, names: XacStrset): Any? {
-    if (stringp(nm) && nm.size > 0L && !(xacStartsWithP(nm, "__mg_") != null)) {
+    if (stringp(nm) && nm.size > 0L && !((xacStartsWithP(nm, "__mg_")) != null)) {
         return (names + (nm to true))
     } else {
         return null
@@ -3712,7 +3712,7 @@ private fun xacMacModDefSet(body: Any?, defs: XacStrset, typs: XacStrset): Pair<
                 (hn == "struct" || hn == "defstruct") -> {
                     val sn = xacMacroHdrName(cadr(f))
                     val d1 = if (sn != null) (((defs + (sn to true)) + ("make-" + sn to true)) + (sn + "-p" to true)) else defs
-                    val d2 = if (sn != null) (xacMacroAddStructFields(sn, cddr(f), d1) != null || d1 != null) else d1
+                    val d2 = if (sn != null) ((xacMacroAddStructFields(sn, cddr(f), d1)) != null || d1 != null) else d1
                     return xacMacModDefSet(body.second, d2, if (sn != null) (typs + (sn to true)) else typs)
                 }
                 hn == "data" -> {
@@ -3725,7 +3725,7 @@ private fun xacMacModDefSet(body: Any?, defs: XacStrset, typs: XacStrset): Pair<
                 hn == "trait" -> {
                     val tn = xacMacroHdrName(cadr(f))
                     val d1 = if (tn != null) (defs + (tn to true)) else defs
-                    val d2 = if (tn != null) (xacMacroAddTraitMethods(cddr(f), d1) != null || d1 != null) else d1
+                    val d2 = if (tn != null) ((xacMacroAddTraitMethods(cddr(f), d1)) != null || d1 != null) else d1
                     return xacMacModDefSet(body.second, d2, typs)
                 }
                 else -> {
@@ -3913,7 +3913,7 @@ private fun xacMacIndexTarget(body: Any?, depExps: Map<String, XacStrset>, macs:
                 (hn == "struct" || hn == "defstruct") -> {
                     val sn = xacMacroHdrName(cadr(f))
                     val d1 = if (sn != null) (((defs + (sn to true)) + ("make-" + sn to true)) + (sn + "-p" to true)) else defs
-                    val d2 = if (sn != null) (xacMacroAddStructFields(sn, cddr(f), d1) != null || d1 != null) else d1
+                    val d2 = if (sn != null) ((xacMacroAddStructFields(sn, cddr(f), d1)) != null || d1 != null) else d1
                     val v1 = if (sn != null) xacMacPutStructVmap(sn, cddr(f), f, ((vmap + ("make-" + sn to f)) + (sn + "-p" to f))) else vmap
                     return xacMacIndexTarget(
                         body.second,
@@ -3944,7 +3944,7 @@ private fun xacMacIndexTarget(body: Any?, depExps: Map<String, XacStrset>, macs:
                 hn == "trait" -> {
                     val tn = xacMacroHdrName(cadr(f))
                     val d1 = if (tn != null) (defs + (tn to true)) else defs
-                    val d2 = if (tn != null) (xacMacroAddTraitMethods(cddr(f), d1) != null || d1 != null) else d1
+                    val d2 = if (tn != null) ((xacMacroAddTraitMethods(cddr(f), d1)) != null || d1 != null) else d1
                     return xacMacIndexTarget(body.second, depExps, macs, mset, d2, vmap, tmap)
                 }
                 else -> {
@@ -4003,7 +4003,7 @@ private fun xacMacAnyMultiWaveP(macs: List<Any?>, mset: XacStrset): Boolean {
             val mlex = xacMacBindPs(ps, emptyMap())
             val esyms = xacMacScanEvalSyms(xacMacPushLex(body, mlex, null), null)
             val allS = xacMacAllSyms(listOf(body), null)
-            if (xacMacAnyInSetP(esyms, mset) || xacStrListContainsP(allS, "defmacro") != null) {
+            if (xacMacAnyInSetP(esyms, mset) || (xacStrListContainsP(allS, "defmacro")) != null) {
                 return true
             } else {
                 return xacMacAnyMultiWaveP(macs.second, mset)
@@ -4278,7 +4278,7 @@ private fun xacMacroDepsLoop(pending: List<Any?>, cleanDeps: Map<String, Any?>, 
             }
             cleanDeps.containsKey(item) -> {
                 val dep = cleanDeps[item]
-                val dm = if (needExps) (dep[2] != null || xacMacPartMeta(dep[0].second, dep[3], ambTyps) != null) else null
+                val dm = if (needExps) (dep[2] != null || (xacMacPartMeta(dep[0].second, dep[3], ambTyps)) != null) else null
                 if (needExps && (dm == null || dm[1] != null)) {
                     return Pair("conflict", null)
                 } else {
@@ -4340,7 +4340,7 @@ private fun xacMacroModuleInputEx(part: Any?, cleanDeps: Map<String, Any?>, conf
 // Only a single macro-free module with the target name can replace one source pair in the bundle.
 private fun xacMacroModuleOutputP(out: String, name: String): Boolean {
     return (!xacMayHaveDefmacroP(out) &&
-        run {
+        (run {
             val r = xacParseLisp(out)
             val forms = r.second
             val form = if (pairp(forms)) forms.first else null
@@ -4352,7 +4352,7 @@ private fun xacMacroModuleOutputP(out: String, name: String): Boolean {
                 symbolp(cadr(form)) &&
                 cadr(form).toString() == name &&
                 xacProperListLenLoop(form, 0L) >= 2L)
-        } != null)
+        }) != null)
 }
 
 // Split leading `(import ...)`/`(export ...)` headers from body forms inside a module form.

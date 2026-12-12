@@ -1899,7 +1899,9 @@ def xa_obj_fs_x64_tramp(d, flbl, idx, fn_lbl_map, td, need):
     params = xa_ffi_exp_params(d)
     ret_ty = str(xa_ffi_exp_ret(d))
     on_err = xa_ffi_exp_on_error(d)
-    clone0 = xa_be_x64_leaf_clone_try(d, flbl, idx, td)
+    untag0 = xa_be_x64_leaf_untag_clone_try(d, flbl, idx, td)
+    clone0 = (xa_be_x64_leaf_clone_try(d, flbl, idx, td) if (untag0 is None) else untag0)
+    untag_p = al_bool((not (untag0 is None)))
     cl_res = (cons(clone0, need) if (not (clone0 is None)) else (None if (not al_truthy(xa_obj_fs_call_sig_ok_p(params, ret_ty))) else (
         lambda req_fx:
             (
@@ -1932,7 +1934,11 @@ def xa_obj_fs_x64_tramp(d, flbl, idx, fn_lbl_map, td, need):
         g0a = cons([16, 11, "rt_lib_fs_guard"], [[0, c_sym]])
         g0 = (g0a if al_truthy(has64) else cons([10, 11, 0], g0a))
         g1 = cons([5, "ne", l_slow], xa_be_x64_leaf_chk_args_td(params, None, g0))
-        g2 = xa_be_x64_leaf_tag_args_td(params, 0, 0, 0, None, cons([0, l_tag], g1))
+        g2 = (
+            cons([0, l_tag], g1)
+            if al_truthy(untag_p)
+            else xa_be_x64_leaf_tag_args_td(params, 0, 0, 0, None, cons([0, l_tag], g1))
+        )
         s0 = cons([27, 11, 11], [[0, l_slow]])
         s1 = (
             cons([5, "ne", l_ovf], xa_be_x64_leaf_chk_args_td(params, None, s0))
@@ -2673,7 +2679,9 @@ def xa_obj_fs_a64_tramp(d, flbl, idx, fn_lbl_map, need):
     params = xa_ffi_exp_params(d)
     ret_ty = str(xa_ffi_exp_ret(d))
     on_err = xa_ffi_exp_on_error(d)
-    clone0 = xa_be_a64_leaf_clone_try(d, flbl, idx)
+    untag0 = xa_be_a64_leaf_untag_clone_try(d, flbl, idx)
+    clone0 = (xa_be_a64_leaf_clone_try(d, flbl, idx) if (untag0 is None) else untag0)
+    untag_p = al_bool((not (untag0 is None)))
     cl_res = (cons(clone0, need) if (not (clone0 is None)) else (None if (not al_truthy(xa_obj_fs_call_sig_ok_p(params, ret_ty))) else (
         lambda req_fx:
             (
@@ -2716,7 +2724,11 @@ def xa_obj_fs_a64_tramp(d, flbl, idx, fn_lbl_map, need):
                 )(cons([sym("adr-lbl"), 9, "rt_lib_fs_guard"], __th_1))
         )([[sym("lbl"), c_sym]])
         g1 = xa_be_a64_leaf_check_args(params, 0, l_slow, g0)
-        g2 = xa_be_a64_leaf_tag_args(params, 0, cons([sym("lbl"), l_tag], g1))
+        g2 = (
+            cons([sym("lbl"), l_tag], g1)
+            if al_truthy(untag_p)
+            else xa_be_a64_leaf_tag_args(params, 0, cons([sym("lbl"), l_tag], g1))
+        )
         s0 = xa_be_a64_leaf_check_args(params, 0, l_ovf, [[sym("lbl"), l_slow]])
         s1 = (
             lambda __th_1:

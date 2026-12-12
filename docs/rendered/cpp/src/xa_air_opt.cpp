@@ -5085,9 +5085,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     const auto ins = xa_air_v_inst_at(insts, i);
     const auto op = xa_air_pwf_op(ins);
     const auto args = xa_air_inst_args(ins);
-    if (al_truthy(xa_air_pwf_safe_op_p(op)) &&
-      (!(al_equal(op, "l.store"))) &&
-      (!(al_equal(op, "l.storex")))) {
+    if (al_truthy(xa_air_pwf_ro_op_p(op))) {
       return xa_air_pwf_ro_scan_insts(insts, al_fx_add(i, int64_t{1}), n, cs);
     } else if (al_equal(op, "call.rt") &&
       al_is_pair(args) &&

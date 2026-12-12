@@ -328,14 +328,14 @@ fun xaAirH2lLowerCarCdr(op: Any?, dsts: Any?, origArgs: Any?, args: Any?, attrs:
     val off = if (op == "h.car") 7L else 15L
     val xk = xaAirH2lOpKnownKind(x, kmap, valtbl, blocks)
     val kp = (k.second == "pair" ||
-        xaAirH2lOpIsKindP(o, kmap, "pair") != null ||
-        xaAirH2lOpIsKindP(x, kmap, "pair") != null)
+        (xaAirH2lOpIsKindP(o, kmap, "pair")) != null ||
+        (xaAirH2lOpIsKindP(x, kmap, "pair")) != null)
     val kl = (!(kp != null) &&
         (k.second == "list" ||
-            xaAirH2lOpIsKindP(o, kmap, "list") != null ||
-            xaAirH2lOpIsKindP(x, kmap, "list") != null))
+            (xaAirH2lOpIsKindP(o, kmap, "list")) != null ||
+            (xaAirH2lOpIsKindP(x, kmap, "list")) != null))
     when {
-        (!(kp != null) && !(kl != null) && !(xaAirH2lKindMayBeP(xk, "pair") != null)) -> {
+        (!(kp != null) && !(kl != null) && !((xaAirH2lKindMayBeP(xk, "pair")) != null)) -> {
             if (xk == "nil") {
                 return xaAirH2lEmitDst(dst, "val", "h.const", listOf(listOf("imm-nil")), null, st)
             } else {
@@ -768,7 +768,7 @@ private fun xaAirH2lEmitFfiF64Write(f32P: Any?, args: Any?, origArgs: Any?, valt
     val kp = xaAirH2lArgFixP(1L, null, origArgs, args, kmap, valtbl, blocks)
     val koff = xaAirH2lArgFixP(2L, null, origArgs, args, kmap, valtbl, blocks)
     val bo = xaAirH2lEmitFfiBaseOff(nth(1L, args), nth(2L, args), kp, koff, fail, src, s0)
-    val kx = (uvX != null || xaAirH2lArgKindP(3L, null, origArgs, args, kmap, "f64") != null)
+    val kx = (uvX != null || (xaAirH2lArgKindP(3L, null, origArgs, args, kmap, "f64")) != null)
     val fr = xaAirH2lUnboxF64Chk(xOp, kx, fail, src, nth(2L, bo))
     val lane = if (f32P != null) xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", listOf(listOf("var", fr.first)), fr.second) else fr
     val mty = if (f32P != null) "f32" else "f64"
@@ -1058,8 +1058,8 @@ fun xaAirH2lEmitTvecLen(xOp: Any?, sub: Any?, known: Any?, rtn: Any?, dst: Any?,
 // entry of the operand before or after substitution.
 fun xaAirH2lArgKindP(j: Any?, ak: Any?, origArgs: Any?, args: Any?, kmap: Any?, kind: Any?): Any? {
     return (ak == kind ||
-        (j < xaListLen(origArgs) && xaAirH2lOpIsKindP(nth(j, origArgs), kmap, kind) != null) ||
-        (j < xaListLen(args) && xaAirH2lOpIsKindP(nth(j, args), kmap, kind) != null))
+        (j < xaListLen(origArgs) && (xaAirH2lOpIsKindP(nth(j, origArgs), kmap, kind)) != null) ||
+        (j < xaListLen(args) && (xaAirH2lOpIsKindP(nth(j, args), kmap, kind)) != null))
 }
 
 // Header subtag of a typed vector or map kind whose length `rt_b_len` reads at +3, else nil.
@@ -1537,16 +1537,17 @@ private fun xaAirH2lStrByteIdxP(idxOp: Any?, valtbl: Any?): Any? {
 // True when `idx-op` carries a proven non-negative range fact, is produced by `h.str.byte`, or is a non-negative const.
 private fun xaAirH2lIdxNonnegP(idxOp: Any?, constK: Any?, valtbl: Any?): Any? {
     return (constK != null ||
-        xaAirH2lStrByteIdxP(idxOp, valtbl) != null ||
+        (xaAirH2lStrByteIdxP(idxOp, valtbl)) != null ||
         (xaAirVOpTag(idxOp) == "var" &&
-            xaAirH2lFactsNonnegP(xaAirVValFacts(xaAirVOpArg1(idxOp), valtbl)) != null))
+            (xaAirH2lFactsNonnegP(xaAirVValFacts(xaAirVOpArg1(idxOp), valtbl))) != null))
 }
 
 // Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`/`l.loadx`
 // with zero extra blocks when known plain subtag-104 vec + proven in-bounds index, skipping tag-5 checks when
 // `known-vec`, trapping `bounds` directly for proven non-negative OOB, and omitting cold `rt_b_vec_ref` when unreachable).
 fun xaAirH2lEmitVecRef(vOp: Any?, idxOp: Any?, isI64Idx: Any?, knownFixIdx: Any?, nonnegIdx: Any?, knownVecNew: Any?, knownVec: Any?, constK: Any?, cviInb: Any?, cviFix: Any?, dst: Any?, st: Any?): Any? {
-    val inb = (cviInb != null || ((constK != null || !(isI64Idx != null)) && xaAirH2lVsInbP(dst, st) != null))
+    val inb = (cviInb != null ||
+        ((constK != null || !(isI64Idx != null)) && (xaAirH2lVsInbP(dst, st)) != null))
     val efacts = if (cviFix != null) listOf("fix") else null
     when {
         (knownVecNew != null && inb != null && constK != null) -> {
@@ -1992,7 +1993,7 @@ fun xaAirH2lShortStrConst(opnd: Any?, valtbl: Any?, blocks: Any?, dkmap: Any?): 
             val inst = xaAirVInstAt(xaAirBlkInsts(xaAirVBlkAt(blocks, nth(3L, ve))), nth(4L, ve))
             val iargs = xaAirInstArgs(inst)
             val s = if (pairp(iargs) && xaAirVOpTag(iargs.first) == "imm-data") xaSbGetVal("\$s:" + xaAirVOpArg1(iargs.first).toString(), dkmap) else null
-            if (stringp(s) && xaAirH2lAsciiP(s, 0L, s.size) != null) {
+            if (stringp(s) && (xaAirH2lAsciiP(s, 0L, s.size)) != null) {
                 return s
             } else {
                 return null
@@ -3620,8 +3621,8 @@ fun xaAirH2lGetorCallee(args: Any?, dsts: Any?, attrs: Any?, valtbl: Any?, block
         xaAirVOpType(nth(2L, args), valtbl) == "val" &&
         xaAirVOpType(nth(3L, args), valtbl) == "val" &&
         (xaAirVGetAttr(attrs, "std-getor")) != null &&
-        xaAirH2lOpMayBeKindP(nth(1L, args), xaAirH2lStKmap(st), valtbl, blocks, "map") != null &&
-        xaAirH2lOpMayBeKindP(nth(2L, args), xaAirH2lStKmap(st), valtbl, blocks, "symbol") != null) {
+        (xaAirH2lOpMayBeKindP(nth(1L, args), xaAirH2lStKmap(st), valtbl, blocks, "map")) != null &&
+        (xaAirH2lOpMayBeKindP(nth(2L, args), xaAirH2lStKmap(st), valtbl, blocks, "symbol")) != null) {
         return cn
     } else {
         return null
@@ -3632,8 +3633,8 @@ fun xaAirH2lGetorCallee(args: Any?, dsts: Any?, attrs: Any?, valtbl: Any?, block
 fun xaAirH2lLowerGetOr(cn: Any?, dsts: Any?, args: Any?, attrs: Any?, st: Any?): Any? {
     val kmap = xaAirH2lStKmap(st)
     val km = xaAirH2lOpIsKindP(nth(1L, args), kmap, "map")
-    val ks = (xaAirH2lOpIsKindP(nth(2L, args), kmap, "symbol") != null ||
-        xaAirH2lOpIsKindP(nth(2L, args), kmap, "sym") != null)
+    val ks = ((xaAirH2lOpIsKindP(nth(2L, args), kmap, "symbol")) != null ||
+        (xaAirH2lOpIsKindP(nth(2L, args), kmap, "sym")) != null)
     return xaAirH2lEmitGetOr(
         cn,
         nth(1L, args),
@@ -3754,7 +3755,7 @@ fun xaAirH2lContractBlks(bs: Any?, i: Long, n: Long, uses: Any?, fn: Any?, acc: 
 
 // Contract before AIR-L optimization, so the scalar remainder and optimized vector lanes agree.
 fun xaAirH2lContractFn(fn: Any?): Any? {
-    if (xaAirVHasAttrP(xaAirFnAttrs(fn), "fp-contract-fast") != null) {
+    if ((xaAirVHasAttrP(xaAirFnAttrs(fn), "fp-contract-fast")) != null) {
         val bs = xaAirFnBlocks(fn)
         val n = bs.size
         val uses = xaAirOptCountUsesBlks(bs, 0L, n, emptyMap())
@@ -3768,15 +3769,15 @@ fun xaAirH2lContractFn(fn: Any?): Any? {
 fun xaAirH2lFmaInlineP(cname: Any?, args: Any?, orig: Any?, kmap: Any?): Any? {
     return ((cname == "rt_b_f64_fma" || cname == "rt_b_f32_fma") &&
         xaListLen(args) == 4L &&
-        xaAirH2lFmaKnownP(args.second, orig.second, kmap) != null)
+        (xaAirH2lFmaKnownP(args.second, orig.second, kmap)) != null)
 }
 
 // Check both the original and substituted names for the f64 proofs used by the raw FMA path.
 fun xaAirH2lFmaKnownP(args: Any?, orig: Any?, kmap: Any?): Any? {
     return (args == null ||
-        ((xaAirH2lOpIsKindP(orig.first, kmap, "f64") != null ||
-                xaAirH2lOpIsKindP(args.first, kmap, "f64") != null) &&
-            xaAirH2lFmaKnownP(args.second, orig.second, kmap) != null))
+        (((xaAirH2lOpIsKindP(orig.first, kmap, "f64")) != null ||
+                (xaAirH2lOpIsKindP(args.first, kmap, "f64")) != null) &&
+            (xaAirH2lFmaKnownP(args.second, orig.second, kmap)) != null))
 }
 
 // Let each proven float input reach an inline FMA unboxed where its raw definition dominates.
@@ -3907,7 +3908,7 @@ fun xaAirH2lBoxF64To(fvar: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?):
         return xaAirH2lEmitFresh("val", "l.tag", listOf(listOf("var", p), listOf("imm-i", 5L)), st1)
     } else {
         val stRec = xaAirH2lStSetF64map(st, xaSbPut(dst, fvar, xaAirH2lStF64map(st)))
-        if (xaSbHasP(dst, xaAirH2lStElidebox(stRec)) != null) {
+        if ((xaSbHasP(dst, xaAirH2lStElidebox(stRec))) != null) {
             return Pair(dst, stRec)
         } else {
             val pr = xaAirH2lEmitFresh("ptr", "l.alloc", listOf(listOf("imm-i", 16L), listOf("imm-i", 4312L)), stRec)
@@ -4019,7 +4020,7 @@ fun xaAirH2lEmitF64ToInt(rtn: Any?, xOp: Any?, kf: Any?, dst: Any?, st: Any?): A
 // conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
 // delegating to unboxed lowering when `elidebox` hits.
 fun xaAirH2lEmitF64Num(numOp: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
-    if (dst != null && xaSbHasP(dst, xaAirH2lStElidebox(st)) != null) {
+    if (dst != null && (xaSbHasP(dst, xaAirH2lStElidebox(st))) != null) {
         return xaAirH2lEmitF64DynUnboxedEx(numOp, dst, true, st)
     } else {
         val src = xaAirH2lStSrc(st)
@@ -4152,8 +4153,8 @@ private fun xaAirH2lRtNumRetP(rtn: Any?): Any? {
         rtn == "rt_b_i64_popcnt" ||
         rtn == "rt_b_i64_ctz" ||
         rtn == "rt_b_i64_clz" ||
-        stringEqAt(rtn, 0L, "rt_b_fx") != null ||
-        stringEqAt(rtn, 0L, "rt_b_u64") != null)
+        (stringEqAt(rtn, 0L, "rt_b_fx")) != null ||
+        (stringEqAt(rtn, 0L, "rt_b_u64")) != null)
 }
 
 // Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
@@ -4164,7 +4165,7 @@ private fun xaAirH2lPhiEdgesNumP(ops: Any?, bname: Any?, pos: Any?, valtbl: Any?
         }
         (xaAirVOpTag(ops.first) == "blk-ref" && xaAirVOpArg1(ops.first) == bname) -> {
             val ea = xaAirVOpArg2(ops.first)
-            if (pos < xaListLen(ea) && xaAirH2lOpIsNumP(nth(pos, ea), valtbl, blocks, kmap, fuel) != null) {
+            if (pos < xaListLen(ea) && (xaAirH2lOpIsNumP(nth(pos, ea), valtbl, blocks, kmap, fuel)) != null) {
                 return xaAirH2lPhiEdgesNumP(ops.second, bname, pos, valtbl, blocks, kmap, fuel, true)
             } else {
                 return "fail"
@@ -4239,10 +4240,10 @@ private fun xaAirH2lOpIsNumP(opnd: Any?, valtbl: Any?, blocks: Any?, kmap: Any?,
                 ve == null -> {
                     return null
                 }
-                run {
+                (run {
                     val kk = xaAirH2lOpKnownKind(opnd, kmap, valtbl, blocks)
-                    (kk == "fix" || kk == "f64" || kk == "bigint" || xaAirVHasFactP(nth(2L, ve), "fix") != null)
-                } != null -> {
+                    (kk == "fix" || kk == "f64" || kk == "bigint" || (xaAirVHasFactP(nth(2L, ve), "fix")) != null)
+                }) != null -> {
                     return true
                 }
                 (numberp(nth(3L, ve)) &&
@@ -4262,7 +4263,7 @@ private fun xaAirH2lOpIsNumP(opnd: Any?, valtbl: Any?, blocks: Any?, kmap: Any?,
                             op == "h.mod" ||
                             op == "h.f64.box" ||
                             op == "l.fix.word" ||
-                            stringEqAt(op, 0L, "h.fx.") != null) -> {
+                            (stringEqAt(op, 0L, "h.fx.")) != null) -> {
                             return true
                         }
                         (op == "h.const" &&
@@ -4298,9 +4299,9 @@ private fun xaAirH2lOpIsNumP(opnd: Any?, valtbl: Any?, blocks: Any?, kmap: Any?,
                     nth(3L, ve) < blocks.size) -> {
                     val blk = blocks[(nth(3L, ve)).toInt()]
                     val pos = xaAirH2lBparamPos(xaAirBlkParams(blk), vn, 0L)
-                    return (!(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) &&
+                    return (!((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) &&
                         pos >= 0L &&
-                        xaAirH2lPhiBlksNumP(
+                        (xaAirH2lPhiBlksNumP(
                             blocks,
                             0L,
                             blocks.size,
@@ -4310,7 +4311,7 @@ private fun xaAirH2lOpIsNumP(opnd: Any?, valtbl: Any?, blocks: Any?, kmap: Any?,
                             kmap,
                             fuel - 1L,
                             null
-                        ) != null)
+                        )) != null)
                 }
                 else -> {
                     return null
@@ -4322,8 +4323,8 @@ private fun xaAirH2lOpIsNumP(opnd: Any?, valtbl: Any?, blocks: Any?, kmap: Any?,
 
 // Non-self-recursive helper checking both arms of `l.select` are numeric (keeps `xa-air-h2l-op-is-num-p` Stage-0 tail-only).
 private fun xaAirH2lSelectNumP(a: Any?, b: Any?, valtbl: Any?, blocks: Any?, kmap: Any?, fuel: Any?): Any? {
-    return (xaAirH2lOpIsNumP(a, valtbl, blocks, kmap, fuel) != null &&
-        xaAirH2lOpIsNumP(b, valtbl, blocks, kmap, fuel) != null)
+    return ((xaAirH2lOpIsNumP(a, valtbl, blocks, kmap, fuel)) != null &&
+        (xaAirH2lOpIsNumP(b, valtbl, blocks, kmap, fuel)) != null)
 }
 
 // Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
@@ -4450,7 +4451,7 @@ fun xaAirH2lEmitF64Cmp(pred: Any?, rtn: Any?, aOp: Any?, bOp: Any?, ka: Any?, kb
 fun xaAirH2lEmitF64Unbox(xOp: Any?, knownF64: Any?, dst: Any?, st: Any?): Any? {
     val uv = xaAirH2lLookupUnboxedF64(xOp, st)
     when {
-        (uv != null && dst != null && xaSbHasP(dst, xaAirH2lStLocalf(st)) != null) -> {
+        (uv != null && dst != null && (xaSbHasP(dst, xaAirH2lStLocalf(st))) != null) -> {
             return xaAirH2lStSetSubst(st, xaSbPut(dst, uv, xaAirH2lStSubst(st)))
         }
         uv != null -> {
@@ -4509,7 +4510,7 @@ fun xaAirH2lBoxI64IdxOp(op: Any?, args: Any?, valtbl: Any?, st: Any?): Any? {
 fun xaAirH2lReuseAttrs(op: Any?, attrs: Any?): Any? {
     if ((op == "h.vec.set.reuse" || op == "h.map.put.reuse" || op == "h.rev.reuse") &&
         (xaAirVGetAttr(attrs, "reuse")) == null &&
-        !(xaAirVInListP("reuse", attrs) != null)) {
+        !((xaAirVInListP("reuse", attrs)) != null)) {
         return Pair(listOf("reuse", true), attrs)
     } else {
         return attrs
@@ -4547,7 +4548,7 @@ fun xaAirH2lEmitF64ToStr(ins: Any?, args: Any?, origArgs: Any?, dsts: Any?, fact
     val a0 = nth(1L, args)
     val oa0 = if (pairp(origArgs) && pairp(origArgs.second)) nth(1L, origArgs) else a0
     val uv = xaAirH2lLookupUnboxedF64(a0, st)
-    val kf = (xaAirH2lOpIsKindP(oa0, kmap, "f64") != null || xaAirH2lOpIsKindP(a0, kmap, "f64") != null)
+    val kf = ((xaAirH2lOpIsKindP(oa0, kmap, "f64")) != null || (xaAirH2lOpIsKindP(a0, kmap, "f64")) != null)
     when {
         uv != null -> {
             return xaAirH2lEmitFacts(
@@ -4666,7 +4667,7 @@ fun xaAirH2lInst(ins: Any?, valtbl: Any?, blocks: Any?, st: Any?): Any? {
                         )
                     }
                 }
-                ((c0 == 108L && stringEqAt(op, 0L, "l.") != null) || (c0 == 99L && op == "call.clo")) -> {
+                ((c0 == 108L && (stringEqAt(op, 0L, "l.")) != null) || (c0 == 99L && op == "call.clo")) -> {
                     return xaAirH2lEmitInst(
                         run {
                             if (args == origArgs) {
@@ -4754,7 +4755,7 @@ private fun xaAirH2lInstH(ins: Any?, op0: Any?, op: Any?, dsts: Any?, origArgs: 
             }
         }
         (op == "h.check" &&
-            xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), xaAirH2lStKmap(st0)) != null) -> {
+            (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), xaAirH2lStKmap(st0))) != null) -> {
             return st0
         }
         op == "h.check" -> {
@@ -4864,13 +4865,13 @@ private fun xaAirH2lInstH(ins: Any?, op0: Any?, op: Any?, dsts: Any?, origArgs: 
                 (s1 != null &&
                     hasA0 != null &&
                     xaAirVOpTag(nth(0L, args)) == "var" &&
-                    xaAirH2lOpMayBeKindP(nth(0L, args), xaAirH2lStKmap(st0), valtbl, blocks, "string") != null) -> {
+                    (xaAirH2lOpMayBeKindP(nth(0L, args), xaAirH2lStKmap(st0), valtbl, blocks, "string")) != null) -> {
                     return xaAirH2lEmitEqualStr(nth(0L, args), s1, dst, st0)
                 }
                 (s0 != null &&
                     hasA1 != null &&
                     xaAirVOpTag(nth(1L, args)) == "var" &&
-                    xaAirH2lOpMayBeKindP(nth(1L, args), xaAirH2lStKmap(st0), valtbl, blocks, "string") != null) -> {
+                    (xaAirH2lOpMayBeKindP(nth(1L, args), xaAirH2lStKmap(st0), valtbl, blocks, "string")) != null) -> {
                     return xaAirH2lEmitEqualStr(nth(1L, args), s0, dst, st0)
                 }
                 else -> {
@@ -4902,20 +4903,21 @@ private fun xaAirH2lInstH(ins: Any?, op0: Any?, op: Any?, dsts: Any?, origArgs: 
 // Check the kind attribute and the operand's aliases before looking up its defining AIR instruction.
 fun xaAirH2lArgFixP(j: Any?, ak: Any?, origArgs: Any?, args: Any?, kmap: Any?, valtbl: Any?, blocks: Any?): Any? {
     return (ak == "fix" ||
-        xaAirH2lOpIsKindP(nth(j, origArgs), kmap, "fix") != null ||
-        run {
+        (xaAirH2lOpIsKindP(nth(j, origArgs), kmap, "fix")) != null ||
+        (run {
             val a = nth(j, args)
-            (xaAirH2lOpIsKindP(a, kmap, "fix") != null || xaAirH2lOpKnownFixP(a, valtbl, blocks) != null)
-        } != null)
+            ((xaAirH2lOpIsKindP(a, kmap, "fix")) != null ||
+                (xaAirH2lOpKnownFixP(a, valtbl, blocks)) != null)
+        }) != null)
 }
 
 // Choose the vector length fast path from known allocation, kind, or a published header.
 private fun xaAirH2lLowerVecLenOp(origArgs: Any?, args: Any?, valtbl: Any?, st0: Any?, kmap: Any?, dst: Any?, hasA0: Any?, ak0: Any?): Any? {
-    val kvn = (xaAirH2lKnownVecNewP(nth(0L, args), valtbl) != null || xaAirH2lVsPlainP(dst, st0) != null)
+    val kvn = ((xaAirH2lKnownVecNewP(nth(0L, args), valtbl)) != null || (xaAirH2lVsPlainP(dst, st0)) != null)
     val kv = (kvn != null ||
         ak0 == "vec" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "vec") != null) ||
-        (hasA0 != null && xaAirH2lOpIsKindP(nth(0L, args), kmap, "vec") != null) ||
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "vec")) != null) ||
+        (hasA0 != null && (xaAirH2lOpIsKindP(nth(0L, args), kmap, "vec")) != null) ||
         (hasA0 != null && (xaAirH2lVsHdrGet(nth(0L, args), st0)) != null))
     return xaAirH2lEmitVecLen(nth(0L, args), dst, kvn, kv, st0)
 }
@@ -4924,22 +4926,22 @@ private fun xaAirH2lLowerVecLenOp(origArgs: Any?, args: Any?, valtbl: Any?, st0:
 private fun xaAirH2lLowerVecRefOp(origArgs: Any?, args: Any?, valtbl: Any?, blocks: Any?, st0: Any?, kmap: Any?, dst: Any?, hasA0: Any?, ak0: Any?, ak1: Any?): Any? {
     val isI64 = xaAirVOpType(nth(1L, args), valtbl) == "i64"
     val bConst = if (isI64 != null) null else xaAirH2lConstFixnum(nth(1L, args), valtbl, blocks)
-    val kfix1 = (bConst != null || xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks) != null)
+    val kfix1 = (bConst != null || (xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks)) != null)
     val cvi = xaAirH2lConstVecInfo(nth(0L, args), valtbl, blocks, st0)
     val kvn = (cvi != null ||
-        xaAirH2lKnownVecNewP(nth(0L, args), valtbl) != null ||
-        xaAirH2lVsPlainP(dst, st0) != null)
+        (xaAirH2lKnownVecNewP(nth(0L, args), valtbl)) != null ||
+        (xaAirH2lVsPlainP(dst, st0)) != null)
     val kv = (kvn != null ||
         ak0 == "vec" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "vec") != null) ||
-        (hasA0 != null && xaAirH2lOpIsKindP(nth(0L, args), kmap, "vec") != null) ||
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "vec")) != null) ||
+        (hasA0 != null && (xaAirH2lOpIsKindP(nth(0L, args), kmap, "vec")) != null) ||
         (hasA0 != null && (xaAirH2lVsHdrGet(nth(0L, args), st0)) != null))
     val ck0 = xaAirH2lConstNonnegIdx(nth(1L, args), isI64, bConst, 268435454L)
     val ck = if (ck0 == null) xaAirH2lVsNegk(dst, st0) else ck0
     val nn = xaAirH2lIdxNonnegP(nth(1L, args), ck, valtbl)
     val cviInb = (cvi != null &&
         ((ck != null && ck < cvi.first) ||
-            (xaAirH2lStrByteIdxP(nth(1L, args), valtbl) != null && cvi.first >= 256L)))
+            ((xaAirH2lStrByteIdxP(nth(1L, args), valtbl)) != null && cvi.first >= 256L)))
     val cviFix = (cvi != null && cvi.second != null)
     return xaAirH2lEmitVecRef(
         nth(0L, args),
@@ -4960,19 +4962,19 @@ private fun xaAirH2lLowerVecRefOp(origArgs: Any?, args: Any?, valtbl: Any?, bloc
 // Use a known string kind to omit the redundant length guard.
 private fun xaAirH2lLowerStrLenOp(origArgs: Any?, args: Any?, st0: Any?, kmap: Any?, dst: Any?, hasA0: Any?, ak0: Any?): Any? {
     val ks = (ak0 == "string" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "string") != null) ||
-        (hasA0 != null && xaAirH2lOpIsKindP(nth(0L, args), kmap, "string") != null))
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "string")) != null) ||
+        (hasA0 != null && (xaAirH2lOpIsKindP(nth(0L, args), kmap, "string")) != null))
     return xaAirH2lEmitStrLen(nth(0L, args), dst, ks, st0)
 }
 
 // Resolve string and byte-index facts before emitting the guarded byte load.
 private fun xaAirH2lLowerStrByteOp(origArgs: Any?, args: Any?, valtbl: Any?, blocks: Any?, st0: Any?, kmap: Any?, dst: Any?, hasA0: Any?, ak0: Any?, ak1: Any?): Any? {
     val ks = (ak0 == "string" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "string") != null) ||
-        (hasA0 != null && xaAirH2lOpIsKindP(nth(0L, args), kmap, "string") != null))
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "string")) != null) ||
+        (hasA0 != null && (xaAirH2lOpIsKindP(nth(0L, args), kmap, "string")) != null))
     val isI64 = xaAirVOpType(nth(1L, args), valtbl) == "i64"
     val bConst = if (isI64 != null) null else xaAirH2lConstFixnum(nth(1L, args), valtbl, blocks)
-    val kfix1 = (bConst != null || xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks) != null)
+    val kfix1 = (bConst != null || (xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks)) != null)
     val ck = xaAirH2lConstNonnegIdx(nth(1L, args), isI64, bConst, 2147483600L)
     return xaAirH2lEmitStrByte(nth(0L, args), nth(1L, args), isI64, ks, kfix1, ck, dst, st0)
 }
@@ -4986,15 +4988,17 @@ private fun xaAirH2lLowerMapGetOp(origArgs: Any?, args: Any?, valtbl: Any?, bloc
     val ksym = (ak1 == "symbol" ||
         ak1 == "sym" ||
         (oa1 != null &&
-            (xaAirH2lOpIsKindP(oa1, kmap, "symbol") != null || xaAirH2lOpIsKindP(oa1, kmap, "sym") != null)) ||
+            ((xaAirH2lOpIsKindP(oa1, kmap, "symbol")) != null ||
+                (xaAirH2lOpIsKindP(oa1, kmap, "sym")) != null)) ||
         (hasA1 != null &&
-            (xaAirH2lOpIsKindP(a1, kmap, "symbol") != null || xaAirH2lOpIsKindP(a1, kmap, "sym") != null)))
+            ((xaAirH2lOpIsKindP(a1, kmap, "symbol")) != null ||
+                (xaAirH2lOpIsKindP(a1, kmap, "sym")) != null)))
     val kfix = (o2P != null &&
         !(ksym != null) &&
         hasA1 != null &&
         (ak1 == "fix" ||
             (xaAirH2lConstFixnum(a1, valtbl, blocks)) != null ||
-            xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks) != null))
+            (xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks)) != null))
     val kstr = (o2P != null &&
         !(ksym != null) &&
         !(kfix != null) &&
@@ -5002,13 +5006,14 @@ private fun xaAirH2lLowerMapGetOp(origArgs: Any?, args: Any?, valtbl: Any?, bloc
         (ak1 == "string" ||
             ak1 == "str" ||
             (oa1 != null &&
-                (xaAirH2lOpIsKindP(oa1, kmap, "string") != null || xaAirH2lOpIsKindP(oa1, kmap, "str") != null)) ||
-            xaAirH2lOpIsKindP(a1, kmap, "string") != null ||
-            xaAirH2lOpIsKindP(a1, kmap, "str") != null))
+                ((xaAirH2lOpIsKindP(oa1, kmap, "string")) != null ||
+                    (xaAirH2lOpIsKindP(oa1, kmap, "str")) != null)) ||
+            (xaAirH2lOpIsKindP(a1, kmap, "string")) != null ||
+            (xaAirH2lOpIsKindP(a1, kmap, "str")) != null))
     val mayId = (o2P != null &&
         (!(hasA1 != null) ||
-            xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "symbol") != null ||
-            xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "fix") != null))
+            (xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "symbol")) != null ||
+            (xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "fix")) != null))
     when {
         ksym != null -> {
             return xaAirH2lEmitMapGet(nth(0L, args), a1, true, dst, st0)
@@ -5032,14 +5037,14 @@ private fun xaAirH2lLowerMapGetOp(origArgs: Any?, args: Any?, valtbl: Any?, bloc
 private fun xaAirH2lLowerMapHasOp(origArgs: Any?, args: Any?, st0: Any?, kmap: Any?, dst: Any?, ak1: Any?, ak2: Any?): Any? {
     val oa = if (pairp(origArgs) && xaListLen(origArgs) == 3L) origArgs else args
     val km = (ak1 == "map" ||
-        xaAirH2lOpIsKindP(nth(1L, oa), kmap, "map") != null ||
-        xaAirH2lOpIsKindP(nth(1L, args), kmap, "map") != null)
+        (xaAirH2lOpIsKindP(nth(1L, oa), kmap, "map")) != null ||
+        (xaAirH2lOpIsKindP(nth(1L, args), kmap, "map")) != null)
     val ks = (ak2 == "symbol" ||
         ak2 == "sym" ||
-        xaAirH2lOpIsKindP(nth(2L, oa), kmap, "symbol") != null ||
-        xaAirH2lOpIsKindP(nth(2L, oa), kmap, "sym") != null ||
-        xaAirH2lOpIsKindP(nth(2L, args), kmap, "symbol") != null ||
-        xaAirH2lOpIsKindP(nth(2L, args), kmap, "sym") != null)
+        (xaAirH2lOpIsKindP(nth(2L, oa), kmap, "symbol")) != null ||
+        (xaAirH2lOpIsKindP(nth(2L, oa), kmap, "sym")) != null ||
+        (xaAirH2lOpIsKindP(nth(2L, args), kmap, "symbol")) != null ||
+        (xaAirH2lOpIsKindP(nth(2L, args), kmap, "sym")) != null)
     return xaAirH2lEmitMapHas(nth(1L, args), nth(2L, args), km, ks, dst, st0)
 }
 
@@ -5063,8 +5068,8 @@ private fun xaAirH2lLowerF64BoxOp(dsts: Any?, args: Any?, facts: Any?, attrs: An
 // Pass the proven f64 kind to the unbox emitter when a redundant check can be skipped.
 private fun xaAirH2lLowerF64UnboxOp(origArgs: Any?, args: Any?, st0: Any?, kmap: Any?, dst: Any?, hasA0: Any?, ak0: Any?): Any? {
     val kf = (ak0 == "f64" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "f64") != null) ||
-        (hasA0 != null && xaAirH2lOpIsKindP(nth(0L, args), kmap, "f64") != null))
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "f64")) != null) ||
+        (hasA0 != null && (xaAirH2lOpIsKindP(nth(0L, args), kmap, "f64")) != null))
     return xaAirH2lEmitF64Unbox(nth(0L, args), kf, dst, st0)
 }
 
@@ -5087,8 +5092,8 @@ private fun xaAirH2lLowerRtTvecRef(origArgs: Any?, args: Any?, facts: Any?, attr
     val c2 = xaAirH2lConstFixnum(a1, valtbl, blocks)
     val kf2 = (ak2 == "fix" ||
         c2 != null ||
-        xaAirH2lOpIsKindP(a1, kmap, "fix") != null ||
-        xaAirH2lOpKnownFixP(a1, valtbl, blocks) != null)
+        (xaAirH2lOpIsKindP(a1, kmap, "fix")) != null ||
+        (xaAirH2lOpKnownFixP(a1, valtbl, blocks)) != null)
     val ck1 = xaAirH2lConstNonnegIdx(a1, null, c2, 268435454L)
     val ck = if (ck1 == null) xaAirH2lVsNegk(dst, st0) else ck1
     val known = if (cname == "rt_b_at") tvk0 != null else xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, xaAirH2lTvecKindStr(tvk))
@@ -5114,15 +5119,15 @@ private fun xaAirH2lLowerRtLen(ins: Any?, dsts: Any?, origArgs: Any?, args: Any?
     val a0 = nth(1L, args)
     val oa0 = if (pairp(origArgs) && pairp(origArgs.second)) nth(1L, origArgs) else a0
     val ks = (ak1 == "string" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "string") != null ||
-        xaAirH2lOpIsKindP(oa0, kmap, "str") != null ||
-        xaAirH2lOpIsKindP(a0, kmap, "string") != null ||
-        xaAirH2lOpIsKindP(a0, kmap, "str") != null)
-    val kvn = (xaAirH2lKnownVecNewP(a0, valtbl) != null || xaAirH2lVsPlainP(dst, st0) != null)
+        (xaAirH2lOpIsKindP(oa0, kmap, "string")) != null ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "str")) != null ||
+        (xaAirH2lOpIsKindP(a0, kmap, "string")) != null ||
+        (xaAirH2lOpIsKindP(a0, kmap, "str")) != null)
+    val kvn = ((xaAirH2lKnownVecNewP(a0, valtbl)) != null || (xaAirH2lVsPlainP(dst, st0)) != null)
     val kv = (kvn != null ||
         ak1 == "vec" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "vec") != null ||
-        xaAirH2lOpIsKindP(a0, kmap, "vec") != null ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "vec")) != null ||
+        (xaAirH2lOpIsKindP(a0, kmap, "vec")) != null ||
         (xaAirH2lVsHdrGet(a0, st0)) != null)
     val tl = xaAirH2lArgTlenKind(1L, ak1, origArgs, args, kmap)
     when {
@@ -5147,21 +5152,21 @@ private fun xaAirH2lLowerRtAt(ins: Any?, dsts: Any?, origArgs: Any?, args: Any?,
     val a1 = nth(2L, args)
     val oa0 = if (pairp(origArgs) && pairp(origArgs.second)) nth(1L, origArgs) else a0
     val ks = (ak1 == "string" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "string") != null ||
-        xaAirH2lOpIsKindP(oa0, kmap, "str") != null ||
-        xaAirH2lOpIsKindP(a0, kmap, "string") != null ||
-        xaAirH2lOpIsKindP(a0, kmap, "str") != null)
-    val kvn = (xaAirH2lKnownVecNewP(a0, valtbl) != null || xaAirH2lVsPlainP(dst, st0) != null)
+        (xaAirH2lOpIsKindP(oa0, kmap, "string")) != null ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "str")) != null ||
+        (xaAirH2lOpIsKindP(a0, kmap, "string")) != null ||
+        (xaAirH2lOpIsKindP(a0, kmap, "str")) != null)
+    val kvn = ((xaAirH2lKnownVecNewP(a0, valtbl)) != null || (xaAirH2lVsPlainP(dst, st0)) != null)
     val kv = (kvn != null ||
         ak1 == "vec" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "vec") != null ||
-        xaAirH2lOpIsKindP(a0, kmap, "vec") != null ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "vec")) != null ||
+        (xaAirH2lOpIsKindP(a0, kmap, "vec")) != null ||
         (xaAirH2lVsHdrGet(a0, st0)) != null)
     val c2 = xaAirH2lConstFixnum(a1, valtbl, blocks)
     val kf2 = (ak2 == "fix" ||
         c2 != null ||
-        xaAirH2lOpIsKindP(a1, kmap, "fix") != null ||
-        xaAirH2lOpKnownFixP(a1, valtbl, blocks) != null)
+        (xaAirH2lOpIsKindP(a1, kmap, "fix")) != null ||
+        (xaAirH2lOpKnownFixP(a1, valtbl, blocks)) != null)
     val ck = xaAirH2lConstNonnegIdx(a1, null, c2, 268435454L)
     when {
         ks != null -> {
@@ -5172,7 +5177,7 @@ private fun xaAirH2lLowerRtAt(ins: Any?, dsts: Any?, origArgs: Any?, args: Any?,
             val kvn1 = (kvn != null || cvi != null)
             val cviInb = (cvi != null &&
                 ((ck != null && ck < cvi.first) ||
-                    (xaAirH2lStrByteIdxP(a1, valtbl) != null && cvi.first >= 256L)))
+                    ((xaAirH2lStrByteIdxP(a1, valtbl)) != null && cvi.first >= 256L)))
             val cviFix = (cvi != null && cvi.second != null)
             return xaAirH2lEmitVecRef(
                 a0,
@@ -5192,7 +5197,7 @@ private fun xaAirH2lLowerRtAt(ins: Any?, dsts: Any?, origArgs: Any?, args: Any?,
         (xaAirVOpTag(a0) == "var" &&
             xaAirVOpTag(a1) == "var" &&
             dst != null &&
-            xaAirH2lOpMayBeKindP(a0, kmap, valtbl, blocks, "vec") != null) -> {
+            (xaAirH2lOpMayBeKindP(a0, kmap, valtbl, blocks, "vec")) != null) -> {
             return xaAirH2lEmitAtFast(a0, a1, ck, kf2, dst, st0)
         }
         else -> {
@@ -5206,8 +5211,8 @@ private fun xaAirH2lLowerRtAt(ins: Any?, dsts: Any?, origArgs: Any?, args: Any?,
 private fun xaAirH2lLowerRtPushByte(origArgs: Any?, args: Any?, valtbl: Any?, blocks: Any?, st0: Any?, kmap: Any?, dst: Any?, ak1: Any?, ak2: Any?): Any? {
     val bOp = nth(2L, args)
     val kf = (ak2 == "fix" ||
-        xaAirH2lOpIsKindP(bOp, kmap, "fix") != null ||
-        xaAirH2lOpKnownFixP(bOp, valtbl, blocks) != null)
+        (xaAirH2lOpIsKindP(bOp, kmap, "fix")) != null ||
+        (xaAirH2lOpKnownFixP(bOp, valtbl, blocks)) != null)
     return xaAirH2lEmitStrbufPushByte(
         args,
         kf,
@@ -5224,21 +5229,21 @@ private fun xaAirH2lLowerRtSkipWs(origArgs: Any?, args: Any?, valtbl: Any?, bloc
     val oa0 = if (pairp(origArgs) && pairp(origArgs.second)) nth(1L, origArgs) else a0
     val oa1 = if (pairp(origArgs) && pairp(origArgs.second) && pairp(origArgs.second.second)) nth(2L, origArgs) else a1
     val ks = (ak1 == "string" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "string") != null ||
-        xaAirH2lOpIsKindP(oa0, kmap, "str") != null ||
-        xaAirH2lOpIsKindP(a0, kmap, "string") != null ||
-        xaAirH2lOpIsKindP(a0, kmap, "str") != null)
+        (xaAirH2lOpIsKindP(oa0, kmap, "string")) != null ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "str")) != null ||
+        (xaAirH2lOpIsKindP(a0, kmap, "string")) != null ||
+        (xaAirH2lOpIsKindP(a0, kmap, "str")) != null)
     val kf = (ak2 == "fix" ||
-        xaAirH2lOpIsKindP(oa1, kmap, "fix") != null ||
-        xaAirH2lOpIsKindP(a1, kmap, "fix") != null ||
-        xaAirH2lOpKnownFixP(a1, valtbl, blocks) != null)
+        (xaAirH2lOpIsKindP(oa1, kmap, "fix")) != null ||
+        (xaAirH2lOpIsKindP(a1, kmap, "fix")) != null ||
+        (xaAirH2lOpKnownFixP(a1, valtbl, blocks)) != null)
     return xaAirH2lEmitSkipWs(a0, a1, ks, kf, dst, st0)
 }
 
 // Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values.
 private fun xaAirH2lFpxArg(op: Any?, single: Any?, orig: Any?, kmap: Any?, st: Any?): Any? {
-    val known = (xaAirH2lOpIsKindP(op, kmap, "f64") != null ||
-        xaAirH2lOpIsKindP(orig, kmap, "f64") != null ||
+    val known = ((xaAirH2lOpIsKindP(op, kmap, "f64")) != null ||
+        (xaAirH2lOpIsKindP(orig, kmap, "f64")) != null ||
         (xaAirH2lLookupUnboxedF64(op, st)) != null)
     val raw = if (known != null) xaAirH2lUnboxF64Chk(op, true, null, xaAirH2lStSrc(st), st) else xaAirH2lEmitFresh("f64", "call.rt", listOf(listOf("imm-sym", "rt_f64_unbox"), op), st)
     if (single != null) {
@@ -5307,10 +5312,10 @@ private fun xaAirH2lLowerRtNumber(ins: Any?, dsts: Any?, origArgs: Any?, args: A
         (dst != null && cname == "rt_b_f32_to_f16_bits" && xaListLen(args) == 2L) -> {
             return xaAirH2lFpxNarrow(nth(1L, args), nth(1L, origArgs), kmap, dst, st0)
         }
-        (xaAirH2lF2iP(cname, args, valtbl, dst) != null &&
+        ((xaAirH2lF2iP(cname, args, valtbl, dst)) != null &&
             (cname == "rt_b_f64_to_int" ||
                 (xaAirH2lLookupUnboxedF64(nth(1L, args), st0)) != null ||
-                xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "f64") != null)) -> {
+                (xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "f64")) != null)) -> {
             return xaAirH2lEmitF64ToInt(
                 cname,
                 nth(1L, args),
@@ -5323,24 +5328,24 @@ private fun xaAirH2lLowerRtNumber(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             xaListLen(args) == 2L &&
             xaAirVOpType(nth(1L, args), valtbl) == "val") -> {
             val bConst = xaAirH2lConstFixnum(nth(1L, args), valtbl, blocks)
-            val kfix1 = (bConst != null || xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks) != null)
+            val kfix1 = (bConst != null || (xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks)) != null)
             val uvf = xaAirH2lLookupUnboxedF64(nth(1L, args), st0)
-            val kf64 = (uvf != null || xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "f64") != null)
-            val nonStr = (!(xaAirH2lOpMayBeKindP(nth(1L, origArgs), kmap, valtbl, blocks, "string") != null) ||
-                !(xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "string") != null))
+            val kf64 = (uvf != null || (xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "f64")) != null)
+            val nonStr = (!((xaAirH2lOpMayBeKindP(nth(1L, origArgs), kmap, valtbl, blocks, "string")) != null) ||
+                !((xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "string")) != null))
             val numP = (cname == "rt_b_f64_i64" ||
                 nonStr != null ||
-                xaAirH2lOpIsNumP(nth(1L, origArgs), valtbl, blocks, kmap, 3L) != null ||
-                xaAirH2lOpIsNumP(nth(1L, args), valtbl, blocks, kmap, 3L) != null)
+                (xaAirH2lOpIsNumP(nth(1L, origArgs), valtbl, blocks, kmap, 3L)) != null ||
+                (xaAirH2lOpIsNumP(nth(1L, args), valtbl, blocks, kmap, 3L)) != null)
             when {
                 kfix1 != null -> {
                     return xaAirH2lEmitF64FromFix(nth(1L, args), bConst, dst, facts, attrs, st0)
                 }
                 kf64 != null -> {
                     val a1 = nth(1L, args)
-                    val elideD = (dst != null && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != null)
+                    val elideD = (dst != null && (xaSbHasP(dst, xaAirH2lStElidebox(st0))) != null)
                     val isVar = xaAirVOpTag(a1) == "var"
-                    val elideS = (isVar != null && xaSbHasP(xaAirVOpArg1(a1), xaAirH2lStElidebox(st0)) != null)
+                    val elideS = (isVar != null && (xaSbHasP(xaAirVOpArg1(a1), xaAirH2lStElidebox(st0))) != null)
                     when {
                         dst == null -> {
                             return st0
@@ -5362,7 +5367,7 @@ private fun xaAirH2lLowerRtNumber(ins: Any?, dsts: Any?, origArgs: Any?, args: A
                         }
                     }
                 }
-                (dst != null && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != null) -> {
+                (dst != null && (xaSbHasP(dst, xaAirH2lStElidebox(st0))) != null) -> {
                     return xaAirH2lEmitF64DynUnboxedEx(nth(1L, args), dst, numP, st0)
                 }
                 numP != null -> {
@@ -5377,39 +5382,39 @@ private fun xaAirH2lLowerRtNumber(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             xaListLen(args) == 2L &&
             xaAirVOpType(nth(1L, args), valtbl) == "val") -> {
             val bConst = xaAirH2lConstFixnum(nth(1L, args), valtbl, blocks)
-            val kfix1 = (bConst != null || xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks) != null)
+            val kfix1 = (bConst != null || (xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks)) != null)
             return xaAirH2lEmitF64ToStr(ins, args, origArgs, dsts, facts, attrs, kmap, kfix1, bConst, src, st0)
         }
         (blop != null &&
             xaListLen(args) == 3L &&
             xaAirVOpType(nth(1L, args), valtbl) == "val" &&
             xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-            xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "f64") != null &&
-            xaAirH2lOpMayBeKindP(nth(2L, args), kmap, valtbl, blocks, "f64") != null) -> {
-            val ka = (xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64") != null ||
-                xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64") != null)
-            val kb = (xaAirH2lOpIsKindP(nth(2L, origArgs), kmap, "f64") != null ||
-                xaAirH2lOpIsKindP(nth(2L, args), kmap, "f64") != null)
+            (xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "f64")) != null &&
+            (xaAirH2lOpMayBeKindP(nth(2L, args), kmap, valtbl, blocks, "f64")) != null) -> {
+            val ka = ((xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64")) != null ||
+                (xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64")) != null)
+            val kb = ((xaAirH2lOpIsKindP(nth(2L, origArgs), kmap, "f64")) != null ||
+                (xaAirH2lOpIsKindP(nth(2L, args), kmap, "f64")) != null)
             return xaAirH2lEmitF64Bin(blop, cname, nth(1L, args), nth(2L, args), ka, kb, dst, facts, attrs, st0)
         }
         (cname == "rt_b_f64_sqrt" &&
             xaListLen(args) == 2L &&
             xaAirVOpType(nth(1L, args), valtbl) == "val" &&
-            xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "f64") != null) -> {
-            val ka = (xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64") != null ||
-                xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64") != null)
+            (xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "f64")) != null) -> {
+            val ka = ((xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64")) != null ||
+                (xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64")) != null)
             return xaAirH2lEmitF64Sqrt(nth(1L, args), ka, dst, facts, attrs, st0)
         }
         (cpred != null &&
             xaListLen(args) == 3L &&
             xaAirVOpType(nth(1L, args), valtbl) == "val" &&
             xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-            xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "f64") != null &&
-            xaAirH2lOpMayBeKindP(nth(2L, args), kmap, valtbl, blocks, "f64") != null) -> {
-            val ka = (xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64") != null ||
-                xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64") != null)
-            val kb = (xaAirH2lOpIsKindP(nth(2L, origArgs), kmap, "f64") != null ||
-                xaAirH2lOpIsKindP(nth(2L, args), kmap, "f64") != null)
+            (xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "f64")) != null &&
+            (xaAirH2lOpMayBeKindP(nth(2L, args), kmap, valtbl, blocks, "f64")) != null) -> {
+            val ka = ((xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64")) != null ||
+                (xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64")) != null)
+            val kb = ((xaAirH2lOpIsKindP(nth(2L, origArgs), kmap, "f64")) != null ||
+                (xaAirH2lOpIsKindP(nth(2L, args), kmap, "f64")) != null)
             return xaAirH2lEmitF64Cmp(cpred, cname, nth(1L, args), nth(2L, args), ka, kb, dst, st0)
         }
         else -> {
@@ -5431,7 +5436,7 @@ fun xaAirH2lF64vRedP(cname: Any?, args: Any?, dst: Any?, valtbl: Any?): Any? {
                 xaAirVOpType(nth(2L, args), valtbl) == "val") ||
             ((cname == "rt_ext_bytes_f32_dot_at" || cname == "rt_ext_bytes_f32_l2_at") &&
                 xaListLen(args) == 5L &&
-                xaAirH2lAllValOpsP(args.second, valtbl) != null)))
+                (xaAirH2lAllValOpsP(args.second, valtbl)) != null)))
 }
 
 // Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
@@ -5448,7 +5453,7 @@ fun xaAirH2lEmitF64vRed(cname: Any?, args: Any?, dst: Any?, facts: Any?, attrs: 
 fun xaAirH2lF64vScSite(cname: Any?, args: Any?, dst: Any?, valtbl: Any?): Any? {
     val n = xaListLen(args)
     when {
-        (dst == null || n < 3L || n > 4L || !(xaAirH2lAllValOpsP(args.second, valtbl) != null)) -> {
+        (dst == null || n < 3L || n > 4L || !((xaAirH2lAllValOpsP(args.second, valtbl)) != null)) -> {
             return null
         }
         (n == 4L && cname == "rt_b_f64_vec_axpy") -> {
@@ -5506,7 +5511,7 @@ fun xaAirH2lEmitF64vSc(site: Any?, ins: Any?, dsts: Any?, origArgs: Any?, args: 
     val si = xaAirH2lF64vScIdx(site.first)
     val scOp = nth(si, args)
     val uv = xaAirH2lLookupUnboxedF64(scOp, st)
-    if (uv == null && !(xaAirH2lArgKindP(si, null, origArgs, args, kmap, "f64") != null)) {
+    if (uv == null && !((xaAirH2lArgKindP(si, null, origArgs, args, kmap, "f64")) != null)) {
         return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st)
     } else {
         val fr = run {
@@ -5530,7 +5535,7 @@ fun xaAirH2lEmitF64vSc(site: Any?, ins: Any?, dsts: Any?, origArgs: Any?, args: 
 // Specialize runtime container and byte operations before trying the numeric paths.
 private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: Any?, facts: Any?, src: Any?, attrs: Any?, valtbl: Any?, blocks: Any?, st0: Any?, kmap: Any?, dst: Any?, ak1: Any?, ak2: Any?, cname: Any?, tvk: Any?, tvk0: Any?, blop: Any?, cpred: Any?): Any? {
     when {
-        xaAirH2lF64vRedP(cname, args, dst, valtbl) != null -> {
+        (xaAirH2lF64vRedP(cname, args, dst, valtbl)) != null -> {
             return xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st0)
         }
         (xaAirH2lF64vScSite(cname, args, dst, valtbl)) != null -> {
@@ -5554,14 +5559,14 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             xaAirVOpTag(nth(2L, args)) == "var" &&
             xaAirVOpType(nth(1L, args), valtbl) == "val" &&
             xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-            xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "map") != null &&
-            xaAirH2lOpMayBeKindP(nth(2L, args), kmap, valtbl, blocks, "symbol") != null) -> {
+            (xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "map")) != null &&
+            (xaAirH2lOpMayBeKindP(nth(2L, args), kmap, valtbl, blocks, "symbol")) != null) -> {
             return xaAirH2lLowerMapHasOp(origArgs, args, st0, kmap, dst, ak1, ak2)
         }
         (cname == "rt_b_numberp" &&
             xaListLen(args) == 2L &&
             xaAirVOpType(nth(1L, args), valtbl) == "val") -> {
-            if (xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks) != null) {
+            if ((xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks)) != null) {
                 return xaAirH2lEmitDst(dst, "val", "h.const", listOf(listOf("imm-t")), null, st0)
             } else {
                 return xaAirH2lEmitNumberp(nth(1L, args), dst, st0)
@@ -5578,12 +5583,12 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             xaAirVOpTag(nth(1L, args)) == "var" &&
             xaAirVOpType(nth(1L, args), valtbl) == "val" &&
             dst != null &&
-            xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, xaAirH2lTvecLenKind(cname)) != null) -> {
+            (xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, xaAirH2lTvecLenKind(cname))) != null) -> {
             return xaAirH2lLowerRtTvecLen(origArgs, args, st0, kmap, dst, ak1, cname)
         }
         (tvk != null &&
-            ((dst != null && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != null) ||
-                xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, xaAirH2lTvecKindStr(tvk)) != null)) -> {
+            ((dst != null && (xaSbHasP(dst, xaAirH2lStElidebox(st0))) != null) ||
+                (xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, xaAirH2lTvecKindStr(tvk))) != null)) -> {
             return xaAirH2lLowerRtTvecRef(
                 origArgs, args, facts, attrs, valtbl, blocks, st0, kmap, dst, ak1, ak2,
                 cname, tvk, tvk0
@@ -5599,7 +5604,7 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             xaListLen(args) == 3L &&
             xaAirVOpTag(nth(2L, args)) == "var" &&
             xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-            xaAirH2lOpMayBeKindP(nth(2L, args), kmap, valtbl, blocks, "pair") != null &&
+            (xaAirH2lOpMayBeKindP(nth(2L, args), kmap, valtbl, blocks, "pair")) != null &&
             run {
                 val c = xaAirH2lConstFixnum(nth(1L, args), valtbl, blocks)
                 (pairp(c) && c.second >= 0L && c.second <= 3L)
@@ -5648,7 +5653,7 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
                 xaAirH2lConstFixnum(nth(2L, args), valtbl, blocks),
                 268435450L
             )
-            val ki = (ck != null || xaAirH2lArgFixP(2L, ak2, origArgs, args, kmap, valtbl, blocks) != null)
+            val ki = (ck != null || (xaAirH2lArgFixP(2L, ak2, origArgs, args, kmap, valtbl, blocks)) != null)
             val kx = xaAirH2lArgFixP(3L, null, origArgs, args, kmap, valtbl, blocks)
             return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0)
         }
@@ -5660,7 +5665,7 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             xaAirVOpType(nth(2L, args), valtbl) == "val") -> {
             return xaAirH2lLowerRtPushByte(origArgs, args, valtbl, blocks, st0, kmap, dst, ak1, ak2)
         }
-        xaAirH2lWordF2bP(cname, args, valtbl, dst) != null -> {
+        (xaAirH2lWordF2bP(cname, args, valtbl, dst)) != null -> {
             return xaAirH2lWordEmitF2b(
                 nth(1L, args),
                 xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "f64"),
@@ -5668,7 +5673,7 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
                 st0
             )
         }
-        xaAirH2lWordBitopP(cname, args, valtbl, dst) != null -> {
+        (xaAirH2lWordBitopP(cname, args, valtbl, dst)) != null -> {
             return xaAirH2lWordEmitBitop(
                 cname,
                 nth(1L, args),
@@ -5677,7 +5682,7 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
                 st0
             )
         }
-        xaAirH2lWordB2fP(cname, args, valtbl) != null -> {
+        (xaAirH2lWordB2fP(cname, args, valtbl)) != null -> {
             return xaAirH2lWordEmitB2f(
                 nth(1L, args),
                 xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks),
@@ -5687,16 +5692,16 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
                 st0
             )
         }
-        xaAirH2lWordF64P(cname, args, valtbl) != null -> {
+        (xaAirH2lWordF64P(cname, args, valtbl)) != null -> {
             return xaAirH2lWordEmitF64(
                 cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, facts, attrs,
                 st0
             )
         }
-        xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst) != null -> {
+        (xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst)) != null -> {
             return xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, st0)
         }
-        xaWordU64CallP(cname, args, dst, valtbl) != null -> {
+        (xaWordU64CallP(cname, args, dst, valtbl)) != null -> {
             return xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st0)
         }
         (cname == "rt_b_bytes_skip_ws" &&
@@ -5705,7 +5710,7 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             xaAirVOpTag(nth(2L, args)) == "var" &&
             xaAirVOpType(nth(1L, args), valtbl) == "val" &&
             xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-            xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "string") != null) -> {
+            (xaAirH2lOpMayBeKindP(nth(1L, args), kmap, valtbl, blocks, "string")) != null) -> {
             return xaAirH2lLowerRtSkipWs(origArgs, args, valtbl, blocks, st0, kmap, dst, ak1, ak2)
         }
         else -> {
@@ -5729,7 +5734,7 @@ private fun xaAirH2lLowerRtCall(ins: Any?, dsts: Any?, origArgs: Any?, args: Any
             dst != null &&
             xaListLen(args) == 3L &&
             (cname == "rt_b_at" || cname == "rt_b_f64_vec_ref") &&
-            xaSbHasP(dst, xaAirH2lStElidebox(st0)) != null) {
+            (xaSbHasP(dst, xaAirH2lStElidebox(st0))) != null) {
             "f64"
         } else {
             tvk0
@@ -5761,8 +5766,8 @@ private fun xaAirH2lLowerArithOrRt(ins: Any?, op: Any?, dsts: Any?, origArgs: An
             op == "h.mod") -> {
             val aConst = if (hasA0 != null) xaAirH2lConstFixnum(nth(0L, args), valtbl, blocks) else null
             val bConst = if (hasA1 != null) xaAirH2lConstFixnum(nth(1L, args), valtbl, blocks) else null
-            val kfix0 = (aConst != null || xaAirH2lArgFixP(0L, ak0, origArgs, args, kmap, valtbl, blocks) != null)
-            val kfix1 = (bConst != null || xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks) != null)
+            val kfix0 = (aConst != null || (xaAirH2lArgFixP(0L, ak0, origArgs, args, kmap, valtbl, blocks)) != null)
+            val kfix1 = (bConst != null || (xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks)) != null)
             val dvp = if (op == "h.fx.eq" && dst != null) xaAirH2lFxEq0Mod(origArgs, args, aConst, bConst, valtbl, blocks, xaAirH2lStSubst(st0)) else null
             when {
                 dvp != null -> {
@@ -5826,28 +5831,28 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
         }
         (op == "h.vec.len" &&
             hasA0 != null &&
-            xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "vec") != null) -> {
+            (xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "vec")) != null) -> {
             return xaAirH2lLowerVecLenOp(origArgs, args, valtbl, st0, kmap, dst, hasA0, ak0)
         }
         (op == "h.vec.ref" &&
             hasA0 != null &&
-            xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "vec") != null) -> {
+            (xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "vec")) != null) -> {
             return xaAirH2lLowerVecRefOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA0, ak0, ak1)
         }
         (op == "h.str.len" &&
             hasA0 != null &&
-            xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "string") != null) -> {
+            (xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "string")) != null) -> {
             return xaAirH2lLowerStrLenOp(origArgs, args, st0, kmap, dst, hasA0, ak0)
         }
         (op == "h.str.byte" &&
             hasA0 != null &&
-            xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "string") != null) -> {
+            (xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "string")) != null) -> {
             return xaAirH2lLowerStrByteOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA0, ak0, ak1)
         }
         (op == "h.map.get" &&
             (ak0 == "map" ||
-                (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "map") != null) ||
-                (hasA0 != null && xaAirH2lOpIsKindP(nth(0L, args), kmap, "map") != null))) -> {
+                (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0L, origArgs), kmap, "map")) != null) ||
+                (hasA0 != null && (xaAirH2lOpIsKindP(nth(0L, args), kmap, "map")) != null))) -> {
             return xaAirH2lLowerMapGetOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA1, ak1)
         }
         (op == "h.f64.box" &&
@@ -5860,7 +5865,7 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
             xaListLen(args) == 1L &&
             xaAirVOpType(nth(0L, args), valtbl) == "val" &&
             d0ty == "f64" &&
-            xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "f64") != null) -> {
+            (xaAirH2lOpMayBeKindP(nth(0L, args), kmap, valtbl, blocks, "f64")) != null) -> {
             return xaAirH2lLowerF64UnboxOp(origArgs, args, st0, kmap, dst, hasA0, ak0)
         }
         (op == "call.rt" &&
@@ -5869,17 +5874,17 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
             (d0ty == null || d0ty == "val") &&
             pairp(args) &&
             xaAirVOpTag(nth(0L, args)) == "imm-sym" &&
-            run {
+            (run {
                 val cn = (xaAirVOpArg1(nth(0L, args))).toString()
                 val ca = xaAirVGetAttr(attrs, "cap")
                 ((ca == null || ca.second.toString() == "ffi") &&
-                    (xaAirH2lFfiF64ReadP(cn, args, valtbl) != null ||
-                        xaAirH2lFfiF64WriteP(cn, args, valtbl) != null ||
-                        xaAirH2lFfiF64DotP(cn, args, dst, valtbl) != null))
-            } != null) -> {
+                    ((xaAirH2lFfiF64ReadP(cn, args, valtbl)) != null ||
+                        (xaAirH2lFfiF64WriteP(cn, args, valtbl)) != null ||
+                        (xaAirH2lFfiF64DotP(cn, args, dst, valtbl)) != null))
+            }) != null) -> {
             val cn = (xaAirVOpArg1(nth(0L, args))).toString()
             when {
-                xaAirH2lFfiF64ReadP(cn, args, valtbl) != null -> {
+                (xaAirH2lFfiF64ReadP(cn, args, valtbl)) != null -> {
                     return xaAirH2lEmitFfiF64Read(
                         cn == "rt_ffi_read_f32",
                         args,
@@ -5893,7 +5898,7 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
                         st0
                     )
                 }
-                xaAirH2lFfiF64WriteP(cn, args, valtbl) != null -> {
+                (xaAirH2lFfiF64WriteP(cn, args, valtbl)) != null -> {
                     return xaAirH2lEmitFfiF64Write(
                         cn == "rt_ffi_write_f32",
                         args,
@@ -5917,7 +5922,7 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
             (d0ty == null || d0ty == "val") &&
             pairp(args) &&
             xaAirVOpTag(nth(0L, args)) == "imm-sym" &&
-            run {
+            (run {
                 val cn = (xaAirVOpArg1(nth(0L, args))).toString()
                 ((cn == "rt_ffi_memcpy" &&
                         xaListLen(args) == 4L &&
@@ -5931,7 +5936,7 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
                             val kc = xaAirH2lConstFixnum(nth(5L, args), valtbl, blocks)
                             (kc != null && kc.second >= 0L && kc.second <= 64L)
                         }))
-            } != null) -> {
+            }) != null) -> {
             val catP = (xaAirVOpArg1(nth(0L, args))).toString() == "rt_ffi_copy_at"
             return xaAirH2lEmitFfiCopy(
                 catP,
@@ -5955,7 +5960,7 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
                 val cn = (xaAirVOpArg1(nth(0L, args))).toString()
                 (cn == "rt_b_print" || cn == "rt_b_print_err")
             } &&
-            xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "string") != null) -> {
+            (xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "string")) != null) -> {
             val cn = if ((xaAirVOpArg1(nth(0L, args))).toString() == "rt_b_print") "rt_b_print_str" else "rt_b_print_err_str"
             return xaAirH2lEmitInst(
                 xaAirMkInst(dsts, "call.rt", listOf(listOf("imm-sym", cn), nth(1L, args)), facts, src, attrs),
@@ -5987,7 +5992,7 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
 private fun xaAirH2lVsAction(dsts: Any?, vs: Any?): Any? {
     if (vs != null && pairp(dsts) && dsts.second == null) {
         val dst = dsts.first.first
-        if (xaSbHasP(dst, vs[0]) != null) {
+        if ((xaSbHasP(dst, vs[0])) != null) {
             return "skip"
         } else {
             return xaSbGetVal(dst, vs[5])
@@ -6023,7 +6028,7 @@ private fun xaAirH2lFxNextP(insts: Any?, j: Any?, lim: Any?, dst: Any?): Any? {
             (nop == "h.const" || nop == "h.copy" || nop == "l.copy") -> {
                 return xaAirH2lFxNextP(insts, j + 1L, lim, dst)
             }
-            (stringEqAt(nop, 0L, "h.fx.") != null &&
+            ((stringEqAt(nop, 0L, "h.fx.")) != null &&
                 (xaAirH2lFxBinLOp(nop) != null ||
                     xaAirH2lFxCmpLOp(nop) != null ||
                     nop == "h.fx.mul" ||
@@ -6031,7 +6036,7 @@ private fun xaAirH2lFxNextP(insts: Any?, j: Any?, lim: Any?, dst: Any?): Any? {
                     nop == "h.fx.shr" ||
                     nop == "h.fx.div" ||
                     nop == "h.fx.mod") &&
-                xaAirH2lArgsHasVarP(xaAirInstArgs(ni), dst) != null) -> {
+                (xaAirH2lArgsHasVarP(xaAirInstArgs(ni), dst)) != null) -> {
                 return true
             }
             else -> {
@@ -6057,14 +6062,14 @@ fun xaAirH2lMaybeFxuseInst(ins: Any?, insts: Any?, i: Any?, n: Any?, valtbl: Any
         xaAirVOpTag(nth(1L, args)) == "var" &&
         xaAirVOpType(nth(1L, args), valtbl) == "val" &&
         xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-        xaAirH2lOpMayBeKindP(
+        (xaAirH2lOpMayBeKindP(
             xaAirH2lSubstOp(nth(1L, args), xaAirH2lStSubst(st)),
             xaAirH2lStKmap(st),
             valtbl,
             blocks,
             "i64-vec"
-        ) != null &&
-        xaAirH2lFxNextP(insts, i + 1L, if ((i + 6L) < n) i + 6L else n, nth(0L, dsts.first)) != null) {
+        )) != null &&
+        (xaAirH2lFxNextP(insts, i + 1L, if ((i + 6L) < n) i + 6L else n, nth(0L, dsts.first))) != null) {
         return xaAirMkInst(
             dsts,
             xaAirInstOp(ins),

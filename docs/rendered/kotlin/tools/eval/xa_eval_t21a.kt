@@ -15,7 +15,7 @@ fun xaeT21aNtbaseP(x: Any?): Boolean {
 fun xaeT21aCarrierR2P(r2: Any?): Boolean {
     return (pairp(r2) &&
         r2.second == null &&
-        run {
+        (run {
             val f0 = r2.first
             (pairp(f0) &&
                 symbolp(f0.first) &&
@@ -23,7 +23,7 @@ fun xaeT21aCarrierR2P(r2: Any?): Boolean {
                 pairp(f0.second) &&
                 cddr(f0) == null &&
                 xaeT21aNtbaseP(cadr(f0)))
-        } != null)
+        }) != null)
 }
 
 // True when `args` of a `(struct ...)` form is a desugared newtype carrier `(Hdr (field (<tag> Base)))`.
@@ -83,9 +83,9 @@ private fun xaeT21aValidSymP(s: Any?): Boolean {
                 low == "unquote-splicing") -> {
                 return null
             }
-            (xaeStrPfxP(low, "__xa_") != null ||
-                xaeStrPfxP(low, "__xam_") != null ||
-                xaeStrPfxP(low, "xa-std-") != null) -> {
+            ((xaeStrPfxP(low, "__xa_")) != null ||
+                (xaeStrPfxP(low, "__xam_")) != null ||
+                (xaeStrPfxP(low, "xa-std-")) != null) -> {
                 return null
             }
             else -> {
@@ -119,13 +119,13 @@ private fun xaeT21aValidEffParamP(s: Any?): Boolean {
     return (symbolp(s) &&
         s != null &&
         !(s == true) &&
-        run {
+        (run {
             val low = stringDowncase(s.toString())
             val n = low.length
             (n > 1L &&
                 low[0] == 33L &&
                 stringFind(low, "/", 0L) < 0L &&
-                run {
+                (run {
                     val tail = sub(low, 1L, n)
                     (!(tail == "pure") &&
                         !(tail == "unique") &&
@@ -134,8 +134,8 @@ private fun xaeT21aValidEffParamP(s: Any?): Boolean {
                         !(tail == "record") &&
                         !(tail == "strbuf") &&
                         xaeT21aValidBinderP(sym(tail)))
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Legal base-type symbol: plain or qualified non-reserved symbols, or `!`-prefixed valid symbols (rejecting `!nil`, `!123`).
@@ -143,17 +143,17 @@ private fun xaeT21aValidTypeSymP(s: Any?): Boolean {
     return (symbolp(s) &&
         s != null &&
         !(s == true) &&
-        run {
+        (run {
             val low = stringDowncase(s.toString())
             val n = low.length
             (n > 0L &&
                 !(low == "_") &&
                 !(low[0] == 47L) &&
                 !(low[(n - 1L).toInt()] == 47L) &&
-                run {
+                (run {
                     if (low[0] == 33L) {
                         (n > 1L &&
-                            run {
+                            (run {
                                 val base = sub(low, 1L, n)
                                 val p = tryParseLisp(base)
                                 (!(base == "_") &&
@@ -161,12 +161,12 @@ private fun xaeT21aValidTypeSymP(s: Any?): Boolean {
                                     p[0] == "ok" &&
                                     p[1] == listOf(sym(base)) &&
                                     xaeT21aValidSymP(sym(base)))
-                            } != null)
+                            }) != null)
                     } else {
                         xaeT21aValidSymP(s)
                     }
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Validates newtype header parameters and rejects duplicates (case-insensitively, including the type name).
@@ -553,7 +553,7 @@ private fun xaeT21aBaseTarget(ty: Any?, tpset: Any?, smap: Any?, depth: Long): A
                 smap.containsKey(sym("__nt_base:" + hs)) -> {
                     return hs
                 }
-                xaeT12RefineP(ty, smap, tpset) != null -> {
+                (xaeT12RefineP(ty, smap, tpset)) != null -> {
                     return xaeT21aBaseTarget(ty.first, tpset, smap, depth + 1L)
                 }
                 (xaeLookupAlias(hs, smap)) != null -> {
@@ -837,13 +837,13 @@ fun xaeT21aErasedName(nm: String, smap: Any?): String {
         }
         stringp(pt) -> {
             when {
-                xaeStrPfxP(pt, "opt:") != null -> {
+                (xaeStrPfxP(pt, "opt:")) != null -> {
                     return "(? " + sub(pt, 4L, pt.size) + ")"
                 }
-                xaeStrPfxP(pt, "tup:") != null -> {
+                (xaeStrPfxP(pt, "tup:")) != null -> {
                     return "tuple"
                 }
-                xaeStrPfxP(pt, "sym:") != null -> {
+                (xaeStrPfxP(pt, "sym:")) != null -> {
                     return "'" + sub(pt, 4L, pt.size)
                 }
                 else -> {
@@ -974,13 +974,13 @@ fun xaeT21aBangNtOkP(s: String, smap: Any?): Boolean {
         return (stringp(pt) &&
             (xaeTypeFbipBaseP(pt) != null ||
                 pt == "strbuf" ||
-                xaeStrPfxP(pt, "rec:") != null ||
-                xaeStrPfxP(pt, "vecn:") != null ||
-                xaeStrPfxP(pt, "i64vn:") != null ||
-                xaeStrPfxP(pt, "f64vn:") != null ||
-                xaeStrPfxP(pt, "f32vn:") != null ||
-                xaeStrPfxP(pt, "i32vn:") != null ||
-                xaeStrPfxP(pt, "u8vn:") != null))
+                (xaeStrPfxP(pt, "rec:")) != null ||
+                (xaeStrPfxP(pt, "vecn:")) != null ||
+                (xaeStrPfxP(pt, "i64vn:")) != null ||
+                (xaeStrPfxP(pt, "f64vn:")) != null ||
+                (xaeStrPfxP(pt, "f32vn:")) != null ||
+                (xaeStrPfxP(pt, "i32vn:")) != null ||
+                (xaeStrPfxP(pt, "u8vn:")) != null))
     }
 }
 
@@ -1131,7 +1131,7 @@ private fun xaeT21aHelperNames(nm: String, smap: Any?): Any? {
         val fstr = stringDowncase(rec[2].toString())
         val mp = xaeSplitModPrefix(nm)
         val tl = listOf(nm + "-" + fstr, nm + "-with-" + fstr)
-        return Pair(mp.first + "make-" + mp.second, if (smap[sym("__nt_affine:" + nm)] != null) tl else Pair(nm + "-p", tl))
+        return Pair(mp.first + "make-" + mp.second, if ((smap[sym("__nt_affine:" + nm)]) != null) tl else Pair(nm + "-p", tl))
     }
 }
 
@@ -1386,10 +1386,10 @@ private fun xaeT21aChkExternHits(exts: Any?, defs: Any?): Boolean {
         !pairp(exts) -> {
             return true
         }
-        run {
+        (run {
             val low = stringDowncase(exts.first.toString())
             (defs.containsKey(low) || xaeT21aStdFnP(low))
-        } != null -> {
+        }) != null -> {
             return xaeRaise("FFI error: extern-c binding " + exts.first.toString() + " collides with a defined function")
         }
         else -> {
@@ -1541,7 +1541,7 @@ fun xaeT21nDeclTy(texpr: Any?, cx: Any?): Any? {
 fun xaeT21nHelperTy(h: String, args: Any?, env: Any?, ctx: Any?): Any? {
     val smap = ctx[0]
     val mp = xaeSplitModPrefix(h)
-    val mk = if (xaeStrPfxP(mp.second, "make-") != null) mp.first + sub(mp.second, 5L, mp.second.size) else ""
+    val mk = if ((xaeStrPfxP(mp.second, "make-")) != null) mp.first + sub(mp.second, 5L, mp.second.size) else ""
     if (!(mk == "") && smap.containsKey(sym("__nt_base:" + mk))) {
         if (pairp((smap[sym("__nt_base:" + mk)])[0])) {
             return null
@@ -1613,12 +1613,12 @@ fun xaeT21nNeedP(forms: Any?): Boolean {
         !pairp(forms) -> {
             return null
         }
-        run {
+        (run {
             val f = xaeUnwrapModTop(forms.first)
             (pairp(f) &&
                 ((xaeTopHead(f) == "impl" && xaeT15ImplParFormP(f.second) != null) ||
                     (xaeImplDefHeadP(f.first) != null && pairp(f.second) && pairp(cadr(f)) && pairp(cadr(f).second))))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -1750,7 +1750,7 @@ fun xaeT21nTopForms(forms: Any?, cx: Any?, acc: Any?): Any? {
 fun xaeT21nTop(f: Any?, cx: Any?): Any? {
     val h = xaeTopHead(f)
     when {
-        xaeImplDefHeadP(if (pairp(f)) f.first else null) != null -> {
+        (xaeImplDefHeadP(if (pairp(f)) f.first else null)) != null -> {
             return xaeT21nDef(f, cx)
         }
         (h == "impl" && xaeProperListP(f) != null && pairp(f.second)) -> {
@@ -1774,7 +1774,7 @@ fun xaeT21nTop(f: Any?, cx: Any?): Any? {
             h == "law" ||
             h == "bidi-law" ||
             h == "verify-theorem" ||
-            xaeStrPfxP(h, "__xa_") != null) -> {
+            (xaeStrPfxP(h, "__xa_")) != null) -> {
             return f
         }
         else -> {
@@ -1947,7 +1947,7 @@ fun xaeT21nAbsWhere(ws: Any?, bs: Any?, fs: Any?): Any? {
 fun xaeT21nTrName(x: Any?): String {
     when {
         stringp(x) -> {
-            if (xaeStrPfxP(x, "!") != null) {
+            if ((xaeStrPfxP(x, "!")) != null) {
                 return ""
             } else {
                 return x
@@ -2495,7 +2495,7 @@ fun xaeT21nKnownTyP(ty: Any?, tn: String, cx: Any?): Boolean {
         (symbolp(ty) && ty != null) -> {
             val h = ty.toString()
             return (cx[1].containsKey(h) ||
-                xaeImplTargetOkP(h, cx[0][0]) != null ||
+                (xaeImplTargetOkP(h, cx[0][0])) != null ||
                 xaeT21nConcImplP(tn, h, cx[0][2].getOrDefault(tn, null)) ||
                 xaeT21nBuiltinTyP(h) ||
                 cx[5].containsKey(h))
@@ -2509,8 +2509,8 @@ fun xaeT21nKnownTyP(ty: Any?, tn: String, cx: Any?): Boolean {
 // True for a bare built-in type name, including the compiler's `| dyn:<trait>|` nominal. None is an impl target (an
 // impl targets a primitive, struct or data name), so such a type implements no trait, as in the compiler.
 fun xaeT21nBuiltinTyP(h: String): Boolean {
-    return (xaeStrPfxP(h, " dyn:") != null ||
-        xaeStrPfxP(h, "__struct_ dyn:") != null ||
+    return ((xaeStrPfxP(h, " dyn:")) != null ||
+        (xaeStrPfxP(h, "__struct_ dyn:")) != null ||
         (member(
             h,
             listOf(
@@ -2544,10 +2544,10 @@ fun xaeT21nImplOkP(tn: String, ty: Any?, cx: Any?, d: Long): Boolean {
         else -> {
             val bi = cx[3][tn + "|" + ty.first.toString()]
             return (bi != null &&
-                run {
+                (run {
                     val (ok, bm) = xaeT21nTgBind(bi, ty, cx)
                     (ok != null && xaeT21nCsOkP(bi[4], bm, cx, d + 1L, null))
-                } != null)
+                }) != null)
         }
     }
 }
@@ -2606,7 +2606,7 @@ fun xaeT21nCsWalk(cs: Any?, bm: Any?, chk: Any?): Boolean {
             return xaeT21nWcsWalk(cs.second, bm, chk)
         }
         (pairp(cs.first) && symbolp(cs.first.first) && cs.first.first != null) -> {
-            return (chk(cs.first.second, bm.getOrDefault(stringDowncase(cs.first.first.toString()), null)) != null &&
+            return ((chk(cs.first.second, bm.getOrDefault(stringDowncase(cs.first.first.toString()), null))) != null &&
                 xaeT21nCsWalk(cs.second, bm, chk))
         }
         else -> {
@@ -2633,7 +2633,7 @@ fun xaeT21nWcsWalk(ws: Any?, bm: Any?, chk: Any?): Boolean {
             }
         }
         return ((!(pairp(ta) && ta.second == null) ||
-                chk(listOf(w.first), xaeT21nNorm(xaeT15SubstMany(ta.first, bm))) != null) &&
+                (chk(listOf(w.first), xaeT21nNorm(xaeT15SubstMany(ta.first, bm)))) != null) &&
             xaeT21nWcsWalk(ws.second, bm, chk))
     }
 }
@@ -2833,14 +2833,14 @@ fun xaeT21nEntTrs(trs: Any?, bt: Any?, cx: Any?): Boolean {
     } else {
         val tn = xaeT21nTrName(trs.first)
         val bs = cx[6][1]
-        return (run {
+        return ((run {
                 when {
                     tn == "" -> {
                         true
                     }
                     (symbolp(bt) && bt != null && bs.containsKey(bt.toString())) -> {
-                        (xaeEffMemberP(tn, bs[bt.toString()]) != null ||
-                            xaeRaise("Type error: type parameter " + bt.toString() + " lacks required trait constraint " + tn) != null)
+                        ((xaeEffMemberP(tn, bs[bt.toString()])) != null ||
+                            (xaeRaise("Type error: type parameter " + bt.toString() + " lacks required trait constraint " + tn)) != null)
                     }
                     (symbolp(bt) && bt != null) -> {
                         (xaeT21nImplOkP(tn, bt, cx, 0L) || xaeT21nNoImpl(bt, tn))
@@ -2852,7 +2852,7 @@ fun xaeT21nEntTrs(trs: Any?, bt: Any?, cx: Any?): Boolean {
                         true
                     }
                 }
-            } != null &&
+            }) != null &&
             xaeT21nEntTrs(trs.second, bt, cx))
     }
 }
@@ -2867,7 +2867,7 @@ fun xaeT21nEntOpen(trs: Any?, bt: Any?, cx: Any?): Boolean {
 // `xa-trmp-chk-entailed` does: the constraint `(tn d)` must be entailed (xae-t21n-entailed-p).
 fun xaeT21nChkEntailed(tn: String, d: Any?, cx: Any?): Boolean {
     return (xaeT21nEntailedP(tn, d, cx, 0L) ||
-        xaeRaise("Type error: constraint (" + tn + " " + stringDowncase(xaeFormatSexp(xaeT21nDispTy(d))) + ") is not entailed in " + cx[6][0]) != null)
+        (xaeRaise("Type error: constraint (" + tn + " " + stringDowncase(xaeFormatSexp(xaeT21nDispTy(d))) + ") is not entailed in " + cx[6][0])) != null)
 }
 
 // Entailment of constraint `(tn ty)` inside the template being rewritten, as the compiler's `xa-trmp-entailed-p`
@@ -2880,7 +2880,7 @@ fun xaeT21nEntailedP(tn: String, ty: Any?, cx: Any?, d: Long): Boolean {
         d > 16L -> {
             return null
         }
-        xaeEffMemberP(xaeT21nFactKey(tn, ty), cx[6][2]) != null -> {
+        (xaeEffMemberP(xaeT21nFactKey(tn, ty), cx[6][2])) != null -> {
             return true
         }
         (symbolp(ty) && ty != null && bs.containsKey(ty.toString())) -> {
@@ -2892,10 +2892,10 @@ fun xaeT21nEntailedP(tn: String, ty: Any?, cx: Any?, d: Long): Boolean {
         (pairp(ty) && symbolp(ty.first) && ty.first != null && xaeProperListP(ty) != null) -> {
             val bi = cx[3][tn + "|" + ty.first.toString()]
             return (bi != null &&
-                run {
+                (run {
                     val (ok, bm) = xaeT21nTgBind(bi, ty, cx)
                     (ok != null && xaeT21nCsWalk(bi[4], bm, { trs, bt -> xaeT21nEntAllP(trs, bt, cx, d + 1L) }))
-                } != null)
+                }) != null)
         }
         else -> {
             return null
@@ -2906,10 +2906,10 @@ fun xaeT21nEntailedP(tn: String, ty: Any?, cx: Any?, d: Long): Boolean {
 // xae-t21n-entailed-p of every trait of `trs` at type `bt` (effects skipped).
 fun xaeT21nEntAllP(trs: Any?, bt: Any?, cx: Any?, d: Long): Boolean {
     return (!pairp(trs) ||
-        run {
+        (run {
             val tn = xaeT21nTrName(trs.first)
             ((tn == "" || xaeT21nEntailedP(tn, bt, cx, d)) && xaeT21nEntAllP(trs.second, bt, cx, d))
-        } != null)
+        }) != null)
 }
 
 // Rejects a `pack-dyn` (dyn spec `sp`) whose receiver `d` mentions a type variable of the enclosing unconstrained
@@ -2930,10 +2930,10 @@ fun xaeT21nChkOpenPack(sp: Any?, d: Any?, cx: Any?): Boolean {
 // True when each trait of `trs` has a parameterized impl over constructor `hn` that constrains no element.
 fun xaeT21nFreeImplsP(trs: Any?, hn: String, cx: Any?): Boolean {
     return (!pairp(trs) ||
-        run {
+        (run {
             val bi = cx[3][trs.first + "|" + hn]
             (bi != null && xaeT21nCsFreeP(bi[4]) && xaeT21nFreeImplsP(trs.second, hn, cx))
-        } != null)
+        }) != null)
 }
 
 // True when a parameterized impl's raw constraint list `cs` names no trait or effect: bare type parameters (or `(tp)`)
@@ -3011,7 +3011,7 @@ fun xaeT21nItemDef(items: Any?, m: String): Any? {
         !pairp(items) -> {
             return null
         }
-        run {
+        (run {
             val it = items.first
             (pairp(it) &&
                 xaeImplDefHeadP(it.first) != null &&
@@ -3019,7 +3019,7 @@ fun xaeT21nItemDef(items: Any?, m: String): Any? {
                 symbolp(cadr(it)) &&
                 cadr(it) != null &&
                 xaeBaseName(stringDowncase(cadr(it).toString())) == xaeBaseName(m))
-        } != null -> {
+        }) != null -> {
             return items.first
         }
         else -> {
@@ -3240,7 +3240,7 @@ fun xaeT21nGcsWalk(cns: Any?, wcons: Any?, b: Any?, chk: Any?): Boolean {
     when {
         pairp(cns) -> {
             return ((!pairp(cns.first) ||
-                    chk(cns.first.second, b.getOrDefault(cns.first.first.toString(), null)) != null) &&
+                    (chk(cns.first.second, b.getOrDefault(cns.first.first.toString(), null))) != null) &&
                 xaeT21nGcsWalk(cns.second, wcons, b, chk))
         }
         !pairp(wcons) -> {
@@ -3253,7 +3253,7 @@ fun xaeT21nGcsWalk(cns: Any?, wcons: Any?, b: Any?, chk: Any?): Boolean {
                 pairp(xaeT18bStripEffArgs(w[2])) &&
                 xaeT18bStripEffArgs(w[2]).second == null)
         } -> {
-            return (chk(listOf(wcons.first[1]), xaeT21nNorm(xaeT15SubstMany(xaeT18bStripEffArgs(wcons.first[2]).first, b))) != null &&
+            return ((chk(listOf(wcons.first[1]), xaeT21nNorm(xaeT15SubstMany(xaeT18bStripEffArgs(wcons.first[2]).first, b)))) != null &&
                 xaeT21nGcsWalk(null, wcons.second, b, chk))
         }
         else -> {
@@ -3422,7 +3422,7 @@ fun xaeT21nPackSlotChk(specs: Any?, otr: String, key: String, v: Any?, smap: Any
         !pairp(specs) -> {
             return true
         }
-        !(xaeStrPfxP(specs.first.toString(), xaeT21nChkPfx()) != null) -> {
+        !((xaeStrPfxP(specs.first.toString(), xaeT21nChkPfx())) != null) -> {
             return xaeT21nPackSlotChk(specs.second, otr, key, v, smap)
         }
         else -> {
@@ -3617,7 +3617,7 @@ fun xaeT21nStepCall(h: String, sargs0: Any?, ct: Any?, env: Any?, cx: Any?): Any
     val ptys = msig[2]
     val k = xaeProperListLenLoop(sargs0, 0L)
     val si = xaeT21nSelfIdx(ptys, tp, 0L)
-    if (si < 0L || !(k + 1L) == xaeProperListLenLoop(ptys, 0L)) {
+    if (si < 0L || !((k + 1L) == xaeProperListLenLoop(ptys, 0L))) {
         return Pair(null, null)
     } else {
         val d = if (si == k) ct else xaeT21nTy(nth(si, sargs0), env, cx)
@@ -3655,8 +3655,8 @@ fun xaeT21nScan(stk: Any?, acc: Any?): Any? {
             }
             (symbolp(x) &&
                 x != null &&
-                xaeStrPfxP(x.toString(), xaeT21nSpecPfx()) != null &&
-                !(xaeStrPfxP(x.toString(), xaeT21nChkPfx()) != null)) -> {
+                (xaeStrPfxP(x.toString(), xaeT21nSpecPfx())) != null &&
+                !((xaeStrPfxP(x.toString(), xaeT21nChkPfx())) != null)) -> {
                 return xaeT21nScan(rem, (acc + (x.toString() to true)))
             }
             else -> {
@@ -3958,7 +3958,7 @@ fun xaeT21nPackOkey(args: Any?): String {
 
 // True for an unforgeable `pack-dyn` impl-key marker symbol.
 fun xaeT21nKeySymP(x: Any?): Boolean {
-    return (symbolp(x) && x != null && xaeStrPfxP(x.toString(), xaeT21nKeyPfx()) != null)
+    return (symbolp(x) && x != null && (xaeStrPfxP(x.toString(), xaeT21nKeyPfx())) != null)
 }
 
 // True when `xs` is a non-empty proper list of unforgeable specialization symbols.
@@ -3972,7 +3972,7 @@ fun xaeT21nSpecSymsP(xs: Any?): Boolean {
         }
         !(symbolp(xs.first) &&
             xs.first != null &&
-            xaeStrPfxP(xs.first.toString(), xaeT21nSpecPfx()) != null) -> {
+            (xaeStrPfxP(xs.first.toString(), xaeT21nSpecPfx())) != null) -> {
             return null
         }
         xs.second == null -> {

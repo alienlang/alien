@@ -427,7 +427,7 @@ fn xal_t15_nullable_p(ty: Val) -> bool {
                     al_or(
                         xal_t15_is(head(ty), "?"),
                         || if al_truthy(&(xal_t15_is(head(ty), "or"))) {
-                            (!(member(None, tail(ty))).is_none())
+                            (!((member(None, tail(ty))).is_none()))
                         } else {
                             None
                         }
@@ -475,7 +475,7 @@ pub fn xal_t15_refined_rec_p(ty: Val, rc: Val) -> bool {
 fn xal_t15_refined_fields_p(fs: Val, rc: Val) -> bool {
     if fs.is_none() {
         None
-    } else if (!(al_at(head(fs), 5)).is_none()) {
+    } else if (!((al_at(head(fs), 5)).is_none())) {
         true
     } else if al_truthy(&(xal_t15_refined_rec_p(al_at(head(fs), 2), rc))) {
         true
@@ -917,7 +917,7 @@ pub fn xal_t15_trait_p(f: Val) -> bool {
 fn xal_t15_where_hdr_p(hdr: Val) -> bool {
     if pairp(hdr) {
         if al_truthy(&(xal_proper_list_p(hdr))) {
-            (!(member(sym(":where"), tail(hdr))).is_none())
+            (!((member(sym(":where"), tail(hdr))).is_none()))
         } else {
             None
         }
@@ -1475,7 +1475,7 @@ fn xal_t15_chk_impl(tr: Val, defs: Val, binds: Val, what: String) -> Val {
 fn xal_t15_missing_method(ms: Val, defs: Val) -> Val {
     if ms.is_none() {
         None
-    } else if (defs.contains_key(al_at(head(ms), 0)) || (!(al_at(head(ms), 4)).is_none())) {
+    } else if (defs.contains_key(al_at(head(ms), 0)) || (!((al_at(head(ms), 4)).is_none()))) {
         xal_t15_missing_method(tail(ms), defs)
     } else {
         al_at(head(ms), 0)
@@ -1612,7 +1612,7 @@ fn xal_t15_add_pimpl(f: Val, gt: Val) -> Val {
         (if (!(xal_proper_list_len(pats) == xal_proper_list_len(al_at(tr, 1)))) { cons(
             None,
             concat("Type error: trait ", tn, " expects ", (xal_proper_list_len(al_at(tr, 1))).to_string(), " type arguments, got ", xal_proper_list_len(pats).to_string())
-        ) } else { (if (!xal_t15_target_bad(pats).is_none()) { cons(None, xal_t15_target_bad(pats)) } else { (if (!(xal_t15_first_dup(xal_t15_pat_vars(pats, vars, None), HashMap::new())).is_none()) { cons(
+        ) } else { (if (!xal_t15_target_bad(pats).is_none()) { cons(None, xal_t15_target_bad(pats)) } else { (if (!((xal_t15_first_dup(xal_t15_pat_vars(pats, vars, None), HashMap::new())).is_none())) { cons(
             None,
             concat("Impl error: impl variable ", xal_t15_first_dup(xal_t15_pat_vars(pats, vars, None), HashMap::new()), " occurs twice in the target of trait ", tn)
         ) } else { (if (!(al_truthy(&(xal_t15_anchored_p(pats, vars))))) { cons(None, concat("Impl error: impl of ", tn, " must anchor at least one position")) } else { xal_let_ok(
@@ -1705,8 +1705,8 @@ fn xal_t15_has_all(trs: Val, ty: Val, gt: Val) -> bool {
 /// parameterized impl never counts here (its element bounds are not re-checked), so such a bound fails closed.
 pub fn xal_t15_has_impl1(tn: String, ty: Val, gt: Val) -> bool {
     (
-        (!(member(xal_t15_tkey(ty), al_map_get_or(al_at(gt, 5), tn, None))).is_none()) ||
-        (!(xal_t15_find_inst(tn, vec![ty], gt)).is_none())
+        (!((member(xal_t15_tkey(ty), al_map_get_or(al_at(gt, 5), tn, None))).is_none())) ||
+        (!((xal_t15_find_inst(tn, vec![ty], gt)).is_none()))
     )
 }
 
@@ -1985,7 +1985,7 @@ fn xal_t15_chk_inst_supers(ss: Val, tr: Val, inst: Val, gt: Val) -> Val {
         let bm = xal_t15_zip_map(al_at(tr, 1), al_at(inst, 1), HashMap::new());
         let tup = xal_t15_tsubst_list(tail(head(ss)), bm);
         let ok = if (al_at(gt, 0)).contains_key(sup) {
-            (!(xal_t15_find_inst(sup, tup, gt)).is_none())
+            (!((xal_t15_find_inst(sup, tup, gt)).is_none()))
         } else {
             (if (xal_proper_list_len(tup) == 1) { xal_t15_has_impl1(sup, head(tup), gt) } else { None })
         };
@@ -2118,7 +2118,7 @@ fn xal_t15_legacy_only_p(cs: Val, vars: Val, gt: Val) -> bool {
         (xal_proper_list_len(head(cs)) == 2) &&
         symbolp(head(head(cs))) &&
         (!(al_eq(head(head(cs)), sym("=")))) &&
-        (!(al_at(gt, 0)).contains_key(string_downcase(head(head(cs)).to_string()))) &&
+        (!((al_at(gt, 0)).contains_key(string_downcase(head(head(cs)).to_string())))) &&
         symbolp(head(tail(head(cs)))) &&
         al_truthy(&(member(head(tail(head(cs))).to_string(), vars)))) {
         xal_t15_legacy_only_p(tail(cs), vars, gt)
@@ -2541,7 +2541,7 @@ fn xal_t15_res_method(tr: Val, mrec: Val, atys: Val, want: Val, gt: Val) -> Val 
     let tps = al_at(tr, 1);
     let ptys = xal_t15_param_tys(al_at(mrec, 1), None);
     let m1 = xal_t15_match_list(ptys, atys, tps, HashMap::new(), al_at(gt, 6));
-    let m2 = if (al_truthy(&(head(m1))) && (!want.is_none()) && (!(al_at(mrec, 2)).is_none())) {
+    let m2 = if (al_truthy(&(head(m1))) && (!want.is_none()) && (!((al_at(mrec, 2)).is_none()))) {
         xal_t15_match(al_at(mrec, 2), want, tps, tail(m1), al_at(gt, 6))
     } else {
         m1
@@ -2585,7 +2585,7 @@ fn xal_t15_proj_args_ok(ptys: Val, atys: Val, bm: Val, gt: Val) -> bool {
         true
     } else if (al_truthy(&(xal_t15_wild_p(head(atys)))) ||
         (xal_t15_projs(vec![head(ptys)], al_at(gt, 6), None)).is_none() ||
-        (symbolp(head(ptys)) && (!(al_at(gt, 6)).contains_key(head(ptys).to_string())))) {
+        (symbolp(head(ptys)) && (!((al_at(gt, 6)).contains_key(head(ptys).to_string()))))) {
         xal_t15_proj_args_ok(tail(ptys), tail(atys), bm, gt)
     } else {
         let n = xal_t15_norm_or_nil(xal_t15_tsubst(head(ptys), bm), gt);
@@ -2748,8 +2748,8 @@ fn xal_t15_closed_wants(ptys: Val, vars: Val, assocs: Val) -> Val {
     if (!pairp(ptys)) {
         None
     } else if (head(ptys).is_none() ||
-        (!(xal_t15_vars_in(vec![head(ptys)], vars, None)).is_none()) ||
-        (!(xal_t15_projs(vec![head(ptys)], assocs, None)).is_none())) {
+        (!((xal_t15_vars_in(vec![head(ptys)], vars, None)).is_none())) ||
+        (!((xal_t15_projs(vec![head(ptys)], assocs, None)).is_none()))) {
         cons(None, xal_t15_closed_wants(tail(ptys), vars, assocs))
     } else {
         cons(head(ptys), xal_t15_closed_wants(tail(ptys), vars, assocs))
@@ -2896,7 +2896,8 @@ fn xal_t15_tw_call(e: Val, env: Val, want: Val, gt: Val) -> Val {
         if (al_at(r, 0)).is_none() {
             r
         } else {
-            xal_t15_wok(cons(head(e), al_at(r, 1)), if ((!(nth(2, sig)).is_none()) && (xal_t15_vars_in(vec![nth(2, sig)], head(sig), None)).is_none()) {
+            xal_t15_wok(cons(head(e), al_at(r, 1)), if ((!((nth(2, sig)).is_none())) &&
+                    (xal_t15_vars_in(vec![nth(2, sig)], head(sig), None)).is_none()) {
                 nth(2, sig)
             } else {
                 None
@@ -3151,7 +3152,7 @@ fn xal_t15_norm_def(d: Val, gt: Val) -> Val {
 // local
 fn xal_t15_finish_def(d: Val, gt: Val) -> Val {
     let nd = xal_t15_norm_def(d, gt);
-    if (!(xal_t15_find_sym(vec![nd], "__xal_unresolved")).is_none()) {
+    if (!((xal_t15_find_sym(vec![nd], "__xal_unresolved")).is_none())) {
         xal_t15_wbad(concat("Unmodelled associated type binding: unresolved projection in ", format_sexp(head(tail(d)))), None)
     } else {
         xal_t15_tw_def(nd, gt)
@@ -3652,7 +3653,7 @@ fn xal_t15_cons_each(x: Val, ts: Val, acc: Val) -> Val {
 /// Add an instance unless its tuple is already present.
 // local
 fn xal_t15_add_inst(inst: Val, gt: Val) -> Val {
-    if (inst.is_none() || (!(xal_t15_find_inst(al_at(inst, 0), al_at(inst, 1), gt)).is_none())) {
+    if (inst.is_none() || (!((xal_t15_find_inst(al_at(inst, 0), al_at(inst, 1), gt)).is_none()))) {
         gt
     } else {
         xal_t15_gt(al_at(gt, 0), al_at(gt, 1), map_put(al_at(gt, 2), al_at(inst, 0), xal_append_fast(al_map_get_or(al_at(gt, 2), al_at(inst, 0), None), vec![inst])), al_at(gt, 3), al_at(gt, 4), al_at(gt, 5), al_at(gt, 6), al_at(gt, 7))
@@ -3733,7 +3734,7 @@ fn xal_t15_chk_pimpl_used(tns: Val, gt: Val) -> Val {
 fn xal_t15_chk_default_used(tns: Val, gt: Val) -> Val {
     if tns.is_none() {
         cons(true, None)
-    } else if (!(xal_t15_unused_default(al_at((al_at(gt, 0)).get(head(tns)), 3), al_map_get_or(al_at(gt, 2), head(tns), None))).is_none()) {
+    } else if (!((xal_t15_unused_default(al_at((al_at(gt, 0)).get(head(tns)), 3), al_map_get_or(al_at(gt, 2), head(tns), None))).is_none())) {
         cons(
             None,
             concat("Verification target default method ", xal_t15_unused_default(al_at((al_at(gt, 0)).get(head(tns)), 3), al_map_get_or(al_at(gt, 2), head(tns), None)), " of trait ", head(tns), " has zero checked instances (every instance overrides it)")
@@ -3748,7 +3749,7 @@ fn xal_t15_chk_default_used(tns: Val, gt: Val) -> Val {
 fn xal_t15_has_default(ms: Val) -> bool {
     if ms.is_none() {
         None
-    } else if (!(al_at(head(ms), 4)).is_none()) {
+    } else if (!((al_at(head(ms), 4)).is_none())) {
         true
     } else {
         xal_t15_has_default(tail(ms))
@@ -3760,7 +3761,7 @@ fn xal_t15_has_default(ms: Val) -> bool {
 fn xal_t15_unused_default(ms: Val, is: Val) -> Val {
     if ms.is_none() {
         None
-    } else if ((!(al_at(head(ms), 4)).is_none()) &&
+    } else if ((!((al_at(head(ms), 4)).is_none())) &&
         (!(al_truthy(&(xal_t15_inherits_p(al_at(head(ms), 0), is)))))) {
         al_at(head(ms), 0)
     } else {
@@ -3773,7 +3774,7 @@ fn xal_t15_unused_default(ms: Val, is: Val) -> Val {
 fn xal_t15_inherits_p(m: String, is: Val) -> bool {
     if is.is_none() {
         None
-    } else if (!(al_at(head(is), 2)).contains_key(m)) {
+    } else if (!((al_at(head(is), 2)).contains_key(m))) {
         true
     } else {
         xal_t15_inherits_p(m, tail(is))
@@ -3824,7 +3825,9 @@ fn xal_t15_rounds(forms: Val, gt: Val, n: i64) -> Val {
                     (_u(xal_t15_chk_pimpl_used(map_keys(al_at(gt, 3)), gt2)))(_d(xal_t15_chk_default_used(map_keys(al_at(gt, 0)), gt2))),
                     cons(true, xal_append_fast(al_at(r, 1), reverse(al_at(g, 1))))
                 )
-            } else if ((!(al_at(g, 3)).is_none()) && (n < 8) && (!(xal_t15_serve_need(al_at(g, 3), gt)).is_none())) {
+            } else if ((!((al_at(g, 3)).is_none())) &&
+                (n < 8) &&
+                (!((xal_t15_serve_need(al_at(g, 3), gt)).is_none()))) {
                 xal_t15_rounds(forms, xal_t15_add_inst(xal_t15_serve_need(al_at(g, 3), gt), gt), al_wrap((n + 1)))
             } else {
                 cons(None, al_at(g, 1))
@@ -4065,16 +4068,16 @@ fn xal_t15c_cdr_ty(ty: Val) -> Val {
 /// Builtins whose result is a boolean.
 // local
 fn xal_t15c_bool_op_p(s: Val) -> bool {
-    (!(member(
+    (!((member(
         s,
         vec!["not", "null", "=", "<", ">", "<=", ">=", "fx=", "fx<", "fx>", "fx<=", "fx>=", "equal", "eq"]
-    )).is_none())
+    )).is_none()))
 }
 
 /// Total builtins whose result is an exact integer.
 // local
 fn xal_t15c_int_op_p(s: Val) -> bool {
-    (!(member(
+    (!((member(
         s,
         vec![
             "fx+",
@@ -4089,19 +4092,19 @@ fn xal_t15c_int_op_p(s: Val) -> bool {
             "string-length",
             "char-code"
         ]
-    )).is_none())
+    )).is_none()))
 }
 
 /// Builtins whose result is a string.
 // local
 fn xal_t15c_str_op_p(s: Val) -> bool {
-    (!(member(s, vec!["cat", "str", "string-append"])).is_none())
+    (!((member(s, vec!["cat", "str", "string-append"])).is_none()))
 }
 
 /// Ring operators (integer-typed only when every operand is).
 // local
 fn xal_t15c_ring_op_p(s: Val) -> bool {
-    (!(member(s, vec!["+", "-", "*"])).is_none())
+    (!((member(s, vec!["+", "-", "*"])).is_none()))
 }
 
 /// A trait method name may never take a builtin, special form or reserved-prefix name.
@@ -4113,10 +4116,10 @@ fn xal_t15c_reserved_p(nm: Val) -> bool {
             xal_pure_special_p(nm),
             || al_or(
                 string_eq_at(string_downcase(nm.to_string()), 0, "__"),
-                || (!(member(
+                || (!((member(
                     string_downcase(nm.to_string()),
                     vec!["type", "trait", "impl", "result", "t", "nil", "_", "record"]
-                )).is_none())
+                )).is_none()))
             )
         )
     )
@@ -4961,7 +4964,7 @@ pub fn xal_t15_records(forms: Val) -> Val {
         cons(true, vec![forms, "", HashMap::new()])
     } else if al_truthy(&(xal_t15_ldefines_record_p(forms))) {
         cons(None, "Unmodelled record operation: a function named record shadows the record type head")
-    } else if (!(xal_t15_find_sym(vec![forms], "__xal_rec_")).is_none()) {
+    } else if (!((xal_t15_find_sym(vec![forms], "__xal_rec_")).is_none())) {
         cons(
             None,
             concat("Reserved extractor name is not allowed in source: ", (xal_t15_find_sym(vec![forms], "__xal_rec_")).to_string())

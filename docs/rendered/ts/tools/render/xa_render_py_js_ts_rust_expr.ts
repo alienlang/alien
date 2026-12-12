@@ -801,11 +801,10 @@ export function xarWrapRecv(s: unknown): unknown {
     return "()";
   } else {
     const c0 = al_at(s, 0n);
-    const c1 = al_at(s, -1n);
     if (((c0 === 45n) ||
       (al_truthy(xarStrContainsP(s, " ")) &&
-        (!((c0 === 40n) && (c1 === 41n))) &&
-        (!((c0 === 91n) && (c1 === 93n)))))) {
+        (!(al_truthy(xarBalancedWrapP(s, 40n, 41n)))) &&
+        (!(al_truthy(xarBalancedWrapP(s, 91n, 93n))))))) {
       return ("(" + s + ")");
     } else {
       return s;

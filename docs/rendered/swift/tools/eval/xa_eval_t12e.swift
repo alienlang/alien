@@ -393,7 +393,7 @@ func xaeT12ePushArms(_ cls: Any?, _ env: Any?, _ rem: Any?) -> Any? {
 func xaeT12eHeadEffs(_ hn: String, _ args: Any?, _ env: Any?, _ cx: Any?) -> Any? {
     if (env.index(forKey: hn) != nil) {
         return nil
-    } else if xaeT12sBiP(hn, env, cx) != nil {
+    } else if (xaeT12sBiP(hn, env, cx)) != nil {
         if ((hn == "funcall" || hn == "apply") && pairp(args) && symbolp(args.0)) {
             let s = xaeT12sSty(args.0, env, cx)
             if xaeT12sTag(s) == "fnref" {
@@ -450,7 +450,7 @@ func xaeT12eScan(_ stk: Any?, _ cx: Any?, _ acc: Any?) -> Any? {
         } else if hn == "case" {
             return xaeT12eScan((pairp(e.1) ? ((cadr(e), env), xaeT12ePushArms(cddr(e), env, rem)) : rem), cx, acc)
         } else if (hn == "funcall" &&
-            xaeT12sBiP(hn, env, cx) != nil &&
+            (xaeT12sBiP(hn, env, cx)) != nil &&
             pairp(e.1) &&
             xaeT12sHd(cadr(e)) == "lambda" &&
             pairp(cadr(e).1)) {
@@ -600,7 +600,7 @@ func xaeT12ePosEffArgP(_ sn: String, _ args: Any?, _ idx: Int64, _ smap: Any?) -
         return nil
     } else if ((symbolp(args.0) || pairp(args.0)) &&
         !(xaeT12eEffOf(args.0) == "unk") &&
-        (xaeT12eParamPol(sn, idx, smap, 6)).0 != nil) {
+        ((xaeT12eParamPol(sn, idx, smap, 6)).0) != nil) {
         return true
     } else {
         return xaeT12ePosEffArgP(sn, args.1, idx + 1, smap)
@@ -723,7 +723,7 @@ func xaeT12eNomPureBadP(_ te: Any?, _ tps: Any?, _ s: Any?, _ cx: Any?) -> Bool 
         !(tps.index(forKey: s[1]) != nil) &&
         xaeT12eEffOf(cadr(et)) == nil &&
         !(xaeT12eEffOf(cadr(et)) == "unk") &&
-        (xaeT12eParamPol(s[1], 0, xaeT12sCxSmap(cx), 6)).0 != nil)
+        ((xaeT12eParamPol(s[1], 0, xaeT12sCxSmap(cx), 6)).0) != nil)
 }
 
 /// Element type of a resolved `(vec T ...)` / `(list T)` target with head `hd`, or nil.
@@ -986,18 +986,18 @@ func xaeT12eValidateLamPreds(_ ps: Any?, _ smap: Any?, _ tpset: Any?, _ effset: 
 func xaeT12eSplitLamRet(_ rawret: Any?, _ smap: Any?, _ tpset: Any?) -> Any? {
     let ps = xaeT12PredsFor(rawret, smap, tpset, "__xa_lrr")
     if pairp(ps) {
-        return ((xaeT12RefineP(rawret, smap, tpset) != nil ? rawret.0 : rawret), xaeT12Conj(ps))
+        return (((xaeT12RefineP(rawret, smap, tpset)) != nil ? rawret.0 : rawret), xaeT12Conj(ps))
     } else if (pairp(rawret) &&
         xaeProperListP(rawret) != nil &&
         xaeProperListLenLoop(rawret, 0) == 2 &&
         rawret.0 != nil &&
-        xaeT12RetPredFormP(cadr(rawret), smap, tpset) != nil) {
+        (xaeT12RetPredFormP(cadr(rawret), smap, tpset)) != nil) {
         let ps2 = xaeT12PredsFor(rawret.0, smap, tpset, "__xa_lrr")
         if ps2 == nil {
             return (rawret, nil)
         } else {
             let p2 = xaeT12RebindPred(cadr(rawret), "result", "__xa_lrr")
-            return ((xaeT12RefineP(rawret.0, smap, tpset) != nil ? rawret.0.0 : rawret.0), xaeT12Conj(append(ps2, [p2])))
+            return (((xaeT12RefineP(rawret.0, smap, tpset)) != nil ? rawret.0.0 : rawret.0), xaeT12Conj(append(ps2, [p2])))
         }
     } else {
         return (rawret, nil)
@@ -1079,13 +1079,13 @@ func xaeT12eCtrParts(_ u: Any?, _ smap: Any?) -> Any? {
             return ["vec", nil, cadr(u)]
         } else if (n == 2 && h == "pvec") {
             return ["pvec", nil, cadr(u)]
-        } else if (n == 3 && (h == "vec" || h == "vector") && xaeT12LenIdxP(nth(2, u)) != nil) {
+        } else if (n == 3 && (h == "vec" || h == "vector") && (xaeT12LenIdxP(nth(2, u))) != nil) {
             return ["vec", nil, cadr(u)]
         } else if (n == 3 && h == "map") {
             return ["map", cadr(u), nth(2, u)]
         } else if (n == 2 && h == "!vec") {
             return ["uniq", nil, cadr(u)]
-        } else if (n == 3 && h == "!vec" && xaeT12LenIdxP(nth(2, u)) != nil) {
+        } else if (n == 3 && h == "!vec" && (xaeT12LenIdxP(nth(2, u))) != nil) {
             return ["uniq", nil, cadr(u)]
         } else if (n == 3 && h == "!map") {
             return ["uniq", cadr(u), nth(2, u)]

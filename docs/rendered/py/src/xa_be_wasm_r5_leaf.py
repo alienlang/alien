@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -2990,11 +2991,23 @@ def xa_be_wasm_f64x2_match_dist(blks, bi, le, iv_sym, bm, fx):
                 dir_ret = (
                     (
                         (
-                            xa_be_wasm_f64x2_ret_iv_blk_p(blks, 0, fx.get("nb"), hit_nm, iv_nm)
-                            if (xa_air_v_op_arg2(nth(1, xa_air_term_args(t1))) is None)
+                            (
+                                (
+                                    (
+                                        xa_be_wasm_f64x2_ret_iv_blk_p(blks, 0, fx.get("nb"), hit_nm, iv_nm)
+                                        if (xa_air_v_op_arg2(nth(1, xa_air_term_args(t1))) is None)
+                                        else None
+                                    )
+                                    if al_equal(fx.get("res"), [126])
+                                    else None
+                                )
+                                if al_num_eq(al_or(fx.get("nat"), lambda: 0), 0)
+                                else None
+                            )
+                            if (not al_truthy(fx.get("has-hnd")))
                             else None
                         )
-                        if al_equal(fx.get("res"), [126])
+                        if (not al_truthy(fx.get("cold-wrap")))
                         else None
                     )
                     if (not al_truthy(fx.get("framed")))

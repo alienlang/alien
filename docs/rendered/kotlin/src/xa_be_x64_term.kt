@@ -372,7 +372,7 @@ fun xaBeX64BlksHasExtRawP(blks: Any?, i: Any?, n: Any?): Any? {
         return null
     } else {
         val insts = xaAirBlkInsts(xaAirVBlkAt(blks, i))
-        if (xaBeX64InstsHasExtRawP(insts, 0L, xaAirVNinsts(insts)) != null) {
+        if ((xaBeX64InstsHasExtRawP(insts, 0L, xaAirVNinsts(insts))) != null) {
             return true
         } else {
             return xaBeX64BlksHasExtRawP(blks, i + 1L, n)
@@ -383,12 +383,12 @@ fun xaBeX64BlksHasExtRawP(blks: Any?, i: Any?, n: Any?): Any? {
 // Return true when air-fn executes on host gs: without an Alien TC (suppresses gs:[224] MV clear on ret).
 fun xaBeX64FnNoTcP(airFn: Any?): Any? {
     val attrs = xaAirFnAttrs(airFn)
-    return (xaAirVHasAttrP(attrs, "no-tc") != null ||
-        (xaAirVHasAttrP(attrs, "noguard") != null &&
-            run {
+    return ((xaAirVHasAttrP(attrs, "no-tc")) != null ||
+        ((xaAirVHasAttrP(attrs, "noguard")) != null &&
+            (run {
                 val blks = xaAirFnBlocks(airFn)
                 xaBeX64BlksHasExtRawP(blks, 0L, xaAirVNblks(blks))
-            } != null))
+            }) != null))
 }
 
 // Emit a function `ret` terminator, placing scalar/FP return values in ABI registers and spilling multi-value
@@ -759,10 +759,10 @@ fun xaBeX64EmitSwitchArms(srcBid: Any?, opScrut: Any?, scrutValP: Any?, arms: An
             when {
                 (sg >= 0L &&
                     numberp(key) &&
-                    run {
+                    (run {
                         val kval = if (scrutValP != null) if (xaBeX64FixnumFits(key) != null) key * 8L else null else key
                         (kval != null && xaBeX64I32Fits(kval) != null)
-                    } != null) -> {
+                    }) != null) -> {
                     val kval = if (scrutValP != null) key * 8L else key
                     xaBeX64Emit(listOf(10L, sg, kval), st)
                 }
@@ -822,7 +822,7 @@ fun xaBeX64JtblCollectArms(arms: Any?, bmap: Any?, bjoinM: Any?, airFn: Any?, ct
         val bref0 = xaAirVOpArg2(arms.first)
         val bref = if (bjoinM == null) bref0 else xaBeX64ResolveBref(bref0, bjoinM, 6L)
         val bid = bmap[xaAirVOpArg1(bref)]
-        val directP = (!seen.containsKey(key) && !(xaBeX64BrefHasCopiesP(bref, airFn, ctx0) != null))
+        val directP = (!seen.containsKey(key) && !((xaBeX64BrefHasCopiesP(bref, airFn, ctx0)) != null))
         return xaBeX64JtblCollectArms(
             arms.second,
             bmap,
@@ -877,7 +877,7 @@ fun xaBeX64ScanJtblTargets(ord: Any?, blks: Any?, valtbl: Any?, bmap: Any?, bjoi
                     if (!(hasGap != null) ||
                         dbid == null ||
                         acc1.containsKey(dbid) ||
-                        xaBeX64BrefHasCopiesP(dbref, airFn, ctx0) != null) {
+                        (xaBeX64BrefHasCopiesP(dbref, airFn, ctx0)) != null) {
                         acc1
                     } else {
                         (acc1 + (dbid to true))
@@ -1043,7 +1043,7 @@ fun xaBeX64EmitSwitchJtbl(srcBid: Any?, info: Any?, nextBid: Any?, airFn: Any?, 
     val st3 = listOf(nth(0L, st2), nth(1L, st2), cm1)
     if (directRegP != null) {
         val st4 = run {
-            if (xaBeX64SwitchMaskedP(airFn, srcBid, xaAirVOpArg1(opScrut), span) != null) {
+            if ((xaBeX64SwitchMaskedP(airFn, srcBid, xaAirVOpArg1(opScrut), span)) != null) {
                 st3
             } else {
                 xaBeX64EmitSeq(
@@ -1251,7 +1251,7 @@ private fun xaBeX64BlkLhP(airFn: Any?, bid: Any?): Any? {
         return null
     } else {
         val battrs = xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), bid))
-        return (pairp(battrs) && xaAirVHasAttrP(battrs, "loop-header") != null)
+        return (pairp(battrs) && (xaAirVHasAttrP(battrs, "loop-header")) != null)
     }
 }
 
@@ -1271,8 +1271,8 @@ fun xaBeX64EmitCcBr(cc: Any?, bid: Any?, tbref0: Any?, fbref0: Any?, nextBid: An
     val fmovs = xaBeX64BrefEdgeMovs(fbref, airFn, ctx)
     val tecP = (xaBeX64EdgeHasConstP(xaAirVOpArg2(tbref)) != null || pairp(tmovs))
     val fecP = (xaBeX64EdgeHasConstP(xaAirVOpArg2(fbref)) != null || pairp(fmovs))
-    val tLh = (tbid == bid || xaBeX64BlkLhP(airFn, tbid) != null)
-    val fLh = (fbid == bid || xaBeX64BlkLhP(airFn, fbid) != null)
+    val tLh = (tbid == bid || (xaBeX64BlkLhP(airFn, tbid)) != null)
+    val fLh = (fbid == bid || (xaBeX64BlkLhP(airFn, fbid)) != null)
     val invCc = xaBeX64InvertCc(cc)
     when {
         (!(tecP != null) && !(fecP != null)) -> {
@@ -1645,7 +1645,7 @@ fun xaBeX64BrefSubstSafeLoop(cname: Any?, bparams: Any?, ops: Any?): Any? {
         }
         (xaAirVOpTag(ops.first) == "var" &&
             xaAirVOpArg1(ops.first) == cname &&
-            xaAirVTypeIsP(xaAirVParamType(bparams.first), "val") != null) -> {
+            (xaAirVTypeIsP(xaAirVParamType(bparams.first), "val")) != null) -> {
             return null
         }
         else -> {
@@ -1890,8 +1890,8 @@ fun xaBeX64FusibleBrKind(insts: Any?, ni: Any?, term: Any?, useCntM: Any?, airFn
                     return 0L
                 }
                 (nEdge > 0L &&
-                    (!(xaBeX64BrefSubstSafeP(cname, tbref, airFn, ctx[7]) != null) ||
-                        !(xaBeX64BrefSubstSafeP(cname, fbref, airFn, ctx[7]) != null))) -> {
+                    (!((xaBeX64BrefSubstSafeP(cname, tbref, airFn, ctx[7])) != null) ||
+                        !((xaBeX64BrefSubstSafeP(cname, fbref, airFn, ctx[7])) != null))) -> {
                     return 0L
                 }
                 else -> {
@@ -2272,7 +2272,7 @@ fun xaBeX64FnHasHandlerP(blks: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return null
         }
-        xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blks, i)), "handler") != null -> {
+        (xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blks, i)), "handler")) != null -> {
             return true
         }
         else -> {
@@ -2592,11 +2592,11 @@ fun xaBeX64LowerTermTrap(args: Any?, airFn: Any?, locMap: Any?, vmap: Any?, fr: 
             val st2 = run {
                 if (argc > 0L &&
                     xaBeX64FrCountedP(fr) != null &&
-                    xaCmodO2P(nth(2L, st1)) != null &&
+                    (xaCmodO2P(nth(2L, st1))) != null &&
                     xaBeX64FrNTot(fr) <= 50L &&
                     run {
                         val fblks = xaAirFnBlocks(airFn)
-                        !(xaBeX64FnHasHandlerP(fblks, 0L, xaAirVNblks(fblks)) != null)
+                        !((xaBeX64FnHasHandlerP(fblks, 0L, xaAirVNblks(fblks))) != null)
                     }) {
                     xaBeX64EmitNilGcRange(xaListLen(xaBeX64FrSavedRoots(fr)), xaBeX64FrStageStart(fr), st1)
                 } else {
@@ -2785,8 +2785,8 @@ fun xaBeX64TryCmpSelect(ins0: Any?, ins1: Any?, ctx: Any?, st: Any?): Any? {
                     val opT = nth(1L, a1s)
                     val opF = nth(2L, a1s)
                     if (!(dg >= 0L &&
-                        xaBeX64SelArmOkP(opT, locMap, vmap, fr) != null &&
-                        xaBeX64SelArmOkP(opF, locMap, vmap, fr) != null)) {
+                        (xaBeX64SelArmOkP(opT, locMap, vmap, fr)) != null &&
+                        (xaBeX64SelArmOkP(opF, locMap, vmap, fr)) != null)) {
                         return null
                     } else {
                         val a0s = xaAirInstArgs(ins0)
@@ -2913,7 +2913,7 @@ private fun xaBeX64TryShlAddMem(insts: Any?, i: Any?, n: Any?, airFn: Any?, ctx:
                         val mem3 = run {
                             if ((i + 2L) < n &&
                                 xaBeX64UseCnt(useCntM, pname) == 1L &&
-                                xaBeX64SibRegsOkP(bg, ig) != null &&
+                                (xaBeX64SibRegsOkP(bg, ig)) != null &&
                                 (k == 3L || k == 2L)) {
                                 xaBeX64TrySibMemTail(insts, i + 2L, n, pname, bg, ig, k, airFn, ctx, st)
                             } else {
@@ -2945,10 +2945,10 @@ private fun xaBeX64TryShlAddMem(insts: Any?, i: Any?, n: Any?, airFn: Any?, ctx:
             val g0 = xaBeX64SelOpGpr(nth(0L, a0s), locMap, vmap, fr)
             val g1 = xaBeX64SelOpGpr(nth(1L, a0s), locMap, vmap, fr)
             if (!(xaBeX64UseCnt(useCntM, pname) == 1L &&
-                (xaBeX64SibRegsOkP(g0, g1) != null || xaBeX64SibRegsOkP(g1, g0) != null))) {
+                ((xaBeX64SibRegsOkP(g0, g1)) != null || (xaBeX64SibRegsOkP(g1, g0)) != null))) {
                 return null
             } else {
-                val swapP = !(xaBeX64SibRegsOkP(g0, g1) != null)
+                val swapP = !((xaBeX64SibRegsOkP(g0, g1)) != null)
                 val sb = if (swapP != null) g1 else g0
                 val si = if (swapP != null) g0 else g1
                 val mem2 = xaBeX64TrySibMemTail(insts, i + 1L, n, pname, sb, si, 0L, airFn, ctx, st)
@@ -3278,7 +3278,7 @@ fun xaBeX64LowerBlkInsts(insts: Any?, i: Any?, n: Any?, bstart: Any?, airFn: Any
         val c0 = if (oplen > 0L) charCodeAt(opstr, 0L) else 0L
         val c2 = if (oplen > 2L) charCodeAt(opstr, 2L) else 0L
         val rmw = xaBeX64RmwEntry(ctx, ins)
-        val hasNext = ((i + 1L) < n && !(xaBeX64RmwNearP(ctx, insts, i + 1L, i + 4L, n) != null))
+        val hasNext = ((i + 1L) < n && !((xaBeX64RmwNearP(ctx, insts, i + 1L, i + 4L, n)) != null))
         val ins1 = if (hasNext != null) xaAirVInstAt(insts, i + 1L) else null
         val vfused = if (hasNext != null && c0 == 118L) xaBeX64TryVloadWiden(ins, ins1, ctx, st) else null
         val rot = if (hasNext != null && c0 == 108L && c2 == 115L) xaBeX64TryRotate(insts, i, n, airFn, ctx, st) else null
@@ -3438,7 +3438,7 @@ fun xaBeX64BoolJoinInfo(blk: Any?, bid: Any?, useCntM: Any?): Any? {
     } else {
         val battrs = xaAirBlkAttrs(blk)
         if (pairp(battrs) &&
-            (xaAirVHasAttrP(battrs, "handler") != null || xaAirVHasAttrP(battrs, "loop-header") != null)) {
+            ((xaAirVHasAttrP(battrs, "handler")) != null || (xaAirVHasAttrP(battrs, "loop-header")) != null)) {
             return null
         } else {
             val params = xaAirBlkParams(blk)
@@ -3456,7 +3456,7 @@ fun xaBeX64BoolJoinInfo(blk: Any?, bid: Any?, useCntM: Any?): Any? {
                 val fbref = nth(2L, targs)
                 val insts = xaAirBlkInsts(blk)
                 val ni = xaAirVNinsts(insts)
-                if (xaAirVTypeIsP(pty, "val") != null ||
+                if ((xaAirVTypeIsP(pty, "val")) != null ||
                     !(xaAirVOpTag(tc) == "var") ||
                     !(xaBeX64UseCnt(useCntM, pname) == 1L) ||
                     xaAirVOpArg1(tbref) == bname ||
@@ -3500,7 +3500,7 @@ fun xaBeX64BoolJoinInfo(blk: Any?, bid: Any?, useCntM: Any?): Any? {
                                         return listOf(tbref, fbref)
                                     }
                                 }
-                                (xaAirVTypeIsP(pty, "b1") != null &&
+                                ((xaAirVTypeIsP(pty, "b1")) != null &&
                                     op0 == "l.and" &&
                                     run {
                                         val x0 = nth(0L, a0s)
@@ -3516,7 +3516,7 @@ fun xaBeX64BoolJoinInfo(blk: Any?, bid: Any?, useCntM: Any?): Any? {
                                     }) -> {
                                     return listOf(tbref, fbref)
                                 }
-                                (xaAirVTypeIsP(pty, "b1") != null && op0 == "l.zext") -> {
+                                ((xaAirVTypeIsP(pty, "b1")) != null && op0 == "l.zext") -> {
                                     val hasTy = (pairp(a0s) && xaAirVOpTag(a0s.first) == "imm-type")
                                     val s0 = if (hasTy != null) nth(1L, a0s) else a0s.first
                                     if (xaAirVOpTag(s0) == "var" && xaAirVOpArg1(s0) == pname) {
@@ -3636,17 +3636,17 @@ fun xaBeX64LowerBlksLoop(ord: Any?, airFn: Any?, ctx: Any?, st: Any?): Any? {
             (alignRecord == null &&
                 !(bid == 0L) &&
                 pairp(battrs) &&
-                xaAirVHasAttrP(battrs, "loop-header") != null))
+                (xaAirVHasAttrP(battrs, "loop-header")) != null))
         val stAl = if (lhAlignP != null) xaBeX64Emit(listOf(51L), st) else st
         val st0a = xaBeX64Emit(listOf(0L, blbl), stAl)
         val jbl = if (ctx.size > 12L && ctx[12] != null) ctx[12][bid] else null
         val st0 = if (jbl == null) st0a else xaBeX64Emit(listOf(0L, jbl), st0a)
-        val lhTickP = (xaCmodSandboxP(nth(2L, st0)) != null &&
+        val lhTickP = ((xaCmodSandboxP(nth(2L, st0))) != null &&
             pairp(battrs) &&
-            xaAirVHasAttrP(battrs, "loop-header") != null &&
-            !(xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard") != null))
+            (xaAirVHasAttrP(battrs, "loop-header")) != null &&
+            !((xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard")) != null))
         val st0b = if (lhTickP != null) xaBeX64EmitSbFuelLoop(xaBeX64FrFramelessP(ctx[4]), st0) else st0
-        val handlerP = (pairp(battrs) && xaAirVHasAttrP(battrs, "handler") != null)
+        val handlerP = (pairp(battrs) && (xaAirVHasAttrP(battrs, "handler")) != null)
         val st1 = if (handlerP != null) xaBeX64EmitHandlerEntry(blk, ctx, st0b) else st0b
         val insts = xaAirBlkInsts(blk)
         val ni = xaAirVNinsts(insts)
@@ -3717,7 +3717,7 @@ private fun xaBeX64NegErrStubP(blk: Any?): Any? {
         pairp(xaAirBlkParams(blk)) ||
         ni > 1L ||
         (pairp(attrs) &&
-            (xaAirVHasAttrP(attrs, "handler") != null || xaAirVHasAttrP(attrs, "loop-header") != null))) {
+            ((xaAirVHasAttrP(attrs, "handler")) != null || (xaAirVHasAttrP(attrs, "loop-header")) != null))) {
         return null
     } else {
         val cvar = run {
@@ -3790,8 +3790,8 @@ private fun xaBeX64NegErrStubP(blk: Any?): Any? {
 private fun xaBeX64BaseColdP(bid: Any?, blk: Any?, bjoinM: Any?): Any? {
     return (!(bid == 0L) &&
         ((pairp(xaAirBlkAttrs(blk)) &&
-                (xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != null ||
-                    xaAirVHasAttrP(xaAirBlkAttrs(blk), "pwf-cold") != null)) ||
+                ((xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != null ||
+                    (xaAirVHasAttrP(xaAirBlkAttrs(blk), "pwf-cold")) != null)) ||
             (bjoinM != null && bjoinM.containsKey(xaAirBlkName(blk))) ||
             xaBeX64NegErrStubP(blk) != null))
 }
@@ -3815,7 +3815,7 @@ private fun xaBeX64ColdOrdSeed(blks: Any?, i: Long, n: Long, bjoinM: Any?, m: An
             i + 1L,
             n,
             bjoinM,
-            if (xaBeX64BaseColdP(i, blk, bjoinM) != null) (m + (xaAirBlkName(blk) to true)) else m
+            if ((xaBeX64BaseColdP(i, blk, bjoinM)) != null) (m + (xaAirBlkName(blk) to true)) else m
         )
     }
 }
@@ -3859,8 +3859,8 @@ private fun xaBeX64ColdOrdGrow(blks: Any?, i: Long, n: Long, cm: Any?, out: Any?
             xaAirBlkParams(blk) == null &&
             xaAirVNinsts(xaAirBlkInsts(blk)) <= 4L &&
             !(pairp(attrs) &&
-                (xaAirVHasAttrP(attrs, "handler") != null || xaAirVHasAttrP(attrs, "loop-header") != null)) &&
-            xaBeX64TermAllColdP(xaAirBlkTerm(blk), cm) != null)
+                ((xaAirVHasAttrP(attrs, "handler")) != null || (xaAirVHasAttrP(attrs, "loop-header")) != null)) &&
+            (xaBeX64TermAllColdP(xaAirBlkTerm(blk), cm)) != null)
         return xaBeX64ColdOrdGrow(blks, i + 1L, n, cm, if (add != null) (out + (bn to true)) else out)
     }
 }
@@ -3952,8 +3952,8 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
             !numberp(op) -> {
                 return Pair("non-integer opcode at #" + idx.toString(), errs)
             }
-            (op < 0L || op > 248L || op == 146L || op == 147L || op == 149L || op == 182L) -> {
-                return Pair("opcode out of range 0..248 at #" + idx.toString(), errs)
+            (op < 0L || op > 260L || op == 146L || op == 147L || op == 149L || op == 182L) -> {
+                return Pair("opcode out of range 0..260 at #" + idx.toString(), errs)
             }
             op == 191L -> {
                 if (ins.second == null ||
@@ -3981,7 +3981,7 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             (op == 177L || op == 178L) -> {
-                if (xaBeX64ChkRegP(nth(1L, ins)) != null) {
+                if ((xaBeX64ChkRegP(nth(1L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid rdgsbase/wrgsbase reg at #" + idx.toString(), errs)
@@ -4002,30 +4002,30 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             (op == 5L || op == 6L) -> {
-                if (xaBeX64ChkCcP(nth(1L, ins)) != null && (nth(2L, ins)) != null) {
+                if ((xaBeX64ChkCcP(nth(1L, ins))) != null && (nth(2L, ins)) != null) {
                     return errs
                 } else {
                     return Pair("invalid jcc operand at #" + idx.toString(), errs)
                 }
             }
             op == 4L -> {
-                if (xaBeX64ChkRegP(nth(1L, ins)) != null && numberp(nth(2L, ins))) {
+                if ((xaBeX64ChkRegP(nth(1L, ins))) != null && numberp(nth(2L, ins))) {
                     return errs
                 } else {
                     return Pair("invalid mov-ri operand at #" + idx.toString(), errs)
                 }
             }
             (op == 10L || op == 11L || op == 12L || op == 13L || op == 31L || op == 32L || op == 33L) -> {
-                if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
+                if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
                     numberp(nth(2L, ins)) &&
-                    xaBeX64I32Fits(nth(2L, ins)) != null) {
+                    (xaBeX64I32Fits(nth(2L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid reg-imm32 operand at #" + idx.toString(), errs)
                 }
             }
             (op == 34L || op == 35L || op == 36L || op == 137L || op == 183L) -> {
-                if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
+                if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
                     numberp(nth(2L, ins)) &&
                     nth(2L, ins) >= 0L &&
                     nth(2L, ins) <= 63L) {
@@ -4035,14 +4035,14 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             (op == 15L || op == 16L || op == 180L) -> {
-                if (xaBeX64ChkRegP(nth(1L, ins)) != null && (nth(2L, ins)) != null) {
+                if ((xaBeX64ChkRegP(nth(1L, ins))) != null && (nth(2L, ins)) != null) {
                     return errs
                 } else {
                     return Pair("invalid rip load operand at #" + idx.toString(), errs)
                 }
             }
             op == 17L -> {
-                if ((nth(1L, ins)) != null && xaBeX64ChkRegP(nth(2L, ins)) != null) {
+                if ((nth(1L, ins)) != null && (xaBeX64ChkRegP(nth(2L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid rip store operand at #" + idx.toString(), errs)
@@ -4064,23 +4064,23 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 op == 138L ||
                 op == 207L ||
                 op == 238L) -> {
-                if (xaBeX64ChkRegP(nth(1L, ins)) != null) {
+                if ((xaBeX64ChkRegP(nth(1L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid unary/shift reg operand at #" + idx.toString(), errs)
                 }
             }
             op == 20L -> {
-                if (numberp(nth(1L, ins)) && xaBeX64I32Fits(nth(1L, ins)) != null) {
+                if (numberp(nth(1L, ins)) && (xaBeX64I32Fits(nth(1L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid push-i operand at #" + idx.toString(), errs)
                 }
             }
             op == 70L -> {
-                if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
+                if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
                     numberp(nth(2L, ins)) &&
-                    xaBeX64I32Fits(nth(2L, ins)) != null) {
+                    (xaBeX64I32Fits(nth(2L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid mov-rgs operand at #" + idx.toString(), errs)
@@ -4088,18 +4088,18 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
             }
             op == 71L -> {
                 if (numberp(nth(1L, ins)) &&
-                    xaBeX64I32Fits(nth(1L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(2L, ins)) != null) {
+                    (xaBeX64I32Fits(nth(1L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(2L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid mov-gsr operand at #" + idx.toString(), errs)
                 }
             }
             op == 77L -> {
-                if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(2L, ins)) != null &&
+                if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(2L, ins))) != null &&
                     numberp(nth(3L, ins)) &&
-                    xaBeX64I32Fits(nth(3L, ins)) != null) {
+                    (xaBeX64I32Fits(nth(3L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid imul-rri operand at #" + idx.toString(), errs)
@@ -4116,14 +4116,14 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
 fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
     when (op) {
         1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 78L, 189L, 79L, 80L, 82L, 83L, 84L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 93L, 94L, 99L, 100L, 101L, 102L, 116L, 117L, 118L, 119L, 132L, 133L, 139L, 163L, 152L, 153L, 154L, 156L, 158L, 159L, 160L, 240L, 241L, 242L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 173L, 179L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 214L -> {
-            if (xaBeX64ChkRegP(nth(1L, ins)) != null && xaBeX64ChkRegP(nth(2L, ins)) != null) {
+            if ((xaBeX64ChkRegP(nth(1L, ins))) != null && (xaBeX64ChkRegP(nth(2L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid reg operand at #" + idx.toString(), errs)
             }
         }
         235L, 236L -> {
-            if (xaProperListP(ins) != null && xaListLen(ins) == 2L && xaBeX64ChkRegP(nth(1L, ins)) != null) {
+            if (xaProperListP(ins) != null && xaListLen(ins) == 2L && (xaBeX64ChkRegP(nth(1L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid rdrand/rdseed operand at #" + idx.toString(), errs)
@@ -4149,12 +4149,12 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
                     }
                 } &&
                 !(f64p(nth(1L, ins))) &&
-                xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                (op == 220L || (!(f64p(nth(2L, ins))) && xaBeX64ChkRegP(nth(2L, ins)) != null)) &&
-                run {
+                (xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                (op == 220L || (!(f64p(nth(2L, ins))) && (xaBeX64ChkRegP(nth(2L, ins))) != null)) &&
+                (run {
                     when (op) {
                         215L, 216L -> {
-                            (!(f64p(nth(3L, ins))) && xaBeX64ChkRegP(nth(3L, ins)) != null)
+                            (!(f64p(nth(3L, ins))) && (xaBeX64ChkRegP(nth(3L, ins))) != null)
                         }
                         220L, 221L, 223L -> {
                             val imm = nth(if (op == 220L) 2L else 3L, ins)
@@ -4167,16 +4167,17 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
                             true
                         }
                     }
-                } != null) {
+                }) != null) {
                 return errs
             } else {
                 return Pair("invalid FMA/dot/FP16 operand at #" + idx.toString(), errs)
             }
         }
         155L, 157L, 239L -> {
-            if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                xaBeX64ChkRegP(nth(2L, ins)) != null &&
+            if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(2L, ins))) != null &&
                 numberp(nth(3L, ins)) &&
+                !(f64p(nth(3L, ins))) &&
                 nth(3L, ins) >= 0L &&
                 nth(3L, ins) <= 255L) {
                 return errs
@@ -4185,8 +4186,8 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
             }
         }
         2L, 14L, 38L, 81L, 95L, 97L, 114L, 135L, 143L, 245L, 106L, 111L, 121L, 126L, 127L, 134L, 171L -> {
-            if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                xaBeX64ChkRegP(nth(2L, ins)) != null &&
+            if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(2L, ins))) != null &&
                 numberp(nth(3L, ins))) {
                 return errs
             } else {
@@ -4194,34 +4195,34 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
             }
         }
         3L, 39L, 72L, 73L, 74L, 96L, 98L, 115L, 136L, 144L, 107L, 122L, 128L, 151L -> {
-            if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
+            if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
                 numberp(nth(2L, ins)) &&
-                xaBeX64ChkRegP(nth(3L, ins)) != null) {
+                (xaBeX64ChkRegP(nth(3L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid mem store operand at #" + idx.toString(), errs)
             }
         }
         140L -> {
-            if (xaBeX64ChkCcP(nth(1L, ins)) != null && xaBeX64ChkRegP(nth(2L, ins)) != null) {
+            if ((xaBeX64ChkCcP(nth(1L, ins))) != null && (xaBeX64ChkRegP(nth(2L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid setcc operand at #" + idx.toString(), errs)
             }
         }
         141L -> {
-            if (xaBeX64ChkRegP(nth(1L, ins)) != null) {
+            if ((xaBeX64ChkRegP(nth(1L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid movzx-rb operand at #" + idx.toString(), errs)
             }
         }
         142L -> {
-            if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
+            if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
                 numberp(nth(2L, ins)) &&
-                xaBeX64I32Fits(nth(2L, ins)) != null &&
+                (xaBeX64I32Fits(nth(2L, ins))) != null &&
                 numberp(nth(3L, ins)) &&
-                xaBeX64I32Fits(nth(3L, ins)) != null) {
+                (xaBeX64I32Fits(nth(3L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid mov-mi64 operand at #" + idx.toString(), errs)
@@ -4231,8 +4232,8 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
             val wty = nth(1L, ins)
             if (numberp(wty) &&
                 (wty == 8L || wty == 16L || wty == 32L) &&
-                xaBeX64ChkRegP(nth(2L, ins)) != null &&
-                xaBeX64ChkRegP(nth(3L, ins)) != null) {
+                (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(3L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid movsx-rr operand at #" + idx.toString(), errs)
@@ -4242,9 +4243,9 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
             val sc = nth(4L, ins)
             val dp = nth(5L, ins)
             when {
-                !(xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(2L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(3L, ins)) != null) -> {
+                !((xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(3L, ins))) != null) -> {
                     return Pair("invalid lea-sib reg at #" + idx.toString(), errs)
                 }
                 nth(3L, ins) == 4L -> {
@@ -4260,9 +4261,9 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
         }
         150L -> {
             if (numberp(nth(1L, ins)) &&
-                xaBeX64I32Fits(nth(1L, ins)) != null &&
+                (xaBeX64I32Fits(nth(1L, ins))) != null &&
                 numberp(nth(2L, ins)) &&
-                xaBeX64I32Fits(nth(2L, ins)) != null) {
+                (xaBeX64I32Fits(nth(2L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid mov-gsi64 operand at #" + idx.toString(), errs)
@@ -4272,9 +4273,9 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
             val idxR = if (op == 41L || op == 43L || op == 45L || op == 188L || op == 248L) nth(2L, ins) else nth(3L, ins)
             val t4 = ins.second.second.second.second
             when {
-                !(xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(2L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(3L, ins)) != null) -> {
+                !((xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(3L, ins))) != null) -> {
                     return Pair("invalid SIB reg at #" + idx.toString(), errs)
                 }
                 idxR == 4L -> {
@@ -4291,11 +4292,11 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
         196L, 197L -> {
             when {
                 !(xaListLen(ins) == 6L &&
-                    xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(2L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(3L, ins)) != null &&
+                    (xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(3L, ins))) != null &&
                     numberp(nth(4L, ins)) &&
-                    xaBeX64I32Fits(nth(4L, ins)) != null &&
+                    (xaBeX64I32Fits(nth(4L, ins))) != null &&
                     numberp(nth(5L, ins)) &&
                     !(f64p(nth(5L, ins))) &&
                     nth(5L, ins) >= 0L &&
@@ -4313,11 +4314,11 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
         210L, 211L -> {
             when {
                 !(xaListLen(ins) == 7L &&
-                    xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(2L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(3L, ins)) != null &&
+                    (xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(3L, ins))) != null &&
                     numberp(nth(4L, ins)) &&
-                    xaBeX64I32Fits(nth(4L, ins)) != null &&
+                    (xaBeX64I32Fits(nth(4L, ins))) != null &&
                     numberp(nth(5L, ins)) &&
                     !(f64p(nth(5L, ins))) &&
                     nth(5L, ins) >= 0L &&
@@ -4339,12 +4340,12 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
         190L -> {
             when {
                 !(xaListLen(ins) == 6L &&
-                    xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(2L, ins)) != null &&
-                    xaBeX64ChkRegP(nth(3L, ins)) != null &&
+                    (xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                    (xaBeX64ChkRegP(nth(3L, ins))) != null &&
                     numberp(nth(4L, ins)) &&
-                    xaBeX64I32Fits(nth(4L, ins)) != null &&
-                    xaBeX64RmwAluP(nth(5L, ins)) != null) -> {
+                    (xaBeX64I32Fits(nth(4L, ins))) != null &&
+                    (xaBeX64RmwAluP(nth(5L, ins))) != null) -> {
                     return Pair("invalid SIB read-modify-write operand at #" + idx.toString(), errs)
                 }
                 nth(2L, ins) == 4L -> {
@@ -4356,17 +4357,24 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
             }
         }
         108L, 109L, 110L, 113L, 123L, 124L, 125L, 129L, 130L, 131L, 161L, 162L, 172L, 174L, 175L, 176L, 212L, 213L -> {
-            if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                xaBeX64ChkRegP(nth(2L, ins)) != null &&
-                xaBeX64ChkRegP(nth(3L, ins)) != null) {
+            if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(3L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid 3-reg AVX operand at #" + idx.toString(), errs)
             }
         }
+        249L, 250L, 251L, 252L, 253L, 254L, 255L, 256L, 257L, 258L, 259L, 260L -> {
+            if ((xaBeX64ChkAvx2IntOk(op, ins)) != null) {
+                return errs
+            } else {
+                return Pair("invalid AVX2 int operand at #" + idx.toString(), errs)
+            }
+        }
         112L -> {
-            if (xaBeX64ChkRegP(nth(1L, ins)) != null &&
-                xaBeX64ChkRegP(nth(2L, ins)) != null &&
+            if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(2L, ins))) != null &&
                 numberp(nth(3L, ins))) {
                 return errs
             } else {
@@ -4374,9 +4382,9 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
             }
         }
         76L -> {
-            if (xaBeX64ChkCcP(nth(1L, ins)) != null &&
-                xaBeX64ChkRegP(nth(2L, ins)) != null &&
-                xaBeX64ChkRegP(nth(3L, ins)) != null) {
+            if ((xaBeX64ChkCcP(nth(1L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(3L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid cmovcc at #" + idx.toString(), errs)
@@ -4449,7 +4457,7 @@ fun xaBeX64ChkGuardAtP(xs: Any?, minFrame: Any?): Any? {
                 (nth(2L, xs)).first == 5L &&
                 nth(1L, nth(2L, xs)) == "e" &&
                 pairp(xs.second.second.second) &&
-                run {
+                (run {
                     val lok = nth(2L, nth(2L, xs))
                     val r3 = xs.second.second.second
                     ((r3.first == listOf(7L, "rt_sb_stack_err") &&
@@ -4470,7 +4478,7 @@ fun xaBeX64ChkGuardAtP(xs: Any?, minFrame: Any?): Any? {
                             nth(2L, r3) == listOf(22L, 4L, 11L) &&
                             nth(3L, r3) == listOf(5L, "be", "rt_sb_stack_err") &&
                             nth(4L, r3) == listOf(0L, lok)))
-                } != null)))
+                }) != null)))
 }
 
 // Single-pass IR scanner verifying per-instruction syntax, stack guard presence, frame prologue,
@@ -4482,7 +4490,7 @@ fun xaBeX64ChkScanLoop(xs: Any?, idx: Any?, hasGuard: Any?, hasPushRbp: Any?, ha
         val ins = xs.first
         val op = if (pairp(ins)) ins.first else -1L
         val e1 = xaBeX64ChkOneInst(ins, idx, errs)
-        val hg1 = (hasGuard != null || xaBeX64ChkGuardAtP(xs, minFrame) != null)
+        val hg1 = (hasGuard != null || (xaBeX64ChkGuardAtP(xs, minFrame)) != null)
         val hpr = (hasPushRbp != null || ins == listOf(18L, 5L))
         val hmr = (hasMovRbp != null || ins == listOf(1L, 5L, 4L))
         val unr = (usesNegRbp != null || xaBeX64ChkNegRbpP(ins) != null)
@@ -4640,7 +4648,7 @@ private fun xaBeX64UpDeadRbpStP(off: Any?, xs: Any?, fuel: Long): Any? {
                 !(nth(2L, x) == 4L)) -> {
                 return xaBeX64UpDeadRbpStP(off, xs.second, fuel - 1L)
             }
-            run {
+            (run {
                 when (op) {
                     1L, 4L, 15L, 16L, 56L, 70L, 163L, 11L, 12L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 61L, 62L, 69L, 77L, 78L, 137L, 138L, 139L, 141L, 183L, 189L, 207L -> {
                         (!(nth(1L, x) == 4L) && !(nth(1L, x) == 5L))
@@ -4663,7 +4671,7 @@ private fun xaBeX64UpDeadRbpStP(off: Any?, xs: Any?, fuel: Long): Any? {
                         null
                     }
                 }
-            } != null -> {
+            }) != null -> {
                 return xaBeX64UpDeadRbpStP(off, xs.second, fuel - 1L)
             }
             else -> {
@@ -4878,10 +4886,10 @@ private fun xaBeX64UpWalk(xs: Any?, smin: Any?, ks: Any?, sm: Any?, acc: Any?): 
             (smin < 0L &&
                 (op == 142L || op == 3L) &&
                 nth(1L, ins) == 5L &&
-                run {
+                (run {
                     val off = nth(2L, ins)
-                    (off < -8L && off >= smin && (off and 7L) == 0L && xaBeX64UpDeadRbpStP(off, r1, 16L) != null)
-                } != null) -> {
+                    (off < -8L && off >= smin && (off and 7L) == 0L && (xaBeX64UpDeadRbpStP(off, r1, 16L)) != null)
+                }) != null) -> {
                 return xaBeX64UpWalk(
                     r1,
                     smin,
@@ -4954,10 +4962,10 @@ private fun xaBeX64UpWalk(xs: Any?, smin: Any?, ks: Any?, sm: Any?, acc: Any?): 
                 return xaBeX64UpWalk(r1.second, smin, ks, sm1, Pair(m2, Pair(ins, acc)))
             }
             ((op == 5L || op == 6L) &&
-                xaBeX64InvertibleCcP(nth(1L, ins)) != null &&
+                (xaBeX64InvertibleCcP(nth(1L, ins))) != null &&
                 pairp(r1) &&
                 r1.first.first == 7L &&
-                xaBeX64PeepLocalLblP(nth(1L, r1.first)) != null &&
+                (xaBeX64PeepLocalLblP(nth(1L, r1.first))) != null &&
                 pairp(r1.second) &&
                 cadr(r1).first == 0L &&
                 nth(1L, cadr(r1)) == nth(2L, ins)) -> {
@@ -4975,7 +4983,7 @@ private fun xaBeX64UpWalk(xs: Any?, smin: Any?, ks: Any?, sm: Any?, acc: Any?): 
             (pairp(r1) &&
                 pairp(r1.second) &&
                 (cadr(r1).first == 5L || cadr(r1).first == 6L) &&
-                xaBeX64UpCmpIndepP(ins, r1.first) != null) -> {
+                (xaBeX64UpCmpIndepP(ins, r1.first)) != null) -> {
                 val ks1 = xaBeX64UpNextKs(r1.first, r1.first.first, smin, ks, acc)
                 val sm1 = xaBeX64UpNextSm(r1.first, r1.first.first, smin, sm)
                 return xaBeX64UpWalk(r1.second.second, smin, ks1, sm1, Pair(cadr(r1), Pair(ins, Pair(r1.first, acc))))
@@ -5075,7 +5083,7 @@ private fun xaBeX64OvfMatch(r: Any?, a: Any?, xs: Any?, ltM: Any?, callArityM: A
                 nth(1L, ins) == r &&
                 pairp(r1) &&
                 pairp(r1.second) &&
-                run {
+                (run {
                     val b = nth(2L, ins)
                     val jo = r1.first
                     val mv = cadr(r1)
@@ -5088,15 +5096,15 @@ private fun xaBeX64OvfMatch(r: Any?, a: Any?, xs: Any?, ltM: Any?, callArityM: A
                         ltM.containsKey(nth(2L, jo)) &&
                         mv.first == 1L &&
                         nth(2L, mv) == r &&
-                        run {
+                        (run {
                             val dst = nth(1L, mv)
                             val lslow = nth(2L, jo)
                             ((dst == a || (op == 23L && dst == b)) &&
-                                xaBeX64OvfDeadP(r, ltM[lslow], ltM, callArityM, retMask, 16L) != null &&
-                                xaBeX64PpFlagsDeadP(ltM[lslow], 16L) != null &&
-                                xaBeX64OvfDeadP(r, r1.second.second, ltM, callArityM, retMask, 16L) != null)
-                        } != null)
-                } != null) -> {
+                                (xaBeX64OvfDeadP(r, ltM[lslow], ltM, callArityM, retMask, 16L)) != null &&
+                                (xaBeX64PpFlagsDeadP(ltM[lslow], 16L)) != null &&
+                                (xaBeX64OvfDeadP(r, r1.second.second, ltM, callArityM, retMask, 16L)) != null)
+                        }) != null)
+                }) != null) -> {
                 val b = nth(2L, ins)
                 val jo = r1.first
                 val dst = nth(1L, cadr(r1))
@@ -5114,7 +5122,7 @@ private fun xaBeX64OvfMatch(r: Any?, a: Any?, xs: Any?, ltM: Any?, callArityM: A
             }
             ((op == 5L || op == 6L) &&
                 ltM.containsKey(nth(2L, ins)) &&
-                xaBeX64OvfDeadP(r, ltM[nth(2L, ins)], ltM, callArityM, retMask, 16L) != null) -> {
+                (xaBeX64OvfDeadP(r, ltM[nth(2L, ins)], ltM, callArityM, retMask, 16L)) != null) -> {
                 return xaBeX64OvfMatch(r, a, r1, ltM, callArityM, retMask, fuel - 1L, Pair(ins, mid))
             }
             (((op == 1L ||
@@ -5251,14 +5259,14 @@ fun xaBeX64UarchPost(ir: Any?, fr: Any?, hasFpGetP: Any?): Any? {
                 hasFpGetP != null -> {
                     0L
                 }
-                !(xaBeX64UpEscRbpP(ir, 0L) != null) -> {
+                !((xaBeX64UpEscRbpP(ir, 0L)) != null) -> {
                     if (alP != null) {
                         xaBeX64FrTmp3(fr)
                     } else {
                         -1000000000L
                     }
                 }
-                (escLim < 0L && !(xaBeX64UpEscRbpP(ir, escLim) != null)) -> {
+                (escLim < 0L && !((xaBeX64UpEscRbpP(ir, escLim)) != null)) -> {
                     escLim
                 }
                 else -> {

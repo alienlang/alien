@@ -235,8 +235,9 @@ xaf_t15_xform_where_hdr(HdrNd, Bound) ->
     case (not ((al_at(HdrNd, 0) =:= list) andalso al_pairp(al_at(HdrNd, 1)))) of
         true -> {values, nil, HdrNd};
         false ->
-            {values, _Pre, WIt, Ctrs} = xaf_t15_split_where(al_at(HdrNd, 1), nil),
-            case ((not (WIt =:= nil orelse WIt =:= [])) andalso
+            {values, Pre, WIt, Ctrs} = xaf_t15_split_where(al_at(HdrNd, 1), nil),
+            case ((is_list(Pre) andalso Pre =/= []) andalso
+                (not (WIt =:= nil orelse WIt =:= [])) andalso
                 (is_list(Ctrs) andalso Ctrs =/= []) andalso
                 (al_truthy(xaf_node_over_col_p(HdrNd, maps:get("__xaf_src__", Bound, nil), 80)) orelse
                     al_truthy(xaf_t18b_trait_hdr_change_p(Ctrs, Bound)))) of
@@ -322,10 +323,16 @@ xaf_t15_emit_where_hdr(Src, Nd, Col) ->
         false -> case ((not (Inl =:= nil orelse Inl =:= [])) andalso (((Col + 1) + al_len(Inl)) =< 80)) of
             true -> ("(" ++ al_sub(Inl, 1, al_len(Inl)) ++ ")");
             false -> {values, Pre, WIt, Ctrs} = xaf_t15_split_where(Items, nil),
-            PreInl = xaf_emit_inline_args(Src, Pre, al_wrap((Col + 1)), nil),
-            PreS = case (not (PreInl =:= nil orelse PreInl =:= [])) of
-                true -> al_sub(PreInl, 1, al_len(PreInl));
-                false -> xaf_emit_lines_loop(Src, Pre, al_wrap((Col + 2)), nil)
+            PreInl = case (Pre =:= nil orelse Pre =:= []) of
+                true -> nil;
+                false -> xaf_emit_inline_args(Src, Pre, al_wrap((Col + 1)), nil)
+            end,
+            PreS = case (Pre =:= nil orelse Pre =:= []) of
+                true -> "";
+                false -> case ((not (PreInl =:= nil orelse PreInl =:= [])) andalso (al_len(PreInl) > 0)) of
+                    true -> al_sub(PreInl, 1, al_len(PreInl));
+                    false -> xaf_emit_lines_loop(Src, Pre, al_wrap((Col + 2)), nil)
+                end
             end,
             WS = xaf_emit_item_body(Src, WIt, al_wrap((Col + 2))),
             C0 = al_car(Ctrs),
@@ -382,6 +389,11 @@ xaf_st_t15_traits() ->
             "t15-where-long-wraps-under-first",
             ("(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n" ++ "  (convert (convert x)))\n"),
             ("(def (transform-seq-values a b c :where (Convert a b)\n" ++ "                                        (Convert b c)\n" ++ "                                        (Show a)\n" ++ "                                        (Show c))\n" ++ "  ((x a)) -> c\n" ++ "  (convert (convert x)))\n"),
+            All
+        ),
+        xaf_st_unchanged(
+            "t15-where-empty-prefix-malformed-no-corrupt",
+            "(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n",
             All
         ),
         xaf_st_unchanged(

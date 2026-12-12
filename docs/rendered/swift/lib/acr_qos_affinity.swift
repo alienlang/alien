@@ -45,7 +45,7 @@ enum AcrQosAffinity {
             return nil
         } else {
             let e = qosNulAt(env, i, n)
-            if stringEqAt(env, i, pfx) != nil {
+            if (stringEqAt(env, i, pfx)) != nil {
                 return sub(env, i + Int64(pfx.count), e)
             } else {
                 return qosEnvironScan(env, pfx, e + 1, n)
@@ -241,7 +241,7 @@ enum AcrQosAffinity {
     /// Value of a `Key:\tvalue` line in a /proc status image, or nil when the key is absent.
     private static func qosStatusField(_ text: String, _ key: String) -> String? {
         let pfx = key + ":"
-        let p0 = (stringEqAt(text, 0, pfx) != nil ? 0 : stringFind(text, "\n" + pfx, 0))
+        let p0 = ((stringEqAt(text, 0, pfx)) != nil ? 0 : stringFind(text, "\n" + pfx, 0))
         let start = ({
             if p0 < 0 {
                 return -1

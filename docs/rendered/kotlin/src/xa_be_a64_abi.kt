@@ -1248,7 +1248,7 @@ fun xaBeA64FnHasAnyCallP(blks: Any?, i: Any?, n: Any?): Any? {
         val ni = xaAirVNinsts(insts)
         val term = xaAirBlkTerm(blk)
         val tmOp = if (term == null) "" else xaAirTermOp(term).toString()
-        if (xaBeA64InstsHaveCallP(insts, 0L, ni) != null ||
+        if ((xaBeA64InstsHaveCallP(insts, 0L, ni)) != null ||
             tmOp == "tailcall.clo" ||
             tmOp == "tailcall.rt" ||
             tmOp == "h.catch-ret" ||
@@ -1283,7 +1283,7 @@ fun xaBeA64BlksHaveRawExtP(blks: Any?, i: Any?, n: Any?): Any? {
         return null
     } else {
         val insts = xaAirBlkInsts(xaAirVBlkAt(blks, i))
-        if (xaBeA64BlkHasRawExtP(insts, 0L, xaAirVNinsts(insts)) != null) {
+        if ((xaBeA64BlkHasRawExtP(insts, 0L, xaAirVNinsts(insts))) != null) {
             return true
         } else {
             return xaBeA64BlksHaveRawExtP(blks, i + 1L, n)
@@ -1295,12 +1295,12 @@ fun xaBeA64BlksHaveRawExtP(blks: Any?, i: Any?, n: Any?): Any? {
 // so `ret` must never touch `[x28 + 224]`.
 fun xaBeA64FnNoTcP(airFn: Any?): Any? {
     val fattrs = xaAirFnAttrs(airFn)
-    return (xaAirVHasAttrP(fattrs, "no-tc") != null ||
-        (xaAirVHasAttrP(fattrs, "noguard") != null &&
-            run {
+    return ((xaAirVHasAttrP(fattrs, "no-tc")) != null ||
+        ((xaAirVHasAttrP(fattrs, "noguard")) != null &&
+            (run {
                 val blks = xaAirFnBlocks(airFn)
                 xaBeA64BlksHaveRawExtP(blks, 0L, xaAirVNblks(blks))
-            } != null))
+            }) != null))
 }
 
 // Check whether a block contains any call, allocation, write barrier, arena, catch, or memset op.
@@ -1461,7 +1461,7 @@ fun xaBeA64ParcopiesNeedTmpP(pcs: Any?): Any? {
         pcs == null -> {
             return null
         }
-        xaBeA64MovsNeedTmpP(nth(2L, pcs.first)) != null -> {
+        (xaBeA64MovsNeedTmpP(nth(2L, pcs.first))) != null -> {
             return true
         }
         else -> {
@@ -1496,7 +1496,7 @@ fun xaBeA64FnUsesTmpP(blks: Any?, i: Any?, n: Any?, valtbl: Any?): Any? {
         return null
     } else {
         val blk = xaAirVBlkAt(blks, i)
-        if (xaBeA64TermMayUseTmpP(xaAirBlkTerm(blk), valtbl) != null) {
+        if ((xaBeA64TermMayUseTmpP(xaAirBlkTerm(blk), valtbl)) != null) {
             return true
         } else {
             return xaBeA64FnUsesTmpP(blks, i + 1L, n, valtbl)
@@ -1724,7 +1724,7 @@ fun xaBeA64BuildFrameWithScan(airFn: Any?, mfn: Any?, raRes: Any?, vrepM: Any?, 
         !(hasAlloca != null))
     val framelessP = (canFramelessBase != null &&
         !(xaBeA64ParcopiesNeedTmpP(xaAirRaResParcopies(raRes)) != null) &&
-        !(xaBeA64FnUsesTmpP(blks, 0L, nb, xaAirFnValtbl(airFn)) != null))
+        !((xaBeA64FnUsesTmpP(blks, 0L, nb, xaAirFnValtbl(airFn))) != null))
     val rsplit = if (hasRaw != null) xaBeA64SplitRawSlots(0L, maxRawIdx, simdM, null, null) else Pair(null, null)
     val s16 = rsplit.first
     val s8 = rsplit.second
@@ -1994,7 +1994,7 @@ fun xaBeA64PickTempLoop(cands: XaBeA64I64List, forbid: XaBeA64I64List): Long {
         cands == null -> {
             return 8L
         }
-        xaBeA64InListP(cands.first, forbid) != null -> {
+        (xaBeA64InListP(cands.first, forbid)) != null -> {
             return xaBeA64PickTempLoop(cands.second, forbid)
         }
         else -> {
@@ -2061,7 +2061,7 @@ fun xaBeA64StoreGpr(xloc: Any?, reg: Any?, st: Any?): Any? {
             }
         }
         (tag == "mem" || tag == "mem-simd" || tag == "mem-16tmp") -> {
-            if (reg == 17L && !(xaBeA64OffDirectP(`val`, 8L) != null)) {
+            if (reg == 17L && !((xaBeA64OffDirectP(`val`, 8L)) != null)) {
                 val __th_1 = st
                 val __th_2 = xaBeA64Emit(listOf("sub-i", 31L, 31L, 16L), __th_1)
                 val __th_3 = xaBeA64Emit(listOf("str-x", 16L, 31L, 0L), __th_2)
@@ -2194,7 +2194,7 @@ fun xaBeA64MovXloc(dstXloc: Any?, srcXloc: Any?, fr: Any?, st: Any?): Any? {
                 return xaBeA64StoreFpr(dstXloc, sv, fr, st)
             }
             ((dt == "mem-simd" || dt == "mem-16tmp") && (sT == "mem-simd" || sT == "mem-16tmp")) -> {
-                if (xaBeA64OffDirectP(sv, 16L) != null && xaBeA64OffDirectP(dv, 16L) != null) {
+                if ((xaBeA64OffDirectP(sv, 16L)) != null && (xaBeA64OffDirectP(dv, 16L)) != null) {
                     val __th_1 = st
                     val __th_2 = xaBeA64EmitLoadOff("q", 30L, 29L, sv, 17L, __th_1)
                     return xaBeA64EmitStoreOff("q", 30L, 29L, dv, 17L, __th_2)
@@ -2210,7 +2210,7 @@ fun xaBeA64MovXloc(dstXloc: Any?, srcXloc: Any?, fr: Any?, st: Any?): Any? {
             }
             else -> {
                 val st1 = xaBeA64EmitLoadOff("x", 17L, 29L, sv, 17L, st)
-                if (xaBeA64OffDirectP(dv, 8L) != null) {
+                if ((xaBeA64OffDirectP(dv, 8L)) != null) {
                     return xaBeA64EmitStoreOff("x", 17L, 29L, dv, 17L, st1)
                 } else {
                     val __th_1 = st1
@@ -2758,7 +2758,7 @@ fun xaBeA64MirAddUsesNofixed(rawArgs: Any?, vmap: Any?, vrepM: Any?, acc: Any?):
                 if (vid == null) {
                     return xaBeA64MirAddUsesNofixed(rawArgs.second, vmap, vrepM, acc)
                 } else {
-                    val con = if (xaBeA64RepFpSimdP(xaAirRaVrepGet(vrepM, vid)) != null) "fp" else "any"
+                    val con = if ((xaBeA64RepFpSimdP(xaAirRaVrepGet(vrepM, vid))) != null) "fp" else "any"
                     return xaBeA64MirAddUsesNofixed(rawArgs.second, vmap, vrepM, Pair(xaAirRaMkUse(vid, con), acc))
                 }
             }
@@ -2780,7 +2780,7 @@ fun xaBeA64MirAddUsesRaw(rawArgs: Any?, rawIdx: Any?, vmap: Any?, vrepM: Any?, u
             if (vid == null) {
                 return xaBeA64MirAddUsesRaw(rawArgs.second, rawIdx + 1L, vmap, vrepM, ucfg, gidx, fidx, fixedSeen, acc)
             } else {
-                val fpOrSimd = (vrepM != null && xaBeA64RepFpSimdP(xaAirRaVrepGet(vrepM, vid)) != null)
+                val fpOrSimd = (vrepM != null && (xaBeA64RepFpSimdP(xaAirRaVrepGet(vrepM, vid))) != null)
                 val ukind = nth(0L, ucfg)
                 val targs = nth(1L, ucfg)
                 val tfp = nth(2L, ucfg)
@@ -2791,7 +2791,7 @@ fun xaBeA64MirAddUsesRaw(rawArgs: Any?, rawIdx: Any?, vmap: Any?, vrepM: Any?, u
                         fixedCallP != null -> {
                             when {
                                 fpOrSimd != null -> {
-                                    if (if (nth(6L, ucfg) != null) xaAirIntFpRetRegP(nth(5L, ucfg), fidx) else xaAirIntFpArgRegP(nth(5L, ucfg), fidx) != null) {
+                                    if ((if ((nth(6L, ucfg)) != null) xaAirIntFpRetRegP(nth(5L, ucfg), fidx) else xaAirIntFpArgRegP(nth(5L, ucfg), fidx)) != null) {
                                         listOf("fixed", nth(fidx, tfp))
                                     } else {
                                         "fp"
@@ -2848,7 +2848,7 @@ fun xaBeA64MirBuildDefsLoop(dvids: Any?, idx: Any?, vrepM: Any?, sysP: Any?, tre
         return reverse(acc)
     } else {
         val vid = dvids.first
-        val fpOrSimd = (vrepM != null && xaBeA64RepFpSimdP(xaAirRaVrepGet(vrepM, vid)) != null)
+        val fpOrSimd = (vrepM != null && (xaBeA64RepFpSimdP(xaAirRaVrepGet(vrepM, vid))) != null)
         val con = run {
             when {
                 (idx == 0L && sysP != null) -> {
@@ -2857,7 +2857,7 @@ fun xaBeA64MirBuildDefsLoop(dvids: Any?, idx: Any?, vrepM: Any?, sysP: Any?, tre
                 callOrRet != null -> {
                     when {
                         fpOrSimd != null -> {
-                            if (xaAirIntFpRetRegP(lay, fidx) != null) {
+                            if ((xaAirIntFpRetRegP(lay, fidx)) != null) {
                                 listOf("fixed", nth(fidx, tfp))
                             } else {
                                 "fp"
@@ -3240,8 +3240,8 @@ private fun xaBeA64MirBlocksLoopCs(blocks: Any?, i: Any?, n: Any?, bmap: Any?, b
         val blk = xaAirVBlkAt(blocks, i)
         val bname = xaAirBlkName(blk)
         val battrs = xaAirBlkAttrs(blk)
-        val coldP = (pairp(battrs) && xaAirVHasAttrP(battrs, "cold") != null)
-        val handlerP = (pairp(battrs) && xaAirVHasAttrP(battrs, "handler") != null)
+        val coldP = (pairp(battrs) && (xaAirVHasAttrP(battrs, "cold")) != null)
+        val handlerP = (pairp(battrs) && (xaAirVHasAttrP(battrs, "handler")) != null)
         val params = bpvids[i.toInt()]
         val insts = xaAirBlkInsts(blk)
         val ni = xaAirVNinsts(insts)
@@ -3326,7 +3326,7 @@ fun xaBeA64AnyHandlerBlkP(blocks: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return null
         }
-        xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blocks, i)), "handler") != null -> {
+        (xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blocks, i)), "handler")) != null -> {
             return true
         }
         else -> {
@@ -3490,14 +3490,14 @@ private fun xaBeA64MirScanInst(ins: Any?, op: Any?, c0: Any?, valtbl: Any?, fnLb
                     return listOf(nth(0L, sc), true, nth(2L, sc), xaBeA64CallUsePut(nth(3L, sc), "rt_rem_slot", 3L))
                 }
                 (c2 == 109L && op == "l.memset") -> {
-                    if (nth(1L, sc) != null) {
+                    if ((nth(1L, sc)) != null) {
                         return sc
                     } else {
                         return listOf(nth(0L, sc), true, nth(2L, sc), nth(3L, sc))
                     }
                 }
                 (c2 == 102L && op == "l.fp.get") -> {
-                    if (nth(2L, sc) != null) {
+                    if ((nth(2L, sc)) != null) {
                         return sc
                     } else {
                         return listOf(nth(0L, sc), nth(1L, sc), true, nth(3L, sc))
@@ -3521,7 +3521,7 @@ private fun xaBeA64MirScanInst(ins: Any?, op: Any?, c0: Any?, valtbl: Any?, fnLb
                     )
                 }
                 (op == "call.ext" || op == "call.ext.raw") -> {
-                    if (nth(1L, sc) != null) {
+                    if ((nth(1L, sc)) != null) {
                         return sc
                     } else {
                         return listOf(nth(0L, sc), true, nth(2L, sc), nth(3L, sc))
@@ -3601,7 +3601,7 @@ private fun xaBeA64MirScanInst(ins: Any?, op: Any?, c0: Any?, valtbl: Any?, fnLb
                     }
                 }
                 op == "h.catch.enter" -> {
-                    if (nth(1L, sc) != null) {
+                    if ((nth(1L, sc)) != null) {
                         return sc
                     } else {
                         return listOf(nth(0L, sc), true, nth(2L, sc), nth(3L, sc))
@@ -3689,8 +3689,8 @@ private fun xaBeA64MirBlocksLoopScan(i: Any?, n: Any?, menv: Any?, blkAcc: Any?,
         val blk = xaAirVBlkAt(blocks, i)
         val bname = xaAirBlkName(blk)
         val battrs = xaAirBlkAttrs(blk)
-        val coldP = (pairp(battrs) && xaAirVHasAttrP(battrs, "cold") != null)
-        val handlerP = (pairp(battrs) && xaAirVHasAttrP(battrs, "handler") != null)
+        val coldP = (pairp(battrs) && (xaAirVHasAttrP(battrs, "cold")) != null)
+        val handlerP = (pairp(battrs) && (xaAirVHasAttrP(battrs, "handler")) != null)
         val params = bpvids[i.toInt()]
         val insts = xaAirBlkInsts(blk)
         val ni = xaAirVNinsts(insts)
@@ -3844,7 +3844,7 @@ fun xaBeA64BuildMirWithScanNhrCsp(airFn: Any?, target: Any?, fnLblMap: Any?, nhr
     val bmap = xaAirRaBridgeBlkMapLoop(blocks, 0L, nblks, emptyMap())
     val bpvids = xaAirRaBridgeBlkParamVidsLoop(blocks, 0L, nblks, vmap, null)
     val abnEdgesM = run {
-        if (nblks == 0L || !(xaBeA64AnyHandlerBlkP(blocks, 0L, nblks) != null)) {
+        if (nblks == 0L || !((xaBeA64AnyHandlerBlkP(blocks, 0L, nblks)) != null)) {
             emptyMap()
         } else {
             xaAirRaBridgeCatchWl(
@@ -3858,7 +3858,7 @@ fun xaBeA64BuildMirWithScanNhrCsp(airFn: Any?, target: Any?, fnLblMap: Any?, nhr
         }
     }
     val allCallerClobs = xaAirRaTgtAllCaller(target)
-    val mirVrepM = if (xaBeA64VregsHasFpP(vregs, 0L, vregs.size) != null) vrepM else null
+    val mirVrepM = if ((xaBeA64VregsHasFpP(vregs, 0L, vregs.size)) != null) vrepM else null
     val menv = listOf(
         blocks,
         bmap,
@@ -3906,7 +3906,7 @@ fun xaBeA64BuildMir(airFn: Any?, target: Any?): Any? {
     val bmap = xaAirRaBridgeBlkMapLoop(blocks, 0L, nblks, emptyMap())
     val bpvids = xaAirRaBridgeBlkParamVidsLoop(blocks, 0L, nblks, vmap, null)
     val abnEdgesM = run {
-        if (nblks == 0L || !(xaBeA64AnyHandlerBlkP(blocks, 0L, nblks) != null)) {
+        if (nblks == 0L || !((xaBeA64AnyHandlerBlkP(blocks, 0L, nblks)) != null)) {
             emptyMap()
         } else {
             xaAirRaBridgeCatchWl(
@@ -3920,7 +3920,7 @@ fun xaBeA64BuildMir(airFn: Any?, target: Any?): Any? {
         }
     }
     val allCallerClobs = xaAirRaTgtAllCaller(target)
-    val mirVrepM = if (xaBeA64VregsHasFpP(vregs, 0L, vregs.size) != null) vrepM else null
+    val mirVrepM = if ((xaBeA64VregsHasFpP(vregs, 0L, vregs.size)) != null) vrepM else null
     val bres = xaBeA64MirBlocksLoopCs(
         blocks,
         0L,
@@ -3983,7 +3983,7 @@ fun xaBeA64LowerCallCore(ins: Any?, ctx: Any?, st: Any?, opstr: Any?, args: Any?
             val cname = xaAirVCalleeName(args)
             val flbl = xaBeA64FnLbl(cname, fnLblMap)
             val useCntM = ctx[8]
-            val st0 = if (xaBeA64DstsNeedMvP(dsts, useCntM, null) != null) xaBeA64Emit(listOf("str-x", 31L, 28L, 224L), st) else st
+            val st0 = if ((xaBeA64DstsNeedMvP(dsts, useCntM, null)) != null) xaBeA64Emit(listOf("str-x", 31L, 28L, 224L), st) else st
             val st1 = run {
                 val __th_1 = st0
                 val __th_2 = xaBeA64CallStageArgs(ins, args, valtbl, locMap, vmap, fr, dataMap, __th_1)
@@ -4049,16 +4049,16 @@ fun xaBeA64CspBlksOkP(blocks: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return true
         }
-        run {
+        (run {
             val ba = xaAirBlkAttrs(xaAirVBlkAt(blocks, i))
-            (pairp(ba) && xaAirVHasAttrP(ba, "handler") != null)
-        } != null -> {
+            (pairp(ba) && (xaAirVHasAttrP(ba, "handler")) != null)
+        }) != null -> {
             return null
         }
-        !(run {
+        !((run {
             val insts = xaAirBlkInsts(xaAirVBlkAt(blocks, i))
             xaBeA64CspInstsOkP(insts, 0L, xaAirVNinsts(insts))
-        } != null) -> {
+        }) != null) -> {
             return null
         }
         else -> {
@@ -4105,11 +4105,11 @@ fun xaBeA64CspColdUnsharedP(insts: Any?, i: Any?, n: Any?, blocks: Any?, nb: Any
         i >= n -> {
             return true
         }
-        run {
+        (run {
             val ins = xaAirVInstAt(insts, i)
             (xaBeA64CspCallOpP(xaBeA64OpStr(xaAirInstOp(ins))) != null &&
                 xaBeA64CspCountEq(blocks, 0L, nb, ins, 0L) > 1L)
-        } != null -> {
+        }) != null -> {
             return null
         }
         else -> {
@@ -4124,12 +4124,12 @@ fun xaBeA64CspBlksUnsharedP(blocks: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return true
         }
-        run {
+        (run {
             val blk = xaAirVBlkAt(blocks, i)
             (pairp(xaAirBlkAttrs(blk)) &&
-                xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != null &&
-                !(xaBeA64CspColdUnsharedP(xaAirBlkInsts(blk), 0L, xaAirVNinsts(xaAirBlkInsts(blk)), blocks, n) != null))
-        } != null -> {
+                (xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != null &&
+                !((xaBeA64CspColdUnsharedP(xaAirBlkInsts(blk), 0L, xaAirVNinsts(xaAirBlkInsts(blk)), blocks, n)) != null))
+        }) != null -> {
             return null
         }
         else -> {
@@ -4144,10 +4144,10 @@ fun xaBeA64ColdCspOkP(airFn: Any?): Any? {
     val attrs = xaAirFnAttrs(airFn)
     val blocks = xaAirFnBlocks(airFn)
     val nb = xaAirVNblks(blocks)
-    return (!(xaAirVHasAttrP(attrs, "isr") != null) &&
-        !(xaAirVHasAttrP(attrs, "acr-preempt") != null) &&
-        xaBeA64CspBlksOkP(blocks, 0L, nb) != null &&
-        xaBeA64CspBlksUnsharedP(blocks, 0L, nb) != null)
+    return (!((xaAirVHasAttrP(attrs, "isr")) != null) &&
+        !((xaAirVHasAttrP(attrs, "acr-preempt")) != null) &&
+        (xaBeA64CspBlksOkP(blocks, 0L, nb)) != null &&
+        (xaBeA64CspBlksUnsharedP(blocks, 0L, nb)) != null)
 }
 
 // Compile-mode gate of A1 cold-safepoint calls: off for the O(N) fast allocator and sandboxed compiles (`fast-ra-p`,
@@ -4371,7 +4371,7 @@ fun xaBeA64CspEvCutP(ins: Any?): Any? {
 // bounds, divide, stack, fuel, capability, out-of-memory and fatal traps. alien-ir-verify keeps the same set.
 fun xaBeA64CspEvNoreturnP(lbl: Any?): Any? {
     return (stringp(lbl) &&
-        ((lbl.size >= 7L && stringEqAt(lbl, 0L, "rt_err_") != null) ||
+        ((lbl.size >= 7L && (stringEqAt(lbl, 0L, "rt_err_")) != null) ||
             lbl == "rt_prim_oob" ||
             lbl == "rt_prim_oob_val" ||
             lbl == "rt_div_zero" ||
@@ -4656,29 +4656,29 @@ fun xaBeA64CspEvProP(v: Any?, p: Any?, i: Any?, xb: Any?): Any? {
     val w1 = if (pairp(fs)) fs.first + 8L else null
     when (ins.first) {
         "stur-x", "str-x" -> {
-            return (pairp(fs) && xaBeA64CspEvProSrcOk(v, p, i, nth(1L, ins), w0) != null)
+            return (pairp(fs) && (xaBeA64CspEvProSrcOk(v, p, i, nth(1L, ins), w0)) != null)
         }
         "stp-off" -> {
             return (pairp(fs) &&
                 ((nth(2L, ins) == 31L && nth(3L, ins) == 29L && nth(4L, ins) == -2L) ||
-                    (xaBeA64CspEvProSrcOk(v, p, i, nth(1L, ins), w0) != null &&
-                        xaBeA64CspEvProSrcOk(v, p, i, nth(2L, ins), w1) != null)))
+                    ((xaBeA64CspEvProSrcOk(v, p, i, nth(1L, ins), w0)) != null &&
+                        (xaBeA64CspEvProSrcOk(v, p, i, nth(2L, ins), w1)) != null)))
         }
         "stur-d", "str-d" -> {
-            return (pairp(fs) && xaBeA64CspEvFpsaveP(nth(1L, ins)) != null)
+            return (pairp(fs) && (xaBeA64CspEvFpsaveP(nth(1L, ins))) != null)
         }
         "stp-d-off" -> {
             return (pairp(fs) &&
-                xaBeA64CspEvFpsaveP(nth(1L, ins)) != null &&
-                xaBeA64CspEvFpsaveP(nth(2L, ins)) != null)
+                (xaBeA64CspEvFpsaveP(nth(1L, ins))) != null &&
+                (xaBeA64CspEvFpsaveP(nth(2L, ins))) != null)
         }
         "stur-q", "str-q" -> {
-            return (pairp(fs) && xaBeA64CspEvVnilP(v, p, i - 1L, nth(1L, ins)) != null)
+            return (pairp(fs) && (xaBeA64CspEvVnilP(v, p, i - 1L, nth(1L, ins))) != null)
         }
         "stp-q-off" -> {
             return (pairp(fs) &&
-                xaBeA64CspEvVnilP(v, p, i - 1L, nth(1L, ins)) != null &&
-                xaBeA64CspEvVnilP(v, p, i - 1L, nth(2L, ins)) != null)
+                (xaBeA64CspEvVnilP(v, p, i - 1L, nth(1L, ins))) != null &&
+                (xaBeA64CspEvVnilP(v, p, i - 1L, nth(2L, ins))) != null)
         }
         else -> {
             return xaBeA64CspEvProOpP(ins)
@@ -4692,7 +4692,7 @@ fun xaBeA64CspEvProEnd(v: Any?, p: Any?, i: Any?, n: Any?, xb: Any?): Any? {
         i >= n -> {
             return n
         }
-        xaBeA64CspEvProP(v, p, i, xb) != null -> {
+        (xaBeA64CspEvProP(v, p, i, xb)) != null -> {
             return xaBeA64CspEvProEnd(v, p, i + 1L, n, xaBeA64CspEvXbStep(v[i.toInt()], xb))
         }
         else -> {
@@ -4807,7 +4807,7 @@ fun xaBeA64CspEvFwdP(v: Any?, k: Any?, n: Any?): Any? {
         v[(j + 3L).toInt()] == listOf("ldr-x", 16L, 29L, 0L) &&
         v[(j + 4L).toInt()] == listOf("str-x", 16L, 28L, 224L) &&
         v[(j + 5L).toInt()] == listOf("lbl", nth(2L, v[(j + 2L).toInt()])) &&
-        xaBeA64CspEvRetAheadP(v, j + 6L, n) != null)
+        (xaBeA64CspEvRetAheadP(v, j + 6L, n)) != null)
 }
 
 // Index after the stage-slot scrub starting at `k` (xa-be-a64-csp-ev-fwd-p).
@@ -4855,7 +4855,7 @@ fun xaBeA64CspEvOrigin(v: Any?, k: Any?, n: Any?): Any? {
         (xaBeA64CspEvNoreturnP(tgt) != null && (k + 1L) < n && (v[(k + 1L).toInt()]).first == "brk") -> {
             return "(rt trap)"
         }
-        (tgt == "rt_b_error" && xaBeA64CspEvFwdP(v, k + 1L, n) != null) -> {
+        (tgt == "rt_b_error" && (xaBeA64CspEvFwdP(v, k + 1L, n)) != null) -> {
             return "(rt trap-user)"
         }
         tgt == "rt_alloc" -> {
@@ -4882,7 +4882,7 @@ fun xaBeA64CspEvCalls(v: Any?, i: Any?, n: Any?, acc: Any?): Any? {
                 v,
                 i + 1L,
                 n,
-                Pair(" (" + i.toString() + " " + o + (if (stringEqAt(o, 0L, "(rt trap") != null) " 0)" else " 1)"), acc)
+                Pair(" (" + i.toString() + " " + o + (if ((stringEqAt(o, 0L, "(rt trap")) != null) " 0)" else " 1)"), acc)
             )
         } else {
             return xaBeA64CspEvCalls(v, i + 1L, n, acc)
@@ -5023,9 +5023,9 @@ fun xaBeA64CspEvMvCutP(ins: Any?): Any? {
         }
     }
     return (stringp(l) &&
-        (stringEqAt(l, 0L, ".Lmvsng_") != null ||
-            stringEqAt(l, 0L, ".Lmvdon_") != null ||
-            stringEqAt(l, 0L, ".Lmv8n_") != null))
+        ((stringEqAt(l, 0L, ".Lmvsng_")) != null ||
+            (stringEqAt(l, 0L, ".Lmvdon_")) != null ||
+            (stringEqAt(l, 0L, ".Lmv8n_")) != null))
 }
 
 // True for an instruction that ends a site scan (a cut other than a multi-value receiver label or branch).
@@ -5043,10 +5043,10 @@ fun xaBeA64CspEvAccEnts(v: Any?, sp: Any?, j: Any?, ldP: Any?): Any? {
     val ds = if (ldP != null) listOf("ldur-d", "ldr-d") else listOf("stur-d", "str-d")
     val kind = run {
         when {
-            member(op, xs) != null -> {
+            (member(op, xs)) != null -> {
                 "x"
             }
-            member(op, ds) != null -> {
+            (member(op, ds)) != null -> {
                 "d"
             }
             op == (if (ldP != null) "ldp-off" else "stp-off") -> {
@@ -5065,7 +5065,7 @@ fun xaBeA64CspEvAccEnts(v: Any?, sp: Any?, j: Any?, ldP: Any?): Any? {
             return null
         }
         (kind == "x" || kind == "d") -> {
-            if (xaBeA64CspEvCsP(kind, nth(1L, ins)) != null) {
+            if ((xaBeA64CspEvCsP(kind, nth(1L, ins))) != null) {
                 return listOf(listOf(kind, nth(1L, ins), s.first))
             } else {
                 return null
@@ -5073,8 +5073,8 @@ fun xaBeA64CspEvAccEnts(v: Any?, sp: Any?, j: Any?, ldP: Any?): Any? {
         }
         else -> {
             val k = if (kind == "xp") "x" else "d"
-            val e1 = if (xaBeA64CspEvCsP(k, nth(1L, ins)) != null) listOf(listOf(k, nth(1L, ins), s.first)) else null
-            if (xaBeA64CspEvCsP(k, nth(2L, ins)) != null) {
+            val e1 = if ((xaBeA64CspEvCsP(k, nth(1L, ins))) != null) listOf(listOf(k, nth(1L, ins), s.first)) else null
+            if ((xaBeA64CspEvCsP(k, nth(2L, ins))) != null) {
                 return Pair(listOf(k, nth(2L, ins), s.first + 8L), e1)
             } else {
                 return e1
@@ -5165,7 +5165,7 @@ fun xaBeA64CspEvLastStore(sp: Any?, j: Any?, s: Any?, off: Any?): Any? {
         j < s -> {
             return -1L
         }
-        xaBeA64CspEvSpHitsP(sp[0][j.toInt()], off, null) != null -> {
+        (xaBeA64CspEvSpHitsP(sp[0][j.toInt()], off, null)) != null -> {
             return j
         }
         else -> {
@@ -5180,7 +5180,7 @@ fun xaBeA64CspEvNoLoadP(sp: Any?, i: Any?, k: Any?, off: Any?): Any? {
         i >= k -> {
             return true
         }
-        xaBeA64CspEvSpHitsP(sp[1][i.toInt()], off, true) != null -> {
+        (xaBeA64CspEvSpHitsP(sp[1][i.toInt()], off, true)) != null -> {
             return null
         }
         else -> {
@@ -5195,8 +5195,8 @@ fun xaBeA64CspEvFirstTouch(v: Any?, sp: Any?, j: Any?, n: Any?, off: Any?, anyP:
         (j >= n || xaBeA64CspEvScutP(v[j.toInt()]) != null) -> {
             return -1L
         }
-        ((anyP != null && xaBeA64CspEvSpHitsP(sp[1][j.toInt()], off, true) != null) ||
-            xaBeA64CspEvSpHitsP(sp[0][j.toInt()], off, null) != null) -> {
+        ((anyP != null && (xaBeA64CspEvSpHitsP(sp[1][j.toInt()], off, true)) != null) ||
+            (xaBeA64CspEvSpHitsP(sp[0][j.toInt()], off, null)) != null) -> {
             return j
         }
         else -> {
@@ -5213,14 +5213,14 @@ fun xaBeA64CspEvSiteP(v: Any?, sp: Any?, k: Any?, s: Any?, n: Any?, e: Any?, gcP
     val si = xaBeA64CspEvLastStore(sp, k - 1L, s, off)
     val ri = run {
         if (si >= 0L &&
-            member(e, xaBeA64CspEvAccEnts(v, sp, si, null)) != null &&
-            xaBeA64CspEvNoLoadP(sp, si + 1L, k, off) != null) {
+            (member(e, xaBeA64CspEvAccEnts(v, sp, si, null))) != null &&
+            (xaBeA64CspEvNoLoadP(sp, si + 1L, k, off)) != null) {
             xaBeA64CspEvFirstTouch(v, sp, k + 1L, n, off, true)
         } else {
             -1L
         }
     }
-    val ok = (ri >= 0L && member(e, xaBeA64CspEvAccEnts(v, sp, ri, true)) != null)
+    val ok = (ri >= 0L && (member(e, xaBeA64CspEvAccEnts(v, sp, ri, true))) != null)
     val sc = if (ok != null && gcP != null) xaBeA64CspEvFirstTouch(v, sp, ri + 1L, n, off, null) else 0L
     when {
         !(ok != null) -> {
@@ -5234,7 +5234,7 @@ fun xaBeA64CspEvSiteP(v: Any?, sp: Any?, k: Any?, s: Any?, n: Any?, e: Any?, gcP
         }
         else -> {
             val r = xaBeA64CspEvWordSrc(v, sp, sc, off)
-            return ((r == 16L || r == 17L) && xaBeA64CspEvNilSrcP(v, sc - 1L, k, r) != null)
+            return ((r == 16L || r == 17L) && (xaBeA64CspEvNilSrcP(v, sc - 1L, k, r)) != null)
         }
     }
 }
@@ -5292,8 +5292,8 @@ fun xaBeA64CspEvPlan(ss: Any?, v: Any?, sp: Any?, k: Any?, s: Any?, n: Any?, nn:
             n,
             nn,
             run {
-                if (!(member(e, acc) != null) &&
-                    xaBeA64CspEvSiteP(v, sp, k, s, n, e, xaBeA64CspEvClass(e, nn) == "val") != null) {
+                if (!((member(e, acc)) != null) &&
+                    (xaBeA64CspEvSiteP(v, sp, k, s, n, e, xaBeA64CspEvClass(e, nn) == "val")) != null) {
                     Pair(e, acc)
                 } else {
                     acc

@@ -107,7 +107,7 @@ pub fn xar_ensure_cache_dir(dir: Val, proc_env: Val, proc_st: XarVecres, mnts: V
 // !caps: !exec
 pub fn xar_default_tmp_cache(proc_env: Val, proc_st: XarVecres) -> XarResult {
     if (al_truthy(&(al_vec_get_or(proc_st, 0, None))) &&
-        (!(al_vec_get_or(proc_st, 1, None)).is_none())) {
+        (!((al_vec_get_or(proc_st, 1, None)).is_none()))) {
         let td_raw = xar_getenv(proc_env, "TMPDIR");
         let td = (if ((!td_raw.is_none()) && (td_raw.len() > 0)) { td_raw } else { "/tmp" });
         cons(true, concat(td, "/alien-script-cache-", al_vec_get_or(proc_st, 1, "")))
@@ -794,7 +794,7 @@ pub fn xar_pick_fast_cache_dir(explicit: Val, repo_root: Val, proc_env: Val, pro
         } else if (!repo_root.is_none()) {
             xar_path_join(xar_path_join(repo_root, ".build_cache"), "scripts")
         } else if (al_truthy(&(al_vec_get_or(proc_st, 0, None))) &&
-            (!(al_vec_get_or(proc_st, 1, None)).is_none())) {
+            (!((al_vec_get_or(proc_st, 1, None)).is_none()))) {
             let td_raw = xar_getenv(proc_env, "TMPDIR");
             let td = (if ((!td_raw.is_none()) && (td_raw.len() > 0)) { td_raw } else { "/tmp" });
             concat(td, "/alien-script-cache-", al_vec_get_or(proc_st, 1, ""))
@@ -1654,7 +1654,7 @@ pub fn xar_st_run_entry_checks(cli: String, base: XarStrlist, work: String, st0:
                 if (xar_try_lstat(xar_path_join(sw_cache, ".tmp.stage.OLDX"))).is_none() {
                     if (xar_try_lstat(xar_path_join(sw_cache, ".tmp.hint-1"))).is_none() {
                         if al_truthy(&(xar_dir_p(xar_path_join(sw_cache, ".tmp.stage.NEWX")))) {
-                            (!(xar_try_lstat(xar_path_join(sw_cache, ".tmp.keep"))).is_none())
+                            (!((xar_try_lstat(xar_path_join(sw_cache, ".tmp.keep"))).is_none()))
                         } else {
                             None
                         }

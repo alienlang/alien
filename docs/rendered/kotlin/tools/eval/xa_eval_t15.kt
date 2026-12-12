@@ -59,7 +59,7 @@ fun xaeT15ImplParFormP(args: Any?): Boolean {
         pairp(args.second) &&
         xaeProperListP(args) != null &&
         xaeProperListP(args.first) != null &&
-        run {
+        (run {
             val y = cadr(args)
             (pairp(y) &&
                 xaeProperListP(y) != null &&
@@ -70,7 +70,7 @@ fun xaeT15ImplParFormP(args: Any?): Boolean {
                     val bn = xaeBaseName(stringDowncase(y.first.toString()))
                     (!(xaeImplDefHeadP(sym(bn)) != null) && !xaeT15KwSymP(bn))
                 })
-        } != null)
+        }) != null)
 }
 
 // Parses one constraint inside a `:where` tail: `(Trait T1 ... Tn)` or `(= (Assoc T1 ... Tn) T)`.
@@ -134,7 +134,7 @@ private fun xaeT15AddCnsTrait(tp: String, tr: String, cns: Any?): Any? {
             return listOf(listOf(tp, tr))
         }
         cns.first.first == tp -> {
-            if (xaeEffMemberP(tr, cns.first.second) != null) {
+            if ((xaeEffMemberP(tr, cns.first.second)) != null) {
                 return cns
             } else {
                 return Pair(Pair(tp, Pair(tr, cns.first.second)), cns.second)
@@ -284,7 +284,7 @@ private fun xaeT15ChkRecDepth(texpr: Any?, smap: Any?, tpset: Any?, depth: Long)
                     return xaeT15ChkRecFieldsDepth(rec[1], smap, tpset, depth + 1L)
                 }
             }
-            xaeT12RefineP(et, smap, tpset) != null -> {
+            (xaeT12RefineP(et, smap, tpset)) != null -> {
                 return xaeT15ChkRecDepth(et.first, smap, tpset, depth)
             }
             xaeT12QuoteTypeP(et) != null -> {
@@ -360,7 +360,7 @@ fun xaeT15ValidateRecord(texpr: Any?, smap: Any?, tpset: Any?, effset: Any?, int
         val rec = xaeT15ParseRecord(texpr)
         val fields = rec[1]
         val rvar = rec[2]
-        if (rvar != null && !(xaeLrTpP(tpset, rvar) != null)) {
+        if (rvar != null && !((xaeLrTpP(tpset, rvar)) != null)) {
             return xaeRaise("Type error: row variable " + rvar + " is not declared in the header")
         } else {
             return xaeT15ValidateRecFields(fields, smap, tpset, effset, depth)
@@ -501,37 +501,37 @@ private fun xaeT15PtToSexp(pt: Any?): Any? {
         pairp(pt) -> {
             return listOf("struct", pt.first)
         }
-        xaeStrPfxP(pt, "rec:") != null -> {
+        (xaeStrPfxP(pt, "rec:")) != null -> {
             return (parseLisp(sub(pt, 4L, pt.size))).first
         }
-        xaeStrPfxP(pt, "sym:") != null -> {
+        (xaeStrPfxP(pt, "sym:")) != null -> {
             return listOf("quote", sym(sub(pt, 4L, pt.size)))
         }
-        xaeStrPfxP(pt, "tup:") != null -> {
+        (xaeStrPfxP(pt, "tup:")) != null -> {
             return Pair("tuple", xaeT15RepeatAny(xaeParseUintLoop(pt, 4L, pt.size, 0L), null))
         }
-        xaeStrPfxP(pt, "vecn:") != null -> {
+        (xaeStrPfxP(pt, "vecn:")) != null -> {
             return listOf("vec", "any", xaeParseUintLoop(pt, 5L, pt.size, 0L))
         }
-        xaeStrPfxP(pt, "f64vn:") != null -> {
+        (xaeStrPfxP(pt, "f64vn:")) != null -> {
             return listOf("f64-vec", xaeParseUintLoop(pt, 6L, pt.size, 0L))
         }
-        xaeStrPfxP(pt, "i64vn:") != null -> {
+        (xaeStrPfxP(pt, "i64vn:")) != null -> {
             return listOf("i64-vec", xaeParseUintLoop(pt, 6L, pt.size, 0L))
         }
-        xaeStrPfxP(pt, "f32vn:") != null -> {
+        (xaeStrPfxP(pt, "f32vn:")) != null -> {
             return listOf("f32-vec", xaeParseUintLoop(pt, 6L, pt.size, 0L))
         }
-        xaeStrPfxP(pt, "i32vn:") != null -> {
+        (xaeStrPfxP(pt, "i32vn:")) != null -> {
             return listOf("i32-vec", xaeParseUintLoop(pt, 6L, pt.size, 0L))
         }
-        xaeStrPfxP(pt, "u8vn:") != null -> {
+        (xaeStrPfxP(pt, "u8vn:")) != null -> {
             return listOf("u8-vec", xaeParseUintLoop(pt, 5L, pt.size, 0L))
         }
         xaeT12LenvarPtP(pt) != null -> {
             return xaeT21LenvarToSexp(pt)
         }
-        xaeStrPfxP(pt, "opt:") != null -> {
+        (xaeStrPfxP(pt, "opt:")) != null -> {
             val inn = xaeOptInnerPt(pt)
             return listOf("?", xaeT15PtToSexp(inn))
         }
@@ -603,7 +603,7 @@ private fun xaeT15RecFieldsOkP(fields: Any?, v: Any?, smap: Any?, nreq: Long, no
             !(present != null) -> {
                 return xaeT15RecFieldsOkP(fields.second, v, smap, nreq, nopt)
             }
-            !(xaeTypeOkP(fpt, v[ksym], smap) != null) -> {
+            !((xaeTypeOkP(fpt, v[ksym], smap)) != null) -> {
                 return Triple(null, 0L, 0L)
             }
             optp != null -> {
@@ -881,7 +881,7 @@ fun xaeT15ImplNeedsMpP(args: Any?, smap: Any?): Boolean {
     if (!(pairp(args) && xaeProperListP(args) != null)) {
         return null
     } else {
-        val isp = (xaeT15ImplParFormP(args) && !(xaeImplPlainHdrP(args.first, smap) != null))
+        val isp = (xaeT15ImplParFormP(args) && !((xaeImplPlainHdrP(args.first, smap)) != null))
         val hdr = if (isp != null) cadr(args) else args.first
         val body = if (isp != null) cddr(args) else args.second
         val tname = if (pairp(hdr) && symbolp(hdr.first) && hdr.first != null) stringDowncase(hdr.first.toString()) else ""
@@ -979,7 +979,7 @@ fun xaeT15AssocProjShapeP(s: String, args: Any?, smap: Any?, tpset: Any?): Boole
     val arec = xaeT15LookupAssoc(s, smap)
     return (arec != null &&
         xaeProperListLenLoop(args, 0L) == arec[1] &&
-        xaeTypeExprListP(args, smap, tpset) != null)
+        (xaeTypeExprListP(args, smap, tpset)) != null)
 }
 
 // Parses N >= 1 trait type parameters, rejecting duplicates, keywords, `!`-effects, builtins, and slashes.
@@ -1103,7 +1103,7 @@ private fun xaeT15ParseSupers(es: Any?, tname: String, tps: Any?, smap: Any?, se
                             tps,
                             smap,
                             (seen + (skey to true)),
-                            if (xaeEffMemberP(sn, nacc) != null) nacc else Pair(sn, nacc),
+                            if ((xaeEffMemberP(sn, nacc)) != null) nacc else Pair(sn, nacc),
                             Pair(Pair(sn, idxs), macc)
                         )
                     }
@@ -1146,7 +1146,7 @@ private fun xaeT15ParseAssocs(aes: Any?, tname: String, tps: Any?, tpset: Any?, 
                 (xaeSymBangP(cadr(a)) != null || xaeT15KwSymP(base) || !(xaeQualNameOkP(anm) != null)) -> {
                     return xaeRaise("Trait error: invalid associated type name " + anm + " in trait " + tname)
                 }
-                !(xaeT15rAssocClash(anm, tname, tpset, smap, seen) != null) -> {
+                !((xaeT15rAssocClash(anm, tname, tpset, smap, seen)) != null) -> {
                     return null
                 }
                 else -> {
@@ -1521,7 +1521,7 @@ private fun xaeT15HasUniqBangP(texpr: Any?): Boolean {
     when {
         symbolp(texpr) -> {
             return (xaeSymBangP(texpr) != null &&
-                !(xaeCapNameValidP(sub(stringDowncase(texpr.toString()), 1L, texpr.toString().length)) != null) &&
+                !((xaeCapNameValidP(sub(stringDowncase(texpr.toString()), 1L, texpr.toString().length))) != null) &&
                 !(stringDowncase(texpr.toString()) == "!pure"))
         }
         (pairp(texpr) && symbolp(texpr.first) && texpr.first != null) -> {
@@ -1578,7 +1578,7 @@ private fun xaeT15ChkAssocNoRefine(texpr: Any?, anm: String, smap: Any?, tpset: 
                 return true
             }
         }
-        xaeT12RefineP(texpr, smap, tpset) != null -> {
+        (xaeT12RefineP(texpr, smap, tpset)) != null -> {
             return xaeRaise("Type error: associated type " + anm + " cannot be bound to a refined type; bind its base type")
         }
         pairp(texpr) -> {
@@ -1613,7 +1613,7 @@ private fun xaeT15ParseImplAssocs(bs: Any?, trec: Any?, tname: String, key: Stri
                 acc.containsKey(anm) -> {
                     return xaeRaise("Impl error: duplicate binding for associated type " + anm + " in impl " + tname)
                 }
-                (xaeT15rChkBinding(ty, ty, smap) != null && xaeT15HasUniqBangP(ty)) -> {
+                ((xaeT15rChkBinding(ty, ty, smap)) != null && xaeT15HasUniqBangP(ty)) -> {
                     return xaeRaise("Type error: associated type " + anm + " cannot be bound to a unique type")
                 }
                 else -> {
@@ -1671,7 +1671,7 @@ private fun xaeT15ChkConcTargets(ts: Any?, tname: String, smap: Any?, acc: Any?)
             }
             else -> {
                 val ty = stringDowncase(t0.toString())
-                if (!(xaeImplTargetOkP(ty, smap) != null)) {
+                if (!((xaeImplTargetOkP(ty, smap)) != null)) {
                     return xaeRaise("Impl error: invalid target type " + ty + " for trait " + tname)
                 } else {
                     return xaeT15ChkConcTargets(ts.second, tname, smap, Pair(ty, acc))
@@ -1697,7 +1697,7 @@ private fun xaeT15ParsePatPos(p: Any?, tpset: Any?, tname: String, smap: Any?, s
                 xaeT15RecordFormP(xaeExpandType(p, smap, emptyMap(), emptyMap(), emptyMap())) -> {
                     return xaeRaise("Impl error: a structural record type cannot be an impl target; wrap it in a struct")
                 }
-                xaeImplTargetOkP(low, smap) != null -> {
+                (xaeImplTargetOkP(low, smap)) != null -> {
                     return Triple(listOf("conc", low), seen, true)
                 }
                 else -> {
@@ -2027,7 +2027,7 @@ private fun xaeT15FillDefaults(ms: Any?, tname: String, key: String, submap: Any
 // Evaluates a Wave-T15 concrete or parameterized N-ary / associated-type `(impl ...)` declaration.
 fun xaeT15EvalImpl(args: Any?, genv: Any?): Any? {
     val smap = xaeGenvStructs(genv)
-    val isp = (xaeT15ImplParFormP(args) && !(xaeImplPlainHdrP(args.first, smap) != null))
+    val isp = (xaeT15ImplParFormP(args) && !((xaeImplPlainHdrP(args.first, smap)) != null))
     val hdr = if (isp != null) cadr(args) else args.first
     val items = if (isp != null) cddr(args) else args.second
     if (!(pairp(hdr) && xaeProperListP(hdr) != null && symbolp(hdr.first) && hdr.first != null)) {
@@ -2148,7 +2148,7 @@ private fun xaeT15RtBindArgs(ps: Any?, args: Any?, tps: Any?, smap: Any?, acc: A
     } else {
         val pty = cadr(ps.first)
         val v = args.first
-        if (symbolp(pty) && pty != null && xaeEffMemberP(stringDowncase(pty.toString()), tps) != null) {
+        if (symbolp(pty) && pty != null && (xaeEffMemberP(stringDowncase(pty.toString()), tps)) != null) {
             return xaeT15RtBindArgs(
                 ps.second,
                 args.second,
@@ -2439,7 +2439,9 @@ private fun xaeT15CollectLoop(forms: Any?, smap: Any?, traits: Any?, impls: Any?
             (h == "data" && pairp(f.second)) -> {
                 return xaeT15CollectLoop(forms.second, xaeT15RegDataForm(f, smap), traits, impls, methods, fsigs)
             }
-            (xaeImplDefHeadP(if (pairp(f)) f.first else null) != null && pairp(f.second) && pairp(cddr(f))) -> {
+            ((xaeImplDefHeadP(if (pairp(f)) f.first else null)) != null &&
+                pairp(f.second) &&
+                pairp(cddr(f))) -> {
                 val hinfo = xaeParseFnHdr(cadr(f))
                 val fnm = stringDowncase(hinfo[0].toString())
                 val ptys = xaeT15ParamTys(nth(2L, f), null)
@@ -2680,7 +2682,7 @@ private fun xaeT15StaticTy(texpr: Any?, smap: Any?, tpset: Any?): Any? {
             (pairp(et) && symbolp(et.first) && et.first != null) -> {
                 val hs = xaeUnbangTypeStr(et.first)
                 when {
-                    xaeT12RefineP(et, smap, tpset) != null -> {
+                    (xaeT12RefineP(et, smap, tpset)) != null -> {
                         return xaeT15StaticTy(et.first, smap, tpset)
                     }
                     (hs == "map" && xaeProperListLenLoop(et.second, 0L) == 2L) -> {
@@ -3245,7 +3247,7 @@ private fun xaeT15RecExprTy(e: Any?, env: Any?, want: Any?, ctx: Any?): Any? {
                     xaeT15BuiltinHeadP(h, env, ctx)) -> {
                     return xaeT15RecContLit(args, env, want, ctx)
                 }
-                xaeT15rStaticHookP(h, env, ctx) != null -> {
+                (xaeT15rStaticHookP(h, env, ctx)) != null -> {
                     return xaeT15rStaticHook(h, args, env, ctx)
                 }
                 else -> {
@@ -4367,14 +4369,14 @@ private fun xaeT15WconsMentionsTpP(wcons: Any?, tp: String): Boolean {
         !pairp(wcons) -> {
             return null
         }
-        run {
+        (run {
             val c = wcons.first
             if (c[0] == "eq") {
                 (xaeT15SexpHasSymP(c[2], tp) || xaeT15SexpHasSymP(c[3], tp))
             } else {
                 xaeT15SexpHasSymP(c[2], tp)
             }
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -4487,7 +4489,7 @@ private fun xaeT15GuardParamSpecs(ps: Any?, b2: Any?, tpset: Any?, ctx: Any?, fr
         val rawT = if (pairp(p) && pairp(p.second)) cadr(p) else null
         val subT = if (rawT == null) null else xaeT15SubstAndProj(rawT, b2, ctx, 0L)
         val smap = ctx[0]
-        val okT = (subT != null && !(xaeT15HasOpenTyP(subT, tpset, smap) != null))
+        val okT = (subT != null && !((xaeT15HasOpenTyP(subT, tpset, smap)) != null))
         val spec = if (okT != null) listOf(nm, xaeT15StripBangTy(subT)) else nm
         return xaeT15GuardParamSpecs(
             ps.second,
@@ -4504,7 +4506,7 @@ private fun xaeT15GuardParamSpecs(ps: Any?, b2: Any?, tpset: Any?, ctx: Any?, fr
 
 // Builds a typed `(funcall (lambda <gsps> [-> <gret>] <body...>) <sargs...>)` enforcing specialized runtime guards.
 private fun xaeT15MakeGuardCall(gsps: Any?, hasRet: Any?, retSub: Any?, bodyForms: Any?, sargs: Any?, tpset: Any?, smap: Any?): Any? {
-    val okR = (hasRet != null && retSub != null && !(xaeT15HasOpenTyP(retSub, tpset, smap) != null))
+    val okR = (hasRet != null && retSub != null && !((xaeT15HasOpenTyP(retSub, tpset, smap)) != null))
     val lamTail = if (okR != null) Pair("->", Pair(xaeT15StripBangTy(retSub), bodyForms)) else bodyForms
     return Pair("funcall", Pair(Pair("lambda", Pair(gsps, lamTail)), sargs))
 }
@@ -4548,8 +4550,8 @@ private fun xaeT15StampWhereCall(h: String, sig: Any?, args: Any?, env: Any?, wa
                 val hasCap = (pairp(after1) && pairp(after1.second) && xaeTraitCapFormP(after1.first) != null)
                 val rem = if (hasCap != null) after1.second else after1
                 val needG = (!xaeT15HasRestP(ps) &&
-                    (xaeT15ListNeedsGuardP(ptys, tpset, smap) != null ||
-                        (hasRet != null && xaeT15NeedsGuardTyP(rawRet, tpset, smap) != null)))
+                    ((xaeT15ListNeedsGuardP(ptys, tpset, smap)) != null ||
+                        (hasRet != null && (xaeT15NeedsGuardTyP(rawRet, tpset, smap)) != null)))
                 val (rawCtrs, body) = xaeT15SplitRawContracts(rem, null)
                 when {
                     (xaeT15BodyHasMpCallP(body, ctx) && !(xaeT15BodyCallsFnP(body, h))) -> {

@@ -23,7 +23,7 @@ private func xarT21aTestRender(_ src: String, _ lang: String) -> String {
 private func xarT21aHasAll(_ hay: String, _ needles: Any?) -> Bool {
     if needles == nil {
         return true
-    } else if xarStrContainsP(hay, needles.0) != nil {
+    } else if (xarStrContainsP(hay, needles.0)) != nil {
         return xarT21aHasAll(hay, needles.1)
     } else {
         return nil
@@ -34,7 +34,7 @@ private func xarT21aHasAll(_ hay: String, _ needles: Any?) -> Bool {
 private func xarT21aHasNone(_ hay: String, _ needles: Any?) -> Bool {
     if needles == nil {
         return true
-    } else if xarStrContainsP(hay, needles.0) != nil {
+    } else if (xarStrContainsP(hay, needles.0)) != nil {
         return nil
     } else {
         return xarT21aHasNone(hay, needles.1)

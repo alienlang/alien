@@ -452,7 +452,7 @@ object AcrTlsPsk {
                 tkt.cipher == cipher &&
                 tkt.alpn == alpn &&
                 (!requireClient || !(tkt.peerCert == ""))) {
-                if (bytesCtEq(binder, tlsPskComputeBinder(tkt.psk, truncTh)) != null) {
+                if ((bytesCtEq(binder, tlsPskComputeBinder(tkt.psk, truncTh))) != null) {
                     return Pair(idx, tkt)
                 } else {
                     return Pair(-1L, tkt)

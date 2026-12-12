@@ -751,7 +751,7 @@ pub fn xa_air_opt_lv_ev_var(vn: Val, cx: Val, xv: Val, ms: Val, flags: Val, d: i
         None
     } else if (!(lp[1].contains_key(nth(0, site)))) {
         vec![vec![sym("var"), vn], ms, flags, None]
-    } else if (!(nth(1, site)).is_none()) {
+    } else if (!((nth(1, site)).is_none())) {
         xa_air_opt_lv_ev_ins(nth(1, site), cx, xv, ms, flags, d)
     } else if (!(nth(0, site) == lp[0])) {
         None
@@ -4180,7 +4180,7 @@ pub fn xa_air_opt_lv_st_dual_ok(m: Val, fname: Val, n4: i64, n2: i64) -> Val {
                                     (xa_air_opt_loop_st_n(sm, fname, "v.zeroupper") == 0) &&
                                     (
                                         (xa_air_opt_loop_st_n(sm, fname, "l.cpu.has") == 0) &&
-                                        (!(head(xa_air_verify_mod_opts(sm, true))).is_none())
+                                        (!((head(xa_air_verify_mod_opts(sm, true))).is_none()))
                                     )
                                 )
                             )
@@ -4201,7 +4201,7 @@ pub fn xa_air_opt_lv_st_unforce_ok(m: Val, fname: Val) -> Val {
             (xa_air_opt_loop_st_n(um, fname, sym("lv-wfh")) == 0) &&
             (
                 (xa_air_opt_loop_st_n(um, fname, "v.store") == 0) &&
-                (!(head(xa_air_verify_mod_opts(um, true))).is_none())
+                (!((head(xa_air_verify_mod_opts(um, true))).is_none()))
             )
         )
     )
@@ -4225,10 +4225,10 @@ pub fn xa_air_opt_lv_selftest() -> Val {
         xa_air_opt_licm_st_fails(
             vec![
                 xa_air_opt_licm_st_check(
-                    (!(head(xa_air_verify_mod_opts(tail(pr), true))).is_none()),
+                    (!((head(xa_air_verify_mod_opts(tail(pr), true))).is_none())),
                     "lv-fixture-verify"
                 ),
-                xa_air_opt_licm_st_check((!(head(xa_air_verify_mod_opts(m, true))).is_none()), "lv-out-verify"),
+                xa_air_opt_licm_st_check((!((head(xa_air_verify_mod_opts(m, true))).is_none())), "lv-out-verify"),
                 xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lv_ptr1", "v.store") == 0), "lv-ptr1-no-slp"),
                 xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lv_ptr2", "v.store") == 0), "lv-ptr2-no-slp"),
                 xa_air_opt_licm_st_check(
@@ -4861,7 +4861,7 @@ pub fn xa_air_opt_lv_st_mbce_ok() -> Val {
     (
         (!m1.is_none()) &&
         (
-            (!(head(xa_air_verify_mod_opts(m1, true))).is_none()) &&
+            (!((head(xa_air_verify_mod_opts(m1, true))).is_none())) &&
             (
                 (xa_air_opt_loop_st_n(m1, "mbce_hist", sym("loop-header")) == 2) &&
                 (

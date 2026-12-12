@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 87 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -507,33 +507,11 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 [[nodiscard]] AlVal xar_kt_put_in(auto stbl, std::string tbl, std::string key, auto val);
 [[nodiscard]] AlVal xar_kt_collect_field_names(auto fields, auto kw, auto acc);
 
-/// Strip one redundant outer `(...)` pair around a Kotlin `if (...)` condition when those parens match across the whole string.
-// local
-[[nodiscard]] bool xar_kt_strip_outer_parens_loop(std::string s, int64_t i, int64_t n, int64_t d) {
-  if (i >= al_fx_sub(n, int64_t{1})) {
-    return (d == int64_t{1});
-  } else if (al_at(s, i) == int64_t{40}) {
-    return xar_kt_strip_outer_parens_loop(s, al_fx_add(i, int64_t{1}), n, al_fx_add(d, int64_t{1}));
-  } else if (al_at(s, i) == int64_t{41}) {
-    if (d <= int64_t{1}) {
-      return false;
-    } else {
-      return xar_kt_strip_outer_parens_loop(s, al_fx_add(i, int64_t{1}), n, al_fx_sub(d, int64_t{1}));
-    }
-  } else {
-    return xar_kt_strip_outer_parens_loop(s, al_fx_add(i, int64_t{1}), n, d);
-  }
-}
-
-/// Remove one layer of wrapping parentheses around a Kotlin condition string when safe.
+/// Remove one layer of wrapping parentheses around a Kotlin condition string when safe (string-aware balanced check).
 // local
 [[nodiscard]] std::string xar_kt_strip_outer_parens(std::string s) {
-  const auto n = al_len(s);
-  if ((n >= int64_t{2}) &&
-    (al_at_c<0>(s) == int64_t{40}) &&
-    (al_at(s, al_fx_sub(n, int64_t{1})) == int64_t{41}) &&
-    xar_kt_strip_outer_parens_loop(s, int64_t{1}, n, int64_t{1})) {
-    return al_sub(s, int64_t{1}, al_fx_sub(n, int64_t{1}));
+  if (al_truthy(xar_balanced_wrap_p(s, int64_t{40}, int64_t{41}))) {
+    return al_sub(s, int64_t{1}, al_fx_sub(al_len(s), int64_t{1}));
   } else {
     return s;
   }

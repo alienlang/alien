@@ -3392,7 +3392,7 @@ export function xaAirSroaCloAnalyze(fn: unknown, roots: unknown, fm: unknown): u
 export function xaAirSroaCloPick(rns: unknown, an: unknown): unknown {
   if ((rns === null)) {
     return null;
-  } else if (((!(nth(3n, an)).has(head(rns))) && pairp(((nth(4n, an)).get(head(rns)) ?? null)))) {
+  } else if (((!((nth(3n, an)).has(head(rns)))) && pairp(((nth(4n, an)).get(head(rns)) ?? null)))) {
     return head(rns);
   } else {
     return xaAirSroaCloPick(tail(rns), an);

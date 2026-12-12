@@ -79,7 +79,7 @@ private func xalT9cCheckPsig(_ hn: String, _ ps: [Any], _ atys: [Any], _ caller:
     if (!pairp(ps) || !pairp(atys)) {
         return (true, true)
     } else if (ps.0.1 != nil &&
-        !(xalT9cDynamicAnnP(xat9ExpandAnn(ps.0.1, sigs, [:])) != nil) &&
+        !((xalT9cDynamicAnnP(xat9ExpandAnn(ps.0.1, sigs, [:]))) != nil) &&
         xalT9cTyMentionsCallerTvP(atys.0, caller) &&
         !(ps.0.0 != nil && xalT9cTyCompatP(ps.0.0, atys.0))) {
         return (nil, "Trait error: an argument to " + hn + " of a caller type variable does not have its declared type" + " inside a constrained generic")
@@ -124,7 +124,7 @@ private func xalT9cBindTy(_ nm: Any, _ ann: Any, _ dty: Any, _ ity: Any, _ ctx: 
     } else if (dty != nil && ity != nil && xalT9cTyCompatP(dty, ity)) {
         return (true, dty)
     } else if (xalT9cTyMentionsCallerTvP(ity, ctx[5]) &&
-        !(xalT9cDynamicAnnP(xat9ExpandAnn(ann, ctx[9], xat9Vars(mapKeys(ctx[5]), [:]))) != nil)) {
+        !((xalT9cDynamicAnnP(xat9ExpandAnn(ann, ctx[9], xat9Vars(mapKeys(ctx[5]), [:])))) != nil)) {
         return (nil, "Trait error: typed binding " + stringDowncase(String(nm)) + " declares another type than its value" + " of a caller type variable inside a constrained generic")
     } else {
         return (true, nil)
@@ -387,12 +387,12 @@ private func xalT9cRwTraitCall(_ e: Any, _ hn: String, _ env: [String: Any], _ c
                     (_nr((ctx[6] == "check" ? xalT9cCheckTraitNonrecv(tm[1], ar[1], tvlow, rsub, ctx, hn) : (true, true))))(),
                     ({
                         if (stringp(rty) && (ctx[5].index(forKey: rty) != nil)) {
-                            if !(xalT9cStrMemP(tlow, ctx[5][rty]) != nil) {
+                            if !((xalT9cStrMemP(tlow, ctx[5][rty])) != nil) {
                                 return (nil, "Trait error: unconstrained trait method call " + hn + ": type variable " + rty + " is not constrained by trait " + tlow)
                             } else {
                                 return (true, [(e.0, ar[0]), rt])
                             }
-                        } else if !(xalT9cConcreteTyP(rty, ctx[7]) != nil || xalT9cContainerTyP(rty, ctx[7])) {
+                        } else if !((xalT9cConcreteTyP(rty, ctx[7])) != nil || xalT9cContainerTyP(rty, ctx[7])) {
                             return (nil, "Trait error: unconstrained trait method call " + hn)
                         } else if !(ctx[2].index(forKey: tlow + "/" + rkey) != nil) {
                             return (nil, "Trait error: missing impl of trait " + tlow + " for " + rkey)
@@ -466,7 +466,7 @@ private func xalT9cContainerTyP(_ cty: Any, _ mts: [String: Bool]) -> Bool {
 private func xalT9cContainerArgsOkP(_ xs: Any, _ mts: [String: Bool]) -> Bool {
     if !pairp(xs) {
         return true
-    } else if (xalT9cConcreteTyP(xs.0, mts) != nil || xalT9cContainerTyP(xs.0, mts)) {
+    } else if ((xalT9cConcreteTyP(xs.0, mts)) != nil || xalT9cContainerTyP(xs.0, mts)) {
         return xalT9cContainerArgsOkP(xs.1, mts)
     } else {
         return nil
@@ -861,7 +861,7 @@ private func xalT9cCheckPimplOverlap(_ rest: [Any], _ p: [Any], _ tvs: [String: 
 private func xalT9cCheckPimplConcrete(_ cs: [Any], _ p: [Any], _ tvs: [String: Any]) -> XalRespair {
     if cs == nil {
         return (true, nil)
-    } else if (cs.0.0 == p[0] && (xalT9cMatchPat(p[2], cs.0.1, tvs, [:])).0 != nil) {
+    } else if (cs.0.0 == p[0] && ((xalT9cMatchPat(p[2], cs.0.1, tvs, [:])).0) != nil) {
         return (nil, "Trait error: overlapping impls: " + p[4] + " also matches the concrete impl of " + p[0] + " for " + xalT9cTyKey(cs.0.1))
     } else {
         return xalT9cCheckPimplConcrete(cs.1, p, tvs)
@@ -973,7 +973,7 @@ private func xalT9cGenForTy(_ ps: [Any], _ cty: Any, _ impls: [String: Bool], _ 
                 return (nil, "Trait error: " + what + " exceeds the parameterized impl recursion depth cap of 16")
             } else if !(xalT9cContainerTyP(cty, mts)) {
                 return (nil, "Trait error: unmodeled trait type " + xalT9cTyKey(cty))
-            } else if !((xalT9cElemImplsOkP(p[1], m.1, impls)).0 != nil) {
+            } else if !(((xalT9cElemImplsOkP(p[1], m.1, impls)).0) != nil) {
                 return xalT9cGenForTy(ps.1, cty, impls, mts, news)
             } else {
                 return xalLetOk(
@@ -1088,7 +1088,8 @@ private func xalT9cSolve(_ ps: Any, _ tys: [Any], _ tvset: [String: Any], _ call
         let low = ((symbolp(pty) && pty != nil) ? stringDowncase(String(pty)) : "")
         if (tvset.index(forKey: low) != nil) {
             let aty = tys.0
-            if !(stringp(aty) && (xalT9cConcreteTyP(aty, mts) != nil || (callerTvs.index(forKey: aty) != nil))) {
+            if !(stringp(aty) &&
+                ((xalT9cConcreteTyP(aty, mts)) != nil || (callerTvs.index(forKey: aty) != nil))) {
                 return (nil, "Trait error: cannot infer a concrete type for type variable " + low + " at a constrained generic call")
             } else if ((sol.index(forKey: low) != nil) && !(sol[low] == aty)) {
                 return (nil, "Trait error: inconsistent bindings for type variable " + low + " at a constrained generic call")
@@ -1193,7 +1194,7 @@ private func xalT9cInstSuffix(_ cs: [Any], _ sol: [String: String], _ impls: [St
         let ty = sol[tv, default: nil]
         if ty == nil {
             return (nil, "Trait error: unsolved type variable " + tv + " at a constrained generic call")
-        } else if !(xalT9cHasAllImplsP(trList, ty, impls) != nil) {
+        } else if !((xalT9cHasAllImplsP(trList, ty, impls)) != nil) {
             return (nil, "Trait error: missing impl: " + ty + " does not implement trait " + trList.0)
         } else {
             return xalT9cInstSuffix(cs.1, sol, impls, acc + "_" + xalT9cZenc(ty))
@@ -1213,12 +1214,12 @@ private func xalT9cCheckSol(_ cs: [Any], _ sol: [String: String], _ callerTvs: [
         if ty == nil {
             return (nil, "Trait error: unsolved type variable " + tv + " calling " + hn)
         } else if (callerTvs.index(forKey: ty) != nil) {
-            if !(xalT9cBoundsSubsetP(trList, callerTvs[ty]) != nil) {
+            if !((xalT9cBoundsSubsetP(trList, callerTvs[ty])) != nil) {
                 return (nil, "Trait error: unconstrained call to generic " + hn + ": type variable " + ty + " does not satisfy all required trait bounds")
             } else {
                 return xalT9cCheckSol(cs.1, sol, callerTvs, impls, hn)
             }
-        } else if !(xalT9cHasAllImplsP(trList, ty, impls) != nil) {
+        } else if !((xalT9cHasAllImplsP(trList, ty, impls)) != nil) {
             return (nil, "Trait error: missing impl: " + ty + " does not satisfy bounds of " + hn)
         } else {
             return xalT9cCheckSol(cs.1, sol, callerTvs, impls, hn)
@@ -1740,7 +1741,7 @@ private func xalT9cRun(_ forms0: Any) -> XalRespair {
                                                                         (cr[2].index(forKey: "functionp") != nil) ||
                                                                         (psigs.index(forKey: "functionp") != nil) ||
                                                                         (tsigs.index(forKey: "functionp") != nil) ||
-                                                                        xalT9cMacroOrPrognDefinesP(forms, "functionp") != nil)
+                                                                        (xalT9cMacroOrPrognDefinesP(forms, "functionp")) != nil)
                                                                     let ctx = [
                                                                         owners,
                                                                         traits,
@@ -1840,9 +1841,9 @@ private func xalStLeanCommentEnd(_ src: String, _ i: Int64, _ n: Int64, _ depth:
         return i
     } else if i >= n {
         return -1
-    } else if stringEqAt(src, i, "/-") != nil {
+    } else if (stringEqAt(src, i, "/-")) != nil {
         return xalStLeanCommentEnd(src, i + 2, n, depth + 1)
-    } else if stringEqAt(src, i, "-/") != nil {
+    } else if (stringEqAt(src, i, "-/")) != nil {
         return xalStLeanCommentEnd(src, i + 2, n, depth - 1)
     } else {
         return xalStLeanCommentEnd(src, i + 1, n, depth)
@@ -2054,14 +2055,14 @@ private func xalStLeanWsP(_ c: Int64) -> Bool {
 private func xalStLeanTriviaEnd(_ src: String, _ i: Int64, _ n: Int64) -> Int64 {
     if (i < 0 || i >= n) {
         return i
-    } else if stringEqAt(src, i, "--") != nil {
+    } else if (stringEqAt(src, i, "--")) != nil {
         let nl = bytesFindByte(src, i + 2, 10)
         if nl < 0 {
             return n
         } else {
             return xalStLeanTriviaEnd(src, nl + 1, n)
         }
-    } else if stringEqAt(src, i, "/-") != nil {
+    } else if (stringEqAt(src, i, "/-")) != nil {
         if (i + 2) >= n {
             return -1
         } else {
@@ -2090,7 +2091,7 @@ private func xalStLeanBangStringP(_ src: String, _ ed: Int64, _ n: Int64) -> Boo
 /// line (opus1-rev-r33 MED-1), while a bare `trace` variable or field (`trace.length`) stays legal.
 private func xalStLeanTraceStringP(_ src: String, _ i: Int64, _ ed: Int64, _ n: Int64) -> Bool {
     return ((ed - i) == 5 &&
-        stringEqAt(src, i, "trace") != nil &&
+        (stringEqAt(src, i, "trace")) != nil &&
         ({
             let j = xalStLeanTriviaEnd(src, ed, n)
             return (j < 0 ||
@@ -2108,7 +2109,7 @@ private func xalStLeanTraceStringP(_ src: String, _ i: Int64, _ ed: Int64, _ n: 
 /// syntax makes `simpa ? using h` the `simpa?` suggestion printer written with a space (opus1-rev-r35 MED-1).
 private func xalStLeanSimpaQueryP(_ src: String, _ i: Int64, _ ed: Int64, _ n: Int64) -> Bool {
     return ((ed - i) == 5 &&
-        stringEqAt(src, i, "simpa") != nil &&
+        (stringEqAt(src, i, "simpa")) != nil &&
         ({
             let j = xalStLeanTriviaEnd(src, ed, n)
             return (j < 0 || (j < n && byte(src, j) == 63))
@@ -2126,7 +2127,7 @@ private func xalStLeanDotRun(_ src: String, _ i: Int64, _ n: Int64, _ k: Int64) 
 
 /// Skip the decimal digits of a projection index such as the 1 in p.1.
 private func xalStLeanDigitsEnd(_ src: String, _ i: Int64, _ n: Int64) -> Int64 {
-    if (i < n && xalStDigitP(byte(src, i)) != nil) {
+    if (i < n && (xalStDigitP(byte(src, i))) != nil) {
         return xalStLeanDigitsEnd(src, i + 1, n)
     } else {
         return i
@@ -2184,120 +2185,120 @@ private func xalStLeanWordRawTailP(_ src: String, _ ed: Int64, _ n: Int64) -> Bo
 /// to add an axiom from inside a tactic and close `(1 : Nat) = 2` with `by rfl` (opus1-rev-r29 HIGH-1).
 private func xalStLeanBadIdentP(_ src: String, _ i: Int64, _ ed: Int64) -> Bool {
     let w = ed - i
-    return ((w == 3 && (stringEqAt(src, i, "by?") != nil || stringEqAt(src, i, "rw?") != nil)) ||
+    return ((w == 3 && ((stringEqAt(src, i, "by?")) != nil || (stringEqAt(src, i, "rw?")) != nil)) ||
         (w == 4 &&
-            (stringEqAt(src, i, "init") != nil ||
-                stringEqAt(src, i, "Lake") != nil ||
-                stringEqAt(src, i, "Lean") != nil ||
-                stringEqAt(src, i, "try?") != nil ||
-                stringEqAt(src, i, "lia?") != nil)) ||
+            ((stringEqAt(src, i, "init")) != nil ||
+                (stringEqAt(src, i, "Lake")) != nil ||
+                (stringEqAt(src, i, "Lean")) != nil ||
+                (stringEqAt(src, i, "try?")) != nil ||
+                (stringEqAt(src, i, "lia?")) != nil)) ||
         (w == 5 &&
-            (stringEqAt(src, i, "csimp") != nil ||
-                stringEqAt(src, i, "debug") != nil ||
-                stringEqAt(src, i, "lcAny") != nil ||
-                stringEqAt(src, i, "lcInv") != nil ||
-                stringEqAt(src, i, "panic") != nil ||
-                stringEqAt(src, i, "Macro") != nil ||
-                stringEqAt(src, i, "mkStr") != nil ||
-                stringEqAt(src, i, "Leanc") != nil ||
-                stringEqAt(src, i, "simp?") != nil ||
-                stringEqAt(src, i, "lia!?") != nil)) ||
+            ((stringEqAt(src, i, "csimp")) != nil ||
+                (stringEqAt(src, i, "debug")) != nil ||
+                (stringEqAt(src, i, "lcAny")) != nil ||
+                (stringEqAt(src, i, "lcInv")) != nil ||
+                (stringEqAt(src, i, "panic")) != nil ||
+                (stringEqAt(src, i, "Macro")) != nil ||
+                (stringEqAt(src, i, "mkStr")) != nil ||
+                (stringEqAt(src, i, "Leanc")) != nil ||
+                (stringEqAt(src, i, "simp?")) != nil ||
+                (stringEqAt(src, i, "lia!?")) != nil)) ||
         (w == 6 &&
-            (stringEqAt(src, i, "config") != nil ||
-                stringEqAt(src, i, "extern") != nil ||
-                stringEqAt(src, i, "lcCast") != nil ||
-                stringEqAt(src, i, "lcVoid") != nil ||
-                stringEqAt(src, i, "native") != nil ||
-                stringEqAt(src, i, "assert") != nil ||
-                stringEqAt(src, i, "MacroM") != nil ||
-                stringEqAt(src, i, "Syntax") != nil ||
-                stringEqAt(src, i, "panic!") != nil ||
-                stringEqAt(src, i, "LeanIR") != nil ||
-                stringEqAt(src, i, "simp?!") != nil ||
-                stringEqAt(src, i, "dsimp?") != nil ||
-                stringEqAt(src, i, "simpa?") != nil ||
-                stringEqAt(src, i, "exact?") != nil ||
-                stringEqAt(src, i, "apply?") != nil ||
-                stringEqAt(src, i, "grind?") != nil ||
-                stringEqAt(src, i, "cases?") != nil)) ||
+            ((stringEqAt(src, i, "config")) != nil ||
+                (stringEqAt(src, i, "extern")) != nil ||
+                (stringEqAt(src, i, "lcCast")) != nil ||
+                (stringEqAt(src, i, "lcVoid")) != nil ||
+                (stringEqAt(src, i, "native")) != nil ||
+                (stringEqAt(src, i, "assert")) != nil ||
+                (stringEqAt(src, i, "MacroM")) != nil ||
+                (stringEqAt(src, i, "Syntax")) != nil ||
+                (stringEqAt(src, i, "panic!")) != nil ||
+                (stringEqAt(src, i, "LeanIR")) != nil ||
+                (stringEqAt(src, i, "simp?!")) != nil ||
+                (stringEqAt(src, i, "dsimp?")) != nil ||
+                (stringEqAt(src, i, "simpa?")) != nil ||
+                (stringEqAt(src, i, "exact?")) != nil ||
+                (stringEqAt(src, i, "apply?")) != nil ||
+                (stringEqAt(src, i, "grind?")) != nil ||
+                (stringEqAt(src, i, "cases?")) != nil)) ||
         (w == 7 &&
-            (stringEqAt(src, i, "lcProof") != nil ||
-                stringEqAt(src, i, "sorryAx") != nil ||
-                stringEqAt(src, i, "prelude") != nil ||
-                stringEqAt(src, i, "mkIdent") != nil ||
-                stringEqAt(src, i, "TSyntax") != nil ||
-                stringEqAt(src, i, "assert!") != nil ||
-                stringEqAt(src, i, "recall?") != nil ||
-                stringEqAt(src, i, "dsimp?!") != nil ||
-                stringEqAt(src, i, "simpa?!") != nil ||
-                stringEqAt(src, i, "grind!?") != nil ||
-                stringEqAt(src, i, "mvcgen?") != nil ||
-                stringEqAt(src, i, "finish?") != nil ||
-                stringEqAt(src, i, "rcases?") != nil ||
-                stringEqAt(src, i, "rintro?") != nil)) ||
+            ((stringEqAt(src, i, "lcProof")) != nil ||
+                (stringEqAt(src, i, "sorryAx")) != nil ||
+                (stringEqAt(src, i, "prelude")) != nil ||
+                (stringEqAt(src, i, "mkIdent")) != nil ||
+                (stringEqAt(src, i, "TSyntax")) != nil ||
+                (stringEqAt(src, i, "assert!")) != nil ||
+                (stringEqAt(src, i, "recall?")) != nil ||
+                (stringEqAt(src, i, "dsimp?!")) != nil ||
+                (stringEqAt(src, i, "simpa?!")) != nil ||
+                (stringEqAt(src, i, "grind!?")) != nil ||
+                (stringEqAt(src, i, "mvcgen?")) != nil ||
+                (stringEqAt(src, i, "finish?")) != nil ||
+                (stringEqAt(src, i, "rcases?")) != nil ||
+                (stringEqAt(src, i, "rintro?")) != nil)) ||
         (w == 8 &&
-            (stringEqAt(src, i, "lcErased") != nil ||
-                stringEqAt(src, i, "unsafeIO") != nil ||
-                stringEqAt(src, i, "dbgTrace") != nil ||
-                stringEqAt(src, i, "dbgSleep") != nil ||
-                stringEqAt(src, i, "mkSimple") != nil)) ||
+            ((stringEqAt(src, i, "lcErased")) != nil ||
+                (stringEqAt(src, i, "unsafeIO")) != nil ||
+                (stringEqAt(src, i, "dbgTrace")) != nil ||
+                (stringEqAt(src, i, "dbgSleep")) != nil ||
+                (stringEqAt(src, i, "mkSimple")) != nil)) ||
         (w == 9 &&
-            (stringEqAt(src, i, "byAsSorry") != nil ||
-                stringEqAt(src, i, "reduceNat") != nil ||
-                stringEqAt(src, i, "unsafeEIO") != nil ||
-                stringEqAt(src, i, "dbg_trace") != nil ||
-                stringEqAt(src, i, "panicCore") != nil ||
-                stringEqAt(src, i, "show_term") != nil ||
-                stringEqAt(src, i, "simp_all?") != nil ||
-                stringEqAt(src, i, "show_true") != nil ||
-                stringEqAt(src, i, "show_eqcs") != nil)) ||
+            ((stringEqAt(src, i, "byAsSorry")) != nil ||
+                (stringEqAt(src, i, "reduceNat")) != nil ||
+                (stringEqAt(src, i, "unsafeEIO")) != nil ||
+                (stringEqAt(src, i, "dbg_trace")) != nil ||
+                (stringEqAt(src, i, "panicCore")) != nil ||
+                (stringEqAt(src, i, "show_term")) != nil ||
+                (stringEqAt(src, i, "simp_all?")) != nil ||
+                (stringEqAt(src, i, "show_true")) != nil ||
+                (stringEqAt(src, i, "show_eqcs")) != nil)) ||
         (w == 10 &&
-            (stringEqAt(src, i, "reduceBool") != nil ||
-                stringEqAt(src, i, "unsafeCast") != nil ||
-                stringEqAt(src, i, "LeanExport") != nil ||
-                stringEqAt(src, i, "simp_all?!") != nil ||
-                stringEqAt(src, i, "show_state") != nil ||
-                stringEqAt(src, i, "show_false") != nil ||
-                stringEqAt(src, i, "show_cases") != nil ||
-                stringEqAt(src, i, "show_goals") != nil)) ||
+            ((stringEqAt(src, i, "reduceBool")) != nil ||
+                (stringEqAt(src, i, "unsafeCast")) != nil ||
+                (stringEqAt(src, i, "LeanExport")) != nil ||
+                (stringEqAt(src, i, "simp_all?!")) != nil ||
+                (stringEqAt(src, i, "show_state")) != nil ||
+                (stringEqAt(src, i, "show_false")) != nil ||
+                (stringEqAt(src, i, "show_cases")) != nil ||
+                (stringEqAt(src, i, "show_goals")) != nil)) ||
         (w == 11 &&
-            (stringEqAt(src, i, "ofReduceNat") != nil ||
-                stringEqAt(src, i, "dbgTraceVal") != nil ||
-                stringEqAt(src, i, "unreachable") != nil ||
-                stringEqAt(src, i, "include_str") != nil ||
-                stringEqAt(src, i, "LeanChecker") != nil ||
-                stringEqAt(src, i, "trace_state") != nil ||
-                stringEqAt(src, i, "invariants?") != nil)) ||
+            ((stringEqAt(src, i, "ofReduceNat")) != nil ||
+                (stringEqAt(src, i, "dbgTraceVal")) != nil ||
+                (stringEqAt(src, i, "unreachable")) != nil ||
+                (stringEqAt(src, i, "include_str")) != nil ||
+                (stringEqAt(src, i, "LeanChecker")) != nil ||
+                (stringEqAt(src, i, "trace_state")) != nil ||
+                (stringEqAt(src, i, "invariants?")) != nil)) ||
         (w == 12 &&
-            (stringEqAt(src, i, "DecideConfig") != nil ||
-                stringEqAt(src, i, "ofReduceBool") != nil ||
-                stringEqAt(src, i, "proofAsSorry") != nil ||
-                stringEqAt(src, i, "skipKernelTC") != nil ||
-                stringEqAt(src, i, "unsafeBaseIO") != nil ||
-                stringEqAt(src, i, "builtin_init") != nil ||
-                stringEqAt(src, i, "panicWithPos") != nil ||
-                stringEqAt(src, i, "unreachable!") != nil ||
-                stringEqAt(src, i, "debug_assert") != nil)) ||
+            ((stringEqAt(src, i, "DecideConfig")) != nil ||
+                (stringEqAt(src, i, "ofReduceBool")) != nil ||
+                (stringEqAt(src, i, "proofAsSorry")) != nil ||
+                (stringEqAt(src, i, "skipKernelTC")) != nil ||
+                (stringEqAt(src, i, "unsafeBaseIO")) != nil ||
+                (stringEqAt(src, i, "builtin_init")) != nil ||
+                (stringEqAt(src, i, "panicWithPos")) != nil ||
+                (stringEqAt(src, i, "unreachable!")) != nil ||
+                (stringEqAt(src, i, "debug_assert")) != nil)) ||
         (w == 13 &&
-            (stringEqAt(src, i, "lcUnreachable") != nil ||
-                stringEqAt(src, i, "trustCompiler") != nil ||
-                stringEqAt(src, i, "dbgStackTrace") != nil ||
-                stringEqAt(src, i, "debug_assert!") != nil ||
-                stringEqAt(src, i, "show_asserted") != nil)) ||
+            ((stringEqAt(src, i, "lcUnreachable")) != nil ||
+                (stringEqAt(src, i, "trustCompiler")) != nil ||
+                (stringEqAt(src, i, "dbgStackTrace")) != nil ||
+                (stringEqAt(src, i, "debug_assert!")) != nil ||
+                (stringEqAt(src, i, "show_asserted")) != nil)) ||
         (w == 14 &&
-            (stringEqAt(src, i, "implemented_by") != nil ||
-                stringEqAt(src, i, "warningAsError") != nil ||
-                stringEqAt(src, i, "show_term_elab") != nil)) ||
+            ((stringEqAt(src, i, "implemented_by")) != nil ||
+                (stringEqAt(src, i, "warningAsError")) != nil ||
+                (stringEqAt(src, i, "show_term_elab")) != nil)) ||
         (w == 15 &&
-            (stringEqAt(src, i, "dbgStackTraceIf") != nil ||
-                stringEqAt(src, i, "termination_by?") != nil ||
-                stringEqAt(src, i, "show_local_thms") != nil)) ||
-        (w == 16 && stringEqAt(src, i, "dbgTraceIfShared") != nil) ||
+            ((stringEqAt(src, i, "dbgStackTraceIf")) != nil ||
+                (stringEqAt(src, i, "termination_by?")) != nil ||
+                (stringEqAt(src, i, "show_local_thms")) != nil)) ||
+        (w == 16 && (stringEqAt(src, i, "dbgTraceIfShared")) != nil) ||
         (w == 20 &&
-            (stringEqAt(src, i, "panicWithPosWithDecl") != nil ||
-                stringEqAt(src, i, "register_try?_tactic") != nil)) ||
-        (w == 22 && stringEqAt(src, i, "terminalTacticsAsSorry") != nil) ||
-        (w == 23 && stringEqAt(src, i, "allowUnsafeReducibility") != nil))
+            ((stringEqAt(src, i, "panicWithPosWithDecl")) != nil ||
+                (stringEqAt(src, i, "register_try?_tactic")) != nil)) ||
+        (w == 22 && (stringEqAt(src, i, "terminalTacticsAsSorry")) != nil) ||
+        (w == 23 && (stringEqAt(src, i, "allowUnsafeReducibility")) != nil))
 }
 
 /// Scan dot-separated components of a Lean name `[i, ed)` (unwrapping `«...»`), rejecting any forbidden identifier
@@ -2352,16 +2353,16 @@ private func xalStLeanImportOkP(_ src: String, _ i: Int64, _ ed: Int64) -> Bool 
             let dot = bytesFindByte(src, i, 46)
             let ce = ((dot >= 0 && dot < ed) ? dot : ed)
             let w = ce - i
-            return ((w == 12 && stringEqAt(src, i, "AlienPrelude") != nil) ||
-                (w == 16 && stringEqAt(src, i, "AlienPreludeCore") != nil) ||
-                (w == 16 && stringEqAt(src, i, "AlienPreludeText") != nil) ||
-                (w == 17 && stringEqAt(src, i, "AlienPreludeShape") != nil) ||
-                (w == 15 && stringEqAt(src, i, "AlienPreludeDec") != nil) ||
-                (w == 19 && stringEqAt(src, i, "AlienPreludeVectors") != nil) ||
-                (w == 19 && stringEqAt(src, i, "AlienPreludeNumbers") != nil) ||
-                (w == 20 && stringEqAt(src, i, "AlienPreludeEquality") != nil) ||
-                (w == 4 && stringEqAt(src, i, "Init") != nil) ||
-                (w == 3 && stringEqAt(src, i, "Std") != nil))
+            return ((w == 12 && (stringEqAt(src, i, "AlienPrelude")) != nil) ||
+                (w == 16 && (stringEqAt(src, i, "AlienPreludeCore")) != nil) ||
+                (w == 16 && (stringEqAt(src, i, "AlienPreludeText")) != nil) ||
+                (w == 17 && (stringEqAt(src, i, "AlienPreludeShape")) != nil) ||
+                (w == 15 && (stringEqAt(src, i, "AlienPreludeDec")) != nil) ||
+                (w == 19 && (stringEqAt(src, i, "AlienPreludeVectors")) != nil) ||
+                (w == 19 && (stringEqAt(src, i, "AlienPreludeNumbers")) != nil) ||
+                (w == 20 && (stringEqAt(src, i, "AlienPreludeEquality")) != nil) ||
+                (w == 4 && (stringEqAt(src, i, "Init")) != nil) ||
+                (w == 3 && (stringEqAt(src, i, "Std")) != nil))
         }()) != nil)
 }
 
@@ -2374,7 +2375,7 @@ private func xalStLeanAllowedImportEnd(_ src: String, _ ed: Int64, _ n: Int64) -
         let me = xalStLeanNameEnd(src, p, n)
         if (me < 0 || me == p) {
             return -1
-        } else if ((me - p) == 3 && stringEqAt(src, p, "all") != nil) {
+        } else if ((me - p) == 3 && (stringEqAt(src, p, "all")) != nil) {
             return xalStLeanAllowedImportEnd(src, me, n)
         } else if xalStLeanImportOkP(src, p, me) {
             return me
@@ -2393,8 +2394,8 @@ private func xalStLeanAllowedSetOptionEnd(_ src: String, _ ed: Int64, _ n: Int64
     } else {
         let oe = xalStLeanNameEnd(src, p, n)
         let w = oe - p
-        if ((w == 22 && stringEqAt(src, p, "linter.unusedVariables") != nil) ||
-            (w == 24 && stringEqAt(src, p, "linter.unusedSectionVars") != nil)) {
+        if ((w == 22 && (stringEqAt(src, p, "linter.unusedVariables")) != nil) ||
+            (w == 24 && (stringEqAt(src, p, "linter.unusedSectionVars")) != nil)) {
             return oe
         } else {
             return -1
@@ -2408,97 +2409,97 @@ private func xalStLeanAllowedSetOptionEnd(_ src: String, _ ed: Int64, _ n: Int64
 /// else 0.
 private func xalStLeanGuardKw(_ src: String, _ i: Int64, _ ed: Int64) -> Int64 {
     let w = ed - i
-    if (w == 6 && stringEqAt(src, i, "opaque") != nil) {
+    if (w == 6 && (stringEqAt(src, i, "opaque")) != nil) {
         return 1
-    } else if (w == 10 && stringEqAt(src, i, "set_option") != nil) {
+    } else if (w == 10 && (stringEqAt(src, i, "set_option")) != nil) {
         return 3
-    } else if (w == 6 && stringEqAt(src, i, "import") != nil) {
+    } else if (w == 6 && (stringEqAt(src, i, "import")) != nil) {
         return 4
-    } else if ((w == 4 && (stringEqAt(src, i, "elab") != nil || stringEqAt(src, i, "meta") != nil)) ||
+    } else if ((w == 4 && ((stringEqAt(src, i, "elab")) != nil || (stringEqAt(src, i, "meta")) != nil)) ||
         (w == 5 &&
-            (stringEqAt(src, i, "admit") != nil ||
-                stringEqAt(src, i, "axiom") != nil ||
-                stringEqAt(src, i, "csimp") != nil ||
-                stringEqAt(src, i, "debug") != nil ||
-                stringEqAt(src, i, "infix") != nil ||
-                stringEqAt(src, i, "lcAny") != nil ||
-                stringEqAt(src, i, "lcInv") != nil ||
-                stringEqAt(src, i, "macro") != nil ||
-                stringEqAt(src, i, "sorry") != nil)) ||
+            ((stringEqAt(src, i, "admit")) != nil ||
+                (stringEqAt(src, i, "axiom")) != nil ||
+                (stringEqAt(src, i, "csimp")) != nil ||
+                (stringEqAt(src, i, "debug")) != nil ||
+                (stringEqAt(src, i, "infix")) != nil ||
+                (stringEqAt(src, i, "lcAny")) != nil ||
+                (stringEqAt(src, i, "lcInv")) != nil ||
+                (stringEqAt(src, i, "macro")) != nil ||
+                (stringEqAt(src, i, "sorry")) != nil)) ||
         (w == 6 &&
-            (stringEqAt(src, i, "config") != nil ||
-                stringEqAt(src, i, "extern") != nil ||
-                stringEqAt(src, i, "infixl") != nil ||
-                stringEqAt(src, i, "infixr") != nil ||
-                stringEqAt(src, i, "lcCast") != nil ||
-                stringEqAt(src, i, "lcVoid") != nil ||
-                stringEqAt(src, i, "native") != nil ||
-                stringEqAt(src, i, "prefix") != nil ||
-                stringEqAt(src, i, "syntax") != nil ||
-                stringEqAt(src, i, "unsafe") != nil)) ||
+            ((stringEqAt(src, i, "config")) != nil ||
+                (stringEqAt(src, i, "extern")) != nil ||
+                (stringEqAt(src, i, "infixl")) != nil ||
+                (stringEqAt(src, i, "infixr")) != nil ||
+                (stringEqAt(src, i, "lcCast")) != nil ||
+                (stringEqAt(src, i, "lcVoid")) != nil ||
+                (stringEqAt(src, i, "native")) != nil ||
+                (stringEqAt(src, i, "prefix")) != nil ||
+                (stringEqAt(src, i, "syntax")) != nil ||
+                (stringEqAt(src, i, "unsafe")) != nil)) ||
         (w == 7 &&
-            (stringEqAt(src, i, "by_elab") != nil ||
-                stringEqAt(src, i, "lcProof") != nil ||
-                stringEqAt(src, i, "partial") != nil ||
-                stringEqAt(src, i, "postfix") != nil ||
-                stringEqAt(src, i, "run_cmd") != nil ||
-                stringEqAt(src, i, "run_tac") != nil ||
-                stringEqAt(src, i, "simproc") != nil ||
-                stringEqAt(src, i, "sorryAx") != nil)) ||
+            ((stringEqAt(src, i, "by_elab")) != nil ||
+                (stringEqAt(src, i, "lcProof")) != nil ||
+                (stringEqAt(src, i, "partial")) != nil ||
+                (stringEqAt(src, i, "postfix")) != nil ||
+                (stringEqAt(src, i, "run_cmd")) != nil ||
+                (stringEqAt(src, i, "run_tac")) != nil ||
+                (stringEqAt(src, i, "simproc")) != nil ||
+                (stringEqAt(src, i, "sorryAx")) != nil)) ||
         (w == 8 &&
-            (stringEqAt(src, i, "bv_check") != nil ||
-                stringEqAt(src, i, "dsimproc") != nil ||
-                stringEqAt(src, i, "lcErased") != nil ||
-                stringEqAt(src, i, "notation") != nil ||
-                stringEqAt(src, i, "run_elab") != nil ||
-                stringEqAt(src, i, "run_meta") != nil)) ||
+            ((stringEqAt(src, i, "bv_check")) != nil ||
+                (stringEqAt(src, i, "dsimproc")) != nil ||
+                (stringEqAt(src, i, "lcErased")) != nil ||
+                (stringEqAt(src, i, "notation")) != nil ||
+                (stringEqAt(src, i, "run_elab")) != nil ||
+                (stringEqAt(src, i, "run_meta")) != nil)) ||
         (w == 9 &&
-            (stringEqAt(src, i, "bv_decide") != nil ||
-                stringEqAt(src, i, "byAsSorry") != nil ||
-                stringEqAt(src, i, "init_quot") != nil ||
-                stringEqAt(src, i, "reduceNat") != nil)) ||
+            ((stringEqAt(src, i, "bv_decide")) != nil ||
+                (stringEqAt(src, i, "byAsSorry")) != nil ||
+                (stringEqAt(src, i, "init_quot")) != nil ||
+                (stringEqAt(src, i, "reduceNat")) != nil)) ||
         (w == 10 &&
-            (stringEqAt(src, i, "bv_decide?") != nil ||
-                stringEqAt(src, i, "elab_rules") != nil ||
-                stringEqAt(src, i, "initialize") != nil ||
-                stringEqAt(src, i, "reduceBool") != nil ||
-                stringEqAt(src, i, "unsafeCast") != nil)) ||
+            ((stringEqAt(src, i, "bv_decide?")) != nil ||
+                (stringEqAt(src, i, "elab_rules")) != nil ||
+                (stringEqAt(src, i, "initialize")) != nil ||
+                (stringEqAt(src, i, "reduceBool")) != nil ||
+                (stringEqAt(src, i, "unsafeCast")) != nil)) ||
         (w == 11 &&
-            (stringEqAt(src, i, "cbv_simproc") != nil ||
-                stringEqAt(src, i, "macro_rules") != nil ||
-                stringEqAt(src, i, "ofReduceNat") != nil)) ||
+            ((stringEqAt(src, i, "cbv_simproc")) != nil ||
+                (stringEqAt(src, i, "macro_rules")) != nil ||
+                (stringEqAt(src, i, "ofReduceNat")) != nil)) ||
         (w == 12 &&
-            (stringEqAt(src, i, "DecideConfig") != nil ||
-                stringEqAt(src, i, "ofReduceBool") != nil ||
-                stringEqAt(src, i, "proofAsSorry") != nil ||
-                stringEqAt(src, i, "simproc_decl") != nil ||
-                stringEqAt(src, i, "skipKernelTC") != nil)) ||
+            ((stringEqAt(src, i, "DecideConfig")) != nil ||
+                (stringEqAt(src, i, "ofReduceBool")) != nil ||
+                (stringEqAt(src, i, "proofAsSorry")) != nil ||
+                (stringEqAt(src, i, "simproc_decl")) != nil ||
+                (stringEqAt(src, i, "skipKernelTC")) != nil)) ||
         (w == 13 &&
-            (stringEqAt(src, i, "dsimproc_decl") != nil ||
-                stringEqAt(src, i, "lcUnreachable") != nil ||
-                stringEqAt(src, i, "native_decide") != nil ||
-                stringEqAt(src, i, "trustCompiler") != nil)) ||
+            ((stringEqAt(src, i, "dsimproc_decl")) != nil ||
+                (stringEqAt(src, i, "lcUnreachable")) != nil ||
+                (stringEqAt(src, i, "native_decide")) != nil ||
+                (stringEqAt(src, i, "trustCompiler")) != nil)) ||
         (w == 14 &&
-            (stringEqAt(src, i, "implemented_by") != nil || stringEqAt(src, i, "warningAsError") != nil)) ||
-        (w == 15 && stringEqAt(src, i, "builtin_simproc") != nil) ||
+            ((stringEqAt(src, i, "implemented_by")) != nil || (stringEqAt(src, i, "warningAsError")) != nil)) ||
+        (w == 15 && (stringEqAt(src, i, "builtin_simproc")) != nil) ||
         (w == 16 &&
-            (stringEqAt(src, i, "binder_predicate") != nil ||
-                stringEqAt(src, i, "builtin_dsimproc") != nil ||
-                stringEqAt(src, i, "cbv_simproc_decl") != nil ||
-                stringEqAt(src, i, "grind_propagator") != nil ||
-                stringEqAt(src, i, "tactic_extension") != nil)) ||
+            ((stringEqAt(src, i, "binder_predicate")) != nil ||
+                (stringEqAt(src, i, "builtin_dsimproc")) != nil ||
+                (stringEqAt(src, i, "cbv_simproc_decl")) != nil ||
+                (stringEqAt(src, i, "grind_propagator")) != nil ||
+                (stringEqAt(src, i, "tactic_extension")) != nil)) ||
         (w == 18 &&
-            (stringEqAt(src, i, "builtin_initialize") != nil ||
-                stringEqAt(src, i, "declare_syntax_cat") != nil)) ||
-        (w == 19 && stringEqAt(src, i, "builtin_cbv_simproc") != nil) ||
-        (w == 20 && stringEqAt(src, i, "builtin_simproc_decl") != nil) ||
-        (w == 21 && stringEqAt(src, i, "builtin_dsimproc_decl") != nil) ||
-        (w == 22 && stringEqAt(src, i, "terminalTacticsAsSorry") != nil) ||
-        (w == 23 && stringEqAt(src, i, "allowUnsafeReducibility") != nil) ||
+            ((stringEqAt(src, i, "builtin_initialize")) != nil ||
+                (stringEqAt(src, i, "declare_syntax_cat")) != nil)) ||
+        (w == 19 && (stringEqAt(src, i, "builtin_cbv_simproc")) != nil) ||
+        (w == 20 && (stringEqAt(src, i, "builtin_simproc_decl")) != nil) ||
+        (w == 21 && (stringEqAt(src, i, "builtin_dsimproc_decl")) != nil) ||
+        (w == 22 && (stringEqAt(src, i, "terminalTacticsAsSorry")) != nil) ||
+        (w == 23 && (stringEqAt(src, i, "allowUnsafeReducibility")) != nil) ||
         (w == 24 &&
-            (stringEqAt(src, i, "builtin_cbv_simproc_decl") != nil ||
-                stringEqAt(src, i, "builtin_grind_propagator") != nil ||
-                stringEqAt(src, i, "declare_simp_like_tactic") != nil))) {
+            ((stringEqAt(src, i, "builtin_cbv_simproc_decl")) != nil ||
+                (stringEqAt(src, i, "builtin_grind_propagator")) != nil ||
+                (stringEqAt(src, i, "declare_simp_like_tactic")) != nil))) {
         return 2
     } else {
         return 0
@@ -2548,7 +2549,7 @@ private func xalStLeanOpaques(_ src: String, _ i: Int64, _ n: Int64, _ count: In
         return -1
     } else if i >= n {
         return count
-    } else if (stringEqAt(src, i, "--") != nil || stringEqAt(src, i, "/-") != nil) {
+    } else if ((stringEqAt(src, i, "--")) != nil || (stringEqAt(src, i, "/-")) != nil) {
         if xalStLeanGapP(src, i) {
             return xalStLeanOpaques(src, xalStLeanTriviaEnd(src, i, n), n, count)
         } else {
@@ -2575,7 +2576,7 @@ private func xalStLeanOpaques(_ src: String, _ i: Int64, _ n: Int64, _ count: In
             return -1
         } else if dots >= 2 {
             return xalStLeanOpaques(src, i + dots, n, count)
-        } else if (dots == 1 && next < n && xalStDigitP(byte(src, next)) != nil) {
+        } else if (dots == 1 && next < n && (xalStDigitP(byte(src, next))) != nil) {
             return xalStLeanOpaques(src, xalStLeanDigitsEnd(src, next, n), n, count)
         } else {
             let base = ((c == 46 || c == 96) ? next : i)
@@ -2975,22 +2976,22 @@ private func xalStPreludeOpaque() -> Bool {
     let seam = xalStPreludeSeamMutant(parts, 0, nil)
     let ok = (xalStPreludePartsOpaqueOkP(parts) &&
         xalStPreludeOpaqueOkP(src) &&
-        xalStrContainsP(src, "class AValModel where") != nil &&
+        (xalStrContainsP(src, "class AValModel where")) != nil &&
         xalStPreludeOpaqueOkP(bytesConcat(xalListMap({ (p: (String, String)) -> String in p.1 }, seam))) &&
         !xalStPreludePartsOpaqueOkP(seam) &&
         xalStPreludeOpaqueOkP(src + decoys) &&
         xalStLeanOpaqueCount(decoys) == 0 &&
         !(xalStPreludeOpaqueOkP("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n")) &&
         !(xalStPreludeOpaqueOkP("opaque reviewExtra : Bool := false\n")) &&
-        xalListAllP(
+        (xalListAllP(
             { (suffix: String) -> Bool in
                 let mutant = src + suffix
                 return (xalStLeanOpaqueCount(mutant) == 1 && !xalStPreludeOpaqueOkP(mutant))
             },
             extra
-        ) != nil &&
-        xalListAllP({ (term: String) -> Bool in xalStLeanOpaqueCount(term) == -1 }, interpolated) != nil &&
-        xalListAllP({ (suffix: String) -> Bool in xalStLeanOpaqueCount(src + suffix) == -1 }, forbidden) != nil)
+        )) != nil &&
+        (xalListAllP({ (term: String) -> Bool in xalStLeanOpaqueCount(term) == -1 }, interpolated)) != nil &&
+        (xalListAllP({ (suffix: String) -> Bool in xalStLeanOpaqueCount(src + suffix) == -1 }, forbidden)) != nil)
     return xalStReport(
         "prelude-zero-opaque",
         ok,
@@ -3027,7 +3028,7 @@ private func xalStPreludeJob(_ tmpDir: String, _ suffix: String, _ imports: [Str
     let preLean = tmpDir + "/" + modName + ".lean"
     let preOlean = tmpDir + "/" + modName + ".olean"
     let src = xalStPreludeModuleSrc(imports, body)
-    if xalStrContainsP(src, "sorry") != nil {
+    if (xalStrContainsP(src, "sorry")) != nil {
         fatalError(modName + ": forbidden sorry/sorryAx in prelude source")
     }
     if !xalStPreludeOpaqueOkP(src) {
@@ -3045,15 +3046,15 @@ private func xalStCheckPreludeResult(_ job: Any?, _ ex: Any?) -> Bool {
     let err = nth(2, ex)
     let hasOlean = xalRegularFileP(nth(2, job))
     if (rc == 0 &&
-        xalStNoSorryAxP(out, err) != nil &&
-        xalStNoWarnP(out, err) != nil &&
+        (xalStNoSorryAxP(out, err)) != nil &&
+        (xalStNoWarnP(out, err)) != nil &&
         hasOlean != nil) {
         return true
     } else {
         return xalStReport(
             job.0,
             nil,
-            "Lean prelude build: rc=" + String(rc) + " olean=" + (hasOlean != nil ? "t" : "nil") + "\n" + out + err
+            "Lean prelude build: rc=" + String(rc) + " olean=" + ((hasOlean != nil ? "t" : "nil")) + "\n" + out + err
         )
     }
 }
@@ -3139,7 +3140,7 @@ func xalStBuildPrelude(_ leanBin: Any?, _ tmpDir: Any?, _ jobs: Any?, _ threads:
 /// Prints a standardized `[PASS]` or `[FAIL]` self-test line with optional diagnostic detail.
 // !caps: !io
 func xalStReport(_ name: Any?, _ ok: Any?, _ detail: Any?) -> Any? {
-    print((ok != nil ? "[PASS] " : "[FAIL] ") + name + (Int64(detail.count) == 0 ? "" : " -- " + detail))
+    print(((ok != nil ? "[PASS] " : "[FAIL] ")) + name + ((Int64(detail.count) == 0 ? "" : " -- " + detail)))
     return ok
 }
 
@@ -3265,10 +3266,10 @@ func xalStPurityReject() -> Any? {
         if (p3.0 != nil && r3.0 != nil) {
             let (ok, lc, _dc, _lc) = xalTranslateProgram(p3.1, "ContainerParity")
             return (ok != nil &&
-                xalStrContainsP(lc, "aMapGetOr") != nil &&
-                xalStrContainsP(lc, "aMapGetOrList_remove_ne") != nil &&
-                xalStrContainsP(lc, "aVecGetOr") != nil &&
-                xalStrContainsP(lc, "aListHeadOr") != nil)
+                (xalStrContainsP(lc, "aMapGetOr")) != nil &&
+                (xalStrContainsP(lc, "aMapGetOrList_remove_ne")) != nil &&
+                (xalStrContainsP(lc, "aVecGetOr")) != nil &&
+                (xalStrContainsP(lc, "aListHeadOr")) != nil)
         } else {
             return nil
         }
@@ -3363,19 +3364,19 @@ func xalStAxiomsAllowedLoop(_ s: String, _ i: Int64) -> Bool {
 /// same favour: a check that trusts the compiler is not a proof, so none may reach a PASS.
 func xalStNoSorryAxP(_ out: Any?, _ err: Any?) -> Any? {
     let both = out + "\n" + err
-    return (!(xalStrContainsP(both, "sorryAx") != nil) &&
-        !(xalStrContainsP(both, "uses 'sorry'") != nil) &&
-        !(xalStrContainsP(both, "uses `sorry`") != nil) &&
-        !(xalStrContainsP(both, "native_decide") != nil) &&
-        !(xalStrContainsP(both, "_native.") != nil) &&
-        !(xalStrContainsP(both, "ofReduceBool") != nil) &&
-        !(xalStrContainsP(both, "ofReduceNat") != nil) &&
-        !(xalStrContainsP(both, "trustCompiler") != nil) &&
+    return (!((xalStrContainsP(both, "sorryAx")) != nil) &&
+        !((xalStrContainsP(both, "uses 'sorry'")) != nil) &&
+        !((xalStrContainsP(both, "uses `sorry`")) != nil) &&
+        !((xalStrContainsP(both, "native_decide")) != nil) &&
+        !((xalStrContainsP(both, "_native.")) != nil) &&
+        !((xalStrContainsP(both, "ofReduceBool")) != nil) &&
+        !((xalStrContainsP(both, "ofReduceNat")) != nil) &&
+        !((xalStrContainsP(both, "trustCompiler")) != nil) &&
         xalStAxiomsAllowedLoop(both, 0))
 }
 
 /// Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr.
 func xalStNoWarnP(_ out: Any?, _ err: Any?) -> Any? {
-    return (!(xalStrContainsP(out, "warning:") != nil) && !(xalStrContainsP(err, "warning:") != nil))
+    return (!((xalStrContainsP(out, "warning:")) != nil) && !((xalStrContainsP(err, "warning:")) != nil))
 }
 

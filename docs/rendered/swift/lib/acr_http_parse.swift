@@ -295,7 +295,7 @@ enum AcrHttpParse {
     static func startsWithP(_ s: String, _ prefix: String) -> Bool {
         let ns = Int64(s.count)
         let np = Int64(prefix.count)
-        return (np <= ns && stringEqAt(s, 0, prefix) != nil)
+        return (np <= ns && (stringEqAt(s, 0, prefix)) != nil)
     }
 
     /// Returns the standard HTTP/1.1 reason phrase for status code.
@@ -422,7 +422,8 @@ enum AcrHttpParse {
     /// Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
     private static func eqCiSliceP(_ raw: String, _ lo: Int64, _ hi: Int64, _ target: String) -> Bool {
         let n = Int64(target.count)
-        return ((hi - lo) == n && (stringEqAt(raw, lo, target) != nil || eqCiSliceLoop(raw, lo, target, 0, n)))
+        return ((hi - lo) == n &&
+            ((stringEqAt(raw, lo, target)) != nil || eqCiSliceLoop(raw, lo, target, 0, n)))
     }
 
     /// Case-insensitive match of field-name bytes raw[lo..lo+n) against target, a lowercase name of letters and '-' of
@@ -675,9 +676,9 @@ enum AcrHttpParse {
                     let v = ({
                         if vlo >= vhi {
                             return ""
-                        } else if (k == "connection" && (vhi - vlo) == 10 && stringEqAt(raw, vlo, "keep-alive") != nil) {
+                        } else if (k == "connection" && (vhi - vlo) == 10 && (stringEqAt(raw, vlo, "keep-alive")) != nil) {
                             return "keep-alive"
-                        } else if (k == "connection" && (vhi - vlo) == 5 && stringEqAt(raw, vlo, "close") != nil) {
+                        } else if (k == "connection" && (vhi - vlo) == 5 && (stringEqAt(raw, vlo, "close")) != nil) {
                             return "close"
                         } else {
                             return sub(raw, vlo, vhi)
@@ -706,15 +707,15 @@ enum AcrHttpParse {
     /// Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
     private static func internMethod(_ raw: String, _ lo: Int64, _ hi: Int64) -> String {
         let n = hi - lo
-        if (n == 3 && stringEqAt(raw, lo, "GET") != nil) {
+        if (n == 3 && (stringEqAt(raw, lo, "GET")) != nil) {
             return "GET"
-        } else if (n == 4 && stringEqAt(raw, lo, "POST") != nil) {
+        } else if (n == 4 && (stringEqAt(raw, lo, "POST")) != nil) {
             return "POST"
-        } else if (n == 4 && stringEqAt(raw, lo, "HEAD") != nil) {
+        } else if (n == 4 && (stringEqAt(raw, lo, "HEAD")) != nil) {
             return "HEAD"
-        } else if (n == 3 && stringEqAt(raw, lo, "PUT") != nil) {
+        } else if (n == 3 && (stringEqAt(raw, lo, "PUT")) != nil) {
             return "PUT"
-        } else if (n == 6 && stringEqAt(raw, lo, "DELETE") != nil) {
+        } else if (n == 6 && (stringEqAt(raw, lo, "DELETE")) != nil) {
             return "DELETE"
         } else {
             return sub(raw, lo, hi)
@@ -761,9 +762,9 @@ enum AcrHttpParse {
     /// Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
     private static func internVersion(_ raw: String, _ lo: Int64, _ hi: Int64) -> String {
         let n = hi - lo
-        if (n == 8 && stringEqAt(raw, lo, "HTTP/1.1") != nil) {
+        if (n == 8 && (stringEqAt(raw, lo, "HTTP/1.1")) != nil) {
             return "HTTP/1.1"
-        } else if (n == 8 && stringEqAt(raw, lo, "HTTP/1.0") != nil) {
+        } else if (n == 8 && (stringEqAt(raw, lo, "HTTP/1.0")) != nil) {
             return "HTTP/1.0"
         } else {
             return sub(raw, lo, hi)
@@ -773,7 +774,7 @@ enum AcrHttpParse {
     /// Returns t if raw[lo..hi) is "HTTP/1." followed by a single minor-version digit.
     private static func http1VersionRangeP(_ raw: String, _ lo: Int64, _ hi: Int64) -> Bool {
         return ((hi - lo) == 8 &&
-            stringEqAt(raw, lo, "HTTP/1.") != nil &&
+            (stringEqAt(raw, lo, "HTTP/1.")) != nil &&
             ({
                 let d = charCodeAt(raw, lo + 7)
                 return (d >= 48 && d <= 57)
@@ -803,7 +804,7 @@ enum AcrHttpParse {
     /// Returns old when raw[lo..hi) repeats its bytes, else a fresh copy of that range, so a request target that
     /// repeats the previous one on the connection shares its string and needs no record update.
     private static func reuseRange(_ raw: String, _ lo: Int64, _ hi: Int64, _ old: String) -> String {
-        if (Int64(old.count) == (hi - lo) && stringEqAt(raw, lo, old) != nil) {
+        if (Int64(old.count) == (hi - lo) && (stringEqAt(raw, lo, old)) != nil) {
             return old
         } else {
             return sub(raw, lo, hi)
@@ -815,13 +816,13 @@ enum AcrHttpParse {
     /// old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
     private static func parseRequestLineRange(_ raw: String, _ start: Int64, _ n: Int64, _ oldPath: String, _ oldQuery: String) -> ReqLine {
         let known = ({
-            if stringEqAt(raw, start, "GET ") != nil {
+            if (stringEqAt(raw, start, "GET ")) != nil {
                 return "GET"
-            } else if stringEqAt(raw, start, "POST ") != nil {
+            } else if (stringEqAt(raw, start, "POST ")) != nil {
                 return "POST"
-            } else if stringEqAt(raw, start, "HEAD ") != nil {
+            } else if (stringEqAt(raw, start, "HEAD ")) != nil {
                 return "HEAD"
-            } else if stringEqAt(raw, start, "PUT ") != nil {
+            } else if (stringEqAt(raw, start, "PUT ")) != nil {
                 return "PUT"
             } else {
                 return nil
@@ -1009,7 +1010,7 @@ enum AcrHttpParse {
         } else {
             let literal = sub(s, 0, end + 1)
             return (bytesFindByte(literal, 1, 58) >= 0 &&
-                Tls.acrTlsHostnameMatch(literal, [literal], "", true) != nil)
+                (Tls.acrTlsHostnameMatch(literal, [literal], "", true)) != nil)
         }
     }
 
@@ -1021,7 +1022,7 @@ enum AcrHttpParse {
                     let colon = bytesFindByte(path, 0, 58)
                     let first = colon + 3
                     return (colon > 0 &&
-                        stringEqAt(path, colon, "://") != nil &&
+                        (stringEqAt(path, colon, "://")) != nil &&
                         first < Int64(path.count) &&
                         !(byte(path, first) == 47))
                 }()) != nil))
@@ -1098,7 +1099,7 @@ enum AcrHttpParse {
             } else if pending == 0 {
                 return readHeaderRange(fd, chunk, 0, maxBytes, timeoutMs, 0)
             } else {
-                let nextBuf = (start == 0 ? buf : sub(buf, start, blen)) + chunk
+                let nextBuf = ((start == 0 ? buf : sub(buf, start, blen))) + chunk
                 let nextScan = (pending > 3 ? pending - 3 : 0)
                 return readHeaderRange(fd, nextBuf, 0, maxBytes, timeoutMs, nextScan)
             }
@@ -1264,7 +1265,7 @@ enum AcrHttpParse {
                     return br
                 } else {
                     let chunkWire = br[1]
-                    if !(stringEqAt(chunkWire, sz, "\r\n") != nil) {
+                    if !((stringEqAt(chunkWire, sz, "\r\n")) != nil) {
                         return ["err", "missing chunk CRLF", ""]
                     } else {
                         return readChunkedBounded(
@@ -1763,7 +1764,7 @@ enum AcrHttpParse {
                 let br = readExactLoopDl(s1, lr.rest, sz + 2, dl)
                 if !(br.tag == "ok") {
                     return br
-                } else if !(stringEqAt(br.data, sz, "\r\n") != nil) {
+                } else if !((stringEqAt(br.data, sz, "\r\n")) != nil) {
                     return DlRes(tag: "bad", data: "missing chunk CRLF", rest: "", src: br.src)
                 } else {
                     return readChunkedDlBounded(
@@ -2127,7 +2128,7 @@ enum AcrHttpParse {
     /// repeated field has a merged value longer than any one line's, and a Set-Cookie list is not a string.
     private static func singleFieldValue(_ hdrs: HttpHeaders, _ k: String, _ w: String, _ lo: Int64, _ hi: Int64) -> String? {
         let pv = hdrs[k]
-        if (stringp(pv) && Int64(pv.count) == (hi - lo) && stringEqAt(w, lo, pv) != nil) {
+        if (stringp(pv) && Int64(pv.count) == (hi - lo) && (stringEqAt(w, lo, pv)) != nil) {
             return pv
         } else {
             return nil
@@ -2185,7 +2186,7 @@ enum AcrHttpParse {
         let req = rr[2]
         if (!(rr[5] != nil) || req == nil) {
             return nil
-        } else if (Int64(chunk.count) == Int64(w.count) && stringEqAt(chunk, 0, w) != nil) {
+        } else if (Int64(chunk.count) == Int64(w.count) && (stringEqAt(chunk, 0, w)) != nil) {
             return rr
         } else {
             let hdrs = req[":headers"]

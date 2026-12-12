@@ -407,7 +407,7 @@ func xanStT12SymPolyvecRefine() -> Any? {
         eq3.0 != nil &&
         eqb1.0 == nil &&
         eqb2.0 == nil)
-    return (xanStReport(
+    return ((xanStReport(
             "t12-sym-polyvec-refine",
             ok,
             ({
@@ -433,7 +433,7 @@ func xanStT12SymPolyvecRefine() -> Any? {
                     return "positive=" + String(gr.1) + " rejected=" + String(br.1) + "/" + String(br.1) + " case_vcs=" + String(cnt.1[3]) + " case_kernel_certs=" + String(cnt.1[4]) + " field_vcs=" + String(cnt6.1[3]) + " field_kernel_certs=" + String(cnt6.1[4]) + " equiv_valid=3/3 equiv_bad_rejected=2/2"
                 }
             }())
-        ) != nil &&
+        )) != nil &&
         xanStT21cVecn() != nil)
 }
 

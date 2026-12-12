@@ -393,20 +393,20 @@ fun xarCompactExprCtx(expr: Any?, bound: Any?, stbl: Any?, modCtx: Any?): Any? {
         } else {
             val hn = hd.toString()
             when {
-                xarStrEq2(hn, "quote", "__xa_vec_lit") != null -> {
+                (xarStrEq2(hn, "quote", "__xa_vec_lit")) != null -> {
                     return expr
                 }
                 (hn == "quasiquote" && xarProperListLen(args) == 1L) -> {
                     return listOf(hd, xarCompactQqCtx(args.first, 1L, bound, stbl, modCtx))
                 }
-                (xarStrEq2(hn, "mv-let", "bind") != null && pairp(args) && pairp(args.second)) -> {
+                ((xarStrEq2(hn, "mv-let", "bind")) != null && pairp(args) && pairp(args.second)) -> {
                     val vars = args.first
                     val prod2 = xarCompactExprCtx(cadr(args), bound, stbl, modCtx)
                     val bound2 = xarCompactBindVarList(vars, bound)
                     val body2 = xarCompactExprListCtx(cddr(args), bound2, stbl, modCtx, null)
                     return Pair("bind", Pair(vars, Pair(prod2, body2)))
                 }
-                (xarStrEq2(hn, "let", "par-let") != null && pairp(args) && xarProperListP(args.first) != null) -> {
+                ((xarStrEq2(hn, "let", "par-let")) != null && pairp(args) && xarProperListP(args.first) != null) -> {
                     val (bnds2, bound2) = xarCompactLetBndsCtx(args.first, bound, bound, stbl, modCtx, null)
                     return Pair(if (hn == "par-let") "par-let" else "let", Pair(bnds2, xarCompactExprListCtx(args.second, bound2, stbl, modCtx, null)))
                 }
@@ -436,7 +436,7 @@ fun xarCompactExprCtx(expr: Any?, bound: Any?, stbl: Any?, modCtx: Any?): Any? {
                 (hn == "pack-dyn" && pairp(args) && pairp(args.second)) -> {
                     return Pair(hd, Pair(args.first, xarCompactExprListCtx(args.second, bound, stbl, modCtx, null)))
                 }
-                xarStrEq2(hn, "with-arena", "->>") != null -> {
+                (xarStrEq2(hn, "with-arena", "->>")) != null -> {
                     return Pair(hd, xarCompactExprListCtx(args, bound, stbl, modCtx, null))
                 }
                 (hn == "make-map" && args == null) -> {
@@ -470,7 +470,7 @@ fun xarCompactTopFormCtxB(f: Any?, topBound: Any?, stbl: Any?, modCtx: Any?): An
                 xarFnHdrP(cadr(f)) != null) -> {
                 val (_fsym, _fraw, tps0) = xarSplitFnHdr(cadr(f))
                 val (tps, evs) = xarPartitionTparams(tps0)
-                val nhd = if (xarStrEq2(hn, "defun", "def") != null) "def" else "def-"
+                val nhd = if ((xarStrEq2(hn, "defun", "def")) != null) "def" else "def-"
                 val fname = cadr(f)
                 val tpset = if (tps == null) null else xarTparamStrsToSet(tps, emptyMap())
                 val evset = if (evs == null) null else xarTparamStrsToSet(evs, emptyMap())
@@ -499,7 +499,7 @@ fun xarCompactTopFormCtxB(f: Any?, topBound: Any?, stbl: Any?, modCtx: Any?): An
                 val bound = xarCompactBindParams(params, topBound)
                 return Pair(f.first, Pair(cadr(f), Pair(params, xarCompactExprListCtx(body, bound, stbl, modCtx, null))))
             }
-            (xarStrEq2(hn, "defstruct", "struct") != null &&
+            ((xarStrEq2(hn, "defstruct", "struct")) != null &&
                 flen >= 2L &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) -> {
                 return Pair("struct", f.second)
@@ -513,7 +513,7 @@ fun xarCompactTopFormCtxB(f: Any?, topBound: Any?, stbl: Any?, modCtx: Any?): An
             xarT21aNewtypeFormP(f) != null -> {
                 return f
             }
-            xarStrEq2(hn, "export", "import") != null -> {
+            (xarStrEq2(hn, "export", "import")) != null -> {
                 return f
             }
             (hn == "module" && flen >= 2L && symbolp(cadr(f))) -> {
@@ -641,7 +641,7 @@ fun xarFmtCompactFlatLoop(stk: Any?, out: Any?): Any? {
                     (symbolp(item.first) &&
                         (item.first == "fn" || item.first == "function") &&
                         xarProperListLen(item) == 4L &&
-                        xarEffSpecValidP(nth(3L, item)) != null &&
+                        (xarEffSpecValidP(nth(3L, item))) != null &&
                         (cadr(item) == null || (nth(3L, item)) == null)) -> {
                         val pitem = cadr(item)
                         val ritem = nth(2L, item)
@@ -812,7 +812,7 @@ fun xarFmtCompactDefun(hn: Any?, node: Any?, col: Any?): Any? {
     val hdr1 = if (hasRet != null) hdr0 + " -> " + xarFmtCompactFlat(cadr(rest)) else hdr0
     val rest1 = if (hasRet != null) cddr(rest) else rest
     val hasCap = (pairp(rest1) &&
-        (xarCapSpecValidEvP(rest1.first, evset) != null || xarT18bEffArgP(rest1.first) != null) &&
+        ((xarCapSpecValidEvP(rest1.first, evset)) != null || xarT18bEffArgP(rest1.first) != null) &&
         pairp(rest1.second))
     val hdr = if (hasCap != null) hdr1 + " " + xarFmtCompactFlat(rest1.first) else hdr1
     val body = if (hasCap != null) rest1.second else rest1
@@ -958,10 +958,10 @@ fun xarFmtCompactNode(node: Any?, col: Any?): Any? {
                             val sep = "\n" + xarSpacesLoop(bcol, null)
                             return "(" + hn + xarT15CompactRecordItems(node.second, bcol, sep, null) + ")"
                         }
-                        (xarStrEq2(hn, "fn", "function") != null &&
+                        ((xarStrEq2(hn, "fn", "function")) != null &&
                             ((len == 3L && cadr(node) == null) ||
                                 (len == 4L &&
-                                    xarEffSpecValidP(nth(3L, node)) != null &&
+                                    (xarEffSpecValidP(nth(3L, node))) != null &&
                                     (cadr(node) == null || (nth(3L, node)) == null)))) -> {
                             val bcol = col + 2L
                             val sep = "\n" + xarSpacesLoop(bcol, null)
@@ -975,7 +975,7 @@ fun xarFmtCompactNode(node: Any?, col: Any?): Any? {
                             xarProperListP(cadr(node)) != null) -> {
                             return xarFmtCompactLet(hn, node, col)
                         }
-                        (xarStrEq2(hn, "bind", "mv-let") != null && len >= 3L) -> {
+                        ((xarStrEq2(hn, "bind", "mv-let")) != null && len >= 3L) -> {
                             return xarFmtCompactBind(hn, node, col)
                         }
                         (hn == "if" && (len == 3L || len == 4L)) -> {
@@ -986,7 +986,7 @@ fun xarFmtCompactNode(node: Any?, col: Any?): Any? {
                             val sep = "\n" + xarSpacesLoop(bcol, null)
                             return "(cond" + xarFmtCompactClauses(node.second, bcol, sep, null) + ")"
                         }
-                        (xarStrEq2(hn, "case", "match") != null && len >= 2L) -> {
+                        ((xarStrEq2(hn, "case", "match")) != null && len >= 2L) -> {
                             val scrut = cadr(node)
                             val sflat = xarFmtCompactFlat(scrut)
                             val scol = col + (hn.length + 2L)
@@ -1345,7 +1345,7 @@ fun xarCsBarTokP(s: Any?, i: Any?, end: Any?): Any? {
 }
 
 fun xarCsDecodeSym(s: Any?, i: Any?, end: Any?): Any? {
-    if (xarCsBarTokP(s, i, end) != null) {
+    if ((xarCsBarTokP(s, i, end)) != null) {
         return stringDowncase(xarCsBarNameLoop(s, i + 1L, end - 1L, null))
     } else {
         return stringDowncase(sub(s, i, end))
@@ -1360,7 +1360,7 @@ fun xarCsBindableSym(s: Any?, i: Any?, end: Any?): Any? {
         len <= 0L -> {
             return null
         }
-        xarCsBarTokP(s, i, end) != null -> {
+        (xarCsBarTokP(s, i, end)) != null -> {
             val low = stringDowncase(xarCsBarNameLoop(s, i + 1L, end - 1L, null))
             when {
                 low == "_" -> {
@@ -1396,7 +1396,7 @@ fun xarCsBindableSym(s: Any?, i: Any?, end: Any?): Any? {
                 }
                 else -> {
                     val low = stringDowncase(sub(s, i, end))
-                    if (xarStrEq2(low, "nil", "t") != null) {
+                    if ((xarStrEq2(low, "nil", "t")) != null) {
                         return null
                     } else {
                         return low
@@ -1471,7 +1471,7 @@ fun xarCsCloseFrame(stk: Any?): Any? {
             if (pk == "expr" &&
                 par[1] >= 1L &&
                 par[5] == null &&
-                !(xarCsMSymIn(fk, params, paramPair, bnd, bnds, bndsStar, pat) != null)) {
+                !((xarCsMSymIn(fk, params, paramPair, bnd, bnds, bndsStar, pat)) != null)) {
                 return rem
             } else {
                 val fextra = fr[4]
@@ -1489,7 +1489,7 @@ fun xarCsCloseFrame(stk: Any?): Any? {
                         (fk == "bnd" && pk == "bnds-star") -> {
                             fextra
                         }
-                        (xarCsMSymIn(fk, bnds, bndsStar) != null && xarCsMSymIn(pk, let, parLet, letStar) != null) -> {
+                        ((xarCsMSymIn(fk, bnds, bndsStar)) != null && (xarCsMSymIn(pk, let, parLet, letStar)) != null) -> {
                             fextra
                         }
                         (fk == "pat" && pk == "match-cl") -> {
@@ -1505,10 +1505,10 @@ fun xarCsCloseFrame(stk: Any?): Any? {
                         (fk == "params" && pk == "bind") -> {
                             fextra
                         }
-                        (fk == "param-pair" && xarCsMSymIn(pk, params, bnd) != null) -> {
+                        (fk == "param-pair" && (xarCsMSymIn(pk, params, bnd)) != null) -> {
                             fextra
                         }
-                        (fk == "bnd" && xarCsMSymIn(pk, bnds, bndsStar) != null) -> {
+                        (fk == "bnd" && (xarCsMSymIn(pk, bnds, bndsStar)) != null) -> {
                             fextra
                         }
                         (fk == "pat" && pk == "pat") -> {
@@ -1734,7 +1734,7 @@ fun xarCsHandleAtom(src: Any?, i: Any?, end: Any?, n: Any?, topfns: Any?, stk: A
                     val hn = xarCsDecodeSym(src, i, end)
                     val isBar = xarCsBarTokP(src, i, end)
                     when {
-                        xarPjtrMStrIn(hn, "quote", "export", "import", ":type") != null -> {
+                        (xarPjtrMStrIn(hn, "quote", "export", "import", ":type")) != null -> {
                             return Triple(Pair(listOf(fk, 1L, 1L, fbound, fextra, null, 0L), rem), spanStart, out)
                         }
                         hn == "pack-dyn" -> {
@@ -1759,11 +1759,11 @@ fun xarCsHandleAtom(src: Any?, i: Any?, end: Any?, n: Any?, topfns: Any?, stk: A
                                 return Triple(Pair(nfr, rem), spanStart, out)
                             }
                         }
-                        xarPjtrMStrIn(
+                        (xarPjtrMStrIn(
                             hn, "defun", "def", "defun-local", "def-", "defmacro", "lambda", "let",
                             "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match",
                             "defstruct", "struct", "data", "type"
-                        ) != null -> {
+                        )) != null -> {
                             val nfr = xarPjtrMStrCase(
                                 hn,
                                 ("defun"("def", "defun-local", "def-", "defmacro"))(listOf("defun", 1L, 0L, fbound, fextra, null, 0L)),
@@ -2063,7 +2063,7 @@ fun xarMnormCheckAlts(alts: Any?, vars: Any?, ref: Any?): Any? {
         return true
     } else {
         val vs = xarMnormAltVars(alts.first, vars, emptyMap())
-        if (vs.size == ref.size && xarMapSameKeysLoop(mapKeys(vs), ref) != null) {
+        if (vs.size == ref.size && (xarMapSameKeysLoop(mapKeys(vs), ref)) != null) {
             return xarMnormCheckAlts(alts.second, vars, ref)
         } else {
             error("Match error: or-pattern alternatives must bind identical variables")
@@ -2097,7 +2097,7 @@ fun xarMnormDisjointP(p1: Any?, p2: Any?, vars: Any?): Any? {
     when {
         (c1 != null && c2 != null) -> {
             if (c1 == c2) {
-                return (pairp(p1) && pairp(p2) && xarMnormDisjointListP(p1.second, p2.second, vars) != null)
+                return (pairp(p1) && pairp(p2) && (xarMnormDisjointListP(p1.second, p2.second, vars)) != null)
             } else {
                 return true
             }
@@ -2143,8 +2143,8 @@ fun xarMnormDisjointP(p1: Any?, p2: Any?, vars: Any?): Any? {
                 return true
             }
         }
-        ((xarMnormSeqKindP(p1, "list") != null && xarMnormSeqKindP(p2, "vec") != null) ||
-            (xarMnormSeqKindP(p1, "vec") != null && xarMnormSeqKindP(p2, "list") != null)) -> {
+        (((xarMnormSeqKindP(p1, "list")) != null && (xarMnormSeqKindP(p2, "vec")) != null) ||
+            ((xarMnormSeqKindP(p1, "vec")) != null && (xarMnormSeqKindP(p2, "list")) != null)) -> {
             return true
         }
         else -> {
@@ -2166,7 +2166,7 @@ fun xarMnormDisjointListP(ps1: Any?, ps2: Any?, vars: Any?): Any? {
         (!pairp(ps1) || !pairp(ps2)) -> {
             return null
         }
-        xarMnormDisjointP(ps1.first, ps2.first, vars) != null -> {
+        (xarMnormDisjointP(ps1.first, ps2.first, vars)) != null -> {
             return true
         }
         else -> {
@@ -2181,7 +2181,7 @@ fun xarMnormAltsDisjointP(alts: Any?, vars: Any?): Any? {
         alts == null -> {
             return true
         }
-        xarMnormDisjointAllP(alts.first, alts.second, vars) != null -> {
+        (xarMnormDisjointAllP(alts.first, alts.second, vars)) != null -> {
             return xarMnormAltsDisjointP(alts.second, vars)
         }
         else -> {
@@ -2196,7 +2196,7 @@ fun xarMnormDisjointAllP(p: Any?, ps: Any?, vars: Any?): Any? {
         ps == null -> {
             return true
         }
-        xarMnormDisjointP(p, ps.first, vars) != null -> {
+        (xarMnormDisjointP(p, ps.first, vars)) != null -> {
             return xarMnormDisjointAllP(p, ps.second, vars)
         }
         else -> {
@@ -2219,7 +2219,7 @@ fun xarMnormBadOrP(pat: Any?, vars: Any?, lang: Any?, hasg: Any?): Any? {
             (xarMnormAltVars(pat, vars, emptyMap())).size > 0L &&
             hasg != null &&
             (lang == "rust" || lang == "erl") &&
-            !(xarMnormAltsDisjointP(pat.second, vars) != null)) -> {
+            !((xarMnormAltsDisjointP(pat.second, vars)) != null)) -> {
             return true
         }
         else -> {
@@ -2234,7 +2234,7 @@ fun xarMnormBadOrListP(pats: Any?, vars: Any?, lang: Any?, hasg: Any?): Any? {
         !pairp(pats) -> {
             return null
         }
-        xarMnormBadOrP(pats.first, vars, lang, hasg) != null -> {
+        (xarMnormBadOrP(pats.first, vars, lang, hasg)) != null -> {
             return true
         }
         else -> {
@@ -2271,7 +2271,7 @@ fun xarMnormClauses(cls: Any?, vars: Any?, lang: Any?, racc: Any?): Any? {
                 }
                 else -> {
                     xarMnormCheckPat(pat, vars)
-                    if (xarMnormBadOrP(pat, vars, lang, hasg) != null) {
+                    if ((xarMnormBadOrP(pat, vars, lang, hasg)) != null) {
                         error("Match error: " + lang + " rendering does not support a guarded variable-binding or-pattern" + " with overlapping alternatives")
                     }
                     return xarMnormClauses(cls.second, vars, lang, Pair(cl, racc))
@@ -2435,7 +2435,7 @@ fun xarPyHasParamAnnLoop(body: Any?, i: Any?, n: Any?): Any? {
         val eol = if (nl < 0L) n else nl
         val llen = eol - i
         when {
-            (llen >= 6L && stringEqAt(body, i, "def ") != null) -> {
+            (llen >= 6L && (stringEqAt(body, i, "def ")) != null) -> {
                 val lp = bytesFindByte(body, i + 4L, 40L)
                 if (lp >= 0L && lp < eol) {
                     val col = stringFind(body, ": ", lp + 1L)
@@ -2456,7 +2456,7 @@ fun xarPyHasParamAnnLoop(body: Any?, i: Any?, n: Any?): Any? {
                 val col = stringFind(body, ": ", i)
                 if (col > i &&
                     col < eol &&
-                    xarPyIdentSpanP(body, i, col) != null &&
+                    (xarPyIdentSpanP(body, i, col)) != null &&
                     run {
                         val eqp = stringFind(body, " = ", col + 2L)
                         (eqp >= 0L && eqp < eol)
@@ -2478,19 +2478,19 @@ fun xarPyHasParamAnnLoop(body: Any?, i: Any?, n: Any?): Any? {
 // `from __future__ import annotations`.
 fun xarPyNeedsFutureAnnP(body: Any?, stbl: Any?): Any? {
     return (stbl.containsKey("__has_type_alias") ||
-        xarStrContainsP(body, "Callable[") != null ||
-        xarStrContainsP(body, "Future[") != null ||
-        xarStrContainsP(body, ": Any") != null ||
-        xarStrContainsP(body, "-> Any") != null ||
-        xarStrContainsP(body, "[Any") != null ||
-        xarStrContainsP(body, ", Any") != null ||
-        xarStrContainsP(body, "Any |") != null ||
-        xarStrContainsP(body, ": Pid") != null ||
-        xarStrContainsP(body, "-> Pid") != null ||
-        xarStrContainsP(body, "[Pid") != null ||
-        xarStrContainsP(body, ", Pid") != null ||
-        xarStrContainsP(body, ") -> ") != null ||
-        xarPyHasParamAnnLoop(body, 0L, body.size) != null)
+        (xarStrContainsP(body, "Callable[")) != null ||
+        (xarStrContainsP(body, "Future[")) != null ||
+        (xarStrContainsP(body, ": Any")) != null ||
+        (xarStrContainsP(body, "-> Any")) != null ||
+        (xarStrContainsP(body, "[Any")) != null ||
+        (xarStrContainsP(body, ", Any")) != null ||
+        (xarStrContainsP(body, "Any |")) != null ||
+        (xarStrContainsP(body, ": Pid")) != null ||
+        (xarStrContainsP(body, "-> Pid")) != null ||
+        (xarStrContainsP(body, "[Pid")) != null ||
+        (xarStrContainsP(body, ", Pid")) != null ||
+        (xarStrContainsP(body, ") -> ")) != null ||
+        (xarPyHasParamAnnLoop(body, 0L, body.size)) != null)
 }
 
 // Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
@@ -2549,8 +2549,8 @@ fun xarRenderProgramDispatch(forms: Any?, lang: Any?, annotate: Any?, cases: Any
                 )
                 val banner1 = run {
                     if (lang == "py" &&
-                        !(xarStrContainsP(banner0, "from __future__ import annotations") != null) &&
-                        xarPyNeedsFutureAnnP(body, stbl) != null) {
+                        !((xarStrContainsP(banner0, "from __future__ import annotations")) != null) &&
+                        (xarPyNeedsFutureAnnP(body, stbl)) != null) {
                         banner0 + "from __future__ import annotations\n"
                     } else {
                         banner0

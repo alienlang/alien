@@ -1239,6 +1239,7 @@ xal_scan_atom_head(S, E, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOr
                                         ((Tok =:= "!unique") orelse
                                             (Tok =:= "!vec") orelse
                                             (Tok =:= "!map") orelse
+                                            (Tok =:= "!record") orelse
                                             (Tok =:= "!i64-vec") orelse
                                             (Tok =:= "!f64-vec") orelse
                                             (Tok =:= "!f32-vec") orelse
@@ -1705,7 +1706,7 @@ xal_pack_imports_loop(Keys, SelfMods, Acc) ->
 %% Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 % -spec xal_sig_scanner_ver() -> string().
 xal_sig_scanner_ver() ->
-    "xsg8-scan-v9".
+    "xsg8-scan-v10".
 
 %% Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 % -spec xal_sig_entry_hash(string()) -> string().

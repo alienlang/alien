@@ -2437,8 +2437,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 248) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..248 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 260) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..260 at #" (str idx)) errs))
         ((fx= op 191)
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2522,8 +2522,7 @@
   (case op
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 78 189 79 80 82 83 84 85 86 87 88 89 90 91 92 93 94
       99 100 101 102 116 117 118 119 132 133 139 163 152 153 154 156 158 159 160 240 241 242
-      164 165 166 167 168 169 170 173 179 181 184 185 192 193 194 195
-      198 199 200 201 202 203 204 205 206 208 209 214)
+      164 165 166 167 168 169 170 173 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 214)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))) errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))
     ((235 236)
@@ -2543,7 +2542,7 @@
        errs (cons (cat "invalid FMA/dot/FP16 operand at #" (str idx)) errs)))
     ((155 157 239)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
-              (numberp (nth 3 ins)) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255))
+              (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255))
        errs (cons (cat "invalid xxi imm8 operand at #" (str idx)) errs)))
     ((2 14 38 81 95 97 114 135 143 245 106 111 121 126 127 134 171)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins))) errs
@@ -2605,6 +2604,8 @@
     ((108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
        errs (cons (cat "invalid 3-reg AVX operand at #" (str idx)) errs)))
+    ((249 250 251 252 253 254 255 256 257 258 259 260)
+     (if (xa-be-x64-chk-avx2-int-ok op ins) errs (cons (cat "invalid AVX2 int operand at #" (str idx)) errs)))
     (112 (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)))
            errs (cons (cat "invalid vextractf128 operand at #" (str idx)) errs)))
     (76 (if (and (xa-be-x64-chk-cc-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))

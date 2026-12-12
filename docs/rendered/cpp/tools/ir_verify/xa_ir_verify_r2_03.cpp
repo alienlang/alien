@@ -1065,7 +1065,8 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             sexp(al_sym("fx="), al_unquote(op), int64_t{17}),
             sexp(al_sym("fx="), al_unquote(op), int64_t{71}),
             sexp(al_sym("fx="), al_unquote(op), int64_t{79}),
-            sexp(al_sym("fx="), al_unquote(op), int64_t{92})
+            sexp(al_sym("fx="), al_unquote(op), int64_t{92}),
+            sexp(al_sym("fx="), al_unquote(op), int64_t{259})
           )
         )
       ),
@@ -1351,6 +1352,16 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       case int64_t{241}:
       case int64_t{242}:
       case int64_t{248}:
+      case int64_t{249}:
+      case int64_t{250}:
+      case int64_t{251}:
+      case int64_t{252}:
+      case int64_t{253}:
+      case int64_t{254}:
+      case int64_t{255}:
+      case int64_t{256}:
+      case int64_t{257}:
+      case int64_t{258}:
       {
         return cd;
       }
@@ -1575,6 +1586,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       case int64_t{84}:
       case int64_t{93}:
       case int64_t{132}:
+      case int64_t{260}:
       {
         const auto db = (xav_bitm(xav_i1(ins)) & int64_t{65487});
         const auto clr = (al_shl(db, int64_t{21}) | al_shl(db, int64_t{37}));
@@ -1582,6 +1594,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       }
       case int64_t{79}:
       case int64_t{92}:
+      case int64_t{259}:
       {
         if ((!al_truthy(xav_cd_k57_p(cd))) &&
           (xav_amir_adr_reg_p(xav_i2(ins), al_at_c<3>(st), al_at_c<8>(st), al_at_c<10>(st), cd) ||

@@ -6,7 +6,7 @@ func xaoT21aFieldName(_ f: Any?) -> Any? {
     let n = xaoProperListLen(f)
     if n == 3 {
         return "val"
-    } else if (n == 4 && xaoNonNilSymP(nth(3, f)) != nil) {
+    } else if (n == 4 && (xaoNonNilSymP(nth(3, f))) != nil) {
         let fn = stringDowncase(String(nth(3, f)))
         if (Int64(fn.count) == 0 || fn == "_" || fn == "p" || xaoStrHasSlash(fn) != nil) {
             return nil

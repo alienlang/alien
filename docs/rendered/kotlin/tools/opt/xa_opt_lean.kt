@@ -440,7 +440,7 @@ fun xaoCertExprListOkP(args: Any?, vmap: Any?, shadow: Any?): Any? {
         args == null -> {
             return true
         }
-        xaoCertExprOkP(args.first, vmap, shadow) != null -> {
+        (xaoCertExprOkP(args.first, vmap, shadow)) != null -> {
             return xaoCertExprListOkP(args.second, vmap, shadow)
         }
         else -> {
@@ -455,11 +455,11 @@ fun xaoCertLetBindsOkP(binds: Any?, vmap: Any?, shadow: Any?, seqP: Any?, vmapOu
         return Triple(true, vmapOut, shadowOut)
     } else {
         val b = binds.first
-        if (!(pairp(b) && xaoListLenEq(b, 2L) != null)) {
+        if (!(pairp(b) && (xaoListLenEq(b, 2L)) != null)) {
             return Triple(null, vmapOut, shadowOut)
         } else {
             val vs = xaoBindVarSym(b)
-            if (vs == null || vs == "__xa_nil_sym" || !(xaoCertExprOkP(cadr(b), vmap, shadow) != null)) {
+            if (vs == null || vs == "__xa_nil_sym" || !((xaoCertExprOkP(cadr(b), vmap, shadow)) != null)) {
                 return Triple(null, vmapOut, shadowOut)
             } else {
                 val vm1 = (vmapOut + (vs to true))
@@ -497,10 +497,10 @@ fun xaoCertExprOkP(expr: Any?, vmap: Any?, shadow: Any?): Any? {
             val args = expr.second
             when {
                 ((hd == "let" || hd == "let*") &&
-                    xaoListLenEq(expr, 3L) != null &&
+                    (xaoListLenEq(expr, 3L)) != null &&
                     xaoProperListP(cadr(expr)) != null) -> {
                     val (ok, vm2, sh2) = xaoCertLetBindsOkP(cadr(expr), vmap, shadow, hd == "let*", vmap, shadow)
-                    return (ok != null && xaoCertExprOkP(nth(2L, expr), vm2, sh2) != null)
+                    return (ok != null && (xaoCertExprOkP(nth(2L, expr), vm2, sh2)) != null)
                 }
                 shadow.containsKey(hd) -> {
                     return null
@@ -511,8 +511,8 @@ fun xaoCertExprOkP(expr: Any?, vmap: Any?, shadow: Any?): Any? {
                 else -> {
                     val info = xaoCertOpInfo(hd)
                     return (info != null &&
-                        xaoListLenEq(args, info.first) != null &&
-                        xaoCertExprListOkP(args, vmap, shadow) != null)
+                        (xaoListLenEq(args, info.first)) != null &&
+                        (xaoCertExprListOkP(args, vmap, shadow)) != null)
                 }
             }
         }
@@ -527,7 +527,7 @@ private fun xaoCertOneStepReplaysP(sfrom: Any?, sto: Any?, srule: Any?, sdir: An
             return true
         }
         (lawMap != null &&
-            xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, null, vshadow, intVars, "untyped", tctx) != null) -> {
+            (xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, null, vshadow, intVars, "untyped", tctx)) != null) -> {
             return true
         }
         !(pairp(sfrom) &&
@@ -578,8 +578,8 @@ private fun xaoCertStepsOkPCtx(steps: Any?, vmap: Any?, shadow: Any?, intVars: A
         val srule = nth(2L, st)
         val sdir = nth(3L, st)
         if ((srule == "const-fold" || bmap.containsKey(srule)) &&
-            xaoCertExprOkP(sfrom, vmap, shadow) != null &&
-            xaoCertExprOkP(sto, vmap, shadow) != null &&
+            (xaoCertExprOkP(sfrom, vmap, shadow)) != null &&
+            (xaoCertExprOkP(sto, vmap, shadow)) != null &&
             (lawMap == null ||
                 xaoCertOneStepReplaysP(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawMap, tctx))) {
             return xaoCertStepsOkPCtx(steps.second, vmap, shadow, intVars, lawMap, bmap, tctx)
@@ -604,10 +604,10 @@ private fun xaoCertArgPcertsOkPCtx(origs: Any?, opts: Any?, pcs: Any?, vmap: Any
             return null
         }
         else -> {
-            if (xaoCertPcertOkPCtx(
+            if ((xaoCertPcertOkPCtx(
                 origs.first, opts.first, pcs.first, vmap, shadow, intVars, lawMap, bmap,
                 tctx
-            ) != null) {
+            )) != null) {
                 return xaoCertArgPcertsOkPCtx(
                     origs.second, opts.second, pcs.second, vmap, shadow, intVars, lawMap, bmap,
                     tctx
@@ -639,7 +639,7 @@ private fun xaoCertBcertsOkPCtx(bcerts: Any?, vmap: Any?, shadow: Any?, evalIv: 
             val rp = bc[3]
             if (vs == null ||
                 vs == "__xa_nil_sym" ||
-                !(xaoCertPcertOkPCtx(ro, rn, rp, vmap, shadow, evalIv, lawMap, bmap, tctx) != null)) {
+                !((xaoCertPcertOkPCtx(ro, rn, rp, vmap, shadow, evalIv, lawMap, bmap, tctx)) != null)) {
                 return listOf(null, vmapOut, shadowOut, ivOut)
             } else {
                 val vm1 = (vmapOut + (vs to true))
@@ -681,21 +681,21 @@ fun xaoCertBcertsOkP(bcerts: Any?, vmap: Any?, shadow: Any?, seqP: Any?, vmapOut
 // Decide whether a structured proof certificate can be emitted as a complete sorry-free Lean 4 proof under `tctx`.
 private fun xaoCertPcertOkPCtx(orig: Any?, opt: Any?, pcert: Any?, vmap: Any?, shadow: Any?, intVars: Any?, lawMap: Any?, bmap: Any?, tctx: Any?): Any? {
     if (pcert == null) {
-        return (orig == opt && xaoCertExprOkP(orig, vmap, shadow) != null)
+        return (orig == opt && (xaoCertExprOkP(orig, vmap, shadow)) != null)
     } else {
         val tag = pcert[0]
         when {
             tag == "steps" -> {
-                return (xaoCertExprOkP(orig, vmap, shadow) != null &&
-                    xaoCertExprOkP(opt, vmap, shadow) != null &&
-                    xaoCertStepsOkPCtx(pcert[1], vmap, shadow, intVars, lawMap, bmap, tctx) != null)
+                return ((xaoCertExprOkP(orig, vmap, shadow)) != null &&
+                    (xaoCertExprOkP(opt, vmap, shadow)) != null &&
+                    (xaoCertStepsOkPCtx(pcert[1], vmap, shadow, intVars, lawMap, bmap, tctx)) != null)
             }
             (tag == "let*" || tag == "let") -> {
                 return (pairp(orig) &&
                     pairp(opt) &&
-                    xaoListLenEq(orig, 3L) != null &&
-                    xaoListLenEq(opt, 3L) != null &&
-                    run {
+                    (xaoListLenEq(orig, 3L)) != null &&
+                    (xaoListLenEq(opt, 3L)) != null &&
+                    (run {
                         val (ok, vm2, sh2, iv2) = xaoCertBcertsOkPCtx(
                             pcert[1],
                             vmap,
@@ -710,14 +710,14 @@ private fun xaoCertPcertOkPCtx(orig: Any?, opt: Any?, pcert: Any?, vmap: Any?, s
                             tctx
                         )
                         (ok != null &&
-                            xaoCertPcertOkPCtx(nth(2L, orig), nth(2L, opt), pcert[2], vm2, sh2, iv2, lawMap, bmap, tctx) != null)
-                    } != null)
+                            (xaoCertPcertOkPCtx(nth(2L, orig), nth(2L, opt), pcert[2], vm2, sh2, iv2, lawMap, bmap, tctx)) != null)
+                    }) != null)
             }
             tag == "app" -> {
-                return (xaoCertExprOkP(orig, vmap, shadow) != null &&
-                    xaoCertExprOkP(opt, vmap, shadow) != null &&
-                    xaoCertArgPcertsOkPCtx(pcert[2], pcert[3], pcert[4], vmap, shadow, intVars, lawMap, bmap, tctx) != null &&
-                    xaoCertStepsOkPCtx(pcert[5], vmap, shadow, intVars, lawMap, bmap, tctx) != null)
+                return ((xaoCertExprOkP(orig, vmap, shadow)) != null &&
+                    (xaoCertExprOkP(opt, vmap, shadow)) != null &&
+                    (xaoCertArgPcertsOkPCtx(pcert[2], pcert[3], pcert[4], vmap, shadow, intVars, lawMap, bmap, tctx)) != null &&
+                    (xaoCertStepsOkPCtx(pcert[5], vmap, shadow, intVars, lawMap, bmap, tctx)) != null)
             }
             else -> {
                 return null
@@ -792,7 +792,7 @@ fun xaoCertAllTotalP(args: Any?, pmap: Any?, shadow: Any?): Any? {
         args == null -> {
             return true
         }
-        xaoPredIsTotalP(xaoCertInferPred(args.first, pmap, shadow)) != null -> {
+        (xaoPredIsTotalP(xaoCertInferPred(args.first, pmap, shadow))) != null -> {
             return xaoCertAllTotalP(args.second, pmap, shadow)
         }
         else -> {
@@ -839,7 +839,7 @@ fun xaoCertInferPred(expr: Any?, pmap: XaoSymAnyMap, shadow: XaoShadowSet): Any?
                     return null
                 }
                 xaoFixOpP(op) != null -> {
-                    if (xaoListLenEq(args, 2L) != null) {
+                    if ((xaoListLenEq(args, 2L)) != null) {
                         if (xaoCertInferPred(nth(0L, args), pmap, shadow) == "tfix" &&
                             xaoCertInferPred(nth(1L, args), pmap, shadow) == "tfix") {
                             return "tfix"
@@ -851,7 +851,7 @@ fun xaoCertInferPred(expr: Any?, pmap: XaoSymAnyMap, shadow: XaoShadowSet): Any?
                     }
                 }
                 (op == "+" || op == "-" || op == "*") -> {
-                    if (xaoListLenEq(args, 2L) != null) {
+                    if ((xaoListLenEq(args, 2L)) != null) {
                         val p0 = xaoCertInferPred(nth(0L, args), pmap, shadow)
                         val p1 = xaoCertInferPred(nth(1L, args), pmap, shadow)
                         when {
@@ -870,13 +870,13 @@ fun xaoCertInferPred(expr: Any?, pmap: XaoSymAnyMap, shadow: XaoShadowSet): Any?
                     }
                 }
                 op == "list" -> {
-                    if (xaoCertAllTotalP(args, pmap, shadow) != null) {
+                    if ((xaoCertAllTotalP(args, pmap, shadow)) != null) {
                         return "tlist"
                     } else {
                         return "list"
                     }
                 }
-                (op == "cons" && xaoListLenEq(args, 2L) != null) -> {
+                (op == "cons" && (xaoListLenEq(args, 2L)) != null) -> {
                     val pa = xaoCertInferPred(nth(0L, args), pmap, shadow)
                     val pd = xaoCertInferPred(nth(1L, args), pmap, shadow)
                     when {
@@ -894,14 +894,14 @@ fun xaoCertInferPred(expr: Any?, pmap: XaoSymAnyMap, shadow: XaoShadowSet): Any?
                         }
                     }
                 }
-                (op == "reverse" && xaoListLenEq(args, 1L) != null) -> {
-                    if (xaoPredIsTotalP(xaoCertInferPred(nth(0L, args), pmap, shadow)) != null) {
+                (op == "reverse" && (xaoListLenEq(args, 1L)) != null) -> {
+                    if ((xaoPredIsTotalP(xaoCertInferPred(nth(0L, args), pmap, shadow))) != null) {
                         return "tlist"
                     } else {
                         return "list"
                     }
                 }
-                (op == "append" && xaoListLenEq(args, 2L) != null) -> {
+                (op == "append" && (xaoListLenEq(args, 2L)) != null) -> {
                     val pa = xaoCertInferPred(nth(0L, args), pmap, shadow)
                     val pb = xaoCertInferPred(nth(1L, args), pmap, shadow)
                     when {
@@ -919,7 +919,7 @@ fun xaoCertInferPred(expr: Any?, pmap: XaoSymAnyMap, shadow: XaoShadowSet): Any?
                         }
                     }
                 }
-                (op == "if" && xaoListLenEq(args, 3L) != null) -> {
+                (op == "if" && (xaoListLenEq(args, 3L)) != null) -> {
                     return xaoPredJoin(
                         xaoCertInferPred(nth(1L, args), pmap, shadow),
                         xaoCertInferPred(nth(2L, args), pmap, shadow),
@@ -927,22 +927,22 @@ fun xaoCertInferPred(expr: Any?, pmap: XaoSymAnyMap, shadow: XaoShadowSet): Any?
                     )
                 }
                 ((op == "not" || op == "null" || op == "pairp" || op == "numberp") &&
-                    xaoListLenEq(args, 1L) != null) -> {
-                    if (xaoPredIsTotalP(xaoCertInferPred(nth(0L, args), pmap, shadow)) != null) {
+                    (xaoListLenEq(args, 1L)) != null) -> {
+                    if ((xaoPredIsTotalP(xaoCertInferPred(nth(0L, args), pmap, shadow))) != null) {
                         return "total"
                     } else {
                         return null
                     }
                 }
-                ((op == "and" || op == "or" || op == "equal") && xaoListLenEq(args, 2L) != null) -> {
-                    if (xaoPredIsTotalP(xaoCertInferPred(nth(0L, args), pmap, shadow)) != null &&
-                        xaoPredIsTotalP(xaoCertInferPred(nth(1L, args), pmap, shadow)) != null) {
+                ((op == "and" || op == "or" || op == "equal") && (xaoListLenEq(args, 2L)) != null) -> {
+                    if ((xaoPredIsTotalP(xaoCertInferPred(nth(0L, args), pmap, shadow))) != null &&
+                        (xaoPredIsTotalP(xaoCertInferPred(nth(1L, args), pmap, shadow))) != null) {
                         return "total"
                     } else {
                         return null
                     }
                 }
-                (xaoTotalCmpFixOpP(op) != null && xaoListLenEq(args, 2L) != null) -> {
+                (xaoTotalCmpFixOpP(op) != null && (xaoListLenEq(args, 2L)) != null) -> {
                     if (xaoCertInferPred(nth(0L, args), pmap, shadow) == "tfix" &&
                         xaoCertInferPred(nth(1L, args), pmap, shadow) == "tfix") {
                         return "total"
@@ -950,9 +950,9 @@ fun xaoCertInferPred(expr: Any?, pmap: XaoSymAnyMap, shadow: XaoShadowSet): Any?
                         return null
                     }
                 }
-                (xaoTotalCmpIntOpP(op) != null && xaoListLenEq(args, 2L) != null) -> {
-                    if (xaoPredIsTintP(xaoCertInferPred(nth(0L, args), pmap, shadow)) != null &&
-                        xaoPredIsTintP(xaoCertInferPred(nth(1L, args), pmap, shadow)) != null) {
+                (xaoTotalCmpIntOpP(op) != null && (xaoListLenEq(args, 2L)) != null) -> {
+                    if ((xaoPredIsTintP(xaoCertInferPred(nth(0L, args), pmap, shadow))) != null &&
+                        (xaoPredIsTintP(xaoCertInferPred(nth(1L, args), pmap, shadow))) != null) {
                         return "total"
                     } else {
                         return null
@@ -1174,7 +1174,7 @@ private fun xaoEmitCertOneStepCtx(sfrom: Any?, sto: Any?, srule: Any?, sdir: Any
         sfrom == sto -> {
             return Pair("rfl", ctr)
         }
-        xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, null, vshadow, intVars, "untyped", tctx) != null -> {
+        (xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, null, vshadow, intVars, "untyped", tctx)) != null -> {
             return Pair(xaoEmitCertRootStep(srule, sdir, lawMap), ctr)
         }
         !(pairp(sfrom) && pairp(sto) && symbolp(sfrom.first) && sfrom.first == sto.first) -> {
@@ -1396,7 +1396,7 @@ fun xaoCertLetGuardTactic(pk: Any?, rn: Any?, shadow: Any?): String {
     val lem = run {
         if (pairp(rn) &&
             symbolp(rn.first) &&
-            xaoListLenEq(rn, 3L) != null &&
+            (xaoListLenEq(rn, 3L)) != null &&
             !shadow.containsKey(rn.first)) {
             xaoCertClosureLemma(pk, rn.first)
         } else {
@@ -1710,9 +1710,9 @@ fun xaoEmitDefunCert(rec: List<Any?>, lawMap: XaoLawMap, bmap: XaoSymSet, seenTh
     val tctx = if (rec.size > 10L) rec[10] else null
     if (chg == null ||
         ok == null ||
-        !(xaoListLenEqFast(origBody, 1L) != null) ||
-        !(xaoListLenEqFast(optBody, 1L) != null) ||
-        !(xaoListLenEqFast(bodyCerts, 1L) != null)) {
+        !((xaoListLenEqFast(origBody, 1L)) != null) ||
+        !((xaoListLenEqFast(optBody, 1L)) != null) ||
+        !((xaoListLenEqFast(bodyCerts, 1L)) != null)) {
         return Pair("", seenThms)
     } else {
         val (pok, binders, vmap, pmap) = xaoBuildParamCertEnvs(params, allowBig, emptyMap(), null, emptyMap(), emptyMap())
@@ -1723,7 +1723,7 @@ fun xaoEmitDefunCert(rec: List<Any?>, lawMap: XaoLawMap, bmap: XaoSymSet, seenTh
             val eOpt = optBody.first
             val pc = bodyCerts.first
             if (eOrig == eOpt ||
-                !(xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx) != null)) {
+                !((xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx)) != null)) {
                 return Pair("", seenThms)
             } else {
                 val baseThm = "opt_" + xaoLeanIdent(fname) + "_sound"

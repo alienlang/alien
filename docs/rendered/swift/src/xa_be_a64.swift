@@ -2442,7 +2442,7 @@ func xaBeA64LayoutCodeFixpoint(_ forms: Any?, _ startPos: Any?, _ vbase: Any?) -
     let span = lay.0 - startPos
     if span < 32768 {
         return [lay.0, lay.1, forms]
-    } else if (span < 1048576 && !(xaBeA64HasOobTbzP(forms, startPos, vbase, lay.1) != nil)) {
+    } else if (span < 1048576 && !((xaBeA64HasOobTbzP(forms, startPos, vbase, lay.1)) != nil)) {
         return [lay.0, lay.1, forms]
     } else {
         let wr = xaBeA64WidenBcondLoop(forms, startPos, vbase, lay.1, nil, nil)
@@ -3353,7 +3353,7 @@ private func xaBeA64QsRewriteObjCode(_ forms: Any?, _ qsSet: Any?, _ acc: Any?) 
                 qsSet,
                 (f, (["ldp-post", 29, 30, 31, 2], (["bl", "xa_qs_chk"], (["stp-pre", 29, 30, 31, -2], acc))))
             )
-        } else if (pairp(f) && !(f.0 == "lbl") && xaBeA64QsOpsInSetP(f.1, qsSet) != nil) {
+        } else if (pairp(f) && !(f.0 == "lbl") && (xaBeA64QsOpsInSetP(f.1, qsSet)) != nil) {
             fatalError("xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: " + String(f.0))
         } else {
             return xaBeA64QsRewriteObjCode(forms.1, qsSet, (f, acc))

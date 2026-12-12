@@ -2261,7 +2261,11 @@ func xalT12LetBinders(binds any, counts map[any]int64, als map[any]any) struct{ 
 		b := alHead(binds)
 		lp := func() any { if (pairp(b) && (xalProperListLen(b) == 2)) { return xalLetLhsParts(alHead(b)) }; return nil }()
 		if (lp == nil) {
-			return xalT12LetBinders(alTail(binds), xalT12Bump(counts, xalLetLhsSym(alHead(b))), als)
+			return xalT12LetBinders(
+				alTail(binds),
+				func() any { if pairp(b) { return xalT12Bump(counts, xalLetLhsSym(alHead(b))) }; return counts }(),
+				als,
+			)
 		} else {
 			v := alAt(lp, 0)
 			rhs := alHead(alTail(b))

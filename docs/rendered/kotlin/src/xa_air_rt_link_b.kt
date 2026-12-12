@@ -4,28 +4,28 @@
 // Accumulate upper capability bits (raws, pvec, map, pfold, pmapv, pmap, jit-sb, cli-gen) for symbol `nm`.
 private fun xaAirRtDietRefBitsHi(nm: Any?, bits: Any?): Any? {
     val b8 = run {
-        if (xaAirRtDietHasSubP(nm, "raws") != null ||
-            xaAirRtDietHasSubP(nm, "f64_struct") != null ||
-            xaAirRtDietHasSubP(nm, "i64_struct") != null) {
+        if ((xaAirRtDietHasSubP(nm, "raws")) != null ||
+            (xaAirRtDietHasSubP(nm, "f64_struct")) != null ||
+            (xaAirRtDietHasSubP(nm, "i64_struct")) != null) {
             bits or 256L
         } else {
             bits
         }
     }
-    val b9 = if (xaAirRtDietHasSubP(nm, "pvec") != null) b8 or 512L else b8
+    val b9 = if ((xaAirRtDietHasSubP(nm, "pvec")) != null) b8 or 512L else b8
     val b10 = run {
-        if (xaAirRtDietHasSubP(nm, "map") != null ||
-            xaAirRtDietHasSubP(nm, "hnode") != null ||
-            xaAirRtDietHasSubP(nm, "parse_lisp") != null ||
-            xaAirRtDietHasSubP(nm, "json") != null) {
+        if ((xaAirRtDietHasSubP(nm, "map")) != null ||
+            (xaAirRtDietHasSubP(nm, "hnode")) != null ||
+            (xaAirRtDietHasSubP(nm, "parse_lisp")) != null ||
+            (xaAirRtDietHasSubP(nm, "json")) != null) {
             b9 or 1024L
         } else {
             b9
         }
     }
     val b11 = run {
-        if (stringEqAt(nm, 0L, "rt_b_pfold") != null ||
-            stringEqAt(nm, 0L, "rt_clo_pfold") != null ||
+        if ((stringEqAt(nm, 0L, "rt_b_pfold")) != null ||
+            (stringEqAt(nm, 0L, "rt_clo_pfold")) != null ||
             nm == "rt_acr_pfold") {
             b10 or 2048L
         } else {
@@ -33,8 +33,8 @@ private fun xaAirRtDietRefBitsHi(nm: Any?, bits: Any?): Any? {
         }
     }
     val b12 = run {
-        if (stringEqAt(nm, 0L, "rt_b_pmap_vec") != null ||
-            stringEqAt(nm, 0L, "rt_clo_pmap_vec") != null ||
+        if ((stringEqAt(nm, 0L, "rt_b_pmap_vec")) != null ||
+            (stringEqAt(nm, 0L, "rt_clo_pmap_vec")) != null ||
             nm == "rt_acr_pmap_vec") {
             b11 or 4096L
         } else {
@@ -42,16 +42,16 @@ private fun xaAirRtDietRefBitsHi(nm: Any?, bits: Any?): Any? {
         }
     }
     val b14 = run {
-        if (xaAirRtDietHasSubP(nm, "xa_jit_sandbox") != null ||
-            xaAirRtDietHasSubP(nm, "xa_jit_compile") != null ||
-            xaAirRtDietHasSubP(nm, "w2s_sb_common") != null ||
+        if ((xaAirRtDietHasSubP(nm, "xa_jit_sandbox")) != null ||
+            (xaAirRtDietHasSubP(nm, "xa_jit_compile")) != null ||
+            (xaAirRtDietHasSubP(nm, "w2s_sb_common")) != null ||
             nm == "rt_sandbox_worker_main" ||
-            stringEqAt(nm, 0L, "rt_b_node_") != null ||
-            stringEqAt(nm, 0L, "rt_clo_node_") != null ||
-            stringEqAt(nm, 0L, "rt_acr_node_") != null ||
-            stringEqAt(nm, 0L, "rt_b_recv") != null ||
-            stringEqAt(nm, 0L, "rt_clo_recv") != null ||
-            stringEqAt(nm, 0L, "rt_acr_recv") != null ||
+            (stringEqAt(nm, 0L, "rt_b_node_")) != null ||
+            (stringEqAt(nm, 0L, "rt_clo_node_")) != null ||
+            (stringEqAt(nm, 0L, "rt_acr_node_")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_recv")) != null ||
+            (stringEqAt(nm, 0L, "rt_clo_recv")) != null ||
+            (stringEqAt(nm, 0L, "rt_acr_recv")) != null ||
             nm == "rt_w2p_dec_val" ||
             nm == "rt_wire_decode") {
             b12 or 16384L
@@ -211,26 +211,26 @@ private fun xaAirRtAppendCliZeroAlts(uAll: Any?, cmod: Any?, cliMainP: Any?, all
             a0
         } else {
             val b0 = Pair(Pair("rt_cli_file_arg", "rt_err_arity"), Pair(Pair("rt_cli_aln_file_arg", "rt_err_arity"), Pair(Pair("rt_cli_aln_manifest", "rt_err_arity"), a0)))
-            val parseOff = !(xaAirRtInListP("rt_b_parse_lisp", uAll) != null)
-            val consOff = (scalarP != null && !(cliArgsP != null) && !(xaAirRtInListP("rt_b_cons", uAll) != null))
+            val parseOff = !((xaAirRtInListP("rt_b_parse_lisp", uAll)) != null)
+            val consOff = (scalarP != null && !(cliArgsP != null) && !((xaAirRtInListP("rt_b_cons", uAll)) != null))
             val cstrNoop = (consOff != null &&
-                !(xaAirRtInListP("rt_b_sys_argv", uAll) != null) &&
-                !(xaAirRtInListP("rt_w1s_str_from_cstr", uAll) != null))
+                !((xaAirRtInListP("rt_b_sys_argv", uAll)) != null) &&
+                !((xaAirRtInListP("rt_w1s_str_from_cstr", uAll)) != null))
             val b1 = if (parseOff != null) Pair(Pair("rt_b_parse_lisp", if (cstrNoop != null) "rt_cli_parse_zero_args_cstr" else "rt_cli_parse_zero_args"), Pair(Pair("rt_cli_args_list", "rt_cli_noop_id"), b0)) else b0
-            val cstrOff = (!(xaAirRtInListP("rt_cstr_to_num", uAll) != null) &&
+            val cstrOff = (!((xaAirRtInListP("rt_cstr_to_num", uAll)) != null) &&
                 (cmod == null || xaCmodXcmbigord(cmod) == null))
             val b2 = if (cstrOff != null) Pair(Pair("rt_cstr_to_num", "rt_err_arity"), b1) else b1
             val s2nOff = (cstrOff != null &&
                 parseOff != null &&
                 (ubits and 1L) == 0L &&
-                !(xaAirRtInListP("rt_b_string_to_number", uAll) != null) &&
-                !(xaAirRtInListP("rt_b_int", uAll) != null))
+                !((xaAirRtInListP("rt_b_string_to_number", uAll)) != null) &&
+                !((xaAirRtInListP("rt_b_int", uAll)) != null))
             val b2b = if (s2nOff != null) Pair(Pair("rt_b_string_to_number", "rt_err_arity"), b2) else b2
             val b3 = if (consOff != null) Pair(Pair("rt_b_cons", "rt_err_arity"), b2b) else b2b
             val b4 = if (cstrNoop != null) Pair(Pair("rt_w1s_str_from_cstr", "rt_cli_noop_id"), b3) else b3
-            val b5 = if (scalarP != null && !(xaAirRtInListP("rt_b_reverse", uAll) != null)) Pair(Pair("rt_b_reverse", "rt_cli_noop_id"), b4) else b4
-            val b6 = if (scalarP != null && !(xaAirRtInListP("rt_b_car", uAll) != null)) Pair(Pair("rt_b_car", "rt_err_arity"), b5) else b5
-            if (scalarP != null && !(xaAirRtInListP("rt_b_cdr", uAll) != null)) {
+            val b5 = if (scalarP != null && !((xaAirRtInListP("rt_b_reverse", uAll)) != null)) Pair(Pair("rt_b_reverse", "rt_cli_noop_id"), b4) else b4
+            val b6 = if (scalarP != null && !((xaAirRtInListP("rt_b_car", uAll)) != null)) Pair(Pair("rt_b_car", "rt_err_arity"), b5) else b5
+            if (scalarP != null && !((xaAirRtInListP("rt_b_cdr", uAll)) != null)) {
                 Pair(Pair("rt_b_cdr", "rt_err_arity"), b6)
             } else {
                 b6
@@ -251,9 +251,9 @@ fun xaAirRtCompactElfAltsExt(uRefs: Any?, uAll: Any?, extraRoots: Any?, daemonP:
     val tryP = (parP != null || xaAirRtRefsUseTryP(uBoth) != null)
     val cloP = (parP != null || tryP != null || xaAirRtRefsUseCloP(uBoth) != null)
     val arenaP = (parP != null || xaAirRtRefsUseArenaP(uBoth) != null)
-    val cliArgsP = (xaAirRtInListP("rt_b_cli_args", uBoth) != null ||
-        xaAirRtInListP("rt_clo_cli_args", uBoth) != null)
-    val allZeroEff = (allZeroP != null && !(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots) != null))
+    val cliArgsP = ((xaAirRtInListP("rt_b_cli_args", uBoth)) != null ||
+        (xaAirRtInListP("rt_clo_cli_args", uBoth)) != null)
+    val allZeroEff = (allZeroP != null && !((xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots)) != null))
     val a0 = xaAirRtStandaloneJitAlts()
     val a1 = if (parP != null) a0 else Pair(Pair("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0)
     val a2 = run {
@@ -418,8 +418,8 @@ fun xaAirRtCompactObjAltsExt(uRefs: Any?, extraRoots: Any?, libP: Any?, hasFfi: 
             )
         }
     }
-    val i64ErrP = (xaAirRtInListP("rt_err_i64_val", uRefs) != null ||
-        xaAirRtInListP("rt_err_i64_val", extraRoots) != null)
+    val i64ErrP = ((xaAirRtInListP("rt_err_i64_val", uRefs)) != null ||
+        (xaAirRtInListP("rt_err_i64_val", extraRoots)) != null)
     val a2 = if (cloP != null) a1 else Pair(Pair("rt_err_arity_clo", "rt_err_arity"), a1)
     val a2a = if (i64ErrP != null) a2 else Pair(Pair("rt_err_i64_msg", "rt_err_type"), a2)
     val a2b = run {
@@ -537,20 +537,20 @@ private fun xaAirRtRefsUseCloP(refs: Any?): Any? {
 // True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads.
 private fun xaAirRtRefUsesParP(nm: Any?): Any? {
     return (stringp(nm) &&
-        (stringEqAt(nm, 0L, "rt_b_spawn") != null ||
-            stringEqAt(nm, 0L, "rt_b_send") != null ||
-            stringEqAt(nm, 0L, "rt_b_recv") != null ||
-            stringEqAt(nm, 0L, "rt_b_self") != null ||
-            stringEqAt(nm, 0L, "rt_b_monitor") != null ||
-            stringEqAt(nm, 0L, "rt_b_node_") != null ||
-            stringEqAt(nm, 0L, "rt_b_par_") != null ||
-            stringEqAt(nm, 0L, "rt_b_pmap") != null ||
-            stringEqAt(nm, 0L, "rt_b_pfold") != null ||
-            stringEqAt(nm, 0L, "rt_b_future") != null ||
-            stringEqAt(nm, 0L, "rt_b_force") != null ||
-            stringEqAt(nm, 0L, "rt_b_make_pid") != null ||
-            stringEqAt(nm, 0L, "rt_acr_") != null ||
-            stringEqAt(nm, 0L, "rt_pal_thread_") != null ||
+        ((stringEqAt(nm, 0L, "rt_b_spawn")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_send")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_recv")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_self")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_monitor")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_node_")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_par_")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_pmap")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_pfold")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_future")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_force")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_make_pid")) != null ||
+            (stringEqAt(nm, 0L, "rt_acr_")) != null ||
+            (stringEqAt(nm, 0L, "rt_pal_thread_")) != null ||
             nm == "rt_w2p_enter_multicore" ||
             nm == "rt_w2p_pool_init"))
 }
@@ -607,7 +607,7 @@ fun xaAirRtStandaloneJitAliases(alts: Any?, recs: Any?, aliases: Any?): Any? {
         return Pair(recs, aliases)
     } else {
         val base = xaAirRtNonjitSbAlts()
-        val base1 = if (xaAirRtAltsHasTargetP(alts, "rt_sb_unlock_locks_nopar") != null) Pair(Pair("rt_w1s_fut_weak_sweep", "rt_lib_actor_detach_nopar"), base) else base
+        val base1 = if ((xaAirRtAltsHasTargetP(alts, "rt_sb_unlock_locks_nopar")) != null) Pair(Pair("rt_w1s_fut_weak_sweep", "rt_lib_actor_detach_nopar"), base) else base
         val p0 = xaAirRtApplyAliasEdges(base1, recs, aliases)
         return xaAirRtApplyAliasEdges(alts, p0.first, p0.second)
     }
@@ -782,7 +782,7 @@ fun xaAirRtMergeBcloList(xs: Any?, seen: Any?, acc: Any?): Any? {
         xs == null -> {
             return Pair(seen, acc)
         }
-        xaSbHasP(xs.first, seen) != null -> {
+        (xaSbHasP(xs.first, seen)) != null -> {
             return xaAirRtMergeBcloList(xs.second, seen, acc)
         }
         else -> {
@@ -1281,7 +1281,7 @@ private fun xaAirRtJitDropFpre(names: Any?, p: Any?, rev: Any?): Any? {
         return reverse(rev)
     } else {
         val nm = names.first
-        return xaAirRtJitDropFpre(names.second, p, if (xaSbGetVal(nm, p) != null) rev else Pair(nm, rev))
+        return xaAirRtJitDropFpre(names.second, p, if ((xaSbGetVal(nm, p)) != null) rev else Pair(nm, rev))
     }
 }
 
@@ -1342,8 +1342,8 @@ fun xaAirRtModUsesJitP(lmod: Any?): Any? {
         return null
     } else {
         return (xaAirRtAnyJitFnP(xaAirModFuncs(lmod)) != null ||
-            xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)) != null ||
-            xaAirRtAnyJitRefP(xaAirRtCollectBcloRefs(lmod, null)) != null)
+            (xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null))) != null ||
+            (xaAirRtAnyJitRefP(xaAirRtCollectBcloRefs(lmod, null))) != null)
     }
 }
 
@@ -1402,7 +1402,7 @@ fun xaAirRtM4bUnwindPads(xs: Any?, acc: Any?): Any? {
         (xs == null || xs.second == null) -> {
             return reverse(acc)
         }
-        xaAirRtM4bPadPairP(xs.first, xs.second.first) != null -> {
+        (xaAirRtM4bPadPairP(xs.first, xs.second.first)) != null -> {
             return xaAirRtM4bUnwindPads(xs.second.second, Pair(nth(2L, xs.first), acc))
         }
         else -> {
@@ -1462,7 +1462,7 @@ fun xaAirRtM4bStalePads(ir: Any?, lbls: Any?, acc: Any?): Any? {
         return xaAirRtM4bStalePads(
             ir,
             lbls.second,
-            if (xaAirRtM4bPadReloadsP(xaAirRtM4bAfterLabel(ir, lbls.first), null, null, null) != null) acc else Pair(lbls.first, acc)
+            if ((xaAirRtM4bPadReloadsP(xaAirRtM4bAfterLabel(ir, lbls.first), null, null, null)) != null) acc else Pair(lbls.first, acc)
         )
     }
 }
@@ -1527,8 +1527,8 @@ fun xaAirRtM4bSelftest(): Any? {
         if (vshkX64.first != null &&
             vshkA64.first != null &&
             shkPrX64.second == lmap &&
-            xaAirRtFnSubsetP(xaAirModFuncs(shkX64), xaAirRtFnNamesMap(xaAirModFuncs(shknX64), emptyMap())) != null &&
-            xaAirRtFnSubsetP(xaAirModFuncs(shkA64), xaAirRtFnNamesMap(xaAirModFuncs(shknA64), emptyMap())) != null) {
+            (xaAirRtFnSubsetP(xaAirModFuncs(shkX64), xaAirRtFnNamesMap(xaAirModFuncs(shknX64), emptyMap()))) != null &&
+            (xaAirRtFnSubsetP(xaAirModFuncs(shkA64), xaAirRtFnNamesMap(xaAirModFuncs(shknA64), emptyMap()))) != null) {
             e2
         } else {
             Pair("shaken-mod parity/verify failed", e2)
@@ -1539,8 +1539,8 @@ fun xaAirRtM4bSelftest(): Any? {
     val stale = xaAirRtM4bStalePads(trampIr, pads, null)
     val e4 = run {
         when {
-            !(xaAirRtM4bStrInP("rt_sb_catch", pads) != null &&
-                xaAirRtM4bStrInP("rt_try_catch", pads) != null) -> {
+            !((xaAirRtM4bStrInP("rt_sb_catch", pads)) != null &&
+                (xaAirRtM4bStrInP("rt_try_catch", pads)) != null) -> {
                 Pair("m4b unwind landing pads not found: " + pads.toString(), e3)
             }
             stale == null -> {
@@ -1684,7 +1684,7 @@ fun xaAirRtBlksCallP(blocks: Any?, b: Any?, nb: Any?, target: Any?): Any? {
         val insts = xaAirBlkInsts(blk)
         val tm = xaAirBlkTerm(blk)
         val targs = if (tm == null) null else xaAirTermArgs(tm)
-        if (xaAirRtInstsCallP(insts, 0L, xaAirVNinsts(insts), target) != null ||
+        if ((xaAirRtInstsCallP(insts, 0L, xaAirVNinsts(insts), target)) != null ||
             (tm != null &&
                 xaAirTermOp(tm) == "tailcall" &&
                 pairp(targs) &&
@@ -1816,10 +1816,10 @@ private fun xaAirRtSelftestGrowEqset(mX64: Any?, mA64: Any?, e5: Any?): Any? {
     val e6 = run {
         if (growX64 != null &&
             growA64 != null &&
-            xaAirRtFnCallsP(growX64, "rt_gc_entry") != null &&
-            !(xaAirRtFnCallsP(growX64, "rt_gc_run") != null) &&
-            xaAirRtFnCallsP(growA64, "rt_gc_entry") != null &&
-            !(xaAirRtFnCallsP(growA64, "rt_gc_run") != null)) {
+            (xaAirRtFnCallsP(growX64, "rt_gc_entry")) != null &&
+            !((xaAirRtFnCallsP(growX64, "rt_gc_run")) != null) &&
+            (xaAirRtFnCallsP(growA64, "rt_gc_entry")) != null &&
+            !((xaAirRtFnCallsP(growA64, "rt_gc_run")) != null)) {
             e5
         } else {
             Pair("rt_gc_grow_for gc_entry check failed", e5)
@@ -2134,12 +2134,12 @@ private fun xaAirRtSelftestMiscChecks(e10: Any?): Any? {
         }
     }
     val e13 = run {
-        if (xaAirRtSelftestArchTdP("aarch64-apple-darwin", 1L) != null &&
-            xaAirRtSelftestArchTdP("aarch64-apple-ios", 1L) != null &&
-            xaAirRtSelftestArchTdP("aarch64-linux-android", 1L) != null &&
-            xaAirRtSelftestArchTdP("aarch64-linux", 1L) != null &&
-            xaAirRtSelftestArchTdP("x86-64-linux-android", 0L) != null &&
-            xaAirRtSelftestArchTdP("x86-64-linux", 0L) != null) {
+        if ((xaAirRtSelftestArchTdP("aarch64-apple-darwin", 1L)) != null &&
+            (xaAirRtSelftestArchTdP("aarch64-apple-ios", 1L)) != null &&
+            (xaAirRtSelftestArchTdP("aarch64-linux-android", 1L)) != null &&
+            (xaAirRtSelftestArchTdP("aarch64-linux", 1L)) != null &&
+            (xaAirRtSelftestArchTdP("x86-64-linux-android", 0L)) != null &&
+            (xaAirRtSelftestArchTdP("x86-64-linux", 0L)) != null) {
             e12
         } else {
             Pair("(arch-id) ignored the ISA of a target descriptor", e12)
@@ -2219,7 +2219,7 @@ fun xaAirRtRawWorklistIndexed(wl: Any?, visited: Any?, aliasM: Any?, bodyM: Any?
         val rest = wl.second
         val canon = if (stringp(sym)) xaSbGetVal(sym, aliasM) else null
         val key = if (canon == null) sym else canon
-        if (!stringp(key) || xaSbHasP(key, visited) != null) {
+        if (!stringp(key) || (xaSbHasP(key, visited)) != null) {
             return xaAirRtRawWorklistIndexed(rest, visited, aliasM, bodyM, target, bcloTbl, index)
         } else {
             val visited1 = xaSbPut(key, true, visited)
@@ -2256,7 +2256,7 @@ fun xaAirRtRawLiveData(data: Any?, visited: Any?, acc: Any?): Any? {
         return xaAirRtRawLiveData(
             data.second,
             visited,
-            if (xaSbHasP(item.first, visited) != null) Pair(item, acc) else acc
+            if ((xaSbHasP(item.first, visited)) != null) Pair(item, acc) else acc
         )
     }
 }
@@ -2272,9 +2272,9 @@ fun xaAirRtLiveDataForms(forms: Any?, palM: Any?, visited: Any?, acc: Any?): Any
         val f = forms.first
         val lbl = if (pairp(f) && pairp(f.second)) f.second.first else null
         if (stringp(lbl) &&
-            (xaSbHasP(lbl, palM) != null ||
-                !(xaSbHasP(lbl, visited) != null) ||
-                (xaAirRtPalFfiStrP(lbl) != null && !(xaSbHasP("rt_ffi_trap_msg", visited) != null)))) {
+            ((xaSbHasP(lbl, palM)) != null ||
+                !((xaSbHasP(lbl, visited)) != null) ||
+                (xaAirRtPalFfiStrP(lbl) != null && !((xaSbHasP("rt_ffi_trap_msg", visited)) != null)))) {
             return xaAirRtLiveDataForms(forms.second, palM, visited, acc)
         } else {
             val dr = xaAirParseData(f)
@@ -2282,8 +2282,9 @@ fun xaAirRtLiveDataForms(forms: Any?, palM: Any?, visited: Any?, acc: Any?): Any
                 xaAirErrP(dr) != null -> {
                     error(dr.second)
                 }
-                (xaSbHasP(dr.second.first, visited) != null &&
-                    (!(xaAirRtPalFfiStrP(dr.second.first) != null) || xaSbHasP("rt_ffi_trap_msg", visited) != null)) -> {
+                ((xaSbHasP(dr.second.first, visited)) != null &&
+                    (!(xaAirRtPalFfiStrP(dr.second.first) != null) ||
+                        (xaSbHasP("rt_ffi_trap_msg", visited)) != null)) -> {
                     return xaAirRtLiveDataForms(forms.second, palM, visited, Pair(dr.second, acc))
                 }
                 else -> {
@@ -2303,7 +2304,7 @@ fun xaAirRtStaticDataItems(forms: Any?, palM: Any?, tbl: Any?, acc: Any?): Any? 
     } else {
         val f = forms.first
         val lbl = if (pairp(f) && pairp(f.second)) f.second.first else null
-        if (stringp(lbl) && xaSbHasP(lbl, palM) != null) {
+        if (stringp(lbl) && (xaSbHasP(lbl, palM)) != null) {
             return xaAirRtStaticDataItems(forms.second, palM, tbl, acc)
         } else {
             val dr = xaAirParseData(f)
@@ -2329,8 +2330,8 @@ fun xaAirRtLiveDataItems(items: Any?, visited: Any?, acc: Any?, bacc: Any?): Any
     } else {
         val it = items.first
         val lbl = it.first.first
-        if (xaSbHasP(lbl, visited) != null &&
-            (!(xaAirRtPalFfiStrP(lbl) != null) || xaSbHasP("rt_ffi_trap_msg", visited) != null)) {
+        if ((xaSbHasP(lbl, visited)) != null &&
+            (!(xaAirRtPalFfiStrP(lbl) != null) || (xaSbHasP("rt_ffi_trap_msg", visited)) != null)) {
             return xaAirRtLiveDataItems(items.second, visited, Pair(it.first, acc), Pair(it.second, bacc))
         } else {
             return xaAirRtLiveDataItems(items.second, visited, acc, bacc)

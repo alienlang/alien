@@ -494,7 +494,7 @@ fun xavFileImportsP(lp: String): Boolean {
     val rf = xaTry({ readFile(lp) })
     return (vecp(rf) &&
         rf[0] == "ok" &&
-        run {
+        (run {
             val pr = xaTry({ parseLisp(rf[1]) })
             (vecp(pr) &&
                 pr[0] == "ok" &&
@@ -502,7 +502,7 @@ fun xavFileImportsP(lp: String): Boolean {
                     val r = xavModNames(pr[1], null, null)
                     xavNamesMissingP(r.second, r.first)
                 })
-        } != null)
+        }) != null)
 }
 
 // Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
@@ -548,7 +548,7 @@ fun xavLibDir(cfg: XaiCfgMap): String? {
         val i = if (sd == null) -1L else xavLastSlash(sd, sd.size - 1L)
         val p = if (i > 0L) sub(sd, 0L, i) + "/lib" else ""
         val st = if (p.length > 0L) sysStat(p) else null
-        if (st != null && nth(3L, st) != null) {
+        if (st != null && (nth(3L, st)) != null) {
             return p
         } else {
             return null
@@ -700,10 +700,10 @@ private fun xavCtMergeSegs(segs: XaiStrList, acc: XaiStrList): XaiStrList {
 private fun xavCtDefName(ln: String): Any? {
     val k = run {
         when {
-            xavStrStartsWithP(ln, "(def ") != null -> {
+            (xavStrStartsWithP(ln, "(def ")) != null -> {
                 5L
             }
-            xavStrStartsWithP(ln, "(def- ") != null -> {
+            (xavStrStartsWithP(ln, "(def- ")) != null -> {
                 6L
             }
             else -> {
@@ -744,7 +744,7 @@ private fun xavCtAnnots(lines: XaiStrList, no: Long, at: Long, pend: String, dc:
         val ln = xavTrim(lines.first)
         val n1 = no + 1L
         when {
-            xavStrStartsWithP(ln, ";; ct-check:") != null -> {
+            (xavStrStartsWithP(ln, ";; ct-check:")) != null -> {
                 val p = xavTrim(sub(ln, 12L, ln.size))
                 if (p.size == 0L || pend.length > 0L) {
                     return Triple(null, null, 0L - n1)
@@ -755,7 +755,7 @@ private fun xavCtAnnots(lines: XaiStrList, no: Long, at: Long, pend: String, dc:
             ln == ";; ct-declassify" -> {
                 return xavCtAnnots(lines.second, n1, n1, pend, true, specs, decl, orph)
             }
-            xavStrStartsWithP(ln, ";") != null -> {
+            (xavStrStartsWithP(ln, ";")) != null -> {
                 return xavCtAnnots(lines.second, n1, at, pend, dc, specs, decl, orph)
             }
             else -> {

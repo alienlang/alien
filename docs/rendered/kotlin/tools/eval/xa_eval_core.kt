@@ -284,7 +284,7 @@ fun xaeCloFlags(reqs: Any?, ens: Any?, decs: Any?, ptypes: Any?, rt: Any?, restI
     val f2 = if (hasRt != null) f1 or 4L else f1
     val f3 = if (restIdx >= 0L) f2 or 16L else f2
     if ((ptypes != null || hasRt != null) &&
-        (xaeT21SigHasLinP(ptypes, rt) != null ||
+        ((xaeT21SigHasLinP(ptypes, rt)) != null ||
             xaeT12AnyLenvarP(ptypes) != null ||
             xaeT12LenvarPtP(rt) != null)) {
         return f3 or 64L
@@ -2075,7 +2075,7 @@ fun xaeEqtNew(): Map<Any?, Any?> {
 // Tests pointer-identity membership of node x in an eq-identity set table in O(1) bucket probes.
 fun xaeEqtHas(tab: Map<Any?, Any?>, x: Any?): Boolean {
     val b = tab.getOrDefault(xaeNodeHash(x), null)
-    return (b != null && xaeMemq(x, b.second) != null)
+    return (b != null && (xaeMemq(x, b.second)) != null)
 }
 
 // Adds node x to an eq-identity set table, never dropping an existing entry and capping one bucket at 64

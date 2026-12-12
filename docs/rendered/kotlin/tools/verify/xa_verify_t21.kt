@@ -82,7 +82,7 @@ fun xat21DefHeadP(h: Any?): Boolean {
 // True for an effect symbol `!e` / `!io` (never the unique sigil `!T` of a type: those are lists or longer names
 // the caller never passes here).
 fun xat21EffSymP(x: Any?): Boolean {
-    return (xat21NameP(x) && stringEqAt(xat21Lc(x), 0L, "!") != null)
+    return (xat21NameP(x) && (stringEqAt(xat21Lc(x), 0L, "!")) != null)
 }
 
 // True for an effect clause: an effect symbol or a non-empty proper list of them.
@@ -254,7 +254,7 @@ fun xat21HdrTvs(hdr: Any?, acc: Any?): Any? {
         !pairp(hdr) -> {
             return reverse(acc)
         }
-        (xat21NameP(hdr.first) && stringEqAt(xat21Lc(hdr.first), 0L, ":") != null) -> {
+        (xat21NameP(hdr.first) && (stringEqAt(xat21Lc(hdr.first), 0L, ":")) != null) -> {
             return reverse(acc)
         }
         xat21EffSymP(hdr.first) -> {
@@ -522,7 +522,7 @@ fun xat21MakerNames(nlc: String, i: Long, acc: Any?): Any? {
                 Pair(sub(nlc, 0L, i + 1L) + "make-" + sub(nlc, i + 1L, nlc.length), acc)
             )
         }
-        (stringEqAt(nlc, i, "__") != null && i > 0L && (i + 2L) < nlc.length) -> {
+        ((stringEqAt(nlc, i, "__")) != null && i > 0L && (i + 2L) < nlc.length) -> {
             return xat21MakerNames(
                 nlc,
                 i + 1L,
@@ -1890,12 +1890,12 @@ fun xat21MetaHit(tn: String, metas: Any?): Any? {
         metas == null -> {
             return null
         }
-        run {
+        (run {
             val ss = xat21Syms(metas.first)
             (ss.containsKey(tn) ||
                 ss.containsKey(xat21Base(tn)) ||
                 xat21StrMentionP(listOf(metas.first), xat21Base(tn)))
-        } != null -> {
+        }) != null -> {
             return xat21MetaUnit(metas.first)
         }
         else -> {
@@ -3029,7 +3029,7 @@ fun xat21CgIndex(forms: Any?, st: Any?, nodes: Any?, tg: Any?): Any? {
                     st,
                     (nodes + (lb to listOf(
                         sd[4],
-                        !(stringEqAt(lc, 0L, "__xa_dyn") != null),
+                        !((stringEqAt(lc, 0L, "__xa_dyn")) != null),
                         xat21HasDecreasesP(xat21Contracts(sd[4], null))
                     ))),
                     (tg + (lc to listOf(lb)))
@@ -3043,7 +3043,7 @@ fun xat21CgIndex(forms: Any?, st: Any?, nodes: Any?, tg: Any?): Any? {
                     val r = xat21CgMethods(
                         ir[5],
                         "m:" + ir[0] + "|" + ir[2] + "|",
-                        !(stringEqAt(ir[2], 0L, "__xa_dyn") != null),
+                        !((stringEqAt(ir[2], 0L, "__xa_dyn")) != null),
                         st[0][ir[0]],
                         nodes,
                         tg
@@ -3166,7 +3166,7 @@ fun xat21ChkD8(lbs: Any?, idx: Any?): Any? {
         lbs == null -> {
             return Pair(true, null)
         }
-        !(stringEqAt(lbs.first, 0L, "m:") != null && stringFind(lbs.first, "|__xa_dyn", 0L) >= 0L) -> {
+        !((stringEqAt(lbs.first, 0L, "m:")) != null && stringFind(lbs.first, "|__xa_dyn", 0L) >= 0L) -> {
             return xat21ChkD8(lbs.second, idx)
         }
         else -> {
@@ -3191,13 +3191,13 @@ fun xat21D8Member(ls: Any?, disp: String, idx: Any?): Any? {
         ls == null -> {
             return null
         }
-        run {
+        (run {
             val n = idx.first.getOrDefault(ls.first, null)
             (n != null &&
                 n[1] != null &&
                 !(n[2] != null) &&
                 (xat21Bfs(xat21Succ(ls.first, idx), idx, emptyMap())).containsKey(disp))
-        } != null -> {
+        }) != null -> {
             return xat21LabelName(ls.first)
         }
         else -> {
@@ -3414,7 +3414,7 @@ fun xat21MsgDup(what: String, nm: Any?, form: String, ctx: String): String {
 
 // True for a user binder spelled with the reserved `__xa_` prefix.
 fun xat21ReservedP(b: Any?): Boolean {
-    return (xat21NameP(b) && stringEqAt(xat21Lc(b), 0L, "__xa_") != null)
+    return (xat21NameP(b) && (stringEqAt(xat21Lc(b), 0L, "__xa_")) != null)
 }
 
 // True for a binder name the compiler refuses with "Forbidden internal compiler op" (a refinement binder, a `let`,
@@ -3522,7 +3522,7 @@ fun xat21RefineShapeP(ty: Any?, ptys: Any?): Boolean {
         !xat21TypeHeadP(ty.first) &&
         !ptys.containsKey(xat21Lc(ty.first)) &&
         !ptys.containsKey(xat21Base(xat21Lc(ty.first))) &&
-        !(stringEqAt(xat21Lc(ty.first), 0L, "!") != null) &&
+        !((stringEqAt(xat21Lc(ty.first), 0L, "!")) != null) &&
         xat21NameP(cadr(ty)) &&
         !xat21BuiltinTyP(cadr(ty)) &&
         xat21AllListsP(cddr(ty)))
@@ -3926,7 +3926,7 @@ fun xat21AndTests(ts: Any?, body: Any?): Any? {
 fun xat21PredFree(e: Any?, bound: Any?): Any? {
     when {
         xat21NameP(e) -> {
-            if (bound.containsKey(xat21Lc(e)) || stringEqAt(xat21Lc(e), 0L, ":") != null) {
+            if (bound.containsKey(xat21Lc(e)) || (stringEqAt(xat21Lc(e), 0L, ":")) != null) {
                 return null
             } else {
                 return e
@@ -4551,7 +4551,7 @@ fun xat21RfItems(its: Any?, ptys: Any?, rs: Any?, sigOk: Any?, acc: Any?): Any? 
             xat21NameP(its.first.first) &&
             pairp(its.first.second) &&
             xat21PlistP(cadr(its.first)) &&
-            !(stringEqAt(xat21Lc(its.first.first), 0L, ":") != null)) -> {
+            !((stringEqAt(xat21Lc(its.first.first), 0L, ":")) != null)) -> {
             return xat21LetOk(
                 (r(xat21RfDef(its.first, 1L, ptys, rs)))(),
                 xat21RfItems(its.second, ptys, r.second, sigOk, Pair(r.first, acc))

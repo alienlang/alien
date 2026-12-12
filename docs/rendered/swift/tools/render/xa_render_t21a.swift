@@ -21,7 +21,7 @@ func xarT21aFieldName(_ f: Any?) -> String {
 
 /// Unwrap a refinement `(Base x pred ...)` and detect `!`-prefixed affine bases, returning `(values base-clean is-affine)`.
 func xarT21aUnwrapBase(_ base: Any?, _ stbl: Any?, _ modCtx: Any?) -> Any? {
-    let b1 = (xarT12RefineP(base, stbl, modCtx) != nil ? xarT12RefineBase(base) : base)
+    let b1 = ((xarT12RefineP(base, stbl, modCtx)) != nil ? xarT12RefineBase(base) : base)
     let isAff = ({
         if (symbolp(b1) && b1 != nil) {
             let s = String(b1)
@@ -50,7 +50,7 @@ func xarT21aPrescanNewtype(_ f: Any?, _ stbl: Any?, _ cases: Any?, _ modPfx: Any
     let predKey = key + "-p"
     let rec = [nraw, tps, base, field]
     let st00 = (((stbl.merging(["__has_newtype": true]) { _, new in new }).merging(["__type_" + key: true]) { _, new in new }).merging(["__is_newtype_" + key: rec]) { _, new in new }).merging(["__pascal_" + key: pbase]) { _, new in new }
-    let st0 = ((((st00.merging([(modPfx == nil ? "__top_type_" : "__mod_type_") + key: true]) { _, new in new }).merging(["__nt_make_" + mkKey: key]) { _, new in new }).merging(["__nt_acc_" + accKey: key]) { _, new in new }).merging(["__nt_with_" + updKey: key]) { _, new in new }).merging(["__nt_pred_" + predKey: key]) { _, new in new }
+    let st0 = ((((st00.merging([((modPfx == nil ? "__top_type_" : "__mod_type_")) + key: true]) { _, new in new }).merging(["__nt_make_" + mkKey: key]) { _, new in new }).merging(["__nt_acc_" + accKey: key]) { _, new in new }).merging(["__nt_with_" + updKey: key]) { _, new in new }).merging(["__nt_pred_" + predKey: key]) { _, new in new }
     let st1 = (tps == nil ? st0 : xarAddTparamsMap(tps, st0.merging(["__type_tparams_" + key: tps]) { _, new in new }))
     let st2 = xarModPutDef(
         xarModPutDef(
@@ -437,7 +437,7 @@ private func xarT21aPjtrPred(_ v: String, _ baseClean: Any?, _ tpset: Any?, _ st
         } else {
             return "True"
         }
-    } else if xarStrEq2(lang, "js", "ts") != nil {
+    } else if (xarStrEq2(lang, "js", "ts")) != nil {
         if bk == "int" {
             return "(typeof " + v + " === \"bigint\")"
         } else if bk == "float" {

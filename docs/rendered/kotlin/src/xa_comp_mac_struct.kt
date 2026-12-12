@@ -103,7 +103,7 @@ fun xaMacGensymPfx(pfx: Any?, gid: Any?): Any? {
     val used = if (pairp(u0) && u0.first == "lazy") xaMacUsedNames(u0.second, null) else u0
     val name = pfx + gid.first.toString()
     val next = Pair(gid.first + 1L, used)
-    if (xaAvlGet(name, used) != null) {
+    if ((xaAvlGet(name, used)) != null) {
         return xaMacGensymPfx(pfx, next)
     } else {
         return Pair(sym(name), next)
@@ -269,7 +269,7 @@ fun xaMacHasMatchLoop(stk: Any?): Any? {
                 symbolp(hd) == null -> {
                     return xaMacHasMatchLoop(xaRevPrependSafe(expr, rem))
                 }
-                xaStrIn(hd.toString(), "if-some", "when-some", "if-match", "when-match") != null -> {
+                (xaStrIn(hd.toString(), "if-some", "when-some", "if-match", "when-match")) != null -> {
                     return true
                 }
                 else -> {
@@ -335,7 +335,7 @@ fun xaMacHasMatchLoop(stk: Any?): Any? {
                                         return xaMacHasMatchStr(stringDowncase(raw), args, rem)
                                     }
                                     98L, 99L, 102L, 108L, 109L, 112L, 113L, 114L, 117L -> {
-                                        if (xaStrHasUpperP(raw, 1L, n) != null) {
+                                        if ((xaStrHasUpperP(raw, 1L, n)) != null) {
                                             return xaMacHasMatchStr(stringDowncase(raw), args, rem)
                                         } else {
                                             return xaMacHasMatchLoop(xaRevPrependSafe(args, rem))
@@ -421,7 +421,7 @@ fun xaSplitDefunSig(rest: Any?): Any? {
 fun xaRetPredHeadSymP(hd: Any?): Any? {
     return (symbolp(hd) &&
         hd != null &&
-        xaStrIn(
+        (xaStrIn(
             stringDowncase(hd.toString()),
             "=",
             "<",
@@ -450,7 +450,7 @@ fun xaRetPredHeadSymP(hd: Any?): Any? {
             "stringp",
             "symbolp",
             "futurep"
-        ) != null)
+        )) != null)
 }
 
 // Tests whether `hd` names a declared parameterized user type (a generic struct, ADT, or type alias) in the
@@ -524,8 +524,8 @@ fun xaRetOrTypeArgsLoop(stk: Any?, ctx: Any?): Any? {
             xaRetPredHeadSymP(a.first) != null -> {
                 return null
             }
-            (xaRetUserTypeHeadP(a.first, ctx) != null ||
-                xaStrIn(
+            ((xaRetUserTypeHeadP(a.first, ctx)) != null ||
+                (xaStrIn(
                     stringDowncase(a.first.toString()),
                     "list",
                     "vec",
@@ -552,7 +552,7 @@ fun xaRetOrTypeArgsLoop(stk: Any?, ctx: Any?): Any? {
                     "!u8-vec",
                     "record",
                     "!record"
-                ) != null) -> {
+                )) != null) -> {
                 return xaRetOrTypeArgsLoop(rem, ctx)
             }
             else -> {
@@ -565,7 +565,7 @@ fun xaRetOrTypeArgsLoop(stk: Any?, ctx: Any?): Any? {
 // Recognizes a closed union TYPE argument `(or T1 T2 ...)` (nested unions and `nil` members included), so the `or`
 // refinement head never swallows the element type of `-> (<container> (or ...))`.
 fun xaRetOrTypeUnionP(p0: Any?, ctx: Any?): Any? {
-    return (xaRetOrUnionShapeP(p0) != null && xaRetOrTypeArgsLoop(p0.second, ctx) != null)
+    return (xaRetOrUnionShapeP(p0) != null && (xaRetOrTypeArgsLoop(p0.second, ctx)) != null)
 }
 
 // Tests whether a 2-element return spec's second item starts with a known refinement predicate head,
@@ -614,7 +614,7 @@ fun xaSplitRetRefinementTp(rawret: Any?, stbl: Any?, isstypes: Any?, tpset: Any?
                             when {
                                 (nth(1L, td) == 1L &&
                                     mentRes == null &&
-                                    xaIsTypeExprLoop(listOf(Pair(p0, true)), stbl, isstypes, tpset, true, true) != null) -> {
+                                    (xaIsTypeExprLoop(listOf(Pair(p0, true)), stbl, isstypes, tpset, true, true)) != null) -> {
                                     return Pair(rawret, null)
                                 }
                                 mentRes != null -> {
@@ -626,7 +626,7 @@ fun xaSplitRetRefinementTp(rawret: Any?, stbl: Any?, isstypes: Any?, tpset: Any?
                             }
                         }
                         (ts == "list" || ts == "vec" || ts == "pvec" || ts == "!vec" || ts == "future" || ts == "pid") -> {
-                            if (mentRes != null || xaRetPredHeadCtxP(p0, listOf("tbl", stbl, isstypes)) != null) {
+                            if (mentRes != null || (xaRetPredHeadCtxP(p0, listOf("tbl", stbl, isstypes))) != null) {
                                 return Pair(t0, p0)
                             } else {
                                 return Pair(rawret, null)
@@ -695,7 +695,7 @@ fun xaParseOneCapIn(sym: Any?, effset: Any?): Any? {
                 xaCapNameValidP(low) != null -> {
                     return Pair("cap", low)
                 }
-                (effset != null && xaSbHasP(low, effset) != null) -> {
+                (effset != null && (xaSbHasP(low, effset)) != null) -> {
                     return Pair("evar", low)
                 }
                 else -> {
@@ -923,7 +923,7 @@ fun xaCcPsetUnion(a: Any?, b: Any?): Any? {
         b == null -> {
             return a
         }
-        xaCcStrMemP(a.first, b) != null -> {
+        (xaCcStrMemP(a.first, b)) != null -> {
             return xaCcPsetUnion(a.second, b)
         }
         else -> {
@@ -1281,7 +1281,7 @@ fun xaCcMutCont(pval: Any?, mut: Any?, kstk: Any?, state: Any?): Any? {
                 )
             }
             kind == "if-els" -> {
-                if (nth(2L, fr) != null) {
+                if ((nth(2L, fr)) != null) {
                     return xaCcMutEval(nth(1L, fr), nth(3L, fr), mut, Pair(listOf("if-done", pval), rem), state)
                 } else {
                     return xaCcMutCont(pval, mut, rem, state)
@@ -1343,8 +1343,8 @@ fun xaCcAnyConsumedFreeP(params: Any?, pu: Any?, dead: Any?, free: Any?, uid: An
             return null
         }
         (pu.first != null &&
-            xaUqDeadHasP(uid, dead) != null &&
-            xaSbHasP(params.first.toString(), free) != null) -> {
+            (xaUqDeadHasP(uid, dead)) != null &&
+            (xaSbHasP(params.first.toString(), free)) != null) -> {
             return true
         }
         else -> {
@@ -1395,7 +1395,7 @@ fun xaCcCopyBindsLoop(params: Any?, pu: Any?, dead: Any?, `val`: Any?, free: Any
         val consumed = xaUqDeadHasP(uid, dead)
         val returned = (pairp(`val`) && `val`.first == "uvar" && uid == nth(2L, `val`))
         val copyP = (xaSbHasP(ps, mut)) != null
-        val next = if (base != null && (consumed != null || returned != null) && xaSbHasP(ps, free) != null) Pair(xaCcCopyBind(p, base, copyP), acc) else acc
+        val next = if (base != null && (consumed != null || returned != null) && (xaSbHasP(ps, free)) != null) Pair(xaCcCopyBind(p, base, copyP), acc) else acc
         return xaCcCopyBindsLoop(params.second, pu.second, dead, `val`, free, mut, uid + 1L, next)
     }
 }
@@ -1430,7 +1430,7 @@ fun xaCcCopyBindsU(fname: Any?, params: Any?, pu: Any?, enss: Any?, body: Any?, 
                 listOf(nth(0L, state), nth(1L, state), nth(2L, state), fname, nth(3L, state))
             )
             val dead = nth(1L, r)
-            val mut = if (xaCcAnyConsumedFreeP(params, pu, dead, free, 1L) != null) (xaCcMutSeq(body, xaCcMutInitEnv(params, pu, null), null, null, state)).second else null
+            val mut = if ((xaCcAnyConsumedFreeP(params, pu, dead, free, 1L)) != null) (xaCcMutSeq(body, xaCcMutInitEnv(params, pu, null), null, null, state)).second else null
             return xaCcCopyBindsLoop(params, pu, dead, r.first, free, mut, 1L, null)
         }
     }
@@ -1442,7 +1442,7 @@ fun xaCcAnyFreeP(params: Any?, pu: Any?, free: Any?): Any? {
         (params == null || pu == null) -> {
             return null
         }
-        (pu.first != null && xaSbHasP(params.first.toString(), free) != null) -> {
+        (pu.first != null && (xaSbHasP(params.first.toString(), free)) != null) -> {
             return true
         }
         else -> {
@@ -1495,7 +1495,7 @@ fun xaMacParamsNeedP(ps: Any?): Any? {
     } else {
         val p = ps.first
         if (pairp(p) && pairp(p.second) && pairp(p.second.second)) {
-            if (xaMacHasMatchLoop(listOf(nth(2L, p))) != null) {
+            if ((xaMacHasMatchLoop(listOf(nth(2L, p)))) != null) {
                 return true
             } else {
                 return xaMacParamsNeedP(ps.second)
@@ -1557,10 +1557,10 @@ fun xaMacTopNeedsP(forms: Any?): Any? {
                     (hn == "defun" || hn == "defun-local") -> {
                         val sig = xaSplitDefunSig(f.second.second.second)
                         if (pairp(nth(1L, f)) ||
-                            xaMacHasMatchLoop(nth(4L, sig)) != null ||
-                            nth(2L, sig) != null ||
-                            xaMacParamsNeedP(nth(2L, f)) != null ||
-                            xaMacRetNeedsP(sig.first, nth(1L, sig)) != null ||
+                            (xaMacHasMatchLoop(nth(4L, sig))) != null ||
+                            (nth(2L, sig)) != null ||
+                            (xaMacParamsNeedP(nth(2L, f))) != null ||
+                            (xaMacRetNeedsP(sig.first, nth(1L, sig))) != null ||
                             xaRefNeedsP(listOf(f)) != null) {
                             return true
                         } else {
@@ -1620,7 +1620,7 @@ fun xaChkNotValuesType(rawt: Any?): Any? {
 // `(defstruct S (x y))`.
 fun xaMacFieldTexprPIn(texpr: Any?, stbl: Any?, tpset: Any?): Any? {
     when {
-        xaIsTypeExprLoop(listOf(Pair(texpr, null)), stbl, null, tpset, null, true) != null -> {
+        (xaIsTypeExprLoop(listOf(Pair(texpr, null)), stbl, null, tpset, null, true)) != null -> {
             return true
         }
         (pairp(texpr) && xaProperListP(texpr) != null && symbolp(texpr.first)) -> {
@@ -1664,7 +1664,7 @@ fun xaMacStructFieldsInWith(form: Any?, stbl: Any?, tpset: Any?): Any? {
                     if (symbolp(f0.first) &&
                         pairp(f0.second) &&
                         xaRefFieldTailOkP(f0.second.second) != null &&
-                        xaMacFieldTexprPIn(nth(1L, f0), stbl, tpset) != null) {
+                        (xaMacFieldTexprPIn(nth(1L, f0), stbl, tpset)) != null) {
                         return r2
                     } else {
                         return f0
@@ -1861,7 +1861,7 @@ fun xaMacDataBuildVmetaIn(tname: Any?, vars: Any?, base: Any?, idx: Any?, acc: A
                 error("Data error: invalid variant spec in " + tname)
             } else {
                 val vname = if (symbolp(v)) stringDowncase(v.toString()) else stringDowncase(v.first.toString())
-                if (xaStrIn(vname, "nil", "t", "_", "record", ":") != null) {
+                if ((xaStrIn(vname, "nil", "t", "_", "record", ":")) != null) {
                     error("Data error: reserved variant name " + vname)
                 } else {
                     val fspecs0 = if (pairp(v)) v.second else null

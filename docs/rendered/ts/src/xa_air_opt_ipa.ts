@@ -1810,7 +1810,7 @@ export function xaAirSroaBxChase(b: unknown, ctx: unknown, hit: unknown, fuel: b
     } else {
       return null;
     }
-  } else if (((fuel <= 0n) || (!(nth(1n, ctx)).has(x)))) {
+  } else if (((fuel <= 0n) || (!((nth(1n, ctx)).has(x))))) {
     return cons(sym("raw"), x);
   } else {
     return xaAirSroaBxChase(((nth(1n, ctx)).get(x) ?? null), ctx, true, al_wrap((fuel - 1n)));

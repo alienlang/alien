@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1350,6 +1350,8 @@ func xavA64CspClobReadErr(st []any, ins []any, j int64, airP bool, v []any) *str
 			return 0
 		} else if alTruthy(xavA64CspFarX16SaveP(v, j)) {
 			return 0
+		} else if alTruthy(xavA64CspArenaUwPushP(v, j)) {
+			return 0
 		} else {
 			return gm0
 		}
@@ -1368,6 +1370,21 @@ func xavA64CspClobReadErr(st []any, ins []any, j int64, airP bool, v []any) *str
 	} else {
 		return nil
 	}
+}
+
+// True when `v[j]` is one of the 5 `stp-pre` saves of the exact 13-instruction `h.catch-ret` `rt_arena_unwind_to`
+// save/restore bracket (xav-a64-arena-uw-bracket-p): `stp-pre`/`ldp-post` preserves any clobbered tokens verbatim.
+// local
+func xavA64CspArenaUwPushP(v []any, j int64) bool {
+	n := alLen(v)
+	return ((j >= 0) &&
+		(j < n) &&
+		alEq(alHead(alAt(v, j)), alSym("stp-pre")) &&
+		(alTruthy(xavA64ArenaUwBracketP(v, j, n)) ||
+			((j >= 1) && alTruthy(xavA64ArenaUwBracketP(v, alWrap((j - 1)), n))) ||
+			((j >= 2) && alTruthy(xavA64ArenaUwBracketP(v, alWrap((j - 2)), n))) ||
+			((j >= 3) && alTruthy(xavA64ArenaUwBracketP(v, alWrap((j - 3)), n))) ||
+			((j >= 4) && alTruthy(xavA64ArenaUwBracketP(v, alWrap((j - 4)), n)))))
 }
 
 // True for an X store or pair store through `sp` (a register push below the frame, as the Typed Alien-S `l.cas`

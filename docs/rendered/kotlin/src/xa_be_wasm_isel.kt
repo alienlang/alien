@@ -1088,7 +1088,7 @@ fun xaBeWasmNativeRetsP(blks: Any?, i: Any?, n: Any?): Any? {
     } else {
         val tm = xaAirBlkTerm(xaAirVBlkAt(blks, i))
         val op = xaAirTermOp(tm).toString()
-        return (run {
+        return ((run {
                 when {
                     op == "ret" -> {
                         n == xaListLen(xaAirTermArgs(tm))
@@ -1097,8 +1097,8 @@ fun xaBeWasmNativeRetsP(blks: Any?, i: Any?, n: Any?): Any? {
                         (op == "br" || op == "jump" || op == "switch" || op == "trap" || op == "unreachable")
                     }
                 }
-            } != null &&
-            xaBeWasmNativeRetsP(blks, i + 1L, n) != null)
+            }) != null &&
+            (xaBeWasmNativeRetsP(blks, i + 1L, n)) != null)
     }
 }
 
@@ -1158,7 +1158,7 @@ fun xaBeWasmNativeToMv(vts: Any?, k: Any?, acc: Any?): Any? {
 
 // Bridge native results at legacy tail calls, closure thunks, and generated entry points.
 fun xaBeWasmCallLegacy(info: Any?, acc: Any?): Any? {
-    if (!(nth(4L, info) != null)) {
+    if (!((nth(4L, info)) != null)) {
         return acc
     } else {
         val vts = xaBeWasmInfoRvts(info)
@@ -1172,7 +1172,7 @@ fun xaBeWasmCallLegacy(info: Any?, acc: Any?): Any? {
 
 // Actual Wasm result vector of a callable, including all fixed native results when enabled.
 fun xaBeWasmInfoRvts(info: Any?): Any? {
-    if (nth(4L, info) != null) {
+    if ((nth(4L, info)) != null) {
         return xaBeWasmTysToVts(nth(2L, info), null)
     } else {
         return xaBeWasmResVts(nth(2L, info))
@@ -1205,7 +1205,7 @@ fun xaBeWasmInfoRvt(info: Any?): Any? {
 
 // Fixed result count of a callable record (nil when var-results).
 fun xaBeWasmInfoNres(info: Any?): Any? {
-    if (nth(3L, info) != null) {
+    if ((nth(3L, info)) != null) {
         return null
     } else {
         return xaListLen(nth(2L, info))
@@ -1226,7 +1226,7 @@ fun xaBeWasmEmitCallCore(nm: Any?, cargs: Any?, fx: Any?, mc: Any?, acc: Any?): 
         info == null -> {
             error("unsupported on wasm32: call to unknown function " + nm.toString())
         }
-        xaBeWasmVariadicP(nm, mc) != null -> {
+        (xaBeWasmVariadicP(nm, mc)) != null -> {
             val r = xaBeWasmStage(cargs, 0L, fx, mc, acc)
             val a1 = run {
                 val __th_1 = r.first
@@ -1261,7 +1261,7 @@ fun xaBeWasmEmitCall(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: Any
         val info0 = xaBeWasmFnInfo(nm, mc)
         val dsk = run {
             if (info0 != null &&
-                !(nth(4L, info0) != null) &&
+                !((nth(4L, info0)) != null) &&
                 xaBeWasmInfoRvt(info0) != null &&
                 pairp(ds) &&
                 ds.second == null) {
@@ -1277,7 +1277,7 @@ fun xaBeWasmEmitCall(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: Any
                 dsk != null -> {
                     xaObjWasmMem(55L, 3L, 8L * dsk, xaBeWasmConv(nth(2L, cr), 126L, nth(0L, cr)))
                 }
-                nth(4L, info) != null -> {
+                (nth(4L, info)) != null -> {
                     val p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null)
                     xaBeWasmNativePad(
                         p.second,
@@ -1368,7 +1368,7 @@ fun xaBeWasmEmitAlloc(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: An
     val slowIdx = nth(0L, xaBeWasmFnInfo("rt_alloc_slow", mc))
     if (immP != null &&
         xaAirVOpTag(opH) == "imm-i" &&
-        !(xaBeWasmAnyLocalValP(xs, fx) != null) &&
+        !((xaBeWasmAnyLocalValP(xs, fx)) != null) &&
         hdrInfo != null) {
         val sz = xaBeWasmAlign(xaAirVOpArg1(opN), 8L)
         val r1 = xaBeWasmOp(opH, 126L, null, fx, mc, xaObjWasmI64Const(sz, xaBeWasmSlotPre(sk, fx, acc)))
@@ -1450,7 +1450,7 @@ fun xaBeWasmEmitAllocFill(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc
     val opV = nth(2L, args)
     val xs = xaBeWasmAcross(bi, ii, fx)
     val tb = fx["tb"]
-    val vfill = (xaAirVOpTag(opV) == "var" && xaBeWasmValP(xaAirVOpArg1(opV), fx["lvtbl"]) != null)
+    val vfill = (xaAirVOpTag(opV) == "var" && (xaBeWasmValP(xaAirVOpArg1(opV), fx["lvtbl"])) != null)
     val wbs = if (xaAirVOpTag(opH) == "imm-i" && (xaAirVOpArg1(opH) % 256L) == 104L) 16L else 8L
     val a1 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
     val r1 = xaBeWasmOp(opN, 126L, null, fx, mc, a1)
@@ -2694,7 +2694,7 @@ fun xaBeWasmLowerInst(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: An
         "l.rotr32"(xaBeWasmEmitRotr32(ins, fx, mc, acc)),
         "l.cycles"(xaBeWasmEmitNullaryCall(ins, "rt_wasm_clock_ns", xaObjWasmI64Const(1L, null), fx, mc, acc)),
         "l.cpu.has"(Pair(xaBeWasmSet(d0, 126L, fx, xaObjWasmI64Const(0L, acc)), mc)),
-        "l.fence"(if (xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)) != null) error("unsupported on wasm32: native hardware I/O fence") else Pair(acc, mc)),
+        "l.fence"(if ((xaAirVIoFenceOrd(args, xaAirInstAttrs(ins))) != null) error("unsupported on wasm32: native hardware I/O fence") else Pair(acc, mc)),
         ("l.spin-hint"("l.icache.flush", "v.zeroupper"))(Pair(acc, mc)),
         "l.sys"(xaBeWasmEmitSys(ins, bi, ii, fx, mc, acc)),
         ("call"("call.u", "call.rt"))(xaBeWasmEmitCall(ins, bi, ii, fx, mc, acc)),
@@ -2792,7 +2792,7 @@ fun xaBeWasmEmitCallExt(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: 
                         xaAirVDstName(dsts.first),
                         126L,
                         fx,
-                        Pair(if (nth(3L, imp) != null) 172L else 173L, a1)
+                        Pair(if ((nth(3L, imp)) != null) 172L else 173L, a1)
                     )
                 }
                 else -> {

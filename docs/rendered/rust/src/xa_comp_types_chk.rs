@@ -1686,7 +1686,7 @@ pub fn xa_gtyp_build_mono(ks: Val, gidx: Val, tpidx: Val, efidx: Val, alltp: Val
         } else if (rawret.is_none() && al_truthy(&(xa_gtyp_all_nil_p(rawps)))) {
             xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, map_put(acc, fn_, vec![xa_list_len(rawps), rawps, None, None, None, true]))
         } else if ((!alltp.is_none()) &&
-            (!(head(xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, None, 0, st0))).is_none())) {
+            (!((head(xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, None, 0, st0))).is_none()))) {
             xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, acc)
         } else {
             let iptypes = xa_gtyp_raw_list(rawps, None, st0, None);
@@ -2912,8 +2912,8 @@ pub fn xa_strict_check_defuns(names: Val, funs: Val, st0: Val) -> Val {
                         ((&fn_[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
                     ) ||
                     (
-                        (!(xa_sb_get_val(concat(" ?std_fn:", fn_), st0)).is_none()) ||
-                        (!(xa_sb_get_val(concat(" ?genfn:", fn_), st0)).is_none())
+                        (!((xa_sb_get_val(concat(" ?std_fn:", fn_), st0)).is_none())) ||
+                        (!((xa_sb_get_val(concat(" ?genfn:", fn_), st0)).is_none()))
                     )
                 )
             )
@@ -2987,7 +2987,7 @@ pub fn xa_infer_types_mod_chk_subset(mod_: Val, chk_names: Val) -> Val {
         let funs = xa_cmod_xcmfuns(mod_);
         let synced = xa_typ_sync_fix_loop(names, funs, ft0, xa_cmod_xcmfixparams(mod_));
         let ft0s = head(synced);
-        let notc = (!(xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none());
+        let notc = (!((xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none()));
         let _sck = if (al_truthy(&(strict_p)) &&
                 notc.is_none() &&
                 (st0.is_none() || (xa_sb_has_p(" ?o2_transformed", st0)).is_none())) {
@@ -3149,7 +3149,7 @@ pub fn xa_infer_types_mod_core(mod_: Val, do_chk: Val, do_f64abi: Val, defer: Va
         let funs = xa_cmod_xcmfuns(mod_);
         let synced = xa_typ_sync_fix_loop(names, funs, ft0, fixp0);
         let ft0s = head(synced);
-        let notc = (!(xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none());
+        let notc = (!((xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none()));
         let _sck = if (al_truthy(&(do_chk)) &&
                 al_truthy(&(strict_p)) &&
                 notc.is_none() &&

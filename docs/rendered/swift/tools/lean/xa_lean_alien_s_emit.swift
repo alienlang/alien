@@ -64,7 +64,7 @@ private func xalAsIdentUsedLoop(_ nm: String, _ nlen: Int64, _ src: String, _ sl
         } else if c == 34 {
             return xalAsIdentUsedLoop(nm, nlen, src, slen, i + 1, true)
         } else if ((i + nlen) <= slen &&
-            stringEqAt(src, i, nm) != nil &&
+            (stringEqAt(src, i, nm)) != nil &&
             (i == 0 || !(xalAsIdentByteP(src[i - 1]))) &&
             ((i + nlen) == slen || !(xalAsIdentByteP(src[i + nlen])))) {
             return true

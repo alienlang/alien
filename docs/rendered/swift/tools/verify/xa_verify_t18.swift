@@ -13,9 +13,9 @@ func xanT18RefContainerAppP(_ ty: Any?, _ normAmap: Any?, _ tpSet: Any?) -> Any?
             return (xanT12TypeRefineIn(cadr(ty), normAmap, tpSet)) != nil
         } else if (bs == "vec" && (n == 1 || n == 2)) {
             return ((xanT12TypeRefineIn(cadr(ty), normAmap, tpSet)) != nil &&
-                (n == 1 || !(xanT12MentionsRefineLoop([nth(2, ty)], normAmap, tpSet) != nil)))
+                (n == 1 || !((xanT12MentionsRefineLoop([nth(2, ty)], normAmap, tpSet)) != nil)))
         } else if (bs == "map" && n == 2) {
-            return (!(xanT12MentionsRefineLoop([cadr(ty)], normAmap, tpSet) != nil) &&
+            return (!((xanT12MentionsRefineLoop([cadr(ty)], normAmap, tpSet)) != nil) &&
                 (xanT12TypeRefineIn(nth(2, ty), normAmap, tpSet)) != nil)
         } else {
             return nil
@@ -91,13 +91,13 @@ func xanT18ContainerWidenCompatP(_ actual: Any?, _ expected: Any?) -> Any? {
     } else if (actual.0 == "list" || actual.0 == "vec" || actual.0 == "pvec") {
         return (xanT12RefKP(actual.1) != nil &&
             !(xanT12RefKP(expected.1) != nil) &&
-            xanKindCompatP(xanT12RefKBase(actual.1), expected.1) != nil)
+            (xanKindCompatP(xanT12RefKBase(actual.1), expected.1)) != nil)
     } else if (actual.0 == "map" && pairp(actual.1) && pairp(expected.1)) {
         return (xanT12RefKP(cddr(actual)) != nil &&
             !(xanT12RefKP(cddr(expected)) != nil) &&
-            xanKindCompatP(cadr(actual), cadr(expected)) != nil &&
-            xanKindCompatP(cadr(expected), cadr(actual)) != nil &&
-            xanKindCompatP(xanT12RefKBase(cddr(actual)), cddr(expected)) != nil)
+            (xanKindCompatP(cadr(actual), cadr(expected))) != nil &&
+            (xanKindCompatP(cadr(expected), cadr(actual))) != nil &&
+            (xanKindCompatP(xanT12RefKBase(cddr(actual)), cddr(expected))) != nil)
     } else {
         return nil
     }
@@ -106,7 +106,7 @@ func xanT18ContainerWidenCompatP(_ actual: Any?, _ expected: Any?) -> Any? {
 /// True when a validated value kind `vk` can satisfy refinement base kind `base-k` (including exint -> int with fix61).
 private func xanT18ElemBaseOkP(_ vk: Any?, _ baseK: Any?) -> Any? {
     return (!(xanUtdP(vk) != nil) &&
-        (xanKindCompatP(vk, baseK) != nil || (baseK == "int" && vk == "exint")))
+        ((xanKindCompatP(vk, baseK)) != nil || (baseK == "int" && vk == "exint")))
 }
 
 /// Prove that validated term `(vid, vk)` satisfies element refinement `ref-k` (base kind, fix61 if i64, and predicates).
@@ -115,7 +115,7 @@ func xanT18ProveElemRef(_ refK: Any?, _ vid: Any?, _ vk: Any?, _ st: Any?, _ gen
     let ref = xanT12RefKRef(refK)
     if xanUtdP(vk) != nil {
         return (nil, "Unvalidated value cannot satisfy element refinement in " + desc + ": got " + String(vk))
-    } else if !(xanT18ElemBaseOkP(vk, baseK) != nil) {
+    } else if !((xanT18ElemBaseOkP(vk, baseK)) != nil) {
         return (nil, "Element type mismatch in " + desc + ": expected " + String(baseK) + ", got " + String(vk))
     } else {
         return xanLetOk(
@@ -182,7 +182,7 @@ func xanT18ProveRefImplies(_ actualRef: Any?, _ expRef: Any?, _ st: Any?, _ genv
     } else {
         let ab = xanT12RefKBase(actualRef)
         let eb = xanT12RefKBase(expRef)
-        if !(xanT18ElemBaseOkP(ab, eb) != nil) {
+        if !((xanT18ElemBaseOkP(ab, eb)) != nil) {
             return (nil, "Container element refinement base mismatch in " + desc + ": expected " + String(eb) + ", got " + String(ab))
         } else {
             let ar = xanStAllocFresh(st, ["var", "__xan_elem", xanT12TermKindView(ab)])
@@ -197,7 +197,7 @@ func xanT18ProveRefImplies(_ actualRef: Any?, _ expRef: Any?, _ st: Any?, _ genv
 
 /// Infer the validated kind of an element term ID inside a known finite container, failing on any `utd-arg` tag.
 private func xanT18KnownElemKind(_ eid: Any?, _ fallbackK: Any?, _ st: Any?) -> Any? {
-    if xanT12EvUtdArgP(eid, st) != nil {
+    if (xanT12EvUtdArgP(eid, st)) != nil {
         return xanUtdKind(fallbackK)
     } else if (st[1].index(forKey: eid) != nil) {
         let d = st[1][eid]
@@ -278,7 +278,7 @@ private func xanT18WalkKnownContainer(_ vid: Any?, _ ak: Any?, _ expK: Any?, _ r
         } else if (expK.0 == "map" && op == "map-put" && xanProperListLen(cargs) == 3) {
             let kk = cadr(expK)
             let akK = xanT18KnownElemKind(nth(1, cargs), cadr(expK), st)
-            if !(xanKindCompatP(akK, kk) != nil) {
+            if !((xanKindCompatP(akK, kk)) != nil) {
                 return (nil, "Map key type mismatch in " + desc + ": expected " + String(kk) + ", got " + String(akK))
             } else {
                 return xanLetOk(
@@ -307,8 +307,8 @@ private func xanT18SameOuterContainerP(_ ak: Any?, _ expK: Any?) -> Any? {
             (pairp(ak) &&
                 ak.0 == "map" &&
                 pairp(ak.1) &&
-                xanKindCompatP(cadr(ak), cadr(expK)) != nil &&
-                xanKindCompatP(cadr(expK), cadr(ak)) != nil))
+                (xanKindCompatP(cadr(ak), cadr(expK))) != nil &&
+                (xanKindCompatP(cadr(expK), cadr(ak))) != nil))
     } else {
         return nil
     }
@@ -329,7 +329,7 @@ func xanT18CheckContainerArg(_ aid: Any?, _ ak: Any?, _ pk: Any?, _ st: Any?, _ 
         return (true, (st, pk))
     } else if (pk.0 == "map" && ak == "empty-map") {
         return (true, (st, pk))
-    } else if !(xanT18SameOuterContainerP(ak, pk) != nil) {
+    } else if !((xanT18SameOuterContainerP(ak, pk)) != nil) {
         return (nil, "Type mismatch in " + desc + ": expected " + String(pk) + ", got " + String(ak))
     } else if xanT18RefContainerKindP(ak) != nil {
         return xanLetOk(
@@ -408,7 +408,7 @@ func xanT18EvalConsBrs(_ brs: Any?, _ expK: Any?, _ genv: Any?, _ acc: Any?) -> 
             let baseK = xanT12RefKBase(tlRef)
             let widenExp = (pairp(expK) && expK.0 == "list" && expRef == nil)
             if widenExp != nil {
-                if !(xanKindCompatP(xanStripUtd(hk), expK.1) != nil) {
+                if !((xanKindCompatP(xanStripUtd(hk), expK.1)) != nil) {
                     return (nil, "cons element type mismatch: expected " + String(expK.1) + ", got " + String(hk))
                 } else {
                     let s0 = xanT18MarkUtdElem(st, hid, hk)
@@ -418,7 +418,7 @@ func xanT18EvalConsBrs(_ brs: Any?, _ expK: Any?, _ genv: Any?, _ acc: Any?) -> 
                 let pr = xanT18ProveElemRef(tlRef, hid, hk, st, genv, "cons element")
                 if pr.0 != nil {
                     return xanT18EvalConsBrs(brs.1, expK, genv, (xanT18MkConsBr(hid, tid, tk, pr.1), acc))
-                } else if !(xanKindCompatP(xanStripUtd(hk), baseK) != nil) {
+                } else if !((xanKindCompatP(xanStripUtd(hk), baseK)) != nil) {
                     return (nil, "cons element type mismatch: expected " + String(baseK) + ", got " + String(hk))
                 } else {
                     let s0 = xanT18MarkUtdElem(st, hid, hk)
@@ -635,7 +635,7 @@ private func xanT18EvalVecSetOne(_ vId: Any?, _ iId: Any?, _ xId: Any?, _ vk: An
                             return (true, [nid, vk, s5])
                         }())
                     )
-                } else if !(xanKindGuardCompatP(xk, ek, true) != nil) {
+                } else if !((xanKindGuardCompatP(xk, ek, true)) != nil) {
                     return (nil, String(op) + " element type mismatch: expected " + String(ek) + ", got " + String(xk))
                 } else {
                     return xanLetOk(
@@ -845,7 +845,7 @@ private func xanT18EvalPvecOpBrs(_ op: Any?, _ brs: Any?, _ expK: Any?, _ genv: 
                                     return xanT18EvalPvecOpBrs(op, brs.1, expK, genv, ([nid, pk, s5], acc))
                                 }())
                             )
-                        } else if !(xanKindGuardCompatP(xk, pk.1, true) != nil) {
+                        } else if !((xanKindGuardCompatP(xk, pk.1, true)) != nil) {
                             return (nil, "pvec-set element type mismatch: expected " + String(pk.1) + ", got " + String(xk))
                         } else {
                             let r3 = xanT18MarkUtdElem(r2, xId, xk)
@@ -898,7 +898,7 @@ private func xanT18EvalPvecPushOne(_ pvId: Any?, _ xId: Any?, _ pk0: Any?, _ xk:
                     return (true, [nid, pk, s4])
                 }())
             )
-        } else if !(xanKindGuardCompatP(xk, pk.1, true) != nil) {
+        } else if !((xanKindGuardCompatP(xk, pk.1, true)) != nil) {
             return (nil, "pvec-push element type mismatch: expected " + String(pk.1) + ", got " + String(xk))
         } else {
             let s2 = xanT18MarkUtdElem(s1, xId, xk)
@@ -913,7 +913,7 @@ private func xanT18EvalPvecPushOne(_ pvId: Any?, _ xId: Any?, _ pk0: Any?, _ xk:
 
 /// Check map key compatibility and fix61 bounds when the declared map key type is `i64`.
 private func xanT18CheckMapKey(_ kId: Any?, _ kk0: Any?, _ wantKk: Any?, _ st: Any?, _ op: Any?) -> Any? {
-    if !(xanKindCompatP(kk0, wantKk) != nil) {
+    if !((xanKindCompatP(kk0, wantKk)) != nil) {
         return (nil, String(op) + " key type mismatch: expected " + String(wantKk) + ", got " + String(kk0))
     } else if wantKk == "int" {
         return xanVcProveRange(st, kId, xanFxMin(), xanFxMax(), String(op) + " key fix61")
@@ -1059,7 +1059,7 @@ private func xanT18EvalPutBrs(_ op: Any?, _ brs: Any?, _ expK: Any?, _ genv: Any
                                     return xanT18EvalPutBrs(op, brs.1, expK, genv, ([nid, mk, s4], acc))
                                 }())
                             )
-                        } else if !(xanKindGuardCompatP(vk, cddr(mk), true) != nil) {
+                        } else if !((xanKindGuardCompatP(vk, cddr(mk), true)) != nil) {
                             return (nil, String(op) + " map value type mismatch: expected " + String(cddr(mk)) + ", got " + String(vk))
                         } else {
                             let s2 = xanT18MarkUtdElem(s1, vId, vk)
@@ -1152,7 +1152,7 @@ private func xanT18GetOrMapOne(_ op: Any?, _ ids: Any?, _ ks: Any?, _ st: Any?, 
         let refK = xanT18RefContainerElemRef(mk)
         if refK == nil {
             return xanVcEvalSafeStdlib(op, [[ids, ks, st]], nil)
-        } else if !(xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK)) != nil) {
+        } else if !((xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK))) != nil) {
             return (nil, String(op) + " default type mismatch")
         } else {
             return xanLetOk(
@@ -1194,7 +1194,7 @@ private func xanT18GetOrVecOne(_ op: Any?, _ ids: Any?, _ ks: Any?, _ st: Any?, 
             return xanVcEvalSafeStdlib(op, [[ids, ks, st]], nil)
         } else if !(ik == "int") {
             return (nil, String(op) + " requires i64 index")
-        } else if !(xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK)) != nil) {
+        } else if !((xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK))) != nil) {
             return (nil, String(op) + " default type mismatch")
         } else {
             let lr = xanStVlen(st, vId)
@@ -1282,7 +1282,7 @@ private func xanT18GetOrListOne(_ ids: Any?, _ ks: Any?, _ st: Any?, _ genv: Any
         let refK = ((pairp(lk) && lk.0 == "list") ? xanT18RefContainerElemRef(lk) : nil)
         if refK == nil {
             return xanVcEvalSafeStdlib("list-head-or", [[ids, ks, st]], nil)
-        } else if !(xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK)) != nil) {
+        } else if !((xanKindCompatP(xanStripUtd(dk), xanT12RefKBase(refK))) != nil) {
             return (nil, "list-head-or default type mismatch")
         } else {
             let lr = xanStVlen(st, xsId)

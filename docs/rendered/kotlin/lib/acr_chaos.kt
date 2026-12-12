@@ -1006,11 +1006,11 @@ object AcrChaos {
         val dl = st.delayed
         val dd = st.droppedDead
         when {
-            parts.getOrDefault(linkKey(a, b), null) != null -> {
+            (parts.getOrDefault(linkKey(a, b), null)) != null -> {
                 return ChaosProxyStats(d, dr, p + 1L, dl, dd)
             }
             !nodes.containsKey(b) -> {
-                if (dead.getOrDefault(b, null) != null) {
+                if ((dead.getOrDefault(b, null)) != null) {
                     return ChaosProxyStats(d, dr, p, dl, dd + 1L)
                 } else {
                     return ChaosProxyStats(d, dr + 1L, p, dl, dd)
@@ -1172,7 +1172,7 @@ object AcrChaos {
                     val b = __msg.to
                     val payload = __msg.payload
                     when {
-                        parts.getOrDefault(linkKey(a, b), null) != null -> {
+                        (parts.getOrDefault(linkKey(a, b), null)) != null -> {
                             return proxyLoop(
                                 rng,
                                 cfg,

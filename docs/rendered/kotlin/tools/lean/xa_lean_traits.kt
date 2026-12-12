@@ -93,7 +93,7 @@ private fun xalT9cCheckPsig(hn: String, ps: List<Any?>, atys: List<Any?>, caller
             return Pair(true, true)
         }
         (ps.first.second != null &&
-            !(xalT9cDynamicAnnP(xat9ExpandAnn(ps.first.second, sigs, emptyMap())) != null) &&
+            !((xalT9cDynamicAnnP(xat9ExpandAnn(ps.first.second, sigs, emptyMap()))) != null) &&
             xalT9cTyMentionsCallerTvP(atys.first, caller) &&
             !(ps.first.first != null && xalT9cTyCompatP(ps.first.first, atys.first))) -> {
             return Pair(null, "Trait error: an argument to " + hn + " of a caller type variable does not have its declared type" + " inside a constrained generic")
@@ -150,7 +150,7 @@ private fun xalT9cBindTy(nm: Any?, ann: Any?, dty: Any?, ity: Any?, ctx: List<An
             return Pair(true, dty)
         }
         (xalT9cTyMentionsCallerTvP(ity, ctx[5]) &&
-            !(xalT9cDynamicAnnP(xat9ExpandAnn(ann, ctx[9], xat9Vars(mapKeys(ctx[5]), emptyMap()))) != null)) -> {
+            !((xalT9cDynamicAnnP(xat9ExpandAnn(ann, ctx[9], xat9Vars(mapKeys(ctx[5]), emptyMap())))) != null)) -> {
             return Pair(null, "Trait error: typed binding " + stringDowncase(nm.toString()) + " declares another type than its value" + " of a caller type variable inside a constrained generic")
         }
         else -> {
@@ -473,13 +473,13 @@ private fun xalT9cRwTraitCall(e: Any?, hn: String, env: Map<String, Any?>, ctx: 
                         run {
                             when {
                                 (stringp(rty) && ctx[5].containsKey(rty)) -> {
-                                    if (!(xalT9cStrMemP(tlow, ctx[5][rty]) != null)) {
+                                    if (!((xalT9cStrMemP(tlow, ctx[5][rty])) != null)) {
                                         Pair(null, "Trait error: unconstrained trait method call " + hn + ": type variable " + rty + " is not constrained by trait " + tlow)
                                     } else {
                                         Pair(true, listOf(Pair(e.first, ar[0]), rt))
                                     }
                                 }
-                                !(xalT9cConcreteTyP(rty, ctx[7]) != null || xalT9cContainerTyP(rty, ctx[7])) -> {
+                                !((xalT9cConcreteTyP(rty, ctx[7])) != null || xalT9cContainerTyP(rty, ctx[7])) -> {
                                     Pair(null, "Trait error: unconstrained trait method call " + hn)
                                 }
                                 !(ctx[2].containsKey(tlow + "/" + rkey)) -> {
@@ -567,7 +567,7 @@ private fun xalT9cContainerArgsOkP(xs: Any?, mts: Map<String, Boolean>): Boolean
         !pairp(xs) -> {
             return true
         }
-        (xalT9cConcreteTyP(xs.first, mts) != null || xalT9cContainerTyP(xs.first, mts)) -> {
+        ((xalT9cConcreteTyP(xs.first, mts)) != null || xalT9cContainerTyP(xs.first, mts)) -> {
             return xalT9cContainerArgsOkP(xs.second, mts)
         }
         else -> {
@@ -1036,7 +1036,7 @@ private fun xalT9cCheckPimplConcrete(cs: List<Any?>, p: List<Any?>, tvs: Map<Str
             return Pair(true, null)
         }
         (cs.first.first == p[0] &&
-            (xalT9cMatchPat(p[2], cs.first.second, tvs, emptyMap())).first != null) -> {
+            ((xalT9cMatchPat(p[2], cs.first.second, tvs, emptyMap())).first) != null) -> {
             return Pair(null, "Trait error: overlapping impls: " + p[4] + " also matches the concrete impl of " + p[0] + " for " + xalT9cTyKey(cs.first.second))
         }
         else -> {
@@ -1158,7 +1158,7 @@ private fun xalT9cGenForTy(ps: List<Any?>, cty: Any?, impls: Map<String, Boolean
                 !(xalT9cContainerTyP(cty, mts)) -> {
                     return Pair(null, "Trait error: unmodeled trait type " + xalT9cTyKey(cty))
                 }
-                !((xalT9cElemImplsOkP(p[1], m.second, impls)).first != null) -> {
+                !(((xalT9cElemImplsOkP(p[1], m.second, impls)).first) != null) -> {
                     return xalT9cGenForTy(ps.second, cty, impls, mts, news)
                 }
                 else -> {
@@ -1296,7 +1296,7 @@ private fun xalT9cSolve(ps: Any?, tys: List<Any?>, tvset: Map<String, Any?>, cal
             tvset.containsKey(low) -> {
                 val aty = tys.first
                 when {
-                    !(stringp(aty) && (xalT9cConcreteTyP(aty, mts) != null || callerTvs.containsKey(aty))) -> {
+                    !(stringp(aty) && ((xalT9cConcreteTyP(aty, mts)) != null || callerTvs.containsKey(aty))) -> {
                         return Pair(null, "Trait error: cannot infer a concrete type for type variable " + low + " at a constrained generic call")
                     }
                     (sol.containsKey(low) && !(sol[low] == aty)) -> {
@@ -1436,7 +1436,7 @@ private fun xalT9cInstSuffix(cs: List<Any?>, sol: Map<String, String>, impls: Ma
             ty == null -> {
                 return Pair(null, "Trait error: unsolved type variable " + tv + " at a constrained generic call")
             }
-            !(xalT9cHasAllImplsP(trList, ty, impls) != null) -> {
+            !((xalT9cHasAllImplsP(trList, ty, impls)) != null) -> {
                 return Pair(null, "Trait error: missing impl: " + ty + " does not implement trait " + trList.first)
             }
             else -> {
@@ -1460,13 +1460,13 @@ private fun xalT9cCheckSol(cs: List<Any?>, sol: Map<String, String>, callerTvs: 
                 return Pair(null, "Trait error: unsolved type variable " + tv + " calling " + hn)
             }
             callerTvs.containsKey(ty) -> {
-                if (!(xalT9cBoundsSubsetP(trList, callerTvs[ty]) != null)) {
+                if (!((xalT9cBoundsSubsetP(trList, callerTvs[ty])) != null)) {
                     return Pair(null, "Trait error: unconstrained call to generic " + hn + ": type variable " + ty + " does not satisfy all required trait bounds")
                 } else {
                     return xalT9cCheckSol(cs.second, sol, callerTvs, impls, hn)
                 }
             }
-            !(xalT9cHasAllImplsP(trList, ty, impls) != null) -> {
+            !((xalT9cHasAllImplsP(trList, ty, impls)) != null) -> {
                 return Pair(null, "Trait error: missing impl: " + ty + " does not satisfy bounds of " + hn)
             }
             else -> {
@@ -2074,7 +2074,7 @@ private fun xalT9cRun(forms0: Any?): XalRespair {
                                                                         cr[2].containsKey("functionp") ||
                                                                         psigs.containsKey("functionp") ||
                                                                         tsigs.containsKey("functionp") ||
-                                                                        xalT9cMacroOrPrognDefinesP(forms, "functionp") != null)
+                                                                        (xalT9cMacroOrPrognDefinesP(forms, "functionp")) != null)
                                                                     val ctx = listOf(
                                                                         owners,
                                                                         traits,
@@ -2190,10 +2190,10 @@ private fun xalStLeanCommentEnd(src: String, i: Long, n: Long, depth: Long): Lon
         i >= n -> {
             return -1L
         }
-        stringEqAt(src, i, "/-") != null -> {
+        (stringEqAt(src, i, "/-")) != null -> {
             return xalStLeanCommentEnd(src, i + 2L, n, depth + 1L)
         }
-        stringEqAt(src, i, "-/") != null -> {
+        (stringEqAt(src, i, "-/")) != null -> {
             return xalStLeanCommentEnd(src, i + 2L, n, depth - 1L)
         }
         else -> {
@@ -2228,10 +2228,10 @@ private fun xalStLeanStrEnd(src: String, i: Long, n: Long): Long {
 private fun xalStLeanHexRunP(src: String, i: Long, k: Long, n: Long): Boolean {
     return (k == 0L ||
         (i < n &&
-            run {
+            (run {
                 val b = byte(src, i)
                 (xalStDigitP(b) != null || (b >= 97L && b <= 102L) || (b >= 65L && b <= 70L))
-            } != null &&
+            }) != null &&
             xalStLeanHexRunP(src, i + 1L, k - 1L, n)))
 }
 
@@ -2439,7 +2439,7 @@ private fun xalStLeanTriviaEnd(src: String, i: Long, n: Long): Long {
         (i < 0L || i >= n) -> {
             return i
         }
-        stringEqAt(src, i, "--") != null -> {
+        (stringEqAt(src, i, "--")) != null -> {
             val nl = bytesFindByte(src, i + 2L, 10L)
             if (nl < 0L) {
                 return n
@@ -2447,7 +2447,7 @@ private fun xalStLeanTriviaEnd(src: String, i: Long, n: Long): Long {
                 return xalStLeanTriviaEnd(src, nl + 1L, n)
             }
         }
-        stringEqAt(src, i, "/-") != null -> {
+        (stringEqAt(src, i, "/-")) != null -> {
             if ((i + 2L) >= n) {
                 return -1L
             } else {
@@ -2478,8 +2478,8 @@ private fun xalStLeanBangStringP(src: String, ed: Long, n: Long): Boolean {
 // line (opus1-rev-r33 MED-1), while a bare `trace` variable or field (`trace.length`) stays legal.
 private fun xalStLeanTraceStringP(src: String, i: Long, ed: Long, n: Long): Boolean {
     return ((ed - i) == 5L &&
-        stringEqAt(src, i, "trace") != null &&
-        run {
+        (stringEqAt(src, i, "trace")) != null &&
+        (run {
             val j = xalStLeanTriviaEnd(src, ed, n)
             (j < 0L ||
                 (j < n &&
@@ -2489,14 +2489,14 @@ private fun xalStLeanTraceStringP(src: String, i: Long, ed: Long, n: Long): Bool
                                 val q = xalStLeanRawStart(src, j + 1L, n)
                                 (q < n && byte(src, q) == 34L)
                             }))))
-        } != null)
+        }) != null)
 }
 
 // True when the name token `[i, ed)` is exactly `simpa` and the next token past trivia is `?`: Init's `"simpa" "?"?`
 // syntax makes `simpa ? using h` the `simpa?` suggestion printer written with a space (opus1-rev-r35 MED-1).
 private fun xalStLeanSimpaQueryP(src: String, i: Long, ed: Long, n: Long): Boolean {
     return ((ed - i) == 5L &&
-        stringEqAt(src, i, "simpa") != null &&
+        (stringEqAt(src, i, "simpa")) != null &&
         run {
             val j = xalStLeanTriviaEnd(src, ed, n)
             (j < 0L || (j < n && byte(src, j) == 63L))
@@ -2514,7 +2514,7 @@ private fun xalStLeanDotRun(src: String, i: Long, n: Long, k: Long): Long {
 
 // Skip the decimal digits of a projection index such as the 1 in p.1.
 private fun xalStLeanDigitsEnd(src: String, i: Long, n: Long): Long {
-    if (i < n && xalStDigitP(byte(src, i)) != null) {
+    if (i < n && (xalStDigitP(byte(src, i))) != null) {
         return xalStLeanDigitsEnd(src, i + 1L, n)
     } else {
         return i
@@ -2572,120 +2572,120 @@ private fun xalStLeanWordRawTailP(src: String, ed: Long, n: Long): Boolean {
 // to add an axiom from inside a tactic and close `(1 : Nat) = 2` with `by rfl` (opus1-rev-r29 HIGH-1).
 private fun xalStLeanBadIdentP(src: String, i: Long, ed: Long): Boolean {
     val w = ed - i
-    return ((w == 3L && (stringEqAt(src, i, "by?") != null || stringEqAt(src, i, "rw?") != null)) ||
+    return ((w == 3L && ((stringEqAt(src, i, "by?")) != null || (stringEqAt(src, i, "rw?")) != null)) ||
         (w == 4L &&
-            (stringEqAt(src, i, "init") != null ||
-                stringEqAt(src, i, "Lake") != null ||
-                stringEqAt(src, i, "Lean") != null ||
-                stringEqAt(src, i, "try?") != null ||
-                stringEqAt(src, i, "lia?") != null)) ||
+            ((stringEqAt(src, i, "init")) != null ||
+                (stringEqAt(src, i, "Lake")) != null ||
+                (stringEqAt(src, i, "Lean")) != null ||
+                (stringEqAt(src, i, "try?")) != null ||
+                (stringEqAt(src, i, "lia?")) != null)) ||
         (w == 5L &&
-            (stringEqAt(src, i, "csimp") != null ||
-                stringEqAt(src, i, "debug") != null ||
-                stringEqAt(src, i, "lcAny") != null ||
-                stringEqAt(src, i, "lcInv") != null ||
-                stringEqAt(src, i, "panic") != null ||
-                stringEqAt(src, i, "Macro") != null ||
-                stringEqAt(src, i, "mkStr") != null ||
-                stringEqAt(src, i, "Leanc") != null ||
-                stringEqAt(src, i, "simp?") != null ||
-                stringEqAt(src, i, "lia!?") != null)) ||
+            ((stringEqAt(src, i, "csimp")) != null ||
+                (stringEqAt(src, i, "debug")) != null ||
+                (stringEqAt(src, i, "lcAny")) != null ||
+                (stringEqAt(src, i, "lcInv")) != null ||
+                (stringEqAt(src, i, "panic")) != null ||
+                (stringEqAt(src, i, "Macro")) != null ||
+                (stringEqAt(src, i, "mkStr")) != null ||
+                (stringEqAt(src, i, "Leanc")) != null ||
+                (stringEqAt(src, i, "simp?")) != null ||
+                (stringEqAt(src, i, "lia!?")) != null)) ||
         (w == 6L &&
-            (stringEqAt(src, i, "config") != null ||
-                stringEqAt(src, i, "extern") != null ||
-                stringEqAt(src, i, "lcCast") != null ||
-                stringEqAt(src, i, "lcVoid") != null ||
-                stringEqAt(src, i, "native") != null ||
-                stringEqAt(src, i, "assert") != null ||
-                stringEqAt(src, i, "MacroM") != null ||
-                stringEqAt(src, i, "Syntax") != null ||
-                stringEqAt(src, i, "panic!") != null ||
-                stringEqAt(src, i, "LeanIR") != null ||
-                stringEqAt(src, i, "simp?!") != null ||
-                stringEqAt(src, i, "dsimp?") != null ||
-                stringEqAt(src, i, "simpa?") != null ||
-                stringEqAt(src, i, "exact?") != null ||
-                stringEqAt(src, i, "apply?") != null ||
-                stringEqAt(src, i, "grind?") != null ||
-                stringEqAt(src, i, "cases?") != null)) ||
+            ((stringEqAt(src, i, "config")) != null ||
+                (stringEqAt(src, i, "extern")) != null ||
+                (stringEqAt(src, i, "lcCast")) != null ||
+                (stringEqAt(src, i, "lcVoid")) != null ||
+                (stringEqAt(src, i, "native")) != null ||
+                (stringEqAt(src, i, "assert")) != null ||
+                (stringEqAt(src, i, "MacroM")) != null ||
+                (stringEqAt(src, i, "Syntax")) != null ||
+                (stringEqAt(src, i, "panic!")) != null ||
+                (stringEqAt(src, i, "LeanIR")) != null ||
+                (stringEqAt(src, i, "simp?!")) != null ||
+                (stringEqAt(src, i, "dsimp?")) != null ||
+                (stringEqAt(src, i, "simpa?")) != null ||
+                (stringEqAt(src, i, "exact?")) != null ||
+                (stringEqAt(src, i, "apply?")) != null ||
+                (stringEqAt(src, i, "grind?")) != null ||
+                (stringEqAt(src, i, "cases?")) != null)) ||
         (w == 7L &&
-            (stringEqAt(src, i, "lcProof") != null ||
-                stringEqAt(src, i, "sorryAx") != null ||
-                stringEqAt(src, i, "prelude") != null ||
-                stringEqAt(src, i, "mkIdent") != null ||
-                stringEqAt(src, i, "TSyntax") != null ||
-                stringEqAt(src, i, "assert!") != null ||
-                stringEqAt(src, i, "recall?") != null ||
-                stringEqAt(src, i, "dsimp?!") != null ||
-                stringEqAt(src, i, "simpa?!") != null ||
-                stringEqAt(src, i, "grind!?") != null ||
-                stringEqAt(src, i, "mvcgen?") != null ||
-                stringEqAt(src, i, "finish?") != null ||
-                stringEqAt(src, i, "rcases?") != null ||
-                stringEqAt(src, i, "rintro?") != null)) ||
+            ((stringEqAt(src, i, "lcProof")) != null ||
+                (stringEqAt(src, i, "sorryAx")) != null ||
+                (stringEqAt(src, i, "prelude")) != null ||
+                (stringEqAt(src, i, "mkIdent")) != null ||
+                (stringEqAt(src, i, "TSyntax")) != null ||
+                (stringEqAt(src, i, "assert!")) != null ||
+                (stringEqAt(src, i, "recall?")) != null ||
+                (stringEqAt(src, i, "dsimp?!")) != null ||
+                (stringEqAt(src, i, "simpa?!")) != null ||
+                (stringEqAt(src, i, "grind!?")) != null ||
+                (stringEqAt(src, i, "mvcgen?")) != null ||
+                (stringEqAt(src, i, "finish?")) != null ||
+                (stringEqAt(src, i, "rcases?")) != null ||
+                (stringEqAt(src, i, "rintro?")) != null)) ||
         (w == 8L &&
-            (stringEqAt(src, i, "lcErased") != null ||
-                stringEqAt(src, i, "unsafeIO") != null ||
-                stringEqAt(src, i, "dbgTrace") != null ||
-                stringEqAt(src, i, "dbgSleep") != null ||
-                stringEqAt(src, i, "mkSimple") != null)) ||
+            ((stringEqAt(src, i, "lcErased")) != null ||
+                (stringEqAt(src, i, "unsafeIO")) != null ||
+                (stringEqAt(src, i, "dbgTrace")) != null ||
+                (stringEqAt(src, i, "dbgSleep")) != null ||
+                (stringEqAt(src, i, "mkSimple")) != null)) ||
         (w == 9L &&
-            (stringEqAt(src, i, "byAsSorry") != null ||
-                stringEqAt(src, i, "reduceNat") != null ||
-                stringEqAt(src, i, "unsafeEIO") != null ||
-                stringEqAt(src, i, "dbg_trace") != null ||
-                stringEqAt(src, i, "panicCore") != null ||
-                stringEqAt(src, i, "show_term") != null ||
-                stringEqAt(src, i, "simp_all?") != null ||
-                stringEqAt(src, i, "show_true") != null ||
-                stringEqAt(src, i, "show_eqcs") != null)) ||
+            ((stringEqAt(src, i, "byAsSorry")) != null ||
+                (stringEqAt(src, i, "reduceNat")) != null ||
+                (stringEqAt(src, i, "unsafeEIO")) != null ||
+                (stringEqAt(src, i, "dbg_trace")) != null ||
+                (stringEqAt(src, i, "panicCore")) != null ||
+                (stringEqAt(src, i, "show_term")) != null ||
+                (stringEqAt(src, i, "simp_all?")) != null ||
+                (stringEqAt(src, i, "show_true")) != null ||
+                (stringEqAt(src, i, "show_eqcs")) != null)) ||
         (w == 10L &&
-            (stringEqAt(src, i, "reduceBool") != null ||
-                stringEqAt(src, i, "unsafeCast") != null ||
-                stringEqAt(src, i, "LeanExport") != null ||
-                stringEqAt(src, i, "simp_all?!") != null ||
-                stringEqAt(src, i, "show_state") != null ||
-                stringEqAt(src, i, "show_false") != null ||
-                stringEqAt(src, i, "show_cases") != null ||
-                stringEqAt(src, i, "show_goals") != null)) ||
+            ((stringEqAt(src, i, "reduceBool")) != null ||
+                (stringEqAt(src, i, "unsafeCast")) != null ||
+                (stringEqAt(src, i, "LeanExport")) != null ||
+                (stringEqAt(src, i, "simp_all?!")) != null ||
+                (stringEqAt(src, i, "show_state")) != null ||
+                (stringEqAt(src, i, "show_false")) != null ||
+                (stringEqAt(src, i, "show_cases")) != null ||
+                (stringEqAt(src, i, "show_goals")) != null)) ||
         (w == 11L &&
-            (stringEqAt(src, i, "ofReduceNat") != null ||
-                stringEqAt(src, i, "dbgTraceVal") != null ||
-                stringEqAt(src, i, "unreachable") != null ||
-                stringEqAt(src, i, "include_str") != null ||
-                stringEqAt(src, i, "LeanChecker") != null ||
-                stringEqAt(src, i, "trace_state") != null ||
-                stringEqAt(src, i, "invariants?") != null)) ||
+            ((stringEqAt(src, i, "ofReduceNat")) != null ||
+                (stringEqAt(src, i, "dbgTraceVal")) != null ||
+                (stringEqAt(src, i, "unreachable")) != null ||
+                (stringEqAt(src, i, "include_str")) != null ||
+                (stringEqAt(src, i, "LeanChecker")) != null ||
+                (stringEqAt(src, i, "trace_state")) != null ||
+                (stringEqAt(src, i, "invariants?")) != null)) ||
         (w == 12L &&
-            (stringEqAt(src, i, "DecideConfig") != null ||
-                stringEqAt(src, i, "ofReduceBool") != null ||
-                stringEqAt(src, i, "proofAsSorry") != null ||
-                stringEqAt(src, i, "skipKernelTC") != null ||
-                stringEqAt(src, i, "unsafeBaseIO") != null ||
-                stringEqAt(src, i, "builtin_init") != null ||
-                stringEqAt(src, i, "panicWithPos") != null ||
-                stringEqAt(src, i, "unreachable!") != null ||
-                stringEqAt(src, i, "debug_assert") != null)) ||
+            ((stringEqAt(src, i, "DecideConfig")) != null ||
+                (stringEqAt(src, i, "ofReduceBool")) != null ||
+                (stringEqAt(src, i, "proofAsSorry")) != null ||
+                (stringEqAt(src, i, "skipKernelTC")) != null ||
+                (stringEqAt(src, i, "unsafeBaseIO")) != null ||
+                (stringEqAt(src, i, "builtin_init")) != null ||
+                (stringEqAt(src, i, "panicWithPos")) != null ||
+                (stringEqAt(src, i, "unreachable!")) != null ||
+                (stringEqAt(src, i, "debug_assert")) != null)) ||
         (w == 13L &&
-            (stringEqAt(src, i, "lcUnreachable") != null ||
-                stringEqAt(src, i, "trustCompiler") != null ||
-                stringEqAt(src, i, "dbgStackTrace") != null ||
-                stringEqAt(src, i, "debug_assert!") != null ||
-                stringEqAt(src, i, "show_asserted") != null)) ||
+            ((stringEqAt(src, i, "lcUnreachable")) != null ||
+                (stringEqAt(src, i, "trustCompiler")) != null ||
+                (stringEqAt(src, i, "dbgStackTrace")) != null ||
+                (stringEqAt(src, i, "debug_assert!")) != null ||
+                (stringEqAt(src, i, "show_asserted")) != null)) ||
         (w == 14L &&
-            (stringEqAt(src, i, "implemented_by") != null ||
-                stringEqAt(src, i, "warningAsError") != null ||
-                stringEqAt(src, i, "show_term_elab") != null)) ||
+            ((stringEqAt(src, i, "implemented_by")) != null ||
+                (stringEqAt(src, i, "warningAsError")) != null ||
+                (stringEqAt(src, i, "show_term_elab")) != null)) ||
         (w == 15L &&
-            (stringEqAt(src, i, "dbgStackTraceIf") != null ||
-                stringEqAt(src, i, "termination_by?") != null ||
-                stringEqAt(src, i, "show_local_thms") != null)) ||
-        (w == 16L && stringEqAt(src, i, "dbgTraceIfShared") != null) ||
+            ((stringEqAt(src, i, "dbgStackTraceIf")) != null ||
+                (stringEqAt(src, i, "termination_by?")) != null ||
+                (stringEqAt(src, i, "show_local_thms")) != null)) ||
+        (w == 16L && (stringEqAt(src, i, "dbgTraceIfShared")) != null) ||
         (w == 20L &&
-            (stringEqAt(src, i, "panicWithPosWithDecl") != null ||
-                stringEqAt(src, i, "register_try?_tactic") != null)) ||
-        (w == 22L && stringEqAt(src, i, "terminalTacticsAsSorry") != null) ||
-        (w == 23L && stringEqAt(src, i, "allowUnsafeReducibility") != null))
+            ((stringEqAt(src, i, "panicWithPosWithDecl")) != null ||
+                (stringEqAt(src, i, "register_try?_tactic")) != null)) ||
+        (w == 22L && (stringEqAt(src, i, "terminalTacticsAsSorry")) != null) ||
+        (w == 23L && (stringEqAt(src, i, "allowUnsafeReducibility")) != null))
 }
 
 // Scan dot-separated components of a Lean name `[i, ed)` (unwrapping `«...»`), rejecting any forbidden identifier
@@ -2711,7 +2711,7 @@ private fun xalStLeanNameHasBadCompP(src: String, i: Long, ed: Long): Boolean {
             val dot = bytesFindByte(src, i, 46L)
             val ce = if (dot >= 0L && dot < ed) dot else ed
             return (xalStLeanBadIdentP(src, i, ce) ||
-                if (ce < ed) xalStLeanNameHasBadCompP(src, ce + 1L, ed) else null != null)
+                (if (ce < ed) xalStLeanNameHasBadCompP(src, ce + 1L, ed) else null) != null)
         }
     }
 }
@@ -2720,7 +2720,7 @@ private fun xalStLeanNameHasBadCompP(src: String, i: Long, ed: Long): Boolean {
 // punctuation component can never reach the root test below.
 private fun xalStLeanAsciiModP(src: String, i: Long, ed: Long): Boolean {
     return (i >= ed ||
-        run {
+        (run {
             val b = byte(src, i)
             ((xalStDigitP(b) != null ||
                     b == 46L ||
@@ -2729,7 +2729,7 @@ private fun xalStLeanAsciiModP(src: String, i: Long, ed: Long): Boolean {
                     (b >= 65L && b <= 90L) ||
                     (b >= 97L && b <= 122L)) &&
                 xalStLeanAsciiModP(src, i + 1L, ed))
-        } != null)
+        }) != null)
 }
 
 // True for a module the generated prelude may import: one of its own eight `AlienPrelude*` stages (matched exactly
@@ -2740,21 +2740,21 @@ private fun xalStLeanAsciiModP(src: String, i: Long, ed: Long): Boolean {
 private fun xalStLeanImportOkP(src: String, i: Long, ed: Long): Boolean {
     return (ed > i &&
         xalStLeanAsciiModP(src, i, ed) &&
-        run {
+        (run {
             val dot = bytesFindByte(src, i, 46L)
             val ce = if (dot >= 0L && dot < ed) dot else ed
             val w = ce - i
-            ((w == 12L && stringEqAt(src, i, "AlienPrelude") != null) ||
-                (w == 16L && stringEqAt(src, i, "AlienPreludeCore") != null) ||
-                (w == 16L && stringEqAt(src, i, "AlienPreludeText") != null) ||
-                (w == 17L && stringEqAt(src, i, "AlienPreludeShape") != null) ||
-                (w == 15L && stringEqAt(src, i, "AlienPreludeDec") != null) ||
-                (w == 19L && stringEqAt(src, i, "AlienPreludeVectors") != null) ||
-                (w == 19L && stringEqAt(src, i, "AlienPreludeNumbers") != null) ||
-                (w == 20L && stringEqAt(src, i, "AlienPreludeEquality") != null) ||
-                (w == 4L && stringEqAt(src, i, "Init") != null) ||
-                (w == 3L && stringEqAt(src, i, "Std") != null))
-        } != null)
+            ((w == 12L && (stringEqAt(src, i, "AlienPrelude")) != null) ||
+                (w == 16L && (stringEqAt(src, i, "AlienPreludeCore")) != null) ||
+                (w == 16L && (stringEqAt(src, i, "AlienPreludeText")) != null) ||
+                (w == 17L && (stringEqAt(src, i, "AlienPreludeShape")) != null) ||
+                (w == 15L && (stringEqAt(src, i, "AlienPreludeDec")) != null) ||
+                (w == 19L && (stringEqAt(src, i, "AlienPreludeVectors")) != null) ||
+                (w == 19L && (stringEqAt(src, i, "AlienPreludeNumbers")) != null) ||
+                (w == 20L && (stringEqAt(src, i, "AlienPreludeEquality")) != null) ||
+                (w == 4L && (stringEqAt(src, i, "Init")) != null) ||
+                (w == 3L && (stringEqAt(src, i, "Std")) != null))
+        }) != null)
 }
 
 // Validate the module path after `import` (skipping a module-system `all`), returning its end or -1.
@@ -2768,7 +2768,7 @@ private fun xalStLeanAllowedImportEnd(src: String, ed: Long, n: Long): Long {
             (me < 0L || me == p) -> {
                 return -1L
             }
-            ((me - p) == 3L && stringEqAt(src, p, "all") != null) -> {
+            ((me - p) == 3L && (stringEqAt(src, p, "all")) != null) -> {
                 return xalStLeanAllowedImportEnd(src, me, n)
             }
             xalStLeanImportOkP(src, p, me) -> {
@@ -2790,8 +2790,8 @@ private fun xalStLeanAllowedSetOptionEnd(src: String, ed: Long, n: Long): Long {
     } else {
         val oe = xalStLeanNameEnd(src, p, n)
         val w = oe - p
-        if ((w == 22L && stringEqAt(src, p, "linter.unusedVariables") != null) ||
-            (w == 24L && stringEqAt(src, p, "linter.unusedSectionVars") != null)) {
+        if ((w == 22L && (stringEqAt(src, p, "linter.unusedVariables")) != null) ||
+            (w == 24L && (stringEqAt(src, p, "linter.unusedSectionVars")) != null)) {
             return oe
         } else {
             return -1L
@@ -2806,100 +2806,101 @@ private fun xalStLeanAllowedSetOptionEnd(src: String, ed: Long, n: Long): Long {
 private fun xalStLeanGuardKw(src: String, i: Long, ed: Long): Long {
     val w = ed - i
     when {
-        (w == 6L && stringEqAt(src, i, "opaque") != null) -> {
+        (w == 6L && (stringEqAt(src, i, "opaque")) != null) -> {
             return 1L
         }
-        (w == 10L && stringEqAt(src, i, "set_option") != null) -> {
+        (w == 10L && (stringEqAt(src, i, "set_option")) != null) -> {
             return 3L
         }
-        (w == 6L && stringEqAt(src, i, "import") != null) -> {
+        (w == 6L && (stringEqAt(src, i, "import")) != null) -> {
             return 4L
         }
-        ((w == 4L && (stringEqAt(src, i, "elab") != null || stringEqAt(src, i, "meta") != null)) ||
+        ((w == 4L && ((stringEqAt(src, i, "elab")) != null || (stringEqAt(src, i, "meta")) != null)) ||
             (w == 5L &&
-                (stringEqAt(src, i, "admit") != null ||
-                    stringEqAt(src, i, "axiom") != null ||
-                    stringEqAt(src, i, "csimp") != null ||
-                    stringEqAt(src, i, "debug") != null ||
-                    stringEqAt(src, i, "infix") != null ||
-                    stringEqAt(src, i, "lcAny") != null ||
-                    stringEqAt(src, i, "lcInv") != null ||
-                    stringEqAt(src, i, "macro") != null ||
-                    stringEqAt(src, i, "sorry") != null)) ||
+                ((stringEqAt(src, i, "admit")) != null ||
+                    (stringEqAt(src, i, "axiom")) != null ||
+                    (stringEqAt(src, i, "csimp")) != null ||
+                    (stringEqAt(src, i, "debug")) != null ||
+                    (stringEqAt(src, i, "infix")) != null ||
+                    (stringEqAt(src, i, "lcAny")) != null ||
+                    (stringEqAt(src, i, "lcInv")) != null ||
+                    (stringEqAt(src, i, "macro")) != null ||
+                    (stringEqAt(src, i, "sorry")) != null)) ||
             (w == 6L &&
-                (stringEqAt(src, i, "config") != null ||
-                    stringEqAt(src, i, "extern") != null ||
-                    stringEqAt(src, i, "infixl") != null ||
-                    stringEqAt(src, i, "infixr") != null ||
-                    stringEqAt(src, i, "lcCast") != null ||
-                    stringEqAt(src, i, "lcVoid") != null ||
-                    stringEqAt(src, i, "native") != null ||
-                    stringEqAt(src, i, "prefix") != null ||
-                    stringEqAt(src, i, "syntax") != null ||
-                    stringEqAt(src, i, "unsafe") != null)) ||
+                ((stringEqAt(src, i, "config")) != null ||
+                    (stringEqAt(src, i, "extern")) != null ||
+                    (stringEqAt(src, i, "infixl")) != null ||
+                    (stringEqAt(src, i, "infixr")) != null ||
+                    (stringEqAt(src, i, "lcCast")) != null ||
+                    (stringEqAt(src, i, "lcVoid")) != null ||
+                    (stringEqAt(src, i, "native")) != null ||
+                    (stringEqAt(src, i, "prefix")) != null ||
+                    (stringEqAt(src, i, "syntax")) != null ||
+                    (stringEqAt(src, i, "unsafe")) != null)) ||
             (w == 7L &&
-                (stringEqAt(src, i, "by_elab") != null ||
-                    stringEqAt(src, i, "lcProof") != null ||
-                    stringEqAt(src, i, "partial") != null ||
-                    stringEqAt(src, i, "postfix") != null ||
-                    stringEqAt(src, i, "run_cmd") != null ||
-                    stringEqAt(src, i, "run_tac") != null ||
-                    stringEqAt(src, i, "simproc") != null ||
-                    stringEqAt(src, i, "sorryAx") != null)) ||
+                ((stringEqAt(src, i, "by_elab")) != null ||
+                    (stringEqAt(src, i, "lcProof")) != null ||
+                    (stringEqAt(src, i, "partial")) != null ||
+                    (stringEqAt(src, i, "postfix")) != null ||
+                    (stringEqAt(src, i, "run_cmd")) != null ||
+                    (stringEqAt(src, i, "run_tac")) != null ||
+                    (stringEqAt(src, i, "simproc")) != null ||
+                    (stringEqAt(src, i, "sorryAx")) != null)) ||
             (w == 8L &&
-                (stringEqAt(src, i, "bv_check") != null ||
-                    stringEqAt(src, i, "dsimproc") != null ||
-                    stringEqAt(src, i, "lcErased") != null ||
-                    stringEqAt(src, i, "notation") != null ||
-                    stringEqAt(src, i, "run_elab") != null ||
-                    stringEqAt(src, i, "run_meta") != null)) ||
+                ((stringEqAt(src, i, "bv_check")) != null ||
+                    (stringEqAt(src, i, "dsimproc")) != null ||
+                    (stringEqAt(src, i, "lcErased")) != null ||
+                    (stringEqAt(src, i, "notation")) != null ||
+                    (stringEqAt(src, i, "run_elab")) != null ||
+                    (stringEqAt(src, i, "run_meta")) != null)) ||
             (w == 9L &&
-                (stringEqAt(src, i, "bv_decide") != null ||
-                    stringEqAt(src, i, "byAsSorry") != null ||
-                    stringEqAt(src, i, "init_quot") != null ||
-                    stringEqAt(src, i, "reduceNat") != null)) ||
+                ((stringEqAt(src, i, "bv_decide")) != null ||
+                    (stringEqAt(src, i, "byAsSorry")) != null ||
+                    (stringEqAt(src, i, "init_quot")) != null ||
+                    (stringEqAt(src, i, "reduceNat")) != null)) ||
             (w == 10L &&
-                (stringEqAt(src, i, "bv_decide?") != null ||
-                    stringEqAt(src, i, "elab_rules") != null ||
-                    stringEqAt(src, i, "initialize") != null ||
-                    stringEqAt(src, i, "reduceBool") != null ||
-                    stringEqAt(src, i, "unsafeCast") != null)) ||
+                ((stringEqAt(src, i, "bv_decide?")) != null ||
+                    (stringEqAt(src, i, "elab_rules")) != null ||
+                    (stringEqAt(src, i, "initialize")) != null ||
+                    (stringEqAt(src, i, "reduceBool")) != null ||
+                    (stringEqAt(src, i, "unsafeCast")) != null)) ||
             (w == 11L &&
-                (stringEqAt(src, i, "cbv_simproc") != null ||
-                    stringEqAt(src, i, "macro_rules") != null ||
-                    stringEqAt(src, i, "ofReduceNat") != null)) ||
+                ((stringEqAt(src, i, "cbv_simproc")) != null ||
+                    (stringEqAt(src, i, "macro_rules")) != null ||
+                    (stringEqAt(src, i, "ofReduceNat")) != null)) ||
             (w == 12L &&
-                (stringEqAt(src, i, "DecideConfig") != null ||
-                    stringEqAt(src, i, "ofReduceBool") != null ||
-                    stringEqAt(src, i, "proofAsSorry") != null ||
-                    stringEqAt(src, i, "simproc_decl") != null ||
-                    stringEqAt(src, i, "skipKernelTC") != null)) ||
+                ((stringEqAt(src, i, "DecideConfig")) != null ||
+                    (stringEqAt(src, i, "ofReduceBool")) != null ||
+                    (stringEqAt(src, i, "proofAsSorry")) != null ||
+                    (stringEqAt(src, i, "simproc_decl")) != null ||
+                    (stringEqAt(src, i, "skipKernelTC")) != null)) ||
             (w == 13L &&
-                (stringEqAt(src, i, "dsimproc_decl") != null ||
-                    stringEqAt(src, i, "lcUnreachable") != null ||
-                    stringEqAt(src, i, "native_decide") != null ||
-                    stringEqAt(src, i, "trustCompiler") != null)) ||
+                ((stringEqAt(src, i, "dsimproc_decl")) != null ||
+                    (stringEqAt(src, i, "lcUnreachable")) != null ||
+                    (stringEqAt(src, i, "native_decide")) != null ||
+                    (stringEqAt(src, i, "trustCompiler")) != null)) ||
             (w == 14L &&
-                (stringEqAt(src, i, "implemented_by") != null || stringEqAt(src, i, "warningAsError") != null)) ||
-            (w == 15L && stringEqAt(src, i, "builtin_simproc") != null) ||
+                ((stringEqAt(src, i, "implemented_by")) != null ||
+                    (stringEqAt(src, i, "warningAsError")) != null)) ||
+            (w == 15L && (stringEqAt(src, i, "builtin_simproc")) != null) ||
             (w == 16L &&
-                (stringEqAt(src, i, "binder_predicate") != null ||
-                    stringEqAt(src, i, "builtin_dsimproc") != null ||
-                    stringEqAt(src, i, "cbv_simproc_decl") != null ||
-                    stringEqAt(src, i, "grind_propagator") != null ||
-                    stringEqAt(src, i, "tactic_extension") != null)) ||
+                ((stringEqAt(src, i, "binder_predicate")) != null ||
+                    (stringEqAt(src, i, "builtin_dsimproc")) != null ||
+                    (stringEqAt(src, i, "cbv_simproc_decl")) != null ||
+                    (stringEqAt(src, i, "grind_propagator")) != null ||
+                    (stringEqAt(src, i, "tactic_extension")) != null)) ||
             (w == 18L &&
-                (stringEqAt(src, i, "builtin_initialize") != null ||
-                    stringEqAt(src, i, "declare_syntax_cat") != null)) ||
-            (w == 19L && stringEqAt(src, i, "builtin_cbv_simproc") != null) ||
-            (w == 20L && stringEqAt(src, i, "builtin_simproc_decl") != null) ||
-            (w == 21L && stringEqAt(src, i, "builtin_dsimproc_decl") != null) ||
-            (w == 22L && stringEqAt(src, i, "terminalTacticsAsSorry") != null) ||
-            (w == 23L && stringEqAt(src, i, "allowUnsafeReducibility") != null) ||
+                ((stringEqAt(src, i, "builtin_initialize")) != null ||
+                    (stringEqAt(src, i, "declare_syntax_cat")) != null)) ||
+            (w == 19L && (stringEqAt(src, i, "builtin_cbv_simproc")) != null) ||
+            (w == 20L && (stringEqAt(src, i, "builtin_simproc_decl")) != null) ||
+            (w == 21L && (stringEqAt(src, i, "builtin_dsimproc_decl")) != null) ||
+            (w == 22L && (stringEqAt(src, i, "terminalTacticsAsSorry")) != null) ||
+            (w == 23L && (stringEqAt(src, i, "allowUnsafeReducibility")) != null) ||
             (w == 24L &&
-                (stringEqAt(src, i, "builtin_cbv_simproc_decl") != null ||
-                    stringEqAt(src, i, "builtin_grind_propagator") != null ||
-                    stringEqAt(src, i, "declare_simp_like_tactic") != null))) -> {
+                ((stringEqAt(src, i, "builtin_cbv_simproc_decl")) != null ||
+                    (stringEqAt(src, i, "builtin_grind_propagator")) != null ||
+                    (stringEqAt(src, i, "declare_simp_like_tactic")) != null))) -> {
             return 2L
         }
         else -> {
@@ -2962,7 +2963,7 @@ private fun xalStLeanOpaques(src: String, i: Long, n: Long, count: Long): Long {
         i >= n -> {
             return count
         }
-        (stringEqAt(src, i, "--") != null || stringEqAt(src, i, "/-") != null) -> {
+        ((stringEqAt(src, i, "--")) != null || (stringEqAt(src, i, "/-")) != null) -> {
             if (xalStLeanGapP(src, i)) {
                 return xalStLeanOpaques(src, xalStLeanTriviaEnd(src, i, n), n, count)
             } else {
@@ -2996,7 +2997,7 @@ private fun xalStLeanOpaques(src: String, i: Long, n: Long, count: Long): Long {
                 dots >= 2L -> {
                     return xalStLeanOpaques(src, i + dots, n, count)
                 }
-                (dots == 1L && next < n && xalStDigitP(byte(src, next)) != null) -> {
+                (dots == 1L && next < n && (xalStDigitP(byte(src, next))) != null) -> {
                     return xalStLeanOpaques(src, xalStLeanDigitsEnd(src, next, n), n, count)
                 }
                 else -> {
@@ -3419,22 +3420,22 @@ private fun xalStPreludeOpaque(): Boolean {
     val seam = xalStPreludeSeamMutant(parts, 0L, null)
     val ok = (xalStPreludePartsOpaqueOkP(parts) &&
         xalStPreludeOpaqueOkP(src) &&
-        xalStrContainsP(src, "class AValModel where") != null &&
+        (xalStrContainsP(src, "class AValModel where")) != null &&
         xalStPreludeOpaqueOkP(bytesConcat(xalListMap({ p: Pair<String, String> -> p.second }, seam))) &&
         !xalStPreludePartsOpaqueOkP(seam) &&
         xalStPreludeOpaqueOkP(src + decoys) &&
         xalStLeanOpaqueCount(decoys) == 0L &&
         !(xalStPreludeOpaqueOkP("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n")) &&
         !(xalStPreludeOpaqueOkP("opaque reviewExtra : Bool := false\n")) &&
-        xalListAllP(
+        (xalListAllP(
             { suffix: String ->
                 val mutant = src + suffix
                 (xalStLeanOpaqueCount(mutant) == 1L && !xalStPreludeOpaqueOkP(mutant))
             },
             extra
-        ) != null &&
-        xalListAllP({ term: String -> xalStLeanOpaqueCount(term) == -1L }, interpolated) != null &&
-        xalListAllP({ suffix: String -> xalStLeanOpaqueCount(src + suffix) == -1L }, forbidden) != null)
+        )) != null &&
+        (xalListAllP({ term: String -> xalStLeanOpaqueCount(term) == -1L }, interpolated)) != null &&
+        (xalListAllP({ suffix: String -> xalStLeanOpaqueCount(src + suffix) == -1L }, forbidden)) != null)
     return xalStReport(
         "prelude-zero-opaque",
         ok,
@@ -3471,7 +3472,7 @@ private fun xalStPreludeJob(tmpDir: String, suffix: String, imports: List<String
     val preLean = tmpDir + "/" + modName + ".lean"
     val preOlean = tmpDir + "/" + modName + ".olean"
     val src = xalStPreludeModuleSrc(imports, body)
-    if (xalStrContainsP(src, "sorry") != null) {
+    if ((xalStrContainsP(src, "sorry")) != null) {
         error(modName + ": forbidden sorry/sorryAx in prelude source")
     }
     if (!xalStPreludeOpaqueOkP(src)) {
@@ -3489,8 +3490,8 @@ private fun xalStCheckPreludeResult(job: Any?, ex: Any?): Boolean {
     val err = nth(2L, ex)
     val hasOlean = xalRegularFileP(nth(2L, job))
     if (rc == 0L &&
-        xalStNoSorryAxP(out, err) != null &&
-        xalStNoWarnP(out, err) != null &&
+        (xalStNoSorryAxP(out, err)) != null &&
+        (xalStNoWarnP(out, err)) != null &&
         hasOlean != null) {
         return true
     } else {
@@ -3545,11 +3546,11 @@ private fun xalStPreludeSiblingJobs(tmpDir: String, parts: List<Pair<String, Str
 // !caps: (!io !fs-ro)
 private fun xalStPreludeSiblingsOkP(jobs: Any?, results: Any?): Boolean {
     return (jobs == null ||
-        run {
+        (run {
             val job = jobs.first
             val ex = results.getOrDefault(job.first, listOf(-1L, "", "missing prelude worker result"))
             (xalStCheckPreludeResult(job, ex) && xalStPreludeSiblingsOkP(jobs.second, results))
-        } != null)
+        }) != null)
 }
 
 // Build the same prelude from scratch on every run, independent modules in parallel on wide hosts.
@@ -3569,7 +3570,7 @@ fun xalStBuildPrelude(leanBin: Any?, tmpDir: Any?, jobs: Any?, threads: Any?): A
         val names = xalStPreludeSiblingNames()
         val core = xalStPreludeJob(tmpDir, "Core", null, xalStPreludeModuleBody(parts, "Core", null))
         return (xalStRunPreludeJob(leanBin, tmpDir, core, threads, null) &&
-            run {
+            (run {
                 val siblings = xalStPreludeSiblingJobs(tmpDir, parts, names, null)
                 val results = xalStRunLeanPool(leanBin, tmpDir, siblings, jobs, threads, true)
                 (xalStPreludeSiblingsOkP(siblings, results) &&
@@ -3580,7 +3581,7 @@ fun xalStBuildPrelude(leanBin: Any?, tmpDir: Any?, jobs: Any?, threads: Any?): A
                         threads,
                         true
                     ))
-            } != null)
+            }) != null)
     }
 }
 
@@ -3713,10 +3714,10 @@ fun xalStPurityReject(): Any? {
         if (p3.first != null && r3.first != null) {
             val (ok, lc, _dc, _lc) = xalTranslateProgram(p3.second, "ContainerParity")
             (ok != null &&
-                xalStrContainsP(lc, "aMapGetOr") != null &&
-                xalStrContainsP(lc, "aMapGetOrList_remove_ne") != null &&
-                xalStrContainsP(lc, "aVecGetOr") != null &&
-                xalStrContainsP(lc, "aListHeadOr") != null)
+                (xalStrContainsP(lc, "aMapGetOr")) != null &&
+                (xalStrContainsP(lc, "aMapGetOrList_remove_ne")) != null &&
+                (xalStrContainsP(lc, "aVecGetOr")) != null &&
+                (xalStrContainsP(lc, "aListHeadOr")) != null)
         } else {
             null
         }
@@ -3816,19 +3817,19 @@ fun xalStAxiomsAllowedLoop(s: String, i: Long): Boolean {
 // same favour: a check that trusts the compiler is not a proof, so none may reach a PASS.
 fun xalStNoSorryAxP(out: Any?, err: Any?): Any? {
     val both = out + "\n" + err
-    return (!(xalStrContainsP(both, "sorryAx") != null) &&
-        !(xalStrContainsP(both, "uses 'sorry'") != null) &&
-        !(xalStrContainsP(both, "uses `sorry`") != null) &&
-        !(xalStrContainsP(both, "native_decide") != null) &&
-        !(xalStrContainsP(both, "_native.") != null) &&
-        !(xalStrContainsP(both, "ofReduceBool") != null) &&
-        !(xalStrContainsP(both, "ofReduceNat") != null) &&
-        !(xalStrContainsP(both, "trustCompiler") != null) &&
+    return (!((xalStrContainsP(both, "sorryAx")) != null) &&
+        !((xalStrContainsP(both, "uses 'sorry'")) != null) &&
+        !((xalStrContainsP(both, "uses `sorry`")) != null) &&
+        !((xalStrContainsP(both, "native_decide")) != null) &&
+        !((xalStrContainsP(both, "_native.")) != null) &&
+        !((xalStrContainsP(both, "ofReduceBool")) != null) &&
+        !((xalStrContainsP(both, "ofReduceNat")) != null) &&
+        !((xalStrContainsP(both, "trustCompiler")) != null) &&
         xalStAxiomsAllowedLoop(both, 0L))
 }
 
 // Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr.
 fun xalStNoWarnP(out: Any?, err: Any?): Any? {
-    return (!(xalStrContainsP(out, "warning:") != null) && !(xalStrContainsP(err, "warning:") != null))
+    return (!((xalStrContainsP(out, "warning:")) != null) && !((xalStrContainsP(err, "warning:")) != null))
 }
 

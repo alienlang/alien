@@ -5176,12 +5176,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (!al_is_int(op)) {
       return al_cons(al_cat("non-integer opcode at #", al_str(idx)), errs);
     } else if ((op < int64_t{0}) ||
-      (op > int64_t{248}) ||
+      (op > int64_t{260}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cons(al_cat("opcode out of range 0..248 at #", al_str(idx)), errs);
+      return al_cons(al_cat("opcode out of range 0..260 at #", al_str(idx)), errs);
     } else if (op == int64_t{191}) {
       if (al_is_null(al_tail(ins)) ||
         (al_is_null(al_tail(al_tail(ins))) &&
@@ -5537,6 +5537,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         if (al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{1}, ins))) &&
           al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{2}, ins))) &&
           al_is_int(al_nth(int64_t{3}, ins)) &&
+          (!(al_is_f64(al_nth(int64_t{3}, ins)))) &&
           (al_nth(int64_t{3}, ins) >= int64_t{0}) &&
           (al_nth(int64_t{3}, ins) <= int64_t{255})) {
           return errs;
@@ -5788,6 +5789,25 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return errs;
         } else {
           return al_cons(al_cat("invalid 3-reg AVX operand at #", al_str(idx)), errs);
+        }
+      }
+      case int64_t{249}:
+      case int64_t{250}:
+      case int64_t{251}:
+      case int64_t{252}:
+      case int64_t{253}:
+      case int64_t{254}:
+      case int64_t{255}:
+      case int64_t{256}:
+      case int64_t{257}:
+      case int64_t{258}:
+      case int64_t{259}:
+      case int64_t{260}:
+      {
+        if (al_truthy(xa_be_x64_chk_avx2_int_ok(op, ins))) {
+          return errs;
+        } else {
+          return al_cons(al_cat("invalid AVX2 int operand at #", al_str(idx)), errs);
         }
       }
       case int64_t{112}:

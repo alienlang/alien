@@ -881,7 +881,7 @@ xav_a64_csp_air_tgt_err(Prep, Pi, M, Path, J) ->
             (not al_truthy(xav_str_starts_with_p(xav_i1(M), "rt_"))));
         false -> case (Op =:= "call.rt") of
             true -> ((al_car(M) =:= bl) andalso (xav_i1(M) =:= C));
-            false -> case (Op =:= "call.clo") of
+            false -> case ((Op =:= "call.clo") orelse (Op =:= "h.mv.call")) of
                 true -> case (Path =:= "slow") of
                     true -> ((al_car(M) =:= bl) andalso (xav_i1(M) =:= "rt_call_clo"));
                     false -> ((al_car(M) =:= blr) orelse ((al_car(M) =:= bl) andalso (xav_i1(M) =:= "rt_call_clo")))

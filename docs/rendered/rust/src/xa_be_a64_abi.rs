@@ -1562,7 +1562,7 @@ pub fn xa_be_a64_term_may_use_tmp_p(tm: Val, valtbl: Val) -> Val {
                         pairp(args) &&
                         (
                             (!(al_eq(xa_air_v_op_tag(head(args)), sym("var")))) ||
-                            (!(xa_be_a64_switch_jtbl_info(args, valtbl)).is_none())
+                            (!((xa_be_a64_switch_jtbl_info(args, valtbl)).is_none()))
                         )
                     )
                 ) ||

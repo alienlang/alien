@@ -3142,6 +3142,8 @@ pub fn xac_do_lean(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
         xac_err_opts(opts, "lean", "--lean requires --file <path>", 1, t0)
     } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
         xac_err_opts(opts, "lean", concat("input file not found: ", file_p), 1, t0)
+    } else if (!((xac_validate_expand_out(opts, opts.get("lean-out"), "")).is_none())) {
+        xac_err_opts(opts, "lean", xac_validate_expand_out(opts, opts.get("lean-out"), ""), 1, t0)
     } else {
         xac_let_tagged(
             e(xac_err_opts(opts, "lean", e, 1, t0)),
@@ -3259,6 +3261,8 @@ pub fn xac_do_render(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
         xac_err_opts(opts, "render", "--render requires --file <path>", 1, t0)
     } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
         xac_err_opts(opts, "render", concat("input file not found: ", file_p), 1, t0)
+    } else if (!((xac_validate_expand_out(opts, opts.get("lean-out"), "")).is_none())) {
+        xac_err_opts(opts, "render", xac_validate_expand_out(opts, opts.get("lean-out"), ""), 1, t0)
     } else {
         xac_let_tagged(
             e(xac_err_opts(opts, "render", e, 1, t0)),

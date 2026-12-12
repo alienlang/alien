@@ -105,7 +105,7 @@ fun xaBeX64SvPrunePass(deps: Any?, svM: Any?, keep: Any?, chg: Any?): Any? {
             !svM.containsKey(flbl) -> {
                 return xaBeX64SvPrunePass(deps.second, svM, keep, chg)
             }
-            xaBeX64SvDepsOkP(ent.second, svM) != null -> {
+            (xaBeX64SvDepsOkP(ent.second, svM)) != null -> {
                 return xaBeX64SvPrunePass(deps.second, svM, Pair(ent, keep), chg)
             }
             else -> {
@@ -118,7 +118,7 @@ fun xaBeX64SvPrunePass(deps: Any?, svM: Any?, keep: Any?, chg: Any?): Any? {
 // Iterate single-value tailcall pruning to a fixed point.
 fun xaBeX64SvFixpoint(deps: Any?, svM: Any?): Any? {
     val pr = xaBeX64SvPrunePass(deps, svM, null, null)
-    if (nth(2L, pr) != null) {
+    if ((nth(2L, pr)) != null) {
         return xaBeX64SvFixpoint(nth(1L, pr), nth(0L, pr))
     } else {
         return nth(0L, pr)
@@ -140,14 +140,14 @@ fun xaBeX64ComputeSvLbls(funcs: Any?, fnLblMap: Any?): Any? {
 private fun xaBeX64NogcCallDeps(op: Any?, args: Any?, attrs: Any?, deps: Any?): Any? {
     val callee = xaAirVCalleeName(args)
     when {
-        (callee == null || xaAirVHasAttrP(attrs, "safepoint") != null) -> {
+        (callee == null || (xaAirVHasAttrP(attrs, "safepoint")) != null) -> {
             return null
         }
         xaAirVCallOpP(op) != null -> {
             return Pair(callee, if (deps == true) null else deps)
         }
         (xaBeX64RtNogcP(callee) != null &&
-            !(stringEqAt(callee, 0L, "rt_arena_") != null) &&
+            !((stringEqAt(callee, 0L, "rt_arena_")) != null) &&
             !(op == "tailcall.rt" && xaBeX64RtVariadicP(callee) != null)) -> {
             return deps
         }
@@ -173,10 +173,10 @@ private fun xaBeX64NogcInstDeps(insts: Any?, i: Any?, n: Any?, deps: Any?): Any?
                 (op == "h.const" || op == "h.refine") -> {
                     deps
                 }
-                stringEqAt(op, 0L, "v.") != null -> {
+                (stringEqAt(op, 0L, "v.")) != null -> {
                     deps
                 }
-                (stringEqAt(op, 0L, "l.") != null &&
+                ((stringEqAt(op, 0L, "l.")) != null &&
                     !(op == "l.alloc" ||
                         op == "l.alloc.fill" ||
                         op == "l.gc.poll" ||
@@ -206,7 +206,7 @@ private fun xaBeX64NogcBlkDeps(blocks: Any?, i: Any?, n: Any?, deps: Any?): Any?
         val args = xaAirTermArgs(tm)
         val d1 = run {
             when {
-                xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null -> {
+                (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null -> {
                     null
                 }
                 (xaAirVCallOpP(op) != null || op == "tailcall.rt") -> {
@@ -256,7 +256,7 @@ fun xaBeX64ComputeNogcFns(funcs: Any?): Any? {
 // and never require GC-rooted argv staging.
 fun xaBeX64RtNhrP(callee: Any?): Any? {
     return (xaBeX64RtNogcP(callee) != null &&
-        !(stringEqAt(callee, 0L, "rt_arena_") != null) &&
+        !((stringEqAt(callee, 0L, "rt_arena_")) != null) &&
         !(xaBeX64RtVariadicP(callee) != null) &&
         !(callee == "rt_rem_slot") &&
         !(callee == "rt_b_recv_stash_put") &&
@@ -290,7 +290,7 @@ fun xaBeX64LeafFns(funcs: Any?, m: Any?): Any? {
         funcs == null -> {
             return m
         }
-        xaAirVHasAttrP(xaAirFnAttrs(funcs.first), "no-tc") != null -> {
+        (xaAirVHasAttrP(xaAirFnAttrs(funcs.first), "no-tc")) != null -> {
             return xaBeX64LeafFns(funcs.second, (m + (xaAirFnName(funcs.first) to true)))
         }
         else -> {
@@ -318,7 +318,7 @@ fun xaBeX64LeafCallP(op: Any?, callee: Any?, attrs: Any?, leafM: Any?): Any? {
 private fun xaBeX64NhrCallDeps(op: Any?, args: Any?, attrs: Any?, deps: Any?, leafM: Any?): Any? {
     val callee = xaAirVCalleeName(args)
     when {
-        (callee == null || xaAirVHasAttrP(attrs, "safepoint") != null) -> {
+        (callee == null || (xaAirVHasAttrP(attrs, "safepoint")) != null) -> {
             return null
         }
         xaAirVCallOpP(op) != null -> {
@@ -327,7 +327,7 @@ private fun xaBeX64NhrCallDeps(op: Any?, args: Any?, attrs: Any?, deps: Any?, le
         xaBeX64RtNhrP(callee) != null -> {
             return deps
         }
-        xaBeX64LeafCallP(op, callee, attrs, leafM) != null -> {
+        (xaBeX64LeafCallP(op, callee, attrs, leafM)) != null -> {
             return Pair(callee, if (deps == true) null else deps)
         }
         else -> {
@@ -351,10 +351,10 @@ private fun xaBeX64NhrInstDeps(insts: Any?, i: Any?, n: Any?, deps: Any?, leafM:
                 (op == "h.const" || op == "h.refine") -> {
                     deps
                 }
-                stringEqAt(op, 0L, "v.") != null -> {
+                (stringEqAt(op, 0L, "v.")) != null -> {
                     deps
                 }
-                (stringEqAt(op, 0L, "l.") != null &&
+                ((stringEqAt(op, 0L, "l.")) != null &&
                     !(op == "l.alloc" ||
                         op == "l.alloc.fill" ||
                         op == "l.gc.poll" ||
@@ -390,7 +390,7 @@ private fun xaBeX64NhrBlkDeps(blocks: Any?, i: Any?, n: Any?, deps: Any?, leafM:
         val args = xaAirTermArgs(tm)
         val d1 = run {
             when {
-                xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null -> {
+                (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null -> {
                     null
                 }
                 (xaAirVCallOpP(op) != null || op == "tailcall.rt") -> {
@@ -550,7 +550,7 @@ fun xaBeX64IpraCalleesInsts(insts: Any?, j: Any?, n: Any?, leafM: Any?, m: Any?)
             leafM,
             run {
                 if (stringp(callee) &&
-                    xaBeX64LeafCallP(xaAirInstOp(ins).toString(), callee, xaAirInstAttrs(ins), leafM) != null) {
+                    (xaBeX64LeafCallP(xaAirInstOp(ins).toString(), callee, xaAirInstAttrs(ins), leafM)) != null) {
                     (m + (callee to true))
                 } else {
                     m
@@ -573,7 +573,7 @@ fun xaBeX64IpraLeafSet(funcs: Any?, nhr: Any?, m: Any?): Any? {
         funcs == null -> {
             return m
         }
-        (xaAirVHasAttrP(xaAirFnAttrs(funcs.first), "no-tc") != null &&
+        ((xaAirVHasAttrP(xaAirFnAttrs(funcs.first), "no-tc")) != null &&
             nhr.containsKey(xaAirFnName(funcs.first)) &&
             xaBeX64IpraIntParamsP(xaAirFnParams(funcs.first)) != null &&
             xaBeX64IpraIntTysP(xaAirFnRets(funcs.first)) != null) -> {
@@ -612,7 +612,7 @@ fun xaBeX64IpraIntParamsP(ps: Any?): Any? {
         ps == null -> {
             return true
         }
-        (pairp(ps.first) && pairp(ps.first.second) && xaBeX64IpraIntTyP(nth(1L, ps.first)) != null) -> {
+        (pairp(ps.first) && pairp(ps.first.second) && (xaBeX64IpraIntTyP(nth(1L, ps.first))) != null) -> {
             return xaBeX64IpraIntParamsP(ps.second)
         }
         else -> {
@@ -631,7 +631,7 @@ fun xaBeX64IpraIntArgsP(args: Any?, valtbl: Any?): Any? {
             return xaBeX64IpraIntArgsP(args.second, valtbl)
         }
         (xaAirVOpTag(args.first) == "var" &&
-            xaBeX64IpraIntTyP(xaAirVOpType(args.first, valtbl)) != null) -> {
+            (xaBeX64IpraIntTyP(xaAirVOpType(args.first, valtbl))) != null) -> {
             return xaBeX64IpraIntArgsP(args.second, valtbl)
         }
         else -> {
@@ -854,7 +854,7 @@ fun xaBeX64IpraApply(mir: Any?, airFn: Any?, ipraM: Any?): Any? {
     val blocks = xaAirFnBlocks(airFn)
     if (ipraM == null ||
         ipraM.size == 0L ||
-        xaAirRaBlocksHaveHandlerP(blocks, 0L, xaAirVNblks(blocks)) != null) {
+        (xaAirRaBlocksHaveHandlerP(blocks, 0L, xaAirVNblks(blocks))) != null) {
         return mir
     } else {
         val mfn = nth(0L, mir)
@@ -939,9 +939,9 @@ fun xaBeX64IpraSiteMask(ins: Any?, mi: Any?, ipraM: Any?, valtbl: Any?): Any? {
         ipraM.containsKey(callee) &&
         mi[4] == 2L &&
         xaListLen(args.second) <= 6L &&
-        xaBeX64IpraIntArgsP(args.second, valtbl) != null &&
+        (xaBeX64IpraIntArgsP(args.second, valtbl)) != null &&
         xaBeX64IpraIntDstsP(xaAirInstDsts(ins)) != null &&
-        xaBeX64LeafCallP(xaAirInstOp(ins).toString(), callee, xaAirInstAttrs(ins), ipraM) != null) {
+        (xaBeX64LeafCallP(xaAirInstOp(ins).toString(), callee, xaAirInstAttrs(ins), ipraM)) != null) {
         return ipraM[callee] or (1L or xaBeX64IpraArgMask(xaListLen(args.second)))
     } else {
         return -1L
@@ -1010,7 +1010,7 @@ fun xaBeX64RaRematIpra(airFn00: Any?, fastRaP: Any?, checkP: Any?, target: Any?,
     val r = if (dual != null && fastRaP != null) null else xaBeX64RaRematCore(airFn00, fastRaP, checkP, target, nogcFns, ipraM)
     if (dual != null &&
         (r == null ||
-            xaBeX64WideUnloweredP(nth(0L, r), nth(1L, nth(1L, r)), xaAirRaResLocMap(nth(2L, r))) != null)) {
+            (xaBeX64WideUnloweredP(nth(0L, r), nth(1L, nth(1L, r)), xaAirRaResLocMap(nth(2L, r)))) != null)) {
         return xaBeX64RaRematCore(xaAirOptLvAvx2StripFn(airFn00), fastRaP, checkP, target, nogcFns, ipraM)
     } else {
         return r
@@ -1030,7 +1030,7 @@ fun xaBeX64RaRematCore(airFn00: Any?, fastRaP: Any?, checkP: Any?, target: Any?,
     } else {
         val mir1 = xaBeX64IpraApply(xaBeX64BuildMirNogc(fn1, target, nogcFns), fn1, ipraM)
         val ra1 = xaAirRaAllocateOpts(nth(0L, mir1), target, checkP)
-        if (xaAirRaRematBetterP(ra0, ra1) != null) {
+        if ((xaAirRaRematBetterP(ra0, ra1)) != null) {
             return listOf(fn1, mir1, ra1)
         } else {
             return listOf(airFn, mir0, ra0)
@@ -1089,13 +1089,13 @@ private fun xaBeX64NhrUnionNogc(ks: Any?, acc: Any?): Any? {
 // Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 fun xaBeX64CompileFnLegalized(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?, fastRaP: Any?, checkP: Any?, target0: Any?, svM: Any?, td: Any?, nogcFns: Any?, nhrCtx: Any?, ipraM: Any?): Any? {
     when {
-        (xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "x64-hw-leaf") != null &&
+        ((xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "x64-hw-leaf")) != null &&
             (td == null || !(xaTgtWindowsP(td) != null))) -> {
             return xaX64CompileMediaLeaf(xaAirFnName(airLFn0), cmod)
         }
         (xaAirFnName(airLFn0) == "rt_sha1_blocks_shani" &&
-            xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "hw-sha1") != null &&
-            xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "noguard") != null &&
+            (xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "hw-sha1")) != null &&
+            (xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "noguard")) != null &&
             (td == null || !(xaTgtWindowsP(td) != null))) -> {
             val bl = xaBeX64ReserveBlkLbls(2L, cmod)
             return xaAirOk(
@@ -1113,7 +1113,7 @@ fun xaBeX64CompileFnLegalized(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cmod
             val isNhr = (!(fastRaP != null) &&
                 !(xaCmodSandboxP(cmod) != null) &&
                 xaAirRaTgtName(target0) == "x86-64" &&
-                run {
+                (run {
                     when {
                         nhrTag == "local" -> {
                             xaBeX64FnLocalNhrP(airLFn0)
@@ -1125,7 +1125,7 @@ fun xaBeX64CompileFnLegalized(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cmod
                             nhrTag.containsKey(fn0Name)
                         }
                     }
-                } != null)
+                }) != null)
             val target = if (isNhr != null) if (nhrTgt == null) xaAirRaTargetX64ForNhr(target0) else nhrTgt else target0
             val effNogc = run {
                 when {
@@ -1487,7 +1487,7 @@ fun xaBeX64NogcFixtureCli(): Any? {
 // Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
 fun xaBeX64EmitAirRawElf(forms: Any?): Any? {
     val pr = xaAirParseMod(forms.first)
-    val unit = if (pr.first != null && nth(3L, forms) != null) xaAirRtLinkFixture(pr.second) else Pair(pr.second, emptyMap())
+    val unit = if (pr.first != null && (nth(3L, forms)) != null) xaAirRtLinkFixture(pr.second) else Pair(pr.second, emptyMap())
     val cr = if (pr.first != null) xaBeX64CompileModOpts(unit.first, unit.second, xaCmodNew(), null, true) else xaAirErr("parse: " + pr.second.toString())
     if (xaAirErrP(cr) != null) {
         error("xa-be-x64-emit-air-raw-elf: " + cr.second.toString())
@@ -1684,7 +1684,7 @@ fun xaBeX64JitAddVeneer(sym: Any?, jc: Any?, nextId: Any?, venMap: Any?, venRev:
 // short rel8 forms are widened since external targets are never within rel8 range.
 fun xaBeX64JitRwBranch(wop: Any?, cc: Any?, ext: Any?, jc: Any?, nextId: Any?, venMap: Any?, venRev: Any?, acc: Any?): Any? {
     val addr = xaBeX64JitLookupExt(ext, nth(1L, jc))
-    if (xaBeX64JitRel32SafeP(addr, nth(2L, jc)) != null) {
+    if ((xaBeX64JitRel32SafeP(addr, nth(2L, jc))) != null) {
         return listOf(
             Pair(if (cc == null) listOf(wop, ext) else listOf(wop, cc, ext), acc),
             nextId,
@@ -1736,7 +1736,7 @@ fun xaBeX64JitRwIns(ins: Any?, jc: Any?, nextId: Any?, venMap: Any?, venRev: Any
                 val addr = xaBeX64JitLookupExt(ext, extTbl)
                 val reg = nth(1L, ins)
                 when {
-                    xaBeX64JitRel32SafeP(addr, jitvbase) != null -> {
+                    (xaBeX64JitRel32SafeP(addr, jitvbase)) != null -> {
                         return listOf(Pair(ins, acc), nextId, venMap, venRev)
                     }
                     op == 15L -> {
@@ -1756,7 +1756,7 @@ fun xaBeX64JitRwIns(ins: Any?, jc: Any?, nextId: Any?, venMap: Any?, venRev: Any
                 val addr = xaBeX64JitLookupExt(ext, extTbl)
                 val reg = nth(2L, ins)
                 when {
-                    xaBeX64JitRel32SafeP(addr, jitvbase) != null -> {
+                    (xaBeX64JitRel32SafeP(addr, jitvbase)) != null -> {
                         return listOf(Pair(ins, acc), nextId, venMap, venRev)
                     }
                     reg == 11L -> {
@@ -1775,7 +1775,7 @@ fun xaBeX64JitRwIns(ins: Any?, jc: Any?, nextId: Any?, venMap: Any?, venRev: Any
             } else {
                 val addr = xaBeX64JitLookupExt(ext, extTbl)
                 val reg = nth(1L, ins)
-                if (xaBeX64JitRel32SafeP(addr, jitvbase) != null) {
+                if ((xaBeX64JitRel32SafeP(addr, jitvbase)) != null) {
                     return listOf(Pair(ins, acc), nextId, venMap, venRev)
                 } else {
                     return listOf(
@@ -2182,7 +2182,7 @@ fun xaBeX64JitParRenInsts(insts: Any?, ren: Any?, acc: Any?): Any? {
                     nl == null -> {
                         ins
                     }
-                    run {
+                    (run {
                         when (op) {
                             7L, 8L, 9L, 17L, 47L -> {
                                 true
@@ -2191,7 +2191,7 @@ fun xaBeX64JitParRenInsts(insts: Any?, ren: Any?, acc: Any?): Any? {
                                 null
                             }
                         }
-                    } != null -> {
+                    }) != null -> {
                         Pair(op, Pair(nl, ins.second.second))
                     }
                     else -> {
@@ -2211,7 +2211,7 @@ fun xaBeX64JitParRenIrs(irs: Any?, ren: Any?, acc: Any?): Any? {
         return xaBeX64JitParRenIrs(
             irs.second,
             ren,
-            Pair(if (xaBeX64JitParRenHitP(irs.first, ren) != null) xaBeX64JitParRenInsts(irs.first, ren, null) else irs.first, acc)
+            Pair(if ((xaBeX64JitParRenHitP(irs.first, ren)) != null) xaBeX64JitParRenInsts(irs.first, ren, null) else irs.first, acc)
         )
     }
 }
@@ -2490,17 +2490,21 @@ private fun xaBeX64LblTailMap(xs: Any?, m: Any?): Any? {
 }
 
 // Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+// Uses `'done` for cleanly terminated paths; falling off end-of-IR (`(null cur)`) fails closed (`nil`).
 private fun xaBeX64R11DeadWl(cur: Any?, wl: Any?, lblM: Any?, defs: Any?, seen: Any?, budget: Long): Any? {
     when {
         budget <= 0L -> {
             return null
         }
-        cur == null -> {
+        cur == "done" -> {
             if (wl == null) {
                 return true
             } else {
                 return xaBeX64R11DeadWl(wl.first, wl.second, lblM, defs, seen, budget - 1L)
             }
+        }
+        cur == null -> {
+            return null
         }
         else -> {
             val ins = cur.first
@@ -2510,26 +2514,26 @@ private fun xaBeX64R11DeadWl(cur: Any?, wl: Any?, lblM: Any?, defs: Any?, seen: 
                 op == 0L -> {
                     val lbl = nth(1L, ins)
                     if (seen.containsKey(lbl)) {
-                        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1)
+                        return xaBeX64R11DeadWl("done", wl, lblM, defs, seen, b1)
                     } else {
                         return xaBeX64R11DeadWl(cur.second, wl, lblM, defs, (seen + (lbl to true)), b1)
                     }
                 }
                 op == 21L -> {
-                    return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1)
+                    return xaBeX64R11DeadWl("done", wl, lblM, defs, seen, b1)
                 }
                 (op == 7L || op == 8L) -> {
                     val tgt = nth(1L, ins)
                     when {
                         lblM.containsKey(tgt) -> {
                             if (seen.containsKey(tgt)) {
-                                return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1)
+                                return xaBeX64R11DeadWl("done", wl, lblM, defs, seen, b1)
                             } else {
                                 return xaBeX64R11DeadWl(lblM[tgt], wl, lblM, defs, (seen + (tgt to true)), b1)
                             }
                         }
-                        xaBeX64R11ExtClobberP(tgt, defs) != null -> {
-                            return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1)
+                        (xaBeX64R11ExtClobberP(tgt, defs)) != null -> {
+                            return xaBeX64R11DeadWl("done", wl, lblM, defs, seen, b1)
                         }
                         else -> {
                             return null
@@ -2544,7 +2548,7 @@ private fun xaBeX64R11DeadWl(cur: Any?, wl: Any?, lblM: Any?, defs: Any?, seen: 
                             val s1 = if (seen.containsKey(tgt)) seen else (seen + (tgt to true))
                             return xaBeX64R11DeadWl(cur.second, wl1, lblM, defs, s1, b1)
                         }
-                        xaBeX64R11ExtClobberP(tgt, defs) != null -> {
+                        (xaBeX64R11ExtClobberP(tgt, defs)) != null -> {
                             return xaBeX64R11DeadWl(cur.second, wl, lblM, defs, seen, b1)
                         }
                         else -> {
@@ -2553,8 +2557,8 @@ private fun xaBeX64R11DeadWl(cur: Any?, wl: Any?, lblM: Any?, defs: Any?, seen: 
                     }
                 }
                 op == 9L -> {
-                    if (xaBeX64R11ExtClobberP(nth(1L, ins), defs) != null) {
-                        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1)
+                    if ((xaBeX64R11ExtClobberP(nth(1L, ins), defs)) != null) {
+                        return xaBeX64R11DeadWl("done", wl, lblM, defs, seen, b1)
                     } else {
                         return null
                     }
@@ -2574,7 +2578,7 @@ private fun xaBeX64R11DeadWl(cur: Any?, wl: Any?, lblM: Any?, defs: Any?, seen: 
                             return null
                         }
                         (a and 2048L) == 0L -> {
-                            return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1)
+                            return xaBeX64R11DeadWl("done", wl, lblM, defs, seen, b1)
                         }
                         else -> {
                             return xaBeX64R11DeadWl(cur.second, wl, lblM, defs, seen, b1)

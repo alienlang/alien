@@ -4209,10 +4209,56 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
+  const auto pst = al_put(al_put(al_put(al_put(AlMap{}, "v0", al_cons(al_sym("f64"), "p0")), "v1", al_cons(al_sym("f64"), "p1")), "v2", al_cons(al_sym("f64"), "p0")), "v3", al_cons(al_sym("f64"), nullptr));
+  const auto pl2 = al_list(al_cons(int64_t{0}, "a"), al_cons(int64_t{1}, "b"));
+  const auto pl1 = al_list(al_cons(int64_t{0}, "a"));
+  const auto ptw_prov_ok = al_and(
+    xa_air_ptw_call_args_ok_p(
+      pl2,
+      al_list(al_list(al_sym("var"), "v0"), al_list(al_sym("var"), "v1")),
+      pst,
+      al_sym("f64")
+    ),
+    [&]() -> AlVal {
+      return al_and(
+        (!(al_truthy(xa_air_ptw_call_args_ok_p(
+          pl2,
+          al_list(al_list(al_sym("var"), "v0"), al_list(al_sym("var"), "v2")),
+          pst,
+          al_sym("f64")
+        )))),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_truthy(xa_air_ptw_call_args_ok_p(
+              pl2,
+              al_list(al_list(al_sym("var"), "v0"), al_list(al_sym("var"), "v3")),
+              pst,
+              al_sym("f64")
+            )))),
+            [&]() -> AlVal {
+              return al_and(
+                xa_air_ptw_call_args_ok_p(
+                  pl1,
+                  al_list(al_list(al_sym("var"), "v3")),
+                  pst,
+                  al_sym("f64")
+                ),
+                [&]() -> AlVal {
+                  return (al_equal(xa_air_ptw_meet_val(al_cons(al_sym("f64"), "p0"), al_cons(al_sym("f64"), "p1")), al_cons(al_sym("f64"), nullptr)) &&
+                    al_equal(xa_air_ptw_meet_val(al_cons(al_sym("f64"), "p0"), al_cons(al_sym("f64"), "p0")), al_cons(al_sym("f64"), "p0")));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
   return al_append(xa_air_opt_licm_st_fails(
     al_list(
       xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
-      xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
+      xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst"),
+      xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard")
     ),
     nullptr
   ), xa_air_opt_l_c3_selftest());

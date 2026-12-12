@@ -909,7 +909,7 @@ fun xaoStTestMacroGuardAndLaws(laws: Any?): Any? {
         a7 != null &&
         a8 != null &&
         a9 != null &&
-        xaoStCheckProg(
+        (xaoStCheckProg(
             "quasiquote-template-kept",
             "(def f ((x i64)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) (fx+ x 0)))",
             listOf(
@@ -928,7 +928,7 @@ fun xaoStTestMacroGuardAndLaws(laws: Any?): Any? {
                 )
             ),
             laws
-        ) != null)
+        )) != null)
 }
 
 // Reject overflowing aggregate costs in both extraction tables, even if a later addition would wrap back positive.
@@ -995,17 +995,17 @@ fun xaoStTestEmitLeanProof(laws: Any?): Any? {
         val hasCalc = xaoStrContainsP(leanTxt, "theorem opt_calc_v_sound")
         val hasDead = xaoStrContainsP(leanTxt, "theorem opt_dead_br_sound")
         val hasApp = xaoStrContainsP(leanTxt, "theorem opt_app_id_sound")
-        val hasSlet = (xaoStrContainsP(leanTxt, "theorem opt_strict_let_sound (p_x : OptVal)") != null &&
-            xaoStrContainsP(leanTxt, "(evalLet (evalCar (.ok p_x)) (fun _lv_0 => (evalIf (.ok _lv_0)") != null &&
-            xaoStrContainsP(leanTxt, "(evalLet (evalCar (.ok p_x)) (fun _lv_0 => (.ok (ofFix 1))))") != null)
+        val hasSlet = ((xaoStrContainsP(leanTxt, "theorem opt_strict_let_sound (p_x : OptVal)")) != null &&
+            (xaoStrContainsP(leanTxt, "(evalLet (evalCar (.ok p_x)) (fun _lv_0 => (evalIf (.ok _lv_0)")) != null &&
+            (xaoStrContainsP(leanTxt, "(evalLet (evalCar (.ok p_x)) (fun _lv_0 => (.ok (ofFix 1))))")) != null)
         val hasHy = xaoStrContainsP(
             leanTxt,
             "theorem opt_hy_param_sound (p_evaladd : BitVec 61) (p_offix : BitVec 61)"
         )
         val hasAx = xaoStrContainsP(leanTxt, "#print axioms opt_calc_v_sound")
-        val noSorry = (!(xaoStrContainsP(leanTxt, "sorry") != null) &&
-            !(xaoStrContainsP(leanTxt, "admit") != null) &&
-            !(xaoStrContainsP(leanTxt, "axiom ") != null))
+        val noSorry = (!((xaoStrContainsP(leanTxt, "sorry")) != null) &&
+            !((xaoStrContainsP(leanTxt, "admit")) != null) &&
+            !((xaoStrContainsP(leanTxt, "axiom ")) != null))
         val condReverted = (oformsC == presCond.second && svC[1] == 0L && svC[2] == 0L && rcntNc == 1L)
         val pass = (rcnt == 5L &&
             vcnt == 5L &&
@@ -1032,7 +1032,7 @@ fun xaoStTestEmitLeanProof(laws: Any?): Any? {
 // Self-test covering packed typed vectors, with-arena, refinements, match :when, recv-match :after, and module/import shadows.
 // !caps: !io
 fun xaoStTestSprint234(laws: Any?): Any? {
-    val vecOpsOk = (xaoProperListAllP(
+    val vecOpsOk = ((xaoProperListAllP(
             listOf(
                 "f32-vec-make", "f32-vec-from-list", "f32-vecp", "f32-vec-len",
                 "f32-vec-ref", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale",
@@ -1042,11 +1042,11 @@ fun xaoStTestSprint234(laws: Any?): Any? {
                 "u8-vec-ref", "u8-vec-set", "u8-vec-find", "u8-vec-sum"
             ),
             { op -> xaoPureOpP(op) }
-        ) != null &&
-        xaoPureExprP(listOf("f32-vec-dot", "a", "b")) != null &&
-        xaoPureExprP(listOf("i32-vec-sum", "v")) != null &&
-        xaoPureExprP(listOf("u8-vec-find", "buf", 65L, 0L)) != null &&
-        xaoPureExprP(listOf("with-arena", listOf("+", "x", 0L))) != null &&
+        )) != null &&
+        (xaoPureExprP(listOf("f32-vec-dot", "a", "b"))) != null &&
+        (xaoPureExprP(listOf("i32-vec-sum", "v"))) != null &&
+        (xaoPureExprP(listOf("u8-vec-find", "buf", 65L, 0L))) != null &&
+        (xaoPureExprP(listOf("with-arena", listOf("+", "x", 0L)))) != null &&
         (xaoPureExprP(listOf("with-arena", listOf("print", 1L)))) == null &&
         (xaoPureExprP(listOf("recv-match", listOf("_", 1L)))) == null &&
         (xaoPureExprP(listOf("module", "m"))) == null &&
@@ -1055,7 +1055,7 @@ fun xaoStTestSprint234(laws: Any?): Any? {
         (xaoPureExprP(listOf("setq", "x", 1L))) == null &&
         (xaoPureExprP(listOf("while", null, 1L))) == null &&
         xaoValidCapSpecP("!dyn") != null &&
-        xaoValidCapSpecP(listOf("!io", "!dyn")) != null &&
+        (xaoValidCapSpecP(listOf("!io", "!dyn"))) != null &&
         xaoValidCapSpecP("!pure") == null &&
         (xaoValidCapSpecP(listOf("!pure", "!io"))) == null)
     val t1 = xaoStReport(
@@ -1073,19 +1073,19 @@ fun xaoStTestSprint234(laws: Any?): Any? {
         listOf("let", listOf(listOf("c", 1L)), listOf("f32-vecp", "x")),
         laws
     )
-    val t3 = (xaoStCheckOpt(
+    val t3 = ((xaoStCheckOpt(
             "sp234-partial-vec-cond-guarded",
             listOf("if", listOf("f32-vec-ref", "v", 0L), 1L, 1L),
             listOf("if", listOf("f32-vec-ref", "v", 0L), 1L, 1L),
             laws
-        ) != null &&
-        xaoStCheckOpt(
+        )) != null &&
+        (xaoStCheckOpt(
             "sp234-partial-vec-carcons-guarded",
             listOf("car", listOf("cons", 1L, listOf("f32-vec-ref", "v", 0L))),
             listOf("car", listOf("cons", 1L, listOf("f32-vec-ref", "v", 0L))),
             laws
-        ) != null &&
-        xaoStCheckOpt(
+        )) != null &&
+        (xaoStCheckOpt(
             "sp234-partial-vec-ifsame-opt",
             listOf(
                 "let",
@@ -1094,7 +1094,7 @@ fun xaoStTestSprint234(laws: Any?): Any? {
             ),
             listOf("let", listOf(listOf("c", 1L)), listOf("f32-vec-ref", "v", 0L)),
             laws
-        ) != null)
+        )) != null)
     val t4 = xaoStCheckOpt(
         "sp234-arena-recv-zero-guarded",
         listOf(
@@ -1422,10 +1422,10 @@ fun xaoRcCheck(txt: Any?): Any? {
                 m.first == null -> {
                     return "tool rejects input the compiler accepts"
                 }
-                xaoRcSame(b[1], xaoFlDec(m.second)) != null -> {
+                (xaoRcSame(b[1], xaoFlDec(m.second))) != null -> {
                     return null
                 }
-                !(xaoRcSame(b[1], xaoFlDec(m.second)) != null) -> {
+                !((xaoRcSame(b[1], xaoFlDec(m.second))) != null) -> {
                     return "AST differs from the compiler's reader"
                 }
                 else -> {
@@ -1639,7 +1639,7 @@ fun xaoStTestR5R4Soundness(laws: Any?, tmpDir: Any?): Any? {
             val (of, _sv, _cr) = xaoOptimizeProgramGuarded(pc1.second, laws, 4L, 250L, null, tmpDir)
             val out = xaoFormatOut(of)
             val re = xaoParseProgram(out)
-            (re.first != null && re.second == pc1.second && !(xaoStrContainsP(out, "1e999") != null))
+            (re.first != null && re.second == pc1.second && !((xaoStrContainsP(out, "1e999")) != null))
         } else {
             null
         }
@@ -1661,16 +1661,16 @@ fun xaoStTestR5R4Soundness(laws: Any?, tmpDir: Any?): Any? {
         ((xaoParseProgram("(def f (x) `#(,@(->> x (let ((a 1)) a))))")).first) == null &&
         ((xaoParseProgram("(def f () ``(a ,,(->>)))")).first) == null &&
         ((xaoParseProgram("(def f () !actors (recv-match ((:after (->>)) 0)))")).first) == null)
-    val tGood = ((xaoParseProgram("(def f (x) (->> x (+ 1) (* 2)))")).first != null &&
-        (xaoParseProgram("(def f (x) (->> x))")).first != null &&
-        (xaoParseProgram("(def f (t) (->> 1 t))")).first != null &&
-        (xaoParseProgram("(def g (t) (->> 1 (t 2)))")).first != null &&
-        (xaoParseProgram("(def f () '(->>))")).first != null &&
-        (xaoParseProgram("(def f () '(->> x t))")).first != null &&
-        (xaoParseProgram("(def f () #((->>)))")).first != null &&
-        (xaoParseProgram("(def f () ``(a ,(->>)))")).first != null &&
-        (xaoParseProgram("(def f () `#((->>)))")).first != null &&
-        (xaoParseProgram("(def f () ``#(,(->>)))")).first != null)
+    val tGood = (((xaoParseProgram("(def f (x) (->> x (+ 1) (* 2)))")).first) != null &&
+        ((xaoParseProgram("(def f (x) (->> x))")).first) != null &&
+        ((xaoParseProgram("(def f (t) (->> 1 t))")).first) != null &&
+        ((xaoParseProgram("(def g (t) (->> 1 (t 2)))")).first) != null &&
+        ((xaoParseProgram("(def f () '(->>))")).first) != null &&
+        ((xaoParseProgram("(def f () '(->> x t))")).first) != null &&
+        ((xaoParseProgram("(def f () #((->>)))")).first) != null &&
+        ((xaoParseProgram("(def f () ``(a ,(->>)))")).first) != null &&
+        ((xaoParseProgram("(def f () `#((->>)))")).first) != null &&
+        ((xaoParseProgram("(def f () ``#(,(->>)))")).first) != null)
     val r413 = xaoStReport(
         "r4-13-thread-shape-parity",
         (tBad != null && tGood != null),
@@ -1816,7 +1816,7 @@ fun xaoStW2cGenHeaders(laws: Any?, tmpDir: Any?): Any? {
         })
     val genCertP = xaoParseProgram("(def (id-lean a) ((x i64) (y a)) -> i64 (fx+ x 0))")
     val genCertOk = (genCertP.first != null &&
-        run {
+        (run {
             val (of, _sv, cr) = xaoOptimizeProgramCertEx(genCertP.second, laws, 4L, 250L, true)
             (of == listOf(
                     listOf(
@@ -1828,8 +1828,8 @@ fun xaoStW2cGenHeaders(laws: Any?, tmpDir: Any?): Any? {
                         "x"
                     )
                 ) &&
-                xaoStrContainsP(xaoEmitLeanProofText(cr, laws), "theorem opt_id_lean_sound") != null)
-        } != null)
+                (xaoStrContainsP(xaoEmitLeanProofText(cr, laws), "theorem opt_id_lean_sound")) != null)
+        }) != null)
     val genBadP = xaoParseProgram("(def (bad) (x) (+ x 0))\n(def (bad2 1) (x) (+ x 0))\n")
     val genBadOk = (genBadP.first != null &&
         run {
@@ -1865,21 +1865,21 @@ fun xaoStW2cContainers(laws: Any?, tmpDir: Any?): Any? {
         xaoBuiltinTypeCtorP("fn") != null &&
         xaoKnownFieldTypeP("pvec") != null &&
         xaoKnownFieldTypeP("fn") != null &&
-        xaoKnownFieldTypeP(listOf("!vec", "i64")) != null &&
-        xaoKnownFieldTypeP(listOf("pvec", listOf("vec", "i64"))) != null &&
-        xaoKnownFieldTypeP(listOf("!map", "str", listOf("pvec", "i64"))) != null &&
-        xaoKnownFieldTypeP(listOf("fn", listOf("i64"), "i64")) != null &&
-        xaoTypeExprPWith(listOf("pvec", "i64"), null, null) != null &&
-        xaoTypeExprPWith(listOf("!vec", "i64"), null, null) != null &&
-        xaoTypeExprPWith(listOf("!map", "str", "i64"), null, null) != null &&
-        xaoTypeExprPWith(listOf("pvec", listOf("vec", "i64")), null, null) != null &&
-        xaoTypeExprPWith(listOf("!vec", listOf("list", "i64")), null, null) != null &&
-        xaoTypeExprPWith(listOf("!map", "str", listOf("pvec", "i64")), null, null) != null &&
-        xaoTypeExprPWith(
+        (xaoKnownFieldTypeP(listOf("!vec", "i64"))) != null &&
+        (xaoKnownFieldTypeP(listOf("pvec", listOf("vec", "i64")))) != null &&
+        (xaoKnownFieldTypeP(listOf("!map", "str", listOf("pvec", "i64")))) != null &&
+        (xaoKnownFieldTypeP(listOf("fn", listOf("i64"), "i64"))) != null &&
+        (xaoTypeExprPWith(listOf("pvec", "i64"), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("!vec", "i64"), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("!map", "str", "i64"), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("pvec", listOf("vec", "i64")), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("!vec", listOf("list", "i64")), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("!map", "str", listOf("pvec", "i64")), null, null)) != null &&
+        (xaoTypeExprPWith(
             listOf("fn", listOf(listOf("pvec", "a"), "i64"), listOf("pair", "a", "bool")),
             tpA,
             null
-        ) != null &&
+        )) != null &&
         (xaoTypeExprPWith(listOf("vec", listOf("!vec", "i64")), null, null)) == null &&
         (xaoTypeExprPWith(listOf("!vec", "i64", "str"), null, null)) == null &&
         xaoSplitRetBaseType(listOf("pvec", listOf("vec", "i64"))) == listOf("pvec", listOf("vec", "i64")) &&
@@ -1907,9 +1907,9 @@ fun xaoStW2cContainers(laws: Any?, tmpDir: Any?): Any? {
         (xaoUserStructRetP(listOf(listOf("!vec", "i64"), listOf(">", listOf("vec-len", "result"), 0L)))) == null &&
         (xaoUserStructRetP(listOf(listOf("pvec", "i64"), listOf(">", listOf("pvec-len", "result"), 0L)))) == null &&
         (xaoUserStructRetP(listOf(listOf("fn", listOf("i64"), "i64"), listOf("not", listOf("null", "result"))))) == null &&
-        xaoUserStructRetPWith("a", tpA) != null &&
-        xaoUserStructRetP(listOf("option", "i64")) != null &&
-        xaoUserStructRetP(listOf("struct", "foo")) != null &&
+        (xaoUserStructRetPWith("a", tpA)) != null &&
+        (xaoUserStructRetP(listOf("option", "i64"))) != null &&
+        (xaoUserStructRetP(listOf("struct", "foo"))) != null &&
         ((xaoParseProgram("(def f ((v (!vec i64))) -> ((!vec i64) (->>)) v)")).first) == null &&
         ((xaoParseProgram("(def f ((v (pvec (vec i64)))) -> (pvec (vec i64)) (->> v))")).first) != null)
     val contSrc = "(def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 (fx+ n 0)))\n" + "(def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv (fx+ n 0)))\n" + "(def c3 ((m (!map str i64)) (n i64)) -> (!map str i64) (map-put m \"k\" (fx+ n 0)))\n" + "(def c4 ((n i64)) -> ((fn (i64) i64) (not (null result))) (lambda ((y i64)) (+ y (fx+ n 0))))\n" + "(def c5 ((n i64)) -> (pvec (vec i64)) (pvec-push (pvec-empty) (vec (fx+ n 0))))\n" + "(def c6 ((n i64)) -> (!vec (list i64)) (vec (list (fx+ n 0))))\n"
@@ -1981,12 +1981,12 @@ fun xaoStW2cStdlibHelpers(laws: Any?, tmpDir: Any?): Any? {
         xaoPureOpP("pvec-get-or") != null &&
         xaoPureOpP("list-head-or") != null &&
         xaoPureOpP("try-parse-lisp") != null &&
-        xaoPureExprP(listOf("map-get-or", "m", "k", 0L)) != null &&
-        xaoPureExprP(listOf("get-or", "m", "k", 0L)) != null &&
-        xaoPureExprP(listOf("vec-get-or", "v", 0L, 0L)) != null &&
-        xaoPureExprP(listOf("pvec-get-or", "pv", 0L, 0L)) != null &&
-        xaoPureExprP(listOf("list-head-or", "xs", 0L)) != null &&
-        xaoPureExprP(listOf("try-parse-lisp", "s")) != null &&
+        (xaoPureExprP(listOf("map-get-or", "m", "k", 0L))) != null &&
+        (xaoPureExprP(listOf("get-or", "m", "k", 0L))) != null &&
+        (xaoPureExprP(listOf("vec-get-or", "v", 0L, 0L))) != null &&
+        (xaoPureExprP(listOf("pvec-get-or", "pv", 0L, 0L))) != null &&
+        (xaoPureExprP(listOf("list-head-or", "xs", 0L))) != null &&
+        (xaoPureExprP(listOf("try-parse-lisp", "s"))) != null &&
         (xaoTotalExprP(listOf("map-get-or", "m", "k", 0L), emptyMap(), emptyMap())) == null &&
         (xaoTotalExprP(listOf("get-or", "m", "k", 0L), emptyMap(), emptyMap())) == null &&
         (xaoTotalExprP(listOf("vec-get-or", "v", 0L, 0L), emptyMap(), emptyMap())) == null &&
@@ -2064,7 +2064,7 @@ fun xaoStW2cStdlibHelpers(laws: Any?, tmpDir: Any?): Any? {
             ),
             laws
         ) &&
-        xaoStKept(
+        (xaoStKept(
             "w2c-map-get-or-impure-arg",
             listOf(
                 "if",
@@ -2073,8 +2073,8 @@ fun xaoStW2cStdlibHelpers(laws: Any?, tmpDir: Any?): Any? {
                 listOf("map-get-or", listOf("print", 1L), "k", 0L)
             ),
             laws
-        ) != null &&
-        xaoStCheckProg(
+        )) != null &&
+        (xaoStCheckProg(
             "w2c-shadow-map-get-or",
             "(def map-get-or (m k d) !io (print k) d)\n(def f (c m k) (if c (map-get-or m k 0) (map-get-or m k 0)))",
             listOf(
@@ -2087,7 +2087,7 @@ fun xaoStW2cStdlibHelpers(laws: Any?, tmpDir: Any?): Any? {
                 )
             ),
             laws
-        ) != null)
+        )) != null)
     val helpersImpForms = (xaoParseProgram("(def lk (m k) (map-get-or m k 0))\n(def tp (s) (try-parse-lisp s))\n")).second
     val helpersImpMap = xaoFindImpureDefuns(helpersImpForms)
     val helpersImpOk = (!helpersImpMap.containsKey("lk") && !helpersImpMap.containsKey("tp"))
@@ -2103,27 +2103,27 @@ fun xaoStW2cStdlibHelpers(laws: Any?, tmpDir: Any?): Any? {
                 sv[5] == 1L)
         })
     val m1CustomOk = (dropLres.first != null &&
-        xaoStKept(
+        (xaoStKept(
             "w2c-m1-custom-drop-map-get-or-kept",
             listOf("keep-first", "x", listOf("map-get-or", "m", "k", 0L)),
             dropLaws
-        ) != null &&
-        xaoStKept(
+        )) != null &&
+        (xaoStKept(
             "w2c-m1-custom-drop-try-parse-kept",
             listOf("keep-first", "x", listOf("try-parse-lisp", "s")),
             dropLaws
-        ) != null &&
-        xaoStCheckOpt(
+        )) != null &&
+        (xaoStCheckOpt(
             "w2c-m1-custom-drop-lit-ok",
             listOf("let", listOf(listOf("x", 1L)), listOf("keep-first", "x", 42L)),
             listOf("let", listOf(listOf("x", 1L)), "x"),
             dropLaws
-        ) != null &&
-        xaoStReport(
+        )) != null &&
+        (xaoStReport(
             "w2c-m1-custom-drop-total-add-ok",
             m1AddOk,
             "custom dropping law drops provably total (+ a 1) on i64 param"
-        ) != null)
+        )) != null)
     val r4 = xaoStReport(
         "w2c-pure-stdlib-helpers",
         (helpersPureOk != null && helpersSoundOk != null && helpersImpOk != null && m1CustomOk != null),
@@ -2225,7 +2225,7 @@ fun xaoStN07Unresolved(laws: Any?, tmpDir: Any?, relRoot: Any?, emptyDir: Any?, 
         pTrav.first != null &&
         pBadopt.first != null &&
         pTrans.first != null &&
-        run {
+        (run {
             val (of1, sv1, cr1) = xaoOptimizeProgramGuardedEx(pBare.second, laws, 4L, 250L, true, emptyDir, null)
             val lean1 = xaoEmitLeanProofText(cr1, laws)
             (of1 == pBare.second &&
@@ -2233,12 +2233,12 @@ fun xaoStN07Unresolved(laws: Any?, tmpDir: Any?, relRoot: Any?, emptyDir: Any?, 
                 sv1[1] == 0L &&
                 sv1[2] == 0L &&
                 cr1 == null &&
-                xaoStrContainsP(lean1, "def usedLaws : List String :=\n  []") != null &&
-                !(xaoStrContainsP(lean1, "theorem opt_f_sound") != null) &&
-                !(xaoStrContainsP(lean1, "theorem opt_g_sound") != null) &&
-                !(xaoStrContainsP(lean1, "theorem opt_h_sound") != null) &&
-                !(xaoStrContainsP(lean1, "theorem opt_k_sound") != null))
-        } != null &&
+                (xaoStrContainsP(lean1, "def usedLaws : List String :=\n  []")) != null &&
+                !((xaoStrContainsP(lean1, "theorem opt_f_sound")) != null) &&
+                !((xaoStrContainsP(lean1, "theorem opt_g_sound")) != null) &&
+                !((xaoStrContainsP(lean1, "theorem opt_h_sound")) != null) &&
+                !((xaoStrContainsP(lean1, "theorem opt_k_sound")) != null))
+        }) != null &&
         run {
             val (of2, sv2, cr2) = xaoOptimizeProgramGuardedEx(pDot.second, laws, 4L, 250L, true, emptyDir, null)
             (of2 == pDot.second && sv2[1] == 0L && sv2[2] == 0L && cr2 == null)
@@ -2275,17 +2275,17 @@ fun xaoStN07Dotted(laws: Any?, tmpDir: Any?, relRoot: Any?, lib1: Any?, lib2: An
         listOf("def", "k", listOf(listOf("y", "i64")), "->", "i64", "y")
     )
     val resRelOk = (pEvil.first != null &&
-        run {
+        (run {
             val (of, sv, cr) = xaoOptimizeProgramGuardedEx(pEvil.second, laws, 4L, 250L, true, relRoot, null)
             val leanTxt = xaoEmitLeanProofText(cr, laws)
             (of == expEvil &&
                 sv[1] == 1L &&
                 sv[2] == 1L &&
-                xaoStrContainsP(leanTxt, "theorem opt_k_sound") != null &&
-                !(xaoStrContainsP(leanTxt, "theorem opt_f_sound") != null) &&
-                !(xaoStrContainsP(leanTxt, "theorem opt_g_sound") != null) &&
-                !(xaoStrContainsP(leanTxt, "theorem opt_h_sound") != null))
-        } != null)
+                (xaoStrContainsP(leanTxt, "theorem opt_k_sound")) != null &&
+                !((xaoStrContainsP(leanTxt, "theorem opt_f_sound")) != null) &&
+                !((xaoStrContainsP(leanTxt, "theorem opt_g_sound")) != null) &&
+                !((xaoStrContainsP(leanTxt, "theorem opt_h_sound")) != null))
+        }) != null)
     val resLibdirOk = (pEvil.first != null &&
         run {
             val (of0, sv0, cr0) = xaoOptimizeProgramGuardedEx(pEvil.second, laws, 4L, 250L, true, emptyDir, null)
@@ -2409,20 +2409,20 @@ fun xaoStTestT7(laws: Any?, tmpDir: Any?): Any? {
 // t7 part 1: (values T1 ...) types and typed bind/mv-let binders.
 // !caps: (!io !fs !try)
 fun xaoStT7ValuesBind(laws: Any?, tmpDir: Any?, lmap: Any?, ivN: Any?): Any? {
-    val valTypesOk = (xaoTypeExprPWith(listOf("values", "i64"), null, null) != null &&
-        xaoTypeExprPWith(listOf("values", "i64", "str"), null, null) != null &&
-        xaoTypeExprPWith(
+    val valTypesOk = ((xaoTypeExprPWith(listOf("values", "i64"), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("values", "i64", "str"), null, null)) != null &&
+        (xaoTypeExprPWith(
             listOf("values", listOf("?", "i64"), listOf("tuple", "i64", "str")),
             null,
             null
-        ) != null &&
+        )) != null &&
         (xaoTypeExprPWith("values", null, true)) == null &&
         (xaoTypeExprPWith(listOf("values"), null, true)) == null &&
         (xaoTypeExprPWith(listOf("values", "!vec"), null, true)) == null &&
         (xaoTypeExprPWith(listOf("values", "i64", listOf("!vec", "i64")), null, true)) == null &&
         xaoSplitRetRefinementWith(listOf("values", listOf("list", "i64")), null) == Pair(listOf("values", listOf("list", "i64")), null) &&
         (xaoUserStructRetP(listOf("values", "i64", "str"))) == null &&
-        xaoValidTypedBindersP(listOf("a", listOf("b", "i64"), listOf("c", listOf("?", "str")))) != null &&
+        (xaoValidTypedBindersP(listOf("a", listOf("b", "i64"), listOf("c", listOf("?", "str"))))) != null &&
         (xaoValidTypedBindersP(listOf(listOf("a", "!vec"), "b"))) == null &&
         (xaoValidTypedBindersP(listOf(listOf("a", listOf("!vec", "i64")), "b"))) == null &&
         (xaoValidTypedBindersP(listOf(listOf("a", "!map")))) == null &&
@@ -2505,7 +2505,7 @@ fun xaoStT7ValuesBind(laws: Any?, tmpDir: Any?, lmap: Any?, ivN: Any?): Any? {
         )
     )
     val bindProgOk = xaoStCheckProg("t7-typed-bind-prog", bindSrc, bindExp, laws)
-    val bindVerOk = (xaoVerifyOneStepCtx(
+    val bindVerOk = ((xaoVerifyOneStepCtx(
             listOf(
                 "bind",
                 listOf(listOf("a", "i64"), "b"),
@@ -2524,8 +2524,8 @@ fun xaoStT7ValuesBind(laws: Any?, tmpDir: Any?, lmap: Any?, ivN: Any?): Any? {
             null,
             emptyMap(),
             ivN
-        ) != null &&
-        xaoVerifyOneStepCtx(
+        )) != null &&
+        (xaoVerifyOneStepCtx(
             listOf(
                 "mv-let",
                 listOf(listOf("a", "i64"), "b"),
@@ -2539,7 +2539,7 @@ fun xaoStT7ValuesBind(laws: Any?, tmpDir: Any?, lmap: Any?, ivN: Any?): Any? {
             null,
             emptyMap(),
             ivN
-        ) != null &&
+        )) != null &&
         (xaoVerifyOneStepCtx(
             listOf(
                 "bind",
@@ -2577,10 +2577,10 @@ fun xaoStT7ValuesBind(laws: Any?, tmpDir: Any?, lmap: Any?, ivN: Any?): Any? {
 // !caps: (!io !fs !try)
 fun xaoStT7Nullable(laws: Any?, tmpDir: Any?, tpA: Any?): Any? {
     val optTypesOk = (xaoBuiltinTypeCtorP("?") != null &&
-        xaoTypeExprPWith(listOf("?", "i64"), null, null) != null &&
-        xaoTypeExprPWith(listOf("?", listOf("list", "i64")), null, null) != null &&
-        xaoTypeExprPWith(listOf("?", listOf("?", "i64")), null, null) != null &&
-        xaoTypeExprPWith(listOf("?", "a"), tpA, null) != null &&
+        (xaoTypeExprPWith(listOf("?", "i64"), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("?", listOf("list", "i64")), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("?", listOf("?", "i64")), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("?", "a"), tpA, null)) != null &&
         (xaoTypeExprPWith("?", null, true)) == null &&
         (xaoTypeExprPWith(listOf("?"), null, true)) == null &&
         (xaoTypeExprPWith(listOf("?", "i64", "str"), null, true)) == null &&
@@ -2636,9 +2636,9 @@ fun xaoStT7Nullable(laws: Any?, tmpDir: Any?, tpA: Any?): Any? {
 // t7 part 3: optionally typed lambda params and return annotations.
 // !caps: (!io !fs !try)
 fun xaoStT7TypedLambda(laws: Any?, tmpDir: Any?, epE: Any?, lmap: Any?, ivN: Any?): Any? {
-    val lamValOk = (xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "i64"), "y"), listOf("+", "x", "y"))) != null &&
-        xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "i64"), "y"), "->", "i64", listOf("+", "x", "y"))) != null &&
-        xaoValidLambdaFormP(listOf("lambda", null, "->", listOf("?", "i64"), null)) != null &&
+    val lamValOk = ((xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "i64"), "y"), listOf("+", "x", "y")))) != null &&
+        (xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "i64"), "y"), "->", "i64", listOf("+", "x", "y")))) != null &&
+        (xaoValidLambdaFormP(listOf("lambda", null, "->", listOf("?", "i64"), null))) != null &&
         (xaoValidLambdaFormP(
             listOf(
                 "lambda",
@@ -2648,7 +2648,7 @@ fun xaoStT7TypedLambda(laws: Any?, tmpDir: Any?, epE: Any?, lmap: Any?, ivN: Any
                 listOf("funcall", "f", 1L)
             )
         )) == null &&
-        xaoValidLambdaFormWithP(
+        (xaoValidLambdaFormWithP(
             listOf(
                 "lambda",
                 listOf(listOf("f", listOf("fn", listOf("i64"), "i64", "!e"))),
@@ -2657,7 +2657,7 @@ fun xaoStT7TypedLambda(laws: Any?, tmpDir: Any?, epE: Any?, lmap: Any?, ivN: Any
                 listOf("funcall", "f", 1L)
             ),
             epE
-        ) != null &&
+        )) != null &&
         (xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "!vec")), "x"))) == null &&
         (xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", listOf("!vec", "i64"))), "x"))) == null &&
         (xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "!i64-vec")), "x"))) == null &&
@@ -2667,7 +2667,7 @@ fun xaoStT7TypedLambda(laws: Any?, tmpDir: Any?, epE: Any?, lmap: Any?, ivN: Any
         (xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "i64")), "->", "i64"))) == null &&
         (xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "i64")), "->", "?", "x"))) == null &&
         (xaoValidLambdaFormP(listOf("lambda", listOf(listOf("x", "i64")), "->", listOf("tuple"), "x"))) == null &&
-        xaoPureExprP(listOf("lambda", listOf(listOf("x", "i64"), "y"), "->", "i64", listOf("+", "x", "y"))) != null &&
+        (xaoPureExprP(listOf("lambda", listOf(listOf("x", "i64"), "y"), "->", "i64", listOf("+", "x", "y")))) != null &&
         (xaoPureExprP(listOf("lambda", listOf(listOf("x", "!vec")), "x"))) == null &&
         (xaoPureExprP(listOf("lambda", listOf("x"), "->", "!vec", "x"))) == null &&
         (xaoTotalExprP(listOf("lambda", listOf(listOf("x", "!vec")), "x"), emptyMap(), emptyMap())) == null &&
@@ -2722,7 +2722,7 @@ fun xaoStT7TypedLambda(laws: Any?, tmpDir: Any?, epE: Any?, lmap: Any?, ivN: Any
         )
     )
     val lamProgOk = xaoStCheckProg("t7-typed-lambda-prog", lamSrc, lamExp, laws)
-    val lamVerOk = (xaoVerifyOneStepCtx(
+    val lamVerOk = ((xaoVerifyOneStepCtx(
             listOf("lambda", listOf(listOf("x", "i64"), "y"), "->", "i64", listOf("fx+", "n", 0L)),
             listOf("lambda", listOf(listOf("x", "i64"), "y"), "->", "i64", "n"),
             "fxadd-zero-r",
@@ -2731,7 +2731,7 @@ fun xaoStT7TypedLambda(laws: Any?, tmpDir: Any?, epE: Any?, lmap: Any?, ivN: Any
             null,
             emptyMap(),
             ivN
-        ) != null &&
+        )) != null &&
         (xaoVerifyOneStepCtx(
             listOf(
                 "lambda",
@@ -2793,11 +2793,11 @@ fun xaoStT7EffectHeaders(laws: Any?, tmpDir: Any?, tpA: Any?, epE: Any?): Any? {
         xaoEparamSymP("!i64-vec") == null &&
         xaoEparamSymP("!u8-vec") == null &&
         xaoEparamSymP("e") == null &&
-        xaoFnHdrValidP(listOf("f", "!e")) != null &&
+        (xaoFnHdrValidP(listOf("f", "!e"))) != null &&
         xaoFnHdrName(listOf("f", "!e")) == "f" &&
         (xaoFnHdrTparams(listOf("f", "!e"))) == null &&
         xaoFnHdrEparams(listOf("f", "!e")) == listOf("!e") &&
-        xaoFnHdrValidP(listOf("f", "a", "b", "!e1", "!e2")) != null &&
+        (xaoFnHdrValidP(listOf("f", "a", "b", "!e1", "!e2"))) != null &&
         xaoFnHdrTparams(listOf("f", "a", "b", "!e1", "!e2")) == listOf("a", "b") &&
         xaoFnHdrEparams(listOf("f", "a", "b", "!e1", "!e2")) == listOf("!e1", "!e2") &&
         (xaoFnHdrValidP(listOf("f", "a", "a"))) == null &&
@@ -2809,31 +2809,31 @@ fun xaoStT7EffectHeaders(laws: Any?, tmpDir: Any?, tpA: Any?, epE: Any?): Any? {
         (xaoFnHdrValidP(listOf("f", "!vec"))) == null &&
         (xaoFnHdrValidP(listOf("f", "!"))) == null &&
         xaoTypeHdrValidP("box") != null &&
-        xaoTypeHdrValidP(listOf("box", "a")) != null &&
-        xaoTypeHdrValidP(listOf("box", "!e")) != null &&
-        xaoTypeHdrValidP(listOf("box", "a", "!e")) != null &&
+        (xaoTypeHdrValidP(listOf("box", "a"))) != null &&
+        (xaoTypeHdrValidP(listOf("box", "!e"))) != null &&
+        (xaoTypeHdrValidP(listOf("box", "a", "!e"))) != null &&
         (xaoTypeHdrValidP(listOf("box", "!io"))) == null &&
         (xaoTypeHdrValidP(listOf("box", "!vec"))) == null &&
         (xaoTypeHdrValidP(listOf("box", "a", "a"))) == null &&
         xaoTypeHdrValidP(listOf("box")) == null &&
-        xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", null), null, null, null) != null &&
-        xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", "!pure"), null, null, null) != null &&
-        xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", "!io"), null, null, null) != null &&
-        xaoTypeExprPWithEff(
+        (xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", null), null, null, null)) != null &&
+        (xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", "!pure"), null, null, null)) != null &&
+        (xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", "!io"), null, null, null)) != null &&
+        (xaoTypeExprPWithEff(
             listOf("fn", listOf("i64"), "i64", listOf("!io", "!fs-ro")),
             null,
             null,
             null
-        ) != null &&
-        xaoTypeExprPWithEff(listOf("fn", listOf("a"), "a", "!e"), tpA, epE, null) != null &&
-        xaoTypeExprPWithEff(listOf("fn", listOf("a"), "a", listOf("!io", "!e")), tpA, epE, null) != null &&
+        )) != null &&
+        (xaoTypeExprPWithEff(listOf("fn", listOf("a"), "a", "!e"), tpA, epE, null)) != null &&
+        (xaoTypeExprPWithEff(listOf("fn", listOf("a"), "a", listOf("!io", "!e")), tpA, epE, null)) != null &&
         (xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", "!e"), null, null, true)) == null &&
         (xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", listOf("!io", "!e")), null, null, true)) == null &&
         (xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", listOf("!pure", "!io")), null, epE, true)) == null &&
         (xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", "!vec"), null, epE, true)) == null &&
         (xaoTypeExprPWithEff(listOf("fn", listOf("i64"), "i64", "foo"), null, epE, true)) == null &&
-        xaoValidCapSpecWithP("!e", epE) != null &&
-        xaoValidCapSpecWithP(listOf("!io", "!e"), epE) != null &&
+        (xaoValidCapSpecWithP("!e", epE)) != null &&
+        (xaoValidCapSpecWithP(listOf("!io", "!e"), epE)) != null &&
         (xaoValidCapSpecWithP("!e", null)) == null &&
         xaoSplitRetRefinementWithEff(listOf("fn", listOf("i64"), "i64", "!e"), null, epE) == Pair(listOf("fn", listOf("i64"), "i64", "!e"), null) &&
         xaoSplitRetRefinementWithEff(
@@ -2899,11 +2899,11 @@ fun xaoStT7EffectHeaders(laws: Any?, tmpDir: Any?, tpA: Any?, epE: Any?): Any? {
     val effExtraOk = (effImpMap.containsKey("poly-e") &&
         !effImpMap.containsKey("pure-a") &&
         effCertP.first != null &&
-        run {
+        (run {
             val (of, _sv, cr) = xaoOptimizeProgramCertEx(effCertP.second, laws, 4L, 250L, true)
             (of == listOf(listOf("def", listOf("poly-lean", "!e"), listOf(listOf("n", "i64")), "->", "i64", "!e", "n")) &&
-                xaoStrContainsP(xaoEmitLeanProofText(cr, laws), "theorem opt_poly_lean_sound") != null)
-        } != null &&
+                (xaoStrContainsP(xaoEmitLeanProofText(cr, laws), "theorem opt_poly_lean_sound")) != null)
+        }) != null &&
         ((xaoParseProgram("(def (f !e) ((x i64)) -> i64 !e (->> x (+ 1)))")).first) != null &&
         ((xaoParseProgram("(def (f !e) ((x i64)) -> i64 !e (->>))")).first) == null)
     val r4 = xaoStReport(
@@ -2920,16 +2920,16 @@ fun xaoStT7FutureTuple(laws: Any?, tmpDir: Any?): Any? {
     val ftTypesOk = (xaoBuiltinTypeCtorP("future") != null &&
         xaoBuiltinTypeCtorP("tuple") != null &&
         xaoKnownFieldTypeP("future") != null &&
-        xaoTypeExprPWith("future", null, null) != null &&
-        xaoTypeExprPWith(listOf("future", "i64"), null, null) != null &&
-        xaoTypeExprPWith(listOf("future", listOf("list", "i64")), null, null) != null &&
+        (xaoTypeExprPWith("future", null, null)) != null &&
+        (xaoTypeExprPWith(listOf("future", "i64"), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("future", listOf("list", "i64")), null, null)) != null &&
         (xaoTypeExprPWith(listOf("future"), null, true)) == null &&
         (xaoTypeExprPWith(listOf("future", "i64", "str"), null, true)) == null &&
         (xaoTypeExprPWith(listOf("future", "!vec"), null, true)) == null &&
         (xaoTypeExprPWith(listOf("future", listOf("!vec", "i64")), null, true)) == null &&
-        xaoTypeExprPWith(listOf("tuple", "i64"), null, null) != null &&
-        xaoTypeExprPWith(listOf("tuple", "i64", "str", "bool"), null, null) != null &&
-        xaoTypeExprPWith(listOf("tuple", listOf("?", "i64"), listOf("future", "str")), null, null) != null &&
+        (xaoTypeExprPWith(listOf("tuple", "i64"), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("tuple", "i64", "str", "bool"), null, null)) != null &&
+        (xaoTypeExprPWith(listOf("tuple", listOf("?", "i64"), listOf("future", "str")), null, null)) != null &&
         (xaoTypeExprPWith("tuple", null, true)) == null &&
         (xaoTypeExprPWith(listOf("tuple"), null, true)) == null &&
         (xaoTypeExprPWith(listOf("tuple", "!vec"), null, true)) == null &&
@@ -2999,14 +2999,14 @@ fun xaoStT7AuditRegressions(laws: Any?, tmpDir: Any?, epE: Any?): Any? {
         xaoTypeHdrValidP(emptySym) == null &&
         (xaoTypeHdrValidP(listOf("box", emptySym))) == null &&
         (xaoTypeHdrValidP(listOf(emptySym, "a"))) == null &&
-        run {
+        (run {
             val pEmp = xaoParseProgram("(def (f ||) ((x i64)) -> i64 (fx+ x 0))\n(def || ((x i64)) -> i64 (fx+ x 0))\n")
             (pEmp.first != null &&
                 run {
                     val (of, _sv, _cr) = xaoOptimizeProgramGuarded(pEmp.second, laws, 4L, 250L, null, tmpDir)
                     of == pEmp.second
                 })
-        } != null)
+        }) != null)
     val m1Src = "(def f1 () (car (cons 42 (lambda ((g (fn (i64) i64 !undeclared))) -> i64 1))))\n" + "(def f2 () (car (cons 42 (lambda ((x i64)) -> (fn (i64) i64 !undeclared) x))))\n" + "(def f3 () (if (lambda ((g (fn (i64) i64 !undeclared))) -> i64 1) 42 42))\n" + "(def f4 ((n i64)) -> i64 (bind ((g (fn (i64) i64 !undeclared))) (values 1) (fx+ n 0)))\n" + "(def (f5 !e) ((n i64)) -> i64 !e (bind ((g (fn (i64) i64 !undeclared))) (values 1) (fx+ n 0)))\n" + "(def (g-poly !e) ((n i64)) -> i64 !e (bind ((f (fn (i64) i64 !e))) (values (lambda ((x i64)) -> i64 (+ x 1))) (fx+ n 0)))\n" + "(def (h-poly !e) ((n i64)) -> (fn ((fn (i64) i64 !e)) i64 !e) (lambda ((f (fn (i64) i64 !e))) -> i64 (funcall f (fx+ n 0))))\n"
     val m1Exp = listOf(
         listOf(
@@ -3124,7 +3124,7 @@ fun xaoStT7AuditRegressions(laws: Any?, tmpDir: Any?, epE: Any?): Any? {
         )
     )
     val m1Ok = ((xaoValidTypedBindersP(listOf(listOf("g", listOf("fn", listOf("i64"), "i64", "!undeclared"))))) == null &&
-        xaoValidTypedBindersWithP(listOf(listOf("g", listOf("fn", listOf("i64"), "i64", "!e"))), epE) != null &&
+        (xaoValidTypedBindersWithP(listOf(listOf("g", listOf("fn", listOf("i64"), "i64", "!e"))), epE)) != null &&
         (xaoValidLambdaFormP(
             listOf(
                 "lambda",
@@ -3134,7 +3134,7 @@ fun xaoStT7AuditRegressions(laws: Any?, tmpDir: Any?, epE: Any?): Any? {
                 "x"
             )
         )) == null &&
-        xaoValidLambdaFormWithP(
+        (xaoValidLambdaFormWithP(
             listOf(
                 "lambda",
                 listOf(listOf("x", "i64")),
@@ -3143,9 +3143,9 @@ fun xaoStT7AuditRegressions(laws: Any?, tmpDir: Any?, epE: Any?): Any? {
                 "x"
             ),
             epE
-        ) != null &&
-        xaoStCheckProg("t7-m1-undeclared-eff-prog", m1Src, m1Exp, laws) != null)
-    val l1Ok = (xaoTypeExprPWith(listOf("struct", "foo"), null, null) != null &&
+        )) != null &&
+        (xaoStCheckProg("t7-m1-undeclared-eff-prog", m1Src, m1Exp, laws)) != null)
+    val l1Ok = ((xaoTypeExprPWith(listOf("struct", "foo"), null, null)) != null &&
         (xaoTypeExprPWith(listOf("struct", "!vec"), null, true)) == null &&
         (xaoTypeExprPWith(listOf("struct", "!e"), null, true)) == null &&
         (xaoTypeExprPWithEff(listOf("struct", "!e"), null, epE, true)) == null &&
@@ -3374,7 +3374,7 @@ fun xaoStTestMacroGuard2(laws: Any?, tmpDir: Any?): Any? {
                 sv[1] == 0L &&
                 sv[2] == 0L &&
                 cr == null &&
-                !(xaoStrContainsP(lean, "theorem opt_f_sound") != null))
+                !((xaoStrContainsP(lean, "theorem opt_f_sound")) != null))
         })
     val o4LibP = xaoParseProgram("(import o4ext) (def f ((x i64)) -> i64 (fx* x 8)) (def g ((y i64)) -> i64 (fx+ y 0))")
     val o4LibOk = (o4LibP.first != null &&
@@ -3541,7 +3541,7 @@ fun xaoStTestMacroGuard2(laws: Any?, tmpDir: Any?): Any? {
             "opt9-fail-closed-still-checks-code",
             (((xaoParseProgram("(import o9nosuch) (def f () (->>))")).first) == null &&
                 ((xaoParseProgram("(mystery 1) (def f (c) (if c (->>) 0))")).first) == null &&
-                (xaoParseProgram("(mystery 1) (def f (c) (if c (foo (->>)) 0))")).first != null),
+                ((xaoParseProgram("(mystery 1) (def f (c) (if c (foo (->>)) 0))")).first) != null),
             "under fail-closed guards ->> is still validated outside possible macro calls"
         )
     )
@@ -3744,7 +3744,7 @@ fun xaoStTestR2Fixes(laws: Any?, tmpDir: Any?): Any? {
     val mmMacros = (emptyMap() + ("m" to true))
     val mmOk = run {
         val (pforms, _n) = xaoMgProtectLoop(mmForms, mmMacros, null, 0L)
-        ((xaoMgRestoreLoop(mmForms, pforms, mmMacros, null)).first != null &&
+        (((xaoMgRestoreLoop(mmForms, pforms, mmMacros, null)).first) != null &&
             (xaoMgRestoreLoop(mmForms, pforms, mmMacros, null)).second == mmForms &&
             ((xaoMgRestoreLoop(mmForms, pforms.second, mmMacros, null)).first) == null &&
             ((xaoMgRestoreLoop(
@@ -3897,25 +3897,25 @@ fun xaoStTestR2Fixes(laws: Any?, tmpDir: Any?): Any? {
                     listOf(listOf(listOf("if", true, "s", 0L), "s", "if-true", "fwd")),
                     laws
                 )) == null &&
-                xaoVerifyRewrite(
+                (xaoVerifyRewrite(
                     listOf("if", true, 1L, 2L),
                     1L,
                     listOf(listOf(listOf("if", true, 1L, 2L), 1L, "if-true", "fwd")),
                     laws
-                ) != null &&
-                xaoVerifyRewrite(
+                )) != null &&
+                (xaoVerifyRewrite(
                     listOf("fx+", 1L, 2L),
                     3L,
                     listOf(listOf(listOf("fx+", 1L, 2L), 3L, "const-fold", "fwd")),
                     laws
-                ) != null),
+                )) != null),
             "narrowing steps (car-cons, generic fold, mixed if) are refused by the verifier; same-class if and fixnum fold verify"
         ),
         xaoStReport(
             "r2-f3-vector-macro-args",
-            ((xaoParseProgram("(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (x)) (quote (list (quote quote) x)))) (gen-mac) (def f () `#(,(mym (->>))))")).first != null &&
-                (xaoParseProgram("(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (p)) (quote (list (quote quote) (car p))))) (gen-mac) (def f () `#(,(mym (1 . 2))))")).first != null &&
-                (xaoParseProgram("(import vm) (def f () `#(,(mym (->>))))")).first != null &&
+            (((xaoParseProgram("(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (x)) (quote (list (quote quote) x)))) (gen-mac) (def f () `#(,(mym (->>))))")).first) != null &&
+                ((xaoParseProgram("(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (p)) (quote (list (quote quote) (car p))))) (gen-mac) (def f () `#(,(mym (1 . 2))))")).first) != null &&
+                ((xaoParseProgram("(import vm) (def f () `#(,(mym (->>))))")).first) != null &&
                 ((xaoParseProgram("(def f () `#(,(foo (->>))))")).first) == null),
             "a possible macro named only inside a quasiquoted #(...) still shields its arguments under fail-closed guards"
         ),
@@ -3927,8 +3927,8 @@ fun xaoStTestR2Fixes(laws: Any?, tmpDir: Any?): Any? {
                 ((xaoParseProgram("(def f () (quasiquote a . 1.5))")).first) == null &&
                 ((xaoParseProgram("(defmacro m (a . 1.5) a) (def main () 1)")).first) == null &&
                 ((xaoParseProgram("(defmacro m (a) a . 1.5) (def main () 1)")).first) == null &&
-                (xaoParseProgram("(def f () (quote (a . 1.5)))")).first != null &&
-                (xaoParseProgram("(defmacro m (a . rest) a) (def main () 1)")).first != null),
+                ((xaoParseProgram("(def f () (quote (a . 1.5)))")).first) != null &&
+                ((xaoParseProgram("(defmacro m (a . rest) a) (def main () 1)")).first) != null),
             "dotted float tails in quote, (un)quasiquote and defmacro params/spines are rejected; quoted dotted floats parse"
         ),
         xaoStKeptGuarded(
@@ -3947,9 +3947,9 @@ fun xaoStTestR2Fixes(laws: Any?, tmpDir: Any?): Any? {
             "r2-f6-single-cap-slot",
             (((xaoParseProgram("(def !foo (x) x) (def f () !io (!foo (->>)) 42)")).first) == null &&
                 ((xaoParseProgram("(def f () -> i64 !io (->>) 42)")).first) == null &&
-                (xaoParseProgram("(def !foo (x) x) (def f () !io (!foo 1) 42)")).first != null &&
-                (xaoParseProgram("(def f () (!io) (->> 1 (+ 2)))")).first != null &&
-                (xaoParseProgram("(def f () -> (i64 (->> result (+ 1))) 1)")).first != null),
+                ((xaoParseProgram("(def !foo (x) x) (def f () !io (!foo 1) 42)")).first) != null &&
+                ((xaoParseProgram("(def f () (!io) (->> 1 (+ 2)))")).first) != null &&
+                ((xaoParseProgram("(def f () -> (i64 (->> result (+ 1))) 1)")).first) != null),
             "->> checks skip at most one -> ret and one capability slot, like the compiler's def header split"
         ),
         xaoStReport(

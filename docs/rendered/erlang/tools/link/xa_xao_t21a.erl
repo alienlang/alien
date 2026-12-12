@@ -739,29 +739,32 @@ xal_t21a_st_records() ->
     Tmap = al_put(#{}, "buf", [0]),
     {values, Hk1, May1} = xal_iface_header_key("(newtype UserId i64)\n", "0123456789abcdef"),
     {values, Hk2, May2} = xal_iface_header_key("(newtype UserId f64)\n", "fedcba9876543210"),
-    case (not (xal_sig_scanner_ver() =:= "xsg8-scan-v9")) of
-        true -> "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9";
-        false -> case (not (al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t21\")")) andalso
-            al_null(xal_xif_meta_dup_key("(__xa_xif_feat \"t21\")")))) of
-            true -> "Self-test failed: t21a feature marker validation or dup key";
-            false -> case (not (al_truthy(xal_xif_valid_meta_p(Nt1)) andalso
-                al_truthy(xal_xif_valid_meta_p(Nt2)) andalso
-                al_truthy(xal_xif_valid_meta_p(Nt3)) andalso
-                al_truthy(xal_xif_valid_meta_p(Nt4)) andalso
-                al_truthy(xal_xif_valid_meta_p(Nt5)))) of
-                true -> "Self-test failed: t21a rejected a valid 7-element __xa_newtype_meta";
-                false -> case al_truthy(xal_st_any_valid_meta_p(Bad)) of
-                    true -> "Self-test failed: t21a accepted a malformed __xa_newtype_meta or t99 marker";
-                    false -> case ((not al_truthy(May1)) orelse
-                        (not al_truthy(May2)) orelse
-                        (al_len(Hk1) =:= 0) orelse
-                        (Hk1 =:= Hk2)) of
-                        true -> "Self-test failed: t21a xal-iface-header-key missed declaration-only newtype";
-                        false -> case ((al_len(Dh1) =:= 0) orelse (Dh1 =:= Dh2)) of
-                            true -> "Self-test failed: t21a xal-scan-sigs did not hash newtype declaration";
-                            false -> case (not ((xal_xif_trig_idxs("&buf", Tmap) =:= [0]) andalso (xal_xif_trig_idxs("!buf", Tmap) =:= [0]))) of
-                                true -> "Self-test failed: t21a xal-xif-trig-idxs did not strip leading &";
-                                false -> nil
+    case (not (xal_sig_scanner_ver() =:= "xsg8-scan-v10")) of
+        true -> "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10";
+        false -> case (not (al_map_get_or(al_at(xal_scan_sigs("(def f-rec ((r (!record (:x i64)))) -> i64 1)"), 8), "f-rec", 0) =:= 1)) of
+            true -> "Self-test failed: xal-scan-sigs missed !record uniqueness bit";
+            false -> case (not (al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t21\")")) andalso
+                al_null(xal_xif_meta_dup_key("(__xa_xif_feat \"t21\")")))) of
+                true -> "Self-test failed: t21a feature marker validation or dup key";
+                false -> case (not (al_truthy(xal_xif_valid_meta_p(Nt1)) andalso
+                    al_truthy(xal_xif_valid_meta_p(Nt2)) andalso
+                    al_truthy(xal_xif_valid_meta_p(Nt3)) andalso
+                    al_truthy(xal_xif_valid_meta_p(Nt4)) andalso
+                    al_truthy(xal_xif_valid_meta_p(Nt5)))) of
+                    true -> "Self-test failed: t21a rejected a valid 7-element __xa_newtype_meta";
+                    false -> case al_truthy(xal_st_any_valid_meta_p(Bad)) of
+                        true -> "Self-test failed: t21a accepted a malformed __xa_newtype_meta or t99 marker";
+                        false -> case ((not al_truthy(May1)) orelse
+                            (not al_truthy(May2)) orelse
+                            (al_len(Hk1) =:= 0) orelse
+                            (Hk1 =:= Hk2)) of
+                            true -> "Self-test failed: t21a xal-iface-header-key missed declaration-only newtype";
+                            false -> case ((al_len(Dh1) =:= 0) orelse (Dh1 =:= Dh2)) of
+                                true -> "Self-test failed: t21a xal-scan-sigs did not hash newtype declaration";
+                                false -> case (not ((xal_xif_trig_idxs("&buf", Tmap) =:= [0]) andalso (xal_xif_trig_idxs("!buf", Tmap) =:= [0]))) of
+                                    true -> "Self-test failed: t21a xal-xif-trig-idxs did not strip leading &";
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -965,6 +968,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
     Len = length(L),

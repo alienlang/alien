@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 4 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 5 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -232,6 +232,22 @@ pub fn xan_parse_args(args: XanStrlist, opts: HashMap<String, Val>) -> XanRespai
     }
 }
 
+/// Read a regular file under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+// local
+// !caps: (!fs-ro !try)
+fn xan_safe_read_file(fp: String) -> XanRespair {
+    let rd = xa_try(
+        (|| {
+            read_file(fp)
+        })
+    );
+    if (vecp(rd) && al_eq(al_at(rd, 0), sym("ok"))) {
+        cons(true, al_at(rd, 1))
+    } else {
+        cons(None, concat("cannot read input file: ", fp))
+    }
+}
+
 /// Exported CLI entrypoint dispatching help, self-test, single-file verification, and --equiv-orig equivalence modes.
 // !caps: (!io !fs-ro !try)
 pub fn xa_cli_main() -> Val {
@@ -260,9 +276,13 @@ pub fn xa_cli_main() -> Val {
                 } else if ((!orig_fp.is_none()) && (!al_truthy(&(xan_regular_file_p(orig_fp))))) {
                     xan_err(concat("original file not found: ", orig_fp))
                 } else if (!orig_fp.is_none()) {
-                    let orig_src = read_file(orig_fp);
-                    let opt_src = read_file(fp);
-                    let er = xan_verify_opt_equiv(orig_src, opt_src);
+                    let rd_orig = xan_safe_read_file(orig_fp);
+                    let rd_opt = (if al_truthy(&(head(rd_orig))) { xan_safe_read_file(fp) } else { rd_orig });
+                    let er = if al_truthy(&(head(rd_opt))) {
+                        xan_verify_opt_equiv(tail(rd_orig), tail(rd_opt))
+                    } else {
+                        rd_opt
+                    };
                     let ms = xan_format_ms((sys_time_ns() - t0));
                     if head(er).is_none() {
                         if al_truthy(&(opts.get("json"))) {
@@ -285,8 +305,8 @@ pub fn xa_cli_main() -> Val {
                         0
                     }
                 } else {
-                    let src = read_file(fp);
-                    let vr = xan_verify_source(src);
+                    let rd = xan_safe_read_file(fp);
+                    let vr = (if al_truthy(&(head(rd))) { xan_verify_source(tail(rd)) } else { rd });
                     let ms = xan_format_ms((sys_time_ns() - t0));
                     if head(vr).is_none() {
                         if al_truthy(&(opts.get("json"))) {

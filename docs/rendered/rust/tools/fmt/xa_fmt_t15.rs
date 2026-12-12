@@ -257,8 +257,9 @@ pub fn xaf_t15_xform_where_hdr(hdr_nd: Val, bound: Val) -> Val {
     if (!(al_eq(al_at(hdr_nd, 0), sym("list")) && pairp(al_at(hdr_nd, 1)))) {
         (None, hdr_nd)
     } else {
-        let (_pre, w_it, ctrs) = xaf_t15_split_where(al_at(hdr_nd, 1), None);
-        if ((!w_it.is_none()) &&
+        let (pre, w_it, ctrs) = xaf_t15_split_where(al_at(hdr_nd, 1), None);
+        if (pairp(pre) &&
+            (!w_it.is_none()) &&
             pairp(ctrs) &&
             (al_truthy(&(xaf_node_over_col_p(hdr_nd, bound.get("__xaf_src__"), 80))) ||
                 al_truthy(&(xaf_t18b_trait_hdr_change_p(ctrs, bound))))) {
@@ -345,12 +346,8 @@ pub fn xaf_t15_emit_where_hdr(src: Val, nd: Val, col: Val) -> Val {
         concat("(", (&inl[1..inl.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ")")
     } else {
         let (pre, w_it, ctrs) = xaf_t15_split_where(items, None);
-        let pre_inl = xaf_emit_inline_args(src, pre, al_wrap((col + 1)), None);
-        let pre_s = if (!pre_inl.is_none()) {
-            (&pre_inl[1..pre_inl.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            xaf_emit_lines_loop(src, pre, al_wrap((col + 2)), None)
-        };
+        let pre_inl = (if pre.is_none() { None } else { xaf_emit_inline_args(src, pre, al_wrap((col + 1)), None) });
+        let pre_s = (if pre.is_none() { "" } else { (if ((!pre_inl.is_none()) && (pre_inl.len() > 0)) { (&pre_inl[1..pre_inl.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { xaf_emit_lines_loop(src, pre, al_wrap((col + 2)), None) }) });
         let w_s = xaf_emit_item_body(src, w_it, al_wrap((col + 2)));
         let c0 = head(ctrs);
         let on_same_col = (col + 3 + pre_s.len() + w_s.len());
@@ -403,6 +400,11 @@ fn xaf_st_t15_traits() -> Val {
             "t15-where-long-wraps-under-first",
             concat("(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n", "  (convert (convert x)))\n"),
             concat("(def (transform-seq-values a b c :where (Convert a b)\n", "                                        (Convert b c)\n", "                                        (Show a)\n", "                                        (Show c))\n", "  ((x a)) -> c\n", "  (convert (convert x)))\n"),
+            all
+        ),
+        xaf_st_unchanged(
+            "t15-where-empty-prefix-malformed-no-corrupt",
+            "(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n",
             all
         ),
         xaf_st_unchanged(

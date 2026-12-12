@@ -596,7 +596,7 @@ pub fn xa_tref_mentions_p(x: Val, sigma: Val) -> Val {
     } else if pairp(x) {
         al_or(xa_tref_mentions_p1(head(x), sigma), || xa_tref_mentions_p1(tail(x), sigma))
     } else if symbolp(x) {
-        (!(xa_avl_get(string_downcase(x.to_string()), sigma)).is_none())
+        (!((xa_avl_get(string_downcase(x.to_string()), sigma)).is_none()))
     } else {
         None
     }

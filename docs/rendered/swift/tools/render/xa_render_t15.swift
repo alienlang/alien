@@ -4,7 +4,7 @@
 /// xa_render_t15.aln: surface grammar, structural record types and static witness selection.
 /// Identify a reserved keyword without confusing it with a type or declaration name.
 private func xarT15KeywordP(_ x: Any?) -> Bool {
-    return (symbolp(x) && x != nil && stringEqAt(String(x), 0, ":") != nil)
+    return (symbolp(x) && x != nil && (stringEqAt(String(x), 0, ":")) != nil)
 }
 
 /// Recognize all four definition spellings, including private impl methods.
@@ -12,7 +12,7 @@ private func xarT15DefHeadP(_ x: Any?) -> Bool {
     return (symbolp(x) &&
         ({
             let s = xarKeyBase(stringDowncase(String(x)))
-            return (xarStrEq2(s, "def", "def-") != nil || xarStrEq2(s, "defun", "defun-local") != nil)
+            return ((xarStrEq2(s, "def", "def-")) != nil || (xarStrEq2(s, "defun", "defun-local")) != nil)
         }()) != nil)
 }
 
@@ -82,7 +82,7 @@ func xarT15FnHdrTailP(_ xs: Any?) -> Bool {
         return xs == nil
     } else if xs.0 == ":where" {
         return (pairp(xs.1) &&
-            xarAllP(xs.1, { (c) in (pairp(c) && xarProperListP(c) != nil && symbolp(c.0) && pairp(c.1)) }) != nil)
+            (xarAllP(xs.1, { (c) in (pairp(c) && xarProperListP(c) != nil && symbolp(c.0) && pairp(c.1)) })) != nil)
     } else if xarT15KeywordP(xs.0) {
         return nil
     } else if (symbolp(xs.0) || xarTparamConstrainedP(xs.0) != nil) {
@@ -276,7 +276,7 @@ private func xarT15RecordFieldText(_ f: Any?, _ lang: String, _ kw: Any?, _ env:
     let opt = xarT15RecordOptionalP(f)
     let rt = xarT15TypeIn(ty, lang, kw, env, stbl, tpset)
     if lang == "ts" {
-        return xarEscapeStr(key) + (opt != nil ? "?: " : ": ") + rt + ((opt != nil && !(xarTyOptP(ty) != nil)) ? " | null" : "")
+        return xarEscapeStr(key) + ((opt != nil ? "?: " : ": ")) + rt + (((opt != nil && !(xarTyOptP(ty) != nil)) ? " | null" : ""))
     } else if lang == "py" {
         if opt != nil {
             return xarEscapeStr(key) + "?: " + rt
@@ -284,7 +284,7 @@ private func xarT15RecordFieldText(_ f: Any?, _ lang: String, _ kw: Any?, _ env:
             return key + " " + formatSexp(ty)
         }
     } else if lang == "erl" {
-        return xarErlEscapeAtomQ(key) + (opt != nil ? " => " : " := ") + rt
+        return xarErlEscapeAtomQ(key) + ((opt != nil ? " => " : " := ")) + rt
     } else {
         return xarT15CommentSafe(key) + ({
             if opt != nil {
@@ -308,7 +308,7 @@ func xarT15RenderRecord(_ ty: Any?, _ lang: String, _ kw: Any?, _ env: Any?, _ s
     } else if lang == "compact" {
         return formatSexp(ty)
     } else if (lang == "ts" && `open` != nil) {
-        return (uq != nil ? "/** @unique */ " : "") + "ReadonlyMap<unknown, unknown>"
+        return ((uq != nil ? "/** @unique */ " : "")) + "ReadonlyMap<unknown, unknown>"
     } else {
         let base = ({
             if lang == "go" {
@@ -324,15 +324,15 @@ func xarT15RenderRecord(_ ty: Any?, _ lang: String, _ kw: Any?, _ env: Any?, _ s
             }
         }())
         let fs = xarMapList(info.0, { (f) in xarT15RecordFieldText(f, lang, kw, env, stbl, tpset) })
-        let s = stringJoin(fs, (xarStrEq2(lang, "ts", "go") != nil ? "; " : ", "))
+        let s = stringJoin(fs, ((xarStrEq2(lang, "ts", "go")) != nil ? "; " : ", "))
         if lang == "ts" {
-            return (uq != nil ? "/** @unique */ " : "") + "AlRecord<{ " + s + " }>"
+            return ((uq != nil ? "/** @unique */ " : "")) + "AlRecord<{ " + s + " }>"
         } else if lang == "erl" {
-            return "#{" + s + (`open` != nil ? (fs != nil ? ", _ => term()" : "_ => term()") : "") + "}"
+            return "#{" + s + ((`open` != nil ? (fs != nil ? ", _ => term()" : "_ => term()") : "")) + "}"
         } else if lang == "py" {
-            return "Annotated[dict[" + (`open` != nil ? "Any" : "_AlSym") + ", Any], " + xarEscapeStr("record " + s + (`open` != nil ? " open" : "") + (uq != nil ? " @unique" : "")) + "]"
+            return "Annotated[dict[" + ((`open` != nil ? "Any" : "_AlSym")) + ", Any], " + xarEscapeStr("record " + s + ((`open` != nil ? " open" : "")) + ((uq != nil ? " @unique" : ""))) + "]"
         } else {
-            return base + " /* record {" + s + "}" + (`open` != nil ? " open" : "") + ((uq != nil && lang == "swift") ? " inout" : "") + " */"
+            return base + " /* record {" + s + "}" + ((`open` != nil ? " open" : "")) + (((uq != nil && lang == "swift") ? " inout" : "")) + " */"
         }
     }
 }
@@ -348,7 +348,7 @@ private func xarT15RowVars(_ todo: Any?, _ acc: Any?) -> Any? {
             let info = xarT15RecordParts(x.1, nil, x.0 == "!record")
             return xarT15RowVars(
                 xarRevAppend(xarMapList(info.0, xarT15RecordFieldType), rest),
-                (nth(2, info) != nil ? acc.merging([String(nth(2, info)): true]) { _, new in new } : acc)
+                ((nth(2, info)) != nil ? acc.merging([String(nth(2, info)): true]) { _, new in new } : acc)
             )
         } else if pairp(x) {
             return xarT15RowVars(xarPushListRev(x, rest), acc)
@@ -572,9 +572,9 @@ private func xarT15Index(_ forms: Any?, _ scope: String, _ rg: Any?) -> Any? {
                 return rg.merging(["sig/" + xarT15Key(scope, nm): [hdr, xarT15FormalTypes(nth(2, f)), xarT15Return(cddr(f).1)]]) { _, new in new }
             } else if (h == "type" && symbolp(cadr(f)) && pairp(cddr(f))) {
                 return rg.merging(["alias/" + xarT15Key(scope, cadr(f)): nth(2, f)]) { _, new in new }
-            } else if (xarStrEq2(h, "struct", "defstruct") != nil && pairp(f.1)) {
+            } else if ((xarStrEq2(h, "struct", "defstruct")) != nil && pairp(f.1)) {
                 return xarT15IndexCtor(cadr(f), cddr(f), scope, rg)
-            } else if (xarStrEq2(h, "data", "deftype") != nil && pairp(f.1)) {
+            } else if ((xarStrEq2(h, "data", "deftype")) != nil && pairp(f.1)) {
                 return xarT15IndexVariants(cddr(f), cadr(f), scope, rg)
             } else {
                 return rg
@@ -652,7 +652,7 @@ private func xarT15InferField(_ x: Any?, _ h: String, _ stbl: Any?) -> Any? {
         return nil
     } else {
         let ty = xarT15RecordFieldType(f)
-        if (xarStrEq2(h, "get", "map-get") != nil && xarT15RecordOptionalP(f) && !(xarTyOptP(ty) != nil)) {
+        if ((xarStrEq2(h, "get", "map-get")) != nil && xarT15RecordOptionalP(f) && !(xarTyOptP(ty) != nil)) {
             return ["?", ty]
         } else {
             return ty
@@ -675,12 +675,12 @@ func xarT15Infer(_ x: Any?, _ stbl: Any?) -> Any? {
     let h = xarT15Head(x)
     if h == "__xar_t15_call" {
         return nth(5, cadr(x))
-    } else if (xarStrEq2(h, "get", "map-get") != nil || xarStrEq2(h, "get-or", "map-get-or") != nil) {
+    } else if ((xarStrEq2(h, "get", "map-get")) != nil || (xarStrEq2(h, "get-or", "map-get-or")) != nil) {
         return xarT15InferField(x, h, stbl)
-    } else if (xarStrEq2(h, "put", "map-put") != nil || xarStrEq2(h, "del", "map-del") != nil) {
+    } else if ((xarStrEq2(h, "put", "map-put")) != nil || (xarStrEq2(h, "del", "map-del")) != nil) {
         return xarT15Infer(cadr(x), stbl)
     } else if (pairp(x) && symbolp(x.0)) {
-        return (xarInferArgTy(x, stbl) != nil || (stbl != nil ? stbl["__t15_ret_" + h] : nil) != nil)
+        return ((xarInferArgTy(x, stbl)) != nil || (stbl != nil ? stbl["__t15_ret_" + h] : nil) != nil)
     } else {
         return xarInferArgTy(x, stbl)
     }
@@ -688,7 +688,7 @@ func xarT15Infer(_ x: Any?, _ stbl: Any?) -> Any? {
 
 /// Keep known record returns available to later nested field reads.
 func xarT15RegisterRecordReturn(_ f: Any?, _ rt: Any?, _ stbl: Any?) -> Any? {
-    if (rt != nil && xarT15RecordInfo(rt, nil, stbl) != nil) {
+    if (rt != nil && (xarT15RecordInfo(rt, nil, stbl)) != nil) {
         let (_sym, raw, _tps) = xarSplitFnHdr(cadr(f))
         return stbl.merging(["__t15_ret_" + stringDowncase(raw): rt]) { _, new in new }
     } else {
@@ -716,9 +716,9 @@ private func xarT15ImpreciseP(_ x: Any?) -> Bool {
         (symbolp(x) &&
             ({
                 let n = xarT15BindKey(x)
-                return (xarStrEq2(n, "any", "val") != nil ||
-                    xarStrEq2(n, "map", "vec") != nil ||
-                    xarStrEq2(n, "list", "pvec") != nil ||
+                return ((xarStrEq2(n, "any", "val")) != nil ||
+                    (xarStrEq2(n, "map", "vec")) != nil ||
+                    (xarStrEq2(n, "list", "pvec")) != nil ||
                     n == "pair")
             }()) != nil))
 }
@@ -787,7 +787,7 @@ private func xarT15ResolveType(_ ty: Any?, _ st: Any?, _ depth: Int64) -> Any? {
         let alias = (symbolp(ty) ? xarT15Find(rg, "alias/", ty, sc, ctx) : nil)
         let eqty = (pairp(ty) ? xarT15Equality(ty, st["where"]) : nil)
         let projection = ((pairp(ty) && symbolp(ty.0)) ? xarT15Find(rg, "assoc/", ty.0, sc, ctx) : nil)
-        if xarT12RefineP(ty, st["renderer-stbl"], ctx) != nil {
+        if (xarT12RefineP(ty, st["renderer-stbl"], ctx)) != nil {
             return xarT15ResolveType(xarT12RefineBase(ty), st, depth + 1)
         } else if eqty != nil {
             return xarT15ResolveType(eqty, st, depth + 1)
@@ -865,7 +865,7 @@ private func xarT15Match(_ p: Any?, _ actual: Any?, _ vars: Any?, _ bs: Any?, _ 
         } else {
             return nil
         }
-    } else if (pairp(p_2) && xarT15Find(st["registry"], "assoc/", p_2.0, st["scope"], st["imports"]) != nil) {
+    } else if (pairp(p_2) && (xarT15Find(st["registry"], "assoc/", p_2.0, st["scope"], st["imports"])) != nil) {
         return bs
     } else if (pairp(p_2) && pairp(a) && xarT15Head(p_2) == xarT15Head(a)) {
         return xarT15MatchList(p_2.1, a.1, vars, bs, st)
@@ -964,7 +964,7 @@ private func xarT15ScopeMatch(_ xs: Any?, _ key: String, _ tuple: Any?, _ st: An
     } else {
         let item = xs.0
         let c = item.1
-        if (xarT15TraitKey(c.0, st) == key && xarT15MatchList(c.1, tuple, [:], [:], st) != nil) {
+        if (xarT15TraitKey(c.0, st) == key && (xarT15MatchList(c.1, tuple, [:], [:], st)) != nil) {
             if hit != nil {
                 return nil
             } else {
@@ -1013,7 +1013,7 @@ private func xarT15CallInfo(_ key: String, _ tuple: Any?, _ ret: Any?, _ st: Any
         return nil
     } else if (scoped != nil && scoped.0 != nil) {
         return [trait, chosen, chosen, nil, scoped.0, ret, nil]
-    } else if xarAllP(chosen, { (a) in !xarT15ImpreciseP(a) }) != nil {
+    } else if (xarAllP(chosen, { (a) in !xarT15ImpreciseP(a) })) != nil {
         let hit = xarT15SelectImpl(xarT15KnownImpls(key, st), chosen, st, nil)
         if hit != nil {
             let f = hit.0
@@ -1204,7 +1204,7 @@ private func xarT15TraitKey(_ x: Any?, _ st: Any?) -> String {
 
 /// Classify backends which materialize runtime dictionary parameters on generic declarations.
 private func xarT15DictionaryTargetP(_ lang: String) -> Bool {
-    return !(xarStrEq2(lang, "rust", "cpp") != nil)
+    return !((xarStrEq2(lang, "rust", "cpp")) != nil)
 }
 
 /// Infer structural values and primitive operations not covered by the old local type inferencer.
@@ -1225,7 +1225,7 @@ private func xarT15ApplicationResult(_ x: Any?, _ tys: Any?, _ want: Any?, _ st:
         return ("values", tys)
     } else if ((h == "list" || h == "vec" || h == "pvec") &&
         tys.0 != nil &&
-        xarAllP(tys.1, { (ty) in ty == tys.0 }) != nil) {
+        (xarAllP(tys.1, { (ty) in ty == tys.0 })) != nil) {
         return [sym(h), tys.0]
     } else if (h == "car" && ch == "pair") {
         return cadr(cty)
@@ -1300,7 +1300,7 @@ private func xarT15RustNeedsCloneP(_ x: Any?, _ later: Any?, _ st: Any?) -> Bool
     return (ty != nil &&
         pairp(later) &&
         xarT15Head(later) == "__xar_t15_call" &&
-        member(x, cddr(later).1) != nil &&
+        (member(x, cddr(later).1)) != nil &&
         xarT15RustTypeBoundedP(ty, st["where"]))
 }
 
@@ -1323,7 +1323,7 @@ private func xarT15WalkCall(_ x: Any?, _ sig: Any?, _ want: Any?, _ st: Any?) ->
     let bs0 = (((decl != nil && needed != nil) ? xarT15Match(decl, needed, vars, [:], st) : nil) != nil ||
         [:] != nil)
     let (es, tys, bs) = xarT15WalkArgs(x.1, cadr(sig), vars, bs0, st, x, needed, 0, nil, nil)
-    let native = (constraints != nil && xarStrEq2(st["lang"], "rust", "cpp") != nil)
+    let native = (constraints != nil && (xarStrEq2(st["lang"], "rust", "cpp")) != nil)
     let es1 = (native != nil ? xarT15OwnedArgs(es, cadr(sig), vars, (bs != nil || bs0 != nil), nil) : es)
     let e = xarT15RustCloneConstructor(x, es1, st)
     let rt = (decl != nil ? xarT15ResolveType(xarT15Subst(decl, (bs != nil || bs0 != nil)), st, 0) : xarT15ApplicationResult(e, tys, needed, st))
@@ -1421,7 +1421,7 @@ private func xarT15Lambda(_ x: Any?, _ st: Any?) -> Any? {
 /// Carry constructor and lexical expected types without letting them leak to unrelated expressions.
 private func xarT15Expr(_ x: Any?, _ want: Any?, _ st: Any?) -> Any? {
     let h = xarT15Head(x)
-    if (!pairp(x) || xarStrEq2(h, "quote", "quasiquote") != nil) {
+    if (!pairp(x) || (xarStrEq2(h, "quote", "quasiquote")) != nil) {
         return (x, xarT15Infer(x, st))
     } else if !(xarProperListP(x) != nil) {
         return (x, nil)
@@ -1443,7 +1443,7 @@ private func xarT15Expr(_ x: Any?, _ want: Any?, _ st: Any?) -> Any? {
         let inner = xarT15BindVars(vs, (xarT15Head(pt) == "values" ? pt.1 : [pt]), st)
         let (es, ty) = xarT15WalkBody(cddr(x).1, want, inner, nil)
         return ((x.0, (vs, (producer, es))), ty)
-    } else if xarStrEq2(h, "lambda", "fn") != nil {
+    } else if (xarStrEq2(h, "lambda", "fn")) != nil {
         return xarT15Lambda(x, st)
     } else if h == "progn" {
         let (es, ty) = xarT15WalkBody(x.1, want, st, nil)
@@ -1591,7 +1591,10 @@ private func xarT15WalkDef(_ f: Any?, _ st: Any?, _ aliases: Any?, _ extra: Any?
 private func xarT15FillDefaults(_ f: Any?, _ tf: Any?) -> Any? {
     let ms = xarMapList(xarImplMembers(f), { (d) in stringDowncase(xarImplMemberName(d)) })
     let sub = xarT15ZipBindings(xarT15TraitParams(tf), xarT15ImplTypes(f), [:])
-    let ds = xarFilter(xarTraitDefaults(tf), { (d) in !(xarStrInListP(xarT15BindKey(cadr(d)), ms) != nil) })
+    let ds = xarFilter(
+        xarTraitDefaults(tf),
+        { (d) in !((xarStrInListP(xarT15BindKey(cadr(d)), ms)) != nil) }
+    )
     return xarAppendFast(f, xarMapList(ds, { (d) in xarT15SubstDefault(d, sub) }))
 }
 
@@ -1639,15 +1642,15 @@ private func xarT15WalkForm(_ f: Any?, _ st: Any?) -> Any? {
         return xarT15WalkDef(f, st, [:], nil)
     } else if xarImplFormP(f) != nil {
         return xarT15WalkImpl(f, st)
-    } else if (xarStrEq2(h, "struct", "defstruct") != nil ||
-        xarStrEq2(h, "data", "deftype") != nil ||
+    } else if ((xarStrEq2(h, "struct", "defstruct")) != nil ||
+        (xarStrEq2(h, "data", "deftype")) != nil ||
         h == "type") {
         return xarT15WalkTypeDecl(f)
     } else if (xarTraitFormP(f) != nil ||
         h == "export" ||
         h == "newtype" ||
         h == "defmacro" ||
-        xarStrEq2(h, "defextern", "defvar") != nil) {
+        (xarStrEq2(h, "defextern", "defvar")) != nil) {
         return f
     } else {
         let (e, _ty) = xarT15Expr(f, nil, st)
@@ -1751,7 +1754,7 @@ private func xarT15CheckErasure(_ ks: Any?, _ st: Any?, _ seen: Any?) -> Any? {
     } else {
         let k = ks.0
         let rg = st["registry"]
-        if stringEqAt(k, 0, "trait/") != nil {
+        if (stringEqAt(k, 0, "trait/")) != nil {
             let owner = sub(k, 6, Int64(k.count))
             let tf = rg[k]
             let fs = xarTraitImplRecs(owner, st["renderer-stbl"])
@@ -2094,7 +2097,7 @@ private func xarT15GoTraitMethods(_ ms: Any?, _ env: Any?, _ stbl: Any?, _ kw: A
             stbl,
             kw,
             tpset,
-            ("\t" + xarT15GoMethodName(mraw, kw) + "(" + xarGoSigParams(params, env, stbl, kw, tpset, nil) + ") " + (hasRet != nil ? xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) : "any") + "\n", acc)
+            ("\t" + xarT15GoMethodName(mraw, kw) + "(" + xarGoSigParams(params, env, stbl, kw, tpset, nil) + ") " + ((hasRet != nil ? xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) : "any")) + "\n", acc)
         )
     }
 }
@@ -2185,7 +2188,7 @@ private func xarT15GoRenderImplMethod(_ d: Any?, _ recv: String, _ dnames: Any?,
     let reqS = xarGoRenderContractAsserts(reqs, "requires", env1, stblFn, nil)
     let pstr = xarGoFmtParams(pnames, ptypes, hasRest, nil)
     let bstr = xarGoRenderStmts(body, retMode, 1, env1, stblBody, multiRet, nil)
-    return "func (" + recv + ") " + mname + "(" + pstr + ")" + retSp + " {\n" + decS + reqS + (ens == nil ? "" : xarGoRenderContractComments(ens, "ensures", env1, stblFn, nil)) + bstr + "}\n\n"
+    return "func (" + recv + ") " + mname + "(" + pstr + ")" + retSp + " {\n" + decS + reqS + ((ens == nil ? "" : xarGoRenderContractComments(ens, "ensures", env1, stblFn, nil))) + bstr + "}\n\n"
 }
 
 /// Render all methods of a Go T15 witness struct in declaration order.
@@ -2357,13 +2360,13 @@ func xarT15GoWitnessExpr(_ meta: Any?, _ env: Any?, _ stbl: Any?, _ wrapIface: B
 /// Render a Go expression adapted to an expected Go type string (`struct{ Head ... }` for `cons`, `[]T{...}` for `list`/`vec`).
 func xarT15GoRenderTypedArg(_ arg: Any?, _ gty: String, _ env: Any?, _ stbl: Any?) -> String {
     let gc = xarStripBlkCmts(gty)
-    if (stringEqAt(gc, 0, "struct{ Head ") != nil &&
+    if ((stringEqAt(gc, 0, "struct{ Head ")) != nil &&
         pairp(arg) &&
         symbolp(arg.0) &&
         String(arg.0) == "cons" &&
         xarProperListLen(arg.1) == 2) {
         return gc + "{Head: " + xarGoRenderExpr(cadr(arg), env, stbl) + ", Tail: " + xarGoRenderExpr(cddr(arg).0, env, stbl) + "}"
-    } else if (stringEqAt(gc, 0, "[]") != nil &&
+    } else if ((stringEqAt(gc, 0, "[]")) != nil &&
         !(gc == "[]any") &&
         pairp(arg) &&
         symbolp(arg.0) &&
@@ -2464,7 +2467,7 @@ func xarT15GoRenderGeneric(_ args: Any?, _ env: Any?, _ stbl: Any?) -> String {
             return nil
         } else {
             return ((cm == nil ? nil : stbl["__go_fn_ptys_" + cm + "/" + low]) != nil ||
-                stbl["__go_fn_ptys_" + low] != nil)
+                (stbl["__go_fn_ptys_" + low]) != nil)
         }
     }())
     let wcs = ({
@@ -2472,7 +2475,7 @@ func xarT15GoRenderGeneric(_ args: Any?, _ env: Any?, _ stbl: Any?) -> String {
             return nil
         } else {
             return ((cm == nil ? nil : stbl["__go_fn_where_" + cm + "/" + low]) != nil ||
-                stbl["__go_fn_where_" + low] != nil)
+                (stbl["__go_fn_where_" + low]) != nil)
         }
     }())
     let bs = xarT15NatGenericSubst(xarT15NatNonEqWhere(wcs), dinfos, [:])
@@ -2542,7 +2545,7 @@ func xarT15GoRenderMapRead(_ hn: String, _ args: Any?, _ env: Any?, _ stbl: Any?
     let vals = xarGoRenderExprList(args, env, stbl, nil)
     let lt = ((isGet != nil && pairp(args) && symbolp(args.0) && stbl != nil) ? stbl["__go_ltype_" + xarGoEnvLookup(String(args.0), env, stbl)] : nil)
     let ltC = (stringp(lt) ? xarStripBlkCmts(lt) : "")
-    if (stringEqAt(ltC, 0, "map[") != nil && !(ltC == "map[any]any")) {
+    if ((stringEqAt(ltC, 0, "map[")) != nil && !(ltC == "map[any]any")) {
         return vals.0 + "[" + cadr(vals) + "]"
     } else {
         let helper = (isGet != nil ? "alGet" : "alMapGetOr")
@@ -2559,13 +2562,13 @@ func xarT15GoRenderMapRead(_ hn: String, _ args: Any?, _ env: Any?, _ stbl: Any?
 /// Narrow a Go tail return expression for typed pairs, typed maps, optional pointers (`*T`), slice heads, and map ops.
 func xarT15GoRenderRetHook(_ expr: Any?, _ rty: String, _ env: Any?, _ stbl: Any?) -> Any? {
     let rtyC = xarStripBlkCmts(rty)
-    if (stringEqAt(rtyC, 0, "struct{ Head ") != nil &&
+    if ((stringEqAt(rtyC, 0, "struct{ Head ")) != nil &&
         pairp(expr) &&
         symbolp(expr.0) &&
         String(expr.0) == "cons" &&
         xarProperListLen(expr.1) == 2) {
         return rtyC + "{Head: " + xarGoRenderExpr(cadr(expr), env, stbl) + ", Tail: " + xarGoRenderExpr(cddr(expr).0, env, stbl) + "}"
-    } else if (stringEqAt(rtyC, 0, "map[") != nil &&
+    } else if ((stringEqAt(rtyC, 0, "map[")) != nil &&
         !(rtyC == "map[any]any") &&
         pairp(expr) &&
         symbolp(expr.0) &&
@@ -2585,7 +2588,7 @@ func xarT15GoRenderRetHook(_ expr: Any?, _ rty: String, _ env: Any?, _ stbl: Any
         } else {
             return nil
         }
-    } else if (stringEqAt(rtyC, 0, "*") != nil &&
+    } else if ((stringEqAt(rtyC, 0, "*")) != nil &&
         pairp(expr) &&
         symbolp(expr.0) &&
         String(expr.0) == "car" &&
@@ -2594,7 +2597,7 @@ func xarT15GoRenderRetHook(_ expr: Any?, _ rty: String, _ env: Any?, _ stbl: Any
         stbl != nil &&
         ({
             let lt = stbl["__go_ltype_" + xarGoEnvLookup(String(cadr(expr)), env, stbl)]
-            return (stringp(lt) && stringEqAt(lt, 0, "[]") != nil)
+            return (stringp(lt) && (stringEqAt(lt, 0, "[]")) != nil)
         }()) != nil) {
         return "alSliceHeadOpt(" + xarGoRenderExpr(cadr(expr), env, stbl) + ")"
     } else if (Int64(rtyC.count) > 0 &&
@@ -2603,20 +2606,20 @@ func xarT15GoRenderRetHook(_ expr: Any?, _ rty: String, _ env: Any?, _ stbl: Any
         symbolp(expr.0) &&
         ({
             let hn = String(expr.0)
-            return (xarStrEq2(hn, "get", "map-get") != nil ||
-                xarStrEq2(hn, "get-or", "map-get-or") != nil ||
-                xarStrEq2(hn, "put", "map-put") != nil ||
-                xarStrEq2(hn, "del", "map-del") != nil ||
-                (stringEqAt(rtyC, 0, "*") != nil && (hn == "at" || hn == "byte" || hn == "char-code-at")))
+            return ((xarStrEq2(hn, "get", "map-get")) != nil ||
+                (xarStrEq2(hn, "get-or", "map-get-or")) != nil ||
+                (xarStrEq2(hn, "put", "map-put")) != nil ||
+                (xarStrEq2(hn, "del", "map-del")) != nil ||
+                ((stringEqAt(rtyC, 0, "*")) != nil && (hn == "at" || hn == "byte" || hn == "char-code-at")))
         }()) != nil) {
         let s = xarGoRenderExpr(expr, env, stbl)
-        if (stringEqAt(s, 0, "alNarrow[") != nil ||
-            stringEqAt(s, 0, "alTypedGetOr(") != nil ||
-            (!(stringEqAt(s, 0, "alGet(") != nil) &&
-                !(stringEqAt(s, 0, "alMapGetOr(") != nil) &&
-                !(stringEqAt(s, 0, "alPut(") != nil) &&
-                !(stringEqAt(s, 0, "alDel(") != nil) &&
-                !(stringEqAt(s, 0, "alAt(") != nil))) {
+        if ((stringEqAt(s, 0, "alNarrow[")) != nil ||
+            (stringEqAt(s, 0, "alTypedGetOr(")) != nil ||
+            (!((stringEqAt(s, 0, "alGet(")) != nil) &&
+                !((stringEqAt(s, 0, "alMapGetOr(")) != nil) &&
+                !((stringEqAt(s, 0, "alPut(")) != nil) &&
+                !((stringEqAt(s, 0, "alDel(")) != nil) &&
+                !((stringEqAt(s, 0, "alAt(")) != nil))) {
             return s
         } else {
             return "alNarrow[" + rtyC + "](" + s + ")"
@@ -2649,8 +2652,8 @@ func xarT15GoPairFieldAccess(_ hn: String, _ arg: Any?, _ env: Any?, _ stbl: Any
     if (symbolp(arg) && stbl != nil) {
         let vnm = xarGoEnvLookup(String(arg), env, stbl)
         let lt = stbl["__go_ltype_" + vnm]
-        if (stringp(lt) && stringEqAt(lt, 0, "struct{ Head ") != nil) {
-            return vnm + (hn == "car" ? ".Head" : ".Tail")
+        if (stringp(lt) && (stringEqAt(lt, 0, "struct{ Head ")) != nil) {
+            return vnm + ((hn == "car" ? ".Head" : ".Tail"))
         } else {
             return nil
         }
@@ -2685,7 +2688,7 @@ private func xarT15ErlFmtConstraint(_ c: Any?, _ env: Any?, _ stbl: Any?, _ tpse
     if (pairp(c) && c.0 == "=" && pairp(c.1) && pairp(cddr(c))) {
         let lhs = cadr(c)
         let rhs = nth(2, c)
-        return (pairp(lhs) ? xarPascalIdent(String(lhs.0), [:]) + "(" + stringJoin(xarMapList(lhs.1, { (x) in xarErlRenderType(x, env, stbl, tpset) }), ", ") + ")" : xarErlRenderType(lhs, env, stbl, tpset)) + " = " + xarErlRenderType(rhs, env, stbl, tpset)
+        return ((pairp(lhs) ? xarPascalIdent(String(lhs.0), [:]) + "(" + stringJoin(xarMapList(lhs.1, { (x) in xarErlRenderType(x, env, stbl, tpset) }), ", ") + ")" : xarErlRenderType(lhs, env, stbl, tpset))) + " = " + xarErlRenderType(rhs, env, stbl, tpset)
     } else {
         return xarPascalIdent(String(c.0), [:]) + "(" + stringJoin(xarMapList(c.1, { (x) in xarErlRenderType(x, env, stbl, tpset) }), ", ") + ")"
     }
@@ -2698,7 +2701,7 @@ func xarT15ErlRenderTrait(_ f: Any?, _ env: Any?, _ stbl: Any?, _ doc: Any?, _ a
     let cm = xarErlEnvCurmod(env)
     let tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
     let tbase = stbl["__trait_pascal_" + tkey, default: xarKeyBase(tkey)]
-    let tname = ((cm != nil && !(xarErlIsSingleModP(cm, stbl) != nil)) ? xarErlModAtom(cm, kw) + "__" + tbase : tbase)
+    let tname = ((cm != nil && !((xarErlIsSingleModP(cm, stbl)) != nil)) ? xarErlModAtom(cm, kw) + "__" + tbase : tbase)
     let tps = xarMapList(xarT15TraitParams(f), { (p) in stringDowncase(String(p)) })
     let `as` = xarMapList(xarT15NatTraitAssocNames(f), { (a) in stringDowncase(String(a)) })
     let tvs = xarMapList(tps, xarErlTvarName)
@@ -2761,7 +2764,7 @@ func xarT15ErlRenderImpl(_ f: Any?, _ env: Any?, _ stbl: Any?, _ doc: Any?, _ an
     let tkey = xarResolveTraitKeyRaw(String(trait), cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
     let tmod = xarKeyMod(tkey)
     let tbase = stbl["__trait_pascal_" + tkey, default: xarKeyBase(tkey)]
-    let tname = ((tmod != nil && !(xarErlIsSingleModP(tmod, stbl) != nil)) ? xarErlModAtom(tmod, kw) + "__" + tbase : tbase)
+    let tname = ((tmod != nil && !((xarErlIsSingleModP(tmod, stbl)) != nil)) ? xarErlModAtom(tmod, kw) + "__" + tbase : tbase)
     let ann = (annotate != nil ? xarErlAnnotateLine(f) : "")
     let mems = xarT15ErlImplRenamedMembers(f, kw, stbl)
     let ivars = xarT15NatImplConsVars(f)
@@ -2905,7 +2908,7 @@ func xarT15ErlRecordTvarUsedP(_ tp: Any?, _ ty: Any?) -> Bool {
 private func xarT15ErlAnyFieldUsesP(_ tp: Any?, _ fs: Any?) -> Bool {
     if !pairp(fs) {
         return nil
-    } else if xarErlTvarUsedP(tp, xarT15RecordFieldType(fs.0)) != nil {
+    } else if (xarErlTvarUsedP(tp, xarT15RecordFieldType(fs.0))) != nil {
         return true
     } else {
         return xarT15ErlAnyFieldUsesP(tp, fs.1)
@@ -3139,7 +3142,7 @@ private func xarT15CppImplMemberDef(_ d: Any?, _ tplHdr: String, _ specTy: Strin
     let pstr = xarCppFmtParamsDef(pnames, ptypes, params, hasRest, usedSyms, nil)
     let bstr = xarCppRenderStmts(body, retMode, 1, env1, stblBody, multiRet, nil)
     let hdrPfx = (isParam ? tplHdr : "")
-    return hdrPfx + "[[nodiscard]] inline " + retAnn + " " + specTy + "::" + mnm + "(" + pstr + ") {\n" + decS + reqS + (ens == nil ? "" : xarCppRenderContractComments(ens, "ensures", env1, stblFn, nil)) + bstr + "}\n\n"
+    return hdrPfx + "[[nodiscard]] inline " + retAnn + " " + specTy + "::" + mnm + "(" + pstr + ") {\n" + decS + reqS + ((ens == nil ? "" : xarCppRenderContractComments(ens, "ensures", env1, stblFn, nil))) + bstr + "}\n\n"
 }
 
 /// Render the Pass-2 out-of-line static method definitions for a C++20 Wave-T15 impl specialization.
@@ -3232,7 +3235,7 @@ func xarT15CppGenericTargs(_ hn: String, _ rtyRes: String, _ env: Any?, _ stbl: 
             let vset = xarTparamStrsToSet(vtps, [:])
             let bs = xarT15CppMatchRetTy(retAst, rtyRes, vset, [:])
             let resolved = xarMapList(vtps, { (v) in bs[v] })
-            if xarAllP(resolved, { (x) in (stringp(x) && Int64(x.count) > 0) }) != nil {
+            if (xarAllP(resolved, { (x) in (stringp(x) && Int64(x.count) > 0) })) != nil {
                 return "<" + stringJoin(resolved, ", ") + ">"
             } else {
                 return nil
@@ -3389,7 +3392,7 @@ func xarT15SkRecordFieldFor(_ mExpr: Any?, _ kExpr: Any?, _ env: Any?, _ stbl: A
         kExpr.0 == "quote" &&
         pairp(kExpr.1) &&
         symbolp(cadr(kExpr)) &&
-        stringEqAt(String(cadr(kExpr)), 0, ":") != nil) {
+        (stringEqAt(String(cadr(kExpr)), 0, ":")) != nil) {
         return nil
     } else {
         let mty0 = xarT15Infer(mExpr, stbl)
@@ -3473,7 +3476,7 @@ private func xarT15SkMethodModPfx(_ method: Any?, _ lang: String, _ env: Any?, _
             if (cm != nil && cm == mlow) {
                 return ""
             } else {
-                return (lang == "swift" ? xarSwModNs(mlow, kw) : xarKtModNs(mlow, kw)) + "."
+                return ((lang == "swift" ? xarSwModNs(mlow, kw) : xarKtModNs(mlow, kw))) + "."
             }
         }
     }
@@ -3624,8 +3627,8 @@ func xarT15SwRenderProjection(_ ty: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?,
         let owner = xarT15ProjectionTrait(ty, stbl)
         let okey = (owner == nil ? "" : stringDowncase(String(owner)))
         let wlist = (stbl == nil ? nil : stbl["__sw_t15_wlist"])
-        let hit = (xarT15SwMatchWitness(wlist, okey, ty.1, true) != nil ||
-            xarT15SwMatchWitness(wlist, okey, ty.1, nil) != nil)
+        let hit = ((xarT15SwMatchWitness(wlist, okey, ty.1, true)) != nil ||
+            (xarT15SwMatchWitness(wlist, okey, ty.1, nil)) != nil)
         if hit != nil {
             return hit + "." + apas
         } else {
@@ -4524,7 +4527,7 @@ private func xarT15PjtrRustAssocDecls(_ assocs: Any?, _ env: Any?, _ stbl: Any?,
         let a = assocs.0
         let aname = xarPascalIdent(stringDowncase(String(cadr(a))), kw)
         let bnds = xarMapList(cddr(a), { (b) in xarTraitPascalIn(String(b), env, stbl, kw, "rust") })
-        let line = "    type " + aname + (bnds == nil ? "" : ": " + stringJoin(bnds, " + ")) + ";\n"
+        let line = "    type " + aname + ((bnds == nil ? "" : ": " + stringJoin(bnds, " + "))) + ";\n"
         return xarT15PjtrRustAssocDecls(assocs.1, env, stbl, kw, (line, acc))
     }
 }
@@ -4558,7 +4561,7 @@ func xarT15PjtrTrait(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: String) -> St
         let supS = xarMapList(sups, { (s) in xarT15PjtrRenderSuperApp(s, env, stblTp, kw, "py") })
         let proto = "Protocol[" + stringJoin(allTvs, ", ") + "]"
         let bases = stringJoin(xarAppendFast(supS, [proto]), ", ")
-        return "# " + note + "\nclass " + tname + "(" + bases + "):\n" + (Int64(body.count) == 0 ? "    pass\n" : body) + "\n"
+        return "# " + note + "\nclass " + tname + "(" + bases + "):\n" + ((Int64(body.count) == 0 ? "    pass\n" : body)) + "\n"
     } else if lang == "js" {
         let supLines = bytesConcat(
             xarMapList(
@@ -4570,7 +4573,7 @@ func xarT15PjtrTrait(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: String) -> St
                 }
             )
         )
-        return "/**\n * " + note + "\n" + (allTvs == nil ? "" : " * @template " + stringJoin(allTvs, ", ") + "\n") + " * @typedef {Object} " + tname + "\n" + supLines + body + " */\n\n"
+        return "/**\n * " + note + "\n" + ((allTvs == nil ? "" : " * @template " + stringJoin(allTvs, ", ") + "\n")) + " * @typedef {Object} " + tname + "\n" + supLines + body + " */\n\n"
     } else if lang == "ts" {
         let uniqSups = xarT15PjtrTsDistinctSupers(sups, [:], nil)
         let extS = ({
@@ -4673,11 +4676,11 @@ func xarT15PjtrImpl(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: String) -> Str
     let cnote = ((tvars != nil && xarAnyBoundsP(bounds) != nil) ? " requires " + xarBoundsNoteIn(tvars, bounds, env, stbl, kw, lang, nil) : "")
     if lang == "py" {
         let bodies = xarRenderImplBodies(renamed, env, stbl, "py", nil)
-        let hdr = (tvars == nil ? "class " + label + (hasTrait != nil ? "(" + tname + "[" + targsS + "])" : "") + ":\n" : "class " + label + xarPyTgen(tvars, bounds, env, stbl, kw, nil) + ":\n")
-        return bodies + "# " + note + cnote + "\n" + hdr + (tbl == nil ? "    pass\n" : xarImplPyBinds(tbl, nil)) + "\n"
+        let hdr = (tvars == nil ? "class " + label + ((hasTrait != nil ? "(" + tname + "[" + targsS + "])" : "")) + ":\n" : "class " + label + xarPyTgen(tvars, bounds, env, stbl, kw, nil) + ":\n")
+        return bodies + "# " + note + cnote + "\n" + hdr + ((tbl == nil ? "    pass\n" : xarImplPyBinds(tbl, nil))) + "\n"
     } else if lang == "js" {
         let bodies = xarRenderImplBodies(renamed, env, stbl, "js", nil)
-        let obj = "Object.freeze({" + (tbl == nil ? "" : " " + xarImplObjEntries(tbl, nil) + " ") + "})"
+        let obj = "Object.freeze({" + ((tbl == nil ? "" : " " + xarImplObjEntries(tbl, nil) + " ")) + "})"
         if tvars == nil {
             return bodies + "/** " + note + " @type {" + tname + "<" + xarSanitizeComment(targsS, true) + ">} */\n" + "const " + label + " = " + obj + ";\n\n"
         } else {
@@ -4776,7 +4779,7 @@ private func xarT15PjtrDedupAdd(_ xs: Any?, _ acc: Any?) -> Any? {
     if !pairp(xs) {
         return acc
     } else {
-        return xarT15PjtrDedupAdd(xs.1, (xarStrInListP(xs.0, acc) != nil ? acc : xarAppendFast(acc, [xs.0])))
+        return xarT15PjtrDedupAdd(xs.1, ((xarStrInListP(xs.0, acc)) != nil ? acc : xarAppendFast(acc, [xs.0])))
     }
 }
 
@@ -4859,7 +4862,7 @@ private func xarT15PjtrRustWhere(_ trCs: Any?, _ eqCs: Any?, _ env: Any?, _ stbl
         let eqBinds = (tf == nil ? nil : xarT15PjtrRustEqBinds(xarT15Assocs(tf), cargs, eqCs, env, stbl, kw, nil))
         let targs = xarAppendFast(restTys, eqBinds)
         let tapp = (targs == nil ? tname : tname + "<" + stringJoin(targs, ", ") + ">")
-        let pred = a0 + ": " + tapp + (isTv != nil ? " + Clone" : "")
+        let pred = a0 + ": " + tapp + ((isTv != nil ? " + Clone" : ""))
         return xarT15PjtrRustWhere(trCs.1, eqCs, env, stbl, kw, tpset, (pred, acc))
     }
 }
@@ -5052,7 +5055,7 @@ private func xarT15PjtrSeedRustLoop(_ forms: Any?, _ scope: String, _ stbl: Any?
             if (hn == "module" && pairp(f.1) && symbolp(cadr(f))) {
                 let ns = (scope == "" ? stringDowncase(String(cadr(f))) : scope + "/" + stringDowncase(String(cadr(f))))
                 return xarT15PjtrSeedRustLoop(cddr(f), ns, stbl)
-            } else if ((xarStrEq2(hn, "def", "def-") != nil || xarStrEq2(hn, "defun", "defun-local") != nil) &&
+            } else if (((xarStrEq2(hn, "def", "def-")) != nil || (xarStrEq2(hn, "defun", "defun-local")) != nil) &&
                 pairp(cddr(f)) &&
                 xarFnHdrP(cadr(f)) != nil &&
                 xarT15Where(cadr(f)) != nil) {
@@ -5096,7 +5099,7 @@ private func xarT15PjtrSeedTsLoop(_ forms: Any?, _ scope: String, _ stbl: Any?) 
             if (hn == "module" && pairp(f.1) && symbolp(cadr(f))) {
                 let ns = (scope == "" ? stringDowncase(String(cadr(f))) : scope + "/" + stringDowncase(String(cadr(f))))
                 return xarT15PjtrSeedTsLoop(cddr(f), ns, stbl)
-            } else if ((xarStrEq2(hn, "def", "def-") != nil || xarStrEq2(hn, "defun", "defun-local") != nil) &&
+            } else if (((xarStrEq2(hn, "def", "def-")) != nil || (xarStrEq2(hn, "defun", "defun-local")) != nil) &&
                 pairp(cddr(f)) &&
                 xarFnHdrP(cadr(f)) != nil) {
                 let hdr = cadr(f)
@@ -5205,7 +5208,7 @@ func xarT15PjtrLambdaTys(_ stbl: Any?, _ params: Any?, _ lang: String) -> Any? {
 /// Match a row-polymorphic function return against an actual argument sharing the same row variable.
 private func xarT15PjtrRowRet(_ rty: Any?, _ formalPs: Any?, _ actualArgs: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     let rinfo = xarT15PjtrRecInfo(rty, env, stbl)
-    if (rinfo != nil && nth(2, rinfo) != nil) {
+    if (rinfo != nil && (nth(2, rinfo)) != nil) {
         let rv = stringDowncase(String(nth(2, rinfo)))
         return xarT15PjtrRowRetLoop(formalPs, actualArgs, rv, rty, env, stbl)
     } else {
@@ -5219,9 +5222,9 @@ private func xarT15PjtrRowRetLoop(_ fps: Any?, _ args: Any?, _ rv: String, _ fal
         return fallback
     } else {
         let pinfo = xarT15PjtrRecInfo(fps.0, env, stbl)
-        if (pinfo != nil && nth(2, pinfo) != nil && stringDowncase(String(nth(2, pinfo))) == rv) {
+        if (pinfo != nil && (nth(2, pinfo)) != nil && stringDowncase(String(nth(2, pinfo))) == rv) {
             let aty = xarT15PjtrInferTy(args.0, env, stbl)
-            if (aty != nil && xarT15PjtrRecInfo(aty, env, stbl) != nil) {
+            if (aty != nil && (xarT15PjtrRecInfo(aty, env, stbl)) != nil) {
                 return aty
             } else {
                 return fallback
@@ -5242,10 +5245,10 @@ private func xarT15PjtrInferTy(_ e: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         let args = e.1
         if hn == "__xar_t15_call" {
             return nth(5, cadr(e))
-        } else if ((xarStrEq2(hn, "put", "map-put") != nil || xarStrEq2(hn, "del", "map-del") != nil) &&
+        } else if (((xarStrEq2(hn, "put", "map-put")) != nil || (xarStrEq2(hn, "del", "map-del")) != nil) &&
             pairp(args)) {
             return xarT15PjtrInferTy(args.0, env, stbl)
-        } else if (xarStrEq2(hn, "get", "map-get") != nil && pairp(args) && pairp(args.1)) {
+        } else if ((xarStrEq2(hn, "get", "map-get")) != nil && pairp(args) && pairp(args.1)) {
             let mty = xarT15PjtrInferTy(args.0, env, stbl)
             let info = (mty != nil ? xarT15PjtrRecInfo(mty, env, stbl) : nil)
             let k = cadr(args)
@@ -5260,15 +5263,15 @@ private func xarT15PjtrInferTy(_ e: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
                 return nil
             }
         } else if (hn == "if" && pairp(args) && pairp(args.1)) {
-            return (xarT15PjtrInferTy(cadr(args), env, stbl) != nil ||
+            return ((xarT15PjtrInferTy(cadr(args), env, stbl)) != nil ||
                 (pairp(cddr(args)) ? xarT15PjtrInferTy(cddr(args).0, env, stbl) : nil) != nil)
         } else if (hn == "progn" && pairp(args)) {
             return xarT15PjtrInferTy(xarListLast(args), env, stbl)
         } else {
             let cm = (env == nil ? nil : xarEnvCurmod(env))
             let k1 = (cm == nil ? hn : cm + "/" + hn)
-            let rt = (stbl["__t15_fn_ret_" + k1] != nil || stbl["__t15_fn_ret_" + hn] != nil)
-            let ps = (stbl["__t15_fn_ps_" + k1] != nil || stbl["__t15_fn_ps_" + hn] != nil)
+            let rt = ((stbl["__t15_fn_ret_" + k1]) != nil || (stbl["__t15_fn_ret_" + hn]) != nil)
+            let ps = ((stbl["__t15_fn_ps_" + k1]) != nil || (stbl["__t15_fn_ps_" + hn]) != nil)
             if rt != nil {
                 return xarT15PjtrRowRet(rt, ps, args, env, stbl)
             } else {
@@ -5332,7 +5335,7 @@ private func xarT15PjtrTsGetSpec(_ args: Any?, _ env: Any?, _ stbl: Any?) -> Any
             karg.0 == "quote" &&
             pairp(karg.1) &&
             symbolp(cadr(karg)) &&
-            stringEqAt(String(cadr(karg)), 0, ":") != nil) {
+            (stringEqAt(String(cadr(karg)), 0, ":")) != nil) {
             return nil
         } else {
             let mty = xarT15PjtrInferTy(args.0, env, stbl)
@@ -5352,7 +5355,7 @@ private func xarT15PjtrTsGetSpec(_ args: Any?, _ env: Any?, _ stbl: Any?) -> Any
                 let opt = xarT15RecordOptionalP(fld)
                 let isNull = (opt != nil || xarTyOptP(fty) != nil)
                 let rt0 = xarRenderTypeIn(fty, "ts", kw, env, stbl)
-                let retTs = ((opt != nil && !(xarTyOptP(fty) != nil)) ? ((xarStrContainsP(rt0, "=>") != nil && !(xarParenWrappedP(rt0) != nil)) ? "(" + rt0 + ") | null" : rt0 + " | null") : rt0)
+                let retTs = ((opt != nil && !(xarTyOptP(fty) != nil)) ? (((xarStrContainsP(rt0, "=>")) != nil && !(xarParenWrappedP(rt0) != nil)) ? "(" + rt0 + ") | null" : rt0 + " | null") : rt0)
                 let inMod = xarEnvCurmod(env) != nil
                 let recTs = ((symbolp(mty) && !(inMod != nil)) ? xarRenderTypeIn(mty, "ts", kw, env, stbl) : xarT15RenderRecord(mty, "ts", kw, env, stbl, nil))
                 let tpset = xarEffTpset(nil, stbl)
@@ -5372,11 +5375,11 @@ func xarT15PjtrRenderCarcdr(_ hn: String, _ arg: Any?, _ env: Any?, _ stbl: Any?
     let ty = xarInferArgTy(arg, stbl)
     let isPair = (pairp(ty) && symbolp(ty.0) && stringDowncase(String(ty.0)) == "pair")
     if (isPair != nil && lang == "rust") {
-        return xarWrapRecv(e) + (hn == "car" ? ".0" : ".1")
+        return xarWrapRecv(e) + ((hn == "car" ? ".0" : ".1"))
     } else if isPair != nil {
-        return xarWrapRecv(e) + (hn == "car" ? "[0]" : "[1]")
+        return xarWrapRecv(e) + ((hn == "car" ? "[0]" : "[1]"))
     } else {
-        return (hn == "car" ? "head(" : "tail(") + e + ")"
+        return ((hn == "car" ? "head(" : "tail(")) + e + ")"
     }
 }
 
@@ -5396,7 +5399,7 @@ func xarT15PjtrRenderGet(_ args: Any?, _ env: Any?, _ stbl: Any?, _ lang: String
         } else {
             return spec[1] + "(" + mstr + ")"
         }
-    } else if xarStrEq2(lang, "js", "ts") != nil {
+    } else if (xarStrEq2(lang, "js", "ts")) != nil {
         return "(" + xarWrapRecv(xarRenderExpr(args.0, env, stbl, lang)) + ".get(" + xarRenderExpr(cadr(args), env, stbl, lang) + ") ?? null)"
     } else {
         return xarWrapRecv(xarRenderExpr(args.0, env, stbl, lang)) + ".get(" + xarRenderExpr(cadr(args), env, stbl, lang) + ")"
@@ -5466,9 +5469,9 @@ private func xarT15PjtrTsCollectExpr(_ e: Any?, _ env: Any?, _ stbl: Any?, _ see
     } else {
         let hn = stringDowncase(String(e.0))
         let args = e.1
-        if xarStrEq2(hn, "quote", "quasiquote") != nil {
+        if (xarStrEq2(hn, "quote", "quasiquote")) != nil {
             return (seen, acc)
-        } else if (xarStrEq2(hn, "get", "map-get") != nil && xarProperListLen(args) == 2) {
+        } else if ((xarStrEq2(hn, "get", "map-get")) != nil && xarProperListLen(args) == 2) {
             let spec = xarT15PjtrTsGetSpec(args, env, stbl)
             let add = (spec != nil && !(spec[0] != nil) && !(seen.index(forKey: spec[1]) != nil))
             let s1 = (add != nil ? seen.merging([spec[1]: true]) { _, new in new } : seen)
@@ -5477,16 +5480,16 @@ private func xarT15PjtrTsCollectExpr(_ e: Any?, _ env: Any?, _ stbl: Any?, _ see
         } else if ((hn == "let" || hn == "let*" || hn == "par-let") && pairp(args)) {
             let (st2, s1, a1) = xarT15PjtrTsCollectLet(args.0, hn == "let*", env, stbl, stbl, seen, acc)
             return xarT15PjtrTsCollectList(args.1, env, st2, s1, a1)
-        } else if (xarStrEq2(hn, "bind", "mv-let") != nil && pairp(args) && pairp(args.1)) {
+        } else if ((xarStrEq2(hn, "bind", "mv-let")) != nil && pairp(args) && pairp(args.1)) {
             let (s1, a1) = xarT15PjtrTsCollectExpr(cadr(args), env, stbl, seen, acc)
             let st2 = xarT15PjtrMvletTys(stbl, args.0, cadr(args), "ts")
             return xarT15PjtrTsCollectList(cddr(args), env, st2, s1, a1)
-        } else if (xarStrEq2(hn, "lambda", "fn") != nil && pairp(args)) {
+        } else if ((xarStrEq2(hn, "lambda", "fn")) != nil && pairp(args)) {
             let st2 = xarT15PjtrLambdaTys(stbl, args.0, "ts")
             return xarT15PjtrTsCollectList(args.1, env, st2, seen, acc)
         } else if hn == "cond" {
             return xarT15PjtrTsCollectClauses(args, true, env, stbl, seen, acc)
-        } else if (xarStrEq2(hn, "case", "match") != nil && pairp(args)) {
+        } else if ((xarStrEq2(hn, "case", "match")) != nil && pairp(args)) {
             let (s1, a1) = xarT15PjtrTsCollectExpr(args.0, env, stbl, seen, acc)
             return xarT15PjtrTsCollectClauses(args.1, nil, env, stbl, s1, a1)
         } else if hn == "__xar_t15_call" {
@@ -5524,16 +5527,16 @@ private func xarT15PjtrTsCollectForms(_ forms: Any?, _ env: Any?, _ stbl: Any?, 
                 let nmod = (cm == nil ? nm : cm + "/" + nm)
                 let menv = xarEnvWithMod(env, nmod, xarEnvAliases(env), xarEnvUnqual(env))
                 return xarT15PjtrTsCollectForms(cddr(f), menv, stbl, seen, acc)
-            } else if ((xarStrEq2(hn, "def", "def-") != nil || xarStrEq2(hn, "defun", "defun-local") != nil) &&
+            } else if (((xarStrEq2(hn, "def", "def-")) != nil || (xarStrEq2(hn, "defun", "defun-local")) != nil) &&
                 pairp(cddr(f)) &&
                 xarFnHdrP(cadr(f)) != nil) {
                 return xarT15PjtrTsCollectDef(f, env, stbl, seen, acc)
             } else if xarImplFormP(f) != nil {
                 return xarT15PjtrTsCollectForms(xarImplMembers(f), env, stbl, seen, acc)
             } else if (xarTraitFormP(f) != nil ||
-                xarStrEq2(hn, "struct", "defstruct") != nil ||
-                xarStrEq2(hn, "data", "type") != nil ||
-                xarStrEq2(hn, "import", "export") != nil) {
+                (xarStrEq2(hn, "struct", "defstruct")) != nil ||
+                (xarStrEq2(hn, "data", "type")) != nil ||
+                (xarStrEq2(hn, "import", "export")) != nil) {
                 return (seen, acc)
             } else {
                 return xarT15PjtrTsCollectExpr(f, env, stbl, seen, acc)
@@ -5598,13 +5601,13 @@ private func xarT15PjtrSplitCsv(_ s: String, _ i: Int64, _ n: Int64, _ st: Int64
 private func xarT15PjtrPreludePy(_ body: String) -> String {
     let tvs = xarT15PjtrPyProtoTvarsLoop(body, 0, nil)
     let hasRec = xarStrContainsP(body, "Annotated[dict[")
-    let hasT15 = (tvs != nil || hasRec != nil || xarStrContainsP(body, "__xar_w0") != nil)
+    let hasT15 = (tvs != nil || hasRec != nil || (xarStrContainsP(body, "__xar_w0")) != nil)
     let tvS = (tvs == nil ? "" : "from typing import TypeVar\n" + bytesConcat(xarMapList(tvs, { (v) in v + " = TypeVar(\"" + v + "\")\n" })))
     let annS = (hasRec != nil ? "from typing import Annotated, Any\n" : "")
     let mput = ({
         if (hasRec != nil &&
-            xarStrContainsP(body, "map_put(") != nil &&
-            !(xarStrContainsP(body, "def map_put(") != nil)) {
+            (xarStrContainsP(body, "map_put(")) != nil &&
+            !((xarStrContainsP(body, "def map_put(")) != nil)) {
             return "def map_put(m, k, v): return {**m, k: v}\n"
         } else {
             return ""
@@ -5612,8 +5615,8 @@ private func xarT15PjtrPreludePy(_ body: String) -> String {
     }())
     let mdel = ({
         if (hasRec != nil &&
-            xarStrContainsP(body, "map_del(") != nil &&
-            !(xarStrContainsP(body, "def map_del(") != nil)) {
+            (xarStrContainsP(body, "map_del(")) != nil &&
+            !((xarStrContainsP(body, "def map_del(")) != nil)) {
             return "def map_del(m, k): return {kk: vv for kk, vv in m.items() if kk != k}\n"
         } else {
             return ""
@@ -5621,8 +5624,8 @@ private func xarT15PjtrPreludePy(_ body: String) -> String {
     }())
     let consS = ({
         if (hasT15 != nil &&
-            xarStrContainsP(body, "cons(") != nil &&
-            !(xarStrContainsP(body, "def cons(") != nil)) {
+            (xarStrContainsP(body, "cons(")) != nil &&
+            !((xarStrContainsP(body, "def cons(")) != nil)) {
             return "def cons(a, b): return (a, b)\n"
         } else {
             return ""
@@ -5633,20 +5636,20 @@ private func xarT15PjtrPreludePy(_ body: String) -> String {
 
 /// Emit TS `AlRecord<T>` alias and JS/TS T15 record/pair helpers only when referenced.
 private func xarT15PjtrPreludeJsts(_ body: String, _ isTs: Bool) -> String {
-    let hasAlrec = (isTs && xarStrContainsP(body, "AlRecord<") != nil)
+    let hasAlrec = (isTs && (xarStrContainsP(body, "AlRecord<")) != nil)
     let hasRec = (hasAlrec != nil ||
-        (isTs && xarStrContainsP(body, "ReadonlyMap<unknown, unknown>") != nil) ||
-        (!isTs && xarStrContainsP(body, "Map<symbol, *>") != nil))
+        (isTs && (xarStrContainsP(body, "ReadonlyMap<unknown, unknown>")) != nil) ||
+        (!isTs && (xarStrContainsP(body, "Map<symbol, *>")) != nil))
     let hasT15 = (hasRec != nil ||
-        xarStrContainsP(body, "__xar_w0") != nil ||
-        xarStrContainsP(body, "Object.freeze({") != nil ||
-        xarStrContainsP(body, "export const ") != nil)
+        (xarStrContainsP(body, "__xar_w0")) != nil ||
+        (xarStrContainsP(body, "Object.freeze({")) != nil ||
+        (xarStrContainsP(body, "export const ")) != nil)
     let alrecS = (hasAlrec != nil ? "type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;\n" : "")
     let a = (isTs ? ": any" : "")
     let mput = ({
         if (hasRec != nil &&
-            xarStrContainsP(body, "mapPut(") != nil &&
-            !(xarStrContainsP(body, "function mapPut(") != nil)) {
+            (xarStrContainsP(body, "mapPut(")) != nil &&
+            !((xarStrContainsP(body, "function mapPut(")) != nil)) {
             return "function mapPut(m" + a + ", k" + a + ", v" + a + ")" + a + " { const out = new Map(m); out.set(k, v); return out; }\n"
         } else {
             return ""
@@ -5654,8 +5657,8 @@ private func xarT15PjtrPreludeJsts(_ body: String, _ isTs: Bool) -> String {
     }())
     let mdel = ({
         if (hasRec != nil &&
-            xarStrContainsP(body, "mapDel(") != nil &&
-            !(xarStrContainsP(body, "function mapDel(") != nil)) {
+            (xarStrContainsP(body, "mapDel(")) != nil &&
+            !((xarStrContainsP(body, "function mapDel(")) != nil)) {
             return "function mapDel(m" + a + ", k" + a + ")" + a + " { const out = new Map(m); out.delete(k); return out; }\n"
         } else {
             return ""
@@ -5663,8 +5666,8 @@ private func xarT15PjtrPreludeJsts(_ body: String, _ isTs: Bool) -> String {
     }())
     let consS = ({
         if (hasT15 != nil &&
-            xarStrContainsP(body, "cons(") != nil &&
-            !(xarStrContainsP(body, "function cons") != nil)) {
+            (xarStrContainsP(body, "cons(")) != nil &&
+            !((xarStrContainsP(body, "function cons")) != nil)) {
             if isTs {
                 return "function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }\n"
             } else {
@@ -5679,13 +5682,13 @@ private func xarT15PjtrPreludeJsts(_ body: String, _ isTs: Bool) -> String {
 
 /// Emit Rust T15 `cons` and `concat` helpers only when T15 traits/impls reference them.
 private func xarT15PjtrPreludeRust(_ body: String) -> String {
-    let hasT15 = (xarStrContainsP(body, " where ") != nil ||
-        xarStrContainsP(body, "> for ") != nil ||
-        xarStrContainsP(body, ">::") != nil)
+    let hasT15 = ((xarStrContainsP(body, " where ")) != nil ||
+        (xarStrContainsP(body, "> for ")) != nil ||
+        (xarStrContainsP(body, ">::")) != nil)
     let consS = ({
         if (hasT15 != nil &&
-            xarStrContainsP(body, "cons(") != nil &&
-            !(xarStrContainsP(body, "fn cons") != nil)) {
+            (xarStrContainsP(body, "cons(")) != nil &&
+            !((xarStrContainsP(body, "fn cons")) != nil)) {
             return "fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }\n"
         } else {
             return ""
@@ -5693,8 +5696,8 @@ private func xarT15PjtrPreludeRust(_ body: String) -> String {
     }())
     let catS = ({
         if (hasT15 != nil &&
-            xarStrContainsP(body, "concat(") != nil &&
-            !(xarStrContainsP(body, "fn concat") != nil)) {
+            (xarStrContainsP(body, "concat(")) != nil &&
+            !((xarStrContainsP(body, "fn concat")) != nil)) {
             return "fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!(\"{}{}\", a.as_ref(), b.as_ref()) }\n"
         } else {
             return ""

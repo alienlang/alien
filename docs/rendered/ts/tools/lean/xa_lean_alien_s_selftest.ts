@@ -1,5 +1,5 @@
 // [Alien pure view (ts) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=2
+// effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -510,14 +510,57 @@ function xalAsStCliCheck(asDir: string, src: string): boolean {
   const exBad = (al_truthy(genOk) ? xalAsExecSelf(append(base, ["--check"])) : [0n, "", ""]);
   const exM = xalAsExecSelf(["--alien-s", "--file", srcPath, "--module", "Foo.end"]);
   const exP = xalAsExecSelf(["--alien-s", "--file", srcPath, "--import-prelude", "--prelude-module", "Foo.Bar"]);
+  const pureP = (asDir + "/pure_mod.aln");
+  const _wp = writeFile(pureP, "(def f ((x i64)) -> i64 (+ x 1))\n");
+  const exPm = xalAsExecSelf(["--file", pureP, "--module", "Bad\naxiom evil : False"]);
+  const badletP = (asDir + "/bad_let.aln");
+  const _wb = writeFile(badletP, "(def f () (let (x) x))\n");
+  const exBl = xalAsExecSelf(["--file", badletP]);
+  const blOk = (
+    al_bool((!(nth(0n, exBl) === 0n))) &&
+    al_bool((!(al_truthy(xalStrContainsP(nth(2n, exBl), "Backtrace")))))
+  );
+  const symTgt = (asDir + "/sym_tgt.txt");
+  const symOut = (asDir + "/sym.out");
+  const _wtgt = writeFile(symTgt, "KEEP");
+  const _wln = sysExec(["/bin/ln", "-s", symTgt, symOut], "");
+  const exSym = xalAsExecSelf(["--file", pureP, "--out", symOut]);
+  const symOk = (al_bool((!(nth(0n, exSym) === 0n))) && al_equal(readFile(symTgt), "KEEP"));
+  const exAli = xalAsExecSelf(["--file", pureP, "--out", pureP]);
+  const aliOk = ((!(nth(0n, exAli) === 0n)) ? xalStrContainsP(readFile(pureP), "(def f") : null);
+  const exDir = xalAsExecSelf(["--file", pureP, "--out", asDir]);
+  const dirOk = (
+    al_bool((!(nth(0n, exDir) === 0n))) &&
+    al_bool((!(al_truthy(xalStrContainsP(nth(2n, exDir), "Backtrace")))))
+  );
+  const exDd = xalAsExecSelf(["--file", pureP, "--", "--bogus"]);
+  const ddOk = al_bool((!(nth(0n, exDd) === 0n)));
   const ok = (
     al_truthy(genOk)
       ? (
-        al_bool((nth(0n, exOk) === 0n)) &&
-        (
-          al_bool((!(nth(0n, exBad) === 0n))) &&
-          (al_bool((!(nth(0n, exM) === 0n))) && al_bool((!(nth(0n, exP) === 0n))))
-        )
+        (nth(0n, exOk) === 0n)
+          ? (
+            (!(nth(0n, exBad) === 0n))
+              ? (
+                (!(nth(0n, exM) === 0n))
+                  ? (
+                    (!(nth(0n, exP) === 0n))
+                      ? (
+                        (!(nth(0n, exPm) === 0n))
+                          ? (
+                            al_truthy(blOk)
+                              ? (al_truthy(symOk) ? (al_truthy(aliOk) ? (al_truthy(dirOk) ? ddOk : null) : null) : null)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
       )
       : null
   );

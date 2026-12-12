@@ -161,7 +161,7 @@ func xatCheckP17b(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
         "p17b_bad_verify.aln",
         "(def p17b-badv ((x i64)) -> i64 !io\n  (ensures (> result 0))\n  0)\n"
     )
-    return (xatChecks(
+    return ((xatChecks(
             _ok(
                 cliBin("--compiler", comp, "--file", lp, "-O1", "--bin", bO1),
                 "Built"(),
@@ -187,7 +187,7 @@ func xatCheckP17b(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                 "error"(),
                 "Phase17B --verify !io+ensures fail-closed"
             )
-        ) != nil ||
+        )) != nil ||
         ({
             let eRt = xatChecks(
                 xatCallOk(bO1, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O1"),
@@ -239,8 +239,8 @@ func xatCheckP17b(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
             )
             if eRt != nil {
                 return eRt
-            } else if !(!(xatLeanSkip("Phase17B --verify refinement checks (7)", td) != nil) &&
-                (xatStatExists(xatPathJoin(xatDirname(cliBin), "alien-lean")) != nil ||
+            } else if !(!((xatLeanSkip("Phase17B --verify refinement checks (7)", td)) != nil) &&
+                ((xatStatExists(xatPathJoin(xatDirname(cliBin), "alien-lean"))) != nil ||
                     xatStatExists("build/alien-lean") != nil)) {
                 return nil
             } else {
@@ -405,7 +405,7 @@ func xatP17cHygieneSrc() -> Any? {
 /// Phase 18C: verify deep `match` and hygiene parity plus 8 static exhaustiveness, duplicate-arm, `:when`, `or`-var, and internal-alias rejects.
 // !caps: (!io !fs !exec)
 func xatCheckP17c(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatP14CheckParity(
                     comp,
@@ -428,8 +428,8 @@ func xatCheckP17c(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     "Phase17C-match-hygiene-and-equality-trap"
                 )
             ]
-        ) != nil ||
-        xatCheckCliRejectsLoop(
+        )) != nil ||
+        (xatCheckCliRejectsLoop(
             cliBin,
             comp,
             td,
@@ -491,7 +491,7 @@ func xatCheckP17c(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     "Phase17C-rej-nested-t"
                 ]
             ]
-        ) != nil)
+        )) != nil)
 }
 
 /// Return the Phase 18D single-file `(module ...)` / `(import ...)` fixture testing `:only`, `:as`, private defs, and case-insensitive shadowing.
@@ -673,14 +673,14 @@ func xatCheckP17dMultifile(_ cliBin: Any?, _ comp: Any?, _ linkerBin: Any?, _ td
     )
     if ep != nil {
         return ep
-    } else if !(xatStatExists(xatPathJoin(xaod, ".alien_xao_cache")) != nil) {
+    } else if !((xatStatExists(xatPathJoin(xaod, ".alien_xao_cache"))) != nil) {
         return "Phase17D --auto-xao did not create .alien_xao_cache"
-    } else if !(xatStatExists(xatPathJoin(proj, ".alien_xao_cache")) != nil) {
+    } else if !((xatStatExists(xatPathJoin(proj, ".alien_xao_cache"))) != nil) {
         return "Phase17D --auto-xao did not create proj/.alien_xao_cache"
     } else {
         let _mg = sysMkdir(gate)
         let _wedit = writeFile(baseP, "(module base (export inc) (def inc (x) (+ x 2)))\n")
-        return (xatChecks(
+        return ((xatChecks(
                 _ok(
                     cliBin(
                         "--compiler",
@@ -716,8 +716,8 @@ func xatCheckP17dMultifile(_ cliBin: Any?, _ comp: Any?, _ linkerBin: Any?, _ td
                     expEdit(),
                     "Phase17D --auto-xao -O2 multi-file"
                 )
-            ) != nil ||
-            xatExpectOkExact(
+            )) != nil ||
+            (xatExpectOkExact(
                 [
                     "/bin/sh",
                     "-c",
@@ -749,8 +749,8 @@ func xatCheckP17dMultifile(_ cliBin: Any?, _ comp: Any?, _ linkerBin: Any?, _ td
                 ],
                 "ok",
                 "Phase17D concurrent --auto-xao builds share cache cleanly"
-            ) != nil ||
-            xatExpectOkExact(
+            )) != nil ||
+            (xatExpectOkExact(
                 [
                     "/bin/sh",
                     "-c",
@@ -760,7 +760,7 @@ func xatCheckP17dMultifile(_ cliBin: Any?, _ comp: Any?, _ linkerBin: Any?, _ td
                 ],
                 "ok",
                 "Phase17D --auto-xao uses per-module .xao2 objects without _bundle concatenation"
-            ) != nil)
+            )) != nil)
     }
 }
 
@@ -1236,11 +1236,11 @@ func xatCheckFrontendFixes(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
 func xatCheckFrontendEvalfast(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     let ddir = xatPathJoin(td, "fe_daemon")
     let _mk = sysMkdir(ddir)
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             [cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"],
             ["\"ok\":true"],
             "Phase18F daemon-start"
-        ) != nil ||
+        )) != nil ||
         ({
             let eBody = xatChecks(
                 _failOut(
@@ -1329,7 +1329,7 @@ func xatCheckUniqueContractTypesLoop(_ cli: Any?, _ comp: Any?, _ td: Any?, _ ca
         let tok = nth(2, c)
         let lp = xatPutFile(td, "n4_ct_" + nm + ".aln", src)
         let bp = xatPathJoin(td, "n4_ct_" + nm + "_bin")
-        return (xatChecks(
+        return ((xatChecks(
                 _fail(
                     cli("--compiler", comp, "--file", lp, "-O1", "--bin", bp),
                     ("Type error")(tok),
@@ -1345,8 +1345,8 @@ func xatCheckUniqueContractTypesLoop(_ cli: Any?, _ comp: Any?, _ td: Any?, _ ca
                     ("Type error")(tok),
                     "Phase18B contract type " + nm + " -O2 --check-contracts"
                 )
-            ) != nil ||
-            xatCheckUniqueContractTypesLoop(cli, comp, td, cases.1) != nil)
+            )) != nil ||
+            (xatCheckUniqueContractTypesLoop(cli, comp, td, cases.1)) != nil)
     }
 }
 
@@ -1404,11 +1404,11 @@ func xatCheckUniqueContractOrder(_ cfg: Any?, _ td: Any?, _ modes: Any?) -> Any?
         let lp = xatPathJoin((srcDir == "src" ? "." : xatDirname(srcDir)), "tests/n4_unique_contract_order.aln")
         let bp = xatPathJoin(td, "n4_contract_" + mode.0)
         let label = "Phase18B unique contract order " + mode.0
-        return (xatExpectOkTokens(
+        return ((xatExpectOkTokens(
                 append([cli, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bp], flags),
                 ["Built"],
                 label + " build"
-            ) != nil ||
+            )) != nil ||
             ({
                 let okErr = xatExpectOkExact(
                     [bp, "--call", "main"],
@@ -1420,7 +1420,7 @@ func xatCheckUniqueContractOrder(_ cfg: Any?, _ td: Any?, _ modes: Any?) -> Any?
                     ["Contract violation: ensures in check-first"],
                     label
                 )
-                return (okErr != nil || badErr != nil || xatCheckUniqueContractOrder(cfg, td, modes.1) != nil)
+                return (okErr != nil || badErr != nil || (xatCheckUniqueContractOrder(cfg, td, modes.1)) != nil)
             }()) != nil)
     }
 }
@@ -1432,12 +1432,12 @@ func xatRunPhase18(_ cfg: Any?, _ td: Any?) -> Any? {
     let comp = cfg["compiler"]
     let cliBin = cfg["cli"]
     let linkerBin = cfg["linker"]
-    return (xatCheckP17a(cliBin, comp, td) != nil ||
-        xatCheckP17b(cliBin, comp, td) != nil ||
-        xatCheckUniqueContractOrder(cfg, td, [["o1", "-O1"], ["o2", "-O2"]]) != nil ||
-        xatCheckUniqueContractTypes(cfg, td) != nil ||
-        xatCheckP17c(cliBin, comp, td) != nil ||
-        xatBindErr(
+    return ((xatCheckP17a(cliBin, comp, td)) != nil ||
+        (xatCheckP17b(cliBin, comp, td)) != nil ||
+        (xatCheckUniqueContractOrder(cfg, td, [["o1", "-O1"], ["o2", "-O2"]])) != nil ||
+        (xatCheckUniqueContractTypes(cfg, td)) != nil ||
+        (xatCheckP17c(cliBin, comp, td)) != nil ||
+        (xatBindErr(
             e17d1(_g1),
             xatP14CheckParity(
                 comp,
@@ -1449,15 +1449,15 @@ func xatRunPhase18(_ cfg: Any?, _ td: Any?) -> Any? {
                 true,
                 "Phase17D-single-mod"
             ),
-            (xatCheckP17dMultifile(cliBin, comp, linkerBin, td) != nil ||
-                xatCheckP17dRejects(cliBin, comp, td) != nil ||
-                xatCheckFrontendFixes(cliBin, comp, td) != nil ||
-                xatPass(
+            ((xatCheckP17dMultifile(cliBin, comp, linkerBin, td)) != nil ||
+                (xatCheckP17dRejects(cliBin, comp, td)) != nil ||
+                (xatCheckFrontendFixes(cliBin, comp, td)) != nil ||
+                (xatPass(
                     t0,
                     "Phase 18",
                     "generics(Option/Result/Box/nested+5 rejects)+refinements(--check-contracts+OOB+--verify)+" + "deep-match(:when/nested-O1-jtbl/OR+5 rejects)+module/import(single+multi+util.math+diamond+--lib-dir+--auto-xao+14 rejects)+" + "parse-lisp(AOT/JIT/sandbox fuel+mem+AST bounds)+dup-param/let/case/stdlib-redef rejects(AOT/JIT/sandbox/--eval-fast) OK"
-                ) != nil)
-        ) != nil)
+                )) != nil)
+        )) != nil)
 }
 
 /// Generate a space-separated `i .. n-1` integer sequence for large literal/call fixtures.
@@ -1658,15 +1658,15 @@ func xatP19RunCalls(_ comp: Any?, _ bp1: Any?, _ bp2: Any?, _ lp: Any?, _ calls:
         let c = calls.0
         let fn = c.0
         let exp = cadr(c)
-        return (xatFirstErr(
+        return ((xatFirstErr(
                 [
                     xatCallOk(bp1, fn, exp, "P19 -O1 " + fn),
                     xatCallOk(bp2, fn, exp, "P19 -O2 " + fn),
                     xatCmdCallOk(bp1, "--gc-size", "65536", fn, exp, "P19 GC64K " + fn),
                     xatCmdCallOk(comp, "--jit-aln", lp, fn, exp, "P19 JIT " + fn)
                 ]
-            ) != nil ||
-            xatP19RunCalls(comp, bp1, bp2, lp, calls.1) != nil)
+            )) != nil ||
+            (xatP19RunCalls(comp, bp1, bp2, lp, calls.1)) != nil)
     }
 }
 
@@ -1823,8 +1823,8 @@ func xatP19BuiltinParity(_ cfg: Any?, _ cliBin: Any?, _ comp: Any?, _ td: Any?) 
     } else {
         writeFile(lp, src)
         writeFile(lps, srcs)
-        return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase19 builtin parity") != nil ||
-            xatFirstErr(
+        return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase19 builtin parity")) != nil ||
+            (xatFirstErr(
                 [
                     xatCallOk(bp, "pb-all", String(n), "Phase19 builtin parity AOT"),
                     xatCmdCallOk(comp, "--jit-aln", lp, "pb-all", String(n), "Phase19 builtin parity --jit-aln"),
@@ -1847,7 +1847,7 @@ func xatP19BuiltinParity(_ cfg: Any?, _ cliBin: Any?, _ comp: Any?, _ td: Any?) 
                         "Phase19 builtin parity sandbox"
                     )
                 ]
-            ) != nil)
+            )) != nil)
     }
 }
 
@@ -2016,11 +2016,11 @@ func xatP19JitRejectSrc(_ n: Any?) -> Any? {
 func xatP19Evalfast(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     let ddir = xatPathJoin(td, "p19_daemon")
     let _mk = sysMkdir(ddir)
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             [cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"],
             ["\"ok\":true"],
             "Phase19 daemon-start"
-        ) != nil ||
+        )) != nil ||
         ({
             let eBody = xatChecks(
                 _ok(
@@ -2122,13 +2122,13 @@ func xatRunPhase19(_ cfg: Any?, _ td: Any?) -> Any? {
     let jp1 = xatPutFile(td, "p19_jitrej1.aln", xatP19JitRejectSrc(1))
     let jp2 = xatPutFile(td, "p19_jitrej2.aln", xatP19JitRejectSrc(2))
     let jp3 = xatPutFile(td, "p19_jitrej3.aln", xatP19JitRejectSrc(3))
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase19 -O1"),
                 xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase19 -O2")
             ]
-        ) != nil ||
-        xatChecks(
+        )) != nil ||
+        (xatChecks(
             xatP19RunCalls(comp, bp1, bp2, lp, xatP19Calls()),
             xatCmdCallOk(
                 comp,
@@ -2157,12 +2157,12 @@ func xatRunPhase19(_ cfg: Any?, _ td: Any?) -> Any? {
             ),
             xatCheckCliRejectsLoop(cliBin, comp, td, xatP19RejectCases()),
             xatP19Evalfast(cliBin, comp, td)
-        ) != nil ||
-        xatPass(
+        )) != nil ||
+        (xatPass(
             t0,
             "Phase 19",
             "quoted/unquoted/1500-element vector literals(AOT/JIT/sandbox/--eval-fast)+pvec in JIT/sandbox+" + "builtin-table availability parity(AOT/JIT/sandbox)+dynamic f64 arithmetic == typed(NaN/inf/-0)+" + "tail-position apply(1M iterations)+f32-vec f64 accumulation(len 0..300)+raw-i64 struct errors+" + "malformed special forms(AOT/JIT/sandbox/--eval-fast) OK"
-        ) != nil)
+        )) != nil)
 }
 
 /// Generate space-separated `a1 a2 ...` parameter names for the 200-arg TLS error-buffer test.
@@ -2266,13 +2266,13 @@ func xatRunPhase20(_ cfg: Any?, _ td: Any?) -> Any? {
     let fifo = xatPathJoin(td, "p20_fifo")
     let flp = xatPutFile(td, "p20_fifo.aln", xatP20FifoSrc(fifo))
     let mk = sysExec(["/usr/bin/mkfifo", fifo], "")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase20 -O1"),
                 xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase20 -O2")
             ]
-        ) != nil ||
-        xatFirstErr(
+        )) != nil ||
+        (xatFirstErr(
             [
                 xatP19RunCalls(comp, bp1, bp2, lp, xatP20Calls()),
                 xatCmdCallOk(
@@ -2318,12 +2318,12 @@ func xatRunPhase20(_ cfg: Any?, _ td: Any?) -> Any? {
                     "Phase20 --gc-size mmap failure is a clean error"
                 )
             ]
-        ) != nil ||
-        xatPass(
+        )) != nil ||
+        (xatPass(
             t0,
             "Phase 20",
             "boxed-f64 chained compare/arith register contract(-O1/-O2/GC64K/JIT)+4-actor error-message race+" + "sandbox FIFO open(read/write/mmap)+procfs read-file+--gc-size mmap failure+xa-try stack overflow label OK"
-        ) != nil)
+        )) != nil)
 }
 
 /// Return the Phase 21 canonical `map-keys` fixture (mixed/nested/map/NaN/fn keys, 200k-deep lists, 20k-deep maps, 100k sort, slice/f64 perf, sandbox fuel/mem).
@@ -2467,8 +2467,8 @@ func xatP21EvalCalls(_ evalBin: Any?, _ lp: Any?, _ calls: Any?) -> Any? {
     if calls == nil {
         return nil
     } else {
-        return (xatCmdCallOk(evalBin, "--eval-file", lp, calls.0.0, cadr(calls.0), "P21 evaluator " + calls.0.0) != nil ||
-            xatP21EvalCalls(evalBin, lp, calls.1) != nil)
+        return ((xatCmdCallOk(evalBin, "--eval-file", lp, calls.0.0, cadr(calls.0), "P21 evaluator " + calls.0.0)) != nil ||
+            (xatP21EvalCalls(evalBin, lp, calls.1)) != nil)
     }
 }
 
@@ -2579,13 +2579,13 @@ func xatP21ThreadRun(_ dm: Any?, _ comp: Any?, _ evalBin: Any?, _ td: Any?) -> A
     let bad5 = xatPutFile(td, "p21_th_bad5.aln", "(def f () (->> 1 (nil 2)))\n")
     let bad6 = xatPutFile(td, "p21_th_bad6.aln", "(def f () (->> 1 (42 2)))\n")
     let badOut = xatPathJoin(td, "p21_th_bad_out")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 thread -O1"),
                 xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 thread -O2")
             ]
-        ) != nil ||
-        xatFirstErr(
+        )) != nil ||
+        (xatFirstErr(
             [
                 xatP19RunCalls(comp, bp1, bp2, lp, xatP21ThreadCalls()),
                 (evalBin == "" ? nil : xatP21EvalCalls(evalBin, lp, xatP21ThreadCalls())),
@@ -2636,7 +2636,7 @@ func xatP21ThreadRun(_ dm: Any?, _ comp: Any?, _ evalBin: Any?, _ td: Any?) -> A
                     "Phase21 reject (42 ...) ->> step"
                 )
             ]
-        ) != nil)
+        )) != nil)
 }
 
 /// Compile and run the 25-builtin stdlib-shadowing immunity suite across -O1, -O2, GC64K, and JIT.
@@ -2645,13 +2645,13 @@ func xatP21ShadowRun(_ dm: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     let lp = xatPutFile(td, "p21_s.aln", xatP21ShadowSrc())
     let bp1 = xatPathJoin(td, "p21_s_o1")
     let bp2 = xatPathJoin(td, "p21_s_o2")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 shadow -O1"),
                 xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 shadow -O2")
             ]
-        ) != nil ||
-        xatP19RunCalls(comp, bp1, bp2, lp, xatP21ShadowCalls()) != nil)
+        )) != nil ||
+        (xatP19RunCalls(comp, bp1, bp2, lp, xatP21ShadowCalls())) != nil)
 }
 
 /// Verify CLI `--fmt` / `--fmt-check` / `--fmt-in-place` / `--json`, flag conflicts, symlink/device/arg-injection guards, and mode preservation.
@@ -2750,8 +2750,8 @@ func xatP21FmtCliRun(_ cliBin: Any?, _ td: Any?) -> Any? {
             ({
                 let (ok, out, _e) = xatExecCheck([cliBin, "--fmt-check", "--json", "--file", fp], "", "Phase21 CLI --fmt --json")
                 if (ok != nil &&
-                    xatContains(out, "\"stage\":\"fmt\"") != nil &&
-                    xatContains(out, "\"ok\":true") != nil) {
+                    (xatContains(out, "\"stage\":\"fmt\"")) != nil &&
+                    (xatContains(out, "\"ok\":true")) != nil) {
                     return nil
                 } else {
                     return "Phase21 CLI --fmt --json bad output: " + out
@@ -2914,13 +2914,13 @@ func xatP21DefmacroRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
     let bImp = xatPutFile(td, "p21_dm_imp.aln", "(defmacro m (x) x)\n(def main () (m 1 . 2))\n")
     let bVbad = xatPutFile(td, "p21_dm_vbad.aln", "(def f ((x i64)) -> i64 (let 123 456))\n")
     let bout = xatPathJoin(td, "p21_dm_bad_out")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 defmacro -O1"),
                 xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 defmacro -O2")
             ]
-        ) != nil ||
-        xatFirstErr(
+        )) != nil ||
+        (xatFirstErr(
             [
                 xatP19RunCalls(comp, bp1, bp2, lp, xatP21DefmacroCalls()),
                 (evalBin == "" ? nil : xatP21EvalCalls(evalBin, lp, xatP21DefmacroCalls())),
@@ -2980,6 +2980,16 @@ func xatP21DefmacroRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                                 cli("--compiler", comp, "--render", "py", "--file", lp),
                                 ("def p21m_plus10")(),
                                 "Phase21 CLI --render py defmacro"
+                            ),
+                            _fail(
+                                cli("--compiler", comp, "--render", "py", "--file", lp, "--out", lp),
+                                "aliases"(),
+                                "Phase21 CLI --render --out input alias rejected"
+                            ),
+                            _fail(
+                                cli("--compiler", comp, "--lean", "--file", lp, "--out", lp),
+                                "aliases"(),
+                                "Phase21 CLI --lean --out input alias rejected"
                             ),
                             _ok(
                                 cli("--compiler", comp, "--verify-native", "--file", vnatLp),
@@ -3140,7 +3150,7 @@ func xatP21DefmacroRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                 xatP21AuditRegressionsRun(dm, cfg, td),
                 xatP21Audit2RegressionsRun(dm, cfg, td)
             ]
-        ) != nil)
+        )) != nil)
 }
 
 /// Verify XAO linking does not collide tail-loop `_body` labels when a user also defines `read_body` (cold and warm cache builds).
@@ -3176,18 +3186,18 @@ func xatP21XaoBodyLabels(_ cfg: Any?, _ td: Any?) -> Any? {
             "2",
             "--json"
         ]
-        return (xatExpectOkTokens(
+        return ((xatExpectOkTokens(
                 append(cmd, ["--out-elf", cold]),
                 ["\"user_misses\": 2"],
                 "Phase21 XAO tail body labels cold build"
-            ) != nil ||
-            xatCallOk(cold, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels cold run") != nil ||
-            xatExpectOkTokens(
+            )) != nil ||
+            (xatCallOk(cold, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels cold run")) != nil ||
+            (xatExpectOkTokens(
                 append(cmd, ["--out-elf", warm]),
                 ["\"user_hits\": 2"],
                 "Phase21 XAO tail body labels warm build"
-            ) != nil ||
-            xatCallOk(warm, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels warm run") != nil)
+            )) != nil ||
+            (xatCallOk(warm, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels warm run")) != nil)
     }
 }
 
@@ -3322,7 +3332,7 @@ private func xatP21LibMacrosCliChecks(_ cli: Any?, _ comp: Any?, _ libd: Any?, _
 /// Phase 21 XAO cross-file macro cache/invalidation/tamper-recovery/dup-defmacro checks, extracted from xat-p21-xao-and-lib-macros-run.
 // !caps: (!io !fs !exec)
 private func xatP21XaoLinkerChecks(_ linker: Any?, _ comp: Any?, _ xm: Any?, _ xelf: Any?, _ xcache: Any?, _ xdm: Any?, _ xelfD: Any?, _ xfMac: Any?, _ xfHlp: Any?) -> Any? {
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             [
                 linker,
                 "--manifest",
@@ -3338,14 +3348,14 @@ private func xatP21XaoLinkerChecks(_ linker: Any?, _ comp: Any?, _ xm: Any?, _ x
             ],
             ["Built "],
             "Phase21 XAO cross-file macro cold build"
-        ) != nil ||
-        xatCallOk(xelf, "main", "42", "Phase21 XAO cross-file macro run 1") != nil ||
+        )) != nil ||
+        (xatCallOk(xelf, "main", "42", "Phase21 XAO cross-file macro run 1")) != nil ||
         ({
             let _u1 = writeFile(
                 xfMac,
                 "(defmacro xmac-addk (x) `(+ ,x 20))\n(defmacro xmac-w2 (x) (list 'xmac-addk (list '* x 2)))\n"
             )
-            return (xatExpectOkTokens(
+            return ((xatExpectOkTokens(
                     [
                         linker,
                         "--manifest",
@@ -3361,11 +3371,11 @@ private func xatP21XaoLinkerChecks(_ linker: Any?, _ comp: Any?, _ xm: Any?, _ x
                     ],
                     ["Built "],
                     "Phase21 XAO macro-edit invalidation build"
-                ) != nil ||
-                xatCallOk(xelf, "main", "52", "Phase21 XAO macro-edit invalidation run") != nil ||
+                )) != nil ||
+                (xatCallOk(xelf, "main", "52", "Phase21 XAO macro-edit invalidation run")) != nil ||
                 ({
                     let _u2 = writeFile(xfHlp, "(def xmac-base () 20)\n")
-                    return (xatExpectOkTokens(
+                    return ((xatExpectOkTokens(
                             [
                                 linker,
                                 "--manifest",
@@ -3382,8 +3392,8 @@ private func xatP21XaoLinkerChecks(_ linker: Any?, _ comp: Any?, _ xm: Any?, _ x
                             ],
                             ["\"user_hits\": 2", "\"user_misses\": 1"],
                             "Phase21 XAO non-macro edit preserves macro cache hits"
-                        ) != nil ||
-                        xatCallOk(xelf, "main", "60", "Phase21 XAO non-macro edit run") != nil ||
+                        )) != nil ||
+                        (xatCallOk(xelf, "main", "60", "Phase21 XAO non-macro edit run")) != nil ||
                         ({
                             let _tmp = sysExec(
                                 [
@@ -3395,7 +3405,7 @@ private func xatP21XaoLinkerChecks(_ linker: Any?, _ comp: Any?, _ xm: Any?, _ x
                                 ],
                                 ""
                             )
-                            return (xatExpectOkTokens(
+                            return ((xatExpectOkTokens(
                                     [
                                         linker,
                                         "--manifest",
@@ -3411,8 +3421,8 @@ private func xatP21XaoLinkerChecks(_ linker: Any?, _ comp: Any?, _ xm: Any?, _ x
                                     ],
                                     ["Built "],
                                     "Phase21 XAO tampered .xme recovery build"
-                                ) != nil ||
-                                xatFirstErr(
+                                )) != nil ||
+                                (xatFirstErr(
                                     [
                                         xatCallOk(xelf, "main", "60", "Phase21 XAO tampered .xme recovery run"),
                                         xatExpectFailTokens(
@@ -3433,7 +3443,7 @@ private func xatP21XaoLinkerChecks(_ linker: Any?, _ comp: Any?, _ xm: Any?, _ x
                                             "Phase21 XAO duplicate cross-file defmacro rejected"
                                         )
                                     ]
-                                ) != nil)
+                                )) != nil)
                         }()) != nil)
                 }()) != nil)
         }()) != nil)
@@ -3659,8 +3669,8 @@ func xatP21AuditRegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
     let _wpmm = writeFile(pmMan, pmU0 + "\n" + pmU1 + "\n")
     return xatFirstErr(
         [
-            (xatDmCompileElf(dm, comp, lc1, lc1Bin, nil, "Phase21 Lean C1 10^15 hygiene compile") != nil ||
-                xatCallOk(lc1Bin, "test", "42", "Phase21 Lean C1 10^15 hygiene run") != nil),
+            ((xatDmCompileElf(dm, comp, lc1, lc1Bin, nil, "Phase21 Lean C1 10^15 hygiene compile")) != nil ||
+                (xatCallOk(lc1Bin, "test", "42", "Phase21 Lean C1 10^15 hygiene run")) != nil),
             xatDmExpectFailTokens(
                 dm,
                 comp,
@@ -3684,7 +3694,7 @@ func xatP21AuditRegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                     return nil
                 } else {
                     return xatChecks(
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 [
                                     linker,
                                     "--manifest",
@@ -3700,8 +3710,8 @@ func xatP21AuditRegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                                 ],
                                 ["Built "],
                                 "Phase21 XAO C1+C2+C3+H3 audit build"
-                            ) != nil ||
-                            xatCallOk(aElf, "main", "(42 42 7 42 41)", "Phase21 XAO C1+C2+C3+H3 audit run") != nil),
+                            )) != nil ||
+                            (xatCallOk(aElf, "main", "(42 42 7 42 41)", "Phase21 XAO C1+C2+C3+H3 audit run")) != nil),
                         _fail(
                             linker(
                                 "--manifest",
@@ -3718,7 +3728,7 @@ func xatP21AuditRegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                             ("Unbound variable")("sec/priv-mac"),
                             "Phase21 XAO H2 private module macro blocked"
                         ),
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 [
                                     linker,
                                     "--manifest",
@@ -3734,9 +3744,9 @@ func xatP21AuditRegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                                 ],
                                 ["Built "],
                                 "Phase21 XAO C1+H2+M1 macgen+priv-mod-mac build"
-                            ) != nil ||
-                            xatCallOk(gElf, "main", "(42 42 42 7)", "Phase21 XAO C1+H2+M1 run") != nil),
-                        (xatExpectOkTokens(
+                            )) != nil ||
+                            (xatCallOk(gElf, "main", "(42 42 42 7)", "Phase21 XAO C1+H2+M1 run")) != nil),
+                        ((xatExpectOkTokens(
                                 [
                                     linker,
                                     "--manifest",
@@ -3752,9 +3762,9 @@ func xatP21AuditRegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                                 ],
                                 ["Built "],
                                 "Phase21 XAO C2+H1 pub-def+type-ns build"
-                            ) != nil ||
-                            xatCallOk(tElf, "main", "(42 7 42 9)", "Phase21 XAO C2+H1 run") != nil),
-                        (xatExpectOkTokens(
+                            )) != nil ||
+                            (xatCallOk(tElf, "main", "(42 7 42 9)", "Phase21 XAO C2+H1 run")) != nil),
+                        ((xatExpectOkTokens(
                                 [
                                     linker,
                                     "--manifest",
@@ -3770,8 +3780,8 @@ func xatP21AuditRegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                                 ],
                                 ["Built "],
                                 "Phase21 XAO unit0-cb+nested-ret build"
-                            ) != nil ||
-                            xatCallOk(cbElf, "main", "(42 0)", "Phase21 XAO unit0-cb+nested-ret run") != nil),
+                            )) != nil ||
+                            (xatCallOk(cbElf, "main", "(42 0)", "Phase21 XAO unit0-cb+nested-ret run")) != nil),
                         _fail(
                             linker(
                                 "--manifest",
@@ -3912,10 +3922,10 @@ func xatP21Audit2RegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                     )
                 }
             }()),
-            (xatDmCompileElf(dm, comp, fNgen, bNgen, nil, "Phase21 nested generic return type compile") != nil ||
-                xatCallOk(bNgen, "main", "42", "Phase21 nested generic return type run") != nil),
-            (xatDmCompileElf(dm, comp, fTcol, bTcol, nil, "Phase21 $t: type/val separation compile") != nil ||
-                xatCallOk(bTcol, "main", "(40 2 4)", "Phase21 $t: type/val separation run") != nil),
+            ((xatDmCompileElf(dm, comp, fNgen, bNgen, nil, "Phase21 nested generic return type compile")) != nil ||
+                (xatCallOk(bNgen, "main", "42", "Phase21 nested generic return type run")) != nil),
+            ((xatDmCompileElf(dm, comp, fTcol, bTcol, nil, "Phase21 $t: type/val separation compile")) != nil ||
+                (xatCallOk(bTcol, "main", "(40 2 4)", "Phase21 $t: type/val separation run")) != nil),
             xatDmExpectFailTokens(
                 dm,
                 comp,
@@ -3946,7 +3956,7 @@ func xatP21Audit2RegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                             "Unbound"(),
                             "Phase21 XAO colon-injection blocked"
                         ),
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 [
                                     linker,
                                     "--manifest",
@@ -3962,8 +3972,8 @@ func xatP21Audit2RegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                                 ],
                                 ["Built "],
                                 "Phase21 XAO public-wins mg-alias build"
-                            ) != nil ||
-                            xatCallOk(hjE, "main", "6", "Phase21 XAO public helper not hijacked by private") != nil),
+                            )) != nil ||
+                            (xatCallOk(hjE, "main", "6", "Phase21 XAO public helper not hijacked by private")) != nil),
                         _fail(
                             linker(
                                 "--manifest",
@@ -3980,7 +3990,7 @@ func xatP21Audit2RegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                             "Unclosed"(),
                             "Phase21 XAO unbalanced unit paren rejected"
                         ),
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 [
                                     linker,
                                     "--manifest",
@@ -3996,8 +4006,8 @@ func xatP21Audit2RegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                                 ],
                                 ["Built "],
                                 "Phase21 XAO mod-helper calling priv-mac build"
-                            ) != nil ||
-                            xatCallOk(mhE1, "main", "42", "Phase21 XAO mod-helper calling priv-mac run") != nil),
+                            )) != nil ||
+                            (xatCallOk(mhE1, "main", "42", "Phase21 XAO mod-helper calling priv-mac run")) != nil),
                         _fail(
                             linker(
                                 "--manifest",
@@ -4014,7 +4024,7 @@ func xatP21Audit2RegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                             "Unbound"(),
                             "Phase21 XAO generated unexported mod-mac blocked"
                         ),
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 [
                                     linker,
                                     "--manifest",
@@ -4030,8 +4040,8 @@ func xatP21Audit2RegressionsRun(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                                 ],
                                 ["Built "],
                                 "Phase21 XAO helper-only mod priv-mac build"
-                            ) != nil ||
-                            xatCallOk(pmhE, "main", "(15)", "Phase21 XAO helper-only mod priv-mac run") != nil)
+                            )) != nil ||
+                            (xatCallOk(pmhE, "main", "(15)", "Phase21 XAO helper-only mod priv-mac run")) != nil)
                     )
                 }
             }())
@@ -4047,13 +4057,13 @@ func xatRunPhase21Body(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
     let lp = xatPutFile(td, "p21_a.aln", xatP21Src())
     let bp1 = xatPathJoin(td, "p21_a_o1")
     let bp2 = xatPathJoin(td, "p21_a_o2")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 -O1"),
                 xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 -O2")
             ]
-        ) != nil ||
-        xatFirstErr(
+        )) != nil ||
+        (xatFirstErr(
             [
                 xatP19RunCalls(comp, bp1, bp2, lp, xatP21Calls()),
                 xatP21Repeat(bp1, xatP21Calls(), 3),
@@ -4139,7 +4149,7 @@ func xatRunPhase21Body(_ dm: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
                 xatT21aRun(cfg, td),
                 xatP21SeedCheck(bp1)
             ]
-        ) != nil)
+        )) != nil)
 }
 
 /// Phase 21: run canonical `map-keys` parity/repeat/seed/sandbox checks, stdlib shadowing, `->>`, `--fmt` CLI, and full `defmacro`/XAO suites.
@@ -4150,11 +4160,11 @@ func xatRunPhase21(_ cfg: Any?, _ td: Any?) -> Any? {
     let tr = xaTry({ xatRunPhase21Body(dm, cfg, td) })
     let _st = xatDmStop(dm)
     return (((vecp(tr) && tr[0] == "ok") ? tr[1] : "Phase21 exception: " + String(tr[1])) != nil ||
-        xatPass(
+        (xatPass(
             t0,
             "Phase 21",
             "canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+" + "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK"
-        ) != nil)
+        )) != nil)
 }
 
 /// Return the first line of a string with trailing LF/CR stripped.
@@ -4190,7 +4200,7 @@ func xatRgExpectCerr(_ comp: Any?, _ entry: Any?, _ lp: Any?, _ bp: Any?, _ sub:
     let comb = cadr(r) + nth(2, r)
     if r.0 == 0 {
         return label + " expected compile failure containing '" + sub + "' but compilation succeeded"
-    } else if xatContains(comb, sub) != nil {
+    } else if (xatContains(comb, sub)) != nil {
         return nil
     } else {
         return label + " compile failed without '" + sub + "': " + xatTrunc(comb, 200)
@@ -4204,7 +4214,7 @@ func xatRgExpectEvalCerr(_ argv: Any?, _ sub: Any?, _ label: Any?) -> Any? {
     let comb = cadr(r) + nth(2, r)
     if r.0 == 0 {
         return label + " expected evaluator rejection containing '" + sub + "' but it succeeded"
-    } else if xatContains(comb, sub) != nil {
+    } else if (xatContains(comb, sub)) != nil {
         return nil
     } else {
         return label + " evaluator rejected without '" + sub + "': " + xatTrunc(comb, 200)
@@ -4231,17 +4241,17 @@ func xatRgExpectLine(_ argv: Any?, _ exp: Any?, _ label: Any?) -> Any? {
 /// Compile a regression case to an ELF binary and verify its `main` output line (optionally under 64KB GC).
 // !caps: !exec
 func xatRgRunCompiled(_ comp: Any?, _ bin: Any?, _ entry: Any?, _ lp: Any?, _ bp: Any?, _ exp: Any?, _ label: Any?, _ gc: Any?) -> Any? {
-    return (xatCompileElf(comp, entry, lp, bp, label) != nil ||
-        xatRgExpectLine(
+    return ((xatCompileElf(comp, entry, lp, bp, label)) != nil ||
+        (xatRgExpectLine(
             (gc != nil ? [bp, "--gc-size", "65536", "--call", "main"] : [bp, "--call", "main"]),
             exp,
             label
-        ) != nil)
+        )) != nil)
 }
 
 /// Format one executed case/mode result as (err . log-line).
 func xatRgNoteLine(_ name: Any?, _ mode: Any?, _ e: Any?) -> Any? {
-    return (e, "    regress " + name + " [" + mode + "] " + (e == nil ? "ok" : "FAIL: " + xatTrunc(xatFirstLine(e), 220)))
+    return (e, "    regress " + name + " [" + mode + "] " + ((e == nil ? "ok" : "FAIL: " + xatTrunc(xatFirstLine(e), 220))))
 }
 
 /// Combine per-mode `(err . log-line)` results into `(first-err . ordered-log-lines)`.
@@ -4271,11 +4281,11 @@ func xatRgDropTok(_ modes: Any?, _ tok: Any?, _ acc: Any?) -> Any? {
 
 /// Effective mode list: an explicit a64 or `noa64` wins; otherwise compiled x86-64 modes imply a64.
 func xatRgEffectiveModes(_ modes: Any?) -> Any? {
-    if (xatRgHas(modes, "a64") != nil || xatRgHas(modes, "noa64") != nil) {
+    if ((xatRgHas(modes, "a64")) != nil || (xatRgHas(modes, "noa64")) != nil) {
         return xatRgDropTok(modes, "noa64", nil)
-    } else if (xatRgHas(modes, "o1") != nil ||
-        xatRgHas(modes, "o2") != nil ||
-        xatRgHas(modes, "gc64k") != nil) {
+    } else if ((xatRgHas(modes, "o1")) != nil ||
+        (xatRgHas(modes, "o2")) != nil ||
+        (xatRgHas(modes, "gc64k")) != nil) {
         return append(modes, ["a64"])
     } else {
         return modes
@@ -4295,7 +4305,7 @@ func xatRgA64Build(_ comp: Any?, _ entry: Any?, _ lp: Any?, _ bp: Any?, _ label:
     if cerr != nil {
         if r.0 == 0 {
             return (label + " expected compile failure containing '" + sub + "' but compilation succeeded", nil)
-        } else if xatContains(comb, sub) != nil {
+        } else if (xatContains(comb, sub)) != nil {
             return (nil, nil)
         } else {
             return (label + " compile failed without '" + sub + "': " + xatTrunc(comb, 200), nil)
@@ -4348,7 +4358,7 @@ func xatRgRunA64(_ comp: Any?, _ qemu: Any?, _ name: Any?, _ lp: Any?, _ bp: Any
         sub,
         gc
     )
-    if (e1 != nil || !(xatRgHas(modes, "o2") != nil)) {
+    if (e1 != nil || !((xatRgHas(modes, "o2")) != nil)) {
         return e1
     } else {
         return xatRgRunA64Tier(
@@ -4379,7 +4389,7 @@ func xatRgPrintLines(_ lines: Any?) -> Any? {
 
 /// Check monotonic filename order before allocating merge runs.
 func xatSortedStrsP(_ prev: Any?, _ xs: Any?) -> Any? {
-    return (xs == nil || (!(xatStrLt(xs.0, prev) != nil) && xatSortedStrsP(xs.0, xs.1) != nil))
+    return (xs == nil || (!((xatStrLt(xs.0, prev)) != nil) && (xatSortedStrsP(xs.0, xs.1)) != nil))
 }
 
 /// Compare filename bytes using the same lexicographic order as canonical map keys.
@@ -4402,7 +4412,7 @@ func xatSortStrsMerge(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
         return xatRevPrepend(acc, b)
     } else if b == nil {
         return xatRevPrepend(acc, a)
-    } else if xatStrLt(b.0, a.0) != nil {
+    } else if (xatStrLt(b.0, a.0)) != nil {
         return xatSortStrsMerge(a, b.1, (b.0, acc))
     } else {
         return xatSortStrsMerge(a.1, b, (a.0, acc))
@@ -4411,7 +4421,7 @@ func xatSortStrsMerge(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
 
 /// Sort a filename list in O(n log n), or reuse a run already in bytewise order.
 func xatSortStrs(_ xs: Any?) -> Any? {
-    if (xs == nil || xatSortedStrsP(xs.0, xs.1) != nil) {
+    if (xs == nil || (xatSortedStrsP(xs.0, xs.1)) != nil) {
         return xs
     } else {
         let (left, right) = xatSortStrsSplit(xs, xatListLen(xs) / 2, nil)
@@ -4460,7 +4470,7 @@ func xatRgCollectFiles(_ files: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let f = files.0
-        if (xatEndswith(f, ".aln") != nil && Int64(f.count) > 4) {
+        if ((xatEndswith(f, ".aln")) != nil && Int64(f.count) > 4) {
             return xatRgCollectFiles(files.1, (f, acc))
         } else {
             return xatRgCollectFiles(files.1, acc)
@@ -4500,7 +4510,7 @@ func xatRgPrepareLoop(_ files: Any?, _ dir: Any?, _ qemu: Any?, _ specsRev: Any?
         let ep = xatPathJoin(dir, name + ".expected")
         let src = readFile(lp)
         let hdr = xatFirstLine(src)
-        if !(xatStartswith(hdr, ";; regress:") != nil) {
+        if !((xatStartswith(hdr, ";; regress:")) != nil) {
             let pe = "regress " + name + ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" + xatTrunc(hdr, 80) + "')"
             return xatRgPrepareLoop(files.1, dir, qemu, ([f, name, lp, nil, "", nil, "", pe], specsRev), bkts)
         } else if !(xatStatExists(ep) != nil) {
@@ -4522,9 +4532,9 @@ func xatRgPrepareLoop(_ files: Any?, _ dir: Any?, _ qemu: Any?, _ specsRev: Any?
                 let sub = (cerr != nil ? xatTrim(sub(exp, 14, Int64(exp.count))) : "")
                 let spec = [f, name, lp, modes, exp, cerr, sub, nil]
                 let heavy = (!(cerr != nil) && xatRgHeavySrcP(src) != nil)
-                let hasO1 = (xatRgHas(modes, "o1") != nil || xatRgHas(modes, "gc64k") != nil)
+                let hasO1 = ((xatRgHas(modes, "o1")) != nil || (xatRgHas(modes, "gc64k")) != nil)
                 let b1 = ({
-                    if xatRgHas(modes, "eval") != nil {
+                    if (xatRgHas(modes, "eval")) != nil {
                         return xatRgPushBkt(
                             bkts,
                             (heavy != nil ? 0 : 13),
@@ -4535,7 +4545,7 @@ func xatRgPrepareLoop(_ files: Any?, _ dir: Any?, _ qemu: Any?, _ specsRev: Any?
                     }
                 }())
                 let b2 = ({
-                    if (xatRgHas(modes, "a64") != nil && !(qemu == "")) {
+                    if ((xatRgHas(modes, "a64")) != nil && !(qemu == "")) {
                         return xatRgPushBkt(
                             b1,
                             (heavy != nil ? 1 : 7),
@@ -4546,7 +4556,7 @@ func xatRgPrepareLoop(_ files: Any?, _ dir: Any?, _ qemu: Any?, _ specsRev: Any?
                     }
                 }())
                 let b3 = ({
-                    if xatRgHas(modes, "o2") != nil {
+                    if (xatRgHas(modes, "o2")) != nil {
                         return xatRgPushBkt(
                             b2,
                             (heavy != nil ? 5 : 11),
@@ -4568,7 +4578,7 @@ func xatRgPrepareLoop(_ files: Any?, _ dir: Any?, _ qemu: Any?, _ specsRev: Any?
                     }
                 }())
                 let b5 = ({
-                    if xatRgHas(modes, "notc") != nil {
+                    if (xatRgHas(modes, "notc")) != nil {
                         return xatRgPushBkt(
                             b4,
                             (heavy != nil ? 2 : 8),
@@ -4616,7 +4626,7 @@ func xatRgPrepare(_ cfg: Any?, _ td: Any?) -> Any? {
 func xatRgCheckCerrRes(_ ok: Any?, _ comb: Any?, _ sub: Any?, _ label: Any?) -> Any? {
     if ok != nil {
         return label + " expected compile failure containing '" + sub + "' but compilation succeeded"
-    } else if xatContains(comb, sub) != nil {
+    } else if (xatContains(comb, sub)) != nil {
         return nil
     } else {
         return label + " compile failed without '" + sub + "': " + xatTrunc(comb, 200)
@@ -4660,7 +4670,7 @@ func xatRgExecO1(_ dm: Any?, _ comp: Any?, _ td: Any?, _ name: Any?, _ lp: Any?,
     let b1 = xatPathJoin(td, "rg_" + name + "_o1")
     if (mO1 != nil || mGc != nil) {
         let (ok0, comb0, dmh) = xatDmCompileEx(dm, comp, lp, b1, nil)
-        let (ok1, comb1) = ((cerr != nil && !(ok0 != nil) && dm != nil && !(xatContains(comb0, sub) != nil)) ? xatDmColdCompile(comp, lp, b1, nil) : (ok0, comb0))
+        let (ok1, comb1) = ((cerr != nil && !(ok0 != nil) && dm != nil && !((xatContains(comb0, sub)) != nil)) ? xatDmColdCompile(comp, lp, b1, nil) : (ok0, comb0))
         let rO1 = ({
             if mO1 != nil {
                 return ("o1", xatRgNoteLine(
@@ -4712,7 +4722,7 @@ func xatRgExecO1(_ dm: Any?, _ comp: Any?, _ td: Any?, _ name: Any?, _ lp: Any?,
 func xatRgExecO2(_ dm: Any?, _ comp: Any?, _ td: Any?, _ name: Any?, _ lp: Any?, _ exp: Any?, _ cerr: Any?, _ sub: Any?) -> Any? {
     let b2 = xatPathJoin(td, "rg_" + name + "_o2")
     let (ok0, comb0, dmh) = xatDmCompileEx(dm, comp, lp, b2, true)
-    let (ok2, comb2) = ((cerr != nil && !(ok0 != nil) && dm != nil && !(xatContains(comb0, sub) != nil)) ? xatDmColdCompile(comp, lp, b2, true) : (ok0, comb0))
+    let (ok2, comb2) = ((cerr != nil && !(ok0 != nil) && dm != nil && !((xatContains(comb0, sub)) != nil)) ? xatDmColdCompile(comp, lp, b2, true) : (ok0, comb0))
     let e2 = ({
         if cerr != nil {
             return xatRgCheckCerrRes(ok2, comb2, sub, "regress " + name + " -O2")
@@ -4840,8 +4850,8 @@ func xatRgUnitFailPairs(_ unit: Any?, _ msg: Any?) -> Any? {
     if kind == "eval" {
         return [("eval", (msg, nil))]
     } else if kind == "o1" {
-        let b = (xatRgHas(modes, "gc64k") != nil ? [("gc64k", (msg, nil))] : nil)
-        if xatRgHas(modes, "o1") != nil {
+        let b = ((xatRgHas(modes, "gc64k")) != nil ? [("gc64k", (msg, nil))] : nil)
+        if (xatRgHas(modes, "o1")) != nil {
             return (("o1", (msg, nil)), b)
         } else {
             return b
@@ -4996,12 +5006,12 @@ func xatRgPoolLoop(_ remJobs: Any?, _ pending: Any?, _ alive: Any?, _ resMap: An
 /// Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, `notc`, then `a64` when
 /// qemu-aarch64 is present) for deterministic result reporting.
 func xatRgDisplayModes(_ modes: Any?, _ qemu: Any?) -> Any? {
-    let tail = ((xatRgHas(modes, "a64") != nil && !(qemu == "")) ? ["a64"] : nil)
-    let n = (xatRgHas(modes, "notc") != nil ? ("notc", tail) : tail)
-    let a = (xatRgHas(modes, "eval") != nil ? ("eval", n) : n)
-    let b = (xatRgHas(modes, "gc64k") != nil ? ("gc64k", a) : a)
-    let c = (xatRgHas(modes, "o2") != nil ? ("o2", b) : b)
-    if xatRgHas(modes, "o1") != nil {
+    let tail = (((xatRgHas(modes, "a64")) != nil && !(qemu == "")) ? ["a64"] : nil)
+    let n = ((xatRgHas(modes, "notc")) != nil ? ("notc", tail) : tail)
+    let a = ((xatRgHas(modes, "eval")) != nil ? ("eval", n) : n)
+    let b = ((xatRgHas(modes, "gc64k")) != nil ? ("gc64k", a) : a)
+    let c = ((xatRgHas(modes, "o2")) != nil ? ("o2", b) : b)
+    if (xatRgHas(modes, "o1")) != nil {
         return ("o1", c)
     } else {
         return c
@@ -5035,7 +5045,7 @@ func xatRgFinishSpecs(_ specs: Any?, _ resMap: Any?, _ qemu: Any?, _ npass: Any?
         let modes = sp[3]
         let prepErr = sp[7]
         if prepErr != nil {
-            return xatRgFinishSpecs(specs.1, resMap, qemu, npass, errs + (errs == "" ? "" : "\n") + prepErr)
+            return xatRgFinishSpecs(specs.1, resMap, qemu, npass, errs + ((errs == "" ? "" : "\n")) + prepErr)
         } else {
             let dmodes = xatRgDisplayModes(modes, qemu)
             let res = xatRgCollectCaseModes(name, dmodes, resMap, nil, nil)
@@ -5044,7 +5054,7 @@ func xatRgFinishSpecs(_ specs: Any?, _ resMap: Any?, _ qemu: Any?, _ npass: Any?
             if e == nil {
                 return xatRgFinishSpecs(specs.1, resMap, qemu, npass + 1, errs)
             } else {
-                return xatRgFinishSpecs(specs.1, resMap, qemu, npass, errs + (errs == "" ? "" : "\n") + e)
+                return xatRgFinishSpecs(specs.1, resMap, qemu, npass, errs + ((errs == "" ? "" : "\n")) + e)
             }
         }
     }
@@ -5054,7 +5064,7 @@ func xatRgFinishSpecs(_ specs: Any?, _ resMap: Any?, _ qemu: Any?, _ npass: Any?
 func xatRgAnyNotcP(_ specs: Any?) -> Any? {
     if specs == nil {
         return nil
-    } else if xatRgHas(specs.0[3], "notc") != nil {
+    } else if (xatRgHas(specs.0[3], "notc")) != nil {
         return true
     } else {
         return xatRgAnyNotcP(specs.1)

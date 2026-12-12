@@ -179,7 +179,7 @@ private fun xavA64ChkInstG1(ins: List<Any?>, fnName: String, idx: Long, op: Any?
                 }
                 (xavA64LocalLblP(l) &&
                     !(xavAmirRtReservedLblP(l) != null) &&
-                    !(xavStrContainsP(l, "#") != null)) -> {
+                    !((xavStrContainsP(l, "#")) != null)) -> {
                     return ""
                 }
                 else -> {
@@ -728,13 +728,13 @@ fun xavA64LocalLblP(lbl: Any?): Boolean {
         !stringp(lbl) -> {
             return null
         }
-        (lbl.size >= 2L && stringEqAt(lbl, 0L, ".L") != null) -> {
+        (lbl.size >= 2L && (stringEqAt(lbl, 0L, ".L")) != null) -> {
             return true
         }
         (lbl.size >= 5L &&
-            (stringEqAt(lbl, 0L, "xjta_") != null ||
-                stringEqAt(lbl, 0L, "xjtd_") != null ||
-                stringEqAt(lbl, 0L, "xjtb_") != null)) -> {
+            ((stringEqAt(lbl, 0L, "xjta_")) != null ||
+                (stringEqAt(lbl, 0L, "xjtd_")) != null ||
+                (stringEqAt(lbl, 0L, "xjtb_")) != null)) -> {
             return true
         }
         else -> {
@@ -748,18 +748,18 @@ private fun xavA64DataLblP(lbl: Any?): Boolean {
     if (!stringp(lbl)) {
         return null
     } else {
-        return (xavStrStartsWithP(lbl, "xjtbl_") != null ||
-            xavStrStartsWithP(lbl, "xstr_") != null ||
-            xavStrStartsWithP(lbl, "xraw_") != null ||
-            xavStrStartsWithP(lbl, "xglb_") != null ||
-            xavStrStartsWithP(lbl, "xbig_") != null ||
-            xavStrStartsWithP(lbl, "xsym_") != null ||
-            xavStrStartsWithP(lbl, "xquo_") != null ||
-            xavStrStartsWithP(lbl, "xf64_") != null ||
-            xavStrStartsWithP(lbl, "xclo_") != null ||
-            xavStrStartsWithP(lbl, "xrt_") != null ||
-            xavStrStartsWithP(lbl, "rt_clo_") != null ||
-            xavStrStartsWithP(lbl, "rt_acr_clo_") != null)
+        return ((xavStrStartsWithP(lbl, "xjtbl_")) != null ||
+            (xavStrStartsWithP(lbl, "xstr_")) != null ||
+            (xavStrStartsWithP(lbl, "xraw_")) != null ||
+            (xavStrStartsWithP(lbl, "xglb_")) != null ||
+            (xavStrStartsWithP(lbl, "xbig_")) != null ||
+            (xavStrStartsWithP(lbl, "xsym_")) != null ||
+            (xavStrStartsWithP(lbl, "xquo_")) != null ||
+            (xavStrStartsWithP(lbl, "xf64_")) != null ||
+            (xavStrStartsWithP(lbl, "xclo_")) != null ||
+            (xavStrStartsWithP(lbl, "xrt_")) != null ||
+            (xavStrStartsWithP(lbl, "rt_clo_")) != null ||
+            (xavStrStartsWithP(lbl, "rt_acr_clo_")) != null)
     }
 }
 
@@ -768,7 +768,7 @@ private fun xavA64DataLblP(lbl: Any?): Boolean {
 fun xavA64TrapLblP(lbl: Any?): Boolean {
     return (stringp(lbl) &&
         (xavTrapLabelP(lbl) != null ||
-            xavStrStartsWithP(lbl, "rt_err_") != null ||
+            (xavStrStartsWithP(lbl, "rt_err_")) != null ||
             lbl == "rt_sb_stack_err" ||
             lbl == "rt_sb_cap_err" ||
             lbl == "rt_sandbox_fuel_err" ||
@@ -794,7 +794,7 @@ fun xavA64TargetPolicyErr(tgt: Any?, fnEntries: XaiStrSet, strictP: Boolean, fnN
         xavA64DataLblP(tgt) -> {
             return fnName + "@" + idx.toString() + ": forbidden transfer to data/closure label: " + tgt
         }
-        xavStrStartsWithP(tgt, "rt_") != null -> {
+        (xavStrStartsWithP(tgt, "rt_")) != null -> {
             when {
                 xavAmirVecScratchSize(tgt) > 0L -> {
                     return fnName + "@" + idx.toString() + ": x86-64-only scratch helper on AArch64: " + tgt
@@ -847,7 +847,7 @@ private fun xavA64AdrPolicyErr(lbl: Any?, fnEntries: XaiStrSet, localLbls: XaiSt
         (xavAmirRtReservedLblP(lbl) != null || xavAmirRtTrampCodeLblP(lbl) != null) -> {
             return fnName + "@" + idx.toString() + ": forbidden adr-lbl of runtime or trampoline label: " + lbl
         }
-        (xavStrStartsWithP(lbl, "rt_") != null &&
+        ((xavStrStartsWithP(lbl, "rt_")) != null &&
             !xavA64CloLblP(lbl) &&
             (!(xavAmirRtCallableP(lbl) != null) || xavAmirVecScratchSize(lbl) > 0L)) -> {
             return fnName + "@" + idx.toString() + ": forbidden adr-lbl of runtime data or internal label: " + lbl
@@ -855,7 +855,7 @@ private fun xavA64AdrPolicyErr(lbl: Any?, fnEntries: XaiStrSet, localLbls: XaiSt
         (strictP && !(xavAmirCloStrictUnprivP(lbl) != null)) -> {
             return fnName + "@" + idx.toString() + ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " + lbl
         }
-        ((xavAmirUserNsP(lbl, "xfn_") != null || xavAmirUserNsP(lbl, "xfn:") != null) &&
+        (((xavAmirUserNsP(lbl, "xfn_")) != null || (xavAmirUserNsP(lbl, "xfn:")) != null) &&
             !fnEntries.containsKey(lbl)) -> {
             when {
                 strictP -> {
@@ -885,14 +885,14 @@ private fun xavA64AdrLdrPolicyErr(lbl: Any?, fnEntries: XaiStrSet, fnName: Strin
         }
         (xavA64LocalLblP(lbl) ||
             fnEntries.containsKey(lbl) ||
-            xavAmirUserNsP(lbl, "xfn_") != null ||
-            xavAmirUserNsP(lbl, "xfn:") != null ||
-            xavAmirUserNsP(lbl, "xjtbl_") != null ||
+            (xavAmirUserNsP(lbl, "xfn_")) != null ||
+            (xavAmirUserNsP(lbl, "xfn:")) != null ||
+            (xavAmirUserNsP(lbl, "xjtbl_")) != null ||
             xavAmirRtTrampCodeLblP(lbl) != null) -> {
             return fnName + "@" + idx.toString() + ": forbidden adr-ldr-x of code or jump-table label: " + lbl
         }
         (xavAmirRtReservedLblP(lbl) != null ||
-            (xavStrStartsWithP(lbl, "rt_") != null && !(xavStrStartsWithP(lbl, "rt_val_") != null))) -> {
+            ((xavStrStartsWithP(lbl, "rt_")) != null && !((xavStrStartsWithP(lbl, "rt_val_")) != null))) -> {
             return fnName + "@" + idx.toString() + ": forbidden adr-ldr-x of runtime cell: " + lbl
         }
         else -> {
@@ -905,11 +905,11 @@ private fun xavA64AdrLdrPolicyErr(lbl: Any?, fnEntries: XaiStrSet, fnName: Strin
 // `xsym_*`, quoted constant `xq_*`, bignum `xbig_*`, runtime constant `rt_val_*`), not raw constant-pool bits.
 private fun xavA64ValueCellLblP(lbl: Any?): Boolean {
     return (stringp(lbl) &&
-        (xavStrStartsWithP(lbl, "xglb_") != null ||
-            xavStrStartsWithP(lbl, "xsym_") != null ||
-            xavStrStartsWithP(lbl, "xq_") != null ||
-            xavStrStartsWithP(lbl, "xbig_") != null ||
-            xavStrStartsWithP(lbl, "rt_val_") != null))
+        ((xavStrStartsWithP(lbl, "xglb_")) != null ||
+            (xavStrStartsWithP(lbl, "xsym_")) != null ||
+            (xavStrStartsWithP(lbl, "xq_")) != null ||
+            (xavStrStartsWithP(lbl, "xbig_")) != null ||
+            (xavStrStartsWithP(lbl, "rt_val_")) != null))
 }
 
 // Return the bitmask of GPRs `0..30` written by `ins` (excluding `sp=31`, including `stp-pre`/`ldp-post` base
@@ -2021,7 +2021,7 @@ private fun xavA64StepFsa(ins: List<Any?>, st: List<Any?>, csa: Long): Long {
                             val bT = if (roF64 != null) 0L else xavA64RegBit(b, null)
                             val iT = if (xavA64DynIndex(ins) >= 0L) xavA64RegBit(xavI3(ins), null) else 0L
                             ((!(roF64 != null) &&
-                                    (xavA64LoadReadsSaP(ins, st) || (st[23].size > 0L && xavA64LoadReadsHiP(ins, st) != null))) ||
+                                    (xavA64LoadReadsSaP(ins, st) || (st[23].size > 0L && (xavA64LoadReadsHiP(ins, st)) != null))) ||
                                 !((saAll and (bT or iT)) == 0L))
                         }
                         else -> {
@@ -2209,7 +2209,7 @@ private fun xavA64StepConsts(ins: List<Any?>, consts: XaiIntIntMap, wmask: Long,
             op == "adr-lbl" &&
             xavI1(ins) < 31L &&
             stringp(xavI2(ins)) &&
-            xavAmirUserNsP(xavI2(ins), "xba_dfk_") != null) -> {
+            (xavAmirUserNsP(xavI2(ins), "xba_dfk_")) != null) -> {
             return (c0 + (xavI1(ins) to -281474976710667L))
         }
         (roP &&
@@ -2217,7 +2217,7 @@ private fun xavA64StepConsts(ins: List<Any?>, consts: XaiIntIntMap, wmask: Long,
             xavI1(ins) < 31L &&
             xavI3(ins) == 2L &&
             stringp(xavI2(ins)) &&
-            xavAmirUserNsP(xavI2(ins), "xstr_") != null) -> {
+            (xavAmirUserNsP(xavI2(ins), "xstr_")) != null) -> {
             val bl = xlens.getOrDefault(xavI2(ins), -1L)
             if (bl > 0L && bl <= 16777215L) {
                 return (c0 + (xavI1(ins) to -281474976720000L - bl))
@@ -2582,7 +2582,7 @@ private fun xavA64StepPtrs(ins: List<Any?>, st: List<Any?>, wmask: Long, framed:
                     (op == "ldr-x" && (toff + xavI3(ins)) == 208L) -> {
                         return listOf(tc0, stk0, unk0 or rbit, ctop0 or rbit, ccand0, crec0)
                     }
-                    xavA64TcPlainLoadP(ins, toff) != null -> {
+                    (xavA64TcPlainLoadP(ins, toff)) != null -> {
                         return listOf(tc0, stk0, unk0, ctop0, ccand0, crec0)
                     }
                     else -> {
@@ -2779,10 +2779,10 @@ private fun xavA64StepHpPre(ins: List<Any?>, hpPre: XaiIntIntMap, consts: XaiInt
 // whose tagged address `+ 4` is a real closure value.
 private fun xavA64CloLblP(lbl: Any?): Boolean {
     return (stringp(lbl) &&
-        ((xavStrStartsWithP(lbl, "rt_clo_") != null &&
+        (((xavStrStartsWithP(lbl, "rt_clo_")) != null &&
                 !(lbl == "rt_clo_name") &&
                 !(lbl == "rt_clo_name_in_table")) ||
-            xavStrStartsWithP(lbl, "rt_acr_clo_") != null ||
+            (xavStrStartsWithP(lbl, "rt_acr_clo_")) != null ||
             xavScloLblP(lbl) != null))
 }
 
@@ -2837,7 +2837,7 @@ private fun xavA64CodeAddrMark(lbl: Any?, fnEntries: XaiStrSet, strictP: Boolean
             return 0L
         }
         (xavA64TrapLblP(lbl) ||
-            xavStrStartsWithP(lbl, "rt_tail_guard") != null ||
+            (xavStrStartsWithP(lbl, "rt_tail_guard")) != null ||
             lbl == "rt_alloc_clo" ||
             lbl == "rt_arena_unwind_to") -> {
             return 0L
@@ -2851,7 +2851,7 @@ private fun xavA64CodeAddrMark(lbl: Any?, fnEntries: XaiStrSet, strictP: Boolean
         xavRtVariadicNameP(lbl) != null -> {
             return 0L
         }
-        xavA64EnvFnP(lbl, fnEntries) != null -> {
+        (xavA64EnvFnP(lbl, fnEntries)) != null -> {
             return xavA64EnvEntryMark()
         }
         else -> {
@@ -3141,7 +3141,7 @@ private fun xavA64StepSa(ins: List<Any?>, st: List<Any?>, wmask: Long, csa: Long
         }
         (saRaw == 0L &&
             st[28] == 0L &&
-            run {
+            (run {
                 when (op) {
                     "movz", "movn", "mov-rr", "add-i", "sub-i", "add-i12", "sub-i12", "add-r", "sub-r", "orr-r", "eor-r", "and-r", "and-bm", "orr-bm", "eor-bm", "ubfm", "sbfm", "cset", "movk", "csel", "neg-r", "mvn-r", "mul", "adds-i", "subs-i" -> {
                         true
@@ -3150,7 +3150,7 @@ private fun xavA64StepSa(ins: List<Any?>, st: List<Any?>, wmask: Long, csa: Long
                         xavA64LoadAddrMask(ins) < 0L
                     }
                 }
-            } != null) -> {
+            }) != null) -> {
             return 0L
         }
         else -> {
@@ -3184,7 +3184,7 @@ private fun xavA64StepSa(ins: List<Any?>, st: List<Any?>, wmask: Long, csa: Long
                 lm >= 0L -> {
                     val lm1 = if (xstrB) lm and (xavA64RegBit(xavI2(ins), null) xor 2147483647L) else lm
                     val lSa = (!((lm1 and sa) == 0L) || (!xstrB && xavA64LoadReadsSaP(ins, st)))
-                    val lHi = (!((lm1 and hi) == 0L) || (!xstrB && st[23].size > 0L && xavA64LoadReadsHiP(ins, st) != null))
+                    val lHi = (!((lm1 and hi) == 0L) || (!xstrB && st[23].size > 0L && (xavA64LoadReadsHiP(ins, st)) != null))
                     return (if (lSa != null) sa0 or w30 else sa0) or ((if (lHi != null) hi0 or w30 else hi0) shl 30L)
                 }
                 (op == "and-bm" && xavI4(ins) <= 7L && (xavI4(ins) + ((64L - xavI3(ins)) and 63L)) < 12L) -> {
@@ -3234,15 +3234,15 @@ private fun xavA64LoadReadsSaP(ins: List<Any?>, st: List<Any?>): Boolean {
             val (isStk, boff) = xavA64StkBaseOff(b, st)
             if (isStk != null) {
                 val lo = boff + off
-                return (lo < st[0] || xavA64WordBitOverlapP(st[23], lo, lo + w, 2L) != null)
+                return (lo < st[0] || (xavA64WordBitOverlapP(st[23], lo, lo + w, 2L)) != null)
             } else {
                 val (isTc, toff) = xavA64TcBaseOff(b, st[14])
                 return (isTc != null &&
-                    run {
+                    (run {
                         val lo = toff + off
-                        (xavA64WordBitOverlapP(st[24], lo, lo + w, 2L) != null ||
-                            (st[24].containsKey(-16L) && xavA64TcWrOverlapP(lo, lo + w) != null))
-                    } != null)
+                        ((xavA64WordBitOverlapP(st[24], lo, lo + w, 2L)) != null ||
+                            (st[24].containsKey(-16L) && (xavA64TcWrOverlapP(lo, lo + w)) != null))
+                    }) != null)
             }
         }
     }
@@ -3337,7 +3337,7 @@ private fun xavA64CheckInstPolicy(ins: List<Any?>, st: List<Any?>, fnEntries: Xa
             val glbl = xavI3(ins)
             when {
                 !(stringp(glbl) &&
-                    (xavStrStartsWithP(glbl, "xglb_") != null || xavStrStartsWithP(glbl, "xpc_") != null)) -> {
+                    ((xavStrStartsWithP(glbl, "xglb_")) != null || (xavStrStartsWithP(glbl, "xpc_")) != null)) -> {
                     return fnName + "@" + idx.toString() + ": forbidden adr-str-x to non-global/counter label: " + glbl.toString()
                 }
                 !((xavA64GprValReadMask(ins) and (xavA64AllPtrMask(st) or st[33])) == 0L) -> {
@@ -3383,7 +3383,7 @@ private fun xavA64StepX9Save(ins: List<Any?>, st: List<Any?>, wmask: Long, nsp: 
                     null
                 } else {
                     (nsp > x9s ||
-                        run {
+                        (run {
                             val (isSt, base, lo, hi) = xavA64StoreSpan(ins)
                             if (!(isSt != null)) {
                                 null
@@ -3391,7 +3391,7 @@ private fun xavA64StepX9Save(ins: List<Any?>, st: List<Any?>, wmask: Long, nsp: 
                                 val (isStk, boff) = xavA64StkBaseOff(base, st)
                                 (isStk != null && (boff + lo) < (x9s + 16L) && (boff + hi) > x9s)
                             }
-                        } != null)
+                        }) != null)
                 }
             }
             if (clob != null) {
@@ -3492,7 +3492,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
     val isCall = (op == "bl" || op == "blr")
     val nonstGpr = (!(w30 == 0L) &&
         !(isCall != null) &&
-        !(run {
+        !((run {
             when (op) {
                 "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b", "casal-x", "casal-w", "casal-h", "casal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w", "stp-pre", "adr-str-x" -> {
                     true
@@ -3501,9 +3501,9 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                     null
                 }
             }
-        } != null))
+        }) != null))
     val pureAlu = (nonstGpr != null &&
-        run {
+        (run {
             when (op) {
                 "movn", "and-bm", "orr-bm", "eor-bm", "ubfm", "sbfm", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "neg-r", "mvn-r", "add-r", "sub-r", "orr-r", "eor-r", "and-r", "bic-r", "mul", "sdiv", "udiv" -> {
                     true
@@ -3512,7 +3512,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                     null
                 }
             }
-        } != null)
+        }) != null)
     val eSt = if (nonstGpr != null) "" else xavA64CheckStore(ins, st, strictP, fnName, idx, inPat, ctx[10])
     if (!(eSt == "")) {
         return Triple(null, st, eSt)
@@ -3552,7 +3552,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                 val (nub, num) = run {
                     if ((wmask and 2147483647L) == 0L ||
                         (st[7] == 0L &&
-                            run {
+                            (run {
                                 when (op) {
                                     "mov-rr", "movn", "movk", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "orr-bm", "eor-bm", "sbfm", "neg-r", "mvn-r", "add-r", "sub-r", "orr-r", "eor-r", "and-r", "bic-r", "mul", "sdiv", "udiv", "csel", "ldur-x", "ldr-x", "ldp-off", "adr-lbl", "adr-lbl-add" -> {
                                         true
@@ -3561,7 +3561,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                                         null
                                     }
                                 }
-                            } != null)) {
+                            }) != null)) {
                         Pair(st[6], st[7])
                     } else {
                         xavA64StepUbnds(ins, st[6], st[7], wmask)
@@ -3578,7 +3578,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                                 st[17] == 0L &&
                                 st[18] == 0L &&
                                 st[19] == 0L &&
-                                run {
+                                (run {
                                     when (op) {
                                         "movz", "movn", "cset", "movk", "and-bm", "orr-bm", "eor-bm", "ubfm", "sbfm", "neg-r", "mvn-r", "mul", "sdiv", "udiv", "adr-lbl", "adr-lbl-add" -> {
                                             true
@@ -3587,7 +3587,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                                             null
                                         }
                                     }
-                                } != null))) {
+                                }) != null))) {
                         listOf(st[14], st[15], st[16], st[17], st[18], st[19])
                     } else {
                         xavA64StepPtrs(ins, st, wmask, nfr, nsp, nfpo, t2InB)
@@ -3625,7 +3625,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                     }
                 }
                 val f0b = if (op == "bl" && xavI1(ins) == "rt_alloc") f0 or 1L else f0
-                val f1 = if (xavA64MvFlagsActiveP(op, ins, f0b, isCall, ctx) != null) xavA64StepMvFlags(ins, st, f0b, wmask, ctx[4], ctx[2]) else f0b
+                val f1 = if ((xavA64MvFlagsActiveP(op, ins, f0b, isCall, ctx)) != null) xavA64StepMvFlags(ins, st, f0b, wmask, ctx[4], ctx[2]) else f0b
                 val ncd = run {
                     when {
                         isCall != null -> {
@@ -3685,7 +3685,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                                 wmask,
                                 csa,
                                 ((op == "ldr-rb" || op == "ldr-rx" || op == "ldr-rw" || op == "ldr-rh") &&
-                                    xavA64RoLoadOkP(ins, st[13].getOrDefault(xavI2(ins), 0L), st[6], st[7]) != null)
+                                    (xavA64RoLoadOkP(ins, st[13].getOrDefault(xavI2(ins), 0L), st[6], st[7])) != null)
                             )
                         }
                     }
@@ -4085,7 +4085,7 @@ private fun xavA64MatchJtblBr(imap: List<Any?>, s: Long, i0: Long, dst: Long): T
             ad.first == "adr-lbl" &&
             xavI1(ad) == xavI2(ld) &&
             stringp(xavI2(ad)) &&
-            xavStrStartsWithP(xavI2(ad), "xjtbl_") != null) {
+            (xavStrStartsWithP(xavI2(ad), "xjtbl_")) != null) {
             return Triple(true, xavI2(ad), xavI3(ld))
         } else {
             return Triple(null, "", -1L)
@@ -4114,7 +4114,7 @@ private fun xavA64JtblTargets(slots: List<Any?>, l2b: XaiStrIntMap, st: List<Any
 private fun xavA64CatchEnterAtP(imap: List<Any?>, s: Long, lim: Long, k: Long): Boolean {
     return (k >= s &&
         (k + 5L) < lim &&
-        run {
+        (run {
             val i0 = imap[k.toInt()]
             val i1 = imap[(k + 1L).toInt()]
             val i3 = imap[(k + 3L).toInt()]
@@ -4126,7 +4126,7 @@ private fun xavA64CatchEnterAtP(imap: List<Any?>, s: Long, lim: Long, k: Long): 
                 xavI2(i1) == 31L &&
                 xavI1(i1) < 31L &&
                 !(xavI1(i1) == xavI3(i0)) &&
-                run {
+                (run {
                     val r = xavI3(i0)
                     val tt = xavI1(i1)
                     (imap[(k + 2L).toInt()] == listOf("str-x", tt, r, 16L) &&
@@ -4135,8 +4135,8 @@ private fun xavA64CatchEnterAtP(imap: List<Any?>, s: Long, lim: Long, k: Long): 
                         xavA64LocalLblP(nth(2L, i3)) &&
                         imap[(k + 4L).toInt()] == listOf("str-x", tt, r, 24L) &&
                         imap[(k + 5L).toInt()] == listOf("str-x", r, 28L, 208L))
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
@@ -4144,7 +4144,7 @@ private fun xavA64CatchEnterAtP(imap: List<Any?>, s: Long, lim: Long, k: Long): 
 private fun xavA64CatchEnter5AtP(imap: List<Any?>, s: Long, lim: Long, k: Long): Boolean {
     return (k >= s &&
         (k + 4L) < lim &&
-        run {
+        (run {
             val i0 = imap[k.toInt()]
             val i1 = imap[(k + 1L).toInt()]
             val i2 = imap[(k + 2L).toInt()]
@@ -4168,7 +4168,7 @@ private fun xavA64CatchEnter5AtP(imap: List<Any?>, s: Long, lim: Long, k: Long):
                     (imap[(k + 3L).toInt()] == listOf("stp-off", t1, t2, r, 2L) &&
                         imap[(k + 4L).toInt()] == listOf("str-x", r, 28L, 208L))
                 })
-        } != null)
+        }) != null)
 }
 
 // Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1.
@@ -4394,10 +4394,10 @@ private fun xavA64TopStoreP(ins: List<Any?>, st: List<Any?>): Boolean {
         op == "stp-q-off") {
         val (isSt, base, lo, hi) = xavA64StoreSpan(ins)
         return (isSt != null &&
-            run {
+            (run {
                 val (isTc, toff) = xavA64TcBaseOff(base, st[14])
                 (isTc != null && (toff + lo) < 216L && (toff + hi) > 208L)
-            } != null)
+            }) != null)
     } else {
         return null
     }
@@ -4439,7 +4439,7 @@ private fun xavA64StepBlkBody(imap: List<Any?>, s: Long, i: Long, lim: Long, st:
     } else {
         val ins = imap[i.toInt()]
         val op = ins.first
-        if (run {
+        if ((run {
                 when (op) {
                     "lbl", "nop", "align32", "cmp-i", "cmp-r", "cmp-r-lsl", "tst-bm", "tst-r", "ccmp-i", "cmp-sp", "fcmp-d", "fcmp-s", "cmn-i", "cmn-r" -> {
                         true
@@ -4448,7 +4448,7 @@ private fun xavA64StepBlkBody(imap: List<Any?>, s: Long, i: Long, lim: Long, st:
                         null
                     }
                 }
-            } != null &&
+            }) != null &&
             (st[20] and 65537L) == 0L &&
             st[31] == 0L &&
             (!(ctx[8] != null) || ((st[20] shr 10L) and 31L) >= 30L)) {
@@ -4476,7 +4476,7 @@ private fun xavA64StepBlkBody(imap: List<Any?>, s: Long, i: Long, lim: Long, st:
                 (!(ok != null) || !(fe == "")) -> {
                     return listOf(null, st, if (!(ok != null)) err else fe, acc, null)
                 }
-                !(run {
+                !((run {
                     when (op) {
                         "bl", "blr", "str-x", "stur-x", "stp-off", "stp-pre", "str-w", "stur-w", "str-h", "stur-h", "str-b", "stur-b", "str-d", "stur-d", "str-s", "stur-s", "str-q", "stur-q", "stp-d-off", "stp-q-off" -> {
                             true
@@ -4485,7 +4485,7 @@ private fun xavA64StepBlkBody(imap: List<Any?>, s: Long, i: Long, lim: Long, st:
                             null
                         }
                     }
-                } != null) -> {
+                }) != null) -> {
                     return xavA64StepBlkBody(
                         imap,
                         s,
@@ -4573,8 +4573,8 @@ private fun xavA64StepTerm(imap: List<Any?>, b: Long, nb: Long, s: Long, e: Long
                             return Triple(null, null, pe)
                         }
                         (!(ee == "") &&
-                            !(xavStrStartsWithP(tgt, "rt_") != null) &&
-                            !(xavA64EnvFnP(tgt, fnEntries) != null)) -> {
+                            !((xavStrStartsWithP(tgt, "rt_")) != null) &&
+                            !((xavA64EnvFnP(tgt, fnEntries)) != null)) -> {
                             return Triple(null, null, ee)
                         }
                         !(se == "") -> {
@@ -4659,8 +4659,8 @@ private fun xavA64StepTerm(imap: List<Any?>, b: Long, nb: Long, s: Long, e: Long
                                 return Triple(null, null, pe)
                             }
                             (!(ee == "") &&
-                                !(xavStrStartsWithP(tgt, "rt_") != null) &&
-                                !(xavA64EnvFnP(tgt, fnEntries) != null)) -> {
+                                !((xavStrStartsWithP(tgt, "rt_")) != null) &&
+                                !((xavA64EnvFnP(tgt, fnEntries)) != null)) -> {
                                 return Triple(null, null, ee)
                             }
                             !(se == "") -> {
@@ -4803,7 +4803,7 @@ private fun xavA64EntryEdgesBad(edges: List<Any?>): Any? {
 // x9 (instruction `i` names the branch in the diagnostic).
 private fun xavA64PushEdgesEnv(edges: List<Any?>, inMap: Map<Long, List<Any?>>, wl: List<Any?>, fnName: String, fnEntries: XaiStrSet, i: Long): List<Any?> /* (Boolean, Map<Long, List<Any?>>, List<Any?>, String) */ {
     val bad = xavA64EntryEdgesBad(edges)
-    if (bad != null && xavA64EnvFnP(fnName, fnEntries) != null) {
+    if (bad != null && (xavA64EnvFnP(fnName, fnEntries)) != null) {
         return listOf(
             null,
             inMap,
@@ -4991,7 +4991,7 @@ private fun xavA64DupEntryErr(fents: Any?, seen: XaiStrSet, sModeP: Boolean): St
             !(pairp(fe) && stringp(fe.first)) -> {
                 return "malformed AArch64 MIR function entry"
             }
-            !(xavA64FnLblOkP(fe.first, sModeP) != null) -> {
+            !((xavA64FnLblOkP(fe.first, sModeP)) != null) -> {
                 return "forbidden AArch64 MIR function label outside the user code namespaces: " + fe.first
             }
             seen.containsKey(fe.first) -> {
@@ -5033,10 +5033,10 @@ fun xavA64VerifyFn(fent: List<Any?>, fnEntries: XaiStrSet, strictP: Boolean): Tr
 // A verified body is then handed to the W13 cold-safepoint and Tier-2 shards with the dump's AIR-L module `lmod`.
 private fun xavA64VerifyFnCfg(fent: List<Any?>, fnEntries: XaiStrSet, strictP: Boolean, cfg: Any?, lmod: Any?, ctx: List<Any?>): Triple<Boolean, String, Long> {
     val flen = xavListLen(fent)
-    if (!((flen == 5L || flen == 6L || (flen == 7L && xavMirEvElemP(nth(6L, fent)) != null)) &&
+    if (!((flen == 5L || flen == 6L || (flen == 7L && (xavMirEvElemP(nth(6L, fent))) != null)) &&
         stringp(nth(0L, fent)) &&
-        fixnump(nth(1L, fent)) != null &&
-        fixnump(nth(2L, fent)) != null &&
+        (fixnump(nth(1L, fent))) != null &&
+        (fixnump(nth(2L, fent))) != null &&
         pairp(nth(4L, fent)))) {
         return Triple(null, "malformed AArch64 MIR function entry shape", 0L)
     } else {
@@ -5165,7 +5165,7 @@ private fun xavA64VerifyFnsLoop(fents: Any?, fnEntries: XaiStrSet, strictP: Bool
 fun xavA64VerifyFormRt(form: Any?, rtTbls: List<Any?>): List<Any?> /* (Boolean, String, Long, Long, Long) */ {
     when {
         !(pairp(xavMirDumpRootOf(form, "a64")) &&
-            xavMirDumpLenOkP(xavMirDumpRootOf(form, "a64"), form) != null &&
+            (xavMirDumpLenOkP(xavMirDumpRootOf(form, "a64"), form)) != null &&
             stringp(nth(1L, form))) -> {
             return listOf(null, "malformed xa-air-a64-mir-dump root form", 0L, 0L, 0L)
         }
@@ -5213,8 +5213,8 @@ fun xavA64VerifyFormRt(form: Any?, rtTbls: List<Any?>): List<Any?> /* (Boolean, 
                         return listOf(true, "OK", nfH + nfL, 0L, 0L)
                     }
                     else -> {
-                        val dup = (xavA64DupEntryErr(mirFns, emptyMap(), mode == "a64-alien-s") != null ||
-                            if (!(strictP != null) && (hmod != null || lmod != null)) xavA64CheckUnprivD4aFns(mirFns) else null != null)
+                        val dup = ((xavA64DupEntryErr(mirFns, emptyMap(), mode == "a64-alien-s")) != null ||
+                            (if (!(strictP != null) && (hmod != null || lmod != null)) xavA64CheckUnprivD4aFns(mirFns) else null) != null)
                         if (dup != null) {
                             return listOf(null, "[" + mode + " A64-MIR] " + dup, nfH + nfL, 0L, 0L)
                         } else {
@@ -5244,13 +5244,13 @@ fun xavA64VerifyFormRt(form: Any?, rtTbls: List<Any?>): List<Any?> /* (Boolean, 
                             )
                             val am1 = run {
                                 if (am == null &&
-                                    xavListFold(
+                                    (xavListFold(
                                         { acc: Boolean, c ->
-                                            (acc || (pairp(c.second) && xavA64AnyInSetP(nth(6L, c.second), cfgm) != null))
+                                            (acc || (pairp(c.second) && (xavA64AnyInSetP(nth(6L, c.second), cfgm)) != null))
                                         },
                                         null,
                                         cfgs
-                                    ) != null) {
+                                    )) != null) {
                                     xavA64ArgMasks(cfgs)
                                 } else {
                                     am

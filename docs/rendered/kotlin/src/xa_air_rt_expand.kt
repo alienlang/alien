@@ -50,7 +50,7 @@ fun xaAirRtSSlice(x: Any?, env: Any?): Any? {
 // Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
 fun xaAirRtSMutSlice(x: Any?, env: Any?): Any? {
     val b = xaAirRtSBinding(x, env)
-    if (pairp(b) && nth(2L, b) != null) {
+    if (pairp(b) && (nth(2L, b)) != null) {
         return b
     } else {
         error("Alien-S: put! requires a (slice u8 mut) parameter")
@@ -63,7 +63,7 @@ fun xaAirRtSParams(ps: Any?, env: Any?, abiRev: Any?, ptrRev: Any?): Any? {
         return listOf(env, reverse(abiRev), reverse(ptrRev))
     } else {
         val p = ps.first
-        val valid = if (xaAirRtSFormP(p, 2L) != null) true else error("Alien-S: expected (name type) parameter")
+        val valid = if ((xaAirRtSFormP(p, 2L)) != null) true else error("Alien-S: expected (name type) parameter")
         val nm = xaAirRtSName(p.first)
         val ty = nth(1L, p)
         when {
@@ -224,7 +224,7 @@ fun xaAirRtSDirectP(fs: Any?, a: Any?, b: Any?, c: Any?): Any? {
 
 // Returns true if a - b <= c follows from fs.
 fun xaAirRtSProve(fs: Any?, a: Any?, b: Any?, c: Any?): Any? {
-    if (xaAirRtSDirectP(fs, a, b, c) != null) {
+    if ((xaAirRtSDirectP(fs, a, b, c)) != null) {
         return true
     } else {
         val k = xaAirRtSBound(fs, a, b)
@@ -251,8 +251,8 @@ fun xaAirRtSAtoms(fs: Any?, acc: Any?): Any? {
     } else {
         val a = nth(0L, fs.first)
         val b = nth(1L, fs.first)
-        val acc1 = if (xaAirRtInListP(a, acc) != null) acc else Pair(a, acc)
-        return xaAirRtSAtoms(fs.second, if (xaAirRtInListP(b, acc1) != null) acc1 else Pair(b, acc1))
+        val acc1 = if ((xaAirRtInListP(a, acc)) != null) acc else Pair(a, acc)
+        return xaAirRtSAtoms(fs.second, if ((xaAirRtInListP(b, acc1)) != null) acc1 else Pair(b, acc1))
     }
 }
 
@@ -342,7 +342,7 @@ fun xaAirRtSSarOfLenP(a: Any?, lenNm: Any?): Any? {
     return (alen > (9L + slen) &&
         substring(a, 0L, 9L) == "xa-s-sar-" &&
         substring(a, alen - slen, alen) == "-" + lenNm &&
-        xaAirRtSDigitsP(a, 9L, alen - slen) != null)
+        (xaAirRtSDigitsP(a, 9L, alen - slen)) != null)
 }
 
 // Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
@@ -354,7 +354,7 @@ fun xaAirRtSSarAtomsFor(atoms: Any?, lenNm: Any?, acc: Any?): Any? {
         return xaAirRtSSarAtomsFor(
             atoms.second,
             lenNm,
-            if (xaAirRtSSarOfLenP(a, lenNm) != null) Pair(a, acc) else acc
+            if ((xaAirRtSSarOfLenP(a, lenNm)) != null) Pair(a, acc) else acc
         )
     }
 }
@@ -484,7 +484,7 @@ fun xaAirRtSCommon(xs: Any?, ys: Any?, acc: Any?): Any? {
         xs == null -> {
             return acc
         }
-        xaAirRtInListP(xs.first, ys) != null -> {
+        (xaAirRtInListP(xs.first, ys)) != null -> {
             return xaAirRtSCommon(xs.second, ys, Pair(xs.first, acc))
         }
         else -> {
@@ -529,7 +529,7 @@ fun xaAirRtSMentionsP(stk: Any?, names: Any?): Any? {
             return null
         }
         symbolp(stk.first) -> {
-            if (xaAirRtInListP(stk.first, names) != null) {
+            if ((xaAirRtInListP(stk.first, names)) != null) {
                 return true
             } else {
                 return xaAirRtSMentionsP(stk.second, names)
@@ -555,7 +555,7 @@ fun xaAirRtSAssigned(stk: Any?, acc: Any?): Any? {
         }
         (stk.first.first == "set!" && pairp(stk.first.second) && symbolp(nth(1L, stk.first))) -> {
             val nm = symbolToString(nth(1L, stk.first))
-            return xaAirRtSAssigned(stk.second, if (xaAirRtInListP(nm, acc) != null) acc else Pair(nm, acc))
+            return xaAirRtSAssigned(stk.second, if ((xaAirRtInListP(nm, acc)) != null) acc else Pair(nm, acc))
         }
         else -> {
             return xaAirRtSAssigned(Pair(stk.first.first, Pair(stk.first.second, stk.second)), acc)
@@ -631,7 +631,7 @@ fun xaAirRtSSyms(stk: Any?, acc: Any?): Any? {
         symbolp(stk.first) -> {
             return xaAirRtSSyms(
                 stk.second,
-                if (stk.first == null || xaAirRtInListP(stk.first, acc) != null) acc else Pair(stk.first, acc)
+                if (stk.first == null || (xaAirRtInListP(stk.first, acc)) != null) acc else Pair(stk.first, acc)
             )
         }
         pairp(stk.first) -> {
@@ -653,14 +653,14 @@ fun xaAirRtSFlowSyms(stk: Any?, acc: Any?): Any? {
         symbolp(stk.first) -> {
             return xaAirRtSFlowSyms(
                 stk.second,
-                if (stk.first == null || xaAirRtInListP(stk.first, acc) != null) acc else Pair(stk.first, acc)
+                if (stk.first == null || (xaAirRtInListP(stk.first, acc)) != null) acc else Pair(stk.first, acc)
             )
         }
         (pairp(stk.first) &&
-            xaAirRtInListP(
+            (xaAirRtInListP(
                 stk.first.first,
                 listOf("at", "at-unchecked", "load-u16", "load-u32", "load-u64", "field-get")
-            ) != null) -> {
+            )) != null) -> {
             return xaAirRtSFlowSyms(stk.second, acc)
         }
         pairp(stk.first) -> {
@@ -682,17 +682,17 @@ fun xaAirRtSValueSyms(stk: Any?, acc: Any?): Any? {
             symbolp(x) -> {
                 return xaAirRtSValueSyms(
                     stk.second,
-                    if (x == null || xaAirRtInListP(x, acc) != null) acc else Pair(x, acc)
+                    if (x == null || (xaAirRtInListP(x, acc)) != null) acc else Pair(x, acc)
                 )
             }
-            (xaAirRtSFormP(x, 2L) != null && x.first == "len") -> {
+            ((xaAirRtSFormP(x, 2L)) != null && x.first == "len") -> {
                 return xaAirRtSValueSyms(Pair(nth(1L, x), stk.second), acc)
             }
-            (xaAirRtSFormP(x, 3L) != null &&
-                xaAirRtInListP(x.first, listOf("+", "-", "*", "bit-and", "shr", "shl", "sar")) != null) -> {
+            ((xaAirRtSFormP(x, 3L)) != null &&
+                (xaAirRtInListP(x.first, listOf("+", "-", "*", "bit-and", "shr", "shl", "sar"))) != null) -> {
                 return xaAirRtSValueSyms(Pair(nth(1L, x), Pair(nth(2L, x), stk.second)), acc)
             }
-            (xaAirRtSFormP(x, 4L) != null && x.first == "if") -> {
+            ((xaAirRtSFormP(x, 4L)) != null && x.first == "if") -> {
                 return xaAirRtSValueSyms(Pair(nth(2L, x), Pair(nth(3L, x), stk.second)), acc)
             }
             else -> {
@@ -708,7 +708,7 @@ fun xaAirRtSRelAdd(xs: Any?, rel: Any?, changed: Any?): Any? {
         xs == null -> {
             return Pair(changed, rel)
         }
-        xaAirRtInListP(xs.first, rel) != null -> {
+        (xaAirRtInListP(xs.first, rel)) != null -> {
             return xaAirRtSRelAdd(xs.second, rel, changed)
         }
         else -> {
@@ -723,7 +723,7 @@ fun xaAirRtSRelAnyP(xs: Any?, rel: Any?): Any? {
         xs == null -> {
             return null
         }
-        xaAirRtInListP(xs.first, rel) != null -> {
+        (xaAirRtInListP(xs.first, rel)) != null -> {
             return true
         }
         else -> {
@@ -737,10 +737,10 @@ fun xaAirRtSRelAnyP(xs: Any?, rel: Any?): Any? {
 fun xaAirRtSRelFlow(x: Any?, e: Any?, rel: Any?, changed: Any?): Any? {
     val xs = xaAirRtSValueSyms(listOf(e), null)
     when {
-        xaAirRtInListP(x, rel) != null -> {
+        (xaAirRtInListP(x, rel)) != null -> {
             return xaAirRtSRelAdd(xs, rel, changed)
         }
-        xaAirRtSRelAnyP(xs, rel) != null -> {
+        (xaAirRtSRelAnyP(xs, rel)) != null -> {
             return xaAirRtSRelAdd(listOf(x), rel, changed)
         }
         else -> {
@@ -755,7 +755,7 @@ fun xaAirRtSRelBinds(bs: Any?, rel: Any?, changed: Any?): Any? {
         !pairp(bs) -> {
             return Pair(changed, rel)
         }
-        (xaAirRtSFormP(bs.first, 3L) != null && symbolp(bs.first.first)) -> {
+        ((xaAirRtSFormP(bs.first, 3L)) != null && symbolp(bs.first.first)) -> {
             val r = xaAirRtSRelFlow(bs.first.first, nth(2L, bs.first), rel, changed)
             return xaAirRtSRelBinds(bs.second, r.second, r.first)
         }
@@ -769,7 +769,7 @@ fun xaAirRtSRelBinds(bs: Any?, rel: Any?, changed: Any?): Any? {
 private fun xaAirRtSConstLoopVar(f: Any?): Any? {
     val c = nth(1L, f)
     val body = f.second.second
-    if (xaAirRtSFormP(c, 3L) != null &&
+    if ((xaAirRtSFormP(c, 3L)) != null &&
         (c.first == "<" || c.first == "<=") &&
         symbolp(nth(1L, c)) &&
         pairp(body) &&
@@ -780,10 +780,10 @@ private fun xaAirRtSConstLoopVar(f: Any?): Any? {
         }) {
         val v = nth(1L, c)
         val last = (xaAirRtSSplitLast(body, null)).second
-        if (xaAirRtSFormP(last, 3L) != null &&
+        if ((xaAirRtSFormP(last, 3L)) != null &&
             last.first == "set!" &&
             nth(1L, last) == v &&
-            xaAirRtSFormP(nth(2L, last), 3L) != null &&
+            (xaAirRtSFormP(nth(2L, last), 3L)) != null &&
             (nth(2L, last)).first == "+" &&
             nth(1L, nth(2L, last)) == v &&
             numberp(nth(2L, nth(2L, last))) &&
@@ -813,7 +813,7 @@ fun xaAirRtSRelPass(stk: Any?, rel: Any?, changed: Any?): Any? {
             val n = xaListLen(f)
             val r = run {
                 when {
-                    (xaAirRtInListP(
+                    ((xaAirRtInListP(
                             op,
                             listOf(
                                 "at", "load-u16", "load-u32", "load-u64", "put!", "put-u16!", "put-u32!",
@@ -822,7 +822,7 @@ fun xaAirRtSRelPass(stk: Any?, rel: Any?, changed: Any?): Any? {
                                 "mmio-put-u64!", "atomic-load-acq-u64", "atomic-store-rel-u64!",
                                 "atomic-cas-u64!", "atomic-xadd-u64!"
                             )
-                        ) != null &&
+                        )) != null &&
                         n >= 3L) -> {
                         xaAirRtSRelAdd(xaAirRtSSyms(listOf(nth(2L, f)), null), rel, changed)
                     }
@@ -844,9 +844,9 @@ fun xaAirRtSRelPass(stk: Any?, rel: Any?, changed: Any?): Any? {
                         }
                     }
                     (n == 3L &&
-                        xaAirRtInListP(op, listOf("<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>=")) != null) -> {
+                        (xaAirRtInListP(op, listOf("<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="))) != null) -> {
                         val xs = xaAirRtSFlowSyms(f.second, null)
-                        if (xaAirRtSRelAnyP(xs, rel) != null) {
+                        if ((xaAirRtSRelAnyP(xs, rel)) != null) {
                             xaAirRtSRelAdd(xs, rel, changed)
                         } else {
                             Pair(changed, rel)
@@ -885,7 +885,7 @@ fun xaAirRtSSliceSyms(ps: Any?, acc: Any?): Any? {
         !pairp(ps) -> {
             return acc
         }
-        (xaAirRtSFormP(ps.first, 2L) != null && pairp(nth(1L, ps.first)) && symbolp(ps.first.first)) -> {
+        ((xaAirRtSFormP(ps.first, 2L)) != null && pairp(nth(1L, ps.first)) && symbolp(ps.first.first)) -> {
             return xaAirRtSSliceSyms(ps.second, Pair(ps.first.first, acc))
         }
         else -> {
@@ -910,7 +910,7 @@ fun xaAirRtSRelP(a: Any?, env: Any?): Any? {
         a == xaAirRtSZero() ||
         (a.size >= 9L && substring(a, 0L, 9L) == "xa-s-len-") ||
         (a.size >= 9L && substring(a, 0L, 9L) == "xa-s-sar-") ||
-        xaSbHasP(a, rel) != null)
+        (xaSbHasP(a, rel)) != null)
 }
 
 // Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
@@ -929,7 +929,7 @@ fun xaAirRtSConstForm(x: Any?, env: Any?): Any? {
         (stbl == null || !pairp(x)) -> {
             return null
         }
-        (xaAirRtSFormP(x, 2L) != null && x.first == "sizeof" && symbolp(nth(1L, x))) -> {
+        ((xaAirRtSFormP(x, 2L)) != null && x.first == "sizeof" && symbolp(nth(1L, x))) -> {
             val se = xaSbGet(symbolToString(nth(1L, x)), stbl)
             if (se == null) {
                 return null
@@ -937,7 +937,7 @@ fun xaAirRtSConstForm(x: Any?, env: Any?): Any? {
                 return nth(0L, se.second)
             }
         }
-        (xaAirRtSFormP(x, 3L) != null &&
+        ((xaAirRtSFormP(x, 3L)) != null &&
             x.first == "offsetof" &&
             symbolp(nth(1L, x)) &&
             symbolp(nth(2L, x))) -> {
@@ -994,7 +994,7 @@ fun xaAirRtSLinAtom(x: Any?, env: Any?): Any? {
                 return null
             }
         }
-        (xaAirRtSFormP(x, 2L) != null && x.first == "len" && symbolp(nth(1L, x))) -> {
+        ((xaAirRtSFormP(x, 2L)) != null && x.first == "len" && symbolp(nth(1L, x))) -> {
             val e = if ((nth(1L, x)) == null) null else xaSbGet(symbolToString(nth(1L, x)), env)
             if (e != null && pairp(e.second)) {
                 return Pair(symbolToString(nth(1L, e.second)), 0L)
@@ -1002,9 +1002,9 @@ fun xaAirRtSLinAtom(x: Any?, env: Any?): Any? {
                 return null
             }
         }
-        (xaAirRtSFormP(x, 3L) != null &&
+        ((xaAirRtSFormP(x, 3L)) != null &&
             x.first == "sar" &&
-            xaAirRtSFormP(nth(1L, x), 2L) != null &&
+            (xaAirRtSFormP(nth(1L, x), 2L)) != null &&
             (nth(1L, x)).first == "len" &&
             symbolp(nth(1L, nth(1L, x)))) -> {
             val sh = xaAirRtSSmallLitEnv(nth(2L, x), env)
@@ -1024,7 +1024,7 @@ fun xaAirRtSLinAtom(x: Any?, env: Any?): Any? {
 // Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 // Returns (innermost-term . constants innermost-first).
 fun xaAirRtSLinPeel(x: Any?, env: Any?, ks: Any?): Any? {
-    if (xaAirRtSFormP(x, 3L) != null && (x.first == "+" || x.first == "-")) {
+    if ((xaAirRtSFormP(x, 3L)) != null && (x.first == "+" || x.first == "-")) {
         val kr = xaAirRtSSmallLitEnv(nth(2L, x), env)
         val kl = if (x.first == "+") xaAirRtSSmallLitEnv(nth(1L, x), env) else null
         when {
@@ -1051,7 +1051,7 @@ fun xaAirRtSLinSum(fs: Any?, p: Any?, k: Any?, ks: Any?): Any? {
         }
         else -> {
             val k1 = k + ks.first
-            if (xaAirRtSSmallP(k1) != null && xaAirRtSRoomP(fs, p, k1) != null) {
+            if (xaAirRtSSmallP(k1) != null && (xaAirRtSRoomP(fs, p, k1)) != null) {
                 return xaAirRtSLinSum(fs, p, k1, ks.second)
             } else {
                 return null
@@ -1083,7 +1083,7 @@ fun xaAirRtSFactLin(fs: Any?, la: Any?, lb: Any?, c: Any?): Any? {
 // Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil.
 fun xaAirRtSRelLin(x: Any?, env: Any?, fs: Any?): Any? {
     val l = xaAirRtSLin(x, env, fs)
-    if (l != null && xaAirRtSRelP(l.first, env) != null) {
+    if (l != null && (xaAirRtSRelP(l.first, env)) != null) {
         return l
     } else {
         return null
@@ -1092,7 +1092,7 @@ fun xaAirRtSRelLin(x: Any?, env: Any?, fs: Any?): Any? {
 
 // Returns true if linear term l is provably >= 0.
 fun xaAirRtSNonnegP(fs: Any?, l: Any?): Any? {
-    return (l != null && xaAirRtSProve(fs, xaAirRtSZero(), l.first, l.second) != null)
+    return (l != null && (xaAirRtSProve(fs, xaAirRtSZero(), l.first, l.second)) != null)
 }
 
 // Adds the facts implied by comparison `(op a b)` evaluating to pol.
@@ -1144,10 +1144,10 @@ fun xaAirRtSCmpFactsLin(op: Any?, a: Any?, b: Any?, pol: Any?, env: Any?, fs: An
         (op == "u<" || op == "u<=") -> {
             val strict = if (op == "u<") -1L else 0L
             when {
-                (pol != null && xaAirRtSNonnegP(fs_2, lb) != null) -> {
+                (pol != null && (xaAirRtSNonnegP(fs_2, lb)) != null) -> {
                     return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, la, 0L), la, lb, strict)
                 }
-                (!(pol != null) && xaAirRtSNonnegP(fs_2, la) != null) -> {
+                (!(pol != null) && (xaAirRtSNonnegP(fs_2, la)) != null) -> {
                     return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, lb, 0L), lb, la, -1L - strict)
                 }
                 else -> {
@@ -1187,7 +1187,7 @@ fun xaAirRtSCondFacts(c: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
                 }
             }
             (n == 3L &&
-                xaAirRtInListP(op, listOf("<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>=")) != null) -> {
+                (xaAirRtInListP(op, listOf("<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="))) != null) -> {
                 return xaAirRtSCmpFacts(op, nth(1L, c), nth(2L, c), pol, env, fs)
             }
             else -> {
@@ -1230,7 +1230,9 @@ fun xaAirRtSMaskUpper(e: Any?, env: Any?, fs: Any?): Any? {
     val c = xaAirRtSConstForm(e, env)
     val k = if (numberp(e)) e else c
     val hi = if (k == null) xaAirRtSUpper(e, env, fs) else k
-    if (hi != null && hi >= 0L && (k != null || xaAirRtSNonnegP(fs, xaAirRtSLin(e, env, fs)) != null)) {
+    if (hi != null &&
+        hi >= 0L &&
+        (k != null || (xaAirRtSNonnegP(fs, xaAirRtSLin(e, env, fs))) != null)) {
         return hi
     } else {
         return null
@@ -1249,7 +1251,7 @@ fun xaAirRtSUpperAtom(e: Any?, env: Any?, fs: Any?): Any? {
                 return null
             }
         }
-        (xaAirRtSFormP(e, 3L) != null && e.first == "shr") -> {
+        ((xaAirRtSFormP(e, 3L)) != null && e.first == "shr") -> {
             val k = nth(2L, e)
             val n = if (numberp(k)) ((k % 64L) + 64L) % 64L else 0L
             if (n > 0L) {
@@ -1307,9 +1309,9 @@ fun xaAirRtSUpperLoop(work: Any?, vals: Any?, env: Any?, fs: Any?): Any? {
         when {
             op == "expr" -> {
                 val e = nth(1L, work.first)
-                val bin = if (xaAirRtSFormP(e, 3L) != null) e.first else null
+                val bin = if ((xaAirRtSFormP(e, 3L)) != null) e.first else null
                 when {
-                    xaAirRtInListP(bin, listOf("bit-and", "+", "*")) != null -> {
+                    (xaAirRtInListP(bin, listOf("bit-and", "+", "*"))) != null -> {
                         return xaAirRtSUpperLoop(
                             Pair(listOf("expr", nth(1L, e)), Pair(listOf("expr", nth(2L, e)), Pair(listOf(bin), rest))),
                             vals,
@@ -1381,7 +1383,7 @@ fun xaAirRtSPow2Shift(c: Any?): Any? {
 
 // Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
 fun xaAirRtSScaleExpr(e: Any?, env: Any?): Any? {
-    if (!(xaAirRtSFormP(e, 3L) != null)) {
+    if (!((xaAirRtSFormP(e, 3L)) != null)) {
         return null
     } else {
         val op = e.first
@@ -1419,7 +1421,7 @@ fun xaAirRtSScaleExpr(e: Any?, env: Any?): Any? {
 // Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
 // Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
 fun xaAirRtSSarMargin(fs: Any?, lb: Any?, sarAtom: Any?, k: Any?): Any? {
-    if (!(xaAirRtSNonnegP(fs, lb) != null)) {
+    if (!((xaAirRtSNonnegP(fs, lb)) != null)) {
         return null
     } else {
         val ub = xaAirRtSBound(fs, lb.first, sarAtom)
@@ -1489,7 +1491,7 @@ fun xaAirRtSSarBounds(fs: Any?, e: Any?, env: Any?): Any? {
         val lb = xaAirRtSLin(sc.first, env, fs)
         val k = sc.second
         val pfx = "xa-s-sar-" + k.toString() + "-"
-        if (xaAirRtSNonnegP(fs, lb) != null) {
+        if ((xaAirRtSNonnegP(fs, lb)) != null) {
             return xaAirRtSSarBoundsLoop(xaAirRtSAtoms(fs, null), pfx, pfx.length, fs, lb, k, null)
         } else {
             return null
@@ -1522,17 +1524,17 @@ fun xaAirRtSScaledInboundsP(idx: Any?, n: Any?, w: Any?, env: Any?, fs: Any?): A
         val k = sc.second
         val sarAtom = xaAirRtSSarAtom(k, n)
         val margin = if (lb == null) null else xaAirRtSSarMargin(fs, lb, sarAtom, k)
-        return (margin != null && margin >= w && xaAirRtSDispSafeP(pk.second, 0L, margin - w) != null)
+        return (margin != null && margin >= w && (xaAirRtSDispSafeP(pk.second, 0L, margin - w)) != null)
     }
 }
 
 // Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
 fun xaAirRtSAssign(fs: Any?, x: Any?, e: Any?, env: Any?): Any? {
     when {
-        !(xaAirRtSRelP(x, env) != null) -> {
+        !((xaAirRtSRelP(x, env)) != null) -> {
             return xaAirRtSElim(fs, x)
         }
-        (xaAirRtSFormP(e, 4L) != null && e.first == "if") -> {
+        ((xaAirRtSFormP(e, 4L)) != null && e.first == "if") -> {
             return xaAirRtSAssignIf(fs, x, e, env)
         }
         else -> {
@@ -1570,18 +1572,18 @@ fun xaAirRtSCheckMode(idx: Any?, sl: Any?, w: Any?, env: Any?, fs: Any?): Any? {
     val l = xaAirRtSLin(idx, env, fs)
     val n = symbolToString(nth(1L, sl))
     val lo = xaAirRtSNonnegP(fs, l)
-    val hi = (l != null && xaAirRtSProve(fs, l.first, n, 0L - (l.second + w)) != null)
+    val hi = (l != null && (xaAirRtSProve(fs, l.first, n, 0L - (l.second + w))) != null)
     when {
-        ((lo != null && hi != null) || xaAirRtSScaledInboundsP(idx, n, w, env, fs) != null) -> {
+        ((lo != null && hi != null) || (xaAirRtSScaledInboundsP(idx, n, w, env, fs)) != null) -> {
             return "none"
         }
         hi != null -> {
             return "neg"
         }
-        (w > 1L && xaAirRtSProve(fs, xaAirRtSZero(), n, 0L - w) != null) -> {
+        (w > 1L && (xaAirRtSProve(fs, xaAirRtSZero(), n, 0L - w)) != null) -> {
             return "range"
         }
-        (lo != null && w > 1L && xaAirRtSSmallTopP(fs, l, w) != null) -> {
+        (lo != null && w > 1L && (xaAirRtSSmallTopP(fs, l, w)) != null) -> {
             return "bounded"
         }
         lo != null -> {
@@ -1609,7 +1611,7 @@ fun xaAirRtSProvable(fs: Any?, cands: Any?, acc: Any?): Any? {
         return xaAirRtSProvable(
             fs,
             cands.second,
-            if (xaAirRtSProve(fs, nth(0L, c), nth(1L, c), nth(2L, c)) != null) Pair(c, acc) else acc
+            if ((xaAirRtSProve(fs, nth(0L, c), nth(1L, c), nth(2L, c))) != null) Pair(c, acc) else acc
         )
     }
 }
@@ -1620,8 +1622,8 @@ fun xaAirRtSCandsYs(ys: Any?, x: Any?, dfw: Any?, dbw: Any?, assigned: Any?, acc
         return acc
     } else {
         val y = ys.first
-        val ef = if (dfw == null || xaAirRtInListP(y, assigned) != null) null else xaSbGetVal(y, dfw)
-        val eb = if (dbw == null || xaAirRtInListP(y, assigned) != null) null else xaSbGetVal(y, dbw)
+        val ef = if (dfw == null || (xaAirRtInListP(y, assigned)) != null) null else xaSbGetVal(y, dfw)
+        val eb = if (dbw == null || (xaAirRtInListP(y, assigned)) != null) null else xaSbGetVal(y, dbw)
         val acc1 = if (ef == null) acc else xaAirRtSFactAdd(acc, y, x, ef)
         return xaAirRtSCandsYs(
             ys.second,
@@ -1706,52 +1708,52 @@ fun xaAirRtSExprType(x: Any?, env: Any?, fs: Any?): Any? {
         (pairp(x) && xaAirProperListP(x) != null) -> {
             val op = x.first
             when {
-                (op == "len" && xaAirRtSFormP(x, 2L) != null) -> {
+                (op == "len" && (xaAirRtSFormP(x, 2L)) != null) -> {
                     return Pair("i64", nth(1L, xaAirRtSSlice(nth(1L, x), env)))
                 }
-                (op == "at" && xaAirRtSFormP(x, 3L) != null) -> {
+                (op == "at" && (xaAirRtSFormP(x, 3L)) != null) -> {
                     val sl = xaAirRtSSlice(nth(1L, x), env)
                     val idx = xaAirRtSExpr(nth(2L, x), "i64", env, fs)
                     val mode = xaAirRtSCheckMode(nth(2L, x), sl, 1L, env, fs)
                     return Pair("i64", if (mode == "none") xaAirRtSEmitElidedLoad(1L, 0L, sl, nth(2L, x), idx, env, fs) else listOf("xa-s-byte-at", mode, sl.first, nth(1L, sl), idx))
                 }
-                (op == "at-unchecked" && xaAirRtSFormP(x, 3L) != null) -> {
+                (op == "at-unchecked" && (xaAirRtSFormP(x, 3L)) != null) -> {
                     val sl = xaAirRtSSlice(nth(1L, x), env)
                     val idx = xaAirRtSExpr(nth(2L, x), "i64", env, fs)
                     return Pair("i64", listOf("zext", "i64", listOf("load", "i8", sl.first, idx)))
                 }
-                (op == "load-u64" && xaAirRtSFormP(x, 3L) != null) -> {
+                (op == "load-u64" && (xaAirRtSFormP(x, 3L)) != null) -> {
                     val sl = xaAirRtSSlice(nth(1L, x), env)
                     val idx = xaAirRtSExpr(nth(2L, x), "i64", env, fs)
                     val mode = xaAirRtSCheckMode(nth(2L, x), sl, 8L, env, fs)
                     return Pair("i64", if (mode == "none") xaAirRtSEmitElidedLoad(8L, 0L, sl, nth(2L, x), idx, env, fs) else listOf("xa-s-load-u64", mode, sl.first, nth(1L, sl), idx))
                 }
-                ((op == "load-u16" || op == "load-u32") && xaAirRtSFormP(x, 3L) != null) -> {
+                ((op == "load-u16" || op == "load-u32") && (xaAirRtSFormP(x, 3L)) != null) -> {
                     val w = if (op == "load-u16") 2L else 4L
                     val sl = xaAirRtSSlice(nth(1L, x), env)
                     val idx = xaAirRtSExpr(nth(2L, x), "i64", env, fs)
                     val mode = xaAirRtSCheckMode(nth(2L, x), sl, w, env, fs)
                     return Pair("i64", if (mode == "none") xaAirRtSEmitElidedLoad(w, 0L, sl, nth(2L, x), idx, env, fs) else listOf("xa-s-load-w", w, 0L, mode, sl.first, nth(1L, sl), idx))
                 }
-                (xaAirRtInListP(op, listOf("mmio-load-u8", "mmio-load-u16", "mmio-load-u32", "mmio-load-u64")) != null &&
-                    xaAirRtSFormP(x, 3L) != null) -> {
+                ((xaAirRtInListP(op, listOf("mmio-load-u8", "mmio-load-u16", "mmio-load-u32", "mmio-load-u64"))) != null &&
+                    (xaAirRtSFormP(x, 3L)) != null) -> {
                     return Pair("i64", xaAirRtSMmioForm(x, env, fs, null))
                 }
                 xaAirRtSIsaExprP(op) != null -> {
                     return Pair("i64", xaAirRtSExpandIsaExpr(x, env, fs))
                 }
-                ((op == "atomic-load-acq-u64" && xaAirRtSFormP(x, 3L) != null) ||
-                    (op == "atomic-xadd-u64!" && xaAirRtSFormP(x, 4L) != null) ||
-                    (op == "atomic-cas-u64!" && xaAirRtSFormP(x, 5L) != null)) -> {
+                ((op == "atomic-load-acq-u64" && (xaAirRtSFormP(x, 3L)) != null) ||
+                    (op == "atomic-xadd-u64!" && (xaAirRtSFormP(x, 4L)) != null) ||
+                    (op == "atomic-cas-u64!" && (xaAirRtSFormP(x, 5L)) != null)) -> {
                     return Pair("i64", xaAirRtSAtomicForm(x, env, fs))
                 }
-                (op == "sizeof" && xaAirRtSFormP(x, 2L) != null) -> {
+                (op == "sizeof" && (xaAirRtSFormP(x, 2L)) != null) -> {
                     return Pair("i64", nth(0L, xaAirRtSLookupStruct(nth(1L, x), env)))
                 }
-                (op == "offsetof" && xaAirRtSFormP(x, 3L) != null) -> {
+                (op == "offsetof" && (xaAirRtSFormP(x, 3L)) != null) -> {
                     return Pair("i64", nth(0L, xaAirRtSLookupField(nth(1L, x), nth(2L, x), env)))
                 }
-                (op == "field-get" && xaAirRtSFormP(x, 5L) != null) -> {
+                (op == "field-get" && (xaAirRtSFormP(x, 5L)) != null) -> {
                     val fld = xaAirRtSLookupField(nth(1L, x), nth(2L, x), env)
                     val off = nth(0L, fld)
                     val w = nth(1L, fld)
@@ -1763,29 +1765,29 @@ fun xaAirRtSExprType(x: Any?, env: Any?, fs: Any?): Any? {
                 (op == "call-leaf" && xaListLen(x) >= 2L) -> {
                     return Pair("i64", xaAirRtSExpandCallLeaf(nth(1L, x), x.second.second, env, fs))
                 }
-                (xaAirRtSUnopP(op) != null && xaAirRtSFormP(x, 2L) != null) -> {
-                    val _isr = if (op == "popcnt" && xaSbGetVal("xa-s-isr", env) != null) error("Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves") else true
+                (xaAirRtSUnopP(op) != null && (xaAirRtSFormP(x, 2L)) != null) -> {
+                    val _isr = if (op == "popcnt" && (xaSbGetVal("xa-s-isr", env)) != null) error("Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves") else true
                     val e = xaAirRtSExpr(nth(1L, x), "i64", env, fs)
                     return Pair("i64", if (op == "bit-not") listOf("xor", e, -1L) else listOf(op, e))
                 }
                 (op == "if" &&
-                    xaAirRtSFormP(x, 4L) != null &&
+                    (xaAirRtSFormP(x, 4L)) != null &&
                     (xaAirRtSBlIf(nth(1L, x), nth(2L, x), nth(3L, x), env, fs)) != null) -> {
                     return Pair("i64", xaAirRtSBlIf(nth(1L, x), nth(2L, x), nth(3L, x), env, fs))
                 }
-                (op == "if" && xaAirRtSFormP(x, 4L) != null) -> {
+                (op == "if" && (xaAirRtSFormP(x, 4L)) != null) -> {
                     val c = xaAirRtSExpr(nth(1L, x), "bool", env, fs)
                     val a = xaAirRtSExpr(nth(2L, x), "i64", env, xaAirRtSCondFacts(nth(1L, x), true, env, fs))
                     val b = xaAirRtSExpr(nth(3L, x), "i64", env, xaAirRtSCondFacts(nth(1L, x), null, env, fs))
                     return Pair("i64", run {
                         if ((xaSbGet("xa-s-fns", env)) != null &&
-                            xaAirRtSBlCondP(nth(1L, x), env) != null &&
-                            ((xaAirRtSFormP(nth(2L, x), 3L) != null &&
+                            (xaAirRtSBlCondP(nth(1L, x), env)) != null &&
+                            (((xaAirRtSFormP(nth(2L, x), 3L)) != null &&
                                     (nth(2L, x)).first == "-" &&
                                     nth(1L, nth(2L, x)) == 0L &&
                                     symbolp(nth(3L, x)) &&
                                     nth(2L, nth(2L, x)) == nth(3L, x)) ||
-                                (xaAirRtSFormP(nth(3L, x), 3L) != null &&
+                                ((xaAirRtSFormP(nth(3L, x), 3L)) != null &&
                                     (nth(3L, x)).first == "-" &&
                                     nth(1L, nth(3L, x)) == 0L &&
                                     symbolp(nth(2L, x)) &&
@@ -1799,16 +1801,16 @@ fun xaAirRtSExprType(x: Any?, env: Any?, fs: Any?): Any? {
                 ((op == "and" || op == "or") && xaListLen(x) >= 2L) -> {
                     return Pair("bool", Pair(op, xaAirRtSBoolArgs(x.second, op == "and", env, fs, null)))
                 }
-                (op == "not" && xaAirRtSFormP(x, 2L) != null) -> {
+                (op == "not" && (xaAirRtSFormP(x, 2L)) != null) -> {
                     return Pair("bool", listOf("not", xaAirRtSExpr(nth(1L, x), "bool", env, fs)))
                 }
-                (xaAirRtSFormP(x, 3L) != null && xaAirRtSBinopP(op) != null) -> {
+                ((xaAirRtSFormP(x, 3L)) != null && xaAirRtSBinopP(op) != null) -> {
                     val math = xaAirRtInListP(op, listOf("+", "-", "*", "umulh", "mulh", "bit-and", "bit-or", "bit-xor"))
                     val a = xaAirRtSExpr(nth(1L, x), "i64", env, fs)
                     val b = xaAirRtSExpr(nth(2L, x), "i64", env, fs)
                     return Pair(if (math != null) "i64" else "bool", listOf(xaAirRtSBinopTarget(op), a, b))
                 }
-                (xaAirRtSFormP(x, 3L) != null && xaAirRtSShiftP(op) != null) -> {
+                ((xaAirRtSFormP(x, 3L)) != null && xaAirRtSShiftP(op) != null) -> {
                     val a = xaAirRtSExpr(nth(1L, x), "i64", env, fs)
                     val b = xaAirRtSExpr(nth(2L, x), "i64", env, fs)
                     return Pair("i64", xaAirRtSShiftExpr(op, a, b))
@@ -1920,7 +1922,7 @@ fun xaAirRtSEqRoot(fs: Any?, cur: Any?, atom: Any?, baseK: Any?, maxOff: Any?, e
             xaSbGetVal(b, env) == "i64" &&
             (baseK + d) >= 0L &&
             (baseK + d) <= maxOff &&
-            xaAirRtSDirectP(fs, b, atom, 0L - d) != null) {
+            (xaAirRtSDirectP(fs, b, atom, 0L - d)) != null) {
             return xaAirRtSEqRoot(fs, cur.second, atom, baseK, maxOff, env, b, d)
         } else {
             return xaAirRtSEqRoot(fs, cur.second, atom, baseK, maxOff, env, bestR, bestD)
@@ -2009,7 +2011,7 @@ fun xaAirRtSValAtomInRangeP(e: Any?, vmax: Any?, env: Any?, fs: Any?): Any? {
         }
         else -> {
             val l = xaAirRtSLin(e, env, fs)
-            val hi = if (xaAirRtSNonnegP(fs, l) != null) xaAirRtSUpper(e, env, fs) else null
+            val hi = if ((xaAirRtSNonnegP(fs, l)) != null) xaAirRtSUpper(e, env, fs) else null
             return (hi != null && hi <= vmax)
         }
     }
@@ -2034,13 +2036,13 @@ fun xaAirRtSValRangeLoop(stk: Any?, env: Any?, fuel: Any?): Any? {
                 vmax < 0L -> {
                     return null
                 }
-                xaAirRtSValAtomInRangeP(e, vmax, env, fs) != null -> {
+                (xaAirRtSValAtomInRangeP(e, vmax, env, fs)) != null -> {
                     return xaAirRtSValRangeLoop(rest, env, fuel - 1L)
                 }
-                (xaAirRtSFormP(e, 3L) != null && e.first == "bit-and") -> {
+                ((xaAirRtSFormP(e, 3L)) != null && e.first == "bit-and") -> {
                     when {
-                        (xaAirRtSValAtomInRangeP(nth(1L, e), vmax, env, fs) != null ||
-                            xaAirRtSValAtomInRangeP(nth(2L, e), vmax, env, fs) != null) -> {
+                        ((xaAirRtSValAtomInRangeP(nth(1L, e), vmax, env, fs)) != null ||
+                            (xaAirRtSValAtomInRangeP(nth(2L, e), vmax, env, fs)) != null) -> {
                             return xaAirRtSValRangeLoop(rest, env, fuel - 1L)
                         }
                         else -> {
@@ -2048,14 +2050,17 @@ fun xaAirRtSValRangeLoop(stk: Any?, env: Any?, fuel: Any?): Any? {
                         }
                     }
                 }
-                (xaAirRtSFormP(e, 3L) != null && (e.first == "bit-or" || e.first == "bit-xor")) -> {
+                ((xaAirRtSFormP(e, 3L)) != null && (e.first == "bit-or" || e.first == "bit-xor")) -> {
                     return xaAirRtSValRangeLoop(
                         Pair(listOf(nth(1L, e), vmax, fs), Pair(listOf(nth(2L, e), vmax, fs), rest)),
                         env,
                         fuel - 1L
                     )
                 }
-                (xaAirRtSFormP(e, 3L) != null && e.first == "shr" && numberp(nth(2L, e)) && !(f64p(nth(2L, e)))) -> {
+                ((xaAirRtSFormP(e, 3L)) != null &&
+                    e.first == "shr" &&
+                    numberp(nth(2L, e)) &&
+                    !(f64p(nth(2L, e)))) -> {
                     val n = ((nth(2L, e) % 64L) + 64L) % 64L
                     when {
                         (n > 0L && (xaAirOptPow2Val(64L - n, 1L) - 1L) <= vmax) -> {
@@ -2074,7 +2079,7 @@ fun xaAirRtSValRangeLoop(stk: Any?, env: Any?, fuel: Any?): Any? {
                         }
                     }
                 }
-                (xaAirRtSFormP(e, 4L) != null && e.first == "if") -> {
+                ((xaAirRtSFormP(e, 4L)) != null && e.first == "if") -> {
                     return xaAirRtSValRangeLoop(
                         Pair(listOf(nth(2L, e), vmax, xaAirRtSCondFacts(nth(1L, e), true, env, fs)), Pair(listOf(nth(3L, e), vmax, xaAirRtSCondFacts(nth(1L, e), null, env, fs)), rest)),
                         env,
@@ -2144,7 +2149,7 @@ fun xaAirRtSEmitElidedStore(w: Any?, extraOff: Any?, sl: Any?, idxSrc: Any?, idx
     val ms = xaAirRtSMemSym(w)
     val vmax = xaAirRtSVmax(w)
     val litOk = (vmax >= 0L && numberp(`val`) && !f64p(`val`) && `val` >= 0L && `val` <= vmax)
-    val valOk = (w == 8L || litOk != null || xaAirRtSValInRangeP(valSrc, vmax, env, fs, 8L) != null)
+    val valOk = (w == 8L || litOk != null || (xaAirRtSValInRangeP(valSrc, vmax, env, fs, 8L)) != null)
     val sp = xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs)
     val vform = if (w == 8L) `val` else listOf("trunc", ms, `val`)
     when {
@@ -2203,7 +2208,7 @@ fun xaAirRtSMmioAlignedP(sl: Any?, idx: Any?, w: Any?, fs: Any?): Any? {
         (numberp(idx) &&
             !f64p(idx) &&
             (idx % w) == 0L &&
-            xaAirRtSDirectP(
+            (xaAirRtSDirectP(
                 fs,
                 run {
                     when {
@@ -2220,7 +2225,7 @@ fun xaAirRtSMmioAlignedP(sl: Any?, idx: Any?, w: Any?, fs: Any?): Any? {
                 } + symbolToString(nth(1L, sl)),
                 xaAirRtSZero(),
                 0L
-            ) != null))
+            )) != null))
 }
 
 // Describes a checked read as (slice index span width), or nil for a different expression.
@@ -2229,7 +2234,7 @@ fun xaAirRtSReadSpan(e: Any?, env: Any?): Any? {
         !pairp(e) -> {
             return null
         }
-        xaAirRtSFormP(e, 3L) != null -> {
+        (xaAirRtSFormP(e, 3L)) != null -> {
             val op = e.first
             when {
                 op == "at" -> {
@@ -2264,13 +2269,13 @@ fun xaAirRtSReadSpan(e: Any?, env: Any?): Any? {
                 }
             }
         }
-        (e.first == "atomic-xadd-u64!" && xaAirRtSFormP(e, 4L) != null) -> {
+        (e.first == "atomic-xadd-u64!" && (xaAirRtSFormP(e, 4L)) != null) -> {
             return listOf(nth(1L, e), nth(2L, e), 8L, 8L)
         }
-        (e.first == "atomic-cas-u64!" && xaAirRtSFormP(e, 5L) != null) -> {
+        (e.first == "atomic-cas-u64!" && (xaAirRtSFormP(e, 5L)) != null) -> {
             return listOf(nth(1L, e), nth(2L, e), 8L, 8L)
         }
-        (e.first == "field-get" && xaAirRtSFormP(e, 5L) != null) -> {
+        (e.first == "field-get" && (xaAirRtSFormP(e, 5L)) != null) -> {
             val fld = xaAirRtSLookupField(nth(1L, e), nth(2L, e), env)
             return listOf(nth(3L, e), nth(4L, e), nth(0L, fld) + nth(1L, fld), nth(1L, fld))
         }
@@ -2366,7 +2371,7 @@ fun xaAirRtSBindings(bs: Any?, env: Any?, fs: Any?, acc: Any?, names: Any?): Any
         return listOf(reverse(acc), env, fs, names)
     } else {
         val b = bs.first
-        val valid = if (xaAirRtSFormP(b, 3L) != null && nth(1L, b) == "i64") true else error("Alien-S: expected (name i64 initializer)")
+        val valid = if ((xaAirRtSFormP(b, 3L)) != null && nth(1L, b) == "i64") true else error("Alien-S: expected (name i64 initializer)")
         val nm = xaAirRtSName(b.first)
         val e = nth(2L, b)
         val init = xaAirRtSExpr(e, "i64", env, fs)
@@ -2388,12 +2393,12 @@ fun xaAirRtSLetBindings(bs: Any?, outerEnv: Any?, bodyEnv: Any?, fs0: Any?, fs: 
         return listOf(reverse(acc), bodyEnv, fs, xaAirRtSSymNames(syms, null))
     } else {
         val b = bs.first
-        val valid = if (xaAirRtSFormP(b, 3L) != null && nth(1L, b) == "i64") true else error("Alien-S: expected (name i64 initializer)")
+        val valid = if ((xaAirRtSFormP(b, 3L)) != null && nth(1L, b) == "i64") true else error("Alien-S: expected (name i64 initializer)")
         val nm = xaAirRtSName(b.first)
         val dup = if ((xaSbGet(nm, seen)) == null) true else error("Alien-S: duplicate let binding " + nm)
         val e = nth(2L, b)
         val init = xaAirRtSExpr(e, "i64", outerEnv, fs0)
-        val fs1 = if (xaAirRtSMentionsP(listOf(e), syms) != null) xaAirRtSElim(fs, nm) else xaAirRtSAssign(xaAirRtSAfterRead(e, outerEnv, fs0, fs), nm, e, outerEnv)
+        val fs1 = if ((xaAirRtSMentionsP(listOf(e), syms)) != null) xaAirRtSElim(fs, nm) else xaAirRtSAssign(xaAirRtSAfterRead(e, outerEnv, fs0, fs), nm, e, outerEnv)
         return xaAirRtSLetBindings(
             bs.second,
             outerEnv,
@@ -2427,10 +2432,10 @@ fun xaAirRtSStmts(xs: Any?, env: Any?, fs: Any?, brk: Any?, acc: Any?, exits: An
         return xaAirRtSStmts(
             ys.second,
             env,
-            if (nth(2L, r) != null) fs else nth(1L, r),
+            if ((nth(2L, r)) != null) fs else nth(1L, r),
             nth(3L, r),
             Pair(nth(0L, r), acc),
-            (exits != null || nth(2L, r) != null)
+            (exits != null || (nth(2L, r)) != null)
         )
     }
 }
@@ -2456,9 +2461,9 @@ fun xaAirRtSArm(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
 // Returns `(i-sym k bound-form bound-atom)` when `c` is `(<=|< (+ i K) bound)` (or `(+ K i)`) with `1 <= K <= 4096`
 // and loop-invariant `i64` `bound` (local symbol or `(len s)`), else `nil`.
 private fun xaAirRtSMatchAddCmp(c: Any?, env: Any?, assigned: Any?): Any? {
-    if (!(xaAirRtSFormP(c, 3L) != null &&
+    if (!((xaAirRtSFormP(c, 3L)) != null &&
         (c.first == "<=" || c.first == "<") &&
-        xaAirRtSFormP(nth(1L, c), 3L) != null &&
+        (xaAirRtSFormP(nth(1L, c), 3L)) != null &&
         (nth(1L, c)).first == "+")) {
         return null
     } else {
@@ -2496,10 +2501,10 @@ private fun xaAirRtSMatchAddCmp(c: Any?, env: Any?, assigned: Any?): Any? {
                 when {
                     (symbolp(rhs) &&
                         xaAirRtSBinding(rhs, env) == "i64" &&
-                        !(xaAirRtInListP(symbolToString(rhs), assigned) != null)) -> {
+                        !((xaAirRtInListP(symbolToString(rhs), assigned)) != null)) -> {
                         symbolToString(rhs)
                     }
-                    (xaAirRtSFormP(rhs, 2L) != null && rhs.first == "len" && symbolp(nth(1L, rhs))) -> {
+                    ((xaAirRtSFormP(rhs, 2L)) != null && rhs.first == "len" && symbolp(nth(1L, rhs))) -> {
                         val e = xaSbGet(symbolToString(nth(1L, rhs)), env)
                         if (e != null && pairp(e.second)) {
                             symbolToString(nth(1L, e.second))
@@ -2525,8 +2530,8 @@ private fun xaAirRtSMatchAddCmp(c: Any?, env: Any?, assigned: Any?): Any? {
 private fun xaAirRtSRewriteAddCmp(c: Any?, env: Any?, fs: Any?, assigned: Any?): Any? {
     val m = xaAirRtSMatchAddCmp(c, env, assigned)
     if (m != null &&
-        xaAirRtSRoomP(fs, symbolToString(nth(0L, m)), nth(1L, m)) != null &&
-        xaAirRtSRoomP(fs, nth(3L, m), 0L - nth(1L, m)) != null) {
+        (xaAirRtSRoomP(fs, symbolToString(nth(0L, m)), nth(1L, m))) != null &&
+        (xaAirRtSRoomP(fs, nth(3L, m), 0L - nth(1L, m))) != null) {
         return listOf(c.first, nth(0L, m), listOf("-", nth(2L, m), nth(1L, m)))
     } else {
         return c
@@ -2546,7 +2551,7 @@ fun xaAirRtSWhileFix(x: Any?, env: Any?, base: Any?, cands: Any?, brk: Any?, ass
         null,
         null
     )
-    val kept = if (nth(2L, r) != null) cands else xaAirRtSProvable(nth(1L, r), cands, null)
+    val kept = if ((nth(2L, r)) != null) cands else xaAirRtSProvable(nth(1L, r), cands, null)
     if (xaListLen(kept) < xaListLen(cands)) {
         return xaAirRtSWhileFix(x, env, base, kept, brk, assigned)
     } else {
@@ -2630,7 +2635,7 @@ fun xaAirRtSMmioForm(x: Any?, env: Any?, fs: Any?, writeP: Any?): Any? {
         writeP != null -> {
             return Pair("xa-s-mmio-put", append(args, listOf(xaAirRtSExpr(nth(3L, x), "i64", env, fs))))
         }
-        (mode == "none" && xaAirRtSMmioAlignedP(sl, idx, w, fs) != null) -> {
+        (mode == "none" && (xaAirRtSMmioAlignedP(sl, idx, w, fs)) != null) -> {
             if (w == 8L) {
                 return listOf("load-vol", "i64", sl.first, idx)
             } else {
@@ -2709,7 +2714,7 @@ fun xaAirRtSStmt(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
                     brk
                 )
             }
-            (xaAirRtInListP(op, listOf("mmio-put-u8!", "mmio-put-u16!", "mmio-put-u32!", "mmio-put-u64!")) != null &&
+            ((xaAirRtInListP(op, listOf("mmio-put-u8!", "mmio-put-u16!", "mmio-put-u32!", "mmio-put-u64!"))) != null &&
                 n == 4L) -> {
                 val w = run {
                     when {
@@ -2738,7 +2743,7 @@ fun xaAirRtSStmt(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
             xaAirRtSIsaStmtP(op) != null -> {
                 return listOf(xaAirRtSExpandIsaStmt(x, env, fs), fs, null, brk)
             }
-            (op == "let-mv" && n >= 4L && xaAirProperListP(nth(1L, x)) != null) -> {
+            (op == "let-mv" && n >= 4L && (xaAirProperListP(nth(1L, x))) != null) -> {
                 return xaAirRtSExpandLetMv(x, env, fs, brk)
             }
             (((op == "atomic-store-rel-u64!" || op == "atomic-xadd-u64!") && n == 4L) ||
@@ -2751,7 +2756,7 @@ fun xaAirRtSStmt(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
                     brk
                 )
             }
-            (n == 1L && xaAirRtInListP(op, listOf("fence-acq", "fence-rel", "fence-seq")) != null) -> {
+            (n == 1L && (xaAirRtInListP(op, listOf("fence-acq", "fence-rel", "fence-seq"))) != null) -> {
                 return listOf(
                     listOf(
                         "fence",
@@ -2798,7 +2803,7 @@ fun xaAirRtSStmt(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
                     return listOf(listOf("break"), fs, true, Pair(fs, brk))
                 }
             }
-            (op == "let" && n >= 3L && xaAirProperListP(nth(1L, x)) != null) -> {
+            (op == "let" && n >= 3L && (xaAirProperListP(nth(1L, x))) != null) -> {
                 return xaAirRtSScope(
                     "let",
                     xaAirRtSLetBindings(nth(1L, x), env, env, fs, fs, emptyMap(), null, null),
@@ -2806,7 +2811,7 @@ fun xaAirRtSStmt(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
                     brk
                 )
             }
-            (op == "let*" && n >= 3L && xaAirProperListP(nth(1L, x)) != null) -> {
+            (op == "let*" && n >= 3L && (xaAirProperListP(nth(1L, x))) != null) -> {
                 return xaAirRtSScope("let*", xaAirRtSBindings(nth(1L, x), env, fs, null, null), x.second.second, brk)
             }
             (op == "if" && (n == 3L || n == 4L)) -> {
@@ -2876,16 +2881,16 @@ fun xaAirRtSBlAtomP(x: Any?, env: Any?): Any? {
 // True when x is an atom or one total ALU operation over atoms (no slice access or call, so evaluating it never traps).
 fun xaAirRtSBlTermP(x: Any?, env: Any?): Any? {
     when {
-        xaAirRtSBlAtomP(x, env) != null -> {
+        (xaAirRtSBlAtomP(x, env)) != null -> {
             return true
         }
-        (xaAirRtSFormP(x, 2L) != null && xaAirRtSUnopP(x.first) != null) -> {
+        ((xaAirRtSFormP(x, 2L)) != null && xaAirRtSUnopP(x.first) != null) -> {
             return xaAirRtSBlAtomP(nth(1L, x), env)
         }
-        (xaAirRtSFormP(x, 3L) != null &&
-            (xaAirRtInListP(x.first, listOf("+", "-", "*", "bit-and", "bit-or", "bit-xor")) != null ||
+        ((xaAirRtSFormP(x, 3L)) != null &&
+            ((xaAirRtInListP(x.first, listOf("+", "-", "*", "bit-and", "bit-or", "bit-xor"))) != null ||
                 xaAirRtSShiftP(x.first) != null)) -> {
-            return (xaAirRtSBlAtomP(nth(1L, x), env) != null && xaAirRtSBlAtomP(nth(2L, x), env) != null)
+            return ((xaAirRtSBlAtomP(nth(1L, x), env)) != null && (xaAirRtSBlAtomP(nth(2L, x), env)) != null)
         }
         else -> {
             return null
@@ -2908,17 +2913,17 @@ fun xaAirRtSBlCondLoop(stk: Any?, env: Any?, k: Any?): Any? {
                 !(pairp(c) && xaAirProperListP(c) != null) -> {
                     return null
                 }
-                (c.first == "not" && xaAirRtSFormP(c, 2L) != null) -> {
+                (c.first == "not" && (xaAirRtSFormP(c, 2L)) != null) -> {
                     return xaAirRtSBlCondLoop(Pair(nth(1L, c), stk.second), env, k)
                 }
                 ((c.first == "and" || c.first == "or") && xaListLen(c) >= 2L) -> {
                     return xaAirRtSBlCondLoop(xaAppendFast(c.second, stk.second), env, k)
                 }
-                (xaAirRtSFormP(c, 3L) != null &&
-                    xaAirRtInListP(c.first, listOf("<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>=")) != null) -> {
-                    return (xaAirRtSBlTermP(nth(1L, c), env) != null &&
-                        xaAirRtSBlTermP(nth(2L, c), env) != null &&
-                        xaAirRtSBlCondLoop(stk.second, env, k + 1L) != null)
+                ((xaAirRtSFormP(c, 3L)) != null &&
+                    (xaAirRtInListP(c.first, listOf("<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="))) != null) -> {
+                    return ((xaAirRtSBlTermP(nth(1L, c), env)) != null &&
+                        (xaAirRtSBlTermP(nth(2L, c), env)) != null &&
+                        (xaAirRtSBlCondLoop(stk.second, env, k + 1L)) != null)
                 }
                 else -> {
                     return null
@@ -3018,18 +3023,18 @@ fun xaAirRtSBlBitsArgs(xs: Any?, pol: Any?, env: Any?, fs: Any?, acc: Any?): Any
 // Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
 fun xaAirRtSBlIf(c: Any?, a: Any?, b: Any?, env: Any?, fs: Any?): Any? {
     when {
-        !(xaAirRtSBlCondP(c, env) != null) -> {
+        !((xaAirRtSBlCondP(c, env)) != null) -> {
             return null
         }
         ((xaSbGet("xa-s-fns", env)) != null &&
             a == -1L &&
-            xaAirRtSFormP(c, 3L) != null &&
+            (xaAirRtSFormP(c, 3L)) != null &&
             c.first == "<" &&
-            xaAirRtSFormP(b, 4L) != null &&
+            (xaAirRtSFormP(b, 4L)) != null &&
             b.first == "if" &&
             nth(2L, b) == 1L &&
             nth(3L, b) == 0L &&
-            xaAirRtSFormP(nth(1L, b), 3L) != null &&
+            (xaAirRtSFormP(nth(1L, b), 3L)) != null &&
             (nth(1L, b)).first == ">" &&
             nth(1L, c) == nth(1L, nth(1L, b)) &&
             nth(2L, c) == nth(2L, nth(1L, b))) -> {
@@ -3068,15 +3073,15 @@ fun xaAirRtSBlIf(c: Any?, a: Any?, b: Any?, env: Any?, fs: Any?): Any? {
 fun xaAirRtSBlRetPair(xs: Any?, env: Any?): Any? {
     val s1 = xs.first
     val s2 = if (pairp(xs.second)) xs.second.first else null
-    if (xaAirRtSFormP(s1, 3L) != null &&
+    if ((xaAirRtSFormP(s1, 3L)) != null &&
         s1.first == "if" &&
-        xaAirRtSFormP(nth(2L, s1), 2L) != null &&
+        (xaAirRtSFormP(nth(2L, s1), 2L)) != null &&
         (nth(2L, s1)).first == "return" &&
-        xaAirRtSFormP(s2, 2L) != null &&
+        (xaAirRtSFormP(s2, 2L)) != null &&
         s2.first == "return" &&
-        xaAirRtSI64LitP(nth(1L, nth(2L, s1))) != null &&
-        xaAirRtSI64LitP(nth(1L, s2)) != null &&
-        xaAirRtSBlCondP(nth(1L, s1), env) != null) {
+        (xaAirRtSI64LitP(nth(1L, nth(2L, s1)))) != null &&
+        (xaAirRtSI64LitP(nth(1L, s2))) != null &&
+        (xaAirRtSBlCondP(nth(1L, s1), env)) != null) {
         return Pair(listOf("return", listOf("if", nth(1L, s1), nth(1L, nth(2L, s1)), nth(1L, s2))), xs.second.second)
     } else {
         return xs
@@ -3085,8 +3090,8 @@ fun xaAirRtSBlRetPair(xs: Any?, env: Any?): Any? {
 
 // True when facts fs prove that eager condition c holds: assuming its negation leaves the facts contradictory.
 fun xaAirRtSProvenP(c: Any?, env: Any?, fs: Any?): Any? {
-    return (xaAirRtSBlCondP(c, env) != null &&
-        !(xaAirRtSFeasibleP(xaAirRtSCondFacts(c, null, env, fs)) != null))
+    return ((xaAirRtSBlCondP(c, env)) != null &&
+        !((xaAirRtSFeasibleP(xaAirRtSCondFacts(c, null, env, fs))) != null))
 }
 
 // Drops the operands of a top-level `and` that the facts (plus the earlier operands) already prove, keeping at
@@ -3119,7 +3124,7 @@ fun xaAirRtSFoldAndLoop(xs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
             xs.second,
             env,
             xaAirRtSCondFacts(xs.first, true, env, fs),
-            if (xaAirRtSProvenP(xs.first, env, fs) != null) acc else Pair(xs.first, acc)
+            if ((xaAirRtSProvenP(xs.first, env, fs)) != null) acc else Pair(xs.first, acc)
         )
     }
 }
@@ -3138,20 +3143,20 @@ fun xaAirRtSGuardCount(stk: Any?, k: Any?): Any? {
             val hd = f.first
             val mode = run {
                 when {
-                    (xaAirRtInListP(hd, listOf("xa-s-byte-at", "xa-s-load-u64", "xa-s-byte-put")) != null &&
+                    ((xaAirRtInListP(hd, listOf("xa-s-byte-at", "xa-s-load-u64", "xa-s-byte-put"))) != null &&
                         pairp(f.second)) -> {
                         nth(1L, f)
                     }
-                    (xaAirRtInListP(hd, listOf("xa-s-load-w", "xa-s-put-w")) != null && xaListLen(f) >= 4L) -> {
+                    ((xaAirRtInListP(hd, listOf("xa-s-load-w", "xa-s-put-w"))) != null && xaListLen(f) >= 4L) -> {
                         nth(3L, f)
                     }
-                    (xaAirRtInListP(
+                    ((xaAirRtInListP(
                             hd,
                             listOf(
                                 "xa-s-mmio-load", "xa-s-mmio-put", "xa-s-atomic-load", "xa-s-atomic-store",
                                 "xa-s-atomic-cas", "xa-s-atomic-xadd"
                             )
-                        ) != null &&
+                        )) != null &&
                         pairp(f.second) &&
                         pairp(nth(1L, f))) -> {
                         (nth(1L, f)).second
@@ -3172,7 +3177,7 @@ private fun xaAirRtSSymEqAnyP(sym: Any?, xs: Any?, fs: Any?): Any? {
         xs == null -> {
             return null
         }
-        xaAirRtSSymEqP(sym, xs.first, fs) != null -> {
+        (xaAirRtSSymEqP(sym, xs.first, fs)) != null -> {
             return true
         }
         else -> {
@@ -3183,8 +3188,8 @@ private fun xaAirRtSSymEqAnyP(sym: Any?, xs: Any?, fs: Any?): Any? {
 
 // True when atom `nm` is already proven to lie in `[0, 2^62 - 1]` under `fs`.
 private fun xaAirRtSLenInRangeP(fs: Any?, nm: Any?): Any? {
-    return (xaAirRtSProve(fs, xaAirRtSZero(), nm, 0L) != null &&
-        xaAirRtSProve(fs, nm, xaAirRtSZero(), 4611686018427387903L) != null)
+    return ((xaAirRtSProve(fs, xaAirRtSZero(), nm, 0L)) != null &&
+        (xaAirRtSProve(fs, nm, xaAirRtSZero(), 4611686018427387903L)) != null)
 }
 
 // Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
@@ -3200,8 +3205,8 @@ fun xaAirRtSLoopLens(syms: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
             fs,
             run {
                 if (ln == null ||
-                    xaAirRtSSymEqAnyP(ln, acc, fs) != null ||
-                    xaAirRtSLenInRangeP(fs, symbolToString(ln)) != null) {
+                    (xaAirRtSSymEqAnyP(ln, acc, fs)) != null ||
+                    (xaAirRtSLenInRangeP(fs, symbolToString(ln))) != null) {
                     acc
                 } else {
                     Pair(ln, acc)
@@ -3216,8 +3221,8 @@ private fun xaAirRtSAddCondBound(c: Any?, env: Any?, fs: Any?, assigned: Any?, l
     val m = xaAirRtSMatchAddCmp(c, env, assigned)
     if (m != null &&
         symbolp(nth(2L, m)) &&
-        !(xaAirRtSSymEqAnyP(nth(2L, m), lens, fs) != null) &&
-        !(xaAirRtSLenInRangeP(fs, nth(3L, m)) != null)) {
+        !((xaAirRtSSymEqAnyP(nth(2L, m), lens, fs)) != null) &&
+        !((xaAirRtSLenInRangeP(fs, nth(3L, m))) != null)) {
         return Pair(nth(2L, m), lens)
     } else {
         return lens
@@ -3253,9 +3258,9 @@ fun xaAirRtSLensTest(lens: Any?): Any? {
 
 // True when `rhs` is `(+ v step)` or `(+ step v)` matching `k` (`k == 0` accepts any literal `1..4096`; `k > 0` requires exact `k`).
 private fun xaAirRtSStepRhsP(v: Any?, rhs: Any?, k: Any?): Any? {
-    return (xaAirRtSFormP(rhs, 3L) != null &&
+    return ((xaAirRtSFormP(rhs, 3L)) != null &&
         rhs.first == "+" &&
-        run {
+        (run {
             val c = run {
                 when {
                     nth(1L, rhs) == v -> {
@@ -3270,7 +3275,7 @@ private fun xaAirRtSStepRhsP(v: Any?, rhs: Any?, k: Any?): Any? {
                 }
             }
             (numberp(c) && !f64p(c) && if (k == 0L) (c >= 1L && c <= 4096L) else c == k)
-        } != null)
+        }) != null)
 }
 
 // Worklist check: returns `t` when `v` has >= 1 `set!` in `stk` and every `set!` matches `xa-air-rt-s-step-rhs-p` with `k`.
@@ -3286,7 +3291,7 @@ private fun xaAirRtSStepWalk(stk: Any?, v: Any?, k: Any?, seen: Any?): Any? {
             val f = stk.first
             when {
                 (f.first == "set!" && pairp(f.second) && nth(1L, f) == v) -> {
-                    if (xaAirRtSFormP(f, 3L) != null && xaAirRtSStepRhsP(v, nth(2L, f), k) != null) {
+                    if ((xaAirRtSFormP(f, 3L)) != null && (xaAirRtSStepRhsP(v, nth(2L, f), k)) != null) {
                         return xaAirRtSStepWalk(stk.second, v, k, true)
                     } else {
                         return null
@@ -3294,7 +3299,7 @@ private fun xaAirRtSStepWalk(stk: Any?, v: Any?, k: Any?, seen: Any?): Any? {
                 }
                 ((f.first == "let" || f.first == "let*") &&
                     pairp(f.second) &&
-                    xaAirRtSBindsSymP(nth(1L, f), v) != null) -> {
+                    (xaAirRtSBindsSymP(nth(1L, f), v)) != null) -> {
                     return null
                 }
                 else -> {
@@ -3315,9 +3320,9 @@ private fun xaAirRtSMonoIvs(assigned: Any?, body: Any?, env: Any?, fs: Any?, acc
         val e = xaSbGet(nm, env)
         val ok = (e != null &&
             e.second == "i64" &&
-            xaAirRtSRelP(nm, env) != null &&
-            !(xaAirRtSProve(fs, xaAirRtSZero(), nm, 0L) != null) &&
-            xaAirRtSStepWalk(body, sym, 0L, null) != null)
+            (xaAirRtSRelP(nm, env)) != null &&
+            !((xaAirRtSProve(fs, xaAirRtSZero(), nm, 0L)) != null) &&
+            (xaAirRtSStepWalk(body, sym, 0L, null)) != null)
         return xaAirRtSMonoIvs(assigned.second, body, env, fs, if (ok != null) Pair(sym, acc) else acc)
     }
 }
@@ -3346,7 +3351,7 @@ fun xaAirRtSInvAtomP(x: Any?, assigned: Any?): Any? {
             return !f64p(x)
         }
         (symbolp(x) && x != null && !(x == true)) -> {
-            return !(xaAirRtInListP(symbolToString(x), assigned) != null)
+            return !((xaAirRtInListP(symbolToString(x), assigned)) != null)
         }
         else -> {
             return null
@@ -3357,10 +3362,10 @@ fun xaAirRtSInvAtomP(x: Any?, assigned: Any?): Any? {
 // True when routine-DSL x is a total i64 ALU operation of two loop-invariant atoms, at least one a symbol. `and`/`or`
 // are never hoisted: in a loop test they may be the boolean short-circuit forms rather than bitwise ops.
 fun xaAirRtSInvP(x: Any?, assigned: Any?): Any? {
-    return (xaAirRtSFormP(x, 3L) != null &&
-        xaAirRtInListP(x.first, listOf("+", "-", "*", "shl", "shr", "sar", "xor")) != null &&
-        xaAirRtSInvAtomP(nth(1L, x), assigned) != null &&
-        xaAirRtSInvAtomP(nth(2L, x), assigned) != null &&
+    return ((xaAirRtSFormP(x, 3L)) != null &&
+        (xaAirRtInListP(x.first, listOf("+", "-", "*", "shl", "shr", "sar", "xor"))) != null &&
+        (xaAirRtSInvAtomP(nth(1L, x), assigned)) != null &&
+        (xaAirRtSInvAtomP(nth(2L, x), assigned)) != null &&
         !(numberp(nth(1L, x)) && numberp(nth(2L, x))))
 }
 
@@ -3368,7 +3373,7 @@ fun xaAirRtSInvP(x: Any?, assigned: Any?): Any? {
 // st is (next-K . reversed let bindings). Returns (x' . st').
 fun xaAirRtSInvTerm(x: Any?, assigned: Any?, pfx: Any?, st: Any?): Any? {
     when {
-        xaAirRtSInvP(x, assigned) != null -> {
+        (xaAirRtSInvP(x, assigned)) != null -> {
             val nm = stringToSymbol(pfx + st.first.toString())
             return Pair(nm, Pair(st.first + 1L, Pair(listOf(nm, "i64", x), st.second)))
         }
@@ -3399,7 +3404,7 @@ private fun xaAirRtSInvertProven(stmt: Any?, srcC: Any?, env: Any?, fs: Any?): A
         stmt.first == "while" &&
         !(nth(1L, stmt) == listOf("==", 1L, 1L)) &&
         xaAirRtSFeasibleP(fs) != null &&
-        xaAirRtSProvenP(srcC, env, fs) != null &&
+        (xaAirRtSProvenP(srcC, env, fs)) != null &&
         !(xaAirRtSHasContinueP(stmt.second.second) != null)) {
         return Pair("while", Pair(listOf("==", 1L, 1L), append(stmt.second.second, listOf(listOf("if", listOf("not", nth(1L, stmt)), listOf("break"))))))
     } else {
@@ -3479,7 +3484,7 @@ private fun xaAirRtSUnrollBodyOkP(wl: Any?, v: Any?, lim: Long): Any? {
                         hd == v -> {
                             return null
                         }
-                        xaAirRtInListP(
+                        (xaAirRtInListP(
                             hd,
                             listOf(
                                 "while", "break", "continue", "return", "call-leaf", "quote", "quasiquote",
@@ -3492,13 +3497,13 @@ private fun xaAirRtSUnrollBodyOkP(wl: Any?, v: Any?, lim: Long): Any? {
                                 "a64-dc-cvac", "a64-dc-civac", "a64-dc-ivac", "a64-ic-ivau", "a64-dsb-sy",
                                 "a64-dsb-ish", "a64-dsb-ishst", "a64-isb"
                             )
-                        ) != null -> {
+                        )) != null -> {
                             return null
                         }
                         (hd == "set!" && pairp(f.second) && nth(1L, f) == v) -> {
                             return null
                         }
-                        ((hd == "let" || hd == "let*") && pairp(f.second) && xaAirRtSBindsSymP(nth(1L, f), v) != null) -> {
+                        ((hd == "let" || hd == "let*") && pairp(f.second) && (xaAirRtSBindsSymP(nth(1L, f), v)) != null) -> {
                             return null
                         }
                         ((hd == "field-get" || hd == "field-put!") &&
@@ -3506,7 +3511,7 @@ private fun xaAirRtSUnrollBodyOkP(wl: Any?, v: Any?, lim: Long): Any? {
                             (nth(1L, f) == v || nth(2L, f) == v || nth(3L, f) == v)) -> {
                             return null
                         }
-                        (xaAirRtInListP(
+                        ((xaAirRtInListP(
                                 hd,
                                 listOf(
                                     "sizeof", "offsetof", "len", "at", "at-unchecked", "load-u16", "load-u32",
@@ -3514,7 +3519,7 @@ private fun xaAirRtSUnrollBodyOkP(wl: Any?, v: Any?, lim: Long): Any? {
                                     "atomic-load-acq-u64", "atomic-store-rel-u64!", "atomic-xadd-u64!",
                                     "atomic-cas-u64!"
                                 )
-                            ) != null &&
+                            )) != null &&
                             pairp(f.second) &&
                             nth(1L, f) == v) -> {
                             return null
@@ -3541,14 +3546,14 @@ private fun xaAirRtSSubstKeepN(hd: Any?): Any? {
         hd == "set!" -> {
             return 2L
         }
-        xaAirRtInListP(
+        (xaAirRtInListP(
             hd,
             listOf(
                 "len", "at", "at-unchecked", "load-u16", "load-u32", "load-u64", "put!",
                 "put-u16!", "put-u32!", "put-u64!", "atomic-load-acq-u64",
                 "atomic-store-rel-u64!", "atomic-xadd-u64!", "atomic-cas-u64!"
             )
-        ) != null -> {
+        )) != null -> {
             return 2L
         }
         else -> {
@@ -3642,7 +3647,7 @@ private fun xaAirRtSSubstStkLoop(work: Any?, vals: Any?, v: Any?, k: Any?): Any?
                     !pairp(nd) -> {
                         return xaAirRtSSubstStkLoop(rest, Pair(nd, vals), v, k)
                     }
-                    xaAirRtInListP(nd.first, listOf("quote", "quasiquote", "sizeof", "offsetof")) != null -> {
+                    (xaAirRtInListP(nd.first, listOf("quote", "quasiquote", "sizeof", "offsetof"))) != null -> {
                         return xaAirRtSSubstStkLoop(rest, Pair(nd, vals), v, k)
                     }
                     ((nd.first == "let" || nd.first == "let*") && pairp(nd.second) && pairp(nth(1L, nd))) -> {
@@ -3729,10 +3734,10 @@ private fun xaAirRtSXorTree(xs: Any?): Any? {
 
 // True when `e` matches `(- 0 (bit-and acc 1))` or `(- 0 (bit-and 1 acc))`.
 private fun xaAirRtSBit0MaskP(e: Any?, acc: Any?): Any? {
-    return (xaAirRtSFormP(e, 3L) != null &&
+    return ((xaAirRtSFormP(e, 3L)) != null &&
         e.first == "-" &&
         nth(1L, e) == 0L &&
-        xaAirRtSFormP(nth(2L, e), 3L) != null &&
+        (xaAirRtSFormP(nth(2L, e), 3L)) != null &&
         (nth(2L, e)).first == "bit-and" &&
         ((nth(1L, nth(2L, e)) == acc && nth(2L, nth(2L, e)) == 1L) ||
             (nth(1L, nth(2L, e)) == 1L && nth(2L, nth(2L, e)) == acc)))
@@ -3740,7 +3745,7 @@ private fun xaAirRtSBit0MaskP(e: Any?, acc: Any?): Any? {
 
 // Matches `(bit-and C (- 0 (bit-and acc 1)))` (either operand order) for non-negative constant `C < 2^60`; returns `C` or `nil`.
 private fun xaAirRtSLfsrPoly(e: Any?, acc: Any?): Any? {
-    if (!(xaAirRtSFormP(e, 3L) != null && e.first == "bit-and")) {
+    if (!((xaAirRtSFormP(e, 3L)) != null && e.first == "bit-and")) {
         return null
     } else {
         val a = nth(1L, e)
@@ -3750,14 +3755,14 @@ private fun xaAirRtSLfsrPoly(e: Any?, acc: Any?): Any? {
                 !f64p(a) &&
                 a >= 1L &&
                 a <= 1152921504606846975L &&
-                xaAirRtSBit0MaskP(b, acc) != null) -> {
+                (xaAirRtSBit0MaskP(b, acc)) != null) -> {
                 return a
             }
             (numberp(b) &&
                 !f64p(b) &&
                 b >= 1L &&
                 b <= 1152921504606846975L &&
-                xaAirRtSBit0MaskP(a, acc) != null) -> {
+                (xaAirRtSBit0MaskP(a, acc)) != null) -> {
                 return b
             }
             else -> {
@@ -3774,11 +3779,11 @@ private fun xaAirRtSMatchLfsr(prefix: Any?, v: Any?): Any? {
         return null
     } else {
         val s = prefix.first
-        if (!(xaAirRtSFormP(s, 3L) != null &&
+        if (!((xaAirRtSFormP(s, 3L)) != null &&
             s.first == "set!" &&
             symbolp(nth(1L, s)) &&
             !(nth(1L, s) == v) &&
-            xaAirRtSFormP(nth(2L, s), 3L) != null &&
+            (xaAirRtSFormP(nth(2L, s), 3L)) != null &&
             (nth(2L, s)).first == "bit-xor")) {
             return null
         } else {
@@ -3786,8 +3791,8 @@ private fun xaAirRtSMatchLfsr(prefix: Any?, v: Any?): Any? {
             val x = nth(2L, s)
             val a = nth(1L, x)
             val b = nth(2L, x)
-            val sa = (xaAirRtSFormP(a, 3L) != null && a.first == "shr" && nth(1L, a) == acc && nth(2L, a) == 1L)
-            val sb = (xaAirRtSFormP(b, 3L) != null && b.first == "shr" && nth(1L, b) == acc && nth(2L, b) == 1L)
+            val sa = ((xaAirRtSFormP(a, 3L)) != null && a.first == "shr" && nth(1L, a) == acc && nth(2L, a) == 1L)
+            val sb = ((xaAirRtSFormP(b, 3L)) != null && b.first == "shr" && nth(1L, b) == acc && nth(2L, b) == 1L)
             val poly = run {
                 when {
                     sa != null -> {
@@ -3838,7 +3843,7 @@ private fun xaAirRtSUnrollBuild(prefix: Any?, v: Any?, cur: Long, step: Long, re
 private fun xaAirRtSTryUnrollConst(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
     val c = nth(1L, x)
     val body = x.second.second
-    if (!(xaAirRtSFormP(c, 3L) != null &&
+    if (!((xaAirRtSFormP(c, 3L)) != null &&
         (c.first == "<" || c.first == "<=") &&
         symbolp(nth(1L, c)) &&
         xaAirRtSBinding(nth(1L, c), env) == "i64" &&
@@ -3858,10 +3863,10 @@ private fun xaAirRtSTryUnrollConst(x: Any?, env: Any?, fs: Any?, brk: Any?): Any
         val prefix = sp.first
         val last = sp.second
         val step = run {
-            if (xaAirRtSFormP(last, 3L) != null &&
+            if ((xaAirRtSFormP(last, 3L)) != null &&
                 last.first == "set!" &&
                 nth(1L, last) == v &&
-                xaAirRtSFormP(nth(2L, last), 3L) != null &&
+                (xaAirRtSFormP(nth(2L, last), 3L)) != null &&
                 (nth(2L, last)).first == "+" &&
                 nth(1L, nth(2L, last)) == v &&
                 numberp(nth(2L, nth(2L, last))) &&
@@ -3883,9 +3888,9 @@ private fun xaAirRtSTryUnrollConst(x: Any?, env: Any?, fs: Any?, brk: Any?): Any
                 ntrips <= 8L &&
                 endv <= 2147483647L &&
                 endv >= -2147483648L &&
-                !(xaAirRtInListP(vn, pAsgn) != null) &&
-                !(xaAirRtSMentionsP(listOf(nth(2L, c)), xaAirRtSAssigned(body, null)) != null) &&
-                xaAirRtSUnrollBodyOkP(prefix, v, 80L) != null) {
+                !((xaAirRtInListP(vn, pAsgn)) != null) &&
+                !((xaAirRtSMentionsP(listOf(nth(2L, c)), xaAirRtSAssigned(body, null))) != null) &&
+                (xaAirRtSUnrollBodyOkP(prefix, v, 80L)) != null) {
                 val lfsr = xaAirRtSMatchLfsr(prefix, v)
                 val unrolled = if (lfsr == null) xaAirRtSUnrollBuild(prefix, v, lo, step, ntrips, null) else xaAirRtSLfsrUnroll(lfsr.first, lfsr.second, ntrips, v, endv)
                 val r = xaAirRtSStmts(unrolled, env, fs, brk, null, null)
@@ -3951,7 +3956,7 @@ private fun xaAirRtSRoSmallP(wl: Any?, lim: Long): Any? {
         else -> {
             val hd = wl.first.first
             if (symbolp(hd) &&
-                xaAirRtInListP(
+                (xaAirRtInListP(
                     hd,
                     listOf(
                         "+", "-", "*", "umulh", "mulh", "bit-and", "bit-or", "bit-xor", "shl",
@@ -3960,7 +3965,7 @@ private fun xaAirRtSRoSmallP(wl: Any?, lim: Long): Any? {
                         "or", "not", "if", "len", "at", "at-unchecked", "load-u16", "load-u32",
                         "load-u64", "field-get", "sizeof", "offsetof"
                     )
-                ) != null) {
+                )) != null) {
                 return xaAirRtSRoSmallP(xaAppendFast(wl.first.second, wl.second), lim - 1L)
             } else {
                 return null
@@ -3976,10 +3981,10 @@ private fun xaAirRtSRoBindsP(bs: Any?, iv: Any?, lim: Long): Any? {
             return true
         }
         (pairp(bs) &&
-            xaAirRtSFormP(bs.first, 3L) != null &&
+            (xaAirRtSFormP(bs.first, 3L)) != null &&
             symbolp(bs.first.first) &&
             !(bs.first.first == iv) &&
-            xaAirRtSRoSmallP(listOf(nth(2L, bs.first)), lim) != null) -> {
+            (xaAirRtSRoSmallP(listOf(nth(2L, bs.first)), lim)) != null) -> {
             return xaAirRtSRoBindsP(bs.second, iv, lim)
         }
         else -> {
@@ -3995,13 +4000,13 @@ private fun xaAirRtSBindsStrictHit(bs: Any?, iv: Any?, minW: Any?, env: Any?): A
         !pairp(bs) -> {
             return "cont"
         }
-        (xaAirRtSFormP(bs.first, 3L) != null && symbolp(bs.first.first)) -> {
+        ((xaAirRtSFormP(bs.first, 3L)) != null && symbolp(bs.first.first)) -> {
             val init = nth(2L, bs.first)
             when {
-                !(xaAirRtSRoSmallP(listOf(init), 64L) != null) -> {
+                !((xaAirRtSRoSmallP(listOf(init), 64L)) != null) -> {
                     return "stop"
                 }
-                xaAirRtSExprStrictHitP(listOf(init), iv, minW, env) != null -> {
+                (xaAirRtSExprStrictHitP(listOf(init), iv, minW, env)) != null -> {
                     return "hit"
                 }
                 bs.first.first == iv -> {
@@ -4048,10 +4053,10 @@ private fun xaAirRtSStrictAccessP(xs: Any?, iv: Any?, minW: Any?, env: Any?): An
                 (op == "set!" && n == 3L) -> {
                     val rhs = nth(2L, s)
                     when {
-                        !(xaAirRtSRoSmallP(listOf(rhs), 64L) != null) -> {
+                        !((xaAirRtSRoSmallP(listOf(rhs), 64L)) != null) -> {
                             return null
                         }
-                        xaAirRtSExprStrictHitP(listOf(rhs), iv, minW, env) != null -> {
+                        (xaAirRtSExprStrictHitP(listOf(rhs), iv, minW, env)) != null -> {
                             return true
                         }
                         nth(1L, s) == iv -> {
@@ -4063,14 +4068,14 @@ private fun xaAirRtSStrictAccessP(xs: Any?, iv: Any?, minW: Any?, env: Any?): An
                     }
                 }
                 (op == "if" && (n == 3L || n == 4L)) -> {
-                    return (xaAirRtSRoSmallP(listOf(nth(1L, s)), 64L) != null &&
-                        xaAirRtSExprStrictHitP(listOf(nth(1L, s)), iv, minW, env) != null)
+                    return ((xaAirRtSRoSmallP(listOf(nth(1L, s)), 64L)) != null &&
+                        (xaAirRtSExprStrictHitP(listOf(nth(1L, s)), iv, minW, env)) != null)
                 }
                 (op == "return" && n == 2L) -> {
-                    return (xaAirRtSRoSmallP(listOf(nth(1L, s)), 64L) != null &&
-                        xaAirRtSExprStrictHitP(listOf(nth(1L, s)), iv, minW, env) != null)
+                    return ((xaAirRtSRoSmallP(listOf(nth(1L, s)), 64L)) != null &&
+                        (xaAirRtSExprStrictHitP(listOf(nth(1L, s)), iv, minW, env)) != null)
                 }
-                (xaAirRtInListP(op, listOf("put!", "put-u16!", "put-u32!", "put-u64!")) != null && n == 4L) -> {
+                ((xaAirRtInListP(op, listOf("put!", "put-u16!", "put-u32!", "put-u64!"))) != null && n == 4L) -> {
                     val w = run {
                         when {
                             op == "put!" -> {
@@ -4087,9 +4092,9 @@ private fun xaAirRtSStrictAccessP(xs: Any?, iv: Any?, minW: Any?, env: Any?): An
                             }
                         }
                     }
-                    return (xaAirRtSRoSmallP(listOf(nth(2L, s), nth(3L, s)), 64L) != null &&
+                    return ((xaAirRtSRoSmallP(listOf(nth(2L, s), nth(3L, s)), 64L)) != null &&
                         ((nth(2L, s) == iv && w >= minW) ||
-                            xaAirRtSExprStrictHitP(listOf(nth(2L, s), nth(3L, s)), iv, minW, env) != null))
+                            (xaAirRtSExprStrictHitP(listOf(nth(2L, s), nth(3L, s)), iv, minW, env)) != null))
                 }
                 op == "progn" -> {
                     return xaAirRtSStrictAccessP(xaAppendFast(s.second, xs.second), iv, minW, env)
@@ -4152,10 +4157,10 @@ private fun xaAirRtSScanToBreak(body: Any?, iSym: Any?, k: Any?): Any? {
     val sp = xaAirRtSSplitLast(body, null)
     val prefix = sp.first
     val last = sp.second
-    val stepOk = (xaAirRtSFormP(last, 3L) != null &&
+    val stepOk = ((xaAirRtSFormP(last, 3L)) != null &&
         last.first == "set!" &&
         nth(1L, last) == iSym &&
-        xaAirRtSFormP(nth(2L, last), 3L) != null &&
+        (xaAirRtSFormP(nth(2L, last), 3L)) != null &&
         (nth(2L, last)).first == "+" &&
         ((nth(1L, nth(2L, last)) == iSym && nth(2L, nth(2L, last)) == k) ||
             (nth(1L, nth(2L, last)) == k && nth(2L, nth(2L, last)) == iSym)))
@@ -4164,23 +4169,23 @@ private fun xaAirRtSScanToBreak(body: Any?, iSym: Any?, k: Any?): Any? {
     } else {
         val s = prefix.first
         when {
-            (xaAirRtSFormP(s, 3L) != null &&
+            ((xaAirRtSFormP(s, 3L)) != null &&
                 s.first == "if" &&
-                xaAirRtSExitStmtP(nth(2L, s)) != null &&
-                xaAirRtSRoSmallP(listOf(nth(1L, s)), 30L) != null) -> {
-                val litRet = (xaAirRtSFormP(nth(2L, s), 2L) != null &&
+                (xaAirRtSExitStmtP(nth(2L, s))) != null &&
+                (xaAirRtSRoSmallP(listOf(nth(1L, s)), 30L)) != null) -> {
+                val litRet = ((xaAirRtSFormP(nth(2L, s), 2L)) != null &&
                     (nth(2L, s)).first == "return" &&
-                    xaAirRtSI64LitP(nth(1L, nth(2L, s))) != null)
+                    (xaAirRtSI64LitP(nth(1L, nth(2L, s)))) != null)
                 return Pair(litRet, listOf(listOf("if", nth(1L, s), if (litRet != null) nth(2L, s) else listOf("break"))))
             }
             (pairp(s) &&
                 (s.first == "let*" || s.first == "let") &&
                 xaListLen(s) == 3L &&
-                xaAirRtSFormP(nth(2L, s), 3L) != null &&
+                (xaAirRtSFormP(nth(2L, s), 3L)) != null &&
                 (nth(2L, s)).first == "if" &&
-                xaAirRtSExitStmtP(nth(2L, nth(2L, s))) != null &&
-                xaAirRtSRoBindsP(nth(1L, s), iSym, 30L) != null &&
-                xaAirRtSRoSmallP(listOf(nth(1L, nth(2L, s))), 25L) != null) -> {
+                (xaAirRtSExitStmtP(nth(2L, nth(2L, s)))) != null &&
+                (xaAirRtSRoBindsP(nth(1L, s), iSym, 30L)) != null &&
+                (xaAirRtSRoSmallP(listOf(nth(1L, nth(2L, s))), 25L)) != null) -> {
                 return Pair(null, listOf(listOf(s.first, nth(1L, s), listOf("if", nth(1L, nth(2L, s)), listOf("break")))))
             }
             else -> {
@@ -4247,7 +4252,7 @@ private fun xaAirRtSTryZeroSlowAdd(x: Any?, env: Any?, env2: Any?, fs: Any?, ass
     val c = nth(1L, x)
     val body = x.second.second
     if (!((xaSbGet("xa-s-fns", env)) != null &&
-        xaAirRtSFormP(c, 3L) != null &&
+        (xaAirRtSFormP(c, 3L)) != null &&
         c.first == "<=" &&
         !(xaAirRtSHasContinueP(body) != null))) {
         return null
@@ -4262,10 +4267,10 @@ private fun xaAirRtSTryZeroSlowAdd(x: Any?, env: Any?, env2: Any?, fs: Any?, ass
             val bAtom = nth(3L, m)
             val iNm = symbolToString(iSym)
             val z = xaAirRtSZero()
-            if (!(xaAirRtSProve(fs, z, iNm, 0L) != null &&
-                xaAirRtSProve(fs, iNm, z, 0L) != null &&
-                xaAirRtSStepWalk(body, iSym, k, null) != null &&
-                xaAirRtSStrictAccessP(body, iSym, k, env) != null)) {
+            if (!((xaAirRtSProve(fs, z, iNm, 0L)) != null &&
+                (xaAirRtSProve(fs, iNm, z, 0L)) != null &&
+                (xaAirRtSStepWalk(body, iSym, k, null)) != null &&
+                (xaAirRtSStrictAccessP(body, iSym, k, env)) != null)) {
                 return null
             } else {
                 val fsF = xaAirRtSFactAdd(fs, z, bAtom, 0L - k)
@@ -4311,11 +4316,11 @@ private fun xaAirRtSTryZeroSlowIv(x: Any?, env: Any?, fs: Any?, ivs: Any?, r2: A
     if (!((xaSbGet("xa-s-fns", env)) != null &&
         pairp(ivs) &&
         ivs.second == null &&
-        xaAirRtSFormP(c, 3L) != null &&
+        (xaAirRtSFormP(c, 3L)) != null &&
         (c.first == "<" || c.first == "<=") &&
         nth(1L, c) == ivs.first &&
         !(xaAirRtSHasContinueP(body) != null) &&
-        xaAirRtSStrictAccessP(body, ivs.first, 1L, env) != null)) {
+        (xaAirRtSStrictAccessP(body, ivs.first, 1L, env)) != null)) {
         return null
     } else {
         val iSym = ivs.first
@@ -4420,19 +4425,19 @@ private fun xaAirRtSTryUnroll2xG0(x: Any?, env: Any?, env2: Any?, fs: Any?, assi
     val sb = run {
         if ((xaSbGet("xa-s-fns", env)) != null &&
             (xaSbGet("xa-s-nover", env)) == null &&
-            xaAirRtSFormP(c, 3L) != null &&
+            (xaAirRtSFormP(c, 3L)) != null &&
             (c.first == "<" || c.first == "<=") &&
             symbolp(nth(1L, c)) &&
             symbolp(nth(2L, c)) &&
             assigned == listOf(symbolToString(nth(1L, c))) &&
-            !(xaAirRtInListP(symbolToString(nth(2L, c)), assigned) != null) &&
+            !((xaAirRtInListP(symbolToString(nth(2L, c)), assigned)) != null) &&
             xaAirRtSBinding(nth(1L, c), env) == "i64" &&
             xaAirRtSBinding(nth(2L, c), env) == "i64" &&
-            xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1L, c)), 0L) != null &&
+            (xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1L, c)), 0L)) != null &&
             !(xaAirRtSHasContinueP(body) != null) &&
             pairp(body) &&
             pairp(body.second) &&
-            xaAirRtSStepWalk(body, nth(1L, c), 8L, null) != null) {
+            (xaAirRtSStepWalk(body, nth(1L, c), 8L, null)) != null) {
             xaAirRtSScanToBreak(body, nth(1L, c), 8L)
         } else {
             null
@@ -4571,7 +4576,7 @@ fun xaAirRtSParseFields(fs: Any?, packedP: Any?, off: Any?, maxa: Any?, fmap: An
         }
     } else {
         val f = fs.first
-        val ok = if (xaAirRtSFormP(f, 2L) != null) true else error("Alien-S: expected (field type) in struct-layout")
+        val ok = if ((xaAirRtSFormP(f, 2L)) != null) true else error("Alien-S: expected (field type) in struct-layout")
         val fnm = xaAirRtSName(f.first)
         val dup = if ((xaSbGet(fnm, fmap)) == null) true else error("Alien-S: duplicate struct field " + fnm)
         val w = xaAirRtSFieldWidth(nth(1L, f))
@@ -4606,13 +4611,13 @@ fun xaAirRtSPfxP(s: Any?, pfx: Any?): Any? {
 // Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
 fun xaAirRtSModFnName(x: Any?): Any? {
     val nm = xaAirRtSName(x)
-    if (xaAirRtSPfxP(nm, "rt_") != null ||
-        xaAirRtSPfxP(nm, "_") != null ||
-        xaAirRtSPfxP(nm, "xa_") != null ||
-        xaAirRtSPfxP(nm, "m4b_") != null ||
-        xaAirRtSPfxP(nm, "acr_") != null ||
-        xaAirRtSPfxP(nm, "xfn_") != null ||
-        xaAirRtSPfxP(nm, "alien_") != null ||
+    if ((xaAirRtSPfxP(nm, "rt_")) != null ||
+        (xaAirRtSPfxP(nm, "_")) != null ||
+        (xaAirRtSPfxP(nm, "xa_")) != null ||
+        (xaAirRtSPfxP(nm, "m4b_")) != null ||
+        (xaAirRtSPfxP(nm, "acr_")) != null ||
+        (xaAirRtSPfxP(nm, "xfn_")) != null ||
+        (xaAirRtSPfxP(nm, "alien_")) != null ||
         nm == "main") {
         error("Alien-S: reserved leaf name " + nm)
     } else {
@@ -4630,7 +4635,7 @@ fun xaAirRtSParamKinds(ps: Any?, kindsRev: Any?, nwords: Any?): Any? {
         }
     } else {
         val p = ps.first
-        val ok = if (xaAirRtSFormP(p, 2L) != null) true else error("Alien-S: expected (name type) parameter")
+        val ok = if ((xaAirRtSFormP(p, 2L)) != null) true else error("Alien-S: expected (name type) parameter")
         val ty = nth(1L, p)
         when {
             ty == "i64" -> {
@@ -4737,7 +4742,7 @@ fun xaAirRtSExpandCallLeaf(callee: Any?, args: Any?, env: Any?, fs: Any?): Any? 
         val info = e.second
         val calleeIsr = info.first
         val kinds = info.second
-        val _isr = if (xaSbGetVal("xa-s-isr", env) != null && !(calleeIsr != null)) error("Alien-S: ISR leaf cannot call non-ISR leaf " + cnm) else true
+        val _isr = if ((xaSbGetVal("xa-s-isr", env)) != null && !(calleeIsr != null)) error("Alien-S: ISR leaf cannot call non-ISR leaf " + cnm) else true
         val syncs = xaSbGetVal("xa-s-syncs", env)
         val op = if (xaSbGetVal(cnm, syncs) == "sync") "xa-s-call-leaf-sync" else "xa-s-call-leaf"
         return Pair(op, Pair(cnm, xaAirRtSCallArgs(args, kinds, env, fs, emptyMap(), null)))
@@ -4804,7 +4809,7 @@ fun xaAirRtSCollectDeps(stk: Any?, callees: Any?, sync: Any?): Any? {
                 }
                 (op == "call-leaf" && pairp(args) && symbolp(args.first)) -> {
                     val nm = symbolToString(args.first)
-                    val cs = if (xaAirRtInListP(nm, callees) != null) callees else Pair(nm, callees)
+                    val cs = if ((xaAirRtInListP(nm, callees)) != null) callees else Pair(nm, callees)
                     return xaAirRtSCollectDeps(xaAppendFast(args.second, rest), cs, sync)
                 }
                 else -> {
@@ -4844,7 +4849,7 @@ fun xaAirRtSDagDfs(stk: Any?, edges: Any?, state: Any?): Any? {
         when {
             kind == "done" -> {
                 val dep = xaSbGetVal(nm, edges)
-                val sync = (pairp(dep) && (dep.second != null || xaAirRtSSyncCalleeP(dep.first, state) != null))
+                val sync = (pairp(dep) && (dep.second != null || (xaAirRtSSyncCalleeP(dep.first, state)) != null))
                 return xaAirRtSDagDfs(stk.second, edges, xaSbPut(nm, if (sync != null) "sync" else "nosync", state))
             }
             mark == "gray" -> {
@@ -4902,7 +4907,7 @@ fun xaAirRtSScanMod(forms: Any?, stbl: Any?, ftbl: Any?, edges: Any?, defs: Any?
             }
             (f.first == "def" &&
                 xaListLen(f) >= 6L &&
-                xaAirProperListP(nth(2L, f)) != null &&
+                (xaAirProperListP(nth(2L, f))) != null &&
                 nth(3L, f) == "->" &&
                 nth(4L, f) == "i64") -> {
                 val nm = xaAirRtSModFnName(nth(1L, f))
@@ -4934,7 +4939,7 @@ fun xaAirRtSExpandIn(form: Any?, stbl: Any?, ftbl: Any?, syncs: Any?): Any? {
         xaAirProperListP(form) != null &&
         xaListLen(form) >= 6L &&
         form.first == "def" &&
-        xaAirProperListP(nth(2L, form)) != null &&
+        (xaAirProperListP(nth(2L, form))) != null &&
         nth(3L, form) == "->" &&
         nth(4L, form) == "i64")) {
         error("Alien-S: expected (def name (params...) -> i64 statements...)")
@@ -5002,7 +5007,7 @@ fun xaAirRtSExpandMod(forms: Any?): Any? {
 
 // Returns `(e . K)` (`0 <= K <= 2147483647`) matching signed upper-bound on `i64` local `e` (`hi-p` = `t`: `>`/`>=`; `nil`: `<=`/`<`).
 private fun xaAirRtSUrangeK(c: Any?, env: Any?, hiP: Any?): Any? {
-    if (!(xaAirRtSFormP(c, 3L) != null)) {
+    if (!((xaAirRtSFormP(c, 3L)) != null)) {
         return null
     } else {
         val op = c.first
@@ -5044,7 +5049,7 @@ private fun xaAirRtSUrangeK(c: Any?, env: Any?, hiP: Any?): Any? {
 private fun xaAirRtSZeroCmpSym(c: Any?, env: Any?, orP: Any?): Any? {
     val o1 = if (orP != null) "<" else ">="
     val o2 = if (orP != null) ">" else "<="
-    if (!(xaAirRtSFormP(c, 3L) != null)) {
+    if (!((xaAirRtSFormP(c, 3L)) != null)) {
         return null
     } else {
         val s = run {
@@ -5071,8 +5076,8 @@ private fun xaAirRtSZeroCmpSym(c: Any?, env: Any?, orP: Any?): Any? {
 // Fuses adjacent 1-bit-differing `(!= e C1)`+`(!= e C2)` (`and`) or `(= e C1)`+`(= e C2)` (`or`) on `i64` local `e`.
 private fun xaAirRtSFuse1bit(c1: Any?, c2: Any?, env: Any?, orP: Any?): Any? {
     val op = if (orP != null) "=" else "!="
-    if (xaAirRtSFormP(c1, 3L) != null &&
-        xaAirRtSFormP(c2, 3L) != null &&
+    if ((xaAirRtSFormP(c1, 3L)) != null &&
+        (xaAirRtSFormP(c2, 3L)) != null &&
         c1.first == op &&
         c2.first == op &&
         symbolp(nth(1L, c1)) &&
@@ -5160,13 +5165,13 @@ fun xaAirRtSFoldCond(c: Any?, env: Any?, fs: Any?): Any? {
                 return c1
             }
         }
-        (xaAirRtSFormP(c, 3L) != null &&
+        ((xaAirRtSFormP(c, 3L)) != null &&
             (c.first == ">=" || c.first == "<") &&
-            xaAirRtSFormP(nth(2L, c), 3L) != null &&
+            (xaAirRtSFormP(nth(2L, c), 3L)) != null &&
             (nth(2L, c)).first == "+" &&
             symbolp(nth(1L, nth(2L, c))) &&
             nth(2L, nth(2L, c)) == 1L &&
-            xaAirRtSProve(fs, symbolToString(nth(1L, nth(2L, c))), xaAirRtSZero(), 4294967295L) != null) -> {
+            (xaAirRtSProve(fs, symbolToString(nth(1L, nth(2L, c))), xaAirRtSZero(), 4294967295L)) != null) -> {
             return listOf(if (c.first == ">=") ">" else "<=", nth(1L, c), nth(1L, nth(2L, c)))
         }
         else -> {
@@ -5188,7 +5193,7 @@ fun xaAirRtSFoldOrLoop(cs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
         (cs.second == null && acc == null) -> {
             return cs.first
         }
-        xaAirRtSProvenP(listOf("not", cs.first), env, fs) != null -> {
+        (xaAirRtSProvenP(listOf("not", cs.first), env, fs)) != null -> {
             return xaAirRtSFoldOrLoop(cs.second, env, fs, acc)
         }
         else -> {
@@ -5212,11 +5217,11 @@ fun xaAirRtSEmitIfFused(c: Any?, thenS: Any?, elseS: Any?, hasElse: Any?): Any? 
             val c2 = nth(2L, c)
             val rest = c.second.second.second
             when {
-                (xaAirRtSFormP(c1, 3L) != null &&
+                ((xaAirRtSFormP(c1, 3L)) != null &&
                     c1.first == "<" &&
                     symbolp(nth(1L, c1)) &&
                     nth(2L, c1) == 0L &&
-                    xaAirRtSFormP(c2, 3L) != null &&
+                    (xaAirRtSFormP(c2, 3L)) != null &&
                     c2.first == "<" &&
                     symbolp(nth(1L, c2)) &&
                     run {
@@ -5228,7 +5233,7 @@ fun xaAirRtSEmitIfFused(c: Any?, thenS: Any?, elseS: Any?, hasElse: Any?): Any? 
                     val k = nth(2L, c2)
                     if (pairp(rest) &&
                         rest.second == null &&
-                        xaAirRtSFormP(rest.first, 3L) != null &&
+                        (xaAirRtSFormP(rest.first, 3L)) != null &&
                         rest.first.first == ">" &&
                         nth(2L, rest.first) == listOf("-", b, k)) {
                         val lim = "xa-s-lim-0"
@@ -5300,11 +5305,11 @@ fun xaAirRtSSymEqP(a: Any?, b: Any?, fs: Any?): Any? {
     return (a == b ||
         (symbolp(a) &&
             symbolp(b) &&
-            run {
+            (run {
                 val an = symbolToString(a)
                 val bn = symbolToString(b)
-                (xaAirRtSProve(fs, an, bn, 0L) != null && xaAirRtSProve(fs, bn, an, 0L) != null)
-            } != null))
+                ((xaAirRtSProve(fs, an, bn, 0L)) != null && (xaAirRtSProve(fs, bn, an, 0L)) != null)
+            }) != null))
 }
 
 // Inverts a versioned fast loop `(while (<= v (- bound K)) body...)` into a single range guard plus bottom-tested loop
@@ -5316,28 +5321,28 @@ fun xaAirRtSTryInvertVersioned(lens: Any?, slowHoisted: Any?, fastStmt: Any?, fs
     } else {
         val condE = nth(1L, fastStmt)
         val body = fastStmt.second.second
-        if (xaAirRtSFormP(condE, 3L) != null &&
+        if ((xaAirRtSFormP(condE, 3L)) != null &&
             condE.first == "<=" &&
             symbolp(nth(1L, condE)) &&
-            xaAirRtSFormP(nth(2L, condE), 3L) != null &&
+            (xaAirRtSFormP(nth(2L, condE), 3L)) != null &&
             (nth(2L, condE)).first == "-" &&
             symbolp(nth(1L, nth(2L, condE))) &&
-            !(xaAirRtInListP(symbolToString(nth(1L, nth(2L, condE))), assigned) != null) &&
-            run {
+            !((xaAirRtInListP(symbolToString(nth(1L, nth(2L, condE))), assigned)) != null) &&
+            (run {
                 val k = nth(2L, nth(2L, condE))
                 val bs = nth(1L, nth(2L, condE))
                 (numberp(k) &&
                     !f64p(k) &&
                     k >= 1L &&
                     k <= 4096L &&
-                    (xaAirRtSSymEqAnyP(bs, lens, fs) != null ||
-                        xaAirRtSRoomP(fs, symbolToString(bs), 0L - k) != null))
-            } != null &&
-            run {
+                    ((xaAirRtSSymEqAnyP(bs, lens, fs)) != null ||
+                        (xaAirRtSRoomP(fs, symbolToString(bs), 0L - k)) != null))
+            }) != null &&
+            (run {
                 val vn = symbolToString(nth(1L, condE))
-                (xaAirRtSProve(fs, xaAirRtSZero(), vn, 0L) != null &&
-                    xaAirRtSProve(fs, vn, xaAirRtSZero(), 0L) != null)
-            } != null &&
+                ((xaAirRtSProve(fs, xaAirRtSZero(), vn, 0L)) != null &&
+                    (xaAirRtSProve(fs, vn, xaAirRtSZero(), 0L)) != null)
+            }) != null &&
             !(xaAirRtSHasContinueP(body) != null)) {
             val vSym = nth(1L, condE)
             val boundSym = nth(1L, nth(2L, condE))
@@ -5443,7 +5448,8 @@ fun xaAirRtSExpandIsaExpr(x: Any?, env: Any?, fs: Any?): Any? {
         (op == "x64-rdtsc" && n == 1L) -> {
             return listOf("isa", "x64-rdtsc")
         }
-        (xaAirRtInListP(op, listOf("x64-in8", "x64-in16", "x64-in32", "x64-rdmsr")) != null && n == 2L) -> {
+        ((xaAirRtInListP(op, listOf("x64-in8", "x64-in16", "x64-in32", "x64-rdmsr"))) != null &&
+            n == 2L) -> {
             return listOf("isa", symbolToString(op), xaAirRtSExpr(nth(1L, x), "i64", env, fs))
         }
         else -> {
@@ -5465,18 +5471,18 @@ fun xaAirRtSExpandIsaStmt(x: Any?, env: Any?, fs: Any?): Any? {
                 xaAirRtSExpr(nth(2L, x), "i64", env, fs)
             )
         }
-        (xaAirRtInListP(
+        ((xaAirRtInListP(
                 op,
                 listOf("x64-hlt", "a64-wfi", "a64-dsb-sy", "a64-dsb-ish", "a64-dsb-ishst", "a64-isb")
-            ) != null &&
+            )) != null &&
             n == 1L) -> {
             return listOf("isa-void", symbolToString(op))
         }
-        (xaAirRtInListP(op, listOf("a64-dc-cvac", "a64-dc-civac", "a64-dc-ivac", "a64-ic-ivau")) != null &&
+        ((xaAirRtInListP(op, listOf("a64-dc-cvac", "a64-dc-civac", "a64-dc-ivac", "a64-ic-ivau"))) != null &&
             n == 2L) -> {
             return listOf("isa-void", symbolToString(op), xaAirRtSExpr(nth(1L, x), "i64", env, fs))
         }
-        (xaAirRtInListP(op, listOf("x64-out8!", "x64-out16!", "x64-out32!", "x64-wrmsr!")) != null &&
+        ((xaAirRtInListP(op, listOf("x64-out8!", "x64-out16!", "x64-out32!", "x64-wrmsr!"))) != null &&
             n == 3L) -> {
             val kind = run {
                 when {
@@ -5513,7 +5519,7 @@ private fun xaAirRtSMvBinds(bs: Any?, env: Any?, fs: Any?, seen: Any?, acc: Any?
         return listOf(reverse(acc), env, fs, names)
     } else {
         val b = bs.first
-        val _ok = if (xaAirRtSFormP(b, 2L) != null && nth(1L, b) == "i64") true else error("Alien-S: let-mv binding must be (name i64)")
+        val _ok = if ((xaAirRtSFormP(b, 2L)) != null && nth(1L, b) == "i64") true else error("Alien-S: let-mv binding must be (name i64)")
         val nm = xaAirRtSName(b.first)
         val _dup = if ((xaSbGet(nm, seen)) == null) true else error("Alien-S: duplicate let-mv binding " + nm)
         return xaAirRtSMvBinds(

@@ -459,14 +459,14 @@ pub fn xa_air_h2l_is_f64_consumer_op_p(op: Val, args: Val, dsts: Val, attrs: Val
         if ((ca.is_none() || (tail(ca).to_string() == "ffi")) &&
             ((cname == "rt_ffi_write_f64") || (cname == "rt_ffi_write_f32")) &&
             (xa_list_len(args) == 4) &&
-            (!(nth(0, head(dsts))).is_none()) &&
+            (!((nth(0, head(dsts))).is_none())) &&
             (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
             (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
             (xa_air_v_op_type(nth(3, args), valtbl) == "val")) {
             sym("f64-set")
         } else if (!ca.is_none()) {
             None
-        } else if (!(xa_air_h2l_f64v_sc_site(cname, args, nth(0, head(dsts)), valtbl)).is_none()) {
+        } else if (!((xa_air_h2l_f64v_sc_site(cname, args, nth(0, head(dsts)), valtbl)).is_none())) {
             head(xa_air_h2l_f64v_sc_site(cname, args, nth(0, head(dsts)), valtbl))
         } else if ((cname == "rt_b_f64_sqrt") &&
             (xa_list_len(args) == 2) &&
@@ -478,7 +478,7 @@ pub fn xa_air_h2l_is_f64_consumer_op_p(op: Val, args: Val, dsts: Val, attrs: Val
             sym("f64-to-str")
         } else if (((cname == "rt_fbip_f64_vec_set") || (cname == "rt_fbip_f32_vec_set")) &&
             (xa_list_len(args) == 4) &&
-            (!(nth(0, head(dsts))).is_none()) &&
+            (!((nth(0, head(dsts))).is_none())) &&
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
             (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
             (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
@@ -1790,7 +1790,7 @@ pub fn xa_air_h2l_fp_edge_args(args: Val, qs: Val, conv: Val, racc: Val, macc: V
         let a = head(args);
         let q = (if pairp(qs) { head(qs) } else { None });
         if (pairp(q) && al_truthy(&(xa_sb_has_p(nth(0, q), conv)))) {
-            let wm = (!(tail(xa_sb_get_val(nth(0, q), conv))).is_none());
+            let wm = (!((tail(xa_sb_get_val(nth(0, q), conv))).is_none()));
             let r = xa_air_h2l_fp_edge_arg(a, conv, wm, st);
             xa_air_h2l_fp_edge_args(tail(args), tail(qs), conv, cons(head(head(r)), racc), (if al_truthy(&(wm)) { cons(tail(head(r)), macc) } else { macc }), tail(r))
         } else {
@@ -2714,7 +2714,7 @@ pub fn xa_air_h2l_vs_vne_get(root: Val, k: Val, vne: Val) -> Val {
 /// of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
 /// with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
 pub fn xa_air_h2l_vs_reuse_p(tag: Val, root: Val, ml: Val) -> Val {
-    ((tag == "R") && (!(xa_sb_get_val(concat("P|", root), ml)).is_none()))
+    ((tag == "R") && (!((xa_sb_get_val(concat("P|", root), ml)).is_none())))
 }
 
 /// Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
@@ -2875,7 +2875,7 @@ pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, 
                 (tag == "A") ||
                 (tag == "T") ||
                 (tag == "G") ||
-                ((tag == "R") && (!(al_truthy(&(xa_air_h2l_vs_reuse_p(tag, root, ml))))))) { None } else { (if (!(xa_sb_get_val(key, avail)).is_none()) { xa_sb_get_val(key, avail) } else { (if (tag == "Ngen") { xa_air_h2l_vs_gen_prev(root, xa_air_h2l_vs_kind_tags(), avail) } else { None }) }) }) });
+                ((tag == "R") && (!(al_truthy(&(xa_air_h2l_vs_reuse_p(tag, root, ml))))))) { None } else { (if (!((xa_sb_get_val(key, avail)).is_none())) { xa_sb_get_val(key, avail) } else { (if (tag == "Ngen") { xa_air_h2l_vs_gen_prev(root, xa_air_h2l_vs_kind_tags(), avail) } else { None }) }) }) });
             let lenof = (if kt.is_none() { acc[2] } else { xa_sb_put(dst, cons(root, kt), acc[2]) });
             let pi = if ((!(tag == "V")) && al_truthy(&(xa_sb_has_p(root, plain)))) {
                 xa_sb_put(dst, true, acc[4])
@@ -3058,15 +3058,15 @@ pub fn xa_air_h2l_bce_ge0_p(op: Val, subst: Val, valtbl: Val, blocks: Val, ml: V
         (k >= 0)
     } else {
         let r = xa_air_h2l_vs_root(op, subst);
-        ((!r.is_none()) && (!(xa_sb_get_val(concat("Z|", r), ml)).is_none()))
+        ((!r.is_none()) && (!((xa_sb_get_val(concat("Z|", r), ml)).is_none())))
     }
 }
 
 /// True when value `r` is bounded above by a length or a constant.
 pub fn xa_air_h2l_bce_bounded_p(r: Val, ml: Val) -> Val {
     (
-        (!(xa_sb_get_val(concat("B|", r), ml)).is_none()) ||
-        (!(xa_sb_get_val(concat("K|", r), ml)).is_none())
+        (!((xa_sb_get_val(concat("B|", r), ml)).is_none())) ||
+        (!((xa_sb_get_val(concat("K|", r), ml)).is_none()))
     )
 }
 
@@ -3245,7 +3245,7 @@ pub fn xa_air_h2l_bce_var_read_ops(v_op: Val, i_op: Val, subst: Val, valtbl: Val
     if (r.is_none() ||
         ir.is_none() ||
         (!(xa_air_v_op_type(i_op, valtbl) == "val")) ||
-        (!(xa_air_h2l_bce_const(i_op, valtbl, blocks)).is_none())) {
+        (!((xa_air_h2l_bce_const(i_op, valtbl, blocks)).is_none()))) {
         None
     } else {
         cons(r, ir)
@@ -3255,7 +3255,7 @@ pub fn xa_air_h2l_bce_var_read_ops(v_op: Val, i_op: Val, subst: Val, valtbl: Val
 /// True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
 /// class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
 pub fn xa_air_h2l_bce_inb_p(r: Val, i: Val, ml: Val) -> Val {
-    if (!(xa_sb_get_val(concat("Z|", i), ml)).is_none()) {
+    if (!((xa_sb_get_val(concat("Z|", i), ml)).is_none())) {
         {
             let bi = xa_sb_get_val(concat("B|", i), ml);
             let cls = xa_air_h2l_bce_class(r, ml);
@@ -3263,7 +3263,7 @@ pub fn xa_air_h2l_bce_inb_p(r: Val, i: Val, ml: Val) -> Val {
                 xa_air_h2l_bce_any_mem_p(bi, cls),
                 || al_or(
                     if pairp(bi) {
-                        if (!(xa_sb_get_val(concat(" lin?|", r), ml)).is_none()) {
+                        if (!((xa_sb_get_val(concat(" lin?|", r), ml)).is_none())) {
                             xa_air_lin_bfs(bi, None, cls, ml, HashMap::new(), 32)
                         } else {
                             None
@@ -3427,7 +3427,7 @@ pub fn xa_air_h2l_bce_obl_fail(obl: Val, subst: Val, valtbl: Val, blocks: Val, e
             if al_truthy(&(is_lin)) {
                 (
                     ((nth(5, o) == nth(2, o)) || (nth(5, o) == nth(4, o))) &&
-                    (!(xa_sb_get_val(concat(" lin?|", nth(3, o)), nth(1, pend))).is_none())
+                    (!((xa_sb_get_val(concat(" lin?|", nth(3, o)), nth(1, pend))).is_none()))
                 )
             } else {
                 xa_air_h2l_bce_ge0_p(nth(2, o), subst, valtbl, blocks, nth(1, pend))
@@ -3787,7 +3787,7 @@ fn xa_air_lin_induct_args(eds: Val, j: Val, pn: Val, pend: Val, subst: Val, ml: 
             if (!pend.is_none()) {
                 let sk = xa_air_h2l_resolve_var(anm, subst, 0);
                 if ((!(anm == pn)) &&
-                    (!(xa_sb_get_val(concat(" lin?|", sk), ml)).is_none()) &&
+                    (!((xa_sb_get_val(concat(" lin?|", sk), ml)).is_none())) &&
                     (fwd.is_none() || (fwd == anm))) {
                     xa_air_lin_induct_args(tail(eds), j, pn, pend, subst, ml, anm, bargs)
                 } else {
@@ -3910,7 +3910,7 @@ pub fn xa_air_h2l_bce_param_fact_list(fs: Val, pn: Val, cls: Val, ml: Val) -> Va
 pub fn xa_air_h2l_bce_len_exact(kt: Val, root: Val, ins: Val, valtbl: Val, blocks: Val, ml: Val) -> Val {
     if (kt == "gen") {
         xa_air_h2l_vs_exact_any_kind(root, ml)
-    } else if (!(xa_air_h2l_vs_exact_get(root, kt, ml)).is_none()) {
+    } else if (!((xa_air_h2l_vs_exact_get(root, kt, ml)).is_none())) {
         xa_air_h2l_vs_exact_get(root, kt, ml)
     } else if al_truthy(&(xa_air_h2l_bce_kind_proven_p(xa_air_h2l_bce_kt_kind(kt), ins, valtbl, blocks))) {
         xa_air_h2l_vs_exact_any_kind(root, ml)

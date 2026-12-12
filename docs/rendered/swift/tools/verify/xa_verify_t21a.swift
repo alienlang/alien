@@ -139,10 +139,10 @@ private func xanT21aValidTparamP(_ p: Any?) -> Bool {
                     !(rest == "unique") &&
                     !(xanBangBaseP(rest) != nil) &&
                     !(rest == "strbuf") &&
-                    !(member(
+                    !((member(
                         rest,
                         ["io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi"]
-                    ) != nil))
+                    )) != nil))
             } else {
                 return (!(low[0] == 58) && !(low[0] == 38) && !xanT21aReservedTypeP(low))
             }
@@ -314,7 +314,7 @@ private func xanT21aParseDecl(_ f: Any?) -> XanRespair {
 
 /// Extracts the unrefined base type head from `base` (stripping `(Base binder pred ...)` if refined).
 private func xanT21aUnrefine(_ base: Any?) -> Any? {
-    if xanT12RefineShapeP(base, nil) != nil {
+    if (xanT12RefineShapeP(base, nil)) != nil {
         return base.0
     } else {
         return base
@@ -337,7 +337,7 @@ private func xanT21aDirectAffineP(_ base: Any?) -> Bool {
 
 /// Follows a chain of local newtype declarations to find the underlying base type, failing on any cycle.
 private func xanT21aResolveBase(_ nm: String, _ ntmap: [String: Any], _ vis: [String]) -> XanRespair {
-    if member(nm, vis) != nil {
+    if (member(nm, vis)) != nil {
         return (nil, "newtype: cyclic newtype definition " + stringJoin(reverse((nm, vis)), " -> "))
     } else {
         let d = ntmap[nm]

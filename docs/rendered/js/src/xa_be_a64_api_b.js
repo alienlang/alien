@@ -3066,7 +3066,7 @@ function xaBeA64IpraInit(funcs) {
 /** Record one compiled eligible leaf's exact `x0..x15` clobber mask under its name and entry labels. */
 // local
 function xaBeA64IpraRecord(ipra, fn, ir) {
-  if (((ipra === null) || (!(al_vec_ref(ipra, 0n)).has(xaAirFnName(fn))))) {
+  if (((ipra === null) || (!((al_vec_ref(ipra, 0n)).has(xaAirFnName(fn)))))) {
     return ipra;
   } else {
     const mask = xaBeA64IpraIrMask(ir, xaBeA64IpraOwnLbls(ir, new Map()), al_vec_ref(ipra, 2n), 0n);

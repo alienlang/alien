@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1042,7 +1042,7 @@ fn xav_a64_csp_clob_read_err(st: Vec<Val>, ins: Vec<Val>, j: i64, air_p: bool, v
         )
     );
     let gm0 = (xav_a64_csp_gpr_reads(ins) | (if al_eq(head(ins), sym("ret")) { (xav_bit(30) | al_wrap((127 << 19))) } else { 0 }));
-    let gm = (if al_truthy(&(frame_p)) { (xav_a64_csp_store_src_mask(ins) | (if (head(ss) < 31) { xav_bit(head(ss)) } else { 0 })) } else { (if ((!al_truthy(&(air_p))) && al_truthy(&(xav_a64_csp_sp_push_p(ins)))) { 0 } else { (if al_truthy(&(xav_a64_csp_far_x16_save_p(v, j))) { 0 } else { gm0 }) }) });
+    let gm = (if al_truthy(&(frame_p)) { (xav_a64_csp_store_src_mask(ins) | (if (head(ss) < 31) { xav_bit(head(ss)) } else { 0 })) } else { (if ((!al_truthy(&(air_p))) && al_truthy(&(xav_a64_csp_sp_push_p(ins)))) { 0 } else { (if al_truthy(&(xav_a64_csp_far_x16_save_p(v, j))) { 0 } else { (if al_truthy(&(xav_a64_csp_arena_uw_push_p(v, j))) { 0 } else { gm0 }) }) }) });
     let fm = (if al_truthy(&(frame_p)) { 0 } else { xav_a64_csp_fp_reads(ins) });
     let g = xav_a64_csp_first_clob(st, gm, 0, 31, 0);
     let f = xav_a64_csp_first_clob(st, fm, 0, 32, 32);
@@ -1054,6 +1054,38 @@ fn xav_a64_csp_clob_read_err(st: Vec<Val>, ins: Vec<Val>, j: i64, air_p: bool, v
         concat("@", j.to_string(), ": x", (xav_a64_csp_first_stale(st, gm, 0, 31, 0)).to_string(), " read after a safepoint left it stale (a GC word outside the roots)")
     } else if (xav_a64_csp_first_stale(st, fm, 0, 32, 32) >= 0) {
         concat("@", j.to_string(), ": d", (xav_a64_csp_first_stale(st, fm, 0, 32, 32)).to_string(), " read after a safepoint left it stale (a GC word outside the roots)")
+    } else {
+        None
+    }
+}
+
+/// True when `v[j]` is one of the 5 `stp-pre` saves of the exact 13-instruction `h.catch-ret` `rt_arena_unwind_to`
+/// save/restore bracket (xav-a64-arena-uw-bracket-p): `stp-pre`/`ldp-post` preserves any clobbered tokens verbatim.
+// local
+fn xav_a64_csp_arena_uw_push_p(v: Vec<Val>, j: i64) -> bool {
+    let n = v.len();
+    if (j >= 0) {
+        if (j < n) {
+            if al_eq(head(al_at(v, j)), sym("stp-pre")) {
+                al_or(
+                    xav_a64_arena_uw_bracket_p(v, j, n),
+                    || al_or(
+                        (if (j >= 1) { xav_a64_arena_uw_bracket_p(v, al_wrap((j - 1)), n) } else { None }),
+                        || al_or(
+                            (if (j >= 2) { xav_a64_arena_uw_bracket_p(v, al_wrap((j - 2)), n) } else { None }),
+                            || al_or(
+                                (if (j >= 3) { xav_a64_arena_uw_bracket_p(v, al_wrap((j - 3)), n) } else { None }),
+                                || (if (j >= 4) { xav_a64_arena_uw_bracket_p(v, al_wrap((j - 4)), n) } else { None })
+                            )
+                        )
+                    )
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -1121,7 +1153,7 @@ fn xav_a64_csp_ins_err(st: Vec<Val>, ins: Vec<Val>, j: i64, k: Vec<Val>) -> Opti
     };
     let pro = al_at(al_at(k, 1), j);
     al_or(
-        xav_a64_csp_clob_read_err(st, ins, j, (!(al_at(k, 3)).is_none()), al_at(k, 2)),
+        xav_a64_csp_clob_read_err(st, ins, j, (!((al_at(k, 3)).is_none())), al_at(k, 2)),
         || al_or(
             xav_a64_csp_dyn_addr_err(st, ins, j),
             || al_or(
@@ -1429,13 +1461,13 @@ fn xav_a64_csp_save_reload(v: Vec<Val>, sp: Vec<Val>, k: i64, s: i64, e: Vec<Val
     let off = nth(1, e);
     let si = xav_a64_csp_last_store(sp, al_wrap((k - 1)), s, off);
     let ri = if ((si >= 0) &&
-            (!(member(e, xav_a64_csp_acc_ents(v, sp, si, None))).is_none()) &&
+            (!((member(e, xav_a64_csp_acc_ents(v, sp, si, None))).is_none())) &&
             al_truthy(&(xav_a64_csp_no_load_p(sp, al_wrap((si + 1)), k, off)))) {
         xav_a64_csp_first_touch(v, sp, al_wrap((k + 1)), v.len(), off, true)
     } else {
         -1
     };
-    if ((ri >= 0) && (!(member(e, xav_a64_csp_acc_ents(v, sp, ri, true))).is_none())) {
+    if ((ri >= 0) && (!((member(e, xav_a64_csp_acc_ents(v, sp, ri, true))).is_none()))) {
         ri
     } else {
         -1
@@ -1522,7 +1554,7 @@ fn xav_a64_csp_set_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
     if (xav_list_len(a) == xav_list_len(b)) {
         xav_list_fold(
             (|ok: bool, x| -> bool {
-                (if al_truthy(&(ok)) { (!(member(x, b)).is_none()) } else { None })
+                (if al_truthy(&(ok)) { (!((member(x, b)).is_none())) } else { None })
             }),
             true,
             a
@@ -2556,17 +2588,17 @@ pub fn xav_a64_csp_check_ev(prep: Vec<Val>, fent: Vec<Val>, ev: Val, v: Vec<Val>
         sec
     } else if (!al_truthy(&(ok_shape))) {
         "malformed (csp-v1 N PEND (imap ...) (def ...) (use) (calls ...) site ...) section"
-    } else if (!(xav_a64_csp_calls_shape_err(tail(nth(6, sec)))).is_none()) {
+    } else if (!((xav_a64_csp_calls_shape_err(tail(nth(6, sec)))).is_none())) {
         xav_a64_csp_calls_shape_err(tail(nth(6, sec)))
-    } else if (!(xav_a64_csp_sites_shape_err(xav_a64_csp_drop(sec, 7))).is_none()) {
+    } else if (!((xav_a64_csp_sites_shape_err(xav_a64_csp_drop(sec, 7))).is_none())) {
         xav_a64_csp_sites_shape_err(xav_a64_csp_drop(sec, 7))
-    } else if (!(xav_a64_csp_def_shape_err(tail(nth(4, sec)))).is_none()) {
+    } else if (!((xav_a64_csp_def_shape_err(tail(nth(4, sec)))).is_none())) {
         xav_a64_csp_def_shape_err(tail(nth(4, sec)))
     } else {
         let bf = xav_a64_csp_bind_fn(prep, nth(3, sec), tail(nth(4, sec)));
         if stringp(bf) {
             bf
-        } else if (!(xav_a64_csp_imap_shape_err(al_at(bf, 1))).is_none()) {
+        } else if (!((xav_a64_csp_imap_shape_err(al_at(bf, 1))).is_none())) {
             xav_a64_csp_imap_shape_err(al_at(bf, 1))
         } else {
             xav_a64_csp_check_body(prep, fent, sec, al_at(bf, 0), al_at(bf, 1), v)

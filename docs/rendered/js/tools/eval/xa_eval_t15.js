@@ -3194,7 +3194,7 @@ function xaeT15RecExprTy(e, env, want, ctx) {
 // local
 /** @param {string} h @returns {boolean} */
 function xaeT15BuiltinHeadP(h, env, ctx) {
-  return (al_bool((!env.has(h))) && al_bool((!(al_at(ctx, 4n)).has(h))));
+  return (al_bool((!env.has(h))) && al_bool((!((al_at(ctx, 4n)).has(h)))));
 }
 
 /**
