@@ -412,7 +412,7 @@ def loss_and_grads(params, x, target):
   - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
   - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
 - **Scale, tooling & formal safety:**
-  - **64.82 KiB** (`66,378 B` gz9) cold Web/PWA UI shell (`30.24 KiB` AOT-only core, zero JS framework or bridge)
+  - **64.80 KiB** (`66,357 B` gz9) cold Web/PWA UI shell (`30.23 KiB` AOT-only core, zero JS framework or bridge)
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`)
   - Built-in 120 Hz animations, flexbox/RTL, 10K `LazyList`, gestures, embedded `AlienDB Mobile` search/sync, and live DevTools with deterministic gesture replay
