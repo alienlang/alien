@@ -5164,9 +5164,86 @@
                         (pvec-push (pvec-empty) (dw.schema/DwValF64 9007199254740992.0))))))
     (and like-ok agg-prec-ok agg-ovf-ok win-dec-ok (fx= (len u-dec) 1) (fx= (len u-253) 1))))
 
-;; Suite 34: Scan/zone-map/join/Arrow adversarial hardening regressions.
+;; Helper: build n 1-row chunks of (i64, f64) for Parquet O(1)-stack flatten checks.
+(def- mk-1row-chunks ((i i64) (n i64) (acc (pvec dw.column/DwChunk))) -> (pvec dw.column/DwChunk)
+  (if (fx>= i n) acc
+    (mk-1row-chunks (fx+ i 1) n
+      (pvec-push acc (dw.column/make-dwchunk 1
+                       (pvec-push (pvec-push (pvec-empty) (dw.column/ChunkI64 (i64-vec-make 1 i) nil))
+                                  (dw.column/ChunkF64 (f64-vec-make 1 (f64 i)) nil)))))))
+
+;; Helper: repeat string s n times in O(1) stack via strbuf.
+(def- rep-strbuf ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-strbuf s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Helper: verify optimizer PredFalse error preservation, window 61-bit frame/offset guards,
+;; and O(1)-stack Parquet flatten + Iceberg truncate/REST JSON parsing.
+(def- audit-opt-win-stack-ok () -> bool
+  (let* ((cfg (dw.schema/dw-default-config))
+         ;; 1. PlanFilter(PlanProject(..., 1/x), PredFalse) must NOT swallow DwErrDivZero!
+         (sc1 (match (dw.schema/dw-make-schema "t" (pvec-push (pvec-empty) (dw.schema/make-dwcoldef "x" (dw.schema/DwI64) nil)) (pvec-empty))
+                ((result/Ok v) v) (_ (error "bad sc1"))))
+         (t1 (dw.column/dw-build-table-from-rows (dw.schema/dw-sbbf-make-table) sc1
+               (pvec-push (pvec-empty) (pvec-push (pvec-empty) (dw.schema/DwValI64 0))) 0))
+         (cat1 (map-put (make-map) "t" t1))
+         (pl-div0 (dw.plan/PlanFilter
+                    (dw.plan/PlanProject (dw.plan/PlanScan "t" (pvec-push (pvec-empty) 0) nil)
+                      (pvec-push (pvec-empty) (dw.plan/ExprBin (dw.plan/BinDivChecked) (dw.plan/ExprLit (dw.schema/DwValI64 1)) (dw.plan/ExprCol 0)))
+                      (pvec-push (pvec-empty) "q"))
+                    (dw.plan/PredFalse)))
+         (opt-div0-ok (and (result/err-p (dw.ref_eval/dw-ref-eval-plan cfg cat1 pl-div0))
+                           (equal (dw.ref_eval/dw-ref-eval-plan cfg cat1 (dw.plan/dw-optimize-plan pl-div0))
+                                  (dw.ref_eval/dw-ref-eval-plan cfg cat1 pl-div0))))
+         ;; 2. Window frame :rows (0 DW-I61-MAX) must not wrap hi0 negative; negative LAG/LEAD rejected; huge LEAD returns default!
+         (sc2 (match (dw.schema/dw-make-schema "t"
+                       (pvec-push (pvec-push (pvec-empty) (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil))
+                                  (dw.schema/make-dwcoldef "v" (dw.schema/DwI64) nil))
+                       (pvec-empty))
+                ((result/Ok v) v) (_ (error "bad sc2"))))
+         (t2 (dw.column/dw-build-table-from-rows (dw.schema/dw-sbbf-make-table) sc2
+               (pvec-push (pvec-push (pvec-empty)
+                            (pvec-push (pvec-push (pvec-empty) (dw.schema/DwValI64 1)) (dw.schema/DwValI64 10)))
+                          (pvec-push (pvec-push (pvec-empty) (dw.schema/DwValI64 2)) (dw.schema/DwValI64 20))) 0))
+         (cat2 (map-put (make-map) "t" t2))
+         (w-hi-ok (match (dw.aql/dw-aql-query cfg cat2 "(query :from t :window ((as (sum v :order ((asc id)) :rows (0 1152921504606846975)) s)) :order ((asc id)))")
+                    ((result/Ok qr)
+                     (let ((rs (dw.aql/dwaqlresult-rows qr)))
+                       (and (fx= (len rs) 2)
+                            (dw.schema/dw-val-eq (pvec-ref (car rs) 2) (dw.schema/DwValI64 30))
+                            (dw.schema/dw-val-eq (pvec-ref (car (cdr rs)) 2) (dw.schema/DwValI64 20)))))
+                    (_ nil)))
+         (w-neg-ok (and (result/err-p (dw.aql/dw-aql-query cfg cat2 "(query :from t :window ((as (lag v -1 :order ((asc id))) p)))"))
+                        (result/err-p (dw.aql/dw-aql-query cfg cat2 "(query :from t :window ((as (lead v -1 :order ((asc id))) p)))"))))
+         (w-lead-max-ok (match (dw.aql/dw-aql-query cfg cat2 "(query :from t :window ((as (lead v 1152921504606846975 99 :order ((asc id))) p)) :order ((asc id)))")
+                          ((result/Ok qr)
+                           (let ((rs (dw.aql/dwaqlresult-rows qr)))
+                             (and (fx= (len rs) 2)
+                                  (dw.schema/dw-val-eq (pvec-ref (car rs) 2) (dw.schema/DwValI64 99))
+                                  (dw.schema/dw-val-eq (pvec-ref (car (cdr rs)) 2) (dw.schema/DwValI64 99)))))
+                          (_ nil)))
+         ;; 3. O(1)-stack Parquet flatten (2,500 chunks) & Iceberg truncate/REST JSON parse!
+         (sc-pq (match (dw.schema/dw-make-schema "p"
+                         (pvec-push (pvec-push (pvec-empty) (dw.schema/make-dwcoldef "k" (dw.schema/DwI64) nil))
+                                    (dw.schema/make-dwcoldef "v" (dw.schema/DwF64) nil))
+                         (pvec-empty))
+                  ((result/Ok v) v) (_ (error "bad sc-pq"))))
+         (tbl-pq (dw.column/dw-table-from-stripes sc-pq
+                   (pvec-push (pvec-empty) (dw.column/make-dwstripe 2500 (mk-1row-chunks 0 2500 (pvec-empty)) (pvec-empty) (pvec-empty) (pvec-empty)))))
+         (pq-ok (result/ok-p (dw.codec_parquet/dw-table->parquet tbl-pq (dw.codec_parquet/PQ-CODEC-NONE) 2500)))
+         (ice-trunc-ok (match (dw.iceberg_ext/dw-iceberg-apply-transform-str (dw.iceberg_ext/IcePartTruncate 4000) (rep-strbuf "a" 5000 (strbuf-new 5000)))
+                         ((result/Ok out) (fx= (len out) 4000)) (_ nil)))
+         (ice-rest-ok (match (dw.iceberg_ext/dw-iceberg-rest-parse-commit-req
+                               (cat "{\"expected-snapshot-id\":1,\"snapshot-id\":2,\"manifest-list\":\"metadata/m1.json\",\"x\":[0"
+                                    (rep-strbuf ",1" 2500 (strbuf-new 5100)) "]}"))
+                        ((result/Ok rc) (and (fx= (dw.iceberg_ext/dwicerestcommit-expected-snap-id rc) 1)
+                                             (fx= (dw.iceberg_ext/dwicerestcommit-new-snap-id rc) 2)))
+                        (_ nil))))
+    (and opt-div0-ok w-hi-ok w-neg-ok w-lead-max-ok pq-ok ice-trunc-ok ice-rest-ok)))
+
+;; Suite 34: Scan/zone-map/join/Arrow/optimizer/window adversarial hardening regressions.
 (def- test-audit-exec-codec-hardening () -> i64 !io
-  (check "audit-exec-codec-hardening" (and (audit-scan-zone-ok) (audit-join-arrow-ok) (audit-like-agg-dec-ok))))
+  (check "audit-exec-codec-hardening"
+         (and (audit-scan-zone-ok) (audit-join-arrow-ok) (audit-like-agg-dec-ok) (audit-opt-win-stack-ok))))
 
 ;; Execute all 34 DW test suites using a single per-run temporary root directory.
 (def- run-all-suites ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)

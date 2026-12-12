@@ -1316,25 +1316,27 @@
         (topn-build-heap 0 nil ks (u8-vec-make 0 0) vs 0 n 0 cap 0 0 0 (s/dw-f64-ninf)
                          (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))
 
-  ;; Copy slice v[i..n) into dst[off..) and continue concat-i64-vecs.
-  (def- copy-i64-slice ((v i64-vec) (i i64) (n i64) (off i64) (dst !i64-vec) (rest (list i64-vec))) -> i64-vec
-    (if (fx>= i n)
-      (concat-i64-vecs rest off dst)
-      (copy-i64-slice v (fx+ i 1) n (fx+ off 1) (i64-vec-set dst off (i64-vec-ref v i)) rest)))
+  ;; Copy slice v[i..n) into dst[off..) as a self-tail leaf (O(1) Wasm32 stack).
+  (def- copy-i64-slice ((v i64-vec) (i i64) (n i64) (off i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst
+      (copy-i64-slice v (fx+ i 1) n (fx+ off 1) (i64-vec-set dst off (i64-vec-ref v i)))))
 
-  ;; Copy list of i64-vecs into one contiguous i64-vec.
+  ;; Copy list of i64-vecs into one contiguous i64-vec (strictly self-tail-recursive).
   (def- concat-i64-vecs ((xs (list i64-vec)) (off i64) (dst !i64-vec)) -> i64-vec
-    (if (null xs) dst (let ((v (car xs))) (copy-i64-slice v 0 (i64-vec-len v) off dst (cdr xs)))))
+    (if (null xs) dst
+      (let* ((v (car xs)) (n (i64-vec-len v)))
+        (concat-i64-vecs (cdr xs) (fx+ off n) (copy-i64-slice v 0 n off dst)))))
 
-  ;; Copy slice v[i..n) into dst[off..) and continue concat-f64-vecs.
-  (def- copy-f64-slice ((v f64-vec) (i i64) (n i64) (off i64) (dst !f64-vec) (rest (list f64-vec))) -> f64-vec
-    (if (fx>= i n)
-      (concat-f64-vecs rest off dst)
-      (copy-f64-slice v (fx+ i 1) n (fx+ off 1) (f64-vec-set dst off (f64-vec-ref v i)) rest)))
+  ;; Copy slice v[i..n) into dst[off..) as a self-tail leaf (O(1) Wasm32 stack).
+  (def- copy-f64-slice ((v f64-vec) (i i64) (n i64) (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-f64-slice v (fx+ i 1) n (fx+ off 1) (f64-vec-set dst off (f64-vec-ref v i)))))
 
-  ;; Copy list of f64-vecs into one contiguous f64-vec.
+  ;; Copy list of f64-vecs into one contiguous f64-vec (strictly self-tail-recursive).
   (def- concat-f64-vecs ((xs (list f64-vec)) (off i64) (dst !f64-vec)) -> f64-vec
-    (if (null xs) dst (let ((v (car xs))) (copy-f64-slice v 0 (f64-vec-len v) off dst (cdr xs)))))
+    (if (null xs) dst
+      (let* ((v (car xs)) (n (f64-vec-len v)))
+        (concat-f64-vecs (cdr xs) (fx+ off n) (copy-f64-slice v 0 n off dst)))))
 
   ;; True iff every element of i64-vec v[i..n) is a 61-bit fixnum (rejects corrupted raw 64-bit keys outside [-2^60, 2^60-1]).
   (def- i64-vec-all-fixnum-p ((v i64-vec) (i i64) (n i64)) -> bool
