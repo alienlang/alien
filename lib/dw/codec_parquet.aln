@@ -43,6 +43,16 @@
   (def- collect-valid-chunk ((bm (? i64-vec)) (i i64) (n i64) (acc (list bool))) -> (list bool)
     (if (fx>= i n) acc (collect-valid-chunk bm (fx+ i 1) n (cons (c/dw-valid-get bm i) acc))))
 
+  ;; Copy i64-vec slice d[i..n) into dst[off..) as a self-tail leaf (O(1) Wasm32 stack).
+  (def- copy-i64-into ((d i64-vec) (i i64) (n i64) (off i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst
+      (copy-i64-into d (fx+ i 1) n (fx+ off 1) (i64-vec-set dst off (i64-vec-ref d i)))))
+
+  ;; Copy i32-vec slice d[i..n) into dst[off..) as a self-tail leaf (O(1) Wasm32 stack).
+  (def- copy-i32-into ((d i32-vec) (i i64) (n i64) (off i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst
+      (copy-i32-into d (fx+ i 1) n (fx+ off 1) (i64-vec-set dst off (i32-vec-ref d i)))))
+
   ;; Copy all i64/i32 values of column ci across all stripes & chunks into contiguous i64-vec + valid list.
   (def- flatten-int-col ((sts (pvec c/DwStripe)) (ci i64) (nullable bool) (si i64) (ns i64) (ch-i i64)
                          (off i64) (tot i64) (dst !i64-vec) (vrev (list bool)))
@@ -56,32 +66,28 @@
           (flatten-int-col sts ci nullable (fx+ si 1) ns 0 off tot dst vrev)
           (let* ((ch (pvec-ref chs ch-i))
                  (rows (c/dwchunk-rows ch)))
-            (if (fx> (fx+ off rows) tot)
+            (if (or (fx< rows 0) (fx> rows (fx- tot off)))
               (res/Err (s/DwErrCorrupt "int column rows exceed table total_rows"))
               (let* ((col (pvec-ref (c/dwchunk-cols ch) ci))
                      (v2 (if nullable (collect-valid-chunk (c/dw-col-valid col) 0 rows vrev) vrev)))
                 (match col
-                  ((c/ChunkI64 d _) (copy-i64-into d 0 rows off tot dst sts ci nullable si ns ch-i v2))
-                  ((c/ChunkI32 d _) (copy-i32-into d 0 rows off tot dst sts ci nullable si ns ch-i v2))
+                  ((c/ChunkI64 d _)
+                   (flatten-int-col sts ci nullable si ns (fx+ ch-i 1) (fx+ off rows) tot
+                                    (copy-i64-into d 0 rows off dst) v2))
+                  ((c/ChunkI32 d _)
+                   (flatten-int-col sts ci nullable si ns (fx+ ch-i 1) (fx+ off rows) tot
+                                    (copy-i32-into d 0 rows off dst) v2))
                   (_ (res/Err (s/DwErrCorrupt "unexpected chunk type in int column during Parquet export")))))))))))
 
-  ;; Copy i64-vec slice into flat dst and continue flatten-int-col.
-  (def- copy-i64-into ((d i64-vec) (i i64) (n i64) (off i64) (tot i64) (dst !i64-vec)
-                       (sts (pvec c/DwStripe)) (ci i64) (nullable bool) (si i64) (ns i64) (ch-i i64)
-                       (vrev (list bool))) -> (res/Result (pair i64-vec (? (list bool))) s/DwErr)
-    (if (fx>= i n)
-      (flatten-int-col sts ci nullable si ns (fx+ ch-i 1) off tot dst vrev)
-      (copy-i64-into d (fx+ i 1) n (fx+ off 1) tot (i64-vec-set dst off (i64-vec-ref d i))
-                     sts ci nullable si ns ch-i vrev)))
+  ;; Copy f64-vec slice d[i..n) into dst[off..) as a self-tail leaf (O(1) Wasm32 stack).
+  (def- copy-f64-into ((d f64-vec) (i i64) (n i64) (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-f64-into d (fx+ i 1) n (fx+ off 1) (f64-vec-set dst off (f64-vec-ref d i)))))
 
-  ;; Copy i32-vec slice into flat dst and continue flatten-int-col.
-  (def- copy-i32-into ((d i32-vec) (i i64) (n i64) (off i64) (tot i64) (dst !i64-vec)
-                       (sts (pvec c/DwStripe)) (ci i64) (nullable bool) (si i64) (ns i64) (ch-i i64)
-                       (vrev (list bool))) -> (res/Result (pair i64-vec (? (list bool))) s/DwErr)
-    (if (fx>= i n)
-      (flatten-int-col sts ci nullable si ns (fx+ ch-i 1) off tot dst vrev)
-      (copy-i32-into d (fx+ i 1) n (fx+ off 1) tot (i64-vec-set dst off (i32-vec-ref d i))
-                     sts ci nullable si ns ch-i vrev)))
+  ;; Copy f32-vec slice d[i..n) into f64-vec dst[off..) as a self-tail leaf (O(1) Wasm32 stack).
+  (def- copy-f32-into ((d f32-vec) (i i64) (n i64) (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-f32-into d (fx+ i 1) n (fx+ off 1) (f64-vec-set dst off (f32-vec-ref d i)))))
 
   ;; Copy all f64/f32 values of column ci across all stripes & chunks into contiguous f64-vec + valid list.
   (def- flatten-flt-col ((sts (pvec c/DwStripe)) (ci i64) (nullable bool) (si i64) (ns i64) (ch-i i64)
@@ -96,32 +102,18 @@
           (flatten-flt-col sts ci nullable (fx+ si 1) ns 0 off tot dst vrev)
           (let* ((ch (pvec-ref chs ch-i))
                  (rows (c/dwchunk-rows ch)))
-            (if (fx> (fx+ off rows) tot)
+            (if (or (fx< rows 0) (fx> rows (fx- tot off)))
               (res/Err (s/DwErrCorrupt "float column rows exceed table total_rows"))
               (let* ((col (pvec-ref (c/dwchunk-cols ch) ci))
                      (v2 (if nullable (collect-valid-chunk (c/dw-col-valid col) 0 rows vrev) vrev)))
                 (match col
-                  ((c/ChunkF64 d _) (copy-f64-into d 0 rows off tot dst sts ci nullable si ns ch-i v2))
-                  ((c/ChunkF32 d _) (copy-f32-into d 0 rows off tot dst sts ci nullable si ns ch-i v2))
+                  ((c/ChunkF64 d _)
+                   (flatten-flt-col sts ci nullable si ns (fx+ ch-i 1) (fx+ off rows) tot
+                                    (copy-f64-into d 0 rows off dst) v2))
+                  ((c/ChunkF32 d _)
+                   (flatten-flt-col sts ci nullable si ns (fx+ ch-i 1) (fx+ off rows) tot
+                                    (copy-f32-into d 0 rows off dst) v2))
                   (_ (res/Err (s/DwErrCorrupt "unexpected chunk type in float column during Parquet export")))))))))))
-
-  ;; Copy f64-vec slice into flat dst and continue flatten-flt-col.
-  (def- copy-f64-into ((d f64-vec) (i i64) (n i64) (off i64) (tot i64) (dst !f64-vec)
-                       (sts (pvec c/DwStripe)) (ci i64) (nullable bool) (si i64) (ns i64) (ch-i i64)
-                       (vrev (list bool))) -> (res/Result (pair f64-vec (? (list bool))) s/DwErr)
-    (if (fx>= i n)
-      (flatten-flt-col sts ci nullable si ns (fx+ ch-i 1) off tot dst vrev)
-      (copy-f64-into d (fx+ i 1) n (fx+ off 1) tot (f64-vec-set dst off (f64-vec-ref d i))
-                     sts ci nullable si ns ch-i vrev)))
-
-  ;; Copy f32-vec slice into flat f64-vec dst and continue flatten-flt-col.
-  (def- copy-f32-into ((d f32-vec) (i i64) (n i64) (off i64) (tot i64) (dst !f64-vec)
-                       (sts (pvec c/DwStripe)) (ci i64) (nullable bool) (si i64) (ns i64) (ch-i i64)
-                       (vrev (list bool))) -> (res/Result (pair f64-vec (? (list bool))) s/DwErr)
-    (if (fx>= i n)
-      (flatten-flt-col sts ci nullable si ns (fx+ ch-i 1) off tot dst vrev)
-      (copy-f32-into d (fx+ i 1) n (fx+ off 1) tot (f64-vec-set dst off (f32-vec-ref d i))
-                     sts ci nullable si ns ch-i vrev)))
 
   ;; Collect bool values of column ci across all stripes & chunks (failing closed on chunk mismatch!).
   (def- flatten-bool-col ((sts (pvec c/DwStripe)) (ci i64) (nullable bool) (si i64) (ns i64) (ch-i i64)
@@ -708,7 +700,7 @@
                          ((null mnc) -1)
                          ((fixnump mnc) (fx+ mnc 0))
                          (t -1))))
-                (if (or (fx< nc0 0) (fx> nc0 rows)) nil
+                (if (or (fx< nc0 0) (fx> nc0 rows) (fx> (fx- rows nc0) (fx- 1152921504606846975 cnt))) nil
                   (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng (fx+ cnt (fx- rows nc0)) best))))
             (p/AggMin
              (match (pq/stats-min ch)

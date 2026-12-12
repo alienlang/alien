@@ -403,18 +403,20 @@
                      (p/WinRank (res/Ok (s/DwValI64 rk1)))
                      (p/WinDenseRank (res/Ok (s/DwValI64 drk1)))
                      (p/WinLag
-                      (let ((src (fx- i (p/dwwinspec-offset sp))))
-                        (res/Ok (if (or (fx< src 0) (fx>= src n)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part src) col)))))
+                      (let ((off (p/dwwinspec-offset sp)))
+                        (if (fx< off 0)
+                          (res/Err (s/DwErrInvalidArg "window LAG offset must be >= 0"))
+                          (res/Ok (if (fx> off i) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part (fx- i off)) col))))))
                      (p/WinLead
-                      (let ((src (fx+ i (p/dwwinspec-offset sp))))
-                        (res/Ok (if (or (fx< src 0) (fx>= src n)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part src) col)))))
+                      (let ((off (p/dwwinspec-offset sp)))
+                        (if (fx< off 0)
+                          (res/Err (s/DwErrInvalidArg "window LEAD offset must be >= 0"))
+                          (res/Ok (if (fx>= off (fx- n i)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part (fx+ i off)) col))))))
                      (_
                       (let* ((fpre (p/dwwinspec-frame-pre sp))
                              (ffol (p/dwwinspec-frame-fol sp))
-                             (lo0 (if (fx< fpre 0) 0 (fx- i fpre)))
-                             (hi0 (if (fx< ffol 0) (fx- n 1) (fx+ i ffol)))
-                             (lo (if (fx< lo0 0) 0 lo0))
-                             (hi (if (fx>= hi0 n) (fx- n 1) hi0)))
+                             (lo (if (or (fx< fpre 0) (fx>= fpre i)) 0 (fx- i fpre)))
+                             (hi (if (or (fx< ffol 0) (fx>= ffol (fx- (fx- n 1) i))) (fx- n 1) (fx+ i ffol))))
                         (if (fx> lo hi) (res/Ok (s/DwValNull))
                           (eval-frame-agg op part col lo hi lo 0 t (s/dw-isum-zero) 0.0 (s/DwValNull))))))))
         (match wres
