@@ -1977,7 +1977,19 @@
      (xae-t18b-infer-call (string-downcase (str (car e))) (cdr e) env tpset ctx))
     (t nil)))
 
-;; Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
+;; Joins two branch types, preserving an `(or ...)` union whenever either branch carries a `(dyn Trait)` type so
+;; opacity checks still see dyn values flowing through mixed-type conditionals.
+(def- xae-t18b-join-dyn (t1 t2 smap tpset)
+  (cond
+    ((and (not (null t1)) (not (null t2))
+          (equal (string-downcase (xae-format-sexp t1)) (string-downcase (xae-format-sexp t2))))
+     t1)
+    ((or (not (null (xae-t18b-dyn-trait-in t1 smap tpset 0)))
+         (not (null (xae-t18b-dyn-trait-in t2 smap tpset 0))))
+     (list 'or (if (null t1) 'any t1) (if (null t2) 'any t2)))
+    (t nil)))
+
+;; Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`, keeping dyn unions.
 (def- xae-t18b-infer-cond (cls env tpset ctx first)
   (if (not (pairp cls))
     nil
@@ -1985,21 +1997,22 @@
           (rem (cdr cls)))
       (if (not (and (pairp cl) (xae-proper-list-p cl) (pairp (cdr cl))))
         nil
-        (let ((ty (xae-t18b-infer-seq (cdr cl) env tpset ctx)))
+        (let* ((ty (xae-t18b-infer-seq (cdr cl) env tpset ctx))
+               (acc (if (null first) ty (xae-t18b-join-dyn first ty (at ctx 0) tpset))))
           (cond
-            ((null ty) nil)
-            ((and (not (null first))
-                  (not (equal (string-downcase (xae-format-sexp ty)) (string-downcase (xae-format-sexp first)))))
-             nil)
+            ((null acc) nil)
             ((null rem)
-             (if (and (symbolp (car cl)) (not (null (car cl)))
-                      (let ((s (string-downcase (str (car cl)))))
-                        (and (or (equal s "t") (equal s "else")) (not (has env s)))))
-               ty
-               nil))
-            (t (xae-t18b-infer-cond rem env tpset ctx (if (null first) ty first)))))))))
+             (cond
+               ((and (symbolp (car cl)) (not (null (car cl)))
+                     (let ((s (string-downcase (str (car cl)))))
+                       (and (or (equal s "t") (equal s "else")) (not (has env s)))))
+                acc)
+               ((not (null (xae-t18b-dyn-trait-in acc (at ctx 0) tpset 0)))
+                (list '? acc))
+               (t nil)))
+            (t (xae-t18b-infer-cond rem env tpset ctx acc))))))))
 
-;; Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
+;; Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`, keeping dyn unions.
 (def- xae-t18b-infer-match (cls env tpset ctx first)
   (if (not (pairp cls))
     first
@@ -2012,13 +2025,20 @@
                               (equal (string-downcase (str (car rest))) ":when") (pairp (cdr rest)))
                        (cddr rest)
                        rest))
-               (ty (xae-t18b-infer-seq body env2 tpset ctx)))
-          (cond
-            ((null ty) nil)
-            ((and (not (null first))
-                  (not (equal (string-downcase (xae-format-sexp ty)) (string-downcase (xae-format-sexp first)))))
-             nil)
-            (t (xae-t18b-infer-match (cdr cls) env tpset ctx (if (null first) ty first)))))))))
+               (ty (xae-t18b-infer-seq body env2 tpset ctx))
+               (acc (if (null first) ty (xae-t18b-join-dyn first ty (at ctx 0) tpset))))
+          (if (null acc) nil (xae-t18b-infer-match (cdr cls) env tpset ctx acc)))))))
+
+;; Infers the joined raw surface type of a `case` form under `xae-t18b-infer-ty`, keeping dyn unions.
+(def- xae-t18b-infer-case (cls env tpset ctx first)
+  (if (not (pairp cls))
+    first
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xae-proper-list-p cl) (pairp (cdr cl))))
+        nil
+        (let* ((ty (xae-t18b-infer-seq (cdr cl) env tpset ctx))
+               (acc (if (null first) ty (xae-t18b-join-dyn first ty (at ctx 0) tpset))))
+          (if (null acc) nil (xae-t18b-infer-case (cdr cls) env tpset ctx acc)))))))
 
 ;; Infers the raw surface type of a call or special form for `pack-dyn` and `:where` auditing.
 (def- xae-t18b-infer-call ((h str) args env tpset ctx)
@@ -2044,13 +2064,15 @@
        (let ((t1 (xae-t18b-infer-ty (cadr args) env tpset ctx))
              (t2 (xae-t18b-infer-ty (nth 2 args) env tpset ctx)))
          (cond
-           ((and (not (null t1)) (not (null t2))
-                 (equal (string-downcase (xae-format-sexp t1)) (string-downcase (xae-format-sexp t2))))
-            t1)
            ((and (not (null t1)) (null (nth 2 args))) (list '? t1))
            ((and (null (cadr args)) (not (null t2))) (list '? t2))
-           (t nil))))
+           (t (xae-t18b-join-dyn t1 t2 smap tpset)))))
+      ((and (equal h "if") (fx= (xae-proper-list-len-loop args 0) 2))
+       (let ((t1 (xae-t18b-infer-ty (cadr args) env tpset ctx)))
+         (if (not (null (xae-t18b-dyn-trait-in t1 smap tpset 0))) (list '? t1) nil)))
       ((equal h "cond") (xae-t18b-infer-cond args env tpset ctx nil))
+      ((and (equal h "case") (pairp args) (pairp (cdr args)))
+       (xae-t18b-infer-case (cdr args) env tpset ctx nil))
       ((and (equal h "match") (pairp args) (pairp (cdr args)))
        (xae-t18b-infer-match (cdr args) env tpset ctx nil))
       ((or (equal h "car") (equal h "first") (equal h "list-head-or") (equal h "cadr")
