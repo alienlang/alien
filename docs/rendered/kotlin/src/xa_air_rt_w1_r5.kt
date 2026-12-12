@@ -614,7 +614,7 @@ private fun xaAirRtW1r5Pal8RowsRoutine(): Any? {
                                             "if",
                                             listOf(
                                                 "<",
-                                                listOf("call", "rt_w1r5_media_ext_sw", 7L, 3L, "dp", listOf("+", "rp", 1L), "pp", "rb", "hd"),
+                                                listOf("call", "rt_w1r5_media_ext_sw", 7L, 3L, "dp", listOf("+", "rp", 1L), "pp", "rb"),
                                                 0L
                                             ),
                                             listOf("set!", "ok", 0L)
